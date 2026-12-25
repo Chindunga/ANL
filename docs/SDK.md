@@ -107,9 +107,9 @@ Notes:
 |---|---|
 | `label` | Text. |
 | `button` | Click, Enter or Space give `Action::Pressed`. |
-| `text_field` | One line of text with a caret, Home, End and Delete. Ctrl-C copies, Ctrl-X cuts and Ctrl-V pastes: the runner moves the text to and from the system clipboard. |
+| `text_field` | One line of text with a caret, Home, End and Delete. Ctrl-C copies, Ctrl-X cuts and Ctrl-V pastes: the runner moves the text to and from the system clipboard. With nothing selected, copying and cutting take all of it. |
 | `check_box` | Gives `Action::Toggled`. |
-| `list` | Rows, scrolled with the selection. Arrows and clicks give `Action::Selected`; Enter, or a click on the selected row, gives `Action::Activated`. |
+| `list` | Rows, scrolled with the selection. Arrows, paging keys and clicks give `Action::Selected`; Enter, or a click on the selected row, gives `Action::Activated`. |
 | `text_area` (1.2) | Several lines of text, broken between words. Enter starts a new line, Up and Down keep to their column, and the clipboard keys work as in a field. |
 | `text_view` (1.2) | Several lines to read: they scroll and can be copied, not changed. |
 | `image` (1.2) | The app's own pixels (0x00RRGGBB), shown whole and made smaller to fit. The text given with it says what it shows. |
@@ -119,10 +119,13 @@ Notes:
 Other behaviour:
 - **Layout:** `Column` stacks rows (`next`) and splits a row into equal cells (`row`).
 - **Scroll bars (1.2):** a list or text area has one when it holds more than it shows. The handle is dragged; a press beside it moves a page. So does the mouse wheel, three lines a step (on ABI 1.29 and later). `scroll` moves it from the app, without moving the selection or the caret.
+- **Selecting text (1.3):** the keys that move the caret select with Shift held (ABI 1.30 and later), Ctrl-A selects everything, and so does dragging over the text, on any system with pointer input (ABI 1.22). That works in `text_field`, `text_area` and `text_view`. Typing, pasting and `insert` replace what is selected; `insert(id, "")` takes it out. An app reads it with `selection` (from and to, in characters) and `selected_text`, and sets it with `select_text`. Only the control with the keyboard has a selection, and it ends when the focus moves on.
+- **The screen reader (1.3, ABI 1.30):** it follows the keyboard through the controls without the app doing anything: "Save, button", "Cover, choice, Forest", "Open..., menu item, 2 of 4". It takes the name of a control from its caption or placeholder, and from an image's text. `set_caption` names a list or a `text_view`, which show none. What is typed is never told, only how much. See [Accessibility](ACCESSIBILITY.md).
+- **Page Up and Page Down (1.3, ABI 1.30):** they move a list or text by what shows, less one line.
 - **What opens (1.2):** an open menu or choice lies over the other controls and takes every key and click. Escape, Tab or a press beside it closes it.
 - **Focus:** Tab and Shift-Tab move the keyboard focus through every enabled control except labels and images. A press moves it too, except on a menu, so that a menu works on the control in use.
 - **Drawing:** `Ui` draws only what changed. The runner submits only those rectangles, under the surface contract (generation, stride, release on return).
-- **Changing content:** `set_text`, `insert`, `set_checked`, `set_items`, `select`, `set_enabled` and `focus` change controls from the app. The read methods are `text`, `checked`, `selected` and `focused`.
+- **Changing content:** `set_text`, `insert`, `set_checked`, `set_items`, `select`, `set_enabled` and `focus` change controls from the app. The read methods are `text`, `checked`, `selected`, `selection`, `selected_text` and `focused`.
 
 ## Files
 
@@ -202,10 +205,10 @@ Event::Drop { token, .. } => {
 
 | Version | Rule |
 |---|---|
-| SDK version | `appkit::SDK_VERSION` is 1.2 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
+| SDK version | `appkit::SDK_VERSION` is 1.3 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
 | Supported systems | ABI 1.15 and later (`appkit::compat::MIN_ABI`). `Features::for_abi(aurora_sdk::abi_minor())` says what a system offers, and the runner checks it. |
-| Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop, and before 1.29 no mouse wheel. |
-| How it is tested | `appkit` has host tests (25, plus the API tests). The QEMU display suite (`sdk_app` in `scripts/qemu-test.py`) runs `sdkdemo`, which checks the services itself. The suite then drives it as a person would: typing, clicks, the clipboard keys, a notification, the save dialog, losing and regaining the focus, and closing it. It drives `sdkpad` as well (`sdk_pad`). |
+| Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop, before 1.29 no mouse wheel, and before 1.30 no Page Up and Page Down, while the arrow keys come without Shift and the screen reader knows only the window's title. |
+| How it is tested | `appkit` has host tests (29, plus the API tests). The QEMU display suite (`sdk_app` in `scripts/qemu-test.py`) runs `sdkdemo`, which checks the services itself. The suite then drives it as a person would: typing, clicks, the clipboard keys, a notification, the save dialog, losing and regaining the focus, and closing it. It drives `sdkpad` as well (`sdk_pad`), and the accessibility suite does with the screen reader on (`accessible_app`). |
 
 ## The samples
 
@@ -214,13 +217,13 @@ Event::Drop { token, .. } => {
 - Copy, Paste, Notify, Save… and Open… buttons;
 - a check box and a list.
 
-`userland/sdk/src/bin/sdkpad.rs` is a small notepad with the controls 1.2 added: menus with shortcuts, a text area, a
-choice and a picture. It keeps its text in its own folder.
+`userland/sdk/src/bin/sdkpad.rs` is a small notepad with what 1.2 and 1.3 added: menus with shortcuts, a text area
+with parts of it cut, copied and pasted, a choice and a picture. It keeps its text in its own folder.
 
 ## Not yet
 
-- **Rich text and more controls:** sliders, tabs, text in several styles and selecting part of a text are not done.
-- **Accessibility:** the controls have no accessibility tree yet. That is roadmap 11.4.
+- **Rich text and more controls:** sliders, tabs, text in several styles and selecting a word with a double click are not done.
+- **Accessibility:** what an app draws itself is an image with a text to the screen reader. An app cannot describe parts of it yet.
 - **Drag and drop:** only files from Files into an app. There is no dragging out of an app, and no text drops.
 - **Sound:** an app can play files through the system player, but cannot hand it samples of its own.
 - **Language bindings:** there are none. The SDK is Rust only.

@@ -808,8 +808,10 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             rsp
         }
         sysabi::SYS_SVC_REPORT => {
-            let (pid, thread) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.thread) };
-            if !is_init(pid) || thread { f.rax = Errno::Perm.ret(); return rsp; }
+            let (pid, thread, agent) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.thread, t.agent) };
+            // initd, and a person's agentd about its own units; only initd leaves something for the one after it.
+            let may = is_init(pid) || agent && matches!(f.rdx, sysabi::SVC_TABLE | sysabi::SVC_DETAIL);
+            if !may || thread { f.rax = Errno::Perm.ret(); return rsp; }
             let most = match f.rdx {
                 sysabi::SVC_TABLE => sysabi::SVC_REPORT_MAX,
                 sysabi::SVC_DETAIL => sysabi::SVC_DETAIL_MAX,
@@ -817,12 +819,22 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                 _ => { f.rax = Errno::Inval.ret(); return rsp; }
             };
             if f.rsi as usize > most { f.rax = Errno::TooBig.ret(); return rsp; }
+            // An agentd's own place, or that of one that has ended.
+            let place = if !agent { 0 } else {
+                let mine = AGENT_REPORTS.lock().iter().enumerate().fold(None, |best, (i, r)| if r.pid == pid { Some((i, true)) }
+                    else if best.is_none() && !s.tasks.iter().flatten().any(|t| t.pid == r.pid && t.agent && t.state != State::Dead) { Some((i, false)) } else { best });
+                let Some((i, mine)) = mine else { f.rax = Errno::Again.ret(); return rsp; };
+                if !mine { let mut a = AGENT_REPORTS.lock(); (a[i].pid, a[i].table.1, a[i].detail.1) = (pid, 0, 0); }
+                i
+            };
             let Some(sp) = s.tasks[cur].as_mut().unwrap().sp_mut(&mut s.spaces) else { f.rax = Errno::Fault.ret(); return rsp; };
             if f.rsi != 0 && !sp.user_buffer(f.rdi, f.rsi, f.rdx == sysabi::SVC_KEPT) { f.rax = Errno::Fault.ret(); return rsp; }
             // The scheduler lock is held, so these spin locks are only ever taken in this order.
             let n = f.rsi as usize;
             f.rax = 0;
             match f.rdx {
+                sysabi::SVC_TABLE if agent => { let r = &mut AGENT_REPORTS.lock()[place].table; sp.read(f.rdi, &mut r.0[..n]); r.1 = n; }
+                sysabi::SVC_DETAIL if agent => { let r = &mut AGENT_REPORTS.lock()[place].detail; sp.read(f.rdi, &mut r.0[..n]); r.1 = n; }
                 sysabi::SVC_TABLE => { let mut r = SVC_REPORT.lock(); sp.read(f.rdi, &mut r.0[..n]); r.1 = n; }
                 sysabi::SVC_DETAIL => { let mut r = SVC_DETAIL.lock(); sp.read(f.rdi, &mut r.0[..n]); r.1 = n; }
                 sysabi::SVC_KEEP => { let mut r = SVC_KEEP.lock(); sp.read(f.rdi, &mut r.0[..n]); r.1 = n; }

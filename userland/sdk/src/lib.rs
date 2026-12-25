@@ -242,6 +242,23 @@ pub fn prefs_dir(app: &str) -> String { alloc::format!("{}/Library/Preferences/{
 
 struct Win { id: u32, generation: u32, w: u32, cv: Canvas }
 
+/// What the screen reader was told last, and whether something was drawn since `at` (ms since boot).
+struct Told { text: String, at: u64, stale: bool }
+/// Least time between two descriptions of a window. A label that changes with every frame needs no more.
+const TELL_GAP_MS: u64 = 50;
+
+impl Told {
+    fn tell(&mut self, id: u32, ui: &Ui, now: u64) {
+        if !self.stale || now < self.at + TELL_GAP_MS { return; }
+        (self.stale, self.at) = (false, now);
+        let text = ui.access_text();
+        if text == self.text { return; }
+        // Refused or not, the same again would get the same answer.
+        let _ = service(sysabi::SURF_ACCESS, id, text.as_bytes());
+        self.text = text;
+    }
+}
+
 fn submit(win: &mut Win, rects: &[(u16, u16, u16, u16)], f: Features) -> bool {
     if rects.is_empty() { return true; }
     let rects = if rects.len() > sysabi::SURF_RECTS_MAX { &[][..] } else { rects };
@@ -283,6 +300,7 @@ pub fn run<A: App>(app: &mut A) -> i32 {
     { let mut c = cx!(); app.lifecycle(&mut c, State::Running); after!(c); }
     let mut msg = [0u8; 64];
     let mut last_tick = 0u64;
+    let mut told = Told { text: String::new(), at: 0, stale: false };
     loop {
         // What the app asked for in its last callback.
         if cx_state.2 && parked.is_none() { ui.clear(); app.build(&mut ui); cx_state.2 = false; }
@@ -305,8 +323,10 @@ pub fn run<A: App>(app: &mut A) -> i32 {
         if ui.needs_draw() {
             let rects = ui.draw(&mut win.cv, &mut fonts, sysabi::SURF_RECTS_MAX);
             if !submit(&mut win, &rects, features) { ui.invalidate_all(); }
+            told.stale = features.access;
         }
         let now = uptime_ms();
+        told.tell(id, &ui, now);
         if now >= last_tick + 100 {
             last_tick = now;
             let mut c = cx!(); app.tick(&mut c, now); after!(c);

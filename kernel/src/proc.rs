@@ -143,6 +143,8 @@ struct Task {
     /// The app a task runs on behalf of: its grants, policy and data folders are looked up under this name (the
     /// program's own name for an app package; the parent's app for its children). Zero when `app` is false.
     appname: [u8; 16],
+    /// A person's service manager, which initd started (`agents::start`).
+    agent: bool,
     parent: u32, group: u32, prio: u8, wait: u32, cpu_limit: u64, tls: u64, svc: u8, hbase: u64,
     /// Pages of heap and mappings together the process may hold (`limit` `LIMIT_MEMORY`; 0: no limit of its own).
     mem_limit: u64,
@@ -364,7 +366,7 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
     Task { pid, uid, name: fixed(name), user: fixed(user), ruid: uid, suid: uid, ruser: fixed(user), suser: fixed(user), state: State::Ready, rsp: 0, cr3: paging::kernel_root(), kstack_top: 0,
         kstack: None, space: None, thread: false, out: [0; OUT], head: 0, tail: 0, ticks: 0, part: 0, io: [0; 4], started: TICKS.load(Ordering::Relaxed), code: 0,
         fault: (0, 0, 0), fault_ctx: (0, 0), fault_regs: [0; 15], image: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
-        nice: 0, vrun: 0, boost: 0, app: false, appname: [0; 16],
+        nice: 0, vrun: 0, boost: 0, app: false, appname: [0; 16], agent: false,
         parent: 0, group: pid, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, mem_limit: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
         heap: 0, mbox: [[0; sysabi::MSG_MAX + 4]; sysabi::MSG_DEPTH], mlen: [0; sysabi::MSG_DEPTH], mhead: 0, mcount: 0,
         notify_exit: false, exit_told: false, stop_note: 0, nudged: false, service: false, woke_tsc: 0, interactive: false,
@@ -458,7 +460,25 @@ static SVC_DETAIL: crate::klock::Mutex<([u8; sysabi::SVC_DETAIL_MAX], usize)> = 
 static SVC_KEEP: crate::klock::Mutex<([u8; sysabi::SVC_KEEP_MAX], usize)> = crate::klock::Mutex::new(([0; sysabi::SVC_KEEP_MAX], 0));
 /// The block of `services status <unit>`: the lines of that unit's details, or None if initd did not publish it.
 pub fn service_detail(unit: &str) -> Option<Vec<String>> {
-    let text = without_interrupts(|| { let r = SVC_DETAIL.lock(); String::from_utf8_lossy(&r.0[..r.1]).into_owned() });
+    detail_block(&without_interrupts(|| { let r = SVC_DETAIL.lock(); String::from_utf8_lossy(&r.0[..r.1]).into_owned() }), unit)
+}
+
+/// What the people's service managers published, one for each session there can be: whose it is (its pid), the unit
+/// table and the details. Fixed memory, as the system call that fills it may not use the heap.
+struct AgentReport { pid: u32, table: ([u8; sysabi::SVC_REPORT_MAX], usize), detail: ([u8; sysabi::SVC_DETAIL_MAX], usize) }
+static AGENT_REPORTS: crate::klock::Mutex<[AgentReport; crate::console::MAX_SESSIONS]> =
+    crate::klock::Mutex::new([const { AgentReport { pid: 0, table: ([0; sysabi::SVC_REPORT_MAX], 0), detail: ([0; sysabi::SVC_DETAIL_MAX], 0) } }; crate::console::MAX_SESSIONS]);
+/// The unit table of the service manager `agent`, empty until it said something.
+pub fn agent_report(agent: u32) -> String {
+    without_interrupts(|| AGENT_REPORTS.lock().iter().find(|r| r.pid == agent && agent != 0).map(|r| String::from_utf8_lossy(&r.table.0[..r.table.1]).into_owned())).unwrap_or_default()
+}
+/// The details of its unit `unit`.
+pub fn agent_detail(agent: u32, unit: &str) -> Option<Vec<String>> {
+    let text = without_interrupts(|| AGENT_REPORTS.lock().iter().find(|r| r.pid == agent && agent != 0).map(|r| String::from_utf8_lossy(&r.detail.0[..r.detail.1]).into_owned()))?;
+    detail_block(&text, unit)
+}
+
+fn detail_block(text: &str, unit: &str) -> Option<Vec<String>> {
     let head = format!("unit {}", unit);
     let mut lines = text.lines().skip_while(|l| *l != head);
     let first = lines.next()?;

@@ -13,6 +13,9 @@
 - Power: an assertion always ends with the program that held it. The kernel checks and limits what `powerd` asks for, and `powerd` asks again when something was busy; before, such a change was lost.
 - Fuzzing: targets for the USB class drivers, `powerd`, HEVC, AAC and text on the screen.
 - Tests: a `usb` suite with sticks that make every third command fail in one of five ways, on all three kinds of controller (a patch to QEMU adds the faults).
+- Performance: rounded rectangles fill the middle of each row at once. On the build machine Files is drawn in 1.7 ms instead of 5.8, with the same pixels.
+- Accessibility: the screen reader follows the keyboard through the controls of program windows: buttons, fields, lists, choices and menus. Apps built with the SDK need no change. What a person typed or keeps in a program is never logged.
+- Apps: SDK 1.3 selects part of a text, with Shift and the arrow keys, Home, End, Page Up and Page Down, or by dragging over it. Typing and pasting replace what is selected. Program windows get Shift and the paging keys since ABI 1.30.
 - Apps: SDK 1.2 has text areas, menus with shortcuts, choices, pictures and scroll bars. A click in a text field puts the caret where it was made. `run sdkpad` shows them.
 - Storage: a test of several programs working on the same files at once (`fsrace`).
 - Network: DHCPv6 for addresses and DNS servers, where an IPv6 router says a server gives them out. `net` shows the address. It is given back when the machine turns off.
@@ -23,7 +26,7 @@
 - Sessions: programs of someone who is not at the screen give up their memory first. When the person at the screen ran out, their own programs were swapped out as readily.
 - Kernel log: the first 512 lines, which tell how the machine started, are kept when the log is full. They were dropped first, so `log` and `diag` on a machine that had been up for a while, or was slow, no longer showed the boot.
 - Fuzzing: a target for netd's TCP/IP stack (smoltcp as netd configures it), clean in 1.75 million runs.
-- Task Manager: a Services tab lists the system services with their state, restarts and why each last ended. The admin restarts one there, after confirming.
+- Task Manager: a Services tab lists the system services and your own with their state, restarts and why each last ended. Details shows the rest. You start, stop and restart your own there, the admin all of them; stopping and restarting ask first.
 - Files: a program that reads while another saves waits about 30 % less (6.3 ms instead of 8.8 in QEMU). Reads that arrive during a write come right after it, not after the rest of the kernel's pass and its frame.
 - Services: initd now starts and supervises each person's own service manager, `agentd`, so a crash no longer leaves their services stopped until the next sign-in. Someone who takes over another person's shell gets theirs too, and signing out ends it with everything it started.
 - Kernel, DMA: AMD machines get the isolation Intel ones have. With an AMD IOMMU (AMD-Vi) each driver's device reaches only that driver's memory, and a device without a driver reaches none. A damaged IOMMU table now counts as an IOMMU that failed, so drivers stay off, where before it was treated as a machine without one. Tested in QEMU only.

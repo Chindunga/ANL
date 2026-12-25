@@ -84,7 +84,7 @@ pub enum Action {
     Selected(WidgetId, usize),
     /// ... or chosen (Enter, or a click on the row already selected).
     Activated(WidgetId, usize),
-    /// Ctrl-C (or Ctrl-X, which also cleared the field) in a text field: put this on the clipboard.
+    /// Ctrl-C (or Ctrl-X, which also took it out) in a text: what is selected, or else all of it, for the clipboard.
     Copy(String),
     /// Ctrl-V in a text field: the app reads the clipboard and calls [`Ui::insert`].
     Paste(WidgetId),
@@ -124,7 +124,9 @@ pub struct Ui {
     pub(crate) h: i32,
     pub(crate) widths: Widths,
     /// Where Up and Down in a text area keep to, in pixels from the start of a line.
-    goal: Option<f32>,
+    pub(crate) goal: Option<f32>,
+    /// The other end of what is selected in the text control that has the keyboard, in characters; the caret is one end.
+    pub(crate) anchor: Option<usize>,
     /// The scroll bar being dragged: its control, and where in the handle it was taken.
     pub(crate) drag: Option<(usize, i32)>,
     pub(crate) popup: Option<Popup>,
@@ -134,7 +136,7 @@ pub struct Ui {
 
 impl Ui {
     pub fn new(w: u32, h: u32, theme: Theme) -> Ui {
-        let mut u = Ui { widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), theme, w: w as i32, h: h as i32, goal: None, drag: None, popup: None, pointed: None };
+        let mut u = Ui { widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), theme, w: w as i32, h: h as i32, goal: None, anchor: None, drag: None, popup: None, pointed: None };
         u.invalidate_all();
         u
     }
@@ -156,7 +158,7 @@ impl Ui {
     pub fn text_view(&mut self, id: WidgetId, r: Rect, text: &str) -> WidgetId { self.add(id, Kind::TextArea { text: String::from(text), caret: 0, top: 0, editable: false }, r, "") }
 
     /// Removes every control (for a new screen in the same window).
-    pub fn clear(&mut self) { self.widgets.clear(); self.focus = None; self.pressed = None; self.drag = None; self.popup = None; self.invalidate_all(); }
+    pub fn clear(&mut self) { self.widgets.clear(); self.focus = None; self.anchor = None; self.pressed = None; self.drag = None; self.popup = None; self.invalidate_all(); }
 
     pub(crate) fn idx(&self, id: WidgetId) -> Option<usize> { self.widgets.iter().position(|w| w.id == id) }
     pub fn widget(&self, id: WidgetId) -> Option<&Widget> { self.idx(id).map(|i| &self.widgets[i]) }
@@ -182,23 +184,27 @@ impl Ui {
             Kind::TextArea { text, caret, top, .. } => { *text = String::from(s); (*caret, *top) = (0, 0); }
             _ => self.widgets[i].text = String::from(s),
         }
+        if self.focus == Some(i) { self.anchor = None; }
         self.touch(i);
     }
-    /// Inserts text at a text field's or area's caret (a paste). In a field, newlines become spaces.
+    /// What a control is called: a label's text, a button's caption, a text's or choice's placeholder. The screen reader
+    /// says it too, and for a list or a text to read it is the only name there is (1.3).
+    pub fn set_caption(&mut self, id: WidgetId, s: &str) {
+        let Some(i) = self.idx(id) else { return };
+        if self.widgets[i].text != s { self.widgets[i].text = String::from(s); self.touch(i); }
+    }
+    /// Inserts text at a text field's or area's caret, in place of what is selected there (a paste). In a field, newlines
+    /// become spaces.
     pub fn insert(&mut self, id: WidgetId, s: &str) -> bool {
         let Some(i) = self.idx(id) else { return false };
-        let (text, caret, many) = match &mut self.widgets[i].kind {
-            Kind::TextField { text, caret } => (text, caret, false),
-            Kind::TextArea { text, caret, editable: true, .. } => (text, caret, true),
+        let (at, many) = match &self.widgets[i].kind {
+            Kind::TextField { text, caret } => (byte_at(text, *caret), false),
+            Kind::TextArea { text, caret, editable: true, .. } => (byte_at(text, *caret), true),
             _ => return false,
         };
-        let at = byte_at(text, *caret);
         let clean: String = if many { s.replace("\r\n", "\n").chars().map(|c| if c == '\r' { '\n' } else if c == '\t' { ' ' } else { c }).collect() }
             else { s.chars().map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c }).collect() };
-        text.insert_str(at, &clean);
-        *caret += clean.chars().count();
-        self.reveal(i);
-        self.touch(i);
+        self.replace(i, self.selected_bytes(i).unwrap_or((at, at)), &clean);
         true
     }
     pub fn checked(&self, id: WidgetId) -> bool { matches!(self.widget(id), Some(Widget { kind: Kind::CheckBox { checked: true }, .. })) }
@@ -236,7 +242,7 @@ impl Ui {
     pub fn set_enabled(&mut self, id: WidgetId, on: bool) {
         let Some(i) = self.idx(id) else { return };
         self.widgets[i].enabled = on;
-        if !on && self.focus == Some(i) { self.focus = None; }
+        if !on && self.focus == Some(i) { (self.focus, self.anchor) = (None, None); }
         if !on { self.close_popup(); }
         self.touch(i);
     }
@@ -246,7 +252,7 @@ impl Ui {
     pub fn focus(&mut self, id: Option<WidgetId>) -> bool {
         let to = match id { Some(id) => match self.idx(id) { Some(i) if self.widgets[i].focusable() => Some(i), _ => return false }, None => None };
         if to == self.focus { return false; }
-        self.goal = None;
+        (self.goal, self.anchor) = (None, None);
         self.close_popup();
         if let Some(o) = self.focus { self.touch(o); }
         self.focus = to;
@@ -282,11 +288,12 @@ impl Ui {
     }
 
     fn key(&mut self, k: Key, out: &mut Vec<Action>) {
-        if self.popup.is_some() { return self.popup_key(k, out); }
+        if self.popup.is_some() { return self.popup_key(k.plain(), out); }
+        let text = self.focus.is_some_and(|i| matches!(self.widgets[i].kind, Kind::TextField { .. } | Kind::TextArea { .. }));
+        let k = if text { k } else { k.plain() };
         // A menu's shortcut, unless it is one of the clipboard keys in a text.
         if let Key::Ctrl(c) = k {
-            let text = self.focus.is_some_and(|i| matches!(self.widgets[i].kind, Kind::TextField { .. } | Kind::TextArea { .. }));
-            if !(text && matches!(c, 'c' | 'x' | 'v')) { if let Some(a) = self.shortcut(c) { out.push(a); return; } }
+            if !(text && matches!(c, 'a' | 'c' | 'x' | 'v')) { if let Some(a) = self.shortcut(c) { out.push(a); return; } }
         }
         match k {
             Key::Tab => return self.move_focus(false, out),
@@ -297,7 +304,7 @@ impl Ui {
         let id = self.widgets[i].id;
         let rows = (self.widgets[i].rect.h / self.row_h()).max(1) as usize;
         let mut changed = true;
-        if matches!(self.widgets[i].kind, Kind::TextArea { .. }) { if self.area_key(i, k, out) { self.touch(i); } return; }
+        if matches!(self.widgets[i].kind, Kind::TextField { .. } | Kind::TextArea { .. }) { if self.text_key(i, k, out) { self.touch(i); } return; }
         match &mut self.widgets[i].kind {
             Kind::Button => match k {
                 Key::Enter | Key::Char(' ') => out.push(Action::Pressed(id)),
@@ -307,30 +314,15 @@ impl Ui {
                 Key::Enter | Key::Char(' ') => { *checked = !*checked; out.push(Action::Toggled(id, *checked)); }
                 _ => changed = false,
             },
-            Kind::TextField { text, caret } => {
-                let len = text.chars().count();
-                match k {
-                    Key::Char(c) if !c.is_control() => { text.insert(byte_at(text, *caret), c); *caret += 1; out.push(Action::Edited(id)); }
-                    Key::Backspace if *caret > 0 => { *caret -= 1; text.remove(byte_at(text, *caret)); out.push(Action::Edited(id)); }
-                    Key::Delete if *caret < len => { text.remove(byte_at(text, *caret)); out.push(Action::Edited(id)); }
-                    Key::Left => *caret = caret.saturating_sub(1),
-                    Key::Right => *caret = (*caret + 1).min(len),
-                    Key::Home => *caret = 0,
-                    Key::End => *caret = len,
-                    Key::Enter => { out.push(Action::Submitted(id)); changed = false; }
-                    Key::Ctrl('c') => { out.push(Action::Copy(text.clone())); changed = false; }
-                    Key::Ctrl('x') => { out.push(Action::Copy(core::mem::take(text))); *caret = 0; out.push(Action::Edited(id)); }
-                    Key::Ctrl('v') => { out.push(Action::Paste(id)); changed = false; }
-                    _ => changed = false,
-                }
-            }
             Kind::List { items, selected, top } => {
                 let n = items.len();
                 if n == 0 { return; }
-                let cur = *selected;
+                let (cur, page) = (*selected, (rows - 1).max(1));
                 let next = match k {
                     Key::Down => Some(cur.map_or(0, |s| (s + 1).min(n - 1))),
                     Key::Up => Some(cur.map_or(0, |s| s.saturating_sub(1))),
+                    Key::PageDown => Some(cur.map_or(0, |s| (s + page).min(n - 1))),
+                    Key::PageUp => Some(cur.map_or(0, |s| s.saturating_sub(page))),
                     Key::Home => Some(0),
                     Key::End => Some(n - 1),
                     Key::Enter => { if let Some(s) = cur { out.push(Action::Activated(id, s)); } return; }
@@ -363,7 +355,7 @@ impl Ui {
                 }
                 _ => changed = false,
             },
-            Kind::Label | Kind::Image { .. } | Kind::TextArea { .. } => changed = false,
+            Kind::Label | Kind::Image { .. } | Kind::TextField { .. } | Kind::TextArea { .. } => changed = false,
         }
         if changed { self.touch(i); }
     }
@@ -387,67 +379,20 @@ impl Ui {
             _ => None,
         }
     }
-    /// Scrolls a text area so that its caret shows.
-    pub(crate) fn reveal(&mut self, i: usize) {
+    /// How far Page Up and Page Down go: what shows, less a line to go on from.
+    pub(crate) fn page(&self, i: usize) -> usize { self.extent(i).map_or(1, |e| (e.1 - 1).max(1)) }
+    /// Scrolls a text area that is edited so that its caret shows.
+    pub(crate) fn reveal(&mut self, i: usize) { self.show(i, false); }
+    /// The same for one that is only read, where the caret is an end of what is selected.
+    pub(crate) fn follow(&mut self, i: usize) { self.show(i, true); }
+    fn show(&mut self, i: usize, always: bool) {
         let (ls, rows) = match self.widgets[i].kind { Kind::TextArea { .. } => (self.area_lines(i), self.area_shape(i).1), _ => return };
         let Kind::TextArea { text, caret, top, editable } = &mut self.widgets[i].kind else { return };
-        if *editable {
+        if *editable || always {
             let l = area::line_of(&ls, byte_at(text, *caret));
             *top = (*top).clamp((l + 1).saturating_sub(rows), l);
         }
         *top = (*top).min(ls.len().saturating_sub(rows));
-    }
-
-    /// A key in a text area; true if something changed.
-    fn area_key(&mut self, i: usize, k: Key, out: &mut Vec<Action>) -> bool {
-        let max = self.area_shape(i).0;
-        let goal = self.goal.take();
-        let widths = &self.widths;
-        let id = self.widgets[i].id;
-        let Kind::TextArea { text, caret, editable, .. } = &mut self.widgets[i].kind else { return false };
-        if !*editable {
-            let far = isize::MAX / 2;
-            match k {
-                Key::Up => return self.scroll(id, -1),
-                Key::Down => return self.scroll(id, 1),
-                Key::Home => return self.scroll(id, -far),
-                Key::End => return self.scroll(id, far),
-                Key::Ctrl('c') => out.push(Action::Copy(text.clone())),
-                _ => {}
-            }
-            return false;
-        }
-        let mut at = byte_at(text, *caret);
-        let before = (at, text.len());
-        match k {
-            Key::Char(c) if !c.is_control() => { text.insert(at, c); at += c.len_utf8(); }
-            Key::Enter => { text.insert(at, '\n'); at += 1; }
-            Key::Backspace => if let Some(c) = text[..at].chars().next_back() { at -= c.len_utf8(); text.remove(at); },
-            Key::Delete => if at < text.len() { text.remove(at); },
-            Key::Left => at -= text[..at].chars().next_back().map_or(0, char::len_utf8),
-            Key::Right => at += text[at..].chars().next().map_or(0, char::len_utf8),
-            Key::Up | Key::Down | Key::Home | Key::End => {
-                let ls = area::lines(text, max, widths);
-                let l = area::line_of(&ls, at);
-                let x = goal.unwrap_or_else(|| widths.sum(&text[ls[l].0..at]));
-                at = match k {
-                    Key::Home => ls[l].0,
-                    Key::End => area::end_of(text, &ls, l),
-                    Key::Up if l == 0 => 0,
-                    Key::Down if l + 1 == ls.len() => text.len(),
-                    _ => { self.goal = Some(x); area::at_x(text, &ls, if k == Key::Up { l - 1 } else { l + 1 }, x, widths) }
-                };
-            }
-            Key::Ctrl('c') => out.push(Action::Copy(text.clone())),
-            Key::Ctrl('x') => { out.push(Action::Copy(core::mem::take(text))); at = 0; }
-            Key::Ctrl('v') => out.push(Action::Paste(id)),
-            _ => {}
-        }
-        if (at, text.len()) == before { return false; }
-        if text.len() != before.1 { out.push(Action::Edited(id)); }
-        *caret = text[..at].chars().count();
-        self.reveal(i);
-        true
     }
 
     fn pointer(&mut self, x: i32, y: i32, phase: Phase, out: &mut Vec<Action>) {
@@ -466,14 +411,8 @@ impl Ui {
                 if matches!(self.widgets[i].kind, Kind::Choice { .. }) { return self.press_popup_owner(i, x); }
                 self.pressed = Some(i);
                 let r = self.widgets[i].rect;
-                let (row_h, line_h) = (self.row_h(), self.line_h());
-                let ls = self.area_lines(i);
-                let widths = &self.widths;
+                let row_h = self.row_h();
                 match &mut self.widgets[i].kind {
-                    Kind::TextArea { text, caret, top, editable: true } => {
-                        let l = (*top + ((y - r.y - AREA_TOP) / line_h).max(0) as usize).min(ls.len() - 1);
-                        *caret = text[..area::at_x(text, &ls, l, (x - r.x - AREA_PAD) as f32, widths)].chars().count();
-                    }
                     Kind::List { items, selected, top } => {
                         let row = *top + ((y - r.y) / row_h).max(0) as usize;
                         if row < items.len() {
@@ -481,11 +420,7 @@ impl Ui {
                             else { *selected = Some(row); out.push(Action::Selected(id, row)); }
                         }
                     }
-                    Kind::TextField { text, caret } => {
-                        let shift = field_shift(widths.sum(&text[..byte_at(text, *caret)]), r.w as f32);
-                        let line = [(0, text.len())];
-                        *caret = text[..area::at_x(text, &line, 0, (x - r.x) as f32 - FIELD_PAD + shift, widths)].chars().count();
-                    }
+                    Kind::TextField { .. } | Kind::TextArea { .. } => self.point_text(i, x, y, false),
                     _ => {}
                 }
                 self.touch(i);
@@ -501,7 +436,8 @@ impl Ui {
                     _ => {}
                 }
             }
-            Phase::Move => {}
+            // Text is selected by dragging over it.
+            Phase::Move => if let Some(i) = self.pressed { self.point_text(i, x, y, true); },
         }
     }
 
@@ -589,6 +525,11 @@ impl Ui {
                 // The text scrolls so that the caret stays in view.
                 let at = fonts.measure(Face::Regular, size, &text[..byte_at(text, *caret)], 0.0);
                 let shift = field_shift(at, ww);
+                if let Some((a, b)) = self.selected_bytes(i) {
+                    let (a, b) = (fonts.measure(Face::Regular, size, &text[..a], 0.0), fonts.measure(Face::Regular, size, &text[..b], 0.0));
+                    let left = x + FIELD_PAD - shift;
+                    cv.fill_rect((left + a) as i32, (y + 5.0) as i32, (left + b) as i32 - (left + a) as i32, (hh - 10.0) as i32, pal.accent, MARK);
+                }
                 if text.is_empty() && !focused { fonts.draw(cv, Face::Regular, size, x + FIELD_PAD, mid, &w.text, pal.dim, 1.0, 0.0); }
                 else { fonts.draw(cv, Face::Regular, size, x + FIELD_PAD - shift, mid, text, fg, 1.0, 0.0); }
                 if focused { cv.fill_rect((x + FIELD_PAD + at - shift) as i32, (y + 5.0) as i32, 2, (hh - 10.0) as i32, pal.accent, 1.0); }
@@ -619,7 +560,16 @@ impl Ui {
                 let base = |k: usize| y + (AREA_TOP + (k - top) as i32 * line_h) as f32 + line_h as f32 * 0.5 + size * 0.36;
                 let left = x + AREA_PAD as f32;
                 if text.is_empty() && !focused { fonts.draw(cv, Face::Regular, size, left, base(*top), &w.text, pal.dim, 1.0, 0.0); }
-                for (k, l) in ls.iter().enumerate().skip(*top).take(rows) { fonts.draw(cv, Face::Regular, size, left, base(k), &text[l.0..l.1], fg, 1.0, 0.0); }
+                let sel = self.selected_bytes(i);
+                for (k, l) in ls.iter().enumerate().skip(*top).take(rows) {
+                    if let Some((a, b)) = sel.filter(|s| s.0 <= l.1 && s.1 > l.0) {
+                        let x0 = left + fonts.measure(Face::Regular, size, &text[l.0..a.max(l.0)], 0.0);
+                        // A line that ends within it is marked a little past its end, so that empty ones show too.
+                        let x1 = left + fonts.measure(Face::Regular, size, &text[l.0..b.min(l.1)], 0.0) + if b > l.1 { size * 0.4 } else { 0.0 };
+                        cv.fill_rect(x0 as i32, w.rect.y + AREA_TOP + (k - top) as i32 * line_h, x1 as i32 - x0 as i32, line_h, pal.accent, MARK);
+                    }
+                    fonts.draw(cv, Face::Regular, size, left, base(k), &text[l.0..l.1], fg, 1.0, 0.0);
+                }
                 let at = byte_at(text, *caret);
                 let l = area::line_of(&ls, at);
                 if focused && *editable && (*top..*top + rows).contains(&l) {
@@ -653,15 +603,17 @@ impl Ui {
     }
 }
 
+/// How strongly what is selected is tinted.
+const MARK: f32 = 0.35;
 /// Between a text field's edge and its text.
 pub(crate) const FIELD_PAD: f32 = 8.0;
 /// A text area's lines at the usual text size, and the room around them.
 const LINE: f32 = 20.0;
-const AREA_PAD: i32 = 8;
-const AREA_TOP: i32 = 6;
+pub(crate) const AREA_PAD: i32 = 8;
+pub(crate) const AREA_TOP: i32 = 6;
 
 /// How far a text field's text moves left so that a caret `at` pixels into it shows.
-fn field_shift(at: f32, w: f32) -> f32 { (at - (w - 2.0 * FIELD_PAD)).max(0.0) }
+pub(crate) fn field_shift(at: f32, w: f32) -> f32 { (at - (w - 2.0 * FIELD_PAD)).max(0.0) }
 
 /// Draws only between `x0` and `x1` from here on; returns what was drawn to before.
 fn narrow(cv: &mut Canvas, x0: i32, x1: i32) -> (usize, usize, usize, usize) {
@@ -823,6 +775,105 @@ mod tests {
         assert_eq!(key(&mut u, Key::Ctrl('x')).len(), 2);
         assert_eq!((u.text(1), caret(&u, 1)), ("", (0, 0)));
         for k in [Key::Up, Key::Down, Key::Home, Key::End, Key::Left, Key::Right, Key::Backspace, Key::Delete] { assert!(key(&mut u, k).is_empty()); }
+    }
+
+    #[test]
+    fn text_is_selected_with_shift() {
+        use crate::event::Way;
+        let mut u = ui();
+        u.focus(Some(1));
+        u.insert(1, "héllo wörld");
+        assert_eq!((u.selection(1), u.selected_text(1)), (None, ""));
+        for _ in 0..5 { key(&mut u, Key::Select(Way::Left)); }
+        assert_eq!((u.selection(1), u.selected_text(1)), (Some((6, 11)), "wörld"));
+        assert_eq!(key(&mut u, Key::Ctrl('c')), vec![Action::Copy("wörld".into())]);
+        assert_eq!(u.selected_text(1), "wörld", "copying leaves it selected");
+        // Typing replaces it, also with as much as it was; Backspace and Delete take only it.
+        assert_eq!(key(&mut u, Key::Char('W')), vec![Action::Edited(1)]);
+        assert_eq!((u.text(1), u.selection(1)), ("héllo W", None));
+        key(&mut u, Key::Select(Way::Left));
+        assert_eq!(key(&mut u, Key::Char('w')), vec![Action::Edited(1)]);
+        for (k, left) in [(Key::Backspace, "o w"), (Key::Delete, "")] {
+            key(&mut u, if k == Key::Backspace { Key::Home } else { Key::End });
+            for _ in 0..4 { key(&mut u, Key::Select(if k == Key::Backspace { Way::Right } else { Way::Left })); }
+            assert_eq!(key(&mut u, k), vec![Action::Edited(1)]);
+            assert_eq!(u.text(1), left);
+        }
+        // Without Shift, Left and Right go to that end of it, and nothing is selected.
+        u.insert(1, "abcdef");
+        key(&mut u, Key::Left);
+        for _ in 0..3 { key(&mut u, Key::Select(Way::Left)); }
+        assert_eq!(u.selected_text(1), "cde");
+        key(&mut u, Key::Left);
+        key(&mut u, Key::Char('1'));
+        assert_eq!(u.text(1), "ab1cdef");
+        key(&mut u, Key::Select(Way::End));
+        assert_eq!(key(&mut u, Key::Ctrl('x')), vec![Action::Copy("cdef".into()), Action::Edited(1)]);
+        assert_eq!(u.text(1), "ab1");
+        // All of it, and a paste in its place. Another control's focus ends it.
+        assert!(key(&mut u, Key::Ctrl('a')).is_empty());
+        assert_eq!(u.selection(1), Some((0, 3)));
+        u.insert(1, "new");
+        assert_eq!((u.text(1), u.selection(1)), ("new", None));
+        assert!(u.select_text(1, 0, 2) && u.selected_text(1) == "ne");
+        key(&mut u, Key::Tab);
+        u.focus(Some(1));
+        assert_eq!(u.selection(1), None);
+        assert!(u.select_text(1, 5, 9) && u.selection(1).is_none(), "past the end");
+        assert!(!u.select_text(2, 0, 1), "a button has no text to select");
+        // A list takes the key without Shift.
+        u.focus(Some(5));
+        assert_eq!(key(&mut u, Key::Select(Way::Down)), vec![Action::Selected(5, 0)]);
+        assert_eq!(key(&mut u, Key::PageDown), vec![Action::Selected(5, 2)]);
+    }
+
+    #[test]
+    fn text_is_selected_by_dragging() {
+        let mut u = Ui::new(320, 200, Theme::default());
+        // Before it was drawn each character counts 7.5 pixels. Three lines of 20 show, from y 16.
+        let t: String = (0..10).map(|n| alloc::format!("line {n}\n")).collect();
+        u.text_view(1, Rect::new(10, 10, 226, 72), &t);
+        point(&mut u, 18 + 15, 20, Phase::Down);
+        assert_eq!(u.selection(1), None);
+        assert!(point(&mut u, 18 + 30, 40, Phase::Move).is_empty());
+        assert_eq!(u.selected_text(1), "ne 0\nline");
+        // Up past its start, and below the area: it scrolls along, a line at a time.
+        point(&mut u, 18, 20, Phase::Move);
+        assert_eq!(u.selected_text(1), "li");
+        for _ in 0..3 { point(&mut u, 18, 300, Phase::Move); point(&mut u, 19, 86, Phase::Move); }
+        assert_eq!(caret(&u, 1), (70, 8), "the last line");
+        for _ in 0..20 { point(&mut u, 300, 5, Phase::Move); }
+        assert_eq!(caret(&u, 1), (6, 0));
+        assert_eq!(u.selected_text(1), "ne 0");
+        point(&mut u, 300, 5, Phase::Up);
+        point(&mut u, 18, 40, Phase::Move);
+        assert_eq!(u.selected_text(1), "ne 0", "let go");
+        assert_eq!(key(&mut u, Key::Ctrl('c')), vec![Action::Copy("ne 0".into())]);
+        assert!(key(&mut u, Key::Ctrl('x')).is_empty() && key(&mut u, Key::Char('x')).is_empty());
+        assert_eq!(u.text(1), t);
+        key(&mut u, Key::PageDown);
+        assert_eq!((caret(&u, 1), u.selected_text(1)), ((6, 2), "ne 0"), "it scrolls and stays selected");
+        click(&mut u, 18, 20);
+        assert_eq!(u.selection(1), None);
+        // In a field that is edited, from right to left.
+        u.text_field(2, Rect::new(10, 100, 200, 28), "");
+        u.set_text(2, "some words");
+        point(&mut u, 10 + 8 + 75, 110, Phase::Down);
+        point(&mut u, 10 + 8 + 37, 110, Phase::Move);
+        assert_eq!((u.selected_text(2), u.selection(1)), ("words", None));
+        // An area, with Shift: down a line, then a page.
+        u.text_area(3, Rect::new(10, 130, 226, 66), "");
+        u.set_text(3, &t);
+        u.focus(Some(3));
+        use crate::event::Way;
+        key(&mut u, Key::Select(Way::Down));
+        assert_eq!(u.selection(3), Some((0, 7)));
+        key(&mut u, Key::Select(Way::PageDown));
+        assert_eq!(u.selection(3), Some((0, 14)));
+        key(&mut u, Key::Select(Way::Up));
+        assert_eq!(u.selection(3), Some((0, 7)));
+        key(&mut u, Key::PageUp);
+        assert_eq!((caret(&u, 3), u.selection(3)), ((0, 0), None));
     }
 
     #[test]
@@ -995,6 +1046,40 @@ mod tests {
             let mut o = alloc::format!("P6 320 200 255\n").into_bytes();
             for c in &cv.px { o.extend([(c >> 16) as u8, (c >> 8) as u8, *c as u8]); }
             std::fs::write(f, o).unwrap();
+        }
+    }
+
+    #[test]
+    fn what_is_selected_is_marked() {
+        let (mut u, mut fonts) = (Ui::new(320, 200, Theme::default()), fonts());
+        let mut cv = Canvas::new(320, 200, 0);
+        u.text_field(1, Rect::new(10, 10, 300, 28), "");
+        u.text_area(2, Rect::new(10, 50, 300, 92), "");
+        for id in [1, 2] { u.set_text(id, "Some words"); }
+        u.insert(2, "The first line, which is longer than the area is wide\n\nand another\n");
+        for (id, from, to) in [(1, 5, 10), (2, 4, 66)] {
+            // From the top, which shows the caret in its fourth line.
+            for at in [0, to] { u.select_text(id, at, at); }
+            u.draw(&mut cv, &mut fonts, 16);
+            let before = cv.px.clone();
+            u.select_text(id, from, to);
+            assert_eq!(u.draw(&mut cv, &mut fonts, 16).len(), 1);
+            let r = u.widget(id).unwrap().rect;
+            let marked: Vec<(i32, i32)> = (0..before.len()).filter(|&i| cv.px[i] != before[i]).map(|i| ((i % 320) as i32, (i / 320) as i32)).collect();
+            assert!(marked.iter().all(|&(x, y)| r.contains(x, y)) && marked.len() > 500, "{} pixels", marked.len());
+            if id == 2 {
+                // Four lines of 20: the first from its fifth letter, the empty third at its start, the last to its end.
+                let at = |x: i32, line: i32| cv.px[((r.y + AREA_TOP + 20 * line + 1) * 320 + x) as usize] != before[((r.y + AREA_TOP + 20 * line + 1) * 320 + x) as usize];
+                assert!(!at(r.x + AREA_PAD + 1, 0) && at(r.x + 60, 0) && at(r.x + AREA_PAD + 1, 1) && at(r.x + AREA_PAD + 1, 2) && !at(r.x + 60, 2) && at(r.x + AREA_PAD + 1, 3) && !at(r.x + 200, 3));
+                if let Ok(f) = std::env::var("APPKIT_MARK_SHOT") {
+                    let mut o = alloc::format!("P6 320 200 255\n").into_bytes();
+                    for c in &cv.px { o.extend([(c >> 16) as u8, (c >> 8) as u8, *c as u8]); }
+                    std::fs::write(f, o).unwrap();
+                }
+            }
+            u.select_text(id, to, to);
+            u.draw(&mut cv, &mut fonts, 16);
+            assert!(cv.px == before, "nothing is left of it");
         }
     }
 

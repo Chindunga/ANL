@@ -68,7 +68,7 @@ services it starts. The boot log shows:
 | unit details | `svc_report` kind `SVC_DETAIL` (ABI 1.19, at most 16 KiB) | `services status <unit>` |
 | at most 24 children | `INIT_MAX_CHILDREN` (other processes: `MAX_CHILDREN`, 8) | one more start fails and counts as a failed start under the restart policy |
 | learn about exits | `wait` flag `WNOTIFY` (ABI 1.5): the kernel sends `exit <pid>` from pid 0 when a child ends; `wait(0, WNOHANG)` collects it | no polling; a 1 s safety wake-up in case a notice was dropped (full queue) |
-| publish state | `svc_report` (0x98, ABI 1.5, initd only): the unit table, at most 2048 bytes | `services` shows it |
+| publish state | `svc_report` (0x98, ABI 1.5, initd, and agentd for its person's units): the unit table, at most 2048 bytes | `services` shows it |
 | messages with a trusted sender | `msg_send`/`msg_recv`; the kernel stamps the sender pid | a service cannot report `ready` or ask for a connection as another process |
 | hardware capabilities (`mem:`, `irq:`, `io:`) | none at spawn | refused at load; user-mode drivers stay with the kernel's driver host (`kernel/src/udrv.rs`), which already restarts them |
 | channels for endpoints | none | a grant is an introduction (below) |
@@ -185,8 +185,10 @@ endpoints, so their requests wait); a service that has failed (budget spent, res
 stops its hard dependents, which are marked `blocked`, never left half-connected, and start again once it
 is back.
 
-The Task Manager's Services tab shows the same table and refreshes it every second. Anyone may look; Restart
-(pressed twice, to confirm) works for the admin only, which the kernel checks again.
+The Task Manager's Services tab shows the same table and refreshes it every second, with the person's own services
+(below) first, marked "yours". Details shows what `services status` says about the selected one. Restart and Stop work
+when pressed twice, to confirm, and Start at once: for the system's services the admin's only, for their own anyone's.
+The kernel checks both again. The keys are Enter (restart), S (stop or start) and Space (details).
 
 ## Per-user services (agentd)
 
@@ -204,7 +206,8 @@ end with it. It goes on through a `services reload`; the new initd takes over wh
 the kernel ends agentd and what it started.
 
 There is one agentd per person: it listens on the private name `agentd.<uid>`, which only that person and
-the admin can reach, and a second copy finds the name taken and ends. The kernel lets agentd, a system
+the admin can reach, and a second copy finds the name taken and ends. agentd publishes its units with `svc_report` as initd does, kept apart for each session, and takes requests from the
+kernel, which passes on what the person asks in the Task Manager. The kernel lets agentd, a system
 program, read that one folder of the person's Library (programs are otherwise kept out of `~/Library`).
 `agents` talks to it:
 

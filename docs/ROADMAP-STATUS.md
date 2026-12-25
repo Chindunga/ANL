@@ -909,8 +909,6 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
     - a person's own unit run by agentd: restarted twice with its state, then shown and stopped with `agents`.
 
 Not yet:
-- the desktop panel (Task Manager, Services) shows initd's units and restarts them; a person's own units, starting,
-  stopping and the details stay in the terminal;
 - health checks prove the message loop runs, not that the work is correct.
 
 ## Phase 5, §10.4: Power management
@@ -1048,6 +1046,7 @@ Status of each work item:
 - **Controls:**
   - label, button, text field (clipboard keys), check box and list;
   - since SDK 1.2 text areas, menus with shortcuts, choices, images, and scroll bars on lists and text areas;
+  - since SDK 1.3 selecting part of a text, with Shift and the keys that move or by dragging, and paging keys;
   - Tab focus order;
   - drawn by damage.
 - **Files:** `fs::read`, `write`, `list` and `home`, plus the file dialog (open and save) in the app's own
@@ -1058,17 +1057,18 @@ Status of each work item:
   samples of its own.
 - **Clipboard:** `copy` and `paste`.
 - **Appearance:** dark, accent, animations and scale, followed on every focus gain.
+- **Screen reader (2026-12-25, SDK 1.3, ABI 1.30):** the runner describes the controls to the desktop, whose tree has them
+  ([ACCESSIBILITY.md](ACCESSIBILITY.md#accessibility-tree)).
 - **Documentation:** SDK.md, the template (`userland/sdk/template`, built with every image) and the samples
   `sdkdemo` and `sdkpad`.
 - **Compatibility tests:**
-  - `appkit/tests/api_v1.rs` pins the 1.0 and 1.2 interfaces, signature by signature.
+  - `appkit/tests/api_v1.rs` pins the 1.0, 1.2 and 1.3 interfaces, signature by signature.
   - `compat::Features` maps the ABI to the services offered, with fallbacks on older systems.
   - The QEMU display suite (`sdk_app`) runs sdkdemo's own checks, then drives it as a person would, and
     sdkpad after it (`sdk_pad`).
 
 Not yet:
-- selecting part of a text, and text in several styles;
-- an accessibility tree (§11.4);
+- text in several styles;
 - bindings for languages other than Rust.
 
 ## Phase 6, §11.3: Desktop fundamentals
@@ -1183,6 +1183,10 @@ Not yet:
 
 Speech output since 2026-12-23: `speechd` under initd speaks the reader's announcements on the HD Audio card
 (English, formant synthesizer, QEMU tested bit for bit). See [ACCESSIBILITY.md](ACCESSIBILITY.md#screen-reader).
+
+Program windows since 2026-12-25: the tree and the reader have the controls of apps built with the SDK (`SURF_ACCESS`,
+ABI 1.30). Host tests in `appkit`, `gfx/tests/access.rs` and the `deskipc` fuzz target; the QEMU suite goes through
+`sdkpad` with the keys (`accessible_app`) and checks that what was chosen is not in the log.
 
 ## Phase 7, §12: Packages, updates and the developer ecosystem
 

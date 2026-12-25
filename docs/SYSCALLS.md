@@ -1,4 +1,4 @@
-# System calls (ABI 1.29)
+# System calls (ABI 1.30)
 
 Generated from `abi/syscall.rs` by `tools/abidoc` (`cargo run -p aurora-abidoc > docs/SYSCALLS.md`); do not edit by hand.
 `cargo test -p aurora-abidoc` fails when this file is out of date.
@@ -60,7 +60,7 @@ a negative errno (two's complement) on failure: see `is_error`.
 | `0x95` | `shm_unlink` | `name, len` | memory | any process | `memory` | remove a shared object's name; its pages are freed when the last mapping goes |
 | `0x96` | `mem_stat` | `which` | memory | any process | always allowed | 0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages, 8 caller pages in swap, 9 swap bytes, 10 swap-ins, 11 caller huge pages, 12 pages reclaimed under pressure, 13 pages on disk, 14 disk reads, 15 disk writes, 16 TLB shootdowns, 23-28 block cache hits, misses, blocks read ahead, read-ahead used, blocks held, device read requests, 29-31 service requests served, deferred to the next pass, asynchronous answers delivered, 32-34 server wake-ups measured, average and worst wake-to-run latency in microseconds, 35 busy CPUs preempted for a woken server, 36 kernel doorbell rings |
 | `0x97` | `pageout` | `addr, len, flags` | memory | any process | `memory` | compress idle anonymous pages of the caller into the in-memory swap, returns pages moved |
-| `0x98` | `svc_report` | `ptr, len, kind` | service | any process | `service` | service manager only: publish the unit table that `services` shows (kind 0, at most 2048 bytes, ABI 1.5) or the per-unit details of `services status` (kind 1, at most 16384 bytes, ABI 1.19), or keep bytes for the service manager that comes after it (kind 2, at most 32768 bytes) and read them back (kind 3; both ABI 1.27) |
+| `0x98` | `svc_report` | `ptr, len, kind` | service | any process | `service` | service managers only: publish the unit table that `services` shows (kind 0, at most 2048 bytes, ABI 1.5) or the per-unit details of `services status` (kind 1, at most 16384 bytes, ABI 1.19); initd alone: keep bytes for the service manager that comes after it (kind 2, at most 32768 bytes) and read them back (kind 3; both ABI 1.27) |
 | `0x99` | `sigaction` | `sig, handler, trampoline` | process | any process | `signal` | set a signal handler (0 default, 1 ignore); the kernel enters trampoline(sig, handler, frame) on the caller's stack; returns the old handler (ABI 1.5) |
 | `0x9a` | `sigreturn` | `frame` | process | any process | always allowed | end a signal handler and resume where the signal arrived; a call it interrupted returns Intr (ABI 1.5) |
 | `0x9b` | `setpgid` | `pid, pgid` | process | any process | `signal` | move the caller or one of its children into a process group of the same session (ABI 1.5) |

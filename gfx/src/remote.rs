@@ -51,6 +51,8 @@ pub enum Cmd {
     /// The program of surface `id` (`prog`, its program name) stopped: `why` (a fault, out of memory, a panic).
     /// Comes before its `SurfaceGone`; the desktop offers to reopen it.
     AppCrashed { id: u32, prog: String, why: String },
+    /// ABI 1.30: what is in the window of surface `id`, for the screen reader.
+    SurfaceAccess { id: u32, text: String },
     /// ABI 1.23: the program of surface `id` takes the file dropped with `token`; the answer is `ok <path>`.
     DropTake { id: u32, token: u32 },
     /// An extended display `w` x `h` right of the primary output (`side`: 0 right, 1 left, 2 above, 3 below; compositor::Side), or 0 x 0 when it went
@@ -136,6 +138,7 @@ impl Wire for Key {
             CycleWindow(b) => { w.u8(20); b.put(w); }
             CloseWindow => { w.u8(21); } MaximizeWindow => { w.u8(22); }
             Zoom(z) => { w.u8(23); z.put(w); }
+            Shift(d) => { w.u8(24); w.u8(*d as u8); }
         }
     }
     fn get(r: &mut R) -> Option<Self> {
@@ -144,6 +147,7 @@ impl Wire for Key {
             0 => Char(r.get()?), 1 => Backspace, 2 => Enter, 3 => Escape, 4 => Up, 5 => Down, 6 => Left, 7 => Right, 8 => Tab, 9 => BackTab,
             10 => Home, 11 => End, 12 => PageUp, 13 => PageDown, 14 => Delete, 15 => Ctrl(r.get()?), 16 => ToggleFind, 17 => Lock,
             18 => TaskManager, 19 => FocusShelf, 20 => CycleWindow(r.get()?), 21 => CloseWindow, 22 => MaximizeWindow, 23 => Zoom(r.get()?),
+            24 => { use crate::desktop::Way as D; Shift(*[D::Up, D::Down, D::Left, D::Right, D::Home, D::End, D::PageUp, D::PageDown].get(r.u8()? as usize)?) }
             _ => return None,
         })
     }
@@ -200,6 +204,7 @@ impl Wire for Cmd {
             Cmd::MediaInfo(m) => { w.u8(28); m.put(w); }
             Cmd::GpuLayers(on) => { w.u8(30); on.put(w); }
             Cmd::NetState(s) => { w.u8(31); w.u8(*s); }
+            Cmd::SurfaceAccess { id, text } => { w.u8(32); id.put(w); text.put(w); }
         }
     }
     fn get(r: &mut R) -> Option<Self> {
@@ -219,7 +224,7 @@ impl Wire for Cmd {
             22 => Cmd::ClipGet(r.get()?), 23 => Cmd::Appearance(r.get()?),
             24 => Cmd::OpenFile { id: r.get()?, path: r.get()? },
             25 => Cmd::AppCrashed { id: r.get()?, prog: r.get()?, why: r.get()? },
-            26 => Cmd::DropTake { id: r.get()?, token: r.get()? },
+            26 => Cmd::DropTake { id: r.get()?, token: r.get()? }, 32 => Cmd::SurfaceAccess { id: r.get()?, text: r.get()? },
             27 => Cmd::Extend { w: r.get()?, h: r.get()?, side: r.u8()? },
             29 => {
                 let n = r.u8()? as usize;
@@ -293,6 +298,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::ClipSet { id, text } => { o.answer = d.clip_set(id, text); Redraw::None }
         Cmd::ClipGet(id) => { o.answer = d.clip_get(id); Redraw::None }
         Cmd::Appearance(id) => { o.answer = d.appearance(id); Redraw::None }
+        Cmd::SurfaceAccess { id, text } => { let (a, r) = d.surface_access(id, &text); o.answer = a; r }
         Cmd::OpenFile { id, path } => { let (a, r) = d.surface_open(id, &path, p); o.answer = a; r }
         Cmd::AppCrashed { id, prog, why } => { d.app_crashed(id, &prog, &why); Redraw::Full }
         Cmd::DropTake { id, token } => { o.answer = d.surface_drop(id, token); Redraw::None }
@@ -354,6 +360,7 @@ mod tests {
             Cmd::SurfaceNotify { id: 3, text: "Saved\nnotes.txt".into() }, Cmd::ClipSet { id: 3, text: "a\nb".into() }, Cmd::ClipGet(3),
             Cmd::Appearance(3), Cmd::OpenFile { id: 3, path: "/public/chime.wav".into() },
             Cmd::AppCrashed { id: 3, prog: "demo".into(), why: "a page fault".into() }, Cmd::DropTake { id: 3, token: 2 },
+            Cmd::SurfaceAccess { id: 3, text: "0 button 1 0 0 9 9 0 0\tOK\t\n".into() }, Cmd::Event(Event::Key(Key::Left.with_shift(true))), Cmd::Event(Event::Key(Key::PageDown.with_shift(true))),
         ];
         for c in cmds {
             let mut w = W::new(); c.put(&mut w);

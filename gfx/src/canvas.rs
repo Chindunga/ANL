@@ -99,9 +99,7 @@ impl Canvas {
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Color, a: f32) {
         let (cx0, cy0, cx1, cy1) = self.clip;
         for yy in y.max(cy0 as i32)..(y + h).min(cy1 as i32) {
-            for xx in x.max(cx0 as i32)..(x + w).min(cx1 as i32) {
-                self.blend(xx, yy, c, a);
-            }
+            self.span(yy, x.max(cx0 as i32), (x + w).min(cx1 as i32), c, a);
         }
     }
 
@@ -129,61 +127,69 @@ impl Canvas {
         }
     }
 
-    /// `shape` for a shape whose coverage is known inside two boxes of pixel centres (x0, y0, x1, y1): exactly 1
-    /// in `solid`, exactly 0 in `empty`. Those pixels skip the distance function, which is most of a large
-    /// rounded rectangle; the result is the same, pixel for pixel. (Under emulation every float operation costs,
-    /// and a window's body is a rounded rectangle filled and outlined on every redraw.)
-    fn shape_known(&mut self, bx: (f32, f32, f32, f32), sdf: impl Fn(f32, f32) -> f32, c: Color, a: f32,
-                   solid: (f32, f32, f32, f32), empty: (f32, f32, f32, f32)) {
+    /// Pixels `x0..x1` of row `y`, which are inside the clip, all with one colour and alpha.
+    fn span(&mut self, y: i32, x0: i32, x1: i32, c: Color, a: f32) {
+        if x1 <= x0 || a <= 0.0 { return; }
+        let at = y as usize * self.w;
+        let row = &mut self.px[at + x0 as usize..at + x1 as usize];
+        if a >= 1.0 { return row.fill(c); }
+        // Neighbours mostly have the same colour, so the last answer mostly serves.
+        let (mut was, mut is) = (row[0], mix(row[0], c, a));
+        for p in row {
+            if *p != was { (was, is) = (*p, mix(*p, c, a)); }
+            *p = is;
+        }
+    }
+
+    /// Draws by the distance to the edge of a rounded rectangle, up to `out` pixels outside it: `alpha` says how much
+    /// of the row's `color` each distance gets, which from `deep` pixels inside on is always `within`. Only corners need
+    /// a distance for every pixel: along a straight side it is one for the row, or the same in each row. The result is
+    /// what a distance for every pixel gives. (Under emulation every float operation costs, and windows and cards are
+    /// filled, outlined and shaded on every redraw.)
+    fn rrect(&mut self, (x, y, w, h, r): (f32, f32, f32, f32, f32), out: f32, color: impl Fn(f32) -> Color, alpha: impl Fn(f32) -> f32, deep: f32, within: f32) {
         let (cx0, cy0, cx1, cy1) = self.clip;
-        let y0 = floorf(bx.1).max(cy0 as f32) as i32;
-        let y1 = ceilf(bx.3).min(cy1 as f32) as i32;
-        let x0 = floorf(bx.0).max(cx0 as f32) as i32;
-        let x1 = ceilf(bx.2).min(cx1 as f32) as i32;
-        // Wholly outside the clip (or empty): nothing to draw, and the bounds below would be inverted.
+        let y0 = floorf(y - out).max(cy0 as f32) as i32;
+        let y1 = ceilf(y + h + out).min(cy1 as f32) as i32;
+        let x0 = floorf(x - out).max(cx0 as f32) as i32;
+        let x1 = ceilf(x + w + out).min(cx1 as f32) as i32;
         if x1 <= x0 || y1 <= y0 { return; }
-        // The columns whose centres lie in [lo, hi], within x0..x1.
-        let cols = |lo: f32, hi: f32| -> (i32, i32) {
-            if hi < lo { return (x0, x0); }
-            let a = (ceilf(lo - 0.5) as i32).clamp(x0, x1);
-            let b = ((floorf(hi - 0.5) as i32) + 1).clamp(a, x1);
-            (a, b)
-        };
+        // A little deeper than needed, so that rounding cannot matter.
+        let deep = deep + 1.0 / 64.0;
+        let rr = r.min(w * 0.5).min(h * 0.5).max(0.0);
+        // What the pixels left and right of the span get, the same in every row clear of the corners.
+        let mut sides: Vec<f32> = Vec::new();
         for py in y0..y1 {
             let fy = py as f32 + 0.5;
-            let (s0, s1) = if fy >= solid.1 && fy <= solid.3 { cols(solid.0, solid.2) } else { (x0, x0) };
-            let (e0, e1) = if fy >= empty.1 && fy <= empty.3 { cols(empty.0, empty.2) } else { (x0, x0) };
-            let mut px = x0;
-            while px < x1 {
-                if px >= s0 && px < s1 { for q in px..s1 { self.blend(q, py, c, a); } px = s1; continue; }
-                if px >= e0 && px < e1 { px = e1; continue; }
-                let fx = px as f32 + 0.5;
-                let cov = (0.5 - sdf(fx, fy)).clamp(0.0, 1.0);
-                if cov > 0.0 { self.blend(px, py, c, a * cov); }
-                px += 1;
+            let c = color(fy);
+            let down = (fy - y).min(y + h - fy);
+            let clear = down >= rr.max(deep) + 1.0 / 64.0;
+            // The span of one alpha: what lies deep enough, or is nearest to the top or bottom side.
+            let from = if clear { deep } else { rr.max(down.min(deep)) + 1.0 / 64.0 };
+            let s0 = ceilf(x + from - 0.5).clamp(x0 as f32, x1 as f32) as i32;
+            let s1 = (floorf(x + w - from - 0.5) + 1.0).clamp(s0 as f32, x1 as f32) as i32;
+            let at = |px: i32| alpha(sd_rrect(px as f32 + 0.5, fy, x, y, w, h, r));
+            if clear {
+                if sides.is_empty() { sides.extend((x0..s0).chain(s1..x1).map(at)); }
+                for (px, &a) in (x0..s0).chain(s1..x1).zip(&sides) { self.blend(px, py, c, a); }
+            } else {
+                for px in (x0..s0).chain(s1..x1) { self.blend(px, py, c, at(px)); }
             }
+            if s0 < s1 { self.span(py, s0, s1, c, if down >= deep { within } else { at(s0) }); }
         }
     }
 
     pub fn fill_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Color, a: f32) {
-        // Fully covered: centres at least half a pixel inside, in the rows clear of the corners (see sd_rrect).
-        let rr = r.min(w * 0.5).min(h * 0.5).max(0.5);
-        let solid = (x + 0.5, y + rr, x + w - 0.5, y + h - rr);
-        self.shape_known((x, y, x + w, y + h), |px, py| sd_rrect(px, py, x, y, w, h, r), c, a, solid, (1.0, 1.0, 0.0, 0.0));
+        self.rrect((x, y, w, h, r), 0.0, |_| c, |d| a * (0.5 - d).clamp(0.0, 1.0), 0.5, a);
     }
 
     pub fn fill_rrect_vgrad(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, top: Color, bot: Color, a: f32) {
-        self.shape((x, y, x + w, y + h), |px, py| sd_rrect(px, py, x, y, w, h, r),
-            |_, py| mix(top, bot, (py - y) / h), a);
+        self.rrect((x, y, w, h, r), 0.0, |py| mix(top, bot, (py - y) / h), |d| a * (0.5 - d).clamp(0.0, 1.0), 0.5, a);
     }
 
     /// Inner stroke of a rounded rectangle.
     pub fn stroke_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, sw: f32, c: Color, a: f32) {
         let hw = sw * 0.5;
-        // Uncovered: centres deeper inside than the corner radius plus the stroke plus a pixel.
-        let m = r.min(w * 0.5).min(h * 0.5).max(0.0) + sw.max(0.0) + 1.0;
-        let empty = (x + m, y + m, x + w - m, y + h - m);
-        self.shape_known((x, y, x + w, y + h), |px, py| fabsf(sd_rrect(px, py, x, y, w, h, r) + hw) - hw, c, a, (1.0, 1.0, 0.0, 0.0), empty);
+        self.rrect((x, y, w, h, r), 0.0, |_| c, |d| a * (0.5 - (fabsf(d + hw) - hw)).clamp(0.0, 1.0), sw.max(0.0) + 0.5, 0.0);
     }
 
     pub fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, c: Color, a: f32) {
@@ -220,19 +226,8 @@ impl Canvas {
     /// Soft drop shadow for a rounded rectangle.
     pub fn shadow(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, c: Color, a: f32) {
         if self.no_shadows { return; }
-        let e = blur * 1.5;
-        let (cx0, cy0, cx1, cy1) = self.clip;
-        let y0 = floorf(y - e).max(cy0 as f32) as i32;
-        let y1 = ceilf(y + h + e).min(cy1 as f32) as i32;
-        let x0 = floorf(x - e).max(cx0 as f32) as i32;
-        let x1 = ceilf(x + w + e).min(cx1 as f32) as i32;
-        for py in y0..y1 {
-            for px in x0..x1 {
-                let d = sd_rrect(px as f32 + 0.5, py as f32 + 0.5, x, y, w, h, r);
-                let t = 1.0 - smoothstep(-blur * 0.4, blur * 1.5, d);
-                if t > 0.0 { self.blend(px, py, c, a * t * t); }
-            }
-        }
+        let alpha = |d: f32| { let t = 1.0 - smoothstep(-blur * 0.4, blur * 1.5, d); if t > 0.0 { a * t * t } else { 0.0 } };
+        self.rrect((x, y, w, h, r), blur * 1.5, |_| c, alpha, blur * 0.4, a);
     }
 
     /// Frosted glass: blur what is underneath, clip to a rounded rect, tint.
@@ -464,6 +459,53 @@ mod tests {
             let col: Vec<u32> = (0..h).map(|y| buf[y * w + x]).collect();
             pass(&|i| col[i], h, &mut line[..h]);
             for y in 0..h { buf[y * w + x] = line[y]; }
+        }
+    }
+
+    /// Rounded rectangles as first written, a distance for every pixel.
+    fn plain(cv: &mut Canvas, how: u32, (x, y, w, h, r): (f32, f32, f32, f32, f32), v: f32, c: Color, d: Color, a: f32) {
+        let sd = |px, py| sd_rrect(px, py, x, y, w, h, r);
+        match how {
+            0 => cv.shape((x, y, x + w, y + h), sd, |_, _| c, a),
+            1 => cv.shape((x, y, x + w, y + h), sd, |_, py| mix(c, d, (py - y) / h), a),
+            2 => cv.shape((x, y, x + w, y + h), |px, py| fabsf(sd(px, py) + v * 0.5) - v * 0.5, |_, _| c, a),
+            _ => {
+                let e = v * 1.5;
+                let (cx0, cy0, cx1, cy1) = cv.clip;
+                for py in floorf(y - e).max(cy0 as f32) as i32..ceilf(y + h + e).min(cy1 as f32) as i32 {
+                    for px in floorf(x - e).max(cx0 as f32) as i32..ceilf(x + w + e).min(cx1 as f32) as i32 {
+                        let t = 1.0 - smoothstep(-v * 0.4, v * 1.5, sd(px as f32 + 0.5, py as f32 + 0.5));
+                        if t > 0.0 { cv.blend(px, py, c, a * t * t); }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Knowing the inside changes no pixel: any place and size (also outside the picture), radii larger than the shape,
+    /// strokes thicker than it, gradients, shadows and clips.
+    #[test]
+    fn rounded_rectangles_match_per_pixel() {
+        let mut n = 0x9E37_79B9u32;
+        let mut next = move |k: u32| { n ^= n << 13; n ^= n >> 17; n ^= n << 5; n % k };
+        for round in 0..3000 {
+            let (w, h) = (1 + next(90) as usize, 1 + next(90) as usize);
+            let mut cv = Canvas::new(w, h, 0);
+            for p in cv.px.iter_mut() { *p = if next(4) == 0 { next(1 << 24) } else { 0x20_4060 }; }
+            if next(3) == 0 { let (x, y) = (next(90) as usize, next(90) as usize); cv.set_clip(Some((x, y, x + next(60) as usize, y + next(60) as usize))); }
+            // Whole and half pixels as the desktop has them, and any fraction.
+            let mut at = |k: u32| match next(3) { 0 => next(k) as f32, 1 => next(k) as f32 + 0.5, _ => next(k * 64) as f32 / 61.0 };
+            let (x, y, rw, rh, r, v) = (at(110) - 20.0, at(110) - 20.0, at(120), at(120), at(24), at(14));
+            let (how, c, d) = (next(4), next(1 << 24), next(1 << 24));
+            let a = [1.0, 0.97, 0.38, 0.06, 0.0][next(5) as usize];
+            let mut want = Canvas { px: cv.px.clone(), ..Canvas::new(w, h, 0) };
+            want.clip = cv.clip;
+            plain(&mut want, how, (x, y, rw, rh, r), v, c, d, a);
+            match how {
+                0 => cv.fill_rrect(x, y, rw, rh, r, c, a), 1 => cv.fill_rrect_vgrad(x, y, rw, rh, r, c, d, a),
+                2 => cv.stroke_rrect(x, y, rw, rh, r, v, c, a), _ => cv.shadow(x, y, rw, rh, r, v, c, a),
+            }
+            assert!(cv.px == want.px, "round {round}: how {how} at {:?} v {v} a {a}, clip {:?}", (x, y, rw, rh, r), cv.clip);
         }
     }
 

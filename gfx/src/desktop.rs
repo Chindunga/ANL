@@ -24,7 +24,7 @@ fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 use crate::centre::{self, Centre, Note};
 use crate::theme::*;
 use crate::sysabi::{Errno, SURF_CLIP_MAX, SURF_EV_CLICK, SURF_EV_CLOSED, SURF_EV_FOCUS, SURF_EV_KEY, SURF_EV_POINTER, SURF_EV_SCROLL, SURF_EV_SPECIAL, SURF_PTR_DOWN, SURF_PTR_MOVE, SURF_PTR_UP, SURF_KEY_BACKSPACE, SURF_KEY_DOWN, SURF_KEY_ENTER,
-    SURF_KEY_ESCAPE, SURF_KEY_LEFT, SURF_KEY_RIGHT, SURF_KEY_TAB, SURF_KEY_UP, SURF_KEY_BACKTAB, SURF_KEY_HOME, SURF_KEY_END, SURF_KEY_DELETE, SURF_KEY_CTRL, SURF_EV_DROP, SURF_DROPS_MAX, SURF_MAX, SURF_MAX_SIDE, SURF_TITLE_MAX};
+    SURF_KEY_ESCAPE, SURF_KEY_LEFT, SURF_KEY_RIGHT, SURF_KEY_TAB, SURF_KEY_UP, SURF_KEY_BACKTAB, SURF_KEY_HOME, SURF_KEY_END, SURF_KEY_DELETE, SURF_KEY_CTRL, SURF_KEY_PAGE_UP, SURF_KEY_PAGE_DOWN, SURF_MOD_SHIFT, SURF_EV_DROP, SURF_DROPS_MAX, SURF_MAX, SURF_MAX_SIDE, SURF_TITLE_MAX};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -42,6 +42,32 @@ pub enum Key {
     ToggleFind, Lock, TaskManager, FocusShelf, CycleWindow(bool), CloseWindow, MaximizeWindow,
     /// Super+= (1), Super+- (-1), Super+0 (0): screen magnifier in, out, off.
     Zoom(i8),
+    /// Shift with a key that moves: programs select text with it, everything else takes it as the key alone.
+    Shift(Way),
+}
+
+/// The keys that move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way { Up, Down, Left, Right, Home, End, PageUp, PageDown }
+
+impl Key {
+    /// A key that moves, when it is one and Shift is held with it; any other as it is.
+    pub fn with_shift(self, shift: bool) -> Key {
+        if !shift { return self; }
+        Key::Shift(match self {
+            Key::Up => Way::Up, Key::Down => Way::Down, Key::Left => Way::Left, Key::Right => Way::Right,
+            Key::Home => Way::Home, Key::End => Way::End, Key::PageUp => Way::PageUp, Key::PageDown => Way::PageDown,
+            _ => return self,
+        })
+    }
+    /// The key without Shift, and whether Shift was held.
+    fn plain(self) -> (Key, bool) {
+        let Key::Shift(w) = self else { return (self, false) };
+        (match w {
+            Way::Up => Key::Up, Way::Down => Key::Down, Way::Left => Key::Left, Way::Right => Key::Right,
+            Way::Home => Key::Home, Way::End => Key::End, Way::PageUp => Key::PageUp, Way::PageDown => Key::PageDown,
+        }, true)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,7 +161,9 @@ pub struct Lift {
 
 /// Another program's window: its title, and the pixels of its surface as last committed. `px` never moves
 /// (the kernel copies commits straight into it).
-struct Client { slot: u8, id: u32, title: String, w: usize, h: usize, px: Vec<u32>, commits: u64 }
+struct Client { slot: u8, id: u32, title: String, w: usize, h: usize, px: Vec<u32>, commits: u64,
+    /// What its program says is in it (`SURF_ACCESS`), in the window's content.
+    access: Vec<crate::a11y::Node> }
 
 /// One step of playback, from the kernel to the Player window.
 pub struct MediaTick<'a> {
@@ -350,6 +378,8 @@ pub struct Desktop {
     pub dark: bool,
     now: u64,
     last_input: u64,
+    /// Shift was held with the key being handled (one that moves).
+    shift: bool,
     /// Lock after this long without input (0 = never).
     pub idle_ms: u64,
     /// Visual effects, each of which can be turned off (`effects` in the shell).
@@ -435,7 +465,7 @@ impl Desktop {
             user: p.user_name(), admin: p.is_admin(), home,
             cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, sprite, saved, saved_at: None, drag: None, layers_ok: false, lift: None, lift_seq: 0, resize: None, button: false,
             backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
-            locked: None, lock_bg: None, toast: None, dark: false, now: 0, last_input: 0, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
+            locked: None, lock_bg: None, toast: None, dark: false, now: 0, last_input: 0, shift: false, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
             access: Access::default(), locale: intl::find("en-GB").unwrap_or(intl::DEFAULT), layout: String::from("us"), announced: String::new(), caption: String::new(), announced_note: String::new(), ime: None, ime_caption: String::new(),
         };
         d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
@@ -993,7 +1023,7 @@ impl Desktop {
         let title = if title.trim().is_empty() { String::from("Untitled") } else { title };
         let px = alloc::vec![0x00F4_F4F4u32; w * h];
         let addr = px.as_ptr() as u64;
-        self.clients.push(Client { slot, id, title: title.clone(), w, h, px, commits: 0 });
+        self.clients.push(Client { slot, id, title: title.clone(), w, h, px, commits: 0, access: Vec::new() });
         let app = App::Client(slot);
         let r = self.default_rect(app);
         let before = self.wins.iter().rposition(|w| !w.min);
@@ -1110,6 +1140,15 @@ impl Desktop {
     pub fn appearance(&self, id: u32) -> String {
         if self.client_title(id).is_none() { return err(Errno::NoEnt, "no such surface"); }
         format!("ok {} {:#08x} {} {}", (self.dark || self.access.contrast) as u8, self.accent & 0x00FF_FFFF, self.fx.animations as u8, self.zoom.max(1) * 100)
+    }
+
+    /// What is in the window of surface `id`, as its program describes it for the screen reader (ABI 1.30).
+    pub fn surface_access(&mut self, id: u32, text: &str) -> (String, Redraw) {
+        let Some(c) = self.clients.iter_mut().find(|c| c.id == id) else { return (err(Errno::NoEnt, "no such surface"), Redraw::None) };
+        let Some(nodes) = crate::a11y::decode(text, c.w, c.h) else { return (err(Errno::Inval, "not a description of controls"), Redraw::None) };
+        c.access = nodes;
+        let r = if self.announce() { self.dirty_all(); Redraw::Full } else { Redraw::None };
+        (String::from("ok"), r)
     }
 
     /// Plays a sound or video file for the program of surface `id` (ABI 1.22); the kernel checked that the
@@ -1866,7 +1905,7 @@ impl Desktop {
         if self.locked.is_none() && self.idx(App::TaskManager).is_some_and(|i| !self.wins[i].min) {
             if now_ms >= self.tasks.next_sample {
                 self.tasks.sample(p.task_snapshot(), now_ms);
-                if self.tasks.view == TaskView::Services { self.tasks.admin = p.is_admin(); self.tasks.serve(p.services()); }
+                if self.tasks.view == TaskView::Services { self.task_services(p); }
                 self.mark_content(App::TaskManager);
                 r = Redraw::Full;
             }
@@ -1998,6 +2037,7 @@ impl Desktop {
 
     fn handle_inner(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
         self.last_input = self.now;
+        let ev = match ev { Event::Key(k) => { let (k, shift) = k.plain(); self.shift = shift; Event::Key(k) } e => e };
         // The magnifier works everywhere, the lock screen and prompts included.
         if let Event::Key(Key::Zoom(d)) = ev { return self.set_zoom(match d { 0 => 1, d if d > 0 => self.zoom + 1, _ => self.zoom.saturating_sub(1) }); }
         if self.locked.is_some() {
@@ -2137,6 +2177,7 @@ impl Desktop {
             }
             App::TaskManager => {
                 let l = TaskLayout::new(r.w, r.h, self.tasks.view.rows());
+                if let Some(d) = &self.tasks.detail { return Some((none, d.len() as f32, l.detail_lines() as f32, self.tasks.detail_top as f32)); }
                 let pages = self.tasks.count(self.wins.len()).div_ceil(l.capacity);
                 (none, pages as f32, 1.0, self.tasks.page as f32)
             }
@@ -2156,6 +2197,7 @@ impl Desktop {
             App::Notes => self.notes.scroll = at as usize,
             App::Software => self.soft.top = at as usize,
             App::Settings => self.settings.perms.top = at as usize,
+            App::TaskManager if self.tasks.detail.is_some() => self.tasks.detail_top = at as usize,
             App::TaskManager => if at != was { let l = TaskLayout::new(self.wins[i].r.w, self.wins[i].r.h, self.tasks.view.rows()); self.task_page(&l, total as usize * l.capacity, at > was); },
             _ => return false,
         }
@@ -2493,10 +2535,11 @@ impl Desktop {
                 Key::Right => (SURF_EV_SPECIAL, SURF_KEY_RIGHT), Key::Tab => (SURF_EV_SPECIAL, SURF_KEY_TAB),
                 Key::BackTab => (SURF_EV_SPECIAL, SURF_KEY_BACKTAB), Key::Home => (SURF_EV_SPECIAL, SURF_KEY_HOME),
                 Key::End => (SURF_EV_SPECIAL, SURF_KEY_END), Key::Delete => (SURF_EV_SPECIAL, SURF_KEY_DELETE),
+                Key::PageUp => (SURF_EV_SPECIAL, SURF_KEY_PAGE_UP), Key::PageDown => (SURF_EV_SPECIAL, SURF_KEY_PAGE_DOWN),
                 Key::Ctrl(c) if c.is_ascii_alphabetic() => (SURF_EV_SPECIAL, SURF_KEY_CTRL | c.to_ascii_lowercase() as i32),
                 _ => return Redraw::None,
             };
-            self.surface_events.push((id, ev.0, ev.1, 0));
+            self.surface_events.push((id, ev.0, ev.1, if self.shift { SURF_MOD_SHIFT } else { 0 }));
             return Redraw::None;
         }
         if k == Key::Ctrl('p') && matches!(self.focused(), Some(App::Files | App::Notes)) { return self.open_sheet(p); }
@@ -3344,7 +3387,20 @@ impl Desktop {
                     let name = self.notes.path.rsplit('/').next().unwrap_or("").to_string();
                     win = win.child(Node::new(Role::TextField, name, w.r).value(format!("line {} of {}", (self.notes.scroll + 1).min(lines.max(1)), lines)).states(if focused { FOCUSED } else { 0 }));
                 }
-                _ => { if focused { win = win.states(FOCUSED); } }
+                App::Client(slot) => {
+                    // As its program describes it, moved to where the window is. Only the front window has the keyboard.
+                    fn place(n: &mut Node, x: f32, y: f32, focused: bool) {
+                        (n.bounds.x, n.bounds.y) = (n.bounds.x + x, n.bounds.y + y);
+                        if !focused { n.states &= !FOCUSED; }
+                        for c in &mut n.children { place(c, x, y, focused); }
+                    }
+                    for n in self.clients.iter().find(|c| c.slot == slot).map_or(&[][..], |c| &c.access) {
+                        let mut n = n.clone();
+                        place(&mut n, w.r.x, w.r.y + TITLE_H, focused);
+                        win = win.child(n);
+                    }
+                }
+                _ => {}
             }
             if focused && win.count_focused() == 0 { win = win.states(FOCUSED); }
             root = root.child(win);
@@ -3404,9 +3460,9 @@ impl Desktop {
         }
         if note.is_empty() { self.announced_note.clear(); }
         let t = self.a11y_tree();
-        let said = t.focused().map(|n| n.announce(&self.locale)).unwrap_or_default();
+        let (said, logged) = t.focused().map(|n| (n.announce(&self.locale), n.announce_logged(&self.locale))).unwrap_or_default();
         if said.is_empty() || said == self.announced { return false; }
-        self.trace.push(format!("reader: {}", said));
+        self.trace.push(if said == logged { format!("reader: {}", said) } else { format!("reader: {}{}{}", logged, crate::a11y::UNLOGGED, said) });
         self.announced = said.clone();
         self.caption = said;
         true
@@ -3582,21 +3638,43 @@ impl Desktop {
         self.tasks.unselect();
     }
 
-    fn task_restart(&mut self, p: &mut dyn Provider) {
-        let Some(name) = self.tasks.service.clone().filter(|_| self.tasks.admin) else { return; };
-        self.tasks.restart = !self.tasks.restart;
-        if self.tasks.restart {
-            self.tasks.message = format!("Restart {}? Confirm to proceed.", name);
-            self.trace.push(format!("tasks: confirm restart {}", name));
-        } else {
-            self.trace.push(format!("tasks: restart {}", name));
-            self.tasks.message = match p.service_restart(&name) { Ok(_) => format!("Restarting {}", name), Err(e) => e };
+    /// The services as they are now, and what is known about the one whose details show.
+    fn task_services(&mut self, p: &mut dyn Provider) {
+        self.tasks.admin = p.is_admin();
+        self.tasks.serve(p.services());
+        if self.tasks.detail.is_some() {
+            if let Some((name, own)) = self.tasks.service.clone() { self.tasks.detail = Some(p.service_detail(&name, own)); }
         }
+    }
+
+    /// Starts the selected service at once; stops or restarts it when asked a second time.
+    fn task_service(&mut self, verb: &'static str, p: &mut dyn Provider) {
+        let Some((name, own)) = self.tasks.chosen().filter(|c| c.1).map(|(r, _)| (r.name.clone(), r.own)) else { return; };
+        if verb != "start" && self.tasks.asked != Some(verb) {
+            self.tasks.asked = Some(verb);
+            self.tasks.message = format!("{} {}? Confirm to proceed.", if verb == "stop" { "Stop" } else { "Restart" }, name);
+            self.trace.push(format!("tasks: confirm {} {}", verb, name));
+            return;
+        }
+        self.tasks.asked = None;
+        self.trace.push(format!("tasks: {} {}", verb, name));
+        let doing = match verb { "stop" => "Stopping", "start" => "Starting", _ => "Restarting" };
+        self.tasks.message = match p.service_control(verb, &name, own) { Ok(_) => format!("{} {}", doing, name), Err(e) => e };
+    }
+
+    /// Shows what is known about the selected service in place of the list, or the list again.
+    fn task_detail(&mut self, p: &mut dyn Provider) {
+        self.tasks.detail_top = 0;
+        if self.tasks.detail.take().is_some() { self.trace.push(String::from("tasks: back to the services")); return; }
+        let Some((name, own)) = self.tasks.service.clone() else { return; };
+        let lines = p.service_detail(&name, own);
+        self.trace.push(format!("tasks: details of {} ({} lines)", name, lines.len()));
+        self.tasks.detail = Some(lines);
     }
 
     /// What the button under a list does.
     fn task_act(&mut self, p: &mut dyn Provider) {
-        if self.tasks.view == TaskView::Services { self.task_restart(p); } else { self.task_end(p); }
+        if self.tasks.view == TaskView::Services { self.task_service("restart", p); } else { self.task_end(p); }
     }
 
     fn task_end(&mut self, p: &mut dyn Provider) {
@@ -3629,8 +3707,7 @@ impl Desktop {
             self.tasks.snapshot = p.task_snapshot();
             self.trace.push(format!("tasks: processes ({} visible)", self.tasks.snapshot.processes.len()));
         } else if view == TaskView::Services {
-            self.tasks.admin = p.is_admin();
-            self.tasks.serve(p.services());
+            self.task_services(p);
             self.trace.push(format!("tasks: services ({} listed)", self.tasks.services.len()));
         } else {
             self.trace.push(String::from(if view == TaskView::Windows { "tasks: windows" } else { "tasks: performance" }));
@@ -3647,10 +3724,16 @@ impl Desktop {
             let apps = self.task_windows();
             let count = self.tasks.count(apps.len());
             let start = l.page(self.tasks.page, count) * l.capacity;
-            if count > l.capacity && (l.page_button(false).contains(x, y) || l.page_button(true).contains(x, y)) {
+            if count > l.capacity && self.tasks.detail.is_none() && (l.page_button(false).contains(x, y) || l.page_button(true).contains(x, y)) {
                 self.task_page(&l, count, l.page_button(true).contains(x, y));
             } else if rows {
-                if l.end().contains(x, y) { self.task_act(p); }
+                if view == TaskView::Services && l.action(1).contains(x, y) {
+                    let up = self.tasks.asked == Some("stop") || self.tasks.chosen().is_some_and(|c| c.0.up());
+                    self.task_service(if up { "stop" } else { "start" }, p);
+                }
+                else if view == TaskView::Services && l.action(2).contains(x, y) { self.task_detail(p); }
+                else if (if view == TaskView::Services { l.action(0) } else { l.end() }).contains(x, y) { self.task_act(p); }
+                else if self.tasks.detail.is_some() {}
                 else if let Some(i) = (0..l.capacity).find(|&i| l.row(i).contains(x, y)) {
                     self.tasks.select(start + i);
                 }
@@ -3675,7 +3758,16 @@ impl Desktop {
         match k {
             Key::Tab => self.task_tab(view.next(), p),
             Key::BackTab => self.task_tab(view.previous(), p),
-            Key::Escape if s.confirm.is_some() || s.restart => { self.tasks.confirm = None; self.tasks.restart = false; self.tasks.message.clear(); }
+            Key::Escape if s.confirm.is_some() || s.asked.is_some() => { self.tasks.confirm = None; self.tasks.asked = None; self.tasks.message.clear(); }
+            Key::Escape | Key::Char(' ') if s.detail.is_some() => self.task_detail(p),
+            Key::Char(' ') if view == TaskView::Services => self.task_detail(p),
+            Key::Char('s' | 'S') if view == TaskView::Services => self.task_service(if s.chosen().is_some_and(|c| c.0.up()) { "stop" } else { "start" }, p),
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End if s.detail.is_some() => {
+                let (n, fit) = (s.detail.as_ref().map_or(0, Vec::len), l.detail_lines());
+                let most = n.saturating_sub(fit);
+                let at = s.detail_top.min(most);
+                self.tasks.detail_top = match k { Key::Up => at.saturating_sub(1), Key::Down => at + 1, Key::PageUp => at.saturating_sub(fit), Key::PageDown => at + fit, Key::Home => 0, _ => most }.min(most);
+            }
             Key::Escape => self.close(App::TaskManager),
             _ if view == TaskView::Performance => return Redraw::None,
             Key::PageUp | Key::PageDown => self.task_page(&l, count, k == Key::PageDown),

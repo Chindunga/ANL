@@ -120,8 +120,9 @@ fn handshake(pid: u32) -> Result<(u64, u64), String> {
     Ok((ctl, ring))
 }
 
-/// Something for the reader to say. Dropped when `speechd` is not running (the caption still shows it).
-pub fn say(text: &str) {
+/// Something for the reader to say, and what of it may be logged. Dropped when `speechd` is not running (the caption
+/// still shows it).
+pub fn say(text: &str, logged: &str) {
     let p = {
         let mut p = PORT.lock();
         if p.pid == 0 { return; }
@@ -143,7 +144,7 @@ pub fn say(text: &str) {
         now.said += 1;
     }
     // Test images log what was passed on (the reader's lines are logged there too), for the voice check.
-    if crate::TEST_SERIAL { serial::write_line(&format!("speech: say {}", &text[..end])); }
+    if crate::TEST_SERIAL { serial::write_line(&format!("speech: say {}", if logged == text { &text[..end] } else { logged })); }
 }
 
 /// One pass of the main loop: takes over a `speechd` initd started, passes its log lines on, and moves its sound

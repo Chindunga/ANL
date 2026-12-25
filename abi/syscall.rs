@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 29;
+pub const ABI_MINOR: u32 = 30;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -395,11 +395,23 @@ pub const CALL_STAT: u8 = 0xF9;
 /// The mouse wheel (ABI 1.29): `SURF_EV_SCROLL` (a = x | y << 16 in the content, b = steps, down for more than 0),
 /// to the window under the pointer, whether or not it has the keyboard focus.
 ///
+/// Shift and paging (ABI 1.30): `SURF_EV_SPECIAL` for an arrow key, Home, End, Page Up or Page Down has
+/// b = `SURF_MOD_SHIFT` while Shift is held (0 before), and `SURF_KEY_PAGE_UP` and `SURF_KEY_PAGE_DOWN` are sent.
+///
 /// Drag and drop (ABI 1.23): a file dragged from Files and let go over a program window sends
 /// `SURF_EV_DROP` (a = a token, b = x | y << 16 in the content). `SURF_DROP` id u32, token (decimal text)
 /// answers `ok <path>` once per token, and grants the caller one read of that file: one `CALL_OPEN` for
 /// reading (or `CALL_STAT`), within `SURF_DROP_GRANT_MS`, even where its permissions would not reach. Path
 /// limits still apply. Tokens nobody takes are forgotten (at most `SURF_DROPS_MAX` wait per desktop).
+///
+/// What is in the window, for the screen reader (ABI 1.30): `SURF_ACCESS` id u32, text (UTF-8, at most
+/// `SURF_ACCESS_MAX` bytes) replaces what the window's program said before. One line per control:
+/// `<depth> <role> <states> <x> <y> <w> <h> <i> <n>\t<name>\t<value>`. A control of depth d + 1 is inside the one of
+/// depth d before it. Roles: `label`, `button`, `checkbox`, `textfield`, `list`, `listitem`, `choice`, `slider`, `image`,
+/// `menubar`, `menu`, `menuitem`, `tab`, `toolbar`, `status`, `search`. States, added up: 1 has the keyboard,
+/// 2 selected, 8 checked, 16 not checked, 32 cannot be used, 64 the name and 128 the value is the person's content (it is
+/// said and never logged). `i` of `n` is its place among its kind (0 0: none). The reader says the control that has
+/// the keyboard whenever what it would say changes. A password's value is its length, never its characters.
 pub const CALL_SURFACE: u8 = 0xFA;
 pub const SURF_CREATE: u8 = 1;
 pub const SURF_COMMIT: u8 = 2;
@@ -435,6 +447,9 @@ pub const SURF_CLIP_GET: u8 = 9;
 pub const SURF_APPEARANCE: u8 = 10;
 pub const SURF_PLAY: u8 = 11;
 pub const SURF_DROP: u8 = 12;
+pub const SURF_ACCESS: u8 = 13;
+/// Longest description `SURF_ACCESS` takes, in bytes.
+pub const SURF_ACCESS_MAX: usize = 4096;
 pub const SURF_DROP_GRANT_MS: u64 = 60_000;
 pub const SURF_DROPS_MAX: usize = 8;
 pub const SURF_NOTE_MAX: usize = 160;
@@ -454,6 +469,11 @@ pub const SURF_KEY_HOME: i32 = 10;
 pub const SURF_KEY_END: i32 = 11;
 pub const SURF_KEY_DELETE: i32 = 12;
 pub const SURF_KEY_CTRL: i32 = 0x1000;
+/// ABI 1.30.
+pub const SURF_KEY_PAGE_UP: i32 = 13;
+pub const SURF_KEY_PAGE_DOWN: i32 = 14;
+/// In b of a `SURF_EV_SPECIAL` that moves (ABI 1.30): Shift was held.
+pub const SURF_MOD_SHIFT: i32 = 1;
 /// `CALL_NET_OPEN` proto, host, port (ABI 1.16): a network connection. `proto` is `tcp` (a stream to the
 /// host) or `udp` (datagrams to and from that one host and port). `host` is an IPv4 address, an IPv6 address
 /// (`fec0::2` or `[fec0::2]`; not unspecified, loopback or multicast) or a name (its A records, else its AAAA
@@ -1128,7 +1148,8 @@ pub mod usb {
     pub const O_DEVD: usize = 52;
     /// Driver-written: a device to match. The driver fills the fields, then raises `O_ASK_SEQ`, and waits for
     /// `O_ANS_SEQ` to reach it: vendor << 16 | product, class << 16 | subclass << 8 | protocol of the interface,
-    /// and its port path (ASCII digits and dots, NUL padded).
+    /// and its port path (ASCII digits and dots, NUL padded). A device with several interfaces is asked about once for
+    /// each; from the second on, `:` and the interface's number follow the path.
     pub const O_ASK_SEQ: usize = 56;
     pub const O_ASK_IDS: usize = 60;
     pub const O_ASK_CLASS: usize = 64;
@@ -1297,7 +1318,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
     Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages, 8 caller pages in swap, 9 swap bytes, 10 swap-ins, 11 caller huge pages, 12 pages reclaimed under pressure, 13 pages on disk, 14 disk reads, 15 disk writes, 16 TLB shootdowns, 23-28 block cache hits, misses, blocks read ahead, read-ahead used, blocks held, device read requests, 29-31 service requests served, deferred to the next pass, asynchronous answers delivered, 32-34 server wake-ups measured, average and worst wake-to-run latency in microseconds, 35 busy CPUs preempted for a woken server, 36 kernel doorbell rings" },
     Sys { nr: SYS_PAGEOUT, name: "pageout", args: "addr, len, flags", class: Class::Memory, who: Who::Any, about: "compress idle anonymous pages of the caller into the in-memory swap, returns pages moved" },
-    Sys { nr: SYS_SVC_REPORT, name: "svc_report", args: "ptr, len, kind", class: Class::Service, who: Who::Any, about: "service manager only: publish the unit table that `services` shows (kind 0, at most 2048 bytes, ABI 1.5) or the per-unit details of `services status` (kind 1, at most 16384 bytes, ABI 1.19), or keep bytes for the service manager that comes after it (kind 2, at most 32768 bytes) and read them back (kind 3; both ABI 1.27)" },
+    Sys { nr: SYS_SVC_REPORT, name: "svc_report", args: "ptr, len, kind", class: Class::Service, who: Who::Any, about: "service managers only: publish the unit table that `services` shows (kind 0, at most 2048 bytes, ABI 1.5) or the per-unit details of `services status` (kind 1, at most 16384 bytes, ABI 1.19); initd alone: keep bytes for the service manager that comes after it (kind 2, at most 32768 bytes) and read them back (kind 3; both ABI 1.27)" },
     Sys { nr: SYS_DEV, name: "dev", args: "buf, cap", class: Class::Driver, who: Who::Driver, about: "granted device ids, BARs and how its interrupt is wired" },
     Sys { nr: SYS_CFG, name: "cfg", args: "offset, value", class: Class::Driver, who: Who::Driver, about: "PCI config register" },
     Sys { nr: SYS_MAP, name: "map", args: "bar", class: Class::Driver, who: Who::Driver, about: "map a memory BAR" },

@@ -116,7 +116,7 @@ pub fn pop_key() -> Option<Key> {
             (false, c) => match typed(c, shift, altgr, ctrl) { Some(k) => k, None => continue },
             _ => continue,
         };
-        return Some(key);
+        return Some(key.with_shift(shift));
     }
     None
 }

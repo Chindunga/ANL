@@ -11,6 +11,7 @@ use alloc::{format, string::String, vec::Vec};
 const PAD: f32 = 20.0;
 const GAP: f32 = 10.0;
 const ROW: f32 = 29.0;
+const LINE: f32 = 17.0;
 pub const PREVIEW_MS: u64 = 400;
 pub const SAMPLE_MS: u64 = 1000;
 const HISTORY: usize = 60;
@@ -50,10 +51,15 @@ pub struct State {
     pub confirm: Option<u32>,
     pub message: String,
     pub services: Vec<ServiceRow>,
-    /// The service selected, whether restarting it waits to be confirmed, and whether this person may.
-    pub service: Option<String>,
-    pub restart: bool,
+    /// The service selected (its name, and whether it is the person's own), and what was asked for it (`stop` or
+    /// `restart`) and waits to be confirmed.
+    pub service: Option<(String, bool)>,
+    pub asked: Option<&'static str>,
+    /// This person may control the system's services.
     pub admin: bool,
+    /// What is known about the selected service, while it is shown in place of the list, and its first line shown.
+    pub detail: Option<Vec<String>>,
+    pub detail_top: usize,
     pub snapshot: TaskSnapshot,
     history: Vec<Sample>,
     pub next_preview: u64,
@@ -79,12 +85,18 @@ impl State {
     /// The services as they are now; a selected one that is gone is let go.
     pub fn serve(&mut self, services: Vec<ServiceRow>) {
         self.services = services;
-        if self.service.as_ref().is_some_and(|n| !self.services.iter().any(|s| s.name == *n)) { self.unselect(); }
+        if self.service.is_some() && self.chosen().is_none() { self.unselect(); }
+    }
+
+    /// The service selected, and whether this person may control it.
+    pub fn chosen(&self) -> Option<(&ServiceRow, bool)> {
+        let (name, own) = self.service.as_ref()?;
+        self.services.iter().find(|s| s.name == *name && s.own == *own).map(|s| (s, s.own || self.admin))
     }
 
     pub fn unselect(&mut self) {
         (self.selected, self.confirm) = (None, None);
-        (self.service, self.restart) = (None, false);
+        (self.service, self.asked, self.detail) = (None, None, None);
         self.message.clear();
     }
 
@@ -96,14 +108,14 @@ impl State {
     /// Where the selected row is.
     pub fn position(&self) -> Option<usize> {
         match self.view {
-            View::Services => self.services.iter().position(|s| Some(&s.name) == self.service.as_ref()),
+            View::Services => self.services.iter().position(|s| self.service.as_ref().is_some_and(|(n, own)| s.name == *n && s.own == *own)),
             _ => self.snapshot.processes.iter().position(|r| Some(r.pid) == self.selected),
         }
     }
 
     pub fn select(&mut self, row: usize) {
         self.unselect();
-        if self.view == View::Services { self.service = self.services.get(row).map(|s| s.name.clone()); }
+        if self.view == View::Services { self.service = self.services.get(row).map(|s| (s.name.clone(), s.own)); }
         else { self.selected = self.snapshot.processes.get(row).map(|r| r.pid); }
     }
 
@@ -149,6 +161,13 @@ impl Layout {
     }
     pub fn row(&self, i: usize) -> Rect { Rect::new(PAD, self.start + 26.0 + i as f32 * ROW, self.w - PAD * 2.0, ROW) }
     pub fn end(&self) -> Rect { Rect::new(self.w - PAD - 110.0, self.h - 37.0, 110.0, 26.0) }
+    /// The buttons for a service, from the right: restart, stop or start, details. The pages' buttons keep their place.
+    pub fn action(&self, i: usize) -> Rect {
+        let w = ((self.w - PAD * 2.0 - 159.0 - 16.0) / 3.0).min(110.0);
+        Rect::new(self.w - PAD - w - i as f32 * (w + 8.0), self.h - 37.0, w, 26.0)
+    }
+    /// How many lines of a service's details fit.
+    pub fn detail_lines(&self) -> usize { (((self.h - 43.0 - self.start - 10.0) / LINE) as usize).max(1) }
     pub fn page_button(&self, next: bool) -> Rect {
         Rect::new(PAD + if next { 79.0 } else { 0.0 }, self.h - 37.0, 72.0, 26.0)
     }
@@ -368,7 +387,8 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
                 View::Processes => "Scheduler data · refreshed once a second",
                 View::Windows => "Live previews · select to switch or restore",
                 View::Performance => "Live history · sampled about once a second",
-                View::Services => "Kept running by initd",
+                View::Services if s.detail.is_some() => "Space or Esc goes back to the list",
+                View::Services => "Enter restarts · S starts or stops · Space shows details",
             },
             pal.ink2, 1.0);
     }
@@ -403,22 +423,40 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
         chip(cv, f, l.end(), if s.confirm.is_some() { "Confirm end" } else { "End process" },
             if can_end { danger } else { pal.surface2 }, if can_end { pal.ink } else { pal.ink3 });
     } else if s.view == View::Services {
-        let cols = if l.w >= 650.0 { [0.0, 0.22, 0.38] } else { [0.0, 0.32, 0.52] };
-        for (label, at) in ["SERVICE", "STATE", "DETAILS"].into_iter().zip(cols) {
-            text(f, cv, PAD + 9.0 + (l.w - PAD * 2.0 - 18.0) * at, l.start + 15.0, label, pal.ink2);
-        }
-        for (i, u) in s.services.iter().skip(start).take(l.capacity).enumerate() {
-            let r = l.row(i);
-            let bg = if s.service.as_ref() == Some(&u.name) { tint } else { pal.surface2 };
-            cv.fill_rrect(r.x, r.y, r.w, r.h - 2.0, 7.0, if u.troubled() { mix(bg, ROSE, 0.19) } else { bg }, 1.0);
-            let room = ((r.w - 18.0) * (1.0 - cols[2]) / 7.0) as usize;
-            for (word, at) in [u.name.chars().take(16).collect::<String>(), u.state.chars().take(12).collect(), u.note.chars().take(room).collect()].iter().zip(cols) {
-                text(f, cv, r.x + 9.0 + (r.w - 18.0) * at, r.y + 17.0, word, pal.ink);
+        if let Some(lines) = &s.detail {
+            let top = s.detail_top.min(lines.len().saturating_sub(l.detail_lines()));
+            for (i, line) in lines.iter().skip(top).take(l.detail_lines()).enumerate() {
+                let shown = f.fit(Face::Mono, T_SMALL, line, l.w - PAD * 2.0 - 10.0, "…");
+                f.draw(cv, Face::Mono, T_SMALL, PAD + 5.0, l.start + 14.0 + i as f32 * LINE, &shown, if top + i == 0 { pal.ink } else { pal.ink2 }, 1.0, 0.0);
+            }
+        } else {
+            let cols = if l.w >= 650.0 { [0.0, 0.22, 0.38] } else { [0.0, 0.32, 0.52] };
+            for (label, at) in ["SERVICE", "STATE", "DETAILS"].into_iter().zip(cols) {
+                text(f, cv, PAD + 9.0 + (l.w - PAD * 2.0 - 18.0) * at, l.start + 15.0, label, pal.ink2);
+            }
+            let chosen = s.position();
+            for (i, u) in s.services.iter().enumerate().skip(start).take(l.capacity) {
+                let r = l.row(i - start);
+                let bg = if chosen == Some(i) { tint } else { pal.surface2 };
+                cv.fill_rrect(r.x, r.y, r.w, r.h - 2.0, 7.0, if u.troubled() { mix(bg, ROSE, 0.19) } else { bg }, 1.0);
+                let room = ((r.w - 18.0) * (1.0 - cols[2]) / 7.0) as usize;
+                let note = if u.own { format!("yours {}", u.note) } else { u.note.clone() };
+                for (word, at) in [u.name.chars().take(16).collect::<String>(), u.state.chars().take(12).collect(), note.chars().take(room).collect()].iter().zip(cols) {
+                    text(f, cv, r.x + 9.0 + (r.w - 18.0) * at, r.y + 17.0, word, pal.ink);
+                }
             }
         }
-        let ready = s.admin && s.service.is_some();
-        chip(cv, f, l.end(), if s.restart { "Confirm restart" } else { "Restart" },
-            if !ready { pal.surface2 } else if s.restart { mix(pal.surface2, ROSE, 0.34) } else { tint }, if ready { pal.ink } else { pal.ink3 });
+        let chosen = s.chosen();
+        let may = chosen.is_some_and(|c| c.1);
+        let up = chosen.is_some_and(|c| c.0.up());
+        let sure = |verb: &str, word: &'static str, long: &'static str| if s.asked != Some(verb) { word } else if l.action(0).w < 100.0 { "Confirm" } else { long };
+        for (i, (label, asked, on)) in [
+            (sure("restart", "Restart", "Confirm restart"), s.asked == Some("restart"), may),
+            (if up || s.asked == Some("stop") { sure("stop", "Stop", "Confirm stop") } else { "Start" }, s.asked == Some("stop"), may),
+            (if s.detail.is_some() { "Back" } else { "Details" }, false, chosen.is_some()),
+        ].into_iter().enumerate() {
+            chip(cv, f, l.action(i), label, if !on { pal.surface2 } else if asked { mix(pal.surface2, ROSE, 0.34) } else { tint }, if on { pal.ink } else { pal.ink3 });
+        }
     } else {
         for (i, win) in windows.iter().skip(start).take(l.capacity).enumerate() {
             let r = l.card(i);
@@ -441,6 +479,10 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
             }
         }
     }
+    if s.view == View::Services && s.detail.is_some() {
+        text(f, cv, PAD, l.h - 19.0, if s.message.is_empty() { "" } else { &s.message }, pal.ink2);
+        return;
+    }
     if count == 0 {
         text(f, cv, PAD + 5.0, l.start + 39.0, if processes { "No visible processes" } else if s.view == View::Services { "No report from the service manager" } else { "No other open windows" }, pal.ink2);
     }
@@ -453,7 +495,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
     }
     let summary = if !s.message.is_empty() && l.w >= 620.0 { s.message.clone() }
         else if s.confirm.is_some() { String::from("Confirm to end the process") }
-        else if s.restart { String::from("Confirm to restart the service") }
+        else if let Some(verb) = s.asked { format!("Confirm to {} the service", verb) }
         else if pages > 1 { format!("Page {} of {}", page + 1, pages) }
         else { format!("{} {}", count, if processes { "visible" } else if s.view == View::Services { "services" } else { "open" }) };
     text(f, cv, if pages > 1 { PAD + 163.0 } else { PAD }, l.h - 19.0, &summary, pal.ink2);
@@ -502,17 +544,32 @@ mod tests {
         s.tab(View::Services);
         s.serve(rows.clone());
         s.select(2);
-        s.restart = true;
+        s.asked = Some("restart");
         assert_eq!((s.count(9), s.position()), (3, Some(2)));
+        assert!(s.chosen().is_some_and(|(r, may)| r.name == "web" && !r.up() && !may), "only the admin controls the system's services");
         // The one before it goes: the selection stays on the service, not on the row.
         s.serve(rows[1..].to_vec());
-        assert!(s.position() == Some(1) && s.restart);
+        assert!(s.position() == Some(1) && s.asked.is_some());
+        // One of the person's own may have the same name, and it is theirs to control.
+        let mine = ServiceRow { own: true, ..rows[2].clone() };
+        s.serve([mine, rows[2].clone()].to_vec());
+        assert_eq!(s.position(), Some(1));
+        s.select(0);
+        assert!(s.chosen().is_some_and(|(r, may)| r.own && may) && s.asked.is_none());
+        s.select(1);
+        s.asked = Some("stop");
         s.serve(rows[..1].to_vec());
-        assert!(s.service.is_none() && !s.restart, "nothing to confirm for a service that is gone");
+        assert!(s.service.is_none() && s.asked.is_none(), "nothing to confirm for a service that is gone");
         // The four tabs fit any window.
         for w in [330.0, 480.0, 836.0] {
             let last = Layout::new(w, 500.0, true).tabs(View::Services);
             assert!(last.x + last.w <= w - PAD, "{}", w);
+        }
+        // So do the buttons beside those for the pages, down to the narrowest window.
+        for w in [380.0, 480.0, 836.0] {
+            let l = Layout::new(w, 500.0, true);
+            let (first, pages) = (l.action(2), l.page_button(true));
+            assert!(first.x >= pages.x + pages.w && first.w >= 48.0, "{}", w);
         }
     }
 

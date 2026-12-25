@@ -17,11 +17,13 @@ pub struct Features {
     pub services: bool,
     /// Files dropped on the window, with one read of each (1.23).
     pub drop: bool,
+    /// Telling the screen reader what is in the window; Shift and the paging keys (1.30).
+    pub access: bool,
 }
 
 impl Features {
     pub fn for_abi(minor: u32) -> Features {
-        Features { windows: minor >= MIN_ABI, network: minor >= 16, surface_contract: minor >= 21, services: minor >= 22, drop: minor >= 23 }
+        Features { windows: minor >= MIN_ABI, network: minor >= 16, surface_contract: minor >= 21, services: minor >= 22, drop: minor >= 23, access: minor >= 30 }
     }
     /// Whether an SDK app can run at all.
     pub fn runnable(&self) -> bool { self.windows }
@@ -48,7 +50,9 @@ mod tests {
         let f = Features::for_abi(22);
         assert!(f.windows && f.network && f.surface_contract && f.services && !f.drop);
         let f = Features::for_abi(23);
-        assert!(f.services && f.drop);
+        assert!(f.services && f.drop && !f.access);
+        let f = Features::for_abi(30);
+        assert!(f.drop && f.access);
         assert_eq!(Features::for_abi(40), f, "later systems keep every service");
     }
 }

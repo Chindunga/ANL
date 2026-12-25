@@ -23,7 +23,7 @@ pub mod surfspec;
 /// The system-call table and constants (for the app-surface protocol, `CALL_SURFACE`).
 #[path = "../../abi/syscall.rs"]
 pub mod sysabi;
-mod task_manager;
+pub mod task_manager;
 
 pub use canvas::{mix, rgb, Canvas, Color};
 pub use desktop::{is_media, App, Desktop, Event, Key, MediaDraw, MediaTick, Redraw};

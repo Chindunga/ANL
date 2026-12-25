@@ -446,8 +446,8 @@ impl<S: Sys> Init<S> {
         self.plat.sys.log(&line);
         self.sup.boot(&mut self.plat);
         self.journal();
-        let table = self.table();
-        self.plat.sys.report(&table);
+        // Also when nothing starts by itself: what there is can be asked about.
+        self.publish();
     }
 
     /// Starts each person's agentd that is due.

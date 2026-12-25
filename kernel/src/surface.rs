@@ -72,6 +72,7 @@ static CLIPS: AtomicU64 = AtomicU64::new(0);
 static LOOKS: AtomicU64 = AtomicU64::new(0);
 static PLAYS: AtomicU64 = AtomicU64::new(0);
 static DROPS: AtomicU64 = AtomicU64::new(0);
+static ACCESS: AtomicU64 = AtomicU64::new(0);
 static GRANTS_USED: AtomicU64 = AtomicU64::new(0);
 static CRASHES: AtomicU64 = AtomicU64::new(0);
 
@@ -294,6 +295,16 @@ impl Surfaces {
                 service_answer(&req, reply, counter);
                 if full { Redraw::Full } else { Redraw::None }
             }
+            sysabi::SURF_ACCESS => {
+                let Some(id) = u32_at(d, 2) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
+                if !self.list.iter().any(|s| s.id == id && s.pid == req.pid) { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None; }
+                let text = &d[6.min(d.len())..];
+                if text.len() > sysabi::SURF_ACCESS_MAX { bump(&REFUSED); answer(&req, Err((Errno::TooBig, "a description is at most 4096 bytes"))); return Redraw::None; }
+                let Ok(text) = core::str::from_utf8(text) else { answer(&req, Err((Errno::Inval, "text is not UTF-8"))); return Redraw::None };
+                let (reply, r) = desk.surface_access(id, String::from(text), p);
+                service_answer(&req, reply, &ACCESS);
+                r
+            }
             _ => { answer(&req, Err((Errno::Inval, "unknown surface operation"))); Redraw::None }
         }
     }
@@ -386,6 +397,6 @@ impl Surfaces {
 /// For `display`: surfaces now, and since start.
 pub fn status() -> String {
     let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
-    format!("app surfaces: {} open, {} created, {} commit(s), {} resize(s), {} presented notice(s), {} refused\napp services: {} notification(s), {} clipboard use(s), {} appearance ask(s), {} play(s), {} drop(s) taken, {} drop read(s), {} crash notice(s)",
-        g(&OPEN), g(&CREATED), g(&COMMITS), g(&RESIZES), g(&PRESENTED), g(&REFUSED), g(&NOTES), g(&CLIPS), g(&LOOKS), g(&PLAYS), g(&DROPS), g(&GRANTS_USED), g(&CRASHES))
+    format!("app surfaces: {} open, {} created, {} commit(s), {} resize(s), {} presented notice(s), {} refused\napp services: {} notification(s), {} clipboard use(s), {} appearance ask(s), {} play(s), {} drop(s) taken, {} drop read(s), {} crash notice(s), {} description(s) for the reader",
+        g(&OPEN), g(&CREATED), g(&COMMITS), g(&RESIZES), g(&PRESENTED), g(&REFUSED), g(&NOTES), g(&CLIPS), g(&LOOKS), g(&PLAYS), g(&DROPS), g(&GRANTS_USED), g(&CRASHES), g(&ACCESS))
 }

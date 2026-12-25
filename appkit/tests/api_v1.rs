@@ -75,6 +75,19 @@ fn the_1_2_interface() {
     let _ = Action::Menu(1, 0, 0);
 }
 
+/// What 1.3 added.
+#[test]
+fn the_1_3_interface() {
+    use appkit::event::Way;
+    assert!(appkit::SDK_VERSION >= (1, 3));
+    let _: fn(&Ui, WidgetId) -> Option<(usize, usize)> = Ui::selection;
+    let _: fn(&Ui, WidgetId) -> &str = Ui::selected_text;
+    let _: fn(&mut Ui, WidgetId, usize, usize) -> bool = Ui::select_text;
+    let _: fn(&mut Ui, WidgetId, &str) = Ui::set_caption;
+    for w in [Way::Left, Way::Right, Way::Up, Way::Down, Way::Home, Way::End, Way::PageUp, Way::PageDown] { let _ = Key::Select(w); }
+    let _ = (Key::PageUp, Key::PageDown);
+}
+
 #[test]
 fn the_guide_example() {
     // docs/SDK.md, "A first app": a field, a button, and what pressing it does.

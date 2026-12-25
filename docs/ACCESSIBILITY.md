@@ -7,9 +7,9 @@ languages, scripts and keyboard layouts are handled. For each item it says where
 
 `gfx/src/a11y.rs` defines `Node`, which has:
 - a role: desktop, menu bar, toolbar, button, window, search, list, list item, dialog, text field, status, tab,
-  check box or slider;
+  check box or slider, and in program windows label, image, menu, menu item or choice;
 - a name, a value and a bounding box;
-- state bits: focused, selected, minimised, checked, not checked;
+- state bits: focused, selected, minimised, checked, not checked, disabled;
 - a position ("2 of 6");
 - children.
 
@@ -20,7 +20,8 @@ languages, scripts and keyboard layouts are handled. For each item it says where
 - **Windows:** front window first. They contain:
   - Files: its list, with the selected item;
   - Terminal: its command line;
-  - Settings: its tabs, plus the rows of the Appearance or Accessibility page.
+  - Settings: its tabs, plus the rows of the Appearance or Accessibility page;
+  - a program's window: its controls, as the program describes them (below).
 - **Overlays:** Find (search field and results), the permission and administrator prompts, and the current
   notification.
 
@@ -34,6 +35,18 @@ text.
 
 **Secrets.** Secret text fields report only their length ("4 characters"), never the characters. This covers
 the PIN fields and the Terminal command line, since a command such as `become alice 1111` carries a PIN.
+
+**Program windows (2026-12-25).** A program tells the desktop what is in its window with `SURF_ACCESS` (ABI 1.30,
+the format is in `abi/syscall.rs`): one line per control with its role, state, place, name and value. An app built with
+the SDK needs to do nothing: the runner describes the standard controls whenever they change (`appkit/src/access.rs`),
+open menus and lists of choices included. The desktop trusts none of it:
+- a description that is not in the format, too long or with a role that is the desktop's own is refused;
+- places are kept inside the window, and at most one control has the focus, and that only in the front window;
+- control characters are taken out, so that a name cannot forge a line of the log.
+
+What a person typed or keeps in a program is not logged. Text fields report how much they hold, where the caret is and how
+much is selected. Labels, list rows, the choice made and the line shown of a text to read are marked as the person's
+content: the reader says them and the caption shows them, while the tree and the log have `…` or leave them out.
 
 `a11y tree` in the Terminal prints the tree and writes it to the log, one `a11y:` line per element:
 

@@ -1728,7 +1728,32 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     require(r"ime: U\+20AC typed", n)
     require("cmd: [^\\n]*say \u20ac", n)
     q.run("a11y text 100", r"a11y: [^\n]*text 100%")
+    accessible_app(q, tag, key, require)
     q.run("a11y reader off", r"reader: Screen reader off")
+
+
+def accessible_app(q, tag, key, require):
+    """A program's window (SDK 1.3, SURF_ACCESS): the reader follows the keyboard through its controls. What is typed or
+    chosen in it is the person's: the log has the control and how much it holds, never what."""
+    n = q.mark(); q.run("run sdkpad", r"started sdkpad as pid")
+    require(r"reader: Write something, text field, 0 characters", n)
+    key("q", r"reader: Write something, text field, 1 character")
+    key("shift-left", r"reader: Write something, text field, 1 character, 1 selected")
+    key("tab", r"reader: Cover, choice\n")
+    key("down", r"reader: Cover, choice\n")
+    key("tab", r"reader: File, menu, 1 of 2")
+    key("ret", r"reader: New, menu item, Ctrl\+N, 1 of 4")
+    key("down", r"reader: Open\.\.\., menu item, Ctrl\+O, 2 of 4")
+    key("esc", r"reader: File, menu, 1 of 2")
+    key("alt-tab", r"reader: Command line, text field")
+    n = q.mark(); q.run("a11y tree", r'a11y: \s*window "Terminal"')
+    require(r'a11y: \s*window "Pad"', n); time.sleep(0.5)
+    tree = log()[n:]
+    for want in (r'a11y: \s*menu "Edit" \(2/2\)', r'a11y: \s*textfield "Write something" = "1 character', r'a11y: \s*choice "Cover" = "\u2026"', r'a11y: \s*image "\u2026"'):
+        if not re.search(want, tree): failures.append(f"{tag}: the tree of a program's window lacks {want!r}")
+    if "Forest" in tree: failures.append(f"{tag}: the tree shows what was chosen in a program's window")
+    key("alt-tab", r"reader: File, menu, 1 of 2")
+    key("ctrl-q", r'wm: app window "Pad" gone')
 
 
 if os.environ.get("ONLY") == "accessibility":
@@ -2349,6 +2374,18 @@ def services_smoke():
         require(r"proc: spawned svctest pid \d+ uid 1\d\d\d", n)
         n = q.mark(); q.run("run agents", r"agentd \d+ for uid 1\d\d\d: 1 unit"); require(r"mine\s+running \(pid \d+\), 2 restart", n)
         n = q.mark(); q.run("run agents status mine", r"unit mine"); require(r"saved\s+1 state entry", n); require(r"exited with code 3", n)
+        # The Task Manager lists them first, as theirs to control: stopped only when asked twice, started at once.
+        n = q.mark(); q.mon("sendkey ctrl-shift-esc"); require(r"wm: (focus|open) Task Manager", n)
+        for _ in range(3):
+            q.mon("sendkey tab", 0.4)
+        require(r"tasks: services \(\d+ listed\)", n)
+        q.mon("sendkey down", 0.4)
+        n = q.mark(); q.mon("sendkey spc"); require(r"tasks: details of mine \(\d\d? lines\)", n); time.sleep(1); q.shot("services-details")
+        n = q.mark(); q.mon("sendkey spc"); require(r"tasks: back to the services", n)
+        n = q.mark(); q.mon("sendkey s"); require(r"tasks: confirm stop mine", n); time.sleep(1); q.shot("services-own")
+        n = q.mark(); q.mon("sendkey s"); require(r"tasks: stop mine", n); time.sleep(2.5)
+        n = q.mark(); q.mon("sendkey s"); require(r"tasks: start mine", n); require(r"svctest\[\d+\]: stash: run \d+ \(1 entry restored from init\)", n)
+        n = q.mark(); q.mon("sendkey esc"); require(r"frame: [^\n]*focus=Terminal", n)
         n = q.mark(); q.run("run agents stop mine", r"asked agentd to stop mine")
         n = q.mark(); q.run("run agents", r"mine\s+stopped")
         # initd supervises it: a crash brings it back, with the units; after `quit` it stays away.
@@ -3914,6 +3951,8 @@ def usb_smoke():
             require(rf"usb: hot plug: device connected on port {re.escape(seen)}\n", n, 30)
             # QEMU gives its input to the pointer that came last. A tablet's clicks stay where its wheel turned.
             if dev in ("usb-mouse", "usb-tablet", "aurora-usb-receiver"): time.sleep(1.5); wheel_files(q, require, f"{dev} on {bus} port {port}", tablet if "tablet" in dev else None)
+        # Files has the keyboard since its wheel was turned.
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
         q.run("usb", r"out: [^\n]*port 5 [^\n]*HID boot mouse with a wheel"); q.run("usb", r"out: [^\n]*port 1\.4 [^\n]*\(places on the screen\)")
         # The keyboard that came last types: a receiver's, whose mouse was used above. Its volume keys are left alone.
         for port in (r"16\.2 [^\n]*HID boot keyboard", r"16\.4 [^\n]*HID boot keyboard \+ HID boot mouse with a wheel", r"1\.5 [^\n]*HID boot keyboard \+ HID boot mouse with a wheel", r"6 [^\n]*HID boot keyboard \+ HID boot mouse with a wheel"):
@@ -4567,7 +4606,7 @@ def sdk_app(q, require):
     require(r"proc: sdkdemo: focus true", n, 30)
     m = require(r"proc: sdkdemo: checks (\d+) passed, (\d+) failed", n, 60)
     if m.group(2) != "0" or int(m.group(1)) < 13: failures.append(f"sdk: the app's own checks: {m.group(1)} passed, {m.group(2)} failed")
-    require(r"proc: sdkdemo: every SDK 1.0 service \(2[2-9]\)", n, 30)
+    require(r"proc: sdkdemo: every SDK 1.0 service \((?:2[2-9]|[3-9]\d)\)", n, 30)
     require(r"clipboard: \d+ character\(s\) from surface \d+", n, 30)
     require(r"toast: SDK demo .{1,3} SDK demo: checks running", n, 30)
     time.sleep(1.2)
@@ -4631,7 +4670,7 @@ def sdk_app(q, require):
 
 
 def sdk_pad(q, require):
-    """SDK 1.2: sdkpad, a notepad with menus, their shortcuts, a text area that scrolls, a choice and a picture."""
+    """SDK 1.3: sdkpad, a notepad with menus, their shortcuts, a text area that scrolls and whose text is selected, a choice and a picture."""
     n = q.mark(); q.click(100, 300); q.run("run sdkpad", r"started sdkpad as pid")
     m = require(r'wm: open app window "Pad" 420x320 at (\d+),(\d+)', n, 30)
     x0, y0 = map(int, m.groups())
@@ -4641,13 +4680,26 @@ def sdk_pad(q, require):
     k = q.mark(); q.mon("sendkey ctrl-s", 0.3)
     require(r"proc: sdkpad: saved \(13 bytes\)", k, 20)
     # The Edit menu with the pointer: everything onto the clipboard, then pasted often enough to scroll.
-    k = q.mark(); q.click(x0 + 75, y0 + 16); time.sleep(0.5); q.shot("sdk-pad-menu"); q.click(x0 + 100, y0 + 30 + 5 + 13)
-    require(r"proc: sdkpad: copy all: done", k, 15)
+    k = q.mark(); q.click(x0 + 75, y0 + 16); time.sleep(0.5); q.shot("sdk-pad-menu"); q.click(x0 + 100, y0 + 30 + 5 + 26 + 13)
+    require(r"proc: sdkpad: copy: 13 bytes done", k, 15)
+    q.mon("sendkey right", 0.2)
     for i in range(1, 7):
         k = q.mark(); q.mon("sendkey ret", 0.2); q.mon("sendkey ctrl-v", 0.3)
         time.sleep(0.5)
     k = q.mark(); q.mon("sendkey ctrl-s", 0.3)
     require(r"proc: sdkpad: saved \(97 bytes\)", k, 20)
+    # Part of it (SDK 1.3), cut and pasted back: the last letters with Shift and the arrows, then the last line with the
+    # pointer. Nine lines of 20 pixels show, so that line is the ninth.
+    def cut(what, left):
+        q.shot(f"sdk-pad-{what}")
+        for key, size in (("ctrl-x", left), ("ctrl-v", 97)):
+            k = q.mark(); q.mon(f"sendkey {key}", 0.5); q.mon("sendkey ctrl-s", 0.3)
+            require(rf"proc: sdkpad: saved \({size} bytes\)", k, 20)
+    for i in range(3): q.mon("sendkey shift-left", 0.2)
+    cut("shift", 94)
+    row = y0 + 38 + 6 + 8 * 20 + 10
+    q.drag(x0 + 100, row, x0 + 14, row)
+    cut("drag", 92)
     # New, from the File menu with the keyboard: Shift-Tab goes to the menu bar, which stands before the text.
     k = q.mark(); q.mon("sendkey shift-tab", 0.3)
     for key in ["left", "ret", "ret"]: q.mon(f"sendkey {key}", 0.3)

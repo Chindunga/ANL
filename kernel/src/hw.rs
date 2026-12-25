@@ -760,7 +760,7 @@ pub fn usb_key(usage: u8, mods: u8) -> Option<aurora_gfx::Key> {
             let (lo, hi) = crate::uusb::usage_char(u)?;
             if mods & 0x11 != 0 && lo.is_ascii_lowercase() { Key::Ctrl(lo) } else { Key::Char(if shift { hi } else { lo }) }
         }
-    })
+    }.with_shift(shift))
 }
 
 impl Hw {

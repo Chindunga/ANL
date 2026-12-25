@@ -82,7 +82,7 @@ Reclaim and blocked calls: a program blocked in message receive, child wait, con
 
 ## ABI 1.5 additions (unreleased)
 
-Call 0x98 `svc_report(ptr, len)`: only the service manager (initd, the kernel's pid 1 at boot) may call it; it stores up to 2048 bytes of unit table that the `services` call shows. Anyone else gets `Perm`, more than 2048 bytes `TooBig`.
+Call 0x98 `svc_report(ptr, len)`: only service managers may call it. initd (the kernel's pid 1 at boot) stores up to 2048 bytes of unit table that the `services` call shows, and a person's `agentd` the table of that person's own units, which the desktop's Task Manager shows them and nobody else. Anyone else gets `Perm`, more than 2048 bytes `TooBig`.
 
 `wait` flag 2 (`WNOTIFY`): `wait(0, 0, WNOTIFY)` returns 0 at once and from then on the kernel queues a message from pid 0, `exit <pid>`, whenever one of the caller's children ends (once per child; dropped if the queue is full). The child is still collected with `wait`. Pid 0 cannot be forged as a sender, so a process can trust such a notice.
 

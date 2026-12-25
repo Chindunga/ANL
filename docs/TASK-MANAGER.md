@@ -12,7 +12,7 @@ subject to the VM's or machine's rendering speed. Terminal previews are
 hidden while there is unsent input.
 
 - **Keyboard**: Use the arrow keys to select a window and Enter to switch
-  to it. Tab cycles through Windows, Processes, and Performance. Page Up and Page Down
+  to it. Tab cycles through Windows, Processes, Performance, and Services. Page Up and Page Down
   change pages when there are more items than fit.
 - **Lock and account changes**: Task Manager closes on lock and does not
   preserve its thumbnails, process rows, or confirmations across accounts.
@@ -70,6 +70,22 @@ as zero. Closing Task Manager or locking the screen clears the history.
   bring-up path does not yet provide a verified native engine backend.
   Display refreshes and compositor work are not substitutes for GPU load.
 
+## Services
+
+The person's own services (units in `~/Library/LaunchAgents`, run by their
+`agentd`), marked "yours", and below them the system's, as initd reports them:
+name, state, process, restarts, and why each last ended. The list refreshes
+about once a second. One that should run and does not is tinted red.
+
+- **Details**: Shows the selected service's program, dependencies, limits,
+  health check, and last exits in place of the list. Space does the same;
+  Escape goes back. The wheel and the arrow keys scroll.
+- **Stop, Start, and Restart**: Stopping and restarting ask for confirmation;
+  Escape cancels. S stops or starts, Enter restarts.
+- **Permissions**: Everyone controls their own services and sees the system's.
+  Only the administrator controls those. The kernel rechecks this for each
+  request. See [Services](SERVICES.md).
+
 ## Verify in QEMU
 
 Build diagnostic media and run the focused smoke test:
@@ -83,7 +99,9 @@ The test uses a fresh diagnostic disk rather than your installed system.
 It checks launch, live thumbnail changes, window restore, process control,
 account scoping, and actual resource graph pixels. It checks positive read
 and write rates after guest file I/O and verifies GPU busy time is reported as
-unavailable. QEMU captures are written to `target/shots/`.
+unavailable. An administrator restarts a system service. The `services` suite
+stops and starts a service of a person's own. QEMU captures are written to
+`target/shots/`.
 
 See QEMU screenshots of the [Windows view](screenshots/task-manager-windows.png)
 the [Processes view](screenshots/task-manager-processes.png), and the

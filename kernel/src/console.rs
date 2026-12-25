@@ -95,12 +95,28 @@ impl Provider for Console {
         let c = self.s.cred();
         proc::end_from_desktop(pid, c.uid, c.admin, self.shell)
     }
-    fn services(&mut self) -> Vec<aurora_gfx::provider::ServiceRow> { aurora_gfx::provider::ServiceRow::parse(&proc::service_report()) }
-    fn service_restart(&mut self, name: &str) -> Result<String, String> {
-        // Asked by the desktop: the rights are the session's, as for `services restart`.
+    fn services(&mut self) -> Vec<aurora_gfx::provider::ServiceRow> {
+        use aurora_gfx::provider::ServiceRow;
+        let own = agents::of(self.s.cred().uid).map(|a| ServiceRow::parse(&proc::agent_report(a))).unwrap_or_default();
+        own.into_iter().map(|r| ServiceRow { own: true, ..r }).chain(ServiceRow::parse(&proc::service_report())).collect()
+    }
+    fn service_control(&mut self, verb: &str, name: &str, own: bool) -> Result<String, String> {
+        // Asked by the desktop: the rights are the session's, as for `services` and `agents`.
+        if !matches!(verb, "start" | "stop" | "restart") { return Err(String::from("no such request")); }
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || own && b == b'.') { return Err(String::from("no such service")); }
+        if own {
+            let agent = agents::of(self.s.cred().uid).ok_or_else(|| String::from("your service manager is not running"))?;
+            if proc::agent_detail(agent, name).is_none() { return Err(format!("you have no service named {}", name)); }
+            // From pid 0, which the managers accept as an administrator.
+            if !proc::kernel_send(agent, format!("{} {}", verb, name).as_bytes()) { return Err(String::from("your service manager is busy; try again")); }
+            return Ok(format!("asked agentd to {} {}", verb, name));
+        }
         if !self.s.cred().admin { return Err(String::from("only the admin can control services")); }
-        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') { return Err(String::from("no such service")); }
-        aush::Host::service_control(&mut self.s.host, "restart", name)
+        aush::Host::service_control(&mut self.s.host, verb, name)
+    }
+    fn service_detail(&mut self, name: &str, own: bool) -> Vec<String> {
+        let found = if own { agents::of(self.s.cred().uid).and_then(|a| proc::agent_detail(a, name)) } else { proc::service_detail(name) };
+        found.unwrap_or_else(|| alloc::vec![format!("Nothing is known about {}", name)])
     }
     fn private_command(&self, line: &str) -> Option<&'static str> { aush::private_command(line) }
     fn perm_rows(&mut self) -> Vec<aurora_gfx::provider::PermRow> {

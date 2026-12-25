@@ -495,7 +495,7 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                                 // A service the kernel marked (a port daemon) keeps the priority it was given.
                                 // A person's service manager runs like their programs, in a session of its own.
                                 if !c.service && !agent { c.prio = j.prio; c.nice = j.nice; }
-                                c.parent = j.pid; (c.pgid, c.sid) = if agent { (pid, pid) } else { (pg, sd) }; c.allow = al & c.allow; c.strict = st || c.strict; if vl.is_some() { c.veil = vl; }
+                                c.parent = j.pid; c.agent = agent; (c.pgid, c.sid) = if agent { (pid, pid) } else { (pg, sd) }; c.allow = al & c.allow; c.strict = st || c.strict; if vl.is_some() { c.veil = vl; }
                                 add_reach(&mut c.reach, rc);
                                 c.args = core::mem::take(&mut j.data);
                                 // SPAWN_STOPPED: it waits for SIGCONT, so the parent can set its limits first.

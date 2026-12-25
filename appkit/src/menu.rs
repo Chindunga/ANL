@@ -4,6 +4,7 @@ use crate::event::{Key, Phase};
 use crate::ui::{Action, Kind, Rect, Ui, WidgetId, FIELD_PAD, TEXT};
 use alloc::string::String;
 use alloc::vec::Vec;
+use gfx::a11y::{Node, Role, DISABLED, FOCUSED};
 use gfx::canvas::Canvas;
 use gfx::text::{Face, Fonts};
 
@@ -77,6 +78,18 @@ impl Ui {
         Rect::new(w.rect.x + menus[..k].iter().map(|m| wide(&m.title)).sum::<i32>(), w.rect.y, wide(&menus[k].title), w.rect.h)
     }
 
+    /// The items that show of what is open, for the screen reader; the one marked has the keyboard.
+    pub(crate) fn open_items(&self) -> Vec<Node> {
+        let (Some(p), items) = (&self.popup, self.popup_items()) else { return Vec::new() };
+        let choice = matches!(self.widgets[p.owner].kind, Kind::Choice { .. });
+        // Lines between groups are none of the items counted.
+        let n = items.iter().filter(|t| !t.line()).count();
+        items.iter().enumerate().filter(|(_, t)| !t.line()).enumerate().filter(|(_, (k, _))| (p.top..p.top + self.popup_rows()).contains(k)).map(|(place, (k, t))| {
+            let (name, keys) = t.parts();
+            let b = gfx::desktop::Rect::new(p.rect.x as f32, (p.rect.y + EDGE + (k - p.top) as i32 * self.item_h()) as f32, p.rect.w as f32, self.item_h() as f32);
+            Node::new(if choice { Role::ListItem } else { Role::MenuItem }, name, b).value(keys).pos(place, n).states(if p.hot == Some(k) { FOCUSED } else { 0 } | if t.enabled { 0 } else { DISABLED })
+        }).collect()
+    }
     fn popup_items(&self) -> Vec<MenuItem> {
         let Some(p) = &self.popup else { return Vec::new() };
         self.items_of(p.owner, p.menu)

@@ -4,11 +4,38 @@
 
 use gfx::sysabi as abi;
 
+/// Where a key moves the caret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way { Left, Right, Up, Down, Home, End, PageUp, PageDown }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Char(char), Enter, Backspace, Escape, Up, Down, Left, Right, Tab, BackTab, Home, End, Delete,
     /// Ctrl held with a letter (`Ctrl('c')` copy, `Ctrl('v')` paste, `Ctrl('x')` cut, `Ctrl('a')` all).
     Ctrl(char),
+    /// 1.3, on ABI 1.30.
+    PageUp, PageDown,
+    /// A key that moves with Shift held, which selects text (1.3; before ABI 1.30 it comes without Shift).
+    Select(Way),
+}
+
+impl Key {
+    /// The way a key moves, if it does.
+    pub(crate) fn way(self) -> Option<Way> {
+        Some(match self {
+            Key::Left => Way::Left, Key::Right => Way::Right, Key::Up => Way::Up, Key::Down => Way::Down,
+            Key::Home => Way::Home, Key::End => Way::End, Key::PageUp => Way::PageUp, Key::PageDown => Way::PageDown,
+            _ => return None,
+        })
+    }
+    /// The key without Shift, for controls that have no text to select.
+    pub(crate) fn plain(self) -> Key {
+        let Key::Select(w) = self else { return self };
+        match w {
+            Way::Left => Key::Left, Way::Right => Key::Right, Way::Up => Key::Up, Way::Down => Key::Down,
+            Way::Home => Key::Home, Way::End => Key::End, Way::PageUp => Key::PageUp, Way::PageDown => Key::PageDown,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +89,10 @@ impl Decoder {
         let mut out = alloc::vec::Vec::new();
         match kind {
             abi::SURF_EV_KEY => if let Some(c) = char::from_u32(a as u32) { out.push(Event::Key(Key::Char(c))) },
-            abi::SURF_EV_SPECIAL => if let Some(k) = special(a) { out.push(Event::Key(k)) },
+            abi::SURF_EV_SPECIAL => if let Some(k) = special(a) {
+                let shift = b & abi::SURF_MOD_SHIFT != 0;
+                out.push(Event::Key(k.way().filter(|_| shift).map_or(k, Key::Select)));
+            },
             abi::SURF_EV_CLICK => if !self.pointer_seen {
                 // An older system: a click is a press and a release.
                 self.pointer(&mut out, Pointer { x: a, y: b, phase: Phase::Down, buttons: 1 });
@@ -100,6 +130,7 @@ pub fn special(a: i32) -> Option<Key> {
         abi::SURF_KEY_UP => Key::Up, abi::SURF_KEY_DOWN => Key::Down, abi::SURF_KEY_LEFT => Key::Left, abi::SURF_KEY_RIGHT => Key::Right,
         abi::SURF_KEY_TAB => Key::Tab, abi::SURF_KEY_BACKTAB => Key::BackTab, abi::SURF_KEY_HOME => Key::Home,
         abi::SURF_KEY_END => Key::End, abi::SURF_KEY_DELETE => Key::Delete,
+        abi::SURF_KEY_PAGE_UP => Key::PageUp, abi::SURF_KEY_PAGE_DOWN => Key::PageDown,
         _ => return None,
     })
 }
@@ -115,6 +146,9 @@ mod tests {
         assert_eq!(d.decode(abi::SURF_EV_KEY, 'é' as i32, 0), vec![Event::Key(Key::Char('é'))]);
         assert_eq!(d.decode(abi::SURF_EV_SPECIAL, abi::SURF_KEY_BACKTAB, 0), vec![Event::Key(Key::BackTab)]);
         assert_eq!(d.decode(abi::SURF_EV_SPECIAL, abi::SURF_KEY_CTRL | 'v' as i32, 0), vec![Event::Key(Key::Ctrl('v'))]);
+        assert_eq!(d.decode(abi::SURF_EV_SPECIAL, abi::SURF_KEY_HOME, 0), vec![Event::Key(Key::Home)]);
+        assert_eq!(d.decode(abi::SURF_EV_SPECIAL, abi::SURF_KEY_HOME, abi::SURF_MOD_SHIFT), vec![Event::Key(Key::Select(Way::Home))]);
+        assert_eq!(d.decode(abi::SURF_EV_SPECIAL, abi::SURF_KEY_ENTER, abi::SURF_MOD_SHIFT), vec![Event::Key(Key::Enter)]);
         assert!(d.decode(abi::SURF_EV_SPECIAL, 99, 0).is_empty());
         assert!(d.decode(200, 0, 0).is_empty(), "unknown kinds are ignored, so newer systems can add more");
     }

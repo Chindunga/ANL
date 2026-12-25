@@ -122,7 +122,7 @@ record!(Health { area, level, state, fix });
 record!(MediaInfo { title, video, audio, output, dur_ms });
 record!(HardwareSnapshot { cpu_model, pci_functions, usb_devices, audio_ready, ethernet });
 record!(TaskSnapshot { system_cpu, ram_used, ram_total, disk_busy, disk_rates, gpu_busy, hardware, worker_cpu, workers, heap_used, heap_total, processes });
-record!(ServiceRow { name, state, note });
+record!(ServiceRow { name, state, note, own });
 record!(PermRow { name, title, group, note, version, declared, user, allow, deny, running, locked });
 record!(PkgRow { name, title, summary, version, tool, perms, requires, installed, update, source, signer, previous });
 record!(PromptReq { app, perm, what });
@@ -325,7 +325,8 @@ calls! {
     52 mut printers() -> Vec<String>;
     53 mut print_file(path: &str => String, printer: &str => String) -> Result<String, String>;
     54 mut services() -> Vec<ServiceRow>;
-    55 mut service_restart(name: &str => String) -> Result<String, String>;
+    55 mut service_control(verb: &str => String, name: &str => String, own: bool => bool) -> Result<String, String>;
+    56 mut service_detail(name: &str => String, own: bool => bool) -> Vec<String>;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

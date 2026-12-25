@@ -115,16 +115,22 @@ pub(crate) mod heapless_fmt {
 /// Announcements from one step (a command and the focus it leaves, say) are spoken together, in order; the next
 /// step's cut them short, as a reader does when the focus moves on.
 pub(crate) fn desk_trace(lines: Vec<String>) {
-    let mut said: Vec<String> = Vec::new();
+    // What is said, and what of it may be logged.
+    let mut said: Vec<(String, String)> = Vec::new();
     for l in lines {
+        let (l, own) = match l.split_once(aurora_gfx::a11y::UNLOGGED) { Some((l, own)) => (String::from(l), Some(String::from(own))), None => (l, None) };
         if let Some(t) = l.strip_prefix("reader: ") {
             // The same element again (typing: "Command line, text field, 3 characters" after "... 2 characters"):
             // only its latest state is said.
             let element = |x: &str| String::from(x.split(", ").next().unwrap_or(""));
-            if said.last().is_some_and(|p| element(p) == element(t)) { said.pop(); }
-            said.push(String::from(t));
+            let logged = String::from(t);
+            let t = own.unwrap_or_else(|| logged.clone());
+            if said.last().is_some_and(|p| element(&p.0) == element(&t)) { said.pop(); }
+            said.push((t, logged));
         }
         if TEST_SERIAL { serial::write_line(&l); }
     }
-    if !said.is_empty() { speechport::say(&said.join(". ")); }
+    if said.is_empty() { return; }
+    let (all, logged): (Vec<String>, Vec<String>) = said.into_iter().unzip();
+    speechport::say(&all.join(". "), &logged.join(". "));
 }

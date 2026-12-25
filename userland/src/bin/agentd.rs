@@ -116,6 +116,9 @@ impl Sys for Agent {
         let l = match line.strip_prefix("initd") { Some(r) => alloc::format!("agentd{}", r), None => String::from(line) };
         self.note(l);
     }
+    // The Task Manager shows them to the person whose they are.
+    fn report(&mut self, table: &str) { let _ = svc_report(table.as_bytes()); }
+    fn detail(&mut self, text: &str) { let _ = svc_detail(text.as_bytes()); }
     fn spawn_full(&mut self, program: &str, args: &[String], stopped: bool) -> Result<Pid, &'static str> {
         let mut block: Vec<u8> = Vec::new();
         for a in args { block.extend_from_slice(a.as_bytes()); block.push(0); }

@@ -47,6 +47,12 @@ pub(crate) fn start(uid: &str) -> Result<u32, proc::sysabi::Errno> {
     Ok(pid)
 }
 
+/// The service manager of person `uid`, while it runs.
+pub(crate) fn of(uid: u32) -> Option<u32> {
+    let agent = PEOPLE.lock().iter().find(|x| x.uid == uid).map_or(0, |x| x.agent);
+    (agent != 0 && proc::alive(agent)).then_some(agent)
+}
+
 /// Once a pass: tells initd of sessions it has not heard of, and ends what belongs to sessions that are over.
 pub(crate) fn pass(con: &Console) {
     if PEOPLE.lock().is_empty() { return; }

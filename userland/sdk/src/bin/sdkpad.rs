@@ -1,4 +1,4 @@
-//! The SDK's second sample (docs/SDK.md, 1.2): a notepad with menus and their shortcuts, a text area that scrolls, a
+//! The SDK's second sample (docs/SDK.md, 1.3): a notepad with menus and their shortcuts, a text area that scrolls, a
 //! choice and a picture. It keeps its text in its own data folder, so it needs no permission. The steps are logged as
 //! `sdkpad: ...` for the QEMU display suite, with the size of the text and never the text.
 #![no_std]
@@ -47,6 +47,7 @@ impl Pad {
         log(&format!("{} ({} bytes)", what, n));
         cx.ui.set_text(STATUS, &format!("{}, {} bytes", what, n));
     }
+    fn select_all(&self, ui: &mut Ui) { ui.select_text(TEXT, 0, usize::MAX); }
     fn set_changed(&mut self, ui: &mut Ui, on: bool) { self.changed = on; ui.set_item_enabled(MENUS, FILE, SAVE, on); }
 
     fn open(&mut self, cx: &mut Cx, path: &str) {
@@ -74,7 +75,7 @@ impl App for Pad {
     fn build(&mut self, ui: &mut Ui) {
         ui.menu_bar(MENUS, Rect::new(4, 2, 412, 28), alloc::vec![
             Menu::new("File", &["New\tCtrl+N", "Open...\tCtrl+O", "Save\tCtrl+S", "-", "Quit\tCtrl+Q"]),
-            Menu::new("Edit", &["Copy all\tCtrl+C", "Paste\tCtrl+V", "-", "To the start", "To the end"])]);
+            Menu::new("Edit", &["Cut\tCtrl+X", "Copy\tCtrl+C", "Paste\tCtrl+V", "-", "Select all\tCtrl+A", "To the start", "To the end"])]);
         ui.text_area(TEXT, Rect::new(12, 38, 396, 200), "Write something");
         ui.image(PICTURE, Rect::new(12, 248, 120, 60), 240, 120, cover(0), "The cover");
         ui.choice(COVER, Rect::new(146, 248, 130, 28), COVERS.iter().map(|c| String::from(c.0)).collect(), Some(0), "Cover");
@@ -95,9 +96,17 @@ impl App for Pad {
             Action::Menu(MENUS, FILE, 1) => { let d = aurora_sdk::data_dir("sdkpad"); cx.open_dialog(OPENED, Mode::Open, &d); log("open dialog"); }
             Action::Menu(MENUS, FILE, SAVE) => self.save(cx),
             Action::Menu(MENUS, FILE, 4) => { log("quit"); cx.quit(); }
-            Action::Menu(MENUS, EDIT, 0) => { let t = String::from(cx.ui.text(TEXT)); let r = cx.copy(&t); log(&format!("copy all: {}", if r.is_ok() { "done" } else { "refused" })); }
-            Action::Menu(MENUS, EDIT, 1) => if let Ok(t) = cx.paste() { if cx.ui.insert(TEXT, &t) { self.set_changed(cx.ui, true); self.note(cx, "pasted"); } },
-            Action::Menu(MENUS, EDIT, n) => { cx.ui.scroll(TEXT, if n == 3 { isize::MIN } else { isize::MAX }); }
+            // As the keys do: what is selected, or else everything.
+            Action::Menu(MENUS, EDIT, n @ 0..=1) => {
+                if cx.ui.selection(TEXT).is_none() { self.select_all(cx.ui); }
+                let t = String::from(cx.ui.selected_text(TEXT));
+                let done = cx.copy(&t).is_ok();
+                if done && n == 0 && cx.ui.insert(TEXT, "") { self.set_changed(cx.ui, true); }
+                log(&format!("{}: {} bytes {}", if n == 0 { "cut" } else { "copy" }, t.len(), if done { "done" } else { "refused" }));
+            }
+            Action::Menu(MENUS, EDIT, 2) => if let Ok(t) = cx.paste() { if cx.ui.insert(TEXT, &t) { self.set_changed(cx.ui, true); self.note(cx, "pasted"); } },
+            Action::Menu(MENUS, EDIT, 4) => self.select_all(cx.ui),
+            Action::Menu(MENUS, EDIT, n) => { cx.ui.scroll(TEXT, if n == 5 { isize::MIN } else { isize::MAX }); }
             _ => {}
         }
     }

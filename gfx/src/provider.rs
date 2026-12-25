@@ -105,6 +105,8 @@ pub struct ServiceRow {
     pub state: String,
     /// The rest of the report: the process, restarts, why it last ended.
     pub note: String,
+    /// The person's own, run by their service manager and not the system's.
+    pub own: bool,
 }
 
 impl ServiceRow {
@@ -117,11 +119,13 @@ impl ServiceRow {
             if name == "health" || rest.is_empty() { return None; }
             let end = rest.find([' ', ',']).unwrap_or(rest.len());
             let note = rest[end..].trim_start_matches([' ', ',']);
-            Some(ServiceRow { name: name.into(), state: rest[..end].into(), note: note.into() })
+            Some(ServiceRow { name: name.into(), state: rest[..end].into(), note: note.into(), own: false })
         }).collect()
     }
     /// It should run and does not.
     pub fn troubled(&self) -> bool { matches!(self.state.as_str(), "failed" | "blocked" | "backoff") }
+    /// It runs, or will by itself; the others can be started.
+    pub fn up(&self) -> bool { matches!(self.state.as_str(), "running" | "starting" | "backoff" | "waiting" | "idle") }
 }
 
 #[derive(Default)]
@@ -284,10 +288,12 @@ pub trait Provider {
     /// Uses the current session's credentials, never an identity supplied by the UI.
     fn task_snapshot(&mut self) -> TaskSnapshot { TaskSnapshot::default() }
     fn task_end(&mut self, _pid: u32) -> Result<(), String> { Err(String::from("Ending processes is not available here")) }
-    /// The system services as the service manager last reported them.
+    /// The person's own services and those of the system, as their service managers last reported them.
     fn services(&mut self) -> Vec<ServiceRow> { Vec::new() }
-    /// Restarts one, for an administrator.
-    fn service_restart(&mut self, _name: &str) -> Result<String, String> { Err(String::from("Restarting services is not available here")) }
+    /// `start`, `stop` or `restart` for one of them: a system service for an administrator, one of their `own` for anyone.
+    fn service_control(&mut self, _verb: &str, _name: &str, _own: bool) -> Result<String, String> { Err(String::from("Controlling services is not available here")) }
+    /// What is known about one: its state, limits and last exits.
+    fn service_detail(&mut self, _name: &str, _own: bool) -> Vec<String> { Vec::new() }
 }
 
 /// Terminal line styles, encoded as a leading control character so plain
