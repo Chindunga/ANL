@@ -333,7 +333,7 @@ fn valid_name(n: &str) -> bool {
         && !n.starts_with('-')
 }
 
-fn parse_version(v: &str) -> Option<(u16, u16, u16)> {
+pub fn parse_version(v: &str) -> Option<(u16, u16, u16)> {
     let mut it = v.split('.');
     let mut n = || -> Option<u16> { let s = it.next()?; if s.is_empty() || s.len() > 5 || !s.bytes().all(|b| b.is_ascii_digit()) { None } else { s.parse().ok() } };
     let r = (n()?, n()?, n()?);

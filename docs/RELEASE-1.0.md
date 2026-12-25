@@ -58,7 +58,7 @@ when only generation 1 remained. The test also refused a missing or
 unprovisioned TPM and rejected a modified payload.
 
 This is a software-TPM result, not physical TPM or firmware validation.
-Deployment needs a provisioned counter, consecutive signed generations,
+Deployment needs a provisioned counter, rising signed generations,
 and a Secure Boot policy that blocks older selectors and direct boot
 bypasses. TPM measurement and key sealing are separate work.
 

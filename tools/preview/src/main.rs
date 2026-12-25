@@ -253,6 +253,15 @@ fn perms(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     d.set_theme(false); d.render(); save(d.back(), "software-server-trouble");
     d.soft.tab = 0; d.set_theme(false); d.render(); save(d.back(), "software-server-browse");
     d.soft.sel = Some("paint".into()); d.set_theme(false); d.render(); save(d.back(), "software-server-sheet");
+    // The system itself: a newer version, and after "Update".
+    let system = PkgRow { name: "system".into(), title: "AuroraOS".into(), summary: "Version 0.9.1 is ready. An administrator can install it.".into(), version: "0.9.1".into(), base: true, installed: Some(("0.9.0".into(), true)), update: true, source: "updates.example.org".into(), signer: "AuroraOS".into(), ..Default::default() };
+    d.soft.rows.insert(0, system.clone());
+    d.soft.sel = None; d.soft.tab = 1; d.set_theme(false); d.render(); save(d.back(), "software-system");
+    d.soft.sel = Some("system".into()); d.set_theme(true); d.render(); save(d.back(), "software-system-sheet");
+    d.soft.rows[0] = PkgRow { summary: "Version 0.9.1 starts at the next restart.".into(), update: false, waits: true, previous: "0.9.0".into(), ..system };
+    d.set_theme(false); d.render(); save(d.back(), "software-system-restart");
+    d.soft.sel = None; d.set_theme(false); d.render(); save(d.back(), "software-system-waits");
+    d.soft.rows.remove(0);
     d.soft.sel = None; d.soft.server = None; d.soft.rows.truncate(3); d.soft.tab = 1;
     d.handle(Event::Key(Key::Escape), s);
     d.soft.sel = Some("appdemo".into()); d.set_theme(false);

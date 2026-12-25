@@ -45,7 +45,7 @@ pub type Note = (String, String, bool);
 
 impl<D: BlockDevice, H: Host> Session<D, H> {
     /// Whether the daemon has to hear anew what is here.
-    pub fn updates_changed(&mut self) -> bool { core::mem::take(&mut self.updates.changed) }
+    pub fn updates_changed(&mut self) -> bool { self.slots_moved() | core::mem::take(&mut self.updates.changed) }
 
     /// (server, generation, when) of the last good list.
     fn update_state(&mut self) -> (String, u64, u64) {
@@ -102,7 +102,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         kept.extend(self.deltas().into_iter().map(|(h, _)| u::delta_file(&h.name, h.from, h.to)));
         let mut asked: Vec<String> = self.updates.asked.iter().map(|a| a.name.clone()).collect();
         asked.dedup();
-        Facts { server, key: self.host.signing_key().unwrap_or_default(), seen: if same { seen } else { 0 }, checked: if same { checked } else { 0 }, revoked: self.revocation.as_ref().map_or(0, |r| r.generation), have, kept, asked }
+        Facts { server, key: self.host.signing_key().unwrap_or_default(), seen: if same { seen } else { 0 }, checked: if same { checked } else { 0 }, revoked: self.revocation.as_ref().map_or(0, |r| r.generation), have, kept, asked, system: self.system_reach() }
     }
 
     /// The certificate authorities of the trust store (DER).
@@ -133,6 +133,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 if let Some(why) = self.package_revoked(file, &p) { return Err(why); }
                 if apps::SEALED.iter().any(|(n, _)| *n == m.name) { return Err(String::from("it is part of the system and is renewed with it")); }
             }
+            What::System(_) => return Err(String::from("a system comes in pieces")),
             _ => self.delta_leads(&item, file)?,
         }
         self.make_room(&item)?;
@@ -166,11 +167,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let now = self.host.epoch();
         self.keep_update("state", format!("server {}\ngeneration {}\nchecked {}\n", server, list.generation, now).as_bytes())?;
         let (g, n) = (list.generation, list.items.iter().filter(|i| matches!(i.what, What::Package(_))).count());
+        let systems = match list.items.iter().filter(|i| matches!(i.what, What::System(_))).count() { 0 => String::new(), k => format!(", {} system{}", k, if k == 1 { "" } else { "s" }) };
         self.updates.list = Some(Some(list));
-        Ok(format!("list {} from {}, {} package{}", g, server, n, if n == 1 { "" } else { "s" }))
+        Ok(format!("list {} from {}, {} package{}{}", g, server, n, if n == 1 { "" } else { "s" }, systems))
     }
 
-    fn keep_update(&mut self, name: &str, file: &[u8]) -> Result<(), String> {
+    pub(crate) fn keep_update(&mut self, name: &str, file: &[u8]) -> Result<(), String> {
         let path = format!("{}/{}", DIR, name);
         if self.fs.stat(&Cred::KERNEL, &path).is_ok() { self.fs.write_file(&Cred::KERNEL, &path, file, false) }
         else { self.fs.root.provision_file(&path, aurafs::SYSTEM_UID, Sphere::System, NodeKind::File, file) }.map_err(|e| e.as_str().to_string())
@@ -243,6 +245,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 
     /// Installs `name` from the catalogs, or has it fetched from the server first: then it is installed once it is here.
     pub fn install_or_fetch(&mut self, name: &str, system: bool) -> Result<String, String> {
+        if name == sysupdate::NAME { return self.install_system(); }
         let why = match self.install_from_catalog(name, system) { Ok(m) => return Ok(m), Err(e) => e };
         // What a catalog has did not go in for a reason of its own.
         if self.can_install(name) { return Err(why); }
@@ -297,6 +300,8 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             let d = self.host.updates_status();
             if asked.is_err() && d.running && d.what.is_empty() && d.next_min > 0 { r.lines.push(format!("  next     in {} min", d.next_min)); }
         }
+        let line = self.system_line();
+        r.lines.push(format!("  system   {}", line));
         match asked { Ok(()) => r.lines.push(format!("{}the server is asked; what is new for this computer is fetched, and `pkg update` installs it", style::OK)), Err(e) => r.lines.push(err(name, e)) }
     }
 

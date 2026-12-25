@@ -3,8 +3,8 @@ was asked."""
 import http.server, os, re, ssl, threading, time
 
 class Server:
-    """`asked` has (path, headers) of every request. Modes: "good"; "cut" (the first answer for each package or delta ends
-    in the middle); "front" (cut like that, and it cannot go on in the middle: it starts again); "bent" (one byte of every
+    """`asked` has (path, headers) of every request. Modes: "good"; "cut" (the first answer for each package, delta or system
+    ends in the middle); "front" (cut like that, and it cannot go on in the middle: it starts again); "bent" (one byte of every
     package and delta is another); "gone" (404 for all but the list); "busy" (503); "silent" (takes the question and says nothing);
     "moved" (sends the asker on to /moved/...); "loop" (sends it on for ever)."""
 
@@ -43,7 +43,7 @@ class Server:
         if mode == "loop": return head(302, 0, ("Location", path + "x"))
         if mode == "moved" and not path.startswith("/moved/"): return head(302, 0, ("Location", "/moved" + path))
         file = os.path.join(self.folder, path.removeprefix("/moved").lstrip("/"))
-        program = file.endswith((".aap", ".aad"))
+        program = file.endswith((".aap", ".aad", ".efi"))
         if not re.fullmatch(r"[\w./-]+", path) or ".." in path or not os.path.isfile(file) or (mode == "gone" and program): return head(404, 0)
         data = open(file, "rb").read()
         if mode == "bent" and program: data = data[:-30] + bytes([data[-30] ^ 1]) + data[-29:]

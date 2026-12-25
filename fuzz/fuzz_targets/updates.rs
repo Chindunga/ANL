@@ -54,7 +54,7 @@ fuzz_target!(|data: &[u8]| {
             let _ = (l.fresh((2026, 12, 25), 3), l.fresh((1, 1, 1), 0));
             let have: Vec<_> = l.items.iter().take(40).filter(|i| !matches!(i.what, What::Revoked(_))).map(|i| (String::from(i.name()), (0, 0, 0))).collect();
             let asked = l.items.iter().skip(40).map(|i| String::from(i.name())).collect();
-            let mut f = Facts { have, asked, ..Facts::default() };
+            let mut f = Facts { have, asked, system: Some((0, u64::MAX)), ..Facts::default() };
             // What is wanted is fetched once and then no longer wanted.
             let mut rounds = 0;
             loop {

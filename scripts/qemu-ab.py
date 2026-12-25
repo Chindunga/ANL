@@ -6,11 +6,11 @@ import re
 from pathlib import Path
 import shutil
 import socket
-import struct
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager
+
+import abtpm
 
 p = argparse.ArgumentParser()
 p.add_argument("image", type=Path)
@@ -31,67 +31,9 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
 
     tpm_state = work / "tpm"
     tpm_state.mkdir()
-    tpm_ctrl, tpm_data = work / "tpm.ctrl", work / "tpm.data"
-
-    @contextmanager
-    def emulator(state, provision=False):
-        for path in (tpm_ctrl, tpm_data):
-            path.unlink(missing_ok=True)
-        cmd = [
-            "swtpm", "socket", "--tpm2", "--tpmstate", f"dir={state}",
-            "--ctrl", f"type=unixio,path={tpm_ctrl}", "--flags", "not-need-init",
-        ]
-        if provision:
-            cmd += ["--server", f"type=unixio,path={tpm_data}"]
-        # In VM mode QEMU passes the data file descriptor over the control
-        # socket; a dedicated raw data listener is only for provisioning.
-        with subprocess.Popen(cmd) as proc:
-            try:
-                for _ in range(100):
-                    if tpm_ctrl.exists() and (not provision or tpm_data.exists()):
-                        break
-                    if proc.poll() is not None:
-                        raise RuntimeError("swtpm exited")
-                    time.sleep(0.01)
-                else:
-                    raise RuntimeError("swtpm did not open its sockets")
-                yield
-            finally:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        # Some swtpm versions spin on SIGTERM after raw
-                        # provisioning disconnects. Never leave a live child
-                        # for Popen.__exit__ to wait on indefinitely.
-                        proc.kill()
-                        proc.wait(timeout=5)
-
-    def tpm_cmd(code, body, sessions=False):
-        with socket.socket(socket.AF_UNIX) as conn:
-            conn.settimeout(5)
-            conn.connect(str(tpm_data))
-            conn.sendall(struct.pack(">HII", 0x8002 if sessions else 0x8001, 10 + len(body), code) + body)
-            with conn.makefile("rb") as f:
-                _, size, status = struct.unpack(">HII", f.read(10))
-                assert 10 <= size <= 128 and status == 0, (hex(code), hex(status))
-                return f.read(size - 10)
-
     if not args.secure:
         p.error("the TPM-backed selector requires --secure")
-    with emulator(tpm_state, provision=True):
-        pw = struct.pack(">IIHBH", 9, 0x40000009, 0, 0, 0)
-        index = 0x01804A55
-        public = struct.pack(">IHIHH", index, 11, 0x42044014, 0, 8)
-        tpm_cmd(0x144, b"\0\0")  # TPM2_Startup(CLEAR)
-        # Only the factory fixture provisions using empty platform auth.
-        tpm_cmd(0x12A, struct.pack(">I", 0x4000000C) + pw + struct.pack(">HH", 0, len(public)) + public, True)
-        handles = struct.pack(">II", index, index) + pw
-        tpm_cmd(0x134, handles, True)
-        data = tpm_cmd(0x14E, handles + struct.pack(">HH", 8, 0), True)
-        assert data[4:14] == struct.pack(">HQ", 8, 1), data.hex()
-        tpm_cmd(0x145, b"\0\0")  # TPM2_Shutdown(CLEAR)
+    assert abtpm.counter(tpm_state, work, 1, make=True) == 1
 
     def vm(want, prompt=False, with_tpm=True, refuses=False, serial_want=None):
         serial = work / "serial.log"
@@ -114,8 +56,7 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
         if args.secure:
             cmd += ["-global", "driver=cfi.pflash01,property=secure,value=on"]
         if with_tpm:
-            cmd += ["-chardev", f"socket,id=tpmch,path={tpm_ctrl}", "-tpmdev", "emulator,id=tpm0,chardev=tpmch",
-                    "-device", "tpm-tis,tpmdev=tpm0"]
+            cmd += abtpm.qemu(work)
         proc = subprocess.Popen(cmd)
         try:
             deadline = time.monotonic() + (150 if serial_want else 90)
@@ -151,7 +92,7 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
     def boot(want, prompt=False, state=tpm_state, refuses=False, serial_want=None):
         if state is None:
             return vm(want, prompt, False, refuses)
-        with emulator(state):
+        with abtpm.emulator(state, work):
             return vm(want, prompt, True, refuses, serial_want)
 
     boot("TPM floor unavailable", state=None, refuses=True)
@@ -318,4 +259,36 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
     hist = subprocess.run(["mtype", "-i", esp, "::/aurora/slots/history"], check=True, env=env, capture_output=True, text=True).stdout
     assert "confirmed generation 4 in slot B (confirmed by hand)" in hist, hist
     print("full boot partition during an update: the trial ran, the history was kept, generation 4 stayed", flush=True)
+
+    # Generations may be skipped, and a trial that failed does not stand in the way of a later one: after generation 5,
+    # which could not prove itself, 9 is tried, proves itself, and the TPM's counter goes up all the steps.
+    def slot(generation, name):
+        manifest = work / f"gen{generation}.man"
+        sign(generation, a, manifest)
+        for src, dst in ((manifest, f"{name}.man"), (a, f"{name}.efi")):
+            subprocess.run(["mcopy", "-o", "-i", esp, src, f"::/aurora/slots/{dst}"], check=True, env=env)
+    slot(9, "a")
+    d, serial = boot("trial A generation 9", serial_want="health proof written to /media/")
+    assert "started by the boot selector from slot A" in serial, serial[-2000:]
+    d, _ = boot("confirmed A generation 9")
+    assert "trial A generation 9 proved healthy; confirming" in d and "TPM floor 4" in d, d
+    d, _ = boot("booting confirmed A generation 9")
+    assert "TPM floor 9" in d and "trial " not in d, d
+    print("generations 5 to 8 skipped after a failed trial: 9 was tried and kept", flush=True)
+
+    # A power cut while the counter goes up: it stands between the two generations, and what is kept in the firmware
+    # still names the old one. The start after it finishes the way instead of refusing both.
+    slot(12, "b")
+    boot("trial B generation 12", serial_want="health proof written to /media/")
+    assert abtpm.counter(tpm_state, work, 2) == 11
+    d, _ = boot("recovered confirmed B at TPM floor 11, raised to its generation")
+    assert "booting confirmed B generation 12" in d, d
+    d, _ = boot("booting confirmed B generation 12")
+    assert "TPM floor 12" in d and "recovered" not in d, d
+    print("power cut while the counter went up: the next start took it the rest of the way", flush=True)
+
+    # Farther ahead than the counter could follow in good time: not tried.
+    slot(12 + 65, "a")
+    d, _ = boot("booting confirmed B generation 12")
+    assert "inactive A generation 77 is more than 64 ahead of the TPM floor" in d and "trial " not in d, d
     print("TPM-backed A/B rollback protection and automatic trial confirmation passed in QEMU/OVMF with swtpm")

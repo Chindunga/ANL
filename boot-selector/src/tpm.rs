@@ -1,5 +1,6 @@
 //! TPM 2.0 NV monotonic counter through the firmware TCG2 protocol.
 //! Provisioning is deliberately not available through the boot selector.
+use aurora_crypto::update::SKIP_MAX;
 use uefi::{boot, proto::tcg::v2::Tcg, Status};
 
 const INDEX: u32 = 0x0180_4a55;
@@ -97,11 +98,13 @@ impl Floor {
         self.read()
     }
 
+    /// Raises the floor from `old` to `new`, one step after the other. A start that is cut off in between leaves it
+    /// where it was then: see `recover_at_floor`.
     pub fn advance(&mut self, old: u64, new: u64) -> Result<()> {
-        if old.checked_add(1) != Some(new) || self.current()? != old {
+        if new <= old || new - old > SKIP_MAX || self.current()? != old {
             return Err(Status::SECURITY_VIOLATION);
         }
-        self.authorized::<0>(NV_INCREMENT, &[])?;
+        for _ in old..new { self.authorized::<0>(NV_INCREMENT, &[])?; }
         self.lock(new)
     }
 

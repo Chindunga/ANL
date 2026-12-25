@@ -117,6 +117,33 @@ fn every_control_of_every_window() {
         key(&mut d, p, Key::Home);
     }
     d.close(App::Software);
+    // The system itself: as it is, with a newer one here, and waiting for the restart.
+    for (state, offers, back) in [("", None, false), ("newer", Some("Update"), false), ("waits", Some("Restart"), true)] {
+        p.config.push(("system".into(), state.into()));
+        d.ensure_open(App::Software, p);
+        key(&mut d, p, Key::SwitchTab(false));
+        for c in "auro".chars() { key(&mut d, p, Key::Char(c)); }
+        check(&mut d, p, "the system in the list");
+        key(&mut d, p, Key::Enter);
+        let all = window(&d, App::Software).children.clone();
+        let has = |n: &str| all.iter().any(|c| c.role == Role::Button && c.name == n);
+        assert!(!has("Open") && !has("Remove") && !has("Install") && has("Keep 0.9.0") == back, "{state}: {all:?}");
+        assert!(["Update", "Restart"].iter().all(|n| has(n) == (offers == Some(*n))), "{state}: {all:?}");
+        assert!(!all.iter().any(|c| c.name.contains("asks for access") || c.name == "Only for me"), "{state}: {all:?}");
+        check(&mut d, p, "the system's sheet");
+        p.asked.clear();
+        if offers.is_some() { tab_to(&mut d, p, offers.unwrap()); }
+        key(&mut d, p, Key::Enter);
+        assert_eq!(p.asked, match state { "newer" => vec!["install system true"], "waits" => vec!["Restart"], _ => vec![] });
+        if state == "newer" {
+            p.asked.clear();
+            tab_to(&mut d, p, "Update all (2)");
+            key(&mut d, p, Key::Enter);
+            assert_eq!(p.asked, ["install paint true", "install system true"], "the system last");
+        }
+        d.close(App::Software);
+    }
+    p.config.clear();
     key(&mut d, p, Key::TaskManager);
     d.ensure_open(App::Terminal, p);
     d.ensure_open(App::TaskManager, p);

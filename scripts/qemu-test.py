@@ -6303,6 +6303,140 @@ def updates_smoke():
         for s in (server, secure, liar): s.close()
 
 
+def system_update_smoke():
+    """A new version of the system itself from the server: into the slot that is not in use, started once on trial, kept when
+    it ran well and not when it did not. With Secure Boot (the public test keys of OVMF), the boot selector and a TPM."""
+    sys.path.insert(0, "scripts"); import updateserver, abtpm
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m: raise RuntimeError(f"system update did not reach {pat!r}\nselector:\n" + selector())
+        return m
+    folder, made = "target/system-www", "target/system-made"
+    for d in (folder, made): shutil.rmtree(d, ignore_errors=True); os.makedirs(d)
+    run = lambda *a, **k: subprocess.run(a, check=True, capture_output=True, text=True, **k).stdout
+    tool = lambda name, *a: run("cargo", "run", "-q", "--release", "-p", "aurora-sign", "--bin", name, "--", *a)
+    cert, key, seed, pub = "/usr/share/ovmf/PkKek-1-snakeoil.pem", made + "/uefi.key", made + "/update.seed", made + "/update.pub"
+    run("openssl", "pkey", "-in", cert.replace(".pem", ".key"), "-passin", "pass:snakeoil", "-out", key)
+    os.close(os.open(seed, os.O_CREAT | os.O_WRONLY, 0o600)); open(seed, "wb").write(bytes(32))
+    tool("aurora-update", "pub", seed, pub)
+    sbsign = lambda src, dst: run("sbsign", "--key", key, "--cert", cert, "--output", dst, src)
+    kernel = open("target/esp-test-serial/EFI/BOOT/BOOTX64.EFI", "rb").read()
+    def system(version, generation, to=folder):
+        """The kernel of this tree as another version: its name says so."""
+        old = b'AuroraOS 0.9.0 "'
+        if old not in kernel: raise RuntimeError("the kernel does not say its version as this test expects")
+        name = f"{to}/auroraos-{version}"
+        open(made + "/plain.efi", "wb").write(kernel.replace(old, f'AuroraOS {version} "'.encode()))
+        sbsign(made + "/plain.efi", name + ".efi"); tool("aurora-update", "sign", seed, str(generation), name + ".efi", name + ".man")
+        return name
+    env = dict(os.environ, AURORA_UPDATE_PUB_HEX=open(pub, "rb").read().hex(), AURORA_AB_QEMU_LOG="1")
+    run("cargo", "build", "--locked", "-p", "aurora-boot-selector", "--release", "--target", "kernel/x86_64-aurora-uefi.json",
+        "-Zbuild-std=core,alloc", "-Zbuild-std-features=compiler-builtins-mem", "-Zjson-target-spec", env=env)
+    sbsign("target/x86_64-aurora-uefi/release/aurora-boot-selector.efi", made + "/selector.efi")
+    media, disk, nv, debug = "target/system-update.img", "target/system-update-root.img", made + "/vars.fd", "target/system-selector.log"
+    if os.path.exists(media): os.remove(media)
+    first = system("0.9.0", 1, made)
+    run("bash", "scripts/make-ab-media.sh", "target/aurora-install-test-serial.img", media, made + "/selector.efi", pub, first + ".efi", first + ".man")
+    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd", nv)
+    os.makedirs(made + "/tpm")
+    if abtpm.counter(made + "/tpm", made, 1, make=True) != 1: raise RuntimeError("the TPM's counter does not start at 1")
+    server = updateserver.Server(folder); at = f"10.0.2.2:{server.port}"
+    selector = lambda: open(debug, errors="replace").read() if os.path.exists(debug) else ""
+    seen = [0]
+    def chose(want, t=120):
+        """Waits for what the boot selector says, after what it said before."""
+        end = time.time() + t
+        while time.time() < end:
+            i = selector().find(want, seen[0])
+            if i >= 0: seen[0] = i + len(want); return
+            time.sleep(0.3)
+        raise RuntimeError(f"the boot selector did not say {want!r}:\n{selector()[seen[0]:]}")
+    def start(tag):
+        if os.path.exists(debug): os.remove(debug)
+        seen[0] = 0
+        return Qemu(tag, args=("-global", "driver=cfi.pflash01,property=secure,value=on", "-debugcon", "file:" + debug, "-global", "isa-debugcon.iobase=0x402", *abtpm.qemu(made)),
+                    BOOT="media", BOOTIMG=media, DISK=disk, QEMU_MACHINE="q35,smm=on", OVMF_CODE="/usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd", OVMF_VARS=nv)
+    def ready(q, n, slot, note=None):
+        """The system is up: from which slot, what it tells people of it, and an administrator at the Terminal."""
+        require(rf"\[ ok \] update: started by the boot selector from slot {slot}", n, 240)
+        require(r"frame: [^\n]*locked=true", n, 240)
+        if note: require(r"\[info\] updates: " + note, n, 60)
+        # It is shown once somebody has signed in.
+        q.home(); m = q.mark(); signin(q)
+        if note: require(r"toast: " + note, m, 20)
+        m = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", m)
+        q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
+    def restart(q):
+        n = q.mark(); q.type("restart"); require(r"\[ ok \] restart requested", n, 60); return n
+    def check(said, t=120):
+        time.sleep(6); n = q.mark(); q.run("pkg check", r"out: [^\n]*the server is asked"); return require(said, n, t)
+    def well(n): require(r"update: trial boot healthy", n, 180); require(r"health proof written to /media/", n, 60)
+    index = lambda: tool("aurora-index", "target/keys", folder)
+    asked = lambda: [(p, h.get("Range")) for p, h in server.asked if p.endswith(".efi")]
+    try:
+        with abtpm.emulator(made + "/tpm", made):
+            q = start("system-update")
+            try:
+                chose("booting confirmed A generation 1"); ready(q, 0, "A")
+                q.run("pkg check", r"out: [^\n]*AuroraOS 0\.9\.0 +The system itself\.")
+                q.run("pkg update system", r"out: [^\n]*there is no newer system here")
+                # Two generations on. What was altered on the way is not kept; a transfer that breaks goes on where it was.
+                system("0.9.1", 3); said = index()
+                if "1 system(s)" not in said: failures.append("system update: the list was made as " + said)
+                server.mode = "bent"; n = q.mark()
+                q.run(f"config set update-server http://{at}/list", r"out: [^\n]*asked configd to set update-server")
+                require(r"\[warn\] updates: AuroraOS 0\.9\.1: the file there is not the one the list names", n, 120)
+                q.run("pkg update system", r"out: [^\n]*there is no newer system here")
+                server.mode = "cut"; server.asked.clear(); n = q.mark()
+                q.run("pkg list", r"out: [^\n]*system +0\.9\.0 ")
+                check(r"\[ ok \] updates: AuroraOS 0\.9\.1 \(generation 3\) is here, in slot B"); require(r"\[ ok \] updates: 1 can be installed", n, 20)
+                half = os.path.getsize(folder + "/auroraos-0.9.1.efi") // 2
+                if asked() != [("/auroraos-0.9.1.efi", None), ("/auroraos-0.9.1.efi", f"bytes={half}-")]: failures.append(f"system update: asked for {asked()}")
+                server.mode = "good"
+                # In Software: Update, then Restart or Keep.
+                def sheet():
+                    q.click(330 + 60, 90 + 62); time.sleep(1); q.click(330 + 170, 90 + 62); time.sleep(1.5); q.click(330 + 250, 90 + 117)
+                    m = q.mark(); time.sleep(1.5); return m
+                n = q.mark(); q.run("open Software", r"frame:"); time.sleep(1.5)
+                sheet(); require(r"software: details system", n, 10); q.shot("system-update-ready")
+                n = q.mark(); q.click(894, 576); require(r"software: AuroraOS 0\.9\.1 starts at the next restart, on trial first", n, 30); time.sleep(1); q.shot("system-update-list")
+                sheet(); q.shot("system-update-waits")
+                n = q.mark(); q.click(536, 576); require(r"software: AuroraOS 0\.9\.0 stays", n, 30)
+                n = q.mark(); q.click(100, 300); require(r"wm: focus Terminal", n)
+                q.run("pkg update system", r"out: [^\n]*AuroraOS 0\.9\.1 starts at the next restart, on trial first: if it does not run well, the computer goes back to 0\.9\.0")
+                q.run("pkg list", r"out: [^\n]*system +0\.9\.1 ")
+                n = q.mark(); q.run("open Software", r"frame:"); time.sleep(1); sheet()
+                n = q.mark(); q.click(894, 576)
+                chose("trial B generation 3"); ready(q, n, "B", r"AuroraOS 0\.9\.1 runs for the first time"); q.shot("system-update-trial")
+                q.run("pkg check", r"out: [^\n]*AuroraOS 0\.9\.1 +This version is on trial")
+                well(n); n = restart(q)
+                chose("trial B generation 3 proved healthy; confirming"); chose("confirmed B generation 3"); ready(q, n, "B")
+                q.run("pkg check", r"out: [^\n]*AuroraOS 0\.9\.1 +The system itself\.")
+                # The next one is cut off in the middle of its trial.
+                system("0.9.2", 4); index(); check(r"\[ ok \] updates: AuroraOS 0\.9\.2 \(generation 4\) is here, in slot A")
+                q.run("pkg update", r"out: [^\n]*AuroraOS 0\.9\.2 starts at the next restart"); n = restart(q)
+                chose("trial A generation 4"); require(r"started by the boot selector from slot A", n, 240); require(r"First frame presented", n, 240)
+                if re.search(r"health proof written", log()[n:]): raise RuntimeError("system update: the trial proved itself before it could be cut off")
+            finally:
+                q.quit(); shutil.copy("target/OVMF_VARS.fd", nv)
+        with abtpm.emulator(made + "/tpm", made):
+            q = start("system-update-2")
+            try:
+                chose("booting confirmed B generation 3"); ready(q, 0, "B", r"AuroraOS was not renewed: Version 0\.9\.2 did not run well, so 0\.9\.1 was kept"); q.shot("system-update-kept")
+                # It is not fetched again. A later one is, also with a generation left out.
+                server.asked.clear(); check(r"\[ ok \] updates: list \d+ from [^\n]*, 0 packages, 2 systems"); time.sleep(5)
+                q.run("pkg check", r"out: [^\n]*Version 0\.9\.2 did not run well here, so 0\.9\.1 was kept")
+                if asked(): failures.append(f"system update: a version that did not run well is fetched again: {asked()}")
+                system("0.9.3", 6); index(); check(r"\[ ok \] updates: AuroraOS 0\.9\.3 \(generation 6\) is here, in slot A")
+                q.run("pkg update system", r"out: [^\n]*AuroraOS 0\.9\.3 starts at the next restart"); n = restart(q)
+                chose("trial A generation 6"); ready(q, n, "A", r"AuroraOS 0\.9\.3 runs for the first time"); well(n); n = restart(q)
+                chose("confirmed A generation 6"); ready(q, n, "A"); q.run("pkg check", r"out: [^\n]*AuroraOS 0\.9\.3 +The system itself\.")
+                q.run("audit 20", r"out: [^\n]*system 0\.9\.3 \(generation 6\) installed in slot A")
+            finally: q.quit()
+    finally: server.close()
+
+
 def clock_smoke():
     """The clock: the machine starts with a wrong one, an administrator sets it by hand, then a server on the network does
     (scripts/ntpserver.py), and servers that are wrong do not. The clock chip and the files follow."""
@@ -6590,6 +6724,10 @@ def print_smoke():
 if os.environ.get("ONLY") == "uaccess":
     uaccess_smoke()
     print("FAILURES:", failures) if failures else print("UACCESS SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+if os.environ.get("ONLY") == "system-update":
+    system_update_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("SYSTEM UPDATE SMOKE PASSED")
     sys.exit(1 if failures else 0)
 if os.environ.get("ONLY") == "updates":
     updates_smoke()

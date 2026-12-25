@@ -204,6 +204,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             return Status::LOAD_ERROR;
         };
         trial::take_nonce(&loaded);
+        trial::read_info();
         let (base, size) = loaded.info();
         // After the KASLR move the kernel runs from its copy, not from where the firmware loaded it.
         let (base, size) = if new != 0 { (new as *const core::ffi::c_void, size) } else { (base, size) };

@@ -175,6 +175,9 @@ pub struct PkgRow {
     /// Bytes that have to come from the update server before it can be installed (0: it is here), and whether they were
     /// asked for already.
     pub away: u64, pub coming: bool,
+    /// It is the system itself; and whether another version of it starts at the next restart (`version`; `previous` is the
+    /// one that runs, if this person may keep it).
+    pub base: bool, pub waits: bool,
 }
 
 /// The update server, for the Software window: which one, what is known of it, and whether something is wrong.

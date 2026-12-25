@@ -3,6 +3,8 @@
 ## Unreleased (after 0.11.0)
 
 - Updates come from a server. An administrator names it once, `config set update-server https://…/list`; none is asked before that. Once a day the computer looks at the server's signed list, fetches new versions of the programs that are installed, mostly only what changed, and says that they are ready. Software or `pkg update` installs them. Programs that are only on the server can be installed from Software and with `pkg install`. `pkg check` and Check now ask at once. `aurora-index` makes the list for a folder on any web server.
+- The system itself is renewed from the update server too, on computers that start with the boot selector (Secure Boot and a TPM). The new version is fetched in the background; an administrator chooses Update in Software, then Restart. It runs on trial at first: if it does not run well for 30 seconds, the computer goes back to the version before at the next start and says so. Before, a new version could only be written from outside.
+- Updates of the system: a computer that missed a version, or on which one had failed, can take a later one. It never could before.
 - USB sticks and other FAT and exFAT disks: a power cut, or pulling the stick out, no longer damages the file that is being written or loses one that is being renamed. Both could happen in all earlier versions. Adding to a long file is much faster, as only the new part is written.
 - ext4 disks: the same, through the disk's own journal, as Linux does it. A cut could even leave such a disk unreadable before. A disk that Linux was cut off from can now be written too; it was read-only until Linux had opened it once.
 - ext4 disks: a new, large disk was reported as full long before it was (20 GB after 1.2 GB). All of it can be used now.

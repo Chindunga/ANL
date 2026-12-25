@@ -17,6 +17,12 @@ fn package(name: &str, version: &str, size: u64, more: &str) -> Item {
 fn delta(name: &str, from: Version, to: Version, size: u64) -> Item {
     Item { size, sha256: [1; 32], path: delta_file(name, from, to), what: What::Delta { name: name.to_string(), from, to } }
 }
+fn system(generation: u64, version: Version, size: usize) -> Item {
+    let image = vec![generation as u8; size];
+    let manifest = update::sign_manifest(&ROOT, generation, &image).unwrap();
+    let sha256 = aurora_crypto::sha256(&[&image]);
+    Item { size: size as u64, sha256, path: alloc::format!("aurora-{}.efi", version_text(version)), what: What::System(System::new(version, &manifest, size as u64, &sha256).unwrap()) }
+}
 fn list(items: Vec<Item>) -> List { List { generation: 42, made: TODAY, until: (2027, 1, 8), items } }
 /// The manifests as `package` made them.
 fn text(l: &List) -> String {
@@ -25,11 +31,11 @@ fn text(l: &List) -> String {
 
 #[test]
 fn a_list_reads_as_it_was_written() {
-    let l = list(vec![package("viewer", "1.2.0", 50_000, ""), delta("viewer", (1, 1, 0), (1, 2, 0), 220), package("paint", "2.0.1", 9_000, "requires=viewer\n")]);
+    let l = list(vec![package("viewer", "1.2.0", 50_000, ""), delta("viewer", (1, 1, 0), (1, 2, 0), 220), package("paint", "2.0.1", 9_000, "requires=viewer\n"), system(5, (0, 1, 2), 700)]);
     let t = text(&l);
     assert_eq!(List::parse(t.as_bytes()), Ok(l.clone()));
     // An entry of a later kind, and a package for a later system, are passed over with their lines.
-    let more = t.replace("delta ", "system 1 2 3\n more=1\npackage 5 0000000000000000000000000000000000000000000000000000000000000000 x.aap\n name=x\n abi=9\ndelta ");
+    let more = t.replace("delta ", "driver 1 2 3\n more=1\nsystem 7 0000000000000000000000000000000000000000000000000000000000000000 x.efi\n version=1.0.0\n manifest=0102\npackage 5 0000000000000000000000000000000000000000000000000000000000000000 x.aap\n name=x\n abi=9\ndelta ");
     assert_eq!(List::parse(more.as_bytes()), Ok(l));
 }
 
@@ -44,6 +50,23 @@ fn damaged_lists_are_refused() {
         assert!(List::parse(bad.as_bytes()).is_err(), "{from:?} -> {to:?}");
     }
     assert!(List::parse(&[0xFF; 40]).is_err());
+}
+
+#[test]
+fn systems_have_the_manifest_of_their_file() {
+    let l = list(vec![system(5, (0, 1, 2), 700), system(9, (0, 2, 0), 701), system(7, (0, 1, 3), 702)]);
+    let t = text(&l);
+    for (from, to) in [("version=0.1.2\n", "version=0.1\n"), (" version=0.1.2\n", ""), ("system 700", "system 699"), ("manifest=41", "manifest=4"), ("manifest=41", "manifest=4X"), ("system 700", "system 33554433")] {
+        let bad = t.replacen(from, to, 1);
+        assert_ne!(bad, t);
+        assert!(List::parse(bad.as_bytes()).is_err(), "{from:?} -> {to:?}");
+    }
+    let get = |facts: Option<(u64, u64)>| l.wanted(&Facts { system: facts, ..Facts::default() }).iter().map(|i| i.file()).collect::<Vec<_>>();
+    assert_eq!(get(None), [""; 0]);
+    assert_eq!(get(Some((4, 68))), ["system-9"]);
+    // The boot selector passes over so many generations, and no more.
+    assert_eq!(get(Some((4, 8))), ["system-7"]);
+    assert_eq!(get(Some((9, 68))), [""; 0]);
 }
 
 #[test]
@@ -108,7 +131,7 @@ fn what_is_fetched() {
 
 #[test]
 fn facts_read_as_they_were_written() {
-    let f = Facts { server: "https://x/list".into(), key: [3; 32], seen: 41, checked: 1_798_000_000, revoked: 2, have: vec![("viewer".into(), (1, 1, 0))], kept: vec!["viewer-1.2.0.aap".into()], asked: vec!["paint".into()] };
+    let f = Facts { server: "https://x/list".into(), key: [3; 32], seen: 41, checked: 1_798_000_000, revoked: 2, have: vec![("viewer".into(), (1, 1, 0))], kept: vec!["viewer-1.2.0.aap".into()], asked: vec!["paint".into()], system: Some((5, 69)) };
     assert_eq!(Facts::parse(&f.text()), Some(f));
     assert_eq!(Facts::parse(&Facts::default().text()), Some(Facts::default()));
     assert_eq!([Facts::parse("server"), Facts::parse("have viewer\n"), Facts::parse("other 1\n")], [None, None, None]);

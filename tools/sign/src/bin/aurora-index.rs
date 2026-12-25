@@ -4,7 +4,9 @@
 //!   aurora-index certify <key-dir> <public-key-file> <last-day> <out-file>
 //!
 //! The folder holds signed packages (`*.aap`), deltas (`*.aad`, made by `aurora-delta`) and perhaps a revocation list
-//! (`revoked`, made by `aurora-revoke`), in subfolders if wanted. The list is written as `list` into the folder: put the
+//! (`revoked`, made by `aurora-revoke`), in subfolders if wanted. A version of the system itself is two files, the image
+//! that the boot selector starts and its manifest (made by `aurora-update sign`): `<name>-<x.y.z>.efi` and
+//! `<name>-<x.y.z>.man`. The list is written as `list` into the folder: put the
 //! folder on any web server and set its address on a computer with `config set update-server https://…/list`.
 //!
 //! Every list has a number, one more than the list that is there. It counts for 14 days or as `--days` says, so it has to
@@ -88,6 +90,14 @@ fn main() {
                 packages.push((m, b));
             }
             Some("aad") => { let h = apppkg::delta::header(&b).unwrap_or_else(|e| bad(e)).0; add(p, &b, What::Delta { name: h.name, from: h.from, to: h.to }); }
+            Some("efi") => {
+                let version = p.file_stem().and_then(|s| s.to_str()).and_then(|s| s.rsplit_once('-')).and_then(|(_, v)| apppkg::parse_version(v)).unwrap_or_else(|| bad("a system is called <name>-<x.y.z>.efi"));
+                let man = p.with_extension("man");
+                let m = fs::read(&man).unwrap_or_else(|e| die(format!("{}: {}", man.display(), e)));
+                if b.len() as u64 > updates::SYSTEM_MAX { bad("too large for the boot selector"); }
+                let s = updates::System::new(version, &m, b.len() as u64, &sha256(&[&b])).unwrap_or_else(|| bad("the manifest beside it is not of this image"));
+                add(p, &b, What::System(s));
+            }
             _ if p.file_name().is_some_and(|n| n == updates::REVOKED_FILE) => {
                 let (sign::Check::Valid, body) = sign::verify_program(&public, apppkg::REVOCATION_NAME, &b) else { bad("not signed by the build key") };
                 add(p, &b, What::Revoked(Revocation::parse(body).unwrap_or_else(|e| bad(e)).generation));
@@ -121,6 +131,7 @@ fn main() {
     let new = folder.join(".list.new");
     fs::write(&new, &signed).and_then(|()| fs::rename(&new, &list)).unwrap_or_else(|e| die(format!("{}: {}", list.display(), e)));
     let n = |f: fn(&What) -> bool| l.items.iter().filter(|i| f(&i.what)).count();
-    println!("aurora-index: list {} with {} package(s) and {} delta(s){} written to {}; it counts until {}", l.generation, n(|w| matches!(w, What::Package(_))), n(|w| matches!(w, What::Delta { .. })),
-        if n(|w| matches!(w, What::Revoked(_))) > 0 { ", and a revocation list" } else { "" }, list.display(), apppkg::developer::date_text(l.until));
+    let systems = match n(|w| matches!(w, What::System(_))) { 0 => String::new(), k => format!(", {} system(s)", k) };
+    println!("aurora-index: list {} with {} package(s), {} delta(s){}{} written to {}; it counts until {}", l.generation, n(|w| matches!(w, What::Package(_))), n(|w| matches!(w, What::Delta { .. })), systems,
+        if n(|w| matches!(w, What::Revoked(_))) > 0 { ", a revocation list" } else { "" }, list.display(), apppkg::developer::date_text(l.until));
 }

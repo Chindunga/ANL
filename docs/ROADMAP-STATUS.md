@@ -918,7 +918,28 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   (`/Library/Updates`); people install them, after a notification, from Software or with `pkg update`. HTTP is `netproto::http`
   (redirects, `Range`, chunks), TLS that of programs and printers. `aurora-index` makes the list for any web server. The
   `updates` suite has a server of its own that misbehaves in nine ways; the `updates` fuzz target is new. See
-  [App packages](APP-PACKAGES.md#updates-from-a-server). Open: system images (the EFI slots) are not among what is fetched.
+  [App packages](APP-PACKAGES.md#updates-from-a-server). 
+- **The system itself from a server (2026-12-25).** The signed list can name a version of the system. `updaterd` fetches
+  it, the kernel's service layer writes it into the boot slot that is not in use, checked against the manifest that the
+  update key signed, and an administrator has it start: once on trial, kept when it ran well for 30 s, and otherwise the
+  version before is back at the next start, with a notice to people. The boot selector takes any generation up to 64 ahead
+  now. Before, it took only the next one, so a computer that had missed a release, or had one fail its trial, could never
+  be renewed again. It tells the system where it stands (`AuroraBootInfo1`), and a power cut while the TPM's counter goes
+  up several steps is mended at the next start. The `system-update` suite goes through all of it with Secure Boot and a TPM. See
+  [Boot recovery](BOOT-RECOVERY.md#new-versions-from-a-server). Open: deltas of the system.
+- **A power cut on FAT and exFAT (2026-12-25).** Host tests (`vfs/src/tests_cut.rs`) record every write and flush of a
+  change and cut the power after each one, also with any part of what was not flushed missing. After each cut
+  the volume must open, `fsck` must find nothing worse than space to reclaim, and each file must be the old
+  one or the new one. They found that a cut could damage the file being written and lose one being renamed, in all
+  versions before. New data and the FAT are now flushed before the entry that names them, a rename adds the new name before it
+  takes the old one, and adding to a file on FAT16, FAT32 and exFAT no longer writes all of it again.
+- **ext4 through its journal (2026-12-25).** The same tests found ext4 worse off: written in no fixed order, a cut could
+  lose a file or leave the volume unreadable. Every change is now one record in the volume's own journal, and a volume
+  with something in its journal is recovered at the mount instead of being read-only. Checked by `e2fsck` after
+  each cut in the host tests, by the Linux kernel (84 rounds in both directions: 432 volumes cut off from Aurora
+  recovered by both with the same result, and volumes cut off from Linux taken over by Aurora), and by boot 8. Also
+  found: on a volume fresh from `mkfs`, most groups are only marked as empty, and Aurora left those out, so a new
+  20 GB disk was full after 1.2 GB. They are used now.
 - **The name on the network (2026-12-25).** `discoverable` is a setting of configd's, off at first. With it on, the
   kernel gives netd the name (`OP_NAME`) and opens UDP port 5353 in the firewall. netd tells the DHCP server and keeps
   `<name>.local` with `netproto::mdns` (10 host tests, one with several machines on one link; the `dns` fuzz target).
@@ -1249,12 +1270,12 @@ quarters, displays and single steps (`gfx/tests/place.rs`, and the `accessibilit
 | Known-good bootable state | Yes: the confirmed slot stays until a trial is confirmed; the TPM counter stops older images |
 | Compatibility of kernel, ABI, drivers, services | Partly. The kernel, the drivers and the system services ship in one signed image, so they cannot mismatch. Across versions: packages declare `abi` (checked at install) and programs check `abi_minor()`; a kernel never rewrites the AuraFS format of a volume it mounts, so the previous generation can still mount the root after a trial falls back (host test `format_version_survives_use_by_a_newer_kernel`, versions 1 to 4). System update manifests (version 2) sign a compatibility record (ABI major.minor, AuraFS formats mounted), and the boot selector refuses to try an image that would not keep the ABI or mount the current formats (host tests in `crypto/src/update.rs`, A/B smoke). Driver and service versions are not recorded separately: they ship inside the image |
 | Automatic rollback | Packages: on a failed write or swap. System image: yes. A trial that runs healthily for 30 s (root mounted, desktop up, logd, powerd and devd running) writes a proof keyed to a secret only the selector and that boot saw, and confirms itself; one that does not falls back to the confirmed slot at the next start after a 3 s chance to confirm by hand (`kernel/src/trial.rs`, A/B smoke) |
-| Power loss and disk full during updates | Packages: tested (power-cut recovery and fault injection, §8.1). System image: tested in the A/B smoke: an interrupted confirmation, a power cut while an image was copied (half an image, or a manifest without one: the confirmed slot starts), and a trial on a full boot partition (it runs, cannot write its proof or the history line, falls back, and the history survives because the selector writes it to a new file first) |
+| Power loss and disk full during updates | Packages: tested (power-cut recovery and fault injection, §8.1). System image: tested in the A/B smoke: an interrupted confirmation, a power cut while an image was copied (half an image, or a manifest without one: the confirmed slot starts), and a trial on a full boot partition (it runs, cannot write its proof or the history line, falls back, and the history survives because the selector writes it to a new file first), and a cut while the counter goes up several generations. Fetching and writing a slot from the running system: `system-update` suite |
 | Graphical update history and recovery | Packages: done (Software > History, `pkg history`). System image: the selector records every trial, confirmation, fall-back and recovery in `\aurora\slots\history`; the system logs the newest line at boot and the admin can read the file (A/B smoke). Software > History shows these events with the packages, newest first: a confirmed generation as "Updated system generation N", each trial, recoveries, and a trial that did not prove its health or that the firmware refused in red with the reason (`sysui::system_history_lines`, host test `system_update_history_reads_as_entries`). Packages roll back from Software: an app that keeps the version an update replaced shows Roll back to <version> on its sheet (`Provider::pkg_rollback`, call 45; QEMU `app-permissions` rolls appdemo back from 1.1.0 to 1.0.0 and `pkg history` records it). System-image recovery stays with the boot selector (it falls back on its own; C confirms) and recovery media: the running system mounts the boot partition read-only, so Software shows those events but does not change the slots |
 | Recovery media and offline repair | Documented ([Boot recovery](BOOT-RECOVERY.md#check-or-recover-an-aurafs-image-offline)) |
 
-Not done: an in-OS writer for system images. The ESP is mounted read-only by design, and writing a slot from
-the running system needs the selector's slot state and the update key in the OS. Neither is designed yet.
+The writer for system images is in the system since 2026-12-25: the kernel's service layer alone writes to the boot
+partition, which stays read-only for people and programs, and only to the slot that the selector says is not in use.
 
 ### §12.3 Developer ecosystem
 

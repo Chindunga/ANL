@@ -37,8 +37,13 @@ impl Provider for Full {
     fn set_system_perm(&mut self, a: &str, p: u16, s: u8) -> Result<(), String> { self.ask(format!("everyone {a} {p} {s}")).map(|_| ()) }
     fn pkg_rows(&mut self) -> Vec<PkgRow> {
         let row = |name: &str, installed: Option<(String, bool)>, update| PkgRow { name: name.into(), title: name.into(), summary: format!("The {name} app"), version: "2.0".into(), perms: 3, installed, update, previous: if update { "0.9".into() } else { String::new() }, ..PkgRow::default() };
-        vec![row("paint", Some(("1.0".into(), true)), true), row("sketch", None, false), row("tunes", Some(("2.0".into(), false)), false),
-            PkgRow { away: 70_000, coming: self.config.iter().any(|c| c.0 == "coming"), ..row("voice", None, false) }]
+        let mut v = vec![row("paint", Some(("1.0".into(), true)), true), row("sketch", None, false), row("tunes", Some(("2.0".into(), false)), false),
+            PkgRow { away: 70_000, coming: self.config.iter().any(|c| c.0 == "coming"), ..row("voice", None, false) }];
+        // The system itself, once a test says how it stands.
+        if let Some((_, how)) = self.config.iter().rev().find(|c| c.0 == "system") {
+            v.push(PkgRow { title: "AuroraOS".into(), base: true, waits: how == "waits", previous: if how == "waits" { "0.9.0".into() } else { String::new() }, ..row("system", Some(("0.9.0".into(), true)), how == "newer") });
+        }
+        v
     }
     fn pkg_history(&mut self) -> Vec<String> { vec!["2026-12-22T05:30:00  alice  install  paint 1.0  ok".into(), "2026-12-23T05:30:00  alice  update  tunes 2.0  failed: no room".into()] }
     fn pkg_install(&mut self, n: &str, everyone: bool) -> Result<String, String> { self.ask(format!("install {n} {everyone}")) }

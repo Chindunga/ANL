@@ -325,9 +325,9 @@ impl Desk {
                 let r = self.screen.shell_effects(alloc::vec![note], con);
                 self.bump(r);
             }
-            for (title, text, warn) in updateport::take_notes() {
-                // Behind the sign-in screen it only waits in the centre.
-                let note = aurora_gfx::provider::Effect::Notify(title, text, warn && !self.screen.locked());
+            // They wait until somebody has signed in, so that they are seen.
+            for (title, text, warn) in if self.screen.locked() { Vec::new() } else { updateport::take_notes() } {
+                let note = aurora_gfx::provider::Effect::Notify(title, text, warn);
                 let r = self.screen.shell_effects(alloc::vec![note], con);
                 self.bump(r);
             }

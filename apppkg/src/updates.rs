@@ -13,17 +13,21 @@
 //!  version=1.2.0
 //! delta 220 <SHA-256, hex> viewer-1.1.0-1.2.0.aad viewer 1.1.0 1.2.0
 //! revoked 180 <SHA-256, hex> revoked 7              the newest revocation list, and its generation
+//! system 15204352 <SHA-256, hex> aurora-0.1.2.efi   a version of the system itself
+//!  version=0.1.2
+//!  manifest=<hex>                                   its signed manifest (`aurora_crypto::update`), which has its generation
 //! ```
 //!
 //! A word a system does not know starts an entry it passes over. The list is signed (`aurora_crypto::sign`, under the
 //! name [`LIST_NAME`]) with the build key, or with a key of its own that the build key vouches for until a day
 //! ([`certify`]), so that the build key need not be where lists are made. Whoever holds that key can offer packages and
-//! hide them, never make one: a package's own signature is checked as ever.
+//! hide them, never make one: a package's own signature is checked as ever, and so is that of a system.
 use crate::developer::{date_text, parse_date, Date};
 use crate::{parse_manifest, parse_version, valid_name, Manifest};
 use alloc::string::String;
 use alloc::vec::Vec;
 use aurora_crypto::sign::{self, Check};
+use aurora_crypto::update;
 
 pub const LIST_NAME: &str = "aurora-updates";
 const KEY_NAME: &str = "aurora-update-key";
@@ -32,24 +36,41 @@ const TRAILER: &[u8; 8] = b"AURAUPD1";
 pub const LIST_MAX: usize = 1 << 20;
 pub const ITEMS_MAX: usize = 4096;
 pub const FILE_MAX: u64 = 16 << 20;
+/// The largest system: what the boot selector takes.
+pub const SYSTEM_MAX: u64 = 32 << 20;
 const PATH_MAX: usize = 128;
 const CERT_MAX: usize = 512;
 
 pub type Version = (u16, u16, u16);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum What { Package(Manifest), Delta { name: String, from: Version, to: Version }, Revoked(u64) }
+pub enum What { Package(Manifest), Delta { name: String, from: Version, to: Version }, Revoked(u64), System(System) }
+
+/// A version of the system itself: `generation` is what counts, and `version` is for people.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct System { pub generation: u64, pub version: Version, pub manifest: Vec<u8> }
+
+impl System {
+    /// From its signed manifest, which has to be that of a file with this size and digest. Whose signature it is, is not
+    /// looked at here.
+    pub fn new(version: Version, manifest: &[u8], size: u64, sha256: &[u8; 32]) -> Option<System> {
+        let h = update::read_header(manifest).ok().filter(|h| h.size == size && h.digest == *sha256)?;
+        Some(System { generation: h.generation, version, manifest: manifest.to_vec() })
+    }
+}
+/// What a system is called for people.
+pub const SYSTEM_NAME: &str = "AuroraOS";
 
 /// A file on the server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item { pub size: u64, pub sha256: [u8; 32], pub path: String, pub what: What }
 
 impl Item {
-    pub fn name(&self) -> &str { match &self.what { What::Package(m) => &m.name, What::Delta { name, .. } => name, What::Revoked(_) => "" } }
+    pub fn name(&self) -> &str { match &self.what { What::Package(m) => &m.name, What::Delta { name, .. } => name, What::Revoked(_) => "", What::System(_) => SYSTEM_NAME } }
     /// The version it leads to.
-    pub fn version(&self) -> Version { match &self.what { What::Package(m) => m.version, What::Delta { to, .. } => *to, What::Revoked(_) => (0, 0, 0) } }
+    pub fn version(&self) -> Version { match &self.what { What::Package(m) => m.version, What::Delta { to, .. } => *to, What::Revoked(_) => (0, 0, 0), What::System(s) => s.version } }
     /// What the file is called once it is here.
-    pub fn file(&self) -> String { match &self.what { What::Package(m) => package_file(&m.name, m.version), What::Delta { name, from, to } => delta_file(name, *from, *to), What::Revoked(_) => String::from(REVOKED_FILE) } }
+    pub fn file(&self) -> String { match &self.what { What::Package(m) => package_file(&m.name, m.version), What::Delta { name, from, to } => delta_file(name, *from, *to), What::Revoked(_) => String::from(REVOKED_FILE), What::System(s) => system_file(s.generation) } }
 }
 
 /// What the list itself and the revocation list are called when they are handed on.
@@ -57,6 +78,8 @@ pub const LIST_FILE: &str = "list";
 pub const REVOKED_FILE: &str = "revoked";
 pub fn package_file(name: &str, v: Version) -> String { alloc::format!("{}-{}.aap", name, version_text(v)) }
 pub fn delta_file(name: &str, from: Version, to: Version) -> String { alloc::format!("{}-{}-{}.aad", name, version_text(from), version_text(to)) }
+pub fn system_file(generation: u64) -> String { alloc::format!("{}{}", SYSTEM_FILE, generation) }
+pub const SYSTEM_FILE: &str = "system-";
 pub fn version_text(v: Version) -> String { alloc::format!("{}.{}.{}", v.0, v.1, v.2) }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +105,7 @@ impl List {
                 }
                 What::Delta { name, from, to } => t.push_str(&alloc::format!("delta {} {} {} {} {} {}\n", i.size, sum, i.path, name, version_text(*from), version_text(*to))),
                 What::Revoked(g) => t.push_str(&alloc::format!("revoked {} {} {} {}\n", i.size, sum, i.path, g)),
+                What::System(s) => t.push_str(&alloc::format!("system {} {} {}\n version={}\n manifest={}\n", i.size, sum, i.path, version_text(s.version), aurora_crypto::hex(&s.manifest))),
             }
         }
         t
@@ -103,15 +127,22 @@ impl List {
             while let Some(m) = lines.next_if(|l| l.starts_with(' ')) { manifest.push_str(&m[1..]); manifest.push('\n'); }
             let mut w = l.split(' ');
             let kind = w.next().unwrap_or("");
-            if !matches!(kind, "package" | "delta" | "revoked") { continue; }
+            if !matches!(kind, "package" | "delta" | "revoked" | "system") { continue; }
             if items.len() == ITEMS_MAX { return Err("the list has too many entries"); }
-            let size = w.next().and_then(|v| v.parse::<u64>().ok()).filter(|n| (1..=FILE_MAX).contains(n)).ok_or("an entry of a wrong size in the list")?;
+            let size = w.next().and_then(|v| v.parse::<u64>().ok()).filter(|n| (1..=if kind == "system" { SYSTEM_MAX } else { FILE_MAX }).contains(n)).ok_or("an entry of a wrong size in the list")?;
             let sha256 = w.next().and_then(crate::unhex32).ok_or("an entry without a digest in the list")?;
             let path = w.next().filter(|p| path_ok(p)).ok_or("an entry in the list without a place")?;
             let what = if kind == "package" {
                 // One for a newer system, say: the others count all the same.
                 let Ok(m) = parse_manifest(manifest.as_bytes()) else { continue };
                 What::Package(m)
+            } else if kind == "system" {
+                let v = |k: &str| manifest.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
+                let version = v("version").and_then(parse_version).ok_or("a system without a version in the list")?;
+                let m = v("manifest").and_then(unhex).ok_or("a system without a manifest in the list")?;
+                // Its manifest may be of a kind that a later system reads.
+                if update::read_header(&m) == Err(update::Error::Format) { continue; }
+                What::System(System::new(version, &m, size, &sha256).ok_or("a system whose manifest is of another file in the list")?)
             } else if kind == "revoked" {
                 What::Revoked(w.next().and_then(|g| g.parse().ok()).ok_or("a revocation list without a number in the list")?)
             } else {
@@ -139,8 +170,13 @@ impl List {
     /// The newest package by this name.
     pub fn newest(&self, name: &str) -> Option<&Item> { self.items.iter().filter(|i| i.name() == name && matches!(i.what, What::Package(_))).max_by_key(|i| i.version()) }
 
+    /// The newest system of more than generation `have`, and `reach` at most.
+    pub fn system(&self, (have, reach): (u64, u64)) -> Option<(&Item, &System)> {
+        self.items.iter().filter_map(|i| if let What::System(s) = &i.what { Some((i, s)) } else { None }).filter(|(_, s)| s.generation > have && s.generation <= reach).max_by_key(|(_, s)| s.generation)
+    }
+
     /// What to fetch: a newer revocation list; for each program that is here, the way to its newest version, and what
-    /// that needs besides; and the programs a person asked for. A delta is taken if it leads there from the version that
+    /// that needs besides; the programs a person asked for; and last, being the largest, a newer system. A delta is taken if it leads there from the version that
     /// is here and is less than half as long.
     pub fn wanted(&self, f: &Facts) -> Vec<&Item> {
         let (have, kept) = (&f.have[..], &f.kept[..]);
@@ -156,6 +192,7 @@ impl List {
             out.push(if kept.contains(&full.file()) { full } else { small.unwrap_or(full) });
             self.needs(full, have, &mut out);
         }
+        out.extend(f.system.and_then(|s| self.system(s)).map(|(i, _)| i));
         let mut seen: Vec<String> = kept.to_vec();
         out.retain(|i| { let f = i.file(); let new = !seen.contains(&f); if new { seen.push(f); } new });
         out
@@ -191,6 +228,9 @@ pub struct Facts {
     pub have: Vec<(String, Version)>,
     pub kept: Vec<String>,
     pub asked: Vec<String>,
+    /// The generation of the newest system that is here or was tried, and the last one that can follow it; `None` where
+    /// the system cannot be renewed from here, or not now.
+    pub system: Option<(u64, u64)>,
 }
 
 impl Facts {
@@ -199,6 +239,7 @@ impl Facts {
         for (n, v) in &self.have { t.push_str(&alloc::format!("have {} {}\n", n, version_text(*v))); }
         for k in &self.kept { t.push_str(&alloc::format!("kept {}\n", k)); }
         for a in &self.asked { t.push_str(&alloc::format!("asked {}\n", a)); }
+        if let Some((have, reach)) = self.system { t.push_str(&alloc::format!("system {} {}\n", have, reach)); }
         t
     }
 
@@ -216,6 +257,7 @@ impl Facts {
                 "have" => { let (n, v) = v.split_once(' ')?; f.have.push((String::from(n), parse_version(v)?)); }
                 "kept" => f.kept.push(String::from(v)),
                 "asked" => f.asked.push(String::from(v)),
+                "system" => { let (have, reach) = v.split_once(' ')?; f.system = Some((have.parse().ok()?, reach.parse().ok()?)); }
                 _ => return None,
             }
         }
@@ -239,6 +281,12 @@ pub fn date(unix: u64) -> Date {
 fn day(d: Date) -> u32 {
     let (y, m) = if d.1 > 2 { (u32::from(d.0), u32::from(d.1) - 3) } else { (u32::from(d.0) - 1, u32::from(d.1) + 9) };
     365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + u32::from(d.2)
+}
+
+fn unhex(t: &str) -> Option<Vec<u8>> {
+    if t.len() % 2 != 0 || t.len() > 2 * update::MANIFEST_MAX { return None; }
+    let d = |b: u8| match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), _ => None };
+    t.as_bytes().chunks(2).map(|c| Some(d(c[0])? << 4 | d(c[1])?)).collect()
 }
 
 /// Signs a list with the build key, or with a list key and the [`certify`] of it.

@@ -31,11 +31,11 @@ a top-level directory has no row here or the forms list an area this page does n
 | `intl/` | Accessibility and localization | Userland |
 | `speech/` | Accessibility and localization | Userland |
 | `netproto/src/ntp.rs`, `userland/src/bin/timed.rs`, `kernel/src/timeport.rs`, `scripts/ntpserver.py` | Networking | Networking |
-| `apppkg/src/updates.rs`, `netproto/src/http.rs`, `userland/src/bin/updaterd.rs`, `kernel/src/updateport.rs`, `tools/sign/src/bin/aurora-index.rs`, `scripts/updateserver.py` | Packages and permissions | Security |
+| `apppkg/src/updates.rs`, `aush/src/sysupdate.rs`, `netproto/src/http.rs`, `userland/src/bin/updaterd.rs`, `kernel/src/updateport.rs`, `tools/sign/src/bin/aurora-index.rs`, `scripts/updateserver.py` | Packages and permissions | Security |
 | `printproto/`, `userland/src/bin/printd.rs`, `kernel/src/printport.rs`, `scripts/ippprinter.py` | Drivers | Drivers |
 | `udsp/` | Userland | Userland |
 | `coredump/` | Kernel | Kernel core |
-| `boot-selector/` | Boot and updates | Security |
+| `boot-selector/`, `kernel/src/trial.rs`, `scripts/qemu-ab.py`, `scripts/abtpm.py` | Boot and updates | Security |
 | `fuzz/` | Security | Security |
 | `tools/` | Build and CI | Build and release |
 | `scripts/`, `.github/`, `.cargo/` | Build and CI | Build and release |

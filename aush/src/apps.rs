@@ -313,7 +313,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let key = self.host.signing_key().ok_or("no signing key on this host")?;
         let pkg = apppkg::open(&key, file).map_err(|e| e.to_string())?;
         if let Some(why) = self.package_revoked(file, &pkg) { return Err(why); }
-        if SEALED.iter().any(|(n, _)| *n == pkg.manifest.name) { return Err(format!("{} is part of the system and is renewed with it", pkg.manifest.name)); }
+        if pkg.manifest.name == sysupdate::NAME || SEALED.iter().any(|(n, _)| *n == pkg.manifest.name) { return Err(format!("{} is part of the system and is renewed with it", pkg.manifest.name)); }
         // An ended certificate stops new installs and updates; going back to what was installed is still allowed.
         if let (Some(c), Some(today), false) = (&pkg.developer, self.today(), rollback) {
             if c.expired(today) {
@@ -443,6 +443,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
 
     fn remove_app_inner(&mut self, app: &str) -> Result<String, String> {
+        if app == sysupdate::NAME { return Err(String::from("the system cannot be removed")); }
         let b = self.find_bundle(app).ok_or("no such installed app")?;
         if b.scope == Scope::Sealed { return Err(format!("{} is part of the system", app)); }
         if b.scope != Scope::User && !self.me.admin { return Err(String::from("only the admin can remove apps installed for everyone")); }
@@ -524,7 +525,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
 
     pub(crate) fn row_of(m: &Manifest, source: &str, installed: Option<&Bundle>, signer: &str, previous: String) -> PkgRow {
-        PkgRow {
+        PkgRow { base: false, waits: false,
             name: m.name.clone(), title: if m.title.is_empty() { m.name.clone() } else { m.title.clone() }, summary: m.summary.clone(),
             version: m.version_text(), tool: m.kind == Kind::Tool, perms: m.perms.0, requires: m.requires.clone(),
             installed: installed.map(|b| (b.m.version_text(), b.scope != Scope::User)),
@@ -567,6 +568,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     /// A delta from the installed version is used when one reaches that version; the package it makes must
     /// still be signed by the build key. Returns one line per package.
     pub fn update_packages(&mut self, only: Option<&str>) -> Result<Vec<String>, String> {
+        if only == Some(sysupdate::NAME) { return self.install_system().map(|m| alloc::vec![m]); }
         let cat = self.catalog();
         let deltas = self.deltas();
         let mut lines = Vec::new();
@@ -614,12 +616,14 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 Err(e) => lines.push(format!("{} not updated: {}", b.m.name, e)),
             }
         }
+        if only.is_none() && self.system_row().is_some_and(|r| r.update) { lines.push(self.install_system()?); }
         if lines.is_empty() { lines.push(String::from(match only { Some(_) => "it is up to date", None => "everything is up to date" })); }
         Ok(lines)
     }
 
     /// Goes back to the version an update or install replaced (kept in the bundle); doing it again goes forward.
     pub fn rollback_package(&mut self, app: &str) -> Result<String, String> {
+        if app == sysupdate::NAME { return self.keep_system(); }
         let b = self.find_bundle(app).ok_or("no such installed app")?;
         if b.scope == Scope::Sealed { return Err(format!("{} is part of the system", app)); }
         if b.scope != Scope::User && !self.me.admin { return Err(String::from("only the admin can change apps installed for everyone")); }
@@ -651,6 +655,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         }
         let more = self.rows_on_server(&rows);
         rows.extend(more);
+        rows.extend(self.system_row());
         rows
     }
 

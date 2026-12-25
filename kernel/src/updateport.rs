@@ -8,17 +8,17 @@ use crate::{serial, settings};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use apppkg::updates::FILE_MAX;
+use apppkg::updates::{FILE_MAX, SYSTEM_FILE};
 use core::mem::offset_of;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[path = "../../abi/updateipc.rs"]
 #[allow(dead_code)]
 pub mod ipc;
 
 pub const UPDATE_UID: u32 = 911;
-/// The daemon's heap (8 MiB at most), the facts, the file on its way (16 MiB at most) and a list, with room to spare.
-const MAP_LIMIT_PAGES: u64 = 8192;
+/// The daemon's heap (8 MiB at most), the facts, the file on its way (32 MiB at most) and a list, with room to spare.
+const MAP_LIMIT_PAGES: u64 = 12_288;
 const START_WAIT_MS: u64 = 3_000;
 /// Without an IPv4 address the network may have only IPv6; after this the server is asked all the same.
 const NO_IPV4_MS: u64 = 60_000;
@@ -128,12 +128,21 @@ pub fn status() -> aush::updates::Doing {
 /// Notes for the person at the screen since the last call.
 pub fn take_notes() -> Vec<aush::updates::Note> { core::mem::take(&mut PORT.lock().notes) }
 
+const READY: &str = "Updates are ready";
+/// How many notes wait for somebody to sign in; the oldest go first.
+const NOTES_MAX: usize = 8;
+
 /// Text from the daemon as people may see it: printable, and not endless.
 fn plain(t: &str) -> String { t.chars().filter(|c| (' '..='~').contains(c)).take(160).collect() }
 
 /// One pass of the main loop: takes over an `updaterd` initd started, reads its lines, keeps what it brings, and tells
 /// it what is new here.
 pub fn poll(s: &mut crate::Sess) {
+    // How the start went with a new system, once there is a screen to say it on.
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    if crate::FIRST_FRAME_MS.load(Ordering::Relaxed) != 0 && !TOLD.swap(true, Ordering::Relaxed) {
+        if let Some(n) = s.system_news() { klog!("[info] updates: {}: {}", n.0, n.1); PORT.lock().notes.push(n); }
+    }
     let pending = PENDING.load(Ordering::Relaxed);
     if pending != 0 && pid() == 0 {
         PENDING.store(0, Ordering::Relaxed);
@@ -186,9 +195,14 @@ fn rests(s: &mut crate::Sess, r: &str) {
         let mut t: Vec<String> = new.iter().take(NAMED_MAX).map(|(n, v)| format!("{} {}", n, v)).collect();
         if new.len() > NAMED_MAX { t.push(format!("{} more", new.len() - NAMED_MAX)); }
         klog!("[ ok ] updates: {} can be installed", new.len());
-        notes.push((String::from("Updates are ready"), format!("{}. Software installs them.", t.join(", ")), false));
+        // Nobody may have been here to see the last one.
+        PORT.lock().notes.retain(|n| n.0 != READY);
+        notes.push((String::from(READY), format!("{}. Software installs them.", t.join(", ")), false));
     }
-    PORT.lock().notes.extend(notes);
+    let mut p = PORT.lock();
+    p.notes.extend(notes);
+    let over = p.notes.len().saturating_sub(NOTES_MAX);
+    p.notes.drain(..over);
 }
 
 /// Looks at the file the daemon fetched, keeps it if it is good, and says so.
@@ -197,15 +211,20 @@ fn look(s: &mut crate::Sess, pid: u32, ctl: u64, offer: u32) {
     let mut name = alloc::vec![0u8; (get32(pid, ctl, offset_of!(ipc::Ctl, offer_name_len)).unwrap_or(0) as usize).min(ipc::NAME_BYTES)];
     let named = proc::peek(pid, ctl + offset_of!(ipc::Ctl, offer_name) as u64, &mut name);
     let name = plain(core::str::from_utf8(&name).unwrap_or(""));
+    let (from, total) = (get64(pid, ctl, offset_of!(ipc::Ctl, offer_at)).unwrap_or(0), get64(pid, ctl, offset_of!(ipc::Ctl, offer_total)).unwrap_or(0));
+    let system = name.starts_with(SYSTEM_FILE);
     let mut file = Vec::new();
-    let r = if !named || len > FILE_MAX { Err(String::from("it is too large")) }
+    let r = if !named || len > if system { ipc::PIECE_BYTES as u64 } else { FILE_MAX } { Err(String::from("it is too large")) }
         else if file.try_reserve_exact(len as usize).is_err() { Err(String::from("there is not enough memory to check it")) }
         else {
             file.resize(len as usize, 0);
-            if proc::peek(pid, at, &mut file) { s.take_update(&name, &file) } else { Err(String::from("it cannot be read")) }
+            if !proc::peek(pid, at, &mut file) { Err(String::from("it cannot be read")) }
+                else if system { s.take_system(&name, from, total, &file) } else { s.take_update(&name, &file).map(Some) }
         };
     match &r {
-        Ok(what) => { klog!("[ ok ] updates: {}", what); if name.contains(".aa") { PORT.lock().came = true; } }
+        Ok(Some(what)) => { klog!("[ ok ] updates: {}", what); if system || name.contains(".aa") { PORT.lock().came = true; } }
+        // More of it comes.
+        Ok(None) => {}
         Err(e) => klog!("[warn] updates: {} not taken: {}", if name.is_empty() { "a file" } else { &name }, e),
     }
     let why = plain(&r.err().unwrap_or_default());

@@ -3,7 +3,7 @@ use super::{folder, magnifier, people, sliders};
 use crate::canvas::{mix, sd_rrect, Canvas, Color};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AppIcon { Files, Terminal, Find, Settings, Notes, Player, Public, Program, TaskManager, Software }
+pub enum AppIcon { Files, Terminal, Find, Settings, Notes, Player, Public, Program, TaskManager, Software, System }
 
 impl AppIcon {
     pub fn builtin(name: &str) -> Option<Self> {
@@ -46,22 +46,12 @@ fn tile_colors(which: AppIcon) -> (Color, Color) {
         AppIcon::Program => (0x91BEFB, 0x435DA7),
         AppIcon::TaskManager => (0x9399FF, 0x5041A4),
         AppIcon::Software => (0x86EFAC, 0x0F766E),
+        AppIcon::System => (0x34405C, 0x121829),
     }
 }
 
 pub fn app(cv: &mut Canvas, which: AppIcon, cx: f32, cy: f32, d: f32) {
-    let (top, bot) = match which {
-        AppIcon::Files => (0x69E8D5, 0x147680),
-        AppIcon::Terminal => (0x486076, 0x1B2537),
-        AppIcon::Find => (0xBEA9FC, 0x5540BA),
-        AppIcon::Settings => (0xADC5DC, 0x4B607D),
-        AppIcon::Notes => (0xFFDC96, 0xCF7C33),
-        AppIcon::Player => (0xFFAF97, 0xAC356D),
-        AppIcon::Public => (0xA6ECA9, 0x2F7F61),
-        AppIcon::Program => (0x91BEFB, 0x435DA7),
-        AppIcon::TaskManager => (0x9399FF, 0x5041A4),
-        AppIcon::Software => (0x86EFAC, 0x0F766E),
-    };
+    let (top, bot) = tile_colors(which);
     tile(cv, cx, cy, d, top, bot);
     let s = d * 0.58;
     let c = 0xFBFDFF;
@@ -89,6 +79,7 @@ pub fn app(cv: &mut Canvas, which: AppIcon, cx: f32, cy: f32, d: f32) {
         }
         AppIcon::Public => people(cv, cx, cy, s, c),
         AppIcon::Program => mark(cv, FileIcon::Program, cx, cy, s, c),
+        AppIcon::System => super::aurora_mark(cv, cx, cy, s * 0.56),
         AppIcon::Software => {
             // An open box with an arrow dropping in.
             cv.fill_rrect(cx - s * 0.5, cy - s * 0.02, s * 1.0, s * 0.5, s * 0.12, c, 1.0);
@@ -249,11 +240,12 @@ mod tests {
         for size in [18.0, 44.0] {
             let mut renders = alloc::vec::Vec::new();
             for which in [AppIcon::Files, AppIcon::Terminal, AppIcon::Find, AppIcon::Settings,
-                AppIcon::Notes, AppIcon::Player, AppIcon::Public, AppIcon::Program, AppIcon::TaskManager] {
+                AppIcon::Notes, AppIcon::Player, AppIcon::Public, AppIcon::Program, AppIcon::TaskManager, AppIcon::Software, AppIcon::System] {
                 let mut cv = Canvas::new(64, 64, 0x191A20);
                 app(&mut cv, which, 32.0, 32.0, size);
                 assert_eq!(cv.px[0], 0x191A20);
                 assert_ne!(cv.px[32 * 64 + 32], 0x191A20);
+                assert!(hue(which) != 0x191A20);
                 assert!(!renders.contains(&cv.px));
                 renders.push(cv.px);
             }

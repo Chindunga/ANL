@@ -19,6 +19,7 @@ pub mod mac;
 pub mod printers;
 pub mod revoke;
 pub mod seed;
+pub mod sysupdate;
 pub mod updates;
 pub mod users;
 pub mod view;
@@ -126,6 +127,9 @@ pub trait Host {
     fn updates_ready(&mut self) -> Result<(), String> { Err(String::from("this host fetches nothing")) }
     fn updates_check(&mut self) -> Result<(), String> { self.updates_ready() }
     fn updates_status(&self) -> updates::Doing { updates::Doing::default() }
+    /// What the boot selector said of its slots, if it started this system; and which version this is.
+    fn boot_info(&self) -> Option<aurora_crypto::update::BootInfo> { None }
+    fn version(&self) -> &'static str { "0.0.0" }
     /// Sleep support and history, for `power status`.
     fn power_status(&self) -> Vec<String> { Vec::new() }
     /// The power daemon's state, settings, hooks and assertions, for `pmset -g`.
@@ -194,8 +198,9 @@ pub struct Session<D: BlockDevice, H: Host> {
     pub clearances: alloc::collections::BTreeMap<u32, u8>,
     /// The installed revocation list (`trust revoke`).
     pub revocation: Option<apppkg::Revocation>,
-    /// New versions from a server (`updaterd`).
+    /// New versions from a server (`updaterd`), of programs and of the system.
     pub updates: updates::State,
+    pub system: sysupdate::State,
 }
 
 /// Daily sleep/wake schedule (`sleep=HH:MM`, `wake=HH:MM`).
@@ -342,7 +347,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let me = Account { uid: 65534, name: "guest".into(), admin: false, pin: String::new(), home: "/public".into(), vault: None };
         let mut s = Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, keep_keys: Vec::new(), index: Index::new(), index_dirty: true,
             fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(),
-            audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new(), revocation: None, updates: updates::State::default() };
+            audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new(), revocation: None, updates: updates::State::default(), system: sysupdate::State::default() };
         s.backup_load();
         s.mac_load();
         s.revocation_load();

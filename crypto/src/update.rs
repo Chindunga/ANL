@@ -87,40 +87,107 @@ pub fn sign_manifest_v2(seed: &[u8; 32], generation: u64, image: &[u8], compat: 
     Ok(buf)
 }
 
-/// Checks a manifest's form and signature only (not the image): its generation and compatibility record.
-pub fn verify_header(key: &[u8; 32], manifest: &[u8]) -> Result<(u64, Option<Compat>), Error> {
-    let body = match manifest.get(..24) {
-        Some(d) if d == DOMAIN && manifest.len() == MANIFEST_LEN => BODY_LEN,
-        Some(d) if d == DOMAIN2 && manifest.len() == MANIFEST2_LEN => BODY2_LEN,
+/// What a manifest says, whoever wrote it: the generation, and the image's size, digest and compatibility record.
+/// Nothing of it is to be believed before [`verify_header`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header { pub generation: u64, pub size: u64, pub digest: [u8; 32], pub compat: Option<Compat> }
+
+pub fn read_header(manifest: &[u8]) -> Result<Header, Error> {
+    let compat = match manifest.get(..24) {
+        Some(d) if d == DOMAIN && manifest.len() == MANIFEST_LEN => None,
+        Some(d) if d == DOMAIN2 && manifest.len() == MANIFEST2_LEN => Some(Compat::get(&manifest[BODY_LEN..BODY2_LEN])),
         _ => return Err(Error::Format),
     };
-    let generation = u64::from_le_bytes(manifest[24..32].try_into().unwrap());
-    let expected_len = u64::from_le_bytes(manifest[32..40].try_into().unwrap());
-    if generation == 0 || expected_len == 0 { return Err(Error::Format); }
+    let n = |at: usize| u64::from_le_bytes(manifest[at..at + 8].try_into().unwrap());
+    let h = Header { generation: n(24), size: n(32), digest: manifest[40..BODY_LEN].try_into().unwrap(), compat };
+    if h.generation == 0 || h.size == 0 || compat.is_some_and(|c| c.fs_min > c.fs_max) { return Err(Error::Format); }
+    Ok(h)
+}
+
+/// Checks a manifest's form and signature only (not the image): its generation and compatibility record.
+pub fn verify_header(key: &[u8; 32], manifest: &[u8]) -> Result<(u64, Option<Compat>), Error> {
+    let h = read_header(manifest)?;
+    let body = manifest.len() - 64;
     let vk = VerifyingKey::from_bytes(key).map_err(|_| Error::Signature)?;
     let signature = Signature::from_bytes(manifest[body..].try_into().unwrap());
     vk.verify_strict(&manifest[..body], &signature).map_err(|_| Error::Signature)?;
-    let compat = (body == BODY2_LEN).then(|| Compat::get(&manifest[BODY_LEN..BODY2_LEN]));
-    if compat.is_some_and(|c| c.fs_min > c.fs_max) { return Err(Error::Format); }
-    Ok((generation, compat))
+    Ok((h.generation, h.compat))
+}
+
+/// How many generations an update may pass over. The TPM's counter goes up one by one, and each step is a write to its memory.
+pub const SKIP_MAX: u64 = 64;
+
+/// What the boot selector tells the system it starts (a UEFI variable that only boot services can read, and that is
+/// gone when the machine is switched off): which slot this is, whether it is on trial, and what became of the other one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootInfo {
+    pub slot: Slot,
+    pub trial: bool,
+    /// What runs, and the generation below which nothing starts.
+    pub generation: u64,
+    pub floor: u64,
+    pub other: Other,
+    /// This is the first start after a trial that did not prove itself.
+    pub fell_back: bool,
+    /// The key that signs system images.
+    pub key: [u8; 32],
+}
+
+/// The slot that does not run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Other {
+    /// Nothing there that could start, now or later: it is free.
+    Free,
+    /// This generation was tried and did not prove itself, or is refused; not to be fetched again.
+    Refused(u64),
+    /// What the manifest there names is not what lies beside it: it may be fetched again.
+    Damaged,
+}
+
+impl BootInfo {
+    pub const LEN: usize = 72;
+    const MAGIC: &[u8; 8] = b"AURABIN1";
+
+    pub fn bytes(&self) -> [u8; Self::LEN] {
+        let (what, other) = match self.other { Other::Free => (0, 0), Other::Refused(g) => (1, g), Other::Damaged => (2, 0) };
+        let mut b = [0; Self::LEN];
+        b[..8].copy_from_slice(Self::MAGIC);
+        b[8..12].copy_from_slice(&[u8::from(self.slot == Slot::B), u8::from(self.trial), what, u8::from(self.fell_back)]);
+        b[16..24].copy_from_slice(&self.generation.to_le_bytes());
+        b[24..32].copy_from_slice(&self.floor.to_le_bytes());
+        b[32..40].copy_from_slice(&other.to_le_bytes());
+        b[40..].copy_from_slice(&self.key);
+        b
+    }
+
+    pub fn read(b: &[u8]) -> Option<BootInfo> {
+        if b.len() != Self::LEN || &b[..8] != Self::MAGIC || b[12..16] != [0; 4] || b[8] > 1 || b[9] > 1 || b[11] > 1 { return None; }
+        let n = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        let other = match b[10] { 0 => Other::Free, 1 => Other::Refused(n(32)), 2 => Other::Damaged, _ => return None };
+        if n(16) == 0 || n(24) == 0 { return None; }
+        Some(BootInfo { slot: if b[8] == 1 { Slot::B } else { Slot::A }, trial: b[9] == 1, generation: n(16), floor: n(24), other, fell_back: b[11] == 1, key: b[40..].try_into().unwrap() })
+    }
+
+    /// The last generation that was here in any way, and the last one that may follow.
+    pub fn reach(&self) -> (u64, u64) {
+        let had = match self.other { Other::Refused(g) => g.max(self.generation), _ => self.generation };
+        (had.max(self.floor), self.floor.saturating_add(SKIP_MAX))
+    }
 }
 
 /// The trusted public key must be configured separately from the update. Takes version 1 and 2 manifests.
 pub fn verify_manifest(key: &[u8; 32], manifest: &[u8], image: &[u8]) -> Result<Verified, Error> {
-    let (generation, compat) = verify_header(key, manifest)?;
-    let expected_len = u64::from_le_bytes(manifest[32..40].try_into().unwrap());
-    if image.len() as u64 != expected_len { return Err(Error::Payload); }
-    let digest: [u8; 32] = Sha256::digest(image).into();
-    if digest[..] != manifest[40..BODY_LEN] {
-        return Err(Error::Payload);
-    }
-    Ok(Verified { generation, digest, compat })
+    verify_header(key, manifest)?;
+    let h = read_header(manifest)?;
+    if image.len() as u64 != h.size { return Err(Error::Payload); }
+    if <[u8; 32]>::from(Sha256::digest(image)) != h.digest { return Err(Error::Payload); }
+    Ok(Verified { generation: h.generation, digest: h.digest, compat: h.compat })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot { A, B }
 impl Slot {
-    fn other(self) -> Self { match self { Self::A => Self::B, Self::B => Self::A } }
+    pub fn other(self) -> Self { match self { Self::A => Self::B, Self::B => Self::A } }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +253,17 @@ mod tests {
         let image = version.to_le_bytes();
         let key = crate::sign::public_of(&SEED);
         verify_manifest(&key, &sign_manifest(&SEED, version, &image).unwrap(), &image).unwrap()
+    }
+
+    #[test]
+    fn what_the_selector_says_comes_out_as_it_went_in() {
+        let i = BootInfo { slot: Slot::B, trial: true, generation: 7, floor: 6, other: Other::Refused(9), fell_back: false, key: [3; 32] };
+        for i in [i, BootInfo { slot: Slot::A, trial: false, other: Other::Free, fell_back: true, ..i }, BootInfo { other: Other::Damaged, ..i }] { assert_eq!(BootInfo::read(&i.bytes()), Some(i)); }
+        assert_eq!(i.reach(), (9, 70));
+        assert_eq!(BootInfo { other: Other::Damaged, ..i }.reach(), (7, 70));
+        let good = i.bytes();
+        for (at, v) in [(0, 0), (8, 2), (9, 2), (10, 3), (11, 2), (12, 1), (16, 0), (24, 0)] { let mut b = good; b[at] = v; assert_eq!(BootInfo::read(&b), None, "{at}"); }
+        assert_eq!(BootInfo::read(&good[..71]), None);
     }
 
     #[test]

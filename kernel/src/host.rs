@@ -372,6 +372,8 @@ impl Host for Kernel {
     fn updates_ready(&mut self) -> Result<(), String> { updateport::ready() }
     fn updates_check(&mut self) -> Result<(), String> { updateport::check() }
     fn updates_status(&self) -> aush::updates::Doing { updateport::status() }
+    fn boot_info(&self) -> Option<aurora_crypto::update::BootInfo> { crate::trial::info() }
+    fn version(&self) -> &'static str { crate::VERSION.split(' ').nth(1).unwrap_or("") }
     fn config_set(&mut self, k: &str, v: &str) -> Result<String, String> {
         if !SETTINGS.contains(&k) { return Err(format!("no setting {}; `config` lists them", k)); }
         let Some(cd) = proc::init_service("configd") else { return Err(String::from("configd is not running, so the setting cannot be changed")) };

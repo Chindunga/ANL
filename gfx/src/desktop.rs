@@ -3944,7 +3944,11 @@ impl Desktop {
 
     fn soft_go(&mut self, p: &mut dyn Provider) {
         let Some(d) = self.soft.detail().cloned() else { return };
-        if d.coming { return; }
+        if d.coming || sysui::sheet_action(&d).is_empty() { return; }
+        if d.waits {
+            if let Err(e) = p.power(crate::provider::Power::Restart) { self.soft_done(Err(e), p); }
+            return;
+        }
         let file = self.soft.file.as_ref().map(|(path, _)| path.clone());
         let system = d.tool || (self.admin && self.soft.system) || d.installed.as_ref().is_some_and(|(_, s)| *s);
         let result = match (&d.installed, d.update) {
@@ -3965,10 +3969,10 @@ impl Desktop {
                 let result = p.pkg_rollback(&d.name);
                 self.soft_done(result, p);
             }
-            else if d.installed.is_some() && !d.tool && sysui::soft_open(h).contains(lx, ly) {
+            else if sysui::opens(&d) && sysui::soft_open(h).contains(lx, ly) {
                 let path = format!("{}/{}.app", if d.installed.as_ref().is_some_and(|(_, s)| *s) { String::from("/Applications") } else { format!("{}/Applications", self.home) }, d.title);
                 self.launch_bundle(&path, p);
-            } else if self.admin && !d.tool && (d.installed.is_none() || d.update) {
+            } else if self.admin && !d.tool && !d.base && (d.installed.is_none() || d.update) {
                 for i in 0..2 {
                     if sysui::soft_scope(i, h).contains(lx, ly) { self.soft.system = i == 1; self.mark_content(App::Software); }
                 }
@@ -4012,14 +4016,19 @@ impl Desktop {
     }
 
     /// Updates every installed package a catalog has a newer version of, each where it is installed (for
-    /// everyone or for this person); says how many were updated and which failed.
+    /// everyone or for this person); says how many were updated and which failed. The system itself comes last: it says
+    /// what is left to do.
     fn soft_update_all(&mut self, p: &mut dyn Provider) {
-        let todo: Vec<(String, bool)> = self.soft.rows.iter().filter(|r| r.update).filter_map(|r| r.installed.as_ref().map(|(_, sys)| (r.name.clone(), *sys || r.tool))).collect();
+        let todo: Vec<(String, bool)> = self.soft.rows.iter().filter(|r| r.update && !r.base).filter_map(|r| r.installed.as_ref().map(|(_, sys)| (r.name.clone(), *sys || r.tool))).collect();
         let (mut done, mut failed) = (Vec::new(), Vec::new());
         for (name, system) in &todo {
             match p.pkg_install(name, *system) { Ok(_) => done.push(name.clone()), Err(e) => failed.push(format!("{} ({})", name, e)) }
         }
-        let result = if failed.is_empty() { Ok(format!("updated {} app{}: {}", done.len(), if done.len() == 1 { "" } else { "s" }, done.join(", "))) }
+        let base = self.soft.rows.iter().find(|r| r.update && r.base).map(|r| p.pkg_install(&r.name, true));
+        let result = if todo.is_empty() { base.unwrap_or(Ok(String::new())) }
+            else if let Some(Err(e)) = base { Err(format!("updated {} of {} apps; AuroraOS: {}", done.len(), todo.len(), e)) }
+            else if let (true, Some(Ok(m))) = (failed.is_empty(), &base) { Ok(format!("updated {} app{}. {}", done.len(), if done.len() == 1 { "" } else { "s" }, m)) }
+            else if failed.is_empty() { Ok(format!("updated {} app{}: {}", done.len(), if done.len() == 1 { "" } else { "s" }, done.join(", "))) }
             else { Err(format!("updated {} of {}; failed: {}", done.len(), todo.len(), failed.join("; "))) };
         self.soft_done(result, p);
     }

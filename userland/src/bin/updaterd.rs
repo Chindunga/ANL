@@ -2,7 +2,8 @@
 //!
 //! initd starts it; the kernel gives it its own account and leaves it the console, memory, messages and network
 //! connections. It asks for the server's signed list (`apppkg::updates`) once a day, and fetches the packages and
-//! deltas that lead from what is here to what is newest, the programs a person asked for, and a newer revocation list.
+//! deltas that lead from what is here to what is newest, the programs a person asked for, a newer revocation list, and a
+//! newer version of the system itself where the boot partition has a slot for it.
 //! Each file must have the size and the digest the list gives; the kernel checks its signature besides, and keeps
 //! it. Without a server nothing here ever runs. The protocol with the kernel is in `abi/updateipc.rs`.
 #![no_std]
@@ -160,7 +161,10 @@ impl Daemon {
     }
 
     /// Hands a file to the kernel; `Err` with why it did not take it.
-    fn offer(&mut self, name: &str, d: &[u8]) -> Result<(), String> {
+    fn offer(&mut self, name: &str, d: &[u8]) -> Result<(), String> { self.offer_piece(name, d, 0, d.len()) }
+
+    /// Hands on the part of a file that begins at `at`.
+    fn offer_piece(&mut self, name: &str, d: &[u8], at: usize, total: usize) -> Result<(), String> {
         self.offers = self.offers.wrapping_add(1).max(1);
         let name = &name.as_bytes()[..name.len().min(NAME_BYTES)];
         let mut n = [0u8; NAME_BYTES];
@@ -169,6 +173,8 @@ impl Daemon {
         put!(offer_name_len, name.len() as u32);
         put!(offer_addr, d.as_ptr() as u64);
         put!(offer_len, d.len() as u32);
+        put!(offer_at, at as u64);
+        put!(offer_total, total as u64);
         fence(Ordering::SeqCst);
         put!(offer_seq, self.offers);
         let until = uptime_ms() + LOOK_MS;
@@ -202,7 +208,9 @@ impl Daemon {
         let what = match &i.what { What::Revoked(g) => format!("revocation list {}", g), _ => format!("{} {}", i.name(), updates::version_text(i.version())) };
         say_line(&format!("{}fetching {} ({} KiB)", LINE_DOING, what, i.size.div_ceil(1024)));
         let file = self.fetch(&url.beside(&i.path), Some((i.size, i.sha256))).map_err(|f| Failure { why: format!("{}: {}", what, f.why), again: f.again })?;
-        match self.offer(&i.file(), file.bytes()) {
+        let b = file.bytes();
+        let took = if matches!(i.what, What::System(_)) { b.chunks(PIECE_BYTES).enumerate().try_for_each(|(k, p)| self.offer_piece(&i.file(), p, k * PIECE_BYTES, b.len())) } else { self.offer(&i.file(), b) };
+        match took {
             Ok(()) => { self.facts.kept.push(i.file()); say_line(&format!("updaterd: fetched {}, {} bytes", i.file(), i.size)); Ok(()) }
             Err(why) => {
                 self.refused.push(i.sha256);

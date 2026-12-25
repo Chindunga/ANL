@@ -6,11 +6,12 @@
 //! desktop up, the root volume mounted, initd's core daemons running, for `HEALTHY_MS` after the first frame),
 //! the kernel writes SHA-256("aurora-trial-health-v1" || secret) to the boot partition. At the next start the
 //! selector, which kept the secret in a variable only boot services can read, confirms the slot when the proof
-//! matches; otherwise it falls back to asking for the C key. The TPM floor still moves by exactly one
-//! generation, only to a signed image the selector itself tried, so rollback protection is unchanged.
+//! matches; otherwise it falls back to asking for the C key. The TPM floor moves only to the generation of a
+//! signed image that the selector itself tried, so rollback protection is unchanged.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 use crate::klock::Mutex;
+use aurora_crypto::update::{BootInfo, Slot};
 
 const PREFIX: &[u8] = b"aurora-trial-v1 ";
 /// Healthy running time after the first frame before the proof is written (also in `take_nonce`'s line).
@@ -50,6 +51,29 @@ pub fn take_nonce(loaded: &uefi::proto::loaded_image::LoadedImage) {
 
 /// True while this boot is a trial that has not yet proved its health.
 pub fn pending() -> bool { STATE.load(Ordering::Relaxed) == 1 }
+
+/// What the selector said of its slots ([`BootInfo`]), if it started this system.
+static INFO: Mutex<Option<BootInfo>> = Mutex::new(None);
+
+/// Reads what the selector left for the system it starts: a variable that boot services alone can write, and that is gone
+/// when the machine is switched off. Boot services must still run.
+pub fn read_info() {
+    use uefi::runtime::{get_variable, VariableAttributes, VariableVendor};
+    let vendor = VariableVendor(uefi::guid!("b8792d84-9621-4419-8034-d3655b067e9c"));
+    let mut b = [0u8; BootInfo::LEN];
+    let Ok((v, how)) = get_variable(uefi::cstr16!("AuroraBootInfo1"), &vendor, &mut b) else { return };
+    if how != VariableAttributes::BOOTSERVICE_ACCESS { return; }
+    let info = BootInfo::read(v);
+    // No heap yet: fixed lines.
+    crate::serial::write_line(match &info {
+        Some(i) if i.slot == Slot::A => "[ ok ] update: started by the boot selector from slot A",
+        Some(_) => "[ ok ] update: started by the boot selector from slot B",
+        None => "[warn] update: what the boot selector said cannot be read; this system cannot be renewed from here",
+    });
+    *INFO.lock() = info;
+}
+
+pub fn info() -> Option<BootInfo> { *INFO.lock() }
 
 /// From the kernel loop: writes the health proof once the trial has run healthily. Returns a log line when it
 /// acts (never the secret or the proof).

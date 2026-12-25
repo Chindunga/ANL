@@ -279,7 +279,10 @@ for the person who asked, who gets a notification.
 
     aurora-index <key-dir> <folder> [--days <n>] [--deltas]
 
-The folder holds signed packages, deltas and, as `revoked`, a revocation list.
+The folder holds signed packages, deltas and, as `revoked`, a revocation list. A version of the system itself is
+`<name>-<x.y.z>.efi`, the image signed for Secure Boot, with `<name>-<x.y.z>.man` beside it, its manifest from
+`aurora-update sign` (at most 32 MiB). Its key is the one built into the boot selector, neither the build key nor the
+list's. See [Boot recovery](BOOT-RECOVERY.md#new-versions-from-a-server).
 `--deltas` makes the missing deltas from every older version in the folder to the
 newest. The list has a number that counts up, the day it was made and the last day it counts
 (14 days, or `--days`): it has to be made anew before that, even if nothing
@@ -331,6 +334,10 @@ each where it is installed, and says which failed (host test
 QEMU `app-permissions` searches and sorts). With an update server, the line at
 the bottom of Installed says when it was asked and what went wrong, and Check now asks it.
 
+A computer that starts with the boot selector has the system itself among what is installed, as AuroraOS
+(`PkgRow.base`; `system` in `pkg`). It cannot be opened or removed. When a new version is here, an administrator has
+Update, then Restart and Keep <version>. Update all takes it last.
+
 An installed app that keeps the version an update replaced (`Contents/previous`)
 shows Roll back to <version> on its sheet. It does what `pkg rollback` does, for
 the same people (the admin for apps installed for everyone), and is recorded in
@@ -354,8 +361,7 @@ installed from the Terminal shows. Tested by the host test `package_updates_use_
 - System Integrity is enforced by the running system's call layer only.
 - Software is not on the shelf; open it from Find or `open Software`.
 - Screen reader support is not claimed.
-- Updates are fetched on their own and installed when a person says so. System
-  updates (the EFI slots) have no in-OS writer.
+- Updates are fetched on their own and installed when a person says so. There are no deltas of the system itself.
 - Not verified on physical hardware.
 
 ## Tests

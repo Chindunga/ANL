@@ -533,6 +533,8 @@ pub fn row_note(r: &PkgRow) -> String {
         None if r.coming => String::from("on its way from the server"),
         None if r.away > 0 => String::from("not installed, on the server"),
         None => String::from("not installed"),
+        Some(_) if r.waits => format!("{} starts at the next restart", r.version),
+        Some((v, _)) if r.base && !r.update => format!("version {}", v),
         Some((v, _)) if r.update => format!("update from {} to {}", v, r.version),
         Some((_, everyone)) => String::from(if *everyone { "installed for everyone" } else { "installed for you" }),
     };
@@ -553,7 +555,7 @@ pub fn history_line(e: &[String; 5]) -> (String, bool) {
 }
 
 pub fn row_action(r: &PkgRow) -> &'static str {
-    match &r.installed { None if r.coming => "Details", None => "Install", Some(_) if r.update => "Update", Some(_) => "Details" }
+    match &r.installed { None if r.coming => "Details", None => "Install", Some(_) if r.waits => "Restart", Some(_) if r.update => "Update", Some(_) => "Details" }
 }
 
 pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc: Color, pal: &Pal) {
@@ -626,7 +628,7 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
         let Some(r) = vis.get(s.top + slot) else { break };
         let rr = soft_row_rect(w, slot);
         cv.fill_rrect(rr.x, rr.y, rr.w, rr.h, 14.0, pal.card, 1.0);
-        icons::app(cv, if r.tool { AppIcon::Terminal } else { AppIcon::Program }, rr.x + 30.0, rr.y + rr.h * 0.5, 36.0);
+        icons::app(cv, icon_of(r), rr.x + 30.0, rr.y + rr.h * 0.5, 36.0);
         f.draw(cv, Face::Semibold, T_TITLE, rr.x + 60.0, rr.y + 24.0, &r.title, pal.ink, 1.0, 0.0);
         let mut sm = r.summary.clone();
         while f.measure(Face::Regular, T_SMALL, &sm, 0.0) > rr.w - 60.0 - 130.0 && sm.len() > 4 { sm.pop(); }
@@ -643,6 +645,11 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
                 // From which version to which.
                 f.draw_right(cv, Face::Regular, T_SMALL, b.x - 10.0, b.y + 18.0, &format!("{} \u{2192} {}", v, r.version), pal.ink3, 1.0);
             }
+            (Some((v, _)), false) if r.waits => {
+                button(cv, f, b, "Restart", true, false, acc, pal);
+                f.draw_right(cv, Face::Regular, T_SMALL, b.x - 10.0, b.y + 18.0, &format!("{} \u{2192} {}", v, r.version), pal.ink3, 1.0);
+            }
+            (Some((v, _)), false) if r.base => { f.draw_right(cv, Face::Semibold, T_SMALL, b.x + b.w, b.y + 18.0, &format!("Version {}", v), pal.ink2, 1.0); }
             (Some((_, sys)), false) => {
                 f.draw_right(cv, Face::Regular, T_SMALL, b.x + b.w, b.y + 10.0, if *sys { "Everyone" } else { "Only you" }, pal.ink3, 1.0);
                 f.draw_right(cv, Face::Semibold, T_SMALL, b.x + b.w, b.y + 26.0, "Installed", GREEN, 1.0);
@@ -677,7 +684,7 @@ fn sheet_text(f: &mut Fonts, d: &PkgRow, w: f32) -> (Vec<SheetLine>, Vec<(String
     let place = |y: f32, h: f32| Rect::new(20.0, y, w - 40.0, h);
     let y0 = SHEET_TOP;
     line(d.title.clone(), 94.0, y0 + 24.0, Face::Semibold, 20.0, 0, false);
-    let kind = if d.tool { "Command-line tool" } else { "App" };
+    let kind = if d.base { "System" } else if d.tool { "Command-line tool" } else { "App" };
     line(format!("{}  \u{b7}  version {}", kind, d.version), 94.0, y0 + 44.0, Face::Regular, T_BODY, 2, false);
     said.push((format!("{}, {}, version {}", d.title, kind, d.version), Rect::new(90.0, y0 + 4.0, w - 110.0, 48.0)));
     let mut y = y0 + 80.0;
@@ -685,6 +692,19 @@ fn sheet_text(f: &mut Fonts, d: &PkgRow, w: f32) -> (Vec<SheetLine>, Vec<(String
     for l in f.wrap(Face::Regular, T_BODY, &d.summary, w - 48.0) { line(l, 24.0, y, Face::Regular, T_BODY, 1, false); y += 20.0; }
     if !d.summary.is_empty() { said.push((d.summary.clone(), place(from, y - from - 2.0))); }
     y += 10.0;
+    if d.base {
+        let more = [
+            (d.update || d.waits).then(|| String::from("A new version of the system starts when the computer does, on trial first. If it does not run well, the computer goes back to the version it has now, by itself. Your files and programs stay as they are.")),
+            (d.update || d.waits).then(|| format!("Signed with the AuroraOS system key. From {}", d.source)),
+        ];
+        for (k, t) in more.into_iter().flatten().enumerate() {
+            let from = y - 16.0;
+            for l in f.wrap(Face::Regular, T_BODY, &t, w - 48.0) { line(l, 24.0, y, Face::Regular, T_BODY, 1 + k, false); y += 20.0; }
+            said.push((t, place(from, y - from - 2.0)));
+            y += 10.0;
+        }
+        return (lines, said);
+    }
     let asks = "This software asks for access to";
     line(String::from(asks), 24.0, y, Face::Semibold, T_BODY, 0, false);
     y += 8.0;
@@ -714,21 +734,29 @@ fn sheet_text(f: &mut Fonts, d: &PkgRow, w: f32) -> (Vec<SheetLine>, Vec<(String
 /// What the reader says of the sheet (`SoftState::about`).
 pub fn sheet_about(f: &mut Fonts, d: &PkgRow, w: f32) -> Vec<(String, Rect)> { sheet_text(f, d, w).1 }
 
-/// What the sheet's main button does.
-pub fn sheet_action(d: &PkgRow) -> &'static str { match (&d.installed, d.update) { (None, _) if d.coming => "On its way", (None, _) => "Install", (Some(_), true) => "Update", (Some(_), false) => "Remove" } }
+/// What the sheet's main button does; empty: it has none.
+pub fn sheet_action(d: &PkgRow) -> &'static str { match (&d.installed, d.update) { _ if d.waits => "Restart", (_, false) if d.base => "", (None, _) if d.coming => "On its way", (None, _) => "Install", (Some(_), true) => "Update", (Some(_), false) => "Remove" } }
+
+fn icon_of(r: &PkgRow) -> AppIcon { if r.base { AppIcon::System } else if r.tool { AppIcon::Terminal } else { AppIcon::Program } }
+
+/// Whether the sheet has "Open", and what the button that goes back to `previous` says.
+pub fn opens(d: &PkgRow) -> bool { d.installed.is_some() && !d.tool && !d.base }
+pub fn back_to(d: &PkgRow) -> String { format!("{} {}", if d.base { "Keep" } else { "Roll back to" }, d.previous) }
 
 fn sheet(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, d: &PkgRow, admin: bool, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     let b = soft_back(w);
     button(cv, f, b, "Back", false, false, acc, pal);
     let y0 = SHEET_TOP;
-    icons::app(cv, if d.tool { AppIcon::Terminal } else { AppIcon::Program }, 52.0, y0 + 28.0, 56.0);
+    icons::app(cv, icon_of(d), 52.0, y0 + 28.0, 56.0);
     for l in sheet_text(f, d, w).0 {
         if l.dot { cv.fill_circle(l.x - 12.0, l.y - 4.5, 2.6, acc, 1.0); }
         f.draw(cv, l.face, l.size, l.x, l.y, &l.text, [pal.ink, pal.ink2, pal.ink3][l.tone], 1.0, 0.0);
     }
     let y = soft_scope_y(h);
-    if d.installed.is_none() || d.update {
+    if d.base {
+        f.draw(cv, Face::Regular, T_BODY, 24.0, y + 14.0, &d.installed.as_ref().map_or(String::new(), |(v, _)| format!("This computer runs version {}", v)), pal.ink2, 1.0, 0.0);
+    } else if d.installed.is_none() || d.update {
         if d.tool { f.draw(cv, Face::Regular, T_BODY, 24.0, y + 14.0, "Tools install for everyone (administrator only).", pal.ink2, 1.0, 0.0); }
         else if admin {
             for (i, label) in ["Only for me", "For everyone"].iter().enumerate() {
@@ -741,11 +769,11 @@ fn sheet(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, d: &PkgRow, admin: bool,
     } else if let Some((v, sys)) = &d.installed {
         f.draw(cv, Face::Regular, T_BODY, 24.0, y + 14.0, &format!("Installed: version {} {}", v, if *sys { "for everyone" } else { "for you" }), pal.ink2, 1.0, 0.0);
     }
-    if d.installed.is_some() && !d.tool { button(cv, f, soft_open(h), "Open", false, false, acc, pal); }
-    if d.installed.is_some() && !d.previous.is_empty() { button(cv, f, soft_rollback(h), &format!("Roll back to {}", d.previous), false, false, acc, pal); }
+    if opens(d) { button(cv, f, soft_open(h), "Open", false, false, acc, pal); }
+    if d.installed.is_some() && !d.previous.is_empty() { button(cv, f, soft_rollback(h), &back_to(d), false, false, acc, pal); }
     button(cv, f, soft_cancel(w, h), "Cancel", false, false, acc, pal);
     let go = sheet_action(d);
-    button(cv, f, soft_go(w, h), go, go != "Remove", false, acc, pal);
+    if !go.is_empty() { button(cv, f, soft_go(w, h), go, go != "Remove", false, acc, pal); }
     if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 60.0, &s.msg, if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
 }
 

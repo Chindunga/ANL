@@ -1,6 +1,6 @@
 //! `aurora-index` run as a person would, and its list read as a computer does.
 use apppkg::updates::{self, What};
-use aurora_crypto::sign;
+use aurora_crypto::{sign, update};
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
 
 const ROOT: [u8; 32] = [3; 32];
@@ -48,7 +48,7 @@ fn a_folder_becomes_a_list() {
     p.put("readme.txt", b"not a package");
     p.put("revoked", &sign::sign_program(&ROOT, apppkg::REVOCATION_NAME, b"aurora-revocation 1\ngeneration 7\npackage viewer 1.0.0\n"));
     let t = p.run(&["keys", "www", "--deltas", "--days", "3"]).unwrap();
-    assert!(t.contains("list 1 with 2 package(s) and 1 delta(s), and a revocation list"), "{t}");
+    assert!(t.contains("list 1 with 2 package(s), 1 delta(s), a revocation list written"), "{t}");
     let l = p.list();
     assert_eq!((l.generation, l.items.len()), (1, 4));
     for i in &l.items {
@@ -60,11 +60,31 @@ fn a_folder_becomes_a_list() {
     assert!(l.items.iter().any(|i| i.what == What::Revoked(7)));
     assert_eq!(l.newest("viewer").unwrap().path, "apps/viewer-1.1.0.aap");
     // Made anew: the next number, and the delta is not made twice.
-    assert!(p.run(&["keys", "www", "--deltas"]).unwrap().contains("list 2 with 2 package(s) and 1 delta(s)"));
+    assert!(p.run(&["keys", "www", "--deltas"]).unwrap().contains("list 2 with 2 package(s), 1 delta(s)"));
     // With a key of its own, which the build key vouches for.
     p.run(&["certify", "keys", "lists/signing.pub", "2099-12-31", "lists/cert"]).unwrap();
     p.run(&["keys", "www", "--with", "lists", "lists/cert"]).unwrap();
     assert_eq!(p.list().generation, 3);
+}
+
+#[test]
+fn a_version_of_the_system_is_listed_with_its_manifest() {
+    let p = Place::new("system");
+    let image = vec![0x5a; 9_000];
+    let manifest = update::sign_manifest(&ROOT, 7, &image).unwrap();
+    p.put("aurora-0.9.1.efi", &image);
+    // Without its manifest, and with that of another image, there is no list.
+    assert!(p.run(&["keys", "www"]).unwrap_err().contains("aurora-0.9.1.man"));
+    p.put("aurora-0.9.1.man", &update::sign_manifest(&ROOT, 7, &image[1..]).unwrap());
+    assert!(p.run(&["keys", "www"]).unwrap_err().contains("not of this image"));
+    p.put("aurora-0.9.1.man", &manifest);
+    let t = p.run(&["keys", "www"]).unwrap();
+    assert!(t.contains("list 1 with 0 package(s), 0 delta(s), 1 system(s) written"), "{t}");
+    let l = p.list();
+    let (i, s) = l.system((6, 7)).unwrap();
+    assert_eq!((i.path.as_str(), i.size, s.version, s.generation, &s.manifest[..]), ("aurora-0.9.1.efi", 9_000, (0, 9, 1), 7, &manifest[..]));
+    p.put("nameless.efi", &image);
+    assert!(p.run(&["keys", "www"]).unwrap_err().contains("<name>-<x.y.z>.efi"));
 }
 
 #[test]

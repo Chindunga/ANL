@@ -124,7 +124,7 @@ record!(HardwareSnapshot { cpu_model, pci_functions, usb_devices, audio_ready, e
 record!(TaskSnapshot { system_cpu, ram_used, ram_total, disk_busy, disk_rates, gpu_busy, hardware, worker_cpu, workers, heap_used, heap_total, processes });
 record!(ServiceRow { name, state, note, own });
 record!(PermRow { name, title, group, note, version, declared, user, allow, deny, running, locked });
-record!(PkgRow { name, title, summary, version, tool, perms, requires, installed, update, source, signer, previous, away, coming });
+record!(PkgRow { name, title, summary, version, tool, perms, requires, installed, update, source, signer, previous, away, coming, base, waits });
 record!(UpdateNote { server, state, trouble });
 record!(PromptReq { app, perm, what });
 record!(ElevateReq { program, pid, user, reason });

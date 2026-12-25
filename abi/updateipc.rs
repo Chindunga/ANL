@@ -5,7 +5,8 @@
 //! the kernel creates it under its own account (update, uid 911) with the console, memory, messages and network
 //! connections only, and refuses to start it for anyone but initd. The kernel keeps what was fetched
 //! (`/Library/Updates`), and only if the list names it and the signature of the package itself is good: `updaterd` sees no
-//! file system and is not believed. Nothing is installed by either; that is a person's to do.
+//! file system and is not believed. Nothing is installed by either; that is a person's to do. A new version of the
+//! system itself goes straight to the boot partition, into the slot that is not in use.
 //!
 //! Start-up: the kernel sends `[MSG_START]`; `updaterd` maps the control block ([`Ctl`]) and the buffer for the facts
 //! ([`FACTS_BYTES`]) and prints `updaterd: ctl <hex address>` once.
@@ -16,7 +17,8 @@
 //! has read them; the kernel writes nothing new before that. The server is empty while the network is down.
 //!
 //! A file: `updaterd` puts its address, length and name (`list`, `revoked`, or as `apppkg::updates::Item::file` has it) into
-//! `offer_*`, then moves `offer_seq`. The kernel looks at it, puts why it does not take it into `answer` (nothing: it took
+//! `offer_*`, then moves `offer_seq`. A system comes in pieces of [`PIECE_BYTES`] at most, one after the other from the
+//! front: `offer_at` is where the piece begins, `offer_total` how long all of it is. Any other file is one piece. The kernel looks at it, puts why it does not take it into `answer` (nothing: it took
 //! it), sets `answer_seq` to `offer_seq` and sends `[MSG_ANSWER]`. `updaterd` leaves the bytes where they are until then.
 //!
 //! `updaterd` writes, a line each:
@@ -35,9 +37,10 @@ pub const LINE_DOING: &str = "updaterd: doing ";
 pub const LINE_WAIT: &str = "updaterd: wait ";
 
 pub const MAGIC: u32 = 0x5550_4431; // "UPD1"
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const FACTS_BYTES: usize = 1 << 20;
 pub const NAME_BYTES: usize = 64;
+pub const PIECE_BYTES: usize = 128 << 10;
 pub const ANSWER_BYTES: usize = 160;
 
 #[repr(C)]
@@ -51,6 +54,8 @@ pub struct Ctl {
     pub certs_len: u32,
     pub taken_seq: u32,
     pub offer_addr: u64,
+    pub offer_at: u64,
+    pub offer_total: u64,
     pub offer_seq: u32,
     pub offer_len: u32,
     pub offer_name_len: u32,

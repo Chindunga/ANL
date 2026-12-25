@@ -89,12 +89,14 @@ The output is a new copy; its enrollment verifiers still match the original
 installer's private code files. The final pair is optional. Stage replacement
 EFI and manifest files in the *inactive* slot only, while the ESP is offline.
 Keep the confirmed pair intact. A mismatch or incomplete pair is not booted.
-There is no in-OS update writer yet. Health is proved by the trial kernel itself (below).
+The running system does this by itself when a new version comes from an update server ("New versions from a server",
+below). Health is proved by the trial kernel itself.
 
 The TPM counter is the minimum bootable release generation. With no
 matching firmware state, the selector first boots an image at **exactly**
-that generation. It only offers generation `floor + 1` as a trial, so
-release engineers must assign consecutive generations and must never
+that generation. It offers any generation from `floor + 1` to
+`floor + 64` as a trial, so a computer may skip releases, also after one
+that did not prove itself there. Release engineers must never
 sign different payloads at the same generation under the same update key.
 The selector records the trial before launching it without advancing the
 counter.
@@ -146,7 +148,7 @@ if the trial worked. Without confirmation, the previous confirmed slot
 boots. A trial gets one chance to prove itself: after its boot the secret
 and any proof are deleted, so a proof written later, or by hand, does not
 count. Automatic confirmation does not change rollback protection. The
-counter still moves by exactly one generation, and only to a signed image
+counter only ever moves to the generation of a signed image that
 the selector itself tried. A forged proof could at most confirm such an
 image, never boot an older one.
 
@@ -156,10 +158,40 @@ TPM restart, reads it back, and saves the confirmed slot to UEFI NVRAM.
 It also locks and verifies the counter before starting a trial or launching
 the confirmed slot. If power is interrupted after the TPM advances but
 before state is saved, the selector can reconstruct the confirmed state
-from the unique signed image at the TPM floor. A missing or unprovisioned
+from the unique signed image at the TPM floor. The counter can only count
+one by one, so a cut on the way to a generation several steps up leaves it
+between two: then no image has that generation, and the selector takes the
+nearest signed image above, which is the one it was confirming, and counts
+the rest of the way. A missing or unprovisioned
 TPM, a malformed index, a newer UEFI record than the TPM, or missing images
 at the recovered floor do not trigger a legacy fallback. A slot change
 does not revert changes to user data.
+
+### New versions from a server
+
+A new version of the system comes with the other updates ([App packages](APP-PACKAGES.md#updates-from-a-server)). It is
+two files on the server, the signed image and its manifest, named in the signed list. `updaterd` fetches the image; the
+kernel's service layer (`aush/src/sysupdate.rs`) writes it into the slot that is not in use:
+
+1. It takes only what can follow the system that runs: signed with the key built into the selector, a generation above
+   the TPM's counter and at most 64 ahead, above one that failed here before, serving this ABI and mounting these volumes,
+   not revoked.
+2. The slot's manifest is removed first, then the image is written in pieces and its SHA-256 compared with the manifest.
+   The manifest goes to `next.man`, which the selector does not read. A power cut at any point leaves nothing that starts.
+3. "Update" in Software, or `pkg update system`, by an administrator, writes the manifest to the slot. From then on the
+   version starts at the next restart, on trial. "Keep <version>" (`pkg rollback system`) takes it away again.
+4. After the restart people are told that it runs for the first time, or that it did not run well and the version before
+   was kept. A version that failed is not fetched again; a later one is.
+
+While a system is on trial nothing is written: the other slot is the way back. How things stand the selector says in
+`AuroraBootInfo1`, a volatile variable that only boot services can read or write (slot, trial, generation, counter, what
+became of the other slot, the update key). A system that was started without the selector says in `pkg check` that it is
+renewed from the install medium. The boot partition must have room for the image and 256 KiB more; otherwise the new
+version is refused, and people are told why.
+
+Tested by the host test `a_newer_system_goes_into_the_other_slot`, the A/B smoke (generations skipped after a failed
+trial, a cut while the counter goes up, one too far ahead) and the QEMU suite `system-update`, with Secure Boot and a
+TPM: 0.9.0 to 0.9.1 by Software, 0.9.2 cut off during its trial, 0.9.3 after it.
 
 ### Provisioning and trust boundary
 

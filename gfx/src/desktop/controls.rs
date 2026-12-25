@@ -280,15 +280,16 @@ impl Desktop {
             let n = s.about.len();
             let lines = s.about.iter().enumerate().fold(Node::new(Role::List, format!("About {}", d.title), below), |l, (k, (text, r))| l.child(Node::new(Role::ListItem, text.clone(), *r).pos(k, n)));
             if n > 0 { v.push(Control::new(ABOUT, Kind::Items(at), lines)); }
-            let new = d.installed.is_none() || d.update;
+            let new = (d.installed.is_none() || d.update) && !d.base;
             if new && !d.tool && self.admin {
                 let who = ["Only for me", "For everyone"].iter().enumerate().fold(Node::new(Role::List, "Install", below), |l, (k, name)| l.child(Node::new(Role::ListItem, *name, sysui::soft_scope(k, h)).pos(k, 2).states(if (k == 1) == s.system { SELECTED } else { 0 })));
                 v.push(Control::new(SCOPE, Kind::Pick(s.system as usize), who));
             }
-            if d.installed.is_some() && !d.tool { v.push(Control::button(FIRST, "Open", sysui::soft_open(h), true)); }
-            if d.installed.is_some() && !d.previous.is_empty() { v.push(Control::button(SECOND, format!("Roll back to {}", d.previous), sysui::soft_rollback(h), true)); }
+            if sysui::opens(d) { v.push(Control::button(FIRST, "Open", sysui::soft_open(h), true)); }
+            if d.installed.is_some() && !d.previous.is_empty() { v.push(Control::button(SECOND, sysui::back_to(d), sysui::soft_rollback(h), true)); }
             v.push(Control::button(THIRD, "Cancel", sysui::soft_cancel(w, h), true));
-            v.push(Control::new(MAIN, Kind::Button, Node::new(Role::Button, sysui::sheet_action(d), sysui::soft_go(w, h)).value(format!("{} {}", d.title, d.version))));
+            let go = sysui::sheet_action(d);
+            if !go.is_empty() { v.push(Control::new(MAIN, Kind::Button, Node::new(Role::Button, go, sysui::soft_go(w, h)).value(format!("{} {}", d.title, d.version)))); }
         } else {
             v.push(tabs(sysui::SOFT_TABS.into_iter(), sysui::SOFT_TABS.len(), s.tab, sysui::soft_tab));
             if s.tab == sysui::SOFT_HISTORY {
