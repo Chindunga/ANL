@@ -2,6 +2,7 @@
 
 ## Unreleased (after 0.11.0)
 
+- Security: crash reports in `/var/log/crash/` hold what the program had in memory, up to 4 MiB of it, and every account on the computer could read them. This was so in all earlier versions. They are now private to the account whose program it was, and encrypted. Reports from earlier versions become readable for administrators only at the first start.
 - Stability: a rare crash of the whole system is fixed ("general protection fault"), on computers with more than one processor and mostly seconds after the start. Two processors could use the same kernel stack for a moment. All earlier versions have this fault. If the kernel does stop, all processors stop now, so that nothing goes on to write files.
 - VPN: programs go through the WireGuard tunnel. Connections, listeners and name look-ups use it for the networks the file gives it, in IPv4 and IPv6, and the firewall judges what is inside. Before, only `net vpn ping` did. The file may have `DNS`, `MTU`, `ListenPort` and a peer's name; `net vpn auto on` brings the tunnel up at every start.
 - Files: a program that opens a long file (256 KiB or more on an AuraFS disk) reads only the parts it asks for, and the file may be longer than 32 MiB. All of it was read into memory first. The file stays what it was when it was opened, also after it was changed or removed. Apps have `fs::File` for it in SDK 1.5.

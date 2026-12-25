@@ -1357,7 +1357,7 @@ The QEMU `firewall` suite checks all of this:
 ## Crash reports
 
 When the kernel stops a program for a fault (page fault, protection fault, invalid instruction, divide error or a
-failed control-flow check) it writes a report to `/var/log/crash/NNNN-program-pid.txt` (system files; the
+failed control-flow check) it writes a report to `/var/log/crash/NNNN-program-pid.txt` (the
 numbers run in order and the newest 24 files, reports and core files, are kept) and logs
 `[warn] crash: NAME (pid N) stopped by a fault; report in PATH`. A report holds:
 
@@ -1378,6 +1378,11 @@ file in the Linux x86-64 layout, written by the `coredump` crate (host tests che
   (SIGSEGV, SIGILL for invalid opcodes and failed control-flow checks, SIGFPE for divide errors);
 - an `NT_PRPSINFO` note with the name, pid and parent;
 - one `PT_LOAD` segment per run of present user pages with the same permissions.
+
+Both files hold what the program had in memory, so they are private to the account it ran as and encrypted with its
+key; administrators can read those of system services. If the account has signed out meanwhile, its key is gone: the
+report then ends before the registers, and there is no core file. Until 2026-12-25 every account could read all of
+them. Files from before then are made readable for administrators only at the first start.
 
 It holds at most 1024 pages (4 MiB): the program's code and the stack from 64 KiB below the stack pointer to 1 MiB
 above it come first, then other pages in address order. Swapped-out pages are left out, and so is device memory

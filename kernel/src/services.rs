@@ -88,44 +88,91 @@ pub(crate) const CRASH_DIR: &str = "/var/log/crash";
 /// Crash files kept (reports and core files); the oldest go first.
 pub(crate) const CRASH_KEEP: usize = 24;
 
+/// Whose a crash report is. It holds what the program had in memory, so a person's program leaves it to them alone, sealed
+/// like their other private files; a system program's is for administrators.
+fn crash_owner(uid: u32) -> u32 {
+    if uid == aurafs::ADMIN_UID || uid >= chan::FIRST_USER_UID { uid } else { aurafs::SYSTEM_UID }
+}
+
 /// Writes the crash reports of processes stopped by a fault to /var/log/crash/NNNN-program-pid.txt (numbered in
-/// order, the newest 16 kept) and notes each in the kernel log.
+/// order, the newest `CRASH_KEEP` kept) and notes each in the kernel log.
 pub(crate) fn write_crash_reports(s: &mut Sess) {
     let reports = proc::take_crashes();
     if reports.is_empty() { return; }
+    let (mut names, mut next) = crash_dir(s);
     let fs = &mut s.fs;
-    let k = &Cred::KERNEL;
-    if fs.stat(k, "/var/log").is_err() { let _ = fs.provision_dir("/var/log", 0, aurafs::Sphere::System); }
-    if fs.stat(k, CRASH_DIR).is_err() { let _ = fs.provision_dir(CRASH_DIR, 0, aurafs::Sphere::System); }
-    let mut names: Vec<String> = fs.list(k, CRASH_DIR).map(|v| v.into_iter().map(|l| l.name).collect()).unwrap_or_default();
-    names.sort();
-    let mut next = names.last().and_then(|n| n.get(..4)).and_then(|n| n.parse::<u32>().ok()).map_or(1, |n| n + 1);
     let at = rtc::local().iso();
-    for proc::Crash { name, pid, report: text, core } in reports {
+    for proc::Crash { name, pid, uid, report: mut text, plain, core } in reports {
         let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
         let stem = format!("{:04}-{}-{}", next % 10000, safe, pid);
         let file = format!("{}.txt", stem);
         next += 1;
         let path = format!("{}/{}", CRASH_DIR, file);
+        let mut owner = crash_owner(uid);
+        // Someone who has signed out (a job of theirs went on): their key is gone, and nothing out of the program's memory
+        // is written without it.
+        let sealed = !fs.is_sealed(owner) || fs.is_unlocked(owner);
+        if !sealed {
+            text.truncate(plain);
+            text.push_str("memory    left out: the account was signed out, so it could not be encrypted\n");
+            owner = aurafs::SYSTEM_UID;
+        }
         // The core file goes beside the report, for `gdb <program> <core>`; a report is still written without it.
-        let core_note = if core.is_empty() { String::new() } else {
+        let core_note = if core.is_empty() || !sealed { String::new() } else {
             let cfile = format!("{}.core", stem);
-            match fs.provision_file(&format!("{}/{}", CRASH_DIR, cfile), 0, aurafs::Sphere::System, aurafs::NodeKind::File, &core) {
+            match fs.provision_file(&format!("{}/{}", CRASH_DIR, cfile), owner, aurafs::Sphere::Private, aurafs::NodeKind::File, &core) {
                 Ok(()) => { names.push(cfile.clone()); format!("core      {}/{} ({} KiB, ELF: gdb <program> <core>)\n", CRASH_DIR, cfile, core.len() / 1024) }
                 Err(e) => format!("core      not written ({:?})\n", e),
             }
         };
         let body = format!("{}{}written   {}\n", text, core_note, at);
-        match fs.provision_file(&path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, body.as_bytes()) {
+        match fs.provision_file(&path, owner, aurafs::Sphere::Private, aurafs::NodeKind::File, body.as_bytes()) {
             Ok(()) => { klog!("[warn] crash: {} (pid {}) stopped by a fault; report in {}", name, pid, path); names.push(file); }
             Err(e) => klog!("[warn] crash: {} (pid {}) stopped by a fault; the report could not be written ({:?})", name, pid, e),
         }
         if TEST_SERIAL && !core_note.is_empty() { serial::write_line(&format!("crash| {}", core_note.trim_end())); }
         if TEST_SERIAL { for l in text.lines() { serial::write_line(&format!("crash| {}", l)); } }
     }
+    crash_trim(s, names);
+}
+
+/// Once at the start: reports and core files of versions until 2026-12-25 could be read by every account. Whose program each was
+/// is not known, so they become the administrators'.
+pub(crate) fn close_old_crash_files(s: &mut Sess) {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::Relaxed) { return; }
+    let (fs, k) = (&mut s.fs, &Cred::KERNEL);
+    let mut n = 0;
+    for l in fs.list(k, CRASH_DIR).unwrap_or_default() {
+        if l.sphere != aurafs::Sphere::System || l.kind != aurafs::NodeKind::File || l.name.ends_with(KERNEL_REPORT) { continue; }
+        let path = format!("{}/{}", CRASH_DIR, l.name);
+        match fs.chown(k, &path, aurafs::SYSTEM_UID).and_then(|()| fs.set_sphere(k, &path, aurafs::Sphere::Private)) {
+            Ok(()) => n += 1,
+            Err(e) => klog!("[warn] crash: {} can still be read by every account ({:?})", path, e),
+        }
+    }
+    if n > 0 { let _ = fs.sync(); klog!("[ ok ] crash: {} report(s) of earlier versions are now for administrators only", n); }
+}
+/// What the name of the kernel's own reports ends in: they hold nothing of a program's memory, and every account can
+/// read them, like the kernel log.
+const KERNEL_REPORT: &str = "-kernel.txt";
+
+/// The files in `CRASH_DIR`, which is made if it is not there, and the next one's number.
+fn crash_dir(s: &mut Sess) -> (Vec<String>, u32) {
+    let (fs, k) = (&mut s.fs, &Cred::KERNEL);
+    if fs.stat(k, "/var/log").is_err() { let _ = fs.provision_dir("/var/log", 0, aurafs::Sphere::System); }
+    if fs.stat(k, CRASH_DIR).is_err() { let _ = fs.provision_dir(CRASH_DIR, 0, aurafs::Sphere::System); }
+    let mut names: Vec<String> = fs.list(k, CRASH_DIR).map(|v| v.into_iter().map(|l| l.name).collect()).unwrap_or_default();
     names.sort();
-    while names.len() > CRASH_KEEP { let old = names.remove(0); let _ = fs.remove(k, &format!("{}/{}", CRASH_DIR, old)); }
-    let _ = fs.sync();
+    let next = names.last().and_then(|n| n.get(..4)).and_then(|n| n.parse::<u32>().ok()).map_or(1, |n| n + 1);
+    (names, next)
+}
+
+/// The oldest files beyond `CRASH_KEEP` go.
+fn crash_trim(s: &mut Sess, mut names: Vec<String>) {
+    names.sort();
+    while names.len() > CRASH_KEEP { let old = names.remove(0); let _ = s.fs.remove(&Cred::KERNEL, &format!("{}/{}", CRASH_DIR, old)); }
+    let _ = s.fs.sync();
 }
 
 /// Hands queued service lines to logd, the owner of the services log. A line goes in messages of up to

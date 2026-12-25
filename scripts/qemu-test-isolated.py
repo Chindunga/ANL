@@ -2206,6 +2206,15 @@ def process_smoke():
             if not any("crash::main" in v for v in names.values()): failures.append(f"crash report: no offset resolved to crash::main ({names})")
             else: print("host: crash report symbolized:", ", ".join(sorted(set(v.split()[0] for v in names.values()))))
         except SystemExit as e: failures.append(f"crash report: symbolize: {e}")
+        # It holds what the program had in memory: its owner reads it, and nobody else but an administrator.
+        m = re.search(r"report in (/var/log/crash/\d{4}-crash-\d+)\.txt", log()[n:])
+        if m:
+            q.run(f"read {m.group(1)}.txt", r"out: AuroraOS crash report", 10)
+            q.run("become bob 2222", r"signed in as bob", 15); time.sleep(1.5)   # keys typed while the session changes are lost
+            for end in ("txt", "core"):
+                k = q.mark(); q.run(f"read {m.group(1)}.{end}", r"out: [^\n]*denied", 10)
+                if re.search(r"out: AuroraOS crash report|out: \x7fELF", log()[k:]): failures.append(f"another account could read a crash .{end} file")
+            q.run("become alice " + ALICE_PIN, r"signed in as alice", 15); time.sleep(1.5)
         # ABI 1.14: system-call tracing, its rules, and a traced program's calls.
         n = q.mark(); q.run("run trace test", r"trace: done, \d+ failed", timeout=40)
         for pat in [r"trace: tracing initd is refused\n", r"trace: tracing itself is refused\n", r"trace: tracing a missing process is Srch\n",

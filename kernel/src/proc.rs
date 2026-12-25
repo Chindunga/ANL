@@ -764,8 +764,9 @@ fn image_span(elf: &[u8], pie_bias: u64) -> (u64, u64, u64) {
 
 /// Crash reports of processes stopped by a fault, waiting for the kernel task to write them: (name, pid, text).
 static CRASHES: crate::klock::Mutex<Vec<Crash>> = crate::klock::Mutex::new(Vec::new());
-/// A crash waiting to be written: the program's name, pid, the report and its core file (ELF, for gdb).
-pub struct Crash { pub name: String, pub pid: u32, pub report: String, pub core: Vec<u8> }
+/// A crash waiting to be written: the program's name, pid and account, the report and its core file (ELF, for gdb). The first
+/// `plain` bytes of the report hold nothing of what the program had in its registers and memory.
+pub struct Crash { pub name: String, pub pid: u32, pub uid: u32, pub report: String, pub plain: usize, pub core: Vec<u8> }
 /// Pages a core file holds at most (4 MiB): the program's code and the stack around the fault first.
 const CORE_PAGES: usize = 1024;
 /// Pages looked at when choosing them.
@@ -823,8 +824,9 @@ fn core_file(t: &Task, sp: Option<&Space>) -> Vec<u8> {
 
 /// A crash report for a task stopped by a fault: what happened, where in the program (as an offset into the
 /// ELF file's addresses, so `addr2line` on the unstripped build finds the line), the registers the fault left,
-/// the top of the stack and the words further up that point into the program's code (likely return addresses).
-fn crash_report(t: &Task, sp: Option<&Space>, what: &str) -> String {
+/// the top of the stack and the words further up that point into the program's code (likely return addresses). With the
+/// length of what stands before the registers.
+fn crash_report(t: &Task, sp: Option<&Space>, what: &str) -> (String, usize) {
     use core::fmt::Write;
     let (kind, addr, rip) = t.fault;
     let (rsp, flags) = t.fault_ctx;
@@ -836,6 +838,7 @@ fn crash_report(t: &Task, sp: Option<&Space>, what: &str) -> String {
     let _ = writeln!(r, "fault     {} (kind {:#x}){}", what, kind, if t.guard { ", a guard page: stack or mapping overflow" } else { "" });
     let _ = writeln!(r, "at        rip {:#x}{}", rip, if in_code(rip) { format!(" = program offset {:#x}", rip - bias) } else { String::from(" (outside the program's code)") });
     let _ = writeln!(r, "touching  {:#x}", addr);
+    let plain = r.len();
     let _ = writeln!(r, "registers rsp {:#x} rflags {:#x}", rsp, flags);
     const NAMES: [&str; 15] = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
     for row in NAMES.iter().zip(t.fault_regs.iter()).collect::<Vec<_>>().chunks(5) {
@@ -845,7 +848,7 @@ fn crash_report(t: &Task, sp: Option<&Space>, what: &str) -> String {
     }
     let _ = writeln!(r, "image     code {:#x}..{:#x}, load bias {:#x}", lo, hi, bias);
     let _ = writeln!(r, "ran       {} ms, {} ms on CPU", (TICKS.load(Ordering::Relaxed).saturating_sub(t.started)) * 10, t.ticks * 10);
-    let Some(sp) = sp else { return r };
+    let Some(sp) = sp else { return (r, plain) };
     let word = |a: u64| -> Option<u64> {
         if a & 7 != 0 || a & 0xFFF > 0xFF8 { return None; }
         let mut b = [0u8; 8];
@@ -867,7 +870,7 @@ fn crash_report(t: &Task, sp: Option<&Space>, what: &str) -> String {
         if in_code(v) { let _ = writeln!(r, "  #{:<2} program offset {:#x} (at stack {:#x})", found, v - bias, a); found += 1; if found == 24 { break; } }
     }
     if found == 0 { let _ = writeln!(r, "  none found"); }
-    r
+    (r, plain)
 }
 
 fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<u32, String> {
@@ -1413,8 +1416,8 @@ pub fn collect() -> Vec<(u32, u32, String)> {
             let queued = without_interrupts(|| CRASHES.lock().len());
             let describe = |sp: Option<&Space>| (crash_report(&t, sp, what), if queued < 8 { core_file(&t, sp) } else { Vec::new() });
             // A thread's memory is its process's, still in the table: read it with the lock held.
-            let (report, core) = if t.thread { without_interrupts(|| { let s = SCHED.lock(); describe(t.sp(&s.spaces)) }) } else { describe(space.as_ref()) };
-            without_interrupts(|| { let mut c = CRASHES.lock(); if c.len() < 8 { c.push(Crash { name: name.clone(), pid: t.pid, report, core }); } });
+            let ((report, plain), core) = if t.thread { without_interrupts(|| { let s = SCHED.lock(); describe(t.sp(&s.spaces)) }) } else { describe(space.as_ref()) };
+            without_interrupts(|| { let mut c = CRASHES.lock(); if c.len() < 8 { c.push(Crash { name: name.clone(), pid: t.pid, uid: t.uid, report, plain, core }); } });
             format!("\u{3}{} (pid {}) was stopped: {} at {:#x} touching {:#x}{}; nothing else was affected", name, t.pid, what, t.fault.2, t.fault.1, if t.guard { " (a guard page: stack or mapping overflow)" } else { "" })
         } else if t.code == -9 {
             format!("\u{2}{} (pid {}) ended by request after {} ms", name, t.pid, ms)

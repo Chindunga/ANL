@@ -304,6 +304,8 @@ pub(crate) fn exits(con: &mut Console, out: &mut Outbox) {
     con.s.host.drivers.watch(&mut |l| klog!("{}", l));
     let lines = proc::collect();
     write_crash_reports(&mut con.s);
+    // The root volume is there once the first frame is.
+    if FIRST_FRAME_MS.load(Ordering::Relaxed) != 0 { close_old_crash_files(&mut con.s); }
     if !lines.is_empty() {
         for (pid, uid, l) in &lines {
             let c: String = l.chars().filter(|c| *c as u32 >= 0x20).collect();
