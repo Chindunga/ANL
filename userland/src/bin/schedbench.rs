@@ -7,8 +7,9 @@
 //!   how late it woke (median, 99th percentile, worst).
 //! - **Lifecycle**: 100 programs started and reaped; the free memory and the kernel heap afterwards.
 //!
-//! `schedbench short` measures only 1 to 8 programs and how evenly they share. `schedbench yield` has three programs
-//! hand the CPU to each other for three seconds, so that each is picked again the moment it was left.
+//! `schedbench short` measures only 1 to 8 programs and how evenly they share. `schedbench yield` has programs hand
+//! the CPU to each other for three seconds, so that each is picked again the moment it was left: first three, then two.
+//! Of two only the one just left is ready, so that is the one CPU 0 takes when the kernel lends it.
 //!
 //! A child is the same program with arguments: `kid <ms> <nice> <cpu or -> <report to pid, 0: none>`. A program
 //! may have at most `MAX_CHILDREN` children, so more spinners are started through `fan <count> <ms> <root>`
@@ -170,11 +171,14 @@ fn main() -> i32 {
     let mut ab = [0u8; 256];
     let block: &'static [u8] = unsafe { core::mem::transmute::<&[u8], &'static [u8]>(args_into(&mut ab)) };
     let (mut args, _) = arg_block(block);
-    match args.next() { Some("kid") => return kid(args), Some("fan") => return fan(args), Some("yielder") => return yielder(3000),
+    match args.next() { Some("kid") => return kid(args), Some("fan") => return fan(args), Some("yielder") => return yielder(1500),
         Some("yield") => {
-            let n = (0..3).filter(|_| spawn_with_args("schedbench", b"yielder\0").is_ok()).count();
-            let clean = reap(n);
-            say(if n == 3 && clean == 3 { "schedbench: yield round done, 3 of 3 ok\n" } else { "schedbench: yield round done BAD\n" });
+            let mut good = true;
+            for many in [3, 2] {
+                let n = (0..many).filter(|_| spawn_with_args("schedbench", b"yielder\0").is_ok()).count();
+                good &= reap(n) == many;
+            }
+            say(if good { "schedbench: yield rounds done, all 5 ok\n" } else { "schedbench: yield rounds done BAD\n" });
             return 0;
         }
         _ => {} }

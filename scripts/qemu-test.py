@@ -2432,7 +2432,7 @@ def process_smoke():
         for attempt in range(3):
             n = q.mark(); q.run("kselftest slow-exit", r"processors leave a task's stack slowly")
             q.run("kselftest list /media/qemu-vvfat", r"kselftest: /media/\S+ read 300 times", 60)
-            q.run("run schedbench yield"); require(r"schedbench: yield round done, 3 of 3 ok", n, 60)
+            q.run("run schedbench yield"); require(r"schedbench: yield rounds done, all 5 ok", n, 60)
             n = q.mark(); q.run("kselftest slow-exit", r"switches watched"); require(r"\d+ waits for one", n)
             m = re.search(r"kselftest: (\d+) switches watched, (\d+) stacks in use by two processors, (\d+) waits for one", log()[n:])
             print("  slow exit: " + m.group(0))
