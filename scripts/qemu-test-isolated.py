@@ -966,6 +966,23 @@ def boot9():
     if os.path.exists(WAVOUT): os.remove(WAVOUT)
     q = Qemu("boot9", args=["-drive", f"if=ide,index=3,format=raw,file={MEDIA}"],
              AUDIODEV=f"wav,id=snd0,path={WAVOUT},out.frequency=48000,out.channels=2,out.format=s16", HDA_OPTS=hda_untimed())
+def sound_errors(want, pcm, off, lo, hi, step=1):
+    """How far the recording is from what it should hold: the sum of squares of want[i] - pcm[i + off] for i in lo..hi, and the
+    same with one gap of the emulator allowed for. QEMU's codec throws its whole 8192-byte buffer away when the host takes
+    the sound too late ("drop buffer" in hw/audio/hda-codec.c): those 4096 samples are missing, and every other one is
+    right."""
+    lost, far = 4096, 1 << 32
+    def err(o): return [(want[i] - pcm[i + o]) ** 2 if 0 <= i + o < len(pcm) else far for i in range(lo, hi, step)]
+    before, after = err(off), err(off - lost)
+    # The gap comes before the sample that the loop is at: that one and those thrown away with it are not in the
+    # recording, and what follows them is found earlier.
+    plain = cost = sum(before)
+    skip = -(-lost // step); done, late = 0, sum(after[skip:])
+    for x, y in zip(before, after[skip:]):
+        cost = min(cost, done + late)
+        done += x; late -= y
+    return plain * step, cost * step
+
     wait_for("First frame presented")
     wait_for(r"audio: codec [^\n]*DAC")
     wait_for(r"audio: 48 kHz 16-bit stereo output stream ready")
@@ -1147,40 +1164,42 @@ def boot9():
         den = sum((e[i] - pcm[i + off]) ** 2 for i in range(seg.start, seg.stop, 7)) * 7 or 1
         best = max(best, (10 * math.log10(num / den), at))
     off = best[1] - b
-    den = sum((e[i] - pcm[i + off]) ** 2 for i in range(seg.start, seg.stop)) or 1
-    snr = 10 * math.log10(num / den)
+    den, cost = sound_errors(e, pcm, off, seg.start, seg.stop)
+    snr = 10 * math.log10(num / (den or 1))
     print(f"host: audio out matches decoded track, SNR {snr:.1f} dB over 3 s (clip found at {best[1] / 2 / 48000:.2f} s in the recording, {len(onsets)} beep onset(s) tried)")
-    if snr < 40: failures.append(f"audio: card output SNR {snr:.1f} dB")
+    if snr < 40:
+        gap = 10 * math.log10(num / (cost or 1))
+        print(f"host: with one lost codec buffer of the emulator (2048 frames) allowed for, SNR {gap:.1f} dB")
+        if gap < 40: failures.append(f"audio: card output SNR {snr:.1f} dB")
     for name, mono in (("avc.mp4", True), ("hevc-aac.mp4", False)):
         cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", f"target/b9src/{name}", "-map", "0:a:0"]
         if mono: cmd += ["-af", "pan=stereo|c0=c0|c1=c0"]
         ref = subprocess.check_output(cmd + ["-ar", "48000", "-c:a", "pcm_s16le", "-f", "s16le", "-"])
         expected = struct.unpack(f"<{len(ref)//2}h", ref)
         # Match a sparse fingerprint from the chirp against the recording, then
-        # refine to a sample-aligned offset and score half a second in stereo.
+        # refine to a sample-aligned offset and score half a second in stereo. Each half of it is looked for by itself:
+        # a lost codec buffer between them moves the second one.
         from heapq import nlargest
         start, end = 4800, 28800
-        taps = [(i * 2, expected[i * 2] // 256) for i in range(start, end, 313)]
-        def score(i):
-            return sum(pcm[i * 2 + j] * x for j, x in taps)
-        candidates = range(max(0, a // 2 + 48000 * 3), len(pcm) // 2 - end, 8)
-        coarse = nlargest(16, candidates, key=score)
+        def places(lo, hi):
+            taps = [(i * 2, expected[i * 2] // 256) for i in range(lo, hi, 313)]
+            return nlargest(16, range(max(0, a // 2 + 48000 * 3), len(pcm) // 2 - end, 8), key=lambda i: sum(pcm[i * 2 + j] * x for j, x in taps))
+        second = places((start + end) // 2, end)
+        coarse = set(places(start, (start + end) // 2) + second + [i + 2048 for i in second])
         if not coarse:
             failures.append(f"audio: no recorded span for {name}")
             continue
-        window = expected[start * 2:end * 2]
         # A sparse dot product can favor a louder one-sample shift. Refine
         # with a stereo error metric before judging waveform fidelity.
-        def align_error(i):
-            return sum((x-y)**2 for x, y in zip(window[::37], pcm[(i + start) * 2:(i + end) * 2:37]))
         lag = min((i + d for i in coarse for d in range(-7, 8)
-                   if 0 <= i + d < len(pcm) // 2 - end), key=align_error)
-        heard = pcm[(lag + start) * 2:(lag + end) * 2]
-        pwr = sum(x*x for x in window)
-        err = sum((x-y)**2 for x, y in zip(window, heard))
-        snr = 10 * math.log10(pwr / max(err, 1))
+                   if 0 <= i + d < len(pcm) // 2 - end), key=lambda i: min(sound_errors(expected, pcm, i * 2, start * 2, end * 2, 37)))
+        pwr = sum(x*x for x in expected[start * 2:end * 2])
+        err, cost = sound_errors(expected, pcm, lag * 2, start * 2, end * 2)
+        snr, gap = (10 * math.log10(pwr / max(x, 1)) for x in (err, cost))
         print(f"host: HDA {name} waveform {snr:.1f} dB against FFmpeg")
-        if snr < 30: failures.append(f"audio: HDA {name} waveform SNR {snr:.1f} dB")
+        if snr < 30:
+            print(f"host: with one lost codec buffer of the emulator (2048 frames) allowed for, {gap:.1f} dB")
+            if gap < 30: failures.append(f"audio: HDA {name} waveform SNR {snr:.1f} dB")
     # What the reader said ("Screen reader on" and the focus after it): the synthesizer is deterministic, so the card must have played exactly
     # what the host's copy of it makes (both channels carry the same voice).
     subprocess.run(["cargo", "run", "-q", "--release", "-p", "aurora-speech", "--example", "say", "--", "target/b9-speech.wav", SPOKEN or "Screen reader on"], check=True, capture_output=True)
