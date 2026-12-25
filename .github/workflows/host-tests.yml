@@ -44,6 +44,9 @@ jobs:
       # Kernel parsers built for the host (ACPI tables, VT-d units) and the fuzz targets' own helpers.
       - name: Run the tests of the fuzz crate
         run: cargo test --locked --manifest-path fuzz/Cargo.toml --lib
+      # The fuzz workflow runs once a week: a target that no longer fits the code it tests shows here.
+      - name: Check that every fuzz target builds
+        run: cargo check --locked --manifest-path fuzz/Cargo.toml --bins
       # `cargo test` leaves out the kernel: its files that need no hardware are built and tested one by one.
       - name: Run the kernel's unit tests
         run: bash scripts/kernel-unit-tests.sh

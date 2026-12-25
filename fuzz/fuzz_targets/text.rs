@@ -49,7 +49,7 @@ fuzz_target!(|data: &[u8]| {
                 let mut t = TermState::new(lines.clone(), "$ ".into());
                 for c in s.chars().take(64) { t.edit(aurora_gfx::desktop::Key::Char(c)); }
                 t.scroll = how as usize >> 4 & 3;
-                apps::terminal(cv, f, &t, "alice", 0x33AAFF);
+                apps::terminal(cv, f, &t, 0x33AAFF);
             }
             2 => {
                 let mut sheet = printsheet::Sheet::new(&s, &lines);

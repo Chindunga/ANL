@@ -1720,9 +1720,9 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     key("right", r"reader: Find, button, 3 of 6")
     key("right", r"reader: Settings, button, 4 of 6")
     key("ret", r"wm: focus Settings")
-    require(r"reader: About, tab, selected, 1 of 7")
+    require(r"reader: About, tab, selected, 1 of 8")
     # Tab goes through what is in the window; Enter and Space press it. Ctrl+Tab is for the window's tabs.
-    key("ctrl-tab", r"reader: Permissions, tab, selected, 2 of 7")
+    key("ctrl-tab", r"reader: Permissions, tab, selected, 2 of 8")
     key("ctrl-tab", r"reader: Mode, slider, (Light|Dark), 1 of 3")
     key("right", r"theme: (dark|light)")
     key("left", r"theme: (dark|light)")
