@@ -648,6 +648,9 @@ pub(super) fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
             if eligible(t, cpu, user_cpus) {
                 if t.vrun < low { t.vrun = low; }
                 let score = score(t, rt_ok);
+                // `kselftest slow-exit`: just the task whose stack another processor is still on, or the test waits for luck.
+                #[cfg(feature = "test-serial")]
+                let score = if now < SLOW_EXIT.0.load(Ordering::Relaxed) && stack_in_use(i, cpu) { i64::MAX - 1 } else { score };
                 if score > best || (score == best && t.vrun < best_v) { best = score; best_v = t.vrun; next = i; }
             }
         }
