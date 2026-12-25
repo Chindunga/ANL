@@ -22,7 +22,7 @@ use appkit::lifecycle::{Change, Lifecycle, State};
 use appkit::theme::Theme;
 use appkit::ui::{Action, Ui};
 use gfx::canvas::Canvas;
-use gfx::text::Fonts;
+use gfx::text::{Face, Fonts};
 
 pub use aurora_userland::GrowHeap;
 
@@ -368,6 +368,8 @@ pub fn run<A: App>(app: &mut A) -> i32 {
     let mut life = Lifecycle::new();
     let theme = appearance(id, features).unwrap_or_default();
     let mut fonts = Fonts::new(FONT_REGULAR, FONT_SEMIBOLD, FONT_REGULAR);
+    for f in [Face::Regular, Face::Mono] { fonts.add_more(f, include_bytes!("../../../assets/fonts/Inter-Regular-more.ttf")); }
+    fonts.add_more(Face::Semibold, include_bytes!("../../../assets/fonts/Inter-SemiBold-more.ttf"));
     let mut win = Win { id, generation: 1, w, cv: Canvas::new(w as usize, h as usize, theme.palette().bg) };
     let mut ui = Ui::new(w, h, theme);
     app.build(&mut ui);

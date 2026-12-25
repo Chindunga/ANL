@@ -15,6 +15,9 @@ static HE: &[u8] = include_bytes!("../../assets/fonts/NotoSansHebrew-sub.ttf");
 thread_local!(static SCREEN: RefCell<(Fonts, Canvas)> = RefCell::new({
     let mut f = Fonts::new(R, S, M);
     assert!(f.add_fallback(AR) && f.add_fallback(HE));
+    f.add_more(Face::Regular, include_bytes!("../../assets/fonts/Inter-Regular-more.ttf"));
+    f.add_more(Face::Semibold, include_bytes!("../../assets/fonts/Inter-SemiBold-more.ttf"));
+    f.add_more(Face::Mono, include_bytes!("../../assets/fonts/JetBrainsMono-Regular-more.ttf"));
     (f, Canvas::new(420, 200, 0))
 }));
 

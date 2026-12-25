@@ -234,10 +234,18 @@ with a sample number and clock.
   The controls that turn text around by force (embeddings, overrides and isolates) are not followed: each shows as a
   box. With them a file could show under a name that is not its own. Direction marks (LRM, RLM) work.
 
+Inter and JetBrains Mono come in two parts each, made by `scripts/gen-fonts.py`. The first (`-sub.ttf`, 19 KB) has what
+Western European languages and the desktop's own texts need. The second (`-more.ttf`, 43 KB) has the letters of the rest of
+Europe, Vietnamese, Greek and Cyrillic, and the Terminal's frames; it is unpacked when one of them is first shown, which
+takes about 2 MiB for a face. Programs made with the SDK show the same characters, except Arabic and Hebrew. What no font
+has, such as Chinese, shows as a box.
+
 desktopd loads two fallback fonts, subset copies of Noto Sans Arabic and Noto Sans Hebrew
 (`assets/fonts/`, SIL Open Font License, see `NOTO-OFL.txt`).
 
 Host tests in `gfx::text` cover:
+- every word of the desktop, in each of its languages, has all its characters in the first fonts;
+- other alphabets come from the second fonts, which are not unpacked before;
 - Hebrew in right-to-left order;
 - Arabic joining (shaped glyphs differ from isolated forms);
 - mixed Latin and right-to-left lines;

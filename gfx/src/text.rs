@@ -8,8 +8,11 @@
 //!   nothing: with them a file could show under a name that is not its own.
 //! - **Font fallback.** A character the face lacks is taken from the first fallback font that has it
 //!   (Noto Sans Arabic and Hebrew in `desktopd`, added with [`Fonts::add_fallback`]).
+//! - **More characters of a face.** The main fonts hold what Western European languages need. Those of the rest of
+//!   Europe, Vietnamese, Greek, Cyrillic, and frames for the Terminal are in a second font for each face
+//!   ([`Fonts::add_more`]), which is unpacked when one of them is first needed: that takes a few MiB.
 //! - **Shaping.** Runs set in a fallback font are shaped with `rustybuzz` (HarfBuzz's algorithm), so Arabic
-//!   letters take their joined forms and marks are placed. The primary faces are Latin-only subsets and are
+//!   letters take their joined forms and marks are placed. The three faces hold no script that needs it and are
 //!   not shaped (no ligatures are needed for them).
 //!
 //! `scale` (Settings, `a11y text`) enlarges every size drawn or measured.
@@ -30,8 +33,12 @@ struct Fallback { font: Font, data: &'static [u8] }
 /// face is `FB + i` and `code` a glyph id.
 const FB: u8 = 16;
 
+/// The second font of a face: not there, not needed yet, or unpacked.
+enum More { No, Packed(&'static [u8]), Font(Font) }
+
 pub struct Fonts {
     faces: Vec<Font>,
+    more: [More; 3],
     fallbacks: Vec<Fallback>,
     cache: BTreeMap<(u8, u32, u32), (Metrics, Vec<u8>)>,
     /// Text size multiplier (1.0 = as designed).
@@ -73,6 +80,9 @@ fn complex(ch: char) -> bool {
     matches!(ch as u32, 0x0590..=0x08FF | 0x200E..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)
 }
 
+/// May the second font of a face have it (`scripts/gen-fonts.py`)?
+fn wide(ch: char) -> bool { matches!(ch as u32, 0x100..=0x58F | 0x1E00..=0x1EFF | 0x2000..=0x25FF) }
+
 fn mirror(ch: char) -> char {
     match ch { '(' => ')', ')' => '(', '[' => ']', ']' => '[', '{' => '}', '}' => '{', '<' => '>', '>' => '<', '«' => '»', '»' => '«', c => c }
 }
@@ -80,7 +90,7 @@ fn mirror(ch: char) -> char {
 impl Fonts {
     pub fn new(regular: &[u8], semibold: &[u8], mono: &[u8]) -> Self {
         let load = |b: &[u8]| Font::from_bytes(b, FontSettings::default()).expect("font");
-        Self { faces: alloc::vec![load(regular), load(semibold), load(mono)], fallbacks: Vec::new(), cache: BTreeMap::new(), scale: 1.0 }
+        Self { faces: alloc::vec![load(regular), load(semibold), load(mono)], more: [const { More::No }; 3], fallbacks: Vec::new(), cache: BTreeMap::new(), scale: 1.0 }
     }
 
     /// Adds a fallback font (tried in the order added). False if the bytes are not a font.
@@ -89,6 +99,20 @@ impl Fonts {
         let Ok(font) = Font::from_bytes(data, FontSettings::default()) else { return false };
         self.fallbacks.push(Fallback { font, data });
         true
+    }
+
+    /// Gives face `f` a second font, for characters the first one lacks. It is not read before one of them is asked for.
+    pub fn add_more(&mut self, f: Face, data: &'static [u8]) { self.more[f as usize] = More::Packed(data); }
+
+    /// The font of face `f` that has `ch`, and its glyph there.
+    fn find(&mut self, f: Face, ch: char) -> Option<(&Font, u16)> {
+        let g = self.faces[f as usize].lookup_glyph_index(ch);
+        if g != 0 { return Some((&self.faces[f as usize], g)); }
+        let more = &mut self.more[f as usize];
+        if !wide(ch) { return None; }
+        if let More::Packed(data) = *more { *more = Font::from_bytes(data, FontSettings::default()).map_or(More::No, More::Font); }
+        let More::Font(font) = more else { return None };
+        match font.lookup_glyph_index(ch) { 0 => None, g => Some((font, g)) }
     }
 
     pub fn fallback_count(&self) -> usize { self.fallbacks.len() }
@@ -110,10 +134,15 @@ impl Fonts {
     fn ensure_char(&mut self, f: Face, ch: char, size: f32) -> (u8, u32, u32) {
         let mut key = (f as u8, ch as u32, (size * 10.0) as u32);
         if self.cache.contains_key(&key) { return key; }
-        let face = &self.faces[f as usize];
-        let glyph = face.lookup_glyph_index(ch);
-        if glyph == 0 { key.1 = MISSING; }
-        self.cache.entry(key).or_insert_with(|| face.rasterize_indexed(glyph, size));
+        let drawn = match self.find(f, ch) {
+            Some((font, glyph)) => font.rasterize_indexed(glyph, size),
+            None => {
+                key.1 = MISSING;
+                if self.cache.contains_key(&key) { return key; }
+                self.faces[f as usize].rasterize_indexed(0, size)
+            }
+        };
+        self.cache.insert(key, drawn);
         key
     }
 
@@ -125,14 +154,14 @@ impl Fonts {
     }
 
     /// The fast path applies: no right-to-left text and every glyph in face `f`.
-    fn simple(&self, f: Face, s: &str) -> bool {
-        s.chars().all(|ch| ch.is_ascii() || (!complex(ch) && self.faces[f as usize].lookup_glyph_index(ch) != 0))
+    fn simple(&mut self, f: Face, s: &str) -> bool {
+        s.chars().all(|ch| ch.is_ascii() || (!complex(ch) && self.find(f, ch).is_some()))
             || self.fallbacks.is_empty() && !s.chars().any(complex)
     }
 
     /// Which font draws `ch`: None for face `f`, Some(i) for fallback `i`.
-    fn font_for(&self, f: Face, ch: char) -> Option<usize> {
-        let primary = self.faces[f as usize].lookup_glyph_index(ch) != 0;
+    fn font_for(&mut self, f: Face, ch: char) -> Option<usize> {
+        let primary = self.find(f, ch).is_some();
         if primary && !complex(ch) { return None; }
         // Spaces, digits and punctuation in a right-to-left run stay with the face (no fallback has them).
         self.fallbacks.iter().position(|b| b.font.lookup_glyph_index(ch) != 0)
@@ -328,11 +357,56 @@ mod tests {
     static M: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular-sub.ttf");
     static AR: &[u8] = include_bytes!("../../assets/fonts/NotoSansArabic-sub.ttf");
     static HE: &[u8] = include_bytes!("../../assets/fonts/NotoSansHebrew-sub.ttf");
+    static RM: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular-more.ttf");
+    static SM: &[u8] = include_bytes!("../../assets/fonts/Inter-SemiBold-more.ttf");
+    static MM: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular-more.ttf");
 
     fn fonts() -> Fonts {
         let mut f = Fonts::new(R, S, M);
         assert!(f.add_fallback(AR) && f.add_fallback(HE));
+        for (face, d) in [(Face::Regular, RM), (Face::Semibold, SM), (Face::Mono, MM)] { f.add_more(face, d); }
         f
+    }
+
+    /// The text has a drawing for each of its characters, that is, no box among them and no gap.
+    fn all_drawn(f: &mut Fonts, face: Face, s: &str) -> bool {
+        let (g, _) = f.layout(face, 14.0, s, 0.0);
+        let shown = s.chars().filter(|c| !c.is_whitespace() && !hidden(*c)).count();
+        !g.iter().any(|p| p.key.1 == MISSING) && (s.chars().any(complex) || g.iter().filter(|p| !f.cache[&p.key].1.is_empty()).count() == shown)
+    }
+
+    #[test] fn every_word_of_the_desktop_can_be_drawn() {
+        // With the main fonts and the two for Arabic and Hebrew alone: none of it may need the second fonts.
+        let mut f = Fonts::new(R, S, M);
+        assert!(f.add_fallback(AR) && f.add_fallback(HE));
+        for l in crate::intl::LOCALES.iter() {
+            let w = crate::intl::stopped::words(l);
+            let own = [l.name, l.decimal, l.group, l.am, l.pm, w.title, w.again, w.stays, w.notice, w.notice_text];
+            for s in crate::intl::catalog::all(l).iter().copied().chain(crate::intl::menus::all(l)).chain(own).chain(l.months).chain(l.weekdays) {
+                for face in [Face::Regular, Face::Semibold] { assert!(all_drawn(&mut f, face, s), "{}: {s}", l.tag); }
+            }
+        }
+        for face in [Face::Regular, Face::Semibold, Face::Mono] { assert!(all_drawn(&mut f, face, "“It’s” ‘5 €’ – 3 — ‚…„ Œuvre Š™ 2 − 1 ≠ 0")); }
+        assert!(f.more.iter().all(|m| matches!(m, More::No)));
+    }
+
+    #[test] fn other_alphabets_come_from_the_second_fonts() {
+        let mut f = fonts();
+        assert!(all_drawn(&mut f, Face::Regular, "Größe, œuvre") && all_drawn(&mut f, Face::Regular, "שלום"));
+        assert!(matches!(f.more[0], More::Packed(_)), "unpacked before it was needed");
+        for s in ["Zażółć gęślą jaźń", "Příliš žluťoučký kůň", "Árvíztűrő tükörfúrógép", "İstanbul ığüş", "Tiếng Việt", "Ελληνικά", "Привет, мир", "Țară și Ștefan"] {
+            for face in [Face::Regular, Face::Semibold, Face::Mono] { assert!(all_drawn(&mut f, face, s), "{s}"); }
+        }
+        assert!(all_drawn(&mut f, Face::Mono, "┌─┬┐│█▓░╚╝"));
+        // Every character of the Terminal's font is as wide as the others.
+        let w = f.measure(Face::Mono, 14.0, "x", 0.0);
+        for c in ["ż", "€", "’", "Я", "Ω", "─", "█"] { assert_eq!(f.measure(Face::Mono, 14.0, c, 0.0), w, "{c}"); }
+        // What no font has is still one box each.
+        let (g, _) = f.layout(Face::Regular, 13.0, "中文", 0.0);
+        assert!(g.len() == 2 && g.iter().all(|p| p.key.1 == MISSING));
+        // Text in both directions, with letters of the second font in it.
+        let (g, _) = f.layout(Face::Regular, 13.0, "שלום Łódź", 0.0);
+        assert!(!g.iter().any(|p| p.key.1 == MISSING));
     }
     fn gid(data: &[u8], ch: char) -> u32 { Font::from_bytes(data, FontSettings::default()).unwrap().lookup_glyph_index(ch) as u32 }
 

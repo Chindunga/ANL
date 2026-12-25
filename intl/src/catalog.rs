@@ -77,6 +77,9 @@ const HE: [&str; MSGS] = [
     "אזור", "אזור זמן", "שם המחשב", "הצגה ברשת",
 ];
 
+/// Every message in the locale's language (for a test that the fonts can draw them).
+pub fn all(l: &Locale) -> &'static [&'static str] { table(l) }
+
 fn table(l: &Locale) -> &'static [&'static str; MSGS] {
     match l.tag.split('-').next().unwrap_or("en") { "de" => &DE, "fr" => &FR, "ar" => &AR, "he" => &HE, _ => &EN }
 }

@@ -19,6 +19,7 @@ use core::ptr::{addr_of, addr_of_mut, read_volatile as rv, write_volatile as wv}
 use core::sync::atomic::{fence, Ordering};
 use gfx::remote::{self, Cmd};
 use gfx::wire::{Link, Proxy, Wire, R, W};
+use gfx::text::Face;
 use gfx::{Desktop, Fonts};
 entry!(main);
 
@@ -31,6 +32,9 @@ static FONT_HEBREW: &[u8] = include_bytes!("../../../assets/fonts/NotoSansHebrew
 
 fn fonts() -> Fonts {
     let mut f = Fonts::new(FONT_REGULAR, FONT_SEMIBOLD, FONT_MONO);
+    f.add_more(Face::Regular, include_bytes!("../../../assets/fonts/Inter-Regular-more.ttf"));
+    f.add_more(Face::Semibold, include_bytes!("../../../assets/fonts/Inter-SemiBold-more.ttf"));
+    f.add_more(Face::Mono, include_bytes!("../../../assets/fonts/JetBrainsMono-Regular-more.ttf"));
     f.add_fallback(FONT_ARABIC);
     f.add_fallback(FONT_HEBREW);
     f
@@ -40,7 +44,7 @@ fn fonts() -> Fonts {
 static ALLOC: UserHeap = UserHeap::empty();
 /// Heap and stack: mapped up front, filled in as they are touched. The desktop's pictures (screen, the layer
 /// under the pointer, each window's body and shadow) are the bulk of it.
-const HEAP_BYTES: usize = 96 << 20;
+const HEAP_BYTES: usize = 104 << 20;
 const STACK_BYTES: usize = 1 << 20;
 /// How long a session call may wait for the kernel before the desktop gives up on it.
 const CALL_WAIT_MS: u64 = 120_000;

@@ -66,6 +66,12 @@ pub fn menu(l: &crate::Locale, english: &str) -> Option<&'static str> {
     Some(if row[i].is_empty() { row[0] } else { row[i] })
 }
 
+/// Every word in the locale's language (for a test that the fonts can draw them).
+pub fn all(l: &crate::Locale) -> impl Iterator<Item = &'static str> + use<> {
+    let l = *l;
+    WORDS.iter().filter_map(move |r| menu(&l, r[0]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
