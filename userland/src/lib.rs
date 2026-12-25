@@ -236,6 +236,8 @@ pub fn notify_exits() -> Result<(), Errno> { checked(syscall4(sysabi::SYS_WAIT, 
 /// Service manager only: publish the unit table that `services` shows (ABI 1.5).
 pub fn svc_report(table: &[u8]) -> Result<(), Errno> { checked(syscall4(sysabi::SYS_SVC_REPORT, table.as_ptr() as u64, table.len() as u64, sysabi::SVC_TABLE, 0)).map(|_| ()) }
 /// Publishes the per-unit details `services status <unit>` shows (ABI 1.19; initd only).
+pub fn svc_keep(state: &[u8]) -> Result<(), Errno> { checked(syscall4(sysabi::SYS_SVC_REPORT, state.as_ptr() as u64, state.len() as u64, sysabi::SVC_KEEP, 0)).map(|_| ()) }
+pub fn svc_kept(buf: &mut [u8]) -> Result<usize, Errno> { checked(syscall4(sysabi::SYS_SVC_REPORT, buf.as_mut_ptr() as u64, buf.len() as u64, sysabi::SVC_KEPT, 0)).map(|n| n as usize) }
 pub fn svc_detail(text: &[u8]) -> Result<(), Errno> { checked(syscall4(sysabi::SYS_SVC_REPORT, text.as_ptr() as u64, text.len() as u64, sysabi::SVC_DETAIL, 0)).map(|_| ()) }
 fn wait_flags(pid: u32, flags: u64) -> Result<(u32, i64), Errno> {
     let mut code = 0i64;

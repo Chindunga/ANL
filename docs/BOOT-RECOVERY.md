@@ -47,7 +47,7 @@ digest. The tool does not install an update or change firmware state.
 
 Since 2026-12-23 `sign` writes a version-2 manifest, which also signs a
 compatibility record taken from the tree the tool was built from: the
-console ABI the image serves (1.26 today) and the AuraFS on-disk format
+console ABI the image serves (1.27 today) and the AuraFS on-disk format
 versions its kernel mounts (1 to 4). `verify` prints it. The selector reads
 version-1 manifests as before, without the check below.
 

@@ -146,6 +146,7 @@ impl Sys for Aurora {
     fn log(&mut self, line: &str) { say_all(line.as_bytes()); say("\n"); }
     fn report(&mut self, table: &str) { let _ = svc_report(table.as_bytes()); }
     fn detail(&mut self, text: &str) { let _ = svc_detail(text.as_bytes()); }
+    fn keep(&mut self, state: &[u8]) { let _ = svc_keep(state); }
     fn spawn_full(&mut self, program: &str, args: &[String], stopped: bool) -> Result<Pid, &'static str> {
         // The argument block: each argument and a NUL, then an empty entry (no environment).
         let mut block: Vec<u8> = Vec::new();
@@ -188,6 +189,11 @@ fn main() -> i32 {
     // Exits arrive as messages, so init sleeps in msg_recv instead of polling.
     if notify_exits().is_err() { say("initd: no exit notices from this kernel; polling\n"); }
     Line::new().s("initd[").u(pid()).s("]: supervising as uid ").u(uid()).say();
+    // What the services saved with the initd before this one, if it ended or was reloaded.
+    let mut kept = alloc::vec![0u8; sysabi::SVC_KEEP_MAX];
+    let n = svc_kept(&mut kept).unwrap_or(0).min(kept.len());
+    init.restore_saved(&kept[..n]);
+    drop(kept);
     init.boot();
     while !init.finished() { init.step(); }
     say("initd: every unit stopped; exiting\n");

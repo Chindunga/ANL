@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 26;
+pub const ABI_MINOR: u32 = 27;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +94,12 @@ pub const SVC_REPORT_MAX: usize = 2048;
 pub const SVC_TABLE: u64 = 0;
 pub const SVC_DETAIL: u64 = 1;
 pub const SVC_DETAIL_MAX: usize = 16384;
+/// Since ABI 1.27: `SVC_KEEP` hands the kernel up to `SVC_KEEP_MAX` bytes to keep in memory (the services' saved
+/// state), `SVC_KEPT` reads back up to `len` of those kept last into `ptr` and returns how many there are. They
+/// outlive the service manager, not the boot; the kernel does not look inside.
+pub const SVC_KEEP: u64 = 2;
+pub const SVC_KEPT: u64 = 3;
+pub const SVC_KEEP_MAX: usize = 32768;
 /// Signals (ABI 1.5): `sigaction(sig, handler, trampoline)` returns the previous handler.
 pub const SYS_SIGACTION: u64 = 0x99;
 /// Ends a signal handler: restores the frame the kernel saved on the user stack.
@@ -1243,7 +1249,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
     Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages, 8 caller pages in swap, 9 swap bytes, 10 swap-ins, 11 caller huge pages, 12 pages reclaimed under pressure, 13 pages on disk, 14 disk reads, 15 disk writes, 16 TLB shootdowns, 23-28 block cache hits, misses, blocks read ahead, read-ahead used, blocks held, device read requests, 29-31 service requests served, deferred to the next pass, asynchronous answers delivered, 32-34 server wake-ups measured, average and worst wake-to-run latency in microseconds, 35 busy CPUs preempted for a woken server, 36 kernel doorbell rings" },
     Sys { nr: SYS_PAGEOUT, name: "pageout", args: "addr, len, flags", class: Class::Memory, who: Who::Any, about: "compress idle anonymous pages of the caller into the in-memory swap, returns pages moved" },
-    Sys { nr: SYS_SVC_REPORT, name: "svc_report", args: "ptr, len, kind", class: Class::Service, who: Who::Any, about: "service manager only: publish the unit table that `services` shows (kind 0, at most 2048 bytes, ABI 1.5) or the per-unit details of `services status` (kind 1, at most 16384 bytes, ABI 1.19)" },
+    Sys { nr: SYS_SVC_REPORT, name: "svc_report", args: "ptr, len, kind", class: Class::Service, who: Who::Any, about: "service manager only: publish the unit table that `services` shows (kind 0, at most 2048 bytes, ABI 1.5) or the per-unit details of `services status` (kind 1, at most 16384 bytes, ABI 1.19), or keep bytes for the service manager that comes after it (kind 2, at most 32768 bytes) and read them back (kind 3; both ABI 1.27)" },
     Sys { nr: SYS_DEV, name: "dev", args: "buf, cap", class: Class::Driver, who: Who::Driver, about: "granted device ids, BARs and how its interrupt is wired" },
     Sys { nr: SYS_CFG, name: "cfg", args: "offset, value", class: Class::Driver, who: Who::Driver, about: "PCI config register" },
     Sys { nr: SYS_MAP, name: "map", args: "bar", class: Class::Driver, who: Who::Driver, about: "map a memory BAR" },

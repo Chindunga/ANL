@@ -452,6 +452,8 @@ pub fn clear_service_report() { without_interrupts(|| { SVC_REPORT.lock().1 = 0;
 
 /// Per-unit details the service manager last published (`svc_report` kind `SVC_DETAIL`).
 static SVC_DETAIL: crate::klock::Mutex<([u8; sysabi::SVC_DETAIL_MAX], usize)> = crate::klock::Mutex::new(([0; sysabi::SVC_DETAIL_MAX], 0));
+/// What the service manager keeps here for the one that comes after it (`svc_report` kind `SVC_KEEP`).
+static SVC_KEEP: crate::klock::Mutex<([u8; sysabi::SVC_KEEP_MAX], usize)> = crate::klock::Mutex::new(([0; sysabi::SVC_KEEP_MAX], 0));
 /// The block of `services status <unit>`: the lines of that unit's details, or None if initd did not publish it.
 pub fn service_detail(unit: &str) -> Option<Vec<String>> {
     let text = without_interrupts(|| { let r = SVC_DETAIL.lock(); String::from_utf8_lossy(&r.0[..r.1]).into_owned() });

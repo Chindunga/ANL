@@ -11,6 +11,7 @@
 - Laptops: batteries and lids behind the embedded controller are read, and closing the lid or unplugging is noticed at
   once. Power and sleep buttons the firmware reports work, and the sleep button now sleeps. The kernel lets acpid only read that controller. Two changes close together no longer cost the second one
   (powerd refused it as too soon), and with two lids each counts.
+- Services: what a service saves with initd, for example changed settings, also survives a restart of initd (`services reload`; ABI 1.27).
 - Fuzzing: a target for that bytecode, and a weekly run of every target.
 - AuraFS: the journal has a second checksum. The first did not notice changed inodes, so a drive that ignores a flush could have replayed a mixed journal.
 - AuraFS: a save needs four disk flushes instead of five.

@@ -862,7 +862,8 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
 - **Logs and crash history.** Each unit keeps its last 8 exits with reasons, plus start and restart counts.
   State changes still go to `/var/log/services.log`.
 - **Restart-safe state.** `stash` and `restore` keep up to 16 entries per unit in init, outside the service.
-  configd uses them, so a restarted configd keeps its changes.
+  configd uses them, so a restarted configd keeps its changes. The kernel keeps a copy that only init can store
+  and read, so the entries also outlive init (`services reload`, or init ending). They do not outlive a reboot.
 - **Status and diagnostics.** `services status <unit>` is open to anyone. It reads a 16 KiB detail report that
   initd publishes (`svc_report` kind 1) and shows state, counts, policy, dependencies, health, limits,
   endpoints, saved state and the last exits. `agents status <unit>` shows the same for a person's own units.
@@ -877,7 +878,6 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
 
 Not yet:
 - no desktop panel for services (the terminal and the Task Manager's process list only);
-- saved state is lost when initd itself restarts;
 - agentd starts with the shell rather than with the session;
 - health checks prove the message loop runs, not that the work is correct.
 

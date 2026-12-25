@@ -2370,6 +2370,9 @@ def services_smoke():
             raise RuntimeError("initd read a file that is not a unit")
         require(r"initd \(pid 1\) stopped for reload", n)
         new = require(r"initd: service manager started as pid (\d+)", n).group(1)
+        # What services saved with the old initd is there for them with the new one (the kernel kept it).
+        require(r"initd: took over [1-9]\d* saved state entries from the initd before", n, 30)
+        require(r"configd: restored \d+ changed key\(s\) saved before a restart", n, 30)
         # The new initd supervises powerd again: it takes over the running one, or starts a new one.
         require(r"power: (initd took over the running powerd \(pid \d+\)|powerd \(pid \d+, uid 905, console/memory/messages only\) started by initd)", n, 30)
         require(r"net: (initd took over the running netd \(pid \d+\)|netd \(pid \d+\) started by initd took over the adapter)", n, 30)

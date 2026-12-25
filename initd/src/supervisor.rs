@@ -284,6 +284,45 @@ impl Supervisor {
         }
         Ok(())
     }
+    /// Every unit's saved state as bytes, at most `max`: per unit with any, its name and its entries, each text after
+    /// its length in one byte, an empty key after the last. A unit that does not fit is left out.
+    pub fn saved(&self, max: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, st) in self.stash.iter().enumerate().filter(|(_, st)| !st.is_empty()) {
+            let mut unit = Vec::new();
+            let texts = core::iter::once(self.graph.name(i)).chain(st.iter().flat_map(|(k, v)| [k.as_str(), v.as_str()])).chain([""]);
+            for t in texts {
+                unit.push(t.len() as u8);
+                unit.extend_from_slice(t.as_bytes());
+            }
+            if self.graph.name(i).len() < 256 && out.len() + unit.len() <= max {
+                out.append(&mut unit);
+            }
+        }
+        out
+    }
+    /// Takes back what [`Supervisor::saved`] wrote, for the units that are still there. How many entries.
+    pub fn load_saved(&mut self, mut b: &[u8]) -> usize {
+        fn text<'a>(b: &mut &'a [u8]) -> Option<&'a str> {
+            let (&n, rest) = b.split_first()?;
+            let (t, rest) = rest.split_at_checked(n as usize)?;
+            *b = rest;
+            core::str::from_utf8(t).ok()
+        }
+        let mut count = 0;
+        while let Some(name) = text(&mut b) {
+            let unit = (0..self.len()).find(|&i| self.graph.name(i) == name);
+            while let Some(k) = text(&mut b).filter(|k| !k.is_empty()) {
+                let Some(v) = text(&mut b) else { return count };
+                let Some(st) = unit.map(|i| &mut self.stash[i]) else { continue };
+                if st.len() < STASH_MAX && k.len() <= STASH_KEY_MAX && !v.is_empty() && v.len() <= STASH_VALUE_MAX && !st.iter().any(|e| e.0 == k) {
+                    st.push((String::from(k), String::from(v)));
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
     /// Entry `n` of the saved state of `pid`'s unit (in the order they were first saved).
     pub fn restore(&self, pid: Pid, n: usize) -> Option<(&str, &str)> {
         let i = self.live_index(pid)?;
@@ -1206,6 +1245,31 @@ mod tests {
         assert_eq!(h.last().unwrap().reason(), "exited with code 11");
     }
 
+    #[test]
+    fn saved_state_moves_to_the_next_manager() {
+        let mut p = Mock::new();
+        let mut s = Supervisor::new(vec![unit("keeper", &[]), unit("gone", &[]), unit("empty", &[])]).unwrap();
+        s.boot(&mut p);
+        for (u, k, v) in [("keeper", "hostname", "aurora box"), ("keeper", "tz", "UTC+2"), ("gone", "a", "b")] {
+            assert!(s.stash(pid_of(&s, u), k, v).is_ok());
+        }
+        let bytes = s.saved(1000);
+        // The next one has other units, in another order.
+        let next = || Supervisor::new(vec![unit("new", &[]), unit("keeper", &[])]).unwrap();
+        let mut t = next();
+        assert_eq!(t.load_saved(&bytes), 2);
+        assert_eq!(t.stash[1], s.stash[0]);
+        assert!(t.stash[0].is_empty());
+        // Room for the first unit only, and bytes cut short or changed anywhere.
+        assert_eq!(next().load_saved(&s.saved(bytes.len() - 1)), 2);
+        assert!(s.saved(3).is_empty());
+        for n in 0..bytes.len() {
+            next().load_saved(&bytes[..n]);
+            let mut bad = bytes.clone();
+            bad[n] ^= 0xFF;
+            next().load_saved(&bad);
+        }
+    }
     #[test]
     fn stashed_state_outlives_a_restart() {
         let mut u = unit("cfg", &[]);

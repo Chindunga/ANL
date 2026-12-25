@@ -228,6 +228,8 @@ pub trait Sys {
     fn report(&mut self, _table: &str) {}
     /// Publish the per-unit details (at most [`DETAIL_MAX`] bytes) for `services status <unit>`.
     fn detail(&mut self, _text: &str) {}
+    /// Keep the services' saved state (at most [`KEEP_MAX`] bytes) for the manager that comes after this one.
+    fn keep(&mut self, _state: &[u8]) {}
     /// Start a `/bin` program with arguments and, if `stopped`, stopped, so its limits can be set before it runs.
     fn spawn_full(&mut self, program: &str, args: &[String], stopped: bool) -> Result<Pid, &'static str> {
         if args.is_empty() && !stopped { self.spawn(program) } else { Err("arguments and stopped starts are not supported") }
@@ -240,6 +242,8 @@ pub trait Sys {
 
 /// Largest detail text the kernel keeps (`sysabi::SVC_DETAIL_MAX`).
 pub const DETAIL_MAX: usize = 16384;
+/// Most saved state the kernel keeps (`sysabi::SVC_KEEP_MAX`).
+pub const KEEP_MAX: usize = 32768;
 
 /// The kernel's `limit` kinds and call groups (`sysabi::LIMIT_*`, `sysabi::ALLOW_*`), mirrored here because this
 /// crate does not depend on the ABI crate; the userland test checks they agree.
@@ -394,6 +398,14 @@ impl<S: Sys> Init<S> {
         Ok(Init { sup, plat: AuroraPlatform { sys }, seen, restarts: Vec::new(), stopping: false })
     }
 
+    /// The services' saved state from the manager before this one ([`Sys::keep`]). Call before [`Init::boot`].
+    pub fn restore_saved(&mut self, state: &[u8]) {
+        let n = self.sup.load_saved(state);
+        if n > 0 {
+            self.plat.sys.log(&format!("initd: took over {} saved state entr{} from the initd before", n, if n == 1 { "y" } else { "ies" }));
+        }
+    }
+
     /// Starts everything the dependencies allow.
     pub fn boot(&mut self) {
         let waves: Vec<String> = self
@@ -464,7 +476,11 @@ impl<S: Sys> Init<S> {
             Request::Pong => Event::Pong { pid: from },
             Request::Stash(k, v) => {
                 match self.sup.stash(from, k, v) {
-                    Ok(()) => self.publish(),
+                    Ok(()) => {
+                        self.publish();
+                        let saved = self.sup.saved(KEEP_MAX);
+                        self.plat.sys.keep(&saved);
+                    }
                     Err(e) => self.plat.say(from, &format!("stash-refused {} {}", k, e.replace(' ', "-"))),
                 }
                 return;

@@ -809,22 +809,24 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
         sysabi::SYS_SVC_REPORT => {
             let (pid, thread) = { let t = s.tasks[cur].as_ref().unwrap(); (t.pid, t.thread) };
             if !is_init(pid) || thread { f.rax = Errno::Perm.ret(); return rsp; }
-            let detail = match f.rdx { sysabi::SVC_TABLE => false, sysabi::SVC_DETAIL => true, _ => { f.rax = Errno::Inval.ret(); return rsp; } };
-            if f.rsi as usize > if detail { sysabi::SVC_DETAIL_MAX } else { sysabi::SVC_REPORT_MAX } { f.rax = Errno::TooBig.ret(); return rsp; }
+            let most = match f.rdx {
+                sysabi::SVC_TABLE => sysabi::SVC_REPORT_MAX,
+                sysabi::SVC_DETAIL => sysabi::SVC_DETAIL_MAX,
+                sysabi::SVC_KEEP | sysabi::SVC_KEPT => sysabi::SVC_KEEP_MAX,
+                _ => { f.rax = Errno::Inval.ret(); return rsp; }
+            };
+            if f.rsi as usize > most { f.rax = Errno::TooBig.ret(); return rsp; }
             let Some(sp) = s.tasks[cur].as_mut().unwrap().sp_mut(&mut s.spaces) else { f.rax = Errno::Fault.ret(); return rsp; };
-            if f.rsi != 0 && !sp.user_buffer(f.rdi, f.rsi, false) { f.rax = Errno::Fault.ret(); return rsp; }
+            if f.rsi != 0 && !sp.user_buffer(f.rdi, f.rsi, f.rdx == sysabi::SVC_KEPT) { f.rax = Errno::Fault.ret(); return rsp; }
             // The scheduler lock is held, so these spin locks are only ever taken in this order.
-            let copy = |dst: &mut [u8]| { sp.read(f.rdi, dst); };
-            if detail {
-                let mut r = SVC_DETAIL.lock();
-                copy(&mut r.0[..f.rsi as usize]);
-                r.1 = f.rsi as usize;
-            } else {
-                let mut r = SVC_REPORT.lock();
-                copy(&mut r.0[..f.rsi as usize]);
-                r.1 = f.rsi as usize;
-            }
+            let n = f.rsi as usize;
             f.rax = 0;
+            match f.rdx {
+                sysabi::SVC_TABLE => { let mut r = SVC_REPORT.lock(); sp.read(f.rdi, &mut r.0[..n]); r.1 = n; }
+                sysabi::SVC_DETAIL => { let mut r = SVC_DETAIL.lock(); sp.read(f.rdi, &mut r.0[..n]); r.1 = n; }
+                sysabi::SVC_KEEP => { let mut r = SVC_KEEP.lock(); sp.read(f.rdi, &mut r.0[..n]); r.1 = n; }
+                _ => { let r = SVC_KEEP.lock(); sp.write(f.rdi, &r.0[..n.min(r.1)]); f.rax = r.1 as u64; }
+            }
             rsp
         }
         sysabi::SYS_MEM_SHRINK => {

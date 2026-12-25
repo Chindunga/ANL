@@ -169,8 +169,10 @@ writes the log, syncs the disks, and then turns the machine off or restarts it.
   (up to 16 entries, keys up to 32 characters, values up to 72) and reads it back at start with `restore`
   (`svc::stash`, `svc::restore`). The entries live in init, outside the service, so a crash cannot corrupt
   them half-written. configd stashes every changed key and gets the changes back after a restart; clients
-  keep their introductions, since init owns the endpoints. The entries last as long as initd runs (a
-  `services reload` starts afresh).
+  keep their introductions, since init owns the endpoints. initd hands the kernel a copy of
+  all entries after each change (`svc_report` kind 2), and a new initd (after `services reload`, or when the old
+  one ended) reads it back, so the entries last until the next boot. Only initd can store or read that copy, and
+  entries of units that are gone are dropped. agentd's entries last as long as agentd runs.
 
 The rule for dependants: a crashed service's dependents keep running while it is in backoff (init owns the
 endpoints, so their requests wait); a service that has failed (budget spent, restart loop, or never ready)
@@ -273,7 +275,7 @@ clients). Users still cannot message the system account, so these serve services
   when initd starts (`services reload` picks up changes); initd reads them
   with a blocking call, so its own start waits for the kernel's call service.
 - The daemon tree is small: configd keeps its store in memory (changes survive a
-  restart of configd, stashed with initd, but not a reboot), logd keeps 128 lines
+  restart of configd or initd, stashed with initd, but not a reboot), logd keeps 128 lines
   of its clients in memory (the services log is its only file), and users'
   programs cannot reach any of them (no per-endpoint rule letting another account in).
 - Timers count from initd's start (uptime), not wall-clock times or calendar
