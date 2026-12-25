@@ -3922,6 +3922,9 @@ def ipv6_smoke():
         require(r"ipv6: address 2001:db8:1:0:[0-9a-f:]+/64 from the router's prefix", 0, 240)
         temp = require(r"ipv6: connections from here use the temporary address (2001:db8:1:[0-9a-f:]+)", 0, 30).group(1)
         require(r"ipv6: DNS servers from the router: 2001:db8:1::53", 0, 30)
+        # The first one it made was another machine's: it asked, and took another.
+        require(r"ipv6: another machine has the address " + re.escape(link.taken or "none") + "; it is not used here", 0, 10)
+        if temp == link.taken or temp not in link.asked or len(link.asked) != 3: failures.append(f"ipv6: uses {temp}, asked about {link.asked}, taken {link.taken}")
         if "ff:fe" in temp: failures.append(f"ipv6: the temporary address {temp} shows the adapter's MAC")
         require(r"dhcp: lease 10\.0\.2\.15", 0, 120)
         require(r"frame: [^\n]*locked=true", 0, 240)

@@ -4010,6 +4010,9 @@ def ipv6_smoke():
         require(r"ipv6: address 2001:db8:1:0:[0-9a-f:]+/64 from the router's prefix", 0, 240)
         temp = require(r"ipv6: connections from here use the temporary address (2001:db8:1:[0-9a-f:]+)", 0, 30).group(1)
         require(r"ipv6: DNS servers from the router: 2001:db8:1::53", 0, 30)
+        # The first one it made was another machine's: it asked, and took another.
+        require(r"ipv6: another machine has the address " + re.escape(link.taken or "none") + "; it is not used here", 0, 10)
+        if temp == link.taken or temp not in link.asked or len(link.asked) != 3: failures.append(f"ipv6: uses {temp}, asked about {link.asked}, taken {link.taken}")
         if "ff:fe" in temp: failures.append(f"ipv6: the temporary address {temp} shows the adapter's MAC")
         require(r"dhcp: lease 10\.0\.2\.15", 0, 120)
         require(r"frame: [^\n]*locked=true", 0, 240)
@@ -5088,6 +5091,9 @@ def wifi_smoke():
         require(r"dhcp: lease 10\.42\.0\.23/24 from 10\.42\.0\.1, router 10\.42\.0\.1", n, 30)
         if not ap_said(r"dhcp: ack of 10\.42\.0\.23 to [0-9a-f:]{17} \(broadcast, group key\)"): failures.append("wifi: the access point gave no lease")
         q.run("net ping 10.42.0.1", r"out:   reply from 10\.42\.0\.1: seq 3", 15)
+        # IPv6 over the radio: the question for routers goes to this network, not out of the wired port.
+        if not ap_said(r"ipv6: router solicitation answered"): failures.append("wifi: the access point saw no router solicitation")
+        require(r"ipv6: address 2001:db8:42:0:[0-9a-f:]+/64 from the router's prefix", n, 30)
         if not ap_said(r"icmp: echo request from 10\.42\.0\.23 answered"): failures.append("wifi: the access point saw no ping")
         q.run("net udp 10.42.0.1 7 over-the-air", r"out:   reply 12 bytes in \d+ ms[^\n]*: over-the-air", 15)
         # The firewall still judges what comes over the radio (netd hands it back decrypted).

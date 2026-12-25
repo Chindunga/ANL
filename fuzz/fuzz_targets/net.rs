@@ -16,6 +16,7 @@ fuzz_target!(|data: &[u8]| {
         // The same frame both ways round must be judged by the same parse.
         let _ = filter::classify(f);
         let _ = if n & 0x8000 != 0 { fw.release(f, now) } else { fw.admit(f, now) };
+        let _ = ndp::claimed(f, [2, 0, 0, 0, 0, 1]);
         if let Some(a) = ndp::parse_advert(f) { let _ = a.slaac([2, 0, 0, 0, 0, 1]); }
         now += (n >> 11 & 0xF) as u64 * 1000;
         b = &b[end..];

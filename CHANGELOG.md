@@ -12,7 +12,7 @@
   once. Power and sleep buttons the firmware reports work, and the sleep button now sleeps. The kernel lets acpid only read that controller. Two changes close together no longer cost the second one
   (powerd refused it as too soon), and with two lids each counts.
 - Services: what a service saves with initd, for example changed settings, also survives a restart of initd (`services reload`; ABI 1.27).
-- IPv6: DNS servers that routers advertise are used, connections come from a temporary address that changes daily instead of one that shows the adapter's MAC, and firewall rules take IPv6 networks.
+- IPv6: DNS servers that routers advertise are used, connections come from a temporary address that changes daily instead of one that shows the adapter's MAC, firewall rules take IPv6 networks, an address another machine has is not used, and Wi-Fi networks have IPv6 (the question for routers went out of the wired port).
 - Fuzzing: a target for that bytecode, and a weekly run of every target.
 - AuraFS: the journal has a second checksum. The first did not notice changed inodes, so a drive that ignores a flush could have replayed a mixed journal.
 - AuraFS: a save needs four disk flushes instead of five.

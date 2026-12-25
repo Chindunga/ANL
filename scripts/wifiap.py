@@ -414,6 +414,7 @@ class Ap:
             reply = p[:6] + b"\x00\x02" + self.cur.bssid + NET + p[8:14] + p[14:18]
             self.to_sta(sta, self.cur.bssid, 0x0806, reply)
             say(f"arp: told {mac(sta)} that 10.42.0.1 is here")
+        elif et == 0x86DD and len(p) >= 48 and p[6] == 58 and p[40] == 133: self.advertise()
         elif et == 0x0800 and len(p) >= 20:
             ihl, proto, src, dst = (p[0] & 15) * 4, p[9], p[12:16], p[16:20]
             t = p[ihl:]
@@ -435,6 +436,17 @@ class Ap:
                 r = r[:2] + struct.pack("!H", csum(r)) + r[4:]
                 self.to_sta(sta, self.cur.bssid, 0x0800, ipv4(NET, src, 1, r))
                 say(f"icmp: echo request from {'.'.join(map(str, src))} answered")
+
+    def advertise(self):
+        """An IPv6 router advertisement (prefix 2001:db8:42::/64) to everyone, under the group key."""
+        src, dst = b"\xfe\x80" + bytes(13) + b"\x42", b"\xff\x02" + bytes(13) + b"\x01"
+        b = struct.pack(">BBHBBHII", 134, 0, 0, 64, 0, 1800, 0, 0) + struct.pack(">BBBBIII", 3, 4, 64, 0xC0, 3600, 1800, 0) + bytes.fromhex("20010db80042") + bytes(10)
+        data = src + dst + struct.pack(">II", len(b), 58) + b
+        s = sum(struct.unpack(f">{len(data) // 2}H", data))
+        while s >> 16: s = (s & 0xFFFF) + (s >> 16)
+        b = b[:2] + struct.pack(">H", ~s & 0xFFFF) + b[4:]
+        self.to_sta(bytes.fromhex("333300000001"), self.cur.bssid, 0x86DD, struct.pack(">IHBB", 6 << 28, len(b), 58, 255) + src + dst + b)
+        say("ipv6: router solicitation answered (group key)")
 
     def dhcp(self, d):
         if len(d) < 240 or d[236:240] != b"\x63\x82\x53\x63": return

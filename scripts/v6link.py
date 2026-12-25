@@ -1,7 +1,7 @@
 """An IPv6 router and DNS server on QEMU's link, for the `ipv6` suite: raw frames over a dgram netdev.
 
 It answers router solicitations with an advertisement (prefix 2001:db8:1::/64, a DNS server in it), neighbour
-solicitations for its addresses, pings, and DNS questions on ports 53 and 5300. `queries` and `pings` hold where they
+solicitations for its addresses, pings, the first question about a temporary address ("taken"), and DNS questions on ports 53 and 5300. `queries` and `pings` hold where they
 came from."""
 import ipaddress, socket, struct, threading
 
@@ -26,6 +26,8 @@ class Link:
         self.s.bind(("127.0.0.1", here)); self.s.settimeout(0.5)
         self.there = ("127.0.0.1", there)
         self.dns_life, self.queries, self.pings, self.stop = 600, [], [], False
+        # Addresses the machine asked about before using them; the first that is not made from its MAC is "taken".
+        self.asked, self.taken = [], None
         self.t = threading.Thread(target=self.loop, daemon=True); self.t.start()
 
     def close(self):
@@ -52,6 +54,12 @@ class Link:
             mac, ip = f[6:12], f[14:]
             proto, src, dst, b = ip[6], ip[8:24], ip[24:40], ip[40:40 + struct.unpack(">H", ip[4:6])[0]]
             if proto == 58 and b[0] == 133: self.advertise()
+            elif proto == 58 and b[0] == 135 and src == bytes(16):
+                if b[8] == 0xFE: continue  # the firmware, before the system
+                self.asked.append(str(ipaddress.IPv6Address(b[8:24])))
+                if self.taken is None and b[19:21] != b"\xff\xfe":
+                    self.taken = self.asked[-1]
+                    self.send(bytes.fromhex("333300000001"), b[8:24], ipaddress.IPv6Address("ff02::1").packed, 58, struct.pack(">BBHI", 136, 0, 0, 0x20000000) + b[8:24], 2)
             elif proto == 58 and b[0] == 135 and b[8:24] in (LINK, DNS):
                 self.send(mac, b[8:24], src, 58, struct.pack(">BBHI", 136, 0, 0, 0xE0000000) + b[8:24] + b"\x02\x01" + MAC, 2)
             elif proto == 58 and b[0] == 128 and dst in (LINK, DNS):

@@ -779,13 +779,16 @@ socket options (time-outs, keep-alive, no-delay) and no half-close.
 - **Firewall rules** take IPv6 networks (`deny in tcp from 2001:db8::/32`). `::/0` is all of IPv6, `0.0.0.0/0` all
   of IPv4.
 - Joining another Wi-Fi network drops the IPv6 addresses, router and DNS servers of the one before and asks the new
-  link's routers. They stayed until they expired before.
+  link's routers. They stayed until they expired before, and the question for routers went out of the wired port, so
+  there was no IPv6 over Wi-Fi.
+- **Duplicate addresses** (RFC 4862): each address of the router's prefix is used only after no other machine on the
+  link answered for a second that it has it. A taken temporary address is replaced (three tries). A claim on an
+  address already in use changes nothing. The link-local address is not checked.
 - Tested in the `ipv6` suite against a router the test plays itself (`scripts/v6link.py`), which checks where the
-  questions and pings came from.
+  questions and pings came from and claims the first temporary address.
 
 Not yet for IPv6:
 - DHCPv6;
-- a check that no other machine has the same address (duplicate address detection);
 - prefixes from more than one router at a time.
 
 ### TLS for programs

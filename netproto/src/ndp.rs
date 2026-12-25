@@ -58,6 +58,78 @@ pub fn router_solicitation(mac: [u8; 6], ll: &[u8; 16]) -> Vec<u8> {
     f
 }
 
+/// A whole Ethernet frame asking whether another machine on the link has `addr` (RFC 4862 5.4.2).
+pub fn probe(mac: [u8; 6], addr: &[u8; 16]) -> Vec<u8> {
+    let mut msg = alloc::vec![135u8, 0, 0, 0, 0, 0, 0, 0];
+    msg.extend_from_slice(addr);
+    let mut group = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, 0, 0, 0];
+    group[13..].copy_from_slice(&addr[13..]);
+    let c = csum(&[0; 16], &group, 58, &msg);
+    msg[2..4].copy_from_slice(&c.to_be_bytes());
+    let mut f = alloc::vec![0x33, 0x33, 0xff, addr[13], addr[14], addr[15]];
+    f.extend_from_slice(&mac);
+    f.extend_from_slice(&[0x86, 0xdd, 0x60, 0, 0, 0, 0, 24, 58, 255]);
+    f.extend_from_slice(&[0; 16]);
+    f.extend_from_slice(&group);
+    f.extend(msg);
+    f
+}
+
+/// The address another machine says it has (a neighbour advertisement) or is about to take (a [`probe`] of its own).
+/// Frames from `mac`, ours, come back from some access points and say nothing.
+pub fn claimed(f: &[u8], mac: [u8; 6]) -> Option<[u8; 16]> {
+    if f.len() < 14 + 40 + 24 || f[12..14] != [0x86, 0xdd] || f[6..12] == mac { return None; }
+    let ip = &f[14..];
+    if ip[0] >> 4 != 6 || ip[6] != 58 || ip[7] != 255 { return None; }
+    let msg = ip.get(40..40 + be16(ip, 4)? as usize).filter(|m| m.len() >= 24)?;
+    let mut src = [0u8; 16]; src.copy_from_slice(&ip[8..24]);
+    let mut dst = [0u8; 16]; dst.copy_from_slice(&ip[24..40]);
+    let kind = msg[0] == 136 || (msg[0] == 135 && src == [0; 16]);
+    if !kind || msg[1] != 0 || csum(&src, &dst, 58, msg) != 0 { return None; }
+    let mut t = [0u8; 16]; t.copy_from_slice(&msg[8..24]);
+    Some(t)
+}
+
+/// Addresses are used only after [`probe`] went unanswered for a second.
+pub const PROBE_MS: u64 = 1000;
+
+/// The addresses being asked about, and those another machine turned out to have.
+#[derive(Default)]
+pub struct Checks { asking: Vec<([u8; 16], u64)>, passed: Vec<[u8; 16]>, taken: Vec<[u8; 16]> }
+
+/// What became of an address.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Checked { Free([u8; 16]), Taken([u8; 16]) }
+
+impl Checks {
+    pub fn usable(&self, a: &[u8; 16]) -> bool { self.passed.contains(a) }
+    /// How many addresses others had.
+    pub fn taken(&self) -> usize { self.taken.len() }
+    /// The addresses this machine wants to have now. Answers those to send a [`probe`] for.
+    pub fn want(&mut self, all: &[[u8; 16]], now: u64) -> Vec<[u8; 16]> {
+        self.asking.retain(|a| all.contains(&a.0));
+        self.passed.retain(|a| all.contains(a));
+        let new: Vec<_> = all.iter().filter(|a| !self.usable(a) && !self.taken.contains(a) && !self.asking.iter().any(|x| x.0 == **a)).copied().collect();
+        self.asking.extend(new.iter().map(|a| (*a, now + PROBE_MS)));
+        new
+    }
+    /// Another machine has `a`. An address already in use stays: anyone could say so to cut us off.
+    pub fn claim(&mut self, a: &[u8; 16]) -> Option<Checked> {
+        let i = self.asking.iter().position(|x| x.0 == *a)?;
+        self.asking.remove(i);
+        if self.taken.len() >= 16 { self.taken.remove(0); }
+        self.taken.push(*a);
+        Some(Checked::Taken(*a))
+    }
+    /// The next address whose second is over without an answer.
+    pub fn free(&mut self, now: u64) -> Option<Checked> {
+        let i = self.asking.iter().position(|x| x.1 <= now)?;
+        let a = self.asking.remove(i).0;
+        self.passed.push(a);
+        Some(Checked::Free(a))
+    }
+}
+
 /// A prefix from a router advertisement.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Prefix { pub prefix: [u8; 16], pub len: u8, pub on_link: bool, pub autonomous: bool, pub valid_s: u32, pub preferred_s: u32 }
@@ -120,6 +192,9 @@ const TEMP_SPREAD_MS: u64 = 600_000;
 impl Temporary {
     /// The addresses, newest (the one to use) first.
     pub fn addrs(&self) -> impl Iterator<Item = [u8; 16]> + '_ { self.list.iter().map(|a| a.0) }
+
+    /// Another machine has `a`: the next step makes another.
+    pub fn drop(&mut self, a: &[u8; 16]) { self.list.retain(|x| x.0 != *a); }
 
     /// Brings the list up to date for the prefix of `lasting`, the address made from the router's (None: there is
     /// none). True if it changed. `random` fills 16 bytes; if it cannot, no address is made.
@@ -286,6 +361,44 @@ mod tests {
             let a = parse_advert(&advert(&o, 255, router_ll())).unwrap();
             assert!(a.slaac(MAC).is_none(), "{} /{} {:x}", pfx, len, flags);
         }
+    }
+
+    #[test]
+    fn duplicate_addresses_are_noticed() {
+        let a = parse_ip6("2001:db8::1:2:3").unwrap();
+        let other = [2, 0, 0, 0, 0, 9];
+        let p = probe(other, &a);
+        assert_eq!(&p[..6], &[0x33, 0x33, 0xff, 2, 0, 3]);
+        assert_eq!(claimed(&p, MAC), Some(a), "another machine about to take it");
+        assert_eq!(claimed(&p, other), None, "our own frame come back");
+        // An ordinary question (it has a source) is not a claim, a neighbour advertisement is.
+        let with = |ty: u8, src: [u8; 16]| {
+            let mut f = p.clone();
+            f[54] = ty; f[22..38].copy_from_slice(&src);
+            f[56..58].copy_from_slice(&[0, 0]);
+            let mut dst = [0u8; 16]; dst.copy_from_slice(&f[38..54]);
+            let c = icmp6_checksum(&src, &dst, &f[54..]);
+            f[56..58].copy_from_slice(&c.to_be_bytes());
+            f
+        };
+        assert_eq!(claimed(&with(135, router_ll()), MAC), None);
+        let na = with(136, router_ll());
+        assert_eq!(claimed(&na, MAC), Some(a));
+        for k in 0..na.len() { assert_eq!(claimed(&na[..k], MAC), None); }
+        for i in 14..na.len() { let mut g = na.clone(); g[i] ^= 0x40; if g[14..18] == na[14..18] { assert_ne!(claimed(&g, MAC), Some(a), "byte {i}"); } }
+
+        let b = parse_ip6("2001:db8::9").unwrap();
+        let mut c = Checks::default();
+        assert_eq!(c.want(&[a, b], 0), [a, b]);
+        assert!(c.want(&[a, b], 10).is_empty(), "asked once");
+        assert!(!c.usable(&a) && c.free(PROBE_MS - 1).is_none());
+        assert_eq!(c.claim(&a), Some(Checked::Taken(a)));
+        assert_eq!((c.free(PROBE_MS), c.free(PROBE_MS)), (Some(Checked::Free(b)), None));
+        assert!(c.usable(&b) && !c.usable(&a) && c.taken() == 1);
+        assert_eq!(c.claim(&b), None, "in use already");
+        assert!(c.want(&[a, b], 20).is_empty(), "not asked again");
+        assert!(c.want(&[a], 20).is_empty() && !c.usable(&b));
+        assert_eq!(c.want(&[b], 20), [b], "asked again after a time away");
     }
 
     #[test]
