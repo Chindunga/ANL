@@ -96,12 +96,14 @@ extent block. The allocator does not reuse blocks referenced by the committed
 version until a later transaction. Mount validates that live extents are
 allocated, in range, and not shared between inodes.
 
-1. Replacement data blocks are written to free space and flushed.
+1. Replacement data blocks are written to free space.
 2. The new inode, bitmap, and superblock blocks are written to journal blocks
-   1..n, then flushed.
+   1..n, then everything so far is flushed. Nothing refers to the new data
+   before step 3, so the two need no order between them.
 3. The journal header (block 0 of the journal) is written and flushed:
    magic `AURAJNL1`, sequence (8 bytes at 8), block count n (at 16),
-   committed flag 1 (at 20), CRC-32 of the staged data (at 24), the n home
+   committed flag 1 (at 20), CRC-32 of the staged data (at 24), CRC-32C of the
+   same data (at 28; 0 in a header written before 2026-12-25), the n home
    block numbers (8 bytes each from 32), and a CRC-32 of the header (at 4092).
 4. The metadata blocks are written to their home locations and flushed.
 5. The header is rewritten with the committed flag 0 and flushed before
@@ -109,6 +111,9 @@ allocated, in range, and not shared between inodes.
 
 On mount, a valid committed journal can be replayed (steps 4 and 5). This
 preserves the old or new file under the tested whole-block and flush model.
+The second checksum is there because the first is blind to most metadata:
+inodes and the superblock end in their own CRC-32, which cancels their content
+out of a CRC-32 over the block.
 A checksum mismatch is not proof that the crash happened before commit.
 File contents do not consume journal slots; if the metadata alone will not
 fit, the operation fails before writing. Whole-extent replacement needs

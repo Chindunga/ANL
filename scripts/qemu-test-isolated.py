@@ -2620,7 +2620,7 @@ def flush_order_smoke():
             print(f"  put {i}: {pattern.count('W')} write(s), {pattern.count('F')} flush(es), {len(groups)} write group(s): {pattern[:80]}")
             if not pattern: failures.append(f"put {i}: no device writes traced"); continue
             if not pattern.endswith("F"): failures.append(f"put {i}: writes left unflushed at the end ({pattern[-20:]})")
-            if flushes < 3: failures.append(f"put {i}: only {flushes} flush point(s); a journaled commit needs at least 3 (data, journal, home)")
+            if flushes < 3: failures.append(f"put {i}: only {flushes} flush point(s); a journaled commit needs at least 3 (data and journal, header, home)")
             if flushes < len(groups): failures.append(f"put {i}: {len(groups)} write groups but {flushes} flushes")
         # The FAT32 volume on NVMe (admin-only until shared): a sync sends NVMe Flush.
         q.run("become admin 0000", r"admin")

@@ -302,8 +302,19 @@ Found:
 The release gate runs each AuraFS test with 64 seeds and each format with 6 (`AURAFS_MODEL_CASES` and
 `VFS_MODEL_CASES` set more).
 
-Not yet: concurrent access, and crash points inside an operation. Power-cut recovery has its own tests
-(Sprint 2).
+Crashes inside an operation (2026-12-25, `a_power_cut_inside_any_operation_leaves_before_or_after`): every random
+operation, trim and wipe is cut short three times, on a drive that may keep any part of what was not flushed, in any
+order, the last block torn. A quarter of the recoveries are cut short too. The volume must mount, check clean and hold
+the tree from before the operation or after it, and a finished operation must not be lost. To show the test can
+fail, each flush of a commit was taken out in turn: it noticed all of those that matter.
+
+Found:
+- The journal's checksum did not see the metadata in it. Inodes and the superblock end in their own CRC-32, which
+  cancels their content out of a CRC-32 over the block, so a half-replaced journal could pass for a whole one. The
+  flushes hid this; a drive that ignores one would not. Journal headers now also hold a CRC-32C (AURAFS.md).
+- One of the five flushes of every save was not needed. The new data and the staged journal blocks now share one.
+
+Not yet: concurrent access.
 
 
 Since 2026-12-22 ([FILESYSTEMS.md](FILESYSTEMS.md)):

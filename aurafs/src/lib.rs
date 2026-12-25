@@ -163,19 +163,20 @@ impl BlockDevice for RamDisk {
 
 // ------------------------------------------------------------------ helpers
 
-const fn crc_table() -> [u32; 256] {
+const fn crc_table(poly: u32) -> [u32; 256] {
     let mut t = [0u32; 256];
     let mut i = 0;
     while i < 256 {
         let mut c = i as u32;
         let mut k = 0;
-        while k < 8 { c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 }; k += 1; }
+        while k < 8 { c = if c & 1 != 0 { poly ^ (c >> 1) } else { c >> 1 }; k += 1; }
         t[i] = c;
         i += 1;
     }
     t
 }
-static CRC: [u32; 256] = crc_table();
+static CRC: [u32; 256] = crc_table(0xEDB8_8320);
+static CRC_C: [u32; 256] = crc_table(0x82F6_3B78);
 
 pub fn crc32(data: &[u8]) -> u32 {
     let mut c = 0xFFFF_FFFFu32;
@@ -183,12 +184,21 @@ pub fn crc32(data: &[u8]) -> u32 {
     !c
 }
 
-/// Streaming CRC-32 (same polynomial as [`crc32`]).
-pub struct Crc(u32);
-impl Crc {
-    pub fn new() -> Self { Crc(0xFFFF_FFFF) }
-    pub fn update(&mut self, data: &[u8]) { for &b in data { self.0 = CRC[((self.0 ^ b as u32) & 0xFF) as usize] ^ (self.0 >> 8); } }
-    pub fn finish(&self) -> u32 { !self.0 }
+/// The two checksums over the blocks staged in the journal: CRC-32, and CRC-32C.
+///
+/// CRC-32 alone does not see the metadata: an inode and the superblock end in their own CRC-32, and a CRC run over
+/// data followed by that same CRC comes out the same whatever the data is. CRC-32C has another polynomial.
+struct JournalSum(u32, u32);
+impl JournalSum {
+    fn new() -> Self { JournalSum(!0, !0) }
+    fn update(&mut self, data: &[u8]) {
+        for &b in data {
+            self.0 = CRC[((self.0 ^ b as u32) & 0xFF) as usize] ^ (self.0 >> 8);
+            self.1 = CRC_C[((self.1 ^ b as u32) & 0xFF) as usize] ^ (self.1 >> 8);
+        }
+    }
+    /// (CRC-32, CRC-32C). The second is never 0, which is what a header written before it existed holds.
+    fn finish(&self) -> (u32, u32) { (!self.0, (!self.1).max(1)) }
 }
 
 /// FNV-1a, used for directory record hashes.
@@ -514,14 +524,16 @@ fn replay<D: BlockDevice>(dev: &mut D, layout: &Super) -> Result<bool> {
     let count = rd32(&h, 16) as usize;
     if count == 0 || count >= layout.journal_blocks as usize { return Err(FsError::Corrupt); }
     let mut blocks = Vec::with_capacity(count);
-    let mut crc = Crc::new();
+    let mut crc = JournalSum::new();
     for i in 0..count {
         let mut d = vec![0u8; BLOCK];
         dev.read_block(js + 1 + i as u64, &mut d)?;
         crc.update(&d);
         blocks.push(d);
     }
-    if crc.finish() != rd32(&h, 24) { return Ok(false); } // torn journal write: old state stands
+    // Not what the header was written for: old state stands.
+    let (a, b) = crc.finish();
+    if a != rd32(&h, 24) || ![0, b].contains(&rd32(&h, 28)) { return Ok(false); }
     let mut destinations = alloc::collections::BTreeSet::new();
     let shared = if layout.version == SHARED_VERSION {
         Some(sharing::Geometry::new(layout.journal_start + layout.journal_blocks, layout.total)?)
@@ -953,31 +965,32 @@ impl<D: BlockDevice> AuraFs<D> {
                 return Err(FsError::Corrupt);
             }
         }
-        if !data.is_empty() {
-            for (b, d) in &data { self.dev.write_block(*b, d)?; }
-            self.dev.flush()?;
-        }
+        for (b, d) in &data { self.dev.write_block(*b, d)?; }
         let cap = (self.sb.journal_blocks as usize).saturating_sub(1).min(JOURNAL_TX_MAX);
         if cap == 0 {
             // v1 is legacy and has no atomic metadata journal.
             self.stats.unjournaled += 1;
+            if !data.is_empty() { self.dev.flush()?; }
             for (b, d) in &tx { self.dev.write_block(*b, d)?; }
             return self.dev.flush();
         }
         debug_assert!(tx.len() <= cap);
         let js = self.sb.journal_start as u64;
-        let mut crc = Crc::new();
+        let mut crc = JournalSum::new();
         for (i, (_, d)) in tx.iter().enumerate() {
             self.dev.write_block(js + 1 + i as u64, d)?;
             crc.update(d);
         }
+        // Makes the new data and the staged metadata safe together: nothing refers to either before the header below.
         self.dev.flush()?;
         let mut h = vec![0u8; BLOCK];
         h[0..8].copy_from_slice(&JOURNAL_MAGIC);
         wr64(&mut h, 8, self.sb.journal_seq);
         wr32(&mut h, 16, tx.len() as u32);
         wr32(&mut h, 20, 1);
-        wr32(&mut h, 24, crc.finish());
+        let (a, b) = crc.finish();
+        wr32(&mut h, 24, a);
+        wr32(&mut h, 28, b);
         for (i, b) in tx.keys().enumerate() { wr64(&mut h, 32 + i * 8, *b); }
         let hc = crc32(&h[..4092]);
         wr32(&mut h, 4092, hc);
@@ -2410,6 +2423,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_journal_block_from_another_transaction_is_refused() {
+        let mut fs = vol();
+        let layout = fs.sb.clone();
+        let itable = |fs: &mut AuraFs<RamDisk>| { let mut b = vec![0u8; BLOCK]; fs.device().read_block(u64::from(layout.itable_start), &mut b).unwrap(); b };
+        let old = itable(&mut fs);
+        fs.write_file(&ALICE, "/home/alice/notes.md", b"another", false).unwrap();
+        let new = itable(&mut fs);
+        assert_ne!(old, new);
+        // Every inode carries its own CRC-32, so CRC-32 over the block cannot tell the two apart; CRC-32C can.
+        let sums = |b: &[u8]| { let mut s = JournalSum::new(); s.update(b); s.finish() };
+        assert_eq!(crc32(&old), crc32(&new));
+        assert_eq!(sums(&old).0, crc32(&old));
+        assert_ne!(sums(&old).1, sums(&new).1);
+        assert_eq!({ let mut s = JournalSum::new(); s.update(b"123456789"); s.finish() }, (0xCBF4_3926, 0xE306_9283));
+        // A header that is still marked committed, over a block a later transaction has replaced.
+        let js = u64::from(layout.journal_start);
+        let mut dev = fs.into_device();
+        let mut h = vec![0; BLOCK];
+        h[..8].copy_from_slice(&JOURNAL_MAGIC);
+        wr32(&mut h, 16, 1);
+        wr32(&mut h, 20, 1);
+        wr32(&mut h, 24, sums(&old).0);
+        wr64(&mut h, 32, u64::from(layout.itable_start));
+        let mut try_with = |second: u32, body: &[u8]| {
+            wr32(&mut h, 28, second);
+            let c = crc32(&h[..4092]);
+            wr32(&mut h, 4092, c);
+            dev.write_block(js, &h).unwrap();
+            dev.write_block(js + 1, body).unwrap();
+            replay(&mut dev, &layout)
+        };
+        assert_eq!(try_with(sums(&old).1, &new), Ok(false));
+        assert_eq!(try_with(sums(&old).1, &old), Ok(true));
+        // A header written before the second checksum existed is still replayed.
+        assert_eq!(try_with(0, &old), Ok(true));
+    }
+
     /// Drops every write after `budget` writes: a power cut mid-operation.
     struct PowerCut { disk: RamDisk, budget: usize }
     impl BlockDevice for PowerCut {
@@ -2802,13 +2853,13 @@ mod tests {
         let ino = base.resolve(&ALICE, path).unwrap();
         let old_extents = base.inode(ino).unwrap().extents;
         let base = base.into_device().into_bytes();
-        for stop in 1..=6 {
+        for stop in 1..=5 {
             let dev = WriteBack { stable: RamDisk::from_bytes(base.clone()), cached: BTreeMap::new(),
                 flushes: 0, fail_on: None, writes: 0 };
             let mut fs = AuraFs::mount(dev, 5).unwrap();
             fs.device().fail_on = Some(fs.device().flushes + stop);
             let result = fs.write_file(&ALICE, path, &new, false);
-            if stop <= 5 {
+            if stop <= 4 {
                 assert_eq!(result, Err(FsError::Io), "barrier {stop}");
                 let writes = fs.device().writes;
                 fs.device().fail_on = None;
@@ -2826,8 +2877,8 @@ mod tests {
             }
             let mut fs = AuraFs::mount(disk, 6).unwrap();
             assert!(fs.check().unwrap().errors.is_empty());
-            assert_eq!(fs.replays(), u32::from((4..=5).contains(&stop)));
-            let want = if stop <= 3 { &old } else { &new };
+            assert_eq!(fs.replays(), u32::from((3..=4).contains(&stop)));
+            let want = if stop <= 2 { &old } else { &new };
             assert_eq!(&fs.read_file(&ALICE, path).unwrap(), want);
         }
     }

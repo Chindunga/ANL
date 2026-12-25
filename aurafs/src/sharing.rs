@@ -1040,18 +1040,18 @@ mod tests {
         fs.write_file(&ADMIN, "/public/base", &data, false).unwrap();
         let id = fs.snapshot_create(&ADMIN).unwrap();
         let base = fs.into_device();
-        for passed in 0..=5 {
+        for passed in 0..=4 {
             let mut fs = AuraFs::mount(Buffered { stable: base.clone(), pending: BTreeMap::new(), remaining: usize::MAX }, 10).unwrap();
             fs.device().remaining = passed;
             let op = fs.reflink(&ADMIN, "/public/base", "/public/clone");
-            if passed < 5 {
+            if passed < 4 {
                 assert_eq!(op, Err(FsError::Io));
                 assert_eq!(fs.snapshot_create(&ADMIN), Err(FsError::Io));
             } else { assert_eq!(op, Ok(())); }
             let mut fs = AuraFs::mount(fs.into_device().stable, 11).unwrap();
             clean(&mut fs);
-            assert_eq!(fs.exists(&ADMIN, "/public/clone"), passed >= 3);
-            if passed >= 3 { assert_eq!(fs.read_file(&ADMIN, "/public/clone").unwrap(), data); }
+            assert_eq!(fs.exists(&ADMIN, "/public/clone"), passed >= 2);
+            if passed >= 2 { assert_eq!(fs.read_file(&ADMIN, "/public/clone").unwrap(), data); }
             assert_eq!(fs.snapshot_read_file(&ADMIN, id, "/public/base").unwrap(), data);
         }
     }
