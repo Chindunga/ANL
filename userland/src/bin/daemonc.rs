@@ -54,15 +54,17 @@ fn main() -> i32 {
     svc::send(cd, &["set", "bad/key", "x"]);
     good &= check("a malformed request is refused", wait_for(cd, "error", 3000).is_some());
     svc::send(ld, &["log", "daemonc: checks done"]);
-    svc::send(ld, &["show", "8"]);
-    let mut seen_change = false;
-    let mut seen_mine = false;
-    loop {
-        let Some(l) = wait_for(ld, "", 3000) else { break };
-        if l.starts_with("end ") { break; }
-        let mine = alloc::format!("set by pid {}", me);
-        if l.contains("configd: hostname") && l.ends_with(&mine) { seen_change = true; }
-        if l.ends_with("daemonc: checks done") { seen_mine = true; }
+    let (mut seen_change, mut seen_mine) = (false, false);
+    let mine = alloc::format!("set by pid {}", me);
+    // While the machine starts others write lines too, and logd gives up on an asker that is slow to read.
+    for _ in 0..5 {
+        svc::send(ld, &["show", "32"]);
+        while let Some(l) = wait_for(ld, "", 3000).filter(|l| !l.starts_with("end ")) {
+            if l.contains("configd: hostname") && l.ends_with(&mine) { seen_change = true; }
+            if l.ends_with("daemonc: checks done") { seen_mine = true; }
+        }
+        if seen_change && seen_mine { break; }
+        sleep(200);
     }
     good &= check("logd has configd's change and this line", seen_change && seen_mine);
     say(if good { "daemonc: all checks passed\n" } else { "daemonc: some checks failed\n" });
