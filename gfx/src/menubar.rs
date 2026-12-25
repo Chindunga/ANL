@@ -21,7 +21,7 @@ const NAME_MAX: f32 = 280.0;
 #[derive(Clone, PartialEq)]
 pub enum Cmd {
     NewText, Open, EditNotes, Print, Copy, Paste, SelectAll, CopyPath, CopyAll, Clear, Tasks(crate::task_manager::View), Dark, Zoom(i8),
-    Up, Folder(&'static str), App(App), Page(usize), Minimise, Maximise, Close, Next, Window(App), Find, Keys,
+    Up, Folder(&'static str), App(App), Page(usize), Minimise, Maximise, Close, Next, Window(App), Find, Keys, Notifications, Wifi, Lock,
 }
 
 #[derive(Clone)]
@@ -107,14 +107,15 @@ impl Menu {
 
     /// Everything it covers, shadow and title included (for damage).
     pub fn extent(&self) -> Rect {
-        let p = self.panel;
-        Rect::new((p.x - 48.0).min(self.spot.x), 0.0, p.w + 96.0 + (p.x - 48.0 - self.spot.x).max(0.0), p.y + p.h + 64.0)
+        let p = self.panel.with_shadow(MENU_SHADOW.0, MENU_SHADOW.1);
+        let (x0, x1) = (p.x.min(self.spot.x), (p.x + p.w).max(self.spot.x + self.spot.w));
+        Rect::new(x0, 0.0, x1 - x0, p.y + p.h)
     }
 
     pub fn draw(&self, cv: &mut Canvas, f: &mut Fonts, accent: Color) {
         let (s, p) = (self.spot, self.panel);
         cv.fill_rrect(s.x, s.y + 4.0, s.w, s.h - 8.0, 7.0, WHITE, 0.18);
-        cv.shadow(p.x, p.y + 10.0, p.w, p.h, 12.0, 24.0, BLACK, 0.42);
+        cv.shadow(p.x, p.y + MENU_SHADOW.0, p.w, p.h, 12.0, MENU_SHADOW.1, BLACK, 0.42);
         cv.fill_rrect(p.x, p.y, p.w, p.h, 12.0, GLASS_TINT, 0.97);
         cv.stroke_rrect(p.x, p.y, p.w, p.h, 12.0, 1.0, WHITE, 0.16);
         for (i, it) in self.items.iter().enumerate() {
@@ -134,14 +135,17 @@ impl Menu {
 }
 
 /// The keys Help lists, and what they do.
-pub const KEYS: [(&str, &str); 14] = [
+pub const KEYS: [(&str, &str); 17] = [
     ("Super+Space", "Find apps, files and folders"),
     ("Super+F10", "The menus on the bar"),
     ("Super+F6", "The shelf"),
     ("Alt+Tab", "Switch between windows"),
+    ("Tab  Shift+Tab", "The next control of a window, the one before"),
+    ("Ctrl+Tab", "The next tab of a window"),
     ("Super+Up", "Maximise or restore the window"),
     ("Alt+F4", "Close the window"),
     ("Ctrl+Shift+Esc", "Task Manager"),
+    ("Super+N", "Notifications"),
     ("Super+L", "Lock the screen"),
     ("Super+=  Super+-  Super+0", "Magnify the screen: more, less, off"),
     ("Ctrl+P", "Print in Files and Notes"),
@@ -151,18 +155,22 @@ pub const KEYS: [(&str, &str); 14] = [
     ("Ctrl+Shift+C", "Copy what is selected in the Terminal"),
 ];
 
+/// The shadows of a menu and of the list of keys: how far below them, and how soft.
+const MENU_SHADOW: (f32, f32) = (10.0, 24.0);
+const KEYS_SHADOW: (f32, f32) = (12.0, 28.0);
+
 /// Where the list of keys is, on a screen of `w` x `h`.
 pub fn keys_rect(w: f32, h: f32) -> Rect {
     let (pw, ph) = (560f32.min(w - 16.0), 60.0 + KEYS.len() as f32 * 28.0 + 14.0);
     Rect::new(((w - pw) * 0.5) as i32 as f32, ((h - ph) * 0.42).max(BAR_H + 4.0) as i32 as f32, pw, ph)
 }
 /// With its shadow.
-pub fn keys_extent(w: f32, h: f32) -> Rect { let p = keys_rect(w, h); Rect::new(p.x - 48.0, p.y - 32.0, p.w + 96.0, p.h + 88.0) }
+pub fn keys_extent(w: f32, h: f32) -> Rect { keys_rect(w, h).with_shadow(KEYS_SHADOW.0, KEYS_SHADOW.1) }
 pub fn keys_row(w: f32, h: f32, i: usize) -> Rect { let p = keys_rect(w, h); Rect::new(p.x + 10.0, p.y + 54.0 + i as f32 * 28.0, p.w - 20.0, 28.0) }
 
 pub fn keys_panel(cv: &mut Canvas, f: &mut Fonts, sel: usize, accent: Color, w: f32, h: f32) {
     let p = keys_rect(w, h);
-    cv.shadow(p.x, p.y + 12.0, p.w, p.h, 16.0, 28.0, BLACK, 0.45);
+    cv.shadow(p.x, p.y + KEYS_SHADOW.0, p.w, p.h, 16.0, KEYS_SHADOW.1, BLACK, 0.45);
     cv.fill_rrect(p.x, p.y, p.w, p.h, 16.0, GLASS_TINT, 0.97);
     cv.stroke_rrect(p.x, p.y, p.w, p.h, 16.0, 1.0, WHITE, 0.16);
     f.draw(cv, Face::Semibold, T_TITLE, p.x + 22.0, p.y + 34.0, tr("Keyboard Shortcuts"), ON_GLASS, 1.0, 0.0);

@@ -6,6 +6,7 @@
 use aurora_gfx::Key;
 use aurora_gfx::intl::layout::{self, Composer, Layout, Out};
 use core::sync::atomic::{AtomicU8, Ordering};
+use crate::keyrepeat::{pace, Held, Pace};
 use crate::klock::Mutex;
 
 static LAYOUT: AtomicU8 = AtomicU8::new(0);
@@ -34,6 +35,41 @@ pub fn typed(code: u8, shift: bool, altgr: bool, ctrl: bool) -> Option<Key> {
         Out::Two(a, b) => { *PENDING.lock() = Some(Key::Char(b)); Some(Key::Char(a)) }
     }
 }
+
+/// The number the repeater knows a key by: the set-1 code of a PS/2 keyboard (bit 7: an extended one), or a usage.
+const USB_KEY: u16 = 0x100;
+static HELD: Mutex<Held> = Mutex::new(Held::new());
+/// The pace keys repeat at (`keyrepeat::pace`), and the modifiers in the last report of a USB keyboard.
+static PACE: AtomicU8 = AtomicU8::new(2);
+static USB_MODIFIERS: AtomicU8 = AtomicU8::new(0);
+fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
+fn chosen() -> Option<Pace> { pace(PACE.load(Ordering::Relaxed)) }
+
+pub fn set_repeat(n: u8) { PACE.store(n, Ordering::Relaxed); }
+
+/// A report of a USB keyboard: what went down (`new`, in order) becomes keys, and what is no longer down stops repeating.
+pub fn usb_report(new: &[(u8, u8)], report: &[u8; 8], out: &mut alloc::vec::Vec<Key>) {
+    USB_MODIFIERS.store(report[0], Ordering::Relaxed);
+    let mut held = HELD.lock();
+    if let Some(k) = held.key().filter(|k| *k >= USB_KEY && !report[2..8].contains(&(*k as u8))) { held.up(k); }
+    for &(usage, mods) in new {
+        // A dead key types nothing yet, so it does not repeat; neither does the key before it any more.
+        let key = crate::hw::usb_key(usage, mods);
+        held.down(USB_KEY | usage as u16, now_ms(), if key.is_some() { chosen() } else { None });
+        out.extend(key);
+        out.extend(take_pending());
+    }
+}
+
+/// The key that is still held and types again now.
+pub fn repeated() -> Option<Key> {
+    let k = HELD.lock().due(now_ms(), chosen())?;
+    if k >= USB_KEY { crate::hw::usb_key(k as u8, USB_MODIFIERS.load(Ordering::Relaxed)) }
+    else { let bits = STATE.lock().bits; decode(k & 0x80 != 0, k as u8 & 0x7F, bits) }
+}
+
+/// Forgets what is held: the machine slept, and may not hear of the release.
+pub fn let_go() { HELD.lock().clear(); }
 
 /// The second key of the last keystroke, if it gave two.
 pub fn take_pending() -> Option<Key> { PENDING.lock().take() }
@@ -83,41 +119,54 @@ pub fn pop_key() -> Option<Key> {
             if release { s.bits &= !bit; } else { s.bits |= bit; }
             continue;
         }
-        if release { continue; }
-        let altgr = altgr_layout() && s.bits & 0x40 != 0;
-        let (super_key, ctrl, shift, alt) = (s.bits & 0x88 != 0, s.bits & 0x11 != 0, s.bits & 0x22 != 0, if altgr_layout() { s.bits & 0x04 != 0 } else { s.bits & 0x44 != 0 });
+        let id = (ext as u16) << 7 | code as u16;
+        let bits = s.bits;
         drop(s);
-        let key = match (ext, code) {
-            (false, 0x39) if super_key || ctrl => Key::ToggleFind,
-            (false, 0x26) if super_key => Key::Lock,
-            (false, 0x40) if super_key => Key::FocusShelf,
-            (false, 0x44) if super_key => Key::FocusMenus,
-            (false, 0x0F) if alt => Key::CycleWindow(shift),
-            (false, 0x3E) if alt => Key::CloseWindow,
-            (true, 0x48) if super_key => Key::MaximizeWindow,
-            (false, 0x0D) if super_key => Key::Zoom(1),
-            (false, 0x0C) if super_key => Key::Zoom(-1),
-            (false, 0x0B) if super_key => Key::Zoom(0),
-            (false, 0x39) => Key::Char(' '),
-            (false, 0x01) if ctrl && shift => Key::TaskManager,
-            (false, 0x01) => Key::Escape,
-            (false, 0x0E) => Key::Backspace,
-            (_, 0x1C) => Key::Enter,
-            (true, 0x48) => Key::Up,
-            (true, 0x50) => Key::Down,
-            (true, 0x4B) => Key::Left,
-            (true, 0x4D) => Key::Right,
-            (true, 0x47) => Key::Home,
-            (true, 0x4F) => Key::End,
-            (true, 0x49) => Key::PageUp,
-            (true, 0x51) => Key::PageDown,
-            (true, 0x35) => Key::Char('/'),
-            (true, 0x53) => Key::Delete,
-            (false, 0x0F) => if shift { Key::BackTab } else { Key::Tab },
-            (false, c) => match typed(c, shift, altgr, ctrl) { Some(k) => k, None => continue },
-            _ => continue,
-        };
-        return Some(key.with_shift(shift));
+        // The keyboard repeats a held key by itself; ours do that here (`repeated`).
+        if release { HELD.lock().up(id); continue; }
+        if HELD.lock().key() == Some(id) { continue; }
+        let key = decode(ext, code, bits);
+        HELD.lock().down(id, now_ms(), if key.is_some() { chosen() } else { None });
+        if key.is_some() { return key; }
     }
     None
+}
+
+/// What a set-1 code of a PS/2 keyboard means with these modifiers.
+fn decode(ext: bool, code: u8, bits: u8) -> Option<Key> {
+    let altgr = altgr_layout() && bits & 0x40 != 0;
+    let (super_key, ctrl, shift, alt) = (bits & 0x88 != 0, bits & 0x11 != 0, bits & 0x22 != 0, if altgr_layout() { bits & 0x04 != 0 } else { bits & 0x44 != 0 });
+    let key = match (ext, code) {
+        (false, 0x39) if super_key || ctrl => Key::ToggleFind,
+        (false, 0x26) if super_key => Key::Lock,
+        (false, 0x31) if super_key => Key::Notifications,
+        (false, 0x40) if super_key => Key::FocusShelf,
+        (false, 0x44) if super_key => Key::FocusMenus,
+        (false, 0x0F) if alt => Key::CycleWindow(shift),
+        (false, 0x3E) if alt => Key::CloseWindow,
+        (true, 0x48) if super_key => Key::MaximizeWindow,
+        (false, 0x0D) if super_key => Key::Zoom(1),
+        (false, 0x0C) if super_key => Key::Zoom(-1),
+        (false, 0x0B) if super_key => Key::Zoom(0),
+        (false, 0x39) => Key::Char(' '),
+        (false, 0x01) if ctrl && shift => Key::TaskManager,
+        (false, 0x01) => Key::Escape,
+        (false, 0x0E) => Key::Backspace,
+        (_, 0x1C) => Key::Enter,
+        (true, 0x48) => Key::Up,
+        (true, 0x50) => Key::Down,
+        (true, 0x4B) => Key::Left,
+        (true, 0x4D) => Key::Right,
+        (true, 0x47) => Key::Home,
+        (true, 0x4F) => Key::End,
+        (true, 0x49) => Key::PageUp,
+        (true, 0x51) => Key::PageDown,
+        (true, 0x35) => Key::Char('/'),
+        (true, 0x53) => Key::Delete,
+        (false, 0x0F) if ctrl => Key::SwitchTab(shift),
+        (false, 0x0F) => if shift { Key::BackTab } else { Key::Tab },
+        (false, c) => match typed(c, shift, altgr, ctrl) { Some(k) => k, None => return None },
+        _ => return None,
+    };
+    Some(key.with_shift(shift))
 }

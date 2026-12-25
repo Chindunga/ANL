@@ -302,8 +302,12 @@ real volumes when running serial-traced diagnostic media.
   Use the shelf or Task Manager to restore minimized windows.
 - Super+= magnifies the screen (2x, 3x, 4x), Super+- steps back and Super+0
   turns the magnifier off. The view follows the pointer and keeps the point
-  under it in place, so clicks land where they would unmagnified. It works on
-  the lock screen too ([screenshot](docs/screenshots/qemu-magnifier.png)).
+  under it in place, so clicks land where they would unmagnified; after a key
+  press it goes to what has the keyboard, in text to the caret. The choice is
+  kept for each person. It works on the lock screen too ([screenshot](docs/screenshots/qemu-magnifier.png)).
+- In the other windows Tab and Shift+Tab go through the controls, with an outline
+  around the one that has the keyboard, and Enter or Space presses it. Ctrl+Tab
+  goes to the window's next tab. Super+N opens the notifications.
 - Terminal: Tab completes call names, Up/Down recalls history, PageUp/PageDown
   scrolls.
 - The mouse wheel scrolls what is under the pointer, in front or not. Files,

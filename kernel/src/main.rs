@@ -53,6 +53,7 @@ mod fslock;
 mod owned;
 mod swap;
 mod keyboard;
+mod keyrepeat;
 mod mouse;
 mod rtc;
 mod serial;
@@ -593,8 +594,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         desktop.close(App::Terminal, &mut session);
         desktop.close(App::Files, &mut session);
         desktop.ensure_open(App::TaskManager, &mut session);
-        desktop.handle(Event::Key(Key::Tab), &mut session);
-        desktop.handle(Event::Key(Key::Tab), &mut session);
+        for _ in 0..2 { desktop.handle(Event::Key(Key::SwitchTab(false)), &mut session); }
     } else {
         desktop.lock("boot", &mut session);
     }

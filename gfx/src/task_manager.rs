@@ -42,6 +42,9 @@ fn link_samples(previous: u64, current: u64) -> bool {
     current.saturating_sub(previous) <= SAMPLE_MS * 2
 }
 
+/// Tiles in the view of performance.
+const TILES: usize = 6;
+
 #[derive(Default)]
 pub struct State {
     pub view: View,
@@ -60,6 +63,8 @@ pub struct State {
     /// What is known about the selected service, while it is shown in place of the list, and its first line shown.
     pub detail: Option<Vec<String>>,
     pub detail_top: usize,
+    /// The line of them the screen reader is at.
+    pub detail_line: usize,
     pub snapshot: TaskSnapshot,
     history: Vec<Sample>,
     pub next_preview: u64,
@@ -119,6 +124,29 @@ impl State {
         else { self.selected = self.snapshot.processes.get(row).map(|r| r.pid); }
     }
 
+    /// What the tiles of the view of performance show now, in their order.
+    pub fn readings(&self) -> [(&'static str, String); TILES] {
+        let s = &self.snapshot;
+        [("CPU", percent(s.system_cpu)), ("RAM", format!("{}, {}", percent(used_percent(s.ram_used, s.ram_total)), ram_label(s))), ("Disk activity", percent(s.disk_busy)),
+            ("Disk throughput", s.disk_rates.map_or_else(|| String::from("No physical storage data"), |(r, w)| format!("read {}, write {}", rate_label(r), rate_label(w)))),
+            ("GPU", percent(s.gpu_busy)), ("Hardware", s.hardware.as_ref().map_or_else(|| String::from("No hardware telemetry"), |h| format!("{}, {}", h.cpu_model.trim(), hardware(h).join(", "))))]
+    }
+
+    /// The button under the processes: what it says, whether it waits for a second yes, and whether it can be used.
+    pub fn ending(&self) -> (&'static str, bool, bool) {
+        (if self.confirm.is_some() { "Confirm end" } else { "End process" }, self.confirm.is_some(), self.snapshot.processes.iter().any(|p| self.selected == Some(p.pid) && p.can_end))
+    }
+
+    /// The buttons under the services, the same way, from the right ([`Layout::action`]); `narrow` ones have no room.
+    pub fn actions(&self, narrow: bool) -> [(&'static str, bool, bool); 3] {
+        let chosen = self.chosen();
+        let (may, up) = (chosen.is_some_and(|c| c.1), chosen.is_some_and(|c| c.0.up()));
+        let sure = |verb: &str, word: &'static str, long: &'static str| if self.asked != Some(verb) { word } else if narrow { "Confirm" } else { long };
+        [(sure("restart", "Restart", "Confirm restart"), self.asked == Some("restart"), may),
+            (if up || self.asked == Some("stop") { sure("stop", "Stop", "Confirm stop") } else { "Start" }, self.asked == Some("stop"), may),
+            (if self.detail.is_some() { "Back" } else { "Details" }, false, chosen.is_some())]
+    }
+
     pub fn tab(&mut self, view: View) {
         self.view = view;
         self.page = 0;
@@ -160,6 +188,14 @@ impl Layout {
             self.start + (i / self.cols) as f32 * (self.card_h + GAP), cw, self.card_h)
     }
     pub fn row(&self, i: usize) -> Rect { Rect::new(PAD, self.start + 26.0 + i as f32 * ROW, self.w - PAD * 2.0, ROW) }
+    /// A tile of the view of performance.
+    pub fn tile(&self, i: usize) -> Rect {
+        let cols = if self.w >= 755.0 || self.h < 405.0 { 3 } else { 2 };
+        let rows = TILES / cols;
+        let cw = (self.w - PAD * 2.0 - (cols - 1) as f32 * GAP) / cols as f32;
+        let ch = (self.h - 35.0 - self.start - (rows - 1) as f32 * GAP) / rows as f32;
+        Rect::new(PAD + (i % cols) as f32 * (cw + GAP), self.start + (i / cols) as f32 * (ch + GAP), cw, ch)
+    }
     pub fn end(&self) -> Rect { Rect::new(self.w - PAD - 110.0, self.h - 37.0, 110.0, 26.0) }
     /// The buttons for a service, from the right: restart, stop or start, details. The pages' buttons keep their place.
     pub fn action(&self, i: usize) -> Rect {
@@ -255,19 +291,30 @@ fn rate_scale(history: &[Sample]) -> f32 {
     ceiling
 }
 
+fn percent(v: Option<f32>) -> String { v.map_or_else(|| String::from("Unavailable"), |v| if v > 0.0 && v < 0.05 { String::from("<0.1%") } else { format!("{:.1}%", v) }) }
+
+fn ram_label(snap: &TaskSnapshot) -> String {
+    if snap.ram_total == 0 { String::from("Memory telemetry unavailable") } else { format!("{} / {} MiB", snap.ram_used / 1048576, snap.ram_total / 1048576) }
+}
+
+/// What there is, the sound and the wired network.
+fn hardware(hw: &crate::provider::HardwareSnapshot) -> [String; 3] {
+    [format!("{} PCI functions · {} USB devices", hw.pci_functions, hw.usb_devices),
+        String::from(if hw.audio_ready { "Audio output ready" } else { "No active audio output" }),
+        match hw.ethernet {
+            Some((Some(mbps), _, _)) => format!("Ethernet: {} Mb/s", mbps),
+            Some((None, _, _)) => String::from("Ethernet: link down"),
+            None => String::from("No Ethernet telemetry"),
+        }]
+}
+
 fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal) {
     let snap = &s.snapshot;
     let ram = used_percent(snap.ram_used, snap.ram_total);
-    let pct = |num: Option<f32>| num.map_or_else(|| String::from("Unavailable"),
-        |v| if v > 0.0 && v < 0.05 { String::from("<0.1%") } else { format!("{:.1}%", v) });
-    let cols = if l.w >= 755.0 || l.h < 405.0 { 3 } else { 2 };
-    let rows = 6 / cols;
-    let cw = (l.w - PAD * 2.0 - (cols - 1) as f32 * GAP) / cols as f32;
-    let ch = (l.h - 35.0 - l.start - (rows - 1) as f32 * GAP) / rows as f32;
+    let pct = percent;
+    let (cw, ch) = (l.tile(0).w, l.tile(0).h);
     let tall = ch >= 115.0;
-    let ram_label = if ram.is_some() { format!("{} / {} MiB", snap.ram_used / 1048576, snap.ram_total / 1048576) }
-        else { String::from("Memory telemetry unavailable") };
-    let cpu_label = format!("{} online cores · includes desktop", snap.workers + 1);
+    let (ram_label, cpu_label) = (ram_label(snap), format!("{} online cores · includes desktop", snap.workers + 1));
     let read_ink = if pal.dark { 0x83BFFF } else { 0x1E63C4 };
     let write_ink = if pal.dark { 0xF2A6C5 } else { 0xAB3466 };
     for (cell, (i, label, value, detail, ink, available)) in [
@@ -278,8 +325,7 @@ fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal)
         (3, "GPU", pct(snap.gpu_busy), "No engine counters from driver", pal.ink2, snap.gpu_busy.is_some()),
         (6, "Hardware", String::new(), "", pal.ink2, snap.hardware.is_some()),
     ].into_iter().enumerate() {
-        let x = PAD + (cell % cols) as f32 * (cw + GAP);
-        let y = l.start + (cell / cols) as f32 * (ch + GAP);
+        let (x, y) = (l.tile(cell).x, l.tile(cell).y);
         cv.fill_rrect(x, y, cw, ch, 12.0, pal.card, 1.0);
         cv.stroke_rrect(x, y, cw, ch, 12.0, 1.0, pal.hairline, 1.0);
         cv.fill_circle(x + 14.0, y + 16.0, 3.2, ink, 1.0);
@@ -287,15 +333,9 @@ fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal)
         f.draw_right(cv, Face::Semibold, T_BODY, x + cw - 12.0, y + 20.0, &value, if available { ink } else { pal.ink2 }, 1.0);
         if i == 6 {
             if let Some(hw) = &snap.hardware {
-                let inventory = format!("{} PCI functions · {} USB devices", hw.pci_functions, hw.usb_devices);
-                let audio = if hw.audio_ready { "Audio output ready" } else { "No active audio output" };
-                let link = match hw.ethernet {
-                    Some((Some(mbps), _, _)) => format!("Ethernet: {} Mb/s", mbps),
-                    Some((None, _, _)) => String::from("Ethernet: link down"),
-                    None => String::from("No Ethernet telemetry"),
-                };
+                let [inventory, audio, link] = hardware(hw);
                 let cpu: String = hw.cpu_model.trim().chars().take(((cw - 24.0) / 7.0) as usize).collect();
-                for (n, line) in [cpu.as_str(), inventory.as_str(), audio, link.as_str()].into_iter().enumerate() {
+                for (n, line) in [cpu.as_str(), inventory.as_str(), audio.as_str(), link.as_str()].into_iter().enumerate() {
                     if 39.0 + n as f32 * 16.0 < ch - 4.0 {
                         text(f, cv, x+12.0, y+39.0+n as f32*16.0, line, pal.ink2);
                     }
@@ -418,10 +458,8 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
                 text(f, cv, r.x + 9.0 + (r.w - 18.0) * at, r.y + 17.0, &word, pal.ink);
             }
         }
-        let can_end = s.snapshot.processes.iter().any(|p| s.selected == Some(p.pid) && p.can_end);
-        let danger = mix(pal.surface2, ROSE, if s.confirm.is_some() { 0.34 } else { 0.19 });
-        chip(cv, f, l.end(), if s.confirm.is_some() { "Confirm end" } else { "End process" },
-            if can_end { danger } else { pal.surface2 }, if can_end { pal.ink } else { pal.ink3 });
+        let (name, sure, on) = s.ending();
+        chip(cv, f, l.end(), name, if on { mix(pal.surface2, ROSE, if sure { 0.34 } else { 0.19 }) } else { pal.surface2 }, if on { pal.ink } else { pal.ink3 });
     } else if s.view == View::Services {
         if let Some(lines) = &s.detail {
             let top = s.detail_top.min(lines.len().saturating_sub(l.detail_lines()));
@@ -446,15 +484,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
                 }
             }
         }
-        let chosen = s.chosen();
-        let may = chosen.is_some_and(|c| c.1);
-        let up = chosen.is_some_and(|c| c.0.up());
-        let sure = |verb: &str, word: &'static str, long: &'static str| if s.asked != Some(verb) { word } else if l.action(0).w < 100.0 { "Confirm" } else { long };
-        for (i, (label, asked, on)) in [
-            (sure("restart", "Restart", "Confirm restart"), s.asked == Some("restart"), may),
-            (if up || s.asked == Some("stop") { sure("stop", "Stop", "Confirm stop") } else { "Start" }, s.asked == Some("stop"), may),
-            (if s.detail.is_some() { "Back" } else { "Details" }, false, chosen.is_some()),
-        ].into_iter().enumerate() {
+        for (i, (label, asked, on)) in s.actions(l.action(0).w < 100.0).into_iter().enumerate() {
             chip(cv, f, l.action(i), label, if !on { pal.surface2 } else if asked { mix(pal.surface2, ROSE, 0.34) } else { tint }, if on { pal.ink } else { pal.ink3 });
         }
     } else {

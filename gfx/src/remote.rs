@@ -23,7 +23,8 @@ pub enum Cmd {
     Close(App),
     EnsureOpen(App),
     /// Pointer and magnifier carried over from another session's desktop.
-    Carry { cursor: (i32, i32), zoom: u32 },
+    /// The pointer and the magnifier from the desktop before this one; `chosen`: on the sign-in screen just now.
+    Carry { cursor: (i32, i32), zoom: u32, chosen: bool },
     IdleReset,
     Render,
     UpdateCursor,
@@ -82,6 +83,10 @@ pub struct Outcome {
     pub media: u8,
     pub cursor: (i32, i32),
     pub zoom: u32,
+    /// The factor was chosen on the sign-in screen: it is for whoever signs in.
+    pub zoom_chosen: bool,
+    /// Top left corner of the part of the screen the magnifier shows.
+    pub view: (i32, i32),
     pub locked: bool,
     pub last_input: u64,
     /// The status line the test log shows after `Render`.
@@ -145,6 +150,8 @@ impl Wire for Key {
             Shift(d) => { w.u8(24); w.u8(*d as u8); }
             FocusMenus => { w.u8(25); }
             Copy => { w.u8(26); }
+            SwitchTab(b) => { w.u8(27); b.put(w); }
+            Notifications => { w.u8(28); }
         }
     }
     fn get(r: &mut R) -> Option<Self> {
@@ -154,7 +161,7 @@ impl Wire for Key {
             10 => Home, 11 => End, 12 => PageUp, 13 => PageDown, 14 => Delete, 15 => Ctrl(r.get()?), 16 => ToggleFind, 17 => Lock,
             18 => TaskManager, 19 => FocusShelf, 20 => CycleWindow(r.get()?), 21 => CloseWindow, 22 => MaximizeWindow, 23 => Zoom(r.get()?),
             24 => { use crate::desktop::Way as D; Shift(*[D::Up, D::Down, D::Left, D::Right, D::Home, D::End, D::PageUp, D::PageDown].get(r.u8()? as usize)?) }
-            25 => FocusMenus, 26 => Copy,
+            25 => FocusMenus, 26 => Copy, 27 => SwitchTab(r.get()?), 28 => Notifications,
             _ => return None,
         })
     }
@@ -166,10 +173,11 @@ impl Wire for Event {
             Event::Pointer { x, y } => { w.u8(1); x.put(w); y.put(w); }
             Event::Button(b) => { w.u8(2); b.put(w); }
             Event::Wheel(n) => { w.u8(3); n.put(w); }
+            Event::Held(k) => { w.u8(4); k.put(w); }
         }
     }
     fn get(r: &mut R) -> Option<Self> {
-        Some(match r.u8()? { 0 => Event::Key(r.get()?), 1 => Event::Pointer { x: r.get()?, y: r.get()? }, 2 => Event::Button(r.get()?), 3 => Event::Wheel(r.get()?), _ => return None })
+        Some(match r.u8()? { 0 => Event::Key(r.get()?), 1 => Event::Pointer { x: r.get()?, y: r.get()? }, 2 => Event::Button(r.get()?), 3 => Event::Wheel(r.get()?), 4 => Event::Held(r.get()?), _ => return None })
     }
 }
 
@@ -186,7 +194,7 @@ impl Wire for Cmd {
             Cmd::Resume { now_ms, fresh } => { w.u8(7); now_ms.put(w); fresh.put(w); }
             Cmd::Close(a) => { w.u8(8); a.put(w); }
             Cmd::EnsureOpen(a) => { w.u8(9); a.put(w); }
-            Cmd::Carry { cursor, zoom } => { w.u8(10); cursor.0.put(w); cursor.1.put(w); zoom.put(w); }
+            Cmd::Carry { cursor, zoom, chosen } => { w.u8(10); cursor.0.put(w); cursor.1.put(w); zoom.put(w); chosen.put(w); }
             Cmd::IdleReset => { w.u8(11); }
             Cmd::Render => { w.u8(12); }
             Cmd::UpdateCursor => { w.u8(13); }
@@ -221,7 +229,7 @@ impl Wire for Cmd {
             0 => Cmd::Init { w: r.get()?, h: r.get()?, boot_log: r.get()?, clock: r.get()? },
             1 => Cmd::Event(r.get()?), 2 => Cmd::Tick(r.get()?), 3 => Cmd::Print(r.get()?), 4 => Cmd::ShellEffects(r.get()?),
             5 => Cmd::SetClock(r.get()?), 6 => Cmd::Lock(r.get()?), 7 => Cmd::Resume { now_ms: r.get()?, fresh: r.get()? },
-            8 => Cmd::Close(r.get()?), 9 => Cmd::EnsureOpen(r.get()?), 10 => Cmd::Carry { cursor: (r.get()?, r.get()?), zoom: r.get()? },
+            8 => Cmd::Close(r.get()?), 9 => Cmd::EnsureOpen(r.get()?), 10 => Cmd::Carry { cursor: (r.get()?, r.get()?), zoom: r.get()?, chosen: r.get()? },
             11 => Cmd::IdleReset, 12 => Cmd::Render, 13 => Cmd::UpdateCursor, 14 => Cmd::PicRoom(r.get()?),
             15 => Cmd::Media { frame: r.get()?, pos_ms: r.get()?, playing: r.get()?, ended: r.get()?, presented: r.get()?, dropped: r.get()?,
                 levels: r.get()?, error: r.get()?, audio_failed: r.get()? },
@@ -253,12 +261,12 @@ impl Wire for Cmd {
 
 impl Wire for Outcome {
     fn put(&self, w: &mut W) {
-        self.redraw.put(w); self.rect.put(w); self.media.put(w); self.cursor.0.put(w); self.cursor.1.put(w); self.zoom.put(w);
+        self.redraw.put(w); self.rect.put(w); self.media.put(w); self.cursor.0.put(w); self.cursor.1.put(w); self.zoom.put(w); self.zoom_chosen.put(w); self.view.0.put(w); self.view.1.put(w);
         self.locked.put(w); self.last_input.put(w); self.status.put(w); self.trace.put(w); self.media_requests.put(w); self.damage.put(w);
         self.surface_addr.put(w); self.surface_events.put(w); self.wake.put(w); self.answer.put(w); self.layer.put(w); self.layer_addr.put(w);
     }
     fn get(r: &mut R) -> Option<Self> {
-        Some(Outcome { redraw: r.get()?, rect: r.get()?, media: r.get()?, cursor: (r.get()?, r.get()?), zoom: r.get()?, locked: r.get()?,
+        Some(Outcome { redraw: r.get()?, rect: r.get()?, media: r.get()?, cursor: (r.get()?, r.get()?), zoom: r.get()?, zoom_chosen: r.get()?, view: (r.get()?, r.get()?), locked: r.get()?,
             last_input: r.get()?, status: r.get()?, trace: r.get()?, media_requests: r.get()?, damage: r.get()?,
             surface_addr: r.get()?, surface_events: r.get()?, wake: r.get()?, answer: r.get()?, layer: r.get()?, layer_addr: r.get()? })
     }
@@ -290,7 +298,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::Resume { now_ms, fresh } => { d.resume(p, now_ms, fresh); Redraw::Full }
         Cmd::Close(a) => { d.close(a); Redraw::Full }
         Cmd::EnsureOpen(a) => { d.ensure_open(a, p); Redraw::Full }
-        Cmd::Carry { cursor, zoom } => { d.cursor = cursor; d.zoom = zoom; Redraw::None }
+        Cmd::Carry { cursor, zoom, chosen } => { d.carry(cursor, zoom, chosen); Redraw::None }
         Cmd::IdleReset => { d.idle_ms = 0; Redraw::None }
         Cmd::Render => {
             d.render();
@@ -337,6 +345,8 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
     o.redraw = redraw_code(redraw);
     o.cursor = d.cursor;
     o.zoom = d.zoom;
+    o.zoom_chosen = d.zoom_chosen();
+    o.view = d.view();
     o.locked = d.locked.is_some();
     o.last_input = d.last_input();
     o.trace = core::mem::take(&mut d.trace);
@@ -366,7 +376,7 @@ mod tests {
             Cmd::Init { w: 1280, h: 800, boot_log: vec!["[ ok ] boot".into()], clock: "Tue 10:00".into() },
             Cmd::Event(Event::Key(Key::Char('é'))), Cmd::Event(Event::Key(Key::Zoom(-1))), Cmd::Event(Event::Pointer { x: -3, y: 9 }),
             Cmd::Event(Event::Button(true)), Cmd::Event(Event::Wheel(-2)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),
-            Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3 }, Cmd::Render,
+            Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3, chosen: true }, Cmd::Render,
             Cmd::Media { frame: Some((2, 2)), pos_ms: 9, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },
             Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 }, Cmd::Outputs(alloc::vec![(1024, 768, 1, 0, 1, 0), (800, 600, 2, 1, 2, -200)]), Cmd::Outputs(Vec::new()), Cmd::MediaInfo(crate::provider::MediaInfo { title: "song.mp3".into(), video: String::new(), audio: "MP3".into(), output: "HD Audio, line out".into(), dur_ms: 5000 }), Cmd::GpuLayers(true), Cmd::GpuLayers(false), Cmd::NetState(0), Cmd::NetState(3),
             Cmd::SurfaceNotify { id: 3, text: "Saved\nnotes.txt".into() }, Cmd::ClipSet { id: 3, text: "a\nb".into() }, Cmd::ClipGet(3),
@@ -383,7 +393,7 @@ mod tests {
             let mut w2 = W::new(); back.put(&mut w2);
             assert_eq!(w.0, w2.0);
         }
-        let o = Outcome { redraw: 2, rect: Some((1, 2, 3, 4)), media: 1, cursor: (5, -6), zoom: 2, locked: true, last_input: 77,
+        let o = Outcome { redraw: 2, rect: Some((1, 2, 3, 4)), media: 1, cursor: (5, -6), zoom: 2, zoom_chosen: true, view: (40, -1), locked: true, last_input: 77,
             status: "s".into(), trace: vec!["t".into()], media_requests: vec![MediaCtl::Stop], damage: vec![(0, 0, 8, 8), (9, 9, 10, 10)],
             surface_addr: 0x1000, surface_events: vec![(3, 1, 'q' as u32, 0), (3, 3, 5, (-1i32) as u32)], wake: 12345, answer: "ok 1".into(), layer: Some((3, -40, 70, 600, 480)), layer_addr: 0x2000 };
         let mut w = W::new(); o.put(&mut w);

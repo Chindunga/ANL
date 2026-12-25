@@ -39,6 +39,10 @@ impl Sheet {
     }
     /// The first row on show.
     fn first(&self) -> usize { self.sel.saturating_sub(ROWS - 1) }
+    /// Where printer `i` is on a `w` x `h` screen; one that is not on show, where the panel is.
+    pub fn row_of(&self, w: f32, h: f32, i: usize) -> Rect {
+        match i.checked_sub(self.first()) { Some(slot) if slot < ROWS => row_rect(w, h, slot), _ => panel_rect(w, h) }
+    }
 }
 
 /// The panel in a `w` x `h` screen: always the same size, so what it covers never changes while it is up.

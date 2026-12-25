@@ -59,6 +59,16 @@ pub const DISABLED: u8 = 32;
 pub const OWN_NAME: u8 = 64;
 pub const OWN_VALUE: u8 = 128;
 
+/// Whether something is said for itself, not only when the keyboard comes to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Live {
+    #[default] No,
+    /// Its value goes on changing (a clock, a load): it is not said again for that.
+    Quiet,
+    /// It is said when it appears or changes, wherever the keyboard is in its window: what came of something.
+    Said,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     pub role: Role,
@@ -68,16 +78,18 @@ pub struct Node {
     pub bounds: Rect,
     /// (position, count) within its group, 1-based.
     pub pos: Option<(u32, u32)>,
+    pub live: Live,
     pub children: Vec<Node>,
 }
 
 impl Node {
     pub fn new(role: Role, name: impl Into<String>, bounds: Rect) -> Node {
-        Node { role, name: name.into(), value: String::new(), states: 0, bounds, pos: None, children: Vec::new() }
+        Node { role, name: name.into(), value: String::new(), states: 0, bounds, pos: None, live: Live::No, children: Vec::new() }
     }
     pub fn value(mut self, v: impl Into<String>) -> Node { self.value = v.into(); self }
     pub fn states(mut self, s: u8) -> Node { self.states |= s; self }
     pub fn pos(mut self, i: usize, n: usize) -> Node { self.pos = Some((i as u32 + 1, n as u32)); self }
+    pub fn live(mut self, l: Live) -> Node { self.live = l; self }
     pub fn child(mut self, c: Node) -> Node { self.children.push(c); self }
 
     /// The focused node (depth first; the deepest wins).
@@ -86,7 +98,33 @@ impl Node {
         (self.states & FOCUSED != 0).then_some(self)
     }
 
+    /// The windows and dialogs the focused node is in, the outermost first, and the tab of them that is open: what a person
+    /// hears before it when they come there.
+    pub fn way(&self) -> Vec<&Node> {
+        fn go<'a>(n: &'a Node, out: &mut Vec<&'a Node>) -> bool {
+            let Some(next) = n.children.iter().find(|c| c.count_focused() > 0) else { return n.states & FOCUSED != 0 };
+            if matches!(n.role, Role::Window | Role::Dialog) {
+                out.push(n);
+                if next.role != Role::Tab { out.extend(n.children.iter().find(|c| c.role == Role::Tab && c.states & SELECTED != 0)); }
+            }
+            go(next, out)
+        }
+        let mut out = Vec::new();
+        if go(self, &mut out) { out } else { Vec::new() }
+    }
+
+    /// What is said for itself in it.
+    pub fn messages(&self) -> Vec<&Node> {
+        let mut v: Vec<&Node> = self.children.iter().flat_map(|c| c.messages()).collect();
+        if self.live == Live::Said && !self.name.is_empty() { v.insert(0, self); }
+        v
+    }
+
     pub fn count_focused(&self) -> usize { (self.states & FOCUSED != 0) as usize + self.children.iter().map(|c| c.count_focused()).sum::<usize>() }
+
+    /// Where a text control's caret is, in that control: a label that says nothing.
+    pub fn caret(bounds: Rect) -> Node { Node::new(Role::Label, "", bounds) }
+    pub fn is_caret(&self) -> bool { self.role == Role::Label && self.name.is_empty() && self.value.is_empty() && self.children.is_empty() }
 
     pub fn find(&self, role: Role, name: &str) -> Option<&Node> {
         if self.role == role && self.name == name { return Some(self); }
@@ -119,6 +157,10 @@ impl Node {
     pub fn announce(&self, l: &Locale) -> String { self.said(l, 0) }
     /// The same for the log: without what is the person's content.
     pub fn announce_logged(&self, l: &Locale) -> String { self.said(l, self.states) }
+    /// The same as far as it is compared with what was said last: a value that goes on changing does not count.
+    pub fn announce_same(&self, l: &Locale) -> String { self.said(l, if self.live == Live::Quiet { OWN_VALUE } else { 0 }) }
+    /// A message, without its role.
+    pub fn announce_message(&self) -> String { if self.value.is_empty() { self.name.clone() } else { format!("{}: {}", self.name, self.value) } }
     fn said(&self, l: &Locale, without: u8) -> String {
         let mut parts: Vec<String> = Vec::new();
         if !self.name.is_empty() && without & OWN_NAME == 0 { parts.push(self.name.clone()); }

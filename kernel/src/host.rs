@@ -336,6 +336,7 @@ impl Host for Kernel {
         }
         Ok(String::from(keyboard::layout().name()))
     }
+    fn key_repeat(&mut self, pace: u8) -> Result<(), String> { keyboard::set_repeat(pace); Ok(()) }
     fn locale(&mut self, tag: Option<&str>) -> Result<String, String> {
         if let Some(t) = tag {
             let l = aurora_gfx::intl::find(t).ok_or_else(|| format!("no locale {}", t))?;

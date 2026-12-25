@@ -37,7 +37,7 @@ fn desktop(p: &mut System) -> Desktop {
         include_bytes!("../../assets/fonts/JetBrainsMono-Regular-sub.ttf"));
     let mut d = Desktop::new(1280, 800, fonts, p, Vec::new(), "08:30".into());
     d.handle(Event::Key(Key::TaskManager), p);
-    for _ in 0..3 { d.handle(Event::Key(Key::Tab), p); }
+    for _ in 0..3 { d.handle(Event::Key(Key::SwitchTab(false)), p); }
     assert_eq!(d.trace.last().map(String::as_str), Some("tasks: services (2 listed)"));
     d
 }

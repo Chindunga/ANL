@@ -1,0 +1,110 @@
+//! What changes on the screen is reported: whatever a person and programs do, in any order, every changed pixel is in a
+//! region the desktop hands over, and what it composes in parts is what it would compose whole. Otherwise a screen
+//! would keep pieces of what was there before.
+use aurora_gfx::compositor::Side;
+use aurora_gfx::desktop::{Out, Way};
+use aurora_gfx::provider::{ElevateReq, PromptReq};
+use aurora_gfx::{App, Desktop, Event, Key};
+mod common;
+use common::fonts;
+#[path = "common/full.rs"]
+mod full;
+use full::Full;
+
+/// Numbers that look random and are the same every time.
+struct Dice(u64);
+impl Dice {
+    fn roll(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % n
+    }
+}
+
+const APPS: [App; 7] = [App::Files, App::Terminal, App::Notes, App::Settings, App::TaskManager, App::Software, App::Player];
+const KEYS: [Key; 34] = [
+    Key::Char('a'), Key::Char('s'), Key::Char(' '), Key::Char('1'), Key::Backspace, Key::Enter, Key::Escape, Key::Up, Key::Down, Key::Left, Key::Right, Key::Tab, Key::Tab, Key::BackTab,
+    Key::Home, Key::End, Key::PageUp, Key::PageDown, Key::Delete, Key::Ctrl('f'), Key::Ctrl('a'), Key::ToggleFind, Key::TaskManager, Key::FocusShelf, Key::FocusMenus, Key::Copy,
+    Key::CycleWindow(false), Key::CycleWindow(true), Key::CloseWindow, Key::MaximizeWindow, Key::SwitchTab(false), Key::Notifications, Key::Shift(Way::Down), Key::Shift(Way::Left),
+];
+
+/// Does one thing, and says what.
+fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String {
+    let (w, h) = (d.total_w(), 800);
+    match dice.roll(40) {
+        0..=13 => { let k = KEYS[dice.roll(KEYS.len())]; d.handle(Event::Key(k), p); format!("{k:?}") }
+        14..=17 => { let (x, y) = (dice.roll(w) as i32, dice.roll(h) as i32); d.handle(Event::Pointer { x, y }, p); format!("pointer {x},{y}") }
+        18..=22 => {
+            // Something to press, as the reader knows it: windows, their buttons, the bar, the shelf.
+            fn all(n: &aurora_gfx::a11y::Node, out: &mut Vec<aurora_gfx::desktop::Rect>) { out.push(n.bounds); for c in &n.children { all(c, out); } }
+            let mut v = Vec::new(); all(&d.a11y_tree(), &mut v);
+            let r = v[dice.roll(v.len())];
+            let (x, y) = if dice.roll(3) == 0 { (r.x + r.w * 0.5, r.y + 12.0) } else { (r.x + r.w * 0.5, r.y + r.h * 0.5) };
+            d.handle(Event::Pointer { x: x as i32, y: y as i32 }, p); d.handle(Event::Button(true), p);
+            let drag = dice.roll(4) == 0;
+            if drag { d.render(); d.handle(Event::Pointer { x: x as i32 + dice.roll(300) as i32 - 150, y: y as i32 + dice.roll(200) as i32 - 100 }, p); d.render(); }
+            d.handle(Event::Button(false), p);
+            format!("click {x:.0},{y:.0}{}", if drag { " dragged" } else { "" })
+        }
+        23 => { let n = dice.roll(9) as i32 - 4; d.handle(Event::Wheel(n), p); format!("wheel {n}") }
+        24..=25 => { let n = dice.roll(90); d.notify(&format!("Note {n}"), &"some words ".repeat(1 + n % 7), n % 3 == 0); "notify".into() }
+        26..=30 => { *now += [10, 100, 400, 1000, 5000][dice.roll(5)]; d.tick(*now, p); "tick".into() }
+        31 => { let a = APPS[dice.roll(APPS.len())]; d.ensure_open(a, p); format!("open {a:?}") }
+        32 => { let a = APPS[dice.roll(APPS.len())]; d.close(a); format!("close {a:?}") }
+        33 => { d.set_clock(format!("Fri 1 Jan  {:02}:{:02}", dice.roll(24), dice.roll(60))); "clock".into() }
+        34 => { let n = dice.roll(5) as u8; d.set_net(n); format!("net {n}") }
+        35..=36 => {
+            let id = 7 + dice.roll(3) as u32;
+            match dice.roll(7) {
+                0..=1 => { d.surface_new(id, 200 + dice.roll(200), 120 + dice.roll(100), "Pad"); "program window".into() }
+                2..=3 => { d.surface_commit(id); "program frame".into() }
+                4 => { d.surface_title(id, &format!("Pad {}", dice.roll(100))); "program title".into() }
+                5 => { d.surface_resize(id, 180 + dice.roll(200), 120 + dice.roll(100)); "program size".into() }
+                _ => { d.surface_gone(id); "program gone".into() }
+            }
+        }
+        37 => {
+            let (k, v) = [("text", "100"), ("text", "130"), ("contrast", "on"), ("contrast", "off"), ("reader", "on"), ("reader", "off"), ("motion", "reduce"), ("motion", "full"), ("zoom", "2"), ("zoom", "1"), ("locale", "de-DE"), ("locale", "en-US"), ("locale", "ar-EG")][dice.roll(13)];
+            d.access_command(k, v); format!("{k} {v}")
+        }
+        38 => match dice.roll(3) {
+            0 => { p.question = Some(PromptReq { app: "paint".into(), perm: 1, what: "/home/alice/x".into() }); "asks".into() }
+            1 => { p.rights = Some(ElevateReq { program: "tool".into(), pid: 9, user: "alice".into(), reason: "to help".into() }); "asks for rights".into() }
+            _ => { p.question = None; p.rights = None; "asks no more".into() }
+        },
+        _ => match dice.roll(4) {
+            0 => { let o = [Out { w: 640, h: 480, side: Side::Right, of: 0, id: 2, along: 0 }]; let n = dice.roll(2); d.set_outputs(&o[..n]).expect("fits"); format!("{n} more screens") }
+            1 => { d.set_theme(dice.roll(2) == 0); "theme".into() }
+            _ => { d.print(&["a line".into(), "another".into()]); "print".into() }
+        },
+    }
+}
+
+/// `DAMAGE_RUNS=200` looks longer (about two seconds each).
+#[test]
+fn every_changed_pixel_is_reported() {
+    let runs = std::env::var("DAMAGE_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(6u64);
+    let mut wrong: std::collections::BTreeMap<String, usize> = Default::default();
+    for seed in 1..=runs {
+        let (mut dice, p, mut now) = (Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), &mut Full::default(), 1000u64);
+        let mut d = Desktop::new(1280, 800, fonts(), p, Vec::new(), "08:30".into());
+        d.set_verify(true);
+        d.render();
+        d.take_damage();
+        let mut last: Vec<String> = Vec::new();
+        for step in 0..400 {
+            if d.status().contains("locked=true") { break; }
+            last.push(act(&mut d, p, &mut dice, &mut now));
+            if dice.roll(4) == 0 { continue; } // two things in one frame
+            d.trace.clear();
+            d.render();
+            d.take_damage();
+            for t in d.trace.iter().filter(|t| t.contains("changed outside") || t.contains("differ from a full composition")) {
+                let n = last.len().saturating_sub(4);
+                *wrong.entry(format!("{} | {t} | run {seed} step {step} | {}", last[n..].join(", "), d.status())).or_default() += 1;
+            }
+            if last.len() > 40 { last.drain(..20); }
+        }
+    }
+    for (w, n) in wrong.iter().take(60) { println!("{n}x {w}"); }
+    assert!(wrong.is_empty(), "{} frames left something on the screen", wrong.values().sum::<usize>());
+}

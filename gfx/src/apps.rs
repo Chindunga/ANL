@@ -232,6 +232,24 @@ fn term_view(f: &mut Fonts, t: &TermState, w: f32, h: f32) -> TermView {
     TermView { show: end.saturating_sub(shown)..end, rows, input, cols, adv }
 }
 
+/// The row of the command line the caret is in, and how far along: the prompt and the typed characters before it,
+/// wrapped like the line. At the very end of a full row it stays after the last character.
+fn term_caret(t: &TermState, v: &TermView) -> (usize, usize) {
+    let at = t.prompt.chars().count() + t.input[..t.cursor.min(t.input.len())].chars().count();
+    let (c, last) = (v.cols.max(1), v.input.len().max(1) - 1);
+    if at / c > last { (last, at - last * c) } else { (at / c, at % c) }
+}
+
+/// Where the caret shows in a Terminal window `w` x `h`, or the written line `line`; None when it is scrolled away.
+pub fn term_spot(f: &mut Fonts, t: &TermState, w: f32, h: f32, line: Option<u64>) -> Option<Rect> {
+    let v = term_view(f, t, w, h);
+    let (row, x, wide) = match line {
+        Some(n) => { let k = v.rows.iter().position(|r| r.line == n)?; (k, 0.0, v.rows[k].text.chars().count() as f32 * v.adv) }
+        None => { let (row, col) = term_caret(t, &v); (v.rows.len() + row, col as f32 * v.adv, v.adv) }
+    };
+    v.show.contains(&row).then(|| Rect::new(TERM_LEFT + x, TERM_TOP - 13.0 + (row - v.show.start) as f32 * TERM_LINE, wide, TERM_LINE))
+}
+
 /// The place in the Terminal's text nearest to (`x`, `y`) in its window; `whole`: the character under it, not the gap
 /// between two. On the command line and below it, the end of the text.
 pub fn term_at(f: &mut Fonts, t: &TermState, w: f32, h: f32, x: f32, y: f32, whole: bool) -> TermPos {
@@ -297,6 +315,7 @@ pub fn terminal(cv: &mut Canvas, f: &mut Fonts, t: &TermState, user: &str, accen
     let mut by = TERM_TOP;
     let lx = TERM_LEFT;
     let plen = t.prompt.chars().count();
+    let (row, col) = term_caret(t, &v);
     for idx in v.show {
         if idx >= v.rows.len() {
             let k = idx - v.rows.len();
@@ -309,12 +328,6 @@ pub fn terminal(cv: &mut Canvas, f: &mut Fonts, t: &TermState, user: &str, accen
             } else {
                 f.draw(cv, Face::Mono, T_MONO, lx, by, part, WHITE, 1.0, 0.0);
             }
-            // The caret stands at the cursor: the prompt and the typed characters before it, wrapped like the line.
-            let at = plen + t.input[..t.cursor.min(t.input.len())].chars().count();
-            let c = v.cols.max(1);
-            let last = v.input.len() - 1;
-            // At the very end of a full row the caret stays after its last character.
-            let (row, col) = if at / c > last { (last, at - last * c) } else { (at / c, at % c) };
             if k == row {
                 let cx = lx + col as f32 * v.adv + 1.0;
                 cv.fill_rect(cx as i32, (by - 12.0) as i32, 8, 15, accent, 0.85);
@@ -364,6 +377,8 @@ pub fn terminal(cv: &mut Canvas, f: &mut Fonts, t: &TermState, user: &str, accen
 
 pub struct FilesState {
     pub path: String,
+    /// The folders on the way to it and itself, as the title bar names them, and where they are.
+    pub trail: Vec<(String, Rect)>,
     pub items: Vec<Item>,
     pub sel: Option<usize>,
     pub error: Option<String>,
@@ -393,6 +408,8 @@ pub const RAIL_SEARCH: (f32, f32, f32, f32) = (12.0, 54.0, RAIL_W - 24.0, 30.0);
 /// One sidebar row in window-local coordinates.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RailRow { pub section: Option<&'static str>, pub name: String, pub path: String, pub icon: u8, pub y: f32, pub h: f32 }
+
+impl RailRow { pub fn rect(&self) -> Rect { Rect::new(10.0, self.y, RAIL_W - 20.0, self.h - 2.0) } }
 
 /// Every rail row for a window `h` high. Devices share what room is left
 /// below SHARED (rows shrink to 24 px, then the rest are left out).
@@ -542,6 +559,15 @@ pub fn crumbs(path: &str, home: &str, devs: &[Vol]) -> Vec<(String, String)> {
 
 pub const CRUMB_X: f32 = RAIL_W + 92.0;
 pub const CRUMB_GAP: f32 = 26.0;
+
+/// The button to the folder this one is in.
+pub fn up_button() -> Rect { Rect::new(RAIL_W + 16.0, TITLE_H * 0.5 - 14.0, 30.0, 28.0) }
+
+/// The breadcrumbs for the reader and for clicks: what each is called, and where it is.
+pub fn trail(f: &mut Fonts, path: &str, home: &str, devs: &[Vol]) -> Vec<(String, Rect)> {
+    let spans = crumb_spans(f, path, home, devs);
+    crumbs(path, home, devs).into_iter().zip(spans).map(|((name, _), (a, b, _))| (name, Rect::new(a - 4.0, TITLE_H * 0.5 - 13.0, b - a + 8.0, 26.0))).collect()
+}
 
 /// x ranges of the breadcrumb segments (window-local).
 pub fn crumb_spans(f: &mut Fonts, path: &str, home: &str, devs: &[Vol]) -> Vec<(f32, f32, String)> {
@@ -752,7 +778,9 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
 
 // ---------------------------------------------------------------- Notes
 
-pub struct NotesState { pub path: String, pub text: String, pub note: String, pub scroll: usize }
+/// `line`: the one the screen reader is at (it goes through all of them; without it only `scroll` moves).
+#[derive(Default)]
+pub struct NotesState { pub path: String, pub text: String, pub note: String, pub scroll: usize, pub line: usize }
 
 /// Another program's window: a title bar, then its surface's pixels (`w` x `h`, row by row).
 pub fn client(cv: &mut Canvas, f: &mut Fonts, title: &str, px: &[u32], w: usize, h: usize, pal: &Pal) {
@@ -843,6 +871,9 @@ pub struct SettingsState { pub rows: Vec<(String, String)>, pub page: usize, pub
     pub backups: crate::sysui::BackupsState,
     /// Settings > Wi-Fi.
     pub wifi: crate::sysui::WifiPage }
+
+/// A row of Settings > About.
+pub fn about_row_rect(w: f32, i: usize) -> Rect { Rect::new(20.0, TITLE_H + 156.0 + i as f32 * 34.0, w - 40.0, 34.0) }
 
 pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);

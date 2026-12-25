@@ -8,21 +8,15 @@ use x86_64::instructions::interrupts::without_interrupts;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// Screen magnifier: factor (1 = off) and the pointer it follows, set by the desktop loop before it presents.
+/// Screen magnifier: factor (1 = off) and the top left corner (x << 16 | y) of what it shows, as the desktop says
+/// (`Desktop::view`); set by the desktop loop before it presents.
 static ZOOM: AtomicU32 = AtomicU32::new(1);
-static FOCUS: AtomicU32 = AtomicU32::new(0);
+static VIEW: AtomicU32 = AtomicU32::new(0);
 
 /// Sets the magnifier. Returns true when the factor changed (the caller presents the whole screen).
-pub fn set_view(zoom: u32, x: i32, y: i32) -> bool {
-    FOCUS.store(((x.max(0) as u32) << 16) | (y.max(0) as u32 & 0xFFFF), Ordering::Relaxed);
+pub fn set_view(zoom: u32, (x, y): (i32, i32)) -> bool {
+    VIEW.store(((x.clamp(0, 0xFFFF) as u32) << 16) | y.clamp(0, 0xFFFF) as u32, Ordering::Relaxed);
     ZOOM.swap(zoom.max(1), Ordering::Relaxed) != zoom.max(1)
-}
-
-/// Top-left corner of the magnified part of the screen. The point under the pointer is shown where it is, so
-/// the pointer and clicks need no translation: origin = p - p / zoom.
-pub fn zoom_origin(z: usize, w: usize, h: usize, x: usize, y: usize) -> (usize, usize) {
-    let (x, y) = (x.min(w.saturating_sub(1)), y.min(h.saturating_sub(1)));
-    ((x - x / z).min(w - w / z), (y - y / z).min(h - h / z))
 }
 
 pub struct Framebuffer { pub ptr: *mut u32, pub w: usize, pub h: usize, pub stride: usize, pub rgb: bool, pub shadow: bool }
@@ -213,13 +207,14 @@ impl Framebuffer {
         if self.shadow { damage(x0, y0, x1, y1); }
     }
 
-    /// The whole screen, enlarged `z` times (nearest neighbour) around the pointer. Any change moves the view
-    /// with the pointer, so every present redraws all of it.
+    /// The whole screen, enlarged `z` times (nearest neighbour), from the view's corner on. The view can move with
+    /// every frame, so each one redraws all of it.
     fn present_zoomed(&self, cv: &Canvas, z: usize) {
         let (w, h) = (self.w.min(cv.w), self.h.min(cv.h));
         if w == 0 || h == 0 { return; }
-        let f = FOCUS.load(Ordering::Relaxed) as usize;
-        let (ox, oy) = zoom_origin(z, w, h, f >> 16, f & 0xFFFF);
+        // The corner comes from the desktop's process: never so far that the last row or column were past the screen.
+        let v = VIEW.load(Ordering::Relaxed) as usize;
+        let (ox, oy) = ((v >> 16).min(w - w.div_ceil(z)), (v & 0xFFFF).min(h - h.div_ceil(z)));
         for y in 0..h {
             let src = &cv.px[(oy + y / z) * cv.w + ox..];
             let dst = self.row(0, y, w);

@@ -1,0 +1,455 @@
+//! The controls of the system's own windows, as the keyboard and the screen reader know them: which there are, what they
+//! are called and where they are. Tab goes from one to the next, Enter or Space presses the one the keyboard is on, and a
+//! press lands where a click in its middle would, so what is said, what is outlined and what happens cannot differ.
+//!
+//! Lists and text keep the keys they have in their window; every other control is a button or a row of choices.
+use super::*;
+use crate::a11y::{Live, Node, Role, CHECKED, DISABLED, FOCUSED, OWN_VALUE, SELECTED, UNCHECKED};
+
+/// The tabs across the top of a window, and what a window is about: where the keyboard is until it is moved.
+const TABS: u8 = 0;
+const MAIN: u8 = 1;
+/// Other controls of a window, in no order. Settings > Permissions counts its switches from the last one.
+const SEARCH: u8 = 2;
+const SORT: u8 = 3;
+const PLACES: u8 = 4;
+const UP: u8 = 5;
+const PATH: u8 = 6;
+const PRINT: u8 = 7;
+const EDIT: u8 = 8;
+const FIRST: u8 = 9;
+const SECOND: u8 = 10;
+const THIRD: u8 = 11;
+const NEXT: u8 = 12;
+const PREVIOUS: u8 = 13;
+const ABOUT: u8 = 14;
+const SCOPE: u8 = 15;
+const BACK: u8 = 16;
+const SWITCHES: u8 = 32;
+
+/// Where the keyboard is in a window: a control, the item of it, and whether to outline it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct At { pub id: Option<u8>, pub item: usize, pub ring: bool }
+
+/// What the keys do on a control.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// Enter or Space presses it.
+    Button,
+    /// The arrow keys go through its items; Enter or Space presses the one they are at.
+    Items(usize),
+    /// The arrow keys press the item they come to: tabs.
+    Pick(usize),
+    /// The window's own keys.
+    Own,
+    /// It is said and never stopped at.
+    Said,
+}
+
+/// A control: one node, or a list's items without a list around them (tabs). Its places are in its window.
+struct Control { id: u8, kind: Kind, nodes: Vec<Node> }
+
+impl Control {
+    fn new(id: u8, kind: Kind, node: Node) -> Control { Control { id, kind, nodes: alloc::vec![node] } }
+    fn button(id: u8, name: impl Into<String>, r: Rect, on: bool) -> Control { Control::new(id, Kind::Button, Node::new(Role::Button, name, r).states(if on { 0 } else { DISABLED })) }
+    /// What a window says about what was done, when it changes.
+    fn message(text: &str, r: Rect) -> Control { Control::new(0, Kind::Said, Node::new(Role::Status, text, r).live(Live::Said)) }
+    fn items(&mut self) -> &mut [Node] { if self.nodes.len() == 1 && !self.nodes[0].children.is_empty() { &mut self.nodes[0].children } else { &mut self.nodes } }
+    fn stops(&self) -> bool { self.kind != Kind::Said && self.nodes.iter().any(|n| n.states & DISABLED == 0) }
+    /// The keyboard is on it: where in it.
+    fn focus(&mut self) {
+        match self.kind {
+            Kind::Button => self.nodes[0].states |= FOCUSED,
+            Kind::Items(i) | Kind::Pick(i) => {
+                let items = self.items();
+                let last = items.len().saturating_sub(1);
+                if let Some(n) = items.get_mut(i.min(last)) { n.states |= FOCUSED; }
+            }
+            // Its item says so, or else it is all of it.
+            Kind::Own => if self.nodes.iter().all(|n| n.count_focused() == 0) { if let Some(n) = self.nodes.first_mut() { n.states |= FOCUSED; } },
+            Kind::Said => {}
+        }
+    }
+    fn blur(&mut self) {
+        fn off(n: &mut Node) { n.states &= !FOCUSED; n.children.iter_mut().for_each(off); }
+        self.nodes.iter_mut().for_each(off);
+    }
+}
+
+/// `n` of `m` in a list, on where the keyboard is.
+fn row(name: impl Into<String>, r: Rect, i: usize, n: usize, on: bool) -> Node {
+    Node::new(Role::ListItem, name, r).pos(i, n).states(if on { SELECTED | FOCUSED } else { 0 })
+}
+
+fn tabs<'a>(names: impl Iterator<Item = &'a str>, n: usize, at: usize, place: impl Fn(usize) -> Rect) -> Control {
+    Control { id: TABS, kind: Kind::Pick(at), nodes: names.enumerate().map(|(i, name)| Node::new(Role::Tab, name, place(i)).pos(i, n).states(if i == at { SELECTED } else { 0 })).collect() }
+}
+
+impl Desktop {
+    /// The controls of window `i`, in the order Tab goes through them. A program describes its own, and the Terminal has
+    /// one.
+    fn controls(&self, i: usize) -> Vec<Control> {
+        let (w, h) = (self.wins[i].r.w, self.wins[i].r.h);
+        let at = self.wins[i].at.item;
+        let below = Rect::new(8.0, TITLE_H, w - 16.0, h - TITLE_H - 8.0);
+        let mut v = Vec::new();
+        match self.wins[i].app {
+            App::Files => {
+                let s = &self.files;
+                let area = Rect::new(RAIL_W + 4.0, TITLE_H, w - RAIL_W - 12.0, h - TITLE_H - 8.0);
+                v.push(Control::button(UP, "Enclosing Folder", apps::up_button(), s.path != "/"));
+                // The folders on the way to this one.
+                let way = s.trail.len().saturating_sub(1);
+                if way > 0 {
+                    let path = s.trail.iter().take(way).enumerate().fold(Node::new(Role::List, "Path", area), |l, (k, (name, r))| l.child(Node::new(Role::ListItem, name.clone(), *r).pos(k, way)));
+                    v.push(Control::new(PATH, Kind::Items(at), path));
+                }
+                if s.printable().is_some() { v.push(Control::button(PRINT, "Print", printsheet::title_button(w), true)); }
+                let (x, y, sw, sh) = apps::RAIL_SEARCH;
+                v.push(Control::button(SEARCH, "Search", Rect::new(x, y, sw, sh), true));
+                let rows = apps::rail_rows(&s.devices, h);
+                let n = rows.len();
+                let places = rows.iter().enumerate().fold(Node::new(Role::List, "Places", Rect::new(8.0, apps::RAIL_TOP, RAIL_W - 16.0, h - apps::RAIL_TOP)), |l, (k, r)| {
+                    let here = apps::expand(&r.path, &self.home) == s.path;
+                    l.child(Node::new(Role::ListItem, r.name.clone(), r.rect()).pos(k, n).states(if here { SELECTED } else { 0 }))
+                });
+                v.push(Control::new(PLACES, Kind::Items(at), places));
+                let geo = apps::files_layout(&s.items, w, h, s.scroll);
+                let mut list = Node::new(Role::List, s.path.clone(), area);
+                for (k, it) in s.items.iter().enumerate().take(200) {
+                    let r = geo.slots.iter().find(|s| s.item == k).map_or(area, |s| Rect::new(s.x, s.y, s.w, s.h));
+                    list = list.child(row(it.name.clone(), r, k, s.items.len(), s.sel == Some(k)).value(if it.folder { "folder" } else { "" }));
+                }
+                v.push(Control::new(MAIN, Kind::Own, list));
+            }
+            App::Notes => {
+                let s = &self.notes;
+                if !s.path.is_empty() {
+                    v.push(Control::button(EDIT, "Edit", printsheet::edit_button(w), true));
+                    v.push(Control::button(PRINT, "Print", printsheet::title_button(w), true));
+                }
+                // The line at the top is read; it is the person's.
+                let at = if self.access.reader { s.line } else { s.scroll };
+                let (n, line) = (s.text.lines().count().max(1), s.text.lines().nth(at).unwrap_or(""));
+                let name = s.path.rsplit('/').next().unwrap_or("");
+                v.push(Control::new(MAIN, Kind::Own, Node::new(Role::TextField, name, below).value(line).states(OWN_VALUE).pos(at.min(n - 1), n)));
+            }
+            App::Player => self.player_controls(w, h, &mut v),
+            App::Settings => self.settings_controls(w, h, at, &mut v),
+            App::Software => self.software_controls(w, h, at, &mut v),
+            App::TaskManager => self.task_controls(w, h, at, &mut v),
+            App::Terminal | App::Client(_) => {}
+        }
+        v
+    }
+
+    fn player_controls(&self, w: f32, h: f32, v: &mut Vec<Control>) {
+        let s = &self.player;
+        let (x, y) = apps::player_button(w, h);
+        let title = if s.title.is_empty() { "Nothing is open" } else { &s.title };
+        v.push(Control::new(MAIN, Kind::Button, Node::new(Role::Button, if s.playing { "Pause" } else { "Play" }, Rect::new(x - 24.0, y - 24.0, 48.0, 48.0)).value(title)));
+        let (tx, ty, tw) = apps::player_track(w, h);
+        v.push(Control::new(0, Kind::Said, Node::new(Role::Status, "Position", Rect::new(tx, ty - 8.0, tw, 24.0)).value(format!("{} of {}", apps::fmt_time(s.pos_ms), apps::fmt_time(s.dur_ms)))));
+        if let Some(e) = &s.error { v.push(Control::message(e, Rect::new(tx, ty - 8.0, tw, 24.0))); }
+    }
+
+    fn settings_controls(&self, w: f32, h: f32, at: usize, v: &mut Vec<Control>) {
+        let s = &self.settings;
+        let below = Rect::new(12.0, TITLE_H + 38.0, w - 24.0, h - TITLE_H - 46.0);
+        let foot = Rect::new(16.0, h - 32.0, w - 32.0, 24.0);
+        v.push(tabs((0..sysui::SETTINGS_PAGES.len()).map(crate::theme::page_name), sysui::SETTINGS_PAGES.len(), s.page, sysui::settings_tab));
+        let list = |name: &str| Node::new(Role::List, name, below);
+        match s.page {
+            0 => {
+                let n = s.rows.len();
+                let rows = s.rows.iter().enumerate().fold(list("About this system"), |l, (k, (name, value))| l.child(Node::new(Role::ListItem, name.clone(), apps::about_row_rect(w, k)).value(value.clone()).live(Live::Quiet).pos(k, n)));
+                if n > 0 { v.push(Control::new(ABOUT, Kind::Items(at), rows)); }
+            }
+            1 => {
+                let p = &s.perms;
+                let (n, cap) = (p.rows.len(), sysui::perm_capacity(h));
+                let rows = p.rows.iter().enumerate().fold(list("Apps"), |l, (k, r)| {
+                    let place = if (p.top..p.top + cap).contains(&k) { sysui::perm_row_rect(w, h, k - p.top) } else { below };
+                    l.child(row(r.title.clone(), place, k, n, k == p.sel).value(sysui::perm_kind(r)))
+                });
+                v.push(Control::new(MAIN, Kind::Own, rows));
+                let Some(r) = p.rows.get(p.sel).filter(|r| !r.locked && r.group == PermGroup::Installed) else { return };
+                for (k, q) in sysui::declared(r.declared).iter().enumerate().take(sysui::perm_shown(h)) {
+                    let (blocked, forced) = (r.deny & q.0 != 0, r.allow & q.0 != 0);
+                    let on = !blocked && (forced || r.user & q.0 != 0);
+                    if self.admin {
+                        let everyone = Node::new(Role::Choice, format!("{} for everyone", q.title()), sysui::perm_chip_rect(w, h, k)).value(if blocked { "Blocked" } else if forced { "Allowed" } else { "Ask" });
+                        v.push(Control::new(SWITCHES + 2 * k as u8, Kind::Button, everyone));
+                    }
+                    let mine = Node::new(Role::CheckBox, q.title(), sysui::perm_toggle_rect(w, h, k)).value(if blocked { "blocked by the administrator" } else if forced { "allowed by the administrator" } else { "" });
+                    v.push(Control::new(SWITCHES + 2 * k as u8 + 1, Kind::Button, mine.states(if on { CHECKED } else { UNCHECKED } | if blocked || forced { DISABLED } else { 0 })));
+                }
+                if !p.msg.is_empty() { v.push(Control::message(&p.msg, foot)); }
+            }
+            2 => {
+                let lk = &s.look;
+                let vals = [String::from(if self.dark { "Dark" } else { "Light" }), String::from(WALLPAPERS[lk.wall]), String::from(lk.accent.map_or("Auto", |a| PRISM[a].0))];
+                // Each is where its current choice is.
+                let place = [sysui::mode_rect(self.dark as usize), sysui::wall_rect(lk.wall), sysui::swatch_rect(lk.accent.map_or(0, |a| a + 1))];
+                let nodes = ["Mode", "Wallpaper", "Accent"].iter().zip(vals).enumerate()
+                    .map(|(k, (name, val))| Node::new(Role::Slider, *name, place[k]).value(val).pos(k, 3).states(if lk.sel == k { FOCUSED } else { 0 })).collect();
+                v.push(Control { id: MAIN, kind: Kind::Own, nodes });
+            }
+            3 => {
+                v.push(Control::new(0, Kind::Said, Node::new(Role::Status, sysui::status_summary(&s.health), below)));
+                let n = s.health.len();
+                let rows = s.health.iter().enumerate().fold(list("Status"), |l, (k, r)| {
+                    let value = if r.fix.is_empty() { r.state.clone() } else { format!("{}. {}", r.state, r.fix) };
+                    l.child(Node::new(Role::ListItem, r.area.clone(), sysui::status_row_rect(w, k)).value(value).pos(k, n))
+                });
+                if n > 0 { v.push(Control::new(ABOUT, Kind::Items(at), rows)); }
+            }
+            4 => {
+                let n = s.access.len();
+                let nodes = s.access.iter().enumerate().map(|(k, (label, value, sw))| {
+                    let (role, st) = match sw { Some(true) => (Role::CheckBox, CHECKED), Some(false) => (Role::CheckBox, UNCHECKED), None => (Role::Slider, 0) };
+                    Node::new(role, label.clone(), sysui::access_row_rect(w, k)).value(value.clone()).pos(k, n).states(st | if k == s.access_sel { FOCUSED } else { 0 })
+                }).collect();
+                v.push(Control { id: MAIN, kind: Kind::Own, nodes });
+            }
+            5 => {
+                let b = &s.backups;
+                let (now, restore) = sysui::backup_buttons(w);
+                let status: Vec<&str> = b.status.iter().map(|l| l.trim()).collect();
+                v.push(Control::new(0, Kind::Said, Node::new(Role::Status, if status.is_empty() { String::from("No answer from the backup service.") } else { status.join(", ") }, below)));
+                v.push(Control::button(FIRST, "Back up now", now, self.admin));
+                v.push(Control::button(SECOND, "Restore home folder", restore, !b.snaps.is_empty()));
+                let (n, cap) = (b.snaps.len(), sysui::snap_capacity(h));
+                let top = b.sel.saturating_sub(cap.saturating_sub(1));
+                let rows = b.snaps.iter().enumerate().fold(list("Snapshots"), |l, (k, sn)| {
+                    let place = if (top..top + cap).contains(&k) { sysui::snap_row_rect(w, k - top) } else { below };
+                    l.child(row(format!("Snapshot {}, {}", sn.n, sn.when), place, k, n, k == b.sel).value(format!("{} files", sn.files)))
+                });
+                if n > 0 { v.push(Control::new(MAIN, Kind::Own, rows)); }
+                if !b.msg.is_empty() { v.push(Control::message(&b.msg, foot)); }
+            }
+            _ => {
+                let k = &s.wifi;
+                let (disc, forget) = sysui::wifi_buttons(w);
+                v.push(Control::new(0, Kind::Said, Node::new(Role::Status, k.status.clone(), below)));
+                v.push(Control::button(FIRST, "Disconnect", disc, k.status.starts_with("Connected")));
+                v.push(Control::button(SECOND, "Forget selected network", forget, !k.known.is_empty()));
+                let (n, cap) = (k.known.len(), sysui::wifi_capacity(h));
+                let top = k.sel.saturating_sub(cap.saturating_sub(1));
+                let rows = k.known.iter().enumerate().fold(list("Remembered networks"), |l, (j, (name, kind))| {
+                    let place = if (top..top + cap).contains(&j) { sysui::wifi_row_rect(w, j - top) } else { below };
+                    l.child(row(name.clone(), place, j, n, j == k.sel).value(kind.clone()))
+                });
+                if n > 0 { v.push(Control::new(MAIN, Kind::Own, rows)); }
+                if !k.msg.is_empty() { v.push(Control::message(&k.msg, foot)); }
+            }
+        }
+    }
+
+    fn software_controls(&self, w: f32, h: f32, at: usize, v: &mut Vec<Control>) {
+        let s = &self.soft;
+        let foot = Rect::new(16.0, h - 28.0, w - 32.0, 20.0);
+        let below = Rect::new(12.0, TITLE_H + 40.0, w - 24.0, h - TITLE_H - 60.0);
+        if let Some(d) = s.detail() {
+            v.push(Control::button(BACK, "Back", sysui::soft_back(w), true));
+            let n = s.about.len();
+            let lines = s.about.iter().enumerate().fold(Node::new(Role::List, format!("About {}", d.title), below), |l, (k, (text, r))| l.child(Node::new(Role::ListItem, text.clone(), *r).pos(k, n)));
+            if n > 0 { v.push(Control::new(ABOUT, Kind::Items(at), lines)); }
+            let new = d.installed.is_none() || d.update;
+            if new && !d.tool && self.admin {
+                let who = ["Only for me", "For everyone"].iter().enumerate().fold(Node::new(Role::List, "Install", below), |l, (k, name)| l.child(Node::new(Role::ListItem, *name, sysui::soft_scope(k, h)).pos(k, 2).states(if (k == 1) == s.system { SELECTED } else { 0 })));
+                v.push(Control::new(SCOPE, Kind::Pick(s.system as usize), who));
+            }
+            if d.installed.is_some() && !d.tool { v.push(Control::button(FIRST, "Open", sysui::soft_open(h), true)); }
+            if d.installed.is_some() && !d.previous.is_empty() { v.push(Control::button(SECOND, format!("Roll back to {}", d.previous), sysui::soft_rollback(h), true)); }
+            v.push(Control::button(THIRD, "Cancel", sysui::soft_cancel(w, h), true));
+            v.push(Control::new(MAIN, Kind::Button, Node::new(Role::Button, sysui::sheet_action(d), sysui::soft_go(w, h)).value(format!("{} {}", d.title, d.version))));
+        } else {
+            v.push(tabs(sysui::SOFT_TABS.into_iter(), sysui::SOFT_TABS.len(), s.tab, sysui::soft_tab));
+            if s.tab == sysui::SOFT_HISTORY {
+                let (n, cap) = (s.history.len(), sysui::soft_history_capacity(h));
+                let list = s.history.iter().enumerate().fold(Node::new(Role::List, "History", below), |l, (k, e)| {
+                    let place = if (s.top..s.top + cap).contains(&k) { sysui::soft_history_rect(w, k - s.top) } else { below };
+                    let (what, ok) = sysui::history_line(e);
+                    l.child(row(what, place, k, n, false).value(format!("{}, {}{}", e[0], e[1], if ok { String::new() } else { format!(", {}", e[4]) })).states(if k == s.at { FOCUSED } else { 0 }))
+                });
+                v.push(Control::new(MAIN, Kind::Own, if n == 0 { list.value("No installs, updates or removals yet.") } else { list }));
+            } else {
+                v.push(Control::new(SEARCH, Kind::Own, Node::new(Role::TextField, "Search", sysui::soft_search(w)).value(s.query.clone())));
+                v.push(Control::new(SORT, Kind::Button, Node::new(Role::Button, "Sort", sysui::soft_sort(w)).value(sysui::SORT_LABELS[(s.sort as usize).min(1)])));
+                let shown = s.visible();
+                let (n, cap) = (shown.len(), sysui::soft_capacity(h));
+                let list = shown.iter().enumerate().fold(Node::new(Role::List, sysui::SOFT_TABS[s.tab], below), |l, (k, r)| {
+                    let place = if (s.top..s.top + cap).contains(&k) { sysui::soft_row_rect(w, k - s.top) } else { below };
+                    l.child(row(r.title.clone(), place, k, n, false).value(sysui::row_note(r)).states(if k == s.at { FOCUSED } else { 0 }))
+                });
+                v.push(Control::new(MAIN, Kind::Own, if n == 0 { list.value(sysui::none_shown(s)) } else { list }));
+                if s.tab == 1 && s.updates() > 0 { v.push(Control::button(FIRST, format!("Update all ({})", s.updates()), sysui::soft_update_all(w, h), true)); }
+            }
+        }
+        if !s.msg.is_empty() { v.push(Control::message(&s.msg, foot)); }
+    }
+
+    fn task_controls(&self, w: f32, h: f32, at: usize, v: &mut Vec<Control>) {
+        let s = &self.tasks;
+        let l = TaskLayout::new(w, h, s.view.rows());
+        let below = Rect::new(8.0, l.start, w - 16.0, h - l.start - 44.0);
+        let foot = Rect::new(8.0, h - 40.0, w - 16.0, 32.0);
+        v.push(tabs(TaskView::ALL.iter().map(|t| t.label()), TaskView::ALL.len(), s.view as usize, |k| l.tabs(TaskView::ALL[k])));
+        if s.view == TaskView::Performance {
+            let all = s.readings();
+            let n = all.len();
+            let list = all.into_iter().enumerate().fold(Node::new(Role::List, "Resources", below), |t, (k, (name, value))| t.child(Node::new(Role::ListItem, name, l.tile(k)).value(value).live(Live::Quiet).pos(k, n)));
+            v.push(Control::new(ABOUT, Kind::Items(at), list));
+            return;
+        }
+        let apps = self.task_windows();
+        let count = s.count(apps.len());
+        let page = l.page(s.page, count);
+        let start = page * l.capacity;
+        let place = |k: usize| if (start..start + l.capacity).contains(&k) { if s.view.rows() { l.row(k - start) } else { l.card(k - start) } } else { below };
+        let main = match s.view {
+            TaskView::Services if s.detail.is_some() => {
+                let lines = s.detail.as_deref().unwrap_or_default();
+                let top = if self.access.reader { s.detail_line } else { s.detail_top.min(lines.len().saturating_sub(l.detail_lines())) };
+                Node::new(Role::TextField, format!("Details of {}", s.service.as_ref().map_or("", |c| c.0.as_str())), below).value(lines.get(top).map_or("", |t| t.as_str())).live(Live::Quiet).pos(top, lines.len())
+            }
+            TaskView::Services => {
+                let chosen = s.position();
+                s.services.iter().enumerate().fold(Node::new(Role::List, "Services", below), |t, (k, u)|
+                    t.child(row(u.name.clone(), place(k), k, count, chosen == Some(k)).value([if u.own { "yours" } else { "" }, &u.state, &u.note].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ")).live(Live::Quiet)))
+            }
+            TaskView::Processes => {
+                let chosen = s.position();
+                s.snapshot.processes.iter().enumerate().fold(Node::new(Role::List, "Processes", below), |t, (k, p)|
+                    t.child(row(p.name.clone(), place(k), k, count, chosen == Some(k)).value(format!("PID {}, {}, {}, {} ms of CPU", p.pid, p.owner, p.state, p.cpu_ms)).live(Live::Quiet)))
+            }
+            _ => {
+                let chosen = s.window.max(start).min(start + l.capacity - 1);
+                apps.iter().enumerate().fold(Node::new(Role::List, "Open windows", below), |t, (k, &a)|
+                    t.child(row(crate::theme::tr(a.name()), place(k), k, count, false).value(if self.idx(a).is_some_and(|i| self.wins[i].min) { "minimized" } else { "" }).states(if k == chosen { FOCUSED } else { 0 })))
+            }
+        };
+        v.push(Control::new(MAIN, Kind::Own, main));
+        if s.detail.is_none() && count > l.capacity {
+            v.push(Control::button(PREVIOUS, "Previous page", l.page_button(false), page > 0));
+            v.push(Control::button(NEXT, "Next page", l.page_button(true), start + l.capacity < count));
+        }
+        if s.view == TaskView::Processes {
+            let (name, _, on) = s.ending();
+            v.push(Control::button(FIRST, name, l.end(), on));
+        } else if s.view == TaskView::Services {
+            // From the left, as they are drawn.
+            for (k, (name, _, on)) in s.actions(false).into_iter().enumerate().rev() { v.push(Control::button([FIRST, SECOND, THIRD][k], name, l.action(k), on)); }
+        }
+        if !s.message.is_empty() { v.push(Control::message(&s.message, foot)); }
+    }
+
+    /// The one the keyboard is on.
+    fn control_at(&self, i: usize, all: &[Control]) -> usize {
+        let on = |id: u8| all.iter().position(|c| c.id == id && c.stops());
+        self.wins[i].at.id.and_then(on).or_else(|| on(MAIN)).or_else(|| all.iter().position(Control::stops)).unwrap_or(0)
+    }
+
+    /// What is in window `i` for the accessibility tree, where the window is; one is marked when the keyboard is there.
+    pub(super) fn control_nodes(&self, i: usize, focused: bool) -> Vec<Node> {
+        fn place(n: &mut Node, x: f32, y: f32) {
+            (n.bounds.x, n.bounds.y) = (n.bounds.x + x, n.bounds.y + y);
+            for c in &mut n.children { place(c, x, y); }
+        }
+        let mut all = self.controls(i);
+        let at = self.control_at(i, &all);
+        for (k, c) in all.iter_mut().enumerate() { if focused && k == at { c.focus(); } else { c.blur(); } }
+        let r = self.wins[i].r;
+        all.into_iter().flat_map(|c| c.nodes).map(|mut n| { place(&mut n, r.x, r.y); n }).collect()
+    }
+
+    /// A key in one of the system's windows, for the controls. None: it is for what the window itself does with keys.
+    pub(super) fn control_key(&mut self, k: Key, p: &mut dyn Provider) -> Option<Redraw> {
+        let i = self.wins.len().checked_sub(1)?;
+        let app = self.wins[i].app;
+        if matches!(app, App::Terminal | App::Client(_)) { return None; }
+        let mut all = self.controls(i);
+        let at = self.control_at(i, &all);
+        if let Key::SwitchTab(back) = k {
+            // The keyboard stays on what the window is about, or on the tabs.
+            let c = all.iter_mut().find(|c| c.id == TABS && matches!(c.kind, Kind::Pick(_)))?;
+            let (Kind::Pick(on), n) = (c.kind, c.nodes.len()) else { return None };
+            let r = c.nodes[if back { (on + n - 1) % n } else { (on + 1) % n }].bounds;
+            if self.wins[i].at.id != Some(TABS) { self.wins[i].at = At::default(); }
+            return Some(self.press_control(app, r, p));
+        }
+        if matches!(k, Key::Tab | Key::BackTab) {
+            let n = all.len();
+            let next = (1..=n).map(|d| if k == Key::Tab { (at + d) % n } else { (at + n - d) % n }).find(|&c| all[c].stops())?;
+            // A list of places or folders begins at the one that is open.
+            let item = all[next].items().iter().position(|n| n.states & SELECTED != 0).unwrap_or(0);
+            self.wins[i].at = At { id: Some(all[next].id), item, ring: true };
+            self.mark_content(app);
+            return Some(Redraw::Full);
+        }
+        let c = all.get_mut(at)?;
+        let id = c.id;
+        let press = matches!(k, Key::Enter | Key::Char(' '));
+        match c.kind {
+            Kind::Button if press => { let r = c.nodes[0].bounds; Some(self.press_control(app, r, p)) }
+            Kind::Items(on) | Kind::Pick(on) => {
+                let pick = matches!(c.kind, Kind::Pick(_));
+                let items = c.items();
+                let (last, on) = (items.len().saturating_sub(1), on.min(items.len().saturating_sub(1)));
+                let to = match k {
+                    Key::Left | Key::Up => on.saturating_sub(1),
+                    Key::Right | Key::Down => (on + 1).min(last),
+                    Key::Home | Key::PageUp => 0,
+                    Key::End | Key::PageDown => last,
+                    _ if press && !pick => { let r = items.get(on)?.bounds; return Some(self.press_control(app, r, p)); }
+                    _ if press => return Some(Redraw::None),
+                    _ => return None,
+                };
+                let r = items.get(to)?.bounds;
+                self.wins[i].at = At { id: Some(id), item: to, ring: true };
+                if pick && to != on { return Some(self.press_control(app, r, p)); }
+                self.mark_content(app);
+                Some(Redraw::Full)
+            }
+            // The arrows belong to lists: on a button they do nothing.
+            Kind::Button if matches!(k, Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End | Key::PageUp | Key::PageDown) => Some(Redraw::None),
+            _ => None,
+        }
+    }
+
+    /// Presses what is at `r` in the window in front.
+    fn press_control(&mut self, app: App, r: Rect, p: &mut dyn Provider) -> Redraw {
+        let Some(i) = self.idx(app) else { return Redraw::None };
+        let win = self.wins[i].r;
+        let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+        let done = if y < TITLE_H { self.title_press(i, x, y, p) } else { None };
+        if done.is_none() { self.body_press(app, x, y, win, p); }
+        self.mark_content(app);
+        done.unwrap_or(Redraw::Full)
+    }
+
+    /// The pointer was pressed in a window: its keys go to what the window is about again.
+    pub(super) fn control_reset(&mut self, app: App) { if let Some(i) = self.idx(app) { self.wins[i].at = At::default(); } }
+
+    /// The keyboard goes to the search field, or to the list, of Software.
+    pub(super) fn soft_focus(&mut self, search: bool) {
+        if let Some(i) = self.idx(App::Software) { self.wins[i].at = At { id: Some(if search { SEARCH } else { MAIN }), item: 0, ring: true }; }
+    }
+
+    /// Before the windows are drawn: the outline goes where the keyboard is, and from where it was.
+    pub(super) fn settle_ring(&mut self) {
+        let top = self.wins.len().wrapping_sub(1);
+        let now = self.wins.last().filter(|w| w.at.ring && !w.min && self.keyboard_app() == Some(w.app)).map(|w| (w.app, w.r)).and_then(|(app, r)| {
+            let nodes = self.control_nodes(top, true);
+            let b = nodes.iter().find_map(|n| n.focused())?.bounds;
+            // Inside the window, whatever scrolled away.
+            let (x0, y0) = ((b.x - r.x - 3.0).max(3.0), (b.y - r.y - 3.0).max(3.0));
+            let (x1, y1) = ((b.x - r.x + b.w + 3.0).min(r.w - 3.0), (b.y - r.y + b.h + 3.0).min(r.h - 3.0));
+            (x1 > x0 && y1 > y0).then_some((app, Rect::new(x0, y0, x1 - x0, y1 - y0)))
+        });
+        if now == self.ring { return; }
+        for app in [self.ring, now].into_iter().flatten().map(|r| r.0) { if self.idx(app).is_some() { self.mark_content(app); } }
+        self.ring = now;
+    }
+}

@@ -15,7 +15,7 @@ use apppkg::Perms;
 
 pub const PERMS: [Perms; 8] = [Perms::FILES_READ, Perms::FILES_WRITE, Perms::FILES_SHARE, Perms::SEARCH, Perms::SYSTEM_INFO, Perms::PROCESSES, Perms::NETWORK, Perms::DESKTOP];
 
-fn declared(mask: u16) -> Vec<Perms> { PERMS.iter().copied().filter(|p| mask & p.0 != 0).collect() }
+pub(crate) fn declared(mask: u16) -> Vec<Perms> { PERMS.iter().copied().filter(|p| mask & p.0 != 0).collect() }
 
 fn button(cv: &mut Canvas, f: &mut Fonts, r: Rect, label: &str, primary: bool, focus: bool, acc: Color, pal: &Pal) {
     if primary {
@@ -65,6 +65,12 @@ pub fn settings_tabs(cv: &mut Canvas, f: &mut Fonts, page: usize, acc: Color, pa
 // ---------------------------------------------------------------- Settings > Status
 
 pub const STATUS_ROW_H: f32 = 74.0;
+pub fn status_row_rect(w: f32, i: usize) -> Rect { Rect::new(16.0, TITLE_H + 78.0 + i as f32 * STATUS_ROW_H, w - 32.0, STATUS_ROW_H - 8.0) }
+
+/// All of it in a sentence.
+pub fn status_summary(rows: &[crate::provider::Health]) -> &'static str {
+    match rows.iter().map(|r| r.level).max() { None => "No status from the system yet.", Some(0) => "Everything is working.", Some(1) => "Something needs a look.", _ => "Something needs attention." }
+}
 
 /// Settings > Status: network, storage, updates and backups, each with a coloured state and, when something
 /// needs doing, what to do.
@@ -72,16 +78,15 @@ pub fn status(cv: &mut Canvas, f: &mut Fonts, rows: &[crate::provider::Health], 
     let w = cv.w as f32;
     let top = TITLE_H + 44.0;
     if rows.is_empty() {
-        f.draw(cv, Face::Regular, T_BODY, 24.0, top + 24.0, "No status from the system yet.", pal.ink3, 1.0, 0.0);
+        f.draw(cv, Face::Regular, T_BODY, 24.0, top + 24.0, status_summary(rows), pal.ink3, 1.0, 0.0);
         return;
     }
-    let worst = rows.iter().map(|r| r.level).max().unwrap_or(0);
-    let summary = match worst { 0 => "Everything is working.", 1 => "Something needs a look.", _ => "Something needs attention." };
-    f.draw(cv, Face::Semibold, T_SECTION, 24.0, top + 18.0, summary, pal.ink, 1.0, 0.0);
+    f.draw(cv, Face::Semibold, T_SECTION, 24.0, top + 18.0, status_summary(rows), pal.ink, 1.0, 0.0);
     for (i, r) in rows.iter().enumerate() {
-        let y = top + 34.0 + i as f32 * STATUS_ROW_H;
+        let card = status_row_rect(w, i);
+        let y = card.y;
         if y + STATUS_ROW_H > cv.h as f32 { break; }
-        cv.fill_rrect(16.0, y, w - 32.0, STATUS_ROW_H - 8.0, 14.0, pal.card, 1.0);
+        cv.fill_rrect(card.x, y, card.w, card.h, 14.0, pal.card, 1.0);
         let c = match r.level { 0 => GREEN, 1 => AMBER, _ => ROSE };
         cv.fill_circle(36.0, y + 22.0, 6.0, c, 1.0);
         f.draw(cv, Face::Semibold, T_BODY, 52.0, y + 27.0, &r.area, pal.ink, 1.0, 0.0);
@@ -274,6 +279,18 @@ pub fn perm_chip_rect(w: f32, h: f32, k: usize) -> Rect {
     Rect::new(t.x - 12.0 - 84.0, t.y, 84.0, 24.0)
 }
 
+/// How many permissions of an app the detail pane has room for.
+pub fn perm_shown(h: f32) -> usize { let (_, d) = perm_areas(600.0, h); ((d.h - 24.0 - 150.0 - 40.0) / 44.0 + 1.0).max(0.0) as usize }
+
+/// What stands under an app's or a process' name in the list.
+pub fn perm_kind(r: &PermRow) -> String {
+    match r.group {
+        PermGroup::Installed => perm_summary(r),
+        PermGroup::BuiltIn => String::from("built in"),
+        PermGroup::Process => format!("process{}", if r.running > 1 { format!(" x{}", r.running) } else { String::new() }),
+    }
+}
+
 pub fn perm_summary(r: &PermRow) -> String {
     match r.group {
         PermGroup::Installed => {
@@ -304,7 +321,7 @@ pub fn permissions(cv: &mut Canvas, f: &mut Fonts, s: &PermsState, admin: bool, 
         let mut t = r.title.clone();
         while f.measure(Face::Semibold, T_BODY, &t, 0.0) > rr.w - 120.0 && t.len() > 3 { t.pop(); }
         f.draw(cv, Face::Semibold, T_BODY, rr.x + 40.0, cy - 2.0, &t, pal.ink, 1.0, 0.0);
-        let sub = match r.group { PermGroup::Installed => perm_summary(r), PermGroup::BuiltIn => String::from("built in"), PermGroup::Process => format!("process{}", if r.running > 1 { format!(" x{}", r.running) } else { String::new() }) };
+        let sub = perm_kind(r);
         f.draw(cv, Face::Regular, T_LABEL, rr.x + 40.0, cy + 12.0, &sub, pal.ink3, 1.0, 0.0);
         if r.running > 0 && r.group != PermGroup::Process { cv.fill_circle(rr.x + rr.w - 12.0, cy, 4.0, GREEN, 1.0); }
     }
@@ -345,7 +362,7 @@ pub fn permissions(cv: &mut Canvas, f: &mut Fonts, s: &PermsState, admin: bool, 
         }
         for (k, p) in d.iter().enumerate() {
             let ty = det.y + 150.0 + k as f32 * 44.0;
-            if ty + 40.0 > det.y + det.h - 24.0 { break; }
+            if k >= perm_shown(h) { break; }
             f.draw(cv, Face::Semibold, T_BODY, x, ty + 16.0, p.title(), pal.ink, 1.0, 0.0);
             f.draw(cv, Face::Regular, T_SMALL, x, ty + 33.0, p.describe(), pal.ink3, 1.0, 0.0);
             let (blocked, forced) = (r.deny & p.0 != 0, r.allow & p.0 != 0);
@@ -380,6 +397,10 @@ pub struct SoftState {
     pub query: String,
     /// Order of the lists: `SORT_NAME` (A to Z by title) or `SORT_UPDATES` (updates first, then A to Z).
     pub sort: u8,
+    /// The row the keyboard is at.
+    pub at: usize,
+    /// What the sheet says, for the reader: each part and where it is.
+    pub about: Vec<(String, Rect)>,
 }
 
 pub const SORT_NAME: u8 = 0;
@@ -441,6 +462,7 @@ pub const SOFT_ROW_H: f32 = 60.0;
 pub fn soft_tab(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 106.0, TITLE_H + 4.0, 98.0, 28.0) }
 const SOFT_HISTORY_H: f32 = 44.0;
 pub fn soft_history_capacity(h: f32) -> usize { ((h - TITLE_H - 44.0 - 24.0) / SOFT_HISTORY_H).max(1.0) as usize }
+pub fn soft_history_rect(w: f32, slot: usize) -> Rect { Rect::new(16.0, TITLE_H + 44.0 + slot as f32 * SOFT_HISTORY_H, w - 32.0, SOFT_HISTORY_H - 6.0) }
 pub fn soft_capacity(h: f32) -> usize { ((h - TITLE_H - 44.0 - 16.0) / SOFT_ROW_H).max(1.0) as usize }
 pub fn soft_row_rect(w: f32, slot: usize) -> Rect { Rect::new(16.0, TITLE_H + 44.0 + slot as f32 * SOFT_ROW_H, w - 32.0, SOFT_ROW_H - 6.0) }
 pub fn soft_row_button(w: f32, slot: usize) -> Rect { let r = soft_row_rect(w, slot); Rect::new(r.x + r.w - 104.0, r.y + (r.h - 28.0) * 0.5, 92.0, 28.0) }
@@ -480,6 +502,29 @@ impl SoftState {
         let n = self.sel.as_ref()?;
         self.rows.iter().find(|r| &r.name == n)
     }
+}
+
+/// What a list says of a package besides its name.
+pub fn row_note(r: &PkgRow) -> String {
+    let state = match &r.installed {
+        None => String::from("not installed"),
+        Some((v, _)) if r.update => format!("update from {} to {}", v, r.version),
+        Some((_, everyone)) => String::from(if *everyone { "installed for everyone" } else { "installed for you" }),
+    };
+    format!("{}, {}", state, r.summary)
+}
+
+/// Why a list is empty.
+pub fn none_shown(s: &SoftState) -> String {
+    if !s.query.is_empty() { format!("Nothing matches \u{201c}{}\u{201d}.", s.query) }
+    else if s.tab == 0 { String::from("No packages in the catalogs.") } else { String::from("Nothing installed yet. Open Browse to install an app.") }
+}
+
+/// A line of the history: what was done to what, and whether it was.
+pub fn history_line(e: &[String; 5]) -> (String, bool) {
+    let ok = e[4] == "ok";
+    let verb = match e[2].as_str() { "install" => "Installed", "update" => "Updated", "rollback" => "Rolled back", "remove" => "Removed", "trial" => "Tried", "recover" => "Recovered", v => v };
+    (if ok { format!("{} {}", verb, e[3]) } else { format!("{} {}: failed", verb, e[3]) }, ok)
 }
 
 pub fn row_action(r: &PkgRow) -> &'static str {
@@ -528,16 +573,14 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
     }
     if s.tab == SOFT_HISTORY {
         // Every install, update, rollback and removal, newest first, with why one failed.
-        let row_h = SOFT_HISTORY_H;
         let cap = soft_history_capacity(h);
         if s.history.is_empty() { f.draw(cv, Face::Regular, T_BODY, 24.0, TITLE_H + 80.0, "No installs, updates or removals yet.", pal.ink3, 1.0, 0.0); }
         for (slot, e) in s.history.iter().skip(s.top).take(cap).enumerate() {
-            let y = TITLE_H + 44.0 + slot as f32 * row_h;
-            cv.fill_rrect(16.0, y, w - 32.0, row_h - 6.0, 10.0, pal.card, 1.0);
-            let ok = e[4] == "ok";
+            let card = soft_history_rect(w, slot);
+            let y = card.y;
+            cv.fill_rrect(card.x, y, card.w, card.h, 10.0, pal.card, 1.0);
+            let (head, ok) = history_line(e);
             cv.fill_circle(30.0, y + 19.0, 4.0, if ok { GREEN } else { ROSE }, 1.0);
-            let verb = match e[2].as_str() { "install" => "Installed", "update" => "Updated", "rollback" => "Rolled back", "remove" => "Removed", "trial" => "Tried", "recover" => "Recovered", v => v };
-            let head = if ok { format!("{} {}", verb, e[3]) } else { format!("{} {}: failed", verb, e[3]) };
             f.draw(cv, Face::Semibold, T_BODY, 44.0, y + 17.0, &head, pal.ink, 1.0, 0.0);
             f.draw_right(cv, Face::Regular, T_SMALL, w - 28.0, y + 17.0, &format!("{}  ·  {}", e[0], e[1]), pal.ink3, 1.0);
             if !ok {
@@ -552,9 +595,7 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
     let vis = s.visible();
     let cap = soft_capacity(h);
     if vis.is_empty() {
-        let none = if !s.query.is_empty() { format!("Nothing matches \u{201c}{}\u{201d}.", s.query) }
-            else if s.tab == 0 { String::from("No packages in the catalogs.") } else { String::from("Nothing installed yet. Open Browse to install an app.") };
-        f.draw(cv, Face::Regular, T_BODY, 24.0, TITLE_H + 80.0, &none, pal.ink3, 1.0, 0.0);
+        f.draw(cv, Face::Regular, T_BODY, 24.0, TITLE_H + 80.0, &none_shown(s), pal.ink3, 1.0, 0.0);
     }
     for slot in 0..cap {
         let Some(r) = vis.get(s.top + slot) else { break };
@@ -587,31 +628,68 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
     if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 14.0, &s.msg, if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
 }
 
+const SHEET_TOP: f32 = TITLE_H + 52.0;
+
+/// A line of a package's sheet: its text, where it begins and stands, and how it is drawn (`tone` 0 to 2, fainter; `dot`
+/// before a permission).
+struct SheetLine { text: String, x: f32, y: f32, face: Face, size: f32, tone: usize, dot: bool }
+
+/// What a package's sheet says, `w` wide: line by line as it is drawn, and as the reader goes through it, each where it is.
+fn sheet_text(f: &mut Fonts, d: &PkgRow, w: f32) -> (Vec<SheetLine>, Vec<(String, Rect)>) {
+    let (mut lines, mut said) = (Vec::new(), Vec::new());
+    let mut line = |text: String, x: f32, y: f32, face: Face, size: f32, tone: usize, dot: bool| lines.push(SheetLine { text, x, y, face, size, tone, dot });
+    let place = |y: f32, h: f32| Rect::new(20.0, y, w - 40.0, h);
+    let y0 = SHEET_TOP;
+    line(d.title.clone(), 94.0, y0 + 24.0, Face::Semibold, 20.0, 0, false);
+    let kind = if d.tool { "Command-line tool" } else { "App" };
+    line(format!("{}  \u{b7}  version {}", kind, d.version), 94.0, y0 + 44.0, Face::Regular, T_BODY, 2, false);
+    said.push((format!("{}, {}, version {}", d.title, kind, d.version), Rect::new(90.0, y0 + 4.0, w - 110.0, 48.0)));
+    let mut y = y0 + 80.0;
+    let from = y - 16.0;
+    for l in f.wrap(Face::Regular, T_BODY, &d.summary, w - 48.0) { line(l, 24.0, y, Face::Regular, T_BODY, 1, false); y += 20.0; }
+    if !d.summary.is_empty() { said.push((d.summary.clone(), place(from, y - from - 2.0))); }
+    y += 10.0;
+    let asks = "This software asks for access to";
+    line(String::from(asks), 24.0, y, Face::Semibold, T_BODY, 0, false);
+    y += 8.0;
+    let ps = declared(d.perms);
+    if ps.is_empty() {
+        y += 20.0;
+        let nothing = String::from("Nothing beyond its own folders.");
+        said.push((format!("{}: nothing beyond its own folders", asks), place(y - 42.0, 48.0)));
+        line(nothing, 24.0, y, Face::Regular, T_BODY, 1, false);
+    }
+    for (k, p) in ps.iter().enumerate() {
+        y += 20.0;
+        let text = format!("{}: {}", p.title(), p.describe());
+        said.push((if k == 0 { format!("{} {}", asks, text) } else { text.clone() }, place(y - 15.0, 20.0)));
+        line(text, 42.0, y, Face::Regular, T_BODY, 1, true);
+    }
+    y += 12.0;
+    let mut small = |text: String, y: f32, size: f32, tone: usize| { said.push((text.clone(), place(y - 14.0, 20.0))); line(text, 24.0, y, Face::Regular, size, tone, false); };
+    small(String::from("You are asked again when it first needs each one, and you can change this in Settings, Permissions."), y + 8.0, T_SMALL, 2);
+    y += 28.0;
+    if !d.requires.is_empty() { small(format!("Also installs what it needs: {}", d.requires.join(", ")), y + 8.0, T_BODY, 1); y += 24.0; }
+    small(if d.signer.is_empty() || d.signer == "AuroraOS" { format!("Signed with the AuroraOS build key. From {}", d.source) } else { format!("Signed by {}, certified by AuroraOS. From {}", d.signer, d.source) }, y + 8.0, T_SMALL, 2);
+    (lines, said)
+}
+
+/// What the reader says of the sheet (`SoftState::about`).
+pub fn sheet_about(f: &mut Fonts, d: &PkgRow, w: f32) -> Vec<(String, Rect)> { sheet_text(f, d, w).1 }
+
+/// What the sheet's main button does.
+pub fn sheet_action(d: &PkgRow) -> &'static str { match (&d.installed, d.update) { (None, _) => "Install", (Some(_), true) => "Update", (Some(_), false) => "Remove" } }
+
 fn sheet(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, d: &PkgRow, admin: bool, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     let b = soft_back(w);
     button(cv, f, b, "Back", false, false, acc, pal);
-    let y0 = TITLE_H + 52.0;
+    let y0 = SHEET_TOP;
     icons::app(cv, if d.tool { AppIcon::Terminal } else { AppIcon::Program }, 52.0, y0 + 28.0, 56.0);
-    f.draw(cv, Face::Semibold, 20.0, 94.0, y0 + 24.0, &d.title, pal.ink, 1.0, 0.0);
-    f.draw(cv, Face::Regular, T_BODY, 94.0, y0 + 44.0, &format!("{}  ·  version {}", if d.tool { "Command-line tool" } else { "App" }, d.version), pal.ink3, 1.0, 0.0);
-    let mut y = y0 + 80.0;
-    for l in f.wrap(Face::Regular, T_BODY, &d.summary, w - 48.0) { f.draw(cv, Face::Regular, T_BODY, 24.0, y, &l, pal.ink2, 1.0, 0.0); y += 20.0; }
-    y += 10.0;
-    f.draw(cv, Face::Semibold, T_BODY, 24.0, y, "This software asks for access to", pal.ink, 1.0, 0.0);
-    y += 8.0;
-    let ps = declared(d.perms);
-    if ps.is_empty() { y += 20.0; f.draw(cv, Face::Regular, T_BODY, 24.0, y, "Nothing beyond its own folders.", pal.ink2, 1.0, 0.0); }
-    for p in &ps {
-        y += 20.0;
-        cv.fill_circle(30.0, y - 4.5, 2.6, acc, 1.0);
-        f.draw(cv, Face::Regular, T_BODY, 42.0, y, &format!("{}: {}", p.title(), p.describe()), pal.ink2, 1.0, 0.0);
+    for l in sheet_text(f, d, w).0 {
+        if l.dot { cv.fill_circle(l.x - 12.0, l.y - 4.5, 2.6, acc, 1.0); }
+        f.draw(cv, l.face, l.size, l.x, l.y, &l.text, [pal.ink, pal.ink2, pal.ink3][l.tone], 1.0, 0.0);
     }
-    y += 12.0;
-    f.draw(cv, Face::Regular, T_SMALL, 24.0, y + 8.0, "You are asked again when it first needs each one, and you can change this in Settings, Permissions.", pal.ink3, 1.0, 0.0);
-    y += 28.0;
-    if !d.requires.is_empty() { f.draw(cv, Face::Regular, T_BODY, 24.0, y + 8.0, &format!("Also installs what it needs: {}", d.requires.join(", ")), pal.ink2, 1.0, 0.0); y += 24.0; }
-    f.draw(cv, Face::Regular, T_SMALL, 24.0, y + 8.0, &if d.signer.is_empty() || d.signer == "AuroraOS" { format!("Signed with the AuroraOS build key. From {}", d.source) } else { format!("Signed by {}, certified by AuroraOS. From {}", d.signer, d.source) }, pal.ink3, 1.0, 0.0);
     let y = soft_scope_y(h);
     if d.installed.is_none() || d.update {
         if d.tool { f.draw(cv, Face::Regular, T_BODY, 24.0, y + 14.0, "Tools install for everyone (administrator only).", pal.ink2, 1.0, 0.0); }
@@ -629,7 +707,7 @@ fn sheet(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, d: &PkgRow, admin: bool,
     if d.installed.is_some() && !d.tool { button(cv, f, soft_open(h), "Open", false, false, acc, pal); }
     if d.installed.is_some() && !d.previous.is_empty() { button(cv, f, soft_rollback(h), &format!("Roll back to {}", d.previous), false, false, acc, pal); }
     button(cv, f, soft_cancel(w, h), "Cancel", false, false, acc, pal);
-    let go = match (&d.installed, d.update) { (None, _) => "Install", (Some(_), true) => "Update", (Some(_), false) => "Remove" };
+    let go = sheet_action(d);
     button(cv, f, soft_go(w, h), go, go != "Remove", false, acc, pal);
     if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 60.0, &s.msg, if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
 }

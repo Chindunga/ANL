@@ -2,7 +2,7 @@
 //! placed, and what is the person's own content kept out of the log.
 use aurora_gfx::a11y::{encode, Node, Role, CHECKED, FOCUSED, OWN_NAME, SELECTED, UNLOGGED};
 use aurora_gfx::desktop::Rect;
-use aurora_gfx::{App, Event, Key};
+use aurora_gfx::{App, Desktop, Event, Key};
 mod common;
 use common::{desktop, System};
 
@@ -32,7 +32,7 @@ fn the_reader_says_what_is_in_a_programs_window() {
     d.surface_access(7, &window(FOCUSED, 0));
     d.surface_access(7, &window(FOCUSED, 0));
     d.surface_access(7, &window(0, FOCUSED));
-    assert_eq!(d.trace, ["reader: Keep, check box, checked".to_string(), format!("reader: list item, selected, 2 of 3{UNLOGGED}Dear Ada, list item, selected, 2 of 3")]);
+    assert_eq!(d.trace, [format!("reader: window{UNLOGGED}Letters, window"), "reader: Keep, check box, checked".to_string(), format!("reader: list item, selected, 2 of 3{UNLOGGED}Dear Ada, list item, selected, 2 of 3")]);
     assert!(!d.a11y_tree().lines().concat().contains("Dear Ada"));
     // Behind another window it has no focus, whatever the program says.
     d.handle(Event::Key(Key::TaskManager), p);
@@ -41,4 +41,18 @@ fn the_reader_says_what_is_in_a_programs_window() {
     d.surface_access(7, &window(FOCUSED, 0));
     assert!(d.trace.is_empty(), "{:?}", d.trace);
     assert_eq!(d.a11y_tree().count_focused(), 1);
+}
+
+/// A held key goes to a program as far as it types or moves: a button in it is pressed once.
+#[test]
+fn held_keys_in_a_program() {
+    let mut d = desktop();
+    d.surface_new(8, 320, 200, "Pad").expect("a window");
+    let keys = |d: &mut Desktop, k: Key| { d.surface_events.clear(); d.handle(Event::Held(k), &mut System); d.surface_events.len() };
+    // It says nothing about its window: everything goes to it.
+    assert_eq!((keys(&mut d, Key::Enter), keys(&mut d, Key::Char('a')), keys(&mut d, Key::Down)), (1, 1, 1));
+    for (role, typed) in [(Role::TextField, 1), (Role::Button, 0), (Role::CheckBox, 0), (Role::Choice, 0)] {
+        d.surface_access(8, &encode(&[Node::new(role, "One", Rect::new(10.0, 10.0, 100.0, 20.0)).states(FOCUSED)]));
+        assert_eq!((keys(&mut d, Key::Enter), keys(&mut d, Key::Char(' ')), keys(&mut d, Key::Ctrl('z')), keys(&mut d, Key::Down)), (typed, typed, typed, 1), "{role:?}");
+    }
 }

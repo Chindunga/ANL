@@ -33,6 +33,8 @@ pub struct LockState {
     /// Enter was pressed; the check runs after the "Checking" frame is shown.
     pub pending: bool,
     pub shown: bool,
+    /// The keyboard is on a power button and not in the field.
+    pub button: Option<usize>,
 }
 
 impl LockState {
@@ -55,6 +57,21 @@ impl LockState {
             self.pending = true;
             self.shown = false;
         }
+    }
+
+    /// What the field is for, and the line under it.
+    pub fn field(&self) -> (&'static str, &'static str) {
+        if self.issued.is_some() {
+            ("", "Save this code privately. It will be hidden after 60 seconds.")
+        } else if self.resetting {
+            ("Enter recovery code", "Use the separate recovery-code file that came with your installer.")
+        } else { match (self.mode, self.step) {
+            (SignInMode::EnrollAdmin, 0) => ("One-time setup code", "Type the 32-character code from the installer builder, then press Enter."),
+            (SignInMode::EnrollAdmin, 1) => ("New administrator password", "Use a unique password, 15 to 64 printable characters."),
+            (SignInMode::EnrollAdmin, _) => ("Confirm administrator password", "Retype the password and press Enter to create the administrator."),
+            (SignInMode::Blocked, _) => ("", "No usable account data or setup record. Check the disk and installation media."),
+            _ => ("Enter password", "Type your password and press Enter  ·  Left and Right switch account"),
+        } }
     }
 
     pub fn reset_link(&self) -> Option<&'static str> {
@@ -84,6 +101,14 @@ pub const TOAST_MS: u64 = 6_000;
 
 pub fn toast_rect(w: f32) -> (f32, f32, f32, f32) {
     (w - WINDOW_MARGIN - TOAST_W, BAR_H + 10.0, TOAST_W, TOAST_H)
+}
+
+/// The toast's shadow: how far below it, and how soft.
+const TOAST_SHADOW: (f32, f32) = (4.0, 14.0);
+/// What a toast covers, its shadow included (for damage).
+pub fn toast_extent(w: f32) -> crate::desktop::Rect {
+    let (x, y, tw, th) = toast_rect(w);
+    crate::desktop::Rect::new(x, y, tw, th).with_shadow(TOAST_SHADOW.0, TOAST_SHADOW.1)
 }
 
 /// Blurred, darkened wallpaper for the sign-in screen.
@@ -117,6 +142,8 @@ pub fn layout(w: f32, h: f32, n: usize, sel: usize) -> LockGeo {
 const DAYS: [(&str, &str); 7] = [("Mon", "Monday"), ("Tue", "Tuesday"), ("Wed", "Wednesday"), ("Thu", "Thursday"), ("Fri", "Friday"), ("Sat", "Saturday"), ("Sun", "Sunday")];
 const MONTHS: [(&str, &str); 12] = [("Jan", "January"), ("Feb", "February"), ("Mar", "March"), ("Apr", "April"), ("May", "May"), ("Jun", "June"),
     ("Jul", "July"), ("Aug", "August"), ("Sep", "September"), ("Oct", "October"), ("Nov", "November"), ("Dec", "December")];
+
+pub fn power_name(p: Power) -> &'static str { match p { Power::Sleep => "Sleep", Power::Restart => "Restart", Power::ShutDown => "Shut Down" } }
 
 /// "Sun 29 Nov  12:50" -> ("12:50", "Sunday, 29 November").
 pub fn split_clock(bar: &str) -> (String, String) {
@@ -154,17 +181,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
     f.draw_centered(cv, Face::Regular, T_SECTION, cx, h * 0.5 - 106.0, &date, ON_GLASS, 0.85);
 
     let g = layout(w, h, l.people.len(), l.sel);
-    let (field, help) = if l.issued.is_some() {
-        ("", "Save this code privately. It will be hidden after 60 seconds.")
-    } else if l.resetting {
-        ("Enter recovery code", "Use the separate recovery-code file that came with your installer.")
-    } else { match (l.mode, l.step) {
-        (SignInMode::EnrollAdmin, 0) => ("One-time setup code", "Type the 32-character code from the installer builder, then press Enter."),
-        (SignInMode::EnrollAdmin, 1) => ("New administrator password", "Use a unique password, 15 to 64 printable characters."),
-        (SignInMode::EnrollAdmin, _) => ("Confirm administrator password", "Retype the password and press Enter to create the administrator."),
-        (SignInMode::Blocked, _) => ("", "No usable account data or setup record. Check the disk and installation media."),
-        _ => ("Enter password", "Type your password and press Enter  ·  Left and Right switch account"),
-    } };
+    let (field, help) = l.field();
     if l.mode == SignInMode::EnrollAdmin {
         let title = if l.issued.is_some() { "Your new setup code" } else if l.resetting { "Reset Setup Code" } else { "Create the administrator" };
         f.draw_centered(cv, Face::Semibold, 24.0, cx, h * 0.5 + 40.0, title, WHITE, 1.0);
@@ -228,7 +245,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
     f.draw_centered(cv, Face::Regular, T_SMALL + 0.5, cx, py + ph + 28.0, msg, col, 1.0);
 
     // Power buttons.
-    for (bx, by, a) in g.power.iter() {
+    for (i, (bx, by, a)) in g.power.iter().enumerate() {
         cv.fill_circle(*bx, *by, 24.0, WHITE, 0.12);
         cv.stroke_circle(*bx, *by, 23.5, 1.0, WHITE, 0.22);
         match a {
@@ -236,17 +253,25 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
             Power::Restart => icons::restart(cv, *bx, *by, 22.0, ON_GLASS, 1.0),
             Power::ShutDown => icons::power(cv, *bx, *by, 22.0, ON_GLASS, 1.0),
         }
-        let label = match a { Power::Sleep => "Sleep", Power::Restart => "Restart", Power::ShutDown => "Shut Down" };
-        f.draw_centered(cv, Face::Regular, T_SMALL, *bx, by + 46.0, label, ON_GLASS, 0.85);
+        if l.button == Some(i) { cv.stroke_circle(*bx, *by, 28.0, 2.5, WHITE, 1.0); }
+        f.draw_centered(cv, Face::Regular, T_SMALL, *bx, by + 46.0, power_name(*a), ON_GLASS, 0.85);
     }
 }
 
-/// Glass toast card under the bar on the right, drawn `dx` pixels right of its place while it slides.
-pub fn toast(cv: &mut Canvas, f: &mut Fonts, t: &Toast, accent: Color, dx: f32) {
-    let (x, y, w, h) = toast_rect(cv.w as f32);
+/// Glass toast card under the bar on the right of a screen `sw` pixels wide, drawn `dx` pixels right of its place while
+/// it slides. Nothing of it shows on a screen beside that one.
+pub fn toast(cv: &mut Canvas, f: &mut Fonts, t: &Toast, accent: Color, dx: f32, sw: usize) {
+    let (x, y, w, h) = toast_rect(sw as f32);
     let x = x + dx;
-    if x >= cv.w as f32 { return; }
-    cv.shadow(x, y + 4.0, w, h, 16.0, 14.0, BLACK, 0.40);
+    if x >= sw as f32 { return; }
+    let was = cv.clip();
+    cv.set_clip(Some((0, 0, sw, cv.h)));
+    toast_at(cv, f, t, accent, (x, y, w, h));
+    cv.set_clip(Some(was));
+}
+
+fn toast_at(cv: &mut Canvas, f: &mut Fonts, t: &Toast, accent: Color, (x, y, w, h): (f32, f32, f32, f32)) {
+    cv.shadow(x, y + TOAST_SHADOW.0, w, h, 16.0, TOAST_SHADOW.1, BLACK, 0.40);
     cv.glass(x, y, w, h, 16.0, 14, GLASS_TINT, 0.62);
     cv.stroke_rrect(x, y, w, h, 16.0, 1.0, WHITE, 0.12);
     let (ix, iy) = (x + 34.0, y + h * 0.5);

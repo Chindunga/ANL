@@ -95,7 +95,13 @@ up the device and redraws everything.
 - Test images turn on the compositor's checks (`Desktop::set_verify`) in `desktopd`. Before each render with partial damage, the desktop keeps
   the previous picture. Afterwards it counts pixels that changed outside the reported rectangles. Any such
   pixel is logged (`damage: N pixels changed outside ...`) and the frame falls back to the whole screen.
-  The QEMU main test fails on that line. It also fails if no frame presented less than the whole screen.
+  Every QEMU suite fails on such a line, and on one that says a composition limited to the damage differs from a full one.
+  The main test also fails if no frame presented less than the whole screen.
+- The host test `gfx/tests/damage.rs` does the same with random but repeatable keys, clicks, drags, notes and program
+  windows (`DAMAGE_RUNS=200` for a long look).
+- What is drawn from something other than a window's own state is compared with what was drawn last, not marked by each
+  place that changes it: the marks on the shelf, the outline of the keyboard, the place of a toast. Glass (the Find
+  panel, a toast) is presented whole when anything under it is.
   These checks, and the full composition compared with every 4th clipped one, are held off while the Player
   plays a clip (`compose: frame checks held off while a clip plays`, logged once). They cost a full
   composition and two copies of the screen, which made the clip's pictures up to 130 ms late in test images

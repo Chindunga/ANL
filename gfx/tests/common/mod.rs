@@ -2,6 +2,7 @@
 use aurora_gfx::provider::{Found, Item, Provider, Run};
 use aurora_gfx::{Desktop, Fonts};
 
+#[allow(dead_code)]
 pub struct System;
 impl Provider for System {
     fn user_name(&self) -> String { "alice".into() }
@@ -25,4 +26,5 @@ pub fn fonts() -> Fonts {
         include_bytes!("../../../assets/fonts/JetBrainsMono-Regular-sub.ttf"))
 }
 
+#[allow(dead_code)]
 pub fn desktop() -> Desktop { Desktop::new(1280, 800, fonts(), &mut System, Vec::new(), "08:30".into()) }

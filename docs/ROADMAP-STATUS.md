@@ -1150,7 +1150,7 @@ Status of each work item:
   and are not saved.
 - **Locales and catalogs:** the `intl` crate provides six locales: en-US, en-GB, de-DE, fr-FR, ar-EG and he-IL.
   - Each has number, date and clock formats, native digits and CLDR plural rules.
-  - The catalogs hold 29 messages in five languages, with no missing entries.
+  - The catalogs hold 49 messages in five languages, with no missing entries.
   - The bar clock follows `locale`.
 - **Shaping, bidi, font fallback:** `rustybuzz` shapes the text and `unicode-bidi` orders the runs.
   - desktopd adds Noto Sans Arabic and Hebrew fallback fonts.
@@ -1191,6 +1191,11 @@ Speech output since 2026-12-23: `speechd` under initd speaks the reader's announ
 Program windows since 2026-12-25: the tree and the reader have the controls of apps built with the SDK (`SURF_ACCESS`,
 ABI 1.30). Host tests in `appkit`, `gfx/tests/access.rs` and the `deskipc` fuzz target; the QEMU suite goes through
 `sdkpad` with the keys (`accessible_app`) and checks that what was chosen is not in the log.
+
+Every control of the system's windows since 2026-12-25: one list of controls per window serves the reader, Tab, the focus
+outline and Enter ([ACCESSIBILITY.md](ACCESSIBILITY.md#accessibility-tree)). `gfx/tests/controls.rs` checks all windows,
+the QEMU suite (`system_controls`) the way through some of them. Notifications (Super+N), Wi-Fi networks and the power
+buttons of the sign-in screen no longer need a pointer. Not yet: moving and sizing windows by keyboard.
 
 ## Phase 7, §12: Packages, updates and the developer ecosystem
 

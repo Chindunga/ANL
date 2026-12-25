@@ -14,20 +14,26 @@ languages, scripts and keyboard layouts are handled. For each item it says where
 - children.
 
 `Desktop::a11y_tree()` builds the tree from what is on screen:
-- **Lock screen:** a sign-in dialog with the people list and the PIN field.
+- **Lock screen:** a sign-in dialog with the people list, the field and the buttons for sleep, restart and shut down.
 - **Bar:** the menu bar, with the clock as a status.
 - **Shelf:** a toolbar of six buttons, each with its position.
 - **Windows:** front window first. They contain:
-  - Files: its list, with the selected item;
   - Terminal: its command line;
-  - Settings: its tabs, plus the rows of the Appearance or Accessibility page;
+  - the system's other windows (Files, Notes, Player, Software, Task Manager, Settings): every control and what the window
+    says, each where it is (below);
   - a program's window: its controls, as the program describes them (below).
-- **Overlays:** Find (search field and results), the permission and administrator prompts, and the current
-  notification.
+- **Overlays:** Find (search field and results), the permission and administrator prompts with their buttons, the
+  notification centre, the window switcher, and the current notification.
 
 At most one element is focused. Each window marks its focused element; when nothing in a window is marked, the
 front window itself carries the focus. A modal surface (the shelf in keyboard mode, Find, a prompt or the
 switcher) takes the focus from windows.
+
+**The system's windows (2026-12-25).** `gfx/src/desktop/controls.rs` lists the controls of each: its tabs, its list, its
+fields and its buttons. The list is the only description there is. The reader names controls from it, Tab goes through
+it, the outline is drawn around the place it gives, and Enter presses that place through the code that handles clicks, so
+a control cannot look, sound or act differently by keyboard. `gfx/tests/controls.rs` opens every window, goes round with
+Tab, and presses every point beside the controls with the pointer: nothing may happen, or a control is missing.
 
 **Caret.** The Terminal command line reports its caret position when the caret is not at the end, for example
 "12 characters, caret at 4". Notes reports the line it shows ("line 3 of 40"). Both are positions only, never
@@ -65,6 +71,11 @@ Turn the reader on in Settings > Accessibility or with `a11y reader on`. After e
 command, the desktop announces the focused element if it changed. The announcement is the element's name,
 role, value, state and position, in the current locale's language. For example: "Settings, button, 4 of 6",
 or in Arabic "الملفات, زر, ١ من ٦".
+
+When the keyboard comes to another window, dialog or tab, that is said first ("Task Manager, window", "Processes, tab,
+selected, 2 of 4"), then the control. What a control answers is said too: an error, a question ("End PID 2? Confirm to
+proceed.") or a result in a line of the window. Numbers that change by themselves, such as the CPU use in the Task
+Manager, are not said again.
 
 Each announcement does two things:
 - it is shown in a caption strip under the bar;
@@ -105,6 +116,10 @@ These parts work without a pointer:
   desktop's keys, and Up and Down read them one by one.
 - **The Terminal's text:** Shift+Up and Shift+Down select lines from the last one upwards, and the screen reader reads
   the line they come to. Ctrl+Shift+C copies, Escape lets go. Edit > Select All takes everything.
+- **Controls:** Tab and Shift+Tab go through the controls of the window in front, and around again. An outline shows where
+  the keyboard is. Enter or Space presses a button or a switch; the arrow keys, Home and End move in a list and in a row of
+  tabs or choices. Ctrl+Tab and Ctrl+Shift+Tab go to the window's next and previous tab from anywhere in it. Clicking in
+  the window takes the outline away.
 - **Shelf:** Super+F6 enters it. Then Tab, Shift+Tab, the arrow keys, Home and End move; Enter or Space opens;
   Escape leaves.
 - **Windows:** Alt+Tab and Alt+Shift+Tab switch, Alt+F4 closes, Super+Up maximises or restores.
@@ -116,11 +131,23 @@ These parts work without a pointer:
 - **Files:** Home and End jump to the first and last item, and what is chosen is scrolled into view. Page Up and Page
   Down scroll by a page.
 - **Notes:** Home and End go to the first and last page, Page Up and Page Down by a page.
-- **Magnifier:** Super+= zooms in, Super+- zooms out, Super+0 turns it off.
-- **Settings:** Tab and Shift+Tab move between its pages.
-  - Permissions: the arrow keys, Page Up and Page Down.
+- **Magnifier:** Super+= zooms in, Super+- zooms out, Super+0 turns it off. See [Magnifier](#magnifier).
+- **Software:** typing searches from anywhere in the window. Up and Down choose an app, Enter opens its page, Escape goes
+  back.
+- **Notifications:** Super+N opens them; the arrow keys go through them, Tab to Clear and Do Not Disturb, Escape closes.
+- **Wi-Fi:** Go > Wi-Fi Networks opens the list of networks; Disconnect is below it.
+- **The sign-in screen:** Left and Right choose the person. Tab and Down go to the buttons for sleep, restart and shut
+  down; typing goes to the field again.
+- **Settings:** Ctrl+Tab for its pages, Tab for what is on one.
+  - Permissions: the arrow keys, Page Up and Page Down choose the app, Tab goes to its switches.
   - Appearance: Up and Down choose a row (mode, wallpaper or accent); Left and Right change it.
   - Accessibility: Up and Down choose a row; Left, Right, Space or Enter change it.
+
+**Held keys (2026-12-25).** One repeater in the kernel (`kernel/src/keyrepeat.rs`) serves every keyboard: USB keyboards only
+tell which keys are down, and what a PS/2 keyboard repeats by itself is left out. The last key pressed repeats until it is
+let go, another one is pressed, or its keyboard is pulled out. The desktop is told that a key is held, and lets it go on
+only where that is meant: moving, and typing or deleting in text. A held Enter does not run a command twice, and a held
+Enter, Space or letter does not confirm the question its first press raised. The same goes for the buttons of a program.
 
 The QEMU `accessibility` suite does all of this with keys only, over USB and over PS/2.
 
@@ -132,10 +159,12 @@ Settings > Accessibility, or `a11y` in the Terminal:
 | --- | --- | --- |
 | Screen reader | on, off | Captions and `reader:` lines. |
 | Text size | 100, 115, 130, 150, 200% | Every glyph is scaled (`Fonts::set_scale`). |
+| Magnifier | off, 2x, 3x, 4x | The same as `a11y zoom <1..4>` and the keys below. |
 | High contrast | on, off | White on black, a yellow accent, no blur and no shadows. Programs are told to use dark mode. |
 | Reduce motion | reduce, full | Turns animations off. |
 | Language and formats | the six locales below | The same as `locale <tag>`. |
 | Keyboard layout | us, gb, de, fr, dvorak | The same as `keyboard <layout>`. |
+| Key repeat | off, slow, normal, fast | How soon and how fast a held key types again: after 1 s, 0.5 s or 0.3 s, then every 120, 40 or 20 ms. |
 
 Each change goes through the shell, which saves it for the signed-in person in `~/.aura-prefs` (one
 `key value` per line). The settings come back at sign-in. Another person starts from the defaults plus their
@@ -144,6 +173,25 @@ for the session but cannot be saved.
 
 The Settings tab names and the Accessibility row labels come from the message catalogs, so they follow the
 language.
+
+## Magnifier
+
+The magnifier enlarges the primary display 2, 3 or 4 times (Super+= and Super+-; Super+0 turns it off). It works on the
+sign-in screen and with a question in front, too.
+
+- **With the pointer** it shows the part of the screen around the pointer. The point under the pointer stays where it
+  is, so a click goes where it looks to go.
+- **With the keyboard** it goes to what has the keyboard: the control, row or menu line, and in text the caret, also in
+  the Terminal and in programs made with the SDK. It moves only as far as it must, with a margin. The next movement of
+  the pointer takes it back to the pointer.
+- **It is kept** for the person who chose it, like the other settings. A choice made on the sign-in screen is for
+  whoever signs in next, and is kept for them.
+
+The desktop chooses the place from its accessibility tree, so what the screen reader reads is what the magnifier shows.
+The kernel enlarges the finished picture and checks that the place is on the screen. A program that does not say where
+its caret is (`SURF_ACCESS` in [SYSCALLS.md](SYSCALLS.md)) gets its field or window shown from the start.
+
+Not yet: smoothed edges (each pixel is repeated), a lens or docked view, and extended displays.
 
 **Text size limits.** Built-in windows keep their fixed layouts, so at 150% and 200% long labels can be clipped. Only the glyphs grow, not the rows and buttons around them.
 
@@ -159,7 +207,7 @@ he-IL. Each locale defines:
 - text direction;
 - CLDR plural rules (French, Arabic with all six forms, Hebrew, and the default rule).
 
-`intl::catalog` has 29 messages in English, German, French, Arabic and Hebrew. These are the app and place
+`intl::catalog` has 49 messages in English, German, French, Arabic and Hebrew. These are the app and place
 names, the spoken role and state names, and the reader messages. A test checks that no catalog has a missing
 entry.
 

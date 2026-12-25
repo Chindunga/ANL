@@ -411,7 +411,8 @@ pub const CALL_STAT: u8 = 0xF9;
 /// `menubar`, `menu`, `menuitem`, `tab`, `toolbar`, `status`, `search`. States, added up: 1 has the keyboard,
 /// 2 selected, 8 checked, 16 not checked, 32 cannot be used, 64 the name and 128 the value is the person's content (it is
 /// said and never logged). `i` of `n` is its place among its kind (0 0: none). The reader says the control that has
-/// the keyboard whenever what it would say changes. A password's value is its length, never its characters.
+/// the keyboard whenever what it would say changes. A password's value is its length, never its characters. In a
+/// `textfield` with the keyboard a `label` without a name or value is where its caret is: the magnifier follows it.
 ///
 /// Windows of any size (ABI 1.31): `SURF_LIMITS` id u32, then the least w and h and the most w and h of the content,
 /// u16 each: the person may change the window's size between them (all 0: no longer; a new window's size is fixed).

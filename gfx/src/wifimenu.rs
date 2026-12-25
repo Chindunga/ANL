@@ -42,6 +42,8 @@ pub struct Menu {
 impl Menu {
     pub fn new(lines: &[String]) -> Menu { Menu { nets: lines.iter().filter_map(|l| Net::parse(l)).take(ROWS_MAX).collect(), asking: None, pass: String::new(), msg: String::new(), sel: 0 } }
     pub fn connected(&self) -> Option<usize> { self.nets.iter().position(|n| n.connected) }
+    /// Rows the keyboard can be on: the networks and, while connected, "Disconnect" after them.
+    pub fn stops(&self) -> usize { self.nets.len() + self.connected().is_some() as usize }
     /// Rows below the networks: the passphrase field while asking, a "Disconnect" row while connected.
     fn extra(&self) -> usize { self.asking.is_some() as usize + self.connected().is_some() as usize }
     pub fn clear_pass(&mut self) {
@@ -62,14 +64,15 @@ pub fn panel_rect(w: f32, m: &Menu) -> Rect {
     let i = icon_rect(w);
     Rect::new((i.x + i.w * 0.5 - PANEL_W * 0.5).min(w - PANEL_W - 8.0), BAR_H + 6.0, PANEL_W, HEAD + rows as f32 * ROW_H + msg + 10.0)
 }
+/// Its shadow: how far below it, and how soft.
+const SHADOW: (f32, f32) = (12.0, 28.0);
 /// What the panel can cover at its largest, shadow included (for damage).
 pub fn panel_extent(w: f32) -> Rect {
     let mut m = Menu::default();
     m.nets = (0..ROWS_MAX).map(|_| Net { ssid: String::new(), signal: 0, secure: false, connected: true, known: false }).collect();
     m.asking = Some(0);
     m.msg = String::from("x");
-    let p = panel_rect(w, &m);
-    Rect::new(p.x - 40.0, p.y - 24.0, p.w + 80.0, p.h + 72.0)
+    panel_rect(w, &m).with_shadow(SHADOW.0, SHADOW.1)
 }
 pub fn row_rect(w: f32, m: &Menu, i: usize) -> Rect { let p = panel_rect(w, m); Rect::new(p.x + 8.0, p.y + HEAD + i as f32 * ROW_H, p.w - 16.0, ROW_H - 4.0) }
 
@@ -99,7 +102,7 @@ fn lock(cv: &mut Canvas, x: f32, y: f32, c: Color) {
 
 pub fn panel(cv: &mut Canvas, f: &mut Fonts, m: &Menu, accent: Color, w: f32) {
     let p = panel_rect(w, m);
-    cv.shadow(p.x, p.y + 12.0, p.w, p.h, 16.0, 28.0, BLACK, 0.45);
+    cv.shadow(p.x, p.y + SHADOW.0, p.w, p.h, 16.0, SHADOW.1, BLACK, 0.45);
     cv.fill_rrect(p.x, p.y, p.w, p.h, 16.0, GLASS_TINT, 0.95);
     cv.stroke_rrect(p.x, p.y, p.w, p.h, 16.0, 1.0, WHITE, 0.14);
     f.draw(cv, Face::Semibold, T_TITLE, p.x + 16.0, p.y + 33.0, "Wi-Fi", ON_GLASS, 1.0, 0.0);
@@ -130,6 +133,7 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, m: &Menu, accent: Color, w: f32) {
     }
     if m.connected().is_some() {
         let r = row_rect(w, m, k);
+        if m.asking.is_none() && m.sel == m.nets.len() { cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, WHITE, 0.10); }
         f.draw(cv, Face::Regular, T_BODY, r.x + 10.0, r.y + 23.0, "Disconnect", ON_GLASS, 0.9, 0.0);
     }
     if !m.msg.is_empty() {

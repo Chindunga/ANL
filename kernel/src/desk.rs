@@ -95,10 +95,8 @@ impl Desk {
                 if x.kind != "xhci" { first_report(x.kind, role); }
                 match role {
                     uusb::Role::Keyboard => {
-                        for (u, m) in x.new_keys(&rep) {
-                            if let Some(k) = hw::usb_key(u, m) { usb_keys.push(k); }
-                            if let Some(k) = keyboard::take_pending() { usb_keys.push(k); }
-                        }
+                        let new = x.new_keys(&rep);
+                        keyboard::usb_report(&new, &rep, &mut usb_keys);
                     }
                     uusb::Role::Mouse => usb_motion.push(Motion::parse(&rep)),
                 }
@@ -116,6 +114,8 @@ impl Desk {
             let r = self.screen.handle(Event::Key(k), con);
             self.bump(r);
         }
+        // A key that is held types again.
+        if let Some(k) = keyboard::repeated() { let r = self.screen.handle(Event::Held(k), con); self.bump(r); }
         // Coalesce motion and wheel steps; deliver button edges and the wheel at the position they happened.
         let (mut moved, mut wheel) = (false, 0i32);
         let mut packets = usb.motion.into_iter();
@@ -215,7 +215,7 @@ impl Desk {
                     (udesk::Screen::new(self.fb.w, self.fb.h, fonts, con, Vec::new(), clock), true)
                 }
             };
-            next.carry(self.screen.cursor(), self.screen.zoom(), con);
+            next.carry(self.screen.cursor(), self.screen.zoomed(), con);
             let mut old = core::mem::replace(&mut self.screen, next);
             old.close(aurora_gfx::App::Player, con);
             self.parked.push((from, old));
@@ -237,13 +237,8 @@ impl Desk {
 
     /// Draws what changed, unless the display is blanked or the frame comes too soon after the last (then it is held).
     pub(crate) fn draw(&mut self, con: &mut Console) {
-        // The magnifier follows the pointer: while it is on, a pointer move redraws the whole (enlarged) screen.
-        let (zoom, cursor) = (self.screen.zoom(), self.screen.cursor());
-        if video::set_view(zoom, cursor.0, cursor.1) {
-            let (ox, oy) = video::zoom_origin(zoom.max(1) as usize, self.fb.w, self.fb.h, cursor.0.max(0) as usize, cursor.1.max(0) as usize);
-            if TEST_SERIAL { serial::write_line(&format!("magnifier: {}x around {},{} shows from {},{}", zoom, cursor.0, cursor.1, ox, oy)); }
-            self.repaint();
-        }
+        // The magnifier: while it is on, every frame redraws the whole (enlarged) screen, a pointer move too.
+        if video::set_view(self.screen.zoom(), self.screen.view()) { self.repaint(); }
         // GPU layers: desktopd lifts a dragged window onto one only while the display driver composes them.
         let layers = video::layer::ok();
         if layers != self.layers_told {
@@ -267,6 +262,7 @@ impl Desk {
             Redraw::None => {}
             Redraw::Cursor => {
                 let (x0, y0, x1, y1) = self.screen.update_cursor(con);
+                video::set_view(self.screen.zoom(), self.screen.view());
                 self.fb.present_rect(self.screen.back(), x0, y0, x1, y1);
             }
             // Frame pacing: at most one frame per refresh; one asked for sooner waits (`held_full`) and takes
@@ -276,8 +272,10 @@ impl Desk {
                 self.held_full = false;
                 let t0 = arch::idt::TICKS.load(Ordering::Relaxed);
                 let us0 = video::pace::now_us();
-                let (cv, rects) = self.screen.render(con);
-                self.fb.present_rects(cv, &rects);
+                let rects = self.screen.render(con).1;
+                // The magnifier goes where this frame has the keyboard.
+                video::set_view(self.screen.zoom(), self.screen.view());
+                self.fb.present_rects(self.screen.back(), &rects);
                 // The GPU layer after the desktop it lies over, so the driver never shows one without the other.
                 if let Some(l) = self.screen.sync_layer() { if TEST_SERIAL { serial::write_line(&l); } }
                 let us1 = video::pace::now_us();

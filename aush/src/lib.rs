@@ -100,6 +100,8 @@ pub trait Host {
     /// `power inject ...` (test images): a made-up sensor reading for the power policy, flagged as such.
     /// The keyboard layout: sets it when `name` is given; answers the layout now in use.
     fn keyboard(&mut self, _name: Option<&str>) -> Result<String, String> { Err(String::from("keyboard layouts are not supported on this host")) }
+    /// How keys repeat while they are held: 0 not at all, 1 slow, 2 normal, 3 fast.
+    fn key_repeat(&mut self, _pace: u8) -> Result<(), String> { Ok(()) }
     /// The locale the system clock and console use: sets it when `tag` is given; answers its tag.
     fn locale(&mut self, _tag: Option<&str>) -> Result<String, String> { Ok(String::from("en-US")) }
     fn power_inject(&mut self, _args: &[&str]) -> Result<String, String> { Err(String::from("power inject is not supported on this host")) }
@@ -1308,10 +1310,19 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     (Some(k @ ("reader" | "contrast")), Some(v @ ("on" | "off"))) => (k, v),
                     (Some("text"), Some(v)) => ("text", v),
                     (Some("motion"), Some(v @ ("reduce" | "full"))) => ("motion", v),
-                    _ => { out.push(err(name, "usage: a11y [status|tree] | a11y reader on|off | a11y text 100..200 | a11y contrast on|off | a11y motion reduce|full")); return; }
+                    (Some("repeat"), Some(v)) if aurora_gfx::desktop::REPEATS.contains(&v) => ("repeat", v),
+                    (Some("zoom"), Some("off")) => ("zoom", "1"),
+                    (Some("zoom"), Some(v)) => ("zoom", v.trim_end_matches('x')),
+                    _ => { out.push(err(name, "usage: a11y [status|tree] | a11y reader on|off | a11y text 100..200 | a11y zoom 1..4 | a11y contrast on|off | a11y motion reduce|full | a11y repeat off|slow|normal|fast")); return; }
                 };
                 if k == "text" && !v.trim_end_matches('%').parse::<u16>().is_ok_and(|t| (100..=200).contains(&t)) {
                     out.push(err(name, "text size is 100 to 200 (percent)")); return;
+                }
+                if k == "zoom" && !v.parse::<u32>().is_ok_and(|z| (1..=aurora_gfx::desktop::ZOOM_MAX).contains(&z)) {
+                    out.push(err(name, "the magnifier enlarges 1 (off) to 4 times")); return;
+                }
+                if let (Some(n), "repeat") = (aurora_gfx::desktop::REPEATS.iter().position(|r| *r == v), k) {
+                    if let Err(e) = self.host.key_repeat(n as u8) { out.push(err(name, e)); return; }
                 }
                 if !matches!(k, "status" | "tree") { self.save_pref(k, v.trim_end_matches('%')); }
                 r.effects.push(Effect::Access(String::from(k), String::from(v)));

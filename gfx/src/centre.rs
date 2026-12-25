@@ -40,7 +40,12 @@ pub struct Centre {
     pub unread: usize,
     /// Toasts Do Not Disturb kept out of sight since start.
     pub quieted: u64,
+    /// The keyboard is in the panel: at Do Not Disturb (0), Clear (1), or a notification (2 and on).
+    pub at: Option<usize>,
 }
+
+/// Before the notifications in the panel.
+pub const CONTROLS: usize = 2;
 
 impl Centre {
     /// Remembers a notification; true when it should also be shown as a toast now.
@@ -57,6 +62,17 @@ impl Centre {
     pub fn scroll(&mut self, n: isize) -> bool {
         let to = self.top.saturating_add_signed(n).min(self.notes.len().saturating_sub(PANEL_ROWS));
         core::mem::replace(&mut self.top, to) != to
+    }
+    /// How many places the keyboard can be at: the panel's own controls, and a row for each notification.
+    pub fn stops(&self) -> usize { CONTROLS + self.notes.len() }
+    /// Moves the keyboard to control `to` of the panel, as far as there is one, and shows it.
+    pub fn go(&mut self, to: usize) {
+        let to = to.min(self.stops() - 1);
+        self.at = Some(to);
+        if let Some(i) = to.checked_sub(CONTROLS) {
+            if i < self.top { self.top = i; }
+            if i >= self.top + PANEL_ROWS { self.top = i + 1 - PANEL_ROWS; }
+        }
     }
     /// The program to start again for row `i` (the row goes: its action is done).
     pub fn take_reopen(&mut self, i: usize) -> Option<String> {
@@ -90,11 +106,30 @@ pub fn reopen_rect(w: f32, i: usize) -> Rect { let r = row_rect(w, i); Rect::new
 /// The clock on the bar: a click opens or closes the panel.
 pub fn clock_rect(w: f32) -> Rect { Rect::new(w * 0.5 - 70.0, 0.0, 140.0, BAR_H) }
 /// What the panel covers, its shadow included (for damage).
-pub fn panel_extent(w: f32) -> Rect { let p = panel_rect(w); Rect::new(p.x - 40.0, p.y - 24.0, p.w + 80.0, p.h + 72.0) }
+/// The shadow of the panel and of the switcher: how far below them, and how soft.
+const SHADOW: (f32, f32) = (14.0, 30.0);
+pub fn panel_extent(w: f32) -> Rect { panel_rect(w).with_shadow(SHADOW.0, SHADOW.1) }
+
+/// Where a control of the panel is ([`Centre::at`]); one that is scrolled away, the panel.
+pub fn control_rect(w: f32, c: &Centre, at: usize) -> Rect {
+    match at {
+        0 => dnd_rect(w),
+        1 => clear_rect(w),
+        n => match (n - CONTROLS).checked_sub(c.top) { Some(slot) if slot < PANEL_ROWS => row_rect(w, slot), _ => panel_rect(w) },
+    }
+}
 
 pub fn panel(cv: &mut Canvas, f: &mut Fonts, c: &Centre, accent: Color, w: f32) {
+    rows(cv, f, c, accent, w);
+    if let Some(at) = c.at {
+        let r = control_rect(w, c, at);
+        cv.stroke_rrect(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, 14.0, 2.0, WHITE, 1.0);
+    }
+}
+
+fn rows(cv: &mut Canvas, f: &mut Fonts, c: &Centre, accent: Color, w: f32) {
     let p = panel_rect(w);
-    cv.shadow(p.x, p.y + 14.0, p.w, p.h, 20.0, 30.0, BLACK, 0.50);
+    cv.shadow(p.x, p.y + SHADOW.0, p.w, p.h, 20.0, SHADOW.1, BLACK, 0.50);
     cv.fill_rrect(p.x, p.y, p.w, p.h, 20.0, GLASS_TINT, 0.95);
     cv.stroke_rrect(p.x, p.y, p.w, p.h, 20.0, 1.0, WHITE, 0.14);
     f.draw(cv, Face::Semibold, T_TITLE, p.x + 18.0, p.y + 35.0, "Notifications", ON_GLASS, 1.0, 0.0);
@@ -155,7 +190,7 @@ pub fn switcher_rect(w: f32, h: f32, n: usize) -> Rect {
     let ph = rows as f32 * (TILE_H + TILE_GAP) - TILE_GAP + 32.0;
     Rect::new(libm::roundf((w - pw) * 0.5), libm::roundf((h - ph) * 0.5), pw, ph)
 }
-pub fn switcher_extent(w: f32, h: f32, n: usize) -> Rect { let r = switcher_rect(w, h, n); Rect::new(r.x - 40.0, r.y - 24.0, r.w + 80.0, r.h + 72.0) }
+pub fn switcher_extent(w: f32, h: f32, n: usize) -> Rect { switcher_rect(w, h, n).with_shadow(SHADOW.0, SHADOW.1) }
 
 /// Fits `src` into `r`, letterboxed (nearest sample).
 fn picture(cv: &mut Canvas, src: &Canvas, r: Rect) {
@@ -175,7 +210,7 @@ fn picture(cv: &mut Canvas, src: &Canvas, r: Rect) {
 
 pub fn switcher(cv: &mut Canvas, f: &mut Fonts, tiles: &[Tile], sel: usize, accent: Color, w: f32, h: f32) {
     let r = switcher_rect(w, h, tiles.len());
-    cv.shadow(r.x, r.y + 14.0, r.w, r.h, 22.0, 30.0, BLACK, 0.5);
+    cv.shadow(r.x, r.y + SHADOW.0, r.w, r.h, 22.0, SHADOW.1, BLACK, 0.5);
     cv.fill_rrect(r.x, r.y, r.w, r.h, 22.0, GLASS_TINT, 0.94);
     cv.stroke_rrect(r.x, r.y, r.w, r.h, 22.0, 1.0, WHITE, 0.14);
     let cols = per_row(w).min(tiles.len().max(1));

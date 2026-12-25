@@ -4,7 +4,7 @@
 //! are said and not logged.
 use crate::area;
 use crate::edit::text_of;
-use crate::ui::{Kind, Rect, Ui};
+use crate::ui::{byte_at, field_shift, Kind, Rect, Ui, AREA_PAD, AREA_TOP, FIELD_PAD};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -35,7 +35,11 @@ impl Ui {
             Kind::Button => node(Role::Button, &w.text).states(on),
             Kind::CheckBox { checked } => node(Role::CheckBox, &w.text).states(on | if *checked { CHECKED } else { UNCHECKED }),
             Kind::Image { .. } => node(Role::Image, &w.text).states(OWN_NAME),
-            Kind::TextField { .. } | Kind::TextArea { editable: true, .. } => node(Role::TextField, &w.text).value(self.amount(i)).states(on),
+            // With the keyboard it has its caret in it, which the magnifier follows.
+            Kind::TextField { .. } | Kind::TextArea { editable: true, .. } => {
+                let n = node(Role::TextField, &w.text).value(self.amount(i)).states(on);
+                match self.caret_rect(i).filter(|_| focused) { Some(r) => n.child(Node::caret(at(r))), None => n }
+            }
             // What is only read is read out a line at a time, as it scrolls.
             Kind::TextArea { text, top, .. } => {
                 let ls = self.area_lines(i);
@@ -74,6 +78,24 @@ impl Ui {
         }
     }
 
+    /// Where the caret of a text control shows in the window; None when it is scrolled away.
+    fn caret_rect(&self, i: usize) -> Option<Rect> {
+        let r = self.widgets[i].rect;
+        match &self.widgets[i].kind {
+            Kind::TextField { text, caret } => {
+                let at = self.widths.sum(&text[..byte_at(text, *caret)]);
+                Some(Rect::new(r.x + (FIELD_PAD + at - field_shift(at, r.w as f32)) as i32, r.y, 2, r.h))
+            }
+            Kind::TextArea { text, caret, top, .. } => {
+                let (ls, at) = (self.area_lines(i), byte_at(text, *caret));
+                let l = area::line_of(&ls, at);
+                let row = l.checked_sub(*top).filter(|&k| k < self.area_shape(i).1)?;
+                Some(Rect::new(r.x + AREA_PAD + self.widths.sum(&text[ls[l].0..at]) as i32, r.y + AREA_TOP + row as i32 * self.line_h(), 2, self.line_h()))
+            }
+            _ => None,
+        }
+    }
+
     /// How much text a control holds, where the caret is unless it is at the end, and how much is selected.
     fn amount(&self, i: usize) -> String {
         let Some((text, caret)) = text_of(&self.widgets[i].kind) else { return String::new() };
@@ -82,7 +104,7 @@ impl Ui {
         if let Some((a, b)) = self.selection(self.widgets[i].id) { return format!("{}, {} selected", v, b - a); }
         if text.contains('\n') {
             let ls = self.area_lines(i);
-            v.push_str(&format!(", line {} of {}", area::line_of(&ls, crate::ui::byte_at(text, caret)) + 1, ls.len()));
+            v.push_str(&format!(", line {} of {}", area::line_of(&ls, byte_at(text, caret)) + 1, ls.len()));
         }
         if caret < len { v.push_str(&format!(", caret at {}", caret)); }
         v
@@ -115,6 +137,29 @@ mod tests {
         assert_eq!((u.access()[0].name.as_str(), u.access()[0].states & OWN_NAME), ("Replace a.txt? Cancel", OWN_NAME));
         u.set_about(1, "");
         assert_eq!((u.access()[0].name.as_str(), u.access()[0].states & OWN_NAME), ("Cancel", 0));
+    }
+
+    #[test]
+    fn the_caret_is_where_it_is_drawn() {
+        let caret = |u: &Ui| a11y::decode(&u.access_text(), 320, 400).unwrap().iter().find_map(|n| n.focused()?.children.iter().find(|c| c.is_caret()).map(|c| c.bounds));
+        let mut u = Ui::new(320, 400, Theme::default());
+        u.text_field(1, Rect::new(10, 50, 100, 28), "Name");
+        u.text_area(2, Rect::new(10, 100, 200, 52), "Notes");
+        assert_eq!(caret(&u), None, "no control has the keyboard");
+        u.focus(Some(1));
+        let empty = caret(&u).unwrap();
+        assert!(empty.x > 10.0 && empty.x < 24.0 && (empty.y, empty.h) == (50.0, 28.0), "{empty:?}");
+        key(&mut u, Key::Char('w'));
+        assert!(caret(&u).unwrap().x > empty.x);
+        for _ in 0..60 { key(&mut u, Key::Char('w')); }
+        let end = caret(&u).unwrap();
+        assert!(end.x > 90.0 && end.x < 110.0, "in the field however long the text: {end:?}");
+        // In an area it goes down with the lines until they scroll.
+        u.focus(Some(2));
+        let (first, mut last) = (caret(&u).unwrap(), 0.0);
+        assert!(first.y >= 100.0 && first.x < 30.0);
+        for _ in 0..5 { key(&mut u, Key::Enter); last = caret(&u).unwrap().y; }
+        assert!(last > first.y && last + first.h <= 152.0, "{first:?} {last}");
     }
 
     #[test]

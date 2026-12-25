@@ -179,6 +179,11 @@ class Qemu:
         import shutil; shutil.copy(SER, f"target/serial-{self.tag}.log")
         # Test images log every break of the kernel's lock order (KERNEL-INVARIANTS.md §1) once per place.
         for l in sorted(set(re.findall(r"lockcheck: [^\n]*", log()))): failures.append(f"{self.tag}: {l}")
+        # They also compare every frame with the last one, and samples of them with a full composition: a pixel that
+        # changed and was not reported stays wrong on the display until something else draws over it.
+        wrong = re.findall(r"damage: \d+ pixels changed outside[^\n]*|compose: \d+ pixels differ from a full composition[^\n]*", log())
+        for l in wrong[:5]: failures.append(f"{self.tag}: {l}")
+        if len(wrong) > 5: failures.append(f"{self.tag}: {len(wrong) - 5} more frames like these")
 
 ALICE_PIN = "1111"
 def signin(q, pin=None, who="alice"):
@@ -418,7 +423,7 @@ def account_smoke():
     q = boot("enrollment-persisted")
     try:
         wait_for(r"First frame presented", timeout=90)
-        q.mon("sendkey tab")  # reset is not available once enrolled
+        q.mon("sendkey tab")  # reset is not available once enrolled: Tab goes to the power buttons, typing back to the field
         q.type(recovery)
         no_shell()
         q.type(password)
@@ -975,11 +980,6 @@ def wav_samples(path):
         i += 8 + n + (n & 1)
     return fmt, ()
 
-def boot9():
-    make_boot9_disk()
-    if os.path.exists(WAVOUT): os.remove(WAVOUT)
-    q = Qemu("boot9", args=["-drive", f"if=ide,index=3,format=raw,file={MEDIA}"],
-             AUDIODEV=f"wav,id=snd0,path={WAVOUT},out.frequency=48000,out.channels=2,out.format=s16", HDA_OPTS=hda_untimed())
 def sound_errors(want, pcm, off, lo, hi, step=1):
     """How far the recording is from what it should hold: the sum of squares of want[i] - pcm[i + off] for i in lo..hi, and the
     same with one gap of the emulator allowed for. QEMU's codec throws its whole 8192-byte buffer away when the host takes
@@ -997,6 +997,11 @@ def sound_errors(want, pcm, off, lo, hi, step=1):
         done += x; late -= y
     return plain * step, cost * step
 
+def boot9():
+    make_boot9_disk()
+    if os.path.exists(WAVOUT): os.remove(WAVOUT)
+    q = Qemu("boot9", args=["-drive", f"if=ide,index=3,format=raw,file={MEDIA}"],
+             AUDIODEV=f"wav,id=snd0,path={WAVOUT},out.frequency=48000,out.channels=2,out.format=s16", HDA_OPTS=hda_untimed())
     wait_for("First frame presented")
     wait_for(r"audio: codec [^\n]*DAC")
     wait_for(r"audio: 48 kHz 16-bit stereo output stream ready")
@@ -1516,13 +1521,13 @@ def task_manager_smoke():
         if re.search(r"wm: open Task Manager", log()[n:]):
             raise RuntimeError("Task Manager opened while locked")
         n = q.mark(); q.mon("sendkey ctrl-shift-esc"); require(r"wm: open Task Manager", n)
-        n = q.mark(); q.mon("sendkey tab"); require(r"tasks: processes \(3 visible\)", n)  # kernel, bob's shell and agentd
+        n = q.mark(); q.mon("sendkey ctrl-tab"); require(r"tasks: processes \(3 visible\)", n)  # kernel, bob's shell and agentd
         n = q.mark(); q.mon("sendkey meta_l-l"); require(r"frame: [^\n]*locked=true", n)
         n = q.mark(); q.mon("sendkey left"); require(r"lock: user alice", n)
         signin(q)
         q.click(1190, 80)  # Dismiss the welcome toast before capturing the UI.
         n = q.mark(); q.mon("sendkey ctrl-shift-esc"); require(r"wm: open Task Manager", n)
-        n = q.mark(); q.mon("sendkey tab"); require(r"tasks: processes \(4 visible\)", n)
+        n = q.mark(); q.mon("sendkey ctrl-tab"); require(r"tasks: processes \(4 visible\)", n)
         require(r"resources: cpu=Some\((?:[4-9]\d|100)\.\d+\)", n)
         n = q.mark(); q.click(480, 405); q.click(970, 610)  # spin: the fourth row
         require(rf"tasks: confirm pid {spin}\b", n)
@@ -1534,7 +1539,7 @@ def task_manager_smoke():
         n = q.mark(); q.click(970, 610)
         require(rf"tasks: ended pid {spin}\b", n)
         require(rf"proc: spin \(pid {spin}\) ended by request", n)
-        n = q.mark(); q.mon("sendkey tab"); require(r"tasks: performance", n)
+        n = q.mark(); q.mon("sendkey ctrl-tab"); require(r"tasks: performance", n)
         require(r"frame: [^\n]*focus=Task Manager", n)
         require(r"resources: cpu=Some\((?:\d|[1-3]\d)\.\d+\) ram=[1-9]\d*/[1-9]\d* disk=Some\([^\n]+\) gpu=None", n)
         n = q.mark(); q.click(135, 240); require(r"wm: focus Terminal", n)
@@ -1590,8 +1595,10 @@ def task_manager_smoke():
 def accessibility_smoke():
     """Use real guest input and screenshots; do not inject desktop events."""
     def require(pat, after=0):
-        if not wait_for(pat, after, 30):
+        m = wait_for(pat, after, 30)
+        if not m:
             raise RuntimeError(f"keyboard workflow did not reach {pat!r}")
+        return m
 
     def shelf_top(name):
         with open(f"target/shots/{name}.ppm", "rb") as f:
@@ -1618,7 +1625,7 @@ def accessibility_smoke():
             signin(q)
             locked = re.split(r"lock: signed in", log()[n:], maxsplit=1)[0]
             assert not re.search(r"keyboard:|shelf:|wm:|find: open", locked), locked
-            assert re.search(r"magnifier: 2x around[^\n]*\n(.*\n)*.*magnifier: off", locked), "magnifier did not work on the lock screen"
+            assert re.search(r"magnifier: 2x\n(.*\n)*.*magnifier: off", locked), "magnifier did not work on the lock screen"
             assert ("first keystroke received from the USB keyboard" in log()) == (transport == "full")
 
             def key(chord, expect):
@@ -1655,7 +1662,7 @@ def accessibility_smoke():
             key("meta_l-up", r"wm: restore Files")
             key("alt-f4", r"wm: close Files")
             key("alt-shift-tab", r"wm: focus Terminal")
-            # Screen magnifier: the enlarged screen must be the unmagnified one, scaled around the pointer.
+            # Screen magnifier: the enlarged screen must be the unmagnified one, scaled from the view's corner on.
             def pixels(name):
                 with open(f"target/shots/{name}.ppm", "rb") as f:
                     assert f.readline().strip() == b"P6"
@@ -1672,14 +1679,15 @@ def accessibility_smoke():
             time.sleep(2); q.shot(tag + "-zoom-off")
             n = q.mark()
             key("meta_l-equal", r"magnifier: 2x")
-            m = re.search(r"magnifier: 2x around (\d+),(\d+) shows from (\d+),(\d+)", log()[n:])
-            if not m: raise RuntimeError("magnifier did not report its view")
-            ox, oy = int(m.group(3)), int(m.group(4))
-            require(r"frame: [^\n]*zoom=2", n)
+            m = require(r"frame: [^\n]*zoom=2 view=(\d+),(\d+)", n)
+            ox, oy = int(m.group(1)), int(m.group(2))
             time.sleep(1); q.shot(tag + "-zoom-2x")
             r = same(pixels(tag + "-zoom-off"), pixels(tag + "-zoom-2x"), lambda x, y: (ox + x // 2, oy + y // 2))
             print(f"  magnifier 2x: {r:.1%} of sampled pixels match the scaled screen")
             if r < 0.9: failures.append(f"{tag}: magnified screen matches only {r:.1%}")
+            # It goes where the keyboard is: down to the shelf, and back up to the command line.
+            key("meta_l-f6", r"magnifier: moves to \d+,400 with the keyboard")
+            key("esc", r"magnifier: moves to \d+,[123]?\d?\d with the keyboard")
             key("meta_l-equal", r"magnifier: 3x")
             key("meta_l-minus", r"magnifier: 2x")
             key("meta_l-0", r"magnifier: off")
@@ -1724,39 +1732,49 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     key("right", r"reader: Settings, button, 4 of 6")
     key("ret", r"wm: focus Settings")
     require(r"reader: About, tab, selected, 1 of 7")
-    key("tab", r"reader: Permissions, tab, selected, 2 of 7")
-    key("tab", r"reader: Mode, slider, (Light|Dark), 1 of 3")
+    # Tab goes through what is in the window; Enter and Space press it. Ctrl+Tab is for the window's tabs.
+    key("ctrl-tab", r"reader: Permissions, tab, selected, 2 of 7")
+    key("ctrl-tab", r"reader: Mode, slider, (Light|Dark), 1 of 3")
     key("right", r"theme: (dark|light)")
     key("left", r"theme: (dark|light)")
     key("down", r"reader: Wallpaper, slider, [^\n]*2 of 3")
     key("down", r"reader: Accent, slider, [^\n]*3 of 3")
     key("right", r"look: [^\n]*accent (?!auto)")
     key("left", r"look: [^\n]*accent auto")
-    key("tab", r"settings: page Status")
-    key("tab", r"reader: Screen reader, check box, checked, 1 of 6")
+    key("ctrl-tab", r"settings: page Status")
+    key("ctrl-tab", r"reader: Screen reader, check box, checked, 1 of 8")
     time.sleep(1); q.shot(tag + "-a11y-page")
     before = black(tag + "-a11y-page")
-    key("down", r"reader: Text size, slider, 100%, 2 of 6")
+    key("down", r"reader: Text size, slider, 100%, 2 of 8")
     key("right", r"a11y: [^\n]*text 115%")
-    require(r"reader: Text size, slider, 115%, 2 of 6")
+    require(r"reader: Text size, slider, 115%, 2 of 8")
     key("left", r"a11y: [^\n]*text 100%")
-    key("down", r"reader: High contrast, check box, not checked, 3 of 6")
+    key("down", r"reader: Magnifier, slider, off, 3 of 8")
+    key("right", r"magnifier: 2x")
+    require(r"reader: Magnifier, slider, 2x, 3 of 8")
+    key("left", r"magnifier: off")
+    key("down", r"reader: High contrast, check box, not checked, 4 of 8")
     key("spc", r"a11y: [^\n]*high contrast on")
-    require(r"reader: High contrast, check box, checked, 3 of 6")
+    require(r"reader: High contrast, check box, checked, 4 of 8")
     time.sleep(1); q.shot(tag + "-contrast")
     after = black(tag + "-contrast")
     print(f"  high contrast: black share {before:.1%} -> {after:.1%}")
     if after < before + 0.05: failures.append(f"{tag}: high contrast did not darken the screen ({before:.1%} -> {after:.1%})")
     key("spc", r"a11y: [^\n]*high contrast off")
-    key("down", r"reader: Reduce motion, check box, not checked, 4 of 6")
+    key("down", r"reader: Reduce motion, check box, not checked, 5 of 8")
     key("spc", r"a11y: [^\n]*reduce motion on")
     key("spc", r"a11y: [^\n]*reduce motion off")
-    key("down", r"reader: Language and formats, slider, English \(UK\), 5 of 6")
-    key("down", r"reader: Keyboard layout, slider, us, 6 of 6")
+    key("down", r"reader: Language and formats, slider, English \(UK\), 6 of 8")
+    key("down", r"reader: Keyboard layout, slider, us, 7 of 8")
     key("right", r"keyboard: layout gb")
     key("left", r"keyboard: layout us")
+    key("down", r"reader: Key repeat, slider, normal, 8 of 8")
+    key("right", r"a11y: [^\n]*key repeat fast")
+    key("left", r"a11y: [^\n]*key repeat normal")
     # Back to the Terminal (it is behind Settings) without the pointer.
     key("alt-tab", r"wm: focus Terminal")
+    system_controls(q, tag, key, require)
+    held_keys(q, tag, require)
     # German layout from the shell: Y and Z swap, [ types u-umlaut, and the acute dead key composes.
     q.run("keyboard de", r"keyboard: layout de")
     n = q.mark()
@@ -1780,13 +1798,16 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     q.run("locale en-GB", r"locale: en-GB")
     # Choices are kept per person (~/.aura-prefs) and come back at sign-in; the reader says notifications.
     q.run("a11y text 130", r"a11y: [^\n]*text 130%")
+    q.run("a11y zoom 5", r"1 \(off\) to 4")
+    q.run("a11y zoom 2", r"magnifier: 2x")
     n = q.mark()
     q.mon("sendkey meta_l-l 160", 0.4)
     require(r"frame: [^\n]*locked=true", n)
     signin(q)
     require(r"a11y: [1-9]\d* saved preference\(s\) for alice", n)
     require(r"reader: Welcome back, alice", n)
-    q.run("read /home/alice/.aura-prefs", r"out: [^\n]*text 130")
+    n = q.mark(); q.run("read /home/alice/.aura-prefs", r"out: [^\n]*text 130"); require(r"out: [^\n]*zoom 2", n)
+    q.run("a11y zoom off", r"magnifier: off")
     # Unicode input method: Ctrl+U, the code, Space.
     n = q.mark()
     q.type("say ", enter=False)
@@ -1799,11 +1820,71 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     q.run("a11y reader off", r"reader: Screen reader off")
 
 
+def held_keys(q, tag, require):
+    """A key that is held types again and again, at the person's pace; a held Enter runs a command once. USB keyboards do
+    not repeat by themselves, and QEMU's PS/2 keyboard does not either."""
+    def hold(ms):
+        n = q.mark()
+        q.mon(f"sendkey x {ms}", ms / 1000 + 1.0)
+        q.mon("sendkey ret 1400", 2.4)
+        require(r"cmd: [^\n]*\$ x+\n", n)
+        runs = re.findall(r"cmd: [^\n]*\$ (x*)\n", log()[n:])
+        if len(runs) != 1: failures.append(f"{tag}: a held Enter ran {len(runs)} commands")
+        return len(runs[0])
+    typed = hold(2000)
+    print(f"  held key: {typed} times in 2 s")
+    if not 5 <= typed <= 45: failures.append(f"{tag}: a key held for 2 s typed {typed} times")
+    q.run("a11y repeat off", r"a11y: [^\n]*key repeat off")
+    typed = hold(1200)
+    if typed != 1: failures.append(f"{tag}: with repeating off a held key typed {typed} times")
+    q.run("a11y repeat normal", r"a11y: [^\n]*key repeat normal")
+
+
+def system_controls(q, tag, key, require):
+    """The system's own windows by keyboard alone, with the reader: every button and field is reached with Tab, said by
+    name, and pressed with Enter or Space. (The host test gfx/tests/controls.rs goes through all of them.)"""
+    # Files: the button to the folder above, the way there, the search, the places at the side.
+    key("meta_l-f6", r"reader: Files, button, 1 of 6")
+    key("ret", r"reader: Files, window")
+    key("tab", r"reader: Enclosing Folder, button")
+    n = q.mark()
+    for _ in range(3):
+        if re.search(r"reader: [^\n]*list item, selected, \d of \d", log()[n:]): break
+        key("tab", r"reader: [^\n]+")
+    require(r"reader: Search, button", n); require(r"reader: [^\n]*list item, selected, \d of \d", n)
+    key("alt-shift-tab", r"reader: Terminal, window")
+    # Task Manager: a process is chosen with the arrows, End process is a button, and what it asks is said.
+    key("ctrl-shift-esc", r"reader: Task Manager, window")
+    key("ctrl-tab", r"reader: Processes, tab, selected, 2 of 4")
+    key("down", r"reader: [^\n]*, list item, PID \d+, [^\n]*selected, 1 of \d+")
+    time.sleep(0.5); q.shot(tag + "-task-row")
+    key("shift-tab", r"reader: Processes, tab, selected, 2 of 4")
+    time.sleep(0.5); q.shot(tag + "-focus-ring")
+    key("right", r"reader: Performance, tab, selected, 3 of 4")
+    key("tab", r"reader: [^\n]+")
+    key("alt-f4", r"wm: close Task Manager")
+    # Software: typing goes to the search from anywhere, Down to the list, Enter opens the app's sheet.
+    q.run("open Software", r"reader: Software, window")
+    key("tab", r"reader: [^\n]+")
+    key("down", r"reader: [^\n]+")
+    key("alt-f4", r"wm: close Software")
+    # Notifications: opened with Super+N; the newest first, then what the panel has.
+    key("meta_l-n", r"reader: Notifications, dialog")
+    key("tab", r"reader: [^\n]+")
+    time.sleep(0.5); q.shot(tag + "-notifications")
+    key("esc", r"reader: Command line, text field")
+
+
 def accessible_app(q, tag, key, require):
     """A program's window (SDK 1.3, SURF_ACCESS): the reader follows the keyboard through its controls. What is typed or
     chosen in it is the person's: the log has the control and how much it holds, never what."""
     n = q.mark(); q.run("run sdkpad", r"started sdkpad as pid")
     require(r"reader: Write something, text field, 0 characters", n)
+    # The magnifier shows the caret in it.
+    key("meta_l-equal", r"frame: [^\n]*zoom=2 view=(\d+),(\d+)")
+    key("meta_l-equal", r"frame: [^\n]*zoom=3 view=(\d+),(\d+)")
+    time.sleep(0.5); q.shot(tag + "-magnified-text")
+    key("meta_l-0", r"magnifier: off")
     key("q", r"reader: Write something, text field, 1 character")
     key("shift-left", r"reader: Write something, text field, 1 character, 1 selected")
     key("tab", r"reader: Cover, choice\n")
@@ -1975,7 +2056,7 @@ def app_permissions_smoke():
         n = q.mark(); q.click(900, 154); require(r"software: sorted updates first", n)
         n = q.mark(); q.click(900, 154); require(r"software: sorted a to z", n)
         n = q.mark()
-        q.mon("sendkey tab", 0.3); q.mon("sendkey tab", 0.3)
+        q.mon("sendkey ctrl-tab", 0.3); q.mon("sendkey ctrl-tab", 0.3)
         require(r"software: history, [1-9]\d* entr", n)
         time.sleep(0.5); q.shot("software-history")
         # Recovery from Software: an update installed from a file keeps the version it replaced, and the
@@ -2437,7 +2518,7 @@ def services_smoke():
         # The Task Manager lists them first, as theirs to control: stopped only when asked twice, started at once.
         n = q.mark(); q.mon("sendkey ctrl-shift-esc"); require(r"wm: (focus|open) Task Manager", n)
         for _ in range(3):
-            q.mon("sendkey tab", 0.4)
+            q.mon("sendkey ctrl-tab", 0.4)
         require(r"tasks: services \(\d+ listed\)", n)
         q.mon("sendkey down", 0.4)
         n = q.mark(); q.mon("sendkey spc"); require(r"tasks: details of mine \(\d\d? lines\)", n); time.sleep(1); q.shot("services-details")
@@ -2634,6 +2715,11 @@ def memory_smoke():
         n = q.mark(); q.run("memprobe check"); require(r"memprobe: \d+ of 3072 pages were taken while the shell waited in a console read, 0 mismatches ok", n, 120)
         n = q.mark(); q.run("run spintest"); require(r"spintest: done", n, 300)
         n = q.mark(); q.run("run oomtest"); require(r"oomtest: done", n, 400)
+        # With the swap nearly full, a search for pages to swap out must not go through every page of every program:
+        # it holds the scheduler, so nothing else runs meanwhile (15 s here, before it asked for room first).
+        n = q.mark(); q.run("cpu", r"pages to swap out searched for \d+ times"); searches, longest = map(int, require(r"pages to swap out searched for (\d+) times, longest (\d+) us", n).groups())
+        print(f"  swap: {searches} searches, the longest {longest} us")
+        if not searches or longest > 2_000_000: raise RuntimeError(f"a search for pages to swap out took {longest} us")
         time.sleep(0.5); q.shot("reclaim-and-disk-swap")
     finally:
         q.quit()
@@ -2725,11 +2811,6 @@ def sync_reclaim_smoke():
 
 
 def kaslr_smoke():
-        # With the swap nearly full, a search for pages to swap out must not go through every page of every program:
-        # it holds the scheduler, so nothing else runs meanwhile (15 s here, before it asked for room first).
-        n = q.mark(); q.run("cpu", r"pages to swap out searched for \d+ times"); searches, longest = map(int, require(r"pages to swap out searched for (\d+) times, longest (\d+) us", n).groups())
-        print(f"  swap: {searches} searches, the longest {longest} us")
-        if not searches or longest > 2_000_000: raise RuntimeError(f"a search for pages to swap out took {longest} us")
     """Two boots: the kernel moves itself to a random address each time, and the boot carries on to the sign-in screen."""
     disk = "target/kaslr-root.img"
     with open(disk, "wb") as image:
@@ -7334,19 +7415,14 @@ if not m_ht or m_ht[-1] != "0": failures.append(f"lockcheck: heap used in a time
 m_lo = re.search(r"out:   scheduler lock taken under a leaf lock (\d+)", log())
 if not m_lo or m_lo.group(1) != "0":
     failures.append(f"lockcheck: SCHED taken under a leaf lock: {re.findall(r'lockcheck: SCHED taken at [^\n]*', log())[:3] or 'not reported'}")
-# Damage: by now Terminal has redrawn many times. Some frames must have presented only part of the screen,
-# and desktopd's check (test images) must not have found a change outside what a frame reported.
+# Damage: by now Terminal has redrawn many times. Some frames must have presented only part of the screen
+# (that these reported every change is checked at the end of every boot: `Qemu.quit`).
 partial_frames = [m for m in re.finditer(r"frame: [^\n]*\(\d+ ms, (\d+) rect\(s\), (\d+) kpx(?:, \d+ us)?\)", log()) if int(m.group(2)) < 1024]
 if not partial_frames:
     failures.append("damage: no frame presented less than the whole screen")
-for m in re.finditer(r"damage: \d+ pixels changed outside[^\n]*", log()):
-    failures.append(f"damage: {m.group(0)}")
-# Composition limited to the damage (graphics stage 2): it must happen, and (sampled in test images) give
-# the same pixels as composing the whole screen.
+# Composition limited to the damage (graphics stage 2): it must happen.
 if not re.search(r"compose: clipped to \d+ rectangle\(s\), \d+ of \d+ pixels", log()):
     failures.append("compose: no composition was limited to the damage")
-for m in re.finditer(r"compose: \d+ pixels differ from a full composition[^\n]*", log()):
-    failures.append(f"compose: {m.group(0)}")
 # Content changes damage only the changed part of the window body.
 m_bd = re.search(r"compose: (\w+) body changed in (\d+)x(\d+) of (\d+)x(\d+)", log())
 if not m_bd: failures.append("compose: no content change was damaged by the changed part of its window only")

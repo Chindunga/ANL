@@ -412,18 +412,21 @@ impl Compositor {
         let rects = self.damage.rects().to_vec();
         let mut missed = 0u64;
         let mut first = None;
+        let (mut start, mut end) = ((u32::MAX, u32::MAX), (0, 0));
         for (i, (a, b)) in before.iter().zip(self.back.px.iter()).enumerate() {
             if a == b { continue; }
             let (x, y) = ((i % w) as u32, (i / w) as u32);
             if !rects.iter().any(|r| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1) {
                 missed += 1;
                 if first.is_none() { first = Some((x, y)); }
+                start = (start.0.min(x), start.1.min(y));
+                end = (end.0.max(x), end.1.max(y));
             }
         }
         if missed > 0 {
             self.misses += 1;
             let (x, y) = first.unwrap_or_default();
-            self.trace.push(format!("damage: {} pixels changed outside the {} reported region(s), first at {},{}", missed, rects.len(), x, y));
+            self.trace.push(format!("damage: {} pixels changed outside the {} reported region(s), first at {},{}, all from {},{} to {},{}", missed, rects.len(), x, y, start.0, start.1, end.0, end.1));
             self.damage.add_full();
         }
     }

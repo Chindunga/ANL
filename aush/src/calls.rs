@@ -133,7 +133,7 @@ pub const CONFIG: u8 = 0x99;
 
 /// Sorted by `name` (checked by tests) for binary search.
 pub const CALLS: &[CallDef] = &[
-    CallDef { id: A11Y,    name: "a11y",    args: "[status|tree | reader on|off | text 100..200 | contrast on|off | motion reduce|full]", about: "accessibility: screen reader, text size, high contrast, reduced motion", alias: "" },
+    CallDef { id: A11Y,    name: "a11y",    args: "[status|tree | reader on|off | text 100..200 | zoom 1..4 | contrast on|off | motion reduce|full | repeat off|slow|normal|fast]", about: "accessibility: screen reader, text size, magnifier, high contrast, reduced motion", alias: "" },
     CallDef { id: ADD,     name: "add",     args: "<file> <text>",   about: "append a line of text to a file",         alias: "" },
     CallDef { id: ALLOW,   name: "allow",   args: "<path> <user> [read|write|none]", about: "let one person read or change a private file or folder", alias: "setfacl" },
     CallDef { id: APPLOG,  name: "applog",  args: "[line] <text> | show <app> [n] | list", about: "a program's own log in ~/Library/Logs: add a line, show the newest lines, list the logs", alias: "" },

@@ -342,6 +342,7 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     let slept = (cmos_secs() + 86_400 - t_sleep) % 86_400;
     let reason = if sts & (1 << 10) != 0 { "RTC alarm" } else if sts & (1 << 8) != 0 { "power button" } else { "wake event" };
     LAST_WAKE.store(if sts & (1 << 10) != 0 { crate::pwrport::ipc::WAKE_SRC_RTC } else if sts & (1 << 8) != 0 { crate::pwrport::ipc::WAKE_SRC_BUTTON } else { crate::pwrport::ipc::WAKE_SRC_UNKNOWN }, Ordering::Relaxed);
+    crate::keyboard::let_go();
     serial::write_line(&format!("[ ok ] power: resumed from S3 after about {} s (woken by {})", slept, reason));
     // Devices lost power: bring them back.
     let mut log: Vec<String> = Vec::new();

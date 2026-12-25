@@ -71,6 +71,8 @@ pub struct Remote {
     fresh: bool,
     pub cursor: (i32, i32),
     pub zoom: u32,
+    zoom_chosen: bool,
+    pub view: (i32, i32),
     pub locked: bool,
     last_input: u64,
     ticked: u64,
@@ -105,7 +107,7 @@ impl Remote {
         // meanwhile, and the application processors stay free for programs (a video decoder above all).
         if smp::online() > 1 { proc::set_pin(pid, 0); }
         proc::release(pid);
-        let mut r = Remote { pid, ctl: 0, seq: 0, served: 0, pic_cap: 0, back: Canvas::new(1, 1, Default::default()), fresh: true, cursor: ((w / 2) as i32, (h / 2) as i32), zoom: 1,
+        let mut r = Remote { pid, ctl: 0, seq: 0, served: 0, pic_cap: 0, back: Canvas::new(1, 1, Default::default()), fresh: true, cursor: ((w / 2) as i32, (h / 2) as i32), zoom: 1, zoom_chosen: false, view: (0, 0),
             locked: false, last_input: 0, ticked: 0, slot: 0, wake: 0, ask: 0, status: String::new(), trace: Vec::new(), media_requests: Vec::new(), surface_events: Vec::new(),
             layer: None, layer_addr: 0 };
         proc::kernel_send(pid, &[ipc::MSG_HELLO]);
@@ -225,6 +227,8 @@ impl Remote {
     fn note(&mut self, o: &Outcome, c: &Ctl) {
         self.cursor = o.cursor;
         self.zoom = o.zoom;
+        self.zoom_chosen = o.zoom_chosen;
+        self.view = o.view;
         self.locked = o.locked;
         self.last_input = o.last_input;
         self.wake = o.wake;
@@ -297,7 +301,7 @@ impl Screen {
         let Screen::Remote(r, restarts) = self else { return None };
         if let Some(o) = r.cmd(cmd, p) { return Some(o); }
         // The picture spans an extended display too; the new desktop is made at the primary output's size.
-        let (w, h, cursor, zoom) = (r.back.w.saturating_sub(crate::video::ext_w()).max(1), r.back.h.max(1), r.cursor, r.zoom);
+        let (w, h, cursor, zoom) = (r.back.w.saturating_sub(crate::video::ext_w()).max(1), r.back.h.max(1), r.cursor, (r.zoom, r.zoom_chosen));
         let n = *restarts + 1;
         r.kill();
         serial::write_line(&format!("[warn] desktop: desktopd ended or stopped answering; {}", if n <= RESTARTS { "starting another (screen locked)" } else { "the desktop now runs in the kernel" }));
@@ -376,9 +380,9 @@ impl Screen {
         }
     }
     /// Pointer and magnifier from the desktop this one replaces, and the extended display it showed on.
-    pub fn carry(&mut self, cursor: (i32, i32), zoom: u32, p: &mut dyn Provider) {
+    pub fn carry(&mut self, cursor: (i32, i32), (zoom, chosen): (u32, bool), p: &mut dyn Provider) {
         self.set_outputs(&crate::video::desk_list(), p);
-        match self { Screen::Local(d) => { d.cursor = cursor; d.zoom = zoom; } _ => { self.go(Cmd::Carry { cursor, zoom }, p); } }
+        match self { Screen::Local(d) => d.carry(cursor, zoom, chosen), _ => { self.go(Cmd::Carry { cursor, zoom, chosen }, p); } }
     }
     pub fn idle_reset(&mut self, p: &mut dyn Provider) {
         match self { Screen::Local(d) => d.idle_ms = 0, _ => { self.go(Cmd::IdleReset, p); } }
@@ -499,6 +503,10 @@ impl Screen {
         }
     }
     pub fn zoom(&self) -> u32 { match self { Screen::Local(d) => d.zoom, Screen::Remote(r, _) => r.zoom } }
+    /// The magnifier for the desktop after this one: the factor, and whether it was chosen on the sign-in screen.
+    pub fn zoomed(&self) -> (u32, bool) { match self { Screen::Local(d) => (d.zoom, d.zoom_chosen()), Screen::Remote(r, _) => (r.zoom, r.zoom_chosen) } }
+    /// Top left corner of the part of the screen the magnifier shows.
+    pub fn view(&self) -> (i32, i32) { match self { Screen::Local(d) => d.view(), Screen::Remote(r, _) => r.view } }
     pub fn take_trace(&mut self) -> Vec<String> {
         match self { Screen::Local(d) => core::mem::take(&mut d.trace), Screen::Remote(r, _) => core::mem::take(&mut r.trace) }
     }

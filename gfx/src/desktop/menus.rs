@@ -61,6 +61,9 @@ impl Desktop {
                 v.push(Item::new("Software", Cmd::App(App::Software)).part());
                 v.push(Item::new("Settings", Cmd::App(App::Settings)));
                 v.push(Item::new("Task Manager", Cmd::App(App::TaskManager)).keys("Ctrl+Shift+Esc"));
+                v.push(Item::new("Notifications", Cmd::Notifications).keys("Super+N").part());
+                v.push(Item::new("Wi-Fi Networks", Cmd::Wifi));
+                v.push(Item::new("Lock Screen", Cmd::Lock).keys("Super+L"));
             }
             "Window" => {
                 let any = front.is_some();
@@ -167,7 +170,7 @@ impl Desktop {
                 match self.menu_under(x, y) { Some(t) if t != title => self.open_menu(t, false, p), _ => self.close_menu() }
                 Redraw::Full
             }
-            Event::Wheel(_) => Redraw::None,
+            Event::Wheel(_) | Event::Held(_) => Redraw::None,
             Event::Key(k) => match k {
                 Key::Escape | Key::FocusMenus => { self.close_menu(); Redraw::Full }
                 Key::Left | Key::Right | Key::Tab | Key::BackTab => {
@@ -217,7 +220,7 @@ impl Desktop {
             Cmd::CopyAll => { let text = self.notes.text.clone(); self.copy_own(App::Notes, text); }
             Cmd::Tasks(v) => { self.task_tab(v, p); self.mark(App::TaskManager); }
             Cmd::Dark => { self.set_theme(!self.dark); }
-            Cmd::Zoom(d) => { self.zoom_key(d); }
+            Cmd::Zoom(d) => { self.zoom_key(d, p); }
             Cmd::Up => { let up = aurafs_parent(&self.files.path); self.navigate(&up, p); }
             Cmd::Folder(path) => { let path = apps::expand(path, &self.home); self.navigate(&path, p); self.ensure_open(App::Files, p); }
             Cmd::App(a) => self.ensure_open(a, p),
@@ -228,6 +231,9 @@ impl Desktop {
             Cmd::Next => { self.key(Key::CycleWindow(false), p); }
             Cmd::Window(a) => if self.idx(a).is_some() { self.ensure_open(a, p); },
             Cmd::Find => self.set_find(true, p),
+            Cmd::Notifications => self.centre_keys(),
+            Cmd::Wifi => self.set_wifi(true, p),
+            Cmd::Lock => self.lock("menu", p),
             Cmd::Keys => { self.keys_list = Some(0); self.present_rect(menubar::keys_extent(self.w as f32, self.h as f32)); }
         }
     }
@@ -256,7 +262,7 @@ impl Desktop {
                 if !down { return Some(Redraw::None); }
                 None
             }
-            Event::Wheel(_) => return Some(Redraw::None),
+            Event::Wheel(_) | Event::Held(_) => return Some(Redraw::None),
             Event::Key(k) => match k {
                 Key::Up | Key::BackTab => Some(sel.saturating_sub(1)),
                 Key::Down | Key::Tab => Some((sel + 1).min(last)),

@@ -299,11 +299,13 @@ pub struct Bus<H: Hc> {
     pub devices: Vec<Dev>,
     /// Devices came or went since the list was last published.
     pub changed: bool,
+    /// A keyboard went: whatever was held on it is not any more.
+    let_go: bool,
     tag: u32,
 }
 
 impl<H: Hc> Bus<H> {
-    pub fn new(hc: H, kind: &'static str) -> Self { Bus { hc, kind, devices: Vec::new(), changed: true, tag: 0 } }
+    pub fn new(hc: H, kind: &'static str) -> Self { Bus { hc, kind, devices: Vec::new(), changed: true, let_go: false, tag: 0 } }
 
     fn say(&self, l: String) { usbcore::log(&format!("[ ok ] usb: {}", l)); }
 
@@ -326,6 +328,8 @@ impl<H: Hc> Bus<H> {
             let p = &self.devices[i].path;
             if p == path || p.strip_prefix(path).is_some_and(|r| r.starts_with('.')) {
                 let d = self.devices.remove(i);
+                // What was held on a keyboard is let go: no report will say so.
+                if d.role == Role::Keyboard || d.pipes.iter().any(|p| p.role == Role::Keyboard) { self.let_go = true; }
                 self.hc.closed(&d);
                 any = true;
             } else { i += 1; }
@@ -558,6 +562,7 @@ impl<H: Hc> Bus<H> {
     pub fn poll(&mut self) -> Vec<(Role, [u8; 8])> {
         self.hot_plug();
         let mut out = Vec::new();
+        if core::mem::take(&mut self.let_go) { out.push((Role::Keyboard, [0; 8])); }
         let mut hubs = Vec::new();
         for d in self.devices.iter_mut() {
             let mut changed = 0;

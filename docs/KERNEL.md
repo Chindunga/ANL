@@ -952,8 +952,8 @@ the sign-in screen, the current session is parked rather than ended:
 
 - its shell process, its programs, its desktop (windows, Terminal lines) and its file key stay as they are, and output its
   programs write goes to the parked desktop's Terminal;
-- the new person gets a fresh desktop and shell, or their own parked one back; pointer position and magnifier level carry
-  over;
+- the new person gets a fresh desktop and shell, or their own parked one back; the pointer position carries over, and
+  the magnifier level if it was chosen on the sign-in screen (otherwise each person has their own);
 - permission prompts and admin rights requests are shown only to the session they belong to (`req.uid` must be the person
   at the screen); a background session's requests wait;
 - the Player is stopped and its window closed on the session that leaves the screen;
@@ -972,11 +972,13 @@ beyond the existing per-process ones.
 
 ## Screen magnifier
 
-`video::set_view` takes a zoom of 1 to 4 and a focus point from the desktop. When it is above 1, `present` scales the whole
-frame (nearest neighbour) so that the point under the pointer stays where it is: the source origin is `p - p/z` on each axis.
-The desktop and its hit testing keep working in unscaled coordinates, so pointer input needs no translation. Super+= and
-Super+- step the level, Super+0 resets it (USB and PS/2), and these keys work on the sign-in screen too. Tested in QEMU
-(`ONLY=accessibility`), comparing screenshots pixel by pixel with the scaled frame.
+`video::set_view` takes a zoom of 1 to 4 and the top left corner of what to show from the desktop, after each frame. When
+the zoom is above 1, `present` scales the whole frame (nearest neighbour) from there on; the kernel keeps the corner within
+the screen, whatever the desktop says. Where that is the desktop decides (`gfx/src/desktop/zoom.rs`): `p - p/z` on each axis
+around the pointer, so that the point under it stays where it is and pointer input needs no translation, or the place that
+has the keyboard after a key press ([ACCESSIBILITY.md](ACCESSIBILITY.md#magnifier)). Super+= and Super+- step the level,
+Super+0 resets it (USB and PS/2), and these keys work on the sign-in screen too. Tested in QEMU (`ONLY=accessibility`),
+comparing screenshots pixel by pixel with the scaled frame.
 
 ## The network service (`netd`)
 

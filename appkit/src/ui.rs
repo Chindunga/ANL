@@ -417,7 +417,7 @@ impl Ui {
     }
 
     /// A text area's width for text and the rows it shows.
-    fn area_shape(&self, i: usize) -> (f32, usize) {
+    pub(crate) fn area_shape(&self, i: usize) -> (f32, usize) {
         let r = self.widgets[i].rect;
         ((r.w - AREA_PAD - scroll::BAR_W - 2) as f32, ((r.h - 2 * AREA_TOP) / self.line_h()).max(1) as usize)
     }
