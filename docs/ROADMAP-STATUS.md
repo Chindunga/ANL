@@ -1083,7 +1083,8 @@ Status of each work item:
 - **Clipboard policy:**
   - Only the focused window may read or replace the clipboard (1.22). It is emptied when the screen locks,
     when another person signs in, and 10 minutes after it was last set.
-  - The Terminal pastes with Ctrl+V.
+  - The Terminal pastes with Ctrl+V. Its text can be selected (dragging, double and triple press, Shift+Up and Down)
+    and copied with Ctrl+Shift+C or the Edit menu.
   - `clipboard` and `clipboard clear` in the Terminal. The log records counts only, never the text.
 - **Drag and drop:**
   - A file dragged from Files onto a program window becomes `SURF_EV_DROP` with a token.

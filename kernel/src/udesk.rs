@@ -314,7 +314,7 @@ impl Screen {
     fn go(&mut self, cmd: Cmd, p: &mut dyn Provider) -> Option<Outcome> { self.remote(cmd, p, &crate::fonts) }
 
     pub fn handle(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
-        match self { Screen::Local(d) => d.handle(ev, p), _ => self.go(Cmd::Event(ev), p).map_or(Redraw::None, |o| redraw_of(o.redraw)) }
+        match self { Screen::Local(d) => { d.input_ms = now_ms(); d.handle(ev, p) } _ => self.go(Cmd::Event(ev), p).map_or(Redraw::None, |o| redraw_of(o.redraw)) }
     }
     /// Time passes. `desktopd` is woken only when it asked to be (an animation frame, a toast going, the idle
     /// lock, a Task Manager sample), when `ask` (the session's pending prompts) changed, or after `FLOOR_MS`.

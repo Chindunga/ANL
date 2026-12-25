@@ -26,7 +26,7 @@ pub fn typed(code: u8, shift: bool, altgr: bool, ctrl: bool) -> Option<Key> {
     if ctrl && !altgr {
         let lo = layout::lookup(lay, code, false, false)?;
         COMPOSER.lock().reset();
-        return lo.is_ascii_lowercase().then_some(Key::Ctrl(lo));
+        return lo.is_ascii_lowercase().then_some(Key::Ctrl(lo).with_shift(shift));
     }
     match COMPOSER.lock().feed(lay, c) {
         Out::None => None,

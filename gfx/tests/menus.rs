@@ -161,6 +161,11 @@ fn what_menus_do() {
     t.pick("Edit", "Paste");
     assert!(t.d.trace.iter().any(|l| l == "clipboard: pasted into Terminal (20 character(s))"));
     assert!(!t.d.trace.iter().any(|l| l.contains("/home/alice/list.txt")), "what is copied is not logged");
+    t.d.term.push("a line".into());
+    t.pick("Edit", "Select All");
+    t.pick("Edit", "Copy");
+    let all = t.d.term.selected().unwrap();
+    assert!(all.ends_with("a line") && t.d.trace.iter().any(|l| *l == format!("clipboard: {} character(s) from Terminal", all.chars().count())));
     // The windows, by name.
     t.pick("Window", "Files");
     assert_eq!(t.d.focused(), Some(App::Files));

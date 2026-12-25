@@ -32,6 +32,7 @@ use alloc::vec::Vec;
 use udsp::Kind;
 
 mod menus;
+mod select;
 
 /// Most the screen magnifier enlarges.
 pub const ZOOM_MAX: u32 = 4;
@@ -41,7 +42,9 @@ pub enum Key {
     Char(char), Backspace, Enter, Escape, Up, Down, Left, Right, Tab, BackTab, Home, End, PageUp, PageDown,
     /// Forward delete, and Ctrl with a letter (lower case).
     Delete, Ctrl(char),
-    ToggleFind, Lock, TaskManager, FocusShelf, /** Super+F10: the menus on the bar. */ FocusMenus, CycleWindow(bool), CloseWindow, MaximizeWindow,
+    ToggleFind, Lock, TaskManager, FocusShelf, /** Super+F10: the menus on the bar. */ FocusMenus,
+    /// Ctrl+Shift+C: copy, also in the Terminal, where Ctrl+C ends a program. Ctrl+C anywhere else.
+    Copy, CycleWindow(bool), CloseWindow, MaximizeWindow,
     /// Super+= (1), Super+- (-1), Super+0 (0): screen magnifier in, out, off.
     Zoom(i8),
     /// Shift with a key that moves: programs select text with it, everything else takes it as the key alone.
@@ -53,12 +56,13 @@ pub enum Key {
 pub enum Way { Up, Down, Left, Right, Home, End, PageUp, PageDown }
 
 impl Key {
-    /// A key that moves, when it is one and Shift is held with it; any other as it is.
+    /// The key when Shift is held with it: another for those that move and for Ctrl+C, any other as it is.
     pub fn with_shift(self, shift: bool) -> Key {
         if !shift { return self; }
         Key::Shift(match self {
             Key::Up => Way::Up, Key::Down => Way::Down, Key::Left => Way::Left, Key::Right => Way::Right,
             Key::Home => Way::Home, Key::End => Way::End, Key::PageUp => Way::PageUp, Key::PageDown => Way::PageDown,
+            Key::Ctrl('c') => return Key::Copy,
             _ => return self,
         })
     }
@@ -402,6 +406,13 @@ pub struct Desktop {
     pub toast: Option<Toast>,
     pub dark: bool,
     now: u64,
+    /// When the event being handled came, in milliseconds: `now` stands still between ticks.
+    pub input_ms: u64,
+    /// The last press: when, where, and how often in a row the button was pressed there.
+    pressed: (u64, i32, i32, u8),
+    /// Text is being selected in the Terminal: whole words or lines from the second and third press on, and what the
+    /// first press took.
+    term_drag: Option<(u8, apps::TermPos, apps::TermPos)>,
     last_input: u64,
     /// Shift was held with the key being handled (one that moves).
     shift: bool,
@@ -491,7 +502,7 @@ impl Desktop {
             user: p.user_name(), admin: p.is_admin(), home,
             cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, sprite, saved, saved_at: None, drag: None, layers_ok: false, lift: None, lift_seq: 0, resize: None, button: false,
             backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
-            locked: None, lock_bg: None, toast: None, dark: false, now: 0, last_input: 0, shift: false, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
+            locked: None, lock_bg: None, toast: None, dark: false, now: 0, input_ms: 0, pressed: (0, 0, 0, 0), term_drag: None, last_input: 0, shift: false, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
             access: Access::default(), locale: intl::find("en-GB").unwrap_or(intl::DEFAULT), layout: String::from("us"), announced: String::new(), caption: String::new(), announced_note: String::new(), ime: None, ime_caption: String::new(),
         };
         d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
@@ -1708,7 +1719,7 @@ impl Desktop {
             Effect::OpenFolder(path) => { self.navigate(&path, p); self.ensure_open(App::Files, p); }
             Effect::OpenFile(path) => self.open_file(&path, p),
             Effect::Close(n) => { if let Some(a) = App::from_name(&n) { self.close(a); } else if n == "Find" { self.find_open = false; } }
-            Effect::Clear => self.term.lines.clear(),
+            Effect::Clear => self.term.clear(),
             Effect::Windows => {
                 let rows: Vec<String> = self.wins.iter().rev().enumerate().map(|(z, w)| format!("  {:<9} {:>4}x{:<4} at {:>4},{:<4} {}",
                     w.app.name(), w.r.w as i32, w.r.h as i32, w.r.x as i32, w.r.y as i32,
@@ -1761,11 +1772,10 @@ impl Desktop {
             self.centre = Centre::default();
             self.clipboard.clear();
             self.drops.clear();
-            self.term.lines.clear();
+            self.term.clear();
             self.term.set_input(String::new());
             self.term.history.clear();
             self.term.hist_pos = 0;
-            self.term.scroll = 0;
             self.find_open = false;
             self.query.clear();
             self.hits.clear();
@@ -2186,7 +2196,7 @@ impl Desktop {
 
     fn handle_inner(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
         self.last_input = self.now;
-        let ev = match ev { Event::Key(k) => { let (k, shift) = k.plain(); self.shift = shift; Event::Key(k) } e => e };
+        let ev = match ev { Event::Key(k) => { let (k, shift) = k.plain(); self.shift = shift; Event::Key(if k == Key::Copy && self.focused() != Some(App::Terminal) { Key::Ctrl('c') } else { k }) } e => e };
         // The magnifier works everywhere, the lock screen and prompts included.
         if let Event::Key(Key::Zoom(d)) = ev { return self.zoom_key(d); }
         if self.locked.is_some() {
@@ -2210,6 +2220,7 @@ impl Desktop {
             Event::Pointer { x, y } => {
                 self.cursor = self.onto_outputs(x, y);
                 if let Some((app, grab)) = self.bar_drag.filter(|_| self.button) { return self.bar_moved(app, grab); }
+                if self.term_drag.is_some() && self.button { return self.term_select(); }
                 // A drag that began in a program window's content goes on being that window's.
                 if let Some((id, slot)) = self.press_client.filter(|_| self.button) {
                     if let Some(pt) = self.client_point(slot) { self.pointer_event(id, SURF_PTR_MOVE, pt); }
@@ -2276,11 +2287,13 @@ impl Desktop {
                 self.button = down;
                 if !down {
                     if self.bar_drag.take().is_some() { return Redraw::None; }
+                    if self.term_drag.take().is_some() { self.term_selected(); return Redraw::None; }
                     if let Some((id, slot)) = self.press_client.take() {
                         if let Some(pt) = self.client_point(slot) { self.pointer_event(id, SURF_PTR_UP, pt); }
                     }
                 }
                 if down {
+                    self.count_press();
                     let had_keyboard_focus = self.shelf_focus.take().is_some() || self.keyboard_window;
                     self.keyboard_window = false;
                     let result = self.press(p);
@@ -2536,6 +2549,7 @@ impl Desktop {
                 return Redraw::Full;
             }
             if self.bar_press(top, lx, ly) { return Redraw::Full; }
+            if app == App::Terminal { self.term_press(lx, ly, r); }
             if app == App::Files {
                 // A press on a file not yet selected may become a drag (onto a program window).
                 let g = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll);
@@ -2719,6 +2733,7 @@ impl Desktop {
                     let at = self.scrolls(i).map_or(0.0, |s| s.3);
                     return if self.scroll_to(i, if k == Key::PageUp { at - 10.0 } else { at + 10.0 }) { Redraw::Full } else { Redraw::None };
                 }
+                if let Some(r) = self.term_select_key(k) { return r; }
                 let t = &mut self.term;
                 match k {
                     Key::Enter => { self.run_command(p); return Redraw::Full; }
@@ -2746,7 +2761,7 @@ impl Desktop {
                         self.term.scroll = 0;
                     }
                     // Ctrl+L: clear the screen (the scrollback goes too).
-                    Key::Ctrl('l') => { t.lines.clear(); t.scroll = 0; }
+                    Key::Ctrl('l') => t.clear(),
                     // Ctrl+V: the clipboard's first line onto the command line (the Terminal has the focus).
                     Key::Ctrl('v') => {
                         let line: String = self.clipboard.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
@@ -3489,7 +3504,13 @@ impl Desktop {
                     // The caret is tracked as a position, never as the characters around it.
                     let (len, at) = (self.term.input_len(), self.term.caret());
                     let v = if at < len { format!("{}, caret at {}", secret_value(len), at) } else { secret_value(len) };
-                    win = win.child(Node::new(Role::TextField, "Command line", w.r).value(v).states(if focused { FOCUSED } else { 0 }));
+                    // While lines are selected with the keyboard, the one it came to is read; it is not logged.
+                    let line = self.term.sel.filter(|_| focused && self.shift).and_then(|(a, b)| self.term.span().map(|_| if b < a { b.0 } else { b.0.saturating_sub(1) }));
+                    win = win.child(Node::new(Role::TextField, "Command line", w.r).value(v).states(if focused && line.is_none() { FOCUSED } else { 0 }));
+                    if let Some(n) = line {
+                        let text = self.term.line(n);
+                        win = win.child(Node::new(Role::Label, if text.is_empty() { "\u{2026}" } else { text }, w.r).states(FOCUSED | SELECTED | crate::a11y::OWN_NAME));
+                    }
                 }
                 App::Files => {
                     let mut list = Node::new(Role::List, self.files.path.clone(), w.r);

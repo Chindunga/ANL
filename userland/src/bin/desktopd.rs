@@ -145,7 +145,7 @@ extern "C" fn run() -> ! {
                 put!(pic_cap, pic.len() as u64);
                 desk.as_mut().map(|d| remote::apply(d, Cmd::PicRoom(px), &mut p, &pic))
             }
-            Some(c) => desk.as_mut().map(|d| remote::apply(d, c, &mut p, &pic)),
+            Some(c) => desk.as_mut().map(|d| { d.input_ms = t0; remote::apply(d, c, &mut p, &pic) }),
             None => None,
         };
         // The picture to copy from moves when the desktop is made or the screen size changes.

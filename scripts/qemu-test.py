@@ -4653,7 +4653,7 @@ def display_smoke():
                 q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
-                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); menu_bar(q, require); wheel_desktop(q, require); advanced_output(q, require)
+                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); menu_bar(q, require); terminal_select(q, require); wheel_desktop(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
@@ -4931,6 +4931,30 @@ def menu_bar(q, require):
     k = q.mark(); keys("meta_l-f10", "left", "left"); require(r"menu: Window", k, 15); keys("ret")
     require(r"menu: chose Minimise", k, 15); require(r"wm: minimise Files", k, 15)
     q.click(100, 300)
+
+
+def terminal_select(q, require):
+    """Text in the Terminal is selected by presses, dragging and the keyboard, and Ctrl+Shift+C copies it."""
+    # The Terminal is at 40,64; its rows are 18 px high and its characters 7.5 px wide.
+    def at(row, col): return (58 + int(col * 7.5 + 3), 130 + 18 * row)
+    def presses(n, row, col):
+        q.move(*at(row, col)); time.sleep(0.8); k = q.mark()
+        for _ in range(n): q.mon("mouse_button 1", 0.04); q.mon("mouse_button 0", 0.04)
+        time.sleep(0.6); return k
+    q.click(100, 300); q.run("wipe"); q.run("echo alpha-beta gamma"); time.sleep(1.0)
+    k = presses(2, 1, 3); require(r"term: 10 character\(s\) selected", k, 10); q.shot("terminal-word")
+    k = q.mark(); q.mon("sendkey ctrl-shift-c", 0.3); require(r"clipboard: 10 character\(s\) from Terminal", k, 10)
+    # What was copied is pasted and run; nothing was interrupted.
+    q.type("echo ", enter=False); q.mon("sendkey ctrl-v", 0.3); q.mon("sendkey ret", 0.3); require(r"cmd: echo alpha-beta(?=\s)", k, 15)
+    if re.search(r"term: ctrl-c", log()[k:]): failures.append("terminal: Ctrl+Shift+C interrupted")
+    k = presses(3, 1, 3); require(r"term: 16 character\(s\) selected", k, 10)
+    time.sleep(1.0); k = q.mark(); q.drag(*at(1, 0), *at(1, 5)); require(r"term: 5 character\(s\) selected", k, 10)
+    # The menu has it too, and Escape lets go of it before it clears the command line.
+    k = q.mark(); q.mon("sendkey meta_l-f10", 0.4); q.mon("sendkey right", 0.4); require(r"menu: Edit \(3 item", k, 15); q.shot("terminal-menu")
+    q.mon("sendkey c", 0.3); q.mon("sendkey ret", 0.3); require(r"clipboard: 5 character\(s\) from Terminal", k, 10)
+    k = q.mark(); q.mon("sendkey shift-up", 0.3); q.mon("sendkey shift-up", 0.3); q.shot("terminal-lines")
+    q.mon("sendkey ctrl-shift-c", 0.3); require(r"clipboard: \d+ character\(s\) from Terminal", k, 10); q.mon("sendkey esc", 0.3)
+    if re.search(r"(?:clipboard|term): [^\n]*alpha", log()[k:]): failures.append("terminal: what was copied is in the log")
 
 
 def wheel_files(q, require, what, turn=None):

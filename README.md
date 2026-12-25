@@ -130,7 +130,8 @@ Everything below runs in QEMU only; the full list is in [CHANGELOG.md](CHANGELOG
 - **Desktop fundamentals:**
   - A notification centre (click the clock): history, Do Not Disturb, and Reopen for apps that stopped.
   - An Alt+Tab switcher with live previews.
-  - A clipboard that is emptied on lock and after 10 minutes; the Terminal pastes with Ctrl+V.
+  - A clipboard that is emptied on lock and after 10 minutes; the Terminal selects text by dragging, copies it
+    with Ctrl+Shift+C and pastes with Ctrl+V.
   - Settings > Status shows the network, storage, updates and backups, with what to do about problems.
   - Background sessions get a smaller CPU share.
 

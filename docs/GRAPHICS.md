@@ -37,6 +37,24 @@ them and does what is chosen.
   composes nothing again. It goes when another window comes to the front, or a prompt asks something.
 - **The log** has the English name of the menu and the item. A window is "(a window)"; its title is not logged there.
 
+## Selecting in the Terminal
+
+`gfx/src/desktop/select.rs` turns presses and keys into a selection, and `TermState` in `gfx/src/apps.rs` keeps it.
+
+- **By pointer:** dragging selects characters, a second press in the same place a word, a third the line. A word ends at
+  a blank, a quote, a bracket, a comma or a semicolon, so a path or an address is one word. Going on from the second or
+  third press takes whole words or lines. Dragging above or below the window scrolls.
+- **By keyboard:** Shift with Up and Down takes whole lines; Escape lets go.
+- **What is copied** (Ctrl+Shift+C, or the Edit menu): a line that was wrapped on the screen is one line, and blanks at
+  its end stay out. The command line cannot be selected. More than the clipboard holds (16 KiB) is refused with a
+  notice, not cut. Ctrl+C keeps ending programs.
+- **Places count lines from the first there ever was**, so output that comes in, and old lines that go at the top, leave
+  the selection on its text.
+- **The log** has how many characters were selected or copied, never which.
+- **Right-to-left lines** are selected in the order their characters are written, which is not the order they are seen in.
+- **Double presses** need the time of each press. The desktop's own clock stands still between ticks, so `desktopd` and
+  the kernel's fallback desktop set `input_ms` before each event.
+
 ## Damage (stage 1)
 
 `gfx/src/damage.rs` keeps what changed as at most 16 rectangles, clipped to the screen, or the whole screen.

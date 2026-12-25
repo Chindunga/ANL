@@ -32,7 +32,11 @@ impl Desktop {
                 }
             }
             "Edit" => match front {
-                Some(App::Terminal) => v.push(Item::new("Paste", Cmd::Paste).keys("Ctrl+V").on(!self.clipboard.is_empty())),
+                Some(App::Terminal) => {
+                    v.push(Item::new("Copy", Cmd::Copy).keys("Ctrl+Shift+C").on(self.term.span().is_some()));
+                    v.push(Item::new("Paste", Cmd::Paste).keys("Ctrl+V").on(!self.clipboard.is_empty()));
+                    v.push(Item::new("Select All", Cmd::SelectAll).on(!self.term.lines.is_empty()));
+                }
                 Some(App::Files) => v.push(Item::new("Copy Path", Cmd::CopyPath)),
                 Some(App::Notes) => v.push(Item::new("Copy All", Cmd::CopyAll).on(!self.notes.text.is_empty() && self.notes.text.len() <= SURF_CLIP_MAX)),
                 _ => {}
@@ -178,7 +182,7 @@ impl Desktop {
                 Key::End => { let s = m.items.iter().rposition(|i| i.on); self.menu_sel(s) }
                 Key::Enter | Key::Char(' ') => { let s = m.sel; s.map_or(Redraw::None, |i| self.menu_pick(i, p)) }
                 Key::Char(c) => { let s = m.typed(c).or(m.sel); self.menu_sel(s) }
-                Key::Lock | Key::ToggleFind | Key::TaskManager | Key::FocusShelf | Key::CycleWindow(_) | Key::CloseWindow | Key::MaximizeWindow | Key::Ctrl(_) => { self.close_menu(); return None; }
+                Key::Lock | Key::ToggleFind | Key::TaskManager | Key::FocusShelf | Key::CycleWindow(_) | Key::CloseWindow | Key::MaximizeWindow | Key::Ctrl(_) | Key::Copy => { self.close_menu(); return None; }
                 _ => Redraw::None,
             },
         })
@@ -202,6 +206,8 @@ impl Desktop {
             Cmd::Open => if let Some(i) = self.files.sel { self.open_item(i, p); },
             Cmd::EditNotes => { self.edit_notes(p); }
             Cmd::Print => { self.open_sheet(p); }
+            Cmd::Copy => { self.term_select_key(Key::Copy); }
+            Cmd::SelectAll => self.term_select_all(),
             Cmd::Paste => { self.key(Key::Ctrl('v'), p); }
             Cmd::Clear => { self.key(Key::Ctrl('l'), p); }
             Cmd::CopyPath => {
@@ -227,8 +233,11 @@ impl Desktop {
     }
 
     /// What the person copies in a built-in app. Never logged, only how much it is.
-    fn copy_own(&mut self, from: App, text: String) {
-        if text.len() > SURF_CLIP_MAX { return; }
+    pub(super) fn copy_own(&mut self, from: App, text: String) {
+        if text.len() > SURF_CLIP_MAX {
+            self.notify(crate::theme::tr("Not copied"), crate::theme::tr("That is more than the clipboard holds."), true);
+            return;
+        }
         self.trace.push(format!("clipboard: {} character(s) from {}", text.chars().count(), from.name()));
         self.clipboard = text;
         self.clip_from = String::from(from.name());

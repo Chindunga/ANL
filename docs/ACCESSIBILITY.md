@@ -103,6 +103,8 @@ These parts work without a pointer:
   item, a letter to the next item that begins with it; Enter or Space chooses, Escape closes. What cannot be used now is
   passed over. The screen reader reads each item with the keys that do the same. Help > Keyboard Shortcuts lists the
   desktop's keys, and Up and Down read them one by one.
+- **The Terminal's text:** Shift+Up and Shift+Down select lines from the last one upwards, and the screen reader reads
+  the line they come to. Ctrl+Shift+C copies, Escape lets go. Edit > Select All takes everything.
 - **Shelf:** Super+F6 enters it. Then Tab, Shift+Tab, the arrow keys, Home and End move; Enter or Space opens;
   Escape leaves.
 - **Windows:** Alt+Tab and Alt+Shift+Tab switch, Alt+F4 closes, Super+Up maximises or restores.

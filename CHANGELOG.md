@@ -2,6 +2,7 @@
 
 ## Unreleased (after 0.11.0)
 
+- Terminal: text can be selected and copied: drag, press twice for a word or three times for a line, or use Shift+Up and Shift+Down; Ctrl+Shift+C copies. Nothing the Terminal showed could be copied before.
 - USB: a stick that fails a command or answers wrongly is reset and asked again, and only complete, confirmed data counts. The drivers looked at one byte of a stick's status, so a failing stick could hand over wrong data as a file's. The xHCI, EHCI and UHCI drivers now share all code above the controller.
 - USB: devices with several functions work, above all receivers for a wireless keyboard and mouse. Only the first function was used, so such a receiver had a keyboard and no mouse.
 - Mouse: the wheel works, on USB and PS/2 mice, and scrolls what is under the pointer. USB tablets, which report places on the screen, work too.

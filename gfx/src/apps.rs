@@ -15,8 +15,16 @@ pub const PROMPT: char = '\u{6}';
 
 // ---------------------------------------------------------------- Terminal
 
+/// A place in the Terminal's text: a line, counted from the first there ever was, and how many characters into it.
+/// Lines that go at the top leave it where it is.
+pub type TermPos = (u64, usize);
+
 pub struct TermState {
     pub lines: Vec<String>,
+    /// How many lines went at the top so far.
+    pub gone: u64,
+    /// What is selected: where that began, and where it goes to now. Only what was written is, never the command line.
+    pub sel: Option<(TermPos, TermPos)>,
     pub input: String,
     /// Where typing goes in `input` (a byte offset on a character boundary).
     pub cursor: usize,
@@ -33,12 +41,57 @@ pub const INPUT_MAX: usize = 240;
 
 impl TermState {
     pub fn new(lines: Vec<String>, prompt: String) -> Self {
-        TermState { lines, input: String::new(), cursor: 0, history: Vec::new(), hist_pos: 0, prompt, scroll: 0 }
+        TermState { lines, gone: 0, sel: None, input: String::new(), cursor: 0, history: Vec::new(), hist_pos: 0, prompt, scroll: 0 }
     }
     pub fn push(&mut self, s: String) {
         self.lines.push(clean_line(&s));
         let n = self.lines.len();
-        if n > SCROLLBACK { self.lines.drain(..n - SCROLLBACK); }
+        if n > SCROLLBACK { self.lines.drain(..n - SCROLLBACK); self.gone += (n - SCROLLBACK) as u64; }
+    }
+    /// Takes away everything written so far.
+    pub fn clear(&mut self) {
+        self.gone += self.lines.len() as u64;
+        self.lines.clear();
+        (self.sel, self.scroll) = (None, 0);
+    }
+    /// Just after the last line.
+    pub fn end(&self) -> TermPos { (self.gone + self.lines.len() as u64, 0) }
+    /// The text of a line, without its style.
+    pub fn line(&self, n: u64) -> &str {
+        let l = n.checked_sub(self.gone).and_then(|i| self.lines.get(i as usize)).map_or("", String::as_str);
+        &l[marked(l)..]
+    }
+    /// What is selected and still there, first place first. None: nothing.
+    pub fn span(&self) -> Option<(TermPos, TermPos)> {
+        let (a, b) = self.sel?;
+        let (a, b) = (a.min(b).max((self.gone, 0)), a.max(b).min(self.end()));
+        (a < b).then_some((a, b))
+    }
+    /// The text that is selected: a line that was wrapped is one line, and blanks at the end of a line stay out.
+    pub fn selected(&self) -> Option<String> {
+        let (a, b) = self.span()?;
+        let mut out = String::new();
+        for n in a.0..=b.0 {
+            let from = if n == a.0 { a.1 } else { 0 };
+            let to = if n == b.0 { b.1 } else { usize::MAX };
+            let line = self.line(n);
+            let part: String = line.chars().take(to).skip(from).collect();
+            out.push_str(if to >= line.chars().count() { part.trim_end() } else { &part });
+            // The line's own end is selected with it, but nothing after it.
+            if n < b.0 && (n + 1, 0) != b { out.push('\n'); }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+    /// The word around a place: what stands between blanks and quotes, so a path or an address is one.
+    pub fn word(&self, at: TermPos) -> (TermPos, TermPos) {
+        let cs: Vec<char> = self.line(at.0).chars().collect();
+        let apart = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '|' | ',' | ';');
+        if cs.is_empty() { return (at, at); }
+        let i = at.1.min(cs.len() - 1);
+        if apart(cs[i]) { return ((at.0, i), (at.0, i + 1)); }
+        let from = cs[..i].iter().rposition(|&c| apart(c)).map_or(0, |k| k + 1);
+        let to = cs[i..].iter().position(|&c| apart(c)).map_or(cs.len(), |k| i + k);
+        ((at.0, from), (at.0, to))
     }
     /// Replaces the typed line; the cursor goes to its end.
     pub fn set_input(&mut self, s: String) { self.input = s; self.cursor = self.input.len(); }
@@ -120,6 +173,9 @@ pub fn clean_line(s: &str) -> String {
     match mark { Some(m) if !marked => { let mut o = String::with_capacity(out.len() + 1); o.push(m); o.push_str(&out); o } _ => out }
 }
 
+/// 1 if a line begins with a style mark (one byte).
+fn marked(l: &str) -> usize { l.as_bytes().first().is_some_and(|&c| c < 0x20) as usize }
+
 fn wrap_mono(line: &str, cols: usize) -> Vec<String> {
     let chars: Vec<char> = line.chars().collect();
     if chars.len() <= cols || cols == 0 { return alloc::vec![line.to_string()]; }
@@ -138,9 +194,64 @@ fn term_grid(f: &mut Fonts, w: f32, h: f32) -> (usize, f32, usize) {
 pub fn term_extent(f: &mut Fonts, t: &TermState, w: f32, h: f32) -> (usize, usize) {
     let (cols, _, rows) = term_grid(f, w, h);
     let cols = cols.max(1);
-    let marked = |l: &str| l.chars().next().is_some_and(|c| (c as u32) < 0x20) as usize;
     let history: usize = t.lines.iter().map(|l| (l.chars().count() - marked(l)).div_ceil(cols).max(1)).sum();
     (history + (t.prompt.chars().count() + t.input.chars().count()).div_ceil(cols).max(1), rows)
+}
+
+/// A row of the Terminal: a piece of a line, from the character `from` on.
+struct TermRow { mark: char, text: String, line: u64, from: usize }
+
+/// The rows a Terminal window has to show: of the written lines as many as are needed, those of the command line,
+/// and which of them all show.
+struct TermView { rows: Vec<TermRow>, input: Vec<String>, show: core::ops::Range<usize>, cols: usize, adv: f32 }
+
+/// Baseline of the first row, and where a row begins from the left.
+const TERM_TOP: f32 = TITLE_H + 24.0;
+const TERM_LEFT: f32 = 18.0;
+
+fn term_view(f: &mut Fonts, t: &TermState, w: f32, h: f32) -> TermView {
+    let (cols, adv, shown) = term_grid(f, w, h);
+    // Wrap only the lines that can show: from the newest back until the visible rows and the scroll offset are
+    // covered. The history can hold thousands of lines, and wrapping all of them for every frame (a caret move or
+    // one new line) made each redraw of this window cost more the longer the session ran.
+    let want = shown + t.scroll;
+    let mut tail: Vec<Vec<TermRow>> = Vec::new();
+    let mut have = 0;
+    for (k, l) in t.lines.iter().enumerate().rev() {
+        if have >= want { break; }
+        let m = marked(l);
+        let st = if m > 0 { l.as_bytes()[0] as char } else { ' ' };
+        let parts: Vec<TermRow> = wrap_mono(&l[m..], cols).into_iter().enumerate()
+            .map(|(i, text)| TermRow { mark: if i > 0 && st == PROMPT { ' ' } else { st }, text, line: t.gone + k as u64, from: i * cols }).collect();
+        have += parts.len();
+        tail.push(parts);
+    }
+    let rows: Vec<TermRow> = tail.into_iter().rev().flatten().collect();
+    let input = wrap_mono(&format!("{}{}", t.prompt, t.input), cols);
+    let end = (rows.len() + input.len()).saturating_sub(t.scroll);
+    TermView { show: end.saturating_sub(shown)..end, rows, input, cols, adv }
+}
+
+/// The place in the Terminal's text nearest to (`x`, `y`) in its window; `whole`: the character under it, not the gap
+/// between two. On the command line and below it, the end of the text.
+pub fn term_at(f: &mut Fonts, t: &TermState, w: f32, h: f32, x: f32, y: f32, whole: bool) -> TermPos {
+    let v = term_view(f, t, w, h);
+    let row = v.show.start + ((y - TERM_TOP + TERM_LINE * 0.7) / TERM_LINE).max(0.0) as usize;
+    let Some(r) = v.rows.get(row).filter(|_| row < v.show.end) else { return t.end() };
+    let col = ((x - TERM_LEFT) / v.adv + if whole { 0.0 } else { 0.5 }).max(0.0) as usize;
+    (r.line, r.from + col.min(r.text.chars().count()))
+}
+
+/// How far the Terminal has to be scrolled up to show the line `n` in a window `w` x `h`, when it is at `t.scroll`.
+pub fn term_reveal(f: &mut Fonts, t: &TermState, w: f32, h: f32, n: u64) -> usize {
+    let (cols, _, shown) = term_grid(f, w, h);
+    let rows = |c: usize| c.div_ceil(cols.max(1)).max(1);
+    let from = n.saturating_sub(t.gone) as usize;
+    let below = rows(t.prompt.chars().count() + t.input.chars().count()) + t.lines.iter().skip(from).map(|l| rows(l.chars().count() - marked(l))).sum::<usize>();
+    // What shows with the command line shows so.
+    if below <= shown { return 0; }
+    let own = t.lines.get(from).map_or(0, |l| rows(l.chars().count() - marked(l)));
+    t.scroll.clamp(below - shown, (below - own).max(below - shown))
 }
 
 /// Where a scroll bar stands in a window's body: its track, 6 px wide at the right edge.
@@ -175,45 +286,21 @@ pub fn terminal(cv: &mut Canvas, f: &mut Fonts, t: &TermState, user: &str, accen
     f.draw(cv, Face::Regular, T_SMALL, tw + 72.0, 27.0, "Aura Shell", ON_GLASS_DIM, 1.0, 0.0);
     controls(cv, w - 8.0, TITLE_H * 0.5, true);
 
-    let (cols, adv, rows) = term_grid(f, w, h);
+    let v = term_view(f, t, w, h);
     let lh = TERM_LINE;
     // The bar shows while something older is looked at; at the prompt it would only be in the way.
     if t.scroll > 0 {
-        let (total, _) = term_extent(f, t, w, h);
+        let (total, rows) = term_extent(f, t, w, h);
         draw_handle(cv, bar_handle(term_track(w, h), total as f32, rows as f32, total.saturating_sub(rows + t.scroll) as f32), WHITE);
     }
-    // Wrap only the lines that can show: from the newest back until the visible rows and the scroll offset are
-    // covered. The history can hold thousands of lines, and wrapping all of them for every frame (a caret move or
-    // one new line) made each redraw of this window cost more the longer the session ran.
-    let mut vis: Vec<(char, String)> = Vec::new();
-    let want = rows + t.scroll;
-    let mut tail: Vec<Vec<(char, String)>> = Vec::new();
-    let mut have = 0;
-    for l in t.lines.iter().rev() {
-        if have >= want { break; }
-        let mut chars = l.chars();
-        let (st, body) = match l.chars().next() {
-            Some(c) if (c as u32) < 0x20 => { chars.next(); (c, chars.as_str()) }
-            _ => (' ', l.as_str()),
-        };
-        let parts: Vec<(char, String)> = wrap_mono(body, cols).into_iter().enumerate()
-            .map(|(i, part)| (if i == 0 { st } else if st == PROMPT { ' ' } else { st }, part)).collect();
-        have += parts.len();
-        tail.push(parts);
-    }
-    for parts in tail.into_iter().rev() { vis.extend(parts); }
-    let input_line = format!("{}{}", t.prompt, t.input);
-    let input_rows = wrap_mono(&input_line, cols);
-    let total = vis.len() + input_rows.len();
-    let end = total.saturating_sub(t.scroll);
-    let start = end.saturating_sub(rows);
-    let mut by = TITLE_H + 24.0;
-    let lx = 18.0;
+    let sel = t.span();
+    let mut by = TERM_TOP;
+    let lx = TERM_LEFT;
     let plen = t.prompt.chars().count();
-    for idx in start..end {
-        if idx >= vis.len() {
-            let k = idx - vis.len();
-            let part = &input_rows[k];
+    for idx in v.show {
+        if idx >= v.rows.len() {
+            let k = idx - v.rows.len();
+            let part = &v.input[k];
             if k == 0 {
                 let pp: String = part.chars().take(plen).collect();
                 let rest: String = part.chars().skip(plen).collect();
@@ -224,19 +311,26 @@ pub fn terminal(cv: &mut Canvas, f: &mut Fonts, t: &TermState, user: &str, accen
             }
             // The caret stands at the cursor: the prompt and the typed characters before it, wrapped like the line.
             let at = plen + t.input[..t.cursor.min(t.input.len())].chars().count();
-            let c = cols.max(1);
-            let last = input_rows.len() - 1;
+            let c = v.cols.max(1);
+            let last = v.input.len() - 1;
             // At the very end of a full row the caret stays after its last character.
             let (row, col) = if at / c > last { (last, at - last * c) } else { (at / c, at % c) };
             if k == row {
-                let cx = lx + col as f32 * adv + 1.0;
+                let cx = lx + col as f32 * v.adv + 1.0;
                 cv.fill_rect(cx as i32, (by - 12.0) as i32, 8, 15, accent, 0.85);
             }
             by += lh;
             continue;
         }
-        let (st, line) = &vis[idx];
-        match *st {
+        let TermRow { mark, text: line, line: n, from } = &v.rows[idx];
+        if let Some((a, b)) = sel {
+            let len = line.chars().count();
+            let col = |p: TermPos| if p.0 < *n { 0 } else if p.0 > *n { len } else { p.1.saturating_sub(*from).min(len) };
+            // An empty line that is selected shows as one blank.
+            let (c0, c1) = (col(a), if len == 0 && a.0 <= *n && b.0 > *n { 1 } else { col(b) });
+            if c1 > c0 { cv.fill_rect((lx + c0 as f32 * v.adv) as i32, (by - 13.0) as i32, ((c1 - c0) as f32 * v.adv + 0.5) as i32, lh as i32, accent, 0.42); }
+        }
+        match *mark {
             PROMPT => {
                 if let Some(i) = line.find(" $ ") {
                     let a = f.draw(cv, Face::Mono, T_MONO, lx, by, &line[..i + 3], accent, 1.0, 0.0);
