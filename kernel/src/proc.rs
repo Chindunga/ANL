@@ -174,6 +174,8 @@ struct Task {
     allow: u32, strict: bool,
     /// Path limits (ABI 1.8), shared by the process's threads; None until the process names its first path.
     veil: Option<alloc::sync::Arc<apppkg::Veil>>,
+    /// The hosts it may connect to, from the manifest of the app it is or runs for; every list must admit one. None: any.
+    reach: Vec<Reach>,
     /// When the pending `call` was made (ticks), for the IO scheduler.
     call_at: u64,
 }
@@ -366,7 +368,7 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
         notify_exit: false, exit_told: false, stop_note: 0, nudged: false, service: false, woke_tsc: 0, interactive: false,
         sig_pending: 0, sig_handlers: [0; 32], sig_tramp: 0, in_handler: false, pgid: pid, sid: pid,
         sig_mask: 0, stopped: false, args: Vec::new(),
-        cwait: [0; sysabi::WAIT_MAX], cmail: false, cuntil: 0, hclosed: false, allow: sysabi::ALLOW_ALL, strict: false, veil: None, call_at: 0 }
+        cwait: [0; sysabi::WAIT_MAX], cmail: false, cuntil: 0, hclosed: false, allow: sysabi::ALLOW_ALL, strict: false, veil: None, reach: Vec::new(), call_at: 0 }
 }
 
 // ---------------------------------------------------------------- entry stubs
@@ -605,6 +607,7 @@ fn exec_into(caller: u32, new: u32, args: Vec<u8>) -> bool {
         t.fault = (0, 0, 0); t.fault_ctx = (0, 0); t.guard = false; t.pagein = 0; t.pwait = (0, 0, 0); t.nowait = 0;
         t.allow &= c.allow; t.strict |= c.strict;
         if t.veil.is_none() { t.veil = c.veil.take(); }
+        add_reach(&mut t.reach, core::mem::take(&mut c.reach));
         for h in t.sig_handlers.iter_mut() { if *h > sysabi::SIG_IGN { *h = sysabi::SIG_DFL; } }
         t.sig_tramp = 0; t.in_handler = false;
         t.args = args;
@@ -674,7 +677,9 @@ fn make_thread(name: &[u8; 16], uid: u32, user: &str, req: (u64, u64, u64, u64),
         t.group = group; t.space = space; t.thread = true; t.prio = prio;
         // The filter is the process's: set before the thread can run.
         if let Some(l) = s.tasks.iter().flatten().find(|l| l.pid == group) {
-            t.allow = l.allow; t.strict = l.strict; t.veil = l.veil.clone();
+            t.allow = l.allow; t.strict = l.strict; t.veil = l.veil.clone(); t.reach = l.reach.clone();
+            // A thread asks the system service as its process does: the same app, the same permissions.
+            (t.declared, t.app, t.appname) = (l.declared, l.app, l.appname);
             t.image = l.image;
             (t.uid, t.user, t.ruid, t.ruser, t.suid, t.suser) = (l.uid, l.user, l.ruid, l.ruser, l.suid, l.suser);
         }
@@ -1161,6 +1166,22 @@ pub fn sandbox(pid: u32, allow: u32, veil: Option<apppkg::Veil>) {
 /// The system-call groups `pid` may use (`ALLOW_*`); none for a process that is gone.
 pub fn allow_of(pid: u32) -> u32 {
     without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; find(&mut s.tasks, pid).map_or(0, |t| t.allow) })
+}
+
+/// A manifest's `hosts` list, shared by every process that runs for the app.
+pub type Reach = alloc::sync::Arc<Vec<apppkg::reach::Dest>>;
+
+/// Joins the limits of a program and of the app it runs for: each list once, however often one starts the other.
+fn add_reach(to: &mut Vec<Reach>, from: Vec<Reach>) { for r in from { if !to.contains(&r) { to.push(r); } } }
+
+/// Adds the hosts an app's manifest limits it to; call before its first instruction.
+pub fn set_reach(pid: u32, hosts: Vec<apppkg::reach::Dest>) {
+    let r = Reach::new(hosts);
+    without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; if let Some(t) = find(&mut s.tasks, pid) { t.reach.push(r); } })
+}
+/// The lists of hosts `pid` is limited to (none: no limit).
+pub fn reach_of(pid: u32) -> Vec<Reach> {
+    without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; find(&mut s.tasks, pid).map_or(Vec::new(), |t| t.reach.clone()) })
 }
 
 /// The path limits of `pid`, if it has any.

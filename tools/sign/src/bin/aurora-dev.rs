@@ -126,6 +126,7 @@ fn main() {
             let m = apppkg::peek(&file).unwrap_or_else(|e| die(format!("not a package: {}", e)));
             println!("package     {} {} ({})", m.name, m.version_text(), if m.kind == apppkg::Kind::Tool { "tool" } else { "app" });
             println!("asks for    {}", if m.perms == apppkg::Perms::NONE { String::from("nothing") } else { m.perms.list() });
+            if let Some(h) = &m.hosts { println!("connects to {}", apppkg::reach::text(h)); }
             println!("sandbox     {}", m.sandbox.name());
             println!("needs       {}", if m.requires.is_empty() { String::from("nothing") } else { m.requires.join(", ") });
             // The certificate can be read without the build key; whether it is genuine needs --root.

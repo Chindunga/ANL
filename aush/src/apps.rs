@@ -670,6 +670,8 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             }
         }
         out.push(format!("  asks for    {}", if m.perms == Perms::NONE { String::from("nothing") } else { m.perms.list() }));
+        if let Some(h) = &m.hosts { out.push(format!("  connects to {}", apppkg::reach::text(h))); }
+        else if m.perms.contains(Perms::NETWORK) { out.push(String::from("  connects to any host")); }
         out.push(format!("  sandbox     {}", m.sandbox.name()));
         out.push(format!("  needs       {}", if m.requires.is_empty() { String::from("nothing") } else { m.requires.join(", ") }));
         // Would this system take it, and as what?

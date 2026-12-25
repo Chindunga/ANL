@@ -49,8 +49,10 @@ pub(crate) fn start_image_as(name: &str, image: &[u8], uid: u32, user: &str, hel
         }
         let sb = pkg.manifest.sandbox;
         // A sandboxed app is held until its limits are in place, so its first instruction already runs inside them.
-        let pid = if sb != apppkg::Sandbox::None && !held { proc::spawn_held(&pkg.manifest.name, pkg.elf, uid, user)? } else { start(&pkg.manifest.name, pkg.elf)? };
+        let limited = sb != apppkg::Sandbox::None || pkg.manifest.hosts.is_some();
+        let pid = if limited && !held { proc::spawn_held(&pkg.manifest.name, pkg.elf, uid, user)? } else { start(&pkg.manifest.name, pkg.elf)? };
         proc::set_declared(pid, pkg.manifest.perms.0);
+        if let Some(h) = &pkg.manifest.hosts { proc::set_reach(pid, h.clone()); }
         if sb != apppkg::Sandbox::None {
             use proc::sysabi as a;
             let allow = match sb {
@@ -61,8 +63,8 @@ pub(crate) fn start_image_as(name: &str, image: &[u8], uid: u32, user: &str, hel
             };
             let home = if uid == 0 { String::from("/root") } else { format!("/home/{}", user) };
             proc::sandbox(pid, allow, sb.veil(&home, &pkg.manifest.name, pkg.manifest.perms));
-            if !held { proc::release(pid); }
         }
+        if limited && !held { proc::release(pid); }
         serial::write_line(&format!("proc: spawned app {} {} pid {} uid {} declares {} sandbox {} signed by {}", pkg.manifest.name, pkg.manifest.version_text(), pid, uid, pkg.manifest.perms.list(), sb.name(), pkg.signer()));
         return Ok(pid);
     }
@@ -106,6 +108,10 @@ pub(crate) static SAMPLE_HWCHECK: &[u8] = include_bytes!("../../target/signed/hw
 pub(crate) static SAMPLE_NETTEST: &[u8] = include_bytes!("../../target/signed/nettest.aap");
 
 pub(crate) static SAMPLE_TLSGET: &[u8] = include_bytes!("../../target/signed/tlsget.aap");
+
+/// Test builds: nettest again, limited to a few hosts by its manifest.
+#[cfg(feature = "test-serial")]
+pub(crate) static SAMPLE_NETLIMIT: &[u8] = include_bytes!("../../target/signed/netlimit.aap");
 
 /// Test builds: a package that declares files.write (the perfbase binary), for the hot-swap suite's writer.
 #[cfg(feature = "test-serial")]

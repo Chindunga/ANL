@@ -238,7 +238,10 @@ Since 2026-12-22 ([CAPABILITIES.md](CAPABILITIES.md)):
 - Revoking while a request waits (2026-12-24): a file lock an app waited for is refused if its permission went
   meanwhile. It used to be granted. Tested in the `app-permissions` suite.
 
-Not yet: destination limits for `network`.
+- Destination limits for `network` (2026-12-25): the `hosts` key of a manifest (APP-PACKAGES.md). `netlimit` in the
+  main suite checks them for the app, a thread, a child and an `exec`.
+- Threads of an app now count as the app. They had no permissions, and in a program an app had started they passed
+  for that program instead.
 
 ## Phase 2 §7.4 — Encryption, TPM and audit
 

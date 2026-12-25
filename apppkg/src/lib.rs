@@ -15,6 +15,7 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+pub mod reach;
 pub mod delta;
 pub mod developer;
 
@@ -152,6 +153,8 @@ pub struct Manifest {
     pub kind: Kind, pub title: String, pub summary: String, pub requires: Vec<String>,
     /// `sandbox = ...`: limits the kernel puts on the program before its first instruction.
     pub sandbox: Sandbox,
+    /// `hosts = ...`: the only hosts it may connect to; None is any (with the `network` permission).
+    pub hosts: Option<Vec<reach::Dest>>,
 }
 
 /// A manifest's sandbox. `None` keeps the permission checks alone. `App` keeps every call group a desktop app
@@ -341,7 +344,7 @@ pub fn parse_manifest(text: &[u8]) -> Result<Manifest, &'static str> {
     let text = core::str::from_utf8(text).map_err(|_| "manifest is not UTF-8")?;
     let (mut name, mut version, mut abi, mut perms) = (None, None, None, None);
     let (mut kind, mut title, mut summary, mut requires) = (None, None, None, None);
-    let mut sandbox = None;
+    let (mut sandbox, mut hosts) = (None, None);
     let plain = |v: &str, max: usize| !v.is_empty() && v.chars().count() <= max && !v.chars().any(|c| c.is_control());
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let (k, v) = line.split_once('=').ok_or("manifest line without '='")?;
@@ -360,6 +363,7 @@ pub fn parse_manifest(text: &[u8]) -> Result<Manifest, &'static str> {
                 requires.replace(list).is_some()
             }
             "sandbox" => sandbox.replace(Sandbox::parse(v).ok_or("sandbox must be none, app, compute, filter or server")?).is_some(),
+            "hosts" => hosts.replace(reach::parse(v).ok_or("hosts must be 1 to 16 of name[:port], *.name[:port], address[:port] or listen")?).is_some(),
             _ => return Err("unknown manifest key"),
         };
         if dup { return Err("duplicate manifest key"); }
@@ -370,8 +374,9 @@ pub fn parse_manifest(text: &[u8]) -> Result<Manifest, &'static str> {
     if abi != 1 { return Err("unsupported app ABI"); }
     let requires: Vec<String> = requires.unwrap_or_default();
     if requires.contains(&name) { return Err("an app cannot require itself"); }
+    if hosts.is_some() && !perms.unwrap_or(Perms::NONE).contains(Perms::NETWORK) { return Err("hosts needs the network permission"); }
     Ok(Manifest { title: title.unwrap_or_else(|| name.clone()), name, version: version.ok_or("manifest has no version")?, abi, perms: perms.unwrap_or(Perms::NONE),
-        kind: kind.unwrap_or(Kind::App), summary: summary.unwrap_or_default(), requires, sandbox: sandbox.unwrap_or_default() })
+        kind: kind.unwrap_or(Kind::App), summary: summary.unwrap_or_default(), requires, sandbox: sandbox.unwrap_or_default(), hosts })
 }
 
 /// Builds the unsigned package body.
@@ -658,6 +663,10 @@ mod tests {
         assert_eq!(m.sandbox, Sandbox::App);
         assert!(parse_manifest(b"name=v\nversion=1.0.0\nabi=1\nsandbox=loose\n").is_err());
         assert_eq!(parse_manifest(M.as_bytes()).unwrap().sandbox, Sandbox::None);
+        assert_eq!(parse_manifest(M.as_bytes()).unwrap().hosts, None);
+        let h = alloc::format!("{}hosts=example.com:443\n", M);
+        assert_eq!(parse_manifest(h.as_bytes()).err(), Some("hosts needs the network permission"));
+        assert_eq!(parse_manifest(h.replace("search", "network").as_bytes()).unwrap().hosts.map(|h| reach::text(&h)).as_deref(), Some("example.com:443"));
         let v = m.sandbox.veil("/home/alice", "viewer", m.perms).unwrap();
         assert!(v.locked);
         assert!(v.allows("/home/alice/Pictures/cat.png", VEIL_READ) && !v.allows("/home/alice/Pictures/cat.png", VEIL_WRITE));

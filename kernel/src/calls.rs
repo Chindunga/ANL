@@ -21,6 +21,12 @@ pub(crate) fn net_allowed(pid: u32) -> bool { proc::allow_of(pid) & sysabi::ALLO
 
 pub(crate) fn net_err(e: proc::sysabi::Errno, m: &str) -> String { format!("{}{} {}", aurora_gfx::provider::style::ERR, e as i32, m) }
 
+/// What a prompt says of a connection an app asks for.
+fn net_detail(host: &str, port: &str) -> String {
+    let plain = |t: &str, n: usize| t.chars().filter(|c| c.is_ascii_graphic()).take(n).collect::<String>();
+    if host == "*" { format!("take connections on port {}", plain(port, 5)) } else { format!("{} port {}", plain(host, 60), plain(port, 5)) }
+}
+
 /// `CALL_NET_OPEN`, `CALL_NET_RECV` and `CALL_NET_CLOSE`: (answer line, bytes). App permissions were checked
 /// already; the filter and the connection's owner are checked here.
 pub(crate) fn net_call(s: &mut Sess, pid: u32, id: u8, args: &[&str]) -> (String, Vec<u8>) {
@@ -185,6 +191,17 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             }
         }
     }
+    // So are hosts outside its manifest's list. The shell's `net` call names them in its own ways, so it goes too.
+    if deny.is_none() && (id == sysabi::CALL_NET_OPEN || id == aush::calls::NET) {
+        let lists = proc::reach_of(req.pid);
+        let (host, port) = (args.get(1).copied().unwrap_or(""), args.get(2).and_then(|p| p.parse::<u16>().ok()).unwrap_or(0));
+        if !lists.is_empty() && (id == aush::calls::NET || !lists.iter().all(|l| apppkg::reach::admits(l, host, port))) {
+            let what: String = if id == aush::calls::NET { String::from("the `net` call") } else if host == "*" { format!("listening on port {}", port) }
+                else { format!("{} port {}", host.chars().take(80).filter(|c| !c.is_control()).collect::<String>(), port) };
+            serial::write_line(&format!("[deny] pid {}: {} is outside the hosts its package names", req.pid, what));
+            deny = Some(format!("{} is outside the hosts this app's package names", what));
+        }
+    }
     // initd reading its units is checked by `unit_read` above, not as an app, and logd's services log by `logd_file`. agentd, the per-user service
     // manager (a system program, never an app package), may read the person's own ~/Library/LaunchAgents.
     let agent_read = !is_shell && !proc::is_app(req.pid) && proc::app_of(req.pid).is_some_and(|(n, _)| n == "agentd") && {
@@ -240,6 +257,7 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
                 if !declined && req.uid == saved.0.uid && saved.0.uid != 65534 {
                     // What exactly: the first path the call names, else the call; and the program, if it is not the app itself.
                     let mut detail = if apppkg::file_args(id) > 0 && !args.is_empty() { con.s.abs(args[0]) }
+                        else if id == sysabi::CALL_NET_OPEN && args.len() >= 3 { net_detail(args[1], args[2]) }
                         else { aush::calls::def(id).map(|d| format!("`{}`", d.name)).unwrap_or_default() };
                     if let Some(prog) = proc::name_of(req.pid).filter(|n| *n != app) {
                         if !detail.is_empty() { detail.push_str(", "); }

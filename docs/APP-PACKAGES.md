@@ -68,11 +68,28 @@ The manifest schema (version 1) is fixed by `apppkg::parse_manifest`:
 | `title` | no | 1 to 32 printable characters |
 | `summary` | no | 1 to 80 printable characters |
 | `requires` | no | up to 8 package names, installed first |
+| `hosts` | no | the only hosts the app may connect to (below). Needs the `network` permission; without the key, `network` reaches any host |
 | `sandbox` | no | `none` (default), `app`, `compute`, `filter`, `server`. Required for developer packages |
 
-The manifest is at most 1 KiB of UTF-8, one `key=value` per line, with no duplicate or unknown keys. A new key
-needs a new `abi` value, so an older system refuses a package it would misread instead of ignoring the key.
+The manifest is at most 1 KiB of UTF-8, one `key=value` per line, with no duplicate or unknown keys. An older
+system refuses a package with a key it does not know, instead of ignoring a limit.
 `aurora-sign <key-dir> <out-dir> app:<manifest>:<elf>` builds a package.
+
+### Hosts
+
+`hosts = example.com:443, *.example.org, 192.0.2.1, [2001:db8::1]:53, listen` (up to 16 entries):
+
+- A name matches itself only; `*.name` matches every name below it, not the name itself. Upper and lower case are the
+  same. At least two labels must follow `*.`.
+- An address matches the same address written in the usual way. Other spellings (leading zeros, IPv4 inside IPv6) are
+  refused, not guessed at.
+- `:port` limits an entry to that port. TCP and UDP are treated alike.
+- `listen` lets the app take connections from others.
+
+The kernel checks the host as the app names it, before the permission and before any prompt (`apppkg/src/reach.rs`,
+`CALL_NET_OPEN`). The list applies from the first instruction and also to threads, programs the app starts and programs that
+replace it; where two apps' lists meet, a host must be on both. The shell's `net` call is refused to such an app. `pkg
+inspect` shows the list. It limits names, not where a name leads: whoever controls a listed name's DNS chooses the address.
 
 ### Sandbox
 
@@ -274,7 +291,7 @@ installed from the Terminal shows. Tested by the host test `package_updates_use_
   cannot be rotated in place.
 - Gating covers the shell call interface. A package without `sandbox` keeps
   every system-call group; one with it is filtered by group and path, not by
-  each call's other arguments. Network access has no sandbox of its own yet.
+  each call's other arguments. Network access is limited only by the `hosts` key.
 - System Integrity is enforced by the running system's call layer only.
 - Software is not on the shelf; open it from Find or `open Software`.
 - Screen reader support is not claimed.

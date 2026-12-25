@@ -93,6 +93,7 @@ The serial log records the same text (`prompt: <app> asks to ... (pid N; <detail
 
 - An app installed with `sandbox=none` keeps every system-call group (including signals to its user's other
   processes); only the permission checks apply to it. Use `sandbox=app` for apps from outside the build.
-- Network access has no destination limits: `network` allows any host.
+- An app whose manifest has no `hosts` list may connect to any host with `network`. The list limits names, not the
+  addresses their DNS gives, and the person cannot narrow it.
 - No per-file grants other than a file dropped on the app's window (read once).
 - Not verified on physical hardware.

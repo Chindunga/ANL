@@ -5877,6 +5877,18 @@ if not re.search(r"\[deny\] pid \d+: network call 0xfb outside its system-call f
 if not re.search(r"\[ ok \] net: pid \d+ listening on tcp port 8090 \(connection \d+\)", nt): failures.append("nettest: no log line for the listener")
 if not re.search(r"\[ ok \] net: pid \d+ accepted a connection from 10\.0\.2\.2:\d+ \(connection \d+ on \d+\)", nt): failures.append("nettest: no log line for the accepted connection")
 wait_for(r"\[ ok \] net: closed connection \d+ of ended process \d+", n, 15)
+# The hosts a package may reach (`hosts` in its manifest): nettest again, as the package netlimit.
+q.run("pkg install netlimit", r"out: [^\n]*installed[^\n]*netlimit")
+q.run("pkg inspect /System/Library/Packages/netlimit.aap", r"out:   connects to 10\.0\.2\.2:8080, \*\.hosts\.test")
+q.run("permit netlimit all", r"out: [^\n]*netlimit may now use")
+n = q.mark(); q.run("run netlimit limits"); wait_for(r"escapekid: after exec the limits are", n, 90)
+nl = log()[n:]
+for pat in ["a listed host and port is reached", "another port of it is refused", "another address is refused", "a listed address written in another way is refused",
+            "a name under a listed one passes the list", "the name itself and names like it are refused", "listening is refused", "the shell's net call is refused",
+            "a thread has the same limits and the same permission", "a program it starts has the same limits"]:
+    if not re.search(r"nettest: " + re.escape(pat) + r" ok", nl): failures.append(f"netlimit: {pat}")
+if not re.search(r"escapekid: after exec the limits are kept ok", nl): failures.append("netlimit: the limits after exec")
+if not re.search(r"\[deny\] pid \d+: 10\.0\.2\.3 port 53 is outside the hosts its package names", nl): failures.append("netlimit: no deny line")
 # Network numbers (roadmap §13): kept in target/perf-main.txt and compared with their own baseline, reported
 # and not enforced like the process suite's.
 n = q.mark(); q.run("run nettest perf")

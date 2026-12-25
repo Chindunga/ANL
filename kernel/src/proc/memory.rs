@@ -484,7 +484,7 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                             let mut lock = SCHED.lock(); let s = &mut *lock;
                             // A child joins its parent's process group and session,
                             // and keeps its system-call filter, so a restricted process cannot escape it by starting another.
-                            let (pg, sd, al, st, vl) = s.tasks.iter().flatten().find(|p| p.pid == j.pid).map_or((pid, pid, sysabi::ALLOW_ALL, false, None), |p| (p.pgid, p.sid, p.allow, p.strict, p.veil.clone()));
+                            let (pg, sd, al, st, vl, rc) = s.tasks.iter().flatten().find(|p| p.pid == j.pid).map_or((pid, pid, sysabi::ALLOW_ALL, false, None, Vec::new()), |p| (p.pgid, p.sid, p.allow, p.strict, p.veil.clone(), p.reach.clone()));
                             // A child of an app runs on the app's behalf: the app's name and permissions, never more.
                             let app = s.tasks.iter().flatten().find(|p| p.pid == j.pid && p.app).map(|p| (p.declared, p.appname));
                             if let Some(c) = find(&mut s.tasks, pid) {
@@ -492,6 +492,7 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                                 // A service the kernel marked (a port daemon) keeps the priority it was given.
                                 if !c.service { c.prio = j.prio; c.nice = j.nice; }
                                 c.parent = j.pid; c.pgid = pg; c.sid = sd; c.allow = al & c.allow; c.strict = st || c.strict; if vl.is_some() { c.veil = vl; }
+                                add_reach(&mut c.reach, rc);
                                 c.args = core::mem::take(&mut j.data);
                                 // SPAWN_STOPPED: it waits for SIGCONT, so the parent can set its limits first.
                                 if j.req.2 & sysabi::SPAWN_STOPPED != 0 { c.stopped = true; }

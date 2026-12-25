@@ -13,6 +13,9 @@
 //! Here the guest's own TCP (smoltcp, Reno) is the sender: under `net impair` loss it has to retransmit and
 //! cut its window. The upload waits for room with `net_wait` instead of a sleep loop.
 //!
+//! `netlimit limits`: the same program in a package whose manifest names the hosts it may reach (`hosts`): what the
+//! list admits and refuses, for the program, a thread of it, a program it starts and one that replaces it.
+//!
 //! `nettest perf` (roadmap §13): network numbers in `perf: <key> <value> <unit>` lines, against the main test's
 //! host servers through QEMU's user network. `net.udp.rtt`: a 64-byte datagram to the echo server and its answer
 //! back, the median of 40 (timed with the time-stamp counter). `net.http`: a whole small HTTP request (connect,
@@ -277,6 +280,44 @@ fn wait() -> i32 {
     0
 }
 
+/// Whether a connection is refused by the package's list (`Acces`); any other outcome is the network's.
+fn outside(proto: &str, host: &str, port: u16) -> bool {
+    match net_open(proto, host, port) { Ok(c) => { let _ = net_close(c); false } Err(e) => e == Errno::Acces }
+}
+
+/// 0 not run, 1 good, 2 bad.
+static FROM_THREAD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+fn thread_try(_: u64) {
+    let good = outside("udp", "10.0.2.3", 53) && !outside("tcp", "10.0.2.2", 8080);
+    FROM_THREAD.store(if good { 1 } else { 2 }, core::sync::atomic::Ordering::SeqCst);
+}
+
+fn limits() -> i32 {
+    ok("a listed host and port is reached", net_open("tcp", "10.0.2.2", 8080).map(|c| { let up = wait_open(c, 5000) == NetState::Open; let _ = net_close(c); up }) == Ok(true));
+    ok("another port of it is refused", outside("tcp", "10.0.2.2", 7778) && outside("udp", "10.0.2.2", 7777));
+    ok("another address is refused", outside("udp", "10.0.2.3", 53) && outside("tcp", "192.0.2.1", 8080));
+    ok("a listed address written in another way is refused", outside("tcp", "010.0.2.2", 8080) && outside("tcp", "::ffff:10.0.2.2", 8080));
+    ok("a name under a listed one passes the list", !outside("tcp", "a.hosts.test", 80));
+    ok("the name itself and names like it are refused", outside("tcp", "hosts.test", 80) && outside("tcp", "badhosts.test", 80) && outside("tcp", "a.hosts.test.example", 80));
+    ok("listening is refused", outside("tcp", "*", 8090) && outside("udp", "*", 8091));
+    // The shell's `net` call would reach any host.
+    let mut out = [0u8; 512];
+    let n = call(b"\x73\0http\010.0.2.2\08080\0/hello.txt", &mut out).min(out.len());
+    ok("the shell's net call is refused", out[..n].windows(17).any(|w| w == b"outside the hosts"));
+    if let Ok(p) = mem_grow(4) {
+        let _ = thread(thread_try, 0, p, 4 * 4096);
+        let t0 = uptime_ms();
+        while FROM_THREAD.load(core::sync::atomic::Ordering::SeqCst) == 0 && uptime_ms() - t0 < 5000 { sleep(20); }
+    }
+    ok("a thread has the same limits and the same permission", FROM_THREAD.load(core::sync::atomic::Ordering::SeqCst) == 1);
+    let child = spawn_with_args("escapekid", b"net\0").and_then(aurora_userland::wait);
+    ok("a program it starts has the same limits", child.map(|c| c.1) == Ok(0));
+    say("nettest: limits done\n");
+    let _ = exec_with_args("escapekid", b"net\0exec\0");
+    say("nettest: exec failed BAD\n");
+    1
+}
+
 fn main() -> i32 {
     let mut ab = [0u8; 256];
     let block = args_into(&mut ab);
@@ -286,6 +327,7 @@ fn main() -> i32 {
         Some("wait") => return wait(),
         Some("upload") => return upload(words.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(65536)),
         Some("perf") => return perf(),
+        Some("limits") => return limits(),
         _ => {}
     }
     // TCP: an HTTP request to the host web server, read to the end.

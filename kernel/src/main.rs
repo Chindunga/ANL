@@ -491,7 +491,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         #[allow(unused_mut)]
         let mut samples = alloc::vec![("appdemo", SAMPLE_APP), ("hello-tool", SAMPLE_TOOL), ("sandboxapp", SAMPLE_SANDBOX), ("hwcheck", SAMPLE_HWCHECK), ("nettest", SAMPLE_NETTEST), ("tlsget", SAMPLE_TLSGET)];
         #[cfg(feature = "test-serial")]
-        samples.push(("iowriter", SAMPLE_IOWRITER));
+        samples.extend([("iowriter", SAMPLE_IOWRITER), ("netlimit", SAMPLE_NETLIMIT)]);
         for (n, img) in samples {
             let path = format!("/System/Library/Packages/{}.aap", n);
             if fs.stat(&Cred::KERNEL, &path).is_ok() { let _ = fs.write_file(&Cred::KERNEL, &path, img, false); }

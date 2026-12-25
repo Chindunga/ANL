@@ -1,6 +1,6 @@
 //! Child for `sandboxapp`'s escape tests: started by a sandboxed app (or replacing one with `exec`), it checks
 //! that it still has every limit the app had. Ends with 0 if so, else with the number of the first missing
-//! limit. With the argument `exec` it also prints the result, as it replaced the app that would have.
+//! limit. With `net` it checks the hosts `netlimit`'s package names instead. With the argument `exec` it also prints the result, as it replaced the app that would have.
 #![no_std]
 #![no_main]
 use aurora_userland::*;
@@ -18,11 +18,18 @@ fn check() -> i32 {
     if syscall(SYS_GETID, ID_DECLARED, 0) != 1 { return 6; }
     0
 }
+/// Started for `netlimit`: only 10.0.2.2:8080 (and *.hosts.test) may be reached.
+fn check_net() -> i32 {
+    match net_open("udp", "10.0.2.3", 53) { Err(Errno::Acces) => {} _ => return 11 }
+    match net_open("tcp", "10.0.2.2", 8080) { Ok(c) => { let _ = net_close(c); 0 } Err(_) => 12 }
+}
 fn main() -> i32 {
     let mut ab = [0u8; 64];
     let block = args_into(&mut ab);
-    let code = check();
-    if arg_block(block).0.next() == Some("exec") {
+    let mut words = arg_block(block).0;
+    let first = words.next();
+    let code = if first == Some("net") { check_net() } else { check() };
+    if first == Some("exec") || words.next() == Some("exec") {
         Line::new().s("escapekid: after exec the limits are ").s(if code == 0 { "kept ok" } else { "lost BAD" }).s(" (").i(code as i64).s(")").say();
     }
     code

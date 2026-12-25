@@ -1,0 +1,8 @@
+name=netlimit
+version=1.0.0
+abi=1
+kind=app
+title=Network Limits
+summary=The network test limited to a few hosts by its package
+permissions=network
+hosts=10.0.2.2:8080, *.hosts.test
