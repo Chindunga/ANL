@@ -4331,12 +4331,16 @@ def firewall_smoke():
 
 def net_rate(q, name):
     """`nettest perf`: no errors, and a download that keeps several frames in flight. One frame per answer, which
-    netd's window once forced, is at most 150 KB/s here; the path carries over 1000."""
+    netd's window once forced, is at most 150 KB/s here, and 4 KB a receive 1000 to 2000; the path carries over
+    3000."""
     n = q.mark(); q.run("run nettest perf")
     if not wait_for(r"nettest: perf done, 0 problems", n, 90): failures.append(f"{name}: nettest perf")
     for l in re.findall(r"(perf: net\.[^\n]*|nettest: \d+ [^\n]*each|[\w-]+: receive ring reset[^\n]*)", log()[n:]): print(f"  {name}: " + l.strip())
     m = re.search(r"perf: net\.tcp\.down (\d+) KB/s", log()[n:])
-    if not m or int(m.group(1)) < 300: failures.append(f"{name}: a download at {m.group(1) if m else 'no'} KB/s")
+    if not m or int(m.group(1)) < 600: failures.append(f"{name}: a download at {m.group(1) if m else 'no'} KB/s")
+    want = 0
+    for x in open("target/www/perf.bin", "rb").read(): want = (want * 31 + x) & 0xffffffff
+    if not re.search(rf"nettest: the download again: \d+ bytes, sum {want}\b", log()[n:]): failures.append(f"{name}: the download differs from the file")
 
 def nic_vendor_smoke(nic="rtl8139", drv=None, legacy=False):
     """Another vendor's network card: the ring-3 driver for it serves the same mailbox, DHCP and TCP work.

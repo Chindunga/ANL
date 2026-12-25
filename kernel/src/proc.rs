@@ -1012,6 +1012,16 @@ pub fn answer_call(req: &CallReq, data: &[u8]) {
     if !deliver_async(&tgt, &msg) { without_interrupts(|| AIO_RETRY.lock().push((tgt, msg))); }
 }
 
+/// How many bytes of an answer the caller has room for. A call that takes something away (what a connection received)
+/// must not take more than this: `answer_call` cuts off the rest.
+pub fn answer_room(req: &CallReq) -> usize {
+    if req.token != 0 { return sysabi::AIO_REPLY_MAX; }
+    without_interrupts(|| {
+        let mut lock = SCHED.lock();
+        find(&mut lock.tasks, req.pid).filter(|t| t.state == State::Call).map_or(0, |t| t.req.3 as usize)
+    })
+}
+
 /// What a process moved with its data calls: open files (`CALL_FREAD`, `CALL_FWRITE`) and network connections.
 #[derive(Clone, Copy)]
 pub enum Io { FileRead = 0, FileWrite = 1, NetIn = 2, NetOut = 3 }

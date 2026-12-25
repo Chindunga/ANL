@@ -468,7 +468,8 @@ pub const CALL_NET_OPEN: u8 = 0xFB;
 /// send buffer is full: try again). A UDP send is one datagram.
 pub const CALL_NET_SEND: u8 = 0xFC;
 /// `CALL_NET_RECV` id, max: answers `ok <n> <state>`, a newline, then `n` raw bytes (at most `max` and
-/// `NET_CHUNK_MAX`; for UDP one datagram, or nothing). `state` is `opening`, `open`, `eof` (the peer finished
+/// `NET_CHUNK_MAX`, and what the answer buffer holds beside the session header and `NET_RECV_ROOM`; a buffer smaller
+/// than those is `TooBig`; for UDP one datagram, or nothing). `state` is `opening`, `open`, `eof` (the peer finished
 /// sending; what it sent has been read) or `closed` (refused, reset or timed out); for listeners see
 /// `CALL_NET_OPEN`.
 pub const CALL_NET_RECV: u8 = 0xFD;
@@ -503,6 +504,8 @@ pub const NET_WAIT_MAX_MS: u32 = 60_000;
 pub const NET_OPEN_MAX: usize = 8;
 pub const NET_SOCKS_MAX: usize = 32;
 pub const NET_CHUNK_MAX: usize = 16 * 1024;
+/// Room a receive keeps in the answer buffer for its answer line or a taken connection's far end.
+pub const NET_RECV_ROOM: usize = 128;
 pub const FILE_OPEN_MAX: usize = 8;
 pub const FILE_BYTES_MAX: usize = 32 << 20;
 pub const FILE_CHUNK_MAX: usize = 48 * 1024;

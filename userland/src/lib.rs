@@ -536,7 +536,7 @@ fn parse_peer(t: &[u8]) -> Option<NetPeer> {
     if parts.next().is_some() { return None; }
     Some(NetPeer { addr, addr6: None, port })
 }
-/// Largest piece [`net_send`] and [`net_recv`] move in one call.
+/// Largest piece [`net_send`] moves in one call, and [`net_recv`] into a buffer of up to `NET_PIECE` + 512 bytes.
 pub const NET_PIECE: usize = 4096;
 
 /// Sends a network request and returns (the answer line's start and end in `out`, the answer's length).
@@ -592,7 +592,9 @@ pub fn net_send(c: NetConn, data: &[u8]) -> Result<usize, Errno> {
     let (s, e, _) = net_request(&req[..n], &mut out)?;
     ok_num(&out[s..e], 1).map(|k| k as usize).ok_or(Errno::Inval)
 }
-/// Takes what has arrived, up to `buf.len()` (and [`NET_PIECE`]) bytes; a UDP datagram at a time.
+/// Takes what has arrived, up to `buf.len()` bytes; a UDP datagram at a time. A download goes fastest with a buffer of
+/// `NET_CHUNK_MAX` + 512 bytes (17 KB): the kernel then answers straight into it, 16 KB at a time. What lies in the
+/// buffer after the bytes received is undefined.
 pub fn net_recv(c: NetConn, buf: &mut [u8]) -> Result<(usize, NetState), Errno> { net_recv_from(c, buf).map(|(k, st, _)| (k, st)) }
 /// Listens on `port` of every address: `proto` is "tcp" (take connections with [`net_accept`]) or "udp"
 /// (datagrams from anyone: [`net_recv_from`] names the sender and [`net_send`] answers the last one). Ports
@@ -616,7 +618,9 @@ pub fn net_recv_from(c: NetConn, buf: &mut [u8]) -> Result<(usize, NetState, Opt
     let mut b1 = [0u8; 20];
     let mut b2 = [0u8; 20];
     let id = dec(c.0 as u64, &mut b1);
-    let max = dec(buf.len().min(NET_PIECE) as u64, &mut b2);
+    // A large buffer takes the answer itself; what precedes the data in it is moved over afterwards.
+    let direct = buf.len() > NET_PIECE + 512;
+    let max = dec(if direct { (buf.len() - 512).min(sysabi::NET_CHUNK_MAX) } else { buf.len().min(NET_PIECE) } as u64, &mut b2);
     let mut req = [0u8; 64];
     let mut n = 0;
     req[n] = sysabi::CALL_NET_RECV; n += 1;
@@ -624,19 +628,30 @@ pub fn net_recv_from(c: NetConn, buf: &mut [u8]) -> Result<(usize, NetState, Opt
         if i > 0 { req[n] = 0; n += 1; }
         req[n..n + a.len()].copy_from_slice(a); n += a.len();
     }
+    if direct {
+        let (s, e, got) = net_request(&req[..n], buf)?;
+        let (k, state, from) = recv_line(&buf[s..e])?;
+        let at = (e + 1).min(got);
+        let k = k.min(got - at);
+        buf.copy_within(at..at + k, 0);
+        return Ok((k, state, from));
+    }
     let mut out = [0u8; NET_PIECE + 512];
     let (s, e, got) = net_request(&req[..n], &mut out)?;
-    let line = &out[s..e];
+    let (k, state, from) = recv_line(&out[s..e])?;
+    let data = &out[(e + 1).min(got)..got];
+    let k = k.min(data.len()).min(buf.len());
+    buf[..k].copy_from_slice(&data[..k]);
+    Ok((k, state, from))
+}
+/// The answer line of a receive: bytes, state, and for a UDP listener the sender.
+fn recv_line(line: &[u8]) -> Result<(usize, NetState, Option<NetPeer>), Errno> {
     let k = ok_num(line, 1).ok_or(Errno::Inval)? as usize;
     let state = match line.split(|&b| b == b' ').nth(2) {
         Some(b"opening") => NetState::Opening, Some(b"open") => NetState::Open, Some(b"eof") => NetState::Eof,
         Some(b"listening") => NetState::Listening, Some(b"accepted") => NetState::Accepted, _ => NetState::Closed,
     };
-    let from = line.split(|&b| b == b' ').nth(3).and_then(parse_peer);
-    let data = &out[(e + 1).min(got)..got];
-    let k = k.min(data.len()).min(buf.len());
-    buf[..k].copy_from_slice(&data[..k]);
-    Ok((k, state, from))
+    Ok((k, state, line.split(|&b| b == b' ').nth(3).and_then(parse_peer)))
 }
 /// One connection [`net_wait`] found ready.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

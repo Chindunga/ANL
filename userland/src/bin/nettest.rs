@@ -133,7 +133,20 @@ fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 
 /// Fetches `path` from the host web server on one connection; returns the bytes received (headers and body)
 /// once the server closes, or None.
-fn http_get(path: &[u8], ready: &mut [NetReady; 1]) -> Option<usize> {
+/// Where a download's time went: calls and time-stamp ticks receiving and waiting.
+#[derive(Default)]
+struct Spent { recvs: u64, recv: u64, waits: u64, wait: u64, /** Sum up the body, and take turns with small buffers. */ check: bool, tail: u32, body: bool, sum: u32 }
+impl Spent {
+    /// Adds what comes after the answer's head to `sum` (times 31, plus the byte).
+    fn add(&mut self, b: &[u8]) {
+        for &x in b {
+            if self.body { self.sum = self.sum.wrapping_mul(31).wrapping_add(x as u32); }
+            else { self.tail = self.tail << 8 | x as u32; self.body = self.tail == u32::from_be_bytes(*b"\r\n\r\n"); }
+        }
+    }
+}
+
+fn http_get(path: &[u8], ready: &mut [NetReady; 1], sp: &mut Spent) -> Option<usize> {
     let c = net_open("tcp", "10.0.2.2", 8080).ok()?;
     if wait_open(c, 5000) != NetState::Open { let _ = net_close(c); return None; }
     let mut req = [0u8; 128];
@@ -145,12 +158,17 @@ fn http_get(path: &[u8], ready: &mut [NetReady; 1]) -> Option<usize> {
     while sent < n && uptime_ms() - t0 < 5000 {
         match net_send(c, &req[sent..n]) { Ok(0) => { let _ = net_wait(&[c], false, true, 1000, ready); } Ok(k) => sent += k, Err(_) => break }
     }
-    let mut buf = [0u8; 8000];
+    let mut buf = [0u8; NET_CHUNK_MAX + 512];
     let mut got = 0usize;
     let mut done = false;
     while sent == n && uptime_ms() - t0 < 30_000 {
-        match net_recv(c, &mut buf) {
-            Ok((0, NetState::Open)) => { let _ = net_wait(&[c], true, false, 2000, ready); }
+        let t = tsc();
+        let most = if sp.check && sp.recvs % 2 == 1 { 3000 } else { buf.len() };
+        let r = net_recv(c, &mut buf[..most]);
+        sp.recvs += 1; sp.recv += tsc() - t;
+        if sp.check { if let Ok((k, _)) = r { sp.add(&buf[..k]); } }
+        match r {
+            Ok((0, NetState::Open)) => { let t = tsc(); let _ = net_wait(&[c], true, false, 2000, ready); sp.waits += 1; sp.wait += tsc() - t; }
             Ok((k, NetState::Open)) => got += k,
             Ok((k, _)) => { got += k; done = true; break; }
             Err(_) => break,
@@ -210,18 +228,24 @@ fn perf() -> i32 {
     let mut v = [0u64; 9];
     for x in v.iter_mut() {
         let c0 = tsc();
-        *x = if http_get(b"/hello.txt", &mut ready).is_some() { (tsc() - c0) / per_us } else { problems += 1; u64::MAX };
+        *x = if http_get(b"/hello.txt", &mut ready, &mut Spent::default()).is_some() { (tsc() - c0) / per_us } else { problems += 1; u64::MAX };
     }
     v.sort_unstable();
     Line::new().s("perf: net.http ").u(v[4] * 1000).s(" ns").say();
     let t0 = tsc();
-    match http_get(b"/perf.bin", &mut ready) {
+    let mut sp = Spent::default();
+    match http_get(b"/perf.bin", &mut ready, &mut sp) {
         Some(n) if n >= 1 << 20 => {
             let us = ((tsc() - t0) / per_us).max(1);
             Line::new().s("perf: net.tcp.down ").u(n as u64 * 1000 / us).s(" KB/s").say();
+            Line::new().s("nettest: the download took ").u(us / 1000).s(" ms: ").u(sp.recvs).s(" receives ").u(sp.recv / per_us / 1000).s(" ms, ").u(sp.waits).s(" waits ").u(sp.wait / per_us / 1000).s(" ms").say();
         }
         got => { problems += 1; Line::new().s("perf: net.tcp.down: got ").u(got.unwrap_or(0) as u64).s(" bytes of 1 MiB").say(); }
     }
+    // The same file again, untimed: every byte in its place, through large and small buffers by turns.
+    let mut sp = Spent { check: true, ..Spent::default() };
+    let got = http_get(b"/perf.bin", &mut ready, &mut sp).unwrap_or(0);
+    Line::new().s("nettest: the download again: ").u(got as u64).s(" bytes, sum ").u(sp.sum as u64).say();
     Line::new().s("nettest: perf done, ").u(problems).s(" problems").say();
     if problems == 0 { 0 } else { 1 }
 }
@@ -394,6 +418,24 @@ fn main() -> i32 {
             let mut got = [0u8; 8192];
             let mut n = 0;
             let mut last = NetState::Open;
+            // An answer buffer too small for what arrived: only what fits is taken, the rest comes later.
+            let mut few = [NetReady { conn: c, read: false, write: false, gone: false }; 1];
+            let _ = net_wait(&[c], true, false, 5000, &mut few);
+            let mut id = [0u8; 20];
+            let id = dec_of(c.0 as usize, &mut id);
+            let mut ask = [0u8; 40];
+            ask[0] = CALL_NET_RECV;
+            ask[2..2 + id.len()].copy_from_slice(id);
+            ask[3 + id.len()..7 + id.len()].copy_from_slice(b"4096");
+            let mut small = [0u8; 200];
+            let k = call(&ask[..7 + id.len()], &mut small);
+            let at = small[..k].iter().position(|&b| b == 0).map_or(k, |z| z + 1);
+            let nl = small[at..k].iter().position(|&b| b == b'\n').map_or(k, |e| at + e);
+            let said = small[at..nl].split(|&b| b == b' ').nth(1).map_or(0, |w| w.iter().fold(0usize, |v, b| v * 10 + b.wrapping_sub(b'0') as usize));
+            let there = k.saturating_sub(nl + 1);
+            ok("a small answer buffer takes only what it holds", said > 0 && said == there);
+            got[..there].copy_from_slice(&small[k - there..k]);
+            n += there;
             let t0 = uptime_ms();
             while uptime_ms() - t0 < 5000 {
                 match net_recv(c, &mut got[n..]) {
@@ -406,7 +448,7 @@ fn main() -> i32 {
                 }
             }
             let text = core::str::from_utf8(&got[..n]).unwrap_or("");
-            ok("the answer is an HTTP 200", text.starts_with("HTTP/1.") && text.contains(" 200"));
+            ok("the answer is an HTTP 200", text.starts_with("HTTP/1.") && text.contains(" 200") && text.contains("\r\n\r\n"));
             ok("the body arrives", text.contains("Hello from the host web server"));
             ok("the end of the answer shows as eof", last == NetState::Eof);
             ok("closing works", net_close(c).is_ok());

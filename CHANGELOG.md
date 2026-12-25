@@ -2,6 +2,8 @@
 
 ## Unreleased (after 0.11.0)
 
+- Network: downloads are two to three times as fast (3.3 to 5.5 MB/s in QEMU): `net_recv` takes 16 KB a call when the program's buffer has room for it, not 4.
+- Network: a receive whose answer buffer is smaller than what arrived takes only what fits. The rest was dropped from the middle of the connection. `NET_RECV_ROOM` in the ABI.
 - Sessions: programs of someone who is not at the screen give up their memory first. When the person at the screen ran out, their own programs were swapped out as readily.
 - Kernel log: the first 512 lines, which tell how the machine started, are kept when the log is full. They were dropped first, so `log` and `diag` on a machine that had been up for a while, or was slow, no longer showed the boot.
 - Fuzzing: a target for netd's TCP/IP stack (smoltcp as netd configures it), clean in 1.75 million runs.

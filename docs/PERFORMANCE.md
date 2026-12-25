@@ -69,9 +69,9 @@ emulation costs. They are not hardware numbers, and are meaningful only next to 
 | `spawn` | 9.9 ms | Starting `perfbase exit` (a 57 KiB program) and reaping it, median of 9 (added 2026-12-23). 129 ms until 2026-12-24, see below |
 | `frame.full` | 43 ms | Drawing and presenting a whole-screen frame, lower quartile over the process suite (added 2026-12-23) |
 | `frame.part` | 61 ms | The same for frames that change part of the screen. Slower than whole frames in this suite: most are Terminal redraws, which draw the window body again (see "Frames and the network path") |
-| `net.udp.rtt` | 5.4 ms | 67 ms until 2026-12-24: see below |
-| `net.http` | 15 ms | A small HTTP request: connect, request, answer, close |
-| `net.tcp.down` | 1100 KB/s | 1 MiB over one TCP connection |
+| `net.udp.rtt` | 4.2 ms | 67 ms until 2026-12-24: see below |
+| `net.http` | 10 ms | A small HTTP request: connect, request, answer, close |
+| `net.tcp.down` | 4700 KB/s | 1 MiB over one TCP connection. 1100 KB/s until 2026-12-25: see below |
 | `mixed.read.idle` | 1.7 ms | A small file read through the system service, nothing else running (median of 40) |
 | `mixed.read.busy` | 6.3 ms | The same read while another process saves 4000-byte files without pause (median of 40). 8.8 ms until 2026-12-25: waiting reads are now served right after each write and between the slow phases of a pass, instead of in the next pass; what is left is the write under way |
 | `mixed.read.worst` | 10 to 17 ms | The slowest of those 40 |
@@ -116,8 +116,15 @@ what took the time: a send waited 9 ms for the kernel and 5 ms in netd, and stil
 | After each frame a network driver looked for more 500 times, giving way in between. It ranks above programs, so one on the same CPU did not run for 40 ms | A driver whose interrupt has proven itself sleeps at once, and rings the kernel's doorbell for the frames it delivered | 9 ms | 19 ms | 136 KB/s |
 | netd told its TCP stack that the link takes bursts of one frame. The stack cuts the window it offers to that, so each frame waited for the answer to the one before, 10 ms with the stack's delayed answers | Bursts of 16 frames, half of what an adapter's ring holds. The RTL8139's ring grew from 8 to 32 KiB for it | 5 to 10 ms | 10 to 22 ms | 770 to 1280 KB/s |
 
+**Downloads moved 4 KB a call (fixed 2026-12-25).** `nettest perf` now says where a download's time goes: 257 receives
+took all of it, 2 to 3 ms each, and the program never waited for data. netd answers a receive in 0.4 ms; the rest is
+the wait for the kernel loop. The call takes 16 KB, but the program library asked for 4 KB, the size of its buffer on
+the stack. It now has the kernel answer straight into the program's buffer when that is large enough. A download in
+suite `netperf` went from 1360 to 1980 KB/s to 3270 to 5520 KB/s, in 67 receives. `net` shows the same counts for all
+programs.
+
 A held `CALL_NET_WAIT` is also looked at when frames arrive, not only once a tick. The suites `netperf` (e1000)
-and `nic-vendors` (RTL8139, virtio-net) fail when a download falls under 300 KB/s. The disk drivers look 200 times
+and `nic-vendors` (RTL8139, virtio-net) fail when a download falls under 600 KB/s or differs from the file. The disk drivers look 200 times
 in the same way, and there it pays: the kernel posts requests back to back. Without it (suite `perfbase`, three
 rounds each) `file.write` fell from 466 to 414 KB/s and `file.copy` from 1680 to 1230 KB/s, so it stays.
 

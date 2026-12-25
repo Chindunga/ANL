@@ -829,8 +829,9 @@ trust store with public authorities (release images ship it empty); TLS in syste
 
 Not yet (rest of §10.1):
 - a Wi-Fi driver for a real chip (the station itself runs over a simulated radio);
-- throughput: about 1.1 MB/s over one TCP connection in QEMU (`net.tcp.down`), since frames move between the
-  adapter's driver and netd only at a few points of the kernel's main loop.
+- throughput: 3.3 to 5.5 MB/s over one TCP connection in QEMU (suite `netperf`; 1.4 to 2.0 until 2026-12-25). Frames
+  move between the adapter's driver and netd only at a few points of the kernel's main loop, and programs' calls wait
+  for that loop.
 
 ## Phase 5, §10.2: IPC and service contracts
 

@@ -671,6 +671,7 @@ impl Hw {
             None => String::from("  stack    netd is not running"),
         });
         if n.sends > 0 { v.push(format!("  sends    {} on programs' connections, average {} us in netd, longest {} us", n.sends, n.send_us / n.sends, n.send_max_us)); }
+        if n.recvs > 0 { v.push(format!("  receives {} on programs' connections, {} bytes each, average {} us in netd, longest {} us", n.recvs, n.recv_bytes / n.recvs, n.recv_us / n.recvs, n.recv_max_us)); }
         v
     }
 }

@@ -28,8 +28,8 @@ fn net_detail(host: &str, port: &str) -> String {
 }
 
 /// `CALL_NET_OPEN`, `CALL_NET_RECV`, `CALL_NET_SET` and `CALL_NET_CLOSE`: (answer line, bytes). App permissions were checked
-/// already; the filter and the connection's owner are checked here.
-pub(crate) fn net_call(s: &mut Sess, pid: u32, id: u8, args: &[&str]) -> (String, Vec<u8>) {
+/// already; the filter and the connection's owner are checked here. `room` is what the caller can take of both.
+pub(crate) fn net_call(s: &mut Sess, pid: u32, id: u8, args: &[&str], room: usize) -> (String, Vec<u8>) {
     use proc::sysabi::Errno;
     let a = |i: usize| args.get(i).copied().unwrap_or("");
     if !net_allowed(pid) {
@@ -63,7 +63,10 @@ pub(crate) fn net_call(s: &mut Sess, pid: u32, id: u8, args: &[&str]) -> (String
         }
         sysabi::CALL_NET_RECV => {
             let (Some(sid), Some(max)) = (num(a(0)), num(a(1))) else { return (net_err(Errno::Inval, "bad connection id or size"), Vec::new()) };
-            let got = n.sock_recv(pid, sid, max as usize);
+            // Only what the answer holds is taken from the connection: the rest would be lost. The answer line, or
+            // a taken connection's id and far end, need up to `NET_RECV_ROOM`.
+            let Some(most) = room.checked_sub(sysabi::NET_RECV_ROOM) else { return (net_err(Errno::TooBig, "the answer buffer is too small"), Vec::new()) };
+            let got = n.sock_recv(pid, sid, (max as usize).min(most));
             if let Ok((_, d, _)) = &got { proc::add_io(pid, proc::Io::NetIn, d.len()); }
             match got {
                 // A connection taken by a listener: its id and peer are the answer's bytes.
@@ -360,8 +363,10 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         | sysabi::CALL_NET_OPEN | sysabi::CALL_NET_RECV | sysabi::CALL_NET_SET | sysabi::CALL_NET_CLOSE);
     // Network connections (ABI 1.16): the answer line, and for a receive the raw bytes after it.
     if deny.is_none() && matches!(id, sysabi::CALL_NET_OPEN | sysabi::CALL_NET_RECV | sysabi::CALL_NET_SET | sysabi::CALL_NET_CLOSE) {
-        let (line, bytes) = net_call(&mut con.s, req.pid, id, &args);
-        let mut body = format!("{}\n{}\n{}\n{}\0{}\n", con.s.cwd, con.s.me.name, con.s.me.home, if con.s.me.admin { 1 } else { 0 }, line).into_bytes();
+        let mut body = format!("{}\n{}\n{}\n{}\0", con.s.cwd, con.s.me.name, con.s.me.home, if con.s.me.admin { 1 } else { 0 }).into_bytes();
+        let room = proc::answer_room(&req).saturating_sub(body.len());
+        let (line, bytes) = net_call(&mut con.s, req.pid, id, &args, room);
+        body.extend_from_slice(line.as_bytes()); body.push(b'\n');
         body.extend_from_slice(&bytes);
         proc::answer_call(&req, &body);
         if !is_shell { con.s.me = saved.0; con.s.cwd = saved.1; }
