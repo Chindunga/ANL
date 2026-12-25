@@ -125,9 +125,12 @@ pub(crate) static SAMPLE_IOWRITER: &[u8] = include_bytes!("../../target/signed/i
 #[cfg(feature = "test-serial")]
 pub(crate) static SAMPLE_APPDEMO_NEXT: &[u8] = include_bytes!("../../target/signed/appdemo-next.aap");
 
-/// Test builds trust the test certificate authority (scripts/testdata/tls), whose key is gone, for the TLS checks.
+/// Test builds trust the test certificate authorities (scripts/testdata/tls), whose keys are gone, for the TLS checks.
 #[cfg(feature = "test-serial")]
-pub(crate) static TEST_CA: &[u8] = include_bytes!("../../scripts/testdata/tls/test-ca.der");
+pub(crate) static TEST_CAS: [(&str, &[u8]); 2] = [
+    ("aurora-test-ca.der", include_bytes!("../../scripts/testdata/tls/test-ca.der")),
+    ("aurora-test-web-ca.der", include_bytes!("../../scripts/testdata/tls/web-ca.der")),
+];
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
 pub(crate) static PROGRAMS: [(&str, &[u8]); 106] = [

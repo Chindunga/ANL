@@ -71,12 +71,45 @@ pub fn p256_key(cert: &[u8]) -> Option<[u8; 65]> {
 pub fn rsa_key(cert: &[u8]) -> Option<crate::rsa::Key> {
     /// `SEQUENCE { rsaEncryption, NULL }` (RFC 3279).
     const RSA: [u8; 15] = [0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00];
-    let (t, _, key) = element(bit_string(key_info(cert)?.strip_prefix(&RSA)?)?)?;
+    rsa_public(bit_string(key_info(cert)?.strip_prefix(&RSA)?)?)
+}
+
+/// An RSA public key as certificates hold it: `SEQUENCE { modulus, exponent }` (RFC 8017 §A.1.1).
+#[cfg(any(test, feature = "rsa"))]
+pub fn rsa_public(der: &[u8]) -> Option<crate::rsa::Key> {
+    let (t, all, key) = element(der)?;
+    if all.len() != der.len() { return None; }
     let (tn, whole, n) = element(key)?;
     let (te, _, e) = element(&key[whole.len()..])?;
     // Two positive INTEGERs.
     if t != 0x30 || tn != 0x02 || te != 0x02 || n.first()? & 0x80 != 0 || e.first()? & 0x80 != 0 { return None; }
     crate::rsa::Key::new(n, e)
+}
+
+/// From when until when a certificate counts, in Unix seconds.
+pub fn validity(cert: &[u8]) -> Option<(u64, u64)> {
+    let (_, _, c) = element(cert)?;
+    let (_, _, mut tbs) = element(c)?;
+    if tbs.first() == Some(&0xa0) { let (_, whole, _) = element(tbs)?; tbs = &tbs[whole.len()..]; }
+    // serial, signature algorithm, issuer; the validity comes next.
+    for _ in 0..3 { let (_, whole, _) = element(tbs)?; tbs = &tbs[whole.len()..]; }
+    let (t, _, both) = element(tbs)?;
+    let (_, first, _) = element(both)?;
+    (t == 0x30).then_some((time(both)?, time(&both[first.len()..])?))
+}
+
+/// `YYMMDDHHMMSSZ` (UTCTime, 1950 to 2049) or `YYYYMMDDHHMMSSZ` (GeneralizedTime): RFC 5280 allows no other forms.
+fn time(b: &[u8]) -> Option<u64> {
+    let (tag, _, t) = element(b)?;
+    let digits = t.strip_suffix(b"Z").filter(|d| d.iter().all(u8::is_ascii_digit))?;
+    let two = |i: usize| (digits[i] - b'0') as u64 * 10 + (digits[i + 1] - b'0') as u64;
+    let (year, d) = match (tag, digits.len()) { (0x17, 12) => (if two(0) < 50 { 2000 } else { 1900 } + two(0), 2), (0x18, 14) => (two(0) * 100 + two(2), 4), _ => return None };
+    let (month, day, h, m, s) = (two(d), two(d + 2), two(d + 4), two(d + 6), two(d + 8));
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || h > 23 || m > 59 || s > 59 || year < 1970 { return None; }
+    // Days since 1970-01-01, with the year starting in March.
+    let (y, mp) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (mp * 153 + 2) / 5 + day - 1 - 719_468;
+    Some(days * 86_400 + h * 3_600 + m * 60 + s)
 }
 
 fn b64(c: u8) -> Option<u32> {
@@ -111,6 +144,18 @@ mod tests {
     const CA_DER: &[u8] = include_bytes!("../../scripts/testdata/tls/test-ca.der");
     const CA_PEM: &[u8] = include_bytes!("../../scripts/testdata/tls/test-ca.pem");
     const SERVER_PEM: &[u8] = include_bytes!("../../scripts/testdata/tls/server.pem");
+
+    #[test]
+    fn dates_are_read() {
+        assert_eq!(validity(CA_DER), Some((1_797_447_297, 4_130_247_297)));
+        let t = |tag: u8, s: &str| time(&[&[tag, s.len() as u8][..], s.as_bytes()].concat());
+        for (tag, s, want) in [(0x17, "700101000000Z", 0), (0x17, "000229235959Z", 951_868_799), (0x17, "491231235959Z", 2_524_607_999), (0x18, "20500101000000Z", 2_524_608_000), (0x18, "21000301000000Z", 4_107_542_400)] {
+            assert_eq!(t(tag, s), Some(want), "{s}");
+        }
+        for (tag, s) in [(0x17, "7001010000Z"), (0x17, "700101000000"), (0x17, "701301000000Z"), (0x17, "700100000000Z"), (0x17, "70010100000xZ"), (0x17, "500101000000Z"), (0x18, "2050010100Z"), (0x18, "20500101000000+0100"), (0x04, "700101000000Z")] {
+            assert_eq!(t(tag, s), None, "{s}");
+        }
+    }
 
     #[test]
     fn issuer_and_subject() {

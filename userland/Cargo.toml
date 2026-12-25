@@ -32,7 +32,7 @@ smoltcp = { version = "0.12", default-features = false, features = ["alloc", "me
     "proto-ipv4-fragmentation", "fragmentation-buffer-size-8192", "reassembly-buffer-size-8192", "reassembly-buffer-count-4",
     "socket-tcp-reno"] }
 # DNS queries and answers with their TTLs for netd (smoltcp's DNS socket does not pass the TTL on).
-netproto = { path = "../netproto", features = ["rsa"] }
+netproto = { path = "../netproto", features = ["chain"] }
 wgproto = { path = "../wgproto" }
 wifiproto = { path = "../wifiproto" }
 # The signed list of updates, for updaterd.
@@ -43,10 +43,10 @@ printproto = { path = "../printproto" }
 speech = { package = "aurora-speech", path = "../speech" }
 # Battery, AC adapter, lid, fan and thermal readings from the firmware's AML, for acpid.
 acpidev = { path = "../acpidev" }
-# TLS 1.3 client for programs (tlsget): handshake, records and certificate checks (P-256), no_std. The AES and
-# GHASH code runs in its portable form (`aes_force_soft`, `polyval_force_soft` in .cargo/config.toml): programs
-# are built without SSE.
-embedded-tls = { version = "0.19", default-features = false, features = ["rustpki"] }
+# TLS 1.3 client for programs (tlsget): handshake and records, no_std. Who the server is `netproto::chain` checks: the
+# library's own check takes any certificate for an authority. The AES and GHASH code runs in its portable form
+# (`aes_force_soft`, `polyval_force_soft` in .cargo/config.toml): programs are built without SSE.
+embedded-tls = { version = "0.19", default-features = false }
 embedded-io = "0.7"
 # The signature check for pinned certificates (`pintls`: printers over IPPS); the version embedded-tls uses.
 p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }

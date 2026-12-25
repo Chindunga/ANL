@@ -531,8 +531,9 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             else { let _ = fs.provision_file(path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, SAMPLE_APPDEMO_NEXT); }
         }
         #[cfg(feature = "test-serial")]
-        if fs.stat(&Cred::KERNEL, "/System/Library/Certificates/aurora-test-ca.der").is_err() {
-            let _ = fs.provision_file("/System/Library/Certificates/aurora-test-ca.der", 0, aurafs::Sphere::System, aurafs::NodeKind::File, TEST_CA);
+        for (name, der) in TEST_CAS {
+            let path = format!("/System/Library/Certificates/{}", name);
+            if fs.stat(&Cred::KERNEL, &path).is_err() { let _ = fs.provision_file(&path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, der); }
         }
     }
     {

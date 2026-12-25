@@ -19,7 +19,7 @@ apppkg = { path = "../apppkg" }
 initd = { path = "../initd" }
 aush = { path = "../aush", features = ["test-accounts"] }
 sha2 = { version = "0.10", default-features = false }
-netproto = { path = "../netproto", features = ["rsa"] }
+netproto = { path = "../netproto", features = ["chain"] }
 printproto = { path = "../printproto" }
 wgproto = { path = "../wgproto" }
 wifiproto = { path = "../wifiproto" }
@@ -193,6 +193,13 @@ bench = false
 [[bin]]
 name = "updates"
 path = "fuzz_targets/updates.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "certs"
+path = "fuzz_targets/certs.rs"
 test = false
 doc = false
 bench = false

@@ -470,7 +470,7 @@ www = subprocess.Popen([sys.executable, "-m", "http.server", "8080", "-d", "targ
 echo = subprocess.Popen([sys.executable, "-c", "import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('0.0.0.0',7777))\nwhile True:\n d,a=s.recvfrom(65535); s.sendto(b'echo: '+d,a)"])
 TLS = "scripts/testdata/tls/"
 tls = [subprocess.Popen([sys.executable, TLS + "serve.py", str(port), TLS + c + ".pem", TLS + c + ".key", "target/www"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for port, c in [(8443, "server"), (8444, "untrusted")]]
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for port, c in [(8443, "server"), (8444, "untrusted"), (8445, "forged"), (8446, "web"), (8447, "web-rsa")]]
 dns6 = subprocess.Popen([sys.executable, "scripts/testdata/dns-fixture.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 sink = subprocess.Popen([sys.executable, "scripts/testdata/upload-sink.py", "7778"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 import atexit; atexit.register(lambda: [p.kill() for p in [www, echo, dns6, sink] + tls])
@@ -6189,6 +6189,7 @@ def updates_smoke():
     disk = "target/updates-root.img"
     with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
     server = updateserver.Server(folder); secure = updateserver.Server(folder, TLS + "server"); liar = updateserver.Server(folder, TLS + "untrusted")
+    forged, web = updateserver.Server(folder, TLS + "forged"), updateserver.Server(folder, TLS + "web")
     at = f"10.0.2.2:{server.port}"
     paths = lambda s=server: [p for p, _ in s.asked]
     q = Qemu("updates", DISK=disk)
@@ -6270,8 +6271,12 @@ def updates_smoke():
         # HTTPS: the certificate has to be right, and the name.
         q.run("net dns server 10.0.2.2:5353", r"out: ")
         n = setting(f"https://aurora-test.invalid:{liar.port}/list"); require(r"\[warn\] updates: [^\n]*certificate", n, 60)
-        n = setting(f"https://10.0.2.2:{secure.port}/list"); require(r"\[warn\] updates: [^\n]*name", n, 60)
-        if paths(liar) or paths(secure): failures.append("updates: something was asked for without a good certificate")
+        n = setting(f"https://10.0.2.2:{secure.port}/list"); require(r"\[warn\] updates: [^\n]*its certificate is for another name", n, 60)
+        # One that the server of another name made with its own key.
+        n = setting(f"https://bank.invalid:{forged.port}/list"); require(r"\[warn\] updates: [^\n]*somebody who is no certificate authority", n, 60)
+        if paths(liar) or paths(secure) or paths(forged): failures.append("updates: something was asked for without a good certificate")
+        # A certificate for an address, from a P-384 authority under an RSA one.
+        n = setting(f"https://10.0.2.2:{web.port}/list"); require(rf"\[ ok \] updates: list \d+ from https://10\.0\.2\.2:{web.port}/list, ", n, 60)
         # Another server has a count of its own; a list signed by a key the build key vouches for; a revocation list.
         tool("aurora-dev", "keygen", made + "/lists"); os.rename(made + "/lists/developer.key", made + "/lists/signing.key") if os.path.exists(made + "/lists/developer.key") else None
         tool("aurora-index", "certify", "target/keys", made + "/lists/developer.pub", time.strftime("%Y-%m-%d", time.gmtime(time.time() + 90 * 86400)), made + "/lists/cert")
@@ -7928,7 +7933,7 @@ n = q.mark()
 q.run("run tlsget 10.0.2.2 8443 aurora-test.invalid /hello.txt")
 if not wait_for(r"tlsget: \| Hello from the host web server", n, 90): failures.append("tlsget: no page over TLS")
 tl = log()[n:]
-for pat, what in [(r"tlsget: 1 certificate authority in the trust store", "the trust store"),
+for pat, what in [(r"tlsget: 2 certificate authorities in the trust store", "the trust store"),
                   (r"tlsget: TLS 1\.3 with aurora-test\.invalid \(TLS_AES_128_GCM_SHA256\) in \d+ ms; certificate checked against aurora-test-ca\.der", "the handshake"),
                   (r"tlsget: HTTP/1\.0 200", "the status line")]:
     if not re.search(pat, tl): failures.append(f"tlsget: {what}")
@@ -7940,6 +7945,17 @@ n = q.mark()
 q.run("run tlsget 10.0.2.2 8444 aurora-test.invalid /hello.txt")
 if not wait_for(r"tlsget: TLS handshake with aurora-test\.invalid refused", n, 60): failures.append("tlsget: an unknown issuer was not refused")
 if not re.search(r"tlsget: no certificate authority in the trust store issued", log()[n:]): failures.append("tlsget: no line for the unknown issuer")
+# A server with a good certificate for its own name made this one with its key: until 2026-12-25 it was taken.
+n = q.mark()
+q.run("run tlsget 10.0.2.2 8445 bank.invalid /hello.txt")
+if not wait_for(r"tlsget: TLS handshake with bank\.invalid refused", n, 60): failures.append("tlsget: a certificate made with another server's key was not refused")
+if not re.search(r"tlsget: its certificate was issued by somebody who is no certificate authority", log()[n:]): failures.append("tlsget: no line for the forged certificate")
+# As much of the web has it: an RSA authority, a P-384 one under it, a P-256 server; and an RSA server, by its address.
+for port, host in ((8446, "www.aurora-test.invalid"), (8447, "10.0.2.2")):
+    n = q.mark()
+    q.run(f"run tlsget 10.0.2.2 {port} {host} /hello.txt")
+    if not wait_for(r"tlsget: \| Hello from the host web server", n, 90): failures.append(f"tlsget: no page from port {port}")
+    if not re.search(rf"tlsget: TLS 1\.3 with {re.escape(host)} [^\n]*; certificate checked against aurora-test-web-ca\.der", log()[n:]): failures.append(f"tlsget: the authority of port {port}")
 # IPv6 for programs: AAAA lookups through the harness's DNS server (10.0.2.2:5353), and CALL_NET_OPEN with
 # IPv6 addresses and names (`nettest v6`).
 q.run("net dns server 10.0.2.2:5353", r"out: [^\n]*only the admin can name the DNS server")

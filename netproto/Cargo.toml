@@ -9,10 +9,22 @@ license = "MIT OR Apache-2.0"
 # For `rsa` (signatures in TLS to a printer); the kernel, which uses this crate for its firewall, leaves it out.
 crypto-bigint = { version = "0.7", default-features = false, optional = true }
 sha2 = { version = "0.10", default-features = false, optional = true }
+# For `chain` (is a TLS server who it says it is): the path check of rustls, and the curves.
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["alloc"], optional = true }
+pki-types = { package = "rustls-pki-types", version = "1", default-features = false, features = ["alloc"], optional = true }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
+ed25519-dalek = { version = "3", default-features = false, optional = true }
 
 [dev-dependencies]
 crypto-bigint = { version = "0.7", default-features = false }
 sha2 = { version = "0.10", default-features = false }
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["alloc"] }
+pki-types = { package = "rustls-pki-types", version = "1", default-features = false, features = ["alloc"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+ed25519-dalek = { version = "3", default-features = false }
 
 [features]
 rsa = ["dep:crypto-bigint", "dep:sha2"]
+chain = ["rsa", "dep:webpki", "dep:pki-types", "dep:p256", "dep:p384", "dep:ed25519-dalek"]

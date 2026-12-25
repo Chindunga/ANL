@@ -1,5 +1,5 @@
 //! Checking RSA signatures: RSASSA-PSS as TLS 1.3 uses it (RFC 8017 §8.1.2, RFC 8446 §4.2.3), with the hash of the
-//! message as the mask's hash too and a salt as long as the hash. Public values only, so nothing here has to take the
+//! message as the mask's hash too and a salt as long as the hash, and PKCS #1 v1.5 as certificates use it. Public values only, so nothing here has to take the
 //! same time for every input. The arithmetic is `crypto-bigint`'s.
 use alloc::vec::Vec;
 use crypto_bigint::modular::{FixedMontyForm, FixedMontyParams};
@@ -28,13 +28,34 @@ impl Key {
     /// Is `sig` this key's PSS signature over the message whose hash is `hash` (made with `H`)?
     pub fn verify_pss<H: Digest>(&self, hash: &[u8], sig: &[u8]) -> bool { self.check::<H>(hash, sig).is_some() }
 
-    fn check<H: Digest>(&self, hash: &[u8], sig: &[u8]) -> Option<()> {
-        let hlen = <H as Digest>::output_size();
-        if hash.len() != hlen || sig.len() != self.bits.div_ceil(8) as usize { return None; }
+    /// Is `sig` this key's PKCS #1 v1.5 signature over the message whose hash is `hash`? Certificates are signed so;
+    /// TLS 1.3 allows it nowhere else. The one block that is right is made and compared, all of it (RFC 8017 §8.2.2).
+    pub fn verify_pkcs1<H: Named>(&self, hash: &[u8], sig: &[u8]) -> bool {
+        let Some(m) = self.open(sig) else { return false };
+        let (len, tail) = (self.bits.div_ceil(8) as usize, H::NAME.len() + hash.len());
+        if hash.len() != <H as Digest>::output_size() || len < tail + 11 { return false; }
+        let mut want = alloc::vec![0xFFu8; MAX];
+        want[..MAX - len + 1].fill(0);
+        want[MAX - len + 1] = 1;
+        want[MAX - tail - 1] = 0;
+        want[MAX - tail..MAX - hash.len()].copy_from_slice(H::NAME);
+        want[MAX - hash.len()..].copy_from_slice(hash);
+        m.to_be_bytes().as_ref() == &want[..]
+    }
+
+    /// The number that was signed.
+    fn open(&self, sig: &[u8]) -> Option<U4096> {
+        if sig.len() != self.bits.div_ceil(8) as usize { return None; }
         let s = number(sig)?;
         if s >= self.n { return None; }
         let params = FixedMontyParams::new_vartime(Option::<Odd<U4096>>::from(Odd::new(self.n))?);
-        let m = FixedMontyForm::new(&s, &params).pow_vartime(&U64::from(self.e)).retrieve();
+        Some(FixedMontyForm::new(&s, &params).pow_vartime(&U64::from(self.e)).retrieve())
+    }
+
+    fn check<H: Digest>(&self, hash: &[u8], sig: &[u8]) -> Option<()> {
+        let hlen = <H as Digest>::output_size();
+        if hash.len() != hlen { return None; }
+        let m = self.open(sig)?;
         // EMSA-PSS-VERIFY (RFC 8017 §9.1.2) of the message, one bit shorter than the modulus.
         let em_bits = self.bits - 1;
         let em_len = em_bits.div_ceil(8) as usize;
@@ -58,6 +79,12 @@ impl Key {
         (again.as_slice() == h).then_some(())
     }
 }
+
+/// A hash with its name before it as PKCS #1 v1.5 has it: a `DigestInfo` up to the hash itself (RFC 8017 §9.2).
+pub trait Named: Digest { const NAME: &'static [u8]; }
+impl Named for sha2::Sha256 { const NAME: &'static [u8] = &[0x30, 0x31, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20]; }
+impl Named for sha2::Sha384 { const NAME: &'static [u8] = &[0x30, 0x41, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30]; }
+impl Named for sha2::Sha512 { const NAME: &'static [u8] = &[0x30, 0x51, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40]; }
 
 fn number(b: &[u8]) -> Option<U4096> {
     let mut wide = [0u8; MAX];

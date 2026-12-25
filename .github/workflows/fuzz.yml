@@ -43,7 +43,7 @@ jobs:
           - group: files
             targets: fs_image packages media aac hevc text elf shell
           - group: devices-and-network
-            targets: tpm2 dns wireguard acpi usb usbbus power deskipc net print wifi aml stack updates
+            targets: tpm2 dns wireguard acpi usb usbbus power deskipc net print wifi aml stack updates certs
     steps:
       - name: Check out source
         uses: actions/checkout@v4

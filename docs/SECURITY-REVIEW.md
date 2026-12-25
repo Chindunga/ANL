@@ -22,6 +22,7 @@ the kernel runs; nothing is copied into a test double.
 | `elf` | The kernel's ELF loader (`abi/elf.rs`, shared with the kernel), loading into a model address space. | It loads every program. |
 | `print` | HTTP and IPP answers from a printer. | Any device on the network can say it is a printer. |
 | `updates` | What an update server sends: addresses, HTTP answers cut anywhere, the list before and after its signature is checked; the facts the kernel writes for `updaterd`. | The server, or whoever answers in its place, may be hostile. |
+| `certs` | The certificates a TLS server shows, checked against a trust store: names, dates, paths, signatures. It fails if anything counts that no authority there signed. | Anyone on the network can show certificates. |
 | `net` | The packet filter, router advertisements, DHCPv6 answers and certificates. | They arrive from the network. |
 | `stack` | netd's TCP/IP stack: smoltcp with netd's features, sizes and sockets. Raw frames, TCP segments that follow its sequence numbers, DHCP and UDP datagrams, time passing and what programs do. Everything it sends must be whole, and it must come to rest. | Every frame the firewall lets in reaches it. |
 | `wifi` | 802.11 frames as a station receives them, and the WPA handshake. | Anyone in radio range can send them. |
@@ -69,6 +70,7 @@ runs, 16,598 edges, clean.
 
 The same day `updates` was added with the update server (876,399 runs in 4 minutes, 2,098 edges, clean after one fix),
 and `fs_image` ran for 5 minutes on ext4 volumes with something in their journals (163,806 runs, 6,870 edges, clean).
+`certs` was added with the new certificate check (851,820 runs in 200 s, 3,267 edges, clean).
 
 `elf` and `shell` run slowly, so their counts are low for the time spent.
 
@@ -149,6 +151,7 @@ Checked by reading the code:
 | 18 | `kernel/src/calls.rs`, `gfx/src/sysui.rs` (permission prompt) | A path went into the prompt as the program gave it, with line breaks and characters that turn text around, and a long one ran off the card. The same text went to the kernel log. | An app could write lines of its own into the system's prompt and log, or hide the end of the file name it asked for. | Hidden characters show as `?`, a long path keeps its start and its end, and what a program says about itself stands last, in quotation marks. In the log a line break is marked. New files cannot have control characters in their names. Found by reading while making `text`. |
 | 19 | `gfx/src/text.rs` | Every character a font lacks was kept as a drawing of its own, and nothing was ever dropped. Direction overrides worked, so `a<override>gnp.exe` showed as `aexe.png`. | A program that prints many different characters could use up the desktop's memory. A file could show under a name that is not its own. | At most 4,096 drawings are kept, one box stands for all that is missing, and forced direction changes show as boxes and do nothing. Found by reading while making `text`. |
 | 20 | `kernel/src/services.rs` (crash reports) | Reports and core files in `/var/log/crash/` were system files, which every account may read. A core file holds up to 4 MiB of the program's memory. | Any account could read what another person's program had in memory when it crashed: documents, messages, keys. | They are private to the account the program ran as and encrypted with its key (system services: administrators only). Without the key the memory is left out. Files of earlier versions are closed at the first start (`process` and `hardening` suites). Found 2026-12-25 by reading the code. |
+| 21 | `userland/src/tls.rs` (`embedded-tls` 0.19, `rustpki`) | The library checked the signature on each certificate a server showed, not whether the signer was an authority, or what an authority may sign for. | Whoever had an ordinary certificate under a trusted authority could make one for any other name and stand in for that server. `tlsget` and update servers with `https` were open to it; what an update server offers is signed by the build key as well, so nothing false could be installed. | `netproto::chain`: paths by `rustls-webpki`, signatures by RustCrypto's curves and `netproto::rsa`. Host tests with forged chains, the `certs` target, and servers that show a forged certificate in the `main` and `updates` suites. Found 2026-12-25 by reading the library. |
 
 Since this review, more of these code paths left ring 0. A failure in the FAT, exFAT, ext, NTFS, ISO 9660 or
 APFS parsers (as in finding 2) now ends that volume's `fsd` process, smoltcp runs in `netd`, and JPEG decoding

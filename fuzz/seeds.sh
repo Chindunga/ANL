@@ -4,7 +4,7 @@
 # shell lines from the tests. Run from the repository root after `scripts/build-media.sh`.
 set -euo pipefail
 C=fuzz/corpus; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/net $C/print $C/wifi $C/aml $C/stack $C/updates
+mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/net $C/print $C/wifi $C/aml $C/stack $C/updates $C/certs
 sel() { { printf "\\x$(printf %02x "$1")"; cat "$2"; } > "$3"; }
 # File systems (first byte: 0 scan, 1 FAT12, 2 FAT16, 3 FAT32, 4 exFAT, 5 ext, 6 NTFS, 7 ISO, 8 AuraFS, 9 APFS).
 truncate -s 1M $T/f12; mkfs.fat -F 12 $T/f12 >/dev/null; MTOOLS_SKIP_CHECK=1 mmd -i $T/f12 ::/d; echo hi > $T/hi; MTOOLS_SKIP_CHECK=1 mcopy -i $T/f12 $T/hi ::/d/hi.txt
@@ -42,6 +42,14 @@ seed("ok", 1, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"); seed("part"
 seed("chunks", 1, b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\nX: y\r\n\r\n")
 seed("moved", 1, b"HTTP/1.0 302 Found\r\nLocation: /there\r\n\r\n")
 seed("facts", 3, b"server https://updates.example/list\nkey " + b"07" * 32 + b"\nseen 4\nchecked 1798000000\nrevoked 2\nhave viewer 1.0.0\nkept viewer-1.0.0-1.1.0.aad\nasked paint\n")
+PY
+# What servers show: the name asked for, and the certificates with their lengths.
+python3 - netproto/testdata/chain "$C/certs" <<'PY'
+import sys
+der = lambda n: open(f"{sys.argv[1]}/{n}.der", "rb").read()
+for name, pick, shown in [("rsa-p384-p256", 0, ["web-p256", "mid-p384"]), ("rsa", 1, ["web-rsa", "mid-rsa"]), ("p384", 2, ["web-p384"]), ("ed25519", 3, ["web-ed25519"]), ("address", 4, ["web-p256", "root-rsa", "mid-p384"]),
+                          ("shop", 5, ["shop"]), ("inside", 6, ["web-inside", "own"]), ("itself", 7, ["own-made"]), ("forged", 0, ["forged", "shop"]), ("below", 0, ["web-below", "below", "mid-p384"]), ("outside", 0, ["web-outside", "own"])]:
+    open(f"{sys.argv[2]}/{name}", "wb").write(bytes([pick]) + b"".join(len(c).to_bytes(2, "little") + c for c in map(der, shown)))
 PY
 # Programs.
 for p in hello aiotest sigtest memtest; do cp userland/target/x86_64-unknown-none/release/$p $C/elf/$p; done

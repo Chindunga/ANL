@@ -297,7 +297,7 @@ list says and pass the same signature check as a package from anywhere else.
 `updaterd` has its own account (`update`, uid 911), no file system and no other
 rights than the network; the kernel checks the signatures again and keeps only
 what the list names. With `https` the server's certificate is checked against
-the trust store as well. Plain `http` works too: what is installed is as
+the trust store as well, for its name or its address. Plain `http` works too: what is installed is as
 safe, but others on the way see what is fetched, and can hold it back. The server learns the
 address of the computer and which files it asks for; the request names the system
 (`AuroraOS-updaterd/1`) and nothing of the computer.

@@ -6,14 +6,14 @@
 //!
 //! P-256 and RSA certificates (2048 to 4096 bits, PSS signatures: TLS 1.3 has no other for RSA). embedded-tls does the
 //! handshake and records; the signature is checked here.
-use crate::tls::{Rng, Stream};
+use crate::tls::{hello, signed, Rng, Stream};
 use aurora_userland::*;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use embedded_tls::blocking::{TlsConnection, TlsContext};
-use embedded_tls::{Aes128GcmSha256, CertificateEntryRef, CertificateRef, CertificateVerifyRef, CryptoProvider, SignatureScheme, TlsCipherSuite, TlsConfig, TlsError, TlsVerifier};
+use embedded_tls::{Aes128GcmSha256, CertificateEntryRef, CertificateRef, CertificateVerifyRef, CryptoProvider, SignatureScheme, TlsCipherSuite, TlsError, TlsVerifier};
 use netproto::{rsa, x509};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
@@ -50,10 +50,7 @@ impl TlsVerifier<Aes128GcmSha256> for Pinned<'_> {
     fn verify_signature(&mut self, verify: CertificateVerifyRef) -> Result<(), TlsError> {
         use p256::ecdsa::{signature::hazmat::PrehashVerifier, Signature, VerifyingKey};
         let (Some(key), Some(hash)) = (&self.key, self.hash) else { return self.no("it showed no certificate") };
-        // RFC 8446 §4.4.3: 64 spaces, the context, a zero byte, the transcript hash.
-        let mut said = [0x20u8; 64].to_vec();
-        said.extend_from_slice(b"TLS 1.3, server CertificateVerify\x00");
-        said.extend_from_slice(&hash);
+        let said = signed(&hash);
         let sig = verify.signature;
         let good = match (key, verify.signature_scheme) {
             (Key::P256(k), SignatureScheme::EcdsaSecp256r1Sha256) => match (VerifyingKey::from_sec1_bytes(k), Signature::from_der(sig)) {
@@ -86,9 +83,7 @@ pub fn exchange<T>(conn: NetConn, name: &str, pin: Option<[u8; 32]>, out: &[u8],
     let late = |what: &str| Failure { why: if uptime_ms() >= until { String::from("no answer in time") } else { String::from(what) }, again: true };
     let mut rbuf = alloc::vec![0u8; 16640];
     let mut wbuf = alloc::vec![0u8; 16640];
-    // An IP address is not a server name (RFC 6066 §3).
-    let mut config = TlsConfig::new().enable_rsa_signatures();
-    if !name.bytes().all(|c| c.is_ascii_digit() || c == b'.') { config = config.with_server_name(name); }
+    let config = hello(name);
     let mut tls: TlsConnection<'_, Stream, Aes128GcmSha256> = TlsConnection::new(Stream::new(conn, until), &mut rbuf, &mut wbuf);
     let mut provider = Provider { rng: Rng, pinned: Pinned { pin, seen, key: None, hash: None, why: None, proved: false } };
     let opened = tls.open(TlsContext::new(&config, &mut provider));

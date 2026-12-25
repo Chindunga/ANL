@@ -37,7 +37,7 @@ are untrusted, and the kernel clips and checks them.
 | Desktop control block, commands and outcomes | `abi/deskipc.rs`, `gfx/src/remote.rs` | 4 (2: damage rectangles; 3: program windows; 4: `wake`, when the desktop next needs a tick, and the `Visual` effect) | `desktopd` | `aurora-gfx` round-trip test; QEMU main, sessions, task-manager, accessibility |
 | Desktop session calls (`Provider`, 42 methods) | `gfx/src/provider.rs`, `gfx/src/wire.rs` | with deskipc | kernel answers for `desktopd` | `aurora-gfx` wire tests (mock provider) |
 | File-system service | `abi/fsipc.rs` | 1 | `fsd` (one per foreign volume) | `aurora-vfs` (46); QEMU storage, hotswap, boot 8 |
-| Network service | `abi/netipc.rs` | 4 | `netd` | `netproto` (host), `wgproto` (18), `wifiproto` (14); QEMU firewall, vpn, wifi, ipv6 (also multicast DNS), main (DHCP/DNS/HTTP) |
+| Network service | `abi/netipc.rs` | 4 | `netd` | `netproto` (host; fuzz targets `net`, `dns`, `certs`), `wgproto` (18), `wifiproto` (14); QEMU firewall, vpn, wifi, ipv6 (also multicast DNS), main (DHCP/DNS/HTTP) |
 | Media decoder | `abi/mediaipc.rs` | 1 | `mediad` | `aurora-media` (12); QEMU player, main |
 | Update port | `abi/updateipc.rs` | 2 | `updaterd` | `apppkg` (list and facts), fuzz target `updates`; QEMU `updates`, `system-update` |
 | What the boot selector tells the system: UEFI variable `AuroraBootInfo1` (volatile, boot services only, 72 bytes) | `crypto/src/update.rs` (`BootInfo`), `boot-selector/src/efi.rs`, `kernel/src/trial.rs` | 1 | the system that is started | `aurora-crypto` (`BootInfo` round trip); QEMU `system-update` |

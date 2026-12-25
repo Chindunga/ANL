@@ -1,4 +1,4 @@
-//! An HTTPS request over TLS 1.3 (embedded-tls: TLS_AES_128_GCM_SHA256, P-256 key exchange and certificates),
+//! An HTTPS request over TLS 1.3 (embedded-tls: TLS_AES_128_GCM_SHA256, P-256 key exchange; `netproto::chain` checks the server),
 //! through a network connection of the system service (`CALL_NET_*`).
 //!
 //! `tlsget <address> <port> <name> [path]`: connects to the address, asks for `name` (SNI) and checks that the
@@ -13,11 +13,11 @@ use alloc::vec::Vec;
 use aurora_userland::sysabi;
 use aurora_userland::*;
 use embedded_tls::blocking::{TlsConnection, TlsContext};
-use embedded_tls::{Aes128GcmSha256, TlsConfig};
+use embedded_tls::Aes128GcmSha256;
 #[path = "../tls.rs"]
 #[allow(dead_code)]
 mod tls;
-use tls::{Authority, Checked, Stream};
+use tls::{hello, Authority, Checked, Stream};
 entry!(main);
 heap!(768 * 1024);
 
@@ -106,9 +106,9 @@ fn run() -> i32 {
     let t0 = uptime_ms();
     let mut rbuf = alloc::vec![0u8; 16640];
     let mut wbuf = alloc::vec![0u8; 16640];
-    let config = TlsConfig::new().with_server_name(name).enable_rsa_signatures();
+    let config = hello(name);
     let mut tls: TlsConnection<'_, Stream, Aes128GcmSha256> = TlsConnection::new(Stream::idle(conn, u64::MAX, 10_000), &mut rbuf, &mut wbuf);
-    let mut provider = Checked::new(&cas);
+    let mut provider = Checked::new(&cas, name);
     if let Err(e) = tls.open(TlsContext::new(&config, &mut provider)) {
         if let Some(why) = provider.trust.why { say_all(alloc::format!("tlsget: {}\n", why).as_bytes()); }
         say_all(alloc::format!("tlsget: TLS handshake with {} refused: {:?}\n", name, e).as_bytes());

@@ -1,6 +1,6 @@
 //! Fetching a file from a web server, over TLS 1.3 or in the clear, handed on as it comes in. A program takes this file in as a module beside
 //! `tls.rs`.
-use crate::tls::{Authority, Checked, Stream};
+use crate::tls::{hello, Authority, Checked, Stream};
 use aurora_userland::*;
 use alloc::format;
 use alloc::string::String;
@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use embedded_io::{Read, Write};
 use embedded_tls::blocking::{TlsConnection, TlsContext};
-use embedded_tls::{Aes128GcmSha256, TlsConfig, TlsError};
+use embedded_tls::{Aes128GcmSha256, TlsError};
 use netproto::http::{self, Body, Head, Url};
 
 /// Why a file did not come.
@@ -57,12 +57,11 @@ fn talk(conn: NetConn, url: &Url, ask: &[u8], from: u64, store: &[Authority], un
         if plain.write_all(ask).is_err() { return no("it does not answer", true); }
         return hear(url, from, sink, |b| plain.read(b).map_err(|_| ()));
     }
-    if url.host.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'.' | b':')) { return no("https needs a server's name, not its address", false); }
     let mut rbuf = alloc::vec![0u8; 16640];
     let mut wbuf = alloc::vec![0u8; 16640];
-    let config = TlsConfig::new().with_server_name(&url.host).enable_rsa_signatures();
+    let config = hello(&url.host);
     let mut tls: TlsConnection<'_, Stream, Aes128GcmSha256> = TlsConnection::new(plain, &mut rbuf, &mut wbuf);
-    let mut checked = Checked::new(store);
+    let mut checked = Checked::new(store, &url.host);
     let opened = tls.open(TlsContext::new(&config, &mut checked));
     if let Some(why) = checked.trust.why { return no(why, false); }
     match opened {

@@ -25,7 +25,7 @@ a top-level directory has no row here or the forms list an area this page does n
 | `initd/` | Services | Services |
 | `powerd/`, `acpidev/` | Power | Hardware enablement |
 | `aurafs/`, `vfs/` | Storage | Storage |
-| `crypto/`, `tpm2/`, `drvpack/` | Security | Security |
+| `crypto/`, `tpm2/`, `drvpack/`, `netproto/src/chain.rs`, `netproto/src/x509.rs`, `netproto/src/rsa.rs`, `userland/src/tls.rs`, `userland/src/pintls.rs` | Security | Security |
 | `gfx/`, `assets/` | Graphics | Graphics |
 | `media/` | Media | Graphics |
 | `intl/` | Accessibility and localization | Userland |

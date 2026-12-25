@@ -807,7 +807,7 @@ Not yet for IPv6: DHCPv6 prefix delegation.
 ### TLS for programs
 
 Programs get TLS 1.3 from a library that runs inside them, not from a system service, so a flaw in TLS stays
-inside the program that uses it. The library is `embedded-tls` 0.19 with its `rustpki` certificate checks. The
+inside the program that uses it. The library is `embedded-tls` 0.19; who the server is, `netproto::chain` checks. The
 `tlsget` app (`userland/src/bin/tlsget.rs`) shows how a program uses it.
 
 - **Protocol.** TLS 1.3 only, cipher suite `TLS_AES_128_GCM_SHA256`, key exchange on P-256. The connection
@@ -816,25 +816,34 @@ inside the program that uses it. The library is `embedded-tls` 0.19 with its `ru
 - **Certificate checks.** None can be turned off.
   - The trust store is `/System/Library/Certificates`. Every DER or PEM certificate in it counts
     (`netproto::x509::certificates`). Only the admin writes there.
-  - The client picks the authority whose subject is the issuer of the last certificate the server sent.
-  - It checks the chain's signatures up to that authority, each certificate's dates against the clock, and that
-    the server's certificate names the host the program asked for (SNI is sent too). It also checks the
-    server's signature over the handshake.
-  - An unknown issuer, a wrong name or a bad signature ends the handshake before anything is sent.
+  - The path from the server to an authority is worked out by `rustls-webpki`: every signature, each certificate's
+    dates against the clock, that each issuer is an authority at all, may issue for this name and this far down, and
+    that the certificate is one for servers. It may carry RSA (2048 bits and more), P-256, P-384 and Ed25519 keys,
+    in any mixture, and the order in which the server shows its certificates does not matter.
+  - The server's certificate must name the host or the address the program asked for (SNI is sent for a name). A
+    server's own certificate in the trust store counts for that server.
+  - The server's signature over the handshake must be made with the certificate's key.
+  - Whatever is wrong ends the handshake before anything is sent, and the program can say what it was.
+  - Until 2026-12-25 the library's own check was used. It did not ask whether an issuer was an authority: whoever had
+    an ordinary certificate under a trusted authority could make one for any other name. It also knew P-256 only.
 - **Randomness.** Keys come from `CALL_RANDOM`.
 - **Build.** The userland has no SSE, so the AES and GHASH code is forced onto its portable software paths
   (`aes_force_soft`, `polyval_force_soft` in `userland/.cargo/config.toml`). They are constant-time but slower
   than hardware AES.
 - **Tests.**
-  - The test certificates are in `scripts/testdata/tls`. The test authority's key was deleted after it signed
-    the server certificate. Only `test-serial` kernels put that authority in the trust store.
+  - The test certificates are in `scripts/testdata/tls`. The keys of the two test authorities were
+    deleted after they had signed. Only `test-serial` kernels put these authorities in the trust store.
   - The QEMU main suite runs the harness's TLS 1.3 servers on the host. `run tlsget 10.0.2.2 8443
     aurora-test.invalid /hello.txt` must fetch the page and name the authority that checked the certificate.
   - A wrong name (`wrong-name.invalid`) must be refused before the request is sent.
-  - A self-signed certificate (port 8444) must be refused as an unknown issuer.
+  - A self-signed certificate (port 8444) must be refused as an unknown issuer, and so must one for `bank.invalid`
+    made with the key of the first server (port 8445).
+  - A P-256 server under a P-384 authority under an RSA one (port 8446) and an RSA server asked for by its address
+    (port 8447) must be reached.
+  - Host tests of `netproto::chain` go through 25 certificates, good and bad, and the fuzz target `certs` changes them.
   - 3 host tests cover `netproto::x509` (names, PEM, DER).
 
-Not yet for TLS: TLS 1.2 servers; RSA certificates for web servers (pinned `ipps://` printers may use them); revocation (OCSP, CRLs); client certificates; a system
+Not yet for TLS: TLS 1.2 servers; revocation (OCSP, CRLs); client certificates; a system
 trust store with public authorities (release images ship it empty); TLS in system services.
 
 Not yet (rest of §10.1):
