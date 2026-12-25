@@ -123,6 +123,14 @@ These parts work without a pointer:
 - **Shelf:** Super+F6 enters it. Then Tab, Shift+Tab, the arrow keys, Home and End move; Enter or Space opens;
   Escape leaves.
 - **Windows:** Alt+Tab and Alt+Shift+Tab switch, Alt+F4 closes, Super+Up maximises or restores.
+  - Super+Left and Super+Right fill a half of the display; again, its upper quarter, then its lower one. Super+Down puts
+    the window back, and minimises one that was not placed. A window that cannot be that large or small stands in the
+    middle of its part.
+  - Super+Shift with an arrow key takes the window to the display on that side, to the same part of it.
+  - Alt+F7 moves the window with the arrow keys and Alt+F8 sizes it: 16 pixels a step, one with Shift. Enter keeps it,
+    Escape puts it back, and anything else (another window, a click) keeps it and goes on. The screen reader says what the
+    keys do, and after each step where the window is or how large.
+  - The Window menu has all of these but the quarters and the displays (`gfx/src/desktop/place.rs`).
 - **Find:** Super+Space opens it.
 - **Edit:** Ctrl+E in Notes opens its document in the [Text Editor](TEXT-EDITOR.md).
 - **Print:** Ctrl+P in Files (for the chosen file) and Notes. Up, Down, Home and End choose the printer, Enter

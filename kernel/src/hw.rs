@@ -747,7 +747,7 @@ fn aush_dim() -> char { aurora_gfx::provider::style::DIM }
 
 /// USB HID usage -> desktop key.
 pub fn usb_key(usage: u8, mods: u8) -> Option<aurora_gfx::Key> {
-    use aurora_gfx::Key;
+    use aurora_gfx::{desktop::Way, Key};
     let shift = mods & 0x22 != 0;
     let ctrl_or_super = mods & 0x99 != 0;
     let alt = if crate::keyboard::altgr_layout() { mods & 0x04 != 0 } else { mods & 0x44 != 0 };
@@ -759,7 +759,12 @@ pub fn usb_key(usage: u8, mods: u8) -> Option<aurora_gfx::Key> {
         0x3D if alt => Key::CloseWindow,
         0x3F if super_key => Key::FocusShelf,
         0x43 if super_key => Key::FocusMenus,
+        0x40 if alt => Key::MoveWindow,
+        0x41 if alt => Key::SizeWindow,
         0x52 if super_key => Key::MaximizeWindow,
+        0x51 if super_key => Key::Place(Way::Down),
+        0x50 if super_key => Key::Place(Way::Left),
+        0x4F if super_key => Key::Place(Way::Right),
         0x2E if super_key => Key::Zoom(1),
         0x2D if super_key => Key::Zoom(-1),
         0x27 if super_key => Key::Zoom(0),

@@ -1,5 +1,6 @@
 //! The bar's menus at work: what each has for the window in front, the pointer and the keyboard in them, and what an
 //! item does. Almost every item is something a key, a button or a click does too.
+use super::place::Spot;
 use super::*;
 use crate::menubar::{self, Cmd, Item, Menu};
 
@@ -67,9 +68,14 @@ impl Desktop {
             }
             "Window" => {
                 let any = front.is_some();
-                let big = at.is_some_and(|i| self.wins[i].restore.is_some());
-                v.push(Item::new("Minimise", Cmd::Minimise).on(any));
-                v.push(Item::new(if big { "Restore" } else { "Maximise" }, Cmd::Maximise).keys("Super+Up").on(front.is_some_and(|a| self.size_range(a).is_some())));
+                let placed = at.and_then(|i| self.wins[i].placed).map(|p| p.1);
+                let sizes = front.is_some_and(|a| self.size_range(a).is_some());
+                v.push(Item::new("Minimise", Cmd::Minimise).keys(if placed.is_none() { "Super+Down" } else { "" }).on(any));
+                v.push(Item::new(if placed == Some(Spot::Full) { "Restore" } else { "Maximise" }, Cmd::Maximise).keys("Super+Up").on(sizes));
+                v.push(Item::new("Left Half", Cmd::Half(false)).keys("Super+Left").on(any).tick(placed == Some(Spot::Left)));
+                v.push(Item::new("Right Half", Cmd::Half(true)).keys("Super+Right").on(any).tick(placed == Some(Spot::Right)));
+                v.push(Item::new("Move", Cmd::Move).keys("Alt+F7").on(any));
+                v.push(Item::new("Size", Cmd::Size).keys("Alt+F8").on(sizes));
                 v.push(Item::new("Next Window", Cmd::Next).keys("Alt+Tab").on(self.wins.iter().filter(|w| !w.min).count() > 1));
                 v.push(Item::new("Close Window", Cmd::Close).keys("Alt+F4").on(any));
                 // The built-in apps in their order, then program windows in the order they opened.
@@ -185,7 +191,7 @@ impl Desktop {
                 Key::End => { let s = m.items.iter().rposition(|i| i.on); self.menu_sel(s) }
                 Key::Enter | Key::Char(' ') => { let s = m.sel; s.map_or(Redraw::None, |i| self.menu_pick(i, p)) }
                 Key::Char(c) => { let s = m.typed(c).or(m.sel); self.menu_sel(s) }
-                Key::Lock | Key::ToggleFind | Key::TaskManager | Key::FocusShelf | Key::CycleWindow(_) | Key::CloseWindow | Key::MaximizeWindow | Key::Ctrl(_) | Key::Copy => { self.close_menu(); return None; }
+                Key::Lock | Key::ToggleFind | Key::TaskManager | Key::FocusShelf | Key::CycleWindow(_) | Key::CloseWindow | Key::MaximizeWindow | Key::Place(_) | Key::Display(_) | Key::MoveWindow | Key::SizeWindow | Key::Ctrl(_) | Key::Copy => { self.close_menu(); return None; }
                 _ => Redraw::None,
             },
         })
@@ -227,6 +233,9 @@ impl Desktop {
             Cmd::Page(i) => { self.ensure_open(App::Settings, p); self.settings_page(i, p); }
             Cmd::Minimise => if let Some(i) = at { self.minimise(i); },
             Cmd::Maximise => if let Some(i) = at { self.toggle_max(i); },
+            Cmd::Half(right) => if let Some(i) = at { self.half(i, right); },
+            Cmd::Move => { self.start_placing(false); }
+            Cmd::Size => { self.start_placing(true); }
             Cmd::Close => if let Some(a) = front { self.close(a); },
             Cmd::Next => { self.key(Key::CycleWindow(false), p); }
             Cmd::Window(a) => if self.idx(a).is_some() { self.ensure_open(a, p); },

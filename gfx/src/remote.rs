@@ -152,6 +152,9 @@ impl Wire for Key {
             Copy => { w.u8(26); }
             SwitchTab(b) => { w.u8(27); b.put(w); }
             Notifications => { w.u8(28); }
+            Place(d) => { w.u8(29); w.u8(*d as u8); }
+            Display(d) => { w.u8(30); w.u8(*d as u8); }
+            MoveWindow => { w.u8(31); } SizeWindow => { w.u8(32); }
         }
     }
     fn get(r: &mut R) -> Option<Self> {
@@ -160,8 +163,12 @@ impl Wire for Key {
             0 => Char(r.get()?), 1 => Backspace, 2 => Enter, 3 => Escape, 4 => Up, 5 => Down, 6 => Left, 7 => Right, 8 => Tab, 9 => BackTab,
             10 => Home, 11 => End, 12 => PageUp, 13 => PageDown, 14 => Delete, 15 => Ctrl(r.get()?), 16 => ToggleFind, 17 => Lock,
             18 => TaskManager, 19 => FocusShelf, 20 => CycleWindow(r.get()?), 21 => CloseWindow, 22 => MaximizeWindow, 23 => Zoom(r.get()?),
-            24 => { use crate::desktop::Way as D; Shift(*[D::Up, D::Down, D::Left, D::Right, D::Home, D::End, D::PageUp, D::PageDown].get(r.u8()? as usize)?) }
-            25 => FocusMenus, 26 => Copy, 27 => SwitchTab(r.get()?), 28 => Notifications,
+            t @ (24 | 29 | 30) => {
+                use crate::desktop::Way as D;
+                let way = *[D::Up, D::Down, D::Left, D::Right, D::Home, D::End, D::PageUp, D::PageDown].get(r.u8()? as usize)?;
+                match t { 24 => Shift(way), 29 => Place(way), _ => Display(way) }
+            }
+            25 => FocusMenus, 26 => Copy, 27 => SwitchTab(r.get()?), 28 => Notifications, 31 => MoveWindow, 32 => SizeWindow,
             _ => return None,
         })
     }

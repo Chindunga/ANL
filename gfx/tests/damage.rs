@@ -21,10 +21,11 @@ impl Dice {
 }
 
 const APPS: [App; 7] = [App::Files, App::Terminal, App::Notes, App::Settings, App::TaskManager, App::Software, App::Player];
-const KEYS: [Key; 34] = [
+const KEYS: [Key; 42] = [
     Key::Char('a'), Key::Char('s'), Key::Char(' '), Key::Char('1'), Key::Backspace, Key::Enter, Key::Escape, Key::Up, Key::Down, Key::Left, Key::Right, Key::Tab, Key::Tab, Key::BackTab,
     Key::Home, Key::End, Key::PageUp, Key::PageDown, Key::Delete, Key::Ctrl('f'), Key::Ctrl('a'), Key::ToggleFind, Key::TaskManager, Key::FocusShelf, Key::FocusMenus, Key::Copy,
     Key::CycleWindow(false), Key::CycleWindow(true), Key::CloseWindow, Key::MaximizeWindow, Key::SwitchTab(false), Key::Notifications, Key::Shift(Way::Down), Key::Shift(Way::Left),
+    Key::Place(Way::Left), Key::Place(Way::Right), Key::Place(Way::Down), Key::Display(Way::Right), Key::Display(Way::Left), Key::MoveWindow, Key::SizeWindow, Key::MaximizeWindow,
 ];
 
 /// Does one thing, and says what.
@@ -96,32 +97,53 @@ fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String 
     }
 }
 
-/// `DAMAGE_RUNS=200` looks longer (about two seconds each).
-#[test]
-fn every_changed_pixel_is_reported() {
-    let runs = std::env::var("DAMAGE_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(6u64);
-    let mut wrong: std::collections::BTreeMap<String, usize> = Default::default();
-    for seed in 1..=runs {
-        let (mut dice, p, mut now) = (Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), &mut Full::default(), 1000u64);
-        let mut d = Desktop::new(1280, 800, fonts(), p, Vec::new(), "08:30".into());
-        d.set_verify(true);
+/// The frames of one run that left something on the screen, and after what.
+fn run(seed: u64) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let (mut dice, p, mut now) = (Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), &mut Full::default(), 1000u64);
+    let mut d = Desktop::new(1280, 800, fonts(), p, Vec::new(), "08:30".into());
+    d.set_verify(true);
+    d.render();
+    d.take_damage();
+    let mut last: Vec<String> = Vec::new();
+    for step in 0..400 {
+        if d.status().contains("locked=true") { break; }
+        last.push(act(&mut d, p, &mut dice, &mut now));
+        if dice.roll(4) == 0 { continue; } // two things in one frame
+        d.trace.clear();
         d.render();
         d.take_damage();
-        let mut last: Vec<String> = Vec::new();
-        for step in 0..400 {
-            if d.status().contains("locked=true") { break; }
-            last.push(act(&mut d, p, &mut dice, &mut now));
-            if dice.roll(4) == 0 { continue; } // two things in one frame
-            d.trace.clear();
-            d.render();
-            d.take_damage();
-            for t in d.trace.iter().filter(|t| t.contains("changed outside") || t.contains("differ from a full composition")) {
-                let n = last.len().saturating_sub(4);
-                *wrong.entry(format!("{} | {t} | run {seed} step {step} | {}", last[n..].join(", "), d.status())).or_default() += 1;
-            }
-            if last.len() > 40 { last.drain(..20); }
+        for t in d.trace.iter().filter(|t| t.contains("changed outside") || t.contains("differ from a full composition")) {
+            let n = last.len().saturating_sub(6);
+            wrong.push(format!("{} | {t} | run {seed} step {step} | {}", last[n..].join(", "), d.status()));
         }
+        if last.len() > 40 { last.drain(..20); }
     }
-    for (w, n) in wrong.iter().take(60) { println!("{n}x {w}"); }
-    assert!(wrong.is_empty(), "{} frames left something on the screen", wrong.values().sum::<usize>());
+    wrong
+}
+
+/// `DAMAGE_RUNS=200` looks longer (about two seconds each), `DAMAGE_FIRST=1000` elsewhere. Every other processor takes a
+/// share, in processes: the desktop's language is one for the whole process.
+#[test]
+fn every_changed_pixel_is_reported() {
+    let number = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+    let (first, runs) = (number("DAMAGE_FIRST", 1), number("DAMAGE_RUNS", 6));
+    let shares = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)).min(runs as usize) as u64;
+    let step = number("DAMAGE_STEP", 0);
+    if step > 0 || shares < 2 {
+        let wrong: Vec<String> = (first..first + runs).step_by(step.max(1) as usize).flat_map(run).collect();
+        for w in wrong.iter().take(60) { println!("{w}"); }
+        assert!(wrong.is_empty(), "{} frames left something on the screen", wrong.len());
+        return;
+    }
+    let me = std::env::current_exe().expect("this program");
+    let all: Vec<_> = (0..shares).map(|k| std::process::Command::new(&me).args(["--exact", "every_changed_pixel_is_reported", "--nocapture"])
+        .env("DAMAGE_FIRST", (first + k).to_string()).env("DAMAGE_RUNS", (runs - k).to_string()).env("DAMAGE_STEP", shares.to_string())
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().expect("a second process")).collect();
+    let mut good = true;
+    for c in all {
+        let out = c.wait_with_output().expect("its end");
+        if !out.status.success() { good = false; println!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)); }
+    }
+    assert!(good, "frames left something on the screen");
 }

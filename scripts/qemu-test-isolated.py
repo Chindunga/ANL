@@ -1649,6 +1649,18 @@ def accessibility_smoke():
             key("alt-shift-tab", r"wm: focus Files")
             key("meta_l-up", r"wm: maximise Files")
             key("meta_l-up", r"wm: restore Files")
+            # Halves and quarters of the display, and back; then step by step, kept and put back.
+            key("meta_l-left", r"wm: left half Files 628x672 at 8,40")
+            key("meta_l-left", r"wm: top left Files 628x332 at 8,40")
+            key("meta_l-right", r"wm: right half Files 628x672 at 644,40")
+            key("meta_l-down", r"wm: restore Files")
+            key("alt-f7", r"wm: move Files with the keys")
+            q.mon("sendkey right 160", 0.40); q.mon("sendkey up 160", 0.40)
+            q.shot(tag + "-moving")
+            key("ret", r"wm: moved Files to \d+,\d+")
+            key("alt-f8", r"wm: size Files with the keys")
+            q.mon("sendkey left 160", 0.40)
+            key("esc", r"wm: put Files back to \d+,\d+ \d+x\d+")
             key("alt-f4", r"wm: close Files")
             key("alt-shift-tab", r"wm: focus Terminal")
             # Screen magnifier: the enlarged screen must be the unmagnified one, scaled from the view's corner on.

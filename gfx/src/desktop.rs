@@ -33,6 +33,7 @@ use udsp::Kind;
 
 mod controls;
 mod menus;
+pub mod place;
 mod region;
 mod select;
 mod zoom;
@@ -50,6 +51,12 @@ pub enum Key {
     Copy, CycleWindow(bool), CloseWindow, MaximizeWindow,
     /// Ctrl+Tab: the next tab of the window; with Shift the one before.
     SwitchTab(bool),
+    /// Super with an arrow: the window fills a half or a quarter of its display (left, right), or goes back (down).
+    Place(Way),
+    /// Super+Shift with an arrow: the window goes to the display on that side.
+    Display(Way),
+    /// Alt+F7, Alt+F8: the arrow keys move the window, or size it.
+    MoveWindow, SizeWindow,
     /// Super+N: the notification centre.
     Notifications,
     /// Super+= (1), Super+- (-1), Super+0 (0): screen magnifier in, out, off.
@@ -70,6 +77,8 @@ impl Key {
             Key::Up => Way::Up, Key::Down => Way::Down, Key::Left => Way::Left, Key::Right => Way::Right,
             Key::Home => Way::Home, Key::End => Way::End, Key::PageUp => Way::PageUp, Key::PageDown => Way::PageDown,
             Key::Ctrl('c') => return Key::Copy,
+            Key::Place(way) => return Key::Display(way),
+            Key::MaximizeWindow => return Key::Display(Way::Up),
             _ => return self,
         })
     }
@@ -130,7 +139,8 @@ impl Rect {
         let (up, down) = ((far - dy).max(0.0), (far + dy).max(0.0));
         Self { x: self.x - far, y: self.y - up, w: self.w + 2.0 * far, h: self.h + up + down }
     }
-    pub fn snap(self) -> Self { let r = |v: f32| (v + 0.5) as i32 as f32; Self { x: r(self.x), y: r(self.y), w: r(self.w), h: r(self.h) } }
+    /// (Also left of and above the primary display, where places are negative: a cast alone would round those towards it.)
+    pub fn snap(self) -> Self { let r = |v: f32| { let i = (v + 0.5) as i32 as f32; if i > v + 0.5 { i - 1.0 } else { i } }; Self { x: r(self.x), y: r(self.y), w: r(self.w), h: r(self.h) } }
 }
 
 const SH_M: usize = 52; // shadow margin
@@ -139,7 +149,8 @@ const SH_OFF: usize = 14; // shadow vertical offset
 pub struct Win {
     pub app: App,
     pub r: Rect,
-    pub restore: Option<Rect>,
+    /// What it was made to fill, and where it was before.
+    pub placed: Option<(Rect, place::Spot)>,
     pub min: bool,
     body: Option<Canvas>,
     mask: Vec<u8>,
@@ -162,7 +173,7 @@ impl Win {
 
 impl Win {
     fn new(app: App, r: Rect) -> Self {
-        Self { app, r, restore: None, min: false, body: None, mask: Vec::new(), shadow: Vec::new(), shadow_key: (0, 0, false), dirty: true, diff: false, gen: 0, at: controls::At::default() }
+        Self { app, r, placed: None, min: false, body: None, mask: Vec::new(), shadow: Vec::new(), shadow_key: (0, 0, false), dirty: true, diff: false, gen: 0, at: controls::At::default() }
     }
 }
 
@@ -365,6 +376,8 @@ pub struct Desktop {
     bar_menus: Vec<(usize, Rect)>,
     pub menu: Option<crate::menubar::Menu>,
     keys_list: Option<usize>,
+    /// The window being moved or sized with the arrow keys.
+    placing: Option<place::Placing>,
     /// The print sheet, while open (Ctrl+P in Files and Notes). It takes every event until it goes.
     pub sheet: Option<PrintSheet>,
     /// The Alt+Tab overlay: windows in order, the one coming forward, and when it goes.
@@ -531,7 +544,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), bar_menus: Vec::new(), menu: None, keys_list: None, focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, switcher: None, file_drag: None, bar_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), bar_menus: Vec::new(), menu: None, keys_list: None, placing: None, focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, switcher: None, file_drag: None, bar_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0 },
             notes: NotesState::default(),
@@ -750,7 +763,7 @@ impl Desktop {
                 return Some(Redraw::Full);
             }
             // Something else is asked for: the panel goes, and it is done.
-            Key::ToggleFind | Key::FocusShelf | Key::FocusMenus | Key::TaskManager | Key::CycleWindow(_) | Key::Lock => { self.set_centre(false); return None; }
+            Key::ToggleFind | Key::FocusShelf | Key::FocusMenus | Key::TaskManager | Key::CycleWindow(_) | Key::Lock | Key::Place(_) | Key::Display(_) | Key::MoveWindow | Key::SizeWindow => { self.set_centre(false); return None; }
             _ => return Some(Redraw::None),
         };
         self.centre.go(to);
@@ -1115,7 +1128,7 @@ impl Desktop {
             }
         }
         self.cursor = self.onto_outputs(self.cursor.0, self.cursor.1);
-        for win in self.wins.iter_mut() { win.restore = None; }
+        for win in self.wins.iter_mut() { win.placed = None; }
         // Windows moved to stay on an output (logged as a move by the user is).
         for (i, (x0, y0)) in before.into_iter().enumerate() {
             let r = self.wins[i].r;
@@ -1207,7 +1220,7 @@ impl Desktop {
             let before = self.win_extent(i);
             let r = self.wins[i].r;
             self.wins[i].r = Rect::new(r.x, r.y, w as f32, h as f32 + TITLE_H).snap();
-            self.wins[i].restore = None;
+            self.wins[i].placed = None;
             // The old and the new extent are damaged; the body is drawn again at its new size.
             self.dirty_region(before);
             self.dirty_region(self.win_extent(i));
@@ -1276,7 +1289,7 @@ impl Desktop {
             let before = self.win_extent(i);
             let r = self.wins[i].r;
             self.wins[i].r = Rect::new(r.x, r.y, w as f32, h as f32 + TITLE_H).snap();
-            self.wins[i].restore = None;
+            self.wins[i].placed = None;
             self.wins[i].dirty = true;
             self.dirty_region(before);
             self.dirty_region(self.win_extent(i));
@@ -1528,28 +1541,6 @@ impl Desktop {
         self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
         let (_, sy, _, _) = chrome::shelf_layout(self.w as f32, self.h as f32);
         self.dirty_region(Region::from_i32(0, sy as i32 - 48, self.w as i32, self.h as i32));
-    }
-
-    fn toggle_max(&mut self, i: usize) {
-        let app = self.wins[i].app;
-        let Some((_, most)) = self.size_range(app) else { return };
-        let top = BAR_H + WINDOW_MARGIN;
-        let (w, h) = (self.w as f32 - 2.0 * WINDOW_MARGIN, self.h as f32 - top - SHELF_H - 24.0);
-        let mut full = Rect::new(WINDOW_MARGIN, top, w.min(most.0), h.min(most.1));
-        // One that does not fill the desktop stands in the middle of it.
-        full.x += ((w - full.w) * 0.5).max(0.0);
-        let full = full.snap();
-        let w = &mut self.wins[i];
-        match w.restore.take() {
-            Some(r) => w.r = r,
-            None => { w.restore = Some(w.r); w.r = full; }
-        }
-        w.dirty = true;
-        let slot = if let App::Client(slot) = app { Some(slot) } else { None };
-        let msg = format!("wm: {} {} {}x{}", if w.restore.is_some() { "maximise" } else { "restore" }, w.app.name(), w.r.w, w.r.h);
-        self.trace.push(msg);
-        self.dirty_all();
-        if let Some(slot) = slot { self.ask_size(slot); }
     }
 
     pub fn navigate(&mut self, path: &str, p: &mut dyn Provider) {
@@ -2064,6 +2055,7 @@ impl Desktop {
         self.wifi = None;
         self.menu = None;
         self.keys_list = None;
+        self.placing = None;
         self.sheet = None;
         self.switcher = None;
         self.file_drag = None;
@@ -2423,7 +2415,7 @@ impl Desktop {
                         if edges & 4 != 0 { r.h = (r0.h + dy).clamp(least.1, (b.3 as f32 - r0.y).min(most.1).max(least.1)); }
                         let (r, cur) = (r.snap(), self.wins[i].r);
                         if (r.x, r.y, r.w, r.h) != (cur.x, cur.y, cur.w, cur.h) {
-                            self.wins[i].r = r; self.wins[i].restore = None; self.wins[i].dirty = true;
+                            self.wins[i].r = r; self.wins[i].placed = None; self.wins[i].dirty = true;
                             let f = self.comp.fold;
                             self.dirty_region(win_extent(f, cur));
                             self.dirty_region(win_extent(f, r));
@@ -2436,16 +2428,14 @@ impl Desktop {
                 if let Some((app, ox, oy)) = self.drag {
                     let lifted = self.lift.as_ref().is_some_and(|l| l.app == app);
                     if let Some(i) = self.idx(app) {
-                        let top = self.top_limit();
                         let (lo, _, hi, bottom) = self.bounds();
+                        let (nx, ny) = self.within(self.cursor.0 as f32 - ox, self.cursor.1 as f32 - oy, self.wins[i].r.w, (lo, hi, bottom));
                         let wr = &mut self.wins[i].r;
-                        let nx = (self.cursor.0 as f32 - ox).clamp(lo as f32 + 80.0 - wr.w, hi as f32 - 80.0);
-                        let ny = (self.cursor.1 as f32 - oy).clamp(top, bottom as f32 - 60.0);
                         if nx != wr.x || ny != wr.y {
                             let old = *wr;
                             wr.x = nx; wr.y = ny;
                             let new = *wr;
-                            self.wins[i].restore = None;
+                            self.wins[i].placed = None;
                             // On a GPU layer a move changes only the layer's place (`update_lift`).
                             if lifted { self.comp.layer_moved(); return Redraw::Full; }
                             // A move changes only where the window, its shadow and its outline were and are.
@@ -2471,6 +2461,7 @@ impl Desktop {
                     }
                 }
                 if down {
+                    self.stop_placing(true);
                     self.count_press();
                     let had_keyboard_focus = self.shelf_focus.take().is_some() || self.keyboard_window;
                     self.keyboard_window = false;
@@ -2809,6 +2800,7 @@ impl Desktop {
 
     fn key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
         if k == Key::Lock { self.lock("Super+L", p); return Redraw::Full; }
+        if let Some(r) = self.placing_key(k) { return r; }
         if self.wifi.is_some() { let r = self.wifi_key(k, p); if r != Redraw::None || self.wifi.as_ref().is_some_and(|m| m.asking.is_some()) { return r; } }
         if let Some(r) = self.centre_key(k, p) { return r; }
         // Unicode input method for the text fields (Terminal, Find): Ctrl+U, a hex code, Space or Enter.
@@ -2906,6 +2898,12 @@ impl Desktop {
             let (px, py, pw, ph) = chrome::find_rect(self.w as f32, chrome::FIND_ROWS);
             self.comp.present(Region::from_i32(px as i32 - 64, py as i32 - 48, (px + pw) as i32 + 64, (py + ph) as i32 + 80));
             return Redraw::Full;
+        }
+        match k {
+            Key::Place(way) => return self.place_key(way),
+            Key::Display(way) => return self.display_key(way),
+            Key::MoveWindow | Key::SizeWindow => return self.start_placing(k == Key::SizeWindow),
+            _ => {}
         }
         if matches!(k, Key::CloseWindow | Key::MaximizeWindow) {
             let Some(app) = self.focused() else { return Redraw::None; };
@@ -3851,7 +3849,7 @@ impl Desktop {
             root = root.child(d);
         }
         if let Some(t) = &self.toast { root = root.child(Node::new(Role::Status, t.title.clone(), full).value(t.body.clone())); }
-        root
+        self.placing_nodes().into_iter().fold(root, |r, n| r.child(n))
     }
 
     /// The Unicode input method. Returns the key to handle (a composed character, or `k` untouched), or None
@@ -4408,7 +4406,7 @@ impl Desktop {
 
     /// Something is drawn over the windows (a panel, a menu, a question, a caption), besides a toast.
     fn covered(&self) -> bool {
-        self.locked.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.menu.is_some() || self.keys_list.is_some() || self.sheet.is_some()
+        self.locked.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.menu.is_some() || self.keys_list.is_some() || self.placing.is_some() || self.sheet.is_some()
             || self.switcher.is_some() || self.prompt.is_some() || self.elevate.is_some() || self.ime.is_some() || !self.ime_caption.is_empty()
             || (self.access.reader && !self.caption.is_empty())
     }
@@ -4559,6 +4557,7 @@ impl Desktop {
         self.comp.checks_held = held;
         let t0 = tsc();
         self.settle_menu();
+        self.settle_placing();
         self.follow_keyboard();
         self.settle_ring();
         // The sign-in screen is drawn whole.
@@ -4683,6 +4682,7 @@ impl Desktop {
         let pal = self.pal();
         if let Some((req, focus)) = &self.prompt { sysui::permission_prompt(&mut self.comp.back, &mut self.fonts, req, *focus, self.accent, &pal); }
         if let Some(e) = &self.elevate { if self.locked.is_none() { sysui::elevation_prompt(&mut self.comp.back, &mut self.fonts, e, self.accent, &pal); } }
+        self.draw_placing();
         self.draw_toast();
         self.draw_caption();
     }

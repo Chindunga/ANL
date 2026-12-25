@@ -1206,7 +1206,8 @@ ABI 1.30). Host tests in `appkit`, `gfx/tests/access.rs` and the `deskipc` fuzz 
 Every control of the system's windows since 2026-12-25: one list of controls per window serves the reader, Tab, the focus
 outline and Enter ([ACCESSIBILITY.md](ACCESSIBILITY.md#accessibility-tree)). `gfx/tests/controls.rs` checks all windows,
 the QEMU suite (`system_controls`) the way through some of them. Notifications (Super+N), Wi-Fi networks and the power
-buttons of the sign-in screen no longer need a pointer. Not yet: moving and sizing windows by keyboard.
+buttons of the sign-in screen no longer need a pointer. Moving and sizing windows by keyboard came on 2026-12-25: halves,
+quarters, displays and single steps (`gfx/tests/place.rs`, and the `accessibility` suite).
 
 ## Phase 7, §12: Packages, updates and the developer ecosystem
 

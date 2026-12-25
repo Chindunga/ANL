@@ -3,7 +3,7 @@
 //! Characters come from the keyboard layout (`keyboard <layout>` in the shell; `intl::layout`), which USB
 //! keyboards share through [`typed`]. With a layout other than US the right Alt key is AltGr, and dead keys
 //! compose with the next letter (one composer for every keyboard).
-use aurora_gfx::Key;
+use aurora_gfx::{desktop::Way, Key};
 use aurora_gfx::intl::layout::{self, Composer, Layout, Out};
 use core::sync::atomic::{AtomicU8, Ordering};
 use crate::keyrepeat::{pace, Held, Pace};
@@ -144,7 +144,12 @@ fn decode(ext: bool, code: u8, bits: u8) -> Option<Key> {
         (false, 0x44) if super_key => Key::FocusMenus,
         (false, 0x0F) if alt => Key::CycleWindow(shift),
         (false, 0x3E) if alt => Key::CloseWindow,
+        (false, 0x41) if alt => Key::MoveWindow,
+        (false, 0x42) if alt => Key::SizeWindow,
         (true, 0x48) if super_key => Key::MaximizeWindow,
+        (true, 0x50) if super_key => Key::Place(Way::Down),
+        (true, 0x4B) if super_key => Key::Place(Way::Left),
+        (true, 0x4D) if super_key => Key::Place(Way::Right),
         (false, 0x0D) if super_key => Key::Zoom(1),
         (false, 0x0C) if super_key => Key::Zoom(-1),
         (false, 0x0B) if super_key => Key::Zoom(0),

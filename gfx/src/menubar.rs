@@ -21,7 +21,7 @@ const NAME_MAX: f32 = 280.0;
 #[derive(Clone, PartialEq)]
 pub enum Cmd {
     NewText, Open, EditNotes, Print, Copy, Paste, SelectAll, CopyPath, CopyAll, Clear, Tasks(crate::task_manager::View), Dark, Zoom(i8),
-    Up, Folder(&'static str), App(App), Page(usize), Minimise, Maximise, Close, Next, Window(App), Find, Keys, Notifications, Wifi, Lock,
+    Up, Folder(&'static str), App(App), Page(usize), Minimise, Maximise, Half(bool), Move, Size, Close, Next, Window(App), Find, Keys, Notifications, Wifi, Lock,
 }
 
 #[derive(Clone)]
@@ -135,7 +135,7 @@ impl Menu {
 }
 
 /// The keys Help lists, and what they do.
-pub const KEYS: [(&str, &str); 17] = [
+pub const KEYS: [(&str, &str); 21] = [
     ("Super+Space", "Find apps, files and folders"),
     ("Super+F10", "The menus on the bar"),
     ("Super+F6", "The shelf"),
@@ -143,6 +143,10 @@ pub const KEYS: [(&str, &str); 17] = [
     ("Tab  Shift+Tab", "The next control of a window, the one before"),
     ("Ctrl+Tab", "The next tab of a window"),
     ("Super+Up", "Maximise or restore the window"),
+    ("Super+Left  Super+Right", "Fill a half of the screen, then a quarter"),
+    ("Super+Down", "Restore or minimise the window"),
+    ("Super+Shift+Arrow", "Move the window to another display"),
+    ("Alt+F7  Alt+F8", "Move or size the window with the arrow keys"),
     ("Alt+F4", "Close the window"),
     ("Ctrl+Shift+Esc", "Task Manager"),
     ("Super+N", "Notifications"),
@@ -159,14 +163,17 @@ pub const KEYS: [(&str, &str); 17] = [
 const MENU_SHADOW: (f32, f32) = (10.0, 24.0);
 const KEYS_SHADOW: (f32, f32) = (12.0, 28.0);
 
+/// How far apart its rows are: closer on a low screen.
+fn keys_step(h: f32) -> f32 { ((h - BAR_H - 12.0 - 74.0) / KEYS.len() as f32).clamp(16.0, 28.0) as i32 as f32 }
+
 /// Where the list of keys is, on a screen of `w` x `h`.
 pub fn keys_rect(w: f32, h: f32) -> Rect {
-    let (pw, ph) = (560f32.min(w - 16.0), 60.0 + KEYS.len() as f32 * 28.0 + 14.0);
+    let (pw, ph) = (560f32.min(w - 16.0), 60.0 + KEYS.len() as f32 * keys_step(h) + 14.0);
     Rect::new(((w - pw) * 0.5) as i32 as f32, ((h - ph) * 0.42).max(BAR_H + 4.0) as i32 as f32, pw, ph)
 }
 /// With its shadow.
 pub fn keys_extent(w: f32, h: f32) -> Rect { keys_rect(w, h).with_shadow(KEYS_SHADOW.0, KEYS_SHADOW.1) }
-pub fn keys_row(w: f32, h: f32, i: usize) -> Rect { let p = keys_rect(w, h); Rect::new(p.x + 10.0, p.y + 54.0 + i as f32 * 28.0, p.w - 20.0, 28.0) }
+pub fn keys_row(w: f32, h: f32, i: usize) -> Rect { let p = keys_rect(w, h); Rect::new(p.x + 10.0, p.y + 54.0 + i as f32 * keys_step(h), p.w - 20.0, keys_step(h)) }
 
 pub fn keys_panel(cv: &mut Canvas, f: &mut Fonts, sel: usize, accent: Color, w: f32, h: f32) {
     let p = keys_rect(w, h);
@@ -177,7 +184,7 @@ pub fn keys_panel(cv: &mut Canvas, f: &mut Fonts, sel: usize, accent: Color, w: 
     for (i, (keys, what)) in KEYS.iter().enumerate() {
         let r = keys_row(w, h, i);
         if i == sel { cv.fill_rrect(r.x, r.y, r.w, r.h, 7.0, accent, 0.30); }
-        let (base, split) = (r.y + 18.5, 190f32.min(r.w * 0.4));
+        let (base, split) = (r.y + r.h * 0.5 + 4.5, 190f32.min(r.w * 0.4));
         f.draw(cv, Face::Semibold, T_BODY, r.x + 12.0, base, keys, ON_GLASS, 1.0, 0.0);
         let what = f.fit(Face::Regular, T_BODY, tr(what), r.w - split - 20.0, "\u{2026}");
         f.draw(cv, Face::Regular, T_BODY, r.x + split + 8.0, base, &what, ON_GLASS, 0.86, 0.0);
