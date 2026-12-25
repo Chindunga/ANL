@@ -152,6 +152,9 @@ named go to the log, the readings are taken again at once, and the kernel enable
 method needs refused hardware, or that comes more than 100 times in 10 s, stays disabled; then the 30 s poll finds
 the change.
 
+A power or sleep button the firmware reports this way is passed on too. The power button shuts down in order, as the
+chipset's own does, without powerd. For the sleep button, the chipset's own too, powerd asks for sleep.
+
 `power status` shows the readings:
 
 ```
@@ -199,6 +202,6 @@ telemetry records (unreadable devices flagged, not invented) and mAh batteries.
 - Display sleep clears the screen buffer; there is no panel power control (DPMS or backlight) on the current
   display drivers, and the status says so.
 - Batteries and lids whose methods write to the embedded controller, or use other hardware, are flagged unreadable
-  and nothing is decided from them. Buttons that are control-method devices are not handled.
+  and nothing is decided from them.
 - Hibernate (see [GAPS.md](GAPS.md) section 6).
 - Physical hardware testing. Resume is the risky part and emulation says little about it.

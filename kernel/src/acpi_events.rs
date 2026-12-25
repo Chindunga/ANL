@@ -55,7 +55,7 @@ pub fn init(a: &Acpi) -> String {
     *REGS.lock() = Some(Regs { sts, gpe, gpe_half, buttons });
     format!("[ ok ] acpi: events on (SCI {} polled, {}): {}{}; GPE0 {} ({} enabled by the firmware)",
         a.sci_int, mode,
-        if buttons & PWRBTN != 0 { "power button" } else { "power button is a control-method device (not handled)" },
+        if buttons & PWRBTN != 0 { "power button" } else { "power button is a control-method device (through acpid)" },
         if buttons & SLPBTN != 0 { ", sleep button" } else { "" },
         if gpe != 0 { format!("{} bits at {:#x}", gpe_half * 8, gpe) } else { String::from("absent") }, enabled_gpes)
 }

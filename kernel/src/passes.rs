@@ -181,7 +181,8 @@ pub(crate) fn hardware_events(con: &mut Console) {
         }
     }
     // ACPI events (polled; see acpi_events).
-    for ev in acpi_events::poll() {
+    let named = acpisvc::take_power_button().then_some(acpi_events::Event::PowerButton);
+    for ev in acpi_events::poll().into_iter().chain(named) {
         let l = match ev {
             acpi_events::Event::PowerButton => {
                 let l = String::from("acpi: power button pressed; shutting down in order");
@@ -189,7 +190,7 @@ pub(crate) fn hardware_events(con: &mut Console) {
                 Host::power_off(&mut con.s.host);
                 l
             }
-            acpi_events::Event::SleepButton => { let l = String::from("acpi: sleep button pressed (it does not start sleep; use `sleep`)"); svclog!("[ ok ] {}", l); l }
+            acpi_events::Event::SleepButton => { acpisvc::sleep_button(); let l = String::from("acpi: sleep button pressed; powerd decides"); svclog!("[ ok ] {}", l); l }
             acpi_events::Event::Gpe(n) => {
                 // Lids, batteries and thermal zones usually signal through a GPE. acpid runs the firmware's method
                 // for it; without one, it reads the devices again now.

@@ -3863,10 +3863,11 @@ def ec_smoke():
     with open(disk, "wb") as image:
         image.truncate(32 * 1024 * 1024)
     q = Qemu("ec", args=["-device", "aurora-ec,id=ec", "-acpitable", "file=acpidev/testdata/ec.aml"], DISK=disk)
+    off = False
     poke = lambda reg, v: q.mon(f"qom-set /machine/peripheral/ec poke {reg << 8 | v}", 0.2)
     event = lambda n: q.mon(f"qom-set /machine/peripheral/ec event {n}", 0.2)
     try:
-        require(r"\[ ok \] acpi: acpid loaded 3 of 3 table\(s\), 8 power device\(s\)", 0, 240)
+        require(r"\[ ok \] acpi: acpid loaded 3 of 3 table\(s\), 10 power device\(s\)", 0, 240)
         require(r"\[ ok \] acpi: acpid may read the embedded controller at 0x62/0x66 \(it can change nothing there\)", 0, 30)
         require(r"\[ ok \] acpi: the firmware has methods for events( \d+)* 7( \d+)*; acpid runs them", 0, 30)
         require(r"frame: [^\n]*locked=true", 0, 240)
@@ -3894,12 +3895,23 @@ def ec_smoke():
         require(r"\npower: awake after about", n, 30)
         n = q.mark(); event(0x20)
         require(r"\[info\] acpi: GPE 7: acpid ran the firmware's method: BAT1 0x80", n, 10)
+        # The sleep button the firmware reports: powerd decides, and the machine sleeps.
+        time.sleep(1); n = q.mark(); event(0x40)
+        require(r"powerd: sleep button: asking for sleep", n, 10)
+        require(r"power: going to sleep \(ACPI S3\)[^\n]*reason: sleep button", n, 30)
+        time.sleep(4); q.mon("system_wakeup", 1.0)
+        require(r"\npower: awake after about", n, 60)
         misuse = q.mon("qom-get /machine/peripheral/ec misuse", 0.5)
         if not re.search(r"\n0\r?\n", misuse): failures.append(f"ec: the controller saw commands it should not have: {misuse!r}")
         if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("ec: [fail] in the serial log")
+        # The power button it reports shuts down in order, like the chipset's own.
+        n = q.mark(); event(0x41)
+        for pat in [r"acpi: power button pressed; shutting down in order", r"initd \(pid \d+\) stopped every service and exited", r"power off requested \(ACPI S5\)"]:
+            require(pat, n, 60)
+        q.p.wait(60); off = True
     finally:
         import shutil; shutil.copy(SER, "target/serial-ec.log")
-        q.quit()
+        if not off: q.quit()
 
 
 def iommu_smoke():

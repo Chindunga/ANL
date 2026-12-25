@@ -322,7 +322,7 @@ impl Daemon {
         }
     }
 
-    /// A whole telemetry set arrived: the policy sees it; a closing lid asks for sleep.
+    /// A whole telemetry set arrived: the policy sees it; a closing lid or the sleep button asks for sleep.
     fn telemetry_set(&mut self, now: u64) {
         self.summary_at = now;
         let sum = self.tele.summary(now, &self.core.policy_config());
@@ -331,7 +331,11 @@ impl Daemon {
             Line::new().s("powerd: lid closed: asking for sleep").say();
             self.ask_sleep(ipc::REASON_LID, self.idle_wake, "lid closed");
         }
-        for b in self.tele.take_buttons() { Line::new().s("powerd: ").s(if b == 1 { "power" } else { "sleep" }).s(" button event").say(); }
+        // The kernel deals with the power button itself: it must work without powerd.
+        if self.tele.take_buttons().contains(&ipc::BUTTON_SLEEP) && matches!(self.core.state(), State::Awake { .. }) {
+            Line::new().s("powerd: sleep button: asking for sleep").say();
+            self.ask_sleep(ipc::REASON_BUTTON, self.idle_wake, "sleep button");
+        }
     }
 
     fn send_requests(&mut self, reqs: Vec<Request>) {

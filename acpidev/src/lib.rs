@@ -112,6 +112,8 @@ pub struct Readings {
     pub zones: Vec<Device<Zone>>,
     pub power_buttons: u32,
     pub sleep_buttons: u32,
+    /// Buttons pressed since the last readings: `BUTTON_POWER`, `BUTTON_SLEEP`. Each at most once.
+    pub pressed: Vec<u8>,
 }
 
 /// The address space of the embedded controller's registers.
@@ -210,6 +212,7 @@ pub struct Acpi<P: Ports = NoPorts> {
     /// Tables read to their end.
     pub loaded: usize,
     controller: Option<(Id, Controller)>,
+    pressed: Vec<u8>,
 }
 
 impl<P: Ports> Acpi<P> {
@@ -249,7 +252,7 @@ impl<P: Ports> Acpi<P> {
             }
             todo.extend(aml.children(id).into_iter().rev());
         }
-        Acpi { aml, devices, problems, loaded, controller }
+        Acpi { aml, devices, problems, loaded, controller, pressed: Vec::new() }
     }
 
     /// The ports and event of the embedded controller `id`. One that shares its registers with the firmware's own
@@ -317,9 +320,15 @@ impl<P: Ports> Acpi<P> {
         true
     }
 
-    /// The devices `Notify` named since the last call, with what it said of them: `LID0 0x80`.
+    /// The devices `Notify` named since the last call, with what it said of them: `LID0 0x80`. A button it names as
+    /// pressed is in the next readings.
     pub fn told(&mut self) -> Vec<String> {
         let told = core::mem::take(&mut self.aml.notified);
+        for &(id, what) in &told {
+            // 0x80: pressed. 0x02 is that it woke the machine.
+            let button = match self.devices.iter().find(|d| d.0 == id) { Some((_, Kind::PowerButton)) => wire::BUTTON_POWER, Some((_, Kind::SleepButton)) => wire::BUTTON_SLEEP, _ => continue };
+            if what == 0x80 && !self.pressed.contains(&button) { self.pressed.push(button); }
+        }
         told.iter().map(|&(id, what)| format!("{} {:#x}", self.aml.name(id).trim_end_matches('_'), what)).collect()
     }
 
@@ -344,7 +353,7 @@ impl<P: Ports> Acpi<P> {
 
     /// Evaluates every power device found.
     pub fn readings(&mut self) -> Readings {
-        let mut r = Readings::default();
+        let mut r = Readings { pressed: core::mem::take(&mut self.pressed), ..Readings::default() };
         self.aml.refill(READ_WORK);
         if let Some(ec) = &mut self.aml.hardware().ec { ec.round(); }
         for (path, kind) in self.devices.clone() {
@@ -459,6 +468,7 @@ pub fn telemetry(r: &Readings) -> Vec<(u64, u8, u64, [u8; wire::NAME])> {
     let mut out: Vec<(u64, u8, u64, [u8; wire::NAME])> = Vec::new();
     let mut push = |t: T, i: usize, flags: u64| { if out.len() < wire::TELE_SET_MAX { out.push((t.kind(), i.min(255) as u8, flags, t.encode())); } };
     let mc = |dk: u32| ((dk as i64 - 2732) * 100).clamp(wire::MC_MIN as i64, wire::MC_MAX as i64) as i32;
+    for &which in &r.pressed { push(T::Button { which }, 0, 0); }
     for (i, d) in r.adapters.iter().enumerate() {
         match d.value { Value::Read(online) => push(T::Ac { online }, i, 0), _ => push(T::Ac { online: false }, i, wire::TF_UNREADABLE) }
     }

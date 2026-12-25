@@ -319,6 +319,15 @@ fn events_run_the_firmware_s_methods() {
     assert_eq!(a.told(), ["LID1 0x80", "BAT1 0x80"]);
     assert!(a.event(0x15) && !a.event(0x16));
     assert_eq!(a.told(), ["BAT1 0x80"]);
+    // Buttons are in the readings after they were pressed, once.
+    ec.borrow_mut().events = vec![0x40, 0x41, 0x40];
+    assert!(a.event(7));
+    assert_eq!(a.told(), ["SLB1 0x80", "PWB1 0x80", "SLB1 0x80"]);
+    let r = a.readings();
+    assert_eq!(r.pressed, [wire::BUTTON_SLEEP, wire::BUTTON_POWER]);
+    let sent: Vec<_> = telemetry(&r).iter().filter_map(|t| wire::Telemetry::decode(t.0, &t.3)).filter(|t| matches!(t, wire::Telemetry::Button { .. })).collect();
+    assert_eq!(sent, [wire::Telemetry::Button { which: wire::BUTTON_SLEEP }, wire::Telemetry::Button { which: wire::BUTTON_POWER }]);
+    assert!(a.readings().pressed.is_empty());
     // One that writes to the controller ends there.
     ec.borrow_mut().events = vec![0x30];
     let before = ec.borrow().ram;

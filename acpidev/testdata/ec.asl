@@ -15,6 +15,8 @@ DefinitionBlock ("ec.aml", "SSDT", 2, "AURORA", "ECDEVICE", 1) {
       }
       Method (_Q17) { Notify (LID1, 0x80) }
       Method (_Q20) { Notify (BAT1, 0x80) }
+      Method (_Q40) { Notify (SLB1, 0x80) }
+      Method (_Q41) { Notify (PWB1, 0x80) }
       // Wants to write to the controller: refused, and that is the end of it.
       Method (_Q30) { FANW = 0x7F Notify (BAT1, 0x81) }
     }
@@ -35,6 +37,8 @@ DefinitionBlock ("ec.aml", "SSDT", 2, "AURORA", "ECDEVICE", 1) {
         Return (Local0)
       }
     }
+    Device (SLB1) { Name (_HID, EisaId ("PNP0C0E")) }
+    Device (PWB1) { Name (_HID, EisaId ("PNP0C0C")) }
     Device (LID1) { Name (_HID, EisaId ("PNP0C0D")) Name (_PRW, Package (2) { 0x1B, 4 }) Method (_LID) { Return (^^EC0.LIDS) } }
   }
   Scope (\_GPE) {

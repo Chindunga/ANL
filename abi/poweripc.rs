@@ -165,6 +165,8 @@ pub const KIND_IDLE: u64 = 0; // PreventUserIdleSystemSleep
 pub const KIND_SYSTEM: u64 = 1; // PreventSystemSleep
 pub const KIND_DISPLAY: u64 = 2; // PreventDisplaySleep
 
+pub const BUTTON_POWER: u8 = 1;
+pub const BUTTON_SLEEP: u8 = 2;
 pub const REASON_IDLE: u64 = 0;
 pub const REASON_LID: u64 = 1;
 pub const REASON_BUTTON: u64 = 2;
@@ -234,6 +236,7 @@ pub enum Telemetry {
     Fan { present: bool, rpm: Option<u32> },
     Lid { open: bool },
     /// 1: power button, 2: sleep button.
+    /// A button was pressed ([`BUTTON_POWER`], [`BUTTON_SLEEP`]). An event: it is in one set only.
     Button { which: u8 },
     /// End of a set of `count` records.
     End { count: u8 },
@@ -488,7 +491,7 @@ pub fn reason_text(r: u64) -> &'static str {
     match r {
         REASON_IDLE => "idle",
         REASON_LID => "lid closed",
-        REASON_BUTTON => "power button",
+        REASON_BUTTON => "sleep button",
         REASON_BATTERY => "low battery",
         REASON_DARK_WAKE => "maintenance wake over",
         _ => "requested",

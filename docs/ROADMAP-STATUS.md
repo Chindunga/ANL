@@ -526,11 +526,10 @@ Step 3: the firmware's AML now runs in `acpid`.
 
 - **Embedded controller and events (2026-12-25).** acpid reads the EC through ports 0x62/0x66; the kernel passes on
   the two commands that read and refuses the rest. The firmware's GPE methods (`_Lxx`, `_Exx`, `_Qxx`) run in acpid,
-  so a lid or battery change is acted on at once. Tested in the `ec` suite with an EC added to QEMU, not on a laptop.
+  so a lid, battery or button is acted on at once. Tested in the `ec` suite with an EC added to QEMU, not on a laptop.
 
 Not yet:
 - methods that write to the EC (some laptops select a battery that way), or use the global lock;
-- buttons that are control-method devices;
 - fan control;
 - `_CST` C-states.
 

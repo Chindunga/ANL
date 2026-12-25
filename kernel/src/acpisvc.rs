@@ -64,6 +64,8 @@ struct Svc {
     tele_at: u64,
     tele_seq: u64,
     tele_new: bool,
+    /// Buttons pressed that powerd has not heard of.
+    pressed: Vec<u8>,
     /// When a set was last passed on.
     tele_sent: u64,
     tele_bad: u64,
@@ -104,7 +106,7 @@ pub fn ec_pio(pid: u32, port: u16, width: u64, write: Option<u64>) -> Option<u64
 static SVC: crate::klock::Mutex<Svc> = crate::klock::Mutex::new(Svc {
     pid: 0, phase: Phase::Off, lines: Vec::new(), pending: Vec::new(), problems: Vec::new(), restarts: 0, answers: 0,
     why: String::new(), ec_asked: None, listening: Vec::new(), fired: Vec::new(), enable: Vec::new(), often: Vec::new(), down_at: 0,
-    tele_pending: Vec::new(), tele_acpid: Vec::new(), tele_at: 0, tele_seq: 0, tele_new: false, tele_sent: 0, tele_bad: 0, injected: Vec::new(),
+    tele_pending: Vec::new(), tele_acpid: Vec::new(), tele_at: 0, tele_seq: 0, tele_new: false, pressed: Vec::new(), tele_sent: 0, tele_bad: 0, injected: Vec::new(),
 });
 
 /// One `tele <kind> <index> <flags> <hex payload>` line, checked: a record the decoder refuses is dropped.
@@ -126,7 +128,8 @@ fn parse_tele(t: &str) -> Option<Rec> {
 /// with the count record.
 fn merged(s: &Svc) -> Vec<Rec> {
     use crate::pwrport::ipc as w;
-    let mut v: Vec<Rec> = s.tele_acpid.iter().filter(|r| !s.injected.iter().any(|(i, _)| i.0 == r.0 && i.1 == r.1)).copied().collect();
+    let mut v: Vec<Rec> = s.pressed.iter().map(|&which| { let t = w::Telemetry::Button { which }; (t.kind(), 0, 0, t.encode()) }).collect();
+    v.extend(s.tele_acpid.iter().filter(|r| !s.injected.iter().any(|(i, _)| i.0 == r.0 && i.1 == r.1)).copied());
     for (r, _) in &s.injected { v.push(*r); }
     v.truncate(w::TELE_SET_MAX - 1);
     v.push((w::TELE_END, 0, 0, w::Telemetry::End { count: v.len() as u8 }.encode()));
@@ -144,7 +147,26 @@ pub fn take_telemetry() -> Option<(u64, Vec<Rec>, u64)> {
     if !s.tele_new || now.saturating_sub(s.tele_sent) < TELE_PACE_MS { return None; }
     s.tele_new = false;
     s.tele_sent = now;
-    Some((s.tele_seq, merged(&s), s.tele_at))
+    let set = merged(&s);
+    s.pressed.clear();
+    Some((s.tele_seq, set, s.tele_at))
+}
+
+/// A button that is not the kernel's own business: the power button powers off in order ([`take_power_button`]), the
+/// sleep button goes to powerd with the next telemetry.
+fn press(s: &mut Svc, which: u8) {
+    if which == crate::pwrport::ipc::BUTTON_POWER { POWER_BUTTON.store(true, Relaxed); }
+    else if !s.pressed.contains(&which) { s.pressed.push(which); s.tele_new = true; }
+}
+static POWER_BUTTON: AtomicBool = AtomicBool::new(false);
+/// Whether the firmware's methods said that the power button was pressed since the last call.
+pub fn take_power_button() -> bool { POWER_BUTTON.swap(false, Relaxed) }
+/// The chipset's own sleep button was pressed: powerd hears of it.
+pub fn sleep_button() {
+    let mut s = SVC.lock();
+    press(&mut s, crate::pwrport::ipc::BUTTON_SLEEP);
+    s.tele_seq += 1;
+    if s.tele_at == 0 { s.tele_at = now_ms(); }
 }
 
 /// The last set again (a powerd that just started), under a new sequence number.
@@ -153,7 +175,9 @@ pub fn latest_telemetry() -> Option<(u64, Vec<Rec>, u64)> {
     if s.tele_seq == 0 { return None; }
     s.tele_seq += 1;
     s.tele_sent = now_ms();
-    Some((s.tele_seq, merged(&s), s.tele_at))
+    let set = merged(&s);
+    s.pressed.clear();
+    Some((s.tele_seq, set, s.tele_at))
 }
 
 /// Test images: replace a reading (flagged as injected all the way to powerd's status), or clear them all.
@@ -298,7 +322,10 @@ pub fn line(l: &str) {
         return;
     }
     if rest.starts_with("done ") {
-        s.tele_acpid = core::mem::take(&mut s.tele_pending);
+        // Buttons are events: kept apart, so that no set that follows closely takes their place.
+        let (buttons, states) = core::mem::take(&mut s.tele_pending).into_iter().partition(|r| r.0 == crate::pwrport::ipc::TELE_BUTTON);
+        s.tele_acpid = states;
+        for b in &buttons as &Vec<Rec> { press(&mut s, b.3[0]); }
         s.tele_at = now_ms();
         s.tele_seq += 1;
         s.tele_new = true;
