@@ -690,6 +690,26 @@ pub fn applog(text: &str) -> Result<(), Errno> {
     let mut ans = [0u8; 512];
     net_request(&req[..n], &mut ans).map(|_| ())
 }
+/// Something to set about a TCP connection ([`net_set`]). Times are in seconds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NetSet { /** Nothing more will be sent; receiving goes on. */ Finish, /** Small sends go out at once. */ NoDelay(bool), /** 0: off. */ KeepAlive(u32), Timeout(u32) }
+/// Sets something about a TCP connection (ABI 1.28, `CALL_NET_SET`).
+pub fn net_set(c: NetConn, what: NetSet) -> Result<(), Errno> {
+    let (name, value): (&[u8], Option<u32>) = match what {
+        NetSet::Finish => (b"finish", None), NetSet::NoDelay(on) => (b"nodelay", Some(on as u32)),
+        NetSet::KeepAlive(s) => (b"keepalive", Some(s)), NetSet::Timeout(s) => (b"timeout", Some(s)),
+    };
+    let mut req = [0u8; 64];
+    let mut b = [0u8; 20];
+    req[0] = sysabi::CALL_NET_SET;
+    let mut n = 1;
+    let mut add = |t: &[u8]| { n += 1; req[n..n + t.len()].copy_from_slice(t); n += t.len(); };
+    add(dec(c.0 as u64, &mut b));
+    add(name);
+    if let Some(v) = value { add(dec(v as u64, &mut b)); }
+    let mut out = [0u8; 512];
+    net_request(&req[..n], &mut out).map(|_| ())
+}
 /// Closes a connection (TCP sends FIN).
 pub fn net_close(c: NetConn) -> Result<(), Errno> {
     let mut b = [0u8; 20];

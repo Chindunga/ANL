@@ -280,6 +280,50 @@ fn wait() -> i32 {
     0
 }
 
+/// Options and the half-close (ABI 1.28). The sink answers `UPLOAD end` once it sees the end of what is sent, so an
+/// answer shows that the end went out and that receiving went on after it.
+fn options() -> i32 {
+    match net_open("tcp", "10.0.2.2", 7778) {
+        Err(e) => { Line::new().s("nettest: open tcp failed: ").s(e.text()).say(); ok("options on TCP work", false); }
+        Ok(c) => {
+            ok("the connection opens", wait_open(c, 10_000) == NetState::Open);
+            ok("no delay, keep-alive and a time-out are taken", net_set(c, NetSet::NoDelay(true)).is_ok() && net_set(c, NetSet::KeepAlive(1)).is_ok() && net_set(c, NetSet::Timeout(3)).is_ok());
+            ok("a time-out of 0 and one past the limit are refused", net_set(c, NetSet::Timeout(0)) == Err(Errno::Inval) && net_set(c, NetSet::Timeout(3601)) == Err(Errno::Inval));
+            let sent = [&b"UPLOAD end\n"[..], &[pattern(0), pattern(1), pattern(2)], &[pattern(3), pattern(4)]].iter().all(|p| net_send(c, p) == Ok(p.len()));
+            ok("small pieces are sent", sent);
+            // Longer than the time-out with nothing to say: the far end answers the keep-alives, and the connection stays.
+            sleep(5000);
+            let mut b = [0u8; 128];
+            ok("a quiet connection stays open past its time-out", net_recv(c, &mut b) == Ok((0, NetState::Open)));
+            ok("finishing is taken", net_set(c, NetSet::Finish).is_ok());
+            ok("nothing can be sent after it", net_send(c, b"more") == Err(Errno::Pipe));
+            let none = NetReady { conn: c, read: false, write: false, gone: false };
+            let (mut n, mut end) = (0, false);
+            let t0 = uptime_ms();
+            while !end && uptime_ms() - t0 < 10_000 {
+                let _ = net_wait(&[c], true, false, 1000, &mut [none]);
+                match net_recv(c, &mut b[n..]) { Ok((k, st)) => { n += k; end = st != NetState::Open; } Err(_) => break }
+            }
+            ok("the answer to the end arrives", b[..n].starts_with(b"got 5 in ") && b[..n].ends_with(b" whole\n"));
+            let _ = net_close(c);
+            ok("a closed connection takes no options", net_set(c, NetSet::NoDelay(true)) == Err(Errno::BadF));
+        }
+    }
+    // Nobody answers at this address (it is for documentation): the time-out set here ends the attempt, not the 10 s.
+    if let Ok(c) = net_open("tcp", "192.0.2.1", 9) {
+        let t0 = uptime_ms();
+        let set = net_set(c, NetSet::Timeout(1)).is_ok();
+        while uptime_ms() - t0 < 9000 && matches!(net_recv(c, &mut [0; 8]), Ok((_, NetState::Opening))) { sleep(50); }
+        let took = uptime_ms() - t0;
+        Line::new().s("nettest: an attempt without an answer ended after ").u(took).s(" ms").say();
+        ok("a shorter time-out ends an attempt", set && took < 8000);
+        let _ = net_close(c);
+    }
+    if let Ok(c) = net_open("udp", "10.0.2.2", 7777) { ok("a UDP connection takes no options", net_set(c, NetSet::NoDelay(true)) == Err(Errno::Inval)); let _ = net_close(c); }
+    say("nettest: options done\n");
+    0
+}
+
 /// Whether a connection is refused by the package's list (`Acces`); any other outcome is the network's.
 fn outside(proto: &str, host: &str, port: u16) -> bool {
     match net_open(proto, host, port) { Ok(c) => { let _ = net_close(c); false } Err(e) => e == Errno::Acces }
@@ -325,6 +369,7 @@ fn main() -> i32 {
     match words.next() {
         Some("v6") => return v6(),
         Some("wait") => return wait(),
+        Some("options") => return options(),
         Some("upload") => return upload(words.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(65536)),
         Some("perf") => return perf(),
         Some("limits") => return limits(),

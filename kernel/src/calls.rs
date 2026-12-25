@@ -27,7 +27,7 @@ fn net_detail(host: &str, port: &str) -> String {
     if host == "*" { format!("take connections on port {}", plain(port, 5)) } else { format!("{} port {}", plain(host, 60), plain(port, 5)) }
 }
 
-/// `CALL_NET_OPEN`, `CALL_NET_RECV` and `CALL_NET_CLOSE`: (answer line, bytes). App permissions were checked
+/// `CALL_NET_OPEN`, `CALL_NET_RECV`, `CALL_NET_SET` and `CALL_NET_CLOSE`: (answer line, bytes). App permissions were checked
 /// already; the filter and the connection's owner are checked here.
 pub(crate) fn net_call(s: &mut Sess, pid: u32, id: u8, args: &[&str]) -> (String, Vec<u8>) {
     use proc::sysabi::Errno;
@@ -70,6 +70,19 @@ pub(crate) fn net_call(s: &mut Sess, pid: u32, id: u8, args: &[&str]) -> (String
                 Ok((st, d, None)) => (format!("ok {} {}", d.len(), st), d),
                 Err((e, m)) => (net_err(e, &m), Vec::new()),
             }
+        }
+        sysabi::CALL_NET_SET => {
+            use drivers::stack::ipc as ni;
+            let v = || a(2).parse::<u64>().ok();
+            let set = match a(1) {
+                "finish" if args.len() == 2 => Some((ni::SET_FINISH, 0)),
+                "nodelay" => v().filter(|v| *v <= 1).map(|v| (ni::SET_NODELAY, v)),
+                "keepalive" => v().filter(|v| *v <= sysabi::NET_KEEPALIVE_MAX_S).map(|v| (ni::SET_KEEPALIVE, v * 1000)),
+                "timeout" => v().filter(|v| (1..=sysabi::NET_TIMEOUT_MAX_S).contains(v)).map(|v| (ni::SET_TIMEOUT, v * 1000)),
+                _ => None,
+            };
+            let (Some(sid), Some((option, value))) = (num(a(0)), set) else { return (net_err(Errno::Inval, "usage: id, finish | nodelay 0|1 | keepalive s | timeout s"), Vec::new()) };
+            match n.sock_set(pid, sid, option, value) { Ok(()) => (String::from("ok"), Vec::new()), Err((e, m)) => (net_err(e, &m), Vec::new()) }
         }
         _ => {
             let Some(sid) = num(a(0)) else { return (net_err(Errno::Inval, "bad connection id"), Vec::new()) };
@@ -340,9 +353,9 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         return Vec::new();
     }
     let file_call = matches!(id, sysabi::CALL_FLOCK | sysabi::CALL_WATCH | sysabi::CALL_UNWATCH | sysabi::CALL_OPEN | sysabi::CALL_FREAD | sysabi::CALL_CLOSE | sysabi::CALL_LIST | sysabi::CALL_STAT
-        | sysabi::CALL_NET_OPEN | sysabi::CALL_NET_RECV | sysabi::CALL_NET_CLOSE);
+        | sysabi::CALL_NET_OPEN | sysabi::CALL_NET_RECV | sysabi::CALL_NET_SET | sysabi::CALL_NET_CLOSE);
     // Network connections (ABI 1.16): the answer line, and for a receive the raw bytes after it.
-    if deny.is_none() && matches!(id, sysabi::CALL_NET_OPEN | sysabi::CALL_NET_RECV | sysabi::CALL_NET_CLOSE) {
+    if deny.is_none() && matches!(id, sysabi::CALL_NET_OPEN | sysabi::CALL_NET_RECV | sysabi::CALL_NET_SET | sysabi::CALL_NET_CLOSE) {
         let (line, bytes) = net_call(&mut con.s, req.pid, id, &args);
         let mut body = format!("{}\n{}\n{}\n{}\0{}\n", con.s.cwd, con.s.me.name, con.s.me.home, if con.s.me.admin { 1 } else { 0 }, line).into_bytes();
         body.extend_from_slice(&bytes);
@@ -637,7 +650,7 @@ pub(crate) fn net_between(session: &mut Console) {
     let Some(n) = session.s.host.hw.nic.as_mut() else { return };
     n.poll();
     if n.service().is_none() { return; }
-    let net = |c: u8| matches!(c, sysabi::CALL_NET_OPEN | sysabi::CALL_NET_SEND | sysabi::CALL_NET_RECV | sysabi::CALL_NET_CLOSE);
+    let net = |c: u8| matches!(c, sysabi::CALL_NET_OPEN | sysabi::CALL_NET_SEND | sysabi::CALL_NET_RECV | sysabi::CALL_NET_SET | sysabi::CALL_NET_CLOSE);
     for req in proc::take_calls_of(&net, session.shell, usize::MAX) { let _ = serve(session, req); }
     if let Some(n) = session.s.host.hw.nic.as_mut() { n.poll(); }
     session.net_waits_step(arch::idt::TICKS.load(Ordering::Relaxed) * 10);

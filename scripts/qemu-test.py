@@ -6682,6 +6682,14 @@ for pat in ["looking (0 ms) with nothing to read answers 0 at once", "a wait wit
             "more than 60 s is refused", "waiting for neither is refused", "an id never opened shows as gone"]:
     if not re.search(r"nettest: " + re.escape(pat) + r" ok", nt): failures.append(f"nettest wait: {pat}")
 for m in re.finditer(r"nettest: (wait with nothing to read took \d+ ms|wait for the echo took \d+ ms|the answer took \d+ wait\(s\))", nt): print("  " + m.group(1))
+# Socket options and the half-close (ABI 1.28).
+n = q.mark()
+q.run("run nettest options"); wait_for(r"nettest: options done", n, 60)
+nt = log()[n:]
+for pat in ["no delay, keep-alive and a time-out are taken", "a time-out of 0 and one past the limit are refused", "small pieces are sent",
+            "a quiet connection stays open past its time-out", "finishing is taken", "nothing can be sent after it", "the answer to the end arrives",
+            "a closed connection takes no options", "a shorter time-out ends an attempt", "a UDP connection takes no options"]:
+    if not re.search(r"nettest: " + re.escape(pat) + r" ok", nt): failures.append(f"nettest options: {pat}")
 q.run("become admin 0000", r"admin"); time.sleep(1.5)
 q.run("net dns server auto", r"out: [^\n]*back to DHCP")
 q.run("become alice 1111", r"alice"); time.sleep(1.5)

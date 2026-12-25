@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 27;
+pub const ABI_MINOR: u32 = 28;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -484,6 +484,21 @@ pub const CALL_NET_CLOSE: u8 = 0xFE;
 /// `Perm` (the filter lacks `ALLOW_NET`), `Pipe` (no network).
 /// (0xFF is the empty probe every program may send to read its session header, so this call sits below the range.)
 pub const CALL_NET_WAIT: u8 = 0xEF;
+/// `CALL_NET_SET` id, option, value (ABI 1.28): sets something about a TCP connection the process opened or took.
+/// Answers `ok`. Options:
+/// - `finish` (no value): nothing more will be sent. What was sent before still goes out, then the far end sees the
+///   end; receiving goes on until it finishes too. A send after this is refused (`Pipe`).
+/// - `nodelay` 1: small sends go out at once instead of waiting for the answer to the one before (0, the start: they
+///   wait).
+/// - `keepalive` seconds (at most 7200; 0, the start: off): asks the far end after so long without a word from it.
+///   With no answer for `timeout`, the connection is `closed`.
+/// - `timeout` seconds (1 to 3600; 10 at the start): how long the far end may leave something unanswered before the
+///   connection is `closed`.
+///
+/// Errors: `Inval` (another option or value, or not a TCP connection), `BadF`, `Perm`, `Pipe`.
+pub const CALL_NET_SET: u8 = 0xEE;
+pub const NET_KEEPALIVE_MAX_S: u64 = 7200;
+pub const NET_TIMEOUT_MAX_S: u64 = 3600;
 pub const NET_WAIT_MAX_MS: u32 = 60_000;
 pub const NET_OPEN_MAX: usize = 8;
 pub const NET_SOCKS_MAX: usize = 32;

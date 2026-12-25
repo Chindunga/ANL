@@ -650,6 +650,12 @@ impl Net {
         Ok((st, d, from))
     }
 
+    /// `CALL_NET_SET`: `option` is one of `ipc::SET_*`.
+    pub fn sock_set(&mut self, pid: u32, id: u32, option: u64, value: u64) -> Result<(), (sysabi::Errno, String)> {
+        self.owned(pid, id)?;
+        self.ask(ipc::OP_SOCK_SET, [id as u64, option, value], &[], 1000).map(|_| ()).map_err(|e| (if e.contains("not a TCP") { sysabi::Errno::Inval } else { sysabi::Errno::Pipe }, e))
+    }
+
     pub fn sock_close(&mut self, pid: u32, id: u32) -> Result<(), (sysabi::Errno, String)> {
         self.owned(pid, id)?;
         self.socks.retain(|s| *s != (id, pid));

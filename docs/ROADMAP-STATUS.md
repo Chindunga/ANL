@@ -736,8 +736,9 @@ Before this the socket calls only polled, so a program looped on `net_recv` with
   - ids that are closed or were never opened;
   - bad arguments.
 
-With this, programs have TCP and UDP clients, listeners, IPv4, IPv6, names and blocking waits. There are no
-socket options (time-outs, keep-alive, no-delay) and no half-close.
+With this, programs have TCP and UDP clients, listeners, IPv4, IPv6, names and blocking waits. Since ABI 1.28
+(2026-12-25) `CALL_NET_SET` sets a TCP connection's time-out, keep-alive and no-delay, and finishes sending while
+receiving goes on (a half-close). A send after the end is refused; before, it answered 0 bytes for ever.
 
 ### Fragments, loss, retransmission and time-outs (2026-12-22)
 

@@ -92,7 +92,7 @@ pub fn pid() -> u32 { PORT.lock().pid }
 
 /// The account `printd`'s network calls run under: it has no other calls (no files, no person behind it).
 pub fn net_account(uid: u32, pid: u32, id: u8) -> Option<aush::users::Account> {
-    let net = matches!(id, sysabi::CALL_NET_OPEN | sysabi::CALL_NET_SEND | sysabi::CALL_NET_RECV | sysabi::CALL_NET_CLOSE | sysabi::CALL_NET_WAIT);
+    let net = matches!(id, sysabi::CALL_NET_OPEN | sysabi::CALL_NET_SEND | sysabi::CALL_NET_RECV | sysabi::CALL_NET_CLOSE | sysabi::CALL_NET_WAIT | sysabi::CALL_NET_SET);
     (net && uid == PRINT_UID && pid != 0 && pid == self::pid()).then(|| aush::users::Account {
         uid: PRINT_UID, name: String::from("print"), admin: false, pin: String::new(), home: String::from("/"), vault: None,
     })

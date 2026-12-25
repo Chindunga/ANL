@@ -661,6 +661,7 @@ impl Net {
             None => {
                 let s = self.sockets.get_mut::<tcp::Socket>(h);
                 if !s.is_open() { return Err(String::from("the connection is closed")); }
+                if !s.may_send() && !matches!(s.state(), tcp::State::SynSent | tcp::State::SynReceived) { return Err(String::from("sending is finished")); }
                 if s.can_send() { s.send_slice(data).unwrap_or(0) } else { 0 }
             }
         };
@@ -717,6 +718,23 @@ impl Net {
                 Ok((st, data, 0, 0))
             }
         }
+    }
+
+    fn sock_set(&mut self, id: u32, option: u64, value: u64) -> Result<(), String> {
+        let a = &self.apps[self.app(id)?];
+        if a.udp.is_some() || a.any || a.listen.is_some() { return Err(String::from("not a TCP connection")); }
+        let s = self.sockets.get_mut::<tcp::Socket>(a.h);
+        match option {
+            // Before it is open there is nothing to finish, and smoltcp would drop the connection.
+            ipc::SET_FINISH if matches!(s.state(), tcp::State::SynSent | tcp::State::SynReceived) => return Err(String::from("the connection is not open yet")),
+            ipc::SET_FINISH => s.close(),
+            ipc::SET_NODELAY => s.set_nagle_enabled(value == 0),
+            ipc::SET_KEEPALIVE => s.set_keep_alive((value > 0).then(|| Duration::from_millis(value))),
+            ipc::SET_TIMEOUT => s.set_timeout(Some(Duration::from_millis(value.max(1)))),
+            _ => return Err(String::from("unknown option")),
+        }
+        self.poll();
+        Ok(())
     }
 
     /// Closes a program's connection: TCP sends FIN and lingers briefly, UDP goes at once.
@@ -1099,6 +1117,7 @@ impl Net {
             ipc::OP_SOCK_SEND => self.sock_send(a as u32, &payload).map(|n| (n as u64, 0, 0, Vec::new())),
             ipc::OP_SOCK_RECV => self.sock_recv(a as u32, b as usize, c != 0).map(|(st, d, nid, peer)| (st, nid, peer, d)),
             ipc::OP_SOCK_LISTEN => self.sock_listen(a, c as u16).map(|id| (id as u64, 0, 0, Vec::new())),
+            ipc::OP_SOCK_SET => self.sock_set(a as u32, b, c).map(|_| (0, 0, 0, Vec::new())),
             ipc::OP_SOCK_CLOSE => { self.sock_close(a as u32); Ok((0, 0, 0, Vec::new())) }
             ipc::OP_SOCK_POLL => {
                 self.poll();
