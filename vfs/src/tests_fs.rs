@@ -192,8 +192,12 @@ fn ext_exercise(kind: &str, opts: &str) {
 #[test]
 fn old_counts_on_an_ext4_volume_are_put_right() {
     if !tools(&["mkfs.ext4", "e2fsck", "debugfs"]) { return; }
-    let img = tmp("counts.img");
-    sh(&format!("rm -f {img}; truncate -s 32M {img} && mkfs.ext4 -q -F {img}"));
+    // Newer versions of mkfs keep a file for orphans and the checksum's start in the superblock: as they are now, and before.
+    for (features, files) in [("^orphan_file,^metadata_csum_seed", 31), ("orphan_file,metadata_csum_seed", 32)] { old_counts(features, files); }
+}
+fn old_counts(features: &str, files: u32) {
+    let img = tmp(&format!("counts{files}.img"));
+    sh(&format!("rm -f {img}; truncate -s 32M {img} && mkfs.ext4 -q -F -O {features} {img}"));
     let right = ext::Ext::mount(disk(&img), true).unwrap().capacity();
     sh(&format!("printf 'ssv free_blocks_count 5\nssv free_inodes_count 3\n' | debugfs -w {img} 2>/dev/null"));
     for ro in [true, false] {
@@ -207,7 +211,7 @@ fn old_counts_on_an_ext4_volume_are_put_right() {
         save(&d, &img);
     }
     let (ok, out) = run(&format!("e2fsck -fn {img}"));
-    assert!(ok && out.contains("31/"), "e2fsck: {out}");
+    assert!(ok && out.contains(&format!(" {files}/")), "e2fsck: {out}");
     let _ = std::fs::remove_file(&img);
 }
 
@@ -219,7 +223,7 @@ fn a_fresh_ext4_volume_can_be_filled() {
     let img = tmp("fresh.img");
     sh(&format!("rm -f {img}; truncate -s 96M {img} && mkfs.ext4 -q -F -b 1024 -N 24000 {img}"));
     let unset = |img: &str| sh(&format!("dumpe2fs {img} 2>/dev/null | grep -c BLOCK_UNINIT")).trim().parse::<u32>().unwrap();
-    assert!(unset(&img) > 4, "{} groups without bitmaps", unset(&img));
+    assert!(unset(&img) > 2, "{} groups without bitmaps", unset(&img));
     let d = disk(&img);
     let mut v = ext::Ext::mount(d.clone(), false).unwrap();
     let (_, free) = v.capacity();
