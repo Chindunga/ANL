@@ -1,8 +1,8 @@
 //! The ACPI power-device daemon: batteries, AC adapters, lids, fans and thermal zones, read outside the kernel.
 //!
 //! The firmware describes these devices in AML, which has to be run to get a reading. A bug in an AML
-//! interpreter, or hostile AML, must not reach ring 0, so the interpreter (the `acpidev` crate, on rust-osdev's
-//! `aml`) runs here. The kernel starts this program with the console, memory and messages only. It hands
+//! interpreter, or hostile AML, must not reach ring 0, so the interpreter (the `acpidev` crate's own, with every
+//! limit an error) runs here. The kernel starts this program with the console, memory and messages only. It hands
 //! over the DSDT and SSDTs and reads back text lines. The protocol is in `abi/acpiipc.rs`.
 #![no_std]
 #![no_main]

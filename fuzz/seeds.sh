@@ -4,7 +4,7 @@
 # shell lines from the tests. Run from the repository root after `scripts/build-media.sh`.
 set -euo pipefail
 C=fuzz/corpus; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-mkdir -p $C/fs_image $C/packages $C/media $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/net $C/print $C/wifi
+mkdir -p $C/fs_image $C/packages $C/media $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/net $C/print $C/wifi $C/aml
 sel() { { printf "\\x$(printf %02x "$1")"; cat "$2"; } > "$3"; }
 # File systems (first byte: 0 scan, 1 FAT12, 2 FAT16, 3 FAT32, 4 exFAT, 5 ext, 6 NTFS, 7 ISO, 8 AuraFS, 9 APFS).
 truncate -s 1M $T/f12; mkfs.fat -F 12 $T/f12 >/dev/null; MTOOLS_SKIP_CHECK=1 mmd -i $T/f12 ::/d; echo hi > $T/hi; MTOOLS_SKIP_CHECK=1 mcopy -i $T/f12 $T/hi ::/d/hi.txt
@@ -93,6 +93,23 @@ PY
 # ACPI tables (a complete small set) and the desktop's messages.
 cargo run -q --manifest-path fuzz/Cargo.toml --example acpi_seed -- $C/acpi/seed
 cargo run -q --manifest-path fuzz/Cargo.toml --example deskipc_seed -- $C/deskipc
+# Firmware bytecode: the test tables, and QEMU's own DSDT, read out of a machine that has just started.
+aml() { python3 - "$1" "$2" <<'PY'
+import struct, sys
+b = open(sys.argv[1], "rb").read()[36:]
+open(sys.argv[2], "wb").write(struct.pack("<H", min(len(b), 65535)) + b)
+PY
+}
+for f in acpidev/testdata/*.aml; do aml $f $C/aml/$(basename $f .aml); done
+(sleep 4; printf 'pmemsave 0 0x8000000 "%s/mem"\nquit\n' $T) | timeout 30 qemu-system-x86_64 -M q35 -m 128 -display none -monitor stdio -nodefaults >/dev/null 2>&1 || true
+python3 - $T/mem $T/dsdt <<'PY' && aml $T/dsdt $C/aml/qemu
+import re, struct, sys
+d = open(sys.argv[1], "rb").read()
+for m in re.finditer(b"DSDT", d):
+    n = struct.unpack_from("<I", d, m.start() + 4)[0]; t = d[m.start():m.start() + n]
+    if 36 < n < 65536 and sum(t) & 255 == 0: open(sys.argv[2], "wb").write(t); sys.exit(0)
+sys.exit("no DSDT in the machine's memory")
+PY
 # USB descriptors: a keyboard and a mass-storage configuration (first byte picks the parser).
 python3 - "$C/usb" <<'PY'
 import os, sys

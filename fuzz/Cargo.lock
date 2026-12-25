@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "acpidev"
+version = "0.1.0"
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -109,6 +113,7 @@ version = "0.1.0"
 name = "aurora-fuzz"
 version = "0.0.0"
 dependencies = [
+ "acpidev",
  "apppkg",
  "aurafs",
  "aurora-crypto",

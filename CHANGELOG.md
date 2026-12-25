@@ -7,6 +7,8 @@
 - Screen reader: the sound card stops after the last word. It ran on silently, sometimes for 30 s, unless its position happened to be read exactly at the end of a page.
 - Kernel: a rare hang is fixed. The timer tick could wait for the heap's lock while the kernel task it had stopped held it, when a program waited for a priority-inheritance lock or for a child. Test images now count heap use in such ticks.
 - Scheduler: a request from one processor for another to switch programs got lost whenever the first still held the scheduler's lock, which was nearly always. The other now waits for it for up to 0.1 ms. Woken programs get their processor at once instead of at its next tick; a call to the system service takes 0.8 ms instead of 3.
+- Batteries, lids and temperatures: a new interpreter for the firmware's bytecode. It knows the operators laptops use, answers as ACPICA does in 120 tests, and one bad method or table block no longer costs all readings.
+- Fuzzing: a target for that bytecode, and a weekly run of every target.
 - AuraFS: the journal has a second checksum. The first did not notice changed inodes, so a drive that ignores a flush could have replayed a mixed journal.
 - AuraFS: a save needs four disk flushes instead of five.
 - AuraFS: tests cut the power inside random operations, and again during the recovery.

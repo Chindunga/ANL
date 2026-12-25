@@ -3,34 +3,31 @@
 //! The firmware describes batteries (`PNP0C0A`), AC adapters (`ACPI0003`), lids (`PNP0C0D`), fans
 //! (`PNP0C0B`), power and sleep buttons (`PNP0C0C`, `PNP0C0E`) and thermal zones in its DSDT and SSDTs, as
 //! AML: bytecode that has to be run to answer "how full is the battery" (`_BST`) or "how hot is it"
-//! (`_TMP`). This crate loads the tables into the [`aml`] interpreter (rust-osdev), finds those devices and
-//! evaluates their methods.
+//! (`_TMP`). This crate loads the tables into its interpreter ([`aml`]), finds those devices and evaluates
+//! their methods.
 //!
 //! It runs inside `acpid`, a ring-3 process that the kernel gives the tables and nothing else: no I/O
-//! ports, no physical memory, no PCI configuration space. The interpreter's [`Handler`] therefore refuses
-//! every hardware access (reads give 0, writes are dropped) and counts it. A reading whose methods touched
-//! hardware is not trusted: on most laptops `_BST` reads the embedded controller, and those batteries show
-//! as "needs the embedded controller" until acpid is given the EC ports. A method that keeps polling
-//! hardware (a loop waiting for a status bit) ends the process once [`HARDWARE_LIMIT`] accesses are made,
-//! and the kernel restarts it.
+//! ports, no physical memory, no PCI configuration space. Every hardware access is therefore refused, which
+//! ends the evaluation that made it. On most laptops `_BST` reads the embedded controller, and those batteries
+//! show as "needs the embedded controller" until acpid is given the EC ports. The other devices still read.
 #![no_std]
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
-use aml::value::Args;
-use aml::{AmlContext, AmlName, AmlValue, DebugVerbosity, Handler, LevelType};
-use core::sync::atomic::{AtomicU32, Ordering};
+use aml::{Aml, Hardware, Id};
+
+pub mod aml;
 
 #[path = "../../abi/poweripc.rs"]
 #[allow(dead_code)]
 pub mod wire;
 
-/// Hardware accesses after which evaluation stops (a method waiting on hardware that will never answer).
-pub const HARDWARE_LIMIT: u32 = 100_000;
+/// Work (`Aml::refill`) for loading the tables, and for reading every device once. A table of 500 KB takes some
+/// 300,000; the limit keeps what tables can allocate within acpid's heap.
+const LOAD_WORK: u64 = 5_000_000;
+const READ_WORK: u64 = 2_000_000;
 /// Largest number of AML tables taken.
 pub const MAX_TABLES: usize = 64;
 /// Largest number of devices of all kinds reported.
@@ -112,38 +109,10 @@ pub struct Readings {
     pub sleep_buttons: u32,
 }
 
-struct NoHardware { touched: Arc<AtomicU32> }
-
-impl NoHardware {
-    fn touch(&self) {
-        if self.touched.fetch_add(1, Ordering::Relaxed) + 1 >= HARDWARE_LIMIT {
-            panic!("acpidev: AML kept polling hardware ({} accesses); stopping", HARDWARE_LIMIT);
-        }
-    }
-}
-
-impl Handler for NoHardware {
-    fn read_u8(&self, _: usize) -> u8 { self.touch(); 0 }
-    fn read_u16(&self, _: usize) -> u16 { self.touch(); 0 }
-    fn read_u32(&self, _: usize) -> u32 { self.touch(); 0 }
-    fn read_u64(&self, _: usize) -> u64 { self.touch(); 0 }
-    fn write_u8(&mut self, _: usize, _: u8) { self.touch() }
-    fn write_u16(&mut self, _: usize, _: u16) { self.touch() }
-    fn write_u32(&mut self, _: usize, _: u32) { self.touch() }
-    fn write_u64(&mut self, _: usize, _: u64) { self.touch() }
-    fn read_io_u8(&self, _: u16) -> u8 { self.touch(); 0 }
-    fn read_io_u16(&self, _: u16) -> u16 { self.touch(); 0 }
-    fn read_io_u32(&self, _: u16) -> u32 { self.touch(); 0 }
-    fn write_io_u8(&self, _: u16, _: u8) { self.touch() }
-    fn write_io_u16(&self, _: u16, _: u16) { self.touch() }
-    fn write_io_u32(&self, _: u16, _: u32) { self.touch() }
-    fn read_pci_u8(&self, _: u16, _: u8, _: u8, _: u8, _: u16) -> u8 { self.touch(); 0 }
-    fn read_pci_u16(&self, _: u16, _: u8, _: u8, _: u8, _: u16) -> u16 { self.touch(); 0 }
-    fn read_pci_u32(&self, _: u16, _: u8, _: u8, _: u8, _: u16) -> u32 { self.touch(); 0 }
-    fn write_pci_u8(&self, _: u16, _: u8, _: u8, _: u8, _: u16, _: u8) { self.touch() }
-    fn write_pci_u16(&self, _: u16, _: u8, _: u8, _: u8, _: u16, _: u16) { self.touch() }
-    fn write_pci_u32(&self, _: u16, _: u8, _: u8, _: u8, _: u16, _: u32) { self.touch() }
-    fn handle_fatal_error(&self, _: u8, _: u32, _: u64) {}
+struct NoHardware;
+impl Hardware for NoHardware {
+    fn read(&mut self, _: u8, _: u64, _: u32) -> Option<u64> { None }
+    fn write(&mut self, _: u8, _: u64, _: u32, _: u64) -> Option<()> { None }
 }
 
 /// The compressed EISA id of `PNP0C0A` and the like, as AML stores it.
@@ -155,14 +124,13 @@ pub fn eisa(id: &str) -> u64 {
     (((c(0) << 26) | (c(1) << 21) | (c(2) << 16) | hex).swap_bytes()) as u64
 }
 
-fn kind_of_hid(v: &AmlValue) -> Option<Kind> {
+fn kind_of_hid(v: &aml::Value) -> Option<Kind> {
     let id: String = match v {
-        AmlValue::Integer(n) => {
+        aml::Value::Int(n) => {
             [("PNP0C0A", Kind::Battery), ("PNP0C0D", Kind::Lid), ("PNP0C0B", Kind::Fan), ("PNP0C0C", Kind::PowerButton), ("PNP0C0E", Kind::SleepButton)]
                 .iter().find(|(s, _)| eisa(s) == *n).map(|(s, _)| s.to_string())?
         }
-        AmlValue::String(s) => s.clone(),
-        _ => return None,
+        v => v.as_str()?,
     };
     match id.as_str() {
         "PNP0C0A" => Some(Kind::Battery),
@@ -173,14 +141,6 @@ fn kind_of_hid(v: &AmlValue) -> Option<Kind> {
         "PNP0C0E" => Some(Kind::SleepButton),
         _ => None,
     }
-}
-
-/// The last name segment of a path, without its padding (`\_SB_.BAT0` → `BAT0`).
-fn short(path: &AmlName) -> String {
-    let s = path.as_string();
-    let last = s.rsplit('.').next().unwrap_or(&s).trim_start_matches('\\');
-    let t = last.trim_end_matches('_');
-    if t.is_empty() { last.to_string() } else { t.to_string() }
 }
 
 /// Checks an AML table's header (signature, length, checksum) and returns its body.
@@ -196,94 +156,77 @@ pub fn body(table: &[u8]) -> Result<&[u8], String> {
 
 /// The firmware's AML, loaded and searched for power devices.
 pub struct Acpi {
-    ctx: AmlContext,
-    touched: Arc<AtomicU32>,
-    devices: Vec<(AmlName, Kind)>,
-    /// Tables refused or that failed to load, with the reason.
+    aml: Aml<NoHardware>,
+    devices: Vec<(Id, Kind)>,
+    /// Tables refused, and what could not be read of the others, with the reason.
     pub problems: Vec<String>,
+    /// Tables read to their end.
     pub loaded: usize,
 }
 
 impl Acpi {
     /// Loads the DSDT and SSDTs (whole tables, headers included) and finds the power devices.
     pub fn load(tables: &[&[u8]]) -> Acpi {
-        let touched = Arc::new(AtomicU32::new(0));
-        let mut ctx = AmlContext::new(Box::new(NoHardware { touched: touched.clone() }), DebugVerbosity::None);
+        let mut aml = Aml::new(NoHardware);
         let mut problems = Vec::new();
         let mut loaded = 0;
+        aml.refill(LOAD_WORK);
         for (i, t) in tables.iter().take(MAX_TABLES).enumerate() {
             match body(t) {
-                Ok(b) => match ctx.parse_table(b) {
-                    Ok(()) => loaded += 1,
-                    Err(e) => problems.push(format!("table {}: {:?}", i, e)),
-                },
+                Ok(b) => {
+                    if aml.load(t[8], i == 0, b).is_ok() { loaded += 1; }
+                    problems.extend(aml.notes.drain(..).map(|n| format!("table {}: {}", i, n)));
+                }
                 Err(e) => problems.push(format!("table {}: {}", i, e)),
             }
         }
-        let mut found: Vec<(AmlName, Option<AmlName>, bool)> = Vec::new();
-        let hid = AmlName::from_str("_HID").ok();
-        let _ = ctx.namespace.clone().traverse(|path, level| {
-            match level.typ {
-                LevelType::Device => {
-                    if found.len() < MAX_DEVICES * 2 {
-                        let h = hid.as_ref().and_then(|h| h.resolve(path).ok());
-                        found.push((path.clone(), h, false));
-                    }
-                    Ok(true)
-                }
-                LevelType::ThermalZone => { if found.len() < MAX_DEVICES * 2 { found.push((path.clone(), None, true)); } Ok(false) }
-                _ => Ok(true),
-            }
-        });
+        aml.refill(READ_WORK);
         let mut devices = Vec::new();
-        for (path, h, zone) in found {
+        let mut todo = Vec::from([aml::ROOT]);
+        while let Some(id) = todo.pop() {
             if devices.len() >= MAX_DEVICES { break; }
-            if zone { devices.push((path, Kind::Zone)); continue; }
-            let Some(h) = h else { continue };
-            if ctx.namespace.get_by_path(&h).is_err() { continue; }
-            if let Some(k) = ctx.invoke_method(&h, Args::EMPTY).ok().as_ref().and_then(kind_of_hid) { devices.push((path, k)); }
+            match aml.kind(id) {
+                aml::Kind::Zone => { devices.push((id, Kind::Zone)); continue; }
+                aml::Kind::Device => {
+                    let hid = aml.child(id, b"_HID").and_then(|h| aml.eval(h, &[]).ok());
+                    if let Some(k) = hid.as_ref().and_then(kind_of_hid) { devices.push((id, k)); }
+                }
+                aml::Kind::Scope => {}
+                aml::Kind::Other => continue,
+            }
+            todo.extend(aml.children(id).into_iter().rev());
         }
-        Acpi { ctx, touched, devices, problems, loaded }
+        Acpi { aml, devices, problems, loaded }
     }
 
-    pub fn devices(&self) -> &[(AmlName, Kind)] { &self.devices }
+    pub fn devices(&self) -> &[(Id, Kind)] { &self.devices }
 
-    fn call(&mut self, dev: &AmlName, method: &str) -> Option<AmlValue> {
-        let p = AmlName::from_str(method).ok()?.resolve(dev).ok()?;
-        self.ctx.namespace.get_by_path(&p).ok()?;
-        self.ctx.invoke_method(&p, Args::EMPTY).ok()
+    fn call(&mut self, dev: Id, method: &str) -> Option<aml::Value> {
+        let id = self.aml.child(dev, method.as_bytes().try_into().ok()?)?;
+        self.aml.eval(id, &[]).ok()
     }
-
-    fn int(&mut self, dev: &AmlName, method: &str) -> Option<u64> {
-        let v = self.call(dev, method)?;
-        v.as_integer(&self.ctx).ok()
-    }
-
-    fn ints(&mut self, dev: &AmlName, method: &str) -> Option<Vec<Option<u64>>> {
-        match self.call(dev, method)? {
-            AmlValue::Package(items) => Some(items.iter().map(|v| match v { AmlValue::Integer(n) => Some(*n), _ => None }).collect()),
-            _ => None,
-        }
-    }
+    fn int(&mut self, dev: Id, method: &str) -> Option<u64> { self.call(dev, method)?.as_int() }
+    fn ints(&mut self, dev: Id, method: &str) -> Option<Vec<Option<u64>>> { Some(self.call(dev, method)?.items()?.iter().map(aml::Value::as_int).collect()) }
 
     /// `_STA`: present unless the device says otherwise.
-    fn present(&mut self, dev: &AmlName) -> bool { self.int(dev, "_STA").map_or(true, |s| s & 1 != 0) }
+    fn present(&mut self, dev: Id) -> bool { self.int(dev, "_STA").map_or(true, |s| s & 1 != 0) }
 
-    fn read<T>(&mut self, dev: &AmlName, f: impl FnOnce(&mut Self, &AmlName) -> Option<T>) -> Value<T> {
-        let before = self.touched.load(Ordering::Relaxed);
+    fn read<T>(&mut self, dev: Id, f: impl FnOnce(&mut Self, Id) -> Option<T>) -> Value<T> {
+        let before = self.aml.refused;
         let v = f(self, dev);
-        if self.touched.load(Ordering::Relaxed) != before { return Value::NeedsHardware; }
+        if self.aml.refused != before { return Value::NeedsHardware; }
         v.map_or(Value::Failed, Value::Read)
     }
 
     /// Evaluates every power device found.
     pub fn readings(&mut self) -> Readings {
         let mut r = Readings::default();
+        self.aml.refill(READ_WORK);
         for (path, kind) in self.devices.clone() {
-            let name = short(&path);
+            let name = self.aml.name(path).trim_end_matches('_').to_string();
             match kind {
                 Kind::Battery => {
-                    let value = self.read(&path, |a, p| {
+                    let value = self.read(path, |a, p| {
                         let mut b = Battery { present: a.present(p), ..Default::default() };
                         if !b.present { return Some(b); }
                         let known = |v: Option<&Option<u64>>| v.copied().flatten().filter(|&n| n != UNKNOWN && n <= u32::MAX as u64).map(|n| n as u32);
@@ -303,13 +246,13 @@ impl Acpi {
                     });
                     r.batteries.push(Device { name, value });
                 }
-                Kind::Adapter => { let value = self.read(&path, |a, p| a.int(p, "_PSR").map(|v| v != 0)); r.adapters.push(Device { name, value }); }
-                Kind::Lid => { let value = self.read(&path, |a, p| a.int(p, "_LID").map(|v| v != 0)); r.lids.push(Device { name, value }); }
-                Kind::Fan => { let value = self.read(&path, |a, p| Some(a.present(p))); r.fans.push(Device { name, value }); }
+                Kind::Adapter => { let value = self.read(path, |a, p| a.int(p, "_PSR").map(|v| v != 0)); r.adapters.push(Device { name, value }); }
+                Kind::Lid => { let value = self.read(path, |a, p| a.int(p, "_LID").map(|v| v != 0)); r.lids.push(Device { name, value }); }
+                Kind::Fan => { let value = self.read(path, |a, p| Some(a.present(p))); r.fans.push(Device { name, value }); }
                 Kind::PowerButton => r.power_buttons += 1,
                 Kind::SleepButton => r.sleep_buttons += 1,
                 Kind::Zone => {
-                    let value = self.read(&path, |a, p| {
+                    let value = self.read(path, |a, p| {
                         let temp = a.int(p, "_TMP").filter(|&t| t > 0 && t < 10_000)? as u32;
                         let ok = |t: Option<u64>| t.filter(|&t| t > 0 && t < 10_000).map(|t| t as u32);
                         Some(Zone { temp, passive: ok(a.int(p, "_PSV")), critical: ok(a.int(p, "_CRT")) })

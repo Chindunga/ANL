@@ -170,7 +170,13 @@ zero. Regression tests for each case run in the release gate (`fuzz` crate tests
 `scripts/fuzz.sh` runs a campaign over every target; the last one is recorded in
 [SECURITY-REVIEW.md](SECURITY-REVIEW.md).
 
-Not yet: a schedule. Campaigns are started by hand, not continuously, and there are no coverage trend records.
+Since 2026-12-25:
+- The `aml` target runs the firmware's bytecode, with hardware refused and with hardware that answers.
+- `.github/workflows/fuzz.yml` runs every target each week and on request. It keeps the corpora and each run's
+  coverage between runs, shows how the coverage of a target moved in its summary, and keeps the input of a failure. GitHub starts scheduled workflows
+  from the default branch only, so the schedule begins once this is on `main`.
+
+Not yet: continuous campaigns.
 
 ## Phase 2 §7.2 — Driver and process capabilities (inspection)
 
@@ -497,10 +503,9 @@ Where each step stands:
 
 Step 3: the firmware's AML now runs in `acpid`.
 - **Isolation.** acpid is a ring-3 process with console, memory and messages only (uid 907). It runs the
-  `acpidev` crate, on the `aml` interpreter from rust-osdev. The kernel copies the DSDT and SSDTs to it and
-  keeps the lines it prints. The interpreter's hardware handler refuses everything. Readings whose methods
-  need hardware are reported as "needs the embedded controller (not read)", never made up. A method that
-  polls hardware forever ends acpid. The kernel ends an acpid that does not answer within 10 s and restarts
+  `acpidev` crate, whose interpreter is `acpidev/src/aml.rs` (until 2026-12-25 the `aml` crate). The kernel copies the DSDT and SSDTs to it and
+  keeps the lines it prints. The interpreter's hardware is refused. Readings whose methods
+  need it are reported as "needs the embedded controller (not read)", never made up. The kernel ends an acpid that does not answer within 10 s and restarts
   it up to 3 times.
 - **Readings.** `power status` lists the readings: battery charge, rate, capacity and voltage; AC adapter
   state; lid state; fans; thermal zones with their passive and critical points. Model and serial strings
@@ -510,10 +515,11 @@ Step 3: the firmware's AML now runs in `acpid`.
 - **Tests.** In QEMU, the test images add an SSDT (`scripts/mk-power-ssdt.py`, assembled without iasl) with
   one of each device. The `acpi` suite checks every reading. acpid loads QEMU's own DSDT too: "loaded 2 of
   2 table(s), 6 power device(s)". hwcheck's power category now passes in the main suite. The host tests
-  (`cargo test -p acpidev`, 9 tests) cover:
+  (`cargo test -p acpidev`) cover:
   - the readings;
   - a battery behind the EC;
-  - a method that polls hardware forever;
+  - every AML operator, 120 methods compared with ACPICA (`scripts/aml-compare.py`);
+  - code that polls hardware, never ends, nests without end or asks for huge objects;
   - bad and random tables;
   - the actions;
   - mAh batteries.
@@ -522,8 +528,7 @@ Not yet:
 - embedded-controller access for acpid (a narrow port grant for 0x62/0x66, so laptop batteries read);
 - AML GPE event-method execution (`_Lxx`/`_Exx`) and event-specific lid/battery notifications. The kernel currently disables an unhandled GPE and kicks acpid for an early full refresh; the 30 s poll remains the fallback;
 - fan control;
-- `_CST` C-states;
-- a fuzz target for the AML path.
+- `_CST` C-states.
 
 ## Phase 5 §10.1 — Networking: the application socket API
 

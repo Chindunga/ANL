@@ -56,10 +56,11 @@ fn a_battery_behind_the_embedded_controller_is_not_trusted() {
 }
 
 #[test]
-#[should_panic(expected = "kept polling hardware")]
-fn a_method_polling_hardware_forever_is_stopped() {
-    let mut a = Acpi::load(&[EC_POLL]);
-    let _ = a.readings();
+fn a_method_polling_hardware_costs_only_its_own_device() {
+    let mut a = Acpi::load(&[POWER, EC_POLL]);
+    let r = a.readings();
+    assert_eq!(r.batteries.iter().find(|d| d.name == "BAT1").unwrap().value, Value::NeedsHardware);
+    assert!(matches!(r.batteries.iter().find(|d| d.name == "BAT0").unwrap().value, Value::Read(_)));
 }
 
 #[test]
@@ -92,7 +93,7 @@ fn garbage_after_a_valid_header_does_not_panic() {
             t[4..8].copy_from_slice(&n.to_le_bytes());
             t[9] = 0;
             t[9] = 0u8.wrapping_sub(t.iter().fold(0u8, |a, &b| a.wrapping_add(b)));
-            let _ = std::panic::catch_unwind(|| { let mut a = Acpi::load(&[&t]); let _ = a.readings(); });
+            let _ = Acpi::load(&[&t]).readings();
         }
     }
 }
@@ -150,4 +151,106 @@ fn unreadable_devices_are_flagged_not_invented() {
     let recs = telemetry(&r);
     assert_eq!(recs.len(), 3);
     assert!(recs[..2].iter().all(|r| r.2 == wire::TF_UNREADABLE));
+}
+
+/// The interpreter on a memory that starts as zeros.
+#[derive(Default)]
+struct Plain(alloc::collections::BTreeMap<(u8, u64), u8>);
+impl aml::Hardware for Plain {
+    fn read(&mut self, s: u8, at: u64, bits: u32) -> Option<u64> { Some((0..bits as u64 / 8).rev().fold(0, |a, i| a << 8 | *self.0.get(&(s, at + i)).unwrap_or(&0) as u64)) }
+    fn write(&mut self, s: u8, at: u64, bits: u32, v: u64) -> Option<()> { for i in 0..bits as u64 / 8 { self.0.insert((s, at + i), (v >> (i * 8)) as u8); } Some(()) }
+}
+fn show(v: &aml::Value) -> String {
+    match v {
+        aml::Value::Int(n) => format!("{:X}", n),
+        aml::Value::Str(_) => format!("{:?}", v.as_str().unwrap()),
+        aml::Value::Buf(b) => format!("<{}>", b.borrow().iter().map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join(" ")),
+        aml::Value::Pkg(_) => format!("({})", v.items().unwrap().iter().map(show).collect::<Vec<_>>().join(", ")),
+        aml::Value::None => "none".into(),
+        _ => "ref".into(),
+    }
+}
+
+/// Every operator, against the answers of ACPICA, the reference implementation (scripts/aml-compare.py makes them).
+#[test]
+fn operators_answer_as_acpica_does() {
+    let table: &[u8] = include_bytes!("../testdata/ops.aml");
+    let mut a = Aml::new(Plain::default());
+    a.refill(1_000_000);
+    a.load(table[8], true, &table[36..]).unwrap();
+    assert!(a.notes.is_empty(), "{:?}", a.notes);
+    let mut n = 0;
+    for line in include_str!("../testdata/ops.txt").lines() {
+        let (name, want) = line.split_once(' ').unwrap();
+        let id = a.find(aml::ROOT, &aml::Name::new(name)).unwrap();
+        a.refill(100_000);
+        let got = a.eval(id, &[]).map_or("error".into(), |v| show(&v));
+        assert_eq!(got, want, "{}", name);
+        n += 1;
+    }
+    assert!(n >= 120);
+}
+
+/// A table of these bytes, run to the end of its limits.
+fn run(code: &[u8], budget: u64) -> (Result<(), aml::Error>, Aml<Plain>) {
+    let mut a = Aml::new(Plain::default());
+    a.refill(budget);
+    let r = a.load(2, true, code);
+    (r, a)
+}
+
+#[test]
+fn code_that_never_ends_or_nests_without_end_is_stopped() {
+    // Method (AAAA) { While (One) {} }, and Method (AAAA) { AAAA () }.
+    let (_, mut a) = run(b"\x14\x09AAAA\x00\xA2\x02\x01", 1000);
+    let id = a.find(aml::ROOT, &aml::Name::new("AAAA")).unwrap();
+    assert_eq!(a.eval(id, &[]).unwrap_err(), aml::Error::Budget);
+    let (_, mut a) = run(b"\x14\x0AAAAA\x00AAAA", 100_000);
+    let id = a.find(aml::ROOT, &aml::Name::new("AAAA")).unwrap();
+    a.refill(100_000);
+    assert_eq!(a.eval(id, &[]).unwrap_err(), aml::Error::Depth);
+    // A buffer of 4 GiB, and terms in terms in terms.
+    assert_eq!(run(b"\x08BUF0\x11\x06\x0C\xFF\xFF\xFF\xFF", 1000).0, Err(aml::Error::Size));
+    let mut deep = vec![0x92u8; 5000];
+    deep.push(0);
+    assert_eq!(run(&deep, 100_000).0, Err(aml::Error::Depth));
+}
+
+#[test]
+fn a_mistake_in_one_device_does_not_cost_the_others() {
+    // Device (BAD0) { 0xF0 }, Device (GOOD) { Name (VAL, 5) }.
+    let (r, a) = run(b"\x5B\x82\x06BAD0\xF0\x5B\x82\x0CGOOD\x08VAL_\x0A\x05", 1000);
+    assert_eq!(r, Ok(()));
+    assert_eq!(a.notes.len(), 1, "{:?}", a.notes);
+    assert!(a.find(aml::ROOT, &aml::Name::new("\\GOOD.VAL")).is_some());
+}
+
+#[test]
+fn a_package_cannot_hold_itself() {
+    // Name (PKG, Package (1) {}), Method (LOOP) { Index (PKG, 0) = Index (PKG, 0); PKG [0] = PKG (over and over) }.
+    let (_, mut a) = run(b"\x08PKG_\x12\x02\x01\x14\x21LOOP\x00\x70\x88PKG_\x00\x00\x88PKG_\x00\x00\x70PKG_\x88PKG_\x00\x00", 10_000);
+    let id = a.find(aml::ROOT, &aml::Name::new("LOOP")).unwrap();
+    let mut last = Ok(());
+    for _ in 0..100 { a.refill(100_000); last = a.eval(id, &[]).map(|_| ()); }
+    assert_eq!(last, Err(aml::Error::Depth));
+}
+
+/// acpid runs the interpreter on a stack of 1 MiB. The deepest nesting must fit in half of it, whatever nests: here
+/// with the larger frames of a test build.
+#[test]
+fn the_deepest_nesting_fits_the_stack() {
+    // While (One) { ... } in itself, If in itself, and a method that calls itself from a buffer's size.
+    let nest = |op: u8| {
+        let mut c = vec![0xA5u8];
+        for _ in 0..200 { let n = c.len() + 1 + 2; let mut o = vec![op, 0x40 | (n & 0xF) as u8, (n >> 4) as u8, 1]; o.append(&mut c); c = o; }
+        c
+    };
+    let call = b"\x14\x10LOOP\x00\xA4\x72\x11\x05LOOP\x00\x00".to_vec();
+    for code in [nest(0xA0), nest(0xA2), vec![0x80; 5000], [vec![0x88; 5000], vec![0]].concat(), call] {
+        std::thread::Builder::new().stack_size(512 << 10).spawn(move || {
+            let (r, mut a) = run(&code, 1_000_000);
+            let e = match a.find(aml::ROOT, &aml::Name::new("LOOP")) { Some(id) => { a.refill(1_000_000); a.eval(id, &[]).unwrap_err() } None => r.err().or(a.notes.first().map(|n| { assert!(n.contains("Depth"), "{}", n); aml::Error::Depth })).unwrap() };
+            assert_eq!(e, aml::Error::Depth);
+        }).unwrap().join().unwrap();
+    }
 }

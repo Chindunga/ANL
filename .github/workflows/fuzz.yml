@@ -1,0 +1,134 @@
+name: Fuzzing
+
+# Every fuzz target, each week (docs/SECURITY-REVIEW.md). The corpora and the coverage of each run are kept in the
+# cache, so a run goes on from the last one. A change to the fuzz crate gets a short run on its branch.
+# GitHub starts the schedule, and "Run workflow", only for the copy of this file on the default branch.
+
+on:
+  schedule:
+    - cron: "23 1 * * 0"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds per target"
+        default: "480"
+  push:
+    branches:
+      - "claude/**"
+    paths:
+      - "fuzz/**"
+      - "scripts/fuzz.sh"
+      - ".github/workflows/fuzz.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+# Pinned: see qemu-smoke.yml.
+env:
+  RUSTUP_TOOLCHAIN: nightly-2026-12-20
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.group }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: files
+            targets: fs_image packages media elf shell
+          - group: devices-and-network
+            targets: tpm2 dns wireguard acpi usb deskipc net print wifi aml
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y dosfstools mtools fdisk e2fsprogs ffmpeg ovmf qemu-system-x86
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-20
+          components: rust-src
+          targets: x86_64-unknown-none
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo fuzz --version || cargo install --locked cargo-fuzz
+
+      - name: Every target is in a group
+        run: |
+          listed=$(sed -n 's/^ *targets: \([a-z].*[a-z0-9_]\)$/\1/p' .github/workflows/fuzz.yml | tr ' ' '\n' | grep -v x86_64 | sort)
+          there=$(sed -n 's/^path = "fuzz_targets\/\(.*\)\.rs"$/\1/p' fuzz/Cargo.toml | sort)
+          diff <(echo "$listed") <(echo "$there")
+
+      - name: Corpora of the last run
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            fuzz/corpus
+            fuzz/trend.tsv
+          key: fuzz-corpus-${{ matrix.group }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.group }}-
+
+      # The seeds hold signed programs and packages, so they need a media build.
+      - name: Seeds
+        run: |
+          TEST_SERIAL=1 bash scripts/build-media.sh
+          bash fuzz/seeds.sh
+
+      - name: Fuzz
+        run: bash scripts/fuzz.sh ${{ github.event_name == 'push' && '60' || inputs.seconds || '480' }} ${{ matrix.targets }}
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "| Day | Commit | Target | Result | Seconds | Runs | Edges | Inputs |"
+            echo "|---|---|---|---|---|---|---|---|"
+            for t in ${{ matrix.targets }}; do awk -F'\t' -v t="$t" '$3 == t' fuzz/trend.tsv | tail -8 | sed 's/\t/ | /g; s/^/| /; s/$/ |/'; done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Only the inputs that add coverage are kept, so the corpora do not grow without end.
+      - name: Reduce the corpora
+        if: success()
+        run: |
+          for t in ${{ matrix.targets }}; do
+            mkdir -p "fuzz/small/$t"
+            timeout 600 "fuzz/target/x86_64-unknown-linux-gnu/release/$t" -merge=1 -max_len=4300000 -rss_limit_mb=3000 "fuzz/small/$t" "fuzz/corpus/$t" > /dev/null 2>&1 \
+              && rm -rf "fuzz/corpus/$t" && mv "fuzz/small/$t" "fuzz/corpus/$t" && echo "$t: $(ls "fuzz/corpus/$t" | wc -l) inputs" || echo "$t: kept as it is"
+          done
+
+      - name: Keep the corpora
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            fuzz/corpus
+            fuzz/trend.tsv
+          key: fuzz-corpus-${{ matrix.group }}-${{ github.run_id }}
+
+      - name: Keep the inputs of failures
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failures-${{ matrix.group }}
+          path: |
+            fuzz/artifacts
+            fuzz/target/campaign/*.log
+          if-no-files-found: ignore
+          retention-days: 30

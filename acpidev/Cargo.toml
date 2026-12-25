@@ -5,5 +5,3 @@ edition = "2021"
 description = "AuroraOS ACPI power devices: finds batteries, AC adapters, lids, fans, buttons and thermal zones in the firmware's AML and reads them (no_std, runs in the acpid process)"
 
 [dependencies]
-# The AML interpreter (rust-osdev/acpi). It runs in acpid, a ring-3 process with no hardware access.
-aml = "0.16.4"

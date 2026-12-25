@@ -24,6 +24,7 @@ printproto = { path = "../printproto" }
 wgproto = { path = "../wgproto" }
 wifiproto = { path = "../wifiproto" }
 aurora-gfx = { path = "../gfx" }
+acpidev = { path = "../acpidev" }
 
 # Not part of the main workspace: built with `cargo fuzz` (nightly, sanitizers).
 [workspace]
@@ -128,6 +129,13 @@ bench = false
 [[bin]]
 name = "wifi"
 path = "fuzz_targets/wifi.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aml"
+path = "fuzz_targets/aml.rs"
 test = false
 doc = false
 bench = false

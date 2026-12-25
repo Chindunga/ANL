@@ -22,6 +22,7 @@ the kernel runs; nothing is copied into a test double.
 | `wifi` | 802.11 frames as a station receives them, and the WPA handshake. | Anyone in radio range can send them. |
 | `dns`, `wireguard` | DNS answers; WireGuard messages. | They arrive from the network. |
 | `acpi` | ACPI tables and the AML device scan. | Broken firmware must not stop the boot. |
+| `aml` | The firmware's bytecode, loaded and run by `acpid`'s interpreter, with hardware refused and with hardware that answers. | It comes from the firmware, and laptops need it for battery and lid. |
 | `usb` | USB descriptors. | Any device can be plugged in. |
 | `deskipc` | The desktop's messages to the kernel. | The desktop is an ordinary process. |
 | `shell` | Lines typed at the shell, run as an account and as the admin on a fixture disk. | The shell runs inside the kernel. |
@@ -49,6 +50,9 @@ or ran out of memory.
 | `media` | 471,597 | 16,286 |
 | `fs_image` (after the fix) | 1,186,752 | 5,852 |
 
+The `aml` target came a day later. Its first run stopped at once on finding 15; with the new interpreter, 395,000 runs
+in 2 minutes and 120,000 with overflow checks in 4 were clean.
+
 `elf` and `shell` run slowly, so their counts are low for the time spent.
 
 Run it (nightly toolchain, from the repository root):
@@ -59,6 +63,9 @@ bash fuzz/seeds.sh                      # seed corpora from real images, program
 bash scripts/fuzz.sh 600                # every target, 10 minutes each
 bash scripts/fuzz.sh 3600 fs_image      # or one, for longer
 ```
+
+`.github/workflows/fuzz.yml` does this each week, once it is on the default branch, and briefly when the fuzz crate
+changes. Each run adds runs and coverage per target to `fuzz/trend.tsv`, which its summary shows.
 
 `seeds.sh` makes the seeds from `mkfs.fat`, `mke2fs`, `sfdisk`, the dfVFS test images in
 `vfs/testdata`, signed programs and packages from a media build, `ffmpeg` output and shell lines from
@@ -119,6 +126,7 @@ Checked by reading the code:
 | 12 | `kernel/src/main.rs` (fast user switching) | With low heap or 4 sessions running, signing in as someone with a parked session gave them the current shell instead of their own; a parked session whose shell had ended stayed listed and kept its file key. | Two shells for one person, a stale entry that could hide the live one on a later switch, and a file key left in memory. | Returning to a parked session always swaps; ended sessions are dropped at the next sign-in and their keys locked. Found by review. |
 | 13 | `kernel/src/proc/syscall.rs` (`syscall_inner`) | A process ended from another CPU while it ran user code (`end`, a signal to its group, the out-of-memory policy, a filter kill of a sibling thread) could still enter a system call; the call set a new state over `Dead`, and the process ran on when the call completed. | An ended process, including a driver, kept running; the kernel then neither freed nor restarted it. Found by the QEMU `boot10` driver restart check, which failed about one run in three. | A dead task that enters a system call is switched away at once. |
 | 14 | `vfs` (ISO 9660, NTFS, FAT, exFAT, ext) | A size read from the disk was used to reserve memory before it was compared with the disk. | A 48 KiB ISO image asked for 3.5 GB. `fsd` ended, and the volume with it. | `read_at` refuses a range that is not on the disk before it reserves anything; folders and attribute lists stop at 16 MiB; ext inode and descriptor sizes must fit in a block (a larger descriptor divided by zero). Found by `fs_image`; the siblings by reading. |
+| 15 | `acpidev` (the `aml` crate 0.16.4, in `acpid`) | The interpreter panicked on AML that real firmware has (`Store (x, Debug)`, fields of the embedded controller), had no limit on loops, nesting or object sizes, and refused a whole table for one operator it did not know (`IndexField`, `Notify`, events). | One such method, or a hostile table, ended `acpid` (ring 3) and with it every battery, lid and temperature reading. | Our own interpreter, with every limit as an error, checked against ACPICA. Found by the first run of the `aml` target and by reading. |
 
 Since this review, more of these code paths left ring 0. A failure in the FAT, exFAT, ext, NTFS, ISO 9660 or
 APFS parsers (as in finding 2) now ends that volume's `fsd` process, smoltcp runs in `netd`, and JPEG decoding

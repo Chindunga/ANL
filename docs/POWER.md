@@ -128,12 +128,14 @@ not execute the AML `_Lxx`/`_Exx` event method. Changes not noticed this way are
 ## Batteries, AC adapters, lids, fans and thermal zones (`acpid`)
 
 The firmware describes these devices in AML, which has to be run to get a reading. The kernel has no AML
-interpreter and does not get one. `acpid` (`userland/src/bin/acpid.rs`, the `acpidev` crate on rust-osdev's
-`aml`) runs the interpreter in ring 3, under uid 907, with console, memory and messages only. The kernel
+interpreter and does not get one. `acpid` (`userland/src/bin/acpid.rs`, the `acpidev` crate) runs the
+interpreter (`acpidev/src/aml.rs`) in ring 3, under uid 907, with console, memory and messages only. The kernel
 copies the DSDT and SSDTs into it at boot and reads back text lines (protocol: `abi/acpiipc.rs`). The
-interpreter's hardware handler refuses every port, memory and PCI access. A reading whose methods tried one
-is marked "needs the embedded controller (not read)" rather than shown with made-up values. A method that
-keeps polling hardware ends acpid after 100,000 attempts. An acpid that does not answer within 10 s is
+interpreter refuses every port, memory and PCI access, which ends the method that tried one. That reading is
+marked "needs the embedded controller (not read)" rather than shown with made-up values; the other devices
+still read. Work, nesting, object sizes and memory are bounded, so a method that never returns fails on its
+own. A mistake inside a device or scope of a table loses that block, not the table, and is listed as a
+`problem` line. An acpid that does not answer within 10 s is
 ended. It is restarted up to 3 times, a refresh period apart.
 
 `power status` shows the readings:
