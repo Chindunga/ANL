@@ -2336,7 +2336,8 @@ def services_smoke():
     disk = "target/services-root.img"
     with open(disk, "wb") as image:
         image.truncate(32 * 1024 * 1024)
-    q = Qemu("services", DISK=disk)
+    # The clock at the start, a Friday noon, for the calendar job.
+    q = Qemu("services", DISK=disk, RTC="2026-12-25T12:00:00")
     powered_off = False
     try:
         require(r"\[ ok \] initd: service manager started as pid 1 \(user system, uid 901\)")
@@ -2482,10 +2483,15 @@ def services_smoke():
             q.run(f"add {D}/hello.toml {l}", r"wrote")
         q.run(f"put {D}/bad.toml [service]", r"wrote"); q.run(f"add {D}/bad.toml name = 'bad'", r"wrote")
         q.run(f"put {D}/notes.txt not a unit", r"wrote")
+        # A job of the week's last days that makes up for a missed run: see the second start below.
+        q.run(f"put {D}/weekly.toml [service]", r"wrote")
+        for l in ["name = 'weekly'", "exec = 'hello'", "kind = 'oneshot'", "[timer]", "at = '03:30'", "days = ['sat', 'sun']", "catch_up = true"]:
+            q.run(f"add {D}/weekly.toml {l}", r"wrote")
         n = q.mark(); q.run("services reload", r"reloading initd \(pid 1\) and every service")
         require(r"initd: /Library/LaunchDaemons/hello.toml: loaded unit diskhello", n)
         require(r"initd: /Library/LaunchDaemons/bad.toml: skipped: [^\n]*service.exec", n)
         require(r"diskhello: (running \(pid \d+\)|inactive) -> done", n)   # hello may end before initd logs "running"
+        require(r"weekly: inactive -> waiting \(next run at \d+ ms\)", n)
         if re.search(r"notes.txt", log()[n:]):
             raise RuntimeError("initd read a file that is not a unit")
         require(r"initd \(pid 1\) stopped for reload", n)
@@ -2501,6 +2507,10 @@ def services_smoke():
             raise RuntimeError("reloaded initd reused pid 1")
         require(r"initd\[" + new + r"\]: supervising as uid 901", n); require(r"echoc\[\d+\]: reply \"echo: hello\"", n)
         n = q.mark(); q.run("services", r"initd\s+running\s+pid " + new + r", 0 restart")
+        k = q.mark(); q.run("services status weekly", r"out:\s+unit weekly")
+        require(r"out:\s+timer\s+sat, sun at 03:30 UTC, catches up; next 2026-12-26 03:30\n", k)
+        if re.search(r"weekly: missed", log()): raise RuntimeError("a job seen for the first time missed nothing")
+        time.sleep(1.5)  # logd gathers a burst for 250 ms before it writes
         n = q.mark(); q.run("read /var/log/services.log", r"stopped for reload")
         require(r"out: \d{4}-\d\d-\d\d \d\d:\d\d \[ ok \] initd: service manager started as pid 1 ", n)
         # logd owns the file: the kernel handed it these lines (also those from before it started and while it
@@ -2529,6 +2539,14 @@ def services_smoke():
             require(pat, n)
         q.p.wait(60); powered_off = True
         import shutil; shutil.copy(SER, "target/serial-services.log")
+        # On again the next Wednesday: the weekend's runs were missed, and one makes up for them after a while. The
+        # next one is on Saturday again.
+        q = Qemu("services-2", DISK=disk, RTC="2026-12-30T12:00:00"); powered_off = False
+        require(r"initd: weekly: missed its run of 2026-12-27 03:30 UTC; it runs soon", 0, 240)
+        t = require(r"initd: \[(\d+) ms\] weekly: inactive -> waiting \(next run at (\d+) ms\)", 0, 10)
+        if not 28000 <= int(t.group(2)) - int(t.group(1)) <= 31000: raise RuntimeError(f"the missed run is not due in 30 s: {t.group(0)}")
+        n = q.mark(); require(r"weekly: (waiting [^\n]* -> running|[^\n]*-> waiting \(next run at 2\d{8} ms\))", n, 60)
+        require(r"weekly: [^\n]*-> waiting \(next run at 2\d{8} ms\)", n, 10)
     finally:
         if not powered_off: q.quit()
 

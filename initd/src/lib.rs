@@ -9,6 +9,7 @@
 extern crate alloc;
 
 pub mod aurora;
+pub mod calendar;
 pub mod graph;
 pub mod kernel;
 pub mod platform;

@@ -108,4 +108,4 @@ exec "${QEMU:-qemu-system-x86_64}" -machine "${QEMU_MACHINE:-q35}" -cpu ${CPU:-m
   -netdev "${NETDEV:-user,id=n0,hostfwd=tcp:127.0.0.1:8081-:80,hostfwd=tcp:127.0.0.1:8082-:8090,hostfwd=udp:127.0.0.1:8083-:8091}" -device ${NIC:-e1000},netdev=n0 ${NETDUMP:+-object filter-dump,id=fd0,netdev=n0,file=$NETDUMP} \
   -audiodev "${AUDIODEV:-none,id=snd0}" -device intel-hda -device hda-duplex,audiodev=snd0${HDA_OPTS:-} \
   -serial "${SERIAL:-stdio}" -monitor "${MONITOR:-none}" \
-  "${ACPI_ARGS[@]}" "${DISPLAY_ARGS[@]}" "$@"
+  ${RTC:+-rtc base="$RTC"} "${ACPI_ARGS[@]}" "${DISPLAY_ARGS[@]}" "$@"

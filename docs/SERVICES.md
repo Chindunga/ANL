@@ -53,9 +53,18 @@ services it starts. The boot log shows:
   job never counts as finished for a `requires`, so nothing should require one.
 - Calendar jobs: `[timer] at = "HH:MM"` (or `"HH:MM:SS"`) instead of `first_s` and
   `every_s` runs the oneshot unit every day at that wall-clock time (UTC, the
-  kernel's clock). After a run the next one is the same time the next day (at least
-  a minute later). Without a wall clock the job runs a day after it may first run. A
-  run missed while the machine was off is not caught up.
+  kernel's clock). `days = ["mon", "thu"]` (three-letter names) keeps it to those
+  weekdays, `day = 31` to one day of each month (a shorter month has its last day
+  instead); a unit has one of the two at most. The clock decides, also when it is
+  set while the job waits; after a sleep past the time the job runs at wake-up.
+  Without a wall clock the job runs a day after it may first run.
+- `catch_up = true` makes up for a run missed because the machine was off (for a
+  person's own units: because nobody was signed in) or because the run before took
+  too long: once, 30 s after the job may run, however many were missed. A job seen
+  for the first time, or started again after `services stop`, has missed nothing. A
+  run counts from its start, so one that a power cut ends is not repeated. initd
+  keeps these times in `/etc/aura/timers`, agentd in `~/.aura-timers`.
+  `services status <unit>` shows the calendar and the next run.
 - Logs every state change to the console with the uptime, for example
   `initd: [14390 ms] flaky: running (pid 11) -> failed`.
 
@@ -297,8 +306,8 @@ clients). Users still cannot message the system account, so these serve services
   restart of configd or initd, stashed with initd, but not a reboot), logd keeps 128 lines
   of its clients in memory (the services log is its only file), and users'
   programs cannot reach any of them (no per-endpoint rule letting another account in).
-- Timers count from initd's start (uptime), not wall-clock times or calendar
-  expressions; a run missed while the machine was asleep or off is not caught up.
+- `first_s` and `every_s` count from initd's start (uptime) and are not kept across restarts; calendar jobs are
+  in UTC, not in the machine's time zone.
 - Saved state lives in initd (or agentd) memory only: a `services reload`, a crash of initd or signing out
   loses it.
 - Health checks are a ping over the mailbox, so they show that the service's message loop runs, not that it

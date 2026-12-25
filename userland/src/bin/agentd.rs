@@ -11,6 +11,9 @@
 #![no_main]
 extern crate alloc;
 
+#[path = "../svcfile.rs"]
+mod svcfile;
+
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -24,71 +27,15 @@ heap!(192 * 1024);
 entry!(main);
 
 const UNITS_MAX: usize = 16;
-const UNIT_BYTES_MAX: usize = 16 * 1024;
+/// The times up to which jobs that catch up have run, in the person's home.
+const TIMERS: &str = ".aura-timers";
 /// Lines of agentd's own log kept for `agents log`.
 const LOG_LINES: usize = 64;
 /// Longest wait in the message loop, so control requests are answered quickly.
 const STEP_MS: u64 = 200;
 
-/// One file-service request (as initd makes them): the answer after `ok` and the bytes after its line.
-fn file_call(id: u8, args: &[&str], reply: &mut Vec<u8>) -> Result<(String, Vec<u8>), String> {
-    let mut req = alloc::vec![id];
-    for (i, a) in args.iter().enumerate() { if i > 0 { req.push(0); } req.extend_from_slice(a.as_bytes()); }
-    let n = call_result(&req, reply).map_err(|e| String::from(e.text()))?;
-    let body = &reply[..n];
-    let z = body.iter().position(|&b| b == 0).ok_or_else(|| String::from("no answer from the file service"))?;
-    let rest = &body[z + 1..];
-    let nl = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
-    let line = String::from_utf8_lossy(&rest[..nl]);
-    match line.strip_prefix("ok") {
-        Some(ok) => Ok((String::from(ok.trim()), rest[(nl + 1).min(rest.len())..].to_vec())),
-        None => Err(String::from(line.trim_start_matches(|c: char| c.is_ascii_digit() || c.is_control()).trim())),
-    }
-}
-
-/// The `.toml` files of `dir`, sorted by name, as (name, text). A missing folder is no units.
-fn read_units(dir: &str, log: &mut dyn FnMut(String)) -> Vec<(String, String)> {
-    let mut reply = alloc::vec![0u8; 512 + sysabi::FILE_CHUNK_MAX];
-    let mut names: Vec<String> = match file_call(sysabi::CALL_LIST, &["", dir], &mut reply) {
-        Ok((_, rows)) => String::from_utf8_lossy(&rows).lines()
-            .filter_map(|r| { let f: Vec<&str> = r.split('\t').collect(); (f.len() >= 5 && f[0] == "f").then(|| String::from(f[4])) })
-            .filter(|n| n.ends_with(".toml")).collect(),
-        Err(_) => return Vec::new(),
-    };
-    names.sort();
-    names.truncate(UNITS_MAX);
-    let mut out = Vec::new();
-    for name in names {
-        let path = alloc::format!("{}/{}", dir, name);
-        let read = (|| {
-            let (line, _) = file_call(sysabi::CALL_OPEN, &["", &path, "r"], &mut reply)?;
-            let mut w = line.split(' ');
-            let id = String::from(w.next().unwrap_or(""));
-            let size: usize = w.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            let mut text = Vec::new();
-            let mut res = if size > UNIT_BYTES_MAX { Err(String::from("too long")) } else { Ok(()) };
-            while res.is_ok() && text.len() < size {
-                let (o, l) = (alloc::format!("{}", text.len()), alloc::format!("{}", (size - text.len()).min(sysabi::FILE_CHUNK_MAX)));
-                match file_call(sysabi::CALL_FREAD, &["", &id, &o, &l], &mut reply) {
-                    Ok((_, b)) if !b.is_empty() => text.extend_from_slice(&b),
-                    Ok(_) => res = Err(String::from("file ended early")),
-                    Err(e) => res = Err(e),
-                }
-            }
-            let _ = file_call(sysabi::CALL_CLOSE, &["", &id], &mut reply);
-            res?;
-            String::from_utf8(text).map_err(|_| String::from("not UTF-8 text"))
-        })();
-        match read {
-            Ok(t) => out.push((name, t)),
-            Err(e) => log(alloc::format!("agentd: {}: skipped: {}", path, e)),
-        }
-    }
-    out
-}
-
 /// The system calls, with agentd's log kept in memory instead of printed (it would land in the user's terminal).
-struct Agent { log: VecDeque<String> }
+struct Agent { log: VecDeque<String>, timers: String }
 
 impl Agent {
     fn note(&mut self, line: String) {
@@ -115,6 +62,10 @@ impl Sys for Agent {
         // Lines come from the shared core, which names itself initd.
         let l = match line.strip_prefix("initd") { Some(r) => alloc::format!("agentd{}", r), None => String::from(line) };
         self.note(l);
+    }
+    fn store_marks(&mut self, marks: &str) {
+        let mut reply = alloc::vec![0u8; 512];
+        if let Err(e) = svcfile::store(&self.timers, "w", marks.as_bytes(), &mut reply) { self.note(alloc::format!("agentd: {} not written: {}", self.timers, e)); }
     }
     // The Task Manager shows them to the person whose they are.
     fn report(&mut self, table: &str) { let _ = svc_report(table.as_bytes()); }
@@ -199,9 +150,12 @@ fn main() -> i32 {
     let dir = alloc::format!("{}/Library/LaunchAgents", home);
     let mut kept: VecDeque<String> = VecDeque::new();
     loop {
-        let mut sys = Agent { log: core::mem::take(&mut kept) };
+        let timers = alloc::format!("{}/{}", home, TIMERS);
+        let mut reply = alloc::vec![0u8; 512 + 4096];
+        let marks = svcfile::load_most(&timers, 4096, &mut reply).unwrap_or_default();
+        let mut sys = Agent { log: core::mem::take(&mut kept), timers };
         let mut units = Vec::new();
-        for (file, src) in read_units(&dir, &mut |l| sys.note(l)) {
+        for (file, src) in svcfile::units(&dir, UNITS_MAX, &mut |l| sys.note(alloc::format!("agentd: {}", l))).unwrap_or_default() {
             match initcore::aurora::admit_scoped(&mut units, &src, Scope::User) {
                 Ok(u) => sys.note(alloc::format!("agentd: {}/{}: loaded unit {}", dir, file, u)),
                 Err(e) => sys.note(alloc::format!("agentd: {}/{}: skipped: {}", dir, file, e)),
@@ -210,11 +164,12 @@ fn main() -> i32 {
         let mut init = match Init::new_scoped(units, sys, Scope::User) {
             Ok(i) => i,
             Err(problems) => {
-                let mut s = Agent { log: VecDeque::new() };
+                let mut s = Agent { log: VecDeque::new(), timers: String::new() };
                 for p in problems { s.note(alloc::format!("agentd: {}", p)); }
                 Init::new_scoped(Vec::new(), s, Scope::User).ok().unwrap()
             }
         };
+        init.restore_marks(&String::from_utf8_lossy(&marks));
         init.boot();
         let mut after = After::Nothing;
         loop {

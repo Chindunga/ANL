@@ -35,6 +35,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::calendar::stamp;
 use crate::platform::{DenyReason, Event, Pid, Platform, SpawnError};
 use crate::supervisor::{Health, State, Supervisor, STASH_MAX};
 use crate::unit::{Limits, Scope, Unit};
@@ -233,6 +234,8 @@ pub trait Sys {
     fn report(&mut self, _table: &str) {}
     /// Publish the per-unit details (at most [`DETAIL_MAX`] bytes) for `services status <unit>`.
     fn detail(&mut self, _text: &str) {}
+    /// Keep the marks of the jobs that catch up ([`Supervisor::marks`]) across restarts of the machine.
+    fn store_marks(&mut self, _marks: &str) {}
     /// Keep the services' saved state (at most [`KEEP_MAX`] bytes) for the manager that comes after this one.
     fn keep(&mut self, _state: &[u8]) {}
     /// Start a `/bin` program with arguments and, if `stopped`, stopped, so its limits can be set before it runs.
@@ -431,6 +434,19 @@ impl<S: Sys> Init<S> {
         if n > 0 {
             self.plat.sys.log(&format!("initd: took over {} saved state entr{} from the initd before", n, if n == 1 { "y" } else { "ies" }));
         }
+    }
+
+    /// What [`Sys::store_marks`] kept in the machine's last run. Call before [`Init::boot`].
+    pub fn restore_marks(&mut self, marks: &str) { self.sup.load_marks(marks); }
+
+    /// Says which runs were missed and are made up for, and has the marks kept when they changed.
+    fn calendar(&mut self) {
+        for (i, t) in self.sup.take_missed() {
+            let line = format!("initd: {}: missed its run of {} UTC; it runs soon", self.sup.name(i), stamp(t));
+            self.plat.sys.log(&line);
+        }
+        let (marks, changed) = self.sup.marks();
+        if changed { self.plat.sys.store_marks(&marks); }
     }
 
     /// Starts everything the dependencies allow.
@@ -690,6 +706,7 @@ impl<S: Sys> Init<S> {
 
     /// Logs every unit whose state changed since the last call (the service log).
     fn journal(&mut self) {
+        self.calendar();
         let mut changed = false;
         let now = self.sup.states();
         let at = self.plat.sys.now_ms();
@@ -750,6 +767,15 @@ impl<S: Sys> Init<S> {
         let names = |v: &[usize]| if v.is_empty() { String::from("-") } else { v.iter().map(|&d| self.sup.name(d)).collect::<Vec<_>>().join(" ") };
         let g = self.sup.graph();
         b.push_str(&format!("  requires  {}; wants {}; after {}\n", names(g.requires(i)), names(g.wants(i)), names(g.after(i))));
+        if let Some(t) = u.timer {
+            b.push_str("  timer     ");
+            b.push_str(&match (t.calendar, t.every_ms) {
+                (Some(c), _) => format!("{} UTC{}{}", c, if c.catch_up { ", catches up" } else { "" }, self.sup.due(i).map(|d| format!("; next {}", stamp(d))).unwrap_or_default()),
+                (None, 0) => format!("once, after {} s", t.first_ms / 1000),
+                (None, e) => format!("every {} s, first after {} s", e / 1000, t.first_ms / 1000),
+            });
+            b.push('\n');
+        }
         if let Some(h) = u.health {
             b.push_str(&format!("  health    ping every {} s, answer within {} ms\n", h.interval_ms / 1000, h.timeout_ms));
         }

@@ -3,6 +3,7 @@
 //! Strictness is deliberate: unknown sections/keys are errors, so a typo in a
 //! unit file fails at install time instead of silently changing behaviour.
 
+use crate::calendar::{Calendar, WEEKDAYS};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
@@ -74,13 +75,15 @@ impl Default for Restart {
 
 /// A timed job (`[timer]`): a oneshot unit started `first_ms` after it may run, then again `every_ms` after each
 /// start (0: once only). A run that is still going when the next falls due is not started twice.
-/// With `at` (seconds into the day, UTC, from `at = "HH:MM"`), it runs every day at that wall-clock time instead.
+/// With `calendar` (`at = "HH:MM"`, and `days` or `day`) it runs at those wall-clock times instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timer {
     pub first_ms: u64,
     pub every_ms: u64,
-    pub at: Option<u32>,
+    pub calendar: Option<Calendar>,
 }
+
+const TIMER: Timer = Timer { first_ms: 0, every_ms: 0, calendar: None };
 
 /// A liveness check (`[health]`): every `interval_ms` init sends the service `ping` and expects `pong` within
 /// `timeout_ms`; a missed answer ends the process and counts as a failure (code [`EXIT_HEALTH`]).
@@ -330,6 +333,7 @@ pub fn parse(src: &str) -> Result<Unit, ParseError> {
     let mut unit = Unit::new("", "");
     let mut section = String::new();
     let mut have_name = false;
+    let (mut calendar, mut have_at) = (None::<Calendar>, false);
     let mut have_exec = false;
 
     for (i, raw) in src.lines().enumerate() {
@@ -449,15 +453,24 @@ pub fn parse(src: &str) -> Result<Unit, ParseError> {
                 unit.limits.calls = Some(l);
             }
             ("timer", "first_s") => {
-                let t = unit.timer.get_or_insert(Timer { first_ms: 0, every_ms: 0, at: None });
+                let t = unit.timer.get_or_insert(TIMER);
                 t.first_ms = val.into_u64().filter(|&n| n <= MAX_TIMER_S).ok_or_else(&bad)? * 1000;
             }
             ("timer", "at") => {
-                let t = unit.timer.get_or_insert(Timer { first_ms: 0, every_ms: 0, at: None });
-                t.at = Some(val.into_string().as_deref().and_then(parse_time_of_day).ok_or_else(&bad)?);
+                have_at = true;
+                calendar.get_or_insert_default().at = val.into_string().as_deref().and_then(parse_time_of_day).ok_or_else(&bad)?;
             }
+            ("timer", "days") => {
+                let mut days = 0;
+                for d in val.into_list().filter(|l| !l.is_empty()).ok_or_else(&bad)? {
+                    days |= 1u8 << WEEKDAYS.iter().position(|w| *w == d).ok_or_else(&bad)?;
+                }
+                calendar.get_or_insert_default().days = days;
+            }
+            ("timer", "day") => calendar.get_or_insert_default().day = val.into_u64().filter(|n| (1..=31).contains(n)).ok_or_else(&bad)? as u8,
+            ("timer", "catch_up") => calendar.get_or_insert_default().catch_up = val.into_bool().ok_or_else(&bad)?,
             ("timer", "every_s") => {
-                let t = unit.timer.get_or_insert(Timer { first_ms: 0, every_ms: 0, at: None });
+                let t = unit.timer.get_or_insert(TIMER);
                 t.every_ms = val.into_u64().filter(|&n| n <= MAX_TIMER_S).ok_or_else(&bad)? * 1000;
             }
             ("", _) => {
@@ -485,6 +498,18 @@ pub fn parse(src: &str) -> Result<Unit, ParseError> {
     if unit.kind == Kind::Oneshot && unit.ready == Ready::Notify {
         return Err(ParseError::Invalid("oneshot units cannot use ready = \"notify\""));
     }
+    if let Some(c) = calendar {
+        if unit.timer.is_some() {
+            return Err(ParseError::Invalid("a [timer] takes either at or first_s and every_s"));
+        }
+        if !have_at {
+            return Err(ParseError::Missing("timer.at"));
+        }
+        if c.days != 0 && c.day != 0 {
+            return Err(ParseError::Invalid("a [timer] takes either days or day"));
+        }
+        unit.timer = Some(Timer { calendar: Some(c), ..TIMER });
+    }
     if unit.timer.is_some() && (unit.kind != Kind::Oneshot || unit.on_demand) {
         return Err(ParseError::Invalid("a [timer] needs kind = \"oneshot\" and no on-demand activation"));
     }
@@ -496,9 +521,6 @@ pub fn parse(src: &str) -> Result<Unit, ParseError> {
     }
     if unit.stop_grace_ms.is_some() && unit.kind == Kind::Oneshot {
         return Err(ParseError::Invalid("a [stop] grace needs a long-running (simple) unit"));
-    }
-    if unit.timer.is_some_and(|t| t.at.is_some() && (t.every_ms > 0 || t.first_ms > 0)) {
-        return Err(ParseError::Invalid("a [timer] takes either at or first_s and every_s"));
     }
     Ok(unit)
 }
@@ -598,17 +620,28 @@ backoff = "exp"
     #[test]
     fn parses_calendar_timers() {
         let ok = "[service]\nname=\"t\"\nexec=\"hello\"\nkind=\"oneshot\"\n[timer]\nat=\"03:30\"\n";
-        assert_eq!(parse(ok).unwrap().timer, Some(Timer { first_ms: 0, every_ms: 0, at: Some(3 * 3600 + 30 * 60) }));
+        let of = |src: &str| parse(src).unwrap().timer.unwrap().calendar.unwrap();
+        let daily = Calendar { at: 3 * 3600 + 30 * 60, ..Calendar::default() };
+        assert_eq!(parse(ok).unwrap().timer, Some(Timer { calendar: Some(daily), ..TIMER }));
+        assert_eq!(of(&format!("{ok}days=[\"sun\", \"mon\"]\ncatch_up=true\n")), Calendar { days: 0b100_0001, catch_up: true, ..daily });
+        // In any order.
+        assert_eq!(of(&ok.replace("at=", "day=31\nat=")), Calendar { day: 31, ..daily });
+        for bad in ["days=[]", "days=[\"monday\"]", "days=\"mon\"", "day=0", "day=32", "catch_up=1"] {
+            assert!(matches!(parse(&format!("{ok}{bad}\n")), Err(ParseError::BadValue { .. })), "{bad}");
+        }
+        assert!(matches!(parse(&format!("{ok}days=[\"mon\"]\nday=1\n")), Err(ParseError::Invalid(_))));
+        assert!(matches!(parse(&ok.replace("at=\"03:30\"", "days=[\"mon\"]")), Err(ParseError::Missing("timer.at"))));
         assert_eq!(parse_time_of_day("23:59:59"), Some(86_399));
         for bad in ["24:00", "12:60", "7", "12:00:00:00", "aa:bb"] { assert_eq!(parse_time_of_day(bad), None, "{bad}"); }
         assert!(parse(&ok.replace("at=\"03:30\"", "at=\"25:00\"")).is_err());
         assert!(matches!(parse(&format!("{ok}every_s=60\n")), Err(ParseError::Invalid(_))));
+        assert!(matches!(parse(&format!("{ok}first_s=0\n")), Err(ParseError::Invalid(_))));
     }
 
     #[test]
     fn parses_timers_and_checks_their_kind() {
         let ok = "[service]\nname=\"t\"\nexec=\"hello\"\nkind=\"oneshot\"\n[timer]\nfirst_s=3\nevery_s=60\n";
-        assert_eq!(parse(ok).unwrap().timer, Some(Timer { first_ms: 3000, every_ms: 60_000, at: None }));
+        assert_eq!(parse(ok).unwrap().timer, Some(Timer { first_ms: 3000, every_ms: 60_000, calendar: None }));
         let simple = ok.replace("kind=\"oneshot\"\n", "");
         assert!(matches!(parse(&simple), Err(ParseError::Invalid(_))));
         let long = ok.replace("every_s=60", "every_s=2592001");

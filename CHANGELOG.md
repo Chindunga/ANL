@@ -3,6 +3,7 @@
 ## Unreleased (after 0.11.0)
 
 - VPN: programs go through the WireGuard tunnel. Connections, listeners and name look-ups use it for the networks the file gives it, in IPv4 and IPv6, and the firewall judges what is inside. Before, only `net vpn ping` did. The file may have `DNS`, `MTU`, `ListenPort` and a peer's name; `net vpn auto on` brings the tunnel up at every start.
+- Services: timed jobs can run on some weekdays (`days`) or on one day of the month (`day`), and make up for a run missed while the machine was off (`catch_up`). They follow the clock when it is set, and `services status` shows the next run.
 - Wi-Fi: large packets get through. After joining a network the stack still made packets of the wire's size, which are too long for the radio with its own headers, and they were dropped.
 - Network: datagrams larger than one packet arrive whole over Wi-Fi and the VPN. Their fragments were cut at places that IPv4 cannot express on links with another packet size than Ethernet's.
 - Desktop: the screen reader no longer says that the menu item with the keyboard on it is selected.

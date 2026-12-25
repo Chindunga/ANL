@@ -1,6 +1,8 @@
 //! Files through the kernel's file service, for services the kernel lets use a file of their own (logd's
-//! services log, devd's display choices): open, read whole, write whole or append. Included by those
-//! services (`#[path]`), as the runtime library has no allocator.
+//! services log, devd's display choices, initd's times of missed jobs), and for agentd's files, which are its
+//! person's: open, read whole, write whole or append, read a folder of unit files. Included by those services
+//! (`#[path]`), as the runtime library has no allocator.
+#![allow(dead_code)] // Not every service uses all of it.
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -38,19 +40,52 @@ pub fn store(path: &str, mode: &str, data: &[u8], reply: &mut [u8]) -> Result<()
 }
 
 /// The whole of `path`.
-pub fn load(path: &str, reply: &mut [u8]) -> Result<Vec<u8>, String> {
+pub fn load(path: &str, reply: &mut [u8]) -> Result<Vec<u8>, String> { load_most(path, usize::MAX, reply) }
+
+/// The same, refused if it is longer than `most`.
+pub fn load_most(path: &str, most: usize, reply: &mut [u8]) -> Result<Vec<u8>, String> {
     let (line, _) = file_call(sysabi::CALL_OPEN, &[path.as_bytes(), b"r"], reply)?;
     let mut w = line.split(' ');
     let id = String::from(w.next().unwrap_or(""));
     let size: usize = w.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let mut text = Vec::new();
-    while text.len() < size {
+    let mut end = if size > most { Err(String::from("too long")) } else { Ok(()) };
+    while end.is_ok() && text.len() < size {
         let (o, l) = (format!("{}", text.len()), format!("{}", (size - text.len()).min(sysabi::FILE_CHUNK_MAX)));
         match file_call(sysabi::CALL_FREAD, &[id.as_bytes(), o.as_bytes(), l.as_bytes()], reply) {
             Ok((_, b)) if !b.is_empty() => text.extend_from_slice(&b),
-            _ => break,
+            Ok(_) => end = Err(String::from("file ended early")),
+            Err(e) => end = Err(e),
         }
     }
     let _ = file_call(sysabi::CALL_CLOSE, &[id.as_bytes()], reply);
-    Ok(text)
+    end.map(|_| text)
+}
+
+/// Longest unit file read.
+const UNIT_BYTES_MAX: usize = 16 * 1024;
+
+/// The `.toml` files of `dir`, the first `most` by name, as (file name, text); what is left out goes to `log`. A
+/// missing folder is no units.
+pub fn units(dir: &str, most: usize, log: &mut dyn FnMut(String)) -> Result<Vec<(String, String)>, String> {
+    let mut reply = alloc::vec![0u8; 512 + sysabi::FILE_CHUNK_MAX];
+    let mut names: Vec<String> = match file_call(sysabi::CALL_LIST, &[dir.as_bytes()], &mut reply) {
+        // Records: kind, sphere, owner, size, name, separated by tabs.
+        Ok((_, rows)) => String::from_utf8_lossy(&rows).lines()
+            .filter_map(|r| { let f: Vec<&str> = r.split('\t').collect(); (f.len() >= 5 && f[0] == "f").then(|| String::from(f[4])) })
+            .filter(|n| n.ends_with(".toml")).collect(),
+        Err(e) if e.contains("no such") || e.contains("not found") => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    names.sort();
+    if names.len() > most { log(format!("only the first {} unit files in {} are read", most, dir)); names.truncate(most); }
+    let mut out = Vec::new();
+    for name in names {
+        let path = format!("{}/{}", dir, name);
+        match load_most(&path, UNIT_BYTES_MAX, &mut reply).and_then(|t| String::from_utf8(t).map_err(|_| String::from("not UTF-8 text"))) {
+            Ok(t) => out.push((name, t)),
+            Err(e) => log(format!("{}: skipped: {}", path, e)),
+        }
+    }
+    Ok(out)
 }

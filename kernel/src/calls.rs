@@ -130,7 +130,7 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         let mut it = d[1..].splitn(3, |&b| b == 0);
         let (_, fid, bytes) = (it.next(), it.next().unwrap_or(&[]), it.next().unwrap_or(&[]));
         let fid = String::from_utf8_lossy(fid).into_owned();
-        // logd and devd write only files they opened, and they can open only their own (see `own_files`).
+        // initd, logd and devd write only files they opened, and they can open only their own (see `own_files`).
         let acc = if !own_files(&req).is_empty() { con.s.accounts.iter().find(|a| a.admin) } else { con.s.accounts.iter().find(|a| a.uid == req.uid) };
         let Some(acc) = acc.cloned() else { proc::answer_call(&req, b"\0\x03call: unknown account"); return Vec::new(); };
         let done = con.s.file_write(&mut con.files, req.pid, &fid, bytes);
@@ -165,12 +165,12 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     let unit_read = req.uid == proc::SERVICE_UID && req.pid == proc::init_pid() && match id {
         sysabi::CALL_LIST => unit_path(&args),
         sysabi::CALL_OPEN => unit_path(&args) && args.get(1).copied() == Some("r"),
-        // Only its own open files, and it can only have opened them for reading.
+        // Only its own open files, and it can only have opened what it may.
         sysabi::CALL_FREAD | sysabi::CALL_CLOSE => true,
         _ => false,
     };
     // logd, the owner of the services log, alike: that file and the older one, and its own open files; devd
-    // its display choices.
+    // its display choices, initd the times of its jobs.
     let logd_file = !own_files(&req).is_empty() && match id {
         sysabi::CALL_OPEN => args.first().is_some_and(|p| own_files(&req).contains(p)) && matches!(args.get(1).copied(), Some("r" | "w" | "a")),
         sysabi::CALL_FREAD | sysabi::CALL_CLOSE => true,

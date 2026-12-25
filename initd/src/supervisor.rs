@@ -22,6 +22,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::calendar::{Calendar, CATCH_UP_S, DAY_S};
 use crate::graph::{Graph, GraphError};
 use crate::platform::{DenyReason, Event, Pid, Platform};
 use crate::policy;
@@ -169,8 +170,14 @@ pub struct Supervisor {
     /// (starts, restarts) since init started.
     counts: Vec<(u32, u32)>,
     stash: Vec<Vec<(String, String)>>,
-    /// The last wall-clock reading (seconds) and the monotonic time it was taken at, for calendar timers.
-    wall: Option<(u64, u64)>,
+    /// Calendar jobs, in wall-clock seconds: when each runs next (0: not known), and the time up to which its runs
+    /// are done (0: none). The second is kept across restarts of the machine for jobs that catch up
+    /// ([`Supervisor::marks`]).
+    due: Vec<u64>,
+    done: Vec<u64>,
+    marks_changed: bool,
+    /// Jobs that missed a run and are to make up for it, with the time of that run: said once, then taken.
+    missed: Vec<(usize, u64)>,
 }
 
 impl Supervisor {
@@ -190,8 +197,82 @@ impl Supervisor {
             history: vec![Vec::new(); n],
             counts: vec![(0, 0); n],
             stash: vec![Vec::new(); n],
-            wall: None,
+            due: vec![0; n],
+            done: vec![0; n],
+            marks_changed: false,
+            missed: Vec::new(),
         })
+    }
+
+    // ---- calendar jobs ----------------------------------------------------
+
+    fn calendar(&self, i: usize) -> Option<Calendar> { self.units[i].timer.and_then(|t| t.calendar) }
+
+    /// The time up to which each job that catches up has had its runs: `<unit> <seconds since 1970>` lines, to be
+    /// kept across restarts of the machine. `true` with them if they changed since the last call.
+    pub fn marks(&mut self) -> (String, bool) {
+        let mut out = String::new();
+        for i in 0..self.units.len() {
+            if self.done[i] != 0 && self.calendar(i).is_some_and(|c| c.catch_up) { out.push_str(&alloc::format!("{} {}\n", self.units[i].name, self.done[i])); }
+        }
+        (out, core::mem::take(&mut self.marks_changed))
+    }
+
+    /// Takes the marks of the machine's last run. Call before [`Supervisor::boot`].
+    pub fn load_marks(&mut self, text: &str) {
+        for (name, t) in text.lines().filter_map(|l| l.split_once(' ')) {
+            if let (Some(i), Ok(t)) = (self.graph.index_of(name), t.trim().parse()) { if self.calendar(i).is_some_and(|c| c.catch_up) { self.done[i] = t; } }
+        }
+    }
+
+    /// Missed runs that are made up for, since the last call: the unit and when it should have run.
+    pub fn take_missed(&mut self) -> Vec<(usize, u64)> { core::mem::take(&mut self.missed) }
+
+    /// When unit `i` runs next, in wall-clock seconds, if it is a calendar job that waits.
+    pub fn due(&self, i: usize) -> Option<u64> { matches!(self.state[i], State::Waiting { .. }).then_some(self.due[i]).filter(|d| *d != 0) }
+
+    fn set_done(&mut self, i: usize, t: u64) {
+        self.marks_changed |= self.done[i] != t && self.calendar(i).is_some_and(|c| c.catch_up);
+        self.done[i] = t;
+    }
+
+    /// Calendar job `i` waits for its next run, or for a while if it missed one.
+    fn schedule<P: Platform>(&mut self, i: usize, c: Calendar, p: &P) {
+        let now = p.now_ms();
+        let Some(wall) = p.wall_s() else {
+            // Without a clock: a day from now.
+            self.due[i] = 0;
+            self.state[i] = State::Waiting { until: now.saturating_add(DAY_S * 1000) };
+            return;
+        };
+        self.forget_future(i, wall);
+        let last = c.last(wall);
+        // Never seen before: nothing was missed.
+        if self.done[i] == 0 { self.set_done(i, wall.saturating_sub(1)); }
+        self.due[i] = c.next(self.done[i].max(wall.saturating_sub(1)));
+        if c.catch_up && last > self.done[i] && last < wall {
+            self.due[i] = self.due[i].min(wall + CATCH_UP_S);
+            self.missed.push((i, last));
+        }
+        self.state[i] = State::Waiting { until: now.saturating_add(self.due[i].saturating_sub(wall) * 1000) };
+    }
+
+    /// Runs noted far in the future were noted by a clock that was wrong; without this the job would wait for it.
+    fn forget_future(&mut self, i: usize, wall: u64) { if self.done[i] > wall + 3600 { self.set_done(i, wall); } }
+
+    /// Whether waiting job `i` runs now. The clock decides for calendar jobs: it may have been set since the job
+    /// began to wait, and the machine may have slept.
+    fn is_due<P: Platform>(&mut self, i: usize, until: u64, p: &P) -> bool {
+        let now = p.now_ms();
+        let (Some(c), Some(wall)) = (self.calendar(i), p.wall_s()) else { return now >= until };
+        if self.due[i] == 0 { self.schedule(i, c, p); }
+        self.forget_future(i, wall);
+        self.due[i] = self.due[i].min(c.next(self.done[i].max(wall.saturating_sub(1))));
+        if wall >= self.due[i] { return true; }
+        // Only when it moved by more than the clock's grain, so that waiting is not a change of state.
+        let at = now.saturating_add((self.due[i] - wall) * 1000);
+        if at.abs_diff(until) > 2000 { self.state[i] = State::Waiting { until: at }; }
+        false
     }
 
     // ---- inspection -------------------------------------------------------
@@ -351,20 +432,7 @@ impl Supervisor {
         self.settle(p);
     }
 
-    /// When (monotonic ms) a calendar timer at `at` seconds into the day falls next, strictly after `now` if `after`
-    /// (a run just ended), else at `now` or later. Without a wall clock: a day from now.
-    fn next_at(&self, at: u32, now: u64, after: bool) -> u64 {
-        let Some((wall, taken)) = self.wall else { return now.saturating_add(86_400_000) };
-        let ms_of_day = (wall % 86_400) * 1000 + now.saturating_sub(taken);
-        let ms_of_day = ms_of_day % 86_400_000;
-        let target = at as u64 * 1000;
-        let mut delta = (target + 86_400_000 - ms_of_day) % 86_400_000;
-        if after && delta < 60_000 { delta += 86_400_000; }
-        now.saturating_add(delta)
-    }
-
     pub fn handle<P: Platform>(&mut self, ev: Event, p: &mut P) {
-        if let Some(w) = p.wall_s() { self.wall = Some((w, p.now_ms())); }
         match ev {
             Event::Exited { pid, code } => {
                 self.registry.forget_client(pid);
@@ -377,7 +445,7 @@ impl Supervisor {
                     };
                     // Exiting before signalling readiness is a failure even with code 0.
                     let code = if never_ready && code == 0 { EXIT_NEVER_READY } else { code };
-                    self.on_exit(i, code, since, now);
+                    self.on_exit(i, code, since, now, p);
                 } else if let Some(i) = self
                     .state
                     .iter()
@@ -436,6 +504,8 @@ impl Supervisor {
                         self.restarts_at[i].clear();
                         self.looped[i] = false;
                         self.state[i] = State::Inactive;
+                        // What a job would have run while it was stopped was not missed.
+                        if let (Some(_), Some(wall)) = (self.calendar(i), p.wall_s()) { self.set_done(i, wall.saturating_sub(1).max(self.done[i])); }
                     }
                 }
             }
@@ -515,7 +585,7 @@ impl Supervisor {
                         // late Exited event for this pid is ignored (no live match).
                         p.kill(pid);
                         let now = p.now_ms();
-                        self.on_exit(i, EXIT_READY_TIMEOUT, since, now);
+                        self.on_exit(i, EXIT_READY_TIMEOUT, since, now, p);
                     }
                 }
                 State::Running { pid, since } => {
@@ -528,7 +598,7 @@ impl Supervisor {
                             // No answer in time: end it and count a failure, as for a missed readiness deadline.
                             Some(d) if now >= d => {
                                 p.kill(pid);
-                                self.on_exit(i, EXIT_HEALTH, since, now);
+                                self.on_exit(i, EXIT_HEALTH, since, now, p);
                             }
                             Some(_) => {}
                             None if now >= pr.next => {
@@ -549,7 +619,7 @@ impl Supervisor {
                 State::Waiting { until } => {
                     if dep_broken {
                         self.state[i] = State::Blocked;
-                    } else if p.now_ms() >= until {
+                    } else if self.is_due(i, until, p) {
                         self.launch(i, p);
                     }
                 }
@@ -617,9 +687,8 @@ impl Supervisor {
     }
 
     fn activate<P: Platform>(&mut self, i: usize, p: &mut P) {
-        if let Some(w) = p.wall_s() { self.wall = Some((w, p.now_ms())); }
-        if let Some(at) = self.units[i].timer.and_then(|t| t.at) {
-            self.state[i] = State::Waiting { until: self.next_at(at, p.now_ms(), false) };
+        if let Some(c) = self.calendar(i) {
+            self.schedule(i, c, p);
         } else if let Some(t) = self.units[i].timer {
             self.state[i] = State::Waiting { until: p.now_ms().saturating_add(t.first_ms) };
         } else if self.units[i].on_demand {
@@ -650,6 +719,8 @@ impl Supervisor {
     fn launch<P: Platform>(&mut self, i: usize, p: &mut P) {
         let now = p.now_ms();
         self.probe[i] = None;
+        // A run counts from its start, for every time that has passed.
+        if let (Some(_), Some(wall)) = (self.calendar(i), p.wall_s()) { self.set_done(i, wall.max(self.done[i])); }
         match p.spawn(&self.units[i]) {
             Ok(pid) => {
                 self.counts[i].0 += 1;
@@ -661,11 +732,11 @@ impl Supervisor {
                     State::Running { pid, since: now }
                 };
             }
-            Err(_) => self.on_exit(i, EXIT_SPAWN_FAILED, now, now),
+            Err(_) => self.on_exit(i, EXIT_SPAWN_FAILED, now, now, p),
         }
     }
 
-    fn on_exit(&mut self, i: usize, code: i32, since: u64, now: u64) {
+    fn on_exit<P: Platform>(&mut self, i: usize, code: i32, since: u64, now: u64, p: &P) {
         self.probe[i] = None;
         let h = &mut self.history[i];
         if h.len() >= HISTORY_MAX {
@@ -675,9 +746,9 @@ impl Supervisor {
         let u = &self.units[i];
         // A timed job waits for its next run whatever this one returned (failures are in the log); a run that
         // took longer than the period starts the next at once, never two together.
-        if let Some(at) = u.timer.and_then(|t| t.at) {
+        if let Some(c) = u.timer.and_then(|t| t.calendar) {
             if code == 0 { self.failures[i] = 0; } else { self.failures[i] += 1; }
-            self.state[i] = State::Waiting { until: self.next_at(at, now, true) };
+            self.schedule(i, c, p);
             return;
         }
         if let Some(t) = u.timer.filter(|t| t.every_ms > 0) {
@@ -938,11 +1009,109 @@ mod tests {
         assert_eq!(m.spawned, ["db", "app"]);
     }
 
+    fn at(c: Calendar) -> Option<crate::unit::Timer> { Some(crate::unit::Timer { first_ms: 0, every_ms: 0, calendar: Some(c) }) }
+    /// One calendar job, booted on a machine whose clock shows `wall`, with the marks of its last run.
+    fn job(c: Calendar, wall: u64, marks: &str) -> (Supervisor, Mock) {
+        let mut job = unit("job", &[]);
+        job.kind = Kind::Oneshot;
+        job.timer = at(c);
+        let mut s = Supervisor::new(vec![job]).unwrap();
+        s.load_marks(marks);
+        let mut m = Mock::new();
+        m.wall = Some(wall);
+        s.boot(&mut m);
+        (s, m)
+    }
+    const NOON: u64 = 20_812 * DAY_S + DAY_S / 2;
+
+    #[test]
+    fn a_missed_run_is_made_up_for_once() {
+        let c = Calendar { at: 3 * 3600, catch_up: true, ..Calendar::default() };
+        // Seen for the first time: nothing was missed, and that is noted.
+        let (mut s, m) = job(c, NOON, "");
+        assert!(m.spawned.is_empty());
+        assert_eq!(s.due(0), Some(NOON + 15 * 3600));
+        assert!(s.take_missed().is_empty());
+        let (marks, changed) = s.marks();
+        assert_eq!((marks.as_str(), changed), (alloc::format!("job {}\n", NOON - 1).as_str(), true));
+        assert!(!s.marks().1);
+        // On again five days later: the run comes after a while, once, and the next at its usual time.
+        let later = NOON + 5 * DAY_S;
+        let (mut s, mut m) = job(c, later, &marks);
+        assert_eq!(s.take_missed(), [(0, later - 9 * 3600)]);
+        assert_eq!(s.state_of("job"), Some(State::Waiting { until: CATCH_UP_S * 1000 }));
+        m.now = CATCH_UP_S * 1000;
+        s.tick(&mut m);
+        let (marks, changed) = s.marks();
+        assert_eq!((marks.as_str(), changed), (alloc::format!("job {}\n", later + CATCH_UP_S).as_str(), true), "noted as it starts");
+        let pid = s.pid_of("job").unwrap();
+        s.handle(Event::Exited { pid, code: 1 }, &mut m);
+        assert_eq!(s.due(0), Some(later + 15 * 3600));
+        // Off again for an hour: nothing was missed. Without `catch_up`, or without marks that make sense: nothing either.
+        for (c, marks) in [(c, marks.as_str()), (Calendar { catch_up: false, ..c }, "job 1"), (c, "job x"), (c, "job"), (c, "other 1")] {
+            let (mut s, _) = job(c, later + 3600, marks);
+            assert!(s.take_missed().is_empty(), "{marks}");
+            assert_eq!(s.due(0), Some(later + 15 * 3600));
+        }
+    }
+
+    #[test]
+    fn a_run_that_takes_past_the_next_is_followed_by_one() {
+        for catch_up in [true, false] {
+            let (mut s, mut m) = job(Calendar { at: 43_200, catch_up, ..Calendar::default() }, NOON, "");
+            s.tick(&mut m);
+            let pid = s.pid_of("job").expect("due as the machine starts");
+            m.now = 30 * 3600 * 1000;
+            s.handle(Event::Exited { pid, code: 0 }, &mut m);
+            let end = NOON + 30 * 3600;
+            assert_eq!(s.due(0), Some(if catch_up { end + CATCH_UP_S } else { NOON + 2 * DAY_S }));
+        }
+    }
+
+    #[test]
+    fn the_clock_may_change_while_a_job_waits() {
+        let (mut s, mut m) = job(Calendar { at: 13 * 3600, days: 1 << 4, ..Calendar::default() }, NOON, "");
+        assert_eq!(s.state_of("job"), Some(State::Waiting { until: 3_600_000 }));
+        // The clock's own grain is no change.
+        m.now = 999;
+        s.tick(&mut m);
+        assert_eq!(s.state_of("job"), Some(State::Waiting { until: 3_600_000 }));
+        // Set half an hour forward, then to a day before.
+        m.wall = Some(NOON + 1800);
+        s.tick(&mut m);
+        assert_eq!(s.state_of("job"), Some(State::Waiting { until: 1_800_999 }));
+        m.wall = Some(NOON - DAY_S);
+        s.tick(&mut m);
+        assert_eq!(s.due(0), Some(NOON + 3600));
+        // Past the time, as after a sleep: it runs, once, also when the clock is then put back a little.
+        m.wall = Some(NOON + 3700);
+        s.tick(&mut m);
+        let pid = s.pid_of("job").unwrap();
+        m.wall = Some(NOON + 3500);
+        s.handle(Event::Exited { pid, code: 0 }, &mut m);
+        assert_eq!(s.due(0), Some(NOON + 3600 + 7 * DAY_S));
+        // Put back by years: the clock was wrong before, so the job does not wait for the time it had.
+        m.wall = Some(NOON - 1000 * DAY_S);
+        s.tick(&mut m);
+        assert!(s.due(0).unwrap() <= NOON - 993 * DAY_S);
+    }
+
+    #[test]
+    fn a_stopped_job_misses_nothing() {
+        let (mut s, mut m) = job(Calendar { at: 13 * 3600, catch_up: true, ..Calendar::default() }, NOON, "");
+        s.handle(Event::Stop { name: "job".into() }, &mut m);
+        assert_eq!(s.due(0), None);
+        m.now = 3 * DAY_S * 1000;
+        s.handle(Event::Start { name: "job".into() }, &mut m);
+        assert!(s.take_missed().is_empty());
+        assert_eq!(s.due(0), Some(NOON + 3600 + 3 * DAY_S));
+    }
+
     #[test]
     fn calendar_job_runs_daily_at_its_time() {
         let mut job = unit("nightly", &[]);
         job.kind = Kind::Oneshot;
-        job.timer = Some(crate::unit::Timer { first_ms: 0, every_ms: 0, at: Some(2 * 3600) });
+        job.timer = at(Calendar { at: 2 * 3600, ..Calendar::default() });
         let mut s = Supervisor::new(vec![job]).unwrap();
         let mut m = Mock::new();
         // 01:59:00 on some day: the first run is a minute away.
@@ -959,7 +1128,7 @@ mod tests {
         // Without a wall clock it runs a day after it may first run.
         let mut job = unit("blind", &[]);
         job.kind = Kind::Oneshot;
-        job.timer = Some(crate::unit::Timer { first_ms: 0, every_ms: 0, at: Some(0) });
+        job.timer = at(Calendar::default());
         let mut s = Supervisor::new(vec![job]).unwrap();
         let mut m = Mock::new();
         m.now = 5;
@@ -971,7 +1140,7 @@ mod tests {
     fn timed_job_runs_on_schedule_and_on_request() {
         let mut job = unit("tick", &[]);
         job.kind = Kind::Oneshot;
-        job.timer = Some(crate::unit::Timer { first_ms: 1000, every_ms: 5000, at: None });
+        job.timer = Some(crate::unit::Timer { first_ms: 1000, every_ms: 5000, calendar: None });
         let mut s = Supervisor::new(vec![job]).unwrap();
         let mut m = Mock::new();
         s.boot(&mut m);
