@@ -93,8 +93,9 @@ These parts work without a pointer:
 - **Print:** Ctrl+P in Files (for the chosen file) and Notes. Up, Down, Home and End choose the printer, Enter
   prints, Escape closes; the screen reader reads each printer with its address.
 - **Escape:** closes Settings, Notes and Files (in Files, the first Escape clears the selection).
-- **Files:** Home and End jump to the first and last item.
-- **Notes:** Home and End go to the first and last line.
+- **Files:** Home and End jump to the first and last item, and what is chosen is scrolled into view. Page Up and Page
+  Down scroll by a page.
+- **Notes:** Home and End go to the first and last page, Page Up and Page Down by a page.
 - **Magnifier:** Super+= zooms in, Super+- zooms out, Super+0 turns it off.
 - **Settings:** Tab and Shift+Tab move between its pages.
   - Permissions: the arrow keys, Page Up and Page Down.
@@ -157,6 +158,9 @@ with a sample number and clock.
      and ligatures.
   4. Right-to-left runs are laid out reversed, with mirrored brackets.
 
+  The controls that turn text around by force (embeddings, overrides and isolates) are not followed: each shows as a
+  box. With them a file could show under a name that is not its own. Direction marks (LRM, RLM) work.
+
 desktopd loads two fallback fonts, subset copies of Noto Sans Arabic and Noto Sans Hebrew
 (`assets/fonts/`, SIL Open Font License, see `NOTO-OFL.txt`).
 
@@ -168,6 +172,8 @@ Host tests in `gfx::text` cover:
 - running with no fallback fonts;
 - the text scale;
 - a random-input fuzz.
+
+The fuzz target `text` runs strings through the layout, wrapping and drawing.
 
 The QEMU suite also takes an Arabic screenshot: with ar-EG, the shelf tooltip and the bar are in Arabic.
 

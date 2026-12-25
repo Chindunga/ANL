@@ -1,0 +1,6 @@
+[package]
+name = "aurora_userland"
+version = "0.0.0"
+publish = false
+edition = "2021"
+description = "What the USB drivers and powerd use of the userland library, for the host: memory, mailboxes, a clock and a log"

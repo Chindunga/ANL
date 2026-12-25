@@ -33,6 +33,12 @@ and the server scheduling class, and restarts it up to 3 times. It talks to it t
 event ring (kernel to `powerd`), an answer ring and a status text. Only the process the kernel started can be
 the port: the kernel finds the block from that process's first line, so another program has nothing to claim.
 
+Neither side trusts the ring. The kernel reads `powerd`'s orders in one place (`Order::read`), which checks every field.
+It carries out at most 16 changes to devices and processors a second and logs 2 notes; what is more is answered "busy",
+and `powerd` asks again a second later. `powerd` learns of a program's end after all its requests, and that notice is never
+dropped, so an assertion goes with the program that held it.
+The fuzz target `power` runs `powerd` itself against a model of the kernel's side.
+
 Sleep, from request to S3:
 
 1. A request arrives: `power sleep`, the lock screen's Sleep button, `pmset sleepnow`, or `power(POWER_SLEEP)`

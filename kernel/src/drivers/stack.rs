@@ -288,7 +288,7 @@ impl Net {
         (k + 1) * self.impair as u64 / 100 > k * self.impair as u64 / 100
     }
 
-    fn put(&self, off: usize, bytes: &[u8]) -> bool { proc::poke(self.pid, self.ctl + off as u64, bytes) }
+    fn put(&self, off: usize, bytes: &[u8]) -> bool { proc::poke(self.pid, self.ctl.wrapping_add(off as u64), bytes) }
     fn wake(&self) { proc::kernel_send(self.pid, &[ipc::MSG_WAKE]); }
 
     /// `netd` ended or broke the protocol: forget it; `poll` starts another.
@@ -361,7 +361,7 @@ impl Net {
             slot.extend_from_slice(&(f.len() as u32).to_le_bytes());
             slot.extend_from_slice(&[flag, 0, 0, 0]);
             slot.extend_from_slice(&f);
-            if !proc::poke(self.pid, c.rx_addr + ((self.rx_wr as usize % ipc::SLOTS) * ipc::SLOT_BYTES) as u64, &slot) { self.lost("unmapped its receive ring"); return; }
+            if !proc::poke(self.pid, c.rx_addr.wrapping_add(((self.rx_wr as usize % ipc::SLOTS) * ipc::SLOT_BYTES) as u64), &slot) { self.lost("unmapped its receive ring"); return; }
             self.rx_wr = self.rx_wr.wrapping_add(1);
             woke = true;
         }
@@ -372,7 +372,7 @@ impl Net {
         let pending = c.tx_wr.wrapping_sub(self.tx_rd);
         if pending > ipc::SLOTS as u32 { self.lost("broke its transmit ring"); return; }
         for _ in 0..pending {
-            let at = c.tx_addr + ((self.tx_rd as usize % ipc::SLOTS) * ipc::SLOT_BYTES) as u64;
+            let at = c.tx_addr.wrapping_add(((self.tx_rd as usize % ipc::SLOTS) * ipc::SLOT_BYTES) as u64);
             let mut head = [0u8; 5];
             if !proc::peek(self.pid, at, &mut head) { self.lost("unmapped its transmit ring"); return; }
             let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
@@ -401,7 +401,7 @@ impl Net {
             slot.extend_from_slice(&(f.len() as u32).to_le_bytes());
             slot.extend_from_slice(&[flag, 0, 0, 0]);
             slot.extend_from_slice(&f);
-            if !proc::poke(self.pid, c.rx_addr + ((self.rx_wr as usize % ipc::SLOTS) * ipc::SLOT_BYTES) as u64, &slot) { self.lost("unmapped its receive ring"); return; }
+            if !proc::poke(self.pid, c.rx_addr.wrapping_add(((self.rx_wr as usize % ipc::SLOTS) * ipc::SLOT_BYTES) as u64), &slot) { self.lost("unmapped its receive ring"); return; }
             self.rx_wr = self.rx_wr.wrapping_add(1);
             back = true;
         }
@@ -411,7 +411,7 @@ impl Net {
         if lines > ipc::LOG_SLOTS as u32 { self.lost("broke its log ring"); return; }
         for _ in 0..lines {
             let mut slot = [0u8; ipc::LOG_BYTES];
-            if !proc::peek(self.pid, c.log_addr + ((self.log_rd as usize % ipc::LOG_SLOTS) * ipc::LOG_BYTES) as u64, &mut slot) { self.lost("unmapped its log"); return; }
+            if !proc::peek(self.pid, c.log_addr.wrapping_add(((self.log_rd as usize % ipc::LOG_SLOTS) * ipc::LOG_BYTES) as u64), &mut slot) { self.lost("unmapped its log"); return; }
             let end = slot[1..].iter().position(|&b| b == 0).map_or(ipc::LOG_BYTES, |p| p + 1);
             // Printable text only: a line from netd may quote what a visitor sent.
             let text: String = String::from_utf8_lossy(&slot[1..end]).chars().filter(|ch| !ch.is_control()).collect();

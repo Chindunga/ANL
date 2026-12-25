@@ -16,7 +16,7 @@ for t in ${*:-$all}; do
   nice -n 19 "fuzz/target/x86_64-unknown-linux-gnu/release/$t" "fuzz/corpus/$t" -max_len=$max -max_total_time="$secs" \
     -timeout=20 -rss_limit_mb=3000 -print_final_stats=1 -artifact_prefix="fuzz/artifacts/$t/" >"$logs/$t.log" 2>&1
   rc=$?; [ $rc = 0 ] || bad=1
-  runs=$(sed -n 's/^stat::number_of_executed_units: *//p' "$logs/$t.log"); new=$(sed -n 's/^stat::new_units_added: *//p' "$logs/$t.log")
+  runs=$(sed -n 's/^stat::number_of_executed_units: *//p' "$logs/$t.log" | tail -1); new=$(sed -n 's/^stat::new_units_added: *//p' "$logs/$t.log" | tail -1)
   cov=$(grep -o 'cov: [0-9]*' "$logs/$t.log" | tail -1 | cut -d' ' -f2)
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%F)" "$(git rev-parse --short HEAD 2>/dev/null)" "$t" "$([ $rc = 0 ] && echo clean || echo FAILED)" \
     "$secs" "${runs:-?}" "${cov:-?}" "$(ls "fuzz/corpus/$t" | wc -l)" >> fuzz/trend.tsv

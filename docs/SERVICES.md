@@ -96,6 +96,7 @@ From init:
 | `granted <endpoint> <pid>` | client | talk to this pid |
 | `refused <endpoint> <reason>` | client | `no-such-endpoint`, `unknown-client`, `not-permitted`, `unavailable` or `busy` |
 | `ping` | service | a health check: answer `pong` within the unit's `timeout_ms` |
+| `stop` | service | finish and exit within the unit's `[stop] grace_ms` |
 | `stash <n> <key> <value>` / `stash-end <count>` | service | the answer to `restore <n>` |
 | `stash-refused <key> <reason>` | service | `bad-key`, `value-too-long` or `full` |
 
@@ -140,7 +141,7 @@ last lines itself, and images without initd have the kernel write the file.
 `power off` and `restart` first send initd `shutdown`. initd marks every
 unit without a process stopped, then stops running units whose dependents
 have all stopped (dependents first, following `requires`, `wants` and
-`after`), and exits when nothing is left. The kernel waits up to 5 s for that,
+`after`), and exits when nothing is left. A unit with `[stop]` is asked first (below). The kernel waits up to 5 s for that,
 writes the log, syncs the disks, and then turns the machine off or restarts it.
 
 ## Supervision
@@ -149,6 +150,11 @@ writes the log, syncs the disks, and then turns the machine off or restarts it.
   seconds and expects `pong` within M ms. A missed answer ends the process and counts as a failure under the
   restart policy (`missed a health check` in its history). Services built on `aurora_userland::svc` answer
   with `svc::answer_ping`. Only long-running units can have one.
+- **A grace before the end.** `[stop] grace_ms = N` (at most 2000): when init stops a running unit, whether at power
+  off, for `services stop` or `restart`, or because a hard dependency broke, it sends `stop` and ends the process
+  only N ms later, if it is still there. Services check with `aurora_userland::svc::asked_to_stop`. A second stop does
+  not wait. Units without the section end at once. `netd` uses it to give its DHCPv6 address back and to leave a
+  Wi-Fi network.
 - **Restart loops.** Besides the budget (`max` failures in a row, reset by `stable_ms` of uptime), init counts
   the restarts within `loop_window_s` (default 300). More than `loop_max` (default 10) marks the unit
   `failed (restart loop)`, even when every run lasted past `stable_ms` so the budget never ran out. Its hard

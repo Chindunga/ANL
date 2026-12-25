@@ -1,0 +1,247 @@
+//! Menus: a bar of them at the top of a window, and choices that open a list (1.2). What opens lies over the other
+//! controls and takes every key and click until it closes.
+use crate::event::{Key, Phase};
+use crate::ui::{Action, Kind, Rect, Ui, WidgetId, FIELD_PAD, TEXT};
+use alloc::string::String;
+use alloc::vec::Vec;
+use gfx::canvas::Canvas;
+use gfx::text::{Face, Fonts};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuItem { pub text: String, pub enabled: bool }
+
+impl MenuItem {
+    /// What the item says, and the shortcut after the tab in its text (`Save\tCtrl+S`).
+    fn parts(&self) -> (&str, &str) { self.text.split_once('\t').unwrap_or((&self.text, "")) }
+    fn line(&self) -> bool { self.text == "-" }
+    fn can(&self) -> bool { self.enabled && !self.line() }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Menu { pub title: String, pub items: Vec<MenuItem> }
+
+impl Menu {
+    /// A menu and its items. `-` draws a line between groups. A tab and `Ctrl+` with a letter at the end is the item's
+    /// shortcut: it works while the menu is closed.
+    pub fn new(title: &str, items: &[&str]) -> Menu { Menu { title: String::from(title), items: items.iter().map(|t| MenuItem { text: String::from(*t), enabled: true }).collect() } }
+}
+
+/// An open menu or list of choices.
+pub(crate) struct Popup { pub owner: usize, pub menu: usize, rect: Rect, /** The first item shown. */ top: usize, hot: Option<usize> }
+
+impl Popup {
+    /// What it covers, its shadow included.
+    pub fn area(&self) -> Rect { self.rect.grow(SHADOW) }
+}
+
+const SHADOW: i32 = 10;
+/// Above and below the items, and beside them.
+const EDGE: i32 = 5;
+const SIDE: i32 = 26;
+
+/// `Ctrl+S`: the letter.
+fn shortcut_key(t: &str) -> Option<char> {
+    let mut c = t.strip_prefix("Ctrl+")?.chars();
+    c.next().filter(|_| c.next().is_none()).map(|c| c.to_ascii_lowercase())
+}
+
+impl Ui {
+    /// A row of menus, for the top of the window. An item chosen comes as [`Action::Menu`].
+    pub fn menu_bar(&mut self, id: WidgetId, r: Rect, menus: Vec<Menu>) -> WidgetId { self.add(id, Kind::MenuBar { menus, at: 0 }, r, "") }
+    /// One of several choices; `prompt` shows while none is made. A choice comes as [`Action::Selected`]; the calls for
+    /// lists (`selected`, `select`, `set_items`) work on it.
+    pub fn choice(&mut self, id: WidgetId, r: Rect, items: Vec<String>, selected: Option<usize>, prompt: &str) -> WidgetId {
+        let selected = selected.filter(|s| *s < items.len());
+        self.add(id, Kind::Choice { items, selected }, r, prompt)
+    }
+    /// Whether a menu's item can be chosen (at the start, every one can).
+    pub fn set_item_enabled(&mut self, id: WidgetId, menu: usize, item: usize, on: bool) {
+        let Some(i) = self.idx(id) else { return };
+        if let Kind::MenuBar { menus, .. } = &mut self.widgets[i].kind { if let Some(t) = menus.get_mut(menu).and_then(|m| m.items.get_mut(item)) { t.enabled = on; } }
+        if let Some(p) = &self.popup { self.damage.push(p.area()); }
+    }
+
+    /// The enabled item with this shortcut.
+    pub(crate) fn shortcut(&self, c: char) -> Option<Action> {
+        self.widgets.iter().filter(|w| w.enabled).find_map(|w| {
+            let Kind::MenuBar { menus, .. } = &w.kind else { return None };
+            menus.iter().enumerate().find_map(|(m, menu)| menu.items.iter().position(|t| t.can() && shortcut_key(t.parts().1) == Some(c)).map(|k| Action::Menu(w.id, m, k)))
+        })
+    }
+
+    /// Where menu `k`'s title stands in its bar.
+    pub(crate) fn title_rect(&self, i: usize, k: usize) -> Rect {
+        let w = &self.widgets[i];
+        let Kind::MenuBar { menus, .. } = &w.kind else { return Rect::default() };
+        let wide = |t: &str| self.widths.sum(t) as i32 + 20;
+        Rect::new(w.rect.x + menus[..k].iter().map(|m| wide(&m.title)).sum::<i32>(), w.rect.y, wide(&menus[k].title), w.rect.h)
+    }
+
+    fn popup_items(&self) -> Vec<MenuItem> {
+        let Some(p) = &self.popup else { return Vec::new() };
+        self.items_of(p.owner, p.menu)
+    }
+    fn items_of(&self, owner: usize, menu: usize) -> Vec<MenuItem> {
+        match &self.widgets[owner].kind {
+            Kind::MenuBar { menus, .. } => menus.get(menu).map_or(Vec::new(), |m| m.items.clone()),
+            Kind::Choice { items, .. } => items.iter().map(|t| MenuItem { text: t.replace('\t', " "), enabled: true }).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Opens menu `menu` of control `i`, or its choices. With `keys` its first item, or the present choice, is marked.
+    pub(crate) fn open_popup(&mut self, i: usize, menu: usize, keys: bool) {
+        self.close_popup();
+        let items = self.items_of(i, menu);
+        if items.is_empty() { return; }
+        let chosen = match &mut self.widgets[i].kind { Kind::Choice { selected, .. } => *selected, Kind::MenuBar { at, .. } => { *at = menu; None } _ => None };
+        let bar = matches!(self.widgets[i].kind, Kind::MenuBar { .. });
+        let from = if bar { self.title_rect(i, menu) } else { self.widgets[i].rect };
+        let widest = items.iter().map(|t| { let (a, b) = t.parts(); self.widths.sum(a) + if b.is_empty() { 0.0 } else { self.widths.sum(b) + 24.0 } }).fold(0.0, f32::max);
+        let w = (widest as i32 + 2 * SIDE).max(if bar { 120 } else { from.w }).min(self.w);
+        let row = self.item_h();
+        // Below its control; above it where there is more room; no more rows than fit.
+        let (below, above) = (self.h - (from.y + from.h), from.y);
+        let want = items.len() as i32 * row + 2 * EDGE;
+        let up = want > below && above > below;
+        let rows = ((if up { above } else { below } - 2 * EDGE) / row).clamp(1, items.len() as i32);
+        let h = rows * row + 2 * EDGE;
+        let y = if up { from.y - h } else { from.y + from.h };
+        let rect = Rect::new(from.x.min(self.w - w).max(0), y, w, h);
+        let hot = chosen.or_else(|| if keys { items.iter().position(MenuItem::can) } else { None });
+        self.popup = Some(Popup { owner: i, menu, rect, top: 0, hot });
+        self.show_hot();
+        self.damage.push(rect.grow(SHADOW));
+        self.touch(i);
+    }
+
+    pub(crate) fn close_popup(&mut self) {
+        let Some(p) = self.popup.take() else { return };
+        self.damage.push(p.area());
+        if p.owner < self.widgets.len() { self.touch(p.owner); }
+    }
+
+    fn item_h(&self) -> i32 { (self.theme.px(26.0) as i32).max(1) }
+    fn popup_rows(&self) -> usize { self.popup.as_ref().map_or(0, |p| ((p.rect.h - 2 * EDGE) / self.item_h()).max(1) as usize) }
+    fn show_hot(&mut self) {
+        let rows = self.popup_rows();
+        if let Some(Popup { top, hot: Some(k), .. }) = &mut self.popup { *top = (*top).clamp((*k + 1).saturating_sub(rows), *k); }
+    }
+    fn mark(&mut self, hot: Option<usize>) {
+        let Some(p) = &mut self.popup else { return };
+        if p.hot == hot { return; }
+        p.hot = hot;
+        let a = p.area();
+        self.damage.push(a);
+        self.show_hot();
+    }
+
+    /// Item `k` of what is open: it closes, and the app is told.
+    fn choose(&mut self, k: usize, out: &mut Vec<Action>) {
+        if !self.popup_items().get(k).is_some_and(MenuItem::can) { return; }
+        let (owner, menu) = self.popup.as_ref().map_or((0, 0), |p| (p.owner, p.menu));
+        self.close_popup();
+        let id = self.widgets[owner].id;
+        match &mut self.widgets[owner].kind {
+            Kind::Choice { selected, .. } => if *selected != Some(k) { *selected = Some(k); out.push(Action::Selected(id, k)); },
+            _ => out.push(Action::Menu(id, menu, k)),
+        }
+    }
+
+    pub(crate) fn popup_key(&mut self, k: Key, out: &mut Vec<Action>) {
+        let Some((owner, menu, hot)) = self.popup.as_ref().map(|p| (p.owner, p.menu, p.hot)) else { return };
+        let items = self.popup_items();
+        match k {
+            Key::Escape => self.close_popup(),
+            Key::Enter | Key::Char(' ') => if let Some(h) = hot { self.choose(h, out); },
+            Key::Tab | Key::BackTab => { self.close_popup(); self.move_focus(k == Key::BackTab, out); }
+            // The next one that can be chosen, round the end.
+            Key::Up | Key::Down => {
+                let n = items.len();
+                let from = hot.unwrap_or(if k == Key::Up { 0 } else { n - 1 });
+                let next = (1..=n).map(|d| if k == Key::Up { (from + n - d) % n } else { (from + d) % n }).find(|&j| items[j].can());
+                if next.is_some() { self.mark(next); }
+            }
+            Key::Home => self.mark(items.iter().position(MenuItem::can)),
+            Key::End => self.mark(items.iter().rposition(MenuItem::can)),
+            Key::Left | Key::Right => if let Kind::MenuBar { menus, .. } = &self.widgets[owner].kind {
+                let n = menus.len();
+                self.open_popup(owner, if k == Key::Left { (menu + n - 1) % n } else { (menu + 1) % n }, true);
+            },
+            _ => {}
+        }
+    }
+
+    /// Moves what shows of an open list; what is marked is let go.
+    pub(crate) fn scroll_popup(&mut self, by: isize) {
+        let last = self.popup_items().len().saturating_sub(self.popup_rows());
+        let Some(p) = &mut self.popup else { return };
+        let to = p.top.saturating_add_signed(by).min(last);
+        if to == p.top { return; }
+        (p.top, p.hot) = (to, None);
+        let a = p.area();
+        self.damage.push(a);
+    }
+
+    fn item_under(&self, x: i32, y: i32) -> Option<usize> {
+        let p = self.popup.as_ref()?;
+        if !p.rect.contains(x, y) || y < p.rect.y + EDGE || y >= p.rect.y + p.rect.h - EDGE { return None; }
+        Some(p.top + ((y - p.rect.y - EDGE) / self.item_h()) as usize)
+    }
+
+    /// The pointer while something is open. False if the event is the other controls' after all.
+    pub(crate) fn popup_pointer(&mut self, x: i32, y: i32, phase: Phase, out: &mut Vec<Action>) -> bool {
+        let Some((owner, menu, inside)) = self.popup.as_ref().map(|p| (p.owner, p.menu, p.rect.contains(x, y))) else { return false };
+        let under = self.item_under(x, y);
+        // The title under the pointer: menus open one after the other while the button is held.
+        let title = match &self.widgets[owner].kind { Kind::MenuBar { menus, .. } => (0..menus.len()).find(|&k| self.title_rect(owner, k).contains(x, y)), _ => None };
+        match phase {
+            Phase::Move | Phase::Down if inside => self.mark(under.filter(|&k| self.popup_items().get(k).is_some_and(MenuItem::can))),
+            Phase::Move => match title { Some(k) if k != menu => self.open_popup(owner, k, false), _ => self.mark(None) },
+            Phase::Down => match title { Some(k) if k != menu => self.open_popup(owner, k, false), _ => self.close_popup() },
+            Phase::Up => if let Some(k) = under { self.choose(k, out); },
+        }
+        true
+    }
+
+    /// A press on a menu bar or a choice.
+    pub(crate) fn press_popup_owner(&mut self, i: usize, x: i32) {
+        let menu = match &self.widgets[i].kind {
+            Kind::MenuBar { menus, .. } => match (0..menus.len()).find(|&k| { let r = self.title_rect(i, k); x >= r.x && x < r.x + r.w }) { Some(k) => k, None => return },
+            _ => 0,
+        };
+        self.open_popup(i, menu, false);
+    }
+
+    pub(crate) fn draw_popup(&self, cv: &mut Canvas, fonts: &mut Fonts) {
+        let Some(p) = &self.popup else { return };
+        let pal = self.theme.palette();
+        let size = self.theme.px(TEXT);
+        let (x, y, w, h) = (p.rect.x as f32, p.rect.y as f32, p.rect.w as f32, p.rect.h as f32);
+        for (d, a) in [(6.0, 0.04), (4.0, 0.06), (2.0, 0.08)] { cv.fill_rrect(x - d, y - d + 2.0, w + 2.0 * d, h + 2.0 * d, 6.0 + d, 0, a); }
+        cv.fill_rrect(x, y, w, h, 6.0, pal.field, 1.0);
+        cv.stroke_rrect(x, y, w, h, 6.0, 1.0, pal.border, 1.0);
+        let chosen = match &self.widgets[p.owner].kind { Kind::Choice { selected, .. } => *selected, _ => None };
+        let (row, items) = (self.item_h(), self.popup_items());
+        let rows = self.popup_rows();
+        for (k, t) in items.iter().enumerate().skip(p.top).take(rows) {
+            let ry = p.rect.y + EDGE + (k - p.top) as i32 * row;
+            let mid = ry as f32 + row as f32 * 0.5;
+            if t.line() { cv.fill_rect(p.rect.x + 10, mid as i32, p.rect.w - 20, 1, pal.border, 1.0); continue; }
+            let hot = p.hot == Some(k);
+            if hot { cv.fill_rrect(x + 4.0, ry as f32, w - 8.0, row as f32, 4.0, pal.accent, 1.0); }
+            let c = if hot { pal.on_accent } else if t.enabled { pal.fg } else { pal.dim };
+            let (label, key) = t.parts();
+            let base = mid + size * 0.36;
+            let left = x + SIDE as f32;
+            if chosen == Some(k) { cv.line(x + FIELD_PAD + 1.0, mid, x + FIELD_PAD + 4.0, mid + 4.0, 1.8, c, 1.0); cv.line(x + FIELD_PAD + 4.0, mid + 4.0, x + FIELD_PAD + 11.0, mid - 4.0, 1.8, c, 1.0); }
+            let label = fonts.fit(Face::Regular, size, label, w - 2.0 * SIDE as f32 + 14.0, "\u{2026}");
+            fonts.draw(cv, Face::Regular, size, left, base, &label, c, 1.0, 0.0);
+            if !key.is_empty() { fonts.draw_right(cv, Face::Regular, size, x + w - 14.0, base, key, if hot { pal.on_accent } else { pal.dim }, 1.0); }
+        }
+        // More above or below than shows.
+        let mark = |cv: &mut Canvas, my: f32, d: f32| { let mx = x + w - 10.0; cv.line(mx - 3.0, my, mx, my + d, 1.4, pal.dim, 1.0); cv.line(mx, my + d, mx + 3.0, my, 1.4, pal.dim, 1.0); };
+        if p.top > 0 { mark(cv, y + 7.0, -3.0); }
+        if p.top + rows < items.len() { mark(cv, y + h - 7.0, 3.0); }
+    }
+}

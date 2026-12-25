@@ -12,3 +12,7 @@ max = 5
 backoff = "exponential"
 base_ms = 1000
 stable_ms = 10000
+
+# Asked first, so that it can give its DHCPv6 address back and leave a Wi-Fi network.
+[stop]
+grace_ms = 1000

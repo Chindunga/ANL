@@ -29,7 +29,7 @@ use powercore::telemetry::{self as tele, Store};
 entry!(main);
 
 #[global_allocator]
-static ALLOC: GrowHeap = GrowHeap::new(256 << 10, 4 << 20);
+static ALLOC: GrowHeap = GrowHeap::new(256 << 10, 6 << 20);
 
 static mut CTL: *mut Ctl = core::ptr::null_mut();
 fn ctl() -> *mut Ctl { unsafe { CTL } }
@@ -92,8 +92,9 @@ fn errno(e: PowerError) -> u64 {
 }
 fn hhmm(m: u64) -> String { format!("{:02}:{:02}", m / 60, m % 60) }
 
-struct Daemon {
+pub struct Daemon {
     core: PowerCore,
+    ev: *const u8,
     out: *mut u8,
     status: *mut u8,
     hooks: BTreeSet<u32>,
@@ -106,6 +107,7 @@ struct Daemon {
     emerg: Emergency,
     devices: Vec<(u32, u32, u64, String)>,
     graph: PowerGraph,
+    root: Option<NodeId>,
     nodes: Vec<(u32, NodeId)>,
     /// Protocol 3: per-device runtime power management decisions, and the policy's switch for them.
     devpm: DevicePm,
@@ -135,24 +137,14 @@ struct Daemon {
     sleeps: u64,
     timeouts: u64,
     dirty: bool,
+    status_at: u64,
 }
 
 impl Daemon {
     fn emit(&mut self, kind: u32, client: u32, token: u64, a: u64, b: u64, text: &str) {
-        // A full ring (64 answers the kernel has not read) means the kernel is not looking; wait for room.
-        let t0 = uptime_ms();
-        while get!(out_wr).wrapping_sub(get!(out_rd)) >= ipc::SLOTS as u32 {
-            if uptime_ms().saturating_sub(t0) > 5_000 { bail("the kernel stopped reading answers"); }
-            ring_kernel();
-            sleep(1);
-        }
         let mut o = Out { kind, client, token, a, b, text: [0; ipc::NAME] };
         ipc::set_name(&mut o.text, text);
-        let wr = get!(out_wr);
-        unsafe { wv(self.out.add((wr as usize % ipc::SLOTS) * ipc::OUT_BYTES) as *mut Out, o) };
-        fence(Ordering::SeqCst);
-        put!(out_wr, wr.wrapping_add(1));
-        ring_kernel();
+        self.emit_raw(o);
     }
 
     fn reply(&mut self, client: u32, ticket: u64, r: Result<u64, u64>) {
@@ -289,7 +281,8 @@ impl Daemon {
             ipc::EV_PROVIDER_ACK => {
                 let (res, applied, unsup, failed) = (e.b & 0xFF, (e.b >> 8) & 0xFF, (e.b >> 16) & 0xFF, (e.b >> 24) & 0xFF);
                 let out = self.orch.ack(now, e.client, e.token, e.a, res, applied, unsup, failed, &e.name);
-                if out != AckOutcome::Accepted { Line::new().s("powerd: acknowledgement refused (").s(&format!("{:?}", out)).s(") from provider ").u(e.client as u64).say(); }
+                if out == AckOutcome::Busy { Line::new().s("powerd: provider ").u(e.client as u64).s(" was busy: generation ").u(e.a).s(" goes out again").say(); }
+                else if out != AckOutcome::Accepted { Line::new().s("powerd: acknowledgement refused (").s(&format!("{:?}", out)).s(") from provider ").u(e.client as u64).say(); }
                 else { Line::new().s("powerd: provider ").u(e.client as u64).s(" generation ").u(e.a).s(": ").s(prov::result_text(res)).say(); }
             }
             ipc::EV_PROVIDER_LOST => self.orch.lost(now, e.client),
@@ -300,7 +293,7 @@ impl Daemon {
                     // Announced again: its flags changed (a driver went away or came).
                     Some(i) => self.devices[i].2 = e.b,
                     None if self.devices.len() < ipc::DEVICES_MAX => {
-                        let parent = self.nodes.iter().find(|n| n.0 == e.a as u32).map(|n| n.1);
+                        let parent = self.nodes.iter().find(|n| n.0 == e.a as u32).map(|n| n.1).or(self.root);
                         // D3hot-capable devices have states 0..=3; others only on (0).
                         if let Ok(id) = self.graph.add(&name, parent, if e.b & ipc::DS_PM != 0 { 3 } else { 0 }) { self.nodes.push((e.client, id)); }
                         self.devices.push((e.client, e.a as u32, e.b, name.clone()));
@@ -311,7 +304,7 @@ impl Daemon {
                 if let Some(x) = self.devpm.device(now, e.client, e.b, &name, self.runtime_pm, battery) { self.send_devices(alloc::vec![x]); }
             }
             ipc::EV_DEVICE_ACK => {
-                if !self.devpm.ack(e.client, e.token, e.a, e.b) { Line::new().s("powerd: device answer refused (nothing pending) for ").h(e.client as u64).say(); }
+                if !self.devpm.ack(now, e.client, e.token, e.a, e.b) { Line::new().s("powerd: device answer refused (nothing pending) for ").h(e.client as u64).say(); }
                 else {
                     let name = self.devpm.devices().iter().find(|d| d.id == e.client).map(|d| d.name.clone()).unwrap_or_default();
                     Line::new().s("powerd: device ").s(&name).s(": ").s(powercore::devpm::result_name(e.a)).s(if e.b & ipc::DS_SUSPENDED != 0 { ", in D3hot" } else { ", in D0" }).say();
@@ -340,9 +333,7 @@ impl Daemon {
 
     fn send_requests(&mut self, reqs: Vec<Request>) {
         for r in reqs {
-            let mut o = Out { kind: ipc::OUT_POLICY, client: r.provider, token: r.id, a: r.generation, b: r.mechanisms, text: r.values.encode() };
-            o.text = r.values.encode();
-            self.emit_raw(o);
+            self.emit_raw(Out { kind: ipc::OUT_POLICY, client: r.provider, token: r.id, a: r.generation, b: r.mechanisms, text: r.values.encode() });
         }
     }
 
@@ -358,6 +349,7 @@ impl Daemon {
     }
 
     fn emit_raw(&mut self, o: Out) {
+        // A full ring (64 answers the kernel has not read) means the kernel is not looking; wait for room.
         let t0 = uptime_ms();
         while get!(out_wr).wrapping_sub(get!(out_rd)) >= ipc::SLOTS as u32 {
             if uptime_ms().saturating_sub(t0) > 5_000 { bail("the kernel stopped reading answers"); }
@@ -511,8 +503,8 @@ impl Daemon {
         }
         let hooks: Vec<String> = self.hooks.iter().map(|p| format!("{}", p)).collect();
         t.push_str(&format!("hooks      {} client(s){}{}\n", hooks.len(), if hooks.is_empty() { "" } else { ": pid " }, hooks.join(", ")));
-        let audit = self.core.audit(now, 0);
-        t.push_str(&format!("assertions {} held; idle sleep {}\n", audit.len(), if self.core.blocks_idle_sleep() { "held off" } else { "allowed" }));
+        let held = self.core.assertions();
+        t.push_str(&format!("assertions {} held; idle sleep {}\n", held.len(), if self.core.blocks_idle_sleep() { "held off" } else { "allowed" }));
         t.push_str(&format!("platform   assertion requests: idle={}, system={}, display={} (display: through the policy to the display provider)\n",
             self.platform_mask & 1 != 0, self.platform_mask & 2 != 0, self.platform_mask & 4 != 0));
         let policy = self.core.policy_decision();
@@ -570,8 +562,8 @@ impl Daemon {
         if self.devpm.refused_acks > 0 { t.push_str(&format!("devpm      {} device answer(s) refused\n", self.devpm.refused_acks)); }
         t.push_str(&format!("wake       last wake source: {}\n", ipc::wake_source_text(self.last_wake)));
         for h in self.orch.history.iter().rev().take(8) { t.push_str(&format!("transition {}\n", h)); }
-        for a in audit.iter().take(24) {
-            t.push_str(&format!("  pid {}  {}  '{}'  {} s (id {})\n", a.owner, kind_name(a.kind), a.name, a.age_ms / 1000, a.id));
+        for a in held.iter().take(24) {
+            t.push_str(&format!("  pid {}  {}  '{}'  {} s (id {})\n", a.owner, kind_name(a.kind), a.name, now.saturating_sub(a.created_ms) / 1000, a.id));
         }
         t.push_str(&format!("history    {} sleep(s) through powerd, {} late acknowledgement(s){}\n", self.sleeps, self.timeouts,
             if self.last.is_empty() { String::new() } else { format!("; last: {}", self.last) }));
@@ -585,13 +577,8 @@ impl Daemon {
     }
 }
 
-fn main() -> i32 {
-    // Nothing but the console, memory and messages from here on; anything else ends the process.
-    let _ = restrict(s::ALLOW_CONSOLE | s::ALLOW_MEMORY | s::ALLOW_IPC, true);
-    let mut b = [0u8; s::MSG_MAX + 4];
-    loop {
-        if let Ok((0, n)) = msg_recv_wait(&mut b, 1000) { if n > 0 && b[4] == ipc::MSG_START { break; } }
-    }
+/// Maps the control block and the rings, names them to the kernel, and gives a daemon that knows nothing yet.
+pub fn start() -> Daemon {
     let ctl_bytes = (core::mem::size_of::<Ctl>() + 4095) & !4095;
     unsafe { CTL = map(ctl_bytes) as *mut Ctl };
     let ev = map(ipc::SLOTS * ipc::EVENT_BYTES);
@@ -608,37 +595,56 @@ fn main() -> i32 {
 
     let now = uptime_ms();
     let core = PowerCore::new(Config::default(), now, PowerSource::Ac);
-    let mut d = Daemon { core, out, status, hooks: BTreeSet::new(), platform_mask: 0,
-        tele: Store::new(), orch: Orchestrator::new(now.max(1)), emerg: Emergency::new(), devices: Vec::new(), graph: PowerGraph::new(), nodes: Vec::new(), devpm: DevicePm::new(now), runtime_pm: true, maintenance_alarm: false, dark_display: false,
+    // The tree has one root: what hangs off no bridge hangs off the root complex.
+    let mut graph = PowerGraph::new();
+    let root = graph.add("root complex", None, 0).ok();
+    let d = Daemon { core, ev, out, status, hooks: BTreeSet::new(), platform_mask: 0,
+        tele: Store::new(), orch: Orchestrator::new(now.max(1)), emerg: Emergency::new(), devices: Vec::new(), graph, root, nodes: Vec::new(), devpm: DevicePm::new(now), runtime_pm: true, maintenance_alarm: false, dark_display: false,
         last_wake: 0, sleep_failed: false, summary_at: now,
         idle_min: 0, idle_wake: 0, last_activity: now, asked: false,
-        schedule: None, minute: u64::MAX, stamp: u64::MAX, fired: u64::MAX, notice: None, last: String::new(), sleeps: 0, timeouts: 0, dirty: true };
+        schedule: None, minute: u64::MAX, stamp: u64::MAX, fired: u64::MAX, notice: None, last: String::new(), sleeps: 0, timeouts: 0, dirty: true, status_at: 0 };
     put!(state, ipc::STATE_READY);
-    let mut status_at = 0;
+    d
+}
+
+/// Everything there is to do now: the events the kernel added, then what time brings. Returns how many
+/// milliseconds may pass before the next turn, if no message comes first.
+pub fn turn(d: &mut Daemon) -> u64 {
+    let now = uptime_ms();
+    // Each slot is checked by kind; an unknown kind is skipped.
     loop {
-        let now = uptime_ms();
-        // Events the kernel added: each slot checked by kind; an unknown kind is skipped.
-        loop {
-            let rd = get!(ev_rd);
-            if rd == get!(ev_wr) { break; }
-            fence(Ordering::SeqCst);
-            let e: Event = unsafe { rv(ev.add((rd as usize % ipc::SLOTS) * ipc::EVENT_BYTES) as *const Event) };
-            fence(Ordering::SeqCst);
-            put!(ev_rd, rd.wrapping_add(1));
-            d.event(e, now);
-            d.actions(now);
-        }
-        d.core.tick(now);
+        let rd = get!(ev_rd);
+        if rd == get!(ev_wr) { break; }
+        fence(Ordering::SeqCst);
+        let e: Event = unsafe { rv(d.ev.add((rd as usize % ipc::SLOTS) * ipc::EVENT_BYTES) as *const Event) };
+        fence(Ordering::SeqCst);
+        put!(ev_rd, rd.wrapping_add(1));
+        d.event(e, now);
         d.actions(now);
-        d.safety(now);
-        d.actions(now);
-        d.idle(now);
-        let resend = d.devpm.due(now);
-        if !resend.is_empty() { d.send_devices(resend); }
-        // The status shows ages and countdowns: refresh it every few seconds as well.
-        if now >= status_at { status_at = now + 5_000; d.dirty = true; }
-        d.publish(now);
-        let next = d.core.next_deadline().into_iter().chain(d.orch.next_deadline()).chain(d.devpm.next_deadline()).min().map_or(1000, |t| t.saturating_sub(now).clamp(1, 1000));
+    }
+    d.core.tick(now);
+    d.actions(now);
+    d.safety(now);
+    d.actions(now);
+    d.idle(now);
+    let resend = d.devpm.due(now);
+    if !resend.is_empty() { d.send_devices(resend); }
+    // The status shows ages and countdowns: refresh it every few seconds as well.
+    if now >= d.status_at { d.status_at = now + 5_000; d.dirty = true; }
+    d.publish(now);
+    d.core.next_deadline().into_iter().chain(d.orch.next_deadline()).chain(d.devpm.next_deadline()).min().map_or(1000, |t| t.saturating_sub(now).clamp(1, 1000))
+}
+
+fn main() -> i32 {
+    // Nothing but the console, memory and messages from here on; anything else ends the process.
+    let _ = restrict(s::ALLOW_CONSOLE | s::ALLOW_MEMORY | s::ALLOW_IPC, true);
+    let mut b = [0u8; s::MSG_MAX + 4];
+    loop {
+        if let Ok((0, n)) = msg_recv_wait(&mut b, 1000) { if n > 0 && b[4] == ipc::MSG_START { break; } }
+    }
+    let mut d = start();
+    loop {
+        let next = turn(&mut d);
         let _ = msg_recv_wait(&mut b, next);
     }
 }

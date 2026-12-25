@@ -4,6 +4,8 @@
 //! glyph per character, left to right. Anything else is laid out properly:
 //! - **Bidirectional text.** The Unicode bidirectional algorithm (`unicode-bidi`, UAX #9) splits a line into
 //!   runs and orders them for display; right-to-left runs are drawn right to left, with mirrored brackets.
+//!   The controls that turn text around by force (embeddings, overrides, isolates) are drawn as boxes and do
+//!   nothing: with them a file could show under a name that is not its own.
 //! - **Font fallback.** A character the face lacks is taken from the first fallback font that has it
 //!   (Noto Sans Arabic and Hebrew in `desktopd`, added with [`Fonts::add_fallback`]).
 //! - **Shaping.** Runs set in a fallback font are shaped with `rustybuzz` (HarfBuzz's algorithm), so Arabic
@@ -12,7 +14,9 @@
 //!
 //! `scale` (Settings, `a11y text`) enlarges every size drawn or measured.
 use crate::canvas::{Canvas, Color};
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::vec::Vec;
 use fontdue::{Font, FontSettings, Metrics};
 
@@ -37,6 +41,32 @@ pub struct Fonts {
 /// One glyph placed on a line: its cache key and pen position (x from the start, y up from the baseline).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placed { pub key: (u8, u32, u32), pub x: f32, pub y: f32 }
+
+/// Glyphs kept drawn. Text that programs and files bring could name every character there is, in every size used.
+pub const GLYPHS: usize = 4096;
+
+/// The cache code of the box that stands for every character a face lacks.
+const MISSING: u32 = u32::MAX;
+
+/// Characters that nobody sees but that change what is seen: control characters, and those that set the direction of
+/// text or join and split it without a width.
+pub fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// Somebody else's text for a sentence of the system's own, such as a permission prompt: hidden characters show as `?`,
+/// and only the start and the end are given of what is longer than `max` characters.
+pub fn plain(s: &str, max: usize) -> String {
+    let show = |c: char| if hidden(c) { '?' } else { c };
+    let n = s.chars().count();
+    if n <= max { return s.chars().map(show).collect(); }
+    let head = max / 3;
+    s.chars().take(head).map(show).chain(['\u{2026}']).chain(s.chars().skip(n - (max - head).saturating_sub(1)).map(show)).collect()
+}
+
+/// The controls that turn the order of what follows around, whatever it is.
+fn turns(ch: char) -> bool { matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') }
 
 /// True for characters that make a line need the full layout: right-to-left scripts and the bidi controls.
 fn complex(ch: char) -> bool {
@@ -69,12 +99,21 @@ impl Fonts {
         if (s - self.scale).abs() > f32::EPSILON { self.scale = s; self.cache.clear(); }
     }
 
+    /// Glyphs in the cache.
+    pub fn cached(&self) -> usize { self.cache.len() }
+
+    /// Before a line: starts the cache afresh once it is full (never within a line, whose glyphs must stay).
+    fn room(&mut self) { if self.cache.len() >= GLYPHS { self.cache.clear(); } }
+
     fn sz(&self, size: f32) -> f32 { size * self.scale }
 
     fn ensure_char(&mut self, f: Face, ch: char, size: f32) -> (u8, u32, u32) {
-        let key = (f as u8, ch as u32, (size * 10.0) as u32);
-        let faces = &self.faces;
-        self.cache.entry(key).or_insert_with(|| faces[f as usize].rasterize(ch, size));
+        let mut key = (f as u8, ch as u32, (size * 10.0) as u32);
+        if self.cache.contains_key(&key) { return key; }
+        let face = &self.faces[f as usize];
+        let glyph = face.lookup_glyph_index(ch);
+        if glyph == 0 { key.1 = MISSING; }
+        self.cache.entry(key).or_insert_with(|| face.rasterize_indexed(glyph, size));
         key
     }
 
@@ -101,6 +140,9 @@ impl Fonts {
 
     /// Lays out one line: glyphs in display order with their positions, and the advance.
     pub fn layout(&mut self, f: Face, size: f32, s: &str, tracking: f32) -> (Vec<Placed>, f32) {
+        self.room();
+        let s: Cow<str> = if s.contains(turns) { s.replace(turns, "\u{fffd}").into() } else { s.into() };
+        let s = &*s;
         let size = self.sz(size);
         let mut out = Vec::new();
         let mut pen = 0.0f32;
@@ -134,7 +176,8 @@ impl Fonts {
                     match font {
                         None => {
                             let chars: Vec<char> = if rtl { text.chars().rev().map(mirror).collect() } else { text.chars().collect() };
-                            for ch in chars {
+                            // (Marks of direction and joiners the fallback fonts do not know have done their work.)
+                            for ch in chars.into_iter().filter(|&c| c.is_control() || !hidden(c)) {
                                 let k = self.ensure_char(f, ch, size);
                                 out.push(Placed { key: k, x: pen, y: 0.0 });
                                 pen += self.cache[&k].0.advance_width + tracking;
@@ -166,6 +209,7 @@ impl Fonts {
 
     /// Width in pixels, with optional extra tracking per glyph.
     pub fn measure(&mut self, f: Face, size: f32, s: &str, tracking: f32) -> f32 {
+        self.room();
         if self.simple(f, s) {
             let size = self.sz(size);
             let mut w = 0.0;
@@ -176,6 +220,54 @@ impl Fonts {
             return w;
         }
         self.layout(f, size, s, tracking).1
+    }
+
+    /// How much of `s` (bytes) fits in `maxw`, going by the width of each character alone. Takes no longer for a long `s`.
+    fn part(&mut self, f: Face, size: f32, s: &str, maxw: f32) -> usize {
+        let mut w = 0.0;
+        for (i, ch) in s.char_indices() {
+            w += self.measure(f, size, ch.encode_utf8(&mut [0; 4]), 0.0);
+            if w > maxw { return i; }
+        }
+        s.len()
+    }
+
+    /// `s`, or as much of it as fits in `maxw` with `end` after it (nothing, if not even one character does).
+    pub fn fit(&mut self, f: Face, size: f32, s: &str, maxw: f32, end: &str) -> String {
+        // (What is far too long is not measured whole: the characters alone tell.)
+        let near = self.part(f, size, s, maxw * 2.0 + 64.0);
+        if near == s.len() && self.measure(f, size, s, 0.0) <= maxw { return s.into(); }
+        let mut t = &s[..self.part(f, size, s, maxw)];
+        loop {
+            t = t.trim_end();
+            let Some((last, _)) = t.char_indices().next_back() else { return String::new() };
+            let all: String = [t, end].concat();
+            if self.measure(f, size, &all, 0.0) <= maxw { return all; }
+            t = &t[..last];
+        }
+    }
+
+    /// `text` in lines of at most `maxw`: broken at its line breaks and between words, and within a word only when that
+    /// is longer than a line.
+    pub fn wrap(&mut self, f: Face, size: f32, text: &str, maxw: f32) -> Vec<String> {
+        let mut out = Vec::new();
+        for para in text.split('\n') {
+            let mut cur = String::new();
+            for mut word in para.split(' ') {
+                let cand = if cur.is_empty() { String::from(word) } else { [&cur, " ", word].concat() };
+                if self.part(f, size, &cand, maxw * 2.0 + 64.0) == cand.len() && self.measure(f, size, &cand, 0.0) <= maxw { cur = cand; continue; }
+                if !cur.is_empty() { out.push(core::mem::take(&mut cur)); }
+                while self.part(f, size, word, maxw) < word.len() {
+                    let first = word.chars().next().map_or(0, char::len_utf8);
+                    let (a, b) = word.split_at(self.part(f, size, word, maxw).max(first));
+                    out.push(a.into());
+                    word = b;
+                }
+                cur = word.into();
+            }
+            out.push(cur);
+        }
+        out
     }
 
     fn blit(&self, cv: &mut Canvas, k: (u8, u32, u32), x: f32, baseline: f32, c: Color, a: f32) {
@@ -198,6 +290,7 @@ impl Fonts {
     /// Draws `s` with its baseline at `baseline`. Returns the advance.
     pub fn draw(&mut self, cv: &mut Canvas, f: Face, size: f32, x: f32, baseline: f32,
                 s: &str, c: Color, a: f32, tracking: f32) -> f32 {
+        self.room();
         if self.simple(f, s) {
             let size = self.sz(size);
             let mut pen = x;
@@ -242,6 +335,58 @@ mod tests {
         f
     }
     fn gid(data: &[u8], ch: char) -> u32 { Font::from_bytes(data, FontSettings::default()).unwrap().lookup_glyph_index(ch) as u32 }
+
+    #[test] fn text_is_not_turned_around_by_force() {
+        let mut f = fonts();
+        let codes = |g: &[Placed]| g.iter().map(|p| p.key.1).collect::<Vec<_>>();
+        // "gnp.exe" would have shown as "exe.png".
+        let (g, _) = f.layout(Face::Regular, 13.0, "a\u{202e}gnp.exe", 0.0);
+        let mut want: Vec<u32> = "a?gnp.exe".chars().map(|c| c as u32).collect();
+        want[1] = MISSING;
+        assert_eq!(codes(&g), want);
+        let (g, _) = f.layout(Face::Regular, 13.0, "\u{2067}\u{2066}a\u{2069}\u{2066}b\u{2069}\u{2069}", 0.0);
+        assert_eq!(codes(&g).into_iter().filter(|c| *c != MISSING).collect::<Vec<_>>(), ['a' as u32, 'b' as u32]);
+        // A mark of direction works and has no box of its own.
+        let (g, wide) = f.layout(Face::Regular, 13.0, "a\u{200e}b", 0.0);
+        assert!(!codes(&g).contains(&MISSING));
+        assert_eq!(wide, f.measure(Face::Regular, 13.0, "ab", 0.0));
+    }
+
+    #[test] fn the_glyph_cache_has_an_end() {
+        let mut f = fonts();
+        for from in (0x100..0x30000u32).step_by(0x200) {
+            let s: String = (from..from + 0x200).filter_map(char::from_u32).collect();
+            f.measure(Face::Regular, 13.0, &s, 0.0);
+            f.layout(Face::Mono, 14.0, &s, 0.0);
+            assert!(f.cached() <= GLYPHS + 0x400, "{}", f.cached());
+        }
+    }
+
+    #[test] fn someone_elses_text_stays_in_its_place() {
+        assert_eq!(plain("/home/a.txt", 72), "/home/a.txt");
+        assert_eq!(plain("a\n\nAllow?\u{202e}x\u{200b}", 72), "a??Allow??x?");
+        let long = alloc::format!("/home/alice/{}/secret.txt", "d".repeat(300));
+        let p = plain(&long, 72);
+        assert_eq!(p.chars().count(), 72);
+        assert!(p.starts_with("/home/alice/ddd") && p.ends_with("ddd/secret.txt") && p.contains('\u{2026}'));
+    }
+
+    #[test] fn long_text_is_cut_and_wrapped() {
+        let mut f = fonts();
+        assert_eq!(f.fit(Face::Regular, 13.0, "short", 100.0, "..."), "short");
+        assert_eq!(f.fit(Face::Regular, 13.0, "short", 1.0, "..."), "");
+        let long = "word ".repeat(40_000);
+        let t = f.fit(Face::Regular, 13.0, &long, 100.0, "...");
+        assert!(t.starts_with("word word") && t.ends_with("..."), "{t}");
+        assert!(f.measure(Face::Regular, 13.0, &t, 0.0) <= 100.0);
+        assert_eq!(f.wrap(Face::Regular, 13.0, "a b\n\nc", 100.0), ["a b", "", "c"]);
+        // A word longer than a line goes on in the next; nothing is lost.
+        let word = "x".repeat(400);
+        let lines = f.wrap(Face::Regular, 13.0, &alloc::format!("see {word} end"), 100.0);
+        assert_eq!(lines[0], "see");
+        assert!(lines.iter().all(|l| f.measure(Face::Regular, 13.0, l, 0.0) <= 100.0), "{lines:?}");
+        assert_eq!(lines.concat().replace(' ', ""), alloc::format!("see{word}end"));
+    }
 
     #[test] fn latin_takes_the_fast_path_unchanged() {
         let mut f = fonts();

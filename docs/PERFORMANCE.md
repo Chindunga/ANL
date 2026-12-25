@@ -10,7 +10,7 @@ the numbers today, and what the measurements already changed.
 | `perfbase` | System call, yield, pipe round trip and throughput, message round trip to itself and to another process (`switch`), starting a program (`spawn`), demand-paging fault, mmap and unmap, one call to the system service, file appends and mapped reads in AuraFS | Process suite (`scripts/qemu-test.py`, workflow `process`), or `run perfbase` in a terminal |
 | Boot line | `boot: first frame after N ms of kernel uptime` on the serial log, every boot | Every suite |
 | Frame lines | Test builds log each frame with the time to draw and present it in microseconds; the process suite takes the lower quartiles of whole-screen frames (`frame.full`) and partial ones (`frame.part`) over its run. A run has about ten whole-screen frames, half drawn while heavy test programs run; their median jumped between 51 and 127 ms from one run to the next, the lower quartile stays within 37 to 49 ms | Process suite |
-| `nettest perf` | `net.udp.rtt` (a datagram to the host's echo server and back, median of 40), `net.http` (a whole small HTTP request, median of 9), `net.tcp.down` (1 MiB over one connection) | Main suite, against QEMU's user network; written to `target/perf-main.txt` and compared with [`docs/evidence/perf-baseline-main.txt`](evidence/perf-baseline-main.txt) |
+| `nettest perf` | `net.udp.rtt` (a datagram to the host's echo server and back, median of 40), `net.http` (a whole small HTTP request, median of 9), `net.tcp.down` (1 MiB over one connection); in suite `netperf` also `net.tcp.up` (the other way, to a sink on the host) | Main suite, against QEMU's user network; written to `target/perf-main.txt` and compared with [`docs/evidence/perf-baseline-main.txt`](evidence/perf-baseline-main.txt) |
 | `schedbench` | Scheduler scale and fairness (1 to 32 programs), nice shares, wake-up latency idle and loaded, start-and-reap cost and leaks | Process suite; numbers in [ROADMAP-STATUS](ROADMAP-STATUS.md#phase-1-62--scheduler-and-process-lifecycle) |
 | `iotest` | Block cache hits, misses and read-ahead use for a file read twice | Storage suites |
 | Player lines | Frames presented and dropped, presentation delay, A/V skew | Player suite (`boot1`) |
@@ -72,6 +72,7 @@ emulation costs. They are not hardware numbers, and are meaningful only next to 
 | `net.udp.rtt` | 4.2 ms | 67 ms until 2026-12-24: see below |
 | `net.http` | 10 ms | A small HTTP request: connect, request, answer, close |
 | `net.tcp.down` | 4700 KB/s | 1 MiB over one TCP connection. 1100 KB/s until 2026-12-25: see below |
+| `net.tcp.up` | 2900 KB/s | The same the other way (suite `netperf`, added 2026-12-25). 710 to 770 KB/s in the 4 KB pieces it took before: see below |
 | `mixed.read.idle` | 1.7 ms | A small file read through the system service, nothing else running (median of 40) |
 | `mixed.read.busy` | 6.3 ms | The same read while another process saves 4000-byte files without pause (median of 40). 8.8 ms until 2026-12-25: waiting reads are now served right after each write and between the slow phases of a pass, instead of in the next pass; what is left is the write under way |
 | `mixed.read.worst` | 10 to 17 ms | The slowest of those 40 |
@@ -122,6 +123,12 @@ the wait for the kernel loop. The call takes 16 KB, but the program library aske
 the stack. It now has the kernel answer straight into the program's buffer when that is large enough. A download in
 suite `netperf` went from 1360 to 1980 KB/s to 3270 to 5520 KB/s, in 67 receives. `net` shows the same counts for all
 programs.
+
+**Uploads moved 4 KB a call too (fixed 2026-12-25).** A request to the system service could hold 8 KB, and a send took
+4 KB of it. A request now holds 16 KB and what goes before it (`CALL_REQUEST_MAX`), and `net_send_placed` in the program
+library sends that much without copying it first; print jobs use it, and the shell and the SDK write files in pieces of
+that size. Suite `netperf` measures both in one run: 2912 KB/s in 16 KB pieces, 708 to 771 KB/s in 4 KB pieces.
+Requests that wait in the kernel (`SYS_CALL_ASYNC`) stay at 8 KB.
 
 A held `CALL_NET_WAIT` is also looked at when frames arrive, not only once a tick. The suites `netperf` (e1000)
 and `nic-vendors` (RTL8139, virtio-net) fail when a download falls under 600 KB/s or differs from the file. The disk drivers look 200 times
@@ -199,7 +206,8 @@ distance function over the whole 600 x 430 window, twice, and every float operat
 `fill_rrect` and `stroke_rrect` now skip the pixels whose coverage is known (fully inside the fill, inside the
 outline's ring), pixel for pixel the same (`rrect_shortcuts_match_per_pixel`). What remains is mostly text.
 
-The network upload is not limited by the link. `nettest upload` (256 KiB to a host sink) takes 3.2 to 4.6 s from
+(As measured then; an upload now runs at about 2.9 MB/s, see "Uploads moved 4 KB a call too" above.)
+The network upload is not limited by the link. `nettest upload` (256 KiB to a host sink) took 3.2 to 4.6 s from
 run to run, in 65 send calls of about 4 KiB. netd takes about 5 ms for each; the rest of a call's 50 to 70 ms is
 the wait for the kernel loop to take it (36 to 54 ms on average), because the kernel loop serves service calls
 between its other work, drawing included. Frames between the adapter and netd, and network calls, are now also

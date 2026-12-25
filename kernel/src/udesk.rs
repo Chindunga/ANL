@@ -134,7 +134,7 @@ impl Remote {
         self.pid = 0;
     }
 
-    fn put(&self, off: usize, bytes: &[u8]) -> bool { proc::poke(self.pid, self.ctl + off as u64, bytes) }
+    fn put(&self, off: usize, bytes: &[u8]) -> bool { proc::poke(self.pid, self.ctl.wrapping_add(off as u64), bytes) }
     fn wake(&self) { proc::kernel_send(self.pid, &[ipc::MSG_WAKE]); }
 
     /// Sends one command and serves the session calls it makes until it is done. None if `desktopd` ended,
@@ -250,12 +250,12 @@ impl Remote {
             // Whole rows: one copy.
             let dst = &mut px[y0 * w..y1 * w];
             let bytes = crate::video::pixel_bytes(dst);
-            return proc::peek(self.pid, c.back_addr + (y0 * w * 4) as u64, bytes);
+            return proc::peek(self.pid, c.back_addr.wrapping_add((y0 * w * 4) as u64), bytes);
         }
         for y in y0..y1 {
             let dst = &mut px[y * w + x0..y * w + x1];
             let bytes = crate::video::pixel_bytes(dst);
-            if !proc::peek(self.pid, c.back_addr + ((y * w + x0) * 4) as u64, bytes) { return false; }
+            if !proc::peek(self.pid, c.back_addr.wrapping_add(((y * w + x0) * 4) as u64), bytes) { return false; }
         }
         true
     }

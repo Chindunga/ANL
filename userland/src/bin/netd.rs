@@ -21,7 +21,7 @@ use aurora_userland::sysabi::{self as s};
 use aurora_userland::*;
 use netproto::dhcp6;
 use core::ptr::{addr_of, addr_of_mut, read_volatile as rv, write_volatile as wv};
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicBool, Ordering};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, ChecksumCapabilities, DeviceCapabilities, Medium};
 use smoltcp::socket::{dhcpv4, icmp, tcp, udp};
@@ -55,10 +55,14 @@ fn map(bytes: usize, populate: bool) -> *mut u8 {
 
 type Msg = [u8; s::MSG_MAX + 4];
 
+/// init asked netd to stop.
+static STOP: AtomicBool = AtomicBool::new(false);
+
 /// Waits up to `ms` for a message from the kernel; returns its kind (0 for none) and length (at `buf[4..]`).
 fn wait_kernel(ms: u64, buf: &mut Msg) -> (u8, usize) {
     match msg_recv_wait(buf, ms) {
         Ok((0, n)) if n > 0 => (buf[4], n),
+        Ok((from, n)) if svc::asked_to_stop(from, &buf[4..4 + n]) => { STOP.store(true, Ordering::Relaxed); (0, 0) }
         _ => (0, 0),
     }
 }
@@ -865,7 +869,6 @@ impl Net {
 
     /// Asks the DHCPv6 servers of the link what the routers said they give out, and takes their answers.
     fn dhcp6_step(&mut self, t: u64) {
-        let link = IpAddress::Ipv6(Ipv6Address::from(self.ll6));
         let mut events = Vec::new();
         if let Some(h) = self.dhcp6_sock {
             let s = self.sockets.get_mut::<udp::Socket>(h);
@@ -874,20 +877,7 @@ impl Net {
         }
         let (send, event) = self.dhcp6.step(self.want6, t, || { let mut r = [0u8; 4]; random(&mut r).ok().map(|_| r) });
         events.extend(event);
-        if let Some(m) = send {
-            let h = match self.dhcp6_sock {
-                Some(h) => h,
-                None => {
-                    let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0u8; 4096]);
-                    let mut s = udp::Socket::new(mk(), mk());
-                    let _ = s.bind(dhcp6::CLIENT_PORT);
-                    *self.dhcp6_sock.insert(self.sockets.add(s))
-                }
-            };
-            let mut to = udp::UdpMetadata::from((IpAddress::Ipv6(Ipv6Address::from(dhcp6::GROUP)), dhcp6::SERVER_PORT));
-            to.local_address = Some(link);
-            let _ = self.sockets.get_mut::<udp::Socket>(h).send_slice(&m, to);
-        }
+        if let Some(m) = send { self.dhcp6_send(&m); }
         for e in events {
             match e {
                 // It is checked against the other machines first, and reported when it is in use.
@@ -900,6 +890,48 @@ impl Net {
                 }
             }
         }
+    }
+
+    fn dhcp6_send(&mut self, m: &[u8]) {
+        let link = IpAddress::Ipv6(Ipv6Address::from(self.ll6));
+        let h = match self.dhcp6_sock {
+            Some(h) => h,
+            None => {
+                let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0u8; 4096]);
+                let mut s = udp::Socket::new(mk(), mk());
+                let _ = s.bind(dhcp6::CLIENT_PORT);
+                *self.dhcp6_sock.insert(self.sockets.add(s))
+            }
+        };
+        let mut to = udp::UdpMetadata::from((IpAddress::Ipv6(Ipv6Address::from(dhcp6::GROUP)), dhcp6::SERVER_PORT));
+        to.local_address = Some(link);
+        let _ = self.sockets.get_mut::<udp::Socket>(h).send_slice(m, to);
+    }
+
+    /// Before the machine leaves the network: gives the DHCPv6 server its address back.
+    fn give_back(&mut self) -> bool {
+        let Some(a) = self.dhcp6.lease().map(|l| l.addr) else { return false };
+        let mut r = [0u8; 4];
+        if random(&mut r).is_err() { return false; }
+        let Some(m) = self.dhcp6.release(uptime_ms(), r) else { return false };
+        // The address is no longer used by the time the message goes out.
+        self.v6_addrs();
+        self.dhcp6_send(&m);
+        self.event(format!("dhcp6: {} given back", addr_str(&a)));
+        self.drained();
+        true
+    }
+
+    /// Waits a moment until the kernel has taken the frames and lines netd has for it.
+    fn drained(&mut self) {
+        self.until(100, |n| { n.publish(); (get!(tx_rd) == get!(tx_wr) && get!(log_rd) == get!(log_wr)).then_some(()) });
+    }
+
+    /// init stops netd (the machine turns off, or a restart of the service): it takes leave of the networks first.
+    fn leave(&mut self) {
+        self.give_back();
+        let _ = self.wifi_request(ipc::WIFI_LEAVE, &[]);
+        self.drained();
     }
 
     fn dns6_changed(&mut self) {
@@ -1465,6 +1497,7 @@ extern "C" fn run() -> ! {
         net.sock_tidy();
         net.poll();
         net.publish();
+        if STOP.load(Ordering::Relaxed) { net.leave(); exit(0); }
         let delay = net.iface.poll_delay(now(), &net.sockets).map_or(IDLE_MS, |d| d.total_millis()).clamp(1, IDLE_MS);
         // A connection waiting for a file or with data still to send is looked at again soon.
         let busy = net.serve.as_ref().is_some_and(|s| s.conns.iter().any(|c| c.waiting.is_some() || (c.sent < c.out.len())))
@@ -1694,6 +1727,9 @@ impl Net {
                 let f = fresh();
                 let r = self.radio();
                 r.failed = None;
+                // From one network to another: the first one's address goes back while there is still a way to say so.
+                if r.sta.connected().is_some() && r.sta.best(ssid).is_some() { self.give_back(); }
+                let r = self.radio();
                 let was = r.sta.connected().is_some();
                 // A remembered WPA2 network comes with its PMK (0x01 and 32 bytes: never a passphrase, which is
                 // printable); a remembered WPA3 network with its passphrase, as typed.
@@ -1731,7 +1767,8 @@ impl Net {
                 let Some(r) = self.rings.radio.as_mut() else { return Ok((0, 0, 0, Vec::new())) };
                 let was = r.sta.connected().is_some();
                 r.paused = true;
-                let out = r.sta.leave();
+                if was { self.give_back(); }
+                let out = self.radio().sta.leave();
                 self.rings.air_outs(out);
                 self.wifi_step();
                 Ok((was as u64, 0, 0, Vec::new()))

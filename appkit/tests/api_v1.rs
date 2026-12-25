@@ -56,6 +56,25 @@ fn the_1_0_interface() {
         Action::Activated(1, 0), Action::Copy(String::new()), Action::Paste(1), Action::Focused(1)] { let _ = a; }
 }
 
+/// What 1.2 added.
+#[test]
+fn the_1_2_interface() {
+    use appkit::menu::{Menu, MenuItem};
+    assert!(appkit::SDK_VERSION >= (1, 2));
+    let _: fn(&mut Ui, WidgetId, Rect, &str) -> WidgetId = Ui::text_area;
+    let _: fn(&mut Ui, WidgetId, Rect, &str) -> WidgetId = Ui::text_view;
+    let _: fn(&mut Ui, WidgetId, Rect, usize, usize, Vec<u32>, &str) -> WidgetId = Ui::image;
+    let _: fn(&mut Ui, WidgetId, usize, usize, Vec<u32>) = Ui::set_image;
+    let _: fn(&mut Ui, WidgetId, Rect, Vec<Menu>) -> WidgetId = Ui::menu_bar;
+    let _: fn(&mut Ui, WidgetId, Rect, Vec<String>, Option<usize>, &str) -> WidgetId = Ui::choice;
+    let _: fn(&mut Ui, WidgetId, usize, usize, bool) = Ui::set_item_enabled;
+    let _: fn(&mut Ui, WidgetId, isize) -> bool = Ui::scroll;
+    let _: fn(&Ui) -> i32 = Ui::row_h;
+    let m: Menu = Menu::new("File", &["Save\tCtrl+S", "-"]);
+    let _: (&String, &Vec<MenuItem>, &String, bool) = (&m.title, &m.items, &m.items[0].text, m.items[0].enabled);
+    let _ = Action::Menu(1, 0, 0);
+}
+
 #[test]
 fn the_guide_example() {
     // docs/SDK.md, "A first app": a field, a button, and what pressing it does.

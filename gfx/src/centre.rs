@@ -34,6 +34,8 @@ pub struct Centre {
     pub notes: VecDeque<Note>,
     pub dnd: bool,
     pub open: bool,
+    /// The first notification the panel shows.
+    pub top: usize,
     /// Notifications that arrived since the panel was last opened (the bar shows a dot).
     pub unread: usize,
     /// Toasts Do Not Disturb kept out of sight since start.
@@ -50,11 +52,17 @@ impl Centre {
         if !self.open { self.unread += 1; }
         show
     }
-    pub fn clear(&mut self) { self.notes.clear(); self.unread = 0; }
+    pub fn clear(&mut self) { self.notes.clear(); self.unread = 0; self.top = 0; }
+    /// Moves what the panel shows down by `n`, or up. Whether it moved.
+    pub fn scroll(&mut self, n: isize) -> bool {
+        let to = self.top.saturating_add_signed(n).min(self.notes.len().saturating_sub(PANEL_ROWS));
+        core::mem::replace(&mut self.top, to) != to
+    }
     /// The program to start again for row `i` (the row goes: its action is done).
     pub fn take_reopen(&mut self, i: usize) -> Option<String> {
         let prog = self.notes.get(i)?.reopen.clone()?;
         self.notes.remove(i);
+        self.scroll(0);
         Some(prog)
     }
     /// The newest row with a reopen action.
@@ -84,14 +92,6 @@ pub fn clock_rect(w: f32) -> Rect { Rect::new(w * 0.5 - 70.0, 0.0, 140.0, BAR_H)
 /// What the panel covers, its shadow included (for damage).
 pub fn panel_extent(w: f32) -> Rect { let p = panel_rect(w); Rect::new(p.x - 40.0, p.y - 24.0, p.w + 80.0, p.h + 72.0) }
 
-fn fit(f: &mut Fonts, face: Face, size: f32, s: &str, room: f32) -> String {
-    if f.measure(face, size, s, 0.0) <= room { return String::from(s); }
-    let mut t: String = String::from(s);
-    while !t.is_empty() && f.measure(face, size, &t, 0.0) + 8.0 > room { t.pop(); }
-    t.push('\u{2026}');
-    t
-}
-
 pub fn panel(cv: &mut Canvas, f: &mut Fonts, c: &Centre, accent: Color, w: f32) {
     let p = panel_rect(w);
     cv.shadow(p.x, p.y + 14.0, p.w, p.h, 20.0, 30.0, BLACK, 0.50);
@@ -110,17 +110,17 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, c: &Centre, accent: Color, w: f32) 
         if c.dnd { f.draw_centered(cv, Face::Regular, T_SMALL, p.x + p.w * 0.5, p.y + 80.0 + 2.0 * ROW_H, "Do Not Disturb keeps new ones quiet; warnings still show", ON_GLASS_DIM, 0.9); }
         return;
     }
-    for (i, n) in c.notes.iter().take(PANEL_ROWS).enumerate() {
+    for (i, n) in c.notes.iter().skip(c.top).take(PANEL_ROWS).enumerate() {
         let r = row_rect(w, i);
         cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, WHITE, 0.07);
         let dot = if n.warn { ROSE } else { accent };
         cv.fill_circle(r.x + 16.0, r.y + 20.0, 4.0, dot, 1.0);
         let room = r.w - 40.0 - 54.0;
-        let title = fit(f, Face::Semibold, T_BODY, &n.title, room);
+        let title = f.fit(Face::Semibold, T_BODY, &n.title, room, "\u{2026}");
         f.draw(cv, Face::Semibold, T_BODY, r.x + 30.0, r.y + 24.0, &title, ON_GLASS, 1.0, 0.0);
         f.draw_right(cv, Face::Regular, T_LABEL, r.x + r.w - 12.0, r.y + 22.0, &n.at, ON_GLASS_DIM, 1.0);
         let body_room = if n.reopen.is_some() { r.w - 40.0 - 92.0 } else { r.w - 44.0 };
-        let body = fit(f, Face::Regular, T_SMALL, &n.body, body_room);
+        let body = f.fit(Face::Regular, T_SMALL, &n.body, body_room, "\u{2026}");
         f.draw(cv, Face::Regular, T_SMALL, r.x + 30.0, r.y + 44.0, &body, ON_GLASS_DIM, 1.0, 0.0);
         if n.reopen.is_some() {
             let b = reopen_rect(w, i);
@@ -129,7 +129,9 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, c: &Centre, accent: Color, w: f32) 
         }
     }
     if c.notes.len() > PANEL_ROWS {
-        f.draw_centered(cv, Face::Regular, T_LABEL, p.x + p.w * 0.5, p.y + p.h - 4.0, &format!("{} more \u{b7} `notifications` in Terminal lists them all", c.notes.len() - PANEL_ROWS), ON_GLASS_DIM, 1.0);
+        let below = c.notes.len().saturating_sub(c.top + PANEL_ROWS);
+        let t = match (c.top, below) { (0, n) => format!("{} older", n), (n, 0) => format!("{} newer", n), (a, b) => format!("{} newer \u{b7} {} older", a, b) };
+        f.draw_centered(cv, Face::Regular, T_LABEL, p.x + p.w * 0.5, p.y + p.h - 4.0, &t, ON_GLASS_DIM, 1.0);
     }
 }
 
@@ -189,7 +191,7 @@ pub fn switcher(cv: &mut Canvas, f: &mut Fonts, tiles: &[Tile], sel: usize, acce
         cv.fill_rrect(pane.x, pane.y, pane.w, pane.h, 8.0, mix(GLASS_TINT, WHITE, 0.08), 1.0);
         match t.pixels { Some(src) => picture(cv, src, pane), None => icons::app(cv, t.icon, pane.x + pane.w * 0.5, pane.y + pane.h * 0.5, 40.0) }
         icons::app(cv, t.icon, x + 16.0, y + TILE_H - 17.0, 18.0);
-        let title = fit(f, if i == sel { Face::Semibold } else { Face::Regular }, T_SMALL, &t.title, TILE_W - 40.0);
+        let title = f.fit(if i == sel { Face::Semibold } else { Face::Regular }, T_SMALL, &t.title, TILE_W - 40.0, "\u{2026}");
         f.draw(cv, if i == sel { Face::Semibold } else { Face::Regular }, T_SMALL, x + 30.0, y + TILE_H - 13.0, &title, ON_GLASS, 1.0, 0.0);
     }
 }

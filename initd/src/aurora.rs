@@ -321,6 +321,9 @@ impl<S: Sys> Platform for AuroraPlatform<S> {
     fn ping(&mut self, pid: Pid) {
         self.say(pid, "ping");
     }
+    fn ask_stop(&mut self, pid: Pid) {
+        self.say(pid, "stop");
+    }
     fn kill(&mut self, pid: Pid) {
         self.sys.kill(pid)
     }
@@ -643,6 +646,8 @@ impl<S: Sys> Init<S> {
             }
         }
         if self.stopping {
+            // A service that had its grace and is still there is ended.
+            self.sup.tick(&mut self.plat);
             self.stop_leaves();
         } else {
             self.agents();
@@ -747,6 +752,9 @@ impl<S: Sys> Init<S> {
         b.push_str(&format!("  requires  {}; wants {}; after {}\n", names(g.requires(i)), names(g.wants(i)), names(g.after(i))));
         if let Some(h) = u.health {
             b.push_str(&format!("  health    ping every {} s, answer within {} ms\n", h.interval_ms / 1000, h.timeout_ms));
+        }
+        if let Some(g) = u.stop_grace_ms {
+            b.push_str(&format!("  stop      asked first, ended after {} ms\n", g));
         }
         if !u.limits.is_empty() {
             let mut l = Vec::new();

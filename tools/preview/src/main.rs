@@ -27,12 +27,16 @@ fn save(cv: &aurora_gfx::Canvas, name: &str) {
     println!("wrote {path}");
 }
 
-fn main() {
-    let fonts = Fonts::new(
+fn fonts() -> Fonts {
+    Fonts::new(
         include_bytes!("../../../assets/fonts/Inter-Regular-sub.ttf"),
         include_bytes!("../../../assets/fonts/Inter-SemiBold-sub.ttf"),
         include_bytes!("../../../assets/fonts/JetBrainsMono-Regular-sub.ttf"),
-    );
+    )
+}
+
+fn main() {
+    let fonts = fonts();
     let mut fs = AuraFs::format(RamDisk::new(8192), "Aurora Disk", 1, 0xA0A0).unwrap();
     seed::populate_fixture(&mut fs).unwrap();
     let mut s = Session::new(fs, Sim(Instant::now()), "alice");
@@ -46,6 +50,7 @@ fn main() {
     if only == "perms" { perms(&mut d, &mut s); return; }
     if only == "disks" { disks(&mut d, &mut s); return; }
     if only == "damage" { std::process::exit(damage(&mut d, &mut s)); }
+    if only == "scroll" { std::process::exit(scroll(&mut d, &mut s)); }
     if only == "extend" { std::process::exit(extend(&mut d, &mut s)); }
     let t = Instant::now();
     d.render();
@@ -413,6 +418,113 @@ fn extend(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     check(m == 0, &format!("every frame matches a full composition and its damage ({m} misses)"));
     for l in d.trace.drain(..) { if l.contains("extended") || l.contains("differ") || l.contains("outside") { println!("  {l}"); } }
     if bad == 0 { println!("extend: all checks passed"); 0 } else { 1 }
+}
+
+/// The wheel, scroll bars and keys in every window that holds more than it shows. Nonzero if something fails.
+fn scroll(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
+    use aurora_gfx::App;
+    let mut bad = 0;
+    let mut check = |ok: bool, what: &str| { println!("{} {what}", if ok { "ok  " } else { "FAIL" }); if !ok { bad += 1; } };
+    let rect = |d: &Desktop, a: App| d.wins.iter().find(|w| w.app == a).unwrap().r;
+    let to = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, x: f32, y: f32| { d.handle(Event::Pointer { x: x as i32, y: y as i32 }, s); };
+    let press = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, down: bool| { d.handle(Event::Button(down), s); };
+    let key = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, k: Key| { d.handle(Event::Key(k), s); };
+    let line = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, l: &str| { for c in l.chars() { d.handle(Event::Key(Key::Char(c)), s); } d.handle(Event::Key(Key::Enter), s); };
+    d.set_verify(true);
+    // Forty files and nine folders more in one folder.
+    let r = rect(d, App::Terminal);
+    to(d, s, r.x + 200.0, r.y + 200.0); press(d, s, true); press(d, s, false);
+    for n in 0..40 { line(d, s, &format!("put /public/file{n:02}.txt text")); }
+    for n in 0..9 { line(d, s, &format!("nest /public/folder{n}")); }
+    d.navigate("/public", s);
+    d.render();
+    let f = rect(d, App::Files);
+    let (all, geo) = (d.files.items.len(), |d: &Desktop| aurora_gfx::apps::files_layout(&d.files.items, f.w, f.h, d.files.scroll));
+    let g = geo(d);
+    check(all > 49 && g.slots.len() == all && g.height > 2.0 * g.view, &format!("every one of the {all} items has a place, over {:.0} px of which {:.0} show", g.height, g.view));
+    save(d.back(), "scroll-files-top");
+    // The wheel, also while another window is in front; and no further than the ends.
+    to(d, s, f.x + 400.0, f.y + 200.0);
+    let redraw = d.handle(Event::Wheel(1), s);
+    check(d.files.scroll == 64.0 && redraw == aurora_gfx::Redraw::Full, "one step of the wheel scrolls Files by two rows");
+    d.render();
+    d.handle(Event::Wheel(1000), s);
+    let end = d.files.scroll;
+    d.render();
+    save(d.back(), "scroll-files-end");
+    check(end == 64.0 + 100.0 * 64.0 || end == g.height - g.view, &format!("it stops at the end ({end:.0})"));
+    check(d.handle(Event::Wheel(1), s) == aurora_gfx::Redraw::None, "at the end the wheel changes nothing");
+    let g = geo(d);
+    let last = g.slots[all - 1];
+    check(last.y + last.h <= 46.0 + g.view, "the last file shows whole");
+    // A click on what is seen there selects it; the header above the content does not hit what is scrolled under it.
+    to(d, s, f.x + last.x + 40.0, f.y + last.y + 10.0); press(d, s, true); press(d, s, false);
+    check(d.files.sel == Some(last.item), "a click selects the file under the pointer");
+    check(g.slots.iter().any(|sl| sl.y < 0.0) && g.at(400.0, 20.0).is_none() && g.at(400.0, f.h - 10.0).is_none(), "nothing is hit outside the content");
+    // The keys keep the choice in view.
+    for _ in 0..6 { key(d, s, Key::Up); }
+    check(d.files.sel == Some(g.slots[all - 7].item) && d.files.scroll == end, "moving up within what shows does not scroll");
+    key(d, s, Key::Home); d.render();
+    check(d.files.scroll == 0.0, "Home shows the first folder and its heading");
+    for _ in 0..30 { key(d, s, Key::Down); let g = geo(d); let i = g.slots.iter().position(|sl| Some(sl.item) == d.files.sel).unwrap(); let sl = g.slots[i]; if sl.y < 46.0 || sl.y + sl.h > 46.0 + g.view { check(false, &format!("the choice {i} is out of view")); } }
+    d.render();
+    key(d, s, Key::PageDown); check(d.files.scroll > geo(d).view, "Page Down turns a page");
+    // The handle: taken, moved to the bottom beside the bar, let go.
+    key(d, s, Key::Home);
+    let h = aurora_gfx::apps::bar_handle(aurora_gfx::apps::files_track(f.w, f.h), g.height, g.view, 0.0).unwrap();
+    to(d, s, f.x + h.x + 2.0, f.y + h.y + 5.0); press(d, s, true);
+    to(d, s, f.x + h.x - 60.0, f.y + 2000.0); d.render();
+    check(d.files.scroll == g.height - g.view, "the handle scrolls to the end");
+    press(d, s, false);
+    to(d, s, f.x + h.x - 60.0, f.y + 60.0);
+    check(d.files.scroll == g.height - g.view, "let go, it stays");
+    to(d, s, f.x + h.x + 2.0, f.y + 60.0); press(d, s, true); press(d, s, false);
+    check(d.files.scroll < g.height - g.view && d.files.scroll > 0.0, "a press beside the handle turns a page");
+    d.render();
+    // Another folder starts at its top.
+    d.navigate("/", s);
+    check(d.files.scroll == 0.0, "another folder starts at its top");
+
+    // The Terminal: up to its very first row, however the lines are broken.
+    let r = rect(d, App::Terminal);
+    to(d, s, r.x + 60.0, r.y + 100.0); press(d, s, true); press(d, s, false);
+    line(d, s, &format!("say {}", "x".repeat(900)));
+    d.handle(Event::Wheel(-100), s); d.handle(Event::Wheel(-100), s);
+    let (total, rows) = { let mut fonts = fonts(); aurora_gfx::apps::term_extent(&mut fonts, &d.term, r.w, r.h) };
+    check(d.term.scroll == total - rows && total > d.term.lines.len(), &format!("the Terminal scrolls back over all {total} rows"));
+    d.render();
+    save(d.back(), "scroll-terminal");
+    key(d, s, Key::Char('a')); check(d.term.scroll == 0, "typing goes back to the prompt");
+    key(d, s, Key::Backspace);
+
+    // A document: it ends with its last line at the bottom, not above an empty window.
+    let long: String = (0..80).map(|n| format!("Line {n} of a longer document. ")).collect::<Vec<_>>().join("\n");
+    s.fs.write_file(&aurafs::Cred::KERNEL, "/public/long.txt", long.as_bytes(), false).unwrap();
+    d.open_file("/public/long.txt", s);
+    d.render();
+    let n = rect(d, App::Notes);
+    key(d, s, Key::End);
+    let end = d.notes.scroll;
+    check(end > 40 && end < 79, &format!("End shows the last screenful (from line {end})"));
+    to(d, s, n.x + 100.0, n.y + 200.0);
+    check(d.handle(Event::Wheel(1), s) == aurora_gfx::Redraw::None && { d.handle(Event::Wheel(-1), s); d.notes.scroll == end - 3 }, "the wheel turns three lines, and none past the end");
+    d.render();
+    save(d.back(), "scroll-notes");
+    // A program's window is told where and how far, in front or not; steps it has not taken yet are one event.
+    d.surface_new(7, 200, 120, "Pad").expect("a surface");
+    d.surface_commit(7);
+    d.render();
+    let c = rect(d, App::Client(0));
+    to(d, s, c.x + 30.0, c.y + 46.0 + 20.0);
+    d.surface_events.clear();
+    d.handle(Event::Wheel(2), s); d.handle(Event::Wheel(-3), s);
+    check(d.surface_events == [(7, aurora_gfx::sysabi::SURF_EV_SCROLL, 30 | 20 << 16, -1)], "a program's window gets the wheel");
+    to(d, s, c.x + 30.0, c.y + 10.0); d.surface_events.clear(); d.handle(Event::Wheel(1), s);
+    check(d.surface_events.is_empty(), "but not over its title");
+    let wrong = d.trace.iter().filter(|l| l.contains("differ from a full composition") || l.contains("changed outside")).count();
+    check(wrong == 0, "every frame shows what a full composition would");
+    println!("{}", if bad == 0 { "scroll: all checks passed" } else { "scroll: FAILED" });
+    bad
 }
 
 fn damage(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {

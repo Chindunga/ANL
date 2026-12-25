@@ -20,6 +20,7 @@ cargo test --locked --offline
 cargo run --quiet --release --locked --offline -p aurora-preview -- damage
 # An extended display: the pointer and a window cross onto it, the sign-in screen leaves it dark.
 cargo run --quiet --release --locked --offline -p aurora-preview -- extend
+cargo run --quiet --release --locked --offline -p aurora-preview -- scroll
 # Fuzz-crate regression tests: the kernel's ACPI table parser on a seed image and on corrupt tables.
 cargo test --quiet --locked --offline --manifest-path fuzz/Cargo.toml --lib
 bash scripts/kernel-unit-tests.sh

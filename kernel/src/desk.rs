@@ -1,8 +1,9 @@
 //! The desktop's side of the kernel task: input to `desktopd`, frames from it, app windows, sessions, and media. What the
 //! services have for the screen arrives as [`Word`]s (`passes`).
 use super::*;
+use crate::proc::sysabi::usb::Motion;
 
-pub(crate) struct UsbInput { keys: Vec<aurora_gfx::Key>, motion: Vec<(i32, i32, bool)> }
+pub(crate) struct UsbInput { keys: Vec<aurora_gfx::Key>, motion: Vec<Motion> }
 
 pub(crate) struct Desk {
     screen: udesk::Screen,
@@ -85,7 +86,7 @@ impl Desk {
 
     /// USB HID reports: keyboards' become keys, mice's join the PS/2 stream.
     pub(crate) fn usb_reports(&mut self, con: &mut Console) -> UsbInput {
-        let (mut usb_motion, mut usb_keys): (Vec<(i32, i32, bool)>, Vec<aurora_gfx::Key>) = (Vec::new(), Vec::new());
+        let (mut usb_motion, mut usb_keys): (Vec<Motion>, Vec<aurora_gfx::Key>) = (Vec::new(), Vec::new());
         let mut usb_report = false;
         for x in con.s.host.hw.usb.iter_mut() {
             for (role, rep) in x.poll() {
@@ -99,7 +100,7 @@ impl Desk {
                             if let Some(k) = keyboard::take_pending() { usb_keys.push(k); }
                         }
                     }
-                    uusb::Role::Mouse => usb_motion.push((rep[1] as i8 as i32, rep[2] as i8 as i32, rep[0] & 1 != 0)),
+                    uusb::Role::Mouse => usb_motion.push(Motion::parse(&rep)),
                 }
             }
         }
@@ -115,23 +116,30 @@ impl Desk {
             let r = self.screen.handle(Event::Key(k), con);
             self.bump(r);
         }
-        // Coalesce motion; deliver button edges at the position they happened.
-        let mut moved = false;
+        // Coalesce motion and wheel steps; deliver button edges and the wheel at the position they happened.
+        let (mut moved, mut wheel) = (false, 0i32);
         let mut packets = usb.motion.into_iter();
-        while let Some((dx, dy, b)) = mouse::pop_packet().or_else(|| packets.next()) {
-            (self.px, self.py) = video::pointer_onto_outputs(self.px + dx, self.py + dy, self.fb.w, self.fb.h);
-            moved |= dx != 0 || dy != 0;
-            if b != self.button {
-                let r = self.screen.handle(Event::Pointer { x: self.px, y: self.py }, con);
-                self.bump(r);
-                self.button = b;
-                let r = self.screen.handle(Event::Button(b), con);
-                self.bump(r);
-                moved = false;
-            }
+        while let Some(m) = mouse::pop().or_else(|| packets.next()) {
+            // A tablet gives a place on the primary screen, a mouse how far it went.
+            let part = |v: i16, side: usize| (v.max(0) as i64 * side.saturating_sub(1) as i64 / i16::MAX as i64) as i32;
+            let to = if m.absolute { (part(m.x, self.fb.w), part(m.y, self.fb.h)) } else { (self.px + m.x as i32, self.py + m.y as i32) };
+            let to = video::pointer_onto_outputs(to.0, to.1, self.fb.w, self.fb.h);
+            let b = m.buttons & 1 != 0;
+            // The wheel turned where the pointer was before it moved on.
+            if wheel != 0 && (to != (self.px, self.py) || b != self.button) { self.pointer(con, &mut moved, Some(Event::Wheel(core::mem::take(&mut wheel)))); }
+            moved |= to != (self.px, self.py);
+            (self.px, self.py) = to;
+            if b != self.button { self.button = b; self.pointer(con, &mut moved, Some(Event::Button(b))); }
+            wheel += m.wheel as i32;
         }
-        if moved {
-            let r = self.screen.handle(Event::Pointer { x: self.px, y: self.py }, con);
+        self.pointer(con, &mut moved, (wheel != 0).then_some(Event::Wheel(wheel)));
+    }
+
+    /// Tells the desktop where the pointer is, if it moved, and then what happened there.
+    fn pointer(&mut self, con: &mut Console, moved: &mut bool, then: Option<Event>) {
+        let place = core::mem::take(moved).then_some(Event::Pointer { x: self.px, y: self.py });
+        for e in place.into_iter().chain(then) {
+            let r = self.screen.handle(e, con);
             self.bump(r);
         }
     }

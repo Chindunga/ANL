@@ -4,7 +4,7 @@
 # shell lines from the tests. Run from the repository root after `scripts/build-media.sh`.
 set -euo pipefail
 C=fuzz/corpus; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-mkdir -p $C/fs_image $C/packages $C/media $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/net $C/print $C/wifi $C/aml $C/stack
+mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/net $C/print $C/wifi $C/aml $C/stack
 sel() { { printf "\\x$(printf %02x "$1")"; cat "$2"; } > "$3"; }
 # File systems (first byte: 0 scan, 1 FAT12, 2 FAT16, 3 FAT32, 4 exFAT, 5 ext, 6 NTFS, 7 ISO, 8 AuraFS, 9 APFS).
 truncate -s 1M $T/f12; mkfs.fat -F 12 $T/f12 >/dev/null; MTOOLS_SKIP_CHECK=1 mmd -i $T/f12 ::/d; echo hi > $T/hi; MTOOLS_SKIP_CHECK=1 mcopy -i $T/f12 $T/hi ::/d/hi.txt
@@ -36,6 +36,60 @@ $F -f lavfi -i testsrc=s=32x32:r=5:d=0.6 -c:v libx264 -bsf:v h264_mp4toannexb -f
 $F -f lavfi -i testsrc=s=32x32:r=5:d=0.6 -c:v libx264 $T/a.mp4 2>/dev/null && { printf '\x00'; cat $T/a.mp4; } > $C/media/mp4 || true
 $F -f lavfi -i testsrc=s=64x64:r=5:d=0.6 -c:v libx265 -x265-params log-level=0 -f hevc $T/a.hevc 2>/dev/null && { printf '\x03'; cat $T/a.hevc; } > $C/media/hevc || true
 $F -f lavfi -i sine=d=0.3 -c:a aac $T/a.m4a 2>/dev/null && { printf '\x00'; cat $T/a.m4a; } > $C/media/m4a || true
+# HEVC with as many of the coding tools as the encoder has, each in a few small pictures.
+h() { n=$1; pix=$2; shift 2; $F -f lavfi -i "testsrc2=s=$SIZE:r=10:d=0.8,noise=alls=12:allf=t" -pix_fmt "$pix" -c:v libx265 -preset "${PRE:-medium}" -x265-params "log-level=0:pools=none:frame-threads=1:$1" -f hevc $C/hevc/$n 2>/dev/null || true; }
+SIZE=64x64 h plain yuv420p crf=32
+SIZE=96x64 PRE=slower h slower yuv420p crf=30:rect=1:amp=1:tu-intra-depth=4:tu-inter-depth=4:limit-tu=0:max-merge=5
+SIZE=64x64 PRE=ultrafast h fast yuv420p crf=36:ctu=16:min-cu-size=8
+SIZE=64x64 h ctu32 yuv420p crf=30:ctu=32:max-tu-size=16:sao=1:strong-intra-smoothing=1
+SIZE=64x64 h wpp yuv420p crf=32:ctu=16:pools=2:wpp=1
+SIZE=72x40 h crop yuv420p crf=32:ctu=16
+SIZE=64x64 h tskip yuv420p crf=26:tskip=1:signhide=1:rdoq-level=2:cu-lossless=1:rd=6
+SIZE=64x64 h lossless yuv420p lossless=1
+SIZE=64x64 h lists yuv420p crf=30:scaling-list=default:cbqpoffs=4:crqpoffs=-4:aq-mode=3:qg-size=8
+SIZE=64x64 PRE=slow h refs yuv420p crf=32:ref=5:bframes=4:b-pyramid=1:weightp=1:weightb=1:open-gop=1:keyint=5
+SIZE=64x64 h main10 yuv420p10le crf=30:deblock=2,-2
+SIZE=64x64 h intra yuv420p crf=28:keyint=1:constrained-intra=1
+SIZE=64x64 h noloop yuv420p crf=34:sao=0:deblock=0:temporal-layers=2:repeat-headers=1:hrd=1:vbv-maxrate=200:vbv-bufsize=200:aud=1
+# AAC packets out of ADTS streams: the header off, the length on (first byte: channels, rate, then as in the target).
+python3 - "$C/aac" "$T" <<'PY'
+import os, random, struct, subprocess, sys
+out, tmp = sys.argv[1:]
+tone = "aevalsrc=exprs='0.4*sin(2*PI*(300+900*t)*t)+0.2*(random(0)-0.5)*gt(mod(t,0.1),0.08){}':s={}:d=0.5"
+n = 0
+for rate in (44100, 48000):
+    for ch in (1, 2):
+        src = tone.format("" if ch == 1 else "|0.3*sin(2*PI*440*t)+0.1*sin(2*PI*5000*t)", rate)
+        for opt in ("-b:a 24k", "-b:a 160k", "-b:a 64k -aac_coder fast", "-b:a 48k -aac_tns 1 -aac_pns 1 -aac_is 1 -aac_ms 1", "-b:a 96k -aac_tns 0 -aac_pns 0 -aac_is 0 -aac_ms 0"):
+            f = os.path.join(tmp, "a.aac")
+            if subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", src, "-c:a", "aac", *opt.split(), f]).returncode: continue
+            b = open(f, "rb").read(); at = 0; packets = []
+            while at + 7 <= len(b):
+                size = (b[at + 3] & 3) << 11 | b[at + 4] << 3 | b[at + 5] >> 5
+                packets.append(b[at + (7 if b[at + 1] & 1 else 9):at + size]); at += size
+            how = (ch - 1) | (rate == 48000) << 1
+            open(os.path.join(out, f"lc{n}"), "wb").write(bytes([how]) + b"".join(struct.pack("<H", len(p)) + p for p in packets[2:10])); n += 1
+# The bandwidth extension: a header with the usual bands, then any bits; as the target wraps them.
+r = random.Random(5)
+for i in range(16):
+    p = b""
+    for k in range(6):
+        body = bytes([0xD0 | 8 | r.randrange(8), 0x50 | r.randrange(16)]) + r.randbytes(r.randrange(12, 90))
+        p += struct.pack("<H", len(body)) + body
+    open(os.path.join(out, f"sbr{i}"), "wb").write(bytes([8 | i & 7]) + p)
+PY
+# Text for the screen: scripts of both directions, controls, long words, tables as the system's services give them.
+python3 - "$C/text" <<'PY'
+import os, sys
+seeds = ["Größe 12 px, naïve façade", "שלום (abc) 12.5 עולם [x]", "السلام عليكم ورحمة الله 2026 (مرحبا)", "photo\u202egnp.exe \u2066a\u2067b\u2069 c\u2069",
+    "e\u0301\u0301\u0301 क्षि 漢字 👩\u200d👩\u200d👧 \ufeff\u200b|", "\x1b[31merror\x1b[0m\ttab\x07 \x1b]0;title\x07 end", "w" * 300 + " " + "شسي" * 80,
+    "netd  running (pid 12), 2 restarts\npowerd  failed, exit 1\nhealth  1 failed\n", "Café\t-48\t1\t0\t1\nOpen\t-80\t0\t1\t0\n",
+    "2026-12-22 05:30 confirmed generation 7 from slot b\n2026-12-22 05:31 trial of generation 8 returned 3\n2026-12-22 05:32 generation 8 refused: hash\n",
+    "Office\t192.168.1.9:631/ipp/print\nשולחן\t[fe80::1]:631/x\n"]
+for i, s in enumerate(seeds):
+    for how in (0, 6, 9, 0x43, 0x82):
+        open(os.path.join(sys.argv[1], f"t{i}-{how}"), "wb").write(bytes([how]) + s.encode())
+PY
 # TPM replies (length-prefixed little-endian, then the reply).
 python3 - "$C/tpm2" <<'PY'
 import struct, sys, os
@@ -110,6 +164,15 @@ for m in re.finditer(b"DSDT", d):
     if 36 < n < 65536 and sum(t) & 255 == 0: open(sys.argv[2], "wb").write(t); sys.exit(0)
 sys.exit("no DSDT in the machine's memory")
 PY
+# USB controllers with devices that mostly behave, and powerd with busy clients: any bytes are a run.
+python3 - "$C" <<'PY'
+import os, random, sys
+for i in range(12):
+    r = random.Random(i)
+    d = bytes([i & 1]) + bytes(r.randrange(9) if r.randrange(40) == 0 else r.randrange(9, 109) for _ in range(500))
+    open(os.path.join(sys.argv[1], "usbbus", f"lives{i}"), "wb").write(d)
+    open(os.path.join(sys.argv[1], "power", f"days{i}"), "wb").write(bytes([[0, 1, 2, 3][i % 4]]) + r.randbytes(800))
+PY
 # USB descriptors: a keyboard and a mass-storage configuration (first byte picks the parser).
 python3 - "$C/usb" <<'PY'
 import os, sys
@@ -121,6 +184,16 @@ open(os.path.join(d, "msc"), "wb").write(b"\x00" + msc)
 open(os.path.join(d, "dev"), "wb").write(b"\x01" + bytes([18,1,0,2,0,0,0,64,0x34,0x12,0x78,0x56,0,1,1,2,3,1]))
 open(os.path.join(d, "hub"), "wb").write(b"\x02" + bytes([9,0x29,4,0,0,50,0,0,0xFF]))
 open(os.path.join(d, "str"), "wb").write(b"\x03" + bytes([10,3]) + "Aura".encode("utf-16-le"))
+# Report descriptors, each with a report after it: a mouse with a wheel, a tablet, a mouse with numbered 12-bit reports.
+buttons = "05091901 290515002501 95057501 8102 95017503 8101"
+mice = {"mouse": ("05010902A1010901A100" + buttons + "0501093009310938 1581257F 75089503 8106 C0C0", "01 05 FB FF"),
+        "tablet": ("05010902A1010901A100" + buttons + "050109300931 150026FF7F 75109502 8102 0938 1581257F 75089501 8106 C0C0", "02 0040 FF7F 01"),
+        "fine": ("05010902A1018502 0901A100" + buttons + "050109300931 1601F826FF07 750C9502 8106 0938 1581257F 75089501 8106 050C0A3802 9501 8106 C0C0", "02 01 05F0FF FF 01")}
+for name, (desc, report) in mice.items():
+    desc = bytes.fromhex(desc)
+    desc += b"\xC0" * (len(desc) % 2)
+    open(os.path.join(d, name), "wb").write(bytes([4, len(desc) // 2]) + desc + bytes.fromhex(report))
+open(os.path.join(d, "ps2"), "wb").write(b"\x05" + bytes([0x08, 5, 0xFB, 0xFF, 0x09, 0, 0, 1, 0x28, 1, 0xFF, 0, 0x08]))
 PY
 # Frames both ways through the packet filter, a router advertisement, a certificate, saved rules.
 python3 - "$C/net" "$C/print" "$C/wifi" "$C/stack" <<'PY'

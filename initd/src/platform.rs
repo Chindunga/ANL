@@ -41,6 +41,8 @@ pub trait Platform {
     fn refuse(&mut self, client: Pid, endpoint: &str, reason: DenyReason);
     /// Ask a service with a `[health]` check whether it is alive (it answers with [`Event::Pong`]).
     fn ping(&mut self, _pid: Pid) {}
+    /// Ask a service with a `[stop]` grace to finish and exit; it is killed when the grace is over.
+    fn ask_stop(&mut self, _pid: Pid) {}
 }
 
 /// Inputs to the supervisor.

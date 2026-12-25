@@ -276,12 +276,12 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
                 // Ask the person at the screen. Only the signed-in user's own apps can ask, and only once per process and permission.
                 if !declined && req.uid == saved.0.uid && saved.0.uid != 65534 {
                     // What exactly: the first path the call names, else the call; and the program, if it is not the app itself.
-                    let mut detail = if apppkg::file_args(id) > 0 && !args.is_empty() { con.s.abs(args[0]) }
+                    let mut detail = if apppkg::file_args(id) > 0 && !args.is_empty() { aurora_gfx::text::plain(&con.s.abs(args[0]), 72) }
                         else if id == sysabi::CALL_NET_OPEN && args.len() >= 3 { net_detail(args[1], args[2]) }
                         else { aush::calls::def(id).map(|d| format!("`{}`", d.name)).unwrap_or_default() };
                     if let Some(prog) = proc::name_of(req.pid).filter(|n| *n != app) {
                         if !detail.is_empty() { detail.push_str(", "); }
-                        detail.push_str(&format!("asked by {}, which it started", prog));
+                        detail.push_str(&format!("asked by {}, which it started", aurora_gfx::text::plain(&prog, 32)));
                     }
                     serial::write_line(&format!("[ ok ] prompt: {} asks to {} (pid {}; {})", app, p.describe(), req.pid, detail));
                     con.pending.push_back(Pending { req, perm: p, app, at: arch::idt::TICKS.load(Ordering::Relaxed) * 10, detail });

@@ -129,7 +129,7 @@ Tested by `ONLY=gpu-compose` (QEMU with `virtio-gpu-gl-pci` and `-display egl-he
 checks the self-test line, two scanouts showing the composed screen, that typing changes the composed screen
 (screendumps of a GL scanout are what egl-headless read back from the GPU), that updates are composed by the
 GPU, and the driver restart and sleep. QEMU is built with virglrenderer and OpenGL (`scripts/build-qemu.sh`),
-plus two small patches (`scripts/qemu-patches/`): headless GL without a GPU (Mesa's surfaceless platform, for
+plus small patches (`scripts/qemu-patches/`), two of them for this: headless GL without a GPU (Mesa's surfaceless platform, for
 containers and CI runners) and screendumps of a GL scanout.
 
 **Blending on the GPU (stage 2, 2026-12-23).** virglrenderer 1.0 reads a blit's alpha-blend flag but never acts on

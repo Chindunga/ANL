@@ -21,3 +21,7 @@ path = "template/app.rs"
 [[bin]]
 name = "sdkdemo"
 path = "src/bin/sdkdemo.rs"
+
+[[bin]]
+name = "sdkpad"
+path = "src/bin/sdkpad.rs"

@@ -1,0 +1,144 @@
+diff --git a/hw/usb/dev-storage-classic.c b/hw/usb/dev-storage-classic.c
+index a244b5c..9c9f9e6 100644
+--- a/hw/usb/dev-storage-classic.c
++++ b/hw/usb/dev-storage-classic.c
+@@ -73,6 +73,7 @@ static const Property msd_properties[] = {
+     DEFINE_BLOCK_ERROR_PROPERTIES(MSDState, conf),
+     DEFINE_PROP_BOOL("removable", MSDState, removable, false),
+     DEFINE_PROP_BOOL("commandlog", MSDState, commandlog, false),
++    DEFINE_PROP_UINT32("aurora-fault-every", MSDState, fault_every, 0),
+ };
+ 
+ static void usb_msd_class_storage_initfn(ObjectClass *klass, const void *data)
+@@ -127,6 +128,9 @@ static void usb_msd_instance_init(Object *obj)
+                         usb_msd_get_bootindex,
+                         usb_msd_set_bootindex, NULL, NULL);
+     object_property_set_int(obj, "bootindex", -1, NULL);
++    object_property_add_uint32_ptr(obj, "aurora-faults",
++                                   &USB_STORAGE_DEV(obj)->faults,
++                                   OBJ_PROP_FLAG_READ);
+ }
+ 
+ static const TypeInfo msd_info = {
+diff --git a/hw/usb/dev-storage.c b/hw/usb/dev-storage.c
+index 040cf15..9461de1 100644
+--- a/hw/usb/dev-storage.c
++++ b/hw/usb/dev-storage.c
+@@ -355,6 +355,7 @@ static void usb_msd_handle_control(USBDevice *dev, USBPacket *p,
+ 
+     switch (request) {
+     case EndpointOutRequest | USB_REQ_CLEAR_FEATURE:
++        s->halted = false;
+         break;
+         /* Class specific requests.  */
+     case ClassInterfaceOutRequest | MassStorageReset:
+@@ -395,7 +396,7 @@ static void usb_msd_cancel_io(USBDevice *dev, USBPacket *p)
+     }
+ }
+ 
+-static void usb_msd_handle_data(USBDevice *dev, USBPacket *p)
++static void usb_msd_good_data(USBDevice *dev, USBPacket *p)
+ {
+     MSDState *s = (MSDState *)dev;
+     uint32_t tag;
+@@ -442,6 +443,14 @@ static void usb_msd_handle_data(USBDevice *dev, USBPacket *p)
+             }
+             trace_usb_msd_cmd_submit(cbw.lun, tag, cbw.flags,
+                                      cbw.cmd_len, s->data_len);
++            s->fault = 0;
++            if (s->fault_every && s->data_len >= 512 &&
++                ++s->commands % s->fault_every == 0) {
++                s->fault = 1 + s->faults++ % 5;
++                if (s->mode == USB_MSDM_DATAOUT && s->fault < 3) {
++                    s->fault += 2;
++                }
++            }
+             assert(le32_to_cpu(s->csw.residue) == 0);
+             s->scsi_len = 0;
+             s->req = scsi_req_new(scsi_dev, tag, cbw.lun, cbw.cmd, cbw.cmd_len, NULL);
+@@ -556,6 +565,67 @@ static void usb_msd_handle_data(USBDevice *dev, USBPacket *p)
+     }
+ }
+ 
++/* Ends the command in progress early, with this status and residue to come. */
++static void usb_msd_fault_end(MSDState *s, int status, uint32_t residue)
++{
++    if (s->req) {
++        uint32_t tag = s->req->tag;
++
++        scsi_req_cancel(s->req);
++        s->csw.sig = cpu_to_le32(0x53425355);
++        s->csw.tag = cpu_to_le32(tag);
++    }
++    s->csw.status = status;
++    s->csw.residue = cpu_to_le32(residue);
++    s->data_len = 0;
++    s->mode = USB_MSDM_CSW;
++}
++
++static void usb_msd_handle_data(USBDevice *dev, USBPacket *p)
++{
++    MSDState *s = (MSDState *)dev;
++    static const uint8_t junk[512] = { [0 ... 511] = 0xee };
++    int fault = s->fault;
++    size_t n;
++
++    if (p->pid == USB_TOKEN_IN && s->halted) {
++        p->status = USB_RET_STALL;
++        return;
++    }
++    if (p->pid == USB_TOKEN_IN && fault &&
++        ((s->mode == USB_MSDM_DATAIN && fault < 3) ||
++         (s->mode == USB_MSDM_CSW && fault >= 3 && !s->req))) {
++        s->fault = 0;
++        switch (fault) {
++        case 1: /* refuses the command: no data, a halted pipe */
++            usb_msd_fault_end(s, 1, s->data_len);
++            s->halted = true;
++            p->status = USB_RET_STALL;
++            return;
++        case 2: /* half the data, and says so only in the residue */
++            n = MIN(p->iov.size, s->data_len) / 2;
++            usb_msd_fault_end(s, 0, s->data_len - n);
++            while (n) {
++                size_t k = MIN(n, sizeof(junk));
++
++                usb_packet_copy(p, (void *)junk, k);
++                n -= k;
++            }
++            return;
++        case 3: /* the status of another command */
++            s->csw.tag ^= cpu_to_le32(1);
++            break;
++        case 4: /* a halted pipe before the status */
++            s->halted = true;
++            p->status = USB_RET_STALL;
++            return;
++        case 5: /* an empty packet before the status */
++            return;
++        }
++    }
++    usb_msd_good_data(dev, p);
++}
++
+ void *usb_msd_load_request(QEMUFile *f, SCSIRequest *req)
+ {
+     MSDState *s = DO_UPCAST(MSDState, dev.qdev, req->bus->qbus.parent);
+diff --git a/include/hw/usb/msd.h b/include/hw/usb/msd.h
+index 125d2c2..22f0888 100644
+--- a/include/hw/usb/msd.h
++++ b/include/hw/usb/msd.h
+@@ -41,6 +41,13 @@ struct MSDState {
+     bool commandlog;
+     SCSIDevice *scsi_dev;
+     bool needs_reset;
++    /*
++     * For AuroraOS's tests: every fault_every-th command that moves data goes
++     * wrong the way real sticks do; how many did, and the one in progress.
++     */
++    uint32_t fault_every, commands, faults;
++    int fault;
++    bool halted;
+ };
+ 
+ typedef struct MSDState MSDState;

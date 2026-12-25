@@ -201,7 +201,7 @@ pub mod fs {
         let (line, _, _) = file_call(sysabi::CALL_OPEN, &[b"", path.as_bytes(), b"w"], &mut reply)?;
         let fid = String::from(line.split(' ').next().unwrap_or(""));
         let mut res = Ok(());
-        for chunk in data.chunks(2048) {
+        for chunk in data.chunks(sysabi::NET_CHUNK_MAX) {
             if let Err(e) = file_call(sysabi::CALL_FWRITE, &[b"", fid.as_bytes(), chunk], &mut reply) { res = Err(e); break; }
         }
         let close: &[&[u8]] = if res.is_ok() { &[b"", fid.as_bytes()] } else { &[b"", fid.as_bytes(), b"drop"] };
@@ -218,7 +218,7 @@ pub mod fs {
 }
 
 /// The network, as in the rest of `aurora_userland` (an app needs the `network` permission).
-pub mod net { pub use aurora_userland::{net_accept, net_close, net_listen, net_open, net_recv, net_recv_from, net_send, net_wait, NetConn, NetPeer, NetReady, NetState}; }
+pub mod net { pub use aurora_userland::{net_accept, net_close, net_listen, net_open, net_recv, net_recv_from, net_send, net_send_placed, net_wait, NetConn, NetPeer, NetReady, NetState, NET_SEND_ROOM}; }
 
 /// The app's own log (`~/Library/Logs/<app>.log`; `applog show <app>` in the Terminal reads it back).
 pub mod log { pub use aurora_userland::{applog as line, APPLOG_LINE_MAX}; }

@@ -2,7 +2,7 @@
 //!
 //! Readings arrive as sets (`wire::EV_TELEMETRY` records ending with a `TELE_END` record that carries the
 //! count). A set is taken whole or not at all: a record that does not decode, a count that does not match or
-//! a set arriving faster than [`MIN_SET_INTERVAL_MS`] is refused and counted. Every reading keeps its sample
+//! a set past what [`SET_BURST`] allows is refused and counted. Every reading keeps its sample
 //! time; anything older than [`wire::TELE_FRESH_MS`] is stale, and a stale or missing reading is reported as
 //! such and is never acted on.
 use crate::types::PowerSource;
@@ -11,8 +11,11 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// Sets closer together than this are refused (a flood from a broken source).
+/// One more set is welcome each time this long has passed (a flood from a broken source is refused).
 pub const MIN_SET_INTERVAL_MS: u64 = 200;
+/// Sets that may come at once: those that waited while this side was held up. The last one is the newest, and a
+/// button is in one set only, so none of them may be lost.
+pub const SET_BURST: u64 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reading {
@@ -32,6 +35,7 @@ pub struct Store {
     pending: Vec<Reading>,
     pending_seq: Option<u64>,
     pub set_at: Option<u64>,
+    paid: u64,
     last_seq: u64,
     pub sets: u64,
     pub rejected: u64,
@@ -63,7 +67,7 @@ pub struct Summary {
 impl Store {
     pub fn new() -> Self { Self::default() }
     /// An empty store, for statics.
-    pub const EMPTY: Store = Store { current: Vec::new(), pending: Vec::new(), pending_seq: None, set_at: None, last_seq: 0, sets: 0,
+    pub const EMPTY: Store = Store { current: Vec::new(), pending: Vec::new(), pending_seq: None, set_at: None, paid: 0, last_seq: 0, sets: 0,
         rejected: 0, last_reject: None, lids: Vec::new(), lid_closed_edge: false, buttons: Vec::new() };
 
     /// One record. `seq` is the kernel's set sequence; `now` the receive time.
@@ -77,7 +81,10 @@ impl Store {
         if let Telemetry::End { count } = value {
             self.pending_seq = None;
             if count as usize != self.pending.len() { self.pending.clear(); return self.refuse(Reject::CountMismatch); }
-            if self.set_at.is_some_and(|t| now.saturating_sub(t) < MIN_SET_INTERVAL_MS) { self.pending.clear(); return self.refuse(Reject::TooFast); }
+            // The time up to which sets have been paid for, at most a burst behind now.
+            let from = self.paid.max(now.saturating_sub(MIN_SET_INTERVAL_MS * SET_BURST));
+            if self.set_at.is_some() && from + MIN_SET_INTERVAL_MS > now { self.pending.clear(); return self.refuse(Reject::TooFast); }
+            self.paid = from + MIN_SET_INTERVAL_MS;
             self.commit(seq, now);
             return Ok(true);
         }
@@ -240,11 +247,23 @@ mod tests {
     }
     #[test] fn floods_and_old_sequences_are_refused() {
         let mut s = Store::new();
-        set(&mut s, 5, &machine(), 1000).unwrap();
-        assert_eq!(set(&mut s, 6, &machine(), 1100), Err(Reject::TooFast));
-        assert_eq!(set(&mut s, 4, &machine(), 5000), Err(Reject::OutOfOrder));
+        // As many as may have waited, at once; then one for each interval.
+        for i in 0..SET_BURST { set(&mut s, 5 + i, &machine(), 10_000).unwrap(); }
+        assert_eq!(set(&mut s, 20, &machine(), 10_100), Err(Reject::TooFast));
+        set(&mut s, 21, &machine(), 10_200).unwrap();
+        assert_eq!(set(&mut s, 22, &machine(), 10_399), Err(Reject::TooFast));
+        assert_eq!(set(&mut s, 4, &machine(), 15_000), Err(Reject::OutOfOrder));
         let many = [Telemetry::Lid { open: true }; wire::TELE_SET_MAX + 1];
-        assert_eq!(set(&mut s, 7, &many, 9000), Err(Reject::TooMany));
+        assert_eq!(set(&mut s, 23, &many, 19_000), Err(Reject::TooMany));
+    }
+    /// The daemon was held up: two sets wait, the sleep button in the first, a closed lid in the second.
+    #[test] fn sets_that_waited_together_all_count() {
+        let mut s = Store::new();
+        set(&mut s, 1, &[Telemetry::Lid { open: true }], 1000).unwrap();
+        set(&mut s, 2, &[Telemetry::Lid { open: true }, Telemetry::Button { which: wire::BUTTON_SLEEP }], 5000).unwrap();
+        set(&mut s, 3, &[Telemetry::Lid { open: false }], 5000).unwrap();
+        assert_eq!(s.take_buttons(), [wire::BUTTON_SLEEP]);
+        assert!(s.take_lid_closed());
     }
     #[test] fn each_lid_counts_on_its_own() {
         let lid = |open| Telemetry::Lid { open };

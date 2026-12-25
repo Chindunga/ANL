@@ -74,7 +74,8 @@ pub struct Dev {
     pub name: String,
     pub want: Option<DevAction>,
     pub token: u64,
-    pub sent_at: u64,
+    /// When it is sent again, if no answer came.
+    pub due_at: u64,
     pub tries: u32,
     pub result: DevResult,
     /// `DS_*` flags the kernel read back with its last answer.
@@ -101,10 +102,17 @@ impl DevicePm {
     /// A device announced (or announced again with new flags, when a driver went away). Returns what to send.
     pub fn device(&mut self, now: u64, id: u32, flags: u64, name: &str, runtime_pm: bool, on_battery: bool) -> Option<Send> {
         match self.devs.iter().position(|d| d.id == id) {
-            Some(i) => { self.devs[i].flags = flags; }
+            Some(i) => {
+                let d = &mut self.devs[i];
+                d.flags = flags;
+                d.observed = flags;
+                // Carried out once, and no longer so (a driver had it in between): to be decided afresh.
+                let undone = if flags & wire::DS_SUSPENDED == 0 { DevAction::Suspend } else { DevAction::Resume };
+                if d.want == Some(undone) && d.result != DevResult::Pending { d.want = None; }
+            }
             None => {
                 if self.devs.len() >= wire::DEVICES_MAX { return None; }
-                self.devs.push(Dev { id, flags, name: String::from(name), want: None, token: 0, sent_at: 0, tries: 0, result: DevResult::Applied, observed: flags });
+                self.devs.push(Dev { id, flags, name: String::from(name), want: None, token: 0, due_at: 0, tries: 0, result: DevResult::Applied, observed: flags });
             }
         }
         let i = self.devs.iter().position(|d| d.id == id)?;
@@ -112,13 +120,16 @@ impl DevicePm {
     }
 
     fn plan_one(&mut self, now: u64, i: usize, runtime_pm: bool, on_battery: bool) -> Option<Send> {
-        let want = decide(self.devs[i].flags, runtime_pm, on_battery);
-        if want == self.devs[i].want { return None; }
+        let d = &self.devs[i];
+        // Asleep: as the kernel last read it back, or on its way there. (The flags are from when it was announced.)
+        let asleep = d.observed & wire::DS_SUSPENDED != 0 || d.want == Some(DevAction::Suspend);
+        let want = decide(d.flags & !wire::DS_SUSPENDED | if asleep { wire::DS_SUSPENDED } else { 0 }, runtime_pm, on_battery);
+        if want == d.want { return None; }
         let token = self.token();
         let d = &mut self.devs[i];
         d.want = want;
         let a = want?;
-        d.token = token; d.sent_at = now; d.tries = 1; d.result = DevResult::Pending;
+        d.token = token; d.due_at = now + wire::PROVIDER_DEADLINE_MS; d.tries = 1; d.result = DevResult::Pending;
         Some((d.id, token, a))
     }
 
@@ -128,11 +139,17 @@ impl DevicePm {
     }
 
     /// The kernel's answer. False: an answer to nothing pending (refused and counted).
-    pub fn ack(&mut self, id: u32, token: u64, result: u64, observed: u64) -> bool {
+    pub fn ack(&mut self, now: u64, id: u32, token: u64, result: u64, observed: u64) -> bool {
         let Some(d) = self.devs.iter_mut().find(|d| d.id == id && d.token == token && d.result == DevResult::Pending) else {
             self.refused_acks += 1;
             return false;
         };
+        if result == wire::PROV_BUSY {
+            // Too much was asked of the kernel at once: nothing was done, so the decision stays, and goes out again.
+            d.due_at = now + wire::BUSY_RETRY_MS;
+            d.tries = 0;
+            return true;
+        }
         d.observed = observed;
         d.result = if result == wire::PROV_OK { DevResult::Applied } else { DevResult::Refused(result) };
         true
@@ -142,16 +159,16 @@ impl DevicePm {
     pub fn due(&mut self, now: u64) -> Vec<Send> {
         let mut out = Vec::new();
         for d in self.devs.iter_mut().filter(|d| d.result == DevResult::Pending) {
-            if now < d.sent_at + wire::PROVIDER_DEADLINE_MS { continue; }
+            if now < d.due_at { continue; }
             if d.tries >= wire::PROVIDER_TRIES { d.result = DevResult::Failed; continue; }
-            d.tries += 1; d.sent_at = now;
+            d.tries += 1; d.due_at = now + wire::PROVIDER_DEADLINE_MS;
             if let Some(a) = d.want { out.push((d.id, d.token, a)); }
         }
         out
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
-        self.devs.iter().filter(|d| d.result == DevResult::Pending).map(|d| d.sent_at + wire::PROVIDER_DEADLINE_MS).min()
+        self.devs.iter().filter(|d| d.result == DevResult::Pending).map(|d| d.due_at).min()
     }
 
     /// Status lines: one per device with a decision.
@@ -172,7 +189,7 @@ impl DevicePm {
 pub fn result_name(r: u64) -> &'static str {
     match r {
         wire::PROV_OK => "ok", wire::PROV_UNSUPPORTED => "unsupported", wire::PROV_INVALID => "invalid", wire::PROV_HARDWARE => "hardware",
-        wire::PROV_VERIFY => "state did not change", wire::PROV_BUSY => "in use", _ => "error",
+        wire::PROV_VERIFY => "state did not change", wire::PROV_BUSY => "busy, asked again soon", _ => "error",
     }
 }
 
@@ -215,12 +232,17 @@ mod tests {
         let (id, t1, a) = m.device(0, 0x20, nic, "00:04.0", true, false).unwrap();
         assert_eq!((id, a), (0x20, DevAction::Suspend));
         let (_, t2, _) = m.device(0, 0x28, hda, "00:05.0 hda", true, false).unwrap();
-        // The same device again with the same flags: nothing new.
+        // The same device again with the same flags, while the kernel is at it: nothing new.
         assert!(m.device(10, 0x20, nic, "00:04.0", true, false).is_none());
-        assert!(m.ack(0x20, t1, wire::PROV_OK, nic | wire::DS_SUSPENDED));
+        assert!(m.ack(1, 0x20, t1, wire::PROV_OK, nic | wire::DS_SUSPENDED));
+        // Awake again, since a driver had it: back to sleep.
+        let (_, t1, a) = m.device(11, 0x20, nic, "00:04.0", true, false).unwrap();
+        assert_eq!(a, DevAction::Suspend);
+        assert!(m.ack(12, 0x20, t1, wire::PROV_OK, nic | wire::DS_SUSPENDED));
+        assert!(m.device(13, 0x20, nic | wire::DS_SUSPENDED, "00:04.0", true, false).is_none());
         // A second answer, or one with a wrong token, is refused.
-        assert!(!m.ack(0x20, t1, wire::PROV_OK, 0));
-        assert!(!m.ack(0x28, t1, wire::PROV_OK, 0));
+        assert!(!m.ack(1, 0x20, t1, wire::PROV_OK, 0));
+        assert!(!m.ack(1, 0x28, t1, wire::PROV_OK, 0));
         assert_eq!(m.refused_acks, 2);
         // The sound card's decision goes unanswered: sent again, then failed.
         assert!(m.due(1000).is_empty());
@@ -229,6 +251,15 @@ mod tests {
         assert!(m.due(3 * wire::PROVIDER_DEADLINE_MS).is_empty());
         assert!(m.lines().iter().any(|l| l.contains("00:05.0 hda") && l.contains("no answer")));
         let _ = t2;
+        // Policy off: what was put to sleep here comes back, without the kernel announcing it again; on: it sleeps again.
+        let r = m.replan(19_000, false, false);
+        assert_eq!(r.iter().map(|s| (s.0, s.2)).collect::<Vec<_>>(), [(0x20, DevAction::Resume), (0x28, DevAction::Idle(0))]);
+        assert!(m.ack(19_001, 0x20, r[0].1, wire::PROV_OK, nic) && m.ack(19_001, 0x28, r[1].1, wire::PROV_OK, hda));
+        assert!(m.replan(19_002, false, false).is_empty());
+        // Off again before the kernel has done it: the way back follows.
+        assert_eq!(m.replan(19_500, true, false).len(), 2);
+        assert_eq!(m.replan(19_501, false, false).iter().map(|s| s.2).collect::<Vec<_>>(), [DevAction::Resume, DevAction::Idle(0)]);
+        assert_eq!(m.replan(19_502, true, false).len(), 2);
         // On battery the sound card idles sooner; the NIC's decision does not change.
         let r = m.replan(20_000, true, true);
         assert_eq!(r.len(), 1);
@@ -245,5 +276,21 @@ mod tests {
         let nic = flags(0x02, 0x00, wire::DS_PM | wire::DS_UNCLAIMED);
         for i in 0..(wire::DEVICES_MAX as u32 + 10) { let _ = m.device(0, i, nic, "x", true, false); }
         assert_eq!(m.devices().len(), wire::DEVICES_MAX);
+    }
+
+    /// More devices than the kernel takes on in a second: the ones it was too busy for are asked about again.
+    #[test]
+    fn a_busy_kernel_is_asked_again() {
+        let mut m = DevicePm::new(1);
+        let nic = flags(0x02, 0x00, wire::DS_PM | wire::DS_UNCLAIMED);
+        let (_, t, _) = m.device(1000, 0x20, nic, "nic", true, false).unwrap();
+        for i in 0..10 {
+            let now = 1000 + i * wire::BUSY_RETRY_MS;
+            assert!(m.ack(now, 0x20, t, wire::PROV_BUSY, 0));
+            assert!(m.due(now + wire::BUSY_RETRY_MS - 1).is_empty());
+            assert_eq!(m.due(now + wire::BUSY_RETRY_MS), [(0x20, t, DevAction::Suspend)]);
+        }
+        assert!(m.ack(20_000, 0x20, t, wire::PROV_OK, nic | wire::DS_SUSPENDED));
+        assert_eq!(m.devices()[0].result, DevResult::Applied);
     }
 }

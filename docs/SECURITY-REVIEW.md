@@ -13,7 +13,10 @@ the kernel runs; nothing is copied into a test double.
 | Target | What it reads | Why it matters |
 |---|---|---|
 | `fs_image` | Partition tables (MBR, GPT) and every mountable file system: FAT12/16/32, exFAT, ext2/3/4, NTFS, ISO 9660, APFS and AuraFS. Each image is mounted, walked, read, checked and written to. | Any USB stick or disk image is mounted. Since the parsers moved to `fsd`, a failure ends that volume's process; AuraFS images are still parsed by the kernel. |
-| `media` | Probing and opening WAV, MP3, JPEG, BMP, AVI (MJPEG), MP4 and H.264/HEVC streams, plus the first frames of video. | The player and previews decode in the kernel. |
+| `media` | Probing and opening WAV, MP3, JPEG, BMP, AVI (MJPEG), MP4 and H.264/HEVC streams, plus the first frames of video and their sound. | Any file can be opened. Decoding runs in `mediad`, a sandboxed process. |
+| `hevc` | HEVC video to its last picture, through the same steps as the player. Whole NAL units are also repeated, dropped, moved and cut. | As above. |
+| `aac` | AAC packets with the configurations the player accepts, also as silence with a bandwidth extension behind it. | As above. |
+| `text` | Strings on their way to the screen: cleaned for the Terminal, taken apart into rows, wrapped, laid out in both directions with the fallback fonts, measured and drawn. | Programs, networks and files name things that the desktop shows. |
 | `packages` | App manifests and packages, developer certificates and developer-signed packages, package deltas (also with the base hash forced to match, so the copy and insert operations are reached), revocation lists, driver package manifests, service unit files, program signatures. | These come from files and downloads. |
 | `tpm2` | Every reply the kernel reads from a TPM, and the attestation structure. | A broken or hostile TPM must not stop the kernel. |
 | `elf` | The kernel's ELF loader (`abi/elf.rs`, shared with the kernel), loading into a model address space. | It loads every program. |
@@ -24,7 +27,9 @@ the kernel runs; nothing is copied into a test double.
 | `dns`, `wireguard` | DNS answers; WireGuard messages. | They arrive from the network. |
 | `acpi` | ACPI tables and the AML device scan. | Broken firmware must not stop the boot. |
 | `aml` | The firmware's bytecode, loaded and run by `acpid`'s interpreter, with hardware refused and with hardware that answers. | It comes from the firmware, and laptops need it for battery and lid. |
-| `usb` | USB descriptors. | Any device can be plugged in. |
+| `usb` | USB descriptors, the report descriptors and reports of mice and tablets, and PS/2 mouse packets. | Any device can be plugged in. |
+| `usbbus` | The class drivers (hubs, keyboards, mice, sticks) with controllers and devices that mostly behave and then do not: they stall, fall silent, answer short, lie in their status, come and go. | As above. |
+| `power` | The real `powerd` against a model of the kernel's power port, with clients that send anything. | Any program can talk to it, and it decides when the machine sleeps. |
 | `deskipc` | The desktop's messages to the kernel. | The desktop is an ordinary process. |
 | `shell` | Lines typed at the shell, run as an account and as the admin on a fixture disk. | The shell runs inside the kernel. |
 
@@ -55,6 +60,11 @@ The `aml` target came a day later. Its first run stopped at once on finding 15; 
 in 2 minutes and 120,000 with overflow checks in 4 were clean.
 
 The `stack` target followed: 1,754,788 runs in 15 minutes, 3,147 edges, no finding in smoltcp 0.12.
+
+The last five came on 2026-12-25, with the findings 16 to 19. After the fixes each ran for 7 minutes
+without a finding: `usbbus` 192,415 runs and 4,033 edges, `power` 4,585 and 4,175, `hevc` 63,510 and 15,597, `aac`
+85,768 and 7,039, `text` 7,892 and 6,788. `media` ran for as long with the films that HEVC and AAC added: 329,969
+runs, 16,598 edges, clean.
 
 `elf` and `shell` run slowly, so their counts are low for the time spent.
 
@@ -130,6 +140,10 @@ Checked by reading the code:
 | 13 | `kernel/src/proc/syscall.rs` (`syscall_inner`) | A process ended from another CPU while it ran user code (`end`, a signal to its group, the out-of-memory policy, a filter kill of a sibling thread) could still enter a system call; the call set a new state over `Dead`, and the process ran on when the call completed. | An ended process, including a driver, kept running; the kernel then neither freed nor restarted it. Found by the QEMU `boot10` driver restart check, which failed about one run in three. | A dead task that enters a system call is switched away at once. |
 | 14 | `vfs` (ISO 9660, NTFS, FAT, exFAT, ext) | A size read from the disk was used to reserve memory before it was compared with the disk. | A 48 KiB ISO image asked for 3.5 GB. `fsd` ended, and the volume with it. | `read_at` refuses a range that is not on the disk before it reserves anything; folders and attribute lists stop at 16 MiB; ext inode and descriptor sizes must fit in a block (a larger descriptor divided by zero). Found by `fs_image`; the siblings by reading. |
 | 15 | `acpidev` (the `aml` crate 0.16.4, in `acpid`) | The interpreter panicked on AML that real firmware has (`Store (x, Debug)`, fields of the embedded controller), had no limit on loops, nesting or object sizes, and refused a whole table for one operator it did not know (`IndexField`, `Notify`, events). | One such method, or a hostile table, ended `acpid` (ring 3) and with it every battery, lid and temperature reading. | Our own interpreter, with every limit as an error, checked against ACPICA. Found by the first run of the `aml` target and by reading. |
+| 16 | `userland/src/usbbus.rs`, `xhci.rs` | A stick's command counted as done when one byte of its status was zero. The rest of the status (its signature, which command it belongs to, how much was not moved) was not looked at, short data counted as whole, and nothing brought a confused stick back. | A failing or hostile stick could hand over old memory of the driver as file contents, or lose a write that was reported as done. | One bus driver for all three controllers, with every check of the specification and its recovery. The `usb` suite in QEMU makes every third command of a stick go wrong in one of five ways and compares every byte. Found by reading while making `usbbus`. |
+| 17 | `kernel/src/pwrport.rs`, `powerd` | The kernel used what `powerd` put into the shared ring as it came, without a limit on how often, and an address near the top of memory overflowed. The notice that a client had ended was dropped when the queue was full. | A broken `powerd` could keep the kernel busy, or stop one built with overflow checks. An assertion could outlive the program that held it and keep the machine awake. | Records are read in one place with every field checked, changes have a rate, and the notice is never dropped. Found by reading while making `power`, and by it. |
+| 18 | `kernel/src/calls.rs`, `gfx/src/sysui.rs` (permission prompt) | A path went into the prompt as the program gave it, with line breaks and characters that turn text around, and a long one ran off the card. The same text went to the kernel log. | An app could write lines of its own into the system's prompt and log, or hide the end of the file name it asked for. | Hidden characters show as `?`, a long path keeps its start and its end, and what a program says about itself stands last, in quotation marks. In the log a line break is marked. New files cannot have control characters in their names. Found by reading while making `text`. |
+| 19 | `gfx/src/text.rs` | Every character a font lacks was kept as a drawing of its own, and nothing was ever dropped. Direction overrides worked, so `a<override>gnp.exe` showed as `aexe.png`. | A program that prints many different characters could use up the desktop's memory. A file could show under a name that is not its own. | At most 4,096 drawings are kept, one box stands for all that is missing, and forced direction changes show as boxes and do nothing. Found by reading while making `text`. |
 
 Since this review, more of these code paths left ring 0. A failure in the FAT, exFAT, ext, NTFS, ISO 9660 or
 APFS parsers (as in finding 2) now ends that volume's `fsd` process, smoltcp runs in `netd`, and JPEG decoding
@@ -138,14 +152,14 @@ APFS parsers (as in finding 2) now ends that volume's `fsd` process, smoltcp run
 The sleep policy runs in `powerd`; the kernel enforces its own deadline on every sleep notice, so a stuck or
 hostile `powerd` can delay a sleep by 25 s at most and cannot keep the machine awake against a request, and the
 `power` call stamps each request with the caller's pid so one process cannot release another's assertion or
-answer its notices. The power port's ring records are not fuzzed yet.
+answer its notices. `powerd` can also sleep or turn off the machine whenever it wants: that is its job, and
+nobody checks it. The `power` target runs its code and the records of the ring.
 
 ## Limits
 
 - **Not an independent review:** the same project wrote and reviewed this code.
 - **Fuzzing time:** each target ran for minutes to about half an hour in a container with 4 CPUs. Long campaigns (days, with coverage reports) have not been run.
 - **Not fuzzed:**
-  - The USB class drivers beyond their descriptors.
-  - AAC and HEVC beyond what the `media` seeds reach.
-  - Font files.
+  - Font files: only those built into the system are ever loaded, and they are signed with it.
+  - What a USB controller itself writes to memory (its rings and queues). It is trusted as hardware; the IOMMU keeps it to the driver's memory.
 - **System-call fuzzing limits:** it is random, without coverage feedback. Most children end up blocked in a waiting call and are killed after 3 seconds.

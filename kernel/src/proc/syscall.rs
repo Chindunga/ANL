@@ -361,7 +361,7 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
             let (ptr, len, h, tag) = (f.rdi, f.rsi, f.rdx as u32, f.r10 as u32);
-            if len == 0 || len > REQUEST_MAX { f.rax = Errno::Inval.ret(); return rsp; }
+            if len == 0 || len > sysabi::CALL_ASYNC_MAX as u64 { f.rax = Errno::Inval.ret(); return rsp; }
             let Some(sp) = t.sp_mut(&mut s.spaces) else { f.rax = Errno::Fault.ret(); return rsp; };
             if !sp.user_buffer(ptr, len, false) { f.rax = Errno::Fault.ret(); return rsp; }
             let g = t.group;
@@ -528,8 +528,9 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
             }
             let Some(dst) = s.tasks.iter_mut().flatten().find(|t| t.pid == to && !t.idle && t.pid != 0) else { f.rax = Errno::Srch.ret(); return rsp; };
             if dst.state == State::Dead { f.rax = Errno::Srch.ret(); return rsp; }
-            // A process may message its own user's processes; the admin may message anyone.
-            if uid != 0 && dst.uid != uid { f.rax = Errno::Perm.ret(); return rsp; }
+            // A process may message its own user's processes, the admin anyone, and init what it started, whose accounts
+            // are others: that is how a service is asked to stop.
+            if uid != 0 && dst.uid != uid && !(is_init(from) && dst.parent == from) { f.rax = Errno::Perm.ret(); return rsp; }
             if !queue_message(dst, &s.spaces, from, &buf[..len as usize]) { f.rax = Errno::Again.ret(); return rsp; }
             f.rax = 0;
             rsp

@@ -611,6 +611,10 @@ fn valid_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= NAME_MAX && n != "." && n != ".." && !n.contains('/') && !n.contains('\0')
 }
 
+/// A name for something new. Without control characters: a line break in a name could make one entry look like two in
+/// a listing, and a request look like more than it is. (Names that have them already can be opened and renamed.)
+fn new_name(n: &str) -> bool { valid_name(n) && !n.chars().any(char::is_control) }
+
 // ------------------------------------------------------------------ volume
 
 pub struct AuraFs<D: BlockDevice> {
@@ -1712,7 +1716,7 @@ impl<D: BlockDevice> AuraFs<D> {
 
     fn create(&mut self, c: &Cred, path: &str, kind: NodeKind, owner: u32, sphere: Option<Sphere>) -> Result<u32> {
         let (parent, name) = split(path);
-        if !valid_name(&name) { return Err(FsError::InvalidName); }
+        if !new_name(&name) { return Err(FsError::InvalidName); }
         let pino = self.resolve(c, &parent)?;
         let pn = self.inode(pino)?;
         if pn.kind != NodeKind::Dir { return Err(FsError::NotDir); }
@@ -1831,7 +1835,7 @@ impl<D: BlockDevice> AuraFs<D> {
         if to.starts_with(&from) && to.as_bytes().get(from.len()) == Some(&b'/') { return Err(FsError::Busy); }
         let (fp, fname) = split(&from);
         let (tp, tname) = split(&to);
-        if !valid_name(&tname) { return Err(FsError::InvalidName); }
+        if !new_name(&tname) { return Err(FsError::InvalidName); }
         let fpi = self.resolve(c, &fp)?;
         let fpn = self.inode(fpi)?;
         let ino = self.lookup(fpi, &fname)?.ok_or(FsError::NotFound)?;
@@ -2298,6 +2302,17 @@ mod tests {
         assert_eq!(fs.label(), "test");
     }
 
+    #[test]
+    fn new_names_have_no_control_characters() {
+        let mut fs = vol();
+        fs.write_file(&ALICE, "/home/alice/a", b"x", false).unwrap();
+        for bad in ["/home/alice/b\nd  0  etc", "/home/alice/\u{1b}[2J", "/home/alice/x\u{9b}m", "/home/alice/tab\t"] {
+            assert_eq!(fs.write_file(&ALICE, bad, b"x", false).unwrap_err(), FsError::InvalidName, "{bad:?}");
+            assert_eq!(fs.make_dir(&ALICE, bad).unwrap_err(), FsError::InvalidName);
+            assert_eq!(fs.rename(&ALICE, "/home/alice/a", bad).unwrap_err(), FsError::InvalidName);
+        }
+        fs.rename(&ALICE, "/home/alice/a", "/home/alice/größe ש 漢").unwrap();
+    }
     #[test]
     fn isolation_between_users() {
         let mut fs = vol();

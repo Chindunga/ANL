@@ -75,8 +75,22 @@ pub mod ivrs;
 /// The USB host drivers' descriptor parsers (device, configuration, hub, string) and the UVC camera parser.
 #[path = "../../userland/src/usbdesc.rs"]
 pub mod usbdesc;
+#[path = "../../userland/src/pointer.rs"]
+pub mod pointer;
+use aurora_userland::sysabi;
 #[path = "../../userland/src/uvc.rs"]
 pub mod uvc;
+/// What the three host controller drivers share, on a host controller of the fuzzer's.
+#[path = "../../userland/src/usbcore.rs"]
+pub mod usbcore;
+#[path = "../../userland/src/usbbus.rs"]
+pub mod usbbus;
+pub mod usbdev;
+/// powerd, whole (its entry is not run; `power` drives its parts).
+#[path = "../../userland/src/bin/powerd.rs"]
+#[allow(unused_attributes, dead_code, static_mut_refs)]
+pub mod powerd;
+pub mod power;
 
 /// Physical memory for the ACPI parser: `data` at `base`; anything outside is not there.
 pub struct Mem<'a> { pub base: u64, pub data: &'a [u8] }

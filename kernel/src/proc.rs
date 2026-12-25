@@ -89,7 +89,7 @@ const _: () = assert!(sysabi::HEAP_OFFSET + (1u64 << (ASLR_HEAP_BITS + 12)) + sy
 const _: () = assert!(0x18_0000_0000 + (1u64 << (ASLR_MMAP_BITS + 12)) + (16u64 << 30) <= 0x1F_0000_0000);
 const _: () = assert!(0x3C_0000_0000 + (1u64 << (ASLR_TIME_BITS + 12)) < 0x7F_0000_0000 - (1u64 << (ASLR_STACK_BITS + 12)) - (USTACK_PAGES + 1) * 4096);
 const OUT: usize = 8192;
-const REQUEST_MAX: u64 = 8192;
+const REQUEST_MAX: u64 = sysabi::CALL_REQUEST_MAX as u64;
 const REPLY_MAX: u64 = 64 * 1024;
 
 /// Register image saved by the assembly entry stubs (lowest address first).

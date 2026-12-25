@@ -106,6 +106,12 @@ jobs:
         run: ONLY=ec RUN_BUILD=0 timeout 1200 python3 scripts/qemu-test.py 2>&1 | tee target/suite-ec.log; test "${PIPESTATUS[0]}" = 0
         shell: bash
 
+      - name: USB suite
+        id: usb
+        continue-on-error: true
+        run: ONLY=usb RUN_BUILD=0 timeout 1200 python3 scripts/qemu-test.py 2>&1 | tee target/suite-usb.log; test "${PIPESTATUS[0]}" = 0
+        shell: bash
+
       - name: IPv6 suite
         id: ipv6
         continue-on-error: true
@@ -140,8 +146,8 @@ jobs:
       - name: Result
         if: always()
         run: |
-          echo "process: ${{ steps.process.outcome }}, services: ${{ steps.services.outcome }}, gpu: ${{ steps.gpu.outcome }}, wifi: ${{ steps.wifi.outcome }}, ec: ${{ steps.ec.outcome }}, ipv6: ${{ steps.ipv6.outcome }}, main: ${{ steps.main.outcome }}"
-          test "${{ steps.process.outcome }}" = success && test "${{ steps.services.outcome }}" = success && test "${{ steps.gpu.outcome }}" = success && test "${{ steps.wifi.outcome }}" = success && test "${{ steps.ec.outcome }}" = success && test "${{ steps.ipv6.outcome }}" = success && test "${{ steps.main.outcome }}" != failure
+          echo "process: ${{ steps.process.outcome }}, services: ${{ steps.services.outcome }}, gpu: ${{ steps.gpu.outcome }}, wifi: ${{ steps.wifi.outcome }}, ec: ${{ steps.ec.outcome }}, usb: ${{ steps.usb.outcome }}, ipv6: ${{ steps.ipv6.outcome }}, main: ${{ steps.main.outcome }}"
+          test "${{ steps.process.outcome }}" = success && test "${{ steps.services.outcome }}" = success && test "${{ steps.gpu.outcome }}" = success && test "${{ steps.wifi.outcome }}" = success && test "${{ steps.ec.outcome }}" = success && test "${{ steps.usb.outcome }}" = success && test "${{ steps.ipv6.outcome }}" = success && test "${{ steps.main.outcome }}" != failure
 
   # The same tests on a kernel and programs built with overflow checks: an arithmetic wrap, silent in a release
   # build, panics here (risk R-13). A job of its own, so it runs beside the other.

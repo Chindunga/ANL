@@ -2,9 +2,22 @@
 
 ## Unreleased (after 0.11.0)
 
+- USB: a stick that fails a command or answers wrongly is reset and asked again, and only complete, confirmed data counts. The drivers looked at one byte of a stick's status, so a failing stick could hand over wrong data as a file's. The xHCI, EHCI and UHCI drivers now share all code above the controller.
+- Mouse: the wheel works, on USB and PS/2 mice, and scrolls what is under the pointer. USB tablets, which report places on the screen, work too.
+- Files: a folder with more than fits scrolls, by wheel, keys or scroll bar. The rest was only counted ("6 folders · 2 not shown") and could not be reached. Notes, the Terminal and the notification centre scroll the same way.
+- USB: sticks can be plugged in and pulled out on EHCI and UHCI ports and behind hubs, not only on xHCI ports.
+- Permissions: an app can no longer write lines of its own into the permission prompt or the system log through a file name, and the end of a long path is always shown.
+- Files: new files and folders cannot have control characters (such as line breaks) in their names.
+- Desktop: characters that turn text around by force show as boxes, so `photo<control>gnp.exe` no longer passes for a picture. Text full of unknown characters no longer makes the desktop's memory grow, and words longer than a line continue in the next.
+- Power: an assertion always ends with the program that held it. The kernel checks and limits what `powerd` asks for, and `powerd` asks again when something was busy; before, such a change was lost.
+- Fuzzing: targets for the USB class drivers, `powerd`, HEVC, AAC and text on the screen.
+- Tests: a `usb` suite with sticks that make every third command fail in one of five ways, on all three kinds of controller (a patch to QEMU adds the faults).
+- Apps: SDK 1.2 has text areas, menus with shortcuts, choices, pictures and scroll bars. A click in a text field puts the caret where it was made. `run sdkpad` shows them.
 - Storage: a test of several programs working on the same files at once (`fsrace`).
-- Network: DHCPv6 for addresses and DNS servers, where an IPv6 router says a server gives them out. `net` shows the address.
+- Network: DHCPv6 for addresses and DNS servers, where an IPv6 router says a server gives them out. `net` shows the address. It is given back when the machine turns off.
+- Services: a unit can have a grace period (`[stop] grace_ms`). initd asks the service to stop and ends it only if it is still there afterwards. `netd` uses it to take leave of its networks.
 - Network: downloads are two to three times as fast (3.3 to 5.5 MB/s in QEMU): `net_recv` takes 16 KB a call when the program's buffer has room for it, not 4.
+- Network: uploads are four times as fast (2.9 MB/s in QEMU instead of 0.7): a send, and a write to an open file, take 16 KB a call, not 4.
 - Network: a receive whose answer buffer is smaller than what arrived takes only what fits. The rest was dropped from the middle of the connection. `NET_RECV_ROOM` in the ABI.
 - Sessions: programs of someone who is not at the screen give up their memory first. When the person at the screen ran out, their own programs were swapped out as readily.
 - Kernel log: the first 512 lines, which tell how the machine started, are kept when the log is full. They were dropped first, so `log` and `diag` on a machine that had been up for a while, or was slow, no longer showed the boot.

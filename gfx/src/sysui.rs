@@ -1,7 +1,6 @@
 //! Permission and software surfaces: Settings > Permissions, the Software app
 //! (package manager and installer) and the graphical permission prompt.
 //! Layout functions are public so tests can click exactly where the pixels are.
-use crate::apps::wrap_words;
 use crate::canvas::{mix, Canvas, Color};
 use crate::chrome::controls;
 use crate::desktop::Rect;
@@ -333,7 +332,7 @@ pub fn permissions(cv: &mut Canvas, f: &mut Fonts, s: &PermsState, admin: bool, 
             _ => "System services and running programs use fixed rights set by the system and the signed program. To stop one, use the Task Manager.",
         };
         let mut y = det.y + 128.0;
-        for l in wrap_words(f, Face::Regular, T_BODY, text, det.w - 40.0) { f.draw(cv, Face::Regular, T_BODY, x, y, &l, pal.ink2, 1.0, 0.0); y += 20.0; }
+        for l in f.wrap(Face::Regular, T_BODY, text, det.w - 40.0) { f.draw(cv, Face::Regular, T_BODY, x, y, &l, pal.ink2, 1.0, 0.0); y += 20.0; }
     } else {
         let d = declared(r.declared);
         if d.is_empty() {
@@ -440,6 +439,8 @@ pub fn parse_history(lines: &[String]) -> Vec<[String; 5]> {
 }
 pub const SOFT_ROW_H: f32 = 60.0;
 pub fn soft_tab(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 106.0, TITLE_H + 4.0, 98.0, 28.0) }
+const SOFT_HISTORY_H: f32 = 44.0;
+pub fn soft_history_capacity(h: f32) -> usize { ((h - TITLE_H - 44.0 - 24.0) / SOFT_HISTORY_H).max(1.0) as usize }
 pub fn soft_capacity(h: f32) -> usize { ((h - TITLE_H - 44.0 - 16.0) / SOFT_ROW_H).max(1.0) as usize }
 pub fn soft_row_rect(w: f32, slot: usize) -> Rect { Rect::new(16.0, TITLE_H + 44.0 + slot as f32 * SOFT_ROW_H, w - 32.0, SOFT_ROW_H - 6.0) }
 pub fn soft_row_button(w: f32, slot: usize) -> Rect { let r = soft_row_rect(w, slot); Rect::new(r.x + r.w - 104.0, r.y + (r.h - 28.0) * 0.5, 92.0, 28.0) }
@@ -527,8 +528,8 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
     }
     if s.tab == SOFT_HISTORY {
         // Every install, update, rollback and removal, newest first, with why one failed.
-        let row_h = 44.0;
-        let cap = ((h - TITLE_H - 44.0 - 24.0) / row_h).max(1.0) as usize;
+        let row_h = SOFT_HISTORY_H;
+        let cap = soft_history_capacity(h);
         if s.history.is_empty() { f.draw(cv, Face::Regular, T_BODY, 24.0, TITLE_H + 80.0, "No installs, updates or removals yet.", pal.ink3, 1.0, 0.0); }
         for (slot, e) in s.history.iter().skip(s.top).take(cap).enumerate() {
             let y = TITLE_H + 44.0 + slot as f32 * row_h;
@@ -595,7 +596,7 @@ fn sheet(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, d: &PkgRow, admin: bool,
     f.draw(cv, Face::Semibold, 20.0, 94.0, y0 + 24.0, &d.title, pal.ink, 1.0, 0.0);
     f.draw(cv, Face::Regular, T_BODY, 94.0, y0 + 44.0, &format!("{}  ·  version {}", if d.tool { "Command-line tool" } else { "App" }, d.version), pal.ink3, 1.0, 0.0);
     let mut y = y0 + 80.0;
-    for l in wrap_words(f, Face::Regular, T_BODY, &d.summary, w - 48.0) { f.draw(cv, Face::Regular, T_BODY, 24.0, y, &l, pal.ink2, 1.0, 0.0); y += 20.0; }
+    for l in f.wrap(Face::Regular, T_BODY, &d.summary, w - 48.0) { f.draw(cv, Face::Regular, T_BODY, 24.0, y, &l, pal.ink2, 1.0, 0.0); y += 20.0; }
     y += 10.0;
     f.draw(cv, Face::Semibold, T_BODY, 24.0, y, "This software asks for access to", pal.ink, 1.0, 0.0);
     y += 8.0;
@@ -644,6 +645,9 @@ pub fn prompt_layout(w: f32, h: f32) -> PromptLayout {
     PromptLayout { card, deny: Rect::new(card.x + 20.0, y, 132.0, 38.0), once: Rect::new(card.x + 164.0, y, 150.0, 38.0), always: Rect::new(card.x + 326.0, y, 154.0, 38.0) }
 }
 
+/// Lines the question may take. What the kernel gives of a path (`text::plain`) fits, so its end is always on show.
+const PROMPT_LINES: usize = 5;
+
 pub const PROMPT_BUTTONS: [&str; 3] = ["Don't allow", "Allow this time", "Always allow"];
 
 pub fn permission_prompt(cv: &mut Canvas, f: &mut Fonts, req: &PromptReq, focus: usize, acc: Color, pal: &Pal) {
@@ -657,14 +661,14 @@ pub fn permission_prompt(cv: &mut Canvas, f: &mut Fonts, req: &PromptReq, focus:
     icons::app(cv, AppIcon::Program, c.x + 52.0, c.y + 56.0, 56.0);
     let head = format!("Allow {} to {}?", req.app, req.what);
     let mut y = c.y + 44.0;
-    // The request names what exactly is asked (a file, a call, the program asking); it may take three lines,
+    // The request names what exactly is asked (a file, a call, the program asking); it may take five lines,
     // and the explanation below gives way to it, so nothing runs into the buttons.
     let bottom = l.deny.y - 10.0;
-    for ln in wrap_words(f, Face::Semibold, 18.0, &head, c.w - 128.0).into_iter().take(3) { f.draw(cv, Face::Semibold, 18.0, c.x + 96.0, y, &ln, pal.ink, 1.0, 0.0); y += 24.0; }
+    for ln in f.wrap(Face::Semibold, 18.0, &head, c.w - 128.0).into_iter().take(PROMPT_LINES) { f.draw(cv, Face::Semibold, 18.0, c.x + 96.0, y, &ln, pal.ink, 1.0, 0.0); y += 24.0; }
     y = y.max(c.y + 92.0);
     let name = Perms(req.perm).title();
     let body = format!("{} is an installed app asking for this permission ({}). Always allow remembers your choice for your account; you can change it later in Settings, Permissions.", req.app, name);
-    for ln in wrap_words(f, Face::Regular, T_BODY, &body, c.w - 128.0) { if y > bottom { break; } f.draw(cv, Face::Regular, T_BODY, c.x + 96.0, y, &ln, pal.ink2, 1.0, 0.0); y += 19.0; }
+    for ln in f.wrap(Face::Regular, T_BODY, &body, c.w - 128.0) { if y > bottom { break; } f.draw(cv, Face::Regular, T_BODY, c.x + 96.0, y, &ln, pal.ink2, 1.0, 0.0); y += 19.0; }
     button(cv, f, l.deny, PROMPT_BUTTONS[0], false, focus == 0, acc, pal);
     button(cv, f, l.once, PROMPT_BUTTONS[1], false, focus == 1, acc, pal);
     button(cv, f, l.always, PROMPT_BUTTONS[2], true, focus == 2, acc, pal);
@@ -698,11 +702,13 @@ pub fn elevation_prompt(cv: &mut Canvas, f: &mut Fonts, e: &ElevState, acc: Colo
     icons::app(cv, AppIcon::Program, c.x + 52.0, c.y + 56.0, 56.0);
     let head = format!("Allow {} to use admin rights?", e.req.program);
     let mut y = c.y + 44.0;
-    for ln in wrap_words(f, Face::Semibold, 18.0, &head, c.w - 128.0) { f.draw(cv, Face::Semibold, 18.0, c.x + 96.0, y, &ln, pal.ink, 1.0, 0.0); y += 24.0; }
+    for ln in f.wrap(Face::Semibold, 18.0, &head, c.w - 128.0) { f.draw(cv, Face::Semibold, 18.0, c.x + 96.0, y, &ln, pal.ink, 1.0, 0.0); y += 24.0; }
     y = y.max(c.y + 84.0);
-    let why = if e.req.reason.is_empty() { String::from("It gave no reason.") } else { format!("It says: \"{}\".", e.req.reason) };
-    let body = format!("Process {} run by {}. {} It keeps the rights until it gives them up or ends. Enter the admin's PIN or password to allow it.", e.req.pid, e.req.user, why);
-    for ln in wrap_words(f, Face::Regular, T_BODY, &body, c.w - 128.0).into_iter().take(5) { f.draw(cv, Face::Regular, T_BODY, c.x + 96.0, y, &ln, pal.ink2, 1.0, 0.0); y += 19.0; }
+    // The program's own words come last, within quotation marks they cannot close: they neither push the system's
+    // off the card nor pass for them.
+    let why = if e.req.reason.is_empty() { String::from("It gave no reason.") } else { format!("It says: \"{}\"", e.req.reason.replace(['"', '\u{201c}', '\u{201d}'], "'")) };
+    let body = format!("Process {} run by {}. It keeps the rights until it gives them up or ends. Enter the admin's PIN or password to allow it.\n{}", e.req.pid, e.req.user, why);
+    for ln in f.wrap(Face::Regular, T_BODY, &body, c.w - 128.0) { if y > l.field.y - 8.0 { break; } f.draw(cv, Face::Regular, T_BODY, c.x + 96.0, y, &ln, pal.ink2, 1.0, 0.0); y += 19.0; }
     let r = l.field;
     cv.fill_rrect(r.x, r.y, r.w, r.h, 10.0, pal.card, 1.0);
     cv.stroke_rrect(r.x, r.y, r.w, r.h, 10.0, 1.5, acc, 0.9);

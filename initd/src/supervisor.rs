@@ -44,7 +44,8 @@ pub enum State {
     Starting { pid: Pid, since: u64, deadline: u64 },
     Running { pid: Pid, since: u64 },
     Backoff { until: u64 },
-    Stopping { pid: Pid, then: StopTarget },
+    /// Going away: asked to until `kill_at` (its `[stop]` grace), or already ended (`None`).
+    Stopping { pid: Pid, then: StopTarget, kill_at: Option<u64> },
     /// Exited cleanly and will not be restarted.
     Done,
     /// Restart budget exhausted or exited badly with no restart policy.
@@ -232,6 +233,7 @@ impl Supervisor {
             .filter_map(|(i, s)| match s {
                 State::Backoff { until } | State::Waiting { until } => Some(*until),
                 State::Starting { deadline, .. } => Some(*deadline),
+                State::Stopping { kill_at, .. } => *kill_at,
                 State::Running { .. } => self.probe[i].map(|p| p.waiting.unwrap_or(p.next)),
                 _ => None,
             })
@@ -440,11 +442,11 @@ impl Supervisor {
             Event::Stop { name } => {
                 if let Some(i) = self.graph.index_of(&name) {
                     match self.state[i] {
-                        State::Running { pid, .. }
-                        | State::Starting { pid, .. }
-                        | State::Stopping { pid, .. } => {
+                        State::Running { pid, .. } => self.stop(i, pid, StopTarget::Stopped, p),
+                        // Not serving yet, or asked before: it ends now.
+                        State::Starting { pid, .. } | State::Stopping { pid, .. } => {
                             p.kill(pid);
-                            self.state[i] = State::Stopping { pid, then: StopTarget::Stopped };
+                            self.state[i] = State::Stopping { pid, then: StopTarget::Stopped, kill_at: None };
                         }
                         _ => self.state[i] = State::Stopped,
                     }
@@ -455,6 +457,13 @@ impl Supervisor {
     }
 
     // ---- internals --------------------------------------------------------
+
+    /// Stops a running unit: asks it first if it has a `[stop]` grace.
+    fn stop<P: Platform>(&mut self, i: usize, pid: Pid, then: StopTarget, p: &mut P) {
+        let kill_at = self.units[i].stop_grace_ms.map(|g| p.now_ms().saturating_add(g));
+        if kill_at.is_some() { p.ask_stop(pid) } else { p.kill(pid) }
+        self.state[i] = State::Stopping { pid, then, kill_at };
+    }
 
     fn live_index(&self, pid: Pid) -> Option<usize> {
         self.state.iter().position(|s| {
@@ -500,7 +509,7 @@ impl Supervisor {
                 State::Starting { pid, since, deadline } => {
                     if dep_broken {
                         p.kill(pid);
-                        self.state[i] = State::Stopping { pid, then: StopTarget::Blocked };
+                        self.state[i] = State::Stopping { pid, then: StopTarget::Blocked, kill_at: None };
                     } else if p.now_ms() >= deadline {
                         // Never reported ready: kill it and count a failure. The
                         // late Exited event for this pid is ignored (no live match).
@@ -511,8 +520,7 @@ impl Supervisor {
                 }
                 State::Running { pid, since } => {
                     if dep_broken {
-                        p.kill(pid);
-                        self.state[i] = State::Stopping { pid, then: StopTarget::Blocked };
+                        self.stop(i, pid, StopTarget::Blocked, p);
                     } else if let Some(h) = self.units[i].health {
                         let now = p.now_ms();
                         let pr = self.probe[i].get_or_insert(Probe { next: now.saturating_add(h.interval_ms), ..Probe::default() });
@@ -544,6 +552,10 @@ impl Supervisor {
                     } else if p.now_ms() >= until {
                         self.launch(i, p);
                     }
+                }
+                State::Stopping { pid, then, kill_at: Some(t) } if p.now_ms() >= t => {
+                    p.kill(pid);
+                    self.state[i] = State::Stopping { pid, then, kill_at: None };
                 }
                 State::Stopping { .. } | State::Done | State::Failed | State::Stopped => {}
             }
@@ -708,6 +720,7 @@ mod tests {
         granted: Vec<(Pid, String, Pid)>,
         refused: Vec<(Pid, String, DenyReason)>,
         pinged: Vec<Pid>,
+        asked: Vec<Pid>,
         /// Wall-clock seconds at `now` = 0, if the mock has a clock.
         wall: Option<u64>,
     }
@@ -721,6 +734,7 @@ mod tests {
                 granted: Vec::new(),
                 refused: Vec::new(),
                 pinged: Vec::new(),
+                asked: Vec::new(),
                 wall: None,
             }
         }
@@ -748,6 +762,9 @@ mod tests {
         }
         fn ping(&mut self, pid: Pid) {
             self.pinged.push(pid);
+        }
+        fn ask_stop(&mut self, pid: Pid) {
+            self.asked.push(pid);
         }
     }
 
@@ -1156,6 +1173,45 @@ mod tests {
         s.tick(&mut m);
         let owner_pid = s.pid_of("netd").unwrap();
         assert_eq!(m.granted, [(pb2, "net.socket".to_string(), owner_pid)]);
+    }
+
+    #[test]
+    fn a_unit_with_a_grace_is_asked_before_it_is_ended() {
+        let mut u = unit("svc", &["base"]);
+        u.stop_grace_ms = Some(500);
+        let mut s = Supervisor::new(vec![unit("base", &[]), u]).unwrap();
+        let mut m = Mock::new();
+        s.boot(&mut m);
+        let p = pid_of(&s, "svc");
+        // It goes by itself: never killed, and whatever it exits with is no failure.
+        s.handle(Event::Stop { name: "svc".into() }, &mut m);
+        assert_eq!((&m.asked[..], &m.killed[..]), (&[p][..], &[][..]));
+        assert_eq!(s.next_wakeup(), Some(500));
+        m.now = 499;
+        s.tick(&mut m);
+        s.handle(Event::Exited { pid: p, code: 1 }, &mut m);
+        assert_eq!(s.state_of("svc"), Some(State::Stopped));
+        assert!(m.killed.is_empty() && s.history(1).is_empty());
+        // It does not: ended when the grace is over, once.
+        s.handle(Event::Start { name: "svc".into() }, &mut m);
+        let p = pid_of(&s, "svc");
+        s.handle(Event::Stop { name: "svc".into() }, &mut m);
+        m.now = 999;
+        s.tick(&mut m);
+        s.tick(&mut m);
+        assert_eq!(m.killed, [p]);
+        assert_eq!(s.next_wakeup(), None);
+        s.handle(Event::Exited { pid: p, code: -1 }, &mut m);
+        assert_eq!(s.state_of("svc"), Some(State::Stopped));
+        // A second stop does not wait, and a broken dependency asks too.
+        s.handle(Event::Start { name: "svc".into() }, &mut m);
+        let (p, base) = (pid_of(&s, "svc"), pid_of(&s, "base"));
+        s.handle(Event::Stop { name: "base".into() }, &mut m);
+        s.handle(Event::Exited { pid: base, code: -1 }, &mut m);
+        assert_eq!(m.asked.last(), Some(&p));
+        assert!(!m.killed.contains(&p));
+        s.handle(Event::Stop { name: "svc".into() }, &mut m);
+        assert_eq!(m.killed.last(), Some(&p));
     }
 
     #[test]

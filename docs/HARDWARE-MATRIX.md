@@ -43,7 +43,7 @@ firmware quirks or power behaviour. The physical-hardware programme in
 | AHCI SATA | `ahci` (3) | Tested (emulated) | main boots, `storage`; port hot plug untested (QEMU's AHCI cannot hot-plug) |
 | LSI MegaRAID SAS (MFI) | `megasas` (3) | Tested (emulated) | `sasbay` (`megasas-gen2`: boot disk, hot plug, eject, pull); SAS 1078 and real cards untested; no RAID volumes |
 | ATA PIO (IDE) | `ata.rs` (0) | Tested (emulated) | main boots |
-| USB mass storage (BOT) | xHCI/EHCI/UHCI (3) | Tested (emulated) | main boots 4 and 8 |
+| USB mass storage (BOT) | xHCI/EHCI/UHCI (3) | Tested (emulated) | main boots 4 and 8; `usb` (sticks that fail, hot plug) |
 | SMART, TRIM | `nvme`, `ahci` | Partially tested | QEMU returns synthetic data |
 | SD/MMC, UAS, virtio-blk | — | Unsupported | |
 
@@ -53,9 +53,10 @@ firmware quirks or power behaviour. The physical-hardware programme in
 |---|---|---|---|
 | xHCI | `xhci` (3) | Tested (emulated) | main boots (`qemu-xhci`) |
 | EHCI, UHCI | `ehci`, `uhci` (3) | Tested (emulated) | main boots |
-| USB hubs | USB core (3) | Tested (emulated) | main boots (`usb-hub`) |
+| USB hubs | USB core (3) | Tested (emulated) | main boots (`usb-hub`); `usb` (hot plug behind one) |
 | USB keyboard | USB core (3) | Tested (emulated) | `usb-kbd` |
-| PS/2 keyboard and mouse | `ps2` (3) + decode in ring 0 | Tested (emulated) | main boots |
+| USB mouse with a wheel, USB tablet | USB core (3) | Tested (emulated) | `usb` (`usb-mouse` on EHCI and behind a hub, `usb-tablet`) |
+| PS/2 keyboard and mouse with a wheel | `ps2` (3); scancodes are decoded in ring 0 | Tested (emulated) | main boots; `display` (the wheel) |
 | USB video (UVC) | `uvc.rs` (3) | Untested | QEMU has no UVC device |
 | USB audio, HID beyond keyboard/mouse, Bluetooth | — | Unsupported | |
 

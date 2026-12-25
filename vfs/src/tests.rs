@@ -486,3 +486,9 @@ fn backups_read_again_files_changed_within_the_clock_step() {
     let it = items.iter().find(|i| i.path == "/public/readme.txt").unwrap();
     assert_eq!(store.read(&mut dst, it).unwrap(), b"version two");
 }
+
+#[test]
+fn new_names_have_no_control_characters() {
+    for bad in ["", ".", "..", "a/b", "a\0", "a\nb", "\u{1b}[2J", "a\u{9b}m"] { assert!(crate::util::valid_name(bad).is_err(), "{bad:?}"); }
+    for good in ["a", "größe ש 漢.txt", "a b"] { assert!(crate::util::valid_name(good).is_ok()); }
+}

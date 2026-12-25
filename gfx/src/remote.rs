@@ -154,10 +154,11 @@ impl Wire for Event {
             Event::Key(k) => { w.u8(0); k.put(w); }
             Event::Pointer { x, y } => { w.u8(1); x.put(w); y.put(w); }
             Event::Button(b) => { w.u8(2); b.put(w); }
+            Event::Wheel(n) => { w.u8(3); n.put(w); }
         }
     }
     fn get(r: &mut R) -> Option<Self> {
-        Some(match r.u8()? { 0 => Event::Key(r.get()?), 1 => Event::Pointer { x: r.get()?, y: r.get()? }, 2 => Event::Button(r.get()?), _ => return None })
+        Some(match r.u8()? { 0 => Event::Key(r.get()?), 1 => Event::Pointer { x: r.get()?, y: r.get()? }, 2 => Event::Button(r.get()?), 3 => Event::Wheel(r.get()?), _ => return None })
     }
 }
 
@@ -346,7 +347,7 @@ mod tests {
         let cmds = vec![
             Cmd::Init { w: 1280, h: 800, boot_log: vec!["[ ok ] boot".into()], clock: "Tue 10:00".into() },
             Cmd::Event(Event::Key(Key::Char('é'))), Cmd::Event(Event::Key(Key::Zoom(-1))), Cmd::Event(Event::Pointer { x: -3, y: 9 }),
-            Cmd::Event(Event::Button(true)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),
+            Cmd::Event(Event::Button(true)), Cmd::Event(Event::Wheel(-2)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),
             Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3 }, Cmd::Render,
             Cmd::Media { frame: Some((2, 2)), pos_ms: 9, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },
             Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 }, Cmd::Outputs(alloc::vec![(1024, 768, 1, 0, 1, 0), (800, 600, 2, 1, 2, -200)]), Cmd::Outputs(Vec::new()), Cmd::MediaInfo(crate::provider::MediaInfo { title: "song.mp3".into(), video: String::new(), audio: "MP3".into(), output: "HD Audio, line out".into(), dur_ms: 5000 }), Cmd::GpuLayers(true), Cmd::GpuLayers(false), Cmd::NetState(0), Cmd::NetState(3),

@@ -239,7 +239,8 @@ allow. Always allow stores a per-user grant. Allow this time lasts until the
 process exits. Don't allow is remembered for that process. A prompt that
 nobody answers is refused after 120 seconds; a prompt for a user who is not
 at the screen waits for them and times out the same way. The dialog names
-the exact file or call, and the program that asked when an app's child did.
+the exact file or call, and the program that asked when an app's child did. Of a long path it shows the start and the
+end, and characters that do not show (line breaks, direction marks) appear as `?`, so an app cannot write into the dialog.
 Inheritance and revocation are in [CAPABILITIES.md](CAPABILITIES.md). Calls an app never declared, and calls blocked by the
 admin, are refused without a prompt.
 

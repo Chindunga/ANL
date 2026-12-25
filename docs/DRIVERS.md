@@ -553,19 +553,34 @@ recording indicator on screen yet (the log and the audit trail only), polled.
 ## xHCI (USB, ring 3)
 
 `userland/src/bin/xhci.rs` drives the xHCI controller (class 0C:03, interface 30). It is built into the
-kernel image like the storage and sound drivers, started after them, and confined by the IOMMU. Code it
-will share with the EHCI and UHCI drivers (DMA arena, descriptor parsing, the two mailboxes) is in
-`userland/src/usbcore.rs`. It owns the controller: BIOS hand-off, reset, scratchpad, command and event
-rings, port reset, Enable Slot / Address Device, descriptors, Set Configuration, hubs (route strings, up to
-five deep), HID boot keyboards and mice (interrupt-IN endpoints, 16 reports in flight each) and mass
-storage (Bulk-Only Transport, SCSI INQUIRY, READ CAPACITY with unit-attention retry, READ(10), WRITE(10),
-SYNCHRONIZE CACHE). Every address the controller sees is a device address of the driver's DMA memory.
+kernel image like the storage and sound drivers, started after them, and confined by the IOMMU. It owns the
+controller: BIOS hand-off, reset, scratchpad, command and event rings, port reset, Enable Slot / Address Device and
+transfers. Every address the controller sees is a device address of the driver's DMA memory.
+
+Everything above the controller is shared by the xHCI, EHCI and UHCI drivers:
+- `userland/src/usbbus.rs`: descriptors, Set Configuration, hubs (up to five deep), hot plug on root ports and
+  behind hubs, HID boot keyboards, mice and tablets, and mass storage (SCSI INQUIRY, READ CAPACITY with
+  unit-attention retry, READ(10), WRITE(10), SYNCHRONIZE CACHE).
+- `userland/src/pointer.rs`: what a pointing device says about its movements. The driver reads the HID report
+  descriptor for the places of the buttons, the axes, the wheel and the sideways wheel in a report, so a mouse with a
+  wheel or fine steps works, and so does a tablet, which reports places instead of movements. A mouse whose
+  descriptor cannot be used speaks the boot protocol (three buttons, no wheel). Any other HID device is listed as
+  `not a keyboard or mouse; not used`.
+- `userland/src/usbmsc.rs`: the wrappers of the Bulk-Only Transport. A command is done only when its own status
+  says so and every byte came. After anything else the stick is reset as the class specification (5.3.4) says and
+  the command is sent again, a bounded number of times.
+- `userland/src/usbdesc.rs` reads descriptors, and `usbcore.rs` has the DMA arena and the two mailboxes.
+
+The devices are not trusted. The fuzz target `usbbus` runs these files against devices that misbehave, and the QEMU
+suite `usb` copies files over sticks that make every third command fail, on all three controllers, and plugs sticks
+in and out of root ports and hubs.
 
 The kernel and the driver share two mailboxes:
 
-- `usb` (call 0x8B, layout `sysabi::usb`): a ring of 64 HID boot reports (keyboard or mouse, 8 bytes each)
-  and the device list as text, which `usb` prints. The kernel turns keyboard reports into key presses and
-  mouse reports into pointer motion; it reads only fixed-size records and printable text.
+- `usb` (call 0x8B, layout `sysabi::usb`): a ring of 64 input records of 8 bytes and the device list as text, which
+  `usb` prints. A keyboard's record is its HID boot report, which the kernel turns into key presses. A pointing
+  device's is a `usb::Motion`, the same for every device: the buttons, how far or where, and the wheels. The kernel
+  reads only fixed-size records and printable text.
 - `blk` (call 0x89): each USB stick is one disk of the disk table, served like any other `ublk` disk, so
   block ranges are checked by the kernel and the block cache sits in front of it. A stick that arrives or
   leaves (port status change) changes the table and raises its change counter; the kernel mounts the new
@@ -581,9 +596,7 @@ only, no isochronous transfers.
 ## EHCI and UHCI (USB 2.0 and 1.1, ring 3)
 
 `userland/src/bin/ehci.rs` and `userland/src/bin/uhci.rs` drive EHCI and UHCI controllers, one process per
-controller, built into the kernel image and started after the xHCI driver. They share the bus code in
-`userland/src/usbbus.rs` (addressing, descriptors, hubs, HID boot keyboards and mice, Bulk-Only mass
-storage) and serve the same `usb` and `blk` mailboxes as the xHCI driver; their sticks are named
+controller, built into the kernel image and started after the xHCI driver. They share the bus code above and serve the same `usb` and `blk` mailboxes as the xHCI driver; their sticks are named
 `usb-e<n>-<address>` and `usb-u<n>-<address>`.
 
 EHCI uses its memory BAR: an asynchronous schedule with one work QH for control and bulk transfers and a
@@ -594,7 +607,7 @@ TDs live in the driver's DMA memory. Both controllers use 32-bit device addresse
 memory lies above 4 GiB stops with a log line.
 
 Limits: polled; no split transactions (a full- or low-speed device behind a high-speed hub on EHCI is
-listed but not used); no hot plug on EHCI or UHCI.
+listed but not used).
 
 ## USB cameras (detected only)
 
@@ -615,21 +628,23 @@ PCI function can have): ports 0x60 and 0x64 through `pio`, no configuration spac
 the mailbox it shares with the kernel (the controller does no DMA, so the IOMMU is not involved).
 
 - **Set-up.** The driver flushes the controller, turns on both ports' interrupts and translation to
-  scancode set 1, enables the mouse port and sends the mouse F6 (defaults) and F4 (stream). Boot line:
-  `[ ok ] ps2: i8042 keyboard and mouse on IRQ1/IRQ12, served by the ring-3 ps2 driver (N ms)`.
+  scancode set 1, enables the mouse port and sends the mouse F6 (defaults) and F4 (stream). Between them it sets the
+  sample rates 200, 100 and 80, after which a mouse with a wheel says so (identity 3) and sends 4-byte packets. Boot
+  line: `[ ok ] ps2: i8042 keyboard and mouse on IRQ1/IRQ12, served by the ring-3 ps2 driver (N ms)`.
 - **Interrupts as wake-ups.** The kernel's IRQ 1 and 12 handlers no longer read the data port. They add
   the interrupt's timing to the entropy pool and wake the driver (`proc::nudge`); the byte stays in the
   controller, and the edge-triggered line stays quiet until the driver has read it. The driver also wakes
   every 20 ms on its own, so a missed wake-up costs at most that.
-- **Bytes to the kernel.** The driver writes the raw bytes into the input ring of a `sysabi::usb` mailbox
-  (`KIND_PS2`), up to 12 per entry, marked keyboard or mouse from the status register's aux bit. It never
-  overwrites an entry the kernel has not taken: while the ring is full it leaves the bytes in the controller
-  and the devices hold the rest. The kernel (`ups2::poll`, every main-loop pass) feeds them to
-  `keyboard.rs` and `mouse.rs`, which decode scancodes and packets as before.
+- **Input to the kernel.** The driver writes the keyboard's raw bytes into the input ring of a `sysabi::usb` mailbox
+  (`KIND_PS2`), up to 12 per entry. The mouse's packets it reads itself (`pointer.rs`) and passes on as
+  `usb::Motion` records, like the USB drivers. A pause of half a second inside a packet starts a new one, so a lost
+  byte cannot shift the rest. It never overwrites an entry the kernel has not taken: while the ring is full it leaves
+  the bytes in the controller and the devices hold the rest. The kernel (`ups2::poll`, every main-loop pass) feeds
+  them to `keyboard.rs`, which decodes scancodes, and `mouse.rs`, a queue.
 - **Crash and resume.** A driver that ends is restarted (up to three times; devd decides for drivers started after boot, see DAEMONS.md) and sets the controller up
   again. After S3 the kernel raises the mailbox epoch and wakes the driver, which does the same.
 
-Limits: one controller, one mouse protocol (3-byte packets, no wheel), the US layout table is in the kernel.
+Limits: one controller, the fourth and fifth buttons of a mouse are not asked for, the US layout table is in the kernel.
 
 ## Network printers (printd, IPP)
 

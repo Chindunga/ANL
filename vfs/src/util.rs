@@ -73,9 +73,9 @@ pub fn same_name(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.eq_ignore_ascii_case(b) || a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
 }
 
-/// A name Aurora accepts for a new file on a foreign volume.
+/// A name Aurora accepts for a new file on a foreign volume (control characters: see `aurafs`).
 pub fn valid_name(n: &str) -> Result<()> {
-    if n.is_empty() || n == "." || n == ".." || n.len() > 255 || n.contains('/') || n.contains('\0') { return Err(FsError::InvalidName); }
+    if n.is_empty() || n == "." || n == ".." || n.len() > 255 || n.contains('/') || n.chars().any(char::is_control) { return Err(FsError::InvalidName); }
     Ok(())
 }
 

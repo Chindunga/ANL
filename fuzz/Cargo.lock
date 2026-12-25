@@ -116,16 +116,20 @@ dependencies = [
  "acpidev",
  "apppkg",
  "aurafs",
+ "aurora-aac",
  "aurora-crypto",
  "aurora-drvpack",
  "aurora-gfx",
+ "aurora-hevc",
  "aurora-media",
  "aurora-tpm2",
  "aurora-vfs",
+ "aurora_userland",
  "aush",
  "initd",
  "libfuzzer-sys",
  "netproto",
+ "powerd",
  "printproto",
  "sha2 0.10.9",
  "smoltcp",
@@ -179,6 +183,10 @@ dependencies = [
  "aurafs",
  "aurora-crypto",
 ]
+
+[[package]]
+name = "aurora_userland"
+version = "0.0.0"
 
 [[package]]
 name = "aush"
@@ -895,6 +903,10 @@ dependencies = [
  "opaque-debug",
  "universal-hash",
 ]
+
+[[package]]
+name = "powerd"
+version = "0.1.0"
 
 [[package]]
 name = "primefield"

@@ -117,6 +117,11 @@ impl AssertionTable {
             .collect()
     }
 
+    /// Every assertion, oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = &Assertion> {
+        self.map.values()
+    }
+
     pub fn len(&self) -> usize {
         self.map.len()
     }

@@ -151,7 +151,10 @@ Terminal's output.
 | IPC messages and handle transfer | `deskipc` (the desktop's outcomes and session calls, decoded by the kernel; its commands) | New: 37,643,000 runs in 5 min, no crash. Channel handle transfer: `sysfuzz` (QEMU) |
 | Syscall arguments | `sysfuzz` (QEMU, random calls in 160 children), `abiconf` | Existing |
 | Network packet parsers | `dns`, `wireguard`, `net` (packet filter, router advertisements, certificates), `wifi` (802.11 frames), `print` (HTTP and IPP answers), `stack` (smoltcp as netd sets it up) | `stack` is new (2026-12-25); `net`, `wifi` and `print` are new (2026-12-24) |
-| Image and media decoders | `media` | Existing |
+| Image and media decoders | `media`, `hevc`, `aac` | `hevc` and `aac` are new (2026-12-25) |
+| Text for the screen | `text` | New (2026-12-25): found an unbounded glyph cache and names that could be turned around |
+| USB class drivers | `usbbus` (hubs, input, mass storage, against devices that misbehave) | New (2026-12-25); with the `usb` QEMU suite, where sticks make every third command fail |
+| Power port and `powerd` | `power` (the real daemon against a model of the kernel's side) | New (2026-12-25) |
 | Boot and configuration metadata | `elf`, `tpm2`; unit files in `packages` | Partly |
 
 The USB parsers already stayed inside their data. The xHCI driver and the EHCI/UHCI core each had their own copy,
@@ -796,9 +799,10 @@ receiving goes on (a half-close). A send after the end is refused; before, it an
 
 - **DHCPv6** (RFC 8415, 2026-12-25), where routers say so: an address (M flag) or only DNS servers (O flag). The client
   (`netproto::dhcp6`, host-tested and fuzzed) takes the best offer of the first second, renews, turns to any server when
-  its own is silent, and declines an address another machine has. The `ipv6` suite plays the server.
+  its own is silent, and declines an address another machine has. The address goes back to the server when the machine
+  turns off or netd is stopped. The `ipv6` suite plays the server.
 
-Not yet for IPv6: DHCPv6 prefix delegation, and giving the address back at shutdown.
+Not yet for IPv6: DHCPv6 prefix delegation.
 
 ### TLS for programs
 
@@ -835,7 +839,8 @@ trust store with public authorities (release images ship it empty); TLS in syste
 
 Not yet (rest of §10.1):
 - a Wi-Fi driver for a real chip (the station itself runs over a simulated radio);
-- throughput: 3.3 to 5.5 MB/s over one TCP connection in QEMU (suite `netperf`; 1.4 to 2.0 until 2026-12-25). Frames
+- throughput: 3.3 to 5.5 MB/s down and about 2.9 MB/s up over one TCP connection in QEMU (suite `netperf`; 1.4 to 2.0
+  and 0.7 until 2026-12-25). Frames
   move between the adapter's driver and netd only at a few points of the kernel's main loop, and programs' calls wait
   for that loop.
 
@@ -874,6 +879,7 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
 - **Declarative units, dependencies and readiness** were already in place (`requires`, `wants`, `after`,
   `ready = "notify"`, oneshots gating dependents). They are now written down with the rule for dependants:
   backoff keeps them running, a failure blocks them, recovery brings them back.
+- **A grace before the end.** `[stop] grace_ms`: init asks the service to stop and ends it only when the grace is over.
 - **Health checks.** `[health]`: init pings a running unit and restarts it when it misses the answer.
   notifyd, logd and configd have one.
 - **Restart loops.** More than `loop_max` restarts within `loop_window_s` (default 10 in 300 s) marks the unit
@@ -1041,6 +1047,7 @@ Status of each work item:
 - **Input:** keys, pointer and touch. Touch is emulated from the pointer; there is no touch-screen driver.
 - **Controls:**
   - label, button, text field (clipboard keys), check box and list;
+  - since SDK 1.2 text areas, menus with shortcuts, choices, images, and scroll bars on lists and text areas;
   - Tab focus order;
   - drawn by damage.
 - **Files:** `fs::read`, `write`, `list` and `home`, plus the file dialog (open and save) in the app's own
@@ -1051,15 +1058,16 @@ Status of each work item:
   samples of its own.
 - **Clipboard:** `copy` and `paste`.
 - **Appearance:** dark, accent, animations and scale, followed on every focus gain.
-- **Documentation:** SDK.md, the template (`userland/sdk/template`, built with every image) and the sample
-  `sdkdemo`.
+- **Documentation:** SDK.md, the template (`userland/sdk/template`, built with every image) and the samples
+  `sdkdemo` and `sdkpad`.
 - **Compatibility tests:**
-  - `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature.
+  - `appkit/tests/api_v1.rs` pins the 1.0 and 1.2 interfaces, signature by signature.
   - `compat::Features` maps the ABI to the services offered, with fallbacks on older systems.
-  - The QEMU display suite (`sdk_app`) runs sdkdemo's own checks, then drives it as a person would.
+  - The QEMU display suite (`sdk_app`) runs sdkdemo's own checks, then drives it as a person would, and
+    sdkpad after it (`sdk_pad`).
 
 Not yet:
-- multi-line text, menus, scroll bars and images;
+- selecting part of a text, and text in several styles;
 - an accessibility tree (§11.4);
 - bindings for languages other than Rust.
 

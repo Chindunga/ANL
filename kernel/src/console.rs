@@ -208,7 +208,7 @@ impl Provider for Console {
         let i = self.elev.iter().position(|e| e.req.uid == me)?;
         if i != 0 { let e = self.elev.remove(i).unwrap(); self.elev.push_front(e); }
         let e = self.elev.front()?;
-        Some(aurora_gfx::provider::ElevateReq { program: e.program.clone(), pid: e.req.pid, user: e.user.clone(), reason: e.reason.clone() })
+        Some(aurora_gfx::provider::ElevateReq { program: aurora_gfx::text::plain(&e.program, 48), pid: e.req.pid, user: e.user.clone(), reason: e.reason.clone() })
     }
     fn answer_elevation(&mut self, pin: Option<&str>) -> Result<(), String> {
         if self.elev.front().is_none_or(|e| e.req.uid != self.s.me.uid) { return Ok(()); }
@@ -458,7 +458,7 @@ impl Console {
         if self.elev_refused.contains(&req.pid) { return no(self, Errno::Perm, "already refused once; run the program again to ask"); }
         if self.elev.iter().any(|e| e.req.pid == req.pid) { return no(self, Errno::Again, "a request of this process is already waiting"); }
         if self.elev.len() >= 4 { return no(self, Errno::Again, "too many requests waiting"); }
-        let reason: String = reason.chars().filter(|c| !c.is_control()).take(sysabi::ELEVATE_REASON_MAX).collect();
+        let reason = aurora_gfx::text::plain(reason, sysabi::ELEVATE_REASON_MAX);
         let user = self.s.me.name.clone();
         serial::write_line(&format!("[ ok ] elevate: {} (pid {}) asks for admin rights: {}", program, req.pid, reason));
         self.s.audit(Some(&user), &format!("elevation asked: {} (pid {}): {}", program, req.pid, reason));

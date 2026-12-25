@@ -23,7 +23,7 @@ use crate::icons;
 fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 use crate::centre::{self, Centre, Note};
 use crate::theme::*;
-use crate::sysabi::{Errno, SURF_CLIP_MAX, SURF_EV_CLICK, SURF_EV_CLOSED, SURF_EV_FOCUS, SURF_EV_KEY, SURF_EV_POINTER, SURF_EV_SPECIAL, SURF_PTR_DOWN, SURF_PTR_MOVE, SURF_PTR_UP, SURF_KEY_BACKSPACE, SURF_KEY_DOWN, SURF_KEY_ENTER,
+use crate::sysabi::{Errno, SURF_CLIP_MAX, SURF_EV_CLICK, SURF_EV_CLOSED, SURF_EV_FOCUS, SURF_EV_KEY, SURF_EV_POINTER, SURF_EV_SCROLL, SURF_EV_SPECIAL, SURF_PTR_DOWN, SURF_PTR_MOVE, SURF_PTR_UP, SURF_KEY_BACKSPACE, SURF_KEY_DOWN, SURF_KEY_ENTER,
     SURF_KEY_ESCAPE, SURF_KEY_LEFT, SURF_KEY_RIGHT, SURF_KEY_TAB, SURF_KEY_UP, SURF_KEY_BACKTAB, SURF_KEY_HOME, SURF_KEY_END, SURF_KEY_DELETE, SURF_KEY_CTRL, SURF_EV_DROP, SURF_DROPS_MAX, SURF_MAX, SURF_MAX_SIDE, SURF_TITLE_MAX};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -45,7 +45,7 @@ pub enum Key {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Event { Key(Key), Pointer { x: i32, y: i32 }, Button(bool) }
+pub enum Event { Key(Key), Pointer { x: i32, y: i32 }, Button(bool), /** The wheel turned: so many steps down, or up for less than 0. */ Wheel(i32) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// `Client(slot)`: a window of another program, showing its surface (see [`Desktop::surface_new`]).
@@ -296,6 +296,8 @@ pub struct Desktop {
     switcher: Option<(Vec<App>, usize, u64)>,
     /// A file being dragged out of Files: (path, where the press was, whether it moved far enough to be a drag).
     file_drag: Option<(String, i32, i32, bool)>,
+    /// The scroll bar whose handle is held, and how far below its top.
+    bar_drag: Option<(App, f32)>,
     /// Files dropped on program windows and not yet taken (ABI 1.23): (surface id, token, path).
     drops: Vec<(u32, u32, String)>,
     next_drop: u32,
@@ -423,9 +425,9 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, switcher: None, file_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, switcher: None, file_drag: None, bar_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
-            files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new() },
+            files: FilesState { path: home.clone(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0 },
             notes: NotesState { path: String::new(), text: String::new(), note: String::new(), scroll: 0 },
             settings: SettingsState::default(), soft: SoftState::default(), prompt: None, elevate: None,
             player: PlayerState::default(), tasks: task_manager::State::default(), media_requests: Vec::new(),
@@ -600,7 +602,7 @@ impl Desktop {
         if open == self.centre.open { return; }
         self.centre.open = open;
         // The panel shows every notification: a toast over it would hide its header.
-        if open { self.centre.unread = 0; if self.toast.take().is_some() { self.toast_damage(); } }
+        if open { self.centre.top = 0; self.centre.unread = 0; if self.toast.take().is_some() { self.toast_damage(); } }
         self.present_rect(centre::panel_extent(self.w as f32));
         self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
         self.trace.push(format!("centre: {} ({} notification(s), do not disturb {})", if open { "open" } else { "closed" }, self.centre.notes.len(), if self.centre.dnd { "on" } else { "off" }));
@@ -739,6 +741,7 @@ impl Desktop {
                     Some(printsheet::Hit::Cancel) | None => return self.close_sheet(),
                 }
             }
+            Event::Wheel(n) => { let Some(s) = self.sheet.as_mut() else { return Redraw::None }; s.step(n.clamp(-100, 100) as isize); }
             Event::Key(Key::Lock) => { self.lock("Super+L", p); return Redraw::Full; }
             Event::Key(k) => {
                 let Some(s) = self.sheet.as_mut() else { return Redraw::None };
@@ -782,8 +785,9 @@ impl Desktop {
             self.trace.push(String::from("centre: cleared"));
             return;
         }
-        for i in 0..self.centre.notes.len().min(centre::PANEL_ROWS) {
-            if self.centre.notes[i].reopen.is_some() && centre::reopen_rect(w, i).contains(x, y) {
+        for slot in 0..centre::PANEL_ROWS {
+            let i = self.centre.top + slot;
+            if self.centre.notes.get(i).is_some_and(|n| n.reopen.is_some()) && centre::reopen_rect(w, slot).contains(x, y) {
                 if let Some(prog) = self.centre.take_reopen(i) {
                     self.set_centre(false);
                     self.reopen(&prog, p);
@@ -1285,6 +1289,7 @@ impl Desktop {
             Err(e) => { self.files.items.clear(); self.files.error = Some(e); }
         }
         self.files.sel = None;
+        self.files.scroll = 0.0;
         let base = self.files.path.clone();
         self.files.sub = self.files.items.iter().map(|it| if it.folder { p.list(&Self::join(&base, &it.name)).ok().map(|v| v.len()) } else { None }).collect();
         let home = self.home.clone();
@@ -2004,6 +2009,7 @@ impl Desktop {
                     if down { self.lock_press(p) } else { Redraw::None }
                 }
                 Event::Key(k) => self.lock_key(k),
+                Event::Wheel(_) => Redraw::None,
             };
         }
         if self.elevate.is_some() { return self.elevate_event(ev, p); }
@@ -2012,6 +2018,7 @@ impl Desktop {
         match ev {
             Event::Pointer { x, y } => {
                 self.cursor = self.onto_outputs(x, y);
+                if let Some((app, grab)) = self.bar_drag.filter(|_| self.button) { return self.bar_moved(app, grab); }
                 // A drag that began in a program window's content goes on being that window's.
                 if let Some((id, slot)) = self.press_client.filter(|_| self.button) {
                     if let Some(pt) = self.client_point(slot) { self.pointer_event(id, SURF_PTR_MOVE, pt); }
@@ -2075,6 +2082,7 @@ impl Desktop {
                 if down == self.button { return Redraw::None; }
                 self.button = down;
                 if !down {
+                    if self.bar_drag.take().is_some() { return Redraw::None; }
                     if let Some((id, slot)) = self.press_client.take() {
                         if let Some(pt) = self.client_point(slot) { self.pointer_event(id, SURF_PTR_UP, pt); }
                     }
@@ -2104,7 +2112,109 @@ impl Desktop {
                 Redraw::None
             }
             Event::Key(k) => self.key(k, p),
+            Event::Wheel(n) => self.wheel(n),
         }
+    }
+
+    // ------------------------------------------------------------ scrolling
+
+    /// What scrolls in window `i`: its bar's track in the window, how much there is, how much shows, and from where.
+    /// Pixels in Files, pages in the Task Manager, rows or lines elsewhere.
+    fn scrolls(&mut self, i: usize) -> Option<(Rect, f32, f32, f32)> {
+        let (app, r) = (self.wins[i].app, self.wins[i].r);
+        let none = Rect::new(0.0, 0.0, 0.0, 0.0);
+        Some(match app {
+            App::Files => { let g = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll); (apps::files_track(r.w, r.h), g.height, g.view, g.scroll) }
+            App::Terminal => {
+                let (total, rows) = apps::term_extent(&mut self.fonts, &self.term, r.w, r.h);
+                (apps::term_track(r.w, r.h), total as f32, rows as f32, total.saturating_sub(rows + self.term.scroll) as f32)
+            }
+            App::Notes => { let (total, last) = apps::notes_extent(&mut self.fonts, &self.notes, r.w, r.h); (apps::notes_track(r.w, r.h), total as f32, (total - last) as f32, self.notes.scroll.min(last) as f32) }
+            // These say themselves that there is more above or below.
+            App::Software if self.soft.sel.is_none() => {
+                let (n, shown) = if self.soft.tab == sysui::SOFT_HISTORY { (self.soft.history.len(), sysui::soft_history_capacity(r.h)) } else { (self.soft.visible().len(), sysui::soft_capacity(r.h)) };
+                (none, n as f32, shown as f32, self.soft.top as f32)
+            }
+            App::TaskManager => {
+                let l = TaskLayout::new(r.w, r.h, self.tasks.view.rows());
+                let pages = self.tasks.count(self.wins.len()).div_ceil(l.capacity);
+                (none, pages as f32, 1.0, self.tasks.page as f32)
+            }
+            App::Settings if self.settings.page == 1 => (none, self.settings.perms.rows.len() as f32, sysui::perm_capacity(r.h) as f32, self.settings.perms.top as f32),
+            _ => return None,
+        })
+    }
+
+    /// Scrolls window `i` to `at`, as far as there is something. Whether it moved.
+    fn scroll_to(&mut self, i: usize, at: f32) -> bool {
+        let Some((_, total, shown, was)) = self.scrolls(i) else { return false };
+        let at = at.clamp(0.0, (total - shown).max(0.0));
+        let app = self.wins[i].app;
+        match app {
+            App::Files => self.files.scroll = at,
+            App::Terminal => self.term.scroll = (total - shown - at).max(0.0) as usize,
+            App::Notes => self.notes.scroll = at as usize,
+            App::Software => self.soft.top = at as usize,
+            App::Settings => self.settings.perms.top = at as usize,
+            App::TaskManager => if at != was { let l = TaskLayout::new(self.wins[i].r.w, self.wins[i].r.h, self.tasks.view.rows()); self.task_page(&l, total as usize * l.capacity, at > was); },
+            _ => return false,
+        }
+        if at == was { return false; }
+        self.mark_content(app);
+        true
+    }
+
+    /// The wheel turned by `n` steps, down for more than 0: what is under the pointer scrolls, in front or not.
+    fn wheel(&mut self, n: i32) -> Redraw {
+        let n = n.clamp(-100, 100);
+        let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+        let w = self.w as f32;
+        if self.centre.open && centre::panel_rect(w).contains(x, y) {
+            if !self.centre.scroll(n as isize) { return Redraw::None; }
+            self.present_rect(centre::panel_extent(w));
+            return Redraw::Full;
+        }
+        if self.find_open || self.switcher.is_some() || self.wifi.as_ref().is_some_and(|m| wifimenu::panel_rect(w, m).contains(x, y)) { return Redraw::None; }
+        let Some(i) = (0..self.wins.len()).rev().find(|&i| !self.wins[i].min && self.wins[i].r.contains(x, y)) else { return Redraw::None };
+        if let App::Client(slot) = self.wins[i].app {
+            let (Some(c), Some((cx, cy))) = (self.clients.iter().find(|c| c.slot == slot), self.client_point(slot)) else { return Redraw::None };
+            if cx < 0 || cy < 0 || cx as usize >= c.w || cy as usize >= c.h { return Redraw::None; }
+            let (id, at) = (c.id, cx | cy << 16);
+            // Steps not yet handed out are added up.
+            match self.surface_events.last_mut().filter(|e| e.0 == id && e.1 == SURF_EV_SCROLL && e.2 == at) {
+                Some(last) => last.3 += n,
+                None => self.surface_events.push((id, SURF_EV_SCROLL, at, n)),
+            }
+            return Redraw::None;
+        }
+        let step = match self.wins[i].app { App::Files => 2.0 * apps::ROW_H, App::Terminal | App::Notes => 3.0, _ => 1.0 };
+        let Some((_, _, _, at)) = self.scrolls(i) else { return Redraw::None };
+        if self.scroll_to(i, at + n as f32 * step) { Redraw::Full } else { Redraw::None }
+    }
+
+    /// A press at (`lx`, `ly`) in window `i`: on its scroll bar the handle is taken, or a page turned beside it.
+    fn bar_press(&mut self, i: usize, lx: f32, ly: f32) -> bool {
+        let Some((track, total, shown, at)) = self.scrolls(i) else { return false };
+        let Some(handle) = apps::bar_handle(track, total, shown, at) else { return false };
+        // A little more than what is drawn, up to where the window's edge is taken to resize it.
+        if lx < track.x - 4.0 || ly < track.y || ly >= track.y + track.h { return false; }
+        // The Terminal's shows, and works, only while older lines are looked at.
+        let app = self.wins[i].app;
+        if app == App::Terminal && self.term.scroll == 0 { return false; }
+        if ly >= handle.y && ly < handle.y + handle.h { self.bar_drag = Some((app, ly - handle.y)); }
+        else { self.scroll_to(i, if ly < handle.y { at - shown * 0.9 } else { at + shown * 0.9 }); }
+        true
+    }
+
+    /// The pointer moved with the handle of `app`'s scroll bar held `grab` below its top.
+    fn bar_moved(&mut self, app: App, grab: f32) -> Redraw {
+        let Some(i) = self.idx(app) else { return Redraw::Cursor };
+        let ly = self.cursor.1 as f32 - self.wins[i].r.y;
+        let Some((track, total, shown, at)) = self.scrolls(i) else { return Redraw::Cursor };
+        let Some(handle) = apps::bar_handle(track, total, shown, at) else { return Redraw::Cursor };
+        let free = (track.h - handle.h).max(1.0);
+        let to = ((ly - grab - track.y) / free).clamp(0.0, 1.0) * (total - shown);
+        if self.scroll_to(i, if app == App::Files { to as i32 as f32 } else { (to + 0.5) as i32 as f32 }) { Redraw::Full } else { Redraw::Cursor }
     }
 
     fn press(&mut self, p: &mut dyn Provider) -> Redraw {
@@ -2222,10 +2332,11 @@ impl Desktop {
                 }
                 return Redraw::Full;
             }
+            if self.bar_press(top, lx, ly) { return Redraw::Full; }
             if app == App::Files {
                 // A press on a file not yet selected may become a drag (onto a program window).
-                let g = apps::files_layout(&self.files.items, r.w, r.h);
-                let hit = (lx >= RAIL_W).then(|| g.slots.iter().find(|s| s.contains(lx, ly)).map(|s| s.item)).flatten();
+                let g = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll);
+                let hit = (lx >= RAIL_W).then(|| g.at(lx, ly)).flatten();
                 let candidate = hit.filter(|&i| self.files.sel != Some(i) && !self.files.items[i].folder)
                     .map(|i| Self::join(&self.files.path, &self.files.items[i].name));
                 self.files_click(lx, ly, r.w, r.h, p);
@@ -2252,9 +2363,8 @@ impl Desktop {
             }
             return;
         }
-        let g = apps::files_layout(&self.files.items, w, h);
-        if let Some(sl) = g.slots.iter().find(|s| s.contains(lx, ly)) {
-            let i = sl.item;
+        let g = apps::files_layout(&self.files.items, w, h, self.files.scroll);
+        if let Some(i) = g.at(lx, ly) {
             if self.files.sel == Some(i) { self.open_item(i, p); }
             else { self.files.sel = Some(i); self.trace.push(format!("files: select {}", self.files.items[i].name)); self.mark_content(App::Files); }
             return;
@@ -2395,6 +2505,11 @@ impl Desktop {
             Some(App::Settings) => self.settings_key(k, p),
             Some(App::Software) => self.soft_key(k, p),
             Some(App::Terminal) => {
+                if matches!(k, Key::PageUp | Key::PageDown) {
+                    let i = self.wins.len() - 1;
+                    let at = self.scrolls(i).map_or(0.0, |s| s.3);
+                    return if self.scroll_to(i, if k == Key::PageUp { at - 10.0 } else { at + 10.0 }) { Redraw::Full } else { Redraw::None };
+                }
                 let t = &mut self.term;
                 match k {
                     Key::Enter => { self.run_command(p); return Redraw::Full; }
@@ -2403,8 +2518,6 @@ impl Desktop {
                         if t.hist_pos + 1 < t.history.len() { t.hist_pos += 1; let h = t.history[t.hist_pos].clone(); t.set_input(h); }
                         else { t.hist_pos = t.history.len(); t.set_input(String::new()); }
                     }
-                    Key::PageUp => t.scroll = (t.scroll + 10).min(t.lines.len()),
-                    Key::PageDown => t.scroll = t.scroll.saturating_sub(10),
                     Key::Tab | Key::BackTab => self.complete(p),
                     // Ctrl+C: drop the typed line and interrupt the programs started from the Terminal.
                     Key::Ctrl('c') => {
@@ -2443,7 +2556,7 @@ impl Desktop {
             }
             Some(App::Files) => {
                 let r = self.wins.last().map(|w| w.r).unwrap_or(Rect::new(0.0, 0.0, 770.0, 486.0));
-                let g = apps::files_layout(&self.files.items, r.w, r.h);
+                let g = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll);
                 let n = g.slots.len();
                 let pos = self.files.sel.and_then(|i| g.slots.iter().position(|s| s.item == i));
                 let cols = g.cols;
@@ -2451,17 +2564,26 @@ impl Desktop {
                     (Key::Right | Key::Down | Key::Left | Key::Up, None) if n > 0 => Some(0),
                     (Key::Right, Some(i)) => Some((i + 1).min(n.saturating_sub(1))),
                     (Key::Left, Some(i)) => Some(i.saturating_sub(1)),
-                    (Key::Down, Some(i)) => Some(if i < g.cards { if i + cols < g.cards { i + cols } else if g.cards < n { g.cards } else { i } } else { (i + 1).min(n - 1) }),
+                    (Key::Down, Some(i)) => Some(if i < g.cards {
+                        // Below the last full row of folders the last folder comes first, then the files.
+                        if i + cols < g.cards { i + cols } else if i / cols < (g.cards - 1) / cols { g.cards - 1 } else if g.cards < n { g.cards } else { i }
+                    } else { (i + 1).min(n - 1) }),
                     (Key::Up, Some(i)) => Some(if i < g.cards { if i >= cols { i - cols } else { i } } else if i == g.cards && g.cards > 0 { ((g.cards - 1) / cols) * cols } else { i.saturating_sub(1) }),
                     (Key::Enter, Some(i)) => { let it = g.slots[i].item; self.open_item(it, p); return Redraw::Full; }
                     (Key::Backspace, _) => { let up = aurafs_parent(&self.files.path); self.navigate(&up, p); return Redraw::Full; }
                     (Key::Home, _) if n > 0 => Some(0),
                     (Key::End, _) if n > 0 => Some(n - 1),
+                    (Key::PageUp | Key::PageDown, _) => {
+                        let page = g.view - 40.0;
+                        let i = self.wins.len() - 1;
+                        return if self.scroll_to(i, g.scroll + if k == Key::PageDown { page } else { -page }) { Redraw::Full } else { Redraw::None };
+                    }
                     (Key::Escape, Some(_)) => None,
                     (Key::Escape, None) => { self.close(App::Files); return Redraw::Full; }
                     _ => return Redraw::None,
                 };
                 self.files.sel = next.map(|i| g.slots[i].item);
+                if let Some(i) = next { self.files.scroll = g.reveal(i); }
                 self.mark_content(App::Files);
                 Redraw::Full
             }
@@ -2474,16 +2596,16 @@ impl Desktop {
                 Redraw::Full
             }
             Some(App::Notes) => {
-                match k {
-                    Key::Down | Key::PageDown => self.notes.scroll += if k == Key::Down { 1 } else { 10 },
-                    Key::Up | Key::PageUp => self.notes.scroll = self.notes.scroll.saturating_sub(if k == Key::Up { 1 } else { 10 }),
-                    Key::Home => self.notes.scroll = 0,
-                    Key::End => self.notes.scroll = self.notes.text.lines().count().saturating_sub(1),
-                    Key::Escape => { self.close(App::Notes); return Redraw::Full; }
+                if k == Key::Escape { self.close(App::Notes); return Redraw::Full; }
+                let i = self.wins.len() - 1;
+                let Some((_, total, shown, at)) = self.scrolls(i) else { return Redraw::None };
+                let page = (shown - 1.0).max(1.0);
+                let to = match k {
+                    Key::Down => at + 1.0, Key::Up => at - 1.0, Key::PageDown => at + page, Key::PageUp => at - page,
+                    Key::Home => 0.0, Key::End => total,
                     _ => return Redraw::None,
-                }
-                self.mark_content(App::Notes);
-                Redraw::Full
+                };
+                if self.scroll_to(i, to) { Redraw::Full } else { Redraw::None }
             }
             _ => Redraw::None,
         }
@@ -2538,6 +2660,7 @@ impl Desktop {
                 else if l.allow.contains(x, y) { self.elevate_answer(true, p) }
                 else { Redraw::None }
             }
+            Event::Wheel(_) => Redraw::None,
             Event::Key(k) => {
                 let Some(e) = self.elevate.as_mut() else { return Redraw::None };
                 match k {
@@ -2567,6 +2690,7 @@ impl Desktop {
                 else if l.always.contains(x, y) { self.prompt_answer(Answer::Always, p) }
                 else { Redraw::None }
             }
+            Event::Wheel(_) => Redraw::None,
             Event::Key(k) => {
                 let Some((_, f)) = self.prompt.as_mut() else { return Redraw::None };
                 match k {
@@ -3419,10 +3543,10 @@ impl Desktop {
                     self.soft_tab(t, p);
                     return Redraw::Full;
                 }
-                Key::Down if self.soft.tab == sysui::SOFT_HISTORY => self.soft.top = (self.soft.top + 1).min(self.soft.history.len().saturating_sub(1)),
-                Key::Up if self.soft.tab == sysui::SOFT_HISTORY => self.soft.top = self.soft.top.saturating_sub(1),
-                Key::Down => self.soft.top = (self.soft.top + 1).min(self.soft.visible().len().saturating_sub(1)),
-                Key::Up => self.soft.top = self.soft.top.saturating_sub(1),
+                Key::Down | Key::Up => {
+                    let (i, at) = (self.wins.len() - 1, self.soft.top as f32);
+                    self.scroll_to(i, if k == Key::Down { at + 1.0 } else { at - 1.0 });
+                }
                 // Typing searches Browse and Installed.
                 Key::Char(c) if self.soft.tab != sysui::SOFT_HISTORY && !c.is_control() && self.soft.query.chars().count() < sysui::SOFT_QUERY_MAX => { self.soft.query.push(c); self.soft_search(); }
                 Key::Backspace if !self.soft.query.is_empty() => { self.soft.query.pop(); self.soft_search(); }

@@ -18,17 +18,20 @@
 #![no_main]
 extern crate alloc;
 use alloc::format;
+use alloc::vec::Vec;
 use aurora_userland::drv::{self, rd32, wr32};
 use aurora_userland::*;
 #[path = "../usbdesc.rs"]
 mod usbdesc;
+#[path = "../pointer.rs"]
+mod pointer;
 #[path = "../usbcore.rs"]
 mod usbcore;
 #[path = "../uvc.rs"]
 mod uvc;
 #[path = "../usbbus.rs"]
 mod usbbus;
-use usbbus::{Bus, Dev, Hc, Speed};
+use usbbus::{Bus, Dev, Fault, Hc, Report, Speed};
 use usbcore::{delay_ms, Boxes, Dma};
 entry!(main);
 heap!(256 * 1024);
@@ -58,6 +61,8 @@ struct Ehci {
     op: u64,
     nports: u8,
     ppc: bool,
+    /// Companion controllers take the full- and low-speed devices.
+    companions: bool,
     /// Head and work QH (CPU addresses), and the interrupt anchor QH.
     head: u64,
     work: u64,
@@ -69,8 +74,11 @@ fn wr(a: u64, v: u32) { wr32(a, v) }
 fn rd(a: u64) -> u32 { rd32(a) }
 
 impl Ehci {
-    /// Acknowledges the interrupt causes it enables (USBINT, USBERRINT; write 1 to clear) before a pass.
-    fn ack(&self) { wr(self.op + USBSTS, rd(self.op + USBSTS) & 0x3); }
+    /// Acknowledges the interrupt causes it enables (USBINT, USBERRINT, port change; write 1 to clear) before a pass.
+    fn ack(&self) { wr(self.op + USBSTS, rd(self.op + USBSTS) & 0x7); }
+    fn portsc(&self, p: u8) -> u64 { self.op + PORTSC + (p as u64 - 1) * 4 }
+    /// Gives a port to its companion controller until the device there is unplugged (EHCI 4.2.2).
+    fn hand_over(&self, p: u8) { let a = self.portsc(p); if self.companions { wr(a, (rd(a) & !0x2A) | 1 << 13); } }
 
     fn init(base: u64, mut dma: Dma) -> Result<Ehci, Dma> {
         let caplen = (rd(base) & 0xFF) as u64;
@@ -100,7 +108,7 @@ impl Ehci {
         let fl = dma.page();
         let a = dma.page();
         if q == 0 || fl == 0 || a == 0 { return Err(dma); }
-        let e = Ehci { op, nports: (hcs & 0xF) as u8, ppc: hcs & (1 << 4) != 0, head: q, work: q + 128, int_anchor: a, dma };
+        let e = Ehci { op, nports: (hcs & 0xF) as u8, ppc: hcs & (1 << 4) != 0, companions: hcs >> 12 & 0xF != 0, head: q, work: q + 128, int_anchor: a, dma };
         wr(e.head, e.pa(e.work) | TYP_QH);
         wr(e.head + 4, 1 << 15); // H: head of reclamation list
         wr(e.head + 16, T); wr(e.head + 20, T); wr(e.head + 24, HALTED);
@@ -113,8 +121,9 @@ impl Ehci {
         // Run with async + periodic schedules, interrupt threshold 1 microframe.
         wr(op + USBCMD, 1 << 16 | 1 << 5 | 1 << 4 | 1);
         for _ in 0..50 { if rd(op + USBSTS) & (1 << 12) == 0 { break; } delay_ms(1); }
-        // Interrupts for completed interrupt transfers (IOC) and errors; the kernel turns them into wake-ups.
-        wr(op + USBINTR, 0x3);
+        // Interrupts for completed interrupt transfers (IOC), errors and port changes; the kernel turns them into
+        // wake-ups.
+        wr(op + USBINTR, 0x7);
         wr(op + CONFIGFLAG, 1); // route every port to this controller
         delay_ms(10);
         if e.ppc {
@@ -151,7 +160,7 @@ impl Ehci {
     }
 
     /// Points the work QH at `first` and waits for the qTDs `tds` (CPU addresses) to finish.
-    fn run(&mut self, chars: u32, first: u64, tds: &[u64], ms: u64) -> Option<()> {
+    fn run(&mut self, chars: u32, first: u64, tds: &[u64], ms: u64) -> Result<(), Fault> {
         self.async_enable(false);
         let w = self.work;
         wr(w + 4, chars);
@@ -165,10 +174,12 @@ impl Ehci {
         let mut n = 0u32;
         let r = loop {
             let last = rd(tds[tds.len() - 1] + 8);
-            if last & ACTIVE == 0 { break if last & 0x7C == 0 { Some(()) } else { None }; }
-            if tds.iter().any(|&t| rd(t + 8) & HALTED != 0) { break None; }
+            // An error that a retry made good leaves its bit; only a halted descriptor failed: by a STALL, or by
+            // babble, a buffer error or three errors in a row, which leave their own bits.
+            if last & (ACTIVE | HALTED) == 0 { break Ok(()); }
+            if let Some(s) = tds.iter().map(|&t| rd(t + 8)).find(|s| s & HALTED != 0) { break Err(if s & 0x3C == 0 { Fault::Stall } else { Fault::Silent }); }
             n = n.wrapping_add(1);
-            if n % 256 == 0 && uptime_ms() > end { break None; }
+            if n % 256 == 0 && uptime_ms() > end { break Err(Fault::Silent); }
             core::hint::spin_loop();
         };
         self.async_enable(false);
@@ -183,10 +194,10 @@ impl Hc for Ehci {
     fn dma(&mut self) -> &mut Dma { &mut self.dma }
 
     fn reset_port(&mut self, p: u8) -> Result<Speed, &'static str> {
-        let a = self.op + PORTSC + (p as u64 - 1) * 4;
+        let a = self.portsc(p);
         let s = rd(a);
         if s & 1 == 0 { return Err(""); }
-        if (s >> 10) & 3 == 1 { return Err("low-speed device: belongs to a companion controller"); }
+        if (s >> 10) & 3 == 1 { self.hand_over(p); return Err("low-speed device: belongs to a companion controller"); }
         wr(a, (s & !0x2A & !(1 << 2)) | 1 << 8); // reset, port disabled
         delay_ms(50);
         wr(a, rd(a) & !0x2A & !(1 << 8));
@@ -195,8 +206,34 @@ impl Hc for Ehci {
         let s = rd(a);
         wr(a, s); // clear change bits (write-1-to-clear), keep the port enabled
         if s & 1 == 0 { return Err("device went away during reset"); }
-        if s & (1 << 2) == 0 { return Err("full-speed device: belongs to a companion controller"); }
+        if s & (1 << 2) == 0 { self.hand_over(p); return Err("full-speed device: belongs to a companion controller"); }
         Ok(Speed::High)
+    }
+
+    fn connected(&mut self, p: u8) -> bool { rd(self.portsc(p)) & 1 != 0 }
+
+    fn port_events(&mut self) -> Vec<(u8, bool)> {
+        let mut v = Vec::new();
+        for p in 1..=self.nports {
+            let a = self.portsc(p);
+            let s = rd(a);
+            if s & 2 == 0 { continue; }
+            wr(a, s & !0x28); // the changed connection is acknowledged, the other changes are left alone
+            v.push((p, s & 1 != 0));
+        }
+        v
+    }
+
+    fn closed(&mut self, d: &Dev) {
+        if d.int_handle == 0 { return; }
+        // Out of the periodic schedule, and a frame later the controller has let go of it.
+        let mut q = self.int_anchor;
+        while let Some(next) = self.dma.va((rd(q) & !0x1F) as u64).filter(|_| rd(q) & T == 0) {
+            if next == d.int_handle { wr(q, rd(next)); break; }
+            q = next;
+        }
+        delay_ms(2);
+        self.dma.give_back(d.int_handle);
     }
 
     fn control(&mut self, d: &Dev, s: [u8; 8], buf: u64) -> Option<u32> {
@@ -222,14 +259,14 @@ impl Hc for Ehci {
         let r = self.run(Self::qh_chars(d, 0, d.mps0, true), t0, &tds, 500);
         let left = if len > 0 { (rd(t1 + 8) >> 16) & 0x7FFF } else { 0 };
         self.dma.give_back(page);
-        r.map(|_| len - left.min(len))
+        r.ok().map(|_| len - left.min(len))
     }
 
-    fn bulk(&mut self, d: &mut Dev, ep: u8, buf: u64, len: u32) -> Option<u32> {
+    fn bulk(&mut self, d: &mut Dev, ep: u8, buf: u64, len: u32) -> Result<u32, Fault> {
         let page = self.dma.page();
-        if page == 0 { return None; }
+        if page == 0 { return Err(Fault::Silent); }
         let dir_in = ep & 0x80 != 0;
-        let mps = if dir_in { d.bin_mps } else { d.bout_mps }.max(64);
+        let mps = if dir_in { d.bin_mps } else { d.bout_mps };
         Self::qtd(page, T, if dir_in { PID_IN } else { PID_OUT }, d.toggle(ep), len, buf);
         let r = self.run(Self::qh_chars(d, ep, mps, true), page, &[page], 2000);
         let left = (rd(page + 8) >> 16) & 0x7FFF;
@@ -237,7 +274,7 @@ impl Hc for Ehci {
         r?;
         let moved = len - left.min(len);
         d.advance(ep, moved.div_ceil(mps as u32).max(1));
-        Some(moved)
+        Ok(moved)
     }
 
     fn int_start(&mut self, d: &mut Dev) -> bool {
@@ -245,32 +282,36 @@ impl Hc for Ehci {
         let page = self.dma.page();
         if page == 0 { return false; }
         let q = page;
-        wr(q + 4, Self::qh_chars(d, d.int_ep, d.int_mps.max(8), false));
+        wr(q + 4, Self::qh_chars(d, d.int_ep, d.int_mps, false));
         wr(q + 8, 1 << 30 | 0x01); // mult 1, S-mask microframe 0
-        Self::qtd(page + 128, T, PID_IN, 0, d.int_mps as u32, self.dma.pa(page + 256));
-        wr(page + 128 + 8, rd(page + 128 + 8) | IOC);
-        wr(q + 16, self.pa(page + 128));
+        d.int_handle = page;
+        self.int_resume(d);
         wr(q + 20, T);
         wr(q, rd(self.int_anchor));
         wr(self.int_anchor, self.pa(q) | TYP_QH);
-        d.int_handle = page;
         true
     }
 
-    fn int_poll(&mut self, d: &mut Dev) -> Option<[u8; 8]> {
+    fn int_resume(&mut self, d: &mut Dev) {
+        let page = d.int_handle;
+        wr(page + 24, 0); // the overlay: not halted, DATA0
+        Self::qtd(page + 128, T, PID_IN, 0, d.int_mps as u32, self.dma.pa(page + 256));
+        wr(page + 128 + 8, rd(page + 128 + 8) | IOC);
+        wr(page + 16, self.pa(page + 128));
+    }
+
+    fn int_poll(&mut self, d: &mut Dev) -> Option<Result<Report, Fault>> {
         let page = d.int_handle;
         let td = page + 128;
         let tok = rd(td + 8);
         if tok & ACTIVE != 0 { return None; }
-        let ok = tok & 0x7C == 0;
+        if tok & HALTED != 0 { return Some(Err(if tok & 0x3C == 0 { Fault::Stall } else { Fault::Silent })); }
         let got = d.int_mps as u32 - ((tok >> 16) & 0x7FFF).min(d.int_mps as u32);
-        let mut r = [0u8; 8];
-        if ok { unsafe { core::ptr::copy_nonoverlapping((page + 256) as *const u8, r.as_mut_ptr(), (got as usize).min(8)) }; }
+        let r = Report::new(&usbcore::bytes(page + 256, (got as usize).min(64)));
         Self::qtd(td, T, PID_IN, 0, d.int_mps as u32, self.dma.pa(page + 256));
         wr(td + 8, rd(td + 8) | IOC);
-        if tok & HALTED != 0 { wr(page + 24, 0); }
         wr(page + 16, self.pa(td));
-        if ok && got > 0 { Some(r) } else { None }
+        (got > 0).then_some(Ok(r))
     }
 }
 
@@ -303,6 +344,7 @@ fn main() -> i32 {
     boxes.describe(&b.describe(), b.devices.len());
     boxes.set_sticks(&b.sticks());
     boxes.ready(seen);
+    b.changed = false;
     let mut loops = 0u32;
     loop {
         if boxes.epoch_moved(&mut seen) {
@@ -316,11 +358,17 @@ fn main() -> i32 {
             boxes.describe(&b.describe(), b.devices.len());
             boxes.set_sticks(&b.sticks());
             boxes.ready(seen);
+            b.changed = false;
             rest.reset();
         }
         b.hc.ack();
         let mut work = false;
         for (role, r) in b.poll() { boxes.report(role, &r); work = true; }
+        if core::mem::take(&mut b.changed) {
+            boxes.describe(&b.describe(), b.devices.len());
+            boxes.set_sticks(&b.sticks());
+            work = true;
+        }
         let device = work;
         work |= boxes.serve_blk(&mut |id, op| match op { Some((lba, n, bp, write)) => b.rw(id, lba, n, bp, write), None => b.sync(id) });
         loops = loops.wrapping_add(1);

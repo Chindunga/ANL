@@ -27,7 +27,7 @@ use core::sync::atomic::Ordering;
 #[path = "../../abi/poweripc.rs"]
 #[allow(dead_code)]
 pub mod ipc;
-use ipc::{Ctl, Event, Out};
+use ipc::{Ctl, Event, Order, Out, Turn};
 
 pub const POWER_UID: u32 = 905;
 const MAP_LIMIT_PAGES: u64 = 2048;
@@ -136,24 +136,20 @@ pub struct Port {
     /// Events waiting for room in powerd's ring, in order.
     backlog: VecDeque<Event>,
     /// Rate limits: policy requests and notices in the current window.
-    window_at: u64,
-    policy_in_window: u32,
-    notes_in_window: u32,
+    rate: ipc::Rate,
     pub policy_requests: u64,
     pub policy_refused: u64,
 }
 
 /// Notices powerd asked to show, for the main loop: (warning, text).
 static NOTES: crate::klock::Mutex<Vec<(bool, String)>> = crate::klock::Mutex::new(Vec::new());
-const POLICY_PER_SEC: u32 = 16;
-const NOTES_PER_SEC: u32 = 2;
 
 /// Taken by the kernel task only and never under SCHED (the gate's side is `SHARED`), so it may be held across
 /// calls into `proc` (docs/KERNEL-INVARIANTS.md §1).
 static PORT: crate::klock::Mutex<Port> = crate::klock::outer(Port {
     pid: 0, ctl: 0, ev_wr: 0, out_rd: 0, status_seq: 0, restarts: 0, ended_at: 0, token: 0, sleep: None, requested: None,
     input_seen: 0, input_sent_at: 0, minute: u64::MAX, clock_at: 0, schedule: None, schedule_at: 0, clients_at: 0, sleeps: 0, late: 0,
-    last: String::new(), version: 0, backlog: VecDeque::new(), window_at: 0, policy_in_window: 0, notes_in_window: 0, policy_requests: 0, policy_refused: 0,
+    last: String::new(), version: 0, backlog: VecDeque::new(), rate: ipc::Rate::new(), policy_requests: 0, policy_refused: 0,
 });
 
 fn image() -> Option<&'static [u8]> { crate::PROGRAMS.iter().find(|(n, _)| *n == "powerd").map(|(_, i)| *i) }
@@ -200,7 +196,8 @@ pub fn check_setting(key: &str, value: u64) -> Result<&'static str, String> {
 }
 
 impl Port {
-    fn put(&self, off: usize, bytes: &[u8]) -> bool { proc::poke(self.pid, self.ctl + off as u64, bytes) }
+    // (Addresses powerd names may be any number: added up wrapping, and looked up before use.)
+    fn put(&self, off: usize, bytes: &[u8]) -> bool { proc::poke(self.pid, self.ctl.wrapping_add(off as u64), bytes) }
     fn wake(&self) { proc::kernel_send(self.pid, &[ipc::MSG_WAKE]); }
 
     /// Adds an event to `powerd`'s ring; false when the ring is full.
@@ -210,7 +207,7 @@ impl Port {
         if self.ev_wr.wrapping_sub(c.ev_rd) >= ipc::SLOTS as u32 { return false; }
         // SAFETY: `Event` is `repr(C)` integers without padding, and `transmute` checks the size.
         let raw: [u8; ipc::EVENT_BYTES] = unsafe { core::mem::transmute(e) };
-        if !proc::poke(self.pid, c.ev_addr + ((self.ev_wr as usize % ipc::SLOTS) * ipc::EVENT_BYTES) as u64, &raw) { return false; }
+        if !proc::poke(self.pid, c.ev_addr.wrapping_add(((self.ev_wr as usize % ipc::SLOTS) * ipc::EVENT_BYTES) as u64), &raw) { return false; }
         core::sync::atomic::fence(Ordering::SeqCst);
         self.ev_wr = self.ev_wr.wrapping_add(1);
         self.put(offset_of!(Ctl, ev_wr), &self.ev_wr.to_le_bytes())
@@ -315,36 +312,35 @@ impl Port {
     }
 
     /// A policy request from powerd: checked, carried out by the kernel provider, answered.
-    fn policy(&mut self, o: &Out, t: u64) {
+    fn policy(&mut self, (provider, request, generation, mechanisms): (u32, u64, u64, u64), want: Option<ipc::Observed>, t: u64) {
         self.policy_requests += 1;
-        if t.saturating_sub(self.window_at) >= 1000 { self.window_at = t; self.policy_in_window = 0; self.notes_in_window = 0; }
-        self.policy_in_window += 1;
-        let known = crate::pwrprov::PROVIDERS.iter().any(|p| p.0 == o.client);
-        let ack = if !known {
+        let none = |result| crate::pwrprov::Ack { result, applied: 0, unsupported: 0, failed: 0, observed: ipc::Observed::default() };
+        let mut quiet = false;
+        let ack = if !crate::pwrprov::PROVIDERS.iter().any(|p| p.0 == provider) {
             self.policy_refused += 1;
             return;
-        } else if self.policy_in_window > POLICY_PER_SEC {
-            self.policy_refused += 1;
-            crate::pwrprov::Ack { result: ipc::PROV_BUSY, applied: 0, unsupported: 0, failed: 0, observed: ipc::Observed::default() }
+        } else if let Turn::Busy { first } = self.rate.work(t) {
+            quiet = !first;
+            none(ipc::PROV_BUSY)
+        } else if let Some(want) = want {
+            crate::pwrprov::apply(provider, generation, mechanisms, &want)
         } else {
-            match ipc::Observed::decode(&o.text) {
-                Some(req) if o.b & !ipc::MECH_ALL == 0 => crate::pwrprov::apply(o.client, o.a, o.b, &req),
-                _ => { self.policy_refused += 1; crate::pwrprov::Ack { result: ipc::PROV_INVALID, applied: 0, unsupported: 0, failed: 0, observed: ipc::Observed::default() } }
-            }
+            none(ipc::PROV_INVALID)
         };
+        if ack.result == ipc::PROV_BUSY || ack.result == ipc::PROV_INVALID { self.policy_refused += 1; }
         if ack.result == ipc::PROV_OK || ack.result == ipc::PROV_PARTIAL {
             if let Some(cap) = ack.observed.cpu_cap.filter(|_| ack.applied & ipc::MECH_CPU_CAP != 0) {
                 let steps = crate::proc::throttle();
                 serial::write_line(&format!("[ ok ] power: provider kernel-cpu applied generation {}: applications may use {}% of the CPU ({} of {} ticks withheld)",
-                    o.a, cap, steps, crate::proc::THROTTLE_STEPS));
+                    generation, cap, steps, crate::proc::THROTTLE_STEPS));
             }
             if let Some(ms) = ack.observed.display_idle_ms.filter(|_| ack.applied & ipc::MECH_DISPLAY != 0) {
-                serial::write_line(&format!("[ ok ] power: provider kernel-display applied generation {}: blank after {}", o.a, if ms == 0 { String::from("never") } else { format!("{} s", ms / 1000) }));
+                serial::write_line(&format!("[ ok ] power: provider kernel-display applied generation {}: blank after {}", generation, if ms == 0 { String::from("never") } else { format!("{} s", ms / 1000) }));
             }
-        } else {
-            serial::write_line(&format!("[warn] power: provider {} answered generation {}: result {}", o.client, o.a, ack.result));
+        } else if !quiet {
+            serial::write_line(&format!("[warn] power: provider {} answered generation {}: result {}", provider, generation, ack.result));
         }
-        self.post(Event { kind: ipc::EV_PROVIDER_ACK, client: o.client, token: o.token, a: o.a,
+        self.post(Event { kind: ipc::EV_PROVIDER_ACK, client: provider, token: request, a: generation,
             b: ack.result | ack.applied << 8 | ack.unsupported << 16 | ack.failed << 24, name: ack.observed.encode() });
     }
 
@@ -502,6 +498,12 @@ pub fn poll(s: &mut Sess, last_input_ms: u64) -> Option<Plan> {
     }
     for l in proc::take_lines(p.pid) { serial::write_line(&l); }
     let mut woke = p.flush();
+    // Clients that ended, looked for before the requests are taken: whatever one asked for is among them.
+    let gone: Vec<u32> = if t >= p.clients_at {
+        p.clients_at = t + 1000;
+        let clients = shared(|sh| sh.clients.clone());
+        clients.into_iter().filter(|&c| !proc::alive(c)).collect()
+    } else { Vec::new() };
     // Client requests. Settings are the kernel's (it stores them); the rest go to powerd.
     let mut reqs = shared(|sh| core::mem::take(&mut sh.queue));
     while let Some(e) = reqs.pop_front() {
@@ -517,7 +519,8 @@ pub fn poll(s: &mut Sess, last_input_ms: u64) -> Option<Plan> {
         if !p.send(e) { reqs.push_front(e); break; }
         woke = true;
     }
-    if !reqs.is_empty() { shared(|sh| { while let Some(e) = reqs.pop_back() { sh.queue.push_front(e); } }); }
+    let unsent = !reqs.is_empty();
+    if unsent { shared(|sh| { while let Some(e) = reqs.pop_back() { sh.queue.push_front(e); } }); }
     // Input (at most once a second), the local minute, the schedule (every ten seconds).
     if last_input_ms != p.input_seen && t.saturating_sub(p.input_sent_at) >= 1000 {
         p.input_seen = last_input_ms;
@@ -539,12 +542,13 @@ pub fn poll(s: &mut Sess, last_input_ms: u64) -> Option<Plan> {
             woke |= p.event(ipc::EV_SCHEDULE, 0, a, b, "");
         }
     }
-    // Clients that ended.
-    if t >= p.clients_at {
-        p.clients_at = t + 1000;
-        let clients = shared(|sh| sh.clients.clone());
-        let gone: Vec<u32> = clients.into_iter().filter(|&c| !proc::alive(c)).collect();
-        for &c in &gone { woke |= p.send(Event { kind: ipc::EV_DIED, client: c, token: 0, a: 0, b: 0, name: [0; ipc::NAME] }); }
+    // powerd hears that a client ended after everything it asked for, and hears it for certain: it drops what the
+    // client held then, and a hold that came later would stay. With requests still waiting, the next look does it.
+    if !gone.is_empty() && !unsent {
+        for &c in &gone { p.post(Event { kind: ipc::EV_DIED, client: c, token: 0, a: 0, b: 0, name: [0; ipc::NAME] }); }
+        woke = true;
+    }
+    if !unsent {
         shared(|sh| {
             sh.clients.retain(|c| !gone.contains(c));
             sh.pending.retain(|x| !gone.contains(&x.1));
@@ -558,74 +562,64 @@ pub fn poll(s: &mut Sess, last_input_ms: u64) -> Option<Plan> {
     if n > ipc::SLOTS as u32 { p.lost("broke its answer ring"); return None; }
     for _ in 0..n {
         let mut raw = [0u8; ipc::OUT_BYTES];
-        if !proc::peek(p.pid, c.out_addr + ((p.out_rd as usize % ipc::SLOTS) * ipc::OUT_BYTES) as u64, &mut raw) { p.lost("unmapped its answer ring"); return None; }
+        if !proc::peek(p.pid, c.out_addr.wrapping_add(((p.out_rd as usize % ipc::SLOTS) * ipc::OUT_BYTES) as u64), &mut raw) { p.lost("unmapped its answer ring"); return None; }
         p.out_rd = p.out_rd.wrapping_add(1);
-        // Each field is checked before use.
         let o: Out = proc::plain(&raw);
-        match o.kind {
-            ipc::OUT_ALLOW | ipc::OUT_DENY => {
-                let matches = p.sleep.as_ref().is_some_and(|sl| sl.token == o.token);
-                if !matches { continue; }
+        let Some(order) = Order::read(&o, p.version) else { continue };
+        match order {
+            Order::Answer { token, refused } => {
+                let Some(sl) = p.sleep.as_mut().filter(|sl| sl.token == token) else { continue };
                 // A sleep notice cannot be refused: a deny counts as an answer.
-                if o.kind == ipc::OUT_DENY { serial::write_line("[warn] power: powerd refused a sleep notice; sleeping anyway"); }
-                if let Some(sl) = p.sleep.as_mut() { sl.deadline = 0; sl.token = u64::MAX; }
+                sl.deadline = 0;
+                sl.token = u64::MAX;
+                if refused { serial::write_line("[warn] power: powerd refused a sleep notice; sleeping anyway"); }
             }
-            ipc::OUT_SLEEP => {
-                let secs = o.b.min(86_400 * 7);
-                let why = String::from(match ipc::name_text(&o.text) { "" => ipc::reason_text(o.a), w => w });
-                p.begin(Plan { secs, why }, o.a.min(ipc::REASON_REQUESTED));
+            Order::Sleep { secs, reason, why } => {
+                p.begin(Plan { secs, why: String::from(why) }, reason);
                 p.requested = None;
             }
-            ipc::OUT_NOTIFY => {
-                let phase = o.a as u8;
-                if !(ipc::PHASE_WILL_SLEEP..=ipc::PHASE_POWERED_ON_DARK).contains(&phase) { continue; }
+            Order::Notify { client, phase, seq } => {
                 // Only to a process that used the port; never to the kernel or powerd itself.
-                let known = shared(|sh| sh.clients.contains(&o.client));
-                if !known || o.client == p.pid { continue; }
+                let known = shared(|sh| sh.clients.contains(&client));
+                if !known || client == p.pid { continue; }
                 let mut m = [0u8; 10];
                 m[0] = ipc::NOTE_TAG; m[1] = phase;
-                m[2..].copy_from_slice(&o.b.to_le_bytes());
-                proc::kernel_send(o.client, &m);
+                m[2..].copy_from_slice(&seq.to_le_bytes());
+                proc::kernel_send(client, &m);
             }
-            ipc::OUT_POLICY if p.version >= 2 => { p.policy(&o, t); woke = true; }
-            ipc::OUT_DEVICE if p.version >= 3 => {
-                if t.saturating_sub(p.window_at) >= 1000 { p.window_at = t; p.policy_in_window = 0; p.notes_in_window = 0; }
-                p.policy_in_window += 1;
+            Order::Policy { provider, request, generation, mechanisms, want } => { p.policy((provider, request, generation, mechanisms), want, t); woke = true; }
+            Order::Device { device, request, action, arg } => {
                 p.policy_requests += 1;
-                let (res, flags, line) = if p.policy_in_window > POLICY_PER_SEC { p.policy_refused += 1; (ipc::PROV_BUSY, 0, String::new()) }
-                    else { crate::runtime_pm::apply(o.client, o.a, o.b) };
+                let (res, flags, line) = match p.rate.work(t) {
+                    Turn::Go => crate::runtime_pm::apply(device, action, arg),
+                    Turn::Busy { first } => (ipc::PROV_BUSY, 0, if first { format!("[warn] power: powerd asked for more than {} changes in a second; the rest wait", ipc::WORK_PER_SEC) } else { String::new() }),
+                };
                 if res != ipc::PROV_OK && res != ipc::PROV_UNSUPPORTED { p.policy_refused += 1; }
                 if !line.is_empty() { serial::write_line(&line); }
-                p.post(Event { kind: ipc::EV_DEVICE_ACK, client: o.client, token: o.token, a: res, b: flags, name: [0; ipc::NAME] });
+                p.post(Event { kind: ipc::EV_DEVICE_ACK, client: device, token: request, a: res, b: flags, name: [0; ipc::NAME] });
                 woke = true;
             }
-            ipc::OUT_SHUTDOWN if p.version >= 2 && (o.a == ipc::SHUTDOWN_THERMAL || o.a == ipc::SHUTDOWN_BATTERY) => {
-                let why = String::from(match ipc::name_text(&o.text) { "" => if o.a == ipc::SHUTDOWN_THERMAL { "critical temperature" } else { "battery critically low" }, w => w });
-                serial::write_line(&format!("[fail] power: powerd asks for an emergency power-off: {}", why));
-                crate::pwrprov::shutdown_requested(format!("{} (powerd)", why));
-            }
-            ipc::OUT_NOTE if p.version >= 2 => {
-                if t.saturating_sub(p.window_at) >= 1000 { p.window_at = t; p.policy_in_window = 0; p.notes_in_window = 0; }
-                p.notes_in_window += 1;
-                let mut text = String::new();
-                if !ipc::note_render(o.a, o.b, ipc::name_text(&o.text), &mut text) {
-                    p.policy_refused += 1;
-                } else if p.notes_in_window <= NOTES_PER_SEC {
-                    let mut q = NOTES.lock();
-                    if q.len() < 8 { q.push((ipc::note_warns(o.a), text)); }
+            Order::Shutdown { why, .. } => {
+                if crate::pwrprov::shutdown_requested(format!("{} (powerd)", why)) {
+                    serial::write_line(&format!("[fail] power: powerd asks for an emergency power-off: {}", why));
                 }
             }
-            ipc::OUT_REPLY => {
-                let code = o.a.min(4095);
-                let v = if code != 0 { (-(code as i64)) as u64 } else if sysabi::is_error(o.b) { Errno::Inval.ret() } else { o.b };
+            Order::Note { code, arg, subject } => {
+                let mut text = String::new();
+                if !p.rate.note(t) { continue; }
+                if !ipc::note_render(code, arg, subject, &mut text) { p.policy_refused += 1; continue; }
+                let mut q = NOTES.lock();
+                if q.len() < 8 { q.push((ipc::note_warns(code), text)); }
+            }
+            Order::Reply { client, ticket, value } => {
+                let v = match value { Ok(v) => v, Err(code) => (-(code as i64)) as u64 };
                 shared(|sh| {
-                    if let Some(i) = sh.pending.iter().position(|x| x.0 == o.token && x.1 == o.client) {
+                    if let Some(i) = sh.pending.iter().position(|x| x.0 == ticket && x.1 == client) {
                         sh.pending.swap_remove(i);
-                        sh.results.push((o.token, o.client, v, t));
+                        sh.results.push((ticket, client, v, t));
                     }
                 });
             }
-            _ => {}
         }
     }
     if n > 0 { let rd = p.out_rd; p.put(offset_of!(Ctl, out_rd), &rd.to_le_bytes()); }

@@ -2,6 +2,7 @@
 //! surface at the origin; the window manager composites the surfaces.
 use crate::canvas::{mix, rgb, sd_rrect, Canvas, Color};
 use crate::chrome::controls;
+use crate::desktop::Rect;
 use crate::icons;
 use crate::provider::{style, Item, Vol};
 use crate::text::{Face, Fonts};
@@ -125,6 +126,41 @@ fn wrap_mono(line: &str, cols: usize) -> Vec<String> {
     chars.chunks(cols).map(|c| c.iter().collect()).collect()
 }
 
+const TERM_LINE: f32 = 18.0;
+
+/// How many characters fit in a row of a Terminal window `w` x `h`, how wide one is, and how many rows show.
+fn term_grid(f: &mut Fonts, w: f32, h: f32) -> (usize, f32, usize) {
+    let adv = f.measure(Face::Mono, T_MONO, "M", 0.0).max(1.0);
+    (((w - 36.0) / adv) as usize, adv, ((h - TITLE_H - 22.0) / TERM_LINE) as usize)
+}
+
+/// All rows the Terminal has in a window `w` x `h`, the command line's included, and how many show.
+pub fn term_extent(f: &mut Fonts, t: &TermState, w: f32, h: f32) -> (usize, usize) {
+    let (cols, _, rows) = term_grid(f, w, h);
+    let cols = cols.max(1);
+    let marked = |l: &str| l.chars().next().is_some_and(|c| (c as u32) < 0x20) as usize;
+    let history: usize = t.lines.iter().map(|l| (l.chars().count() - marked(l)).div_ceil(cols).max(1)).sum();
+    (history + (t.prompt.chars().count() + t.input.chars().count()).div_ceil(cols).max(1), rows)
+}
+
+/// Where a scroll bar stands in a window's body: its track, 6 px wide at the right edge.
+fn bar_track(w: f32, y0: f32, y1: f32) -> Rect { Rect::new(w - 14.0, y0 + 4.0, 6.0, (y1 - y0 - 8.0).max(0.0)) }
+
+/// The handle in `track` when `shown` of `total` can be seen from `at`; none when all of it shows.
+pub fn bar_handle(track: Rect, total: f32, shown: f32, at: f32) -> Option<Rect> {
+    if total <= shown || track.h <= 0.0 { return None; }
+    let h = (track.h * shown / total).max(24.0).min(track.h);
+    Some(Rect::new(track.x, track.y + (track.h - h) * (at / (total - shown)).clamp(0.0, 1.0), track.w, h))
+}
+
+fn draw_handle(cv: &mut Canvas, handle: Option<Rect>, c: Color) {
+    if let Some(b) = handle { cv.fill_rrect(b.x, b.y, b.w, b.h, 3.0, c, 0.45); }
+}
+
+pub fn term_track(w: f32, h: f32) -> Rect { bar_track(w, TITLE_H, h - 8.0) }
+pub fn files_track(w: f32, h: f32) -> Rect { bar_track(w, TITLE_H, h - FOOT) }
+pub fn notes_track(w: f32, h: f32) -> Rect { bar_track(w, TITLE_H + NOTES_HEAD, h - 8.0) }
+
 pub fn terminal(cv: &mut Canvas, f: &mut Fonts, t: &TermState, user: &str, accent: Color) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     cv.fill_rrect(0.0, 0.0, w, h, WIN_R, TERM_BG, 1.0);
@@ -139,10 +175,13 @@ pub fn terminal(cv: &mut Canvas, f: &mut Fonts, t: &TermState, user: &str, accen
     f.draw(cv, Face::Regular, T_SMALL, tw + 72.0, 27.0, "Aura Shell", ON_GLASS_DIM, 1.0, 0.0);
     controls(cv, w - 8.0, TITLE_H * 0.5, true);
 
-    let adv = f.measure(Face::Mono, T_MONO, "M", 0.0).max(1.0);
-    let cols = ((w - 36.0) / adv) as usize;
-    let lh = 18.0;
-    let rows = ((h - TITLE_H - 22.0) / lh) as usize;
+    let (cols, adv, rows) = term_grid(f, w, h);
+    let lh = TERM_LINE;
+    // The bar shows while something older is looked at; at the prompt it would only be in the way.
+    if t.scroll > 0 {
+        let (total, _) = term_extent(f, t, w, h);
+        draw_handle(cv, bar_handle(term_track(w, h), total as f32, rows as f32, total.saturating_sub(rows + t.scroll) as f32), WHITE);
+    }
     // Wrap only the lines that can show: from the newest back until the visible rows and the scroll offset are
     // covered. The history can hold thousands of lines, and wrapping all of them for every frame (a caret move or
     // one new line) made each redraw of this window cost more the longer the session ran.
@@ -242,6 +281,8 @@ pub struct FilesState {
     pub rail_counts: Vec<Option<usize>>,
     /// Disks the user may open (root first), from the provider.
     pub devices: Vec<Vol>,
+    /// How far the folder's content is scrolled down, in pixels.
+    pub scroll: f32,
 }
 
 /// Sidebar rows: (label, path, icon kind). Paths starting with `~` are home-relative.
@@ -298,52 +339,62 @@ pub struct FilesGeo {
     pub cols: usize,
     pub folders_y: Option<f32>,
     pub files_y: Option<f32>,
-    pub more_folders: usize,
-    pub more_files: usize,
+    /// How high all of it is, how much of that the window shows, and how far it is scrolled.
+    pub height: f32, pub view: f32, pub scroll: f32,
 }
+
+impl FilesGeo {
+    /// The item at (x, y), if that is where the folder's content shows.
+    pub fn at(&self, x: f32, y: f32) -> Option<usize> {
+        self.slots.iter().find(|s| y > TITLE_H && y < TITLE_H + self.view && s.contains(x, y)).map(|s| s.item)
+    }
+    /// How far to scroll so that slot `i` shows whole; the first ones bring their heading along.
+    pub fn reveal(&self, i: usize) -> f32 {
+        let Some(s) = self.slots.get(i) else { return self.scroll };
+        let head = if s.card { if i < self.cols { 46.0 } else { 0.0 } } else if i == self.cards { 52.0 } else { 0.0 };
+        let (top, bottom) = (s.y - TITLE_H - 8.0 - head, s.y + s.h - TITLE_H - self.view + 8.0);
+        if top < 0.0 { (self.scroll + top).max(0.0) } else if bottom > 0.0 { self.scroll + bottom } else { self.scroll }
+    }
+}
+
+/// The status line at the bottom of Files.
+const FOOT: f32 = 34.0;
 
 pub const CARD_H: f32 = 128.0;
 pub const CARD_GAP: f32 = 12.0;
 pub const ROW_H: f32 = 32.0;
 
-pub fn files_layout(items: &[Item], w: f32, h: f32) -> FilesGeo {
+/// Lays out every item; `scroll` is brought back to what there is to scroll.
+pub fn files_layout(items: &[Item], w: f32, h: f32, scroll: f32) -> FilesGeo {
     let x0 = RAIL_W + 20.0;
     let cw = w - RAIL_W - 40.0;
-    let foot = h - 34.0;
     let folders: Vec<usize> = (0..items.len()).filter(|&i| items[i].folder).collect();
     let files: Vec<usize> = (0..items.len()).filter(|&i| !items[i].folder).collect();
     let cols = (((cw + CARD_GAP) / (118.0 + CARD_GAP)) as usize).max(1);
     let card_w = (cw - (cols - 1) as f32 * CARD_GAP) / cols as f32;
-    let mut g = FilesGeo { slots: Vec::new(), cards: 0, cols, folders_y: None, files_y: None, more_folders: 0, more_files: 0 };
+    let mut g = FilesGeo { slots: Vec::new(), cards: folders.len(), cols, folders_y: None, files_y: None, height: 0.0, view: (h - FOOT - TITLE_H).max(1.0), scroll: 0.0 };
     let mut y = TITLE_H + 16.0;
     if !folders.is_empty() {
         g.folders_y = Some(y);
         y += 30.0;
-        let need_rows = (folders.len() + cols - 1) / cols;
-        // Leave room for at least three file rows when there are files.
-        let reserve = if files.is_empty() { 0.0 } else { 34.0 + 26.0 + 3.0f32.min(files.len() as f32) * ROW_H };
-        let mut rows = 0;
-        while rows < need_rows && y + (rows + 1) as f32 * (CARD_H + CARD_GAP) - CARD_GAP + reserve <= foot { rows += 1; }
-        let rows = rows.max(1);
-        let shown = (rows * cols).min(folders.len());
-        for (k, &i) in folders.iter().take(shown).enumerate() {
+        for (k, &i) in folders.iter().enumerate() {
             let (c, r) = (k % cols, k / cols);
             g.slots.push(Slot { item: i, x: x0 + c as f32 * (card_w + CARD_GAP), y: y + r as f32 * (CARD_H + CARD_GAP), w: card_w, h: CARD_H, card: true });
         }
-        g.cards = shown;
-        g.more_folders = folders.len() - shown;
-        y += rows as f32 * (CARD_H + CARD_GAP) + 4.0;
+        y += folders.len().div_ceil(cols) as f32 * (CARD_H + CARD_GAP) + 4.0;
     }
     if !files.is_empty() {
         g.files_y = Some(y);
         y += 30.0 + 22.0;
-        let fit = (((foot - 6.0 - y) / ROW_H).max(0.0)) as usize;
-        let shown = if files.len() > fit { fit.saturating_sub(1) } else { files.len() };
-        for (k, &i) in files.iter().take(shown).enumerate() {
+        for (k, &i) in files.iter().enumerate() {
             g.slots.push(Slot { item: i, x: x0, y: y + k as f32 * ROW_H, w: cw, h: ROW_H, card: false });
         }
-        g.more_files = files.len() - shown;
+        y += files.len() as f32 * ROW_H + 8.0;
     }
+    g.height = y - TITLE_H;
+    g.scroll = scroll.clamp(0.0, (g.height - g.view).max(0.0));
+    for s in &mut g.slots { s.y -= g.scroll; }
+    for y in [&mut g.folders_y, &mut g.files_y].into_iter().flatten() { *y -= g.scroll; }
     g
 }
 
@@ -429,14 +480,6 @@ fn rail_icon(cv: &mut Canvas, icon: u8, x: f32, y: f32, c: Color) {
     }
 }
 
-/// `s` shortened with an ellipsis to fit `maxw`.
-fn fit(f: &mut Fonts, face: Face, size: f32, s: &str, maxw: f32) -> String {
-    if f.measure(face, size, s, 0.0) <= maxw { return s.to_string(); }
-    let mut t: String = s.to_string();
-    while !t.is_empty() { t.pop(); let c = format!("{}...", t.trim_end()); if f.measure(face, size, &c, 0.0) <= maxw { return c; } }
-    String::new()
-}
-
 /// A removable disk: a drive body with an eject mark.
 fn removable(cv: &mut Canvas, x: f32, y: f32, c: Color) {
     icons::disk(cv, x, y + 2.1, 14.0, c, 1.0);
@@ -485,7 +528,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         let ic = if sel { if pal.dark { mix(acc, WHITE, 0.2) } else { mix(acc, INK, 0.45) } } else { pal.ink2 };
         rail_icon(cv, row.icon, 30.0, mid, ic);
         let maxw = RAIL_W - 46.0 - 40.0;
-        let name = fit(f, Face::Regular, T_BODY, &row.name, maxw);
+        let name = f.fit(Face::Regular, T_BODY, &row.name, maxw, "...");
         f.draw(cv, if sel { Face::Semibold } else { Face::Regular }, T_BODY, 46.0, mid + 4.5, &name, if sel { pal.ink } else { pal.ink2 }, 1.0, 0.0);
         match s.rail_counts.get(k).copied().flatten() {
             Some(n) => { f.draw_right(cv, Face::Regular, T_SMALL, RAIL_W - 22.0, mid + 4.0, &format!("{}", n), pal.ink3, 1.0); }
@@ -523,15 +566,18 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         f.draw_centered(cv, Face::Regular, T_BODY, mid, 200.0, "This folder is empty", pal.ink3, 1.0);
     }
 
-    let g = files_layout(&s.items, w, h);
+    let g = files_layout(&s.items, w, h, s.scroll);
+    // What is scrolled stays between the header and the status line.
+    let clip = cv.clip();
+    let (y0, y1) = (TITLE_H as usize + 1, (TITLE_H + g.view) as usize);
+    cv.set_clip(Some((clip.0, y0.clamp(clip.1, clip.3), clip.2, y1.clamp(clip.1, clip.3))));
     let x0 = RAIL_W + 20.0;
     let cw = w - RAIL_W - 40.0;
     if let Some(y) = g.folders_y {
         f.draw(cv, Face::Semibold, T_SECTION, x0, y + 16.0, "Folders", pal.ink, 1.0, 0.0);
         let nf = s.items.iter().filter(|i| i.folder).count();
         let noun = if nf == 1 { "folder" } else { "folders" };
-        let t = if g.more_folders > 0 { format!("{} {}  ·  {} not shown", nf, noun, g.more_folders) } else { format!("{} {}", nf, noun) };
-        f.draw_right(cv, Face::Regular, T_SMALL, x0 + cw, y + 15.0, &t, pal.ink3, 1.0);
+        f.draw_right(cv, Face::Regular, T_SMALL, x0 + cw, y + 15.0, &format!("{} {}", nf, noun), pal.ink3, 1.0);
     }
     if let Some(y) = g.files_y {
         f.draw(cv, Face::Semibold, T_SECTION, x0, y + 16.0, crate::theme::tr("Files"), pal.ink, 1.0, 0.0);
@@ -544,7 +590,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
     }
     let in_public = s.path.starts_with("/public") || s.path == "/tmp"
         || device_of(&s.path, &s.devices).map(|d| d.shared).unwrap_or(false);
-    for sl in &g.slots {
+    for sl in g.slots.iter().filter(|s| s.y + s.h > TITLE_H && s.y < TITLE_H + g.view) {
         let it = &s.items[sl.item];
         let sel = s.sel == Some(sl.item);
         if sl.card {
@@ -599,12 +645,10 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
             f.draw_right(cv, Face::Regular, T_SMALL, x0 + cw - 12.0, cy + 4.0, &size_text(it.size), pal.ink2, 1.0);
         }
     }
-    if g.more_files > 0 {
-        let y = g.slots.last().map(|s| s.y + s.h).unwrap_or(0.0);
-        f.draw(cv, Face::Regular, T_SMALL, x0 + 36.0, y + 20.0, &format!("+{} more", g.more_files), pal.ink3, 1.0, 0.0);
-    }
+    draw_handle(cv, bar_handle(files_track(w, h), g.height, g.view, g.scroll), pal.ink3);
+    cv.set_clip(Some(clip));
 
-    let fy = h - 34.0;
+    let fy = h - FOOT;
     cv.fill_rect(cx0 as i32, fy as i32, (w - RAIL_W) as i32, 1, pal.hairline, 1.0);
     let status = format!("{} items  ·  {}", s.items.len(), s.free);
     f.draw(cv, Face::Regular, T_SMALL, cx0 + 22.0, fy + 21.5, &status, pal.ink3, 1.0, 0.0);
@@ -615,22 +659,6 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
 // ---------------------------------------------------------------- Notes
 
 pub struct NotesState { pub path: String, pub text: String, pub note: String, pub scroll: usize }
-
-pub(crate) fn wrap_words(f: &mut Fonts, face: Face, size: f32, text: &str, maxw: f32) -> Vec<String> {
-    let mut out = Vec::new();
-    for para in text.split('\n') {
-        let mut cur = String::new();
-        for word in para.split(' ') {
-            let cand = if cur.is_empty() { word.to_string() } else { format!("{} {}", cur, word) };
-            if f.measure(face, size, &cand, 0.0) > maxw && !cur.is_empty() {
-                out.push(core::mem::take(&mut cur));
-                cur = word.to_string();
-            } else { cur = cand; }
-        }
-        out.push(cur);
-    }
-    out
-}
 
 /// Another program's window: a title bar, then its surface's pixels (`w` x `h`, row by row).
 pub fn client(cv: &mut Canvas, f: &mut Fonts, title: &str, px: &[u32], w: usize, h: usize, pal: &Pal) {
@@ -647,6 +675,23 @@ pub fn client(cv: &mut Canvas, f: &mut Fonts, title: &str, px: &[u32], w: usize,
         cv.px[d..d + cols].copy_from_slice(&px[y * w..y * w + cols]);
     }
     cv.stroke_rrect(0.0, 0.0, cw, ch, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
+}
+
+/// Above a document's text: its path, and who can read it.
+const NOTES_HEAD: f32 = 46.0;
+
+/// How high a line of a document is: a heading's more.
+fn note_line(l: &str) -> f32 { if l.starts_with("# ") { 36.0 } else { 22.0 } }
+
+/// The lines of the document as a window `w` wide breaks them, and the first line of the last screenful.
+pub fn notes_extent(f: &mut Fonts, s: &NotesState, w: f32, h: f32) -> (usize, usize) {
+    let lines = f.wrap(Face::Regular, 14.0, &s.text, w - 56.0);
+    (lines.len(), last_screen(&lines, s, h))
+}
+fn last_screen(lines: &[String], s: &NotesState, h: f32) -> usize {
+    let mut room = h - 20.0 - TITLE_H - 26.0 - if s.path.is_empty() { 0.0 } else { NOTES_HEAD };
+    let fit = lines.iter().rev().take_while(|l| { room -= note_line(l); room >= -22.0 }).count();
+    lines.len() - fit.max(1).min(lines.len())
 }
 
 pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Color, pal: &Pal) {
@@ -673,8 +718,11 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
         cv.fill_rect(24, y as i32, (w - 48.0) as i32, 1, pal.hairline, 1.0);
         y += 28.0;
     }
-    let lines = wrap_words(f, Face::Regular, 14.0, &s.text, w - 56.0);
-    for l in lines.iter().skip(s.scroll) {
+    let lines = f.wrap(Face::Regular, 14.0, &s.text, w - 56.0);
+    let (total, last) = (lines.len(), last_screen(&lines, s, h));
+    let first = s.scroll.min(last);
+    draw_handle(cv, bar_handle(notes_track(w, h), total as f32, (total - last) as f32, first as f32), pal.ink3);
+    for l in lines.iter().skip(first) {
         if y > h - 20.0 { break; }
         if let Some(hd) = l.strip_prefix("# ") {
             y += 6.0;

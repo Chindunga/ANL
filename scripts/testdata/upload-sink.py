@@ -4,6 +4,8 @@ After `UPLOAD end\\n` the bytes go on until the guest finishes sending (a half-c
 import socket, sys, threading, time
 
 def pattern(i): return ((i * 7) ^ (i >> 8)) & 0xFF
+# It repeats every 64 KiB: whole pieces are compared, so that the sink does not hold up the sender.
+WANT = bytes(pattern(i) for i in range(65536)) * 2
 
 def serve(c):
     with c:
@@ -19,8 +21,8 @@ def serve(c):
         got, bad, t0 = 0, None, time.time()
         data = rest
         while True:
-            for j, b in enumerate(data):
-                if bad is None and b != pattern(got + j): bad = got + j
+            want = WANT[got % 65536:][:len(data)]
+            if bad is None and data != want: bad = got + next(j for j, (b, w) in enumerate(zip(data, want)) if b != w)
             got += len(data)
             if n is not None and got >= n: break
             data = c.recv(65536)

@@ -182,7 +182,7 @@ impl Playback {
     pub fn native_video(&self) -> bool { self.flags & ipc::FLAG_NATIVE_VIDEO != 0 }
     pub fn native_audio(&self) -> bool { self.flags & ipc::FLAG_NATIVE_AUDIO != 0 }
 
-    fn put(&self, off: usize, bytes: &[u8]) -> bool { proc::poke(self.pid, self.ctl + off as u64, bytes) }
+    fn put(&self, off: usize, bytes: &[u8]) -> bool { proc::poke(self.pid, self.ctl.wrapping_add(off as u64), bytes) }
 
     /// Play or pause (handed to mediad on the next step).
     pub fn toggle(&mut self, _hda: Option<&mut Hda>, _now_ms: u64) {

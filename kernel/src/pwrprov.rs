@@ -147,7 +147,8 @@ pub fn telemetry(seq: u64, recs: &[(u64, u8, u64, [u8; wire::NAME])], at: u64, f
     // Safety net: a zone at its critical line.
     let critical = sum.temp_mc.is_some_and(|t| t >= policy::thresholds(&cfg, sum.passive_mc, sum.critical_mc).2);
     if critical { if st.critical_since.is_none() { st.critical_since = Some(now); } } else { st.critical_since = None; }
-    if !fallback { st.fb_last = None; return None; }
+    // powerd acts on a lid that closed and on buttons; kept here, they would be acted on again when it is lost.
+    if !fallback { st.fb_last = None; st.store.take_lid_closed(); st.store.take_buttons(); return None; }
     fallback_apply(&mut st, &sum, now)
 }
 
@@ -185,8 +186,13 @@ fn fallback_apply(st: &mut State, sum: &Summary, now: u64) -> Option<String> {
 /// At boot: the last emergency power-off recorded, if any.
 pub fn previous_emergency(line: Option<String>) { if let Some(l) = line { STATE.lock().last_emergency = format!("before this boot: {}", l); } }
 
-/// powerd asked for an emergency power-off.
-pub fn shutdown_requested(why: String) { let mut st = STATE.lock(); if st.emergency.is_none() { st.emergency = Some(why); } }
+/// powerd asked for an emergency power-off. False: one is on its way already.
+pub fn shutdown_requested(why: String) -> bool {
+    let mut st = STATE.lock();
+    let new = st.emergency.is_none();
+    if new { st.emergency = Some(why); }
+    new
+}
 
 /// Called from the main loop: a reason to power off now (powerd's request, the fallback's, or the safety
 /// net's when powerd did not act on a critical temperature in time).

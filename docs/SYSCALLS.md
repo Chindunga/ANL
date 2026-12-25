@@ -1,4 +1,4 @@
-# System calls (ABI 1.28)
+# System calls (ABI 1.29)
 
 Generated from `abi/syscall.rs` by `tools/abidoc` (`cargo run -p aurora-abidoc > docs/SYSCALLS.md`); do not edit by hand.
 `cargo test -p aurora-abidoc` fails when this file is out of date.
@@ -26,7 +26,7 @@ a negative errno (two's complement) on failure: see `is_error`.
 | `0x71` | `clock` | `which` | time | any process | always allowed | 0 monotonic ms, 1 Unix seconds |
 | `0x72` | `mem_grow` | `pages` | memory | any process | `memory` | map zeroed anonymous pages; returns their address |
 | `0x73` | `mem_info` | none | memory | any process | always allowed | pages mapped to the caller, and the anonymous quota |
-| `0x74` | `msg_send` | `pid, ptr, len` | ipc | any process | `ipc` | queue a message for a process of the same user (or from the admin); pid 0 rings the kernel's doorbell, for servers the kernel started only (no data, ABI 1.9) |
+| `0x74` | `msg_send` | `pid, ptr, len` | ipc | any process | `ipc` | queue a message for a process of the same user (or from the admin, or from init for a service it started); pid 0 rings the kernel's doorbell, for servers the kernel started only (no data, ABI 1.9) |
 | `0x75` | `msg_recv` | `buf, cap` | ipc | any process | `ipc` | take the oldest message; sender pid first (4 bytes); timeout ms in the third argument blocks (ABI 1.2) |
 | `0x76` | `getrandom` | `buf, len` | process | any process | always allowed | fill a buffer (up to 256 bytes) from the kernel's ChaCha20 generator, seeded from the CPU generator mixed with the entropy pool, or the pool alone (ABI 1.2; never NoSys since 1.7) |
 | `0x77` | `kill` | `pid, sig` | process | any process | `signal` | send a signal (0 or 9 ends it; 19 stops it, 18 continues it; 1, 2, 10, 12, 15, 17, 20 run its handler or default action) to a process of the same user (admin: any user process); KILL_GROUP: pid is a process group; drivers, the kernel and initd are protected |

@@ -27,8 +27,8 @@ pub fn file_call(id: u8, args: &[&[u8]], reply: &mut [u8]) -> Result<(String, Ve
 pub fn store(path: &str, mode: &str, data: &[u8], reply: &mut [u8]) -> Result<(), String> {
     let (line, _) = file_call(sysabi::CALL_OPEN, &[path.as_bytes(), mode.as_bytes()], reply)?;
     let id = String::from(line.split(' ').next().unwrap_or(""));
-    // The call service takes requests of up to 8 KiB (as aush writes, 7 KiB at a time).
-    for part in data.chunks(7 * 1024) {
+    // Pieces the call service takes in one request (`CALL_REQUEST_MAX`), as aush writes.
+    for part in data.chunks(sysabi::NET_CHUNK_MAX) {
         let mut req = Vec::with_capacity(id.len() + 1 + part.len());
         req.extend_from_slice(id.as_bytes()); req.push(0); req.extend_from_slice(part);
         // The bytes are the rest of the request after the file's zero byte.

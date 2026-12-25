@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 28;
+pub const ABI_MINOR: u32 = 29;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +38,10 @@ pub const SYS_PID: u64 = 0x64;
 pub const SYS_YIELD: u64 = 0x65;
 pub const SYS_SLEEP: u64 = 0x66;
 pub const SYS_READ: u64 = 0x67;
+/// Longest request of `SYS_CALL` in bytes: a 16 KiB piece for a connection or an open file, and what goes before it. It
+/// was 8 KiB until ABI 1.28, and still is for `SYS_CALL_ASYNC`, whose requests wait in the kernel (`CALL_ASYNC_MAX`).
+pub const CALL_REQUEST_MAX: usize = NET_CHUNK_MAX + 1024;
+pub const CALL_ASYNC_MAX: usize = 8192;
 pub const SYS_CALL: u64 = 0x68;
 pub const SYS_CPU: u64 = 0x69;
 pub const SYS_CONSOLE_ABI: u64 = 0x6a;
@@ -388,6 +392,9 @@ pub const CALL_STAT: u8 = 0xF9;
 /// a button pressed in the content is held), `SURF_EV_FOCUS` (a = 1 when the window takes the keyboard
 /// focus, 0 when it loses it).
 ///
+/// The mouse wheel (ABI 1.29): `SURF_EV_SCROLL` (a = x | y << 16 in the content, b = steps, down for more than 0),
+/// to the window under the pointer, whether or not it has the keyboard focus.
+///
 /// Drag and drop (ABI 1.23): a file dragged from Files and let go over a program window sends
 /// `SURF_EV_DROP` (a = a token, b = x | y << 16 in the content). `SURF_DROP` id u32, token (decimal text)
 /// answers `ok <path>` once per token, and grants the caller one read of that file: one `CALL_OPEN` for
@@ -418,6 +425,7 @@ pub const SURF_EV_PRESENTED: u8 = 5;
 pub const SURF_EV_POINTER: u8 = 6;
 pub const SURF_EV_FOCUS: u8 = 7;
 pub const SURF_EV_DROP: u8 = 8;
+pub const SURF_EV_SCROLL: u8 = 9;
 pub const SURF_PTR_DOWN: i32 = 1;
 pub const SURF_PTR_UP: i32 = 2;
 pub const SURF_PTR_MOVE: i32 = 3;
@@ -1112,8 +1120,8 @@ pub mod usb {
     pub const KIND_XHCI: u32 = 1;
     pub const KIND_EHCI: u32 = 2;
     pub const KIND_UHCI: u32 = 3;
-    /// The PS/2 (i8042) driver: each input entry holds raw controller bytes instead of a HID report (keyboard:
-    /// scancode set 1; mouse: packet bytes), `length` of them (at most 12), and the ring is never overwritten.
+    /// The PS/2 (i8042) driver: a keyboard's entry holds raw scancodes (set 1) instead of a HID report, `length` of
+    /// them (at most 12), and the ring is never overwritten.
     pub const KIND_PS2: u32 = 4;
     /// Matching by devd (initd's device daemon), for devices that appear while it runs. Kernel-written: 1 while
     /// devd runs. With 0 the driver matches by itself (at boot, before devd exists).
@@ -1132,8 +1140,8 @@ pub mod usb {
     pub const ROLE_NONE: u8 = 0;
     pub const ROLE_STORAGE: u8 = 3;
     pub const ROLE_PRINTER: u8 = 4;
-    /// Input reports: `EV_SLOTS` entries of `EV_BYTES`: role (ROLE_*), length, two zero bytes, the boot
-    /// protocol report (8 bytes), four zero bytes.
+    /// Input reports: `EV_SLOTS` entries of `EV_BYTES`: role (ROLE_*), length, two zero bytes, a keyboard's boot
+    /// protocol report or a mouse's [`Motion`] (8 bytes), four zero bytes.
     /// The kernel's loop can stand still for 10 s (a disk driver that hangs); the ring holds what a person types
     /// meanwhile: 256 keys, down and up.
     pub const EV_AT: usize = 256;
@@ -1144,6 +1152,28 @@ pub mod usb {
     /// The device description: lines of ASCII, as `usb` prints them.
     pub const DESC_AT: usize = EV_AT + EV_SLOTS * EV_BYTES;
     pub const DESC_BYTES: usize = BYTES - DESC_AT;
+
+    /// What a mouse or tablet did, as the drivers write it: buttons held (bit 0 the main one), flags (bit 0:
+    /// absolute), x and y (little-endian), wheel, pan.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Motion {
+        pub buttons: u8,
+        /// `x` and `y` are a place on the screen, 0 to 32767 across it, not a distance.
+        pub absolute: bool,
+        /// To the right, and down.
+        pub x: i16, pub y: i16,
+        /// Steps of the wheel, down (towards the person) for more than 0, and to the right.
+        pub wheel: i8, pub pan: i8,
+    }
+    impl Motion {
+        pub fn record(&self) -> [u8; 8] {
+            let (x, y) = (self.x.to_le_bytes(), self.y.to_le_bytes());
+            [self.buttons, self.absolute as u8, x[0], x[1], y[0], y[1], self.wheel as u8, self.pan as u8]
+        }
+        pub fn parse(r: &[u8; 8]) -> Motion {
+            Motion { buttons: r[0], absolute: r[1] & 1 != 0, x: i16::from_le_bytes([r[2], r[3]]), y: i16::from_le_bytes([r[4], r[5]]), wheel: r[6] as i8, pan: r[7] as i8 }
+        }
+    }
 }
 
 /// Selectors for `SYS_GETID`.
@@ -1218,7 +1248,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_CLOCK, name: "clock", args: "which", class: Class::Time, who: Who::Any, about: "0 monotonic ms, 1 Unix seconds" },
     Sys { nr: SYS_MEM_GROW, name: "mem_grow", args: "pages", class: Class::Memory, who: Who::Any, about: "map zeroed anonymous pages; returns their address" },
     Sys { nr: SYS_MEM_INFO, name: "mem_info", args: "", class: Class::Memory, who: Who::Any, about: "pages mapped to the caller, and the anonymous quota" },
-    Sys { nr: SYS_MSG_SEND, name: "msg_send", args: "pid, ptr, len", class: Class::Ipc, who: Who::Any, about: "queue a message for a process of the same user (or from the admin); pid 0 rings the kernel's doorbell, for servers the kernel started only (no data, ABI 1.9)" },
+    Sys { nr: SYS_MSG_SEND, name: "msg_send", args: "pid, ptr, len", class: Class::Ipc, who: Who::Any, about: "queue a message for a process of the same user (or from the admin, or from init for a service it started); pid 0 rings the kernel's doorbell, for servers the kernel started only (no data, ABI 1.9)" },
     Sys { nr: SYS_MSG_RECV, name: "msg_recv", args: "buf, cap", class: Class::Ipc, who: Who::Any, about: "take the oldest message; sender pid first (4 bytes); timeout ms in the third argument blocks (ABI 1.2)" },
     Sys { nr: SYS_GETRANDOM, name: "getrandom", args: "buf, len", class: Class::Process, who: Who::Any, about: "fill a buffer (up to 256 bytes) from the kernel's ChaCha20 generator, seeded from the CPU generator mixed with the entropy pool, or the pool alone (ABI 1.2; never NoSys since 1.7)" },
     Sys { nr: SYS_KILL, name: "kill", args: "pid, sig", class: Class::Process, who: Who::Any, about: "send a signal (0 or 9 ends it; 19 stops it, 18 continues it; 1, 2, 10, 12, 15, 17, 20 run its handler or default action) to a process of the same user (admin: any user process); KILL_GROUP: pid is a process group; drivers, the kernel and initd are protected" },

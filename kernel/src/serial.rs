@@ -22,6 +22,10 @@ fn put(b: u8) {
 /// Held while one line goes out, so lines from different CPUs do not interleave byte by byte.
 static LINE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+///
+/// Programs, files and devices name things that end up in here. A line break in one could make a line that looks like
+/// the kernel's own, so what follows it is marked as belonging to the line before; other control characters (which
+/// could steer the terminal the log is read on) are shown as `?`.
 pub fn write_line(s: &str) {
     use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
     x86_64::instructions::interrupts::without_interrupts(|| {
@@ -31,7 +35,13 @@ pub fn write_line(s: &str) {
             spins += 1;
             core::hint::spin_loop();
         }
-        for b in s.bytes() { put(b); }
+        for c in s.chars() {
+            match c {
+                '\n' => for b in *b"\r\n  | " { put(b); },
+                c if c.is_control() && c != '\t' => put(b'?'),
+                c => for &b in c.encode_utf8(&mut [0; 4]).as_bytes() { put(b); },
+            }
+        }
         put(b'\r');
         put(b'\n');
         LINE.store(false, Release);

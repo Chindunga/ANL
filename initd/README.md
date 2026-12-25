@@ -24,6 +24,7 @@ host runner (`hostinit`) for developing and testing on Linux.
 - Endpoints: init owns every endpoint name (duplicates rejected at load). A client needs `ipc:<endpoint>` or `ipc:<owner-unit>` in its `caps`. Requests are authorized first, then queued (max 64 per endpoint) while the owner is idle/starting/restarting, granted when it runs, and refused only if the owner is failed/blocked/stopped. A dead client's queued requests are dropped.
 - Deterministic: sorted tie-breaking, validated graph, stable-uptime resets the failure counter.
 - Health checks (`[health] interval_s`, `timeout_ms`): a running unit is pinged (`Platform::ping`) and must answer (`Event::Pong`) in time; a missed answer kills it and counts a failure (`EXIT_HEALTH`).
+- A grace before the end (`[stop] grace_ms`): a running unit is asked first (`Platform::ask_stop`) and killed only when it is still there afterwards. A second stop does not wait.
 - Restart loops (`[restart] loop_max`, `loop_window_s`, default 10 per 300 s): more restarts than that in the window marks the unit `failed` (restart loop), even when every run lasted past `stable_ms` and the budget never ran out.
 - Crash history: the last 8 exits per unit (time, how long it ran, code and reason), and start/restart counters.
 - Restart-safe state: a running service stashes up to 16 small key/value entries with its manager (`Supervisor::stash`); they outlive its process and are read back after a restart (`Supervisor::restore`).
@@ -34,6 +35,9 @@ host runner (`hostinit`) for developing and testing on Linux.
     [restart]
     loop_max = 10          # restarts allowed within the window (1..1000)
     loop_window_s = 300    # the window (1..86400)
+
+    [stop]
+    grace_ms = 500         # send `stop` first, kill this much later (1..2000); needs kind = "simple"
 
     [health]
     interval_s = 15        # ping every N s (1..3600); needs kind = "simple"

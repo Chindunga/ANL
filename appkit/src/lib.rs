@@ -1,7 +1,7 @@
 //! `appkit`: the AuroraOS native application SDK (roadmap 11.2).
 //!
 //! The parts of an app that do not touch the system: its lifecycle ([`lifecycle`]), its input ([`event`]),
-//! its controls ([`ui`]), the file dialog ([`dialog`]) and the look it follows ([`theme`]). They are plain
+//! its controls ([`ui`], [`menu`]), the file dialog ([`dialog`]) and the look it follows ([`theme`]). They are plain
 //! `no_std` Rust and run, and are tested, on the build machine. The parts that do touch the system (the
 //! window, the clipboard, notifications, sound, files, the network) are in `aurora_userland::sdk`, which
 //! drives these with what the kernel reports. An app uses only those two: no desktop internals.
@@ -12,12 +12,16 @@
 #![no_std]
 extern crate alloc;
 
+mod area;
 pub mod compat;
 pub mod dialog;
 pub mod event;
 pub mod lifecycle;
+pub mod menu;
+mod picture;
+mod scroll;
 pub mod theme;
 pub mod ui;
 
 /// The SDK's version (major, minor). Apps built against 1.x keep working with every later 1.y.
-pub const SDK_VERSION: (u32, u32) = (1, 1);
+pub const SDK_VERSION: (u32, u32) = (1, 2);

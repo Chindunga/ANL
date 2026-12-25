@@ -17,6 +17,7 @@ const REQUEST: u8 = 3;
 const RENEW: u8 = 5;
 const REBIND: u8 = 6;
 const REPLY: u8 = 7;
+const RELEASE: u8 = 8;
 const DECLINE: u8 = 9;
 const INFORMATION: u8 = 11;
 
@@ -207,6 +208,15 @@ impl Client {
         (Some(self.message(now)), None)
     }
 
+    /// The machine leaves the network: the message that gives the address back, to be sent once the address is no longer
+    /// in use. Its answer is not waited for. Without an address there is nothing to give back.
+    pub fn release(&mut self, now: u64, r: [u8; 4]) -> Option<Vec<u8>> {
+        self.lease.take()?;
+        self.begin(State::Idle, now, DECLINED_MS);
+        self.xid = [r[0], r[1], r[2]];
+        Some(self.write(RELEASE, now))
+    }
+
     fn request(&mut self, o: Offer, now: u64) {
         (self.server, self.addr) = (o.server, o.addr);
         self.begin(State::Requesting, now, 0);
@@ -214,9 +224,13 @@ impl Client {
 
     fn message(&self, now: u64) -> Vec<u8> {
         let kind = match self.state { State::Requesting => REQUEST, State::Renewing => RENEW, State::Rebinding => REBIND, State::Asking => INFORMATION, State::Declining => DECLINE, _ => SOLICIT };
+        self.write(kind, now)
+    }
+
+    fn write(&self, kind: u8, now: u64) -> Vec<u8> {
         let mut m = alloc::vec![kind, self.xid[0], self.xid[1], self.xid[2]];
         put(&mut m, O_CLIENT, &self.duid);
-        if matches!(kind, REQUEST | RENEW | DECLINE) { put(&mut m, O_SERVER, &self.server); }
+        if matches!(kind, REQUEST | RENEW | DECLINE | RELEASE) { put(&mut m, O_SERVER, &self.server); }
         put(&mut m, O_ELAPSED, &(((now - self.began.min(now)) / 10).min(0xffff) as u16).to_be_bytes());
         if kind != INFORMATION {
             let mut ia = Vec::from(IAID);
@@ -224,7 +238,7 @@ impl Client {
             if kind != SOLICIT { let mut a = Vec::from(self.addr); a.extend_from_slice(&[0; 8]); put(&mut ia, O_ADDR, &a); }
             put(&mut m, O_IA_NA, &ia);
         }
-        let asked: &[u16] = match kind { DECLINE => &[], INFORMATION => &[O_DNS, O_REFRESH, O_INF_MAX], _ => &[O_DNS, O_SOL_MAX] };
+        let asked: &[u16] = match kind { DECLINE | RELEASE => &[], INFORMATION => &[O_DNS, O_REFRESH, O_INF_MAX], _ => &[O_DNS, O_SOL_MAX] };
         if !asked.is_empty() { let v: Vec<u8> = asked.iter().flat_map(|c| c.to_be_bytes()).collect(); put(&mut m, O_WANTED, &v); }
         m
     }
@@ -429,6 +443,22 @@ mod tests {
         c.input(&answer(REPLY, &q, S1, None, 0, &[]), 30);
         assert_eq!(c.step(Want::Address, 10_000, rnd), (None, None));
         assert_eq!(sends(&mut c, 10_030)[0], SOLICIT);
+    }
+
+    #[test]
+    fn the_address_is_given_back() {
+        let mut c = Client::new(MAC);
+        assert_eq!(c.release(0, [1; 4]), None);
+        let mut c = bound([100, 160, 200, 300]);
+        let q = c.release(50, [7, 8, 9, 0]).unwrap();
+        let o = options(&q[4..]).unwrap();
+        assert_eq!((q[0], &q[1..4], find(&o, O_SERVER), find(&o, O_WANTED)), (RELEASE, &[7, 8, 9][..], Some(S1), None));
+        assert_eq!(find(&o, O_IA_NA).unwrap()[16..32], ip("2001:db8::10"));
+        assert!(c.lease().is_none() && c.release(51, [1; 4]).is_none());
+        // Nothing is asked for at once, and the answer to the message changes nothing.
+        assert_eq!(c.input(&answer(REPLY, &q, S1, None, 0, &[]), 60), []);
+        assert_eq!(c.step(Want::Address, 9_000, rnd), (None, None));
+        assert_eq!(sends(&mut c, 10_050)[0], SOLICIT);
     }
 
     #[test]

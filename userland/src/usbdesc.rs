@@ -6,6 +6,26 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// A device's speed, slowest first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Speed { Low, Full, High, Super, SuperPlus }
+
+impl Speed {
+    pub fn name(self) -> &'static str {
+        match self {
+            Speed::Low => "low speed (1.5 Mb/s)", Speed::Full => "full speed (12 Mb/s)", Speed::High => "high speed (480 Mb/s)",
+            Speed::Super => "SuperSpeed (5 Gb/s)", Speed::SuperPlus => "SuperSpeed+ (10 Gb/s)",
+        }
+    }
+    /// Endpoint 0's packet size before the device descriptor was read.
+    pub fn first_mps0(self) -> u16 { match self { Speed::Low | Speed::Full => 8, Speed::High => 64, _ => 512 } }
+    /// Endpoint 0's packet size for what the device descriptor says. Only a full-speed device has a choice
+    /// (USB 2.0, 5.5.3); anything a device may not say is the size it was asked with.
+    pub fn mps0(self, said: u8) -> u16 {
+        match (self, said) { (Speed::Full, 8 | 16 | 32 | 64) => said as u16, _ => self.first_mps0() }
+    }
+}
+
 /// The descriptors packed in a configuration: each item is one descriptor, at least 2 bytes long. Iteration
 /// stops at the first descriptor whose length is below 2 or runs past the data.
 pub fn descriptors(mut data: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -37,12 +57,26 @@ impl Endpoint {
     pub fn is_in(&self) -> bool { self.addr & 0x80 != 0 }
     pub fn is_interrupt(&self) -> bool { self.attr & 3 == 3 }
     pub fn is_bulk(&self) -> bool { self.attr & 3 == 2 }
+    /// The packet size the controller is told: what the device says, brought to a size that exists at its speed
+    /// (USB 2.0, 5.7.3 and 5.8.3; USB 3.2, 9.6.6). A controller given another one stops, or divides by it.
+    pub fn packet(&self, speed: Speed) -> u16 {
+        if self.is_bulk() {
+            return match speed {
+                Speed::Low => 8,
+                Speed::Full => match self.mps { 0..=8 => 8, 9..=16 => 16, 17..=32 => 32, _ => 64 },
+                Speed::High => 512,
+                _ => 1024,
+            };
+        }
+        self.mps.clamp(1, match speed { Speed::Low => 8, Speed::Full => 64, _ => 1024 })
+    }
 }
 
 /// A configuration descriptor: its value for SET_CONFIGURATION, its first interface and that interface's
 /// endpoints (the drivers drive one interface per device), and whether it describes a CDC MBIM modem.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Config { pub value: u8, pub ifnum: u8, pub class: u8, pub sub: u8, pub proto: u8, pub endpoints: Vec<Endpoint>, pub modem: bool }
+pub struct Config { pub value: u8, pub ifnum: u8, pub class: u8, pub sub: u8, pub proto: u8, pub endpoints: Vec<Endpoint>, pub modem: bool,
+    /** How long its HID report descriptor is, 0 without one. */ pub hid_report: u16 }
 
 /// The most endpoints kept for one interface (a USB interface has at most 30).
 pub const MAX_ENDPOINTS: usize = 30;
@@ -57,7 +91,9 @@ impl Config {
             match d[1] {
                 4 if !chosen && d.len() >= 9 => { cfg.ifnum = d[2]; cfg.class = d[5]; cfg.sub = d[6]; cfg.proto = d[7]; chosen = true; }
                 4 if chosen => break,
-                5 if chosen && d.len() >= 7 && cfg.endpoints.len() < MAX_ENDPOINTS =>
+                0x21 if chosen && cfg.class == 3 && d.len() >= 9 && d[6] == 0x22 => cfg.hid_report = u16::from_le_bytes([d[7], d[8]]),
+                // Endpoint 0 is the control pipe; no descriptor may name it.
+                5 if chosen && d.len() >= 7 && d[2] & 0xF != 0 && cfg.endpoints.len() < MAX_ENDPOINTS =>
                     cfg.endpoints.push(Endpoint { addr: d[2], attr: d[3], mps: u16::from_le_bytes([d[4], d[5]]) & 0x7FF, interval: d[6] }),
                 _ => {}
             }
@@ -83,19 +119,27 @@ pub fn mbim(data: &[u8]) -> bool {
     false
 }
 
-/// The number of downstream ports (at most 15, as the drivers handle) and the power-on delay in milliseconds
-/// (at least 20) from a hub descriptor. `None` for a descriptor shorter than 6 bytes.
-pub fn hub(d: &[u8]) -> Option<(u8, u64)> {
+/// The number of downstream ports (at most 15, as the drivers handle), the power-on delay in milliseconds (at
+/// least 20) and the think time (0 to 3, for split transactions) from a hub descriptor. `None` for a descriptor
+/// shorter than 6 bytes.
+pub fn hub(d: &[u8]) -> Option<(u8, u64, u8)> {
     if d.len() < 6 { return None; }
-    Some((d[2].min(15), (d[5] as u64 * 2).max(20)))
+    Some((d[2].min(15), (d[5] as u64 * 2).max(20), d[3] >> 5 & 3))
 }
 
-/// The text of a string descriptor (UTF-16LE after a 2-byte header). An odd trailing byte is ignored.
+/// The text of a string descriptor (UTF-16LE after a 2-byte header). An odd trailing byte is ignored. Drivers put
+/// it in log lines and device lists, so what would end a line, move the cursor or turn the text around is `?`.
 pub fn string(b: &[u8]) -> String {
     let n = usize::from(b.first().copied().unwrap_or(0)).min(b.len());
     if n < 2 { return String::new(); }
     let units: Vec<u16> = b[2..n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    String::from(String::from_utf16_lossy(&units).trim())
+    let text: String = String::from_utf16_lossy(&units).chars().map(|c| if hidden(c) { '?' } else { c }).collect();
+    String::from(text.trim())
+}
+
+/// Control characters, line and paragraph separators, and the marks that change the direction of text.
+fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
 }
 
 #[cfg(test)]
@@ -115,7 +159,7 @@ mod tests {
         let c = Config::parse(&keyboard()).unwrap();
         assert_eq!((c.value, c.ifnum, c.class, c.sub, c.proto, c.modem), (1, 0, 3, 1, 1, false));
         assert_eq!(c.interrupt_in(), Some(Endpoint { addr: 0x81, attr: 3, mps: 8, interval: 10 }));
-        assert_eq!(c.bulk_in(), None);
+        assert_eq!((c.bulk_in(), c.hid_report), (None, 63));
     }
 
     #[test]
@@ -130,9 +174,27 @@ mod tests {
         assert_eq!(Config::parse(&k).unwrap().endpoints, Vec::new());
         assert_eq!(Device::parse(&[18, 1, 0, 2]), Device::default());
         assert_eq!(hub(&[9, 0x29, 4]), None);
-        assert_eq!(hub(&[9, 0x29, 200, 0, 0, 0]), Some((15, 20)));
+        assert_eq!(hub(&[9, 0x29, 200, 0x60, 0, 0]), Some((15, 20, 3)));
         assert_eq!(string(&[]), "");
         assert_eq!(string(&[255, 3, b'A', 0]), "A");
         assert_eq!(string(&[5, 3, b'A', 0, b'B']), "A");
+        // A name cannot end its log line and start another, nor turn it around.
+        assert_eq!(string(&[12, 3, b'A', 0, b'\n', 0, b'[', 0, 0x2E, 0x20, b'B', 0]), "A?[?B");
+    }
+
+    #[test]
+    fn packet_sizes_exist_at_the_speed() {
+        let e = |attr, mps| Endpoint { addr: 0x81, attr, mps, interval: 1 };
+        for mps in 0..=0x7FF {
+            for s in [Speed::Low, Speed::Full, Speed::High, Speed::Super, Speed::SuperPlus] {
+                assert!(matches!((s, e(2, mps).packet(s)), (Speed::Low, 8) | (Speed::Full, 8 | 16 | 32 | 64) | (Speed::High, 512) | (_, 1024)));
+                assert!((1..=1024).contains(&e(3, mps).packet(s)));
+            }
+        }
+        assert_eq!((e(2, 0).packet(Speed::Full), e(3, 0).packet(Speed::Low), e(3, 2047).packet(Speed::Full)), (8, 1, 64));
+        assert_eq!((Speed::Full.mps0(64), Speed::Full.mps0(0), Speed::Low.mps0(64), Speed::Super.mps0(9)), (64, 8, 8, 512));
+        // Endpoint 0 is not one to use.
+        let mut k = keyboard(); let n = k.len(); k[n - 5] = 0x80;
+        assert_eq!(Config::parse(&k).unwrap().interrupt_in(), None);
     }
 }

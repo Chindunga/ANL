@@ -90,6 +90,9 @@ pub struct HealthCheck {
     pub timeout_ms: u64,
 }
 
+/// The longest `[stop] grace_ms`: well below the time the kernel waits for init before it powers off.
+pub const MAX_STOP_GRACE_MS: u64 = 2_000;
+
 /// Resource limits (`[limits]`), set by the platform before the process runs its first instruction.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Limits {
@@ -139,6 +142,9 @@ pub struct Unit {
     pub restart: Restart,
     pub timer: Option<Timer>,
     pub health: Option<HealthCheck>,
+    /// `[stop] grace_ms`: init asks the running service to `stop` and ends it only this much later, if it is still
+    /// there. Without it a stop ends the process at once.
+    pub stop_grace_ms: Option<u64>,
     pub limits: Limits,
 }
 
@@ -161,6 +167,7 @@ impl Unit {
             restart: Restart::default(),
             timer: None,
             health: None,
+            stop_grace_ms: None,
             limits: Limits::default(),
         }
     }
@@ -337,7 +344,7 @@ pub fn parse(src: &str) -> Result<Unit, ParseError> {
                 .ok_or(ParseError::Syntax { line: line_no, msg: "unterminated section header" })?
                 .trim();
             match name {
-                "service" | "deps" | "activation" | "caps" | "restart" | "timer" | "health" | "limits" => section = name.to_string(),
+                "service" | "deps" | "activation" | "caps" | "restart" | "timer" | "health" | "stop" | "limits" => section = name.to_string(),
                 _ => return Err(ParseError::UnknownSection { line: line_no, name: name.to_string() }),
             }
             continue;
@@ -429,6 +436,9 @@ pub fn parse(src: &str) -> Result<Unit, ParseError> {
                 let h = unit.health.get_or_insert(HealthCheck { interval_ms: 0, timeout_ms: 2000 });
                 h.timeout_ms = val.into_u64().filter(|&n| (100..=60_000).contains(&n)).ok_or_else(&bad)?;
             }
+            ("stop", "grace_ms") => {
+                unit.stop_grace_ms = Some(val.into_u64().filter(|n| (1..=MAX_STOP_GRACE_MS).contains(n)).ok_or_else(&bad)?)
+            }
             ("limits", "cpu_s") => unit.limits.cpu_s = Some(val.into_u64().filter(|&n| (1..=86_400).contains(&n)).ok_or_else(&bad)?),
             ("limits", "memory_mb") => unit.limits.memory_mb = Some(val.into_u64().filter(|&n| (1..=4096).contains(&n)).ok_or_else(&bad)?),
             ("limits", "calls") => {
@@ -483,6 +493,9 @@ pub fn parse(src: &str) -> Result<Unit, ParseError> {
     }
     if unit.health.is_some() && unit.kind == Kind::Oneshot {
         return Err(ParseError::Invalid("a [health] check needs a long-running (simple) unit"));
+    }
+    if unit.stop_grace_ms.is_some() && unit.kind == Kind::Oneshot {
+        return Err(ParseError::Invalid("a [stop] grace needs a long-running (simple) unit"));
     }
     if unit.timer.is_some_and(|t| t.at.is_some() && (t.every_ms > 0 || t.first_ms > 0)) {
         return Err(ParseError::Invalid("a [timer] takes either at or first_s and every_s"));

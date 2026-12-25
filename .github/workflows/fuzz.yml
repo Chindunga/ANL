@@ -41,9 +41,9 @@ jobs:
       matrix:
         include:
           - group: files
-            targets: fs_image packages media elf shell
+            targets: fs_image packages media aac hevc text elf shell
           - group: devices-and-network
-            targets: tpm2 dns wireguard acpi usb deskipc net print wifi aml stack
+            targets: tpm2 dns wireguard acpi usb usbbus power deskipc net print wifi aml stack
     steps:
       - name: Check out source
         uses: actions/checkout@v4

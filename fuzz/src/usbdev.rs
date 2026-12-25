@@ -1,0 +1,367 @@
+//! A host controller with devices on it that answer as they please, for the USB drivers' shared code (`usbbus`).
+//! The devices know the right answer to every request; bytes of the input decide when they give another one.
+//!
+//! What is checked on the way: no transfer reaches outside the driver's memory, or names a device, an endpoint or
+//! a packet size that does not exist; a halted pipe is only used again once it was started on both sides; a sector
+//! that is reported as read (or written) is what the stick holds; and a device that goes takes nothing with it.
+use crate::usbbus::{Bus, Dev, Fault, Hc, Report, Speed};
+use crate::usbcore::{Boxes, Dma};
+use crate::usbdesc::Endpoint;
+use aurora_userland::drv::{self, rd32, wr32, wr8};
+use aurora_userland::sysabi::{blk, usb};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+
+const PAGES: usize = 96;
+
+/// The input, read a byte at a time; zeros after its end.
+pub struct Script<'a> { data: &'a [u8], at: usize }
+impl Script<'_> {
+    fn next(&mut self) -> u8 { let b = self.data.get(self.at).copied().unwrap_or(0); self.at += 1; b }
+    fn over(&self) -> bool { self.at >= self.data.len() }
+    /// Fills `b` with what is left of the input.
+    fn fill(&mut self, b: &mut [u8]) { for x in b { *x = self.next(); } }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind { Keyboard, Mouse, Stick, Hub, Odd }
+
+/// A pipe other than endpoint 0: whether the device halted it, and whether the driver's side was started since.
+#[derive(Clone, Copy, Default)]
+struct Pipe { ep: u8, mps: u16, halted: bool, stale: bool }
+
+struct Device {
+    addr: u8, kind: Kind, speed: Speed, pipes: Vec<Pipe>, open: Vec<u8>,
+    /// What a stick has been asked: (tag, SCSI command, bytes, bytes moved), and the sectors written to it.
+    command: Option<(u32, [u8; 16], u32, u32)>, sectors: BTreeMap<u32, [u8; 512]>, attention: bool,
+    listening: bool, failed: bool,
+}
+
+/// What sector `lba` of a stick holds until it is written.
+fn sector(lba: u32) -> [u8; 512] { std::array::from_fn(|i| (lba.wrapping_mul(31) as usize ^ i ^ i >> 8) as u8) }
+
+/// `X`: the controller numbers its devices itself, as xHCI does.
+pub struct Fake<'a, const X: bool> {
+    script: Script<'a>, dma: Dma, devices: Vec<Device>,
+    /// The device that was reset and has no address yet.
+    fresh: Option<Device>,
+}
+
+impl<const X: bool> Fake<'_, X> {
+    fn device(&mut self, speed: Speed) -> Device {
+        let kind = [Kind::Stick, Kind::Keyboard, Kind::Hub, Kind::Odd, Kind::Mouse][self.script.next() as usize % 5];
+        Device { addr: 0, kind, speed, pipes: Vec::new(), open: Vec::new(), command: None, sectors: BTreeMap::new(), attention: true, listening: false, failed: false }
+    }
+    fn at(&self, addr: u8) -> usize { self.devices.iter().position(|d| d.addr == addr).unwrap_or_else(|| panic!("no device {addr}")) }
+}
+
+fn put(pa: u64, b: &[u8]) {
+    let p = drv::reach(pa, b.len()).expect("a transfer outside the driver's memory");
+    // SAFETY: `reach` found these bytes in one block.
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len()) };
+}
+fn get(pa: u64, n: usize) -> Vec<u8> {
+    let p = drv::reach(pa, n).expect("a transfer outside the driver's memory");
+    // SAFETY: `reach` found these bytes in one block.
+    unsafe { core::slice::from_raw_parts(p, n) }.to_vec()
+}
+
+/// The report descriptor of a mouse: report 1 with two buttons, 12-bit X and Y, and a wheel.
+const MOUSE: [u8; 58] = [0x05, 1, 0x09, 2, 0xA1, 1, 0x85, 1, 0x05, 9, 0x19, 1, 0x29, 2, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 2, 0x81, 2, 0x75, 6, 0x95, 1, 0x81, 3,
+    0x05, 1, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x16, 1, 0xF8, 0x26, 0xFF, 7, 0x75, 12, 0x95, 3, 0x81, 6, 0x75, 4, 0x95, 1, 0x81, 3, 0xC0, 0xC0];
+
+/// The descriptors a device of this kind has.
+fn configuration(kind: Kind, speed: Speed) -> Vec<u8> {
+    let bulk = match speed { Speed::Low | Speed::Full => 64u16, Speed::High => 512, _ => 1024 }.to_le_bytes();
+    let mut c = vec![9, 2, 0, 0, 1, 1, 0, 0x80, 50];
+    match kind {
+        Kind::Keyboard => { c.extend([9, 4, 0, 0, 1, 3, 1, 1, 0]); c.extend([7, 5, 0x81, 3, 8, 0, 10]); }
+        Kind::Mouse => { c.extend([9, 4, 0, 0, 1, 3, 1, 2, 0]); c.extend([9, 0x21, 0x11, 1, 0, 1, 0x22, MOUSE.len() as u8, 0]); c.extend([7, 5, 0x81, 3, 8, 0, 10]); }
+        Kind::Hub => { c.extend([9, 4, 0, 0, 1, 9, 0, 0, 0]); c.extend([7, 5, 0x81, 3, 2, 0, 12]); }
+        _ => { c.extend([9, 4, 0, 0, 2, 8, 6, 0x50, 0]); c.extend([7, 5, 0x82, 2, bulk[0], bulk[1], 0]); c.extend([7, 5, 0x01, 2, bulk[0], bulk[1], 0]); }
+    }
+    let n = (c.len() as u16).to_le_bytes();
+    (c[2], c[3]) = (n[0], n[1]);
+    c
+}
+
+fn text(s: &str) -> Vec<u8> {
+    let mut b = vec![2 + 2 * s.len() as u8, 3];
+    b.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
+    b
+}
+
+/// The honest answer to a request for data, if this kind of device has one.
+fn answer(d: &Device, s: &[u8; 8], port: u32) -> Option<Vec<u8>> {
+    Some(match (s[0], s[1], s[3]) {
+        (0x80, 6, 1) => vec![18, 1, 0, 2, if d.kind == Kind::Hub { 9 } else { 0 }, 0, 0, if d.speed >= Speed::Super { 9 } else { d.speed.first_mps0() as u8 },
+            0xF4, 0x46, 1, 0, 0, 1, 1, 2, 0, 1],
+        (0x80, 6, 2) => configuration(d.kind, d.speed),
+        (0x80, 6, 3) => text(if s[2] == 1 { "Aurora" } else { "Test" }),
+        (0x81, 6, 0x22) if d.kind == Kind::Mouse => MOUSE.to_vec(),
+        (0xA0, 6, 0x29 | 0x2A) => vec![9, s[3], 4, 0, 0, 10, 0, 0],
+        (0xA3, 0, _) => port.to_le_bytes().to_vec(),
+        _ => return None,
+    })
+}
+
+impl<const X: bool> Hc for Fake<'_, X> {
+    const NUMBERS: bool = X;
+    const SPLITS: bool = X;
+    fn ports(&self) -> u8 { 3 }
+    fn dma(&mut self) -> &mut Dma { &mut self.dma }
+
+    fn reset_port(&mut self, p: u8) -> Result<Speed, &'static str> {
+        assert!((1..=3).contains(&p));
+        let sp = match self.script.next() % 8 {
+            0 => return Err(""), 1 => return Err("port did not enable"),
+            2 => Speed::Low, 3 => Speed::Full, 4 => Speed::Super, 5 => Speed::SuperPlus, _ => Speed::High,
+        };
+        self.fresh = Some(self.device(sp));
+        Ok(sp)
+    }
+    fn connected(&mut self, p: u8) -> bool { assert!((1..=3).contains(&p)); self.script.next() != 1 }
+    fn port_events(&mut self) -> Vec<(u8, bool)> {
+        let b = self.script.next();
+        if b & 0xC0 == 0xC0 { vec![(b % 3 + 1, b & 4 != 0)] } else { Vec::new() }
+    }
+
+    fn address(&mut self, d: &mut Dev, a: u8) -> Result<(), &'static str> {
+        if X {
+            if self.script.next() == 1 { return Err("Enable Slot failed"); }
+            // The lowest free slot, of which there are fewer than addresses.
+            d.addr = (1..=16).find(|a| !self.devices.iter().any(|d| d.addr == *a)).ok_or("invalid slot")?;
+        } else {
+            self.control(d, crate::usbbus::setup(0, 5, a as u16, 0, 0), 0).ok_or("SET_ADDRESS failed")?;
+            d.addr = a;
+        }
+        let Some(mut new) = self.fresh.take() else { d.addr = 0; return Err("nothing was reset") };
+        assert!((1..=127).contains(&d.addr) && !self.devices.iter().any(|x| x.addr == d.addr), "address {} twice", d.addr);
+        (new.addr, new.speed) = (d.addr, d.speed);
+        self.devices.push(new);
+        Ok(())
+    }
+
+    fn open(&mut self, d: &Dev, eps: &[Endpoint]) -> Result<(), &'static str> {
+        if self.script.next() == 1 { return Err("Configure Endpoint failed"); }
+        let i = self.at(d.addr);
+        for e in eps {
+            assert!(e.addr & 0xF != 0, "endpoint 0 is not one to open");
+            let mps = e.packet(d.speed);
+            self.devices[i].pipes.push(Pipe { ep: e.addr, mps, ..Pipe::default() });
+            self.devices[i].open.push(e.addr);
+        }
+        Ok(())
+    }
+    fn hub(&mut self, d: &Dev, ports: u8, think: u8) { self.at(d.addr); assert!(ports <= 15 && think <= 3); }
+    fn closed(&mut self, d: &Dev) { self.devices.retain(|x| x.addr != d.addr); }
+
+    fn control(&mut self, d: &Dev, s: [u8; 8], buf: u64) -> Option<u32> {
+        let len = u16::from_le_bytes([s[6], s[7]]) as usize;
+        assert!(if len > 0 { buf % 4096 + len as u64 <= 4096 } else { buf == 0 }, "{len} bytes at {buf:#x}");
+        if len > 0 { get(buf, len); }
+        let how = self.script.next();
+        let port = if s[0] == 0xA3 { self.script.next() as u32 } else { 0 };
+        // A port of a hub is reset: whatever is there answers at address 0 now.
+        if s[..3] == [0x23, 3, 4] && how != 1 { self.fresh = Some(self.device(d.speed)); }
+        let dev = if d.addr == 0 { self.fresh.as_mut()? } else { let i = self.at(d.addr); &mut self.devices[i] };
+        if s[..2] == [0x02, 1] {
+            // CLEAR_FEATURE ENDPOINT_HALT. The driver has to start its own side too before it goes on.
+            if how == 1 { return None; }
+            let p = dev.pipes.iter_mut().find(|p| p.ep == s[4]).expect("a pipe that was never opened");
+            (p.halted, p.stale) = (false, true);
+            return Some(0);
+        }
+        if s[..2] == [0x21, 0xFF] { dev.command = None; }
+        if len == 0 { return (how != 1).then_some(0); }
+        let honest = answer(dev, &s, 3 | (port & 0x30) << 5 | (port & 0xF) << 16 | 1 << 20);
+        let mut b = honest.unwrap_or_default();
+        match how {
+            1 => return None,
+            // Other bytes than the right ones, or other words altogether.
+            2 => { let (at, x) = (self.script.next() as usize, self.script.next()); if let Some(y) = b.get_mut(at) { *y = x; } }
+            3 => { b = vec![0; self.script.next() as usize]; self.script.fill(&mut b); }
+            4 => { let n = self.script.next() as usize; b.truncate(n); }
+            _ => {}
+        }
+        b.truncate(len);
+        put(buf, &b);
+        Some(b.len() as u32)
+    }
+
+    fn bulk(&mut self, d: &mut Dev, ep: u8, buf: u64, len: u32) -> Result<u32, Fault> {
+        assert!(len > 0 && len <= 4096 && buf % 4096 + len as u64 <= 4096);
+        get(buf, len as usize);
+        let i = self.at(d.addr);
+        let dev = &mut self.devices[i];
+        let p = dev.pipes.iter_mut().find(|p| p.ep == ep).expect("a pipe that was never opened");
+        assert_eq!(p.mps, if ep & 0x80 != 0 { d.bin_mps } else { d.bout_mps });
+        assert!(!p.stale, "the device starts with DATA0, the driver does not");
+        if p.halted { return Err(Fault::Stall); }
+        let how = if self.script.over() { 0 } else { self.script.next() };
+        if how == 1 { return Err(Fault::Silent); }
+        if how == 2 { p.halted = true; return Err(Fault::Stall); }
+        // A short answer, of any length below what was asked for.
+        let cut = |s: &mut Script, n: u32| if how == 3 { s.next() as u32 * n / 256 } else { n };
+        if ep & 0x80 == 0 {
+            if dev.command.is_none() || len == 31 {
+                let w = get(buf, len as usize);
+                if len != 31 || w[..4] != *b"USBC" { p.halted = true; return Err(Fault::Stall); }
+                let word = |i: usize| u32::from_le_bytes([w[i], w[i + 1], w[i + 2], w[i + 3]]);
+                let mut cb = [0; 16];
+                cb.copy_from_slice(&w[15..31]);
+                dev.command = Some((word(4), cb, word(8), 0));
+                return Ok(31);
+            }
+            let n = cut(&mut self.script, len);
+            let (_, cb, _, moved) = dev.command.as_mut().expect("a command");
+            *moved = n;
+            if cb[0] == 0x2A && n == len {
+                let lba = u32::from_be_bytes([cb[2], cb[3], cb[4], cb[5]]);
+                for (k, s) in get(buf, len as usize).chunks_exact(512).enumerate() { dev.sectors.insert(lba + k as u32, s.try_into().expect("a sector")); }
+            }
+            return Ok(n);
+        }
+        let Some((tag, cb, want, moved)) = dev.command else { p.halted = true; return Err(Fault::Stall) };
+        if want > moved && len != 13 {
+            let lba = u32::from_be_bytes([cb[2], cb[3], cb[4], cb[5]]);
+            let mut b = match cb[0] {
+                0x12 => b"\0\0\0\0\x1f\0\0\0AURORA  TEST STICK      1.0 ".to_vec(),
+                0x25 if how == 4 => { let mut b = vec![0; 8]; self.script.fill(&mut b); b }
+                0x25 => [0u8, 0, 0xFF, 0xFF, 0, 0, 2, 0].to_vec(),
+                0x28 => (0..len / 512).flat_map(|k| dev.sectors.get(&(lba + k)).copied().unwrap_or_else(|| sector(lba + k))).collect(),
+                _ => vec![0; len as usize],
+            };
+            b.truncate(cut(&mut self.script, len) as usize);
+            put(buf, &b);
+            dev.command = Some((tag, cb, want, b.len() as u32));
+            return Ok(b.len() as u32);
+        }
+        // The status: right, refused, of another command, or cut short.
+        dev.command = None;
+        let first = core::mem::take(&mut dev.attention) && cb[0] == 0x25;
+        let mut b = b"USBS".to_vec();
+        b.extend(if how == 5 { tag.wrapping_sub(1) } else { tag }.to_le_bytes());
+        b.extend((want - moved).to_le_bytes());
+        b.push(match how { 6 => 2, 7 => 1, _ => first as u8 });
+        if how == 8 { b.fill(0); }
+        b.truncate(cut(&mut self.script, 13) as usize);
+        put(buf, &b);
+        Ok(b.len() as u32)
+    }
+
+    fn restart(&mut self, d: &mut Dev, ep: u8) {
+        d.restart(ep);
+        assert_eq!(d.toggle(ep), 0);
+        let i = self.at(d.addr);
+        if let Some(p) = self.devices[i].pipes.iter_mut().find(|p| p.ep == ep) { p.stale = false; }
+    }
+
+    fn int_start(&mut self, d: &mut Dev) -> bool {
+        if self.script.next() == 1 { return false; }
+        let i = self.at(d.addr);
+        assert!(self.devices[i].open.contains(&d.int_ep) && d.int_mps > 0 && !self.devices[i].listening);
+        self.devices[i].listening = true;
+        true
+    }
+    fn int_poll(&mut self, d: &mut Dev) -> Option<Result<Report, Fault>> {
+        let i = self.at(d.addr);
+        assert!(self.devices[i].listening && !self.devices[i].failed, "polled while it was not listening");
+        match self.script.next() {
+            1 => { self.devices[i].failed = true; Some(Err(Fault::Stall)) }
+            2 => { self.devices[i].failed = true; Some(Err(Fault::Silent)) }
+            3 => { let mut r = [0; 8]; self.script.fill(&mut r); Some(Ok(Report::new(&r))) }
+            4 => { let mut r = vec![0; d.int_mps as usize]; self.script.fill(&mut r); Some(Ok(Report::new(&r))) }
+            _ => None,
+        }
+    }
+    fn int_resume(&mut self, d: &mut Dev) { let i = self.at(d.addr); self.devices[i].failed = false; }
+}
+
+thread_local! {
+    /// The `usb` mailbox, and what devd would answer: 0 when it does not run.
+    static BOX: Cell<(u64, u8)> = const { Cell::new((0, 0)) };
+}
+
+/// The kernel's turn while the driver sleeps: it answers the question which role a device gets.
+fn kernel() {
+    let (b, role) = BOX.get();
+    if b == 0 || role == 0 { return; }
+    wr32(b + usb::O_ANS_ROLE as u64, role as u32 % 6);
+    wr32(b + usb::O_ANS_SEQ as u64, rd32(b + usb::O_ASK_SEQ as u64));
+}
+
+/// One life of a driver: it finds what is plugged in, then input, hot plug and disk requests in any order.
+pub fn run<const X: bool>(data: &[u8]) -> (usize, usize) {
+    aurora_userland::start(kernel);
+    let mut script = Script { data, at: 0 };
+    let role = script.next();
+    let mut dma = Dma::new(PAGES).expect("memory");
+    let mut boxes = Boxes::register(&mut dma, usb::KIND_XHCI).expect("mailboxes");
+    BOX.set((boxes.usb, role));
+    wr32(boxes.usb + usb::O_DEVD as u64, (role != 0) as u32);
+    let mut bus = Bus::new(Fake::<X> { script, dma, devices: Vec::new(), fresh: None }, "fake");
+    bus.enumerate();
+    let most = bus.devices.len();
+    let mut right = 0;
+    for turn in 1..=24u32 {
+        for (role, r) in bus.poll() { boxes.report(role, &r); }
+        boxes.describe(&bus.describe(), bus.devices.len());
+        boxes.set_sticks(&bus.sticks());
+        let mut on: Vec<u8> = bus.devices.iter().map(|d| d.addr).collect();
+        let mut there: Vec<u8> = bus.hc.devices.iter().map(|d| d.addr).collect();
+        on.sort(); there.sort();
+        assert_eq!(on, there, "a device was forgotten on one side");
+        // A disk request, of what the kernel would ask and of what it would not.
+        let s = &mut bus.hc.script;
+        let (op, disk, lba, count) = (s.next() as u32 % 5, s.next() as u32 % 9, s.next() as u32, s.next() as u32 % 34);
+        let m = |o: usize| boxes.blk + o as u64;
+        wr32(m(blk::O_OP), op); wr32(m(blk::O_DISK), disk); wr32(m(blk::O_LBA), lba); wr32(m(blk::O_COUNT), count);
+        let data = boxes.blk + blk::DATA_AT as u64;
+        for k in 0..blk::DATA_BYTES as u64 / 512 { wr8(data + k * 512, (turn as u8) ^ k as u8); }
+        let id = rd32(m(blk::DISK_AT + (disk as usize).min(blk::MAX_DISKS - 1) * blk::DISK_BYTES + blk::D_PORT)) as u8;
+        wr32(m(blk::O_SEQ), turn);
+        assert!(boxes.serve_blk(&mut |id, op| match op { Some((lba, n, bp, write)) => bus.rw(id, lba, n, bp, write), None => bus.sync(id) }));
+        assert_eq!(rd32(m(blk::O_DONE)), turn);
+        if rd32(m(blk::O_STATUS)) == blk::ST_OK && matches!(op, blk::OP_READ | blk::OP_WRITE) {
+            let d = &bus.hc.devices[bus.hc.at(id)];
+            let got = get(boxes.blk_p + blk::DATA_AT as u64, count as usize * 4096);
+            for (k, s) in got.chunks_exact(512).enumerate() {
+                let lba = lba * 8 + k as u32;
+                assert_eq!(s, d.sectors.get(&lba).copied().unwrap_or_else(|| sector(lba)), "sector {lba} is not what the stick holds");
+            }
+            right += 1;
+        }
+        if bus.hc.script.over() && turn > 3 { break; }
+    }
+    // Pull everything out: every page and every address is free again.
+    bus.hc.script = Script { data: &[], at: 0 };
+    for d in std::mem::take(&mut bus.devices) { bus.hc.closed(&d); }
+    assert!(bus.hc.devices.is_empty());
+    let mut free = 0;
+    while bus.hc.dma.page() != 0 { free += 1; }
+    assert_eq!(free, PAGES, "pages were lost, or given back twice");
+    BOX.set((0, 0));
+    aurora_userland::stop();
+    (most, right)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Devices that mostly behave: what they hold is read and written, whatever goes wrong in between.
+    #[test]
+    fn sticks_that_fail_now_and_then() {
+        let (mut x, mut most, mut right) = (1u32, 0, 0);
+        let mut rnd = || { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x };
+        for i in 0..3000 {
+            // One answer in 32 is a wrong one.
+            let data: Vec<u8> = (0..700).map(|_| { let r = rnd(); if r >> 8 & 31 == 0 { (r % 9) as u8 } else { 9 + (r % 100) as u8 } }).collect();
+            let (n, ok) = if i % 2 == 0 { run::<true>(&data) } else { run::<false>(&data) };
+            most = most.max(n);
+            right += ok;
+        }
+        assert!(most > 6 && right > 500, "{most} devices at most, {right} requests carried out");
+    }
+}

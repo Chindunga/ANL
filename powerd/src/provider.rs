@@ -29,7 +29,7 @@ impl MechState {
 pub struct Request { pub provider: u32, pub id: u64, pub generation: u64, pub mechanisms: u64, pub values: Observed }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AckOutcome { Accepted, UnknownProvider, UnknownRequest, StaleGeneration, BadPayload }
+pub enum AckOutcome { Accepted, Busy, UnknownProvider, UnknownRequest, StaleGeneration, BadPayload }
 
 #[derive(Clone, Debug)]
 pub struct Provider {
@@ -169,6 +169,11 @@ impl Orchestrator {
             return AckOutcome::StaleGeneration;
         }
         let Some(obs) = Observed::decode(observed) else { self.refused += 1; return AckOutcome::BadPayload };
+        if result == wire::PROV_BUSY {
+            // Too much was asked of it at once: nothing was applied, so the request stays, and goes out again.
+            p.pending = Some((r, now + wire::BUSY_RETRY_MS, 0));
+            return AckOutcome::Busy;
+        }
         p.pending = None;
         p.acks += 1;
         p.last_ack_at = Some(now);
@@ -295,6 +300,21 @@ mod tests {
         assert!(o.tick(t).is_empty());
         assert_eq!(o.mech_state(wire::MECH_CPU_CAP), MechState::Failed);
         assert!(o.history.iter().any(|h| h.contains("did not answer")));
+    }
+    #[test] fn a_busy_provider_is_asked_again() {
+        let mut o = Orchestrator::new(1);
+        o.register(0, 1, "cpu", wire::MECH_CPU_CAP, 1, 125);
+        let r = o.decide(0, decision(Some(95_000)))[0];
+        let mut t = 5;
+        for _ in 0..10 {
+            assert_eq!(o.ack(t, 1, r.id, r.generation, wire::PROV_BUSY, 0, 0, 0, &Observed::default().encode()), AckOutcome::Busy);
+            assert_eq!(o.mech_state(wire::MECH_CPU_CAP), MechState::Pending);
+            assert!(o.tick(t + 10).is_empty());
+            t += wire::BUSY_RETRY_MS;
+            assert_eq!(o.tick(t), [r]);
+        }
+        assert_eq!(Mock { steps: 0, fail: false }.answer(&mut o, t + 1, r), AckOutcome::Accepted);
+        assert_eq!(o.mech_state(wire::MECH_CPU_CAP), MechState::Applied);
     }
     #[test] fn hardware_failure_is_failed_not_applied() {
         let mut o = Orchestrator::new(1);

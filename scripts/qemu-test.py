@@ -114,6 +114,17 @@ class Qemu:
         self.pos = (x, y)
     def click(self, x, y):
         self.move(x, y); time.sleep(0.4); self.mon("mouse_button 1", 0.2); self.mon("mouse_button 0", 0.2)
+    def wheel(self, n):
+        """The wheel, `n` steps towards the user (down), or away for less than 0. QEMU's own sign is the other way."""
+        for _ in range(abs(n)): self.mon(f"mouse_move 0 0 {-1 if n > 0 else 1}", 0.03)
+        time.sleep(0.4)
+    def region(self, name, x, y, w, h):
+        """The pixels of a part of the screen, as bytes."""
+        self.shot(name)
+        with open(f"target/shots/{name}.ppm", "rb") as f: data = f.read()
+        head = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
+        width, start = int(head.group(1)), head.end()
+        return b"".join(data[start + 3 * (width * r + x):start + 3 * (width * r + x + w)] for r in range(y, y + h))
     def drag(self, x0, y0, x1, y1, steps=8):
         self.move(x0, y0); time.sleep(0.4); self.mon("mouse_button 1", 0.4)
         for i in range(1, steps + 1):
@@ -3900,6 +3911,99 @@ def acpi_events_smoke():
         if not off: q.quit()
 
 
+def usb_smoke():
+    """USB devices that fail as real ones do (scripts/qemu-patches/0004): on each kind of controller a stick where every
+    third command goes wrong is still read and written right, and devices come and go on root ports and behind a hub."""
+    import hashlib, random
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"usb workflow did not reach {pat!r}")
+        return m
+    disk = "target/usb-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    sticks = {"fx": ("FLAKYX", "xhci.0,port=6"), "fe": ("FLAKYE", "ehci.0,port=4"), "fu": ("FLAKYU", "uhci.0,port=2")}
+    args, blob = [], random.Random(7).randbytes(300_000)
+    with open("target/usb-blob.bin", "wb") as f: f.write(blob)
+    for name, (label, port) in sticks.items():
+        img = f"target/usb-{name}.img"
+        if os.path.exists(img): os.remove(img)
+        r = sh(f"truncate -s 8M {img} && mkfs.fat -n {label} {img} && mcopy -i {img} target/usb-blob.bin ::/BLOB.BIN")
+        if r.returncode: raise RuntimeError("cannot make a stick: " + r.stderr)
+        args += ["-drive", f"if=none,id=d{name},format=raw,file={img}", "-device", f"usb-storage,bus={port},drive=d{name},id={name},aurora-fault-every=3"]
+    qmp = "target/usb-qmp.sock"
+    if os.path.exists(qmp): os.remove(qmp)
+    q = Qemu("usb", args=args + ["-qmp", f"unix:{qmp},server=on,wait=off"], DISK=disk)
+    def tablet(x, y, steps):
+        """Puts the tablet's pointer at a pixel and turns its wheel; the monitor's commands know no places."""
+        import json
+        import socket as sockets
+        with sockets.socket(sockets.AF_UNIX) as c:
+            c.settimeout(5); c.connect(qmp); f = c.makefile("rw")
+            def ask(cmd, **arguments):
+                f.write(json.dumps({"execute": cmd, "arguments": arguments}) + "\n"); f.flush()
+                while True:
+                    m = json.loads(f.readline())
+                    if "error" in m: raise RuntimeError(f"QMP {cmd}: {m['error']}")
+                    if "return" in m: return m["return"]
+            f.readline(); ask("qmp_capabilities")
+            place = [{"type": "abs", "data": {"axis": a, "value": (v * 32767 + size // 2) // size}} for a, v, size in (("x", x, 1279), ("y", y, 799))]
+            ask("input-send-event", events=place); time.sleep(0.3)
+            for _ in range(abs(steps)):
+                for down in (True, False):
+                    ask("input-send-event", events=[{"type": "btn", "data": {"button": "wheel-down" if steps > 0 else "wheel-up", "down": down}}]); time.sleep(0.03)
+        time.sleep(0.4)
+    try:
+        for label, _ in sticks.values(): require(rf'vfs: mounted FAT\d+ "{label}" \S+ at /media/{label.lower()} ', 0, 240)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("become admin 0000", r"admin")
+        want = hashlib.sha256(blob).hexdigest()
+        for label, _ in sticks.values():
+            d = f"/media/{label.lower()}"
+            q.run(f"sum {d}/BLOB.BIN", want, timeout=90)
+            q.run(f"dup {d}/BLOB.BIN {d}/again.bin", timeout=90)
+            q.run(f"sum {d}/again.bin", want, timeout=90)
+        for name in sticks:
+            out = q.mon(f"qom-get /machine/peripheral/{name} aurora-faults", 0.5)
+            m = re.search(r"\n(\d+)\r?\n", out)
+            if not m or int(m.group(1)) < 20: failures.append(f"usb: the stick {name} did not fail often enough to tell: {out!r}")
+            else: print(f"  usb: {name}: {m.group(1)} commands went wrong, and every byte was right")
+        # Hot plug on the root ports of all three, and behind a hub that arrives itself.
+        for dev, bus, port, seen in [("usb-kbd", "xhci.0", "7", "15"), ("usb-mouse", "ehci.0", "5", "5"), ("usb-hub", "xhci.0", "8", "16"),
+                                     ("usb-kbd", "xhci.0", "8.2", "16.2"), ("usb-mouse", "xhci.0", "8.3", "16.3"), ("usb-tablet", "uhci.0", "1.4", "1.4")]:
+            n = q.mark(); q.mon(f"device_add {dev},bus={bus},port={port},id=hp{seen.replace('.', '-')}", 0.5)
+            require(rf"usb: hot plug: device connected on port {re.escape(seen)}\n", n, 30)
+            # QEMU gives its input to the pointer that came last. A tablet's clicks stay where its wheel turned.
+            if "mouse" in dev or "tablet" in dev: time.sleep(1.5); wheel_files(q, require, f"{dev} on {bus} port {port}", tablet if "tablet" in dev else None)
+        q.run("usb", r"out: [^\n]*port 5 [^\n]*HID boot mouse with a wheel"); q.run("usb", r"out: [^\n]*port 1\.4 [^\n]*\(places on the screen\)")
+        # The keyboard behind the hub types.
+        q.run("usb", r"out: [^\n]*port 16\.2 [^\n]*HID boot keyboard")
+        for gone, seen in [("hp16-2", "16.2"), ("hp15", "15"), ("hp5", "5"), ("hp1-4", "1.4")]:
+            n = q.mark(); q.mon(f"device_del {gone}", 0.5)
+            require(rf"usb: hot plug: device removed from port {re.escape(seen)}\n", n, 30)
+        # The hub goes with what is still behind it.
+        n = q.mark(); q.mon("device_del hp16", 0.5)
+        require(r"usb: hot plug: device removed from port 16\n", n, 30)
+        n = q.mark(); q.run("usb", r"out: [^\n]*HID boot keyboard")
+        if re.search(r"out: [^\n]*port 16", log()[n:]): failures.append("usb: a device behind a hub that was pulled out is still listed")
+        q.run(f"sum /media/flakyx/again.bin", want, timeout=90)
+        q.run("sync")
+        time.sleep(1)
+        if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("usb: [fail] in the serial log")
+    finally:
+        import shutil; shutil.copy(SER, "target/serial-usb.log")
+        q.quit()
+    for name in sticks:
+        img = f"target/usb-{name}.img"
+        r = sh(f"mcopy -n -o -i {img} ::/again.bin target/usb-again.bin && fsck.fat -n {img}")
+        if r.returncode or open("target/usb-again.bin", "rb").read() != blob: failures.append(f"usb: what was written to {name} is not on it: {r.stdout}{r.stderr}")
+    print("  usb: host: every copy is whole, fsck.fat clean")
+
+
 def ec_smoke():
     """A laptop's embedded controller (scripts/qemu-patches/0003, acpidev/testdata/ec.asl): the battery and lid behind
     it are read, its events reach the firmware's methods, and nothing is ever written to it."""
@@ -4122,6 +4226,19 @@ def ipv6_smoke():
         if not all(x[2].startswith("fe80::") for x in link.dhcp): failures.append(f"ipv6: DHCPv6 questions came from {link.dhcp}")
         n = q.mark(); link.times = (10, 16, 0, 0)
         require(r"dhcp6: 2001:db8:9::101 is no longer ours", n, 30)
+        # The server gives it out again, for long. init asks netd before it ends it, and netd gives the address back,
+        # both for a stop of the service and when the machine turns off.
+        link.times = (1000, 1600, 3000, 3000)
+        require(r"ipv6: address 2001:db8:9::101/128 from the DHCPv6 server", n, 60)
+        q.run("become admin 0000", r"admin")
+        for cmd, then in [("services restart netd", r"netd: ctl "), ("power", r"power off requested")]:
+            n = q.mark(); link.dhcp.clear(); q.type(cmd)
+            require(r"dhcp6: 2001:db8:9::101 given back", n, 20)
+            require(then, n, 30)
+            gone = [x for x in link.dhcp if x[0] == 8]
+            if len(gone) != 1 or gone[0][1] != "2001:db8:9::101" or not gone[0][2].startswith("fe80::"):
+                failures.append(f"ipv6: {cmd}: the DHCPv6 server was not given its address back once: {link.dhcp}")
+            if cmd != "power": require(r"ipv6: address 2001:db8:9::101/128 from the DHCPv6 server", n, 60)
         if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("ipv6: [fail] in the serial log")
     finally:
         q.quit(); link.close()
@@ -4360,6 +4477,9 @@ def net_rate(q, name):
     for l in re.findall(r"(perf: net\.[^\n]*|nettest: \d+ [^\n]*each|[\w-]+: receive ring reset[^\n]*)", log()[n:]): print(f"  {name}: " + l.strip())
     m = re.search(r"perf: net\.tcp\.down (\d+) KB/s", log()[n:])
     if not m or int(m.group(1)) < 600: failures.append(f"{name}: a download at {m.group(1) if m else 'no'} KB/s")
+    up = re.search(r"perf: net\.tcp\.up (\d+) KB/s", log()[n:])
+    print(f"  {name}: upload {up.group(1) if up else 'no'} KB/s; " + " ".join(re.findall(r"nettest: (uploading in 4 KB pieces: [^\n]*|\d+ send call[^\n]*)", log()[n:])))
+    if not up or int(up.group(1)) < 200: failures.append(f"{name}: an upload at {up.group(1) if up else 'no'} KB/s")
     want = 0
     for x in open("target/www/perf.bin", "rb").read(): want = (want * 31 + x) & 0xffffffff
     if not re.search(rf"nettest: the download again: \d+ bytes, sum {want}\b", log()[n:]): failures.append(f"{name}: the download differs from the file")
@@ -4464,7 +4584,7 @@ def display_smoke():
                 q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
-                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); advanced_output(q, require)
+                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); wheel_desktop(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
@@ -4610,6 +4730,84 @@ def sdk_app(q, require):
     q.run("applog line show is plain text here", r"applog: logged")
     q.run("applog list", r"out: [^\n]*aush\s+\d+ bytes(?:\nout: [^\n]*)*?\nout: [^\n]*sdkdemo\s+\d+ bytes")
     q.run("applog show ../etc", r"that program name cannot name a log")
+
+
+def sdk_pad(q, require):
+    """SDK 1.2: sdkpad, a notepad with menus, their shortcuts, a text area that scrolls, a choice and a picture."""
+    n = q.mark(); q.click(100, 300); q.run("run sdkpad", r"started sdkpad as pid")
+    m = require(r'wm: open app window "Pad" 420x320 at (\d+),(\d+)', n, 30)
+    x0, y0 = map(int, m.groups())
+    require(r"proc: sdkpad: lifecycle Running|proc: sdkpad: ready", n, 30); time.sleep(1.0)
+    # Lines are typed with Enter; Up goes back into the line above, so the last word lands in the middle.
+    for key in ["o", "n", "e", "ret", "t", "h", "r", "e", "e", "up", "spc", "t", "w", "o"]: q.mon(f"sendkey {key}", 0.2)
+    k = q.mark(); q.mon("sendkey ctrl-s", 0.3)
+    require(r"proc: sdkpad: saved \(13 bytes\)", k, 20)
+    # The Edit menu with the pointer: everything onto the clipboard, then pasted often enough to scroll.
+    k = q.mark(); q.click(x0 + 75, y0 + 16); time.sleep(0.5); q.shot("sdk-pad-menu"); q.click(x0 + 100, y0 + 30 + 5 + 13)
+    require(r"proc: sdkpad: copy all: done", k, 15)
+    for i in range(1, 7):
+        k = q.mark(); q.mon("sendkey ret", 0.2); q.mon("sendkey ctrl-v", 0.3)
+        time.sleep(0.5)
+    k = q.mark(); q.mon("sendkey ctrl-s", 0.3)
+    require(r"proc: sdkpad: saved \(97 bytes\)", k, 20)
+    # New, from the File menu with the keyboard: Shift-Tab goes to the menu bar, which stands before the text.
+    k = q.mark(); q.mon("sendkey shift-tab", 0.3)
+    for key in ["left", "ret", "ret"]: q.mon(f"sendkey {key}", 0.3)
+    require(r"proc: sdkpad: new \(0 bytes\)", k, 15)
+    # Open brings the saved text back, through the dialog; then the scroll bar and another cover.
+    k = q.mark(); q.mon("sendkey ctrl-o", 0.3)
+    require(r"proc: sdkpad: open dialog", k, 15); time.sleep(0.5)
+    for key in ["p", "a", "d", "dot", "t", "x", "t", "ret"]: q.mon(f"sendkey {key}", 0.25)
+    require(r"proc: sdkpad: opened \(97 bytes\)", k, 20)
+    # The wheel in the text (fourteen lines, about ten of them showing), then the scroll bar.
+    text = (x0 + 16, y0 + 44, 360, 190)
+    end = q.region("sdk-pad-end", *text)
+    q.move(x0 + 100, y0 + 100); q.wheel(-10); top = q.region("sdk-pad-top", *text)
+    q.move(x0 + 100, y0 + 100); q.wheel(10); again = q.region("sdk-pad-again", *text)
+    if top == again: failures.append("sdk: the wheel does not scroll the text")
+    if end not in (top, again): failures.append("sdk: the text was not at one of its ends before the wheel turned")
+    q.drag(x0 + 400, y0 + 60, x0 + 400, y0 + 225)
+    k = q.mark(); q.click(x0 + 200, y0 + 262); time.sleep(0.4)
+    for key in ["down", "ret"]: q.mon(f"sendkey {key}", 0.3)
+    require(r"proc: sdkpad: cover Forest", k, 15)
+    time.sleep(0.8); q.shot("sdk-pad")
+    k = q.mark(); q.mon("sendkey ctrl-q", 0.3)
+    require(r"proc: sdkpad: quit", k, 15)
+    require(r'wm: app window "Pad" gone|wm: closed app window "Pad"', k, 15)
+    q.click(100, 300)
+
+
+def wheel_files(q, require, what, turn=None):
+    """The wheel over Files, whose list of the disk's top folder is longer than the window: the same spot shows other
+    folders at the end of the list than at its start. `turn(x, y, steps)` moves there and turns another device's wheel,
+    which then has the clicks as well."""
+    def by_hand(x, y, n): q.move(x, y); time.sleep(0.4); q.wheel(n)
+    if turn: turn(560, 567, 0); q.pos = (560, 567)
+    n = q.mark(); q.click(560, 567)
+    require(r"files: / \(", n, 15)
+    seen = []
+    for steps in (-15, 15, -15):
+        (turn or by_hand)(748, 290, steps); q.pos = (748, 290)
+        k = q.mark(); q.click(748, 290)
+        seen.append(require(r"files: select ([^\n]+)", k, 15).group(1))
+    if seen[0] != seen[2] or seen[0] == seen[1]: failures.append(f"wheel: {what}: Files showed {seen} at the start, the end and the start")
+    else: print(f"  wheel: {what}: {seen[0]!r} at the start of the list, {seen[1]!r} at its end")
+
+
+def wheel_desktop(q, require):
+    """The mouse wheel in the Terminal, which scrolls though Files is in front of it."""
+    q.click(100, 300)
+    q.run("calls"); time.sleep(0.5)
+    # Files is behind other windows by now: its icon on the shelf (1024x768) brings it to the front.
+    n = q.mark(); q.click(363, 721); require(r"focus=Files", n, 15)
+    wheel_files(q, require, "PS/2 mouse")
+    at = (60, 125, 380, 200)
+    before = q.region("wheel-terminal-end", *at)
+    q.move(200, 300); q.wheel(-4); up = q.region("wheel-terminal-up", *at)
+    q.move(200, 300); q.wheel(4); after = q.region("wheel-terminal-back", *at)
+    if up == before: failures.append("wheel: the Terminal did not scroll back")
+    if after != before: failures.append("wheel: the Terminal did not come back to its end")
+    q.click(100, 300)
 
 
 def desktop_fundamentals(q, require):
@@ -5581,6 +5779,11 @@ if os.environ.get("ONLY") == "acpi":
 if os.environ.get("ONLY") == "ipv6":
     ipv6_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("IPV6 SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "usb":
+    usb_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("USB SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "ec":

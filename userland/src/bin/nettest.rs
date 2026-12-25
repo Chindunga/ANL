@@ -20,6 +20,7 @@
 //! host servers through QEMU's user network. `net.udp.rtt`: a 64-byte datagram to the echo server and its answer
 //! back, the median of 40 (timed with the time-stamp counter). `net.http`: a whole small HTTP request (connect,
 //! request, answer, close), the median of 9. `net.tcp.down`: a 1 MiB file read over one TCP connection, KB/s.
+//! `net.tcp.up`: 1 MiB sent to the sink over one, in pieces of 16 KB, until the sink says it has them all.
 #![no_std]
 #![no_main]
 use aurora_userland::sysabi::*;
@@ -74,10 +75,12 @@ fn v6() -> i32 {
 /// The upload's byte `i`, as the harness's sink expects it.
 fn pattern(i: usize) -> u8 { (i.wrapping_mul(7) ^ (i >> 8)) as u8 }
 
-fn upload(total: usize) -> i32 {
-    if total == 0 || total > 4 << 20 { Line::new().s("nettest: upload takes 1 byte to 4 MiB").say(); return 1; }
-    let c = match net_open("tcp", "10.0.2.2", 7778) { Ok(c) => c, Err(e) => { Line::new().s("nettest: upload: open failed: ").s(e.text()).say(); return 1; } };
-    if wait_open(c, 10_000) != NetState::Open { Line::new().s("nettest: upload: the sink did not answer").say(); let _ = net_close(c); return 1; }
+/// Uploads `total` bytes in pieces of up to `NET_CHUNK_MAX` bytes, or of `NET_PIECE` with `small`. Returns how long it
+/// took in milliseconds, if the sink got every byte.
+fn upload(total: usize, small: bool) -> Option<u64> {
+    if total == 0 || total > 4 << 20 { Line::new().s("nettest: upload takes 1 byte to 4 MiB").say(); return None; }
+    let c = match net_open("tcp", "10.0.2.2", 7778) { Ok(c) => c, Err(e) => { Line::new().s("nettest: upload: open failed: ").s(e.text()).say(); return None; } };
+    if wait_open(c, 10_000) != NetState::Open { Line::new().s("nettest: upload: the sink did not answer").say(); let _ = net_close(c); return None; }
     let none = NetReady { conn: NetConn(0), read: false, write: false, gone: false };
     let mut ready = [none; 1];
     let mut head = [0u8; 32];
@@ -91,17 +94,17 @@ fn upload(total: usize) -> i32 {
     let (mut sent, mut waits) = (0usize, 0u32);
     // Each send call's time as this program sees it (the kernel serving it, netd taking the bytes).
     let (mut calls, mut call_ms, mut call_max) = (0u64, 0u64, 0u64);
-    // Close to the 8 KiB limit of one service-call request.
-    let mut chunk = [0u8; 8000];
+    let mut chunk = [0u8; NET_SEND_ROOM + NET_CHUNK_MAX];
+    let most = if small { NET_PIECE } else { NET_CHUNK_MAX };
     let size = head.len() + total;
     while sent < size && uptime_ms() - t0 < 60_000 {
-        let k = (size - sent).min(chunk.len());
-        for (j, slot) in chunk[..k].iter_mut().enumerate() {
+        let k = (size - sent).min(most);
+        for (j, slot) in chunk[NET_SEND_ROOM..NET_SEND_ROOM + k].iter_mut().enumerate() {
             let at = sent + j;
             *slot = if at < head.len() { head[at] } else { pattern(at - head.len()) };
         }
         let c0 = uptime_ms();
-        let r = net_send(c, &chunk[..k]);
+        let r = net_send_placed(c, &mut chunk[..NET_SEND_ROOM + k], NET_SEND_ROOM);
         let d = uptime_ms() - c0;
         calls += 1; call_ms += d; call_max = call_max.max(d);
         match r {
@@ -126,7 +129,7 @@ fn upload(total: usize) -> i32 {
     Line::new().s("nettest: upload of ").u(total as u64).s(" bytes sent in ").u(took).s(" ms (").u(waits as u64).s(" wait(s) for room); the sink: ").s(if line.is_empty() { "no answer" } else { line }).say();
     Line::new().s("nettest: ").u(calls).s(" send call(s), average ").u(if calls == 0 { 0 } else { call_ms / calls }).s(" ms, longest ").u(call_max).s(" ms").say();
     let _ = net_close(c);
-    if sent == size && line.starts_with("got ") && line.ends_with(" whole") { 0 } else { 1 }
+    if sent == size && line.starts_with("got ") && line.ends_with(" whole") { Some(took) } else { None }
 }
 
 fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
@@ -246,6 +249,15 @@ fn perf() -> i32 {
     let mut sp = Spent { check: true, ..Spent::default() };
     let got = http_get(b"/perf.bin", &mut ready, &mut sp).unwrap_or(0);
     Line::new().s("nettest: the download again: ").u(got as u64).s(" bytes, sum ").u(sp.sum as u64).say();
+    // The other way: 1 MiB to the harness's sink, which checks it, then a quarter of that in small pieces.
+    match upload(1 << 20, false) {
+        Some(ms) => Line::new().s("perf: net.tcp.up ").u((1 << 20) / ms.max(1)).s(" KB/s").say(),
+        None => { problems += 1; Line::new().s("perf: net.tcp.up: failed").say(); }
+    }
+    match upload(1 << 18, true) {
+        Some(ms) => Line::new().s("nettest: uploading in 4 KB pieces: ").u((1 << 18) / ms.max(1)).s(" KB/s").say(),
+        None => { problems += 1; Line::new().s("nettest: uploading in 4 KB pieces: failed").say(); }
+    }
     Line::new().s("nettest: perf done, ").u(problems).s(" problems").say();
     if problems == 0 { 0 } else { 1 }
 }
@@ -398,7 +410,7 @@ fn main() -> i32 {
         Some("v6") => return v6(),
         Some("wait") => return wait(),
         Some("options") => return options(),
-        Some("upload") => return upload(words.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(65536)),
+        Some("upload") => return if upload(words.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(65536), false).is_some() { 0 } else { 1 },
         Some("perf") => return perf(),
         Some("limits") => return limits(),
         _ => {}

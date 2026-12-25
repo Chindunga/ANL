@@ -68,20 +68,13 @@ pub fn hit(w: f32, h: f32, s: &Sheet, x: f32, y: f32) -> Option<Hit> {
     Some(slot.map(|i| i + s.first()).filter(|&i| i < s.printers.len()).map_or(Hit::Panel, Hit::Row))
 }
 
-/// `s` cut to `max` pixels.
-fn cut(f: &mut Fonts, face: Face, size: f32, s: &str, max: f32) -> String {
-    let mut t = String::from(s);
-    while f.measure(face, size, &t, 0.0) > max && t.pop().is_some() {}
-    t
-}
-
 pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h: f32) {
     let p = panel_rect(w, h);
     cv.shadow(p.x, p.y + 12.0, p.w, p.h, 18.0, 36.0, BLACK, 0.5);
     cv.fill_rrect(p.x, p.y, p.w, p.h, 18.0, GLASS_TINT, 0.97);
     cv.stroke_rrect(p.x, p.y, p.w, p.h, 18.0, 1.0, WHITE, 0.14);
     f.draw(cv, Face::Semibold, T_TITLE, p.x + 22.0, p.y + 34.0, "Print", ON_GLASS, 1.0, 0.0);
-    let name = cut(f, Face::Regular, T_BODY, s.name(), p.w - 44.0);
+    let name = f.fit(Face::Regular, T_BODY, s.name(), p.w - 44.0, "");
     f.draw(cv, Face::Regular, T_BODY, p.x + 22.0, p.y + 56.0, &name, ON_GLASS_DIM, 1.0, 0.0);
     if s.printers.len() > ROWS {
         f.draw_right(cv, Face::Regular, T_SMALL, p.x + p.w - 22.0, p.y + 34.0, &alloc::format!("{} of {}", s.sel + 1, s.printers.len()), ON_GLASS_DIM, 1.0);
@@ -97,13 +90,13 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h
         let on = i == s.sel;
         cv.fill_rrect(r.x, r.y, r.w, r.h, 10.0, if on { accent } else { WHITE }, if on { 0.32 } else { 0.05 });
         if on { crate::icons::tick(cv, r.x + 18.0, r.y + r.h * 0.5, 12.0, ON_GLASS, 1.0); }
-        let name = cut(f, Face::Semibold, T_BODY, name, 130.0);
+        let name = f.fit(Face::Semibold, T_BODY, name, 130.0, "");
         f.draw(cv, Face::Semibold, T_BODY, r.x + 36.0, r.y + 25.0, &name, ON_GLASS, 1.0, 0.0);
-        let at = cut(f, Face::Regular, T_SMALL, at, r.w - 190.0);
+        let at = f.fit(Face::Regular, T_SMALL, at, r.w - 190.0, "");
         f.draw_right(cv, Face::Regular, T_SMALL, r.x + r.w - 12.0, r.y + 24.5, &at, ON_GLASS_DIM, 1.0);
     }
     if !s.msg.is_empty() {
-        let t = cut(f, Face::Regular, T_SMALL, &s.msg, p.w - 44.0);
+        let t = f.fit(Face::Regular, T_SMALL, &s.msg, p.w - 44.0, "");
         f.draw(cv, Face::Regular, T_SMALL, p.x + 22.0, p.y + p.h - 62.0, &t, ROSE, 1.0, 0.0);
     }
     let (cancel, print) = buttons(w, h);

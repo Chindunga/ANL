@@ -18,7 +18,7 @@ framework, and [GAPS.md](GAPS.md) section 6 has the summary line.
 | AHCI SATA (storage) | 1.0 preview | one request slot in a DMA mailbox (`blk`, `sysabi::blk`); built into the kernel image as a signed program because the root disk is behind it |
 | NVMe (storage, hot plug included) | 1.0 preview | the same `blk` mailbox; one driver process per controller, started at boot or when a drive is hot-plugged, stopped on eject |
 | HD Audio (sound) | 1.0 preview | a 512 KiB PCM ring and one command slot in a DMA mailbox (`snd`, `sysabi::snd`); the controller writes its play position into the mailbox, which is the playback clock |
-| xHCI USB host, hubs, HID keyboard and mouse, mass storage | 1.0 preview | two mailboxes: `usb` (`sysabi::usb`: a ring of HID boot reports and the device list as text) and `blk` (each stick is a disk; arrivals and removals raise the disk table's change counter) |
+| xHCI USB host, hubs, HID keyboard and mouse, mass storage | 1.0 preview | two mailboxes: `usb` (`sysabi::usb`: a ring of input records and the device list as text) and `blk` (each stick is a disk; arrivals and removals raise the disk table's change counter) |
 | EHCI and UHCI USB hosts | 1.0 preview | the same two mailboxes; the bus code they share is `userland/src/usbbus.rs`. UHCI reaches its registers through `pio` (0x8C), which allows only the ports of the controller's own I/O BAR |
 | PS/2 keyboard and mouse (i8042) | 1.0 preview | a `usb` mailbox of kind `KIND_PS2` whose input ring carries the raw controller bytes (the kernel still decodes scancode set 1 and mouse packets). The driver's grant is not a PCI function: it is ports 0x60 and 0x64 through `pio`, and no configuration space. IRQ 1 and 12 no longer touch the controller; they wake the driver |
 

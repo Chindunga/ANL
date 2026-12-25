@@ -84,7 +84,8 @@ the person signed in (APP-PACKAGES.md, Graphical prompts). The dialog names:
 
 - the app (the app's name, also when a child program asked);
 - what the permission allows, in words ("read your files");
-- what exactly was asked: the first file the call names, as an absolute path, or the shell call;
+- what exactly was asked: the first file the call names, as an absolute path, or the shell call (hidden characters
+  show as `?`, and of a path over 72 characters the start and the end are shown);
 - the program that asked, when it is not the app itself.
 
 The serial log records the same text (`prompt: <app> asks to ... (pid N; <detail>)`).

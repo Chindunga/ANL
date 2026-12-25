@@ -183,6 +183,7 @@ from init: granted <endpoint> <pid>   the owner's pid, to the client
            client <endpoint> <pid>    to the owner: the client that was granted
            svc <version>              the answer to version
            ping                       a health check: answer pong within the unit's timeout_ms
+           stop                       finish and exit within the unit's [stop] grace_ms
            stash <n> <key> <value>    entry n of the saved state, the answer to restore
            stash-end <count>          past the last entry
            stash-refused <key> <why>  why: bad-key, value-too-long, full

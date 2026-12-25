@@ -89,6 +89,7 @@ A launch that cannot open a window ends at once. The runner reports each change 
 | `Key(Key)` | Characters, arrows, Enter, Backspace, Escape, Tab, Shift-Tab, Home, End, Delete, and Ctrl+letter. |
 | `Pointer` | Press, release and drag in the content's coordinates, with the buttons held. |
 | `Touch` | Touch points. |
+| `Scroll { x, y, by }` | The mouse wheel, `by` steps down or, for less than 0, up. The controls take it by themselves; an app that draws its own content reads it here. |
 | `Focus(bool)` | The window took or lost the keyboard focus. |
 | `Presented { seq, at_ms }` | Frame pacing (see GRAPHICS.md, "The surface contract"). |
 | `Closed` | The window was closed. |
@@ -109,10 +110,17 @@ Notes:
 | `text_field` | One line of text with a caret, Home, End and Delete. Ctrl-C copies, Ctrl-X cuts and Ctrl-V pastes: the runner moves the text to and from the system clipboard. |
 | `check_box` | Gives `Action::Toggled`. |
 | `list` | Rows, scrolled with the selection. Arrows and clicks give `Action::Selected`; Enter, or a click on the selected row, gives `Action::Activated`. |
+| `text_area` (1.2) | Several lines of text, broken between words. Enter starts a new line, Up and Down keep to their column, and the clipboard keys work as in a field. |
+| `text_view` (1.2) | Several lines to read: they scroll and can be copied, not changed. |
+| `image` (1.2) | The app's own pixels (0x00RRGGBB), shown whole and made smaller to fit. The text given with it says what it shows. |
+| `menu_bar` (1.2) | A row of `appkit::menu::Menu`. An item gives `Action::Menu(id, menu, item)`. `-` draws a line between groups, and `Save\tCtrl+S` gives the item a shortcut that works while the menu is closed. `set_item_enabled` greys an item out. |
+| `choice` (1.2) | One of several choices, picked from a list that opens. A choice gives `Action::Selected`. |
 
 Other behaviour:
 - **Layout:** `Column` stacks rows (`next`) and splits a row into equal cells (`row`).
-- **Focus:** Tab and Shift-Tab move the keyboard focus through every enabled control except labels. A press moves it too.
+- **Scroll bars (1.2):** a list or text area has one when it holds more than it shows. The handle is dragged; a press beside it moves a page. So does the mouse wheel, three lines a step (on ABI 1.29 and later). `scroll` moves it from the app, without moving the selection or the caret.
+- **What opens (1.2):** an open menu or choice lies over the other controls and takes every key and click. Escape, Tab or a press beside it closes it.
+- **Focus:** Tab and Shift-Tab move the keyboard focus through every enabled control except labels and images. A press moves it too, except on a menu, so that a menu works on the control in use.
 - **Drawing:** `Ui` draws only what changed. The runner submits only those rectangles, under the surface contract (generation, stride, release on return).
 - **Changing content:** `set_text`, `insert`, `set_checked`, `set_items`, `select`, `set_enabled` and `focus` change controls from the app. The read methods are `text`, `checked`, `selected` and `focused`.
 
@@ -145,6 +153,7 @@ The file dialog: `cx.open_dialog(tag, Mode::Open | Mode::Save, dir)`.
 ## Networking and permissions
 
 - `aurora_sdk::net` holds the connection calls: `net_open` (TCP or UDP, IPv4, IPv6, names), `net_send`, `net_recv`, `net_recv_from`, `net_listen`, `net_accept` and `net_close`.
+- `net_send` takes up to 16 KB a call. `net_send_placed` is for programs that send much: the bytes already stand in the request buffer, after `NET_SEND_ROOM` bytes the call fills in itself, so they are not copied once more.
 - The calls do not block. `net_wait` (ABI 1.24) sleeps until one of up to 8 connections is readable or writable, or a time passes (at most 60 s; 0 only looks). Use it instead of a loop of `net_recv` and `sleep`: a connection that is not open shows as `gone`.
 - An app needs the `network` permission. The firewall's outbound rules apply.
 - `aurora_sdk::permissions()` reports what the program may do at all (files, network, processes, messages). This comes from its system-call filter.
@@ -193,21 +202,24 @@ Event::Drop { token, .. } => {
 
 | Version | Rule |
 |---|---|
-| SDK version | `appkit::SDK_VERSION` is 1.1 (1.1 added drag and drop). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
+| SDK version | `appkit::SDK_VERSION` is 1.2 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
 | Supported systems | ABI 1.15 and later (`appkit::compat::MIN_ABI`). `Features::for_abi(aurora_sdk::abi_minor())` says what a system offers, and the runner checks it. |
-| Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop. |
-| How it is tested | `appkit` has host tests (16, plus the API test). The QEMU display suite (`sdk_app` in `scripts/qemu-test.py`) runs `sdkdemo`, which checks the services itself. The suite then drives it as a person would: typing, clicks, the clipboard keys, a notification, the save dialog, losing and regaining the focus, and closing it. |
+| Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop, and before 1.29 no mouse wheel. |
+| How it is tested | `appkit` has host tests (25, plus the API tests). The QEMU display suite (`sdk_app` in `scripts/qemu-test.py`) runs `sdkdemo`, which checks the services itself. The suite then drives it as a person would: typing, clicks, the clipboard keys, a notification, the save dialog, losing and regaining the focus, and closing it. It drives `sdkpad` as well (`sdk_pad`). |
 
-## The sample
+## The samples
 
-`userland/sdk/src/bin/sdkdemo.rs` uses every part of the SDK, and the QEMU display suite drives it:
+`userland/sdk/src/bin/sdkdemo.rs` uses every service of the SDK, and the QEMU display suite drives it:
 - a text field;
 - Copy, Paste, Notify, Save… and Open… buttons;
 - a check box and a list.
 
+`userland/sdk/src/bin/sdkpad.rs` is a small notepad with the controls 1.2 added: menus with shortcuts, a text area, a
+choice and a picture. It keeps its text in its own folder.
+
 ## Not yet
 
-- **Rich text and more controls:** multi-line text, menus, scroll bars, sliders and images are not done.
+- **Rich text and more controls:** sliders, tabs, text in several styles and selecting part of a text are not done.
 - **Accessibility:** the controls have no accessibility tree yet. That is roadmap 11.4.
 - **Drag and drop:** only files from Files into an app. There is no dragging out of an app, and no text drops.
 - **Sound:** an app can play files through the system player, but cannot hand it samples of its own.

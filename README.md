@@ -124,9 +124,9 @@ Everything below runs in QEMU only; the full list is in [CHANGELOG.md](CHANGELOG
   ([App packages](docs/APP-PACKAGES.md)), a screen magnifier (Super+= / Super+- / Super+0) and fast user switching: a
   second person signs in while the first person's session keeps running in the background (`sessions`).
 - **Application SDK (ABI 1.23):** third-party graphical apps are built on `appkit` and `aurora-sdk`. These give a
-  lifecycle, input, standard controls, a file dialog, the clipboard, notifications, appearance, sound, the network,
-  and drag and drop from Files with a one-time read ([SDK guide](docs/SDK.md)). There is a template and a sample
-  (`sdkdemo`), and the 1.x interface is pinned by a compatibility test.
+  lifecycle, input, standard controls (menus and text areas among them), a file dialog, the clipboard, notifications, appearance, sound, the network,
+  and drag and drop from Files with a one-time read ([SDK guide](docs/SDK.md)). There is a template and two samples
+  (`sdkdemo` and `sdkpad`), and the 1.x interface is pinned by a compatibility test.
 - **Desktop fundamentals:**
   - A notification centre (click the clock): history, Do Not Disturb, and Reopen for apps that stopped.
   - An Alt+Tab switcher with live previews.
@@ -302,6 +302,8 @@ real volumes when running serial-traced diagnostic media.
   the lock screen too ([screenshot](docs/screenshots/qemu-magnifier.png)).
 - Terminal: Tab completes call names, Up/Down recalls history, PageUp/PageDown
   scrolls.
+- The mouse wheel scrolls what is under the pointer, in front or not. Files,
+  Notes and the Terminal have a scroll bar when there is more than fits.
 
 For native console programs, see the [versioned console ABI](docs/NATIVE-CONSOLE-ABI.md). Apps are self-contained `.app` bundles installed with the Software app or `pkg`, with per-app, per-user permissions managed in Settings and asked for in a dialog; see [App bundles and packages](docs/APP-PACKAGES.md).
 
@@ -447,11 +449,11 @@ Drivers are bound by PCI class at boot. "Verified" means exercised by
 | IDE | ATA PIO | fallback for legacy machines |
 | USB | xHCI (USB 2 and 3 ports), EHCI (USB 2 high speed), UHCI (USB 1.1), enumeration, descriptors; all three drivers in ring 3 | verified (all three controllers in one machine) |
 | USB hubs | hub class: power, reset and enumerate downstream ports, nested hubs; xHCI route strings | verified (hubs on xHCI and UHCI with storage behind them; a keyboard behind a UHCI hub drives the desktop) |
-| USB input | HID boot keyboard and mouse | verified on xHCI, EHCI (mouse) and UHCI (keyboard behind a hub); the test drives the desktop through them |
-| USB storage | Mass storage, bulk-only, SCSI INQUIRY / READ CAPACITY / READ(10) / WRITE(10), unit-attention retry | verified: read on all three controllers, write on xHCI (exFAT stick checked by `fsck.exfat` afterwards) |
-| USB hot plug | xHCI port status change events: a stick plugged in is enumerated and mounted, a stick pulled out is unmounted | verified on an xHCI root port (QEMU `device_add` / `device_del`); not behind hubs, not on EHCI/UHCI |
+| USB input | boot keyboards; mice with a wheel, and tablets, read by their report descriptor | verified on xHCI, EHCI (mouse) and UHCI (keyboard behind a hub, tablet); the test drives the desktop through them |
+| USB storage | Mass storage, bulk-only, SCSI INQUIRY / READ CAPACITY / READ(10) / WRITE(10), unit-attention retry, reset recovery when a stick fails or answers wrongly | verified on all three controllers: files copied over sticks that make every third command fail, compared byte by byte and checked by `fsck.fat` (`usb` suite) |
+| USB hot plug | xHCI, EHCI and UHCI, on root ports and behind hubs: a stick plugged in is enumerated and mounted, a stick pulled out is unmounted | verified (QEMU `device_add` / `device_del`, `usb` suite) |
 | Network | Intel e1000 (82540EM) driver running in ring 3, with smoltcp 0.12 on top in the ring-3 `netd` service: DHCP, ARP, ICMP echo, UDP, DNS (A records), TCP client (HTTP GET) and a TCP server (HTTP/1.0, 6 connections, `/public` only) | verified (`net ping`, `net dns example.com`, `net udp` to a host echo server, `net get` from a host web server; the host fetched files, a folder listing and 4 parallel requests from `net serve`, and `..` escapes were refused with 403) |
-| PS/2 | keyboard (scancode set 1) and 3-byte mouse on the i8042; the driver runs in ring 3, granted ports 0x60 and 0x64 and woken by IRQ 1 and 12 | verified in QEMU |
+| PS/2 | keyboard (scancode set 1) and mouse, with a wheel if it has one, on the i8042; the driver runs in ring 3, granted ports 0x60 and 0x64 and woken by IRQ 1 and 12 | verified in QEMU |
 | Audio | Intel HD Audio: CORB/RIRB codec verbs, codec walk (output pin, DAC, optional mixer, amps, EAPD), 48 kHz 16-bit stereo output stream with a 512 KiB cyclic DMA ring, the stream position (DMA position buffer) as the playback clock; the driver runs in ring 3 | verified in QEMU (`intel-hda` + `hda-duplex`): the card's output, recorded by QEMU's wav backend, matches the decoded track at 124 dB SNR |
 | Graphics | any GPU through the UEFI framebuffer; virtio GPU (virtio 1.0, 2D scanout) through the user-mode `virtio-gpu` driver when the firmware gives no framebuffer | framebuffer verified; virtio-gpu verified in QEMU (`-vga none -device virtio-gpu-pci`), including restart and sleep/wake; no native Intel/AMD/NVIDIA driver |
 | CPU | CPUID, ACPI MADT, local APIC timer, AP start-up (INIT/SIPI) | verified with 2 CPUs: cpu0 runs the kernel and desktop, user programs run on cpu1+ |

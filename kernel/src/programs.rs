@@ -127,7 +127,7 @@ pub(crate) static SAMPLE_APPDEMO_NEXT: &[u8] = include_bytes!("../../target/sign
 pub(crate) static TEST_CA: &[u8] = include_bytes!("../../scripts/testdata/tls/test-ca.der");
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-pub(crate) static PROGRAMS: [(&str, &[u8]); 103] = [
+pub(crate) static PROGRAMS: [(&str, &[u8]); 104] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -192,6 +192,7 @@ pub(crate) static PROGRAMS: [(&str, &[u8]); 103] = [
     ("abiold", include_bytes!("../../target/signed/abiold")),
     ("surfdemo", include_bytes!("../../target/signed/surfdemo")),
     ("sdkdemo", include_bytes!("../../target/signed/sdkdemo")),
+    ("sdkpad", include_bytes!("../../target/signed/sdkpad")),
     ("schedbench", include_bytes!("../../target/signed/schedbench")),
     ("perfbase", include_bytes!("../../target/signed/perfbase")),
     ("exitstorm", include_bytes!("../../target/signed/exitstorm")),

@@ -39,6 +39,9 @@ pub enum Event {
     /// A file was dropped on the window at (x, y) (ABI 1.23): take its path, and one read of it, with the
     /// token (`aurora_sdk::Cx::take_drop`).
     Drop { token: u32, x: i32, y: i32 },
+    /// The mouse wheel turned over the window at (x, y), so many steps down, or up for less than 0 (ABI 1.29). The
+    /// controls take it by themselves.
+    Scroll { x: i32, y: i32, by: i32 },
 }
 
 /// Decodes surface messages. Keep one per window.
@@ -75,6 +78,7 @@ impl Decoder {
             abi::SURF_EV_PRESENTED => out.push(Event::Presented { seq: a as u32, at_ms: b as u32 }),
             abi::SURF_EV_FOCUS => out.push(Event::Focus(a != 0)),
             abi::SURF_EV_DROP => out.push(Event::Drop { token: a as u32, x: (b & 0xFFFF) as i32, y: ((b >> 16) & 0xFFFF) as i32 }),
+            abi::SURF_EV_SCROLL => out.push(Event::Scroll { x: (a & 0xFFFF) as i32, y: ((a >> 16) & 0xFFFF) as i32, by: b }),
             _ => {}
         }
         out
@@ -135,6 +139,7 @@ mod tests {
         assert_eq!(d.decode(abi::SURF_EV_POINTER, 7 | (8 << 16), abi::SURF_PTR_MOVE).len(), 1, "a hover is no touch");
         assert_eq!(d.decode(abi::SURF_EV_FOCUS, 1, 0), vec![Event::Focus(true)]);
         assert_eq!(d.decode(abi::SURF_EV_DROP, 4, 30 | (40 << 16)), vec![Event::Drop { token: 4, x: 30, y: 40 }]);
+        assert_eq!(d.decode(abi::SURF_EV_SCROLL, 30 | (40 << 16), -2), vec![Event::Scroll { x: 30, y: 40, by: -2 }]);
         assert_eq!(d.decode(abi::SURF_EV_PRESENTED, 3, 900), vec![Event::Presented { seq: 3, at_ms: 900 }]);
     }
 }

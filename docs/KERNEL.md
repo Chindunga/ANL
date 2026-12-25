@@ -17,7 +17,7 @@ Calls added in 1.1 return negative errno values (Perm 1, Srch 3, Again 11, NoMem
 | 0x71 | clock | monotonic milliseconds, or unix seconds |
 | 0x72 | mem_grow | grow anonymous memory at 0x10_0000_0000 |
 | 0x73 | mem_info | anonymous and total mapped pages |
-| 0x74 | msg_send | send up to 120 bytes to a process of the same user (admin may send to any) |
+| 0x74 | msg_send | send up to 120 bytes to a process of the same user (admin may send to any, and init to the services it started) |
 | 0x75 | msg_recv | receive; first 4 bytes are the sender pid |
 
 ## ABI 1.2 additions (unreleased, after 0.11.0)
@@ -1110,7 +1110,7 @@ service. ABI 1.11 adds four system-service requests that move raw bytes and noth
 |---|---|---|
 | `CALL_OPEN` (0xF4) | path, `r`, `w` or `a` | `ok <file> <size>` |
 | `CALL_FREAD` (0xF5) | file, offset, length | `ok <n>`, a newline, then `n` raw bytes (at most 48 KiB) |
-| `CALL_FWRITE` (0xF6) | file, then raw bytes to the end of the request | `ok <total>` |
+| `CALL_FWRITE` (0xF6) | file, then raw bytes to the end of the request (at most 16 KiB) | `ok <total>` |
 | `CALL_CLOSE` (0xF7) | file, [`drop`] | `ok` |
 
 A read takes a snapshot of the file at open. A write collects the bytes and stores them in one piece at close, so a
@@ -1258,6 +1258,9 @@ servers only (O flag). It goes on doing so until the link changes.
 - The address is used after the check that no other machine has it. If one does, the server is told (Decline) and
   another is asked for 10 s later. Its network is /64 if a router said that prefix is on the link, else /128, so
   neighbours are reached through the router.
+- When init stops netd (power off, restart, `services stop netd`), and before a Wi-Fi network is left on request, netd
+  gives the address back: it stops using it and sends one Release. It does not wait for the answer. After a crash or a
+  power cut the server's lifetime ends the lease.
 - The interface holds eight addresses. With a DHCPv6 address and two SLAAC networks, the oldest temporary address goes.
 - New connections prefer a temporary SLAAC address where there is one.
 - Anyone on the link can answer, as with DHCPv4 and router advertisements. A server cannot have the client ask again

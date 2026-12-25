@@ -139,7 +139,7 @@ impl Boxes {
         Some(Boxes { usb, blk, blk_p, sticks: [None; sysabi::blk::MAX_DISKS], changes: 0 })
     }
 
-    /// One HID report into the input ring (the oldest is overwritten when the kernel is behind).
+    /// One report (`Bus::poll`) into the input ring (the oldest is overwritten when the kernel is behind).
     pub fn report(&self, role: Role, r: &[u8; 8]) {
         use sysabi::usb::*;
         let role = match role { Role::Keyboard => ROLE_KEYBOARD, Role::Mouse => ROLE_MOUSE, _ => return };

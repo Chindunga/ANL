@@ -405,7 +405,9 @@ impl Printd {
             return false;
         }
         while x.sent < x.out.len() {
-            match net_send(x.conn, &x.out[x.sent..]) {
+            // Past the start, the room it needs is taken from what went out before.
+            let r = if x.sent < NET_SEND_ROOM { net_send(x.conn, &x.out[x.sent..]) } else { net_send_placed(x.conn, &mut x.out, x.sent) };
+            match r {
                 Ok(0) => break,
                 Ok(k) => x.sent += k,
                 Err(e) => { let x = self.xfer.take().unwrap(); let _ = net_close(x.conn); self.fail(x.work, format!("the connection failed ({})", e.text()), true, now); return false; }

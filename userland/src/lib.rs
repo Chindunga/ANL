@@ -536,7 +536,7 @@ fn parse_peer(t: &[u8]) -> Option<NetPeer> {
     if parts.next().is_some() { return None; }
     Some(NetPeer { addr, addr6: None, port })
 }
-/// Largest piece [`net_send`] moves in one call, and [`net_recv`] into a buffer of up to `NET_PIECE` + 512 bytes.
+/// Largest piece [`net_send`] moves in one call ([`net_send_placed`] moves more), and [`net_recv`] into a buffer of up to `NET_PIECE` + 512 bytes.
 pub const NET_PIECE: usize = 4096;
 
 /// Sends a network request and returns (the answer line's start and end in `out`, the answer's length).
@@ -578,18 +578,29 @@ pub fn net_open(proto: &str, host: &str, port: u16) -> Result<NetConn, Errno> {
 }
 /// Sends up to [`NET_PIECE`] bytes; returns how many were taken (0: still opening, or the buffer is full).
 pub fn net_send(c: NetConn, data: &[u8]) -> Result<usize, Errno> {
+    let n = data.len().min(NET_PIECE);
+    let mut req = [0u8; NET_SEND_ROOM + NET_PIECE];
+    req[NET_SEND_ROOM..NET_SEND_ROOM + n].copy_from_slice(&data[..n]);
+    net_send_placed(c, &mut req[..NET_SEND_ROOM + n], NET_SEND_ROOM)
+}
+/// What [`net_send_placed`] needs before the data.
+pub const NET_SEND_ROOM: usize = 32;
+/// Sends the bytes of `buf` from `at` on, up to 16 KB (`NET_CHUNK_MAX`) a call and without copying them first: the
+/// fastest way to send much. The [`NET_SEND_ROOM`] bytes before `at` are overwritten, which may be data that was sent
+/// before. Returns how many bytes were taken.
+pub fn net_send_placed(c: NetConn, buf: &mut [u8], at: usize) -> Result<usize, Errno> {
+    if at < NET_SEND_ROOM || at > buf.len() { return Err(Errno::Inval); }
+    let end = buf.len().min(at + sysabi::NET_CHUNK_MAX);
     let mut b = [0u8; 20];
     let id = dec(c.0 as u64, &mut b);
-    let data = &data[..data.len().min(NET_PIECE)];
-    let mut req = [0u8; NET_PIECE + 32];
-    let mut n = 0;
-    req[n] = sysabi::CALL_NET_SEND; n += 1;
-    req[n] = 0; n += 1; // no folder
-    req[n..n + id.len()].copy_from_slice(id); n += id.len();
-    req[n] = 0; n += 1;
-    req[n..n + data.len()].copy_from_slice(data); n += data.len();
+    // The call, no folder, the connection's number, and the data after a zero byte.
+    let from = at - id.len() - 3;
+    buf[from] = sysabi::CALL_NET_SEND;
+    buf[from + 1] = 0;
+    buf[from + 2..at - 1].copy_from_slice(id);
+    buf[at - 1] = 0;
     let mut out = [0u8; 512];
-    let (s, e, _) = net_request(&req[..n], &mut out)?;
+    let (s, e, _) = net_request(&buf[from..end], &mut out)?;
     ok_num(&out[s..e], 1).map(|k| k as usize).ok_or(Errno::Inval)
 }
 /// Takes what has arrived, up to `buf.len()` bytes; a UDP datagram at a time. A download goes fastest with a buffer of
@@ -938,7 +949,8 @@ impl Line {
         }
         self
     }
-    pub fn say(&mut self) { self.s("\n"); syscall(SYS_SAY, self.buf.as_ptr() as u64, self.n as u64); self.n = 0; }
+    /// Prints the line. A full one is cut, never joined to the next.
+    pub fn say(&mut self) { self.n = self.n.min(254); self.s("\n"); syscall(SYS_SAY, self.buf.as_ptr() as u64, self.n as u64); self.n = 0; }
 }
 
 /// The panic handler of every program: one line with the source location (no allocation), then exit 101.
@@ -1400,6 +1412,10 @@ pub mod svc {
         let _ = msg_send(parent() as u32, b"pong");
         true
     }
+
+    /// Whether a message from `from` is init asking this service to finish and exit: it does so for a unit with a
+    /// `[stop]` section, and ends the process when the grace is over.
+    pub fn asked_to_stop(from: u32, msg: &[u8]) -> bool { from != 0 && from as u64 == parent() && text(msg) == Some("stop") }
 
     /// Saves an entry of this service's restart-safe state with init (`value` empty deletes it). Keys are up to
     /// 32 characters without spaces, values up to 72. Init keeps the entries while it runs, across restarts of

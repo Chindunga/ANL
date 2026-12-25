@@ -36,7 +36,7 @@ const HEAD: char = '\u{5}';
 const HELLO: u8 = 0xFF;
 const OK: char = '\u{4}';
 /// Bytes per byte-stream write request (a request holds at most 8 KiB with its header).
-const WRITE_CHUNK: usize = 7 * 1024;
+const WRITE_CHUNK: usize = sysabi::NET_CHUNK_MAX;
 
 struct Shell { ballast: Option<(*mut u8, usize)>, cwd: String, user: String, home: String, admin: bool, reply: Vec<u8>, out: String }
 

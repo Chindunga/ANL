@@ -1,37 +1,79 @@
-//! Controller-independent USB core for the ring-3 EHCI (and, later, UHCI) drivers: enumeration
-//! (addressing, descriptors, configuration), hubs (class 9, any depth), HID boot keyboards and mice, and
-//! mass storage (Bulk-Only Transport + SCSI). The host controller driver supplies root port reset and the
-//! three transfer types through [`Hc`], plus its DMA arena: every buffer address handed to [`Hc`] is a
-//! device address. Included with `#[path]` after `usbcore`.
+//! Controller-independent USB core for the ring-3 xHCI, EHCI and UHCI drivers: enumeration (addressing,
+//! descriptors, configuration), hot plug on root ports and behind hubs, hubs (class 9, up to five deep), HID boot
+//! keyboards and mice, and mass storage (Bulk-Only Transport + SCSI). The host controller driver supplies root
+//! port reset and the three transfer types through [`Hc`], plus its DMA arena: every buffer address handed to
+//! [`Hc`] is a device address. Included with `#[path]` after `usbcore`.
+//!
+//! The device is not trusted: whatever it answers, no transfer reaches outside its buffer, a command counts as
+//! done only when its own status wrapper says so and every byte came, and a device that stalls, falls silent or
+//! lies costs a bounded number of tries. The fuzz target `usbbus` runs this file against such devices.
 #![allow(dead_code)]
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use crate::usbcore::{self, bytes, class_name, delay_ms, Dma, Role, Stick};
-use crate::usbdesc::{self, Config};
+use crate::usbdesc::{self, Config, Endpoint};
+use crate::pointer::{self, Layout};
 use crate::uvc;
+pub use crate::usbdesc::Speed;
+#[path = "usbmsc.rs"]
+pub mod usbmsc;
+use usbmsc::Status;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Speed { Low, Full, High }
+/// Hubs behind hubs that are followed (USB 2.0, 4.1.1).
+pub const HUB_DEPTH: u8 = 5;
+/// Failed input reports in a row before a device's input pipe is given up.
+const INPUT_TRIES: u8 = 16;
 
-impl Speed {
-    pub fn name(self) -> &'static str {
-        match self { Speed::Low => "low speed (1.5 Mb/s)", Speed::Full => "full speed (12 Mb/s)", Speed::High => "high speed (480 Mb/s)" }
+/// The most bytes of an input report that are read.
+pub const REPORT: usize = 64;
+
+/// An input report: its first bytes (zeros after them), and how many came.
+#[derive(Clone, Copy)]
+pub struct Report { b: [u8; REPORT], n: usize }
+
+impl Report {
+    pub fn new(r: &[u8]) -> Report {
+        let n = r.len().min(REPORT);
+        let mut b = [0; REPORT];
+        b[..n].copy_from_slice(&r[..n]);
+        Report { b, n }
     }
+    pub fn bytes(&self) -> &[u8] { &self.b[..self.n] }
+    fn first(&self) -> [u8; 8] { core::array::from_fn(|i| self.b[i]) }
+}
+
+/// Why a transfer ended without its data.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fault {
+    /// The device refused it; the endpoint is halted until it is told otherwise.
+    Stall,
+    /// No answer in time, or an error on the wire.
+    Silent,
 }
 
 pub struct Dev {
+    /// The USB address; the slot number where the controller hands out addresses itself (xHCI).
     pub addr: u8, pub speed: Speed, pub mps0: u16,
     /// Root port, then hub ports, e.g. "1.3" = hub on root port 1, its port 3.
     pub path: String,
+    /// The root port, and the hub ports after it, four bits each (an xHCI route string).
+    pub root: u8, pub route: u32,
     /// (hub address, hub port) when attached below a hub.
     pub parent: Option<(u8, u8)>,
+    /// The high-speed hub (address, port) that speaks for this full- or low-speed device.
+    pub tt: Option<(u8, u8)>,
     pub vendor: u16, pub product: u16, pub class: u8,
     pub maker: String, pub name: String, pub iface: String, pub role: Role,
     pub hub_ports: u8,
     pub ifnum: u8,
+    /// Endpoint addresses (bit 7 = IN), packet sizes and the interrupt pipe's interval, as the device gives it.
     pub int_ep: u8, pub int_mps: u16, pub int_iv: u8,
     pub bulk_in: u8, pub bulk_out: u8, pub bin_mps: u16, pub bout_mps: u16,
+    /// A mouse's or tablet's reports, as it described them; without, they are the boot protocol's.
+    pub pointer: Option<Layout>,
+    /// The interrupt pipe is polled; how often in a row it failed.
+    pub int_on: bool, int_errors: u8,
     /// Data toggle per endpoint number: bit n = IN ep n, bit 16+n = OUT ep n.
     pub toggles: u32,
     pub capacity: Option<(u64, u32)>, pub scsi: String, pub sector0: Option<[u8; 2]>,
@@ -39,40 +81,69 @@ pub struct Dev {
     pub int_handle: u64,
 }
 
+fn toggle_bit(ep: u8) -> u8 { if ep & 0x80 != 0 { ep & 0xF } else { 16 + (ep & 0xF) } }
+
 impl Dev {
-    fn new(speed: Speed, path: String, parent: Option<(u8, u8)>) -> Dev {
-        Dev { addr: 0, speed, mps0: if speed == Speed::High { 64 } else { 8 }, path, parent, vendor: 0, product: 0, class: 0,
+    fn new(speed: Speed, path: String, root: u8, route: u32, parent: Option<(u8, u8)>, tt: Option<(u8, u8)>) -> Dev {
+        Dev { addr: 0, speed, mps0: speed.first_mps0(), path, root, route, parent, tt, vendor: 0, product: 0, class: 0,
             maker: String::new(), name: String::new(), iface: String::new(), role: Role::Other, hub_ports: 0, ifnum: 0,
-            int_ep: 0, int_mps: 0, int_iv: 0, bulk_in: 0, bulk_out: 0, bin_mps: 64, bout_mps: 64, toggles: 0,
-            capacity: None, scsi: String::new(), sector0: None, int_handle: 0 }
+            int_ep: 0, int_mps: 0, int_iv: 0, bulk_in: 0, bulk_out: 0, bin_mps: 64, bout_mps: 64, int_on: false, int_errors: 0, pointer: None,
+            toggles: 0, capacity: None, scsi: String::new(), sector0: None, int_handle: 0 }
     }
-    pub fn toggle(&self, ep: u8) -> u32 {
-        let bit = if ep & 0x80 != 0 { ep & 0xF } else { 16 + (ep & 0xF) };
-        (self.toggles >> bit) & 1
-    }
+    /// How many hubs are between the device and the root port.
+    fn depth(&self) -> u8 { self.path.bytes().filter(|&b| b == b'.').count().min(255) as u8 }
+    pub fn toggle(&self, ep: u8) -> u32 { (self.toggles >> toggle_bit(ep)) & 1 }
     /// Advances the toggle of `ep` by `packets` packets.
-    pub fn advance(&mut self, ep: u8, packets: u32) {
-        let bit = if ep & 0x80 != 0 { ep & 0xF } else { 16 + (ep & 0xF) };
-        if packets & 1 == 1 { self.toggles ^= 1 << bit; }
-    }
+    pub fn advance(&mut self, ep: u8, packets: u32) { if packets & 1 == 1 { self.toggles ^= 1 << toggle_bit(ep); } }
+    /// The next packet of `ep` is DATA0 again.
+    pub fn restart(&mut self, ep: u8) { self.toggles &= !(1 << toggle_bit(ep)); }
 }
 
 /// What a host controller driver provides to the USB core.
 pub trait Hc {
+    /// The controller gives a device its address, before the first descriptor is read (xHCI).
+    const NUMBERS: bool = false;
+    /// It reaches full- and low-speed devices behind a high-speed hub.
+    const SPLITS: bool = false;
     fn ports(&self) -> u8;
     fn dma(&mut self) -> &mut Dma;
     /// Resets root port `p` (1-based). Returns the device speed if a device is connected and the port is
     /// enabled afterwards; `Err("")` when nothing is connected.
     fn reset_port(&mut self, p: u8) -> Result<Speed, &'static str>;
-    /// Control transfer on endpoint 0. Direction comes from `setup[0]`; `buf` is the device address of a
-    /// buffer of at least wLength bytes.
+    /// Whether something is still plugged into root port `p`.
+    fn connected(&mut self, p: u8) -> bool;
+    /// Root ports where something was plugged in or out since the last call, and whether something is there now.
+    fn port_events(&mut self) -> Vec<(u8, bool)>;
+    /// Gives the device, which answers at address 0 after its reset, the address `a` (or, with [`Hc::NUMBERS`],
+    /// one of the controller's choice) and sets `d.addr`.
+    fn address(&mut self, d: &mut Dev, a: u8) -> Result<(), &'static str> {
+        self.control(d, setup(0x00, 5, a as u16, 0, 0), 0).ok_or("SET_ADDRESS failed")?;
+        d.addr = a;
+        delay_ms(10);
+        Ok(())
+    }
+    /// Endpoint 0's packet size turned out to be `d.mps0`.
+    fn ep0(&mut self, _d: &Dev) -> bool { true }
+    /// Endpoints of the configured device that will be used.
+    fn open(&mut self, _d: &Dev, _eps: &[Endpoint]) -> Result<(), &'static str> { Ok(()) }
+    /// Device `d` is a hub with so many ports and this think time.
+    fn hub(&mut self, _d: &Dev, _ports: u8, _think: u8) {}
+    /// The device is gone, or could not be set up: its memory and its address are free again.
+    fn closed(&mut self, _d: &Dev) {}
+    /// Control transfer on endpoint 0: the bytes moved. Direction comes from `setup[0]`; `buf` is the device
+    /// address of a buffer of at least wLength bytes.
     fn control(&mut self, d: &Dev, setup: [u8; 8], buf: u64) -> Option<u32>;
-    /// Bulk transfer on endpoint `ep` (bit 7 = IN) to or from device address `buf`. Keeps toggles in `d`.
-    fn bulk(&mut self, d: &mut Dev, ep: u8, buf: u64, len: u32) -> Option<u32>;
-    /// Starts polling the interrupt-IN endpoint of a HID device.
+    /// Bulk transfer on endpoint `ep` (bit 7 = IN) to or from device address `buf`: the bytes moved. Keeps
+    /// toggles in `d`. When it fails, nothing of it is left with the controller.
+    fn bulk(&mut self, d: &mut Dev, ep: u8, buf: u64, len: u32) -> Result<u32, Fault>;
+    /// The device's side of `ep` was started again: the controller's side starts with DATA0 too.
+    fn restart(&mut self, d: &mut Dev, ep: u8) { d.restart(ep); }
+    /// Starts polling the interrupt-IN endpoint `d.int_ep`.
     fn int_start(&mut self, d: &mut Dev) -> bool;
-    /// Returns a completed interrupt report, if any, and re-arms the pipe.
-    fn int_poll(&mut self, d: &mut Dev) -> Option<[u8; 8]>;
+    /// Returns a completed interrupt report (its first bytes), if any, and re-arms the pipe. After a fault it
+    /// stays idle until `int_resume`.
+    fn int_poll(&mut self, d: &mut Dev) -> Option<Result<Report, Fault>>;
+    fn int_resume(&mut self, d: &mut Dev);
 }
 
 pub fn setup(rt: u8, req: u8, value: u16, index: u16, len: u16) -> [u8; 8] {
@@ -85,234 +156,354 @@ const PS_CONNECTION: u32 = 1 << 0;
 const PS_ENABLE: u32 = 1 << 1;
 const PS_LOW: u32 = 1 << 9;
 const PS_HIGH: u32 = 1 << 10;
+const PS_C_CONNECTION: u32 = 1 << 16;
 const PS_C_RESET: u32 = 1 << 20;
+/// The change bits a CLEAR_FEATURE of the same number (16 to 20) takes back.
+const PS_CHANGES: u32 = 0x1F << 16;
 
+/// A zeroed page: (CPU address, device address); (0, 0) when there is none.
+fn page<H: Hc>(hc: &mut H) -> (u64, u64) { let d = hc.dma(); let v = d.page(); (v, d.pa(v)) }
+
+/// Ends the halt of `ep`, on both sides.
+fn unhalt<H: Hc>(hc: &mut H, d: &mut Dev, ep: u8) {
+    if !hc.connected(d.root) { return; }
+    hc.control(d, setup(0x02, 1, 0, ep as u16, 0), 0); // CLEAR_FEATURE ENDPOINT_HALT
+    hc.restart(d, ep);
+}
+
+fn string<H: Hc>(hc: &mut H, d: &Dev, idx: u8, (va, pa): (u64, u64)) -> String {
+    if idx == 0 { return String::new(); }
+    let ask = |hc: &mut H, n: u16| hc.control(d, setup(0x80, 6, 0x0300 | idx as u16, 0x0409, n), pa).map(|got| bytes(va, got.min(n as u32) as usize));
+    let Some(head) = ask(hc, 2) else { return String::new() };
+    let n = (head.first().copied().unwrap_or(0) as u16).clamp(2, 254) & !1;
+    ask(hc, n).map_or_else(String::new, |b| usbdesc::string(&b))
+}
+
+// ------------------------------------------------------------ mass storage
+/// Reset recovery (Bulk-Only Transport, 5.3.4): the stick forgets the command it was at.
+fn recover<H: Hc>(hc: &mut H, d: &mut Dev) {
+    if !hc.connected(d.root) { return; }
+    hc.control(d, setup(0x21, 0xFF, 0, d.ifnum as u16, 0), 0);
+    let (bi, bo) = (d.bulk_in, d.bulk_out);
+    unhalt(hc, d, bi);
+    unhalt(hc, d, bo);
+}
+
+/// One SCSI command; `len` bytes move to or from device address `buf`. How many the stick stands by, or None when
+/// it refused the command or the command got lost.
+fn scsi<H: Hc>(hc: &mut H, tag: &mut u32, d: &mut Dev, cb: &[u8], len: u32, buf: u64, out: bool) -> Option<u32> {
+    let w = page(hc);
+    if w.0 == 0 { return None; }
+    *tag = tag.wrapping_add(1);
+    let r = transport(hc, *tag, d, cb, len, buf, out, w);
+    hc.dma().give_back(w.0);
+    if r.is_err() { recover(hc, d); }
+    r.ok().flatten()
+}
+
+/// The three steps of one command. `Err`: the stick has to be reset before it takes another.
+fn transport<H: Hc>(hc: &mut H, tag: u32, d: &mut Dev, cb: &[u8], len: u32, buf: u64, out: bool, (w, wpa): (u64, u64)) -> Result<Option<u32>, ()> {
+    let (bi, bo) = (d.bulk_in, d.bulk_out);
+    let cbw = usbmsc::cbw(tag, len, !out, cb);
+    // SAFETY: `w` is a page of the driver's DMA memory that nothing else uses.
+    unsafe { core::ptr::copy_nonoverlapping(cbw.as_ptr(), w as *mut u8, cbw.len()) };
+    if hc.bulk(d, bo, wpa, cbw.len() as u32) != Ok(cbw.len() as u32) { return Err(()); }
+    let mut got = 0;
+    if len > 0 {
+        let ep = if out { bo } else { bi };
+        match hc.bulk(d, ep, buf, len) {
+            Ok(n) => got = n.min(len),
+            // It ends the data early, or refuses the command; the status still comes (6.7).
+            Err(Fault::Stall) => unhalt(hc, d, ep),
+            Err(Fault::Silent) => return Err(()),
+        }
+    }
+    let at = (w + 512, wpa + 512);
+    let mut n = hc.bulk(d, bi, at.1, usbmsc::CSW as u32);
+    if n == Err(Fault::Stall) { unhalt(hc, d, bi); }
+    // Once more after a stall (6.7.2), or after the empty packet some sticks end their data with.
+    if matches!(n, Err(Fault::Stall) | Ok(0)) { n = hc.bulk(d, bi, at.1, usbmsc::CSW as u32); }
+    let n = n.map_err(|_| ())?.min(usbmsc::CSW as u32);
+    match usbmsc::csw(&bytes(at.0, n as usize), tag) {
+        Status::Good(left) => Ok(Some(got.min(len - left.min(len)))),
+        Status::Failed => Ok(None),
+        Status::Lost => Err(()),
+    }
+}
+
+fn storage_probe<H: Hc>(hc: &mut H, tag: &mut u32, d: &mut Dev, (va, pa): (u64, u64)) {
+    if let Some(n) = scsi(hc, tag, d, &[0x12, 0, 0, 0, 36, 0], 36, pa, false) {
+        let mut b = bytes(va, n as usize);
+        b.resize(36, b' ');
+        d.scsi = format!("{} {}", usbcore::ascii(&b[8..16]), usbcore::ascii(&b[16..32]));
+    }
+    // After a reset (plug-in or S3 wake) the first media command gets CHECK CONDITION (unit attention):
+    // read the sense data and retry.
+    for _ in 0..4 {
+        if scsi(hc, tag, d, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8, pa, false) == Some(8) {
+            let b = bytes(va, 8);
+            let last = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64;
+            d.capacity = Some((last + 1, u32::from_be_bytes([b[4], b[5], b[6], b[7]])));
+            break;
+        }
+        if !hc.connected(d.root) { break; }
+        let _ = scsi(hc, tag, d, &[0x03, 0, 0, 0, 18, 0], 18, pa, false);
+        let _ = scsi(hc, tag, d, &[0x00, 0, 0, 0, 0, 0], 0, pa, false);
+    }
+    if d.capacity.is_some_and(|c| c.1 == 512) && scsi(hc, tag, d, &usbcore::rw10(0, 1, false), 512, pa, false) == Some(512) {
+        let b = bytes(va, 512);
+        d.sector0 = Some([b[510], b[511]]);
+    }
+}
+
+// ------------------------------------------------------------ the bus
 /// A USB bus driven by one host controller.
 pub struct Bus<H: Hc> {
     pub hc: H,
     pub kind: &'static str,
     pub devices: Vec<Dev>,
-    next_addr: u8,
+    /// Devices came or went since the list was last published.
+    pub changed: bool,
     tag: u32,
 }
 
 impl<H: Hc> Bus<H> {
-    pub fn new(hc: H, kind: &'static str) -> Self { Bus { hc, kind, devices: Vec::new(), next_addr: 1, tag: 0 } }
-
-    pub fn enumerate(&mut self) {
-        for p in 1..=self.hc.ports() {
-            match self.hc.reset_port(p) {
-                Ok(sp) => { if let Err(e) = self.attach(sp, format!("{}", p), None) { self.say(format!("{} port {}: {}", self.kind, p, e)); } }
-                Err("") => {}
-                Err(e) => self.say(format!("{} port {}: {}", self.kind, p, e)),
-            }
-        }
-    }
+    pub fn new(hc: H, kind: &'static str) -> Self { Bus { hc, kind, devices: Vec::new(), changed: true, tag: 0 } }
 
     fn say(&self, l: String) { usbcore::log(&format!("[ ok ] usb: {}", l)); }
 
-    /// A zeroed page: (CPU address, device address).
-    fn page(&mut self) -> (u64, u64) { let d = self.hc.dma(); let v = d.page(); (v, d.pa(v)) }
-    fn give_back(&mut self, va: u64) { self.hc.dma().give_back(va); }
+    pub fn enumerate(&mut self) { for p in 1..=self.hc.ports() { self.plug(p); } }
 
-    fn ctl(&mut self, di: usize, s: [u8; 8], buf: u64) -> Option<u32> {
-        let d = &self.devices[di];
-        self.hc.control(d, s, buf)
+    /// Resets root port `p` and attaches what is there, with what is behind it if it is a hub.
+    fn plug(&mut self, p: u8) {
+        match self.hc.reset_port(p) {
+            Ok(sp) => self.attach(Dev::new(sp, format!("{}", p), p, 0, None, None)),
+            Err("") => {}
+            Err(e) => self.say(format!("{} port {}: {}", self.kind, p, e)),
+        }
     }
 
-    fn string(&mut self, di: usize, idx: u8, (va, pa): (u64, u64)) -> String {
-        if idx == 0 { return String::new(); }
-        if self.ctl(di, setup(0x80, 6, 0x0300 | idx as u16, 0x0409, 2), pa).is_none() { return String::new(); }
-        let n = (unsafe { *(va as *const u8) } as u16).clamp(2, 254) & !1;
-        if self.ctl(di, setup(0x80, 6, 0x0300 | idx as u16, 0x0409, n), pa).is_none() { return String::new(); }
-        usbdesc::string(&bytes(va, n as usize))
+    /// Forgets the device at `path` and everything behind it. Returns whether there was one.
+    fn unplug(&mut self, path: &str) -> bool {
+        let mut any = false;
+        let mut i = 0;
+        while i < self.devices.len() {
+            let p = &self.devices[i].path;
+            if p == path || p.strip_prefix(path).is_some_and(|r| r.starts_with('.')) {
+                let d = self.devices.remove(i);
+                self.hc.closed(&d);
+                any = true;
+            } else { i += 1; }
+        }
+        any
     }
 
-    fn attach(&mut self, speed: Speed, path: String, parent: Option<(u8, u8)>) -> Result<(), String> {
-        if self.next_addr > 127 { return Err("out of USB addresses".into()); }
-        self.devices.push(Dev::new(speed, path.clone(), parent));
-        let di = self.devices.len() - 1;
-        let buf = self.page();
-        if buf.0 == 0 { self.devices.truncate(di); return Err("out of DMA memory".into()); }
-        let r = self.configure(di, buf);
-        self.give_back(buf.0);
-        if let Err(e) = r { self.devices.truncate(di); return Err(format!("{}: {}", path, e)); }
-        let hub = self.devices[di].class == 9;
-        let d = &self.devices[di];
+    /// Devices plugged into root ports or pulled out of them.
+    pub fn hot_plug(&mut self) {
+        for (p, there) in self.hc.port_events() {
+            if self.unplug(&format!("{}", p)) {
+                self.say(format!("hot plug: device removed from port {}", p));
+                self.changed = true;
+            }
+            if there {
+                self.plug(p);
+                self.say(format!("hot plug: device connected on port {}", p));
+                self.changed = true;
+            }
+        }
+    }
+
+    /// Sets up the device that was just reset and, if it is a hub, what is behind it.
+    fn attach(&mut self, mut d: Dev) {
+        let free = (1..=127).find(|a| !self.devices.iter().any(|d| d.addr == *a));
+        let buf = page(&mut self.hc);
+        let r = match free {
+            None => Err("out of USB addresses"),
+            _ if buf.0 == 0 => Err("out of DMA memory"),
+            Some(a) => self.configure(&mut d, a, buf),
+        };
+        self.hc.dma().give_back(buf.0);
+        if let Err(e) = r {
+            self.hc.closed(&d);
+            return self.say(format!("{} port {}: {}", self.kind, d.path, e));
+        }
         self.say(format!("{} port {} addr {}: {:04x}:{:04x} {} {} - {}, {}", self.kind, d.path, d.addr, d.vendor, d.product,
             d.maker, d.name, d.iface, d.speed.name()));
-        if hub { self.hub(di); }
-        Ok(())
+        let (hub, addr) = (d.class == 9, d.addr);
+        self.devices.push(d);
+        if hub { self.hub(addr); }
     }
 
-    fn configure(&mut self, di: usize, buf: (u64, u64)) -> Result<(), &'static str> {
+    fn configure(&mut self, d: &mut Dev, a: u8, buf: (u64, u64)) -> Result<(), &'static str> {
         let (va, pa) = buf;
-        // First 8 bytes of the device descriptor at address 0 give EP0's packet size.
-        self.ctl(di, setup(0x80, 6, 0x0100, 0, 8), pa).ok_or("device descriptor (8 bytes) failed")?;
-        let mps = unsafe { *((va + 7) as *const u8) } as u16;
-        if matches!(mps, 8 | 16 | 32 | 64) { self.devices[di].mps0 = mps; }
-        let addr = self.next_addr;
-        self.ctl(di, setup(0x00, 5, addr as u16, 0, 0), 0).ok_or("SET_ADDRESS failed")?;
-        self.next_addr += 1;
-        self.devices[di].addr = addr;
-        delay_ms(10);
-        self.ctl(di, setup(0x80, 6, 0x0100, 0, 18), pa).ok_or("device descriptor failed")?;
-        let d = usbdesc::Device::parse(&bytes(va, 18));
-        {
-            let dev = &mut self.devices[di];
-            dev.class = d.class;
-            dev.vendor = d.vendor;
-            dev.product = d.product;
-        }
-        let s = self.string(di, d.maker, buf); self.devices[di].maker = s;
-        let s = self.string(di, d.name, buf); self.devices[di].name = s;
-        self.ctl(di, setup(0x80, 6, 0x0200, 0, 9), pa).ok_or("config descriptor failed")?;
-        let total = u16::from_le_bytes([unsafe { *((va + 2) as *const u8) }, unsafe { *((va + 3) as *const u8) }]).clamp(9, 4096);
-        unsafe { core::ptr::write_bytes(va as *mut u8, 0, total as usize) };
-        let got = self.ctl(di, setup(0x80, 6, 0x0200, 0, total), pa).ok_or("config descriptor failed")?;
+        let hc = &mut self.hc;
+        if H::NUMBERS { hc.address(d, a)?; }
+        // The first 8 bytes of the device descriptor give endpoint 0's packet size.
+        let got = hc.control(d, setup(0x80, 6, 0x0100, 0, 8), pa).ok_or("device descriptor (8 bytes) failed")?;
+        let mps0 = d.speed.mps0(if got >= 8 { bytes(va, 8)[7] } else { 0 });
+        if mps0 != d.mps0 { d.mps0 = mps0; if !hc.ep0(d) { return Err("endpoint 0's packet size was refused"); } }
+        if !H::NUMBERS { hc.address(d, a)?; }
+        let got = hc.control(d, setup(0x80, 6, 0x0100, 0, 18), pa).ok_or("device descriptor failed")?;
+        let desc = usbdesc::Device::parse(&bytes(va, got.min(18) as usize));
+        (d.class, d.vendor, d.product) = (desc.class, desc.vendor, desc.product);
+        d.maker = string(hc, d, desc.maker, buf);
+        d.name = string(hc, d, desc.name, buf);
+        let head = hc.control(d, setup(0x80, 6, 0x0200, 0, 9), pa).ok_or("config descriptor failed")?;
+        if head < 9 { return Err("invalid configuration length"); }
+        let b = bytes(va, 9);
+        let total = u16::from_le_bytes([b[2], b[3]]).clamp(9, 4096);
+        let got = hc.control(d, setup(0x80, 6, 0x0200, 0, total), pa).ok_or("config descriptor failed")?;
         let c = bytes(va, got.min(total as u32) as usize);
         let cfg = Config::parse(&c).ok_or("invalid configuration descriptor")?;
         let (modem, cls, sub, proto) = (cfg.modem, cfg.class, cfg.sub, cfg.proto);
-        self.devices[di].ifnum = cfg.ifnum;
-        self.ctl(di, setup(0x00, 9, cfg.value as u16, 0, 0), 0).ok_or("SET_CONFIGURATION failed")?;
-        if self.devices[di].class == 0 { self.devices[di].class = cls; }
-        let (path, vendor, product) = (self.devices[di].path.clone(), self.devices[di].vendor, self.devices[di].product);
-        let role = usbcore::choose(&path, vendor, product, cls, sub, proto);
-        self.devices[di].role = role;
+        d.ifnum = cfg.ifnum;
+        hc.control(d, setup(0x00, 9, cfg.value as u16, 0, 0), 0).ok_or("SET_CONFIGURATION failed")?;
+        if d.class == 0 { d.class = cls; }
+        // devd chooses while it runs (checked by the kernel against the class); at boot the driver's own match.
+        d.role = usbcore::choose(&d.path, d.vendor, d.product, cls, sub, proto);
+        // What says it is a hub is only that: its input pipe tells of its ports.
+        if d.class == 9 { d.role = Role::Other; }
         let label = class_name(cls, sub, proto);
-        self.devices[di].iface = if modem { format!("{} / CDC MBIM modem (detected only)", label) }
+        d.iface = if modem { format!("{} / CDC MBIM modem (detected only)", label) }
             else if let Some(cam) = uvc::summary(&c) { cam } else { label.into() };
-        match role {
-            Role::Keyboard | Role::Mouse => {
-                let ifn = self.devices[di].ifnum as u16;
-                self.ctl(di, setup(0x21, 0x0B, 0, ifn, 0), 0); // SET_PROTOCOL boot
-                self.ctl(di, setup(0x21, 0x0A, 0, ifn, 0), 0); // SET_IDLE
-                if let Some(usbdesc::Endpoint { addr: a, mps: mp, interval: iv, .. }) = cfg.interrupt_in() {
-                    let dev = &mut self.devices[di];
-                    dev.int_ep = a; dev.int_mps = mp.min(8); dev.int_iv = iv;
-                    let mut dv = core::mem::replace(&mut self.devices[di], Dev::new(Speed::Full, String::new(), None));
-                    if !self.hc.int_start(&mut dv) { self.say(format!("{} port {}: interrupt pipe could not start", self.kind, dv.path)); }
-                    self.devices[di] = dv;
-                }
+        // A hub is read on the same kind of pipe as a keyboard: it says which ports changed.
+        let mut input = d.role == Role::Keyboard;
+        let ifn = d.ifnum as u16;
+        if d.role == Role::Mouse {
+            // It says itself where its reports have the wheel and how fine they are. The boot protocol, which a boot
+            // mouse can always speak, has neither; other HID devices are only a mouse if they say so.
+            let n = cfg.hid_report.min(4096);
+            d.pointer = (n > 0).then(|| hc.control(d, setup(0x81, 6, 0x2200, ifn, n), pa)).flatten().and_then(|got| Layout::parse(&bytes(va, got.min(n as u32) as usize)))
+                // One packet is read at a time: a longer report would be taken for two.
+                .filter(|p| cfg.interrupt_in().is_some_and(|ep| p.bytes() <= ep.packet(d.speed) as usize));
+            input = d.pointer.is_some() || (sub, proto) == (1, 2);
+            match d.pointer {
+                Some(p) if p.absolute() => d.iface.push_str(" (places on the screen)"),
+                Some(p) if p.wheel() => d.iface.push_str(" with a wheel"),
+                None if !input => d.iface.push_str(" (not a keyboard or mouse; not used)"),
+                _ => {}
             }
-            Role::Storage => {
-                if let (Some(bi), Some(bo)) = (cfg.bulk_in(), cfg.bulk_out()) {
-                    let dev = &mut self.devices[di];
-                    dev.bulk_in = bi.addr; dev.bulk_out = bo.addr; dev.bin_mps = bi.mps; dev.bout_mps = bo.mps;
-                    self.storage_probe(di, buf);
-                }
+        }
+        if input {
+            if sub == 1 { hc.control(d, setup(0x21, 0x0B, d.pointer.is_some() as u16, ifn, 0), 0); } // SET_PROTOCOL: 0 is boot
+            hc.control(d, setup(0x21, 0x0A, 0, ifn, 0), 0); // SET_IDLE
+        }
+        if let Some(ep) = cfg.interrupt_in().filter(|_| input || d.class == 9) {
+            hc.open(d, &[ep])?;
+            (d.int_ep, d.int_mps, d.int_iv) = (ep.addr, ep.packet(d.speed), ep.interval);
+            // A hub's starts once its ports were looked at.
+            if input { self.listen(d); }
+            return Ok(());
+        }
+        match (d.role, cfg.bulk_in(), cfg.bulk_out()) {
+            (Role::Storage, Some(bi), Some(bo)) => {
+                hc.open(d, &[bi, bo])?;
+                (d.bulk_in, d.bulk_out, d.bin_mps, d.bout_mps) = (bi.addr, bo.addr, bi.packet(d.speed), bo.packet(d.speed));
+                storage_probe(hc, &mut self.tag, d, buf);
+                if d.capacity.is_none() { self.say(format!("{} address {}: READ CAPACITY failed", self.kind, d.addr)); }
             }
-            Role::Printer | Role::Other => {}
+            (Role::Printer, _, Some(bo)) => {
+                // The bulk pipe a print job would use is set up; there is no print path behind it yet.
+                hc.open(d, &[bo])?;
+                (d.bulk_out, d.bout_mps) = (bo.addr, bo.packet(d.speed));
+                d.iface = format!("{} (usb-printer: bulk out ready; no print path yet)", d.iface);
+            }
+            _ => {}
         }
         Ok(())
     }
 
-    /// Powers, resets and inspects every downstream port of hub `di`, then attaches what is behind them.
-    fn hub(&mut self, di: usize) {
-        let (addr, path) = (self.devices[di].addr, self.devices[di].path.clone());
-        let (va, pa) = self.page();
+    fn listen(&mut self, d: &mut Dev) {
+        d.int_on = self.hc.int_start(d);
+        if !d.int_on { self.say(format!("{} port {}: interrupt pipe could not start", self.kind, d.path)); }
+    }
+
+    // ------------------------------------------------------------ hubs
+    fn at(&self, addr: u8) -> Option<usize> { self.devices.iter().position(|d| d.addr == addr) }
+
+    /// Powers and inspects every port of the hub at `addr`, attaches what is behind them and listens for changes.
+    fn hub(&mut self, addr: u8) {
+        let Some(i) = self.at(addr) else { return };
+        let d = &self.devices[i];
+        let (path, fast) = (d.path.clone(), d.speed >= Speed::Super);
+        if d.depth() >= HUB_DEPTH { return self.say(format!("{} hub {}: too many hubs behind each other; not used", self.kind, path)); }
+        let (va, pa) = page(&mut self.hc);
         if va == 0 { return; }
-        let mut found = Vec::new();
-        let mut n = 0u8;
-        if self.ctl(di, setup(0xA0, 6, 0x2900, 0, 8), pa).is_none() {
-            self.say(format!("{} hub {}: GET_DESCRIPTOR(hub) failed", self.kind, path));
-        } else {
-            let (ports, power_ms) = usbdesc::hub(&bytes(va, 8)).unwrap_or((0, 20));
-            n = ports;
-            for p in 1..=n { self.ctl(di, setup(0x23, 3, 8, p as u16, 0), 0); } // SET_FEATURE PORT_POWER
-            delay_ms(power_ms);
-            let status = move || u32::from_le_bytes(bytes(va, 4).try_into().unwrap_or([0; 4]));
-            for p in 1..=n {
-                if self.ctl(di, setup(0xA3, 0, 0, p as u16, 4), pa).is_none() { continue; }
-                if status() & PS_CONNECTION == 0 { continue; }
-                self.ctl(di, setup(0x23, 1, 16, p as u16, 0), 0); // CLEAR C_PORT_CONNECTION
-                self.ctl(di, setup(0x23, 3, 4, p as u16, 0), 0); // SET_FEATURE PORT_RESET
-                let mut st = 0;
-                for _ in 0..20 {
-                    delay_ms(10);
-                    if self.ctl(di, setup(0xA3, 0, 0, p as u16, 4), pa).is_none() { break; }
-                    st = status();
-                    if st & PS_C_RESET != 0 { break; }
-                }
-                self.ctl(di, setup(0x23, 1, 20, p as u16, 0), 0); // CLEAR C_PORT_RESET
-                delay_ms(10); // reset recovery
-                if st & PS_ENABLE == 0 { self.say(format!("{} hub {}: hub port {}: device did not enable after reset", self.kind, path, p)); continue; }
-                let sp = if st & PS_LOW != 0 { Speed::Low } else if st & PS_HIGH != 0 { Speed::High } else { Speed::Full };
-                found.push((p, sp));
-            }
+        if fast { self.hc.control(d, setup(0x20, 12, d.depth() as u16, 0, 0), 0); } // SET_HUB_DEPTH
+        let what = if fast { 0x2A00 } else { 0x2900 };
+        let desc = self.hc.control(d, setup(0xA0, 6, what, 0, 8), pa).and_then(|n| usbdesc::hub(&bytes(va, n.min(8) as usize)));
+        self.hc.dma().give_back(va);
+        let Some((n, power_ms, think)) = desc else { return self.say(format!("{} hub {}: GET_DESCRIPTOR(hub) failed", self.kind, path)) };
+        self.hc.hub(d, n, think);
+        for p in 1..=n { self.hc.control(d, setup(0x23, 3, 8, p as u16, 0), 0); } // SET_FEATURE PORT_POWER
+        delay_ms(power_ms);
+        self.devices[i].hub_ports = n;
+        self.devices[i].iface = format!("Hub, {} ports", n);
+        for p in 1..=n { self.hub_port(addr, p, true); }
+        // What came before stays in place while others are attached and dropped behind it, but look again.
+        let Some(i) = self.at(addr) else { return };
+        if self.devices[i].int_ep != 0 {
+            let mut d = self.devices.remove(i);
+            self.listen(&mut d);
+            self.devices.insert(i, d);
         }
-        self.give_back(va);
-        self.devices[di].hub_ports = n;
-        self.devices[di].iface = format!("Hub, {} ports", n);
-        for (p, sp) in found {
-            if self.devices[di].speed == Speed::High && sp != Speed::High {
-                self.say(format!("{} port {}.{}: {} device behind a high-speed hub needs split transactions (not supported)", self.kind, path, p, sp.name()));
-                continue;
-            }
-            if let Err(e) = self.attach(sp, format!("{}.{}", path, p), Some((addr, p))) { self.say(format!("{} port {}", self.kind, e)); }
+    }
+
+    fn port_status(&mut self, i: usize, p: u8) -> Option<u32> {
+        let (va, pa) = page(&mut self.hc);
+        if va == 0 { return None; }
+        let got = self.hc.control(&self.devices[i], setup(0xA3, 0, 0, p as u16, 4), pa);
+        let st = bytes(va, 4);
+        self.hc.dma().give_back(va);
+        (got? >= 4).then(|| u32::from_le_bytes([st[0], st[1], st[2], st[3]]))
+    }
+
+    /// Looks at port `p` of the hub at `addr`: drops what left it, and resets and attaches what came. `first`: the
+    /// hub is new, so what is there came.
+    fn hub_port(&mut self, addr: u8, p: u8, first: bool) {
+        let Some(i) = self.at(addr) else { return };
+        let Some(st) = self.port_status(i, p) else { return };
+        // Take the changes back, or the hub reports them again and again.
+        for bit in 16..=20 { if st & PS_CHANGES & 1 << bit != 0 { self.hc.control(&self.devices[i], setup(0x23, 1, bit, p as u16, 0), 0); } }
+        if !first && st & PS_C_CONNECTION == 0 { return; }
+        let (path, route, depth, root, hub_speed, tt) = { let d = &self.devices[i]; (d.path.clone(), d.route, d.depth(), d.root, d.speed, d.tt) };
+        let child = format!("{}.{}", path, p);
+        if self.unplug(&child) { self.say(format!("hot plug: device removed from port {}", child)); self.changed = true; }
+        // Only devices behind this hub went, and each of those comes after it.
+        if st & PS_CONNECTION == 0 { return; }
+        self.hc.control(&self.devices[i], setup(0x23, 3, 4, p as u16, 0), 0); // SET_FEATURE PORT_RESET
+        let mut st = 0;
+        for _ in 0..20 {
+            delay_ms(10);
+            match self.port_status(i, p) { Some(s) => st = s, None => break }
+            if st & PS_C_RESET != 0 { break; }
         }
+        self.hc.control(&self.devices[i], setup(0x23, 1, 20, p as u16, 0), 0); // CLEAR C_PORT_RESET
+        delay_ms(10); // reset recovery
+        if st & PS_ENABLE == 0 { return self.say(format!("{} hub {}: hub port {}: device did not enable after reset", self.kind, path, p)); }
+        // Behind a SuperSpeed hub everything is SuperSpeed (its bit 9 is port power); others say what it is.
+        let sp = if hub_speed >= Speed::Super { Speed::Super } else if st & PS_LOW != 0 { Speed::Low } else if st & PS_HIGH != 0 { Speed::High } else { Speed::Full };
+        let tt = if sp > Speed::Full { None } else if hub_speed == Speed::High { Some((addr, p)) } else { tt };
+        if tt.is_some() && !H::SPLITS {
+            return self.say(format!("{} port {}: {} device behind a high-speed hub needs split transactions (not supported)", self.kind, child, sp.name()));
+        }
+        let route = route | (p.min(15) as u32) << (4 * depth.min(4));
+        self.attach(Dev::new(sp, child.clone(), root, route, Some((addr, p)), tt));
+        if !first { self.say(format!("hot plug: device connected on port {}", child)); self.changed = true; }
     }
 
     // ------------------------------------------------------------ storage
-    /// One SCSI command; data moves to or from device address `buf`.
-    fn scsi(&mut self, di: usize, cb: &[u8], data_len: u32, buf: u64, out: bool) -> Option<u32> {
-        self.tag = self.tag.wrapping_add(1);
-        let tag = self.tag;
-        let (cbw, cbw_pa) = self.page();
-        if cbw == 0 { return None; }
-        unsafe {
-            let p = cbw as *mut u8;
-            core::ptr::copy_nonoverlapping(b"USBC".as_ptr(), p, 4);
-            core::ptr::write_unaligned((cbw + 4) as *mut u32, tag);
-            core::ptr::write_unaligned((cbw + 8) as *mut u32, data_len);
-            *p.add(12) = if out { 0x00 } else { 0x80 }; // data direction
-            *p.add(14) = cb.len().min(16) as u8;
-            core::ptr::copy_nonoverlapping(cb.as_ptr(), p.add(15), cb.len().min(16));
-        }
-        let mut d = core::mem::replace(&mut self.devices[di], Dev::new(Speed::Full, String::new(), None));
-        let (bi, bo) = (d.bulk_in, d.bulk_out);
-        let mut ok = self.hc.bulk(&mut d, bo, cbw_pa, 31).is_some();
-        let mut got = 0;
-        if ok && data_len > 0 { match self.hc.bulk(&mut d, if out { bo } else { bi }, buf, data_len) { Some(n) => got = n, None => ok = false } }
-        if ok { ok = self.hc.bulk(&mut d, bi, cbw_pa + 512, 13).is_some() && unsafe { *((cbw + 512 + 12) as *const u8) } == 0; }
-        self.devices[di] = d;
-        self.give_back(cbw);
-        if ok { Some(got) } else { None }
-    }
-
-    fn storage_probe(&mut self, di: usize, (va, pa): (u64, u64)) {
-        if self.scsi(di, &[0x12, 0, 0, 0, 36, 0], 36, pa, false).is_some() {
-            let b = bytes(va, 36);
-            self.devices[di].scsi = format!("{} {}", usbcore::ascii(&b[8..16]), usbcore::ascii(&b[16..32]));
-        }
-        // After a reset (plug-in or S3 wake) the first media command gets CHECK CONDITION (unit attention):
-        // read the sense data and retry.
-        for _ in 0..4 {
-            if self.scsi(di, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8, pa, false).is_some() {
-                let b = bytes(va, 8);
-                let last = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64;
-                self.devices[di].capacity = Some((last + 1, u32::from_be_bytes([b[4], b[5], b[6], b[7]])));
-                break;
-            }
-            let _ = self.scsi(di, &[0x03, 0, 0, 0, 18, 0], 18, pa, false);
-            let _ = self.scsi(di, &[0x00, 0, 0, 0, 0, 0], 0, pa, false);
-        }
-        if self.devices[di].capacity.is_none() { self.say(format!("{} address {}: READ CAPACITY failed", self.kind, self.devices[di].addr)); }
-        if self.scsi(di, &[0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0], 512, pa, false).is_some() {
-            let b = bytes(va, 512);
-            self.devices[di].sector0 = Some([b[510], b[511]]);
-        }
-    }
-
-    /// SCSI READ(10)/WRITE(10) of `n` sectors at device address `bp` on the stick at USB address `id`.
+    /// SCSI READ(10)/WRITE(10) of `n` sectors at device address `bp` on the stick at USB address `id`. True when
+    /// the stick moved all of it and says so.
     pub fn rw(&mut self, id: u8, lba: u32, n: u16, bp: u64, write: bool) -> bool {
-        let Some(di) = self.devices.iter().position(|d| d.addr == id && d.role == Role::Storage) else { return false };
-        self.scsi(di, &usbcore::rw10(lba, n, write), n as u32 * 512, bp, write).is_some()
+        let Some(d) = self.devices.iter_mut().find(|d| d.addr == id && d.role == Role::Storage) else { return false };
+        let len = n as u32 * 512;
+        scsi(&mut self.hc, &mut self.tag, d, &usbcore::rw10(lba, n, write), len, bp, write) == Some(len)
     }
 
     pub fn sync(&mut self, id: u8) -> bool {
-        let Some(di) = self.devices.iter().position(|d| d.addr == id && d.role == Role::Storage) else { return false };
-        self.scsi(di, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, 0, false).is_some()
+        let Some(d) = self.devices.iter_mut().find(|d| d.addr == id && d.role == Role::Storage) else { return false };
+        scsi(&mut self.hc, &mut self.tag, d, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, 0, false).is_some()
     }
 
     pub fn sticks(&self) -> Vec<Stick> {
@@ -323,18 +514,44 @@ impl<H: Hc> Bus<H> {
         }).collect()
     }
 
-    // ------------------------------------------------------------ HID
-    /// Completed HID reports as (role, report).
+    // ------------------------------------------------------------ input
+    /// Completed HID reports as (role, report): a keyboard's boot report, a mouse's movement (`sysabi::usb::Motion`).
+    /// Hubs' reports are followed up here.
     pub fn poll(&mut self) -> Vec<(Role, [u8; 8])> {
+        self.hot_plug();
         let mut out = Vec::new();
-        for i in 0..self.devices.len() {
-            if self.devices[i].int_handle == 0 { continue; }
-            let mut d = core::mem::replace(&mut self.devices[i], Dev::new(Speed::Full, String::new(), None));
+        let mut hubs = Vec::new();
+        for d in self.devices.iter_mut().filter(|d| d.int_on) {
+            let mut changed = 0;
             for _ in 0..8 {
-                match self.hc.int_poll(&mut d) { Some(r) => out.push((d.role, r)), None => break }
+                match self.hc.int_poll(d) {
+                    None => break,
+                    Some(Ok(r)) => {
+                        d.int_errors = 0;
+                        if d.hub_ports > 0 { changed |= u16::from_le_bytes([r.b[0], r.b[1]]); }
+                        else if d.role == Role::Mouse {
+                            let m = match &d.pointer { Some(p) => p.read(r.bytes()), None => pointer::boot(r.bytes()) };
+                            if let Some(m) = m { out.push((d.role, m.record())); }
+                        }
+                        else { out.push((d.role, r.first())); }
+                    }
+                    Some(Err(_)) => {
+                        d.int_errors += 1;
+                        if d.int_errors >= INPUT_TRIES {
+                            d.int_on = false;
+                            usbcore::log(&format!("[warn] usb: {} port {}: its input failed {} times in a row; not read any more", self.kind, d.path, INPUT_TRIES));
+                            break;
+                        }
+                        let ep = d.int_ep;
+                        unhalt(&mut self.hc, d, ep);
+                        self.hc.int_resume(d);
+                        break;
+                    }
+                }
             }
-            self.devices[i] = d;
+            if changed != 0 { hubs.push((d.addr, changed)); }
         }
+        for (addr, ports) in hubs { for p in 1..=15 { if ports & 1 << p != 0 { self.hub_port(addr, p, false); } } }
         out
     }
 

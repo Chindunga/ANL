@@ -333,6 +333,8 @@ pub const PROVIDER_VERSION: u64 = 1;
 pub const PROVIDER_DEADLINE_MS: u64 = 3_000;
 /// Attempts before a mechanism is marked failed.
 pub const PROVIDER_TRIES: u32 = 3;
+/// When a request answered [`PROV_BUSY`] goes out again: the kernel counts afresh every second ([`Rate`]).
+pub const BUSY_RETRY_MS: u64 = 1_000;
 /// Most providers the kernel announces.
 pub const PROVIDERS_MAX: usize = 8;
 
@@ -480,11 +482,86 @@ pub fn set_name(dst: &mut [u8; NAME], s: &str) {
     dst[..n].copy_from_slice(&s.as_bytes()[..n]);
 }
 
-/// The text of a name field (printable characters only).
+/// The text of a name field: empty unless every character of it is one a line of a log or status text may hold.
 pub fn name_text(n: &[u8; NAME]) -> &str {
     let end = n.iter().position(|&b| b == 0).unwrap_or(NAME);
     let s = core::str::from_utf8(&n[..end]).unwrap_or("");
-    if s.chars().all(|c| !c.is_control()) { s } else { "" }
+    if s.chars().any(hidden) { "" } else { s }
+}
+
+/// Control characters, and those that end a line, turn its direction or take no room: a client's words with one
+/// could look like another line, or like other words.
+pub fn hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{61c}')
+}
+
+// ---- the kernel's reading of what powerd sends
+
+/// Longest time a sleep may last before the RTC alarm: a week.
+pub const SLEEP_MAX_SECS: u64 = 86_400 * 7;
+
+/// What one [`Out`] record asks of the kernel, every field checked. The kernel acts on nothing else of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Order<'a> {
+    /// The sleep of this token may go ahead. `refused`: powerd said no, which a sleep notice does not ask.
+    Answer { token: u64, refused: bool },
+    Sleep { secs: u64, reason: u64, why: &'a str },
+    Notify { client: u32, phase: u8, seq: u64 },
+    /// `value` as the caller sees it: an error code (positive), or a value that is not an error.
+    Reply { client: u32, ticket: u64, value: Result<u64, u16> },
+    /// `want` is `None` when the values or the mechanisms make no sense: answered [`PROV_INVALID`].
+    Policy { provider: u32, request: u64, generation: u64, mechanisms: u64, want: Option<Observed> },
+    Device { device: u32, request: u64, action: u64, arg: u64 },
+    Shutdown { thermal: bool, why: &'a str },
+    /// The sentence is [`note_render`]'s; `None` when it has none for this.
+    Note { code: u64, arg: u64, subject: &'a str },
+}
+
+impl<'a> Order<'a> {
+    /// `None`: nothing to do (an unknown kind, one this version does not have, or a field out of range).
+    pub fn read(o: &'a Out, version: u32) -> Option<Order<'a>> {
+        let or = |other| match name_text(&o.text) { "" => other, w => w };
+        Some(match o.kind {
+            OUT_ALLOW | OUT_DENY => Order::Answer { token: o.token, refused: o.kind == OUT_DENY },
+            OUT_SLEEP => Order::Sleep { secs: o.b.min(SLEEP_MAX_SECS), reason: o.a.min(REASON_REQUESTED), why: or(reason_text(o.a)) },
+            OUT_NOTIFY if (PHASE_WILL_SLEEP as u64..=PHASE_POWERED_ON_DARK as u64).contains(&o.a) => Order::Notify { client: o.client, phase: o.a as u8, seq: o.b },
+            // Errors are the last 4095 values of a register: a "value" among them is not one.
+            OUT_REPLY => Order::Reply { client: o.client, ticket: o.token, value: if o.a != 0 { Err(o.a.min(4095) as u16) } else if o.b > u64::MAX - 4095 { Err(EINVAL) } else { Ok(o.b) } },
+            OUT_POLICY if version >= 2 => Order::Policy { provider: o.client, request: o.token, generation: o.a, mechanisms: o.b & MECH_ALL,
+                want: Observed::decode(&o.text).filter(|_| o.b & !MECH_ALL == 0) },
+            OUT_SHUTDOWN if version >= 2 && o.a == SHUTDOWN_THERMAL => Order::Shutdown { thermal: true, why: or("critical temperature") },
+            OUT_SHUTDOWN if version >= 2 && o.a == SHUTDOWN_BATTERY => Order::Shutdown { thermal: false, why: or("battery critically low") },
+            OUT_NOTE if version >= 2 => Order::Note { code: o.a, arg: o.b, subject: name_text(&o.text) },
+            OUT_DEVICE if version >= 3 => Order::Device { device: o.client, request: o.token, action: o.a, arg: o.b },
+            _ => return None,
+        })
+    }
+}
+/// "Invalid argument" (`sysabi::Errno::Inval`).
+pub const EINVAL: u16 = 22;
+
+/// How much of what powerd asks for the kernel does in a second. The rest is answered [`PROV_BUSY`] (powerd asks
+/// again, see [`BUSY_RETRY_MS`]) or dropped, and the kernel's log says so once a second at most.
+pub struct Rate { from: u64, work: u32, notes: u32 }
+pub const WORK_PER_SEC: u32 = 16;
+pub const NOTES_PER_SEC: u32 = 2;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn { Go, Busy { first: bool } }
+
+impl Rate {
+    pub const fn new() -> Rate { Rate { from: 0, work: 0, notes: 0 } }
+    fn at(&mut self, now: u64) { if now.saturating_sub(self.from) >= 1000 { *self = Rate { from: now, work: 0, notes: 0 }; } }
+    /// Before each [`Order::Policy`] and [`Order::Device`].
+    pub fn work(&mut self, now: u64) -> Turn {
+        self.at(now);
+        self.work = self.work.saturating_add(1);
+        if self.work <= WORK_PER_SEC { Turn::Go } else { Turn::Busy { first: self.work == WORK_PER_SEC + 1 } }
+    }
+    pub fn note(&mut self, now: u64) -> bool {
+        self.at(now);
+        self.notes = self.notes.saturating_add(1);
+        self.notes <= NOTES_PER_SEC
+    }
 }
 
 pub fn reason_text(r: u64) -> &'static str {

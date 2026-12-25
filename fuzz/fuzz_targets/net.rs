@@ -30,6 +30,10 @@ fuzz_target!(|data: &[u8]| {
         while six.step(dhcp6::Want::Address, now, || Some([1, 2, 3, 0])).0.is_some() { sent += 1; assert!(sent < 4); }
         b = &b[end..];
     }
+    // Given back once: a message that names the server, and nothing is left to give.
+    let had = six.lease().is_some();
+    assert_eq!(six.release(now, [4, 5, 6, 0]).is_some_and(|m| m[..4] == [8, 4, 5, 6] && m.len() > 50), had);
+    assert!(six.lease().is_none() && six.release(now, [0; 4]).is_none());
     for (k, f) in fw.flows() { let _ = filter::Firewall::flow_words(k, f, now); }
     let _ = (x509::names(data), x509::p256_key(data), x509::certificates(data));
     if let Some(k) = x509::rsa_key(data) { let _ = k.verify_pss::<sha2::Sha256>(&[7; 32], &data[data.len().saturating_sub(256)..]); }
