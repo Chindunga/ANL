@@ -50,6 +50,10 @@ pub const BOOT_SETTINGS: &[&str] = &["/aurora/display.conf"];
 pub const BOOT_HEALTH: &str = "/aurora/slots/health";
 /// The boot selector's update history on the boot partition (one line per decision, newest last).
 pub const BOOT_HISTORY: &str = "/aurora/slots/history";
+/// What lies in the A/B slots, and beside them the manifest of a system that is there and that nobody has installed yet:
+/// the boot selector looks at a slot only if its own manifest is in it.
+pub const SLOT_FILES: &[&str] = &["a.efi", "a.man", "b.efi", "b.man", SLOT_NEXT];
+pub const SLOT_NEXT: &str = "next.man";
 /// Saved access rules, one line per volume: `<key> everyone|admin|user:<uid>`.
 pub const VOLUMES_FILE: &str = "/etc/aura/volumes";
 
@@ -481,8 +485,7 @@ impl<D: BlockDevice> Vfs<D> {
     /// Writes the boot selector's trial health proof (`BOOT_HEALTH`) on the read-only boot partition that holds
     /// the A/B slots. Kernel only: no shell call reaches it. Returns the mount's name.
     pub fn write_boot_health(&mut self, data: &[u8]) -> Result<String> {
-        let i = self.mounts.iter_mut().position(|m| m.ro && m.vol.stat("/aurora/slots").is_ok_and(|e| e.dir))
-            .ok_or(FsError::NotFound)?;
+        let i = self.slots()?;
         let v = &mut self.mounts[i].vol;
         if v.read_only() { return Err(FsError::ReadOnly); }
         v.write(BOOT_HEALTH, data, false)?;
@@ -490,11 +493,39 @@ impl<D: BlockDevice> Vfs<D> {
         Ok(self.mounts[i].name.clone())
     }
 
+    /// The read-only boot partition that holds the A/B slots.
+    fn slots(&mut self) -> Result<usize> { self.mounts.iter_mut().position(|m| m.ro && m.vol.stat("/aurora/slots").is_ok_and(|e| e.dir)).ok_or(FsError::NotFound) }
+
+    /// The size of one of `SLOT_FILES`, and what is in it if it is a manifest. Kernel only, as is `write_slot`.
+    pub fn slot(&mut self, name: &str) -> Result<(u64, Vec<u8>)> {
+        if !SLOT_FILES.contains(&name) { return Err(FsError::Denied); }
+        let (i, path) = (self.slots()?, format!("/aurora/slots/{}", name));
+        let v = &mut self.mounts[i].vol;
+        let size = v.stat(&path)?.size;
+        Ok((size, if name.ends_with(".man") && size <= 4096 { v.read(&path)? } else { Vec::new() }))
+    }
+
+    /// Writes one of `SLOT_FILES`, or adds to it, or (with None) removes it: it is on the disk once this returns. The
+    /// caller sees to it that the slot is not the one in use.
+    pub fn write_slot(&mut self, name: &str, data: Option<&[u8]>, append: bool) -> Result<()> {
+        if !SLOT_FILES.contains(&name) { return Err(FsError::Denied); }
+        let (i, path) = (self.slots()?, format!("/aurora/slots/{}", name));
+        let v = &mut self.mounts[i].vol;
+        if v.read_only() { return Err(FsError::ReadOnly); }
+        match data {
+            Some(d) => v.write(&path, d, append)?,
+            None => match v.remove(&path) { Ok(()) | Err(FsError::NotFound) => {}, Err(e) => return Err(e) },
+        }
+        v.sync()
+    }
+
+    /// Free bytes on the partition with the slots.
+    pub fn slots_free(&mut self) -> Result<u64> { let i = self.slots()?; Ok(self.mounts[i].vol.capacity().1) }
+
     /// Reads the boot selector's update history (`BOOT_HISTORY`) from the read-only boot partition that holds the
     /// A/B slots: (mount name, text).
     pub fn boot_history(&mut self) -> Result<(String, Vec<u8>)> {
-        let i = self.mounts.iter_mut().position(|m| m.ro && m.vol.stat("/aurora/slots").is_ok_and(|e| e.dir))
-            .ok_or(FsError::NotFound)?;
+        let i = self.slots()?;
         let data = self.mounts[i].vol.read(BOOT_HISTORY)?;
         Ok((self.mounts[i].name.clone(), data))
     }
@@ -827,3 +858,5 @@ mod tests;
 mod tests_fs;
 #[cfg(test)]
 mod tests_model;
+#[cfg(test)]
+mod tests_cut;

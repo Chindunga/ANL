@@ -4,9 +4,12 @@
 //!
 //! * The FAT is cached sector by sector; dirty sectors are written to every
 //!   FAT copy on [`Volume::sync`], together with the FAT32 FSInfo counters.
-//! * Rewriting a file allocates the new clusters first, writes the data,
-//!   updates the directory entry and only then frees the old chain, so a
-//!   power cut leaves the old contents (plus at worst some lost clusters).
+//! * Rewriting a file allocates the new clusters first, writes the data and
+//!   the FAT, then the directory entry, and only then frees the old chain, with
+//!   a flush between these, so a power cut leaves the old contents or the new
+//!   ones (plus at worst some lost clusters). What is added to a file goes behind
+//!   it. A renamed file has its new entry before it loses the old one.
+//!   `tests_cut.rs` cuts every one of these writes.
 //! * Names are matched case-insensitively, as on every FAT implementation.
 //!   New names that fit 8.3 get a short entry only (with the NT lower-case
 //!   flags); everything else gets long-name entries plus a `BASIS~N` alias.
@@ -504,6 +507,7 @@ impl<S: Sectors> Fat<S> {
                     let zero = vec![0u8; self.cluster_bytes()];
                     let s = self.clus_sec(c);
                     self.wr(s, &zero)?;
+                    self.settle()?;
                     self.set(last, c)?;
                 }
             }
@@ -564,6 +568,45 @@ impl<S: Sectors> Fat<S> {
             i = j;
         }
         Ok(chain.first().copied().unwrap_or(0))
+    }
+
+    /// Everything written so far is on the disk once this returns, and the FAT as it is now. An entry that points to new
+    /// clusters is written after this, and clusters that an entry gave up are free only after that.
+    fn settle(&mut self) -> Result<()> { self.put_fat()?; self.dev.flush() }
+
+    fn put_fat(&mut self) -> Result<()> {
+        for s in core::mem::take(&mut self.dirty) {
+            let b = self.fat[&s].clone();
+            for k in 0..self.nfats as u64 {
+                let sec = self.reserved + k * self.fat_sz + s;
+                if let Err(e) = self.wr(sec, &b) { self.dirty.insert(s); return Err(e); }
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds `data` behind the file of entry `e`: fills its last cluster up and hangs new ones on, and then changes its
+    /// size. What it has is not touched.
+    fn add(&mut self, d: Dir, e: &Ent, data: &[u8]) -> Result<()> {
+        let (size, cb) = (e.size as usize, self.cluster_bytes());
+        let all = size.checked_add(data.len()).and_then(|n| u32::try_from(n).ok()).ok_or(FsError::TooLarge)?;
+        let chain = self.chain(e.clus)?;
+        let last = *chain.get((size - 1) / cb).ok_or(FsError::Corrupt)?;
+        let (fits, more) = data.split_at((size.next_multiple_of(cb) - size).min(data.len()));
+        let new = self.write_chain(more)?;
+        if !fits.is_empty() {
+            // Whole sectors: the first of them has the end of the file in it.
+            let (from, at) = (size % cb / self.bps, size % cb % self.bps);
+            let mut b = vec![0u8; (at + fits.len()).next_multiple_of(self.bps)];
+            let sec = self.clus_sec(last) + from as u64;
+            self.rd(sec, &mut b)?;
+            b[at..at + fits.len()].copy_from_slice(fits);
+            self.wr(sec, &b)?;
+        }
+        self.settle()?;
+        if let Some(extra) = chain.get((size - 1) / cb + 1) { self.free_chain(*extra)?; }
+        if new >= 2 { self.set(last, new)?; self.settle()?; }
+        self.set_entry(d, e.slot, e.clus, all)
     }
 
     fn set_entry(&mut self, d: Dir, slot: usize, clus: u32, size: u32) -> Result<()> {
@@ -656,11 +699,20 @@ impl<S: Sectors> Fat<S> {
             if cut { let last = *c.last().unwrap(); let e = self.eoc(); self.set(last, e)?; fixed.push(String::from("/: root folder chain cut where it broke")); }
             owner.extend(c);
         }
+        // Where each file starts, and its size: a second entry with both the same is the other name of a file whose
+        // renaming was cut off.
+        let mut starts: BTreeMap<u32, (u32, String)> = BTreeMap::new();
         let mut stack = vec![(self.root(), String::new())];
         while let Some((d, base)) = stack.pop() {
             for e in self.entries(d)? {
                 if e.dot() { continue; }
                 let path = format!("{}/{}", base, e.name);
+                if let Some((_, first)) = starts.get(&e.clus).filter(|(size, _)| *size == e.size) {
+                    fixed.push(format!("{}: a second name of {}; removed", path, first));
+                    self.mark_deleted(d, &e)?;
+                    continue;
+                }
+                if e.clus != 0 { starts.insert(e.clus, (e.size, path.clone())); }
                 let (mut chain, cut) = self.sound_chain(e.clus, &owner)?;
                 if e.clus != 0 && chain.is_empty() {
                     if e.dir() { self.mark_deleted(d, &e)?; fixed.push(format!("{}: folder pointed at an unusable cluster; removed", path)); continue; }
@@ -762,6 +814,11 @@ impl<S: Sectors> Volume for Fat<S> {
         let d = self.walk_dir(&parent)?;
         let old = self.lookup(d, &leaf)?;
         if old.as_ref().map(|e| e.dir()).unwrap_or(false) { return Err(FsError::IsDir); }
+        // A FAT12 entry may lie across two sectors, and half of a changed one would be a wrong link.
+        if let (Some(e), true) = (&old, append && self.kind != FatKind::Fat12) {
+            if data.is_empty() { return Ok(()); }
+            if e.size > 0 { return self.add(d, e, data); }
+        }
         let body: Vec<u8> = match (&old, append) {
             (Some(e), true) => { let mut v = self.read_ent(e)?; v.extend_from_slice(data); v }
             _ => data.to_vec(),
@@ -774,12 +831,14 @@ impl<S: Sectors> Volume for Fat<S> {
                 // Not enough room for both copies: give up the old one first.
                 let e = old.as_ref().unwrap();
                 self.set_entry(d, e.slot, 0, 0)?;
+                self.dev.flush()?;
                 self.free_chain(e.clus)?;
                 old_freed = true;
                 self.write_chain(&body)?
             }
             Err(e) => return Err(e),
         };
+        if first >= 2 { self.settle()?; }
         match old {
             Some(e) => {
                 self.set_entry(d, e.slot, first, body.len() as u32)?;
@@ -808,7 +867,7 @@ impl<S: Sectors> Volume for Fat<S> {
         buf[0..32].copy_from_slice(&e1);
         buf[32..64].copy_from_slice(&e2);
         let s = self.clus_sec(c);
-        if let Err(e) = self.wr(s, &buf) { let _ = self.free_chain(c); return Err(e); }
+        if let Err(e) = self.wr(s, &buf).and_then(|_| self.settle()) { let _ = self.free_chain(c); return Err(e); }
         let t = self.sfn([b' '; 11], 0, ATTR_DIR, c, 0);
         if let Err(e) = self.create(d, &leaf, t) { let _ = self.free_chain(c); return Err(e); }
         Ok(())
@@ -834,14 +893,22 @@ impl<S: Sectors> Volume for Fat<S> {
             // Only a change of case of the same entry is allowed.
             if !(td == fd && x.slot == e.slot) { return Err(FsError::Exists); }
         }
-        let saved = self.mark_deleted(fd, &e)?;
-        let tmpl: [u8; 32] = saved[saved.len() - 32..].try_into().unwrap();
-        if let Err(err) = self.create(td, &leaf, tmpl) {
-            // Put the old entry back.
-            let mut rd = self.load_dir(fd)?;
-            rd.data[e.first * 32..(e.slot + 1) * 32].copy_from_slice(&saved);
-            self.store(&rd, e.first, e.slot)?;
-            return Err(err);
+        let tmpl: [u8; 32] = self.load_dir(fd)?.data[e.slot * 32..(e.slot + 1) * 32].try_into().unwrap();
+        match self.create(td, &leaf, tmpl) {
+            // It has both names for a moment, so that a power cut leaves it at least one.
+            Ok(()) => { self.settle()?; self.mark_deleted(fd, &e)?; }
+            // The old name is in the way, being the same in other letters, or the short form of the new one; or there is
+            // no room for both.
+            Err(FsError::Exists | FsError::NoSpace) => {
+                let saved = self.mark_deleted(fd, &e)?;
+                if let Err(err) = self.create(td, &leaf, tmpl) {
+                    let mut rd = self.load_dir(fd)?;
+                    rd.data[e.first * 32..(e.slot + 1) * 32].copy_from_slice(&saved);
+                    self.store(&rd, e.first, e.slot)?;
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
         }
         if e.dir() && td != fd && e.clus >= 2 {
             let dd = self.dotdot(td);
@@ -857,12 +924,8 @@ impl<S: Sectors> Volume for Fat<S> {
 
     fn sync(&mut self) -> Result<()> {
         if self.ro { return Ok(()); }
-        let dirty: Vec<u64> = self.dirty.iter().copied().collect();
-        for s in dirty {
-            let b = self.fat[&s].clone();
-            for k in 0..self.nfats as u64 { let sec = self.reserved + k * self.fat_sz + s; self.wr(sec, &b)?; }
-        }
-        self.dirty.clear();
+        // Clusters are free only once the entry that had them is changed.
+        if !self.dirty.is_empty() { self.dev.flush()?; self.put_fat()?; }
         if self.kind == FatKind::Fat32 && self.fsinfo != 0 {
             let mut fi = vec![0u8; self.bps];
             self.rd(self.fsinfo, &mut fi)?;

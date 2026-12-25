@@ -274,6 +274,17 @@ impl<S: Sectors> ExFat<S> {
         Ok(ch)
     }
 
+    /// Everything written so far is on the disk once this returns, and the bitmap as it is now: before an entry that
+    /// has new clusters is written.
+    fn settle(&mut self) -> Result<()> { self.put_bitmap()?; self.dev.flush() }
+
+    /// Clusters are free only once the entry that had them is changed, on the disk too.
+    fn free_old(&mut self, ch: Chain) -> Result<()> {
+        if ch.first == 0 { return Ok(()); }
+        self.dev.flush()?;
+        self.free_chain(ch)
+    }
+
     fn free_chain(&mut self, ch: Chain) -> Result<()> {
         if ch.first == 0 { return Ok(()); }
         let cl = self.clusters_of(ch)?;
@@ -394,8 +405,9 @@ impl<S: Sectors> ExFat<S> {
         } else {
             let c = self.alloc(1, true)?.first;
             if ch.nofat { for w in cl.windows(2) { self.fat_set(w[0], w[1])?; } }
-            self.fat_set(last, c)?;
             self.fat_set(c, EOC)?;
+            self.settle()?;
+            self.fat_set(last, c)?;
             cl.push(c);
             new.nofat = false;
         }
@@ -410,6 +422,7 @@ impl<S: Sectors> ExFat<S> {
         put64(&mut set, 32 + 24, new.len);
         let c = set_checksum(&set);
         put16(&mut set, 2, c);
+        self.settle()?;
         self.put_entries(pch, node.slot, &set)?;
         Ok(new)
     }
@@ -483,12 +496,13 @@ impl<S: Sectors> Volume for ExFat<S> {
         if old.as_ref().map(|n| n.dir()).unwrap_or(false) { return Err(FsError::IsDir); }
         let body = match (&old, append) { (Some(_), true) => { let mut v = self.read(path)?; v.extend_from_slice(data); v } _ => data.to_vec() };
         let ch = self.write_data(&body)?;
+        if ch.first != 0 { self.settle()?; }
         let r = match &old {
             Some(o) => {
                 let raw = self.read_chain(dch)?;
                 let set = self.entry_set(&o.name, o.attr | ATTR_ARCHIVE, ch, ch.len, Some(Created::of(&raw[o.slot * 32..])))?;
                 if set.len() / 32 != o.count { return Err(FsError::Corrupt); }
-                self.put_entries(dch, o.slot, &set).and_then(|_| self.free_chain(o.chain))
+                self.put_entries(dch, o.slot, &set).and_then(|_| self.free_old(o.chain))
             }
             None => { let set = self.entry_set(&leaf, ATTR_ARCHIVE, ch, ch.len, None)?; self.insert(&parent, &set) }
         };
@@ -503,6 +517,7 @@ impl<S: Sectors> Volume for ExFat<S> {
         if nodes.iter().any(|n| same_name(&n.name, &leaf)) { return Err(FsError::Exists); }
         let mut ch = self.alloc(1, true)?;
         ch.len = self.csize();
+        self.settle()?;
         let set = self.entry_set(&leaf, ATTR_DIR, ch, ch.len, None)?;
         let r = self.insert(&parent, &set);
         if r.is_err() { let _ = self.free_chain(ch); }
@@ -513,7 +528,7 @@ impl<S: Sectors> Volume for ExFat<S> {
         let (dch, n) = self.locate(path)?;
         if n.dir() { let d = self.read_chain(n.chain)?; if !self.parse(&d).is_empty() { return Err(FsError::NotEmpty); } }
         self.delete_set(dch, &n)?;
-        self.free_chain(n.chain)
+        self.free_old(n.chain)
     }
     fn rename(&mut self, from: &str, to: &str) -> Result<()> {
         if self.ro { return Err(FsError::ReadOnly); }
@@ -527,7 +542,14 @@ impl<S: Sectors> Volume for ExFat<S> {
         if let Some(x) = tnodes.iter().find(|x| same_name(&x.name, &tl)) { if !(fnorm.to_lowercase() == tnorm.to_lowercase() && x.slot == n.slot) { return Err(FsError::Exists); } }
         let raw = self.read_chain(sch)?;
         let set = self.entry_set(&tl, n.attr, n.chain, n.valid, Some(Created::of(&raw[n.slot * 32..])))?;
-        // Delete first (so a same-folder rename can reuse the slots), then add.
+        // It has both names for a moment, so that a power cut leaves it at least one; unless there is no room for both.
+        if !same_name(&n.name, &tl) || fnorm.to_lowercase() != tnorm.to_lowercase() {
+            match self.insert(&tp, &set) {
+                Ok(()) => { self.settle()?; let (sch, n) = self.locate(from)?; return self.delete_set(sch, &n); }
+                Err(FsError::NoSpace) => {}
+                Err(e) => return Err(e),
+            }
+        }
         self.delete_set(sch, &n)?;
         if let Err(e) = self.insert(&tp, &set) {
             let mut back = raw[n.slot * 32..(n.slot + n.count) * 32].to_vec();
@@ -539,6 +561,13 @@ impl<S: Sectors> Volume for ExFat<S> {
     }
     fn sync(&mut self) -> Result<()> {
         if self.ro { return Ok(()); }
+        self.settle()
+    }
+    fn restart(&mut self) -> bool { self.dev.restart() }
+    fn check(&mut self) -> Result<Vec<String>> { self.verify() }
+}
+impl<S: Sectors> ExFat<S> {
+    fn put_bitmap(&mut self) -> Result<()> {
         let secs: Vec<usize> = core::mem::take(&mut self.dirty).into_iter().collect();
         let cl = self.clusters_of(Chain { len: self.bitmap_chain.len, ..self.bitmap_chain })?;
         let per = (self.csize() / self.bps) as usize;
@@ -557,8 +586,6 @@ impl<S: Sectors> Volume for ExFat<S> {
             }
             write_at(&mut self.dev, off, &chunk)?;
         }
-        self.dev.flush()
+        Ok(())
     }
-    fn restart(&mut self) -> bool { self.dev.restart() }
-    fn check(&mut self) -> Result<Vec<String>> { self.verify() }
 }
