@@ -67,6 +67,7 @@ mod power;
 mod video;
 mod player;
 mod udrv;
+mod restart;
 mod ublk;
 mod usnd;
 mod uusb;

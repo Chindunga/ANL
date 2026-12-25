@@ -288,11 +288,11 @@ pub fn nic_reset() {
     nic_with(|b| mmio::wr32(b, O_EPOCH, e));
 }
 
-/// Whether the driver has handled the latest reset request.
-pub fn nic_acked() -> bool {
+/// Whether the driver has handled the latest reset request and serves again.
+pub fn nic_back() -> bool {
     use proc::sysabi::nic::*;
     let e = NIC_EPOCH.load(core::sync::atomic::Ordering::Relaxed);
-    nic_with(|b| mmio::rd32(b, O_ACK) == e).unwrap_or(false)
+    nic_with(|b| mmio::rd32(b, O_ACK) == e && mmio::rd32(b, O_READY) == 1).unwrap_or(false)
 }
 
 fn nic_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {

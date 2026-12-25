@@ -16,6 +16,7 @@
 //! the new one reports ready.
 use crate::arch::idt::TICKS;
 use crate::proc::sysabi::blk::*;
+use crate::restart::{Outcome, Wait};
 use alloc::string::String;
 use alloc::vec::Vec;
 use aurafs::{BlockDevice, FsError, BLOCK};
@@ -235,17 +236,18 @@ impl UserBlock {
             return false;
         };
         crate::proc::nudge(pid);
-        while TICKS.load(Ordering::Relaxed) < deadline {
-            if crate::udrv::blk_with(self.bdf, |b, _| rd32(b, O_ACK) == e).unwrap_or(false) { break; }
+        let mut wait = Wait::until(deadline);
+        let end = loop {
+            let (acked, ready) = crate::udrv::blk_with(self.bdf, |b, _| (rd32(b, O_ACK) == e, rd32(b, O_READY) == 1)).unwrap_or((false, false));
+            if let Some(end) = wait.look(acked, ready, TICKS.load(Ordering::Relaxed)) { break end; }
             core::hint::spin_loop();
-        }
-        let (acked, ready) = crate::udrv::blk_with(self.bdf, |b, _| (rd32(b, O_ACK) == e, rd32(b, O_READY) == 1)).unwrap_or((false, false));
+        };
         drop(one);
-        if !(acked && ready) {
+        if end != Outcome::Back {
             crate::serial::write_line(&alloc::format!("[warn] storage: disk {} not restarted: driver pid {} {} after {} ms", self.name, pid,
-                if acked { "answered but is not ready" } else { "did not answer" }, (TICKS.load(Ordering::Relaxed) - t0) * 10));
+                if end == Outcome::NotReady { "answered but is not ready" } else { "did not answer" }, (TICKS.load(Ordering::Relaxed) - t0) * 10));
         }
-        acked && ready
+        end == Outcome::Back
     }
 
     fn check(&self, n: u64, count: u64) -> Result<(), FsError> {

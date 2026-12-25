@@ -809,9 +809,9 @@ impl Hw {
         crate::udrv::nic_reset();
         let ticks = || crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
         let end = ticks() + 500;
-        while !crate::udrv::nic_acked() && ticks() < end { core::hint::spin_loop(); }
+        while !crate::udrv::nic_back() && ticks() < end { core::hint::spin_loop(); }
         let driver = crate::udrv::nic_name().0;
-        if !crate::udrv::nic_acked() { log(format!("[fail] resume: {} driver did not come back", driver)); self.nic = None; return; }
+        if !crate::udrv::nic_back() { log(format!("[fail] resume: {} driver did not come back", driver)); self.nic = None; return; }
         // Where initd supervises netd, the running netd stays (only initd starts one): the adapter was reset
         // under it, so DHCP starts afresh for a lease on whatever network the machine woke up on.
         if crate::proc::init_managed() && previous.service().is_some() {
