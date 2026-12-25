@@ -22,6 +22,7 @@ mod calls;
 mod agents;
 mod pressure;
 mod logkeep;
+mod outring;
 mod stop;
 mod stoprec;
 mod rootfs;

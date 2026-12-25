@@ -89,6 +89,8 @@ const _: () = assert!(sysabi::HEAP_OFFSET + (1u64 << (ASLR_HEAP_BITS + 12)) + sy
 const _: () = assert!(0x18_0000_0000 + (1u64 << (ASLR_MMAP_BITS + 12)) + (16u64 << 30) <= 0x1F_0000_0000);
 const _: () = assert!(0x3C_0000_0000 + (1u64 << (ASLR_TIME_BITS + 12)) < 0x7F_0000_0000 - (1u64 << (ASLR_STACK_BITS + 12)) - (USTACK_PAGES + 1) * 4096);
 const OUT: usize = 8192;
+/// How long (ticks) an unfinished line waits for its end before it is shown as it is, a question for example.
+const UNFINISHED: u64 = 10;
 const REQUEST_MAX: u64 = sysabi::CALL_REQUEST_MAX as u64;
 const REPLY_MAX: u64 = 64 * 1024;
 
@@ -119,6 +121,8 @@ struct Task {
     /// The address space it runs in: a process owns it, its threads name the same one (`thread` is set for them).
     space: Option<SpaceId>, thread: bool,
     out: [u8; OUT], head: usize, tail: usize,
+    /// Where the output ended when it was last looked at, and since when it ends there.
+    ended: (usize, u64),
     /// CPU time in whole ticks, and what is left over in parts of one (`scheduler::TICK`).
     ticks: u64, part: u64, started: u64, code: i64, fault: (u64, u64, u64),
     /// User stack pointer and flags at a fault, and the program image: load bias and its executable span.
@@ -353,6 +357,16 @@ impl Task {
     /// The address space this task runs in: its own, or its process's for a thread.
     fn sp<'a>(&self, all: &'a Spaces) -> Option<&'a Space> { all.get(self.space?) }
     fn sp_mut<'a>(&self, all: &'a mut Spaces) -> Option<&'a mut Space> { all.get_mut(self.space?) }
+    /// The lines it has written and nobody has taken (`outring`).
+    fn take_out(&mut self, now: u64) -> Vec<String> {
+        if self.head == self.tail { return Vec::new(); }
+        if self.ended.0 != self.head { self.ended = (self.head, now); }
+        let mut buf: Vec<u8> = (0..(self.head + OUT - self.tail) % OUT).map(|i| self.out[(self.tail + i) % OUT]).collect();
+        let n = crate::outring::ready(&buf, buf.len() == OUT - 1, self.state == State::Dead || now >= self.ended.1 + UNFINISHED);
+        self.tail = (self.tail + n) % OUT;
+        buf.truncate(n);
+        String::from_utf8_lossy(&buf).split('\n').filter(|l| !l.is_empty()).map(String::from).collect()
+    }
     /// The registers saved when the task last stopped running. Only for a task that is on no CPU (blocked, or not
     /// started yet): a running one has no saved frame, and `rsp` is where an older one was.
     fn frame(&mut self) -> &mut Frame {
@@ -375,7 +389,7 @@ fn text(b: &[u8; 16]) -> String { String::from_utf8_lossy(&b[..b.iter().position
 
 fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
     Task { pid, uid, name: fixed(name), user: fixed(user), ruid: uid, suid: uid, ruser: fixed(user), suser: fixed(user), state: State::Ready, rsp: 0, cr3: paging::kernel_root(), kstack_top: 0,
-        kstack: None, space: None, thread: false, out: [0; OUT], head: 0, tail: 0, ticks: 0, part: 0, io: [0; 4], started: TICKS.load(Ordering::Relaxed), code: 0,
+        kstack: None, space: None, thread: false, out: [0; OUT], head: 0, tail: 0, ended: (0, 0), ticks: 0, part: 0, io: [0; 4], started: TICKS.load(Ordering::Relaxed), code: 0,
         fault: (0, 0, 0), fault_ctx: (0, 0), fault_regs: [0; 15], image: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
         nice: 0, vrun: 0, boost: 0, app: false, appname: [0; 16], agent: false,
         parent: 0, group: pid, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, mem_limit: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
@@ -1308,9 +1322,7 @@ pub fn take_lines(pid: u32) -> Vec<String> {
     without_interrupts(|| {
         let mut lock = SCHED.lock(); let s = &mut *lock;
         let Some(t) = find(&mut s.tasks, pid) else { return Vec::new() };
-        let mut buf = Vec::new();
-        while t.tail != t.head { buf.push(t.out[t.tail]); t.tail = (t.tail + 1) % OUT; }
-        String::from_utf8_lossy(&buf).split('\n').filter(|l| !l.is_empty()).map(String::from).collect()
+        t.take_out(TICKS.load(Ordering::Relaxed))
     })
 }
 
@@ -1388,9 +1400,7 @@ pub fn collect() -> Vec<(u32, u32, String)> {
             let Some(t) = s.tasks[i].as_mut() else { continue };
             if t.idle { continue; }
             if t.head != t.tail && !(t.port && t.state != State::Dead) {
-                let mut buf = Vec::new();
-                while t.tail != t.head { buf.push(t.out[t.tail]); t.tail = (t.tail + 1) % OUT; }
-                for l in String::from_utf8_lossy(&buf).split('\n').filter(|l| !l.is_empty()) { lines.push((t.pid, t.uid, String::from(l))); }
+                for l in t.take_out(now) { lines.push((t.pid, t.uid, l)); }
             }
             if t.state == State::Dead && t.died == 0 { t.died = now; }
             let held = t.parent != 0 && t.parent != u32::MAX && alive.contains(&t.parent) && now < t.died + 3000;
