@@ -14,6 +14,12 @@ truncate -s 256K $T/e2; mke2fs -q -t ext2 -b 1024 -N 32 $T/e2; sel 5 $T/e2 $C/fs
 truncate -s 4M $T/gpt; printf 'label: gpt\nstart=2048, size=1024, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7\n' | sfdisk -q $T/gpt
 mkfs.fat -F 12 --offset 2048 $T/gpt 1024 >/dev/null 2>&1; sel 0 $T/gpt $C/fs_image/gpt
 truncate -s 2M $T/mbr; printf 'label: dos\nstart=2048, size=2048, type=83\n' | sfdisk -q $T/mbr; sel 0 $T/mbr $C/fs_image/mbr
+# ext4 whose journal has something in it: without checksums, so that what is changed in it still counts, and with them.
+for c in ^metadata_csum metadata_csum; do
+  truncate -s 3M $T/j; mkfs.ext4 -q -F -b 1024 -O $c,^resize_inode -J size=1 -N 32 $T/j
+  printf 'write /etc/hostname one\njo%s\njw -b 1500,1501 /etc/passwd\njw -r 1501\njw -b 1600 /etc/passwd\njc\n' "$([ $c = metadata_csum ] && echo ' -c -v 3')" | debugfs -w $T/j >/dev/null 2>&1
+  sel 5 $T/j $C/fs_image/ext4-journal-$c; sel 135 $T/j $C/fs_image/ext4-journal-$c-ro
+done
 for x in ext4:5 ntfs:6 iso9660:7 apfs:9; do n=${x%:*}; gunzip -c vfs/testdata/$n.raw.gz > $T/$n; sel ${x#*:} $T/$n $C/fs_image/$n; sel 0 $T/$n $C/fs_image/$n-scan; done
 cargo run -q --manifest-path fuzz/Cargo.toml --example aurafs_seed -- $T/aura; sel 8 $T/aura $C/fs_image/aurafs
 # Packages, lists, units, drivers.

@@ -29,7 +29,7 @@ Y = yes, R = read only, – = not supported (the operation fails cleanly, see be
 | Full-disk encryption around it | Y | Y | – | – | – | – | – | – | – |
 | Compression | Y (lz4, zstd) | Y | – | – | – | – | – (compressed files refused) | – | – (compressed files refused) |
 | Snapshots, reflinks | – | Y | – | – | – | – | – | – | – |
-| Crash consistency of Aurora's writes | Journal, copy-on-write | Journal, copy-on-write | Ordered: new clusters, then the entry, then the old chain freed | Ordered | Ordered, not journaled | – | – | – | – |
+| Crash consistency of Aurora's writes | Journal, copy-on-write | Journal, copy-on-write | Ordered, with a flush between: new clusters and the FAT, then the entry, then the old chain freed | The same, with the bitmap | Its own journal: each change whole or absent | – | – | – | – |
 | Check (`check`) | Y | Y | Y | Y | Y | Y | Y | Y | Y |
 | Repair | Y (`check repair`) | – | Y | – | – | – | – | – | – |
 | TRIM of free space (`disk trim`) | Y | – | – | – | – | – | – | – | – |
@@ -39,7 +39,21 @@ Y = yes, R = read only, – = not supported (the operation fails cleanly, see be
 Notes:
 
 - ext4 is writable only with extents and without bigalloc, quotas, meta_bg, encryption, casefolding or inline
-  data; a volume with any of these, or whose journal needs recovery, is mounted read-only and `volumes` says why.
+  data; a volume with any of these is mounted read-only and `volumes` says why.
+- ext4's journal: Aurora writes every change to the volume's structures through it as one record (`vfs/src/jbd2.rs`, the
+  format of Linux's jbd2): file data first, then the record, then its commit block, each flushed, and only then the
+  blocks where they belong. A volume that Linux or Aurora was cut off from is put right at the mount, with the files
+  Linux had marked as deleted while still in use. Mounted read-only, or ext3, it is read through the journal and nothing
+  is written. What is free is counted from the group descriptors at each mount, as Linux brings the counts in the
+  superblock up to date only when it is done. The journal stays open between changes and is closed by `sync`, eject and
+  shutdown; a disk taken out without that is recovered by the next system. A journal on another disk, a damaged one, or
+  one with fast commits in it leaves the volume read-only. An ext4 volume without a journal is written in an order that
+  keeps files whole; some space may be lost until `e2fsck`.
+- When a write to an ext4 volume fails halfway, the volume is read again from the disk before anything else is done
+  with it, so the change is there or not, as after a cut.
+- FAT and exFAT: after a power cut, or a stick pulled out, each file is the old one or the new one. At worst some space is
+  lost until a repair, and right after a rename both names may be there. Tested by cutting the power after every single
+  write (`vfs/src/tests_cut.rs`). A drive that says it has flushed and has not is outside this.
 - NTFS files that are compressed or encrypted, and APFS files that are compressed, cannot be read; the rest of the
   volume can.
 - AuraFS v4 drops access lists, extended attributes and quotas, which v3 has. See AURAFS.md, "Feature interplay".

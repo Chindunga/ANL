@@ -826,10 +826,16 @@ def make_boot8_disks():
     for f in (EXT4, NTFS, EXFAT, ISO):
         if os.path.exists(f): os.remove(f)
     t = "target/b8src"; subprocess.run(["rm", "-rf", t]); os.makedirs(t + "/Documents/Recipes")
-    open(t + "/Read me.txt", "w").write("Made on Linux by mkfs.ext4. AuroraOS reads and writes this ext4 volume.\n")
+    now = "Made on Linux by mkfs.ext4. AuroraOS reads and writes this ext4 volume.\n"
+    open(t + "/Read me.txt", "w").write("x" * len(now))
     open(t + "/Documents/Recipes/sadza.md", "w").write("# Sadza\nWhite maize meal, water, patience.\n")
     for i in range(300): open(f"{t}/Documents/note {i:03}.txt", "w").write(f"note {i}\n")   # indexed (htree) folder
     sh(f"truncate -s 64M {EXT4} && mkfs.ext4 -q -F -L 'Linux Home' -d {t} {EXT4}")
+    # As if Linux had been cut off: what the file says is only in the journal yet.
+    open("target/b8-block", "w").write(now.ljust(4096, "\0"))
+    block = sh(f"debugfs -R 'blocks \"/Read me.txt\"' {EXT4}").stdout.strip()
+    sh(f"printf 'jo -c -v 3\\njw -b {block} target/b8-block\\njc\\n' | debugfs -w {EXT4}")
+    if "needs_recovery" not in sh(f"dumpe2fs -h {EXT4}").stdout: failures.append("boot8: the ext4 volume's journal is empty")
     sh(f"truncate -s 16M {NTFS} && mkntfs -q -F -Q -L 'Windows Data' {NTFS}")
     open("target/b8-win.txt", "w").write("Written on the host by ntfs-3g. AuroraOS reads NTFS.\n")
     sh(f"ntfscp -q {NTFS} target/b8-win.txt 'From Windows.txt'")
@@ -931,6 +937,10 @@ def boot8():
     if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("[fail] in boot8 serial log")
     q.quit()
     # Independent checks on the host.
+    # Aurora was cut off as well: what it changed last is in the journal, for whoever comes next.
+    if "needs_recovery" not in sh(f"dumpe2fs -h {EXT4}").stdout: failures.append("boot8: AuroraOS did not write ext4 through the journal")
+    r = sh(f"e2fsck -E journal_only -fy {EXT4}")
+    if "recovering journal" not in r.stdout + r.stderr: failures.append("boot8: e2fsck found no journal to recover: " + r.stdout + r.stderr)
     r = sh(f"e2fsck -fn {EXT4}"); print("host e2fsck -fn:", r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr.strip())
     if r.returncode != 0: failures.append("e2fsck after AuroraOS edits: " + r.stdout + r.stderr)
     c = sh(f"debugfs -R 'cat \"/Documents/From Aurora.txt\"' {EXT4}").stdout; print("host debugfs cat:", c.strip())

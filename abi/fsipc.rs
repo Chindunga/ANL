@@ -58,7 +58,7 @@ pub const OP_WRITE: u32 = 5; // payload: path; a = 1 to append. Writes the data 
 pub const OP_MKDIR: u32 = 6;
 pub const OP_REMOVE: u32 = 7;
 pub const OP_RENAME: u32 = 8;
-pub const OP_SYNC: u32 = 9;
+pub const OP_SYNC: u32 = 9; // a: 1 after a change, 0 to close the volume too
 pub const OP_CHECK: u32 = 10; // answer: problems, one a line
 pub const OP_REPAIR: u32 = 11; // answer: changes, one a line
 pub const OP_CLOCK: u32 = 12; // a = seconds since 1970; minutes the local clocks are ahead of UTC (i32)

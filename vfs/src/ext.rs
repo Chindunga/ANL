@@ -11,17 +11,21 @@
 //! metadata checksum is kept (`metadata_csum`: superblock, group
 //! descriptors, bitmaps, inodes, directory blocks, extent blocks) or the
 //! older `gdt_csum`. New data is written to new blocks before the inode
-//! points at it, then the old blocks are freed. Limits, refused cleanly:
-//! * The journal is not used for Aurora's own writes (they are ordered,
-//!   not journaled), and a volume whose journal needs recovery is mounted
-//!   read-only.
+//! points at it, then the old blocks are freed. What a change does to the
+//! volume's own structures goes through the journal (jbd2.rs) as one
+//! record, so after a power cut it is there as a whole or not at all, and a
+//! volume that Linux or Aurora was cut off from is put right at the mount.
+//! A volume without a journal is written in an order that keeps each file
+//! whole. Limits, refused cleanly:
+//! * A journal on another disk, or with fast commits still in it.
 //! * Adding a name to a hashed (htree) folder turns that folder back into a
 //!   plain linear one first; Linux and `e2fsck` both accept this.
 //! * Volumes using bigalloc, quotas, meta_bg, encryption, casefolding or
 //!   inline data are read-only. ext2/ext3 volumes (no extents) are read-only.
-use crate::util::{crc16, crc32c, le16, le32, parts, put16, put32, read_at, same_name, split, valid_name, write_at};
+use crate::util::{crc16, crc32c, held, le16, le32, parts, put16, put32, read_at, same_name, split, valid_name, write_at};
+use crate::jbd2::{self, Journal};
 use crate::{Entry, FsError, Result, Sectors, Volume};
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -41,6 +45,7 @@ const MAX_LEN: u64 = 32768;
 
 // feature bits
 const C_HAS_JOURNAL: u32 = 0x4;
+const C_ORPHAN_FILE: u32 = 0x1000;
 const I_FILETYPE: u32 = 0x2;
 const I_RECOVER: u32 = 0x4;
 const I_JOURNAL_DEV: u32 = 0x8;
@@ -62,7 +67,10 @@ const R_HUGE_FILE: u32 = 0x8;
 const R_GDT_CSUM: u32 = 0x10;
 const R_DIR_NLINK: u32 = 0x20;
 const R_EXTRA_ISIZE: u32 = 0x40;
+const R_BIGALLOC: u32 = 0x200;
 const R_METADATA_CSUM: u32 = 0x400;
+/// There may be files in the orphan file: Linux sets it while it uses the volume.
+const R_ORPHANS: u32 = 0x10000;
 const READ_INCOMPAT: u32 = I_FILETYPE | I_RECOVER | I_META_BG | I_EXTENTS | I_64BIT | I_MMP | I_FLEX_BG | I_EA_INODE | I_CSUM_SEED | I_LARGEDIR | I_INLINE | I_CASEFOLD;
 const WRITE_INCOMPAT: u32 = I_FILETYPE | I_EXTENTS | I_64BIT | I_FLEX_BG | I_CSUM_SEED | I_LARGEDIR;
 const WRITE_RO: u32 = R_SPARSE | R_LARGE_FILE | R_BTREE_DIR | R_HUGE_FILE | R_GDT_CSUM | R_DIR_NLINK | R_EXTRA_ISIZE | R_METADATA_CSUM;
@@ -118,58 +126,364 @@ pub struct Ext<S: Sectors> {
     ro: bool,
     why_ro: &'static str,
     clock: u64,
-    dirty_groups: BTreeSet<u32>,
-    sb_dirty: bool,
+    want_ro: bool,
+    /// A write failed halfway: what is in memory may not be what is on the disk.
+    stale: bool,
+    log: Option<Journal>,
+    /// On a volume that is only read and whose journal was not empty: the blocks to read from there instead.
+    in_log: BTreeMap<u64, (u64, bool)>,
+    /// The change being made: its blocks of metadata, and the group descriptors and the superblock as they were.
+    changed: BTreeMap<u64, Vec<u8>>,
+    old_groups: BTreeMap<u32, Vec<u8>>,
+    old_sb: Option<Vec<u8>>,
 }
 
 impl<S: Sectors> Ext<S> {
-    pub fn mount(mut dev: S, want_ro: bool) -> Result<Self> {
-        let sb = read_at(&mut dev, 1024, 1024)?;
-        if le16(&sb, 56) != 0xEF53 { return Err(FsError::BadMagic); }
-        let (compat, incompat, ro_compat) = (le32(&sb, 92), le32(&sb, 96), le32(&sb, 100));
-        if incompat & !READ_INCOMPAT != 0 || incompat & I_JOURNAL_DEV != 0 { return Err(FsError::Unsupported); }
-        let bs = 1024u64 << le32(&sb, 24);
-        if bs > 65536 { return Err(FsError::Unsupported); }
-        let bpg = le32(&sb, 32);
-        let ipg = le32(&sb, 40);
-        let rev = le32(&sb, 76);
-        let isz = if rev == 0 { 128 } else { le16(&sb, 88) as usize };
-        let dsz = if incompat & I_64BIT != 0 { (le16(&sb, 254) as usize).max(32) } else { 32 };
-        let blocks = le32(&sb, 4) as u64 | if incompat & I_64BIT != 0 { (le32(&sb, 0x150) as u64) << 32 } else { 0 };
-        let first_data = le32(&sb, 20) as u64;
-        if bpg == 0 || ipg == 0 || blocks <= first_data { return Err(FsError::Corrupt); }
-        // An inode and a group descriptor each fit in a block.
-        if isz < 128 || isz as u64 > bs || dsz as u64 > bs { return Err(FsError::Corrupt); }
-        if blocks.checked_mul(bs).is_none_or(|n| n > dev.sector_count() * 512) { return Err(FsError::Corrupt); }
-        let groups = ((blocks - first_data + bpg as u64 - 1) / bpg as u64) as u32;
-        let csum = ro_compat & R_METADATA_CSUM != 0;
-        let seed = if incompat & I_CSUM_SEED != 0 { le32(&sb, 0x270) } else { crc32c(!0, &sb[104..120]) };
-        if csum && crc32c(!0, &sb[..0x3FC]) != le32(&sb, 0x3FC) { return Err(FsError::Corrupt); }
-        let name = if incompat & (I_EXTENTS | I_64BIT | I_FLEX_BG) != 0 || ro_compat & (R_HUGE_FILE | R_METADATA_CSUM | R_EXTRA_ISIZE) != 0 { "ext4" }
-            else if compat & C_HAS_JOURNAL != 0 { "ext3" } else { "ext2" };
-        let mut fs = Ext { dev, bs, sb, gdt: Vec::new(), groups, bpg, ipg, isz, dsz, first_data, blocks, compat, incompat, ro_compat, seed, name,
-            ro: want_ro, why_ro: if want_ro { "mounted read-only" } else { "" }, clock: 0, dirty_groups: BTreeSet::new(), sb_dirty: false };
-        // Group descriptor table.
-        let per = (bs as usize / dsz) as u32;
-        let nblk = (groups + per - 1) / per;
-        let first_meta = if incompat & I_META_BG != 0 { le32(&fs.sb, 0x104) } else { u32::MAX };
-        let mut gdt = Vec::with_capacity(nblk as usize * bs as usize);
-        for i in 0..nblk {
-            let at = if i < first_meta { first_data + 1 + i as u64 } else {
-                let g = i * per;
-                fs.group_first(g) + fs.has_super(g) as u64
-            };
-            gdt.extend(fs.block(at)?);
-        }
-        fs.gdt = gdt;
-        let why = if fs.ro { fs.why_ro }
-            else if incompat & I_RECOVER != 0 { "the journal needs recovery (mount it on Linux once)" }
-            else if incompat & I_EXTENTS == 0 { "ext2/ext3 volumes are read-only in AuroraOS" }
-            else if incompat & !WRITE_INCOMPAT != 0 { "uses features Aurora does not write (inline data, meta_bg, casefold, MMP)" }
-            else if ro_compat & !WRITE_RO != 0 { "uses features Aurora does not write (bigalloc, quota, orphans present)" }
-            else { "" };
-        if !why.is_empty() { fs.ro = true; fs.why_ro = why; }
+    pub fn mount(dev: S, want_ro: bool) -> Result<Self> {
+        let mut fs = Ext { dev, bs: 1024, sb: Vec::new(), gdt: Vec::new(), groups: 0, bpg: 0, ipg: 0, isz: 0, dsz: 0, first_data: 0, blocks: 0,
+            compat: 0, incompat: 0, ro_compat: 0, seed: 0, name: "", ro: want_ro, why_ro: "", clock: 0, want_ro, stale: false, log: None,
+            in_log: BTreeMap::new(), changed: BTreeMap::new(), old_groups: BTreeMap::new(), old_sb: None };
+        fs.load()?;
         Ok(fs)
+    }
+
+    /// Reads what the volume is from the disk: at the mount, and again when a write failed halfway.
+    fn load(&mut self) -> Result<()> {
+        self.log = None;
+        self.in_log.clear();
+        self.forget();
+        self.sb = read_at(&mut self.dev, 1024, 1024)?;
+        self.read_super()?;
+        self.read_groups()?;
+        // A cut between the two sectors of the superblock leaves one that does not add up. The group descriptors have
+        // checksums of their own, made from what the superblock says: if all of them hold, only the counts can be wrong.
+        let torn = !self.super_holds();
+        if torn && !self.geometry_holds() { return Err(FsError::Corrupt); }
+        self.ro = true;
+        self.why_ro = if self.want_ro { "mounted read-only" }
+            else if self.incompat & I_EXTENTS == 0 { "ext2/ext3 volumes are read-only in AuroraOS" }
+            else if self.incompat & !(WRITE_INCOMPAT | I_RECOVER) != 0 { "uses features Aurora does not write (inline data, meta_bg, casefold, MMP)" }
+            else if self.ro_compat & !(WRITE_RO | R_ORPHANS) != 0 { "uses features Aurora does not write (bigalloc, quota)" }
+            else { "" };
+        if self.compat & C_HAS_JOURNAL != 0 { self.open_log()?; }
+        let wrong = self.recount();
+        if self.why_ro.is_empty() {
+            self.ro = false;
+            if wrong { self.old_sb = Some(self.sb.clone()); }
+            if self.change(|fs| fs.settle()).is_err() {
+                (self.ro, self.why_ro) = (true, "files that were deleted while in use are still to be cleaned up (mount it on Linux once)");
+            }
+        }
+        self.stale = false;
+        // Nothing of what the mount itself wrote is left open.
+        if self.log.as_ref().is_some_and(|l| l.live) { self.sync()?; }
+        Ok(())
+    }
+
+    /// Takes over what the superblock in `self.sb` says of the volume.
+    fn read_super(&mut self) -> Result<()> {
+        let sb = &self.sb;
+        if le16(sb, 56) != 0xEF53 { return Err(FsError::BadMagic); }
+        let (compat, incompat, ro_compat) = (le32(sb, 92), le32(sb, 96), le32(sb, 100));
+        if incompat & !READ_INCOMPAT != 0 || incompat & I_JOURNAL_DEV != 0 || le32(sb, 24) > 6 { return Err(FsError::Unsupported); }
+        let bs = 1024u64 << le32(sb, 24);
+        let (bpg, ipg) = (le32(sb, 32), le32(sb, 40));
+        let isz = if le32(sb, 76) == 0 { 128 } else { le16(sb, 88) as usize };
+        let dsz = if incompat & I_64BIT != 0 { (le16(sb, 254) as usize).max(32) } else { 32 };
+        let blocks = le32(sb, 4) as u64 | if incompat & I_64BIT != 0 { (le32(sb, 0x150) as u64) << 32 } else { 0 };
+        let first_data = le32(sb, 20) as u64;
+        if bpg == 0 || ipg == 0 || blocks <= first_data { return Err(FsError::Corrupt); }
+        // An inode and a group descriptor each fit in a block, and so do a group's bitmaps.
+        if isz < 128 || isz as u64 > bs || dsz as u64 > bs || ipg as u64 > bs * 8 || bpg as u64 > bs * 8 && ro_compat & R_BIGALLOC == 0 { return Err(FsError::Corrupt); }
+        if blocks.checked_mul(bs).is_none_or(|n| n > self.dev.sector_count() * 512) { return Err(FsError::Corrupt); }
+        let groups = u32::try_from((blocks - first_data).div_ceil(bpg as u64)).map_err(|_| FsError::Corrupt)?;
+        if ipg.checked_mul(groups).is_none() { return Err(FsError::Corrupt); }
+        self.seed = if incompat & I_CSUM_SEED != 0 { le32(sb, 0x270) } else { crc32c(!0, &sb[104..120]) };
+        self.name = if incompat & (I_EXTENTS | I_64BIT | I_FLEX_BG) != 0 || ro_compat & (R_HUGE_FILE | R_METADATA_CSUM | R_EXTRA_ISIZE) != 0 { "ext4" }
+            else if compat & C_HAS_JOURNAL != 0 { "ext3" } else { "ext2" };
+        (self.compat, self.incompat, self.ro_compat) = (compat, incompat, ro_compat);
+        (self.bs, self.groups, self.bpg, self.ipg, self.isz, self.dsz, self.first_data, self.blocks) = (bs, groups, bpg, ipg, isz, dsz, first_data, blocks);
+        Ok(())
+    }
+    fn super_sum(&self) -> u32 { crc32c(!0, &self.sb[..0x3FC]) }
+    fn super_holds(&self) -> bool { !self.csum() || self.super_sum() == le32(&self.sb, 0x3FC) }
+
+    fn read_groups(&mut self) -> Result<()> {
+        let per = (self.bs as usize / self.dsz) as u32;
+        let nblk = self.groups.div_ceil(per);
+        let first_meta = if self.incompat & I_META_BG != 0 { le32(&self.sb, 0x104) } else { u32::MAX };
+        let mut gdt = Vec::with_capacity(held(&self.dev, nblk as u64 * self.bs)?);
+        for i in 0..nblk {
+            let at = if i < first_meta { self.first_data + 1 + i as u64 } else {
+                let g = i * per;
+                self.group_first(g) + self.has_super(g) as u64
+            };
+            gdt.extend(self.block(at)?);
+        }
+        self.gdt = gdt;
+        Ok(())
+    }
+
+    /// Whether every group descriptor's checksum holds, and the copy of the superblock in the next group, if there is a
+    /// good one, says the same of everything that does not change while the volume is used.
+    fn geometry_holds(&mut self) -> bool {
+        if (0..self.groups).any(|g| self.gd_checksum(g) != le16(self.gd(g), 0x1E)) { return false; }
+        if self.groups < 2 || !self.has_super(1) { return true; }
+        let at = self.group_first(1) * self.bs;
+        let Ok(copy) = read_at(&mut self.dev, at, 1024) else { return false };
+        if le16(&copy, 56) != 0xEF53 || crc32c(!0, &copy[..0x3FC]) != le32(&copy, 0x3FC) { return true; }
+        let same = |o: usize, but: u32| le32(&copy, o) & !but == le32(&self.sb, o) & !but;
+        [0, 4, 20, 24, 32, 40, 76, 92, 104, 108, 112, 116, 0xE0, 0x150].iter().all(|&o| same(o, 0)) && same(96, I_RECOVER) && same(100, R_ORPHANS)
+            && le16(&copy, 88) == le16(&self.sb, 88) && le16(&copy, 254) == le16(&self.sb, 254)
+    }
+    /// Counts what is free from the group descriptors: Linux brings the counts in the superblock up to date only when it
+    /// is done with a volume. Returns whether they were wrong, or the superblock's checksum was.
+    fn recount(&mut self) -> bool {
+        let (mut blocks, mut inodes) = (0u64, 0u64);
+        let before = self.sb.clone();
+        for g in 0..self.groups { blocks += self.free_blocks_in(g) as u64; inodes += self.free_inodes_in(g) as u64; }
+        put32(&mut self.sb, 12, blocks as u32);
+        if let Some(h) = self.free_hi() { put32(&mut self.sb, h, (blocks >> 32) as u32); }
+        put32(&mut self.sb, 16, inodes as u32);
+        if self.csum() { let c = self.super_sum(); put32(&mut self.sb, 0x3FC, c); }
+        self.sb != before
+    }
+
+    // ---- the journal
+    /// Opens the journal. What it holds is copied to where it belongs; on a volume that is only read it is read from
+    /// the journal instead.
+    fn open_log(&mut self) -> Result<()> {
+        let inum = le32(&self.sb, 0xE0);
+        let give_up = |fs: &mut Self, why| { if fs.why_ro.is_empty() { fs.why_ro = why; } };
+        if inum == 0 { give_up(self, "its journal is on another disk"); return Ok(()); }
+        let n = self.inode(inum)?;
+        let runs: Vec<_> = self.map(&n)?.into_iter().filter(|r| r.3 && r.1.checked_add(r.2).is_some_and(|e| e <= self.blocks)).map(|r| (r.0, r.1, r.2)).collect();
+        let Some(&(0, at, _)) = runs.first() else { give_up(self, "its journal is damaged (check it on Linux)"); return Ok(()) };
+        let sb = read_at(&mut self.dev, at * self.bs, jbd2::SUPER)?;
+        let mut log = match Journal::open(sb, self.bs, runs) { Ok(l) => l, Err(why) => { give_up(self, why); return Ok(()) } };
+        let found = match log.scan(self.blocks, &mut |b| self.block(b))? { Ok(f) => f, Err(why) => { give_up(self, why); return Ok(()) } };
+        let marked = self.incompat & I_RECOVER != 0;
+        if !self.why_ro.is_empty() {
+            if marked { self.in_log = found.home; }
+        } else {
+            // Without the mark, what is in the log was in its place already.
+            if marked {
+                let mut some = BTreeMap::new();
+                for (&home, &(at, escaped)) in &found.home {
+                    some.insert(home, Journal::plain(self.block(at)?, escaped));
+                    if some.len() == 64 { self.put_home(core::mem::take(&mut some))?; }
+                }
+                self.put_home(some)?;
+                self.dev.flush()?;
+            }
+            let started = log.started();
+            let empty = log.emptied(&found);
+            if started { write_at(&mut self.dev, at * self.bs, &empty)?; self.dev.flush()?; }
+        }
+        if marked {
+            // The superblock and the descriptors may have been in it.
+            let (b, o) = self.super_place();
+            self.sb = self.block(b)?[o..o + 1024].to_vec();
+            self.read_super()?;
+            self.read_groups()?;
+            if self.why_ro.is_empty() {
+                self.recount();
+                self.mark_log(false)?;
+                self.dev.flush()?;
+            }
+        }
+        self.log = Some(log);
+        Ok(())
+    }
+
+    /// The block that the superblock is in, and where in it.
+    fn super_place(&self) -> (u64, usize) { if self.bs == 1024 { (1, 0) } else { (0, 1024) } }
+    /// Says in the superblock, on the disk, whether the journal has to be read after a cut.
+    fn mark_log(&mut self, used: bool) -> Result<()> {
+        // What a change has made of the superblock so far is not written yet.
+        let now = core::mem::take(&mut self.sb);
+        self.sb = self.old_sb.clone().unwrap_or_else(|| now.clone());
+        let set = |sb: &mut Vec<u8>| { let f = le32(sb, 96); put32(sb, 96, if used { f | I_RECOVER } else { f & !I_RECOVER }); };
+        set(&mut self.sb);
+        if self.csum() { let c = self.super_sum(); put32(&mut self.sb, 0x3FC, c); }
+        let r = write_at(&mut self.dev, 1024, &self.sb);
+        let written = core::mem::replace(&mut self.sb, now);
+        if self.old_sb.is_some() { self.old_sb = Some(written); set(&mut self.sb); } else { self.sb = written; }
+        self.incompat = le32(&self.sb, 96);
+        r
+    }
+
+    /// Runs `f`, which changes the volume in memory, and writes all of it, so that after a cut all of it is there or
+    /// nothing. When `f` fails nothing has changed. (Without a journal the steps are written in an order that keeps the
+    /// files whole: see `step`.)
+    fn change<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.ro { return Err(FsError::ReadOnly); }
+        let r = f(self).and_then(|v| self.commit().map(|()| v));
+        if r.is_err() { self.undo(); }
+        r
+    }
+    fn forget(&mut self) { self.changed.clear(); self.old_groups.clear(); self.old_sb = None; }
+    fn undo(&mut self) {
+        for (g, old) in core::mem::take(&mut self.old_groups) { let o = g as usize * self.dsz; self.gdt[o..o + old.len()].copy_from_slice(&old); }
+        if let Some(sb) = self.old_sb.take() { self.sb = sb; }
+        self.changed.clear();
+    }
+
+    /// Between two steps of a change on a volume without a journal: what the first did is on the disk before anything
+    /// of the second. With a journal all steps are one.
+    fn step(&mut self) -> Result<()> {
+        if self.log.is_some() { return Ok(()); }
+        self.commit()?;
+        self.dev.flush()
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        if self.changed.is_empty() && self.old_groups.is_empty() && self.old_sb.is_none() { return Ok(()); }
+        self.seal()?;
+        if self.log.as_ref().is_some_and(|l| !l.fits(self.changed.len()).0) { return Err(FsError::TooLarge); }
+        // From here on the disk may have some of it. If a write fails, what it has is read again.
+        self.stale = true;
+        self.put_change()?;
+        self.stale = false;
+        self.forget();
+        Ok(())
+    }
+
+    /// Adds the changed group descriptors and the superblock to the change.
+    fn seal(&mut self) -> Result<()> {
+        let per = self.bs as usize / self.dsz;
+        let groups: Vec<u32> = self.old_groups.keys().copied().collect();
+        for &g in &groups {
+            if self.ro_compat & (R_GDT_CSUM | R_METADATA_CSUM) != 0 { let c = self.gd_checksum(g); let o = g as usize * self.dsz; put16(&mut self.gdt, o + 0x1E, c); }
+        }
+        for i in groups.iter().map(|&g| g as usize / per).collect::<BTreeSet<_>>() {
+            let s = i * self.bs as usize;
+            let data = self.gdt[s..s + self.bs as usize].to_vec();
+            self.put_block(self.first_data + 1 + i as u64, data)?;
+        }
+        if self.old_sb.is_some() {
+            if self.log.is_some() { let f = le32(&self.sb, 96) | I_RECOVER; put32(&mut self.sb, 96, f); }
+            if self.clock != 0 { put32(&mut self.sb, 48, self.clock as u32); }
+            if self.csum() { let c = self.super_sum(); put32(&mut self.sb, 0x3FC, c); }
+            let (b, o) = self.super_place();
+            let mut block = self.block(b)?;
+            block[o..o + 1024].copy_from_slice(&self.sb);
+            self.changed.insert(b, block);
+        }
+        Ok(())
+    }
+
+    fn put_change(&mut self) -> Result<()> {
+        let Some(mut log) = self.log.take() else { let c = core::mem::take(&mut self.changed); return self.put_home(c) };
+        let r = self.put_logged(&mut log);
+        self.log = Some(log);
+        r
+    }
+    fn put_logged(&mut self, log: &mut Journal) -> Result<()> {
+        let sb_at = log.place(0)? * self.bs;
+        if !log.live {
+            let sb = log.begin(self.incompat & I_64BIT != 0, self.csum()).ok_or(FsError::Unsupported)?;
+            write_at(&mut self.dev, sb_at, &sb)?;
+            self.dev.flush()?;
+            self.mark_log(true)?;
+            self.dev.flush()?;
+        } else if !log.fits(self.changed.len()).1 {
+            // What the log holds is in its place once the disk has written it: then its room can be used again.
+            self.dev.flush()?;
+            write_at(&mut self.dev, sb_at, &log.renew())?;
+            self.dev.flush()?;
+        }
+        let (blocks, commit) = log.record(&self.changed, self.clock)?;
+        self.put_home(blocks.into_iter().collect())?;
+        // The files' own data was written before and is on the disk with this.
+        self.dev.flush()?;
+        write_at(&mut self.dev, commit.0 * self.bs, &commit.1)?;
+        self.dev.flush()?;
+        let c = core::mem::take(&mut self.changed);
+        self.put_home(c)
+    }
+    /// Before `runs` are written as file data: if the log would put back what they held before, it is emptied.
+    fn release_log(&mut self, runs: &[(u64, u64)]) -> Result<()> {
+        let Some(log) = self.log.as_mut().filter(|l| l.live && runs.iter().any(|&(s, c)| l.held.range(s..s + c).next().is_some())) else { return Ok(()) };
+        self.dev.flush()?;
+        let (at, sb) = (log.place(0)? * self.bs, log.renew());
+        // If this fails the log still holds them.
+        if let Err(e) = write_at(&mut self.dev, at, &sb).and_then(|()| self.dev.flush()) { self.stale = true; return Err(e); }
+        Ok(())
+    }
+    /// Writes blocks where they belong, neighbours together.
+    fn put_home(&mut self, blocks: BTreeMap<u64, Vec<u8>>) -> Result<()> {
+        let mut run: (u64, Vec<u8>) = (0, Vec::new());
+        for (b, data) in blocks {
+            if run.1.is_empty() || run.0 + run.1.len() as u64 / self.bs != b || run.1.len() >= 1 << 20 {
+                if !run.1.is_empty() { write_at(&mut self.dev, run.0 * self.bs, &run.1)?; }
+                run = (b, Vec::new());
+            }
+            run.1.extend(data);
+        }
+        if run.1.is_empty() { Ok(()) } else { write_at(&mut self.dev, run.0 * self.bs, &run.1) }
+    }
+
+    /// After a write that failed halfway the disk is read again, before anything else is done with it.
+    fn awake(&mut self) -> Result<()> { if self.stale { self.load() } else { Ok(()) } }
+
+    // ---- what Linux leaves when it is cut off
+    /// Finishes what was cut off: files that were deleted while programs had them open, and files being shortened.
+    fn settle(&mut self) -> Result<()> {
+        let mut next = le32(&self.sb, 0xE8);
+        for _ in 0..self.ipg * self.groups {
+            if next == 0 { break; }
+            next = self.settle_inode(next)?;
+        }
+        if le32(&self.sb, 0xE8) != 0 { put32(self.sb_mut(), 0xE8, 0); }
+        if self.ro_compat & R_ORPHANS == 0 { return Ok(()); }
+        if self.compat & C_ORPHAN_FILE != 0 {
+            let f = self.inode(le32(&self.sb, 0x280))?;
+            let end = self.bs as usize - 8;
+            for b in self.map(&f)?.into_iter().flat_map(|(_, p, c, _)| p..p + c) {
+                let mut blk = self.block(b)?;
+                if le32(&blk, end) != 0x0B10_CA04 { return Err(FsError::Corrupt); }
+                let mut any = false;
+                for o in (0..end).step_by(4) { let ino = le32(&blk, o); if ino != 0 { self.settle_inode(ino)?; put32(&mut blk, o, 0); any = true; } }
+                if !any { continue; }
+                if self.csum() { let c = crc32c(crc32c(self.inode_seed(&f), &b.to_le_bytes()), &blk[..end]); put32(&mut blk, end + 4, c); }
+                self.put_block(b, blk)?;
+            }
+        }
+        self.ro_compat &= !R_ORPHANS;
+        let f = self.ro_compat;
+        put32(self.sb_mut(), 100, f);
+        Ok(())
+    }
+    /// One of them. Returns the number that its deletion time stood for: the next in the list.
+    fn settle_inode(&mut self, ino: u32) -> Result<u32> {
+        let mut n = self.inode(ino)?;
+        let next = le32(&n.raw, 0x14);
+        if n.links() == 0 { self.delete_inode(&mut n)?; return Ok(next); }
+        put32(&mut n.raw, 0x14, 0);
+        let keep = n.size().div_ceil(self.bs);
+        let old = self.map(&n)?;
+        if n.flags() & FL_EXTENTS != 0 && old.iter().any(|r| r.0 + r.2 > keep) {
+            let tree = self.tree_blocks(&n)?;
+            let left: Vec<_> = old.iter().filter(|r| r.0 < keep).map(|r| (r.0, r.1, r.2.min(keep - r.0), r.3)).collect();
+            self.set_extents(&mut n, &left)?;
+            let cut = old.iter().map(|r| { let k = keep.saturating_sub(r.0).min(r.2); (r.1 + k, r.2 - k) }).chain(tree.into_iter().map(|b| (b, 1)));
+            self.free_runs(&cut.collect::<Vec<_>>())?;
+        }
+        self.put_inode(&mut n)?;
+        Ok(next)
+    }
+    /// Gives back all that an inode without a name has, and the inode.
+    fn delete_inode(&mut self, n: &mut Inode) -> Result<()> {
+        self.release(n)?;
+        self.release_attrs(n)?;
+        // A deletion time below the inode count reads as an orphan-list link to e2fsck. Without a clock,
+        // use the last time the volume was written or mounted (mkfs sets both).
+        let floor = le32(&self.sb, 0x30).max(le32(&self.sb, 0x2C)).max(le32(&self.sb, 0) + 1);
+        put32(&mut n.raw, 0x14, (self.clock as u32).max(floor));
+        self.stamp(n, true);
+        self.put_inode(n)?;
+        self.free_inode(n.ino, n.is_dir())
     }
 
     /// Why the volume is read-only ("" if writable).
@@ -181,17 +495,36 @@ impl<S: Sectors> Ext<S> {
 
     fn block(&mut self, b: u64) -> Result<Vec<u8>> {
         if b >= self.blocks { return Err(FsError::Corrupt); }
-        read_at(&mut self.dev, b * self.bs, self.bs as usize)
+        if let Some(d) = self.changed.get(&b) { return Ok(d.clone()); }
+        let (at, escaped) = self.in_log.get(&b).copied().unwrap_or((b, false));
+        Ok(Journal::plain(read_at(&mut self.dev, at * self.bs, self.bs as usize)?, escaped))
     }
-    fn put_block(&mut self, b: u64, data: &[u8]) -> Result<()> {
+    /// Blocks `b..b + n`, which are a file's data.
+    fn blocks_of_file(&mut self, b: u64, n: u64) -> Result<Vec<u8>> {
+        if b.checked_add(n).is_none_or(|e| e > self.blocks) { return Err(FsError::Corrupt); }
+        let len = held(&self.dev, n * self.bs)?;
+        let mut v = read_at(&mut self.dev, b * self.bs, len)?;
+        let moved: Vec<u64> = self.in_log.range(b..b + n).map(|(k, _)| *k).collect();
+        for k in moved { let (o, d) = (((k - b) * self.bs) as usize, self.block(k)?); v[o..o + d.len()].copy_from_slice(&d); }
+        Ok(v)
+    }
+    /// Makes `data` the contents of block `b` with the change that is being made.
+    fn put_block(&mut self, b: u64, data: Vec<u8>) -> Result<()> {
         if self.ro { return Err(FsError::ReadOnly); }
         if b >= self.blocks || b == 0 && self.first_data == 0 { return Err(FsError::Corrupt); }
-        write_at(&mut self.dev, b * self.bs, data)
+        self.changed.insert(b, data);
+        Ok(())
     }
 
     // ---- group descriptors
     fn gd(&self, g: u32) -> &[u8] { let o = g as usize * self.dsz; &self.gdt[o..o + self.dsz] }
-    fn gd_mut(&mut self, g: u32) -> &mut [u8] { self.dirty_groups.insert(g); let o = g as usize * self.dsz; let d = self.dsz; &mut self.gdt[o..o + d] }
+    fn gd_mut(&mut self, g: u32) -> &mut [u8] {
+        let (o, d) = (g as usize * self.dsz, self.dsz);
+        let r = &mut self.gdt[o..o + d];
+        self.old_groups.entry(g).or_insert_with(|| r.to_vec());
+        r
+    }
+    fn sb_mut(&mut self) -> &mut [u8] { self.old_sb.get_or_insert_with(|| self.sb.clone()); &mut self.sb }
     fn gd64(&self, g: u32, lo: usize, hi: usize) -> u64 {
         let d = self.gd(g);
         le32(d, lo) as u64 | if self.dsz >= 64 { (le32(d, hi) as u64) << 32 } else { 0 }
@@ -238,13 +571,16 @@ impl<S: Sectors> Ext<S> {
     }
     fn inode(&mut self, ino: u32) -> Result<Inode> {
         let at = self.inode_loc(ino)?;
+        let (b, o) = (at / self.bs, (at % self.bs) as usize);
+        if b >= self.blocks { return Err(FsError::Corrupt); }
+        if self.changed.contains_key(&b) || self.in_log.contains_key(&b) { let d = self.block(b)?; return Ok(Inode { ino, raw: d[o..o + self.isz].to_vec() }); }
         Ok(Inode { ino, raw: read_at(&mut self.dev, at, self.isz)? })
     }
+    /// What the checksums of an inode's own blocks begin with.
+    fn inode_seed(&self, n: &Inode) -> u32 { crc32c(crc32c(self.seed, &n.ino.to_le_bytes()), &n.generation().to_le_bytes()) }
     fn inode_csum(&self, n: &Inode) -> u32 {
         let r = &n.raw;
-        let mut c = crc32c(self.seed, &n.ino.to_le_bytes());
-        c = crc32c(c, &n.generation().to_le_bytes());
-        c = crc32c(c, &r[..0x7C]);
+        let mut c = crc32c(self.inode_seed(n), &r[..0x7C]);
         c = crc32c(c, &[0, 0]);
         c = crc32c(c, &r[0x7E..128]);
         if self.isz > 128 {
@@ -266,8 +602,10 @@ impl<S: Sectors> Ext<S> {
             if self.isz > 128 && le16(&n.raw, 0x80) >= 4 { put16(&mut n.raw, 0x82, (c >> 16) as u16); }
         }
         let at = self.inode_loc(n.ino)?;
-        if self.ro { return Err(FsError::ReadOnly); }
-        write_at(&mut self.dev, at, &n.raw)
+        let (b, o) = (at / self.bs, (at % self.bs) as usize);
+        let mut blk = self.block(b)?;
+        blk[o..o + self.isz].copy_from_slice(&n.raw);
+        self.put_block(b, blk)
     }
 
     // ---- file block mapping: (logical, physical, count, initialized)
@@ -380,7 +718,7 @@ impl<S: Sectors> Ext<S> {
             let start = l * self.bs;
             if start >= size { continue; }
             let len = (c * self.bs).min(size - start) as usize;
-            let chunk = read_at(&mut self.dev, p * self.bs, ((len as u64 + self.bs - 1) / self.bs * self.bs) as usize)?;
+            let chunk = self.blocks_of_file(p, (len as u64).div_ceil(self.bs))?;
             out[start as usize..start as usize + len].copy_from_slice(&chunk[..len]);
         }
         Ok(out)
@@ -452,9 +790,9 @@ impl<S: Sectors> Ext<S> {
     fn sb_add(&mut self, off_lo: usize, off_hi: Option<usize>, delta: i64) {
         let cur = le32(&self.sb, off_lo) as u64 | off_hi.map(|h| (le32(&self.sb, h) as u64) << 32).unwrap_or(0);
         let v = (cur as i64 + delta).max(0) as u64;
-        put32(&mut self.sb, off_lo, v as u32);
-        if let Some(h) = off_hi { put32(&mut self.sb, h, (v >> 32) as u32); }
-        self.sb_dirty = true;
+        let sb = self.sb_mut();
+        put32(sb, off_lo, v as u32);
+        if let Some(h) = off_hi { put32(sb, h, (v >> 32) as u32); }
     }
     fn free_hi(&self) -> Option<usize> { if self.incompat & I_64BIT != 0 { Some(0x158) } else { None } }
 
@@ -475,9 +813,9 @@ impl<S: Sectors> Ext<S> {
         for k in 0..self.groups {
             if need == 0 { break; }
             let g = (goal + k) % self.groups;
-            if self.free_blocks_in(g) == 0 || self.gflags(g) & BG_BLOCK_UNINIT != 0 { continue; }
+            if self.free_blocks_in(g) == 0 { continue; }
             let bb = self.block_bitmap(g);
-            let mut bmp = self.block(bb)?;
+            let Some(mut bmp) = self.blocks_used(g)? else { continue };
             let count = self.group_blocks(g);
             let mut got = 0u32;
             let mut i = 0u32;
@@ -491,16 +829,34 @@ impl<S: Sectors> Ext<S> {
                 i += 1;
             }
             if got > 0 {
-                self.put_block(bb, &bmp)?;
                 self.bitmap_csum_set(g, &bmp, false);
-                let f = self.free_blocks_in(g) - got;
+                self.put_block(bb, bmp)?;
+                self.set_gflags(g, !BG_BLOCK_UNINIT);
+                let f = self.free_blocks_in(g).saturating_sub(got);
                 self.set_gd16(g, 0xC, 0x2C, f);
                 let hi = self.free_hi();
                 self.sb_add(12, hi, -(got as i64));
             }
         }
-        if need > 0 { let r = runs.clone(); self.free_runs(&r)?; return Err(FsError::NoSpace); }
+        if need > 0 { return Err(FsError::NoSpace); }
         Ok(runs)
+    }
+
+    fn set_gflags(&mut self, g: u32, keep: u16) { let f = self.gflags(g); if f & keep != f { put16(self.gd_mut(g), 0x12, f & keep); } }
+    /// Which blocks of a group are used. A group that nothing was ever stored in has no bitmap on the disk yet, only what
+    /// `mkfs` put there, which follows from the layout. None: it does not add up, so the group is left alone.
+    fn blocks_used(&mut self, g: u32) -> Result<Option<Vec<u8>>> {
+        if self.gflags(g) & BG_BLOCK_UNINIT == 0 || self.ro_compat & (R_GDT_CSUM | R_METADATA_CSUM) == 0 { return self.block(self.block_bitmap(g)).map(Some); }
+        let (first, count) = (self.group_first(g), self.group_blocks(g) as u64);
+        let mut bmp = vec![0u8; self.bs as usize];
+        let mut set = |from: u64, n: u64| for b in from.max(first)..from.saturating_add(n).min(first + count) { let i = (b - first) as usize; bmp[i / 8] |= 1 << (i % 8); };
+        if self.has_super(g) { set(first, 1 + (self.gdt.len() as u64 / self.bs) + le16(&self.sb, 0xCE) as u64); }
+        set(self.block_bitmap(g), 1);
+        set(self.inode_bitmap(g), 1);
+        set(self.inode_table(g), (self.ipg as u64 * self.isz as u64).div_ceil(self.bs));
+        if count - bmp.iter().map(|b| b.count_ones() as u64).sum::<u64>() != self.free_blocks_in(g) as u64 { return Ok(None); }
+        for i in count as usize..bmp.len() * 8 { bmp[i / 8] |= 1 << (i % 8); }
+        Ok(Some(bmp))
     }
 
     fn free_runs(&mut self, runs: &[(u64, u64)]) -> Result<()> {
@@ -514,11 +870,13 @@ impl<S: Sectors> Ext<S> {
         }
         for (g, bits) in by_group {
             let bb = self.block_bitmap(g);
+            // Nothing in a group without a bitmap was ever given out.
+            if self.gflags(g) & BG_BLOCK_UNINIT != 0 { continue; }
             let mut bmp = self.block(bb)?;
             let mut freed = 0u32;
             for i in bits { let m = 1u8 << (i % 8); if bmp[(i / 8) as usize] & m != 0 { bmp[(i / 8) as usize] &= !m; freed += 1; } }
-            self.put_block(bb, &bmp)?;
             self.bitmap_csum_set(g, &bmp, false);
+            self.put_block(bb, bmp)?;
             let f = self.free_blocks_in(g) + freed;
             self.set_gd16(g, 0xC, 0x2C, f);
             let hi = self.free_hi();
@@ -531,22 +889,34 @@ impl<S: Sectors> Ext<S> {
         let first_ino = if le32(&self.sb, 76) == 0 { 11 } else { le32(&self.sb, 84) };
         for k in 0..self.groups {
             let g = (goal + k) % self.groups;
-            if self.free_inodes_in(g) == 0 || self.gflags(g) & BG_INODE_UNINIT != 0 { continue; }
+            if self.free_inodes_in(g) == 0 { continue; }
             let ib = self.inode_bitmap(g);
-            let mut bmp = self.block(ib)?;
+            let fresh = self.gflags(g) & BG_INODE_UNINIT != 0 && self.ro_compat & (R_GDT_CSUM | R_METADATA_CSUM) != 0;
+            let mut bmp = if fresh {
+                // As with the blocks. Linux wants the group's blocks set up too once it has a file.
+                let Some(used) = self.blocks_used(g)? else { continue };
+                if self.gflags(g) & BG_BLOCK_UNINIT != 0 {
+                    self.bitmap_csum_set(g, &used, false);
+                    self.put_block(self.block_bitmap(g), used)?;
+                }
+                self.set_gflags(g, !(BG_INODE_UNINIT | BG_BLOCK_UNINIT));
+                let mut b = vec![0u8; self.bs as usize];
+                for i in self.ipg as usize..b.len() * 8 { b[i / 8] |= 1 << (i % 8); }
+                b
+            } else { self.block(ib)? };
             for i in 0..self.ipg {
                 let ino = g * self.ipg + i + 1;
                 if ino < first_ino { continue; }
                 if bmp[(i / 8) as usize] & (1 << (i % 8)) != 0 { continue; }
                 bmp[(i / 8) as usize] |= 1 << (i % 8);
-                self.put_block(ib, &bmp)?;
                 self.bitmap_csum_set(g, &bmp, true);
+                self.put_block(ib, bmp)?;
                 let f = self.free_inodes_in(g) - 1;
                 self.set_gd16(g, 0xE, 0x2E, f);
                 if dir { let u = self.gd16(g, 0x10, 0x30) + 1; self.set_gd16(g, 0x10, 0x30, u); }
                 if self.ro_compat & (R_GDT_CSUM | R_METADATA_CSUM) != 0 {
                     let unused = self.gd16(g, 0x1C, 0x32);
-                    if i + 1 > self.ipg - unused { self.set_gd16(g, 0x1C, 0x32, self.ipg - (i + 1)); }
+                    if i + 1 > self.ipg.saturating_sub(unused) { self.set_gd16(g, 0x1C, 0x32, self.ipg - (i + 1)); }
                 }
                 self.sb_add(16, None, -1);
                 return Ok(ino);
@@ -560,8 +930,8 @@ impl<S: Sectors> Ext<S> {
         let ib = self.inode_bitmap(g);
         let mut bmp = self.block(ib)?;
         bmp[(i / 8) as usize] &= !(1 << (i % 8));
-        self.put_block(ib, &bmp)?;
         self.bitmap_csum_set(g, &bmp, true);
+        self.put_block(ib, bmp)?;
         let f = self.free_inodes_in(g) + 1;
         self.set_gd16(g, 0xE, 0x2E, f);
         if dir { let u = self.gd16(g, 0x10, 0x30).saturating_sub(1); self.set_gd16(g, 0x10, 0x30, u); }
@@ -569,46 +939,18 @@ impl<S: Sectors> Ext<S> {
         Ok(())
     }
 
-    fn flush_meta(&mut self) -> Result<()> {
-        if self.ro { return Ok(()); }
-        let groups: Vec<u32> = core::mem::take(&mut self.dirty_groups).into_iter().collect();
-        let per = self.bs as usize / self.dsz;
-        let mut blocks = BTreeSet::new();
-        for g in groups {
-            if self.ro_compat & (R_GDT_CSUM | R_METADATA_CSUM) != 0 {
-                let c = self.gd_checksum(g);
-                let o = g as usize * self.dsz;
-                put16(&mut self.gdt, o + 0x1E, c);
-            }
-            blocks.insert(g as usize / per);
-        }
-        for i in blocks {
-            let at = self.first_data + 1 + i as u64;
-            let s = i * self.bs as usize;
-            let data = self.gdt[s..s + self.bs as usize].to_vec();
-            self.put_block(at, &data)?;
-        }
-        if self.sb_dirty {
-            put32(&mut self.sb, 48, self.clock as u32);
-            if self.csum() { let c = crc32c(!0, &self.sb[..0x3FC]); put32(&mut self.sb, 0x3FC, c); }
-            let sb = self.sb.clone();
-            write_at(&mut self.dev, 1024, &sb)?;
-            self.sb_dirty = false;
-        }
-        Ok(())
-    }
-
     // ---- extents
-    fn extent_entries(runs: &[(u64, u64, u64)]) -> Vec<[u8; 12]> {
-        // (logical, physical, len) split to 32768-block extents.
+    fn extent_entries(runs: &[(u64, u64, u64, bool)]) -> Vec<[u8; 12]> {
+        // (logical, physical, len, written) split to extents of 32768 blocks, or one less if nothing was written there yet.
         let mut v = Vec::new();
-        for &(l, p, c) in runs {
+        for &(l, p, c, written) in runs {
+            let (max, mark) = if written { (MAX_LEN, 0) } else { (MAX_LEN - 1, MAX_LEN) };
             let mut done = 0;
             while done < c {
-                let n = (c - done).min(MAX_LEN);
+                let n = (c - done).min(max);
                 let mut e = [0u8; 12];
                 put32(&mut e, 0, (l + done) as u32);
-                put16(&mut e, 4, n as u16);
+                put16(&mut e, 4, (n + mark) as u16);
                 put16(&mut e, 6, ((p + done) >> 32) as u16);
                 put32(&mut e, 8, (p + done) as u32);
                 v.push(e);
@@ -621,15 +963,12 @@ impl<S: Sectors> Ext<S> {
     fn ext_tail(&self, n: &Inode, blk: &mut [u8], max: usize) {
         if !self.csum() { return; }
         let at = 12 + max * 12;
-        let mut c = crc32c(self.seed, &n.ino.to_le_bytes());
-        c = crc32c(c, &n.generation().to_le_bytes());
-        c = crc32c(c, &blk[..at]);
+        let c = crc32c(self.inode_seed(n), &blk[..at]);
         put32(blk, at, c);
     }
 
-    /// Points inode `n` at `runs` (logical, physical, len); returns the
-    /// extent-tree blocks it allocated. i_blocks is set from data + tree.
-    fn set_extents(&mut self, n: &mut Inode, runs: &[(u64, u64, u64)]) -> Result<Vec<u64>> {
+    /// Points inode `n` at `runs` (logical, physical, len, written). i_blocks is set from data, tree and attributes.
+    fn set_extents(&mut self, n: &mut Inode, runs: &[(u64, u64, u64, bool)]) -> Result<()> {
         let ents = Self::extent_entries(runs);
         let mut ib = [0u8; 60];
         put16(&mut ib, 0, EXT_MAGIC);
@@ -653,7 +992,7 @@ impl<S: Sectors> Ext<S> {
                 put16(&mut blk, 4, max as u16);
                 for (i, e) in chunk.iter().enumerate() { blk[12 + i * 12..24 + i * 12].copy_from_slice(e); }
                 self.ext_tail(n, &mut blk, max);
-                self.put_block(blocks[li], &blk)?;
+                self.put_block(blocks[li], blk)?;
                 let idx = &mut ib[12 + li * 12..24 + li * 12];
                 idx[0..4].copy_from_slice(&chunk[0][0..4]);
                 put32(idx, 4, blocks[li] as u32);
@@ -664,11 +1003,30 @@ impl<S: Sectors> Ext<S> {
         n.raw[0x28..0x28 + 60].copy_from_slice(&ib);
         let fl = (n.flags() | FL_EXTENTS) & !(FL_INLINE | FL_HUGE);
         put32(&mut n.raw, 0x20, fl);
-        let data: u64 = runs.iter().map(|r| r.2).sum::<u64>() + tree.len() as u64;
+        let data: u64 = runs.iter().map(|r| r.2).sum::<u64>() + tree.len() as u64 + (Self::attr_block(n) != 0) as u64;
         let sectors = data * (self.bs / 512);
         put32(&mut n.raw, 0x1C, sectors as u32);
         put16(&mut n.raw, 0x74, (sectors >> 32) as u16);
-        Ok(tree)
+        Ok(())
+    }
+
+    /// The block that an inode's extended attributes are in, 0 if they fit beside it.
+    fn attr_block(n: &Inode) -> u64 { le32(&n.raw, 0x68) as u64 | (le16(&n.raw, 0x76) as u64) << 32 }
+    /// Gives up a deleted file's share of its attribute block, which files with the same attributes have together.
+    fn release_attrs(&mut self, n: &Inode) -> Result<()> {
+        let b = Self::attr_block(n);
+        if b == 0 { return Ok(()); }
+        let mut blk = self.block(b)?;
+        if le32(&blk, 0) != 0xEA02_0000 { return Err(FsError::Corrupt); }
+        let left = le32(&blk, 4).saturating_sub(1);
+        if left == 0 { return self.free_runs(&[(b, 1)]); }
+        put32(&mut blk, 4, left);
+        if self.csum() {
+            put32(&mut blk, 16, 0);
+            let c = crc32c(crc32c(self.seed, &b.to_le_bytes()), &blk);
+            put32(&mut blk, 16, c);
+        }
+        self.put_block(b, blk)
     }
 
     fn release(&mut self, n: &Inode) -> Result<()> {
@@ -678,10 +1036,11 @@ impl<S: Sectors> Ext<S> {
         self.free_runs(&runs)
     }
 
-    fn write_data(&mut self, goal: u32, data: &[u8]) -> Result<Vec<(u64, u64, u64)>> {
+    fn write_data(&mut self, goal: u32, data: &[u8]) -> Result<Vec<(u64, u64, u64, bool)>> {
         let nb = (data.len() as u64 + self.bs - 1) / self.bs;
         if nb == 0 { return Ok(Vec::new()); }
         let runs = self.alloc_blocks(nb, goal)?;
+        self.release_log(&runs)?;
         let mut l = 0u64;
         let mut out = Vec::new();
         for &(p, c) in &runs {
@@ -689,8 +1048,8 @@ impl<S: Sectors> Ext<S> {
             let e = (((l + c) * self.bs) as usize).min(data.len());
             let mut chunk = data[s..e].to_vec();
             chunk.resize((c * self.bs) as usize, 0);
-            if let Err(er) = write_at(&mut self.dev, p * self.bs, &chunk) { let _ = self.free_runs(&runs); return Err(er); }
-            out.push((l, p, c));
+            write_at(&mut self.dev, p * self.bs, &chunk)?;
+            out.push((l, p, c, true));
             l += c;
         }
         Ok(out)
@@ -725,9 +1084,7 @@ impl<S: Sectors> Ext<S> {
         put16(blk, bs - 8, 12);
         blk[bs - 6] = 0;
         blk[bs - 5] = 0xDE;
-        let mut c = crc32c(self.seed, &dir.ino.to_le_bytes());
-        c = crc32c(c, &dir.generation().to_le_bytes());
-        c = crc32c(c, &blk[..bs - 12]);
+        let c = crc32c(self.inode_seed(dir), &blk[..bs - 12]);
         put32(blk, bs - 4, c);
     }
     fn usable(&self) -> usize { self.bs as usize - if self.csum() { 12 } else { 0 } }
@@ -750,7 +1107,7 @@ impl<S: Sectors> Ext<S> {
                 if ino == 0 && rl >= u { for x in blk.iter_mut() { *x = 0; } put16(&mut blk, 4, u as u16); } else { continue; }
             }
             self.dir_tail(dir, &mut blk);
-            self.put_block(*b, &blk)?;
+            self.put_block(*b, blk)?;
         }
         let fl = dir.flags() & !FL_INDEX;
         put32(&mut dir.raw, 0x20, fl);
@@ -781,27 +1138,29 @@ impl<S: Sectors> Ext<S> {
                     if used == 0 { put(&mut blk, o, rl); }
                     else { put16(&mut blk, o + 4, used as u16); put(&mut blk, o + used, rl - used); }
                     self.dir_tail(dir, &mut blk);
-                    self.put_block(*b, &blk)?;
-                    return Ok(());
+                    return self.put_block(*b, blk);
                 }
                 o += rl;
             }
         }
         // No room: add a block to the folder.
-        let mut runs: Vec<(u64, u64, u64)> = self.map(dir)?.into_iter().map(|(l, p, c, _)| (l, p, c)).collect();
+        let mut runs = self.map(dir)?;
         let nl = (dir.size() + self.bs - 1) / self.bs;
         let goal = (dir.ino - 1) / self.ipg;
         let nbk = self.alloc_blocks(1, goal)?[0].0;
         let mut blk = vec![0u8; self.bs as usize];
         put(&mut blk, 0, u);
         self.dir_tail(dir, &mut blk);
-        self.put_block(nbk, &blk)?;
-        match runs.last_mut() { Some(r) if r.0 + r.2 == nl && r.1 + r.2 == nbk => r.2 += 1, _ => runs.push((nl, nbk, 1)) }
+        self.put_block(nbk, blk)?;
+        match runs.last_mut() { Some(r) if r.0 + r.2 == nl && r.1 + r.2 == nbk => r.2 += 1, _ => runs.push((nl, nbk, 1, true)) }
         let old_tree = self.tree_blocks(dir)?;
         self.set_extents(dir, &runs)?;
-        if !old_tree.is_empty() { let t: Vec<(u64, u64)> = old_tree.into_iter().map(|b| (b, 1)).collect(); self.free_runs(&t)?; }
         dir.set_size((nl + 1) * self.bs);
-        self.put_inode(dir)
+        self.step()?;
+        self.put_inode(dir)?;
+        if old_tree.is_empty() { return Ok(()); }
+        self.step()?;
+        self.free_runs(&old_tree.into_iter().map(|b| (b, 1)).collect::<Vec<_>>())
     }
 
     fn remove_entry(&mut self, dir: &mut Inode, e: &DirEnt) -> Result<()> {
@@ -810,11 +1169,9 @@ impl<S: Sectors> Ext<S> {
             Some(p) => { let rl = le16(&blk, p + 4) + le16(&blk, e.off + 4); put16(&mut blk, p + 4, rl); }
             None => put32(&mut blk, e.off, 0),
         }
-        if dir.flags() & FL_INDEX != 0 && self.csum() {
-            // Leaves of a hashed folder carry the same tail as linear blocks.
-        }
+        // Leaves of a hashed folder carry the same tail as linear blocks.
         self.dir_tail(dir, &mut blk);
-        self.put_block(e.block, &blk)
+        self.put_block(e.block, blk)
     }
 
     fn set_dotdot(&mut self, dir: &Inode, parent: u32) -> Result<()> {
@@ -823,7 +1180,7 @@ impl<S: Sectors> Ext<S> {
         let o = le16(&blk, 4) as usize;
         put32(&mut blk, o, parent);
         self.dir_tail(dir, &mut blk);
-        self.put_block(b, &blk)
+        self.put_block(b, blk)
     }
 
     fn bump_links(&mut self, n: &mut Inode, delta: i32) {
@@ -831,19 +1188,20 @@ impl<S: Sectors> Ext<S> {
         n.set_links(if self.ro_compat & R_DIR_NLINK != 0 && l >= 65000 { 1 } else { l.max(0) as u16 });
     }
 
-    fn check_writable(&self) -> Result<()> { if self.ro { Err(FsError::ReadOnly) } else { Ok(()) } }
+    fn check_writable(&mut self) -> Result<()> { self.awake()?; if self.ro { Err(FsError::ReadOnly) } else { Ok(()) } }
 
     /// Light consistency check: checksums and free counts.
     pub fn verify(&mut self) -> Result<Vec<String>> {
         let mut bad = Vec::new();
-        if self.csum() && crc32c(!0, &self.sb[..0x3FC]) != le32(&self.sb, 0x3FC) { bad.push(String::from("superblock checksum")); }
+        if !self.super_holds() { bad.push(String::from("superblock checksum")); }
         let mut free_b = 0u64;
         let mut free_i = 0u64;
         for g in 0..self.groups {
             if self.ro_compat & (R_GDT_CSUM | R_METADATA_CSUM) != 0 && self.gd_checksum(g) != le16(self.gd(g), 0x1E) { bad.push(format!("group {} descriptor checksum", g)); }
             free_b += self.free_blocks_in(g) as u64;
             free_i += self.free_inodes_in(g) as u64;
-            if self.gflags(g) & BG_BLOCK_UNINIT == 0 {
+            // With bigalloc a bit stands for several blocks.
+            if self.gflags(g) & BG_BLOCK_UNINIT == 0 && self.ro_compat & R_BIGALLOC == 0 {
                 let bb = self.block_bitmap(g);
                 let bmp = self.block(bb)?;
                 let count = self.group_blocks(g);
@@ -876,6 +1234,7 @@ impl<S: Sectors> Volume for Ext<S> {
     fn set_clock(&mut self, epoch: u64, _: i32) { self.clock = epoch; }
 
     fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
+        self.awake()?;
         let d = self.walk(path)?;
         let ents = self.dir_entries(&d)?;
         let mut out = Vec::new();
@@ -887,11 +1246,13 @@ impl<S: Sectors> Volume for Ext<S> {
         Ok(out)
     }
     fn stat(&mut self, path: &str) -> Result<Entry> {
+        self.awake()?;
         let n = self.walk(path)?;
         let name = parts(path).last().map(|s| s.to_string()).unwrap_or_default();
         self.entry_of(name, &n).ok_or(FsError::Unsupported)
     }
     fn read(&mut self, path: &str) -> Result<Vec<u8>> {
+        self.awake()?;
         // Symbolic links are followed (up to 8 hops) within the volume.
         let mut p = String::from(path);
         for _ in 0..8 {
@@ -912,37 +1273,38 @@ impl<S: Sectors> Volume for Ext<S> {
         let mut dir = self.walk(&parent)?;
         if !dir.is_dir() { return Err(FsError::NotDir); }
         let goal = (dir.ino - 1) / self.ipg;
-        let r = (|| {
-            match self.lookup(&dir, &leaf)? {
+        self.change(|fs| {
+            match fs.lookup(&dir, &leaf)? {
                 Some(e) => {
-                    let mut n = self.inode(e.ino)?;
+                    let mut n = fs.inode(e.ino)?;
                     if n.is_dir() { return Err(FsError::IsDir); }
                     if n.mode() & S_IFMT != S_IFREG { return Err(FsError::Unsupported); }
-                    let body = if append { let mut v = self.read_inode_data(&n)?; v.extend_from_slice(data); v } else { data.to_vec() };
+                    let body = if append { let mut v = fs.read_inode_data(&n)?; v.extend_from_slice(data); v } else { data.to_vec() };
                     let old = n.clone();
-                    let runs = self.write_data(goal, &body)?;
-                    self.set_extents(&mut n, &runs)?;
+                    let runs = fs.write_data(goal, &body)?;
+                    fs.set_extents(&mut n, &runs)?;
                     n.set_size(body.len() as u64);
-                    self.stamp(&mut n, false);
-                    self.put_inode(&mut n)?;
-                    self.release(&old)
+                    fs.stamp(&mut n, false);
+                    fs.step()?;
+                    fs.put_inode(&mut n)?;
+                    fs.step()?;
+                    fs.release(&old)
                 }
                 None => {
-                    let ino = self.alloc_inode(false, goal)?;
-                    let mut n = self.new_inode(ino, S_IFREG | 0o644);
+                    let ino = fs.alloc_inode(false, goal)?;
+                    let mut n = fs.new_inode(ino, S_IFREG | 0o644);
                     n.set_links(1);
-                    let runs = self.write_data(goal, data)?;
-                    self.set_extents(&mut n, &runs)?;
+                    let runs = fs.write_data(goal, data)?;
+                    fs.set_extents(&mut n, &runs)?;
                     n.set_size(data.len() as u64);
-                    self.put_inode(&mut n)?;
-                    self.add_entry(&mut dir, &leaf, ino, 1)?;
-                    self.stamp(&mut dir, false);
-                    self.put_inode(&mut dir)
+                    fs.put_inode(&mut n)?;
+                    fs.step()?;
+                    fs.add_entry(&mut dir, &leaf, ino, 1)?;
+                    fs.stamp(&mut dir, false);
+                    fs.put_inode(&mut dir)
                 }
             }
-        })();
-        let f = self.flush_meta();
-        r.and(f)
+        })
     }
 
     fn make_dir(&mut self, path: &str) -> Result<()> {
@@ -952,29 +1314,28 @@ impl<S: Sectors> Volume for Ext<S> {
         let mut dir = self.walk(&parent)?;
         if !dir.is_dir() { return Err(FsError::NotDir); }
         if self.lookup(&dir, &leaf)?.is_some() { return Err(FsError::Exists); }
-        let r = (|| {
-            let goal = (dir.ino - 1) / self.ipg;
-            let ino = self.alloc_inode(true, goal)?;
-            let mut n = self.new_inode(ino, S_IFDIR | 0o755);
+        self.change(|fs| {
+            let goal = (dir.ino - 1) / fs.ipg;
+            let ino = fs.alloc_inode(true, goal)?;
+            let mut n = fs.new_inode(ino, S_IFDIR | 0o755);
             n.set_links(2);
-            let b = self.alloc_blocks(1, goal)?[0].0;
-            let u = self.usable();
-            let mut blk = vec![0u8; self.bs as usize];
+            let b = fs.alloc_blocks(1, goal)?[0].0;
+            let u = fs.usable();
+            let mut blk = vec![0u8; fs.bs as usize];
             put32(&mut blk, 0, ino); put16(&mut blk, 4, 12); blk[6] = 1; blk[7] = 2; blk[8] = b'.';
             put32(&mut blk, 12, dir.ino); put16(&mut blk, 16, (u - 12) as u16); blk[18] = 2; blk[19] = 2; blk[20] = b'.'; blk[21] = b'.';
-            if self.incompat & I_FILETYPE == 0 { blk[7] = 0; blk[19] = 0; }
-            self.set_extents(&mut n, &[(0, b, 1)])?;
-            n.set_size(self.bs);
-            self.dir_tail(&n, &mut blk);
-            self.put_block(b, &blk)?;
-            self.put_inode(&mut n)?;
-            self.add_entry(&mut dir, &leaf, ino, 2)?;
-            self.bump_links(&mut dir, 1);
-            self.stamp(&mut dir, false);
-            self.put_inode(&mut dir)
-        })();
-        let f = self.flush_meta();
-        r.and(f)
+            if fs.incompat & I_FILETYPE == 0 { blk[7] = 0; blk[19] = 0; }
+            fs.set_extents(&mut n, &[(0, b, 1, true)])?;
+            n.set_size(fs.bs);
+            fs.dir_tail(&n, &mut blk);
+            fs.put_block(b, blk)?;
+            fs.put_inode(&mut n)?;
+            fs.step()?;
+            fs.add_entry(&mut dir, &leaf, ino, 2)?;
+            fs.bump_links(&mut dir, 1);
+            fs.stamp(&mut dir, false);
+            fs.put_inode(&mut dir)
+        })
     }
 
     fn remove(&mut self, path: &str) -> Result<()> {
@@ -986,26 +1347,16 @@ impl<S: Sectors> Volume for Ext<S> {
         let mut n = self.inode(e.ino)?;
         let is_dir = n.is_dir();
         if is_dir && self.dir_entries(&n)?.iter().any(|x| x.name != "." && x.name != "..") { return Err(FsError::NotEmpty); }
-        let r = (|| {
-            self.remove_entry(&mut dir, &e)?;
-            if is_dir { self.bump_links(&mut dir, -1); }
-            self.stamp(&mut dir, false);
-            self.put_inode(&mut dir)?;
+        self.change(|fs| {
+            fs.remove_entry(&mut dir, &e)?;
+            if is_dir { fs.bump_links(&mut dir, -1); }
+            fs.stamp(&mut dir, false);
+            fs.put_inode(&mut dir)?;
+            fs.step()?;
             let left = if is_dir { 0 } else { n.links().saturating_sub(1) };
             n.set_links(left);
-            if left == 0 {
-                self.release(&n)?;
-                // A deletion time below the inode count reads as an orphan-list link to e2fsck. Without a clock,
-                // use the last time the volume was written or mounted (mkfs sets both).
-                let floor = le32(&self.sb, 0x30).max(le32(&self.sb, 0x2C)).max(le32(&self.sb, 0) + 1);
-                put32(&mut n.raw, 0x14, (self.clock as u32).max(floor));
-                self.stamp(&mut n, true);
-                self.put_inode(&mut n)?;
-                self.free_inode(n.ino, is_dir)
-            } else { self.stamp(&mut n, true); self.put_inode(&mut n) }
-        })();
-        let f = self.flush_meta();
-        r.and(f)
+            if left == 0 { fs.delete_inode(&mut n) } else { fs.stamp(&mut n, true); fs.put_inode(&mut n) }
+        })
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<()> {
@@ -1013,7 +1364,7 @@ impl<S: Sectors> Volume for Ext<S> {
         let (fp, fl) = split(from);
         let (tp, tl) = split(to);
         valid_name(&tl)?;
-        let mut src = self.walk(&fp)?;
+        let src = self.walk(&fp)?;
         let e = self.lookup(&src, &fl)?.ok_or(FsError::NotFound)?;
         let n = self.inode(e.ino)?;
         let mut dst = self.walk(&tp)?;
@@ -1035,36 +1386,39 @@ impl<S: Sectors> Volume for Ext<S> {
                 // Change of case only: fall through (remove + add).
             } else { return Err(FsError::Exists); }
         }
-        let r = (|| {
+        self.change(|fs| {
             let ft = if n.is_dir() { 2 } else if n.mode() & S_IFMT == S_IFLNK { 7 } else { 1 };
-            if src.ino == dst.ino {
-                self.remove_entry(&mut src, &e)?;
-                let mut d2 = self.inode(src.ino)?;
-                self.add_entry(&mut d2, &tl, n.ino, ft)?;
-                let mut d2 = self.inode(src.ino)?;
-                self.stamp(&mut d2, false);
-                return self.put_inode(&mut d2);
-            }
-            self.add_entry(&mut dst, &tl, n.ino, ft)?;
-            let mut src = self.inode(src.ino)?;
-            let e = self.lookup(&src, &fl)?.ok_or(FsError::NotFound)?;
-            self.remove_entry(&mut src, &e)?;
-            let mut dst = self.inode(dst.ino)?;
-            if n.is_dir() {
-                self.set_dotdot(&n, dst.ino)?;
-                self.bump_links(&mut src, -1);
-                self.bump_links(&mut dst, 1);
-            }
-            self.stamp(&mut src, false);
-            self.stamp(&mut dst, false);
-            self.put_inode(&mut src)?;
-            self.put_inode(&mut dst)
-        })();
-        let f = self.flush_meta();
-        r.and(f)
+            // The new name first, so that the file always has one.
+            fs.add_entry(&mut dst, &tl, n.ino, ft)?;
+            if n.is_dir() && src.ino != dst.ino { fs.bump_links(&mut dst, 1); }
+            fs.stamp(&mut dst, false);
+            fs.put_inode(&mut dst)?;
+            fs.step()?;
+            // Adding it may have moved the old one within its block, or the folder's blocks.
+            let mut src = fs.inode(src.ino)?;
+            let e = fs.dir_entries(&src)?.into_iter().find(|x| x.name == e.name && x.ino == n.ino).ok_or(FsError::NotFound)?;
+            fs.remove_entry(&mut src, &e)?;
+            if n.is_dir() && src.ino != dst.ino { fs.set_dotdot(&n, dst.ino)?; fs.bump_links(&mut src, -1); }
+            fs.stamp(&mut src, false);
+            fs.put_inode(&mut src)
+        })
     }
 
-    fn sync(&mut self) -> Result<()> { self.flush_meta()?; self.dev.flush() }
+    fn sync(&mut self) -> Result<()> {
+        self.awake()?;
+        self.dev.flush()?;
+        let Some((at, sb)) = self.log.as_mut().filter(|l| l.live).map(|l| (l.place(0), l.close())) else { return Ok(()) };
+        // All is where it belongs: the journal need not be read after a cut, by whoever comes next.
+        self.stale = true;
+        write_at(&mut self.dev, at? * self.bs, &sb)?;
+        self.dev.flush()?;
+        self.mark_log(false)?;
+        self.dev.flush()?;
+        self.stale = false;
+        Ok(())
+    }
+    /// A change is on the disk, in the journal, when it is made.
+    fn keep(&mut self) -> Result<()> { if self.log.is_some() { self.awake() } else { self.sync() } }
     fn restart(&mut self) -> bool { self.dev.restart() }
-    fn check(&mut self) -> Result<Vec<String>> { self.verify() }
+    fn check(&mut self) -> Result<Vec<String>> { self.awake()?; self.verify() }
 }

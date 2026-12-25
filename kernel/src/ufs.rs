@@ -327,6 +327,7 @@ impl<S: Sectors> Volume for RemoteVolume<S> {
         self.ask(ipc::OP_RENAME, 0, &p).map(|_| ())
     }
     fn sync(&mut self) -> vfs::Result<()> { self.ask(ipc::OP_SYNC, 0, &[]).map(|_| ()) }
+    fn keep(&mut self) -> vfs::Result<()> { self.ask(ipc::OP_SYNC, 1, &[]).map(|_| ()) }
     fn restart(&mut self) -> bool { self.dev.restart() }
     fn check(&mut self) -> vfs::Result<Vec<String>> { self.ask(ipc::OP_CHECK, 0, &[]).map(Self::lines) }
     fn repair(&mut self) -> vfs::Result<Vec<String>> { self.ask(ipc::OP_REPAIR, 0, &[]).map(Self::lines) }

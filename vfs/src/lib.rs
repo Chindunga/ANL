@@ -26,6 +26,7 @@ pub mod exfat;
 pub mod ext;
 pub mod fat;
 pub mod iso;
+mod jbd2;
 pub mod ntfs;
 pub mod part;
 pub mod util;
@@ -226,7 +227,10 @@ pub trait Volume {
     /// Removes a file or an empty folder.
     fn remove(&mut self, path: &str) -> Result<()>;
     fn rename(&mut self, from: &str, to: &str) -> Result<()>;
+    /// Everything changed so far is on the disk, and the volume is closed as for taking it out.
     fn sync(&mut self) -> Result<()>;
+    /// After each change: it is on the disk. More is to come, so a volume that keeps a journal may leave it open.
+    fn keep(&mut self) -> Result<()> { self.sync() }
     fn restart(&mut self) -> bool { true }
     /// Consistency check; returns problems found (empty = clean).
     fn check(&mut self) -> Result<Vec<String>> { Ok(Vec::new()) }
@@ -687,7 +691,7 @@ impl<D: BlockDevice> Vfs<D> {
         match self.at(&p) {
             At::Root => self.root.write_file(c, &p, data, append),
             At::Media => Err(FsError::IsDir),
-            At::Vol(i, rel) => { if rel == "/" { return Err(FsError::IsDir); } let m = self.vol_for(c, i, true)?; m.vol.write(&rel, data, append)?; m.vol.sync() }
+            At::Vol(i, rel) => { if rel == "/" { return Err(FsError::IsDir); } let m = self.vol_for(c, i, true)?; m.vol.write(&rel, data, append)?; m.vol.keep() }
         }?;
         if let Some(pc) = self.cache { pc.wrote(&p, data, append); }
         Ok(())
@@ -716,7 +720,7 @@ impl<D: BlockDevice> Vfs<D> {
         match self.at(&p) {
             At::Vol(i, rel) => {
                 let m = self.vol_for(c, i, true)?;
-                match m.vol.stat(&rel) { Ok(_) => Ok(()), Err(FsError::NotFound) => { m.vol.write(&rel, &[], false)?; m.vol.sync() } Err(e) => Err(e) }
+                match m.vol.stat(&rel) { Ok(_) => Ok(()), Err(FsError::NotFound) => { m.vol.write(&rel, &[], false)?; m.vol.keep() } Err(e) => Err(e) }
             }
             At::Media => Err(FsError::Exists),
             At::Root => self.root.touch(c, &p),
@@ -728,7 +732,7 @@ impl<D: BlockDevice> Vfs<D> {
         match self.at(&p) {
             At::Root => self.root.make_dir(c, &p),
             At::Media => Err(FsError::Exists),
-            At::Vol(i, rel) => { if rel == "/" { return Err(FsError::Exists); } let m = self.vol_for(c, i, true)?; m.vol.make_dir(&rel)?; m.vol.sync() }
+            At::Vol(i, rel) => { if rel == "/" { return Err(FsError::Exists); } let m = self.vol_for(c, i, true)?; m.vol.make_dir(&rel)?; m.vol.keep() }
         }
     }
 
@@ -737,7 +741,7 @@ impl<D: BlockDevice> Vfs<D> {
         match self.at(&p) {
             At::Root => self.root.remove(c, &p),
             At::Media => Err(FsError::Denied),
-            At::Vol(i, rel) => { if rel == "/" { return Err(FsError::Busy); } let m = self.vol_for(c, i, true)?; m.vol.remove(&rel)?; m.vol.sync() }
+            At::Vol(i, rel) => { if rel == "/" { return Err(FsError::Busy); } let m = self.vol_for(c, i, true)?; m.vol.remove(&rel)?; m.vol.keep() }
         }?;
         if let Some(pc) = self.cache { pc.gone(&p); }
         Ok(())
@@ -757,7 +761,7 @@ impl<D: BlockDevice> Vfs<D> {
             (At::Root, At::Root) => self.root.rename(c, &f, &t),
             (At::Vol(i, a), At::Vol(j, b)) if i == j => {
                 if a == "/" || b == "/" { return Err(FsError::Busy); }
-                let m = self.vol_for(c, i, true)?; m.vol.rename(&a, &b)?; m.vol.sync()
+                let m = self.vol_for(c, i, true)?; m.vol.rename(&a, &b)?; m.vol.keep()
             }
             (At::Media, _) | (_, At::Media) => Err(FsError::Denied),
             (At::Vol(_, a), _) if a == "/" => Err(FsError::Busy),

@@ -6,14 +6,14 @@ extern crate std;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-type Log = Arc<Mutex<Vec<Option<(usize, Vec<u8>)>>>>;
-/// A disk that remembers what was written: a sector, or (None) a flush.
+type Log = Arc<Mutex<Vec<Option<(usize, Vec<u8>, bool)>>>>;
+/// A disk that remembers what was written: a sector, and whether it was the last of one transfer; or (None) a flush.
 struct Tape { disk: MemDisk, log: Log }
 impl Sectors for Tape {
     fn sector_count(&self) -> u64 { self.disk.sector_count() }
     fn read_sectors(&mut self, lba: u64, b: &mut [u8]) -> Result<()> { self.disk.read_sectors(lba, b) }
     fn write_sectors(&mut self, lba: u64, b: &[u8]) -> Result<()> {
-        self.log.lock().unwrap().extend(b.chunks(SECTOR).enumerate().map(|(i, s)| Some(((lba as usize + i) * SECTOR, s.to_vec()))));
+        self.log.lock().unwrap().extend(b.chunks(SECTOR).enumerate().map(|(i, s)| Some(((lba as usize + i) * SECTOR, s.to_vec(), (i + 1) * SECTOR == b.len()))));
         self.disk.write_sectors(lba, b)
     }
     fn flush(&mut self) -> Result<()> { self.log.lock().unwrap().push(None); Ok(()) }
@@ -21,9 +21,10 @@ impl Sectors for Tape {
 
 fn open(kind: &str, image: Vec<u8>, log: &Log) -> Result<Box<dyn Volume>> {
     let dev = Tape { disk: MemDisk(image), log: log.clone() };
-    Ok(match kind { "exfat" => Box::new(exfat::ExFat::mount(dev, false)?), _ => Box::new(fat::Fat::mount(dev, false)?) })
+    Ok(match kind { "ext" => Box::new(ext::Ext::mount(dev, false)?), "exfat" => Box::new(exfat::ExFat::mount(dev, false)?), _ => Box::new(fat::Fat::mount(dev, false)?) })
 }
 
+fn le32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) }
 fn random(seed: &mut u64) -> u64 { *seed ^= *seed << 13; *seed ^= *seed >> 7; *seed ^= *seed << 17; *seed }
 
 /// What a path holds: nothing, or this text.
@@ -46,7 +47,18 @@ fn cuts(kind: &str, name: &str, image: &[u8], paths: &[&str], moved: bool, chang
     assert_ne!(old, new, "{kind} {name} changed nothing");
     let log = log.lock().unwrap().clone();
     let mut wrong = Vec::new();
-    let mut look = |disk: Vec<u8>, when: std::string::String| {
+    let mut look = |disk: Vec<u8>, when: std::string::String, tools: bool| {
+        // The volume's own tools take it from there too: once they have gone through the journal nothing is wrong.
+        if tools && kind == "ext" {
+            let p = std::env::temp_dir().join(format!("aurora-cut-e2-{}", std::process::id()));
+            std::fs::write(&p, &disk).unwrap();
+            let o = Command::new("sh").arg("-c").arg(format!("e2fsck -E journal_only -fy {0}; e2fsck -fn {0}", p.display())).output().unwrap();
+            let quiet = Log::default();
+            let mut v = open(kind, std::fs::read(&p).unwrap(), &quiet).unwrap();
+            let is: Vec<_> = paths.iter().map(|p| at(&mut *v, p).unwrap()).collect();
+            let whole = is.iter().enumerate().all(|(k, i)| *i == old[k] || *i == new[k]);
+            if !o.status.success() || !whole { return wrong.push(format!("{when}: after e2fsck: whole {whole}, {}", std::string::String::from_utf8_lossy(&o.stdout))); }
+        }
         let quiet = Log::default();
         let mut v = match open(kind, disk, &quiet) { Ok(v) => v, Err(e) => return wrong.push(format!("{when}: does not open: {e:?}")) };
         for mended in [false, true] {
@@ -61,27 +73,29 @@ fn cuts(kind: &str, name: &str, image: &[u8], paths: &[&str], moved: bool, chang
                 if !bad.is_empty() { wrong.push(format!("{when}: {bad:?}")); }
                 break;
             }
-            if mended { break; }
+            if mended || kind == "ext" { break; }
             v.repair().unwrap();
             let left = v.check().unwrap();
             if !left.is_empty() { return wrong.push(format!("{when}: mending left {left:?}")); }
         }
     };
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
-    let (mut safe, mut since): (Vec<u8>, Vec<&(usize, Vec<u8>)>) = (image.to_vec(), Vec::new());
-    let put = |d: &mut Vec<u8>, w: &(usize, Vec<u8>)| d[w.0..w.0 + w.1.len()].copy_from_slice(&w.1);
+    let (mut safe, mut since): (Vec<u8>, Vec<&(usize, Vec<u8>, bool)>) = (image.to_vec(), Vec::new());
+    let put = |d: &mut Vec<u8>, w: &(usize, Vec<u8>, bool)| d[w.0..w.0 + w.1.len()].copy_from_slice(&w.1);
     let (mut now, mut n) = (safe.clone(), 0);
-    look(now.clone(), "before all".into());
+    // Without a journal some space may be lost, which the tools rightly say.
+    let journal = le32(&image[1024..], 92) & 4 != 0;
+    look(now.clone(), "before all".into(), false);
     for w in &log {
         let Some(w) = w else { safe.clone_from(&now); since.clear(); continue };
         put(&mut now, w);
         since.push(w);
         n += 1;
-        look(now.clone(), format!("after write {n}, sector {}", w.0 / SECTOR));
+        look(now.clone(), format!("after write {n}, sector {}", w.0 / SECTOR), journal && w.2);
         for _ in 0..3 {
             let mut some = safe.clone();
             for w in since.iter().filter(|_| random(&mut seed) & 1 == 0) { put(&mut some, w); }
-            look(some, format!("some of the writes up to {n}"));
+            look(some, format!("some of the writes up to {n}"), false);
         }
     }
     (!wrong.is_empty()).then(|| format!("{kind} {name}: {} bad states with {n} writes: {:#?}", wrong.len(), &wrong[..wrong.len().min(4)]))
@@ -90,9 +104,9 @@ fn cuts(kind: &str, name: &str, image: &[u8], paths: &[&str], moved: bool, chang
 #[test]
 fn a_power_cut_leaves_the_old_file_or_the_new_one() {
     let mut bad = Vec::new();
-    for (kind, bits, size) in [("fat", "-F 12", "1M"), ("fat", "-F 16", "9M"), ("fat", "-F 32 -s 1", "2M"), ("exfat", "-c 512", "4M")] {
+    for (kind, bits, size) in [("ext", "-O ^has_journal", "4M"), ("ext", "", "8M"), ("fat", "-F 12", "1M"), ("fat", "-F 16", "9M"), ("fat", "-F 32 -s 1", "2M"), ("exfat", "-c 512", "4M")] {
         let p = std::env::temp_dir().join(format!("aurora-cut-{}-{}", std::process::id(), size));
-        let (f, mk) = (p.display(), if kind == "fat" { "mkfs.fat" } else { "mkfs.exfat" });
+        let (f, mk) = (p.display(), match kind { "fat" => "mkfs.fat", "ext" => "mkfs.ext4", _ => "mkfs.exfat" });
         if !Command::new("sh").arg("-c").arg(format!("truncate -s {size} {f} && {mk} {bits} {f} >/dev/null 2>&1")).status().unwrap().success() { std::eprintln!("no {mk} here"); continue; }
         let text = |n: usize, k: u8| (0..n).map(|i| (i % 251) as u8 ^ k).collect::<Vec<u8>>();
         let blank = std::fs::read(&p).unwrap();
@@ -107,7 +121,7 @@ fn a_power_cut_leaves_the_old_file_or_the_new_one() {
                 fn read_sectors(&mut self, lba: u64, b: &mut [u8]) -> Result<()> { let a = lba as usize * SECTOR; b.copy_from_slice(&self.0.lock().unwrap()[a..a + b.len()]); Ok(()) }
                 fn write_sectors(&mut self, lba: u64, b: &[u8]) -> Result<()> { let a = lba as usize * SECTOR; self.0.lock().unwrap()[a..a + b.len()].copy_from_slice(b); Ok(()) }
             }
-            let mut v: Box<dyn Volume> = if kind == "fat" { Box::new(fat::Fat::mount(Shared(shared.clone()), false).unwrap()) } else { Box::new(exfat::ExFat::mount(Shared(shared.clone()), false).unwrap()) };
+            let mut v: Box<dyn Volume> = if kind == "ext" { Box::new(ext::Ext::mount(Shared(shared.clone()), false).unwrap()) } else if kind == "fat" { Box::new(fat::Fat::mount(Shared(shared.clone()), false).unwrap()) } else { Box::new(exfat::ExFat::mount(Shared(shared.clone()), false).unwrap()) };
             v.make_dir("/d").unwrap();
             v.make_dir("/other").unwrap();
             for i in 0..6 { v.write(&format!("/gap{i}"), &text(5000, i), false).unwrap(); }
@@ -133,4 +147,83 @@ fn a_power_cut_leaves_the_old_file_or_the_new_one() {
         c("move", &[f, "/other/x.txt"], true, &|v| v.rename(f, "/other/x.txt"));
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Many changes, more than the journal holds at once, with no `sync` between them, and then a cut: what was changed last is
+/// there, for Aurora and for the volume's own tools, also when blocks went from folders to files meanwhile.
+#[test]
+fn the_ext4_journal_goes_round() {
+    let p = std::env::temp_dir().join(format!("aurora-round-{}", std::process::id()));
+    let f = p.display();
+    if !Command::new("sh").arg("-c").arg(format!("truncate -s 12M {f} && mkfs.ext4 -q -F -b 1024 -J size=1 {f}")).status().unwrap().success() { std::eprintln!("no mkfs.ext4 here"); return; }
+    let log = Log::default();
+    let mut v = open("ext", std::fs::read(&p).unwrap(), &log).unwrap();
+    let blank = std::fs::read(&p).unwrap();
+    let mut want = Vec::new();
+    for round in 0..12u8 {
+        // A folder of several blocks, which files get when it is gone.
+        v.make_dir("/many").unwrap();
+        for i in 0..60 { v.write(&format!("/many/a rather long name, so that the folder needs many blocks {i}"), &[], false).unwrap(); }
+        for i in 0..60 { v.remove(&format!("/many/a rather long name, so that the folder needs many blocks {i}")).unwrap(); }
+        v.remove("/many").unwrap();
+        let data = vec![round | 0x40; 30_000 + round as usize];
+        v.write(&format!("/kept {round}"), &data, false).unwrap();
+        want.push(data);
+    }
+    drop(v);
+    let mut disk = blank;
+    for w in log.lock().unwrap().iter().flatten() { disk[w.0..w.0 + w.1.len()].copy_from_slice(&w.1); }
+    std::fs::write(&p, &disk).unwrap();
+    let o = Command::new("sh").arg("-c").arg(format!("e2fsck -E journal_only -fy {f}; e2fsck -fn {f}")).output().unwrap();
+    assert!(o.status.success(), "{}", std::string::String::from_utf8_lossy(&o.stdout));
+    for image in [disk, std::fs::read(&p).unwrap()] {
+        let mut v = open("ext", image, &log).unwrap();
+        for (i, d) in want.iter().enumerate() { assert!(v.read(&format!("/kept {i}")).unwrap() == *d, "file {i}"); }
+        assert_eq!(v.list("/").unwrap().iter().filter(|e| e.name != "lost+found").count(), want.len());
+    }
+    std::fs::remove_file(&p).unwrap();
+}
+
+/// A disk whose writes fail when they are told to.
+#[derive(Clone)]
+struct Faulty { disk: Arc<Mutex<Vec<u8>>>, left: Arc<Mutex<Option<u32>>> }
+impl Sectors for Faulty {
+    fn sector_count(&self) -> u64 { (self.disk.lock().unwrap().len() / SECTOR) as u64 }
+    fn read_sectors(&mut self, lba: u64, b: &mut [u8]) -> Result<()> { let a = lba as usize * SECTOR; b.copy_from_slice(&self.disk.lock().unwrap()[a..a + b.len()]); Ok(()) }
+    fn write_sectors(&mut self, lba: u64, b: &[u8]) -> Result<()> {
+        match &mut *self.left.lock().unwrap() { Some(0) => return Err(FsError::Io), Some(n) => *n -= 1, None => {} }
+        let a = lba as usize * SECTOR;
+        self.disk.lock().unwrap()[a..a + b.len()].copy_from_slice(b);
+        Ok(())
+    }
+}
+
+/// A write that fails, at any place of a change, leaves the change whole or undone, and the volume in use.
+#[test]
+fn an_ext4_change_whose_write_fails_is_whole_or_undone() {
+    let p = std::env::temp_dir().join(format!("aurora-fault-{}", std::process::id()));
+    let f = p.display();
+    if !Command::new("sh").arg("-c").arg(format!("truncate -s 8M {f} && mkfs.ext4 -q -F {f}")).status().unwrap().success() { std::eprintln!("no mkfs.ext4 here"); return; }
+    let d = Faulty { disk: Arc::new(Mutex::new(std::fs::read(&p).unwrap())), left: Arc::default() };
+    let mut v = ext::Ext::mount(d.clone(), false).unwrap();
+    v.write("/a", b"first", false).unwrap();
+    v.sync().unwrap();
+    for n in 0.. {
+        let (old, new) = (v.read("/a").unwrap(), vec![n as u8; 3000 + n as usize]);
+        *d.left.lock().unwrap() = Some(n);
+        let r = v.write("/a", &new, false);
+        let done = d.left.lock().unwrap().take() != Some(0);
+        let is = v.read("/a").unwrap();
+        assert!(is == new || r.is_err() && is == old, "write {n} failed: {r:?}, {} bytes", is.len());
+        v.write("/b", &new, false).unwrap();
+        if n % 2 == 0 { v.sync().unwrap(); }
+        assert!(v.check().unwrap().is_empty());
+        if r.is_ok() && done { break; }
+        assert!(n < 100);
+    }
+    v.sync().unwrap();
+    std::fs::write(&p, &*d.disk.lock().unwrap()).unwrap();
+    let o = Command::new("sh").arg("-c").arg(format!("e2fsck -fn {f}")).output().unwrap();
+    std::fs::remove_file(&p).unwrap();
+    assert!(o.status.success(), "{}", std::string::String::from_utf8_lossy(&o.stdout));
 }

@@ -151,7 +151,7 @@ impl Server {
                 let z = payload.iter().position(|&b| b == 0).ok_or(FsError::InvalidName)?;
                 self.vol.rename(Self::path(&payload[..z])?, Self::path(&payload[z + 1..])?).map(|_| Vec::new())
             }
-            ipc::OP_SYNC => self.vol.sync().map(|_| Vec::new()),
+            ipc::OP_SYNC => if a == 1 { self.vol.keep() } else { self.vol.sync() }.map(|_| Vec::new()),
             ipc::OP_CHECK => self.vol.check().map(lines),
             ipc::OP_REPAIR => self.vol.repair().map(lines),
             ipc::OP_CLOCK => { self.vol.set_clock(a, payload.first_chunk().map_or(0, |z| i32::from_le_bytes(*z))); Ok(Vec::new()) }

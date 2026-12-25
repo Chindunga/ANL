@@ -67,6 +67,9 @@ without a finding: `usbbus` 192,415 runs and 4,033 edges, `power` 4,585 and 4,17
 85,768 and 7,039, `text` 7,892 and 6,788. `media` ran for as long with the films that HEVC and AAC added: 329,969
 runs, 16,598 edges, clean.
 
+The same day `updates` was added with the update server (876,399 runs in 4 minutes, 2,098 edges, clean after one fix),
+and `fs_image` ran for 5 minutes on ext4 volumes with something in their journals (163,806 runs, 6,870 edges, clean).
+
 `elf` and `shell` run slowly, so their counts are low for the time spent.
 
 Run it (nightly toolchain, from the repository root):

@@ -491,8 +491,8 @@ them under DEVICES and the breadcrumb starts at the disk's label.
 | AuraFS | yes | yes | yes (root `/`) |
 | FAT12 / FAT16 / FAT32 with long names (VFAT) | yes | yes | yes: create, replace, append, folders, rename and move, delete |
 | exFAT | yes | yes | yes: create, replace, append, folders, rename and move, delete (checksums and name hashes kept) |
-| ext4 | yes | yes: extents, block maps, htree folders, symlinks, inline data | yes, on ext4 with extents: create, replace, append, folders, rename and move, delete; every `metadata_csum` checksum kept |
-| ext2 / ext3 | yes | yes | no (mounted read-only) |
+| ext4 | yes | yes: extents, block maps, htree folders, symlinks, inline data | yes, on ext4 with extents: create, replace, append, folders, rename and move, delete; every `metadata_csum` checksum kept, every change through the volume's journal |
+| ext2 / ext3 | yes | yes, also with a journal that was not finished | no (mounted read-only) |
 | NTFS | yes | yes: resident and non-resident data, sparse runs, attribute lists, $I30 indexes | no (read-only); compressed and encrypted files are refused |
 | ISO 9660 with Joliet and Rock Ridge | yes | yes | no (the format is read-only) |
 | APFS | yes | yes: checkpoints, object maps, B-trees, extents, every volume in the container | no (read-only); FileVault volumes and macOS-compressed files are skipped |
@@ -540,13 +540,15 @@ Real QEMU captures from boot 7:
 [`check` and `disk` covering both volumes](docs/screenshots/qemu-29-volumes.png).
 
 More checks, added with the readers and writers above:
-- `cargo test -p aurora-vfs` (22 tests): ext4 images made by `mkfs.ext4`
+- `cargo test -p aurora-vfs` (46 tests): ext4 images made by `mkfs.ext4`
   (default and 1 KiB blocks without checksums) are edited by AuroraOS and
   then pass `e2fsck -fn`, with `debugfs` reading the changes; exFAT images
   made by `mkfs.exfat` pass `fsck.exfat` after edits; NTFS images made by
   `mkntfs`/`ntfscp`, ISO images made by `xorriso`, and APFS containers made
   by `mkapfs` are read; and images made on other systems (the dfVFS test set:
-  APFS from macOS, ext4, NTFS, ISO 9660) are read file for file.
+  APFS from macOS, ext4, NTFS, ISO 9660) are read file for file. Changes on
+  FAT, exFAT and ext4 are cut off after every single write, as a power cut
+  would: each file is then the old one or the new one.
 - Boot 8 of `qemu-test.py`: ext4 (SATA), NTFS (SATA) and exFAT (USB stick)
   volumes made on the host are mounted; ext4 and exFAT are written, a folder
   moves from ext4 to the stick, then a USB stick holding an ISO 9660 image is
@@ -557,12 +559,11 @@ Real QEMU captures from boot 8:
 [`disk` with every volume](docs/screenshots/qemu-32-disks-terminal.png),
 [Files on `/media`](docs/screenshots/qemu-33-files-media.png).
 
-Still not done: XFS, Btrfs and HFS+ contents, writing NTFS or APFS, hot plug
-behind USB hubs and on EHCI/UHCI, and journal replay for ext3/ext4 volumes
-that were not cleanly unmounted (they are mounted read-only instead).
+Still not done: XFS, Btrfs and HFS+ contents, and writing NTFS or APFS.
 
 ## Audio and video
-Media playback is part of the kernel. Open a supported file in Files or run
+Media files are decoded in `mediad`, a sandboxed program that can reach neither files
+nor the network; the kernel keeps the clock. Open a supported file in Files or run
 `open <file>` in the shell. Playback and still images available in this
 build are listed in the [Player tutorial](docs/PLAYER.md), along with the host
 import helper for formats the Player cannot yet decode.
@@ -570,7 +571,7 @@ import helper for formats the Player cannot yet decode.
 | Part | What it does |
 |---|---|
 | HD Audio driver (`userland/src/bin/hda.rs`, ring 3) | Ours. Resets the controller, talks to the codec over CORB/RIRB, picks an output pin (speaker, then headphones, then line out) and its DAC, powers and unmutes the path, and runs one 48 kHz 16-bit stereo output stream from a 512 KiB cyclic DMA ring. The controller writes the stream position into the shared mailbox (its DMA position buffer); that is the playback clock. |
-| `aurora-media` crate | WAV (8/16/24/32-bit PCM, 32-bit float, WAVE_FORMAT_EXTENSIBLE), MP3 (MPEG-1/2 layer III through `nanomp3`, a Rust port of minimp3), AVI (RIFF and OpenDML) with Motion JPEG video through `zune-jpeg` (missing Huffman tables are filled in, as MJPEG cameras expect) and PCM or MP3 sound; any rate and channel count is converted to 48 kHz stereo. `no_std`, so the kernel uses it as is. |
+| `aurora-media` crate | WAV (8/16/24/32-bit PCM, 32-bit float, WAVE_FORMAT_EXTENSIBLE), MP3 (MPEG-1/2 layer III through `nanomp3`, a Rust port of minimp3), AVI (RIFF and OpenDML) with Motion JPEG video through `zune-jpeg` (missing Huffman tables are filled in, as MJPEG cameras expect) and PCM or MP3 sound; any rate and channel count is converted to 48 kHz stereo. `no_std`, so `mediad` uses it as is. |
 | Native AVC / HEVC | Rust software decoding of progressive 4:2:0 AVC and HEVC from regular MP4 or Annex B, including HEVC Main 10. MP4 composition timestamps control presentation. SSE2 accelerates conversion to display RGB on x86-64, not compressed video decoding. The preview is for trusted files up to 24 MiB and 1280 × 736 coded pixels. |
 | MP4 sound | Native AAC-LC at 44.1 or 48 kHz, mono or stereo, decoded on demand using the [freestanding `rusty_aac` port](media/vendor/rusty_aac/README.md). The Player applies common AAC priming and leading-silence edits and sends 48 kHz stereo to HD Audio. |
 | A/V sync (`media/src/sync.rs`, `kernel/src/player.rs`) | Sound is the master clock. Each pass of the event loop reads how many sample frames the card has played, and shows the newest picture whose time has come; pictures that are late are skipped, never sound. Without a sound card, the 100 Hz system timer is the clock. |

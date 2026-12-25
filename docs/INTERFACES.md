@@ -36,7 +36,7 @@ are untrusted, and the kernel clips and checks them.
 |---|---|---|---|---|
 | Desktop control block, commands and outcomes | `abi/deskipc.rs`, `gfx/src/remote.rs` | 4 (2: damage rectangles; 3: program windows; 4: `wake`, when the desktop next needs a tick, and the `Visual` effect) | `desktopd` | `aurora-gfx` round-trip test; QEMU main, sessions, task-manager, accessibility |
 | Desktop session calls (`Provider`, 42 methods) | `gfx/src/provider.rs`, `gfx/src/wire.rs` | with deskipc | kernel answers for `desktopd` | `aurora-gfx` wire tests (mock provider) |
-| File-system service | `abi/fsipc.rs` | 1 | `fsd` (one per foreign volume) | `aurora-vfs` (32); QEMU storage, hotswap |
+| File-system service | `abi/fsipc.rs` | 1 | `fsd` (one per foreign volume) | `aurora-vfs` (46); QEMU storage, hotswap, boot 8 |
 | Network service | `abi/netipc.rs` | 4 | `netd` | `netproto` (host), `wgproto` (18), `wifiproto` (14); QEMU firewall, vpn, wifi, ipv6 (also multicast DNS), main (DHCP/DNS/HTTP) |
 | Media decoder | `abi/mediaipc.rs` | 1 | `mediad` | `aurora-media` (12); QEMU player, main |
 | Update port | `abi/updateipc.rs` | 1 | `updaterd` | `apppkg` (list and facts), fuzz target `updates`; QEMU `updates` |
@@ -75,7 +75,7 @@ touch after its grant is revoked mid-transfer (roadmap 7.2). The device lifecycl
 | Service units (TOML) | `initd/src/unit.rs`, `userland/units/*.toml`, [SERVICES.md](SERVICES.md) | none | `initd` |
 | Crash reports and core dumps (ELF `ET_CORE`) | `kernel/src/proc.rs`, `coredump/src/lib.rs` | none | `coredump` (4, readelf and gdb); QEMU process |
 | WireGuard configuration (wg-quick subset) | `wgproto/src/conf.rs` (`parse_conf`) | n/a | `wgproto`; QEMU vpn |
-| Foreign file systems read and written by `fsd` | `vfs/src` | external formats | `aurora-vfs`; fuzz `fs_image` |
+| Foreign file systems read and written by `fsd`, with ext4's journal (jbd2) | `vfs/src` | external formats | `aurora-vfs` (checked by each format's own tools); fuzz `fs_image`; QEMU boot 8 |
 
 **Gaps:** the backup store, unit files, crash reports and media layout have no format version field. AuraFS
 has no migration test from version 2 or 3 images made by older builds (roadmap 8.1).

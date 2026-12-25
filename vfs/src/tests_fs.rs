@@ -188,6 +188,55 @@ fn ext_exercise(kind: &str, opts: &str) {
     let _ = std::fs::remove_file(&img);
 }
 
+/// Linux keeps the counts of what is free in memory, so after a cut those on the disk are old. Aurora counts for itself.
+#[test]
+fn old_counts_on_an_ext4_volume_are_put_right() {
+    if !tools(&["mkfs.ext4", "e2fsck", "debugfs"]) { return; }
+    let img = tmp("counts.img");
+    sh(&format!("rm -f {img}; truncate -s 32M {img} && mkfs.ext4 -q -F {img}"));
+    let right = ext::Ext::mount(disk(&img), true).unwrap().capacity();
+    sh(&format!("printf 'ssv free_blocks_count 5\nssv free_inodes_count 3\n' | debugfs -w {img} 2>/dev/null"));
+    for ro in [true, false] {
+        let d = disk(&img);
+        let mut v = ext::Ext::mount(d.clone(), ro).unwrap();
+        assert_eq!((v.capacity(), v.verify().unwrap()), (right, Vec::new()), "read-only {ro}");
+        if ro { continue; }
+        for i in 0..20 { v.write(&format!("/{i}"), &pattern(30_000, i), false).unwrap(); }
+        assert!(v.verify().unwrap().is_empty());
+        v.sync().unwrap();
+        save(&d, &img);
+    }
+    let (ok, out) = run(&format!("e2fsck -fn {img}"));
+    assert!(ok && out.contains("31/"), "e2fsck: {out}");
+    let _ = std::fs::remove_file(&img);
+}
+
+/// A volume fresh from `mkfs`: most groups have no bitmaps yet, only a mark that says so. All of it can be filled, with
+/// more files than the first group has room for.
+#[test]
+fn a_fresh_ext4_volume_can_be_filled() {
+    if !tools(&["mkfs.ext4", "e2fsck", "dumpe2fs"]) { return; }
+    let img = tmp("fresh.img");
+    sh(&format!("rm -f {img}; truncate -s 96M {img} && mkfs.ext4 -q -F -b 1024 -N 24000 {img}"));
+    let unset = |img: &str| sh(&format!("dumpe2fs {img} 2>/dev/null | grep -c BLOCK_UNINIT")).trim().parse::<u32>().unwrap();
+    assert!(unset(&img) > 4, "{} groups without bitmaps", unset(&img));
+    let d = disk(&img);
+    let mut v = ext::Ext::mount(d.clone(), false).unwrap();
+    let (_, free) = v.capacity();
+    for i in 0..2500 { if i % 500 == 0 { v.make_dir(&format!("/d{}", i / 500)).unwrap(); } v.write(&format!("/d{}/{i}", i / 500), &[i as u8; 10], false).unwrap(); }
+    let part = pattern(4_000_000, 9);
+    let mut n = 0;
+    while v.write(&format!("/big{n}"), &part, false).is_ok() { n += 1; }
+    assert!(n as u64 * part.len() as u64 > free / 10 * 8, "{n} files of 4 MB in {free} bytes");
+    assert!(v.verify().unwrap().is_empty(), "{:?}", v.verify().unwrap());
+    for i in 0..n { assert!(v.read(&format!("/big{i}")).unwrap() == part); }
+    v.sync().unwrap();
+    save(&d, &img);
+    let (ok, out) = run(&format!("e2fsck -fn {img}"));
+    assert!(ok, "e2fsck: {out}");
+    let _ = std::fs::remove_file(&img);
+}
+
 #[test]
 fn ext4_written_by_aurora_passes_e2fsck() { if !tools(&["mkfs.ext4", "e2fsck", "debugfs"]) { return; } ext_exercise("ext4", ""); }
 #[test]
