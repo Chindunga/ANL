@@ -1236,7 +1236,7 @@ is used once and not kept). A name that does not exist is kept for the negative 
 most an hour), or 10 seconds when the server sends none. 32 names at most (the oldest goes). `net dns cache` lists the entries with their age and
 `net dns flush` empties it. AAAA records are asked for and cached apart from A records; `net dns <name>` shows
 both. `net dns server <address>[:port]` (admin; `[address]:port` for IPv6) names the resolver in place of DHCP's
-and those IPv6 routers advertise (RFC 8106) until restart; `auto` goes
+those IPv6 routers advertise (RFC 8106) and those a DHCPv6 server names until restart; `auto` goes
 back.
 
 Two more resolver rules (since 2026-12-22):
@@ -1247,6 +1247,21 @@ Two more resolver rules (since 2026-12-22):
   answers. It is then kept for 30 s more, so the next lookups do not wait again, and netd logs
   `dns: no answer for NAME; using its answer that expired N s ago (RFC 8767)`. Using a stale answer does not
   lengthen its day. Missing names are never used stale.
+
+### DHCPv6
+
+netd asks for what the routers' advertisements say a DHCPv6 server gives out: an address and DNS servers (M flag), or DNS
+servers only (O flag). It goes on doing so until the link changes.
+
+- The client names itself by the adapter's MAC (DUID-LL), asks from its link-local address, and backs off to an hour
+  on a link where nobody answers.
+- The address is used after the check that no other machine has it. If one does, the server is told (Decline) and
+  another is asked for 10 s later. Its network is /64 if a router said that prefix is on the link, else /128, so
+  neighbours are reached through the router.
+- The interface holds eight addresses. With a DHCPv6 address and two SLAAC networks, the oldest temporary address goes.
+- New connections prefer a temporary SLAAC address where there is one.
+- Anyone on the link can answer, as with DHCPv4 and router advertisements. A server cannot have the client ask again
+  sooner than every 10 s, and link-local, group and IPv4-like addresses are not taken.
 
 ### Interface configuration and diagnostics
 

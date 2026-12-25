@@ -140,6 +140,10 @@ ll = bytes.fromhex("fe80000000000000000000fffe000002"); al = bytes.fromhex("ff02
 ra = bytes([134,0,0,0,64,0,7,8]) + bytes(8) + bytes([3,4,64,0xC0]) + struct.pack(">III", 3600, 1800, 0) + bytes.fromhex("20010db8000000000000000000000000")
 ra6 = bytes([0x33,0x33,0,0,0,1, 2,0,0,0,0,2, 0x86,0xDD, 0x60,0,0,0]) + struct.pack(">H", len(ra)) + bytes([58,255]) + ll + al + ra
 open(os.path.join(d, "advert"), "wb").write(row([(0, ra6)]))
+o6 = lambda c, b: struct.pack(">HH", c, len(b)) + b
+ia6 = o6(3, bytes([0,0,0,1]) + struct.pack(">II", 100, 160) + o6(5, bytes.fromhex("20010db8000000000000000000000100") + struct.pack(">II", 200, 300)))
+said = lambda kind: bytes([kind,1,2,3]) + o6(1, bytes([0,3,0,1,2,0,0,0,0,1])) + o6(2, bytes([0,3,0,1,2,0,0,0,0,2])) + ia6 + o6(7, b"\xff") + o6(23, bytes.fromhex("20010db8000000000000000000000053"))
+open(os.path.join(d, "dhcp6"), "wb").write(row([(0, b"x"), (0, said(2)), (0, said(7))]) + b"".join(struct.pack("<H", 1 | 15 << 11) + b"x" for _ in range(8)) + row([(0, said(7))]))
 open(os.path.join(d, "rules"), "wb").write(b"policy in deny\nallow in tcp 80\ndeny out udp 53 to 10.0.0.0/8\nallow in icmp\n")
 if os.path.exists("scripts/testdata/tls/test-ca.der"): open(os.path.join(d, "cert"), "wb").write(open("scripts/testdata/tls/test-ca.der", "rb").read())
 ipp = bytes([1,1,0,0,0,0,0,1, 1]) + b"\x47\x00\x12attributes-charset\x00\x05utf-8" + b"\x02\x21\x00\x06job-id\x00\x04\x00\x00\x00\x07\x23\x00\x09job-state\x00\x04\x00\x00\x00\x09\x03"

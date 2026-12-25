@@ -792,7 +792,11 @@ receiving goes on (a half-close). A send after the end is refused; before, it an
 - Tested in the `ipv6` suite against routers the test plays itself (`scripts/v6link.py`), which checks where the
   questions and pings came from and claims the first temporary address.
 
-Not yet for IPv6: DHCPv6.
+- **DHCPv6** (RFC 8415, 2026-12-25), where routers say so: an address (M flag) or only DNS servers (O flag). The client
+  (`netproto::dhcp6`, host-tested and fuzzed) takes the best offer of the first second, renews, turns to any server when
+  its own is silent, and declines an address another machine has. The `ipv6` suite plays the server.
+
+Not yet for IPv6: DHCPv6 prefix delegation, and giving the address back at shutdown.
 
 ### TLS for programs
 
@@ -1105,7 +1109,7 @@ Verification: host tests (`gfx::centre`, `aush::health`, appkit) and the QEMU di
 The fast-user-switching test checks the background share.
 
 Not yet: dragging between program windows or out of them, text drops, notification actions other than
-Reopen, and memory limits for parked sessions (only their CPU is reduced).
+Reopen, and a fixed memory limit for parked sessions (they get less CPU, and give up memory first when it is short).
 
 ## Phase 6, §11.4: Accessibility and localization
 

@@ -4100,6 +4100,24 @@ def ipv6_smoke():
         # The router takes its DNS server back.
         n = q.mark(); link.dns_life = 0; link.advertise()
         require(r"ipv6: DNS servers from the router: none", n, 20)
+        # It says a DHCPv6 server has DNS servers, then addresses as well. The first address is another machine's: it
+        # is declined and the next one taken, renewed, and given up when the server says so.
+        n = q.mark(); link.flags = 0x40; link.advertise()
+        require(r"ipv6: router fe80::66 says DNS servers come from a DHCPv6 server", n, 20)
+        require(r"dhcp6: DNS servers: 2001:db8:9::53", n, 20)
+        q.run("net", r"out:   dns6     2001:db8:9::53")
+        n = q.mark(); link.flags = 0xC0; link.advertise()
+        require(r"ipv6: router fe80::66 says addresses come from a DHCPv6 server", n, 20)
+        require(r"ipv6: another machine has the address 2001:db8:9::100; it is not used here", n, 30)
+        require(r"ipv6: address 2001:db8:9::101/128 from the DHCPv6 server", n, 40)
+        require(r"dhcp6: 2001:db8:9::101 renewed", n, 30)
+        q.run("net", r"out:   inet6    2001:db8:9::101/128  from the DHCPv6 server")
+        asked = [x[:2] for x in link.dhcp]
+        for want in [(11, ""), (1, ""), (3, "2001:db8:9::100"), (9, "2001:db8:9::100"), (3, "2001:db8:9::101"), (5, "2001:db8:9::101")]:
+            if want not in asked: failures.append(f"ipv6: the DHCPv6 server was not asked {want}: {asked}")
+        if not all(x[2].startswith("fe80::") for x in link.dhcp): failures.append(f"ipv6: DHCPv6 questions came from {link.dhcp}")
+        n = q.mark(); link.times = (10, 16, 0, 0)
+        require(r"dhcp6: 2001:db8:9::101 is no longer ours", n, 30)
         if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("ipv6: [fail] in the serial log")
     finally:
         q.quit(); link.close()

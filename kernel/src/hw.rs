@@ -655,7 +655,8 @@ impl Hw {
         }
         if let Some(six) = n.v6() {
             for a in six.address.split(", ").filter(|a| !a.is_empty()) { v.push(format!("  inet6    {}/64  SLAAC from router {}", a, if six.router.is_empty() { "(none)" } else { six.router.as_str() })); }
-            if six.address.is_empty() { v.push(String::from("  inet6    no address from a router yet")); }
+            if !six.dhcp.is_empty() { v.push(format!("  inet6    {}  from the DHCPv6 server", six.dhcp)); }
+            if six.address.is_empty() && six.dhcp.is_empty() { v.push(String::from("  inet6    no address from a router yet")); }
             for (k, a) in six.temporary.split(", ").filter(|a| !a.is_empty()).enumerate() { v.push(format!("  private6 {}/64  temporary{}", a, if k == 0 { ", for connections from here" } else { "" })); }
             v.push(format!("  link6    {}/64", six.link));
             if !six.resolvers.is_empty() { v.push(format!("  dns6     {}", six.resolvers)); }

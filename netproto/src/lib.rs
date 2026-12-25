@@ -3,6 +3,7 @@
 #![no_std]
 extern crate alloc;
 
+pub mod dhcp6;
 pub mod dns;
 pub mod filter;
 pub mod ndp;

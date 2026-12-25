@@ -1,14 +1,15 @@
 //! Frames from the network, before anything has vouched for them: the packet filter in the kernel's path (every
-//! frame both ways), router advertisements, the names and key in a certificate, and the saved firewall rules.
+//! frame both ways), router advertisements, DHCPv6 answers, the names and key in a certificate, and the saved firewall rules.
 //! Input: frames, each after its length (two bytes, little-endian; the top bit says it is ours, going out).
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use netproto::{filter, ndp, x509};
+use netproto::{dhcp6, filter, ndp, x509};
 
 fuzz_target!(|data: &[u8]| {
     let mut fw = filter::Firewall::default();
     let _ = fw.listen(filter::Proto::Tcp, 80, true);
     let (mut b, mut now) = (data, 0u64);
+    let mut six = dhcp6::Client::new([2, 0, 0, 0, 0, 1]);
     while b.len() >= 2 {
         let n = u16::from_le_bytes([b[0], b[1]]);
         let end = 2 + ((n & 0x7FF) as usize).min(b.len() - 2);
@@ -21,7 +22,12 @@ fuzz_target!(|data: &[u8]| {
             let mut n = ndp::Nets::default();
             for t in [0, 5, 7_200_000, 90_000_000] { n.note(&a, [2, 0, 0, 0, 0, 1], t); let _ = n.step(t, true, || Some([t as u8; 16])); assert!(n.addrs().count() <= 6); }
         }
+        // The client's number for its questions is always the same here, so answers can be right.
+        for e in six.input(f, now) { if let dhcp6::Event::Bound(l) | dhcp6::Event::Renewed(l) = e { assert!(l.addr[0] != 0xff && l.renew <= l.rebind && l.preferred <= l.valid && l.renew >= now + 10_000); } }
+        assert!(six.dns().len() <= dhcp6::DNS_MAX);
         now += (n >> 11 & 0xF) as u64 * 1000;
+        let mut sent = 0;
+        while six.step(dhcp6::Want::Address, now, || Some([1, 2, 3, 0])).0.is_some() { sent += 1; assert!(sent < 4); }
         b = &b[end..];
     }
     for (k, f) in fw.flows() { let _ = filter::Firewall::flow_words(k, f, now); }

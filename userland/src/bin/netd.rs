@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 use aurora_userland::netipc::{self as ipc, Ctl};
 use aurora_userland::sysabi::{self as s};
 use aurora_userland::*;
+use netproto::dhcp6;
 use core::ptr::{addr_of, addr_of_mut, read_volatile as rv, write_volatile as wv};
 use core::sync::atomic::{fence, Ordering};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
@@ -235,6 +236,8 @@ struct Net {
     /// Which of these another machine does not have (RFC 4862 duplicate address detection).
     checks6: ndp::Checks,
     router6: Option<[u8; 16]>,
+    /// The DHCPv6 client, what the routers want it to ask for, and its socket (port 546) once it has asked.
+    dhcp6: dhcp6::Client, want6: dhcp6::Want, dhcp6_sock: Option<SocketHandle>,
     rs_sent: u32, rs_at: u64, ra_seen: bool,
 }
 
@@ -312,7 +315,7 @@ impl Net {
     /// that the second try goes the other way where there are both.
     fn resolvers(&self) -> Vec<(Addr, u16)> {
         if let Some(m) = self.dns_manual { return vec![m]; }
-        let (mut four, mut six) = (self.dns.iter().map(|d| netproto::filter::v4(*d)), self.dns6.iter().map(|d| d.0).filter(|d| self.usable6().next().is_some() || ndp::is_link_local(d)));
+        let (mut four, mut six) = (self.dns.iter().map(|d| netproto::filter::v4(*d)), self.dns6.iter().map(|d| d.0).chain(self.dhcp6.dns().iter().copied().filter(|d| !self.dns6.iter().any(|x| x.0 == *d))).filter(|d| self.usable6().next().is_some() || ndp::is_link_local(d)));
         let mut all = Vec::new();
         loop {
             let (a, b) = (four.next(), six.next());
@@ -775,17 +778,30 @@ impl Net {
     }
 
     // ------------------------------------------------------------ IPv6 (SLAAC; smoltcp does neighbour discovery)
-    /// The addresses made from the routers' prefixes that may be used, the one for new connections first.
-    fn usable6(&self) -> impl Iterator<Item = Addr> + '_ { self.nets6.addrs().filter(|a| self.checks6.usable(a)) }
+    /// The addresses made from the routers' prefixes, then the DHCPv6 server's. The interface holds 8 addresses
+    /// (IPv4's and the link-local one among them): with one from DHCPv6 the oldest temporary one gives way.
+    fn all6(&self) -> Vec<Addr> {
+        let mut all: Vec<Addr> = self.nets6.addrs().collect();
+        if let Some(l) = self.dhcp6.lease() {
+            if all.len() >= 2 * ndp::NETS_MAX + 2 { if let Some(old) = self.nets6.temporary().last() { all.retain(|a| *a != old); } }
+            if !all.contains(&l.addr) { all.push(l.addr); }
+        }
+        all
+    }
+    /// Those that may be used, the one for new connections first.
+    fn usable6(&self) -> impl Iterator<Item = Addr> + '_ { self.all6().into_iter().filter(|a| self.checks6.usable(a)) }
+    /// How many bits of `a` its network has: machines of the same /64 are reached directly, unless the address is
+    /// from DHCPv6 and no router said they are on the link.
+    fn prefix6(&self, a: &Addr) -> u8 { if self.dhcp6.lease().is_some_and(|l| l.addr == *a) && !self.nets6.on_link(a) { 128 } else { 64 } }
 
     /// Gives the interface the addresses in use, if they changed.
     fn v6_addrs(&mut self) {
         // smoltcp takes the first of equally good addresses for a new connection: the newest temporary one.
-        let six: Vec<Addr> = self.usable6().chain([self.ll6]).collect();
-        if self.iface.ip_addrs().iter().filter_map(|c| match c.address() { IpAddress::Ipv6(a) => Some(a.octets()), _ => None }).eq(six.iter().copied()) { return; }
+        let six: Vec<(Addr, u8)> = self.usable6().chain([self.ll6]).map(|a| (a, self.prefix6(&a))).collect();
+        if self.iface.ip_addrs().iter().filter_map(|c| match c.address() { IpAddress::Ipv6(a) => Some((a.octets(), c.prefix_len())), _ => None }).eq(six.iter().copied()) { return; }
         self.iface.update_ip_addrs(|a| {
             a.retain(|c| matches!(c, IpCidr::Ipv4(_)));
-            for x in six { let _ = a.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::from(x)), 64)); }
+            for (x, n) in six { let _ = a.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::from(x)), n)); }
         });
     }
 
@@ -800,6 +816,12 @@ impl Net {
             }
             self.ra_seen = true;
             self.nets6.note(&a, self.mac, t);
+            // A router that offers more than another did is followed; one that offers less ends nothing.
+            let want = if a.managed { dhcp6::Want::Address } else if a.other { dhcp6::Want::Info } else { dhcp6::Want::Nothing };
+            if a.lifetime_s > 0 && want as u8 > self.want6 as u8 {
+                self.want6 = want;
+                self.event(format!("ipv6: router {} says {} from a DHCPv6 server", addr_str(&a.router), if a.managed { "addresses come" } else { "DNS servers come" }));
+            }
             if ndp::note_dns(&mut self.dns6, &a, t) { self.dns6_changed(); }
         }
         if !self.ra_seen && self.rs_sent < 3 && t >= self.rs_at + 4000 {
@@ -822,20 +844,62 @@ impl Net {
                 None => { self.iface.routes_mut().remove_default_ipv6_route(); self.event(String::from("ipv6: no router any more")); }
             }
         }
+        self.dhcp6_step(t);
         // Each address is used once no other machine on the link says it has it.
-        let all: Vec<Addr> = self.nets6.addrs().collect();
+        let all = self.all6();
         for a in self.checks6.want(&all, t) { let f = ndp::probe(self.mac, &a); self.rings.send_link(&f); }
         for f in core::mem::take(&mut self.rings.claims) {
             if let Some(ndp::Checked::Taken(a)) = ndp::claimed(&f, self.mac).and_then(|a| self.checks6.claim(&a)) {
                 self.nets6.drop(&a);
+                self.dhcp6.taken(&a, t);
                 self.event(format!("ipv6: another machine has the address {}; it is not used here", addr_str(&a)));
             }
         }
         while let Some(ndp::Checked::Free(a)) = self.checks6.free(t) {
             if self.nets6.lasting().any(|x| x == a) { self.event(format!("ipv6: address {}/64 from the router's prefix", addr_str(&a))); }
+            else if self.dhcp6.lease().is_some_and(|l| l.addr == a) { self.event(format!("ipv6: address {}/{} from the DHCPv6 server", addr_str(&a), self.prefix6(&a))); }
             else { self.event(format!("ipv6: connections from here use the temporary address {}", addr_str(&a))); }
         }
         self.v6_addrs();
+    }
+
+    /// Asks the DHCPv6 servers of the link what the routers said they give out, and takes their answers.
+    fn dhcp6_step(&mut self, t: u64) {
+        let link = IpAddress::Ipv6(Ipv6Address::from(self.ll6));
+        let mut events = Vec::new();
+        if let Some(h) = self.dhcp6_sock {
+            let s = self.sockets.get_mut::<udp::Socket>(h);
+            // Answers come to the link-local address, from the server's or a relay's port.
+            while let Ok((b, m)) = s.recv() { if m.endpoint.port == dhcp6::SERVER_PORT { events.extend(self.dhcp6.input(b, t)); } }
+        }
+        let (send, event) = self.dhcp6.step(self.want6, t, || { let mut r = [0u8; 4]; random(&mut r).ok().map(|_| r) });
+        events.extend(event);
+        if let Some(m) = send {
+            let h = match self.dhcp6_sock {
+                Some(h) => h,
+                None => {
+                    let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0u8; 4096]);
+                    let mut s = udp::Socket::new(mk(), mk());
+                    let _ = s.bind(dhcp6::CLIENT_PORT);
+                    *self.dhcp6_sock.insert(self.sockets.add(s))
+                }
+            };
+            let mut to = udp::UdpMetadata::from((IpAddress::Ipv6(Ipv6Address::from(dhcp6::GROUP)), dhcp6::SERVER_PORT));
+            to.local_address = Some(link);
+            let _ = self.sockets.get_mut::<udp::Socket>(h).send_slice(&m, to);
+        }
+        for e in events {
+            match e {
+                // It is checked against the other machines first, and reported when it is in use.
+                dhcp6::Event::Bound(_) => {}
+                dhcp6::Event::Renewed(l) => self.event(format!("dhcp6: {} renewed", addr_str(&l.addr))),
+                dhcp6::Event::Lost(a) => self.event(format!("dhcp6: {} is no longer ours", addr_str(&a))),
+                dhcp6::Event::Dns => {
+                    let l = self.dhcp6.dns().iter().map(addr_str).collect::<Vec<_>>().join(", ");
+                    self.event(format!("dhcp6: DNS servers: {}", if l.is_empty() { "none" } else { l.as_str() }));
+                }
+            }
+        }
     }
 
     fn dns6_changed(&mut self) {
@@ -852,6 +916,7 @@ impl Net {
         t.push_str(&format!("{}\n", list(self.nets6.temporary().filter(|a| self.checks6.usable(a)).collect())));
         t.push_str(&format!("{}\n", self.resolvers().iter().filter(|r| as_v4(&r.0).is_none()).map(|r| addr_str(&r.0)).collect::<Vec<_>>().join(", ")));
         t.push_str(&format!("{}\n", self.dns_from.map(|a| addr_str(&a)).unwrap_or_default()));
+        t.push_str(&format!("{}\n", self.dhcp6.lease().filter(|l| self.checks6.usable(&l.addr)).map(|l| format!("{}/{}", addr_str(&l.addr), self.prefix6(&l.addr))).unwrap_or_default()));
         t.into_bytes()
     }
 
@@ -1389,7 +1454,7 @@ extern "C" fn run() -> ! {
     let dhcp = sockets.add(dhcpv4::Socket::new());
     let mut net = Net { rings, iface, sockets, dhcp: Some(dhcp), dns: Vec::new(), dns_manual: None, dns6: Vec::new(), dns_from: None, rng: seed | 1, ip: [0; 4], dns_cache: Vec::new(), dns_hits: 0, dns_misses: 0,
         next_port: 49152 + (seed as u16 & 0x3FFF), serve: None, lines: alloc::collections::VecDeque::new(), fetch_base: fetch, fetch_seq: 0, vpn: None,
-        apps: Vec::new(), next_sock: 1, mac, ll6: ndp::link_local(mac), nets6: ndp::Nets::default(), checks6: ndp::Checks::default(), router6: None, rs_sent: 0, rs_at: 0, ra_seen: false };
+        apps: Vec::new(), next_sock: 1, mac, ll6: ndp::link_local(mac), nets6: ndp::Nets::default(), checks6: ndp::Checks::default(), router6: None, dhcp6: dhcp6::Client::new(mac), want6: dhcp6::Want::Nothing, dhcp6_sock: None, rs_sent: 0, rs_at: 0, ra_seen: false };
     net.v6_addrs();
     put!(state, ipc::STATE_READY);
     loop {
@@ -1488,6 +1553,7 @@ impl Net {
     fn relink(&mut self) {
         (self.router6, self.ra_seen, self.rs_sent, self.rs_at) = (None, false, 0, 0);
         self.dns6.clear();
+        (self.dhcp6, self.want6) = (dhcp6::Client::new(self.mac), dhcp6::Want::Nothing);
         self.nets6 = ndp::Nets::default();
         self.checks6 = ndp::Checks::default();
         self.rings.ra.clear();

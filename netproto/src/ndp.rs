@@ -139,6 +139,8 @@ pub struct Prefix { pub prefix: [u8; 16], pub len: u8, pub on_link: bool, pub au
 pub struct Advert {
     /// The router (its link-local source address) and how long it is a default router (0: not one).
     pub router: [u8; 16], pub lifetime_s: u16,
+    /// A DHCPv6 server gives out addresses, or only what goes with them (see `dhcp6`).
+    pub managed: bool, pub other: bool,
     pub prefixes: Vec<Prefix>,
     pub mtu: Option<u32>,
     /// DNS servers (RFC 8106), each with how many seconds it may be used (0: no longer).
@@ -220,7 +222,7 @@ struct Net6 { /** The address made from the adapter's MAC. */ lasting: [u8; 16],
 
 /// The IPv6 networks and routers of the link (RFC 4861 6.3.4, RFC 4862 5.5.3), from every router's advertisements.
 #[derive(Default)]
-pub struct Nets { list: Vec<Net6>, /** Default routers and when each stops being one, the one in use first. */ routers: Vec<([u8; 16], u64)> }
+pub struct Nets { list: Vec<Net6>, /** Default routers and when each stops being one, the one in use first. */ routers: Vec<([u8; 16], u64)>, /** /64s whose machines are on the link itself, and until when. */ on_link: Vec<([u8; 8], u64)> }
 
 /// Networks at most, so that an interface with 8 addresses holds them all: each has a lasting address and up to
 /// `TEMP_MAX` temporary ones, beside the link-local and the IPv4 address.
@@ -238,6 +240,11 @@ impl Nets {
             Some(i) => self.routers[i].1 = until,
             None if a.lifetime_s > 0 && self.routers.len() < ROUTERS_MAX => self.routers.push((a.router, until)),
             None => {}
+        }
+        for p in a.prefixes.iter().filter(|p| p.on_link && p.len == 64 && !is_link_local(&p.prefix) && p.prefix[0] != 0xff) {
+            let mut net = [0u8; 8]; net.copy_from_slice(&p.prefix[..8]);
+            self.on_link.retain(|n| n.0 != net);
+            if p.valid_s > 0 && self.on_link.len() < 2 * NETS_MAX { self.on_link.push((net, now + p.valid_s as u64 * 1000)); }
         }
         for p in a.slaac() {
             let lasting = with_prefix(&p.prefix, mac);
@@ -259,6 +266,7 @@ impl Nets {
     /// lasting addresses that ended.
     pub fn step(&mut self, now: u64, temporary: bool, mut random: impl FnMut() -> Option<[u8; 16]>) -> Vec<[u8; 16]> {
         self.routers.retain(|r| r.1 > now);
+        self.on_link.retain(|n| n.1 > now);
         let ended = self.list.iter().filter(|n| n.valid <= now).map(|n| n.lasting).collect();
         self.list.retain(|n| n.valid > now);
         let router = self.router();
@@ -270,6 +278,8 @@ impl Nets {
         ended
     }
 
+    /// Whether the machines of `a`'s /64 are on the link itself, not behind the router.
+    pub fn on_link(&self, a: &[u8; 16]) -> bool { self.on_link.iter().any(|n| n.0 == a[..8]) }
     /// The default router in use: the first that is still one, so it changes only when that one goes.
     pub fn router(&self) -> Option<[u8; 16]> { self.routers.first().map(|r| r.0) }
     pub fn routers(&self) -> impl Iterator<Item = [u8; 16]> + '_ { self.routers.iter().map(|r| r.0) }
@@ -296,7 +306,7 @@ pub fn parse_advert(f: &[u8]) -> Option<Advert> {
     let mut src = [0u8; 16]; src.copy_from_slice(&ip[8..24]);
     let mut dst = [0u8; 16]; dst.copy_from_slice(&ip[24..40]);
     if !is_link_local(&src) || csum(&src, &dst, 58, msg) != 0 { return None; }
-    let mut a = Advert { router: src, lifetime_s: be16(msg, 6)?, ..Advert::default() };
+    let mut a = Advert { router: src, lifetime_s: be16(msg, 6)?, managed: msg[5] & 0x80 != 0, other: msg[5] & 0x40 != 0, ..Advert::default() };
     let mut o = 16;
     while o + 2 <= msg.len() {
         let (ty, len) = (msg[o], msg[o + 1] as usize * 8);

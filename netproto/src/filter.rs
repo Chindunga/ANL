@@ -58,7 +58,9 @@ const BROADCAST: Addr = v4([255; 4]);
 /// Multicast DNS (RFC 6762): a one-shot question goes to the group, the answers come from each who has one.
 const MDNS: Addr = v4([224, 0, 0, 251]);
 /// Addresses that stand for many machines: the answer comes from another address than the question went to.
-fn is_group(a: &Addr) -> bool { *a == BROADCAST || *a == MDNS }
+fn is_group(a: &Addr) -> bool { GROUPS.contains(a) }
+/// Where one question goes to many, each of whom may answer from an address of its own.
+const GROUPS: [Addr; 3] = [BROADCAST, MDNS, crate::dhcp6::GROUP];
 
 /// A tracked connection, seen from this machine: protocol, local port (the echo id for ICMP), far address and port.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
@@ -277,10 +279,10 @@ impl Firewall {
 
     fn lookup(&self, k: &Key, out: bool) -> Option<Key> {
         if self.flows.contains_key(k) { return Some(*k); }
-        // A reply to a broadcast (a DHCP offer) or to the mDNS group comes from the one who answered, from the
+        // A reply to a broadcast (a DHCP offer), to the mDNS group or to the DHCPv6 servers' comes from the one who answered, from the
         // port that was asked.
         if out { return None; }
-        [BROADCAST, MDNS].iter().map(|g| Key { raddr: *g, ..*k }).find(|b| self.flows.contains_key(b))
+        GROUPS.iter().map(|g| Key { raddr: *g, ..*k }).find(|b| self.flows.contains_key(b))
     }
 
     /// Whether a frame belongs to a tracked connection: the key it was found under, or None for a later fragment

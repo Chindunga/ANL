@@ -224,6 +224,8 @@ pub struct V6 {
     pub resolvers: String,
     /// The resolver, of either family, that answered last.
     pub answered: String,
+    /// The DHCPv6 server's address, with its prefix length.
+    pub dhcp: String,
 }
 
 impl Net {
@@ -883,7 +885,7 @@ impl Net {
         let t = String::from_utf8_lossy(&d).into_owned();
         let mut l = t.lines().map(String::from);
         let mut next = || l.next().unwrap_or_default();
-        Some(V6 { link: next(), address: next(), router: next(), temporary: next(), resolvers: next(), answered: next() })
+        Some(V6 { link: next(), address: next(), router: next(), temporary: next(), resolvers: next(), answered: next(), dhcp: next() })
     }
 
     pub fn start_server(&mut self, port: u16) -> Result<(), String> {
