@@ -154,6 +154,23 @@ record the new process.
   (every such call given a read-only page) and `filemap`, in the `uaccess`
   and process suites; both failed on the old kernel.
 
+### One processor on a kernel stack
+
+A task's kernel stack is in use from the moment its frame is saved until the
+entry stub has left it, which is after SCHED was released. `LEAVING` holds, for
+each processor, the task it has just switched from; the stub clears it (`WayOut`)
+when `rsp` is on the next task's stack.
+
+- `run` waits until no other processor is still on the stack of the task it
+  picked. It waits with SCHED held, so **what follows a switch in an entry
+  handler must not wait for a lock**, and above all not allocate: the processor
+  that waits may have interrupted the holder. The two places that work there
+  (system-call and IPC tracing) write into memory they already have.
+- The collector frees a task only when no processor is on its stack.
+
+Broken until 2026-12-25; see KERNEL.md, "Timers and wake-ups", for how it showed
+and how it is tested.
+
 ### A page that is not there yet
 
 A task that touches a page swapped out to disk, or that finds no free frame,

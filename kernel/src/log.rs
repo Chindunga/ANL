@@ -93,6 +93,8 @@ pub(crate) fn panic(info: &core::panic::PanicInfo) -> ! {
     }
     if let Some(n) = klock::held_here() { let _ = core::fmt::write(&mut c, format_args!(", {} spin lock(s) held", n)); }
     serial::write_line(c.as_str());
+    smp::stop_others();
+    serial::write_line("panic: every processor is stopped");
     loop { x86_64::instructions::hlt(); }
 }
 

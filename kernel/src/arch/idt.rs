@@ -10,6 +10,7 @@ pub fn init() {
     IDT.call_once(|| {
         let mut idt = InterruptDescriptorTable::new();
         idt.breakpoint.set_handler_fn(breakpoint);
+        idt.non_maskable_interrupt.set_handler_fn(non_maskable);
         // SAFETY: the task segment has a stack at this index (`gdt`).
         unsafe { idt.double_fault.set_handler_fn(double_fault).set_stack_index(super::gdt::DOUBLE_FAULT_IST); }
         // Faults go through stubs that keep a user program's general registers for its crash report first.
@@ -84,6 +85,12 @@ snap_stub!(snap_divide_error, divide_error, "8", "0");
 
 extern "x86-interrupt" fn apic_spurious(_f: InterruptStackFrame) {}
 extern "x86-interrupt" fn flush_ipi(_f: InterruptStackFrame) { crate::smp::flush_ipi(); }
+
+/// Another processor's panic (`smp::stop_others`), or the hardware's report of a fault it cannot name.
+extern "x86-interrupt" fn non_maskable(f: InterruptStackFrame) {
+    if crate::smp::STOPPED.load(Ordering::SeqCst) { loop { x86_64::instructions::interrupts::disable(); x86_64::instructions::hlt(); } }
+    panic!("non-maskable interrupt at {:#x}: the hardware reports a fault", f.instruction_pointer.as_u64());
+}
 
 extern "x86-interrupt" fn breakpoint(_f: InterruptStackFrame) { BREAKPOINTS.fetch_add(1, Ordering::SeqCst); }
 

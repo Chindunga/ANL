@@ -278,6 +278,11 @@ impl Provider for Console {
                 let ok = a.trim().parse().is_ok_and(|p| proc::freeze(p, stop));
                 serial::write_line(&format!("kselftest: {} pid {}: {}", if stop { "freeze" } else { "thaw" }, a.trim(), if ok { "done" } else { "no such process" }));
             }
+            // The kernel asks a file-system server for the same folder again and again, lending it CPU 0 each time.
+            else if let Some(p) = what.strip_prefix("list ") {
+                let n = (0..300).filter(|_| self.s.list(p.trim()).is_ok()).count();
+                serial::write_line(&format!("kselftest: {} read {} times", p.trim(), n));
+            }
             else { harden_selftest::run(what); }
         }
         if proc::alive(self.shell) {

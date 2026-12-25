@@ -77,6 +77,7 @@ pub(super) fn traced_caller() -> Option<(u32, u32)> {
     })
 }
 
+/// Allocates nothing (the ring has its full size from the start): see the end of [`syscall_rust`].
 pub(super) fn trace_push(group: u32, r: sysabi::TraceRecord) {
     without_interrupts(|| {
         let mut tr = TRACES.lock();
@@ -110,7 +111,7 @@ pub(super) fn trace_ended(group: u32) {
 
 /// Gate entry. A call whose buffer lies on a page that is swapped out to disk is restarted once the kernel
 /// task has fetched the page, instead of failing.
-pub(super) extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
+pub(super) fn syscall_rust(rsp: u64) -> u64 {
     // SAFETY: the stub passes the address of the frame it has just saved on the caller's kernel stack. This task is
     // on the CPU, so nobody else uses the frame until the call returns.
     let f = unsafe { &mut *(rsp as *mut Frame) };
@@ -122,9 +123,16 @@ pub(super) extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
     // IPC tracing (`ipc trace <pid>`): the IPC calls of one process, with their results, to the serial log.
     let ipc = if crate::chan::TRACE.load(Ordering::Relaxed) != 0 { sysabi::lookup(nr).filter(|x| x.class == sysabi::Class::Ipc).and_then(|x| ipc_traced().map(|t| (x.name, t))) } else { None };
     let out = syscall_inner(rsp);
+    // When another task goes on (`out != rsp`), a processor that was given this one may be waiting, with the
+    // scheduler's lock held, for this stack to be left (`scheduler::run`): what is done here then takes no lock that
+    // could be held around a wait for that one, the heap's above all.
     if let Some((name, tid)) = ipc {
-        let res = if out != rsp { String::from("blocked") } else if let Some(e) = sysabi::Errno::from_ret(f.rax) { format!("{:?}", e) } else { format!("{}", f.rax) };
-        crate::serial::write_line(&format!("ipc: pid {} {}({:#x}, {:#x}, {:#x}) = {}", tid, name, args.0, args.1, args.2, res));
+        let mut line = crate::log::heapless_fmt::Buf::new();
+        let _ = core::fmt::write(&mut line, format_args!("ipc: pid {} {}({:#x}, {:#x}, {:#x}) = ", tid, name, args.0, args.1, args.2));
+        let _ = if out != rsp { core::fmt::write(&mut line, format_args!("blocked")) }
+            else if let Some(e) = sysabi::Errno::from_ret(f.rax) { core::fmt::write(&mut line, format_args!("{:?}", e)) }
+            else { core::fmt::write(&mut line, format_args!("{}", f.rax)) };
+        crate::serial::write_line(line.as_str());
     }
     if let Some((tid, group)) = traced {
         let r = sysabi::TraceRecord { tid, nr: nr as u32, a0: args.0, a1: args.1, a2: args.2, ret: if out == rsp { f.rax } else { sysabi::TRACE_BLOCKED }, ms: TICKS.load(Ordering::Relaxed) * 10 };
@@ -138,9 +146,11 @@ pub(super) extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
             deliver(s, cur, f);
         }
     }
+    // Another task goes on: the pass that chose it has seen to what this call woke, and this stack is to be left.
+    if out != rsp { return out; }
     // A task this call woke may wait for an idle CPU.
     flush_kick();
-    if out == rsp && f.rax == Errno::Fault.ret() {
+    if f.rax == Errno::Fault.ret() {
         let va = crate::swap::take_want();
         if va != 0 {
             let mut lock = SCHED.lock(); let s = &mut *lock;
@@ -160,7 +170,7 @@ pub(super) extern "sysv64" fn syscall_rust(rsp: u64) -> u64 {
     out
 }
 
-pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
+pub(super) fn syscall_inner(rsp: u64) -> u64 {
     // SAFETY: the stub passes the address of the frame it has just saved on the caller's kernel stack. This task is
     // on the CPU, so nobody else uses the frame until the call returns.
     let f = unsafe { &mut *(rsp as *mut Frame) };
@@ -211,7 +221,7 @@ pub(super) extern "sysv64" fn syscall_inner(rsp: u64) -> u64 {
                     if tr.iter().any(|x| x.target == group) { f.rax = Errno::Exist.ret(); }
                     else if tr.len() >= sysabi::TRACE_MAX { f.rax = Errno::Again.ret(); }
                     else {
-                        tr.push(Trace { target: group, tracer: mine, ring: alloc::collections::VecDeque::new(), lost: 0, ended: false });
+                        tr.push(Trace { target: group, tracer: mine, ring: alloc::collections::VecDeque::with_capacity(sysabi::TRACE_RING), lost: 0, ended: false });
                         TRACING.fetch_add(1, Ordering::Relaxed);
                         f.rax = 0;
                     }

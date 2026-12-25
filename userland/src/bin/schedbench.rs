@@ -7,7 +7,8 @@
 //!   how late it woke (median, 99th percentile, worst).
 //! - **Lifecycle**: 100 programs started and reaped; the free memory and the kernel heap afterwards.
 //!
-//! `schedbench short` measures only 1 to 8 programs and how evenly they share.
+//! `schedbench short` measures only 1 to 8 programs and how evenly they share. `schedbench yield` has three programs
+//! hand the CPU to each other for three seconds, so that each is picked again the moment it was left.
 //!
 //! A child is the same program with arguments: `kid <ms> <nice> <cpu or -> <report to pid, 0: none>`. A program
 //! may have at most `MAX_CHILDREN` children, so more spinners are started through `fan <count> <ms> <root>`
@@ -83,6 +84,19 @@ fn start_for(ms: u64, nice: u64, cpu: Option<u8>, report: u64) -> Result<u32, Er
     spawn_with_args("schedbench", &b[..w])
 }
 
+/// Gives the CPU away again and again for `ms`; every call must come back with what the program had before it.
+fn yielder(ms: u64) -> i32 {
+    let end = uptime_ms() + ms;
+    let (mut n, mut x) = (0u64, pid());
+    while uptime_ms() < end {
+        for _ in 0..16 { x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); yield_now(); n += 1; }
+    }
+    // The same sum without a call in between.
+    let mut y = pid();
+    for _ in 0..n { y = y.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); }
+    (n == 0 || x != y) as i32
+}
+
 /// Starts a fan child that starts `count` spinners reporting to this program.
 fn start_fan(count: usize, ms: u64) -> Result<u32, Errno> {
     let mut b = [0u8; 64];
@@ -156,7 +170,14 @@ fn main() -> i32 {
     let mut ab = [0u8; 256];
     let block: &'static [u8] = unsafe { core::mem::transmute::<&[u8], &'static [u8]>(args_into(&mut ab)) };
     let (mut args, _) = arg_block(block);
-    match args.next() { Some("kid") => return kid(args), Some("fan") => return fan(args), _ => {} }
+    match args.next() { Some("kid") => return kid(args), Some("fan") => return fan(args), Some("yielder") => return yielder(3000),
+        Some("yield") => {
+            let n = (0..3).filter(|_| spawn_with_args("schedbench", b"yielder\0").is_ok()).count();
+            let clean = reap(n);
+            say(if n == 3 && clean == 3 { "schedbench: yield round done, 3 of 3 ok\n" } else { "schedbench: yield round done BAD\n" });
+            return 0;
+        }
+        _ => {} }
     // `schedbench short`: only how evenly 2 to 8 programs share, for the kernel's lost-timer test.
     let short = { let (mut a, _) = arg_block(block); a.next() == Some("short") };
     let mut bad = 0;

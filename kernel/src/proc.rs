@@ -1368,7 +1368,7 @@ pub fn collect() -> Vec<(u32, u32, String)> {
             if t.state == State::Dead && t.died == 0 { t.died = now; }
             let held = t.parent != 0 && t.parent != u32::MAX && alive.contains(&t.parent) && now < t.died + 3000;
             let owns = !t.thread && holders.contains(&t.pid);
-            if t.state == State::Dead && t.on == NONE && now >= t.died + 2 && !held && !owns {
+            if t.state == State::Dead && t.on == NONE && now >= t.died + 2 && !held && !owns && !stack_in_use(i, usize::MAX) {
                 // Its parent may still ask for it: the task goes, but its exit record stays until it is collected.
                 let record = (!t.thread && t.parent != 0 && t.parent != u32::MAX && alive.contains(&t.parent)).then(|| (t.parent, t.pid, t.code));
                 let t = s.tasks[i].take().unwrap();

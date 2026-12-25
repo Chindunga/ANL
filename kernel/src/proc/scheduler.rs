@@ -192,7 +192,12 @@ core::arch::global_asm!(r#"
     mov rdi, rsp
 .endm
 .macro RESTORE
+    // `WayOut`: the stack to go on with, and what says that this processor is still on the old one.
     mov rsp, rax
+    test rdx, rdx
+    jz 2f
+    mov qword ptr [rdx], 0
+2:
     fxrstor [rsp]
     add rsp, 512
     pop r15
@@ -232,7 +237,69 @@ aurora_page_wait_entry:
     SAVE
     call {page_wait}
     RESTORE
-"#, timer = sym timer_rust, apic_timer = sym apic_timer_rust, resched = sym resched_rust, syscall = sym syscall_rust, page_wait = sym page_wait_rust);
+"#, timer = sym timer_out, apic_timer = sym apic_timer_out, resched = sym resched_out, syscall = sym syscall_out, page_wait = sym page_wait_out);
+
+/// What an entry stub goes on with (in `rax` and `rdx`): the saved frame of the task that runs now, and the mark to
+/// clear once the processor is off the stack of the one that ran before.
+#[repr(C)]
+pub(super) struct WayOut { rsp: u64, left: *const AtomicUsize }
+
+/// Per CPU: the task it has just switched from (slot and one), until it is off that task's kernel stack.
+///
+/// The rest of the handler and the way out run on that stack with the scheduler's lock released, so another processor
+/// may pick the task by then. It must not run it yet: the task's next call would be handled on the same stack, over
+/// the frames this processor still returns through (until 2026-12-25: now and then a general protection fault at the
+/// end of a call, or a wrong value in a register).
+#[repr(align(64))]
+struct Leaving(AtomicUsize);
+static LEAVING: [Leaving; MAXCPU] = [const { Leaving(AtomicUsize::new(0)) }; MAXCPU];
+
+/// Times a processor waited for another to be off a task's stack.
+pub static STACK_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a processor other than `cpu` is still on the kernel stack of the task in `slot`. Asked with the scheduler's
+/// lock held.
+pub(super) fn stack_in_use(slot: usize, cpu: usize) -> bool {
+    LEAVING.iter().enumerate().any(|(c, l)| c != cpu && l.0.load(Ordering::Acquire) == slot + 1)
+}
+
+/// The end of every entry: `rsp` is the frame the stub saved, `next` the one to go on with.
+fn way_out(rsp: u64, next: u64) -> WayOut {
+    if next == rsp { return WayOut { rsp, left: core::ptr::null() }; }
+    let cpu = smp::cpu();
+    #[cfg(feature = "test-serial")]
+    linger(cpu);
+    WayOut { rsp: next, left: &LEAVING[cpu].0 }
+}
+
+/// `kselftest slow-exit`: until this tick a processor takes 3 ms more for every fourth way off a task's stack, and
+/// looks whether anyone else wrote there: as when a hypervisor takes the processor away just then. (The kernel looks
+/// for an answer for up to a millisecond before it lends CPU 0, so less finds nothing.) The switches watched, and
+/// those where someone did.
+#[cfg(feature = "test-serial")]
+pub static SLOW_EXIT: (AtomicU64, AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+
+#[cfg(feature = "test-serial")]
+#[inline(never)]
+fn linger(cpu: usize) {
+    static TURN: AtomicU64 = AtomicU64::new(0);
+    if TICKS.load(Ordering::Relaxed) >= SLOW_EXIT.0.load(Ordering::Relaxed) || LEAVING[cpu].0.load(Ordering::Relaxed) == 0 { return; }
+    if TURN.fetch_add(1, Ordering::Relaxed) % 4 != 0 { return; }
+    let mark = rdtsc() | 1;
+    let mut mine = [mark; 32];
+    let at = core::hint::black_box(&mut mine);
+    let most = tsc_per_us() * 3000;
+    while rdtsc().saturating_sub(mark) < most { core::hint::spin_loop(); }
+    SLOW_EXIT.1.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: the local array, read as it is in memory now.
+    if at.iter().any(|w| unsafe { core::ptr::read_volatile(w) } != mark) { SLOW_EXIT.2.fetch_add(1, Ordering::Relaxed); }
+}
+
+extern "sysv64" fn timer_out(rsp: u64) -> WayOut { way_out(rsp, timer_rust(rsp)) }
+extern "sysv64" fn apic_timer_out(rsp: u64) -> WayOut { way_out(rsp, apic_timer_rust(rsp)) }
+extern "sysv64" fn resched_out(rsp: u64) -> WayOut { way_out(rsp, resched_rust(rsp)) }
+extern "sysv64" fn syscall_out(rsp: u64) -> WayOut { way_out(rsp, syscall_rust(rsp)) }
+extern "sysv64" fn page_wait_out(rsp: u64) -> WayOut { way_out(rsp, page_wait_rust(rsp)) }
 
 unsafe extern "C" {
     fn aurora_timer_entry();
@@ -262,7 +329,7 @@ pub fn page_wait() {
     unsafe { core::arch::asm!("int 0x81") };
 }
 
-pub(super) extern "sysv64" fn page_wait_rust(rsp: u64) -> u64 {
+fn page_wait_rust(rsp: u64) -> u64 {
     let cpu = smp::cpu();
     let mut lock = SCHED.lock(); let s = &mut *lock;
     let cur = s.cur[cpu];
@@ -327,7 +394,7 @@ pub(super) fn update_time_page(ticks: u64) {
 }
 
 /// PIT tick on CPU 0: advances the clock and schedules CPU 0.
-pub(super) extern "sysv64" fn timer_rust(rsp: u64) -> u64 {
+fn timer_rust(rsp: u64) -> u64 {
     crate::telemetry::wake();
     let ticks = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
     crate::entropy::add(ticks);
@@ -363,7 +430,7 @@ pub static LOCK_WAITS: AtomicU64 = AtomicU64::new(0);
 pub static LOCK_MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Reschedule interrupt on an idle application processor: pick up the task that was just woken.
-pub(super) extern "sysv64" fn resched_rust(rsp: u64) -> u64 {
+fn resched_rust(rsp: u64) -> u64 {
     smp::eoi();
     let cpu = smp::cpu();
     let Some(mut lock) = sched_soon() else { return rsp };
@@ -380,7 +447,7 @@ pub(super) extern "sysv64" fn resched_rust(rsp: u64) -> u64 {
 }
 
 /// LAPIC timer tick on an application processor.
-pub(super) extern "sysv64" fn apic_timer_rust(rsp: u64) -> u64 {
+fn apic_timer_rust(rsp: u64) -> u64 {
     smp::eoi();
     let cpu = smp::cpu();
     crate::watchdog::ap_tick(cpu);
@@ -704,6 +771,15 @@ pub(super) fn run(s: &mut Sched, cpu: usize, next: usize) -> u64 {
     let prev = s.cur[cpu];
     let pid_at = |s: &Sched, i: usize| s.tasks.get(i).and_then(|t| t.as_ref()).map(|t| t.pid).unwrap_or(0);
     let (from, to) = (pid_at(s, prev), pid_at(s, next));
+    if next != prev {
+        // Another processor has just switched from it: it takes a few instructions to be off its stack, and needs
+        // nothing from this one for them.
+        if stack_in_use(next, cpu) {
+            STACK_WAITS.fetch_add(1, Ordering::Relaxed);
+            while stack_in_use(next, cpu) { core::hint::spin_loop(); }
+        }
+        LEAVING[cpu].0.store(prev + 1, Ordering::Release);
+    }
     let t = s.tasks[next].as_mut().unwrap();
     t.on = cpu as u8;
     t.last = cpu as u8;
@@ -831,6 +907,7 @@ pub fn unpark() {
             let i = s.idle[c];
             if i != usize::MAX && i < MAX { s.tasks[i] = None; }
             s.idle[c] = usize::MAX;
+            LEAVING[c].0.store(0, Ordering::Release);
         }
         for t in s.tasks.iter_mut().flatten() { if t.pid != 0 { t.on = NONE; } }
     });

@@ -46,10 +46,16 @@ atexit.register(Started.stop_all)
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(124))
 
 def wait_for(pat, after=0, timeout=240):
-    t = time.time()
+    t = time.time(); stopped = None
     while time.time() - t < timeout:
         m = re.search(pat, log()[after:])
         if m: return m
+        # A kernel that panicked says nothing more: no use waiting for the rest of the suite's lines one by one. (A test
+        # that makes it panic waits for the panic's own words.)
+        if stopped is None and "KERNEL PANIC" in log()[after:]: stopped = time.time()
+        if stopped is not None and time.time() - stopped > 3 and not re.search("(?i)panic|violation|smashing", pat):
+            why = re.search(r"KERNEL PANIC[\s\S]{0,900}", log()[after:]).group(0)
+            raise RuntimeError("the kernel stopped while waiting for " + pat + "\n" + why)
         time.sleep(0.3)
     failures.append("timeout: " + pat); print("TIMEOUT waiting for", pat); return None
 
@@ -2384,6 +2390,20 @@ def process_smoke():
         require(r"out:   heap used in a tick that stopped the kernel 0\b", n)
         q.run("kselftest lost-ticks", r"timer interrupts of the other processors taken again")
         for l in re.findall(r"schedbench: [^\n]*", log()[n:]): print("  without timer: " + l)
+        # A processor that switches from a task is on its kernel stack a little longer: here, much longer. No other may
+        # run the task until then (a general protection fault at boot, 2026-12-25).
+        # File-system servers move between the processors (the kernel lends them CPU 0 while it waits), and programs that
+        # hand the CPU to each other are picked again at once. Again if none came near the other's stack.
+        for attempt in range(3):
+            n = q.mark(); q.run("kselftest slow-exit", r"processors leave a task's stack slowly")
+            q.run("kselftest list /media/qemu-vvfat", r"kselftest: /media/\S+ read 300 times", 60)
+            q.run("run schedbench yield"); require(r"schedbench: yield round done, 3 of 3 ok", n, 60)
+            n = q.mark(); q.run("kselftest slow-exit", r"switches watched"); require(r"\d+ waits for one", n)
+            m = re.search(r"kselftest: (\d+) switches watched, (\d+) stacks in use by two processors, (\d+) waits for one", log()[n:])
+            print("  slow exit: " + m.group(0))
+            if int(m.group(1)) < 200 or int(m.group(2)): raise RuntimeError("two processors on one kernel stack: " + m.group(0))
+            if int(m.group(3)): break
+        else: raise RuntimeError("no processor ever came near a stack in use: the test shows nothing")
         # Roadmap 6.2: scheduler measurements (scale, fairness, nice, wake-up latency, lifecycle leaks).
         n = q.mark(); q.run("run schedbench"); require(r"schedbench: done", n, 300)
         for l in re.findall(r"schedbench: [^\n]*", log()[n:]): print("  " + l)
@@ -3874,6 +3894,10 @@ def hardening_smoke():
         if not wait_for(r"KERNEL PANIC[\s\S]*kernel stack smashing detected|kernel stack smashing detected[\s\S]*KERNEL PANIC", n, 30):
             failures.append("kernel stack cookie did not stop an overrun")
         if re.search(r"kselftest: the kernel carried on", log()[n:]): failures.append("kernel carried on after a stack overrun")
+        # All of it stops, not only the processor that found out.
+        if not wait_for(r"panic: every processor is stopped", n, 10): failures.append("a panic did not stop the other processors")
+        m = q.mark(); time.sleep(3)
+        if log()[m:].strip(): failures.append("something went on after a panic: " + log()[m:][:200])
         # The panic report names where it happened and what was running.
         if not wait_for(r"panic context: cpu \d+ of \d+, uptime \d+ ms, kernel image at 0x[0-9a-f]+, (running pid \d+ \([^)]*\)|running task unknown)[^\n]*, \d+ spin lock\(s\) held", n, 10):
             failures.append("kernel panic report has no context line")

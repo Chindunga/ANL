@@ -32,6 +32,24 @@ pub fn resched(cpu: usize) {
         lapic_write(0x300, 0x4000 | RESCHED_VECTOR as u32);
     });
 }
+/// Set once a processor stops the machine with a panic; the others halt at the interrupt it sends them.
+pub static STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// The last step of a panic: every other processor halts where it is, also one with interrupts off. Whatever went
+/// wrong here may have left the kernel's data half changed, and nothing may go on to write files from it.
+pub fn stop_others() {
+    STOPPED.store(true, Ordering::SeqCst);
+    if !READY.load(Ordering::Relaxed) { return; }
+    let me = cpu();
+    for c in 0..MAXCPU {
+        let id = apic_id_of(c);
+        if c == me || id == u32::MAX || (c != 0 && !ap_online(c)) { continue; }
+        for _ in 0..1_000_000 { if lapic_read(0x300) & 1 << 12 == 0 { break; } core::hint::spin_loop(); }
+        lapic_write(0x310, id << 24);
+        // Non-maskable, physical destination, level assert.
+        lapic_write(0x300, 0x4400);
+    }
+}
 /// Interrupts CPU 0 out of a halt (the kernel's doorbell); it does nothing else there.
 pub fn wake_bsp() {
     if smp_cpu_is_bsp() { return; }

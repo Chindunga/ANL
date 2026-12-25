@@ -194,6 +194,22 @@ pub(crate) mod harden_selftest {
                 crate::serial::write_line(if on { "kselftest: timer interrupts of the other processors ignored for 40 s" } else { "kselftest: timer interrupts of the other processors taken again" });
                 return;
             }
+            // Processors take their time to leave a task's stack for 40 s, or until the next call: nobody else may be
+            // on it meanwhile.
+            "slow-exit" => {
+                use core::sync::atomic::Ordering::Relaxed;
+                let (until, watched, shared) = &crate::proc::SLOW_EXIT;
+                let now = crate::arch::idt::TICKS.load(Relaxed);
+                if until.load(Relaxed) <= now {
+                    crate::proc::STACK_WAITS.store(0, Relaxed); watched.store(0, Relaxed); shared.store(0, Relaxed);
+                    until.store(now + 4000, Relaxed);
+                    crate::serial::write_line("kselftest: processors leave a task's stack slowly for 40 s");
+                } else {
+                    until.store(0, Relaxed);
+                    crate::serial::write_line(&alloc::format!("kselftest: {} switches watched, {} stacks in use by two processors, {} waits for one", watched.load(Relaxed), shared.load(Relaxed), crate::proc::STACK_WAITS.load(Relaxed)));
+                }
+                return;
+            }
             "cfi" => {
                 let right: fn(u64, u64) -> u64 = takes_two;
                 // SAFETY: deliberately none: a self-test that calls through the wrong type to see the CFI check stop the kernel.

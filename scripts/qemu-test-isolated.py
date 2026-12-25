@@ -39,10 +39,16 @@ atexit.register(Started.stop_all)
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(124))
 
 def wait_for(pat, after=0, timeout=240):
-    t = time.time()
+    t = time.time(); stopped = None
     while time.time() - t < timeout:
         m = re.search(pat, log()[after:])
         if m: return m
+        # A kernel that panicked says nothing more: no use waiting for the rest of the suite's lines one by one. (A test
+        # that makes it panic waits for the panic's own words.)
+        if stopped is None and "KERNEL PANIC" in log()[after:]: stopped = time.time()
+        if stopped is not None and time.time() - stopped > 3 and not re.search("(?i)panic|violation|smashing", pat):
+            why = re.search(r"KERNEL PANIC[\s\S]{0,900}", log()[after:]).group(0)
+            raise RuntimeError("the kernel stopped while waiting for " + pat + "\n" + why)
         time.sleep(0.3)
     failures.append("timeout: " + pat); print("TIMEOUT waiting for", pat); return None
 
@@ -3817,6 +3823,8 @@ def hardening_smoke():
         if not wait_for(r"KERNEL PANIC[\s\S]*kernel stack smashing detected|kernel stack smashing detected[\s\S]*KERNEL PANIC", n, 30):
             failures.append("kernel stack cookie did not stop an overrun")
         if re.search(r"kselftest: the kernel carried on", log()[n:]): failures.append("kernel carried on after a stack overrun")
+        # All of it stops, not only the processor that found out.
+        if not wait_for(r"panic: every processor is stopped", n, 10): failures.append("a panic did not stop the other processors")
         # The panic report names where it happened and what was running.
         if not wait_for(r"panic context: cpu \d+ of \d+, uptime \d+ ms, kernel image at 0x[0-9a-f]+, (running pid \d+ \([^)]*\)|running task unknown)[^\n]*, \d+ spin lock\(s\) held", n, 10):
             failures.append("kernel panic report has no context line")
