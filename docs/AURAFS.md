@@ -317,6 +317,9 @@ place, after the block before it. They do not show that two distant parts come f
 if somebody with the disk put older blocks back; that shows only in the block where the versions meet. Files under 256 KiB are still read whole and checked when they are
 opened, and so are files under one seal ([ADR 0008](adr/0008-aurafs-held-files.md)).
 
+Private mappings hold their file the same way and read a page when it is touched ("Mapped files" in
+[KERNEL.md](KERNEL.md)).
+
 ## What an append costs
 A plain file, or one sealed block by block, keeps every block before its last. The last is copied to a new place with
 the new data, next to the file if it can be, and published through the journal. That is about 10 block writes for a

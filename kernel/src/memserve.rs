@@ -1,11 +1,15 @@
 //! What the scheduler hands to the kernel task about memory and programs, since it takes the file system: mapped
 //! files, programs starting programs, and pages going to and from the swap area.
 use super::*;
-use proc::{sysabi::Errno, FileOp, SwapOp};
+use proc::{sysabi::Errno, FileOp, Filed, SwapOp};
 
 /// The kernel task's part of memory: files mapped by programs, programs started by programs, and the swap area.
 pub(crate) fn pass(s: &mut Sess) {
     write_back(s);
+    for h in filemap::take_let_go() {
+        s.fs.release(h);
+        if TEST_SERIAL { serial::write_line(&format!("mmap: a file is let go of; {} still held", s.fs.root.held().0)); }
+    }
     programs(s);
     proc::serve_swap(&mut |op| swap_area(s, op));
 }
@@ -62,7 +66,7 @@ fn start(name: &str, file: Option<&[u8]>, uid: u32, user: &str) -> Result<u32, E
 /// mmap of a file: the same rules as `read` for an app (its own data folders always), then the file
 /// system's own access check for the user. msync: the rules of `put`, then the file system's write check.
 /// spawn of a file: built-in programs may start any file the user can read; an app still needs the right to read it.
-fn file(s: &mut Sess, pid: u32, path: &str, uid: u32, op: FileOp) -> Result<Vec<u8>, Errno> {
+fn file(s: &mut Sess, pid: u32, path: &str, uid: u32, op: FileOp) -> Result<Filed, Errno> {
     let Some(acc) = s.accounts.iter().find(|a| a.uid == uid).cloned() else { return Err(Errno::Acces) };
     if !path.starts_with('/') || path.contains("..") { return Err(Errno::Inval); }
     if let Some(v) = proc::veil_of(pid) {
@@ -85,27 +89,38 @@ fn file(s: &mut Sess, pid: u32, path: &str, uid: u32, op: FileOp) -> Result<Vec<
     }
     let fs_err = |e: aurafs::FsError| match e { aurafs::FsError::Denied | aurafs::FsError::ReadOnly => Errno::Acces, aurafs::FsError::NotFound => Errno::NoEnt,
         aurafs::FsError::Quota | aurafs::FsError::NoSpace => Errno::NoSpc, aurafs::FsError::TooLarge => Errno::TooBig, _ => Errno::Inval };
+    if matches!(op, FileOp::MapParts) && s.fs.stat(&cred, path).map_err(fs_err)?.size >= aush::files::IN_PARTS_FROM {
+        match s.fs.hold(&cred, path) {
+            Ok(h) => return Ok(Filed::Held(filemap::HeldFile::new(h))),
+            // Only as a whole.
+            Err(aurafs::FsError::Unsupported) => {}
+            Err(e) => return Err(fs_err(e)),
+        }
+    }
     let current = s.fs.read_file(&cred, path).map_err(fs_err)?;
     if matches!(op, FileOp::MapWrite) { s.fs.check_write(&cred, path).map_err(fs_err)?; }
-    let FileOp::Write(data) = op else { return Ok(current) };
+    let FileOp::Write(data) = op else { return Ok(Filed::Bytes(current)) };
     // The mapped bytes replace the start of the file; anything after them stays.
     let mut out = current;
     if out.len() < data.len() { out.resize(data.len(), 0); }
     out[..data.len()].copy_from_slice(data);
     s.fs.write_file(&cred, path, &out, false).map_err(fs_err)?;
     let _ = s.fs.sync_all();
-    Ok(Vec::new())
+    Ok(Filed::Bytes(Vec::new()))
 }
 
 /// The swap area: sealed cluster files under /var/swap on the root volume, or a swap partition when the kernel claimed
 /// one. Files left from an earlier boot are removed first.
+/// Pages of files that programs have mapped are read here as well.
 fn swap_area(s: &mut Sess, op: SwapOp) -> Result<Vec<u8>, ()> {
+    if let SwapOp::Part(file, off, len) = op { return s.fs.held_read(file.held().ok_or(())?, off, len).map_err(|_| ()); }
     // A swap partition, when the kernel claimed one, takes the place of the files.
     if let Some(sp) = s.host.swap.as_mut() {
         return match op {
             SwapOp::Write(id, data) => sp.write(id, data).map(|_| Vec::new()),
             SwapOp::Read(id) => sp.read(id),
             SwapOp::Delete(id) => { sp.delete(id); Ok(Vec::new()) }
+            SwapOp::Part(..) => Err(()),
         };
     }
     static READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -124,5 +139,6 @@ fn swap_area(s: &mut Sess, op: SwapOp) -> Result<Vec<u8>, ()> {
         }
         SwapOp::Read(id) => fs.read_file(&kernel, &format!("/var/swap/c{}", id)).map_err(|_| ()),
         SwapOp::Delete(id) => fs.remove(&kernel, &format!("/var/swap/c{}", id)).map(|_| Vec::new()).map_err(|_| ()),
+        SwapOp::Part(..) => Err(()),
     }
 }

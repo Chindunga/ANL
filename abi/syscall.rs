@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 31;
+pub const ABI_MINOR: u32 = 32;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -788,7 +788,9 @@ pub const MMAP_MAX_REGIONS: usize = 24;
 pub const SHM_MAX_PAGES: u64 = 64;
 pub const SHM_MAX_OBJECTS: usize = 16;
 pub const SHM_NAME_MAX: u64 = 23;
-/// Largest file `mmap` will map, in pages (4 MiB; 64 before ABI 1.13).
+/// Largest file `mmap` will map, in pages (4 MiB; 64 before ABI 1.13). A private mapping whose pages are read as they
+/// are touched has no such limit since ABI 1.32: files of 256 KiB or more on an AuraFS volume, without
+/// `MAP_WRITEBACK` or `MAP_POPULATE`. The first `len` bytes are mapped, within `MMAP_MAX_PAGES`.
 pub const MAP_FILE_MAX_PAGES: u64 = 1024;
 /// System-wide budget of user memory pages (48 MiB); past it the kernel ends the biggest ordinary-user process.
 pub const USER_BUDGET_PAGES: u64 = 12288;
@@ -1308,7 +1310,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_AFFINITY, name: "affinity", args: "pid, cpu", class: Class::Process, who: Who::Any, about: "pin a process to one CPU, or 255 for any; CPU 0 is admin only" },
     Sys { nr: SYS_RLIMIT_CPU, name: "rlimit_cpu", args: "seconds", class: Class::Process, who: Who::Any, about: "stop the caller after that much more CPU time; a limit can only be lowered" },
     Sys { nr: SYS_SET_TLS, name: "set_tls", args: "base", class: Class::Memory, who: Who::Any, about: "set the thread-local base (FS) for the calling thread" },
-    Sys { nr: SYS_MMAP, name: "mmap", args: "addr, len, prot, flags, object, len2", class: Class::Memory, who: Who::Any, about: "map anonymous (demand-zero), shared-memory (MAP_SHM, id; MAP_PRIVATE = copy-on-write) or file (MAP_FILE, path, path length; private copy read at map time, or with MAP_SHARED its page-cache entry, ABI 1.5) pages with a guard page each side; MAP_FIXED maps anonymous or shared pages at addr if it is free (ABI 1.5); returns the address (ABI 1.4)" },
+    Sys { nr: SYS_MMAP, name: "mmap", args: "addr, len, prot, flags, object, len2", class: Class::Memory, who: Who::Any, about: "map anonymous (demand-zero), shared-memory (MAP_SHM, id; MAP_PRIVATE = copy-on-write) or file (MAP_FILE, path, path length; private, as the file was at map time, or with MAP_SHARED its page-cache entry, ABI 1.5) pages with a guard page each side; MAP_FIXED maps anonymous or shared pages at addr if it is free (ABI 1.5); returns the address (ABI 1.4)" },
     Sys { nr: SYS_MUNMAP, name: "munmap", args: "addr, len", class: Class::Memory, who: Who::Any, about: "unmap pages of mmap regions (a shared region only whole); only while the process has no other threads" },
     Sys { nr: SYS_MPROTECT, name: "mprotect", args: "addr, len, prot", class: Class::Memory, who: Who::Any, about: "change read/write protection of mmap pages; PROT_EXEC makes private anonymous pages executable and read-only, never writable and executable at once, not for apps (ABI 1.5)" },
     Sys { nr: SYS_CHAN_CREATE, name: "chan_create", args: "out", class: Class::Ipc, who: Who::Any, about: "make a channel; writes its two endpoint handles (u32 each) to out (ABI 1.6)" },

@@ -1,5 +1,6 @@
 //! The block cache (ABI 1.7 `mem_stat` 23 to 28): a file read a second time comes from memory, and read-ahead has
-//! saved device requests across everything read since boot. And a long file held open, read in parts.
+//! saved device requests across everything read since boot. And a long file held open or mapped, read in parts.
+//! `iotest shredded`: waits for its file to be shredded and then touches a page of it that is mapped: it must be ended.
 #![no_std]
 #![no_main]
 use aurora_userland::*;
@@ -59,12 +60,60 @@ fn long_pieces(path: &[u8], req: &mut [u8], r: &mut [u8]) {
     });
     ok("and are in the file", same);
 }
+/// The bytes of the long file: `LONG_PIECES` times `chunk`, each followed by the newline an append adds.
+const LONG_PIECES: usize = 43;
+fn long_byte(chunk: &[u8], i: usize) -> u8 { chunk.get(i % (chunk.len() + 1)).copied().unwrap_or(b'\n') }
+/// A mapping of the long file, read by the page.
+struct Map { m: *mut u8, size: usize }
+impl Map {
+    fn new(path: &[u8], size: usize, write: bool) -> Option<Map> { mmap_file(core::str::from_utf8(path).ok()?, size, write).ok().map(|m| Map { m, size }) }
+    fn at(&self, i: usize) -> u8 {
+        assert!(i < self.size.div_ceil(4096) * 4096);
+        // SAFETY: inside the mapping, which stays until it is dropped (the holes are not asked for).
+        unsafe { self.m.add(i).read_volatile() }
+    }
+    fn put(&self, i: usize, b: u8) {
+        assert!(i < self.size);
+        // SAFETY: as above, and made writable by the caller.
+        unsafe { self.m.add(i).write_volatile(b) }
+    }
+    fn pages(&self, from: usize) -> *mut u8 { self.m.wrapping_add(from * 4096) }
+    fn same(&self, chunk: &[u8], from: usize, to: usize) -> bool { (from..to).all(|i| self.at(i) == long_byte(chunk, i)) }
+}
+/// Mappings of the long file: pages come when they are touched, and what a program writes is its own.
+fn mapped(path: &[u8], chunk: &[u8]) -> Option<Map> {
+    let size = LONG_PIECES * (chunk.len() + 1);
+    let used = mem_stat(STAT_USED);
+    let m = Map::new(path, size, false);
+    let grew = mem_stat(STAT_USED).saturating_sub(used);
+    ok("a long file maps without its pages", m.is_some() && grew < 40);
+    let (m, w) = (m?, Map::new(path, size, true)?);
+    ok("its pages come in any order", m.same(chunk, size - 700, size) && m.same(chunk, 150_000, 160_000) && m.same(chunk, 0, 5000) && m.at(size) == 0 && m.same(chunk, 0, size));
+    w.put(100, b'#');
+    w.put(200_000, b'#');
+    ok("what is written stays the program's own", w.at(100) == b'#' && w.at(200_000) == b'#' && w.same(chunk, 101, 200_000) && w.same(chunk, 200_001, size) && m.same(chunk, 0, size));
+    let swapped = mem_stat(STAT_SWAPPED);
+    let out = pageout(m.m, size).unwrap_or(0);
+    ok("pages that are in the file need no swap", out >= 70 && mem_stat(STAT_SWAPPED) == swapped);
+    let out = pageout(w.m, size).unwrap_or(0);
+    ok("changed pages come back from the swap", out >= 70 && w.at(100) == b'#' && w.at(200_000) == b'#' && w.same(chunk, 101, 200_000) && w.same(chunk, 200_001, size));
+    let made = mprotect(m.pages(3), 4096, true).is_ok();
+    m.put(3 * 4096, b'!');
+    let back = mprotect(m.pages(3), 4096, false).is_ok();
+    let _ = pageout_force(m.m, size);
+    ok("a page made writable later is not lost", made && back && m.at(3 * 4096) == b'!' && m.same(chunk, 3 * 4096 + 1, size));
+    let _ = munmap(m.m, size);
+    let _ = munmap(w.m, size);
+    let m = Map::new(path, size, false)?;
+    let hole = munmap(m.pages(20), 10 * 4096).is_ok();
+    ok("with a hole in it the rest reads", hole && m.same(chunk, 30 * 4096, 40 * 4096) && m.same(chunk, 19 * 4096, 20 * 4096));
+    Some(m)
+}
 /// A long file opened as a byte stream, and then removed: it is still read, in any part, until it is closed.
 fn held(path: &[u8], chunk: &[u8], req: &mut [u8], r: &mut [u8]) {
-    for _ in 0..26 { let _ = call_text(0x17, &[path, chunk], req, r); }
-    // Each append adds a newline.
-    let piece = chunk.len() + 1;
-    let size = 43 * piece;
+    for _ in LONG_PIECES - 26..LONG_PIECES { let _ = call_text(0x17, &[path, chunk], req, r); }
+    let size = LONG_PIECES * (chunk.len() + 1);
+    let map = mapped(path, chunk);
     let n = call_text(CALL_OPEN, &[path, b"r"], req, r);
     let mut id = [0u8; 12];
     let mut k = 0;
@@ -79,7 +128,7 @@ fn held(path: &[u8], chunk: &[u8], req: &mut [u8], r: &mut [u8]) {
     ok("and is removed", answer(r, n).is_none());
     let mut part = |off: &[u8], at: usize| {
         let n = call_text(CALL_FREAD, &[&id[..k], off, b"500"], req, r);
-        answer(r, n).map(|(l, b)| (l == "500" && n == b + 500 && (0..500).all(|i| r[b + i] == chunk.get((at + i) % piece).copied().unwrap_or(b'\n')), l.len()))
+        answer(r, n).map(|(l, b)| (l == "500" && n == b + 500 && (0..500).all(|i| r[b + i] == long_byte(chunk, at + i)), l.len()))
     };
     ok("a part from its middle reads", part(b"150000", 150_000).is_some_and(|x| x.0));
     ok("a part from its beginning reads", part(b"0", 0).is_some_and(|x| x.0));
@@ -87,8 +136,27 @@ fn held(path: &[u8], chunk: &[u8], req: &mut [u8], r: &mut [u8]) {
     let _ = call_text(CALL_CLOSE, &[&id[..k]], req, r);
     let n = call_text(CALL_FREAD, &[&id[..k], b"0", b"500"], req, r);
     ok("closed, it is gone", answer(r, n).is_none());
+    // Pages 60 and on were not touched before.
+    ok("mapped, it is still there", map.as_ref().is_some_and(|m| m.same(chunk, 60 * 4096, size)));
+    if let Some(m) = map { let _ = munmap(m.m, 20 * 4096); let _ = munmap(m.pages(30), 44 * 4096); }
+}
+/// Touches a page that cannot be read any more. Does not come back from that.
+fn shredded(path: &[u8], chunk: &[u8], req: &mut [u8], r: &mut [u8]) {
+    for _ in 0..LONG_PIECES { let _ = call_text(0x17, &[path, chunk], req, r); }
+    let size = LONG_PIECES * (chunk.len() + 1);
+    let Some(m) = Map::new(path, size, false) else { ok("the file to be shredded maps", false); return };
+    Line::new().s("iotest: mapped, its first byte is ").u(m.at(0) as u64).s("; shred it now").say();
+    for _ in 0..300 {
+        let n = call_text(CALL_STAT, &[path], req, r);
+        if answer(r, n).is_none() { break; }
+        sleep(100);
+    }
+    m.at(60 * 4096);
+    ok("a page of a shredded file ends the program", false);
 }
 fn main() -> i32 {
+    let mut ab = [0u8; 32];
+    let shred = arg_block(args_into(&mut ab)).0.next() == Some("shredded");
     let mut req = [0u8; 8192];
     let mut r = [0u8; 1024];
     let n = call_text(0x12, &[], &mut req, &mut r);
@@ -109,6 +177,7 @@ fn main() -> i32 {
     let mut chunk = [0u8; 7000];
     for (i, x) in chunk.iter_mut().enumerate() { *x = b'a' + (i % 26) as u8; }
     let _ = call_text(0x14, &[&path[..p]], &mut req, &mut r);
+    if shred { shredded(&path[..p], &chunk, &mut req, &mut r); return 1; }
     for _ in 0..17 { let _ = call_text(0x17, &[&path[..p], &chunk], &mut req, &mut r); }
     let read = || match mmap_file(path_s, 4096, false) {
         Ok(m) => { let first = unsafe { m.read() }; let _ = munmap(m, 4096); first == b'a' }

@@ -26,8 +26,10 @@ Since [0007](0007-aurafs-sealed-by-block.md) each block of an encrypted file can
   version before the end of another. That shows only in the block where they meet, so a reader who never reads that
   block does not find out. Reading all of the file still finds it.
 - A program can keep the blocks of a removed file from being used. They count towards the quota of the file's owner,
-  and a process has at most 8 files open.
-- Mappings and the Player still read whole files. They can use the same holds.
+  and a process has at most 8 files open and 24 mappings.
+- Private mappings hold their file as well (2026-12-25), so its pages are read when they are touched. A page that
+  can no longer be read ends the program, where the whole file used to be read or refused when it was mapped.
+- The Player still keeps whole files in memory. It could use the same holds.
 
 ## Revisit when
-Files are mapped page by page, or a program needs the whole-file guarantee for parts of long files.
+A program needs the whole-file guarantee for parts of long files.

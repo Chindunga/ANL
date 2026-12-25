@@ -189,9 +189,29 @@ Program `jittest` writes `mov eax, 42; ret`, makes the page executable and calls
 
 Every application processor reads back its control registers after hardening itself, and the boot log shows SMEP, SMAP, UMIP, supervisor write protection and NX for each CPU, with a warning if one enforces less than CPU 0.
 
+### Mapped files
+
+A private mapping (`mmap` with `MAP_FILE`) shows the file as it was when it was mapped, whatever happens to it later.
+Files under 256 KiB, files the volume can only read whole and mappings with `MAP_WRITEBACK` or `MAP_POPULATE` are read
+when they are mapped, up to 4 MiB. Of any other the file system holds that version ("Files held open" in
+[AURAFS.md](AURAFS.md)), and nothing is read yet (ABI 1.32, `kernel/src/filemap.rs`):
+
+- Touching a page that is not there puts the program to sleep, like touching one on the swap disk. The kernel task reads
+  the page and the three after it. A program that reads on gets twice as many each time, up to 32 (128 KiB).
+- Pages the program could never write to are dropped when memory is short and read again when needed. They take no
+  place in the swap and may go even when it is full. Once a mapping was writable its pages are swapped like others.
+- What a program writes stays its own. The parts of a mapping left after `munmap` or `mprotect` share the held file, and
+  the last to go lets go of it.
+- A page that can no longer be read (the file was shredded, its account locked, its disk taken out or damaged) ends the
+  program that touches it, as an access outside its memory does. A system call given such a buffer fails with `Fault`.
+- The bytes are checked as they are read. Whether distant parts belong to one version is not
+  ([ADR 0008](adr/0008-aurafs-held-files.md)); a program that needs to know reads the file with `read`.
+
+`iotest` checks this, and `iotest shredded` the last case but one.
+
 ### Writing mapped files back
 
-`mmap` flag `MAP_WRITEBACK` (64), with `MAP_FILE` and `PROT_WRITE`, keeps the file's path with the mapping. The mapping is still a private copy read at map time, so the file only changes when the program calls `msync(addr)` (0x9e) with the mapping's start address. The kernel task then writes the mapped bytes over the start of the file, keeps anything after them, and syncs the volume. It returns the number of bytes written. `msync` follows the rules of `put`: an app or built-in program may always write in its own data folders, needs the write permission elsewhere, and the file system's own write check applies (`Acces`). Unmapping any part of the mapping ends write-back (`Inval`). There is no automatic write-back on unmap or exit, and two mappings of one file do not see each other's changes (no shared page cache).
+`mmap` flag `MAP_WRITEBACK` (64), with `MAP_FILE` and `PROT_WRITE`, keeps the file's path with the mapping. The mapping is still a private copy, read when it is made, so the file only changes when the program calls `msync(addr)` (0x9e) with the mapping's start address. The kernel task then writes the mapped bytes over the start of the file, keeps anything after them, and syncs the volume. It returns the number of bytes written. `msync` follows the rules of `put`: an app or built-in program may always write in its own data folders, needs the write permission elsewhere, and the file system's own write check applies (`Acces`). Unmapping any part of the mapping ends write-back (`Inval`). There is no automatic write-back on unmap or exit, and two mappings of one file do not see each other's changes (no shared page cache).
 
 Shared file mappings and the page cache: `mmap` flag `MAP_SHARED` (128), only with `MAP_FILE`, maps the file's page-cache entry instead of a private snapshot. The first mapping reads the file, with the same permission check as a private mapping, into an entry kept with the shared-memory objects and keyed by the normalised path. Later mappings of that file, by any process of any user that passes the read check, get the same frames, so writes are seen everywhere at once. A writable shared mapping also needs write access: the rules of `put` for apps, then `Vfs::check_write` (the file system's own rule, without writing).
 

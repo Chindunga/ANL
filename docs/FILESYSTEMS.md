@@ -86,5 +86,6 @@ request at a time, so no two operations interleave inside a file system. Between
 Tested: aush `concurrent_file_access_has_defined_results` (all of the above) and
 `byte_stream_files_snapshot_reads_store_writes_on_close_and_keep_labels`.
 
-Not covered: memory-mapped files (`mmap` with `MAP_FILE`) are loaded when mapped, and a writable mapping is stored at
-`msync`; two processes that map the same file do not see each other's changes.
+Mapped files (`mmap` with `MAP_FILE`) show the file as it was when it was mapped, also while their pages are still being
+read; a mapping made to be written back is stored at `msync`. Two processes see each other's changes only with
+`MAP_SHARED` ("Mapped files" in [KERNEL.md](KERNEL.md)).

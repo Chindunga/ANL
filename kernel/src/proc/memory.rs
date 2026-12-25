@@ -92,7 +92,7 @@ pub fn reclaim_times() -> (u64, u64) { (RECLAIMS.load(Ordering::Relaxed), tsc_us
 /// Swaps out pages of processes that are ready, sleeping or blocked in a call (not the buffers of the call itself). Spaces running on another CPU are only touched when `deferred`: their pages go to limbo and the caller must run a TLB shootdown and `finish_limbo`.
 /// Returns the pages freed.
 pub(super) fn reclaim(s: &mut Sched, want: u64, deferred: bool) -> u64 {
-    if !crate::swap::room(1) { return 0; }
+    if !crate::swap::room(1) && !s.tasks.iter().flatten().any(|t| t.own(&s.spaces).is_some_and(|sp| sp.droppable())) { return 0; }
     let begun = crate::entropy::tsc();
     let got = reclaim_from(s, want, deferred);
     crate::swap::RECLAIMED.fetch_add(got, Ordering::Relaxed);
@@ -129,7 +129,7 @@ fn reclaim_from(s: &mut Sched, want: u64, deferred: bool) -> u64 {
     let mut got = 0;
     for pass in 0..2 {
         for (i, _, busy, pins) in c.iter().map(|x| (x.2.0, x.1, x.2.1, &x.2.2)) {
-            if got >= want || !crate::swap::room(1) { return got; }
+            if got >= want { return got; }
             if let Some(sp) = s.tasks[i].as_mut().and_then(|t| t.own_mut(&mut s.spaces)) { got += if busy { sp.reclaim_limbo(want - got, pass == 1, pins) } else { sp.reclaim(want - got, pass == 1, pins) }; }
         }
     }
@@ -234,16 +234,21 @@ pub fn demand_fault(f: &x86_64::structures::idt::InterruptStackFrame, addr: u64,
     }
 }
 
+/// What the kernel task asks of a file for a program: map it, map it shared and writable (the write check too), map
+/// it page by page if it can be held, start it, or write mapped bytes back.
+pub enum FileOp<'a> { Map, MapWrite, MapParts, Exec, Write(&'a [u8]) }
+/// The answer: what is in it, or for `MapParts` the file itself.
+pub enum Filed { Bytes(Vec<u8>), Held(crate::filemap::HeldFile) }
+impl Filed {
+    fn bytes(self) -> Result<Vec<u8>, Errno> { match self { Filed::Bytes(b) => Ok(b), Filed::Held(_) => Err(Errno::Inval) } }
+    fn len(&self) -> u64 { match self { Filed::Bytes(b) => b.len() as u64, Filed::Held(h) => h.size() } }
+}
+
 /// Serves the setup calls that allocate (`mem_grow`, `mem_shrink`, `spawn`, `thread`, `mmap`, `munmap`,
 /// `mprotect`, `shm_open`, `shm_unlink`) for the kernel task, which owns the heap, and keeps the page-fault
 /// frame pool full. `spawner(name, image, uid, user)` starts a signed system program by name, or the signed program or package `image` read from a file (by `filer`, with the caller's rights), for a user; `filer` reads a file for
 /// `mmap` with the caller's rights (or refuses).
-/// What `serve_memory` asks of a file.
-/// What the kernel task asks of a file for a program: map it, map it shared and writable (the write check too),
-/// start it, or write mapped bytes back.
-pub enum FileOp<'a> { Map, MapWrite, Exec, Write(&'a [u8]) }
-
-pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> Result<u32, Errno>, filer: &mut dyn FnMut(u32, &str, u32, &str, FileOp) -> Result<Vec<u8>, Errno>) {
+pub fn serve_memory(spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> Result<u32, Errno>, filer: &mut dyn FnMut(u32, &str, u32, &str, FileOp) -> Result<Filed, Errno>) {
     serve_memory_of(None, false, spawner, filer)
 }
 
@@ -263,7 +268,7 @@ pub fn serve_memory_quick() {
     flush_kick();
 }
 
-pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> Result<u32, Errno>, filer: &mut dyn FnMut(u32, &str, u32, &str, FileOp) -> Result<Vec<u8>, Errno>) {
+pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> Result<u32, Errno>, filer: &mut dyn FnMut(u32, &str, u32, &str, FileOp) -> Result<Filed, Errno>) {
     struct Job { pid: u32, kind: u8, name: String, uid: u32, user: String, req: (u64, u64, u64, u64), group: u32, space: Option<SpaceId>, cr3: u64, prio: u8, nice: i8, tname: [u8; 16], data: Vec<u8> }
     paging::pool_refill();
     let mut jobs: Vec<Job> = Vec::new();
@@ -416,16 +421,31 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
         if j.kind == 9 {
             // A writable shared mapping changes the file's cached pages for everyone, so it needs the right to write.
             let shared_write = j.req.2 & sysabi::MAP_SHARED != 0 && j.req.1 & 2 != 0;
-            let data = filer(j.pid, &j.name, j.uid, &j.user, if shared_write { FileOp::MapWrite } else { FileOp::Map });
+            // A private mapping that is never written back needs no page before it is touched.
+            let parts = j.req.2 & (sysabi::MAP_SHARED | sysabi::MAP_WRITEBACK | sysabi::MAP_POPULATE) == 0;
+            let data = filer(j.pid, &j.name, j.uid, &j.user, if shared_write { FileOp::MapWrite } else if parts { FileOp::MapParts } else { FileOp::Map });
             let key = aurafs::normalize("/", &j.name);
+            let data = data.and_then(|d| match d {
+                Filed::Bytes(b) if b.len() as u64 > sysabi::MAP_FILE_MAX_PAGES * 4096 => Err(Errno::TooBig),
+                d if d.len() == 0 => Err(Errno::Inval),
+                d => Ok(d),
+            });
             without_interrupts(|| {
                 let mut lock = SCHED.lock(); let s = &mut *lock;
                 let Some(i) = s.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.pid == j.pid && !t.idle && t.state == State::Grow)) else { return };
                 let (len, prot) = (j.req.0, j.req.1);
-                let bytes = match data { Ok(b) if b.is_empty() => Err(Errno::Inval), Ok(b) if b.len() as u64 > sysabi::MAP_FILE_MAX_PAGES * 4096 => Err(Errno::TooBig), Ok(b) => Ok(b), Err(e) => Err(e) };
-                let ret = match bytes {
+                let ret = match data {
                     Err(e) => e.ret(),
-                    Ok(b) => {
+                    Ok(Filed::Held(file)) => {
+                        let pages = file.size().min(len).div_ceil(4096);
+                        if committed(s).saturating_add(pages) > commit_limit() { Errno::NoMem.ret() } else {
+                            let Some(t) = s.tasks[i].as_mut() else { return };
+                            if t.state == State::Dead { return; }
+                            let write = prot & 2 != 0;
+                            match t.sp_mut(&mut s.spaces).map(|sp| sp.mmap_file(pages, write, alloc::sync::Arc::new(file))) { Some(Ok(va)) => va, Some(Err(e)) => e.ret(), None => Errno::Fault.ret() }
+                        }
+                    }
+                    Ok(Filed::Bytes(b)) => {
                         let n = (b.len() as u64).min(len) as usize;
                         let pages = (n as u64).div_ceil(4096);
                         let shared = j.req.2 & sysabi::MAP_SHARED != 0;
@@ -484,7 +504,7 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
             let port = agent || INIT_PORTS.contains(&base);
             if !ok { Errno::Inval.ret() } else if port && (path || j.kind == 20 || !is_init(j.pid) || !init_managed()) { Errno::Perm.ret() } else {
                 let image = if path {
-                    match filer(j.pid, &j.name, j.uid, &j.user, FileOp::Exec) {
+                    match filer(j.pid, &j.name, j.uid, &j.user, FileOp::Exec).and_then(Filed::bytes) {
                         Ok(b) if b.len() as u64 > sysabi::SPAWN_FILE_MAX => Err(Errno::TooBig),
                         Ok(b) => Ok(Some(b)),
                         Err(e) => Err(e),
@@ -549,8 +569,8 @@ const PAGEINS_US: u64 = 20_000;
 /// A program went to sleep for a page on disk since `serve_pageins` last looked.
 pub(super) static PAGE_WANTED: AtomicBool = AtomicBool::new(false);
 
-/// What the kernel task asks of the swap area on disk.
-pub enum SwapOp<'a> { Write(u32, &'a [u8]), Read(u32), Delete(u32) }
+/// What the kernel task asks of the swap area on disk, and of files that are mapped: `Part` is the bytes at an offset.
+pub enum SwapOp<'a> { Write(u32, &'a [u8]), Read(u32), Delete(u32), Part(&'a crate::filemap::HeldFile, u64, usize) }
 
 /// Background memory work for the kernel task: reclaim above the high-water mark, write in-memory swap to
 /// sealed cluster files, fetch disk pages that programs are waiting for, and delete emptied clusters.
@@ -616,12 +636,14 @@ fn pageins_once(swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u8>, ()>) -> bool 
     use crate::swap;
     let mut came = false;
     let mut reqs: Vec<(u32, u64, u32, u16)> = Vec::new();
+    let mut files: Vec<(u32, u64)> = Vec::new();
     without_interrupts(|| {
         let mut lock = SCHED.lock(); let s = &mut *lock;
         for t in s.tasks.iter_mut().flatten() {
             if t.pagein == 0 { continue; }
             let va = t.pagein;
-            match t.sp(&s.spaces).and_then(|sp| sp.disk_slot(va)) { Some((c, i)) => reqs.push((t.pid, va, c, i)), None => t.pagein = 0 }
+            let (slot, file) = t.sp_mut(&mut s.spaces).map_or((None, false), |sp| (sp.disk_slot(va), sp.file_missing(va)));
+            match slot { Some((c, i)) => reqs.push((t.pid, va, c, i)), None if file => files.push((t.pid, va)), None => t.pagein = 0 }
         }
     });
     reqs.sort_by_key(|r| r.2);
@@ -660,12 +682,48 @@ fn pageins_once(swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u8>, ()>) -> bool 
             came |= r == 1;
         });
     }
+    for (pid, va) in files { came |= file_pages(pid, va, swapper); }
     // Everyone whose page came, or who waited for frames, tries again.
     without_interrupts(|| {
         let mut lock = SCHED.lock();
         for t in lock.tasks.iter_mut().flatten() { if matches!(t.state, State::Paging(_)) && t.pagein == 0 { t.state = State::Ready; woke(); } }
     });
     flush_kick();
+    came
+}
+
+/// Brings the page of a file that `pid` waits for at `va`, and some after it (`Space::file_want`).
+fn file_pages(pid: u32, va: u64, swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u8>, ()>) -> bool {
+    fn with<R>(pid: u32, f: impl FnOnce(&mut Space, u64) -> R) -> Option<R> {
+        without_interrupts(|| {
+            let mut lock = SCHED.lock(); let s = &mut *lock;
+            // Pages nobody asked for yet only well below the point where a fault has to take pages itself.
+            let room = sysabi::USER_BUDGET_PAGES.saturating_sub(user_in_use(s) + 2 * READAHEAD as u64);
+            find(&mut s.tasks, pid).filter(|t| t.state != State::Dead).and_then(|t| t.sp_mut(&mut s.spaces)).map(|sp| f(sp, room))
+        })
+    }
+    let done = || { without_interrupts(|| { if let Some(t) = find(&mut SCHED.lock().tasks, pid) { if t.pagein == va { t.pagein = 0; } } }); };
+    // Another thread may have had it brought meanwhile.
+    let Some(Some(w)) = with(pid, |sp, room| sp.file_want(va, room)) else { done(); return false };
+    let data = swapper(SwapOp::Part(&w.file, w.off, w.len)).unwrap_or_default();
+    if data.len() != w.len {
+        crate::serial::write_line(&format!("[warn] mmap: a page of a file pid {} has mapped cannot be read", pid));
+        with(pid, |sp, _| sp.lose_file_page(va));
+        done();
+        return false;
+    }
+    let mut came = false;
+    for (k, piece) in data.chunks(COPY_CHUNK).enumerate() {
+        let r = with(pid, |sp, _| piece.chunks(4096).enumerate().map(|(i, page)| (i, sp.install_file(&w, (k * COPY_CHUNK + i * 4096) as u64, page))).find(|(_, r)| *r != paging::Fault::Mapped));
+        match r {
+            Some(None) => came = true,
+            // No memory for the first page: it is still waited for.
+            Some(Some((0, paging::Fault::NoFrame))) if k == 0 => return false,
+            Some(Some((i, _))) => { came |= i != 0; break; }
+            None => break,
+        }
+    }
+    done();
     came
 }
 

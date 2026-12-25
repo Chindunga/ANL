@@ -4,7 +4,10 @@
 //! address spaces whose user half (PML4 slot 128, 0x4000_0000_0000) is private.
 use alloc::alloc::{alloc_zeroed, Layout};
 use alloc::vec::Vec;
+use crate::backing::Backing;
+use crate::filemap::HeldFile;
 use crate::proc::DMA_BASE;
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::instructions::interrupts::without_interrupts;
 use x86_64::registers::control::{Cr3, Cr3Flags};
@@ -273,6 +276,8 @@ pub struct Space { pub root: u64,
     hand: u64,
     /// While set (other threads may be running), frames and huge pages that leave the space are kept in `later` until a TLB shootdown has been done.
     pub defer: bool, later: Vec<Frame>, later_blocks: Vec<Block>, later_shm: Vec<u32>,
+    /// Private pages that come from files.
+    back: Backing<Arc<HeldFile>>,
     /// File mappings that `msync` writes back: start address, length in bytes, path.
     pub files: Vec<(u64, u64, alloc::string::String)>,
     /// Where the clock page is mapped (0: not mapped).
@@ -289,6 +294,9 @@ pub struct Vma { pub start: u64, pub pages: u64, pub write: bool, pub kind: Kind
     /// A shared file its process may only read: `mprotect` cannot make it writable.
     pub readonly: bool }
 impl Vma { fn end(&self) -> u64 { self.start + self.pages * 4096 } }
+/// What to read for a page a program waits for: `len` bytes from `off` on of `file`, for the pages from `va` on.
+pub struct FileWant { pub va: u64, pub file: Arc<HeldFile>, pub off: u64, pub len: usize }
+
 /// Leaf permission bits for a user page: writable or executable, never both (W^X).
 fn user_bits(write: bool, exec: bool) -> u64 { if write { RW | NX() } else if exec { 0 } else { NX() } }
 
@@ -337,7 +345,7 @@ impl Space {
         let k = table(kernel_root());
         let r = table(root);
         for i in 0..512 { if i != USER_SLOT { r[i] = k[i] & !US; } }
-        Some(Space { root, pages: Vec::new(), tables: Vec::new(), top, dma: Vec::new(), dma_bytes: 0, dma_next: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), hand: 0, defer: false, later: Vec::new(), later_blocks: Vec::new(), later_shm: Vec::new(), files: Vec::new(), time_page: 0, map_limit: sysabi::MMAP_MAX_PAGES })
+        Some(Space { root, pages: Vec::new(), tables: Vec::new(), top, dma: Vec::new(), dma_bytes: 0, dma_next: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), hand: 0, defer: false, later: Vec::new(), later_blocks: Vec::new(), later_shm: Vec::new(), back: Backing::new(), files: Vec::new(), time_page: 0, map_limit: sysabi::MMAP_MAX_PAGES })
     }
     /// Maps a fresh zeroed user page at `va`, returning its kernel-visible
     /// address. Pages are no-execute unless `exec`; a page shared by two
@@ -784,6 +792,50 @@ impl Space {
         }
         Ok(va)
     }
+    /// Maps the first `pages` pages of `file`, private to the space. Each is read when it is touched.
+    pub fn mmap_file(&mut self, pages: u64, write: bool, file: Arc<HeldFile>) -> Result<u64, Errno> {
+        if !self.back.reserve() { return Err(Errno::NoMem); }
+        let va = self.mmap_region(pages, write, Kind::Anon, false, false, Vec::new(), 0)?;
+        self.back.add(va, pages, file, !write);
+        Ok(va)
+    }
+    /// Whether some of the space's memory needs no place in the swap.
+    pub fn droppable(&self) -> bool { self.back.clean().next().is_some() }
+    /// Whether the page at `va` comes from a file and is not there yet.
+    pub fn file_missing(&mut self, va: u64) -> bool { self.back.has(va) && self.absent(va) }
+    /// Neither there nor swapped out.
+    fn absent(&mut self, va: u64) -> bool { self.leaf_slot(va, false).ok().flatten().is_some_and(|s| *s & (P | SWAPBIT) == 0) }
+    /// What to read for the page at `va`, if it comes from a file and is not there yet; `room` is for pages the
+    /// program did not ask for (`Backing::want`).
+    pub fn file_want(&mut self, va: u64, room: u64) -> Option<FileWant> {
+        if !self.file_missing(va) { return None; }
+        let mut back = core::mem::replace(&mut self.back, Backing::new()); // `absent` needs the rest of the space
+        let got = back.want(va, room, |p| self.absent(p));
+        self.back = back;
+        let (file, off, pages) = got?;
+        let len = (pages * 4096).min(file.size().saturating_sub(off)) as usize;
+        Some(FileWant { va, file, off, len })
+    }
+    /// Puts in `data`, a page or less that was read for `w`, `at` bytes on from its beginning. `NoFrame`: try again.
+    pub fn install_file(&mut self, w: &FileWant, at: u64, data: &[u8]) -> Fault {
+        let va = w.va + at;
+        // Another thread may have unmapped it, or mapped something else there.
+        if !self.back.from(va).is_some_and(|(f, off)| Arc::ptr_eq(f, &w.file) && off == w.off + at) { return Fault::Segv; }
+        let (Some(v), Some(slot)) = (self.vma_at(va), self.leaf_slot(va, false).ok().flatten()) else { return Fault::Segv };
+        if *slot & (P | SWAPBIT) != 0 { return Fault::Mapped; }
+        if self.pages.try_reserve(1).is_err() { return Fault::NoFrame; }
+        let Some(f) = try_frame() else { return Fault::NoFrame };
+        // What follows the end of the file is zero, as the frame is.
+        frame_bytes(f.at())[..data.len()].copy_from_slice(data);
+        *slot = f.at() | P | US | ACCESSED | user_bits(v.write, v.exec);
+        self.pages.push(f);
+        FAULTS.fetch_add(1, Ordering::Relaxed);
+        Fault::Mapped
+    }
+    /// The page at `va` cannot be read: touching it ends the program.
+    pub fn lose_file_page(&mut self, va: u64) {
+        if let Some(slot) = self.leaf_slot(va, false).ok().flatten() { if *slot & P == 0 { *slot = SWAPBIT; } }
+    }
     /// Marks the region starting at `va` as one that can never become writable (its file was opened for reading).
     pub fn hold_readonly(&mut self, va: u64) { if let Some(v) = self.vmas.iter_mut().find(|v| v.start == va) { v.readonly = true; } }
     /// Checks that `[addr, end)` lies in mmap regions (never guards) and covers shared regions whole.
@@ -831,6 +883,7 @@ impl Space {
         let rounded = len.div_ceil(4096).checked_mul(4096).ok_or(Errno::Inval)?;
         let end = addr.checked_add(rounded).ok_or(Errno::Inval)?;
         if !self.range_ok(addr, end) { return Err(Errno::Inval); }
+        if !self.back.reserve() { return Err(Errno::NoMem); }
         // Shared pages written through this mapping are noted before their entries go.
         let shared: Vec<(u32, u64, u64)> = self.vmas.iter().filter_map(|v| match v.kind { Kind::Shm(id) if v.start < end && v.end() > addr => Some((id, v.start.max(addr), v.end().min(end))), _ => None }).collect();
         for (id, lo, hi) in shared { self.note_dirty(id, lo, hi); }
@@ -868,6 +921,7 @@ impl Space {
             }
         }
         self.split(addr, end, None)?;
+        self.back.cut(addr, end);
         // A file mapping that loses pages can no longer be written back.
         self.files.retain(|(s, n, _)| *s + n.div_ceil(4096) * 4096 <= addr || *s >= end);
         self.mapped = self.mapped.saturating_sub(removed);
@@ -904,6 +958,7 @@ impl Space {
             while p < end { let v = self.vma_at(p).unwrap(); if v.kind != Kind::Anon || v.cow { return Err(Errno::Inval); } p = v.end().min(end); }
         }
         self.split(addr, end, Some((write, exec)))?;
+        if write { self.back.writable(addr, end); }
         let mut p = addr;
         while p < end {
             let v = self.vma_at(p).unwrap();
@@ -954,6 +1009,8 @@ impl Space {
                 FAULTS.fetch_add(1, Ordering::Relaxed);
                 return Fault::Mapped;
             }
+            // It comes from a file: the kernel task reads it first.
+            if self.back.has(va) { swap::want(va); return Fault::Wait; }
             let Some(f) = pool_take() else { return Fault::NoFrame };
             *slot = f.at() | P | US | user_bits(v.write, v.exec);
             self.pages.push(f);
@@ -1036,7 +1093,15 @@ impl Space {
     fn swap_out(&mut self, p: u64, slot: &mut u64, raw: bool) -> bool {
         let e = *slot;
         let f = e & ADDR;
-        if e & P == 0 || !swap::room(1) || !self.owns(f) { return false; }
+        if e & P == 0 || !self.owns(f) { return false; }
+        if self.back.clean_at(p) {
+            // It is in its file: read again when it is touched.
+            *slot = 0;
+            x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(p));
+            drop(owned::take(&mut self.pages, f)); // as below
+            return true;
+        }
+        if !swap::room(1) { return false; }
         let page = frame_bytes(f);
         let mut data = lz4_flex::block::compress(page);
         if data.len() > 3072 { if !raw { return false; } data = page.to_vec(); }
@@ -1091,13 +1156,16 @@ impl Space {
         Ok(moved)
     }
     /// Looks for up to `want` anonymous pages to swap out, on from where the last search stopped and once around, and has
-    /// `take` move each. Pages touched since the last round (accessed bit) get a second chance unless `any`. It ends at
-    /// once when the swap is full. Answers how many were taken.
+    /// `take` move each. Pages touched since the last round (accessed bit) get a second chance unless `any`. With the
+    /// swap full only pages that can be read from their file again go. Answers how many were taken.
     fn sweep(&mut self, want: u64, any: bool, pins: &[(u64, u64)], mut take: impl FnMut(&mut Self, u64, &mut u64) -> bool) -> u64 {
-        let vmas = core::mem::take(&mut self.vmas); // `take` needs the rest of the space
+        let full = !swap::room(1);
+        let mut regions: Vec<(u64, u64)> = if full { self.back.clean().collect() }
+            else { self.vmas.iter().filter(|v| v.kind == Kind::Anon).map(|v| (v.start, v.end())).collect() };
+        regions.sort_unstable();
         let mut got = 0;
-        let hand = crate::pressure::around(self.hand, |i| vmas.get(i).map(|v| if v.kind == Kind::Anon { (v.start, v.end()) } else { (0, 0) }), |p| {
-            if got >= want || !swap::room(1) { return None; }
+        let hand = crate::pressure::around(self.hand, |i| regions.get(i).copied(), |p| {
+            if got >= want || (!full && !swap::room(1)) { return None; }
             // No table there: nothing in the whole 2 MiB.
             let Ok(Some(slot)) = self.leaf_slot(p, false) else { return Some((p | (HUGE_BYTES - 1)) + 1) };
             let next = Some(p + 4096);
@@ -1109,7 +1177,6 @@ impl Space {
             next
         });
         self.hand = hand;
-        self.vmas = vmas;
         got
     }
     /// Memory pressure: swaps out up to `want` pages (see `sweep`). The caller makes sure no other CPU runs this space.
@@ -1132,6 +1199,14 @@ impl Space {
         let mut done = 0;
         for va in vas {
             let Some(f) = self.swapped.get_mut(&va).and_then(|s| s.take_limbo()) else { continue };
+            if self.back.clean_at(va) {
+                // It is in its file: read again when it is touched.
+                if let Some(slot) = self.leaf_slot(va, false).ok().flatten() { *slot = 0; }
+                self.swapped.remove(&va);
+                drop(f); // every CPU has flushed (see above)
+                done += 1;
+                continue;
+            }
             let page = frame_bytes(f.at());
             let mut data = lz4_flex::block::compress(page);
             if data.len() > 3072 { data = page.to_vec(); }

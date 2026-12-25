@@ -2286,8 +2286,17 @@ def process_smoke():
         for pat in ["the file reads twice", "the cache holds blocks", "the second read came from memory", "read-ahead was used since boot",
                     "device requests since boot are fewer than the blocks they brought",
                     "a long file opens", "and is removed", "a part from its middle reads", "a part from its beginning reads", "and its end reads", "closed, it is gone",
-                    "16 KiB pieces are taken whole", "and are in the file"]:
+                    "16 KiB pieces are taken whole", "and are in the file",
+                    "a long file maps without its pages", "its pages come in any order", "what is written stays the program's own",
+                    "pages that are in the file need no swap", "changed pages come back from the swap", "a page made writable later is not lost",
+                    "with a hole in it the rest reads", "mapped, it is still there"]:
             if not re.search(r"iotest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"iotest: {pat}")
+        wait_for(r"mmap: a file is let go of; 0 still held", n, 10)
+        # A mapped page that can no longer be read ends the program that touches it, and only that.
+        n = q.mark(); q.run("run iotest shredded"); wait_for(r"iotest: mapped, its first byte is 97; shred it now", n, 60)
+        q.run('shred "~/Library/Application Support/iotest/data.txt"', r"out: [^\n]*block\(s\) overwritten", 30)
+        wait_for(r"\[warn\] mmap: a page of a file pid \d+ has mapped cannot be read", n, 60)
+        wait_for(r"proc: iotest \(pid \d+\) was stopped: page fault", n, 30)
         # Asynchronous requests and the IO scheduler counters.
         n = q.mark(); q.run("run aiotest"); wait_for(r"aiotest: done", n, 120)
         for pat in ["eight requests go out without waiting", "a ninth is refused with Again", "a blocking call works meanwhile",

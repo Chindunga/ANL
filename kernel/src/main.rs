@@ -27,6 +27,8 @@ mod storplug;
 mod early;
 mod passes;
 mod memserve;
+mod filemap;
+mod backing;
 mod desk;
 mod evloop;
 mod arch;
