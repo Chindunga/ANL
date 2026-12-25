@@ -4773,6 +4773,11 @@ def text_editor(q, require):
     require(r"proc: edit: draft kept \(12 bytes\)", n, 15)
     k = q.mark(); keys("ctrl-s"); require(r"proc: edit: saved \(12 bytes\)", k, 15); require(r"proc: edit: draft gone", k, 15)
     k = q.mark(); keys("ctrl-z"); require(r"proc: edit: edited", k, 15); keys("ctrl-y"); require(r"proc: edit: as saved", k, 15)
+    # A second press takes the word, a third the line with its tab.
+    for n_presses, chars in ((2, 5), (3, 11)):
+        q.move(x0 + 106, y0 + 50); time.sleep(0.8); k = q.mark()
+        for _ in range(n_presses): q.mon("mouse_button 1", 0.04); q.mon("mouse_button 0", 0.04)
+        time.sleep(0.5); keys("ctrl-c"); require(rf"clipboard: {chars} character\(s\) from", k, 15)
     # Its corner is dragged; the program draws at the new size. Then it fills what it can of the desktop, and goes back.
     k = q.mark(); q.drag(x0 + 638, y0 + 438, x0 + 698, y0 + 478)
     require(r"proc: edit: window 700x480", k, 15); require(r'wm: app window "letter\.txt" resized to 700x480', k, 15)
@@ -4780,6 +4785,13 @@ def text_editor(q, require):
     # Found without regard to capitals, round the end of the text, and not found.
     k = q.mark(); keys("ctrl-f", "shift-w", "o", "r", "ret"); require(r"proc: edit: found", k, 15)
     keys("q", "ret"); require(r"proc: edit: not found", k, 15); time.sleep(0.5); q.shot("text-editor-find"); keys("esc")
+    # Replaced one by one and all at once; each is one step to undo.
+    k = q.mark(); keys("ctrl-h"); require(r"proc: edit: find and replace", k, 15)
+    keys("o", "tab", "0", "ret"); require(r"proc: edit: found", k, 15)
+    keys("ret"); require(r"proc: edit: replaced, more", k, 15); time.sleep(0.5); q.shot("text-editor-replace")
+    keys("ret"); require(r"proc: edit: replaced, no more", k, 15); keys("esc", "ctrl-z", "ctrl-z"); require(r"proc: edit: as saved", k, 15)
+    k = q.mark(); keys("ctrl-h", "l", "tab", "tab", "tab", "ret"); require(r"proc: edit: replaced all 3", k, 15)
+    keys("esc", "ctrl-z"); require(r"proc: edit: as saved", k, 15)
     # Killed with something not saved: it is there again, and Undo shows the saved text.
     k = q.mark(); keys("end", "x"); require(r"proc: edit: draft kept \(13 bytes\)", k, 15)
     k = q.mark(); q.click(100, 300); q.run(f"end {pid}", r"out: "); require(r'wm: app window "letter\.txt \(edited\)" gone', k, 15)

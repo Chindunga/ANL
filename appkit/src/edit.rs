@@ -43,12 +43,28 @@ impl History {
         }
         self.done.push(c);
         let mut size: usize = self.done.iter().map(|c| c.old.len() + c.new.len()).sum();
-        while self.done.len() > CHANGES_MAX || size > HISTORY_MAX { let c = self.done.remove(0); size -= c.old.len() + c.new.len(); }
+        // The last change can always be taken back, however large.
+        while self.done.len() > CHANGES_MAX || (size > HISTORY_MAX && self.done.len() > 1) { let c = self.done.remove(0); size -= c.old.len() + c.new.len(); }
     }
 }
 
 fn before(text: &str, at: usize) -> usize { at - text[..at].chars().next_back().map_or(0, char::len_utf8) }
 fn after(text: &str, at: usize) -> usize { at + text[at..].chars().next().map_or(0, char::len_utf8) }
+
+/// Small letters, a character for each, so that places in a text stay the same.
+fn low_char(c: char) -> char { c.to_lowercase().next().unwrap_or(c) }
+fn low(s: &str) -> Vec<char> { s.chars().map(low_char).collect() }
+
+/// The word at byte `at` of a text: letters and digits, or signs, or blanks, that stand together on one line.
+fn word(text: &str, at: usize) -> (usize, usize) {
+    let kind = |c: char| if c == '\n' { 0 } else if c.is_whitespace() { 1 } else if c.is_alphanumeric() || c == '_' { 2 } else { 3 };
+    // At the end of a line it is the last word there.
+    let here = text[at..].chars().next().map(kind).filter(|&k| k != 0).or_else(|| text[..at].chars().next_back().map(kind)).unwrap_or(0);
+    if here == 0 { return (at, at); }
+    let from = text[..at].char_indices().rev().take_while(|&(_, c)| kind(c) == here).last().map_or(at, |(k, _)| k);
+    let to = text[at..].char_indices().find(|&(_, c)| kind(c) != here).map_or(text.len(), |(k, _)| at + k);
+    (from, to)
+}
 
 impl Ui {
     /// The characters selected in a text field or area (from, to), if any (1.3).
@@ -90,6 +106,15 @@ impl Ui {
     /// The lines of a text control: a field has one.
     fn text_lines(&self, i: usize) -> Vec<(usize, usize)> {
         match &self.widgets[i].kind { Kind::TextField { text, .. } => alloc::vec![(0, text.len())], _ => self.area_lines(i) }
+    }
+
+    /// `s` as it can go into a text control that can be typed in: a field has no lines and no tabs.
+    pub(crate) fn fitting(&self, i: usize, s: &str) -> Option<String> {
+        match &self.widgets[i].kind {
+            Kind::TextField { .. } => Some(s.chars().map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c }).collect()),
+            Kind::TextArea { editable: true, .. } => Some(s.replace("\r\n", "\n").chars().map(|c| if c == '\r' { '\n' } else { c }).collect()),
+            _ => None,
+        }
     }
 
     /// Puts `s` in place of bytes `a` to `b`, and the caret after it.
@@ -137,8 +162,6 @@ impl Ui {
         let Some(i) = self.idx(id) else { return false };
         let Some((text, caret)) = text_of(&self.widgets[i].kind) else { return false };
         if what.is_empty() { return false; }
-        // Characters, so that one that is longer in small letters still counts as one.
-        let low = |s: &str| s.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect::<Vec<char>>();
         let (hay, pin) = (low(text), low(what));
         let (from, to) = self.selected_in(i).unwrap_or((caret, caret));
         let last = match hay.len().checked_sub(pin.len()) { Some(l) => l, None => return false };
@@ -152,6 +175,38 @@ impl Ui {
         self.follow(i);
         self.touch(i);
         true
+    }
+
+    /// Puts `with` in place of what is selected or marked in a text, if that is `what` as [`Ui::find`] compares. Finding
+    /// first and then this, again and again, goes through a text place by place (1.4).
+    pub fn replace_found(&mut self, id: WidgetId, what: &str, with: &str) -> bool {
+        let Some(i) = self.idx(id) else { return false };
+        let (Some((a, b)), Some((text, _)), Some(with)) = (self.selected_bytes(i), text_of(&self.widgets[i].kind), self.fitting(i, with)) else { return false };
+        if what.is_empty() || low(&text[a..b]) != low(what) { return false; }
+        self.part(i);
+        self.replace(i, (a, b), &with);
+        self.part(i);
+        true
+    }
+
+    /// Puts `with` in place of every `what` in a text, as one change to undo. How many there were (1.4).
+    pub fn replace_all(&mut self, id: WidgetId, what: &str, with: &str) -> usize {
+        let Some(i) = self.idx(id) else { return 0 };
+        let (Some((text, _)), Some(with)) = (text_of(&self.widgets[i].kind), self.fitting(i, with)) else { return 0 };
+        let pin = low(what);
+        if pin.is_empty() { return 0; }
+        let mut at: Vec<(usize, char)> = text.char_indices().map(|(k, c)| (k, low_char(c))).collect();
+        at.push((text.len(), '\0'));
+        let (mut new, mut k, mut n, mut from, mut done) = (String::new(), 0, 0, 0, 0);
+        while k + pin.len() < at.len() {
+            if !at[k..k + pin.len()].iter().map(|c| c.1).eq(pin.iter().copied()) { k += 1; continue; }
+            if n == 0 { from = at[k].0; } else { new.push_str(&text[done..at[k].0]); }
+            new.push_str(&with);
+            k += pin.len();
+            (n, done) = (n + 1, at[k].0);
+        }
+        if n > 0 { self.part(i); self.replace(i, (from, done), &new); self.part(i); }
+        n
     }
 
     /// Where the caret of a text field or area is, in characters (1.4).
@@ -254,8 +309,9 @@ impl Ui {
         to != at || (sel.is_some() && !extend)
     }
 
-    /// The pointer at (x, y) on a text control: the caret goes there, and unless `extend` a selection starts there.
-    pub(crate) fn point_text(&mut self, i: usize, x: i32, y: i32, extend: bool) {
+    /// The pointer at (x, y) on a text control after `presses` presses: the caret goes there, or the word (2) or the
+    /// line (3) there is selected. With `extend` the selection goes on from what the press took to there.
+    pub(crate) fn point_text(&mut self, i: usize, x: i32, y: i32, presses: u8, extend: bool) {
         let r = self.widgets[i].rect;
         let Some((text, caret)) = text_of(&self.widgets[i].kind) else { return };
         let ls = self.text_lines(i);
@@ -263,9 +319,20 @@ impl Ui {
             Kind::TextArea { top, .. } => (((*top as i32).saturating_add((y - r.y - AREA_TOP).div_euclid(self.line_h()))).clamp(0, ls.len() as i32 - 1) as usize, (x - r.x - AREA_PAD) as f32),
             _ => (0, (x - r.x) as f32 - FIELD_PAD + crate::ui::field_shift(self.widths.sum(&text[..byte_at(text, caret)]), r.w as f32)),
         };
-        let to = text[..area::at_x(text, &ls, l, x, &self.widths)].chars().count();
-        if extend && to == caret { return; }
-        if !extend { self.anchor = Some(to); }
+        let at = area::at_x(text, &ls, l, x, &self.widths);
+        let (from, to) = match presses {
+            // The character under the pointer counts, not the gap nearest to it.
+            2 => word(text, if at > ls[l].0 && self.widths.sum(&text[ls[l].0..at]) > x { at - text[..at].chars().next_back().map_or(0, char::len_utf8) } else { at }),
+            3 => (text[..at].rfind('\n').map_or(0, |k| k + 1), text[at..].find('\n').map_or(text.len(), |k| at + k)),
+            _ => (at, at),
+        };
+        let chars = |b: usize| text[..b].chars().count();
+        let (from, to) = (chars(from), chars(to));
+        if !extend { self.taken = (from, to); }
+        // Backwards the caret is at the start, and what the press took stays selected whole.
+        let (anchor, to) = if from < self.taken.0 { (self.taken.1, from) } else { (self.taken.0, to.max(self.taken.1)) };
+        if extend && to == caret && self.anchor == Some(anchor) { return; }
+        self.anchor = Some(anchor);
         self.goal = None;
         self.part(i);
         self.set_caret(i, to);

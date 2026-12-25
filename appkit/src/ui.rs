@@ -141,11 +141,20 @@ pub struct Ui {
     pub(crate) popup: Option<Popup>,
     /// The last pointer event, which may come again as a touch.
     pointed: Option<(i32, i32, Phase)>,
+    /// When the events being handled came, in milliseconds ([`Ui::time`]).
+    now: u64,
+    /// The last press: when, where, and how often in a row it was made there; and the characters it selected.
+    presses: (u64, i32, i32, u8),
+    pub(crate) taken: (usize, usize),
 }
+
+/// Presses this close in time and place are a double or a triple click.
+const AGAIN_MS: u64 = 500;
+const AGAIN_PX: i32 = 4;
 
 impl Ui {
     pub fn new(w: u32, h: u32, theme: Theme) -> Ui {
-        let mut u = Ui { widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), drag: None, popup: None, pointed: None };
+        let mut u = Ui { widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), taken: (0, 0) };
         u.invalidate_all();
         u
     }
@@ -226,14 +235,12 @@ impl Ui {
     /// become spaces.
     pub fn insert(&mut self, id: WidgetId, s: &str) -> bool {
         let Some(i) = self.idx(id) else { return false };
-        let (at, many) = match &self.widgets[i].kind {
-            Kind::TextField { text, caret } => (byte_at(text, *caret), false),
-            Kind::TextArea { text, caret, editable: true, .. } => (byte_at(text, *caret), true),
+        let (at, s) = match &self.widgets[i].kind {
+            Kind::TextField { text, caret } | Kind::TextArea { text, caret, .. } => (byte_at(text, *caret), self.fitting(i, s)),
             _ => return false,
         };
-        let clean: String = if many { s.replace("\r\n", "\n").chars().map(|c| if c == '\r' { '\n' } else { c }).collect() }
-            else { s.chars().map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c }).collect() };
-        self.replace(i, self.selected_bytes(i).unwrap_or((at, at)), &clean);
+        let Some(s) = s else { return false };
+        self.replace(i, self.selected_bytes(i).unwrap_or((at, at)), &s);
         true
     }
     pub fn checked(&self, id: WidgetId) -> bool { matches!(self.widget(id), Some(Widget { kind: Kind::CheckBox { checked: true }, .. })) }
@@ -444,7 +451,19 @@ impl Ui {
         *top = (*top).min(ls.len().saturating_sub(rows));
     }
 
+    /// When the events that follow came, in milliseconds since any fixed moment. The SDK's runner says so before each;
+    /// without it no two presses are a double click (1.4).
+    pub fn time(&mut self, ms: u64) { self.now = ms; }
+
+    /// How often in a row the button is pressed here: 1, 2, 3, then from 1 again.
+    fn count_press(&mut self, x: i32, y: i32) {
+        let (at, px, py, n) = self.presses;
+        let again = n > 0 && self.now > 0 && self.now.saturating_sub(at) <= AGAIN_MS && (x - px).abs() <= AGAIN_PX && (y - py).abs() <= AGAIN_PX;
+        self.presses = (self.now, x, y, if again { n % 3 + 1 } else { 1 });
+    }
+
     fn pointer(&mut self, x: i32, y: i32, phase: Phase, out: &mut Vec<Action>) {
+        if phase == Phase::Down { self.count_press(x, y); }
         if self.popup.is_some() && self.popup_pointer(x, y, phase, out) { return; }
         if self.drag.is_some() { return self.drag_to(y, phase); }
         let hit = (0..self.widgets.len()).find(|&i| self.live(i) && self.widgets[i].rect.contains(x, y));
@@ -469,7 +488,7 @@ impl Ui {
                             else { *selected = Some(row); out.push(Action::Selected(id, row)); }
                         }
                     }
-                    Kind::TextField { .. } | Kind::TextArea { .. } => self.point_text(i, x, y, false),
+                    Kind::TextField { .. } | Kind::TextArea { .. } => self.point_text(i, x, y, self.presses.3, false),
                     _ => {}
                 }
                 self.touch(i);
@@ -486,7 +505,7 @@ impl Ui {
                 }
             }
             // Text is selected by dragging over it.
-            Phase::Move => if let Some(i) = self.pressed { self.point_text(i, x, y, true); },
+            Phase::Move => if let Some(i) = self.pressed { self.point_text(i, x, y, self.presses.3, true); },
         }
     }
 
@@ -1340,5 +1359,96 @@ mod tests {
         // Many changes at once are merged to fit the submission's limit.
         for id in [1, 2, 3, 4, 5] { u.set_text(id, "x"); }
         assert_eq!(u.draw(&mut cv, &mut fonts, 2).len(), 1);
+    }
+
+    #[test]
+    fn a_second_press_takes_the_word_and_a_third_the_line() {
+        let mut u = Ui::new(400, 300, Theme::default());
+        u.text_area(1, Rect::new(10, 10, 300, 120), "");
+        u.set_text(1, "let total_sum = 12;\n\nsecond  line");
+        u.text_field(2, Rect::new(10, 150, 300, 30), "Name");
+        u.set_text(2, "one two");
+        let mut f = fonts();
+        u.draw(&mut Canvas::new(400, 300, 0), &mut f, 8);
+        let mut now = 1_000;
+        let mut click = |u: &mut Ui, x: i32, y: i32, after: u64| { now += after; u.time(now); point(u, x, y, Phase::Down); point(u, x, y, Phase::Up); };
+        let row = |n: i32| 10 + 8 + n * 20;
+        click(&mut u, 60, row(0), 1_000);
+        assert_eq!(u.selected_text(1), "");
+        click(&mut u, 61, row(0), 200);
+        assert_eq!(u.selected_text(1), "total_sum");
+        click(&mut u, 60, row(0), 200);
+        assert_eq!(u.selected_text(1), "let total_sum = 12;");
+        click(&mut u, 60, row(0), 200);
+        assert_eq!(u.selected_text(1), "", "the fourth is a first one");
+        // Too late, or elsewhere: a first press.
+        click(&mut u, 60, row(0), 501);
+        assert_eq!(u.selected_text(1), "");
+        click(&mut u, 90, row(0), 100);
+        assert_eq!(u.selected_text(1), "");
+        // An empty line has no word; right of a line is its last one.
+        for _ in 0..2 { click(&mut u, 60, row(1), 100); }
+        assert_eq!(u.selected_text(1), "");
+        for _ in 0..2 { click(&mut u, 280, row(2), 100); }
+        assert_eq!(u.selected_text(1), "line");
+        // Going on with the button held takes whole words, both ways, and typing replaces them.
+        click(&mut u, 60, row(0), 5_000);
+        now += 100;
+        u.time(now);
+        point(&mut u, 60, row(0), Phase::Down);
+        point(&mut u, 15, row(0), Phase::Move);
+        assert_eq!((u.selected_text(1), u.selection(1)), ("let total_sum", Some((0, 13))));
+        point(&mut u, 280, row(0), Phase::Move);
+        assert_eq!(u.selected_text(1), "total_sum = 12;");
+        point(&mut u, 280, row(0), Phase::Up);
+        key(&mut u, Key::Char('x'));
+        assert_eq!(u.text(1), "let x\n\nsecond  line");
+        // In a field, and without the time each press is a first one.
+        for _ in 0..2 { now += 100; u.time(now); point(&mut u, 60, 165, Phase::Down); point(&mut u, 60, 165, Phase::Up); }
+        assert_eq!(u.selected_text(2), "two");
+        u.time(0);
+        for _ in 0..2 { point(&mut u, 60, 165, Phase::Down); point(&mut u, 60, 165, Phase::Up); }
+        assert_eq!(u.selected_text(2), "");
+    }
+
+    #[test]
+    fn replacing() {
+        let mut u = Ui::new(320, 100, Theme::default());
+        u.text_area(1, Rect::new(10, 10, 300, 40), "");
+        u.text_field(2, Rect::new(10, 60, 100, 28), "Find");
+        u.set_text(1, "One two one\none \u{130}ne");
+        u.focus(Some(2));
+        // Place by place: what is marked goes only if it is what was looked for.
+        assert!(!u.replace_found(1, "one", "1"), "nothing was found yet");
+        assert!(u.find(1, "one", false) && !u.replace_found(1, "two", "2") && u.replace_found(1, "one", "1"));
+        assert!(u.find(1, "one", false) && u.replace_found(1, "ONE", "one one"));
+        assert_eq!((u.text(1), u.focused(), u.can_undo(1).0), ("1 two one one\none \u{130}ne", Some(2), true));
+        assert!(u.undo(1) && u.undo(1) && !u.undo(1), "each is one step");
+        assert_eq!(u.text(1), "One two one\none \u{130}ne");
+        // All at once: one step, what was put in is not looked through again, and what lies between stays.
+        assert_eq!(u.replace_all(1, "one", "one one"), 3);
+        assert_eq!(u.text(1), "one one two one one\none one \u{130}ne");
+        assert!(u.undo(1) && u.text(1) == "One two one\none \u{130}ne" && u.redo(1));
+        assert_eq!(u.replace_all(1, "one", ""), 6);
+        assert_eq!(u.text(1), "  two  \n  \u{130}ne");
+        assert_eq!((u.replace_all(1, "one", "x"), u.replace_all(1, "", "x")), (0, 0));
+        // One longer in small letters counts as one, and a match may be all there is.
+        assert_eq!((u.replace_all(1, " \u{130}NE", "!"), u.text(1)), (1, "  two  \n !"));
+        u.set_text(1, "aaaa");
+        assert_eq!((u.replace_all(1, "AA", "a"), u.text(1), u.caret(1)), (2, "aa", Some(2)));
+        // A field gets no lines, and a text to read is not changed.
+        assert_eq!((u.replace_all(2, "x", "y"), { u.set_text(2, "x"); u.replace_all(2, "x", "a\nb") }, u.text(2)), (0, 1, "a b"));
+        u.text_view(3, Rect::new(10, 60, 100, 28), "one");
+        assert_eq!((u.replace_all(3, "one", "x"), u.find(3, "one", false), u.replace_found(3, "one", "x"), u.text(3)), (0, true, false, "one"));
+    }
+
+    #[test]
+    fn a_large_change_can_be_undone() {
+        let mut u = Ui::new(320, 100, Theme::default());
+        u.text_area(1, Rect::new(10, 10, 300, 40), "");
+        let text = "ab ".repeat(300_000);
+        u.set_text(1, &text);
+        assert_eq!(u.replace_all(1, "ab", "abc"), 300_000);
+        assert!(u.undo(1) && u.text(1) == text);
     }
 }

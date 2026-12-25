@@ -93,6 +93,9 @@ fn the_1_3_interface() {
 fn the_1_4_interface() {
     assert!(appkit::SDK_VERSION >= (1, 4));
     let _: [fn(&mut Ui, WidgetId) -> bool; 2] = [Ui::undo, Ui::redo];
+    let _: fn(&mut Ui, u64) = Ui::time;
+    let _: fn(&mut Ui, WidgetId, &str, &str) -> bool = Ui::replace_found;
+    let _: fn(&mut Ui, WidgetId, &str, &str) -> usize = Ui::replace_all;
     let _: fn(&Ui, WidgetId) -> (bool, bool) = Ui::can_undo;
     let _: fn(&mut Ui, WidgetId, &str, bool) -> bool = Ui::find;
     let _: fn(&Ui, WidgetId) -> Option<usize> = Ui::caret;

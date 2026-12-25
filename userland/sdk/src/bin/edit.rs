@@ -32,6 +32,9 @@ const DONE: u16 = 7;
 const QUESTION: u16 = 8;
 const YES: u16 = 9;
 const NO: u16 = 10;
+const WITH: u16 = 11;
+const CHANGE: u16 = 12;
+const CHANGE_ALL: u16 = 13;
 
 const FILE: usize = 0;
 const EDIT: usize = 1;
@@ -51,12 +54,13 @@ const PASTE: usize = 5;
 const ALL: usize = 6;
 const SEARCH: usize = 8;
 const AGAIN: usize = 9;
+const SWAP: usize = 10;
 
 const OPENED: u32 = 1;
 const NAMED: u32 = 2;
 /// How long after the last change a draft is written.
 const DRAFT_MS: u64 = 2000;
-/// The bar above the status line, for finding and for questions.
+/// A bar above the status line, for finding, for replacing (below that), and for questions.
 const BAR_H: i32 = 36;
 
 /// What a question is about; the answer Yes does it.
@@ -68,6 +72,8 @@ struct Editor {
     doc: Doc,
     changed: bool,
     finding: bool,
+    /// The bar for replacing is there too.
+    replacing: bool,
     ask: Option<Ask>,
     /// When the text was changed last, if that is not in the draft yet.
     dirty_at: Option<u64>,
@@ -84,14 +90,16 @@ fn log(s: &str) { Line::new().s("edit: ").s(s).say(); }
 
 fn draft_path(path: &str) -> String { format!("{}/{}", aurora_sdk::data_dir("edit"), textedit::draft_name(path)) }
 
-/// Where everything goes in a window of this size.
-fn places(w: i32, h: i32, bar: bool) -> [(u16, Rect); 10] {
-    let by = h - 28 - BAR_H + 4;
-    let text = Rect::new(8, 34, w - 16, h - 34 - 32 - if bar { BAR_H } else { 0 });
+/// Where everything goes in a window of this size with so many bars.
+fn places(w: i32, h: i32, bars: i32) -> [(u16, Rect); 13] {
+    let low = h - 28 - BAR_H + 4;
+    let by = low - (bars - 1).max(0) * BAR_H;
+    let text = Rect::new(8, 34, w - 16, h - 34 - 32 - bars * BAR_H);
     let right = |n: i32, wide: i32| Rect::new(w - 8 - n, by, wide, 28);
     [(MENUS, Rect::new(4, 2, w - 8, 28)), (TEXT, text), (STATUS, Rect::new(12, h - 26, w - 24, 20)),
      (FIND, Rect::new(8, by, w - 16 - 264, 28)), (PREVIOUS, right(256, 84)), (NEXT, right(166, 80)), (DONE, right(80, 80)),
-     (QUESTION, Rect::new(12, by, w - 24 - 180, 28)), (YES, right(168, 80)), (NO, right(80, 80))]
+     (QUESTION, Rect::new(12, by, w - 24 - 180, 28)), (YES, right(168, 80)), (NO, right(80, 80)),
+     (WITH, Rect::new(8, low, w - 16 - 264, 28)), (CHANGE, Rect::new(w - 264, low, 84, 28)), (CHANGE_ALL, Rect::new(w - 174, low, 166, 28))]
 }
 
 impl Editor {
@@ -99,11 +107,12 @@ impl Editor {
 
     /// Shows the bar for finding or a question, or neither.
     fn bars(&self, ui: &mut Ui) {
-        for (ids, on) in [(&[FIND, PREVIOUS, NEXT, DONE][..], self.finding && self.ask.is_none()), (&[QUESTION, YES, NO], self.ask.is_some())] {
+        let find = self.finding && self.ask.is_none();
+        for (ids, on) in [(&[FIND, PREVIOUS, NEXT, DONE][..], find), (&[WITH, CHANGE, CHANGE_ALL], find && self.replacing), (&[QUESTION, YES, NO], self.ask.is_some())] {
             for id in ids { ui.set_visible(*id, on); }
         }
         let (w, h) = ui.size();
-        for (id, r) in places(w as i32, h as i32, self.finding || self.ask.is_some()) { ui.set_rect(id, r); }
+        for (id, r) in places(w as i32, h as i32, if find && self.replacing { 2 } else { (find || self.ask.is_some()) as i32 }) { ui.set_rect(id, r); }
     }
 
     fn ask(&mut self, cx: &mut Cx, what: Ask) {
@@ -248,19 +257,39 @@ impl Editor {
 
     fn find(&mut self, cx: &mut Cx, back: bool) {
         let what = String::from(cx.ui.text(FIND));
-        if what.is_empty() { return self.show_find(cx); }
+        if what.is_empty() { return self.show_find(cx, self.replacing); }
         let found = cx.ui.find(TEXT, &what, back);
         self.said.clear();
         if !found { self.say("Not found"); }
         log(if found { "found" } else { "not found" });
     }
-    fn show_find(&mut self, cx: &mut Cx) {
+    /// What was found gives way to the other text, and the next place is looked for; the first time it only looks.
+    fn replace(&mut self, cx: &mut Cx) {
+        let (what, with) = (String::from(cx.ui.text(FIND)), String::from(cx.ui.text(WITH)));
+        if what.is_empty() { return self.show_find(cx, true); }
+        let done = cx.ui.replace_found(TEXT, &what, &with);
+        if done { self.edited(cx); }
+        let more = cx.ui.find(TEXT, &what, false);
+        self.said.clear();
+        if !more { self.say(if done { "Replaced; there are no more" } else { "Not found" }); }
+        log(match (done, more) { (true, true) => "replaced, more", (true, false) => "replaced, no more", (_, true) => "found", _ => "not found" });
+    }
+    fn replace_all(&mut self, cx: &mut Cx) {
+        let (what, with) = (String::from(cx.ui.text(FIND)), String::from(cx.ui.text(WITH)));
+        if what.is_empty() { return self.show_find(cx, true); }
+        let n = cx.ui.replace_all(TEXT, &what, &with);
+        if n > 0 { self.edited(cx); }
+        self.say(&match n { 0 => String::from("Not found"), 1 => String::from("Replaced one place"), n => format!("Replaced {} places", n) });
+        log(&format!("replaced all {}", n));
+    }
+    fn show_find(&mut self, cx: &mut Cx, replacing: bool) {
         let picked = String::from(cx.ui.selected_text(TEXT));
         self.finding = true;
+        self.replacing = replacing;
         self.bars(cx.ui);
         if !picked.is_empty() && !picked.contains('\n') { cx.ui.set_text(FIND, &picked); }
         cx.ui.select_text(FIND, 0, usize::MAX);
-        log("find");
+        log(if replacing { "find and replace" } else { "find" });
     }
     fn hide_find(&mut self, cx: &mut Cx) {
         self.finding = false;
@@ -290,14 +319,17 @@ impl App for Editor {
 
     fn build(&mut self, ui: &mut Ui) {
         let (w, h) = ui.size();
-        let at = places(w as i32, h as i32, false);
+        let at = places(w as i32, h as i32, 0);
         let r = |id: u16| at.iter().find(|p| p.0 == id).map_or(Rect::new(0, 0, 0, 0), |p| p.1);
         ui.menu_bar(MENUS, r(MENUS), alloc::vec![
             Menu::new("File", &["New\tCtrl+N", "Open...\tCtrl+O", "Save\tCtrl+S", "Save as...", "Go back to saved", "-", "Close\tCtrl+W"]),
-            Menu::new("Edit", &["Undo\tCtrl+Z", "Redo\tCtrl+Y", "-", "Cut\tCtrl+X", "Copy\tCtrl+C", "Paste\tCtrl+V", "Select all\tCtrl+A", "-", "Find...\tCtrl+F", "Find again\tCtrl+G"])]);
+            Menu::new("Edit", &["Undo\tCtrl+Z", "Redo\tCtrl+Y", "-", "Cut\tCtrl+X", "Copy\tCtrl+C", "Paste\tCtrl+V", "Select all\tCtrl+A", "-", "Find...\tCtrl+F", "Find again\tCtrl+G", "Replace...\tCtrl+H"])]);
         ui.text_area(TEXT, r(TEXT), "Text");
         ui.set_tabs(TEXT, true);
         ui.text_field(FIND, r(FIND), "Find");
+        ui.text_field(WITH, r(WITH), "Replace with");
+        ui.button(CHANGE, r(CHANGE), "Replace");
+        ui.button(CHANGE_ALL, r(CHANGE_ALL), "Replace all");
         ui.button(PREVIOUS, r(PREVIOUS), "Previous");
         ui.button(NEXT, r(NEXT), "Next");
         ui.button(DONE, r(DONE), "Done");
@@ -351,6 +383,8 @@ impl App for Editor {
             Action::Submitted(FIND) | Action::Pressed(NEXT) | Action::Menu(MENUS, EDIT, AGAIN) => self.find(cx, false),
             Action::Pressed(PREVIOUS) => self.find(cx, true),
             Action::Pressed(DONE) => self.hide_find(cx),
+            Action::Submitted(WITH) | Action::Pressed(CHANGE) => self.replace(cx),
+            Action::Pressed(CHANGE_ALL) => self.replace_all(cx),
             // One text without a file is kept; there is no room for another.
             Action::Menu(MENUS, FILE, NEW) if self.doc.path.is_empty() && self.changed => self.ask(cx, Ask::Forget),
             Action::Menu(MENUS, FILE, NEW) => { log("new"); self.show(cx, Doc::new("")); }
@@ -373,7 +407,7 @@ impl App for Editor {
             }
             Action::Menu(MENUS, EDIT, PASTE) => if let Ok(t) = cx.paste() { cx.ui.insert(TEXT, &t); self.edited(cx); },
             Action::Menu(MENUS, EDIT, ALL) => { cx.ui.select_text(TEXT, 0, usize::MAX); }
-            Action::Menu(MENUS, EDIT, SEARCH) => self.show_find(cx),
+            Action::Menu(MENUS, EDIT, n @ (SEARCH | SWAP)) => self.show_find(cx, n == SWAP),
             _ => {}
         }
         self.status(cx);
@@ -400,5 +434,5 @@ fn main() -> i32 {
     // A path that does not start at the root is in the folder it was started from.
     let first = args.into_iter().next().unwrap_or_default();
     let first = if first.is_empty() || first.starts_with('/') { first } else { format!("{}/{}", aurora_sdk::started_in().trim_end_matches('/'), first) };
-    aurora_sdk::run(&mut Editor { first, doc: Doc::default(), changed: false, finding: false, ask: None, dirty_at: None, drafted: false, said: String::new(), shown: (0, 0, 0, false), seen: (0, 0) })
+    aurora_sdk::run(&mut Editor { first, doc: Doc::default(), changed: false, finding: false, replacing: false, ask: None, dirty_at: None, drafted: false, said: String::new(), shown: (0, 0, 0, false), seen: (0, 0) })
 }

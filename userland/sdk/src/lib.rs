@@ -416,6 +416,7 @@ pub fn run<A: App>(app: &mut A) -> i32 {
             }
             // Keys and clicks in a file dialog are the dialog's.
             if parked.is_none() || matches!(e, Event::Drop { .. } | Event::Presented { .. }) { let mut c = cx!(); app.event(&mut c, &e); after!(c); }
+            ui.time(uptime_ms());
             let mut acts = VecDeque::from(ui.event(&e));
             if parked.is_some() && acts.is_empty() && e == Event::Key(Key::Escape) { acts.push_back(Action::Pressed(CANCEL)); }
             // What the clipboard did not take is not cut.

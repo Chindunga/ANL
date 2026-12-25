@@ -2,6 +2,8 @@
 
 ## Unreleased (after 0.11.0)
 
+- Apps: in the text of an app, a second press in the same place selects the word and a third the line; dragging on from there takes whole words or lines.
+- Text Editor: Ctrl+H finds and replaces, place by place or everywhere at once. A very large change, such as going back to the saved text of a file over half a megabyte, can now be undone.
 - Terminal: text can be selected and copied: drag, press twice for a word or three times for a line, or use Shift+Up and Shift+Down; Ctrl+Shift+C copies. Nothing the Terminal showed could be copied before.
 - USB: a stick that fails a command or answers wrongly is reset and asked again, and only complete, confirmed data counts. The drivers looked at one byte of a stick's status, so a failing stick could hand over wrong data as a file's. The xHCI, EHCI and UHCI drivers now share all code above the controller.
 - USB: devices with several functions work, above all receivers for a wireless keyboard and mouse. Only the first function was used, so such a receiver had a keyboard and no mouse.

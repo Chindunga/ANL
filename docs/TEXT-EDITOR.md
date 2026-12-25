@@ -20,9 +20,11 @@ Opens, changes and saves plain text files. It comes with the system, sealed unde
 | Ctrl+Z, Ctrl+Y | Undo, Redo: a word typed is one step |
 | Ctrl+X, Ctrl+C, Ctrl+V, Ctrl+A | Cut, Copy, Paste, Select all |
 | Ctrl+F, Ctrl+G | Find, Find again. In the find bar: Enter for the next, Escape to close it. Small and capital letters are the same |
+| Ctrl+H | Find and replace. In the lower field Enter replaces what is marked and goes to the next; Replace all is one step to undo |
 | Tab | A tab, to a stop every four characters. Shift+Tab leaves the text for the other controls |
 
-The menu bar has all of them, and Save as and Go back to saved.
+The menu bar has all of them, and Save as and Go back to saved. With the mouse, dragging selects; a second press in the
+same place takes the word and a third the line.
 
 ## What it promises
 
@@ -39,7 +41,7 @@ The menu bar has all of them, and Save as and Go back to saved.
 ## Limits
 
 It has one window for one file; opening another keeps the changes of the first as its draft. The clipboard takes 16 KiB. Finding is
-plain text; there is no replacing yet, no line numbers, and one font.
+plain text, without patterns; there are no line numbers, and one font.
 
 What it knows about documents (how bytes become text and back, drafts, places) is in the `textedit` crate, with
 host tests. The QEMU `display` suite drives the app as a person would (`text_editor` in `scripts/qemu-test.py`).
