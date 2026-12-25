@@ -302,7 +302,7 @@ fn limits() -> i32 {
     ok("listening is refused", outside("tcp", "*", 8090) && outside("udp", "*", 8091));
     // The shell's `net` call would reach any host.
     let mut out = [0u8; 512];
-    let n = call(b"\x73\0http\010.0.2.2\08080\0/hello.txt", &mut out).min(out.len());
+    let n = call(b"\x73\0http\x0010.0.2.2\x008080\0/hello.txt", &mut out).min(out.len());
     ok("the shell's net call is refused", out[..n].windows(17).any(|w| w == b"outside the hosts"));
     if let Ok(p) = mem_grow(4) {
         let _ = thread(thread_try, 0, p, 4 * 4096);
