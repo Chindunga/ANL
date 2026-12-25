@@ -19,6 +19,7 @@ the kernel runs; nothing is copied into a test double.
 | `elf` | The kernel's ELF loader (`abi/elf.rs`, shared with the kernel), loading into a model address space. | It loads every program. |
 | `print` | HTTP and IPP answers from a printer. | Any device on the network can say it is a printer. |
 | `net` | The packet filter, router advertisements and certificates. | They arrive from the network. |
+| `stack` | netd's TCP/IP stack: smoltcp with netd's features, sizes and sockets. Raw frames, TCP segments that follow its sequence numbers, DHCP and UDP datagrams, time passing and what programs do. Everything it sends must be whole, and it must come to rest. | Every frame the firewall lets in reaches it. |
 | `wifi` | 802.11 frames as a station receives them, and the WPA handshake. | Anyone in radio range can send them. |
 | `dns`, `wireguard` | DNS answers; WireGuard messages. | They arrive from the network. |
 | `acpi` | ACPI tables and the AML device scan. | Broken firmware must not stop the boot. |
@@ -52,6 +53,8 @@ or ran out of memory.
 
 The `aml` target came a day later. Its first run stopped at once on finding 15; with the new interpreter, 395,000 runs
 in 2 minutes and 120,000 with overflow checks in 4 were clean.
+
+The `stack` target followed: 1,754,788 runs in 15 minutes, 3,147 edges, no finding in smoltcp 0.12.
 
 `elf` and `shell` run slowly, so their counts are low for the time spent.
 
@@ -143,7 +146,6 @@ answer its notices. The power port's ring records are not fuzzed yet.
 - **Fuzzing time:** each target ran for minutes to about half an hour in a container with 4 CPUs. Long campaigns (days, with coverage reports) have not been run.
 - **Not fuzzed:**
   - The USB class drivers beyond their descriptors.
-  - smoltcp's own packet parsing (an upstream crate; it now runs in the ring-3 `netd` service).
   - AAC and HEVC beyond what the `media` seeds reach.
   - Font files.
 - **System-call fuzzing limits:** it is random, without coverage feedback. Most children end up blocked in a waiting call and are killed after 3 seconds.

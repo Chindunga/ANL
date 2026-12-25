@@ -25,6 +25,10 @@ wgproto = { path = "../wgproto" }
 wifiproto = { path = "../wifiproto" }
 aurora-gfx = { path = "../gfx" }
 acpidev = { path = "../acpidev" }
+# The version and features netd is built with (userland/Cargo.toml).
+smoltcp = { version = "=0.12.0", default-features = false, features = ["std", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "iface-max-addr-count-8", "proto-dhcpv4", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4",
+    "proto-ipv4-fragmentation", "fragmentation-buffer-size-8192", "reassembly-buffer-size-8192", "reassembly-buffer-count-4",
+    "socket-tcp-reno"] }
 
 # Not part of the main workspace: built with `cargo fuzz` (nightly, sanitizers).
 [workspace]
@@ -136,6 +140,13 @@ bench = false
 [[bin]]
 name = "aml"
 path = "fuzz_targets/aml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stack"
+path = "fuzz_targets/stack.rs"
 test = false
 doc = false
 bench = false

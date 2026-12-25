@@ -4,7 +4,7 @@
 # shell lines from the tests. Run from the repository root after `scripts/build-media.sh`.
 set -euo pipefail
 C=fuzz/corpus; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-mkdir -p $C/fs_image $C/packages $C/media $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/net $C/print $C/wifi $C/aml
+mkdir -p $C/fs_image $C/packages $C/media $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/net $C/print $C/wifi $C/aml $C/stack
 sel() { { printf "\\x$(printf %02x "$1")"; cat "$2"; } > "$3"; }
 # File systems (first byte: 0 scan, 1 FAT12, 2 FAT16, 3 FAT32, 4 exFAT, 5 ext, 6 NTFS, 7 ISO, 8 AuraFS, 9 APFS).
 truncate -s 1M $T/f12; mkfs.fat -F 12 $T/f12 >/dev/null; MTOOLS_SKIP_CHECK=1 mmd -i $T/f12 ::/d; echo hi > $T/hi; MTOOLS_SKIP_CHECK=1 mcopy -i $T/f12 $T/hi ::/d/hi.txt
@@ -123,9 +123,9 @@ open(os.path.join(d, "hub"), "wb").write(b"\x02" + bytes([9,0x29,4,0,0,50,0,0,0x
 open(os.path.join(d, "str"), "wb").write(b"\x03" + bytes([10,3]) + "Aura".encode("utf-16-le"))
 PY
 # Frames both ways through the packet filter, a router advertisement, a certificate, saved rules.
-python3 - "$C/net" "$C/print" "$C/wifi" <<'PY'
+python3 - "$C/net" "$C/print" "$C/wifi" "$C/stack" <<'PY'
 import os, struct, sys
-d, pr, w = sys.argv[1:4]
+d, pr, w, st = sys.argv[1:5]
 eth4 = bytes([2,0,0,0,0,1, 2,0,0,0,0,2, 8,0])
 def ip4(proto, src, dst, body): return bytes([0x45,0]) + struct.pack(">H", 20 + len(body)) + bytes([0,1,0x40,0,64,proto,0,0]) + bytes(src) + bytes(dst) + body
 def tcp(sp, dp, fl): return struct.pack(">HHIIBBHHH", sp, dp, 1, 0, 0x50, fl, 1024, 0, 0)
@@ -157,5 +157,15 @@ open(os.path.join(w, "open"), "wb").write(b"\x00" + auth + assoc + data)
 open(os.path.join(w, "wpa2"), "wb").write(b"\x01" + auth + assoc + f(5, key) + data)
 open(os.path.join(w, "sae"), "wb").write(b"\x02" + f(2, struct.pack("<HHHH", 3, 1, 0, 19) + bytes(range(96))) + f(1, b""))
 open(os.path.join(w, "beacon"), "wb").write(b"\x00" + f(7, bytes(8) + bytes([100,0,0x11,0, 0,3]) + b"abc" + bytes([48,20,1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0])))
+# The TCP/IP stack: steps of fuzz_targets/stack.rs. A connection in and one out, from the handshake to the end, then
+# time, a datagram in fragments and raw frames.
+seg = lambda k, flags, n=0, off=0: bytes([2 | (0x80 if k else 0), flags, off, 0, 0xFF, 0, n])
+raw = lambda f: b"\0" + struct.pack("<H", len(f)) + f
+wait = bytes([0x47, 40])
+serve = seg(0, 2) + seg(0, 0x10) + seg(0, 0x18, 33) + bytes([10, 1, 9, 8]) + seg(0, 0x10) + bytes([11]) + seg(0, 0x11) + wait + seg(0, 0x10) + bytes([15])
+call = seg(1, 0x12) + bytes([0x8C, 3, 0x89, 60]) + seg(1, 0x10) + seg(1, 0x18, 60, 40) + seg(1, 0x18, 60, 0x9C) + bytes([0x8A, 9]) + wait + seg(1, 0x11) + bytes([0x8B]) + wait
+open(os.path.join(st, "serve"), "wb").write(serve + wait * 3 + serve)
+open(os.path.join(st, "call"), "wb").write(call)
+open(os.path.join(st, "frames"), "wb").write(bytes([13, 200]) + raw(sa) + raw(udp) + raw(icmp) + raw(ra6) + wait * 4 + b"\x0e" + struct.pack("<H", 4) + b"abcd")
 PY
 ls $C/* | wc -l
