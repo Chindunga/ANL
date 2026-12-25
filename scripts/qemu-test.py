@@ -2437,17 +2437,17 @@ def process_smoke():
         # A processor that switches from a task is on its kernel stack a little longer: here, much longer. No other may
         # run the task until then (a general protection fault at boot, 2026-12-25).
         # File-system servers move between the processors (the kernel lends them CPU 0 while it waits), and programs that
-        # hand the CPU to each other are picked again at once. Again if none came near the other's stack.
-        for attempt in range(3):
+        # hand the CPU to each other are picked again at once.
+        def slow_exit(where):
             n = q.mark(); q.run("kselftest slow-exit", r"processors leave a task's stack slowly")
             q.run("kselftest list /media/qemu-vvfat", r"kselftest: /media/\S+ read 300 times", 60)
             q.run("run schedbench yield"); require(r"schedbench: yield rounds done, all 5 ok", n, 60)
             n = q.mark(); q.run("kselftest slow-exit", r"switches watched"); require(r"\d+ waits for one", n)
             m = re.search(r"kselftest: (\d+) switches watched, (\d+) stacks in use by two processors, (\d+) waits for one", log()[n:])
-            print("  slow exit: " + m.group(0))
+            print(f"  slow exit, {where}: " + m.group(0))
             if int(m.group(1)) < 200 or int(m.group(2)): raise RuntimeError("two processors on one kernel stack: " + m.group(0))
-            if int(m.group(3)): break
-        else: raise RuntimeError("no processor ever came near a stack in use: the test shows nothing")
+            return int(m.group(3))
+        slow_exit("2 processors")
         # Roadmap 6.2: scheduler measurements (scale, fairness, nice, wake-up latency, lifecycle leaks).
         n = q.mark(); q.run("run schedbench"); require(r"schedbench: done", n, 300)
         for l in re.findall(r"schedbench: [^\n]*", log()[n:]): print("  " + l)
@@ -2498,6 +2498,17 @@ def process_smoke():
         cmp = subprocess.run([sys.executable, "scripts/perf-compare.py"], capture_output=True, text=True)
         for l in cmp.stdout.splitlines(): print("  " + l)
         time.sleep(0.5); q.shot("process-model")
+    finally:
+        q.quit()
+    # Two processors run programs here (CPU 0 is the kernel's), so three programs that hand the CPU to each other do meet
+    # a stack that another processor is still on. With one, whether anyone does is luck.
+    q = Qemu("process-smp", DISK=disk, SMP="3")
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home(); signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("become admin " + ADMIN_PIN, r"signed in as admin"); time.sleep(1.5)
+        if not slow_exit("3 processors"): raise RuntimeError("no processor ever came near a stack in use: the test shows nothing")
     finally:
         q.quit()
 
