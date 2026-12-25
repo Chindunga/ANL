@@ -13,8 +13,9 @@
 #
 # scripts/qemu-patches/ is applied first: headless GL without a GPU (Mesa's surfaceless platform, for containers
 # and CI runners), screendumps of a GL scanout (the picture egl-headless reads back), an embedded controller
-# like a laptop's (`-device aurora-ec`, the `ec` suite), and USB sticks that fail as real ones do
-# (`-device usb-storage,aurora-fault-every=3`, the `usb` suite).
+# like a laptop's (`-device aurora-ec`, the `ec` suite), USB sticks that fail as real ones do
+# (`-device usb-storage,aurora-fault-every=3`, the `usb` suite), and a receiver with a keyboard and a mouse
+# (`-device aurora-usb-receiver`, the same suite).
 set -euo pipefail
 QEMU_VERSION="${QEMU_VERSION:-11.2.0}"
 PREFIX="${PREFIX:-/opt/qemu-$QEMU_VERSION}"
@@ -22,8 +23,9 @@ patches="$(cd "$(dirname "$0")/qemu-patches" && pwd)"
 if [ -x "$PREFIX/bin/qemu-system-x86_64" ] && "$PREFIX/bin/qemu-system-x86_64" --version | grep -q "version $QEMU_VERSION" \
    && "$PREFIX/bin/qemu-system-x86_64" -device help | grep -q virtio-gpu-gl-pci \
    && "$PREFIX/bin/qemu-system-x86_64" -device help | grep -q aurora-ec \
+   && "$PREFIX/bin/qemu-system-x86_64" -device help | grep -q aurora-usb-receiver \
    && "$PREFIX/bin/qemu-system-x86_64" -device usb-storage,help | grep -q aurora-fault-every; then
-  echo "QEMU $QEMU_VERSION (with virgl, aurora-ec and the failing USB stick) already in $PREFIX"; exit 0
+  echo "QEMU $QEMU_VERSION (with virgl, aurora-ec, the failing USB stick and the receiver) already in $PREFIX"; exit 0
 fi
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT

@@ -1,0 +1,293 @@
+diff --git a/hw/usb/dev-aurora-receiver.c b/hw/usb/dev-aurora-receiver.c
+new file mode 100644
+index 0000000..d4abc3e
+--- /dev/null
++++ b/hw/usb/dev-aurora-receiver.c
+@@ -0,0 +1,275 @@
++/*
++ * A receiver for wireless input devices, for AuroraOS's tests: one USB
++ * device with a keyboard (interface 0), volume keys that never say
++ * anything (interface 1) and a mouse (interface 2) whose reports have a
++ * number, 12-bit movements, a wheel and a sideways wheel, as those of
++ * real receivers do. Asked for the boot protocol, the mouse speaks that.
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License as
++ * published by the Free Software Foundation; either version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "ui/console.h"
++#include "hw/usb/usb.h"
++#include "hw/usb/hid.h"
++#include "hw/input/hid.h"
++#include "qapi/error.h"
++#include "qemu/module.h"
++#include "qom/object.h"
++#include "desc.h"
++
++#define TYPE_AURORA_RECEIVER "aurora-usb-receiver"
++OBJECT_DECLARE_SIMPLE_TYPE(AuroraReceiver, AURORA_RECEIVER)
++
++enum { KEYS = 0, VOLUME = 1, MOUSE = 2 };
++
++struct AuroraReceiver {
++    USBDevice dev;
++    USBEndpoint *keys_ep, *mouse_ep;
++    HIDState keys, mouse;
++};
++
++static const uint8_t keys_report[] = {
++    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01,             /* a keyboard */
++    0x75, 0x01, 0x95, 0x08, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7,
++    0x15, 0x00, 0x25, 0x01, 0x81, 0x02,             /* 8 modifiers */
++    0x95, 0x01, 0x75, 0x08, 0x81, 0x01,             /* a constant byte */
++    0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0xff,
++    0x05, 0x07, 0x19, 0x00, 0x29, 0xff, 0x81, 0x00, /* 6 keys */
++    0xc0,
++};
++
++static const uint8_t volume_report[] = {
++    0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x03, /* consumer control, 3 */
++    0x15, 0x01, 0x26, 0xff, 0x02, 0x19, 0x01, 0x2a, 0xff, 0x02,
++    0x75, 0x10, 0x95, 0x02, 0x81, 0x00,             /* two usages */
++    0xc0,
++};
++
++static const uint8_t mouse_report[] = {
++    0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x02, /* a mouse, report 2 */
++    0x09, 0x01, 0xa1, 0x00,
++    0x05, 0x09, 0x19, 0x01, 0x29, 0x08, 0x15, 0x00, 0x25, 0x01,
++    0x95, 0x08, 0x75, 0x01, 0x81, 0x02,             /* 8 buttons */
++    0x05, 0x01, 0x16, 0x01, 0xf8, 0x26, 0xff, 0x07,
++    0x75, 0x0c, 0x95, 0x02, 0x09, 0x30, 0x09, 0x31, 0x81, 0x06, /* X, Y */
++    0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01,
++    0x09, 0x38, 0x81, 0x06,                         /* the wheel */
++    0x05, 0x0c, 0x0a, 0x38, 0x02, 0x95, 0x01, 0x81, 0x06, /* sideways */
++    0xc0, 0xc0,
++};
++
++#define HID_DESC(size) (USBDescOther[]) { { .data = (uint8_t[]) { \
++    0x09, USB_DT_HID, 0x11, 0x01, 0x00, 0x01, USB_DT_REPORT, (size), 0 } } }
++#define IN(nr, size) (USBDescEndpoint[]) { { \
++    .bEndpointAddress = USB_DIR_IN | (nr), \
++    .bmAttributes = USB_ENDPOINT_XFER_INT, \
++    .wMaxPacketSize = (size), .bInterval = 4 } }
++
++static const USBDescIface interfaces[] = {
++    {
++        .bInterfaceNumber = KEYS, .bNumEndpoints = 1,
++        .bInterfaceClass = USB_CLASS_HID,
++        .bInterfaceSubClass = 1, .bInterfaceProtocol = 1,
++        .ndesc = 1, .descs = HID_DESC(sizeof(keys_report)), .eps = IN(1, 8),
++    }, {
++        .bInterfaceNumber = VOLUME, .bNumEndpoints = 1,
++        .bInterfaceClass = USB_CLASS_HID,
++        .ndesc = 1, .descs = HID_DESC(sizeof(volume_report)), .eps = IN(2, 8),
++    }, {
++        .bInterfaceNumber = MOUSE, .bNumEndpoints = 1,
++        .bInterfaceClass = USB_CLASS_HID,
++        .bInterfaceSubClass = 1, .bInterfaceProtocol = 2,
++        .ndesc = 1, .descs = HID_DESC(sizeof(mouse_report)), .eps = IN(3, 20),
++    },
++};
++
++static const USBDescConfig configs[] = {
++    {
++        .bNumInterfaces = ARRAY_SIZE(interfaces), .bConfigurationValue = 1,
++        .bmAttributes = USB_CFG_ATT_ONE | USB_CFG_ATT_WAKEUP, .bMaxPower = 49,
++        .nif = ARRAY_SIZE(interfaces), .ifs = interfaces,
++    },
++};
++
++static const USBDescDevice device = {
++    .bcdUSB = 0x0200, .bMaxPacketSize0 = 64, .bNumConfigurations = 1,
++    .confs = configs,
++};
++
++static const USBDescStrings strings = { [1] = "Aurora", [2] = "Receiver" };
++
++static const USBDesc receiver_desc = {
++    .id = {
++        .idVendor = 0x0627, .idProduct = 0x0a01, .bcdDevice = 0x0100,
++        .iManufacturer = 1, .iProduct = 2,
++    },
++    .full = &device, .high = &device, .str = strings,
++};
++
++static void keys_changed(HIDState *hs)
++{
++    usb_wakeup(container_of(hs, AuroraReceiver, keys)->keys_ep, 0);
++}
++
++static void mouse_changed(HIDState *hs)
++{
++    usb_wakeup(container_of(hs, AuroraReceiver, mouse)->mouse_ep, 0);
++}
++
++/* What the mouse did, in the protocol it was asked for. */
++static int mouse_poll(AuroraReceiver *s, uint8_t *buf, int len)
++{
++    uint8_t b[4] = { 0 }, r[7];
++    int x, y;
++
++    hid_pointer_poll(&s->mouse, b, sizeof(b));
++    x = (int8_t)b[1];
++    y = (int8_t)b[2];
++    if (!s->mouse.protocol) {
++        len = MIN(len, 3);
++        memcpy(buf, b, len);
++        return len;
++    }
++    r[0] = 2;
++    r[1] = b[0];
++    r[2] = x & 0xff;
++    r[3] = (x >> 8 & 0xf) | (y & 0xf) << 4;
++    r[4] = y >> 4 & 0xff;
++    r[5] = b[3];
++    r[6] = 0;
++    len = MIN(len, sizeof(r));
++    memcpy(buf, r, len);
++    return len;
++}
++
++static void receiver_reset(USBDevice *dev)
++{
++    AuroraReceiver *s = AURORA_RECEIVER(dev);
++
++    hid_reset(&s->keys);
++    hid_reset(&s->mouse);
++}
++
++static void receiver_control(USBDevice *dev, USBPacket *p, int request,
++                             int value, int index, int length, uint8_t *data)
++{
++    AuroraReceiver *s = AURORA_RECEIVER(dev);
++    HIDState *hs = index == KEYS ? &s->keys : index == MOUSE ? &s->mouse : NULL;
++    const uint8_t *r = index == KEYS ? keys_report :
++                       index == VOLUME ? volume_report : mouse_report;
++    int n = index == KEYS ? sizeof(keys_report) :
++            index == VOLUME ? sizeof(volume_report) : sizeof(mouse_report);
++
++    if (usb_desc_handle_control(dev, p, request, value, index, length,
++                                data) >= 0) {
++        return;
++    }
++    switch (request) {
++    case InterfaceRequest | USB_REQ_GET_DESCRIPTOR:
++        if (value >> 8 != USB_DT_REPORT || index > MOUSE) {
++            break;
++        }
++        p->actual_length = MIN(n, length);
++        memcpy(data, r, p->actual_length);
++        return;
++    case HID_SET_PROTOCOL:
++        if (!hs) {
++            break;
++        }
++        hs->protocol = value;
++        return;
++    case HID_SET_IDLE:
++        if (hs) {
++            hs->idle = value >> 8;
++            hid_set_next_idle(hs);
++        }
++        if (hs == &s->mouse) {
++            hid_pointer_activate(hs);
++        }
++        return;
++    case HID_SET_REPORT:
++        if (hs != &s->keys) {
++            break;
++        }
++        p->actual_length = hid_keyboard_write(hs, data, length);
++        return;
++    }
++    p->status = USB_RET_STALL;
++}
++
++static void receiver_data(USBDevice *dev, USBPacket *p)
++{
++    AuroraReceiver *s = AURORA_RECEIVER(dev);
++    HIDState *hs = p->ep->nr == 1 ? &s->keys : p->ep->nr == 3 ? &s->mouse : NULL;
++    uint8_t buf[64];
++    int len = MIN(p->iov.size, sizeof(buf));
++
++    if (p->pid != USB_TOKEN_IN || p->ep->nr > 3) {
++        p->status = USB_RET_STALL;
++        return;
++    }
++    if (hs == &s->mouse) {
++        hid_pointer_activate(hs);
++    }
++    if (!hs || !hid_has_events(hs)) {
++        p->status = USB_RET_NAK;
++        return;
++    }
++    hid_set_next_idle(hs);
++    len = hs == &s->mouse ? mouse_poll(s, buf, len)
++                          : hid_keyboard_poll(hs, buf, len);
++    usb_packet_copy(p, buf, len);
++}
++
++static void receiver_realize(USBDevice *dev, Error **errp)
++{
++    AuroraReceiver *s = AURORA_RECEIVER(dev);
++
++    usb_desc_init(dev);
++    s->keys_ep = usb_ep_get(dev, USB_TOKEN_IN, 1);
++    s->mouse_ep = usb_ep_get(dev, USB_TOKEN_IN, 3);
++    hid_init(&s->keys, HID_KEYBOARD, keys_changed);
++    hid_init(&s->mouse, HID_MOUSE, mouse_changed);
++}
++
++static void receiver_unrealize(USBDevice *dev)
++{
++    AuroraReceiver *s = AURORA_RECEIVER(dev);
++
++    hid_free(&s->keys);
++    hid_free(&s->mouse);
++}
++
++static void receiver_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
++
++    uc->realize = receiver_realize;
++    uc->unrealize = receiver_unrealize;
++    uc->product_desc = "AuroraOS test receiver (keyboard and mouse)";
++    uc->usb_desc = &receiver_desc;
++    uc->handle_attach = usb_desc_attach;
++    uc->handle_reset = receiver_reset;
++    uc->handle_control = receiver_control;
++    uc->handle_data = receiver_data;
++    set_bit(DEVICE_CATEGORY_INPUT, dc->categories);
++}
++
++static const TypeInfo receiver_info = {
++    .name = TYPE_AURORA_RECEIVER,
++    .parent = TYPE_USB_DEVICE,
++    .instance_size = sizeof(AuroraReceiver),
++    .class_init = receiver_class_init,
++};
++
++static void receiver_register_types(void)
++{
++    type_register_static(&receiver_info);
++}
++
++type_init(receiver_register_types)
+diff --git a/hw/usb/meson.build b/hw/usb/meson.build
+index 429dcd6..4603e0c 100644
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -37,6 +37,7 @@ system_ss.add(when: 'CONFIG_XLNX_USB_SUBSYS', if_true: files('xlnx-usb-subsystem
+ # emulated usb devices
+ system_ss.add(when: 'CONFIG_USB_HUB', if_true: files('dev-hub.c'))
+ system_ss.add(when: 'CONFIG_USB_HID', if_true: files('dev-hid.c'))
++system_ss.add(when: 'CONFIG_USB_HID', if_true: files('dev-aurora-receiver.c'))
+ system_ss.add(when: 'CONFIG_USB_TABLET_WACOM', if_true: files('dev-wacom.c'))
+ system_ss.add(when: 'CONFIG_USB_STORAGE_CORE', if_true: files('dev-storage.c'))
+ system_ss.add(when: 'CONFIG_USB_STORAGE_BOT', if_true: files('dev-storage-bot.c'))

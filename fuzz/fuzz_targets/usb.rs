@@ -9,8 +9,11 @@ fuzz_target!(|data: &[u8]| {
     match which % 6 {
         0 => {
             if let Some(c) = usbdesc::Config::parse(d) {
-                assert!(c.endpoints.len() <= usbdesc::MAX_ENDPOINTS);
-                let _ = (c.interrupt_in(), c.bulk_in(), c.bulk_out());
+                assert!(c.interfaces.len() <= usbdesc::MAX_INTERFACES);
+                for i in &c.interfaces {
+                    assert!(i.endpoints.len() <= usbdesc::MAX_ENDPOINTS);
+                    let _ = (i.interrupt_in(), i.bulk_in(), i.bulk_out());
+                }
             }
             let _ = usbdesc::mbim(d);
             let _ = uvc::summary(d);

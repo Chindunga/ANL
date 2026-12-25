@@ -3,6 +3,7 @@
 ## Unreleased (after 0.11.0)
 
 - USB: a stick that fails a command or answers wrongly is reset and asked again, and only complete, confirmed data counts. The drivers looked at one byte of a stick's status, so a failing stick could hand over wrong data as a file's. The xHCI, EHCI and UHCI drivers now share all code above the controller.
+- USB: devices with several functions work, above all receivers for a wireless keyboard and mouse. Only the first function was used, so such a receiver had a keyboard and no mouse.
 - Mouse: the wheel works, on USB and PS/2 mice, and scrolls what is under the pointer. USB tablets, which report places on the screen, work too.
 - Files: a folder with more than fits scrolls, by wheel, keys or scroll bar. The rest was only counted ("6 folders · 2 not shown") and could not be reached. Notes, the Terminal and the notification centre scroll the same way.
 - USB: sticks can be plugged in and pulled out on EHCI and UHCI ports and behind hubs, not only on xHCI ports.

@@ -31,7 +31,7 @@ mod usbcore;
 mod uvc;
 #[path = "../usbbus.rs"]
 mod usbbus;
-use usbbus::{Bus, Dev, Fault, Hc, Report, Speed};
+use usbbus::{Bus, Dev, Fault, Hc, Pipe, Report, Speed};
 use usbcore::{delay_ms, Boxes, Dma};
 entry!(main);
 heap!(256 * 1024);
@@ -225,15 +225,16 @@ impl Hc for Ehci {
     }
 
     fn closed(&mut self, d: &Dev) {
-        if d.int_handle == 0 { return; }
-        // Out of the periodic schedule, and a frame later the controller has let go of it.
-        let mut q = self.int_anchor;
-        while let Some(next) = self.dma.va((rd(q) & !0x1F) as u64).filter(|_| rd(q) & T == 0) {
-            if next == d.int_handle { wr(q, rd(next)); break; }
-            q = next;
+        for page in d.pipes.iter().map(|p| p.handle).filter(|h| *h != 0) {
+            // Out of the periodic schedule, and a frame later the controller has let go of it.
+            let mut q = self.int_anchor;
+            while let Some(next) = self.dma.va((rd(q) & !0x1F) as u64).filter(|_| rd(q) & T == 0) {
+                if next == page { wr(q, rd(next)); break; }
+                q = next;
+            }
+            delay_ms(2);
+            self.dma.give_back(page);
         }
-        delay_ms(2);
-        self.dma.give_back(d.int_handle);
     }
 
     fn control(&mut self, d: &Dev, s: [u8; 8], buf: u64) -> Option<u32> {
@@ -277,38 +278,38 @@ impl Hc for Ehci {
         Ok(moved)
     }
 
-    fn int_start(&mut self, d: &mut Dev) -> bool {
+    fn int_start(&mut self, d: &mut Dev, p: &mut Pipe) -> bool {
         // Page layout: QH at 0, qTD at 128, report buffer at 256.
         let page = self.dma.page();
         if page == 0 { return false; }
         let q = page;
-        wr(q + 4, Self::qh_chars(d, d.int_ep, d.int_mps, false));
+        wr(q + 4, Self::qh_chars(d, p.ep, p.mps, false));
         wr(q + 8, 1 << 30 | 0x01); // mult 1, S-mask microframe 0
-        d.int_handle = page;
-        self.int_resume(d);
+        p.handle = page;
+        self.int_resume(d, p);
         wr(q + 20, T);
         wr(q, rd(self.int_anchor));
         wr(self.int_anchor, self.pa(q) | TYP_QH);
         true
     }
 
-    fn int_resume(&mut self, d: &mut Dev) {
-        let page = d.int_handle;
+    fn int_resume(&mut self, _d: &mut Dev, p: &mut Pipe) {
+        let page = p.handle;
         wr(page + 24, 0); // the overlay: not halted, DATA0
-        Self::qtd(page + 128, T, PID_IN, 0, d.int_mps as u32, self.dma.pa(page + 256));
+        Self::qtd(page + 128, T, PID_IN, 0, p.mps as u32, self.dma.pa(page + 256));
         wr(page + 128 + 8, rd(page + 128 + 8) | IOC);
         wr(page + 16, self.pa(page + 128));
     }
 
-    fn int_poll(&mut self, d: &mut Dev) -> Option<Result<Report, Fault>> {
-        let page = d.int_handle;
+    fn int_poll(&mut self, _d: &mut Dev, p: &mut Pipe) -> Option<Result<Report, Fault>> {
+        let page = p.handle;
         let td = page + 128;
         let tok = rd(td + 8);
         if tok & ACTIVE != 0 { return None; }
         if tok & HALTED != 0 { return Some(Err(if tok & 0x3C == 0 { Fault::Stall } else { Fault::Silent })); }
-        let got = d.int_mps as u32 - ((tok >> 16) & 0x7FFF).min(d.int_mps as u32);
+        let got = p.mps as u32 - ((tok >> 16) & 0x7FFF).min(p.mps as u32);
         let r = Report::new(&usbcore::bytes(page + 256, (got as usize).min(64)));
-        Self::qtd(td, T, PID_IN, 0, d.int_mps as u32, self.dma.pa(page + 256));
+        Self::qtd(td, T, PID_IN, 0, p.mps as u32, self.dma.pa(page + 256));
         wr(td + 8, rd(td + 8) | IOC);
         wr(page + 16, self.pa(td));
         (got > 0).then_some(Ok(r))

@@ -560,7 +560,10 @@ transfers. Every address the controller sees is a device address of the driver's
 Everything above the controller is shared by the xHCI, EHCI and UHCI drivers:
 - `userland/src/usbbus.rs`: descriptors, Set Configuration, hubs (up to five deep), hot plug on root ports and
   behind hubs, HID boot keyboards, mice and tablets, and mass storage (SCSI INQUIRY, READ CAPACITY with
-  unit-attention retry, READ(10), WRITE(10), SYNCHRONIZE CACHE).
+  unit-attention retry, READ(10), WRITE(10), SYNCHRONIZE CACHE). A device may have several of these at once, one per
+  interface: a wireless receiver is a keyboard and a mouse, and often volume keys and settings besides, which are left
+  alone. Up to four keyboards and mice are read per device, and one stick or printer. A driver is chosen for each
+  interface; devd sees the second and later ones as `<port>:<interface>`.
 - `userland/src/pointer.rs`: what a pointing device says about its movements. The driver reads the HID report
   descriptor for the places of the buttons, the axes, the wheel and the sideways wheel in a report, so a mouse with a
   wheel or fine steps works, and so does a tablet, which reports places instead of movements. A mouse whose
@@ -573,7 +576,8 @@ Everything above the controller is shared by the xHCI, EHCI and UHCI drivers:
 
 The devices are not trusted. The fuzz target `usbbus` runs these files against devices that misbehave, and the QEMU
 suite `usb` copies files over sticks that make every third command fail, on all three controllers, and plugs sticks
-in and out of root ports and hubs.
+in and out of root ports and hubs. The same suite types and scrolls with a receiver on each controller (QEMU patch
+0005, `aurora-usb-receiver`: a keyboard, volume keys and a mouse whose reports have a number and 12-bit movements).
 
 The kernel and the driver share two mailboxes:
 

@@ -71,7 +71,7 @@ pub fn local_role(cls: u8, sub: u8, proto: u8) -> Role {
 /// The USB mailbox, for `choose` (set when it is registered).
 static USB_MB: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Which role the device at `path` gets. While initd's devd runs, it decides: the question goes to the kernel
+/// Which role the device at `path` gets, or its interface `n` for "path:n". While initd's devd runs, it decides: the question goes to the kernel
 /// in the mailbox, the kernel asks devd and checks its answer against the class. Otherwise (at boot), the
 /// driver's own match. Waits at most 12 s (the kernel answers by itself after 10).
 pub fn choose(path: &str, vendor: u16, product: u16, cls: u8, sub: u8, proto: u8) -> Role {
@@ -83,7 +83,7 @@ pub fn choose(path: &str, vendor: u16, product: u16, cls: u8, sub: u8, proto: u8
     wr32(mb + u::O_ASK_IDS as u64, (vendor as u32) << 16 | product as u32);
     wr32(mb + u::O_ASK_CLASS as u64, (cls as u32) << 16 | (sub as u32) << 8 | proto as u32);
     for i in 0..u::ASK_PATH_BYTES {
-        let b = path.as_bytes().get(i).copied().filter(|c| c.is_ascii_digit() || *c == b'.').unwrap_or(0);
+        let b = path.as_bytes().get(i).copied().filter(|c| c.is_ascii_digit() || matches!(c, b'.' | b':')).unwrap_or(0);
         wr8(mb + (u::O_ASK_PATH + i) as u64, b);
     }
     fence(SeqCst);

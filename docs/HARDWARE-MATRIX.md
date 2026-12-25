@@ -56,6 +56,7 @@ firmware quirks or power behaviour. The physical-hardware programme in
 | USB hubs | USB core (3) | Tested (emulated) | main boots (`usb-hub`); `usb` (hot plug behind one) |
 | USB keyboard | USB core (3) | Tested (emulated) | `usb-kbd` |
 | USB mouse with a wheel, USB tablet | USB core (3) | Tested (emulated) | `usb` (`usb-mouse` on EHCI and behind a hub, `usb-tablet`) |
+| USB receiver for a wireless keyboard and mouse | USB core (3) | Tested (emulated) | `usb` (`aurora-usb-receiver`, QEMU patch 0005, on all three controllers) |
 | PS/2 keyboard and mouse with a wheel | `ps2` (3); scancodes are decoded in ring 0 | Tested (emulated) | main boots; `display` (the wheel) |
 | USB video (UVC) | `uvc.rs` (3) | Untested | QEMU has no UVC device |
 | USB audio, HID beyond keyboard/mouse, Bluetooth | — | Unsupported | |

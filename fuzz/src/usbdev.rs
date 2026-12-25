@@ -4,7 +4,7 @@
 //! What is checked on the way: no transfer reaches outside the driver's memory, or names a device, an endpoint or
 //! a packet size that does not exist; a halted pipe is only used again once it was started on both sides; a sector
 //! that is reported as read (or written) is what the stick holds; and a device that goes takes nothing with it.
-use crate::usbbus::{Bus, Dev, Fault, Hc, Report, Speed};
+use crate::usbbus::{self, Bus, Dev, Fault, Hc, Report, Speed};
 use crate::usbcore::{Boxes, Dma};
 use crate::usbdesc::Endpoint;
 use aurora_userland::drv::{self, rd32, wr32, wr8};
@@ -24,7 +24,7 @@ impl Script<'_> {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Kind { Keyboard, Mouse, Stick, Hub, Odd }
+enum Kind { Keyboard, Mouse, Receiver, Stick, Hub, Odd }
 
 /// A pipe other than endpoint 0: whether the device halted it, and whether the driver's side was started since.
 #[derive(Clone, Copy, Default)]
@@ -34,7 +34,8 @@ struct Device {
     addr: u8, kind: Kind, speed: Speed, pipes: Vec<Pipe>, open: Vec<u8>,
     /// What a stick has been asked: (tag, SCSI command, bytes, bytes moved), and the sectors written to it.
     command: Option<(u32, [u8; 16], u32, u32)>, sectors: BTreeMap<u32, [u8; 512]>, attention: bool,
-    listening: bool, failed: bool,
+    /// The interrupt pipes that are listened to, and those of them that failed and were not started again.
+    listening: Vec<u8>, failed: Vec<u8>,
 }
 
 /// What sector `lba` of a stick holds until it is written.
@@ -49,8 +50,8 @@ pub struct Fake<'a, const X: bool> {
 
 impl<const X: bool> Fake<'_, X> {
     fn device(&mut self, speed: Speed) -> Device {
-        let kind = [Kind::Stick, Kind::Keyboard, Kind::Hub, Kind::Odd, Kind::Mouse][self.script.next() as usize % 5];
-        Device { addr: 0, kind, speed, pipes: Vec::new(), open: Vec::new(), command: None, sectors: BTreeMap::new(), attention: true, listening: false, failed: false }
+        let kind = [Kind::Stick, Kind::Keyboard, Kind::Hub, Kind::Odd, Kind::Mouse, Kind::Receiver][self.script.next() as usize % 6];
+        Device { addr: 0, kind, speed, pipes: Vec::new(), open: Vec::new(), command: None, sectors: BTreeMap::new(), attention: true, listening: Vec::new(), failed: Vec::new() }
     }
     fn at(&self, addr: u8) -> usize { self.devices.iter().position(|d| d.addr == addr).unwrap_or_else(|| panic!("no device {addr}")) }
 }
@@ -70,6 +71,9 @@ fn get(pa: u64, n: usize) -> Vec<u8> {
 const MOUSE: [u8; 58] = [0x05, 1, 0x09, 2, 0xA1, 1, 0x85, 1, 0x05, 9, 0x19, 1, 0x29, 2, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 2, 0x81, 2, 0x75, 6, 0x95, 1, 0x81, 3,
     0x05, 1, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x16, 1, 0xF8, 0x26, 0xFF, 7, 0x75, 12, 0x95, 3, 0x81, 6, 0x75, 4, 0x95, 1, 0x81, 3, 0xC0, 0xC0];
 
+/// The report descriptor of volume keys.
+const KEYS: [u8; 23] = [0x05, 12, 0x09, 1, 0xA1, 1, 0x15, 0, 0x26, 0xFF, 3, 0x19, 0, 0x2A, 0xFF, 3, 0x75, 16, 0x95, 1, 0x81, 0, 0xC0];
+
 /// The descriptors a device of this kind has.
 fn configuration(kind: Kind, speed: Speed) -> Vec<u8> {
     let bulk = match speed { Speed::Low | Speed::Full => 64u16, Speed::High => 512, _ => 1024 }.to_le_bytes();
@@ -77,6 +81,14 @@ fn configuration(kind: Kind, speed: Speed) -> Vec<u8> {
     match kind {
         Kind::Keyboard => { c.extend([9, 4, 0, 0, 1, 3, 1, 1, 0]); c.extend([7, 5, 0x81, 3, 8, 0, 10]); }
         Kind::Mouse => { c.extend([9, 4, 0, 0, 1, 3, 1, 2, 0]); c.extend([9, 0x21, 0x11, 1, 0, 1, 0x22, MOUSE.len() as u8, 0]); c.extend([7, 5, 0x81, 3, 8, 0, 10]); }
+        // A receiver for wireless devices: a keyboard, its volume keys, a stick with the software, and a mouse.
+        Kind::Receiver => {
+            c[4] = 4;
+            c.extend([9, 4, 0, 0, 1, 3, 1, 1, 0]); c.extend([7, 5, 0x81, 3, 8, 0, 10]);
+            c.extend([9, 4, 1, 0, 1, 3, 0, 0, 0]); c.extend([9, 0x21, 0x11, 1, 0, 1, 0x22, KEYS.len() as u8, 0]); c.extend([7, 5, 0x83, 3, 8, 0, 10]);
+            c.extend([9, 4, 2, 0, 2, 8, 6, 0x50, 0]); c.extend([7, 5, 0x84, 2, bulk[0], bulk[1], 0]); c.extend([7, 5, 0x04, 2, bulk[0], bulk[1], 0]);
+            c.extend([9, 4, 3, 0, 1, 3, 1, 2, 0]); c.extend([9, 0x21, 0x11, 1, 0, 1, 0x22, MOUSE.len() as u8, 0]); c.extend([7, 5, 0x82, 3, 8, 0, 10]);
+        }
         Kind::Hub => { c.extend([9, 4, 0, 0, 1, 9, 0, 0, 0]); c.extend([7, 5, 0x81, 3, 2, 0, 12]); }
         _ => { c.extend([9, 4, 0, 0, 2, 8, 6, 0x50, 0]); c.extend([7, 5, 0x82, 2, bulk[0], bulk[1], 0]); c.extend([7, 5, 0x01, 2, bulk[0], bulk[1], 0]); }
     }
@@ -98,7 +110,8 @@ fn answer(d: &Device, s: &[u8; 8], port: u32) -> Option<Vec<u8>> {
             0xF4, 0x46, 1, 0, 0, 1, 1, 2, 0, 1],
         (0x80, 6, 2) => configuration(d.kind, d.speed),
         (0x80, 6, 3) => text(if s[2] == 1 { "Aurora" } else { "Test" }),
-        (0x81, 6, 0x22) if d.kind == Kind::Mouse => MOUSE.to_vec(),
+        (0x81, 6, 0x22) if d.kind == Kind::Mouse || d.kind == Kind::Receiver && s[4] == 3 => MOUSE.to_vec(),
+        (0x81, 6, 0x22) if d.kind == Kind::Receiver && s[4] == 1 => KEYS.to_vec(),
         (0xA0, 6, 0x29 | 0x2A) => vec![9, s[3], 4, 0, 0, 10, 0, 0],
         (0xA3, 0, _) => port.to_le_bytes().to_vec(),
         _ => return None,
@@ -154,7 +167,11 @@ impl<const X: bool> Hc for Fake<'_, X> {
         Ok(())
     }
     fn hub(&mut self, d: &Dev, ports: u8, think: u8) { self.at(d.addr); assert!(ports <= 15 && think <= 3); }
-    fn closed(&mut self, d: &Dev) { self.devices.retain(|x| x.addr != d.addr); }
+    fn closed(&mut self, d: &Dev) {
+        // The driver's own memory for the pipes comes back with the device.
+        for p in &d.pipes { self.dma.give_back(p.handle); }
+        self.devices.retain(|x| x.addr != d.addr);
+    }
 
     fn control(&mut self, d: &Dev, s: [u8; 8], buf: u64) -> Option<u32> {
         let len = u16::from_le_bytes([s[6], s[7]]) as usize;
@@ -257,25 +274,29 @@ impl<const X: bool> Hc for Fake<'_, X> {
         if let Some(p) = self.devices[i].pipes.iter_mut().find(|p| p.ep == ep) { p.stale = false; }
     }
 
-    fn int_start(&mut self, d: &mut Dev) -> bool {
+    fn int_start(&mut self, d: &mut Dev, p: &mut usbbus::Pipe) -> bool {
         if self.script.next() == 1 { return false; }
         let i = self.at(d.addr);
-        assert!(self.devices[i].open.contains(&d.int_ep) && d.int_mps > 0 && !self.devices[i].listening);
-        self.devices[i].listening = true;
+        let dev = &mut self.devices[i];
+        assert!(dev.open.contains(&p.ep) && p.ep & 0x80 != 0 && p.mps > 0 && p.handle == 0 && !dev.listening.contains(&p.ep));
+        p.handle = self.dma.page();
+        if p.handle == 0 { return false; }
+        dev.listening.push(p.ep);
         true
     }
-    fn int_poll(&mut self, d: &mut Dev) -> Option<Result<Report, Fault>> {
+    fn int_poll(&mut self, d: &mut Dev, p: &mut usbbus::Pipe) -> Option<Result<Report, Fault>> {
         let i = self.at(d.addr);
-        assert!(self.devices[i].listening && !self.devices[i].failed, "polled while it was not listening");
+        let dev = &mut self.devices[i];
+        assert!(dev.listening.contains(&p.ep) && !dev.failed.contains(&p.ep), "polled while it was not listening");
         match self.script.next() {
-            1 => { self.devices[i].failed = true; Some(Err(Fault::Stall)) }
-            2 => { self.devices[i].failed = true; Some(Err(Fault::Silent)) }
+            1 => { dev.failed.push(p.ep); Some(Err(Fault::Stall)) }
+            2 => { dev.failed.push(p.ep); Some(Err(Fault::Silent)) }
             3 => { let mut r = [0; 8]; self.script.fill(&mut r); Some(Ok(Report::new(&r))) }
-            4 => { let mut r = vec![0; d.int_mps as usize]; self.script.fill(&mut r); Some(Ok(Report::new(&r))) }
+            4 => { let mut r = vec![0; p.mps as usize]; self.script.fill(&mut r); Some(Ok(Report::new(&r))) }
             _ => None,
         }
     }
-    fn int_resume(&mut self, d: &mut Dev) { let i = self.at(d.addr); self.devices[i].failed = false; }
+    fn int_resume(&mut self, d: &mut Dev, p: &mut usbbus::Pipe) { let i = self.at(d.addr); self.devices[i].failed.retain(|e| *e != p.ep); }
 }
 
 thread_local! {
@@ -363,5 +384,31 @@ mod tests {
             right += ok;
         }
         assert!(most > 6 && right > 500, "{most} devices at most, {right} requests carried out");
+    }
+
+    /// Everything a receiver has is used at once: the keyboard, the mouse with the wheel as it describes it, and the
+    /// stick. Its volume keys are not taken for a mouse.
+    #[test]
+    fn a_receiver() {
+        aurora_userland::start(|| {});
+        // Port 1 holds a full-speed receiver, the other two nothing; every answer is honest.
+        let hc = Fake::<true> { script: Script { data: &[3, 5], at: 0 }, dma: Dma::new(PAGES).expect("memory"), devices: Vec::new(), fresh: None };
+        let mut bus = Bus::new(hc, "test");
+        bus.enumerate();
+        assert_eq!(bus.devices.len(), 1);
+        let d = &bus.devices[0];
+        assert_eq!(d.iface, "HID boot keyboard + Mass storage (SCSI, bulk-only) + HID boot mouse with a wheel");
+        assert_eq!((d.pipes.iter().map(|p| p.ep).collect::<Vec<_>>(), d.bulk_in, d.bulk_out, d.ifnum), (vec![0x81, 0x82], 0x84, 0x04, 2));
+        assert_eq!(bus.sticks().len(), 1);
+        // One report of each: no hot plug, the key `a`, nothing more; then a movement by 5 and -2 with one step down.
+        let said = [9, 3, 0, 0, 4, 0, 0, 0, 0, 0, 9, 4, 1, 1, 5, 0xE0, 0xFF, 0xFF, 0x0F, 0, 9];
+        bus.hc.script = Script { data: &said, at: 0 };
+        let got = bus.poll();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0], (crate::usbcore::Role::Keyboard, [0, 0, 4, 0, 0, 0, 0, 0]));
+        let m = usb::Motion::parse(&got[1].1);
+        assert_eq!((m.buttons, m.x, m.y, m.wheel), (1, 5, -2, 1), "{m:?}");
+        for d in std::mem::take(&mut bus.devices) { bus.hc.closed(&d); }
+        aurora_userland::stop();
     }
 }

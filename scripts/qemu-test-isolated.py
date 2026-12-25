@@ -3846,7 +3846,8 @@ def acpi_events_smoke():
 
 def usb_smoke():
     """USB devices that fail as real ones do (scripts/qemu-patches/0004): on each kind of controller a stick where every
-    third command goes wrong is still read and written right, and devices come and go on root ports and behind a hub."""
+    third command goes wrong is still read and written right, and devices come and go on root ports and behind a hub,
+    among them receivers with a keyboard and a mouse (0005)."""
     import hashlib, random
     def require(pat, after=0, t=60):
         m = wait_for(pat, after, t)
@@ -3907,15 +3908,18 @@ def usb_smoke():
             else: print(f"  usb: {name}: {m.group(1)} commands went wrong, and every byte was right")
         # Hot plug on the root ports of all three, and behind a hub that arrives itself.
         for dev, bus, port, seen in [("usb-kbd", "xhci.0", "7", "15"), ("usb-mouse", "ehci.0", "5", "5"), ("usb-hub", "xhci.0", "8", "16"),
-                                     ("usb-kbd", "xhci.0", "8.2", "16.2"), ("usb-mouse", "xhci.0", "8.3", "16.3"), ("usb-tablet", "uhci.0", "1.4", "1.4")]:
+                                     ("usb-kbd", "xhci.0", "8.2", "16.2"), ("usb-mouse", "xhci.0", "8.3", "16.3"), ("usb-tablet", "uhci.0", "1.4", "1.4"),
+                                     ("aurora-usb-receiver", "xhci.0", "8.4", "16.4"), ("aurora-usb-receiver", "uhci.0", "1.5", "1.5"), ("aurora-usb-receiver", "ehci.0", "6", "6")]:
             n = q.mark(); q.mon(f"device_add {dev},bus={bus},port={port},id=hp{seen.replace('.', '-')}", 0.5)
             require(rf"usb: hot plug: device connected on port {re.escape(seen)}\n", n, 30)
             # QEMU gives its input to the pointer that came last. A tablet's clicks stay where its wheel turned.
-            if "mouse" in dev or "tablet" in dev: time.sleep(1.5); wheel_files(q, require, f"{dev} on {bus} port {port}", tablet if "tablet" in dev else None)
+            if dev in ("usb-mouse", "usb-tablet", "aurora-usb-receiver"): time.sleep(1.5); wheel_files(q, require, f"{dev} on {bus} port {port}", tablet if "tablet" in dev else None)
         q.run("usb", r"out: [^\n]*port 5 [^\n]*HID boot mouse with a wheel"); q.run("usb", r"out: [^\n]*port 1\.4 [^\n]*\(places on the screen\)")
-        # The keyboard behind the hub types.
-        q.run("usb", r"out: [^\n]*port 16\.2 [^\n]*HID boot keyboard")
-        for gone, seen in [("hp16-2", "16.2"), ("hp15", "15"), ("hp5", "5"), ("hp1-4", "1.4")]:
+        # The keyboard that came last types: a receiver's, whose mouse was used above. Its volume keys are left alone.
+        for port in (r"16\.2 [^\n]*HID boot keyboard", r"16\.4 [^\n]*HID boot keyboard \+ HID boot mouse with a wheel", r"1\.5 [^\n]*HID boot keyboard \+ HID boot mouse with a wheel", r"6 [^\n]*HID boot keyboard \+ HID boot mouse with a wheel"):
+            q.run("usb", rf"out: [^\n]*port {port}")
+        require(r"usb-\S+-16\.4:2 \(0627:0a01, class 030102\) gets hid-mouse \(chosen by devd\)", 0, 5)
+        for gone, seen in [("hp16-2", "16.2"), ("hp15", "15"), ("hp5", "5"), ("hp1-4", "1.4"), ("hp6", "6"), ("hp1-5", "1.5")]:
             n = q.mark(); q.mon(f"device_del {gone}", 0.5)
             require(rf"usb: hot plug: device removed from port {re.escape(seen)}\n", n, 30)
         # The hub goes with what is still behind it.

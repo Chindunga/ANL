@@ -12,7 +12,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use crate::usbcore::{self, bytes, class_name, delay_ms, Dma, Role, Stick};
-use crate::usbdesc::{self, Config, Endpoint};
+use crate::usbdesc::{self, Config, Endpoint, Interface};
 use crate::pointer::{self, Layout};
 use crate::uvc;
 pub use crate::usbdesc::Speed;
@@ -22,8 +22,10 @@ use usbmsc::Status;
 
 /// Hubs behind hubs that are followed (USB 2.0, 4.1.1).
 pub const HUB_DEPTH: u8 = 5;
-/// Failed input reports in a row before a device's input pipe is given up.
+/// Failed input reports in a row before an input pipe is given up.
 const INPUT_TRIES: u8 = 16;
+/// Keyboards and mice read on one device, for example two of each in a receiver.
+const MAX_PIPES: usize = 4;
 
 /// The most bytes of an input report that are read.
 pub const REPORT: usize = 64;
@@ -52,6 +54,19 @@ pub enum Fault {
     Silent,
 }
 
+/// An interrupt pipe that is read: a hub's, which tells of its ports, or that of a keyboard or mouse.
+pub struct Pipe {
+    /// The endpoint's address (bit 7 = IN), packet size and interval, as the device gives it.
+    pub ep: u8, pub mps: u16, pub iv: u8,
+    /// Controller-private: a CPU address in the DMA arena, or 0.
+    pub handle: u64,
+    role: Role,
+    /// A mouse's or tablet's reports, as it described them; without, they are the boot protocol's.
+    pointer: Option<Layout>,
+    /// It is polled; how often in a row it failed.
+    on: bool, errors: u8,
+}
+
 pub struct Dev {
     /// The USB address; the slot number where the controller hands out addresses itself (xHCI).
     pub addr: u8, pub speed: Speed, pub mps0: u16,
@@ -66,19 +81,12 @@ pub struct Dev {
     pub vendor: u16, pub product: u16, pub class: u8,
     pub maker: String, pub name: String, pub iface: String, pub role: Role,
     pub hub_ports: u8,
-    pub ifnum: u8,
-    /// Endpoint addresses (bit 7 = IN), packet sizes and the interrupt pipe's interval, as the device gives it.
-    pub int_ep: u8, pub int_mps: u16, pub int_iv: u8,
-    pub bulk_in: u8, pub bulk_out: u8, pub bin_mps: u16, pub bout_mps: u16,
-    /// A mouse's or tablet's reports, as it described them; without, they are the boot protocol's.
-    pub pointer: Option<Layout>,
-    /// The interrupt pipe is polled; how often in a row it failed.
-    pub int_on: bool, int_errors: u8,
+    /// The interface of the stick or printer, its endpoint addresses (bit 7 = IN) and packet sizes.
+    pub ifnum: u8, pub bulk_in: u8, pub bulk_out: u8, pub bin_mps: u16, pub bout_mps: u16,
+    pub pipes: Vec<Pipe>,
     /// Data toggle per endpoint number: bit n = IN ep n, bit 16+n = OUT ep n.
     pub toggles: u32,
     pub capacity: Option<(u64, u32)>, pub scsi: String, pub sector0: Option<[u8; 2]>,
-    /// Controller-private handle for the interrupt pipe (a CPU address in the DMA arena).
-    pub int_handle: u64,
 }
 
 fn toggle_bit(ep: u8) -> u8 { if ep & 0x80 != 0 { ep & 0xF } else { 16 + (ep & 0xF) } }
@@ -87,8 +95,8 @@ impl Dev {
     fn new(speed: Speed, path: String, root: u8, route: u32, parent: Option<(u8, u8)>, tt: Option<(u8, u8)>) -> Dev {
         Dev { addr: 0, speed, mps0: speed.first_mps0(), path, root, route, parent, tt, vendor: 0, product: 0, class: 0,
             maker: String::new(), name: String::new(), iface: String::new(), role: Role::Other, hub_ports: 0, ifnum: 0,
-            int_ep: 0, int_mps: 0, int_iv: 0, bulk_in: 0, bulk_out: 0, bin_mps: 64, bout_mps: 64, int_on: false, int_errors: 0, pointer: None,
-            toggles: 0, capacity: None, scsi: String::new(), sector0: None, int_handle: 0 }
+            bulk_in: 0, bulk_out: 0, bin_mps: 64, bout_mps: 64, pipes: Vec::new(),
+            toggles: 0, capacity: None, scsi: String::new(), sector0: None }
     }
     /// How many hubs are between the device and the root port.
     fn depth(&self) -> u8 { self.path.bytes().filter(|&b| b == b'.').count().min(255) as u8 }
@@ -97,6 +105,12 @@ impl Dev {
     pub fn advance(&mut self, ep: u8, packets: u32) { if packets & 1 == 1 { self.toggles ^= 1 << toggle_bit(ep); } }
     /// The next packet of `ep` is DATA0 again.
     pub fn restart(&mut self, ep: u8) { self.toggles &= !(1 << toggle_bit(ep)); }
+}
+
+impl Pipe {
+    fn new(ep: &Endpoint, speed: Speed, role: Role, pointer: Option<Layout>) -> Pipe {
+        Pipe { ep: ep.addr, mps: ep.packet(speed), iv: ep.interval, handle: 0, role, pointer, on: false, errors: 0 }
+    }
 }
 
 /// What a host controller driver provides to the USB core.
@@ -138,12 +152,12 @@ pub trait Hc {
     fn bulk(&mut self, d: &mut Dev, ep: u8, buf: u64, len: u32) -> Result<u32, Fault>;
     /// The device's side of `ep` was started again: the controller's side starts with DATA0 too.
     fn restart(&mut self, d: &mut Dev, ep: u8) { d.restart(ep); }
-    /// Starts polling the interrupt-IN endpoint `d.int_ep`.
-    fn int_start(&mut self, d: &mut Dev) -> bool;
+    /// Starts polling an interrupt-IN endpoint of `d`. While one is polled, `d.pipes` may not have it.
+    fn int_start(&mut self, d: &mut Dev, p: &mut Pipe) -> bool;
     /// Returns a completed interrupt report (its first bytes), if any, and re-arms the pipe. After a fault it
     /// stays idle until `int_resume`.
-    fn int_poll(&mut self, d: &mut Dev) -> Option<Result<Report, Fault>>;
-    fn int_resume(&mut self, d: &mut Dev);
+    fn int_poll(&mut self, d: &mut Dev, p: &mut Pipe) -> Option<Result<Report, Fault>>;
+    fn int_resume(&mut self, d: &mut Dev, p: &mut Pipe);
 }
 
 pub fn setup(rt: u8, req: u8, value: u16, index: u16, len: u16) -> [u8; 8] {
@@ -256,6 +270,27 @@ fn storage_probe<H: Hc>(hc: &mut H, tag: &mut u32, d: &mut Dev, (va, pa): (u64, 
     }
 }
 
+// ------------------------------------------------------------ keyboards and mice
+/// What the HID interface `i` says about its pointer, or None when it is not a mouse or tablet that can be read.
+fn layout<H: Hc>(hc: &mut H, d: &Dev, i: &Interface, (va, pa): (u64, u64)) -> Option<Layout> {
+    let n = i.hid_report.min(4096);
+    let ep = i.interrupt_in()?;
+    if n == 0 { return None; }
+    let got = hc.control(d, setup(0x81, 6, 0x2200, i.number as u16, n), pa)?;
+    // One packet is read at a time: a longer report would be taken for two.
+    Layout::parse(&bytes(va, got.min(n as u32) as usize)).filter(|p| p.bytes() <= ep.packet(d.speed) as usize)
+}
+
+/// Has the pipes of `d` polled that are to be.
+fn listen<H: Hc>(hc: &mut H, kind: &str, d: &mut Dev) {
+    let mut pipes = core::mem::take(&mut d.pipes);
+    for p in &mut pipes {
+        p.on = hc.int_start(d, p);
+        if !p.on { usbcore::log(&format!("[ ok ] usb: {} port {}: interrupt pipe could not start", kind, d.path)); }
+    }
+    d.pipes = pipes;
+}
+
 // ------------------------------------------------------------ the bus
 /// A USB bus driven by one host controller.
 pub struct Bus<H: Hc> {
@@ -355,67 +390,74 @@ impl<H: Hc> Bus<H> {
         let got = hc.control(d, setup(0x80, 6, 0x0200, 0, total), pa).ok_or("config descriptor failed")?;
         let c = bytes(va, got.min(total as u32) as usize);
         let cfg = Config::parse(&c).ok_or("invalid configuration descriptor")?;
-        let (modem, cls, sub, proto) = (cfg.modem, cfg.class, cfg.sub, cfg.proto);
-        d.ifnum = cfg.ifnum;
         hc.control(d, setup(0x00, 9, cfg.value as u16, 0, 0), 0).ok_or("SET_CONFIGURATION failed")?;
-        if d.class == 0 { d.class = cls; }
-        // devd chooses while it runs (checked by the kernel against the class); at boot the driver's own match.
-        d.role = usbcore::choose(&d.path, d.vendor, d.product, cls, sub, proto);
-        // What says it is a hub is only that: its input pipe tells of its ports.
-        if d.class == 9 { d.role = Role::Other; }
-        let label = class_name(cls, sub, proto);
-        d.iface = if modem { format!("{} / CDC MBIM modem (detected only)", label) }
-            else if let Some(cam) = uvc::summary(&c) { cam } else { label.into() };
-        // A hub is read on the same kind of pipe as a keyboard: it says which ports changed.
-        let mut input = d.role == Role::Keyboard;
-        let ifn = d.ifnum as u16;
-        if d.role == Role::Mouse {
-            // It says itself where its reports have the wheel and how fine they are. The boot protocol, which a boot
-            // mouse can always speak, has neither; other HID devices are only a mouse if they say so.
-            let n = cfg.hid_report.min(4096);
-            d.pointer = (n > 0).then(|| hc.control(d, setup(0x81, 6, 0x2200, ifn, n), pa)).flatten().and_then(|got| Layout::parse(&bytes(va, got.min(n as u32) as usize)))
-                // One packet is read at a time: a longer report would be taken for two.
-                .filter(|p| cfg.interrupt_in().is_some_and(|ep| p.bytes() <= ep.packet(d.speed) as usize));
-            input = d.pointer.is_some() || (sub, proto) == (1, 2);
-            match d.pointer {
-                Some(p) if p.absolute() => d.iface.push_str(" (places on the screen)"),
-                Some(p) if p.wheel() => d.iface.push_str(" with a wheel"),
-                None if !input => d.iface.push_str(" (not a keyboard or mouse; not used)"),
-                _ => {}
+        let none = Interface::default();
+        let first = cfg.interfaces.first().unwrap_or(&none);
+        if d.class == 0 { d.class = first.class; }
+        let (mut eps, mut texts): (Vec<Endpoint>, Vec<String>) = (Vec::new(), Vec::new());
+        for i in core::iter::once(first).chain(cfg.interfaces.iter().skip(1)) {
+            let main = texts.is_empty();
+            // What says it is a hub is only that: its input pipe tells of its ports.
+            if d.class == 9 {
+                if let Some(ep) = i.interrupt_in() { eps.push(ep); d.pipes.push(Pipe::new(&ep, d.speed, Role::Other, None)); }
+                texts.push(String::from(class_name(i.class, i.sub, i.proto)));
+                break;
             }
-        }
-        if input {
-            if sub == 1 { hc.control(d, setup(0x21, 0x0B, d.pointer.is_some() as u16, ifn, 0), 0); } // SET_PROTOCOL: 0 is boot
-            hc.control(d, setup(0x21, 0x0A, 0, ifn, 0), 0); // SET_IDLE
-        }
-        if let Some(ep) = cfg.interrupt_in().filter(|_| input || d.class == 9) {
-            hc.open(d, &[ep])?;
-            (d.int_ep, d.int_mps, d.int_iv) = (ep.addr, ep.packet(d.speed), ep.interval);
-            // A hub's starts once its ports were looked at.
-            if input { self.listen(d); }
-            return Ok(());
-        }
-        match (d.role, cfg.bulk_in(), cfg.bulk_out()) {
-            (Role::Storage, Some(bi), Some(bo)) => {
-                hc.open(d, &[bi, bo])?;
-                (d.bulk_in, d.bulk_out, d.bin_mps, d.bout_mps) = (bi.addr, bo.addr, bi.packet(d.speed), bo.packet(d.speed));
-                storage_probe(hc, &mut self.tag, d, buf);
-                if d.capacity.is_none() { self.say(format!("{} address {}: READ CAPACITY failed", self.kind, d.addr)); }
+            // Any interface may be a keyboard, a mouse, a stick or a printer. The others of a device that has one, or
+            // of any other device, are left alone: headsets have volume keys, mice have settings.
+            let local = usbcore::local_role(i.class, i.sub, i.proto);
+            let mouse = if local == Role::Mouse { layout(hc, d, i, buf) } else { None };
+            let boot = (i.sub, i.proto) == (1, 2);
+            if !main && (local == Role::Other || local == Role::Mouse && mouse.is_none() && !boot) { continue; }
+            // devd chooses while it runs (checked by the kernel against the class); at boot the driver's own match.
+            let path = if main { d.path.clone() } else { format!("{}:{}", d.path, i.number) };
+            let role = usbcore::choose(&path, d.vendor, d.product, i.class, i.sub, i.proto);
+            let mut text = String::from(class_name(i.class, i.sub, i.proto));
+            if main {
+                d.role = role;
+                if cfg.modem { text.push_str(" / CDC MBIM modem (detected only)"); }
+                else if let Some(cam) = uvc::summary(&c) { text = cam; }
             }
-            (Role::Printer, _, Some(bo)) => {
-                // The bulk pipe a print job would use is set up; there is no print path behind it yet.
-                hc.open(d, &[bo])?;
-                (d.bulk_out, d.bout_mps) = (bo.addr, bo.packet(d.speed));
-                d.iface = format!("{} (usb-printer: bulk out ready; no print path yet)", d.iface);
+            let fresh = |ep: &Endpoint| !eps.iter().any(|e| e.addr == ep.addr);
+            match role {
+                Role::Keyboard | Role::Mouse => {
+                    // It says itself where its reports have the wheel and how fine they are. The boot protocol, which a
+                    // boot mouse can always speak, has neither; other HID devices are only a mouse if they say so.
+                    let mouse = mouse.filter(|_| role == Role::Mouse);
+                    if role == Role::Mouse && mouse.is_none() && !boot { text.push_str(" (not a keyboard or mouse; not used)"); }
+                    else if let Some(ep) = i.interrupt_in().filter(|ep| fresh(ep) && d.pipes.len() < MAX_PIPES) {
+                        if let Some(p) = &mouse { text.push_str(if p.absolute() { " (places on the screen)" } else if p.wheel() { " with a wheel" } else { "" }); }
+                        if i.sub == 1 { hc.control(d, setup(0x21, 0x0B, mouse.is_some() as u16, i.number as u16, 0), 0); } // SET_PROTOCOL: 0 is boot
+                        hc.control(d, setup(0x21, 0x0A, 0, i.number as u16, 0), 0); // SET_IDLE
+                        eps.push(ep);
+                        d.pipes.push(Pipe::new(&ep, d.speed, role, mouse));
+                    }
+                }
+                Role::Storage | Role::Printer => if let (Some(bo), None) = (i.bulk_out().filter(&fresh), Some(()).filter(|_| d.bulk_out != 0)) {
+                    let bi = i.bulk_in().filter(&fresh);
+                    if role == Role::Printer {
+                        // The bulk pipe a print job would use is set up; there is no print path behind it yet.
+                        text.push_str(" (usb-printer: bulk out ready; no print path yet)");
+                    } else if let Some(bi) = bi {
+                        eps.push(bi);
+                        (d.bulk_in, d.bin_mps) = (bi.addr, bi.packet(d.speed));
+                    } else { continue; }
+                    eps.push(bo);
+                    (d.role, d.ifnum, d.bulk_out, d.bout_mps) = (role, i.number, bo.addr, bo.packet(d.speed));
+                },
+                Role::Other => {}
             }
-            _ => {}
+            texts.push(text);
+        }
+        d.iface = texts.join(" + ");
+        if !eps.is_empty() { hc.open(d, &eps)?; }
+        // A hub is listened to once its ports were looked at.
+        if d.class != 9 { listen(hc, self.kind, d); }
+        if d.role == Role::Storage && d.bulk_in != 0 {
+            storage_probe(hc, &mut self.tag, d, buf);
+            if d.capacity.is_none() { self.say(format!("{} address {}: READ CAPACITY failed", self.kind, d.addr)); }
         }
         Ok(())
-    }
-
-    fn listen(&mut self, d: &mut Dev) {
-        d.int_on = self.hc.int_start(d);
-        if !d.int_on { self.say(format!("{} port {}: interrupt pipe could not start", self.kind, d.path)); }
     }
 
     // ------------------------------------------------------------ hubs
@@ -442,11 +484,7 @@ impl<H: Hc> Bus<H> {
         for p in 1..=n { self.hub_port(addr, p, true); }
         // What came before stays in place while others are attached and dropped behind it, but look again.
         let Some(i) = self.at(addr) else { return };
-        if self.devices[i].int_ep != 0 {
-            let mut d = self.devices.remove(i);
-            self.listen(&mut d);
-            self.devices.insert(i, d);
-        }
+        listen(&mut self.hc, self.kind, &mut self.devices[i]);
     }
 
     fn port_status(&mut self, i: usize, p: u8) -> Option<u32> {
@@ -521,34 +559,39 @@ impl<H: Hc> Bus<H> {
         self.hot_plug();
         let mut out = Vec::new();
         let mut hubs = Vec::new();
-        for d in self.devices.iter_mut().filter(|d| d.int_on) {
+        for d in self.devices.iter_mut() {
             let mut changed = 0;
-            for _ in 0..8 {
-                match self.hc.int_poll(d) {
-                    None => break,
-                    Some(Ok(r)) => {
-                        d.int_errors = 0;
-                        if d.hub_ports > 0 { changed |= u16::from_le_bytes([r.b[0], r.b[1]]); }
-                        else if d.role == Role::Mouse {
-                            let m = match &d.pointer { Some(p) => p.read(r.bytes()), None => pointer::boot(r.bytes()) };
-                            if let Some(m) = m { out.push((d.role, m.record())); }
+            let mut pipes = core::mem::take(&mut d.pipes);
+            for p in pipes.iter_mut().filter(|p| p.on) {
+                for _ in 0..8 {
+                    match self.hc.int_poll(d, p) {
+                        None => break,
+                        Some(Ok(r)) => {
+                            p.errors = 0;
+                            match p.role {
+                                Role::Keyboard => out.push((p.role, r.first())),
+                                Role::Mouse => {
+                                    let m = match &p.pointer { Some(l) => l.read(r.bytes()), None => pointer::boot(r.bytes()) };
+                                    if let Some(m) = m { out.push((p.role, m.record())); }
+                                }
+                                _ => changed |= u16::from_le_bytes([r.b[0], r.b[1]]),
+                            }
                         }
-                        else { out.push((d.role, r.first())); }
-                    }
-                    Some(Err(_)) => {
-                        d.int_errors += 1;
-                        if d.int_errors >= INPUT_TRIES {
-                            d.int_on = false;
-                            usbcore::log(&format!("[warn] usb: {} port {}: its input failed {} times in a row; not read any more", self.kind, d.path, INPUT_TRIES));
+                        Some(Err(_)) => {
+                            p.errors += 1;
+                            if p.errors >= INPUT_TRIES {
+                                p.on = false;
+                                usbcore::log(&format!("[warn] usb: {} port {}: its input failed {} times in a row; not read any more", self.kind, d.path, INPUT_TRIES));
+                                break;
+                            }
+                            unhalt(&mut self.hc, d, p.ep);
+                            self.hc.int_resume(d, p);
                             break;
                         }
-                        let ep = d.int_ep;
-                        unhalt(&mut self.hc, d, ep);
-                        self.hc.int_resume(d);
-                        break;
                     }
                 }
             }
+            d.pipes = pipes;
             if changed != 0 { hubs.push((d.addr, changed)); }
         }
         for (addr, ports) in hubs { for p in 1..=15 { if ports & 1 << p != 0 { self.hub_port(addr, p, false); } } }

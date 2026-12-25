@@ -25,7 +25,7 @@ mod usbcore;
 mod uvc;
 #[path = "../usbbus.rs"]
 mod usbbus;
-use usbbus::{Bus, Dev, Fault, Hc, Report, Speed};
+use usbbus::{Bus, Dev, Fault, Hc, Pipe, Report, Speed};
 use usbcore::{wait, Boxes, Dma};
 use usbdesc::Endpoint;
 entry!(main);
@@ -88,10 +88,12 @@ struct Slot {
     /// Output (the controller's) and input (ours) context pages.
     out: u64, input: u64,
     eps: Vec<Ep>,
-    /// The interrupt pipe: its context index, the page its reports go to, their size, the reports asked for (TRB
-    /// device address, buffer) and those that came (completion code, bytes missing, buffer).
-    int_dci: u8, int_buf: u64, int_len: u32, int_q: Vec<(u64, u64)>, done: Vec<(u32, u32, u64)>,
+    inputs: Vec<Input>,
 }
+
+/// An interrupt pipe: its context index, the page its reports go to, their size, the reports asked for (TRB device
+/// address, buffer) and those that came (completion code, bytes missing, buffer).
+struct Input { dci: u8, page: u64, len: u32, asked: Vec<(u64, u64)>, done: Vec<(u32, u32, u64)> }
 
 struct Xhci {
     op: u64, rt: u64, db: u64, csz: u64,
@@ -195,10 +197,10 @@ impl Xhci {
             if !self.moved.contains(&p) { self.moved.push(p); }
         }
         if e.kind != EV_TRANSFER { return; }
-        let Some(d) = self.devices.iter_mut().find(|d| d.id == e.slot && d.int_dci == e.ep && d.int_dci != 0) else { return };
-        let Some(q) = d.int_q.iter().position(|q| q.0 == e.param) else { return };
-        let (_, buf) = d.int_q.remove(q);
-        d.done.push((e.code, e.len, buf));
+        let Some(p) = self.devices.iter_mut().find(|d| d.id == e.slot).and_then(|d| d.inputs.iter_mut().find(|p| p.dci == e.ep)) else { return };
+        let Some(q) = p.asked.iter().position(|q| q.0 == e.param) else { return };
+        let (_, buf) = p.asked.remove(q);
+        p.done.push((e.code, e.len, buf));
     }
 
     fn pump(&mut self) { while let Some(e) = self.next_event() { self.keep(e); } }
@@ -280,14 +282,22 @@ impl Xhci {
         self.command(next, 0, TRB_SET_DEQ << 10 | who);
     }
 
-    /// Asks for reports into every free 64-byte piece of the interrupt pipe's page: 64 in flight, so input waits in
-    /// the controller while the driver is not running (QEMU's keyboard keeps only 16 events of its own).
-    fn queue_int(&mut self, i: usize, buf: u64) {
+    /// Asks input `k` of slot `i` for a report into the 64 bytes at `buf`. Every piece of its page is asked for: 64
+    /// in flight, so input waits in the controller while the driver is not running (QEMU's keyboard keeps only 16
+    /// events of its own).
+    fn queue_int(&mut self, i: usize, k: usize, buf: u64) {
         let bp = self.dma.pa(buf);
         let s = &mut self.devices[i];
-        let Some(e) = s.eps.iter_mut().find(|e| e.dci == s.int_dci) else { return };
-        s.int_q.push((e.ring.push(bp, s.int_len, TRB_NORMAL << 10 | 1 << 5 | 1 << 2), buf));
-        wr32(self.db + s.id as u64 * 4, s.int_dci as u32);
+        let p = &mut s.inputs[k];
+        let Some(e) = s.eps.iter_mut().find(|e| e.dci == p.dci) else { return };
+        p.asked.push((e.ring.push(bp, p.len, TRB_NORMAL << 10 | 1 << 5 | 1 << 2), buf));
+        wr32(self.db + s.id as u64 * 4, p.dci as u32);
+    }
+
+    /// The slot of `d` and which of its inputs `p` is.
+    fn input(&self, d: &Dev, p: &Pipe) -> Option<(usize, usize)> {
+        let i = self.at(d)?;
+        Some((i, self.devices[i].inputs.iter().position(|x| x.dci == dci(p.ep))?))
     }
 }
 
@@ -338,8 +348,7 @@ impl Hc for Xhci {
         let (out, input, ring) = (self.dma.page(), self.dma.page(), Ring::new(&mut self.dma));
         d.addr = id;
         let eps = ring.map(|ring| Ep { dci: 1, ty: 4, mps: d.mps0, iv: 0, ring }).into_iter().collect();
-        self.devices.push(Slot { id, root: d.root, route: d.route, speed: d.speed, tt: d.tt, hub: (0, 0), out, input, eps,
-            int_dci: 0, int_buf: 0, int_len: 0, int_q: Vec::new(), done: Vec::new() });
+        self.devices.push(Slot { id, root: d.root, route: d.route, speed: d.speed, tt: d.tt, hub: (0, 0), out, input, eps, inputs: Vec::new() });
         let i = self.devices.len() - 1;
         if out == 0 || input == 0 || self.devices[i].eps.is_empty() { return Err("out of DMA memory"); }
         w64(self.dcbaa + id as u64 * 8, self.dma.pa(out));
@@ -386,7 +395,7 @@ impl Hc for Xhci {
         if !ok { return; }
         w64(self.dcbaa + d.addr as u64 * 8, 0);
         for e in &s.eps { self.dma.give_back(e.ring.va); }
-        for a in [s.out, s.input, s.int_buf] { self.dma.give_back(a); }
+        for a in s.inputs.iter().map(|p| p.page).chain([s.out, s.input]) { self.dma.give_back(a); }
     }
 
     fn control(&mut self, d: &Dev, s: [u8; 8], buf: u64) -> Option<u32> {
@@ -433,36 +442,36 @@ impl Hc for Xhci {
         self.input_command(i, TRB_CONFIG_EP);
     }
 
-    fn int_start(&mut self, d: &mut Dev) -> bool {
+    fn int_start(&mut self, d: &mut Dev, p: &mut Pipe) -> bool {
         let Some(i) = self.at(d) else { return false };
         let page = self.dma.page();
         if page == 0 { return false; }
-        let s = &mut self.devices[i];
-        (s.int_dci, s.int_buf, s.int_len) = (dci(d.int_ep), page, d.int_mps.min(64) as u32);
-        self.int_resume(d);
+        self.devices[i].inputs.push(Input { dci: dci(p.ep), page, len: p.mps.min(64) as u32, asked: Vec::new(), done: Vec::new() });
+        self.int_resume(d, p);
         true
     }
 
-    fn int_resume(&mut self, d: &mut Dev) {
-        let Some(i) = self.at(d) else { return };
-        let page = self.devices[i].int_buf;
-        self.devices[i].int_q.clear();
-        self.devices[i].done.clear();
-        for k in 0..64 { self.queue_int(i, page + k * 64); }
+    fn int_resume(&mut self, d: &mut Dev, p: &mut Pipe) {
+        let Some((i, k)) = self.input(d, p) else { return };
+        let x = &mut self.devices[i].inputs[k];
+        x.asked.clear();
+        x.done.clear();
+        let page = x.page;
+        for n in 0..64 { self.queue_int(i, k, page + n * 64); }
     }
 
-    fn int_poll(&mut self, d: &mut Dev) -> Option<Result<Report, Fault>> {
+    fn int_poll(&mut self, d: &mut Dev, p: &mut Pipe) -> Option<Result<Report, Fault>> {
         self.pump();
-        let i = self.at(d)?;
-        if self.devices[i].done.is_empty() { return None; }
-        let (code, left, buf) = self.devices[i].done.remove(0);
+        let (i, k) = self.input(d, p)?;
+        let x = &mut self.devices[i].inputs[k];
+        if x.done.is_empty() { return None; }
+        let ((code, left, buf), len) = (x.done.remove(0), x.len);
         if !matches!(code, 1 | 13) {
-            let n = self.devices[i].int_dci;
-            self.abandon(i, n);
+            self.abandon(i, dci(p.ep));
             return Some(Err(if code == 6 { Fault::Stall } else { Fault::Silent }));
         }
-        let r = Report::new(&usbcore::bytes(buf, self.devices[i].int_len.saturating_sub(left).min(64) as usize));
-        self.queue_int(i, buf);
+        let r = Report::new(&usbcore::bytes(buf, len.saturating_sub(left).min(64) as usize));
+        self.queue_int(i, k, buf);
         Some(Ok(r))
     }
 }

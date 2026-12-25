@@ -90,7 +90,7 @@ impl Host {
             let c = rd32(u, O_ASK_CLASS) & 0xFF_FFFF;
             let ids = rd32(u, O_ASK_IDS);
             let path: String = (0..ASK_PATH_BYTES).map(|i| rd8(u, O_ASK_PATH + i)).take_while(|b| *b != 0)
-                .filter(|b| b.is_ascii_digit() || *b == b'.').map(|b| b as char).collect();
+                .filter(|b| b.is_ascii_digit() || matches!(b, b'.' | b':')).map(|b| b as char).collect();
             Some((seq, c, ids, path))
         }).flatten();
         let Some((seq, c, ids, path)) = q else { self.asked = None; return log };

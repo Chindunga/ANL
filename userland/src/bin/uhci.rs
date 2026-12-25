@@ -27,7 +27,7 @@ mod usbcore;
 mod uvc;
 #[path = "../usbbus.rs"]
 mod usbbus;
-use usbbus::{Bus, Dev, Fault, Hc, Report, Speed};
+use usbbus::{Bus, Dev, Fault, Hc, Pipe, Report, Speed};
 use usbcore::{delay_ms, Boxes, Dma};
 entry!(main);
 heap!(256 * 1024);
@@ -184,15 +184,16 @@ impl Hc for Uhci {
     }
 
     fn closed(&mut self, d: &Dev) {
-        if d.int_handle == 0 { return; }
-        // Out of the schedule, and a frame later the controller has let go of it.
-        let mut q = self.qh_int;
-        while let Some(next) = self.dma.va((rd(q) & !0xF) as u64).filter(|_| rd(q) & T == 0) {
-            if next == d.int_handle { wr(q, rd(next)); break; }
-            q = next;
+        for page in d.pipes.iter().map(|p| p.handle).filter(|h| *h != 0) {
+            // Out of the schedule, and a frame later the controller has let go of it.
+            let mut q = self.qh_int;
+            while let Some(next) = self.dma.va((rd(q) & !0xF) as u64).filter(|_| rd(q) & T == 0) {
+                if next == page { wr(q, rd(next)); break; }
+                q = next;
+            }
+            delay_ms(2);
+            self.dma.give_back(page);
         }
-        delay_ms(2);
-        self.dma.give_back(d.int_handle);
     }
 
     fn control(&mut self, d: &Dev, s: [u8; 8], buf: u64) -> Option<u32> {
@@ -237,33 +238,33 @@ impl Hc for Uhci {
         }
     }
 
-    fn int_start(&mut self, d: &mut Dev) -> bool {
+    fn int_start(&mut self, d: &mut Dev, p: &mut Pipe) -> bool {
         // Page layout: QH at 0, TD at 32, report buffer at 64.
         let page = self.dma.page();
         if page == 0 { return false; }
-        d.int_handle = page;
-        self.int_resume(d);
+        p.handle = page;
+        self.int_resume(d, p);
         // Insert right after the anchor QH.
         wr(page, rd(self.qh_int));
         wr(self.qh_int, self.pa(page) | Q);
         true
     }
 
-    fn int_resume(&mut self, d: &mut Dev) {
-        let (page, td) = (d.int_handle, d.int_handle + 32);
-        Self::td(td, T, d.speed == Speed::Low, PID_IN, d.addr, d.int_ep, d.toggle(d.int_ep), d.int_mps as u32, self.dma.pa(page + 64));
+    fn int_resume(&mut self, d: &mut Dev, p: &mut Pipe) {
+        let (page, td) = (p.handle, p.handle + 32);
+        Self::td(td, T, d.speed == Speed::Low, PID_IN, d.addr, p.ep, d.toggle(p.ep), p.mps as u32, self.dma.pa(page + 64));
         wr(td + 4, rd(td + 4) | IOC);
         wr(page + 4, self.pa(td));
     }
 
-    fn int_poll(&mut self, d: &mut Dev) -> Option<Result<Report, Fault>> {
-        let page = d.int_handle;
+    fn int_poll(&mut self, d: &mut Dev, p: &mut Pipe) -> Option<Result<Report, Fault>> {
+        let page = p.handle;
         let st = rd(page + 32 + 4);
         if st & ACTIVE != 0 { return None; }
         if st & ERRORS != 0 { return Some(Err(if st & STALLED != 0 { Fault::Stall } else { Fault::Silent })); }
         let r = Report::new(&usbcore::bytes(page + 64, (((st + 1) & 0x7FF) as usize).min(64)));
-        d.advance(d.int_ep, 1);
-        self.int_resume(d);
+        d.advance(p.ep, 1);
+        self.int_resume(d, p);
         Some(Ok(r))
     }
 }

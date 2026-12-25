@@ -72,34 +72,50 @@ impl Endpoint {
     }
 }
 
-/// A configuration descriptor: its value for SET_CONFIGURATION, its first interface and that interface's
-/// endpoints (the drivers drive one interface per device), and whether it describes a CDC MBIM modem.
+/// One function of a device: an interface as it is before another setting is chosen.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Config { pub value: u8, pub ifnum: u8, pub class: u8, pub sub: u8, pub proto: u8, pub endpoints: Vec<Endpoint>, pub modem: bool,
-    /** How long its HID report descriptor is, 0 without one. */ pub hid_report: u16 }
+pub struct Interface {
+    pub number: u8, pub class: u8, pub sub: u8, pub proto: u8, pub endpoints: Vec<Endpoint>,
+    /// How long its HID report descriptor is, 0 without one.
+    pub hid_report: u16,
+}
 
-/// The most endpoints kept for one interface (a USB interface has at most 30).
+/// A configuration descriptor: its value for SET_CONFIGURATION, its interfaces in the order they come, and whether it
+/// describes a CDC MBIM modem.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Config { pub value: u8, pub interfaces: Vec<Interface>, pub modem: bool }
+
+/// The most endpoints kept for one interface (a USB interface has at most 30), and the most interfaces.
 pub const MAX_ENDPOINTS: usize = 30;
+pub const MAX_INTERFACES: usize = 16;
 
 impl Config {
     /// `None` unless the data starts with a configuration descriptor header (length 9, type 2).
     pub fn parse(c: &[u8]) -> Option<Config> {
         if c.len() < 9 || c[0] != 9 || c[1] != 2 { return None; }
         let mut cfg = Config { value: c[5], modem: mbim(c), ..Config::default() };
-        let mut chosen = false;
+        // What follows belongs to the interface just added; not after another setting of one that is there.
+        let mut inside = false;
         for d in descriptors(c) {
+            if d[1] == 4 {
+                inside = d.len() >= 9 && cfg.interfaces.len() < MAX_INTERFACES && !cfg.interfaces.iter().any(|i| i.number == d[2]);
+                if inside { cfg.interfaces.push(Interface { number: d[2], class: d[5], sub: d[6], proto: d[7], ..Interface::default() }); }
+                continue;
+            }
+            let Some(i) = cfg.interfaces.last_mut().filter(|_| inside) else { continue };
             match d[1] {
-                4 if !chosen && d.len() >= 9 => { cfg.ifnum = d[2]; cfg.class = d[5]; cfg.sub = d[6]; cfg.proto = d[7]; chosen = true; }
-                4 if chosen => break,
-                0x21 if chosen && cfg.class == 3 && d.len() >= 9 && d[6] == 0x22 => cfg.hid_report = u16::from_le_bytes([d[7], d[8]]),
+                0x21 if i.class == 3 && d.len() >= 9 && d[6] == 0x22 => i.hid_report = u16::from_le_bytes([d[7], d[8]]),
                 // Endpoint 0 is the control pipe; no descriptor may name it.
-                5 if chosen && d.len() >= 7 && d[2] & 0xF != 0 && cfg.endpoints.len() < MAX_ENDPOINTS =>
-                    cfg.endpoints.push(Endpoint { addr: d[2], attr: d[3], mps: u16::from_le_bytes([d[4], d[5]]) & 0x7FF, interval: d[6] }),
+                5 if d.len() >= 7 && d[2] & 0xF != 0 && i.endpoints.len() < MAX_ENDPOINTS =>
+                    i.endpoints.push(Endpoint { addr: d[2], attr: d[3], mps: u16::from_le_bytes([d[4], d[5]]) & 0x7FF, interval: d[6] }),
                 _ => {}
             }
         }
         Some(cfg)
     }
+}
+
+impl Interface {
     pub fn interrupt_in(&self) -> Option<Endpoint> { self.endpoints.iter().copied().find(|e| e.is_in() && e.is_interrupt()) }
     pub fn bulk_in(&self) -> Option<Endpoint> { self.endpoints.iter().copied().find(|e| e.is_in() && e.is_bulk()) }
     pub fn bulk_out(&self) -> Option<Endpoint> { self.endpoints.iter().copied().find(|e| !e.is_in() && e.is_bulk()) }
@@ -157,9 +173,27 @@ mod tests {
     #[test]
     fn keyboard_configuration() {
         let c = Config::parse(&keyboard()).unwrap();
-        assert_eq!((c.value, c.ifnum, c.class, c.sub, c.proto, c.modem), (1, 0, 3, 1, 1, false));
-        assert_eq!(c.interrupt_in(), Some(Endpoint { addr: 0x81, attr: 3, mps: 8, interval: 10 }));
-        assert_eq!((c.bulk_in(), c.hid_report), (None, 63));
+        assert_eq!((c.value, c.interfaces.len(), c.modem), (1, 1, false));
+        let i = &c.interfaces[0];
+        assert_eq!((i.number, i.class, i.sub, i.proto), (0, 3, 1, 1));
+        assert_eq!(i.interrupt_in(), Some(Endpoint { addr: 0x81, attr: 3, mps: 8, interval: 10 }));
+        assert_eq!((i.bulk_in(), i.hid_report), (None, 63));
+    }
+
+    /// A receiver has a keyboard and a mouse; the second setting of an interface is not another one.
+    #[test]
+    fn several_interfaces() {
+        let mut c = keyboard();
+        c.extend_from_slice(&[9, 4, 0, 1, 1, 3, 1, 1, 0]);
+        c.extend_from_slice(&[7, 5, 0x84, 3, 64, 0, 1]);
+        c.extend_from_slice(&[9, 4, 1, 0, 1, 3, 1, 2, 0]);
+        c.extend_from_slice(&[9, 0x21, 0x11, 1, 0, 1, 0x22, 90, 0]);
+        c.extend_from_slice(&[7, 5, 0x82, 3, 20, 0, 2]);
+        let i = Config::parse(&c).unwrap().interfaces;
+        assert_eq!(i.iter().map(|i| (i.number, i.proto, i.hid_report, i.endpoints.len())).collect::<Vec<_>>(), [(0, 1, 63, 1), (1, 2, 90, 1)]);
+        assert_eq!(i[1].interrupt_in().unwrap().addr, 0x82);
+        for n in 2..=255 { c.extend_from_slice(&[9, 4, n, 0, 0, 3, 0, 0, 0]); }
+        assert_eq!(Config::parse(&c).unwrap().interfaces.len(), MAX_INTERFACES);
     }
 
     #[test]
@@ -168,10 +202,10 @@ mod tests {
         assert_eq!(Config::parse(&[]), None);
         // A zero-length descriptor stops the walk instead of looping.
         let mut k = keyboard(); k[9] = 0;
-        assert_eq!(Config::parse(&k).unwrap().endpoints, Vec::new());
+        assert_eq!(Config::parse(&k).unwrap().interfaces, Vec::new());
         // A descriptor that claims more than is there is dropped.
         let mut k = keyboard(); let n = k.len(); k[n - 7] = 200;
-        assert_eq!(Config::parse(&k).unwrap().endpoints, Vec::new());
+        assert_eq!(Config::parse(&k).unwrap().interfaces[0].endpoints, Vec::new());
         assert_eq!(Device::parse(&[18, 1, 0, 2]), Device::default());
         assert_eq!(hub(&[9, 0x29, 4]), None);
         assert_eq!(hub(&[9, 0x29, 200, 0x60, 0, 0]), Some((15, 20, 3)));
@@ -195,6 +229,6 @@ mod tests {
         assert_eq!((Speed::Full.mps0(64), Speed::Full.mps0(0), Speed::Low.mps0(64), Speed::Super.mps0(9)), (64, 8, 8, 512));
         // Endpoint 0 is not one to use.
         let mut k = keyboard(); let n = k.len(); k[n - 5] = 0x80;
-        assert_eq!(Config::parse(&k).unwrap().interrupt_in(), None);
+        assert_eq!(Config::parse(&k).unwrap().interfaces[0].interrupt_in(), None);
     }
 }
