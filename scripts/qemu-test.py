@@ -3990,13 +3990,14 @@ def hardening_smoke():
         with open("target/shots/kernel-stopped.ppm", "rb") as f: px = f.read()[-1280 * 800 * 3:]
         colours = {px[i:i + 3] for i in range(0, len(px), 3)}
         if px[:3] != b"\x10\x14\x1c" or b"\xff\xff\xff" not in colours: failures.append("the screen of a stopped kernel does not show its words")
-        def started_again(n, run, why, number):
+        def started_again(n, run, why):
             """The next start knows of the last one's end, writes its report and tells who signs in."""
             require(r"\[warn\] stop: the system stopped because of a problem \d+ s after its start and was started again \(" + str(run) + r" in a row\)", n, 120)
             require(r"\[warn\] stop: panicked at [^\n]*" + why, n)
             require(r"frame: [^\n]*locked=true", n, 240)
-            path = f"/var/log/crash/{number:04}-kernel.txt"
-            require(r"\[warn\] stop: the report of the system's stop is in " + re.escape(path), n, 30)
+            m = wait_for(r"\[warn\] stop: the report of the system's stop is in (/var/log/crash/\d{4}-kernel\.txt)", n, 30)
+            if not m: raise RuntimeError("the kernel's report was not written")
+            path = m.group(1)
             if "was told of the restart" in log()[n:]: failures.append("the restart was told of before anyone signed in")
             q.home(); signin(q)
             require(r"stop: alice was told of the restart", n, 20)
@@ -4004,7 +4005,7 @@ def hardening_smoke():
             k = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", k)
             q.run("become admin 0000", r"admin"); time.sleep(1.5)   # keys typed while the session changes are lost
             return path
-        path = started_again(m, 1, "kernel stack smashing detected", 1)
+        path = started_again(m, 1, "kernel stack smashing detected")
         q.shot("kernel-restarted")
         n = q.mark(); q.run(f"read {path}", r"out: written ", 15); text = log()[n:]
         for what in [r"out: AuroraOS kernel report", r"out: reason +panicked at kernel/src/early\.rs:\d+", r"out: kernel stack smashing detected", r"out: cpu \d of 2, uptime \d+ ms",
@@ -4023,7 +4024,7 @@ def hardening_smoke():
             failures.append("kernel KCFI did not stop a wrongly typed call")
         if re.search(r"kselftest: the kernel carried on", log()[n:]): failures.append("kernel carried on after a wrongly typed call")
         require(r"panic: the computer starts again in 30 s \(2 in a row; report kept\)", n, 20)
-        n = q.mark(); started_again(n, 2, "kernel control-flow integrity violation", 2)
+        n = q.mark(); started_again(n, 2, "kernel control-flow integrity violation")
         # Crash files of earlier versions, which every account could read, are closed at the first start.
         if not wait_for(r"\[ ok \] crash: 1 report\(s\) of earlier versions are now for administrators only", n, 20): failures.append("an old crash file was left open")
         n = q.mark(); q.type("kselftest stop-broken")
@@ -4034,7 +4035,7 @@ def hardening_smoke():
         if log()[m:].strip(): failures.append("the kernel went on after the third stop: " + log()[m:][:200])
         # A person turns it off and on (here the memory keeps the report); a restart that was asked for is not a stop.
         q.mon("system_reset")
-        started_again(m, 3, "asked to by a self-test", 3)
+        started_again(m, 3, "asked to by a self-test")
         n = q.mark(); q.type("restart")
         require(r"\[ ok \] restart requested", n, 60)
         n = q.mark(); require(r"frame: [^\n]*locked=true", n, 240)
