@@ -1090,7 +1090,7 @@ def boot9():
         if name in ("main10.mp4", "hevc-aac.mp4") and m:
             n = q.mark()
             q.mon("sendkey spc", 0.15 if aac else 0.5)
-            if aac and wait_for(r"av: frame 0 at clock \d+ ms", n, 5):
+            if aac and wait_for(r"av: frame \d+ at clock \d+ ms", n, 5):
                 pn = q.mark()
                 q.mon("sendkey spc", 0.15)
                 if wait_for(r"player: pause", pn, 5):
@@ -2294,7 +2294,9 @@ def process_smoke():
         # Block cache and read-ahead.
         n = q.mark(); q.run("run iotest"); wait_for(r"iotest: done", n, 60)
         for pat in ["the file reads twice", "the cache holds blocks", "the second read came from memory", "read-ahead was used since boot",
-                    "device requests since boot are fewer than the blocks they brought"]:
+                    "device requests since boot are fewer than the blocks they brought",
+                    "a long file opens", "and is removed", "a part from its middle reads", "a part from its beginning reads", "and its end reads", "closed, it is gone",
+                    "16 KiB pieces are taken whole", "and are in the file"]:
             if not re.search(r"iotest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"iotest: {pat}")
         # Asynchronous requests and the IO scheduler counters.
         n = q.mark(); q.run("run aiotest"); wait_for(r"aiotest: done", n, 120)

@@ -57,12 +57,17 @@ pub(crate) fn seal(key: &[u8; 32], of: Of, first: u32, mut before: [u8; TAG], bo
 }
 
 /// Opens the end of a file from block `first` on.
-pub(crate) fn open(key: &[u8; 32], of: Of, first: u32, mut before: [u8; TAG], stored: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn open(key: &[u8; 32], of: Of, first: u32, before: [u8; TAG], stored: &[u8]) -> Result<Vec<u8>> {
+    open_part(key, of, first, before, stored, true)
+}
+
+/// Opens blocks of a file from `first` on; `ends`: the last of them is the file's.
+pub(crate) fn open_part(key: &[u8; 32], of: Of, first: u32, mut before: [u8; TAG], stored: &[u8], ends: bool) -> Result<Vec<u8>> {
     if stored.is_empty() { return Err(FsError::Corrupt); }
     let count = stored.len().div_ceil(BLOCK);
     let mut out = Vec::with_capacity(stored.len());
     for (i, b) in stored.chunks(BLOCK).enumerate() {
-        out.extend(aead::open(key, &aad(of, first + i as u32, i + 1 == count, &before), b).ok_or(FsError::Corrupt)?);
+        out.extend(aead::open(key, &aad(of, first + i as u32, ends && i + 1 == count, &before), b).ok_or(FsError::Corrupt)?);
         before = tag_of(b)?;
     }
     Ok(out)

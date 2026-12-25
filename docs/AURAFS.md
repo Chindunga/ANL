@@ -152,9 +152,9 @@ cargo run --locked -p aurafs-tool -- mkfs new-volume.img 32 zstd
 ```
 
 Reads and logical sizes do not change; an append writes the whole file again. `check` also
-decodes compressed files to check their chunk checksums. The current file
-API still processes a whole file per read or mutation; chunks do not yet
-give the caller random or streaming access.
+decodes compressed files to check their chunk checksums. A change writes the
+whole file; a file held open is read in parts, chunk by chunk ("Files held
+open" below).
 
 ## Snapshots and reflinks (opt-in v4)
 
@@ -299,6 +299,23 @@ have superblock byte 137 set to 1, an encrypted file is a run of stored blocks i
 New v3 volumes have it. A volume made earlier keeps the whole-file seal until the admin runs `disk upgrade`, because
 an older kernel (perhaps the one in the other boot slot) reports such files as damaged. After that each file
 changes over when it is next written, and both forms are always read. v4 volumes keep the whole-file seal.
+
+### Files held open
+A program that opens a file for reading holds it (`AuraFs::hold`, `aurafs/src/held.rs`). It then reads any part
+(`held_read`) until it lets go (`release`):
+- The file stays what it was when it was opened, whatever is done to its path. Changes are written to new blocks
+  anyway. The blocks of a held file are kept from being used again, and a TRIM skips them.
+- What is kept is remembered in memory only. After a crash the blocks are simply free, as the disk always said.
+- Blocks kept for a file that was replaced or removed count towards its owner's quota.
+- Only the blocks asked for are read. Of a file sealed by block, each is checked against the one before it. Of a
+  compressed file, each chunk is checked by its checksum. Where the chunks begin is looked up as far as it is needed.
+- Shredding a file or scrubbing the volume ends the holds on the blocks they clear. Locking an account ends those on
+  its encrypted files, and rotating its key carries them over to the new one. A read after that fails.
+
+Reading a part proves less than reading the whole. The seals show that each block belongs to this file at this
+place, after the block before it. They do not show that two distant parts come from the same version of the file,
+if somebody with the disk put older blocks back; that shows only in the block where the versions meet. Files under 256 KiB are still read whole and checked when they are
+opened, and so are files under one seal ([ADR 0008](adr/0008-aurafs-held-files.md)).
 
 ## What an append costs
 A plain file, or one sealed block by block, keeps every block before its last. The last is copied to a new place with

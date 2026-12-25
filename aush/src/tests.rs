@@ -1169,7 +1169,7 @@ fn byte_stream_files_snapshot_reads_store_writes_on_close_and_keep_labels() {
     assert!(s.file_open(&mut f, 11, "/public/bin.dat", "x").unwrap_err().starts_with(&format!("{}22 ", style::ERR)));
     for _ in 0..sysabi::FILE_OPEN_MAX { s.file_open(&mut f, 11, "/public/bin.dat", "r").unwrap(); }
     assert!(s.file_open(&mut f, 11, "/public/bin.dat", "r").unwrap_err().contains("too many"));
-    f.reap(|p| p != 11 && p != 9);
+    s.files_reap(&mut f, |p| p != 11 && p != 9);
     assert!(f.open.iter().all(|o| o.pid != 11) && !f.level.contains_key(&9));
 }
 
@@ -1464,4 +1464,40 @@ fn applog_writes_shows_lists_and_rotates() {
     // The log belongs to its person: bob cannot read alice's.
     let mut bob = Session::new(AuraFs::mount(s.fs.into_device(), 2).unwrap(), MockHost, "bob");
     assert!(bob.fs.read_file(&bob.cred(), "/home/alice/Library/Logs/notes.log").is_err());
+}
+
+/// A long file is read in the parts asked for, may be longer than the kernel would hold, and stays what it was.
+#[test]
+fn a_long_file_is_opened_without_reading_it() {
+    let mut s = session("admin");
+    s.exec("become alice 1111");
+    let mut f = files::Files::default();
+    let id = |line: &str| line.split(' ').nth(1).unwrap().to_string();
+    let film: Vec<u8> = (0..1_500_000u32).map(|i| (i % 253) as u8).collect();
+    s.fs.touch(&s.cred(), "/home/alice/film").unwrap();
+    s.fs.write_file(&s.cred(), "/home/alice/film", &film, false).unwrap();
+    let r = s.file_open(&mut f, 7, "/home/alice/film", "r").unwrap();
+    assert!(r.ends_with(" 1500000"), "{r}");
+    assert_eq!(f.held(), 0, "nothing of it is in memory");
+    s.exec("drop /home/alice/film");
+    let (line, part) = s.file_read(&mut f, 7, &id(&r), "1499000", "48000").unwrap();
+    assert!(line == "ok 1000" && part == film[1_499_000..]);
+    let (_, part) = s.file_read(&mut f, 7, &id(&r), "4000", "9999999").unwrap();
+    assert!(part == film[4000..4000 + sysabi::FILE_CHUNK_MAX]);
+    assert!(s.file_write(&mut f, 7, &id(&r), b"x").is_err());
+    assert_eq!(s.fs.held().0, 1);
+    s.file_close(&mut f, 7, &id(&r), false).unwrap();
+    assert_eq!(s.fs.held().0, 0);
+    // A program that ends without closing: given back. One whose person signed out: no key, no file.
+    for _ in 0..2 { s.fs.write_file(&s.cred(), "/public/film", &film, false).or_else(|_| s.fs.touch(&s.cred(), "/public/film")).unwrap(); }
+    s.file_open(&mut f, 8, "/public/film", "r").unwrap();
+    assert_eq!(s.fs.held().0, 1);
+    s.files_reap(&mut f, |p| p != 8);
+    assert_eq!((s.fs.held().0, f.open.len()), (0, 0));
+    s.fs.touch(&s.cred(), "/home/alice/film").unwrap();
+    s.fs.write_file(&s.cred(), "/home/alice/film", &film, false).unwrap();
+    let r = s.file_open(&mut f, 9, "/home/alice/film", "r").unwrap();
+    s.fs.lock(1000);
+    let e = s.file_read(&mut f, 9, &id(&r), "0", "10").unwrap_err();
+    assert!(e.contains("can no longer be read"), "{e}");
 }

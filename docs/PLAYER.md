@@ -173,8 +173,10 @@ Every file the Player opens gets its own `mediad` process:
 - It runs as the media account (uid 902), which owns no files, with a system-call
   filter that leaves it the console, memory and messages only. It cannot open files,
   start programs, use the network or reach devices.
-- The kernel copies the file into a buffer `mediad` mapped for it (at most 32 MiB),
-  then `mediad` parses it and reports the tracks, or the reason it cannot play them.
+- The kernel copies the file into a buffer `mediad` mapped for it (at most 32 MiB), a part on every pass of the
+  desktop loop, so the desktop goes on while a long file is read. The file is held open meanwhile and stays what it
+  was, and the kernel needs no memory for all of it. Then `mediad` parses it and reports the tracks, or the reason it
+  cannot play them.
 - While playing, `mediad` writes 48 kHz stereo sound into a 512 KiB ring and pictures
   into two slots. On every pass of the desktop loop the kernel moves whole pages of
   sound to the HD Audio stream, carries out start, pause and stop requests, and copies

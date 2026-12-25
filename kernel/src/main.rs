@@ -571,7 +571,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     } else if !PERFORMANCE_LIVE {
         start_drivers(&mut session, fb.shadow);
     }
-    let mut session = Console { s: session, queue: VecDeque::new(), shell: u32::MAX, fresh_cwd: false, player: None,
+    let mut session = Console { s: session, queue: VecDeque::new(), shell: u32::MAX, fresh_cwd: false, player: None, feed: None,
         resource: telemetry::Recorder::default(), ram_total, ram_fixed,
         shell_restarts: apppkg::Restarts::new(SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS),
         init_restarts: apppkg::Restarts::new(INIT_RESTART_LIMIT, INIT_RESTART_WINDOW_MS),

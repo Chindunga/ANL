@@ -168,6 +168,7 @@ fn with_entry<R>(path: &str, f: impl FnOnce(&mut Obj) -> R) -> Option<R> {
     })
 }
 impl vfs::PageCache for Cache {
+    fn holds(&self, path: &str) -> bool { file_shared(path) }
     fn read(&self, path: &str) -> Option<Vec<u8>> {
         with_entry(path, |o| if o.flen <= o.frames.len() as u64 * 4096 { Some(bytes(o)) } else { None }).flatten()
     }

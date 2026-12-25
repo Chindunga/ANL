@@ -311,11 +311,12 @@ pub const CALL_ELEVATE: u8 = 0xF3;
 pub const ELEVATE_REASON_MAX: usize = 120;
 /// Byte-stream file access through the system service (ABI 1.11), so programs can work on binary files without
 /// the kernel interpreting them. `CALL_OPEN` path, mode: mode `r` (read), `w` (replace) or `a` (append); answers
-/// `ok <file> <size>`. A read takes a snapshot of the file at open; a write collects the bytes and stores them
-/// when the file is closed, so readers never see half a write. The same checks as `read` (for `r`) or `put` (for
-/// `w` and `a`) apply: permissions, labels, path limits, app permissions and other processes' exclusive locks.
-/// At most `FILE_OPEN_MAX` files per process, `FILE_BYTES_MAX` bytes each. Errors: `NoEnt`, `Acces`, `Inval`,
-/// `Again` (too many open), `TooBig`.
+/// `ok <file> <size>`. A file opened for reading stays what it was then, also after it was changed or removed; a
+/// write collects the bytes and stores them when the file is closed, so readers never see half a write. The same
+/// checks as `read` (for `r`) or `put` (for `w` and `a`) apply: permissions, labels, path limits, app permissions
+/// and other processes' exclusive locks. At most `FILE_OPEN_MAX` files per process, `FILE_BYTES_MAX` bytes each; a
+/// file on an AuraFS volume may be longer to be read, and only the parts asked for are. Errors: `NoEnt`, `Acces`,
+/// `Inval`, `Again` (too many open), `TooBig`.
 pub const CALL_OPEN: u8 = 0xF4;
 /// `CALL_FREAD` file, offset, len: answers `ok <n>`, a newline, then `n` raw bytes (at most `FILE_CHUNK_MAX`).
 pub const CALL_FREAD: u8 = 0xF5;

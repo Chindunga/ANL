@@ -315,6 +315,7 @@ impl Desk {
                     _ => {}
                 }
             }
+            con.feed_player();
             // The player is taken out while the desktop works on the step: the desktop may call into the session.
             if let Some(mut pb) = con.player.take() {
                 let st = pb.step(con.s.host.hw.hda.as_mut(), now_ms);
@@ -324,7 +325,7 @@ impl Desk {
                     if self.screen.media_info(info, con) != Redraw::None { self.media_full = true; }
                 }
                 let (presented, dropped) = pb.stats();
-                if st.frame.is_some() && presented % 25 == 1 { serial::write_line(&format!("av: frame {} at clock {} ms, {} dropped", presented - 1, st.pos_ms, dropped)); }
+                if let Some(n) = st.frame.and_then(|_| pb.picture_note()) { serial::write_line(&format!("av: frame {} at clock {} ms, {} dropped", n, st.pos_ms, dropped)); }
                 let pic = st.frame.map(|(addr, w, h)| udesk::Picture { pid: pb.pid(), addr, w, h });
                 let tick = aurora_gfx::MediaTick { frame: None, pos_ms: st.pos_ms, playing: pb.playing, ended: pb.ended, presented, dropped, levels: st.levels.as_ref().map(|l| &l[..]), error: pb.error.as_deref(), audio_failed: pb.audio_failed };
                 let draw = self.screen.media_tick(tick, pic, con);

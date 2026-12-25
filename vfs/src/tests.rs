@@ -233,6 +233,7 @@ fn dates_round_trip() {
 
 struct TestCache(std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>, std::sync::Mutex<Vec<String>>);
 impl PageCache for TestCache {
+    fn holds(&self, path: &str) -> bool { self.0.lock().unwrap().contains_key(path) }
     fn read(&self, path: &str) -> Option<Vec<u8>> { self.0.lock().unwrap().get(path).cloned() }
     fn wrote(&self, path: &str, data: &[u8], append: bool) {
         if let Some(v) = self.0.lock().unwrap().get_mut(path) { if append { v.extend_from_slice(data); } else { *v = data.to_vec(); } }
@@ -491,4 +492,40 @@ fn backups_read_again_files_changed_within_the_clock_step() {
 fn new_names_have_no_control_characters() {
     for bad in ["", ".", "..", "a/b", "a\0", "a\nb", "\u{1b}[2J", "a\u{9b}m"] { assert!(crate::util::valid_name(bad).is_err(), "{bad:?}"); }
     for good in ["a", "größe ש 漢.txt", "a b"] { assert!(crate::util::valid_name(good).is_ok()); }
+}
+
+/// Files held open go with their volume, and never with another one that comes to the same place.
+#[test]
+fn held_files_on_mounted_volumes() {
+    let disk = Shared::new(MemDisk(std::vec![0u8; 8 << 20]));
+    let cost = aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 };
+    let film: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+    let mut v = vfs_with_stick();
+    let vol = aura::encrypt(disk.clone(), b"long passphrase", cost, "Vault Disk", 5).unwrap();
+    assert_eq!(v.mount(vol, "usb1", false, Access::User(1000)), "vault-disk");
+    v.write_file(&ALICE, "/media/vault-disk/film", &film, false).unwrap();
+    let h = v.hold(&ALICE, "/media/vault-disk/film").unwrap();
+    assert_eq!(h.size, film.len() as u64);
+    v.remove(&ALICE, "/media/vault-disk/film").unwrap();
+    assert!(v.held_read(&h, 600_000, 5000).unwrap() == film[600_000..605_000]);
+    assert!(v.hold(&BOB, "/media/vault-disk/film").is_err());
+    // Taken away, and put back: a new mount, which knows nothing of files opened before.
+    v.write_file(&ALICE, "/media/vault-disk/film", b"another", false).unwrap();
+    v.eject(&ALICE, "vault-disk").unwrap();
+    assert_eq!(v.held_read(&h, 0, 1), Err(FsError::NotFound));
+    let vol = aura::lockbox(disk.clone()).unlock(b"long passphrase", 7).unwrap();
+    assert_eq!(v.mount(vol, "usb1", false, Access::User(1000)), "vault-disk");
+    let other = v.hold(&ALICE, "/media/vault-disk/film").unwrap();
+    assert_eq!(v.held_read(&h, 0, 1), Err(FsError::NotFound));
+    v.release(h);
+    assert_eq!(v.held_read(&other, 0, 100).unwrap(), b"another");
+    // The root's, and what cannot be held: on a volume of another kind, or in the page cache.
+    let h = v.hold(&ALICE, "/home/alice/diary.txt").unwrap();
+    assert_eq!(v.held_read(&h, 1, 3).unwrap(), b"ecr");
+    let pc: &'static TestCache = Box::leak(Box::new(TestCache(Default::default(), Default::default())));
+    pc.0.lock().unwrap().insert(String::from("/home/alice/diary.txt"), b"mapped".to_vec());
+    v.cache = Some(pc);
+    assert!(matches!(v.hold(&ALICE, "/home/alice/diary.txt"), Err(FsError::Unsupported)));
+    v.write_file(&Cred::KERNEL, "/media/stick/a.txt", b"fat", false).unwrap();
+    assert!(matches!(v.hold(&Cred::KERNEL, "/media/stick/a.txt"), Err(FsError::Unsupported)));
 }

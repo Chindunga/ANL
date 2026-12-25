@@ -185,26 +185,45 @@ pub mod fs {
         Err(Errno::from_ret(num.wrapping_neg()).unwrap_or(Errno::Inval))
     }
 
+    /// A file open for reading (1.5). It stays what it was when it was opened, whatever is done to it meanwhile. Of a long
+    /// one only what is asked for is read, so it may be longer than would fit in memory. Dropping it closes it.
+    pub struct File { id: String, size: u64, reply: Vec<u8> }
+    impl File {
+        pub fn open(path: &str) -> Result<File, Errno> {
+            let mut reply = alloc::vec![0u8; 512 + sysabi::FILE_CHUNK_MAX];
+            let (line, _, _) = file_call(sysabi::CALL_OPEN, &[b"", path.as_bytes(), b"r"], &mut reply)?;
+            let mut w = line.split(' ');
+            let id = String::from(w.next().unwrap_or(""));
+            let size = w.next().and_then(|s| s.parse().ok()).ok_or(Errno::Inval)?;
+            Ok(File { id, size, reply })
+        }
+        pub fn size(&self) -> u64 { self.size }
+        /// Fills `buf` with the bytes from `off` on, and says how many there were: fewer than asked for only at the end of
+        /// the file. `Errno::Pipe`: it can no longer be read (its volume was taken out, or its owner signed out).
+        pub fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+            let want = self.size.saturating_sub(off).min(buf.len() as u64) as usize;
+            let mut done = 0;
+            while done < want {
+                let (o, l) = (alloc::format!("{}", off + done as u64), alloc::format!("{}", (want - done).min(sysabi::FILE_CHUNK_MAX)));
+                let (_, at, end) = file_call(sysabi::CALL_FREAD, &[b"", self.id.as_bytes(), o.as_bytes(), l.as_bytes()], &mut self.reply)?;
+                if at >= end || end - at > want - done { return Err(Errno::Pipe); }
+                buf[done..done + end - at].copy_from_slice(&self.reply[at..end]);
+                done += end - at;
+            }
+            Ok(done)
+        }
+    }
+    impl Drop for File {
+        fn drop(&mut self) { let _ = file_call(sysabi::CALL_CLOSE, &[b"", self.id.as_bytes()], &mut self.reply); }
+    }
+
     /// A whole file (at most `max` bytes).
     pub fn read(path: &str, max: usize) -> Result<Vec<u8>, Errno> {
-        let mut reply = alloc::vec![0u8; 512 + sysabi::FILE_CHUNK_MAX];
-        let (line, _, _) = file_call(sysabi::CALL_OPEN, &[b"", path.as_bytes(), b"r"], &mut reply)?;
-        let mut w = line.split(' ');
-        let fid = String::from(w.next().unwrap_or(""));
-        let size: usize = w.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let res = (|| {
-            if size > max { return Err(Errno::TooBig); }
-            let mut data = Vec::with_capacity(size);
-            while data.len() < size {
-                let (o, l) = (alloc::format!("{}", data.len()), alloc::format!("{}", (size - data.len()).min(sysabi::FILE_CHUNK_MAX)));
-                let (_, at, end) = file_call(sysabi::CALL_FREAD, &[b"", fid.as_bytes(), o.as_bytes(), l.as_bytes()], &mut reply)?;
-                if at >= end { return Err(Errno::Pipe); }
-                data.extend_from_slice(&reply[at..end]);
-            }
-            Ok(data)
-        })();
-        let _ = file_call(sysabi::CALL_CLOSE, &[b"", fid.as_bytes()], &mut reply);
-        res
+        let mut f = File::open(path)?;
+        if f.size() > max as u64 { return Err(Errno::TooBig); }
+        let mut data = alloc::vec![0u8; f.size() as usize];
+        f.read_at(0, &mut data)?;
+        Ok(data)
     }
 
     /// Replaces (or makes) a file; readers never see half of it.

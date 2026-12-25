@@ -539,7 +539,7 @@ impl Console {
     /// Locks of processes that ended, waiting locks granted or timed out, and change notices.
     pub(crate) fn files_housekeeping(&mut self, now_ms: u64) {
         for pid in self.locks.pids() { if !proc::alive(pid) { self.locks.release(pid); } }
-        if !self.files.open.is_empty() || !self.files.level.is_empty() { self.files.reap(proc::alive); }
+        if !self.files.open.is_empty() || !self.files.level.is_empty() { self.s.files_reap(&mut self.files, proc::alive); }
         // Network connections of processes that ended are closed.
         if let Some(n) = self.s.host.hw.nic.as_mut() { if n.socks().iter().any(|x| !proc::alive(x.1)) { n.sock_reap(); } }
         self.net_waits_step(now_ms);

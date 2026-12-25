@@ -58,6 +58,7 @@ emulation costs. They are not hardware numbers, and are meaningful only next to 
 | `file.write` | 553 KB/s | 32 appends of 7000 bytes to a file in the program's own folder (encrypted); 239 KB/s before 2026-12-24. See below |
 | `file.read` | 3.5 GB/s | The same file read through a mapping, every page touched: served from memory |
 | `file.read.cold` | 16 MB/s | A 512 KiB file of random bytes (so not stored compressed) mapped and every page touched right after `sync drop` emptied the block cache (added 2026-12-24; main suite, `perfbase make`/`read`). Read-ahead brings the 128 blocks in with 9 misses and 12 disk requests (printed as `perfbase read:`) |
+| `file.part.cold` | 7 to 13 ms | 4000 bytes from the middle of that file after another `sync drop`: opened, read and closed (added 2026-12-25; `perfbase part`). Only the blocks they are in are read and checked. Before, opening read all of it, the 33 ms of a cold read, and that grew with the file |
 | `file.read.warm` | 24 MB/s | The same mapping again, every block cached. The file is in the program's private folder, so this is mostly decryption (XChaCha20-Poly1305 in software, on QEMU's emulated CPU), not the cache: the disk adds about 12 ms of the cold read's 33. The emulated CPU sets this speed: run directly on the build machine, the same code opens 4 KiB blocks at 330 MB/s without and about 600 MB/s with vector instructions (2026-12-25) |
 
 `file.read` above times only touching pages that `mmap` had already filled, so it is memory speed; `file.read.warm` includes the read.

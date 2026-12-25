@@ -1104,7 +1104,7 @@ def boot9():
         if name in ("main10.mp4", "hevc-aac.mp4") and m:
             n = q.mark()
             q.mon("sendkey spc", 0.15 if aac else 0.5)
-            if aac and wait_for(r"av: frame 0 at clock \d+ ms", n, 5):
+            if aac and wait_for(r"av: frame \d+ at clock \d+ ms", n, 5):
                 pn = q.mark()
                 q.mon("sendkey spc", 0.15)
                 if wait_for(r"player: pause", pn, 5):
@@ -2284,7 +2284,9 @@ def process_smoke():
         # Block cache and read-ahead.
         n = q.mark(); q.run("run iotest"); wait_for(r"iotest: done", n, 60)
         for pat in ["the file reads twice", "the cache holds blocks", "the second read came from memory", "read-ahead was used since boot",
-                    "device requests since boot are fewer than the blocks they brought"]:
+                    "device requests since boot are fewer than the blocks they brought",
+                    "a long file opens", "and is removed", "a part from its middle reads", "a part from its beginning reads", "and its end reads", "closed, it is gone",
+                    "16 KiB pieces are taken whole", "and are in the file"]:
             if not re.search(r"iotest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"iotest: {pat}")
         # Asynchronous requests and the IO scheduler counters.
         n = q.mark(); q.run("run aiotest"); wait_for(r"aiotest: done", n, 120)
@@ -2424,8 +2426,11 @@ def process_smoke():
         q.run("sync drop", r"out: [^\n]*synced; \d+ cached block\(s\) dropped", 30)
         for key in ("file.read.cold", "file.read.warm"):
             q.run(f"run perfbase read 524288 {key}", rf"perf: {key} \d+ KB/s", 60)
+        # 4000 bytes from its middle: only the blocks they are in are read.
+        q.run("sync drop", r"out: [^\n]*synced; \d+ cached block\(s\) dropped", 30)
+        q.run("run perfbase part 260000 file.part.cold", r"perf: file.part.cold \d+ us", 60)
         q.run("run perfbase clean")
-        perf += re.findall(r"perf: (file\.read\.(?:cold|warm) \d+ KB/s)", log()[n:])
+        perf += re.findall(r"perf: (file\.(?:read\.(?:cold|warm) \d+ KB/s|part\.cold \d+ us))", log()[n:])
         m = re.search(r"synced; (\d+) cached block", log()[n:])
         if m: print(f"  sync drop: {m.group(1)} cached block(s) dropped")
         for l in re.findall(r"perfbase read: [^\n]*", log()[n:]): print("  " + l)
@@ -7096,6 +7101,8 @@ if os.environ.get("ONLY") == "perfbase":
             q.run("run perfbase make 512", r"perfbase make: 524288 bytes written", 60)
             q.run("sync drop", r"out: [^\n]*synced; \d+ cached block\(s\) dropped", 30)
             q.run("run perfbase read 524288 file.read.cold", r"perf: file.read.cold \d+ KB/s", 60)
+            q.run("sync drop", r"out: [^\n]*synced; \d+ cached block\(s\) dropped", 30)
+            q.run("run perfbase part 260000 file.part.cold", r"perf: file.part.cold \d+ us", 60)
             q.run("run perfbase clean"); time.sleep(1)
             for k, v, u in re.findall(r"perf: ([a-z][\w.]*) (\d+) ([^\s]+)", log()[n:]): got.setdefault(f"{k} ({u})", []).append(int(v))
     finally: q.quit()

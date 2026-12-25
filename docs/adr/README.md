@@ -16,6 +16,7 @@ documents and commits named in each record.
 | [0005](0005-qemu-from-source.md) | Tests run on a QEMU built from a pinned upstream release | Accepted |
 | [0006](0006-whole-serial-lines.md) | Serial log lines go out whole under a bounded lock | Accepted |
 | [0007](0007-aurafs-sealed-by-block.md) | AuraFS seals private files block by block, and appends copy only the last block | Accepted |
+| [0008](0008-aurafs-held-files.md) | Open files are held in the file system and read in parts | Accepted |
 
 ## Template
 

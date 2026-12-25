@@ -210,6 +210,10 @@ pub trait Volume {
     fn list(&mut self, path: &str) -> Result<Vec<Entry>>;
     fn stat(&mut self, path: &str) -> Result<Entry>;
     fn read(&mut self, path: &str) -> Result<Vec<u8>>;
+    /// Holds a file as it is now, to be read in parts: its number and size. `Unsupported`: read it whole.
+    fn hold(&mut self, _path: &str) -> Result<(u32, u64)> { Err(FsError::Unsupported) }
+    fn held_read(&mut self, _id: u32, _off: u64, _len: usize) -> Result<Vec<u8>> { Err(FsError::NotFound) }
+    fn release(&mut self, _id: u32) {}
     /// Creates the file if needed; replaces or appends.
     fn write(&mut self, path: &str, data: &[u8], append: bool) -> Result<()>;
     fn make_dir(&mut self, path: &str) -> Result<()>;
@@ -263,7 +267,13 @@ pub struct Mount {
     /// Mounted read-only by policy (the volume may also be read-only itself).
     pub ro: bool,
     pub vol: Box<dyn Volume>,
+    /// Tells this mount from an earlier one in the same place.
+    nr: u32,
 }
+
+/// A file held open (`Vfs::hold`), as it was then. It goes back with `Vfs::release`.
+#[derive(Debug)]
+pub struct Held { mount: Option<u32>, id: u32, pub size: u64 }
 
 impl Mount {
     pub fn point(&self) -> String { format!("{}/{}", MEDIA, self.name) }
@@ -328,6 +338,7 @@ pub struct Vfs<D: BlockDevice> {
     /// The kernel's page cache, if it has one: files held there (because they are mapped) are read from it and
     /// kept up to date by every write, so `read`, `put` and mappings see the same bytes.
     pub cache: Option<&'static dyn PageCache>,
+    mounted: u32,
 }
 
 /// Whether volume source `s` ("nvme1n1", "nvme1n1p2") lives on disk `disk`.
@@ -338,6 +349,8 @@ fn on_disk(s: &str, disk: &str) -> bool {
 /// Files the page cache holds, by normalised absolute path. The file system still does every permission check:
 /// a read goes to the volume first and only its bytes are replaced from the cache.
 pub trait PageCache {
+    /// Whether the cache holds `path`.
+    fn holds(&self, path: &str) -> bool;
     /// The cached contents of `path`, if the cache holds it.
     fn read(&self, path: &str) -> Option<Vec<u8>>;
     /// `path` was written (replaced, or `append`ed to) with `data`.
@@ -354,7 +367,7 @@ fn dir_listing(name: &str, a: Access) -> Listing {
 }
 
 impl<D: BlockDevice> Vfs<D> {
-    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new(), locked: Vec::new(), spare: Vec::new(), disks: Vec::new(), cache: None } }
+    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new(), locked: Vec::new(), spare: Vec::new(), disks: Vec::new(), cache: None, mounted: 0 } }
 
     /// Runs background work of mounted volumes (key rotations). True while some is left.
     pub fn maintain(&mut self) -> bool {
@@ -442,7 +455,8 @@ impl<D: BlockDevice> Vfs<D> {
         while self.mounts.iter().any(|m| m.name == name) || (self.root.exists(&Cred::KERNEL, &format!("{}/{}", MEDIA, name))) {
             name = format!("{}-{}", base, n); n += 1;
         }
-        let mut m = Mount { name: name.clone(), source: source.to_string(), access, ro, vol };
+        self.mounted += 1;
+        let mut m = Mount { name: name.clone(), source: source.to_string(), access, ro, vol, nr: self.mounted };
         if let Some(a) = self.saved_access(&m.key()) { m.access = a; }
         self.mounts.push(m);
         name
@@ -603,6 +617,32 @@ impl<D: BlockDevice> Vfs<D> {
             At::Vol(i, rel) => self.vol_for(c, i, false)?.vol.read(&rel),
         }?;
         Ok(self.cache.and_then(|pc| pc.read(&p)).unwrap_or(disk))
+    }
+
+    /// Holds the file at `path` as it is now, to be read in parts. `Unsupported`: only `read_file` reads it (a volume or
+    /// a form of file that cannot, or one the page cache holds).
+    pub fn hold(&mut self, c: &Cred, path: &str) -> Result<Held> {
+        let p = normalize("/", path);
+        if self.cache.is_some_and(|pc| pc.holds(&p)) { return Err(FsError::Unsupported); }
+        let (mount, (id, size)) = match self.at(&p) {
+            At::Root => (None, self.root.hold(c, &p)?),
+            At::Media => return Err(FsError::IsDir),
+            At::Vol(i, rel) => { let m = self.vol_for(c, i, false)?; (Some(m.nr), m.vol.hold(&rel)?) }
+        };
+        Ok(Held { mount, id, size })
+    }
+    /// Up to `len` bytes from `off` on. `NotFound`: its volume, or its key, is gone, or it was shredded.
+    pub fn held_read(&mut self, h: &Held, off: u64, len: usize) -> Result<Vec<u8>> {
+        match h.mount {
+            None => self.root.held_read(h.id, off, len),
+            Some(nr) => self.mounts.iter_mut().find(|m| m.nr == nr).ok_or(FsError::NotFound)?.vol.held_read(h.id, off, len),
+        }
+    }
+    pub fn release(&mut self, h: Held) {
+        match h.mount {
+            None => self.root.release(h.id),
+            Some(nr) => if let Some(m) = self.mounts.iter_mut().find(|m| m.nr == nr) { m.vol.release(h.id); }
+        }
     }
 
     pub fn write_file(&mut self, c: &Cred, path: &str, data: &[u8], append: bool) -> Result<()> {

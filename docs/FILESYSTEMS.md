@@ -34,7 +34,7 @@ Y = yes, R = read only, – = not supported (the operation fails cleanly, see be
 | Repair | Y (`check repair`) | – | Y | – | – | – | – | – | – |
 | TRIM of free space (`disk trim`) | Y | – | – | – | – | – | – | – | – |
 | Secure removal (`shred`, `disk scrub`) | Y | – | – | – | – | – | – | – | – |
-| Largest file through the file service | 32 MiB | 32 MiB | 32 MiB (4 GiB on the format) | 32 MiB | 32 MiB | 32 MiB | 32 MiB | 32 MiB | 32 MiB |
+| Largest file through the file service (to read: AuraFS files may be longer) | 32 MiB | 32 MiB | 32 MiB (4 GiB on the format) | 32 MiB | 32 MiB | 32 MiB | 32 MiB | 32 MiB | 32 MiB |
 
 Notes:
 

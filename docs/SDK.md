@@ -153,6 +153,7 @@ Each call below goes through the file service, under the same checks as everythi
 | Call | Does |
 |---|---|
 | `aurora_sdk::fs::read(path, max)` | Reads a whole file. |
+| `aurora_sdk::fs::File::open(path)` (1.5) | A file open for reading: `size()`, and `read_at(offset, buf)` for any part of it. It stays what it was when it was opened. Of a file of 256 KiB or more only the parts asked for are read, so it may be longer than fits in memory. |
 | `aurora_sdk::fs::write(path, bytes)` | Replaces a file atomically, so readers never see half of it. |
 | `aurora_sdk::fs::list(dir)` | Lists a folder. |
 | `aurora_sdk::fs::exists(path)` (1.4) | Whether there is something there that the app may see. |

@@ -14,7 +14,7 @@ impl Compression {
 // compressed inode turn a small disk read into an unbounded heap allocation.
 pub(crate) const MAX_LOGICAL: usize = 8 * 1024 * 1024;
 const RAW: u16 = 0x8000;
-const HEADER: usize = 6;
+pub(crate) const HEADER: usize = 6;
 const ZSTD_WINDOW: u64 = 128 * 1024;
 // Standard zstd magic, no content size/dictionary/checksum, 128 KiB window.
 const ZSTD_PREFIX: [u8; 6] = [0x28, 0xb5, 0x2f, 0xfd, 0, 0x38];
@@ -57,41 +57,53 @@ pub(crate) fn unpack(kind: Compression, bytes: &[u8], logical_len: usize) -> Res
     let mut out = vec![0; logical_len];
     let mut input = bytes;
     for chunk in out.chunks_mut(BLOCK) {
-        let header = input.get(..HEADER).ok_or(FsError::Corrupt)?;
-        let n = u16::from_le_bytes([header[0], header[1]]);
-        let stored = usize::from(n & !RAW);
-        if stored == 0 || stored > chunk.len() { return Err(FsError::Corrupt); }
-        let payload = input.get(HEADER..HEADER + stored).ok_or(FsError::Corrupt)?;
-        input = &input[HEADER + stored..];
-        if n & RAW != 0 {
-            if stored != chunk.len() { return Err(FsError::Corrupt); }
-            chunk.copy_from_slice(payload);
-        } else if stored >= chunk.len() {
-            return Err(FsError::Corrupt);
-        } else {
-            match kind {
-                Compression::Lz4 => {
-                    let size = lz4_flex::block::decompress_into(payload, chunk).map_err(|_| FsError::Corrupt)?;
-                    if size != chunk.len() { return Err(FsError::Corrupt); }
-                }
-                Compression::Zstd => {
-                    use ruzstd::io::Read;
-                    // Our encoder emits a single final zstd block per 4 KiB
-                    // chunk. Reject concatenated or multi-block input before
-                    // decoding, and never allocate the advertised huge window.
-                    if !zstd_chunk(payload, chunk.len()) { return Err(FsError::Corrupt); }
-                    let mut decoder = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(payload, ZSTD_WINDOW)
-                        .map_err(|_| FsError::Corrupt)?;
-                    decoder.read_exact(chunk).map_err(|_| FsError::Corrupt)?;
-                    if decoder.read(&mut [0]).map_err(|_| FsError::Corrupt)? != 0 || !decoder.into_inner().is_empty() {
-                        return Err(FsError::Corrupt);
-                    }
-                }
-                Compression::None => return Err(FsError::Corrupt),
-            }
-        }
-        if crc32(chunk).to_le_bytes() != header[2..6] { return Err(FsError::Corrupt); }
+        let (piece, rest) = input.split_at_checked(piece_len(input)?).ok_or(FsError::Corrupt)?;
+        unpack_piece(kind, piece, chunk)?;
+        input = rest;
     }
     if !input.is_empty() { return Err(FsError::Corrupt); }
     Ok(out)
+}
+
+/// The stored length of the piece that begins with `head`, header included. A piece is one block of the file.
+pub(crate) fn piece_len(head: &[u8]) -> Result<usize> {
+    let h = head.get(..HEADER).ok_or(FsError::Corrupt)?;
+    let stored = usize::from(u16::from_le_bytes([h[0], h[1]]) & !RAW);
+    if stored == 0 || stored > BLOCK { return Err(FsError::Corrupt); }
+    Ok(HEADER + stored)
+}
+
+/// Unpacks one whole `piece` into `chunk`, whose length it must have.
+pub(crate) fn unpack_piece(kind: Compression, piece: &[u8], chunk: &mut [u8]) -> Result<()> {
+    let (header, payload) = piece.split_at_checked(HEADER).ok_or(FsError::Corrupt)?;
+    let stored = payload.len();
+    if stored == 0 || stored > chunk.len() { return Err(FsError::Corrupt); }
+    if u16::from_le_bytes([header[0], header[1]]) & RAW != 0 {
+        if stored != chunk.len() { return Err(FsError::Corrupt); }
+        chunk.copy_from_slice(payload);
+    } else if stored >= chunk.len() {
+        return Err(FsError::Corrupt);
+    } else {
+        match kind {
+            Compression::Lz4 => {
+                let size = lz4_flex::block::decompress_into(payload, chunk).map_err(|_| FsError::Corrupt)?;
+                if size != chunk.len() { return Err(FsError::Corrupt); }
+            }
+            Compression::Zstd => {
+                use ruzstd::io::Read;
+                // Our encoder emits a single final zstd block per 4 KiB chunk. Reject concatenated or multi-block
+                // input before decoding, and never allocate the advertised huge window.
+                if !zstd_chunk(payload, chunk.len()) { return Err(FsError::Corrupt); }
+                let mut decoder = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(payload, ZSTD_WINDOW)
+                    .map_err(|_| FsError::Corrupt)?;
+                decoder.read_exact(chunk).map_err(|_| FsError::Corrupt)?;
+                if decoder.read(&mut [0]).map_err(|_| FsError::Corrupt)? != 0 || !decoder.into_inner().is_empty() {
+                    return Err(FsError::Corrupt);
+                }
+            }
+            Compression::None => return Err(FsError::Corrupt),
+        }
+    }
+    if crc32(chunk).to_le_bytes() != header[2..6] { return Err(FsError::Corrupt); }
+    Ok(())
 }

@@ -24,6 +24,8 @@
 //!   the service caps one write at 8 KiB, so a copy is the way to store a larger file in one go), KB/s.
 //! - `file.read.cold` and `file.read.warm` (the main suite, `perfbase read`): a large file mapped and every page
 //!   touched, right after `sync drop` emptied the block cache, then again (KB/s).
+//! - `file.part.cold` (`perfbase part`): 4000 bytes from the middle of that file, after another `sync drop`: opened,
+//!   read and closed.
 //! - `file.sync`: `sync` after a 4000-byte save (every volume flushed to its disk), the median of 9.
 //! - `reclaim`: giving back 8 MiB of touched anonymous memory (`munmap`), per page; `reclaim.mbps` the same as a
 //!   rate. The program's used-memory count must drop by all of it, or it is a problem.
@@ -335,18 +337,18 @@ fn main() -> i32 {
         }
         Some("exit") => return 0,
         Some("pong") => return pong(),
-        // `perfbase make <KiB>`, `perfbase read <bytes> <key>`, `perfbase clean`: a file `cold.dat` in the program's own
+        // `perfbase make <KiB>`, `perfbase read <bytes> <key>`, `perfbase part <offset> <key>`, `perfbase clean`: a file `cold.dat` in the program's own
         // folder (the only place it may write), written in 7000-byte appends (patterned, not zeros); then mapped
         // with every page touched, timing both and printing `perf: <key> N KB/s` (after `sync drop`, a read from
         // the disk itself: `file.read.cold`); then removed.
-        Some(op @ ("make" | "read" | "clean")) => {
+        Some(op @ ("make" | "read" | "part" | "clean")) => {
             let req = unsafe { &mut *core::ptr::addr_of_mut!(REQ) };
             let mut path = [0u8; 200];
             let mut p = own_folder(req, &mut path);
             path[p..p + 9].copy_from_slice(b"/cold.dat"); p += 9;
             let mut r = [0u8; 512];
             if op == "clean" { let _ = call_text(0x18, &[&path[..p]], req, &mut r); return 0; }
-            let Some(n) = a.next().and_then(|n| n.parse::<usize>().ok()) else { Line::new().s("usage: perfbase make <KiB> | read <bytes> <key> | clean").say(); return 2 };
+            let Some(n) = a.next().and_then(|n| n.parse::<usize>().ok()) else { Line::new().s("usage: perfbase make <KiB> | read <bytes> <key> | part <offset> <key> | clean").say(); return 2 };
             if op == "make" {
                 // Pseudo-random bytes (xorshift): a patterned file would be stored compressed in a few blocks, and
                 // a "cold" read would hardly touch the disk.
@@ -364,6 +366,29 @@ fn main() -> i32 {
                 return 0;
             }
             let key = a.next().unwrap_or("file.read.once");
+            // `perfbase part <offset> <key>`: 4000 bytes from there: the file opened, read and closed.
+            if op == "part" {
+                let per_us = calibrate();
+                let c0 = tsc();
+                let mut got = call_text(sysabi::CALL_OPEN, &[&path[..p], b"r"], req, &mut r);
+                let digits = |b: &[u8]| { let s = b.iter().position(u8::is_ascii_digit).unwrap_or(b.len()); (s, s + b[s..].iter().take_while(|c| c.is_ascii_digit()).count()) };
+                // The answer's text begins after the first zero byte: `ok <file> <size>`.
+                let text = r[..got].iter().position(|&c| c == 0).map_or(got, |z| z + 1);
+                let (s, e) = digits(&r[text..got]);
+                let mut id = [0u8; 12];
+                let k = (e - s).min(12);
+                id[..k].copy_from_slice(&r[text + s..text + s + k]);
+                let mut off = [0u8; 12];
+                let (mut v, mut at) = (n, 12);
+                loop { at -= 1; off[at] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+                let mut part = [0u8; 4200];
+                got = call_text(sysabi::CALL_FREAD, &[&id[..k], &off[at..], b"4000"], req, &mut part);
+                let _ = call_text(sysabi::CALL_CLOSE, &[&id[..k]], req, &mut r);
+                let us = ((tsc() - c0) / per_us).max(1);
+                if got < 4000 { Line::new().s("perf: ").s(key).s(": the file was not read").say(); return 1; }
+                Line::new().s("perf: ").s(key).s(" ").u(us).s(" us").say();
+                return 0;
+            }
             let Ok(path_s) = core::str::from_utf8(&path[..p]) else { return 1 };
             let per_us = calibrate();
             let (reads0, misses0) = (mem_stat(sysabi::STAT_BC_DEV_READS), mem_stat(sysabi::STAT_BC_MISSES));

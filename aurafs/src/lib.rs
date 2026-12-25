@@ -35,6 +35,7 @@ mod compression;
 pub mod cache;
 pub mod fde;
 pub use compression::Compression;
+mod held;
 mod sealed;
 mod sharing;
 
@@ -630,6 +631,10 @@ pub struct AuraFs<D: BlockDevice> {
     /// Attribute blocks, by block number (loaded at mount, like `ovf`).
     attr_map: BTreeMap<u32, Attrs>,
     sharing: Option<sharing::State>,
+    /// Files held open, by number, and the blocks kept for them (one bit each; empty while none is held).
+    holds: BTreeMap<u32, held::Held>,
+    kept: Vec<u8>,
+    last_hold: u32,
     clock: u64,
     /// Blocks written by the current operation, not yet on disk.
     pending: BTreeMap<u64, Vec<u8>>,
@@ -714,7 +719,7 @@ impl<D: BlockDevice> AuraFs<D> {
         if let Some(s) = &sharing { s.geometry.initialize(&mut dev)?; }
         let mut fs = Self {
             dev, bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], committed_bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], bitmap_dirty: BTreeSet::new(),
-            itable: vec![0u8; itable_blocks as usize * BLOCK], ovf: BTreeMap::new(), attr_map: BTreeMap::new(), sb, clock: now, sharing,
+            itable: vec![0u8; itable_blocks as usize * BLOCK], ovf: BTreeMap::new(), attr_map: BTreeMap::new(), sb, clock: now, sharing, holds: BTreeMap::new(), kept: Vec::new(), last_hold: 0,
             pending: BTreeMap::new(), io_failed: false, stats: JournalStats::default(), keys: BTreeMap::new(), sealed: Default::default(),
             changes: None, edit_changes: Vec::new(), changes_lost: false, move_cookie: 0,
         };
@@ -760,7 +765,7 @@ impl<D: BlockDevice> AuraFs<D> {
             None
         };
         sb.mounts += 1;
-        let mut fs = Self { dev, sb, committed_bitmap: bitmap.clone(), bitmap, bitmap_dirty: BTreeSet::new(), itable, ovf: BTreeMap::new(), attr_map: BTreeMap::new(), clock: now, sharing,
+        let mut fs = Self { dev, sb, committed_bitmap: bitmap.clone(), bitmap, bitmap_dirty: BTreeSet::new(), itable, ovf: BTreeMap::new(), attr_map: BTreeMap::new(), clock: now, sharing, holds: BTreeMap::new(), kept: Vec::new(), last_hold: 0,
                             pending: BTreeMap::new(), io_failed: false, stats: JournalStats { replayed: replayed as u32, ..Default::default() },
                             keys: BTreeMap::new(), sealed: Default::default(),
                             changes: None, edit_changes: Vec::new(), changes_lost: false, move_cookie: 0 };
@@ -797,7 +802,7 @@ impl<D: BlockDevice> AuraFs<D> {
     // ---- bitmap
     fn bit(&self, b: u32) -> bool { self.bitmap[b as usize / 8] & (1 << (b % 8)) != 0 }
     fn committed_bit(&self, b: u32) -> bool { self.committed_bitmap[b as usize / 8] & (1 << (b % 8)) != 0 }
-    fn available(&self, b: u32) -> bool { !self.bit(b) && !self.committed_bit(b) }
+    fn available(&self, b: u32) -> bool { !self.bit(b) && !self.committed_bit(b) && !self.is_kept(b) }
     fn set_bit(&mut self, b: u32, v: bool) {
         if self.bit(b) == v { return; }
         if self.sharing.is_some() && b >= self.sb.data_start && u64::from(b) < self.sb.total {
@@ -1594,7 +1599,7 @@ impl<D: BlockDevice> AuraFs<D> {
     /// Registers that `uid`'s Private files are stored encrypted.
     pub fn require_encryption(&mut self, uid: u32) { self.sealed.insert(uid); }
     pub fn unlock(&mut self, uid: u32, key: [u8; 32]) { self.sealed.insert(uid); self.keys.insert(uid, key); }
-    pub fn lock(&mut self, uid: u32) { if let Some(mut k) = self.keys.remove(&uid) { k.iter_mut().for_each(|b| *b = 0); } }
+    pub fn lock(&mut self, uid: u32) { self.unhold_sealed(uid); if let Some(mut k) = self.keys.remove(&uid) { k.iter_mut().for_each(|b| *b = 0); } }
     pub fn lock_all(&mut self) { let u: Vec<u32> = self.keys.keys().copied().collect(); for x in u { self.lock(x); } }
     pub fn key_of(&self, uid: u32) -> Option<[u8; 32]> { self.keys.get(&uid).copied() }
     /// Changes a node's owner (admin only).
@@ -1926,7 +1931,7 @@ impl<D: BlockDevice> AuraFs<D> {
         let mut blocks: Vec<u32> = n.extents.iter().flat_map(|e| e.start..e.start + e.len).collect();
         blocks.extend([n.overflow, n.attrs].into_iter().filter(|&b| b != 0));
         self.remove(c, path)?;
-        self.zero_free(blocks.into_iter())
+        self.zero_free(&blocks)
     }
 
     /// Overwrites every free data block, and the journal's copies of old metadata, with zeros (admin only).
@@ -1936,7 +1941,7 @@ impl<D: BlockDevice> AuraFs<D> {
         if self.sharing.is_some() { return Err(FsError::Unsupported); }
         self.commit()?;
         let free: Vec<u32> = (self.sb.data_start..self.sb.total as u32).filter(|&b| !self.bit(b) && !self.committed_bit(b)).collect();
-        let mut done = self.zero_free(free.into_iter())?;
+        let mut done = self.zero_free(&free)?;
         // The journal header says no transaction is open after a commit, so its data blocks are spare.
         let zero = vec![0u8; BLOCK];
         let js = u64::from(self.sb.journal_start);
@@ -1955,7 +1960,7 @@ impl<D: BlockDevice> AuraFs<D> {
         self.commit()?;
         let mut runs: Vec<(u64, u64)> = Vec::new();
         for b in self.sb.data_start..self.sb.total as u32 {
-            if self.bit(b) || self.committed_bit(b) { continue; }
+            if !self.available(b) { continue; }
             match runs.last_mut() {
                 Some((s, n)) if *s + *n == u64::from(b) => *n += 1,
                 _ => runs.push((u64::from(b), 1)),
@@ -1969,12 +1974,14 @@ impl<D: BlockDevice> AuraFs<D> {
         Ok((blocks, runs.len() as u64))
     }
 
-    fn zero_free(&mut self, blocks: impl Iterator<Item = u32>) -> Result<u64> {
+    /// (A file held open that has one of `blocks` is not held any longer.)
+    fn zero_free(&mut self, blocks: &[u32]) -> Result<u64> {
         if self.io_failed { return Err(FsError::Io); }
+        let blocks: Vec<u32> = blocks.iter().copied().filter(|&b| b >= self.sb.data_start && u64::from(b) < self.sb.total && !self.bit(b) && !self.committed_bit(b)).collect();
+        self.unhold(&blocks);
         let zero = vec![0u8; BLOCK];
         let mut n = 0;
         for b in blocks {
-            if b < self.sb.data_start || u64::from(b) >= self.sb.total || self.bit(b) || self.committed_bit(b) { continue; }
             self.dev.write_block(u64::from(b), &zero)?;
             n += 1;
         }
@@ -1995,6 +2002,7 @@ impl<D: BlockDevice> AuraFs<D> {
         // Decrypt everything first: a wrong old key changes nothing.
         let mut plain = Vec::with_capacity(files.len());
         for &ino in &files { let n = self.inode(ino)?; plain.push(self.read_plain(ino, &n)?); }
+        self.hold_key(uid, &old);
         self.keys.insert(uid, new_key);
         for (i, (&ino, body)) in files.iter().zip(&plain).enumerate() {
             let mut n = self.inode(ino)?;
@@ -2191,7 +2199,7 @@ impl<D: BlockDevice> AuraFs<D> {
     fn charge(&self, owner: u32, old: u64, new: u64) -> Result<()> {
         if new <= old { return Ok(()); }
         let Some(limit) = self.quota_limit(owner) else { return Ok(()) };
-        if self.owner_usage(owner).saturating_sub(old) + new > limit { return Err(FsError::Quota); }
+        if (self.owner_usage(owner) + self.kept_by(owner)).saturating_sub(old) + new > limit { return Err(FsError::Quota); }
         Ok(())
     }
 

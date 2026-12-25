@@ -475,7 +475,7 @@ Every disk except a RAM volume has a block cache in front of it (`aurafs::cache`
 
 A file read a second time came entirely from memory.
 
-Limits: NVMe reads one block per command, so read-ahead saves it no requests.
+Limits: IDE reads at most 16 blocks in one command, so a long read-ahead takes several.
 
 ### Asynchronous requests and the IO scheduler
 
@@ -1117,12 +1117,14 @@ service. ABI 1.11 adds four system-service requests that move raw bytes and noth
 | `CALL_FWRITE` (0xF6) | file, then raw bytes to the end of the request (at most 16 KiB) | `ok <total>` |
 | `CALL_CLOSE` (0xF7) | file, [`drop`] | `ok` |
 
-A read takes a snapshot of the file at open. A write collects the bytes and stores them in one piece at close, so a
-reader never sees half a file and a failed or dropped write stores nothing. Opening is checked as `read` (mode `r`)
+A file opened for reading stays what it was at that moment. On AuraFS a file of 256 KiB or more is held open and read
+in the parts asked for ("Files held open" in [AURAFS.md](AURAFS.md)); others are read whole at open. A write collects
+the bytes and stores them in one piece at close, so a reader never sees half a file and a failed or dropped write
+stores nothing. Opening is checked as `read` (mode `r`)
 or `put` (`w`, `a`): sphere and access lists, path limits, app permissions and prompts, System Integrity and other
 processes' exclusive locks; the store at close checks access, labels and locks again. A process holds at most 8
-open files of up to 32 MiB each, the kernel at most 64 MiB for everyone, and files a process leaves open are
-dropped when it ends. The code is `aush/src/files.rs` (host-tested) with the glue in `serve` in `calls.rs`.
+open files. Those kept in memory are at most 32 MiB each and 64 MiB for everyone; held ones take none and may be
+longer. Files a process leaves open are dropped when it ends. The code is `aush/src/files.rs` (host-tested) with the glue in `serve` in `calls.rs`.
 
 Labels follow the data. Each process has a read level, the highest label it has opened for reading, and it may
 not store into a file of a lower level for the rest of its life. Where `dup`, `move` and `unpack` checked one

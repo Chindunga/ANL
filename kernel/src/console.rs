@@ -27,6 +27,8 @@ pub(crate) static APP_DENIALS: AtomicU32 = AtomicU32::new(0);
 /// user-mode Aura Shell process (`/bin/aush`); everything else the desktop
 /// needs (Files, Find, Settings) is answered by the kernel session.
 pub(crate) struct Console { pub(crate) s: Sess, pub(crate) queue: VecDeque<String>, pub(crate) shell: u32, pub(crate) fresh_cwd: bool, pub(crate) player: Option<player::Playback>,
+    /// The file on its way to the decoder with this pid, and how far it came.
+    pub(crate) feed: Option<(u32, aush::files::Data, usize)>,
     pub(crate) resource: telemetry::Recorder, pub(crate) ram_total: u64, pub(crate) ram_fixed: u64, pub(crate) shell_restarts: apppkg::Restarts, pub(crate) init_restarts: apppkg::Restarts,
     /// App calls held while the person at the screen decides (the app waits in its call).
     pub(crate) pending: VecDeque<Pending>,
@@ -391,19 +393,61 @@ impl Provider for Console {
             let st = self.s.fs.stat(&c, &abs).map_err(|e| String::from(e.as_str()))?;
             if st.size > media::native::MAX_FILE as u64 { return Err(String::from("native video input exceeds 24 MiB")); }
         }
-        let bytes = self.s.fs.read_file(&c, &abs).map_err(|e| String::from(e.as_str()))?;
-        let size = bytes.len();
         let Some((_, image)) = PROGRAMS.iter().find(|(n, _)| *n == "mediad") else { return Err(String::from("the media decoder is not installed")) };
         if let Some(h) = self.s.host.hw.hda.as_mut() {
             if let Some(l) = runtime_pm::hda_wake(h) { serial::write_line(&l); }
             if h.running() { h.stop(); }
         }
-        let pb = player::Playback::open(&abs, bytes, image, self.s.host.hw.hda.as_mut())?;
+        // A long file is held and brought to the decoder in parts (`feed_player`), so the desktop goes on.
+        let size = self.s.fs.stat(&c, &abs).map_err(|e| String::from(e.as_str()))?.size;
+        let held = if size < aush::files::IN_PARTS_FROM { Err(aurafs::FsError::Unsupported) } else { self.s.fs.hold(&c, &abs) };
+        let (size, data) = match held {
+            Ok(h) => (h.size, aush::files::Data::Held(h)),
+            Err(aurafs::FsError::Unsupported) => { let d = self.s.fs.read_file(&c, &abs).map_err(|e| String::from(e.as_str()))?; (d.len() as u64, aush::files::Data::Whole(d)) }
+            Err(e) => return Err(String::from(e.as_str())),
+        };
+        let pb = match player::Playback::open(&abs, size, image, self.s.host.hw.hda.as_mut()) {
+            Ok(pb) => pb,
+            Err(e) => { self.let_go(data); return Err(e); }
+        };
+        if let Some((_, old, _)) = self.feed.replace((pb.pid(), data, 0)) { self.let_go(old); }
         serial::write_line(&format!("[ ok ] player: decoding in mediad (pid {}, uid {}, console/memory/messages only); it reads {} ({} KiB) while the desktop goes on", pb.pid(), player::MEDIA_UID, abs, size / 1024));
         // The details follow once mediad has read the file (`media_info_of`, from the event loop).
         let info = aurora_gfx::provider::MediaInfo { title: String::from(abs.rsplit('/').next().unwrap_or("")), video: String::from("Opening..."), audio: String::new(), output: String::new(), dur_ms: 0 };
         self.player = Some(pb);
         Ok(info)
+    }
+}
+
+/// Read of a file and handed to the decoder at a time.
+const FEED_PART: usize = 256 << 10;
+
+impl Console {
+    fn let_go(&mut self, d: aush::files::Data) { if let aush::files::Data::Held(h) = d { self.s.fs.release(h); } }
+
+    /// Brings the next parts of the file the Player opens to its decoder, for one tick at most: a long file read in one go
+    /// would keep the desktop waiting.
+    pub(crate) fn feed_player(&mut self) {
+        let Some((pid, data, mut at)) = self.feed.take() else { return };
+        // Closed meanwhile, or another file was opened.
+        let Some(mut pb) = self.player.take_if(|p| p.pid() == pid && p.opening()) else { self.let_go(data); return };
+        let t0 = arch::idt::TICKS.load(Ordering::Relaxed);
+        let done = loop {
+            let read;
+            let part = match &data {
+                aush::files::Data::Whole(d) => &d[at..(at + FEED_PART).min(d.len())],
+                aush::files::Data::Held(h) => match self.s.fs.held_read(h, at as u64, FEED_PART) {
+                    Ok(b) => { read = b; &read[..] }
+                    Err(e) => { pb.fail(format!("it cannot be read: {}", e.as_str())); break true; }
+                },
+            };
+            if part.is_empty() || !pb.fill(at, part) { pb.fail(String::from("the file could not be handed to the decoder")); break true; }
+            at += part.len();
+            if at >= pb.size { pb.go(); break true; }
+            if arch::idt::TICKS.load(Ordering::Relaxed) != t0 { break false; }
+        };
+        self.player = Some(pb);
+        if done { self.let_go(data); } else { self.feed = Some((pid, data, at)); }
     }
 }
 
