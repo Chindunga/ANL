@@ -3931,7 +3931,7 @@ def hardening_smoke():
             if not any("harden_selftest" in v or "__security_check_cookie" in v for v in names.values()): failures.append(f"the kernel's report does not lead to the overrun: {list(names.values())}")
         except (SystemExit, ValueError) as e: failures.append(f"the kernel's report could not be read: {e}")
         # The second in a row, the third, whose report goes wrong half way, and then it stays stopped.
-        q.run("put /var/log/crash/0000-old-7.core once open to everyone", r"out: wrote", 10)
+        q.run(f"put {path[:-len('-kernel.txt')]}-old-7.core once open to everyone", r"out: wrote", 10)   # the oldest go when there are many
         n = q.mark(); q.type("kselftest cfi")
         if not wait_for(r"kernel control-flow integrity violation", n, 30):
             failures.append("kernel KCFI did not stop a wrongly typed call")
