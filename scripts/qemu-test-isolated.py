@@ -4357,41 +4357,41 @@ def ipv6_smoke():
         # DHCP server is told, the link is asked whether the name is free, and who asks from here gets the address.
         peer = link.names = mdnspeer.Peer(link)
         q.run("config", r"out:   discoverable off")
-        peer.ask("aurora.local", sport=40000); time.sleep(1)
+        peer.ask("testbox.local", sport=40000); time.sleep(1)
         if peer.heard: failures.append(f"ipv6: the name was said before anybody allowed it: {peer.heard}")
         n = q.mark(); q.run("config set discoverable on", r"out: [^\n]*asked configd to set discoverable to on")
         require(r"config: discoverable on \(from configd\)", n, 10)
-        require(r"mdns: others on the network find this computer as aurora\.local", n, 20)
-        q.run("net", r"out:   name     aurora\.local")
-        heard = [h for h in peer.heard if h[3] == "aurora.local"]
-        if [h[:5] for h in heard if h[0] == "4"][:3] != [("4", "ask", mdnspeer.GROUP, "aurora.local", "ANY")] * 3 or not peer.wait(lambda h: h[:6] == ("4", "say", mdnspeer.GROUP, "aurora.local", "A", 120) and h[6] == "10.0.2.15"):
+        require(r"mdns: others on the network find this computer as testbox\.local", n, 20)
+        q.run("net", r"out:   name     testbox\.local")
+        heard = [h for h in peer.heard if h[3] == "testbox.local"]
+        if [h[:5] for h in heard if h[0] == "4"][:3] != [("4", "ask", mdnspeer.GROUP, "testbox.local", "ANY")] * 3 or not peer.wait(lambda h: h[:6] == ("4", "say", mdnspeer.GROUP, "testbox.local", "A", 120) and h[6] == "10.0.2.15"):
             failures.append(f"ipv6: the name was not asked for three times and then said: {peer.heard}")
         if not peer.wait(lambda h: h[0] == "6" and h[1] == "say" and h[4] == "AAAA" and h[6].startswith("2001:db8:1:0:")): failures.append(f"ipv6: the name was not said over IPv6: {peer.heard}")
-        if set(peer.hostnames) != {"aurora"}: failures.append(f"ipv6: the DHCP server was told the names {peer.hostnames}")
-        peer.ask("AURORA.local", qid=0x1234, sport=40000)
-        if not peer.wait(lambda h: h[1:7] == ("say", mdnspeer.IP, "aurora.local", "A", 10, "10.0.2.15")): failures.append(f"ipv6: no answer to a question from an ordinary port: {peer.heard}")
+        if set(peer.hostnames) != {"testbox"}: failures.append(f"ipv6: the DHCP server was told the names {peer.hostnames}")
+        peer.ask("TESTBOX.local", qid=0x1234, sport=40000)
+        if not peer.wait(lambda h: h[1:7] == ("say", mdnspeer.IP, "testbox.local", "A", 10, "10.0.2.15")): failures.append(f"ipv6: no answer to a question from an ordinary port: {peer.heard}")
         # One from another network is none of its business, though it comes over this link.
-        peer.heard.clear(); peer.ask("aurora.local", sport=40001, src="192.0.2.9"); peer.ask("aurora.local", sport=40002)
+        peer.heard.clear(); peer.ask("testbox.local", sport=40001, src="192.0.2.9"); peer.ask("testbox.local", sport=40002)
         if not peer.wait(lambda h: h[1] == "say" and h[-1] == 40002): failures.append(f"ipv6: a second question got no answer: {peer.heard}")
         # Another machine says that the name is its: it is asked, answers, and this one goes on under another name.
-        n = q.mark(); peer.have["aurora.local"] = mdnspeer.IP; peer.say("aurora.local")
-        require(r"mdns: another machine is aurora\.local already", n, 20)
-        require(r"mdns: others on the network find this computer as aurora-2\.local", n, 20)
-        q.run("net", r"out:   name     aurora-2\.local")
+        n = q.mark(); peer.have["testbox.local"] = mdnspeer.IP; peer.say("testbox.local")
+        require(r"mdns: another machine is testbox\.local already", n, 20)
+        require(r"mdns: others on the network find this computer as testbox-2\.local", n, 20)
+        q.run("net", r"out:   name     testbox-2\.local")
         # Names of others are asked for here, and never of a DNS server.
         peer.have["den.local"] = "10.0.2.78"; link.queries.clear()
         q.run("net dns Den.local", r"out:   address  10\.0\.2\.78")
-        q.run("net dns aurora-2.local", r"out:   address  10\.0\.2\.15")
+        q.run("net dns testbox-2.local", r"out:   address  10\.0\.2\.15")
         q.run("net dns nobody.local", r"out: [^\n]*no machine on the network answers to nobody\.local", 15)
         if link.queries: failures.append(f"ipv6: a DNS server was asked for a name of the link: {link.queries}")
         # Switched off: goodbye, and silence. Then on again, for the rest of this.
         n = q.mark(); peer.heard.clear(); q.run("config set discoverable off", r"out: [^\n]*asked configd to set discoverable to off")
         require(r"config: discoverable off \(from configd\)", n, 10)
-        if not peer.wait(lambda h: h[1:6] == ("say", mdnspeer.GROUP, "aurora-2.local", "A", 0)): failures.append(f"ipv6: no goodbye for the name when it was switched off: {peer.heard}")
-        peer.heard.clear(); peer.ask("aurora-2.local", sport=40003); time.sleep(2)
+        if not peer.wait(lambda h: h[1:6] == ("say", mdnspeer.GROUP, "testbox-2.local", "A", 0)): failures.append(f"ipv6: no goodbye for the name when it was switched off: {peer.heard}")
+        peer.heard.clear(); peer.ask("testbox-2.local", sport=40003); time.sleep(2)
         if peer.heard or peer.bad: failures.append(f"ipv6: said without a name {peer.heard}, wrong packets {peer.bad}")
         peer.have.clear(); n = q.mark(); q.run("config set discoverable on", r"out: [^\n]*asked configd to set discoverable to on")
-        require(r"mdns: others on the network find this computer as aurora\.local", n, 20)
+        require(r"mdns: others on the network find this computer as testbox\.local", n, 20)
         # A second router with its own network: addresses in both, and connections to each come from its own.
         n = q.mark(); link.advertise(second=True)
         require(r"ipv6: router fe80::67 advertised", n, 20)
@@ -4440,10 +4440,10 @@ def ipv6_smoke():
             gone = [x for x in link.dhcp if x[0] == 8]
             if len(gone) != 1 or gone[0][1] != "2001:db8:9::101" or not gone[0][2].startswith("fe80::"):
                 failures.append(f"ipv6: {cmd}: the DHCPv6 server was not given its address back once: {link.dhcp}")
-            if not peer.wait(lambda h: h[1:6] == ("say", mdnspeer.GROUP, "aurora.local", "A", 0), 2): failures.append(f"ipv6: {cmd}: no goodbye for the computer's name: {peer.heard}")
+            if not peer.wait(lambda h: h[1:6] == ("say", mdnspeer.GROUP, "testbox.local", "A", 0), 2): failures.append(f"ipv6: {cmd}: no goodbye for the computer's name: {peer.heard}")
             if cmd != "power":
                 require(r"ipv6: address 2001:db8:9::101/128 from the DHCPv6 server", n, 60)
-                require(r"mdns: others on the network find this computer as aurora\.local", n, 20)
+                require(r"mdns: others on the network find this computer as testbox\.local", n, 20)
         if peer.bad: failures.append(f"ipv6: wrong multicast DNS packets: {peer.bad}")
         if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("ipv6: [fail] in the serial log")
     finally:
