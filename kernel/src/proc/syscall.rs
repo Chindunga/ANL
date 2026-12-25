@@ -486,7 +486,7 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
             let ticks = TICKS.load(Ordering::Relaxed);
             f.rax = match f.rdi {
                 sysabi::CLOCK_MONOTONIC_MS => ticks * 10,
-                sysabi::CLOCK_UNIX_S => BOOT_UNIX.load(Ordering::Relaxed) + ticks / 100,
+                sysabi::CLOCK_UNIX_S => unix_at(ticks),
                 _ => Errno::Inval.ret(),
             };
             rsp

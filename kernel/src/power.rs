@@ -341,6 +341,7 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     let vga = !fb.shadow && restore_display(&s.host.hw.pci, fb.w, fb.h, fb.stride);
     // The timer stood still meanwhile.
     crate::rtc::follow_chip(true);
+    crate::timeport::slept();
     let slept = (cmos_secs() + 86_400 - t_sleep) % 86_400;
     let reason = if sts & (1 << 10) != 0 { "RTC alarm" } else if sts & (1 << 8) != 0 { "power button" } else { "wake event" };
     LAST_WAKE.store(if sts & (1 << 10) != 0 { crate::pwrport::ipc::WAKE_SRC_RTC } else if sts & (1 << 8) != 0 { crate::pwrport::ipc::WAKE_SRC_BUTTON } else { crate::pwrport::ipc::WAKE_SRC_UNKNOWN }, Ordering::Relaxed);

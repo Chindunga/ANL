@@ -64,7 +64,7 @@ fn the_print_sheet_lists_printers_and_prints_with_the_persons_rights() {
     assert_eq!(s.host.jobs.len(), 1);
 
     // An encrypted printer: nothing goes to it before its certificate is trusted, by an admin who typed it.
-    let mut print = |s: &mut Session<RamDisk, PrintHost>, admin: bool, a: &[&str]| {
+    let print = |s: &mut Session<RamDisk, PrintHost>, admin: bool, a: &[&str]| {
         let c = Cred { admin, ..s.cred() };
         let mut out = Vec::new();
         s.print_call(&c, a, &mut out);
@@ -863,6 +863,35 @@ impl Host for ClockHost {
     fn mem(&self) -> MemInfo { MemInfo { heap_used: 1 << 20, heap_total: 64 << 20, phys: 900 << 20 } }
     fn sys(&self) -> Vec<(String, String)> { std::vec![("kernel".into(), "test".into())] }
     fn boot_log(&self) -> Vec<String> { std::vec!["[ ok ] boot".into()] }
+}
+
+#[test]
+fn the_clock_is_set_by_an_administrator() {
+    pub struct Settable(Vec<(u64, String)>);
+    impl Host for Settable {
+        fn uptime_ms(&self) -> u64 { 0 }
+        fn zone(&self) -> aurora_gfx::intl::zones::Zone { aurora_gfx::intl::zones::find("Europe/Berlin").unwrap() }
+        fn clock_text(&self) -> String { "noon".into() }
+        fn mem(&self) -> MemInfo { MemInfo { heap_used: 0, heap_total: 0, phys: 0 } }
+        fn sys(&self) -> Vec<(String, String)> { Vec::new() }
+        fn boot_log(&self) -> Vec<String> { Vec::new() }
+        fn clock_set(&mut self, unix: u64, who: &str) -> Result<(), String> { self.0.push((unix, who.into())); Ok(()) }
+    }
+    let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
+    seed::populate_fixture(&mut fs).unwrap();
+    let mut s = Session::new(fs, Settable(Vec::new()), "admin");
+    assert!(text(&s.exec("clock")).contains("noon"));
+    assert!(text(&s.exec("clock set 2026-12-25 18:20")).contains("clock: set to 2026-12-25 18:20"));
+    assert!(text(&s.exec("timedatectl set 2026-07-01 9:05:07")).contains("set to"));
+    assert_eq!(s.host.0, [(1_798_219_200, "admin".into()), (1_782_889_507, "admin".into())]);
+    for bad in ["2026-02-29 12:00", "2026-12-25 24:00", "2026-12-25 12", "2026-12 12:00", "26-12-25-1 12:00", "2026-12-25 12:00:00:0", "2026-+2-25 12:00", "x y", "2026-12-25 :"] {
+        assert!(text(&s.exec(&format!("clock set {bad}"))).contains("is no date and time"), "{bad}");
+    }
+    assert!(text(&s.exec("clock set 2026-12-25")).contains("usage: clock"));
+    assert!(text(&s.exec("clock sync")).contains("cannot be set"));
+    assert!(text(&s.exec("become alice 1111")).contains("signed in as alice"));
+    for not in ["clock set 2026-12-25 18:20", "clock sync"] { assert!(text(&s.exec(not)).contains("needs an admin"), "{not}"); }
+    assert_eq!(s.host.0.len(), 2);
 }
 
 #[test]

@@ -7,7 +7,7 @@ use crate::region::{self, PAGE};
 const TAKES_MS: u64 = 5000;
 const LOOK_MS: u64 = 200;
 /// How long the network may take to say what others find the computer by: it asks first whether the name is free, which
-/// is again a question for each name another machine has.
+/// is again a question for each name another machine has. A server that is asked for the time has as long.
 const NAMED_MS: u64 = 15_000;
 
 impl Desktop {
@@ -15,12 +15,18 @@ impl Desktop {
     pub(super) fn refresh_region(&mut self, p: &mut dyn Provider) {
         let s = &mut self.settings.region;
         s.found_as.clear();
+        s.clock_set.clear();
+        s.clock_trouble.clear();
         for (k, v) in p.config() {
             match k.as_str() {
                 "hostname" => s.hostname = v,
                 "timezone" => s.zone = v,
                 "discoverable" => s.shared = v == "on",
                 "found-as" => s.found_as = v,
+                "network-time" => s.net_clock = v == "on",
+                "time-server" => s.server = v,
+                "clock-set" => s.clock_set = v,
+                "clock-trouble" => s.clock_trouble = v,
                 "now" => s.now = v.parse().unwrap_or(0),
                 _ => {}
             }
@@ -72,7 +78,7 @@ impl Desktop {
         let s = &mut self.settings.region;
         s.ok = has;
         let msg = match (has, key) {
-            (true, "discoverable") => { s.net = Some((now + NAMED_MS, now)); String::new() }
+            (true, "discoverable" | "network-time") => { s.net = Some((now + NAMED_MS, now)); String::new() }
             (true, "timezone") => { s.query.clear(); format!("The time zone is {} now.", value.replace('_', " ")) }
             (true, _) => {
                 s.name = None;
@@ -89,16 +95,20 @@ impl Desktop {
         true
     }
 
-    /// The network finds out whether the name is free: what it says is shown when it says it.
+    /// The network finds out whether the name is free, and what time it is: what it says is shown when it says it.
     fn region_named(&mut self, now: u64, p: &mut dyn Provider) -> bool {
         let Some((until, _)) = self.settings.region.net.take_if(|n| now >= n.1) else { return false };
-        let name = p.config().into_iter().find(|(k, _)| k == "found-as").map_or(String::new(), |k| k.1);
+        let all = p.config();
+        let now_is = |key: &str| all.iter().find(|(k, _)| k == key).map_or(String::new(), |k| k.1.clone());
+        let (name, set, trouble) = (now_is("found-as"), now_is("clock-set"), now_is("clock-trouble"));
         let s = &mut self.settings.region;
         // Without the page nobody looks.
         if now < until && self.settings.page == PAGE { s.net = Some((until, now + LOOK_MS * 2)); }
-        if name == s.found_as { return false; }
-        self.trace.push(if name.is_empty() { String::from("region: no name on the network") } else { format!("region: found as {}", name) });
-        s.found_as = name;
+        if name != s.found_as {
+            self.trace.push(if name.is_empty() { String::from("region: no name on the network") } else { format!("region: found as {}", name) });
+            s.found_as = name;
+        } else if (&set, &trouble) == (&s.clock_set, &s.clock_trouble) { return false; }
+        (s.clock_set, s.clock_trouble) = (set, trouble);
         self.mark_content(App::Settings);
         true
     }
@@ -122,6 +132,7 @@ impl Desktop {
         else if region::name_rect(r.w).contains(lx, ly) { self.region_focus(NAME, true); self.mark_content(App::Settings); }
         else if region::rename_rect(r.w).contains(lx, ly) { self.region_rename(p); }
         else if region::share_rect(r.w).contains(lx, ly) { let to = if self.settings.region.shared { "off" } else { "on" }; self.region_ask("discoverable", String::from(to), p); }
+        else if region::clock_rect(r.w).contains(lx, ly) { let to = if self.settings.region.net_clock { "off" } else { "on" }; self.region_ask("network-time", String::from(to), p); }
         else if region::search_rect(r.w).contains(lx, ly) { self.region_focus(SEARCH, true); self.mark_content(App::Settings); }
         else if let Some(slot) = (0..region::capacity(r.h)).find(|&k| region::row_rect(r.w, k).contains(lx, ly)) { self.region_take(self.settings.region.top + slot, p); }
     }

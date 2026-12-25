@@ -12,10 +12,11 @@
 //! its own path limits allow that and nothing else.
 //!
 //! configd is the one authority for the system's settings (docs/DAEMONS.md): `hostname`, `locale`,
-//! `timezone` and `discoverable` (whether others on the network may find the computer by its name). Their values are
+//! `timezone`, `discoverable` (whether others on the network may find the computer by its name), `network-time` (whether the
+//! network sets the clock) and `time-server` (which server says what time it is). Their values are
 //! checked (a host name of letters, digits and dashes; a locale the system has; a time zone `UTC`, `UTC+H`, `UTC-H[:MM]`
-//! or a name such as `Europe/Berlin`; `on` or `off`), and the system applies them from configd: when it is ready and after
-//! every change it writes `configd: apply <key> <value>`, which the kernel reads from initd's configd only. The
+//! or a name such as `Europe/Berlin`; `on` or `off`; a name or address, with a port or not), and the system applies them
+//! from configd: when it is ready and after every change it writes `configd: apply <key> <value>`, which the kernel reads from initd's configd only. The
 //! shell's `locale` and `config set` reach configd through the kernel (messages from pid 0, `set` only).
 #![no_std]
 #![no_main]
@@ -32,7 +33,7 @@ entry!(main);
 fn key_ok(k: &str) -> bool { !k.is_empty() && k.len() <= 24 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') }
 
 /// The settings the system applies, with their defaults.
-const SYSTEM: [(&str, &str); 4] = [("hostname", "aurora"), ("locale", "en-GB"), ("timezone", "UTC+2"), ("discoverable", "off")];
+const SYSTEM: [(&str, &str); 6] = [("hostname", "aurora"), ("locale", "en-GB"), ("timezone", "UTC+2"), ("discoverable", "off"), ("network-time", "off"), ("time-server", "time.cloudflare.com")];
 
 /// Is `v` a value the system can apply for `k`? Other keys take any value.
 fn value_ok(k: &str, v: &str) -> bool {
@@ -40,7 +41,8 @@ fn value_ok(k: &str, v: &str) -> bool {
         "hostname" => !v.is_empty() && v.len() <= 32 && !v.starts_with('-') && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
         "locale" => gfx::intl::find(v).is_some_and(|l| l.tag == v),
         "timezone" => gfx::intl::zones::find(v).is_some(),
-        "discoverable" => matches!(v, "on" | "off"),
+        "discoverable" | "network-time" => matches!(v, "on" | "off"),
+        "time-server" => netproto::ntp::server(v).is_some(),
         _ => true,
     }
 }

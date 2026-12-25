@@ -2509,14 +2509,14 @@ def services_smoke():
     powered_off = False
     try:
         require(r"\[ ok \] initd: service manager started as pid 1 \(user system, uid 901\)")
-        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 22 units, start order: ", r"devd\[\d+\]: ready; decides restarts for drivers started after boot", r"setup: running \(pid \d+\) -> done",
+        for pat in [r"initd\[1\]: supervising as uid 901", r"initd: 23 units, start order: ", r"devd\[\d+\]: ready; decides restarts for drivers started after boot", r"setup: running \(pid \d+\) -> done",
                     r"echod: idle -> starting", r"echod\[\d+\]: ready", r"echod: starting \(pid \d+\) -> running",
                     r"echod: init admitted pid \d+", r'echoc\[\d+\]: reply "echo: hello"', r"echoc: running \(pid \d+\) -> done",
                     r"echoc\[\d+\]: refused: not-permitted", r"nosy: running \(pid \d+\) -> failed",
                     r"flaky: running \(pid \d+\) -> backoff", r"flaky: \S+ [^\n]*-> failed", r"waiter: [^\n]*-> blocked",
                     # The timed job: waits 2 s, runs, waits for the next run 4 s after the last start, runs again.
                     # The daemon tree: notifyd and logd first, configd after them, then the client that checks it.
-                    r"notifyd\[\d+\]: ready", r"logd\[\d+\]: ready", r"configd\[\d+\]: ready, 4 keys; notifyd connected, logd connected",
+                    r"notifyd\[\d+\]: ready", r"logd\[\d+\]: ready", r"configd\[\d+\]: ready, 6 keys; notifyd connected, logd connected",
                     r"daemonc: watching config.hostname ok", r"daemonc: hostname starts as aurora ok", r"daemonc: configd took the change ok",
                     r"daemonc: notifyd told the watcher ok", r"daemonc: hostname reads back ok", r"daemonc: a malformed request is refused ok",
                     r"logd: \[\d+ ms\] pid \d+: configd: hostname set by pid \d+", r"daemonc: logd has configd's change and this line ok",
@@ -6130,6 +6130,101 @@ def uaccess_smoke():
         q.quit()
 
 
+def clock_smoke():
+    """The clock: the machine starts with a wrong one, an administrator sets it by hand, then a server on the network does
+    (scripts/ntpserver.py), and servers that are wrong do not. The clock chip and the files follow."""
+    import calendar, json
+    sys.path.insert(0, "scripts"); import ntpserver
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m: raise RuntimeError(f"clock workflow did not reach {pat!r}")
+        return m
+    disk = "target/clock-root.img"
+    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    server = ntpserver.Server()
+    at = f"10.0.2.2:{server.port}"
+    q = Qemu("clock", DISK=disk, RTC="2026-03-01T10:00:00")
+    def shown():
+        """The clock in the shell, in seconds since 1970, less the host's. The settings' zone is UTC+2."""
+        n = q.mark(); q.type("clock")
+        m = require(r"out:   now      (\d+)-(\d+)-(\d+) (\d+):(\d+):(\d+) \(UTC\+2\)", n, 20)
+        return calendar.timegm(tuple(map(int, m.groups()))) - 7200 - time.time()
+    def chip():
+        m = re.search(r"\{[^}]*tm_year[^}]*\}", q.mon("qom-get /machine rtc-time", 0.5))
+        t = json.loads(m.group(0))
+        return calendar.timegm((t["tm_year"] + 1900, t["tm_mon"] + 1, t["tm_mday"], t["tm_hour"], t["tm_min"], t["tm_sec"]))
+    def right(what):
+        off, c = shown(), chip()
+        if abs(off) > 3: failures.append(f"clock: {what}: the clock is {off:.1f} s off")
+        if abs(c - time.time()) > 3: failures.append(f"clock: {what}: the chip is {c - time.time():.1f} s off")
+    try:
+        require(r"\[ ok \] clock: timed \(pid \d+, uid 910, console/memory/messages/network only\) started by initd", 0, 240)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home(); signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        n = q.mark(); q.run("clock", r"out:   now      2026-03-01 12:\d\d:\d\d \(UTC\+2\)")
+        for pat in [r"out:   set      by the computer's own clock", r"out:   network  does not set the clock"]: require(pat, n, 5)
+        q.run("clock set 2028-02-29 23:59:30", r"out: [^\n]*setting it needs an admin")
+        q.run("clock sync", r"out: [^\n]*setting it needs an admin")
+        q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
+        # By hand, to a leap day: the clock, the chip (which keeps UTC), files and the audit log.
+        q.run("clock set 2001-01-01 00:00", r"out: [^\n]*the clock goes from 2026 to 2099")
+        n = q.mark(); q.run("clock set 2028-02-29 23:58:30", r"out: [^\n]*clock: set to 2028-02-29 23:58:30")
+        require(r"\[ ok \] clock: set 730 days forward by admin, to within 1 s", n, 20)
+        late = chip() - calendar.timegm((2028, 2, 29, 21, 58, 30))
+        if not 0 <= late <= 20: failures.append(f"clock: the chip is {late} s from 2028-02-29 21:58:30 UTC")
+        q.run("time", r"out: 2028-02-29 23:5\d|out: 2028-03-01 00:0\d")
+        q.run("put ~/dated.txt then", r"out: wrote"); q.run("info ~/dated.txt", r"out: [^\n]*2028-0[23]-")
+        q.run("audit 5", r"out: [^\n]*admin +clock set 730 days forward by admin")
+        # Nobody was asked for the time so far. Now the server is.
+        if server.asked: failures.append("clock: a server was asked before anybody allowed it")
+        q.run(f"config set time-server {at}", r"out: [^\n]*asked configd to set time-server"); require(r"config: time-server " + re.escape(at), n, 20)
+        n = q.mark(); q.run("config set network-time on", r"out: [^\n]*asked configd to set network-time to on")
+        m = require(r"\[ ok \] clock: set \d+ days back by " + re.escape(at) + r", to within (\d+) ms", n, 30)
+        print("  " + m.group(0))
+        right("set by the network")
+        if len(server.asked) != 2: failures.append(f"clock: {len(server.asked)} questions for one round, not 2")
+        nonces = {p[40:] for _, p in server.asked}
+        for _, p in server.asked:
+            if len(p) != 48 or p[0] != 0x23 or any(p[1:40]): failures.append(f"clock: a question tells more than it must: {p.hex()}")
+        if len(nonces) != len(server.asked): failures.append("clock: two questions are the same")
+        n = q.mark(); q.run("clock", r"out:   set      by " + re.escape(at) + r", [^\n]* ago, to within \d+ ms")
+        require(r"out:   network  " + re.escape(at) + r", asked again in [5-7]\d min", n, 5)   # an hour, give or take an eighth
+        q.run("clock set 2028-02-29 23:59:30", r"out: [^\n]*the network sets the clock; `config set network-time off` comes first")
+        q.run("audit 5", r"out: [^\n]*time +clock set \d+ days back by " + re.escape(at))
+        # Asked for by hand it goes out again, though not at once after the last round.
+        time.sleep(15); n = q.mark(); before = len(server.asked); q.run("clock sync", r"out: [^\n]*the server is asked")
+        end = time.time() + 20
+        while len(server.asked) < before + 2 and time.time() < end: time.sleep(0.2)
+        if len(server.asked) != before + 2: failures.append("clock: `clock sync` did not ask the server")
+        # Servers that are wrong: what is wrong is said once, and the clock stays.
+        for mode, said in [("silent", "it does not answer"), ("forged", "it does not answer"), ("busy", "it wants to be asked less often"), ("unset", "it does not know the time"), ("torn", "its answers do not agree")]:
+            q.run("config set network-time off", r"config: network-time off"); time.sleep(0.5)
+            server.mode = mode; before = len(server.asked)
+            n = q.mark(); q.run("config set network-time on", r"config: network-time on")
+            require(r"\[warn\] clock: " + re.escape(at) + ": " + said + "; the clock stays as it is", n, 40)
+            q.run("clock", r"out:   network  " + re.escape(at) + ": " + said + "; asked again in ")
+            if mode == "busy" and len(server.asked) != before + 1: failures.append(f"clock: a server that wants fewer questions was asked {len(server.asked) - before} times")
+        q.run("config set network-time off", r"config: network-time off"); time.sleep(0.5)
+        server.mode = "old"; n = q.mark(); q.run("config set network-time on", r"config: network-time on")
+        require(r"\[warn\] clock: " + re.escape(at) + r" says it is 1999-\d\d-\d\d, which it cannot be; the clock stays as it is", n, 40)
+        right("after the wrong servers")
+        # Settings > Region shows it. Then the machine starts again: the setting is kept, and the chip was right.
+        server.mode = "good"
+        q.run("config set network-time off", r"config: network-time off"); time.sleep(0.5)
+        n = q.mark(); q.run("config set network-time on", r"config: network-time on"); time.sleep(6)
+        q.run("open Settings", r"frame:"); time.sleep(1)
+        q.click(380 + 717, 84 + 64); time.sleep(1.5); q.shot("settings-clock")
+        n = q.mark(); q.type("restart"); require(r"\[ ok \] restart requested", n, 60)
+        n = q.mark(); require(r"frame: [^\n]*locked=true", n, 240)
+        m = require(r"\[ ok \] clock: set ([^\n]*) (?:forward|back) by " + re.escape(at) + r", to within \d+ ms", n, 60)
+        if not re.fullmatch(r"\d+ ms|a moment|[123] s", m.group(1)): failures.append("clock: after a restart the clock was off by " + m.group(1))
+        q.home(); signin(q); n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        right("after a restart")
+    finally:
+        q.quit(); server.close()
+
+
 def print_smoke():
     """Network printing: printd (IPP over HTTP, the printproto crate) against a printer written apart from it
     (scripts/ippprinter.py), over QEMU user networking (the host is 10.0.2.2)."""
@@ -6322,6 +6417,11 @@ if os.environ.get("ONLY") == "uaccess":
     uaccess_smoke()
     print("FAILURES:", failures) if failures else print("UACCESS SMOKE PASSED")
     sys.exit(1 if failures else 0)
+if os.environ.get("ONLY") == "clock":
+    clock_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("CLOCK SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "print":
     print_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("PRINT SMOKE PASSED")

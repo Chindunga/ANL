@@ -902,6 +902,15 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   Zones have names and summer time: `intl::zones`, 1 rule for each of the names in the IANA database, written by
   `scripts/gen-zones.py` and checked against Python's `zoneinfo`. Settings > Region has them in a list to search, with
   the language, the keyboard and the computer's name.
+- **The clock (2026-12-25).** `timed` is a new daemon under initd and the sole authority for the time of day. It asks
+  a server with NTP (`netproto::ntp`, 7 host tests, the `dns` fuzz target), once an administrator has switched that on
+  (`network-time`, off at first), and takes a time set by hand (`clock set`). The kernel sets its clock and the clock
+  chip by what `timed` says, but only for a server that is to be asked, and only to a time between 2026 and 2099. Changes of a minute
+  or more are in the audit log. A round is two questions that agree, then an hour or more of rest; without a server
+  the daemon never runs. The question holds 64 random bits and nothing of the machine. The `clock` suite has a server
+  of its own (`scripts/ntpserver.py`, written apart), also a silent, a forging, a busy, a lost and a lying one.
+  Open: answers are not signed, so who controls the network can still set the clock wrong within these limits (NTS,
+  RFC 8915, would prevent it); the server that DHCP names (option 42) is not used.
 - **The name on the network (2026-12-25).** `discoverable` is a setting of configd's, off at first. With it on, the
   kernel gives netd the name (`OP_NAME`) and opens UDP port 5353 in the firewall. netd tells the DHCP server and keeps
   `<name>.local` with `netproto::mdns` (10 host tests, one with several machines on one link; the `dns` fuzz target).

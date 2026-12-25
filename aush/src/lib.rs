@@ -113,6 +113,12 @@ pub trait Host {
     fn settings(&self) -> Vec<(String, String)> { Vec::new() }
     /// Asks configd to change a system setting (the caller checked for an admin).
     fn config_set(&mut self, _key: &str, _value: &str) -> Result<String, String> { Err(String::from("no configuration store on this host")) }
+    /// `clock`: the time to the second, what set it, and which server is asked for it.
+    fn clock_status(&self) -> Vec<String> { Vec::new() }
+    /// Sets the clock to `unix` seconds since 1970 for the administrator `who`.
+    fn clock_set(&mut self, _unix: u64, _who: &str) -> Result<(), String> { Err(String::from("the clock of this host cannot be set")) }
+    /// Asks the server on the network for the time now.
+    fn clock_sync(&mut self) -> Result<(), String> { Err(String::from("the clock of this host cannot be set")) }
     /// Sleep support and history, for `power status`.
     fn power_status(&self) -> Vec<String> { Vec::new() }
     /// The power daemon's state, settings, hooks and assertions, for `pmset -g`.
@@ -1373,7 +1379,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         out.push(format!("  {:<30} {}{}", n, aurora_gfx::intl::tz_text(m), then));
                     }
                 }
-                _ => out.push(String::from("usage: config [set hostname|locale|timezone|discoverable <value>] | zones [part of a name]")),
+                _ => out.push(String::from("usage: config [set hostname|locale|timezone|discoverable|network-time|time-server <value>] | zones [part of a name]")),
             },
             KEYBOARD => match a.first().copied() {
                 None => match self.host.keyboard(None) {
@@ -1650,6 +1656,24 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             }
             UP => out.push(format!("up {}", fmt_uptime(self.host.uptime_ms()))),
             TIME => out.push(self.host.clock_text()),
+            CLOCK => match a {
+                [] | ["status"] => {
+                    let v = self.host.clock_status();
+                    if v.is_empty() { out.push(format!("  now      {}", self.host.clock_text())); return; }
+                    out.push(format!("{}clock (timed is its authority)", style::OK));
+                    out.extend(v);
+                }
+                ["set", ..] | ["sync"] if !self.me.admin => out.push(err(name, "the clock is the system's; setting it needs an admin")),
+                ["sync"] => match self.host.clock_sync() { Ok(()) => out.push(format!("{}clock: the server is asked; `clock` says what it answered", style::OK)), Err(e) => out.push(err(name, e)) },
+                ["set", day, time] => match moment(day, time, self.host.zone()) {
+                    None => out.push(err(name, format!("{} {} is no date and time; write them as 2026-12-25 17:30 or 2026-12-25 17:30:15", day, time))),
+                    Some(t) => {
+                        let who = self.me.name.clone();
+                        match self.host.clock_set(t, &who) { Ok(()) => out.push(format!("{}clock: set to {} {}", style::OK, day, time)), Err(e) => out.push(err(name, e)) }
+                    }
+                },
+                _ => out.push(String::from("usage: clock [set <year-month-day> <hour:minute[:second]> | sync]")),
+            },
             DISK => {
                 let u = self.fs.usage();
                 let bs = aurafs::BLOCK as u64;
@@ -2060,6 +2084,16 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             _ => out.push(err(name, "call has no handler")),
         }
     }
+}
+
+/// Seconds since 1970 for a date and a time as people type them (`2026-12-25 17:30`), by the clocks of `zone`.
+fn moment(day: &str, time: &str, zone: aurora_gfx::intl::zones::Zone) -> Option<u64> {
+    let num = |t: &str| (1..=4).contains(&t.len()).then(|| t.bytes().all(|b| b.is_ascii_digit()).then(|| t.parse::<u32>().ok()).flatten()).flatten();
+    let (mut d, mut t) = (day.split('-'), time.split(':'));
+    let (year, month, date) = (num(d.next()?)?, num(d.next()?)?, num(d.next()?)?);
+    let (hour, minute, second) = (num(t.next()?)?, num(t.next()?)?, t.next().map_or(Some(0), num)?);
+    if d.next().is_some() || t.next().is_some() { return None; }
+    zone.moment(year as i32, month, date, hour, minute, second).and_then(|t| u64::try_from(t).ok())
 }
 
 pub fn fmt_uptime(ms: u64) -> String {

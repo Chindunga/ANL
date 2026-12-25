@@ -66,7 +66,7 @@ fn prepare() -> Result<u32, String> {
     let image = image().ok_or_else(|| String::from("printd is not installed"))?;
     let pid = proc::spawn_held("printd", image, PRINT_UID, "print")?;
     // Files for the call itself only: the print account has none, and its calls other than network ones are
-    // refused (see `net_account`).
+    // refused (see `calls::net_service`).
     proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC | sysabi::ALLOW_FILES | sysabi::ALLOW_NET, None);
     proc::set_map_limit(pid, MAP_LIMIT_PAGES);
     proc::mark_service(pid);
@@ -89,14 +89,6 @@ pub fn spawn_for_init() -> Result<u32, String> {
 }
 
 pub fn pid() -> u32 { PORT.lock().pid }
-
-/// The account `printd`'s network calls run under: it has no other calls (no files, no person behind it).
-pub fn net_account(uid: u32, pid: u32, id: u8) -> Option<aush::users::Account> {
-    let net = matches!(id, sysabi::CALL_NET_OPEN | sysabi::CALL_NET_SEND | sysabi::CALL_NET_RECV | sysabi::CALL_NET_CLOSE | sysabi::CALL_NET_WAIT | sysabi::CALL_NET_SET);
-    (net && uid == PRINT_UID && pid != 0 && pid == self::pid()).then(|| aush::users::Account {
-        uid: PRINT_UID, name: String::from("print"), admin: false, pin: String::new(), home: String::from("/"), vault: None,
-    })
-}
 
 fn get32(pid: u32, ctl: u64, off: usize) -> Option<u32> {
     let mut b = [0u8; 4];

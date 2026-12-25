@@ -138,6 +138,7 @@ pub(crate) fn network(con: &mut Console) {
         }
         if let Some(sv) = n.serve.as_mut() { for l in sv.log.drain(..) { serial::write_line(&l); } }
     }
+    timeport::poll(&mut con.s);
 }
 
 /// Starts the person's shell again if it ended (with a limit).

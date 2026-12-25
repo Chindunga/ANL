@@ -386,7 +386,7 @@ pub(super) fn update_time_page(ticks: u64) {
         core::ptr::write_volatile((f as usize + OFF_MAGIC) as *mut u32, MAGIC);
         core::ptr::write_volatile((f as usize + OFF_VERSION) as *mut u32, VERSION);
         core::ptr::write_volatile(at(OFF_MS), ticks * 10);
-        core::ptr::write_volatile(at(OFF_UNIX), BOOT_UNIX.load(Ordering::Relaxed) + ticks / 100);
+        core::ptr::write_volatile(at(OFF_UNIX), unix_at(ticks));
         core::ptr::write_volatile(at(OFF_TICK_MS), 10);
         core::ptr::write_volatile(at(OFF_ZONE) as *mut i64, crate::settings::zone_for_programs());
     }

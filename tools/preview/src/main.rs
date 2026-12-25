@@ -30,11 +30,14 @@ fn save(cv: &aurora_gfx::Canvas, name: &str) {
 }
 
 fn fonts() -> Fonts {
-    Fonts::new(
+    let mut f = Fonts::new(
         include_bytes!("../../../assets/fonts/Inter-Regular-sub.ttf"),
         include_bytes!("../../../assets/fonts/Inter-SemiBold-sub.ttf"),
         include_bytes!("../../../assets/fonts/JetBrainsMono-Regular-sub.ttf"),
-    )
+    );
+    f.add_fallback(include_bytes!("../../../assets/fonts/NotoSansArabic-sub.ttf"));
+    f.add_fallback(include_bytes!("../../../assets/fonts/NotoSansHebrew-sub.ttf"));
+    f
 }
 
 fn main() {

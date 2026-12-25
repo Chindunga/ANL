@@ -130,6 +130,7 @@ pub const IPC: u8 = 0x98;
 pub const DIAG: u8 = 0x9A;
 pub const APPLOG: u8 = 0x9B;
 pub const CONFIG: u8 = 0x99;
+pub const CLOCK: u8 = 0x9C;
 
 /// Sorted by `name` (checked by tests) for binary search.
 pub const CALLS: &[CallDef] = &[
@@ -146,7 +147,8 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: CALLS_,  name: "calls",   args: "[command]",       about: "list every call, or explain one",         alias: "help" },
     CallDef { id: CHECK,   name: "check",   args: "[repair]",        about: "verify every volume; repair fixes what it can (admin)", alias: "fsck" },
     CallDef { id: CLEARANCE, name: "clearance", args: "[<user> [<level>]]", about: "how far up the labels an account may read (admin sets)", alias: "" },
-    CallDef { id: CONFIG,  name: "config",  args: "[set hostname|locale|timezone|discoverable <value>] | zones [part of a name]", about: "the system's settings, kept by configd: host name, locale, time zone, whether others on the network may find the computer by its name (on, off); the time zones there are", alias: "" },
+    CallDef { id: CLOCK,   name: "clock",   args: "[set <year-month-day> <hour:minute[:second]> | sync]", about: "what sets the clock, and when; set it by hand, or ask the server on the network now (admin)", alias: "timedatectl" },
+    CallDef { id: CONFIG,  name: "config",  args: "[set hostname|locale|timezone|discoverable|network-time|time-server <value>] | zones [part of a name]", about: "the system's settings, kept by configd: host name, locale, time zone, whether others on the network may find the computer by its name (on, off); the time zones there are", alias: "" },
     CallDef { id: CPU,     name: "cpu",     args: "",                about: "processor model, features and cores",     alias: "lscpu" },
     CallDef { id: DEVICES, name: "devices", args: "[links|<slot>]",  about: "PCI devices, drivers and link inventory",  alias: "lspci" },
     CallDef { id: DIAG,    name: "diag",    args: "[to <file>]",     about: "diagnostic report: system, processes, devices, drivers, disks, services, recent crashes", alias: "" },
@@ -234,7 +236,7 @@ pub const ALIASES: &[(&str, u8)] = &[
     ("echo", SAY), ("edquota", QUOTA), ("exec", RUN), ("find", SEEK), ("free", MEM), ("fsck", CHECK), ("fscrypt", VAULT), ("gunzip", UNPACK), ("gzip", PACK),
     ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("loginctl", SESSIONS), ("lp", PRINT), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lsmod", DRIVERS), ("lspci", DEVICES),
     ("lsusb", USB), ("mkdir", NEST), ("mount", VOLUMES), ("mv", MOVE), ("passwd", REPIN), ("poweroff", POWER), ("ps", TASKS), ("pwd", HERE), ("reboot", RESTART),
-    ("rm", DROP), ("setfacl", ALLOW), ("setxkbmap", KEYBOARD), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("tm", BACKUP), ("touch", NEW), ("umount", EJECT), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
+    ("rm", DROP), ("setfacl", ALLOW), ("setxkbmap", KEYBOARD), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("timedatectl", CLOCK), ("tm", BACKUP), ("touch", NEW), ("umount", EJECT), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
     ("urandom", RANDOM), ("useradd", ENROL), ("users", PEOPLE), ("whoami", ME), ("wmctrl", WINS), ("xattr", TAG), ("xdg-open", OPEN), ("xkill", SHUT), ("xlock", AWAY), ("xrandr", DISPLAY),
 ];
 

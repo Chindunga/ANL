@@ -62,6 +62,22 @@ impl Zone {
 
     /// Minutes its clocks are ahead of UTC at `unix` seconds since 1970.
     pub fn offset(&self, unix: i64) -> i32 { self.at(unix).0 }
+
+    /// When its clocks show this date and time, in seconds since 1970; None if there is no such day or hour. A time that
+    /// they show twice is the first one; one they jump over is as long after the jump as it is after the hour before it.
+    pub fn moment(&self, year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> Option<i64> {
+        if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || day == 0 || hour > 23 || minute > 59 || second > 59 { return None; }
+        let (y, m) = (i64::from(year), month as u8);
+        let first = month_start(y, m);
+        let next = if m == 12 { month_start(y + 1, 1) } else { month_start(y, m + 1) };
+        let days = first + i64::from(day) - 1;
+        if days >= next { return None; }
+        let shown = days * 86_400 + i64::from(hour * 3600 + minute * 60 + second);
+        // By the offset before a change that day, unless it is after the change by both.
+        let before = shown - i64::from(self.offset(shown - 86_400)) * 60;
+        let after = shown - i64::from(self.offset(shown + 86_400)) * 60;
+        Some(if [before, after].iter().all(|t| i64::from(self.offset(*t)) * 60 + t != shown) || i64::from(self.offset(before)) * 60 + before == shown { before } else { after })
+    }
 }
 
 /// A moment on a clock: `month` and `day` count from 1, `weekday` from 0 for Monday.
@@ -131,6 +147,31 @@ mod tests {
             was = now;
         }
         for t in [i64::MIN, i64::MAX] { let _ = civil(t, 840); }
+    }
+
+    #[test]
+    fn a_time_on_a_clock_is_a_moment() {
+        let b = find("Europe/Berlin").unwrap();
+        // There and back, for every hour of two years, in zones on both sides of the equator and one that moves by half an hour.
+        for z in ["Europe/Berlin", "America/New_York", "Australia/Lord_Howe", "America/Santiago", "UTC", "Asia/Kolkata"].map(|z| find(z).unwrap()) {
+            let mut twice = 0;
+            for h in 0..17_520 {
+                let t = 1_767_225_600 + h * 3600;
+                let c = civil(t, z.offset(t));
+                let back = z.moment(c.year, c.month, c.day, c.hour, c.minute, 0).unwrap();
+                if back != t { twice += 1; assert!(t - back == 3600 || t - back == 1800, "{c:?}"); }
+            }
+            assert!(twice <= 2, "{twice}");
+        }
+        assert_eq!(b.moment(2026, 12, 25, 18, 20, 7), Some(1_798_219_207));
+        // The clocks go from 2:00 to 3:00: 2:30 is no time at all, and half an hour after 2:00.
+        assert_eq!(b.moment(2026, 3, 29, 2, 30, 0), Some(b.moment(2026, 3, 29, 3, 30, 0).unwrap()));
+        // From 3:00 back to 2:00: 2:30 is there twice.
+        assert_eq!(b.moment(2026, 10, 25, 2, 30, 0), Some(b.moment(2026, 10, 25, 3, 30, 0).unwrap() - 7200));
+        for (y, m, d, h, i, s) in [(2026, 2, 29, 0, 0, 0), (2026, 13, 1, 0, 0, 0), (2026, 0, 1, 0, 0, 0), (2026, 4, 31, 0, 0, 0), (2026, 1, 0, 0, 0, 0), (2026, 1, 1, 24, 0, 0), (2026, 1, 1, 0, 60, 0), (2026, 1, 1, 0, 0, 60), (1969, 1, 1, 0, 0, 0)] {
+            assert_eq!(b.moment(y, m, d, h, i, s), None);
+        }
+        assert!(b.moment(2028, 2, 29, 0, 0, 0).is_some() && b.moment(2027, 12, 31, 23, 59, 59).is_some());
     }
 
     #[test]

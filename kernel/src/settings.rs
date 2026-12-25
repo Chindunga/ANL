@@ -56,8 +56,15 @@ pub(crate) fn discoverable() -> bool { DISCOVERABLE.load(Ordering::Relaxed) }
 /// The name for the network, if it may have one.
 pub(crate) fn network_name() -> Option<String> { discoverable().then(hostname) }
 
+/// Whether the network sets the clock, and the server that is asked for the time.
+static NETWORK_TIME: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static TIME_SERVER: crate::klock::Mutex<String> = crate::klock::Mutex::new(String::new());
+pub(crate) fn time_server_name() -> String { TIME_SERVER.lock().clone() }
+/// The server to ask for the time, if one is to be asked.
+pub(crate) fn time_server() -> Option<String> { NETWORK_TIME.load(Ordering::Relaxed).then(time_server_name).filter(|s| !s.is_empty()) }
+
 /// The settings configd keeps for the system.
-pub(crate) const SETTINGS: [&str; 4] = ["hostname", "locale", "timezone", "discoverable"];
+pub(crate) const SETTINGS: [&str; 6] = ["hostname", "locale", "timezone", "discoverable", "network-time", "time-server"];
 
 /// Takes a setting from configd's `configd: apply <key> <value>` line. configd checked it; it is checked again.
 pub(crate) fn apply_setting(r: &str) {
@@ -74,6 +81,11 @@ pub(crate) fn apply_setting(r: &str) {
             let was = DISCOVERABLE.swap(v == "on", Ordering::Relaxed);
             NAME_CHANGED.store(true, Ordering::Release);
             was != (v == "on")
+        }
+        "network-time" if matches!(v, "on" | "off") => NETWORK_TIME.swap(v == "on", Ordering::Relaxed) != (v == "on"),
+        "time-server" if netproto::ntp::server(v).is_some() && v.len() <= 64 => {
+            let was = core::mem::replace(&mut *TIME_SERVER.lock(), String::from(v));
+            !was.is_empty() && was != v
         }
         "locale" => match aurora_gfx::intl::find(v) {
             Some(l) if l.tag == v => { let was = rtc::locale().tag != l.tag; if was { rtc::set_locale(&l); } was }

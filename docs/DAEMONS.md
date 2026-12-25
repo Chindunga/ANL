@@ -15,7 +15,7 @@ shared, duplicated, or held by the kernel. [ARCHITECTURE-MAP.md](ARCHITECTURE-MA
 
 Some daemons serve a domain the kernel exposes through a port: a control block in the daemon's memory that
 the kernel reads and writes (`pwrport.rs` for powerd, `drivers/stack.rs` for netd, `acpisvc.rs` for acpid, `speechport.rs` for speechd,
-`printport.rs` for printd).
+`printport.rs` for printd). timed has a port of messages and lines instead (`timeport.rs`): a time is all it says.
 They run under their own account and sandbox, which only the kernel can give. Under initd they start like
 this:
 
@@ -52,6 +52,7 @@ the port daemons itself.
 | Battery, AC, lid and thermal readings (AML) | acpid | **initd** (unit `acpid`, restarted on failure) | the tables it hands over; ends an acpid whose AML hangs | **One authority under initd** |
 | Speech (the screen reader's voice) | speechd | **initd** (unit `speechd`, restarted always) | the text to say (the reader's announcements) and the HD Audio card, which the Player has first | **One authority under initd** (2026-12-23) |
 | Printing to network printers | printd | **initd** (unit `printd`, restarted always) | the printer list and the certificates trusted for `ipps://` printers (`/etc/aura/printers`), the reading of files to print with the asker's rights, the parallel port (LPT1); `printd` has no file system | **One authority under initd** (2026-12-24): the queue, the talk with printers (IPP), finding them (multicast DNS, which no other program may ask), TLS to `ipps://` printers, retries and job results; its account (print, uid 909) makes network calls only |
+| The time of day | timed | **initd** (unit `timed`, restarted always) | the clock and the machine's clock chip, set by what timed says between 2026 and 2099; which server may be asked (configd's `network-time` and `time-server`), and only while the network is up | **One authority under initd** (2026-12-25): asks the server (NTP) and takes the time an administrator sets; its account (time, uid 910) makes network calls only |
 | Desktop and window management | desktopd, one per signed-in session | the kernel (at most 3 restarts, then its own desktop) | the screen, input, presentation | A worker bound to a session (fast user switching parks one per person, and the first frame is drawn before initd starts); the kernel's fallback desktop duplicates the domain |
 | Foreign volumes | fsd, one per mounted volume | the kernel's mount code (at most 3 restarts each) | the mount table, the block devices | A worker bound to a volume, not a daemon |
 | Media decoding | mediad, one per clip | the kernel's player | the sound card, the clock | A worker bound to a clip |
@@ -98,11 +99,12 @@ the port daemons itself.
 5. **Domains with one authority**:
    - *Settings from configd* (done). configd checks `hostname` (letters, digits, dashes), `locale` (one the
      system has) and `timezone` (`UTC`, `UTC+H`, `UTC-H:MM`, from -12:00 to +14:00, or a name such as
-     `Europe/Berlin`) and `discoverable` (`on` or `off`), and after it starts and
+     `Europe/Berlin`), `discoverable` and `network-time` (`on` or `off`) and `time-server` (a name or address, with a
+     port if it is not 123), and after it starts and
      after every change it writes `configd: apply <key> <value>`. The kernel takes that line from initd's
      configd only and applies it: the clock's time zone (also powerd's schedule, the services log and the bar
-     clock), the locale, the host name in the prompt, and with `discoverable on` the name that netd gives the
-     network. The shell's `config` shows the settings; `config set
+     clock), the locale, the host name in the prompt, with `discoverable on` the name that netd gives the
+     network, and with `network-time on` the server that timed asks. The shell's `config` shows the settings; `config set
      <key> <value>` (admin), Settings > Region and `locale` hand the change to configd (messages from pid 0, `set` only), so
      configd stores, stashes, announces (`config.<key>`) and logs it like any other change. A restarted
      configd applies its stashed values again. Since 2026-12-25 it also keeps what is not at its default in

@@ -304,7 +304,7 @@ fn is_init(pid: u32) -> bool { pid != 0 && pid == init_pid() }
 /// Daemons that own a kernel port (a domain the kernel serves through them). Only initd may start them, by
 /// name: it decides when they run and restarts them by its unit policy; the kernel gives each its account,
 /// sandbox and control block and refuses everyone else (docs/DAEMONS.md).
-pub const INIT_PORTS: &[&str] = &["powerd", "netd", "acpid", "speechd", "printd"];
+pub const INIT_PORTS: &[&str] = &["powerd", "netd", "acpid", "speechd", "printd", "timed"];
 /// Whether initd supervises the port daemons in this image (false where no initd runs: then the kernel starts
 /// them itself, as before).
 static INIT_MANAGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -656,12 +656,22 @@ pub fn release(pid: u32) {
 /// A setup request from a user-mode driver: (syscall, three arguments).
 pub struct DrvReq { pub pid: u32, pub op: u64, pub a: u64, pub b: u64, pub c: u64 }
 
-/// Unix time at boot (seconds), by the real-time clock: the kernel sets it again when the two differ (`rtc::follow_chip`).
-static BOOT_UNIX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub fn set_boot_unix(now: u64) { BOOT_UNIX.store(now.saturating_sub(TICKS.load(Ordering::Relaxed) / 100), Ordering::Relaxed); update_time_page(TICKS.load(Ordering::Relaxed)); }
+/// The time (milliseconds since 1970) at which `TICKS` was 0; 0 before the clock was read. It comes from the clock chip and is set
+/// again when the two differ (`rtc::follow_chip`) or when `timed` knows better (`rtc::set`).
+static BOOT_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// It is `now` seconds since 1970.
+pub fn set_boot_unix(now: u64) { set_boot_ms((now * 1000).saturating_sub(TICKS.load(Ordering::Relaxed) * 10)); }
+/// Answers what it was before.
+pub fn set_boot_ms(start: u64) -> u64 {
+    let was = BOOT_MS.swap(start, Ordering::Relaxed);
+    update_time_page(TICKS.load(Ordering::Relaxed));
+    was
+}
+/// The time at `ticks`, in seconds since 1970; 0 before the clock was read.
+fn unix_at(ticks: u64) -> u64 { match BOOT_MS.load(Ordering::Relaxed) { 0 => 0, b => (b + ticks * 10) / 1000 } }
 
 /// Unix time now; 0 before the clock was read.
-pub fn unix_now() -> u64 { match BOOT_UNIX.load(Ordering::Relaxed) { 0 => 0, b => b + TICKS.load(Ordering::Relaxed) / 100 } }
+pub fn unix_now() -> u64 { unix_at(TICKS.load(Ordering::Relaxed)) }
 
 /// A kernel stack for a new task, with the frame at its top that starts the task in ring 3 at `rip` (stack `rsp`,
 /// first argument `rdi`, every other register zero). Returns (stack, top, address of the frame).

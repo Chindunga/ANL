@@ -447,6 +447,26 @@ fn settings_region() {
     for _ in 0..100 { now += 200; d.tick(now, p); }
     assert!(d.settings.region.net.is_none() && !switch(&d).0);
 
+    // The clock: its own, then the network's, with what becomes of it.
+    let clock = |d: &Desktop| window(d, App::Settings).children.iter().find(|n| n.name == "Set the clock by the network").map(|n| (n.states & CHECKED != 0, n.value.clone())).expect("there");
+    assert_eq!(clock(&d), (false, "The computer's own clock is not checked.".into()));
+    press(&mut d, p, page::clock_rect(r.w));
+    assert_eq!(p.asked.last().unwrap(), "set network-time on");
+    for _ in 0..3 { now += 200; d.tick(now, p); }
+    d.render();
+    assert_eq!(clock(&d), (true, "time.example is asked for the time.".into()));
+    for (key, value, said) in [("clock-trouble", "it does not answer", "time.example: it does not answer."), ("clock-trouble", "", "time.example is asked for the time."), ("clock-set", "by time.example, 0 s ago", "Set by time.example, 0 s ago.")] {
+        p.config.push((key.into(), value.into()));
+        now += 500;
+        d.tick(now, p);
+        d.render();
+        assert_eq!(clock(&d), (true, said.into()));
+    }
+    press(&mut d, p, page::clock_rect(r.w));
+    assert_eq!(p.asked.last().unwrap(), "set network-time off");
+    for _ in 0..100 { now += 200; d.tick(now, p); }
+    assert!(d.settings.region.net.is_none() && !clock(&d).0);
+
     // A zone by a click, and the wheel.
     let first = d.settings.region.shown[d.settings.region.top + 2].0.clone();
     press(&mut d, p, page::row_rect(r.w, 2));

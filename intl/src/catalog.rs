@@ -14,10 +14,10 @@ pub enum Msg {
     Backups, WiFi,
     RoleImage, RoleMenu, RoleMenuItem, RoleChoice, Disabled,
     Magnifier, Off, KeyRepeat, Slow, Normal, Fast,
-    Region, TimeZone, ComputerName, OnTheNetwork,
+    Region, TimeZone, ComputerName, OnTheNetwork, NetworkClock,
 }
 
-const MSGS: usize = 57;
+const MSGS: usize = 58;
 
 fn index(m: Msg) -> usize { m as usize }
 
@@ -30,7 +30,7 @@ const EN: [&str; MSGS] = [
     "Backups", "Wi-Fi",
     "image", "menu", "menu item", "choice", "not available", "Magnifier", "off",
     "Key repeat", "slow", "normal", "fast",
-    "Region", "Time zone", "Computer name", "Show on the network",
+    "Region", "Time zone", "Computer name", "Show on the network", "Set the clock by the network",
 ];
 const DE: [&str; MSGS] = [
     "Dateien", "Terminal", "Notizen", "Einstellungen", "Player", "Task-Manager", "Software", "Suchen", "Öffentlicher Ordner", "Anmelden",
@@ -41,7 +41,7 @@ const DE: [&str; MSGS] = [
     "Datensicherung", "WLAN",
     "Bild", "Menü", "Menüpunkt", "Auswahl", "nicht verfügbar", "Lupe", "aus",
     "Tastenwiederholung", "langsam", "normal", "schnell",
-    "Region", "Zeitzone", "Computername", "Im Netzwerk zeigen",
+    "Region", "Zeitzone", "Computername", "Im Netzwerk zeigen", "Uhr nach dem Netzwerk stellen",
 ];
 const FR: [&str; MSGS] = [
     "Fichiers", "Terminal", "Notes", "Réglages", "Lecteur", "Gestionnaire des tâches", "Logiciels", "Rechercher", "Dossier public", "Se connecter",
@@ -52,7 +52,7 @@ const FR: [&str; MSGS] = [
     "Sauvegardes", "Wi-Fi",
     "image", "menu", "élément de menu", "choix", "indisponible", "Loupe", "désactivée",
     "Répétition des touches", "lente", "normale", "rapide",
-    "Région", "Fuseau horaire", "Nom de l’ordinateur", "Visible sur le réseau",
+    "Région", "Fuseau horaire", "Nom de l’ordinateur", "Visible sur le réseau", "Régler l’heure par le réseau",
 ];
 const AR: [&str; MSGS] = [
     "الملفات", "الطرفية", "الملاحظات", "الإعدادات", "المشغّل", "مدير المهام", "البرامج", "بحث", "المجلد العام", "تسجيل الدخول",
@@ -63,7 +63,7 @@ const AR: [&str; MSGS] = [
     "النسخ الاحتياطية", "واي فاي",
     "صورة", "قائمة أوامر", "أمر في القائمة", "اختيار", "غير متاح", "المكبّر", "متوقف",
     "تكرار المفاتيح", "بطيء", "عادي", "سريع",
-    "المنطقة", "المنطقة الزمنية", "اسم الحاسوب", "إظهار على الشبكة",
+    "المنطقة", "المنطقة الزمنية", "اسم الحاسوب", "إظهار على الشبكة", "ضبط الساعة من الشبكة",
 ];
 const HE: [&str; MSGS] = [
     "קבצים", "מסוף", "פתקים", "הגדרות", "נגן", "מנהל המשימות", "תוכנות", "חיפוש", "תיקייה ציבורית", "כניסה",
@@ -74,7 +74,7 @@ const HE: [&str; MSGS] = [
     "גיבויים", "Wi-Fi",
     "תמונה", "תפריט", "פריט תפריט", "בחירה", "לא זמין", "זכוכית מגדלת", "כבויה",
     "חזרת מקשים", "איטית", "רגילה", "מהירה",
-    "אזור", "אזור זמן", "שם המחשב", "הצגה ברשת",
+    "אזור", "אזור זמן", "שם המחשב", "הצגה ברשת", "כיוון השעון מהרשת",
 ];
 
 /// Every message in the locale's language (for a test that the fonts can draw them).

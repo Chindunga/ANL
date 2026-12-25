@@ -45,6 +45,30 @@ pub fn follow_chip(at_once: bool) {
     klog!("[ ok ] clock: set {} s {} by the machine's clock", chip.abs_diff(ours), if chip > ours { "forward" } else { "back" });
 }
 
+/// Sets the clock, and the chip with it: the kernel's count of milliseconds was 0 at `start_ms` since 1970. Answers how
+/// many milliseconds forward that is.
+pub fn set(start_ms: u64) -> i64 {
+    let was = crate::proc::set_boot_ms(start_ms);
+    // The chip counts whole seconds: the nearest one.
+    let now = Time::at((start_ms + crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed) * 10 + 500) / 1000);
+    if read() != now { write(&now); }
+    mark_clock_stale();
+    start_ms as i64 - was as i64
+}
+
+/// Puts a time (UTC) into the chip, written the way it keeps it: in decimal digits or not, with 12 or 24 hours.
+fn write(t: &Time) {
+    use crate::arch::cpu::cmos_w;
+    let b = reg(0x0B);
+    let v = |v: i64| if b & 0x04 == 0 { (v / 10 << 4 | v % 10) as u8 } else { v as u8 };
+    let hour = if b & 0x02 != 0 { v(t.hour) } else { v((t.hour + 11) % 12 + 1) | if t.hour >= 12 { 0x80 } else { 0 } };
+    let weekday = (days_from_civil(t.year, t.month, t.day) + 4).rem_euclid(7) + 1; // 1 for Sunday
+    // The chip does not count while it is written (bit 7).
+    cmos_w(0x0B, b | 0x80);
+    for (r, x) in [(0x00, v(t.second)), (0x02, v(t.minute)), (0x04, hour), (0x06, v(weekday)), (0x07, v(t.day)), (0x08, v(t.month)), (0x09, v(t.year % 100))] { cmos_w(r, x); }
+    cmos_w(0x0B, b & !0x80);
+}
+
 fn read_once() -> Time {
     // Wait for any update in progress to finish.
     let mut n = 0;

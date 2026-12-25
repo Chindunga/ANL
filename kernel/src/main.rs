@@ -78,6 +78,7 @@ mod pwrprov;
 mod acpisvc;
 mod speechport;
 mod printport;
+mod timeport;
 mod intel_media;
 mod telemetry;
 mod hotplug;

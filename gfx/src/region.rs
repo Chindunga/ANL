@@ -1,5 +1,5 @@
-//! Settings > Region: the language with an example of what it writes, the keyboard, the computer's name and the time
-//! zone. The language and the keyboard are the person's; the other two are the system's, which its settings service
+//! Settings > Region: the language with an example of what it writes, the keyboard, the computer's name, what sets the
+//! clock, and the time zone. The language and the keyboard are the person's; the other two are the system's, which its settings service
 //! keeps (`Provider::config`), and an administrator's to change.
 use crate::canvas::{mix, Canvas, Color};
 use crate::desktop::Rect;
@@ -24,6 +24,12 @@ pub struct RegionState {
     /// Whether others on the network may find this computer by its name, and the name they find it by.
     pub shared: bool,
     pub found_as: String,
+    /// Whether the network sets the clock and which server is asked; what set it last ("by time.example, 3 min ago"), and what
+    /// went wrong when the server was asked.
+    pub net_clock: bool,
+    pub server: String,
+    pub clock_set: String,
+    pub clock_trouble: String,
     /// When they were read, in seconds since 1970; 0 without a system that says.
     pub now: i64,
     /// The computer's name as it is being typed.
@@ -82,6 +88,14 @@ impl RegionState {
         else { format!("Others find it as {}.", self.found_as) }
     }
 
+    /// What sets the clock.
+    pub fn about_clock(&self) -> String {
+        if self.net_clock && !self.clock_trouble.is_empty() { format!("{}: {}.", self.server, self.clock_trouble) }
+        else if !self.clock_set.is_empty() { format!("Set {}.", self.clock_set) }
+        else if self.net_clock { format!("{} is asked for the time.", self.server) }
+        else { String::from("The computer's own clock is not checked.") }
+    }
+
     /// The zone in use for a person: how far it is from UTC, and when that changes.
     pub fn about_zone(&self) -> String {
         let Some(z) = zones::find(&self.zone) else { return String::new() };
@@ -115,6 +129,7 @@ pub fn keyboard_rect(w: f32) -> Rect { Rect::new(16.0, TOP + 94.0, half(w), 46.0
 pub fn name_rect(w: f32) -> Rect { Rect::new(16.0, TOP + 178.0, half(w) - 96.0, 38.0) }
 pub fn rename_rect(w: f32) -> Rect { Rect::new(16.0 + half(w) - 88.0, TOP + 178.0, 88.0, 38.0) }
 pub fn share_rect(w: f32) -> Rect { Rect::new(16.0, TOP + 258.0, half(w), 62.0) }
+pub fn clock_rect(w: f32) -> Rect { Rect::new(16.0, TOP + 330.0, half(w), 62.0) }
 pub fn zone_rect(w: f32) -> Rect { Rect::new(right(w), TOP, half(w), 60.0) }
 pub fn search_rect(w: f32) -> Rect { Rect::new(right(w), TOP + 70.0, half(w), 30.0) }
 pub fn row_rect(w: f32, slot: usize) -> Rect { Rect::new(right(w), TOP + 108.0 + slot as f32 * ROW_H, half(w), ROW_H - 2.0) }
@@ -157,16 +172,18 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, layout: &str, admin
     let on = admin && s.new_name().is_some();
     cv.fill_rrect(b.x, b.y, b.w, b.h, 12.0, if on { mix(acc, BLACK, 0.30) } else { pal.card }, 1.0);
     f.draw_centered(cv, Face::Semibold, T_BODY, b.x + b.w * 0.5, b.y + 23.5, "Rename", if on { WHITE } else { pal.ink3 }, 1.0);
-    let note = if admin { "Letters, digits and dashes. The Terminal shows it." } else { "An administrator can change the name and the time zone." };
+    let note = if admin { "Letters, digits and dashes. The Terminal shows it." } else { "An administrator can change the name, the clock and the time zone." };
     let mut y = r.y + r.h + 20.0;
     for t in f.wrap(Face::Regular, T_SMALL, note, half(w) - 16.0) { f.draw(cv, Face::Regular, T_SMALL, 24.0, y, &t, pal.ink3, 1.0, 0.0); y += 16.0; }
 
-    let r = share_rect(w);
-    cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0);
-    f.draw(cv, Face::Regular, T_BODY, r.x + 16.0, r.y + 26.0, msg(&l, Msg::OnTheNetwork), pal.ink, 1.0, 0.0);
-    let about = fit(f, Face::Regular, T_SMALL, &s.about_name(), r.w - 32.0, false);
-    f.draw(cv, Face::Regular, T_SMALL, r.x + 16.0, r.y + 48.0, &about, pal.ink2, 1.0, 0.0);
-    crate::sysui::toggle(cv, Rect::new(r.x + r.w - 62.0, r.y + 9.0, 46.0, 24.0), s.shared, !admin, acc, pal);
+    for (r, name, about, on) in [(share_rect(w), Msg::OnTheNetwork, s.about_name(), s.shared), (clock_rect(w), Msg::NetworkClock, s.about_clock(), s.net_clock)] {
+        cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0);
+        let name = fit(f, Face::Regular, T_BODY, msg(&l, name), r.w - 90.0, false);
+        f.draw(cv, Face::Regular, T_BODY, r.x + 16.0, r.y + 26.0, &name, pal.ink, 1.0, 0.0);
+        let about = fit(f, Face::Regular, T_SMALL, &about, r.w - 32.0, false);
+        f.draw(cv, Face::Regular, T_SMALL, r.x + 16.0, r.y + 48.0, &about, pal.ink2, 1.0, 0.0);
+        crate::sysui::toggle(cv, Rect::new(r.x + r.w - 62.0, r.y + 9.0, 46.0, 24.0), on, !admin, acc, pal);
+    }
 
     let r = zone_rect(w);
     cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0);

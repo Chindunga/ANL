@@ -51,7 +51,8 @@ impl Provider for Full {
     fn config(&mut self) -> Vec<(String, String)> {
         let kept = |k: &str, was: &str| self.config.iter().rev().find(|c| c.0 == k).map_or(was.into(), |c| c.1.clone());
         vec![("hostname".into(), kept("hostname", "aurora")), ("locale".into(), "en-GB".into()), ("timezone".into(), kept("timezone", "Europe/Berlin")), ("now".into(), "1798219200".into()),
-            ("discoverable".into(), kept("discoverable", "off")), ("found-as".into(), kept("found-as", ""))]
+            ("discoverable".into(), kept("discoverable", "off")), ("found-as".into(), kept("found-as", "")), ("network-time".into(), kept("network-time", "off")),
+            ("time-server".into(), "time.example".into()), ("clock-set".into(), kept("clock-set", "")), ("clock-trouble".into(), kept("clock-trouble", ""))]
     }
     fn config_set(&mut self, k: &str, v: &str) -> Result<String, String> { self.config.push((k.into(), v.into())); self.ask(format!("set {k} {v}")) }
     fn printers(&mut self) -> Vec<String> { vec!["Office\t10.0.2.9".into()] }

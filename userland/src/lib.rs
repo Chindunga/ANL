@@ -26,6 +26,8 @@ pub mod deskipc;
 pub mod speechipc;
 #[path = "../../abi/printipc.rs"]
 pub mod printipc;
+#[path = "../../abi/timeipc.rs"]
+pub mod timeipc;
 use sysabi::Errno;
 
 fn checked(r: u64) -> Result<u64, Errno> {

@@ -278,6 +278,8 @@ impl Host for Kernel {
             if sp != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "speechd", sp, speechport::SPEECH_UID)); }
             let pp = printport::pid();
             if pp != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "printd", pp, printport::PRINT_UID)); }
+            let tp = timeport::pid();
+            if tp != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "timed", tp, timeport::TIME_UID)); }
         }
         let table = proc::service_report();
         if !table.is_empty() {
@@ -351,11 +353,18 @@ impl Host for Kernel {
     fn hostname(&self) -> String { hostname() }
     fn settings(&self) -> Vec<(String, String)> {
         let mut v = alloc::vec![(String::from("hostname"), hostname()), (String::from("locale"), String::from(rtc::locale().tag)), (String::from("timezone"), settings::zone().0),
-            (String::from("discoverable"), String::from(if settings::discoverable() { "on" } else { "off" }))];
-        // Not a setting: what others find this computer by.
+            (String::from("discoverable"), String::from(if settings::discoverable() { "on" } else { "off" })),
+            (String::from("network-time"), String::from(if settings::time_server().is_some() { "on" } else { "off" })), (String::from("time-server"), settings::time_server_name())];
+        // Not settings: what set the clock last, what is wrong with the server, and what others find this computer by.
+        if let Some(t) = timeport::set_text() { v.push((String::from("clock-set"), t)); }
+        let trouble = timeport::trouble();
+        if !trouble.is_empty() { v.push((String::from("clock-trouble"), trouble)); }
         if let Some(n) = self.hw.nic.as_ref().filter(|n| !n.found_as.is_empty()) { v.push((String::from("found-as"), n.found_as.clone())); }
         v
     }
+    fn clock_status(&self) -> Vec<String> { timeport::status() }
+    fn clock_set(&mut self, unix: u64, who: &str) -> Result<(), String> { timeport::set_by_hand(unix, who) }
+    fn clock_sync(&mut self) -> Result<(), String> { timeport::ask() }
     fn config_set(&mut self, k: &str, v: &str) -> Result<String, String> {
         if !SETTINGS.contains(&k) { return Err(format!("no setting {}; `config` lists them", k)); }
         let Some(cd) = proc::init_service("configd") else { return Err(String::from("configd is not running, so the setting cannot be changed")) };

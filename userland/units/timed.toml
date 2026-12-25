@@ -1,0 +1,14 @@
+# The time of day: the sole authority for the clock. initd decides when it runs; the kernel gives it its own account
+# (time, uid 910), a sandbox of console, memory, messages and network connections, and the time port (the server to
+# ask, if an administrator wants one asked), and refuses to start it for anyone but initd. It asks the server; the
+# kernel keeps the clock and the machine's clock chip.
+[service]
+name = "timed"
+exec = "timed"
+
+[restart]
+policy = "always"
+max = 5
+backoff = "exponential"
+base_ms = 1000
+stable_ms = 10000
