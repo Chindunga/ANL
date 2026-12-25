@@ -213,8 +213,15 @@ pub mod fs {
         let (line, _, _) = file_call(sysabi::CALL_OPEN, &[b"", path.as_bytes(), b"w"], &mut reply)?;
         let fid = String::from(line.split(' ').next().unwrap_or(""));
         let mut res = Ok(());
+        let mut sent = 0;
         for chunk in data.chunks(sysabi::NET_CHUNK_MAX) {
-            if let Err(e) = file_call(sysabi::CALL_FWRITE, &[b"", fid.as_bytes(), chunk], &mut reply) { res = Err(e); break; }
+            sent += chunk.len();
+            match file_call(sysabi::CALL_FWRITE, &[b"", fid.as_bytes(), chunk], &mut reply) {
+                // The answer is how long the file is now: every byte must have arrived.
+                Ok((total, _, _)) if total.trim().parse() == Ok(sent) => {}
+                Ok(_) => { res = Err(Errno::Pipe); break; }
+                Err(e) => { res = Err(e); break; }
+            }
         }
         let close: &[&[u8]] = if res.is_ok() { &[b"", fid.as_bytes()] } else { &[b"", fid.as_bytes(), b"drop"] };
         let c = file_call(sysabi::CALL_CLOSE, close, &mut reply).map(|_| ());

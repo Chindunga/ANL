@@ -30,11 +30,15 @@ pub fn store(path: &str, mode: &str, data: &[u8], reply: &mut [u8]) -> Result<()
     let (line, _) = file_call(sysabi::CALL_OPEN, &[path.as_bytes(), mode.as_bytes()], reply)?;
     let id = String::from(line.split(' ').next().unwrap_or(""));
     // Pieces the call service takes in one request (`CALL_REQUEST_MAX`), as aush writes.
+    let mut sent = 0;
     for part in data.chunks(sysabi::NET_CHUNK_MAX) {
         let mut req = Vec::with_capacity(id.len() + 1 + part.len());
         req.extend_from_slice(id.as_bytes()); req.push(0); req.extend_from_slice(part);
         // The bytes are the rest of the request after the file's zero byte.
-        if let Err(e) = file_call(sysabi::CALL_FWRITE, &[&req], reply) { let _ = file_call(sysabi::CALL_CLOSE, &[id.as_bytes(), b"drop"], reply); return Err(e); }
+        sent += part.len();
+        // The answer is how long the file is now: every byte must have arrived.
+        let took = file_call(sysabi::CALL_FWRITE, &[&req], reply).and_then(|(total, _)| if total.parse() == Ok(sent) { Ok(()) } else { Err(String::from("the file service did not take all of it")) });
+        if let Err(e) = took { let _ = file_call(sysabi::CALL_CLOSE, &[id.as_bytes(), b"drop"], reply); return Err(e); }
     }
     file_call(sysabi::CALL_CLOSE, &[id.as_bytes()], reply).map(|_| ())
 }

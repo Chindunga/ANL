@@ -38,7 +38,9 @@ const OK: char = '\u{4}';
 /// Bytes per byte-stream write request (a request holds at most 8 KiB with its header).
 const WRITE_CHUNK: usize = sysabi::NET_CHUNK_MAX;
 
-struct Shell { ballast: Option<(*mut u8, usize)>, cwd: String, user: String, home: String, admin: bool, reply: Vec<u8>, out: String }
+struct Shell { ballast: Option<(*mut u8, usize)>, cwd: String, user: String, home: String, admin: bool, reply: Vec<u8>, out: String,
+    /// The file being written, and how long it is so far.
+    writing: (String, u64) }
 
 fn tokenize(line: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -114,7 +116,12 @@ impl Shell {
     fn fwrite(&mut self, f: &str, mut data: &[u8]) -> Result<(), String> {
         while !data.is_empty() {
             let n = data.len().min(WRITE_CHUNK);
-            self.file(sysabi::CALL_FWRITE, &[f.as_bytes(), &data[..n]])?;
+            let (total, _) = self.file(sysabi::CALL_FWRITE, &[f.as_bytes(), &data[..n]])?;
+            // The answer is how long the file is now: every byte must have arrived.
+            let now = total.parse::<u64>().unwrap_or(0);
+            let was = if self.writing.0 == f { self.writing.1 } else { 0 };
+            if now != was + n as u64 { return Err(String::from("the file service did not take all of it")); }
+            self.writing = (String::from(f), now);
             data = &data[n..];
         }
         Ok(())
@@ -441,7 +448,7 @@ fn main() -> i32 {
 
 extern "C" fn shell() -> ! {
     heap_init();
-    let mut sh = Shell { ballast: None, cwd: String::from("/"), user: String::new(), home: String::from("/"), admin: false, reply: vec![0u8; 64 * 1024], out: String::new() };
+    let mut sh = Shell { ballast: None, cwd: String::from("/"), user: String::new(), home: String::from("/"), admin: false, reply: vec![0u8; 64 * 1024], out: String::new(), writing: (String::new(), 0) };
     sh.kernel(HELLO, &[]);
     sh.line(format!("{}Aura Shell is running in user mode: pid {}, ring 3, CPU {}, signed in as {}", DIM, pid(), cpu(), sh.user));
     sh.flush();

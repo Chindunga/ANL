@@ -3,6 +3,7 @@
 ## Unreleased (after 0.11.0)
 
 - VPN: programs go through the WireGuard tunnel. Connections, listeners and name look-ups use it for the networks the file gives it, in IPv4 and IPv6, and the firewall judges what is inside. Before, only `net vpn ping` did. The file may have `DNS`, `MTU`, `ListenPort` and a peer's name; `net vpn auto on` brings the tunnel up at every start.
+- Files: files over 8 KiB are written whole again. Test builds made since 25 December, never a release, kept only the first 8 KiB of each 16 KiB that a program handed over: files written by apps, `unpack` and services in such a build may be damaged. Programs now also check that all of it was taken.
 - Desktop: nothing stays behind on the screen. Several changes were drawn but never sent to the display until something else covered them: parts of the shadow of a notification, the Find panel's glass, the mark under Public folder on the shelf, the outline around the window a key chose, and the network sign in the bar.
 - Terminal: changing the magnifier with a key, or an accessibility setting in Settings, no longer writes into it.
 - Keyboard: a held key repeats on USB keyboards too (it typed once), at a pace chosen in Settings > Accessibility or with `a11y repeat off|slow|normal|fast`. A held key moves and types but presses nothing twice: holding Enter or Space no longer confirms the question it raised.

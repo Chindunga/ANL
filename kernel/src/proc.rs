@@ -962,7 +962,8 @@ pub fn take_calls() -> Vec<CallReq> {
         let mut v: Vec<(i64, CallReq)> = Vec::new();
         for t in s.tasks.iter_mut().flatten() {
             if t.state != State::Call || t.taken || t.on != NONE { continue; }
-            let (ptr, len) = (t.req.0, t.req.1.min(8192));
+            // Whole: `SYS_CALL` refused what is longer than `REQUEST_MAX`. Cut short here, a write would lose its end.
+            let (ptr, len) = (t.req.0, t.req.1);
             let data = t.sp(&s.spaces).and_then(|sp| sp.read_vec(ptr, len as usize)).unwrap_or_default();
             t.taken = true;
             count_wait(now, t.call_at);
@@ -991,7 +992,8 @@ pub fn take_calls_of(want: &dyn Fn(u8) -> bool, skip: u32, max: usize) -> Vec<Ca
         for t in s.tasks.iter_mut().flatten() {
             if v.len() >= max { break; }
             if t.state != State::Call || t.taken || t.on != NONE || t.pid == skip { continue; }
-            let (ptr, len) = (t.req.0, t.req.1.min(8192));
+            // Whole: `SYS_CALL` refused what is longer than `REQUEST_MAX`. Cut short here, a write would lose its end.
+            let (ptr, len) = (t.req.0, t.req.1);
             let Some(sp) = t.sp(&s.spaces) else { continue };
             // Copied before it is looked at: the program's other threads may change the bytes in between.
             let data = sp.read_vec(ptr, len as usize).unwrap_or_default();
