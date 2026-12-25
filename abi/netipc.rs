@@ -20,7 +20,7 @@
 //! it names.
 
 pub const MAGIC: u32 = 0x4454_454E; // "NETD"
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// Ethernet frames in each direction: `SLOTS` slots of `SLOT_BYTES`: length (u32), a flag byte (`SLOT_*`), three
 /// zero bytes, the frame.
@@ -36,6 +36,13 @@ pub const SLOT_JUDGE_IN: u8 = 1;
 pub const SLOT_JUDGE_OUT: u8 = 2;
 pub const SLOT_ADMITTED: u8 = 3;
 pub const SLOT_RELEASED: u8 = 4;
+/// The same for packets inside the VPN tunnel, which the firewall would otherwise see only encrypted. They have no
+/// Ethernet header of their own: `netd` puts one with zero addresses before them. `SLOT_TUN_IN` (decrypted, from the
+/// peer) comes back as `SLOT_TUN_ADMITTED`, `SLOT_TUN_OUT` (to be encrypted) as `SLOT_TUN_RELEASED`.
+pub const SLOT_TUN_IN: u8 = 5;
+pub const SLOT_TUN_OUT: u8 = 6;
+pub const SLOT_TUN_ADMITTED: u8 = 7;
+pub const SLOT_TUN_RELEASED: u8 = 8;
 /// The most frames waiting to come back from judging; more are dropped.
 pub const JUDGED_MAX: usize = 64;
 pub const SLOTS: usize = 64;
@@ -67,8 +74,9 @@ pub const OP_SERVE: u32 = 5; // b = port
 pub const OP_UNSERVE: u32 = 6;
 pub const OP_DNS_LIST: u32 = 7; // Answer: lines "name<TAB>address,...<TAB>seconds<TAB>A|AAAA"; a = hits, b = misses
 pub const OP_DNS_FLUSH: u32 = 8;
-/// The WireGuard tunnel: a = `VPN_UP` (payload: the wg-quick style configuration text), `VPN_DOWN`, `VPN_STATUS`
-/// (answer: status lines; a = 1 when a session is up) or `VPN_PING` (b = address inside the tunnel; a = round trip ms).
+/// The WireGuard tunnel: a = `VPN_UP` (payload: the wg-quick style configuration text; answer: a = the local UDP port
+/// the file asks to listen on, 0 for none), `VPN_DOWN`, `VPN_STATUS` (answer: status lines; a = 1 when a session is up)
+/// or `VPN_PING` (b = IPv4 address inside the tunnel, or its IPv6 one as the payload; a = round trip ms).
 pub const OP_VPN: u32 = 9;
 pub const VPN_UP: u64 = 1;
 pub const VPN_DOWN: u64 = 2;

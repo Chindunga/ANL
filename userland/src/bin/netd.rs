@@ -12,6 +12,7 @@
 #![no_std]
 #![no_main]
 extern crate alloc;
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -36,6 +37,11 @@ static ALLOC: GrowHeap = GrowHeap::new(1 << 20, 16 << 20);
 const STACK_BYTES: usize = 512 << 10;
 /// Longest sleep between polls when smoltcp has no timer due sooner.
 const IDLE_MS: u64 = 50;
+/// What a frame grows by over the radio (the air header, the 802.11 header, LLC/SNAP and CCMP).
+const AIR_EXTRA: usize = 52;
+/// The packet size smoltcp is given for links of `mtu`. It fills IPv4 fragments to the brim, but every one of them
+/// except the last must hold a multiple of 8 bytes, as offsets count in eights: at 1500 that comes out by itself.
+const fn even(mtu: usize) -> usize { mtu - (mtu - 20) % 8 }
 /// Frames a peer may send before it waits for an answer, per connection.
 const BURST: usize = 16;
 
@@ -86,7 +92,13 @@ fn ip_str(a: &[u8; 4]) -> String { format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]
 /// `ra` keeps the last IPv6 router advertisement seen, `claims` the last neighbour messages: smoltcp passes them by,
 /// netd reads them itself.
 /// `radio` is the Wi-Fi station, once a scan or join has turned it on.
-struct Rings { rx: *mut u8, tx: *mut u8, tx_full: u64, /** Router advertisements not read yet. */ ra: Vec<Vec<u8>>, claims: Vec<Vec<u8>>, radio: Option<Radio> }
+struct Rings { rx: *mut u8, tx: *mut u8, tx_full: u64, /** Router advertisements not read yet. */ ra: Vec<Vec<u8>>, claims: Vec<Vec<u8>>, radio: Option<Radio>,
+    /// Packets inside the VPN tunnel that the firewall let through, without the header they were judged with: those
+    /// from the peer, for the tunnel's stack, and those to encrypt.
+    tun_in: VecDeque<Vec<u8>>, tun_out: VecDeque<Vec<u8>> }
+
+/// Packets of the tunnel waiting at each step (`ipc::SLOTS`); more are dropped, as on a full link.
+const TUN_QUEUE: usize = ipc::SLOTS;
 
 impl Rings {
     fn slot(base: *mut u8, i: u32) -> *mut u8 { unsafe { base.add((i as usize % ipc::SLOTS) * ipc::SLOT_BYTES) } }
@@ -117,6 +129,14 @@ impl Rings {
     /// Sends a frame over the link in use. Over the radio, the firewall judges it before it is encrypted
     /// (`ipc::SLOT_JUDGE_OUT`).
     fn send_link(&mut self, f: &[u8]) { let flag = if self.on_air() { ipc::SLOT_JUDGE_OUT } else { ipc::SLOT_WIRE }; self.send(f, flag); }
+    /// Hands a packet of the VPN tunnel to the firewall (`ipc::SLOT_TUN_IN` or `SLOT_TUN_OUT`), with an Ethernet header
+    /// that says no more than its protocol.
+    fn judge(&mut self, p: &[u8], flag: u8) {
+        let mut f = vec![0u8; 14 + p.len()];
+        f[12..14].copy_from_slice(if p[0] >> 4 == 6 { &[0x86, 0xdd] } else { &[0x08, 0x00] });
+        f[14..].copy_from_slice(p);
+        self.send(&f, flag);
+    }
     fn room(&self) -> bool { get!(tx_wr).wrapping_sub(get!(tx_rd)) < ipc::SLOTS as u32 }
     fn send(&mut self, f: &[u8], flag: u8) {
         if !self.room() || f.len() > ipc::FRAME_MAX { self.tx_full += 1; return; }
@@ -159,6 +179,11 @@ impl phy::Device for Phy<'_> {
                 ipc::SLOT_ADMITTED => return Some((Rx(p), Tx(&mut *self.0))),
                 // Let out by the firewall: encrypt and send over the radio.
                 ipc::SLOT_RELEASED => self.0.air_send(&p),
+                // Inside the VPN tunnel: taken from here by `vpn_step`.
+                ipc::SLOT_TUN_ADMITTED | ipc::SLOT_TUN_RELEASED if p.len() > 14 => {
+                    let q = if flag == ipc::SLOT_TUN_ADMITTED { &mut self.0.tun_in } else { &mut self.0.tun_out };
+                    if q.len() < TUN_QUEUE { q.push_back(p[14..].to_vec()); }
+                }
                 ipc::SLOT_WIRE if p[12..14] == ipc::ETH_AIR.to_be_bytes() => self.0.air_in(&p),
                 // While joined to a network the interface follows the radio, not the wire.
                 ipc::SLOT_WIRE if !self.0.on_air() => return Some((Rx(p), Tx(&mut *self.0))),
@@ -171,7 +196,8 @@ impl phy::Device for Phy<'_> {
         let mut c = DeviceCapabilities::default();
         c.medium = Medium::Ethernet;
         // Over the radio a frame grows by the air header, the 802.11 header, LLC/SNAP and CCMP (52 bytes in all).
-        c.max_transmission_unit = if self.0.radio.is_some() { ipc::FRAME_MAX - 52 } else { ipc::FRAME_MAX };
+        // smoltcp asks once, as the interface is made: `relink` makes a new one.
+        c.max_transmission_unit = 14 + even(if self.0.on_air() { ipc::FRAME_MAX - 14 - AIR_EXTRA } else { ipc::FRAME_MAX - 14 });
         // The window a connection offers, in full frames: half of what the adapter's ring and the kernel's mailbox
         // hold (32). With 1 every transfer sent one frame and waited for its answer.
         c.max_burst_size = Some(BURST);
@@ -194,8 +220,14 @@ const DNS_STALE_TTL_S: u64 = 30;
 /// does (RFC 8767).
 struct Cached { name: String, six: bool, addrs: Vec<netproto::filter::Addr>, until: u64, stale: u64 }
 
+/// A socket, and which interface it is on: the network's, or the VPN tunnel's (`tun`), which has sockets of its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct At { tun: bool, h: SocketHandle }
+
 /// An HTTP server connection: its socket, the request so far, the answer and how much of it went out.
-struct Conn { h: SocketHandle, req: Vec<u8>, out: Vec<u8>, sent: usize, closing: bool, peer: String, waiting: Option<(String, String, u32)> }
+struct Conn { h: At, req: Vec<u8>, out: Vec<u8>, sent: usize, closing: bool, peer: String, waiting: Option<(String, String, u32)> }
+/// Connections of the HTTP server through the VPN.
+const SERVE_TUN: usize = 2;
 struct Server { port: u16, conns: Vec<Conn>, hits: u64 }
 
 /// The multicast DNS group and port.
@@ -203,8 +235,10 @@ const MDNS: ([u8; 4], u16) = ([224, 0, 0, 251], 5353);
 
 /// A program's connection (`CALL_NET_*`): the kernel names it by id and keeps who owns it.
 /// `udp` is the far end of a UDP connection, or for a UDP listener (`any`) the sender of the last datagram.
-/// A TCP listener keeps its waiting sockets in `backlog` (`h` is the first of them).
-struct AppSock { id: u32, h: SocketHandle, udp: Option<(IpAddress, u16)>, any: bool, listen: Option<(u16, Vec<SocketHandle>)>, closing: Option<u64> }
+/// A TCP listener keeps its waiting sockets in `backlog` (`h` is the first of them), those on the VPN tunnel among
+/// them while it is up. A UDP listener then has a second socket there, `other`; `h` is the one the last datagram came
+/// to, and the answer leaves by.
+struct AppSock { id: u32, h: At, udp: Option<(IpAddress, u16)>, any: bool, other: Option<At>, listen: Option<(u16, Vec<At>)>, closing: Option<u64> }
 /// Most program connections netd keeps (the kernel's limit is the same).
 const APP_SOCKS: usize = 32;
 
@@ -226,7 +260,7 @@ struct Net {
     dns_cache: Vec<Cached>, dns_hits: u64, dns_misses: u64,
     next_port: u16,
     serve: Option<Server>,
-    lines: alloc::collections::VecDeque<(u8, String)>,
+    lines: VecDeque<(u8, String)>,
     fetch_base: *const u8,
     fetch_seq: u32,
     vpn: Option<Vpn>,
@@ -246,7 +280,36 @@ struct Net {
 }
 
 impl Net {
-    fn port(&mut self) -> u16 { self.next_port = if self.next_port >= 65000 { 49152 } else { self.next_port + 1 }; self.next_port }
+    /// The sockets of the network's interface, or of the tunnel's. A socket on the tunnel never outlives it
+    /// (`vpn_down` takes them away).
+    fn set(&mut self, tun: bool) -> &mut SocketSet<'static> { match self.vpn.as_mut() { Some(v) if tun => &mut v.sockets, _ => &mut self.sockets } }
+    fn tcp(&mut self, a: At) -> &mut tcp::Socket<'static> { self.set(a.tun).get_mut(a.h) }
+    fn udp(&mut self, a: At) -> &mut udp::Socket<'static> { self.set(a.tun).get_mut(a.h) }
+    fn add<T: smoltcp::socket::AnySocket<'static>>(&mut self, tun: bool, s: T) -> At { At { tun, h: self.set(tun).add(s) } }
+    fn drop_sock(&mut self, a: At) { self.set(a.tun).remove(a.h); }
+    fn connect(&mut self, a: At, to: (IpAddress, u16), lp: u16) -> Result<(), String> {
+        let (iface, set) = match self.vpn.as_mut() { Some(v) if a.tun => (&mut v.iface, &mut v.sockets), _ => (&mut self.iface, &mut self.sockets) };
+        set.get_mut::<tcp::Socket>(a.h).connect(iface.context(), to, lp).map_err(|e| format!("connect: {:?}", e))
+    }
+    /// Whether traffic to `dst` goes through the VPN tunnel. An error when it must and cannot: it never goes past it.
+    fn via(&self, dst: &Addr) -> Result<bool, String> {
+        let Some(v) = self.vpn.as_ref().filter(|v| !v.looking) else { return Ok(false) };
+        let links: Vec<wgproto::Net> = self.iface.ip_addrs().iter().map(|c| match c {
+            IpCidr::Ipv4(c) => (netproto::filter::v4(c.address().octets()), 96 + c.prefix_len()),
+            IpCidr::Ipv6(c) => (c.address().octets(), c.prefix_len()),
+        }).collect();
+        if !wgproto::through(dst, &v.conf.allowed, &links) { return Ok(false); }
+        let four = as_v4(dst).is_some();
+        if v.conf.addresses.iter().any(|a| wgproto::is_v4(&a.0) == four) { Ok(true) } else { Err(format!("the VPN has no IPv{} address", if four { 4 } else { 6 })) }
+    }
+    /// A local port nobody has: not the VPN's nor a UDP listener's.
+    fn port(&mut self) -> u16 {
+        loop {
+            self.next_port = if self.next_port >= 65000 { 49152 } else { self.next_port + 1 };
+            let p = self.next_port;
+            if self.vpn.as_ref().is_none_or(|v| v.port != p) && !self.apps.iter().any(|a| a.any && self.port_of(a) == p) { return p; }
+        }
+    }
     fn event(&mut self, l: String) { self.lines.push_back((ipc::LOG_EVENT, l)); }
 
     fn poll(&mut self) {
@@ -281,7 +344,7 @@ impl Net {
                 self.dns = dns;
                 put!(prefix, addr.prefix_len() as u32);
                 put!(router, router);
-                put!(dns, self.dns_manual.map_or(dns_ip, |m| as_v4(&m.0).unwrap_or_default()));
+                self.tell_dns();
                 put!(server, oct(server));
                 put!(lease, lease.unwrap_or(ipc::NO_LEASE));
                 fence(Ordering::SeqCst);
@@ -292,6 +355,13 @@ impl Net {
         }
     }
 
+    /// Milliseconds until the stack's next timer, the tunnel's included; at most `most`.
+    fn delay(&mut self, most: u64) -> u64 {
+        let ms = |d: Option<Duration>| d.map_or(most, |d| d.total_millis());
+        let own = ms(self.iface.poll_delay(now(), &self.sockets));
+        own.min(self.vpn.as_mut().map_or(most, |v| ms(v.iface.poll_delay(now(), &v.sockets)))).clamp(1, most)
+    }
+
     /// Polls until `f` gives an answer or `ms` pass, sleeping until smoltcp's next timer or a kernel wake-up.
     fn until<T>(&mut self, ms: u64, mut f: impl FnMut(&mut Self) -> Option<T>) -> Option<T> {
         let end = uptime_ms() + ms;
@@ -300,7 +370,7 @@ impl Net {
             if let Some(v) = f(self) { return Some(v); }
             let t = uptime_ms();
             if t > end { return None; }
-            let delay = self.iface.poll_delay(now(), &self.sockets).map_or(5, |d| d.total_millis()).clamp(1, 5);
+            let delay = self.delay(5);
             let mut b: Msg = [0; s::MSG_MAX + 4];
             wait_kernel(delay.min(end - t + 1), &mut b);
         }
@@ -315,10 +385,15 @@ impl Net {
         self.dns_cache.push(Cached { name: key, six, addrs, until, stale });
     }
 
+    /// The resolver reported to the kernel is the first IPv4 one asked.
+    fn tell_dns(&self) { put!(dns, self.resolvers().iter().find_map(|r| as_v4(&r.0)).unwrap_or_default()); }
+
     /// The resolvers asked, with their ports: the admin's, or those DHCP and the IPv6 routers named, by turns, so
     /// that the second try goes the other way where there are both.
+    /// While the VPN is up with resolvers of its own, only those are asked: the network's would learn every name.
     fn resolvers(&self) -> Vec<(Addr, u16)> {
         if let Some(m) = self.dns_manual { return vec![m]; }
+        if let Some(v) = self.vpn.as_ref().filter(|v| !v.looking && !v.conf.dns.is_empty()) { return v.conf.dns.iter().map(|d| (*d, netproto::dns::PORT)).collect(); }
         let (mut four, mut six) = (self.dns.iter().map(|d| netproto::filter::v4(*d)), self.dns6.iter().map(|d| d.0).chain(self.dhcp6.dns().iter().copied().filter(|d| !self.dns6.iter().any(|x| x.0 == *d))).filter(|d| self.usable6().next().is_some() || ndp::is_link_local(d)));
         let mut all = Vec::new();
         loop {
@@ -330,7 +405,10 @@ impl Net {
 
     /// Addresses of `name` (A records, mapped, or with `six` AAAA records), the milliseconds the lookup took, and
     /// the seconds left when it came from the cache.
-    fn resolve(&mut self, name: &str, six: bool) -> Result<(Vec<Addr>, u64, Option<u64>), String> {
+    fn resolve(&mut self, name: &str, six: bool) -> Result<(Vec<Addr>, u64, Option<u64>), String> { self.resolve_in(name, six, 5000) }
+
+    /// `resolve` within `budget` ms.
+    fn resolve_in(&mut self, name: &str, six: bool, budget: u64) -> Result<(Vec<Addr>, u64, Option<u64>), String> {
         if name.is_empty() || name.len() > 253 { return Err(String::from("bad name")); }
         let key = name.to_ascii_lowercase();
         let t = uptime_ms();
@@ -343,11 +421,11 @@ impl Net {
         let servers = self.resolvers();
         if servers.is_empty() { return Err(String::from("no DNS server (neither DHCP nor an IPv6 router named one)")); }
         self.dns_misses += 1;
-        // Two tries of 2.5 s, each with a fresh random id, going round the servers; an answer that is not
-        // ours counts as no answer.
+        // Two tries of half the time each (2.5 s), with a fresh random id, going round the servers; an answer that is
+        // not ours counts as no answer.
         let mut last = String::new();
-        // One budget of 5 s for every try, UDP and TCP: the kernel gives up on netd 3 s after that.
-        let end = t + 5000;
+        // One budget (5 s) for every try, UDP and TCP: the kernel gives up on netd 3 s after that.
+        let end = t + budget;
         for attempt in 0..2 {
             let left = end.saturating_sub(uptime_ms());
             if left < 100 { break; }
@@ -355,7 +433,7 @@ impl Net {
             self.rng ^= self.rng << 13; self.rng ^= self.rng >> 7; self.rng ^= self.rng << 17;
             let id = (self.rng >> 24) as u16;
             let q = if six { netproto::dns::query6(id, name) } else { netproto::dns::query(id, name) }.map_err(|_| format!("bad name {}", name))?;
-            let mut reply = match self.udp_ask(server, sport, &q, left.min(2500)) { Ok(r) => r, Err(e) => { last = e; continue } };
+            let mut reply = match self.udp_ask(server, sport, &q, left.min(budget / 2)) { Ok(r) => r, Err(e) => { last = e; continue } };
             // A cut answer (TC) is asked again over TCP, as RFC 7766 says: a 2-byte length, then the message.
             if netproto::dns::truncated(&reply) {
                 let mut framed = (q.len() as u16).to_be_bytes().to_vec();
@@ -412,23 +490,23 @@ impl Net {
             if let Some(c) = self.dns_cache.last_mut() { c.stale = stale.max(c.until); }
             return Ok((addrs, now - t, None));
         }
-        Err(format!("no DNS answer for {} within 5 s ({})", name, last))
+        Err(format!("no DNS answer for {} within {} s ({})", name, budget.div_ceil(1000), last))
     }
 
     fn udp_ask(&mut self, dst: Addr, dport: u16, data: &[u8], ms: u64) -> Result<Vec<u8>, String> {
         let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0u8; 8192]);
-        let h = self.sockets.add(udp::Socket::new(mk(), mk()));
+        let tun = self.via(&dst)?;
+        let h = self.add(tun, udp::Socket::new(mk(), mk()));
         let lp = self.port();
         let r = (|| {
-            let s = self.sockets.get_mut::<udp::Socket>(h);
+            let s = self.udp(h);
             s.bind(lp).map_err(|e| format!("bind: {:?}", e))?;
             s.send_slice(data, (ip_of(&dst), dport)).map_err(|e| format!("send: {:?}", e))?;
             self.until(ms, |n| {
-                let s = n.sockets.get_mut::<udp::Socket>(h);
-                match s.recv() { Ok((b, m)) if m.endpoint.addr == ip_of(&dst) && m.endpoint.port == dport => Some(b.to_vec()), _ => None }
+                match n.udp(h).recv() { Ok((b, m)) if m.endpoint.addr == ip_of(&dst) && m.endpoint.port == dport => Some(b.to_vec()), _ => None }
             }).ok_or_else(|| format!("no UDP reply from {} within {} ms", endpoint_str(&dst, dport), ms))
         })();
-        self.sockets.remove(h);
+        self.drop_sock(h);
         r
     }
 
@@ -457,7 +535,7 @@ impl Net {
             self.dns_cache.clear();
             put!(prefix, len as u32);
             put!(router, router);
-            put!(dns, self.dns_manual.map_or(dns, |m| as_v4(&m.0).unwrap_or_default()));
+            self.tell_dns();
             put!(server, [0; 4]);
             put!(lease, ipc::NO_LEASE);
             fence(Ordering::SeqCst);
@@ -469,22 +547,20 @@ impl Net {
     }
 
     fn tcp_exchange(&mut self, dst: Addr, dport: u16, req: &[u8], ms: u64) -> Result<(Vec<u8>, u64, u64), String> {
-        let h = self.sockets.add(tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; 65535]), tcp::SocketBuffer::new(vec![0u8; 16384])));
+        let tun = self.via(&dst)?;
+        let h = self.add(tun, tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; 65535]), tcp::SocketBuffer::new(vec![0u8; 16384])));
         let lp = self.port();
         let t0 = uptime_ms();
         let r = (|| {
-            {
-                let s = self.sockets.get_mut::<tcp::Socket>(h);
-                s.set_timeout(Some(Duration::from_millis(ms)));
-                s.connect(self.iface.context(), (ip_of(&dst), dport), lp).map_err(|e| format!("connect: {:?}", e))?;
-            }
-            self.until(ms, |n| { let s = n.sockets.get_mut::<tcp::Socket>(h); if s.may_send() { Some(true) } else if !s.is_open() { Some(false) } else { None } })
+            self.tcp(h).set_timeout(Some(Duration::from_millis(ms)));
+            self.connect(h, (ip_of(&dst), dport), lp)?;
+            self.until(ms, |n| { let s = n.tcp(h); if s.may_send() { Some(true) } else if !s.is_open() { Some(false) } else { None } })
                 .filter(|ok| *ok).ok_or_else(|| format!("connection to {} refused or timed out", endpoint_str(&dst, dport)))?;
             let hs = uptime_ms() - t0;
             let mut sent = 0;
             let mut data = Vec::new();
             let done = self.until(ms, |n| {
-                let s = n.sockets.get_mut::<tcp::Socket>(h);
+                let s = n.tcp(h);
                 if sent < req.len() && s.can_send() { sent += s.send_slice(&req[sent..]).unwrap_or(0); }
                 while s.can_recv() {
                     let mut buf = [0u8; 4096];
@@ -498,12 +574,12 @@ impl Net {
             if done.is_none() && data.is_empty() { return Err(format!("no answer from {} within {} ms", endpoint_str(&dst, dport), ms)); }
             Ok((data, hs, uptime_ms() - t0))
         })();
-        self.sockets.get_mut::<tcp::Socket>(h).close();
+        self.tcp(h).close();
         // Let the FIN go out, then free the socket.
-        let _ = self.until(200, |n| if n.sockets.get_mut::<tcp::Socket>(h).is_open() { None } else { Some(()) });
-        self.sockets.get_mut::<tcp::Socket>(h).abort();
+        let _ = self.until(200, |n| if n.tcp(h).is_open() { None } else { Some(()) });
+        self.tcp(h).abort();
         self.poll();
-        self.sockets.remove(h);
+        self.drop_sock(h);
         r
     }
 
@@ -516,8 +592,8 @@ impl Net {
         s.bind(lp).map_err(|e| format!("bind: {:?}", e))?;
         // RFC 6762 §11: a hop limit of 255 shows the question comes from the same link.
         s.set_hop_limit(Some(255));
-        let (id, h) = (self.new_id(), self.sockets.add(s));
-        self.apps.push(AppSock { id, h, udp: Some((v4(MDNS.0), MDNS.1)), any: false, listen: None, closing: None });
+        let (id, h) = (self.new_id(), self.add(false, s));
+        self.apps.push(AppSock { id, h, udp: Some((v4(MDNS.0), MDNS.1)), any: false, other: None, listen: None, closing: None });
         Ok(id)
     }
 
@@ -526,16 +602,17 @@ impl Net {
         if self.apps.len() >= APP_SOCKS { return Err(String::from("too many connections")); }
         if proto == ipc::SOCK_MDNS { return self.sock_mdns(); }
         if port == 0 { return Err(String::from("bad address or port")); }
+        let tun = self.via(&dst)?;
         let to = match as_v4(&dst) {
             Some(d) => {
                 if d == [0; 4] || d[0] == 127 || d[0] >= 224 { return Err(String::from("bad address or port")); }
-                if self.ip == [0; 4] { return Err(String::from("no network address yet")); }
+                if !tun && self.ip == [0; 4] { return Err(String::from("no network address yet")); }
                 v4(d)
             }
             None => {
                 // Not the unspecified address, loopback, multicast or an IPv4-compatible form.
                 if dst[..15] == [0; 15] || dst[0] == 0xff { return Err(String::from("bad address or port")); }
-                if self.usable6().next().is_none() && !ndp::is_link_local(&dst) { return Err(String::from("no IPv6 address yet")); }
+                if !tun && self.usable6().next().is_none() && !ndp::is_link_local(&dst) { return Err(String::from("no IPv6 address yet")); }
                 ip_of(&dst)
             }
         };
@@ -544,22 +621,29 @@ impl Net {
             ipc::SOCK_TCP => {
                 let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; 65535]), tcp::SocketBuffer::new(vec![0u8; 32768]));
                 s.set_timeout(Some(Duration::from_millis(ipc::SOCK_CONNECT_MS)));
-                s.connect(self.iface.context(), (to, port), lp).map_err(|e| format!("connect: {:?}", e))?;
-                (self.sockets.add(s), None)
+                let h = self.add(tun, s);
+                if let Err(e) = self.connect(h, (to, port), lp) { self.drop_sock(h); return Err(e); }
+                (h, None)
             }
             ipc::SOCK_UDP => {
                 let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0u8; 32768]);
                 let mut s = udp::Socket::new(mk(), mk());
                 s.bind(lp).map_err(|e| format!("bind: {:?}", e))?;
-                (self.sockets.add(s), Some((to, port)))
+                (self.add(tun, s), Some((to, port)))
             }
             _ => return Err(String::from("unknown protocol")),
         };
         let id = self.next_sock;
         self.next_sock = self.next_sock.wrapping_add(1).max(1);
-        self.apps.push(AppSock { id, h, udp, any: false, listen: None, closing: None });
+        self.apps.push(AppSock { id, h, udp, any: false, other: None, listen: None, closing: None });
         self.poll();
         Ok(id)
+    }
+
+    /// The local port of a UDP listener.
+    fn port_of(&self, a: &AppSock) -> u16 {
+        let set = match self.vpn.as_ref() { Some(v) if a.h.tun => &v.sockets, _ => &self.sockets };
+        set.get::<udp::Socket>(a.h.h).endpoint().port
     }
 
     fn new_id(&mut self) -> u32 {
@@ -568,10 +652,25 @@ impl Net {
         id
     }
 
-    fn listener(&mut self, port: u16) -> Result<SocketHandle, String> {
+    fn listener(&mut self, tun: bool, port: u16) -> Result<At, String> {
         let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; 65535]), tcp::SocketBuffer::new(vec![0u8; 32768]));
         s.listen(port).map_err(|e| format!("listen: {:?}", e))?;
-        Ok(self.sockets.add(s))
+        Ok(self.add(tun, s))
+    }
+    /// A UDP listener's socket on one of the interfaces.
+    fn udp_listener(&mut self, tun: bool, port: u16) -> Result<At, String> {
+        let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0u8; 32768]);
+        let mut s = udp::Socket::new(mk(), mk());
+        s.bind(port).map_err(|e| format!("bind: {:?}", e))?;
+        Ok(self.add(tun, s))
+    }
+    /// `LISTEN_BACKLOG` waiting sockets on one of the interfaces.
+    fn backlog(&mut self, tun: bool, port: u16) -> Result<Vec<At>, String> {
+        let mut v = Vec::new();
+        for _ in 0..ipc::LISTEN_BACKLOG {
+            match self.listener(tun, port) { Ok(h) => v.push(h), Err(e) => { for h in v { self.drop_sock(h); } return Err(e); } }
+        }
+        Ok(v)
     }
 
     /// A program's listening socket on `port` (every address of this machine).
@@ -579,27 +678,23 @@ impl Net {
         if self.apps.len() >= APP_SOCKS { return Err(String::from("too many connections")); }
         if port == 0 { return Err(String::from("bad port")); }
         let tcp_taken = self.serve.as_ref().is_some_and(|s| s.port == port) || self.apps.iter().any(|a| a.listen.as_ref().is_some_and(|l| l.0 == port));
-        let udp_taken = self.apps.iter().any(|a| a.any && self.sockets.get::<udp::Socket>(a.h).endpoint().port == port);
+        let udp_taken = self.apps.iter().any(|a| a.any && self.port_of(a) == port) || self.vpn.as_ref().is_some_and(|v| v.port == port);
         let (h, any, listen) = match proto {
             ipc::SOCK_TCP => {
                 if tcp_taken { return Err(String::from("the port is in use")); }
-                let mut backlog = Vec::new();
-                for _ in 0..ipc::LISTEN_BACKLOG {
-                    match self.listener(port) { Ok(h) => backlog.push(h), Err(e) => { for h in backlog { self.sockets.remove(h); } return Err(e); } }
-                }
+                let mut backlog = self.backlog(false, port)?;
+                if self.vpn.is_some() { backlog.extend(self.backlog(true, port)?); }
                 (backlog[0], false, Some((port, backlog)))
             }
             ipc::SOCK_UDP => {
                 if udp_taken { return Err(String::from("the port is in use")); }
-                let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0u8; 32768]);
-                let mut s = udp::Socket::new(mk(), mk());
-                s.bind(port).map_err(|e| format!("bind: {:?}", e))?;
-                (self.sockets.add(s), true, None)
+                (self.udp_listener(false, port)?, true, None)
             }
             _ => return Err(String::from("unknown protocol")),
         };
         let id = self.new_id();
-        self.apps.push(AppSock { id, h, udp: None, any, listen, closing: None });
+        let other = if any && self.vpn.is_some() { Some(self.udp_listener(true, port)?) } else { None };
+        self.apps.push(AppSock { id, h, udp: None, any, other, listen, closing: None });
         self.poll();
         Ok(id)
     }
@@ -610,22 +705,22 @@ impl Net {
         let Some((port, backlog)) = self.apps[i].listen.clone() else { return Err(String::from("not listening")) };
         // A handshake that failed leaves its socket closed: it listens again.
         for &h in &backlog {
-            let s = self.sockets.get_mut::<tcp::Socket>(h);
+            let s = self.tcp(h);
             if s.state() == tcp::State::Closed { let _ = s.listen(port); }
         }
         if !room || self.apps.len() >= APP_SOCKS { return Ok((ipc::SOCK_ST_LISTENING, 0, 0, Vec::new())); }
-        let Some(k) = backlog.iter().position(|&h| !matches!(self.sockets.get::<tcp::Socket>(h).state(), tcp::State::Listen | tcp::State::SynReceived)) else {
+        let Some(k) = backlog.iter().position(|&h| !matches!(self.tcp(h).state(), tcp::State::Listen | tcp::State::SynReceived)) else {
             return Ok((ipc::SOCK_ST_LISTENING, 0, 0, Vec::new()));
         };
         let h = backlog[k];
-        let peer = self.sockets.get::<tcp::Socket>(h).remote_endpoint();
-        let fresh = self.listener(port)?;
+        let peer = self.tcp(h).remote_endpoint();
+        let fresh = self.listener(h.tun, port)?;
         let (peer_arg, peer_data) = peer.map_or((0, Vec::new()), |e| peer_words(e.addr, e.port));
         let l = self.apps[i].listen.as_mut().unwrap();
         l.1[k] = fresh;
         self.apps[i].h = l.1[0];
         let id = self.new_id();
-        self.apps.push(AppSock { id, h, udp: None, any: false, listen: None, closing: None });
+        self.apps.push(AppSock { id, h, udp: None, any: false, other: None, listen: None, closing: None });
         self.poll();
         Ok((ipc::SOCK_ST_ACCEPTED, id as u64, peer_arg, peer_data))
     }
@@ -634,15 +729,16 @@ impl Net {
     fn sock_ready(&mut self, id: u32) -> u8 {
         let Ok(i) = self.app(id) else { return ipc::READY_GONE };
         if let Some((_, backlog)) = self.apps[i].listen.clone() {
-            let taken = backlog.iter().any(|&h| !matches!(self.sockets.get::<tcp::Socket>(h).state(), tcp::State::Listen | tcp::State::SynReceived | tcp::State::Closed));
+            let taken = backlog.iter().any(|&h| !matches!(self.tcp(h).state(), tcp::State::Listen | tcp::State::SynReceived | tcp::State::Closed));
             return if taken { ipc::READY_READ } else { 0 };
         }
         let h = self.apps[i].h;
         if self.apps[i].udp.is_some() || self.apps[i].any {
-            let s = self.sockets.get::<udp::Socket>(h);
-            return (if s.can_recv() { ipc::READY_READ } else { 0 }) | (if s.can_send() { ipc::READY_WRITE } else { 0 });
+            let more = self.apps[i].other.is_some_and(|o| self.udp(o).can_recv());
+            let s = self.udp(h);
+            return (if more || s.can_recv() { ipc::READY_READ } else { 0 }) | (if s.can_send() { ipc::READY_WRITE } else { 0 });
         }
-        let s = self.sockets.get::<tcp::Socket>(h);
+        let s = self.tcp(h);
         let opening = matches!(s.state(), tcp::State::SynSent | tcp::State::SynReceived);
         // Data, or the end (the peer finished, or the connection failed): a receive reports either.
         let read = s.can_recv() || (!opening && !s.may_recv());
@@ -660,11 +756,11 @@ impl Net {
         if self.apps[i].any && udp.is_none() { return Err(String::from("no datagram received yet")); }
         let n = match udp {
             Some(to) => {
-                let s = self.sockets.get_mut::<udp::Socket>(h);
+                let s = self.udp(h);
                 if !s.can_send() { 0 } else { s.send_slice(data, to).map_err(|e| format!("send: {:?}", e))?; data.len() }
             }
             None => {
-                let s = self.sockets.get_mut::<tcp::Socket>(h);
+                let s = self.tcp(h);
                 if !s.is_open() { return Err(String::from("the connection is closed")); }
                 if !s.may_send() && !matches!(s.state(), tcp::State::SynSent | tcp::State::SynReceived) { return Err(String::from("sending is finished")); }
                 if s.can_send() { s.send_slice(data).unwrap_or(0) } else { 0 }
@@ -682,8 +778,10 @@ impl Net {
         let (h, udp) = (self.apps[i].h, self.apps[i].udp);
         let max = max.min(ipc::RESP_MAX);
         if self.apps[i].any {
-            let s = self.sockets.get_mut::<udp::Socket>(h);
-            return match s.recv() {
+            // The other interface's socket first, so that neither waits while the other is busy.
+            if let Some(o) = self.apps[i].other { if self.udp(o).can_recv() { (self.apps[i].h, self.apps[i].other) = (o, Some(h)); } }
+            let h = self.apps[i].h;
+            return match self.udp(h).recv() {
                 Ok((b, m)) => {
                     // An IPv6 sender's address comes before the datagram (`ipc::PEER_V6`).
                     let (peer, mut data) = peer_words(m.endpoint.addr, m.endpoint.port);
@@ -696,7 +794,7 @@ impl Net {
         }
         match udp {
             Some((addr, port)) => {
-                let s = self.sockets.get_mut::<udp::Socket>(h);
+                let s = self.udp(h);
                 // Only datagrams from the host and port the program named; a question to the mDNS group is
                 // answered by each who has an answer.
                 let group = addr == v4(MDNS.0);
@@ -706,7 +804,7 @@ impl Net {
                 Ok((ipc::SOCK_ST_OPEN, Vec::new(), 0, 0))
             }
             None => {
-                let s = self.sockets.get_mut::<tcp::Socket>(h);
+                let s = self.tcp(h);
                 let mut data = Vec::new();
                 while data.len() < max && s.can_recv() {
                     let mut buf = [0u8; 4096];
@@ -728,7 +826,7 @@ impl Net {
     fn sock_set(&mut self, id: u32, option: u64, value: u64) -> Result<(), String> {
         let a = &self.apps[self.app(id)?];
         if a.udp.is_some() || a.any || a.listen.is_some() { return Err(String::from("not a TCP connection")); }
-        let s = self.sockets.get_mut::<tcp::Socket>(a.h);
+        let s = { let h = a.h; self.tcp(h) };
         match option {
             // Before it is open there is nothing to finish, and smoltcp would drop the connection.
             ipc::SET_FINISH if matches!(s.state(), tcp::State::SynSent | tcp::State::SynReceived) => return Err(String::from("the connection is not open yet")),
@@ -748,15 +846,18 @@ impl Net {
         let now = uptime_ms();
         if self.apps[i].listen.is_some() {
             let (_, backlog) = self.apps.remove(i).listen.unwrap();
-            for &h in &backlog { self.sockets.get_mut::<tcp::Socket>(h).abort(); }
+            for &h in &backlog { self.tcp(h).abort(); }
             self.poll();
-            for h in backlog { self.sockets.remove(h); }
+            for h in backlog { self.drop_sock(h); }
             return;
         }
-        if self.apps[i].any { let h = self.apps.remove(i).h; self.sockets.remove(h); self.poll(); return; }
-        match self.apps[i].udp {
-            Some(_) => { let h = self.apps.remove(i).h; self.sockets.remove(h); }
-            None => { self.sockets.get_mut::<tcp::Socket>(self.apps[i].h).close(); self.apps[i].closing = Some(now); }
+        let h = self.apps[i].h;
+        if self.apps[i].any || self.apps[i].udp.is_some() {
+            let other = self.apps.remove(i).other;
+            for h in core::iter::once(h).chain(other) { self.drop_sock(h); }
+        } else {
+            self.tcp(h).close();
+            self.apps[i].closing = Some(now);
         }
         self.poll();
     }
@@ -766,14 +867,14 @@ impl Net {
         let now = uptime_ms();
         let mut i = 0;
         while i < self.apps.len() {
-            let a = &self.apps[i];
-            if let Some(at) = a.closing {
-                let s = self.sockets.get_mut::<tcp::Socket>(a.h);
+            let h = self.apps[i].h;
+            if let Some(at) = self.apps[i].closing {
+                let s = self.tcp(h);
                 if !s.is_open() || now.saturating_sub(at) > ipc::SOCK_LINGER_MS {
                     s.abort();
-                    let h = self.apps.remove(i).h;
+                    self.apps.remove(i);
                     self.poll();
-                    self.sockets.remove(h);
+                    self.drop_sock(h);
                     continue;
                 }
             }
@@ -952,60 +1053,60 @@ impl Net {
         t.into_bytes()
     }
 
-    fn ping6(&mut self, dst: [u8; 16], seq: u16) -> Option<u64> {
-        let src = if ndp::is_link_local(&dst) { self.ll6 } else {
+    fn ping6(&mut self, dst: [u8; 16], seq: u16, tun: bool, ms: u64) -> Option<u64> {
+        let src = if tun { self.vpn.as_ref()?.conf.addresses.iter().map(|a| a.0).find(|a| !wgproto::is_v4(a))? } else if ndp::is_link_local(&dst) { self.ll6 } else {
             // The address in the destination's own network, else the first.
             self.usable6().find(|a| a[..8] == dst[..8]).or_else(|| self.usable6().next())?
         };
         let (s6, d6) = (Ipv6Address::from(src), Ipv6Address::from(dst));
         let mk = || icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 4], vec![0u8; 1024]);
-        let h = self.sockets.add(icmp::Socket::new(mk(), mk()));
+        let h = self.add(tun, icmp::Socket::new(mk(), mk()));
         let ident = 0x4156;
         let caps = ChecksumCapabilities::default();
         let t0 = uptime_ms();
         let ok = (|| {
-            let s = self.sockets.get_mut::<icmp::Socket>(h);
+            let s = self.set(tun).get_mut::<icmp::Socket>(h.h);
             s.bind(icmp::Endpoint::Ident(ident)).ok()?;
             let payload = b"AuroraOS ping6 (smoltcp icmp)";
             let repr = Icmpv6Repr::EchoRequest { ident, seq_no: seq, data: payload };
             let mut buf = vec![0u8; repr.buffer_len()];
             repr.emit(&s6, &d6, &mut Icmpv6Packet::new_unchecked(&mut buf[..]), &caps);
             s.send_slice(&buf, IpAddress::Ipv6(d6)).ok()?;
-            self.until(1000, |n| {
-                let s = n.sockets.get_mut::<icmp::Socket>(h);
+            self.until(ms, |n| {
+                let s = n.set(tun).get_mut::<icmp::Socket>(h.h);
                 let (b, from) = s.recv().ok()?;
                 if from != IpAddress::Ipv6(d6) { return None; }
                 let p = Icmpv6Packet::new_checked(b).ok()?;
                 match Icmpv6Repr::parse(&d6, &s6, &p, &caps).ok()? { Icmpv6Repr::EchoReply { seq_no, .. } if seq_no == seq => Some(()), _ => None }
             })
         })();
-        self.sockets.remove(h);
+        self.drop_sock(h);
         ok.map(|_| uptime_ms() - t0)
     }
 
-    fn ping(&mut self, dst: [u8; 4], seq: u16) -> Option<u64> {
+    fn ping(&mut self, dst: [u8; 4], seq: u16, tun: bool, ms: u64) -> Option<u64> {
         let mk = || icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 4], vec![0u8; 1024]);
-        let h = self.sockets.add(icmp::Socket::new(mk(), mk()));
+        let h = self.add(tun, icmp::Socket::new(mk(), mk()));
         let ident = 0x4155;
         let caps = ChecksumCapabilities::default();
         let t0 = uptime_ms();
         let ok = (|| {
-            let s = self.sockets.get_mut::<icmp::Socket>(h);
+            let s = self.set(tun).get_mut::<icmp::Socket>(h.h);
             s.bind(icmp::Endpoint::Ident(ident)).ok()?;
             let payload = b"AuroraOS ping (smoltcp icmp)";
             let repr = Icmpv4Repr::EchoRequest { ident, seq_no: seq, data: payload };
             let mut buf = vec![0u8; repr.buffer_len()];
             repr.emit(&mut Icmpv4Packet::new_unchecked(&mut buf[..]), &caps);
             s.send_slice(&buf, v4(dst)).ok()?;
-            self.until(1000, |n| {
-                let s = n.sockets.get_mut::<icmp::Socket>(h);
+            self.until(ms, |n| {
+                let s = n.set(tun).get_mut::<icmp::Socket>(h.h);
                 let (b, from) = s.recv().ok()?;
                 if from != v4(dst) { return None; }
                 let p = Icmpv4Packet::new_checked(b).ok()?;
                 match Icmpv4Repr::parse(&p, &caps).ok()? { Icmpv4Repr::EchoReply { seq_no, .. } if seq_no == seq => Some(()), _ => None }
             })
         })();
-        self.sockets.remove(h);
+        self.drop_sock(h);
         ok.map(|_| uptime_ms() - t0)
     }
 
@@ -1015,13 +1116,13 @@ impl Net {
         if self.apps.iter().any(|a| a.listen.as_ref().is_some_and(|l| l.0 == port)) { return Err(String::from("a program listens on that port")); }
         self.stop_server();
         let mut conns: Vec<Conn> = Vec::new();
-        for _ in 0..6 {
-            let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; 8192]), tcp::SocketBuffer::new(vec![0u8; 65535]));
-            if let Err(e) = s.listen(port) {
-                for c in conns.drain(..) { self.sockets.remove(c.h); }
-                return Err(format!("listen: {:?}", e));
+        // Connections it can hold at once: six from the network, and two through the VPN while that is up.
+        let tunnel = if self.vpn.is_some() { SERVE_TUN } else { 0 };
+        for k in 0..6 + tunnel {
+            match self.serve_conn(k >= 6, port) {
+                Ok(c) => conns.push(c),
+                Err(e) => { for c in conns { self.drop_sock(c.h); } return Err(e); }
             }
-            conns.push(Conn { h: self.sockets.add(s), req: Vec::new(), out: Vec::new(), sent: 0, closing: false, peer: String::new(), waiting: None });
         }
         self.serve = Some(Server { port, conns, hits: 0 });
         put!(serve_hits, 0);
@@ -1029,10 +1130,17 @@ impl Net {
         Ok(())
     }
 
+    fn serve_conn(&mut self, tun: bool, port: u16) -> Result<Conn, String> {
+        let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0u8; 8192]), tcp::SocketBuffer::new(vec![0u8; 65535]));
+        s.listen(port).map_err(|e| format!("listen: {:?}", e))?;
+        Ok(Conn { h: self.add(tun, s), req: Vec::new(), out: Vec::new(), sent: 0, closing: false, peer: String::new(), waiting: None })
+    }
+
     fn stop_server(&mut self) {
         if let Some(s) = self.serve.take() {
-            for c in s.conns { self.sockets.get_mut::<tcp::Socket>(c.h).abort(); self.sockets.remove(c.h); }
+            for c in &s.conns { self.tcp(c.h).abort(); }
             self.poll();
+            for c in s.conns { self.drop_sock(c.h); }
         }
         put!(serve_port, 0);
     }
@@ -1073,7 +1181,7 @@ impl Net {
             let h = srv.conns[i].h;
             {
                 let c = &mut srv.conns[i];
-                let s = self.sockets.get_mut::<tcp::Socket>(h);
+                let s = self.tcp(h);
                 if s.state() == tcp::State::TimeWait { s.abort(); }
                 if !s.is_open() && c.waiting.is_none() {
                     let _ = s.listen(srv.port);
@@ -1103,13 +1211,13 @@ impl Net {
                     if c.req.len() > 8192 { self.answer(&mut srv, i, &method, &path, 431, TXT, b"request too large\n".to_vec()); }
                     else if method != "GET" && method != "HEAD" { self.answer(&mut srv, i, &method, &path, 405, TXT, b"only GET and HEAD\n".to_vec()); }
                     else if let Some(seq) = self.ask_file(&path) { srv.conns[i].waiting = Some((method, path, seq)); }
-                } else if self.sockets.get_mut::<tcp::Socket>(h).state() == tcp::State::CloseWait {
-                    self.sockets.get_mut::<tcp::Socket>(h).close(); // peer went away without a request
+                } else if self.tcp(h).state() == tcp::State::CloseWait {
+                    self.tcp(h).close(); // peer went away without a request
                     srv.conns[i].closing = true;
                 }
             }
             let c = &mut srv.conns[i];
-            let s = self.sockets.get_mut::<tcp::Socket>(h);
+            let s = self.tcp(h);
             if !c.out.is_empty() && c.sent < c.out.len() && s.can_send() {
                 c.sent += s.send_slice(&c.out[c.sent..]).unwrap_or(0);
                 if c.sent == c.out.len() { s.close(); c.closing = true; }
@@ -1176,8 +1284,7 @@ impl Net {
                 let (addr, port) = (<Addr>::try_from(&payload[..]).unwrap_or_else(|_| netproto::filter::v4(ipc::arg_addr(a))), b as u16);
                 self.dns_manual = (as_v4(&addr) != Some([0; 4])).then_some((addr, if port == 0 { netproto::dns::PORT } else { port }));
                 self.dns_cache.clear();
-                // The resolver reported to the kernel is the one asked.
-                put!(dns, self.dns_manual.map_or(self.dns.first().copied().unwrap_or([0; 4]), |m| as_v4(&m.0).unwrap_or_default()));
+                self.tell_dns();
                 let t = match self.dns_manual {
                     Some((d, p)) => format!("dns: the admin's resolver {} in place of DHCP's", endpoint_str(&d, p)),
                     None => format!("dns: back to DHCP's resolvers ({})", self.resolvers().iter().map(|r| addr_str(&r.0)).collect::<Vec<_>>().join(", ")),
@@ -1188,11 +1295,11 @@ impl Net {
             ipc::OP_IFCONFIG => Ok((0, 0, 0, self.ifconfig(a, b, c).into_bytes())),
             ipc::OP_UDP => self.udp_ask(netproto::filter::v4(ipc::arg_addr(a)), b as u16, &payload, ms).map(|d| (0, 0, 0, d)),
             ipc::OP_TCP => self.tcp_exchange(netproto::filter::v4(ipc::arg_addr(a)), b as u16, &payload, ms).map(|(d, hs, total)| (hs, total, 0, d)),
-            ipc::OP_PING => self.ping(ipc::arg_addr(a), b as u16).map(|ms| (ms, 0, 0, Vec::new())).ok_or_else(|| String::from("no reply")),
+            ipc::OP_PING => { let dst = ipc::arg_addr(a); self.via(&netproto::filter::v4(dst)).and_then(|tun| self.ping(dst, b as u16, tun, 1000).map(|ms| (ms, 0, 0, Vec::new())).ok_or_else(|| String::from("no reply"))) }
             ipc::OP_PING6 => match <[u8; 16]>::try_from(&payload[..payload.len().min(16)]) {
                 Err(_) => Err(String::from("bad address")),
-                Ok(dst) => self.ping6(dst, b as u16).map(|ms| (ms, 0, 0, Vec::new()))
-                    .ok_or_else(|| String::from(if self.usable6().next().is_none() && !ndp::is_link_local(&dst) { "no IPv6 address yet" } else { "no reply" })),
+                Ok(dst) => self.via(&dst).and_then(|tun| self.ping6(dst, b as u16, tun, 1000).map(|ms| (ms, 0, 0, Vec::new()))
+                    .ok_or_else(|| String::from(if !tun && self.usable6().next().is_none() && !ndp::is_link_local(&dst) { "no IPv6 address yet" } else { "no reply" }))),
             },
             ipc::OP_V6 => Ok((self.usable6().next().is_some() as u64, 0, 0, self.v6_text())),
             ipc::OP_SERVE => self.start_server(b as u16).map(|_| (0, 0, 0, Vec::new())),
@@ -1243,31 +1350,38 @@ impl Net {
 
 // ---------------------------------------------------------------- the WireGuard tunnel
 /// The tunnel's side of smoltcp: IP packets (no link layer) queued in both directions.
-struct WgDev { rx: alloc::collections::VecDeque<Vec<u8>>, tx: alloc::collections::VecDeque<Vec<u8>> }
+struct WgDev { rx: VecDeque<Vec<u8>>, tx: VecDeque<Vec<u8>>, mtu: usize }
 struct WgRx(Vec<u8>);
-struct WgTx<'a>(&'a mut alloc::collections::VecDeque<Vec<u8>>);
+struct WgTx<'a>(&'a mut VecDeque<Vec<u8>>);
 impl phy::RxToken for WgRx { fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R { f(&self.0) } }
 impl phy::TxToken for WgTx<'_> {
-    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R { let mut b = vec![0u8; len]; let r = f(&mut b); if self.0.len() < 64 { self.0.push_back(b); } r }
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R { let mut b = vec![0u8; len]; let r = f(&mut b); self.0.push_back(b); r }
 }
 impl phy::Device for WgDev {
     type RxToken<'b> = WgRx where Self: 'b;
     type TxToken<'b> = WgTx<'b> where Self: 'b;
     fn receive(&mut self, _: Instant) -> Option<(WgRx, WgTx<'_>)> { let p = self.rx.pop_front()?; Some((WgRx(p), WgTx(&mut self.tx))) }
-    fn transmit(&mut self, _: Instant) -> Option<WgTx<'_>> { Some(WgTx(&mut self.tx)) }
+    /// While the queue is full the sockets keep what they have.
+    fn transmit(&mut self, _: Instant) -> Option<WgTx<'_>> { (self.tx.len() < TUN_QUEUE).then_some(WgTx(&mut self.tx)) }
     fn capabilities(&self) -> DeviceCapabilities {
         let mut c = DeviceCapabilities::default();
         c.medium = Medium::Ip;
-        c.max_transmission_unit = ipc::VPN_MTU;
+        c.max_transmission_unit = self.mtu;
+        c.max_burst_size = Some(BURST);
         c
     }
 }
 
-/// A WireGuard tunnel to one peer (netd is always the initiator): its own smoltcp interface and sockets, and the
-/// UDP socket on the network that carries it.
+/// A WireGuard tunnel to one peer: its own smoltcp interface and sockets, and the UDP socket on the network that
+/// carries it. Connections to the networks the peer may have (`AllowedIPs`) are made on the tunnel's interface.
 struct Vpn {
     conf: wgproto::WgConf,
     tun: wgproto::Tunnel,
+    /// The peer: the file's address, or what its name gave; None until it is known, and when a handshake was given
+    /// up, as the name may lead elsewhere by then. `looking`: the name is being looked up, past the tunnel.
+    endpoint: Option<IpAddress>, look_at: u64, gave_up: u64, looking: bool,
+    /// Where the carrying socket is bound.
+    port: u16,
     udp: SocketHandle,
     iface: Interface,
     dev: WgDev,
@@ -1275,6 +1389,20 @@ struct Vpn {
     sent: u64, received: u64, refused: u64, last_error: String,
     handshake_at: Option<u64>, said_up: bool,
 }
+
+impl Vpn {
+    fn allows(&self, a: &Addr) -> bool { self.conf.allowed.iter().any(|n| wgproto::in_net(a, n)) }
+    fn peer_str(&self) -> String {
+        match &self.conf.endpoint { (wgproto::Host::Addr(a), p) => endpoint_str(a, *p), (wgproto::Host::Name(n), p) => format!("{}:{}", n, p) }
+    }
+}
+fn nets_str(l: &[wgproto::Net]) -> String {
+    l.iter().map(|(a, n)| format!("{}/{}", addr_str(a), if wgproto::is_v4(a) { n - 96 } else { *n })).collect::<Vec<_>>().join(", ")
+}
+/// How often a peer's name is looked up while there is no answer, and how long each look-up may take: requests of the
+/// kernel wait meanwhile.
+const LOOK_MS: u64 = 10_000;
+const LOOK_BUDGET_MS: u64 = 1_500;
 
 /// 32 bytes from the kernel's generator, for ephemeral keys.
 fn fresh_keys() -> wgproto::Fresh {
@@ -1298,141 +1426,203 @@ impl Net {
             ipc::VPN_UP => {
                 let text = core::str::from_utf8(payload).map_err(|_| String::from("the configuration is not text"))?;
                 let conf = wgproto::parse_conf(text)?;
-                self.vpn_down();
-                let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 32], vec![0u8; 65535]);
-                let udp = self.sockets.add(udp::Socket::new(mk(), mk()));
-                let lp = self.port();
-                self.sockets.get_mut::<udp::Socket>(udp).bind(lp).map_err(|e| format!("bind: {:?}", e))?;
-                let mut dev = WgDev { rx: Default::default(), tx: Default::default() };
-                let mut cfg = Config::new(HardwareAddress::Ip);
-                cfg.random_seed = self.rng;
-                let mut iface = Interface::new(cfg, &mut dev, now());
-                let (addr, len) = conf.address;
-                iface.update_ip_addrs(|x| { let _ = x.push(IpCidr::new(v4(addr), len)); });
-                // Everything the interface sends goes to the tunnel; the allowed networks decide what may.
-                let _ = iface.routes_mut().add_default_ipv4_route(Ipv4Address::from(addr));
-                let tun = wgproto::Tunnel::new(wgproto::Config { private: conf.private, peer_public: conf.peer_public, psk: conf.psk, keepalive_s: conf.keepalive_s }, self.rng as u32);
-                let (ep, port) = conf.endpoint;
-                let line = format!("vpn: up, address {}/{}, peer {}:{}, {} allowed network(s), local UDP port {}", ip_str(&addr), len, ip_str(&ep), port, conf.allowed.len(), lp);
-                self.vpn = Some(Vpn { conf, tun, udp, iface, dev, sockets: SocketSet::new(Vec::new()), sent: 0, received: 0, refused: 0, last_error: String::new(), handshake_at: None, said_up: false });
-                // Start the handshake now rather than with the first packet.
-                let out = { let v = self.vpn.as_mut().unwrap(); v.tun.initiate(uptime_ms(), tai64n(), fresh_keys()) };
-                self.vpn_send(&[out]);
-                self.event(line.clone());
-                Ok((0, 0, 0, line.into_bytes()))
+                let listen = conf.listen_port.unwrap_or(0);
+                let line = self.vpn_up(conf)?;
+                Ok((listen as u64, 0, 0, line.into_bytes()))
             }
             ipc::VPN_DOWN => { let was = self.vpn.is_some(); self.vpn_down(); Ok((was as u64, 0, 0, Vec::new())) }
             ipc::VPN_STATUS => {
                 let Some(v) = self.vpn.as_ref() else { return Ok((0, 0, 0, b"vpn: down".to_vec())) };
                 let t = uptime_ms();
-                let (ep, port) = v.conf.endpoint;
                 let session = match (v.tun.status(t), v.handshake_at) {
                     (Some((age, n)), _) => format!("session {} s old, {} message(s) sent on it", age / 1000, n),
                     (None, Some(h)) => format!("no session (last handshake {} s ago)", (t - h) / 1000),
+                    (None, None) if v.endpoint.is_none() => String::from("looking up the peer's name"),
                     (None, None) => String::from("no handshake yet"),
                 };
-                let mut l = format!("vpn: up, address {}/{}, peer {}:{}, {}\nvpn: {} packet(s) sent, {} received, {} refused, {} handshake(s) started",
-                    ip_str(&v.conf.address.0), v.conf.address.1, ip_str(&ep), port, session, v.sent, v.received, v.refused, v.tun.handshakes);
+                let mut l = format!("vpn: up, address {}, peer {}, {}\nvpn: {} packet(s) sent, {} received, {} refused, {} handshake(s) started, {} answered\nvpn: carries {}",
+                    nets_str(&v.conf.addresses), v.peer_str(), session, v.sent, v.received, v.refused, v.tun.handshakes, v.tun.answers, nets_str(&v.conf.allowed));
+                if !v.conf.dns.is_empty() { l.push_str(&format!("\nvpn: names are looked up at {}", v.conf.dns.iter().map(addr_str).collect::<Vec<_>>().join(", "))); }
                 if !v.last_error.is_empty() { l.push_str(&format!("\nvpn: last problem: {}", v.last_error)); }
                 Ok((v.tun.established() as u64, 0, 0, l.into_bytes()))
             }
             ipc::VPN_PING => {
                 if self.vpn.is_none() { return Err(String::from("the VPN is down")); }
-                self.vpn_ping(ipc::arg_addr(b)).map(|ms| (ms, 0, 0, Vec::new())).ok_or_else(|| String::from("no reply through the tunnel"))
+                match <Addr>::try_from(payload) { Ok(six) => self.ping6(six, 1, true, 3000), Err(_) => self.ping(ipc::arg_addr(b), 1, true, 3000) }
+                    .map(|ms| (ms, 0, 0, Vec::new())).ok_or_else(|| String::from("no reply through the tunnel"))
             }
             _ => Err(String::from("unknown VPN request")),
         }
     }
 
+    /// Brings the tunnel up (in place of one that is up); the line that says so.
+    fn vpn_up(&mut self, conf: wgproto::WgConf) -> Result<String, String> {
+        if let Some(p) = conf.listen_port { if self.apps.iter().any(|a| a.any && self.port_of(a) == p) { return Err(String::from("a program listens on the VPN's port")); } }
+        self.vpn_down();
+        let port = conf.listen_port.unwrap_or_else(|| self.port());
+        let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; TUN_QUEUE], vec![0u8; 96 << 10]);
+        let mut s = udp::Socket::new(mk(), mk());
+        s.bind(port).map_err(|e| format!("bind: {:?}", e))?;
+        let udp = self.sockets.add(s);
+        // What the link's packets hold after IP (40 bytes for IPv6), UDP and WireGuard headers: less over the radio.
+        let link = if self.rings.on_air() { ipc::FRAME_MAX - 14 - AIR_EXTRA } else { ipc::FRAME_MAX - 14 };
+        let mtu = even((conf.mtu.unwrap_or(wgproto::MTU_MAX) as usize).min(link - 80));
+        let mut dev = WgDev { rx: VecDeque::new(), tx: VecDeque::new(), mtu };
+        let mut cfg = Config::new(HardwareAddress::Ip);
+        cfg.random_seed = self.rng;
+        let mut iface = Interface::new(cfg, &mut dev, now());
+        for (a, n) in &conf.addresses {
+            iface.update_ip_addrs(|x| { let _ = x.push(IpCidr::new(ip_of(a), if wgproto::is_v4(a) { n - 96 } else { *n })); });
+            // Everything the interface sends goes to the tunnel; the allowed networks decide what may.
+            match ip_of(a) {
+                IpAddress::Ipv4(a) => { let _ = iface.routes_mut().add_default_ipv4_route(a); }
+                IpAddress::Ipv6(a) => { let _ = iface.routes_mut().add_default_ipv6_route(a); }
+            }
+        }
+        let tun = wgproto::Tunnel::new(wgproto::Config { private: conf.private, peer_public: conf.peer_public, psk: conf.psk, keepalive_s: conf.keepalive_s }, self.rng as u32);
+        let endpoint = match &conf.endpoint.0 { wgproto::Host::Addr(a) => Some(ip_of(a)), wgproto::Host::Name(_) => None };
+        let v = Vpn { conf, tun, endpoint, look_at: 0, gave_up: 0, looking: false, port, udp, iface, dev, sockets: SocketSet::new(Vec::new()), sent: 0, received: 0, refused: 0,
+            last_error: String::new(), handshake_at: None, said_up: false };
+        let line = format!("vpn: up, address {}, peer {}, {} allowed network(s), local UDP port {}", nets_str(&v.conf.addresses), v.peer_str(), v.conf.allowed.len(), port);
+        self.vpn = Some(v);
+        self.vpn_joined();
+        self.event(line.clone());
+        // Starts the handshake now rather than with the first packet.
+        self.poll();
+        Ok(line)
+    }
+
+    /// The tunnel has just come up: what listens on this machine listens there too, connections that went past it to
+    /// its networks end, and names are asked anew.
+    fn vpn_joined(&mut self) {
+        for i in 0..self.apps.len() {
+            let h = self.apps[i].h;
+            if let Some(port) = self.apps[i].listen.as_ref().map(|l| l.0) {
+                if let Ok(more) = self.backlog(true, port) { if let Some(l) = self.apps[i].listen.as_mut() { l.1.extend(more); } }
+            } else if self.apps[i].any {
+                let port = self.port_of(&self.apps[i]);
+                self.apps[i].other = self.udp_listener(true, port).ok();
+            } else {
+                let far = match self.apps[i].udp { Some((a, _)) => Some(a), None => self.tcp(h).remote_endpoint().map(|e| e.addr) };
+                let past = far.is_some_and(|a| !matches!(self.via(&match a { IpAddress::Ipv4(x) => netproto::filter::v4(x.octets()), IpAddress::Ipv6(x) => x.octets() }), Ok(false)));
+                if past { if self.apps[i].udp.is_some() { self.udp(h).close(); } else { self.tcp(h).abort(); } }
+            }
+        }
+        if let Some(mut s) = self.serve.take() {
+            for _ in 0..SERVE_TUN { if let Ok(c) = self.serve_conn(true, s.port) { s.conns.push(c); } }
+            self.serve = Some(s);
+        }
+        self.dns_cache.clear();
+        self.tell_dns();
+    }
+
     fn vpn_down(&mut self) {
-        if let Some(v) = self.vpn.take() {
-            self.sockets.remove(v.udp);
-            self.event(format!("vpn: down after {} packet(s) sent and {} received", v.sent, v.received));
+        if self.vpn.is_none() { return; }
+        // Programs' connections through the tunnel end with it: a closed socket on the network takes their place.
+        for i in 0..self.apps.len() {
+            let a = &mut self.apps[i];
+            if let Some(l) = a.listen.as_mut() { l.1.retain(|h| !h.tun); a.h = l.1[0]; continue; }
+            if a.any {
+                let link = [Some(a.h), a.other.take()].into_iter().flatten().find(|h| !h.tun);
+                // The last datagram's sender was in the tunnel: there is nobody to answer.
+                if a.h.tun { a.udp = None; }
+                if let Some(h) = link { a.h = h; }
+                continue;
+            }
+            if !a.h.tun { continue; }
+            let udp = a.udp.is_some();
+            let h = if udp { let mk = || udp::PacketBuffer::new(vec![], vec![]); self.sockets.add(udp::Socket::new(mk(), mk())) }
+                else { self.sockets.add(tcp::Socket::new(tcp::SocketBuffer::new(vec![]), tcp::SocketBuffer::new(vec![]))) };
+            self.apps[i].h = At { tun: false, h };
+        }
+        if let Some(s) = self.serve.as_mut() { s.conns.retain(|c| !c.h.tun); }
+        let Some(v) = self.vpn.take() else { return };
+        self.sockets.remove(v.udp);
+        self.rings.tun_in.clear();
+        self.rings.tun_out.clear();
+        self.dns_cache.clear();
+        self.tell_dns();
+        self.event(format!("vpn: down after {} packet(s) sent and {} received", v.sent, v.received));
+    }
+
+    /// Looks up the peer's name, where the file gives one: at the network's own resolvers and past the tunnel, which
+    /// needs the answer.
+    fn vpn_look(&mut self) {
+        let t = uptime_ms();
+        let any = self.ip != [0; 4] || self.usable6().next().is_some();
+        let Some(v) = self.vpn.as_mut() else { return };
+        let wgproto::Host::Name(name) = &v.conf.endpoint.0 else { return };
+        if v.tun.gave_up != v.gave_up { (v.gave_up, v.endpoint) = (v.tun.gave_up, None); }
+        if v.endpoint.is_some() || t < v.look_at || !any { return; }
+        let name = name.clone();
+        (v.look_at, v.looking) = (t + LOOK_MS, true);
+        let four = self.resolve_in(&name, false, LOOK_BUDGET_MS);
+        let got = match four { Err(_) if self.usable6().next().is_some() => self.resolve_in(&name, true, LOOK_BUDGET_MS), r => r };
+        let Some(v) = self.vpn.as_mut() else { return };
+        v.looking = false;
+        match got.map(|r| r.0.first().copied()) {
+            Ok(Some(a)) => { v.endpoint = Some(ip_of(&a)); let l = format!("vpn: {} is {}", name, addr_str(&a)); self.event(l); }
+            Ok(None) => v.last_error = format!("{}: no address", name),
+            Err(e) => v.last_error = e,
         }
     }
 
-    fn vpn_send(&mut self, datagrams: &[Vec<u8>]) {
-        let Some(v) = self.vpn.as_ref() else { return };
-        let (ep, port) = v.conf.endpoint;
-        let s = self.sockets.get_mut::<udp::Socket>(v.udp);
-        for d in datagrams { let _ = s.send_slice(d, (v4(ep), port)); }
-    }
-
-    /// Moves traffic between the tunnel's interface and the UDP socket, and runs the protocol's timers.
+    /// Moves traffic between the tunnel's interface and the UDP socket, past the firewall both ways, and runs the
+    /// protocol's timers.
     fn vpn_step(&mut self) {
+        let ready = |ip: &IpAddress, n: &Net| match ip { IpAddress::Ipv4(_) => n.ip != [0; 4], IpAddress::Ipv6(_) => n.usable6().next().is_some() };
+        let to = self.vpn.as_ref().and_then(|v| v.endpoint).filter(|ip| ready(ip, self));
         let Some(v) = self.vpn.as_mut() else { return };
         let t = uptime_ms();
-        let (ep, port) = v.conf.endpoint;
+        while v.dev.rx.len() < TUN_QUEUE { match self.rings.tun_in.pop_front() { Some(p) => v.dev.rx.push_back(p), None => break } }
+        v.iface.poll(now(), &mut v.dev, &mut v.sockets);
+        // What the tunnel's stack sends goes to the firewall first, and only to allowed networks.
+        while self.rings.room() {
+            let Some(p) = v.dev.tx.pop_front() else { break };
+            if wgproto::packet(&p).is_some_and(|p| v.allows(&p.dst)) { self.rings.judge(&p, ipc::SLOT_TUN_OUT); } else { v.refused += 1; }
+        }
+        // Without the peer's address, or one of our own to send from, packets wait where they are.
+        let Some(ep) = to else { return };
+        let port = v.conf.endpoint.1;
         let mut out: Vec<Vec<u8>> = Vec::new();
+        if v.tun.handshakes == 0 { out.push(v.tun.initiate(t, tai64n(), fresh_keys())); }
         // Datagrams from the peer (and only from it).
         loop {
             let s = self.sockets.get_mut::<udp::Socket>(v.udp);
             let Ok((d, meta)) = s.recv() else { break };
-            if meta.endpoint.addr != v4(ep) || meta.endpoint.port != port { v.refused += 1; continue; }
+            if meta.endpoint.addr != ep || meta.endpoint.port != port { v.refused += 1; continue; }
             let was = v.tun.established();
-            match v.tun.receive(d, t) {
+            match v.tun.receive(d, t, fresh_keys) {
                 Ok((got, answer)) => {
                     out.extend(answer);
                     if !was && v.tun.established() || d.first() == Some(&wgproto::MSG_RESPONSE) { v.handshake_at = Some(t); }
                     if let wgproto::Received::Packet(mut p) = got {
                         // The IP header's length drops the padding; the source must be an allowed network.
-                        let len = if p.len() >= 20 && p[0] >> 4 == 4 { u16::from_be_bytes([p[2], p[3]]) as usize } else { 0 };
-                        let src = if p.len() >= 20 { [p[12], p[13], p[14], p[15]] } else { [0; 4] };
-                        if len >= 20 && len <= p.len() && v.conf.allowed.iter().any(|n| wgproto::in_net(src, *n)) && v.dev.rx.len() < 64 {
-                            p.truncate(len);
-                            v.dev.rx.push_back(p);
-                            v.received += 1;
-                        } else { v.refused += 1; }
+                        match wgproto::packet(&p).map(|i| (i.len, v.allows(&i.src))) {
+                            Some((len, true)) => { p.truncate(len); self.rings.judge(&p, ipc::SLOT_TUN_IN); v.received += 1; }
+                            _ => v.refused += 1,
+                        }
                     }
                 }
                 Err(e) => { v.refused += 1; v.last_error = format!("{:?} message from the peer", e); }
             }
         }
-        v.iface.poll(now(), &mut v.dev, &mut v.sockets);
-        // Packets the tunnel's interface sends: only to allowed networks.
-        while let Some(p) = v.dev.tx.pop_front() {
-            let dst = if p.len() >= 20 { [p[16], p[17], p[18], p[19]] } else { [0; 4] };
-            if !v.conf.allowed.iter().any(|n| wgproto::in_net(dst, *n)) { v.refused += 1; continue; }
+        // What the firewall let out: encrypted, while the carrying socket has room.
+        while out.len() < TUN_QUEUE {
+            let Some(p) = self.rings.tun_out.pop_front() else { break };
             out.extend(v.tun.send(&p, t, tai64n(), fresh_keys));
             v.sent += 1;
         }
         out.extend(v.tun.tick(t, tai64n(), fresh_keys));
         let up = v.tun.established();
         let said = core::mem::replace(&mut v.said_up, up);
-        let line = (up && !said).then(|| format!("vpn: handshake with {}:{} complete (WireGuard, wgproto in netd)", ip_str(&ep), port));
+        let line = (up && !said).then(|| format!("vpn: handshake with {} complete (WireGuard, wgproto in netd)", v.peer_str()));
         if !out.is_empty() {
             let s = self.sockets.get_mut::<udp::Socket>(v.udp);
-            for d in &out { let _ = s.send_slice(d, (v4(ep), port)); }
+            for d in &out { let _ = s.send_slice(d, (ep, port)); }
             self.iface.poll(now(), &mut Phy(&mut self.rings), &mut self.sockets);
         }
         if let Some(l) = line { self.event(l); }
-    }
-
-    /// An ICMP echo through the tunnel: the round trip in ms.
-    fn vpn_ping(&mut self, dst: [u8; 4]) -> Option<u64> {
-        let mk = || icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 4], vec![0u8; 1024]);
-        let ident = 0x5747;
-        let h = self.vpn.as_mut()?.sockets.add(icmp::Socket::new(mk(), mk()));
-        let caps = ChecksumCapabilities::default();
-        let t0 = uptime_ms();
-        let ok = (|| {
-            let v = self.vpn.as_mut()?;
-            let s = v.sockets.get_mut::<icmp::Socket>(h);
-            s.bind(icmp::Endpoint::Ident(ident)).ok()?;
-            let repr = Icmpv4Repr::EchoRequest { ident, seq_no: 1, data: b"AuroraOS ping through WireGuard" };
-            let mut buf = vec![0u8; repr.buffer_len()];
-            repr.emit(&mut Icmpv4Packet::new_unchecked(&mut buf[..]), &caps);
-            s.send_slice(&buf, v4(dst)).ok()?;
-            self.until(3000, |n| {
-                let s = n.vpn.as_mut()?.sockets.get_mut::<icmp::Socket>(h);
-                let (b, from) = s.recv().ok()?;
-                if from != v4(dst) { return None; }
-                let p = Icmpv4Packet::new_checked(b).ok()?;
-                matches!(Icmpv4Repr::parse(&p, &caps).ok()?, Icmpv4Repr::EchoReply { seq_no: 1, .. }).then_some(())
-            })
-        })();
-        if let Some(v) = self.vpn.as_mut() { v.sockets.remove(h); }
-        ok.map(|_| uptime_ms() - t0)
     }
 }
 
@@ -1478,27 +1668,28 @@ extern "C" fn run() -> ! {
     put!(magic, ipc::MAGIC);
     Line::new().s("netd: ctl ").h(ctl() as u64).say();
 
-    let mut rings = Rings { rx, tx, tx_full: 0, ra: Vec::new(), claims: Vec::new(), radio: None };
+    let mut rings = Rings { rx, tx, tx_full: 0, ra: Vec::new(), claims: Vec::new(), radio: None, tun_in: VecDeque::new(), tun_out: VecDeque::new() };
     let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
     cfg.random_seed = seed;
     let iface = Interface::new(cfg, &mut Phy(&mut rings), now());
     let mut sockets = SocketSet::new(Vec::new());
     let dhcp = sockets.add(dhcpv4::Socket::new());
     let mut net = Net { rings, iface, sockets, dhcp: Some(dhcp), dns: Vec::new(), dns_manual: None, dns6: Vec::new(), dns_from: None, rng: seed | 1, ip: [0; 4], dns_cache: Vec::new(), dns_hits: 0, dns_misses: 0,
-        next_port: 49152 + (seed as u16 & 0x3FFF), serve: None, lines: alloc::collections::VecDeque::new(), fetch_base: fetch, fetch_seq: 0, vpn: None,
+        next_port: 49152 + (seed as u16 & 0x3FFF), serve: None, lines: VecDeque::new(), fetch_base: fetch, fetch_seq: 0, vpn: None,
         apps: Vec::new(), next_sock: 1, mac, ll6: ndp::link_local(mac), nets6: ndp::Nets::default(), checks6: ndp::Checks::default(), router6: None, dhcp6: dhcp6::Client::new(mac), want6: dhcp6::Want::Nothing, dhcp6_sock: None, rs_sent: 0, rs_at: 0, ra_seen: false };
     net.v6_addrs();
     put!(state, ipc::STATE_READY);
     loop {
         net.poll();
         net.v6_step();
+        net.vpn_look();
         net.serve_step();
         net.request(&mut done, req, resp);
         net.sock_tidy();
         net.poll();
         net.publish();
         if STOP.load(Ordering::Relaxed) { net.leave(); exit(0); }
-        let delay = net.iface.poll_delay(now(), &net.sockets).map_or(IDLE_MS, |d| d.total_millis()).clamp(1, IDLE_MS);
+        let delay = net.delay(IDLE_MS);
         // A connection waiting for a file or with data still to send is looked at again soon.
         let busy = net.serve.as_ref().is_some_and(|s| s.conns.iter().any(|c| c.waiting.is_some() || (c.sent < c.out.len())))
             || net.apps.iter().any(|a| a.closing.is_some());
@@ -1591,9 +1782,18 @@ impl Net {
         self.checks6 = ndp::Checks::default();
         self.rings.ra.clear();
         self.rings.claims.clear();
-        self.iface.routes_mut().remove_default_ipv6_route();
+        // The radio carries smaller packets than the wire: a new interface, with the size of the link now in use.
+        let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(self.mac)));
+        cfg.random_seed = self.rng;
+        let old = core::mem::replace(&mut self.iface, Interface::new(cfg, &mut Phy(&mut self.rings), now()));
         self.v6_addrs();
-        let Some(h) = self.dhcp else { return };
+        let Some(h) = self.dhcp else {
+            // A static address goes with the machine.
+            self.iface.update_ip_addrs(|a| for c in old.ip_addrs().iter().filter(|c| matches!(c, IpCidr::Ipv4(_))) { let _ = a.push(*c); });
+            let router = get!(router);
+            if router != [0; 4] { let _ = self.iface.routes_mut().add_default_ipv4_route(Ipv4Address::from(router)); }
+            return;
+        };
         self.iface.update_ip_addrs(|a| a.retain(|c| !matches!(c, IpCidr::Ipv4(_))));
         self.iface.routes_mut().remove_default_ipv4_route();
         self.sockets.get_mut::<dhcpv4::Socket>(h).reset();

@@ -545,7 +545,7 @@ System-level priorities are:
 - [x] Evaluate GPU-accelerated composition. (Stages 1 to 4 on virtio-gpu with 3D: GPU composition with a self-test, blending, a GPU layer for the dragged window, and a measurement of what is left; see GRAPHICS.md.)
 - [ ] Expand Bluetooth, camera, printing, and peripheral support. (Printing, stage 1: network printers over IPP through `printd`, a port daemon under initd; `print` suite. Stage 2: printers found by DNS-SD, and `.local` names. Stage 3: a print sheet in Files and Notes, and a notice when a job ends. Stage 4: IPPS (TLS 1.3, the printer's certificate confirmed once by an admin). Stage 5: RSA certificates, and printers announced as `_ipps`. Open: TLS 1.2 for printers, USB printers, Bluetooth and cameras, which QEMU cannot emulate.)
 - [ ] Improve filesystem caching and read-ahead based on measurements.
-- [ ] Evaluate advanced networking such as VPN support and network isolation.
+- [x] Evaluate advanced networking such as VPN support and network isolation. (WireGuard carries programs' connections, listeners and names, judged by the firewall, `vpn` suite; per-app hosts and ports. Open: several peers, proxies, network namespaces.)
 - [ ] Add advanced desktop workflows and customization.
 - [ ] Expand localization and application ecosystem.
 - [ ] Continue power efficiency work.

@@ -170,7 +170,11 @@ class Qemu:
         try: return open(f"target/qemu-{self.tag}.out", errors="replace").read().count("hid_kbd_queue_full")
         except OSError: return 0
     def quit(self):
-        self.mon("quit", 0.5); self.p.wait(30)
+        # A guest that turned itself off has ended QEMU already; one that crashed QEMU is a failure.
+        try: self.mon("quit", 0.5)
+        except OSError: pass
+        self.p.wait(30)
+        if self.p.returncode: failures.append(f"{self.tag}: QEMU ended with {self.p.returncode}")
         if (k := self.keys_dropped()): print(f"  QEMU dropped {k} keyboard event(s) in {self.tag}: its USB keyboard queue was full")
         import shutil; shutil.copy(SER, f"target/serial-{self.tag}.log")
         # Test images log every break of the kernel's lock order (KERNEL-INVARIANTS.md §1) once per place.
@@ -1699,9 +1703,9 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
         if not re.search(want, tree): failures.append(f"{tag}: accessibility tree lacks {want!r}")
     # The command line can hold a PIN: the tree and the reader give its length, never its text.
     if re.search(r'a11y: [^\n]*"a11y tree"', tree): failures.append(f"{tag}: the tree shows typed text")
-    # The bar's menus: one with nothing to choose is read itself; Escape goes back to where the keyboard was.
+    # The bar's menus, each opened at the first line that can be chosen; Escape goes back to where the keyboard was.
     key("meta_l-f10", r"reader: New Text Document, menu item, 1 of 1")
-    key("right", r"reader: Edit, menu\n")
+    key("right", r"reader: Select All, menu item, 3 of 3")
     key("right", r"reader: Clear, menu item, Ctrl\+L, 1 of 5")
     key("esc", r"reader: Command line, text field")
     key("meta_l-f6", r"reader: Files, button, 1 of 6")
@@ -4957,7 +4961,7 @@ def terminal_select(q, require):
     k = presses(2, 1, 3); require(r"term: 10 character\(s\) selected", k, 10); q.shot("terminal-word")
     k = q.mark(); q.mon("sendkey ctrl-shift-c", 0.3); require(r"clipboard: 10 character\(s\) from Terminal", k, 10)
     # What was copied is pasted and run; nothing was interrupted.
-    q.type("echo ", enter=False); q.mon("sendkey ctrl-v", 0.3); q.mon("sendkey ret", 0.3); require(r"cmd: echo alpha-beta(?=\s)", k, 15)
+    q.type("echo ", enter=False); q.mon("sendkey ctrl-v", 0.3); q.mon("sendkey ret", 0.3); require(r"cmd: [^\n]*\$ echo alpha-beta(?=\s)", k, 15)
     if re.search(r"term: ctrl-c", log()[k:]): failures.append("terminal: Ctrl+Shift+C interrupted")
     k = presses(3, 1, 3); require(r"term: 16 character\(s\) selected", k, 10)
     time.sleep(1.0); k = q.mark(); q.drag(*at(1, 0), *at(1, 5)); require(r"term: 5 character\(s\) selected", k, 10)
@@ -5450,7 +5454,9 @@ if os.environ.get("ONLY") == "display":
     print("DISPLAY SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
     sys.exit(1 if failures else 0)
 def vpn_smoke():
-    """WireGuard: netd's tunnel (wgproto) against boringtun on the host (tools/wgpeer), pings both ways inside it."""
+    """WireGuard: netd's tunnel (wgproto) against boringtun on the host (tools/wgpeer): pings both ways, a program's
+    connections and name look-ups inside it, connections from inside it, the firewall's say in all of that, a new netd,
+    a restart of the machine, and a peer named by its host name."""
     def require(pat, after=0, t=60):
         m = wait_for(pat, after, t)
         if not m:
@@ -5461,7 +5467,8 @@ def vpn_smoke():
     guest_private = "ERERERERERERERERERERERERERERERERERERERERERE="
     peer_public = "D6poTtKIZ7l/Smot7l34zpdOdrcBjj8iocTPJnhXDyA="
     peer_log = open("target/wgpeer.log", "w")
-    peer = subprocess.Popen(["target/release/aurora-wgpeer", "127.0.0.1:51820", "600"], stdout=peer_log, stderr=subprocess.STDOUT, text=True)
+    peer = Started(["target/release/aurora-wgpeer", "127.0.0.1:51820", "1500"], stdout=peer_log, stderr=subprocess.STDOUT, text=True)
+    names = Started([sys.executable, "scripts/testdata/dns-fixture.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     def peer_said(pat, t=30):
         end = time.time() + t
         while time.time() < end:
@@ -5471,6 +5478,7 @@ def vpn_smoke():
     disk = "target/vpn-root.img"
     with open(disk, "wb") as image:
         image.truncate(32 * 1024 * 1024)
+    up = r"vpn: handshake with [^\n]*:51820 complete \(WireGuard, wgproto in netd\)"
     q = Qemu("vpn", DISK=disk)
     try:
         require(r"dhcp: lease 10\.0\.2\.15", 0, 240)
@@ -5481,24 +5489,88 @@ def vpn_smoke():
         q.run("net vpn up", r"only the admin can start or stop the VPN")
         q.run("look /Library/VPN", r"out: [^\n]*(access denied|permission)")  # the admin's private folder
         q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
+        q.run("net vpn auto on", r"the VPN is down: bring it up first")
         C = "/Library/VPN/wg0.conf"
-        q.run(f"put {C} [Interface]", r"wrote")
-        for l in [f"PrivateKey = {guest_private}", "Address = 10.9.0.2/24", "[Peer]", f"PublicKey = {peer_public}",
-                  "Endpoint = 10.0.2.2:51820", "AllowedIPs = 10.9.0.0/24"]:
-            q.run(f"add {C} {l}", r"wrote|\[arguments hidden\]")
-        n = q.mark(); q.run("net vpn up", r"out:   vpn: up, address 10\.9\.0\.2/24, peer 10\.0\.2\.2:51820, 1 allowed network")
-        require(r"vpn: handshake with 10\.0\.2\.2:51820 complete \(WireGuard, wgproto in netd\)", n, 30)
+        def configure(endpoint, *more):
+            q.run(f"put {C} [Interface]", r"wrote")
+            for l in [f"PrivateKey = {guest_private}", "Address = 10.9.0.2/24, fd09::2/64", *more, "[Peer]", f"PublicKey = {peer_public}",
+                      f"Endpoint = {endpoint}:51820", "AllowedIPs = 10.9.0.0/24, 198.51.100.0/24, fd09::/64"]:
+                q.run(f"add {C} {l}", r"wrote|\[arguments hidden\]")
+        configure("10.0.2.2", "DNS = 10.9.0.1", "MTU = 1400")
+        n = q.mark(); q.run("net vpn up", r"out:   vpn: up, address 10\.9\.0\.2/24, fd09::2/64, peer 10\.0\.2\.2:51820, 3 allowed network")
+        require(up, n, 30)
         if not peer_said(r"wgpeer: handshake response sent"): failures.append("vpn: the host peer saw no handshake")
-        # Our ping through the tunnel, answered by the peer; the peer's ping, answered by netd's stack.
+        # Our ping through the tunnel, answered by the peer. The peer's pings are uninvited: the firewall drops them until
+        # a rule lets them in, and then netd's stack answers.
         q.run("net vpn ping 10.9.0.1", r"out:   reply from 10\.9\.0\.1 through the tunnel in \d+ ms", 15)
         if not peer_said(r"wgpeer: echo request from 10\.9\.0\.2 inside the tunnel, answered"): failures.append("vpn: the peer did not see our ping")
+        require(r"\[deny\] firewall: dropped icmp from 10\.9\.0\.1", 0, 20)
+        if peer_said(r"wgpeer: echo reply from", 3): failures.append("vpn: the peer's ping passed the firewall without a rule")
+        q.run("net firewall allow icmp from 10.9.0.0/24", r"out: firewall: allow in icmp")
         if not peer_said(r"wgpeer: echo reply from 10\.9\.0\.2 inside the tunnel", 30): failures.append("vpn: the guest did not answer the peer's ping")
+        # A datagram in fragments, whose sizes must be multiples of 8 whatever the MTU.
+        q.run("net udp 10.9.0.1 7777 fill:4000", r"out:   reply 4000 bytes in \d+ ms", 15)
         n = q.mark(); q.run("net vpn", r"out:   vpn: up, [^\n]*session \d+ s old")
         require(r"out:   vpn: [1-9]\d* packet\(s\) sent, [1-9]\d* received", n, 10)
+        require(r"out:   vpn: carries 10\.9\.0\.0/24, 198\.51\.100\.0/24, fd09::/64", n, 10)
+        require(r"out:   vpn: names are looked up at 10\.9\.0\.1", n, 10)
         q.run("net vpn ping 10.9.1.1", r"no reply through the tunnel", 15)   # outside AllowedIPs: never sent
-        q.run("net vpn down", r"out:   vpn: down")
+        # A program: web pages, names, datagrams and a download inside the tunnel, and connections from inside it to
+        # the program and to the HTTP server.
+        q.run("net serve 80", r"out: [^\n]*http server listening")
+        q.run("pkg install nettest", r"out: [^\n]*installed[^\n]*nettest")
+        q.run("permit nettest all", r"out: [^\n]*nettest may now use")
+        n = q.mark(); q.run("run nettest vpn", r"started nettest as pid"); require(r"nettest: vpn done", n, 90)
+        for l in re.findall(r"nettest: ([^\n]*) BAD", log()[n:]): failures.append(f"vpn: nettest: {l}")
+        want = 0
+        for i in range(1 << 20): want = (want * 31 + ((i * 7 + i // 251) & 255)) & 0xffffffff
+        m = require(r"nettest: the tunnel brought (\d+) bytes, sum (\d+), at (\d+) KB/s", n, 5)
+        print(f"  vpn: 1 MiB through the tunnel at {m.group(3)} KB/s")
+        if int(m.group(2)) != want or int(m.group(1)) < 1 << 20: failures.append(f"vpn: the download through the tunnel is damaged ({m.group(1)} bytes, sum {m.group(2)}, not {want})")
+        for pat in (r'web request "GET /small HTTP/1\.0" to 198\.51\.100\.7', r"web request \S+ /small [^\n]* to fd09::1", r"asked for the name inside\.vpn\.invalid",
+                    r"asked for the name both\.aurora\.invalid", r'TCP port 8090 answered "come in"', r'UDP port 8091 answered "come in"', r'TCP port 80 answered "HTTP/1\.0 200 OK"'):
+            if not peer_said("wgpeer: [^\n]*" + pat, 10): failures.append(f"vpn: the peer did not say {pat!r}")
+        # The firewall judges what is inside the tunnel, not only the datagrams that carry it.
+        q.run("net ping 198.51.100.7", r"out:   reply from 198\.51\.100\.7: seq 3")
+        n = q.mark(); q.run("net firewall deny out icmp to 198.51.100.0/24", r"out: firewall: deny out icmp to 198\.51\.100\.0/24")
+        q.run("net ping 198.51.100.7", r"out:   no reply from 198\.51\.100\.7 \(seq 3\)", 20)
+        q.run("net firewall reset", r"every rule removed")
+        # The peer may start a handshake too.
+        q.run("net ping 198.51.100.99", r"out:   reply from 198\.51\.100\.99: seq 3")
+        if not peer_said(r"wgpeer: starts a handshake"): failures.append("vpn: the peer started no handshake")
+        n = q.mark(); q.run("net vpn", r"out:   vpn: [^\n]*handshake\(s\) started, [1-9]\d* answered")
+        q.run("net ping 10.9.0.1", r"out:   reply from 10\.9\.0\.1: seq 3")
+        # A new netd has the tunnel from its start; so has the machine after a restart, once the admin says so.
+        n = q.mark(); q.run("services restart netd", r"net: netd \(pid \d+\) started by initd took over the adapter")
+        require(up, n, 40); q.run("net ping 198.51.100.7", r"out:   reply from 198\.51\.100\.7: seq 3")
+        q.run("net vpn auto on", r"\[ ok \] net: the VPN comes up at every start")
+        if "[fail]" in log(): failures.append("vpn: [fail] in the serial log")
+        if guest_private in log(): failures.append("vpn: the private key appears in the serial log")
+        q.run("sync", r"cmd: "); time.sleep(1.0); q.quit()
+        q = Qemu("vpn-2", DISK=disk)
+        require(r"net: the VPN from /etc/aura/vpn comes up with netd", 0, 240)
+        require(up, 0, 60)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("net ping 198.51.100.7", r"out:   reply from 198\.51\.100\.7: seq 3")
+        q.run("net vpn", r"out:   vpn: comes up at every start")
+        q.run("net vpn auto off", r"only the admin can start or stop the VPN")
+        q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
+        q.run("net vpn down", r"out:   vpn: down until the next start")
+        q.run("net vpn auto off", r"\[ ok \] net: the VPN no longer comes up at every start")
         q.run("net vpn", r"out:   vpn: down")
         q.run("net vpn ping 10.9.0.1", r"the VPN is down")
+        # What belongs to the tunnel does not go anywhere else once it is down, and names are the network's again.
+        q.run("net ping 10.9.0.1", r"out:   no reply from 10\.9\.0\.1 \(seq 3\)", 20)
+        # A peer given by name: looked up at the network's resolver.
+        q.run("net dns server 10.0.2.2:5353", r"out: [^\n]*admin's resolver 10\.0\.2\.2:5353")
+        configure("peer.aurora.invalid")
+        n = q.mark(); q.run("net vpn up", r"out:   vpn: up, [^\n]*peer peer\.aurora\.invalid:51820")
+        require(r"vpn: peer\.aurora\.invalid is 10\.0\.2\.2", n, 20); require(up, n, 30)
+        q.run("net ping 10.9.0.1", r"out:   reply from 10\.9\.0\.1: seq 3")
+        q.run("net vpn down", r"out:   vpn: down")
         # A broken configuration is refused, naming the line but not the key.
         q.run(f"add {C} DNS = 1.1.1.1", r"wrote")
         q.run("net vpn up", r"line 8: DNS is not supported in this section")
@@ -5506,7 +5578,7 @@ def vpn_smoke():
         if guest_private in log(): failures.append("vpn: the private key appears in the serial log")
     finally:
         q.quit()
-        peer.terminate()
+        peer.terminate(); names.terminate()
         peer_log.close()
     print("".join(open("target/wgpeer.log").readlines()[:12]))
 
@@ -5572,6 +5644,8 @@ def wifi_smoke():
         require(r"ipv6: address 2001:db8:42:0:[0-9a-f:]+/64 from the router's prefix", n, 30)
         if not ap_said(r"icmp: echo request from 10\.42\.0\.23 answered"): failures.append("wifi: the access point saw no ping")
         q.run("net udp 10.42.0.1 7 over-the-air", r"out:   reply 12 bytes in \d+ ms[^\n]*: over-the-air", 15)
+        # The largest packets of a wire do not fit the radio's frames: netd's stack makes smaller ones there.
+        q.run("net udp 10.42.0.1 7 fill:4000", r"out:   reply 4000 bytes in \d+ ms", 15)
         # The firewall still judges what comes over the radio (netd hands it back decrypted).
         q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
         n = q.mark(); q.run("net firewall deny icmp", r"out: firewall: deny in icmp")

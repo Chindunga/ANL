@@ -1151,42 +1151,62 @@ end are dropped whole.
 
 ## WireGuard VPN
 
-`netd` runs one WireGuard tunnel, as the initiator (`wgproto` crate: Noise_IKpsk2 with X25519, ChaCha20-Poly1305
-and BLAKE2s; host tests run it against boringtun). The tunnel has its own smoltcp interface (IP medium, MTU 1420)
-inside `netd`, and its datagrams go over a UDP socket on the network interface, so the firewall sees them as
-ordinary UDP. The configuration is a wg-quick style file, `/Library/VPN/wg0.conf`, in a private folder of the
-admin's (other users get "access denied by sphere"):
+`netd` runs one WireGuard tunnel to one peer (`wgproto` crate: Noise_IKpsk2 with X25519, ChaCha20-Poly1305 and
+BLAKE2s; host tests run it against boringtun). Either side may start a handshake, and cookie replies of a peer under
+load are used. The tunnel has a smoltcp interface and sockets of its own inside `netd`; its datagrams go over a UDP
+socket on the network. The configuration is a wg-quick style file, `/Library/VPN/wg0.conf`, in a private folder of
+the admin's (other users get "access denied by sphere"):
 
 ```
 [Interface]
 PrivateKey = <base64>
-Address = 10.9.0.2/24
+Address = 10.9.0.2/24, fd09::2/64
+DNS = 10.9.0.1               # optional: names are looked up there while the tunnel is up
+MTU = 1400                   # optional: 1280 to 1420
+ListenPort = 51820           # optional: the peer can reach this machine first; opens the port in the firewall
 [Peer]
 PublicKey = <base64>
-Endpoint = 203.0.113.5:51820
-AllowedIPs = 10.9.0.0/24
+Endpoint = vpn.example.com:51820
+AllowedIPs = 10.9.0.0/24, 198.51.100.0/24, fd09::/64
 PresharedKey = <base64>      # optional
 PersistentKeepalive = 25     # optional
 ```
 
-Keys the file does not support (`DNS`, `MTU`, `ListenPort`, a second `[Peer]`) are refused, so nothing is silently
+Keys the file does not support (a second `[Peer]`, `Table`, `PostUp` and the like) are refused, so nothing is silently
 ignored. Errors name the line and the key, never a value. A shell line that carries `PrivateKey` or `PresharedKey`
 is traced as `[arguments hidden]`, like a PIN.
 
 | Command | Effect |
 |---|---|
-| `net vpn` or `net vpn status` | Address, peer, session age, packets sent, received and refused, handshakes |
+| `net vpn` or `net vpn status` | Addresses, peer, session age, packets sent, received and refused, handshakes, the networks behind the tunnel and its resolvers |
 | `net vpn up` | (admin) reads the file, brings the tunnel up and starts the handshake |
 | `net vpn down` | (admin) ends the tunnel |
-| `net vpn ping <address>` | An ICMP echo through the tunnel |
+| `net vpn auto on` or `off` | (admin) whether the tunnel that is up now comes up at every start |
+| `net vpn ping <address>` | An ICMP echo through the tunnel, IPv4 or IPv6 |
 
-Packets leave the tunnel only to `AllowedIPs` and enter it only from there. Datagrams that come from anywhere but
-the endpoint are refused. Sessions are rekeyed after 2 minutes and expire after 3. A handshake is retried every
-5 s for 90 s. The QEMU `vpn` test runs `tools/wgpeer` (boringtun) on the host as the peer: the handshake, a ping
-each way inside the tunnel, a ping outside `AllowedIPs` that is never sent, refusal for a user who is not the
-admin, and a bad configuration. Not yet: answering handshakes (a listening server), roaming, cookie replies
-under load, IPv6, routing other programs' traffic (there is no socket API for outbound traffic yet), proxies and
-network namespaces.
+What goes through the tunnel (`wgproto::through`): every connection of a program, `net ping`, name look-ups and the
+stack's own clients, when `AllowedIPs` has the destination. The longest prefix wins between those networks and the
+private networks the machine is on itself, so with `0.0.0.0/0` the printer beside it is still reached directly;
+link-local and multicast addresses never go into the tunnel. An allowed destination of a family the tunnel has no
+address for is refused, not sent past it. While the tunnel is up and the file has `DNS`, only those servers are asked
+(the resolver the admin names with `net dns server` wins). Programs that listen, and `net serve`, are reached through
+the tunnel too. Connections already open past the tunnel to networks it carries end when it comes up, and connections
+through it end when it goes down. There is no switch that keeps traffic off the network while the tunnel is down.
+
+The kernel's firewall judges the packets inside the tunnel as well as the datagrams that carry them: `netd` hands
+each one over (`SLOT_TUN_IN`, `SLOT_TUN_OUT` in `abi/netipc.rs`) and sends or takes only what comes back. Rules,
+policies and connection tracking are the same as for the network.
+
+The kernel keeps the configuration while the tunnel is up and gives it to each new `netd` before anything else, so a
+restart of `netd` sends nothing past the tunnel. `net vpn auto on` stores a copy in `/etc/aura/vpn`, a private system
+file: the admin's own is sealed until the admin signs in. A peer given by name is looked up at the network's own
+resolvers, and again when a handshake is given up.
+
+Packets leave the tunnel only to `AllowedIPs` and enter it only from there. Datagrams from anywhere but the endpoint
+are refused. Sessions are renewed after 2 minutes and expire after 3; a handshake is retried every 5 s for 90 s, and
+started anew when the peer has been silent for 15 s after a packet. The QEMU `vpn` test runs `tools/wgpeer`
+(boringtun, with smoltcp for the services inside the tunnel) on the host. Not supported: several peers, roaming (a
+peer whose address changes without a name), routing between interfaces, proxies and network namespaces.
 
 ## Firewall and DNS cache
 

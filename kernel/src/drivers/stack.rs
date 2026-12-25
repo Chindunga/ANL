@@ -53,6 +53,13 @@ impl WifiKey {
     pub fn name(&self) -> &'static str { match self { WifiKey::Open => "open", WifiKey::Pmk(_) => "WPA2-Personal", WifiKey::Pass(_) => "WPA3-Personal" } }
 }
 
+/// The VPN configuration brought up at every start (`net vpn auto on`), empty for none: a copy of the admin's file,
+/// whose own is sealed until the admin signs in. A system file only the kernel reads, like `WIFI_FILE`.
+pub const VPN_FILE: &str = "/etc/aura/vpn";
+/// Text with keys in it: zeroed when it goes.
+pub struct Secret(Vec<u8>);
+impl Drop for Secret { fn drop(&mut self) { self.0.iter_mut().for_each(|b| *b = 0); core::hint::black_box(&self.0); } }
+
 /// Remembered Wi-Fi networks: one line each, the SSID in hex, a space, then the PMK in hex (WPA2), "sae:" and the
 /// passphrase in hex (WPA3, where SAE needs it each time), or "open". A system file that only the kernel reads, in
 /// the private sphere; a WPA2 passphrase is never stored.
@@ -158,6 +165,14 @@ pub struct Net {
     /// so the next state check tells the desktop even if the state looks unchanged.
     pub wifi_bar_stale: bool,
     pub wifi_dirty: bool,
+    /// The VPN's configuration while the tunnel is up, given to each new netd before anything else, so that what goes
+    /// through the tunnel never goes past it because netd was started again. `vpn_auto`: brought up at every start,
+    /// from `VPN_FILE`; `vpn_dirty` when that file must be written (or emptied).
+    vpn_conf: Option<Secret>,
+    pub vpn_auto: bool,
+    pub vpn_dirty: bool,
+    /// The UDP port the configuration listens on (`ListenPort`), open in the firewall while the tunnel is up.
+    vpn_port: Option<u16>,
     /// Test builds (`net impair`): the share of frames, in percent, dropped each way between the adapter and
     /// netd (evenly: at 10%, every tenth frame), how many were dropped and how many were seen (received, sent).
     pub impair: u8,
@@ -231,7 +246,7 @@ pub struct V6 {
 impl Net {
     pub fn new(nic: UserNic) -> Net {
         let mut n = Net { nic, ip: [0; 4], prefix: 0, router: [0; 4], dns_server: [0; 4], server: [0; 4], lease: None, events: Vec::new(), serve: None,
-            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, sends: 0, send_us: 0, send_max_us: 0, recvs: 0, recv_us: 0, recv_max_us: 0, recv_bytes: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), injected: alloc::collections::VecDeque::new(), injected_total: 0, judged: alloc::collections::VecDeque::new(), arrived: false, socks_opened: 0, static_v4: None, net_dirty: false, wifi_known: Vec::new(), wifi_dirty: false, wifi_used: false, wifi_bar_stale: false, impair: 0, impaired: [0; 2], impair_seen: [0; 2] };
+            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, sends: 0, send_us: 0, send_max_us: 0, recvs: 0, recv_us: 0, recv_max_us: 0, recv_bytes: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), injected: alloc::collections::VecDeque::new(), injected_total: 0, judged: alloc::collections::VecDeque::new(), arrived: false, socks_opened: 0, static_v4: None, net_dirty: false, wifi_known: Vec::new(), wifi_dirty: false, vpn_conf: None, vpn_auto: false, vpn_dirty: false, vpn_port: None, wifi_used: false, wifi_bar_stale: false, impair: 0, impaired: [0; 2], impair_seen: [0; 2] };
         if let Err(e) = n.start() {
             // Where initd runs, its netd may not have been started yet: `poll` takes it over when it is.
             if proc::init_managed() { n.events.push(String::from("net: the adapter waits for netd, which initd starts")); }
@@ -300,14 +315,23 @@ impl Net {
         // Its connections went with it.
         self.socks.clear();
         for (_, p, port) in core::mem::take(&mut self.listens) { self.firewall.listen(p, port, false); }
+        self.vpn_listen(None);
         self.pid = 0;
         RUNNING.store(0, core::sync::atomic::Ordering::Relaxed);
         self.ip = [0; 4];
         self.ended_at = now_ms();
     }
 
-    /// Brings back what the kernel keeps for `netd` across its restarts: the HTTP server and the static address.
+    /// Brings back what the kernel keeps for `netd` across its restarts: the VPN (first, so that nothing goes past it),
+    /// the Wi-Fi networks, the HTTP server and the static address.
     fn replay(&mut self, port: Option<u16>) {
+        if let Some(c) = self.vpn_conf.take() {
+            let dirty = self.vpn_dirty;
+            if let Err(e) = self.vpn_up(&c.0) { self.events.push(format!("net: the VPN did not come back: {}", e)); }
+            // Kept even so: the next netd is asked again.
+            self.vpn_conf.get_or_insert(c);
+            self.vpn_dirty = dirty;
+        }
         if !self.wifi_known.is_empty() { if let Err(e) = self.wifi_tell() { self.events.push(format!("net: the remembered Wi-Fi networks did not reach netd: {}", e)); } }
         if let Some(p) = port { if let Err(e) = self.start_server(p) { self.events.push(format!("net: the HTTP server did not come back: {}", e)); } }
         if let Some(s) = self.static_v4 { if let Err(e) = self.ifconfig(Some(s)) { self.events.push(format!("net: the static address did not come back: {}", e)); } }
@@ -381,10 +405,15 @@ impl Net {
                 if !proc::peek(self.pid, at + 8, &mut f) { self.tx_bad += 1; }
                 else {
                     match head[4] {
-                        // From netd's radio link, decrypted: judged as if it came off the wire, and given back.
-                        ipc::SLOT_JUDGE_IN => if self.firewall.admit(&f, now_ms()) && self.judged.len() < ipc::JUDGED_MAX { self.judged.push_back((f, ipc::SLOT_ADMITTED)); },
-                        // To netd's radio link, before encryption: judged as if it were going out on the wire.
-                        ipc::SLOT_JUDGE_OUT => if self.firewall.release(&f, now_ms()) && self.judged.len() < ipc::JUDGED_MAX { self.judged.push_back((f, ipc::SLOT_RELEASED)); },
+                        // From netd's radio link or the VPN tunnel, decrypted: judged as if it came off the wire,
+                        // and given back.
+                        k @ (ipc::SLOT_JUDGE_IN | ipc::SLOT_TUN_IN) => if self.firewall.admit(&f, now_ms()) && self.judged.len() < ipc::JUDGED_MAX {
+                            self.judged.push_back((f, if k == ipc::SLOT_JUDGE_IN { ipc::SLOT_ADMITTED } else { ipc::SLOT_TUN_ADMITTED }));
+                        },
+                        // To either, before encryption: judged as if it were going out on the wire.
+                        k @ (ipc::SLOT_JUDGE_OUT | ipc::SLOT_TUN_OUT) => if self.firewall.release(&f, now_ms()) && self.judged.len() < ipc::JUDGED_MAX {
+                            self.judged.push_back((f, if k == ipc::SLOT_JUDGE_OUT { ipc::SLOT_RELEASED } else { ipc::SLOT_TUN_RELEASED }));
+                        },
                         ipc::SLOT_WIRE => if self.firewall.release(&f, now_ms()) { if self.lose(1) { self.impaired[1] += 1; } else { self.nic.send(&f); } },
                         _ => self.tx_bad += 1,
                     }
@@ -767,9 +796,59 @@ impl Net {
 
     /// One ICMP echo; returns the round-trip time in ms.
 /// One request about the WireGuard tunnel (`ipc::VPN_*`): netd's first value and its text.
-    pub fn vpn(&mut self, op: u64, addr: [u8; 4], payload: &[u8]) -> Result<(u64, String), String> {
+    fn vpn(&mut self, op: u64, addr: [u8; 4], payload: &[u8]) -> Result<(u64, String), String> {
         self.ask(ipc::OP_VPN, [op, ipc::addr_arg(addr), 3000], payload, 3000).map(|(v, d)| (v[0], String::from_utf8_lossy(&d).chars().filter(|c| *c == '\n' || !c.is_control()).collect()))
     }
+
+    /// The firewall lets datagrams to the tunnel's own port in while a configuration names one.
+    fn vpn_listen(&mut self, port: Option<u16>) {
+        if let Some(p) = core::mem::replace(&mut self.vpn_port, port) { self.firewall.listen(Proto::Udp, p, false); }
+        if let Some(p) = port { if !self.firewall.listen(Proto::Udp, p, true) { self.events.push(String::from("net: too many listening services: the VPN's port is not open")); } }
+    }
+
+    /// Brings the tunnel up with the configuration `conf`, which is kept for the next netd.
+    pub fn vpn_up(&mut self, conf: &[u8]) -> Result<String, String> {
+        let (port, text) = self.vpn(ipc::VPN_UP, [0; 4], conf)?;
+        self.vpn_listen(u16::try_from(port).ok().filter(|p| *p != 0));
+        self.vpn_dirty |= self.vpn_auto && self.vpn_conf.as_ref().is_none_or(|c| c.0 != conf);
+        self.vpn_conf = Some(Secret(conf.to_vec()));
+        Ok(text)
+    }
+
+    /// Ends the tunnel; false if there was none. With `net vpn auto on` it comes back at the next start.
+    pub fn vpn_down(&mut self) -> Result<bool, String> {
+        self.vpn_listen(None);
+        self.vpn_conf = None;
+        self.vpn(ipc::VPN_DOWN, [0; 4], &[]).map(|(v, _)| v == 1)
+    }
+
+    pub fn vpn_status(&mut self) -> Result<String, String> { self.vpn(ipc::VPN_STATUS, [0; 4], &[]).map(|(_, t)| t) }
+
+    /// An ICMP echo through the tunnel: milliseconds.
+    pub fn vpn_ping(&mut self, to: &netproto::filter::Addr) -> Result<u64, String> {
+        match netproto::filter::as_v4(to) { Some(a) => self.vpn(ipc::VPN_PING, a, &[]), None => self.vpn(ipc::VPN_PING, [0; 4], to) }.map(|(ms, _)| ms)
+    }
+
+    /// Whether the tunnel in use now comes up at every start.
+    pub fn vpn_auto(&mut self, on: bool) -> Result<(), &'static str> {
+        if on && self.vpn_conf.is_none() { return Err("the VPN is down: bring it up first (net vpn up)"); }
+        self.vpn_auto = on;
+        self.vpn_dirty = true;
+        Ok(())
+    }
+
+    /// The saved configuration (`VPN_FILE`), at the start: true if there is one. A netd that is there gets it now.
+    pub fn vpn_load(&mut self, text: Vec<u8>) -> bool {
+        if text.is_empty() { return false; }
+        self.vpn_auto = true;
+        let c = Secret(text);
+        if self.pid != 0 { if let Err(e) = self.vpn_up(&c.0) { self.events.push(format!("net: the saved VPN did not come up: {}", e)); } }
+        self.vpn_conf.get_or_insert(c);
+        self.vpn_dirty = false;
+        true
+    }
+    /// What `VPN_FILE` should hold (nothing without `auto`); None: what it holds already, the tunnel being down.
+    pub fn vpn_save(&self) -> Option<&[u8]> { if !self.vpn_auto { Some(&[]) } else { self.vpn_conf.as_ref().map(|c| &c.0[..]) } }
 
     /// One request about Wi-Fi (`ipc::WIFI_*`): netd's first value and its text. A join scans first when it must and
     /// waits for the handshake, so it may take a few seconds.

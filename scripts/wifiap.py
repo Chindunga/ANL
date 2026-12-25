@@ -196,6 +196,17 @@ def ipv4(src, dst, proto, payload):
     return h[:10] + struct.pack("!H", csum(h)) + h[12:] + payload
 
 
+def fragments(src, dst, proto, payload, most=1400):
+    """The payload as one packet, or as several of at most `most` bytes each: the radio's frames are shorter than a wire's."""
+    if 20 + len(payload) <= most: return [ipv4(src, dst, proto, payload)]
+    step, out = (most - 20) // 8 * 8, []
+    for at in range(0, len(payload), step):
+        part = payload[at:at + step]
+        h = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(part), 7, (0x2000 if at + step < len(payload) else 0) | at // 8, 64, proto, 0, src, dst)
+        out.append(h[:10] + struct.pack("!H", csum(h)) + h[12:] + part)
+    return out
+
+
 def udp(src, dst, sport, dport, data):
     u = struct.pack("!HHHH", sport, dport, 8 + len(data), 0) + data
     c = csum(src + dst + struct.pack("!BBH", 0, 17, len(u)) + u) or 0xFFFF
@@ -232,6 +243,7 @@ class Ap:
         self.wpa3 = Bss(b"AuroraNet6", bytes.fromhex("02a0ce000003"), 1, -48, None, sae=psk)
         self.cafe = Bss(b"AuroraCafe", bytes.fromhex("02a0ce000002"), 11, -67, None)
         self.cur = self.net
+        self.parts = {}
         self.gtk = os.urandom(16)
         self.igtk, self.ipn = os.urandom(16), 5
         self.reset()
@@ -417,13 +429,22 @@ class Ap:
         elif et == 0x86DD and len(p) >= 48 and p[6] == 58 and p[40] == 133: self.advertise()
         elif et == 0x0800 and len(p) >= 20:
             ihl, proto, src, dst = (p[0] & 15) * 4, p[9], p[12:16], p[16:20]
-            t = p[ihl:]
+            t = p[ihl:struct.unpack("!H", p[2:4])[0]]
+            frag = struct.unpack("!H", p[6:8])[0]
+            if frag & 0x3FFF:
+                # Fragments, in the order the station sends them: together again before anything reads them.
+                key, at = (p[4:6], src, dst, proto), (frag & 0x1FFF) * 8
+                have = self.parts.get(key, b"") if at else b""
+                if len(have) != at: return
+                self.parts = {key: have + t}
+                if frag & 0x2000: return
+                t = self.parts.pop(key)
             if proto == 17 and len(t) >= 8:
                 sport, dport = struct.unpack("!HH", t[:4])
                 data = t[8:]
                 if dport == 67: self.dhcp(data)
                 elif dport == 7 and dst == NET:
-                    self.to_sta(sta, self.cur.bssid, 0x0800, ipv4(NET, src, 17, udp(NET, src, 7, sport, data)))
+                    for f in fragments(NET, src, 17, udp(NET, src, 7, sport, data)): self.to_sta(sta, self.cur.bssid, 0x0800, f)
                     say(f"udp echo: {len(data)} byte(s) from {'.'.join(map(str, src))} sent back")
             elif proto == 1 and dst == NET and len(t) >= 8 and t[0] == 8:
                 if self.cur.sae_pw and not self.forged:

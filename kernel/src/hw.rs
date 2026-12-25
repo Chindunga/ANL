@@ -495,22 +495,35 @@ impl Hw {
                 };
             }
             Some("vpn") => {
-                use crate::drivers::stack::{ipc, parse_ip};
+                use crate::drivers::stack::parse_ip;
                 let e = |m: String| alloc::vec![format!("{}net vpn: {}", aurora_gfx::provider::style::ERR, m)];
                 let lines = |t: String| t.lines().map(|l| format!("  {}", l)).collect::<Vec<_>>();
                 return match &args[1..] {
                     // The shell reads /Library/VPN/wg0.conf and passes its text; it is never logged.
-                    ["up", conf] => match n.vpn(ipc::VPN_UP, [0; 4], conf.as_bytes()) { Ok((_, t)) => lines(t), Err(m) => e(m) },
-                    ["down"] => match n.vpn(ipc::VPN_DOWN, [0; 4], &[]) { Ok((1, _)) => alloc::vec![String::from("  vpn: down")], Ok(_) => alloc::vec![String::from("  vpn: it was not up")], Err(m) => e(m) },
-                    [] | ["status"] => match n.vpn(ipc::VPN_STATUS, [0; 4], &[]) { Ok((_, t)) => lines(t), Err(m) => e(m) },
-                    ["ping", host] => match parse_ip(host) {
-                        None => e(format!("{}: an IPv4 address inside the tunnel", host)),
-                        Some(ip) => match n.vpn(ipc::VPN_PING, ip, &[]) {
-                            Ok((ms, _)) => alloc::vec![format!("  reply from {} through the tunnel in {} ms", nic::ip_str(&ip), ms)],
+                    ["up", conf] => match n.vpn_up(conf.as_bytes()) { Ok(t) => lines(t), Err(m) => e(m) },
+                    ["down"] => match n.vpn_down() {
+                        Ok(true) if n.vpn_auto => alloc::vec![String::from("  vpn: down until the next start (net vpn auto off ends that)")],
+                        Ok(true) => alloc::vec![String::from("  vpn: down")],
+                        Ok(false) => alloc::vec![String::from("  vpn: it was not up")],
+                        Err(m) => e(m),
+                    },
+                    [] | ["status"] => match n.vpn_status() {
+                        Ok(t) => { let mut v = lines(t); if n.vpn_auto { v.push(String::from("  vpn: comes up at every start")); } v }
+                        Err(m) => e(m),
+                    },
+                    ["auto", w @ ("on" | "off")] => match n.vpn_auto(*w == "on") {
+                        Ok(()) if *w == "on" => alloc::vec![String::from("  vpn: comes up at every start from now on")],
+                        Ok(()) => alloc::vec![String::from("  vpn: stays down at the next start")],
+                        Err(m) => e(String::from(m)),
+                    },
+                    ["ping", host] => match parse_ip(host).map(netproto::filter::v4).or_else(|| netproto::ndp::parse_ip6(host)) {
+                        None => e(format!("{}: an address inside the tunnel", host)),
+                        Some(ip) => match n.vpn_ping(&ip) {
+                            Ok(ms) => alloc::vec![format!("  reply from {} through the tunnel in {} ms", netproto::filter::addr_str(&ip), ms)],
                             Err(m) => e(m),
                         },
                     },
-                    _ => alloc::vec![String::from("usage: net vpn [status | up | down | ping <address>]  (up reads /Library/VPN/wg0.conf, wg-quick style)")],
+                    _ => alloc::vec![String::from("usage: net vpn [status | up | down | auto on|off | ping <address>]  (up reads /Library/VPN/wg0.conf, wg-quick style)")],
                 };
             }
             _ => {}

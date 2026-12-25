@@ -82,6 +82,10 @@ fn network_up(con: &mut Console) {
             if let Err(e) = net.wifi_tell() { serial::write_line(&format!("[warn] net: the remembered Wi-Fi networks did not reach netd: {}", e)); }
         }
     }
+    // The VPN that comes up at every start: netd has it before it has an address, so nothing goes past the tunnel.
+    if let Ok(text) = con.s.fs.read_file(&Cred::KERNEL, drivers::stack::VPN_FILE) {
+        if net.vpn_load(text) { serial::write_line(&format!("[ ok ] net: the VPN from {} comes up with netd", drivers::stack::VPN_FILE)); }
+    }
     con.s.host.hw.nic = Some(net);
 }
 
@@ -118,6 +122,17 @@ pub(crate) fn network(con: &mut Console) {
                      else { fs.provision_file(drivers::stack::WIFI_FILE, aurafs::SYSTEM_UID, aurafs::Sphere::Private, aurafs::NodeKind::File, text.as_bytes()).is_ok() };
             let ok = ok && fs.sync_all().is_ok();
             serial::write_line(&format!("{} wifi: {} remembered network(s) saved to {}", if ok { "[ ok ]" } else { "[warn]" }, n.wifi_known.len(), drivers::stack::WIFI_FILE));
+        }
+        if core::mem::take(&mut n.vpn_dirty) {
+            let (auto, fs) = (n.vpn_auto, &mut con.s.fs);
+            if let Some(text) = n.vpn_save() {
+                // Made the first time, like the Wi-Fi file; with nothing to keep, emptied (never made for that).
+                let there = fs.stat(&Cred::KERNEL, drivers::stack::VPN_FILE).is_ok();
+                let ok = if there { fs.write_file(&Cred::KERNEL, drivers::stack::VPN_FILE, text, false).is_ok() }
+                         else { !auto || fs.provision_file(drivers::stack::VPN_FILE, aurafs::SYSTEM_UID, aurafs::Sphere::Private, aurafs::NodeKind::File, text).is_ok() };
+                let ok = ok && fs.sync_all().is_ok();
+                serial::write_line(&format!("{} net: the VPN {} at every start", if ok { "[ ok ]" } else { "[warn] not saved:" }, if auto { "comes up" } else { "no longer comes up" }));
+            }
         }
         if let Some(sv) = n.serve.as_mut() { for l in sv.log.drain(..) { serial::write_line(&l); } }
     }

@@ -2,6 +2,10 @@
 
 ## Unreleased (after 0.11.0)
 
+- VPN: programs go through the WireGuard tunnel. Connections, listeners and name look-ups use it for the networks the file gives it, in IPv4 and IPv6, and the firewall judges what is inside. Before, only `net vpn ping` did. The file may have `DNS`, `MTU`, `ListenPort` and a peer's name; `net vpn auto on` brings the tunnel up at every start.
+- Wi-Fi: large packets get through. After joining a network the stack still made packets of the wire's size, which are too long for the radio with its own headers, and they were dropped.
+- Network: datagrams larger than one packet arrive whole over Wi-Fi and the VPN. Their fragments were cut at places that IPv4 cannot express on links with another packet size than Ethernet's.
+- Desktop: the screen reader no longer says that the menu item with the keyboard on it is selected.
 - Apps: in the text of an app, a second press in the same place selects the word and a third the line; dragging on from there takes whole words or lines.
 - Text Editor: Ctrl+H finds and replaces, place by place or everywhere at once. A very large change, such as going back to the saved text of a file over half a megabyte, can now be undone.
 - Terminal: text can be selected and copied: drag, press twice for a word or three times for a line, or use Shift+Up and Shift+Down; Ctrl+Shift+C copies. Nothing the Terminal showed could be copied before.

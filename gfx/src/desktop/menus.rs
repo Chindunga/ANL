@@ -286,7 +286,7 @@ impl Desktop {
         let n = m.items.len();
         let mut menu = Node::new(Role::Menu, crate::theme::tr(menubar::TITLES[m.title]), m.panel).states(if m.sel.is_none() { FOCUSED } else { 0 });
         for (i, it) in m.items.iter().enumerate() {
-            let states = if it.tick { CHECKED } else { 0 } | if it.on { 0 } else { DISABLED } | if m.sel == Some(i) { FOCUSED | SELECTED } else { 0 };
+            let states = if it.tick { CHECKED } else { 0 } | if it.on { 0 } else { DISABLED } | if m.sel == Some(i) { FOCUSED } else { 0 };
             menu = menu.child(Node::new(Role::MenuItem, it.text.clone(), m.row(i)).value(it.keys).pos(i, n).states(states));
         }
         Some(menu)

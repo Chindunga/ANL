@@ -1885,7 +1885,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             },
             SERIAL if !matches!(a.first().copied(), None | Some("status")) && !c.admin => out.push(err(name, "only the admin can use the serial port")),
             SERIAL => out.extend(self.host.serial(a)),
-            NET if a.first() == Some(&"vpn") && matches!(a.get(1).copied(), Some("up") | Some("down")) && !c.admin => out.push(err(name, "only the admin can start or stop the VPN")),
+            NET if a.first() == Some(&"vpn") && matches!(a.get(1).copied(), Some("up") | Some("down") | Some("auto")) && !c.admin => out.push(err(name, "only the admin can start or stop the VPN")),
             // The configuration (keys included) goes from the file to netd; it is not typed, shown or logged.
             NET if a == ["vpn", "up"] => match self.fs.read_file(&c, VPN_CONF) {
                 Ok(text) => { let t = String::from_utf8_lossy(&text).into_owned(); out.extend(self.host.hardware(id, &["vpn", "up", &t])); }

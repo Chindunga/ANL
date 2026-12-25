@@ -16,6 +16,8 @@
 //! `netlimit limits`: the same program in a package whose manifest names the hosts it may reach (`hosts`): what the
 //! list admits and refuses, for the program, a thread of it, a program it starts and one that replaces it.
 //!
+//! `nettest vpn`: what goes through the WireGuard tunnel of suite `vpn`, whose far end (`tools/wgpeer`) answers web,
+//! echo and name questions inside it and connects back to this program.
 //! `nettest perf` (roadmap §13): network numbers in `perf: <key> <value> <unit>` lines, against the main test's
 //! host servers through QEMU's user network. `net.udp.rtt`: a 64-byte datagram to the echo server and its answer
 //! back, the median of 40 (timed with the time-stamp counter). `net.http`: a whole small HTTP request (connect,
@@ -149,8 +151,10 @@ impl Spent {
     }
 }
 
-fn http_get(path: &[u8], ready: &mut [NetReady; 1], sp: &mut Spent) -> Option<usize> {
-    let c = net_open("tcp", "10.0.2.2", 8080).ok()?;
+fn http_get(path: &[u8], ready: &mut [NetReady; 1], sp: &mut Spent) -> Option<usize> { get_from("10.0.2.2", 8080, path, ready, sp) }
+
+fn get_from(host: &str, port: u16, path: &[u8], ready: &mut [NetReady; 1], sp: &mut Spent) -> Option<usize> {
+    let c = net_open("tcp", host, port).ok()?;
     if wait_open(c, 5000) != NetState::Open { let _ = net_close(c); return None; }
     let mut req = [0u8; 128];
     let parts: [&[u8]; 3] = [b"GET ", path, b" HTTP/1.0\r\nHost: 10.0.2.2\r\n\r\n"];
@@ -179,6 +183,55 @@ fn http_get(path: &[u8], ready: &mut [NetReady; 1], sp: &mut Spent) -> Option<us
     }
     let _ = net_close(c);
     done.then_some(got)
+}
+
+/// Everything a program does on the network, against addresses that exist only inside the tunnel.
+fn vpn() -> i32 {
+    let none = NetReady { conn: NetConn(0), read: false, write: false, gone: false };
+    let mut ready = [none; 1];
+    let small = |host: &str, ready: &mut [NetReady; 1]| get_from(host, 80, b"/small", ready, &mut Spent::default()).is_some_and(|n| n > 20);
+    ok("a web page inside the tunnel", small("10.9.0.1", &mut ready));
+    ok("a name only the tunnel's resolver knows", small("inside.vpn.invalid", &mut ready));
+    ok("IPv6 inside the tunnel", small("fd09::1", &mut ready));
+    ok("another network behind the peer", small("198.51.100.7", &mut ready));
+    ok("a name only the network's resolver knows is missing", net_open("tcp", "both.aurora.invalid", 80).err() == Some(Errno::NoEnt));
+    let mut b = [0u8; 1400];
+    // A datagram of about one packet, there and back.
+    match net_open("udp", "10.9.0.1", 7777) {
+        Ok(c) => {
+            let data = [0x5au8; 1392];
+            let back = net_send(c, &data) == Ok(data.len()) && net_wait(&[c], true, false, 5000, &mut ready).is_ok() && matches!(net_recv(c, &mut b), Ok((n, _)) if b[..n] == data);
+            ok("a datagram comes back through the tunnel", back);
+            let _ = net_close(c);
+        }
+        Err(e) => { Line::new().s("nettest: UDP in the tunnel: ").s(e.text()).say(); ok("a datagram comes back through the tunnel", false); }
+    }
+    let t0 = uptime_ms();
+    let mut sp = Spent { check: true, ..Spent::default() };
+    let got = get_from("10.9.0.1", 80, b"/big", &mut ready, &mut sp).unwrap_or(0) as u64;
+    Line::new().s("nettest: the tunnel brought ").u(got).s(" bytes, sum ").u(sp.sum as u64).s(", at ").u(got / (uptime_ms() - t0).max(1)).s(" KB/s").say();
+    // Listening: the peer connects to this machine's address in the tunnel when asked to.
+    let (Ok(t), Ok(u)) = (net_listen("tcp", 8090), net_listen("udp", 8091)) else { ok("listening", false); return 1 };
+    if let Ok(c) = net_open("udp", "10.9.0.1", 7777) { let _ = net_send(c, b"call"); let _ = net_close(c); }
+    let (mut tcp, mut udp) = (false, false);
+    let t0 = uptime_ms();
+    while uptime_ms() - t0 < 10_000 && !(tcp && udp) {
+        let mut two = [none; 2];
+        let _ = net_wait(&[t, u], true, false, 1000, &mut two);
+        if !tcp { if let Ok(Some((c, _))) = net_accept(t) {
+            let _ = net_wait(&[c], true, false, 3000, &mut ready);
+            tcp = matches!(net_recv(c, &mut b), Ok((n, _)) if b[..n] == *b"knock") && net_send(c, b"come in").is_ok();
+            let _ = net_set(c, NetSet::Finish);
+            sleep(100);
+            let _ = net_close(c);
+        } }
+        if !udp { if let Ok((n, _, Some(_))) = net_recv_from(u, &mut b) { udp = b[..n] == *b"knock" && net_send(u, b"come in").is_ok(); } }
+    }
+    ok("a connection from inside the tunnel is accepted", tcp);
+    ok("a datagram from inside the tunnel is answered", udp);
+    let _ = (net_close(t), net_close(u));
+    say("nettest: vpn done\n");
+    0
 }
 
 fn perf() -> i32 {
@@ -412,6 +465,7 @@ fn main() -> i32 {
         Some("options") => return options(),
         Some("upload") => return if upload(words.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(65536), false).is_some() { 0 } else { 1 },
         Some("perf") => return perf(),
+        Some("vpn") => return vpn(),
         Some("limits") => return limits(),
         _ => {}
     }
