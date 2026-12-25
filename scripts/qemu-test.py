@@ -3,7 +3,7 @@
 q35 machine (SATA root disk, NVMe, xHCI USB keyboard/mouse/flash drive, e1000).
 Drives input through the QEMU monitor (QEMU routes it to the USB HID devices),
 waits on the kernel's serial trace, and captures screendumps into target/shots/."""
-import os, tempfile, re, shutil, socket, subprocess, sys, time, functools
+import os, atexit, signal, tempfile, re, shutil, socket, subprocess, sys, time, functools
 print = functools.partial(print, flush=True)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -27,6 +27,23 @@ def tail_on_crash(kind, value, trace, ordinary=sys.excepthook):
     try: print("--- the guest's last lines ---\n" + "\n".join(l[:300] for l in log().splitlines()[-60:]), flush=True)
     except Exception: pass
 sys.excepthook = tail_on_crash
+
+class Started(subprocess.Popen):
+    """QEMU and the helpers do not outlive the script, also when it is stopped (`timeout` in CI): one left behind holds
+    the disk and the ports, and every suite after it would fail as well."""
+    all = []
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k); Started.all.append(self)
+    @staticmethod
+    def stop_all():
+        left = [p for p in Started.all if p.poll() is None]
+        for p in left: p.terminate()
+        for p in left:
+            try: p.wait(10)
+            except subprocess.TimeoutExpired: p.kill()
+subprocess.Popen = Started
+atexit.register(Started.stop_all)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(124))
 
 def wait_for(pat, after=0, timeout=240):
     t = time.time()
@@ -1682,6 +1699,11 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
         if not re.search(want, tree): failures.append(f"{tag}: accessibility tree lacks {want!r}")
     # The command line can hold a PIN: the tree and the reader give its length, never its text.
     if re.search(r'a11y: [^\n]*"a11y tree"', tree): failures.append(f"{tag}: the tree shows typed text")
+    # The bar's menus: one with nothing to choose is read itself; Escape goes back to where the keyboard was.
+    key("meta_l-f10", r"reader: New Text Document, menu item, 1 of 1")
+    key("right", r"reader: Edit, menu\n")
+    key("right", r"reader: Clear, menu item, Ctrl\+L, 1 of 5")
+    key("esc", r"reader: Command line, text field")
     key("meta_l-f6", r"reader: Files, button, 1 of 6")
     key("right", r"reader: Terminal, button, 2 of 6")
     key("right", r"reader: Find, button, 3 of 6")
@@ -1736,6 +1758,8 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     key("meta_l-f6", "reader: \u0627\u0644\u0645\u0644\u0641\u0627\u062a")
     time.sleep(1); q.shot(tag + "-arabic")
     key("esc", r"keyboard: shelf focus cleared")
+    key("meta_l-f10", "reader: \u0645\u0633\u062a\u0646\u062f \u0646\u0635\u064a \u062c\u062f\u064a\u062f, ")
+    time.sleep(0.6); q.shot(tag + "-arabic-menu"); key("esc", r"menu: closed")
     _, _, a = pixels(tag + "-latin"); _, _, b = pixels(tag + "-arabic")
     bar = 1280 * 3 * 34
     if a[:bar] == b[:bar]: failures.append(f"{tag}: the bar did not change with the Arabic locale")
@@ -4629,7 +4653,7 @@ def display_smoke():
                 q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
-                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); wheel_desktop(q, require); advanced_output(q, require)
+                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); menu_bar(q, require); wheel_desktop(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
@@ -4885,6 +4909,27 @@ def text_editor(q, require):
     keys("esc"); require(r"wm: close Notes", k, 15)
     # Nothing of what was typed is in the log.
     if re.search(r"proc: edit: [^\n]*(?:hello|world)", log()): failures.append("text editor: the log has some of the text")
+    q.click(100, 300)
+
+
+def menu_bar(q, require):
+    """The menus on the bar: opened, changed and closed by the pointer and by the keyboard, and what they do."""
+    def keys(*ks):
+        for k in ks: q.mon(f"sendkey {k}", 0.3)
+    k = q.mark(); q.click(363, 721); require(r"focus=Files", k, 15); time.sleep(0.5)
+    # Next to "Files" the menus start at the same places on every screen that is wide enough.
+    k = q.mark(); q.click(232, 16); require(r"menu: Go \(\d+ item", k, 15)
+    k = q.mark(); q.move(105, 16); require(r"menu: File \(\d+ item", k, 15)
+    k = q.mark(); q.move(232, 16); require(r"menu: Go \(\d+ item", k, 15); q.move(280, 90); time.sleep(0.6); q.shot("menu-go")
+    k = q.mark(); q.click(280, 90); require(r"menu: chose Home", k, 15); require(r"files: /home/alice \(", k, 15)
+    # Pressed, moved and let go over an item.
+    k = q.mark(); q.drag(232, 16, 280, 116); require(r"menu: chose Documents", k, 15); require(r"files: /home/alice/Documents \(", k, 15)
+    k = q.mark(); q.click(232, 16); require(r"menu: Go", k, 15); q.click(900, 600); require(r"menu: closed", k, 15)
+    # The keyboard: the last menu is one to the left of the first.
+    k = q.mark(); keys("meta_l-f10"); require(r"menu: File", k, 15); keys("left"); require(r"menu: Help", k, 15)
+    keys("ret"); require(r"menu: chose Keyboard Shortcuts", k, 15); time.sleep(0.6); q.shot("menu-keys"); keys("esc")
+    k = q.mark(); keys("meta_l-f10", "left", "left"); require(r"menu: Window", k, 15); keys("ret")
+    require(r"menu: chose Minimise", k, 15); require(r"wm: minimise Files", k, 15)
     q.click(100, 300)
 
 

@@ -21,6 +21,22 @@ How a change on the desktop reaches the screen, and the plan for the graphics st
 Pointer moves and Player pictures already took a short path: the desktop redraws only the pixels involved and
 reports one rectangle, which the kernel presents.
 
+## The menus on the bar
+
+`gfx/src/menubar.rs` lays out and draws the menus and the list of keys; `gfx/src/desktop/menus.rs` decides what is in
+them and does what is chosen.
+
+- **What is there** comes from the window in front, and is made when a menu opens. Edit is there for the Terminal, Files
+  and Notes. A program's window has File and Edit of its own (the SDK's menu bar), so the bar leaves them out. An item
+  that cannot be used now is faint and cannot be chosen.
+- **Almost every item is something else too**: a key, a button or a click. Only copying a path or a whole document, and
+  starting an empty text document, are done in the menus alone.
+- **Names** come from `intl/src/menus.rs`, one row for each word in all five languages; a test keeps the rows full. The
+  name of what is in front, a program's title included, is shortened so that the menus fit left of the clock.
+- **Drawing:** an open menu lies over the finished desktop like the Wi-Fi menu, so opening, moving in and closing one
+  composes nothing again. It goes when another window comes to the front, or a prompt asks something.
+- **The log** has the English name of the menu and the item. A window is "(a window)"; its title is not logged there.
+
 ## Damage (stage 1)
 
 `gfx/src/damage.rs` keeps what changed as at most 16 rectangles, clipped to the screen, or the whole screen.

@@ -290,6 +290,9 @@ real volumes when running serial-traced diagnostic media.
   to select and click again to open.
 - Super+Space (or Ctrl+Space), or the Find pill in the bar, opens Find. Type to
   search, arrows to select, Enter to open, Esc to close.
+- The menus in the bar (File, Edit, View, Go, Window, Help) belong to the window
+  in front. Click one, or press Super+F10 and use the arrow keys, a first letter,
+  Enter and Esc. Help > Keyboard Shortcuts lists the keys.
 - Super+F6 focuses the shelf. Use Left/Right or Tab/Shift+Tab to move,
   Home/End to jump, Enter/Space to open, and Esc to return to the desktop.
   A high-contrast outline and label identify the focused item.

@@ -88,8 +88,8 @@ pub const WALLPAPERS: [&str; 3] = ["Borealis", "Bloom", "Dusk"];
 static LOCALE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 pub fn set_locale(l: &intl::Locale) { LOCALE.store(l.index(), core::sync::atomic::Ordering::Relaxed); }
 pub fn locale() -> intl::Locale { intl::LOCALES.get(LOCALE.load(core::sync::atomic::Ordering::Relaxed)).copied().unwrap_or(intl::DEFAULT) }
-/// A built-in app or place name in the current locale (the English name when the catalog has none).
-pub fn tr(english: &'static str) -> &'static str { intl::catalog::app(&locale(), english).unwrap_or(english) }
+/// A built-in app's or place's name, or a menu's word, in the current locale (the English one when no catalog has it).
+pub fn tr(english: &'static str) -> &'static str { let l = locale(); intl::catalog::app(&l, english).or_else(|| intl::menus::menu(&l, english)).unwrap_or(english) }
 
 /// A catalog message in the current locale.
 pub fn msg(m: intl::Msg) -> &'static str { intl::msg(&locale(), m) }

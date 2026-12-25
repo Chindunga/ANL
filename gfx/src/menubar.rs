@@ -1,0 +1,197 @@
+//! The menus on the bar (File, Edit, View, Go, Window, Help) and the list of keys Help shows. What a menu has comes
+//! from the window in front; `desktop::menus` makes it and does what is chosen.
+use crate::canvas::{Canvas, Color};
+use crate::desktop::{App, Rect};
+use crate::text::{Face, Fonts};
+use crate::theme::*;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+pub const TITLES: [&str; 6] = ["File", "Edit", "View", "Go", "Window", "Help"];
+const ROW_H: f32 = 26.0;
+/// Above an item that begins a new part.
+const GAP: f32 = 9.0;
+const PAD: f32 = 6.0;
+/// Room for a tick on the left.
+const LEFT: f32 = 30.0;
+/// The longest name an item shows.
+const NAME_MAX: f32 = 280.0;
+
+/// What an item does.
+#[derive(Clone, PartialEq)]
+pub enum Cmd {
+    NewText, Open, EditNotes, Print, Paste, CopyPath, CopyAll, Clear, Tasks(crate::task_manager::View), Dark, Zoom(i8),
+    Up, Folder(&'static str), App(App), Page(usize), Minimise, Maximise, Close, Next, Window(App), Find, Keys,
+}
+
+#[derive(Clone)]
+pub struct Item {
+    /// The English name (tests and the log). A window's title is not in it.
+    pub name: &'static str,
+    pub text: String,
+    /// The keys that do the same.
+    pub keys: &'static str,
+    pub cmd: Cmd,
+    pub on: bool,
+    pub tick: bool,
+    /// It begins a new part of the menu.
+    pub part: bool,
+}
+
+impl Item {
+    pub fn new(name: &'static str, cmd: Cmd) -> Item { Item { name, text: String::from(tr(name)), keys: "", cmd, on: true, tick: false, part: false } }
+    pub fn keys(mut self, k: &'static str) -> Item { self.keys = k; self }
+    pub fn on(mut self, on: bool) -> Item { self.on = on; self }
+    pub fn tick(mut self, t: bool) -> Item { self.tick = t; self }
+    pub fn part(mut self) -> Item { self.part = true; self }
+}
+
+/// An open menu.
+pub struct Menu {
+    /// Which of [`TITLES`], and where that is on the bar.
+    pub title: usize,
+    pub spot: Rect,
+    pub items: Vec<Item>,
+    pub sel: Option<usize>,
+    /// The window it was made for.
+    pub front: Option<App>,
+    pub panel: Rect,
+    /// The button that opened it is still down: letting go over an item chooses that.
+    pub held: bool,
+}
+
+impl Menu {
+    /// `items` under the title at `spot`, on a screen of `w` x `h`. Items there is no room for are left out.
+    pub fn new(f: &mut Fonts, title: usize, spot: Rect, mut items: Vec<Item>, front: Option<App>, w: f32, h: f32) -> Menu {
+        let mut wide = 150f32;
+        for it in items.iter_mut() {
+            it.text = f.fit(Face::Regular, T_BODY, &it.text, NAME_MAX, "\u{2026}");
+            let keys = if it.keys.is_empty() { 0.0 } else { f.measure(Face::Regular, T_SMALL, it.keys, 0.0) + 28.0 };
+            wide = wide.max(f.measure(Face::Regular, T_BODY, &it.text, 0.0) + keys);
+        }
+        let top = BAR_H + 4.0;
+        let (mut high, mut n) = (2.0 * PAD, 0);
+        for (i, it) in items.iter().enumerate() {
+            let more = ROW_H + if it.part && i > 0 { GAP } else { 0.0 };
+            if top + high + more > h - 8.0 { break; }
+            high += more;
+            n += 1;
+        }
+        items.truncate(n);
+        let pw = (wide + LEFT + 16.0 + 2.0 * PAD) as i32 as f32;
+        Menu { title, spot, items, sel: None, front, panel: Rect::new(spot.x.min(w - pw - 8.0).max(0.0), top, pw, high), held: false }
+    }
+
+    /// Where item `i` is.
+    pub fn row(&self, i: usize) -> Rect {
+        let gaps = self.items.iter().take(i + 1).skip(1).filter(|it| it.part).count();
+        Rect::new(self.panel.x + PAD, self.panel.y + PAD + i as f32 * ROW_H + gaps as f32 * GAP, self.panel.w - 2.0 * PAD, ROW_H)
+    }
+
+    pub fn at(&self, x: f32, y: f32) -> Option<usize> { (0..self.items.len()).find(|&i| self.row(i).contains(x, y)) }
+
+    /// The next item that can be chosen from the one the keyboard is on, `back` for the one before; around the ends.
+    pub fn step(&self, back: bool) -> Option<usize> {
+        let n = self.items.len();
+        let from = self.sel.unwrap_or(if back { 0 } else { n.saturating_sub(1) });
+        (1..=n).map(|k| if back { (from + n * 2 - k) % n } else { (from + k) % n }).find(|&i| self.items[i].on)
+    }
+
+    /// The next item that begins with this letter.
+    pub fn typed(&self, c: char) -> Option<usize> {
+        let n = self.items.len();
+        let low = |c: char| c.to_lowercase().next();
+        let from = self.sel.map_or(0, |s| s + 1);
+        (0..n).map(|k| (from + k) % n).find(|&i| self.items[i].on && self.items[i].text.chars().next().and_then(low) == low(c))
+    }
+
+    /// Everything it covers, shadow and title included (for damage).
+    pub fn extent(&self) -> Rect {
+        let p = self.panel;
+        Rect::new((p.x - 48.0).min(self.spot.x), 0.0, p.w + 96.0 + (p.x - 48.0 - self.spot.x).max(0.0), p.y + p.h + 64.0)
+    }
+
+    pub fn draw(&self, cv: &mut Canvas, f: &mut Fonts, accent: Color) {
+        let (s, p) = (self.spot, self.panel);
+        cv.fill_rrect(s.x, s.y + 4.0, s.w, s.h - 8.0, 7.0, WHITE, 0.18);
+        cv.shadow(p.x, p.y + 10.0, p.w, p.h, 12.0, 24.0, BLACK, 0.42);
+        cv.fill_rrect(p.x, p.y, p.w, p.h, 12.0, GLASS_TINT, 0.97);
+        cv.stroke_rrect(p.x, p.y, p.w, p.h, 12.0, 1.0, WHITE, 0.16);
+        for (i, it) in self.items.iter().enumerate() {
+            let r = self.row(i);
+            if it.part && i > 0 { cv.fill_rect((r.x + 8.0) as i32, (r.y - GAP * 0.5) as i32, (r.w - 16.0) as i32, 1, WHITE, 0.14); }
+            if self.sel == Some(i) { cv.fill_rrect(r.x, r.y, r.w, r.h, 7.0, accent, 0.38); }
+            let a = if it.on { 1.0 } else { 0.38 };
+            if it.tick { crate::icons::tick(cv, r.x + 14.0, r.y + r.h * 0.5, 12.0, ON_GLASS, a); }
+            let base = r.y + r.h * 0.5 + 4.5;
+            f.draw(cv, Face::Regular, T_BODY, r.x + LEFT - PAD, base, &it.text, ON_GLASS, a, 0.0);
+            if !it.keys.is_empty() {
+                let kw = f.measure(Face::Regular, T_SMALL, it.keys, 0.0);
+                f.draw(cv, Face::Regular, T_SMALL, r.x + r.w - 10.0 - kw, base, it.keys, ON_GLASS, a * 0.62, 0.0);
+            }
+        }
+    }
+}
+
+/// The keys Help lists, and what they do.
+pub const KEYS: [(&str, &str); 13] = [
+    ("Super+Space", "Find apps, files and folders"),
+    ("Super+F10", "The menus on the bar"),
+    ("Super+F6", "The shelf"),
+    ("Alt+Tab", "Switch between windows"),
+    ("Super+Up", "Maximise or restore the window"),
+    ("Alt+F4", "Close the window"),
+    ("Ctrl+Shift+Esc", "Task Manager"),
+    ("Super+L", "Lock the screen"),
+    ("Super+=  Super+-  Super+0", "Magnify the screen: more, less, off"),
+    ("Ctrl+P", "Print in Files and Notes"),
+    ("Ctrl+E", "Edit in Text Editor"),
+    ("Ctrl+U", "Type a character by its code"),
+    ("Ctrl+C", "Stop a program in the Terminal"),
+];
+
+/// Where the list of keys is, on a screen of `w` x `h`.
+pub fn keys_rect(w: f32, h: f32) -> Rect {
+    let (pw, ph) = (560f32.min(w - 16.0), 60.0 + KEYS.len() as f32 * 28.0 + 14.0);
+    Rect::new(((w - pw) * 0.5) as i32 as f32, ((h - ph) * 0.42).max(BAR_H + 4.0) as i32 as f32, pw, ph)
+}
+/// With its shadow.
+pub fn keys_extent(w: f32, h: f32) -> Rect { let p = keys_rect(w, h); Rect::new(p.x - 48.0, p.y - 32.0, p.w + 96.0, p.h + 88.0) }
+pub fn keys_row(w: f32, h: f32, i: usize) -> Rect { let p = keys_rect(w, h); Rect::new(p.x + 10.0, p.y + 54.0 + i as f32 * 28.0, p.w - 20.0, 28.0) }
+
+pub fn keys_panel(cv: &mut Canvas, f: &mut Fonts, sel: usize, accent: Color, w: f32, h: f32) {
+    let p = keys_rect(w, h);
+    cv.shadow(p.x, p.y + 12.0, p.w, p.h, 16.0, 28.0, BLACK, 0.45);
+    cv.fill_rrect(p.x, p.y, p.w, p.h, 16.0, GLASS_TINT, 0.97);
+    cv.stroke_rrect(p.x, p.y, p.w, p.h, 16.0, 1.0, WHITE, 0.16);
+    f.draw(cv, Face::Semibold, T_TITLE, p.x + 22.0, p.y + 34.0, tr("Keyboard Shortcuts"), ON_GLASS, 1.0, 0.0);
+    for (i, (keys, what)) in KEYS.iter().enumerate() {
+        let r = keys_row(w, h, i);
+        if i == sel { cv.fill_rrect(r.x, r.y, r.w, r.h, 7.0, accent, 0.30); }
+        let (base, split) = (r.y + 18.5, 190f32.min(r.w * 0.4));
+        f.draw(cv, Face::Semibold, T_BODY, r.x + 12.0, base, keys, ON_GLASS, 1.0, 0.0);
+        let what = f.fit(Face::Regular, T_BODY, tr(what), r.w - split - 20.0, "\u{2026}");
+        f.draw(cv, Face::Regular, T_BODY, r.x + split + 8.0, base, &what, ON_GLASS, 0.86, 0.0);
+    }
+}
+
+/// The menus' places on a bar `w` wide, with the name `app` of what is in front and the clock in the middle. The name
+/// as it fits comes first; menus there is no room for are left out.
+pub fn places(f: &mut Fonts, app: &str, clock: &str, which: &[usize], w: f32) -> (String, Vec<(usize, Rect)>) {
+    let x0 = crate::chrome::BAR_NAME_X;
+    // The dot for new notifications is on the clock's right; on its left some room is enough.
+    let end = w * 0.5 - f.measure(Face::Semibold, T_BODY, clock, 0.0) * 0.5 - 12.0;
+    let widths: Vec<f32> = which.iter().map(|&t| f.measure(Face::Regular, T_BODY, tr(TITLES[t]), 0.0)).collect();
+    let total = |gap: f32| widths.iter().map(|w| w + gap).sum::<f32>();
+    let name = f.measure(Face::Semibold, T_BODY, app, 0.0).min(180.0);
+    let gap = [18.0, 14.0].into_iter().find(|&g| x0 + name.min(70.0) + total(g) <= end).unwrap_or(10.0);
+    let app = f.fit(Face::Semibold, T_BODY, app, (end - x0 - total(gap)).clamp(40.0, 180.0), "\u{2026}");
+    let mut x = x0 + f.measure(Face::Semibold, T_BODY, &app, 0.0) + gap;
+    let mut out = Vec::new();
+    for (&t, &tw) in which.iter().zip(&widths) {
+        if x + tw > end { break; }
+        out.push((t, Rect::new(x - gap * 0.5, 0.0, tw + gap, BAR_H)));
+        x += tw + gap;
+    }
+    (app, out)
+}

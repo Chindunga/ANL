@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod catalog;
+pub mod menus;
 pub mod layout;
 
 use alloc::format;

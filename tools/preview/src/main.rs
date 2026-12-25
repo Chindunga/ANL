@@ -46,6 +46,7 @@ fn main() {
     let only = std::env::args().nth(1).unwrap_or_default();
     if only == "lumen" { lumen(&mut d, &mut s); return; }
     if only == "print" { print_sheet(&mut d, &mut s); return; }
+    if only == "menus" { menus(&mut d, &mut s); return; }
     if only == "look" { look(&mut d, &mut s); return; }
     if only == "perms" { perms(&mut d, &mut s); return; }
     if only == "disks" { disks(&mut d, &mut s); return; }
@@ -115,6 +116,25 @@ fn main() {
     let t = Instant::now();
     for i in 0..20 { d.handle(Event::Pointer { x: 300 + i * 3, y: 300 }, &mut s); d.update_cursor(); }
     println!("20 cursor moves {:?}", t.elapsed());
+}
+
+/// The bar's menus, in English and in German, and the list of keys.
+fn menus(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
+    d.ensure_open(aurora_gfx::App::Files, s);
+    d.render();
+    let mut show = |d: &mut Desktop, keys: &[Key], name: &str| {
+        for &k in keys { d.handle(Event::Key(k), s); }
+        d.render();
+        save(d.back(), name);
+    };
+    show(d, &[Key::FocusMenus], "menu-file");
+    show(d, &[Key::Right, Key::Right, Key::Right, Key::Down], "menu-go");
+    show(d, &[Key::Right], "menu-window");
+    show(d, &[Key::Right, Key::Enter, Key::Down], "menu-keys");
+    let de = aurora_gfx::intl::LOCALES.iter().find(|l| l.tag.starts_with("de")).unwrap();
+    aurora_gfx::theme::set_locale(de);
+    d.set_theme(false); // (Everything is drawn again.)
+    show(d, &[Key::Escape, Key::FocusMenus, Key::Right, Key::Right], "menu-german");
 }
 
 /// 0.9 scenes: sign-in screen, Files (light and dark), toast.
@@ -617,6 +637,9 @@ fn damage(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
         None => { layer_bad += 1; println!("FAIL: the layer went away while the window was dragged"); d.back().px.clone() }
     };
     // The same moment without layers: the window composed into the desktop, the pointer drawn over it.
+    // Let go, it is back in the desktop with the next frame, which letting go asks for.
+    if ev(d, s, Event::Button(false)) != Redraw::Full { layer_bad += 1; println!("FAIL: letting a lifted window go asks for no frame"); }
+    ev(d, s, Event::Button(true));
     d.layers_ok = false;
     step(d, "layer drop", Redraw::Full);
     if d.layer().is_some() { layer_bad += 1; println!("FAIL: the layer stayed after layers were turned off"); }

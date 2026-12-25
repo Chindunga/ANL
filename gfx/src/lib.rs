@@ -11,6 +11,7 @@ pub mod damage;
 pub mod desktop;
 pub mod icons;
 pub mod lock;
+pub mod menubar;
 pub mod provider;
 pub mod sysui;
 pub mod text;

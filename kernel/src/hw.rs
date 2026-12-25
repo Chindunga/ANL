@@ -742,6 +742,7 @@ pub fn usb_key(usage: u8, mods: u8) -> Option<aurora_gfx::Key> {
         0x2B if alt => Key::CycleWindow(shift),
         0x3D if alt => Key::CloseWindow,
         0x3F if super_key => Key::FocusShelf,
+        0x43 if super_key => Key::FocusMenus,
         0x52 if super_key => Key::MaximizeWindow,
         0x2E if super_key => Key::Zoom(1),
         0x2D if super_key => Key::Zoom(-1),

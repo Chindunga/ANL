@@ -99,6 +99,10 @@ and braille.
 ## Keyboard operation
 
 These parts work without a pointer:
+- **Menus:** Super+F10 opens the first menu on the bar. Left and Right go to the next menu, Up, Down, Home and End to an
+  item, a letter to the next item that begins with it; Enter or Space chooses, Escape closes. What cannot be used now is
+  passed over. The screen reader reads each item with the keys that do the same. Help > Keyboard Shortcuts lists the
+  desktop's keys, and Up and Down read them one by one.
 - **Shelf:** Super+F6 enters it. Then Tab, Shift+Tab, the arrow keys, Home and End move; Enter or Space opens;
   Escape leaves.
 - **Windows:** Alt+Tab and Alt+Shift+Tab switch, Alt+F4 closes, Super+Up maximises or restores.

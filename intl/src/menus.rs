@@ -1,0 +1,77 @@
+//! The words of the desktop's menus and of its list of keys, in each locale's language.
+
+/// English, German, French, Arabic, Hebrew.
+const WORDS: &[[&str; 5]] = &[
+    ["File", "Datei", "Fichier", "ملف", "קובץ"],
+    ["Edit", "Bearbeiten", "Édition", "تحرير", "עריכה"],
+    ["View", "Ansicht", "Présentation", "عرض", "תצוגה"],
+    ["Go", "Gehe zu", "Aller", "انتقال", "מעבר"],
+    ["Window", "Fenster", "Fenêtre", "نافذة", "חלון"],
+    ["Help", "Hilfe", "Aide", "مساعدة", "עזרה"],
+    ["New Text Document", "Neues Textdokument", "Nouveau document texte", "مستند نصي جديد", "מסמך טקסט חדש"],
+    ["Open", "Öffnen", "Ouvrir", "فتح", "פתיחה"],
+    ["Edit in Text Editor", "Im Texteditor bearbeiten", "Modifier dans l’éditeur de texte", "تحرير في محرر النصوص", "עריכה בעורך הטקסט"],
+    ["Print\u{2026}", "Drucken\u{2026}", "Imprimer\u{2026}", "طباعة\u{2026}", "הדפסה\u{2026}"],
+    ["Paste", "Einfügen", "Coller", "لصق", "הדבקה"],
+    ["Copy Path", "Pfad kopieren", "Copier le chemin", "نسخ المسار", "העתקת הנתיב"],
+    ["Copy All", "Alles kopieren", "Tout copier", "نسخ الكل", "העתקת הכול"],
+    ["Clear", "Leeren", "Effacer", "مسح", "ניקוי"],
+    ["Windows", "Fenster", "Fenêtres", "النوافذ", "חלונות"],
+    ["Processes", "Prozesse", "Processus", "العمليات", "תהליכים"],
+    ["Performance", "Leistung", "Performances", "الأداء", "ביצועים"],
+    ["Services", "Dienste", "Services", "الخدمات", "שירותים"],
+    ["Dark Appearance", "Dunkle Darstellung", "Apparence sombre", "المظهر الداكن", "מראה כהה"],
+    ["Zoom In", "Vergrößern", "Zoom avant", "تكبير", "הגדלה"],
+    ["Zoom Out", "Verkleinern", "Zoom arrière", "تصغير", "הקטנה"],
+    ["Actual Size", "Originalgröße", "Taille réelle", "الحجم الفعلي", "גודל מקורי"],
+    ["Enclosing Folder", "Übergeordneter Ordner", "Dossier parent", "المجلد الأعلى", "תיקיית האב"],
+    ["Home", "Benutzerordner", "Dossier personnel", "المجلد الرئيسي", "תיקיית הבית"],
+    ["Documents", "Dokumente", "Documents", "المستندات", "מסמכים"],
+    ["Downloads", "Downloads", "Téléchargements", "التنزيلات", "הורדות"],
+    ["Projects", "Projekte", "Projets", "المشاريع", "פרויקטים"],
+    ["Public", "Öffentlich", "Public", "عام", "ציבורי"],
+    ["Team", "Team", "Équipe", "الفريق", "צוות"],
+    ["Temporary", "Temporär", "Temporaire", "مؤقت", "זמני"],
+    ["Applications", "Programme", "Applications", "التطبيقات", "יישומים"],
+    ["Minimise", "Minimieren", "Réduire", "تصغير النافذة", "מזעור"],
+    ["Maximise", "Maximieren", "Agrandir", "تكبير النافذة", "הגדלה למסך מלא"],
+    ["Restore", "Wiederherstellen", "Restaurer", "استعادة", "שחזור"],
+    ["Close Window", "Fenster schließen", "Fermer la fenêtre", "إغلاق النافذة", "סגירת החלון"],
+    ["Next Window", "Nächstes Fenster", "Fenêtre suivante", "النافذة التالية", "החלון הבא"],
+    ["Keyboard Shortcuts", "Tastenkürzel", "Raccourcis clavier", "اختصارات لوحة المفاتيح", "קיצורי מקלדת"],
+    ["About AuroraOS", "Über AuroraOS", "À propos d’AuroraOS", "حول AuroraOS", "אודות AuroraOS"],
+    ["Accessibility", "Bedienungshilfen", "Accessibilité", "إمكانية الوصول", "נגישות"],
+    ["Find apps, files and folders", "Programme, Dateien und Ordner suchen", "Rechercher des apps, fichiers et dossiers", "البحث عن التطبيقات والملفات والمجلدات", "חיפוש יישומים, קבצים ותיקיות"],
+    ["The menus on the bar", "Die Menüs in der Leiste", "Les menus de la barre", "القوائم في الشريط", "התפריטים בשורה"],
+    ["The shelf", "Die Ablage", "L’étagère", "الرف", "המדף"],
+    ["Switch between windows", "Zwischen Fenstern wechseln", "Passer d’une fenêtre à l’autre", "التبديل بين النوافذ", "מעבר בין חלונות"],
+    ["Maximise or restore the window", "Fenster maximieren oder wiederherstellen", "Agrandir ou restaurer la fenêtre", "تكبير النافذة أو استعادتها", "הגדלת החלון או שחזורו"],
+    ["Close the window", "Das Fenster schließen", "Fermer la fenêtre active", "إغلاق النافذة الحالية", "סגירת החלון הפעיל"],
+    ["Lock the screen", "Bildschirm sperren", "Verrouiller l’écran", "قفل الشاشة", "נעילת המסך"],
+    ["Magnify the screen: more, less, off", "Bildschirm vergrößern: mehr, weniger, aus", "Agrandir l’écran : plus, moins, arrêt", "تكبير الشاشة: أكثر، أقل، إيقاف", "הגדלת המסך: יותר, פחות, כבוי"],
+    ["Print in Files and Notes", "Drucken in Dateien und Notizen", "Imprimer dans Fichiers et Notes", "الطباعة في الملفات والملاحظات", "הדפסה בקבצים ובפתקים"],
+    ["Type a character by its code", "Ein Zeichen über seinen Code eingeben", "Saisir un caractère par son code", "كتابة حرف برمزه", "הקלדת תו לפי הקוד שלו"],
+    ["Stop a program in the Terminal", "Ein Programm im Terminal abbrechen", "Arrêter un programme dans le Terminal", "إيقاف برنامج في الطرفية", "עצירת תוכנית במסוף"],
+];
+
+/// The word for `english` in the locale's language, if it is one of the menus'.
+pub fn menu(l: &crate::Locale, english: &str) -> Option<&'static str> {
+    let row = WORDS.iter().find(|r| r[0] == english)?;
+    let i = match l.tag.split('-').next().unwrap_or("en") { "de" => 1, "fr" => 2, "ar" => 3, "he" => 4, _ => 0 };
+    Some(if row[i].is_empty() { row[0] } else { row[i] })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_word_once_in_every_language() {
+        for (i, row) in WORDS.iter().enumerate() {
+            assert!(row.iter().all(|w| !w.is_empty()), "{}", row[0]);
+            assert!(!WORDS[..i].iter().any(|r| r[0] == row[0]), "{} twice", row[0]);
+        }
+        let l = |tag: &str| crate::LOCALES.iter().find(|l| l.tag.starts_with(tag)).unwrap();
+        assert_eq!((menu(l("de"), "Paste"), menu(l("en"), "Paste"), menu(l("fr"), "Nothing")), (Some("Einfügen"), Some("Paste"), None));
+    }
+}

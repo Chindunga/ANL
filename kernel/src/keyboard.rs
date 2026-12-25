@@ -91,6 +91,7 @@ pub fn pop_key() -> Option<Key> {
             (false, 0x39) if super_key || ctrl => Key::ToggleFind,
             (false, 0x26) if super_key => Key::Lock,
             (false, 0x40) if super_key => Key::FocusShelf,
+            (false, 0x44) if super_key => Key::FocusMenus,
             (false, 0x0F) if alt => Key::CycleWindow(shift),
             (false, 0x3E) if alt => Key::CloseWindow,
             (true, 0x48) if super_key => Key::MaximizeWindow,

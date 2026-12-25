@@ -143,6 +143,7 @@ impl Wire for Key {
             CloseWindow => { w.u8(21); } MaximizeWindow => { w.u8(22); }
             Zoom(z) => { w.u8(23); z.put(w); }
             Shift(d) => { w.u8(24); w.u8(*d as u8); }
+            FocusMenus => { w.u8(25); }
         }
     }
     fn get(r: &mut R) -> Option<Self> {
@@ -152,6 +153,7 @@ impl Wire for Key {
             10 => Home, 11 => End, 12 => PageUp, 13 => PageDown, 14 => Delete, 15 => Ctrl(r.get()?), 16 => ToggleFind, 17 => Lock,
             18 => TaskManager, 19 => FocusShelf, 20 => CycleWindow(r.get()?), 21 => CloseWindow, 22 => MaximizeWindow, 23 => Zoom(r.get()?),
             24 => { use crate::desktop::Way as D; Shift(*[D::Up, D::Down, D::Left, D::Right, D::Home, D::End, D::PageUp, D::PageDown].get(r.u8()? as usize)?) }
+            25 => FocusMenus,
             _ => return None,
         })
     }

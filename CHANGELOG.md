@@ -15,6 +15,7 @@
 - Tests: a `usb` suite with sticks that make every third command fail in one of five ways, on all three kinds of controller (a patch to QEMU adds the faults).
 - Performance: rounded rectangles fill the middle of each row at once. On the build machine Files is drawn in 1.7 ms instead of 5.8, with the same pixels.
 - Accessibility: the screen reader follows the keyboard through the controls of program windows: buttons, fields, lists, choices and menus. Apps built with the SDK need no change. What a person typed or keeps in a program is never logged.
+- Desktop: the menus in the bar work. They were only drawn. File, Edit, View, Go, Window and Help have what the window in front can do, by mouse or with Super+F10, are read by the screen reader, and are in all five languages. Help lists the desktop's keys. The bar shows a program's title instead of "App".
 - Text Editor: a new app for plain text files, with undo, finding, tabs and a window that can be resized. What was not saved is kept and comes back, also after a crash. Edit in Notes, or Ctrl+E, opens the document there.
 - Apps: a paste tells the app that its text changed, so Save works after one. Labels and buttons no longer draw outside their place.
 - Apps: SDK 1.4 has undo and redo, finding, tabs, and controls that move and hide. Program windows can be resized and filled, and change their title (ABI 1.31). The clipboard takes 16 KiB, not 2.

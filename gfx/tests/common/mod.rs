@@ -19,8 +19,10 @@ impl Provider for System {
     fn complete(&self, _: &str) -> Vec<String> { Vec::new() }
 }
 
-pub fn desktop() -> Desktop {
-    let fonts = Fonts::new(include_bytes!("../../../assets/fonts/Inter-Regular-sub.ttf"), include_bytes!("../../../assets/fonts/Inter-SemiBold-sub.ttf"),
-        include_bytes!("../../../assets/fonts/JetBrainsMono-Regular-sub.ttf"));
-    Desktop::new(1280, 800, fonts, &mut System, Vec::new(), "08:30".into())
+#[allow(dead_code)]
+pub fn fonts() -> Fonts {
+    Fonts::new(include_bytes!("../../../assets/fonts/Inter-Regular-sub.ttf"), include_bytes!("../../../assets/fonts/Inter-SemiBold-sub.ttf"),
+        include_bytes!("../../../assets/fonts/JetBrainsMono-Regular-sub.ttf"))
 }
+
+pub fn desktop() -> Desktop { Desktop::new(1280, 800, fonts(), &mut System, Vec::new(), "08:30".into()) }

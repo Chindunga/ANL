@@ -255,7 +255,9 @@ pub fn controls(cv: &mut Canvas, right: f32, cy: f32, dark: bool) {
 
 /// `unread`: notifications arrived since the notification centre was last opened (a dot by the clock). `net`: the
 /// Wi-Fi state, 0 not connected (faint bars), 1 to 3 bars lit by signal.
-pub struct BarInfo<'a> { pub app: &'a str, pub clock: &'a str, pub find_open: bool, pub accent: Color, pub user: &'a str, pub admin: bool, pub unread: bool, pub net: u8 }
+pub struct BarInfo<'a> { pub app: &'a str, pub clock: &'a str, pub find_open: bool, pub accent: Color, pub user: &'a str, pub admin: bool, pub unread: bool, pub net: u8,
+    /// The menus (see `menubar::places`).
+    pub menus: &'a [(usize, crate::desktop::Rect)] }
 
 /// Hit regions on the bar (for the window manager).
 pub fn bar_find_pill(w: f32) -> (f32, f32, f32, f32) {
@@ -266,6 +268,8 @@ pub fn bar_find_pill(w: f32) -> (f32, f32, f32, f32) {
 pub fn bar_avatar(w: f32) -> (f32, f32, f32, f32) {
     (bar_status_right(w) - 22.0, 0.0, 24.0, BAR_H)
 }
+/// Where the name of what is in front starts.
+pub const BAR_NAME_X: f32 = BAR_PAD_X + 40.0;
 pub fn bar_mark() -> (f32, f32, f32, f32) { (0.0, 0.0, BAR_PAD_X + 32.0, BAR_H) }
 /// The signal icon (what a change of the Wi-Fi state damages).
 pub fn bar_signal(w: f32) -> (f32, f32, f32, f32) {
@@ -284,11 +288,8 @@ pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
     let cy = BAR_H * 0.5;
     let base = cy + 4.5;
     icons::aurora_mark(cv, x + 20.0, cy, 9.0);
-    let mut tx = x + 40.0;
-    tx += f.draw(cv, Face::Semibold, T_BODY, tx, base, b.app, ON_GLASS, 1.0, 0.0) + 20.0;
-    for m in ["File", "Edit", "View", "Go", "Window", "Help"] {
-        tx += f.draw(cv, Face::Regular, T_BODY, tx, base, m, ON_GLASS, 0.82, 0.0) + 18.0;
-    }
+    f.draw(cv, Face::Semibold, T_BODY, BAR_NAME_X, base, b.app, ON_GLASS, 1.0, 0.0);
+    for (t, r) in b.menus { f.draw_centered(cv, Face::Regular, T_BODY, r.x + r.w * 0.5, base, crate::theme::tr(crate::menubar::TITLES[*t]), ON_GLASS, 0.82); }
     f.draw_centered(cv, Face::Semibold, T_BODY, w * 0.5, base, b.clock, ON_GLASS, 1.0);
     if b.unread {
         let half = f.measure(Face::Semibold, T_BODY, b.clock, 0.0) * 0.5;
@@ -471,7 +472,7 @@ mod bar_tests {
         let w = 1280usize;
         let draw = |f: &mut Fonts, net: u8| {
             let mut cv = Canvas::new(w, BAR_H as usize, 0x506070);
-            let b = BarInfo { app: "Terminal", clock: "Thu 10:00", find_open: false, accent: WHITE, user: "alice", admin: false, unread: false, net };
+            let b = BarInfo { app: "Terminal", clock: "Thu 10:00", find_open: false, accent: WHITE, user: "alice", admin: false, unread: false, net, menus: &[] };
             bar(&mut cv, f, &b, w as f32);
             cv.px
         };
