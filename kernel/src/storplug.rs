@@ -95,7 +95,7 @@ pub(crate) fn hotplug_nvme(s: &mut Sess, slot: &mut hotplug::Slot, vendor: u16, 
     klog!("[ ok ] hotplug: {}", desc);
     let sh = vfs::Shared::new(Raw(vfs::Blocks::new(Disk::new(Dev::User(n)))));
     s.fs.disks.push((dev.clone(), alloc::boxed::Box::new(sh.clone())));
-    let notes = mount_disk(&mut s.fs, sh, &dev, rtc::read().epoch());
+    let notes = mount_disk(&mut s.fs, sh, &dev, rtc::unix());
     s.host.hw.drives.push(if notes.is_empty() { desc } else { format!("{}  {}", desc, notes.join(", ")) });
     slot.disk = Some(dev);
     true

@@ -154,7 +154,7 @@ impl Server {
             ipc::OP_SYNC => self.vol.sync().map(|_| Vec::new()),
             ipc::OP_CHECK => self.vol.check().map(lines),
             ipc::OP_REPAIR => self.vol.repair().map(lines),
-            ipc::OP_CLOCK => { self.vol.set_clock(a); Ok(Vec::new()) }
+            ipc::OP_CLOCK => { self.vol.set_clock(a, payload.first_chunk().map_or(0, |z| i32::from_le_bytes(*z))); Ok(Vec::new()) }
             ipc::OP_TRIM => self.vol.trim().map(|(t, f)| { let mut b = t.to_le_bytes().to_vec(); b.extend_from_slice(&f.to_le_bytes()); b }),
             _ => Err(FsError::Unsupported),
         }

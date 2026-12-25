@@ -866,6 +866,21 @@ impl Host for ClockHost {
 }
 
 #[test]
+fn time_zones_are_found_by_a_part_of_their_name() {
+    let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
+    seed::populate_fixture(&mut fs).unwrap();
+    let mut s = Session::new(fs, ClockHost(std::cell::Cell::new(1_800_000_000)), "admin");
+    // 2027-01-15; the time of the change is shown by the clock after it.
+    let t = text(&s.exec("config zones berlin"));
+    assert!(t.contains("1 time zone;") && t.contains("Europe/Berlin") && t.contains("UTC+1, UTC+2 from 2027-03-28 03:00"), "{}", t);
+    assert!(text(&s.exec("config zones \"new york\"")).contains("America/New_York"));
+    let t = text(&s.exec("config zones kolkata"));
+    assert!(t.contains("UTC+5:30") && !t.contains("from"), "{}", t);
+    assert!(text(&s.exec("config zones atlantis")).contains("no time zone with atlantis"));
+    assert!(text(&s.exec("config zones")).lines().count() > 300);
+}
+
+#[test]
 fn backups_run_list_restore_and_verify_from_the_shell() {
     use vfs::{fat::Fat, Access, MemDisk};
     users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });

@@ -6,7 +6,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use aurafs::BlockDevice;
-use aurora_gfx::provider::Health;
+use aurora_gfx::{intl::zones::Zone, provider::Health};
 
 /// Less free space than this share of the disk (percent) needs a look, less than `FULL_PCT` is a problem.
 const LOW_PCT: u64 = 15;
@@ -51,9 +51,9 @@ pub fn updates(pending: &[String], installed: usize) -> Health {
 }
 
 /// The backup service: set up or not, when it last ran, whether it can run.
-pub fn backups(configured: bool, unlocked: bool, connected: bool, every_min: u64, last: u64, now: u64) -> Health {
+pub fn backups(configured: bool, unlocked: bool, connected: bool, every_min: u64, last: u64, now: u64, zone: Zone) -> Health {
     if !configured { return row("Backup", 1, "not set up", "Connect a disk and run `backup to <disk>` (admin)"); }
-    let ago = if last == 0 { String::from("never ran") } else { format!("last ran {}", crate::backup::when(last)) };
+    let ago = if last == 0 { String::from("never ran") } else { format!("last ran {}", crate::backup::when(last, zone)) };
     if !connected { return row("Backup", 2, format!("backup disk not connected; {}", ago), "Connect the backup disk; the next backup runs by itself"); }
     if !unlocked { return row("Backup", 1, format!("waiting for the admin to sign in; {}", ago), "Sign in as the admin once to open the backup key"); }
     let overdue = every_min > 0 && now > last + 2 * every_min * 60;
@@ -76,7 +76,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             network(&net),
             storage(u.free_blocks * bs, u.blocks * bs),
             updates(&pending, installed),
-            backups(configured, unlocked, connected, every, last, self.host.epoch()),
+            backups(configured, unlocked, connected, every, last, self.host.epoch(), self.host.zone()),
         ]
     }
 }
@@ -115,10 +115,10 @@ mod tests {
         assert_eq!(updates(&[], 3).level, 0);
         let u = updates(&[String::from("notes")], 3);
         assert!(u.state.contains("notes") && u.fix.contains("pkg update"));
-        assert!(backups(false, false, false, 0, 0, 0).fix.contains("backup to"));
-        assert_eq!(backups(true, true, false, 60, 100, 200).level, 2);
-        assert_eq!(backups(true, false, true, 60, 100, 200).level, 1);
-        assert_eq!(backups(true, true, true, 60, 1000, 1000 + 3 * 3600).level, 2);
-        assert_eq!(backups(true, true, true, 60, 1000, 1000 + 600).level, 0);
+        assert!(backups(false, false, false, 0, 0, 0, Zone::fixed(0)).fix.contains("backup to"));
+        assert_eq!(backups(true, true, false, 60, 100, 200, Zone::fixed(0)).level, 2);
+        assert_eq!(backups(true, false, true, 60, 100, 200, Zone::fixed(0)).level, 1);
+        assert_eq!(backups(true, true, true, 60, 1000, 1000 + 3 * 3600, Zone::fixed(0)).level, 2);
+        assert_eq!(backups(true, true, true, 60, 1000, 1000 + 600, Zone::fixed(0)).level, 0);
     }
 }

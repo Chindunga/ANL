@@ -194,6 +194,7 @@ impl<D: BlockDevice, H: crate::Host> Session<D, H> {
             kind: String::from(match st.kind { NodeKind::Dir => "folder", NodeKind::App => "app", _ => "file" }),
             sphere: String::from(st.sphere.as_str()), owner: self.owner_name(st.owner), uid: st.owner,
             size: st.size, blocks: st.blocks, extents: st.extents as u64, ino: st.ino as u64, mtime: st.mtime,
+            modified: if st.mtime == 0 { String::new() } else { crate::backup::when(st.mtime, self.host.zone()) },
             ..Default::default()
         };
         if let Ok(at) = self.fs.attrs(&c, &p) {

@@ -333,7 +333,8 @@ pub const CALL_CLOSE: u8 = 0xF7;
 /// checks as the `look` call apply. Errors: `NoEnt`, `Acces`, `Inval`.
 pub const CALL_LIST: u8 = 0xF8;
 /// `CALL_STAT` path (ABI 1.12): one node's facts. Answers `ok`, a newline, then `key<TAB>value` lines: kind
-/// (`folder`, `app`, `file`), sphere, owner, uid, size, blocks, extents, inode, modified, tags (a count) and
+/// (`folder`, `app`, `file`), sphere, owner, uid, size, blocks, extents, inode, modified (seconds since 1970), when
+/// (the same as a date and time in the machine's time zone), tags (a count) and
 /// one `allowed<TAB>name<TAB>r|rw` line for each account given extra access. The same checks as the `info`
 /// call apply. Unknown keys are to be ignored, so more can be added. Errors: `NoEnt`, `Acces`, `Inval`.
 pub const CALL_STAT: u8 = 0xF9;

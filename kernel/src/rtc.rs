@@ -1,11 +1,51 @@
-//! CMOS real-time clock.
+//! The time of day. The machine's clock chip is read when the machine starts, wakes up and once a minute; in between
+//! the kernel's timer carries it on ([`now`]), for the kernel and for programs alike.
 use alloc::format;
 use alloc::string::String;
 use crate::arch::cpu::cmos as reg;
 
-pub struct Time { pub year: i64, pub month: i64, pub day: i64, pub hour: i64, pub minute: i64 }
+/// A moment by the calendar and the clock; read from the chip it is in UTC.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Time { pub year: i64, pub month: i64, pub day: i64, pub hour: i64, pub minute: i64, pub second: i64 }
 
+/// The chip's clock. It moves on while it is read, so it is read until it says the same twice.
 pub fn read() -> Time {
+    let mut last = read_once();
+    for _ in 0..4 {
+        let now = read_once();
+        if now == last { break; }
+        last = now;
+    }
+    last
+}
+
+/// Now, in seconds since 1970 (UTC). Before the timer runs it comes from the chip.
+pub fn unix() -> u64 { match crate::proc::unix_now() { 0 => read().epoch(), t => t } }
+/// Now, in UTC.
+pub fn now() -> Time { Time::at(unix()) }
+/// Now, by the clocks where the machine is.
+pub fn local() -> Time { now().with_offset(crate::tz_offset_min()) }
+
+/// The timer's clock may be this far from the chip's before it is set by it: reading the two takes a moment, and either
+/// may be about to go on to the next second.
+const APART_S: u64 = 1;
+const EVERY_MS: u64 = 60_000;
+
+/// Sets the kernel's clock by the chip's when they differ, once a minute or `at_once` (the timer stands still while the
+/// machine sleeps, and a virtual machine may miss some of its interrupts).
+pub fn follow_chip(at_once: bool) {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static NEXT: AtomicU64 = AtomicU64::new(EVERY_MS);
+    let ms = crate::arch::idt::TICKS.load(Relaxed) * 10;
+    if !at_once && ms < NEXT.load(Relaxed) { return; }
+    NEXT.store(ms + EVERY_MS, Relaxed);
+    let (chip, ours) = (read().epoch(), unix());
+    if chip.abs_diff(ours) <= APART_S { return; }
+    crate::proc::set_boot_unix(chip);
+    klog!("[ ok ] clock: set {} s {} by the machine's clock", chip.abs_diff(ours), if chip > ours { "forward" } else { "back" });
+}
+
+fn read_once() -> Time {
     // Wait for any update in progress to finish.
     let mut n = 0;
     while reg(0x0A) & 0x80 != 0 && n < 1_000_000 { n += 1; }
@@ -16,7 +56,7 @@ pub fn read() -> Time {
     hour_raw &= 0x7F;
     let mut hour = bcd(hour_raw);
     if b & 0x02 == 0 { hour %= 12; if pm { hour += 12; } }
-    Time { year: 2000 + bcd(reg(0x09)), month: bcd(reg(0x08)), day: bcd(reg(0x07)), hour, minute: bcd(reg(0x02)) }
+    Time { year: 2000 + bcd(reg(0x09)), month: bcd(reg(0x08)), day: bcd(reg(0x07)), hour, minute: bcd(reg(0x02)), second: bcd(reg(0x00)) }
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -41,11 +81,17 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 }
 
 impl Time {
+    /// `unix` seconds since 1970, in UTC.
+    pub fn at(unix: u64) -> Time {
+        let (days, s) = ((unix / 86_400) as i64, (unix % 86_400) as i64);
+        let (year, month, day) = civil_from_days(days);
+        Time { year, month, day, hour: s / 3600, minute: s / 60 % 60, second: s % 60 }
+    }
     pub fn with_offset(&self, minutes: i64) -> Time {
         let total = days_from_civil(self.year, self.month, self.day) * 1440 + self.hour * 60 + self.minute + minutes;
         let (days, mins) = (total.div_euclid(1440), total.rem_euclid(1440));
         let (y, m, d) = civil_from_days(days);
-        Time { year: y, month: m, day: d, hour: mins / 60, minute: mins % 60 }
+        Time { year: y, month: m, day: d, hour: mins / 60, minute: mins % 60, second: self.second }
     }
     pub fn iso(&self) -> String {
         format!("{:04}-{:02}-{:02} {:02}:{:02}", self.year, self.month, self.day, self.hour, self.minute)
@@ -74,14 +120,6 @@ pub fn mark_clock_stale() { STALE.store(true, core::sync::atomic::Ordering::Rela
 pub fn clock_stale() -> bool { STALE.swap(false, core::sync::atomic::Ordering::Relaxed) }
 
 impl Time {
-    /// Seconds since 1970-01-01 (minute resolution) - AuraFS timestamps.
-    pub fn epoch(&self) -> u64 {
-        let (y, m) = if self.month <= 2 { (self.year - 1, self.month + 9) } else { (self.year, self.month - 3) };
-        let era = y.div_euclid(400);
-        let yoe = y - era * 400;
-        let doy = (153 * m + 2) / 5 + self.day - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        let days = era * 146097 + doe - 719468;
-        (days * 86400 + self.hour * 3600 + self.minute * 60).max(0) as u64
-    }
+    /// Seconds since 1970-01-01, by whichever clock this is the time of.
+    pub fn epoch(&self) -> u64 { (days_from_civil(self.year, self.month, self.day) * 86_400 + self.hour * 3600 + self.minute * 60 + self.second).max(0) as u64 }
 }

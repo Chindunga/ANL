@@ -873,7 +873,7 @@ impl<S: Sectors> Volume for Ext<S> {
         (self.blocks * self.bs, free * self.bs)
     }
     fn read_only(&self) -> bool { self.ro }
-    fn set_clock(&mut self, epoch: u64) { self.clock = epoch; }
+    fn set_clock(&mut self, epoch: u64, _: i32) { self.clock = epoch; }
 
     fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
         let d = self.walk(path)?;

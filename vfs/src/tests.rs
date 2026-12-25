@@ -43,7 +43,7 @@ fn exercise(path: &str) {
     assert_eq!(fs.read("/photos/holiday in harare 2026.txt").unwrap(), b"hello from mtools\n");
     assert_eq!(fs.list("/Photos").unwrap()[0].name, "Holiday in Harare 2026.txt");
     // Write, append, a multi-cluster file, a folder, rename across folders, delete.
-    fs.set_clock(1_795_000_000);
+    fs.set_clock(1_795_000_000, 0);
     fs.write("/notes.md", b"# Notes\n", false).unwrap();
     fs.write("/notes.md", b"more\n", true).unwrap();
     assert_eq!(fs.read("/notes.md").unwrap(), b"# Notes\nmore\n");
@@ -217,6 +217,21 @@ fn hand_made_fat12_round_trip() {
     let mut n = 0;
     loop { match fs.write(&format!("/a long file name number {}", n), b"", false) { Ok(()) => n += 1, Err(e) => { assert_eq!(e, FsError::NoSpace); break; } } }
     assert!(n > 40 && n < 224, "{}", n);
+}
+
+#[test]
+fn file_times_are_utc_whatever_the_disk_says() {
+    let t = 1_795_000_000u64;
+    let d = MemDisk(fat::floppy_image("TIMES", 7));
+    let mut fs = fat::Fat::mount(d, false).unwrap();
+    // The clocks here are 5 hours behind UTC: that is what the disk says, and what is read back is the moment.
+    fs.set_clock(t, -300);
+    fs.write("/a.txt", b"a", false).unwrap();
+    assert_eq!(fs.stat("/a.txt").unwrap().mtime, t);
+    // Someone in UTC reads the time on the clock there.
+    fs.set_clock(t, 0);
+    assert_eq!(fs.stat("/a.txt").unwrap().mtime, t - 5 * 3600);
+    assert_eq!((fat::to_wall(0, 60), fat::from_wall(0, 60), fat::from_wall(3000, 60)), (0, 0, 0));
 }
 
 #[test]
@@ -486,6 +501,38 @@ fn backups_read_again_files_changed_within_the_clock_step() {
     let items = store.load(&mut dst, t[1]).unwrap();
     let it = items.iter().find(|i| i.path == "/public/readme.txt").unwrap();
     assert_eq!(store.read(&mut dst, it).unwrap(), b"version two");
+}
+
+/// Until 2026-12-25 every file on the system volume had the time the machine was started at.
+#[test]
+fn backups_do_not_trust_the_times_of_old_snapshots() {
+    use crate::backup;
+    let cost = aurora_crypto::kdf::Cost { m_kib: 8, t: 1, p: 1 };
+    let mut src = backup_source();
+    let mut dst = Fat::mount(MemDisk(crate::fat::floppy_image("BACKUP", 3)), false).unwrap();
+    let (store, _) = backup::create(&mut dst, "old-times", b"correct horse", cost).unwrap();
+    let put = |src: &mut aurafs::AuraFs<aurafs::RamDisk>, text: &[u8]| src.write_file(&aurafs::Cred::KERNEL, "/public/readme.txt", text, false).unwrap();
+    let kept = |dst: &mut Fat<MemDisk>, t: u64| {
+        let items = store.load(dst, t).unwrap();
+        store.read(dst, items.iter().find(|i| i.path == "/public/readme.txt").unwrap()).unwrap()
+    };
+    put(&mut src, b"version one");
+    store.backup(&mut src, &mut dst, 3_000_000, &[]).unwrap();
+    // As an older system left it: its folders say nothing about the times.
+    let items = store.load(&mut dst, 3_000_000).unwrap();
+    store.save(&mut dst, 3_000_000, &items, "-").unwrap();
+    // Changed much later, with the clock standing still.
+    put(&mut src, b"version two");
+    store.backup(&mut src, &mut dst, 3_009_000, &[]).unwrap();
+    assert_eq!(kept(&mut dst, 3_009_000), b"version two");
+    // From there on what did not change is not read again.
+    let r = store.backup(&mut src, &mut dst, 3_019_000, &[]).unwrap();
+    assert_eq!((r.new_objects, r.reused), (0, r.files), "{r:?}");
+    // The volumes' clocks go on, the system's too.
+    let mut v = vfs_with_stick();
+    v.set_clock_all(4_000_000, 0);
+    v.root.write_file(&aurafs::Cred::KERNEL, "/now.txt", b"now", false).unwrap();
+    assert_eq!(v.root.stat(&aurafs::Cred::KERNEL, "/now.txt").unwrap().mtime, 4_000_000);
 }
 
 #[test]

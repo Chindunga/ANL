@@ -61,7 +61,7 @@ impl<S: Sectors + Clone + 'static> Volume for AuraVol<S> {
     fn label(&self) -> String { self.fs.label() }
     fn serial(&self) -> u32 { self.fs.serial() as u32 }
     fn capacity(&self) -> (u64, u64) { let u = self.fs.usage(); (u.blocks * aurafs::BLOCK as u64, u.free_blocks * aurafs::BLOCK as u64) }
-    fn set_clock(&mut self, epoch: u64) { self.fs.set_clock(epoch); }
+    fn set_clock(&mut self, epoch: u64, _: i32) { self.fs.set_clock(epoch); }
     fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
         Ok(self.fs.list(&Cred::KERNEL, path)?.into_iter().map(|l| entry(&l.name, l.kind, l.size, l.mtime)).collect())
     }

@@ -40,7 +40,7 @@ impl Watch {
 pub(crate) fn devices(con: &mut Console, devd: Option<u32>, now_ms: u64) -> bool {
     for x in con.s.host.hw.usb.iter_mut() { for l in x.matching(devd, now_ms) { klog!("{}", l); } }
     if let Some(b) = con.s.host.hw.bmc.as_mut() { b.sync(devd, now_ms, &mut |l| klog!("{}", l)); }
-    let changed = sync_bays(&mut con.s, rtc::read().epoch(), devd, now_ms);
+    let changed = sync_bays(&mut con.s, rtc::unix(), devd, now_ms);
     if let Some(l) = trial::history(&mut con.s.fs, FIRST_FRAME_MS.load(Ordering::Relaxed)) { klog!("{}", l); }
     if trial::pending() {
         if let Some(l) = trial::check(&mut con.s.fs, now_ms, FIRST_FRAME_MS.load(Ordering::Relaxed)) { klog!("{}", l); }
@@ -222,7 +222,7 @@ pub(crate) fn hardware_events(con: &mut Console) {
     // net when a critical temperature was not acted on in time. Recorded for the next boot first.
     if let Some(why) = pwrprov::take_emergency() {
         svclog!("[fail] power: emergency: {}; shutting down in order", why);
-        let rec = format!("{} {}\n", rtc::read().iso(), why);
+        let rec = format!("{} {}\n", rtc::now().iso(), why);
         let _ = con.s.fs.write_file(&Cred::KERNEL, pwrprov::EMERGENCY_LOG, rec.as_bytes(), true);
         let _ = con.s.fs.sync();
         Host::power_off(&mut con.s.host);

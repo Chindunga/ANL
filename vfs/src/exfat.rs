@@ -8,7 +8,7 @@
 //!   own up-case table), so `fsck.exfat` and other systems accept them.
 //! * As with FAT, new data goes to new clusters before the directory entry
 //!   points at it; the old clusters are freed afterwards.
-use crate::fat::{epoch_of, fat_time};
+use crate::fat::{epoch_of, fat_time, from_wall, to_wall};
 use crate::util::{held, le16, le32, le64, parts, put16, put32, put64, read_at, same_name, split, utf16le, valid_name, write_at};
 use crate::{Entry, FsError, Result, Sectors, Volume};
 use alloc::collections::BTreeSet;
@@ -22,6 +22,12 @@ const ATTR_ARCHIVE: u16 = 0x20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Chain { first: u32, len: u64, nofat: bool }
+
+/// When a file was made, as its entry says it: kept as it is when the file is written again.
+struct Created { time: [u8; 4], hundredths: u8, ahead: u8 }
+impl Created {
+    fn of(entry: &[u8]) -> Created { Created { time: [entry[8], entry[9], entry[10], entry[11]], hundredths: entry[20], ahead: entry[22] } }
+}
 
 #[derive(Clone, Debug)]
 struct Node { name: String, attr: u16, chain: Chain, valid: u64, mtime: u64, slot: usize, count: usize }
@@ -43,6 +49,8 @@ pub struct ExFat<S: Sectors> {
     upcase: Vec<u16>,
     free: u32,
     clock: u64,
+    /// Minutes the clocks on the wall are ahead of UTC.
+    zone: i32,
     ro: bool,
 }
 
@@ -67,7 +75,7 @@ impl<S: Sectors> ExFat<S> {
         let mut fs = ExFat {
             dev, bps, spc, fat_off: le32(&b, 80) as u64 * bps, heap: le32(&b, 88) as u64 * bps, clusters: le32(&b, 92), root: le32(&b, 96),
             serial: le32(&b, 100), label: String::new(), bitmap: Vec::new(), bitmap_chain: Chain { first: 0, len: 0, nofat: false },
-            dirty: BTreeSet::new(), upcase: Vec::new(), free: 0, clock: 0, ro,
+            dirty: BTreeSet::new(), upcase: Vec::new(), free: 0, clock: 0, zone: 0, ro,
         };
         if fs.root < 2 || fs.root >= fs.clusters + 2 { return Err(FsError::Corrupt); }
         // Boot region checksum (sectors 0-10, sector 11 holds it).
@@ -189,8 +197,10 @@ impl<S: Sectors> ExFat<S> {
             units.truncate(nl);
             let name: String = char::decode_utf16(units).map(|r| r.unwrap_or('\u{FFFD}')).collect();
             let ts = le32(e, 12);
+            // The writer's distance from UTC in quarters of an hour, in 7 bits, if it knew it.
+            let zone = if e[23] & 0x80 != 0 { i32::from((e[23] << 1) as i8 >> 1) * 15 } else { self.zone };
             out.push(Node {
-                name, attr: le16(e, 4), valid: le64(s, 8), mtime: epoch_of(ts as u16, (ts >> 16) as u16),
+                name, attr: le16(e, 4), valid: le64(s, 8), mtime: from_wall(epoch_of(ts as u16, (ts >> 16) as u16), zone),
                 chain: Chain { first: le32(s, 20), len: le64(s, 24), nofat: s[1] & 2 != 0 },
                 slot: i, count: sc + 1,
             });
@@ -293,21 +303,24 @@ impl<S: Sectors> ExFat<S> {
     }
 
     // ---- entry sets
-    fn entry_set(&self, name: &str, attr: u16, ch: Chain, valid: u64, created: Option<[u8; 4]>) -> Result<Vec<u8>> {
+    fn entry_set(&self, name: &str, attr: u16, ch: Chain, valid: u64, created: Option<Created>) -> Result<Vec<u8>> {
         let units: Vec<u16> = name.encode_utf16().collect();
         if units.is_empty() || units.len() > 255 { return Err(FsError::InvalidName); }
         if name.chars().any(|c| (c as u32) < 0x20 || "\"*/:<>?\\|".contains(c)) { return Err(FsError::InvalidName); }
         let names = (units.len() + 14) / 15;
         let mut set = vec![0u8; 32 * (2 + names)];
-        let (t, d) = fat_time(self.clock);
+        // Only quarters of an hour can be said; for any other zone it is the time in UTC.
+        let zone = if self.zone % 15 == 0 && self.zone.abs() <= 16 * 60 { self.zone } else { 0 };
+        let (t, d) = fat_time(to_wall(self.clock, zone));
+        let ahead = 0x80 | (zone / 15) as u8 & 0x7F;
         let ts = (d as u32) << 16 | t as u32;
         set[0] = 0x85;
         set[1] = (1 + names) as u8;
         put16(&mut set, 4, attr);
-        match created { Some(c) => set[8..12].copy_from_slice(&c), None => put32(&mut set, 8, ts) }
         put32(&mut set, 12, ts);
         put32(&mut set, 16, ts);
-        set[22] = 0x80; set[23] = 0x80; set[24] = 0x80;
+        for at in [22, 23, 24] { set[at] = ahead; }
+        match created { Some(c) => { set[8..12].copy_from_slice(&c.time); (set[20], set[22]) = (c.hundredths, c.ahead); } None => put32(&mut set, 8, ts) }
         let s = &mut set[32..64];
         s[0] = 0xC0;
         s[1] = 1 | if ch.nofat && ch.first != 0 { 2 } else { 0 };
@@ -443,7 +456,7 @@ impl<S: Sectors> Volume for ExFat<S> {
     fn serial(&self) -> u32 { self.serial }
     fn capacity(&self) -> (u64, u64) { (self.clusters as u64 * self.csize(), self.free as u64 * self.csize()) }
     fn read_only(&self) -> bool { self.ro }
-    fn set_clock(&mut self, epoch: u64) { self.clock = epoch; }
+    fn set_clock(&mut self, epoch: u64, zone: i32) { (self.clock, self.zone) = (epoch, zone); }
     fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
         let (_, _, nodes) = self.open_dir(path)?;
         Ok(nodes.into_iter().map(|n| Entry { dir: n.dir(), size: if n.dir() { 0 } else { n.chain.len }, mtime: n.mtime, name: n.name }).collect())
@@ -473,8 +486,7 @@ impl<S: Sectors> Volume for ExFat<S> {
         let r = match &old {
             Some(o) => {
                 let raw = self.read_chain(dch)?;
-                let created: [u8; 4] = raw[o.slot * 32 + 8..o.slot * 32 + 12].try_into().unwrap();
-                let set = self.entry_set(&o.name, o.attr | ATTR_ARCHIVE, ch, ch.len, Some(created))?;
+                let set = self.entry_set(&o.name, o.attr | ATTR_ARCHIVE, ch, ch.len, Some(Created::of(&raw[o.slot * 32..])))?;
                 if set.len() / 32 != o.count { return Err(FsError::Corrupt); }
                 self.put_entries(dch, o.slot, &set).and_then(|_| self.free_chain(o.chain))
             }
@@ -514,8 +526,7 @@ impl<S: Sectors> Volume for ExFat<S> {
         if n.dir() && (tnorm.to_lowercase() + "/").starts_with(&(fnorm.to_lowercase() + "/")) && fnorm.to_lowercase() != tnorm.to_lowercase() { return Err(FsError::Busy); }
         if let Some(x) = tnodes.iter().find(|x| same_name(&x.name, &tl)) { if !(fnorm.to_lowercase() == tnorm.to_lowercase() && x.slot == n.slot) { return Err(FsError::Exists); } }
         let raw = self.read_chain(sch)?;
-        let created: [u8; 4] = raw[n.slot * 32 + 8..n.slot * 32 + 12].try_into().unwrap();
-        let set = self.entry_set(&tl, n.attr, n.chain, n.valid, Some(created))?;
+        let set = self.entry_set(&tl, n.attr, n.chain, n.valid, Some(Created::of(&raw[n.slot * 32..])))?;
         // Delete first (so a same-folder rename can reuse the slots), then add.
         self.delete_set(sch, &n)?;
         if let Err(e) = self.insert(&tp, &set) {

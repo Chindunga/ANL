@@ -200,10 +200,11 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             [] | [_] => {
                 let want = match a.first() { None => 20, Some(v) => match v.parse::<usize>() { Ok(n) if n > 0 => n, _ => { out.push(err(name, "usage: audit [<count> | verify]")); return; } } };
                 let lines: Vec<&str> = log.lines().collect();
+                let zone = self.host.zone();
                 out.push(format!("{}{:>6}  {:<16}  {:<10} event", style::HEAD, "#", "time", "user"));
                 for l in &lines[lines.len().saturating_sub(want)..] {
                     match parse(l) {
-                        Some(r) => out.push(format!("{:>6}  {:<16}  {:<10} {}", r.n, crate::backup::when(r.time), r.user, r.event)),
+                        Some(r) => out.push(format!("{:>6}  {:<16}  {:<10} {}", r.n, crate::backup::when(r.time, zone), r.user, r.event)),
                         None => out.push(format!("{}  (not a record) {}", style::DIM, l)),
                     }
                 }

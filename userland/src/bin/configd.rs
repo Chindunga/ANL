@@ -13,7 +13,7 @@
 //!
 //! configd is the one authority for the system's settings (docs/DAEMONS.md): `hostname`, `locale` and
 //! `timezone`. Their values are checked (a host name of letters, digits and dashes; a locale the system has; a
-//! time zone `UTC`, `UTC+H` or `UTC-H[:MM]`), and the system applies them from configd: when it is ready and after
+//! time zone `UTC`, `UTC+H`, `UTC-H[:MM]` or a name such as `Europe/Berlin`), and the system applies them from configd: when it is ready and after
 //! every change it writes `configd: apply <key> <value>`, which the kernel reads from initd's configd only. The
 //! shell's `locale` and `config set` reach configd through the kernel (messages from pid 0, `set` only).
 #![no_std]
@@ -38,7 +38,7 @@ fn value_ok(k: &str, v: &str) -> bool {
     match k {
         "hostname" => !v.is_empty() && v.len() <= 32 && !v.starts_with('-') && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
         "locale" => gfx::intl::find(v).is_some_and(|l| l.tag == v),
-        "timezone" => gfx::intl::tz_minutes(v).is_some(),
+        "timezone" => gfx::intl::zones::find(v).is_some(),
         _ => true,
     }
 }

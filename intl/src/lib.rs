@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod catalog;
 pub mod menus;
 pub mod layout;
+pub mod zones;
 
 use alloc::format;
 use alloc::string::String;
@@ -73,6 +74,17 @@ pub fn find(tag: &str) -> Option<Locale> {
     LOCALES.iter().find(|l| l.tag.eq_ignore_ascii_case(tag)).or_else(|| {
         LOCALES.iter().find(|l| l.tag.split('-').next().is_some_and(|lang| lang.eq_ignore_ascii_case(tag)))
     }).copied()
+}
+
+/// How [`tz_minutes`] reads it, for a distance of `minutes` from UTC: `UTC`, `UTC+2`, `UTC-9:30`.
+pub fn tz_text(minutes: i32) -> alloc::string::String {
+    let m = minutes.unsigned_abs();
+    let sign = if minutes < 0 { '-' } else { '+' };
+    match (m / 60, m % 60) {
+        (0, 0) => alloc::string::String::from("UTC"),
+        (h, 0) => alloc::format!("UTC{sign}{h}"),
+        (h, m) => alloc::format!("UTC{sign}{h}:{m:02}"),
+    }
 }
 
 /// Minutes east of UTC for a time zone written `UTC`, `UTC+H`, `UTC-H` or `UTC+H:MM` (from -12:00 to +14:00), the
@@ -176,6 +188,8 @@ mod tz_tests {
         assert_eq!(tz_minutes("UTC-5"), Some(-300));
         assert_eq!(tz_minutes("UTC+5:30"), Some(330));
         assert_eq!(tz_minutes("UTC+14"), Some(840));
+        for m in (-12 * 60..=14 * 60).step_by(15) { assert_eq!(tz_minutes(&super::tz_text(m)), Some(m)); }
+        assert_eq!((super::tz_text(0).as_str(), super::tz_text(-570).as_str()), ("UTC", "UTC-9:30"));
         for bad in ["", "GMT", "UTC+15", "UTC-13", "UTC+", "UTC+2:60", "UTC+2:", "UTC 2", "UTC+123"] { assert_eq!(tz_minutes(bad), None, "{}", bad); }
     }
 }

@@ -100,7 +100,7 @@ pub(crate) fn write_crash_reports(s: &mut Sess) {
     let mut names: Vec<String> = fs.list(k, CRASH_DIR).map(|v| v.into_iter().map(|l| l.name).collect()).unwrap_or_default();
     names.sort();
     let mut next = names.last().and_then(|n| n.get(..4)).and_then(|n| n.parse::<u32>().ok()).map_or(1, |n| n + 1);
-    let at = rtc::read().with_offset(tz_offset_min()).iso();
+    let at = rtc::local().iso();
     for proc::Crash { name, pid, report: text, core } in reports {
         let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
         let stem = format!("{:04}-{}-{}", next % 10000, safe, pid);

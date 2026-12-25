@@ -89,6 +89,8 @@ pub struct Fat<S: Sectors> {
     free: u32,
     hint: u32,
     clock: u64,
+    /// Minutes the clocks on the wall are ahead of UTC.
+    zone: i32,
     ro: bool,
 }
 
@@ -97,7 +99,11 @@ pub fn checksum(short: &[u8; 11]) -> u8 {
     short.iter().fold(0u8, |s, &c| ((s & 1) << 7).wrapping_add(s >> 1).wrapping_add(c))
 }
 
-// ---- dates (FAT stores local time; Aurora treats it as UTC)
+// ---- dates (FAT stores the time on the clocks on the wall, and not whose)
+
+/// Seconds since 1970 as clocks `zone` minutes ahead of UTC show them, and back. 0 is no time.
+pub fn to_wall(epoch: u64, zone: i32) -> u64 { if epoch == 0 { 0 } else { epoch.saturating_add_signed(i64::from(zone) * 60) } }
+pub fn from_wall(time: u64, zone: i32) -> u64 { to_wall(time, -zone) }
 
 pub fn civil(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
@@ -286,7 +292,7 @@ impl<S: Sectors> Fat<S> {
         let mut fs = Fat {
             dev, kind, bps: b.bps as usize, spc: b.spc, reserved: b.reserved as u64, nfats: b.nfats, fat_sz: b.fat_sz as u64,
             root_start, root_secs, data_start, clusters, root_clus, fsinfo, label: String::new(), serial,
-            fat: BTreeMap::new(), dirty: BTreeSet::new(), free: 0, hint: 2, clock: 0, ro,
+            fat: BTreeMap::new(), dirty: BTreeSet::new(), free: 0, hint: 2, clock: 0, zone: 0, ro,
         };
         if kind == FatKind::Fat32 && (root_clus < 2 || root_clus >= clusters + 2) { return Err(FsError::Corrupt); }
         let rd = fs.load_dir(fs.root())?;
@@ -504,7 +510,7 @@ impl<S: Sectors> Fat<S> {
         }
     }
 
-    fn now(&self) -> (u16, u16) { fat_time(self.clock) }
+    fn now(&self) -> (u16, u16) { fat_time(to_wall(self.clock, self.zone)) }
 
     fn sfn(&self, short: [u8; 11], case: u8, attr: u8, clus: u32, size: u32) -> [u8; 32] {
         let mut e = [0u8; 32];
@@ -730,17 +736,18 @@ impl<S: Sectors> Volume for Fat<S> {
     fn serial(&self) -> u32 { self.serial }
     fn capacity(&self) -> (u64, u64) { let cb = self.cluster_bytes() as u64; (self.clusters as u64 * cb, self.free as u64 * cb) }
     fn read_only(&self) -> bool { self.ro }
-    fn set_clock(&mut self, epoch: u64) { self.clock = epoch; }
+    fn set_clock(&mut self, epoch: u64, zone: i32) { (self.clock, self.zone) = (epoch, zone); }
 
     fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
         let d = self.walk_dir(path)?;
-        Ok(self.entries(d)?.into_iter().filter(|e| !e.dot()).map(|e| Entry { dir: e.dir(), size: if e.dir() { 0 } else { e.size as u64 }, mtime: epoch_of(e.wtime, e.wdate), name: e.name }).collect())
+        let zone = self.zone;
+        Ok(self.entries(d)?.into_iter().filter(|e| !e.dot()).map(|e| Entry { dir: e.dir(), size: if e.dir() { 0 } else { e.size as u64 }, mtime: from_wall(epoch_of(e.wtime, e.wdate), zone), name: e.name }).collect())
     }
 
     fn stat(&mut self, path: &str) -> Result<Entry> {
         if path.trim_matches('/').is_empty() { return Ok(Entry { name: String::new(), dir: true, size: 0, mtime: 0 }); }
         let (_, e) = self.locate(path)?;
-        Ok(Entry { dir: e.dir(), size: if e.dir() { 0 } else { e.size as u64 }, mtime: epoch_of(e.wtime, e.wdate), name: e.name })
+        Ok(Entry { dir: e.dir(), size: if e.dir() { 0 } else { e.size as u64 }, mtime: from_wall(epoch_of(e.wtime, e.wdate), self.zone), name: e.name })
     }
 
     fn read(&mut self, path: &str) -> Result<Vec<u8>> {

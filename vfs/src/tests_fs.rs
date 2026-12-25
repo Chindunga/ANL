@@ -142,7 +142,7 @@ fn ext_exercise(kind: &str, opts: &str) {
         return;
     }
     assert!(!v.read_only(), "{}", v.read_only_reason());
-    v.set_clock(1_795_000_000);
+    v.set_clock(1_795_000_000, 0);
     // Writes: new files, append, folders, a name in the indexed folder,
     // rename across folders, a folder move, delete, and a fragmented file
     // that needs more than four extents.
@@ -209,7 +209,7 @@ fn exfat_written_by_aurora_passes_fsck() {
     assert_eq!(part::identify(&mut d.clone(), 0), "exFAT");
     let mut v = exfat::ExFat::mount(d.clone(), false).unwrap();
     assert_eq!(v.label(), "AuroraX");
-    v.set_clock(1_795_000_000);
+    v.set_clock(1_795_000_000, 0);
     v.write("/notes.md", b"# Notes\n", false).unwrap();
     v.write("/notes.md", b"more\n", true).unwrap();
     v.make_dir("/Aurora Projects").unwrap();
@@ -227,6 +227,14 @@ fn exfat_written_by_aurora_passes_fsck() {
     assert_eq!(v.rename("/Deep moved", "/Deep moved/x"), Err(FsError::Busy));
     assert_eq!(v.write("/bad:name", b"", false), Err(FsError::InvalidName));
     assert_eq!(v.read("/aurora projects/notes.MD").unwrap(), b"# Notes\nmore\n");
+    // An entry says whose clock its time is by, so it stays the same moment elsewhere.
+    for (i, zone) in [330, -210, 765, 840, -720, 7].into_iter().enumerate() {
+        v.set_clock(1_795_000_000, zone);
+        v.write("/zone.txt", b"x", false).unwrap();
+        let at = v.stat("/zone.txt").unwrap().mtime;
+        v.set_clock(1_795_100_000, -60 * i as i32);
+        assert_eq!((at, v.stat("/zone.txt").unwrap().mtime), (1_795_000_000, 1_795_000_000), "{zone}");
+    }
     assert!(v.verify().unwrap().is_empty(), "{:?}", v.verify().unwrap());
     v.sync().unwrap();
     save(&d, &img);

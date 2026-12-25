@@ -12,7 +12,10 @@
 //!   size, modification time, object id).
 //!
 //! A backup is incremental: a file whose size, time and owner match the previous snapshot keeps its object
-//! without being read again; a new object is written only for contents the store does not hold. Thinning
+//! without being read again; a new object is written only for contents the store does not hold. That needs times
+//! that move: until 2026-12-25 the system volume dated every file with the start of the machine, so a file changed
+//! without changing its size could be taken for the same one. Snapshots say since then that their times can be
+//! trusted; after one that does not say so everything is read again. Thinning
 //! keeps every snapshot of the last day, the newest of each day for a month and of each week after that,
 //! then deletes the objects no snapshot names any more.
 use crate::{Result, Volume};
@@ -27,6 +30,8 @@ pub const ROOT: &str = "/Aurora Backups";
 /// Files whose time lies within this many seconds of the last snapshot are read again.
 const SETTLE: u64 = 120;
 const DAY: u64 = 86_400;
+/// What a folder's line has in the place of an object id (`-` before the times could be trusted).
+const DATED: &str = "+";
 
 /// One folder or file in a snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,28 +150,33 @@ impl Store {
     }
 
     /// The contents of snapshot `t`.
-    pub fn load(&self, vol: &mut dyn Volume, t: u64) -> Result<Vec<Item>> {
+    pub fn load(&self, vol: &mut dyn Volume, t: u64) -> Result<Vec<Item>> { self.load_all(vol, t).map(|(items, _)| items) }
+
+    /// The same, and whether its times can be trusted: its folders have `+` where files have their object.
+    fn load_all(&self, vol: &mut dyn Volume, t: u64) -> Result<(Vec<Item>, bool)> {
         let blob = vol.read(&self.snap_path(t))?;
         let raw = aead::open(&self.enc, format!("snapshot {}", t).as_bytes(), &blob).ok_or(FsError::Corrupt)?;
         let text = String::from_utf8(raw).map_err(|_| FsError::Corrupt)?;
         let mut out = Vec::new();
+        let mut dated = false;
         for l in text.lines() {
             let f: Vec<&str> = l.splitn(7, '\t').collect();
             if f.len() != 7 { return Err(FsError::Corrupt); }
+            dated |= f[0] == "D" && f[5] == "+";
             let num = |s: &str| s.parse::<u64>().map_err(|_| FsError::Corrupt);
             out.push(Item {
                 dir: f[0] == "D", owner: num(f[1])? as u32, sphere: sphere_of(num(f[2])? as u8), size: num(f[3])?, mtime: num(f[4])?,
                 id: if f[0] == "D" { [0; 32] } else { unhex_n(f[5]).ok_or(FsError::Corrupt)? }, path: f[6].to_string(),
             });
         }
-        Ok(out)
+        Ok((out, dated))
     }
 
-    fn save(&self, vol: &mut dyn Volume, t: u64, items: &[Item]) -> Result<()> {
+    pub(crate) fn save(&self, vol: &mut dyn Volume, t: u64, items: &[Item], folder: &str) -> Result<()> {
         let mut text = String::new();
         for i in items {
             text.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\n", if i.dir { "D" } else { "F" }, i.owner, i.sphere as u8, i.size, i.mtime,
-                if i.dir { String::from("-") } else { hex(&i.id) }, i.path));
+                if i.dir { String::from(folder) } else { hex(&i.id) }, i.path));
         }
         vol.write(&self.snap_path(t), &aead::seal(&self.enc, format!("snapshot {}", t).as_bytes(), text.as_bytes()), false)
     }
@@ -174,13 +184,11 @@ impl Store {
     /// Backs up everything on `src` except paths under `skip`, as snapshot `now` (or the next free second).
     pub fn backup<D: BlockDevice>(&self, src: &mut AuraFs<D>, vol: &mut dyn Volume, now: u64, skip: &[&str]) -> Result<Report> {
         let times = self.snapshots(vol)?;
-        // File times move in steps (the clock is set once a minute), so a file changed soon after the last
-        // snapshot can keep its size and time: those are read again rather than trusted.
-        let settled = times.last().map_or(0, |&t| t.saturating_sub(SETTLE));
-        let prev: BTreeMap<String, Item> = match times.last() {
-            Some(&t) => self.load(vol, t)?.into_iter().map(|i| (i.path.clone(), i)).collect(),
-            None => BTreeMap::new(),
-        };
+        // File times move in steps, so a file changed soon after the last snapshot can keep its size and time: those
+        // are read again rather than trusted.
+        let (prev, dated) = match times.last() { Some(&t) => self.load_all(vol, t)?, None => (Vec::new(), true) };
+        let prev: BTreeMap<String, Item> = prev.into_iter().map(|i| (i.path.clone(), i)).collect();
+        let settled = times.last().filter(|_| dated).map_or(0, |&t| t.saturating_sub(SETTLE));
         let mut found: Vec<(String, aurafs::Listing)> = Vec::new();
         let skipped = |p: &str| skip.iter().any(|s| p == *s || p.strip_prefix(s).is_some_and(|r| r.starts_with('/')));
         src.walk(&Cred::KERNEL, "/", &mut |p, l| if !skipped(p) { found.push((p.to_string(), l.clone())); })?;
@@ -228,7 +236,7 @@ impl Store {
         }
         // Objects first, then the snapshot that names them: a backup cut short leaves no snapshot behind.
         vol.sync()?;
-        self.save(vol, r.time, &items)?;
+        self.save(vol, r.time, &items, DATED)?;
         vol.sync()?;
         Ok(r)
     }

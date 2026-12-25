@@ -89,7 +89,8 @@ pub struct RemoteVolume<S: Sectors> {
     read_only: bool,
     total: u64,
     free: u64,
-    clock: u64,
+    /// What it was told last: the time, and how far the local clocks are ahead of UTC.
+    clock: (u64, i32),
     restarts: u32,
 }
 
@@ -97,7 +98,7 @@ impl<S: Sectors> RemoteVolume<S> {
     fn start(dev: S, kind: &str, ro: bool, index: u32, notes: &mut Vec<String>) -> vfs::Result<RemoteVolume<S>> {
         let kind = NAMES.iter().copied().find(|n| *n == kind).ok_or(FsError::Unsupported)?;
         let mut v = RemoteVolume { dev, kind, ro, index: index as u8, count: 1, pid: 0, ctl: 0, io_ack: 0, req_seq: 0, name: kind, label: String::new(),
-            serial: 0, read_only: ro, total: 0, free: 0, clock: 0, restarts: 0 };
+            serial: 0, read_only: ro, total: 0, free: 0, clock: (0, 0), restarts: 0 };
         v.spawn(notes)?;
         Ok(v)
     }
@@ -233,7 +234,7 @@ impl<S: Sectors> RemoteVolume<S> {
         let mut notes = Vec::new();
         self.spawn(&mut notes)?;
         crate::serial::write_line(&format!("[warn] vfs: fsd for {} \"{}\" ended; started again (pid {}, restart {} of {})", self.name, self.label, self.pid, self.restarts, RESTARTS));
-        if self.clock != 0 { let _ = self.ask(ipc::OP_CLOCK, self.clock, &[]); }
+        if self.clock.0 != 0 { let _ = self.ask(ipc::OP_CLOCK, self.clock.0, &self.clock.1.to_le_bytes()); }
         Ok(())
     }
 
@@ -295,7 +296,7 @@ impl<S: Sectors> Volume for RemoteVolume<S> {
     fn serial(&self) -> u32 { self.serial }
     fn capacity(&self) -> (u64, u64) { (self.total, self.free) }
     fn read_only(&self) -> bool { self.read_only }
-    fn set_clock(&mut self, epoch: u64) { self.clock = epoch; let _ = self.ask(ipc::OP_CLOCK, epoch, &[]); }
+    fn set_clock(&mut self, epoch: u64, zone: i32) { self.clock = (epoch, zone); let _ = self.ask(ipc::OP_CLOCK, epoch, &zone.to_le_bytes()); }
     fn list(&mut self, path: &str) -> vfs::Result<Vec<Entry>> {
         let b = self.ask(ipc::OP_LIST, 0, path.as_bytes())?;
         let mut at = 0;

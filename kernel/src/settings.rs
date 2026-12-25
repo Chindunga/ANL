@@ -1,11 +1,39 @@
 //! The system's settings as configd, their authority, last applied them.
 use super::*;
 
-/// Local time offset from the RTC's UTC in minutes: UTC+2 until configd, the authority for the system's
-/// settings, applies its `timezone` (see `apply_setting`).
-pub(crate) static TZ_MIN: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(120);
+use aurora_gfx::intl::zones::{self, Zone};
+
+/// Local time offset from UTC in minutes, now: UTC+2 until configd, the authority for the system's settings, applies its
+/// `timezone` (see `apply_setting`); then what the clocks of that zone say (`follow_zone`).
+static TZ_MIN: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(120);
 
 pub fn tz_offset_min() -> i64 { TZ_MIN.load(Ordering::Relaxed) }
+
+/// The time zone's name and its rule.
+static ZONE: crate::klock::Mutex<(String, Zone)> = crate::klock::Mutex::new((String::new(), Zone::fixed(120)));
+
+pub(crate) fn zone() -> (String, Zone) {
+    let z = ZONE.lock();
+    (if z.0.is_empty() { tz_text(tz_offset_min()) } else { z.0.clone() }, z.1)
+}
+
+/// The zone as a person reads it beside a time: `UTC+2`, or `Europe/Berlin, UTC+2`.
+pub(crate) fn zone_text() -> String {
+    let (name, _) = zone();
+    let now = tz_text(tz_offset_min());
+    if name == now { now } else { name + ", " + &now }
+}
+
+/// Once a second: the clocks of some zones change twice a year.
+pub(crate) fn follow_zone(unix: u64) {
+    let z = ZONE.lock().1;
+    let now = z.offset(unix as i64) as i64;
+    let was = TZ_MIN.swap(now, Ordering::Relaxed);
+    if was != now {
+        rtc::mark_clock_stale();
+        klog!("[ ok ] clock: {} is {} now, it was {}", zone().0, tz_text(now), tz_text(was));
+    }
+}
 
 /// Whether configd said so yet.
 static TZ_SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -13,9 +41,7 @@ static TZ_SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool:
 /// The time zone as programs find it in the clock page.
 pub fn zone_for_programs() -> i64 { if TZ_SAID.load(Ordering::Acquire) { tz_offset_min() } else { proc::sysabi::timepage::ZONE_UNKNOWN } }
 
-pub(crate) fn tz_text(m: i64) -> String {
-    match m { 0 => String::from("UTC"), m if m % 60 == 0 => format!("UTC{:+}", m / 60), m => format!("UTC{}{}:{:02}", if m < 0 { '-' } else { '+' }, m.abs() / 60, m.abs() % 60) }
-}
+pub(crate) fn tz_text(m: i64) -> String { aurora_gfx::intl::tz_text(m as i32) }
 
 /// The host name, as configd last applied it.
 pub(crate) static HOSTNAME: crate::klock::Mutex<String> = crate::klock::Mutex::new(String::new());
@@ -39,8 +65,15 @@ pub(crate) fn apply_setting(r: &str) {
             Some(l) if l.tag == v => { let was = rtc::locale().tag != l.tag; if was { rtc::set_locale(&l); } was }
             _ => return,
         },
-        "timezone" => match aurora_gfx::intl::tz_minutes(v) {
-            Some(m) => { let was = TZ_MIN.swap(m as i64, Ordering::Relaxed) != m as i64; if was { rtc::mark_clock_stale(); } TZ_SAID.store(true, Ordering::Release); was }
+        "timezone" => match zones::find(v) {
+            Some(z) => {
+                let was = zone().0;
+                TZ_MIN.store(z.offset(rtc::unix() as i64) as i64, Ordering::Relaxed);
+                *ZONE.lock() = (if v.contains('/') { String::from(v) } else { String::new() }, z);
+                TZ_SAID.store(true, Ordering::Release);
+                rtc::mark_clock_stale();
+                was != zone().0
+            }
             None => return,
         },
         _ => return,

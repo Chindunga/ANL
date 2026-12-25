@@ -206,7 +206,9 @@ pub trait Volume {
     /// (total bytes, free bytes).
     fn capacity(&self) -> (u64, u64);
     fn read_only(&self) -> bool { false }
-    fn set_clock(&mut self, _epoch: u64) {}
+    /// The time, in seconds since 1970 (UTC), and how many minutes the clocks on the wall are ahead of UTC: some disks
+    /// keep the time of files as those show it.
+    fn set_clock(&mut self, _epoch: u64, _zone: i32) {}
     fn list(&mut self, path: &str) -> Result<Vec<Entry>>;
     fn stat(&mut self, path: &str) -> Result<Entry>;
     fn read(&mut self, path: &str) -> Result<Vec<u8>>;
@@ -550,7 +552,11 @@ impl<D: BlockDevice> Vfs<D> {
         else { self.root.provision_file(VOLUMES_FILE, SYSTEM_UID, Sphere::System, NodeKind::File, body.as_bytes()) }
     }
 
-    pub fn set_clock_all(&mut self, epoch: u64) { for m in &mut self.mounts { m.vol.set_clock(epoch); } }
+    /// Tells every volume the time (see [`Volume::set_clock`]): what is written is dated by it.
+    pub fn set_clock_all(&mut self, epoch: u64, zone: i32) {
+        self.root.set_clock(epoch);
+        for m in &mut self.mounts { m.vol.set_clock(epoch, zone); }
+    }
 
     /// Flushes the root and every writable mount.
     pub fn sync_all(&mut self) -> Result<()> {

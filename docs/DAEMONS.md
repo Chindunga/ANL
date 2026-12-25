@@ -97,7 +97,8 @@ the port daemons itself.
    initd.
 5. **Domains with one authority**:
    - *Settings from configd* (done). configd checks `hostname` (letters, digits, dashes), `locale` (one the
-     system has) and `timezone` (`UTC`, `UTC+H`, `UTC-H:MM`, from -12:00 to +14:00), and after it starts and
+     system has) and `timezone` (`UTC`, `UTC+H`, `UTC-H:MM`, from -12:00 to +14:00, or a name such as
+     `Europe/Berlin`), and after it starts and
      after every change it writes `configd: apply <key> <value>`. The kernel takes that line from initd's
      configd only and applies it: the clock's time zone (also powerd's schedule, the services log and the bar
      clock), the locale, the host name in the prompt. The shell's `config` shows the settings; `config set

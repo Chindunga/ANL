@@ -11,6 +11,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use aurafs::{BlockDevice, Cred, FsError, NodeKind, Sphere};
 use aurora_crypto::{hex, sealbox, unhex};
+use aurora_gfx::intl::zones::Zone;
 use vfs::backup::{self, Item, Store};
 
 pub const CONFIG: &str = "/etc/aura/backup";
@@ -66,7 +67,9 @@ impl State {
     }
 }
 
-pub(crate) fn when(t: u64) -> String {
+/// The date and time at `t` (seconds since 1970) where clocks go by `zone`.
+pub(crate) fn when(t: u64, zone: Zone) -> String {
+    let t = vfs::fat::to_wall(t, zone.offset(t as i64));
     let (y, mo, d) = vfs::fat::civil((t / 86_400) as i64);
     let s = t % 86_400;
     format!("{:04}-{:02}-{:02} {:02}:{:02}", y, mo, d, s / 3600, s % 3600 / 60)
@@ -104,6 +107,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 
     /// Runs a backup now, then thins old snapshots. Returns a one-line summary.
     fn backup_run(&mut self) -> Result<String, String> {
+        let zone = self.host.zone();
         let master = self.backup.master.ok_or("the backup key is closed until the admin signs in")?;
         let i = self.backup_mount().ok_or("the backup disk is not connected")?;
         let now = self.host.epoch();
@@ -115,7 +119,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let (gone, dropped) = store.thin(vol, now).unwrap_or((0, 0));
         self.backup.last = r.time;
         let _ = self.backup_save();
-        let mut line = format!("backup {}: {} files ({} new, {} unchanged), {} written", when(r.time), r.files, r.new_objects, r.reused, human(r.new_bytes));
+        let mut line = format!("backup {}: {} files ({} new, {} unchanged), {} written", when(r.time, zone), r.files, r.new_objects, r.reused, human(r.new_bytes));
         if r.locked_kept + r.locked_missing > 0 { line.push_str(&format!("; {} locked file(s) kept at their last version, {} not yet backed up", r.locked_kept, r.locked_missing)); }
         if r.unreadable > 0 { line.push_str(&format!("; {} unreadable", r.unreadable)); }
         if gone > 0 { line.push_str(&format!("; thinned {} old snapshot(s), {} object(s)", gone, dropped)); }
@@ -162,13 +166,14 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     pub fn backup_call(&mut self, c: &Cred, a: &[&str], out: &mut Vec<String>) {
         let name = "backup";
         let admin_only = |out: &mut Vec<String>| out.push(err(name, "only the admin sets up and runs backups"));
+        let zone = self.host.zone();
         match a {
             [] => {
                 if !self.backup.configured { out.push(String::from("backups are off  -  `backup to <disk> <passphrase>` (admin) starts them")); return; }
                 out.push(format!("{}Backups to {} on volume {:08x} ({})", style::HEAD, self.backup.folder, self.backup.serial, self.backup.fs_name));
                 out.push(format!("  disk      {}", match self.backup_mount() { Some(i) => format!("connected at {}", self.fs.mounts[i].point()), None => String::from("not connected") }));
                 out.push(format!("  every     {} minutes", self.backup.every));
-                out.push(format!("  last      {}", if self.backup.last == 0 { String::from("never") } else { when(self.backup.last) }));
+                out.push(format!("  last      {}", if self.backup.last == 0 { String::from("never") } else { when(self.backup.last, zone) }));
                 out.push(format!("  key       {}", if self.backup.unlocked() { "open" } else { "closed until the admin signs in" }));
                 if !self.backup.status.is_empty() { out.push(format!("  result    {}", self.backup.status)); }
             }
@@ -227,9 +232,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let times = match store.snapshots(vol) { Ok(t) => t, Err(e) => { out.push(err(name, e.as_str())); return; } };
                 out.push(format!("{}{:>4}  {:<17} {:>7} {:>10}", style::HEAD, "#", "time", "files", "size"));
                 for (n, t) in times.iter().enumerate() {
-                    let Ok(items) = store.load(vol, *t) else { out.push(format!("{:>4}  {:<17} damaged", n + 1, when(*t))); continue };
+                    let Ok(items) = store.load(vol, *t) else { out.push(format!("{:>4}  {:<17} damaged", n + 1, when(*t, zone))); continue };
                     let mine: Vec<&Item> = items.iter().filter(|x| !x.dir && (c.admin || x.owner == c.uid || x.sphere == Sphere::Public)).collect();
-                    out.push(format!("{:>4}  {:<17} {:>7} {:>10}", n + 1, when(*t), mine.len(), human(mine.iter().map(|x| x.size).sum())));
+                    out.push(format!("{:>4}  {:<17} {:>7} {:>10}", n + 1, when(*t, zone), mine.len(), human(mine.iter().map(|x| x.size).sum())));
                 }
                 if times.is_empty() { out.push(String::from("  no snapshots yet")); }
             }
@@ -239,12 +244,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let (n, t) = match Self::pick(&store, vol, rest.first().copied()) { Ok(x) => x, Err(e) => { out.push(err(name, e)); return; } };
                 let dir = aurafs::normalize(&self.cwd, rest.get(1).copied().unwrap_or("."));
                 let items = match store.load(vol, t) { Ok(i) => i, Err(e) => { out.push(err(name, e.as_str())); return; } };
-                out.push(format!("{}snapshot {} ({}): {}", style::HEAD, n, when(t), dir));
+                out.push(format!("{}snapshot {} ({}): {}", style::HEAD, n, when(t, zone), dir));
                 let mut shown = 0;
                 for it in items.iter().filter(|x| x.path.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/" } else { p }) == Some(dir.as_str())) {
                     if !(c.admin || it.owner == c.uid || it.sphere == Sphere::Public) { continue; }
                     let leaf = it.path.rsplit('/').next().unwrap_or("");
-                    out.push(if it.dir { format!("  {}/", leaf) } else { format!("  {:<40} {:>10}  {}", leaf, human(it.size), when(it.mtime)) });
+                    out.push(if it.dir { format!("  {}/", leaf) } else { format!("  {:<40} {:>10}  {}", leaf, human(it.size), when(it.mtime, zone)) });
                     shown += 1;
                 }
                 if shown == 0 { out.push(String::from("  nothing you may see here")); }
@@ -262,10 +267,10 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let vfs::Vfs { root, mounts, .. } = &mut self.fs;
                 let vol = &mut *mounts[i].vol;
                 let (n, t) = match Self::pick(&store, vol, which) { Ok(x) => x, Err(e) => { out.push(err(name, e)); return; } };
-                let to = match to { Some(d) => aurafs::normalize(&self.cwd, d), None => format!("{} (restored {})", src, when(t).replace(':', ".")) };
+                let to = match to { Some(d) => aurafs::normalize(&self.cwd, d), None => format!("{} (restored {})", src, when(t, zone).replace(':', ".")) };
                 let items = match store.load(vol, t) { Ok(i) => i, Err(e) => { out.push(err(name, e.as_str())); return; } };
                 match store.restore(vol, &items, &src, root, &to, c) {
-                    Ok(k) => { self.index_dirty = true; out.push(format!("{}{} file(s) from snapshot {} ({}) restored to {}", style::OK, k, n, when(t), to)); }
+                    Ok(k) => { self.index_dirty = true; out.push(format!("{}{} file(s) from snapshot {} ({}) restored to {}", style::OK, k, n, when(t, zone), to)); }
                     Err(FsError::NotFound) => out.push(err(name, "that path is not in the snapshot")),
                     Err(FsError::Denied) => out.push(err(name, "you may restore only your own files")),
                     Err(FsError::Exists) => out.push(err(name, format!("{} already exists; give another place with `to`", to))),

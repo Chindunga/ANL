@@ -563,6 +563,9 @@ def boot4():
     wait_for(r"resume: e1000(?:-[0-9a-f]+)? back, DHCP lease", n, 30)
     wait_for(r"smp: cpu1 \(APIC 1\) online", n, 30)
     wait_for(r"\npower: awake after about \d+ s asleep", n, 30)
+    # The timer stood still while the machine slept; the clock is right again at once.
+    m = wait_for(r"clock: set (\d+) s forward by the machine's clock", n, 5)
+    if m and not 5 <= int(m.group(1)) <= 60: failures.append("the clock was set wrongly after a sleep: " + m.group(0))
     wait_for(r"lock: screen locked \(wake\)", n, 30)
     # The session was elevated to admin before sleep (`become admin`), so the lock screen names the admin.
     signin(q, pin="0000", who="admin")
@@ -2676,6 +2679,27 @@ def services_smoke():
         if not 28000 <= int(t.group(2)) - int(t.group(1)) <= 31000: raise RuntimeError(f"the missed run is not due in 30 s: {t.group(0)}")
         n = q.mark(); require(r"weekly: (waiting [^\n]* -> running|[^\n]*-> waiting \(next run at 2\d{8} ms\))", n, 60)
         require(r"weekly: [^\n]*-> waiting \(next run at 2\d{8} ms\)", n, 10)
+        # A zone by its name, whose clocks change: found, shown with the change, and kept.
+        require(r"frame: [^\n]*locked=true"); q.home(); signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("become admin " + ADMIN_PIN); time.sleep(1.5)
+        n = q.mark(); q.run("config zones berlin", r"out:\s+Europe/Berlin\s+UTC\+1, UTC\+2 from 2027-03-28 03:00")
+        q.run("config zones Atlantis", r"no time zone with atlantis in its name")
+        q.run("config set timezone Europe/Berlin", r"asked configd"); require(r"config: timezone Europe/Berlin \(from configd\)", n)
+        q.run("config", r"out:\s+timezone\s+Europe/Berlin"); q.run("time", r"out: 2026-12-30 13:\d\d \(Europe/Berlin, UTC\+1\)")
+        # Files are dated by the clock now, not by the machine's start.
+        for _ in range(70):
+            k = q.mark(); q.run("time", r"out: 2026-12-30 \d\d:\d\d"); at = re.search(r"out: (2026-12-30 \d\d:\d\d)", log()[k:]).group(1)
+            if at > "2026-12-30 13:01": break
+            time.sleep(1)
+        q.run("put ~/dated.txt now", r"wrote"); k = q.mark(); q.run("info ~/dated.txt", r"modified")
+        m = require(r"modified\s+(2026-12-30 \d\d:\d\d)", k, 10).group(1)
+        if m < at: raise RuntimeError(f"a file written at {at} is dated {m}")
+        n = q.mark(); q.run("power off"); require(r"power off requested \(ACPI S5\)", n); q.p.wait(60); powered_off = True
+        # The night the clocks change, from a minute before.
+        q = Qemu("services-3", DISK=disk, RTC="2027-03-28T00:59:00"); powered_off = False
+        require(r"\[ ok \] config: timezone Europe/Berlin \(from configd\)", 0, 240)
+        require(r"\[ ok \] clock: Europe/Berlin is UTC\+2 now, it was UTC\+1", 0, 120)
     finally:
         if not powered_off: q.quit()
 

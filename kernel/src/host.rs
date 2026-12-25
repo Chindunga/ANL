@@ -37,8 +37,9 @@ pub(crate) struct Recording { cred: Cred, path: String, until: u64, secs: u32, d
 
 impl Host for Kernel {
     fn uptime_ms(&self) -> u64 { arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
-    fn epoch(&self) -> u64 { rtc::read().epoch() }
-    fn clock_text(&self) -> String { let m = tz_offset_min(); rtc::read().with_offset(m).iso() + " (" + &tz_text(m) + ")" }
+    fn epoch(&self) -> u64 { rtc::unix() }
+    fn zone(&self) -> aurora_gfx::intl::zones::Zone { settings::zone().1 }
+    fn clock_text(&self) -> String { rtc::local().iso() + " (" + &settings::zone_text() + ")" }
     fn mem(&self) -> MemInfo {
         let (u, t) = heap::stats();
         MemInfo { heap_used: u as u64, heap_total: t as u64, phys: self.phys }
@@ -349,7 +350,7 @@ impl Host for Kernel {
     }
     fn hostname(&self) -> String { hostname() }
     fn settings(&self) -> Vec<(String, String)> {
-        alloc::vec![(String::from("hostname"), hostname()), (String::from("locale"), String::from(rtc::locale().tag)), (String::from("timezone"), tz_text(tz_offset_min()))]
+        alloc::vec![(String::from("hostname"), hostname()), (String::from("locale"), String::from(rtc::locale().tag)), (String::from("timezone"), settings::zone().0)]
     }
     fn config_set(&mut self, k: &str, v: &str) -> Result<String, String> {
         if !SETTINGS.contains(&k) { return Err(format!("no setting {}; `config` lists them", k)); }

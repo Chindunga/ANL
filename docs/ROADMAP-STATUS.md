@@ -899,6 +899,8 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
 - **Kept settings and local time (2026-12-25).** configd keeps the changed settings in `/etc/aura/settings`, so they
   outlast the machine's restarts. The clock page carries the time zone (ABI 1.32): calendar jobs go by it, wait at
   start until it is known, and are moved when it changes. Apps have it with SDK 1.6 (`aurora_sdk::time`).
+  Zones have names and summer time: `intl::zones`, 1 rule for each of the names in the IANA database, written by
+  `scripts/gen-zones.py` and checked against Python's `zoneinfo`.
 - **Status and diagnostics.** `services status <unit>` is open to anyone. It reads a 16 KiB detail report that
   initd publishes (`svc_report` kind 1) and shows state, counts, policy, dependencies, health, limits,
   endpoints, saved state and the last exits. `agents status <unit>` shows the same for a person's own units.

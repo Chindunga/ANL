@@ -444,7 +444,11 @@ The rules for major version 1:
 - monotonic milliseconds,
 - Unix seconds,
 - milliseconds per tick,
-- the machine's time zone in minutes ahead of UTC (version 2, ABI 1.32). It is unknown until configd, its authority, has said it.
+- the machine's time zone in minutes ahead of UTC (version 2, ABI 1.32). It is unknown until configd, its authority, has said it. It changes with summer time.
+
+**The time of day** comes from the machine's clock chip, read to the second when the kernel starts. The timer carries it on from there, for the kernel (`rtc::now`) and the clock page alike. Once a minute, and at once after a sleep, `rtc::follow_chip` compares the two and sets the kernel's clock when they are 2 seconds or more apart. Until 2026-12-25 the seconds were left out at the start, nothing was compared, and the kernel read the chip in every pass of its main loop.
+
+Files are dated in UTC: the system volume's clock is set every second, the other volumes' once a minute. FAT keeps local time, so its times are converted with the zone's rule for that date; exFAT also keeps the distance from UTC.
 
 The runtime's `uptime_ms` reads it without a system call. In QEMU that cost 171 cycles against 7,562 for the `up` call.
 

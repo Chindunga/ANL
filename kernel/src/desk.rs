@@ -15,7 +15,7 @@ pub(crate) struct Desk {
     /// When raw input (any key, modifiers included, or pointer motion) last arrived: the display wakes on it even while
     /// blanked, when no frames are drawn and the desktop's own idea of the last input is not current.
     raw_input_at: u64,
-    last_min: i64, last_bars: u8, next_bars: u64,
+    last_min: i64, last_s: u64, last_bars: u8, next_bars: u64,
     /// The next pass draws the whole screen: a media step asked for it, or a frame was held.
     media_full: bool, held_full: bool,
     /// Desktops of sessions running in the background (fast user switching), by uid.
@@ -29,7 +29,7 @@ pub(crate) struct Desk {
 impl Desk {
     pub(crate) fn new(screen: udesk::Screen, fb: video::Framebuffer, minute: i64) -> Desk {
         let (px, py) = ((fb.w / 2) as i32, (fb.h / 2) as i32);
-        Desk { screen, fb, redraw: Redraw::None, px, py, button: false, raw_input_at: 0, last_min: minute, last_bars: 0, next_bars: 0,
+        Desk { screen, fb, redraw: Redraw::None, px, py, button: false, raw_input_at: 0, last_min: minute, last_s: 0, last_bars: 0, next_bars: 0,
             media_full: false, held_full: false, parked: Vec::new(), surfaces: surface::Surfaces::default(), layers_told: false }
     }
     pub(crate) fn framebuffer(&self) -> &video::Framebuffer { &self.fb }
@@ -146,9 +146,20 @@ impl Desk {
 
     /// The bar: the clock, and the signal icon.
     pub(crate) fn bar(&mut self, con: &mut Console) {
-        if arch::idt::TICKS.load(Ordering::Relaxed) % 100 == 0 {
-            let now = rtc::read().with_offset(tz_offset_min());
-            if now.minute != self.last_min || rtc::clock_stale() { self.last_min = now.minute; self.screen.set_clock(now.bar(), con); con.s.fs.set_clock_all(now.epoch()); self.repaint(); }
+        rtc::follow_chip(false);
+        let unix = rtc::unix();
+        if unix != self.last_s {
+            self.last_s = unix;
+            settings::follow_zone(unix);
+            // Files are dated in UTC. The other volumes, each served by a program, get the time once a minute.
+            con.s.fs.root.set_clock(unix);
+            let now = rtc::local();
+            if now.minute != self.last_min || rtc::clock_stale() {
+                self.last_min = now.minute;
+                self.screen.set_clock(now.bar(), con);
+                con.s.fs.set_clock_all(unix, tz_offset_min() as i32);
+                self.repaint();
+            }
         }
         // The bar's signal icon follows netd's Wi-Fi state (every 3 s: 300 ticks of 10 ms; a cheap status question,
         // asked only when the radio can be in use).
@@ -211,7 +222,7 @@ impl Desk {
             let (mut next, fresh) = match self.parked.iter().position(|(u, _)| *u == to) {
                 Some(i) => (self.parked.remove(i).1, false),
                 None => {
-                    let clock = rtc::read().with_offset(tz_offset_min()).bar();
+                    let clock = rtc::local().bar();
                     (udesk::Screen::new(self.fb.w, self.fb.h, fonts, con, Vec::new(), clock), true)
                 }
             };

@@ -1,0 +1,115 @@
+//! Time zones: how far a place's clocks are ahead of UTC, and when they change to and from summer time.
+//!
+//! The names and rules are those of the IANA time zone database (`table.rs`, written by `scripts/gen-zones.py`): one
+//! rule for each zone, the one that holds from now on. The past is not in it, so an old moment is shown as today's rule
+//! would have it. Morocco's clocks change around Ramadan, which no rule says; its zone has the rest of the year's time.
+
+mod table;
+pub use table::VERSION;
+
+/// The clock changes on the `week`th `weekday` (0 is Sunday) of `month`, the last one for week 5, `minute` minutes after
+/// that day began on the clock before the change. That may be on the day before or some days after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Change { month: u8, week: u8, weekday: u8, minute: i32 }
+
+/// In minutes ahead of UTC, from `start` to `end` of each year; south of the equator the end comes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Summer { offset: i32, start: Change, end: Change }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Zone { standard: i32, summer: Option<Summer> }
+
+/// Days from 1970-01-01 to the first day of a month.
+fn month_start(year: i64, month: u8) -> i64 {
+    const BEFORE: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let leap = |y: i64| y.rem_euclid(4) == 0 && (y.rem_euclid(100) != 0 || y.rem_euclid(400) == 0);
+    let y = year - 1;
+    y * 365 + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) - 719_162 + BEFORE[usize::from(month - 1) % 12] + i64::from(month > 2 && leap(year))
+}
+
+impl Change {
+    /// When it is in `year`, in seconds since 1970, by a clock `offset` minutes ahead of UTC.
+    fn when(&self, year: i64, offset: i32) -> i64 {
+        let first = month_start(year, self.month);
+        let next = if self.month == 12 { month_start(year + 1, 1) } else { month_start(year, self.month + 1) };
+        // 1970-01-01 was a Thursday.
+        let mut day = first + (i64::from(self.weekday) - (first + 4)).rem_euclid(7) + 7 * (i64::from(self.week) - 1);
+        if day >= next { day -= 7; }
+        day * 86_400 + i64::from(self.minute - offset) * 60
+    }
+}
+
+impl Zone {
+    /// Clocks that never change, `offset` minutes ahead of UTC.
+    pub const fn fixed(offset: i32) -> Zone { Zone { standard: offset, summer: None } }
+
+    /// Whether its clocks change at all.
+    pub fn changes(&self) -> bool { self.summer.is_some() }
+
+    /// Minutes its clocks are ahead of UTC at `unix` seconds since 1970, and when that changes next.
+    pub fn at(&self, unix: i64) -> (i32, Option<i64>) {
+        let Some(s) = self.summer else { return (self.standard, None) };
+        let (mut last, mut next) = ((i64::MIN, self.standard), None::<i64>);
+        // No change is within a day of the turn of the year, but the year here may not be the one in UTC.
+        let year = 1970 + unix.clamp(-62_000_000_000, 253_000_000_000).div_euclid(31_556_952);
+        for y in year - 1..=year + 1 {
+            for (t, to) in [(s.start.when(y, self.standard), s.offset), (s.end.when(y, s.offset), self.standard)] {
+                if t <= unix { if t > last.0 { last = (t, to); } } else if next.is_none_or(|n| t < n) { next = Some(t); }
+            }
+        }
+        (last.1, next)
+    }
+
+    /// Minutes its clocks are ahead of UTC at `unix` seconds since 1970.
+    pub fn offset(&self, unix: i64) -> i32 { self.at(unix).0 }
+}
+
+/// The zone for a name of the database (`Europe/Berlin`) or a distance from UTC ([`super::tz_minutes`]).
+pub fn find(name: &str) -> Option<Zone> {
+    if let Some(m) = super::tz_minutes(name) { return Some(Zone::fixed(m)); }
+    let i = table::NAMES.binary_search_by(|(n, _)| (*n).cmp(name)).ok()?;
+    table::RULES.get(usize::from(table::NAMES[i].1)).copied()
+}
+
+/// Every name [`find`] knows, in alphabetical order.
+pub fn names() -> impl Iterator<Item = &'static str> { table::NAMES.iter().map(|(n, _)| *n) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each rule against what Python's `zoneinfo` says, at the seconds around every change of five years.
+    #[test]
+    fn the_same_as_another_implementation() {
+        let mut n = 0;
+        let mut before: Option<(&str, i64, i32)> = None;
+        for l in include_str!("tests.txt").lines().filter(|l| !l.starts_with('#')) {
+            let mut w = l.split(' ');
+            let (name, t, want) = (w.next().unwrap(), w.next().unwrap().parse::<i64>().unwrap(), w.next().unwrap().parse::<i32>().unwrap());
+            let z = find(name).unwrap();
+            assert_eq!(z.offset(t), want, "{l}");
+            if let Some((_, was, o)) = before.filter(|b| b.0 == name) {
+                // The change before `t` is foretold from the moment before it.
+                assert_eq!(z.at(was).1, Some(if o == want { t + 1 } else { t }), "{l}");
+            }
+            before = Some((name, t, want));
+            n += 1;
+        }
+        assert!(n > 500, "{n}");
+    }
+
+    #[test]
+    fn names_are_found() {
+        assert!(names().zip(names().skip(1)).all(|(a, b)| a < b));
+        for n in names() {
+            assert!(find(n).is_some() && n.len() <= 32 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-+".contains(&b)), "{n}");
+        }
+        assert_eq!((find("UTC+5:30"), find("UTC")), (Some(Zone::fixed(330)), Some(Zone::fixed(0))));
+        for bad in ["", "Europe", "europe/berlin", "Europe/Berlin ", "Mars", "GMT"] { assert_eq!(find(bad), None, "{bad}"); }
+        assert_eq!(find("Asia/Kolkata"), Some(Zone::fixed(330)));
+        assert!(!find("Asia/Tokyo").unwrap().changes() && find("Europe/Berlin").unwrap().changes());
+        // The far past and future.
+        for t in [i64::MIN, -1, 0, i64::MAX] { let _ = find("Europe/Berlin").unwrap().at(t); }
+        assert_eq!(find("Europe/Berlin").unwrap().offset(0), 60);
+    }
+}

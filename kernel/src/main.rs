@@ -439,8 +439,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         klog!("[ ok ] smp: {} CPU(s) online; user processes run on cpu1+, desktop on cpu0", smp::online());
     }
 
-    let now = rtc::read().with_offset(tz_offset_min());
-    klog!("[ ok ] RTC {} (UTC+2)", now.iso());
+    let now = rtc::now();
+    klog!("[ ok ] RTC {} (UTC)", now.iso());
     let cpu_rng = hardware_entropy().is_some();
     if !cpu_rng { entropy::prime(); }
     if !aurora_crypto::rng::set_entropy(entropy::word) {

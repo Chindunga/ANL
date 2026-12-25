@@ -49,6 +49,8 @@ pub trait Host {
     fn uptime_ms(&self) -> u64;
     /// Seconds since 1970 (wall clock), 0 if unknown.
     fn epoch(&self) -> u64 { 0 }
+    /// The machine's time zone.
+    fn zone(&self) -> aurora_gfx::intl::zones::Zone { aurora_gfx::intl::zones::Zone::fixed(0) }
     fn clock_text(&self) -> String;
     fn mem(&self) -> MemInfo;
     fn sys(&self) -> Vec<(String, String)>;
@@ -1358,7 +1360,21 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 }
                 ["set", k, v] if !self.me.admin => { let _ = (k, v); out.push(err(name, "changing the system's settings needs an admin")); }
                 ["set", k, v] => match self.host.config_set(k, v) { Ok(m) => out.push(format!("{}config: {}", style::OK, m)), Err(e) => out.push(err(name, e)) },
-                _ => out.push(String::from("usage: config [set hostname|locale|timezone <value>]")),
+                ["zones", find @ ..] if find.len() <= 1 => {
+                    // `new york` is `New_York` in the list, and people type no underscore.
+                    let want = find.first().map_or(String::new(), |f| f.to_lowercase().replace(' ', "_"));
+                    let found: Vec<&str> = aurora_gfx::intl::zones::names().filter(|n| n.to_lowercase().contains(&want)).collect();
+                    let now = i64::try_from(self.host.epoch()).unwrap_or(0);
+                    if found.is_empty() { out.push(err(name, format!("no time zone with {} in its name; UTC+2 or UTC-9:30 work too", want))); return; }
+                    out.push(format!("{}{} time zone{}; `config set timezone <name>` takes one", style::OK, found.len(), if found.len() == 1 { "" } else { "s" }));
+                    for n in found {
+                        let Some(z) = aurora_gfx::intl::zones::find(n) else { continue };
+                        let (m, next) = z.at(now);
+                        let then = next.map_or(String::new(), |t| format!(", {} from {}", aurora_gfx::intl::tz_text(z.offset(t)), backup::when(t.max(0) as u64, z)));
+                        out.push(format!("  {:<30} {}{}", n, aurora_gfx::intl::tz_text(m), then));
+                    }
+                }
+                _ => out.push(String::from("usage: config [set hostname|locale|timezone <value>] | zones [part of a name]")),
             },
             KEYBOARD => match a.first().copied() {
                 None => match self.host.keyboard(None) {

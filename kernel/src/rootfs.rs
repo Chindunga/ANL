@@ -379,7 +379,7 @@ pub(crate) fn mount_disk<S: vfs::Sectors + Clone + 'static>(v: &mut vfs::Vfs<Dis
                 for w in why { klog!("[info] vfs: {}: {}", src, w); }
                 for mut f in vols {
                     let boot = p.kind == "EFI System" || (kind.starts_with("FAT") && f.stat("/EFI/BOOT").map(|e| e.dir).unwrap_or(false));
-                    f.set_clock(epoch);
+                    f.set_clock(epoch, tz_offset_min() as i32);
                     let (label, fsn, ro) = (f.label(), f.fs_name(), f.read_only());
                     let name = v.mount(f, &src, boot, Access::Admin);
                     let i = v.find_mount(&name).unwrap_or(0);

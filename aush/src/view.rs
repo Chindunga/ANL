@@ -21,7 +21,9 @@ pub struct Entry { pub kind: char, pub sphere: String, pub owner: String, pub si
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Facts {
     pub kind: String, pub sphere: String, pub owner: String, pub uid: u32,
-    pub size: u64, pub blocks: u64, pub extents: u64, pub ino: u64, pub mtime: u64,
+    pub size: u64, pub blocks: u64, pub extents: u64, pub ino: u64,
+    /// When it was last changed, in seconds since 1970, and as the machine's clocks showed it. 0 and empty: not known.
+    pub mtime: u64, pub modified: String,
     /// Extra access: account name, and whether it may change the node as well as read it.
     pub allowed: Vec<(String, bool)>,
     pub tags: usize,
@@ -49,8 +51,8 @@ pub fn decode_entries(b: &[u8]) -> Vec<Entry> {
 }
 
 pub fn encode_facts(f: &Facts) -> Vec<u8> {
-    let mut o = format!("kind\t{}\nsphere\t{}\nowner\t{}\nuid\t{}\nsize\t{}\nblocks\t{}\nextents\t{}\ninode\t{}\nmodified\t{}\ntags\t{}\n",
-        clean(&f.kind), clean(&f.sphere), clean(&f.owner), f.uid, f.size, f.blocks, f.extents, f.ino, f.mtime, f.tags);
+    let mut o = format!("kind\t{}\nsphere\t{}\nowner\t{}\nuid\t{}\nsize\t{}\nblocks\t{}\nextents\t{}\ninode\t{}\nmodified\t{}\nwhen\t{}\ntags\t{}\n",
+        clean(&f.kind), clean(&f.sphere), clean(&f.owner), f.uid, f.size, f.blocks, f.extents, f.ino, f.mtime, clean(&f.modified), f.tags);
     for (who, w) in &f.allowed { o.push_str(&format!("allowed\t{}\t{}\n", clean(who), if *w { "rw" } else { "r" })); }
     o.into_bytes()
 }
@@ -71,6 +73,7 @@ pub fn decode_facts(b: &[u8]) -> Facts {
             "extents" => f.extents = n(),
             "inode" => f.ino = n(),
             "modified" => f.mtime = n(),
+            "when" => f.modified = String::from(v),
             "tags" => f.tags = n() as usize,
             "allowed" => { let (who, r) = v.split_once('\t').unwrap_or((v, "r")); f.allowed.push((String::from(who), r == "rw")); }
             _ => {}
@@ -110,7 +113,7 @@ pub fn info(shown: &str, f: &Facts) -> Vec<String> {
         format!("  owner     {} (uid {})", f.owner, f.uid),
         format!("  size      {}  ({} blocks, {} extents)", human(f.size), f.blocks, f.extents),
         format!("  inode     {}", f.ino),
-        format!("  modified  {}", f.mtime),
+        format!("  modified  {}", if f.modified.is_empty() { "-" } else { &f.modified }),
     ];
     for (who, w) in &f.allowed { out.push(format!("  allowed   {} ({})", who, if *w { "read and change" } else { "read" })); }
     if f.tags > 0 { out.push(format!("  tags      {}", f.tags)); }
@@ -170,11 +173,11 @@ mod tests {
 
     #[test]
     fn facts_and_sizes() {
-        let f = Facts { kind: "folder".into(), sphere: "private".into(), owner: "alice".into(), uid: 1000, size: 3 << 20, blocks: 768, extents: 1, ino: 9, mtime: 77, allowed: vec![("bob".into(), true)], tags: 2 };
+        let f = Facts { kind: "folder".into(), sphere: "private".into(), owner: "alice".into(), uid: 1000, size: 3 << 20, blocks: 768, extents: 1, ino: 9, mtime: 77, modified: "1970-01-01 00:01".into(), allowed: vec![("bob".into(), true)], tags: 2 };
         let g = decode_facts(&encode_facts(&f));
         assert_eq!(f, g);
         let t = info("~/Shared", &g).join("\n");
-        assert!(t.contains("allowed   bob (read and change)") && t.contains("3.0 MiB") && t.contains("tags      2"), "{}", t);
+        assert!(t.contains("allowed   bob (read and change)") && t.contains("3.0 MiB") && t.contains("tags      2") && t.contains("modified  1970-01-01 00:01"), "{}", t);
         assert_eq!(human(1023), "1023 B");
         assert_eq!(human(1536), "1.5 KiB");
         let t = tree("~", &[(0, "a".into(), true), (1, "b.txt".into(), false)]);

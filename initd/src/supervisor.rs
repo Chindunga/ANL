@@ -29,6 +29,8 @@ use crate::policy;
 use crate::registry::Registry;
 use crate::unit::{Kind, Ready, Unit, EXIT_HEALTH, EXIT_NEVER_READY, EXIT_READY_TIMEOUT, EXIT_SPAWN_FAILED};
 
+/// Clocks go back by no more than this at the end of summer time. A bigger step is another place.
+const BACK_S: u64 = 2 * 3600;
 /// How long calendar jobs wait for the system to learn its time zone, from its start.
 const ZONE_WAIT_MS: u64 = 60_000;
 
@@ -223,9 +225,14 @@ impl Supervisor {
         let Some(zone) = p.zone_s().or((p.now_ms() >= ZONE_WAIT_MS).then_some(self.zone)) else { return self.zone_known };
         if zone != self.zone {
             if let Some(wall) = p.wall_s() {
+                // Clocks put back for the winter show an hour twice: a job that ran in it does not run again.
+                // One due in the hour that is left out in spring runs when it would have, an hour later by the clock.
+                let step = |s: i64| u64::try_from(s).ok().filter(|b| self.zone_known && (1..=BACK_S).contains(b));
+                let (back, on) = (step(self.zone - zone), step(zone - self.zone).unwrap_or(0));
                 for i in 0..self.units.len() {
+                    if let Some(b) = back.filter(|b| self.done[i] != 0 && self.done[i] <= wall && self.done[i] + b > wall) { self.set_done(i, self.done[i] + b); }
                     // A missed run that is made up for stays on its way.
-                    if let Some(c) = self.calendar(i).filter(|_| self.due[i] > wall + CATCH_UP_S) { self.due[i] = c.next(wall, zone); }
+                    if let Some(c) = self.calendar(i).filter(|_| self.due[i] > wall + CATCH_UP_S.max(on)) { self.due[i] = c.next(wall.max(self.done[i]), zone); }
                 }
             }
             self.zone = zone;
@@ -292,7 +299,7 @@ impl Supervisor {
     }
 
     /// Runs noted far in the future were noted by a clock that was wrong; without this the job would wait for it.
-    fn forget_future(&mut self, i: usize, wall: u64) { if self.done[i] > wall + 3600 { self.set_done(i, wall); } }
+    fn forget_future(&mut self, i: usize, wall: u64) { if self.done[i] > wall + BACK_S { self.set_done(i, wall); } }
 
     /// Whether waiting job `i` runs now. The clock decides for calendar jobs: it may have been set since the job
     /// began to wait, and the machine may have slept.
@@ -1184,6 +1191,60 @@ mod tests {
         m.now = 60_000;
         s.tick(&mut m);
         assert_eq!(s.due(0), Some(NOON + 15 * 3600));
+    }
+
+    #[test]
+    fn a_job_in_the_hour_that_comes_twice_runs_once() {
+        // 02:30 every day; at 03:00 summer time the clocks go back to 02:00.
+        let u = {
+            let mut u = unit("job", &[]);
+            u.kind = Kind::Oneshot;
+            u.timer = at(Calendar { at: 9000, catch_up: true, ..Calendar::default() });
+            u
+        };
+        // It ran at 02:30 summer time, half an hour before.
+        let ran = NOON - 12 * 3600 + 1800;
+        let mut s = Supervisor::new(vec![u.clone()]).unwrap();
+        s.load_marks(&alloc::format!("job {}", ran));
+        let mut m = Mock { wall: Some(ran + 1700), zone: Some(7200), ..Mock::new() };
+        s.boot(&mut m);
+        assert_eq!(s.due(0), Some(ran + DAY_S));
+        m.wall = Some(ran + 1800);
+        m.zone = Some(3600);
+        s.tick(&mut m);
+        assert_eq!(s.due(0), Some(ran + DAY_S + 3600));
+        // Nor after a restart of the machine: it was not missed.
+        let (marks, changed) = s.marks();
+        assert!(changed);
+        let mut s = Supervisor::new(vec![u]).unwrap();
+        s.load_marks(&marks);
+        m.wall = Some(ran + 5 * 3600);
+        s.boot(&mut m);
+        assert!(s.take_missed().is_empty());
+        assert_eq!(s.due(0), Some(ran + DAY_S + 3600));
+    }
+
+    #[test]
+    fn a_job_in_the_hour_that_is_left_out_runs() {
+        // 02:30 every day; at 02:00 winter time the clocks go on to 03:00.
+        let mut u = unit("job", &[]);
+        u.kind = Kind::Oneshot;
+        u.timer = at(Calendar { at: 9000, ..Calendar::default() });
+        let mut s = Supervisor::new(vec![u]).unwrap();
+        let change = NOON - 11 * 3600;
+        let mut m = Mock { wall: Some(change - 60), zone: Some(3600), ..Mock::new() };
+        s.boot(&mut m);
+        assert_eq!(s.due(0), Some(change + 1800));
+        m.wall = Some(change);
+        m.zone = Some(7200);
+        s.tick(&mut m);
+        assert_eq!(s.due(0), Some(change + 1800));
+        m.wall = Some(change + 1800);
+        m.now = 1860 * 1000;
+        s.tick(&mut m);
+        let pid = s.pid_of("job").unwrap();
+        s.handle(Event::Exited { pid, code: 0 }, &mut m);
+        assert_eq!(s.due(0), Some(change - 1800 + DAY_S));
     }
 
     #[test]

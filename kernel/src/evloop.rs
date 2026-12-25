@@ -31,7 +31,7 @@ pub(crate) fn run(mut desk: Desk, con: &mut Console, media: intel_media::Topolog
         if passes::devices(con, devd, now_ms) { desk.repaint(); }
         let usb = desk.usb_reports(con);
         // Hot plug: mount sticks that arrived, drop the ones pulled out.
-        if sync_usb_sticks(&mut con.s, rtc::read().epoch(), false) { desk.repaint(); }
+        if sync_usb_sticks(&mut con.s, rtc::unix(), false) { desk.repaint(); }
         watchdog::phase(watchdog::NETWORK);
         passes::network(con);
         watchdog::phase(watchdog::INPUT);

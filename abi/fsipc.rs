@@ -61,7 +61,7 @@ pub const OP_RENAME: u32 = 8;
 pub const OP_SYNC: u32 = 9;
 pub const OP_CHECK: u32 = 10; // answer: problems, one a line
 pub const OP_REPAIR: u32 = 11; // answer: changes, one a line
-pub const OP_CLOCK: u32 = 12; // a = seconds since 1970
+pub const OP_CLOCK: u32 = 12; // a = seconds since 1970; minutes the local clocks are ahead of UTC (i32)
 pub const OP_MORE: u32 = 13; // a = offset into the last long answer
 pub const OP_TRIM: u32 = 14; // answer: free blocks discarded, then ranges (two u64, little-endian)
 

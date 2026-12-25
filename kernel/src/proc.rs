@@ -656,9 +656,12 @@ pub fn release(pid: u32) {
 /// A setup request from a user-mode driver: (syscall, three arguments).
 pub struct DrvReq { pub pid: u32, pub op: u64, pub a: u64, pub b: u64, pub c: u64 }
 
-/// Unix time at boot (seconds), set once by the kernel from the real-time clock.
+/// Unix time at boot (seconds), by the real-time clock: the kernel sets it again when the two differ (`rtc::follow_chip`).
 static BOOT_UNIX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub fn set_boot_unix(now: u64) { BOOT_UNIX.store(now.saturating_sub(TICKS.load(Ordering::Relaxed) / 100), Ordering::Relaxed); update_time_page(TICKS.load(Ordering::Relaxed)); }
+
+/// Unix time now; 0 before the clock was read.
+pub fn unix_now() -> u64 { match BOOT_UNIX.load(Ordering::Relaxed) { 0 => 0, b => b + TICKS.load(Ordering::Relaxed) / 100 } }
 
 /// A kernel stack for a new task, with the frame at its top that starts the task in ring 3 at `rip` (stack `rsp`,
 /// first argument `rdi`, every other register zero). Returns (stack, top, address of the frame).

@@ -146,7 +146,7 @@ pub fn request(secs: u64) {
     PENDING.store(secs, Ordering::SeqCst);
 }
 
-fn local_now() -> crate::rtc::Time { crate::rtc::read().with_offset(crate::tz_offset_min()) }
+fn local_now() -> crate::rtc::Time { crate::rtc::local() }
 
 /// A pending `power sleep`, or the daily schedule reaching its sleep minute.
 pub fn due(s: &mut Sess) -> Option<Plan> {
@@ -339,6 +339,8 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     crate::uchr::resume();
     x86_64::instructions::interrupts::enable();
     let vga = !fb.shadow && restore_display(&s.host.hw.pci, fb.w, fb.h, fb.stride);
+    // The timer stood still meanwhile.
+    crate::rtc::follow_chip(true);
     let slept = (cmos_secs() + 86_400 - t_sleep) % 86_400;
     let reason = if sts & (1 << 10) != 0 { "RTC alarm" } else if sts & (1 << 8) != 0 { "power button" } else { "wake event" };
     LAST_WAKE.store(if sts & (1 << 10) != 0 { crate::pwrport::ipc::WAKE_SRC_RTC } else if sts & (1 << 8) != 0 { crate::pwrport::ipc::WAKE_SRC_BUTTON } else { crate::pwrport::ipc::WAKE_SRC_UNKNOWN }, Ordering::Relaxed);

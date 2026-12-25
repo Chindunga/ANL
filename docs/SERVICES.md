@@ -58,7 +58,9 @@ services it starts. The boot log shows:
   instead); a unit has one of the two at most. The clock decides, also when it is
   set while the job waits; after a sleep past the time the job runs at wake-up.
   When the time zone changes, a waiting job gets its time in the new one, and nothing
-  counts as missed for it. At the start of the machine calendar jobs wait until
+  counts as missed for it. When the clocks go back after the summer, a job that ran in
+  the hour that comes twice does not run again; one due in the hour that is left out in
+  spring runs an hour later by the clock. At the start of the machine calendar jobs wait until
   configd has said the zone; after a minute without it they go by UTC.
   Without a wall clock the job runs a day after it may first run.
 - `catch_up = true` makes up for a run missed because the machine was off (for a
@@ -309,7 +311,6 @@ clients). Users still cannot message the system account, so these serve services
   of its clients in memory (the services log is its only file), and users'
   programs cannot reach any of them (no per-endpoint rule letting another account in).
 - `first_s` and `every_s` count from initd's start (uptime) and are not kept across restarts.
-- A time zone is a fixed distance from UTC. Summer time is not known, so a person changes the zone twice a year.
 - Saved state lives in initd (or agentd) memory only: a `services reload`, a crash of initd or signing out
   loses it.
 - Health checks are a ping over the mailbox, so they show that the service's message loop runs, not that it

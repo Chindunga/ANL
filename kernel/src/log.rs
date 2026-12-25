@@ -7,7 +7,7 @@ macro_rules! svclog {
     ($($t:tt)*) => {{
         let line = alloc::format!($($t)*);
         klog!("{}", line);
-        let stamped = alloc::format!("{} {}", rtc::read().with_offset(tz_offset_min()).iso(), line);
+        let stamped = alloc::format!("{} {}", rtc::local().iso(), line);
         let mut l = SVC_LOG.lock();
         // Bounded while nothing takes the lines (COM1 keeps everything).
         if l.len() >= 1024 { l.drain(..256); SVC_RELAYED.store(0, Ordering::Relaxed); }
