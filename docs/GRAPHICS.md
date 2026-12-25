@@ -372,8 +372,11 @@ Next:
    columns; one that no longer fits mirrors. Windows go with their output (`desktop::Out.id`). Step 4 (done):
    the `monitors` suite runs with three outputs: output 2 extends right of the primary, moves right of
    output 1, takes the Terminal dragged across from output 1, takes output 1's place when it is unplugged
-   (the Terminal going with it), and keeps it when output 1 comes back. Not done: offsets along an edge
-   (outputs line up at a corner) and per-output scale.
+   (the Terminal going with it), and keeps it when output 1 comes back. Not done: per-output scale.
+   Since 2026-12-25 an output can stand part-way along the edge it touches: `display 2 right by 200` (200 pixels
+   down; negative is up), `display 2 above of 1 by -100` (100 pixels left). At least 64 pixels of the two edges
+   stay together, so the pointer can cross. devd keeps it as a role such as `extend-p200` or `extend-above-1-m100`.
+   Tested in `aurora-preview extend` and the `monitors` suite.
 
    6. Step 3: monitors connected at start-up are offered to devd as well (the kernel holds them until devd
       runs), so they extend the desktop by default instead of staying mirrored. `display <output>
@@ -407,6 +410,5 @@ Next:
       and in `monitors` (`display 1 above`, the Terminal moving with the output and dragged across the top
       edge, and the restart restoring the placement above).
 
-   Not yet: more than one extended output, per-output scale, an extended output offset along the edge
-   (it starts at the primary output's top or left edge). **GPU acceleration**: see "GPU composition" below. The
+   Not yet: per-output scale. **GPU acceleration**: see "GPU composition" below. The
    refresh rate is fixed at 60 Hz and is not read from EDID.

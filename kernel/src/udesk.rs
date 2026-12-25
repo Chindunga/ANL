@@ -364,12 +364,12 @@ impl Screen {
     pub fn ensure_open(&mut self, app: App, p: &mut dyn Provider) {
         match self { Screen::Local(d) => d.ensure_open(app, p), _ => { self.go(Cmd::EnsureOpen(app), p); } }
     }
-    /// Every extended output: (width, height, side, beside which; 0 the primary). A layout the desktop refuses
+    /// Every extended output: (width, height, side, beside which; 0 the primary, id, how far along the edge). A layout the desktop refuses
     /// leaves the outputs as they were (it logs why).
-    pub fn set_outputs(&mut self, list: &[(u32, u32, u8, u8, u8)], p: &mut dyn Provider) {
+    pub fn set_outputs(&mut self, list: &[(u32, u32, u8, u8, u8, i32)], p: &mut dyn Provider) {
         match self {
             Screen::Local(d) => {
-                let outs: Vec<aurora_gfx::desktop::Out> = list.iter().map(|o| aurora_gfx::desktop::Out { w: o.0 as usize, h: o.1 as usize, side: aurora_gfx::compositor::Side::from_u8(o.2), of: o.3, id: o.4 }).collect();
+                let outs: Vec<aurora_gfx::desktop::Out> = list.iter().map(|o| aurora_gfx::desktop::Out { w: o.0 as usize, h: o.1 as usize, side: aurora_gfx::compositor::Side::from_u8(o.2), of: o.3, id: o.4, along: o.5 as i16 }).collect();
                 if let Err(e) = d.set_outputs(&outs) { d.trace.push(alloc::format!("wm: display layout refused: {}", e)); }
             }
             _ => { self.go(Cmd::Outputs(list.to_vec()), p); }

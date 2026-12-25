@@ -218,8 +218,13 @@ const MIN_H: f32 = 260.0;
 /// An extended output: its size, and where it stands: on `side` of output `of` (0 the primary, k the k-th
 /// extended one, which must come earlier in the list). `id` names the output across changes (the kernel's
 /// driver output; 0 when unnamed, and then its place in the list does), so windows on it go where it goes.
+/// `along` moves it along the edge it touches: down (right of or left of the other) or right (above or below it);
+/// negative the other way. It keeps touching (`EDGE_TOUCH`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Out { pub w: usize, pub h: usize, pub side: Side, pub of: u8, pub id: u8 }
+pub struct Out { pub w: usize, pub h: usize, pub side: Side, pub of: u8, pub id: u8, pub along: i16 }
+
+/// How much of the edge two outputs share at the least, so the pointer always finds the way across.
+const EDGE_TOUCH: i32 = 64;
 
 /// Where `outs` stand beside a primary `w` x `h` output: each one's desktop rectangle, touching the output it is
 /// placed beside, and its canvas column (side by side right of the primary, in list order). Err names the first
@@ -232,7 +237,11 @@ pub fn place_outputs(w: usize, h: usize, outs: &[Out]) -> Result<Vec<Part>, Stri
         let n = k + 1;
         let Some(&(bx, by, bw, bh)) = rects.get(o.of as usize) else { return Err(format!("output {} cannot stand beside output {}, which comes later", n, o.of)) };
         let (ow, oh) = (o.w as i32, o.h as i32);
-        let (ex, ey) = match o.side { Side::Right => (bx + bw, by), Side::Left => (bx - ow, by), Side::Above => (bx, by - oh), Side::Below => (bx, by + bh) };
+        let slide = |other: i32, own: i32| (o.along as i32).clamp((EDGE_TOUCH - own).min(0), (other - EDGE_TOUCH).max(0));
+        let (ex, ey) = match o.side {
+            Side::Right => (bx + bw, by + slide(bh, oh)), Side::Left => (bx - ow, by + slide(bh, oh)),
+            Side::Above => (bx + slide(bw, ow), by - oh), Side::Below => (bx + slide(bw, ow), by + bh),
+        };
         if let Some(i) = rects.iter().position(|r| ex < r.0 + r.2 && r.0 < ex + ow && ey < r.1 + r.3 && r.1 < ey + oh) {
             return Err(format!("output {} {} {} would overlap {}", n, o.side.words(), if o.of == 0 { String::from("the primary") } else { format!("output {}", o.of) },
                 if i == 0 { String::from("the primary") } else { format!("output {}", i) }));
@@ -858,7 +867,7 @@ impl Desktop {
 
     /// Adds an extended output `w2` x `h2` on `side` of the primary one, or (0 x 0) takes them away.
     pub fn set_extended(&mut self, w2: usize, h2: usize, side: Side) {
-        let outs: &[Out] = if w2 == 0 || h2 == 0 { &[] } else { &[Out { w: w2, h: h2, side, of: 0, id: 0 }] };
+        let outs: &[Out] = if w2 == 0 || h2 == 0 { &[] } else { &[Out { w: w2, h: h2, side, of: 0, id: 0, along: 0 }] };
         let _ = self.set_outputs(outs);
     }
 
@@ -923,7 +932,7 @@ impl Desktop {
             let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
             let o = self.outs[0];
             let (w2, h2) = (o.w, o.h);
-            if self.outs.len() == 1 {
+            if self.outs.len() == 1 && o.along == 0 {
                 match o.side {
                     Side::Left => self.trace.push(format!("wm: desktop extended to {}x{} (second output {}x{} left of the primary, x={}..0)", bw, bh, w2, h2, -(w2 as i32))),
                     Side::Right => self.trace.push(format!("wm: desktop extended to {}x{} (second output {}x{} at x={})", bw, bh, w2, h2, self.w)),
@@ -933,7 +942,7 @@ impl Desktop {
             } else {
                 let list: Vec<String> = self.outs.iter().zip(&self.parts).map(|(o, p)| format!("{}x{} {} {} at {},{}", o.w, o.h, o.side.words(),
                     if o.of == 0 { String::from("the primary") } else { format!("output {}", o.of) }, p.ex, p.ey)).collect();
-                self.trace.push(format!("wm: desktop extended to {}x{} ({} extended outputs: {})", bw, bh, self.outs.len(), list.join("; ")));
+                self.trace.push(format!("wm: desktop extended to {}x{} ({} extended output{}: {})", bw, bh, self.outs.len(), if self.outs.len() == 1 { "" } else { "s" }, list.join("; ")));
             }
         }
         self.cursor = self.onto_outputs(self.cursor.0, self.cursor.1);

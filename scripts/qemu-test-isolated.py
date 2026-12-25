@@ -5442,6 +5442,18 @@ def monitors_smoke():
         require(r"display: output 1 extends the desktop \(1024x768 above the primary output; chosen by devd\)", n, 10)
         require(r"virtio-gpu: scanout 1 extends the desktop \(1024x768 at x=2080 in the screen buffer\)", n, 10)
         require(r"wm: desktop extended to 2080x1568 \(2 extended outputs: 800x600 right of the primary at 1280,0; 1024x768 above the primary at 0,-768\)", n, 10)
+        # Output 2 moved along the primary output's edge: 200 pixels down, its windows with it; devd keeps that.
+        n = q.mark()
+        q.run("display 2 right by 200", r"out: [^\n]*display: output 2: extend-p200 asked of devd")
+        require(r"devd: display2 set to extend-p200 by the user", n, 10)
+        require(r"display: output 2 now extends the desktop right of the primary output and 200 down \(chosen by devd\)", n, 10)
+        require(r"wm: desktop extended to 2080x1568 \(2 extended outputs: [^\n]*800x600 right of the primary at 1280,200", n, 10)
+        q.run("display", r"out: \s*output 2\s+800x600\s+extends the desktop, 800x600 right of output 0 and 200 down")
+        m = require(r"wm: moved Terminal to (-?\d+),(-?\d+)", n, 10)
+        if not 318 <= int(m.group(2)) <= 418: failures.append(f"monitors: the Terminal went to y={m.group(2)}, not down with output 2 to 368")
+        time.sleep(1.5)
+        q.mon("screendump target/shots/monitors-three-along.ppm gpu0 2", 1.0)
+        check_lit("monitors-three-along")
         # Output 2 unplugged before the restart (the restart checks output 1 alone).
         n = q.mark()
         v2.monitor(0, 0)

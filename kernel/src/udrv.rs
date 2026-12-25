@@ -768,7 +768,7 @@ pub fn devd_line(l: &str) {
         // Matching for a hot-plugged device: `bind <slot> <driver>` or `none <slot>`.
         Some(m @ ("bind" | "none")) => {
             let Some(slot) = w.next() else { return };
-            let driver = if m == "bind" { match w.next() { Some(d) if d.len() <= 15 && d.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') => d, _ => return } } else { "" };
+            let driver = if m == "bind" { match w.next() { Some(d) if d.len() <= 24 && d.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') => d, _ => return } } else { "" };
             let mut q = MATCHES.lock();
             if q.len() < 16 { q.push((String::from(slot), String::from(driver))); }
             return;

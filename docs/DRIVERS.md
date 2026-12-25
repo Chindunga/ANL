@@ -240,7 +240,7 @@ display list changes. The driver checks four times a second, clears the event, a
   it until devd runs (at most 30 s after start, then it mirrors), so devd decides it too.
 - The user can switch an output's role: `display <output> extend|left|right|above|below|mirror|dark`
   (`left`, `above` and `below` place the extended output on that side of the primary one; `extend` and
-  `right` to its right). The kernel sends devd
+  `right` to its right; `by <pixels>` after it moves the output along that edge). The kernel sends devd
   `displayset display<N> <role>`; devd keeps the choice for monitors connected to that output later and
   answers at once (`bind display<N> <role>` or `none`). The driver, which checks for new answers about the
   outputs it shows, carries it out. Leaving extend shrinks the desktop back. `display` lists the outputs,

@@ -352,7 +352,7 @@ fn extend(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     // Three extended outputs: one left of the primary, one above it, one right of the one above.
     {
         use aurora_gfx::desktop::Out;
-        let outs = [Out { w: 1024, h: 768, side: Side::Left, of: 0, id: 0 }, Out { w: 800, h: 600, side: Side::Above, of: 0, id: 0 }, Out { w: 640, h: 480, side: Side::Right, of: 2, id: 0 }];
+        let outs = [Out { w: 1024, h: 768, side: Side::Left, of: 0, id: 0, along: 0 }, Out { w: 800, h: 600, side: Side::Above, of: 0, id: 0, along: 0 }, Out { w: 640, h: 480, side: Side::Right, of: 2, id: 0, along: 0 }];
         check(d.set_outputs(&outs).is_ok(), "three extended outputs are accepted");
         d.render();
         check(d.back().w == 1280 + 1024 + 800 + 640, &format!("the canvas holds all four outputs side by side ({})", d.back().w));
@@ -362,12 +362,29 @@ fn extend(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
         d.handle(Event::Pointer { x: -500, y: -300 }, s);
         check(d.cursor.0 >= -1024 && (d.cursor.1 >= 0 || d.cursor.0 >= 0), &format!("the pointer stays off the gap above the left output ({:?})", d.cursor));
         save(d.back(), "extended-three");
-        let bad_outs = [Out { w: 1024, h: 768, side: Side::Left, of: 0, id: 0 }, Out { w: 800, h: 600, side: Side::Left, of: 0, id: 0 }];
+        let bad_outs = [Out { w: 1024, h: 768, side: Side::Left, of: 0, id: 0, along: 0 }, Out { w: 800, h: 600, side: Side::Left, of: 0, id: 0, along: 0 }];
         check(d.set_outputs(&bad_outs).is_err() && d.outputs().len() == 3, "an output that would overlap another is refused, and nothing changes");
-        check(d.set_outputs(&[Out { w: 800, h: 600, side: Side::Right, of: 2, id: 0 }]).is_err(), "an output beside a later one is refused");
+        check(d.set_outputs(&[Out { w: 800, h: 600, side: Side::Right, of: 2, id: 0, along: 0 }]).is_err(), "an output beside a later one is refused");
+        // Moved along the edge it touches.
+        let slid = |side, along| Out { w: 800, h: 600, side, of: 0, id: 0, along };
+        d.set_outputs(&[slid(Side::Right, 300), slid(Side::Above, -200)]).unwrap();
+        d.render();
+        check(d.bounds() == (-200, -600, 2080, 900), &format!("outputs stand part-way along an edge ({:?})", d.bounds()));
+        d.handle(Event::Pointer { x: 1270, y: 100 }, s);
+        d.handle(Event::Pointer { x: 1500, y: 100 }, s);
+        check(d.cursor.0 < 1280 || d.cursor.1 >= 300, &format!("the pointer stays off the gap above it ({:?})", d.cursor));
+        d.handle(Event::Pointer { x: 1500, y: 850 }, s);
+        check(d.cursor == (1500, 850), &format!("the pointer reaches its lower end, below the primary's ({:?})", d.cursor));
+        let ti = d.wins.iter().position(|w| w.app == aurora_gfx::App::Terminal).unwrap();
+        d.wins[ti].r.x = 1000.0; d.wins[ti].r.y = 350.0;
+        d.comp.recompose_all();
+        d.render();
+        save(d.back(), "extended-along");
+        d.set_outputs(&[slid(Side::Right, 5000)]).unwrap();
+        check(d.bounds().3 == 800 - 64 + 600, &format!("an output moved too far still touches ({:?})", d.bounds()));
         // Named outputs: a window on output B (right of A, which is above the primary) goes with B when A goes.
-        let a = Out { w: 1024, h: 768, side: Side::Above, of: 0, id: 1 };
-        let b = Out { w: 800, h: 600, side: Side::Right, of: 1, id: 2 };
+        let a = Out { w: 1024, h: 768, side: Side::Above, of: 0, id: 1, along: 0 };
+        let b = Out { w: 800, h: 600, side: Side::Right, of: 1, id: 2, along: 0 };
         d.set_outputs(&[a, b]).unwrap();
         let ti = d.wins.iter().position(|w| w.app == aurora_gfx::App::Terminal).unwrap();
         d.wins[ti].r.x = 1150.0; d.wins[ti].r.y = -600.0;

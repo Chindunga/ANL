@@ -74,6 +74,28 @@ impl Side {
         let b = match (self, of) { (Side::Right, 0) => "extend", (Side::Right, _) => "extend-right", (Side::Left, _) => "extend-left", (Side::Above, _) => "extend-above", (Side::Below, _) => "extend-below" };
         if of == 0 { alloc::string::String::from(b) } else { alloc::format!("{}-{}", b, of) }
     }
+    /// A role with how far the output is moved along the edge it touches (`Out::along`): `extend-left-2-p200` is
+    /// 200 pixels down, `extend-above-m200` 200 pixels left. At most 4 digits, and never 0.
+    pub fn parse_role_along(r: &str) -> Option<(Side, u8, i16)> {
+        let (base, along) = match r.rsplit_once('-') {
+            Some((b, t)) if t.len() > 1 && t.len() <= 5 && (t.starts_with('p') || t.starts_with('m')) && t[1..].bytes().all(|c| c.is_ascii_digit()) => {
+                let v: i16 = t[1..].parse().ok().filter(|v| *v != 0)?;
+                (b, if t.starts_with('m') { -v } else { v })
+            }
+            _ => (r, 0),
+        };
+        Side::parse_role(base).map(|(s, of)| (s, of, along))
+    }
+    /// The inverse of `parse_role_along`.
+    pub fn role_along(self, of: u8, along: i16) -> alloc::string::String {
+        let r = self.role_of(of);
+        match along { 0 => r, a => alloc::format!("{}-{}{}", r, if a < 0 { 'm' } else { 'p' }, a.unsigned_abs()) }
+    }
+    /// How an output moved along its edge reads after its place: " and 200 down" ("" when it is not).
+    pub fn along_words(self, along: i16) -> alloc::string::String {
+        let to = match (self, along < 0) { (Side::Right | Side::Left, false) => "down", (Side::Right | Side::Left, true) => "up", (_, false) => "right", (_, true) => "left" };
+        if along == 0 { alloc::string::String::new() } else { alloc::format!(" and {} {}", along.unsigned_abs(), to) }
+    }
     /// How it reads in a sentence: "right of", "left of", "above", "below".
     pub fn words(self) -> &'static str { match self { Side::Right => "right of", Side::Left => "left of", Side::Above => "above", Side::Below => "below" } }
     /// Desktop origin of a `w2` x `h2` output on this side of a `w` x `h` primary output.
@@ -493,6 +515,11 @@ mod tests {
         assert_eq!(Side::parse_role("extend-left-0"), None);
         assert_eq!(Side::parse_role("extend-left-16"), None);
         assert_eq!(Side::parse_role("mirror"), None);
+        for (r, want) in [("extend", Some((Side::Right, 0, 0))), ("extend-p200", Some((Side::Right, 0, 200))), ("extend-above-2-m64", Some((Side::Above, 2, -64))), ("extend-right-15-p9999", Some((Side::Right, 15, 9999))),
+            ("extend-p0", None), ("extend-p", None), ("extend-p12345", None), ("extend-p-5", None), ("extend-p5-p5", None), ("mirror-p5", None), ("extend-right-p5", None), ("p5", None)] {
+            assert_eq!(Side::parse_role_along(r), want, "{r}");
+            if let Some((s, of, a)) = want { assert_eq!(s.role_along(of, a), r); }
+        }
         for (s, of) in [(Side::Right, 0), (Side::Left, 0), (Side::Below, 3), (Side::Right, 15), (Side::Above, 1)] {
             let r = s.role_of(of);
             assert!(r.len() <= 15, "{r}");

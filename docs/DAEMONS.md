@@ -157,7 +157,8 @@ the port daemons itself.
      comes before the table for monitors connected to that output later, except that a monitor too small
      is still left dark. The roles are `extend` (right of the primary output), `extend-left`, `extend-above`,
      `extend-below`, `mirror` and `dark`, and `<extend role>-<n>` (`extend-right-1`, `extend-above-2`)
-     beside extended output n (`display 2 right of 1`). Up to three outputs extend the desktop. devd keeps the choices in `/etc/aura/displays`: the kernel's file service lets devd (and only
+     beside extended output n (`display 2 right of 1`), either with `-p<pixels>` or `-m<pixels>` when moved along
+     the edge (`display 2 right by 200`). Up to three outputs extend the desktop. devd keeps the choices in `/etc/aura/displays`: the kernel's file service lets devd (and only
      it) open that file, and devd path-limits itself to it, as logd does with the services log. Monitors
      found at start-up are offered to devd too. See
      DRIVERS.md, virtio-gpu. Tested in the `monitors` suite.

@@ -45,9 +45,9 @@ pub struct Screen {
 pub static SCREEN: crate::klock::Mutex<Screen> = crate::klock::Mutex::new(Screen { damage: None, regions: Damage::new(0, 0), reset: false, owner: 0, flushes: 0, announced: false, phys: 0, w: 0, h: 0, stride: 0 });
 
 /// An extended output (docs/GRAPHICS.md): the driver output it is on, the size it shows, and where it stands:
-/// on `side` (`aurora_gfx::compositor::Side`) of output `of` (0 the primary).
+/// on `side` (`aurora_gfx::compositor::Side`) of output `of` (0 the primary), moved `along` pixels along that edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ExtOut { pub out: u8, pub w: u32, pub h: u32, pub side: u8, pub of: u8 }
+pub struct ExtOut { pub out: u8, pub w: u32, pub h: u32, pub side: u8, pub of: u8, pub along: i16 }
 /// The extended outputs, in the order the desktop places them (an output after the one it stands beside).
 /// Each shows its own column of the RAM screen buffer right of the primary output, in this order, so together
 /// they are at most `stride - w` wide.
@@ -58,11 +58,11 @@ pub fn ext_w() -> usize { without_interrupts(|| EXTS.lock().iter().map(|e| e.w a
 /// The outputs as the desktop takes them (`Out.of` counts in the list: 1 the first extended output).
 pub fn desk_outs(list: &[ExtOut]) -> Vec<aurora_gfx::desktop::Out> {
     list.iter().map(|e| aurora_gfx::desktop::Out { w: e.w as usize, h: e.h as usize, side: aurora_gfx::compositor::Side::from_u8(e.side),
-        of: if e.of == 0 { 0 } else { list.iter().position(|x| x.out == e.of).map_or(u8::MAX, |k| k as u8 + 1) }, id: e.out }).collect()
+        of: if e.of == 0 { 0 } else { list.iter().position(|x| x.out == e.of).map_or(u8::MAX, |k| k as u8 + 1) }, id: e.out, along: e.along }).collect()
 }
 /// The same for deskipc `Outputs`.
-pub fn desk_list() -> Vec<(u32, u32, u8, u8, u8)> {
-    desk_outs(&exts()).iter().map(|o| (o.w as u32, o.h as u32, o.side.as_u8(), o.of, o.id)).collect()
+pub fn desk_list() -> Vec<(u32, u32, u8, u8, u8, i32)> {
+    desk_outs(&exts()).iter().map(|o| (o.w as u32, o.h as u32, o.side.as_u8(), o.of, o.id, o.along as i32)).collect()
 }
 /// Where `list` stands beside a primary `w` x `h` output (Err: why it cannot).
 pub fn place(w: usize, h: usize, list: &[ExtOut]) -> Result<Vec<aurora_gfx::compositor::Part>, String> {

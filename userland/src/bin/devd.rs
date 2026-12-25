@@ -27,12 +27,17 @@ const CHOICES: &str = "/etc/aura/displays";
 const ROLES: [&str; 6] = ["extend", "extend-left", "extend-above", "extend-below", "mirror", "dark"];
 
 /// A display role: one of `ROLES`, or one that extends the desktop beside another output (`extend-left-2`,
-/// `extend-right-2`: a side, then the output, 1 to 15; at most 15 characters, as the kernel takes driver names).
+/// `extend-right-2`: a side, then the output, 1 to 15), either moved along the edge (`extend-p200`,
+/// `extend-above-2-m64`: right or down, left or up; 1 to 4 digits). At most 24 characters, as the kernel takes names.
 fn role_of(r: &str) -> Option<String> {
-    if ROLES.contains(&r) { return Some(String::from(r)); }
-    let (b, n) = r.rsplit_once('-')?;
-    let n: u8 = (n.len() <= 2 && n.bytes().all(|c| c.is_ascii_digit())).then(|| n.parse().ok()).flatten()?;
-    ((1..16).contains(&n) && ["extend-right", "extend-left", "extend-above", "extend-below"].contains(&b)).then(|| String::from(r))
+    let digits = |t: &str, most: usize| (t.len() <= most && t.bytes().all(|c| c.is_ascii_digit())).then(|| t.parse::<u16>().ok()).flatten().filter(|v| *v != 0);
+    let placed = |r: &str| ROLES.contains(&r)
+        || r.rsplit_once('-').is_some_and(|(b, n)| digits(n, 2).is_some_and(|n| n < 16) && ["extend-right", "extend-left", "extend-above", "extend-below"].contains(&b));
+    let good = match r.rsplit_once('-').and_then(|(b, t)| Some((b, t.strip_prefix(['p', 'm'])?))) {
+        Some((b, t)) => digits(t, 4).is_some() && b.starts_with("extend") && placed(b),
+        None => placed(r),
+    };
+    good.then(|| String::from(r))
 }
 
 /// The choices saved before a restart.

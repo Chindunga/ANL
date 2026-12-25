@@ -1866,7 +1866,15 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     Ok(m) => out.push(format!("{}display: {}", style::OK, m)),
                     Err(e) => out.push(err(name, e)),
                 },
-                _ => out.push(err(name, "usage: display [status | mode <width>x<height> | mode auto | <output> extend|left|right|above|below [of <output>]|mirror|dark]")),
+                // Moved along the edge it touches: `display 2 right by 200`, `display 2 above of 1 by -100`.
+                [n, side, rest @ .., "by", v] if n.parse::<u32>().is_ok() && v.parse::<i32>().is_ok() && matches!(rest, [] | ["of", _]) => {
+                    let of = match rest { [_, m] => format!("-of-{}", m), _ => String::new() };
+                    match self.host.display_output(n.parse().unwrap_or(0), &format!("{}{}-by-{}", side, of, v)) {
+                        Ok(m) => out.push(format!("{}display: {}", style::OK, m)),
+                        Err(e) => out.push(err(name, e)),
+                    }
+                }
+                _ => out.push(err(name, "usage: display [status | mode <width>x<height> | mode auto | <output> extend|left|right|above|below [of <output>] [by <pixels>]|mirror|dark]")),
             },
             SERIAL if !matches!(a.first().copied(), None | Some("status")) && !c.admin => out.push(err(name, "only the admin can use the serial port")),
             SERIAL => out.extend(self.host.serial(a)),

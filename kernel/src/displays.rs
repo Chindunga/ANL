@@ -57,23 +57,23 @@ pub(crate) fn sync_displays(devd: Option<u32>, now_ms: u64, primary: (usize, usi
         let key = format!("display{}", i);
         let before = video::exts();
         let mine = before.iter().find(|x| x.out as usize == i).copied();
-        let place_words = |side: Side, of: u8| if of == 0 { format!("{} the primary output", side.words()) } else { format!("{} output {}", side.words(), of) };
+        let place_words = |side: Side, of: u8, along: i16| format!("{} {}{}", side.words(), if of == 0 { String::from("the primary output") } else { format!("output {}", of) }, side.along_words(along));
         let answer = match udrv::take_match(&key) {
             Some(Some(n)) if n == "mirror" => { klog!("[ ok ] display: output {} mirrors the desktop (chosen by devd)", i); 2 }
-            Some(Some(n)) if Side::parse_role(&n).is_some() => {
-                let (side, of) = Side::parse_role(&n).unwrap_or((Side::Right, 0));
+            Some(Some(n)) if Side::parse_role_along(&n).is_some() => {
+                let (side, of, along) = Side::parse_role_along(&n).unwrap_or((Side::Right, 0, 0));
                 let (mw, mh) = udrv::DISPLAYS.lock().size[i];
-                let want = video::ExtOut { out: i as u8, w: mw as u32, h: (mh as u32).min(primary.1 as u32), side: side.as_u8(), of };
+                let want = video::ExtOut { out: i as u8, w: mw as u32, h: (mh as u32).min(primary.1 as u32), side: side.as_u8(), of, along };
                 match fit_extended(primary, stride, &before, want) {
                     Err(why) => { klog!("[ ok ] display: output {} mirrors the desktop (devd chose extend, but {})", i, why); 2 }
                     Ok((list, got)) => {
-                        let at = place_words(Side::from_u8(got.side), got.of);
+                        let at = place_words(Side::from_u8(got.side), got.of, got.along);
                         match mine {
                             Some(m) if m == got => klog!("[ ok ] display: output {} keeps extending the desktop", i),
                             Some(_) => klog!("[ ok ] display: output {} now extends the desktop {} (chosen by devd)", i, at),
                             None => klog!("[ ok ] display: output {} extends the desktop ({}x{} {}; chosen by devd)", i, got.w, got.h, at),
                         }
-                        if got.of != of || got.side != side.as_u8() { klog!("[ ok ] display: output {} stands {} instead of {}", i, at, place_words(side, of)); }
+                        if got.of != of || got.side != side.as_u8() { klog!("[ ok ] display: output {} stands {} instead of {}", i, at, place_words(side, of, along)); }
                         if mine != Some(got) || video::exts() != list { set_extended(primary, &before, list); change = true; }
                         4
                     }
@@ -184,7 +184,7 @@ pub(crate) fn display_call(set: Option<(u32, &str)>) -> Result<Vec<String>, Stri
             for i in 1..16 {
                 if d.role[i] == 0 { continue; }
                 let (w, h) = d.size[i];
-                let at = match x.iter().find(|e| e.out as usize == i) { Some(e) if d.role[i] == 3 => format!(", {}x{} {} output {}", e.w, e.h, Side::from_u8(e.side).words(), e.of), _ => String::new() };
+                let at = match x.iter().find(|e| e.out as usize == i) { Some(e) if d.role[i] == 3 => format!(", {}x{} {} output {}{}", e.w, e.h, Side::from_u8(e.side).words(), e.of, Side::from_u8(e.side).along_words(e.along)), _ => String::new() };
                 out.push(format!("output {}  {}x{}  {}{}", i, w, h, names[d.role[i] as usize], at));
             }
             Ok(out)
@@ -192,14 +192,19 @@ pub(crate) fn display_call(set: Option<(u32, &str)>) -> Result<Vec<String>, Stri
         Some((n, role)) => {
             if n == 0 { return Err(String::from("output 0 is the primary output; it always shows the desktop")); }
             // `left`, `right`, `above` and `below` extend the desktop on that side of the primary output
-            // (`extend` is right), and `<side>-of-<m>` on that side of output m.
+            // (`extend` is right), and `<side>-of-<m>` on that side of output m; `-by-<n>` moves it n pixels along
+            // the edge.
+            let (role, along) = match role.split_once("-by-") {
+                Some((r, v)) => (r, v.parse::<i16>().ok().filter(|v| (-9999..=9999).contains(v)).ok_or_else(|| format!("{} is not a number of pixels (-9999 to 9999)", v))?),
+                None => (role, 0),
+            };
             let (word, of) = match role.split_once("-of-") { Some((w, m)) => (w, m.parse::<u8>().map_err(|_| format!("{} is not an output number", m))?), None => (role, 0) };
             let side = match word { "right" | "extend" => Some(Side::Right), "left" => Some(Side::Left), "above" => Some(Side::Above), "below" => Some(Side::Below), _ => None };
             if of as u32 == n { return Err(format!("output {} cannot stand beside itself", n)); }
             if of >= 16 { return Err(format!("no output {}", of)); }
             let made;
-            let role = match side { Some(s) => { made = s.role_of(of); made.as_str() } None if of == 0 => role, None => return Err(format!("{} is not a side (left, right, above, below)", word)) };
-            if Side::parse_role(role).is_none() && !["mirror", "dark"].contains(&role) { return Err(format!("{} is not a display role (extend, left, right, above, below, mirror, dark; <side> of <output>)", role)); }
+            let role = match side { Some(s) => { made = s.role_along(of, along); made.as_str() } None if of == 0 && along == 0 => role, None => return Err(format!("{} is not a side (left, right, above, below)", word)) };
+            if Side::parse_role_along(role).is_none() && !["mirror", "dark"].contains(&role) { return Err(format!("{} is not a display role (extend, left, right, above, below, mirror, dark; <side> of <output>, <side> by <pixels>)", role)); }
             let i = n as usize;
             if i >= 16 || udrv::DISPLAYS.lock().role[i] == 0 { return Err(format!("no monitor on output {}; `display` lists them", n)); }
             let devd = proc::init_service("devd").ok_or_else(|| String::from("devd is not running; it keeps display roles"))?;
