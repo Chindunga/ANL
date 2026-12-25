@@ -177,7 +177,7 @@ to init:   ready                      a supervised service says it is up (ready 
            restore <n>                a service asks for entry n of its saved state
            status | start <unit> | stop <unit> | activate <endpoint> | restart <unit>
                                       control (not from supervised services)
-           shutdown | exit <pid>      the kernel only
+           shutdown | exit <pid> | session <uid> | session-end <uid>   the kernel only
 from init: granted <endpoint> <pid>   the owner's pid, to the client
            refused <endpoint> <why>   why: no-such-endpoint, unknown-client, not-permitted, unavailable, busy
            client <endpoint> <pid>    to the owner: the client that was granted

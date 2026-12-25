@@ -1529,13 +1529,16 @@ pub fn end_init() -> bool {
 }
 
 /// Ends every process of `uid` (the services of a service manager that died), returns how many.
-pub fn end_uid(uid: u32) -> usize {
+pub fn end_uid(uid: u32) -> usize { end_where(&|t| t.uid == uid) }
+/// Ends the processes `parent` started.
+pub fn end_children(parent: u32) -> usize { if parent == 0 { 0 } else { end_where(&|t| t.parent == parent) } }
+fn end_where(which: &dyn Fn(&Task) -> bool) -> usize {
     without_interrupts(|| {
         let mut lock = SCHED.lock(); let s = &mut *lock;
         let now = TICKS.load(Ordering::Relaxed);
         let mut groups = Vec::new();
         for t in s.tasks.iter_mut().flatten() {
-            if t.uid == uid && t.pid != 0 && !t.idle && !t.thread && t.state != State::Dead {
+            if which(t) && t.pid != 0 && !t.idle && !t.thread && t.state != State::Dead {
                 t.state = State::Dead; t.code = -9; t.died = now;
                 groups.push(t.pid);
             }

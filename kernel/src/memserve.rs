@@ -52,6 +52,7 @@ fn start(name: &str, file: Option<&[u8]>, uid: u32, user: &str) -> Result<u32, E
         serial::write_line(&format!("proc: spawned {} pid {} uid {} (by initd)", name, pid, uid));
         return Ok(pid);
     }
+    if let Some(uid) = name.strip_prefix("agentd-") { return agents::start(uid); }
     let Some((_, img)) = PROGRAMS.iter().find(|(n, _)| *n == name) else { return Err(Errno::Srch) };
     let pid = proc::spawn_held(name, verified(name, img).map_err(|_| Errno::Acces)?, uid, user).map_err(|_| Errno::NoMem)?;
     serial::write_line(&format!("proc: spawned {} pid {} uid {} (by a program)", name, pid, uid));

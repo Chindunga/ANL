@@ -1,5 +1,5 @@
-//! agentd - the per-user service manager (after the per-user launchd on macOS). The user's shell starts it
-//! at sign-in, as that user. It runs the units in `~/Library/LaunchAgents` with the same supervisor core as
+//! agentd - the per-user service manager (after the per-user launchd on macOS). initd starts it at
+//! sign-in, as that user, and again if it crashes. It runs the units in `~/Library/LaunchAgents` with the same supervisor core as
 //! initd (dependencies, readiness, health checks, restart policies and loop detection, limits, crash
 //! history, saved state), as the user's own processes: it can do nothing the user could not.
 //!
@@ -184,9 +184,11 @@ fn serve(init: &mut Init<Agent>, h: u32) -> After {
 
 fn main() -> i32 {
     heap_init();
-    let mut ab = [0u8; 512];
-    let home = String::from(arg_block(args_into(&mut ab)).0.next().unwrap_or(""));
-    if !home.starts_with('/') { say("agentd: started without a home folder; ending\n"); return 2; }
+    // Whose it is: every answer starts with the folder, the account, its home and whether it is an admin.
+    let mut head = [0u8; 1024];
+    let n = call(&[0xFF], &mut head).min(head.len());
+    let home = String::from(core::str::from_utf8(&head[..n]).unwrap_or("").split('\n').nth(2).unwrap_or(""));
+    if home.len() < 2 || !home.starts_with('/') { say("agentd: started for an account without a home folder; ending\n"); return 0; }
     let name = alloc::format!("agentd.{}", uid());
     // One per user: a second copy finds the name taken.
     let listener = match sock_listen(&name, false) { Ok(l) => l, Err(_) => return 0 };

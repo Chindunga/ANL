@@ -828,10 +828,10 @@ Not yet for TLS: TLS 1.2 servers; RSA certificates for web servers (pinned `ipps
 trust store with public authorities (release images ship it empty); TLS in system services.
 
 Not yet (rest of §10.1):
-- Wi-Fi;
+- a Wi-Fi driver for a real chip (the station itself runs over a simulated radio);
 - a fuzzer run on the host against netd's configuration of smoltcp;
-- throughput: frames move between the adapter's driver and netd once per pass of the kernel's main loop (65 KB/s
-  in QEMU).
+- throughput: about 1.1 MB/s over one TCP connection in QEMU (`net.tcp.down`), since frames move between the
+  adapter's driver and netd only at a few points of the kernel's main loop.
 
 ## Phase 5, §10.2: IPC and service contracts
 
@@ -877,7 +877,7 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   child's or the caller's CPU time, memory (heap and mappings) or kept system-call groups. initd sets a unit's
   `[limits]` before its first instruction. The three daemons run with 16 MiB and `console`, `memory`, `ipc`.
   Units can now pass `args`.
-- **Per-user service management.** `agentd`, started by each person's shell, runs `~/Library/LaunchAgents` as
+- **Per-user service management.** `agentd`, which initd starts for each person signed in and starts again if it crashes, runs `~/Library/LaunchAgents` as
   that person with the same core. It is reached privately through `agentd.<uid>` by the `agents` tool.
 - **Logs and crash history.** Each unit keeps its last 8 exits with reasons, plus start and restart counts.
   State changes still go to `/var/log/services.log`.
@@ -898,7 +898,6 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
 
 Not yet:
 - no desktop panel for services (the terminal and the Task Manager's process list only);
-- agentd starts with the shell rather than with the session;
 - health checks prove the message loop runs, not that the work is correct.
 
 ## Phase 5, §10.4: Power management

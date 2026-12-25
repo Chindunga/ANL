@@ -19,6 +19,7 @@ mod displays;
 mod host;
 mod console;
 mod calls;
+mod agents;
 mod rootfs;
 mod storplug;
 mod early;
@@ -569,7 +570,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         elev: VecDeque::new(), elev_refused: Vec::new(), account_ids: Vec::new(), parked_shells: Vec::new(), switch: None };
     if cfg!(feature = "test-accounts") {
         match start_shell(&mut session) {
-            Some(pid) => klog!("[ ok ] Aura Shell ready in user mode (/bin/aush pid {}, ring 3), session {}  -  type `calls` in Terminal", pid, user),
+            Some(pid) => { agents::signed_in(session.s.me.uid, &session.s.me.name, pid); klog!("[ ok ] Aura Shell ready in user mode (/bin/aush pid {}, ring 3), session {}  -  type `calls` in Terminal", pid, user) }
             None => klog!("[warn] Aura Shell running in the kernel (user-mode shell failed to start)"),
         }
     }

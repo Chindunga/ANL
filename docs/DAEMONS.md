@@ -42,7 +42,7 @@ the port daemons itself.
 | Domain | Authority | Supervised by | The kernel keeps | State |
 |---|---|---|---|---|
 | Services and processes | initd (pid 1) | the kernel (restarts initd, at most 3 a minute) | spawn, exit notices, limits | One authority |
-| A person's own services | agentd, one per person | that person's shell (`aush`) | — | Started by the shell, not by initd (per-user, as macOS launchd's per-user domain) |
+| A person's own services | agentd, one per person | **initd**, for each person signed in | who is signed in; it starts agentd under the person's account when initd asks | **One authority under initd** (per user, as macOS launchd's per-user domain) |
 | Power: sleep, wake, policy, device runtime power | powerd | **initd** (unit `powerd`) | ACPI S3 and the RTC alarm, the providers that carry out powerd's requests, the fallback policy while powerd is absent | **One authority under initd** |
 | Notifications between services | notifyd | initd | — | One authority |
 | System settings: host name, locale, time zone | configd | initd | a copy of what configd last applied (`config`), the defaults until it is up | **One authority under initd** |

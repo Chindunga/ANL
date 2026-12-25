@@ -2323,7 +2323,7 @@ def services_smoke():
         n = q.mark(); q.run("services status cpuhog", r"out:\s+unit cpuhog"); require(r"code -24", n)
         n = q.mark(); q.run("services status stasher", r"out:\s+saved\s+1 state entry")
         n = q.mark(); q.run("services status nobody", r"initd has no unit named nobody")
-        # Per-user services: the shell started agentd for this person; it runs ~/Library/LaunchAgents as them.
+        # Per-user services: initd started agentd for this person; it runs ~/Library/LaunchAgents as them.
         q.run("nest ~/Library"); q.run("nest ~/Library/LaunchAgents")
         q.run("put ~/Library/LaunchAgents/mine.toml [service]", r"wrote")
         for l in ["name = 'mine'", "exec = 'svctest'", "args = ['stash']", "[restart]", "backoff = 'fixed'", "base_ms = 200"]:
@@ -2335,6 +2335,24 @@ def services_smoke():
         n = q.mark(); q.run("run agents status mine", r"unit mine"); require(r"saved\s+1 state entry", n); require(r"exited with code 3", n)
         n = q.mark(); q.run("run agents stop mine", r"asked agentd to stop mine")
         n = q.mark(); q.run("run agents", r"mine\s+stopped")
+        # initd supervises it: a crash brings it back, with the units; after `quit` it stays away.
+        n = q.mark(); q.run("run agents", r"agentd \d+ for uid 1\d\d\d: 1 unit")
+        first = require(r"agentd (\d+) for uid 1\d\d\d: 1 unit", n).group(1)
+        n = q.mark(); q.run(f"kill {first}")
+        require(rf"initd: \[\d+ ms\] agentd of uid 1\d\d\d: ended \(-?\d+\); again in 500 ms", n)
+        again = require(r"proc: spawned agentd pid (\d+) uid 1\d\d\d \(by initd\)", n).group(1)
+        ended = int(require(r"initd: \[(\d+) ms\] agentd of uid 1\d\d\d: ended", n).group(1))
+        back = int(require(r"initd: \[(\d+) ms\] agentd of uid 1\d\d\d: started", n).group(1))
+        if back - ended < 500:
+            raise RuntimeError(f"agentd was started again after {back - ended} ms, not 500")
+        require(r"svctest\[\d+\]: stash: run 1", n, 30)
+        n = q.mark(); q.run("run agents", rf"agentd {again} for uid 1\d\d\d: 1 unit")
+        # Nobody but initd starts one for an account.
+        n = q.mark(); q.run("run agentd-1001"); time.sleep(1)
+        if re.search(r"proc: spawned agentd", log()[n:]):
+            raise RuntimeError("a person's program started agentd for an account by name")
+        n = q.mark(); q.run("run agents quit", r"agentd: stopping every unit, then ending")
+        require(r"agentd of uid 1\d\d\d: ended by its person; not started again", n, 30)
         if re.search(r"out: [^\n]*(echod\[|initd:)", log()):
             raise RuntimeError("service output reached the user's terminal")
         if re.search(r"no exit notices", log()):

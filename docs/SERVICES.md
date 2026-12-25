@@ -181,11 +181,18 @@ is back.
 
 ## Per-user services (agentd)
 
-Every person's shell starts `agentd`, the per-user service manager, as that person, at sign-in. It runs the
+initd starts `agentd`, the per-user service manager, for each person who signs in, as that person. It runs the
 units in `~/Library/LaunchAgents` (16 at most) with the same supervisor core as initd: dependencies,
 readiness, health checks, restart policies and loop detection, limits, crash history and saved state.
 Its services are ordinary processes of that person: they can do nothing the person could not. Units
 there are user units whatever their `scope` says; initd refuses `scope = "user"` units and agentd system ones.
+
+The kernel knows the sessions and tells initd of them (`session <uid>`, `session-end <uid>`). initd has no
+rights to act for people: it asks for `agentd-<uid>`, which the kernel starts under that account, and only while
+the person has a session. An agentd that crashes is started again after 0.5 s, then 1, 2 and 4 s; at the fifth
+failure within a minute it is left stopped until the next sign-in, and after `run agents quit` too. Its services
+end with it. It goes on through a `services reload`; the new initd takes over when it ends. When the session ends,
+the kernel ends agentd and what it started.
 
 There is one agentd per person: it listens on the private name `agentd.<uid>`, which only that person and
 the admin can reach, and a second copy finds the name taken and ends. The kernel lets agentd, a system
@@ -281,8 +288,7 @@ clients). Users still cannot message the system account, so these serve services
 - Timers count from initd's start (uptime), not wall-clock times or calendar
   expressions; a run missed while the machine was asleep or off is not caught up.
 - Saved state lives in initd (or agentd) memory only: a `services reload`, a crash of initd or signing out
-  loses it. agentd starts with the shell, not with the session, so a person who never opens the shell has
-  no per-user services yet.
+  loses it.
 - Health checks are a ping over the mailbox, so they show that the service's message loop runs, not that it
   does its work correctly.
 - Emulation only, not physical hardware.

@@ -462,7 +462,9 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
             let plain = !path || (j.name.starts_with('/') && !j.name.split('/').any(|p| p == ".." || p == ".") && !j.name.contains("//"));
             let ok = plain && !base.is_empty() && base != "aush" && base != "initd" && base.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || (path && c == b'.'));
             // A port daemon is started by initd alone, by name, never exec'd into another process.
-            let port = INIT_PORTS.contains(&base);
+            // So is a person's service manager (`agents::start`).
+            let agent = base.starts_with("agentd-");
+            let port = agent || INIT_PORTS.contains(&base);
             if !ok { Errno::Inval.ret() } else if port && (path || j.kind == 20 || !is_init(j.pid) || !init_managed()) { Errno::Perm.ret() } else {
                 let image = if path {
                     match filer(j.pid, &j.name, j.uid, &j.user, FileOp::Exec) {
@@ -490,8 +492,9 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                             if let Some(c) = find(&mut s.tasks, pid) {
                                 if let Some((declared, name)) = app { c.declared = if c.app { c.declared & declared } else { declared }; c.app = true; c.appname = name; }
                                 // A service the kernel marked (a port daemon) keeps the priority it was given.
-                                if !c.service { c.prio = j.prio; c.nice = j.nice; }
-                                c.parent = j.pid; c.pgid = pg; c.sid = sd; c.allow = al & c.allow; c.strict = st || c.strict; if vl.is_some() { c.veil = vl; }
+                                // A person's service manager runs like their programs, in a session of its own.
+                                if !c.service && !agent { c.prio = j.prio; c.nice = j.nice; }
+                                c.parent = j.pid; (c.pgid, c.sid) = if agent { (pid, pid) } else { (pg, sd) }; c.allow = al & c.allow; c.strict = st || c.strict; if vl.is_some() { c.veil = vl; }
                                 add_reach(&mut c.reach, rc);
                                 c.args = core::mem::take(&mut j.data);
                                 // SPAWN_STOPPED: it waits for SIGCONT, so the parent can set its limits first.

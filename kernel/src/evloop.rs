@@ -41,6 +41,7 @@ pub(crate) fn run(mut desk: Desk, con: &mut Console, media: intel_media::Topolog
         passes::shell(con, &mut out);
         desk.deliver(con, &mut out);
         passes::init(con);
+        agents::pass(con);
         passes::hardware_events(con);
         passes::shutdown(con);
         if !desk.locked() && !con.queue.is_empty() && proc::waiting_input(con.shell) {

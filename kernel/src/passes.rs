@@ -127,11 +127,13 @@ pub(crate) fn network(con: &mut Console) {
 pub(crate) fn shell(con: &mut Console, out: &mut Outbox) {
     // User-mode shell: hand it typed lines and serve its calls.
     if con.shell != u32::MAX && !proc::alive(con.shell) {
+        agents::shell_changed(con.shell, u32::MAX);
         con.shell = u32::MAX;
         let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
         if con.shell_restarts.allow(now_ms) {
             SHELL_RESTARTS.fetch_add(1, Ordering::Relaxed);
-            if start_shell(con).is_some() {
+            if let Some(pid) = start_shell(con) {
+                agents::shell_changed(u32::MAX, pid);
                 out.print(alloc::vec![format!("{}Aura Shell restarted", aurora_gfx::provider::style::DIM)]);
             }
         } else if !SHELL_GAVE_UP.swap(true, Ordering::Relaxed) {

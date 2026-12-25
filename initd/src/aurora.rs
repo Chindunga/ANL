@@ -120,6 +120,9 @@ pub enum Request<'a> {
     Restore(usize),
     /// Kernel only: stop everything and exit.
     Shutdown,
+    /// Kernel only: person `uid` signed in, so their service manager (agentd) runs from now on; or their session ended.
+    Session(u32),
+    SessionEnd(u32),
     /// Kernel only: a child ended (the pid is informative; init reaps any).
     ChildExit,
 }
@@ -135,7 +138,7 @@ impl Request<'_> {
     }
     /// Requests only the kernel (pid 0) may make.
     pub fn is_kernel(&self) -> bool {
-        matches!(self, Request::Shutdown | Request::ChildExit)
+        matches!(self, Request::Shutdown | Request::ChildExit | Request::Session(_) | Request::SessionEnd(_))
     }
 }
 
@@ -157,6 +160,8 @@ pub fn decode(msg: &[u8]) -> Option<Request<'_>> {
         "restart" if named(arg) => Some(Request::Restart(arg)),
         "shutdown" if arg.is_empty() => Some(Request::Shutdown),
         "exit" if arg.parse::<u32>().is_ok() => Some(Request::ChildExit),
+        "session" => arg.parse().ok().map(Request::Session),
+        "session-end" => arg.parse().ok().map(Request::SessionEnd),
         "pong" if arg.is_empty() => Some(Request::Pong),
         "stash" if !arg.is_empty() => {
             let (k, v) = arg.split_once(' ').unwrap_or((arg, ""));
@@ -377,9 +382,28 @@ pub struct Init<S: Sys> {
     seen: Vec<State>,
     /// Units to start again once their `restart` stop has finished.
     restarts: Vec<String>,
+    /// The people signed in, each with their own service manager (agentd).
+    people: Vec<Person>,
     /// Shutting down: no unit starts again; init exits when all have stopped.
     stopping: bool,
 }
+
+/// Someone signed in and their agentd, which init keeps running. It is no unit: the kernel starts it under the
+/// person's account, and it outlives a reload of init (the next init hears of the person when it ends).
+struct Person {
+    uid: u32,
+    pid: Option<Pid>,
+    /// When it is started (again).
+    due: Option<u64>,
+    /// When it ended by itself lately.
+    failed: Vec<u64>,
+}
+
+/// An agentd that ends this often within [`AGENT_WINDOW_MS`] stays stopped until the next sign-in.
+const AGENT_FAILS: usize = 5;
+const AGENT_WINDOW_MS: u64 = 60_000;
+/// The wait before it is started again: doubled each time.
+const AGENT_BACKOFF_MS: u64 = 500;
 
 impl<S: Sys> Init<S> {
     /// Validates the units for Aurora and builds the dependency graph.
@@ -395,7 +419,7 @@ impl<S: Sys> Init<S> {
         }
         let sup = Supervisor::new(units).map_err(|e| alloc::vec![format!("units: {:?}", e)])?;
         let seen = sup.states();
-        Ok(Init { sup, plat: AuroraPlatform { sys }, seen, restarts: Vec::new(), stopping: false })
+        Ok(Init { sup, plat: AuroraPlatform { sys }, seen, restarts: Vec::new(), people: Vec::new(), stopping: false })
     }
 
     /// The services' saved state from the manager before this one ([`Sys::keep`]). Call before [`Init::boot`].
@@ -421,6 +445,39 @@ impl<S: Sys> Init<S> {
         self.journal();
         let table = self.table();
         self.plat.sys.report(&table);
+    }
+
+    /// Starts each person's agentd that is due.
+    fn agents(&mut self) {
+        let now = self.plat.sys.now_ms();
+        for k in 0..self.people.len() {
+            if self.people[k].due.is_none_or(|t| t > now) {
+                continue;
+            }
+            let uid = self.people[k].uid;
+            self.people[k].due = None;
+            match self.plat.sys.spawn(&format!("agentd-{}", uid)) {
+                Ok(pid) => {
+                    self.people[k].pid = Some(pid);
+                    self.plat.sys.log(&format!("initd: [{} ms] agentd of uid {}: started (pid {})", now, uid, pid));
+                }
+                Err(e) => self.agent_failed(k, &format!("not started: {}", e)),
+            }
+        }
+    }
+
+    /// Person `k`'s agentd ended, or did not start: it is due again after a while, unless it fails too often.
+    fn agent_failed(&mut self, k: usize, why: &str) {
+        let now = self.plat.sys.now_ms();
+        let p = &mut self.people[k];
+        p.pid = None;
+        p.failed.retain(|t| now.saturating_sub(*t) < AGENT_WINDOW_MS);
+        p.failed.push(now);
+        let wait = AGENT_BACKOFF_MS << (p.failed.len() - 1);
+        p.due = (p.failed.len() < AGENT_FAILS).then_some(now + wait);
+        let next = if p.due.is_some() { format!("again in {} ms", wait) } else { String::from("failed too often; left stopped until the next sign-in") };
+        let line = format!("initd: [{} ms] agentd of uid {}: {}; {}", now, p.uid, why, next);
+        self.plat.sys.log(&line);
     }
 
     /// Is `pid` a process init started and still tracks?
@@ -458,6 +515,20 @@ impl<S: Sys> Init<S> {
             Request::ChildExit => return,
             Request::Shutdown => {
                 self.begin_shutdown();
+                return;
+            }
+            Request::Session(uid) => {
+                let now = self.plat.sys.now_ms();
+                match self.people.iter_mut().find(|p| p.uid == uid) {
+                    Some(p) if p.pid.is_some() => {}
+                    Some(p) => (p.due, p.failed) = (Some(now), Vec::new()),
+                    None => self.people.push(Person { uid, pid: None, due: Some(now), failed: Vec::new() }),
+                }
+                self.agents();
+                return;
+            }
+            Request::SessionEnd(uid) => {
+                self.people.retain(|p| p.uid != uid);
                 return;
             }
             Request::Restart(n) => {
@@ -560,11 +631,21 @@ impl<S: Sys> Init<S> {
     /// message or until the next deadline (at most [`POLL_MS`]).
     pub fn step(&mut self) {
         while let Some((pid, code)) = self.plat.sys.reap() {
-            self.sup.handle(Event::Exited { pid, code: exit_code(code) }, &mut self.plat);
+            match self.people.iter().position(|p| p.pid == Some(pid)) {
+                // It ends well only when its person says so (`agents quit`).
+                Some(k) if code == 0 => {
+                    self.people[k].pid = None;
+                    let line = format!("initd: agentd of uid {}: ended by its person; not started again", self.people[k].uid);
+                    self.plat.sys.log(&line);
+                }
+                Some(k) => self.agent_failed(k, &format!("ended ({})", code)),
+                None => self.sup.handle(Event::Exited { pid, code: exit_code(code) }, &mut self.plat),
+            }
         }
         if self.stopping {
             self.stop_leaves();
         } else {
+            self.agents();
             // A `restart` starts the unit again once its old process is gone.
             let ready: Vec<String> =
                 self.restarts.iter().filter(|n| self.sup.state_of(n) == Some(State::Stopped)).cloned().collect();
@@ -579,7 +660,8 @@ impl<S: Sys> Init<S> {
             return;
         }
         let now = self.plat.sys.now_ms();
-        let timeout = self.sup.next_wakeup().map_or(POLL_MS, |t| t.saturating_sub(now).min(POLL_MS));
+        let due = self.people.iter().filter_map(|p| p.due).min();
+        let timeout = self.sup.next_wakeup().into_iter().chain(due).min().map_or(POLL_MS, |t| t.saturating_sub(now).min(POLL_MS));
         let mut buf = [0u8; MSG_MAX];
         if let Some((from, n)) = self.plat.sys.recv(&mut buf, timeout) {
             self.message(from, &buf[..n.min(MSG_MAX)]);
@@ -890,6 +972,52 @@ mod tests {
         init.message(nosy, b"version");
         init.message(4242, b"version");
         assert_eq!(init.plat.sys.sent, vec![(nosy, format!("svc {}", SVC_VERSION)), (4242, format!("svc {}", SVC_VERSION))]);
+    }
+
+    #[test]
+    fn each_person_has_an_agentd_that_is_started_again() {
+        let mut init = Init::new(units(&[NOSY]), Fake::default()).unwrap();
+        init.boot();
+        let starts = |i: &Init<Fake>| i.plat.sys.spawned.iter().filter(|s| s.0.starts_with("agentd")).cloned().collect::<Vec<_>>();
+        init.message(4242, b"session 1001");
+        assert!(starts(&init).is_empty(), "only the kernel says who signed in");
+        init.message(0, b"session 1001");
+        init.message(0, b"session 1002");
+        init.message(0, b"session 1001");
+        let s = starts(&init);
+        assert_eq!(s.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["agentd-1001", "agentd-1002"]);
+        // One crashes: it is back after half a second, not sooner. The other quit, and stays away.
+        init.plat.sys.exits.extend([(s[0].1, -11), (s[1].1, 0)]);
+        init.step();
+        assert_eq!(starts(&init).len(), 2);
+        init.plat.sys.now = 500;
+        init.step();
+        assert_eq!(starts(&init).last().unwrap().0, "agentd-1001");
+        // It keeps crashing: given up, until its person signs in again.
+        for _ in 0..8 {
+            if let Some(p) = init.people[0].pid { init.plat.sys.exits.push_back((p, -11)); }
+            init.step();
+            init.plat.sys.now += 5_000;
+            init.step();
+        }
+        let n = starts(&init).len();
+        assert_eq!((n, init.people[0].pid, init.people[0].due), (2 + 4, None, None));
+        init.message(0, b"session 1001");
+        assert_eq!(starts(&init).len(), n + 1);
+        // The session is over: its end is no failure.
+        init.message(0, b"session-end 1001");
+        let p = starts(&init).last().unwrap().1;
+        init.plat.sys.exits.push_back((p, -9));
+        init.plat.sys.now += 60_000;
+        init.step();
+        assert_eq!(starts(&init).len(), n + 1);
+        // Init stops without waiting for them: they outlive a reload.
+        init.message(0, b"session 1003");
+        let nosy = pid(&init, "nosy");
+        init.message(0, b"shutdown");
+        init.plat.sys.exits.push_back((nosy, -9));
+        init.step();
+        assert!(init.finished() && !init.plat.sys.killed.contains(&starts(&init).last().unwrap().1));
     }
 
     #[test]

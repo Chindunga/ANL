@@ -338,6 +338,7 @@ impl Provider for Console {
             *PARKED.lock() = self.parked_shells.iter().map(|(u, pid, _)| (*u, self.s.accounts.iter().find(|a| a.uid == *u).map(|a| a.name.clone()).unwrap_or_default(), *pid)).collect();
             sync_parked();
             self.switch = Some(before);
+            agents::signed_in(uid, &name, self.shell);
             return Ok(());
         }
         // No switch: the previous person's key goes (it was only kept for the sign-in).
@@ -345,6 +346,7 @@ impl Provider for Console {
         if uid != before { self.queue.clear(); self.drop_prompts(); }
         if self.shell != u32::MAX { proc::set_user(self.shell, uid, &name); }
         else { self.shell_restarts = apppkg::Restarts::new(SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS); SHELL_GAVE_UP.store(false, Ordering::Relaxed); start_shell(self); }
+        agents::signed_in(uid, &name, self.shell);
         // The shell's next call starts in the new user's home.
         if uid != before { self.fresh_cwd = true; }
         Ok(())

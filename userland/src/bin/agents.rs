@@ -38,7 +38,7 @@ fn main() -> i32 {
     let name = core::str::from_utf8(&name[..k]).unwrap_or("");
     let h = match sock_connect(name) {
         Ok(h) => h,
-        Err(_) => { say("agents: agentd is not running (your shell starts it when you sign in)\n"); return 1; }
+        Err(_) => { say("agents: agentd is not running (initd starts it when you sign in)\n"); return 1; }
     };
     let mut out = [0u8; 128];
     let m = body.len().min(out.len() - 1);
