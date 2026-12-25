@@ -3,7 +3,7 @@
 use crate::canvas::{mix, Canvas, Color};
 use crate::desktop::{App, Rect};
 use crate::icons::{self, AppIcon};
-use crate::provider::TaskSnapshot;
+use crate::provider::{ServiceRow, TaskSnapshot};
 use crate::text::{Face, Fonts};
 use crate::theme::*;
 use alloc::{format, string::String, vec::Vec};
@@ -17,13 +17,15 @@ const HISTORY: usize = 60;
 const WINDOW_MS: u64 = HISTORY as u64 * SAMPLE_MS;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub enum View { #[default] Windows, Processes, Performance }
+pub enum View { #[default] Windows, Processes, Performance, Services }
 
 impl View {
-    pub const ALL: [Self; 3] = [Self::Windows, Self::Processes, Self::Performance];
+    pub const ALL: [Self; 4] = [Self::Windows, Self::Processes, Self::Performance, Self::Services];
     pub fn label(self) -> &'static str {
-        match self { Self::Windows => "Windows", Self::Processes => "Processes", Self::Performance => "Performance" }
+        match self { Self::Windows => "Windows", Self::Processes => "Processes", Self::Performance => "Performance", Self::Services => "Services" }
     }
+    /// Rows of text rather than cards.
+    pub fn rows(self) -> bool { matches!(self, Self::Processes | Self::Services) }
     pub fn next(self) -> Self { Self::ALL[(self as usize + 1) % Self::ALL.len()] }
     pub fn previous(self) -> Self { Self::ALL[(self as usize + Self::ALL.len() - 1) % Self::ALL.len()] }
 }
@@ -47,6 +49,11 @@ pub struct State {
     pub selected: Option<u32>,
     pub confirm: Option<u32>,
     pub message: String,
+    pub services: Vec<ServiceRow>,
+    /// The service selected, whether restarting it waits to be confirmed, and whether this person may.
+    pub service: Option<String>,
+    pub restart: bool,
+    pub admin: bool,
     pub snapshot: TaskSnapshot,
     history: Vec<Sample>,
     pub next_preview: u64,
@@ -69,13 +76,42 @@ impl State {
         }
     }
 
+    /// The services as they are now; a selected one that is gone is let go.
+    pub fn serve(&mut self, services: Vec<ServiceRow>) {
+        self.services = services;
+        if self.service.as_ref().is_some_and(|n| !self.services.iter().any(|s| s.name == *n)) { self.unselect(); }
+    }
+
+    pub fn unselect(&mut self) {
+        (self.selected, self.confirm) = (None, None);
+        (self.service, self.restart) = (None, false);
+        self.message.clear();
+    }
+
+    /// Rows in the list shown (`windows` cards in the view of windows).
+    pub fn count(&self, windows: usize) -> usize {
+        match self.view { View::Processes => self.snapshot.processes.len(), View::Services => self.services.len(), _ => windows }
+    }
+
+    /// Where the selected row is.
+    pub fn position(&self) -> Option<usize> {
+        match self.view {
+            View::Services => self.services.iter().position(|s| Some(&s.name) == self.service.as_ref()),
+            _ => self.snapshot.processes.iter().position(|r| Some(r.pid) == self.selected),
+        }
+    }
+
+    pub fn select(&mut self, row: usize) {
+        self.unselect();
+        if self.view == View::Services { self.service = self.services.get(row).map(|s| s.name.clone()); }
+        else { self.selected = self.snapshot.processes.get(row).map(|r| r.pid); }
+    }
+
     pub fn tab(&mut self, view: View) {
         self.view = view;
         self.page = 0;
         self.window = 0;
-        self.selected = None;
-        self.confirm = None;
-        self.message.clear();
+        self.unselect();
     }
 }
 
@@ -92,17 +128,19 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn new(w: f32, h: f32, processes: bool) -> Self {
+    pub fn new(w: f32, h: f32, rows: bool) -> Self {
         let graph = h >= 450.0;
         let (start, card_h) = if graph { (224.0, 151.0) } else { (100.0, 105.0) };
         let cols = if w >= 720.0 { 3 } else if w >= 440.0 { 2 } else { 1 };
         let space = h - 43.0 - start;
-        let capacity = if processes { (((space - 27.0) / ROW) as usize).max(1) }
+        let capacity = if rows { (((space - 27.0) / ROW) as usize).max(1) }
             else { (((space + GAP) / (card_h + GAP)) as usize).max(1) * cols };
         Self { w, h, cols, capacity, start, card_h, graph }
     }
     pub fn tabs(&self, view: View) -> Rect {
-        Rect::new(PAD + view as usize as f32 * 111.0, self.start - 45.0, 106.0, 33.0)
+        // Narrow windows squeeze the four.
+        let step = ((self.w - PAD * 2.0) / View::ALL.len() as f32).min(111.0);
+        Rect::new(PAD + view as usize as f32 * step, self.start - 45.0, step - 5.0, 33.0)
     }
     pub fn card(&self, i: usize) -> Rect {
         let cw = (self.w - PAD * 2.0 - (self.cols - 1) as f32 * GAP) / self.cols as f32;
@@ -312,7 +350,7 @@ fn preview(cv: &mut Canvas, src: &Canvas, r: Rect) {
 
 pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>], pal: &Pal, accent: Color) {
     let processes = s.view == View::Processes;
-    let l = Layout::new(cv.w as f32, cv.h as f32, processes);
+    let l = Layout::new(cv.w as f32, cv.h as f32, s.view.rows());
     let tint = mix(accent, pal.surface2, if pal.dark { 0.72 } else { 0.78 });
     cv.fill_rect(0, 0, cv.w as i32, cv.h as i32, pal.surface, 1.0);
     cv.fill_rect(0, 0, cv.w as i32, TITLE_H as i32, pal.surface2, 1.0);
@@ -324,17 +362,18 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
     for tab in View::ALL {
         chip(cv, f, l.tabs(tab), tab.label(), if s.view == tab { tint } else { pal.surface2 }, pal.ink);
     }
-    if l.w >= 690.0 {
+    if l.w >= 780.0 {
         f.draw_right(cv, Face::Regular, T_SMALL, l.w - PAD, l.start - 24.0,
             match s.view {
                 View::Processes => "Scheduler data · refreshed once a second",
                 View::Windows => "Live previews · select to switch or restore",
                 View::Performance => "Live history · sampled about once a second",
+                View::Services => "Kept running by initd",
             },
             pal.ink2, 1.0);
     }
     if s.view == View::Performance { performance(cv, f, &l, s, pal); return; }
-    let count = if processes { s.snapshot.processes.len() } else { windows.len() };
+    let count = s.count(windows.len());
     let page = l.page(s.page, count);
     let start = page * l.capacity;
     if processes {
@@ -363,6 +402,23 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
         let danger = mix(pal.surface2, ROSE, if s.confirm.is_some() { 0.34 } else { 0.19 });
         chip(cv, f, l.end(), if s.confirm.is_some() { "Confirm end" } else { "End process" },
             if can_end { danger } else { pal.surface2 }, if can_end { pal.ink } else { pal.ink3 });
+    } else if s.view == View::Services {
+        let cols = if l.w >= 650.0 { [0.0, 0.22, 0.38] } else { [0.0, 0.32, 0.52] };
+        for (label, at) in ["SERVICE", "STATE", "DETAILS"].into_iter().zip(cols) {
+            text(f, cv, PAD + 9.0 + (l.w - PAD * 2.0 - 18.0) * at, l.start + 15.0, label, pal.ink2);
+        }
+        for (i, u) in s.services.iter().skip(start).take(l.capacity).enumerate() {
+            let r = l.row(i);
+            let bg = if s.service.as_ref() == Some(&u.name) { tint } else { pal.surface2 };
+            cv.fill_rrect(r.x, r.y, r.w, r.h - 2.0, 7.0, if u.troubled() { mix(bg, ROSE, 0.19) } else { bg }, 1.0);
+            let room = ((r.w - 18.0) * (1.0 - cols[2]) / 7.0) as usize;
+            for (word, at) in [u.name.chars().take(16).collect::<String>(), u.state.chars().take(12).collect(), u.note.chars().take(room).collect()].iter().zip(cols) {
+                text(f, cv, r.x + 9.0 + (r.w - 18.0) * at, r.y + 17.0, word, pal.ink);
+            }
+        }
+        let ready = s.admin && s.service.is_some();
+        chip(cv, f, l.end(), if s.restart { "Confirm restart" } else { "Restart" },
+            if !ready { pal.surface2 } else if s.restart { mix(pal.surface2, ROSE, 0.34) } else { tint }, if ready { pal.ink } else { pal.ink3 });
     } else {
         for (i, win) in windows.iter().skip(start).take(l.capacity).enumerate() {
             let r = l.card(i);
@@ -386,7 +442,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
         }
     }
     if count == 0 {
-        text(f, cv, PAD + 5.0, l.start + 39.0, if processes { "No visible processes" } else { "No other open windows" }, pal.ink2);
+        text(f, cv, PAD + 5.0, l.start + 39.0, if processes { "No visible processes" } else if s.view == View::Services { "No report from the service manager" } else { "No other open windows" }, pal.ink2);
     }
     let pages = count.div_ceil(l.capacity).max(1);
     if pages > 1 {
@@ -397,8 +453,9 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
     }
     let summary = if !s.message.is_empty() && l.w >= 620.0 { s.message.clone() }
         else if s.confirm.is_some() { String::from("Confirm to end the process") }
+        else if s.restart { String::from("Confirm to restart the service") }
         else if pages > 1 { format!("Page {} of {}", page + 1, pages) }
-        else { format!("{} {}", count, if processes { "visible" } else { "open" }) };
+        else { format!("{} {}", count, if processes { "visible" } else if s.view == View::Services { "services" } else { "open" }) };
     text(f, cv, if pages > 1 { PAD + 163.0 } else { PAD }, l.h - 19.0, &summary, pal.ink2);
 }
 
@@ -432,6 +489,31 @@ mod tests {
         for i in 1..=80 { s.sample(TaskSnapshot::default(), i * 1000); }
         assert_eq!(s.history.len(), HISTORY);
         assert!(s.confirm.is_none() && s.selected.is_none());
+    }
+
+    #[test]
+    fn services_are_read_from_the_report_and_selected_by_name() {
+        let table = "netd         running (pid 26), 1 restart(s), last: exited with code 3\necho-d       idle\nweb          failed (restart loop)\nhealth degraded: web";
+        let rows = ServiceRow::parse(table);
+        let words: Vec<_> = rows.iter().map(|r| (r.name.as_str(), r.state.as_str(), r.note.as_str())).collect();
+        assert_eq!(words, [("netd", "running", "(pid 26), 1 restart(s), last: exited with code 3"), ("echo-d", "idle", ""), ("web", "failed", "(restart loop)")]);
+        assert!(rows[2].troubled() && !rows[1].troubled());
+        let mut s = State::default();
+        s.tab(View::Services);
+        s.serve(rows.clone());
+        s.select(2);
+        s.restart = true;
+        assert_eq!((s.count(9), s.position()), (3, Some(2)));
+        // The one before it goes: the selection stays on the service, not on the row.
+        s.serve(rows[1..].to_vec());
+        assert!(s.position() == Some(1) && s.restart);
+        s.serve(rows[..1].to_vec());
+        assert!(s.service.is_none() && !s.restart, "nothing to confirm for a service that is gone");
+        // The four tabs fit any window.
+        for w in [330.0, 480.0, 836.0] {
+            let last = Layout::new(w, 500.0, true).tabs(View::Services);
+            assert!(last.x + last.w <= w - PAD, "{}", w);
+        }
     }
 
     #[test]

@@ -178,6 +178,8 @@ impl Desk {
             let shell = req.pid == con.shell && req.token == 0;
             let fx = serve(con, req);
             if shell { let r = self.screen.shell_effects(fx, con); self.bump(r); }
+            // Reads that came while this one was served (a write commits to the disk) go before the rest.
+            reads(con);
         }
     }
 

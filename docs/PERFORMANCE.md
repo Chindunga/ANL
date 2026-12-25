@@ -72,9 +72,9 @@ emulation costs. They are not hardware numbers, and are meaningful only next to 
 | `net.udp.rtt` | 5.4 ms | 67 ms until 2026-12-24: see below |
 | `net.http` | 15 ms | A small HTTP request: connect, request, answer, close |
 | `net.tcp.down` | 1100 KB/s | 1 MiB over one TCP connection |
-| `mixed.read.idle` | 3.1 ms | A small file read through the system service, nothing else running (median of 40) |
-| `mixed.read.busy` | 12.1 ms | The same read while another process saves 4000-byte files without pause (median of 40) |
-| `mixed.read.worst` | 21.9 ms | The slowest of those 40 |
+| `mixed.read.idle` | 1.7 ms | A small file read through the system service, nothing else running (median of 40) |
+| `mixed.read.busy` | 6.3 ms | The same read while another process saves 4000-byte files without pause (median of 40). 8.8 ms until 2026-12-25: waiting reads are now served right after each write and between the slow phases of a pass, instead of in the next pass; what is left is the write under way |
+| `mixed.read.worst` | 10 to 17 ms | The slowest of those 40 |
 | `mixed.write` | 332 KB/s | What the writer stored meanwhile |
 
 ## What the measurements changed

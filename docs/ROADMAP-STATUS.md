@@ -897,7 +897,8 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
     - a person's own unit run by agentd: restarted twice with its state, then shown and stopped with `agents`.
 
 Not yet:
-- no desktop panel for services (the terminal and the Task Manager's process list only);
+- the desktop panel (Task Manager, Services) shows initd's units and restarts them; a person's own units, starting,
+  stopping and the details stay in the terminal;
 - health checks prove the message loop runs, not that the work is correct.
 
 ## Phase 5, §10.4: Power management

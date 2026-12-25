@@ -2,6 +2,8 @@
 
 ## Unreleased (after 0.11.0)
 
+- Task Manager: a Services tab lists the system services with their state, restarts and why each last ended. The admin restarts one there, after confirming.
+- Files: a program that reads while another saves waits about 30 % less (6.3 ms instead of 8.8 in QEMU). Reads that arrive during a write come right after it, not after the rest of the kernel's pass and its frame.
 - Services: initd now starts and supervises each person's own service manager, `agentd`, so a crash no longer leaves their services stopped until the next sign-in. Someone who takes over another person's shell gets theirs too, and signing out ends it with everything it started.
 - Kernel, DMA: AMD machines get the isolation Intel ones have. With an AMD IOMMU (AMD-Vi) each driver's device reaches only that driver's memory, and a device without a driver reaches none. A damaged IOMMU table now counts as an IOMMU that failed, so drivers stay off, where before it was treated as a machine without one. Tested in QEMU only.
 - Player: films with sound are smooth. The decoder's clock stood still while the desktop drew and then jumped, and it began 50 ms ahead, so each short clip lost two to five pictures at its start and after every slow frame. It now loses none or one.

@@ -179,6 +179,9 @@ endpoints, so their requests wait); a service that has failed (budget spent, res
 stops its hard dependents, which are marked `blocked`, never left half-connected, and start again once it
 is back.
 
+The Task Manager's Services tab shows the same table and refreshes it every second. Anyone may look; Restart
+(pressed twice, to confirm) works for the admin only, which the kernel checks again.
+
 ## Per-user services (agentd)
 
 initd starts `agentd`, the per-user service manager, for each person who signs in, as that person. It runs the

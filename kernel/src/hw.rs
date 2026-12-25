@@ -245,6 +245,7 @@ impl Hw {
             v.push(format!("  watchdog {} kernel stall(s), {} long wait(s), {} CPU stall(s)", crate::watchdog::SPINS.load(Relaxed), crate::watchdog::WAITS.load(Relaxed), crate::watchdog::AP_STALLS.load(Relaxed)));
             let (n, w, m) = (crate::proc::CALLS_TAKEN.load(Relaxed), crate::proc::CALL_WAIT_TICKS.load(Relaxed), crate::proc::CALL_WAIT_MAX.load(Relaxed));
             v.push(format!("  calls served while the desktop drew {}", crate::calls::BETWEEN.load(Relaxed)));
+            v.push(format!("  file reads served ahead of the queue {}", crate::calls::READ_AHEAD.load(Relaxed)));
             v.push(format!("  service calls {} taken, average {} ms from the call to being taken, longest {} ms", n, if n == 0 { 0 } else { w * 10 / n }, m * 10));
             let (phases, passes, longest, slow) = crate::watchdog::phase_times();
             let idle = phases.iter().find(|p| p.0 == "idle").map_or(0, |p| p.1);

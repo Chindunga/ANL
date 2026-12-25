@@ -1861,6 +1861,7 @@ impl Desktop {
         if self.locked.is_none() && self.idx(App::TaskManager).is_some_and(|i| !self.wins[i].min) {
             if now_ms >= self.tasks.next_sample {
                 self.tasks.sample(p.task_snapshot(), now_ms);
+                if self.tasks.view == TaskView::Services { self.tasks.admin = p.is_admin(); self.tasks.serve(p.services()); }
                 self.mark_content(App::TaskManager);
                 r = Redraw::Full;
             }
@@ -3454,9 +3455,24 @@ impl Desktop {
         let page = layout.page(self.tasks.page, count);
         self.tasks.page = layout.page(if next { page + 1 } else { page.saturating_sub(1) }, count);
         self.tasks.window = self.tasks.page * layout.capacity;
-        self.tasks.selected = None;
-        self.tasks.confirm = None;
-        self.tasks.message.clear();
+        self.tasks.unselect();
+    }
+
+    fn task_restart(&mut self, p: &mut dyn Provider) {
+        let Some(name) = self.tasks.service.clone().filter(|_| self.tasks.admin) else { return; };
+        self.tasks.restart = !self.tasks.restart;
+        if self.tasks.restart {
+            self.tasks.message = format!("Restart {}? Confirm to proceed.", name);
+            self.trace.push(format!("tasks: confirm restart {}", name));
+        } else {
+            self.trace.push(format!("tasks: restart {}", name));
+            self.tasks.message = match p.service_restart(&name) { Ok(_) => format!("Restarting {}", name), Err(e) => e };
+        }
+    }
+
+    /// What the button under a list does.
+    fn task_act(&mut self, p: &mut dyn Provider) {
+        if self.tasks.view == TaskView::Services { self.task_restart(p); } else { self.task_end(p); }
     }
 
     fn task_end(&mut self, p: &mut dyn Provider) {
@@ -3488,6 +3504,10 @@ impl Desktop {
         if view == TaskView::Processes {
             self.tasks.snapshot = p.task_snapshot();
             self.trace.push(format!("tasks: processes ({} visible)", self.tasks.snapshot.processes.len()));
+        } else if view == TaskView::Services {
+            self.tasks.admin = p.is_admin();
+            self.tasks.serve(p.services());
+            self.trace.push(format!("tasks: services ({} listed)", self.tasks.services.len()));
         } else {
             self.trace.push(String::from(if view == TaskView::Windows { "tasks: windows" } else { "tasks: performance" }));
         }
@@ -3495,22 +3515,20 @@ impl Desktop {
 
     fn task_click(&mut self, x: f32, y: f32, r: Rect, p: &mut dyn Provider) {
         let view = self.tasks.view;
-        let processes = view == TaskView::Processes;
-        let l = TaskLayout::new(r.w, r.h, processes);
+        let rows = view.rows();
+        let l = TaskLayout::new(r.w, r.h, rows);
         if let Some(tab) = TaskView::ALL.into_iter().find(|&tab| l.tabs(tab).contains(x, y)) {
             self.task_tab(tab, p);
         } else if view != TaskView::Performance {
             let apps = self.task_windows();
-            let count = if processes { self.tasks.snapshot.processes.len() } else { apps.len() };
+            let count = self.tasks.count(apps.len());
             let start = l.page(self.tasks.page, count) * l.capacity;
             if count > l.capacity && (l.page_button(false).contains(x, y) || l.page_button(true).contains(x, y)) {
                 self.task_page(&l, count, l.page_button(true).contains(x, y));
-            } else if processes {
-                if l.end().contains(x, y) { self.task_end(p); }
+            } else if rows {
+                if l.end().contains(x, y) { self.task_act(p); }
                 else if let Some(i) = (0..l.capacity).find(|&i| l.row(i).contains(x, y)) {
-                    self.tasks.selected = self.tasks.snapshot.processes.get(start + i).map(|r| r.pid);
-                    self.tasks.confirm = None;
-                    self.tasks.message.clear();
+                    self.tasks.select(start + i);
                 }
             } else if let Some(app) = apps.into_iter().skip(start).take(l.capacity).enumerate()
                 .find_map(|(i, app)| l.card(i).contains(x, y).then_some(app)) {
@@ -3524,35 +3542,31 @@ impl Desktop {
         let Some(i) = self.idx(App::TaskManager) else { return Redraw::None; };
         let r = self.wins[i].r;
         let view = self.tasks.view;
-        let processes = view == TaskView::Processes;
-        let l = TaskLayout::new(r.w, r.h, processes);
+        let rows = view.rows();
+        let l = TaskLayout::new(r.w, r.h, rows);
         let apps = self.task_windows();
         let s = &self.tasks;
-        let count = if processes { s.snapshot.processes.len() } else { apps.len() };
+        let count = s.count(apps.len());
         let start = l.page(s.page, count) * l.capacity;
         match k {
             Key::Tab => self.task_tab(view.next(), p),
             Key::BackTab => self.task_tab(view.previous(), p),
-            Key::Escape if s.confirm.is_some() => { self.tasks.confirm = None; self.tasks.message.clear(); }
+            Key::Escape if s.confirm.is_some() || s.restart => { self.tasks.confirm = None; self.tasks.restart = false; self.tasks.message.clear(); }
             Key::Escape => self.close(App::TaskManager),
             _ if view == TaskView::Performance => return Redraw::None,
             Key::PageUp | Key::PageDown => self.task_page(&l, count, k == Key::PageDown),
-            Key::Enter if processes => self.task_end(p),
+            Key::Enter if rows => self.task_act(p),
             Key::Enter => {
                 if let Some(&app) = apps.get(s.window.max(start).min(start + l.capacity - 1)) { self.task_select_window(app, p); }
             }
             Key::Left | Key::Right | Key::Up | Key::Down if count > 0 => {
-                let offset = if !processes && matches!(k, Key::Up | Key::Down) { l.cols } else { 1 };
-                let cur = if processes { s.snapshot.processes.iter().position(|r| Some(r.pid) == s.selected) }
+                let offset = if !rows && matches!(k, Key::Up | Key::Down) { l.cols } else { 1 };
+                let cur = if rows { s.position() }
                     else { Some(s.window.max(start).min(count - 1)) };
                 let next = cur.map_or(start, |n| if matches!(k, Key::Left | Key::Up) { n.saturating_sub(offset) }
                     else { (n + offset).min(count - 1) });
                 self.tasks.page = next / l.capacity;
-                if processes {
-                    self.tasks.selected = Some(self.tasks.snapshot.processes[next].pid);
-                    self.tasks.confirm = None;
-                    self.tasks.message.clear();
-                } else { self.tasks.window = next; }
+                if rows { self.tasks.select(next); } else { self.tasks.window = next; }
             }
             _ => return Redraw::None,
         }

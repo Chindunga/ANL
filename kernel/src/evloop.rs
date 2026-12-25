@@ -54,6 +54,7 @@ pub(crate) fn run(mut desk: Desk, con: &mut Console, media: intel_media::Topolog
         // Frames between the adapter and netd move between the slow phases too, not once a pass: a pass that draws
         // can take 100 ms or more, and the ACKs that pace a TCP sender would wait for it.
         net_between(con);
+        reads(con);
         memserve::pageins(&mut con.s);
         passes::storage(con, &mut watch, &mut out);
         desk.deliver(con, &mut out);
@@ -76,10 +77,12 @@ pub(crate) fn run(mut desk: Desk, con: &mut Console, media: intel_media::Topolog
         desk.sessions(con);
         watchdog::phase(watchdog::REDRAW);
         net_between(con);
+        reads(con);
         memserve::pageins(&mut con.s);
         desk.draw(con);
         watchdog::phase(watchdog::MEDIA);
         net_between(con);
+        reads(con);
         memserve::pageins(&mut con.s);
         desk.media(con);
     }

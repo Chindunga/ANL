@@ -1488,6 +1488,30 @@ def task_manager_smoke():
         else:
             raise RuntimeError("Performance did not render CPU, RAM, disk activity, and both rate traces")
         n = q.mark(); q.click(290, 250); require(r"tasks: windows", n)
+        # Services: everyone sees them; only the admin restarts one, after confirming.
+        n = q.mark(); q.click(135, 240); require(r"wm: focus Terminal", n)
+        n = q.mark(); q.run("services", r"out: [^\n]*Units \(as initd reports them\)"); require(r"out:     health ", n)
+        units = re.findall(r"out:\s+(\S+) ", log()[n:].split("Units (as initd reports them)")[1].split("out:     health ")[0])
+        def configd():
+            n = q.mark(); q.mon("sendkey ctrl-shift-esc"); require(r"wm: (focus|open) Task Manager", n)  # a new account closes it
+            n = q.mark(); q.click(628, 250); require(rf"tasks: services \({len(units)} listed\)", n)
+            for _ in range(units.index("configd") + 1):
+                q.mon("sendkey down", 0.25)
+            n = q.mark(); q.mon("sendkey ret"); time.sleep(1.5)
+            q.shot("task-manager-services")
+            return n
+        n = configd()
+        if re.search(r"tasks: (confirm )?restart", log()[n:]):
+            raise RuntimeError("someone who is not the admin was offered a restart")
+        n = q.mark(); q.click(135, 240); require(r"wm: focus Terminal", n)
+        q.run("become admin 0000", r"out: [^\n]*admin")
+        n = configd()
+        require(r"tasks: confirm restart configd", n)
+        if re.search(r"configd: running [^\n]*-> stopping", log()[n:]):
+            raise RuntimeError("the service restarted before it was confirmed")
+        n = q.mark(); q.click(970, 610); require(r"tasks: restart configd", n)
+        require(r"configd: \S[^\n]* -> running", n)
+        q.shot("task-manager-services-restarted")
     finally:
         q.quit()
 

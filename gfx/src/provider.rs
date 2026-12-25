@@ -97,6 +97,33 @@ pub struct HardwareSnapshot {
     pub ethernet: Option<(Option<u32>, u64, u64)>,
 }
 
+/// A system service, for the Task Manager.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServiceRow {
+    pub name: String,
+    /// One word: `running`, `idle` (started when asked for), `failed`, ...
+    pub state: String,
+    /// The rest of the report: the process, restarts, why it last ended.
+    pub note: String,
+}
+
+impl ServiceRow {
+    /// The rows of the service manager's table: a line for each unit (`name  state (more), more`), then one
+    /// about the health of all, which is left out.
+    pub fn parse(table: &str) -> Vec<ServiceRow> {
+        table.lines().filter_map(|l| {
+            let (name, rest) = l.split_once(' ')?;
+            let rest = rest.trim_start();
+            if name == "health" || rest.is_empty() { return None; }
+            let end = rest.find([' ', ',']).unwrap_or(rest.len());
+            let note = rest[end..].trim_start_matches([' ', ',']);
+            Some(ServiceRow { name: name.into(), state: rest[..end].into(), note: note.into() })
+        }).collect()
+    }
+    /// It should run and does not.
+    pub fn troubled(&self) -> bool { matches!(self.state.as_str(), "failed" | "blocked" | "backoff") }
+}
+
 #[derive(Default)]
 pub struct TaskSnapshot {
     pub system_cpu: Option<f32>,
@@ -257,6 +284,10 @@ pub trait Provider {
     /// Uses the current session's credentials, never an identity supplied by the UI.
     fn task_snapshot(&mut self) -> TaskSnapshot { TaskSnapshot::default() }
     fn task_end(&mut self, _pid: u32) -> Result<(), String> { Err(String::from("Ending processes is not available here")) }
+    /// The system services as the service manager last reported them.
+    fn services(&mut self) -> Vec<ServiceRow> { Vec::new() }
+    /// Restarts one, for an administrator.
+    fn service_restart(&mut self, _name: &str) -> Result<String, String> { Err(String::from("Restarting services is not available here")) }
 }
 
 /// Terminal line styles, encoded as a leading control character so plain

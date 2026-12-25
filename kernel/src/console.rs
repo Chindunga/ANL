@@ -95,6 +95,13 @@ impl Provider for Console {
         let c = self.s.cred();
         proc::end_from_desktop(pid, c.uid, c.admin, self.shell)
     }
+    fn services(&mut self) -> Vec<aurora_gfx::provider::ServiceRow> { aurora_gfx::provider::ServiceRow::parse(&proc::service_report()) }
+    fn service_restart(&mut self, name: &str) -> Result<String, String> {
+        // Asked by the desktop: the rights are the session's, as for `services restart`.
+        if !self.s.cred().admin { return Err(String::from("only the admin can control services")); }
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') { return Err(String::from("no such service")); }
+        aush::Host::service_control(&mut self.s.host, "restart", name)
+    }
     fn private_command(&self, line: &str) -> Option<&'static str> { aush::private_command(line) }
     fn perm_rows(&mut self) -> Vec<aurora_gfx::provider::PermRow> {
         use aurora_gfx::provider::{PermGroup, PermRow};

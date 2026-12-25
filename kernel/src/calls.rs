@@ -641,8 +641,7 @@ pub(crate) fn between_draws(con: &mut Console) {
     memserve::pageins(&mut con.s);
     memserve::programs(&mut con.s);
     proc::settle_exits();
-    let plain = |c: u8| matches!(c, sysabi::CALL_OPEN | sysabi::CALL_FREAD | sysabi::CALL_FWRITE | sysabi::CALL_CLOSE | sysabi::CALL_LIST | sysabi::CALL_STAT
-        | k::HERE | k::LOOK | k::READ | k::INFO | k::PUT | k::ADD);
+    let plain = |c: u8| is_read(c) || matches!(c, sysabi::CALL_FWRITE | k::PUT | k::ADD);
     for req in proc::take_calls_of(&plain, con.shell, 1) {
         BETWEEN.fetch_add(1, Ordering::Relaxed);
         let _ = serve(con, req);
@@ -650,6 +649,27 @@ pub(crate) fn between_draws(con: &mut Console) {
 }
 /// Calls served while the desktop worked on a command.
 pub(crate) static BETWEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Calls that only look at files (an open may also make one; the bytes come with later calls).
+fn is_read(c: u8) -> bool {
+    use aush::calls as k;
+    matches!(c, sysabi::CALL_OPEN | sysabi::CALL_FREAD | sysabi::CALL_CLOSE | sysabi::CALL_LIST | sysabi::CALL_STAT | k::HERE | k::LOOK | k::READ | k::INFO)
+}
+
+/// Reads served ahead of the queue at one point of the kernel loop, so that a program reading without pause leaves
+/// the rest of the pass its time.
+const READS_AHEAD: usize = 4;
+/// Reads served ahead of their turn since boot.
+pub(crate) static READ_AHEAD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Serves the file reads that are waiting: after each write and between the loop's slow phases. A read that arrived
+/// while a write was committed used to wait for the rest of that pass as well, a frame included.
+pub(crate) fn reads(con: &mut Console) {
+    for req in proc::take_calls_of(&is_read, con.shell, READS_AHEAD) {
+        READ_AHEAD.fetch_add(1, Ordering::Relaxed);
+        let _ = serve(con, req);
+    }
+}
 
 /// Between the kernel loop's slow phases: moves frames between the adapter and netd, and serves the programs'
 /// waiting network calls (open, send, receive, close), so a program sending call after call, and the ACKs that
