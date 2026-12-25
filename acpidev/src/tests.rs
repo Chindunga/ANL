@@ -16,7 +16,7 @@ fn eisa_ids_match_the_aml_encoding() {
 
 #[test]
 fn finds_and_reads_the_power_devices() {
-    let mut a = Acpi::load(&[POWER]);
+    let mut a = <Acpi>::load(&[POWER]);
     assert_eq!(a.loaded, 1, "{:?}", a.problems);
     let kinds: Vec<Kind> = a.devices().iter().map(|d| d.1).collect();
     for k in [Kind::Battery, Kind::Adapter, Kind::Lid, Kind::Fan, Kind::PowerButton, Kind::Zone] { assert!(kinds.contains(&k), "{:?} in {:?}", k, kinds); }
@@ -45,19 +45,19 @@ fn finds_and_reads_the_power_devices() {
 
 #[test]
 fn a_battery_behind_the_embedded_controller_is_not_trusted() {
-    let mut a = Acpi::load(&[POWER, EC]);
+    let mut a = <Acpi>::load(&[POWER, EC]);
     assert_eq!(a.loaded, 2, "{:?}", a.problems);
     let r = a.readings();
     let bat1 = r.batteries.iter().find(|d| d.name == "BAT1").expect("BAT1");
     assert_eq!(bat1.value, Value::NeedsHardware);
-    assert!(lines(&r).contains(&String::from("battery BAT1 needs the embedded controller (not read)")));
+    assert!(lines(&r).contains(&String::from("battery BAT1 needs hardware acpid may not use (not read)")));
     // The other battery still reads.
     assert!(matches!(r.batteries.iter().find(|d| d.name == "BAT0").unwrap().value, Value::Read(_)));
 }
 
 #[test]
 fn a_method_polling_hardware_costs_only_its_own_device() {
-    let mut a = Acpi::load(&[POWER, EC_POLL]);
+    let mut a = <Acpi>::load(&[POWER, EC_POLL]);
     let r = a.readings();
     assert_eq!(r.batteries.iter().find(|d| d.name == "BAT1").unwrap().value, Value::NeedsHardware);
     assert!(matches!(r.batteries.iter().find(|d| d.name == "BAT0").unwrap().value, Value::Read(_)));
@@ -71,7 +71,7 @@ fn bad_tables_are_refused_with_a_reason() {
     short.truncate(100);
     let mut other = POWER.to_vec();
     other[..4].copy_from_slice(b"FACP");
-    let a = Acpi::load(&[&bad, &short, &other, &[1, 2, 3]]);
+    let a = <Acpi>::load(&[&bad, &short, &other, &[1, 2, 3]]);
     assert_eq!(a.loaded, 0);
     assert_eq!(a.problems.len(), 4, "{:?}", a.problems);
     assert!(a.problems[0].contains("checksum"));
@@ -93,7 +93,7 @@ fn garbage_after_a_valid_header_does_not_panic() {
             t[4..8].copy_from_slice(&n.to_le_bytes());
             t[9] = 0;
             t[9] = 0u8.wrapping_sub(t.iter().fold(0u8, |a, &b| a.wrapping_add(b)));
-            let _ = Acpi::load(&[&t]).readings();
+            let _ = <Acpi>::load(&[&t]).readings();
         }
     }
 }
@@ -131,7 +131,7 @@ fn time_left_follows_the_rate() {
 #[test]
 fn the_hot_test_table_becomes_telemetry() {
     // scripts/mk-power-ssdt.py --hot: what the acpi QEMU suite runs with. acpid only reports; powerd decides.
-    let mut a = Acpi::load(&[include_bytes!("../testdata/power-hot-ssdt.aml")]);
+    let mut a = <Acpi>::load(&[include_bytes!("../testdata/power-hot-ssdt.aml")]);
     let r = a.readings();
     assert_eq!(r.zones.len(), 2);
     let recs = telemetry(&r);
@@ -253,4 +253,114 @@ fn the_deepest_nesting_fits_the_stack() {
             assert_eq!(e, aml::Error::Depth);
         }).unwrap().join().unwrap();
     }
+}
+
+/// An embedded controller that is strict about its protocol: a command only when it can take one, and only the two
+/// that read. `slow`: how many looks at its status each step takes. `dead`: it never answers.
+struct Controlled { ram: [u8; 256], events: Vec<u8>, slow: u32, dead: bool, busy: u32, want: Option<u8>, out: Option<u8>, reads: u32 }
+impl Controlled {
+    fn new() -> Controlled {
+        let mut ram = [0; 256];
+        ram[0x10..0x19].copy_from_slice(&[1, 0x10, 0x27, 0xA8, 0x61, 0x28, 0x2D, 0x50, 0xC3]);
+        ram[0x20] = 1;
+        Controlled { ram, events: Vec::new(), slow: 3, dead: false, busy: 0, want: None, out: None, reads: 0 }
+    }
+}
+impl ec::Ports for std::rc::Rc<core::cell::RefCell<Controlled>> {
+    fn status(&mut self) -> u8 {
+        let mut c = self.borrow_mut();
+        if c.dead { return 0x02; }
+        if c.busy > 0 { c.busy -= 1; return 0x02; }
+        c.out.is_some() as u8 | (!c.events.is_empty() as u8) << 5
+    }
+    fn command(&mut self, op: u8) {
+        let mut c = self.borrow_mut();
+        assert!(c.busy == 0 && c.out.is_none() && c.want.is_none());
+        match op { ec::READ => c.want = Some(op), ec::QUERY => { c.out = Some(if c.events.is_empty() { 0 } else { c.events.remove(0) }); } op => panic!("command {:#x}", op) }
+        c.busy = c.slow;
+    }
+    fn data(&mut self) -> u8 { let mut c = self.borrow_mut(); c.busy = 0; c.out.take().expect("no byte waits") }
+    fn send(&mut self, b: u8) {
+        let mut c = self.borrow_mut();
+        assert!(c.busy == 0 && c.want.take().is_some());
+        c.out = Some(c.ram[b as usize]);
+        c.busy = c.slow;
+        c.reads += 1;
+    }
+    fn pause(&mut self, _: u32) {}
+}
+const LAPTOP: &[u8] = include_bytes!("../testdata/ec.aml");
+
+#[test]
+fn a_laptop_battery_is_read_through_the_embedded_controller() {
+    let mut a = Acpi::load(&[LAPTOP]);
+    assert_eq!(a.problems, Vec::<String>::new());
+    assert_eq!(a.controller(), Some(Controller { data: 0x62, command: 0x66, gpe: Some(7) }));
+    let ec = std::rc::Rc::new(core::cell::RefCell::new(Controlled::new()));
+    // Before the ports are there, nothing behind them reads.
+    assert_eq!(a.readings().lids[0].value, Value::NeedsHardware);
+    a.connect(ec.clone());
+    let l = lines(&a.readings());
+    assert_eq!(l[0], "battery BAT1 50% discharging, 10.0 W, 25000/50000 mWh (design 50000), 11.5 V, about 2 h 30 min left");
+    assert_eq!(l[1], "lid LID1 open");
+    ec.borrow_mut().ram[0x20] = 0;
+    assert_eq!(a.readings().lids[0].value, Value::Read(false));
+}
+
+#[test]
+fn events_run_the_firmware_s_methods() {
+    let mut a = Acpi::load(&[LAPTOP]);
+    let ec = std::rc::Rc::new(core::cell::RefCell::new(Controlled::new()));
+    a.connect(ec.clone());
+    // 7 is the controller's, 0x15 has a method; 0x1B is there to wake the machine.
+    assert_eq!(a.events(), [7, 0x15]);
+    ec.borrow_mut().events = vec![0x17, 0x99, 0x20];
+    assert!(a.event(7));
+    assert_eq!(a.told(), ["LID1 0x80", "BAT1 0x80"]);
+    assert!(a.event(0x15) && !a.event(0x16));
+    assert_eq!(a.told(), ["BAT1 0x80"]);
+    // One that writes to the controller ends there.
+    ec.borrow_mut().events = vec![0x30];
+    let before = ec.borrow().ram;
+    assert!(a.event(7));
+    assert!(a.told().is_empty() && ec.borrow().ram == before);
+}
+
+#[test]
+fn a_controller_that_does_not_answer_is_left_alone() {
+    let mut a = Acpi::load(&[LAPTOP, POWER]);
+    let ec = std::rc::Rc::new(core::cell::RefCell::new(Controlled::new()));
+    ec.borrow_mut().dead = true;
+    a.connect(ec.clone());
+    let r = a.readings();
+    assert_eq!(r.batteries.iter().find(|d| d.name == "BAT1").unwrap().value, Value::NeedsHardware);
+    assert!(matches!(r.batteries.iter().find(|d| d.name == "BAT0").unwrap().value, Value::Read(_)));
+    assert_eq!(ec.borrow().reads, 0);
+    // It is tried again with the next readings.
+    ec.borrow_mut().dead = false;
+    assert_eq!(a.readings().lids.iter().find(|d| d.name == "LID1").unwrap().value, Value::Read(true));
+}
+
+#[path = "../../abi/acpiipc.rs"]
+#[allow(dead_code)]
+mod ipc;
+
+#[test]
+fn the_kernel_lets_acpid_only_read_the_controller() {
+    use ipc::{ec_write, EC_COMMAND, EC_DATA};
+    assert_eq!((ec::READ, ec::QUERY), (ipc::EC_READ, ipc::EC_QUERY));
+    for v in 0..=255 {
+        let want = match v { 0x80 => Some(true), 0x84 => Some(false), _ => None };
+        assert!([false, true].iter().all(|&r| ec_write(r, EC_COMMAND, v) == want));
+        // The data port takes the one byte after "read": which register.
+        assert_eq!((ec_write(true, EC_DATA, v), ec_write(false, EC_DATA, v)), (Some(false), None));
+        assert_eq!(ec_write(true, 0x64, v), None);
+    }
+}
+
+#[test]
+fn ports_come_from_a_resource_list() {
+    assert_eq!(ports(&[0x47, 1, 0x62, 0, 0x62, 0, 0, 1, 0x4B, 0x66, 0, 1, 0x79, 0, 0x47]), [0x62, 0x66]);
+    assert_eq!(ports(&[0x8A, 2, 0, 9, 9, 0x4B, 0x10, 0, 1]), [0x10]);
+    assert!(ports(&[0x8A, 0xFF, 0xFF]).is_empty() && ports(&[0x47, 1]).is_empty() && ports(&[]).is_empty());
 }

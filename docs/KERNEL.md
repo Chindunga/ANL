@@ -757,7 +757,7 @@ Player, or dropping the `Playback`, ends the process.
 
 ## ACPI events
 
-`kernel/src/acpi_events.rs` handles what ACPI can deliver without an AML interpreter. Readings that need AML (batteries,
+`kernel/src/acpi_events.rs` handles the ACPI events the kernel sees; the firmware's methods for them run in `acpid`. Readings that need AML (batteries,
 thermal zones, lids) come from the ring-3 `acpid` through `kernel/src/acpisvc.rs`; see
 [POWER.md](POWER.md). The kernel only copies the DSDT and SSDTs to it and keeps the lines it prints.
 
@@ -765,12 +765,13 @@ thermal zones, lids) come from the ring-3 `acpid` through `kernel/src/acpisvc.rs
   value, PM1 and GPE0 blocks and flags. If `SCI_EN` is clear the kernel writes the
   enable value to the SMI command port and waits for it. It then clears and enables
   `PWRBTN_EN` and `SLPBTN_EN` in PM1, unless the FADT says a button is a control-method
-  device (then it signals through a GPE the kernel cannot handle).
+  device (then it signals through a GPE, which is not handled yet).
   Boot line: `[ ok ] acpi: events on (SCI 9 polled, already in ACPI mode): power button; GPE0 64 bits at 0x620 (0 enabled by the firmware)`.
 - **Events.** Every pass of the desktop loop reads PM1 status and the enabled GPE0
   bits. The power button calls the same orderly power off as `power off` (initd stops its
   units, dependents first, the logs and disks are synced, then S5). The sleep button is
-  logged. A GPE has no `_Lxx`/`_Exx` method to run, so it is logged and disabled.
+  logged. A GPE is disabled, passed to `acpid`, which runs the firmware's method, and
+  enabled again; one without a method stays disabled ([POWER.md](POWER.md)).
   The SCI is polled rather than taken as an interrupt because the kernel programs no
   I/O APIC; latency is one pass of the loop.
 - **Devices.** The DSDT and every SSDT are scanned for thermal zones (`ThermalZoneOp`)

@@ -3658,8 +3658,8 @@ def acpi_events_smoke():
         # run.sh adds an SSDT (scripts/mk-power-ssdt.py) with one of each power device and fixed readings.
         # POWER_SSDT_HOT=1: a second zone (TZ01, 92.5 C) is above its passive point (85 C).
         require(r"\[ ok \] acpi: 2 thermal zones, 1 battery, 1 AC adapter, 1 lid, 1 fan, 1 power button device declared in the DSDT/SSDTs", 0, 30)
-        # Roadmap 9.3: the AML runs in acpid (no hardware access), never in the kernel.
-        require(r"\[ ok \] acpi: power devices read by acpid \(pid \d+, uid 907, console/memory/messages only, no hardware access\): 2 table\(s\)", 0, 30)
+        # Roadmap 9.3: the AML runs in acpid, never in the kernel.
+        require(r"\[ ok \] acpi: power devices read by acpid \(pid \d+, uid 907, console/memory/messages only, no hardware but the embedded controller\): 2 table\(s\)", 0, 30)
         require(r"\[ ok \] acpi: acpid loaded [12] of 2 table\(s\), [1-9]\d* power device\(s\)", 0, 30)
         # acpid runs under initd: started by its unit, the only reader of the AML; nobody else may start it.
         require(r"acpi: power devices read by acpid \(pid \d+[^\n]*\): 2 table\(s\), started by initd", 0, 30)
@@ -3782,6 +3782,57 @@ def acpi_events_smoke():
     finally:
         import shutil; shutil.copy(SER, "target/serial-acpi.log")
         if not off: q.quit()
+
+
+def ec_smoke():
+    """A laptop's embedded controller (scripts/qemu-patches/0003, acpidev/testdata/ec.asl): the battery and lid behind
+    it are read, its events reach the firmware's methods, and nothing is ever written to it."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"embedded controller workflow did not reach {pat!r}")
+        return m
+    disk = "target/ec-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("ec", args=["-device", "aurora-ec,id=ec", "-acpitable", "file=acpidev/testdata/ec.aml"], DISK=disk)
+    poke = lambda reg, v: q.mon(f"qom-set /machine/peripheral/ec poke {reg << 8 | v}", 0.2)
+    event = lambda n: q.mon(f"qom-set /machine/peripheral/ec event {n}", 0.2)
+    try:
+        require(r"\[ ok \] acpi: acpid loaded 3 of 3 table\(s\), 8 power device\(s\)", 0, 240)
+        require(r"\[ ok \] acpi: acpid may read the embedded controller at 0x62/0x66 \(it can change nothing there\)", 0, 30)
+        require(r"\[ ok \] acpi: the firmware has methods for events( \d+)* 7( \d+)*; acpid runs them", 0, 30)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        n = q.mark(); q.run("power status", r"out: [^\n]*acpi     battery BAT1 50% discharging, 10\.0 W, 25000/50000 mWh \(design 50000\), 11\.5 V, about 2 h 30 min left")
+        require(r"out: [^\n]*acpi     lid LID1 open", n, 10)
+        # The battery changes and the controller says so: its method (_Q20) runs, and the reading is new long before
+        # the next refresh (30 s).
+        n = q.mark(); poke(0x13, 0x30); poke(0x14, 0x75); event(0x20)
+        require(r"\[info\] acpi: GPE 7: acpid ran the firmware's method: BAT1 0x80", n, 5)
+        q.run("power status", r"out: [^\n]*acpi     battery BAT1 60% discharging, 10\.0 W, 30000/50000 mWh")
+        # A method that writes to the controller is refused there; two events at once are both taken.
+        n = q.mark(); event(0x30); event(0x20)
+        require(r"\[info\] acpi: GPE 7: acpid ran the firmware's method: BAT1 0x80", n, 5)
+        if "0x81" in log()[n:]: failures.append("ec: a method went on after its write to the controller was refused")
+        # The lid closes: powerd asks for sleep at once. It opens, the machine wakes, and events still come.
+        n = q.mark(); poke(0x20, 0); event(0x17)
+        require(r"\[info\] acpi: GPE 7: acpid ran the firmware's method: LID1 0x80", n, 5)
+        require(r"powerd: lid closed: asking for sleep", n, 10)
+        require(r"power: going to sleep \(ACPI S3\)", n, 30)
+        time.sleep(4); poke(0x20, 1); q.mon("system_wakeup", 1.0)
+        require(r"power: resumed from S3 after about \d+ s", n, 60)
+        require(r"\npower: awake after about", n, 30)
+        n = q.mark(); event(0x20)
+        require(r"\[info\] acpi: GPE 7: acpid ran the firmware's method: BAT1 0x80", n, 10)
+        misuse = q.mon("qom-get /machine/peripheral/ec misuse", 0.5)
+        if not re.search(r"\n0\r?\n", misuse): failures.append(f"ec: the controller saw commands it should not have: {misuse!r}")
+        if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("ec: [fail] in the serial log")
+    finally:
+        import shutil; shutil.copy(SER, "target/serial-ec.log")
+        q.quit()
 
 
 def iommu_smoke():
@@ -4825,6 +4876,11 @@ if os.environ.get("ONLY") == "iommu":
 if os.environ.get("ONLY") == "acpi":
     acpi_events_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("ACPI SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "ec":
+    ec_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("EC SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "elevation":

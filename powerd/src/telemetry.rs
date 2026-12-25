@@ -37,7 +37,8 @@ pub struct Store {
     pub rejected: u64,
     pub last_reject: Option<Reject>,
     /// Lid state in the previous set, to notice a close.
-    prev_lid: Option<bool>,
+    /// Each lid by its index: open or not when last read.
+    lids: Vec<(u8, bool)>,
     lid_closed_edge: bool,
     buttons: Vec<u8>,
 }
@@ -63,7 +64,7 @@ impl Store {
     pub fn new() -> Self { Self::default() }
     /// An empty store, for statics.
     pub const EMPTY: Store = Store { current: Vec::new(), pending: Vec::new(), pending_seq: None, set_at: None, last_seq: 0, sets: 0,
-        rejected: 0, last_reject: None, prev_lid: None, lid_closed_edge: false, buttons: Vec::new() };
+        rejected: 0, last_reject: None, lids: Vec::new(), lid_closed_edge: false, buttons: Vec::new() };
 
     /// One record. `seq` is the kernel's set sequence; `now` the receive time.
     pub fn record(&mut self, seq: u64, kind: u64, index: u8, flags: u64, at_ms: u64, payload: &[u8; wire::NAME], now: u64) -> Result<bool, Reject> {
@@ -96,16 +97,17 @@ impl Store {
         self.last_seq = seq;
         self.set_at = Some(now);
         self.sets += 1;
-        let lid = self.lid();
-        if self.prev_lid == Some(true) && lid == Some(false) { self.lid_closed_edge = true; }
-        if lid.is_some() { self.prev_lid = lid; }
+        // Each lid on its own: firmware can describe one that is not there, and that one never changes.
+        for r in &self.current {
+            let (Telemetry::Lid { open }, false) = (r.value, r.unreadable) else { continue };
+            match self.lids.iter_mut().find(|l| l.0 == r.index) {
+                Some(l) => { if l.1 && !open { self.lid_closed_edge = true; } l.1 = open; }
+                None => self.lids.push((r.index, open)),
+            }
+        }
     }
 
-    fn lid(&self) -> Option<bool> {
-        self.current.iter().find_map(|r| if let (Telemetry::Lid { open }, false) = (r.value, r.unreadable) { Some(open) } else { None })
-    }
-
-    /// True once after the lid went from open to closed.
+    /// True once after a lid went from open to closed.
     pub fn take_lid_closed(&mut self) -> bool { core::mem::take(&mut self.lid_closed_edge) }
     pub fn take_buttons(&mut self) -> Vec<u8> { core::mem::take(&mut self.buttons) }
 
@@ -144,7 +146,7 @@ impl Store {
                 s.temp_mc = Some(temp_mc); s.passive_mc = passive_mc; s.critical_mc = critical_mc; s.zone = Some(r.index);
             }
         }
-        s.lid_open = fresh.iter().find_map(|r| if let Telemetry::Lid { open } = r.value { Some(open) } else { None });
+        for r in &fresh { if let Telemetry::Lid { open } = r.value { s.lid_open = Some(open && s.lid_open != Some(false)); } }
         s
     }
 
@@ -243,6 +245,17 @@ mod tests {
         assert_eq!(set(&mut s, 4, &machine(), 5000), Err(Reject::OutOfOrder));
         let many = [Telemetry::Lid { open: true }; wire::TELE_SET_MAX + 1];
         assert_eq!(set(&mut s, 7, &many, 9000), Err(Reject::TooMany));
+    }
+    #[test] fn each_lid_counts_on_its_own() {
+        let lid = |open| Telemetry::Lid { open };
+        let mut s = Store::new();
+        set(&mut s, 1, &[lid(true), lid(true)], 1000).unwrap();
+        set(&mut s, 2, &[lid(true), lid(false)], 2000).unwrap();
+        assert!(s.take_lid_closed());
+        set(&mut s, 3, &[lid(false), lid(false)], 3000).unwrap();
+        assert!(s.take_lid_closed());
+        set(&mut s, 4, &[lid(true), lid(false)], 4000).unwrap();
+        assert!(!s.take_lid_closed());
     }
     #[test] fn lid_close_is_an_edge_and_buttons_are_events() {
         let mut s = Store::new();

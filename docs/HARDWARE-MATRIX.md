@@ -24,7 +24,7 @@ firmware quirks or power behaviour. The physical-hardware programme in
 | SMP (4 CPUs) | Tested (emulated) | `process`, `task-manager`, main boot 1 | TCG serialises CPUs; real contention untested |
 | ACPI tables, power button, GPEs | Tested (emulated) | `acpi` | |
 | ACPI S3 sleep/wake | Partially tested | main boot 4 | With this QEMU/OVMF pair the firmware cold-boots instead of resuming; recorded as `[limit]` |
-| Thermal, battery, AC adapter, lid, fan | Tested (QEMU) | `acpid` (ring 3, AML via `acpidev`) | QEMU declares none; the test SSDT adds one of each with fixed readings. Readings behind the embedded controller are reported as not read |
+| Thermal, battery, AC adapter, lid, fan | Tested (QEMU) | `acpid` (ring 3, AML via `acpidev`) | QEMU declares none; the test SSDT adds one of each with fixed readings. The `ec` suite adds an embedded controller with a battery and lid behind it. No laptop has been tried yet |
 | Intel VT-d IOMMU | Tested (emulated) | `iommu`, `hostile-driver` (`intel-iommu`) | One unit |
 | AMD-Vi IOMMU | Tested (emulated) | `iommu`, `hostile-driver` (`amd-iommu,dma-remap=on`) | No AMD machine tried |
 | TPM 2.0 (TIS) | Tested (emulated) | `attest`, `fde` (`tpm-tis` + swtpm) | CRB interface unsupported |
@@ -117,7 +117,7 @@ each category and saves `~/hwcheck-report.txt`:
 | usb | Host controllers found; devices enumerated | Plug a device in if none was enumerated |
 | network | Link up and an address | — |
 | audio | The HD Audio driver runs | A sound is heard (`player`) |
-| power | acpid's readings: PASS when every device was read and is in range (charge 0–100 %, temperature −20 to 120 C), FAIL when out of range | MANUAL when a reading needs the embedded controller |
+| power | acpid's readings: PASS when every device was read and is in range (charge 0–100 %, temperature −20 to 120 C), FAIL when out of range | MANUAL when a reading needs hardware acpid may not use |
 | suspend | S3 offered | Sleep with `power sleep 10`, then run again; lifecycle must still pass |
 
 Verdicts are PASS, FAIL, ABSENT (no such device) or MANUAL. The report names the machine by CPU model,

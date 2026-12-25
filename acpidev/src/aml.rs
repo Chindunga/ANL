@@ -10,7 +10,8 @@
 //!
 //! A mistake inside a `Device`, `Scope` or other block of a table loses the rest of that block, not the table.
 //!
-//! Left out: `Load` and `LoadTable` (they report failure), `_INI` methods, and what `Notify` would tell.
+//! Left out: `Load` and `LoadTable` (they report failure). Whoever loads the tables runs `_INI`, `_REG` and event
+//! methods, and looks at what `Notify` told ([`Aml::notified`]).
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
@@ -25,6 +26,8 @@ pub const DEPTH: u32 = 160;
 pub const SIZE_MAX: usize = 1 << 16;
 /// Most named objects.
 const NODES_MAX: usize = 1 << 16;
+/// Most `Notify` calls remembered until someone looks at them.
+const NOTIFIED_MAX: usize = 32;
 /// Most nesting of packages in packages.
 const PKG_DEPTH: u32 = 16;
 
@@ -104,6 +107,7 @@ impl Value {
     pub fn str(s: &str) -> Value { Value::Str(Self::bytes(s.as_bytes().to_vec())) }
     pub fn as_int(&self) -> Option<u64> { if let Value::Int(n) = self { Some(*n) } else { None } }
     pub fn as_str(&self) -> Option<String> { if let Value::Str(s) = self { Some(String::from_utf8_lossy(&s.borrow()).into_owned()) } else { None } }
+    pub fn as_bytes(&self) -> Option<Vec<u8>> { if let Value::Buf(b) = self { Some(b.borrow().clone()) } else { None } }
     /// The elements of a package.
     pub fn items(&self) -> Option<Vec<Value>> { if let Value::Pkg(p) = self { Some(p.0.borrow().clone()) } else { None } }
 }
@@ -249,6 +253,8 @@ pub struct Aml<H> {
     depth: u32,
     /// Hardware accesses refused so far.
     pub refused: u64,
+    /// What `Notify` told: about which object, and what. At most [`NOTIFIED_MAX`], oldest first.
+    pub notified: Vec<(Id, u64)>,
     /// What went wrong while loading, the first few.
     pub notes: Vec<String>,
 }
@@ -261,7 +267,7 @@ const OSI: [&str; 24] = ["Windows 2000", "Windows 2001", "Windows 2001 SP1", "Wi
 impl<H: Hardware> Aml<H> {
     pub fn new(hw: H) -> Aml<H> {
         let root = Node { seg: *b"\\___", parent: ROOT, children: BTreeMap::new(), obj: Obj::Scope };
-        let mut a = Aml { nodes: vec![root], frames: Vec::new(), hw, ones: u64::MAX, left: 1000, clock: 0, depth: 0, refused: 0, notes: Vec::new() };
+        let mut a = Aml { nodes: vec![root], frames: Vec::new(), hw, ones: u64::MAX, left: 1000, clock: 0, depth: 0, refused: 0, notified: Vec::new(), notes: Vec::new() };
         let first = [(b"_GPE", Obj::Scope), (b"_PR_", Obj::Scope), (b"_SB_", Obj::Device), (b"_SI_", Obj::Scope), (b"_TZ_", Obj::Scope), (b"_GL_", Obj::Mutex),
             (b"_OSI", Obj::Osi), (b"_REV", Obj::Value(Value::Int(2))), (b"_OS_", Obj::Value(Value::str("Microsoft Windows NT")))];
         for (seg, obj) in first { let _ = a.add(ROOT, *seg, obj); }
@@ -301,6 +307,14 @@ impl<H: Hardware> Aml<H> {
 
     pub fn kind(&self, id: Id) -> Kind {
         match self.nodes.get(id as usize).map(|n| &n.obj) { Some(Obj::Scope) => Kind::Scope, Some(Obj::Device) => Kind::Device, Some(Obj::Zone) => Kind::Zone, _ => Kind::Other }
+    }
+    pub fn hardware(&mut self) -> &mut H { &mut self.hw }
+    /// The objects that hold an operation region in address space `space`, each once.
+    pub fn with_region(&self, space: u8) -> Vec<Id> {
+        let mut v: Vec<Id> = self.nodes.iter().filter(|n| matches!(n.obj, Obj::Region { space: s, .. } if s == space)).map(|n| n.parent).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
     }
     pub fn children(&self, id: Id) -> Vec<Id> { self.nodes.get(id as usize).map_or(Vec::new(), |n| n.children.values().copied().collect()) }
     pub fn name(&self, id: Id) -> String { self.nodes.get(id as usize).map_or(String::new(), |n| String::from_utf8_lossy(&n.seg).into_owned()) }
@@ -708,8 +722,20 @@ impl<H: Hardware> Aml<H> {
             0xA4 => { c.skip_op(); return Ok(Flow::Return(self.term(c, scope)?)); }
             0xA5 => { c.skip_op(); return Ok(Flow::Break); }
             0x9F => { c.skip_op(); return Ok(Flow::Continue); }
-            // Notify: nobody listens. The waits take no time here.
-            0x86 => { c.skip_op(); self.target(c, scope)?; self.term(c, scope)?; }
+            // Notify.
+            0x86 => {
+                c.skip_op();
+                let who = match self.target(c, scope)? {
+                    Target::Node(id) => Some(id),
+                    Target::Ref(Ref::Node(id)) => Some(id),
+                    t @ Target::Slot(_) => match self.target_value(&t) { Ok(Value::Ref(Ref::Node(id))) => Some(id), _ => None },
+                    _ => None,
+                };
+                let what = self.term(c, scope)?;
+                let what = self.int(what)?;
+                if let Some(id) = who { if self.notified.len() < NOTIFIED_MAX { self.notified.push((self.real(id), what)); } }
+            }
+            // The waits take no time here.
             0x5B21 | 0x5B22 => { c.skip_op(); self.term(c, scope)?; }
             0x5B24 | 0x5B26 => {
                 c.skip_op();

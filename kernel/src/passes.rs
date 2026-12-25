@@ -191,8 +191,9 @@ pub(crate) fn hardware_events(con: &mut Console) {
             }
             acpi_events::Event::SleepButton => { let l = String::from("acpi: sleep button pressed (it does not start sleep; use `sleep`)"); svclog!("[ ok ] {}", l); l }
             acpi_events::Event::Gpe(n) => {
-                // Lids, batteries and thermal zones usually signal through a GPE: read them again now.
-                acpisvc::kick();
+                // Lids, batteries and thermal zones usually signal through a GPE. acpid runs the firmware's method
+                // for it; without one, it reads the devices again now.
+                if acpisvc::event(n) { continue; }
                 let l = format!("acpi: GPE {} fired; no AML handler for it, so it is now disabled; acpid reads the devices again", n);
                 svclog!("[info] {}", l); l
             }

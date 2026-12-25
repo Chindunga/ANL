@@ -2,8 +2,9 @@
 //!
 //! Battery, AC adapter, lid, fan and thermal readings need the firmware's AML to be run. The kernel has no
 //! AML interpreter, and none is added to ring 0. Instead `acpid` runs the interpreter in its own process:
-//! - it gets copies of the DSDT and SSDTs and nothing else (console, memory and messages; no ports,
-//!   physical memory or PCI);
+//! - it gets copies of the DSDT and SSDTs (console, memory and messages; no physical memory or PCI), and the
+//!   embedded controller's two ports, through which it can only read ([`ec_pio`]);
+//! - it runs the firmware's methods for general-purpose events ([`event`]);
 //! - it prints its readings, which the kernel keeps for `power status` and the hardware check.
 //!
 //! An `acpid` that does not answer within `ANSWER_MS` (AML stuck in a loop, say) is ended. It is started
@@ -13,6 +14,8 @@ use crate::proc::sysabi;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use crate::arch::cpu;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 #[path = "../../abi/acpiipc.rs"]
 #[allow(dead_code)]
@@ -42,8 +45,16 @@ struct Svc {
     answers: u64,
     /// Why there are no readings, when there are none.
     why: String,
-    /// Sleep requests from acpid not yet taken by the main loop.
-
+    /// The embedded controller's ports `acpid` asks for (data, command), until answered.
+    ec_asked: Option<(u16, u16)>,
+    /// General-purpose events `acpid` has methods for.
+    listening: Vec<u8>,
+    /// Those that fired and wait until `acpid` is idle.
+    fired: Vec<u8>,
+    /// Those to enable: `acpid` just named them, or ran their method.
+    enable: Vec<u8>,
+    /// How often each came lately: (event, since when, times).
+    often: Vec<(u8, u64, u32)>,
     /// When a running acpid ended or was ended (0: never ran, or no restart wanted).
     down_at: u64,
     /// Telemetry records of the answer being received, and of the last complete one (checked by the kernel
@@ -53,6 +64,8 @@ struct Svc {
     tele_at: u64,
     tele_seq: u64,
     tele_new: bool,
+    /// When a set was last passed on.
+    tele_sent: u64,
     tele_bad: u64,
     /// Readings made up for a test (`power inject`, test images only): (record, until when).
     injected: Vec<(Rec, u64)>,
@@ -60,13 +73,38 @@ struct Svc {
 
 /// A telemetry record: kind, index, flags, payload.
 pub type Rec = (u64, u8, u64, [u8; crate::pwrport::ipc::NAME]);
+/// Least time between two sets passed on: powerd refuses those less than 200 ms apart.
+const TELE_PACE_MS: u64 = 400;
 /// Injected readings last this long unless cleared.
 const INJECT_MS: u64 = 600_000;
 
+/// An event that comes more often than this many times in [`STORM_MS`] is left disabled.
+const STORM: u32 = 100;
+const STORM_MS: u64 = 10_000;
+
+/// The `acpid` that may read the embedded controller (0: none), and whether it has given the command to read and not
+/// yet the register. Atomics: [`ec_pio`] runs inside a system call.
+static EC_PID: AtomicU32 = AtomicU32::new(0);
+static EC_REGISTER: AtomicBool = AtomicBool::new(false);
+
+/// `pio` on the embedded controller's ports by `acpid`: the status, the data, and the two commands that change
+/// nothing, with the register to read after the first. None: not `acpid`'s call to answer here.
+pub fn ec_pio(pid: u32, port: u16, width: u64, write: Option<u64>) -> Option<u64> {
+    if pid == 0 || EC_PID.load(Relaxed) != pid { return None; }
+    if width != 1 || (port != ipc::EC_DATA && port != ipc::EC_COMMAND) { return Some(u64::MAX); }
+    let Some(v) = write else { return Some(cpu::in8(port) as u64) };
+    let v = v as u8;
+    // `pio` runs under the scheduler lock, so nothing comes between these two.
+    let Some(register) = ipc::ec_write(EC_REGISTER.load(Relaxed), port, v) else { return Some(u64::MAX) };
+    EC_REGISTER.store(register, Relaxed);
+    cpu::out8(port, v);
+    Some(0)
+}
+
 static SVC: crate::klock::Mutex<Svc> = crate::klock::Mutex::new(Svc {
     pid: 0, phase: Phase::Off, lines: Vec::new(), pending: Vec::new(), problems: Vec::new(), restarts: 0, answers: 0,
-    why: String::new(), down_at: 0,
-    tele_pending: Vec::new(), tele_acpid: Vec::new(), tele_at: 0, tele_seq: 0, tele_new: false, tele_bad: 0, injected: Vec::new(),
+    why: String::new(), ec_asked: None, listening: Vec::new(), fired: Vec::new(), enable: Vec::new(), often: Vec::new(), down_at: 0,
+    tele_pending: Vec::new(), tele_acpid: Vec::new(), tele_at: 0, tele_seq: 0, tele_new: false, tele_sent: 0, tele_bad: 0, injected: Vec::new(),
 });
 
 /// One `tele <kind> <index> <flags> <hex payload>` line, checked: a record the decoder refuses is dropped.
@@ -102,7 +140,10 @@ pub fn take_telemetry() -> Option<(u64, Vec<Rec>, u64)> {
     let before = s.injected.len();
     s.injected.retain(|(_, until)| *until > now);
     if s.injected.len() != before { s.tele_seq += 1; s.tele_new = true; }
-    if !core::mem::take(&mut s.tele_new) { return None; }
+    // The newest set, soon: two events close together must not cost the second one its reading.
+    if !s.tele_new || now.saturating_sub(s.tele_sent) < TELE_PACE_MS { return None; }
+    s.tele_new = false;
+    s.tele_sent = now;
     Some((s.tele_seq, merged(&s), s.tele_at))
 }
 
@@ -111,6 +152,7 @@ pub fn latest_telemetry() -> Option<(u64, Vec<Rec>, u64)> {
     let mut s = SVC.lock();
     if s.tele_seq == 0 { return None; }
     s.tele_seq += 1;
+    s.tele_sent = now_ms();
     Some((s.tele_seq, merged(&s), s.tele_at))
 }
 
@@ -148,21 +190,22 @@ fn blob(tables: &[Vec<u8>]) -> Vec<u8> {
 fn prepare() -> Result<u32, String> {
     let image = image().ok_or_else(|| String::from("acpid is not installed"))?;
     let pid = proc::spawn_held("acpid", image, ACPI_UID, "acpi")?;
-    proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
+    // Driver calls: only `pio` on the embedded controller answers it (it has no device), and it gives them up
+    // itself when there is none.
+    proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC | sysabi::ALLOW_DRIVER, None);
     proc::set_map_limit(pid, MAP_LIMIT_PAGES);
     proc::mark_service(pid);
     Ok(pid)
 }
 
 /// An `acpid` initd started that has not been handed its tables yet (0: none).
-static PENDING: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static PENDING: AtomicU32 = AtomicU32::new(0);
 
 /// initd starts `acpid` (its `acpid` unit): the kernel creates it held, under its own account and sandbox, and
 /// the main loop hands it the tables on its next pass (or tells it there are none, and it ends). A running
 /// `acpid` (initd started again after a failure) is the one the new initd gets. initd (checked by `proc`) is its
 /// parent and hears when it ends.
 pub fn spawn_for_init() -> Result<u32, String> {
-    use core::sync::atomic::Ordering::Relaxed;
     let running = SVC.lock().pid;
     if running != 0 && proc::alive(running) {
         serial::write_line(&format!("[ ok ] acpi: initd took over the running acpid (pid {})", running));
@@ -221,7 +264,7 @@ pub fn start(acpi: Option<&crate::drivers::acpi::Acpi>) {
     }
     match launch(&a.aml) {
         Ok(pid) => {
-            serial::write_line(&format!("[ ok ] acpi: power devices read by acpid (pid {}, uid {}, console/memory/messages only, no hardware access): {} table(s)", pid, ACPI_UID, a.aml.len()));
+            serial::write_line(&format!("[ ok ] acpi: power devices read by acpid (pid {}, uid {}, console/memory/messages only, no hardware but the embedded controller): {} table(s)", pid, ACPI_UID, a.aml.len()));
             let mut s = SVC.lock();
             s.pid = pid;
             s.phase = Phase::Waiting(now_ms());
@@ -263,6 +306,27 @@ pub fn line(l: &str) {
         s.answers += 1;
         s.phase = Phase::Idle(now_ms());
         s.why.clear();
+    } else if let Some(p) = rest.strip_prefix("ec 0x") {
+        let mut it = p.split(" 0x").map(|h| u16::from_str_radix(h, 16).unwrap_or(0));
+        s.ec_asked = Some((it.next().unwrap_or(0), it.next().unwrap_or(0)));
+    } else if let Some(list) = rest.strip_prefix("events") {
+        s.listening = list.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+        s.enable = s.listening.clone();
+        s.fired.clear();
+        if !s.listening.is_empty() { serial::write_line(&format!("[ ok ] acpi: the firmware has methods for events{}; acpid runs them", list)); }
+    } else if let Some(e) = rest.strip_prefix("event ") {
+        let mut it = e.splitn(3, ' ');
+        let (n, ok) = (it.next().and_then(|n| n.parse::<u8>().ok()), it.next() == Some("ok"));
+        let Some(n) = n.filter(|n| s.listening.contains(n)) else { return };
+        let told: String = it.next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
+        let now = now_ms();
+        s.often.retain(|o| now.saturating_sub(o.1) < STORM_MS);
+        let times = match s.often.iter_mut().find(|o| o.0 == n) { Some(o) => { o.2 += 1; o.2 } None => { s.often.push((n, now, 1)); 1 } };
+        let what = if !ok { "its method needs hardware acpid may not use; the event is now disabled" } else if times > STORM { "it comes too often; the event is now disabled" } else { "" };
+        if what.is_empty() { s.enable.push(n); } else { s.listening.retain(|l| *l != n); }
+        let l = format!("acpi: GPE {}: acpid ran the firmware's method{}{}{}{}", n, if told.is_empty() { "" } else { ": " }, told, if what.is_empty() { "" } else { "; " }, what);
+        serial::write_line(&format!("[info] {}", l));
+        crate::acpi_events::note(format!("{} ms: {}", now, l));
     } else if rest.starts_with("action ") {
         // acpid makes no decisions any more (powerd does); an old acpid's action lines are ignored.
         s.tele_bad += 1;
@@ -278,6 +342,7 @@ pub fn line(l: &str) {
 
 /// Ends `acpid` (pid `pid`) and notes why. `SVC` is a leaf lock: not held while `proc` is called.
 fn stop(pid: u32, why: &str) {
+    let _ = EC_PID.compare_exchange(pid, 0, Relaxed, Relaxed);
     if pid != 0 && proc::alive(pid) { let _ = proc::end(pid, 0, true); }
     serial::write_line(&format!("[warn] acpi: acpid {}", why));
     let mut s = SVC.lock();
@@ -285,6 +350,9 @@ fn stop(pid: u32, why: &str) {
     s.pid = 0;
     s.phase = Phase::Off;
     s.pending.clear();
+    // Nobody runs their methods now: they fire once more at most, and stay disabled.
+    s.listening.clear();
+    s.ec_asked = None;
     s.why = format!("acpid {}", why);
     s.down_at = now_ms().max(1);
 }
@@ -294,12 +362,12 @@ fn stop(pid: u32, why: &str) {
 pub fn poll(acpi: Option<&crate::drivers::acpi::Acpi>) {
     if proc::init_managed() {
         // initd started one: hand it the tables, or tell it there are none (it then ends cleanly).
-        let pending = PENDING.swap(0, core::sync::atomic::Ordering::Relaxed);
+        let pending = PENDING.swap(0, Relaxed);
         if pending != 0 && proc::alive(pending) {
             match acpi.filter(|a| !a.aml.is_empty()) {
                 Some(a) => match handshake(pending, &a.aml) {
                     Ok(p) => {
-                        serial::write_line(&format!("[ ok ] acpi: power devices read by acpid (pid {}, uid {}, console/memory/messages only, no hardware access): {} table(s), started by initd", p, ACPI_UID, a.aml.len()));
+                        serial::write_line(&format!("[ ok ] acpi: power devices read by acpid (pid {}, uid {}, console/memory/messages only, no hardware but the embedded controller): {} table(s), started by initd", p, ACPI_UID, a.aml.len()));
                         let mut s = SVC.lock();
                         s.pid = p;
                         s.phase = Phase::Waiting(now_ms());
@@ -317,9 +385,18 @@ pub fn poll(acpi: Option<&crate::drivers::acpi::Acpi>) {
     }
     let pid = SVC.lock().pid;
     if pid != 0 { for l in proc::take_lines(pid) { line(&l); } }
+    let (asked, enable) = { let mut s = SVC.lock(); (s.ec_asked.take(), core::mem::take(&mut s.enable)) };
+    if let Some(ports) = asked {
+        let yes = ports == (ipc::EC_DATA, ipc::EC_COMMAND);
+        if yes { EC_REGISTER.store(false, Relaxed); EC_PID.store(pid, Relaxed); }
+        serial::write_line(&if yes { format!("[ ok ] acpi: acpid may read the embedded controller at {:#x}/{:#x} (it can change nothing there)", ports.0, ports.1) }
+            else { format!("[warn] acpi: the firmware's embedded controller is at {:#x}/{:#x}, not the standard ports; acpid does not get them", ports.0, ports.1) });
+        let _ = proc::kernel_send(pid, &[ipc::MSG_EC, yes as u8]);
+    }
+    for n in enable { crate::acpi_events::enable(n); }
     let now = now_ms();
     // Decided under the lock, done after it: `proc` takes the scheduler lock.
-    enum Act { None, Stop(&'static str), Refresh, Restart }
+    enum Act { None, Stop(&'static str), Refresh, Event(u8), Restart }
     let alive = pid != 0 && proc::alive(pid);
     let managed = proc::init_managed();
     let act = {
@@ -327,6 +404,7 @@ pub fn poll(acpi: Option<&crate::drivers::acpi::Acpi>) {
         if s.pid != pid { Act::None } else { match s.phase {
             Phase::Waiting(_) | Phase::Idle(_) if !alive => Act::Stop("ended"),
             Phase::Waiting(since) if now.saturating_sub(since) > ipc::ANSWER_MS => Act::Stop("did not answer in time (AML stuck?); ended"),
+            Phase::Idle(_) if !s.fired.is_empty() => Act::Event(s.fired.remove(0)),
             Phase::Idle(at) if now.saturating_sub(at) >= ipc::REFRESH_MS => Act::Refresh,
             // It was running and ended: start it again a refresh period later, a limited number of times.
             // Where initd runs it restarts acpid by its unit's policy; the kernel does not.
@@ -341,8 +419,9 @@ pub fn poll(acpi: Option<&crate::drivers::acpi::Acpi>) {
     let restart = matches!(act, Act::Restart);
     match act {
         Act::Stop(why) => stop(pid, why),
-        Act::Refresh => {
-            if proc::kernel_send(pid, &[ipc::MSG_REFRESH]) { let mut s = SVC.lock(); if s.pid == pid { s.phase = Phase::Waiting(now); } }
+        Act::Refresh | Act::Event(_) => {
+            let msg: &[u8] = if let Act::Event(n) = act { &[ipc::MSG_GPE, n] } else { &[ipc::MSG_REFRESH] };
+            if proc::kernel_send(pid, msg) { let mut s = SVC.lock(); if s.pid == pid { s.phase = Phase::Waiting(now); } }
             else { stop(pid, "did not take a refresh"); }
         }
         Act::Restart | Act::None => {}
@@ -357,17 +436,24 @@ pub fn poll(acpi: Option<&crate::drivers::acpi::Acpi>) {
     }
 }
 
-/// After a GPE (the firmware's way to say a lid, battery or temperature changed): read the devices soon rather
-/// than at the next refresh.
-pub fn kick() {
+/// General-purpose event `n` fired (the firmware's way to say that a lid, battery or temperature changed), and is
+/// disabled now. True when `acpid` runs the firmware's method for it, which comes next. Otherwise the devices are
+/// read again soon rather than at the next refresh.
+pub fn event(n: u16) -> bool {
     let mut s = SVC.lock();
+    if let Ok(n) = u8::try_from(n) {
+        if s.pid != 0 && s.listening.contains(&n) { if !s.fired.contains(&n) { s.fired.push(n); } return true; }
+    }
     if let Phase::Idle(at) = s.phase { s.phase = Phase::Idle(at.min(now_ms().saturating_sub(ipc::REFRESH_MS))); }
+    false
 }
 
 /// After a wake: read the devices again now (the battery and lid may have changed while asleep).
 pub fn resumed() {
     let mut s = SVC.lock();
     if let Phase::Idle(_) = s.phase { s.phase = Phase::Idle(0); }
+    // The chipset forgot which events were on.
+    s.enable = s.listening.clone();
 }
 
 /// Lines for `power status`.

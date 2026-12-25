@@ -148,6 +148,7 @@ pub fn pio(pid: u32, port: u64, op: u64, val: u64) -> u64 {
     use proc::sysabi::PIO_WRITE;
     let width = op & !PIO_WRITE;
     if !matches!(width, 1 | 2 | 4) || op & !(PIO_WRITE | 7) != 0 || port > 0xFFFF || port % width != 0 { return u64::MAX; }
+    if let Some(r) = crate::acpisvc::ec_pio(pid, port as u16, width, (op & PIO_WRITE != 0).then_some(val)) { return r; }
     let g = GRANTS.lock();
     let Some(g) = g.iter().find(|g| g.pid == pid && g.probe_base.is_none()) else { return u64::MAX };
     let inside = g.bars.iter().any(|&(base, len, mem)| !mem && len > 0 && len <= 0x100 && port >= base && port + width <= base + len);

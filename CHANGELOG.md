@@ -8,6 +8,9 @@
 - Kernel: a rare hang is fixed. The timer tick could wait for the heap's lock while the kernel task it had stopped held it, when a program waited for a priority-inheritance lock or for a child. Test images now count heap use in such ticks.
 - Scheduler: a request from one processor for another to switch programs got lost whenever the first still held the scheduler's lock, which was nearly always. The other now waits for it for up to 0.1 ms. Woken programs get their processor at once instead of at its next tick; a call to the system service takes 0.8 ms instead of 3.
 - Batteries, lids and temperatures: a new interpreter for the firmware's bytecode. It knows the operators laptops use, answers as ACPICA does in 120 tests, and one bad method or table block no longer costs all readings.
+- Laptops: batteries and lids behind the embedded controller are read, and closing the lid or unplugging is noticed at
+  once. The kernel lets acpid only read that controller. Two changes close together no longer cost the second one
+  (powerd refused it as too soon), and with two lids each counts.
 - Fuzzing: a target for that bytecode, and a weekly run of every target.
 - AuraFS: the journal has a second checksum. The first did not notice changed inodes, so a drive that ignores a flush could have replayed a mixed journal.
 - AuraFS: a save needs four disk flushes instead of five.

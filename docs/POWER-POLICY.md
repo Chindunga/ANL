@@ -69,7 +69,7 @@ index, flags and a 32-byte payload (`abi/poweripc.rs`, `Telemetry`). A set ends 
 - A reading older than 75 s is stale. A stale reading is shown as `STALE ...; not acted on`. It never starts
   or calls off an emergency, and a stale temperature keeps the last thermal state rather than lifting a
   restriction.
-- An unreadable device (its AML needs the embedded controller) is flagged unreadable, not filled with values.
+- An unreadable device (its AML needs hardware acpid may not use) is flagged unreadable, not filled with values.
 - `power inject` (admin, test builds only) replaces or adds readings for 10 minutes. Injected readings are
   marked as injected in every status line.
 
@@ -172,7 +172,7 @@ runtime PM and display timeout, and asks for sleep on a critical battery or a cl
 
 ## Not done
 
-See [POWER.md](POWER.md#not-done). In short: no embedded controller access, no AML GPE event methods, no fan
+See [POWER.md](POWER.md#not-done). In short: no writes to the embedded controller, no fan
 control and no panel power control. Dark wake is decided by powerd for its own maintenance alarms;
 `CanSleep` is unused because every idle sleep starts in powerd. Only
 the HD Audio controller has an idle tracker, so idle timeouts for other claimed devices are answered

@@ -12,14 +12,16 @@
 # from QEMU's GitLab; meson fetches its subprojects from there too.
 #
 # scripts/qemu-patches/ is applied first: headless GL without a GPU (Mesa's surfaceless platform, for containers
-# and CI runners) and screendumps of a GL scanout (the picture egl-headless reads back).
+# and CI runners), screendumps of a GL scanout (the picture egl-headless reads back), and an embedded controller
+# like a laptop's (`-device aurora-ec`, the `ec` suite).
 set -euo pipefail
 QEMU_VERSION="${QEMU_VERSION:-11.2.0}"
 PREFIX="${PREFIX:-/opt/qemu-$QEMU_VERSION}"
 patches="$(cd "$(dirname "$0")/qemu-patches" && pwd)"
 if [ -x "$PREFIX/bin/qemu-system-x86_64" ] && "$PREFIX/bin/qemu-system-x86_64" --version | grep -q "version $QEMU_VERSION" \
-   && "$PREFIX/bin/qemu-system-x86_64" -device help | grep -q virtio-gpu-gl-pci; then
-  echo "QEMU $QEMU_VERSION (with virgl) already in $PREFIX"; exit 0
+   && "$PREFIX/bin/qemu-system-x86_64" -device help | grep -q virtio-gpu-gl-pci \
+   && "$PREFIX/bin/qemu-system-x86_64" -device help | grep -q aurora-ec; then
+  echo "QEMU $QEMU_VERSION (with virgl and aurora-ec) already in $PREFIX"; exit 0
 fi
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT

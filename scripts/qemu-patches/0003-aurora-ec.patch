@@ -1,0 +1,208 @@
+diff --git a/hw/misc/aurora_ec.c b/hw/misc/aurora_ec.c
+new file mode 100644
+index 0000000..e4e26a7
+--- /dev/null
++++ b/hw/misc/aurora_ec.c
+@@ -0,0 +1,190 @@
++/*
++ * An embedded controller for AuroraOS's tests: 256 registers behind the
++ * ACPI embedded controller interface (ACPI 6.5, chapter 12) at I/O ports
++ * 0x62 and 0x66, which raises general-purpose event 7.
++ *
++ * The tests change it through QOM:
++ *   qom-set /machine/peripheral/<id> poke  <register << 8 | value>
++ *   qom-set /machine/peripheral/<id> event <query number>
++ * and read "misuse": how often the guest gave a command other than "read"
++ * and "query", or broke the protocol.
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License as
++ * published by the Free Software Foundation; either version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "hw/isa/isa.h"
++#include "hw/acpi/acpi_dev_interface.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "qemu/module.h"
++#include "qom/object.h"
++
++#define TYPE_AURORA_EC "aurora-ec"
++OBJECT_DECLARE_SIMPLE_TYPE(AuroraEc, AURORA_EC)
++
++#define EC_OBF 0x01
++#define EC_IBF 0x02
++#define EC_SCI 0x20
++
++struct AuroraEc {
++    ISADevice parent_obj;
++    MemoryRegion data, cmd;
++    uint8_t ram[256], events[16], out, command;
++    uint32_t nevents, misuse;
++    bool full;
++    int busy;
++};
++
++static void ec_gpe(void)
++{
++    Object *o = object_resolve_path_type("", TYPE_ACPI_DEVICE_IF, NULL);
++
++    if (o) {
++        ACPI_DEVICE_IF_GET_CLASS(o)->send_event(ACPI_DEVICE_IF(o), 1 << 7);
++    }
++}
++
++static uint64_t ec_read(void *opaque, hwaddr addr, unsigned size)
++{
++    AuroraEc *s = opaque;
++
++    if (!s->full) {
++        s->misuse++;
++    }
++    s->full = false;
++    return s->out;
++}
++
++static void ec_write(void *opaque, hwaddr addr, uint64_t v, unsigned size)
++{
++    AuroraEc *s = opaque;
++
++    if (s->command != 0x80 || s->busy) {
++        s->misuse++;
++        return;
++    }
++    s->command = 0;
++    s->out = s->ram[v & 0xff];
++    s->full = true;
++    s->busy = 2;
++}
++
++static uint64_t ec_status(void *opaque, hwaddr addr, unsigned size)
++{
++    AuroraEc *s = opaque;
++
++    if (s->busy) {
++        s->busy--;
++        return EC_IBF;
++    }
++    return (s->full ? EC_OBF : 0) | (s->nevents ? EC_SCI : 0);
++}
++
++static void ec_command(void *opaque, hwaddr addr, uint64_t v, unsigned size)
++{
++    AuroraEc *s = opaque;
++
++    if (s->busy || (v != 0x80 && v != 0x84)) {
++        s->misuse++;
++        return;
++    }
++    s->command = v;
++    s->busy = 2;
++    if (v == 0x84) {
++        s->out = s->nevents ? s->events[0] : 0;
++        s->full = true;
++        if (s->nevents) {
++            s->nevents--;
++            memmove(s->events, s->events + 1, s->nevents);
++        }
++    }
++}
++
++static const MemoryRegionOps ec_data_ops = {
++    .read = ec_read,
++    .write = ec_write,
++    .valid.max_access_size = 1,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static const MemoryRegionOps ec_cmd_ops = {
++    .read = ec_status,
++    .write = ec_command,
++    .valid.max_access_size = 1,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++static void ec_set_poke(Object *obj, Visitor *v, const char *name,
++                        void *opaque, Error **errp)
++{
++    uint32_t n;
++
++    if (visit_type_uint32(v, name, &n, errp)) {
++        AURORA_EC(obj)->ram[(n >> 8) & 0xff] = n;
++    }
++}
++
++static void ec_set_event(Object *obj, Visitor *v, const char *name,
++                         void *opaque, Error **errp)
++{
++    AuroraEc *s = AURORA_EC(obj);
++    uint32_t n;
++
++    if (visit_type_uint32(v, name, &n, errp) && s->nevents < 16) {
++        s->events[s->nevents++] = n;
++        ec_gpe();
++    }
++}
++
++static void ec_realize(DeviceState *d, Error **errp)
++{
++    AuroraEc *s = AURORA_EC(d);
++    /* On battery: 10 W out, 25 of 50 Wh left, 11.56 V. The lid is open. */
++    static const uint8_t first[] = { 1, 0x10, 0x27, 0xa8, 0x61, 0x28, 0x2d,
++                                     0x50, 0xc3 };
++
++    memcpy(s->ram + 0x10, first, sizeof(first));
++    s->ram[0x20] = 1;
++    memory_region_init_io(&s->data, OBJECT(s), &ec_data_ops, s, "ec-data", 1);
++    memory_region_init_io(&s->cmd, OBJECT(s), &ec_cmd_ops, s, "ec-cmd", 1);
++    isa_register_ioport(ISA_DEVICE(d), &s->data, 0x62);
++    isa_register_ioport(ISA_DEVICE(d), &s->cmd, 0x66);
++}
++
++static void ec_init(Object *obj)
++{
++    object_property_add(obj, "poke", "uint32", NULL, NULL, ec_set_poke, NULL,
++                        NULL);
++    object_property_add(obj, "event", "uint32", NULL, NULL, ec_set_event,
++                        NULL, NULL);
++    object_property_add_uint32_ptr(obj, "misuse", &AURORA_EC(obj)->misuse,
++                                   OBJ_PROP_FLAG_READ);
++}
++
++static void ec_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = ec_realize;
++    dc->desc = "Embedded controller for AuroraOS's tests";
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++}
++
++static const TypeInfo ec_info = {
++    .name          = TYPE_AURORA_EC,
++    .parent        = TYPE_ISA_DEVICE,
++    .instance_size = sizeof(AuroraEc),
++    .instance_init = ec_init,
++    .class_init    = ec_class_init,
++};
++
++static void ec_register_types(void)
++{
++    type_register_static(&ec_info);
++}
++
++type_init(ec_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 7a071af..4f6c17e 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -3,6 +3,7 @@ system_ss.add(when: 'CONFIG_APPLESMC', if_true: files('applesmc.c'))
+ system_ss.add(when: 'CONFIG_EDU', if_true: files('edu.c'))
+ system_ss.add(when: 'CONFIG_FW_CFG_DMA', if_true: files('vmcoreinfo.c'))
+ system_ss.add(when: 'CONFIG_ISA_DEBUG', if_true: files('debugexit.c'))
++system_ss.add(when: 'CONFIG_ISA_DEBUG', if_true: files('aurora_ec.c'))
+ system_ss.add(when: 'CONFIG_ISA_TESTDEV', if_true: files('pc-testdev.c'))
+ system_ss.add(when: 'CONFIG_PCI_TESTDEV', if_true: files('pci-testdev.c'))
+ system_ss.add(when: 'CONFIG_IOMMU_TESTDEV', if_true: files('iommu-testdev.c'))

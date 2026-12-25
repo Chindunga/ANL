@@ -121,9 +121,8 @@ the CPU cap `powerd` asks for.
   Fans are reported, not driven, and the fan mechanism shows as unsupported.
 
 `power status` shows the requested policy (with its generation), each mechanism's applied or unsupported state,
-the providers, the telemetry with its age, and the emergency state. A kernel GPE notification kicks acpid to
-refresh its readings early. This is only a refresh hint: the kernel disables the unhandled GPE, and acpid does
-not execute the AML `_Lxx`/`_Exx` event method. Changes not noticed this way are found by the 30 s poll.
+the providers, the telemetry with its age, and the emergency state. A general-purpose event
+(GPE) makes acpid run the firmware's method and read the devices again at once (below).
 
 ## Batteries, AC adapters, lids, fans and thermal zones (`acpid`)
 
@@ -131,12 +130,27 @@ The firmware describes these devices in AML, which has to be run to get a readin
 interpreter and does not get one. `acpid` (`userland/src/bin/acpid.rs`, the `acpidev` crate) runs the
 interpreter (`acpidev/src/aml.rs`) in ring 3, under uid 907, with console, memory and messages only. The kernel
 copies the DSDT and SSDTs into it at boot and reads back text lines (protocol: `abi/acpiipc.rs`). The
-interpreter refuses every port, memory and PCI access, which ends the method that tried one. That reading is
-marked "needs the embedded controller (not read)" rather than shown with made-up values; the other devices
-still read. Work, nesting, object sizes and memory are bounded, so a method that never returns fails on its
+interpreter refuses every port, memory and PCI access except reads of the embedded controller, and a refusal ends
+the method. That reading is marked "needs hardware acpid may not use (not read)" rather than shown with made-up
+values; the other devices still read. Work, nesting, object sizes and memory are bounded, so a method that never returns fails on its
 own. A mistake inside a device or scope of a table loses that block, not the table, and is listed as a
 `problem` line. An acpid that does not answer within 10 s is
 ended. It is restarted up to 3 times, a refresh period apart.
+
+**The embedded controller (EC).** On most laptops the battery and lid sit behind this small processor, reached
+through ports 0x62 and 0x66. When the tables describe one there, the kernel lets acpid use those two ports with
+the `pio` call and nothing else. It passes on two commands only, "read a register" and "which event waits", so
+neither the firmware's code nor a taken-over acpid can change anything in the controller. Firmware whose methods
+write to it first (some select a battery that way) still shows as not read. A controller that needs the global
+lock (`_GLK`), or that sits at other ports, is not used. One that stops answering is left alone until the next
+reading.
+
+**Events.** At start acpid names the GPEs the firmware has methods for (`_Lxx`, `_Exx` and the EC's), without
+those that only wake the machine (`_PRW`). The kernel enables them and polls them. One that fires is disabled and
+passed to acpid, which runs its method, or for the EC asks which event waits and runs `_Qxx`. The devices `Notify`
+named go to the log, the readings are taken again at once, and the kernel enables the event again. An event whose
+method needs refused hardware, or that comes more than 100 times in 10 s, stays disabled; then the 30 s poll finds
+the change.
 
 `power status` shows the readings:
 
@@ -163,8 +177,11 @@ power button wakes the machine sooner.
 
 QEMU's q35 declares none of these devices, so the test images add an SSDT (`scripts/mk-power-ssdt.py`,
 passed with `-acpitable`) with one of each and fixed readings. The `acpi` suite checks every reading, and
-the main suite's `hwcheck` run requires the power category to pass. The host tests in `acpidev` cover the
-embedded-controller case, a method that polls hardware forever, malformed tables and random AML, the
+the main suite's `hwcheck` run requires the power category to pass. The `ec` suite adds an embedded
+controller (`scripts/qemu-patches/0003-aurora-ec.patch`, `acpidev/testdata/ec.asl`): a battery and lid behind it,
+their events, a method that tries to write, and a lid that closes and puts the machine to sleep. The host tests in
+`acpidev` cover the controller's protocol, its events, a method that polls hardware forever, malformed tables and
+random AML, the
 telemetry records (unreadable devices flagged, not invented) and mAh batteries.
 
 ## Not done
@@ -181,8 +198,7 @@ telemetry records (unreadable devices flagged, not invented) and mAh batteries.
   The S3 sleep order is still the kernel's.
 - Display sleep clears the screen buffer; there is no panel power control (DPMS or backlight) on the current
   display drivers, and the status says so.
-- Batteries and lids: acpid reads them only when the firmware's AML answers without hardware. On most laptops
-  `_BST` and `_LID` read the embedded controller, which acpid cannot reach, so those readings are flagged
-  unreadable and nothing is decided from them. AML GPE event methods are not executed.
+- Batteries and lids whose methods write to the embedded controller, or use other hardware, are flagged unreadable
+  and nothing is decided from them. Buttons that are control-method devices are not handled.
 - Hibernate (see [GAPS.md](GAPS.md) section 6).
 - Physical hardware testing. Resume is the risky part and emulation says little about it.

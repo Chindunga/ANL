@@ -171,7 +171,7 @@ zero. Regression tests for each case run in the release gate (`fuzz` crate tests
 [SECURITY-REVIEW.md](SECURITY-REVIEW.md).
 
 Since 2026-12-25:
-- The `aml` target runs the firmware's bytecode, with hardware refused and with hardware that answers.
+- The `aml` target runs the firmware's bytecode and events, with hardware refused and with hardware that answers.
 - `.github/workflows/fuzz.yml` runs every target each week and on request. It keeps the corpora and each run's
   coverage between runs, shows how the coverage of a target moved in its summary, and keeps the input of a failure. GitHub starts scheduled workflows
   from the default branch only, so the schedule begins once this is on `main`.
@@ -505,7 +505,7 @@ Step 3: the firmware's AML now runs in `acpid`.
 - **Isolation.** acpid is a ring-3 process with console, memory and messages only (uid 907). It runs the
   `acpidev` crate, whose interpreter is `acpidev/src/aml.rs` (until 2026-12-25 the `aml` crate). The kernel copies the DSDT and SSDTs to it and
   keeps the lines it prints. The interpreter's hardware is refused. Readings whose methods
-  need it are reported as "needs the embedded controller (not read)", never made up. The kernel ends an acpid that does not answer within 10 s and restarts
+  need it are reported as "needs hardware acpid may not use (not read)", never made up. The kernel ends an acpid that does not answer within 10 s and restarts
   it up to 3 times.
 - **Readings.** `power status` lists the readings: battery charge, rate, capacity and voltage; AC adapter
   state; lid state; fans; thermal zones with their passive and critical points. Model and serial strings
@@ -524,9 +524,13 @@ Step 3: the firmware's AML now runs in `acpid`.
   - the actions;
   - mAh batteries.
 
+- **Embedded controller and events (2026-12-25).** acpid reads the EC through ports 0x62/0x66; the kernel passes on
+  the two commands that read and refuses the rest. The firmware's GPE methods (`_Lxx`, `_Exx`, `_Qxx`) run in acpid,
+  so a lid or battery change is acted on at once. Tested in the `ec` suite with an EC added to QEMU, not on a laptop.
+
 Not yet:
-- embedded-controller access for acpid (a narrow port grant for 0x62/0x66, so laptop batteries read);
-- AML GPE event-method execution (`_Lxx`/`_Exx`) and event-specific lid/battery notifications. The kernel currently disables an unhandled GPE and kicks acpid for an early full refresh; the 30 s poll remains the fallback;
+- methods that write to the EC (some laptops select a battery that way), or use the global lock;
+- buttons that are control-method devices;
 - fan control;
 - `_CST` C-states.
 
@@ -923,8 +927,6 @@ Not yet:
   In emulation the whole cycle is tested since the suites moved to QEMU 11.2.0 (2026-12-22): the main suite's
   boot 4 sleeps, resumes and checks the devices, display and CPUs. QEMU 8.2's firmware cold-booted on resume.
 - **Fans and active cooling, P-states and deeper C-states.** These need ACPI methods with hardware access.
-- **Lid events while the embedded controller is unreachable.** On most laptops the lid reads the EC, so these
-  events are still polled readings marked "needs the embedded controller".
 - **Driver contracts for EHCI, UHCI, PS/2, the legacy ports and the display drivers.** These are still
   quiesced and restarted by the kernel.
 
@@ -945,7 +947,7 @@ whole power policy; acpid and the kernel report and apply.
 | 6. Emergency thermal and battery | Done: notice, emergency generation, ordered power-off. The kernel's 15 s safety net and the emergency log. Battery warning, sleep, power-off |
 | 7. Display | Done: timeout from the policy, `PreventDisplaySleep`, blank with read-back, wake on any input. No panel power control (reported) |
 | 8. Device topology and runtime PM | Done (protocol 3): the PCI tree (bridges, PCI PM, wake capability, driver contract, unclaimed, class) reaches powerd. powerd decides each device's state (`OUT_DEVICE`); the kernel applies it, refuses unsafe requests, reads it back and answers (`EV_DEVICE_ACK`). The kernel's own rules are only a fallback when no protocol-3 powerd decides. Idle timeouts exist for the HD Audio controller only |
-| 9. ACPI/EC/GPE | Not done: no embedded controller access and no AML GPE methods. Reported as unreadable or unsupported, never guessed |
+| 9. ACPI/EC/GPE | Done for reading: acpid reads the embedded controller and runs the firmware's GPE methods. The EC is never written to; readings that need that are flagged, never guessed |
 | 10. Fan control | Not done: no provider; the fan mechanism is reported as unsupported (firmware-managed) |
 | 11. Sleep/wake | Mostly: the wake source (RTC, button, input) reaches powerd. powerd decides dark wakes: an RTC wake from its own maintenance alarm (an idle or lid sleep with `idlewake`) is dark. The display is asked to blank after 1 s; input makes it a full wake with the policy's timeout; otherwise powerd sleeps again when the dark-wake window ends. Scheduled and requested sleeps wake fully. `CanSleep` stays unused: every idle sleep starts in powerd, so the kernel never needs to ask. Dark wake is host-tested, not exercised in QEMU |
 | 12. Hardening | Done for this scope: only the kernel-started powerd is the port; request, payload and mask validation; rate limits; per-start generation seeds; fallback on powerd loss; fuzzed telemetry decoder. `power inject` is admin-only and in test builds only |

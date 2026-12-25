@@ -6,19 +6,24 @@
 //! (`_TMP`). This crate loads the tables into its interpreter ([`aml`]), finds those devices and evaluates
 //! their methods.
 //!
-//! It runs inside `acpid`, a ring-3 process that the kernel gives the tables and nothing else: no I/O
-//! ports, no physical memory, no PCI configuration space. Every hardware access is therefore refused, which
-//! ends the evaluation that made it. On most laptops `_BST` reads the embedded controller, and those batteries
-//! show as "needs the embedded controller" until acpid is given the EC ports. The other devices still read.
+//! It runs inside `acpid`, a ring-3 process without physical memory, PCI configuration space or I/O ports, the
+//! embedded controller's two excepted ([`ec`]), and the kernel lets it only read that one. Every other hardware
+//! access is refused, which ends the evaluation that made it: that device shows as "needs hardware acpid may not
+//! use", the others still read.
+//!
+//! The firmware tells of changes with general-purpose events. The kernel sees them; [`Acpi::event`] runs the
+//! firmware's method for one, and that calls `Notify` for the lid or battery that changed.
 #![no_std]
 extern crate alloc;
 
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use aml::{Aml, Hardware, Id};
+use aml::{Aml, Hardware, Id, Name};
+use ec::{Ec, Ports};
 
 pub mod aml;
+pub mod ec;
 
 #[path = "../../abi/poweripc.rs"]
 #[allow(dead_code)]
@@ -109,10 +114,49 @@ pub struct Readings {
     pub sleep_buttons: u32,
 }
 
-struct NoHardware;
-impl Hardware for NoHardware {
-    fn read(&mut self, _: u8, _: u64, _: u32) -> Option<u64> { None }
+/// The address space of the embedded controller's registers.
+const EC_SPACE: u8 = 3;
+/// Most events taken from the embedded controller at once.
+const EC_EVENTS: u32 = 16;
+
+/// What the firmware's code may reach: the embedded controller's registers, to read, once there is one.
+struct Reach<P> { ec: Option<Ec<P>> }
+impl<P: Ports> Hardware for Reach<P> {
+    fn read(&mut self, space: u8, address: u64, bits: u32) -> Option<u64> {
+        let ec = self.ec.as_mut().filter(|_| space == EC_SPACE)?;
+        (0..bits as u64 / 8).try_fold(0, |v, i| Some(v | (ec.read(u8::try_from(address.checked_add(i)?).ok()?)? as u64) << (i * 8)))
+    }
     fn write(&mut self, _: u8, _: u64, _: u32, _: u64) -> Option<()> { None }
+}
+
+/// For an `Acpi` without an embedded controller.
+pub struct NoPorts;
+impl Ports for NoPorts {
+    fn status(&mut self) -> u8 { 0xFF }
+    fn command(&mut self, _: u8) {}
+    fn data(&mut self) -> u8 { 0xFF }
+    fn send(&mut self, _: u8) {}
+    fn pause(&mut self, _: u32) {}
+}
+
+/// The embedded controller as the firmware describes it: its ports, and the event it raises.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Controller { pub data: u16, pub command: u16, pub gpe: Option<u8> }
+
+/// The I/O ports of a resource list (`_CRS`): the first port of each I/O descriptor.
+fn ports(crs: &[u8]) -> Vec<u16> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(&tag) = crs.get(at) {
+        let len = if tag & 0x80 != 0 {
+            let Some(l) = crs.get(at + 1..at + 3) else { break };
+            3 + u16::from_le_bytes([l[0], l[1]]) as usize
+        } else { 1 + (tag & 7) as usize };
+        let Some(d) = crs.get(at..at + len) else { break };
+        match d { [0x47, _, lo, hi, _, _, _, _] | [0x4B, lo, hi, _] => out.push(u16::from_le_bytes([*lo, *hi])), [0x78 | 0x79, ..] => break, _ => {} }
+        at += len;
+    }
+    out
 }
 
 /// The compressed EISA id of `PNP0C0A` and the like, as AML stores it.
@@ -143,6 +187,9 @@ fn kind_of_hid(v: &aml::Value) -> Option<Kind> {
     }
 }
 
+/// `_L17`, `_E17`, `_Q17`.
+fn seg(kind: u8, n: u8) -> aml::Seg { let hex = b"0123456789ABCDEF"; [b'_', kind, hex[n as usize >> 4], hex[n as usize & 15]] }
+
 /// Checks an AML table's header (signature, length, checksum) and returns its body.
 pub fn body(table: &[u8]) -> Result<&[u8], String> {
     if table.len() < 36 { return Err(String::from("shorter than a table header")); }
@@ -155,19 +202,20 @@ pub fn body(table: &[u8]) -> Result<&[u8], String> {
 }
 
 /// The firmware's AML, loaded and searched for power devices.
-pub struct Acpi {
-    aml: Aml<NoHardware>,
+pub struct Acpi<P: Ports = NoPorts> {
+    aml: Aml<Reach<P>>,
     devices: Vec<(Id, Kind)>,
     /// Tables refused, and what could not be read of the others, with the reason.
     pub problems: Vec<String>,
     /// Tables read to their end.
     pub loaded: usize,
+    controller: Option<(Id, Controller)>,
 }
 
-impl Acpi {
+impl<P: Ports> Acpi<P> {
     /// Loads the DSDT and SSDTs (whole tables, headers included) and finds the power devices.
-    pub fn load(tables: &[&[u8]]) -> Acpi {
-        let mut aml = Aml::new(NoHardware);
+    pub fn load(tables: &[&[u8]]) -> Acpi<P> {
+        let mut aml = Aml::new(Reach { ec: None });
         let mut problems = Vec::new();
         let mut loaded = 0;
         aml.refill(LOAD_WORK);
@@ -181,7 +229,10 @@ impl Acpi {
             }
         }
         aml.refill(READ_WORK);
+        // What the firmware wants done first; as a rule it notes which system runs. As far as it goes without hardware.
+        for n in ["\\_INI", "\\_SB._INI"] { if let Some(id) = aml.find(aml::ROOT, &Name::new(n)) { let _ = aml.eval(id, &[]); } }
         let mut devices = Vec::new();
+        let mut controller = None;
         let mut todo = Vec::from([aml::ROOT]);
         while let Some(id) = todo.pop() {
             if devices.len() >= MAX_DEVICES { break; }
@@ -190,13 +241,86 @@ impl Acpi {
                 aml::Kind::Device => {
                     let hid = aml.child(id, b"_HID").and_then(|h| aml.eval(h, &[]).ok());
                     if let Some(k) = hid.as_ref().and_then(kind_of_hid) { devices.push((id, k)); }
+                    let ec = |v: aml::Value| v.as_int() == Some(eisa("PNP0C09")) || v.as_str().as_deref() == Some("PNP0C09");
+                    if controller.is_none() && hid.is_some_and(ec) { controller = Self::describe(&mut aml, id).map(|c| (id, c)); }
                 }
                 aml::Kind::Scope => {}
                 aml::Kind::Other => continue,
             }
             todo.extend(aml.children(id).into_iter().rev());
         }
-        Acpi { aml, devices, problems, loaded }
+        Acpi { aml, devices, problems, loaded, controller }
+    }
+
+    /// The ports and event of the embedded controller `id`. One that shares its registers with the firmware's own
+    /// code under the global lock is left alone: acpid cannot take that lock.
+    fn describe(aml: &mut Aml<Reach<P>>, id: Id) -> Option<Controller> {
+        let mut int = |seg| aml.child(id, seg).and_then(|m| aml.eval(m, &[]).ok()).and_then(|v| v.as_int());
+        if int(b"_GLK").is_some_and(|v| v != 0) || int(b"_STA").is_some_and(|v| v & 1 == 0) { return None; }
+        let gpe = int(b"_GPE").and_then(|n| u8::try_from(n).ok());
+        let crs = aml.eval(aml.child(id, b"_CRS")?, &[]).ok()?;
+        let [data, command, ..] = ports(&crs.as_bytes()?)[..] else { return None };
+        Some(Controller { data, command, gpe })
+    }
+
+    /// The embedded controller the firmware describes, if there is one.
+    pub fn controller(&self) -> Option<Controller> { self.controller.map(|(_, c)| c) }
+
+    /// Lets the firmware's code read the embedded controller through `ports`, and tells it so (`_REG`).
+    pub fn connect(&mut self, ports: P) {
+        self.aml.hardware().ec = Some(Ec::new(ports));
+        self.aml.refill(READ_WORK);
+        let mut at = self.aml.with_region(EC_SPACE);
+        at.extend(self.controller.map(|(id, _)| id).filter(|id| !at.contains(id)));
+        for id in at {
+            if let Some(reg) = self.aml.child(id, b"_REG") { let _ = self.aml.eval(reg, &[aml::Value::Int(EC_SPACE as u64), aml::Value::Int(1)]); }
+        }
+    }
+
+    /// The method for general-purpose event `n`: `_Lxx` (it lasts until dealt with) or `_Exx` (it is a moment).
+    fn handler(&self, n: u8) -> Option<Id> {
+        let gpe = self.aml.find(aml::ROOT, &Name::new("\\_GPE"))?;
+        [b'L', b'E'].iter().find_map(|&k| self.aml.child(gpe, &seg(k, n)))
+    }
+
+    /// The general-purpose events to listen for: those with a method, and the embedded controller's. Those that are
+    /// there to wake the machine (`_PRW`) are left out.
+    pub fn events(&mut self) -> Vec<u8> {
+        self.aml.refill(READ_WORK);
+        let mut wake = Vec::new();
+        let mut todo = Vec::from([aml::ROOT]);
+        while let Some(id) = todo.pop() {
+            if let Some(p) = self.aml.child(id, b"_PRW") {
+                if let Some(n) = self.aml.eval(p, &[]).ok().and_then(|v| v.items()).and_then(|v| v.first()?.as_int()) { wake.push(n); }
+            }
+            todo.extend(self.aml.children(id));
+        }
+        let own = self.controller().filter(|_| self.aml.hardware().ec.is_some()).and_then(|c| c.gpe);
+        (0..=255u8).filter(|&n| own == Some(n) || (self.handler(n).is_some() && !wake.contains(&(n as u64)))).collect()
+    }
+
+    /// Runs what the firmware has for general-purpose event `n`. False when that is nothing, or needs hardware that
+    /// is refused: the event would come back at once.
+    pub fn event(&mut self, n: u8) -> bool {
+        self.aml.refill(READ_WORK);
+        let id = match self.controller {
+            Some((id, c)) if c.gpe == Some(n) && self.aml.hardware().ec.is_some() => id,
+            _ => return self.handler(n).is_some_and(|m| self.aml.eval(m, &[]).is_ok()),
+        };
+        for _ in 0..EC_EVENTS {
+            let ec = self.aml.hardware().ec.as_mut().unwrap();
+            ec.round();
+            let Some(q) = ec.event() else { return ec.fine() };
+            // An event without a method, or whose method wants more than it may, is over all the same.
+            if let Some(m) = self.aml.child(id, &seg(b'Q', q)) { let _ = self.aml.eval(m, &[]); }
+        }
+        true
+    }
+
+    /// The devices `Notify` named since the last call, with what it said of them: `LID0 0x80`.
+    pub fn told(&mut self) -> Vec<String> {
+        let told = core::mem::take(&mut self.aml.notified);
+        told.iter().map(|&(id, what)| format!("{} {:#x}", self.aml.name(id).trim_end_matches('_'), what)).collect()
     }
 
     pub fn devices(&self) -> &[(Id, Kind)] { &self.devices }
@@ -222,6 +346,7 @@ impl Acpi {
     pub fn readings(&mut self) -> Readings {
         let mut r = Readings::default();
         self.aml.refill(READ_WORK);
+        if let Some(ec) = &mut self.aml.hardware().ec { ec.round(); }
         for (path, kind) in self.devices.clone() {
             let name = self.aml.name(path).trim_end_matches('_').to_string();
             match kind {
@@ -274,7 +399,7 @@ pub fn celsius(dk: u32) -> String {
 fn kilo(v: u64) -> String { format!("{}.{}", v / 1000, (v % 1000) / 100) }
 
 fn why<T>(v: &Value<T>) -> Option<&'static str> {
-    match v { Value::Read(_) => None, Value::NeedsHardware => Some("needs the embedded controller (not read)"), Value::Failed => Some("could not be read") }
+    match v { Value::Read(_) => None, Value::NeedsHardware => Some("needs hardware acpid may not use (not read)"), Value::Failed => Some("could not be read") }
 }
 
 /// One line per device and a summary line, for `power status` (no serial numbers or model names).

@@ -5,8 +5,9 @@
 //! desktop loop. It does not take the SCI as an interrupt: the kernel programs no I/O APIC, so events are
 //! polled, which bounds their latency by one pass of the loop (tens of milliseconds).
 //!
-//! There is no AML interpreter, so a GPE has no `_Lxx`/`_Exx` method to run. A GPE that fires is reported once
-//! and then disabled, so a level-triggered one cannot fire for ever.
+//! The methods the firmware has for GPEs run in `acpid` (`acpisvc`). A GPE that fires is disabled here, so one that
+//! lasts cannot fire for ever, and enabled again once its method has run ([`enable`]). One without a method stays
+//! disabled.
 use crate::drivers::acpi::Acpi;
 use alloc::format;
 use alloc::string::String;
@@ -74,12 +75,22 @@ pub fn poll() -> Vec<Event> {
         let en = in8(r.gpe + r.gpe_half + i);
         let hit = in8(r.gpe + i) & en;
         if hit == 0 { continue; }
-        // No AML to run for it: report, disable, clear.
+        // Disabled until its method has run.
         out8(r.gpe + r.gpe_half + i, en & !hit);
         out8(r.gpe + i, hit);
         for b in 0..8 { if hit & (1 << b) != 0 { out.push(Event::Gpe(i * 8 + b)); } }
     }
     out
+}
+
+/// Enables GPE `n`. What it has to tell since it was disabled is still there, and comes with the next [`poll`].
+/// False when there is no such GPE.
+pub fn enable(n: u8) -> bool {
+    let g = REGS.lock();
+    let Some(r) = g.as_ref().filter(|r| (n as u16) < r.gpe_half * 8) else { return false };
+    let port = r.gpe + r.gpe_half + n as u16 / 8;
+    out8(port, in8(port) | 1 << (n % 8));
+    true
 }
 
 /// Thermal zones, batteries and the like the firmware declares, for the boot log and `power`.
