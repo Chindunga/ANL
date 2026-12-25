@@ -64,6 +64,10 @@ pub fn take_dead() -> Vec<u32> { core::mem::take(&mut STATE.lock().dead) }
 /// Pages the disk swap area may hold: `DISK_MAX_PAGES` in files on the root volume, more on a swap partition.
 pub static DISK_CAPACITY: AtomicU64 = AtomicU64::new(DISK_MAX_PAGES);
 pub fn disk_ok(now: u64) -> bool { STATE.lock().off_until <= now && DISK_PAGES.load(Relaxed) + CLUSTER_PAGES as u64 <= DISK_CAPACITY.load(Relaxed) }
+/// Whether `n` more pages fit in the swap kept in memory even if none of them shrinks, those in limbo included. Asked
+/// before a page is compressed: with the swap full, a program that needs one page would otherwise have every page of
+/// every program compressed in vain, with the scheduler locked.
+pub fn room(n: u64) -> bool { RAM_BYTES.load(Relaxed) + (LIMBO.load(Relaxed) + n) * 4096 <= crate::proc::sysabi::SWAP_MAX_BYTES }
 pub fn disk_failed(now: u64) { STATE.lock().off_until = now + 3000; }
 pub fn spill_due(now: u64) -> bool { RAM_BYTES.load(Relaxed) > SPILL_AT && disk_ok(now) }
 

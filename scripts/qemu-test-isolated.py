@@ -2705,6 +2705,11 @@ def kaslr_smoke():
             q.quit()
     if len(seen) != 2: failures.append("KASLR line missing")
     elif seen[0] == seen[1]: failures.append(f"kernel at the same address on both boots: {seen[0]:#x}")
+        # With the swap nearly full, a search for pages to swap out must not go through every page of every program:
+        # it holds the scheduler, so nothing else runs meanwhile (15 s here, before it asked for room first).
+        n = q.mark(); q.run("cpu", r"pages to swap out searched for \d+ times"); searches, longest = map(int, require(r"pages to swap out searched for (\d+) times, longest (\d+) us", n).groups())
+        print(f"  swap: {searches} searches, the longest {longest} us")
+        if not searches or longest > 2_000_000: raise RuntimeError(f"a search for pages to swap out took {longest} us")
     elif any(a % 4096 or a < 16 << 20 for a in seen): failures.append(f"kernel address out of range: {seen}")
 
 

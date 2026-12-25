@@ -269,6 +269,8 @@ pub struct Space { pub root: u64,
     pages: Vec<Frame>, tables: Vec<Frame>, top: Frame,
     /// DMA buffers, each with the address it is mapped at.
     dma: Vec<(Block, u64)>, pub dma_bytes: usize, pub dma_next: usize, vmas: Vec<Vma>, pub mapped: u64, pub mmap_base: u64, huge: Vec<Block>, swapped: BTreeMap<u64, Slot>,
+    /// Where the last search for pages to swap out stopped (`sweep`).
+    hand: u64,
     /// While set (other threads may be running), frames and huge pages that leave the space are kept in `later` until a TLB shootdown has been done.
     pub defer: bool, later: Vec<Frame>, later_blocks: Vec<Block>, later_shm: Vec<u32>,
     /// File mappings that `msync` writes back: start address, length in bytes, path.
@@ -335,7 +337,7 @@ impl Space {
         let k = table(kernel_root());
         let r = table(root);
         for i in 0..512 { if i != USER_SLOT { r[i] = k[i] & !US; } }
-        Some(Space { root, pages: Vec::new(), tables: Vec::new(), top, dma: Vec::new(), dma_bytes: 0, dma_next: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), defer: false, later: Vec::new(), later_blocks: Vec::new(), later_shm: Vec::new(), files: Vec::new(), time_page: 0, map_limit: sysabi::MMAP_MAX_PAGES })
+        Some(Space { root, pages: Vec::new(), tables: Vec::new(), top, dma: Vec::new(), dma_bytes: 0, dma_next: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), hand: 0, defer: false, later: Vec::new(), later_blocks: Vec::new(), later_shm: Vec::new(), files: Vec::new(), time_page: 0, map_limit: sysabi::MMAP_MAX_PAGES })
     }
     /// Maps a fresh zeroed user page at `va`, returning its kernel-visible
     /// address. Pages are no-execute unless `exec`; a page shared by two
@@ -1034,11 +1036,10 @@ impl Space {
     fn swap_out(&mut self, p: u64, slot: &mut u64, raw: bool) -> bool {
         let e = *slot;
         let f = e & ADDR;
-        if e & P == 0 || !self.owns(f) { return false; }
+        if e & P == 0 || !swap::room(1) || !self.owns(f) { return false; }
         let page = frame_bytes(f);
         let mut data = lz4_flex::block::compress(page);
         if data.len() > 3072 { if !raw { return false; } data = page.to_vec(); }
-        if swap::RAM_BYTES.load(Ordering::Relaxed) + data.len() as u64 > sysabi::SWAP_MAX_BYTES { return false; }
         self.swapped.insert(p, Slot::ram(data));
         *slot = SWAPBIT;
         x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(p));
@@ -1089,47 +1090,41 @@ impl Space {
         }
         Ok(moved)
     }
-    /// Memory pressure: swaps out up to `want` pages. Pages touched since the last pass (accessed bit) get a
-    /// second chance unless `any`. The caller makes sure no other CPU runs this space.
-    pub fn reclaim(&mut self, want: u64, any: bool, pins: &[(u64, u64)]) -> u64 {
-        let regions: Vec<(u64, u64)> = self.vmas.iter().filter(|v| v.kind == Kind::Anon).map(|v| (v.start, v.pages)).collect();
+    /// Looks for up to `want` anonymous pages to swap out, on from where the last search stopped and once around, and has
+    /// `take` move each. Pages touched since the last round (accessed bit) get a second chance unless `any`. It ends at
+    /// once when the swap is full. Answers how many were taken.
+    fn sweep(&mut self, want: u64, any: bool, pins: &[(u64, u64)], mut take: impl FnMut(&mut Self, u64, &mut u64) -> bool) -> u64 {
+        let vmas = core::mem::take(&mut self.vmas); // `take` needs the rest of the space
         let mut got = 0;
-        for (start, pages) in regions {
-            for i in 0..pages {
-                if got >= want { return got; }
-                let p = start + i * 4096;
-                let Ok(Some(slot)) = self.leaf_slot(p, false) else { continue };
-                if *slot & P == 0 { continue; }
-                if pinned(pins, p) { continue; }
-                if !any && *slot & 0x20 != 0 { *slot &= !0x20; continue; }
-                if self.swap_out(p, slot, true) { got += 1; } else if swap::RAM_BYTES.load(Ordering::Relaxed) >= sysabi::SWAP_MAX_BYTES { return got; }
-            }
-        }
+        let hand = crate::pressure::around(self.hand, |i| vmas.get(i).map(|v| if v.kind == Kind::Anon { (v.start, v.end()) } else { (0, 0) }), |p| {
+            if got >= want || !swap::room(1) { return None; }
+            // No table there: nothing in the whole 2 MiB.
+            let Ok(Some(slot)) = self.leaf_slot(p, false) else { return Some((p | (HUGE_BYTES - 1)) + 1) };
+            let next = Some(p + 4096);
+            let a = entry(slot);
+            let e = a.load(Ordering::SeqCst);
+            if e & P == 0 || pinned(pins, p) { return next; }
+            if !any && e & ACCESSED != 0 { a.fetch_and(!ACCESSED, Ordering::SeqCst); return next; }
+            if take(self, p, slot) { got += 1; }
+            next
+        });
+        self.hand = hand;
+        self.vmas = vmas;
         got
     }
+    /// Memory pressure: swaps out up to `want` pages (see `sweep`). The caller makes sure no other CPU runs this space.
+    pub fn reclaim(&mut self, want: u64, any: bool, pins: &[(u64, u64)]) -> u64 { self.sweep(want, any, pins, |sp, p, slot| sp.swap_out(p, slot, true)) }
     /// Like `reclaim`, for a space that may be running on other CPUs: the entries are cleared atomically and the
     /// frames are kept (as limbo slots) until `finish_limbo`, which the caller runs after a TLB shootdown.
     pub fn reclaim_limbo(&mut self, want: u64, any: bool, pins: &[(u64, u64)]) -> u64 {
-        let regions: Vec<(u64, u64)> = self.vmas.iter().filter(|v| v.kind == Kind::Anon).map(|v| (v.start, v.pages)).collect();
-        let mut got = 0;
-        for (start, pages) in regions {
-            for i in 0..pages {
-                if got >= want { return got; }
-                let p = start + i * 4096;
-                if pinned(pins, p) { continue; }
-                let Ok(Some(slot)) = self.leaf_slot(p, false) else { continue };
-                let a = entry(slot);
-                let e = a.load(Ordering::SeqCst);
-                if e & P == 0 || !self.owns(e & ADDR) { continue; }
-                if !any && e & 0x20 != 0 { a.fetch_and(!0x20, Ordering::SeqCst); continue; }
-                let Some(f) = owned::take(&mut self.pages, e & ADDR) else { continue };
-                a.swap(SWAPBIT, Ordering::SeqCst);
-                self.swapped.insert(p, Slot::Limbo(Some(f)));
-                swap::LIMBO.fetch_add(1, Ordering::Relaxed);
-                got += 1;
-            }
-        }
-        got
+        self.sweep(want, any, pins, |sp, p, slot| {
+            let a = entry(slot);
+            let Some(f) = owned::take(&mut sp.pages, a.load(Ordering::SeqCst) & ADDR) else { return false };
+            a.swap(SWAPBIT, Ordering::SeqCst);
+            sp.swapped.insert(p, Slot::Limbo(Some(f)));
+            swap::LIMBO.fetch_add(1, Ordering::Relaxed);
+            true
+        })
     }
     /// Completes `reclaim_limbo` once no CPU holds a translation of these pages: compresses them and frees the frames.
     pub fn finish_limbo(&mut self) -> u64 {

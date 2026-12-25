@@ -12,9 +12,41 @@ pub fn swap_order<T>(spaces: &mut [(bool, usize, T)]) { spaces.sort_by_key(|s| c
 /// die for a huge one at the screen.
 pub fn end_weight(background: bool, pages: u64) -> u64 { if background { pages.saturating_mul(BACKGROUND_WEIGHT) } else { pages } }
 
+/// Goes once around the addresses of `regions` (start and end, in order; `None` after the last), from `hand` to the end
+/// and then from the start to `hand`. `visit` looks at one and answers where to go on, or `None` to stop at it. The
+/// answer is where the next round begins: a program's pages take turns, instead of its first ones going every time.
+pub fn around(hand: u64, regions: impl Fn(usize) -> Option<(u64, u64)>, mut visit: impl FnMut(u64) -> Option<u64>) -> u64 {
+    for (from, to) in [(hand, u64::MAX), (0, hand)] {
+        for (start, end) in (0..).map_while(&regions) {
+            let mut at = start.max(from);
+            while at < end.min(to) { match visit(at) { Some(next) => at = next.max(at + 1), None => return at } }
+        }
+    }
+    hand
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_hand_goes_once_around_and_on_from_where_it_stopped() {
+        let regions = [(10, 13), (13, 13), (20, 24)];
+        let of = |i: usize| regions.get(i).copied();
+        let go = |hand, most: usize| { let mut seen = Vec::new(); let hand = around(hand, of, |at| { if seen.len() == most { return None; } seen.push(at); Some(at + 1) }); (seen, hand) };
+        assert_eq!(go(0, 4), (vec![10, 11, 12, 20], 21));
+        assert_eq!(go(21, 4), (vec![21, 22, 23, 10], 11));
+        // All of them once, wherever it starts, also in a gap and past the end.
+        for hand in [0, 10, 11, 15, 23, 24, 99] {
+            let (mut seen, at) = go(hand, 50);
+            seen.sort();
+            assert_eq!((seen, at), (vec![10, 11, 12, 20, 21, 22, 23], hand));
+        }
+        // Steps over what cannot have pages, never back, and nothing at all without regions.
+        let mut seen = Vec::new();
+        around(0, of, |at| { seen.push(at); Some(if at == 10 { 22 } else { 0 }) });
+        assert_eq!(seen, [10, 20, 21, 22, 23]);
+        assert_eq!(around(7, |_| None, |_| panic!()), 7);
+    }
     #[test]
     fn background_sessions_are_swapped_out_first() {
         let mut v = [(false, 900, 'a'), (true, 10, 'b'), (false, 50, 'c'), (true, 40, 'd')];

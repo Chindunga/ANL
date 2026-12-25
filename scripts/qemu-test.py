@@ -2715,6 +2715,11 @@ def sync_reclaim_smoke():
 
 
 def kaslr_smoke():
+        # With the swap nearly full, a search for pages to swap out must not go through every page of every program:
+        # it holds the scheduler, so nothing else runs meanwhile (15 s here, before it asked for room first).
+        n = q.mark(); q.run("cpu", r"pages to swap out searched for \d+ times"); searches, longest = map(int, require(r"pages to swap out searched for (\d+) times, longest (\d+) us", n).groups())
+        print(f"  swap: {searches} searches, the longest {longest} us")
+        if not searches or longest > 2_000_000: raise RuntimeError(f"a search for pages to swap out took {longest} us")
     """Two boots: the kernel moves itself to a random address each time, and the boot carries on to the sign-in screen."""
     disk = "target/kaslr-root.img"
     with open(disk, "wb") as image:

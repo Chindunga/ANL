@@ -82,11 +82,25 @@ pub(super) fn oom_victim(s: &Sched) -> Option<usize> {
 #[derive(PartialEq, Eq)]
 pub(super) enum Room { Ok, SelfKilled, Refused, Wait }
 
-/// Makes room for `extra` pages by ending the biggest ordinary-user process, instead of refusing the request.
-/// `me` is the pid asking; if it is the one ended the answer is `SelfKilled`.
+/// Searches for pages to swap out, and the longest one took (TSC cycles). Everything else waits meanwhile: the
+/// scheduler is locked and interrupts are off.
+static RECLAIMS: AtomicU64 = AtomicU64::new(0);
+static RECLAIM_LONGEST: AtomicU64 = AtomicU64::new(0);
+/// How often pages to swap out were searched for, and the longest search in microseconds.
+pub fn reclaim_times() -> (u64, u64) { (RECLAIMS.load(Ordering::Relaxed), tsc_us(RECLAIM_LONGEST.load(Ordering::Relaxed))) }
+
 /// Swaps out pages of processes that are ready, sleeping or blocked in a call (not the buffers of the call itself). Spaces running on another CPU are only touched when `deferred`: their pages go to limbo and the caller must run a TLB shootdown and `finish_limbo`.
 /// Returns the pages freed.
 pub(super) fn reclaim(s: &mut Sched, want: u64, deferred: bool) -> u64 {
+    if !crate::swap::room(1) { return 0; }
+    let begun = crate::entropy::tsc();
+    let got = reclaim_from(s, want, deferred);
+    crate::swap::RECLAIMED.fetch_add(got, Ordering::Relaxed);
+    RECLAIMS.fetch_add(1, Ordering::Relaxed);
+    RECLAIM_LONGEST.fetch_max(crate::entropy::tsc().saturating_sub(begun), Ordering::Relaxed);
+    got
+}
+fn reclaim_from(s: &mut Sched, want: u64, deferred: bool) -> u64 {
     let cpu = smp::cpu() as u8;
     let mut c: Vec<(bool, usize, (usize, bool, Vec<(u64, u64)>))> = Vec::new();
     for (i, t) in s.tasks.iter().enumerate() {
@@ -115,12 +129,10 @@ pub(super) fn reclaim(s: &mut Sched, want: u64, deferred: bool) -> u64 {
     let mut got = 0;
     for pass in 0..2 {
         for (i, _, busy, pins) in c.iter().map(|x| (x.2.0, x.1, x.2.1, &x.2.2)) {
-            if got >= want { break; }
+            if got >= want || !crate::swap::room(1) { return got; }
             if let Some(sp) = s.tasks[i].as_mut().and_then(|t| t.own_mut(&mut s.spaces)) { got += if busy { sp.reclaim_limbo(want - got, pass == 1, pins) } else { sp.reclaim(want - got, pass == 1, pins) }; }
         }
-        if got >= want { break; }
     }
-    crate::swap::RECLAIMED.fetch_add(got, Ordering::Relaxed);
     got
 }
 
@@ -132,10 +144,13 @@ pub(super) fn mem_may_wait(s: &mut Sched, i: usize) -> bool {
     now <= t.nowait + 200
 }
 
+/// Makes room for `extra` pages by ending the biggest ordinary-user process, instead of refusing the request.
+/// `me` is the pid asking; if it is the one ended the answer is `SelfKilled`.
 pub(super) fn make_room(s: &mut Sched, me: u32, extra: u64) -> Room { make_room_wait(s, me, extra, false) }
 
 /// `make_room`, where the caller can try again shortly (`Room::Wait`): pages just taken from programs running on
-/// other CPUs are still in limbo until the kernel task's next TLB shootdown, so their frames are not free yet.
+/// other CPUs are still in limbo until the kernel task's next TLB shootdown, so their frames are not free yet, and swap
+/// that fills the memory set aside for it is on its way to the disk.
 pub(super) fn make_room_wait(s: &mut Sched, me: u32, extra: u64, may_wait: bool) -> Room {
     if over_budget(s, extra) {
         let over = (user_in_use(s) + extra).saturating_sub(sysabi::USER_BUDGET_PAGES);
@@ -147,7 +162,8 @@ pub(super) fn make_room_wait(s: &mut Sched, me: u32, extra: u64, may_wait: bool)
         let over = (user_in_use(s) + extra).saturating_sub(sysabi::USER_BUDGET_PAGES);
         let got = reclaim(s, over.max(1) + 32, true);
         SYNC_RECLAIMED.fetch_add(got, Ordering::Relaxed);
-        if over_budget(s, extra) && may_wait && (got > 0 || crate::swap::LIMBO.load(Ordering::Relaxed) > 0) { return Room::Wait; }
+        let coming = got > 0 || crate::swap::LIMBO.load(Ordering::Relaxed) > 0 || crate::swap::spill_due(TICKS.load(Ordering::Relaxed));
+        if over_budget(s, extra) && may_wait && coming { return Room::Wait; }
     }
     for _ in 0..4 {
         if !over_budget(s, extra) { return Room::Ok; }
@@ -551,8 +567,9 @@ pub fn serve_swap(swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u8>, ()>) {
         }
     }
     serve_pageins(true, swapper);
-    // Move in-memory swap to disk.
-    if swap::spill_due(now) {
+    // Move in-memory swap to disk: one cluster a pass, more while programs may be waiting for room in it.
+    for _ in 0..if swap::RAM_BYTES.load(Ordering::Relaxed) > sysabi::SWAP_MAX_BYTES / 2 { 8 } else { 1 } {
+        if !swap::spill_due(now) { break; }
         let mut batch: Vec<(u32, u64, Vec<u8>)> = Vec::new();
         without_interrupts(|| {
             let s = SCHED.lock();
@@ -561,22 +578,21 @@ pub fn serve_swap(swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u8>, ()>) {
                 if let Some(sp) = t.own(&s.spaces) { for (va, d) in sp.ram_entries(swap::CLUSTER_PAGES - batch.len()) { batch.push((t.pid, va, d)); } }
             }
         });
-        if batch.len() >= 8 {
-            let id = swap::new_cluster();
-            let blob = { let refs: Vec<&[u8]> = batch.iter().map(|b| b.2.as_slice()).collect(); swap::encode(id, &refs) };
-            if swapper(SwapOp::Write(id, &blob)).is_ok() {
-                swap::DISK_WRITES.fetch_add(1, Ordering::Relaxed);
-                without_interrupts(|| {
-                    let mut lock = SCHED.lock(); let s = &mut *lock;
-                    let still: Vec<bool> = batch.iter().map(|(pid, va, d)| s.tasks.iter().flatten().find(|t| t.pid == *pid && !t.idle && !t.thread).and_then(|t| t.own(&s.spaces)).is_some_and(|sp| sp.ram_matches(*va, d))).collect();
-                    swap::register(id, still.iter().filter(|&&b| b).count() as u32);
-                    for (k, (pid, va, _)) in batch.iter().enumerate() {
-                        if !still[k] { continue; }
-                        if let Some(sp) = s.tasks.iter_mut().flatten().find(|t| t.pid == *pid && !t.idle && !t.thread).and_then(|t| t.own_mut(&mut s.spaces)) { sp.mark_disk(*va, id, k as u16); }
-                    }
-                });
-            } else { swap::disk_failed(now); }
-        }
+        if batch.len() < 8 { break; }
+        let id = swap::new_cluster();
+        let blob = { let refs: Vec<&[u8]> = batch.iter().map(|b| b.2.as_slice()).collect(); swap::encode(id, &refs) };
+        if swapper(SwapOp::Write(id, &blob)).is_ok() {
+            swap::DISK_WRITES.fetch_add(1, Ordering::Relaxed);
+            without_interrupts(|| {
+                let mut lock = SCHED.lock(); let s = &mut *lock;
+                let still: Vec<bool> = batch.iter().map(|(pid, va, d)| s.tasks.iter().flatten().find(|t| t.pid == *pid && !t.idle && !t.thread).and_then(|t| t.own(&s.spaces)).is_some_and(|sp| sp.ram_matches(*va, d))).collect();
+                swap::register(id, still.iter().filter(|&&b| b).count() as u32);
+                for (k, (pid, va, _)) in batch.iter().enumerate() {
+                    if !still[k] { continue; }
+                    if let Some(sp) = s.tasks.iter_mut().flatten().find(|t| t.pid == *pid && !t.idle && !t.thread).and_then(|t| t.own_mut(&mut s.spaces)) { sp.mark_disk(*va, id, k as u16); }
+                }
+            });
+        } else { swap::disk_failed(now); }
     }
     for c in swap::take_dead() { let _ = swapper(SwapOp::Delete(c)); }
 }
