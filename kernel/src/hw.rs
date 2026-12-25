@@ -668,6 +668,7 @@ impl Hw {
         } else {
             v.push(String::from(if n.static_v4.is_some() { "  inet     none (the static address is being set)" } else { "  inet     none (DHCP failed)" }));
         }
+        if !n.found_as.is_empty() { v.push(format!("  name     {}  (others on the network find this computer by it)", n.found_as)); }
         if let Some(six) = n.v6() {
             for a in six.address.split(", ").filter(|a| !a.is_empty()) { v.push(format!("  inet6    {}/64  SLAAC from router {}", a, if six.router.is_empty() { "(none)" } else { six.router.as_str() })); }
             if !six.dhcp.is_empty() { v.push(format!("  inet6    {}  from the DHCPv6 server", six.dhcp)); }
@@ -825,6 +826,7 @@ impl Hw {
         let mut n = Net::new(nic::UserNic::new(mac));
         firewall.services.clear();
         n.firewall = firewall;
+        n.set_name(crate::settings::network_name());
         let ok = n.dhcp(5000);
         n.events.clear();
         log(if ok { format!("[ ok ] resume: {} back, DHCP lease {}", driver, nic::ip_str(&n.ip)) } else { format!("[warn] resume: {} back, no DHCP lease", driver) });

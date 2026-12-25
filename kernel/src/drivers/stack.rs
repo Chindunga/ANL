@@ -165,6 +165,10 @@ pub struct Net {
     /// so the next state check tells the desktop even if the state looks unchanged.
     pub wifi_bar_stale: bool,
     pub wifi_dirty: bool,
+    /// The name others on the network may find this computer by (`set_name`), and the one they do find it by, with
+    /// `.local` (netd says it: another machine may have had the first).
+    name: Option<String>,
+    pub found_as: String,
     /// The VPN's configuration while the tunnel is up, given to each new netd before anything else, so that what goes
     /// through the tunnel never goes past it because netd was started again. `vpn_auto`: brought up at every start,
     /// from `VPN_FILE`; `vpn_dirty` when that file must be written (or emptied).
@@ -246,7 +250,7 @@ pub struct V6 {
 impl Net {
     pub fn new(nic: UserNic) -> Net {
         let mut n = Net { nic, ip: [0; 4], prefix: 0, router: [0; 4], dns_server: [0; 4], server: [0; 4], lease: None, events: Vec::new(), serve: None,
-            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, sends: 0, send_us: 0, send_max_us: 0, recvs: 0, recv_us: 0, recv_max_us: 0, recv_bytes: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), injected: alloc::collections::VecDeque::new(), injected_total: 0, judged: alloc::collections::VecDeque::new(), arrived: false, socks_opened: 0, static_v4: None, net_dirty: false, wifi_known: Vec::new(), wifi_dirty: false, vpn_conf: None, vpn_auto: false, vpn_dirty: false, vpn_port: None, wifi_used: false, wifi_bar_stale: false, impair: 0, impaired: [0; 2], impair_seen: [0; 2] };
+            firewall: Firewall::default(), tx_bad: 0, asked: 0, ask_us: 0, ask_max_us: 0, sends: 0, send_us: 0, send_max_us: 0, recvs: 0, recv_us: 0, recv_max_us: 0, recv_bytes: 0, pid: 0, ctl: 0, rx_wr: 0, tx_rd: 0, log_rd: 0, fetch_ack: 0, req_seq: 0, restarts: 0, ended_at: 0, socks: Vec::new(), listens: Vec::new(), injected: alloc::collections::VecDeque::new(), injected_total: 0, judged: alloc::collections::VecDeque::new(), arrived: false, socks_opened: 0, static_v4: None, net_dirty: false, wifi_known: Vec::new(), wifi_dirty: false, name: None, found_as: String::new(), vpn_conf: None, vpn_auto: false, vpn_dirty: false, vpn_port: None, wifi_used: false, wifi_bar_stale: false, impair: 0, impaired: [0; 2], impair_seen: [0; 2] };
         if let Err(e) = n.start() {
             // Where initd runs, its netd may not have been started yet: `poll` takes it over when it is.
             if proc::init_managed() { n.events.push(String::from("net: the adapter waits for netd, which initd starts")); }
@@ -316,6 +320,7 @@ impl Net {
         self.socks.clear();
         for (_, p, port) in core::mem::take(&mut self.listens) { self.firewall.listen(p, port, false); }
         self.vpn_listen(None);
+        self.found_as.clear();
         self.pid = 0;
         RUNNING.store(0, core::sync::atomic::Ordering::Relaxed);
         self.ip = [0; 4];
@@ -323,7 +328,7 @@ impl Net {
     }
 
     /// Brings back what the kernel keeps for `netd` across its restarts: the VPN (first, so that nothing goes past it),
-    /// the Wi-Fi networks, the HTTP server and the static address.
+    /// the computer's name, the Wi-Fi networks, the HTTP server and the static address.
     fn replay(&mut self, port: Option<u16>) {
         if let Some(c) = self.vpn_conf.take() {
             let dirty = self.vpn_dirty;
@@ -332,6 +337,7 @@ impl Net {
             self.vpn_conf.get_or_insert(c);
             self.vpn_dirty = dirty;
         }
+        if self.name.is_some() { self.name_tell(); }
         if !self.wifi_known.is_empty() { if let Err(e) = self.wifi_tell() { self.events.push(format!("net: the remembered Wi-Fi networks did not reach netd: {}", e)); } }
         if let Some(p) = port { if let Err(e) = self.start_server(p) { self.events.push(format!("net: the HTTP server did not come back: {}", e)); } }
         if let Some(s) = self.static_v4 { if let Err(e) = self.ifconfig(Some(s)) { self.events.push(format!("net: the static address did not come back: {}", e)); } }
@@ -458,6 +464,8 @@ impl Net {
             self.lease = (c.lease != ipc::NO_LEASE).then_some(c.lease);
         }
         if let Some(s) = self.serve.as_mut() { s.hits = c.serve_hits; }
+        let name = &c.name[..c.name.iter().position(|b| *b == 0).unwrap_or(0)];
+        if name != self.found_as.as_bytes() && name.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')) { self.found_as = String::from_utf8_lossy(name).into_owned(); }
         self.arrived |= woke;
         if woke || lines > 0 || pending > 0 { self.wake(); }
     }
@@ -866,6 +874,22 @@ impl Net {
         let t = String::from_utf8_lossy(&d);
         let dbm = t.find(" dBm").and_then(|e| t[..e].rsplit(' ').next()).and_then(|n| n.parse::<i32>().ok()).unwrap_or(-90);
         match dbm { s if s >= -55 => 3, s if s >= -70 => 2, _ => 1 }
+    }
+
+    /// The name others on the network may find this computer by, None for none: netd tells it, and the firewall lets their
+    /// questions in. Kept for the next netd.
+    pub fn set_name(&mut self, name: Option<String>) {
+        if name == self.name { return; }
+        if name.is_some() != self.name.is_some() && !self.firewall.listen(Proto::Udp, ipc::MDNS_PORT, name.is_some()) {
+            self.events.push(String::from("net: too many listening services: others cannot ask for this computer's name"));
+        }
+        self.name = name;
+        if self.pid != 0 { self.name_tell(); }
+    }
+
+    fn name_tell(&mut self) {
+        let n = self.name.clone().unwrap_or_default();
+        if let Err(e) = self.ask(ipc::OP_NAME, [!n.is_empty() as u64, 0, 0], n.as_bytes(), 1000) { self.events.push(format!("net: the network service did not take the computer's name: {}", e)); }
     }
 
     /// Tells netd the remembered networks; it joins the strongest one in range by itself.

@@ -173,7 +173,7 @@ for the session but cannot be saved.
 
 Settings > Region has the language and the keyboard as well, and the system's time zone and name, which an administrator
 can change. The language shows how it writes a date, a time and a number. Typing finds a time zone by a part of its name,
-and Enter takes it; the page then says whether the system has it. Its layout is in `gfx/src/region.rs`. The host test
+and Enter takes it; the page then says whether the system has it. A switch lets others on the network find the computer by its name, and says by which. Its layout is in `gfx/src/region.rs`. The host test
 `settings_region` and the services suite go through it.
 
 The Settings tab names and the Accessibility row labels come from the message catalogs, so they follow the

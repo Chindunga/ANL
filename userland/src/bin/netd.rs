@@ -27,9 +27,9 @@ use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, ChecksumCapabilities, DeviceCapabilities, Medium};
 use smoltcp::socket::{dhcpv4, icmp, tcp, udp};
 use smoltcp::time::{Duration, Instant};
-use smoltcp::wire::{DhcpRepr, EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, Icmpv6Packet, Icmpv6Repr, IpAddress, IpCidr, Ipv4Address, Ipv6Address};
+use smoltcp::wire::{DhcpOption, DhcpRepr, EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, Icmpv6Packet, Icmpv6Repr, IpAddress, IpCidr, Ipv4Address, Ipv6Address};
 use netproto::filter::{addr_str, as_v4, endpoint_str, Addr};
-use netproto::ndp;
+use netproto::{mdns, ndp};
 entry!(main);
 
 #[global_allocator]
@@ -93,12 +93,16 @@ fn ip_str(a: &[u8; 4]) -> String { format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]
 /// netd reads them itself.
 /// `radio` is the Wi-Fi station, once a scan or join has turned it on.
 struct Rings { rx: *mut u8, tx: *mut u8, tx_full: u64, /** Router advertisements not read yet. */ ra: Vec<Vec<u8>>, claims: Vec<Vec<u8>>, radio: Option<Radio>,
+    /// While others may find this computer by its name: what came to the multicast DNS port.
+    names: Option<VecDeque<Vec<u8>>>,
     /// Packets inside the VPN tunnel that the firewall let through, without the header they were judged with: those
     /// from the peer, for the tunnel's stack, and those to encrypt.
     tun_in: VecDeque<Vec<u8>>, tun_out: VecDeque<Vec<u8>> }
 
 /// Packets of the tunnel waiting at each step (`ipc::SLOTS`); more are dropped, as on a full link.
 const TUN_QUEUE: usize = ipc::SLOTS;
+/// Multicast DNS packets waiting to be read; more are dropped, their senders ask again.
+const NAMES_QUEUE: usize = 32;
 
 impl Rings {
     fn slot(base: *mut u8, i: u32) -> *mut u8 { unsafe { base.add((i as usize % ipc::SLOTS) * ipc::SLOT_BYTES) } }
@@ -121,6 +125,13 @@ impl Rings {
                     134 if self.ra.len() < 8 => self.ra.push(f.clone()),
                     135 | 136 if self.claims.len() < 32 => self.claims.push(f.clone()),
                     _ => {}
+                }
+            }
+            // What is for `name_step` is not for smoltcp, which has no socket on that port and is in no group.
+            if let (Some(f), Some(q)) = (frame.as_ref().filter(|_| ours), self.names.as_mut()) {
+                if netproto::filter::classify(f).is_some_and(|p| p.proto == netproto::filter::Proto::Udp && p.dport == Some(mdns::PORT)) {
+                    if q.len() < NAMES_QUEUE { q.push_back(f.clone()); }
+                    continue;
                 }
             }
             if let Some(f) = frame { return Some((f, flag)); }
@@ -230,9 +241,6 @@ struct Conn { h: At, req: Vec<u8>, out: Vec<u8>, sent: usize, closing: bool, pee
 const SERVE_TUN: usize = 2;
 struct Server { port: u16, conns: Vec<Conn>, hits: u64 }
 
-/// The multicast DNS group and port.
-const MDNS: ([u8; 4], u16) = ([224, 0, 0, 251], 5353);
-
 /// A program's connection (`CALL_NET_*`): the kernel names it by id and keeps who owns it.
 /// `udp` is the far end of a UDP connection, or for a UDP listener (`any`) the sender of the last datagram.
 /// A TCP listener keeps its waiting sockets in `backlog` (`h` is the first of them), those on the VPN tunnel among
@@ -242,12 +250,20 @@ struct AppSock { id: u32, h: At, udp: Option<(IpAddress, u16)>, any: bool, other
 /// Most program connections netd keeps (the kernel's limit is the same).
 const APP_SOCKS: usize = 32;
 
+/// A DHCP client that sends `options` along.
+fn dhcp_client(options: &'static [DhcpOption<'static>]) -> dhcpv4::Socket<'static> { let mut s = dhcpv4::Socket::new(); s.set_outgoing_options(options); s }
+
 struct Net {
     rings: Rings,
     iface: Interface,
     sockets: SocketSet<'static>,
     /// The DHCP client; None while the admin set a static address.
     dhcp: Option<SocketHandle>,
+    /// The client was started again to tell the server a name: the address of the lease it had stays until it has one
+    /// again, or until that lease ends. When that is, for the lease in use.
+    dhcp_again: bool, lease_end: u64,
+    /// This computer's name on the link, and what is told to the DHCP server of it.
+    host: mdns::Host, told: &'static [DhcpOption<'static>],
     /// The DHCP server's resolver, asked over UDP port 53.
     dns: Vec<[u8; 4]>,
     /// The resolver the admin named (`net dns server`), with its port; it takes the place of DHCP's.
@@ -316,6 +332,7 @@ impl Net {
         self.iface.poll(now(), &mut Phy(&mut self.rings), &mut self.sockets);
         self.vpn_step();
         self.wifi_step();
+        self.name_step();
         let Some(dhcp) = self.dhcp else { return };
         let ev = match self.sockets.get_mut::<dhcpv4::Socket>(dhcp).poll() {
             None => None,
@@ -326,17 +343,15 @@ impl Net {
             }
         };
         match ev {
-            None => {}
-            Some(None) => {
-                self.iface.update_ip_addrs(|a| a.retain(|c| !matches!(c, IpCidr::Ipv4(_))));
-                self.iface.routes_mut().remove_default_ipv4_route();
-                if self.ip != [0; 4] { self.event(String::from("dhcp: lease lost")); }
-                self.ip = [0; 4];
-                put!(ip, [0; 4]);
-            }
+            None => if self.dhcp_again && uptime_ms() >= self.lease_end { self.dhcp_again = false; self.lease_lost(); },
+            // Started again (`name_said`): the lease is still good.
+            Some(None) if self.dhcp_again => {}
+            Some(None) => self.lease_lost(),
             Some(Some((addr, router, dns, server, lease))) => {
                 self.iface.update_ip_addrs(|a| { a.retain(|c| !matches!(c, IpCidr::Ipv4(_))); let _ = a.push(IpCidr::Ipv4(addr)); });
                 match router { Some(r) => { let _ = self.iface.routes_mut().add_default_ipv4_route(r); } None => { self.iface.routes_mut().remove_default_ipv4_route(); } }
+                self.dhcp_again = false;
+                self.lease_end = uptime_ms() + u64::from(lease.unwrap_or(u32::MAX)) * 1000;
                 self.ip = oct(addr.address());
                 let router = router.map(oct).unwrap_or([0; 4]);
                 // Every resolver the server named (smoltcp keeps up to 3); the first is the one reported.
@@ -355,11 +370,20 @@ impl Net {
         }
     }
 
+    fn lease_lost(&mut self) {
+        self.iface.update_ip_addrs(|a| a.retain(|c| !matches!(c, IpCidr::Ipv4(_))));
+        self.iface.routes_mut().remove_default_ipv4_route();
+        if self.ip != [0; 4] { self.event(String::from("dhcp: lease lost")); }
+        self.ip = [0; 4];
+        put!(ip, [0; 4]);
+    }
+
     /// Milliseconds until the stack's next timer, the tunnel's included; at most `most`.
     fn delay(&mut self, most: u64) -> u64 {
+        let most = self.host.wake().map_or(most, |t| most.min(t.saturating_sub(uptime_ms())));
         let ms = |d: Option<Duration>| d.map_or(most, |d| d.total_millis());
         let own = ms(self.iface.poll_delay(now(), &self.sockets));
-        own.min(self.vpn.as_mut().map_or(most, |v| ms(v.iface.poll_delay(now(), &v.sockets)))).clamp(1, most)
+        own.min(self.vpn.as_mut().map_or(most, |v| ms(v.iface.poll_delay(now(), &v.sockets)))).min(most).max(1)
     }
 
     /// Polls until `f` gives an answer or `ms` pass, sleeping until smoltcp's next timer or a kernel wake-up.
@@ -418,6 +442,7 @@ impl Net {
             if c.addrs.is_empty() { return Err(format!("{}: name not found (cached)", name)); }
             return Ok((c.addrs.clone(), 0, Some((c.until - t) / 1000)));
         }
+        if mdns::is_local(&key) { return self.ask_link(&key, six, budget); }
         let servers = self.resolvers();
         if servers.is_empty() { return Err(String::from("no DNS server (neither DHCP nor an IPv6 router named one)")); }
         self.dns_misses += 1;
@@ -493,6 +518,40 @@ impl Net {
         Err(format!("no DNS answer for {} within {} s ({})", name, budget.div_ceil(1000), last))
     }
 
+    /// A name that ends in `.local`: the machines on the link are asked who has it, three times at most, and no DNS server
+    /// is (RFC 6762 §3): it would learn a name that is none of its business.
+    fn ask_link(&mut self, name: &str, six: bool, budget: u64) -> Result<(Vec<Addr>, u64, Option<u64>), String> {
+        if self.host.known() && self.host.name().eq_ignore_ascii_case(name) {
+            return Ok((self.host.addrs().iter().copied().filter(|a| as_v4(a).is_none() == six).collect(), 0, None));
+        }
+        let t = uptime_ms();
+        self.dns_misses += 1;
+        let id = self.sock_mdns()?;
+        let mut found = None;
+        for (n, wait) in [250u64, 1000, 1750].into_iter().enumerate() {
+            let left = (t + budget).saturating_sub(uptime_ms()).min(wait);
+            if left == 0 { break; }
+            self.rng ^= self.rng << 13; self.rng ^= self.rng >> 7; self.rng ^= self.rng << 17;
+            let qid = (self.rng >> 24) as u16;
+            if let Err(e) = self.sock_send(id, &mdns::question(qid, name)) { self.sock_close(id); return Err(e); }
+            found = self.until(left, |net| {
+                let h = net.apps.iter().find(|a| a.id == id)?.h;
+                while let Ok((b, m)) = net.udp(h).recv() { if m.endpoint.port == mdns::PORT { if let Some(a) = mdns::addresses(b, qid, name, six) { return Some(a); } } }
+                None
+            });
+            if found.is_some() || n == 2 { break; }
+        }
+        self.sock_close(id);
+        let kind = if six { "no IPv6 address" } else { "no IPv4 address" };
+        match found {
+            Some((addrs, ttl)) => {
+                self.remember(name, six, addrs.clone(), u64::from(ttl));
+                if addrs.is_empty() { Err(format!("{}: {}", name, kind)) } else { Ok((addrs, uptime_ms() - t, None)) }
+            }
+            None => { self.remember(name, six, Vec::new(), DNS_NEGATIVE_S); Err(format!("no machine on the network answers to {}", name)) }
+        }
+    }
+
     fn udp_ask(&mut self, dst: Addr, dport: u16, data: &[u8], ms: u64) -> Result<Vec<u8>, String> {
         let mk = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0u8; 8192]);
         let tun = self.via(&dst)?;
@@ -518,9 +577,10 @@ impl Net {
         let t = if a == 0 {
             // Already on DHCP (`net dhcp` again, or the kernel after a wake): start over for a fresh lease.
             match self.dhcp {
-                None => self.dhcp = Some(self.sockets.add(dhcpv4::Socket::new())),
+                None => self.dhcp = Some(self.sockets.add(dhcp_client(self.told))),
                 Some(h) => self.sockets.get_mut::<dhcpv4::Socket>(h).reset(),
             }
+            self.dhcp_again = false;
             self.ip = [0; 4];
             self.dns.clear();
             put!(ip, [0; 4]);
@@ -593,7 +653,7 @@ impl Net {
         // RFC 6762 §11: a hop limit of 255 shows the question comes from the same link.
         s.set_hop_limit(Some(255));
         let (id, h) = (self.new_id(), self.add(false, s));
-        self.apps.push(AppSock { id, h, udp: Some((v4(MDNS.0), MDNS.1)), any: false, other: None, listen: None, closing: None });
+        self.apps.push(AppSock { id, h, udp: Some((v4(mdns::GROUP), mdns::PORT)), any: false, other: None, listen: None, closing: None });
         Ok(id)
     }
 
@@ -797,7 +857,7 @@ impl Net {
                 let s = self.udp(h);
                 // Only datagrams from the host and port the program named; a question to the mDNS group is
                 // answered by each who has an answer.
-                let group = addr == v4(MDNS.0);
+                let group = addr == v4(mdns::GROUP);
                 while let Ok((b, m)) = s.recv() {
                     if (group || m.endpoint.addr == addr) && m.endpoint.port == port { return Ok((ipc::SOCK_ST_OPEN, b[..b.len().min(max)].to_vec(), 0, 0)); }
                 }
@@ -968,6 +1028,74 @@ impl Net {
         self.v6_addrs();
     }
 
+    /// The computer's name for others on the link (`ipc::OP_NAME`): empty for none.
+    fn name_said(&mut self, name: &str) {
+        self.rings.names = (!name.is_empty()).then(VecDeque::new);
+        // A goodbye goes out before the name is gone.
+        self.host.set(name, self.host.addrs().to_vec().as_slice(), uptime_ms());
+        self.name_step();
+        if self.told.first().map_or("", |o| core::str::from_utf8(o.data).unwrap_or("")) == name { return; }
+        // Kept for as long as netd runs: a name is changed a few times at most.
+        self.told = if name.is_empty() { &[] } else {
+            let data: &'static [u8] = Vec::leak(name.as_bytes().to_vec());
+            Vec::leak(vec![DhcpOption { kind: 12, data }])
+        };
+        let Some(h) = self.dhcp else { return };
+        // With a lease already the server hears of a name only by a new request for it (the address stays meanwhile); that
+        // there is none any more it hears when the lease is renewed.
+        if self.ip == [0; 4] || name.is_empty() { self.sockets.get_mut::<dhcpv4::Socket>(h).set_outgoing_options(self.told); return; }
+        self.sockets.remove(h);
+        self.dhcp = Some(self.sockets.add(dhcp_client(self.told)));
+        self.dhcp_again = true;
+    }
+
+    /// This computer's name on the link: what others ask and say about names, and what it says itself.
+    fn name_step(&mut self) {
+        if self.rings.names.is_none() && self.host.wake().is_none() && get!(name)[0] == 0 { return; }
+        let t = uptime_ms();
+        // The addresses others are told: those that last (the temporary ones are made so that nobody knows them).
+        let four = (self.ip != [0; 4]).then(|| netproto::filter::v4(self.ip));
+        let six: Vec<Addr> = self.nets6.lasting().chain(self.dhcp6.lease().map(|l| l.addr)).filter(|a| self.checks6.usable(a)).collect();
+        let addrs: Vec<Addr> = four.into_iter().chain(six).collect();
+        if self.host.addrs() != &addrs[..addrs.len().min(mdns::MAX_ADDRS)] { self.host.set(&self.host.asked(), &addrs, t); }
+        self.name_send(None);
+        while let Some(f) = self.rings.names.as_mut().and_then(|q| q.pop_front()) {
+            let Some((mac, from, port, p)) = mdns::heard(&f, self.mac) else { continue };
+            // From this link only: the port is open to every sender the firewall lets in.
+            let near = match as_v4(&from) {
+                Some(a) => self.iface.ip_addrs().iter().any(|c| matches!(c, IpCidr::Ipv4(c) if c.contains_addr(&Ipv4Address::from(a)))),
+                None => ndp::is_link_local(&from),
+            };
+            if !near { continue; }
+            self.host.take(p, from, port, t);
+            self.name_send(Some((mac, from)));
+        }
+        while let Some(e) = self.host.event() {
+            self.event(match e {
+                mdns::Event::Named(n) => format!("mdns: others on the network find this computer as {}", n),
+                mdns::Event::Taken(n) => format!("mdns: another machine is {} already", n),
+            });
+        }
+        let mut b = [0u8; ipc::NAME_BYTES];
+        if self.host.known() { let n = self.host.name(); let n = n.as_bytes(); let k = n.len().min(b.len()); b[..k].copy_from_slice(&n[..k]); }
+        if get!(name) != b { put!(name, b); ring_kernel(); }
+    }
+
+    /// Sends what the name's keeper has to say: to all on the link, over IPv4 and IPv6, or to `asker` alone.
+    fn name_send(&mut self, asker: Option<([u8; 6], Addr)>) {
+        while let Some(o) = self.host.next(uptime_ms()) {
+            let four = (self.ip != [0; 4]).then(|| netproto::filter::v4(self.ip));
+            match o.to {
+                Some((a, port)) => {
+                    let Some((mac, _)) = asker.filter(|x| x.1 == a) else { continue };
+                    let Some(src) = (if as_v4(&a).is_some() { four } else { Some(self.ll6) }) else { continue };
+                    self.rings.send_link(&mdns::frame(self.mac, src, Some((mac, a, port)), &o.packet));
+                }
+                None => for src in four.into_iter().chain([self.ll6]) { self.rings.send_link(&mdns::frame(self.mac, src, None, &o.packet)); },
+            }
+        }
+    }
+
     /// Asks the DHCPv6 servers of the link what the routers said they give out, and takes their answers.
     fn dhcp6_step(&mut self, t: u64) {
         let mut events = Vec::new();
@@ -1030,6 +1158,8 @@ impl Net {
 
     /// init stops netd (the machine turns off, or a restart of the service): it takes leave of the networks first.
     fn leave(&mut self) {
+        let bye = self.host.leave();
+        if let Some(o) = bye { for src in (self.ip != [0; 4]).then(|| netproto::filter::v4(self.ip)).into_iter().chain([self.ll6]) { self.rings.send_link(&mdns::frame(self.mac, src, None, &o.packet)); } }
         self.give_back();
         let _ = self.wifi_request(ipc::WIFI_LEAVE, &[]);
         self.drained();
@@ -1292,6 +1422,7 @@ impl Net {
                 self.event(t.clone());
                 Ok((0, 0, 0, t.into_bytes()))
             },
+            ipc::OP_NAME => { let name = if a & 1 != 0 { String::from_utf8(payload.clone()).unwrap_or_default() } else { String::new() }; self.name_said(&name); Ok((0, 0, 0, Vec::new())) }
             ipc::OP_IFCONFIG => Ok((0, 0, 0, self.ifconfig(a, b, c).into_bytes())),
             ipc::OP_UDP => self.udp_ask(netproto::filter::v4(ipc::arg_addr(a)), b as u16, &payload, ms).map(|d| (0, 0, 0, d)),
             ipc::OP_TCP => self.tcp_exchange(netproto::filter::v4(ipc::arg_addr(a)), b as u16, &payload, ms).map(|(d, hs, total)| (hs, total, 0, d)),
@@ -1668,13 +1799,13 @@ extern "C" fn run() -> ! {
     put!(magic, ipc::MAGIC);
     Line::new().s("netd: ctl ").h(ctl() as u64).say();
 
-    let mut rings = Rings { rx, tx, tx_full: 0, ra: Vec::new(), claims: Vec::new(), radio: None, tun_in: VecDeque::new(), tun_out: VecDeque::new() };
+    let mut rings = Rings { rx, tx, tx_full: 0, ra: Vec::new(), claims: Vec::new(), radio: None, names: None, tun_in: VecDeque::new(), tun_out: VecDeque::new() };
     let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
     cfg.random_seed = seed;
     let iface = Interface::new(cfg, &mut Phy(&mut rings), now());
     let mut sockets = SocketSet::new(Vec::new());
-    let dhcp = sockets.add(dhcpv4::Socket::new());
-    let mut net = Net { rings, iface, sockets, dhcp: Some(dhcp), dns: Vec::new(), dns_manual: None, dns6: Vec::new(), dns_from: None, rng: seed | 1, ip: [0; 4], dns_cache: Vec::new(), dns_hits: 0, dns_misses: 0,
+    let dhcp = sockets.add(dhcp_client(&[]));
+    let mut net = Net { rings, iface, sockets, dhcp: Some(dhcp), dhcp_again: false, lease_end: 0, host: mdns::Host::new(seed.rotate_left(32)), told: &[], dns: Vec::new(), dns_manual: None, dns6: Vec::new(), dns_from: None, rng: seed | 1, ip: [0; 4], dns_cache: Vec::new(), dns_hits: 0, dns_misses: 0,
         next_port: 49152 + (seed as u16 & 0x3FFF), serve: None, lines: VecDeque::new(), fetch_base: fetch, fetch_seq: 0, vpn: None,
         apps: Vec::new(), next_sock: 1, mac, ll6: ndp::link_local(mac), nets6: ndp::Nets::default(), checks6: ndp::Checks::default(), router6: None, dhcp6: dhcp6::Client::new(mac), want6: dhcp6::Want::Nothing, dhcp6_sock: None, rs_sent: 0, rs_at: 0, ra_seen: false };
     net.v6_addrs();
@@ -1782,6 +1913,9 @@ impl Net {
         self.checks6 = ndp::Checks::default();
         self.rings.ra.clear();
         self.rings.claims.clear();
+        if let Some(q) = self.rings.names.as_mut() { q.clear(); }
+        self.host.moved(uptime_ms());
+        self.dhcp_again = false;
         // The radio carries smaller packets than the wire: a new interface, with the size of the link now in use.
         let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(self.mac)));
         cfg.random_seed = self.rng;

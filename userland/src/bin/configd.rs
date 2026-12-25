@@ -11,9 +11,10 @@
 //! The file service lets initd's configd, and only it, use that file (the service account has no person behind it);
 //! its own path limits allow that and nothing else.
 //!
-//! configd is the one authority for the system's settings (docs/DAEMONS.md): `hostname`, `locale` and
-//! `timezone`. Their values are checked (a host name of letters, digits and dashes; a locale the system has; a
-//! time zone `UTC`, `UTC+H`, `UTC-H[:MM]` or a name such as `Europe/Berlin`), and the system applies them from configd: when it is ready and after
+//! configd is the one authority for the system's settings (docs/DAEMONS.md): `hostname`, `locale`,
+//! `timezone` and `discoverable` (whether others on the network may find the computer by its name). Their values are
+//! checked (a host name of letters, digits and dashes; a locale the system has; a time zone `UTC`, `UTC+H`, `UTC-H[:MM]`
+//! or a name such as `Europe/Berlin`; `on` or `off`), and the system applies them from configd: when it is ready and after
 //! every change it writes `configd: apply <key> <value>`, which the kernel reads from initd's configd only. The
 //! shell's `locale` and `config set` reach configd through the kernel (messages from pid 0, `set` only).
 #![no_std]
@@ -31,7 +32,7 @@ entry!(main);
 fn key_ok(k: &str) -> bool { !k.is_empty() && k.len() <= 24 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') }
 
 /// The settings the system applies, with their defaults.
-const SYSTEM: [(&str, &str); 3] = [("hostname", "aurora"), ("locale", "en-GB"), ("timezone", "UTC+2")];
+const SYSTEM: [(&str, &str); 4] = [("hostname", "aurora"), ("locale", "en-GB"), ("timezone", "UTC+2"), ("discoverable", "off")];
 
 /// Is `v` a value the system can apply for `k`? Other keys take any value.
 fn value_ok(k: &str, v: &str) -> bool {
@@ -39,6 +40,7 @@ fn value_ok(k: &str, v: &str) -> bool {
         "hostname" => !v.is_empty() && v.len() <= 32 && !v.starts_with('-') && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
         "locale" => gfx::intl::find(v).is_some_and(|l| l.tag == v),
         "timezone" => gfx::intl::zones::find(v).is_some(),
+        "discoverable" => matches!(v, "on" | "off"),
         _ => true,
     }
 }

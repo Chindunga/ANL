@@ -21,6 +21,9 @@ pub struct RegionState {
     /// As the system has them.
     pub hostname: String,
     pub zone: String,
+    /// Whether others on the network may find this computer by its name, and the name they find it by.
+    pub shared: bool,
+    pub found_as: String,
     /// When they were read, in seconds since 1970; 0 without a system that says.
     pub now: i64,
     /// The computer's name as it is being typed.
@@ -33,6 +36,8 @@ pub struct RegionState {
     pub top: usize,
     /// What the settings service was asked for: until when it is waited for, and when it is looked for next.
     pub asked: Option<(&'static str, String, u64, u64)>,
+    /// The network was told a name or none: until when it is looked for, and when it is next.
+    pub net: Option<(u64, u64)>,
     pub msg: String,
     pub ok: bool,
 }
@@ -70,6 +75,13 @@ impl RegionState {
     /// The name that was typed, if the computer has another one.
     pub fn new_name(&self) -> Option<&str> { self.name.as_deref().filter(|n| !n.is_empty() && *n != self.hostname) }
 
+    /// What others on the network see of this computer.
+    pub fn about_name(&self) -> String {
+        if !self.shared { String::from("Nobody on the network is told the name.") }
+        else if self.found_as.is_empty() { String::from("Others find it once the network is up and the name is free.") }
+        else { format!("Others find it as {}.", self.found_as) }
+    }
+
     /// The zone in use for a person: how far it is from UTC, and when that changes.
     pub fn about_zone(&self) -> String {
         let Some(z) = zones::find(&self.zone) else { return String::new() };
@@ -102,6 +114,7 @@ pub fn language_rect(w: f32) -> Rect { Rect::new(16.0, TOP, half(w), 84.0) }
 pub fn keyboard_rect(w: f32) -> Rect { Rect::new(16.0, TOP + 94.0, half(w), 46.0) }
 pub fn name_rect(w: f32) -> Rect { Rect::new(16.0, TOP + 178.0, half(w) - 96.0, 38.0) }
 pub fn rename_rect(w: f32) -> Rect { Rect::new(16.0 + half(w) - 88.0, TOP + 178.0, 88.0, 38.0) }
+pub fn share_rect(w: f32) -> Rect { Rect::new(16.0, TOP + 258.0, half(w), 62.0) }
 pub fn zone_rect(w: f32) -> Rect { Rect::new(right(w), TOP, half(w), 60.0) }
 pub fn search_rect(w: f32) -> Rect { Rect::new(right(w), TOP + 70.0, half(w), 30.0) }
 pub fn row_rect(w: f32, slot: usize) -> Rect { Rect::new(right(w), TOP + 108.0 + slot as f32 * ROW_H, half(w), ROW_H - 2.0) }
@@ -147,6 +160,13 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, layout: &str, admin
     let note = if admin { "Letters, digits and dashes. The Terminal shows it." } else { "An administrator can change the name and the time zone." };
     let mut y = r.y + r.h + 20.0;
     for t in f.wrap(Face::Regular, T_SMALL, note, half(w) - 16.0) { f.draw(cv, Face::Regular, T_SMALL, 24.0, y, &t, pal.ink3, 1.0, 0.0); y += 16.0; }
+
+    let r = share_rect(w);
+    cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0);
+    f.draw(cv, Face::Regular, T_BODY, r.x + 16.0, r.y + 26.0, msg(&l, Msg::OnTheNetwork), pal.ink, 1.0, 0.0);
+    let about = fit(f, Face::Regular, T_SMALL, &s.about_name(), r.w - 32.0, false);
+    f.draw(cv, Face::Regular, T_SMALL, r.x + 16.0, r.y + 48.0, &about, pal.ink2, 1.0, 0.0);
+    crate::sysui::toggle(cv, Rect::new(r.x + r.w - 62.0, r.y + 9.0, 46.0, 24.0), s.shared, !admin, acc, pal);
 
     let r = zone_rect(w);
     cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0);

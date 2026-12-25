@@ -86,6 +86,7 @@ fn network_up(con: &mut Console) {
     if let Ok(text) = con.s.fs.read_file(&Cred::KERNEL, drivers::stack::VPN_FILE) {
         if net.vpn_load(text) { serial::write_line(&format!("[ ok ] net: the VPN from {} comes up with netd", drivers::stack::VPN_FILE)); }
     }
+    net.set_name(settings::network_name());
     con.s.host.hw.nic = Some(net);
 }
 
@@ -93,6 +94,7 @@ fn network_up(con: &mut Console) {
 pub(crate) fn network(con: &mut Console) {
     if con.s.host.hw.nic.is_none() { network_up(con); }
     if let Some(n) = con.s.host.hw.nic.as_mut() {
+        if settings::NAME_CHANGED.swap(false, Ordering::AcqRel) { n.set_name(settings::network_name()); }
         n.poll();
         let fs = &mut con.s.fs.root;
         n.serve_step(&mut |path| http_public(fs, path));

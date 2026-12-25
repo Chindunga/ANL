@@ -1356,7 +1356,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     let s = self.host.settings();
                     if s.is_empty() { out.push(err(name, "no configuration store on this host")); return; }
                     out.push(format!("{}config: the system's settings (configd is their authority)", style::OK));
-                    for (k, v) in s { out.push(format!("  {:<9} {}", k, v)); }
+                    for (k, v) in s { out.push(format!("  {:<12} {}", k, v)); }
                 }
                 ["set", k, v] => match self.config_set(k, v) { Ok(m) => out.push(format!("{}config: {}", style::OK, m)), Err(e) => out.push(err(name, e)) },
                 ["zones", find @ ..] if find.len() <= 1 => {
@@ -1373,7 +1373,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         out.push(format!("  {:<30} {}{}", n, aurora_gfx::intl::tz_text(m), then));
                     }
                 }
-                _ => out.push(String::from("usage: config [set hostname|locale|timezone <value>] | zones [part of a name]")),
+                _ => out.push(String::from("usage: config [set hostname|locale|timezone|discoverable <value>] | zones [part of a name]")),
             },
             KEYBOARD => match a.first().copied() {
                 None => match self.host.keyboard(None) {

@@ -48,8 +48,16 @@ pub(crate) static HOSTNAME: crate::klock::Mutex<String> = crate::klock::Mutex::n
 
 pub(crate) fn hostname() -> String { let h = HOSTNAME.lock().clone(); if h.is_empty() { String::from("aurora") } else { h } }
 
-/// The settings configd keeps for the system (`hostname`, `locale`, `timezone`).
-pub(crate) const SETTINGS: [&str; 3] = ["hostname", "locale", "timezone"];
+/// Whether others on the network may find this computer by its name, and whether that or the name changed since the
+/// network was told (`passes::network`).
+static DISCOVERABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub(crate) static NAME_CHANGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub(crate) fn discoverable() -> bool { DISCOVERABLE.load(Ordering::Relaxed) }
+/// The name for the network, if it may have one.
+pub(crate) fn network_name() -> Option<String> { discoverable().then(hostname) }
+
+/// The settings configd keeps for the system.
+pub(crate) const SETTINGS: [&str; 4] = ["hostname", "locale", "timezone", "discoverable"];
 
 /// Takes a setting from configd's `configd: apply <key> <value>` line. configd checked it; it is checked again.
 pub(crate) fn apply_setting(r: &str) {
@@ -59,7 +67,13 @@ pub(crate) fn apply_setting(r: &str) {
             let mut h = HOSTNAME.lock();
             let was = if h.is_empty() { String::from("aurora") } else { h.clone() };
             *h = String::from(v);
+            NAME_CHANGED.store(true, Ordering::Release);
             was != v
+        }
+        "discoverable" if matches!(v, "on" | "off") => {
+            let was = DISCOVERABLE.swap(v == "on", Ordering::Relaxed);
+            NAME_CHANGED.store(true, Ordering::Release);
+            was != (v == "on")
         }
         "locale" => match aurora_gfx::intl::find(v) {
             Some(l) if l.tag == v => { let was = rtc::locale().tag != l.tag; if was { rtc::set_locale(&l); } was }

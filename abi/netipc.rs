@@ -20,7 +20,7 @@
 //! it names.
 
 pub const MAGIC: u32 = 0x4454_454E; // "NETD"
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// Ethernet frames in each direction: `SLOTS` slots of `SLOT_BYTES`: length (u32), a flag byte (`SLOT_*`), three
 /// zero bytes, the frame.
@@ -126,6 +126,14 @@ pub const OP_SOCK_CLOSE: u32 = 13;
 pub const OP_SOCK_LISTEN: u32 = 14;
 /// `OP_SOCK_SET`: a = id, b = `SET_*`, c = its value (milliseconds for times). TCP connections only.
 pub const OP_SOCK_SET: u32 = 21;
+/// `OP_NAME`: the computer's name on the local network. a = 1: others may find it by that name (payload), which netd
+/// then gives the DHCP server and answers for as `<name>.local` (RFC 6762); a = 0: nobody is told a name. What others
+/// find it by is in `Ctl::name`.
+pub const OP_NAME: u32 = 22;
+/// The multicast DNS port, open in the firewall while others may find the computer by its name.
+pub const MDNS_PORT: u16 = 5353;
+/// The longest name others find the computer by: 32 letters, a number when another has it, and `.local`.
+pub const NAME_BYTES: usize = 48;
 pub const SET_FINISH: u64 = 1;
 pub const SET_NODELAY: u64 = 2;
 pub const SET_KEEPALIVE: u64 = 3;
@@ -203,6 +211,8 @@ pub struct Ctl {
     pub dns_hits: u64,
     pub dns_misses: u64,
     pub serve_hits: u64,
+    /// The name others on the link find this computer by, padded with zeros; empty while there is none.
+    pub name: [u8; NAME_BYTES],
     // ---- frames: wire to netd (kernel writes rx_wr, netd rx_rd); netd to wire (netd tx_wr, kernel tx_rd)
     pub rx_wr: u32,
     pub rx_rd: u32,

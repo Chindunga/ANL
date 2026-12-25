@@ -1,6 +1,6 @@
 //! Every control of the system's own windows by keyboard and for the screen reader: Tab comes to each of them and back
 //! to the first, each has a name and is outlined where it is, and there is nothing to click that is not one of them.
-use aurora_gfx::a11y::{Node, Role, DISABLED, SELECTED, UNLOGGED};
+use aurora_gfx::a11y::{Node, Role, DISABLED, SELECTED, CHECKED, UNLOGGED};
 use aurora_gfx::provider::{ElevateReq, MediaCtl, PromptReq};
 use aurora_gfx::theme::TITLE_H;
 use aurora_gfx::{App, Desktop, Event, Key};
@@ -427,6 +427,25 @@ fn settings_region() {
     d.render();
     assert_eq!((value(&d, "Computer name").as_str(), d.settings.region.ok, d.settings.region.asked.is_none()), ("den", false, true));
     assert!(d.settings.region.msg.contains("did not take"));
+
+    // The name on the network: off, then on, and what the network makes of it when it says so.
+    assert_eq!(value(&d, "Show on the network"), "Nobody on the network is told the name.");
+    let switch = |d: &Desktop| window(d, App::Settings).children.iter().find(|n| n.name == "Show on the network").map(|n| (n.states & CHECKED != 0, n.value.clone())).expect("there");
+    press(&mut d, p, page::share_rect(r.w));
+    assert_eq!(p.asked.last().unwrap(), "set discoverable on");
+    for _ in 0..3 { now += 200; d.tick(now, p); }
+    d.render();
+    assert_eq!(switch(&d), (true, "Others find it once the network is up and the name is free.".into()));
+    p.config.push(("found-as".into(), "aurora-2.local".into()));
+    now += 500;
+    d.tick(now, p);
+    d.render();
+    assert_eq!(switch(&d), (true, "Others find it as aurora-2.local.".into()));
+    press(&mut d, p, page::share_rect(r.w));
+    assert_eq!(p.asked.last().unwrap(), "set discoverable off");
+    // Nobody looks for ever.
+    for _ in 0..100 { now += 200; d.tick(now, p); }
+    assert!(d.settings.region.net.is_none() && !switch(&d).0);
 
     // A zone by a click, and the wheel.
     let first = d.settings.region.shown[d.settings.region.top + 2].0.clone();

@@ -98,10 +98,11 @@ the port daemons itself.
 5. **Domains with one authority**:
    - *Settings from configd* (done). configd checks `hostname` (letters, digits, dashes), `locale` (one the
      system has) and `timezone` (`UTC`, `UTC+H`, `UTC-H:MM`, from -12:00 to +14:00, or a name such as
-     `Europe/Berlin`), and after it starts and
+     `Europe/Berlin`) and `discoverable` (`on` or `off`), and after it starts and
      after every change it writes `configd: apply <key> <value>`. The kernel takes that line from initd's
      configd only and applies it: the clock's time zone (also powerd's schedule, the services log and the bar
-     clock), the locale, the host name in the prompt. The shell's `config` shows the settings; `config set
+     clock), the locale, the host name in the prompt, and with `discoverable on` the name that netd gives the
+     network. The shell's `config` shows the settings; `config set
      <key> <value>` (admin), Settings > Region and `locale` hand the change to configd (messages from pid 0, `set` only), so
      configd stores, stashes, announces (`config.<key>`) and logs it like any other change. A restarted
      configd applies its stashed values again. Since 2026-12-25 it also keeps what is not at its default in

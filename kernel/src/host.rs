@@ -350,7 +350,11 @@ impl Host for Kernel {
     }
     fn hostname(&self) -> String { hostname() }
     fn settings(&self) -> Vec<(String, String)> {
-        alloc::vec![(String::from("hostname"), hostname()), (String::from("locale"), String::from(rtc::locale().tag)), (String::from("timezone"), settings::zone().0)]
+        let mut v = alloc::vec![(String::from("hostname"), hostname()), (String::from("locale"), String::from(rtc::locale().tag)), (String::from("timezone"), settings::zone().0),
+            (String::from("discoverable"), String::from(if settings::discoverable() { "on" } else { "off" }))];
+        // Not a setting: what others find this computer by.
+        if let Some(n) = self.hw.nic.as_ref().filter(|n| !n.found_as.is_empty()) { v.push((String::from("found-as"), n.found_as.clone())); }
+        v
     }
     fn config_set(&mut self, k: &str, v: &str) -> Result<String, String> {
         if !SETTINGS.contains(&k) { return Err(format!("no setting {}; `config` lists them", k)); }

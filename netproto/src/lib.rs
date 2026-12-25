@@ -6,6 +6,7 @@ extern crate alloc;
 pub mod dhcp6;
 pub mod dns;
 pub mod filter;
+pub mod mdns;
 pub mod ndp;
 #[cfg(any(test, feature = "rsa"))]
 pub mod rsa;

@@ -29,7 +29,7 @@ fn button(cv: &mut Canvas, f: &mut Fonts, r: Rect, label: &str, primary: bool, f
     if focus { cv.stroke_rrect(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0, 11.0, 2.0, acc, 1.0); }
 }
 
-fn toggle(cv: &mut Canvas, r: Rect, on: bool, dim: bool, acc: Color, pal: &Pal) {
+pub(crate) fn toggle(cv: &mut Canvas, r: Rect, on: bool, dim: bool, acc: Color, pal: &Pal) {
     let a = if dim { 0.45 } else { 1.0 };
     cv.fill_rrect(r.x, r.y, r.w, r.h, r.h * 0.5, if on { mix(acc, BLACK, 0.25) } else { pal.ink3 }, if on { a } else { 0.45 * a });
     let kx = if on { r.x + r.w - r.h * 0.5 } else { r.x + r.h * 0.5 };

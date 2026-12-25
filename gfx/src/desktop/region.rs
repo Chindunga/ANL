@@ -6,15 +6,21 @@ use crate::region::{self, PAGE};
 /// How long the settings service may take for a change, and how often it is looked for.
 const TAKES_MS: u64 = 5000;
 const LOOK_MS: u64 = 200;
+/// How long the network may take to say what others find the computer by: it asks first whether the name is free, which
+/// is again a question for each name another machine has.
+const NAMED_MS: u64 = 15_000;
 
 impl Desktop {
     /// Asks the system for its settings. What is being typed stays.
     pub(super) fn refresh_region(&mut self, p: &mut dyn Provider) {
         let s = &mut self.settings.region;
+        s.found_as.clear();
         for (k, v) in p.config() {
             match k.as_str() {
                 "hostname" => s.hostname = v,
                 "timezone" => s.zone = v,
+                "discoverable" => s.shared = v == "on",
+                "found-as" => s.found_as = v,
                 "now" => s.now = v.parse().unwrap_or(0),
                 _ => {}
             }
@@ -26,7 +32,8 @@ impl Desktop {
 
     /// Settings goes to the page: as the system is now.
     pub(super) fn open_region(&mut self, p: &mut dyn Provider) {
-        self.settings.region = region::RegionState { asked: self.settings.region.asked.take(), ..Default::default() };
+        let now = self.now;
+        self.settings.region = region::RegionState { asked: self.settings.region.asked.take(), net: Some((now + NAMED_MS, now + LOOK_MS)), ..Default::default() };
         self.refresh_region(p);
         // The zone in use with some of its neighbours before it.
         let cap = region::capacity(self.idx(App::Settings).map_or(560.0, |i| self.wins[i].r.h));
@@ -57,16 +64,19 @@ impl Desktop {
 
     /// The settings service was asked for a change: whether the system has it now.
     pub(super) fn region_tick(&mut self, now: u64, p: &mut dyn Provider) -> bool {
-        let Some((key, value, until, _)) = self.settings.region.asked.take_if(|a| now >= a.3) else { return false };
+        let named = self.region_named(now, p);
+        let Some((key, value, until, _)) = self.settings.region.asked.take_if(|a| now >= a.3) else { return named };
         let has = p.config().iter().any(|(k, v)| k == key && *v == value);
-        if !has && now < until { self.settings.region.asked = Some((key, value, until, now + LOOK_MS)); return false; }
+        if !has && now < until { self.settings.region.asked = Some((key, value, until, now + LOOK_MS)); return named; }
         self.trace.push(format!("region: {} {}: {}", key, value, if has { "done" } else { "not taken" }));
         let s = &mut self.settings.region;
         s.ok = has;
         let msg = match (has, key) {
+            (true, "discoverable") => { s.net = Some((now + NAMED_MS, now)); String::new() }
             (true, "timezone") => { s.query.clear(); format!("The time zone is {} now.", value.replace('_', " ")) }
             (true, _) => {
                 s.name = None;
+                s.net = Some((now + NAMED_MS, now));
                 // The Terminal says on which computer it is.
                 self.term.prompt = p.prompt();
                 format!("The computer is called {} now.", value)
@@ -76,6 +86,20 @@ impl Desktop {
         self.settings.region.msg = msg;
         self.mark_content(App::Terminal);
         self.refresh_region(p);
+        true
+    }
+
+    /// The network finds out whether the name is free: what it says is shown when it says it.
+    fn region_named(&mut self, now: u64, p: &mut dyn Provider) -> bool {
+        let Some((until, _)) = self.settings.region.net.take_if(|n| now >= n.1) else { return false };
+        let name = p.config().into_iter().find(|(k, _)| k == "found-as").map_or(String::new(), |k| k.1);
+        let s = &mut self.settings.region;
+        // Without the page nobody looks.
+        if now < until && self.settings.page == PAGE { s.net = Some((until, now + LOOK_MS * 2)); }
+        if name == s.found_as { return false; }
+        self.trace.push(if name.is_empty() { String::from("region: no name on the network") } else { format!("region: found as {}", name) });
+        s.found_as = name;
+        self.mark_content(App::Settings);
         true
     }
 
@@ -97,6 +121,7 @@ impl Desktop {
         else if region::keyboard_rect(r.w).contains(lx, ly) { self.next_layout(1, p); }
         else if region::name_rect(r.w).contains(lx, ly) { self.region_focus(NAME, true); self.mark_content(App::Settings); }
         else if region::rename_rect(r.w).contains(lx, ly) { self.region_rename(p); }
+        else if region::share_rect(r.w).contains(lx, ly) { let to = if self.settings.region.shared { "off" } else { "on" }; self.region_ask("discoverable", String::from(to), p); }
         else if region::search_rect(r.w).contains(lx, ly) { self.region_focus(SEARCH, true); self.mark_content(App::Settings); }
         else if let Some(slot) = (0..region::capacity(r.h)).find(|&k| region::row_rect(r.w, k).contains(lx, ly)) { self.region_take(self.settings.region.top + slot, p); }
     }

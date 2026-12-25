@@ -902,6 +902,11 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   Zones have names and summer time: `intl::zones`, 1 rule for each of the names in the IANA database, written by
   `scripts/gen-zones.py` and checked against Python's `zoneinfo`. Settings > Region has them in a list to search, with
   the language, the keyboard and the computer's name.
+- **The name on the network (2026-12-25).** `discoverable` is a setting of configd's, off at first. With it on, the
+  kernel gives netd the name (`OP_NAME`) and opens UDP port 5353 in the firewall. netd tells the DHCP server and keeps
+  `<name>.local` with `netproto::mdns` (10 host tests, one with several machines on one link; the `dns` fuzz target).
+  Another machine in the `ipv6` suite (`scripts/mdnspeer.py`, written apart) checks the packets, takes the name away,
+  asks from another network, and hears the goodbyes.
 - **Status and diagnostics.** `services status <unit>` is open to anyone. It reads a 16 KiB detail report that
   initd publishes (`svc_report` kind 1) and shows state, counts, policy, dependencies, health, limits,
   endpoints, saved state and the last exits. `agents status <unit>` shows the same for a person's own units.

@@ -39,6 +39,8 @@ class Link:
         self.asked, self.taken = [], None
         # M (0x80) and O (0x40) in the advertisements; the address given now; (T1, T2, preferred, valid) seconds.
         self.flags, self.lease, self.times, self.dhcp = 0, 0, (10, 16, 60, 90), []
+        # Another machine on the link (scripts/mdnspeer.py), which sees every frame.
+        self.names = None
         self.t = threading.Thread(target=self.loop, daemon=True); self.t.start()
 
     def close(self):
@@ -61,6 +63,7 @@ class Link:
         while not self.stop:
             try: f = self.s.recv(65535)
             except (socket.timeout, OSError): continue
+            if self.names and len(f) > 42: self.names.frame(f)
             if len(f) < 62 or f[12:14] != b"\x86\xdd": continue
             mac, ip = f[6:12], f[14:]
             proto, src, dst, b = ip[6], ip[8:24], ip[24:40], ip[40:40 + struct.unpack(">H", ip[4:6])[0]]

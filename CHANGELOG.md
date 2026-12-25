@@ -11,6 +11,8 @@
 - Clock: programs had the time up to 59 seconds late, and it stood still while the machine slept. The clock is now set to the second at the start and after a sleep, and compared with the machine's own once a minute.
 - Time zones by name, with summer time: `config set timezone Europe/Berlin`; `config zones berlin` finds them. Clocks, file dates, calendar jobs and the power schedule follow the change. A calendar job in the hour that comes twice runs once.
 - Settings > Region is new: the language with an example of its dates and numbers, the keyboard, the time zone and the computer's name. A part of a city's name finds its time zone. An administrator can change the time zone and the name. The Settings window is a little wider.
+- Network: others can find the computer by its name, as `aurora.local`, and the router's list of devices shows it. This is off until an administrator switches it on: Settings > Region > Show on the network, or `config set discoverable on`. If another machine has the name, this one is `aurora-2.local`; the page and `net` show which it is. While it is off, no name is sent to anyone.
+- Network: names that end in `.local` work everywhere, for example `net dns printer.local` or an app's connection. The machines on the network are asked, and no DNS server is. Only printing could do that before.
 - Files on FAT and exFAT disks have the same date here as on other systems. They were off by the time zone.
 - Files: `info` shows when a file was changed as a date; it was a number.
 - Services: calendar jobs run at the time in the machine's time zone, not in UTC, and follow it when it changes.

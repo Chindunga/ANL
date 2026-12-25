@@ -2022,6 +2022,7 @@ impl Desktop {
         for a in self.clients.iter().filter_map(|c| c.asked) { soon(a.2 + SURF_SIZE_WAIT_MS); }
         if let Some(at) = self.notes_edited { soon(at); }
         if let Some(a) = &self.settings.region.asked { soon(a.3); }
+        if let Some(n) = self.settings.region.net { soon(n.1); }
         if !self.clipboard.is_empty() { soon(self.clip_at.saturating_add(CLIP_TTL_MS)); }
         if let Some(l) = &self.locked {
             if l.pending && l.shown { soon(0); }

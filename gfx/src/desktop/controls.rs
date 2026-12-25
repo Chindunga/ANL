@@ -26,6 +26,7 @@ const ABOUT: u8 = 14;
 const SCOPE: u8 = 15;
 const BACK: u8 = 16;
 pub(super) const NAME: u8 = 17;
+const SHARE: u8 = 18;
 const SWITCHES: u8 = 32;
 
 /// Where the keyboard is in a window: a control, the item of it, and whether to outline it.
@@ -237,6 +238,8 @@ impl Desktop {
                 v.push(Control::new(SECOND, Kind::Own, Node::new(Role::Slider, m(intl::Msg::KeyboardLayout), region::keyboard_rect(w)).value(self.layout.clone())));
                 v.push(Control::new(NAME, Kind::Own, Node::new(Role::TextField, m(intl::Msg::ComputerName), region::name_rect(w)).value(k.name.clone().unwrap_or_else(|| k.hostname.clone()))));
                 v.push(Control::button(THIRD, "Rename", region::rename_rect(w), self.admin && k.new_name().is_some()));
+                let on = if k.shared { CHECKED } else { UNCHECKED };
+                v.push(Control::new(SHARE, Kind::Button, Node::new(Role::CheckBox, m(intl::Msg::OnTheNetwork), region::share_rect(w)).value(k.about_name()).states(on | if self.admin { 0 } else { DISABLED })));
                 v.push(Control::new(0, Kind::Said, Node::new(Role::Status, m(intl::Msg::TimeZone), region::zone_rect(w)).value(format!("{}, {}", k.zone, k.about_zone()))));
                 v.push(Control::new(SEARCH, Kind::Own, Node::new(Role::TextField, "Search", region::search_rect(w)).value(k.query.clone())));
                 let (n, cap) = (k.shown.len(), region::capacity(h));
