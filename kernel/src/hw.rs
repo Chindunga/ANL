@@ -368,22 +368,18 @@ impl Hw {
                     let a = if addrs.is_empty() { String::from("not found") } else { addrs.join(", ") };
                     v.push(format!("  {:<28} {:<4} {}  ({} s left)", name, kind, a, left));
                 }
-                v.push(format!("{}  {} answer(s) from the cache, {} asked of {}; answers are kept for their records' TTL (at most a day), missing names for the zone's negative TTL (at most an hour, 10 s without one)", aush_dim(), hits, misses, nic::ip_str(&n.dns_server)));
+                v.push(format!("{}  {} answer(s) from the cache, {} asked of a resolver; answers are kept for their records' TTL (at most a day), missing names for the zone's negative TTL (at most an hour, 10 s without one)", aush_dim(), hits, misses));
                 return v;
             }
             Some("dns") if args.get(1) == Some(&"flush") => { n.dns_flush(); return alloc::vec![String::from("DNS cache emptied")]; }
             Some("dns") if args.get(1) == Some(&"server") => {
-                // `auto`: DHCP's resolvers again; otherwise an IPv4 address with an optional port. Until restart.
+                // `auto`: DHCP's resolvers again; otherwise an address with an optional port. Until restart.
                 let server = match args.get(2).copied() {
                     Some("auto") => None,
-                    Some(w) => {
-                        let (a, p) = w.split_once(':').map_or((w, None), |(a, p)| (a, Some(p)));
-                        match (crate::drivers::stack::parse_ip(a), p.map_or(Some(53), |p| p.parse::<u16>().ok().filter(|p| *p != 0))) {
-                            (Some(ip), Some(port)) if ip != [0; 4] => Some((ip, port)),
-                            _ => return alloc::vec![String::from("usage: net dns server <a.b.c.d>[:port] | auto")],
-                        }
-                    }
-                    None => return alloc::vec![String::from("usage: net dns server <a.b.c.d>[:port] | auto")],
+                    w => match w.and_then(netproto::filter::parse_endpoint) {
+                        Some((ip, port)) if ip != [0; 16] && ip != netproto::filter::v4([0; 4]) => Some((ip, port.unwrap_or(53))),
+                        _ => return alloc::vec![String::from("usage: net dns server <address>[:port] | auto   ([address]:port for IPv6)")],
+                    },
                 };
                 return match n.dns_server(server) {
                     Ok(t) => alloc::vec![t],
@@ -393,10 +389,13 @@ impl Hw {
             Some("dns") => {
                 let Some(name) = args.get(1) else { return alloc::vec![String::from("usage: net dns <name>")] };
                 // A and AAAA records; the name is missing only when both are.
-                let (four, six) = (n.resolve(name), n.resolve6(name));
-                let note = |k: &str, count: usize, cached: Option<u64>, ms: u64, server: [u8; 4]| match cached {
+                let four = n.resolve(name);
+                let by4 = n.v6().map(|v| v.answered).unwrap_or_default();
+                let six = n.resolve6(name);
+                let by6 = n.v6().map(|v| v.answered).unwrap_or_default();
+                let note = |k: &str, count: usize, cached: Option<u64>, ms: u64, server: &str| match cached {
                     Some(left) => format!("{}  {} {} record(s), from the cache ({} s left)", aush_dim(), count, k, left),
-                    None => format!("{}  {} {} record(s), answered by {} in {} ms", aush_dim(), count, k, nic::ip_str(&server), ms),
+                    None => format!("{}  {} {} record(s), answered by {} in {} ms", aush_dim(), count, k, server, ms),
                 };
                 let mut v = alloc::vec![format!("{}{}", aush_head(), name)];
                 match (&four, &six) {
@@ -409,8 +408,8 @@ impl Hw {
                 if let Ok(d) = &six {
                     for a in &d.addrs { v.push(format!("  address6 {}", netproto::filter::addr_str(a))); }
                 }
-                if let Ok(d) = &four { v.push(note("A", d.addrs.len(), d.cached, d.ms, n.dns_server)); }
-                if let Ok(d) = &six { v.push(note("AAAA", d.addrs.len(), d.cached, d.ms, n.dns_server)); }
+                if let Ok(d) = &four { v.push(note("A", d.addrs.len(), d.cached, d.ms, &by4)); }
+                if let Ok(d) = &six { v.push(note("AAAA", d.addrs.len(), d.cached, d.ms, &by6)); }
                 return v;
             }
             Some("udp") => {
@@ -581,7 +580,7 @@ impl Hw {
                         }
                     }
                 }
-                _ => alloc::vec![String::from("usage: net firewall [status | conns | reset | policy in|out allow|deny | allow|deny [in|out] tcp|udp|icmp|any [port] [from|to a.b.c.d[/len]]]")],
+                _ => alloc::vec![String::from("usage: net firewall [status | conns | reset | policy in|out allow|deny | allow|deny [in|out] tcp|udp|icmp|any [port] [from|to address[/len]]]")],
             };
         }
         if args.first() == Some(&"serve") {
@@ -649,14 +648,16 @@ impl Hw {
             if n.static_v4.is_some() { v.push(format!("  inet     {}/{}  static (admin: `net dhcp` goes back)", nic::ip_str(&n.ip), n.prefix)); }
             else { v.push(format!("  inet     {}/{}  DHCP from {}{}", nic::ip_str(&n.ip), n.prefix, nic::ip_str(&n.server), n.lease.map(|l| format!(", lease {} h", l / 3600)).unwrap_or_default())); }
             v.push(format!("  router   {}", nic::ip_str(&n.router)));
-            v.push(format!("  dns      {}", nic::ip_str(&n.dns_server)));
+            if n.dns_server != [0; 4] { v.push(format!("  dns      {}", nic::ip_str(&n.dns_server))); }
         } else {
             v.push(String::from(if n.static_v4.is_some() { "  inet     none (the static address is being set)" } else { "  inet     none (DHCP failed)" }));
         }
-        if let Some((ll, global, router)) = n.v6() {
-            if !global.is_empty() { v.push(format!("  inet6    {}/64  SLAAC from router {}", global, if router.is_empty() { "(none)" } else { router.as_str() })); }
+        if let Some(six) = n.v6() {
+            if !six.address.is_empty() { v.push(format!("  inet6    {}/64  SLAAC from router {}", six.address, if six.router.is_empty() { "(none)" } else { six.router.as_str() })); }
             else { v.push(String::from("  inet6    no address from a router yet")); }
-            v.push(format!("  link6    {}/64", ll));
+            if !six.temporary.is_empty() { v.push(format!("  private6 {}/64  temporary, for connections from here", six.temporary)); }
+            v.push(format!("  link6    {}/64", six.link));
+            if !six.resolvers.is_empty() { v.push(format!("  dns6     {}", six.resolvers)); }
         }
         match &n.serve {
             Some(s) => v.push(format!("  http     serving /public on port {} (read-only, {} request(s))", s.port, s.hits)),

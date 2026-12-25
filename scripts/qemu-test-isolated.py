@@ -3903,6 +3903,60 @@ def iommu_smoke():
         q.quit()
 
 
+def ipv6_smoke():
+    """IPv6 from a router on the link (scripts/v6link.py): the addresses made from its prefix, the DNS server it
+    advertises, the temporary address connections come from, and firewall rules with IPv6 networks."""
+    import v6link
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m: raise RuntimeError(f"ipv6 workflow did not reach {pat!r}")
+        return m
+    disk = "target/ipv6-root.img"
+    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    link = v6link.Link(47112, 47111)
+    # A hub joins the adapter, QEMU's IPv4 network (DHCP and a resolver) and the router.
+    net = ["-netdev", "user,id=u0,ipv6=off", "-netdev", "hubport,id=h1,hubid=1,netdev=u0", "-netdev", "hubport,id=h2,hubid=1,netdev=d0"]
+    net = ["-netdev", "dgram,id=d0,local.type=inet,local.host=127.0.0.1,local.port=47111,remote.type=inet,remote.host=127.0.0.1,remote.port=47112"] + net
+    q = Qemu("ipv6", args=net, DISK=disk, NETDEV="hubport,id=n0,hubid=1")
+    try:
+        require(r"ipv6: address 2001:db8:1:0:[0-9a-f:]+/64 from the router's prefix", 0, 240)
+        temp = require(r"ipv6: connections from here use the temporary address (2001:db8:1:[0-9a-f:]+)", 0, 30).group(1)
+        require(r"ipv6: DNS servers from the router: 2001:db8:1::53", 0, 30)
+        if "ff:fe" in temp: failures.append(f"ipv6: the temporary address {temp} shows the adapter's MAC")
+        require(r"dhcp: lease 10\.0\.2\.15", 0, 120)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home(); signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        n = q.mark(); q.run("net", r"out:   private6 " + re.escape(temp) + r"/64")
+        for pat in [r"out:   inet6    2001:db8:1:0:[0-9a-f]+:[0-9a-f]+ff:fe[0-9a-f:]+/64  SLAAC from router fe80::66", r"out:   dns6     2001:db8:1::53"]: require(pat, n, 10)
+        # DHCP's resolver is out of reach: the second try goes to the router's, from the temporary address.
+        q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
+        q.run("net firewall deny out udp 53 to 10.0.2.0/24", r"out: firewall: deny out udp 53 to 10\.0\.2\.0/24")
+        n = q.mark(); q.run("net dns host.v6.test", r"out: [^\n]*1 AAAA record\(s\), answered by 2001:db8:1::53", 20)
+        for pat in [r"out:   address  192\.0\.2\.7", r"out:   address6 2001:db8:7::7", r"out: [^\n]*1 A record\(s\), answered by 2001:db8:1::53"]: require(pat, n, 5)
+        if [x[0] for x in link.queries] != [temp] * 2: failures.append(f"ipv6: DNS questions came from {link.queries}, not {temp}")
+        q.run("net dns server [2001:db8:1::53]:5300", r"out: [^\n]*admin's resolver \[2001:db8:1::53\]:5300")
+        q.run("net dns host.v6.test", r"out: [^\n]*1 AAAA record\(s\), answered by 2001:db8:1::53", 10)
+        if link.queries[2:] != [(temp, 5300)] * 2: failures.append(f"ipv6: the admin's resolver was asked as {link.queries[2:]}")
+        q.run("net dns server [2001:db8:1::53", r"out: usage: net dns server")
+        q.run("net dns server auto", r"out: [^\n]*back to DHCP's resolvers \(10\.0\.2\.3, 2001:db8:1::53\)")
+        # Rules with IPv6 networks: one for another network changes nothing, one for this network blocks.
+        q.run("net firewall deny out icmp to 2001:db8:2::/48", r"out: firewall: deny out icmp to 2001:db8:2::/48")
+        q.run("net ping6 2001:db8:1::53", r"out:   reply from 2001:db8:1::53")
+        if set(link.pings) != {temp}: failures.append(f"ipv6: the ping came from {link.pings}, not {temp}")
+        n = q.mark(); q.run("net firewall deny out icmp to 2001:db8:1::/64", r"out: firewall: deny out icmp to 2001:db8:1::/64")
+        q.run("net ping6 2001:db8:1::53", r"out:   no reply from 2001:db8:1::53", 15)
+        require(r"\[deny\] firewall: blocked icmp to 2001:db8:1::53", n, 20)
+        q.run("net firewall deny in tcp from 2001:db8::/129", r"out: [^\n]*the address is a\.b\.c\.d or an IPv6 one")
+        q.run("net firewall reset", r"every rule removed")
+        # The router takes its DNS server back.
+        n = q.mark(); link.dns_life = 0; link.advertise()
+        require(r"ipv6: DNS servers from the router: none", n, 20)
+        if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("ipv6: [fail] in the serial log")
+    finally:
+        q.quit(); link.close()
+
+
 def firewall_smoke():
     """IPv4 firewall: rules, policies and connection tracking judge frames both ways; only the admin changes them."""
     import urllib.request, urllib.error
@@ -4891,6 +4945,11 @@ if os.environ.get("ONLY") == "iommu":
 if os.environ.get("ONLY") == "acpi":
     acpi_events_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("ACPI SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "ipv6":
+    ipv6_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("IPV6 SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "ec":

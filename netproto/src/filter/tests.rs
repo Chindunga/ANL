@@ -578,3 +578,38 @@ fn a_question_to_the_mdns_group_lets_its_answers_in() {
     assert!(fw.release(&udp(me, 50002, [239, 255, 255, 250], 1900), 9));
     assert!(!fw.admit(&udp(other, 1900, me, 50002), 10));
 }
+
+#[test]
+fn rules_name_networks_of_both_families() {
+    let ip = |s: &str| parse_addr(s).unwrap();
+    let covers = |words: &str, addr: &str| {
+        let r = parse_rule(&words.split(' ').collect::<Vec<_>>()).unwrap();
+        // Saved and read back, it is the same rule.
+        assert_eq!(parse_rule(&rule_words(&r).split(' ').collect::<Vec<_>>()), Ok(r), "{words}");
+        Firewall::matches(&r, Proto::Tcp, Some(80), ip(addr), false)
+    };
+    for (net, yes, no) in [
+        ("2001:db8::/32", "2001:db8:ffff::1", "2001:db9::1"), ("2001:db8::1", "2001:db8::1", "2001:db8::2"), ("fe80::/10", "febf::1", "fec0::1"),
+        ("::/0", "2001:db8::1", "10.0.2.2"), ("0.0.0.0/0", "10.0.2.2", "2001:db8::1"), ("10.0.0.0/8", "10.200.0.1", "11.0.0.1"),
+        ("10.0.2.2", "10.0.2.2", "10.0.2.3"), ("::ffff:10.0.0.0/104", "10.200.0.1", "11.0.0.1"),
+    ] {
+        assert!(covers(&format!("deny in tcp from {net}"), yes), "{net}");
+        assert!(!covers(&format!("deny in tcp from {net}"), no), "{net}");
+        assert!(covers(&format!("allow out any to {net}"), yes), "{net}");
+    }
+    for bad in ["2001:db8::/129", "10.0.0.0/33", "10.0.0.0/200", "::ffff:10.0.0.0/64", "2001:db8::/", "g::/8", "10.0.0/8"] {
+        assert!(parse_rule(&["deny", "in", "tcp", "from", bad]).is_err(), "{bad}");
+    }
+    assert_eq!(rule_words(&parse_rule(&["deny", "tcp", "22", "from", "10.0.0.0/8"]).unwrap()), "deny in tcp 22 from 10.0.0.0/8");
+    assert_eq!(rule_words(&parse_rule(&["deny", "out", "any", "to", "2001:DB8::/32"]).unwrap()), "deny out any to 2001:db8::/32");
+}
+
+#[test]
+fn endpoints_parse() {
+    let v6 = parse_addr("fec0::2").unwrap();
+    for (s, want) in [("10.0.2.2", Some((v4([10, 0, 2, 2]), None))), ("10.0.2.2:5353", Some((v4([10, 0, 2, 2]), Some(5353)))), ("fec0::2", Some((v6, None))),
+                      ("[fec0::2]", Some((v6, None))), ("[fec0::2]:5353", Some((v6, Some(5353)))), ("[fec0::2]5353", None), ("[fec0::2]:0", None),
+                      ("10.0.2.2:", None), ("10.0.2.2:70000", None), ("[10.0.2.2]:53", None), ("", None), ("auto", None)] {
+        assert_eq!(parse_endpoint(s), want, "{s}");
+    }
+}

@@ -1197,13 +1197,13 @@ before they reach the card (`netproto::filter`, tested on the host, used from `d
 |---|---|
 | `net firewall` or `net firewall status` | Policies, listening services, rules in order, tracked connections, frames passed and dropped each way |
 | `net firewall conns` | The tracked connections (40 at most shown): protocol, ports, direction, stage, frames, time left |
-| `net firewall allow\|deny [in\|out] tcp\|udp\|icmp\|any [port] [from\|to a.b.c.d[/len]]` | Adds a rule in front of the others, replacing one with the same match (32 at most) |
+| `net firewall allow\|deny [in\|out] tcp\|udp\|icmp\|any [port] [from\|to address[/len]]` | Adds a rule in front of the others, replacing one with the same match (32 at most) |
 | `net firewall policy in\|out allow\|deny` | What happens to frames no rule and no tracked connection decides (default: in deny, out allow) |
 | `net firewall reset` | Removes every rule and returns the policies to their defaults |
 
 A frame is judged in this order. ARP, IPv6 neighbour discovery and multicast listener messages, and frames that
 are neither IPv4 nor IPv6 pass. IPv6 frames are judged like IPv4 ones (extension headers skipped, ICMPv6 echo
-and errors handled like ICMP's; rules naming a network are IPv4 only). Then the rules of the frame's direction (a rule
+and errors handled like ICMP's; `::/0` is every IPv6 address and no IPv4 one). Then the rules of the frame's direction (a rule
 is inbound unless it says `out`): the first that matches decides. A rule with a port matches that destination port
 (the first fragment carries it); a rule without a port does not cover TCP or UDP frames of a tracked connection,
 so `deny tcp` stops new connections from outside without cutting the replies to the system's own; ICMP rules cover
@@ -1233,7 +1233,8 @@ bounds-checked) and keeps a found address for its records' TTL (the smallest alo
 is used once and not kept). A name that does not exist is kept for the negative TTL from the zone's SOA (RFC 2308, at
 most an hour), or 10 seconds when the server sends none. 32 names at most (the oldest goes). `net dns cache` lists the entries with their age and
 `net dns flush` empties it. AAAA records are asked for and cached apart from A records; `net dns <name>` shows
-both. `net dns server <a.b.c.d>[:port]` (admin) names the resolver in place of DHCP's until restart; `auto` goes
+both. `net dns server <address>[:port]` (admin; `[address]:port` for IPv6) names the resolver in place of DHCP's
+and those IPv6 routers advertise (RFC 8106) until restart; `auto` goes
 back.
 
 Two more resolver rules (since 2026-12-22):

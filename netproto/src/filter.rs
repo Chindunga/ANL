@@ -28,9 +28,10 @@ use alloc::vec::Vec;
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 pub enum Proto { Tcp, Udp, Icmp, Any }
 
-/// One rule. `net` limits it to frames from (inbound) or to (outbound) an IPv4 network: address and prefix length.
+/// One rule. `net` limits it to frames from (inbound) or to (outbound) a network: an
+/// address and how many of its bits count. IPv4 networks are mapped, so `10.0.0.0/8` has 104 bits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Rule { pub allow: bool, pub proto: Proto, pub port: Option<u16>, pub out: bool, pub net: Option<([u8; 4], u8)> }
+pub struct Rule { pub allow: bool, pub proto: Proto, pub port: Option<u16>, pub out: bool, pub net: Option<(Addr, u8)> }
 
 /// Rules kept at most.
 pub const FW_RULES: usize = 32;
@@ -143,9 +144,10 @@ pub fn addr_str(a: &Addr) -> String {
 /// Address and port in words: `a.b.c.d:p`, or `[v6]:p`.
 pub fn endpoint_str(a: &Addr, port: u16) -> String { if as_v4(a).is_some() { format!("{}:{}", addr_str(a), port) } else { format!("[{}]:{}", addr_str(a), port) } }
 
-fn in_net(a: [u8; 4], (n, len): ([u8; 4], u8)) -> bool {
-    let mask = if len == 0 { 0 } else { u32::MAX << (32 - len.min(32) as u32) };
-    u32::from_be_bytes(a) & mask == u32::from_be_bytes(n) & mask
+/// Whether `a` is in the network `n`/`len`. `::/0` is every IPv6 address and no IPv4 one.
+fn in_net(a: &Addr, (n, len): (Addr, u8)) -> bool {
+    let mask = u128::MAX.checked_shl(128 - len.min(128) as u32).unwrap_or(0);
+    as_v4(a).is_some() == as_v4(&n).is_some() && u128::from_be_bytes(*a) & mask == u128::from_be_bytes(n) & mask
 }
 
 fn be16(b: &[u8], at: usize) -> Option<u16> { Some(u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?])) }
@@ -265,8 +267,7 @@ impl Firewall {
     /// frame belongs to a tracked connection.
     pub fn matches(rule: &Rule, proto: Proto, port: Option<u16>, addr: Addr, tracked: bool) -> bool {
         if rule.proto != Proto::Any && rule.proto != proto { return false; }
-        // Networks in rules are IPv4: a rule that names one does not cover IPv6 frames.
-        if let Some(n) = rule.net { if !as_v4(&addr).is_some_and(|a| in_net(a, n)) { return false; } }
+        if rule.net.is_some_and(|n| !in_net(&addr, n)) { return false; }
         match (rule.port, port) {
             (Some(p), Some(d)) => p == d,
             (Some(_), None) => false,
@@ -476,7 +477,7 @@ impl Firewall {
 pub fn rule_words(r: &Rule) -> String {
     let mut s = format!("{} {} {}", if r.allow { "allow" } else { "deny" }, if r.out { "out" } else { "in" }, name(r.proto));
     if let Some(p) = r.port { s.push_str(&format!(" {}", p)); }
-    if let Some((a, l)) = r.net { s.push_str(&format!(" {} {}/{}", if r.out { "to" } else { "from" }, ip_str(&a), l)); }
+    if let Some((a, l)) = r.net { s.push_str(&format!(" {} {}/{}", if r.out { "to" } else { "from" }, addr_str(&a), if as_v4(&a).is_some() { l.saturating_sub(96) } else { l })); }
     s
 }
 
@@ -504,20 +505,42 @@ pub fn parse_rule(w: &[&str]) -> Result<Rule, &'static str> {
     let mut net = None;
     if let [dir, addr] = w {
         if (*dir == "from" && out) || (*dir == "to" && !out) || (*dir != "from" && *dir != "to") { return Err("inbound rules take from, outbound rules take to"); }
-        net = Some(parse_net(addr).ok_or("the address is a.b.c.d or a.b.c.d/len")?);
+        net = Some(parse_net(addr).ok_or("the address is a.b.c.d or an IPv6 one, with /len for a network")?);
         w = &[];
     }
-    if !w.is_empty() { return Err("usage: net firewall allow|deny [in|out] tcp|udp|icmp|any [port] [from|to a.b.c.d[/len]]"); }
+    if !w.is_empty() { return Err("usage: net firewall allow|deny [in|out] tcp|udp|icmp|any [port] [from|to address[/len]]"); }
     Ok(Rule { allow, proto, port, out, net })
 }
 
-fn parse_net(s: &str) -> Option<([u8; 4], u8)> {
-    let (a, l) = match s.split_once('/') { Some((a, l)) => (a, l.parse::<u8>().ok().filter(|l| *l <= 32)?), None => (s, 32) };
+/// An address of either family in words.
+pub fn parse_addr(s: &str) -> Option<Addr> {
+    if s.contains(':') { return crate::ndp::parse_ip6(s); }
     let mut o = [0u8; 4];
-    let mut parts = a.split('.');
+    let mut parts = s.split('.');
     for b in o.iter_mut() { *b = parts.next()?.parse().ok()?; }
-    if parts.next().is_some() { return None; }
-    Some((o, l))
+    parts.next().is_none().then_some(v4(o))
+}
+
+/// An address with an optional port: `a.b.c.d`, `a.b.c.d:p`, an IPv6 address alone, or `[v6]:p`.
+pub fn parse_endpoint(s: &str) -> Option<(Addr, Option<u16>)> {
+    let port = |p: &str| p.parse::<u16>().ok().filter(|p| *p != 0);
+    if let Some(r) = s.strip_prefix('[') {
+        let (a, rest) = r.split_once(']')?;
+        let a = crate::ndp::parse_ip6(a)?;
+        return if rest.is_empty() { Some((a, None)) } else { Some((a, Some(port(rest.strip_prefix(':')?)?))) };
+    }
+    match s.split_once(':') {
+        Some((a, p)) if !p.contains(':') && a.contains('.') => Some((parse_addr(a)?, Some(port(p)?))),
+        _ => Some((parse_addr(s)?, None)),
+    }
+}
+
+fn parse_net(s: &str) -> Option<(Addr, u8)> {
+    let (a, len) = match s.split_once('/') { Some((a, l)) => (a, Some(l.parse::<u8>().ok()?)), None => (s, None) };
+    let (a, dotted) = (parse_addr(a)?, !a.contains(':'));
+    let len = match len { None => 128, Some(l) if dotted => l.checked_add(96)?, Some(l) => l };
+    // `::ffff:0:0/96` and inside it is IPv4; a shorter prefix would be neither family.
+    (len <= 128 && (len >= 96 || as_v4(&a).is_none())).then_some((a, len))
 }
 
 #[cfg(test)]

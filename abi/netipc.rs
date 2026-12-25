@@ -119,9 +119,10 @@ pub const OP_SOCK_LISTEN: u32 = 14;
 /// `OP_PING6`: payload = the IPv6 address (16 bytes), b = sequence number. Answer: a = milliseconds.
 pub const OP_PING6: u32 = 15;
 /// `OP_V6`: answer a = 1 with an address made from a router's prefix; payload = link-local address, that
-/// address and the default router, one a line (empty when there is none).
+/// address, the default router, the temporary address new connections come from, the IPv6 resolvers (`, ` between
+/// them) and the resolver that answered last, one a line (empty when there is none).
 pub const OP_V6: u32 = 16;
-/// `OP_DNS_SERVER`: a = the resolver's IPv4 address (0: back to those DHCP named), b = its port (0: 53).
+/// `OP_DNS_SERVER`: a = the resolver's IPv4 address (0: back to those DHCP named), or the payload its IPv6 one (16 bytes), b = its port (0: 53).
 /// Answer: a line saying which resolvers are asked. Empties the cache.
 pub const OP_DNS_SERVER: u32 = 17;
 /// `OP_IFCONFIG`: a = the IPv4 address (`addr_arg`) | prefix length << 32, b = the router (0: none), c = the

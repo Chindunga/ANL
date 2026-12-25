@@ -212,6 +212,18 @@ fn wait_until(pid: u32, ms: u64, mut done: impl FnMut() -> bool) -> bool {
     }
 }
 
+/// netd's IPv6 state in words (`ipc::OP_V6`), each empty without.
+pub struct V6 {
+    pub link: String,
+    /// The address made from the router's prefix, and that router.
+    pub address: String, pub router: String,
+    /// The address new connections come from.
+    pub temporary: String,
+    pub resolvers: String,
+    /// The resolver, of either family, that answered last.
+    pub answered: String,
+}
+
 impl Net {
     pub fn new(nic: UserNic) -> Net {
         let mut n = Net { nic, ip: [0; 4], prefix: 0, router: [0; 4], dns_server: [0; 4], server: [0; 4], lease: None, events: Vec::new(), serve: None,
@@ -713,9 +725,10 @@ impl Net {
     }
 
     /// Names the resolver netd asks (`None`: those DHCP named again). Returns netd's line about it.
-    pub fn dns_server(&mut self, server: Option<([u8; 4], u16)>) -> Result<String, String> {
-        let (a, p) = server.map_or((0, 0), |(a, p)| (ipc::addr_arg(a), p as u64));
-        let (_, d) = self.ask(ipc::OP_DNS_SERVER, [a, p, 0], &[], 500)?;
+    pub fn dns_server(&mut self, server: Option<(netproto::filter::Addr, u16)>) -> Result<String, String> {
+        let four = server.and_then(|s| netproto::filter::as_v4(&s.0));
+        let six = server.map(|s| s.0).filter(|_| four.is_none());
+        let (_, d) = self.ask(ipc::OP_DNS_SERVER, [four.map_or(0, ipc::addr_arg), server.map_or(0, |s| s.1 as u64), 0], six.as_ref().map_or(&[], |a| &a[..]), 500)?;
         Ok(String::from_utf8_lossy(&d).chars().filter(|c| !c.is_control()).collect())
     }
 
@@ -853,12 +866,12 @@ impl Net {
         self.ask(ipc::OP_PING6, [0, seq as u64, 1000], &dst, 1500).map(|(v, _)| v[0])
     }
 
-    /// IPv6: (link-local address, address from a router's prefix, default router), the last two empty without.
-    pub fn v6(&mut self) -> Option<(String, String, String)> {
+    pub fn v6(&mut self) -> Option<V6> {
         let (_, d) = self.ask(ipc::OP_V6, [0; 3], &[], 500).ok()?;
         let t = String::from_utf8_lossy(&d).into_owned();
         let mut l = t.lines().map(String::from);
-        Some((l.next().unwrap_or_default(), l.next().unwrap_or_default(), l.next().unwrap_or_default()))
+        let mut next = || l.next().unwrap_or_default();
+        Some(V6 { link: next(), address: next(), router: next(), temporary: next(), resolvers: next(), answered: next() })
     }
 
     pub fn start_server(&mut self, port: u16) -> Result<(), String> {

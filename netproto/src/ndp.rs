@@ -69,7 +69,8 @@ pub struct Advert {
     pub router: [u8; 16], pub lifetime_s: u16,
     pub prefixes: Vec<Prefix>,
     pub mtu: Option<u32>,
-    pub dns: Vec<[u8; 16]>,
+    /// DNS servers (RFC 8106), each with how many seconds it may be used (0: no longer).
+    pub dns: Vec<([u8; 16], u32)>,
     pub router_mac: Option<[u8; 6]>,
 }
 
@@ -79,6 +80,64 @@ impl Advert {
     pub fn slaac(&self, mac: [u8; 6]) -> Option<([u8; 16], u32)> {
         self.prefixes.iter().find(|p| p.autonomous && p.len == 64 && p.valid_s > 0 && p.preferred_s <= p.valid_s && !is_link_local(&p.prefix) && p.prefix[0] != 0xff)
             .map(|p| (with_prefix(&p.prefix, mac), p.valid_s))
+    }
+}
+
+/// DNS servers from advertisements used at most.
+pub const DNS_MAX: usize = 3;
+
+/// Takes the DNS servers of an advertisement into `list` (server, when it ends in milliseconds): new ones are added,
+/// known ones last longer or, at lifetime 0, go. True if the servers changed.
+pub fn note_dns(list: &mut Vec<([u8; 16], u64)>, a: &Advert, now: u64) -> bool {
+    let before: Vec<[u8; 16]> = list.iter().map(|d| d.0).collect();
+    list.retain(|d| d.1 > now);
+    for &(d, life) in &a.dns {
+        // Not a group, `::`, `::1` or an IPv4 address in other clothes.
+        if d[0] == 0xff || d[..10] == [0; 10] { continue; }
+        let until = now + life as u64 * 1000;
+        match list.iter().position(|x| x.0 == d) {
+            Some(i) if life == 0 => { list.remove(i); }
+            Some(i) => list[i].1 = until,
+            None if life > 0 && list.len() < DNS_MAX => list.push((d, until)),
+            None => {}
+        }
+    }
+    !before.iter().eq(list.iter().map(|d| &d.0))
+}
+
+/// Temporary addresses (RFC 8981): connections this machine opens come from an address with a random end that
+/// changes every day, so they cannot be put together by the adapter's MAC in the lasting address. An old one stays
+/// for another day, for connections that still use it.
+#[derive(Default)]
+pub struct Temporary { /** Newest first: the address, when it stops being used for new connections, when it ends. */ list: Vec<([u8; 16], u64, u64)> }
+
+/// How long a temporary address is used for new connections, and how long it lasts.
+pub const TEMP_PREFERRED_MS: u64 = 24 * 3600 * 1000;
+pub const TEMP_VALID_MS: u64 = 2 * TEMP_PREFERRED_MS;
+/// Up to this much is taken from the first, so that machines started together do not change together.
+const TEMP_SPREAD_MS: u64 = 600_000;
+
+impl Temporary {
+    /// The addresses, newest (the one to use) first.
+    pub fn addrs(&self) -> impl Iterator<Item = [u8; 16]> + '_ { self.list.iter().map(|a| a.0) }
+
+    /// Brings the list up to date for the prefix of `lasting`, the address made from the router's (None: there is
+    /// none). True if it changed. `random` fills 16 bytes; if it cannot, no address is made.
+    pub fn step(&mut self, now: u64, lasting: Option<[u8; 16]>, mut random: impl FnMut() -> Option<[u8; 16]>) -> bool {
+        let n = self.list.len();
+        self.list.retain(|a| a.2 > now && lasting.is_some_and(|l| l[..8] == a.0[..8]));
+        let changed = self.list.len() != n;
+        let Some(l) = lasting else { return changed };
+        if self.list.first().is_some_and(|a| a.1 > now) { return changed; }
+        let Some(r) = random() else { return changed };
+        let mut a = l;
+        a[8..].copy_from_slice(&r[..8]);
+        // Reserved ends (RFC 5453): the routers' anycast address, IANA's, and the anycast range. Try again next time.
+        if a[8..] == [0; 8] || a[8..13] == [2, 0, 0x5e, 0xff, 0xfe] || (a[8..15] == [0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff] && a[15] >= 0x80) || a == l { return changed; }
+        let spread = u32::from_be_bytes([r[8], r[9], r[10], r[11]]) as u64 % TEMP_SPREAD_MS;
+        self.list.insert(0, (a, now + TEMP_PREFERRED_MS - spread, now + TEMP_VALID_MS));
+        self.list.truncate(3);
+        true
     }
 }
 
@@ -110,7 +169,7 @@ pub fn parse_advert(f: &[u8]) -> Option<Advert> {
                 a.prefixes.push(Prefix { prefix: p, len: opt[2], on_link: opt[3] & 0x80 != 0, autonomous: opt[3] & 0x40 != 0, valid_s: be32(opt, 4)?, preferred_s: be32(opt, 8)? });
             }
             5 if len == 8 => a.mtu = be32(opt, 4),
-            25 if len >= 24 => for d in opt[8..].chunks_exact(16).take(3) { let mut x = [0u8; 16]; x.copy_from_slice(d); a.dns.push(x); },
+            25 if len >= 24 => for d in opt[8..].chunks_exact(16).take(3) { let mut x = [0u8; 16]; x.copy_from_slice(d); if a.dns.len() < 8 { a.dns.push((x, be32(opt, 4)?)); } },
             _ => {}
         }
         o += len;
@@ -193,7 +252,7 @@ mod tests {
         assert_eq!(a.lifetime_s, 0x0708);
         assert_eq!(a.prefixes.len(), 1);
         assert_eq!(a.mtu, Some(1500));
-        assert_eq!(a.dns, alloc::vec![parse_ip6("fec0::3").unwrap()]);
+        assert_eq!(a.dns, alloc::vec![(parse_ip6("fec0::3").unwrap(), 3600)]);
         assert_eq!(a.router_mac, Some([0x52, 0x55, 0x0a, 0, 2, 2]));
         let (addr, valid) = a.slaac(MAC).unwrap();
         assert_eq!(addr_str(&addr), "fec0::5054:ff:fe12:3456");
@@ -226,6 +285,47 @@ mod tests {
             o.extend_from_slice(&parse_ip6(pfx).unwrap());
             let a = parse_advert(&advert(&o, 255, router_ll())).unwrap();
             assert!(a.slaac(MAC).is_none(), "{} /{} {:x}", pfx, len, flags);
+        }
+    }
+
+    #[test]
+    fn dns_servers_come_and_go() {
+        let ip = |s: &str| parse_ip6(s).unwrap();
+        let ad = |d: &[(&str, u32)]| Advert { dns: d.iter().map(|x| (ip(x.0), x.1)).collect(), ..Advert::default() };
+        let mut l = Vec::new();
+        assert!(note_dns(&mut l, &ad(&[("2001:db8::53", 60), ("ff02::1", 60), ("::1", 60), ("::ffff:10.0.0.1", 60), ("fe80::1", 30)]), 1000));
+        assert_eq!(l, [(ip("2001:db8::53"), 61_000), (ip("fe80::1"), 31_000)]);
+        assert!(!note_dns(&mut l, &ad(&[("2001:db8::53", 100)]), 2000), "only its time changed");
+        assert_eq!(l[0].1, 102_000);
+        assert!(note_dns(&mut l, &ad(&[]), 31_000), "one ended");
+        assert!(note_dns(&mut l, &ad(&[("2001:db8::53", 0)]), 32_000), "taken back");
+        assert!(l.is_empty());
+        note_dns(&mut l, &ad(&[("2001:db8::1", 9), ("2001:db8::2", 9), ("2001:db8::3", 9), ("2001:db8::4", 9)]), 0);
+        assert_eq!(l.len(), DNS_MAX);
+    }
+
+    #[test]
+    fn temporary_addresses_change_daily() {
+        let lasting = parse_ip6("2001:db8::5054:ff:fe12:3456").unwrap();
+        let mut n = 0u8;
+        let mut rnd = || { n += 1; Some([n; 16]) };
+        let mut t = Temporary::default();
+        assert!(!t.step(0, None, &mut rnd));
+        assert!(!t.step(0, Some(lasting), || None), "no random numbers, no address");
+        assert!(t.step(0, Some(lasting), &mut rnd));
+        let first = t.addrs().next().unwrap();
+        assert_eq!(addr_str(&first), "2001:db8::101:101:101:101");
+        assert!(!t.step(TEMP_PREFERRED_MS - TEMP_SPREAD_MS - 1, Some(lasting), &mut rnd));
+        assert!(t.step(TEMP_PREFERRED_MS, Some(lasting), &mut rnd));
+        assert_eq!(t.addrs().map(|a| a[8]).collect::<Vec<_>>(), [2, 1], "the old one stays for its connections");
+        assert!(t.step(TEMP_VALID_MS, Some(lasting), &mut rnd));
+        assert_eq!(t.addrs().map(|a| a[8]).collect::<Vec<_>>(), [3, 2]);
+        let other = parse_ip6("2001:db8:1::1").unwrap();
+        assert!(t.step(TEMP_VALID_MS, Some(other), &mut rnd));
+        assert!(t.addrs().all(|a| a[..8] == other[..8]) && t.addrs().count() == 1, "another prefix, another address");
+        assert!(t.step(TEMP_VALID_MS, None, &mut rnd) && t.addrs().count() == 0);
+        for bad in [[0u8; 16], [2, 0, 0x5e, 0xff, 0xfe, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0], [0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]] {
+            assert!(!Temporary::default().step(0, Some(lasting), || Some(bad)));
         }
     }
 

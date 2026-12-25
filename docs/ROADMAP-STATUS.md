@@ -768,11 +768,25 @@ socket options (time-outs, keep-alive, no-delay) and no half-close.
     and netd, once per pass of the kernel's main loop: see [PERFORMANCE.md](PERFORMANCE.md#not-measured-yet).
   - Not done: a bandwidth-limited link with a queue, which would show the window shrinking.
 
+### IPv6: router's DNS servers, temporary addresses, firewall networks (2026-12-25)
+
+- **DNS servers from routers** (RFC 8106): netd asks them by turns with DHCP's, keeps them for the lifetime the
+  router gives, and drops them when it takes them back. `net dns server` takes an IPv6 address too
+  (`[address]:port`). `net dns` names the server that answered.
+- **Temporary addresses** (RFC 8981): connections from this machine come from an address with a random end, not
+  the one made from the adapter's MAC. A new one is made each day (up to 10 minutes earlier), and the old one stays
+  a second day for its connections. `net` shows it as `private6`.
+- **Firewall rules** take IPv6 networks (`deny in tcp from 2001:db8::/32`). `::/0` is all of IPv6, `0.0.0.0/0` all
+  of IPv4.
+- Joining another Wi-Fi network drops the IPv6 addresses, router and DNS servers of the one before and asks the new
+  link's routers. They stayed until they expired before.
+- Tested in the `ipv6` suite against a router the test plays itself (`scripts/v6link.py`), which checks where the
+  questions and pings came from.
+
 Not yet for IPv6:
-- resolvers over IPv6, and those routers advertise (RDNSS);
 - DHCPv6;
-- privacy addresses;
-- networks in firewall rules.
+- a check that no other machine has the same address (duplicate address detection);
+- prefixes from more than one router at a time.
 
 ### TLS for programs
 
