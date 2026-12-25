@@ -35,7 +35,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::calendar::stamp;
+use crate::calendar::{stamp, zone_name};
 use crate::platform::{DenyReason, Event, Pid, Platform, SpawnError};
 use crate::supervisor::{Health, State, Supervisor, STASH_MAX};
 use crate::unit::{Limits, Scope, Unit};
@@ -222,6 +222,8 @@ pub trait Sys {
     fn now_ms(&self) -> u64;
     /// Seconds since 1970 (UTC), if known.
     fn wall_s(&self) -> Option<u64> { None }
+    /// How many seconds the machine's time zone is ahead of UTC; `None` until configd told the system.
+    fn zone_s(&self) -> Option<i64> { Some(0) }
     /// Queue a message; false if the receiver is gone or its queue is full.
     fn send(&mut self, to: Pid, msg: &[u8]) -> bool;
     /// One exited child and its exit code, without blocking.
@@ -336,6 +338,9 @@ impl<S: Sys> Platform for AuroraPlatform<S> {
     fn wall_s(&self) -> Option<u64> {
         self.sys.wall_s()
     }
+    fn zone_s(&self) -> Option<i64> {
+        self.sys.zone_s()
+    }
     fn connect(&mut self, client: Pid, endpoint: &str, owner: Pid) {
         // The owner hears first, so the client's first message is expected.
         self.say(owner, &format!("client {} {}", endpoint, client));
@@ -442,7 +447,7 @@ impl<S: Sys> Init<S> {
     /// Says which runs were missed and are made up for, and has the marks kept when they changed.
     fn calendar(&mut self) {
         for (i, t) in self.sup.take_missed() {
-            let line = format!("initd: {}: missed its run of {} UTC; it runs soon", self.sup.name(i), stamp(t));
+            let line = format!("initd: {}: missed its run of {}; it runs soon", self.sup.name(i), stamp(t, self.sup.zone()));
             self.plat.sys.log(&line);
         }
         let (marks, changed) = self.sup.marks();
@@ -770,7 +775,7 @@ impl<S: Sys> Init<S> {
         if let Some(t) = u.timer {
             b.push_str("  timer     ");
             b.push_str(&match (t.calendar, t.every_ms) {
-                (Some(c), _) => format!("{} UTC{}{}", c, if c.catch_up { ", catches up" } else { "" }, self.sup.due(i).map(|d| format!("; next {}", stamp(d))).unwrap_or_default()),
+                (Some(c), _) => format!("{} ({}){}{}", c, zone_name(self.sup.zone()), if c.catch_up { ", catches up" } else { "" }, self.sup.due(i).map(|d| format!("; next {}", stamp(d, self.sup.zone()))).unwrap_or_default()),
                 (None, 0) => format!("once, after {} s", t.first_ms / 1000),
                 (None, e) => format!("every {} s, first after {} s", e / 1000, t.first_ms / 1000),
             });

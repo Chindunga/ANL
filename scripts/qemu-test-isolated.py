@@ -2281,7 +2281,7 @@ def process_smoke():
         n = q.mark(); q.run("run timetest"); wait_for(r"timetest: done", n, 120)
         for pat in ["abi reports the kernel's version", "abi_query names a call's version and group", "abi_query of a call that does not exist is NoSys",
                     "has_call finds the calls this kernel has", "every process has a clock page", "the page carries its magic and version",
-                    "its milliseconds agree with the up call", "its Unix seconds agree with the clock call", "it advances while the process sleeps",
+                    "its milliseconds agree with the up call", "its Unix seconds agree with the clock call", "the machine's time zone is in it", "it advances while the process sleeps",
                     "it is outside every mapping: munmap refuses it", "mprotect cannot make it writable", "reading the page is cheaper than the system call",
                     "writing the page ends the writer with a fault"]:
             if not re.search(r"timetest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"timetest: {pat}")
@@ -2625,7 +2625,7 @@ def services_smoke():
         require(r"initd\[" + new + r"\]: supervising as uid 901", n); require(r"echoc\[\d+\]: reply \"echo: hello\"", n)
         n = q.mark(); q.run("services", r"initd\s+running\s+pid " + new + r", 0 restart")
         k = q.mark(); q.run("services status weekly", r"out:\s+unit weekly")
-        require(r"out:\s+timer\s+sat, sun at 03:30 UTC, catches up; next 2026-12-26 03:30\n", k)
+        require(r"out:\s+timer\s+sat, sun at 03:30 \(UTC\+2\), catches up; next 2026-12-26 03:30\n", k)
         if re.search(r"weekly: missed", log()): raise RuntimeError("a job seen for the first time missed nothing")
         time.sleep(1.5)  # logd gathers a burst for 250 ms before it writes
         n = q.mark(); q.run("read /var/log/services.log", r"stopped for reload")
@@ -2649,6 +2649,14 @@ def services_smoke():
         # The admin PIN (0000) is too common a number to search for alone (PCI IDs hold it); look for it beside a
         # word that would introduce one.
         if re.search(r"out: [^\n]*(pin|PIN|passphrase|become admin)[^\n]*\b0000\b", log()[n:]): raise RuntimeError("diagnostic report contains a PIN")
+        # Its time is the machine's: in another zone the job is due at another moment, and shown as the same.
+        q.run("config set timezone UTC-5", r"asked configd"); require(r"config: timezone UTC-5 \(from configd\)", n)
+        for _ in range(20):
+            k = q.mark(); q.run("services status weekly", r"out:\s+unit weekly")
+            m = wait_for(r"out:\s+timer\s+([^\n]*)", k, 10)
+            if m and m.group(1) == "sat, sun at 03:30 (UTC-5), catches up; next 2026-12-26 03:30": break
+            time.sleep(1)
+        else: raise RuntimeError(f"the job does not follow the time zone: {m and m.group(1)}")
         # Orderly power off: initd stops its units, dependents first, then the machine turns off.
         n = q.mark(); q.run("power off", r"asking initd \(pid " + new + r"\) to stop every service first")
         for pat in [r"initd: shutdown requested", r"initd: shutdown: stopping echod", r"initd: every unit stopped; exiting",
@@ -2659,8 +2667,12 @@ def services_smoke():
         # On again the next Wednesday: the weekend's runs were missed, and one makes up for them after a while. The
         # next one is on Saturday again.
         q = Qemu("services-2", DISK=disk, RTC="2026-12-30T12:00:00"); powered_off = False
-        require(r"initd: weekly: missed its run of 2026-12-27 03:30 UTC; it runs soon", 0, 240)
-        t = require(r"initd: \[(\d+) ms\] weekly: inactive -> waiting \(next run at (\d+) ms\)", 0, 10)
+        # The settings are kept across restarts of the machine too.
+        require(r"configd: [1-9]\d* setting\(s\) from /etc/aura/settings", 0, 240)
+        require(r"\[ ok \] config: timezone UTC-5 \(from configd\)", 0, 30)
+        # It waits until the time zone is known: only then is it clear what was missed.
+        m = require(r"initd: weekly: missed its run of 2026-12-27 03:30; it runs soon", 0, 240)
+        t = require(r"initd: \[(\d+) ms\] weekly: [^\n]*-> waiting \(next run at (\d+) ms\)", m.end(), 10)
         if not 28000 <= int(t.group(2)) - int(t.group(1)) <= 31000: raise RuntimeError(f"the missed run is not due in 30 s: {t.group(0)}")
         n = q.mark(); require(r"weekly: (waiting [^\n]* -> running|[^\n]*-> waiting \(next run at 2\d{8} ms\))", n, 60)
         require(r"weekly: [^\n]*-> waiting \(next run at 2\d{8} ms\)", n, 10)

@@ -175,6 +175,17 @@ The file dialog: `cx.open_dialog(tag, Mode::Open | Mode::Save, dir)`.
 - `aurora_sdk::permissions()` reports what the program may do at all (files, network, processes, messages). This comes from its system-call filter.
 - An app's own permissions are checked call by call. The first time an app needs one it does not have, the person at the screen is asked.
 
+## Date and time
+
+| Call (1.6) | Does |
+|---|---|
+| `aurora_sdk::time::now()` | The date and time as the bar shows them: a `DateTime` with `year`, `month`, `day`, `hour`, `minute` and `second`. `None` on a machine without a clock. |
+| `aurora_sdk::time::unix()`, `zone()` | Seconds since 1970 in UTC, and the minutes the machine's time zone is ahead of UTC (0 before ABI 1.32). |
+| `DateTime::new(unix, zone)`, `.unix(zone)` | From seconds to a date and back. A date there is not gives `None`. |
+| `.weekday()`, `.date()`, `.time()`, `days_in_month(year, month)` | 0 for Monday to 6 for Sunday, `2026-12-25`, `14:05`, and the length of a month. |
+
+They need no permission and make no system call. The time zone may change while the app runs, so ask for it each time.
+
 ## Clipboard, notifications, sound
 
 | Call | Does |
@@ -218,7 +229,7 @@ Event::Drop { token, .. } => {
 
 | Version | Rule |
 |---|---|
-| SDK version | `appkit::SDK_VERSION` is 1.4 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader; 1.4 undo, finding, tabs, double presses, and windows that change their size and title). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
+| SDK version | `appkit::SDK_VERSION` is 1.6 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader; 1.4 undo, finding, tabs, double presses, and windows that change their size and title; 1.5 files read in parts; 1.6 the date and time). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
 | Supported systems | ABI 1.15 and later (`appkit::compat::MIN_ABI`). `Features::for_abi(aurora_sdk::abi_minor())` says what a system offers, and the runner checks it. |
 | Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop, before 1.29 no mouse wheel, and before 1.30 no Page Up and Page Down, while the arrow keys come without Shift and the screen reader knows only the window's title. Before 1.31 windows keep their size and title. |
 | How it is tested | `appkit` has host tests (40, plus the API tests). The QEMU display suite (`sdk_app` in `scripts/qemu-test.py`) runs `sdkdemo`, which checks the services itself. The suite then drives it as a person would: typing, clicks, the clipboard keys, a notification, the save dialog, losing and regaining the focus, and closing it. It drives `sdkpad` as well (`sdk_pad`), and the accessibility suite does with the screen reader on (`accessible_app`). |

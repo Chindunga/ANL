@@ -109,6 +109,19 @@ fn the_1_4_interface() {
     assert!(appkit::compat::Features::for_abi(31).sizes);
 }
 
+/// What 1.6 added to this crate.
+#[test]
+fn the_1_6_interface() {
+    use appkit::time::{days_in_month, DateTime};
+    assert!(appkit::SDK_VERSION >= (1, 6));
+    let _: fn(i64, i64) -> DateTime = DateTime::new;
+    let _: fn(&DateTime, i64) -> Option<i64> = DateTime::unix;
+    let _: fn(&DateTime) -> u8 = DateTime::weekday;
+    let _: [fn(&DateTime) -> String; 2] = [DateTime::date, DateTime::time];
+    let _: fn(i32, u8) -> u8 = days_in_month;
+    let _ = DateTime { year: 2026, month: 12, day: 25, hour: 14, minute: 5, second: 0 };
+}
+
 #[test]
 fn the_guide_example() {
     // docs/SDK.md, "A first app": a field, a button, and what pressing it does.

@@ -896,6 +896,9 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
 - **Restart-safe state.** `stash` and `restore` keep up to 16 entries per unit in init, outside the service.
   configd uses them, so a restarted configd keeps its changes. The kernel keeps a copy that only init can store
   and read, so the entries also outlive init (`services reload`, or init ending). They do not outlive a reboot.
+- **Kept settings and local time (2026-12-25).** configd keeps the changed settings in `/etc/aura/settings`, so they
+  outlast the machine's restarts. The clock page carries the time zone (ABI 1.32): calendar jobs go by it, wait at
+  start until it is known, and are moved when it changes. Apps have it with SDK 1.6 (`aurora_sdk::time`).
 - **Status and diagnostics.** `services status <unit>` is open to anyone. It reads a 16 KiB detail report that
   initd publishes (`svc_report` kind 1) and shows state, counts, policy, dependencies, health, limits,
   endpoints, saved state and the last exits. `agents status <unit>` shows the same for a person's own units.

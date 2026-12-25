@@ -1,5 +1,6 @@
-//! Calendar jobs (`[timer] at`): on which days, at what time, and when that is next. All in UTC, in seconds since
-//! 1970, the kernel's clock.
+//! Calendar jobs (`[timer] at`): on which days, at what time, and when that is next. A unit's days and times are those
+//! of the clock on the wall; moments are in UTC, in seconds since 1970, the kernel's clock. `zone` is how many seconds
+//! the wall is ahead of UTC.
 
 use alloc::format;
 use alloc::string::String;
@@ -46,31 +47,42 @@ fn month_days(year: u64, month: u8) -> u8 {
     }
 }
 
-/// `2026-12-28 03:30` (UTC), with seconds where there are some.
-pub fn stamp(s: u64) -> String {
+/// `2026-12-28 03:30` on the wall at `t`, with seconds where there are some.
+pub fn stamp(t: u64, zone: i64) -> String {
+    let s = t.saturating_add_signed(zone);
     let (y, m, d) = civil(s / DAY_S);
     let t = s % DAY_S;
     let sec = if t % 60 == 0 { String::new() } else { format!(":{:02}", t % 60) };
     format!("{:04}-{:02}-{:02} {:02}:{:02}{}", y, m, d, t / 3600, t / 60 % 60, sec)
 }
 
+/// `UTC`, `UTC+2`, `UTC-9:30`.
+pub fn zone_name(zone: i64) -> String {
+    let m = zone / 60;
+    let min = if m % 60 == 0 { String::new() } else { format!(":{:02}", m.abs() % 60) };
+    if m == 0 { String::from("UTC") } else { format!("UTC{}{}{}", if m < 0 { '-' } else { '+' }, m.abs() / 60, min) }
+}
+
 impl Calendar {
+    /// The first run after `t`, strictly.
+    pub fn next(&self, t: u64, zone: i64) -> u64 { self.next_on_wall(t.saturating_add_signed(zone)).saturating_add_signed(-zone) }
+    /// The last run at `t` or before.
+    pub fn last(&self, t: u64, zone: i64) -> u64 { self.last_on_wall(t.saturating_add_signed(zone)).saturating_add_signed(-zone) }
+
     fn on(&self, day: u64) -> bool {
         if self.days != 0 { return self.days >> ((day + 3) % 7) & 1 == 1; }
         if self.day != 0 { let (y, m, d) = civil(day); return d == self.day.min(month_days(y, m)); }
         true
     }
 
-    /// The first run after `t`, strictly.
-    pub fn next(&self, t: u64) -> u64 {
+    fn next_on_wall(&self, t: u64) -> u64 {
         let first = t / DAY_S + (t % DAY_S >= self.at as u64) as u64;
         // Two of the same day of the month are at most 31 days apart.
         let day = (first..first + 32).find(|d| self.on(*d)).unwrap_or(first);
         day * DAY_S + self.at as u64
     }
 
-    /// The last run at `t` or before.
-    pub fn last(&self, t: u64) -> u64 {
+    fn last_on_wall(&self, t: u64) -> u64 {
         let Some(from) = (t / DAY_S).checked_sub((t % DAY_S < self.at as u64) as u64) else { return 0 };
         (from.saturating_sub(31)..=from).rev().find(|d| self.on(*d)).map_or(0, |d| d * DAY_S + self.at as u64)
     }
@@ -109,8 +121,8 @@ mod tests {
         assert_eq!(civil(20_812), (2026, 12, 25));
         assert_eq!(civil(11_016), (2000, 2, 29));
         assert_eq!(civil(11_017), (2000, 3, 1));
-        assert_eq!(stamp(XMAS + 12_600), "2026-12-25 03:30");
-        assert_eq!(stamp(XMAS + 86_399), "2026-12-25 23:59:59");
+        assert_eq!(stamp(XMAS + 12_600, 0), "2026-12-25 03:30");
+        assert_eq!(stamp(XMAS + 86_399, 0), "2026-12-25 23:59:59");
         // Every day of 130 years follows the one before.
         let mut was = civil(0);
         for d in 1..47_482 {
@@ -126,33 +138,51 @@ mod tests {
         let at = 3 * 3600 + 30 * 60;
         let t = at as u64;
         let daily = Calendar { at, ..Calendar::default() };
-        assert_eq!(daily.next(XMAS), XMAS + t);
-        assert_eq!(daily.next(XMAS + t), XMAS + DAY_S + t, "strictly after");
-        assert_eq!(daily.last(XMAS + t), XMAS + t);
-        assert_eq!(daily.last(XMAS), XMAS - DAY_S + t);
+        assert_eq!(daily.next(XMAS, 0), XMAS + t);
+        assert_eq!(daily.next(XMAS + t, 0), XMAS + DAY_S + t, "strictly after");
+        assert_eq!(daily.last(XMAS + t, 0), XMAS + t);
+        assert_eq!(daily.last(XMAS, 0), XMAS - DAY_S + t);
         // Monday and Thursday: from a Friday that is in 3 days, and was yesterday.
         let week = Calendar { at, days: 0b1001, ..Calendar::default() };
-        assert_eq!(week.next(XMAS), XMAS + 3 * DAY_S + t);
-        assert_eq!(week.last(XMAS), XMAS - DAY_S + t);
+        assert_eq!(week.next(XMAS, 0), XMAS + 3 * DAY_S + t);
+        assert_eq!(week.last(XMAS, 0), XMAS - DAY_S + t);
         assert_eq!(week.to_string(), "mon, thu at 03:30");
         // The 31st: the last day of a shorter month.
         let month = Calendar { at, day: 31, ..Calendar::default() };
         let mut s = XMAS;
         let mut got = Vec::new();
-        for _ in 0..4 { s = month.next(s); got.push(stamp(s)); }
+        for _ in 0..4 { s = month.next(s, 0); got.push(stamp(s, 0)); }
         assert_eq!(got, ["2026-12-31 03:30", "2027-01-31 03:30", "2027-02-28 03:30", "2027-03-31 03:30"]);
-        assert_eq!(stamp(month.last(XMAS)), "2026-11-30 03:30");
+        assert_eq!(stamp(month.last(XMAS, 0), 0), "2026-11-30 03:30");
         assert_eq!(month.to_string(), "day 31 of the month at 03:30");
         // Before the first run there ever was.
-        assert_eq!(daily.last(10), 0);
+        assert_eq!(daily.last(10, 0), 0);
         // `last` and `next` meet, whatever the calendar.
         for c in [daily, week, month, Calendar { at: 86_399, day: 29, ..Calendar::default() }, Calendar { days: 1, ..Calendar::default() }] {
             for t in (XMAS..XMAS + 500 * DAY_S).step_by(40_000) {
-                let n = c.next(t);
-                assert!(n > t && c.last(t) <= t);
-                assert_eq!(c.last(n), n);
-                assert_eq!(c.last(n - 1), c.last(t));
+                let n = c.next(t, 0);
+                assert!(n > t && c.last(t, 0) <= t);
+                assert_eq!(c.last(n, 0), n);
+                assert_eq!(c.last(n - 1, 0), c.last(t, 0));
             }
         }
+    }
+
+    #[test]
+    fn a_unit_means_the_clock_on_the_wall() {
+        // 12:00 UTC on Friday: 14:00 in Berlin, 07:00 in New York, and Saturday 01:00 in Auckland.
+        let noon = XMAS + DAY_S / 2;
+        let at = |h: u64| XMAS + h * 3600;
+        let c = Calendar { at: 3 * 3600, days: 1 << 5, ..Calendar::default() }; // Saturday at 03:00
+        assert_eq!(c.next(noon, 2 * 3600), at(25));
+        assert_eq!(c.next(noon, -5 * 3600), at(32));
+        assert_eq!(c.next(noon, 13 * 3600), at(14));
+        assert_eq!(stamp(at(14), 13 * 3600), "2026-12-26 03:00");
+        assert_eq!(c.last(at(14), 13 * 3600), at(14));
+        assert_eq!(c.last(at(14) - 1, 13 * 3600), at(14) - 7 * DAY_S);
+        // The last of the month there is not the last of the month here.
+        let m = Calendar { at: 3600, day: 31, ..Calendar::default() };
+        assert_eq!(m.next(noon, 13 * 3600), XMAS + 5 * DAY_S + 12 * 3600);
+        for (z, name) in [(0, "UTC"), (7200, "UTC+2"), (-34_200, "UTC-9:30"), (19_800, "UTC+5:30"), (50_400, "UTC+14"), (-1800, "UTC-0:30")] { assert_eq!(zone_name(z), name); }
     }
 }

@@ -52,11 +52,14 @@ services it starts. The boot log shows:
   runs a waiting job at once and `services stop <unit>` ends its schedule. A timed
   job never counts as finished for a `requires`, so nothing should require one.
 - Calendar jobs: `[timer] at = "HH:MM"` (or `"HH:MM:SS"`) instead of `first_s` and
-  `every_s` runs the oneshot unit every day at that wall-clock time (UTC, the
-  kernel's clock). `days = ["mon", "thu"]` (three-letter names) keeps it to those
+  `every_s` runs the oneshot unit every day at that time in the machine's time zone
+  (configd's `timezone`). `days = ["mon", "thu"]` (three-letter names) keeps it to those
   weekdays, `day = 31` to one day of each month (a shorter month has its last day
   instead); a unit has one of the two at most. The clock decides, also when it is
   set while the job waits; after a sleep past the time the job runs at wake-up.
+  When the time zone changes, a waiting job gets its time in the new one, and nothing
+  counts as missed for it. At the start of the machine calendar jobs wait until
+  configd has said the zone; after a minute without it they go by UTC.
   Without a wall clock the job runs a day after it may first run.
 - `catch_up = true` makes up for a run missed because the machine was off (for a
   person's own units: because nobody was signed in) or because the run before took
@@ -255,7 +258,7 @@ strings (`'...'`) as well as basic ones. Every image starts `setup`, `echod`, `e
 | `notifyd` | `notifyd` | owns `notify`: named notifications (`watch`, `post`, `get`); restarted always |
 | `logd` | `logd` | owns `log`: the system log (`log <text>`, `show [n]`, `file`), newest 128 lines, copied to the kernel log; owns `/var/log/services.log` |
 | `devd` | `devd` | decides whether a driver started after boot is restarted when it ends (the kernel asks it; storage drivers built into the kernel stay with the kernel) |
-| `configd` | `configd` | owns `config`: key/value store (`get`, `set`, `keys`); requires `notifyd`, wants `logd`, has `ipc:notify` and `ipc:log`, posts `config.<key>` and logs each change; the authority for `hostname`, `locale` and `timezone`, which the system applies from it |
+| `configd` | `configd` | owns `config`: key/value store (`get`, `set`, `keys`); requires `notifyd`, wants `logd`, has `ipc:notify` and `ipc:log`, posts `config.<key>` and logs each change; the authority for `hostname`, `locale` and `timezone`, which the system applies from it; keeps them in `/etc/aura/settings` |
 | `daemonc` | `daemonc` | test client with all three grants: watches `config.hostname`, changes it, expects the note from notifyd and the line in logd |
 | `silent` | `svctest silent` | never answers its health check (every 1 s, 500 ms): ended and restarted twice, then failed |
 | `looper` | `crash` | `stable_ms = 0`, so the budget never runs out: restart-loop detection fails it after 3 restarts in 60 s |
@@ -278,7 +281,7 @@ runs the rest as uid 901:
 |---|---|---|---|
 | `notifyd` | notifyd | `notify` | `watch <name>`, `unwatch <name>`, `post <name> [state]` (watchers get `note <name> <state> <poster pid>`), `get <name>`; at most 64 names, 16 watchers each |
 | `logd` | logd / syslogd | `log` | `log <text>` (the kernel stamps the sender), `show [n]` (answers `line <ms> <pid> <text>` ... `end <kept> <dropped>`), `file` (answers `file <path> <bytes> <lines written> <times moved>`); writes `/var/log/services.log` |
-| `configd` | configd | `config` | `get <key>`, `set <key> <value>`, `keys`; every change posted as `config.<key>` and logged. `hostname`, `locale` and `timezone` are checked and applied by the system (`configd: apply <key> <value>`); the shell's `config set` and `locale` reach it through the kernel |
+| `configd` | configd | `config` | `get <key>`, `set <key> <value>`, `keys`; every change posted as `config.<key>` and logged. `hostname`, `locale` and `timezone` are checked and applied by the system (`configd: apply <key> <value>`); the shell's `config set` and `locale` reach it through the kernel. What is not at its default is kept in `/etc/aura/settings`, across restarts of the machine; while that cannot be written (before the first account is made) configd tries again every 5 s |
 
 A daemon answers only the clients init introduced to it (`[caps] grant = ["ipc:<endpoint>"]`); everything
 else is dropped. They share the helpers in `aurora_userland::svc` (readiness, `connect`, the admitted
@@ -302,12 +305,11 @@ clients). Users still cannot message the system account, so these serve services
 - Capability grants at spawn. Units on disk are read only
   when initd starts (`services reload` picks up changes); initd reads them
   with a blocking call, so its own start waits for the kernel's call service.
-- The daemon tree is small: configd keeps its store in memory (changes survive a
-  restart of configd or initd, stashed with initd, but not a reboot), logd keeps 128 lines
+- The daemon tree is small: logd keeps 128 lines
   of its clients in memory (the services log is its only file), and users'
   programs cannot reach any of them (no per-endpoint rule letting another account in).
-- `first_s` and `every_s` count from initd's start (uptime) and are not kept across restarts; calendar jobs are
-  in UTC, not in the machine's time zone.
+- `first_s` and `every_s` count from initd's start (uptime) and are not kept across restarts.
+- A time zone is a fixed distance from UTC. Summer time is not known, so a person changes the zone twice a year.
 - Saved state lives in initd (or agentd) memory only: a `services reload`, a crash of initd or signing out
   loses it.
 - Health checks are a ping over the mailbox, so they show that the service's message loop runs, not that it

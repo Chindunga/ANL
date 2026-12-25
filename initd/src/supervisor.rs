@@ -29,6 +29,9 @@ use crate::policy;
 use crate::registry::Registry;
 use crate::unit::{Kind, Ready, Unit, EXIT_HEALTH, EXIT_NEVER_READY, EXIT_READY_TIMEOUT, EXIT_SPAWN_FAILED};
 
+/// How long calendar jobs wait for the system to learn its time zone, from its start.
+const ZONE_WAIT_MS: u64 = 60_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopTarget {
     Stopped,
@@ -175,6 +178,9 @@ pub struct Supervisor {
     /// ([`Supervisor::marks`]).
     due: Vec<u64>,
     done: Vec<u64>,
+    /// The time zone calendar jobs go by, in seconds ahead of UTC, once it is known.
+    zone: i64,
+    zone_known: bool,
     marks_changed: bool,
     /// Jobs that missed a run and are to make up for it, with the time of that run: said once, then taken.
     missed: Vec<(usize, u64)>,
@@ -199,12 +205,34 @@ impl Supervisor {
             stash: vec![Vec::new(); n],
             due: vec![0; n],
             done: vec![0; n],
+            zone: 0,
+            zone_known: false,
             marks_changed: false,
             missed: Vec::new(),
         })
     }
 
     // ---- calendar jobs ----------------------------------------------------
+
+    /// The time zone the calendar jobs go by, in seconds ahead of UTC.
+    pub fn zone(&self) -> i64 { self.zone }
+
+    /// Follows the machine's time zone: a job that waits gets its time in the new one. False while the zone is not
+    /// known yet; after a while it is taken as it was, at first UTC.
+    fn follow_zone<P: Platform>(&mut self, p: &P) -> bool {
+        let Some(zone) = p.zone_s().or((p.now_ms() >= ZONE_WAIT_MS).then_some(self.zone)) else { return self.zone_known };
+        if zone != self.zone {
+            if let Some(wall) = p.wall_s() {
+                for i in 0..self.units.len() {
+                    // A missed run that is made up for stays on its way.
+                    if let Some(c) = self.calendar(i).filter(|_| self.due[i] > wall + CATCH_UP_S) { self.due[i] = c.next(wall, zone); }
+                }
+            }
+            self.zone = zone;
+        }
+        self.zone_known = true;
+        true
+    }
 
     fn calendar(&self, i: usize) -> Option<Calendar> { self.units[i].timer.and_then(|t| t.calendar) }
 
@@ -245,11 +273,17 @@ impl Supervisor {
             self.state[i] = State::Waiting { until: now.saturating_add(DAY_S * 1000) };
             return;
         };
+        if !self.follow_zone(p) {
+            // Nobody knows yet when that is: what looks missed in one zone is still to come in another.
+            self.due[i] = 0;
+            self.state[i] = State::Waiting { until: ZONE_WAIT_MS };
+            return;
+        }
         self.forget_future(i, wall);
-        let last = c.last(wall);
+        let last = c.last(wall, self.zone);
         // Never seen before: nothing was missed.
         if self.done[i] == 0 { self.set_done(i, wall.saturating_sub(1)); }
-        self.due[i] = c.next(self.done[i].max(wall.saturating_sub(1)));
+        self.due[i] = c.next(self.done[i].max(wall.saturating_sub(1)), self.zone);
         if c.catch_up && last > self.done[i] && last < wall {
             self.due[i] = self.due[i].min(wall + CATCH_UP_S);
             self.missed.push((i, last));
@@ -265,9 +299,10 @@ impl Supervisor {
     fn is_due<P: Platform>(&mut self, i: usize, until: u64, p: &P) -> bool {
         let now = p.now_ms();
         let (Some(c), Some(wall)) = (self.calendar(i), p.wall_s()) else { return now >= until };
+        if !self.follow_zone(p) { return false; }
         if self.due[i] == 0 { self.schedule(i, c, p); }
         self.forget_future(i, wall);
-        self.due[i] = self.due[i].min(c.next(self.done[i].max(wall.saturating_sub(1))));
+        self.due[i] = self.due[i].min(c.next(self.done[i].max(wall.saturating_sub(1)), self.zone));
         if wall >= self.due[i] { return true; }
         // Only when it moved by more than the clock's grain, so that waiting is not a change of state.
         let at = now.saturating_add((self.due[i] - wall) * 1000);
@@ -794,6 +829,8 @@ mod tests {
         asked: Vec<Pid>,
         /// Wall-clock seconds at `now` = 0, if the mock has a clock.
         wall: Option<u64>,
+        /// Its time zone, `None` while it is not known.
+        zone: Option<i64>,
     }
     impl Mock {
         fn new() -> Self {
@@ -807,6 +844,7 @@ mod tests {
                 pinged: Vec::new(),
                 asked: Vec::new(),
                 wall: None,
+                zone: Some(0),
             }
         }
     }
@@ -824,6 +862,9 @@ mod tests {
         }
         fn wall_s(&self) -> Option<u64> {
             self.wall.map(|w| w + self.now / 1000)
+        }
+        fn zone_s(&self) -> Option<i64> {
+            self.zone
         }
         fn connect(&mut self, client: Pid, endpoint: &str, owner: Pid) {
             self.granted.push((client, endpoint.to_string(), owner));
@@ -1094,6 +1135,55 @@ mod tests {
         m.wall = Some(NOON - 1000 * DAY_S);
         s.tick(&mut m);
         assert!(s.due(0).unwrap() <= NOON - 993 * DAY_S);
+    }
+
+    #[test]
+    fn a_job_goes_by_the_clock_on_the_wall() {
+        // 03:00 every day, on a machine that is 5 hours behind UTC and learns that a while after it starts.
+        let c = Calendar { at: 3 * 3600, catch_up: true, ..Calendar::default() };
+        let mut u = unit("job", &[]);
+        u.kind = Kind::Oneshot;
+        u.timer = at(c);
+        let mut s = Supervisor::new(vec![u.clone()]).unwrap();
+        // It ran yesterday at 03:00 there, and 04:00 UTC, when the machine starts, is 23:00: nothing was missed.
+        let night = NOON - 8 * 3600;
+        s.load_marks(&alloc::format!("job {}", NOON - 28 * 3600));
+        let mut m = Mock { wall: Some(night), zone: None, ..Mock::new() };
+        s.boot(&mut m);
+        assert_eq!((s.state_of("job"), s.due(0)), (Some(State::Waiting { until: 60_000 }), None));
+        m.now = 5000;
+        s.tick(&mut m);
+        assert_eq!(s.due(0), None);
+        m.zone = Some(-5 * 3600);
+        m.now = 8000;
+        s.tick(&mut m);
+        assert!(s.take_missed().is_empty());
+        assert_eq!((s.due(0), s.zone()), (Some(NOON - 4 * 3600), -5 * 3600));
+        assert_eq!(s.state_of("job"), Some(State::Waiting { until: 4 * 3600 * 1000 }));
+        // The person flies east: 03:00 there has been, so the next is tomorrow's.
+        m.zone = Some(2 * 3600);
+        s.tick(&mut m);
+        assert_eq!(s.due(0), Some(NOON + 13 * 3600));
+        assert!(s.take_missed().is_empty() && m.spawned.is_empty());
+        // And back: tonight's again.
+        m.zone = Some(-5 * 3600);
+        s.tick(&mut m);
+        assert_eq!(s.due(0), Some(NOON - 4 * 3600));
+        // A run that is made up for does not wait for the new zone's day.
+        let mut s = Supervisor::new(vec![u.clone()]).unwrap();
+        s.load_marks(&alloc::format!("job {}", NOON - 10 * DAY_S));
+        let mut m = Mock { wall: Some(NOON), ..Mock::new() };
+        s.boot(&mut m);
+        m.zone = Some(3600);
+        s.tick(&mut m);
+        assert_eq!((s.due(0), s.take_missed().len()), (Some(NOON + CATCH_UP_S), 1));
+        // Nobody ever says: UTC, after a minute.
+        let mut s = Supervisor::new(vec![u]).unwrap();
+        let mut m = Mock { wall: Some(NOON), zone: None, ..Mock::new() };
+        s.boot(&mut m);
+        m.now = 60_000;
+        s.tick(&mut m);
+        assert_eq!(s.due(0), Some(NOON + 15 * 3600));
     }
 
     #[test]

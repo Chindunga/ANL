@@ -3,8 +3,13 @@
 //!
 //! Protocol: `get <key>` (answer `value <key> <value>` or `none <key>`), `set <key> <value>` (answer `ok set
 //! <key>`), `keys` (answer `keys <k1> <k2> ...`). Keys are 1 to 24 letters, digits, dots or dashes; values up to
-//! 64 printable characters; at most 32 keys. The store starts with the system's defaults and lives in memory;
-//! every change is also stashed with init (up to 16 keys), so a restarted configd gets the changes back.
+//! 64 printable characters; at most 32 keys. The store starts with the system's defaults and what was changed in
+//! them, which is kept in `/etc/aura/settings`: a `<key> <value>` line each, written after every change. Changes are
+//! also stashed with init (up to 16 keys): those are the newer ones for a restarted configd, and the only ones while
+//! the file cannot be written, as before the first account is made.
+//!
+//! The file service lets initd's configd, and only it, use that file (the service account has no person behind it);
+//! its own path limits allow that and nothing else.
 //!
 //! configd is the one authority for the system's settings (docs/DAEMONS.md): `hostname`, `locale` and
 //! `timezone`. Their values are checked (a host name of letters, digits and dashes; a locale the system has; a
@@ -18,7 +23,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use aurora_userland::*;
 use aurora_userland::svc::{self, Clients};
-heap!(64 * 1024);
+#[path = "../svcfile.rs"]
+mod svcfile;
+heap!(128 * 1024);
 entry!(main);
 
 fn key_ok(k: &str) -> bool { !k.is_empty() && k.len() <= 24 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') }
@@ -36,6 +43,37 @@ fn value_ok(k: &str, v: &str) -> bool {
     }
 }
 
+const KEYS_MAX: usize = 32;
+const VALUE_MAX: usize = 64;
+const FILE: &str = "/etc/aura/settings";
+/// A file longer than all keys and values together is not one configd wrote.
+const FILE_MAX: usize = KEYS_MAX * (24 + VALUE_MAX + 2);
+/// How long to wait for more changes before they are written, and after a failed write.
+const GATHER_MS: u64 = 50;
+const RETRY_MS: u64 = 5_000;
+
+type Store = Vec<(String, String)>;
+
+/// Takes a kept value; one the system cannot use is left out.
+fn put(store: &mut Store, k: &str, v: &str) -> bool {
+    if !key_ok(k) || v.is_empty() || v.len() > VALUE_MAX || !value_ok(k, v) { return false; }
+    match store.iter().position(|(x, _)| x == k) {
+        Some(i) => store[i].1 = String::from(v),
+        None if store.len() < KEYS_MAX => store.push((String::from(k), String::from(v))),
+        None => return false,
+    }
+    true
+}
+
+/// What the file keeps: every key that is not at its default.
+fn text_of(store: &Store) -> String {
+    let mut out = String::new();
+    for (k, v) in store {
+        if !SYSTEM.iter().any(|d| *d == (k.as_str(), v.as_str())) { out.push_str(k); out.push(' '); out.push_str(v); out.push('\n'); }
+    }
+    out
+}
+
 fn apply(k: &str, v: &str) {
     if SYSTEM.iter().any(|(s, _)| *s == k) { Line::new().s("configd: apply ").s(k).s(" ").s(v).say(); }
 }
@@ -46,17 +84,24 @@ fn main() -> i32 {
     // Its own dependencies first: init starts it after notifyd (requires) and logd (wants).
     let notifyd = svc::connect("notify", 5000).ok();
     let logd = svc::connect("log", 5000).ok();
-    let mut store: Vec<(String, String)> = Vec::new();
+    let veiled = unveil(FILE, sysabi::UNVEIL_READ | sysabi::UNVEIL_WRITE).and_then(|_| unveil_lock()).is_ok();
+    if !veiled { say("configd: no path limits\n"); }
+    let mut reply = alloc::vec![0u8; 512 + FILE_MAX];
+    let mut store: Store = Vec::new();
     for (k, v) in SYSTEM { store.push((String::from(k), String::from(v))); }
-    // Changes made before a restart, saved with init.
-    let restored = svc::restore(|k, v| {
-        if !key_ok(k) || !value_ok(k, v) { return; }
-        match store.iter().position(|(x, _)| x == k) {
-            Some(i) => store[i].1 = String::from(v),
-            None if store.len() < 32 => store.push((String::from(k), String::from(v))),
-            None => {}
+    // Changes made while the machine was last on, then those made before a restart of configd, saved with init.
+    let mut kept = String::new();
+    match svcfile::load_most(FILE, FILE_MAX, &mut reply) {
+        Ok(t) => {
+            kept = String::from_utf8_lossy(&t).into_owned();
+            let n = kept.lines().filter(|l| l.split_once(' ').is_some_and(|(k, v)| put(&mut store, k, v))).count();
+            Line::new().s("configd: ").u(n as u64).s(" setting(s) from ").s(FILE).say();
         }
-    });
+        // Nothing was changed yet, or only the defaults are left.
+        Err(e) if e.contains("no such") || e.contains("not found") => {}
+        Err(e) => say_all(alloc::format!("configd: {} not read, going on with the defaults: {}\n", FILE, e).as_bytes()),
+    }
+    let restored = svc::restore(|k, v| { put(&mut store, k, v); });
     if restored > 0 { Line::new().s("configd: restored ").u(restored as u64).s(" changed key(s) saved before a restart").say(); }
     let mut clients = Clients::new();
     if !svc::ready() { say("configd: could not reach init\n"); return 1; }
@@ -65,8 +110,29 @@ fn main() -> i32 {
     // The system takes its settings from here, also after a restart of configd.
     for (k, _) in SYSTEM { if let Some((_, v)) = store.iter().find(|(x, _)| x == k) { apply(k, v); } }
     let mut b: svc::Buf = [0; 4 + sysabi::MSG_MAX];
+    // When what changed is written, and whether the last try failed.
+    let (mut due, mut failed) = (None::<u64>, false);
     loop {
-        let Ok((from, n)) = msg_recv_wait(&mut b, sysabi::MSG_FOREVER) else { continue };
+        let text = text_of(&store);
+        let mut wait = sysabi::MSG_FOREVER;
+        if text != kept {
+            let now = uptime_ms();
+            let at = *due.get_or_insert(now + GATHER_MS);
+            if now >= at {
+                due = None;
+                match svcfile::store(FILE, "w", text.as_bytes(), &mut reply) {
+                    Ok(()) => { kept = text; failed = false; }
+                    Err(e) => {
+                        due = Some(now + RETRY_MS);
+                        if !failed { say_all(alloc::format!("configd: {} not written, trying again: {}\n", FILE, e).as_bytes()); }
+                        failed = true;
+                    }
+                }
+                continue;
+            }
+            wait = at - now;
+        }
+        let Ok((from, n)) = msg_recv_wait(&mut b, wait) else { continue };
         let msg = &b[4..4 + n];
         if from == init && svc::answer_ping(msg) { continue; }
         if from == init { if let Some(c) = clients.from_init(msg, &["config"]) { Line::new().s("configd: init admitted pid ").u(c as u64).say(); } continue; }
@@ -86,12 +152,8 @@ fn main() -> i32 {
                 if from != 0 { svc::send(from, &["error", "set", "not a value the system can use"]); }
                 Line::new().s("configd: refused ").s(k).s(" from pid ").u(from as u64).s(": not a value the system can use").say();
             }
-            ("set", k, Some(v)) if key_ok(k) && !v.is_empty() && v.len() <= 64 => {
-                match store.iter().position(|(x, _)| x == k) {
-                    Some(i) => store[i].1 = String::from(v),
-                    None if store.len() < 32 => store.push((String::from(k), String::from(v))),
-                    None => { svc::send(from, &["error", "set", "too many keys"]); continue; }
-                }
+            ("set", k, Some(v)) if key_ok(k) && !v.is_empty() && v.len() <= VALUE_MAX => {
+                if !put(&mut store, k, v) { svc::send(from, &["error", "set", "too many keys"]); continue; }
                 if !svc::stash(k, v) { say("configd: could not save the change with init\n"); }
                 let note = alloc::format!("config.{}", k);
                 if let Some(nd) = notifyd { svc::send(nd, &["post", &note]); }

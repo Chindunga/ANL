@@ -55,13 +55,17 @@ pub(crate) const DEVD_DISPLAYS: &str = "/etc/aura/displays";
 /// When the timed jobs that make up for missed runs last ran, for initd's next start.
 pub(crate) const INITD_TIMERS: &str = "/etc/aura/timers";
 
+/// The system's settings, kept by configd across restarts.
+pub(crate) const CONFIGD_SETTINGS: &str = "/etc/aura/settings";
+
 /// The files initd and its services may use as their own, with an administrator's rights: initd the times of its
-/// jobs, logd the services log, devd its display choices. Empty for any other caller.
+/// jobs, logd the services log, devd its display choices, configd the settings. Empty for any other caller.
 pub(crate) fn own_files(req: &proc::CallReq) -> &'static [&'static str] {
     if req.uid != proc::SERVICE_UID { &[] }
     else if req.pid == proc::init_pid() { &[INITD_TIMERS] }
     else if logd_caller(req) { &[SVC_LOG_PATH, SVC_LOG_OLD] }
     else if proc::init_service("devd") == Some(req.pid) { &[DEVD_DISPLAYS] }
+    else if proc::init_service("configd") == Some(req.pid) { &[CONFIGD_SETTINGS] }
     else { &[] }
 }
 

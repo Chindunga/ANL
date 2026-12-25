@@ -22,6 +22,8 @@ fn main() -> i32 {
     let sys = uptime_ms_syscall();
     ok("its milliseconds agree with the up call", sys.abs_diff(ms) <= 20);
     ok("its Unix seconds agree with the clock call", unix_time().abs_diff(unix) <= 1);
+    // The system's time zone, once configd, its authority, has said it; the tests set none, so it is the default.
+    ok("the machine's time zone is in it", zone_minutes() == Some(120));
     sleep(200);
     let later = clock_page().map_or(0, |c| c.0);
     ok("it advances while the process sleeps", later >= ms + 190 && later <= ms + 400);

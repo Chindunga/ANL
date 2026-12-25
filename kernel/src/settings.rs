@@ -7,6 +7,12 @@ pub(crate) static TZ_MIN: core::sync::atomic::AtomicI64 = core::sync::atomic::At
 
 pub fn tz_offset_min() -> i64 { TZ_MIN.load(Ordering::Relaxed) }
 
+/// Whether configd said so yet.
+static TZ_SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The time zone as programs find it in the clock page.
+pub fn zone_for_programs() -> i64 { if TZ_SAID.load(Ordering::Acquire) { tz_offset_min() } else { proc::sysabi::timepage::ZONE_UNKNOWN } }
+
 pub(crate) fn tz_text(m: i64) -> String {
     match m { 0 => String::from("UTC"), m if m % 60 == 0 => format!("UTC{:+}", m / 60), m => format!("UTC{}{}:{:02}", if m < 0 { '-' } else { '+' }, m.abs() / 60, m.abs() % 60) }
 }
@@ -34,7 +40,7 @@ pub(crate) fn apply_setting(r: &str) {
             _ => return,
         },
         "timezone" => match aurora_gfx::intl::tz_minutes(v) {
-            Some(m) => { let was = TZ_MIN.swap(m as i64, Ordering::Relaxed) != m as i64; if was { rtc::mark_clock_stale(); } was }
+            Some(m) => { let was = TZ_MIN.swap(m as i64, Ordering::Relaxed) != m as i64; if was { rtc::mark_clock_stale(); } TZ_SAID.store(true, Ordering::Release); was }
             None => return,
         },
         _ => return,

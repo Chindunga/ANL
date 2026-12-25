@@ -103,9 +103,12 @@ the port daemons itself.
      clock), the locale, the host name in the prompt. The shell's `config` shows the settings; `config set
      <key> <value>` (admin) and `locale` hand the change to configd (messages from pid 0, `set` only), so
      configd stores, stashes, announces (`config.<key>`) and logs it like any other change. A restarted
-     configd applies its stashed values again. Tested in the services suite: daemonc's host name reaches the
-     prompt, a time zone is applied and a bad one refused, `locale` reaches configd, and the three changes
-     survive a restart of configd.
+     configd applies its stashed values again. Since 2026-12-25 it also keeps what is not at its default in
+     `/etc/aura/settings`, the one file it may use, so settings outlast the machine's restarts. Programs find
+     the time zone in the clock page (ABI 1.32), and initd's and agentd's calendar jobs go by it. Tested in the
+     services suite: daemonc's host name reaches the prompt, a time zone is applied and a bad one refused,
+     `locale` reaches configd, the three changes survive a restart of configd, and the time zone a restart of
+     the machine.
    - *logd owns the services log* (done). The kernel hands logd the service lines with their local time;
      logd appends them in bursts and moves a full file to `services.log.1`. The file service lets initd's
      logd open those two files and nothing else (the service account has no person behind it, as for initd's

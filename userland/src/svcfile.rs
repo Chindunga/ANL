@@ -1,7 +1,7 @@
 //! Files through the kernel's file service, for services the kernel lets use a file of their own (logd's
-//! services log, devd's display choices, initd's times of missed jobs), and for agentd's files, which are its
-//! person's: open, read whole, write whole or append, read a folder of unit files. Included by those services
-//! (`#[path]`), as the runtime library has no allocator.
+//! services log, devd's display choices, configd's settings, initd's times of missed jobs), and for agentd's files,
+//! which are its person's: open, read whole, write whole or append, read a folder of unit files. Included by those
+//! services (`#[path]`), as the runtime library has no allocator.
 #![allow(dead_code)] // Not every service uses all of it.
 use alloc::format;
 use alloc::string::String;

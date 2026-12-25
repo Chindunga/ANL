@@ -564,15 +564,19 @@ pub const FSW_OVERFLOW: u8 = 0x80;
 /// `SEQ` again; use the fields only if both reads are equal and even.
 pub mod timepage {
     pub const MAGIC: u32 = 0x454D_4954; // "TIME"
-    pub const VERSION: u32 = 1;
+    /// A higher version only adds fields. 2 (ABI 1.32) added the time zone.
+    pub const VERSION: u32 = 2;
     /// Byte offsets: magic (u32), version (u32), sequence (u64), monotonic milliseconds (u64), Unix seconds
-    /// (u64), milliseconds per tick (u64).
+    /// (u64), milliseconds per tick (u64), minutes the machine's time zone is ahead of UTC (i64).
     pub const OFF_MAGIC: usize = 0;
     pub const OFF_VERSION: usize = 4;
     pub const OFF_SEQ: usize = 8;
     pub const OFF_MS: usize = 16;
     pub const OFF_UNIX: usize = 24;
     pub const OFF_TICK_MS: usize = 32;
+    pub const OFF_ZONE: usize = 40;
+    /// The time zone while configd, its authority, has not told the kernel yet.
+    pub const ZONE_UNKNOWN: i64 = i64::MIN;
 }
 
 /// The minor ABI version that added a call (major 1 throughout), or None if there is no such call. Numbers are

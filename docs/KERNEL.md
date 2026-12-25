@@ -443,7 +443,8 @@ The rules for major version 1:
 - the sequence counter,
 - monotonic milliseconds,
 - Unix seconds,
-- milliseconds per tick.
+- milliseconds per tick,
+- the machine's time zone in minutes ahead of UTC (version 2, ABI 1.32). It is unknown until configd, its authority, has said it.
 
 The runtime's `uptime_ms` reads it without a system call. In QEMU that cost 171 cycles against 7,562 for the `up` call.
 

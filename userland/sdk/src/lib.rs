@@ -277,6 +277,17 @@ pub mod fs {
 /// The network, as in the rest of `aurora_userland` (an app needs the `network` permission).
 pub mod net { pub use aurora_userland::{net_accept, net_close, net_listen, net_open, net_recv, net_recv_from, net_send, net_send_placed, net_wait, NetConn, NetPeer, NetReady, NetState, NET_SEND_ROOM}; }
 
+/// The clock (1.6), which needs no permission.
+pub mod time {
+    pub use appkit::time::{days_in_month, DateTime};
+    /// Seconds since 1970, UTC. None on a machine without a clock.
+    pub fn unix() -> Option<i64> { let t = aurora_userland::unix_time(); (t > 1_000_000_000 && !aurora_userland::sysabi::is_error(t)).then_some(t as i64) }
+    /// Minutes the machine's clock is ahead of UTC (its time zone); 0 while that is not known, as before ABI 1.32.
+    pub fn zone() -> i64 { aurora_userland::zone_minutes().unwrap_or(0) }
+    /// The date and the time as the bar shows them.
+    pub fn now() -> Option<DateTime> { unix().map(|t| DateTime::new(t, zone())) }
+}
+
 /// The app's own log (`~/Library/Logs/<app>.log`; `applog show <app>` in the Terminal reads it back).
 pub mod log { pub use aurora_userland::{applog as line, APPLOG_LINE_MAX}; }
 

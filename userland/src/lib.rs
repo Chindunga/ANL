@@ -902,7 +902,11 @@ pub fn uptime_ms_syscall() -> u64 { syscall(SYS_UP, 0, 0) }
 /// The clock page's address (ABI 1.7 `getid` selector 10), cached; 1 means there is none.
 static TIME_PAGE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Reads the clock page: (monotonic ms, Unix seconds). None if the kernel maps none or it does not check out.
-pub fn clock_page() -> Option<(u64, u64)> {
+pub fn clock_page() -> Option<(u64, u64)> { clock_page_all().map(|c| (c.0, c.1)) }
+/// Minutes the machine's time zone is ahead of UTC (ABI 1.32). None while the system does not know it yet, and on an
+/// older one.
+pub fn zone_minutes() -> Option<i64> { clock_page_all().map(|c| c.2).filter(|z| (-24 * 60..=24 * 60).contains(z)) }
+fn clock_page_all() -> Option<(u64, u64, i64)> {
     use core::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
     use sysabi::timepage::*;
     let mut a = TIME_PAGE.load(Relaxed);
@@ -913,14 +917,16 @@ pub fn clock_page() -> Option<(u64, u64)> {
     }
     if a == 1 { return None; }
     let rd = |o: usize| unsafe { core::ptr::read_volatile((a as usize + o) as *const u64) };
-    if unsafe { core::ptr::read_volatile(a as *const u32) } != MAGIC { return None; }
+    let rd32 = |o: usize| unsafe { core::ptr::read_volatile((a as usize + o) as *const u32) };
+    if rd32(OFF_MAGIC) != MAGIC { return None; }
+    let zoned = rd32(OFF_VERSION) >= 2;
     let seq = unsafe { &*((a as usize + OFF_SEQ) as *const AtomicU64) };
     for _ in 0..1000 {
         let s0 = seq.load(Acquire);
         if s0 & 1 != 0 { core::hint::spin_loop(); continue; }
-        let (ms, unix) = (rd(OFF_MS), rd(OFF_UNIX));
+        let now = (rd(OFF_MS), rd(OFF_UNIX), if zoned { rd(OFF_ZONE) as i64 } else { ZONE_UNKNOWN });
         core::sync::atomic::fence(Acquire);
-        if seq.load(Relaxed) == s0 { return Some((ms, unix)); }
+        if seq.load(Relaxed) == s0 { return Some(now); }
     }
     None
 }

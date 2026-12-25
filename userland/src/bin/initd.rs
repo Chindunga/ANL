@@ -73,6 +73,7 @@ impl Sys for Aurora {
     fn kill(&mut self, pid: Pid) { let _ = kill(pid as u32); }
     fn now_ms(&self) -> u64 { uptime_ms() }
     fn wall_s(&self) -> Option<u64> { let t = unix_time(); if t > 1_000_000_000 && !sysabi::is_error(t) { Some(t) } else { None } }
+    fn zone_s(&self) -> Option<i64> { zone_minutes().map(|m| m * 60) }
     fn send(&mut self, to: Pid, msg: &[u8]) -> bool { msg_send(to as u32, msg).is_ok() }
     fn reap(&mut self) -> Option<(Pid, i64)> { try_wait(0).ok().map(|(p, c)| (p as Pid, c)) }
     fn recv(&mut self, buf: &mut [u8], timeout_ms: u64) -> Option<(Pid, usize)> {

@@ -35,6 +35,8 @@ pub trait Platform {
     fn now_ms(&self) -> u64;
     /// Wall-clock time in seconds since 1970 (UTC), if the system knows it; calendar timers need it.
     fn wall_s(&self) -> Option<u64> { None }
+    /// How many seconds the clock on the wall is ahead of UTC; `None` until the system knows it.
+    fn zone_s(&self) -> Option<i64> { Some(0) }
     /// Hand `client` a connection to the endpoint served by `owner`.
     fn connect(&mut self, client: Pid, endpoint: &str, owner: Pid);
     /// Tell `client` its connection request will not be served.

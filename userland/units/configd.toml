@@ -1,4 +1,5 @@
-# The system configuration store; posts every change through notifyd and logs it with logd.
+# The system configuration store; posts every change through notifyd and logs it with logd. It keeps the settings in
+# /etc/aura/settings and is path-limited to that file.
 [service]
 name = "configd"
 exec = "configd"
@@ -26,4 +27,4 @@ timeout_ms = 5000
 
 [limits]
 memory_mb = 16
-calls = ["console", "memory", "ipc"]
+calls = ["console", "memory", "ipc", "files"]
