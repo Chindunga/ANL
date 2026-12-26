@@ -558,6 +558,7 @@ impl<S: Sectors> Ext<S> {
         if self.compat & C_ORPHAN_FILE != 0 {
             let ino = le32(&self.sb, 0x280);
             if self.is_orphan_file(m, ino)? { m.own.insert(ino); } else { self.drop_own(m, ino)?; }
+            if self.compat & (C_ORPHAN_FILE | C_HAS_JOURNAL) == C_ORPHAN_FILE { self.drop_orphan_file(m)?; }
         }
         let mut later = Vec::new();
         for g in 0..self.groups {
@@ -703,8 +704,31 @@ impl<S: Sectors> Ext<S> {
             m.said.retain(|s| s.0 != ino);
             m.say(0, HURT_JOURNAL, "the volume goes on without one");
             self.no_journal();
-            return Ok(());
+            return if self.compat & C_ORPHAN_FILE != 0 { self.drop_orphan_file(m) } else { Ok(()) };
         }
+        self.no_orphan_file();
+        m.say(0, "the file for the list of files being deleted is damaged", "the volume goes on without one");
+        Ok(())
+    }
+    /// The file for the list of files being deleted goes with the journal: a volume without that may not have it.
+    fn drop_orphan_file(&mut self, m: &mut Mend) -> Result<()> {
+        let ino = le32(&self.sb, 0x280);
+        self.no_orphan_file();
+        m.say(0, "the file for the list of files being deleted is of no use without a journal", "removed");
+        if !m.own.remove(&ino) { return Ok(()); }
+        if self.kind_of(m, ino) != 0 {
+            // It was given its blocks already.
+            let n = self.inode(ino)?;
+            let s = self.shape(m, &n)?;
+            for b in s.runs.iter().flat_map(|r| r.1..r.1 + r.2).chain(s.tree.iter().copied()) { m.set_used(b, false); }
+            let a = Self::attr_block(&n);
+            if let Some(count) = m.attrs.get_mut(&a) { *count -= 1; if *count == 0 { m.attrs.remove(&a); m.set_used(a, false); } }
+            if let Some(k) = m.kinds.get_mut(&((ino - 1) / self.ipg)) { k[((ino - 1) % self.ipg) as usize] = 0; }
+            m.had.remove(&ino);
+        }
+        self.clear_inode(ino)
+    }
+    fn no_orphan_file(&mut self) {
         self.compat &= !C_ORPHAN_FILE;
         self.ro_compat &= !R_ORPHANS;
         let (c, r) = (self.compat, self.ro_compat);
@@ -712,8 +736,6 @@ impl<S: Sectors> Ext<S> {
         put32(sb, 92, c);
         put32(sb, 100, r);
         put32(sb, 0x280, 0);
-        m.say(0, "the file for the list of files being deleted is damaged", "the volume goes on without one");
-        Ok(())
     }
 
     /// The lists of files that were deleted while in use. Those files are gone by now.
@@ -1439,7 +1461,7 @@ mod tests {
 
     #[test]
     fn ext4_repair_of_the_volume_itself() {
-        let Some((img, good)) = volume("extrepair-volume", 26, "-b 1024 -O metadata_csum,64bit") else { return };
+        let Some((img, good)) = volume("extrepair-volume", 26, "-b 1024 -O metadata_csum,64bit,^orphan_file") else { return };
         let case = |hurt: &dyn Fn(&mut Fs), says: &[&str], after: &dyn Fn(&mut Fs)| case(&img, &good, hurt, says, after);
         let whole = |v: &mut Fs| all_there(v, &[]);
         // Until it is repaired the volume can be read, and is not written to.
@@ -1477,6 +1499,17 @@ mod tests {
         // Maps, and the numbers that go with them.
         case(&|v| { let (a, b) = (v.block_bitmap(0), v.inode_bitmap(0)); raw(v, a, |b| b.fill(0)); raw(v, b, |b| b.fill(0xFF)); }, &["the map of the blocks of group 0 is damaged; made anew", "the map of the inodes of group 0 is damaged; made anew"], &whole);
         case(&|v| { put16(v.sb_mut(), 0x3A, 3); let n = v.walk("/whole.bin").unwrap().ino; put32(v.sb_mut(), 0xE8, 0); v.set_gd16(0, 0x10, 0x30, 99); let _ = n; }, &["the volume is marked as having errors; cleared", "the number of free inodes or of folders in group 0 is wrong; put right"], &whole);
+        // A volume with a file for the list of files being deleted, which newer systems make, may not have it without a journal.
+        let Some((img, good)) = volume("extrepair-list", 26, "-b 1024 -O metadata_csum,64bit,orphan_file") else { return };
+        let list = |v: &Fs| (v.compat & C_ORPHAN_FILE != 0, le32(&v.sb, 0x280));
+        let (_, v) = mount(&good);
+        assert!(list(&v).0 && list(&v).1 != 0);
+        super::tests::case(&img, &good, &|v| { v.sb_mut()[0xFD] = 0; log_inode(v); }, &["the journal is damaged; made empty", "nothing is left of the journal; the volume goes on without one", "is of no use without a journal; removed", "block(s) are marked used and belong to nothing; freed", "the number of free blocks in group", "the number of free inodes", "1 inode(s) are marked wrong; put right"],
+            &|v| { all_there(v, &[]); assert!(v.log.is_none() && list(v) == (false, 0)); });
+        super::tests::case(&img, &good, &|v| v.no_journal(), &["inode 8, which the format keeps for itself, is damaged; cleared", "is of no use without a journal; removed", "block(s) are marked used and belong to nothing; freed", "the number of free blocks in group", "the number of free inodes", "1 inode(s) are marked wrong; put right"], &|v| { all_there(v, &[]); assert!(list(v) == (false, 0)); });
+        // The journal is there at first, and turns out not to be a journal when the list has its blocks already.
+        super::tests::case(&img, &good, &|v| { let mut n = v.inode(8).unwrap(); put16(&mut n.raw, 0, 0x6180); v.put_inode(&mut n).unwrap(); }, &["the journal is damaged; the volume goes on without one", "is of no use without a journal; removed", "block(s) are marked used and belong to nothing; freed", "the number of free blocks in group", "the number of free inodes", "1 inode(s) are marked wrong; put right"],
+            &|v| { all_there(v, &[]); assert!(v.log.is_none() && list(v) == (false, 0)); });
         let _ = std::fs::remove_file(&img);
     }
 
