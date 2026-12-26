@@ -51,6 +51,13 @@ impl Desktop {
         (k, self.room_of(k))
     }
 
+    /// The display a point is on (or the nearest), and where a menu may be on it.
+    pub(super) fn display_at(&self, x: f32, y: f32) -> (usize, Rect) {
+        let (k, r) = self.room(Rect::new(x, y - TITLE_H * 0.5, 0.0, TITLE_H));
+        // Over the shelf too.
+        (k, if k == 0 { Rect::new(r.x, r.y, r.w, self.h as f32 - r.y - WINDOW_MARGIN) } else { r })
+    }
+
     /// The same for display `k` (0 the primary, which has the bar and the shelf).
     fn room_of(&self, k: usize) -> Rect {
         let m = WINDOW_MARGIN;

@@ -114,6 +114,8 @@ These parts work without a pointer:
   item, a letter to the next item that begins with it; Enter or Space chooses, Escape closes. What cannot be used now is
   passed over. The screen reader reads each item with the keys that do the same. Help > Keyboard Shortcuts lists the
   desktop's keys, and Up and Down read them one by one.
+- **The menu for what is chosen** (that of the other mouse button): the Menu key or Shift+F10. In Files it is for the chosen
+  items, or for the folder if none is; in the Terminal and Notes for the text; in other windows for the window.
 - **The Terminal's text:** Shift+Up and Shift+Down select lines from the last one upwards, and the screen reader reads
   the line they come to. Ctrl+Shift+C copies, Escape lets go. Edit > Select All takes everything.
 - **Controls:** Tab and Shift+Tab go through the controls of the window in front, and around again. An outline shows where

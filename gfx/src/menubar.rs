@@ -1,5 +1,5 @@
-//! The menus on the bar (File, Edit, View, Go, Window, Help) and the list of keys Help shows. What a menu has comes
-//! from the window in front; `desktop::menus` makes it and does what is chosen.
+//! The menus on the bar (File, Edit, View, Go, Window, Help), the one for what is under the pointer, and the list of
+//! keys Help shows. What a menu has comes from the window in front; `desktop::menus` makes it and does what is chosen.
 use crate::canvas::{Canvas, Color};
 use crate::desktop::{App, Rect};
 use crate::text::{Face, Fonts};
@@ -8,6 +8,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const TITLES: [&str; 6] = ["File", "Edit", "View", "Go", "Window", "Help"];
+/// In place of one of them: the menu of the other button.
+pub const HERE: usize = usize::MAX;
 const ROW_H: f32 = 26.0;
 /// Above an item that begins a new part.
 const GAP: f32 = 9.0;
@@ -20,7 +22,7 @@ const NAME_MAX: f32 = 280.0;
 /// What an item does.
 #[derive(Clone, PartialEq)]
 pub enum Cmd {
-    NewText, File(crate::filesheet::Ask), Open, EditNotes, Print, Trash, PutBack, Cut, Copy, Paste, SelectAll, CopyPath, CopyAll, Clear, Tasks(crate::task_manager::View), Dark, Zoom(i8),
+    NewText, File(crate::filesheet::Ask), Open, EditFile, EditNotes, Print, Trash, PutBack, Cut, Copy, Paste, SelectAll, CopyPath, CopyAll, Clear, Tasks(crate::task_manager::View), Dark, Zoom(i8),
     Up, Folder(&'static str), App(App), Page(usize), Minimise, Maximise, Half(bool), Move, Size, Close, Next, Window(App), Find, Keys, Notifications, Wifi, Lock,
 }
 
@@ -48,9 +50,12 @@ impl Item {
 
 /// An open menu.
 pub struct Menu {
-    /// Which of [`TITLES`], and where that is on the bar.
+    /// Which of [`TITLES`], or [`HERE`]; what it is called, and where its title is on the bar.
     pub title: usize,
+    pub name: String,
     pub spot: Rect,
+    /// The display it shows on (0 the primary).
+    pub on: usize,
     pub items: Vec<Item>,
     pub sel: Option<usize>,
     /// The window it was made for.
@@ -63,23 +68,38 @@ pub struct Menu {
 impl Menu {
     /// `items` under the title at `spot`, on a screen of `w` x `h`. Items there is no room for are left out.
     pub fn new(f: &mut Fonts, title: usize, spot: Rect, mut items: Vec<Item>, front: Option<App>, w: f32, h: f32) -> Menu {
+        let top = BAR_H + 4.0;
+        let (pw, high) = Menu::fit(f, &mut items, h - 8.0 - top);
+        Menu { title, name: String::from(tr(TITLES[title])), spot, on: 0, items, sel: None, front, panel: Rect::new(spot.x.min(w - pw - 8.0).max(0.0), top, pw, high), held: false }
+    }
+
+    /// `items` for what is called `name` and is at (`x`, `y`): beside that point, inside `room`, which is on display `on`.
+    pub fn here(f: &mut Fonts, name: String, (x, y): (f32, f32), mut items: Vec<Item>, front: Option<App>, on: usize, room: Rect) -> Menu {
+        let (pw, high) = Menu::fit(f, &mut items, room.h);
+        let (right, low) = (room.x + room.w, room.y + room.h);
+        let px = if x + pw <= right { x } else { x - pw };
+        let panel = Rect::new(px.min(right - pw).max(room.x), y.min(low - high).max(room.y), pw, high).snap();
+        Menu { title: HERE, name, spot: Rect::new(panel.x, panel.y, 0.0, 0.0), on, items, sel: None, front, panel, held: false }
+    }
+
+    /// Cuts what the items say to what a menu shows, and leaves out those that do not fit into `room` below each other.
+    /// How wide and high the menu is.
+    fn fit(f: &mut Fonts, items: &mut Vec<Item>, room: f32) -> (f32, f32) {
         let mut wide = 150f32;
         for it in items.iter_mut() {
             it.text = f.fit(Face::Regular, T_BODY, &it.text, NAME_MAX, "\u{2026}");
             let keys = if it.keys.is_empty() { 0.0 } else { f.measure(Face::Regular, T_SMALL, it.keys, 0.0) + 28.0 };
             wide = wide.max(f.measure(Face::Regular, T_BODY, &it.text, 0.0) + keys);
         }
-        let top = BAR_H + 4.0;
         let (mut high, mut n) = (2.0 * PAD, 0);
         for (i, it) in items.iter().enumerate() {
             let more = ROW_H + if it.part && i > 0 { GAP } else { 0.0 };
-            if top + high + more > h - 8.0 { break; }
+            if high + more > room { break; }
             high += more;
             n += 1;
         }
         items.truncate(n);
-        let pw = (wide + LEFT + 16.0 + 2.0 * PAD) as i32 as f32;
-        Menu { title, spot, items, sel: None, front, panel: Rect::new(spot.x.min(w - pw - 8.0).max(0.0), top, pw, high), held: false }
+        ((wide + LEFT + 16.0 + 2.0 * PAD) as i32 as f32, high)
     }
 
     /// Where item `i` is.
@@ -108,18 +128,21 @@ impl Menu {
     /// Everything it covers, shadow and title included (for damage).
     pub fn extent(&self) -> Rect {
         let p = self.panel.with_shadow(MENU_SHADOW.0, MENU_SHADOW.1);
+        if self.title == HERE { return p; }
         let (x0, x1) = (p.x.min(self.spot.x), (p.x + p.w).max(self.spot.x + self.spot.w));
         Rect::new(x0, 0.0, x1 - x0, p.y + p.h)
     }
 
-    pub fn draw(&self, cv: &mut Canvas, f: &mut Fonts, accent: Color) {
-        let (s, p) = (self.spot, self.panel);
-        cv.fill_rrect(s.x, s.y + 4.0, s.w, s.h - 8.0, 7.0, WHITE, 0.18);
+    /// `by`: how far its display is on the canvas from where it is on the desktop.
+    pub fn draw(&self, cv: &mut Canvas, f: &mut Fonts, accent: Color, by: (i32, i32)) {
+        let by = |r: Rect| Rect::new(r.x + by.0 as f32, r.y + by.1 as f32, r.w, r.h);
+        let (s, p) = (self.spot, by(self.panel));
+        if self.title != HERE { cv.fill_rrect(s.x, s.y + 4.0, s.w, s.h - 8.0, 7.0, WHITE, 0.18); }
         cv.shadow(p.x, p.y + MENU_SHADOW.0, p.w, p.h, 12.0, MENU_SHADOW.1, BLACK, 0.42);
         cv.fill_rrect(p.x, p.y, p.w, p.h, 12.0, GLASS_TINT, 0.97);
         cv.stroke_rrect(p.x, p.y, p.w, p.h, 12.0, 1.0, WHITE, 0.16);
         for (i, it) in self.items.iter().enumerate() {
-            let r = self.row(i);
+            let r = by(self.row(i));
             if it.part && i > 0 { cv.fill_rect((r.x + 8.0) as i32, (r.y - GAP * 0.5) as i32, (r.w - 16.0) as i32, 1, WHITE, 0.14); }
             if self.sel == Some(i) { cv.fill_rrect(r.x, r.y, r.w, r.h, 7.0, accent, 0.38); }
             let a = if it.on { 1.0 } else { 0.38 };
@@ -135,9 +158,10 @@ impl Menu {
 }
 
 /// The keys Help lists, and what they do.
-pub const KEYS: [(&str, &str); 26] = [
+pub const KEYS: [(&str, &str); 27] = [
     ("Super+Space", "Find apps, files and folders"),
     ("Super+F10", "The menus on the bar"),
+    ("Shift+F10  Menu", "The menu for what is chosen, as with the right button"),
     ("Super+F6", "The shelf"),
     ("Alt+Tab", "Switch between windows"),
     ("Tab  Shift+Tab", "The next control of a window, the one before"),

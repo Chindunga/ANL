@@ -974,6 +974,10 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   others. `check files` names damaged files, `check salvage` makes one readable again. Repairs use the sums to tell whose a block is.
   Host tests: every form of file with damage in every place, 500 lost writes, a cut at the writes of the upgrade, random damage to tables and contents
   (`any_damage`). QEMU: `mend`. Open: sums on version 4.
+- **Menus of the other mouse button (2026-12-26).** The kernel passed only the first button on. The right one, the Menu key and Shift+F10
+  open a menu for the item, folder, text, window or desktop there (`desktop/menus.rs`; its items are those of the bar's menus), on
+  whichever display that is. In Files a box can be drawn around items, and the folder scrolls on under it. Tests:
+  `gfx/tests/{menus,files,damage}.rs`, QEMU `main` (`context_menus`). Programs' windows get none of this yet.
 - **PINs and passphrases on the command line (2026-12-26).** `become`, `unlock`, `enrol`, `repin`, `backup to`, `volumes`, `net wifi join` and
   WireGuard keys: the Terminal shows dots from the first character of the secret on, and in the line that Ctrl+C or Ctrl+Z leaves.
 - **Reading the system disk through (2026-12-26).** Once a month, while nobody is at the machine, all files are read from the disk, a tenth of the
@@ -998,7 +1002,7 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
 - **Files changes files (2026-12-26).** It could only show and open them. Now it makes folders, renames, copies, moves and
   deletes, by menu, key and dragging, with progress and Stop for long work ([GRAPHICS.md](GRAPHICS.md)). Host tests in
   `gfx/tests/files.rs` and `aush/src/filework.rs`; QEMU `display` and `backup`. Several items at once
-  and a trash can with Put Back followed (tests in the same places). Open: a rectangle that chooses, undo, dragging between
+  and a trash can with Put Back followed (tests in the same places). Open: undo, dragging between
   program windows.
 - **Long files on other systems' disks (2026-12-26).** 24 MiB was the longest file on FAT, exFAT, ext, NTFS, ISO 9660 and APFS
   disks, as each went whole through `fsd` and the kernel. They are held open and come in parts now, as on AuraFS

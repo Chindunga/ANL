@@ -2,9 +2,17 @@
 //! item does. Almost every item is something a key, a button or a click does too.
 use super::place::Spot;
 use super::*;
-use crate::menubar::{self, Cmd, Item, Menu};
+use crate::menubar::{self, Cmd, Item, Menu, HERE};
 
+const FILE: usize = 0;
 const EDIT: usize = 1;
+const VIEW: usize = 2;
+const GO: usize = 3;
+const WINDOW: usize = 4;
+
+/// What the other button was pressed on.
+#[derive(Clone, Copy)]
+enum On { /** What is chosen in Files. */ Items, /** Beside them. */ Folder, Terminal, Notes, /** A title bar, or a window without a menu of its own. */ Window, Desktop }
 
 impl Desktop {
     /// Which menus the bar has. A program's window has File and Edit of its own.
@@ -27,6 +35,7 @@ impl Desktop {
                     let bin = self.in_trash(&self.files.path);
                     v.push(Item::new("New Folder\u{2026}", Cmd::File(Ask::Folder)).keys("Ctrl+N").on(!bin));
                     v.push(Item::new("Open", Cmd::Open).keys("Enter").on(chosen).part());
+                    v.push(Item::new("Edit in Text Editor", Cmd::EditFile).keys("Ctrl+E").on(self.files_text().is_some()));
                     v.push(Item::new("Rename\u{2026}", Cmd::File(Ask::Rename)).keys("F2").on(chosen && self.files.more.is_empty()));
                     v.push(Item::new("Print\u{2026}", Cmd::Print).keys("Ctrl+P").on(self.files.printable().is_some()));
                     if self.trash_open() { v.push(Item::new("Put Back", Cmd::PutBack).on(chosen).part()); }
@@ -133,10 +142,109 @@ impl Desktop {
         let front = self.focused();
         let mut m = Menu::new(&mut self.fonts, title, spot, items, front, self.w as f32, self.h as f32);
         m.held = held;
+        self.show_menu(m, menubar::TITLES[title], keyboard);
+    }
+    fn show_menu(&mut self, mut m: Menu, name: &str, keyboard: bool) {
         if keyboard { m.sel = m.step(false); }
-        self.trace.push(format!("menu: {} ({} item(s))", menubar::TITLES[title], m.items.len()));
+        self.trace.push(format!("menu: {} ({} item(s))", name, m.items.len()));
         self.present_rect(m.extent());
         self.menu = Some(m);
+    }
+
+    /// What can be done with what is there: items of the bar's menus, in parts.
+    fn items_on(&self, on: On) -> Vec<Item> {
+        let parts: &[(usize, &[&str])] = match on {
+            On::Items => &[(FILE, &["Open", "Edit in Text Editor", "Put Back"]), (EDIT, &["Cut", "Copy", "Copy Path"]), (FILE, &["Rename\u{2026}", "Print\u{2026}"]), (FILE, &["Move to Trash", "Delete\u{2026}"])],
+            On::Folder => &[(FILE, &["New Folder\u{2026}", "New Text Document"]), (EDIT, &["Paste", "Select All", "Copy Path"]), (FILE, &["Empty Trash\u{2026}"])],
+            On::Terminal => &[(EDIT, &["Copy", "Paste", "Select All"]), (VIEW, &["Clear"])],
+            On::Notes => &[(EDIT, &["Copy All"]), (FILE, &["Edit in Text Editor", "Print\u{2026}"])],
+            On::Window => &[(WINDOW, &["Minimise", "Maximise", "Restore", "Left Half", "Right Half"]), (WINDOW, &["Move", "Size"]), (WINDOW, &["Close Window"])],
+            On::Desktop => &[(FILE, &["New Text Document"]), (GO, &["Home", "Applications", "Software", "Settings"]), (VIEW, &["Dark Appearance"])],
+        };
+        let mut v: Vec<Item> = Vec::new();
+        for (menu, names) in parts {
+            let all = self.menu_items(*menu);
+            let first = v.len();
+            v.extend(names.iter().filter_map(|n| all.iter().find(|i| i.name == *n && i.on)).cloned().map(|i| Item { part: false, ..i }));
+            if let Some(i) = v.get_mut(first) { i.part = true; }
+        }
+        v
+    }
+
+    /// The menu for `on` at a point of the desktop. (The name it has in the log is not what it is about.)
+    fn menu_on(&mut self, on: On, at: (f32, f32), keyboard: bool) -> Redraw {
+        let items = self.items_on(on);
+        let front = self.focused();
+        let (name, log) = match on {
+            On::Items => (self.files.several().or_else(|| self.files.sel.map(|i| self.files.items[i].name.clone())).unwrap_or_default(), "of what is chosen"),
+            On::Folder => (apps::files_title(&self.files.path, &self.home, &self.files.devices), "of the folder"),
+            On::Desktop => (String::from(crate::theme::tr("Desktop")), "of the desktop"),
+            On::Terminal | On::Notes | On::Window => (front.map(|a| self.window_title(a)).unwrap_or_default(), if matches!(on, On::Window) { "of the window" } else { "of the text" }),
+        };
+        if items.is_empty() { return Redraw::Full; }
+        let (k, room) = self.display_at(at.0, at.1);
+        let m = Menu::here(&mut self.fonts, name, at, items, front, k, room);
+        self.show_menu(m, log, keyboard);
+        Redraw::Full
+    }
+
+    /// The other button was pressed: the menu for what is under the pointer, which is chosen by it.
+    pub(super) fn menu_here(&mut self) -> Redraw {
+        let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+        // Not in the middle of a drag, and what is open over the windows has no such menu.
+        if self.button || self.find_open || self.centre.open || self.wifi.is_some() { return Redraw::None; }
+        if self.switcher.is_some() { self.hide_switcher(); }
+        self.stop_placing(true);
+        if self.shelf_focus.is_some() { self.set_shelf_focus(None); }
+        let wf = self.w as f32;
+        if x >= 0.0 && x < wf && y >= 0.0 && y < BAR_H { return Redraw::None; }
+        let (sx, sy, sw, _) = chrome::shelf_layout(wf, self.h as f32);
+        if y >= sy && y < sy + SHELF_H && x >= sx && x < sx + sw { return Redraw::None; }
+        let Some(i) = (0..self.wins.len()).rev().find(|&i| !self.wins[i].min && self.wins[i].r.contains(x, y)) else { return self.menu_on(On::Desktop, (x, y), false) };
+        if i + 1 != self.wins.len() { self.raise(i); }
+        let Some((app, r)) = self.wins.last().map(|w| (w.app, w.r)) else { return Redraw::None };
+        let (lx, ly) = (x - r.x, y - r.y);
+        if ly < TITLE_H { return self.menu_on(On::Window, (x, y), false); }
+        let on = match app {
+            App::Files if lx >= RAIL_W && self.files.error.is_none() => {
+                let g = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll);
+                if ly >= TITLE_H + g.view { return Redraw::Full; }
+                let hit = g.at(lx, ly);
+                // What is chosen already stays so, with all that is chosen besides.
+                if hit.is_none() || hit.is_some_and(|i| !self.files.is_chosen(i)) { self.files.choose(hit); self.files_chose(); }
+                self.control_reset(app);
+                if hit.is_some() { On::Items } else { On::Folder }
+            }
+            App::Terminal => On::Terminal,
+            App::Notes => On::Notes,
+            _ => return Redraw::Full,
+        };
+        self.menu_on(on, (x, y), false)
+    }
+
+    /// The Menu key: the same for what the keyboard is on.
+    pub(super) fn menu_key(&mut self) -> Redraw {
+        if self.find_open || self.shelf_focus.is_some() { return Redraw::None; }
+        if self.switcher.is_some() { self.hide_switcher(); }
+        let Some((app, r)) = self.wins.last().filter(|w| !w.min).map(|w| (w.app, w.r)) else { return Redraw::None };
+        let (on, x, y) = match app {
+            App::Files if self.files.error.is_none() => {
+                let mut g = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll);
+                match self.files.sel.and_then(|i| g.slots.iter().position(|s| s.item == i)) {
+                    Some(k) => {
+                        let to = g.reveal(k);
+                        if to != self.files.scroll { self.files.scroll = to; self.mark_content(app); g = apps::files_layout(&self.files.items, r.w, r.h, to); }
+                        let s = &g.slots[k];
+                        (On::Items, s.x + 30.0, s.y + s.h * 0.6)
+                    }
+                    None => (On::Folder, RAIL_W + 30.0, TITLE_H + 24.0),
+                }
+            }
+            App::Terminal => (On::Terminal, 30.0, TITLE_H + 24.0),
+            App::Notes => (On::Notes, 30.0, TITLE_H + 24.0),
+            _ => (On::Window, 30.0, TITLE_H),
+        };
+        self.menu_on(on, (r.x + x, r.y + y), true)
     }
 
     fn drop_menu(&mut self) { if let Some(m) = self.menu.take() { self.present_rect(m.extent()); } }
@@ -150,7 +258,7 @@ impl Desktop {
     /// A menu goes when another window comes to the front, or something else asks for the keys.
     pub(super) fn settle_menu(&mut self) {
         let Some(m) = &self.menu else { return };
-        if m.front != self.focused() || self.find_open || self.centre.open || self.wifi.is_some() || self.sheet.is_some() || self.asking.is_some() || self.prompt.is_some() || self.elevate.is_some() { self.close_menu(); }
+        if m.front != self.focused() || self.switcher.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.sheet.is_some() || self.asking.is_some() || self.prompt.is_some() || self.elevate.is_some() { self.close_menu(); }
     }
 
     fn menu_sel(&mut self, sel: Option<usize>) -> Redraw {
@@ -170,7 +278,7 @@ impl Desktop {
                 self.cursor = self.onto_outputs(x, y);
                 let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
                 match self.menu_under(x, y) {
-                    Some(t) if t != title => { self.open_menu(t, false, p); return Some(Redraw::Full); }
+                    Some(t) if t != title && title != HERE => { self.open_menu(t, false, p); return Some(Redraw::Full); }
                     Some(_) => return Some(Redraw::Cursor),
                     None => {}
                 }
@@ -192,9 +300,13 @@ impl Desktop {
                 match self.menu_under(x, y) { Some(t) if t != title => self.open_menu(t, false, p), _ => self.close_menu() }
                 Redraw::Full
             }
+            // Another menu, or none.
+            Event::Menu => { self.close_menu(); return None; }
             Event::Wheel(_) | Event::Held(_) | Event::With { .. } => Redraw::None,
             Event::Key(k) => match k {
-                Key::Escape | Key::FocusMenus => { self.close_menu(); Redraw::Full }
+                Key::Escape | Key::FocusMenus | Key::ContextMenu => { self.close_menu(); Redraw::Full }
+                Key::Left | Key::Right if title == HERE => Redraw::None,
+                Key::Tab | Key::BackTab if title == HERE => { let s = m.step(k == Key::BackTab); self.menu_sel(s) }
                 Key::Left | Key::Right | Key::Tab | Key::BackTab => {
                     let n = self.bar_menus.len();
                     let i = self.bar_menus.iter().position(|m| m.0 == title).unwrap_or(0);
@@ -230,6 +342,7 @@ impl Desktop {
             Cmd::NewText => { self.start_app(EDITOR, "", p); }
             Cmd::Open => if let Some(i) = self.files.sel { self.open_item(i, p); },
             Cmd::EditNotes => { self.edit_notes(p); }
+            Cmd::EditFile => if let Some(path) = self.files_text() { self.start_app(EDITOR, &path, p); },
             Cmd::Print => { self.open_sheet(p); }
             Cmd::File(ask) => { self.file_ask(ask, p); }
             Cmd::Trash => { self.file_delete(false, p); }
@@ -295,7 +408,7 @@ impl Desktop {
                 if !down { return Some(Redraw::None); }
                 None
             }
-            Event::Wheel(_) | Event::Held(_) | Event::With { .. } => return Some(Redraw::None),
+            Event::Wheel(_) | Event::Held(_) | Event::With { .. } | Event::Menu => return Some(Redraw::None),
             Event::Key(k) => match k {
                 Key::Up | Key::BackTab => Some(sel.saturating_sub(1)),
                 Key::Down | Key::Tab => Some((sel + 1).min(last)),
@@ -323,7 +436,7 @@ impl Desktop {
         }
         let m = self.menu.as_ref()?;
         let n = m.items.len();
-        let mut menu = Node::new(Role::Menu, crate::theme::tr(menubar::TITLES[m.title]), m.panel).states(if m.sel.is_none() { FOCUSED } else { 0 });
+        let mut menu = Node::new(Role::Menu, m.name.clone(), m.panel).states(if m.sel.is_none() { FOCUSED } else { 0 });
         for (i, it) in m.items.iter().enumerate() {
             let states = if it.tick { CHECKED } else { 0 } | if it.on { 0 } else { DISABLED } | if m.sel == Some(i) { FOCUSED } else { 0 };
             menu = menu.child(Node::new(Role::MenuItem, it.text.clone(), m.row(i)).value(it.keys).pos(i, n).states(states));

@@ -784,6 +784,8 @@ pub fn usb_key(usage: u8, mods: u8) -> Option<aurora_gfx::Key> {
         0x3D if alt => Key::CloseWindow,
         0x3F if super_key => Key::FocusShelf,
         0x43 if super_key => Key::FocusMenus,
+        0x43 if shift => return Some(Key::ContextMenu),
+        0x65 => return Some(Key::ContextMenu),
         0x40 if alt => Key::MoveWindow,
         0x41 if alt => Key::SizeWindow,
         0x3B => Key::Rename,

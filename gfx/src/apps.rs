@@ -410,6 +410,19 @@ pub struct FilesState {
     pub cut: Vec<String>,
     /// The folder or place something is dragged over (where it is in the window).
     pub over: Option<Rect>,
+    /// The box being drawn around items.
+    pub band: Option<Band>,
+}
+
+/// A box drawn with the pointer: from where to where in the folder's content (not scrolled), and what was chosen before.
+pub struct Band { pub from: (f32, f32), pub to: (f32, f32), pub was: Vec<usize>, pub moved: bool }
+
+impl Band {
+    /// Where it is in the window.
+    pub fn rect(&self, scroll: f32) -> Rect {
+        let (x, y) = (self.from.0.min(self.to.0), self.from.1.min(self.to.1));
+        Rect::new(x, y - scroll, (self.from.0 - self.to.0).abs().max(1.0), (self.from.1 - self.to.1).abs().max(1.0))
+    }
 }
 
 /// Work that goes on for Files: what is done with which file or folder, where to, and how far it is, in words and, if
@@ -861,6 +874,10 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         }
         // Cut: it is on its way.
         if s.cut.iter().filter_map(|c| c.rsplit_once('/')).any(|(d, n)| n == it.name && d == s.path.trim_end_matches('/')) { cv.fill_rrect(sl.x, sl.y, sl.w, sl.h - if sl.card { 0.0 } else { 1.0 }, 14.0, pal.surface, 0.55); }
+    }
+    if let Some(r) = s.band.as_ref().filter(|b| b.moved).map(|b| b.rect(g.scroll)) {
+        cv.fill_rrect(r.x, r.y, r.w, r.h, 3.0, acc, 0.14);
+        cv.stroke_rrect(r.x, r.y, r.w, r.h, 3.0, 1.0, acc, 0.8);
     }
     draw_handle(cv, bar_handle(files_track(w, h), g.height, g.view, g.scroll), pal.ink3);
     if let Some(r) = s.over.filter(|r| r.x >= RAIL_W) { cv.stroke_rrect(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, 13.0, 2.0, acc, 1.0); }

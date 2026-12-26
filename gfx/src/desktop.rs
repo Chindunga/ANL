@@ -49,6 +49,8 @@ pub enum Key {
     /// Forward delete, and Ctrl with a letter (lower case).
     Delete, Ctrl(char),
     ToggleFind, Lock, TaskManager, FocusShelf, /** Super+F10: the menus on the bar. */ FocusMenus,
+    /// The Menu key, or Shift+F10: the menu for what is chosen in the window.
+    ContextMenu,
     /// Ctrl+Shift+C: copy, also in the Terminal, where Ctrl+C ends a program. Ctrl+C anywhere else.
     Copy, CycleWindow(bool), CloseWindow, MaximizeWindow,
     /// Ctrl+Tab: the next tab of the window; with Shift the one before.
@@ -102,7 +104,7 @@ impl Key {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event { Key(Key), Pointer { x: i32, y: i32 }, Button(bool),
-    /** Ctrl or Shift is held at the press that comes next. */ With { ctrl: bool, shift: bool }, /** The wheel turned: so many steps down, or up for less than 0. */ Wheel(i32),
+    /** Ctrl or Shift is held at the press that comes next. */ With { ctrl: bool, shift: bool }, /** The other button was pressed: the menu for what is under the pointer. */ Menu, /** The wheel turned: so many steps down, or up for less than 0. */ Wheel(i32),
     /// A key that is held down types again. What moves or types goes on; nothing is pressed or answered twice by it.
     Held(Key) }
 
@@ -113,6 +115,8 @@ pub const REPEATS: [&str; 4] = ["off", "slow", "normal", "fast"];
 const EDITOR: &str = "edit";
 /// How long after an app's last new picture Notes reads its document again.
 const NOTES_WAIT_MS: u64 = 700;
+/// How often Files scrolls on while a box is drawn beyond what shows of the folder.
+const BAND_MS: u64 = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// `Client(slot)`: a window of another program, showing its surface (see [`Desktop::surface_new`]).
@@ -570,7 +574,7 @@ impl Desktop {
         let mut d = Self {
             prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), bar_menus: Vec::new(), menu: None, keys_list: None, placing: None, focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, with: (false, false), with_next: (false, false), bar_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
-            files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, more: Vec::new(), from: None },
+            files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, more: Vec::new(), from: None },
             notes: NotesState::default(),
             notes_edited: None,
             settings: SettingsState::default(), soft: SoftState::default(), prompt: None, elevate: None,
@@ -787,7 +791,7 @@ impl Desktop {
                 return Some(Redraw::Full);
             }
             // Something else is asked for: the panel goes, and it is done.
-            Key::ToggleFind | Key::FocusShelf | Key::FocusMenus | Key::TaskManager | Key::CycleWindow(_) | Key::Lock | Key::Place(_) | Key::Display(_) | Key::MoveWindow | Key::SizeWindow => { self.set_centre(false); return None; }
+            Key::ToggleFind | Key::FocusShelf | Key::FocusMenus | Key::ContextMenu | Key::TaskManager | Key::CycleWindow(_) | Key::Lock | Key::Place(_) | Key::Display(_) | Key::MoveWindow | Key::SizeWindow => { self.set_centre(false); return None; }
             _ => return Some(Redraw::None),
         };
         self.centre.go(to);
@@ -950,7 +954,7 @@ impl Desktop {
                     Some(printsheet::Hit::Cancel) | None => return self.close_sheet(),
                 }
             }
-            Event::Held(_) | Event::With { .. } => return Redraw::None,
+            Event::Held(_) | Event::With { .. } | Event::Menu => return Redraw::None,
             Event::Wheel(n) => { let Some(s) = self.sheet.as_mut() else { return Redraw::None }; s.step(n.clamp(-100, 100) as isize); }
             Event::Key(Key::Lock) => { self.lock("Super+L", p); return Redraw::Full; }
             Event::Key(k) => {
@@ -1103,6 +1107,8 @@ impl Desktop {
         }
         self.outs = outs;
         self.parts = parts;
+        // A menu may have been open there.
+        self.menu = None;
         let verify = self.comp.verify;
         self.comp = Compositor::new(self.total_w(), self.h);
         self.comp.verify = verify;
@@ -1353,6 +1359,10 @@ impl Desktop {
         self.surface_events.push((id, SURF_EV_POINTER, a, b));
     }
 
+    /// What the title bar of `app`'s window says.
+    fn window_title(&self, app: App) -> String {
+        match app { App::Client(slot) => self.clients.iter().find(|c| c.slot == slot).map(|c| c.title.clone()).unwrap_or_default(), a => String::from(crate::theme::tr(a.name())) }
+    }
     fn client_title(&self, id: u32) -> Option<String> { self.clients.iter().find(|c| c.id == id).map(|c| c.title.clone()) }
 
     /// A notification from the program of surface `id` (ABI 1.22): `title\nbody`, shown with its window's
@@ -1588,6 +1598,7 @@ impl Desktop {
             }
         }
         self.files.choose(None);
+        self.files.band = None;
         self.files.scroll = 0.0;
         let base = self.files.path.clone();
         self.files.sub = self.files.items.iter().map(|it| if it.folder { p.list(&Self::join(&base, &it.name)).ok().map(|v| v.len()) } else { None }).collect();
@@ -2056,6 +2067,7 @@ impl Desktop {
         if let Some(n) = self.settings.region.net { soon(n.1); }
         if self.settings.backups.work.is_some() { soon(self.settings.backups.look); }
         if let Some(k) = &self.files.work { soon(k.look); }
+        if self.band_pull() != 0.0 { soon(self.now + BAND_MS); }
         if !self.clipboard.is_empty() { soon(self.clip_at.saturating_add(CLIP_TTL_MS)); }
         if let Some(l) = &self.locked {
             if l.pending && l.shown { soon(0); }
@@ -2102,7 +2114,7 @@ impl Desktop {
         self.sheet = None;
         self.asking = None;
         self.switcher = None;
-        (self.file_drag, self.files.over) = (None, None);
+        (self.file_drag, self.files.over, self.files.band) = (None, None, None);
     }
 
     /// Time passes: runs a pending sign-in, expires toasts, locks when idle.
@@ -2125,6 +2137,7 @@ impl Desktop {
         if self.soft_tick(now_ms, p) { r = Redraw::Full; }
         if self.backup_tick(now_ms, p) { r = Redraw::Full; }
         if self.files_tick(now_ms, p) { r = Redraw::Full; }
+        if self.band_tick() { r = Redraw::Full; }
         if let Some(l) = self.locked.as_mut() {
             if l.issued.is_some() && now_ms >= l.issued_until {
                 l.toggle_reset();
@@ -2436,7 +2449,7 @@ impl Desktop {
                     if down { self.lock_press(p) } else { Redraw::None }
                 }
                 Event::Key(k) => self.lock_key(k, p),
-                Event::Wheel(_) | Event::Held(_) | Event::With { .. } => Redraw::None,
+                Event::Wheel(_) | Event::Held(_) | Event::With { .. } | Event::Menu => Redraw::None,
             };
         }
         if self.elevate.is_some() { return self.elevate_event(ev, p); }
@@ -2450,6 +2463,7 @@ impl Desktop {
                 self.cursor = self.onto_outputs(x, y);
                 if let Some((app, grab)) = self.bar_drag.filter(|_| self.button) { return self.bar_moved(app, grab); }
                 if self.term_drag.is_some() && self.button { return self.term_select(); }
+                if self.files.band.is_some() && self.button { return self.band_moved(); }
                 // A drag that began in a program window's content goes on being that window's.
                 if let Some((id, slot)) = self.press_client.filter(|_| self.button) {
                     if let Some(pt) = self.client_point(slot) { self.pointer_event(id, SURF_PTR_MOVE, pt); }
@@ -2519,6 +2533,7 @@ impl Desktop {
                 if !down {
                     if self.bar_drag.take().is_some() { return Redraw::None; }
                     if self.term_drag.take().is_some() { self.term_selected(); return Redraw::None; }
+                    if let Some(b) = self.files.band.take() { return if b.moved { self.files_chose(); Redraw::Full } else { Redraw::None }; }
                     if let Some((id, slot)) = self.press_client.take() {
                         if let Some(pt) = self.client_point(slot) { self.pointer_event(id, SURF_PTR_UP, pt); }
                     }
@@ -2559,6 +2574,7 @@ impl Desktop {
             }
             Event::Key(k) => self.key(k, p),
             Event::Wheel(n) => self.wheel(n),
+            Event::Menu => self.menu_here(),
             Event::Held(_) | Event::With { .. } => Redraw::None, // it became a key above
         }
     }
@@ -2855,7 +2871,13 @@ impl Desktop {
             self.files_chose();
             return Some((i, false));
         }
-        if self.files.sel.is_some() { self.files.choose(None); self.mark_content(App::Files); }
+        // Beside the items: none is chosen any more, unless Ctrl or Shift is held, and a box may be drawn from here.
+        let more = held && (self.with.0 || self.with.1);
+        if self.files.sel.is_some() && !more { self.files.choose(None); self.mark_content(App::Files); }
+        if held && ly > TITLE_H && ly < TITLE_H + g.view {
+            let at = (lx, ly + g.scroll);
+            self.files.band = Some(apps::Band { from: at, to: at, was: self.files.chosen(), moved: false });
+        }
         None
     }
     /// Something else is chosen in Files now.
@@ -2899,6 +2921,7 @@ impl Desktop {
             if let Some(first) = self.bar_menus.first().map(|m| m.0) { self.open_menu(first, true, p); }
             return Redraw::Full;
         }
+        if k == Key::ContextMenu { return self.menu_key(); }
         if k == Key::Notifications {
             if self.shelf_focus.is_some() { self.set_shelf_focus(None); }
             if self.find_open { self.set_find(false, p); }
@@ -3014,6 +3037,11 @@ impl Desktop {
         }
         if k == Key::Ctrl('p') && matches!(self.focused(), Some(App::Files | App::Notes)) { return self.open_sheet(p); }
         if k == Key::Ctrl('e') && self.focused() == Some(App::Notes) { return self.edit_notes(p); }
+        if k == Key::Ctrl('e') && self.focused() == Some(App::Files) {
+            let Some(path) = self.files_text() else { return Redraw::None };
+            self.start_app(EDITOR, &path, p);
+            return Redraw::Full;
+        }
         self.lay_out();
         if let Some(r) = self.control_key(k, p) { return r; }
         match self.focused() {
@@ -3199,7 +3227,7 @@ impl Desktop {
                 else if l.allow.contains(x, y) { self.elevate_answer(true, p) }
                 else { Redraw::None }
             }
-            Event::Wheel(_) | Event::Held(_) | Event::With { .. } => Redraw::None,
+            Event::Wheel(_) | Event::Held(_) | Event::With { .. } | Event::Menu => Redraw::None,
             Event::Key(k) => {
                 let Some(e) = self.elevate.as_mut() else { return Redraw::None };
                 match k {
@@ -3229,7 +3257,7 @@ impl Desktop {
                 else if l.always.contains(x, y) { self.prompt_answer(Answer::Always, p) }
                 else { Redraw::None }
             }
-            Event::Wheel(_) | Event::Held(_) | Event::With { .. } => Redraw::None,
+            Event::Wheel(_) | Event::Held(_) | Event::With { .. } | Event::Menu => Redraw::None,
             Event::Key(k) => {
                 let Some((_, f)) = self.prompt.as_mut() else { return Redraw::None };
                 match k {
@@ -4850,7 +4878,14 @@ impl Desktop {
         }
         if self.centre.open { centre::panel(&mut self.comp.back, &mut self.fonts, &self.centre, self.accent, self.w as f32); }
         if let Some(m) = &self.wifi { wifimenu::panel(&mut self.comp.back, &mut self.fonts, m, self.accent, self.w as f32); }
-        if let Some(m) = &self.menu { m.draw(&mut self.comp.back, &mut self.fonts, self.accent); }
+        if let Some(m) = &self.menu {
+            // One for something on an extended output shows there.
+            let clip = self.comp.back.clip();
+            let part = m.on.checked_sub(1).and_then(|k| self.parts.get(k));
+            if let Some(p) = part { self.comp.back.set_clip(Some((p.cx as usize, 0, (p.cx + p.w) as usize, p.h as usize))); }
+            m.draw(&mut self.comp.back, &mut self.fonts, self.accent, part.map_or((0, 0), |p| p.shift()));
+            self.comp.back.set_clip(Some(clip));
+        }
         if let Some(sel) = self.keys_list { crate::menubar::keys_panel(&mut self.comp.back, &mut self.fonts, sel, self.accent, self.w as f32, self.h as f32); }
         if let Some(s) = &self.sheet { printsheet::panel(&mut self.comp.back, &mut self.fonts, s, self.accent, self.w as f32, self.h as f32); }
         if let Some(s) = &self.asking { crate::filesheet::panel(&mut self.comp.back, &mut self.fonts, s, self.accent, self.w as f32, self.h as f32); }

@@ -120,6 +120,64 @@ impl T {
     fn toast(&self) -> String { self.d.toast.as_ref().map(|t| format!("{}: {}", t.title, t.body)).unwrap_or_default() }
 }
 
+/// A box drawn with the pointer chooses what it touches; with Ctrl held, what was chosen before stays. Beyond what shows
+/// the folder scrolls on by itself.
+#[test]
+fn choosing_with_a_box() {
+    let mut t = T::new();
+    for i in 0..30 { t.p.all.insert(format!("/home/alice/note {i:02}.txt"), false); }
+    t.d.navigate("/home/alice", &mut t.p);
+    t.d.set_verify(true);
+    t.d.render();
+    let folders: Vec<String> = t.d.files.items.iter().filter(|i| i.folder).map(|i| i.name.clone()).collect();
+    let r = t.window();
+    let spot = |t: &T, name: &str| t.spot(name);
+    // From the edge beside the items, over a part of the first folder.
+    let (x, y) = spot(&t, &folders[0]);
+    let edge = r.x + aurora_gfx::theme::RAIL_W + 6.0;
+    let press = |t: &mut T, x: f32, y: f32, ctrl: bool| { t.at(x, y); t.d.handle(Event::With { ctrl, shift: false }, &mut t.p); t.button(true); t.d.render(); };
+    let to = |t: &mut T, x: f32, y: f32| { t.at(x, y); t.d.render(); };
+    press(&mut t, edge, y, false);
+    to(&mut t, edge + 2.0, y);
+    assert!(t.names().is_empty() && !t.d.files.band.as_ref().unwrap().moved, "a slip is no box");
+    to(&mut t, x, y + 10.0);
+    assert_eq!(t.names(), [folders[0].as_str()]);
+    t.button(false);
+    assert!(t.d.files.band.is_none() && t.names() == [folders[0].as_str()]);
+    t.d.render();
+    // Down to the pointer below the window: it scrolls on until the end, and all files are chosen.
+    let (_, first) = spot(&t, "note 00.txt");
+    press(&mut t, edge, first, false);
+    to(&mut t, x, r.y + r.h + 60.0);
+    let shown = t.names().len();
+    assert!(shown > 2 && shown < 30, "{shown}");
+    assert!(t.d.next_wake() <= t.now + 60, "it goes on by itself");
+    let mut steps = 0;
+    while t.d.next_wake() <= t.now + 60 && steps < 200 { t.now += 50; t.d.tick(t.now, &mut t.p); t.d.render(); steps += 1; }
+    assert!(steps > 5 && steps < 200, "{steps}");
+    assert!(t.names().len() == 30 && t.names().iter().all(|n| n.starts_with("note ")), "{:?}", t.names());
+    assert_eq!(t.chosen(), "note 29.txt", "the keyboard goes on from the last");
+    // Back up it lets go of what the box no longer touches.
+    to(&mut t, x, r.y + 200.0);
+    assert!(t.names().len() < 30);
+    t.button(false);
+    t.d.render();
+    // With Ctrl the ones before stay, and without a box too.
+    t.key(Key::Home);
+    let (_, y) = spot(&t, "note 00.txt");
+    press(&mut t, edge, y, true);
+    to(&mut t, edge + 40.0, y + 4.0);
+    assert_eq!(t.names(), [folders[0].as_str(), "note 00.txt"]);
+    t.button(false);
+    press(&mut t, edge, y, true);
+    t.button(false);
+    assert_eq!(t.names().len(), 2);
+    t.click(edge, y);
+    assert!(t.names().is_empty());
+    let bad: Vec<&String> = t.d.trace.iter().filter(|t| t.contains("changed outside") || t.contains("differ")).collect();
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
 #[test]
 fn folders_and_names() {
     let mut t = T::new();
@@ -220,7 +278,7 @@ fn deleted_things_wait_in_the_trash() {
     t.choose("Trip");
     t.key(Key::FocusMenus);
     let items: Vec<&str> = t.d.menu.as_ref().unwrap().items.iter().map(|i| i.name).collect();
-    assert_eq!(items, ["New Text Document", "New Folder\u{2026}", "Open", "Rename\u{2026}", "Print\u{2026}", "Put Back", "Delete\u{2026}", "Empty Trash\u{2026}"]);
+    assert_eq!(items, ["New Text Document", "New Folder\u{2026}", "Open", "Edit in Text Editor", "Rename\u{2026}", "Print\u{2026}", "Put Back", "Delete\u{2026}", "Empty Trash\u{2026}"]);
     t.key(Key::Char('p'));
     if t.d.menu.is_some() { t.key(Key::Char('p')); }
     if t.d.menu.is_some() { t.key(Key::Enter); }

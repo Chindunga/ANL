@@ -148,6 +148,8 @@ fn decode(ext: bool, code: u8, bits: u8) -> Option<Key> {
         (false, 0x31) if super_key => Key::Notifications,
         (false, 0x40) if super_key => Key::FocusShelf,
         (false, 0x44) if super_key => Key::FocusMenus,
+        (false, 0x44) if shift => Key::ContextMenu,
+        (true, 0x5D) => Key::ContextMenu,
         (false, 0x0F) if alt => Key::CycleWindow(shift),
         (false, 0x3E) if alt => Key::CloseWindow,
         (false, 0x41) if alt => Key::MoveWindow,

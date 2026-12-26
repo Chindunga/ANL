@@ -228,3 +228,130 @@ fn menus_fit_beside_the_clock() {
     }
     aurora_gfx::theme::set_locale(&aurora_gfx::intl::DEFAULT);
 }
+
+/// The other button: the menu for what is under the pointer, and the Menu key: for what is chosen.
+#[test]
+fn the_menu_of_the_other_button() {
+    let mut t = T::new();
+    let items = |t: &T| t.d.menu.as_ref().map_or(Vec::new(), |m| m.items.iter().map(|i| i.name).collect::<Vec<_>>());
+    let go = t.title("Go").unwrap();
+    t.at(640.0, 400.0);
+    let calm = t.d.back().px.clone();
+    t.at(900.0, 500.0);
+    t.ev(Event::Menu);
+    assert_eq!(items(&t), ["New Text Document", "Home", "Applications", "Software", "Settings", "Dark Appearance"]);
+    let m = t.d.menu.as_ref().unwrap();
+    assert_eq!((m.panel.x, m.panel.y, m.sel, m.name.as_str()), (900.0, 500.0, None, "Desktop"));
+    assert_eq!(t.d.a11y_tree().focused().map(|n| n.name.clone()), Some("Desktop".into()));
+    // Another press moves it. In a corner it stays on the screen. A click elsewhere takes it away.
+    t.at(1279.0, 799.0);
+    t.ev(Event::Menu);
+    let r = t.d.menu.as_ref().unwrap_or_else(|| panic!("{:?}", t.d.trace)).panel;
+    assert!(r.x + r.w <= 1280.0 && r.y + r.h <= 800.0 && r.x > 900.0, "{r:?}");
+    // The bar's menus do not open by the pointer being there.
+    t.at(go.0, go.1);
+    assert_eq!(items(&t)[1], "Home");
+    t.click(640.0, 400.0);
+    assert!(t.d.menu.is_none() && t.d.back().px == calm);
+    t.at(900.0, 500.0);
+    t.ev(Event::Menu);
+    let (x, y) = t.row("Home");
+    t.click(x, y);
+    assert_eq!((t.d.focused(), t.d.files.path.as_str()), (Some(App::Files), "/home/alice"));
+    // On a folder and on a file, which it chooses; beside them, for the folder that is open.
+    let spot = |t: &T, name: &str| {
+        let (r, f) = (t.d.wins.last().unwrap().r, &t.d.files);
+        let g = aurora_gfx::apps::files_layout(&f.items, r.w, r.h, f.scroll);
+        let s = g.slots.iter().find(|s| f.items[s.item].name == name).unwrap();
+        (r.x + s.x + s.w * 0.5, r.y + s.y + s.h * 0.5)
+    };
+    let (x, y) = spot(&t, "Work");
+    t.at(x, y);
+    t.ev(Event::Menu);
+    assert_eq!(items(&t), ["Open", "Cut", "Copy", "Copy Path", "Rename\u{2026}", "Move to Trash", "Delete\u{2026}"]);
+    assert_eq!((t.d.files.sel.map(|i| t.d.files.items[i].name.as_str()), t.d.menu.as_ref().unwrap().name.as_str()), (Some("Work"), "Work"));
+    let (x, y) = spot(&t, "list.txt");
+    t.at(x, y);
+    t.ev(Event::Menu);
+    assert_eq!(items(&t), ["Open", "Edit in Text Editor", "Cut", "Copy", "Copy Path", "Rename\u{2026}", "Print\u{2026}", "Move to Trash", "Delete\u{2026}"]);
+    let (x, y) = t.row("Edit in Text Editor");
+    t.click(x, y);
+    assert_eq!(t.p.started, [("edit".to_string(), "/home/alice/list.txt".to_string())]);
+    // Several stay chosen, and what can be done with one only is not there.
+    t.key(Key::Ctrl('a'));
+    t.at(x, y);
+    let (x, y) = spot(&t, "list.txt");
+    t.at(x, y);
+    t.ev(Event::Menu);
+    assert_eq!((items(&t).contains(&"Rename\u{2026}"), t.d.menu.as_ref().unwrap().name.as_str()), (false, "2 of 2 items chosen"));
+    t.key(Key::Escape);
+    let r = t.d.wins.last().unwrap().r;
+    t.at(r.x + r.w - 30.0, r.y + r.h - 60.0);
+    t.ev(Event::Menu);
+    assert_eq!(items(&t), ["New Folder\u{2026}", "New Text Document", "Select All", "Copy Path"]);
+    assert!(t.d.files.sel.is_none());
+    // The keyboard goes through it, around, and the Menu key closes it.
+    t.key(Key::Tab);
+    t.key(Key::BackTab);
+    assert_eq!(t.chosen(), "Copy Path");
+    t.key(Key::Right);
+    t.key(Key::ContextMenu);
+    assert!(t.d.menu.is_none());
+    // For what is chosen, with the keyboard in it.
+    t.key(Key::Home);
+    t.key(Key::ContextMenu);
+    assert_eq!((t.d.menu.as_ref().unwrap().name.as_str(), t.chosen().as_str()), ("Work", "Open"));
+    t.key(Key::Enter);
+    assert_eq!(t.d.files.path, "/home/alice/Work");
+    // Title bars have the window's; the button does nothing while the other one is held, nor on the bar.
+    t.at(r.x + r.w * 0.6, r.y + 12.0);
+    t.ev(Event::Menu);
+    assert_eq!(items(&t), ["Minimise", "Maximise", "Left Half", "Right Half", "Move", "Size", "Close Window"]);
+    t.key(Key::Char('c'));
+    t.key(Key::Enter);
+    assert_eq!(t.d.focused(), None);
+    t.at(640.0, 400.0);
+    t.ev(Event::Button(true));
+    t.ev(Event::Menu);
+    t.ev(Event::Button(false));
+    t.at(200.0, 10.0);
+    t.ev(Event::Menu);
+    assert!(t.d.menu.is_none());
+    // The Terminal's.
+    t.d.ensure_open(App::Terminal, &mut t.p);
+    t.d.print(&["some words".into()]);
+    t.key(Key::ContextMenu);
+    assert_eq!(items(&t), ["Select All", "Clear"]);
+    t.key(Key::Enter);
+    t.key(Key::ContextMenu);
+    assert_eq!(items(&t), ["Copy", "Select All", "Clear"]);
+    t.key(Key::Enter);
+    assert!(t.d.trace.iter().any(|l| l.starts_with("clipboard: ") && l.ends_with("from Terminal")), "{:?}", t.d.trace);
+    // And it goes with the screen.
+    t.key(Key::ContextMenu);
+    t.key(Key::Lock);
+    assert!(t.d.menu.is_none());
+}
+
+/// On a second display it opens there, and nothing of it shows on the first.
+#[test]
+fn a_menu_on_the_second_display() {
+    use aurora_gfx::{compositor::Side, desktop::Out};
+    let mut t = T::new();
+    t.d.set_outputs(&[Out { w: 640, h: 480, side: Side::Right, of: 0, id: 2, along: 0 }]).unwrap();
+    t.d.set_verify(true);
+    t.at(1290.0, 300.0);
+    let first: Vec<u32> = t.d.back().px.chunks(t.d.back().w).flat_map(|r| r[..1280].to_vec()).collect();
+    t.ev(Event::Menu);
+    let m = t.d.menu.as_ref().unwrap();
+    assert!(m.on == 1 && m.panel.x >= 1280.0 && m.panel.y + m.panel.h <= 480.0, "{:?}", m.panel);
+    let now: Vec<u32> = t.d.back().px.chunks(t.d.back().w).flat_map(|r| r[..1280].to_vec()).collect();
+    assert!(first == now);
+    let (x, y) = t.row("Settings");
+    t.click(x, y);
+    assert_eq!(t.d.focused(), Some(App::Settings));
+    t.at(1290.0, 300.0);
+    t.ev(Event::Menu);
+    t.d.set_outputs(&[]).unwrap();
+    assert!(t.d.menu.is_none());
+}

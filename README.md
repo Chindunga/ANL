@@ -296,6 +296,10 @@ real volumes when running serial-traced diagnostic media.
 - The menus in the bar (File, Edit, View, Go, Window, Help) belong to the window
   in front. Click one, or press Super+F10 and use the arrow keys, a first letter,
   Enter and Esc. Help > Keyboard Shortcuts lists the keys.
+- The right mouse button, or the Menu key or Shift+F10, opens a menu for what is
+  there: files and folders, an open folder, the Terminal, Notes, a title bar, the
+  desktop. Dragging from an empty place in Files draws a box that chooses what it
+  touches; Ctrl keeps what was chosen before.
 - Super+F6 focuses the shelf. Use Left/Right or Tab/Shift+Tab to move,
   Home/End to jump, Enter/Space to open, and Esc to return to the desktop.
   A high-contrast outline and label identify the focused item.

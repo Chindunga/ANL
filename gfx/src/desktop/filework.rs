@@ -53,6 +53,52 @@ impl Desktop {
     /// Whether what is deleted in the open folder goes to the trash can: not on another disk, and not in the can itself.
     pub(super) fn trash_takes(&self) -> bool { volume(&self.files.path) == "/" && !self.in_trash(&self.files.path) }
 
+    /// The one chosen file, if it is text (what opens in Notes).
+    pub(super) fn files_text(&self) -> Option<String> {
+        let it = self.files.printable().filter(|i| !i.name.ends_with(".aap") && !is_media(&i.name))?;
+        Some(Self::join(&self.files.path, &it.name))
+    }
+
+    /// The pointer moved, or the folder scrolled under it, while a box is drawn: what it touches is chosen, and with Ctrl
+    /// or Shift what was before.
+    pub(super) fn band_moved(&mut self) -> Redraw {
+        let Some(r) = self.wins.iter().find(|w| w.app == App::Files).map(|w| w.r) else { self.files.band = None; return Redraw::Full };
+        let g = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll);
+        let Some(b) = self.files.band.as_mut() else { return Redraw::None };
+        let (x, y) = ((self.cursor.0 as f32 - r.x).clamp(RAIL_W + 1.0, r.w - 1.0), (self.cursor.1 as f32 - r.y).clamp(TITLE_H + 1.0, TITLE_H + g.view - 1.0));
+        let to = (x, y + g.scroll);
+        if to == b.to || !b.moved && (to.0 - b.from.0).abs() <= DRAG_START as f32 && (to.1 - b.from.1).abs() <= DRAG_START as f32 { return Redraw::Cursor; }
+        (b.to, b.moved) = (to, true);
+        let (down, touched) = (b.to.1 >= b.from.1, b.rect(g.scroll));
+        let mut on: Vec<usize> = g.slots.iter().filter(|s| s.x < touched.x + touched.w && touched.x < s.x + s.w && s.y < touched.y + touched.h && touched.y < s.y + s.h).map(|s| s.item).collect();
+        // The keyboard goes on from the one the pointer came to last.
+        if down { on.reverse(); }
+        on.extend(b.was.iter().filter(|i| !g.slots.iter().any(|s| s.item == **i && on.contains(i))).copied().collect::<Vec<_>>());
+        let first = (!on.is_empty()).then(|| on.remove(0));
+        self.files.choose(first);
+        self.files.more = on;
+        self.mark_content(App::Files);
+        Redraw::Full
+    }
+    /// How far the folder scrolls each time while a box is drawn with the pointer above or below what shows of it.
+    pub(super) fn band_pull(&self) -> f32 {
+        if !self.button || !self.files.band.as_ref().is_some_and(|b| b.moved) { return 0.0; }
+        let Some(r) = self.wins.iter().find(|w| w.app == App::Files).map(|w| w.r) else { return 0.0 };
+        let g = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll);
+        let y = self.cursor.1 as f32 - r.y;
+        let over = if y < TITLE_H { y - TITLE_H } else { (y - TITLE_H - g.view).max(0.0) };
+        // The further beyond, the faster; none where it ends.
+        let by = (over * 0.4).clamp(-60.0, 60.0);
+        (g.scroll + by).clamp(0.0, (g.height - g.view).max(0.0)) - g.scroll
+    }
+    pub(super) fn band_tick(&mut self) -> bool {
+        let by = self.band_pull();
+        if by == 0.0 { return false; }
+        self.files.scroll += by;
+        self.band_moved();
+        true
+    }
+
     /// Asks for a name, or whether to delete.
     pub(super) fn file_ask(&mut self, ask: Ask, p: &mut dyn Provider) -> Redraw {
         let dir = self.files.path.clone();
@@ -101,7 +147,7 @@ impl Desktop {
                     Some(Some(Stop::Cancel)) => return self.asking_close(),
                 }
             }
-            Event::Held(_) | Event::With { .. } | Event::Wheel(_) => return Redraw::None,
+            Event::Held(_) | Event::With { .. } | Event::Wheel(_) | Event::Menu => return Redraw::None,
             Event::Key(Key::Lock) => { self.lock("Super+L", p); return Redraw::Full; }
             Event::Key(k) => match (k, s.at) {
                 (Key::Escape, _) | (Key::Enter | Key::Char(' '), Stop::Cancel) => return self.asking_close(),

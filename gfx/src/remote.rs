@@ -148,7 +148,7 @@ impl Wire for Key {
             CloseWindow => { w.u8(21); } MaximizeWindow => { w.u8(22); }
             Zoom(z) => { w.u8(23); z.put(w); }
             Shift(d) => { w.u8(24); w.u8(*d as u8); }
-            FocusMenus => { w.u8(25); }
+            FocusMenus => { w.u8(25); } ContextMenu => { w.u8(35); }
             Copy => { w.u8(26); }
             SwitchTab(b) => { w.u8(27); b.put(w); }
             Notifications => { w.u8(28); }
@@ -169,7 +169,7 @@ impl Wire for Key {
                 let way = *[D::Up, D::Down, D::Left, D::Right, D::Home, D::End, D::PageUp, D::PageDown].get(r.u8()? as usize)?;
                 match t { 24 => Shift(way), 29 => Place(way), _ => Display(way) }
             }
-            25 => FocusMenus, 26 => Copy, 27 => SwitchTab(r.get()?), 28 => Notifications, 31 => MoveWindow, 32 => SizeWindow, 33 => Rename, 34 => Erase,
+            25 => FocusMenus, 35 => ContextMenu, 26 => Copy, 27 => SwitchTab(r.get()?), 28 => Notifications, 31 => MoveWindow, 32 => SizeWindow, 33 => Rename, 34 => Erase,
             _ => return None,
         })
     }
@@ -183,10 +183,11 @@ impl Wire for Event {
             Event::Wheel(n) => { w.u8(3); n.put(w); }
             Event::Held(k) => { w.u8(4); k.put(w); }
             Event::With { ctrl, shift } => { w.u8(5); ctrl.put(w); shift.put(w); }
+            Event::Menu => { w.u8(6); }
         }
     }
     fn get(r: &mut R) -> Option<Self> {
-        Some(match r.u8()? { 0 => Event::Key(r.get()?), 1 => Event::Pointer { x: r.get()?, y: r.get()? }, 2 => Event::Button(r.get()?), 3 => Event::Wheel(r.get()?), 4 => Event::Held(r.get()?), 5 => Event::With { ctrl: r.get()?, shift: r.get()? }, _ => return None })
+        Some(match r.u8()? { 6 => Event::Menu, 0 => Event::Key(r.get()?), 1 => Event::Pointer { x: r.get()?, y: r.get()? }, 2 => Event::Button(r.get()?), 3 => Event::Wheel(r.get()?), 4 => Event::Held(r.get()?), 5 => Event::With { ctrl: r.get()?, shift: r.get()? }, _ => return None })
     }
 }
 
@@ -384,7 +385,7 @@ mod tests {
         let cmds = vec![
             Cmd::Init { w: 1280, h: 800, boot_log: vec!["[ ok ] boot".into()], clock: "Tue 10:00".into() },
             Cmd::Event(Event::Key(Key::Char('é'))), Cmd::Event(Event::Key(Key::Zoom(-1))), Cmd::Event(Event::Pointer { x: -3, y: 9 }),
-            Cmd::Event(Event::Button(true)), Cmd::Event(Event::With { ctrl: true, shift: false }), Cmd::Event(Event::Key(Key::Erase)), Cmd::Event(Event::Wheel(-2)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),
+            Cmd::Event(Event::Button(true)), Cmd::Event(Event::With { ctrl: true, shift: false }), Cmd::Event(Event::Menu), Cmd::Event(Event::Key(Key::ContextMenu)), Cmd::Event(Event::Key(Key::Erase)), Cmd::Event(Event::Wheel(-2)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),
             Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3, chosen: true }, Cmd::Render,
             Cmd::Media { frame: Some((2, 2)), pos_ms: 9, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },
             Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 }, Cmd::Outputs(alloc::vec![(1024, 768, 1, 0, 1, 0), (800, 600, 2, 1, 2, -200)]), Cmd::Outputs(Vec::new()), Cmd::MediaInfo(crate::provider::MediaInfo { title: "song.mp3".into(), video: String::new(), audio: "MP3".into(), output: "HD Audio, line out".into(), dur_ms: 5000 }), Cmd::GpuLayers(true), Cmd::GpuLayers(false), Cmd::NetState(0), Cmd::NetState(3),

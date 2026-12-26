@@ -137,6 +137,8 @@ class Qemu:
         self.pos = (x, y)
     def click(self, x, y):
         self.move(x, y); time.sleep(0.4); self.mon("mouse_button 1", 0.2); self.mon("mouse_button 0", 0.2)
+    def right(self, x, y):
+        self.move(x, y); time.sleep(0.4); self.mon("mouse_button 4", 0.2); self.mon("mouse_button 0", 0.2)
     def wheel(self, n):
         """The wheel, `n` steps towards the user (down), or away for less than 0. QEMU's own sign is the other way."""
         for _ in range(abs(n)): self.mon(f"mouse_move 0 0 {-1 if n > 0 else 1}", 0.03)
@@ -5196,7 +5198,7 @@ def display_smoke():
                 q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
-                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); menu_bar(q, require); files_work(q, require); terminal_select(q, require); wheel_desktop(q, require); advanced_output(q, require)
+                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); wheel_desktop(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
@@ -5523,6 +5525,27 @@ def files_work(q, require):
     q.click(510, 278); require(r"files: /home/alice \(", k, 15)
     n = q.mark(); q.click(100, 300); q.run("look ~"); q.run("look ~/Library/Trash"); time.sleep(1)
     if re.search(r"Reise|Rom\b", re.sub(r"files: [^\n]*", "", log()[n:])): failures.append("files: the folders are still there")
+
+
+def context_menus(q, require):
+    """The other button's menus: for the folder, for what is in it (which it chooses), for the desktop; with Shift+F10 and
+    the Menu key too. And a box drawn around items chooses them."""
+    def keys(*ks):
+        for k in ks: q.mon(f"sendkey {k}", 0.3)
+    k = q.mark(); q.click(363, 721); require(r"focus=Files", k, 15); q.click(510, 278); require(r"files: /home/alice \(", k, 15); time.sleep(0.5)
+    k = q.mark(); q.right(1100, 590); require(r"menu: of the folder \([34] item", k, 15); q.shot("menu-folder")
+    k = q.mark(); q.right(748, 306); require(r"menu: closed", k, 15); require(r"files: select \w+", k, 15); require(r"menu: of what is chosen \([5-9] item", k, 15); time.sleep(0.4); q.shot("menu-item")
+    k = q.mark(); keys("compose"); require(r"menu: closed", k, 15)
+    k = q.mark(); keys("shift-f10"); require(r"menu: of what is chosen", k, 15); keys("c", "c", "ret")
+    require(r"menu: chose Copy(?=\s)", k, 15); require(r"clipboard: a folder from Files \(copied\)", k, 15)
+    k = q.mark(); q.click(1100, 590); keys("compose"); require(r"menu: of the folder", k, 15); keys("esc"); require(r"menu: closed", k, 15)
+    # From the edge beside the first folder over the row.
+    k = q.mark(); q.move(673, 262); time.sleep(0.4); q.mon("mouse_button 1", 0.4)
+    for x in (720, 860, 1000): q.move(x, 330); time.sleep(0.2)
+    q.shot("files-box"); q.mon("mouse_button 0", 0.4); require(r"files: \d+ chosen", k, 15)
+    k = q.mark(); q.right(1262, 690); require(r"menu: of the desktop \(6 item", k, 15); q.shot("menu-desktop"); q.click(900, 640); require(r"menu: closed", k, 15)
+    k = q.mark(); q.right(700, 162); require(r"menu: of the window \(7 item", k, 15); keys("esc")
+    q.click(100, 300)
 
 
 def terminal_select(q, require):

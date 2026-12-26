@@ -21,13 +21,13 @@ impl Dice {
 }
 
 const APPS: [App; 7] = [App::Files, App::Terminal, App::Notes, App::Settings, App::TaskManager, App::Software, App::Player];
-const KEYS: [Key; 52] = [
+const KEYS: [Key; 54] = [
     Key::Char('a'), Key::Char('s'), Key::Char(' '), Key::Char('1'), Key::Backspace, Key::Enter, Key::Escape, Key::Up, Key::Down, Key::Left, Key::Right, Key::Tab, Key::Tab, Key::BackTab,
     Key::Home, Key::End, Key::PageUp, Key::PageDown, Key::Delete, Key::Ctrl('f'), Key::Ctrl('a'), Key::ToggleFind, Key::TaskManager, Key::FocusShelf, Key::FocusMenus, Key::Copy,
     Key::CycleWindow(false), Key::CycleWindow(true), Key::CloseWindow, Key::MaximizeWindow, Key::SwitchTab(false), Key::Notifications, Key::Shift(Way::Down), Key::Shift(Way::Left),
     Key::Place(Way::Left), Key::Place(Way::Right), Key::Place(Way::Down), Key::Display(Way::Right), Key::Display(Way::Left), Key::MoveWindow, Key::SizeWindow, Key::MaximizeWindow,
     Key::Rename, Key::Ctrl('n'), Key::Ctrl('c'), Key::Ctrl('x'), Key::Ctrl('v'), Key::Ctrl('v'),
-    Key::Erase, Key::Ctrl('a'), Key::Shift(Way::Right), Key::Shift(Way::Down),
+    Key::Erase, Key::Ctrl('a'), Key::Shift(Way::Right), Key::Shift(Way::Down), Key::ContextMenu, Key::ContextMenu,
 ];
 
 /// Does one thing, and says what.
@@ -42,9 +42,18 @@ fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String 
             let mut v = Vec::new(); all(&d.a11y_tree(), &mut v);
             let r = v[dice.roll(v.len())];
             let (x, y) = if dice.roll(3) == 0 { (r.x + r.w * 0.5, r.y + 12.0) } else { (r.x + r.w * 0.5, r.y + r.h * 0.5) };
-            d.handle(Event::Pointer { x: x as i32, y: y as i32 }, p); d.handle(Event::Button(true), p);
+            d.handle(Event::Pointer { x: x as i32, y: y as i32 }, p);
+            if dice.roll(6) == 0 { d.handle(Event::Menu, p); return format!("menu at {x:.0},{y:.0}"); }
+            d.handle(Event::Button(true), p);
             let drag = dice.roll(4) == 0;
-            if drag { d.render(); d.handle(Event::Pointer { x: x as i32 + dice.roll(300) as i32 - 150, y: y as i32 + dice.roll(200) as i32 - 100 }, p); d.render(); }
+            if drag {
+                for _ in 0..1 + dice.roll(3) {
+                    d.render();
+                    d.handle(Event::Pointer { x: x as i32 + dice.roll(300) as i32 - 150, y: y as i32 + dice.roll(200) as i32 - 100 }, p);
+                    if dice.roll(3) == 0 { *now += 60; d.tick(*now, p); }
+                }
+                d.render();
+            }
             d.handle(Event::Button(false), p);
             format!("click {x:.0},{y:.0}{}", if drag { " dragged" } else { "" })
         }

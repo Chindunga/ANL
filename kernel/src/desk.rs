@@ -10,8 +10,8 @@ pub(crate) struct Desk {
     fb: video::Framebuffer,
     /// What this pass has to draw.
     redraw: Redraw,
-    /// The pointer and its button.
-    px: i32, py: i32, button: bool,
+    /// The pointer and its buttons.
+    px: i32, py: i32, button: bool, other: bool,
     /// When raw input (any key, modifiers included, or pointer motion) last arrived: the display wakes on it even while
     /// blanked, when no frames are drawn and the desktop's own idea of the last input is not current.
     raw_input_at: u64,
@@ -29,7 +29,7 @@ pub(crate) struct Desk {
 impl Desk {
     pub(crate) fn new(screen: udesk::Screen, fb: video::Framebuffer, minute: i64) -> Desk {
         let (px, py) = ((fb.w / 2) as i32, (fb.h / 2) as i32);
-        Desk { screen, fb, redraw: Redraw::None, px, py, button: false, raw_input_at: 0, last_min: minute, last_s: 0, last_bars: 0, next_bars: 0,
+        Desk { screen, fb, redraw: Redraw::None, px, py, button: false, other: false, raw_input_at: 0, last_min: minute, last_s: 0, last_bars: 0, next_bars: 0,
             media_full: false, held_full: false, parked: Vec::new(), surfaces: surface::Surfaces::default(), layers_told: false }
     }
     pub(crate) fn framebuffer(&self) -> &video::Framebuffer { &self.fb }
@@ -124,9 +124,9 @@ impl Desk {
             let part = |v: i16, side: usize| (v.max(0) as i64 * side.saturating_sub(1) as i64 / i16::MAX as i64) as i32;
             let to = if m.absolute { (part(m.x, self.fb.w), part(m.y, self.fb.h)) } else { (self.px + m.x as i32, self.py + m.y as i32) };
             let to = video::pointer_onto_outputs(to.0, to.1, self.fb.w, self.fb.h);
-            let b = m.buttons & 1 != 0;
+            let (b, other) = (m.buttons & 1 != 0, m.buttons & 2 != 0);
             // The wheel turned where the pointer was before it moved on.
-            if wheel != 0 && (to != (self.px, self.py) || b != self.button) { self.pointer(con, &mut moved, Some(Event::Wheel(core::mem::take(&mut wheel)))); }
+            if wheel != 0 && (to != (self.px, self.py) || b != self.button || other != self.other) { self.pointer(con, &mut moved, Some(Event::Wheel(core::mem::take(&mut wheel)))); }
             moved |= to != (self.px, self.py);
             (self.px, self.py) = to;
             if b != self.button {
@@ -134,6 +134,11 @@ impl Desk {
                 let (ctrl, shift) = keyboard::ctrl_shift();
                 if b && (ctrl || shift) { self.pointer(con, &mut moved, Some(Event::With { ctrl, shift })); }
                 self.pointer(con, &mut moved, Some(Event::Button(b)));
+            }
+            // The other button asks for a menu as it goes down.
+            if other != self.other {
+                self.other = other;
+                if other { self.pointer(con, &mut moved, Some(Event::Menu)); }
             }
             wheel += m.wheel as i32;
         }

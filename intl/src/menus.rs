@@ -19,6 +19,8 @@ const WORDS: &[[&str; 5]] = &[
     ["Copy what is selected in the Terminal", "Auswahl im Terminal kopieren", "Copier la sélection du Terminal", "نسخ المحدد في الطرفية", "העתקת הבחירה במסוף"],
     ["Paste", "Einfügen", "Coller", "لصق", "הדבקה"],
     ["Copy Path", "Pfad kopieren", "Copier le chemin", "نسخ المسار", "העתקת הנתיב"],
+    ["The menu for what is chosen, as with the right button", "Das Menü zum Ausgewählten, wie mit der rechten Maustaste", "Le menu de la sélection, comme avec le bouton droit", "قائمة ما تم تحديده، كما بالزر الأيمن", "התפריט של מה שנבחר, כמו בלחצן הימני"],
+    ["Desktop", "Schreibtisch", "Bureau", "سطح المكتب", "שולחן העבודה"],
     ["Copy All", "Alles kopieren", "Tout copier", "نسخ الكل", "העתקת הכול"],
     ["New Folder", "Neuer Ordner", "Nouveau dossier", "مجلد جديد", "תיקייה חדשה"],
     ["New Folder\u{2026}", "Neuer Ordner\u{2026}", "Nouveau dossier\u{2026}", "مجلد جديد\u{2026}", "תיקייה חדשה\u{2026}"],
