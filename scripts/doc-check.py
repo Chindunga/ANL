@@ -99,6 +99,13 @@ if "--since" in sys.argv:
 #    crate, the preview tool or the CI workflows. A fix that cannot have one says why in a `No-Test: <reason>` line.
 FIX_SUBJECT = re.compile(r"^([\w./ -]+: )?fix(es)?\b", re.I)
 TEST_PATH = re.compile(r"(^|/)tests?(\.rs|/)|^scripts/(qemu-[\w-]+\.py|test-[\w-]+\.sh)$|^fuzz/|^tools/preview/|^\.github/workflows/")
+def adds_to_tests(diff):
+    """Whether a `git show -U0` adds code (not only comments) to a `mod tests` at the end of a source file."""
+    inside = False
+    for line in diff.splitlines():
+        if line.startswith(("diff ", "@@")): inside = bool(re.search(r"^@@ .* @@ (pub )?mod \w*tests?\w* \{", line))
+        elif inside and re.match(r"\+\s*(?!//)\S", line): return True
+    return False
 def untested_fixes(base):
     import subprocess
     out = []
@@ -108,8 +115,8 @@ def untested_fixes(base):
         h, subject, body = entry.strip().split("\x00")
         if not FIX_SUBJECT.search(subject) or re.search(r"^No-Test: \S", body, re.M): continue
         files = subprocess.run(["git", "show", "--name-only", "--format=", h], capture_output=True, text=True).stdout.split()
-        diff = subprocess.run(["git", "show", "--format=", h], capture_output=True, text=True).stdout
-        if not any(TEST_PATH.search(f) for f in files) and not re.search(r"^\+.*#\[test\]", diff, re.M):
+        diff = subprocess.run(["git", "show", "-U0", "--format=", h], capture_output=True, text=True).stdout
+        if not any(TEST_PATH.search(f) for f in files) and not re.search(r"^\+.*#\[test\]", diff, re.M) and not adds_to_tests(diff):
             out.append(f"{h[:12]} {subject!r} fixes something without a test (add one, or say why in a 'No-Test: <reason>' line)")
     return out
 if "--since" in sys.argv:
