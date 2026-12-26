@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 34;
+pub const ABI_MINOR: u32 = 35;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -435,6 +435,14 @@ pub const CALL_STAT: u8 = 0xF9;
 /// to that size and a submission; the next event comes only then. A program that has not answered after
 /// `SURF_SIZE_WAIT_MS` gets its window back at the size it had. `SURF_RETITLE` id u32, title: a new title for the
 /// window, as for `SURF_CREATE`.
+///
+/// Menus on the bar (ABI 1.35): `SURF_MENUS` id u32, text (UTF-8, at most `SURF_MENUS_MAX` bytes) gives the window menus of its
+/// own, in place of the ones it had. The bar at the top of the screen shows them while the window is in front. A line `=<title>`
+/// begins a menu; each line after it is an item, `<flags>\t<name>\t<keys>`, with one digit of flags: `SURF_MENU_ON` (it can be
+/// chosen), `SURF_MENU_TICK` and `SURF_MENU_PART` (it begins a new part). `<keys>` are only shown: the program sees to them. At
+/// most `SURF_MENUS_N` menus of `SURF_MENUS_ITEMS` items, names of `SURF_MENU_NAME` characters; no text: no menus. Answers
+/// `ok <n>`, which grows with every change. An item that was chosen sends `SURF_EV_MENU` (a = menu | item << 16, from 0; b = the
+/// n of the menus it was chosen in).
 pub const CALL_SURFACE: u8 = 0xFA;
 pub const SURF_CREATE: u8 = 1;
 pub const SURF_COMMIT: u8 = 2;
@@ -464,6 +472,8 @@ pub const SURF_EV_SCROLL: u8 = 9;
 pub const SURF_EV_SIZE: u8 = 10;
 /// ABI 1.34.
 pub const SURF_EV_DROP_TEXT: u8 = 11;
+/// ABI 1.35.
+pub const SURF_EV_MENU: u8 = 12;
 pub const SURF_PTR_DOWN: i32 = 1;
 pub const SURF_PTR_UP: i32 = 2;
 pub const SURF_PTR_MOVE: i32 = 3;
@@ -484,6 +494,15 @@ pub const SURF_RETITLE: u8 = 15;
 /// ABI 1.34.
 pub const SURF_DRAG: u8 = 16;
 pub const SURF_TAKE_TEXT: u8 = 17;
+/// ABI 1.35.
+pub const SURF_MENUS: u8 = 18;
+pub const SURF_MENUS_MAX: usize = 4096;
+pub const SURF_MENUS_N: usize = 8;
+pub const SURF_MENUS_ITEMS: usize = 32;
+pub const SURF_MENU_NAME: usize = 48;
+pub const SURF_MENU_ON: u8 = 1;
+pub const SURF_MENU_TICK: u8 = 2;
+pub const SURF_MENU_PART: u8 = 4;
 pub const SURF_SIZE_WAIT_MS: u64 = 1000;
 /// Longest description `SURF_ACCESS` takes, in bytes.
 pub const SURF_ACCESS_MAX: usize = 4096;

@@ -51,7 +51,8 @@ pub enum Kind {
     /// A picture, `w` x `h` pixels (0x00RRGGBB) as it is shown (1.2).
     Image { px: Vec<u32>, w: usize, h: usize },
     /// A row of menus (1.2); `at` is the one the keyboard is on.
-    MenuBar { menus: Vec<Menu>, at: usize },
+    /// `outside`: they are on the bar at the top of the screen, and not in the window.
+    MenuBar { menus: Vec<Menu>, at: usize, outside: bool, /** Items with a tick: menu, item. */ ticks: Vec<(usize, usize)> },
     /// One of several choices, picked from a list that opens (1.2).
     Choice { items: Vec<String>, selected: Option<usize> },
 }
@@ -67,7 +68,7 @@ pub struct Widget {
 }
 
 impl Widget {
-    pub(crate) fn focusable(&self) -> bool { self.enabled && !matches!(self.kind, Kind::Label | Kind::Image { .. }) }
+    pub(crate) fn focusable(&self) -> bool { self.enabled && !matches!(self.kind, Kind::Label | Kind::Image { .. } | Kind::MenuBar { outside: true, .. }) }
 }
 
 /// What the person did, for the app to act on.
@@ -150,6 +151,8 @@ pub struct Ui {
     presses: (u64, i32, i32, u8),
     pub(crate) taken: (usize, usize),
     pub(crate) drags: crate::drag::Drags,
+    /// The system shows an app's menus on the bar at the top of the screen.
+    pub(crate) bar: bool,
 }
 
 /// Presses this close in time and place are a double or a triple click.
@@ -158,7 +161,7 @@ const AGAIN_PX: i32 = 4;
 
 impl Ui {
     pub fn new(w: u32, h: u32, theme: Theme) -> Ui {
-        let mut u = Ui { widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), taken: (0, 0), drags: Default::default() };
+        let mut u = Ui { widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), taken: (0, 0), drags: Default::default(), bar: false };
         u.invalidate_all();
         u
     }
@@ -188,7 +191,13 @@ impl Ui {
     pub(crate) fn touch(&mut self, i: usize) { let r = self.widgets[i].rect.grow(3); self.damage.push(r); }
     pub fn invalidate_all(&mut self) { self.damage.clear(); self.damage.push(Rect::new(0, 0, self.w, self.h)); }
     pub fn size(&self) -> (u32, u32) { (self.w as u32, self.h as u32) }
-    pub fn resize(&mut self, w: u32, h: u32) { self.w = w as i32; self.h = h as i32; self.popup = None; self.invalidate_all(); }
+    pub fn resize(&mut self, w: u32, h: u32) {
+        // The row that `app_menus` made goes across the window.
+        let row = |w: i32| Rect::new(4, 2, w - 8, crate::menu::MENU_ROW - 4);
+        let was = row(self.w);
+        for m in self.widgets.iter_mut().filter(|m| matches!(m.kind, Kind::MenuBar { outside: false, .. }) && m.rect == was) { m.rect = row(w as i32); }
+        self.w = w as i32; self.h = h as i32; self.popup = None; self.invalidate_all();
+    }
     pub fn set_theme(&mut self, t: Theme) { if t != self.theme { self.theme = t; self.invalidate_all(); } }
 
     /// Puts a control in another place, as when the window has a new size (1.4). A picture keeps the size it was given.
@@ -342,6 +351,7 @@ impl Ui {
             Event::Pointer(p) => { self.pointed = Some((p.x, p.y, p.phase)); self.pointer(p.x, p.y, p.phase, &mut out) }
             // With `Decoder::touch_from_pointer` a press comes both ways: once is enough.
             Event::Scroll { x, y, by } => self.wheel(x, y, by),
+            Event::BarMenu { menu, item, .. } => self.bar_chosen(menu, item, &mut out),
             Event::Menu { x, y } => self.menu_at(x, y, &mut out),
             Event::Over { x, y } => self.over(Some((x, y))),
             Event::Away | Event::DropText { .. } => self.over(None),
@@ -403,7 +413,7 @@ impl Ui {
                     _ => changed = false,
                 }
             }
-            Kind::MenuBar { menus, at } => match k {
+            Kind::MenuBar { menus, at, .. } => match k {
                 Key::Left => *at = at.checked_sub(1).unwrap_or(menus.len().saturating_sub(1)),
                 Key::Right => *at = if *at + 1 < menus.len() { *at + 1 } else { 0 },
                 Key::Enter | Key::Down | Key::Char(' ') => { let m = *at; self.open_popup(i, m, true); return; }
@@ -693,7 +703,8 @@ impl Ui {
                 self.draw_bar(i, cv);
             }
             Kind::Image { px, w: pw, h: ph } => crate::picture::draw(cv, fonts, w, px, *pw, *ph, size, &pal),
-            Kind::MenuBar { menus, at } => {
+            Kind::MenuBar { outside: true, .. } => {}
+            Kind::MenuBar { menus, at, .. } => {
                 let open = self.popup.as_ref().filter(|p| p.owner == i).map(|p| p.menu);
                 for (k, m) in menus.iter().enumerate() {
                     let r = self.title_rect(i, k);
@@ -1257,6 +1268,42 @@ pub(crate) mod tests {
     }
 
     /// The other button and the Menu key open the menu of a text, which does what the keys do.
+    #[test]
+    fn the_apps_menus_on_the_bar() {
+        use crate::menu::Menu;
+        let menus = || vec![Menu::new("File", &["New\tCtrl+N", "-", "Quit\tCtrl+Q"]), Menu::new("View", &["Grid"])];
+        // Where the system has no bar for them: a row in the window, which grows with it.
+        let mut u = Ui::new(320, 200, Theme::default());
+        assert_eq!((u.app_menus(1, menus()), u.bar_text(false).as_str()), (crate::menu::MENU_ROW, ""));
+        u.resize(400, 200);
+        assert_eq!(u.widget(1).unwrap().rect, Rect::new(4, 2, 392, 28));
+        assert_eq!(u.access().len(), 1);
+        assert!(u.event(&Event::BarMenu { menu: 0, item: 0, of: 1 }).is_empty());
+        // On the bar: nothing of the window goes to them, and the keys that do the same still do.
+        u.clear();
+        u.menus_on_bar(true);
+        assert_eq!(u.app_menus(1, menus()), 0);
+        u.button(2, Rect::new(0, 0, 80, 28), "Go");
+        assert_eq!(u.bar_text(false), "=File\n1\tNew\tCtrl+N\n5\tQuit\tCtrl+Q\n=View\n1\tGrid\t\n");
+        assert!(u.access().iter().all(|n| n.role != gfx::a11y::Role::MenuBar));
+        assert_eq!(u.event(&Event::BarMenu { menu: 0, item: 1, of: 1 }), vec![Action::Menu(1, 0, 2)], "the line is no item on the bar");
+        assert_eq!(u.event(&Event::Key(Key::Ctrl('q'))), vec![Action::Menu(1, 0, 2)]);
+        assert_eq!(u.event(&Event::Pointer(Pointer { x: 6, y: 6, phase: Phase::Down, buttons: 1 })), vec![Action::Focused(2)], "what lies there gets the press");
+        u.event(&Event::Pointer(Pointer { x: 6, y: 6, phase: Phase::Up, buttons: 0 }));
+        u.event(&Event::Key(Key::Tab));
+        assert_eq!(u.focused(), Some(2), "Tab does not go there");
+        u.set_item_enabled(1, 0, 0, false);
+        u.set_item_ticked(1, 1, 0, true);
+        assert_eq!(u.bar_text(false), "=File\n0\tNew\tCtrl+N\n5\tQuit\tCtrl+Q\n=View\n3\tGrid\t\n");
+        assert_eq!(u.bar_text(true), "=File\n0\tNew\tCtrl+N\n4\tQuit\tCtrl+Q\n=View\n2\tGrid\t\n");
+        assert!(u.event(&Event::BarMenu { menu: 0, item: 0, of: 1 }).is_empty(), "it cannot be chosen");
+        assert!(u.event(&Event::BarMenu { menu: 4, item: 9, of: 1 }).is_empty());
+        // More than the system takes: a row in the window after all.
+        u.clear();
+        assert_eq!(u.app_menus(1, vec![Menu::new("Many", &["x"; 40])]), crate::menu::MENU_ROW);
+        assert_eq!(u.bar_text(false), "");
+    }
+
     #[test]
     fn a_text_has_a_menu() {
         let mut u = menus();

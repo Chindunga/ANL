@@ -83,6 +83,9 @@ pub enum Event {
     /// Text was dropped on the window at (x, y) (1.9, on ABI 1.34). A text that can be typed in takes it by itself, unless
     /// the app does with `aurora_sdk::Cx::take_text`.
     DropText { token: u32, x: i32, y: i32 },
+    /// An item of the app's menus on the bar was chosen (1.11, on ABI 1.35): it comes as `Action::Menu`. `of` is the number the
+    /// system gave the menus it was chosen in.
+    BarMenu { menu: usize, item: usize, of: u32 },
 }
 
 /// Decodes surface messages. Keep one per window.
@@ -130,6 +133,7 @@ impl Decoder {
             abi::SURF_EV_FOCUS => out.push(Event::Focus(a != 0)),
             abi::SURF_EV_DROP => out.push(Event::Drop { token: a as u32, x: (b & 0xFFFF) as i32, y: ((b >> 16) & 0xFFFF) as i32 }),
             abi::SURF_EV_DROP_TEXT => out.push(Event::DropText { token: a as u32, x: (b & 0xFFFF) as i32, y: ((b >> 16) & 0xFFFF) as i32 }),
+            abi::SURF_EV_MENU => out.push(Event::BarMenu { menu: (a & 0xFFFF) as usize, item: ((a >> 16) & 0xFFFF) as usize, of: b as u32 }),
             abi::SURF_EV_SCROLL => out.push(Event::Scroll { x: (a & 0xFFFF) as i32, y: ((a >> 16) & 0xFFFF) as i32, by: b }),
             abi::SURF_EV_SIZE => out.push(Event::Size { w: a as u32 & 0xFFFF, h: a as u32 >> 16 }),
             _ => {}
@@ -177,6 +181,7 @@ mod tests {
         assert_eq!(d.decode(abi::SURF_EV_POINTER, 30 | (40 << 16), abi::SURF_PTR_OVER), vec![Event::Over { x: 30, y: 40 }]);
         assert_eq!(d.decode(abi::SURF_EV_POINTER, 0, abi::SURF_PTR_AWAY), vec![Event::Away]);
         assert_eq!(d.decode(abi::SURF_EV_DROP_TEXT, 4, 30 | (40 << 16)), vec![Event::DropText { token: 4, x: 30, y: 40 }]);
+        assert_eq!(d.decode(abi::SURF_EV_MENU, 1 | 3 << 16, 5), vec![Event::BarMenu { menu: 1, item: 3, of: 5 }]);
         assert!(d.decode(abi::SURF_EV_SPECIAL, 99, 0).is_empty());
         assert!(d.decode(200, 0, 0).is_empty(), "unknown kinds are ignored, so newer systems can add more");
     }

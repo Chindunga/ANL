@@ -252,7 +252,10 @@ struct Client { slot: u8, id: u32, title: String, w: usize, h: usize, px: Vec<u3
     /// The least and the most the person may make it (`SURF_LIMITS`); none: its size is fixed.
     limits: Option<((usize, usize), (usize, usize))>,
     /// The size its program was asked for (`SURF_EV_SIZE`) and has not taken yet, and when it was asked.
-    asked: Option<(usize, usize, u64)> }
+    asked: Option<(usize, usize, u64)>,
+    /// Its own menus for the bar (`SURF_MENUS`), and how often they changed.
+    menus: Vec<crate::progmenu::ProgMenu>,
+    menus_n: u32 }
 
 /// One step of playback, from the kernel to the Player window.
 pub struct MediaTick<'a> {
@@ -414,7 +417,7 @@ pub struct Desktop {
     /// The Wi-Fi menu, while open (from the signal icon on the bar).
     pub wifi: Option<WifiMenu>,
     /// The bar's menus: where each is now, the open one, and the line the list of keys is on while it shows.
-    bar_menus: Vec<(usize, Rect)>,
+    bar_menus: Vec<(usize, Rect, String)>,
     pub menu: Option<crate::menubar::Menu>,
     keys_list: Option<usize>,
     /// The window being moved or sized with the arrow keys.
@@ -1220,7 +1223,7 @@ impl Desktop {
         let title = clean_title(title);
         let px = alloc::vec![0x00F4_F4F4u32; w * h];
         let addr = px.as_ptr() as u64;
-        self.clients.push(Client { slot, id, title: title.clone(), w, h, px, commits: 0, access: Vec::new(), limits: None, asked: None });
+        self.clients.push(Client { slot, id, title: title.clone(), w, h, px, commits: 0, access: Vec::new(), limits: None, asked: None, menus: Vec::new(), menus_n: 0 });
         let app = App::Client(slot);
         let r = self.default_rect(app);
         let before = self.wins.iter().rposition(|w| !w.min);
@@ -3853,7 +3856,7 @@ impl Desktop {
             if !m.msg.is_empty() { d = d.child(Node::new(Role::Status, m.msg.clone(), panel).live(Live::Said)); }
             return root.child(d);
         }
-        let bar = self.bar_menus.iter().fold(Node::new(Role::MenuBar, "Bar", Rect::new(0.0, 0.0, wf, BAR_H)), |b, (t, r)| b.child(Node::new(Role::Menu, crate::theme::tr(crate::menubar::TITLES[*t]), *r)));
+        let bar = self.bar_menus.iter().fold(Node::new(Role::MenuBar, "Bar", Rect::new(0.0, 0.0, wf, BAR_H)), |b, (_, r, name)| b.child(Node::new(Role::Menu, name.as_str(), *r)));
         root = root.child(bar.child(Node::new(Role::Status, "Clock", Rect::new(0.0, 0.0, wf, BAR_H)).value(self.clock.clone())));
         let (_, _, _, items) = chrome::shelf_layout(wf, hf);
         let mut shelf = Node::new(Role::Toolbar, "Shelf", Rect::new(0.0, hf - SHELF_H - 12.0, wf, SHELF_H));
@@ -4517,7 +4520,7 @@ impl Desktop {
         let front = top.and_then(|i| match self.wins[i].app { App::Client(slot) => self.clients.iter().find(|c| c.slot == slot), _ => None }).map(|c| c.title.clone());
         let app = front.as_deref().unwrap_or_else(|| top.map_or("Aurora", |i| crate::theme::tr(self.wins[i].app.name())));
         let (titles, desks) = (self.menu_titles(), self.desks_used());
-        let (app, menus) = crate::menubar::places(&mut self.fonts, app, &self.clock, &titles, wf);
+        let (app, menus) = crate::menubar::places(&mut self.fonts, app, &self.clock, titles, wf);
         self.bar_menus = menus;
         let (accent, find_open, admin, unread, net) = (self.accent, self.find_open, self.admin, self.centre.unread > 0, self.net);
         let (clock, user, fonts, menus) = (&self.clock, &self.user, &mut self.fonts, &self.bar_menus);

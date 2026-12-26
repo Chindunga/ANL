@@ -283,7 +283,7 @@ pub fn controls(cv: &mut Canvas, right: f32, cy: f32, dark: bool) {
 /// Wi-Fi state, 0 not connected (faint bars), 1 to 3 bars lit by signal.
 pub struct BarInfo<'a> { pub app: &'a str, pub clock: &'a str, pub find_open: bool, pub accent: Color, pub user: &'a str, pub admin: bool, pub unread: bool, pub net: u8,
     /// The menus (see `menubar::places`).
-    pub menus: &'a [(usize, crate::desktop::Rect)],
+    pub menus: &'a [(usize, crate::desktop::Rect, String)],
     /// Which desktop shows, and which have windows (bits), if there is more than one.
     pub desks: Option<(u8, u8)> }
 
@@ -321,7 +321,7 @@ pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
     let base = cy + 4.5;
     icons::aurora_mark(cv, x + 20.0, cy, 9.0);
     f.draw(cv, Face::Semibold, T_BODY, BAR_NAME_X, base, b.app, ON_GLASS, 1.0, 0.0);
-    for (t, r) in b.menus { f.draw_centered(cv, Face::Regular, T_BODY, r.x + r.w * 0.5, base, crate::theme::tr(crate::menubar::TITLES[*t]), ON_GLASS, 0.82); }
+    for (_, r, name) in b.menus { f.draw_centered(cv, Face::Regular, T_BODY, r.x + r.w * 0.5, base, name, ON_GLASS, 0.82); }
     f.draw_centered(cv, Face::Semibold, T_BODY, w * 0.5, base, b.clock, ON_GLASS, 1.0);
     if b.unread {
         let half = f.measure(Face::Semibold, T_BODY, b.clock, 0.0) * 0.5;

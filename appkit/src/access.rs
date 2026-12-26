@@ -17,7 +17,7 @@ impl Ui {
     pub fn access(&self) -> Vec<Node> {
         // An open menu or list of choices has every key.
         let open = self.popup.as_ref().map(|p| p.owner);
-        (0..self.widgets.len()).filter(|&i| self.visible(self.widgets[i].id)).map(|i| {
+        (0..self.widgets.len()).filter(|&i| self.visible(self.widgets[i].id) && !matches!(self.widgets[i].kind, Kind::MenuBar { outside: true, .. })).map(|i| {
             let mut n = self.describe(i, self.focus == Some(i) && open.is_none(), open == Some(i));
             if let Some((_, about)) = self.about.iter().find(|a| a.0 == self.widgets[i].id) { n.name = format!("{} {}", about, n.name); n.states |= OWN_NAME; }
             n
@@ -64,7 +64,7 @@ impl Ui {
                 if open { for n in self.open_items() { c = c.child(n.states(OWN_NAME)); } }
                 c
             }
-            Kind::MenuBar { menus, at: now } => {
+            Kind::MenuBar { menus, at: now, .. } => {
                 let mut bar = node(Role::MenuBar, &w.text);
                 for (k, m) in menus.iter().enumerate() {
                     let mut n = Node::new(Role::Menu, m.title.as_str(), at(self.title_rect(i, k))).pos(k, menus.len()).states(if *now == k { on } else { 0 });

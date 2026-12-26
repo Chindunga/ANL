@@ -54,6 +54,8 @@ pub enum Cmd {
     AppCrashed { id: u32, prog: String, why: String },
     /// ABI 1.30: what is in the window of surface `id`, for the screen reader.
     SurfaceAccess { id: u32, text: String },
+    /// ABI 1.35: the menus of surface `id` for the bar; the answer is `ok <number>`.
+    SurfaceMenus { id: u32, text: String },
     /// ABI 1.31: the sizes the person may give the window of surface `id` (least w and h, most w and h; 0: it stays as
     /// it is), and a new title for it.
     SurfaceLimits { id: u32, min: (u32, u32), max: (u32, u32) },
@@ -241,6 +243,7 @@ impl Wire for Cmd {
             Cmd::GpuLayers(on) => { w.u8(30); on.put(w); }
             Cmd::NetState(s) => { w.u8(31); w.u8(*s); }
             Cmd::SurfaceAccess { id, text } => { w.u8(32); id.put(w); text.put(w); }
+            Cmd::SurfaceMenus { id, text } => { w.u8(37); id.put(w); text.put(w); }
             Cmd::SurfaceLimits { id, min, max } => { w.u8(33); id.put(w); min.put(w); max.put(w); }
             Cmd::SurfaceTitle { id, title } => { w.u8(34); id.put(w); title.put(w); }
         }
@@ -262,7 +265,7 @@ impl Wire for Cmd {
             22 => Cmd::ClipGet(r.get()?), 23 => Cmd::Appearance(r.get()?),
             24 => Cmd::OpenFile { id: r.get()?, path: r.get()? },
             25 => Cmd::AppCrashed { id: r.get()?, prog: r.get()?, why: r.get()? },
-            26 => Cmd::DropTake { id: r.get()?, token: r.get()?, text: r.get()? }, 35 => Cmd::TextDrag { id: r.get()?, text: r.get()? }, 32 => Cmd::SurfaceAccess { id: r.get()?, text: r.get()? },
+            26 => Cmd::DropTake { id: r.get()?, token: r.get()?, text: r.get()? }, 35 => Cmd::TextDrag { id: r.get()?, text: r.get()? }, 37 => Cmd::SurfaceMenus { id: r.get()?, text: r.get()? }, 32 => Cmd::SurfaceAccess { id: r.get()?, text: r.get()? },
             33 => Cmd::SurfaceLimits { id: r.get()?, min: r.get()?, max: r.get()? }, 34 => Cmd::SurfaceTitle { id: r.get()?, title: r.get()? },
             27 => Cmd::Extend { w: r.get()?, h: r.get()?, side: r.u8()? },
             29 => {
@@ -339,6 +342,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::ClipGet(id) => { o.answer = d.clip_get(id); Redraw::None }
         Cmd::Appearance(id) => { o.answer = d.appearance(id); Redraw::None }
         Cmd::SurfaceAccess { id, text } => { let (a, r) = d.surface_access(id, &text); o.answer = a; r }
+        Cmd::SurfaceMenus { id, text } => { let (a, r) = d.surface_menus(id, &text); o.answer = a; r }
         Cmd::SurfaceLimits { id, min, max } => { o.answer = d.surface_limits(id, min, max); Redraw::None }
         Cmd::SurfaceTitle { id, title } => { let (a, r) = d.surface_title(id, &title); o.answer = a; r }
         Cmd::OpenFile { id, path } => { let (a, r) = d.surface_open(id, &path, p); o.answer = a; r }
@@ -411,7 +415,7 @@ mod tests {
             Cmd::Backdrop { size: Some((2, 2)), why: String::new() }, Cmd::Backdrop { size: None, why: "the file is gone".into() },
             Cmd::AppCrashed { id: 3, prog: "demo".into(), why: "a page fault".into() }, Cmd::DropTake { id: 3, token: 2, text: false }, Cmd::DropTake { id: 3, token: 3, text: true }, Cmd::TextDrag { id: 3, text: "a\nb".into() },
             Cmd::SurfaceLimits { id: 3, min: (200, 100), max: (1024, 768) }, Cmd::SurfaceTitle { id: 3, title: "letter.txt".into() },
-            Cmd::SurfaceAccess { id: 3, text: "0 button 1 0 0 9 9 0 0\tOK\t\n".into() }, Cmd::Event(Event::Key(Key::Left.with_shift(true))), Cmd::Event(Event::Key(Key::PageDown.with_shift(true))),
+            Cmd::SurfaceMenus { id: 3, text: "=File\n1\tNew\tCtrl+N\n".into() }, Cmd::SurfaceAccess { id: 3, text: "0 button 1 0 0 9 9 0 0\tOK\t\n".into() }, Cmd::Event(Event::Key(Key::Left.with_shift(true))), Cmd::Event(Event::Key(Key::PageDown.with_shift(true))),
         ];
         for c in cmds {
             let mut w = W::new(); c.put(&mut w);

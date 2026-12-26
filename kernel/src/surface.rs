@@ -314,14 +314,17 @@ impl Surfaces {
                 service_answer(&req, reply, &DROPS);
                 r
             }
-            sysabi::SURF_ACCESS => {
+            sysabi::SURF_ACCESS | sysabi::SURF_MENUS => {
+                use aurora_gfx::remote::Cmd;
+                let menus = op == sysabi::SURF_MENUS;
                 let Some(id) = u32_at(d, 2) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
                 if !self.list.iter().any(|s| s.id == id && s.pid == req.pid) { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None; }
                 let text = &d[6.min(d.len())..];
-                if text.len() > sysabi::SURF_ACCESS_MAX { bump(&REFUSED); answer(&req, Err((Errno::TooBig, "a description is at most 4096 bytes"))); return Redraw::None; }
+                if text.len() > if menus { sysabi::SURF_MENUS_MAX } else { sysabi::SURF_ACCESS_MAX } { bump(&REFUSED); answer(&req, Err((Errno::TooBig, "a description is at most 4096 bytes"))); return Redraw::None; }
                 let Ok(text) = core::str::from_utf8(text) else { answer(&req, Err((Errno::Inval, "text is not UTF-8"))); return Redraw::None };
-                let (reply, r) = desk.surface_told(aurora_gfx::remote::Cmd::SurfaceAccess { id, text: String::from(text) }, p);
-                service_answer(&req, reply, &ACCESS);
+                let text = String::from(text);
+                let (reply, r) = desk.surface_told(if menus { Cmd::SurfaceMenus { id, text } } else { Cmd::SurfaceAccess { id, text } }, p);
+                service_answer(&req, reply, if menus { &TOLD } else { &ACCESS });
                 r
             }
             sysabi::SURF_LIMITS | sysabi::SURF_RETITLE => {

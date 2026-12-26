@@ -3,27 +3,76 @@
 use super::{desks::To, place::Spot};
 use crate::sysabi::{SURF_KEY_MENU, SURF_PTR_MENU};
 use super::*;
-use crate::menubar::{self, Cmd, Item, Menu, HERE};
+use crate::menubar::{self, Cmd, Item, Menu, HERE, OWN};
+use crate::sysabi::SURF_EV_MENU;
+use crate::progmenu::ProgMenu;
+use alloc::borrow::Cow;
 
 const FILE: usize = 0;
 const EDIT: usize = 1;
 const VIEW: usize = 2;
 const GO: usize = 3;
 const WINDOW: usize = 4;
+const HELP: usize = 5;
 
 /// What the other button was pressed on.
 #[derive(Clone, Copy)]
 enum On { /** What is chosen in Files. */ Items, /** Beside them. */ Folder, Terminal, Notes, /** A title bar, or a window without a menu of its own. */ Window, Desktop }
 
 impl Desktop {
-    /// Which menus the bar has. A program's window has File and Edit of its own.
-    pub(super) fn menu_titles(&self) -> Vec<usize> {
+    /// The program window in front, if it has menus of its own.
+    fn own_menus(&self) -> Option<&Client> {
+        let Some(App::Client(slot)) = self.focused() else { return None };
+        self.clients.iter().find(|c| c.slot == slot && !c.menus.is_empty())
+    }
+
+    /// The menus of surface `id` for the bar (ABI 1.35), in place of what it had. An open one stays open with what it has now.
+    pub fn surface_menus(&mut self, id: u32, text: &str) -> (String, Redraw) {
+        let Some(k) = self.clients.iter().position(|c| c.id == id) else { return (err(Errno::NoEnt, "no such surface"), Redraw::None) };
+        let Some(menus) = crate::progmenu::decode(text) else { return (err(Errno::Inval, "not a description of menus"), Redraw::None) };
+        let app = App::Client(self.clients[k].slot);
+        let c = &mut self.clients[k];
+        if c.menus == menus { return (format!("ok {}", c.menus_n), Redraw::None); }
+        let before = core::mem::replace(&mut c.menus, menus);
+        c.menus_n = c.menus_n.wrapping_add(1);
+        let answer = format!("ok {}", c.menus_n);
+        if self.focused() != Some(app) { return (answer, Redraw::None); }
+        self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
+        // (The menus' places are found when the bar is drawn; a title that moved takes its menu with it then.)
+        if let Some(title) = self.menu.as_ref().map(|m| m.title).filter(|&t| t >= OWN && t != HERE) {
+            // Only which items can be chosen and which have a tick: anything else is another menu.
+            let alike = |a: &ProgMenu, b: &ProgMenu| a.title == b.title && a.items.len() == b.items.len() && a.items.iter().zip(&b.items).all(|(a, b)| (&a.name, &a.keys, a.part) == (&b.name, &b.keys, b.part));
+            let same = matches!((before.get(title - OWN), self.clients[k].menus.get(title - OWN)), (Some(a), Some(b)) if alike(a, b));
+            let items = self.menu_items(title);
+            if !same { self.close_menu(); }
+            else if let Some(m) = self.menu.as_mut() {
+                for (it, new) in m.items.iter_mut().zip(items) { (it.on, it.tick) = (new.on, new.tick); }
+                if m.sel.is_some_and(|s| !m.items[s].on) { m.sel = None; }
+                let r = m.extent();
+                self.present_anywhere(r);
+            }
+        }
+        (answer, Redraw::Full)
+    }
+
+    /// Which menus the bar has, and what they are called. A program's window has its own, or none for File and Edit.
+    pub(super) fn menu_titles(&self) -> Vec<(usize, String)> {
+        let name = |t: usize| (t, String::from(crate::theme::tr(menubar::TITLES[t])));
+        if let Some(c) = self.own_menus() {
+            return c.menus.iter().enumerate().map(|(k, m)| (OWN + k, m.title.clone())).chain([name(WINDOW), name(HELP)]).collect();
+        }
         let front = self.focused();
         let edits = matches!(front, Some(App::Terminal | App::Files | App::Notes));
-        (0..menubar::TITLES.len()).filter(|&t| match t { 0 => !matches!(front, Some(App::Client(_))), EDIT => edits, _ => true }).collect()
+        (0..menubar::TITLES.len()).filter(|&t| match t { 0 => !matches!(front, Some(App::Client(_))), EDIT => edits, _ => true }).map(name).collect()
     }
 
     fn menu_items(&self, title: usize) -> Vec<Item> {
+        if title >= OWN {
+            let k = title - OWN;
+            // What a program calls its items is not logged: it may be the name of a file.
+            return self.own_menus().and_then(|c| c.menus.get(k)).map_or(Vec::new(), |m| m.items.iter().enumerate().map(|(i, it)|
+                Item { name: "(an item of the program)", text: it.name.clone(), keys: Cow::Owned(it.keys.clone()), cmd: Cmd::Own(k, i), on: it.on, tick: it.tick, part: it.part }).collect());
+        }
         let front = self.focused();
         let at = front.and_then(|a| self.idx(a));
         let is = |a: App| front == Some(a);
@@ -121,7 +170,7 @@ impl Desktop {
                 for (k, (a, title)) in apps.chain(programs).enumerate() {
                     let mut it = Item::new("(a window)", Cmd::Window(a)).tick(is(a));
                     it.text = title;
-                    if let Some(there) = self.idx(a).and_then(|i| self.elsewhere(&self.wins[i])) { it.keys = there; }
+                    if let Some(there) = self.idx(a).and_then(|i| self.elsewhere(&self.wins[i])) { it.keys = Cow::Borrowed(there); }
                     it.part = k == 0;
                     v.push(it);
                 }
@@ -141,7 +190,7 @@ impl Desktop {
 
     /// Opens a menu; from the keyboard its first item is chosen already.
     pub(super) fn open_menu(&mut self, title: usize, keyboard: bool, p: &mut dyn Provider) {
-        let Some(spot) = self.bar_menus.iter().find(|m| m.0 == title).map(|m| m.1) else { return };
+        let Some((spot, name)) = self.bar_menus.iter().find(|m| m.0 == title).map(|m| (m.1, m.2.clone())) else { return };
         if self.menu.is_none() {
             if self.centre.open { self.set_centre(false); }
             if self.wifi.is_some() { self.set_wifi(false, p); }
@@ -153,9 +202,9 @@ impl Desktop {
         self.drop_menu();
         let items = self.menu_items(title);
         let front = self.focused();
-        let mut m = Menu::new(&mut self.fonts, title, spot, items, front, self.w as f32, self.h as f32);
+        let mut m = Menu::new(&mut self.fonts, title, name, spot, items, front, self.w as f32, self.h as f32);
         m.held = held;
-        self.show_menu(m, menubar::TITLES[title], keyboard);
+        self.show_menu(m, menubar::TITLES.get(title).copied().unwrap_or("of the program"), keyboard);
     }
     fn show_menu(&mut self, mut m: Menu, name: &str, keyboard: bool) {
         if keyboard { m.sel = m.step(false); }
@@ -361,6 +410,9 @@ impl Desktop {
         let front = self.focused();
         let at = front.and_then(|a| self.idx(a));
         match cmd {
+            Cmd::Own(menu, item) => if let Some((id, n)) = self.own_menus().map(|c| (c.id, c.menus_n)) {
+                self.surface_events.push((id, SURF_EV_MENU, (menu | item << 16) as i32, n as i32));
+            },
             Cmd::NewText => { self.start_app(EDITOR, "", p); }
             Cmd::Open => if let Some(i) = self.files.sel { self.open_item(i, p); },
             Cmd::EditNotes => { self.edit_notes(p); }
@@ -466,7 +518,7 @@ impl Desktop {
         let mut menu = Node::new(Role::Menu, m.name.clone(), m.panel).states(if m.sel.is_none() { FOCUSED } else { 0 });
         for (i, it) in m.items.iter().enumerate() {
             let states = if it.tick { CHECKED } else { 0 } | if it.on { 0 } else { DISABLED } | if m.sel == Some(i) { FOCUSED } else { 0 };
-            menu = menu.child(Node::new(Role::MenuItem, it.text.clone(), m.row(i)).value(it.keys).pos(i, n).states(states));
+            menu = menu.child(Node::new(Role::MenuItem, it.text.clone(), m.row(i)).value(it.keys.as_ref()).pos(i, n).states(states));
         }
         Some(menu)
     }

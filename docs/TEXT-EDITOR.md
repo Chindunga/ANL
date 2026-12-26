@@ -23,7 +23,7 @@ Opens, changes and saves plain text files. It comes with the system, sealed unde
 | Ctrl+H | Find and replace. In the lower field Enter replaces what is marked and goes to the next; Replace all is one step to undo |
 | Tab | A tab, to a stop every four characters. Shift+Tab leaves the text for the other controls |
 
-The menu bar has all of them, and Save as and Go back to saved. With the mouse, dragging selects; a second press in the
+The menus, on the bar at the top of the screen while the editor is in front, have all of them, and Save as and Go back to saved. With the mouse, dragging selects; a second press in the
 same place takes the word and a third the line.
 
 ## What it promises

@@ -104,7 +104,7 @@ fn what_is_asked_for_is_gone_to() {
     t.d.handle(Event::Key(Key::FocusMenus), &mut t.p);
     while t.d.menu.as_ref().is_some_and(|m| m.name != "Window") { t.key(Key::Right); }
     let m = t.d.menu.as_ref().unwrap();
-    let there: Vec<(&str, &str)> = m.items.iter().filter(|i| ["Files", "Notes", "Settings"].contains(&i.text.as_str())).map(|i| (i.text.as_str(), i.keys)).collect();
+    let there: Vec<(&str, &str)> = m.items.iter().filter(|i| ["Files", "Notes", "Settings"].contains(&i.text.as_str())).map(|i| (i.text.as_str(), i.keys.as_ref())).collect();
     assert_eq!(there, [("Files", ""), ("Notes", "Desktop 2"), ("Settings", "")]);
     let r = m.row(m.items.iter().position(|i| i.text == "Notes").unwrap());
     t.click(r.x as i32 + 20, r.y as i32 + 8);

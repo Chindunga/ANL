@@ -23,7 +23,7 @@ Shows PNG, JPEG and BMP files, one after the other in their folder. It comes wit
 | R, L | Turn right, turn left. Only what is seen turns; the file is never changed |
 | Ctrl+O, Ctrl+W | Open, Close |
 
-The menu bar and the buttons at the bottom have the same. With the mouse, dragging moves a picture that is larger than the window, and
+The menus on the bar at the top of the screen and the buttons at the bottom have the same. With the mouse, dragging moves a picture that is larger than the window, and
 the wheel makes it larger and smaller. The line at the bottom says how large the picture is, its format, the size it is shown in and which
 one of the folder it is. The screen reader is told the name and the size.
 

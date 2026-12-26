@@ -4,24 +4,30 @@ use crate::canvas::{Canvas, Color};
 use crate::desktop::{App, Rect};
 use crate::text::{Face, Fonts};
 use crate::theme::*;
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const TITLES: [&str; 6] = ["File", "Edit", "View", "Go", "Window", "Help"];
 /// In place of one of them: the menu of the other button.
 pub const HERE: usize = usize::MAX;
+/// The first of a program's own menus (`progmenu`), which stand in place of the first four.
+pub const OWN: usize = 100;
 const ROW_H: f32 = 26.0;
 /// Above an item that begins a new part.
 const GAP: f32 = 9.0;
 const PAD: f32 = 6.0;
 /// Room for a tick on the left.
 const LEFT: f32 = 30.0;
-/// The longest name an item shows.
+/// The longest name an item shows, and the longest keys of a program's.
 const NAME_MAX: f32 = 280.0;
+const KEYS_MAX: f32 = 130.0;
 
 /// What an item does.
 #[derive(Clone, PartialEq)]
 pub enum Cmd {
+    /// Of a program's own: which menu, and which item.
+    Own(usize, usize),
     NewText, File(crate::filesheet::Ask), Open, EditFile, EditNotes, Wallpaper, Print, Trash, PutBack, Undo, Redo, Cut, Copy, Paste, SelectAll, CopyPath, CopyAll, Clear, Tasks(crate::task_manager::View), Dark, Zoom(i8),
     Up, Folder(&'static str), App(App), Page(usize), Minimise, Maximise, Half(bool), Move, Size, Close, Next, Window(App), Find, Keys, Notifications, Wifi, Lock, Shot(crate::desktop::Shot), Desk(crate::desktop::desks::To),
 }
@@ -32,7 +38,7 @@ pub struct Item {
     pub name: &'static str,
     pub text: String,
     /// The keys that do the same.
-    pub keys: &'static str,
+    pub keys: Cow<'static, str>,
     pub cmd: Cmd,
     pub on: bool,
     pub tick: bool,
@@ -41,8 +47,8 @@ pub struct Item {
 }
 
 impl Item {
-    pub fn new(name: &'static str, cmd: Cmd) -> Item { Item { name, text: String::from(tr(name)), keys: "", cmd, on: true, tick: false, part: false } }
-    pub fn keys(mut self, k: &'static str) -> Item { self.keys = k; self }
+    pub fn new(name: &'static str, cmd: Cmd) -> Item { Item { name, text: String::from(tr(name)), keys: Cow::Borrowed(""), cmd, on: true, tick: false, part: false } }
+    pub fn keys(mut self, k: &'static str) -> Item { self.keys = Cow::Borrowed(k); self }
     pub fn on(mut self, on: bool) -> Item { self.on = on; self }
     pub fn tick(mut self, t: bool) -> Item { self.tick = t; self }
     pub fn part(mut self) -> Item { self.part = true; self }
@@ -50,7 +56,7 @@ impl Item {
 
 /// An open menu.
 pub struct Menu {
-    /// Which of [`TITLES`], or [`HERE`]; what it is called, and where its title is on the bar.
+    /// Which of [`TITLES`], from [`OWN`] on, or [`HERE`]; what it is called, and where its title is on the bar.
     pub title: usize,
     pub name: String,
     pub spot: Rect,
@@ -66,11 +72,11 @@ pub struct Menu {
 }
 
 impl Menu {
-    /// `items` under the title at `spot`, on a screen of `w` x `h`. Items there is no room for are left out.
-    pub fn new(f: &mut Fonts, title: usize, spot: Rect, mut items: Vec<Item>, front: Option<App>, w: f32, h: f32) -> Menu {
+    /// `items` under the title `name` at `spot`, on a screen of `w` x `h`. Items there is no room for are left out.
+    pub fn new(f: &mut Fonts, title: usize, name: String, spot: Rect, mut items: Vec<Item>, front: Option<App>, w: f32, h: f32) -> Menu {
         let top = BAR_H + 4.0;
         let (pw, high) = Menu::fit(f, &mut items, h - 8.0 - top);
-        Menu { title, name: String::from(tr(TITLES[title])), spot, on: 0, items, sel: None, front, panel: Rect::new(spot.x.min(w - pw - 8.0).max(0.0), top, pw, high), held: false }
+        Menu { title, name, spot, on: 0, items, sel: None, front, panel: Rect::new(spot.x.min(w - pw - 8.0).max(0.0), top, pw, high), held: false }
     }
 
     /// `items` for what is called `name` and is at (`x`, `y`): beside that point, inside `room`, which is on display `on`.
@@ -88,7 +94,8 @@ impl Menu {
         let mut wide = 150f32;
         for it in items.iter_mut() {
             it.text = f.fit(Face::Regular, T_BODY, &it.text, NAME_MAX, "\u{2026}");
-            let keys = if it.keys.is_empty() { 0.0 } else { f.measure(Face::Regular, T_SMALL, it.keys, 0.0) + 28.0 };
+            if let Cow::Owned(k) = &mut it.keys { *k = f.fit(Face::Regular, T_SMALL, k, KEYS_MAX, "\u{2026}"); }
+            let keys = if it.keys.is_empty() { 0.0 } else { f.measure(Face::Regular, T_SMALL, &it.keys, 0.0) + 28.0 };
             wide = wide.max(f.measure(Face::Regular, T_BODY, &it.text, 0.0) + keys);
         }
         let (mut high, mut n) = (2.0 * PAD, 0);
@@ -150,8 +157,8 @@ impl Menu {
             let base = r.y + r.h * 0.5 + 4.5;
             f.draw(cv, Face::Regular, T_BODY, r.x + LEFT - PAD, base, &it.text, ON_GLASS, a, 0.0);
             if !it.keys.is_empty() {
-                let kw = f.measure(Face::Regular, T_SMALL, it.keys, 0.0);
-                f.draw(cv, Face::Regular, T_SMALL, r.x + r.w - 10.0 - kw, base, it.keys, ON_GLASS, a * 0.62, 0.0);
+                let kw = f.measure(Face::Regular, T_SMALL, &it.keys, 0.0);
+                f.draw(cv, Face::Regular, T_SMALL, r.x + r.w - 10.0 - kw, base, &it.keys, ON_GLASS, a * 0.62, 0.0);
             }
         }
     }
@@ -228,20 +235,20 @@ pub fn keys_panel(cv: &mut Canvas, f: &mut Fonts, sel: usize, accent: Color, w: 
 
 /// The menus' places on a bar `w` wide, with the name `app` of what is in front and the clock in the middle. The name
 /// as it fits comes first; menus there is no room for are left out.
-pub fn places(f: &mut Fonts, app: &str, clock: &str, which: &[usize], w: f32) -> (String, Vec<(usize, Rect)>) {
+pub fn places(f: &mut Fonts, app: &str, clock: &str, which: Vec<(usize, String)>, w: f32) -> (String, Vec<(usize, Rect, String)>) {
     let x0 = crate::chrome::BAR_NAME_X;
     // The dot for new notifications is on the clock's right; on its left some room is enough.
     let end = w * 0.5 - f.measure(Face::Semibold, T_BODY, clock, 0.0) * 0.5 - 12.0;
-    let widths: Vec<f32> = which.iter().map(|&t| f.measure(Face::Regular, T_BODY, tr(TITLES[t]), 0.0)).collect();
+    let widths: Vec<f32> = which.iter().map(|t| f.measure(Face::Regular, T_BODY, &t.1, 0.0)).collect();
     let total = |gap: f32| widths.iter().map(|w| w + gap).sum::<f32>();
     let name = f.measure(Face::Semibold, T_BODY, app, 0.0).min(180.0);
     let gap = [18.0, 14.0].into_iter().find(|&g| x0 + name.min(70.0) + total(g) <= end).unwrap_or(10.0);
     let app = f.fit(Face::Semibold, T_BODY, app, (end - x0 - total(gap)).clamp(40.0, 180.0), "\u{2026}");
     let mut x = x0 + f.measure(Face::Semibold, T_BODY, &app, 0.0) + gap;
     let mut out = Vec::new();
-    for (&t, &tw) in which.iter().zip(&widths) {
+    for ((t, name), &tw) in which.into_iter().zip(&widths) {
         if x + tw > end { break; }
-        out.push((t, Rect::new(x - gap * 0.5, 0.0, tw + gap, BAR_H)));
+        out.push((t, Rect::new(x - gap * 0.5, 0.0, tw + gap, BAR_H), name));
         x += tw + gap;
     }
     (app, out)

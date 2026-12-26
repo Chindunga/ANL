@@ -84,19 +84,22 @@ struct Editor {
     /// The place it says, and what that was worked out from: the caret and the text's length.
     shown: (usize, usize, usize, bool),
     seen: (usize, usize),
+    /// How high the row of menus is, if they are in the window.
+    top: i32,
 }
 
 fn log(s: &str) { Line::new().s("edit: ").s(s).say(); }
 
 fn draft_path(path: &str) -> String { format!("{}/{}", aurora_sdk::data_dir("edit"), textedit::draft_name(path)) }
 
-/// Where everything goes in a window of this size with so many bars.
-fn places(w: i32, h: i32, bars: i32) -> [(u16, Rect); 13] {
+/// Where everything goes in a window of this size with so many bars, below a row of menus that is `top` high.
+fn places(w: i32, h: i32, top: i32, bars: i32) -> [(u16, Rect); 12] {
     let low = h - 28 - BAR_H + 4;
     let by = low - (bars - 1).max(0) * BAR_H;
-    let text = Rect::new(8, 34, w - 16, h - 34 - 32 - bars * BAR_H);
+    let top = top.max(6) + 2;
+    let text = Rect::new(8, top, w - 16, h - top - 32 - bars * BAR_H);
     let right = |n: i32, wide: i32| Rect::new(w - 8 - n, by, wide, 28);
-    [(MENUS, Rect::new(4, 2, w - 8, 28)), (TEXT, text), (STATUS, Rect::new(12, h - 26, w - 24, 20)),
+    [(TEXT, text), (STATUS, Rect::new(12, h - 26, w - 24, 20)),
      (FIND, Rect::new(8, by, w - 16 - 264, 28)), (PREVIOUS, right(256, 84)), (NEXT, right(166, 80)), (DONE, right(80, 80)),
      (QUESTION, Rect::new(12, by, w - 24 - 180, 28)), (YES, right(168, 80)), (NO, right(80, 80)),
      (WITH, Rect::new(8, low, w - 16 - 264, 28)), (CHANGE, Rect::new(w - 264, low, 84, 28)), (CHANGE_ALL, Rect::new(w - 174, low, 166, 28))]
@@ -112,7 +115,7 @@ impl Editor {
             for id in ids { ui.set_visible(*id, on); }
         }
         let (w, h) = ui.size();
-        for (id, r) in places(w as i32, h as i32, if find && self.replacing { 2 } else { (find || self.ask.is_some()) as i32 }) { ui.set_rect(id, r); }
+        for (id, r) in places(w as i32, h as i32, self.top, if find && self.replacing { 2 } else { (find || self.ask.is_some()) as i32 }) { ui.set_rect(id, r); }
     }
 
     fn ask(&mut self, cx: &mut Cx, what: Ask) {
@@ -319,11 +322,11 @@ impl App for Editor {
 
     fn build(&mut self, ui: &mut Ui) {
         let (w, h) = ui.size();
-        let at = places(w as i32, h as i32, 0);
-        let r = |id: u16| at.iter().find(|p| p.0 == id).map_or(Rect::new(0, 0, 0, 0), |p| p.1);
-        ui.menu_bar(MENUS, r(MENUS), alloc::vec![
+        self.top = ui.app_menus(MENUS, alloc::vec![
             Menu::new("File", &["New\tCtrl+N", "Open...\tCtrl+O", "Save\tCtrl+S", "Save as...", "Go back to saved", "-", "Close\tCtrl+W"]),
             Menu::new("Edit", &["Undo\tCtrl+Z", "Redo\tCtrl+Y", "-", "Cut\tCtrl+X", "Copy\tCtrl+C", "Paste\tCtrl+V", "Select all\tCtrl+A", "-", "Find...\tCtrl+F", "Find again\tCtrl+G", "Replace...\tCtrl+H"])]);
+        let at = places(w as i32, h as i32, self.top, 0);
+        let r = |id: u16| at.iter().find(|p| p.0 == id).map_or(Rect::new(0, 0, 0, 0), |p| p.1);
         ui.text_area(TEXT, r(TEXT), "Text");
         ui.set_tabs(TEXT, true);
         ui.text_field(FIND, r(FIND), "Find");
@@ -434,5 +437,5 @@ fn main() -> i32 {
     // A path that does not start at the root is in the folder it was started from.
     let first = args.into_iter().next().unwrap_or_default();
     let first = if first.is_empty() || first.starts_with('/') { first } else { format!("{}/{}", aurora_sdk::started_in().trim_end_matches('/'), first) };
-    aurora_sdk::run(&mut Editor { first, doc: Doc::default(), changed: false, finding: false, replacing: false, ask: None, dirty_at: None, drafted: false, said: String::new(), shown: (0, 0, 0, false), seen: (0, 0) })
+    aurora_sdk::run(&mut Editor { first, doc: Doc::default(), changed: false, finding: false, replacing: false, ask: None, dirty_at: None, drafted: false, said: String::new(), shown: (0, 0, 0, false), seen: (0, 0), top: 0 })
 }

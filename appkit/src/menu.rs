@@ -1,12 +1,13 @@
 //! Menus: a bar of them at the top of a window, and choices that open a list (1.2). What opens lies over the other
 //! controls and takes every key and click until it closes. A text has a menu of its own, for the other mouse button and
-//! the Menu key (1.8).
+//! the Menu key (1.8). The app's menus can stand on the bar at the top of the screen instead (1.11).
 use crate::event::{Key, Phase};
 use crate::ui::{Action, Kind, Rect, Ui, WidgetId, FIELD_PAD, TEXT};
 use alloc::string::String;
 use alloc::vec::Vec;
-use gfx::a11y::{Node, Role, DISABLED, FOCUSED};
+use gfx::a11y::{Node, Role, CHECKED, DISABLED, FOCUSED};
 use gfx::canvas::Canvas;
+use gfx::progmenu::{self, ProgItem, ProgMenu};
 use gfx::text::{Face, Fonts};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +38,23 @@ impl Popup {
 }
 
 const SHADOW: i32 = 10;
+/// How high the row of menus at the top of a window is, with the room around it.
+pub const MENU_ROW: i32 = 32;
+
+/// The menus as the system takes them. None: more than it takes, or a menu without items.
+fn encoded(menus: &[Menu], ticks: &[(usize, usize)], on: bool) -> Option<String> {
+    let menus: Vec<ProgMenu> = menus.iter().enumerate().map(|(n, m)| {
+        let mut part = false;
+        let mut items = Vec::new();
+        for (k, t) in m.items.iter().enumerate() {
+            if t.line() { part = true; continue; }
+            let (name, keys) = t.parts();
+            items.push(ProgItem { name: String::from(name), keys: String::from(keys), on: on && t.enabled, tick: ticks.contains(&(n, k)), part: core::mem::take(&mut part) });
+        }
+        ProgMenu { title: m.title.clone(), items }
+    }).collect();
+    progmenu::encode(&menus)
+}
 /// Above and below the items, and beside them.
 const EDGE: i32 = 5;
 const SIDE: i32 = 26;
@@ -82,7 +100,33 @@ impl Ui {
     }
 
     /// A row of menus, for the top of the window. An item chosen comes as [`Action::Menu`].
-    pub fn menu_bar(&mut self, id: WidgetId, r: Rect, menus: Vec<Menu>) -> WidgetId { self.add(id, Kind::MenuBar { menus, at: 0 }, r, "") }
+    pub fn menu_bar(&mut self, id: WidgetId, r: Rect, menus: Vec<Menu>) -> WidgetId { self.add(id, Kind::MenuBar { menus, at: 0, outside: false, ticks: Vec::new() }, r, "") }
+    /// The app's menus (1.11): on the bar at the top of the screen while the window is in front, or in a row at the top of
+    /// the window where the system has no such bar (before ABI 1.35) or they are more than it takes. How much of the window
+    /// that row needs: 0, or [`MENU_ROW`]. What is chosen comes as [`Action::Menu`] either way, and shortcuts work the same.
+    pub fn app_menus(&mut self, id: WidgetId, menus: Vec<Menu>) -> i32 {
+        let outside = self.bar && encoded(&menus, &[], true).is_some();
+        let r = if outside { Rect::default() } else { Rect::new(4, 2, self.w - 8, MENU_ROW - 4) };
+        self.add(id, Kind::MenuBar { menus, at: 0, outside, ticks: Vec::new() }, r, "");
+        if outside { 0 } else { MENU_ROW }
+    }
+    /// Whether the system shows an app's menus on the bar. The SDK's runner says so before `App::build` (1.11).
+    pub fn menus_on_bar(&mut self, on: bool) { self.bar = on; }
+    /// The menus for the bar as the system takes them (`SURF_MENUS`); empty when there are none. With `off` nothing in them
+    /// can be chosen, as while a file dialog has the window (1.11).
+    pub fn bar_text(&self, off: bool) -> String {
+        self.outside().and_then(|i| match &self.widgets[i].kind { Kind::MenuBar { menus, ticks, .. } => encoded(menus, ticks, !off), _ => None }).unwrap_or_default()
+    }
+    fn outside(&self) -> Option<usize> { (0..self.widgets.len()).find(|&i| self.live(i) && matches!(self.widgets[i].kind, Kind::MenuBar { outside: true, .. })) }
+    /// An item was chosen on the bar.
+    pub(crate) fn bar_chosen(&mut self, menu: usize, item: usize, out: &mut Vec<Action>) {
+        self.close_popup();
+        let Some(i) = self.outside() else { return };
+        let Kind::MenuBar { menus, .. } = &self.widgets[i].kind else { return };
+        // The lines between groups are no items there.
+        let k = menus.get(menu).and_then(|m| m.items.iter().enumerate().filter(|(_, t)| !t.line()).nth(item)).filter(|(_, t)| t.can()).map(|(k, _)| k);
+        if let Some(k) = k { out.push(Action::Menu(self.widgets[i].id, menu, k)); }
+    }
     /// One of several choices; `prompt` shows while none is made. A choice comes as [`Action::Selected`]; the calls for
     /// lists (`selected`, `select`, `set_items`) work on it.
     pub fn choice(&mut self, id: WidgetId, r: Rect, items: Vec<String>, selected: Option<usize>, prompt: &str) -> WidgetId {
@@ -95,6 +139,15 @@ impl Ui {
         if let Kind::MenuBar { menus, .. } = &mut self.widgets[i].kind { if let Some(t) = menus.get_mut(menu).and_then(|m| m.items.get_mut(item)) { t.enabled = on; } }
         if let Some(p) = &self.popup { self.damage.push(p.area()); }
     }
+
+    /// A tick beside a menu's item, or none (1.11).
+    pub fn set_item_ticked(&mut self, id: WidgetId, menu: usize, item: usize, on: bool) {
+        let Some(i) = self.idx(id) else { return };
+        if let Kind::MenuBar { ticks, .. } = &mut self.widgets[i].kind { ticks.retain(|t| *t != (menu, item)); if on { ticks.push((menu, item)); } }
+        if let Some(p) = &self.popup { self.damage.push(p.area()); }
+    }
+
+    fn ticked(&self, owner: usize, menu: usize, item: usize) -> bool { matches!(&self.widgets[owner].kind, Kind::MenuBar { ticks, .. } if ticks.contains(&(menu, item))) }
 
     /// The enabled item with this shortcut.
     pub(crate) fn shortcut(&self, c: char) -> Option<Action> {
@@ -122,7 +175,7 @@ impl Ui {
         items.iter().enumerate().filter(|(_, t)| !t.line()).enumerate().filter(|(_, (k, _))| (p.top..p.top + self.popup_rows()).contains(k)).map(|(place, (k, t))| {
             let (name, keys) = t.parts();
             let b = gfx::desktop::Rect::new(p.rect.x as f32, (p.rect.y + EDGE + (k - p.top) as i32 * self.item_h()) as f32, p.rect.w as f32, self.item_h() as f32);
-            Node::new(if choice { Role::ListItem } else { Role::MenuItem }, name, b).value(keys).pos(place, n).states(if p.hot == Some(k) { FOCUSED } else { 0 } | if t.enabled { 0 } else { DISABLED })
+            Node::new(if choice { Role::ListItem } else { Role::MenuItem }, name, b).value(keys).pos(place, n).states(if p.hot == Some(k) { FOCUSED } else { 0 } | if t.enabled { 0 } else { DISABLED } | if self.ticked(p.owner, p.menu, k) { CHECKED } else { 0 })
         }).collect()
     }
     fn popup_items(&self) -> Vec<MenuItem> {
@@ -288,7 +341,7 @@ impl Ui {
             let (label, key) = t.parts();
             let base = mid + size * 0.36;
             let left = x + SIDE as f32;
-            if chosen == Some(k) { cv.line(x + FIELD_PAD + 1.0, mid, x + FIELD_PAD + 4.0, mid + 4.0, 1.8, c, 1.0); cv.line(x + FIELD_PAD + 4.0, mid + 4.0, x + FIELD_PAD + 11.0, mid - 4.0, 1.8, c, 1.0); }
+            if chosen == Some(k) || self.ticked(p.owner, p.menu, k) { cv.line(x + FIELD_PAD + 1.0, mid, x + FIELD_PAD + 4.0, mid + 4.0, 1.8, c, 1.0); cv.line(x + FIELD_PAD + 4.0, mid + 4.0, x + FIELD_PAD + 11.0, mid - 4.0, 1.8, c, 1.0); }
             let label = fonts.fit(Face::Regular, size, label, w - 2.0 * SIDE as f32 + 14.0, "\u{2026}");
             fonts.draw(cv, Face::Regular, size, left, base, &label, c, 1.0, 0.0);
             if !key.is_empty() { fonts.draw_right(cv, Face::Regular, size, x + w - 14.0, base, key, if hot { pal.on_accent } else { pal.dim }, 1.0); }

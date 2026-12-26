@@ -77,17 +77,20 @@ struct Viewer {
     room: (u32, u32),
     /// Where the pointer holds the picture.
     held: Option<(i32, i32)>,
+    /// How high the row of menus is, if they are in the window.
+    top: i32,
 }
 
 fn log(s: &str) { Line::new().s("pictures: ").s(s).say(); }
 fn split(path: &str) -> (&str, &str) { path.rsplit_once('/').map_or(("", path), |(d, n)| (if d.is_empty() { "/" } else { d }, n)) }
 
-fn picture_at(w: i32, h: i32) -> Rect { Rect::new(0, 32, w, h - 32 - 40) }
+/// The place for the picture, below a row of menus that is `top` high.
+fn picture_at(w: i32, h: i32, top: i32) -> Rect { Rect::new(0, top, w, h - top - 40) }
 /// Where everything goes in a window of this size.
-fn places(w: i32, h: i32) -> [(u16, Rect); 8] {
+fn places(w: i32, h: i32, top: i32) -> [(u16, Rect); 7] {
     let by = h - 34;
     let right = |from: i32, wide: i32| Rect::new(w - 8 - from, by, wide, 28);
-    [(MENUS, Rect::new(4, 2, w - 8, 28)), (PICTURE, picture_at(w, h)), (STATUS, Rect::new(12, by + 4, w - 24 - 316, 20)),
+    [(PICTURE, picture_at(w, h, top)), (STATUS, Rect::new(12, by + 4, w - 24 - 316, 20)),
      (BEFORE, right(308, 80)), (AFTER, right(224, 80)), (SMALLER, right(140, 40)), (LARGER, right(96, 40)), (FIT, right(52, 52))]
 }
 
@@ -229,11 +232,11 @@ impl App for Viewer {
 
     fn build(&mut self, ui: &mut Ui) {
         let (w, h) = ui.size();
-        let at = places(w as i32, h as i32);
-        let r = |id: u16| at.iter().find(|p| p.0 == id).map_or(Rect::new(0, 0, 0, 0), |p| p.1);
-        ui.menu_bar(MENUS, r(MENUS), alloc::vec![
+        self.top = ui.app_menus(MENUS, alloc::vec![
             Menu::new("File", &["Open...\tCtrl+O", "-", "Close\tCtrl+W"]),
             Menu::new("View", &["Next\tRight", "Previous\tLeft", "-", "Larger\t+", "Smaller\t-", "Fit\t0", "Full size\t1", "-", "Turn right\tR", "Turn left\tL"])]);
+        let at = places(w as i32, h as i32, self.top);
+        let r = |id: u16| at.iter().find(|p| p.0 == id).map_or(Rect::new(0, 0, 0, 0), |p| p.1);
         ui.image(PICTURE, r(PICTURE), 0, 0, Vec::new(), "");
         ui.label(STATUS, r(STATUS), "");
         ui.button(BEFORE, r(BEFORE), "Previous");
@@ -249,7 +252,7 @@ impl App for Viewer {
     }
 
     fn resized(&mut self, ui: &mut Ui, w: u32, h: u32) {
-        for (id, r) in places(w as i32, h as i32) { ui.set_rect(id, r); if id == PICTURE { self.room = (r.w.max(1) as u32, r.h.max(1) as u32); } }
+        for (id, r) in places(w as i32, h as i32, self.top) { ui.set_rect(id, r); if id == PICTURE { self.room = (r.w.max(1) as u32, r.h.max(1) as u32); } }
         if self.view.is_some() { self.read(ui); }
         self.show(ui);
         log(&format!("window {}x{}", w, h));
@@ -261,7 +264,7 @@ impl App for Viewer {
 
     fn event(&mut self, cx: &mut Cx, e: &Event) {
         let (w, h) = cx.ui.size();
-        let r = picture_at(w as i32, h as i32);
+        let r = picture_at(w as i32, h as i32, self.top);
         let whole = self.view.as_ref().is_none_or(|v| { let s = v.size(); v.part(self.room) == (0, 0, s.0, s.1) });
         let what = match *e {
             Event::Key(k) => match k {
@@ -329,5 +332,5 @@ fn main() -> i32 {
     let first = aurora_sdk::args().into_iter().next().unwrap_or_default();
     // A path that does not start at the root is in the folder it was started from.
     let first = if first.is_empty() || first.starts_with('/') { first } else { format!("{}/{}", aurora_sdk::started_in().trim_end_matches('/'), first) };
-    aurora_sdk::run(&mut Viewer { first, path: String::new(), folder: Vec::new(), at: 0, view: None, format: "", kept: None, job: None, started: 0, damaged: false, why: String::new(), room: (1, 1), held: None })
+    aurora_sdk::run(&mut Viewer { first, path: String::new(), folder: Vec::new(), at: 0, view: None, format: "", kept: None, job: None, started: 0, damaged: false, why: String::new(), room: (1, 1), held: None, top: 0 })
 }

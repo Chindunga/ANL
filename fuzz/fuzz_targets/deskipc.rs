@@ -1,9 +1,9 @@
 //! The desktop's messages (`abi/deskipc.rs`). `desktopd` runs in ring 3 and the kernel trusts nothing it
 //! writes: its outcomes (`Outcome`) and its session calls (`wire::serve`, answered by the kernel's Provider)
 //! must decode or be refused, never crash. The commands it reads from the kernel are decoded too, and so is what a
-//! program says is in its window (`SURF_ACCESS`), which any program with a window can send.
+//! program says is in its window (`SURF_ACCESS`) and in its menus (`SURF_MENUS`), which any program with a window can send.
 #![no_main]
-use aurora_gfx::a11y;
+use aurora_gfx::{a11y, progmenu};
 use aurora_gfx::provider::{Found, Item, Provider, Run};
 use aurora_gfx::remote::{Cmd, Outcome};
 use aurora_gfx::wire::{self, Wire, R};
@@ -34,7 +34,15 @@ fuzz_target!(|data: &[u8]| {
         1 => { let _ = wire::serve(&mut Stub, rest); }
         2 => { let mut r = R::new(rest); let _ = Cmd::get(&mut r); }
         _ => {
-            let Some(nodes) = std::str::from_utf8(rest).ok().and_then(|t| a11y::decode(t, 640, 480)) else { return };
+            let Ok(text) = std::str::from_utf8(rest) else { return };
+            // No control starts with this, and all menus do.
+            if text.starts_with('=') {
+                let Some(menus) = progmenu::decode(text) else { return };
+                assert!(menus.iter().all(|m| !m.items.is_empty() && !m.title.contains(char::is_control)));
+                if let Some(t) = progmenu::encode(&menus) { assert_eq!(progmenu::decode(&t), Some(menus)); }
+                return;
+            }
+            let Some(nodes) = a11y::decode(text, 640, 480) else { return };
             assert!(nodes.iter().map(a11y::Node::count_focused).sum::<usize>() <= 1);
             for l in nodes.iter().flat_map(|n| n.lines()) { assert!(!l.contains(|c: char| c.is_control())); }
             // What was taken can be told again, and says the same.

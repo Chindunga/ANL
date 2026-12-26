@@ -221,7 +221,7 @@ fn menus_fit_beside_the_clock() {
         aurora_gfx::theme::set_locale(l);
         for w in [640.0, 800.0, 1024.0, 1280.0, 3840.0] {
             for app in ["Files", "A very long name of a letter that nobody would ever write.txt (edited)"] {
-                let (name, at) = places(&mut f, app, "Wed 30 Dec  23:59", &[0, 1, 2, 3, 4, 5], w);
+                let (name, at) = places(&mut f, app, "Wed 30 Dec  23:59", TITLES.iter().enumerate().map(|(i, t)| (i, (*t).into())).collect(), w);
                 assert!(!name.is_empty() && at.windows(2).all(|p| p[0].1.x + p[0].1.w <= p[1].1.x + 0.01), "{} {w} {app}", l.tag);
                 assert!(at.iter().all(|m| m.1.x + m.1.w < w / 2.0 - 30.0));
                 if w >= 1280.0 { assert_eq!(at.len(), 6, "{} {w} {app}", l.tag); }
@@ -424,4 +424,70 @@ fn pictures_open_in_their_app() {
     let (mut d, mut p) = (common::desktop(), Sys::default());
     d.open_file("/home/alice/Pictures/Trip 1.png", &mut p);
     assert_eq!(p.started, [("pictures".to_string(), "/home/alice/Pictures/Trip 1.png".to_string())]);
+}
+
+/// A program's own menus on the bar (ABI 1.35): shown while its window is in front, chosen from like the others, and the
+/// program is told which item it was and in which of its menus.
+#[test]
+fn a_program_has_its_menus_on_the_bar() {
+    use aurora_gfx::sysabi::SURF_EV_MENU;
+    let mut t = T::new();
+    t.d.surface_new(7, 400, 200, "Letters").expect("a window");
+    t.d.surface_new(8, 300, 200, "Plain").expect("a window");
+    let file = "=File\n1\tNew\tCtrl+N\n0\tSave\tCtrl+S\n5\tClose\t\n=Format\n3\tBold\tCtrl+B\n";
+    assert_eq!(t.d.surface_menus(9, file).0, "err 2 no such surface");
+    assert!(t.d.surface_menus(7, "=File").0.starts_with("err "));
+    // Behind another window: nothing to see yet.
+    assert_eq!(t.d.surface_menus(7, file), ("ok 1".into(), aurora_gfx::desktop::Redraw::None));
+    t.key(Key::CycleWindow(false));
+    t.key(Key::Enter);
+    let names = |t: &T| -> Vec<String> { let r = t.d.a11y_tree(); r.children.iter().find(|n| n.name == "Bar").unwrap().children.iter().filter(|c| c.role == aurora_gfx::a11y::Role::Menu).map(|c| c.name.clone()).collect() };
+    t.at(640.0, 300.0);
+    assert_eq!(names(&t), ["File", "Format", "Window", "Help"]);
+    assert_eq!(t.d.surface_menus(7, file).0, "ok 1", "the same again is no change");
+    let told = |t: &mut T| -> Vec<(u32, i32, i32)> { std::mem::take(&mut t.d.surface_events).into_iter().filter(|e| e.1 == SURF_EV_MENU).map(|e| (e.0, e.2, e.3)).collect() };
+    t.pick("File", "New");
+    assert_eq!(told(&mut t), [(7, 0, 1)]);
+    // By keyboard, over what cannot be chosen.
+    t.key(Key::FocusMenus);
+    assert_eq!(t.chosen(), "New");
+    t.key(Key::Down);
+    assert_eq!(t.chosen(), "Close");
+    t.key(Key::Right);
+    assert_eq!(t.chosen(), "Bold");
+    t.key(Key::Enter);
+    assert_eq!(told(&mut t), [(7, 1, 1)]);
+    assert!(!t.d.trace.iter().any(|l| l.contains("Bold") || l.contains("Format")), "a program's words are not logged");
+    // While it is open the program says that something can be chosen now: it stays open. Another menu closes it.
+    let (x, y) = t.title("File").unwrap();
+    t.click(x, y);
+    assert_eq!(t.d.surface_menus(7, &file.replace("0\tSave", "1\tSave")).0, "ok 2");
+    t.at(640.0, 500.0);
+    let (x, y) = t.row("Save");
+    t.click(x, y);
+    assert_eq!(told(&mut t), [(7, 1 << 16, 2)]);
+    let (x, y) = t.title("Format").unwrap();
+    t.click(x, y);
+    t.d.surface_menus(7, "=File\n1\tNew\tCtrl+N\n");
+    t.at(640.0, 500.0);
+    assert!(t.d.menu.is_none());
+    assert_eq!(names(&t), ["File", "Window", "Help"]);
+    // The other window has none, and neither has this one when it takes them back.
+    t.key(Key::CycleWindow(false));
+    t.key(Key::Enter);
+    assert_eq!((names(&t), t.d.focused().is_some()), (vec!["View".into(), "Go".into(), "Window".into(), "Help".into()], true));
+    t.key(Key::CycleWindow(false));
+    t.key(Key::Enter);
+    t.d.surface_menus(7, "");
+    t.at(640.0, 300.0);
+    assert_eq!(names(&t), ["View", "Go", "Window", "Help"]);
+    // Long words are cut to what fits.
+    let long = "m".repeat(48);
+    t.d.surface_menus(7, &format!("={long}\n1\t{long}\t{long}\n"));
+    t.at(640.0, 301.0);
+    t.d.surface_menus(7, &format!("=File\n1\t{long}\t{long}\n"));
+    t.at(640.0, 302.0);
+    t.key(Key::FocusMenus);
+    let m = t.d.menu.as_ref().unwrap();
+    assert!(m.panel.w < 520.0 && m.items[0].text.ends_with('\u{2026}') && m.items[0].keys.ends_with('\u{2026}'));
 }

@@ -5298,11 +5298,18 @@ def text_editor(q, require):
     k = q.mark(); keys("ctrl-s"); require(r"proc: edit: saved \(12 bytes\)", k, 15); require(r"proc: edit: draft gone", k, 15)
     k = q.mark(); keys("ctrl-z"); require(r"proc: edit: edited", k, 15); keys("ctrl-y"); require(r"proc: edit: as saved", k, 15)
     # The other button opens the menu of the text, and so does the Menu key; it does what the keys do.
-    k = q.mark(); q.right(x0 + 106, y0 + 50); time.sleep(0.8); q.shot("text-editor-menu"); keys("up", "ret")
+    k = q.mark(); q.right(x0 + 106, y0 + 24); time.sleep(0.8); q.shot("text-editor-menu"); keys("up", "ret")
     keys("shift-f10", "down", "down", "ret"); require(r"clipboard: 12 character\(s\) from", k, 15)
+    # Its menus are on the bar at the top of the screen, by the keyboard and by the pointer; the program does what is chosen.
+    k = q.mark(); keys("meta_l-f10"); require(r"menu: of the program \(6 item", k, 15); keys("right"); require(r"menu: of the program \(9 item", k, 15)
+    time.sleep(0.4); q.shot("text-editor-bar"); keys("s", "ret"); require(r"menu: chose \(an item of the program\)", k, 15); keys("ctrl-c"); require(r"clipboard: 12 character\(s\) from", k, 15)
+    keys("end"); k = q.mark(); q.click(130, 16); require(r"menu: of the program \(6 item", k, 15); keys("o", "ret"); require(r"proc: edit: open dialog", k, 15); time.sleep(0.8)
+    # While it asks for a file nothing in them can be chosen.
+    k = q.mark(); keys("meta_l-f10"); require(r"menu: of the program \(6 item", k, 15); time.sleep(0.3); q.shot("text-editor-bar-off"); keys("ret", "esc", "esc")
+    if "menu: chose" in log()[k:]: failures.append("text editor: something was chosen behind the file dialog")
     # A second press takes the word, a third the line with its tab.
     for n_presses, chars in ((2, 5), (3, 11)):
-        q.move(x0 + 106, y0 + 50); time.sleep(0.8); k = q.mark()
+        q.move(x0 + 106, y0 + 24); time.sleep(0.8); k = q.mark()
         for _ in range(n_presses): q.mon("mouse_button 1", 0.04); q.mon("mouse_button 0", 0.04)
         time.sleep(0.5); keys("ctrl-c"); require(rf"clipboard: {chars} character\(s\) from", k, 15)
     # Its corner is dragged; the program draws at the new size. Then it fills what it can of the desktop, and goes back.
@@ -5364,7 +5371,7 @@ def text_drag(q, require):
     x0, y0 = int(m.group(1)), int(m.group(2)) + 46; time.sleep(0.5)
     k = q.mark(); q.type("drag.txt there", enter=False); keys("ctrl-s"); require(r"proc: edit: saved \(14 bytes\)", k, 15)
     # The file's name goes behind the other word. The text starts 16 pixels from the window's edge.
-    row = y0 + 50
+    row = y0 + 24
     keys("home", *["shift-right"] * 8); k = q.mark(); hold(x0 + 40, row, (x0 + 60, row + 4), (x0 + 220, row + 2))
     require(r"drag: 8 character\(s\) from surface \d+", k, 15); let_go()
     require(r'drop: 8 character\(s\) on app window "drag\.txt" \(token \d+\)', k, 15); require(r"proc: edit: edited", k, 15)
@@ -5536,7 +5543,7 @@ def pictures(q, require):
     names = re.findall(r"Screenshot \d[^\n]*?\.png", log()[log().rindex("look ~/Pictures"):])
     k = q.mark(); q.run(f'open "/home/alice/Pictures/{names[0]}"')
     m = require(r'wm: open app window "Screenshot[^"]*" 760x520 at (-?\d+),(-?\d+)', k, 60); x0, y0 = int(m.group(1)), int(m.group(2))
-    require(r"proc: pictures: PNG 1024x768", k, 30); require(r"proc: pictures: read 597x448 in \d+ ms(?=\s)", k, 60)
+    require(r"proc: pictures: PNG 1024x768", k, 30); require(r"proc: pictures: read 640x480 in \d+ ms(?=\s)", k, 60)
     time.sleep(1.0); q.shot("pictures-fit")
     k = q.mark(); keys("right"); require(r"proc: pictures: PNG 600x430", k, 30); require(r"proc: pictures: read 600x430 in", k, 60)
     # The area that was chosen on the screen, pixel for pixel: the row in the middle is found in the window.
@@ -5564,13 +5571,13 @@ def pictures(q, require):
     # From Files, by the way a person opens it; the first of the folder is larger than what a program may map.
     k = q.mark(); q.click(100, 300); q.run("open /media/aurora-data/SHOW/BIG.PNG")
     m = require(r'wm: open app window "BIG\.PNG" 760x520 at (-?\d+),(-?\d+)', k, 60); x0, y0 = int(m.group(1)), int(m.group(2))
-    require(r"proc: pictures: PNG 4000x3000", k, 30); m = require(r"proc: pictures: read 597x448 in (\d+) ms(?=\s)", k, 200)
+    require(r"proc: pictures: PNG 4000x3000", k, 30); m = require(r"proc: pictures: read 640x480 in (\d+) ms(?=\s)", k, 200)
     print(f"  pictures: 4000x3000 PNG in {m.group(1)} ms"); time.sleep(1.0); q.shot("pictures-big")
     w, h, now = screen("pictures-big")
-    left, top = x0 + (760 - 597) // 2, y0 + 32 + 32
-    for px, py in ((60, 60), (300, 200), (500, 400)):
+    left, top = x0 + (760 - 640) // 2, y0
+    for px, py in ((60, 60), (300, 200), (500, 440)):
         r, g, b = now[((top + py) * w + left + px) * 3:][:3]
-        if abs(r - px * 255 // 597) > 4 or abs(g - py * 255 // 448) > 14 or abs(b - 96) > 2: failures.append(f"pictures: {px},{py} of the large one is {r},{g},{b}")
+        if abs(r - px * 255 // 640) > 4 or abs(g - py * 255 // 480) > 4 or abs(b - 96) > 2: failures.append(f"pictures: {px},{py} of the large one is {r},{g},{b}")
     k = q.mark(); keys("1"); require(r"proc: pictures: 100%, turned 0", k, 15); require(r"proc: pictures: read \d{3,4}x\d{3,4} in", k, 120)
     # As large as the window gets, where it needs the most memory, and turned there.
     k = q.mark(); keys("meta_l-up"); require(r"proc: pictures: window (?:8|9|10)\d\dx\d+", k, 15); require(r"proc: pictures: read \d{3,4}x\d{3,4} in", k, 120)

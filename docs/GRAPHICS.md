@@ -27,7 +27,7 @@ reports one rectangle, which the kernel presents.
 them and does what is chosen.
 
 - **What is there** comes from the window in front, and is made when a menu opens. Edit is there for the Terminal, Files
-  and Notes. A program's window has File and Edit of its own (the SDK's menu bar), so the bar leaves them out. An item
+  and Notes. A program's window has File and Edit of its own (below), so the bar leaves the desktop's out. An item
   that cannot be used now is faint and cannot be chosen.
 - **Almost every item is something else too**: a key, a button or a click. Only copying a path or a whole document, and
   starting an empty text document, are done in the menus alone.
@@ -36,6 +36,11 @@ them and does what is chosen.
 - **Drawing:** an open menu lies over the finished desktop like the Wi-Fi menu, so opening, moving in and closing one
   composes nothing again. It goes when another window comes to the front, or a prompt asks something.
 - **The log** has the English name of the menu and the item. A window is "(a window)"; its title is not logged there.
+- **A program's own menus (ABI 1.35).** A program gives them for its window with `SURF_MENUS` (`gfx/src/progmenu.rs`), and says again when one of
+  its items can be chosen or not. While the window is in front they stand in place of File, Edit, View and Go; Window and Help stay. The
+  desktop draws them and has the keys while one is open; the program is told which item was chosen, in which of its menus, so that it can
+  drop a choice made in menus that have changed since. The keys beside an item are the program's to act on. What a program calls its menus and
+  items is not logged. At most 8 menus with 32 items each.
 
 ## Working with files in Files
 

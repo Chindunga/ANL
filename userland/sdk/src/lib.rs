@@ -420,6 +420,7 @@ pub fn run<A: App>(app: &mut A) -> i32 {
     let mut win = Win { id, generation: 1, w, cv: Canvas::new(w as usize, h as usize, theme.palette().bg) };
     let mut ui = Ui::new(w, h, theme);
     ui.drag_texts(features.text_drag);
+    ui.menus_on_bar(features.menus);
     app.build(&mut ui);
     if let Some((least, most)) = app.size_limits().filter(|_| features.sizes) {
         if let Err(e) = surface_limits(id, least, most) { Line::new().s("sdk: size limits: ").s(e.text()).say(); }
@@ -438,6 +439,8 @@ pub fn run<A: App>(app: &mut A) -> i32 {
     // The number of the text that was dragged out of this window last.
     let mut dragged = None;
     let mut told = Told { text: String::new(), at: 0, stale: false };
+    // The menus the bar has of this window, and the number the system gave them.
+    let mut bar = (String::new(), 0u32);
     loop {
         // What the app asked for in its last callback.
         if cx_state.2 && parked.is_none() { ui.clear(); app.build(&mut ui); cx_state.2 = false; }
@@ -457,6 +460,13 @@ pub fn run<A: App>(app: &mut A) -> i32 {
             let mut c = cx!(); app.lifecycle(&mut c, State::Closing); drop(c);
             life.apply(Change::End);
             return 0;
+        }
+        if features.menus {
+            let text = parked.as_ref().map_or_else(|| ui.bar_text(false), |p| p.0.bar_text(true));
+            if text != bar.0 {
+                if let Some(n) = service(sysabi::SURF_MENUS, id, text.as_bytes()).ok().and_then(|n| n.parse().ok()) { bar.1 = n; }
+                bar.0 = text;
+            }
         }
         if ui.needs_draw() {
             let rects = ui.draw(&mut win.cv, &mut fonts, sysabi::SURF_RECTS_MAX);
@@ -505,6 +515,8 @@ pub fn run<A: App>(app: &mut A) -> i32 {
                     app.resized(own, w, h);
                     continue;
                 }
+                // Chosen in menus that have changed since, or behind a file dialog.
+                Event::BarMenu { of, .. } if of != bar.1 || parked.is_some() => continue,
                 _ => {}
             }
             // Keys and clicks in a file dialog are the dialog's.
