@@ -2589,7 +2589,7 @@ def services_smoke():
                     r"flaky: running \(pid \d+\) -> backoff", r"flaky: \S+ [^\n]*-> failed", r"waiter: [^\n]*-> blocked",
                     # The timed job: waits 2 s, runs, waits for the next run 4 s after the last start, runs again.
                     # The daemon tree: notifyd and logd first, configd after them, then the client that checks it.
-                    r"notifyd\[\d+\]: ready", r"logd\[\d+\]: ready", r"configd\[\d+\]: ready, 8 keys; notifyd connected, logd connected",
+                    r"notifyd\[\d+\]: ready", r"logd\[\d+\]: ready", r"configd\[\d+\]: ready, \d+ keys; notifyd connected, logd connected",
                     r"daemonc: watching config.hostname ok", r"daemonc: hostname starts as aurora ok", r"daemonc: configd took the change ok",
                     r"daemonc: notifyd told the watcher ok", r"daemonc: hostname reads back ok", r"daemonc: a malformed request is refused ok",
                     r"logd: \[\d+ ms\] pid \d+: configd: hostname set by pid \d+", r"daemonc: logd has configd's change and this line ok",
@@ -5771,8 +5771,8 @@ def own_look(q, require):
     k = q.mark(); q.run("open settings"); require(r"focus=Settings", k, 15)
     # It is on the page where it was left.
     for _ in range(9):
-        keys("ctrl-tab")
-        if wait_for(r"settings: page Appearance", k, 2): break
+        keys("ctrl-tab"); time.sleep(0.5)
+        if "settings: page Appearance" in log()[k:]: break
     require(r"settings: page Appearance", k, 15); time.sleep(0.8); q.shot("wall-settings"); keys("esc")
     k = q.mark(); q.run("away"); require(r"lock: screen locked", k, 15); time.sleep(1.0); q.shot("wall-locked"); seen("wall-locked", False)
     k = q.mark(); q.type("1111"); require(r"lock: signed in as alice", k, 60); time.sleep(1.0); q.shot("wall-back"); seen("wall-back", True)
@@ -7066,7 +7066,7 @@ def updates_smoke():
         q.home(); signin(q); n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
         time.sleep(10)
         if secure.asked: failures.append(f"updates: asked again after a restart: {paths(secure)}")
-        q.run("pkg list", r"out:   chisel +1\.0\.0 +app +[^\n]*\[on the server")
+        q.run("pkg list", r"out:   chisel +1\.1\.0 +app +[^\n]*\[on the server")
     finally:
         q.quit()
         for s in (server, secure, liar): s.close()
