@@ -236,9 +236,10 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         }
     }
     // initd reading its units is checked by `unit_read` above, not as an app, and logd's services log by `logd_file`. agentd, the per-user service
-    // manager (a system program, never an app package), may read the person's own ~/Library/LaunchAgents.
+    // manager (a system program, never an app package), may read the person's own ~/Library/LaunchAgents and keep the times of their jobs.
     let agent_read = !is_shell && !proc::is_app(req.pid) && proc::app_of(req.pid).is_some_and(|(n, _)| n == "agentd") && {
         let dir = format!("{}/Library/LaunchAgents", con.s.me.home);
+        let times = format!("{}/{}", con.s.me.home, AGENTD_TIMERS);
         match id {
             sysabi::CALL_LIST => unit_path_in(&args, &dir),
             sysabi::CALL_OPEN => unit_path_in(&args, &dir) && args.get(1).copied() == Some("r"),

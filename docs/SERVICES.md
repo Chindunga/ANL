@@ -222,7 +222,8 @@ the kernel ends agentd and what it started.
 There is one agentd per person: it listens on the private name `agentd.<uid>`, which only that person and
 the admin can reach, and a second copy finds the name taken and ends. agentd publishes its units with `svc_report` as initd does, kept apart for each session, and takes requests from the
 kernel, which passes on what the person asks in the Task Manager. The kernel lets agentd, a system
-program, read that one folder of the person's Library (programs are otherwise kept out of `~/Library`).
+program, read that one folder of the person's Library (programs are otherwise kept out of `~/Library`) and keep
+`~/.aura-timers`; until 2026-12-26 it was refused that file, so a person's own jobs never made up for a missed run.
 `agents` talks to it:
 
 | Command | What happens |

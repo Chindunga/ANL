@@ -55,6 +55,9 @@ pub(crate) const DEVD_DISPLAYS: &str = "/etc/aura/displays";
 /// When the timed jobs that make up for missed runs last ran, for initd's next start.
 pub(crate) const INITD_TIMERS: &str = "/etc/aura/timers";
 
+/// The times up to which a person's own jobs have run, kept by their agentd in their home (`TIMERS` in agentd.rs).
+pub(crate) const AGENTD_TIMERS: &str = ".aura-timers";
+
 /// The system's settings, kept by configd across restarts.
 pub(crate) const CONFIGD_SETTINGS: &str = "/etc/aura/settings";
 

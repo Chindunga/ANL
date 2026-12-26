@@ -13,6 +13,7 @@
 - AuraFS disks, also the system disk: one damaged entry in the disk's tables no longer keeps the whole disk from being opened. Only the damaged file or folder is unusable until the repair, which keeps all that can still be read. In all earlier versions such a computer did not find its system disk any more.
 - The system disk repairs itself when the computer starts and finds damage. An administrator is told after signing in; what was done is in `/var/log/repair.log`, which only administrators can read. If the disk itself is failing, that is said too, with the advice to make a backup.
 - The list of accounts is kept twice. One damaged block no longer locks everybody out.
+- A person's own timed jobs with `catch_up = true` make up for a run missed while nobody was signed in. The service manager was refused the file in which it keeps the times, so they never did.
 - After a repair, files whose owner cannot be told belong to the administrator and are private. The new command `owner <file> <user>` (also `chown`) gives them back.
 - `check` names damaged files only to administrators. Others see how many there are.
 - `check repair` could say that all was well on an AuraFS disk when it was not. A damaged folder on such a disk could lead into another folder's files, or round in circles.

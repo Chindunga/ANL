@@ -2619,6 +2619,13 @@ def services_smoke():
         n = q.mark(); q.run("run agentd-1001"); time.sleep(1)
         if re.search(r"proc: spawned agentd", log()[n:]):
             raise RuntimeError("a person's program started agentd for an account by name")
+        # A person's own job makes up for a missed run too: seen here for the first time, missed before the second start below.
+        q.run("put ~/Library/LaunchAgents/weekend.toml [service]", r"wrote")
+        for l in ["name = 'weekend'", "exec = 'hello'", "kind = 'oneshot'", "[timer]", "at = '03:30'", "days = ['sat', 'sun']", "catch_up = true"]:
+            q.run(f"add ~/Library/LaunchAgents/weekend.toml {l}", r"wrote")
+        n = q.mark(); q.run("run agents reload", r"agentd: stopping every unit, then reading"); require(r"svctest\[\d+\]: stash: run \d", n, 30)
+        n = q.mark(); q.run("run agents status weekend", r"timer\s+sat, sun at 03:30 \(UTC\+2\), catches up; next 2026-12-26 03:30")
+        q.run("read ~/.aura-timers", r"out: weekend \d{10}")
         n = q.mark(); q.run("run agents quit", r"agentd: stopping every unit, then ending")
         require(r"agentd of uid 1\d\d\d: ended by its person; not started again", n, 30)
         if re.search(r"out: [^\n]*(echod\[|initd:)", log()):
@@ -2747,6 +2754,9 @@ def services_smoke():
         # A zone by its name, whose clocks change: found, shown with the change, and kept.
         require(r"frame: [^\n]*locked=true"); q.home(); signin(q)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        # (This image starts a person's session, and so their agentd, before they sign in: their files are still locked then.)
+        q.run("run agents reload", r"agentd: stopping every unit, then reading"); time.sleep(1.5)
+        q.run("run agents log", r"weekend: missed its run of 2026-12-27 03:30; it runs soon")
         q.run("become admin " + ADMIN_PIN); time.sleep(1.5)
         n = q.mark(); q.run("config zones berlin", r"out:\s+Europe/Berlin\s+UTC\+1, UTC\+2 from 2027-03-28 03:00")
         q.run("config zones Atlantis", r"no time zone with atlantis in its name")
