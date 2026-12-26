@@ -315,6 +315,20 @@ impl<D: BlockDevice> BlockDevice for Fde<D> {
         wide::encrypt(self.key_for(n), n, &mut c);
         self.dev.write_block(n + 1, &c)
     }
+    fn max_run(&self) -> usize { self.dev.max_run() }
+    fn write_run(&mut self, n: u64, blocks: &[&[u8]]) -> Result<()> {
+        if n.checked_add(blocks.len() as u64).is_none_or(|end| end > self.inner) { return Err(FsError::Io); }
+        let mut c = Vec::with_capacity(blocks.len() * BLOCK);
+        for (n, b) in (n..).zip(blocks) {
+            let from = c.len();
+            c.extend_from_slice(&b[..BLOCK]);
+            wide::encrypt(self.key_for(n), n, &mut c[from..]);
+        }
+        self.dev.write_run(n + 1, &c.chunks_exact(BLOCK).collect::<Vec<_>>())
+    }
+    fn will_read(&mut self, n: u64, count: u64) -> u64 {
+        if n < self.inner { self.dev.will_read(n + 1, count.min(self.inner - n)) } else { count.max(1) }
+    }
     fn flush(&mut self) -> Result<()> { self.dev.flush() }
 }
 

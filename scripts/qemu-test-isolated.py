@@ -2953,7 +2953,8 @@ def kaslr_smoke():
 def flush_order_smoke():
     """Roadmap §8.2: the write barriers reach the device. QEMU traces the commands the AHCI and NVMe devices receive;
     while a file is saved on the system volume, every journaled commit must reach the disk as write groups each
-    closed by FLUSH CACHE, and the operation must end with a flush (nothing left only in the device's cache).
+    closed by FLUSH CACHE, and the operation must end with a flush: only the write that marks the journal as done may
+    be left in the device's cache.
     A sync of the FAT volume on NVMe must send NVMe Flush."""
     def require(pat, after=0, t=60):
         m = wait_for(pat, after, t)
@@ -3002,6 +3003,10 @@ def flush_order_smoke():
             flushes = len(re.findall(r"F+", pattern))
             print(f"  put {i}: {pattern.count('W')} write(s), {pattern.count('F')} flush(es), {len(groups)} write group(s): {pattern[:80]}")
             if not pattern: failures.append(f"put {i}: no device writes traced"); continue
+            # The last write, which says that the journal's change is done, waits for the next flush: a cut before it only
+            # has that change written once more.
+            if re.search(r"FW$", pattern): pattern, groups = pattern[:-1], groups[:-1]
+            else: print("  (nothing after the last flush)")
             if not pattern.endswith("F"): failures.append(f"put {i}: writes left unflushed at the end ({pattern[-20:]})")
             if flushes < 3: failures.append(f"put {i}: only {flushes} flush point(s); a journaled commit needs at least 3 (data and journal, header, home)")
             if flushes < len(groups): failures.append(f"put {i}: {len(groups)} write groups but {flushes} flushes")

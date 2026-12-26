@@ -1184,6 +1184,7 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
                 sysabi::STAT_SYNC_RECLAIMED => SYNC_RECLAIMED.load(Ordering::Relaxed),
                 sysabi::STAT_DISK_WRITES => crate::swap::DISK_WRITES.load(Ordering::Relaxed),
                 sysabi::STAT_BC_HITS..=sysabi::STAT_BC_DEV_READS => crate::bcache_stats()[(f.rdi - sysabi::STAT_BC_HITS) as usize],
+                sysabi::STAT_DEV_WRITES..=sysabi::STAT_DEV_FLUSHES => crate::dev_write_stats()[(f.rdi - sysabi::STAT_DEV_WRITES) as usize],
                 sysabi::STAT_IO_SERVED => IO_SERVED.load(Ordering::Relaxed),
                 sysabi::STAT_IO_DEFERRED => IO_DEFERRED.load(Ordering::Relaxed),
                 sysabi::STAT_AIO_DONE => AIO_DONE.load(Ordering::Relaxed),

@@ -153,8 +153,14 @@ impl<D: BlockDevice> AuraFs<D> {
         let mut at = 0u64; // the first byte of this extent
         for e in &n.extents {
             let ends = at + u64::from(e.len) * BLOCK as u64;
+            let mut said = 0;
             while out.len() < len && off + (out.len() as u64) < ends {
                 let pos = off + out.len() as u64 - at;
+                if said == 0 {
+                    let last = (off + len as u64).min(ends) - 1 - at;
+                    said = self.dev.will_read(u64::from(e.start) + pos / BLOCK as u64, last / BLOCK as u64 - pos / BLOCK as u64 + 1);
+                }
+                said -= 1;
                 self.fetch(u64::from(e.start) + pos / BLOCK as u64, &mut buf)?;
                 let from = (pos % BLOCK as u64) as usize;
                 out.extend_from_slice(&buf[from..(from + len - out.len()).min(BLOCK)]);

@@ -271,11 +271,50 @@ also fuzzing):
 - What remains: a walk over 12 MiB whose pages were taken still takes 650 to 840 ms (three runs), since the kernel
   task reads and opens one cluster at a time for all programs that wait.
 
+## Requests to the disk
+
+A disk takes a request of 128 KiB in little more time than one of 4 KiB, so what counts is how many there are. Every write used
+to be one block (4 KiB) at a time, whatever the drivers could take: 128 KiB have been possible since the drivers moved to ring 3.
+Measured on the host at the disk's driver, on an empty volume (2026-12-26; `aurafs/tests/io_cost.rs` and `vfs/src/tests_cost.rs`, which
+fail beyond limits a little above these numbers):
+
+| Work | Requests before | After |
+|---|---|---|
+| AuraFS: write a file of 4 MiB | 1040 | 41 |
+| AuraFS: write 100 small files, each one safe on the disk | 1146, and 400 flushes | 741, and 300 flushes |
+| AuraFS: read 100 small files from the disk | 102 | 9 |
+| AuraFS: read 4 MiB from the disk | 39 | 36 |
+| AuraFS: two files read in turn | 73 | 69 |
+| AuraFS: what is in use, wanted again after 8 MiB of another file went by | 43 | 0 |
+| FAT32: write 4 MiB | 1412 | 41 |
+| exFAT: write 4 MiB | 1026 | 34 |
+| ext4: write 4 MiB | 1042 | 42 |
+
+What changed: neighbouring blocks go in one request in all file systems and on the swap area; FAT writes its table in runs, not a
+sector at a time, and its data in pieces of 128 KiB, not of 32 clusters; a change of AuraFS takes three flushes, not four
+([AURAFS.md](AURAFS.md), "Copy-on-write and journal"); and the block cache follows several readers, takes hints and keeps what is used
+again ([KERNEL.md](KERNEL.md), "Block cache and read-ahead").
+
+What that is in time, in QEMU: a file of 9 MB copied with `dup` in the image before the change and in the one after it, on the same
+computer in the order old, new, new, old (2026-12-26; the 0.6 s that typing the command takes are left out):
+
+| Copy | Before | After |
+|---|---|---|
+| FAT32 to the system disk | 0.74 s | 0.27 s |
+| System disk to FAT32 | 0.74 s | 0.37 s |
+| System disk to a private file (encrypted) | 0.76 s | 0.34 s |
+
+Reading that file from the disk took the same time as before, on both: a long file read from start to end was read ahead already.
+The files of `perfbase` have 224 KB, are encrypted and are flushed after each write, so its numbers hardly show the difference
+(`file.write` 543 to 746 KB/s and `file.copy` 2.7 to 3.7 MB/s in three rounds, against 513 to 554 KB/s and 2.3 to 2.8 MB/s in the
+last run before). An emulated disk has no way to go between requests; a real one, above all a USB stick, should gain more.
+Not measured on real disks.
+
 ## Not measured yet
 
 - Graphics: the time from a surface commit to presentation. The player measures presentation delay for video
   only.
-- Storage read throughput from the disk: every read in `perfbase` comes from the block cache, and nothing
-  empties it on request. Writes are measured by `file.copy`, flushes by `file.sync`.
+- Reads of long files from the disk without decryption. `file.read.cold` reads 512 KiB of a private file, and
+  that is mostly decryption. Writes are measured by `file.copy`, flushes by `file.sync`.
 - How long one page takes to come back from the swap area. The section below gives whole walks only.
 - Any number on real hardware. The [hardware matrix](HARDWARE-MATRIX.md) lists the machines to measure on.

@@ -139,8 +139,18 @@ pub trait BlockDevice {
         for (i, b) in buf.chunks_exact_mut(BLOCK).enumerate() { self.read_block(n + i as u64, b)?; }
         Ok(())
     }
-    /// Most blocks one `read_blocks` call should ask for.
+    /// Most blocks one `read_blocks` or `write_run` call should ask for.
     fn max_run(&self) -> usize { 1 }
+    /// Writes consecutive blocks from `n`, at most `max_run`. Devices that can do it in one command override this. When it
+    /// fails or the power goes, any of them may be written and the others not, as if they had been written one by one.
+    fn write_run(&mut self, n: u64, blocks: &[&[u8]]) -> Result<()> {
+        for (i, b) in blocks.iter().enumerate() { self.write_block(n + i as u64, b)?; }
+        Ok(())
+    }
+    /// Blocks `n..n + count` will be read next. A cache in front of the device fetches them in as few requests as it can;
+    /// whatever goes wrong is said when they are read. Answers how many it took note of, one at least: say the rest when
+    /// those have been read.
+    fn will_read(&mut self, _n: u64, count: u64) -> u64 { count.max(1) }
     /// Tells the device that blocks `n..n + count` hold nothing any more (ATA TRIM, NVMe deallocate), so a
     /// flash drive can erase them ahead of time. What they read back afterwards is undefined.
     fn discard(&mut self, _n: u64, _count: u64) -> Result<()> { Err(FsError::Unsupported) }
@@ -152,6 +162,25 @@ pub trait BlockDevice {
     /// measuring reads from the disk itself.
     fn drop_cache(&mut self) -> usize { 0 }
 }
+
+/// Writes `blocks`, whose numbers rise, those beside each other in one request.
+fn write_all<'a, D: BlockDevice>(dev: &mut D, blocks: impl Iterator<Item = (u64, &'a [u8])>) -> Result<()> {
+    let most = dev.max_run().clamp(1, RUN_MAX);
+    let mut blocks = blocks.peekable();
+    let mut run: Vec<&[u8]> = Vec::with_capacity(most);
+    while let Some((n, b)) = blocks.next() {
+        run.clear();
+        run.push(b);
+        while run.len() < most {
+            let Some((_, b)) = blocks.next_if(|p| p.0 == n + run.len() as u64) else { break };
+            run.push(b);
+        }
+        dev.write_run(n, &run)?;
+    }
+    Ok(())
+}
+/// Most blocks in one request, whatever the device would take.
+const RUN_MAX: usize = 64;
 
 /// In-memory block device (tests, host tools, previews).
 #[derive(Clone)]
@@ -441,7 +470,7 @@ pub struct Stat {
 #[derive(Clone, Debug)]
 pub struct Usage { pub blocks: u64, pub free_blocks: u64, pub inodes: u32, pub free_inodes: u32 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Super {
     total: u64,
     inode_count: u32,
@@ -683,6 +712,8 @@ pub struct AuraFs<D: BlockDevice> {
     /// The allocation map last published on disk. A block retired by the
     /// current edit is not available until the metadata switch commits.
     committed_bitmap: Vec<u8>,
+    /// As it is on the disk, once it is there.
+    committed_sb: Option<Super>,
     bitmap_dirty: BTreeSet<usize>,
     itable: Vec<u8>,
     ovf: BTreeMap<u32, Vec<Extent>>,
@@ -801,7 +832,7 @@ impl<D: BlockDevice> AuraFs<D> {
         for b in 0..u64::from(after_journal) { dev.write_block(b, &zero)?; }
         if let Some(s) = &sharing { s.geometry.initialize(&mut dev)?; }
         let mut fs = Self {
-            dev, bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], committed_bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], bitmap_dirty: BTreeSet::new(),
+            dev, bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], committed_bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], committed_sb: None, bitmap_dirty: BTreeSet::new(),
             itable: vec![0u8; itable_blocks as usize * BLOCK], ovf: BTreeMap::new(), attr_map: BTreeMap::new(), sb, clock: now, sharing, holds: BTreeMap::new(), fresh: BTreeMap::new(), kept: held::Marks::default(), last_hold: 0,
             pending: BTreeMap::new(), io_failed: false, stats: JournalStats::default(), keys: BTreeMap::new(), sealed: Default::default(),
             changes: None, edit_changes: Vec::new(), changes_lost: false, move_cookie: 0,
@@ -844,7 +875,7 @@ impl<D: BlockDevice> AuraFs<D> {
             Some(sharing::State::new(sharing::Geometry::new(sb.journal_start + sb.journal_blocks, sb.total)?))
         } else { None };
         sb.mounts += 1;
-        let mut fs = Self { dev, sb, committed_bitmap: bitmap.clone(), bitmap, bitmap_dirty: BTreeSet::new(), itable, ovf: BTreeMap::new(), attr_map: BTreeMap::new(), clock: now, sharing, holds: BTreeMap::new(), fresh: BTreeMap::new(), kept: held::Marks::default(), last_hold: 0,
+        let mut fs = Self { dev, committed_sb: None, sb, committed_bitmap: bitmap.clone(), bitmap, bitmap_dirty: BTreeSet::new(), itable, ovf: BTreeMap::new(), attr_map: BTreeMap::new(), clock: now, sharing, holds: BTreeMap::new(), fresh: BTreeMap::new(), kept: held::Marks::default(), last_hold: 0,
                             pending: BTreeMap::new(), io_failed: false, stats: JournalStats { replayed: replayed as u32, ..Default::default() },
                             keys: BTreeMap::new(), sealed: Default::default(),
                             changes: None, edit_changes: Vec::new(), changes_lost: false, move_cookie: 0,
@@ -1002,6 +1033,8 @@ impl<D: BlockDevice> AuraFs<D> {
     pub fn commit(&mut self) -> Result<()> {
         if self.io_failed { return Err(FsError::Io); }
         if self.sharing.is_some() { self.publish_inode_pages()?; }
+        // Nothing has changed since the last one, which was safe when it ended.
+        if self.pending.is_empty() && self.bitmap_dirty.is_empty() && self.committed_sb.as_ref() == Some(&self.sb) { return self.dev.flush(); }
         let cap = (self.sb.journal_blocks as usize).saturating_sub(1).min(JOURNAL_TX_MAX);
         let metadata = self.pending.range(1..u64::from(self.sb.data_start)).count()
             + self.bitmap_dirty.len() + 1;
@@ -1022,6 +1055,7 @@ impl<D: BlockDevice> AuraFs<D> {
         let result = self.apply();
         if result.is_err() { self.io_failed = true; }
         else {
+            self.committed_sb = Some(self.sb.clone());
             for i in dirty {
                 let r = i * BLOCK..(i + 1) * BLOCK;
                 self.committed_bitmap[r.clone()].copy_from_slice(&self.bitmap[r]);
@@ -1048,22 +1082,20 @@ impl<D: BlockDevice> AuraFs<D> {
                 return Err(FsError::Corrupt);
             }
         }
-        for (b, d) in &data { self.dev.write_block(*b, d)?; }
+        write_all(&mut self.dev, data.iter().map(|(b, d)| (*b, &d[..])))?;
         let cap = (self.sb.journal_blocks as usize).saturating_sub(1).min(JOURNAL_TX_MAX);
         if cap == 0 {
             // v1 is legacy and has no atomic metadata journal.
             self.stats.unjournaled += 1;
             if !data.is_empty() { self.dev.flush()?; }
-            for (b, d) in &tx { self.dev.write_block(*b, d)?; }
+            write_all(&mut self.dev, tx.iter().map(|(b, d)| (*b, &d[..])))?;
             return self.dev.flush();
         }
         debug_assert!(tx.len() <= cap);
         let js = self.sb.journal_start as u64;
         let mut crc = JournalSum::new();
-        for (i, (_, d)) in tx.iter().enumerate() {
-            self.dev.write_block(js + 1 + i as u64, d)?;
-            crc.update(d);
-        }
+        for d in tx.values() { crc.update(d); }
+        write_all(&mut self.dev, (js + 1..).zip(tx.values()).map(|(b, d)| (b, &d[..])))?;
         // Makes the new data and the staged metadata safe together: nothing refers to either before the header below.
         self.dev.flush()?;
         let mut h = vec![0u8; BLOCK];
@@ -1079,13 +1111,15 @@ impl<D: BlockDevice> AuraFs<D> {
         wr32(&mut h, 4092, hc);
         self.dev.write_block(js, &h)?;
         self.dev.flush()?;
-        for (b, d) in &tx { self.dev.write_block(*b, d)?; }
+        write_all(&mut self.dev, tx.iter().map(|(b, d)| (*b, &d[..])))?;
         self.dev.flush()?;
+        // The next flush will do for this, whichever comes. Until then a power cut may leave the header, and what it names:
+        // as it was, and to write it again changes nothing; or the next change's in its place, and then the sums are not
+        // those of the header. What it names is not written anywhere else before that change's own header is safe.
         wr32(&mut h, 20, 0);
         let hc = crc32(&h[..4092]);
         wr32(&mut h, 4092, hc);
         self.dev.write_block(js, &h)?;
-        self.dev.flush()?;
         self.stats.transactions += 1;
         self.stats.blocks += tx.len() as u64;
         Ok(())
@@ -1229,8 +1263,11 @@ impl<D: BlockDevice> AuraFs<D> {
         let mut out = room_for(n.size)?;
         let mut buf = vec![0u8; BLOCK];
         'outer: for e in &n.extents {
+            let mut said = 0;
             for b in e.start..e.start + e.len {
                 if out.len() as u64 >= n.size { break 'outer; }
+                if said == 0 { said = self.dev.will_read(u64::from(b), u64::from(e.start + e.len - b).min((n.size - out.len() as u64).div_ceil(BLOCK as u64))); }
+                said -= 1;
                 self.fetch(b as u64, &mut buf)?;
                 let take = (n.size as usize - out.len()).min(BLOCK);
                 out.extend_from_slice(&buf[..take]);
@@ -2911,13 +2948,13 @@ mod tests {
         let ino = base.resolve(&ALICE, path).unwrap();
         let old_extents = base.inode(ino).unwrap().extents;
         let base = base.into_device().into_bytes();
-        for stop in 1..=5 {
+        for stop in 1..=4 {
             let dev = WriteBack { stable: RamDisk::from_bytes(base.clone()), cached: BTreeMap::new(),
                 flushes: 0, fail_on: None, writes: 0 };
             let mut fs = AuraFs::mount(dev, 5).unwrap();
             fs.device().fail_on = Some(fs.device().flushes + stop);
             let result = fs.write_file(&ALICE, path, &new, false);
-            if stop <= 4 {
+            if stop <= 3 {
                 assert_eq!(result, Err(FsError::Io), "barrier {stop}");
                 let writes = fs.device().writes;
                 fs.device().fail_on = None;
@@ -2925,7 +2962,9 @@ mod tests {
                 assert_eq!(fs.device().writes, writes);
             } else {
                 assert_eq!(result, Ok(()));
-                assert!(fs.device().cached.is_empty());
+                // Only that the journal is done with is not safe yet: the next flush takes it along.
+                let js = u64::from(fs.sb.journal_start);
+                assert_eq!(fs.device().cached.keys().copied().collect::<Vec<_>>(), [js]);
                 assert_eq!(fs.journal_stats().unjournaled, 0);
             }
             let disk = fs.into_device().stable;
@@ -2935,7 +2974,8 @@ mod tests {
             }
             let mut fs = AuraFs::mount(disk, 6).unwrap();
             assert!(fs.check().unwrap().errors.is_empty());
-            assert_eq!(fs.replays(), u32::from((3..=4).contains(&stop)));
+            // (After the first, that the change of the mount itself was done with had not been made safe.)
+            assert_eq!(fs.replays(), u32::from(stop != 2));
             let want = if stop <= 2 { &old } else { &new };
             assert_eq!(&fs.read_file(&ALICE, path).unwrap(), want);
         }
@@ -3001,8 +3041,13 @@ mod tests {
             let mut fs = AuraFs::mount(dev, 7).unwrap();
             if pending {
                 // Keep the committed journal, but lose the incomplete home write.
-                fs.device().fail_on = Some(fs.device().flushes + 4);
+                fs.device().fail_on = Some(fs.device().flushes + 3);
                 assert_eq!(fs.write_file(&ALICE, "/home/alice/notes.md", b"replacement", false), Err(FsError::Io));
+            } else {
+                // With nothing to write, one flush: what the last change left to do.
+                let (writes, flushes) = (fs.device().writes, fs.device().flushes);
+                fs.sync().unwrap();
+                assert_eq!((fs.device().writes, fs.device().flushes), (writes, flushes + 1));
             }
             let mut raw = fs.into_device().stable;
             let anchor = raw.data[BLOCK..2 * BLOCK].to_vec();

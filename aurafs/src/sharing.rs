@@ -1040,11 +1040,11 @@ mod tests {
         fs.write_file(&ADMIN, "/public/base", &data, false).unwrap();
         let id = fs.snapshot_create(&ADMIN).unwrap();
         let base = fs.into_device();
-        for passed in 0..=4 {
+        for passed in 0..=3 {
             let mut fs = AuraFs::mount(Buffered { stable: base.clone(), pending: BTreeMap::new(), remaining: usize::MAX }, 10).unwrap();
             fs.device().remaining = passed;
             let op = fs.reflink(&ADMIN, "/public/base", "/public/clone");
-            if passed < 4 {
+            if passed < 3 {
                 assert_eq!(op, Err(FsError::Io));
                 assert_eq!(fs.snapshot_create(&ADMIN), Err(FsError::Io));
             } else { assert_eq!(op, Ok(())); }

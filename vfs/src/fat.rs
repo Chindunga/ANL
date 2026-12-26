@@ -16,7 +16,7 @@
 //! * Names are matched case-insensitively, as on every FAT implementation.
 //!   New names that fit 8.3 get a short entry only (with the NT lower-case
 //!   flags); everything else gets long-name entries plus a `BASIS~N` alias.
-use crate::{Entry, FsError, Result, Sectors, Volume, SECTOR};
+use crate::{Entry, FsError, Result, Sectors, Volume, PIECE, SECTOR};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -594,9 +594,11 @@ impl<S: Sectors> Fat<S> {
         let chain = self.alloc(n)?;
         let mut i = 0;
         while i < chain.len() {
-            // Write runs of consecutive clusters in one request.
+            // Write runs of consecutive clusters in one request, up to where a block of the disk ends: the next begins with
+            // a whole one then.
             let mut j = i + 1;
-            while j < chain.len() && chain[j] == chain[j - 1] + 1 && j - i < 32 { j += 1; }
+            let most = PIECE - (self.clus_sec(chain[i]) * self.bps as u64 % aurafs::BLOCK as u64) as usize;
+            while j < chain.len() && chain[j] == chain[j - 1] + 1 && (j - i + 1) * cb <= most { j += 1; }
             let (a, b) = (i * cb, (j * cb).min(data.len()));
             let mut buf = data[a..b].to_vec();
             buf.resize((j - i) * cb, 0);
@@ -612,11 +614,16 @@ impl<S: Sectors> Fat<S> {
     fn settle(&mut self) -> Result<()> { self.put_fat()?; self.dev.flush() }
 
     fn put_fat(&mut self) -> Result<()> {
-        for s in core::mem::take(&mut self.dirty) {
-            let b = self.fat[&s].clone();
+        let mut dirty = core::mem::take(&mut self.dirty);
+        while let Some(s) = dirty.pop_first() {
+            // Sectors beside each other go in one request.
+            let mut b = self.fat[&s].clone();
+            let mut n = 1;
+            while b.len() < PIECE && dirty.remove(&(s + n)) { b.extend_from_slice(&self.fat[&(s + n)]); n += 1; }
             for k in 0..self.nfats as u64 {
                 let sec = self.reserved + k * self.fat_sz + s;
-                if let Err(e) = self.wr(sec, &b) { self.dirty.insert(s); return Err(e); }
+                // (They are to be written yet, and those that were not come to.)
+                if let Err(e) = self.wr(sec, &b) { self.dirty = dirty; self.dirty.extend(s..s + n); return Err(e); }
             }
         }
         Ok(())
@@ -696,7 +703,7 @@ impl<S: Sectors> Fat<S> {
         let mut i = 0;
         while i < chain.len() && out.len() < size {
             let mut j = i + 1;
-            while j < chain.len() && chain[j] == chain[j - 1] + 1 && j - i < 32 && (j - i) * cb < size - out.len() { j += 1; }
+            while j < chain.len() && chain[j] == chain[j - 1] + 1 && (j - i) * cb < PIECE.min(size - out.len()) { j += 1; }
             let mut buf = vec![0u8; (j - i) * cb];
             let s = self.clus_sec(chain[i]);
             self.rd(s, &mut buf)?;

@@ -53,8 +53,16 @@ impl Disk {
 impl BlockDevice for Dev {
     fn block_count(&self) -> u64 { each!(self, d => d.block_count()) }
     fn read_block(&mut self, n: u64, b: &mut [u8]) -> Result<(), aurafs::FsError> { each!(self, d => d.read_block(n, b)) }
-    fn write_block(&mut self, n: u64, b: &[u8]) -> Result<(), aurafs::FsError> { each!(self, d => d.write_block(n, b)) }
-    fn flush(&mut self) -> Result<(), aurafs::FsError> { each!(self, d => d.flush()) }
+    fn write_block(&mut self, n: u64, b: &[u8]) -> Result<(), aurafs::FsError> { self.write_run(n, &[b]) }
+    fn write_run(&mut self, n: u64, b: &[&[u8]]) -> Result<(), aurafs::FsError> {
+        DEV_WRITES.fetch_add(1, Ordering::Relaxed);
+        DEV_WRITTEN.fetch_add(b.len() as u64, Ordering::Relaxed);
+        each!(self, d => d.write_run(n, b))
+    }
+    fn flush(&mut self) -> Result<(), aurafs::FsError> {
+        DEV_FLUSHES.fetch_add(1, Ordering::Relaxed);
+        each!(self, d => d.flush())
+    }
     fn max_run(&self) -> usize { each!(self, d => d.max_run()) }
     fn discard(&mut self, n: u64, count: u64) -> Result<(), aurafs::FsError> { each!(self, d => d.discard(n, count)) }
     fn health(&mut self) -> Option<Vec<String>> {
@@ -81,6 +89,12 @@ pub(crate) static BC_AHEAD_USED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BC_BLOCKS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) static BC_DEV_READS: AtomicU64 = AtomicU64::new(0);
+
+/// Write requests to all disks, the blocks in them, and flushes, for `mem_stat` (ABI 1.34).
+static DEV_WRITES: AtomicU64 = AtomicU64::new(0);
+static DEV_WRITTEN: AtomicU64 = AtomicU64::new(0);
+static DEV_FLUSHES: AtomicU64 = AtomicU64::new(0);
+pub fn dev_write_stats() -> [u64; 3] { [&DEV_WRITES, &DEV_WRITTEN, &DEV_FLUSHES].map(|c| c.load(Ordering::Relaxed)) }
 
 /// The block cache's capacity, in blocks, from free kernel memory: an eighth of what is free, between 64 blocks
 /// (256 KiB) and 8192 (32 MiB). It shrinks as programs take memory and grows back when they let it go.
@@ -128,15 +142,25 @@ impl BlockDevice for Disk {
             None => self.dev.read_blocks(n, &mut b[..aurafs::BLOCK]),
         }
     }
-    fn write_block(&mut self, n: u64, b: &[u8]) -> Result<(), aurafs::FsError> {
-        if b.len() < aurafs::BLOCK || n >= self.block_count() { return Err(aurafs::FsError::Io); }
+    fn write_block(&mut self, n: u64, b: &[u8]) -> Result<(), aurafs::FsError> { self.write_run(n, &[b]) }
+    fn write_run(&mut self, n: u64, b: &[&[u8]]) -> Result<(), aurafs::FsError> {
+        if b.iter().any(|b| b.len() < aurafs::BLOCK) || n.checked_add(b.len() as u64).is_none_or(|end| end > self.block_count()) { return Err(aurafs::FsError::Io); }
         let io = telemetry::BlockIo::begin(!matches!(self.dev, Dev::Ram(_)));
         match self.cache.as_mut() {
             Some(c) => c.write(&mut self.dev, n, b)?,
-            None => self.dev.write_block(n, b)?,
+            None => self.dev.write_run(n, b)?,
         }
-        io.complete(aurafs::BLOCK, true);
+        io.complete(b.len() * aurafs::BLOCK, true);
         Ok(())
+    }
+    fn max_run(&self) -> usize { self.dev.max_run() }
+    fn will_read(&mut self, n: u64, count: u64) -> u64 {
+        let Some(c) = self.cache.as_mut() else { return count.max(1) };
+        let (before, len) = (c.stats, c.len());
+        c.set_capacity(bcache_target());
+        let took = c.will_read(&mut self.dev, n, count);
+        bcache_report(before, c.stats, len, c.len());
+        took
     }
     fn flush(&mut self) -> Result<(), aurafs::FsError> {
         let _io = telemetry::BlockIo::begin(!matches!(self.dev, Dev::Ram(_)));
@@ -299,6 +323,8 @@ impl vfs::Sectors for Raw {
     fn restart(&mut self) -> bool { self.0.invalidate(); self.0.inner.restart() }
     fn discard_sectors(&mut self, lba: u64, count: u64) -> aurafs::Result<()> { self.0.discard_sectors(lba, count) }
     fn health(&mut self) -> Option<Vec<String>> { self.0.inner.health() }
+    fn will_read_sectors(&mut self, lba: u64, count: u64) -> u64 { self.0.will_read_sectors(lba, count) }
+    fn max_sectors(&self) -> usize { self.0.max_sectors() }
 }
 
 /// A swap partition the kernel claimed at boot. Sector 0 is a header ("AURASWAP"); after 8 sectors come fixed

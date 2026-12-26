@@ -27,6 +27,8 @@ pub(crate) struct Fresh {
     next: Vec<Extent>,
     /// What does not fill a block yet, or fills the last one: which that is, is only known at the end.
     rest: Vec<u8>,
+    /// Blocks ready to be written: those beside each other go in one request.
+    ready: Vec<(u64, Vec<u8>)>,
     /// The tag of the block before.
     before: [u8; aurora_crypto::aead::TAG],
     /// If it gets sums: its stamp, and those of the last block written.
@@ -128,7 +130,7 @@ impl<D: BlockDevice> AuraFs<D> {
 
     fn blank(&mut self, ino: u32, made: bool, p: &Plan) -> Fresh {
         let stamp = (p.key.is_none() && self.sums_files()).then(|| self.new_stamp());
-        Fresh { stamp, sums: 0, ino, owner: p.owner, made, key: p.key, extents: Vec::new(), next: Vec::new(), rest: Vec::new(), before: sealed::START, size: 0, old: p.old, has: 0, tail: None, leaves: 0, expect: 0 }
+        Fresh { stamp, sums: 0, ino, owner: p.owner, made, key: p.key, extents: Vec::new(), next: Vec::new(), rest: Vec::new(), ready: Vec::new(), before: sealed::START, size: 0, old: p.old, has: 0, tail: None, leaves: 0, expect: 0 }
     }
 
     fn plan(&mut self, c: &Cred, path: &str) -> Result<Plan> {
@@ -165,7 +167,7 @@ impl<D: BlockDevice> AuraFs<D> {
             f.rest.extend_from_slice(now);
             data = later;
             // A full one stays until more comes.
-            if data.is_empty() { return Ok(()); }
+            if data.is_empty() { return self.send(f); }
             self.write_rest(f, data.len().div_ceil(unit) as u64 + 1, false)?;
         }
     }
@@ -173,6 +175,7 @@ impl<D: BlockDevice> AuraFs<D> {
     /// The last block. A sealed file that is empty has one, too.
     fn end(&mut self, f: &mut Fresh) -> Result<()> {
         if !f.rest.is_empty() || f.key.is_some() { self.write_rest(f, 1, true)?; }
+        self.send(f)?;
         // Nothing else has a block that was kept for this.
         for e in core::mem::take(&mut f.next) { self.kept.remove(&e); }
         Ok(())
@@ -205,7 +208,13 @@ impl<D: BlockDevice> AuraFs<D> {
         };
         b[..body.len()].copy_from_slice(&body);
         f.rest.clear();
-        self.dev.write_block(u64::from(at), &b)
+        f.ready.push((u64::from(at), b));
+        if f.ready.len() >= RUN_MAX { self.send(f) } else { Ok(()) }
+    }
+    fn send(&mut self, f: &mut Fresh) -> Result<()> {
+        write_all(&mut self.dev, f.ready.iter().map(|(at, b)| (*at, &b[..])))?;
+        f.ready.clear();
+        Ok(())
     }
 
     /// Finds room for `need` blocks or, where there is more in one piece, for as many as there are already.

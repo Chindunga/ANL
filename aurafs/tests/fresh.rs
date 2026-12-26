@@ -142,8 +142,8 @@ fn random_changes_meanwhile() {
                         // The key changes; not always for all files at once, and the disk may be too full.
                         if keys.before.is_none() {
                             nr += 1;
-                            fs.rekey_begin(1000, [nr; 32]).expect(&at);
-                            keys = Keys { now: [nr; 32], before: Some(keys.now) };
+                            // (It does not begin when a second version of the longest file has no room.)
+                            match fs.rekey_begin(1000, [nr; 32]) { Ok(_) => keys = Keys { now: [nr; 32], before: Some(keys.now) }, Err(FsError::NoSpace) => {} Err(e) => panic!("{at}: {e:?}") }
                         }
                         if d.roll(2) == 0 && fs.rekey_rest(1000).expect(&at).1 == 0 { fs.rekey_end(1000); keys.before = None; }
                         assert_eq!(fs.key_of(1000), Some(keys), "{at}");

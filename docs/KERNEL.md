@@ -487,8 +487,10 @@ Limits: jitter under emulation depends on the host, and there is no entropy esti
 Every disk except a RAM volume has a block cache in front of it (`aurafs::cache`, host-tested on its own and under a file system):
 
 - **Writes:** they go through to the device at once and update a cached copy, so the file system's ordering and flushes mean what they did before, and a crash loses nothing the cache held. A block nobody has read is not brought in by a write, so the journal and swap partitions do not push out what readers use.
-- **Read-ahead:** reads going forward double a read-ahead window on each miss, up to 64 blocks (256 KiB). A random read resets the window to one block. Read-ahead blocks evicted unused halve it. A run never takes more than a quarter of the cache.
-- **Eviction:** the least recently used block goes first.
+- **Requests:** blocks beside each other are written in one request, up to 32 blocks (128 KiB) with the storage drivers. The file systems gather them: file data, the journal, the tables of FAT and exFAT, the swap area.
+- **Read-ahead:** the cache follows eight readers at once. Each has a window that doubles with each miss going forward, up to 64 blocks (256 KiB), so two files read in turn both keep theirs, and small files side by side are read as one run. A read elsewhere starts a new window with one block. Blocks read ahead and evicted unused make the windows smaller for all. A run never takes more than a quarter of the cache.
+- **Hints:** a file system that knows what it reads next says so (`will_read`): a file's piece, or the part of it that a program asked for. Those blocks come in one request for each run, without a window having to grow.
+- **Eviction:** new blocks are in one list, and those used again in another, which may have up to three quarters of the cache. The oldest new block goes first, so a long file read through once does not push out what is in use all the time. Numbers of blocks that went lately are kept: one that comes back goes to the second list at once.
 - **Size:** the capacity follows free kernel memory, an eighth of it, between 256 KiB and 32 MiB. It is checked on every read, so the cache shrinks as programs take memory.
 - **Multi-block reads:** AHCI and NVMe (through their ring-3 drivers) read up to 32 blocks (128 KiB) in one command, NVMe within the controller's largest transfer, and IDE up to 16 in one PIO command.
 - **After S3:** the cache is cleared when a disk restarts.
@@ -499,6 +501,8 @@ Every disk except a RAM volume has a block cache in front of it (`aurafs::cache`
 - 226 device requests.
 
 A file read a second time came entirely from memory.
+
+Selectors 37 to 39 (ABI 1.34) count write requests to all disks, the blocks in them, and flushes. `perfbase` prints them for its four copies of a file. What usual work costs is counted on the host, with limits that fail the test: `aurafs/tests/io_cost.rs` for AuraFS and `vfs/src/tests_cost.rs` for FAT, exFAT and ext4. See [PERFORMANCE.md](PERFORMANCE.md), "Requests to the disk".
 
 Limits: IDE reads at most 16 blocks in one command, so a long read-ahead takes several.
 

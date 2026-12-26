@@ -21,6 +21,14 @@ impl<S: Sectors> BlockDevice for SectorBlocks<S> {
     fn block_count(&self) -> u64 { self.0.sector_count() / PER }
     fn read_block(&mut self, n: u64, buf: &mut [u8]) -> Result<()> { self.0.read_sectors(n * PER, &mut buf[..aurafs::BLOCK]) }
     fn write_block(&mut self, n: u64, buf: &[u8]) -> Result<()> { self.0.write_sectors(n * PER, &buf[..aurafs::BLOCK]) }
+    fn write_run(&mut self, n: u64, blocks: &[&[u8]]) -> Result<()> {
+        if let [one] = blocks { return self.write_block(n, one); }
+        let mut all = Vec::with_capacity(blocks.len() * aurafs::BLOCK);
+        for b in blocks { all.extend_from_slice(&b[..aurafs::BLOCK]); }
+        self.0.write_sectors(n * PER, &all)
+    }
+    fn max_run(&self) -> usize { (self.0.max_sectors() / PER as usize).max(1) }
+    fn will_read(&mut self, n: u64, count: u64) -> u64 { (self.0.will_read_sectors(n * PER, count * PER) / PER).max(1) }
     fn flush(&mut self) -> Result<()> { self.0.flush() }
     fn discard(&mut self, n: u64, count: u64) -> Result<()> { self.0.discard_sectors(n * PER, count * PER) }
 }
@@ -42,6 +50,9 @@ impl<S: Sectors> BlockDevice for Dev<S> {
     fn block_count(&self) -> u64 { match self { Dev::Plain(d) => d.block_count(), Dev::Sealed(d) => d.block_count() } }
     fn read_block(&mut self, n: u64, b: &mut [u8]) -> Result<()> { match self { Dev::Plain(d) => d.read_block(n, b), Dev::Sealed(d) => d.read_block(n, b) } }
     fn write_block(&mut self, n: u64, b: &[u8]) -> Result<()> { match self { Dev::Plain(d) => d.write_block(n, b), Dev::Sealed(d) => d.write_block(n, b) } }
+    fn write_run(&mut self, n: u64, b: &[&[u8]]) -> Result<()> { match self { Dev::Plain(d) => d.write_run(n, b), Dev::Sealed(d) => d.write_run(n, b) } }
+    fn max_run(&self) -> usize { match self { Dev::Plain(d) => d.max_run(), Dev::Sealed(d) => d.max_run() } }
+    fn will_read(&mut self, n: u64, count: u64) -> u64 { match self { Dev::Plain(d) => d.will_read(n, count), Dev::Sealed(d) => d.will_read(n, count) } }
     fn flush(&mut self) -> Result<()> { match self { Dev::Plain(d) => d.flush(), Dev::Sealed(d) => d.flush() } }
     /// Not on an encrypted disk: discarded blocks would show which parts of it are in use.
     fn discard(&mut self, n: u64, count: u64) -> Result<()> { match self { Dev::Plain(d) => d.discard(n, count), Dev::Sealed(_) => Err(FsError::Unsupported) } }

@@ -767,10 +767,16 @@ impl<S: Sectors> Volume for ExFat<S> {
 }
 impl<S: Sectors> ExFat<S> {
     fn put_bitmap(&mut self) -> Result<()> {
-        let secs: Vec<usize> = core::mem::take(&mut self.dirty).into_iter().collect();
+        let dirty = core::mem::take(&mut self.dirty);
+        let r = self.put_bits(&dirty);
+        // (All of them are to be written yet: which were, is not known.)
+        if r.is_err() { self.dirty.extend(dirty); }
+        r
+    }
+    fn put_bits(&mut self, secs: &BTreeSet<usize>) -> Result<()> {
         let cl = self.clusters_of(Chain { len: self.bitmap_chain.len, ..self.bitmap_chain })?;
         let per = (self.csize() / self.bps) as usize;
-        for s in secs {
+        for &s in secs {
             let start = s * self.bps as usize;
             if start >= self.bitmap.len() { continue; }
             let mut chunk = self.bitmap[start..(start + self.bps as usize).min(self.bitmap.len())].to_vec();

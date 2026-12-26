@@ -81,6 +81,10 @@ pub trait Sectors {
     fn discard_sectors(&mut self, _lba: u64, _count: u64) -> Result<()> { Err(FsError::Unsupported) }
     /// See [`BlockDevice::health`].
     fn health(&mut self) -> Option<Vec<String>> { None }
+    /// Sectors `lba..lba + count` will be read next; see [`BlockDevice::will_read`]. Answers how many it took note of.
+    fn will_read_sectors(&mut self, _lba: u64, count: u64) -> u64 { count.max(1) }
+    /// Most sectors that one transfer moves in one request, for who would gather more.
+    fn max_sectors(&self) -> usize { 8 }
 }
 
 /// 512-byte sector view of a 4 KiB [`BlockDevice`], with a one-block cache.
@@ -97,16 +101,24 @@ impl<B: BlockDevice> Blocks<B> {
 }
 
 const PER: u64 = (aurafs::BLOCK / SECTOR) as u64;
+/// Most blocks in one request, whatever the device would take.
+const RUN_MAX: usize = 64;
+/// How much of a file or a table is read or written at once, in bytes: what the storage drivers move in one request.
+const PIECE: usize = 128 << 10;
 
 impl<B: BlockDevice> Sectors for Blocks<B> {
     fn sector_count(&self) -> u64 { self.inner.block_count() * PER }
     fn read_sectors(&mut self, lba: u64, out: &mut [u8]) -> Result<()> {
         if out.len() % SECTOR != 0 || lba + (out.len() / SECTOR) as u64 > self.sector_count() { return Err(FsError::Io); }
-        let mut done = 0;
+        let end = (lba + (out.len() / SECTOR) as u64).div_ceil(PER);
+        let (mut done, mut said) = (0, 0);
         while done < out.len() {
             let s = lba + (done / SECTOR) as u64;
             let (b, o) = (s / PER, (s % PER) as usize * SECTOR);
             let n = (aurafs::BLOCK - o).min(out.len() - done);
+            // (One block is no more than what reading it says.)
+            if said == 0 { said = if self.cached == Some(b) || b + 1 == end { 1 } else { self.inner.will_read(b, end - b).max(1) }; }
+            said -= 1;
             self.load(b)?;
             out[done..done + n].copy_from_slice(&self.buf[o..o + n]);
             done += n;
@@ -119,6 +131,15 @@ impl<B: BlockDevice> Sectors for Blocks<B> {
         while done < data.len() {
             let s = lba + (done / SECTOR) as u64;
             let (b, o) = (s / PER, (s % PER) as usize * SECTOR);
+            let whole = if o == 0 { ((data.len() - done) / aurafs::BLOCK).min(self.inner.max_run()).min(RUN_MAX) } else { 0 };
+            if whole > 1 {
+                // Whole blocks go in one request.
+                if self.cached.is_some_and(|c| (b..b + whole as u64).contains(&c)) { self.cached = None; }
+                let run = &data[done..done + whole * aurafs::BLOCK];
+                self.inner.write_run(b, &run.chunks_exact(aurafs::BLOCK).collect::<Vec<_>>())?;
+                done += run.len();
+                continue;
+            }
             let n = (aurafs::BLOCK - o).min(data.len() - done);
             if n < aurafs::BLOCK { self.load(b)?; } else { self.cached = Some(b); }
             self.buf[o..o + n].copy_from_slice(&data[done..done + n]);
@@ -137,6 +158,12 @@ impl<B: BlockDevice> Sectors for Blocks<B> {
         self.inner.discard(first, end - first)
     }
     fn health(&mut self) -> Option<Vec<String>> { self.inner.health() }
+    fn will_read_sectors(&mut self, lba: u64, count: u64) -> u64 {
+        let (first, end) = (lba / PER, lba.saturating_add(count).div_ceil(PER));
+        let took = first + self.inner.will_read(first, end.saturating_sub(first));
+        (took * PER).saturating_sub(lba).max(1)
+    }
+    fn max_sectors(&self) -> usize { self.inner.max_run().max(1) * PER as usize }
 }
 
 /// A disk shared by several partitions (each mount holds a clone).
@@ -151,6 +178,8 @@ impl<S: Sectors> Sectors for Shared<S> {
     fn restart(&mut self) -> bool { self.0.borrow_mut().restart() }
     fn discard_sectors(&mut self, lba: u64, count: u64) -> Result<()> { self.0.borrow_mut().discard_sectors(lba, count) }
     fn health(&mut self) -> Option<Vec<String>> { self.0.borrow_mut().health() }
+    fn will_read_sectors(&mut self, lba: u64, count: u64) -> u64 { self.0.borrow_mut().will_read_sectors(lba, count) }
+    fn max_sectors(&self) -> usize { self.0.borrow().max_sectors() }
 }
 
 /// A partition: sectors `start..start + count` of the disk below.
@@ -180,6 +209,11 @@ impl<S: Sectors> Sectors for Partition<S> {
         let at = self.at(lba, count)?;
         self.disk.discard_sectors(at, count)
     }
+    fn will_read_sectors(&mut self, lba: u64, count: u64) -> u64 {
+        let count = count.min(self.count.saturating_sub(lba));
+        self.at(lba, count).map_or(count.max(1), |at| self.disk.will_read_sectors(at, count))
+    }
+    fn max_sectors(&self) -> usize { self.disk.max_sectors() }
 }
 
 /// In-memory sectors (tests, host tools).
@@ -970,6 +1004,8 @@ mod tests_fs;
 mod tests_model;
 #[cfg(test)]
 mod tests_cut;
+#[cfg(test)]
+mod tests_cost;
 #[cfg(test)]
 mod tests_parts;
 #[cfg(test)]

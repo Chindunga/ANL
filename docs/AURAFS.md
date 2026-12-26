@@ -157,8 +157,14 @@ allocated, in range, and not shared between inodes.
    same data (at 28; 0 in a header written before 2026-12-25), the n home
    block numbers (8 bytes each from 32), and a CRC-32 of the header (at 4092).
 4. The metadata blocks are written to their home locations and flushed.
-5. The header is rewritten with the committed flag 0 and flushed before
-   the journal can be reused.
+5. The header is rewritten with the committed flag 0. It has no flush of its
+   own (since 2026-12-26): the next one will do, at the latest that of step 2
+   of the next change. A cut before it leaves the old header, and what it
+   names is written once more, as it already was; or the next change's blocks
+   are in the journal by then, and the header's sums do not fit them.
+
+Blocks beside each other go to the disk in one request in steps 1, 2 and 4.
+With nothing changed, a commit is only a flush.
 
 On mount, a valid committed journal can be replayed (steps 4 and 5). This
 preserves the old or new file under the tested whole-block and flush model.

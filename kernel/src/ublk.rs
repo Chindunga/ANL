@@ -98,9 +98,9 @@ impl UserBlock {
     /// The entry of the driver's disk table this disk is.
     pub fn index(&self) -> u32 { self.index }
 
-    /// Posts one request and waits for it. `put` fills the data area first; `take` reads it after success
+    /// Posts one request and waits for it. `put`, whole blocks, fills the data area first; `take` reads it after success
     /// (with the result word). Both run under the grant lock.
-    fn request(&self, op: u32, lba: u64, count: u64, put: Option<&[u8]>, take: Option<&mut dyn FnMut(u64, u32)>) -> Result<(), FsError> {
+    fn request(&self, op: u32, lba: u64, count: u64, put: Option<&[&[u8]]>, take: Option<&mut dyn FnMut(u64, u32)>) -> Result<(), FsError> {
         let Some(_one) = IO.try_lock() else { return Err(FsError::Busy) };
         // A machine with one CPU runs the driver only when the timer can preempt this wait.
         if !x86_64::instructions::interrupts::are_enabled() && crate::smp::online() < 2 { return Err(FsError::Io); }
@@ -133,7 +133,7 @@ impl UserBlock {
     }
 
     /// Posts the request once and waits for the answer.
-    fn once(&self, op: u32, lba: u64, count: u64, put: Option<&[u8]>, take: &mut Option<&mut dyn FnMut(u64, u32)>) -> Attempt {
+    fn once(&self, op: u32, lba: u64, count: u64, put: Option<&[&[u8]]>, take: &mut Option<&mut dyn FnMut(u64, u32)>) -> Attempt {
         let posted = crate::udrv::blk_with(self.bdf, |b, pid| {
             let seq = rd32(b, O_SEQ);
             if rd32(b, O_DONE) != seq { return Err(pid); } // an earlier request that timed out is still running
@@ -142,7 +142,7 @@ impl UserBlock {
             wr64(b, O_LBA, lba);
             wr64(b, O_COUNT, count);
             wr32(b, O_STATUS, u32::MAX);
-            if let Some(d) = put { mmio::put(b, DATA_AT, &d[..d.len().min(DATA_BYTES)]); }
+            for (i, d) in put.unwrap_or(&[]).iter().take(DATA_BLOCKS).enumerate() { mmio::put(b, DATA_AT + i * BLOCK, &d[..BLOCK]); }
             fence(Ordering::SeqCst);
             let next = seq.wrapping_add(1);
             wr32(b, O_SEQ, next);
@@ -262,9 +262,12 @@ impl BlockDevice for UserBlock {
         self.read_blocks(n, &mut buf[..BLOCK])
     }
     fn write_block(&mut self, n: u64, buf: &[u8]) -> Result<(), FsError> {
-        if buf.len() < BLOCK { return Err(FsError::Io); }
-        self.check(n, 1)?;
-        self.request(OP_WRITE, n, 1, Some(&buf[..BLOCK]), None)
+        self.write_run(n, &[buf])
+    }
+    fn write_run(&mut self, n: u64, blocks: &[&[u8]]) -> Result<(), FsError> {
+        if blocks.len() > self.max || blocks.iter().any(|b| b.len() < BLOCK) { return Err(FsError::Io); }
+        self.check(n, blocks.len() as u64)?;
+        self.request(OP_WRITE, n, blocks.len() as u64, Some(blocks), None)
     }
     fn flush(&mut self) -> Result<(), FsError> { self.request(OP_FLUSH, 0, 0, None, None) }
     fn max_run(&self) -> usize { self.max }

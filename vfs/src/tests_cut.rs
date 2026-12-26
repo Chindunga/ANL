@@ -238,3 +238,42 @@ fn an_ext4_change_whose_write_fails_is_whole_or_undone() {
     std::fs::remove_file(&p).unwrap();
     assert!(o.status.success(), "{}", std::string::String::from_utf8_lossy(&o.stdout));
 }
+
+/// The same on FAT and exFAT, where what a failed write leaves are clusters nothing uses at worst; and all that was not
+/// written then is written by the next change.
+#[test]
+fn a_fat_change_whose_write_fails_is_whole_or_undone_and_made_up_for() {
+    for (kind, mk) in [("fat", "mkfs.fat -F 16 -s 2"), ("fat", "mkfs.fat -F 32 -s 1"), ("exfat", "mkfs.exfat -c 512")] {
+        let p = std::path::PathBuf::from(crate::tests_fs::tmp("fault-fat"));
+        let f = p.display();
+        if !Command::new("sh").arg("-c").arg(format!("rm -f {f}; truncate -s 36M {f} && {mk} {f} >/dev/null 2>&1")).status().unwrap().success() { std::eprintln!("{mk}: not here"); continue; }
+        let d = Faulty { disk: Arc::new(Mutex::new(std::fs::read(&p).unwrap())), left: Arc::default() };
+        let open = || -> Box<dyn Volume> { if kind == "exfat" { Box::new(exfat::ExFat::mount(d.clone(), false).unwrap()) } else { Box::new(fat::Fat::mount(d.clone(), false).unwrap()) } };
+        let mut v = open();
+        // The free room is in many places, so that the file's clusters are here and there in the table.
+        for i in 0..70 { v.write(&format!("/k{i}"), &[7; 200_000], false).unwrap(); v.write(&format!("/g{i}"), &[8; 100_000], false).unwrap(); }
+        for i in 0..70 { v.remove(&format!("/g{i}")).unwrap(); }
+        v.write("/a", &[1; 1_200_000], false).unwrap();
+        v.write("/b", b"other", false).unwrap();
+        for n in 0.. {
+            let (old, new) = (v.read("/a").unwrap(), vec![n as u8; 1_200_000 + n as usize]);
+            *d.left.lock().unwrap() = Some(n);
+            let r = v.write("/a", &new, false);
+            let done = d.left.lock().unwrap().take() != Some(0);
+            let is = v.read("/a").unwrap();
+            assert!(is == new || r.is_err() && is == old, "{mk}: write {n} failed: {r:?}, {} bytes", is.len());
+            v.write("/b", &new[..1000], false).unwrap();
+            v.sync().unwrap();
+            // As it is on the disk.
+            let mut w = open();
+            assert!(w.read("/a").unwrap() == is && w.read("/b").unwrap() == new[..1000], "{mk}: write {n} failed");
+            // (An entry whose write failed may point to the new clusters or not: they are not given to anything else.)
+            let wrong: Vec<String> = w.check().unwrap().into_iter().filter(|l| !["belongs to no file", "belong to no file", "free count", "belong to nothing"].iter().any(|k| l.contains(k))).collect();
+            assert!(wrong.is_empty(), "{mk}: write {n} failed: {wrong:?}");
+            assert!(w.check().unwrap() == v.check().unwrap(), "{mk}: write {n} failed: not all of the table was made up for");
+            if r.is_ok() && done { break; }
+            assert!(n < 400);
+        }
+        std::fs::remove_file(&p).unwrap();
+    }
+}

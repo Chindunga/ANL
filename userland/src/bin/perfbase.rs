@@ -297,7 +297,8 @@ fn files(per_us: u64) -> u64 {
     let mut copy = [0u8; 200];
     copy[..p].copy_from_slice(&path[..p]);
     copy[p..p + 2].copy_from_slice(b".c");
-    let c0 = tsc();
+    let wrote = || [sysabi::STAT_DEV_WRITES, sysabi::STAT_DEV_WRITTEN, sysabi::STAT_DEV_FLUSHES].map(mem_stat);
+    let (w0, c0) = (wrote(), tsc());
     let mut copied = 0u64;
     for _ in 0..4 {
         let n = call_text(0x1A, &[&path[..p], &copy[..p + 2]], req, &mut r);
@@ -310,6 +311,9 @@ fn files(per_us: u64) -> u64 {
     // Removal time is included; it is small next to the write.
     let us = ((tsc() - c0) / per_us).max(1);
     if copied > 0 { Line::new().s("perf: file.copy ").u(copied * 1000 / us).s(" KB/s").say(); }
+    // (Other programs may write too.)
+    let w1 = wrote();
+    Line::new().s("perfbase: the four copies took ").u(w1[0] - w0[0]).s(" write requests with ").u(w1[1] - w0[1]).s(" blocks, and ").u(w1[2] - w0[2]).s(" flushes").say();
     // fsync: a 4000-byte save, then `sync` (every volume flushed to its disk); the median of 9 syncs.
     let mut v = [0u64; 9];
     for x in v.iter_mut() {
