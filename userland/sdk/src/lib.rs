@@ -9,7 +9,8 @@
 //! `Errno::NoSys` and the rest works (see [`appkit::compat`]).
 #![no_std]
 extern crate alloc;
-use aurora_userland::sysabi::{self, Errno};
+use aurora_userland::sysabi;
+pub use aurora_userland::sysabi::Errno;
 use aurora_userland::*;
 use alloc::string::String;
 use alloc::collections::VecDeque;
@@ -25,6 +26,26 @@ use gfx::canvas::Canvas;
 use gfx::text::{Face, Fonts};
 
 pub use aurora_userland::GrowHeap;
+/// `aurora_sdk::entry!(main);`: where the program starts, with `fn main() -> i32` (1.13; before, it came from `aurora_userland`).
+pub use aurora_userland::entry;
+
+/// From now on the app reaches the home folder and `more`, to change what is there only with `write`, and its own folders;
+/// the rest of `~/Library` and of the computer is closed to it, and so are other programs, drivers and, without `net`, the
+/// network (1.13). It can't be undone: for the start of an app that reads what strangers made and needs more than the
+/// `sandbox=app` of a package gives it. What the package may do still counts.
+pub fn keep_to(app: &str, more: &[&str], write: bool, net: bool) -> Result<(), Errno> {
+    let mode = sysabi::UNVEIL_READ | if write { sysabi::UNVEIL_WRITE } else { 0 };
+    let own = sysabi::UNVEIL_READ | sysabi::UNVEIL_WRITE;
+    let home = home();
+    unveil(&home, mode)?;
+    for p in more { unveil(p, mode)?; }
+    unveil(&alloc::format!("{}/Library", home.trim_end_matches('/')), 0)?;
+    unveil(&data_dir(app), own)?;
+    unveil(&prefs_dir(app), own)?;
+    unveil_lock()?;
+    let calls = sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_FILES | sysabi::ALLOW_IPC | if net { sysabi::ALLOW_NET } else { 0 };
+    restrict(calls, false).map(|_| ())
+}
 
 /// The app's memory: a heap that grows on demand (mapped as it is used, up to 32 MiB), so the program image
 /// stays small. Put `aurora_sdk::app_heap!();` at the top level of the app.
@@ -316,8 +337,18 @@ pub mod fs {
         let at = reply[..n].iter().position(|&b| b == 0).map_or(n, |z| z + 1);
         if reply[at..n].iter().all(|b| b.is_ascii_whitespace()) { Ok(()) } else if exists(path) { Err(Errno::Acces) } else { Err(Errno::NoEnt) }
     }
-    /// The shell's `drop` (docs/SYSCALLS.md).
+    /// The shell's `drop` and `nest` (docs/SYSCALLS.md).
     const DROP: u8 = 0x18;
+    const NEST: u8 = 0x15;
+
+    /// Makes a folder, in one that is there (1.13). `Errno::Exist`: there is something of that name.
+    pub fn make_folder(path: &str) -> Result<(), Errno> {
+        if exists(path) { return Err(Errno::Exist); }
+        let mut req = alloc::vec![NEST, 0];
+        req.extend_from_slice(path.as_bytes());
+        call_result(&req, &mut [0u8; 512])?;
+        if exists(path) { Ok(()) } else { Err(Errno::Acces) }
+    }
 
     /// A folder's entries.
     pub fn list(path: &str) -> Result<Vec<Entry>, Errno> {
@@ -333,6 +364,8 @@ pub mod net { pub use aurora_userland::{net_accept, net_close, net_listen, net_o
 /// The clock (1.6), which needs no permission.
 pub mod time {
     pub use appkit::time::{days_in_month, DateTime};
+    /// The time zones of the world: `zones::find("Asia/Tokyo")`, `zones::names()`, and how far one is ahead of UTC at a moment (1.13).
+    pub use gfx::intl::zones;
     /// Seconds since 1970, UTC. None on a machine without a clock.
     pub fn unix() -> Option<i64> { let t = aurora_userland::unix_time(); (t > 1_000_000_000 && !aurora_userland::sysabi::is_error(t)).then_some(t as i64) }
     /// Minutes the machine's clock is ahead of UTC (its time zone); 0 while that is not known, as before ABI 1.32.
@@ -342,7 +375,8 @@ pub mod time {
 }
 
 /// The app's own log (`~/Library/Logs/<app>.log`; `applog show <app>` in the Terminal reads it back).
-pub mod log { pub use aurora_userland::{applog as line, APPLOG_LINE_MAX}; }
+/// [`log::Line`] writes to the system's log instead, for whoever builds the app (1.13).
+pub mod log { pub use aurora_userland::{applog as line, Line, APPLOG_LINE_MAX}; }
 
 /// The home folder of the person running the app.
 pub fn home() -> String {

@@ -2325,6 +2325,7 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn pkg_remove(&mut self, name: &str) -> Result<String, String> { self.remove_app(name) }
     fn pkg_rollback(&mut self, name: &str) -> Result<String, String> { self.rollback_package(name) }
     fn start_app(&mut self, app: &str, file: &str) -> Result<(), String> { Session::start_app(self, app, file) }
+    fn opener(&mut self, ending: &str) -> Option<String> { Session::opener(self, ending) }
     fn package_at(&mut self, path: &str) -> Result<aurora_gfx::provider::PkgRow, String> { self.package_info(path) }
     fn user_name(&self) -> String { self.me.name.clone() }
     fn is_admin(&self) -> bool { self.me.admin }

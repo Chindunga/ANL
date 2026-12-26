@@ -1,0 +1,5 @@
+[package]
+name = "calculator-logic"
+version = "1.0.0"
+edition = "2021"
+description = "What the Calculator app works out: exact decimals and the reading of an expression"

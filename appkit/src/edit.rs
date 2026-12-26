@@ -243,6 +243,8 @@ impl Ui {
         let (at, whole) = (byte_at(text, caret), sel.unwrap_or((0, text.len())));
         let mut one = [0u8; 4];
         let (range, new) = match k {
+            // With nothing in it to copy, what is on the clipboard stays there.
+            Key::Ctrl('c' | 'x') if text.is_empty() => return false,
             Key::Ctrl('c') => { out.push(Action::Copy(String::from(&text[whole.0..whole.1]))); return false; }
             Key::Ctrl('a') => {
                 let all = Some((0, text.chars().count())).filter(|a| a.1 > 0);

@@ -350,6 +350,7 @@ calls! {
     69 mut keep(key: &str => String, value: &str => String) -> Result<(), String>;
     70 mut printers_found() -> PrinterSearch;
     71 mut printer_do(what: &str => String) -> Result<String, String>;
+    72 mut opener(ending: &str => String) -> Option<String>;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

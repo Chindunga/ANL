@@ -1,14 +1,13 @@
-//! A new SDK app: copy this file to `userland/sdk/src/bin/<name>.rs`, rename `Starter`, and see
-//! docs/SDK.md ("Build, package, run, debug"). It shows a field and a button that greets whoever is named.
+//! Starter: a field and a button that greets whoever is named. `aurora-dev new` begins an app with this file
+//! (docs/DEVELOPERS.md); docs/SDK.md says what else there is.
 #![no_std]
 #![no_main]
 extern crate alloc;
 use alloc::format;
 use aurora_sdk::appkit::ui::{Action, Column, Ui};
 use aurora_sdk::{App, Cx};
-use aurora_userland::*;
 aurora_sdk::app_heap!();
-entry!(main);
+aurora_sdk::entry!(main);
 
 const NAME: u16 = 1;
 const GREET: u16 = 2;

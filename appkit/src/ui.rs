@@ -149,6 +149,8 @@ pub struct Ui {
     now: u64,
     /// The last press: when, where, and how often in a row it was made there; and the characters it selected.
     presses: (u64, i32, i32, u8),
+    /// What was typed to find a row of a list, and when the last of it.
+    ahead: (String, u64),
     pub(crate) taken: (usize, usize),
     pub(crate) drags: crate::drag::Drags,
     /// The system shows an app's menus on the bar at the top of the screen.
@@ -158,10 +160,12 @@ pub struct Ui {
 /// Presses this close in time and place are a double or a triple click.
 const AGAIN_MS: u64 = 500;
 const AGAIN_PX: i32 = 4;
+/// Letters this close in time are one name that is looked for in a list.
+const AHEAD_MS: u64 = 1000;
 
 impl Ui {
     pub fn new(w: u32, h: u32, theme: Theme) -> Ui {
-        let mut u = Ui { widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), taken: (0, 0), drags: Default::default(), bar: false };
+        let mut u = Ui { widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), ahead: (String::new(), 0), taken: (0, 0), drags: Default::default(), bar: false };
         u.invalidate_all();
         u
     }
@@ -402,6 +406,19 @@ impl Ui {
                     Key::Home => Some(0),
                     Key::End => Some(n - 1),
                     Key::Enter => { if let Some(s) = cur { out.push(Action::Activated(id, s)); } return; }
+                    // The next row that begins with what is typed; the same letter again goes on to the next one with it.
+                    Key::Char(c) if !c.is_control() => {
+                        let (typed, at) = &mut self.ahead;
+                        if self.now.saturating_sub(*at) > AHEAD_MS { typed.clear(); }
+                        if typed.is_empty() && c == ' ' { return; }
+                        *at = self.now;
+                        typed.extend(c.to_lowercase());
+                        let same = typed.chars().all(|t| Some(t) == typed.chars().next());
+                        let begins = |k: &usize, t: &str| items[*k].chars().flat_map(char::to_lowercase).take(t.chars().count()).eq(t.chars());
+                        let from = cur.map_or(0, |s| if typed.chars().count() == 1 { s + 1 } else { s });
+                        (from..from + n).map(|k| k % n).find(|k| begins(k, typed))
+                            .or_else(|| { let first = typed.chars().next().filter(|_| same)?; let from = cur.map_or(0, |s| s + 1); (from..from + n).map(|k| k % n).find(|k| begins(k, first.encode_utf8(&mut [0; 4]))) })
+                    }
                     _ => None,
                 };
                 match next {
@@ -1257,7 +1274,9 @@ pub(crate) mod tests {
         assert_eq!(key(&mut u, Key::Ctrl('q')), vec![Action::Menu(1, 0, 3)]);
         assert_eq!(key(&mut u, Key::Ctrl('c')), vec![Action::Menu(1, 1, 0)]);
         u.focus(Some(2));
-        assert_eq!(key(&mut u, Key::Ctrl('c')), vec![Action::Copy("".into())]);
+        assert!(key(&mut u, Key::Ctrl('c')).is_empty() && key(&mut u, Key::Ctrl('x')).is_empty(), "an empty text leaves the clipboard as it is");
+        u.set_text(2, "ab");
+        assert_eq!(key(&mut u, Key::Ctrl('c')), vec![Action::Copy("ab".into())]);
         assert_eq!(key(&mut u, Key::Ctrl('n')), vec![Action::Menu(1, 0, 0)]);
         u.set_item_enabled(1, 0, 0, false);
         assert!(key(&mut u, Key::Ctrl('n')).is_empty());
@@ -1576,6 +1595,21 @@ pub(crate) mod tests {
         assert_eq!((u.replace_all(2, "x", "y"), { u.set_text(2, "x"); u.replace_all(2, "x", "a\nb") }, u.text(2)), (0, 1, "a b"));
         u.text_view(3, Rect::new(10, 60, 100, 28), "one");
         assert_eq!((u.replace_all(3, "one", "x"), u.find(3, "one", false), u.replace_found(3, "one", "x"), u.text(3)), (0, true, false, "one"));
+    }
+
+    #[test]
+    fn a_row_is_found_by_typing() {
+        let mut u = Ui::new(200, 100, Theme::default());
+        u.list(1, Rect::new(0, 0, 200, 60), ["Applications/", "Letters/", "Pictures/", "page.txt", "Page two", "\u{C9}t\u{E9}"].map(String::from).to_vec());
+        u.focus(Some(1));
+        let mut typed = |s: &str, ms: u64| { for (k, c) in s.chars().enumerate() { u.time(ms + 100 * k as u64); u.event(&Event::Key(Key::Char(c))); } u.selected(1) };
+        assert_eq!(typed("letters", 10_000), Some(1));
+        assert_eq!(typed("p", 20_000), Some(2));
+        // The same letter again: the next with it, and round.
+        assert_eq!((typed("p", 20_300), typed("p", 20_600), typed("p", 20_900)), (Some(3), Some(4), Some(2)));
+        assert_eq!((typed("page", 30_000), typed(" t", 30_600)), (Some(3), Some(4)));
+        // Nothing begins so: the choice stays. A space alone looks for nothing.
+        assert_eq!((typed("zz", 40_000), typed(" ", 50_000), typed("\u{E9}T", 60_000)), (Some(4), Some(4), Some(5)));
     }
 
     #[test]

@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 36;
+pub const ABI_MINOR: u32 = 37;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -527,7 +527,8 @@ pub const SURF_KEY_DOWN: i32 = 5;
 pub const SURF_KEY_LEFT: i32 = 6;
 pub const SURF_KEY_RIGHT: i32 = 7;
 pub const SURF_KEY_TAB: i32 = 8;
-/// ABI 1.22: more keys for program windows. `SURF_KEY_CTRL` | a letter is that letter with Ctrl held.
+/// ABI 1.22: more keys for program windows. `SURF_KEY_CTRL` | a letter is that letter with Ctrl held; since ABI 1.37 digits and signs
+/// (`!` to `~`) come so too, digits, `-` and `=` by their place on the keyboard.
 pub const SURF_KEY_BACKTAB: i32 = 9;
 pub const SURF_KEY_HOME: i32 = 10;
 pub const SURF_KEY_END: i32 = 11;

@@ -71,6 +71,7 @@ The manifest schema (version 1) is fixed by `apppkg::parse_manifest`:
 | `requires` | no | up to 8 package names, installed first |
 | `hosts` | no | the only hosts the app may connect to (below). Needs the `network` permission; without the key, `network` reaches any host |
 | `sandbox` | no | `none` (default), `app`, `compute`, `filter`, `server`. Required for developer packages |
+| `opens` | no | endings of the files it opens, such as `zip,jar`: 1 to 16, of `a-z` and `0-9`. Not for tools |
 
 The program's code, data and first stack may take 2 MiB of memory (`apppkg::size`); a larger one is refused when the package is
 built, as the kernel would not start it. What it asks for while it runs does not count.
@@ -78,6 +79,14 @@ built, as the kernel would not start it. What it asks for while it runs does not
 The manifest is at most 1 KiB of UTF-8, one `key=value` per line, with no duplicate or unknown keys. An older
 system refuses a package with a key it does not know, instead of ignoring a limit.
 `aurora-sign <key-dir> <out-dir> app:<manifest>:<elf>` builds a package.
+
+### Kinds of file
+
+`opens = zip` says that the app opens files whose names end in `.zip`. Opening one in Files, or with `open <file>`, starts the app with the
+file's path as its first argument (`aurora_sdk::args()`). An app the person installed for themselves comes before one that is there for everybody. What
+the system opens itself stays with it: packages, pictures, sound and films, and `.txt`. Being started with a file gives no right to
+read it: the app needs `files.read`, and the person is asked as for any other file. Host tests `files_are_opened_by_the_app_that_says_so` and
+`a_file_is_opened_by_the_app_for_its_kind`; QEMU suite `apps`.
 
 ### Hosts
 

@@ -127,8 +127,9 @@ Everything below runs in QEMU only; the full list is in [CHANGELOG.md](CHANGELOG
   second person signs in while the first person's session keeps running in the background (`sessions`).
 - **Application SDK (ABI 1.23):** third-party graphical apps are built on `appkit` and `aurora-sdk`. These give a
   lifecycle, input, standard controls (menus and text areas among them), a file dialog, the clipboard, notifications, appearance, sound, the network,
-  and drag and drop from Files with a one-time read ([SDK guide](docs/SDK.md)). There is a template and two samples
-  (`sdkdemo` and `sdkpad`), and the 1.x interface is pinned by a compatibility test.
+  and drag and drop from Files with a one-time read ([SDK guide](docs/SDK.md)). `aurora-dev new` begins an app in a folder of
+  its own ([guide](docs/DEVELOPERS.md)); Calculator, Archive (zip files) and Clock in `apps/` are made that way and offered in Software. The 1.x
+  interface is pinned by a compatibility test.
 - **Desktop fundamentals:**
   - A notification centre (click the clock): history, Do Not Disturb, and Reopen for apps that stopped.
   - An Alt+Tab switcher with live previews.

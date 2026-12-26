@@ -21,12 +21,31 @@ package format and the checks the system makes.
 
 ## 2. Write the app
 
-Copy `userland/sdk/template/app.rs` to `userland/sdk/src/bin/<name>.rs` (and `app.manifest` beside your work) and follow [SDK](SDK.md#a-first-app).
-`userland/sdk/src/bin/sdkdemo.rs` uses every part of the SDK.
+`aurora-dev` begins an app in a folder of its own, anywhere on the disk. Nothing in this repository changes.
 
 ```sh
-cd userland && cargo build --release -p aurora-sdk --bin <name>
+cargo build -p aurora-sign                              # once; target/debug/aurora-dev
+aurora-dev new ~/draw zed-draw Draw                     # folder, package name, title
+cd ~/draw && cargo build --release                      # target/x86_64-unknown-none/release/zed-draw
 ```
+
+The new project has a small working program (`src/main.rs`), its manifest (`app.manifest`), the compiler flags every AuroraOS program
+is built with (`.cargo/config.toml`), and the libraries' versions the SDK is tested with (`Cargo.lock`). `Cargo.toml` names the SDK
+in this checkout by its path. The name must start with your developer id (next section) if others are to install the app.
+[SDK](SDK.md#a-first-app) goes on from there. `scripts/new-app.sh` does all of this page's steps up to section 5 in an empty folder,
+and CI runs it.
+
+Three apps show the way. They are in [`apps/`](../apps), a workspace of its own that uses the SDK and nothing else of this
+repository, and the image offers them in Software:
+
+| App | Shows |
+|---|---|
+| `apps/calculator` | A field and buttons that work together, the clipboard, a menu on the bar. Asks for no permission |
+| `apps/archive` | Files that Files opens in the app (`opens=zip`), a list, long work in pieces with progress and Stop, files dropped on the window, limiting itself to the folders it needs (`keep_to`) |
+| `apps/clocks` | The time in other places, notifications, settings kept in the app's own folder, drawing an image |
+
+What such an app works out is in a crate beside it (`logic/`) that needs no AuroraOS, so `cargo test` in `apps/` tests it
+on any computer. `userland/sdk/src/bin/sdkdemo.rs` uses every other part of the SDK.
 
 ## 3. Get a developer certificate
 
@@ -115,7 +134,8 @@ result like any package.
 ## What is not there yet
 
 - An enrollment service, a store, or review. Certificates are issued by hand by the build-key holder.
-- A network catalog: packages come from local folders and USB sticks.
+- A catalog on the network for everybody's apps. A server that an administrator names renews the programs that are installed
+  ([Updates](SERVICES.md)); new ones come from local folders and USB sticks.
 - Debugging beyond logs: there is no debugger attach. A program that crashes leaves a report in
   `/var/log/crash/` ([Kernel](KERNEL.md)).
 - Language bindings other than Rust.

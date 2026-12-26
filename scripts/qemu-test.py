@@ -12,7 +12,7 @@ os.makedirs("target/shots", exist_ok=True)
 SER, SOCK, DISK, NVME, USB = "target/serial.log", "target/mon.sock", "target/aurora-disk.img", "target/nvme-fat.img", "target/usb-stick.img"
 KEYS = {' ': 'spc', '/': 'slash', '-': 'minus', '.': 'dot', '~': 'shift-grave_accent', '_': 'shift-minus',
         '"': 'shift-apostrophe', '>': 'shift-dot', ':': 'shift-semicolon', ',': 'comma', '=': 'equal',
-        '[': 'bracket_left', ']': 'bracket_right', "'": 'apostrophe', '+': 'shift-equal'}
+        '[': 'bracket_left', ']': 'bracket_right', "'": 'apostrophe', '+': 'shift-equal', '*': 'shift-8'}
 failures = []
 LOCAL_DNS = os.environ.get("LOCAL_DNS") == "1"
 LOCAL_DNS_NAME = "qemu-test.aurora.invalid"
@@ -7546,8 +7546,9 @@ def print_smoke():
         n = q.mark(); q.mon("sendkey x", 0.3); q.mon("sendkey ctrl-p", 0.3); require(r"proc: edit: asked", n, 15); q.shot("print-edit-asks")
         q.mon("sendkey tab", 0.3); q.mon("sendkey ret", 0.3); require(r"proc: edit: saved \(\d+ bytes\)", n, 15); require(r"print sheet: open for page.txt", n, 15); q.shot("print-edit")
         n = q.mark(); q.mon("sendkey ret", 0.3); require(r"print sheet: page.txt sent to 'office'", n, 15)
-        # (The file ends with a new line, and there is an x more.)
-        require(rf"\[ ok \] print: job \d+ \({len(text) + 2} bytes\) sent to {re.escape(P)}/ipp/print", n, 30)
+        # The page is another one from now on: an x stands before it. (The file ends with a new line.)
+        text = "x" + text
+        require(rf"\[ ok \] print: job \d+ \({len(text) + 1} bytes\) sent to {re.escape(P)}/ipp/print", n, 30)
         n = q.mark(); q.mon("sendkey ctrl-w", 0.3); require(r'wm: app window "page\.txt" gone', n, 15)
         q.click(100, 300)
         # Printers in Settings: found, added, made the default, trusted by the certificate that is shown, and removed.
@@ -7639,6 +7640,106 @@ def print_smoke():
         mlog.close()
     print("".join(open("target/ippprinter.log").readlines()[:20]))
 
+def apps_smoke():
+    """The apps built with the SDK alone (apps/): installed from the catalog, then used. What Archive unpacks and packs is compared
+    with what Python's zipfile makes of it."""
+    import hashlib, random, zipfile
+    failures_before = len(failures)
+    def require(pat, n, timeout=20):
+        m = wait_for(pat, n, timeout)
+        if not m: raise RuntimeError(f"apps workflow did not reach {pat!r}")
+        return m
+    disk, nvme = "target/apps-root.img", "target/apps-nvme.img"
+    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    make_nvme_fixture(nvme)
+    fat = nvme + "@@1M"
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    # An archive with a folder, one file that packs well and one that does not, one whose name leads out, and a damaged one.
+    noise = random.Random(5)
+    files = {"Letters/long.txt": b"Dear all, dear all, dear all.\n" * 20_000, "Letters/deep/er/noise.bin": bytes(noise.getrandbits(8) for _ in range(200_001)), "Letters/M\u00fcller.txt": b"Umlaut"}
+    path = "target/apps-letters.zip"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, body in files.items(): z.writestr(name, body)
+        z.writestr("../outside.txt", b"This must not get out.")
+        z.writestr("Letters/broken.txt", b"0123456789" * 50, zipfile.ZIP_STORED)
+    raw = bytearray(open(path, "rb").read()); raw[raw.index(b"0123456789" * 50) + 77] ^= 1; open(path, "wb").write(raw)
+    subprocess.run(["mcopy", "-i", fat, path, "::/letters.zip"], check=True, env=env)
+    q = Qemu("apps", DISK=disk, NVME=nvme)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240); q.home(); signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("become admin 0000", r"admin"); q.run("grant aurora-data everyone", r"out: [^\n]*"); q.run("become alice 1111", r"alice")
+        for app in ("calculator", "archive", "clocks"): q.run(f"pkg install {app}", rf"out: [^\n]*installed[^\n]*{app}", 30)
+        q.run("permit archive all", r"out: [^\n]*archive may now use")
+        terminal = lambda: (q.click(100, 80), time.sleep(0.4))
+        def window(title, w, h, n):
+            return tuple(int(v) for v in require(rf'wm: open app window "{title}" {w}x{h} at (\d+),(\d+)', n, 40).groups())
+        def pasted(want):
+            """What is on the clipboard, by way of the Terminal."""
+            terminal(); n = q.mark()
+            q.type("echo ", enter=False); q.mon("sendkey ctrl-v", 0.4); q.mon("sendkey ret", 0.2)
+            require(rf"out: {re.escape(want)}\n", n, 10)
+
+        def calculator():
+            # Calculator: typed, going on with the last result, with the mouse, and what has no result.
+            n = q.mark(); q.run("run calculator", r"started calculator as pid \d+")
+            x, y = window("Calculator", 320, 440, n); require(r"proc: calculator: ready", n, 30); time.sleep(0.8)
+            n = q.mark(); q.type("0.1+0.2"); require(r"proc: calculator: a result", n)
+            n = q.mark(); q.type("*2"); require(r"proc: calculator: a result", n)
+            n = q.mark(); q.mon("sendkey ctrl-c", 0.3); require(r"proc: calculator: copied", n)
+            pasted("0.6")
+            pad = "789/D456*C123-(0.%+)r^pa="
+            def press(keys):
+                for k in keys: i = pad.index(k); q.click(x + 12 + i % 5 * 60 + 27, y + 440 - 206 + i // 5 * 40 + 17)
+            q.click(x + 200, y - 20); n = q.mark(); press("7*(8+1)="); require(r"proc: calculator: a result", n)
+            n = q.mark(); q.mon("sendkey ctrl-c", 0.3); require(r"proc: calculator: copied", n)
+            n = q.mark(); press("1/0="); require(r"proc: calculator: no result", n); q.shot("app-calculator")
+            pasted("63")
+            q.click(x + 200, y - 20); n = q.mark(); q.mon("sendkey ctrl-w", 0.3); require(r'wm: app window "Calculator" gone', n)
+        def archive():
+            # Archive: Files and `open` know that it opens .zip. What is damaged or leads out stays out, and the rest is right.
+            terminal(); q.run("dup /media/aurora-data/letters.zip ~/letters.zip")
+            n = q.mark(); q.run("open ~/letters.zip"); require(r"event: start archive: ok", n, 20)
+            x, y = window("[^\"]*", 560, 420, n); require(r"proc: archive: opened, 5 entries", n, 30); time.sleep(0.8); q.shot("app-archive")
+            n = q.mark(); q.mon("sendkey ctrl-e", 0.3); require(rf"proc: archive: unpacked 3 files of {sum(map(len, files.values())) + 500} bytes, 2 failed(?=\s)", n, 60)
+            time.sleep(0.5); q.shot("app-archive-unpacked"); terminal()
+            for name in list(files)[:2]: q.run(f"sum ~/{name}", r"out: [^\n]*" + hashlib.sha256(files[name]).hexdigest(), 30)
+            q.run("look ~/Letters", r"out: [^\n]*long\.txt"); n = q.mark(); q.run("info ~/outside.txt", r"out: [^\n]*(?:not found|no such)[^\n]*")
+            q.run("look ~/Letters/broken.txt", r"out: [^\n]*(?:not found|no such)[^\n]*")
+            # A new one, of a folder and a file; another program reads it.
+            q.run("put ~/page.txt one more page"); q.click(x + 280, y - 20)
+            n = q.mark(); q.mon("sendkey ctrl-n", 0.6)
+            for what, said in (("letters/", "folder added"), ("page.t", "file added")):
+                n = q.mark(); q.click(x + 12 + 2 * 136 + 64, y + 420 - 27); time.sleep(1.0); q.type(what, enter=False)
+                for _ in range(2): q.mon("sendkey tab", 0.2)
+                q.mon("sendkey ret", 0.3); require(rf"proc: archive: {said}", n, 20); time.sleep(0.5)
+            n = q.mark(); q.mon("sendkey ctrl-s", 1.0); q.type("made"); require(r"proc: archive: saved 4 files in \d+ bytes", n, 60); require(r"proc: archive: opened, 7 entries", n, 20); time.sleep(0.5); q.shot("app-archive-made")
+            n = q.mark(); q.mon("sendkey ctrl-w", 0.3); require(r'wm: app window "[^"]*" gone', n)
+            terminal(); n = q.mark(); q.run("dup ~/made.zip /media/aurora-data/made.zip"); q.run("sum /media/aurora-data/made.zip", r"out: [^\n]*[0-9a-f]{64}", 20); q.run("sync"); time.sleep(1)
+        def clocks():
+            # Clock: a timer that tells when it is over, rounds on the stopwatch, and a place that is still there the next time.
+            n = q.mark(); q.run("run clocks", r"started clocks as pid \d+"); x, y = window("Clock", 340, 420, n); require(r"proc: clocks: ready, 3 places", n, 30); time.sleep(0.8)
+            n = q.mark(); q.type("auckland"); require(r"proc: clocks: 4 places", n); time.sleep(0.5); q.shot("app-clocks")
+            q.mon("sendkey ctrl-2", 0.5); n = q.mark(); q.type("4 s"); require(r"proc: clocks: timer set to 4 s", n); time.sleep(1); q.shot("app-clocks-timer")
+            require(r"proc: clocks: timer over, told", n, 20); require(r"toast: Clock .{1,3} Timer: 0:04 is over", n, 10)
+            q.mon("sendkey ctrl-3", 0.5); n = q.mark(); q.click(x + 90, y + 197); require(r"proc: clocks: stopwatch runs", n); time.sleep(1.2)
+            for _ in range(2): q.click(x + 250, y + 197); time.sleep(0.5)
+            n = q.mark(); q.click(x + 90, y + 197); require(r"proc: clocks: stopwatch stopped", n); q.shot("app-clocks-stopwatch")
+            n = q.mark(); q.mon("sendkey ctrl-w", 0.3); require(r'wm: app window "Clock" gone', n)
+            terminal(); n = q.mark(); q.run("run clocks", r"started clocks as pid \d+"); require(r"proc: clocks: ready, 4 places", n, 30)
+        # Each on its own, so that all that is wrong shows in one run.
+        for app in (calculator, archive, clocks):
+            try: app()
+            except RuntimeError as e: failures.append(f"{app.__name__}: {e}"); q.shot(f"app-{app.__name__}-stuck"); print("FAILED", failures[-1])
+        if re.search(r"(?:auckland|Letters/|outside)", "\n".join(l for l in log().splitlines() if l.startswith("proc: "))): failures.append("apps: a name or what was typed is in an app's log lines")
+    finally:
+        q.quit()
+    if len(failures) == failures_before:
+        subprocess.run(["mcopy", "-o", "-i", fat, "::/made.zip", "target/apps-made.zip"], check=True, env=env)
+        with zipfile.ZipFile("target/apps-made.zip") as z:
+            got = {i.filename: z.read(i) for i in z.infolist() if not i.is_dir()}
+        if got != {**files, "page.txt": b"one more page\n"}: failures.append(f"apps: the archive that was made has {[(k, len(v)) for k, v in got.items()]}")
+
 if os.environ.get("ONLY") == "uaccess":
     uaccess_smoke()
     print("FAILURES:", failures) if failures else print("UACCESS SMOKE PASSED")
@@ -7656,6 +7757,10 @@ if os.environ.get("ONLY") == "clock":
     print_limits(); print("FAILURES:", failures) if failures else print("CLOCK SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
+if os.environ.get("ONLY") == "apps":
+    apps_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("APPS SMOKE PASSED")
+    sys.exit(1 if failures else 0)
 if os.environ.get("ONLY") == "print":
     print_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("PRINT SMOKE PASSED")

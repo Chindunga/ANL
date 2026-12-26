@@ -4,7 +4,7 @@
 # shell lines from the tests. Run from the repository root after `scripts/build-media.sh`.
 set -euo pipefail
 C=fuzz/corpus; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/net $C/print $C/wifi $C/aml $C/stack $C/updates $C/certs $C/picture $C/paper
+mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/net $C/print $C/wifi $C/aml $C/stack $C/updates $C/certs $C/picture $C/paper $C/zip
 sel() { { printf "\\x$(printf %02x "$1")"; cat "$2"; } > "$3"; }
 # File systems (first byte: 0 scan, 1 FAT12, 2 FAT16, 3 FAT32, 4 exFAT, 5 ext, 6 NTFS, 7 ISO, 8 AuraFS, 9 APFS).
 truncate -s 1M $T/f12; mkfs.fat -F 12 $T/f12 >/dev/null; MTOOLS_SKIP_CHECK=1 mmd -i $T/f12 ::/d; echo hi > $T/hi; MTOOLS_SKIP_CHECK=1 mcopy -i $T/f12 $T/hi ::/d/hi.txt
@@ -53,6 +53,21 @@ for name, pick, shown in [("rsa-p384-p256", 0, ["web-p256", "mid-p384"]), ("rsa"
 PY
 # Pictures: the part and the size first, all of it in 40x30 here.
 for f in pictures/tests/data/*; do { printf '\x27\x00\x1d\x00\x00\x00\x00\x00\x00\x06'; cat "$f"; } > $C/picture/$(basename "$f"); done
+# Zip archives: from Python's zipfile (stored, packed, folders, a note, 64-bit lengths), and files for our own to pack.
+python3 -I - $C/zip <<'PY'
+import io, os, sys, zipfile
+out = sys.argv[1]
+def make(name, fill):
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z: fill(z)
+    open(os.path.join(out, name), "wb").write(b"\0" + b.getvalue())
+def mixed(z):
+    z.writestr("stored", b"as it is", zipfile.ZIP_STORED); z.writestr("dir/", b""); z.writestr("dir/packed", b"again and again " * 40); z.writestr("../up", b"x"); z.comment = b"a note"
+def large(z):
+    with z.open(zipfile.ZipInfo("large"), "w", force_zip64=True) as f: f.write(b"x" * 5000)
+make("mixed", mixed); make("zip64", large); make("none", lambda z: None)
+open(os.path.join(out, "pack"), "wb").write(b"\x07" + b"\xa5".join([b"abc", b"", bytes(range(160)), b"hello hello hello"]))
+PY
 # Text and pictures for paper: how the printer takes pages, what is chosen, the file.
 printf '\x00copies=2 pages=1-2\nHello world\n\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d\n\ttab\n\x0c next page\n' > $C/paper/text
 { printf '\x17copies=2 sides=two-sided-long-edge paper=na_letter_8.5x11in\n'; head -c 3500 README.md; } > $C/paper/long

@@ -1,0 +1,11 @@
+# Apps that are built with the SDK alone, each as a developer outside this repository would (docs/DEVELOPERS.md). `cargo test`
+# runs the tests of what they work out, on this computer; `cargo build --release --config aurora.toml -p <app>` builds an app.
+[workspace]
+resolver = "2"
+members = ["archive", "archive/logic", "calculator", "calculator/logic", "clocks", "clocks/logic"]
+default-members = ["archive/logic", "calculator/logic", "clocks/logic"]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true

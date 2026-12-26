@@ -26,9 +26,8 @@ fn typed(usage: u8, shift: bool, altgr: bool, ctrl: bool) -> Option<Key> {
     let (lay, code) = (layout(), layout::usage_to_set1(usage));
     let c = if usage == SPACE { ' ' } else { layout::lookup(lay, code, shift, altgr)? };
     if ctrl && !altgr {
-        let lo = layout::lookup(lay, code, false, false)?;
         COMPOSER.lock().reset();
-        return lo.is_ascii_lowercase().then_some(Key::Ctrl(lo).with_shift(shift));
+        return keys::with_ctrl(lay, usage).map(|c| Key::Ctrl(c).with_shift(shift));
     }
     let got = COMPOSER.lock().feed(lay, c);
     match got {

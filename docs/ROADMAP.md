@@ -527,7 +527,7 @@ System-level priorities are:
 - [x] Add application debugging and logging tools.
 - [x] Define developer enrollment and certificate lifecycle.
 - [x] Establish repository and distribution policies.
-- [ ] Build a small, high-quality third-party application set.
+- [x] Build a small, high-quality third-party application set.
 ### Acceptance criteria
 - An external contributor can follow published documentation to create and distribute a test application.
 - Package signing and permission behaviour are understandable and reproducible.

@@ -5,7 +5,7 @@ mod common;
 
 /// A system with one document, and what it was asked to start.
 #[derive(Default)]
-struct Notes { text: String, reads: usize, started: Vec<(String, String)>, why: Option<&'static str> }
+struct Notes { text: String, reads: usize, started: Vec<(String, String)>, why: Option<&'static str>, asked: Vec<String> }
 impl Provider for Notes {
     fn user_name(&self) -> String { "alice".into() }
     fn is_admin(&self) -> bool { false }
@@ -20,6 +20,7 @@ impl Provider for Notes {
         self.started.push((app.into(), file.into()));
         self.why.map_or(Ok(()), |w| Err(w.into()))
     }
+    fn opener(&mut self, ending: &str) -> Option<String> { self.asked.push(ending.into()); (ending == "zip").then(|| "archive".into()) }
     fn free_text(&mut self) -> String { String::new() }
     fn sphere_note(&mut self, _: &str) -> String { String::new() }
     fn about(&mut self) -> Vec<(String, String)> { Vec::new() }
@@ -70,4 +71,14 @@ fn notes_follows_the_editor() {
     d.surface_commit(6);
     d.tick(30_000, &mut p);
     assert_eq!((p.started.len(), p.reads), (3, 3));
+}
+
+#[test]
+fn a_file_is_opened_by_the_app_for_its_kind() {
+    let (mut d, mut p) = (common::desktop(), Notes::default());
+    for f in ["/a/b.zip", "/a/B.ZIP", "/a/x.png", "/a/y.mp3", "/a/z.txt", "/a.zip/plain", "/a/.zip", "/a/c.csv"] { d.open_file(f, &mut p); }
+    let started = |a: &str, f: &str| (a.to_string(), f.to_string());
+    assert_eq!(p.started, [started("archive", "/a/b.zip"), started("archive", "/a/B.ZIP"), started("pictures", "/a/x.png")]);
+    // What the system opens itself is not asked for, and what nobody opens is shown in Notes.
+    assert_eq!((p.asked, p.reads, d.notes.path.as_str()), (vec!["zip".to_string(), "zip".into(), "csv".into()], 4, "/a/c.csv"));
 }

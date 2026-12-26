@@ -41,6 +41,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Run host test suite
         run: cargo test
+      # The apps built with the SDK alone: what they work out, tested here (Python's zipfile judges the archives).
+      - name: Run the tests of the apps
+        run: cargo test --locked --manifest-path apps/Cargo.toml
+      # docs/DEVELOPERS.md step by step: a new app in an empty folder outside the repository, built, signed and checked.
+      - name: Make, build and sign a new app
+        run: bash scripts/new-app.sh
       # Kernel parsers built for the host (ACPI tables, VT-d units) and the fuzz targets' own helpers.
       - name: Run the tests of the fuzz crate
         run: cargo test --locked --manifest-path fuzz/Cargo.toml --lib
@@ -75,6 +81,11 @@ jobs:
         run: |
           cargo clippy --keep-going --release --locked --workspace -- -A clippy::all -D clippy::correctness -D clippy::suspicious
           cargo clippy --keep-going --release --locked --bin mediad --bin desktopd --target x86_64-aurora-user-sse.json -Zjson-target-spec -- -A clippy::all -D clippy::correctness -D clippy::suspicious
+      - name: Clippy on the apps
+        working-directory: apps
+        run: |
+          cargo clippy --locked -- -A clippy::all -D clippy::correctness -D clippy::suspicious
+          cargo clippy --release --locked --config aurora.toml -p archive -p calculator -p clocks -- -A clippy::all -D clippy::correctness -D clippy::suspicious
 
   # Roadmap §14.1: known vulnerabilities in dependencies (RustSec), for the host workspace and the ring-3
   # programs. Ignored advisories, each with its reason, are in .cargo/audit.toml and userland/.cargo/audit.toml.

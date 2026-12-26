@@ -1,0 +1,9 @@
+[package]
+name = "clocks"
+version = "1.0.0"
+edition = "2021"
+description = "The Clock app"
+
+[dependencies]
+aurora-sdk = { path = "../../userland/sdk" }
+clocks-logic = { path = "logic" }

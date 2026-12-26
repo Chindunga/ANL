@@ -1,0 +1,8 @@
+[package]
+name = "archive-logic"
+version = "1.0.0"
+edition = "2021"
+description = "Reads and writes zip archives a piece at a time"
+
+[dependencies]
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }

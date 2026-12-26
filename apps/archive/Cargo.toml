@@ -1,0 +1,9 @@
+[package]
+name = "archive"
+version = "1.0.0"
+edition = "2021"
+description = "The Archive app"
+
+[dependencies]
+aurora-sdk = { path = "../../userland/sdk" }
+archive-logic = { path = "logic" }

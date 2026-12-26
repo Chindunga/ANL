@@ -104,6 +104,9 @@ fn letter(lay: Layout, usage: u8) -> Option<u8> {
     layout::lookup(here, code, false, false).and_then(|c| u8::try_from(c).ok()).filter(u8::is_ascii_graphic).map(sign)
 }
 
+/// What a key is with Ctrl held (`Key::Ctrl`): a small letter, a digit or a sign.
+pub fn with_ctrl(lay: Layout, usage: u8) -> Option<char> { letter(lay, usage).map(|c| c.to_ascii_lowercase() as char) }
+
 /// The HID usage of a PS/2 set-1 code; `ext`: with E0 before it. 0: a key that is not known.
 pub fn from_set1(ext: bool, code: u8) -> u8 {
     if ext {
@@ -293,6 +296,17 @@ mod tests {
         // Letters where the layout has them, digits and the magnifier's keys where they always are.
         assert_eq!((press(Layout::De, 0x1D, 0x08), press(Layout::Fr, 0x14, 0x08), press(Layout::Dvorak, 0x13, 0x08)), (Desk(s("Super+Y")), Desk(s("Super+A")), Desk(s("Super+L"))));
         assert_eq!((press(Layout::Fr, 0x1E, 0x08), press(Layout::De, 0x2E, 0x08), press(Layout::De, 0x30, 0x08)), (Desk(s("Super+1")), Desk(s("Super+=")), Desk(s("Super+="))));
+    }
+
+    #[test]
+    fn what_ctrl_is_held_with() {
+        // The keys 1, 0, =, A by its place, `;` by its place, and the space bar.
+        let all = |l| [0x1E, 0x27, 0x2E, 0x04, 0x33, 0x2C].map(|u| with_ctrl(l, u));
+        assert_eq!(all(Layout::Us), [Some('1'), Some('0'), Some('='), Some('a'), Some(';'), None]);
+        // Digits need Shift on a French keyboard; with Ctrl they do not.
+        assert_eq!(all(Layout::Fr), [Some('1'), Some('0'), Some('='), Some('q'), Some('m'), None]);
+        assert_eq!(all(Layout::De), [Some('1'), Some('0'), Some('='), Some('a'), None, None]);
+        assert_eq!(all(Layout::Dvorak), [Some('1'), Some('0'), Some('='), Some('a'), Some('s'), None]);
     }
 
     #[test]

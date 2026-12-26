@@ -113,6 +113,11 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         }
     }
 
+    /// The app that opens files with this ending, by its manifest's `opens`: one of yours first.
+    pub fn opener(&mut self, ending: &str) -> Option<String> {
+        self.installed_bundles().into_iter().find(|b| b.scope != Scope::Tool && b.m.opens.iter().any(|e| e == ending)).map(|b| b.m.name)
+    }
+
     /// The bundle `run <app>` would start: one of the system's own, then yours, then those for everyone, then tools.
     pub fn find_bundle(&mut self, app: &str) -> Option<Bundle> {
         if app.is_empty() || app.contains('/') { return None; }

@@ -574,6 +574,22 @@ fn fresh() -> Session<RamDisk, KeyHost> {
 fn put(s: &mut Session<RamDisk, KeyHost>, name: &str, data: &[u8]) { s.fs.write_file(&Cred::KERNEL, name, data, false).unwrap(); }
 
 #[test]
+fn files_are_opened_by_the_app_that_says_so() {
+    let mut s = fresh();
+    put(&mut s, "/tmp/a.aap", &package_named("unzip", "1.0.0", "files.read", "opens=zip,jar\n"));
+    put(&mut s, "/tmp/b.aap", &package_named("other", "1.0.0", "files.read", "opens=zip\n"));
+    s.exec("become admin 0000");
+    s.exec("install /tmp/b.aap --system");
+    s.exec("become alice 1111");
+    assert_eq!((s.opener("zip"), s.opener("jar")), (Some("other".into()), None));
+    // Her own comes first, and only she has it.
+    s.exec("install /tmp/a.aap");
+    assert_eq!((s.opener("zip"), s.opener("jar"), s.opener("rar"), s.opener("")), (Some("unzip".into()), Some("unzip".into()), None, None));
+    s.exec("become bob 2222");
+    assert_eq!((s.opener("zip"), s.opener("jar")), (Some("other".into()), None));
+}
+
+#[test]
 fn bundles_scopes_and_upgrade_rules() {
     let mut s = fresh();
     put(&mut s, "/tmp/demo.aap", &package("1.0.0", "files.read,network"));

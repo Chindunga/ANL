@@ -1,0 +1,6 @@
+name=clocks
+version=1.0.0
+abi=1
+title=Clock
+summary=World clocks, a timer and a stopwatch
+sandbox=app

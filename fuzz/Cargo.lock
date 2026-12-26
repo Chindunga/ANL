@@ -62,6 +62,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
+name = "archive-logic"
+version = "1.0.0"
+dependencies = [
+ "miniz_oxide",
+]
+
+[[package]]
 name = "argon2"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -115,6 +122,7 @@ version = "0.0.0"
 dependencies = [
  "acpidev",
  "apppkg",
+ "archive-logic",
  "aurafs",
  "aurora-aac",
  "aurora-crypto",

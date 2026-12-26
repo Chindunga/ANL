@@ -1375,11 +1375,12 @@ partition, which stays read-only for people and programs, and only to the slot t
 | SDK and API documentation | [SDK](SDK.md), and [Making and distributing an app](DEVELOPERS.md) from set-up to distribution |
 | Reproducible environment | Locked dependencies, `--locked` builds, and CI pinned to one nightly (the guide shows how to use the same one) |
 | Development signing and test installation | Lab build key from `build-media.sh`, `aurora-dev certify/sign`, install in a VM; `aurora-dev inspect` checks a package offline, including on a given day |
-| Sample applications | `sdkdemo`, `appdemo`, `hello-tool`, `sandboxapp` |
+| Sample applications | `sdkdemo`, `sdkpad`, `appdemo`, `hello-tool`, `sandboxapp`, and the three apps below |
+| Projects of their own | Done: `aurora-dev new <folder> <name>` begins an app outside this repository; `scripts/new-app.sh` builds, signs and checks one from an empty folder, and CI runs it |
 | Debugging and logging | Done: each app's own log, `~/Library/Logs/<app>.log`, written with `aurora_sdk::log::line` and read with `applog show` (host test; QEMU main, `sdkdemo`); `trace <pid>` / `trace run <app>` for system calls; crash reports and core files in `/var/log/crash/` with `symbolize.py`; `proc:` serial lines, `pkg history`. No interactive debugger (breakpoints, single-step) |
 | Enrollment and certificate lifecycle | Defined: issued by hand with an end date, renewed before it, revoked by id or key. No enrollment service |
 | Repository and distribution policy | Written ([Making and distributing an app](DEVELOPERS.md#repository-and-distribution-rules)) |
-| Third-party application set | No: there are no third-party developers yet |
+| Third-party application set | Done as far as it can be without third parties: Calculator, Archive (zip) and Clock in `apps/`, a workspace that uses the SDK and nothing else of this repository. They are offered in Software, not installed. Host tests in `apps/`, fuzz target `zip`, QEMU suite `apps`. Nobody outside the project has written an app yet |
 
 ### Evidence
 

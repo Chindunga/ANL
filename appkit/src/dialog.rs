@@ -12,7 +12,13 @@ use alloc::vec::Vec;
 pub struct Entry { pub name: String, pub dir: bool, pub size: u64 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode { Open, Save }
+pub enum Mode {
+    Open,
+    Save,
+    /// A file or a folder (1.13): the Choose button takes what is selected, or the folder shown when nothing is. Enter and a
+    /// double press still go into a folder.
+    Any,
+}
 
 /// What the dialog wants next.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,7 +97,7 @@ impl FileDialog {
         let save = self.mode == Mode::Save;
         if save { ui.text_field(NAME, name, "File name"); }
         ui.button(CANCEL, cancel, "Cancel");
-        ui.button(OK, ok, if save { "Save" } else { "Open" });
+        ui.button(OK, ok, match self.mode { Mode::Open => "Open", Mode::Save => "Save", Mode::Any => "Choose" });
         ui.focus(Some(if save { NAME } else { LIST }));
     }
 
@@ -120,6 +126,11 @@ impl FileDialog {
             Action::Pressed(CANCEL) => Step::Cancelled,
             Action::Pressed(UP) => Step::List(parent(&self.dir)),
             Action::Activated(LIST, i) => self.pick(*i, ui),
+            Action::Pressed(OK) if self.mode == Mode::Any => match ui.selected(LIST).and_then(|i| self.entries.get(i)) {
+                Some(e) => Step::Chosen(join(&self.dir, &e.name)),
+                None if self.error.is_none() => Step::Chosen(self.dir.clone()),
+                None => Step::Stay,
+            },
             Action::Pressed(OK) | Action::Submitted(NAME) => {
                 if self.mode == Mode::Save {
                     let name = ui.text(NAME).trim();
@@ -136,7 +147,6 @@ impl FileDialog {
     fn pick(&self, i: usize, _ui: &Ui) -> Step {
         match self.entries.get(i) {
             Some(e) if e.dir => Step::List(join(&self.dir, &e.name)),
-            Some(e) if self.mode == Mode::Open => Step::Chosen(join(&self.dir, &e.name)),
             // Saving: a file chosen in the list is the name to save over.
             Some(e) => Step::Chosen(join(&self.dir, &e.name)),
             None => Step::Stay,
@@ -184,6 +194,24 @@ mod tests {
         ui.event(&Event::Key(Key::Down));
         assert_eq!(d.act(&Action::Pressed(OK), &ui), Step::Chosen("/home/ava/notes.txt".into()));
         assert_eq!(d.act(&Action::Pressed(CANCEL), &ui), Step::Cancelled);
+    }
+
+    #[test]
+    fn a_file_or_a_folder() {
+        let mut ui = Ui::new(360, 300, Theme::default());
+        let mut d = FileDialog::new(Mode::Any, "/home/ava");
+        d.build(&mut ui, 360, 300);
+        d.show("/home/ava", Ok(parse_listing(ROWS)), &mut ui);
+        let a = ui.event(&Event::Key(Key::Enter));
+        assert_eq!(d.act(&a[0], &ui), Step::List("/home/ava/Pictures".into()), "Enter goes in");
+        assert_eq!(d.act(&Action::Pressed(OK), &ui), Step::Chosen("/home/ava/Pictures".into()));
+        for c in "notes".chars() { ui.event(&Event::Key(Key::Char(c))); }
+        assert_eq!(d.act(&Action::Pressed(OK), &ui), Step::Chosen("/home/ava/notes.txt".into()));
+        // An empty folder is chosen itself; one that cannot be read is not.
+        d.show("/home/ava/Pictures", Ok(Vec::new()), &mut ui);
+        assert_eq!(d.act(&Action::Pressed(OK), &ui), Step::Chosen("/home/ava/Pictures".into()));
+        d.show("/root", Err("access denied".into()), &mut ui);
+        assert_eq!(d.act(&Action::Pressed(OK), &ui), Step::Stay);
     }
 
     #[test]

@@ -138,6 +138,11 @@ const PICTURES: &str = "pictures";
 
 /// Whether Files opens this in Pictures (`pictures::is_picture` is what that reads).
 pub fn is_picture(path: &str) -> bool { path.rsplit_once('.').is_some_and(|(_, e)| ["png", "jpg", "jpeg", "bmp"].iter().any(|p| e.eq_ignore_ascii_case(p))) }
+/// What an app may say that it opens: how a file's name ends, in small letters. Plain text stays with Notes.
+fn ending(path: &str) -> Option<String> {
+    let e = path.rsplit('/').next()?.rsplit_once('.').filter(|(n, _)| !n.is_empty())?.1.to_ascii_lowercase();
+    (e != "txt").then_some(e)
+}
 /// How long after an app's last new picture Notes reads its document again.
 const NOTES_WAIT_MS: u64 = 700;
 /// How often Files scrolls on while a box is drawn beyond what shows of the folder.
@@ -1681,6 +1686,7 @@ impl Desktop {
         if path.ends_with(".aap") { self.open_package(path, p); return; }
         if is_picture(path) { self.start_app(PICTURES, path, p); return; }
         if is_media(path) { self.open_media(path, p); return; }
+        if let Some(app) = ending(path).and_then(|e| p.opener(&e)) { self.start_app(&app, path, p); return; }
         self.notes.path = path.to_string();
         self.notes.text = match p.read_text(path) { Ok(t) => t, Err(e) => format!("Cannot open this document: {}", e) };
         self.notes.note = p.sphere_note(path);
@@ -3103,7 +3109,7 @@ impl Desktop {
                 Key::BackTab => (SURF_EV_SPECIAL, SURF_KEY_BACKTAB), Key::Home => (SURF_EV_SPECIAL, SURF_KEY_HOME),
                 Key::End => (SURF_EV_SPECIAL, SURF_KEY_END), Key::Delete => (SURF_EV_SPECIAL, SURF_KEY_DELETE),
                 Key::PageUp => (SURF_EV_SPECIAL, SURF_KEY_PAGE_UP), Key::PageDown => (SURF_EV_SPECIAL, SURF_KEY_PAGE_DOWN),
-                Key::Ctrl(c) if c.is_ascii_alphabetic() => (SURF_EV_SPECIAL, SURF_KEY_CTRL | c.to_ascii_lowercase() as i32),
+                Key::Ctrl(c) if c.is_ascii_graphic() => (SURF_EV_SPECIAL, SURF_KEY_CTRL | c.to_ascii_lowercase() as i32),
                 _ => return Redraw::None,
             };
             self.surface_events.push((id, ev.0, ev.1, if self.shift { SURF_MOD_SHIFT } else { 0 }));

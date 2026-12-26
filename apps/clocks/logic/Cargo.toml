@@ -1,0 +1,5 @@
+[package]
+name = "clocks-logic"
+version = "1.0.0"
+edition = "2021"
+description = "What the Clock app counts and how it shows it"

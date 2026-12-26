@@ -19,6 +19,7 @@ FOLDERS = [
     "userland/target/x86_64-unknown-none/release",
     "userland/target/x86_64-aurora-user-sse/release",
     "drivers/target/x86_64-unknown-none/release",
+    "apps/target/x86_64-unknown-none/release",
 ]
 
 

@@ -1,5 +1,7 @@
 //! aurora-dev: third-party developer keys, certificates and packages.
 //!
+//!   aurora-dev new     <folder> <name> [title...]
+//!       Begins an app: a project of its own, anywhere, that `cargo build --release` builds with this checkout's SDK.
 //!   aurora-dev keygen  <dev-dir>
 //!       Makes a developer key: `<dev-dir>/developer.key` (secret, mode 0600) and `developer.pub`.
 //!   aurora-dev certify <build-key-dir> <id> <developer.pub> <permissions> <out.cert> [display name...]
@@ -14,6 +16,11 @@
 use apppkg::developer::{self, Cert};
 use aurora_crypto::sign;
 use std::{fs, io::{Read, Write}, path::Path, process::exit};
+
+/// What a new app begins with: the versions of the libraries, the flags and the program the SDK is tested with.
+const LOCK: &str = include_str!("../../../../apps/Cargo.lock");
+const FLAGS: &str = include_str!("../../../../apps/aurora.toml");
+const STARTER: &str = include_str!("../../../../userland/sdk/template/app.rs");
 
 fn die(m: impl std::fmt::Display) -> ! { eprintln!("aurora-dev: {}", m); exit(1) }
 
@@ -34,13 +41,39 @@ fn read_pub(path: &str) -> [u8; 32] {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: aurora-dev keygen <dev-dir>\n       aurora-dev certify <build-key-dir> <id> <developer.pub> <permissions> <out.cert> [--expires YYYY-MM-DD] [name...]\n       aurora-dev sign <dev-dir> <cert> <manifest> <elf> [out.aap] [--root <signing.pub>]\n       aurora-dev inspect <file.aap> [--root <signing.pub>] [--on YYYY-MM-DD]");
+    eprintln!("usage: aurora-dev new <folder> <name> [title...]\n       aurora-dev keygen <dev-dir>\n       aurora-dev certify <build-key-dir> <id> <developer.pub> <permissions> <out.cert> [--expires YYYY-MM-DD] [name...]\n       aurora-dev sign <dev-dir> <cert> <manifest> <elf> [out.aap] [--root <signing.pub>]\n       aurora-dev inspect <file.aap> [--root <signing.pub>] [--on YYYY-MM-DD]");
     exit(2)
+}
+
+/// Makes the files of a new app. Nothing that is there is touched.
+fn begin(dir: &Path, name: &str, title: &str) -> Result<(), String> {
+    let title = if title.is_empty() { name.chars().take(1).flat_map(char::to_uppercase).chain(name.chars().skip(1)).collect() } else { title.to_string() };
+    let manifest = format!("name={name}\nversion=1.0.0\nabi=1\ntitle={title}\nsummary=Greets whoever is named\nsandbox=app\n");
+    apppkg::parse_manifest(manifest.as_bytes())?;
+    if !name.starts_with(|c: char| c.is_ascii_lowercase()) { return Err("the name must start with a letter".into()); }
+    if title.contains(['"', '\\', '{', '}']) { return Err("the title cannot have quotes, braces or backslashes".into()); }
+    let sdk = fs::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../../userland/sdk")).map_err(|e| format!("the SDK is not where this program was built: {e}"))?;
+    let sdk = sdk.to_str().filter(|p| !p.contains(['"', '\\'])).ok_or("the SDK is in a folder whose name cannot be written into a project")?;
+    if fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) { return Err(format!("{} is not empty", dir.display())); }
+    let cargo = format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\naurora-sdk = {{ path = \"{sdk}\" }}\n\n[profile.release]\npanic = \"abort\"\nopt-level = \"s\"\nlto = true\n\n# A project of its own, whatever folder it is in.\n[workspace]\n");
+    let flags = FLAGS.split_once("[build]").map(|(_, f)| format!("# What an AuroraOS program is built for and with.\n[build]{f}")).ok_or("no flags")?;
+    let program = STARTER.replace("Starter", &title.replace(|c: char| !c.is_alphanumeric(), "")).replace(&format!("\"{}\"", title.replace(|c: char| !c.is_alphanumeric(), "")), &format!("\"{title}\""));
+    let files = [("Cargo.toml", cargo.as_str()), ("Cargo.lock", LOCK), (".cargo/config.toml", &flags), ("src/main.rs", &program), ("app.manifest", &manifest),
+        ("rust-toolchain.toml", "[toolchain]\nchannel = \"nightly\"\ncomponents = [\"rust-src\"]\n"), (".gitignore", "target/\n*.aap\ndeveloper.key\n")];
+    for (path, text) in files {
+        let p = dir.join(path);
+        fs::create_dir_all(p.parent().unwrap_or(dir)).and_then(|_| fs::write(&p, text)).map_err(|e| format!("{}: {}", p.display(), e))?;
+    }
+    Ok(())
 }
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
+        Some("new") if a.len() >= 4 => {
+            begin(Path::new(&a[2]), &a[3], &a[4..].join(" ")).unwrap_or_else(|e| die(e));
+            println!("aurora-dev: {} begun in {}\n  build    cargo build --release\n  program  target/x86_64-unknown-none/release/{}\n  next     aurora-dev sign (docs/DEVELOPERS.md)", a[3], a[2], a[3]);
+        }
         Some("keygen") if a.len() == 3 => {
             let dir = Path::new(&a[2]);
             fs::create_dir_all(dir).unwrap_or_else(|e| die(e));
@@ -128,6 +161,7 @@ fn main() {
             println!("asks for    {}", if m.perms == apppkg::Perms::NONE { String::from("nothing") } else { m.perms.list() });
             if let Some(h) = &m.hosts { println!("connects to {}", apppkg::reach::text(h)); }
             println!("sandbox     {}", m.sandbox.name());
+            if !m.opens.is_empty() { println!("opens       {}", m.opens.join(", ")); }
             println!("needs       {}", if m.requires.is_empty() { String::from("nothing") } else { m.requires.join(", ") });
             // The certificate can be read without the build key; whether it is genuine needs --root.
             let cert = match developer::split(&file) {

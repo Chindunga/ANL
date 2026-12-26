@@ -137,6 +137,13 @@ fn the_1_12_interface() {
     assert!(Features::for_abi(36).print && !Features::for_abi(35).print);
 }
 
+/// What 1.13 added to this crate: a dialog that also takes folders.
+#[test]
+fn the_1_13_interface() {
+    assert!(appkit::SDK_VERSION >= (1, 13));
+    let _ = appkit::dialog::FileDialog::new(appkit::dialog::Mode::Any, "/");
+}
+
 /// What 1.6 added to this crate.
 #[test]
 fn the_1_6_interface() {

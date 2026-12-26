@@ -1,0 +1,7 @@
+name=archive
+version=1.0.0
+abi=1
+title=Archive
+summary=Opens zip archives and makes new ones
+permissions=files.read,files.write
+opens=zip

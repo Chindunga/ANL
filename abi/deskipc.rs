@@ -34,8 +34,9 @@ pub const MAGIC: u32 = 0x4B53_4544; // "DESK"
 /// `SurfaceMenus` (ABI 1.35). 16: `UpdateNote` says what is installed by itself. 17: the
 /// provider's `printers` says what each printer can do, `print_file` takes what was chosen for the job, and
 /// `printers_found` and `printer_do` are new (Settings > Printers). 18: `SurfacePrint` (ABI 1.36). 19:
-/// `Key::Stroke`: what a key with Super or Alt does is the desktop's to say, not the kernel's.
-pub const VERSION: u32 = 19;
+/// `Key::Stroke`: what a key with Super or Alt does is the desktop's to say, not the kernel's. 20: the
+/// provider's `opener` (the app that opens a kind of file).
+pub const VERSION: u32 = 20;
 /// Messages from the kernel (the first byte; sender pid 0).
 pub const MSG_HELLO: u8 = 1;
 pub const MSG_WAKE: u8 = 2;

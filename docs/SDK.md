@@ -12,7 +12,8 @@ The SDK is two crates:
 
 ## A first app
 
-`userland/sdk/template/app.rs` is a complete app. It is built with every image, so it always compiles.
+`aurora-dev new <folder> <name> [title]` begins an app in a folder of its own ([Making and distributing an app](DEVELOPERS.md#2-write-the-app)).
+It starts with `userland/sdk/template/app.rs`, a complete app. That is built with every image, so it always compiles.
 
 ```rust
 struct Starter;
@@ -57,13 +58,12 @@ When matching on `Event` or `Action`, include a `_` arm. Later 1.x versions may 
 ## Build, package, run, debug
 
 1. **Build.**
-   - Put the app in `userland/sdk/src/bin/<name>.rs`, copied from the template.
-   - Run `cd userland && cargo build --release -p aurora-sdk --bin <name>`.
-   - Binaries target `x86_64-unknown-none` as static PIE, with stack canaries, KCFI and CET markings. `userland/.cargo/config.toml` sets this up.
+   - `cargo build --release` in the app's folder; the program is `target/x86_64-unknown-none/release/<name>`.
+   - Binaries target `x86_64-unknown-none` as static PIE, with stack canaries, KCFI and CET markings. The project's `.cargo/config.toml` sets this up.
 2. **Package.**
    - An app package is the binary plus a manifest, like `userland/sdk/template/app.manifest`. The manifest gives its name, version, title and the permissions it asks for (`files.read`, `files.write`, `network`, …).
    - [APP-PACKAGES.md](APP-PACKAGES.md) covers signing, installation and updates.
-   - For the image, add `"app:<manifest>:$U/<name>"` to the list in `scripts/build-media.sh`.
+   - To have it in an image you build, add `"app:<manifest>:<program>"` to the list in `scripts/build-media.sh`, as for the apps in `apps/`.
 3. **Run.**
    - Type `run <name>` in the Terminal. A packaged app is started by its name.
    - Its window opens on the desktop of the person at the screen. Only their programs, or root's, may open windows.
@@ -71,6 +71,7 @@ When matching on `Event` or `Action`, include a `_` arm. Later 1.x versions may 
    - Everything an app prints with `say` / `Line::say` goes to the serial log, prefixed `proc:`.
    - QEMU runs (`scripts/run.sh`, `scripts/qemu-test.py`) show it live. `sdkdemo` logs every step this way.
    - `aurora_sdk::log::line("…")` adds a line to the app's own log, `~/Library/Logs/<app>.log` of the person running it. The kernel names the log after the calling app, so an app cannot write another's, and adds the time, the uptime and the pid. It needs no permission. Lines are cut at 240 bytes; past 64 KiB the log moves to `<app>.log.1`. In the Terminal, `applog show <app> [n]` shows the newest lines and `applog list` lists the logs. Never log secrets.
+   - `aurora_sdk::log::Line` (1.13) is `Line::say` for projects of their own, which use `aurora-sdk` and nothing else.
    - `trace <pid>` or `trace run <app>` prints every system call the app makes, the way `strace` does. A crash leaves a report and a core file in `/var/log/crash/`; `scripts/symbolize.py` turns the report's offsets into function names (see [CONTRIBUTING.md](../CONTRIBUTING.md), section 4).
    - `display` in the Terminal shows the app-surface and app-service counters, refusals included.
    - Logic built on `appkit` (layouts, actions, dialogs) can be unit-tested on the build machine like any Rust crate. `appkit`'s own tests show how.
@@ -90,7 +91,7 @@ A launch that cannot open a window ends at once. The runner reports each change 
 
 | Event | Meaning |
 |---|---|
-| `Key(Key)` | Characters, arrows, Enter, Backspace, Escape, Tab, Shift-Tab, Home, End, Delete, and Ctrl+letter. `Key::Menu` (1.8, ABI 1.33) is the Menu key, or Shift+F10. |
+| `Key(Key)` | Characters, arrows, Enter, Backspace, Escape, Tab, Shift-Tab, Home, End, Delete, and Ctrl+letter (Ctrl with digits and signs since ABI 1.37). `Key::Menu` (1.8, ABI 1.33) is the Menu key, or Shift+F10. |
 | `Pointer` | Press, release and drag in the content's coordinates, with the buttons held. |
 | `Touch` | Touch points. |
 | `Scroll { x, y, by }` | The mouse wheel, `by` steps down or, for less than 0, up. The controls take it by themselves; an app that draws its own content reads it here. |
@@ -171,10 +172,17 @@ Each call below goes through the file service, under the same checks as everythi
 | `aurora_sdk::fs::list(dir)` | Lists a folder. |
 | `aurora_sdk::fs::exists(path)` (1.4) | Whether there is something there that the app may see. |
 | `aurora_sdk::fs::remove(path)` (1.4) | Deletes a file or an empty folder. |
+| `aurora_sdk::fs::make_folder(path)` (1.13) | Makes a folder in one that is there. `Errno::Exist` if something has that name. |
 | `aurora_sdk::home()` | The home folder of the person running the app. |
 | `aurora_sdk::data_dir(app)`, `prefs_dir(app)` | The app's own folders. |
 
-The file dialog: `cx.open_dialog(tag, Mode::Open | Mode::Save, dir)`.
+An app that reads files from strangers should give up what it does not need before it opens the first one. `sandbox=app` in the manifest
+does that for an app that stays in the home folder and `/public`. One that needs more, a USB stick for example, calls
+`aurora_sdk::keep_to(app, &["/public", "/media"], write, net)` (1.13) at its start: from then on it reaches the home folder without
+`~/Library`, its own folders and what the list names, and no other program, driver or, without `net`, network. It can't be taken back.
+[Archive](../apps/archive/src/main.rs) does this.
+
+The file dialog: `cx.open_dialog(tag, Mode::Open | Mode::Save | Mode::Any, dir)`. `Mode::Any` (1.13) is for an app that takes folders too.
 - It is shown in the app's own window: folders first, an Up button, and a name field when saving.
 - The path chosen, or `None`, arrives in `App::file_chosen(tag, …)`.
 - The dialog lists only what the app itself may list.
@@ -196,6 +204,7 @@ The file dialog: `cx.open_dialog(tag, Mode::Open | Mode::Save, dir)`.
 | `aurora_sdk::time::unix()`, `zone()` | Seconds since 1970 in UTC, and the minutes the machine's time zone is ahead of UTC (0 before ABI 1.32). |
 | `DateTime::new(unix, zone)`, `.unix(zone)` | From seconds to a date and back. A date there is not gives `None`. |
 | `.weekday()`, `.date()`, `.time()`, `days_in_month(year, month)` | 0 for Monday to 6 for Sunday, `2026-12-25`, `14:05`, and the length of a month. |
+| `aurora_sdk::time::zones` (1.13) | The zones of the world: `find("Asia/Tokyo")`, `names()`, and how many minutes a zone is ahead of UTC at a moment, with summer time. |
 
 They need no permission and make no system call. The time zone may change while the app runs, so ask for it each time.
 
@@ -248,12 +257,15 @@ Event::Drop { token, .. } => {
 
 | Version | Rule |
 |---|---|
-| SDK version | `appkit::SDK_VERSION` is 1.12 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader; 1.4 undo, finding, tabs, double presses, and windows that change their size and title; 1.5 files read in parts; 1.6 the date and time; 1.7 files written in parts; 1.8 the menu of a text; 1.9 dragging text; 1.10 long work in pieces; 1.11 the app's menus on the bar; 1.12 printing). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
+| SDK version | `appkit::SDK_VERSION` is 1.13 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader; 1.4 undo, finding, tabs, double presses, and windows that change their size and title; 1.5 files read in parts; 1.6 the date and time; 1.7 files written in parts; 1.8 the menu of a text; 1.9 dragging text; 1.10 long work in pieces; 1.11 the app's menus on the bar; 1.12 printing; 1.13 limiting oneself, new folders, choosing a folder, the time in other places, and what a project of its own needs). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
 | Supported systems | ABI 1.15 and later (`appkit::compat::MIN_ABI`). `Features::for_abi(aurora_sdk::abi_minor())` says what a system offers, and the runner checks it. |
-| Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop, before 1.29 no mouse wheel, and before 1.30 no Page Up and Page Down, while the arrow keys come without Shift and the screen reader knows only the window's title. Before 1.31 windows keep their size and title, before 1.33 there is no menu of a text, before 1.34 no text is dragged, before 1.35 an app's menus are in its window, and before 1.36 an app cannot print. |
+| Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop, before 1.29 no mouse wheel, and before 1.30 no Page Up and Page Down, while the arrow keys come without Shift and the screen reader knows only the window's title. Before 1.31 windows keep their size and title, before 1.33 there is no menu of a text, before 1.34 no text is dragged, before 1.35 an app's menus are in its window, before 1.36 an app cannot print, and before 1.37 Ctrl with a digit or a sign does not reach it, so a shortcut like `Ctrl+1` does nothing there. |
 | How it is tested | `appkit` has host tests (48, plus the API tests). The QEMU display suite (`sdk_app` in `scripts/qemu-test.py`) runs `sdkdemo`, which checks the services itself. The suite then drives it as a person would: typing, clicks, the clipboard keys, a notification, the save dialog, losing and regaining the focus, and closing it. It drives `sdkpad` as well (`sdk_pad`), and the accessibility suite does with the screen reader on (`accessible_app`). |
 
 ## The samples
+
+The apps in [`apps/`](../apps) (Calculator, Archive and Clock) are built with the SDK alone, as anybody's would be
+([what each shows](DEVELOPERS.md#2-write-the-app)). The QEMU suite `apps` installs and uses them. The others are part of the SDK's own crate:
 
 `userland/sdk/src/bin/sdkdemo.rs` uses every service of the SDK, and the QEMU display suite drives it:
 - a text field;
@@ -267,8 +279,8 @@ with parts of it cut, copied and pasted, a choice and a picture. It keeps its te
 
 ## Not yet
 
-- **Rich text and more controls:** sliders, tabs, text in several styles and selecting a word with a double click are not done.
+- **Rich text and more controls:** sliders, tables and text in several styles are not done.
 - **Accessibility:** what an app draws itself is an image with a text to the screen reader. An app cannot describe parts of it yet.
-- **Drag and drop:** only files from Files into an app. There is no dragging out of an app, and no text drops.
+- **Drag and drop:** files can be dragged into an app but not out of one.
 - **Sound:** an app can play files through the system player, but cannot hand it samples of its own.
 - **Language bindings:** there are none. The SDK is Rust only.

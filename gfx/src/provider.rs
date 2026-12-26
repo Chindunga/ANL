@@ -298,6 +298,8 @@ pub trait Provider {
     fn read_text(&mut self, path: &str) -> Result<String, String>;
     /// Starts an app that comes with the system, for a file if `file` is not empty; its window opens by itself.
     fn start_app(&mut self, _app: &str, _file: &str) -> Result<(), String> { Err(String::from("not supported")) }
+    /// The installed app that says it opens files with this ending.
+    fn opener(&mut self, _ending: &str) -> Option<String> { None }
     fn is_dir(&mut self, path: &str) -> Option<bool>;
     fn search(&mut self, q: &str, limit: usize) -> Vec<Found>;
     fn run(&mut self, line: &str) -> Run;

@@ -27,6 +27,13 @@
 - Keys of your own: Help > Keyboard Shortcuts not only lists the desktop's keys now, others can be chosen there. An app, or Dark Appearance, can be given a key too. They are kept for each person, and the menus show them.
 - The number pad types digits and signs. It typed nothing in all earlier versions. A dead key followed by Space gives its sign (`^`), and Super or Alt with a letter that nothing is for no longer types the letter.
 - Programs give memory back that they no longer need. One that needed large blocks of ever new sizes, one after the other, could run out although most of it was free.
+- Apps: Ctrl+C or Ctrl+X in an empty field no longer empties the clipboard.
+- Apps: typing the first letters goes to a row of a list, in the Open and Save dialogs for example.
+- Apps: shortcuts such as Ctrl+1 reach them (ABI 1.37). Only Ctrl with a letter did before.
+- Three new apps in Software, for whoever wants them. Calculator reckons with 30 exact digits, so 0.1 + 0.2 is 0.3. Archive opens zip files, unpacks all or one of what is in them, and makes new ones; a name in an archive can never lead out of the folder it is unpacked into. Clock shows the time in other places, and has a timer and a stopwatch.
+- Apps can say which files they open (`opens=zip` in the manifest). Files and `open` start such an app; they showed every unknown file as text before.
+- Programs are smaller: what is installed no longer carries the names of its functions, which only the developer's copy needs.
+- For developers: `aurora-dev new` begins an app in a folder of its own, anywhere, that builds with one command. SDK 1.13.
 - For developers: a program too large to be started (2 MiB of code, data and first stack) is refused when its package is built, not when somebody opens it.
 - Printers in Settings: an administrator finds the printers on the network, adds them with a click or by address, compares and trusts the certificate of an encrypted one, chooses the default and removes them. The Terminal was needed for that before.
 - Encrypted printers (`ipps://`): documents of more than 16 KB did not get through in any earlier version, and neither did pages that are drawn on this computer. They do now.

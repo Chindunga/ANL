@@ -43,6 +43,22 @@ fn the_reader_says_what_is_in_a_programs_window() {
     assert_eq!(d.a11y_tree().count_focused(), 1);
 }
 
+/// Ctrl with a letter, a digit or a sign is the program's (digits and signs since ABI 1.37); nothing else comes that way.
+#[test]
+fn ctrl_in_a_program() {
+    use aurora_gfx::sysabi::{SURF_EV_SPECIAL, SURF_KEY_CTRL};
+    let mut d = desktop();
+    d.surface_new(8, 320, 200, "Pad").expect("a window");
+    for (k, c) in [('v', 'v'), ('1', '1'), ('=', '='), ('~', '~')] {
+        d.surface_events.clear();
+        d.handle(Event::Key(Key::Ctrl(k)), &mut System);
+        assert_eq!(d.surface_events, [(8, SURF_EV_SPECIAL, SURF_KEY_CTRL | c as i32, 0)]);
+    }
+    d.surface_events.clear();
+    for k in ['\u{E9}', ' ', '\u{1}'] { d.handle(Event::Key(Key::Ctrl(k)), &mut System); }
+    assert!(d.surface_events.is_empty());
+}
+
 /// A held key goes to a program as far as it types or moves: a button in it is pressed once.
 #[test]
 fn held_keys_in_a_program() {

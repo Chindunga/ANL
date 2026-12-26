@@ -218,6 +218,7 @@ impl Provider for Console {
     fn printer_do(&mut self, what: &str) -> Result<String, String> { self.s.printer_do(what) }
     fn print_file(&mut self, path: &str, printer: &str, how: &str) -> Result<String, String> { Provider::print_file(&mut self.s, path, printer, how) }
     fn start_app(&mut self, app: &str, file: &str) -> Result<(), String> { Provider::start_app(&mut self.s, app, file) }
+    fn opener(&mut self, ending: &str) -> Option<String> { self.s.opener(ending) }
     fn package_at(&mut self, path: &str) -> Result<aurora_gfx::provider::PkgRow, String> { self.s.package_info(path) }
     fn pending_prompt(&mut self) -> Option<aurora_gfx::provider::PromptReq> {
         // Only the person at the screen answers for their own programs; others wait for their person to return.

@@ -1,0 +1,6 @@
+name=calculator
+version=1.0.0
+abi=1
+title=Calculator
+summary=Works out what you type, with exact decimals
+sandbox=app
