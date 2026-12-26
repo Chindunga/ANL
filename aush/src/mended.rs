@@ -87,6 +87,12 @@ fn copy<D: BlockDevice>(fs: &mut AuraFs<D>) -> Option<(u64, String)> {
     Some((at.parse().ok()?, String::from(body)))
 }
 
+/// Whether the copy says what the list does.
+pub(crate) fn copied<D: BlockDevice>(fs: &mut AuraFs<D>) -> bool {
+    let list = fs.read_file(&Cred::KERNEL, seed::USERS).ok();
+    list.is_some() && list == copy(fs).map(|(_, c)| c.into_bytes())
+}
+
 /// Looks whether the list of accounts and its copy are whole, and renews one from the other. Answers whether the copy had to
 /// serve. A list that says something else than its copy was written after it, unless both are from the same time: then the
 /// disk gave back something else than was written.

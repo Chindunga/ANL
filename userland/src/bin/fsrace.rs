@@ -2,6 +2,11 @@
 //! four files and add to the same log. What the file calls promise (ABI 1.11) must hold whoever comes in between: a
 //! reader sees all of one write or none of it, and nothing added to a file is lost, doubled or torn. The first copy
 //! then checks what is left. (`aurafs/tests/model.rs` checks one caller's operations against a model.)
+//!
+//! `fsrace labels`: what a program has read of a labelled file it cannot put where more people read. `fsrace labels new`
+//! makes the folder `vault` before, which an administrator then labels.
+//!
+//! `fsrace long <MiB>`: a file of that length, longer than what the kernel would keep in memory, written, read and replaced.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -22,6 +27,8 @@ const RECORD: usize = 48;
 const DROP: u8 = 0x18;
 const MOVE: u8 = 0x19;
 const NEW_FOLDER: u8 = 0x15;
+const READ: u8 = 0x13;
+const PUT: u8 = 0x16;
 
 fn ok(what: &str, good: bool) { say(&format!("fsrace: {} {}\n", what, if good { "ok" } else { "BAD" })); }
 
@@ -84,10 +91,124 @@ fn kid(k: u32) -> i32 {
     added + 1000 * seen
 }
 
+/// Byte `i` of the long file of version `v`. (Not alike from one part to the next, so a part in a wrong place shows.)
+fn at(v: u32, i: usize) -> u8 { ((i as u32 ^ v).wrapping_mul(0x9E37_79B1) >> 24) as u8 }
+/// Opens `path` to be written and hands over `size` bytes of version `v`, without closing it. Answers the file's number.
+fn begin(path: &str, v: u32, size: usize, reply: &mut [u8]) -> Result<String, String> {
+    let (line, _) = file_call(sysabi::CALL_OPEN, &[path.as_bytes(), b"w"], reply)?;
+    let id = String::from(line.split(' ').next().unwrap_or(""));
+    let mut sent = 0;
+    while sent < size {
+        let n = (size - sent).min(sysabi::NET_CHUNK_MAX);
+        let mut req = Vec::with_capacity(id.len() + 1 + n);
+        req.extend_from_slice(id.as_bytes()); req.push(0);
+        req.extend((sent..sent + n).map(|i| at(v, i)));
+        sent += n;
+        if file_call(sysabi::CALL_FWRITE, &[&req], reply)?.0.parse() != Ok(sent) { return Err(String::from("not all of it was taken")); }
+    }
+    Ok(id)
+}
+/// Whether `path` is version `v` of `size` bytes: all of it, or a part here and there.
+fn is(path: &str, v: u32, size: usize, all: bool, reply: &mut [u8]) -> Result<bool, String> {
+    let (line, _) = file_call(sysabi::CALL_OPEN, &[path.as_bytes(), b"r"], reply)?;
+    let mut w = line.split(' ');
+    let id = String::from(w.next().unwrap_or(""));
+    let mut same = w.next().and_then(|s| s.parse().ok()) == Some(size);
+    let (mut off, step) = (0, if all { 0 } else { size / 37 });
+    while same && off < size {
+        let (o, l) = (format!("{}", off), format!("{}", (size - off).min(if all { sysabi::FILE_CHUNK_MAX } else { 5000 })));
+        let (_, d) = file_call(sysabi::CALL_FREAD, &[id.as_bytes(), o.as_bytes(), l.as_bytes()], reply)?;
+        same = !d.is_empty() && d.iter().enumerate().all(|(i, b)| *b == at(v, off + i));
+        off += d.len() + step;
+    }
+    let _ = file_call(sysabi::CALL_CLOSE, &[id.as_bytes()], reply);
+    Ok(same)
+}
+/// `vault/plan.txt` is labelled above `open.txt` beside it. Each way of reading in a process of its own, as what a process has
+/// read stays with it.
+fn labels(way: &str) -> i32 {
+    let mut reply = alloc::vec![0u8; 512 + sysabi::FILE_CHUNK_MAX];
+    let dir = folder(&mut reply);
+    let (vault, secret, open) = (format!("{}/vault", dir), format!("{}/vault/plan.txt", dir), format!("{}/open.txt", dir));
+    let (secret, open) = (&secret[..], &open[..]);
+    let r = &mut reply[..];
+    let said = |id: u8, args: &[&str], r: &mut [u8]| {
+        let mut req = alloc::vec![id, b'/'];
+        for a in args { req.push(0); req.extend_from_slice(a.as_bytes()); }
+        let n = call(&req, r);
+        String::from_utf8_lossy(&r[..n]).into_owned()
+    };
+    let refused = |t: &str| t.contains("it may not store it in");
+    match way {
+        "new" => {
+            for d in [&dir, &vault] { let _ = file_call(NEW_FOLDER, &[d.as_bytes()], r); }
+            ok("the files for the labels are made", store(secret, "w", b"launch at dawn", r).is_ok() && store(open, "w", b"for everybody", r).is_ok());
+            say("fsrace: done\n");
+        }
+        "call" => {
+            let before = !refused(&said(PUT, &[open, "nothing"], r));
+            let read = said(READ, &[secret], r).contains("launch");
+            let after = refused(&said(PUT, &[open, "launch"], r)) && file_call(sysabi::CALL_OPEN, &[open.as_bytes(), b"w"], r).is_err();
+            ok("what the read call gave a program stays above the label", before && read && after);
+        }
+        "map" => {
+            let read = mmap_file(secret, 4096, false).is_ok_and(|p| unsafe { core::slice::from_raw_parts(p, 6) } == b"launch");
+            let after = refused(&said(PUT, &[open, "launch"], r)) && mmap_file_shared(open, 4096, true, true).is_err() && mmap_file_shared(open, 4096, false, false).is_ok();
+            ok("what a program read in a mapped file stays above the label", read && after);
+        }
+        "mapped" => {
+            let first = mmap_file_shared(open, 4096, true, true).is_ok();
+            let after = mmap_file(secret, 4096, false).is_err() && !said(READ, &[secret], r).contains("launch") && file_call(sysabi::CALL_OPEN, &[secret.as_bytes(), b"r"], r).is_err();
+            ok("a program that writes to a mapped file is not given what may not go there", first && after);
+        }
+        _ => {
+            for w in ["call", "map", "mapped"] { let _ = spawn_with_args("fsrace", format!("labels\0{}\0", w).as_bytes()).and_then(wait); }
+            say("fsrace: done\n");
+        }
+    }
+    0
+}
+
+fn long(size: usize) -> Result<(), String> {
+    let mut reply = alloc::vec![0u8; 512 + sysabi::FILE_CHUNK_MAX];
+    let r = &mut reply[..];
+    let dir = folder(r);
+    let _ = file_call(NEW_FOLDER, &[dir.as_bytes()], r);
+    let path = format!("{}/long", dir);
+    let _ = file_call(DROP, &[path.as_bytes()], r);
+    let t0 = uptime_ms();
+    let id = begin(&path, 1, size, r)?;
+    ok("a long file is not there before it is whole", is(&path, 1, size, false, r).is_err());
+    file_call(sysabi::CALL_CLOSE, &[id.as_bytes()], r)?;
+    let t1 = uptime_ms();
+    let same = is(&path, 1, size, true, r)?;
+    ok("a long file is as it was written", same);
+    say(&format!("fsrace: {} bytes written in {} ms, read in {} ms\n", size, t1 - t0, uptime_ms() - t1));
+    // Another version of a third, thrown away; the first one stays. Then one that replaces it.
+    let id = begin(&path, 2, size / 3, r)?;
+    file_call(sysabi::CALL_CLOSE, &[id.as_bytes(), b"drop"], r)?;
+    let same = is(&path, 1, size, false, r)?;
+    ok("a write that is given up leaves the file as it was", same);
+    let id = begin(&path, 3, size / 3, r)?;
+    let before = is(&path, 1, size, false, r)?;
+    file_call(sysabi::CALL_CLOSE, &[id.as_bytes()], r)?;
+    let after = is(&path, 3, size / 3, true, r)?;
+    ok("a write that is finished replaces it at once", before && after);
+    let _ = file_call(DROP, &[path.as_bytes()], r);
+    Ok(())
+}
+
 fn main() -> i32 {
     heap_init();
     let mut b = [0u8; 64];
     let block = args_into(&mut b);
+    let mut l = arg_block(block).0.skip_while(|x| *x != "labels");
+    if l.next().is_some() { return labels(l.next().unwrap_or("")); }
+    if let Some(mib) = arg_block(block).0.skip_while(|x| *x != "long").nth(1).and_then(|x| x.parse::<usize>().ok()) {
+        if let Err(e) = long(mib << 20) { say(&format!("fsrace: long BAD: {}\n", e)); }
+        say("fsrace: done\n");
+        return 0;
+    }
     let mut a = arg_block(block).0.skip_while(|x| *x != "copy").skip(1);
     if let Some(k) = a.next().and_then(|x| x.parse().ok()) { return kid(k); }
     let mut reply = alloc::vec![0u8; 512 + sysabi::FILE_CHUNK_MAX];

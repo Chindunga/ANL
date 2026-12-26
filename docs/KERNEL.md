@@ -1176,22 +1176,40 @@ service. ABI 1.11 adds four system-service requests that move raw bytes and noth
 | `CALL_CLOSE` (0xF7) | file, [`drop`] | `ok` |
 
 A file opened for reading stays what it was at that moment. On AuraFS a file of 256 KiB or more is held open and read
-in the parts asked for ("Files held open" in [AURAFS.md](AURAFS.md)); others are read whole at open. A write collects
-the bytes and stores them in one piece at close, so a reader never sees half a file and a failed or dropped write
-stores nothing. Opening is checked as `read` (mode `r`)
+in the parts asked for ("Files held open" in [AURAFS.md](AURAFS.md)); others are read whole at open. A write shows at
+close, all of it at once, so a reader never sees half a file and a failed or dropped write leaves the file as it was.
+Until then a short one waits in memory; one that gets longer than 1 MiB on AuraFS (8 MiB on a compressed volume) goes to
+the disk as it comes ("Files written in parts"). Opening is checked as `read` (mode `r`)
 or `put` (`w`, `a`): sphere and access lists, path limits, app permissions and prompts, System Integrity and other
 processes' exclusive locks; the store at close checks access, labels and locks again. A process holds at most 8
-open files. Those kept in memory are at most 32 MiB each and 64 MiB for everyone; held ones take none and may be
-longer. Files a process leaves open are dropped when it ends. The code is `aush/src/files.rs` (host-tested) with the glue in `serve` in `calls.rs`.
+open files. Those kept in memory are at most 32 MiB each and 48 MiB for everyone; those held, or written in parts, take
+none and may be longer. Files a process leaves open are dropped when it ends. The code is `aush/src/files.rs` (host-tested) with the glue in `serve` in `calls.rs`.
 
-Labels follow the data. Each process has a read level, the highest label it has opened for reading, and it may
+Labels follow the data. Each process has a read level, the highest label of what it has read, and it may
 not store into a file of a lower level for the rest of its life. Where `dup`, `move` and `unpack` checked one
-call, this holds across a whole program.
+call, this holds across a whole program, whichever way it reads and writes (since 2026-12-26; only open files counted
+before, one thread at a time):
+- **Reading:** an open file, a mapped one, or the calls `read`, `sum` and `tag`.
+- **Writing:** a file opened for writing (asked again when it is closed), `msync`, a shared mapping, the calls `put`, `add`
+  and `tag`, or the app's own log (`applog`).
+- A program that has a file mapped to write to it is not given anything of a higher level until it ends, as what it
+  writes there shows at once.
+- What a person types in the Terminal with `put`, `add` or `tag` does not count as what the shell has read, and each
+  command of the shell counts by itself: what it showed is on the screen and no longer in its hands.
+- `backup restore` goes by the level of the old place: what was there may not come back to a lower one. Backups do not
+  hold labels themselves yet, so a file whose own label went with it comes back with the label of its folder.
+
+What one program hands to another (arguments, messages, the clipboard, shared memory) or sends over the network is not
+followed.
 
 `pack`, `unpack` and `sum` now run in the Aura Shell program in ring 3 (`userland/src/bin/aush.rs`), streamed in
 chunks with `miniz_oxide` and `sha2`. The kernel is built without them (`aush` feature `formats` off), so a
 crafted archive reaches only the shell process. Programs other than the shell get "runs in the Aura Shell
 program" for those three calls.
+
+`read` works in the program too (since 2026-12-26): it shows up to 1 MiB of text or 50,000 lines and
+says how much of the file that is (`Shown` in `aush/src/view.rs`). An answer of the kernel is at most 64 KiB, and a longer
+file used to end there without a word. The call `read` answers other programs with up to 60 KiB and the same note.
 
 ### Listings as data (ABI 1.12)
 

@@ -4,18 +4,18 @@ use super::*;
 use proc::{sysabi::Errno, FileOp, Filed, SwapOp};
 
 /// The kernel task's part of memory: files mapped by programs, programs started by programs, and the swap area.
-pub(crate) fn pass(s: &mut Sess) {
+pub(crate) fn pass(s: &mut Sess, files: &mut aush::files::Files) {
     write_back(s);
     for h in filemap::take_let_go() {
         s.fs.release(h);
         if TEST_SERIAL { serial::write_line(&format!("mmap: a file is let go of; {} still held", s.fs.root.held().0)); }
     }
-    programs(s);
+    programs(s, files);
     proc::serve_swap(&mut |op| swap_area(s, op));
 }
 
 /// Programs starting programs, and what else takes the file system or time (`proc::serve_memory`).
-pub(crate) fn programs(s: &mut Sess) { proc::serve_memory(&mut start, &mut |pid, path, uid, _user, op| file(s, pid, path, uid, op)); }
+pub(crate) fn programs(s: &mut Sess, files: &mut aush::files::Files) { proc::serve_memory(&mut start, &mut |pid, path, uid, _user, op| file(s, files, pid, path, uid, op)); }
 
 /// Between the kernel loop's slow phases: the pages on disk that programs began to wait for meanwhile.
 pub(crate) fn pageins(s: &mut Sess) { proc::serve_pageins(false, &mut |op| swap_area(s, op)); }
@@ -26,10 +26,7 @@ fn write_back(s: &mut Sess) {
     for (path, uid, data) in shm::take_writebacks() {
         let Some(acc) = s.accounts.iter().find(|a| a.uid == uid).cloned() else { continue };
         let cred = Cred { uid: acc.uid, admin: acc.admin };
-        let mut out = s.fs.read_file(&cred, &path).unwrap_or_default();
-        if out.len() < data.len() { out.resize(data.len(), 0); }
-        out[..data.len()].copy_from_slice(&data);
-        let ok = s.fs.write_file(&cred, &path, &out, false).is_ok() && s.fs.sync_all().is_ok();
+        let ok = s.fs.write_start(&cred, &path, &data).is_ok() && s.fs.sync_all().is_ok();
         if TEST_SERIAL { serial::write_line(&format!("pcache: wrote {} bytes back to {} as uid {}: {}", data.len(), path, uid, if ok { "ok" } else { "failed" })); }
     }
 }
@@ -68,7 +65,7 @@ fn start(name: &str, file: Option<&[u8]>, uid: u32, user: &str) -> Result<u32, E
 /// mmap of a file: the same rules as `read` for an app (its own data folders always), then the file
 /// system's own access check for the user. msync: the rules of `put`, then the file system's write check.
 /// spawn of a file: built-in programs may start any file the user can read; an app still needs the right to read it.
-fn file(s: &mut Sess, pid: u32, path: &str, uid: u32, op: FileOp) -> Result<Filed, Errno> {
+fn file(s: &mut Sess, files: &mut aush::files::Files, pid: u32, path: &str, uid: u32, op: FileOp) -> Result<Filed, Errno> {
     let Some(acc) = s.accounts.iter().find(|a| a.uid == uid).cloned() else { return Err(Errno::Acces) };
     if !path.starts_with('/') || path.contains("..") { return Err(Errno::Inval); }
     if let Some(v) = proc::veil_of(pid) {
@@ -89,8 +86,21 @@ fn file(s: &mut Sess, pid: u32, path: &str, uid: u32, op: FileOp) -> Result<File
         s.me = saved;
         return Err(Errno::Acces);
     }
+    if s.fs.stat(&cred, path).is_ok() {
+        // What the program has read may not go where fewer people may read it, and this is a way in and out like open files.
+        let (saved, at) = (core::mem::replace(&mut s.me, acc.clone()), aurafs::normalize("/", path));
+        let r = match op {
+            FileOp::Exec => Ok(()),
+            FileOp::Map | FileOp::MapParts => s.may_read(files, pid, &at),
+            FileOp::MapWrite => s.maps(files, pid, &at),
+            FileOp::Write(_) => s.may_store(files, pid, &at),
+        };
+        s.me = saved;
+        if let Err(why) = r { serial::write_line(&format!("[deny] pid {}: {}", pid, why)); return Err(Errno::Acces); }
+    }
     let fs_err = |e: aurafs::FsError| match e { aurafs::FsError::Denied | aurafs::FsError::ReadOnly => Errno::Acces, aurafs::FsError::NotFound => Errno::NoEnt,
-        aurafs::FsError::Quota | aurafs::FsError::NoSpace => Errno::NoSpc, aurafs::FsError::TooLarge => Errno::TooBig, _ => Errno::Inval };
+        aurafs::FsError::Quota | aurafs::FsError::NoSpace => Errno::NoSpc, aurafs::FsError::TooLarge => Errno::TooBig,
+        aurafs::FsError::NoMemory => Errno::NoMem, _ => Errno::Inval };
     if matches!(op, FileOp::MapParts) && s.fs.stat(&cred, path).map_err(fs_err)?.size >= aush::files::IN_PARTS_FROM {
         match s.fs.hold(&cred, path) {
             Ok(h) => return Ok(Filed::Held(filemap::HeldFile::new(h))),
@@ -99,16 +109,16 @@ fn file(s: &mut Sess, pid: u32, path: &str, uid: u32, op: FileOp) -> Result<File
             Err(e) => return Err(fs_err(e)),
         }
     }
-    let current = s.fs.read_file(&cred, path).map_err(fs_err)?;
+    if let FileOp::Write(data) = op {
+        // The mapped bytes replace the start of the file; anything after them stays.
+        s.fs.read_first(&cred, path, 0).map_err(fs_err)?;
+        s.fs.write_start(&cred, path, data).map_err(fs_err)?;
+        let _ = s.fs.sync_all();
+        return Ok(Filed::Bytes(Vec::new()));
+    }
     if matches!(op, FileOp::MapWrite) { s.fs.check_write(&cred, path).map_err(fs_err)?; }
-    let FileOp::Write(data) = op else { return Ok(Filed::Bytes(current)) };
-    // The mapped bytes replace the start of the file; anything after them stays.
-    let mut out = current;
-    if out.len() < data.len() { out.resize(data.len(), 0); }
-    out[..data.len()].copy_from_slice(data);
-    s.fs.write_file(&cred, path, &out, false).map_err(fs_err)?;
-    let _ = s.fs.sync_all();
-    Ok(Filed::Bytes(Vec::new()))
+    let most = if matches!(op, FileOp::Exec) { proc::sysabi::SPAWN_FILE_MAX as usize } else { aurafs::WHOLE_MAX as usize };
+    s.fs.read_small(&cred, path, most).map(Filed::Bytes).map_err(fs_err)
 }
 
 /// The swap area: sealed cluster files under /var/swap on the root volume, or a swap partition when the kernel claimed

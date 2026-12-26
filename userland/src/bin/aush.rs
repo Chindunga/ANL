@@ -83,6 +83,26 @@ impl Shell {
             self.cwd = String::from(c); self.user = String::from(u); self.home = String::from(hm); self.admin = a == "1";
         }
         if !lines.is_empty() { self.out.push_str(lines); if !lines.ends_with('\n') { self.out.push('\n'); } }
+        // There is room for this much of an answer, and the rest of it is lost.
+        if n == self.reply.len() { self.line(format!("{}... and more: the answer is longer than can be shown", DIM)); }
+    }
+
+    /// `read <file>`: shown as it comes, so it may be of any length; what is longer than a person can look at is cut off.
+    fn read(&mut self, a: &[&str]) {
+        let Some(f) = a.first() else { self.line(format!("{}read: usage: read <file>", ERR)); return };
+        let p = self.abs(f);
+        let (id, size) = match self.fopen(&p, "r") { Ok(x) => x, Err(e) => { self.line(format!("{}read: {}", ERR, e)); return; } };
+        let (mut shown, mut off) = (view::Shown::new(view::SHOW_BYTES, view::SHOW_LINES), 0);
+        while off < size {
+            match self.fread(&id, off, (size - off).min(sysabi::FILE_CHUNK_MAX)) {
+                Ok(d) if !d.is_empty() => { off += d.len(); if !shown.add(&d, &mut self.out) { break; } }
+                Ok(_) => { self.line(format!("{}read: file ended early", ERR)); break; }
+                Err(e) => { self.line(format!("{}read: {}", ERR, e)); break; }
+            }
+            self.flush();
+        }
+        let _ = self.fclose(&id);
+        shown.end(size as u64, &mut self.out);
     }
 
 
@@ -423,6 +443,7 @@ impl Shell {
             calls::CALLS_ => self.help(&args),
             calls::HERE => { let p = self.pretty(&self.cwd); let c = self.cwd.clone(); self.line(format!("{}{}", ACCENT, p)); if p != c { self.line(format!("{}  {}", DIM, c)); } }
             calls::SAY => { let t = args.join(" "); self.line(t); }
+            calls::READ => self.read(&args),
             calls::SUM => self.sum(&args),
             calls::PACK => self.pack(&args),
             calls::UNPACK => self.unpack(&args),

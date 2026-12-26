@@ -967,6 +967,14 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   12 chosen kinds of damage and 40,000 random ones, after which no account may read more than before and all that was not
   damaged is as it was. QEMU: `mend`. The list of accounts, without which nobody could sign in, has a copy with a digest
   now. Open: checksums of what is in files.
+- **Long files in parts, on AuraFS (2026-12-26).** A file was read and written whole in the kernel's memory, so `cat` on a
+  file of a few MiB could stop the machine (seen in QEMU). AuraFS now writes files in parts as it reads them
+  ([ADR 0009](adr/0009-aurafs-files-in-parts.md)): 64 MiB in less than 6 MiB of memory, and still the old file or the
+  new one after a cut at any write. `vault rotate` goes file by file and survives a power cut; it lost files before. `read`
+  shows files in the shell program, and says where it stops. QEMU: `storage` (40 MiB by a program, and what stopped the
+  machine), `fde`. Open: the same for the formats of `fsd`, and backups of long files.
+- **Labels, whichever way (2026-12-26).** What a process has read by any call, a mapped file or another thread counts for
+  what it may store (finding 26 of [SECURITY-REVIEW.md](SECURITY-REVIEW.md)). QEMU: `audit`.
 - **The name on the network (2026-12-25).** `discoverable` is a setting of configd's, off at first. With it on, the
   kernel gives netd the name (`OP_NAME`) and opens UDP port 5353 in the firewall. netd tells the DHCP server and keeps
   `<name>.local` with `netproto::mdns` (10 host tests, one with several machines on one link; the `dns` fuzz target).

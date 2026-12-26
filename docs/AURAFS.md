@@ -310,12 +310,29 @@ A program that opens a file for reading holds it (`AuraFs::hold`, `aurafs/src/he
 - Only the blocks asked for are read. Of a file sealed by block, each is checked against the one before it. Of a
   compressed file, each chunk is checked by its checksum. Where the chunks begin is looked up as far as it is needed.
 - Shredding a file or scrubbing the volume ends the holds on the blocks they clear. Locking an account ends those on
-  its encrypted files, and rotating its key carries them over to the new one. A read after that fails.
+  its encrypted files; a read after that fails. When its key changes, a held file is read with the one it was written with.
 
 Reading a part proves less than reading the whole. The seals show that each block belongs to this file at this
 place, after the block before it. They do not show that two distant parts come from the same version of the file,
 if somebody with the disk put older blocks back; that shows only in the block where the versions meet. Files under 256 KiB are still read whole and checked when they are
 opened, and so are files under one seal ([ADR 0008](adr/0008-aurafs-held-files.md)).
+
+### Files written in parts
+A write is one change of the volume, so the whole file used to be in memory first. `AuraFs::begin`, `put` and `finish`
+(`aurafs/src/fresh.rs`) take it as it comes:
+- The parts go to free blocks, encrypted as they come if the file is to be. No inode names the blocks, so nobody sees the
+  file, and after a power cut they are free. In memory they are kept from being used for something else.
+- `finish` writes the last block and changes the inode, in one transaction: the path shows the file before or the new
+  one. Who may write there, and the quota, are asked again then.
+- `abandon`, a full disk or a locked account ends it, and nothing has changed.
+- Copying, publishing, giving away, encrypting and re-encrypting a file go through it as well, 1 MiB at a time. A file of
+  64 MiB takes less than 6 MiB of memory (`aurafs/tests/fresh.rs`).
+- A volume that compresses takes up to 8 MiB whole, to see whether they shrink; longer files it stores as they are.
+  Files under one seal (volumes from before) and v4 volumes take files whole.
+
+Where a file still has to be whole in memory (`read_file`: programs, settings, documents to be printed) 32 MiB is the
+most, and a file for which there is no memory is refused; a failed request for memory would stop the kernel
+([ADR 0009](adr/0009-aurafs-files-in-parts.md)).
 
 Private mappings hold their file the same way and read a page when it is touched ("Mapped files" in
 [KERNEL.md](KERNEL.md)).
@@ -330,10 +347,16 @@ files, files under the whole-file seal and files on v4 volumes are written whole
 
 ### Rotating a file key, shredding and scrubbing
 `vault rotate <pin>` makes a new file key for the signed-in account and
-rewrites every encrypted file it owns under it (`AuraFs::rekey_owned`): all
-files are decrypted first; if rewriting fails partway, the files already
-done are put back under the old key. The accounts file then holds the new
-key (and, for a non-admin, a renewed escrow copy for the admin).
+rewrites every encrypted file it owns under it. The power may go at any time:
+1. Every file is read first (`AuraFs::rekey_begin`). If one is damaged, or there is no room for a second version of the
+   longest, nothing changes.
+2. The list of accounts and its copy get both keys, the new one and the one before (and so does the admin's escrow).
+3. The files are written again one by one (`rekey_rest`). What is written meanwhile has the new key. Which key a file has
+   is seen from its first block: only the right one opens it.
+4. When none is left with the old key, the list and its copy get the new key alone, and the old one is forgotten.
+
+After a cut, or if some files could not follow (the disk was full), both keys stay with the account, and the next sign-in
+goes on from there. `aush/src/tests.rs` cuts the power at every write, and again while the next sign-in completes it.
 
 `shred <file>` removes a file and writes zeros over the blocks it freed
 (`AuraFs::shred`). Earlier copy-on-write copies of the file and freed journal

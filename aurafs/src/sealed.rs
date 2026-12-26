@@ -43,13 +43,18 @@ pub(crate) fn plain_len(stored: u64) -> Option<u64> {
 
 /// Seals `body`, the end of a file from block `first` on; `before` is the tag of the block ahead of it. An empty
 /// file is one block that holds nothing.
-pub(crate) fn seal(key: &[u8; 32], of: Of, first: u32, mut before: [u8; TAG], body: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn seal(key: &[u8; 32], of: Of, first: u32, before: [u8; TAG], body: &[u8]) -> Result<Vec<u8>> {
+    seal_part(key, of, first, before, body, true)
+}
+
+/// Seals blocks of a file from `first` on; `ends`: the last of them is the file's. (All others are full.)
+pub(crate) fn seal_part(key: &[u8; 32], of: Of, first: u32, mut before: [u8; TAG], body: &[u8], ends: bool) -> Result<Vec<u8>> {
     let count = body.len().div_ceil(BODY).max(1);
     if u32::try_from(count).ok().and_then(|c| first.checked_add(c)).is_none() { return Err(FsError::TooLarge); }
     let mut out = Vec::with_capacity(body.len() + count * OVERHEAD);
     for i in 0..count {
         let part = &body[(i * BODY).min(body.len())..((i + 1) * BODY).min(body.len())];
-        let b = aead::seal(key, &aad(of, first + i as u32, i + 1 == count, &before), part);
+        let b = aead::seal(key, &aad(of, first + i as u32, ends && i + 1 == count, &before), part);
         before = tag_of(&b)?;
         out.extend_from_slice(&b);
     }

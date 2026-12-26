@@ -444,6 +444,8 @@ impl Console {
                     Ok(b) => { read = b; &read[..] }
                     Err(e) => { pb.fail(format!("it cannot be read: {}", e.as_str())); break true; }
                 },
+                // (What is being written is not opened to be read.)
+                _ => &[],
             };
             if part.is_empty() || !pb.fill(at, part) { pb.fail(String::from("the file could not be handed to the decoder")); break true; }
             at += part.len();

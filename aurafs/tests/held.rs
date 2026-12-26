@@ -144,7 +144,13 @@ fn keys_and_destruction() {
     for f in ["/home/alice/a", "/home/alice/b"] { fs.touch(&ALICE, f).unwrap(); fs.write_file(&ALICE, f, &body, false).unwrap(); }
     // Another key: what is held is read with the one it was written with.
     let (a, _) = fs.hold(&ALICE, "/home/alice/a").unwrap();
-    fs.rekey_owned(1000, [8; 32]).unwrap();
+    fs.rekey_begin(1000, [8; 32]).unwrap();
+    // (One that is opened now has the old key as well.)
+    let (early, _) = fs.hold(&ALICE, "/home/alice/b").unwrap();
+    assert_eq!(fs.rekey_rest(1000).unwrap(), (2, 0));
+    fs.rekey_end(1000);
+    assert!(fs.held_read(early, 100, 20_000).unwrap() == body[100..20_100]);
+    fs.release(early);
     assert!(fs.held_read(a, 100, 20_000).unwrap() == body[100..20_100]);
     let (b, _) = fs.hold(&ALICE, "/home/alice/b").unwrap();
     assert!(fs.held_read(b, 100, 20_000).unwrap() == body[100..20_100]);

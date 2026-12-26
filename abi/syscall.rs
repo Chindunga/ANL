@@ -312,16 +312,18 @@ pub const ELEVATE_REASON_MAX: usize = 120;
 /// Byte-stream file access through the system service (ABI 1.11), so programs can work on binary files without
 /// the kernel interpreting them. `CALL_OPEN` path, mode: mode `r` (read), `w` (replace) or `a` (append); answers
 /// `ok <file> <size>`. A file opened for reading stays what it was then, also after it was changed or removed; a
-/// write collects the bytes and stores them when the file is closed, so readers never see half a write. The same
+/// write shows when the file is closed, all of it at once, so readers never see half a write. The same
 /// checks as `read` (for `r`) or `put` (for `w` and `a`) apply: permissions, labels, path limits, app permissions
-/// and other processes' exclusive locks. At most `FILE_OPEN_MAX` files per process, `FILE_BYTES_MAX` bytes each; a
-/// file on an AuraFS volume may be longer to be read, and only the parts asked for are. Errors: `NoEnt`, `Acces`,
+/// and other processes' exclusive locks. At most `FILE_OPEN_MAX` files per process, `FILE_BYTES_MAX` bytes each. On
+/// an AuraFS volume a file may be longer, to be read (only the parts asked for are) and to be replaced (what is
+/// written goes to the disk as it comes); what is added with `a` at one time may not. Errors: `NoEnt`, `Acces`,
 /// `Inval`, `Again` (too many open), `TooBig`.
 pub const CALL_OPEN: u8 = 0xF4;
 /// `CALL_FREAD` file, offset, len: answers `ok <n>`, a newline, then `n` raw bytes (at most `FILE_CHUNK_MAX`).
 pub const CALL_FREAD: u8 = 0xF5;
 /// `CALL_FWRITE` file, then the raw bytes (the rest of the request after the zero byte that ends `file`): adds
-/// them to the end of what the file will hold. Answers `ok <total>`.
+/// them to the end of what the file will hold. Answers `ok <total>`. Errors: `TooBig`, `NoSpc` (the disk is full; the
+/// write is over and the file is as it was), `Pipe` (the volume or its key is gone), `Again` (no memory now).
 pub const CALL_FWRITE: u8 = 0xF6;
 /// `CALL_CLOSE` file, [`drop`]: for a write, stores the collected bytes (checks and locks are made again now), or
 /// with `drop` throws them away. Answers `ok`.

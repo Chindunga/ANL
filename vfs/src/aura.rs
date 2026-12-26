@@ -75,6 +75,11 @@ impl<S: Sectors + Clone + 'static> Volume for AuraVol<S> {
     fn hold(&mut self, path: &str) -> Result<(u32, u64)> { self.fs.hold(&Cred::KERNEL, path) }
     fn held_read(&mut self, id: u32, off: u64, len: usize) -> Result<Vec<u8>> { self.fs.held_read(id, off, len) }
     fn release(&mut self, id: u32) { self.fs.release(id); }
+    fn begin(&mut self, path: &str, size: u64) -> Result<u32> { self.fs.begin(&Cred::KERNEL, path, size) }
+    fn put(&mut self, id: u32, data: &[u8]) -> Result<()> { self.fs.put(id, data) }
+    fn finish(&mut self, id: u32, path: &str) -> Result<()> { self.fs.finish(&Cred::KERNEL, id, path) }
+    fn abandon(&mut self, id: u32) { self.fs.abandon(id); }
+    fn whole_up_to(&self) -> usize { self.fs.whole_up_to() }
     fn write(&mut self, path: &str, data: &[u8], append: bool) -> Result<()> { self.fs.write_file(&Cred::KERNEL, path, data, append) }
     fn make_dir(&mut self, path: &str) -> Result<()> { self.fs.make_dir(&Cred::KERNEL, path) }
     fn remove(&mut self, path: &str) -> Result<()> { self.fs.remove(&Cred::KERNEL, path) }

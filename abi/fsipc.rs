@@ -107,10 +107,10 @@ pub struct Ctl {
 }
 
 /// Errors in the order of their codes (code = index + 1).
-pub const ERRORS: [FsError; 17] = [
+pub const ERRORS: [FsError; 18] = [
     FsError::Io, FsError::BadMagic, FsError::Corrupt, FsError::NotFound, FsError::Exists, FsError::NotDir, FsError::IsDir,
     FsError::NotEmpty, FsError::NoSpace, FsError::Denied, FsError::InvalidName, FsError::TooLarge, FsError::Busy, FsError::Locked,
-    FsError::ReadOnly, FsError::Unsupported, FsError::Quota,
+    FsError::ReadOnly, FsError::Unsupported, FsError::Quota, FsError::NoMemory,
 ];
 pub fn err_code(e: FsError) -> u32 { ERRORS.iter().position(|x| *x == e).map_or(1, |i| i as u32 + 1) }
 /// The error for a code; anything unknown is a device error.

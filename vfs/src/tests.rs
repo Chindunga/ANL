@@ -576,3 +576,75 @@ fn held_files_on_mounted_volumes() {
     v.write_file(&Cred::KERNEL, "/media/stick/a.txt", b"fat", false).unwrap();
     assert!(matches!(v.hold(&Cred::KERNEL, "/media/stick/a.txt"), Err(FsError::Unsupported)));
 }
+
+/// Files longer than what is read as a whole go from volume to volume, and are changed at their beginning.
+#[test]
+fn long_files_go_across_volumes_in_parts() {
+    let mut root = aurafs::AuraFs::format(aurafs::RamDisk::new(30_000), "root", 1, 1).unwrap();
+    root.provision_dir("/home", 0, Sphere::System).unwrap();
+    root.provision_dir("/home/alice", 1000, Sphere::Private).unwrap();
+    root.unlock(1000, [7; 32]);
+    let mut v = Vfs::new(root);
+    let vol = aura::encrypt(Shared::new(MemDisk(std::vec![0u8; 100 << 20])), b"long passphrase", aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 }, "Vault Disk", 5).unwrap();
+    v.mount(vol, "usb1", false, Access::User(1000));
+    v.mount(Box::new(Fat::mount(MemDisk(fat_in_memory()), false).unwrap()), "fd0", false, Access::Everyone);
+    // 40 MiB; each part begins with its number.
+    let part: Vec<u8> = (0..PART).map(|i| (i * 7 + i / 251) as u8).collect();
+    let (here, there) = ("/home/alice/film", "/media/vault-disk/film");
+    let w = v.begin(&ALICE, here, 40 << 20).unwrap();
+    for i in 0..40u32 { v.put(&w, &i.to_le_bytes()).unwrap(); v.put(&w, &part[4..]).unwrap(); }
+    assert!(!v.exists(&ALICE, here));
+    v.finish(&ALICE, w).unwrap();
+    assert_eq!(v.read_file(&ALICE, here), Err(FsError::TooLarge));
+    let same = |v: &mut Vfs<aurafs::RamDisk>, p: &str, from: usize| {
+        let h = v.hold(&ALICE, p).unwrap();
+        assert_eq!(h.size, 40 << 20);
+        for i in from..40 { let b = v.held_read(&h, (i * PART) as u64, PART).unwrap(); assert!(b[..4] == (i as u32).to_le_bytes() && b[4..] == part[4..], "{p}: {i}"); }
+        v.release(h);
+    };
+    v.copy(&ALICE, here, there).unwrap();
+    same(&mut v, there, 0);
+    v.remove(&ALICE, here).unwrap();
+    v.rename(&ALICE, there, here).unwrap();
+    assert!(!v.exists(&ALICE, there));
+    same(&mut v, here, 0);
+    assert_eq!(v.read_first(&ALICE, here, 6).unwrap(), ([&0u32.to_le_bytes()[..], &part[4..6]].concat(), 40 << 20));
+    assert_eq!(v.read_small(&ALICE, here, 6), Err(FsError::TooLarge));
+    // Its beginning is written over, as by a program that has it mapped.
+    v.write_start(&ALICE, here, &std::vec![9; PART]).unwrap();
+    assert_eq!(v.read_first(&ALICE, here, 6).unwrap(), (std::vec![9; 6], 40 << 20));
+    same(&mut v, here, 1);
+    assert!(v.write_start(&BOB, here, b"x").is_err());
+    v.write_file(&ALICE, "/home/alice/a", b"short", false).unwrap();
+    v.write_start(&ALICE, "/home/alice/a", b"SH").unwrap();
+    v.write_start(&ALICE, "/home/alice/b", b"new").unwrap();
+    assert_eq!(v.read_file(&ALICE, "/home/alice/a").unwrap(), b"SHort");
+    v.write_start(&ALICE, "/home/alice/a", b"longer").unwrap();
+    assert_eq!((v.read_file(&ALICE, "/home/alice/a").unwrap(), v.read_file(&ALICE, "/home/alice/b").unwrap()), (b"longer".to_vec(), b"new".to_vec()));
+    // To a volume that takes files only whole: as long as that goes. Nothing is left behind of what failed.
+    v.copy(&ALICE, "/home/alice/a", "/media/stick/a").unwrap();
+    assert!(v.copy(&ALICE, here, "/media/stick/film").is_err() && !v.exists(&ALICE, "/media/stick/film"));
+    // No room there: the volume is as it was.
+    let (full, free) = ("/media/vault-disk/again", |v: &Vfs<aurafs::RamDisk>| v.mounts[0].vol.capacity().1);
+    v.copy(&ALICE, here, there).unwrap();
+    v.copy(&ALICE, here, "/media/vault-disk/two").unwrap();
+    let before = free(&v);
+    assert_eq!(v.copy(&ALICE, here, full), Err(FsError::NoSpace));
+    assert_eq!((v.exists(&ALICE, full), free(&v)), (false, before));
+    // One on its way to a volume that is taken out ends with it, also if it is put back.
+    let w = v.begin(&ALICE, "/media/vault-disk/late", 0).unwrap();
+    v.put(&w, b"x").unwrap();
+    assert!(v.begin(&BOB, "/media/vault-disk/late", 0).is_err());
+    let m = v.eject(&ALICE, "vault-disk").unwrap();
+    assert_eq!(v.put(&w, b"y"), Err(FsError::NotFound));
+    v.mount(m.vol, "usb1", false, Access::User(1000));
+    assert_eq!((v.finish(&ALICE, w), v.exists(&ALICE, "/media/vault-disk/late")), (Err(FsError::NotFound), false));
+    // Mapped while it was written: the mapping shows the new one.
+    let pc: &'static TestCache = Box::leak(Box::new(TestCache(Default::default(), Default::default())));
+    v.cache = Some(pc);
+    let w = v.begin(&ALICE, "/home/alice/a", 0).unwrap();
+    v.put(&w, b"written in parts").unwrap();
+    pc.0.lock().unwrap().insert(String::from("/home/alice/a"), b"longer".to_vec());
+    v.finish(&ALICE, w).unwrap();
+    assert_eq!((pc.read("/home/alice/a").unwrap(), v.begin(&ALICE, "/home/alice/a", 0).unwrap_err()), (b"written in parts".to_vec(), FsError::Unsupported));
+}

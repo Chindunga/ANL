@@ -341,8 +341,8 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let bundle = format!("{}/{}", dir, apppkg::bundle_name(&m.name));
         // What to keep for a rollback: the replaced package if it is another version, else what it kept.
         let previous = match &old {
-            Some(o) if o.version != m.version => self.fs.read_file(&c, &format!("{}/Contents/package", bundle)).ok(),
-            Some(_) => self.fs.read_file(&c, &format!("{}/Contents/previous", bundle)).ok(),
+            Some(o) if o.version != m.version => Some(format!("{}/Contents/package", bundle)),
+            Some(_) => Some(format!("{}/Contents/previous", bundle)),
             None => None,
         };
         // The new bundle is written beside the old one and swapped in by renames, so a power cut or a failed
@@ -355,7 +355,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             self.mkdirs(&c, &format!("{}/Contents/Resources", staged))?;
             self.fs.write_file(&c, &format!("{}/Contents/manifest", staged), &file[6..6 + n], false)?;
             self.fs.write_file(&c, &format!("{}/Contents/package", staged), file, false)?;
-            if let Some(p) = &previous { self.fs.write_file(&c, &format!("{}/Contents/previous", staged), p, false)?; }
+            if let Some(p) = previous.as_ref().filter(|p| self.fs.exists(&c, p)) { self.fs.copy(&c, p, &format!("{}/Contents/previous", staged))?; }
             let receipt = format!("name={}\nversion={}\nwhere={:?}\nsource={}\ninstalled-by={}\nat={}\n", m.name, m.version_text(), scope, source, self.me.name, self.host.epoch());
             // The receipt is written last: a staged bundle with one is complete.
             self.fs.write_file(&c, &format!("{}/Contents/receipt", staged), receipt.as_bytes(), false)

@@ -13,9 +13,10 @@ impl Host for MockHost {
     fn boot_log(&self) -> Vec<String> { std::vec!["[ ok ] boot".into()] }
 }
 
-fn session(user: &str) -> Session<RamDisk, MockHost> {
+fn session(user: &str) -> Session<RamDisk, MockHost> { session_with(user, 4096) }
+fn session_with(user: &str, blocks: usize) -> Session<RamDisk, MockHost> {
     users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
-    let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
+    let mut fs = AuraFs::format(RamDisk::new(blocks), "Aurora Disk", 1, 1).unwrap();
     seed::populate_fixture(&mut fs).unwrap();
     let mut s = Session::new(fs, MockHost, user);
     s.strict_surface = false;
@@ -855,6 +856,112 @@ fn vault_rotate_shred_and_scrub() {
     assert!(text(&s.exec("disk upgrade")).contains("already sealed block by block"));
 }
 
+/// Power fails at the write that uses the budget up. What was written stays, for whoever has the disk as well.
+#[derive(Clone)]
+struct CutDisk { disk: std::rc::Rc<std::cell::RefCell<RamDisk>>, budget: usize }
+impl CutDisk {
+    fn new(b: Vec<u8>, budget: usize) -> CutDisk { CutDisk { disk: std::rc::Rc::new(std::cell::RefCell::new(RamDisk::from_bytes(b))), budget } }
+    fn bytes(&self) -> Vec<u8> { self.disk.borrow().clone().into_bytes() }
+}
+impl aurafs::BlockDevice for CutDisk {
+    fn block_count(&self) -> u64 { self.disk.borrow().block_count() }
+    fn read_block(&mut self, n: u64, b: &mut [u8]) -> Result<(), FsError> { self.disk.borrow_mut().read_block(n, b) }
+    fn write_block(&mut self, n: u64, b: &[u8]) -> Result<(), FsError> {
+        if self.budget == 0 { return Err(FsError::Io); }
+        self.budget -= 1;
+        self.disk.borrow_mut().write_block(n, b)
+    }
+}
+
+/// Wherever the power goes while the file key is changed: every file opens afterwards, for the person and for the
+/// administrator, and the next sign-in completes the change.
+#[test]
+fn a_new_file_key_survives_a_power_cut_at_every_write() {
+    let mut s = session("alice");
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    let me = s.cred();
+    let body = |i: usize| vec_of(i, 3000 * i * i);
+    fn vec_of(i: usize, n: usize) -> Vec<u8> { (0..n).map(|k| (k * 7 + i + k / 251) as u8).collect() }
+    for i in 0..5 { s.fs.write_file(&me, &format!("/home/alice/{i}"), &body(i), false).unwrap(); }
+    let disk = s.fs.root.into_device().into_bytes();
+    let open = |disk: Vec<u8>| Session::new(AuraFs::mount(CutDisk::new(disk, usize::MAX), 2).unwrap(), MockHost, "alice");
+    let all_there = |s: &mut Session<CutDisk, MockHost>, at: &str| {
+        for i in 0..5 { assert!(s.fs.read_file(&Cred::KERNEL, &format!("/home/alice/{i}")).as_deref() == Ok(&body(i)[..]), "{at}: file {i}: {:?}", s.fs.read_file(&Cred::KERNEL, &format!("/home/alice/{i}")).err()); }
+    };
+    let (mut cut, mut halfway) = (0, 0);
+    loop {
+        let mut s = open(disk.clone());
+        assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+        let old = s.fs.key_of(1000).unwrap();
+        s.fs.root.device().budget = cut;
+        let done = text(&s.exec("vault rotate 1111")).contains("the old key opens nothing now");
+        let at = format!("cut at {cut}");
+        let left = s.fs.root.into_device().bytes();
+        // The administrator reads all of it, before alice has been there again.
+        let mut a = open(left.clone());
+        assert!(text(&a.exec("become admin 0000")).contains("signed in as admin"), "{at}");
+        all_there(&mut a, &at);
+        // Alice signs in, and that completes it; the power may go there as well.
+        let again = CutDisk::new(left, cut * 7 % 60);
+        if let Ok(fs) = AuraFs::mount(again.clone(), 2) { let _ = Session::new(fs, MockHost, "alice").exec("unlock 1111"); }
+        let mut s = open(again.bytes());
+        let said = text(&s.exec("unlock 1111"));
+        assert!(said.contains("unlocked"), "{at}: {said}");
+        all_there(&mut s, &at);
+        let now = s.fs.key_of(1000).unwrap();
+        assert!(now.before.is_none() && (!done || now != old), "{at}: {said}");
+        if said.contains("is complete") { halfway += 1; }
+        // With the last key alone, from the disk.
+        let mut fs = AuraFs::mount(s.fs.root.into_device(), 9).unwrap();
+        fs.unlock(1000, now);
+        for i in 0..5 { assert!(fs.read_file(&Cred::KERNEL, &format!("/home/alice/{i}")).as_deref() == Ok(&body(i)[..]), "{at}: file {i} with the last key"); }
+        assert!(fs.check().unwrap().errors.is_empty(), "{at}");
+        if done { break; }
+        cut += 1;
+    }
+    assert!(cut > 30 && halfway > 10, "{cut} cuts, {halfway} halfway");
+}
+
+#[test]
+fn a_new_file_key_when_files_cannot_follow() {
+    let mut s = session("alice");
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    let me = s.cred();
+    let old = s.fs.key_of(1000).unwrap();
+    let big: Vec<u8> = (0..6 << 20).map(|k| (k * 7 + k / 251) as u8).collect();
+    s.fs.write_file(&me, "/home/alice/big", &big, false).unwrap();
+    s.fs.write_file(&me, "/home/alice/small", b"small", false).unwrap();
+    // No room for a second version of the longest: nothing begins.
+    let free = s.fs.usage().free_blocks as usize;
+    s.fs.write_file(&me, "/public/fill", &std::vec![1; (free - 1000) * 4096], false).unwrap();
+    let t = text(&s.exec("vault rotate 1111"));
+    assert!(t.contains("nothing changed") && s.fs.key_of(1000) == Some(old), "{t}");
+    // The room is taken after it began (as by somebody else, after a power cut): the file keeps the key from before.
+    s.fs.remove(&me, "/public/fill").unwrap();
+    let new = [77; 32];
+    s.fs.rekey_begin(1000, new).unwrap();
+    let kek = users::check(&s.accounts[1], "1111").unwrap().kek.unwrap();
+    assert_eq!(s.accounts[1].uid, 1000);
+    s.keep_keys_of(1, &kek, &aurafs::Keys { now: new, before: Some(old.now) }).unwrap();
+    s.fs.write_file(&me, "/public/fill", &std::vec![1; (free - 1000) * 4096], false).unwrap();
+    let mut s = Session::new(AuraFs::mount(s.fs.root.into_device(), 2).unwrap(), MockHost, "alice");
+    let t = text(&s.exec("unlock 1111"));
+    assert!(t.contains("1 file(s) still have the file key from before"), "{t}");
+    assert_eq!((s.fs.read_file(&me, "/home/alice/small").unwrap(), s.fs.read_file(&me, "/home/alice/big").unwrap() == big), (b"small".to_vec(), true));
+    let t = text(&s.exec("vault rotate 1111"));
+    assert!(t.contains("not complete"), "{t}");
+    // A new PIN keeps both; so does another person's visit. What is added to a file with the old key moves it to the new one.
+    assert!(text(&s.exec("repin 1111 4321")).contains("PIN changed"));
+    assert!(text(&s.exec("become bob 2222")).contains("signed in as bob"));
+    s.fs.remove(&Cred::KERNEL, "/public/fill").unwrap();
+    assert!(text(&s.exec("become admin 0000")).contains("signed in as admin"));
+    assert!(s.fs.read_file(&Cred::KERNEL, "/home/alice/big").unwrap() == big);
+    let t = text(&s.exec("become alice 4321"));
+    assert!(t.contains("is complete: 1 more file(s)"), "{t}");
+    assert_eq!(s.fs.key_of(1000), Some(new.into()));
+    assert!(s.fs.read_file(&me, "/home/alice/big").unwrap() == big && s.fs.check().unwrap().errors.is_empty());
+}
+
 pub struct ClockHost(pub std::cell::Cell<u64>);
 impl Host for ClockHost {
     fn uptime_ms(&self) -> u64 { 61_000 }
@@ -946,6 +1053,11 @@ fn backups_run_list_restore_and_verify_from_the_shell() {
     assert!(t.contains("1 file(s) from snapshot 1"), "{}", t);
     assert_eq!(text(&s.exec("read /public/old.txt")), "first draft");
     assert!(text(&s.exec("backup restore /public/notes.txt 1 to /public/old.txt")).contains("already exists"));
+    // A label holds for what comes back too.
+    s.exec("clearance admin secret"); s.exec("label /public/notes.txt confidential"); s.exec("nest /public/vault"); s.exec("label /public/vault secret");
+    let t = text(&s.exec("backup restore /public/notes.txt 1 to /public/leak.txt"));
+    assert!(t.contains("may not be copied or moved to") && s.fs.stat(&Cred::KERNEL, "/public/leak.txt").is_err(), "{}", t);
+    assert!(text(&s.exec("backup restore /public/notes.txt 1 to /public/vault/notes.txt")).contains("1 file(s) from snapshot 1"));
     assert!(text(&s.exec("backup verify")).contains("every snapshot and object opens"));
     let st = text(&s.exec("backup"));
     assert!(st.contains("every     60 minutes") && st.contains("key       open"), "{}", st);
@@ -989,6 +1101,13 @@ fn labels_keep_files_from_accounts_without_clearance() {
     let t = text(&s.exec("dup /public/vault/x.txt /public/copy.txt"));
     assert!(t.contains("may not be copied or moved to") && s.fs.stat(&Cred::KERNEL, "/public/copy.txt").is_err(), "{}", t);
     assert!(text(&s.exec("move /public/vault/x.txt /public/x.txt")).contains("may not be copied or moved"));
+    // A label on the file itself: its archive would lie beside it without one, and what is in a labelled archive too.
+    s.exec("put /public/own.txt codes"); s.exec("pack /public/own.txt"); s.exec("move /public/own.txt.gz /public/arc.gz");
+    s.exec("become admin 0000"); s.exec("label /public/own.txt confidential"); s.exec("label /public/arc.gz confidential"); s.exec("become alice 1111");
+    for (l, made) in [("pack /public/own.txt", "/public/own.txt.gz"), ("unpack /public/arc.gz", "/public/arc")] {
+        assert!(text(&s.exec(l)).contains("may not be copied or moved to") && s.fs.stat(&Cred::KERNEL, made).is_err(), "{}", l);
+    }
+    assert!(text(&s.exec("unpack /public/arc.gz /public/vault/arc")).contains("CRC-32 ok"));
     s.exec("dup /public/vault/x.txt /public/vault/y.txt");
     assert!(s.fs.stat(&Cred::KERNEL, "/public/vault/y.txt").is_ok(), "a copy at the same level is fine");
     s.exec("put /public/mine.txt alice's plans");
@@ -1212,6 +1331,38 @@ fn byte_stream_files_snapshot_reads_store_writes_on_close_and_keep_labels() {
     s.file_open(&mut f, 10, "/public/vault/x.txt", "r").unwrap();
     s.file_write(&mut f, 10, &wid, b"launch").unwrap();
     assert!(s.file_close(&mut f, 10, &wid, false).is_err() && s.fs.stat(&Cred::KERNEL, "/public/late.txt").is_err());
+    // The same whichever way it comes and goes: by the calls, by a mapped file, and for all threads of a process.
+    let mut g = files::Files::new(|p| if p == 21 { 20 } else { p });
+    s.call_flow(&mut g, 20, calls::READ, &["/public/vault/x.txt"], false).unwrap();
+    for pid in [20, 21] {
+        assert!(s.call_flow(&mut g, pid, calls::PUT, &["/public/leak.txt", "launch"], false).unwrap_err().contains("may not store it"));
+        assert!(s.call_flow(&mut g, pid, calls::TAG, &["/public/out.bin", "note", "launch"], false).is_err());
+        assert!(s.file_open(&mut g, pid, "/public/leak.txt", "w").is_err() && s.maps(&mut g, pid, "/public/out.bin").is_err());
+        s.call_flow(&mut g, pid, calls::PUT, &["/public/vault/y.txt", "launch"], false).unwrap();
+        // (What somebody types is not what the shell read.)
+        s.call_flow(&mut g, pid, calls::PUT, &["/public/leak.txt", "launch"], true).unwrap();
+    }
+    // `add`, an app's log and `sum` alike; a new name for the file is not contents.
+    assert!(s.call_flow(&mut g, 20, calls::ADD, &["/public/leak.txt", "launch"], false).is_err() && s.log_flow(&g, 21, "demo").is_err());
+    s.call_flow(&mut g, 20, calls::NEST, &["/public/folder"], false).unwrap();
+    s.log_flow(&g, 23, "demo").unwrap();
+    s.call_flow(&mut g, 23, calls::SUM, &["/public/out.bin", "/public/vault/x.txt"], false).unwrap();
+    assert!(s.log_flow(&g, 23, "demo").is_err());
+    // The shell shows a file and goes on to the next command; other programs keep what they read until they end.
+    s.file_open(&mut g, 24, "/public/vault/x.txt", "r").unwrap();
+    g.next_command(24);
+    assert!(s.file_open(&mut g, 24, "/public/leak.txt", "w").is_err(), "still open");
+    g.open.retain(|o| o.pid != 24);
+    g.next_command(24);
+    s.file_open(&mut g, 24, "/public/leak.txt", "w").unwrap();
+    // What is written to a mapped file shows at once: who has one mapped is not given what may not go there.
+    s.maps(&mut g, 22, "/public/out.bin").unwrap();
+    s.maps(&mut g, 22, "/public/vault/x.txt").unwrap_err();
+    assert!(s.file_open(&mut g, 22, "/public/vault/x.txt", "r").unwrap_err().contains("has mapped /public/out.bin"));
+    assert!(s.call_flow(&mut g, 22, calls::READ, &["/public/vault/x.txt"], true).is_err());
+    s.call_flow(&mut g, 22, calls::PUT, &["/public/leak.txt", "nothing"], false).unwrap();
+    s.files_reap(&mut g, |p| p != 22);
+    assert!(g.mapped.is_empty());
     // Bob cannot open it at all; folders and System are refused; ended processes are forgotten.
     s.exec("become bob 2222");
     assert!(s.file_open(&mut f, 11, "/public/vault/x.txt", "r").unwrap_err().contains("clearance"));
@@ -1481,6 +1632,113 @@ fn concurrent_file_access_has_defined_results() {
     assert_eq!(read_all(&mut s, &mut f, 10, &r4), b"from the shell\n");
     // Handles belong to their process.
     assert!(s.file_read(&mut f, 99, &r4, "0", "4").is_err());
+}
+
+/// What a file costs does not follow from its length: one that is shown, printed or read by the system is read only
+/// as far as that takes, and what programs write is not collected in memory.
+#[test]
+fn long_files_are_not_read_to_be_shown() {
+    let mut s = session_with("alice", 24_000);
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    let me = s.cred();
+    let put = |s: &mut Session<RamDisk, MockHost>, p: &str, d: &[u8]| s.fs.write_file(&me, p, d, false).unwrap();
+    // Nothing but line ends: a line of the answer each would take more memory than the kernel has for a long file.
+    put(&mut s, "/home/alice/ends", &std::vec![b'\n'; 3 << 20]);
+    let r = s.exec("read ends").lines;
+    assert!(r.len() == view::SHOW_LINES + 1 && r[view::SHOW_LINES].contains("only the first 50000 lines are shown of 3.0 MiB"), "{} {:?}", r.len(), r.last());
+    // No text at all.
+    put(&mut s, "/home/alice/film.bin", &std::vec![0xFE; 40 << 20]);
+    let r = s.exec("cat film.bin").lines;
+    assert!(r.len() == 2 && r[0].len() == ANSWER_MOST && r[1].contains("only the first 20.0 KiB are shown of 40.0 MiB"), "{} {:?}", r.len(), r.last());
+    // Letters are not cut in two, and a short file ends without a word.
+    put(&mut s, "/home/alice/letters", &"é".repeat(700_000).into_bytes());
+    let mut odd = std::vec![b'x'];
+    odd.extend("é".repeat(700_000).into_bytes());
+    put(&mut s, "/home/alice/odd", &odd);
+    for (f, n) in [("letters", ANSWER_MOST), ("odd", ANSWER_MOST - 1)] {
+        let r = s.exec(&format!("read {f}")).lines;
+        assert!(r.len() == 2 && r[0].len() == n && !r[0].contains('\u{FFFD}'), "{f}: {}", r[0].len());
+    }
+    put(&mut s, "/home/alice/broken", b"caf\xC3");
+    assert_eq!(s.exec("read broken").lines, ["caf\u{FFFD}"]);
+    // The Notes window, printing, and the files that the system keeps in a person's home.
+    assert!(Provider::read_text(&mut s, "/home/alice/film.bin").unwrap_err().contains("longer than 1.0 MiB"));
+    put(&mut s, "/home/alice/short.bin", &std::vec![0xFE; 900_000]);
+    assert!(Provider::read_text(&mut s, "/home/alice/short.bin").unwrap_err().contains("not a text"));
+    assert!(text(&s.exec("print film.bin on lpt")).contains("larger than 4.0 MiB"));
+    s.fs.make_dir(&me, "/home/alice/Library").ok();
+    s.fs.make_dir(&me, "/home/alice/Library/Logs").ok();
+    for p in ["/home/alice/.aura-prefs", "/home/alice/Library/Logs/big.log"] { s.fs.copy(&me, "/home/alice/ends", p).unwrap(); }
+    assert!(text(&s.exec("applog show big")).contains("too long"));
+    s.save_pref("contrast", "on");
+    assert_eq!(s.fs.read_file(&me, "/home/alice/.aura-prefs").unwrap(), b"contrast on\n");
+    s.applog_append("big", 1, "goes on").unwrap();
+    assert!(text(&s.exec("applog show big")).contains("goes on"));
+}
+
+#[test]
+fn programs_write_files_of_any_length() {
+    let mut s = session_with("alice", 30_000);
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    let me = s.cred();
+    let mut f = files::Files::default();
+    let id = |r: Result<String, String>| r.unwrap().split(' ').nth(1).unwrap().to_string();
+    let part: Vec<u8> = (0..sysabi::FILE_CHUNK_MAX).map(|i| (i * 7 + i / 251) as u8).collect();
+    // 40 MiB, more than is ever read or written as a whole.
+    let parts = (40 << 20) / part.len();
+    for path in ["/home/alice/long", "/public/long"] {
+        s.fs.write_file(&me, path, b"the old one", false).unwrap();
+        let w = id(s.file_open(&mut f, 5, path, "w"));
+        for i in 0..parts {
+            let r = s.file_write(&mut f, 5, &w, &part).unwrap();
+            assert_eq!(r, format!("ok {}", (i + 1) * part.len()));
+            assert!(f.held() <= (1 << 20) + (512 << 10), "{} KiB held", f.held() >> 10);
+        }
+        assert_eq!(s.fs.read_file(&me, path).unwrap(), b"the old one");
+        s.file_close(&mut f, 5, &w, false).unwrap();
+        let r = id(s.file_open(&mut f, 5, path, "r"));
+        for i in [0, 1, parts / 2, parts - 1] { assert!(s.file_read(&mut f, 5, &r, &format!("{}", i * part.len()), "65536").unwrap().1 == part); }
+        assert_eq!(s.fs.stat(&me, path).unwrap().size as usize, parts * part.len());
+        s.file_close(&mut f, 5, &r, false).unwrap();
+    }
+    let long = |s: &mut Session<RamDisk, MockHost>, f: &mut files::Files, pid: u32, p: &str| {
+        let w = id(s.file_open(f, pid, p, "w"));
+        for _ in 0..30 { s.file_write(f, pid, &w, &part).unwrap(); }
+        w
+    };
+    // Given up, and of a program that ended: nothing is left of it.
+    let free = s.fs.usage().free_blocks;
+    let w = long(&mut s, &mut f, 5, "/public/none");
+    assert_eq!(s.fs.being_written(), 1);
+    s.file_close(&mut f, 5, &w, true).unwrap();
+    long(&mut s, &mut f, 6, "/public/none");
+    s.files_reap(&mut f, |p| p != 6);
+    assert_eq!((s.fs.being_written(), s.fs.usage().free_blocks, s.fs.exists(&me, "/public/none")), (0, free, false));
+    // The disk fills up: that is said when it happens, and again at the end; the old file stays.
+    s.fs.write_file(&me, "/public/kept", b"kept", false).unwrap();
+    let w = long(&mut s, &mut f, 5, "/public/kept");
+    let e = loop { if let Err(e) = s.file_write(&mut f, 5, &w, &part) { break e; } };
+    assert!(e.starts_with(&format!("{}{} ", style::ERR, sysabi::Errno::NoSpc as i32)), "{e}");
+    assert_eq!(s.file_write(&mut f, 5, &w, &part).unwrap_err(), e);
+    assert_eq!(s.file_close(&mut f, 5, &w, false).unwrap_err(), e);
+    assert_eq!((s.fs.read_file(&me, "/public/kept").unwrap(), s.fs.being_written()), (b"kept".to_vec(), 0));
+    // The key goes: so does what was written with it.
+    let w = long(&mut s, &mut f, 5, "/home/alice/other");
+    s.fs.lock(1000);
+    assert!(s.file_write(&mut f, 5, &w, &part).unwrap_err().contains("can no longer be written"));
+    // What is added to a file waits in memory, up to a limit, and takes no more than it needs.
+    s.fs.write_file(&me, "/public/log", b"begin ", false).unwrap();
+    let a = id(s.file_open(&mut f, 5, "/public/log", "a"));
+    let mut n = 0;
+    let e = loop {
+        match s.file_write(&mut f, 5, &a, &part) { Ok(_) => n += part.len(), Err(e) => break e }
+        assert!(f.held() <= n + n / 4 + (256 << 10) && f.held() <= sysabi::FILE_BYTES_MAX, "{n}: {} held", f.held());
+    };
+    assert!(e.contains("at most 32 MiB") && n + part.len() > sysabi::FILE_BYTES_MAX, "{n} {e}");
+    s.fs.remove(&me, "/public/long").unwrap();
+    s.file_close(&mut f, 5, &a, false).unwrap();
+    assert_eq!(s.fs.stat(&me, "/public/log").unwrap().size as usize, n + 6);
+    assert!(s.fs.check().unwrap().errors.is_empty());
 }
 
 #[test]

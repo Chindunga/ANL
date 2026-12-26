@@ -164,6 +164,17 @@ pub trait Host {
 /// Wrong PINs allowed before sign-in pauses, and how long it pauses.
 pub const PIN_TRIES: u32 = 5;
 pub const PIN_HOLD_MS: u64 = 30_000;
+/// The longest file that a window shows as text.
+pub const TEXT_MOST: usize = 1 << 20;
+/// What the call `read` answers at most: an answer longer than 64 KiB is cut off. (The Terminal's `read` is the shell
+/// program's, which reads the file in parts.)
+pub const ANSWER_MOST: usize = 60 << 10;
+/// Why files may keep the file key from before when it is changed, and what then.
+const KEY_LEFT: &str = "there is no room to write them, or they are damaged; they follow when you next sign in";
+/// The longest document that can be printed (the print service takes no longer one, nor does the parallel port).
+pub const PRINT_MOST: usize = 4 << 20;
+/// Files of settings and of programs' logs are not longer than this.
+const SMALL_MOST: usize = 256 << 10;
 
 pub const SEARCH_ROOTS: [&str; 8] = ["/home", "/root", "/public", "/tmp", "/System/Applications", "/Applications", "/opt/aura", "/media"];
 pub const APPS: [&str; 7] = ["Files", "Terminal", "Find", "Settings", "Notes", "Task Manager", "Software"];
@@ -258,6 +269,9 @@ pub fn human(bytes: u64) -> String {
     while v >= 1024.0 && u < units.len() - 1 { v /= 1024.0; u += 1; }
     format!("{}.{} {}", v as u64, ((v - (v as u64) as f64) * 10.0) as u64, units[u])
 }
+
+/// Where `unpack` puts what is in the archive `p` when no place is named.
+pub(crate) fn unpacked(p: &str) -> String { match p.strip_suffix(".gz") { Some(s) => String::from(s), None => format!("{}.out", p) } }
 
 pub fn tokenize(line: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -448,7 +462,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     fn save_pref(&mut self, key: &str, value: &str) {
         let c = self.cred();
         let path = format!("{}/{}", self.me.home.trim_end_matches('/'), Self::PREFS);
-        let old = self.fs.read_file(&c, &path).ok().map(|d| String::from_utf8_lossy(&d).into_owned()).unwrap_or_default();
+        let old = self.fs.read_small(&c, &path, SMALL_MOST).ok().map(|d| String::from_utf8_lossy(&d).into_owned()).unwrap_or_default();
         let mut text: String = old.lines().filter(|l| l.split(' ').next() != Some(key) && !l.trim().is_empty()).take(32)
             .map(|l| format!("{}\n", l)).collect();
         text.push_str(&format!("{} {}\n", key, value));
@@ -467,6 +481,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         ok.then(|| String::from(app))
     }
 
+    /// Where the log of `app` is.
+    pub(crate) fn applog_path(&self, app: &str) -> String { format!("{}/Library/Logs/{}.log", self.me.home.trim_end_matches('/'), app) }
+
     /// Adds one line to `app`'s log in the signed-in person's `~/Library/Logs` (made on first use), as them: the
     /// clock, the uptime in ms, the pid, then the text (control characters dropped, at most `APPLOG_LINE_MAX`).
     /// Beyond `APPLOG_FILE_MAX` the log moves to `<app>.log.1`, replacing the older one.
@@ -480,8 +497,8 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         for d in [&lib, &dir] {
             if !self.fs.exists(&c, d) { self.fs.make_dir(&c, d).map_err(|e| String::from(e.as_str()))?; }
         }
-        let path = format!("{}/{}.log", dir, app);
-        if self.fs.read_file(&c, &path).map(|d| d.len()).unwrap_or(0) >= Self::APPLOG_FILE_MAX {
+        let path = self.applog_path(&app);
+        if self.fs.stat(&c, &path).map_or(0, |s| s.size) >= Self::APPLOG_FILE_MAX as u64 {
             let old = format!("{}.1", path);
             if self.fs.exists(&c, &old) { let _ = self.fs.remove(&c, &old); }
             self.fs.rename(&c, &path, &old).map_err(|e| String::from(e.as_str()))?;
@@ -605,7 +622,11 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 };
                 let p = self.abs(f);
                 if !self.mac_allows(c, &p, false) { self.audit_denial(None, &format!("print refused: {} is above this account's clearance", p)); out.push(err(name, "above your clearance")); return; }
-                let data = match self.fs.read_file(c, &p) { Ok(d) => d, Err(e) => { out.push(err(name, e.as_str())); return; } };
+                let data = match self.fs.read_small(c, &p, PRINT_MOST) {
+                    Ok(d) => d,
+                    Err(FsError::TooLarge) => { out.push(err(name, format!("the document is larger than {}", human(PRINT_MOST as u64)))); return; }
+                    Err(e) => { out.push(err(name, e.as_str())); return; }
+                };
                 match target {
                     None => match self.host.print(&data) {
                         Ok(m) => { self.audit(None, &format!("printed {} ({} bytes)", p, data.len())); out.push(format!("{}{}: {}", style::OK, self.pretty(&p), m)); }
@@ -646,7 +667,8 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             ["show", app, rest @ ..] => {
                 let Some(app) = Self::applog_name(app) else { return out.push(err(name, "that program name cannot name a log")) };
                 let n = rest.first().and_then(|n| n.parse::<usize>().ok()).unwrap_or(20).clamp(1, 500);
-                match self.fs.read_file(&c, &format!("{}/{}.log", dir, app)) {
+                match self.fs.read_small(&c, &format!("{}/{}.log", dir, app), SMALL_MOST) {
+                    Err(FsError::TooLarge) => out.push(err(name, "that log is too long to be one of a program")),
                     Err(_) => out.push(format!("applog: {} has logged nothing", app)),
                     Ok(d) => {
                         let text = String::from_utf8_lossy(&d);
@@ -832,7 +854,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 
     /// Erases every file key in memory except `uid`'s and those of sessions kept in the background.
     pub fn lock_keys_except(&mut self, uid: u32) {
-        let keep: Vec<(u32, [u8; 32])> = self.keep_keys.iter().chain(core::iter::once(&uid)).filter_map(|u| self.fs.key_of(*u).map(|k| (*u, k))).collect();
+        let keep: Vec<(u32, aurafs::Keys)> = self.keep_keys.iter().chain(core::iter::once(&uid)).filter_map(|u| self.fs.key_of(*u).map(|k| (*u, k))).collect();
         self.fs.lock_all();
         for (u, k) in keep { self.fs.unlock(u, k); }
     }
@@ -884,7 +906,37 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         }
         self.audit(Some(&acc.name), "signed in");
         if moved > 0 { notes.push(format!("encrypted {} file(s) that were still stored as plaintext", moved)); }
+        // The file key was being changed when the power went, or not all files could get the new one.
+        if let (Some(_), Some(kek)) = (fk.before, u.kek) {
+            notes.push(match self.change_keys(i, &kek) {
+                Ok((done, 0)) => format!("the change of the file key that was begun is complete: {} more file(s) re-encrypted; the old key opens nothing now", done),
+                Ok((_, left)) => format!("{} file(s) still have the file key from before: {}", left, KEY_LEFT),
+                Err(e) => format!("the change of the file key is not complete: {}", e.as_str()),
+            });
+        }
         Ok(notes)
+    }
+
+    /// Keeps `keys` as the file key of `accounts[i]`, for the one who has the PIN (`kek`) and for the administrator, in the
+    /// list and in its copy. If that fails all is as before.
+    fn keep_keys_of(&mut self, i: usize, kek: &[u8; 32], keys: &aurafs::Keys) -> Result<(), FsError> {
+        let (saved, to) = (self.accounts[i].clone(), self.admin_public());
+        self.accounts[i].set_file_key(kek, keys, to);
+        let r = self.save_accounts().and_then(|()| if mended::copied(&mut self.fs.root) { Ok(()) } else { Err(FsError::NoSpace) });
+        if r.is_err() { self.accounts[i] = saved; let _ = self.save_accounts(); }
+        if self.me.uid == self.accounts[i].uid { self.me = self.accounts[i].clone(); }
+        r
+    }
+    /// Encrypts again what files of `accounts[i]` have the key from before, and forgets that key if all have the new one.
+    /// Answers how many it did, and how many are left.
+    fn change_keys(&mut self, i: usize, kek: &[u8; 32]) -> Result<(u32, u32), FsError> {
+        let uid = self.accounts[i].uid;
+        let (done, left) = self.fs.rekey_rest(uid)?;
+        if left > 0 { return Ok((done, left)); }
+        let now = self.fs.key_of(uid).ok_or(FsError::Locked)?.now;
+        self.keep_keys_of(i, kek, &now.into())?;
+        self.fs.rekey_end(uid);
+        Ok((done, 0))
     }
 
     fn save_accounts(&mut self) -> Result<(), FsError> {
@@ -1072,9 +1124,11 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 if !self.need(a, 1, name, r) { return; }
                 let out = &mut r.lines;
                 let p = self.abs(a[0]);
-                let data = match self.fs.read_file(&c, &p) { Ok(d) => d, Err(e) => { out.push(err(name, e.as_str())); return; } };
-                let text = String::from_utf8_lossy(&data);
-                for l in text.lines() { out.push(l.to_string()); }
+                let (data, size) = match self.fs.read_first(&c, &p, ANSWER_MOST) { Ok(d) => d, Err(e) => { out.push(err(name, e.as_str())); return; } };
+                let (mut shown, mut text) = (view::Shown::new(ANSWER_MOST, view::SHOW_LINES), String::new());
+                shown.add(&data, &mut text);
+                shown.end(size, &mut text);
+                out.extend(text.lines().map(String::from));
             }
             NEW => {
                 if !self.need(a, 1, name, r) { return; }
@@ -1421,27 +1475,23 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let uid = self.me.uid;
                 if let Err(e) = self.sign_in(uid, a[1]) { out.push(err(name, e)); return; }
                 let Some(old) = self.fs.key_of(uid) else { out.push(err(name, "this account has no file key")); return; };
+                if old.before.is_some() { out.push(err(name, format!("the last change of the file key is not complete: {}", KEY_LEFT))); return; }
+                let Some(i) = self.accounts.iter().position(|x| x.uid == uid) else { return };
+                let Some(kek) = users::check(&self.accounts[i], a[1]).and_then(|u| u.kek) else { out.push(err(name, "this account has no file key")); return; };
                 let new = aurora_crypto::rng::bytes::<32>();
-                let files = match self.fs.rekey_owned(uid, new) { Ok(n) => n, Err(e) => { out.push(err(name, e.as_str())); return; } };
-                let kek = self.accounts.iter().find(|x| x.uid == uid).and_then(|x| users::check(x, a[1])).and_then(|u| u.kek);
-                let xs = if self.me.admin { kek.and_then(|k| self.accounts.iter().find(|x| x.uid == uid)?.escrow_secret(&k)) } else { None };
-                let apub = self.admin_public();
-                let saved = self.accounts.clone();
-                if let Some(x) = self.accounts.iter_mut().find(|x| x.uid == uid) {
-                    x.rekey(a[1], Some(new), xs, apub);
-                    if let (false, Some(to)) = (x.admin, apub) { x.set_escrow(&to, &new); }
-                    self.me = x.clone();
+                if let Err(e) = self.fs.rekey_begin(uid, new) { out.push(err(name, format!("{}; nothing changed", e.as_str()))); return; }
+                // Both keys are kept before the first file has the new one: from here on the power may go at any time.
+                if let Err(e) = self.keep_keys_of(i, &kek, &aurafs::Keys { now: new, before: Some(old.now) }) {
+                    self.fs.unlock(uid, old);
+                    out.push(err(name, format!("could not save the new key ({}); nothing changed", e.as_str())));
+                    return;
                 }
-                match self.save_accounts() {
-                    Ok(()) => out.push(format!("{}new file key: {} file(s) re-encrypted; the old key opens nothing now{}", style::OK, files,
-                        if apub.is_some() && !self.me.admin { "; escrow to the admin renewed" } else { "" })),
-                    Err(e) => {
-                        // The accounts file still holds the old key: put the files back under it.
-                        self.accounts = saved;
-                        let _ = self.fs.rekey_owned(uid, old);
-                        out.push(err(name, format!("could not save the new key ({}); nothing changed", e.as_str())));
-                    }
-                }
+                out.push(match self.change_keys(i, &kek) {
+                    Ok((files, 0)) => format!("{}new file key: {} file(s) re-encrypted; the old key opens nothing now{}", style::OK, files,
+                        if self.accounts[i].vault.as_ref().is_some_and(|v| v.escrow.is_some()) { "; escrow to the admin renewed" } else { "" }),
+                    Ok((files, left)) => err(name, format!("new file key: {} file(s) re-encrypted; {} still have the old one: {}", files, left, KEY_LEFT)),
+                    Err(e) => err(name, format!("new file key, but not all files have it ({}); it goes on when you next sign in", e.as_str())),
+                });
             }
             VAULT => {
                 let st = self.fs.crypto_stats();
@@ -1604,8 +1654,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let kek = self.accounts.iter().find(|x| x.uid == uid).and_then(|x| users::check(x, a[0])).and_then(|u| u.kek);
                 let xs = if self.me.admin { kek.and_then(|k| self.accounts.iter().find(|x| x.uid == uid)?.escrow_secret(&k)) } else { None };
                 let apub = self.admin_public();
-                if let Some(x) = self.accounts.iter_mut().find(|x| x.uid == uid) { x.rekey(a[1], fk, xs, apub); self.me = x.clone(); }
-                match self.save_accounts() {
+                let saved = self.accounts.clone();
+                if let Some(x) = self.accounts.iter_mut().find(|x| x.uid == uid) { x.rekey(a[1], fk, xs, apub); }
+                let r = self.save_accounts();
+                if r.is_err() { self.accounts = saved; }
+                if let Some(x) = self.accounts.iter().find(|x| x.uid == uid) { self.me = x.clone(); }
+                match r {
                     Ok(()) => out.push(format!("{}PIN changed; stored as {}", style::OK, users::scheme(&self.me))),
                     Err(e) => out.push(err(name, e.as_str())),
                 }
@@ -1638,7 +1692,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let (data, stored) = match data::gunzip(&gz) { Ok(v) => v, Err(e) => { out.push(err(name, e)); return; } };
                 let dst = match a.get(1) {
                     Some(t) => self.abs(t),
-                    None => match p.strip_suffix(".gz") { Some(s) => String::from(s), None => format!("{}.out", p) },
+                    None => unpacked(&p),
                 };
                 if self.fs.stat(&c, &dst).is_err() { t!(self.fs.touch(&c, &dst)); }
                 t!(self.fs.write_file(&c, &dst, &data, false));
@@ -1951,7 +2005,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             SERIAL => out.extend(self.host.serial(a)),
             NET if a.first() == Some(&"vpn") && matches!(a.get(1).copied(), Some("up") | Some("down") | Some("auto")) && !c.admin => out.push(err(name, "only the admin can start or stop the VPN")),
             // The configuration (keys included) goes from the file to netd; it is not typed, shown or logged.
-            NET if a == ["vpn", "up"] => match self.fs.read_file(&c, VPN_CONF) {
+            NET if a == ["vpn", "up"] => match self.fs.read_small(&c, VPN_CONF, SMALL_MOST) {
                 Ok(text) => { let t = String::from_utf8_lossy(&text).into_owned(); out.extend(self.host.hardware(id, &["vpn", "up", &t])); }
                 Err(e) => out.push(err(name, format!("{}: {}", VPN_CONF, e.as_str()))),
             },
@@ -2232,7 +2286,14 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
         let c = self.cred();
         let p = self.abs(path);
         if !self.mac_allows(&c, &p, false) { self.audit_denial(None, &format!("read refused: {} is above this account's clearance", p)); return Err(String::from("above your clearance")); }
-        self.fs.read_file(&c, &p).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| e.as_str().to_string())
+        let text = self.fs.read_small(&c, &p, TEXT_MOST).map(|b| String::from_utf8_lossy(&b).into_owned());
+        match text {
+            Ok(t) if t.len() <= TEXT_MOST => Ok(t),
+            // What is no text gets longer by being made one.
+            Ok(_) => Err(String::from("it is not a text")),
+            Err(FsError::TooLarge) => Err(format!("it is longer than {}, the most that is shown", human(TEXT_MOST as u64))),
+            Err(e) => Err(e.as_str().to_string()),
+        }
     }
 
     fn printers(&mut self) -> Vec<String> {

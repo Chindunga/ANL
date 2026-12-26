@@ -221,6 +221,15 @@ pub trait Volume {
     fn hold(&mut self, _path: &str) -> Result<(u32, u64)> { Err(FsError::Unsupported) }
     fn held_read(&mut self, _id: u32, _off: u64, _len: usize) -> Result<Vec<u8>> { Err(FsError::NotFound) }
     fn release(&mut self, _id: u32) {}
+    /// Begins a new version of a file, which need not exist, to be written in parts: its number. `size`: how long it
+    /// will be, or 0. Nothing of it shows before `finish`, and a power cut leaves the old version or the new one.
+    /// `Unsupported`: write it whole. After an error of `put` or `finish` it is gone.
+    fn begin(&mut self, _path: &str, _size: u64) -> Result<u32> { Err(FsError::Unsupported) }
+    fn put(&mut self, _id: u32, _data: &[u8]) -> Result<()> { Err(FsError::NotFound) }
+    fn finish(&mut self, _id: u32, _path: &str) -> Result<()> { Err(FsError::NotFound) }
+    fn abandon(&mut self, _id: u32) {}
+    /// Contents up to this length are better written as a whole.
+    fn whole_up_to(&self) -> usize { PART }
     /// Creates the file if needed; replaces or appends.
     fn write(&mut self, path: &str, data: &[u8], append: bool) -> Result<()>;
     fn make_dir(&mut self, path: &str) -> Result<()>;
@@ -284,6 +293,13 @@ pub struct Mount {
 /// A file held open (`Vfs::hold`), as it was then. It goes back with `Vfs::release`.
 #[derive(Debug)]
 pub struct Held { mount: Option<u32>, id: u32, pub size: u64 }
+
+/// A new version of a file, being written in parts (`Vfs::begin`). It ends with `finish` or `abandon`.
+#[derive(Debug)]
+pub struct Coming { mount: Option<u32>, id: u32, path: String }
+
+/// Long files are read and written in parts of this size.
+pub const PART: usize = 1 << 20;
 
 impl Mount {
     pub fn point(&self) -> String { format!("{}/{}", MEDIA, self.name) }
@@ -694,6 +710,121 @@ impl<D: BlockDevice> Vfs<D> {
         }
     }
 
+    /// The first bytes of a file, at most `most`, and how long all of it is.
+    pub fn read_first(&mut self, c: &Cred, path: &str, most: usize) -> Result<(Vec<u8>, u64)> {
+        if self.stat(c, path)?.size > most as u64 {
+            match self.hold(c, path) {
+                Ok(h) => { let (r, size) = (self.held_read(&h, 0, most), h.size); self.release(h); return Ok((r?, size)); }
+                Err(FsError::Unsupported) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut d = self.read_file(c, path)?;
+        let size = d.len() as u64;
+        d.truncate(most);
+        Ok((d, size))
+    }
+    /// All of a file that is not to be longer than `most`; `TooLarge` if it is.
+    pub fn read_small(&mut self, c: &Cred, path: &str, most: usize) -> Result<Vec<u8>> {
+        if self.stat(c, path)?.size > most as u64 { return Err(FsError::TooLarge); }
+        self.read_file(c, path)
+    }
+
+    /// Begins a new version of the file at `path`, which need not exist, to be written in parts. `size`: how long it will
+    /// be, or 0. Nothing of it shows before `finish`. `Unsupported`: only `write_file` writes there.
+    pub fn begin(&mut self, c: &Cred, path: &str, size: u64) -> Result<Coming> {
+        let p = normalize("/", path);
+        if self.cache.is_some_and(|pc| pc.holds(&p)) { return Err(FsError::Unsupported); }
+        let (mount, id) = match self.at(&p) {
+            At::Root => (None, self.root.begin(c, &p, size)?),
+            At::Media => return Err(FsError::IsDir),
+            At::Vol(i, rel) => { if rel == "/" { return Err(FsError::IsDir); } let m = self.vol_for(c, i, true)?; (Some(m.nr), m.vol.begin(&rel, size)?) }
+        };
+        Ok(Coming { mount, id, path: p })
+    }
+    /// The next bytes. After an error all of it is gone. `NotFound`: its volume is, or its key.
+    pub fn put(&mut self, w: &Coming, data: &[u8]) -> Result<()> {
+        match w.mount {
+            None => self.root.put(w.id, data),
+            Some(nr) => self.mounts.iter_mut().find(|m| m.nr == nr).ok_or(FsError::NotFound)?.vol.put(w.id, data),
+        }
+    }
+    /// It takes the place of the file at its path.
+    pub fn finish(&mut self, c: &Cred, w: Coming) -> Result<()> {
+        match w.mount {
+            None => self.root.finish(c, w.id, &w.path)?,
+            Some(nr) => match self.at(&w.path) {
+                At::Vol(i, rel) if self.mounts[i].nr == nr && self.mounts[i].access.allows(c) && !self.mounts[i].read_only() => {
+                    let v = &mut self.mounts[i].vol;
+                    v.finish(w.id, &rel)?;
+                    v.keep()?;
+                }
+                _ => { self.abandon(w); return Err(FsError::NotFound); }
+            },
+        }
+        // Mapped meanwhile: the mappings show what is written, as after `write_file`.
+        if let Some(pc) = self.cache.filter(|pc| pc.holds(&w.path)) {
+            let now = match self.at(&w.path) { At::Vol(i, rel) => self.mounts[i].vol.read(&rel), _ => self.root.read_file(&Cred::KERNEL, &w.path) };
+            match now { Ok(d) => pc.wrote(&w.path, &d, false), Err(_) => pc.gone(&w.path) }
+        }
+        Ok(())
+    }
+    pub fn abandon(&mut self, w: Coming) {
+        match w.mount {
+            None => self.root.abandon(w.id),
+            Some(nr) => if let Some(m) = self.mounts.iter_mut().find(|m| m.nr == nr) { m.vol.abandon(w.id); }
+        }
+    }
+    /// What is written to `path` is better written as a whole up to this length, and in parts beyond.
+    pub fn whole_up_to(&self, path: &str) -> usize {
+        match self.at(&normalize("/", path)) { At::Vol(i, _) => self.mounts[i].vol.whole_up_to(), _ => self.root.whole_up_to() }
+    }
+
+    /// Writes `start` over the beginning of a file, which may get longer by it; what is behind stays.
+    pub fn write_start(&mut self, c: &Cred, path: &str, start: &[u8]) -> Result<()> {
+        let had = match self.stat(c, path) { Ok(st) => st.size, Err(FsError::NotFound) => 0, Err(e) => return Err(e) };
+        if had <= start.len() as u64 { return self.write_file(c, path, start, false); }
+        match self.hold(c, path) {
+            Ok(h) => {
+                let r = self.begin(c, path, h.size).and_then(|w| self.fill(c, w, start, &h, start.len() as u64));
+                self.release(h);
+                if r != Err(FsError::Unsupported) { return r; }
+            }
+            Err(FsError::Unsupported) => {}
+            Err(e) => return Err(e),
+        }
+        let mut all = self.read_file(c, path)?;
+        if all.len() < start.len() { return self.write_file(c, path, start, false); }
+        all[..start.len()].copy_from_slice(start);
+        self.write_file(c, path, &all, false)
+    }
+    /// Writes `start` to `w`, then what `from` has from `at` on, and finishes it.
+    fn fill(&mut self, c: &Cred, w: Coming, start: &[u8], from: &Held, mut at: u64) -> Result<()> {
+        let mut r = if start.is_empty() { Ok(()) } else { self.put(&w, start) };
+        while r.is_ok() && at < from.size {
+            r = self.held_read(from, at, PART).and_then(|b| { if b.is_empty() { return Err(FsError::Corrupt); } at += b.len() as u64; self.put(&w, &b) });
+        }
+        if r.is_err() { self.abandon(w); return r; }
+        self.finish(c, w)
+    }
+    /// Writes the contents of the file `f` to `t`, a new one.
+    fn copy_contents(&mut self, c: &Cred, f: &str, t: &str) -> Result<()> {
+        let size = self.stat(c, f)?.size;
+        if size > self.whole_up_to(t) as u64 {
+            match self.hold(c, f) {
+                Ok(h) => {
+                    let r = self.begin(c, t, size).and_then(|w| self.fill(c, w, &[], &h, 0));
+                    self.release(h);
+                    if r != Err(FsError::Unsupported) { return r; }
+                }
+                Err(FsError::Unsupported) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let data = self.read_file(c, f)?;
+        self.write_file(c, t, &data, false)
+    }
+
     pub fn write_file(&mut self, c: &Cred, path: &str, data: &[u8], append: bool) -> Result<()> {
         let p = normalize("/", path);
         match self.at(&p) {
@@ -792,8 +923,7 @@ impl<D: BlockDevice> Vfs<D> {
         if let (At::Root, At::Root) = (self.at(&f), self.at(&t)) { return self.root.copy(c, &f, &t); }
         if self.stat(c, &f)?.kind == NodeKind::Dir { return Err(FsError::IsDir); }
         if self.exists(c, &t) { return Err(FsError::Exists); }
-        let data = self.read_file(c, &f)?;
-        self.write_file(c, &t, &data, false)
+        self.copy_contents(c, &f, &t)
     }
 
     /// Copies a folder and everything in it (any volumes). If anything

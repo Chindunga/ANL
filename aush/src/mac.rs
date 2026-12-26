@@ -85,16 +85,31 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         // `tag` reads and changes attributes, which the permission table does not count as file calls.
         if !files && id != crate::calls::TAG && id != crate::calls::ALLOW && id != crate::calls::SHRED && id != crate::calls::INFO { return None; }
         let n = apppkg::file_args(id).max(if matches!(id, crate::calls::TAG | crate::calls::ALLOW | crate::calls::SHRED | crate::calls::INFO) { 1 } else { 0 });
-        let paths: Vec<String> = (0..n).map(|k| self.abs(a.get(k).copied().unwrap_or("."))).collect();
+        let mut paths: Vec<String> = (0..n).map(|k| self.abs(a.get(k).copied().unwrap_or("."))).collect();
+        // Where the archive goes, and what is unpacked without a place named.
+        match (id, a.len()) {
+            (crate::calls::PACK, 1..) => { paths.truncate(1); paths.push(format!("{}.gz", paths[0])); }
+            (crate::calls::UNPACK, 1) => { paths.truncate(1); paths.push(crate::unpacked(&paths[0])); }
+            _ => {}
+        }
         let levels: Vec<u8> = paths.iter().map(|p| self.label_of(p)).collect();
         for (p, l) in paths.iter().zip(&levels) {
             if *l > clear { return Some(format!("{} is {}; your clearance is {}", self.pretty(p), name(*l), name(clear))); }
         }
-        // Contents keep their level: a copy, move or unpacked archive may not land lower than its source.
-        if matches!(id, crate::calls::DUP | crate::calls::MOVE | crate::calls::UNPACK) && levels.len() == 2 && levels[1] < levels[0] {
-            return Some(format!("{} is {}; it may not be copied or moved to {}, which is {}", self.pretty(&paths[0]), name(levels[0]), self.pretty(&paths[1]), name(levels[1])));
-        }
+        // Contents keep their level: a copy, move, archive or unpacked archive may not land lower than its source.
+        if matches!(id, crate::calls::DUP | crate::calls::MOVE | crate::calls::PACK | crate::calls::UNPACK) && levels.len() == 2 { return self.lower(&paths[0], &paths[1]); }
         None
+    }
+    /// What `from` holds may not go to `to`, which has a lower level: why.
+    fn lower(&mut self, from: &str, to: &str) -> Option<String> {
+        let (l, t) = (self.label_of(from), self.label_of(to));
+        (t < l).then(|| format!("{} is {}; it may not be copied or moved to {}, which is {}", self.pretty(from), name(l), self.pretty(to), name(t)))
+    }
+    /// The same for a file or folder that comes back from a backup, by the level its old place has now.
+    pub(crate) fn mac_restore(&mut self, c: &Cred, from: &str, to: &str) -> Option<String> {
+        let (l, clear) = (self.label_of(from).max(self.label_of(to)), self.clearance(c));
+        if l > clear { return Some(format!("{} is {}; your clearance is {}", self.pretty(from), name(l), name(clear))); }
+        self.lower(from, to)
     }
 
     /// `label <path> [<level> | -]`: shows a path's level, or (admin) sets or removes its label.

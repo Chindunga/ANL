@@ -22,8 +22,36 @@ pub(crate) struct Held {
 impl Drop for Held {
     fn drop(&mut self) { if let Some(k) = &mut self.key { k.iter_mut().for_each(|b| *b = 0); core::hint::black_box(k); } }
 }
+/// Some blocks of a volume, 64 to a number. (A map of all blocks would be long on a large volume.)
+#[derive(Default)]
+pub(crate) struct Marks(BTreeMap<u32, u64>);
+impl Marks {
+    pub(crate) fn has(&self, b: u32) -> bool { !self.0.is_empty() && self.word(b / 64) & (1 << (b % 64)) != 0 }
+    pub(crate) fn word(&self, i: u32) -> u64 { self.0.get(&i).copied().unwrap_or(0) }
+    fn each(e: &Extent) -> impl Iterator<Item = (u32, u64)> {
+        let (from, to) = (u64::from(e.start), u64::from(e.start) + u64::from(e.len));
+        (from / 64..to.div_ceil(64)).map(move |i| {
+            let (a, b) = (from.max(i * 64) - i * 64, to.min((i + 1) * 64) - i * 64);
+            (i as u32, (u64::MAX >> (64 - (b - a))) << a)
+        })
+    }
+    pub(crate) fn add(&mut self, e: &Extent) { if e.len > 0 { for (i, bits) in Self::each(e) { *self.0.entry(i).or_default() |= bits; } } }
+    pub(crate) fn remove(&mut self, e: &Extent) {
+        if e.len > 0 { for (i, bits) in Self::each(e) { if let Some(w) = self.0.get_mut(&i) { *w &= !bits; if *w == 0 { self.0.remove(&i); } } } }
+    }
+}
+/// The same 64 blocks in a map of all.
+pub(crate) fn word(map: &[u8], i: u32) -> u64 {
+    let mut w = [0; 8];
+    if let Some(b) = map.get(i as usize * 8..) { let n = b.len().min(8); w[..n].copy_from_slice(&b[..n]); }
+    u64::from_le_bytes(w)
+}
+
 impl Held {
     fn blocks(&self) -> impl Iterator<Item = u32> + '_ { self.node.extents.iter().flat_map(|e| e.start..e.start + e.len) }
+    /// Contents that are no file's, or are to be read with another key than their owner's.
+    pub(crate) fn of(ino: u32, node: Inode, key: Option<[u8; 32]>) -> Held { Held { ino, node, key, pieces: vec![0] } }
+    pub(crate) fn size(&self) -> u64 { plain_size(&self.node) }
     fn encrypted(&self) -> bool { self.node.flags & F_ENCRYPTED != 0 }
 }
 
@@ -40,12 +68,20 @@ impl<D: BlockDevice> AuraFs<D> {
         }
         if node.extents.iter().map(|e| u64::from(e.len)).sum::<u64>() < node.size.div_ceil(BLOCK as u64) { return Err(FsError::Corrupt); }
         let size = plain_size(&node);
-        let mut id = self.last_hold;
-        loop { id = id.wrapping_add(1).max(1); if !self.holds.contains_key(&id) { break; } }
-        self.last_hold = id;
+        // (The one before is known only until its files have the new one.)
+        let key = if node.flags & F_ENCRYPTED != 0 && self.keys.get(&node.owner).is_some_and(|k| k.before.is_some()) { Some(self.key_for(ino, &node)?) } else { None };
+        let id = self.next_id();
         self.keep(&node.extents);
-        self.holds.insert(id, Held { ino, node, key: None, pieces: vec![0] });
+        self.holds.insert(id, Held::of(ino, node, key));
         Ok((id, size))
+    }
+
+    /// A number that no file held or being written has.
+    pub(crate) fn next_id(&mut self) -> u32 {
+        loop {
+            self.last_hold = self.last_hold.wrapping_add(1).max(1);
+            if !self.holds.contains_key(&self.last_hold) && !self.fresh.contains_key(&self.last_hold) { return self.last_hold; }
+        }
     }
 
     /// Up to `len` bytes from `off` on, of a file as it was when it was held; fewer only at its end. `NotFound` when it is
@@ -61,7 +97,8 @@ impl<D: BlockDevice> AuraFs<D> {
     /// How many files are held, and the blocks kept for them that are free otherwise.
     pub fn held(&self) -> (usize, u64) { (self.holds.len(), self.kept_free(|_| true)) }
 
-    fn part(&mut self, h: &mut Held, off: u64, len: usize) -> Result<Vec<u8>> {
+    pub(crate) fn part(&mut self, h: &mut Held, off: u64, len: usize) -> Result<Vec<u8>> {
+        if h.key.is_none() && h.encrypted() && self.keys.get(&h.node.owner).is_some_and(|k| k.before.is_some()) { h.key = Some(self.key_for(h.ino, &h.node)?); }
         let n = &h.node;
         let size = plain_size(n);
         let end = off.saturating_add(len as u64).min(size);
@@ -92,7 +129,7 @@ impl<D: BlockDevice> AuraFs<D> {
             let from = first.saturating_sub(1);
             let raw = self.stored(n, from * BLOCK as u64, ((last + 1 - from) * BLOCK as u64).min(n.size - from * BLOCK as u64) as usize)?;
             let (before, raw) = if first == 0 { (sealed::START, &raw[..]) } else { (sealed::tag_of(&raw[..BLOCK])?, &raw[BLOCK..]) };
-            let key = h.key.as_ref().or_else(|| self.keys.get(&n.owner)).ok_or(FsError::Locked)?;
+            let key = &h.key.or_else(|| self.keys.get(&n.owner).map(|k| k.now)).ok_or(FsError::Locked)?;
             let ends = (last + 1) * BLOCK as u64 >= n.size;
             out = sealed::open_part(key, sealed::Of { ino: h.ino, owner: n.owner }, u32::try_from(first).map_err(|_| FsError::Corrupt)?, before, raw, ends)?;
             skip = (off - first * body) as usize;
@@ -106,7 +143,7 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     /// `len` bytes from `off` on, of a file as it is stored.
-    fn stored(&mut self, n: &Inode, off: u64, len: usize) -> Result<Vec<u8>> {
+    pub(crate) fn stored(&mut self, n: &Inode, off: u64, len: usize) -> Result<Vec<u8>> {
         if off.checked_add(len as u64).is_none_or(|end| end > n.size) { return Err(FsError::Corrupt); }
         let mut out = Vec::with_capacity(len);
         let mut buf = vec![0u8; BLOCK];
@@ -126,25 +163,20 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     // ---- the blocks kept
-    pub(crate) fn is_kept(&self, b: u32) -> bool { self.kept.get(b as usize / 8).is_some_and(|x| x & (1 << (b % 8)) != 0) }
-    fn keep(&mut self, ex: &[Extent]) {
-        if self.kept.is_empty() { self.kept = vec![0; self.bitmap.len()]; }
-        for b in ex.iter().flat_map(|e| e.start..e.start + e.len) { self.kept[b as usize / 8] |= 1 << (b % 8); }
-    }
-    fn keep_again(&mut self) {
-        self.kept = Vec::new();
+    pub(crate) fn is_kept(&self, b: u32) -> bool { self.kept.has(b) }
+    pub(crate) fn keep(&mut self, ex: &[Extent]) { for e in ex { self.kept.add(e); } }
+    pub(crate) fn keep_again(&mut self) {
+        self.kept = Marks::default();
         for h in core::mem::take(&mut self.holds) { self.keep(&h.1.node.extents); self.holds.insert(h.0, h.1); }
+        for f in core::mem::take(&mut self.fresh) { for e in f.1.runs() { self.keep(core::slice::from_ref(e)); } self.fresh.insert(f.0, f.1); }
     }
-    /// The blocks of files held that are free but for that, of the owners `of` picks. Each counts once.
+    /// The blocks of files held or being written that are free but for that, of the owners `of` picks. Each counts once.
     fn kept_free(&self, of: impl Fn(u32) -> bool) -> u64 {
-        if self.holds.is_empty() { return 0; }
-        let (mut seen, mut n) = (vec![0u8; self.bitmap.len()], 0);
-        for b in self.holds.values().filter(|h| of(h.node.owner)).flat_map(Held::blocks) {
-            let (i, bit) = (b as usize / 8, 1 << (b % 8));
-            if seen[i] & bit == 0 && !self.bit(b) { n += 1; }
-            seen[i] |= bit;
-        }
-        n
+        if self.holds.is_empty() && self.fresh.is_empty() { return 0; }
+        let mut all = Marks::default();
+        for e in self.holds.values().filter(|h| of(h.node.owner)).flat_map(|h| &h.node.extents) { all.add(e); }
+        for e in self.fresh.values().filter(|f| of(f.owner())).flat_map(fresh::Fresh::runs) { all.add(e); }
+        all.0.iter().map(|(&i, &bits)| u64::from((bits & !word(&self.bitmap, i)).count_ones())).sum()
     }
     /// What `uid` keeps from being used although it is no file any more: it counts towards the quota until released.
     pub(crate) fn kept_by(&self, uid: u32) -> u64 { self.kept_free(|o| o == uid) }
@@ -158,11 +190,12 @@ impl<D: BlockDevice> AuraFs<D> {
         self.holds.retain(|_, h| !h.blocks().any(|b| gone[b as usize / 8] & (1 << (b % 8)) != 0));
         if self.holds.len() != had { self.keep_again(); }
     }
-    /// The key of `uid` goes: encrypted files of theirs are held no longer.
+    /// The key of `uid` goes: encrypted files of theirs are held no longer, and none is written on.
     pub(crate) fn unhold_sealed(&mut self, uid: u32) {
-        let had = self.holds.len();
+        let had = self.holds.len() + self.fresh.len();
         self.holds.retain(|_, h| h.node.owner != uid || !h.encrypted());
-        if self.holds.len() != had { self.keep_again(); }
+        self.fresh.retain(|_, f| f.owner() != uid || !f.is_sealed());
+        if self.holds.len() + self.fresh.len() != had { self.keep_again(); }
     }
     /// `uid` gets another key: what is held is still under `old`.
     pub(crate) fn hold_key(&mut self, uid: u32, old: &[u8; 32]) {

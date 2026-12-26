@@ -1274,7 +1274,7 @@ mod tests {
         fs.remove(&ADMIN, "/all").unwrap();
         // A new key would leave it behind with the old one.
         fs.unlock(ALICE.uid, KEY);
-        assert_eq!(fs.rekey_owned(ALICE.uid, [9; 32]), Err(FsError::Corrupt));
+        assert_eq!(fs.rekey_begin(ALICE.uid, [9; 32]), Err(FsError::Corrupt));
         // Two are damaged, so what one has may be the other's.
         let gives = "its record is damaged; put right as far as it can be told, and it is the administrator's and private now";
         Small(fs).repair(&[&format!("/public/3.txt: {gives}"), &format!("/home/alice/3.txt: {gives}")]);

@@ -264,10 +264,11 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     _ => { out.push(err(name, "usage: backup restore <path> [<snapshot>] [to <new path>]")); return; }
                 };
                 let src = aurafs::normalize(&self.cwd, path);
+                let (n, t) = match Self::pick(&store, &mut *self.fs.mounts[i].vol, which) { Ok(x) => x, Err(e) => { out.push(err(name, e)); return; } };
+                let to = match to { Some(d) => aurafs::normalize(&self.cwd, d), None => format!("{} (restored {})", src, when(t, zone).replace(':', ".")) };
+                if let Some(m) = self.mac_restore(c, &src, &to) { self.audit_denial(None, &format!("restore refused: {}", m)); out.push(err(name, m)); return; }
                 let vfs::Vfs { root, mounts, .. } = &mut self.fs;
                 let vol = &mut *mounts[i].vol;
-                let (n, t) = match Self::pick(&store, vol, which) { Ok(x) => x, Err(e) => { out.push(err(name, e)); return; } };
-                let to = match to { Some(d) => aurafs::normalize(&self.cwd, d), None => format!("{} (restored {})", src, when(t, zone).replace(':', ".")) };
                 let items = match store.load(vol, t) { Ok(i) => i, Err(e) => { out.push(err(name, e.as_str())); return; } };
                 match store.restore(vol, &items, &src, root, &to, c) {
                     Ok(k) => { self.index_dirty = true; out.push(format!("{}{} file(s) from snapshot {} ({}) restored to {}", style::OK, k, n, when(t, zone), to)); }

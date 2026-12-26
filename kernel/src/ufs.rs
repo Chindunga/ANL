@@ -162,7 +162,8 @@ impl<S: Sectors> RemoteVolume<S> {
         self.pid = 0;
     }
 
-    fn put(&self, off: usize, bytes: &[u8]) -> bool { proc::poke(self.pid, self.ctl.wrapping_add(off as u64), bytes) }
+    /// (Not `put`: a volume has a method of that name.)
+    fn set(&self, off: usize, bytes: &[u8]) -> bool { proc::poke(self.pid, self.ctl.wrapping_add(off as u64), bytes) }
     fn wake(&self) { proc::kernel_send(self.pid, &[ipc::MSG_WAKE]); }
 
     /// One sector transfer `fsd` asked for, checked against the partition.
@@ -188,10 +189,10 @@ impl<S: Sectors> RemoteVolume<S> {
             _ => Err(FsError::Io),
         };
         TRANSFERS.fetch_add(1, Ordering::Relaxed);
-        self.put(offset_of!(Ctl, io_status), &r.map_or_else(ipc::err_code, |_| 0).to_le_bytes());
+        self.set(offset_of!(Ctl, io_status), &r.map_or_else(ipc::err_code, |_| 0).to_le_bytes());
         fence(Ordering::SeqCst);
         self.io_ack = c.io_seq;
-        self.put(offset_of!(Ctl, io_ack), &self.io_ack.to_le_bytes());
+        self.set(offset_of!(Ctl, io_ack), &self.io_ack.to_le_bytes());
         self.wake();
     }
 
@@ -250,6 +251,7 @@ impl<S: Sectors> RemoteVolume<S> {
         let first = self.once(op, a, payload)?;
         let (mut data, total) = first;
         if total > ipc::FILE_MAX as u64 * 2 { self.kill(); return Err(FsError::Io); }
+        data.try_reserve_exact((total as usize).saturating_sub(data.len())).map_err(|_| FsError::NoMemory)?;
         while (data.len() as u64) < total {
             let (more, _) = self.once(ipc::OP_MORE, data.len() as u64, &[])?;
             if more.is_empty() { return Err(FsError::Io); }
@@ -262,13 +264,13 @@ impl<S: Sectors> RemoteVolume<S> {
     fn once(&mut self, op: u32, a: u64, payload: &[u8]) -> vfs::Result<(Vec<u8>, u64)> {
         let c = read_ctl(self.pid, self.ctl).ok_or_else(|| { self.kill(); FsError::Io })?;
         if !payload.is_empty() && !proc::poke(self.pid, c.req_addr, payload) { self.kill(); return Err(FsError::Io); }
-        self.put(offset_of!(Ctl, req_op), &op.to_le_bytes());
-        self.put(offset_of!(Ctl, req_len), &(payload.len() as u32).to_le_bytes());
-        self.put(offset_of!(Ctl, req_a), &a.to_le_bytes());
+        self.set(offset_of!(Ctl, req_op), &op.to_le_bytes());
+        self.set(offset_of!(Ctl, req_len), &(payload.len() as u32).to_le_bytes());
+        self.set(offset_of!(Ctl, req_a), &a.to_le_bytes());
         fence(Ordering::SeqCst);
         self.req_seq = c.req_seq.wrapping_add(1);
         let seq = self.req_seq;
-        self.put(offset_of!(Ctl, req_seq), &seq.to_le_bytes());
+        self.set(offset_of!(Ctl, req_seq), &seq.to_le_bytes());
         self.wake();
         self.patience = if op == ipc::OP_REPAIR { REPAIR_MS } else { REQUEST_MS };
         let c = self.wait(|c| c.resp_seq == seq).ok_or(FsError::Io)?;

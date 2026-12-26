@@ -35,6 +35,7 @@ mod compression;
 pub mod cache;
 pub mod fde;
 pub use compression::Compression;
+mod fresh;
 mod held;
 mod repair;
 pub use repair::{LABEL, LABEL_TOP};
@@ -82,6 +83,8 @@ pub enum FsError {
     Unsupported,
     /// The owner's disk quota would be exceeded.
     Quota,
+    /// There is not enough memory for it now.
+    NoMemory,
 }
 
 impl FsError {
@@ -104,6 +107,7 @@ impl FsError {
             FsError::ReadOnly => "the volume is mounted read-only",
             FsError::Unsupported => "not supported on this file system",
             FsError::Quota => "the owner's disk quota is used up",
+            FsError::NoMemory => "not enough memory for it now",
         }
     }
 }
@@ -576,6 +580,24 @@ pub fn probe_recovery(block1: &[u8], device_blocks: u64) -> bool {
 
 /// Joins `path` onto `cwd` and resolves `.` and `..`. Always absolute.
 /// Size of the plaintext (encrypted files carry a nonce and a tag).
+/// The longest file that is read as a whole, into memory; longer ones only in parts (`hold`).
+pub const WHOLE_MAX: u64 = 32 << 20;
+/// The key of one person's files; and while it is being changed (`AuraFs::rekey_begin`) the one before, which some files
+/// have still.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Keys { pub now: [u8; 32], pub before: Option<[u8; 32]> }
+impl From<[u8; 32]> for Keys { fn from(now: [u8; 32]) -> Keys { Keys { now, before: None } } }
+/// (Keys are not to be shown, not even in an error.)
+impl core::fmt::Debug for Keys { fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result { f.write_str(if self.before.is_some() { "Keys(2)" } else { "Keys(1)" }) } }
+
+/// Room for `size` bytes, a number from the disk. (As they are stored, sealed ones are a little longer.)
+fn room_for(size: u64) -> Result<Vec<u8>> {
+    if size > WHOLE_MAX + WHOLE_MAX / 64 { return Err(FsError::TooLarge); }
+    let mut v = Vec::new();
+    v.try_reserve_exact(size as usize).map_err(|_| FsError::NoMemory)?;
+    Ok(v)
+}
+
 fn plain_size(n: &Inode) -> u64 {
     if n.flags & F_COMPRESSED != 0 { n.logical_size }
     else if n.flags & F_CHUNKED != 0 { sealed::plain_len(n.size).unwrap_or(0) }
@@ -634,9 +656,12 @@ pub struct AuraFs<D: BlockDevice> {
     /// Attribute blocks, by block number (loaded at mount, like `ovf`).
     attr_map: BTreeMap<u32, Attrs>,
     sharing: Option<sharing::State>,
-    /// Files held open, by number, and the blocks kept for them (one bit each; empty while none is held).
+    /// Files held open, by number.
     holds: BTreeMap<u32, held::Held>,
-    kept: Vec<u8>,
+    /// Files being written in parts, by number.
+    fresh: BTreeMap<u32, fresh::Fresh>,
+    /// The blocks kept for both kinds.
+    kept: held::Marks,
     last_hold: u32,
     clock: u64,
     /// Blocks written by the current operation, not yet on disk.
@@ -646,7 +671,7 @@ pub struct AuraFs<D: BlockDevice> {
     io_failed: bool,
     stats: JournalStats,
     /// Unlocked file keys, by owner uid (cleared on sign-out).
-    keys: BTreeMap<u32, [u8; 32]>,
+    keys: BTreeMap<u32, Keys>,
     /// Owners whose Private files must be stored encrypted.
     sealed: alloc::collections::BTreeSet<u32>,
     /// Change log for watchers: `None` until `track_changes(true)`.
@@ -732,7 +757,7 @@ impl<D: BlockDevice> AuraFs<D> {
         if let Some(s) = &sharing { s.geometry.initialize(&mut dev)?; }
         let mut fs = Self {
             dev, bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], committed_bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], bitmap_dirty: BTreeSet::new(),
-            itable: vec![0u8; itable_blocks as usize * BLOCK], ovf: BTreeMap::new(), attr_map: BTreeMap::new(), sb, clock: now, sharing, holds: BTreeMap::new(), kept: Vec::new(), last_hold: 0,
+            itable: vec![0u8; itable_blocks as usize * BLOCK], ovf: BTreeMap::new(), attr_map: BTreeMap::new(), sb, clock: now, sharing, holds: BTreeMap::new(), fresh: BTreeMap::new(), kept: held::Marks::default(), last_hold: 0,
             pending: BTreeMap::new(), io_failed: false, stats: JournalStats::default(), keys: BTreeMap::new(), sealed: Default::default(),
             changes: None, edit_changes: Vec::new(), changes_lost: false, move_cookie: 0,
             hurt: BTreeMap::new(), unread: BTreeSet::new(), found: Vec::new(), mending: None, given: Vec::new(), dead: 0,
@@ -774,7 +799,7 @@ impl<D: BlockDevice> AuraFs<D> {
             Some(sharing::State::new(sharing::Geometry::new(sb.journal_start + sb.journal_blocks, sb.total)?))
         } else { None };
         sb.mounts += 1;
-        let mut fs = Self { dev, sb, committed_bitmap: bitmap.clone(), bitmap, bitmap_dirty: BTreeSet::new(), itable, ovf: BTreeMap::new(), attr_map: BTreeMap::new(), clock: now, sharing, holds: BTreeMap::new(), kept: Vec::new(), last_hold: 0,
+        let mut fs = Self { dev, sb, committed_bitmap: bitmap.clone(), bitmap, bitmap_dirty: BTreeSet::new(), itable, ovf: BTreeMap::new(), attr_map: BTreeMap::new(), clock: now, sharing, holds: BTreeMap::new(), fresh: BTreeMap::new(), kept: held::Marks::default(), last_hold: 0,
                             pending: BTreeMap::new(), io_failed: false, stats: JournalStats { replayed: replayed as u32, ..Default::default() },
                             keys: BTreeMap::new(), sealed: Default::default(),
                             changes: None, edit_changes: Vec::new(), changes_lost: false, move_cookie: 0,
@@ -835,11 +860,19 @@ impl<D: BlockDevice> AuraFs<D> {
 
     /// Allocates `n` blocks, preferring the longest contiguous runs.
     fn alloc_blocks(&mut self, n: u32) -> Result<Vec<Extent>> {
+        let out = self.find_blocks(n)?;
+        for e in &out { for b in e.start..e.start + e.len { self.set_bit(b, true); } }
+        Ok(out)
+    }
+
+    fn find_blocks(&self, n: u32) -> Result<Vec<Extent>> {
         if n == 0 { return Ok(Vec::new()); }
         let mut runs: Vec<Extent> = Vec::new();
         let mut b = self.sb.data_start;
         let end = self.sb.total as u32;
         while b < end {
+            // Those in use, 64 at a time.
+            if b % 64 == 0 && held::word(&self.bitmap, b / 64) == u64::MAX { b = b.saturating_add(64); continue; }
             if !self.available(b) { b += 1; continue; }
             let s = b;
             while b < end && self.available(b) { b += 1; }
@@ -860,20 +893,7 @@ impl<D: BlockDevice> AuraFs<D> {
                 left -= take;
             }
         }
-        for e in &out { for b in e.start..e.start + e.len { self.set_bit(b, true); } }
         Ok(out)
-    }
-
-    /// Allocates `n` blocks that continue a file whose next block would be `goal`, or else come right after it
-    /// (the block at `goal` often holds the tail being replaced), or else lie anywhere.
-    fn alloc_near(&mut self, goal: u32, n: u32) -> Result<Vec<Extent>> {
-        for start in [goal, goal.saturating_add(1)] {
-            let end = u64::from(start) + u64::from(n);
-            if start < self.sb.data_start || end > self.sb.total || (start..end as u32).any(|b| !self.available(b)) { continue; }
-            for b in start..end as u32 { self.set_bit(b, true); }
-            return Ok(vec![Extent { start, len: n }]);
-        }
-        self.alloc_blocks(n)
     }
 
     fn free_extents(&mut self, ex: &[Extent]) {
@@ -1152,12 +1172,12 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     fn alloc_inode(&self) -> Result<u32> {
-        (2..self.sb.inode_count).find(|&i| self.itable[i as usize * INODE_SIZE] == 0).ok_or(FsError::NoSpace)
+        (2..self.sb.inode_count).find(|&i| self.itable[i as usize * INODE_SIZE] == 0 && !self.fresh.values().any(|f| f.wants(i))).ok_or(FsError::NoSpace)
     }
 
     // ---- data
     fn read_data(&mut self, n: &Inode) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(n.size as usize);
+        let mut out = room_for(n.size)?;
         let mut buf = vec![0u8; BLOCK];
         'outer: for e in &n.extents {
             for b in e.start..e.start + e.len {
@@ -1183,64 +1203,17 @@ impl<D: BlockDevice> AuraFs<D> {
 
     /// Adds `data` to a plain file, or one sealed block by block, without touching the blocks before its last:
     /// that one, unless it is plain and full, is copied to a new place, as every change here goes to free space.
-    /// (Files that are compressed or sealed as one are written whole.) Answers false, having changed nothing, when the file must be written
-    /// whole: it is shared (v4), or so many appends landed apart that one rewrite should join its pieces.
+    /// Answers false, having changed nothing, when the file must be written anew: it is shared (v4), or so many appends
+    /// landed apart that one rewrite should join its pieces.
     fn append_data(&mut self, ino: u32, n: &mut Inode, data: &[u8]) -> Result<bool> {
         let have = n.extents.iter().map(|e| u64::from(e.len)).sum::<u64>();
         // A rewrite of `have` blocks comes at most once every `have / 16` pieces, so an append costs a bounded
         // number of blocks on average whatever the file's size.
         let pieces = (have / 16).clamp(16, OVERFLOW_MAX as u64) as usize;
         if self.sharing.is_some() || have != n.size.div_ceil(BLOCK as u64) || n.extents.len() >= pieces { return Ok(false); }
-        let filled = (n.size % BLOCK as u64) as usize;
-        let chunked = n.flags & F_CHUNKED != 0;
-        let mut keep = n.extents.clone();
-        let mut old = Vec::new();
-        let mut body = Vec::new();
-        // A sealed last block is opened even when full: it says that it is the last.
-        if filled != 0 || chunked {
-            let last = keep.last_mut().ok_or(FsError::Corrupt)?;
-            last.len -= 1;
-            let tail = Extent { start: last.start + last.len, len: 1 };
-            if last.len == 0 { keep.pop(); }
-            let mut b = vec![0u8; BLOCK];
-            self.fetch(u64::from(tail.start), &mut b)?;
-            b.truncate(if filled == 0 { BLOCK } else { filled });
-            old.push(tail);
-            if chunked {
-                let key = *self.keys.get(&n.owner).ok_or(FsError::Locked)?;
-                let of = sealed::Of { ino, owner: n.owner };
-                let first = u32::try_from(have - 1).map_err(|_| FsError::TooLarge)?;
-                let mut before = sealed::START;
-                if let Some(e) = keep.last() {
-                    let mut p = vec![0u8; BLOCK];
-                    self.fetch(u64::from(e.start + e.len - 1), &mut p)?;
-                    before = sealed::tag_of(&p)?;
-                }
-                let mut plain = sealed::open(&key, of, first, before, &b)?;
-                plain.extend_from_slice(data);
-                body = sealed::seal(&key, of, first, before, &plain)?;
-            } else { body = b; }
-        }
-        if !chunked { body.extend_from_slice(data); }
-        let need = u32::try_from(body.len().div_ceil(BLOCK)).map_err(|_| FsError::TooLarge)?;
-        let now = have + (n.overflow != 0) as u64;
-        self.charge(n.owner, now, have - old.len() as u64 + u64::from(need) + (n.overflow != 0 || keep.len() + need as usize > DIRECT) as u64)?;
-        // Removing a file needs free blocks too, for the new copy of its folder. A log that grows line by line must
-        // not take the last ones, or nothing could be deleted to make room. One that fits its last block goes on.
-        if u64::from(need) > old.len() as u64 && u64::from(self.count_free_blocks()) < u64::from(need) + APPEND_LEAVES { return Err(FsError::NoSpace); }
-        let new = match keep.last() {
-            Some(e) => self.alloc_near(e.start + e.len, need)?,
-            None => self.alloc_blocks(need)?,
-        };
-        let mut ex = keep;
-        for e in &new {
-            match ex.last_mut() {
-                Some(l) if l.start + l.len == e.start => l.len += e.len,
-                _ => ex.push(*e),
-            }
-        }
-        let size = (have - old.len() as u64) * BLOCK as u64 + body.len() as u64;
-        self.place(ino, n, ex, &old, &new, &body, size)?;
+        // Its blocks have the key from before: one file has one key.
+        if n.flags & F_ENCRYPTED != 0 && self.keys.get(&n.owner).is_some_and(|k| k.before.is_some()) && self.key_that_opens(ino, n)? != self.keys.get(&n.owner).map(|k| k.now) { return Ok(false); }
+        self.go_on(ino, n, data)?;
         Ok(true)
     }
 
@@ -1433,10 +1406,16 @@ impl<D: BlockDevice> AuraFs<D> {
     // ---- encryption at rest
     /// Registers that `uid`'s Private files are stored encrypted.
     pub fn require_encryption(&mut self, uid: u32) { self.sealed.insert(uid); }
-    pub fn unlock(&mut self, uid: u32, key: [u8; 32]) { self.sealed.insert(uid); self.keys.insert(uid, key); }
-    pub fn lock(&mut self, uid: u32) { self.unhold_sealed(uid); if let Some(mut k) = self.keys.remove(&uid) { k.iter_mut().for_each(|b| *b = 0); } }
+    pub fn unlock(&mut self, uid: u32, key: impl Into<Keys>) { self.sealed.insert(uid); self.keys.insert(uid, key.into()); }
+    pub fn lock(&mut self, uid: u32) {
+        self.unhold_sealed(uid);
+        if let Some(mut k) = self.keys.remove(&uid) {
+            for b in k.now.iter_mut().chain(k.before.iter_mut().flatten()) { *b = 0; }
+            core::hint::black_box(&k);
+        }
+    }
     pub fn lock_all(&mut self) { let u: Vec<u32> = self.keys.keys().copied().collect(); for x in u { self.lock(x); } }
-    pub fn key_of(&self, uid: u32) -> Option<[u8; 32]> { self.keys.get(&uid).copied() }
+    pub fn key_of(&self, uid: u32) -> Option<Keys> { self.keys.get(&uid).copied() }
     /// Changes a node's owner (admin only).
     pub fn chown(&mut self, c: &Cred, path: &str, owner: u32) -> Result<()> {
         self.edit(|fs| fs.chown_inner(c, path, owner))
@@ -1463,10 +1442,9 @@ impl<D: BlockDevice> AuraFs<D> {
             n.owner = owner;
             fs.charge(owner, 0, old.size.div_ceil(BLOCK as u64) + (old.overflow != 0) as u64 + (old.attrs != 0) as u64)?;
             // It may be encrypted for `owner` already, if a repair could not tell whose it is: the key says so.
-            let theirs = old.flags & F_ENCRYPTED != 0 && fs.keys.contains_key(&owner) && fs.read_plain(ino, &n).is_ok();
+            let theirs = old.flags & F_ENCRYPTED != 0 && fs.keys.contains_key(&owner) && fs.opens(ino, &n).is_ok();
             if !theirs && (old.flags & F_ENCRYPTED != 0 || (fs.wants_encryption(&n) && fs.keys.contains_key(&owner))) {
-                let body = fs.read_plain(ino, &old)?;
-                fs.write_plain(ino, &mut n, &body)?;
+                fs.rewrite_all(ino, &old, &mut n)?;
             }
             fs.note(ChangeKind::Attrib, path, &n, 0);
             fs.put_inode(ino, &n)
@@ -1497,47 +1475,82 @@ impl<D: BlockDevice> AuraFs<D> {
         a
     }
     fn read_plain(&mut self, ino: u32, n: &Inode) -> Result<Vec<u8>> {
+        let size = plain_size(n);
+        if size > WHOLE_MAX { return Err(FsError::TooLarge); }
+        if size > fresh::PART as u64 && (n.flags & F_ENCRYPTED == 0 || n.flags & F_CHUNKED != 0) {
+            let (mut out, mut from) = (room_for(size)?, held::Held::of(ino, n.clone(), None));
+            while (out.len() as u64) < size {
+                let b = self.part(&mut from, out.len() as u64, fresh::PART)?;
+                if b.is_empty() { return Err(FsError::Corrupt); }
+                out.extend_from_slice(&b);
+            }
+            return Ok(out);
+        }
         let raw = self.read_data(n)?;
         if n.flags & F_COMPRESSED != 0 {
             return compression::unpack(self.sb.compression, &raw, n.logical_size as usize);
         }
         if n.flags & F_ENCRYPTED == 0 { return Ok(raw); }
-        let key = self.keys.get(&n.owner).ok_or(FsError::Locked)?;
-        if n.flags & F_CHUNKED != 0 { return sealed::open(key, sealed::Of { ino, owner: n.owner }, 0, sealed::START, &raw); }
-        aurora_crypto::aead::open(key, &Self::aad(ino, n.owner), &raw).ok_or(FsError::Corrupt)
+        let Keys { now, before } = *self.keys.get(&n.owner).ok_or(FsError::Locked)?;
+        let open = |key: &[u8; 32]| {
+            if n.flags & F_CHUNKED != 0 { return sealed::open(key, sealed::Of { ino, owner: n.owner }, 0, sealed::START, &raw); }
+            aurora_crypto::aead::open(key, &Self::aad(ino, n.owner), &raw).ok_or(FsError::Corrupt)
+        };
+        open(&now).or_else(|e| before.and_then(|k| open(&k).ok()).ok_or(e))
+    }
+    /// Reads all of a file, to see that it can be.
+    fn opens(&mut self, ino: u32, n: &Inode) -> Result<()> {
+        if n.flags & F_ENCRYPTED != 0 && n.flags & F_CHUNKED == 0 { return self.read_plain(ino, n).map(|_| ()); }
+        let (mut at, mut from) = (0, held::Held::of(ino, n.clone(), None));
+        while at < from.size() {
+            let b = self.part(&mut from, at, fresh::PART)?;
+            if b.is_empty() { return Err(FsError::Corrupt); }
+            at += b.len() as u64;
+        }
+        Ok(())
     }
     fn write_plain(&mut self, ino: u32, n: &mut Inode, body: &[u8]) -> Result<()> {
-        n.flags &= !(F_COMPRESSED | F_CHUNKED);
-        n.logical_size = 0;
-        if self.wants_encryption(n) {
-            let key = *self.keys.get(&n.owner).ok_or(FsError::Locked)?;
-            if self.sb.chunked {
-                let blob = sealed::seal(&key, sealed::Of { ino, owner: n.owner }, 0, sealed::START, body)?;
-                n.flags |= F_ENCRYPTED | F_CHUNKED;
-                return self.write_data(ino, n, &blob);
+        let seals = self.wants_encryption(n);
+        if self.packs(n, body.len() as u64) {
+            if let Some(packed) = compression::pack(self.sb.compression, body) {
+                n.flags = n.flags & !(F_ENCRYPTED | F_CHUNKED) | F_COMPRESSED;
+                n.logical_size = body.len() as u64;
+                return self.write_data(ino, n, &packed);
             }
-            let blob = aurora_crypto::aead::seal(&key, &Self::aad(ino, n.owner), body);
-            n.flags |= F_ENCRYPTED;
-            self.write_data(ino, n, &blob)
-        } else {
-            n.flags &= !F_ENCRYPTED;
-            if n.kind == NodeKind::File && n.sphere != Sphere::Private {
-                if let Some(packed) = compression::pack(self.sb.compression, body) {
-                    n.flags |= F_COMPRESSED;
-                    n.logical_size = body.len() as u64;
-                    return self.write_data(ino, n, &packed);
-                }
-            }
-            self.write_data(ino, n, body)
         }
+        match self.rewrite(ino, n, None, body) { Err(FsError::Unsupported) => {} r => return r }
+        // On a volume with snapshots, or one that seals every file as one.
+        n.flags &= !(F_ENCRYPTED | F_CHUNKED | F_COMPRESSED);
+        n.logical_size = 0;
+        if !seals { return self.write_data(ino, n, body); }
+        let key = self.keys.get(&n.owner).ok_or(FsError::Locked)?.now;
+        n.flags |= F_ENCRYPTED;
+        if self.sb.chunked {
+            n.flags |= F_CHUNKED;
+            let blob = sealed::seal(&key, sealed::Of { ino, owner: n.owner }, 0, sealed::START, body)?;
+            return self.write_data(ino, n, &blob);
+        }
+        let blob = aurora_crypto::aead::seal(&key, &Self::aad(ino, n.owner), body);
+        self.write_data(ino, n, &blob)
+    }
+    /// Whether contents of this length are tried to be packed.
+    fn packs(&self, n: &Inode, size: u64) -> bool {
+        self.sb.compression != Compression::None && n.kind == NodeKind::File && n.sphere != Sphere::Private && size > BLOCK as u64 && size <= compression::MAX_LOGICAL as u64
+    }
+    /// Writes the contents of a file (`old` is its record as it is) once more, for the record `new`.
+    fn rewrite_all(&mut self, ino: u32, old: &Inode, new: &mut Inode) -> Result<()> {
+        if !self.packs(new, plain_size(old)) {
+            match self.rewrite(ino, new, Some(old), &[]) { Err(FsError::Unsupported) => {} r => return r }
+        }
+        let body = self.read_plain(ino, old)?;
+        self.write_plain(ino, new, &body)
     }
     /// Re-encodes a file whose sphere changed (Private <-> Public). Call with
     /// the old inode (to decrypt) and the new one (to decide).
     fn recode(&mut self, ino: u32, old: &Inode, new: &mut Inode) -> Result<()> {
         let undo_compression = old.flags & F_COMPRESSED != 0 && new.sphere == Sphere::Private;
         if new.kind != NodeKind::File || (!undo_compression && (old.flags & F_ENCRYPTED != 0) == self.wants_encryption(new)) { return Ok(()); }
-        let body = self.read_plain(ino, old)?;
-        self.write_plain(ino, new, &body)
+        self.rewrite_all(ino, old, new)
     }
     /// Can the sphere change go ahead? (Needs the key when content must be re-encoded.)
     fn recode_possible(&self, old: &Inode, new: &Inode) -> bool {
@@ -1552,9 +1565,8 @@ impl<D: BlockDevice> AuraFs<D> {
             if self.itable[ino as usize * INODE_SIZE] == 0 { continue; }
             let Ok(n) = self.inode(ino) else { continue };
             if n.owner != uid || n.flags & F_ENCRYPTED != 0 || !self.wants_encryption(&n) { continue; }
-            let body = self.read_data(&n)?;
             let mut m = n.clone();
-            self.edit(|fs| fs.write_plain(ino, &mut m, &body))?;
+            self.edit(|fs| fs.rewrite_all(ino, &n, &mut m))?;
             done += 1;
         }
         Ok(done)
@@ -1577,6 +1589,10 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     fn create(&mut self, c: &Cred, path: &str, kind: NodeKind, owner: u32, sphere: Option<Sphere>) -> Result<u32> {
+        self.create_as(c, path, kind, owner, sphere, None)
+    }
+    /// Whether something may be made at `path`: its name, the number of its folder, and its sphere.
+    fn place_for(&mut self, c: &Cred, path: &str, sphere: Option<Sphere>) -> Result<(String, u32, Sphere)> {
         let (parent, name) = split(path);
         if !new_name(&name) { return Err(FsError::InvalidName); }
         let pino = self.resolve(c, &parent)?;
@@ -1589,7 +1605,12 @@ impl<D: BlockDevice> AuraFs<D> {
             Sphere::System if c.admin => Sphere::System,
             _ => Sphere::Private,
         });
-        let ino = self.alloc_inode()?;
+        Ok((name, pino, sphere))
+    }
+    /// `ino`: the number it gets, a free one.
+    fn create_as(&mut self, c: &Cred, path: &str, kind: NodeKind, owner: u32, sphere: Option<Sphere>, ino: Option<u32>) -> Result<u32> {
+        let (name, pino, sphere) = self.place_for(c, path, sphere)?;
+        let ino = match ino { Some(i) => i, None => self.alloc_inode()? };
         let n = Inode::blank(kind, sphere, owner, pino, self.clock);
         self.put_inode(ino, &n)?;
         let mut ents = self.read_dir(pino)?;
@@ -1642,8 +1663,19 @@ impl<D: BlockDevice> AuraFs<D> {
             self.note(ChangeKind::Modify, path, &n, 0);
             return Ok(());
         }
-        let body = if append { let mut v = self.read_plain(ino, &n)?; v.extend_from_slice(data); v } else { data.to_vec() };
-        self.write_plain(ino, &mut n, &body)?;
+        if !append { self.write_plain(ino, &mut n, data)?; }
+        else {
+            let old = n.clone();
+            let whole = if self.packs(&n, plain_size(&n) + data.len() as u64) { true } else {
+                match self.rewrite(ino, &mut n, Some(&old), data) { Err(FsError::Unsupported) => true, r => { r?; false } }
+            };
+            if whole {
+                let mut body = self.read_plain(ino, &old)?;
+                body.try_reserve_exact(data.len()).map_err(|_| FsError::NoMemory)?;
+                body.extend_from_slice(data);
+                self.write_plain(ino, &mut n, &body)?;
+            }
+        }
         if !made { self.note(ChangeKind::Modify, path, &n, 0); }
         Ok(())
     }
@@ -1737,12 +1769,17 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     pub fn copy(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> {
-        let data = self.read_file(c, from)?;
+        let st = self.stat(c, from)?;
+        if st.kind == NodeKind::Dir { return Err(FsError::IsDir); }
         let mut to = normalize("/", to);
         if let Ok(t) = self.resolve(c, &to) {
             if self.inode(t)?.kind == NodeKind::Dir { let (_, name) = split(from); to = normalize(&to, &name); }
         }
         if self.exists(c, &to) { return Err(FsError::Exists); }
+        if st.size > compression::MAX_LOGICAL as u64 {
+            match self.copy_in_parts(c, from, &to) { Err(FsError::Unsupported) => {} r => return r }
+        }
+        let data = self.read_file(c, from)?;
         self.write_file(c, &to, &data, false)
     }
 
@@ -1834,7 +1871,9 @@ impl<D: BlockDevice> AuraFs<D> {
     /// (A file held open that has one of `blocks` is not held any longer.)
     fn zero_free(&mut self, blocks: &[u32]) -> Result<u64> {
         if self.io_failed { return Err(FsError::Io); }
-        let blocks: Vec<u32> = blocks.iter().copied().filter(|&b| b >= self.sb.data_start && u64::from(b) < self.sb.total && !self.bit(b) && !self.committed_bit(b)).collect();
+        // (What is being written is no remains of anything.)
+        let coming: BTreeSet<u32> = self.fresh.values().flat_map(|f| f.runs().flat_map(|e| e.start..e.start + e.len)).collect();
+        let blocks: Vec<u32> = blocks.iter().copied().filter(|&b| b >= self.sb.data_start && u64::from(b) < self.sb.total && !self.bit(b) && !self.committed_bit(b) && !coming.contains(&b)).collect();
         self.unhold(&blocks);
         let zero = vec![0u8; BLOCK];
         let mut n = 0;
@@ -1846,34 +1885,70 @@ impl<D: BlockDevice> AuraFs<D> {
         Ok(n)
     }
 
-    /// Re-encrypts every encrypted file of `uid` under `new_key` (key rotation). The old key must be
-    /// unlocked; afterwards the new one is. Returns the files rewritten.
-    pub fn rekey_owned(&mut self, uid: u32, new_key: [u8; 32]) -> Result<u32> {
-        let old = *self.keys.get(&uid).ok_or(FsError::Locked)?;
+    /// The encrypted files of `uid`. One that is damaged may be that person's as well, and would not open any more once the
+    /// key has changed.
+    fn sealed_of(&mut self, uid: u32) -> Result<Vec<u32>> {
         let mut files = Vec::new();
         for ino in 2..self.sb.inode_count {
             if self.itable[ino as usize * INODE_SIZE] == 0 { continue; }
-            // One that is damaged may be the owner's, and would not open any more after this.
             let n = self.inode(ino)?;
             if n.owner == uid && n.flags & F_ENCRYPTED != 0 { files.push(ino); }
         }
-        // Decrypt everything first: a wrong old key changes nothing.
-        let mut plain = Vec::with_capacity(files.len());
-        for &ino in &files { let n = self.inode(ino)?; plain.push(self.read_plain(ino, &n)?); }
-        self.hold_key(uid, &old);
-        self.keys.insert(uid, new_key);
-        for (i, (&ino, body)) in files.iter().zip(&plain).enumerate() {
-            let mut n = self.inode(ino)?;
-            if let Err(e) = self.edit(|fs| fs.write_plain(ino, &mut n, body)) {
-                // Put the files already rewritten back under the old key, so one key opens them all.
-                self.keys.insert(uid, old);
-                for (&back, body) in files.iter().zip(&plain).take(i) {
-                    if let Ok(mut n) = self.inode(back) { let _ = self.edit(|fs| fs.write_plain(back, &mut n, body)); }
-                }
-                return Err(e);
+        Ok(files)
+    }
+    /// Begins to change the key of `uid`, which has to be unlocked. From now on what is written gets the new key, and both
+    /// open files; so both have to be kept somewhere **before** this. `rekey_rest` changes the files, and once none has the
+    /// key from before, `rekey_end` forgets it. Every file is read first: a damaged one would be lost with the old key, and
+    /// so nothing begins. Nor does it when there is no room for a second version of the longest. Answers how many files there are.
+    pub fn rekey_begin(&mut self, uid: u32, new_key: [u8; 32]) -> Result<u32> {
+        let old = *self.keys.get(&uid).ok_or(FsError::Locked)?;
+        if old.before.is_some() { return Err(FsError::Busy); }
+        let files = self.sealed_of(uid)?;
+        let mut most = 0;
+        for &ino in &files { let n = self.inode(ino)?; most = most.max(n.size.div_ceil(BLOCK as u64)); self.opens(ino, &n)?; }
+        if self.count_available(most + APPEND_LEAVES) < most + APPEND_LEAVES && most > 0 { return Err(FsError::NoSpace); }
+        self.hold_key(uid, &old.now);
+        self.keys.insert(uid, Keys { now: new_key, before: Some(old.now) });
+        Ok(files.len() as u32)
+    }
+    /// Encrypts again the files of `uid` that have the key from before, one by one; stopping it at any point does no harm.
+    /// Answers how many it did, and how many have yet to be done: those there was no room for, or that cannot be read.
+    pub fn rekey_rest(&mut self, uid: u32) -> Result<(u32, u32)> {
+        let Some(Keys { now, before: Some(_) }) = self.keys.get(&uid).copied() else { return Ok((0, 0)) };
+        let (mut done, mut left) = (0, 0);
+        for ino in self.sealed_of(uid)? {
+            let old = self.inode(ino)?;
+            match self.key_that_opens(ino, &old)? {
+                Some(k) if k == now => {}
+                Some(_) => match self.edit(|fs| { let mut n = old.clone(); fs.rewrite_all(ino, &old, &mut n) }) {
+                    Ok(()) => done += 1,
+                    Err(FsError::Io) => return Err(FsError::Io),
+                    Err(_) => left += 1,
+                },
+                None => left += 1,
             }
         }
-        Ok(files.len() as u32)
+        Ok((done, left))
+    }
+    /// No file has the key from before any more: it is forgotten.
+    pub fn rekey_end(&mut self, uid: u32) {
+        if let Some(k) = self.keys.get_mut(&uid) { if let Some(b) = &mut k.before { b.fill(0); core::hint::black_box(&b); } k.before = None; }
+    }
+    /// The one of its owner's keys that a sealed file has. None: neither opens it.
+    fn key_that_opens(&mut self, ino: u32, n: &Inode) -> Result<Option<[u8; 32]>> {
+        let k = *self.keys.get(&n.owner).ok_or(FsError::Locked)?;
+        let blocks = n.flags & F_CHUNKED != 0;
+        // The first block says it, or the whole file where that is sealed as one.
+        let raw = if blocks { self.stored(n, 0, n.size.min(BLOCK as u64) as usize)? } else { self.read_data(n)? };
+        let of = sealed::Of { ino, owner: n.owner };
+        Ok([Some(k.now), k.before].into_iter().flatten().find(|key| {
+            if blocks { sealed::open_part(key, of, 0, sealed::START, &raw, n.size <= BLOCK as u64).is_ok() } else { aurora_crypto::aead::open(key, &Self::aad(ino, n.owner), &raw).is_some() }
+        }))
+    }
+    /// The key to read a sealed file with. (If neither opens it that shows when it is read.)
+    pub(crate) fn key_for(&mut self, ino: u32, n: &Inode) -> Result<[u8; 32]> {
+        let k = *self.keys.get(&n.owner).ok_or(FsError::Locked)?;
+        Ok(if k.before.is_none() { k.now } else { self.key_that_opens(ino, n)?.unwrap_or(k.now) })
     }
 
     // ---- change notification
@@ -2524,6 +2599,7 @@ mod tests {
         for f in [a, b] { fs.write_file(&ALICE, f, &body, false).unwrap(); fs.write_file(&ALICE, f, b"x", true).unwrap(); }
         let flags = |fs: &mut AuraFs<RamDisk>, p: &str| { let i = fs.stat(&ALICE, p).unwrap().ino; fs.inode(i).unwrap().flags };
         assert_eq!(flags(&mut fs, a), F_ENCRYPTED);
+        assert_eq!(fs.begin(&ALICE, a, 0), Err(FsError::Unsupported));
         assert_eq!(fs.seal_by_block(&ALICE), Err(FsError::Denied));
         fs.seal_by_block(&Cred::KERNEL).unwrap();
         let mut fs = AuraFs::mount(fs.into_device(), 3).unwrap();
@@ -2538,7 +2614,9 @@ mod tests {
         assert_eq!(fs.read_file(&ALICE, a).unwrap(), [body.as_slice(), b"xyz"].concat());
         assert_eq!(fs.read_file(&ALICE, b).unwrap(), [body.as_slice(), b"x"].concat());
         // A new key, and publishing, take either form; a public file has neither flag.
-        fs.rekey_owned(1000, [8; 32]).unwrap();
+        fs.rekey_begin(1000, [8; 32]).unwrap();
+        assert_eq!(fs.rekey_rest(1000).unwrap(), (2, 0));
+        fs.rekey_end(1000);
         assert_eq!(fs.read_file(&ALICE, a).unwrap().len(), 9003);
         fs.set_sphere(&ALICE, a, Sphere::Public).unwrap();
         assert_eq!(flags(&mut fs, a), 0);
@@ -2773,10 +2851,12 @@ mod tests {
     fn oversized_metadata_is_rejected_before_writing() {
         let mut fs = vol();
         let before = fs.device().data.clone();
+        // (The new contents are in a free block.)
+        let used: Vec<usize> = (0..fs.sb.total as usize).filter(|&b| b < fs.sb.data_start as usize || fs.bit(b as u32)).collect();
         let cap = fs.sb.journal_blocks;
         fs.sb.journal_blocks = 2; // one metadata slot: a file update needs more
         assert_eq!(fs.write_file(&ALICE, "/home/alice/notes.md", b"no", false), Err(FsError::TooLarge));
-        assert_eq!(fs.device().data, before);
+        assert!(used.iter().all(|b| fs.device().data[b * BLOCK..(b + 1) * BLOCK] == before[b * BLOCK..(b + 1) * BLOCK]));
         fs.sb.journal_blocks = cap;
         assert_eq!(fs.read_file(&ALICE, "/home/alice/notes.md").unwrap(), b"hello");
         assert!(fs.check().unwrap().errors.is_empty());
@@ -3050,14 +3130,18 @@ mod tests {
         assert!(fs.check().unwrap().errors.is_empty());
         // Rotation: every file opens with the new key and not the old one.
         let k2 = [2u8; 32];
-        assert_eq!(fs.rekey_owned(1000, k2).unwrap(), 2);
+        assert_eq!(fs.rekey_begin(1000, k2).unwrap(), 2);
+        assert_eq!(fs.rekey_begin(1000, [3; 32]), Err(FsError::Busy));
+        assert_eq!(fs.rekey_rest(1000).unwrap(), (2, 0));
+        assert_eq!(fs.rekey_rest(1000).unwrap(), (0, 0));
+        fs.rekey_end(1000);
         assert_eq!(fs.read_file(&ALICE, "/home/alice/b.txt").unwrap(), b"second");
         let mut fs = AuraFs::mount(fs.into_device(), 2).unwrap();
         fs.unlock(1000, k1);
         assert_eq!(fs.read_file(&ALICE, "/home/alice/notes.md"), Err(FsError::Corrupt), "the old key no longer opens it");
         fs.unlock(1000, k2);
         assert_eq!(fs.read_file(&ALICE, "/home/alice/notes.md").unwrap(), b"hello");
-        assert_eq!(AuraFs::mount(fs.into_device(), 3).unwrap().rekey_owned(1000, k1), Err(FsError::Locked));
+        assert_eq!(AuraFs::mount(fs.into_device(), 3).unwrap().rekey_begin(1000, k1), Err(FsError::Locked));
     }
 
     #[test]

@@ -241,6 +241,7 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         let dir = format!("{}/Library/LaunchAgents", con.s.me.home);
         let times = format!("{}/{}", con.s.me.home, AGENTD_TIMERS);
         match id {
+            sysabi::CALL_OPEN if args.first().is_some_and(|p| *p == times) => matches!(args.get(1).copied(), Some("r" | "w")),
             sysabi::CALL_LIST => unit_path_in(&args, &dir),
             sysabi::CALL_OPEN => unit_path_in(&args, &dir) && args.get(1).copied() == Some("r"),
             sysabi::CALL_FREAD | sysabi::CALL_CLOSE => true,
@@ -335,7 +336,8 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     if deny.is_none() && id == aush::calls::APPLOG && !args.is_empty() && !matches!(args[0], "show" | "list") {
         let app = proc::app_of(req.pid).map(|a| a.0).unwrap_or_default();
         let words = if args[0] == "line" { &args[1..] } else { &args[..] };
-        let line = match con.s.applog_append(&app, req.pid, &words.join(" ")) {
+        let done = if is_shell { Ok(()) } else { con.s.log_flow(&con.files, req.pid, &app) }.and_then(|_| con.s.applog_append(&app, req.pid, &words.join(" ")));
+        let line = match done {
             Ok(()) if is_shell => String::from("applog: logged"),
             Ok(()) => String::from("ok"),
             Err(e) if is_shell => format!("{}applog: {}", aurora_gfx::provider::style::ERR, e),
@@ -425,7 +427,11 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
                 None => { con.s.me = saved.0; con.s.cwd = saved.1; return Vec::new(); }
             }
         }
-        else if id == 0xFF { Run::default() } else { con.s.call(id, &args) };
+        else if id == 0xFF { Run::default() }
+        else if let Err(why) = con.s.call_flow(&mut con.files, req.pid, id, &args, is_shell) {
+            Run { lines: alloc::vec![format!("{}call: {}", aurora_gfx::provider::style::ERR, why)], ..Run::default() }
+        }
+        else { con.s.call(id, &args) };
     let mut body = format!("{}\n{}\n{}\n{}\0", con.s.cwd, con.s.me.name, con.s.me.home, if con.s.me.admin { 1 } else { 0 });
     for l in &r.lines { body.push_str(l); body.push('\n'); }
     // A changed account (`become`) moves the caller with it; initd's borrowed rights for the unit folder never do.
@@ -553,7 +559,7 @@ impl Console {
     /// Locks of processes that ended, waiting locks granted or timed out, and change notices.
     pub(crate) fn files_housekeeping(&mut self, now_ms: u64) {
         for pid in self.locks.pids() { if !proc::alive(pid) { self.locks.release(pid); } }
-        if !self.files.open.is_empty() || !self.files.level.is_empty() { self.s.files_reap(&mut self.files, proc::alive); }
+        if !self.files.open.is_empty() || !self.files.level.is_empty() || !self.files.mapped.is_empty() { self.s.files_reap(&mut self.files, proc::alive); }
         // Network connections of processes that ended are closed.
         if let Some(n) = self.s.host.hw.nic.as_mut() { if n.socks().iter().any(|x| !proc::alive(x.1)) { n.sock_reap(); } }
         self.net_waits_step(now_ms);
@@ -639,6 +645,7 @@ pub(crate) fn http_public(fs: &mut aurafs::AuraFs<Disk>, raw: &str) -> drivers::
         h.push_str("</ul><p>Served by AuroraOS with smoltcp</p>\n");
         return (200, "text/html; charset=utf-8", h.into_bytes());
     }
+    if st.size > drivers::stack::ipc::FETCH_MAX as u64 { return (413, TXT, b"file too large to serve\n".to_vec()); }
     match fs.read_file(&anon, &full) {
         Ok(d) => {
             let ext = full.rsplit('.').next().unwrap_or("");
@@ -658,7 +665,7 @@ pub(crate) fn between_draws(con: &mut Console) {
     use aush::calls as k;
     net_between(con);
     memserve::pageins(&mut con.s);
-    memserve::programs(&mut con.s);
+    memserve::programs(&mut con.s, &mut con.files);
     proc::settle_exits();
     let plain = |c: u8| is_read(c) || matches!(c, sysabi::CALL_FWRITE | k::PUT | k::ADD);
     for req in proc::take_calls_of(&plain, con.shell, 1) {

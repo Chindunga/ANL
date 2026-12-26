@@ -3383,18 +3383,23 @@ def storage_smoke():
         return m
     disk = "target/storage-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(96 * 1024 * 1024)
     # A copy of the NVMe FAT32 disk with a lost cluster and a stale FSInfo free count, for `check repair`
     # (the driver recounts small volumes itself; fsck.fat checks the FSInfo afterwards).
     nvme = "target/storage-nvme.img"
     make_nvme_fixture(nvme)  # fresh: other suites move and delete files on target/nvme-fat.img
+    # Files that once took all of the kernel's memory to be shown: nothing but line ends, and nothing that is text.
+    for name, byte in (("LINES.TXT", b"\n"), ("JUNK.BIN", b"\xff")):
+        with open("target/storage-long", "wb") as f: f.write(byte * (6 << 20))
+        subprocess.run(["mcopy", "-i", nvme + "@@1M", "target/storage-long", "::/" + name], check=True, env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+    os.remove("target/storage-long")
     part = 2048 * 512
     with open(nvme, "r+b") as f:
         f.seek(part); bpb = f.read(512)
         bps, reserved, nfats = int.from_bytes(bpb[11:13], "little"), int.from_bytes(bpb[14:16], "little"), bpb[16]
         fatsz, fsinfo = int.from_bytes(bpb[36:40], "little"), int.from_bytes(bpb[48:50], "little")
         for k in range(nfats):
-            f.seek(part + (reserved + k * fatsz) * bps + 9000 * 4); f.write((0x0FFFFFFF).to_bytes(4, "little"))
+            f.seek(part + (reserved + k * fatsz) * bps + 90000 * 4); f.write((0x0FFFFFFF).to_bytes(4, "little"))
         f.seek(part + fsinfo * bps + 488); f.write((5).to_bytes(4, "little"))
     stick_img = "target/storage-exfat.img"
     if os.path.exists(stick_img): os.remove(stick_img)
@@ -3427,11 +3432,19 @@ def storage_smoke():
         n = q.mark(); q.run("run fsrace"); require(r"fsrace: done", n, 240)
         for pat in ["four copies worked in one folder without an error", "they read files the others had written", "every record added is in the log once, whole and in order", "each file left is one whole write"]:
             if not re.search(r"fsrace: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"fsrace: {pat}: " + "; ".join(re.findall(r"fsrace: copy [^\n]*", log()[n:])[:3]))
+        # One file longer than the kernel keeps in memory for a program.
+        n = q.mark(); q.run("run fsrace long 40"); require(r"fsrace: done", n, 300)
+        for pat in ["a long file is not there before it is whole", "a long file is as it was written", "a write that is given up leaves the file as it was", "a write that is finished replaces it at once"]:
+            if not re.search(r"fsrace: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"fsrace: {pat}: " + "; ".join(re.findall(r"fsrace: [^\n]*BAD[^\n]*", log()[n:])[:3]))
+        for t in re.findall(r"fsrace: (\d+ bytes written in [^\n]*)", log()[n:]): print("  long file:", t)
         q.run("check", r"out: [^\n]*clean: no errors")
+        # Files that are no text to be shown whole: the beginning is, and the rest is said.
+        n = q.mark(); q.run("read /media/aurora-data/lines.txt", r"out: [^\n]*and more: only the first 50000 lines are shown of 6")
+        q.run("read /media/aurora-data/junk.bin", r"out: [^\n]*and more: only the first 341\S* KiB are shown of 6", 60)
         q.run("put ~/after-trim.txt still writable", r"out: wrote")
         q.run("read ~/after-trim.txt", r"out: still writable")
         # Checks and repair of the damaged FAT32 volume.
-        q.run("check", r"out: [^\n]*cluster 9000 is allocated but belongs to no file")
+        q.run("check", r"out: [^\n]*cluster 90000 is allocated but belongs to no file")
         n = q.mark(); q.run("check repair", r"out: /media/aurora-data \(FAT32\): \d+ repair")
         if not re.search(r"out: /: nothing to repair", log()[n:]): failures.append("the system disk needed repair")
         if not re.search(r"lost cluster", log()[n:]): failures.append("the lost cluster was not freed")
@@ -3845,7 +3858,9 @@ def audit_smoke():
         q.home()
         signin(q)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        n = q.mark(); q.run("run fsrace labels new"); require(r"fsrace: the files for the labels are made ok", n, 60)
         q.run("become admin 0000", r"signed in as admin")
+        q.run('label "/home/alice/Library/Application Support/fsrace/vault" confidential', r"out: [^\n]*fsrace/vault labelled confidential")
         q.run("nest /public/vault")
         q.run("put /public/vault/plan.txt launch at dawn", r"out: wrote")
         q.run("label /public/vault confidential", r"out: [^\n]*/public/vault labelled confidential")
@@ -3860,7 +3875,14 @@ def audit_smoke():
         q.run("clearance alice confidential", r"out: [^\n]*alice cleared for confidential")
         q.run("become alice " + ALICE_PIN, r"signed in as alice")
         q.run("read /public/vault/plan.txt", r"out: launch at dawn")
+        # What the shell showed does not hinder its next command.
+        q.run("put /public/open.txt for everybody", r"out: wrote"); q.run("pack /public/open.txt", r"out: [^\n]*open.txt -> open.txt.gz")
         q.run("dup /public/vault/plan.txt /public/leak.txt", r"out: [^\n]*may not be copied or moved to")
+        # Nor by way of a program, however it reads and writes.
+        n = q.mark(); q.run("run fsrace labels"); require(r"fsrace: done", n, 60)
+        for pat in ["what the read call gave a program stays above the label", "what a program read in a mapped file stays above the label", "a program that writes to a mapped file is not given what may not go there"]:
+            if not re.search(r"fsrace: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"labels: {pat}")
+        q.run('read "~/Library/Application Support/fsrace/open.txt"', r"out: nothing")
         q.run("become admin 0000", r"signed in as admin")
         n = q.mark(); q.run("audit 40", r"out: [^\n]*alice cleared for confidential")
         text = log()[n:]
