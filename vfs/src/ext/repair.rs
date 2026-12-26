@@ -1490,7 +1490,7 @@ mod tests {
     /// Damage to the bitmaps must not lead to a file being written over what the volume needs.
     #[test]
     fn ext4_keeps_what_the_volume_needs() {
-        let Some((img, good)) = volume("extrepair-own", 20, "-b 1024 -O ^metadata_csum,^uninit_bg") else { return };
+        let Some((img, good)) = volume("extrepair-own", 20, "-b 1024 -O ^metadata_csum,^uninit_bg,^orphan_file") else { return };
         let (d, mut v) = mount(&good);
         for g in 0..v.groups {
             // Nothing is in use, it says.
@@ -1521,7 +1521,7 @@ mod tests {
         judged(&img, &d, &"the repair");
 
         // Files in no folder, no `lost+found`, and not a block for one: the rest is repaired, and those are once there is room.
-        let Some((img, good)) = volume("extrepair-full", 20, "-m 0 -b 1024 -O ^metadata_csum,^uninit_bg") else { return };
+        let Some((img, good)) = volume("extrepair-full", 20, "-m 0 -b 1024 -O ^metadata_csum,^uninit_bg,^orphan_file") else { return };
         let (d, mut v) = mount(&good);
         for e in v.list("/lost+found").unwrap() { panic!("{}", e.name); }
         v.remove("/lost+found").unwrap();
