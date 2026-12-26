@@ -23,6 +23,8 @@
 - A picture of your own as the wallpaper: right-click it in Files and choose Use as Wallpaper, or start from Settings > Appearance. Only you see it; the sign-in screen and other people have the system's. It is decoded in a process that can reach nothing else.
 - Light or dark, the wallpaper and the accent colour stay as you chose them, for each person. They were forgotten when the computer was turned off, and kept for whoever signed in next.
 - Programs: the menus of Text Editor and Pictures are on the bar at the top of the screen, beside Window and Help, and no longer inside their windows. Any app can do that (SDK 1.11, ABI 1.35).
+- Programs give memory back that they no longer need. One that needed large blocks of ever new sizes, one after the other, could run out although most of it was free.
+- For developers: a program too large to be started (2 MiB of code, data and first stack) is refused when its package is built, not when somebody opens it.
 - Files: Ctrl+Z takes back what was moved, renamed, copied, made or put into the Trash, and Ctrl+Y does it again. Edit in Text Editor is in the menus, or Ctrl+E.
 - Terminal: a PIN or passphrase shows as dots while it is typed (`become`, `unlock`, `backup to`, `net wifi join` and others). It was readable until Enter, and stayed on the screen when the line was given up with Ctrl+C.
 - Writing files takes far fewer requests to the disk, on the system disk, USB sticks (FAT, exFAT) and ext4 disks: 4 MB took over 1000, and take about 40 now. Copying a 9 MB file takes less than half the time in QEMU. Small files that are read one after another come in together, and a long file that is read once no longer pushes what is in use out of memory.

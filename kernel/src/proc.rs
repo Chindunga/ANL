@@ -74,7 +74,7 @@ pub const LAYER_BASE: u64 = USER_BASE + 0x3C_0000_0000;
 const MAX: usize = 96;
 const NONE: u8 = 0xFF;
 const KSTACK: usize = 64 * 1024;
-const USTACK_PAGES: u64 = 16;
+const USTACK_PAGES: u64 = apppkg::size::STACK_PAGES as u64;
 const STACK_TOP: u64 = USER_BASE + 0x7F_0000_0000;
 const LOAD_BIAS: u64 = USER_BASE + 0x40_0000;
 /// Random bits (in pages) of each region's start; see `spawn_as`.
@@ -916,6 +916,7 @@ fn crash_report(t: &Task, sp: Option<&Space>, what: &str) -> (String, usize) {
 fn spawn_as(name: &str, elf: &[u8], uid: u32, user: &str, held: bool) -> Result<u32, String> {
     if crate::faultinj::fail_for(crate::faultinj::Point::Spawn, name.as_bytes()) { return Err(String::from("process creation failed (injected fault)")); }
     let mut sp = Space::new().ok_or_else(|| String::from("address space allocation failed"))?;
+    if uid != aurafs::ADMIN_UID && uid < crate::chan::FIRST_USER_UID { sp.image_limit = apppkg::size::SYSTEM_PAGES; }
     // Address-space layout randomisation. Each region moves by a random number of pages inside its own
     // window of the 512 GiB user half (offsets from USER_BASE), so regions never overlap:
     //   image  4 MiB + 23 bits of pages (up to 32 GiB), below the heap at 64 GiB

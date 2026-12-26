@@ -32,7 +32,6 @@ const ADDR: u64 = 0x000F_FFFF_FFFF_F000 & !(1 << 63);
 pub const USER_SLOT: usize = 128;
 pub const USER_BASE: u64 = (USER_SLOT as u64) << 39;
 pub const USER_END: u64 = USER_BASE + (1 << 39);
-const MAX_PROGRAM_PAGES: usize = 512;
 const MAX_PROGRAM_TABLES: usize = 64;
 const MAX_TABLES: usize = 160;
 use crate::proc::sysabi::{self, Errno};
@@ -283,7 +282,9 @@ pub struct Space { pub root: u64,
     /// Where the clock page is mapped (0: not mapped).
     pub time_page: u64,
     /// Pages `mmap` may map in all (`MMAP_MAX_PAGES` unless the kernel raised it for a program it started).
-    pub map_limit: u64 }
+    pub map_limit: u64,
+    /// Pages the program's image and first stack may take in all (`apppkg::size`).
+    pub image_limit: usize }
 
 /// What a region of the mmap area holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -345,7 +346,7 @@ impl Space {
         let k = table(kernel_root());
         let r = table(root);
         for i in 0..512 { if i != USER_SLOT { r[i] = k[i] & !US; } }
-        Some(Space { root, pages: Vec::new(), tables: Vec::new(), top, dma: Vec::new(), dma_bytes: 0, dma_next: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), hand: 0, defer: false, later: Vec::new(), later_blocks: Vec::new(), later_shm: Vec::new(), back: Backing::new(), files: Vec::new(), time_page: 0, map_limit: sysabi::MMAP_MAX_PAGES })
+        Some(Space { root, pages: Vec::new(), tables: Vec::new(), top, dma: Vec::new(), dma_bytes: 0, dma_next: 0, vmas: Vec::new(), mapped: 0, mmap_base: MMAP_START, huge: Vec::new(), swapped: BTreeMap::new(), hand: 0, defer: false, later: Vec::new(), later_blocks: Vec::new(), later_shm: Vec::new(), back: Backing::new(), files: Vec::new(), time_page: 0, map_limit: sysabi::MMAP_MAX_PAGES, image_limit: apppkg::size::PAGES })
     }
     /// Maps a fresh zeroed user page at `va`, returning its kernel-visible
     /// address. Pages are no-execute unless `exec`; a page shared by two
@@ -375,7 +376,7 @@ impl Space {
             if exec { t[i] &= !NX(); }
             return Ok(());
         }
-        if self.pages.len() >= MAX_PROGRAM_PAGES { return Err("program memory quota exceeded"); }
+        if self.pages.len() >= self.image_limit { return Err("program memory quota exceeded"); }
         self.pages.try_reserve(1 + self.mapped as usize).map_err(|_| "program memory allocation failed")?;
         let f = try_frame().ok_or("program memory allocation failed")?;
         t[i] = f.at() | P | US | if writable { RW } else { 0 } | if exec { 0 } else { NX() };

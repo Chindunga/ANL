@@ -1077,6 +1077,10 @@ unsafe impl core::alloc::GlobalAlloc for UserHeap {
 /// region (`step` bytes, or more for a large block) whenever the ones it has are full, up to `limit` bytes in
 /// all. Pages are touched only when used, and a service promises (commits) only what it has grown to, so many
 /// small services can run without each reserving room for its largest request.
+///
+/// A block larger than a step has a region to itself, in which nothing small is put, so that the region is empty again
+/// when the block is freed. Before the heap grows, the empty regions are given back: a program that needs large blocks of
+/// ever new sizes one after the other (pictures, windows) would otherwise fill its room with holes that fit nothing.
 pub struct GrowHeap { regions: core::cell::UnsafeCell<[(usize, usize, linked_list_allocator::Heap); 32]>, used: core::cell::Cell<usize>, step: usize, limit: usize }
 unsafe impl Sync for GrowHeap {}
 impl GrowHeap {
@@ -1090,8 +1094,14 @@ impl GrowHeap {
 unsafe impl core::alloc::GlobalAlloc for GrowHeap {
     unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
         let regions = &mut *self.regions.get();
-        for r in regions.iter_mut().filter(|r| r.1 != 0) {
+        let large = l.size() + l.align() + 4096 > self.step;
+        for r in regions.iter_mut().filter(|r| r.1 != 0 && (r.1 > self.step) == large) {
             if let Ok(p) = r.2.allocate_first_fit(l) { return p.as_ptr(); }
+        }
+        for r in regions.iter_mut().filter(|r| r.1 != 0 && r.2.used() == 0) {
+            if munmap(r.0 as *mut u8, r.1).is_err() { continue; }
+            self.used.set(self.used.get() - r.1);
+            *r = (0, 0, linked_list_allocator::Heap::empty());
         }
         // A new region, big enough for this block and the heap's bookkeeping.
         let want = (l.size() + l.align() + 4096).max(self.step).next_multiple_of(4096);

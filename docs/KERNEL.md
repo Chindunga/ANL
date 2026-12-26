@@ -293,6 +293,18 @@ Limits:
 - Firmware calls through the `uefi` crate are not checked.
 - The user canary is shared by all threads of a process and does not change at `spawn`; the kernel cookie is shared by all CPUs and fixed for the boot.
 
+### Size of a program
+
+A program's image (its segments) and its first stack may take 512 pages, 2 MiB. Programs that run under one of the system's own
+accounts may take 1,024 pages: the desktop's window manager, its apps and their fonts are one program. Both numbers are in
+`apppkg::size`. The build refuses to sign a system program, and the packing tools an app, that is larger
+(`aurora-sign`, `aurora-dev`), so it is not found out at the start of the machine. Before, `desktopd` that had grown too large was
+not started and the kernel's own desktop took its place, which looks the same; the QEMU `display` test now asks which of the two runs.
+
+A program's own heap (`GrowHeap`, `app_heap!` in the SDK) grows in regions of one step. A block larger than a step has a region of
+its own, and empty regions are given back before the heap grows, so a program that needs large blocks of ever new sizes (a picture
+turned, a window made larger) does not run out of the 16 MiB it may map while most of them are free.
+
 ### Global commit accounting
 
 The kernel counts the pages promised to all processes: every mapping, touched or not, grown heaps and shared objects. A new mapping that would take this past the commit limit is refused with `NoMem`, so untouched mappings cannot promise far more memory than exists. Below the limit the per-user budget, reclaim and the out-of-memory policy work as before. `mem_stat` selectors 20 and 21 return the committed pages and the limit. Program `lazymap` builds a chain of processes that each map 16 MiB without touching it, and reports where the kernel refused.

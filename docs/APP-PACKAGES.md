@@ -72,6 +72,9 @@ The manifest schema (version 1) is fixed by `apppkg::parse_manifest`:
 | `hosts` | no | the only hosts the app may connect to (below). Needs the `network` permission; without the key, `network` reaches any host |
 | `sandbox` | no | `none` (default), `app`, `compute`, `filter`, `server`. Required for developer packages |
 
+The program's code, data and first stack may take 2 MiB of memory (`apppkg::size`); a larger one is refused when the package is
+built, as the kernel would not start it. What it asks for while it runs does not count.
+
 The manifest is at most 1 KiB of UTF-8, one `key=value` per line, with no duplicate or unknown keys. An older
 system refuses a package with a key it does not know, instead of ignoring a limit.
 `aurora-sign <key-dir> <out-dir> app:<manifest>:<elf>` builds a package.

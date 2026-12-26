@@ -16,6 +16,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 pub mod reach;
+pub mod size;
 pub mod delta;
 pub mod developer;
 pub mod updates;
@@ -380,9 +381,10 @@ pub fn parse_manifest(text: &[u8]) -> Result<Manifest, &'static str> {
         kind: kind.unwrap_or(Kind::App), summary: summary.unwrap_or_default(), requires, sandbox: sandbox.unwrap_or_default(), hosts })
 }
 
-/// Builds the unsigned package body.
+/// Builds the unsigned package body. A program too large to be started is refused here, where it is made.
 pub fn build(manifest: &str, elf: &[u8]) -> Result<Vec<u8>, &'static str> {
     parse_manifest(manifest.as_bytes())?;
+    if size::pages(elf).is_some_and(|n| n > size::PAGES) { return Err("the program is too large to be started: its code, data and first stack take more than 2 MiB of memory"); }
     let mut v = Vec::with_capacity(6 + manifest.len() + elf.len());
     v.extend_from_slice(MAGIC);
     v.extend_from_slice(&(manifest.len() as u16).to_le_bytes());
