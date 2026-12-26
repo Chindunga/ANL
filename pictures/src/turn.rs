@@ -18,7 +18,7 @@ impl Turn {
     /// The size it is seen in.
     pub fn size(self, w: u32, h: u32) -> (u32, u32) { if self.quarters % 2 == 0 { (w, h) } else { (h, w) } }
     /// The place in the stored picture (`w` x `h`) of what is seen at `x`, `y`.
-    fn stored(self, x: u32, y: u32, w: u32, h: u32) -> (u32, u32) {
+    pub(crate) fn stored(self, x: u32, y: u32, w: u32, h: u32) -> (u32, u32) {
         let (sx, sy) = match self.quarters % 4 { 0 => (x, y), 1 => (y, h - 1 - x), 2 => (w - 1 - x, h - 1 - y), _ => (w - 1 - y, x) };
         (if self.mirrored { w - 1 - sx } else { sx }, sy)
     }

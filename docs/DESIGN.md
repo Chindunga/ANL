@@ -96,6 +96,6 @@ Type stays Inter (17 px section heads, 76 px hero clock) and JetBrains Mono.
 
 ## Prism (0.11.0): colour system
 - Accent palette of eight swatches (Coral, Amber, Lime, Teal, Sky, Indigo, Violet, Magenta) plus Auto, which follows the wallpaper.
-- Wallpapers: Borealis (dark aurora), Bloom (light silk ribbons), Dusk (sunset ridges). Chosen in Settings > Appearance with light and dark modes.
+- Wallpapers: Borealis (dark aurora), Bloom (light silk ribbons), Dusk (sunset ridges), or [a picture of your own](PICTURES.md#a-picture-as-the-wallpaper). Chosen in Settings > Appearance with light and dark modes, and kept for each person. Auto takes the default accent when a picture has no colours.
 - Each app has its own hue, used for its dock icon and a soft tint at the top of its window.
 - Inspiration came from the eight images uploaded by the project owner (activity monitor, folder cards, dashboards, sign-in, toast, Files on silk ribbons). The Pinterest boards themselves were not provided, and nothing was copied.

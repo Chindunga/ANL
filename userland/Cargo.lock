@@ -193,6 +193,7 @@ dependencies = [
  "miniz_oxide",
  "netproto",
  "p256 0.13.2",
+ "pictures",
  "powerd",
  "printproto",
  "rand_core 0.6.4",

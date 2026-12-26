@@ -83,6 +83,8 @@ pub const PRISM: [(&str, Color); 8] = [
 ];
 /// Wallpapers drawn by the desktop itself (`chrome::wallpaper_kind`).
 pub const WALLPAPERS: [&str; 3] = ["Borealis", "Bloom", "Dusk"];
+/// What comes after them: a picture of the person's.
+pub const OWN_WALL: usize = WALLPAPERS.len();
 
 /// The locale the desktop draws in (an index into `intl::LOCALES`). One desktop runs per process.
 static LOCALE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);

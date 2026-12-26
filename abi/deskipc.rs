@@ -29,8 +29,9 @@ pub const MAGIC: u32 = 0x4B53_4544; // "DESK"
 /// (the Wi-Fi state for the bar's signal icon). 10: `Event::With` (Ctrl or Shift at the next press), `Key::Erase`, and the
 /// trash can's kinds of file work. 11: `Event::Menu` (the other mouse button), `Key::ContextMenu`, and the provider's
 /// `secret_at` (which part of a typed line shows as dots) and `file_went` (where something went in the trash can) calls. 12:
-/// `TextDrag`, and `DropTake` for text (ABI 1.34).
-pub const VERSION: u32 = 13;
+/// `TextDrag`, and `DropTake` for text (ABI 1.34). 13: `Key::Shot` and `Key::Desk`, and the provider's `picture_part` (a
+/// screenshot goes to its file). 14: `Look` instead of `Theme`, `Backdrop`, and the provider's `backdrop` and `keep` calls.
+pub const VERSION: u32 = 14;
 /// Messages from the kernel (the first byte; sender pid 0).
 pub const MSG_HELLO: u8 = 1;
 pub const MSG_WAKE: u8 = 2;

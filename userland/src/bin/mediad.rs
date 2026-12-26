@@ -1,4 +1,4 @@
-//! The media decoder: parses and decodes the file the Player opens, outside the kernel.
+//! The media decoder: parses and decodes the file the Player opens, or a person's wallpaper, outside the kernel.
 //!
 //! The kernel starts one `mediad` per opened file under the media account, with a system-call filter that
 //! leaves it the console, memory and messages: no files, processes, sockets or devices. A file that breaks a
@@ -148,11 +148,43 @@ fn main() -> i32 {
     unsafe { core::arch::asm!("mov rsp, {0}", "call {1}", "ud2", in(reg) top, in(reg) run as extern "C" fn() -> !, options(noreturn)) }
 }
 
+fn failed(why: &str) -> ! {
+    publish_text(unsafe { addr_of_mut!((*ctl()).error) }, why);
+    fence(Ordering::SeqCst);
+    put!(state, ipc::STATE_FAILED);
+    exit(0)
+}
+
+/// Makes a picture that covers `w` x `h` pixels, and waits for the kernel to take it (it ends this process then).
+fn picture(file: &[u8], w: u32, h: u32) -> ! {
+    if w == 0 || h == 0 || w > ipc::STILL_MAX_SIDE || h > ipc::STILL_MAX_SIDE { failed("the screen has no such size"); }
+    let n = w as usize * h as usize;
+    let px = map(n * 4, false) as *mut u32;
+    let out = unsafe { core::slice::from_raw_parts_mut(px, n) };
+    match pictures::cover::cover(file, w, h, out) {
+        Ok(damaged) => if damaged { Line::new().s("mediad: the picture is damaged; what could be read of it is shown").say(); },
+        Err(e) => failed(e.text()),
+    }
+    unsafe { wv(addr_of_mut!((*ctl()).slot_addr[0]), px as u64) };
+    put!(frame_w, w);
+    put!(frame_h, h);
+    fence(Ordering::SeqCst);
+    put!(state, ipc::STATE_OPENED);
+    let mut b: Msg = [0; s::MSG_MAX + 4];
+    loop { wait_kernel(1000, &mut b); }
+}
+
 extern "C" fn run() -> ! {
     let mut b: Msg = [0; s::MSG_MAX + 4];
-    // The open message: file length (u64, little-endian), then the name.
+    // The open message: file length (u64, little-endian), then the name, or the size a picture is to have.
+    let mut still = None;
     let (len, name) = loop {
         let (k, n) = wait_kernel(1000, &mut b);
+        if k == ipc::MSG_STILL && n >= 17 {
+            let at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+            still = Some((at(13), at(17)));
+            break (u64::from_le_bytes(b[5..13].try_into().unwrap()), ([0u8; s::MSG_MAX], 0));
+        }
         if k == ipc::MSG_OPEN && n >= 9 {
             let m = &b[4..4 + n];
             let len = u64::from_le_bytes(m[1..9].try_into().unwrap());
@@ -166,8 +198,10 @@ extern "C" fn run() -> ! {
     let ctl_bytes = (core::mem::size_of::<Ctl>() + 4095) & !4095;
     unsafe { CTL = map(ctl_bytes, true) as *mut Ctl };
     let file = map(len as usize, true);
-    let ring = map(ipc::RING_BYTES as usize, true);
-    put!(ring_addr, ring as u64);
+    if still.is_none() {
+        let ring = map(ipc::RING_BYTES as usize, true);
+        put!(ring_addr, ring as u64);
+    }
     put!(file_addr, file as u64);
     put!(file_cap, len);
     put!(version, ipc::VERSION);
@@ -177,16 +211,9 @@ extern "C" fn run() -> ! {
     Line::new().s("mediad: ctl ").h(ctl() as u64).say();
     while wait_kernel(1000, &mut b).0 != ipc::MSG_GO {}
     let bytes: &'static [u8] = unsafe { core::slice::from_raw_parts(file, len as usize) };
+    if let Some((w, h)) = still { picture(bytes, w, h) }
     let path = core::str::from_utf8(&name.0[..name.1]).unwrap_or("media");
-    let mut pb = match Playback::open(path, bytes) {
-        Ok(p) => p,
-        Err(e) => {
-            publish_text(unsafe { addr_of_mut!((*ctl()).error) }, &e);
-            fence(Ordering::SeqCst);
-            put!(state, ipc::STATE_FAILED);
-            exit(0)
-        }
-    };
+    let mut pb = match Playback::open(path, bytes) { Ok(p) => p, Err(e) => failed(&e) };
     publish_text(unsafe { addr_of_mut!((*ctl()).video_text) }, &pb.video_text());
     publish_text(unsafe { addr_of_mut!((*ctl()).audio_text) }, &pb.audio_text());
     put!(dur_ms, pb.duration_ms());

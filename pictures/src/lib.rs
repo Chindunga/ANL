@@ -13,6 +13,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 mod bmp;
+pub mod cover;
 mod jpeg;
 mod png;
 mod turn;

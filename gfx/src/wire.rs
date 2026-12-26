@@ -166,7 +166,7 @@ impl Wire for Effect {
             Effect::UserChanged => { w.u8(6); }
             Effect::Lock => { w.u8(7); }
             Effect::Notify(a, b, c) => { w.u8(8); a.put(w); b.put(w); c.put(w); }
-            Effect::Theme(d) => { w.u8(9); d.put(w); }
+            Effect::Look(k, v) => { w.u8(9); k.put(w); v.put(w); }
             Effect::Visual(n, on) => { w.u8(10); n.put(w); on.put(w); }
             Effect::Access(k, v) => { w.u8(11); k.put(w); v.put(w); }
         }
@@ -175,7 +175,7 @@ impl Wire for Effect {
         Some(match r.u8()? {
             0 => Effect::OpenApp(r.get()?), 1 => Effect::OpenFolder(r.get()?), 2 => Effect::OpenFile(r.get()?), 3 => Effect::Close(r.get()?),
             4 => Effect::Clear, 5 => Effect::Windows, 6 => Effect::UserChanged, 7 => Effect::Lock,
-            8 => Effect::Notify(r.get()?, r.get()?, r.get()?), 9 => Effect::Theme(r.get()?), 10 => Effect::Visual(r.get()?, r.get()?), 11 => Effect::Access(r.get()?, r.get()?),
+            8 => Effect::Notify(r.get()?, r.get()?, r.get()?), 9 => Effect::Look(r.get()?, r.get()?), 10 => Effect::Visual(r.get()?, r.get()?), 11 => Effect::Access(r.get()?, r.get()?),
             _ => return None,
         })
     }
@@ -343,6 +343,8 @@ calls! {
     65 ref secret_at(line: &str => String) -> Option<usize>;
     66 ref file_went() -> String;
     67 mut picture_part(at: u32 => u32, data: &[u8] => Vec<u8>, last: bool => bool) -> Result<String, String>;
+    68 mut backdrop(path: &str => String, w: u32 => u32, h: u32 => u32) -> Result<(), String>;
+    69 mut keep(key: &str => String, value: &str => String) -> Result<(), String>;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private
@@ -368,7 +370,7 @@ mod tests {
         fn read_text(&mut self, _: &str) -> Result<String, String> { Ok("hi".into()) }
         fn is_dir(&mut self, p: &str) -> Option<bool> { Some(p == "/") }
         fn search(&mut self, q: &str, n: usize) -> Vec<Found> { vec![Found { name: q.into(), path: "/x".into(), kind: Kind::Document, vis: Visibility::Private("alice".into()) }; n.min(2)] }
-        fn run(&mut self, line: &str) -> Run { Run { lines: vec![line.into()], effects: vec![Effect::Notify("t".into(), "b".into(), true), Effect::Theme(true)], later: None } }
+        fn run(&mut self, line: &str) -> Run { Run { lines: vec![line.into()], effects: vec![Effect::Notify("t".into(), "b".into(), true), Effect::Look("mode".into(), "dark".into())], later: None } }
         fn free_text(&mut self) -> String { "27 MiB free".into() }
         fn sphere_note(&mut self, _: &str) -> String { "Private".into() }
         fn about(&mut self) -> Vec<(String, String)> { vec![("CPU".into(), "x86".into())] }

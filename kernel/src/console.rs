@@ -29,6 +29,8 @@ pub(crate) static APP_DENIALS: AtomicU32 = AtomicU32::new(0);
 pub(crate) struct Console { pub(crate) s: Sess, pub(crate) queue: VecDeque<String>, pub(crate) shell: u32, pub(crate) fresh_cwd: bool, pub(crate) player: Option<player::Playback>,
     /// The file on its way to the decoder with this pid, and how far it came.
     pub(crate) feed: Option<(u32, aush::files::Data, usize)>,
+    /// The picture that is read for the wallpaper; while its file is on its way, that and how far it came.
+    pub(crate) still: Option<(still::Still, Option<aush::files::Data>, usize)>,
     pub(crate) resource: telemetry::Recorder, pub(crate) ram_total: u64, pub(crate) ram_fixed: u64, pub(crate) shell_restarts: apppkg::Restarts, pub(crate) init_restarts: apppkg::Restarts,
     /// App calls held while the person at the screen decides (the app waits in its call).
     pub(crate) pending: VecDeque<Pending>,
@@ -162,6 +164,8 @@ impl Provider for Console {
     fn file_stop(&mut self) { self.s.file_stop() }
     fn file_went(&self) -> String { self.s.file_went() }
     fn picture_part(&mut self, at: u32, data: &[u8], last: bool) -> Result<String, String> { self.s.picture_part(at, data, last) }
+    fn backdrop(&mut self, path: &str, w: u32, h: u32) -> Result<(), String> { self.open_still(path, w, h) }
+    fn keep(&mut self, key: &str, value: &str) -> Result<(), String> { self.s.keep_look(key, value) }
     fn config(&mut self) -> Vec<(String, String)> { Provider::config(&mut self.s) }
     fn config_set(&mut self, key: &str, value: &str) -> Result<String, String> { Provider::config_set(&mut self.s, key, value) }
     fn pkg_install(&mut self, name: &str, system: bool) -> Result<String, String> { Provider::pkg_install(&mut self.s, name, system) }
@@ -368,6 +372,7 @@ impl Provider for Console {
         let park = returning || (room && self.parked_shells.len() + 1 < MAX_SESSIONS);
         if uid != before && real && !park { serial::write_line(&format!("session: {} KiB of heap free or cached, {} session(s) in the background; the previous session is not kept", free / 1024, self.parked_shells.len())); }
         if uid != before && real && park && self.shell != u32::MAX && proc::alive(self.shell) {
+            self.drop_still();
             let q = core::mem::take(&mut self.queue);
             self.parked_shells.push((before, self.shell, q));
             self.shell = u32::MAX;
@@ -390,7 +395,7 @@ impl Provider for Console {
         }
         // No switch: the previous person's key goes (it was only kept for the sign-in).
         if uid != before && real && !self.s.keep_keys.contains(&before) { self.s.fs.lock(before); }
-        if uid != before { self.queue.clear(); self.drop_prompts(); }
+        if uid != before { self.queue.clear(); self.drop_prompts(); self.drop_still(); }
         if self.shell != u32::MAX { proc::set_user(self.shell, uid, &name); }
         else { self.shell_restarts = apppkg::Restarts::new(SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS); SHELL_GAVE_UP.store(false, Ordering::Relaxed); start_shell(self); }
         agents::signed_in(uid, &name, self.shell);
@@ -414,14 +419,7 @@ impl Provider for Console {
             if let Some(l) = runtime_pm::hda_wake(h) { serial::write_line(&l); }
             if h.running() { h.stop(); }
         }
-        // A long file is held and brought to the decoder in parts (`feed_player`), so the desktop goes on.
-        let size = self.s.fs.stat(&c, &abs).map_err(|e| String::from(e.as_str()))?.size;
-        let held = if size < aush::files::IN_PARTS_FROM { Err(aurafs::FsError::Unsupported) } else { self.s.fs.hold(&c, &abs) };
-        let (size, data) = match held {
-            Ok(h) => (h.size, aush::files::Data::Held(h)),
-            Err(aurafs::FsError::Unsupported) => { let d = self.s.fs.read_file(&c, &abs).map_err(|e| String::from(e.as_str()))?; (d.len() as u64, aush::files::Data::Whole(d)) }
-            Err(e) => return Err(String::from(e.as_str())),
-        };
+        let (size, data) = self.take_up(&abs)?;
         let pb = match player::Playback::open(&abs, size, image, self.s.host.hw.hda.as_mut()) {
             Ok(pb) => pb,
             Err(e) => { self.let_go(data); return Err(e); }
@@ -439,6 +437,17 @@ impl Provider for Console {
 const FEED_PART: usize = 256 << 10;
 
 impl Console {
+    /// Opens a file that is brought to a decoder. A long one is held and brought in parts, so the desktop goes on.
+    fn take_up(&mut self, path: &str) -> Result<(u64, aush::files::Data), String> {
+        let c = self.s.cred();
+        let size = self.s.fs.stat(&c, path).map_err(|e| String::from(e.as_str()))?.size;
+        let held = if size < aush::files::IN_PARTS_FROM { Err(aurafs::FsError::Unsupported) } else { self.s.fs.hold(&c, path) };
+        match held {
+            Ok(h) => Ok((h.size, aush::files::Data::Held(h))),
+            Err(aurafs::FsError::Unsupported) => { let d = self.s.fs.read_file(&c, path).map_err(|e| String::from(e.as_str()))?; Ok((d.len() as u64, aush::files::Data::Whole(d))) }
+            Err(e) => Err(String::from(e.as_str())),
+        }
+    }
     fn let_go(&mut self, d: aush::files::Data) { if let aush::files::Data::Held(h) = d { self.s.fs.release(h); } }
 
     /// Brings the next parts of the file the Player opens to its decoder, for one tick at most: a long file read in one go
@@ -447,25 +456,70 @@ impl Console {
         let Some((pid, data, mut at)) = self.feed.take() else { return };
         // Closed meanwhile, or another file was opened.
         let Some(mut pb) = self.player.take_if(|p| p.pid() == pid && p.opening()) else { self.let_go(data); return };
-        let t0 = arch::idt::TICKS.load(Ordering::Relaxed);
-        let done = loop {
-            let read;
-            let part = match &data {
-                aush::files::Data::Whole(d) => &d[at..(at + FEED_PART).min(d.len())],
-                aush::files::Data::Held(h) => match self.s.fs.held_read(h, at as u64, FEED_PART) {
-                    Ok(b) => { read = b; &read[..] }
-                    Err(e) => { pb.fail(format!("it cannot be read: {}", e.as_str())); break true; }
-                },
-                // (What is being written is not opened to be read.)
-                _ => &[],
-            };
-            if part.is_empty() || !pb.fill(at, part) { pb.fail(String::from("the file could not be handed to the decoder")); break true; }
-            at += part.len();
-            if at >= pb.size { pb.go(); break true; }
-            if arch::idt::TICKS.load(Ordering::Relaxed) != t0 { break false; }
+        let size = pb.size;
+        let done = match self.bring(&data, &mut at, size, &mut |off, part| pb.fill(off, part)) {
+            Ok(all) => { if all { pb.go(); } all }
+            Err(e) => { pb.fail(e); true }
         };
         self.player = Some(pb);
         if done { self.let_go(data); } else { self.feed = Some((pid, data, at)); }
+    }
+
+    /// Hands on parts of a file from `at`, for one tick at most. Says whether that was all of it.
+    fn bring(&mut self, data: &aush::files::Data, at: &mut usize, size: usize, give: &mut dyn FnMut(usize, &[u8]) -> bool) -> Result<bool, String> {
+        let t0 = arch::idt::TICKS.load(Ordering::Relaxed);
+        loop {
+            let read;
+            let part = match data {
+                aush::files::Data::Whole(d) => &d[*at..(*at + FEED_PART).min(d.len())],
+                aush::files::Data::Held(h) => {
+                    read = self.s.fs.held_read(h, *at as u64, FEED_PART).map_err(|e| format!("it cannot be read: {}", e.as_str()))?;
+                    &read[..]
+                }
+                // (What is being written is not opened to be read.)
+                _ => &[],
+            };
+            if part.is_empty() || !give(*at, part) { return Err(String::from("the file could not be handed to the decoder")); }
+            *at += part.len();
+            if *at >= size { return Ok(true); }
+            if arch::idt::TICKS.load(Ordering::Relaxed) != t0 { return Ok(false); }
+        }
+    }
+
+    /// Starts reading a picture of the person's for the wallpaper (`Provider::backdrop`); `poll_still` has the end of it.
+    fn open_still(&mut self, path: &str, w: u32, h: u32) -> Result<(), String> {
+        self.drop_still();
+        let abs = self.s.abs(path);
+        self.s.wallpaper_file(&abs)?;
+        let Some((_, image)) = PROGRAMS.iter().find(|(n, _)| *n == "mediad") else { return Err(String::from("the media decoder is not installed")) };
+        let (size, data) = self.take_up(&abs)?;
+        match still::Still::open(size, image, w, h) {
+            Ok(st) => {
+                serial::write_line(&format!("[ ok ] wallpaper: a picture of {} KiB is read in mediad (pid {}, uid {}, console/memory/messages only) for {}x{}", size / 1024, st.pid(), player::MEDIA_UID, w, h));
+                self.still = Some((st, Some(data), 0));
+                Ok(())
+            }
+            Err(e) => { self.let_go(data); Err(e) }
+        }
+    }
+    /// Gives up the picture that is being read, if there is one.
+    pub(crate) fn drop_still(&mut self) { if let Some((_, Some(d), _)) = self.still.take() { self.let_go(d); } }
+
+    /// The picture for the wallpaper goes on: brings its file, and once `mediad` has read it returns it with where the pixels are.
+    pub(crate) fn poll_still(&mut self) -> Option<(still::Still, Result<(u64, usize, usize), String>)> {
+        let (mut st, data, mut at) = self.still.take()?;
+        if let Some(data) = data {
+            let size = st.size;
+            match self.bring(&data, &mut at, size, &mut |off, part| st.fill(off, part)) {
+                Ok(false) => { self.still = Some((st, Some(data), at)); return None; }
+                Ok(true) => { self.let_go(data); st.go(); }
+                Err(e) => { self.let_go(data); return Some((st, Err(e))); }
+            }
+        }
+        match st.ready() {
+            Some(r) => Some((st, r)),
+            None => { self.still = Some((st, None, at)); None }
+        }
     }
 }
 

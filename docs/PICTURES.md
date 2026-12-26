@@ -37,6 +37,20 @@ one of the folder it is. The screen reader is told the name and the size.
 
 What is transparent shows the window's own colour. Colour profiles and gamma are not looked at.
 
+## A picture as the wallpaper
+
+Right-click a picture in Files and choose Use as Wallpaper, or press the place "Your picture" in Settings > Appearance, which leads to
+the folder Pictures. The middle of the picture covers the screen. It is the wallpaper again each time you sign in, and the place in
+Settings brings it back after another wallpaper was chosen. It is read from where it is, so it has to stay there: on a disk that is not
+connected it cannot be shown, which is said, and the first of the system's own wallpapers shows.
+
+The picture is only yours. The sign-in screen has the system's wallpaper, and another person who signs in has their own choice. A file
+marked [internal or higher](SECURITY-BASELINE.md) cannot be a wallpaper, as whoever is near sees it.
+
+Neither the kernel nor the desktop reads the file. The kernel copies it, a part at a time, to a `mediad` of its own, which may use the
+console, memory and messages only ([Kernel](KERNEL.md#the-media-decoder-process)). `mediad` decodes it with the same crate and gives back
+nothing but pixels in the size of the screen. A file has at most 32 MiB. On a second display the picture is scaled from the first one's.
+
 ## Large pictures
 
 An app may map 16 MiB, and a photo of 12 megapixels has 36 MiB of pixels. So the picture is never in memory as a whole: the

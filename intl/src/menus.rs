@@ -12,6 +12,7 @@ const WORDS: &[[&str; 5]] = &[
     ["Open", "Öffnen", "Ouvrir", "فتح", "פתיחה"],
     ["Edit in Text Editor", "Im Texteditor bearbeiten", "Modifier dans l’éditeur de texte", "تحرير في محرر النصوص", "עריכה בעורך הטקסט"],
     ["Print\u{2026}", "Drucken\u{2026}", "Imprimer\u{2026}", "طباعة\u{2026}", "הדפסה\u{2026}"],
+    ["Use as Wallpaper", "Als Hintergrundbild verwenden", "Utiliser comme fond d’écran", "استخدام كخلفية للشاشة", "שימוש כטפט"],
     ["Copy", "Kopieren", "Copier", "نسخ", "העתקה"],
     ["Select All", "Alles auswählen", "Tout sélectionner", "تحديد الكل", "בחירת הכול"],
     ["Not copied", "Nicht kopiert", "Non copié", "لم يتم النسخ", "לא הועתק"],

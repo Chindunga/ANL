@@ -5217,7 +5217,7 @@ def display_smoke():
                 q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
-                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); text_drag(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); taken = screenshots(q, require); pictures(q, require); desktops(q, require); wheel_desktop(q, require); advanced_output(q, require)
+                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); text_drag(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); taken = screenshots(q, require); pictures(q, require); own_look(q, require); desktops(q, require); wheel_desktop(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
@@ -5729,6 +5729,39 @@ def pictures(q, require):
     k = q.mark(); keys("right"); require(r"proc: pictures: PNG 4000x3000", k, 30)
     # Closed while it reads.
     k = q.mark(); keys("ctrl-w"); require(r'wm: app window "BIG\.PNG" gone', k, 15); q.click(100, 300)
+
+
+def own_look(q, require):
+    """How the desktop looks is each person's own: what they chose is there when they come back, and nobody else has it. A picture
+    of their own becomes the wallpaper by its menu in Files; the sign-in screen does not show it."""
+    def keys(*ks):
+        for k in ks: q.mon(f"sendkey {k}", 0.3)
+    def seen(name, own):
+        """Whether the shot shows BIG.PNG behind the windows: its colours say where they are."""
+        with open(f"target/shots/{name}.ppm", "rb") as f:
+            f.readline(); w, h = map(int, f.readline().split()); f.readline(); px = f.read()
+        for x, y in ((12, 300), (12, 640), (20, 480)):
+            r, g, b = px[(y * w + x) * 3:][:3]
+            if (abs(r - x * 255 // w) <= 4 and abs(g - y * 255 // h) <= 4 and abs(b - 96) <= 2) != own:
+                failures.append(f"own look: {name}: {x},{y} is {r},{g},{b}, {'not' if own else 'still'} the person's picture")
+    show = "/media/aurora-data/SHOW"
+    read = r"wallpaper: a picture of \d+ KiB is read in mediad \(pid \d+, uid 902, console/memory/messages only\) for 1024x768"
+    q.click(100, 300); q.run("theme dark", r"theme: dark"); q.run("theme accent teal", r"look: Borealis wallpaper, accent Teal")
+    # What is no picture is said so, and the wallpaper stays.
+    k = q.mark(); q.run(f"theme wallpaper {show}/F.PNG"); require(read, k, 30); require(r"toast: The wallpaper cannot be shown: F\.PNG: not a picture", k, 60)
+    k = q.mark(); q.run(f"open {show}"); require(r"focus=Files", k, 15); keys("down"); require(r"files: select BIG\.PNG", k, 15)
+    k = q.mark(); keys("compose"); require(r"menu: of what is chosen", k, 15); q.shot("menu-picture"); keys("u", "ret"); require(r"menu: chose Use as Wallpaper", k, 15)
+    t0 = time.time(); require(read, k, 30); require(r"wallpaper: read by mediad", k, 200); require(r"look: own wallpaper, accent Teal", k, 30)
+    print(f"  own look: a 4000x3000 PNG is the wallpaper after {time.time() - t0:.1f} s"); time.sleep(1.0); q.shot("wall-own"); seen("wall-own", True)
+    # Another person has what the system starts with, and the first finds it all again.
+    q.click(100, 300); k = q.mark(); q.run("become bob 2222", r"session: user bob"); require(r"look: Borealis wallpaper, accent auto", k, 15); require(r"theme: light", k, 15)
+    time.sleep(1.0); q.shot("wall-bob"); seen("wall-bob", False)
+    k = q.mark(); q.run("become alice 1111", r"session: user alice"); require(r"theme: dark", k, 15); require(r"wallpaper: read by mediad", k, 200); require(r"look: own wallpaper, accent Teal", k, 30)
+    k = q.mark(); q.run("open settings"); require(r"focus=Settings", k, 15); keys("ctrl-tab", "ctrl-tab"); require(r"settings: page Appearance", k, 15); time.sleep(0.8); q.shot("wall-settings"); keys("esc")
+    k = q.mark(); q.run("away"); require(r"lock: screen locked", k, 15); time.sleep(1.0); q.shot("wall-locked"); seen("wall-locked", False)
+    k = q.mark(); q.type("1111"); require(r"lock: signed in as alice", k, 60); time.sleep(1.0); q.shot("wall-back"); seen("wall-back", True)
+    q.click(100, 300); q.run("read ~/.aura-prefs", r"out: [^\n]*picture /media/aurora-data/SHOW/BIG\.PNG")
+    q.run("theme light", r"theme: light"); q.run("theme accent auto", r"look: own wallpaper, accent auto"); q.run("theme wallpaper borealis", r"look: Borealis wallpaper, accent auto")
 
 
 def desktops(q, require):

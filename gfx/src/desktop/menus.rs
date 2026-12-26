@@ -39,6 +39,7 @@ impl Desktop {
                     v.push(Item::new("Edit in Text Editor", Cmd::EditFile).keys("Ctrl+E").on(self.files_text().is_some()));
                     v.push(Item::new("Rename\u{2026}", Cmd::File(Ask::Rename)).keys("F2").on(chosen && self.files.more.is_empty()));
                     v.push(Item::new("Print\u{2026}", Cmd::Print).keys("Ctrl+P").on(self.files.printable().is_some()));
+                    if self.files_picture().is_some() { v.push(Item::new("Use as Wallpaper", Cmd::Wallpaper)); }
                     if self.trash_open() { v.push(Item::new("Put Back", Cmd::PutBack).on(chosen).part()); }
                     if self.trash_takes() { v.push(Item::new("Move to Trash", Cmd::Trash).keys("Delete").on(chosen).part()); }
                     let good = Item::new("Delete\u{2026}", Cmd::File(Ask::Delete)).keys(if self.trash_takes() { "Shift+Delete" } else { "Delete" }).on(chosen);
@@ -166,7 +167,7 @@ impl Desktop {
     /// What can be done with what is there: items of the bar's menus, in parts.
     fn items_on(&self, on: On) -> Vec<Item> {
         let parts: &[(usize, &[&str])] = match on {
-            On::Items => &[(FILE, &["Open", "Edit in Text Editor", "Put Back"]), (EDIT, &["Cut", "Copy", "Copy Path"]), (FILE, &["Rename\u{2026}", "Print\u{2026}"]), (FILE, &["Move to Trash", "Delete\u{2026}"])],
+            On::Items => &[(FILE, &["Open", "Edit in Text Editor", "Put Back"]), (EDIT, &["Cut", "Copy", "Copy Path"]), (FILE, &["Rename\u{2026}", "Print\u{2026}", "Use as Wallpaper"]), (FILE, &["Move to Trash", "Delete\u{2026}"])],
             On::Folder => &[(FILE, &["New Folder\u{2026}", "New Text Document"]), (EDIT, &["Paste", "Select All", "Copy Path"]), (EDIT, &["Undo", "Redo"]), (FILE, &["Empty Trash\u{2026}"])],
             On::Terminal => &[(EDIT, &["Copy", "Paste", "Select All"]), (VIEW, &["Clear"])],
             On::Notes => &[(EDIT, &["Copy All"]), (FILE, &["Edit in Text Editor", "Print\u{2026}"])],
@@ -364,6 +365,7 @@ impl Desktop {
             Cmd::Open => if let Some(i) = self.files.sel { self.open_item(i, p); },
             Cmd::EditNotes => { self.edit_notes(p); }
             Cmd::EditFile => if let Some(path) = self.files_text() { self.start_app(EDITOR, &path, p); },
+            Cmd::Wallpaper => if let Some(path) = self.files_picture() { self.own_wall(&path, p); },
             Cmd::Print => { self.open_sheet(p); }
             Cmd::File(ask) => { self.file_ask(ask, p); }
             Cmd::Trash => { self.file_delete(false, p); }
@@ -384,7 +386,7 @@ impl Desktop {
             }
             Cmd::CopyAll => { let text = self.notes.text.clone(); self.copy_own(App::Notes, text); }
             Cmd::Tasks(v) => { self.task_tab(v, p); self.mark(App::TaskManager); }
-            Cmd::Dark => { self.set_theme(!self.dark); }
+            Cmd::Dark => self.choose_mode(!self.dark, p),
             Cmd::Zoom(d) => { self.zoom_key(d, p); }
             Cmd::Up => { let up = aurafs_parent(&self.files.path); self.navigate(&up, p); }
             Cmd::Folder(path) => { let path = apps::expand(path, &self.home); self.navigate(&path, p); self.ensure_open(App::Files, p); }

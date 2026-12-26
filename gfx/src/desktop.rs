@@ -37,6 +37,7 @@ mod controls;
 pub mod desks;
 mod dragged;
 mod filework;
+pub mod look;
 mod menus;
 pub mod place;
 mod region;
@@ -380,6 +381,10 @@ pub struct Desktop {
     pub fonts: Fonts,
     wall: Canvas,
     wall_kind: usize,
+    /// The picture that comes as the wallpaper, and whether it is to be kept once it is there.
+    own_asked: Option<(String, bool)>,
+    /// Which file `wall` shows when it is a picture of the person's.
+    own_shown: String,
     /// Extended outputs (docs/GRAPHICS.md), as asked, and where they stand: their desktop rectangles and canvas
     /// columns. `w` and `h` stay the primary's, which the bar, the Dock and centred sheets use, while the
     /// compositor, the pointer and window moves span every output.
@@ -611,7 +616,7 @@ impl Desktop {
             user: p.user_name(), admin: p.is_admin(), home,
             cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, zoom_unsaved: false, keys_lead: false, view_at: None, sprite, saved, saved_at: None, drag: None, layers_ok: false, lift: None, lift_seq: 0, resize: None, button: false,
             backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
-            locked: None, lock_bg: None, toast: None, toast_at: 0.0, shelf_drawn: [false; 6], outline_drawn: None, asked_quietly: Vec::new(), dark: false, now: 0, input_ms: 0, pressed: (0, 0, 0, 0), term_drag: None, last_input: 0, shift: false, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
+            locked: None, lock_bg: None, toast: None, toast_at: 0.0, shelf_drawn: [false; 6], outline_drawn: None, asked_quietly: Vec::new(), own_asked: None, own_shown: String::new(), dark: false, now: 0, input_ms: 0, pressed: (0, 0, 0, 0), term_drag: None, last_input: 0, shift: false, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
             access: Access::default(), locale: intl::find("en-GB").unwrap_or(intl::DEFAULT), layout: String::from("us"), announced: String::new(), announced_way: Vec::new(), announced_said: Vec::new(), ring: None, caption: String::new(), announced_note: String::new(), ime: None, ime_caption: String::new(),
         };
         d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
@@ -1203,25 +1208,6 @@ impl Desktop {
         Ok(())
     }
 
-    /// The wallpaper across every output: the primary's beside the same picture made at each extended
-    /// output's size, in its canvas column (below an output's height, the canvas is never shown).
-    fn make_wall_full(&mut self) {
-        if self.parts.is_empty() { self.wall_full = None; return; }
-        let mut full = Canvas::new(self.total_w(), self.h, 0);
-        for y in 0..self.h {
-            let row = y * full.w;
-            full.px[row..row + self.w].copy_from_slice(&self.wall.px[y * self.w..(y + 1) * self.w]);
-        }
-        for p in &self.parts {
-            let (pw, cx) = (p.w as usize, p.cx as usize);
-            let pic = chrome::wallpaper_kind(self.wall_kind, pw, self.h);
-            for y in 0..self.h {
-                let row = y * full.w;
-                full.px[row + cx..row + cx + pw].copy_from_slice(&pic.px[y * pic.w..(y + 1) * pic.w]);
-            }
-        }
-        self.wall_full = Some(full);
-    }
     /// Test images: check composition and damage (see `compositor.rs`).
     pub fn set_verify(&mut self, on: bool) { self.comp.verify = on; }
 
@@ -1894,7 +1880,7 @@ impl Desktop {
             Effect::UserChanged => { let typed = self.term.take_input(); self.user_changed(p); self.term.set_input(typed); self.hide_secret(p); }
             Effect::Lock => self.lock("away", p),
             Effect::Notify(t, b, warn) => self.notify(&t, &b, warn),
-            Effect::Theme(d) => self.set_theme(d),
+            Effect::Look(k, v) => for l in self.look_command(&k, &v, p) { self.term.push(l); },
             Effect::Visual(n, on) => { self.set_effect(&n, on); }
             Effect::Access(k, v) => {
                 let lines = self.access_command(&k, &v);
@@ -1931,6 +1917,7 @@ impl Desktop {
         self.navigate(&home, p);
         if !same {
             self.files_forget();
+            self.look_forget();
             self.shots_forget(false, p);
             self.close(App::TaskManager);
             self.close(App::Player);
@@ -2003,13 +1990,6 @@ impl Desktop {
         // desktop's own time is only as fresh as its last tick.
         self.toast = Some(Toast { title: title.to_string(), body: body.to_string(), warn, since: 0, until: NEVER });
         self.trace.push(format!("toast: {}: {}", title, body));
-    }
-
-    pub fn set_theme(&mut self, dark: bool) {
-        self.dark = dark;
-        for w in &mut self.wins { w.dirty = true; }
-        self.dirty_all();
-        self.trace.push(format!("theme: {}", if dark { "dark" } else { "light" }));
     }
 
     pub fn pal(&self) -> Pal { if self.access.contrast { crate::theme::CONTRAST } else if self.dark { DARK } else { LIGHT } }
@@ -2107,7 +2087,7 @@ impl Desktop {
         self.locked = Some(LockState { mode: p.sign_in_mode(), step: 0, code: lock::secret_field(), password: lock::secret_field(),
             may_reset: p.can_reset_setup_code(), resetting: false, issued: None, issued_until: 0,
             people, sel, pin: lock::secret_field(), msg: String::new(), err: false, pending: false, shown: false, button: None });
-        if self.lock_bg.is_none() { self.lock_bg = Some(lock::backdrop(&self.wall)); }
+        if self.lock_bg.is_none() { self.lock_bg = Some(self.lock_backdrop()); }
         self.trace.push(format!("lock: screen locked ({})", why));
         if !self.clipboard.is_empty() {
             self.clipboard.clear();
@@ -3436,7 +3416,7 @@ impl Desktop {
                 return;
             }
         }
-        if self.settings.page == 2 { self.look_click(lx, ly); return; }
+        if self.settings.page == 2 { self.look_click(lx, ly, r.w, p); return; }
         if self.settings.page == crate::region::PAGE { self.region_click(lx, ly, r, p); return; }
         if self.settings.page == 6 {
             let (disc, forget) = sysui::wifi_buttons(r.w);
@@ -3510,53 +3490,8 @@ impl Desktop {
         }
     }
 
-    /// Mode, wallpaper and accent choices on the Appearance page.
-    fn look_click(&mut self, lx: f32, ly: f32) {
-        for i in 0..2 {
-            if sysui::mode_rect(i).contains(lx, ly) { self.set_theme(i == 1); self.mark(App::Settings); return; }
-        }
-        for i in 0..WALLPAPERS.len() {
-            if sysui::wall_rect(i).contains(lx, ly) { self.set_look(i, self.settings.look.accent); return; }
-        }
-        for i in 0..=PRISM.len() {
-            if sysui::swatch_rect(i).contains(lx, ly) { self.set_look(self.settings.look.wall, i.checked_sub(1)); return; }
-        }
-    }
-
-    /// Applies a wallpaper and accent (None follows the wallpaper) and redraws everything.
-    pub fn set_look(&mut self, wall: usize, accent: Option<usize>) {
-        let wall = wall.min(WALLPAPERS.len() - 1);
-        if self.settings.look.wall != wall || self.wall_kind != wall {
-            self.wall = chrome::wallpaper_kind(wall, self.w, self.h);
-            self.wall_kind = wall;
-            self.make_wall_full();
-            self.apply_fx();
-            self.lock_bg = None;
-        }
-        self.settings.look.wall = wall;
-        self.settings.look.accent = accent.filter(|&a| a < PRISM.len());
-        self.accent = match self.settings.look.accent { Some(a) => PRISM[a].1, None => chrome::accent_from(&self.wall) };
-        if self.access.contrast { self.accent = crate::theme::CONTRAST_ACCENT; }
-        self.restyle_sprite();
-        for w in &mut self.wins { w.dirty = true; }
-        self.dirty_all();
-        self.mark(App::Settings);
-        self.trace.push(format!("look: {} wallpaper, accent {}", WALLPAPERS[wall], accent.and_then(|a| PRISM.get(a)).map(|c| c.0).unwrap_or("auto")));
-    }
-
     fn restyle_sprite(&mut self) {
         self.sprite = chrome::cursor_sprite(self.accent);
-    }
-
-    /// Builds the wallpaper thumbnails the first time Appearance is shown.
-    fn ensure_thumbs(&mut self) {
-        if self.settings.look.thumbs.len() == WALLPAPERS.len() { return; }
-        let mut v = Vec::new();
-        for k in 0..WALLPAPERS.len() {
-            let full = if k == self.wall_kind { None } else { Some(chrome::wallpaper_kind(k, self.w, self.h)) };
-            v.push(chrome::thumbnail(full.as_ref().unwrap_or(&self.wall), sysui::THUMB_W as usize, sysui::THUMB_H as usize));
-        }
-        self.settings.look.thumbs = v;
     }
 
     fn settings_key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
@@ -3566,7 +3501,7 @@ impl Desktop {
             if r != Redraw::None || k != Key::Escape { return r; }
         }
         if k == Key::Escape { self.close(App::Settings); return Redraw::Full; }
-        if self.settings.page == 2 { return self.look_key(k); }
+        if self.settings.page == 2 { return self.look_key(k, p); }
         if self.settings.page == 6 {
             let n = self.settings.wifi.known.len();
             let s = &mut self.settings.wifi;
@@ -3628,34 +3563,6 @@ impl Desktop {
         if ps.sel >= ps.top + cap { ps.top = ps.sel + 1 - cap; }
         ps.msg.clear();
         self.mark_content(App::Settings);
-        Redraw::Full
-    }
-
-    /// Appearance from the keyboard: Up and Down choose mode, wallpaper or accent; Left and Right change it.
-    fn look_key(&mut self, k: Key) -> Redraw {
-        let sel = self.settings.look.sel;
-        let step: i32 = match k {
-            Key::Up => { self.settings.look.sel = sel.saturating_sub(1); 0 }
-            Key::Down => { self.settings.look.sel = (sel + 1).min(2); 0 }
-            Key::Left => -1,
-            Key::Right | Key::Enter | Key::Char(' ') => 1,
-            _ => return Redraw::None,
-        };
-        if step != 0 {
-            match sel {
-                0 => self.set_theme(!self.dark),
-                1 => { let n = WALLPAPERS.len() as i32; let w = (self.settings.look.wall as i32 + step).rem_euclid(n) as usize; self.set_look(w, self.settings.look.accent); }
-                _ => {
-                    let n = PRISM.len() as i32 + 1;
-                    let cur = self.settings.look.accent.map_or(0, |a| a as i32 + 1);
-                    let next = (cur + step).rem_euclid(n);
-                    self.set_look(self.settings.look.wall, if next == 0 { None } else { Some(next as usize - 1) });
-                }
-            }
-        } else {
-            self.trace.push(format!("settings: appearance row {}", ["mode", "wallpaper", "accent"][self.settings.look.sel]));
-        }
-        self.mark(App::Settings);
         Redraw::Full
     }
 
@@ -3821,11 +3728,12 @@ impl Desktop {
         let text = p.read_text(&path).unwrap_or_default();
         if text.is_empty() && !other_person { return; }
         let mut want: Vec<(&str, String)> = alloc::vec![("reader", String::from("off")), ("text", String::from("100")), ("contrast", String::from("off")),
-            ("motion", String::from("full")), ("zoom", String::from("1")), ("repeat", String::from("normal")), ("locale", String::from("en-GB")), ("keyboard", String::from("us"))];
+            ("motion", String::from("full")), ("zoom", String::from("1")), ("repeat", String::from("normal")), ("locale", String::from("en-GB")), ("keyboard", String::from("us")),
+            // (`picture` is where the person's own wallpaper is: before `wallpaper`, which may ask for it.)
+            ("picture", String::new()), ("wallpaper", crate::theme::WALLPAPERS[0].to_lowercase()), ("accent", String::from("auto")), ("mode", String::from("light"))];
         let mut saved = 0;
         for l in text.lines().take(32) {
-            let mut it = l.split(' ');
-            let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
+            let Some((k, v)) = l.split_once(' ') else { continue };
             let ok = match k {
                 "reader" | "contrast" => matches!(v, "on" | "off"),
                 "motion" => matches!(v, "reduce" | "full"),
@@ -3834,7 +3742,7 @@ impl Desktop {
                 "zoom" => v.parse::<u32>().is_ok_and(|z| (1..=ZOOM_MAX).contains(&z)),
                 "locale" => intl::find(v).is_some(),
                 "keyboard" => intl::layout::Layout::from_name(v).is_some(),
-                _ => false,
+                k => look::known(k, v),
             };
             if let (true, Some(w)) = (ok, want.iter_mut().find(|w| w.0 == k)) { w.1 = String::from(v); saved += 1; }
         }
@@ -3848,11 +3756,12 @@ impl Desktop {
                 "repeat" => String::from(REPEATS[a.repeat.min(3)]),
                 "reader" => String::from(on(a.reader)), "contrast" => String::from(on(a.contrast)),
                 "motion" => String::from(if a.reduce_motion { "reduce" } else { "full" }), "text" => format!("{}", a.text),
-                "locale" => String::from(self.locale.tag), _ => self.layout.clone(),
+                "locale" => String::from(self.locale.tag), "keyboard" => self.layout.clone(), k => self.look_now(k),
             };
             if now == v { continue; }
             match k {
                 "locale" | "keyboard" => self.run_quiet(&format!("{} {}", k, v), p),
+                "picture" | "wallpaper" | "accent" | "mode" => { let _ = self.look_command(k, &v, p); }
                 _ => { let _ = self.access_command(k, &v); }
             }
         }
@@ -4838,7 +4747,7 @@ impl Desktop {
     fn render_frame(&mut self) {
         if let Some(l) = self.locked.as_mut() {
             if l.pending { l.shown = true; }
-            if self.lock_bg.is_none() { self.lock_bg = Some(lock::backdrop(&self.wall)); }
+            if self.lock_bg.is_none() { self.lock_bg = Some(self.lock_backdrop()); }
             if self.parts.is_empty() {
                 lock::render(&mut self.comp.back, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent);
             } else {

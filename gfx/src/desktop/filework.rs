@@ -58,9 +58,14 @@ impl Desktop {
     /// Whether what is deleted in the open folder goes to the trash can: not on another disk, and not in the can itself.
     pub(super) fn trash_takes(&self) -> bool { volume(&self.files.path) == "/" && !self.in_trash(&self.files.path) }
 
+    /// The one chosen file, if it is a picture.
+    pub(super) fn files_picture(&self) -> Option<String> {
+        let it = self.files.printable().filter(|i| is_picture(&i.name))?;
+        Some(Self::join(&self.files.path, &it.name))
+    }
     /// The one chosen file, if it is text (what opens in Notes).
     pub(super) fn files_text(&self) -> Option<String> {
-        let it = self.files.printable().filter(|i| !i.name.ends_with(".aap") && !is_media(&i.name))?;
+        let it = self.files.printable().filter(|i| !i.name.ends_with(".aap") && !is_media(&i.name) && !is_picture(&i.name))?;
         Some(Self::join(&self.files.path, &it.name))
     }
 

@@ -52,8 +52,8 @@ pub enum Effect {
     Lock,
     /// A toast: (title, body, warning?).
     Notify(String, String, bool),
-    /// Appearance: true = dark.
-    Theme(bool),
+    /// Appearance (`theme`): `mode`, `accent`, `wallpaper` or `picture`, and its value (`desktop::look`).
+    Look(String, String),
     /// A visual effect (`shadows`, `blur`, `animations`, `all`) on or off.
     Visual(String, bool),
     /// An accessibility or language setting (`a11y`, `locale`, `keyboard`): key and value.
@@ -334,6 +334,10 @@ pub trait Provider {
     fn switching(&self) -> bool { false }
     /// Sleep, restart or shut down from the sign-in screen.
     fn power(&mut self, _a: Power) -> Result<(), String> { Err(String::from("not available here")) }
+    /// Has a picture of the person's read for the wallpaper, covering `w` x `h` pixels: it comes with `Cmd::Backdrop`.
+    fn backdrop(&mut self, _path: &str, _w: u32, _h: u32) -> Result<(), String> { Err(String::from("pictures cannot be read here")) }
+    /// Remembers how the person wants the desktop to look (the keys and values of `Effect::Look`).
+    fn keep(&mut self, _key: &str, _value: &str) -> Result<(), String> { Err(String::from("not available here")) }
     /// Opens a WAV, MP3 or AVI file and starts playing it.
     fn media_open(&mut self, _path: &str) -> Result<MediaInfo, String> { Err(String::from("media playback is not available here")) }
     /// Uses the current session's credentials, never an identity supplied by the UI.

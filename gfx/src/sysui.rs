@@ -874,13 +874,19 @@ pub fn elevation_prompt(cv: &mut Canvas, f: &mut Fonts, e: &ElevState, acc: Colo
 /// The desktop's look: wallpaper, accent (None follows the wallpaper) and cached thumbnails.
 #[derive(Default)]
 pub struct LookState { pub wall: usize, pub accent: Option<usize>, pub thumbs: Vec<Canvas>, /// The row the keyboard is on (0 mode, 1 wallpaper, 2 accent).
-    pub sel: usize }
+    pub sel: usize,
+    /// The picture the person chose last, and how it looks once it was read.
+    pub own: String, pub own_thumb: Option<Canvas> }
 
-pub const THUMB_W: f32 = 200.0;
-pub const THUMB_H: f32 = 112.0;
+pub const THUMB_W: f32 = 170.0;
+pub const THUMB_H: f32 = 95.0;
 fn look_top() -> f32 { TITLE_H + 44.0 }
 pub fn mode_rect(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 136.0, look_top() + 22.0, 128.0, 34.0) }
-pub fn wall_rect(i: usize) -> Rect { Rect::new(16.0 + i as f32 * (THUMB_W + 14.0), look_top() + 96.0, THUMB_W, THUMB_H) }
+/// Smaller in a window that has no room for all of them (`w`: how wide it is).
+pub fn wall_rect(w: f32, i: usize) -> Rect {
+    let k = (((w - 32.0 + 14.0) / (WALLPAPERS.len() + 1) as f32 - 14.0) / THUMB_W).clamp(0.2, 1.0);
+    Rect::new(16.0 + i as f32 * (THUMB_W * k + 14.0), look_top() + 96.0, THUMB_W * k, THUMB_H * k)
+}
 /// Index 0 is Auto (from the wallpaper); 1..=8 are the Prism swatches.
 pub fn swatch_rect(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 44.0, look_top() + 264.0, 34.0, 34.0) }
 
@@ -903,12 +909,17 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
         }
     }
     section(cv, f, t + 84.0, "WALLPAPER", pal);
-    for (i, name) in WALLPAPERS.iter().enumerate() {
-        let r = wall_rect(i);
-        if let Some(th) = look.thumbs.get(i) {
+    for (i, name) in WALLPAPERS.iter().copied().chain(["Your picture"]).enumerate() {
+        let r = wall_rect(cv.w as f32, i);
+        let own = i == crate::theme::OWN_WALL;
+        if own && look.own_thumb.is_none() {
+            cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0);
+            f.draw_centered(cv, Face::Regular, T_BODY, r.x + r.w * 0.5, r.y + r.h * 0.5 + 5.0, if look.own.is_empty() { "Choose\u{2026}" } else { "Show again" }, pal.ink2, 1.0);
+        }
+        if let Some(th) = if own { look.own_thumb.as_ref() } else { look.thumbs.get(i) } {
             cv.shadow(r.x, r.y + 2.0, r.w, r.h, 14.0, 8.0, 0x101426, 0.18);
             cv.shape((r.x, r.y, r.x + r.w, r.y + r.h), |px, py| crate::canvas::sd_rrect(px, py, r.x, r.y, r.w, r.h, 14.0),
-                |px, py| { let (x, y) = (((px - r.x) as usize).min(th.w - 1), ((py - r.y) as usize).min(th.h - 1)); th.px[y * th.w + x] }, 1.0);
+                |px, py| { let (x, y) = (((px - r.x) * THUMB_W / r.w) as usize, ((py - r.y) * THUMB_H / r.h) as usize); th.px[y.min(th.h - 1) * th.w + x.min(th.w - 1)] }, 1.0);
         }
         if look.wall == i { cv.stroke_rrect(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0, 17.0, 3.0, acc, 1.0); }
         f.draw(cv, if look.wall == i { Face::Semibold } else { Face::Regular }, T_BODY, r.x + 4.0, r.y + r.h + 22.0, name, if look.wall == i { pal.ink } else { pal.ink2 }, 1.0, 0.0);
@@ -930,7 +941,7 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
         if sel { cv.stroke_circle(cx, cy, 19.0, 2.5, pal.ink, 1.0); }
     }
     // The keyboard's row: a ring round its current choice.
-    let ring = match look.sel { 0 => mode_rect(if dark { 1 } else { 0 }), 1 => wall_rect(look.wall), _ => swatch_rect(look.accent.map_or(0, |a| a + 1)) };
+    let ring = match look.sel { 0 => mode_rect(if dark { 1 } else { 0 }), 1 => wall_rect(cv.w as f32, look.wall), _ => swatch_rect(look.accent.map_or(0, |a| a + 1)) };
     cv.stroke_rrect(ring.x - 6.0, ring.y - 6.0, ring.w + 12.0, ring.h + 12.0, 20.0, 2.0, pal.ink, 0.9);
     let name = match look.accent { Some(a) => PRISM[a].0, None => "Auto (from wallpaper)" };
     f.draw(cv, Face::Regular, T_BODY, 16.0 + 9.0 * 44.0 + 6.0, swatch_rect(0).y + 22.0, name, pal.ink2, 1.0, 0.0);

@@ -356,6 +356,14 @@ impl Desk {
                     _ => {}
                 }
             }
+            if let Some((st, r)) = con.poll_still() {
+                match &r {
+                    Ok(_) => serial::write_line(&format!("[ ok ] wallpaper: read by mediad (pid {})", st.pid())),
+                    Err(e) => serial::write_line(&format!("[warn] wallpaper: not shown: {}", e)),
+                }
+                let r = self.screen.backdrop(r.map(|(addr, w, h)| udesk::Picture { pid: st.pid(), addr, w, h }), con);
+                self.bump(r);
+            }
             con.feed_player();
             // The player is taken out while the desktop works on the step: the desktop may call into the session.
             if let Some(mut pb) = con.player.take() {

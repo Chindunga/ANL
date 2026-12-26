@@ -16,9 +16,13 @@
 //! Sound-card operations (start, pause, stop) are requests (`sink_seq`, `sink_op`) the kernel carries out
 //! and acknowledges (`sink_ack`), with the samples played published in `clock`.
 //! Commands from the Player window (play or pause, close) go the other way (`cmd_seq`, `cmd`, `cmd_ack`).
+//!
+//! A picture for the wallpaper starts with [`MSG_STILL`] in place of [`MSG_OPEN`]; the file is brought the same way. In
+//! state [`STATE_OPENED`] the picture is in `slot_addr[0]`, `frame_w` x `frame_h` pixels: the kernel copies it and ends
+//! `mediad`.
 
 pub const MAGIC: u32 = 0x4D45_4449; // "MEDI"
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const TEXT: usize = 160;
 pub const LOGS: usize = 4;
 pub const BARS: usize = 32;
@@ -28,12 +32,16 @@ pub const RING_BYTES: u64 = 128 * 4096;
 pub const FILE_MAX: u64 = 32 << 20;
 pub const PICTURE_MAX_SIDE: u32 = 4096;
 pub const PICTURE_MAX_PIXELS: u64 = 4096 * 2304;
+/// The largest side of a screen a wallpaper is made for.
+pub const STILL_MAX_SIDE: u32 = 7680;
 
 /// Messages from the kernel (the first byte; sender pid 0).
 pub const MSG_OPEN: u8 = 1;
 pub const MSG_GO: u8 = 2;
 /// Something for `mediad` to look at: a command or a sound-card acknowledgement.
 pub const MSG_WAKE: u8 = 3;
+/// A picture is to cover so many pixels: file length (u64), then width and height (u32), little-endian.
+pub const MSG_STILL: u8 = 4;
 
 pub const STATE_STARTING: u32 = 0;
 pub const STATE_BUFFER: u32 = 1;

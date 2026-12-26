@@ -279,7 +279,9 @@ fn look(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
         d.handle(Event::Pointer { x, y }, s); d.handle(Event::Button(true), s); d.handle(Event::Button(false), s);
     };
     d.ensure_open(aurora_gfx::App::Settings, s);
-    click(d, s, 380 + 16 + 2 * 118 + 50, 84 + 46 + 18);
+    let r = d.wins.iter().find(|w| w.app == aurora_gfx::App::Settings).unwrap().r;
+    let tab = aurora_gfx::sysui::settings_tab(r.w, 2);
+    click(d, s, (r.x + tab.x + 20.0) as i32, (r.y + tab.y + 10.0) as i32);
     d.render(); save(d.back(), "look-borealis");
     for (i, name) in ["bloom", "dusk"].iter().enumerate() {
         d.set_look(i + 1, Some(i * 4));

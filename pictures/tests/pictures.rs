@@ -277,3 +277,23 @@ fn every_kind_of_bmp() {
 fn names() {
     for (n, yes) in [("a.png", true), ("A photo.JPG", true), ("x.jpeg", true), ("png", false), ("a.png.txt", false), ("a.gif", false), ("scan.bmp", true), ("", false)] { assert_eq!(is_picture(n), yes, "{n}"); }
 }
+
+#[test]
+fn a_picture_covers_an_area() {
+    use pictures::cover::cover;
+    for file in [data!("plain.jpg") as &[u8], data!("plain.png")] {
+        // An area of the picture's own size shows it as it is; the others are filled whole.
+        let info = look(file).unwrap();
+        for (w, h) in [(info.w, info.h), (40, 90), (300, 200), (7, 3)] {
+            let mut out = vec![0xFFFF_FFFFu32; (w * h) as usize];
+            assert_eq!(cover(file, w, h, &mut out), Ok(false));
+            assert!(out.iter().all(|p| p >> 24 == 0));
+            if (w, h) == (info.w, info.h) { assert!(out.iter().zip(all(file).chunks(3)).all(|(p, c)| *p == (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32)); }
+        }
+    }
+    let mut out = vec![0u32; 100];
+    assert_eq!(cover(&b"GIF89a"[..], 10, 10, &mut out), Err(Why::Unknown));
+    assert!(cover(data!("plain.jpg") as &[u8], 10, 11, &mut out).is_err() && cover(data!("plain.jpg") as &[u8], 0, 0, &mut []).is_err());
+    let jpg = data!("plain.jpg");
+    assert_eq!(cover(&jpg[..jpg.len() / 2], 10, 10, &mut out), Ok(true));
+}

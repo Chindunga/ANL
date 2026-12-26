@@ -16,6 +16,7 @@ pub mod data;
 pub mod files;
 pub mod health;
 pub mod jobs;
+pub mod look;
 pub mod filework;
 pub mod mac;
 pub mod mended;
@@ -1430,7 +1431,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 r.effects.push(Effect::Lock);
             }
             THEME => match a.first().copied() {
-                None => out.push(String::from("usage: theme light|dark | theme effects shadows|blur|animations|all on|off")),
+                None => out.push(String::from("usage: theme light|dark | theme wallpaper <name|file> | theme accent <name|auto> | theme effects shadows|blur|animations|all on|off")),
                 Some("effects") => match (a.get(1).copied(), a.get(2).copied()) {
                     (Some(n @ ("shadows" | "blur" | "animations" | "all")), Some(v @ ("on" | "off"))) => {
                         out.push(format!("{}effects: {} {}", style::OK, n, v));
@@ -1438,9 +1439,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     }
                     _ => out.push(err(name, "usage: theme effects shadows|blur|animations|all on|off")),
                 },
-                Some("light") => { out.push(format!("{}appearance: light", style::OK)); r.effects.push(Effect::Theme(false)); }
-                Some("dark") => { out.push(format!("{}appearance: dark", style::OK)); r.effects.push(Effect::Theme(true)); }
-                Some(_) => out.push(err(name, "use light or dark")),
+                Some(_) => self.theme(a, r),
             },
             A11Y => {
                 let (k, v) = match (a.first().copied(), a.get(1).copied()) {
@@ -2273,6 +2272,7 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn file_stop(&mut self) { Session::file_stop(self) }
     fn file_went(&self) -> String { Session::file_went(self) }
     fn picture_part(&mut self, at: u32, data: &[u8], last: bool) -> Result<String, String> { Session::picture_part(self, at, data, last) }
+    fn keep(&mut self, key: &str, value: &str) -> Result<(), String> { self.keep_look(key, value) }
     fn config(&mut self) -> Vec<(String, String)> {
         let mut v = self.host.settings();
         if !v.is_empty() { v.push((String::from("now"), format!("{}", self.host.epoch()))); }

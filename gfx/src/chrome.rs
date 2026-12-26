@@ -176,6 +176,30 @@ pub fn dusk(w: usize, h: usize) -> Canvas {
     upscale2(&small, w, h)
 }
 
+/// `src` made to cover `w` x `h` pixels: its middle, in its own proportions.
+pub fn fit(src: &Canvas, w: usize, h: usize) -> Canvas {
+    let mut out = Canvas::new(w, h, 0);
+    if src.w == 0 || src.h == 0 || w == 0 || h == 0 { return out; }
+    // The part with the new shape, and where its pixels are in 256ths of one, from the middle of the first.
+    let (pw, ph) = if src.w * h > src.h * w { ((src.h * w / h).clamp(1, src.w), src.h) } else { (src.w, (src.w * h / w).clamp(1, src.h)) };
+    let (x0, y0) = ((src.w - pw) / 2, (src.h - ph) / 2);
+    let place = |i: usize, n: usize, of: usize| ((2 * i + 1) * of * 128 / n).saturating_sub(128).min((of - 1) * 256);
+    for y in 0..h {
+        let v = place(y, h, ph);
+        let (r0, r1, fy) = (y0 + (v >> 8), y0 + ((v >> 8) + 1).min(ph - 1), (v & 255) as u32);
+        for x in 0..w {
+            let u = place(x, w, pw);
+            let (c0, c1, fx) = (x0 + (u >> 8), x0 + ((u >> 8) + 1).min(pw - 1), (u & 255) as u32);
+            let (a, b, c, d) = (src.px[r0 * src.w + c0], src.px[r0 * src.w + c1], src.px[r1 * src.w + c0], src.px[r1 * src.w + c1]);
+            out.px[y * w + x] = [16u32, 8, 0].iter().fold(0, |p, &s| {
+                let k = |v: u32| v >> s & 255;
+                p | (((k(a) * (256 - fx) + k(b) * fx) * (256 - fy) + (k(c) * (256 - fx) + k(d) * fx) * fy + (1 << 15)) >> 16) << s
+            });
+        }
+    }
+    out
+}
+
 /// Area-averaged thumbnail of a wallpaper.
 pub fn thumbnail(src: &Canvas, tw: usize, th: usize) -> Canvas {
     let mut out = Canvas::new(tw, th, 0);
@@ -226,6 +250,8 @@ pub fn accent_from(wall: &Canvas) -> Color {
     if wsum <= 0.0 { return ACCENT; }
     let (r, g, b) = (r / wsum, g / wsum, b / wsum);
     let mx = r.max(g).max(b).max(1.0);
+    // A picture without colours gives none that would stand out.
+    if (mx - r.min(g).min(b)) / mx < 0.2 { return ACCENT; }
     let k = 225.0 / mx; // normalise brightness
     rgb((r * k) as u8, (g * k) as u8, (b * k) as u8)
 }

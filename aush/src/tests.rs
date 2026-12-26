@@ -446,8 +446,9 @@ fn away_and_theme_emit_effects() {
     let mut s = session("alice");
     assert!(s.exec("away").effects.contains(&Effect::Lock));
     assert!(s.exec("xlock").effects.contains(&Effect::Lock));
-    assert!(s.exec("theme dark").effects.contains(&Effect::Theme(true)));
-    assert!(s.exec("appearance light").effects.contains(&Effect::Theme(false)));
+    let look = |k: &str, v: &str| Effect::Look(k.into(), v.into());
+    assert!(s.exec("theme dark").effects.contains(&look("mode", "dark")));
+    assert!(s.exec("appearance light").effects.contains(&look("mode", "light")));
     assert!(s.exec("theme effects shadows off").effects.contains(&Effect::Visual("shadows".into(), false)));
     assert!(s.exec("theme effects all on").effects.contains(&Effect::Visual("all".into(), true)));
     assert!(s.exec("theme effects wobble off").effects.is_empty());
@@ -787,7 +788,37 @@ fn terminal_is_text_only_and_the_desktop_owns_graphical_calls() {
     assert!(!sh(&mut s, "look").contains("desktop action"));
     assert!(!text(&s.exec("wins")).contains("desktop action"));
     s.strict_surface = false;
-    assert!(s.exec("theme dark").effects.contains(&Effect::Theme(true)));
+    assert!(s.exec("theme dark").effects.contains(&Effect::Look("mode".into(), "dark".into())));
+}
+
+#[test]
+fn the_look_is_kept_per_person() {
+    let mut s = session("alice");
+    let look = |k: &str, v: &str| Effect::Look(k.into(), v.into());
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    assert_eq!(s.exec("theme accent Teal").effects, [look("accent", "teal")]);
+    assert_eq!(s.exec("theme wallpaper Dusk").effects, [look("wallpaper", "dusk")]);
+    assert!(text(&s.exec("theme accent mud")).contains("teal") && text(&s.exec("theme accent")).contains("auto"));
+    assert!(text(&s.exec("theme wallpaper")).contains("dusk") && text(&s.exec("theme wallpaper nothing")).contains("only PNG"));
+    // A picture of one's own: only what is one, can be read and is not confidential. A name may have blanks.
+    for f in ["sea and sky.PNG", "plan.png", "text.txt"] { let t = text(&s.exec(&std::format!("put \"~/{f}\" x"))); assert!(!t.contains("put: "), "{t}"); }
+    assert!(text(&s.exec("theme wallpaper ~/text.txt")).contains("only PNG"));
+    assert!(text(&s.exec("theme wallpaper ~/gone.png")).contains("no such"));
+    assert!(text(&s.exec("theme wallpaper /home/bob/plan.png")).contains("theme: "));
+    s.fs.xattr_set(&Cred::KERNEL, "/home/alice/plan.png", mac::LABEL, Some(b"confidential")).unwrap();
+    let r = s.exec("theme wallpaper ~/plan.png");
+    assert!(r.effects.is_empty() && text(&r).contains("confidential"), "{}", text(&r));
+    assert_eq!(s.exec("theme wallpaper \"~/sea and sky.PNG\"").effects, [look("picture", "/home/alice/sea and sky.PNG"), look("wallpaper", "own")]);
+    assert_eq!(s.exec("theme light").effects, [look("mode", "light")]);
+    let kept = text(&s.exec("read /home/alice/.aura-prefs"));
+    for l in ["accent teal", "wallpaper own", "picture /home/alice/sea and sky.PNG", "mode light"] { assert!(kept.contains(l), "{l}: {kept}"); }
+    assert!(!kept.contains("dusk"));
+    // What the desktop asks to keep is judged the same.
+    use aurora_gfx::provider::Provider;
+    assert!(s.keep("wallpaper", "bloom").is_ok() && s.keep("mode", "dark").is_ok());
+    for (k, v) in [("picture", "/home/alice/plan.png"), ("picture", "/home/alice/a\nmode light.png"), ("mode", "blue"), ("reader", "on"), ("accent", "")] { assert!(s.keep(k, v).is_err(), "{k} {v}"); }
+    let kept = text(&s.exec("read /home/alice/.aura-prefs"));
+    assert!(kept.contains("wallpaper bloom") && kept.contains("mode dark") && kept.contains("sea and sky") && !kept.contains("plan.png"), "{kept}");
 }
 
 #[test]

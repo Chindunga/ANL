@@ -73,6 +73,8 @@ pub enum Cmd {
     MediaInfo(crate::provider::MediaInfo),
     /// The display driver can (true) or no longer can compose a lifted window over the desktop (GPU layers).
     GpuLayers(bool),
+    /// The picture for the wallpaper (`Provider::backdrop`): at `pic_addr`, or why there is none.
+    Backdrop { size: Option<(u32, u32)>, why: String },
 }
 
 /// What one command changed, for the kernel's event loop.
@@ -235,6 +237,7 @@ impl Wire for Cmd {
             Cmd::Extend { w: ew, h, side } => { w.u8(27); ew.put(w); h.put(w); w.u8(*side); }
             Cmd::Outputs(list) => { w.u8(29); w.u8(list.len().min(crate::compositor::MAX_EXT) as u8); for o in list.iter().take(crate::compositor::MAX_EXT) { o.0.put(w); o.1.put(w); w.u8(o.2); w.u8(o.3); w.u8(o.4); o.5.put(w); } }
             Cmd::MediaInfo(m) => { w.u8(28); m.put(w); }
+            Cmd::Backdrop { size, why } => { w.u8(36); size.put(w); why.put(w); }
             Cmd::GpuLayers(on) => { w.u8(30); on.put(w); }
             Cmd::NetState(s) => { w.u8(31); w.u8(*s); }
             Cmd::SurfaceAccess { id, text } => { w.u8(32); id.put(w); text.put(w); }
@@ -270,6 +273,7 @@ impl Wire for Cmd {
                 Cmd::Outputs(list)
             }
             28 => Cmd::MediaInfo(r.get()?),
+            36 => Cmd::Backdrop { size: r.get()?, why: r.get()? },
             30 => Cmd::GpuLayers(r.get()?),
             31 => Cmd::NetState(r.u8()?),
             _ => return None,
@@ -348,6 +352,10 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
             Redraw::Full
         }
         Cmd::MediaInfo(m) => { d.media_info(m); Redraw::Full }
+        Cmd::Backdrop { size, why } => {
+            let got = match size { Some((w, h)) => pic.get(..w as usize * h as usize).map(|px| (px, w as usize, h as usize)).ok_or(why), None => Err(why) };
+            d.backdrop(got, p)
+        }
         Cmd::GpuLayers(on) => { d.layers_ok = on; Redraw::Full }
         Cmd::NetState(s) => { d.set_net(s); Redraw::None }
         Cmd::Media { frame, pos_ms, playing, ended, presented, dropped, levels, error, audio_failed } => {
@@ -400,6 +408,7 @@ mod tests {
             Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 }, Cmd::Outputs(alloc::vec![(1024, 768, 1, 0, 1, 0), (800, 600, 2, 1, 2, -200)]), Cmd::Outputs(Vec::new()), Cmd::MediaInfo(crate::provider::MediaInfo { title: "song.mp3".into(), video: String::new(), audio: "MP3".into(), output: "HD Audio, line out".into(), dur_ms: 5000 }), Cmd::GpuLayers(true), Cmd::GpuLayers(false), Cmd::NetState(0), Cmd::NetState(3),
             Cmd::SurfaceNotify { id: 3, text: "Saved\nnotes.txt".into() }, Cmd::ClipSet { id: 3, text: "a\nb".into() }, Cmd::ClipGet(3),
             Cmd::Appearance(3), Cmd::OpenFile { id: 3, path: "/public/chime.wav".into() },
+            Cmd::Backdrop { size: Some((2, 2)), why: String::new() }, Cmd::Backdrop { size: None, why: "the file is gone".into() },
             Cmd::AppCrashed { id: 3, prog: "demo".into(), why: "a page fault".into() }, Cmd::DropTake { id: 3, token: 2, text: false }, Cmd::DropTake { id: 3, token: 3, text: true }, Cmd::TextDrag { id: 3, text: "a\nb".into() },
             Cmd::SurfaceLimits { id: 3, min: (200, 100), max: (1024, 768) }, Cmd::SurfaceTitle { id: 3, title: "letter.txt".into() },
             Cmd::SurfaceAccess { id: 3, text: "0 button 1 0 0 9 9 0 0\tOK\t\n".into() }, Cmd::Event(Event::Key(Key::Left.with_shift(true))), Cmd::Event(Event::Key(Key::PageDown.with_shift(true))),

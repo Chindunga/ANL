@@ -144,10 +144,19 @@ extern "C" fn run() -> ! {
                 desk.as_mut().map(|d| remote::apply(d, Cmd::IdleReset, &mut p, &pic))
             }
             Some(Cmd::PicRoom(px)) => {
-                if px <= ipc::PIC_MAX_PIXELS && pic.len() < px as usize { pic.resize(px as usize, 0); }
+                // (Without room for it the kernel finds the old size, and does not send the picture.)
+                let more = (px as usize).saturating_sub(pic.len());
+                if px <= ipc::PIC_MAX_PIXELS && pic.try_reserve_exact(more).is_ok() { pic.resize(pic.len() + more, 0); }
                 put!(pic_addr, pic.as_ptr() as u64);
                 put!(pic_cap, pic.len() as u64);
                 desk.as_mut().map(|d| remote::apply(d, Cmd::PicRoom(px), &mut p, &pic))
+            }
+            Some(c @ Cmd::Backdrop { .. }) => {
+                let o = desk.as_mut().map(|d| remote::apply(d, c, &mut p, &pic));
+                // As large as the screen, and not needed again soon.
+                pic = Vec::new();
+                put!(pic_cap, 0);
+                o
             }
             Some(c) => desk.as_mut().map(|d| { d.input_ms = t0; remote::apply(d, c, &mut p, &pic) }),
             None => None,

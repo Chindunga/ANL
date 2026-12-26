@@ -454,6 +454,23 @@ impl Screen {
     pub fn media_info(&mut self, m: aurora_gfx::provider::MediaInfo, p: &mut dyn Provider) -> Redraw {
         match self { Screen::Local(d) => { d.media_info(m); Redraw::Full } _ => self.go(Cmd::MediaInfo(m), p).map_or(Redraw::None, |o| redraw_of(o.redraw)) }
     }
+    /// The picture for the wallpaper is there, or why it is not.
+    pub fn backdrop(&mut self, pic: Result<Picture, String>, p: &mut dyn Provider) -> Redraw {
+        if let Screen::Local(d) = self {
+            let mut buf = Vec::new();
+            let got = pic.and_then(|pc| {
+                buf.resize(pc.w * pc.h, 0u32);
+                if proc::peek(pc.pid, pc.addr, crate::video::pixel_bytes(&mut buf)) { Ok((&buf[..], pc.w, pc.h)) } else { Err(String::from("it cannot be read")) }
+            });
+            return d.backdrop(got, p);
+        }
+        let (size, why) = match (pic, &mut *self) {
+            (Ok(pc), Screen::Remote(r, _)) => if r.give_picture(pc, p) { (Some((pc.w as u32, pc.h as u32)), String::new()) } else { (None, String::from("there is no room for it")) },
+            (Ok(_), _) => return Redraw::None,
+            (Err(e), _) => (None, e),
+        };
+        self.go(Cmd::Backdrop { size, why }, p).map_or(Redraw::None, |o| redraw_of(o.redraw))
+    }
     /// One Player step; `pic` is the new picture, if any (`t.frame` is ignored).
     pub fn media_tick(&mut self, t: MediaTick, pic: Option<Picture>, p: &mut dyn Provider) -> MediaDraw {
         if let Screen::Local(d) = self {

@@ -835,6 +835,10 @@ picture that is too large is skipped, and `peek` fails on an unmapped page inste
 faulting. If `mediad` ends, the Player stops with "the decoder stopped". Closing the
 Player, or dropping the `Playback`, ends the process.
 
+A person's picture for the wallpaper goes the same way (`kernel/src/still.rs`): `MSG_STILL` has the file's length and the size of the
+screen, the file follows in parts, and in the state "opened" the pixels are at `slot_addr[0]`. The kernel checks that they have the size it
+asked for, copies them page by page into `desktopd` (`Cmd::Backdrop`) and ends that `mediad`. It never looks into the file.
+
 ## ACPI events
 
 `kernel/src/acpi_events.rs` handles the ACPI events the kernel sees; the firmware's methods for them run in `acpid`. Readings that need AML (batteries,

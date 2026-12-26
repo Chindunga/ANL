@@ -22,7 +22,7 @@ const NAME_MAX: f32 = 280.0;
 /// What an item does.
 #[derive(Clone, PartialEq)]
 pub enum Cmd {
-    NewText, File(crate::filesheet::Ask), Open, EditFile, EditNotes, Print, Trash, PutBack, Undo, Redo, Cut, Copy, Paste, SelectAll, CopyPath, CopyAll, Clear, Tasks(crate::task_manager::View), Dark, Zoom(i8),
+    NewText, File(crate::filesheet::Ask), Open, EditFile, EditNotes, Wallpaper, Print, Trash, PutBack, Undo, Redo, Cut, Copy, Paste, SelectAll, CopyPath, CopyAll, Clear, Tasks(crate::task_manager::View), Dark, Zoom(i8),
     Up, Folder(&'static str), App(App), Page(usize), Minimise, Maximise, Half(bool), Move, Size, Close, Next, Window(App), Find, Keys, Notifications, Wifi, Lock, Shot(crate::desktop::Shot), Desk(crate::desktop::desks::To),
 }
 

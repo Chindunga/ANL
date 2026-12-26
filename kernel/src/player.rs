@@ -41,8 +41,7 @@ pub struct Step { pub frame: Option<(u64, usize, usize)>, pub pos_ms: u64, pub l
 
 pub struct Playback {
     pub path: String,
-    pid: u32,
-    ctl: u64,
+    dec: Decoder,
     pub playing: bool,
     pub ended: bool,
     pub log: Vec<String>,
@@ -80,13 +79,11 @@ pub struct Playback {
     started: bool,
     /// Size of the file handed over, in bytes (for the log).
     pub size: usize,
-    /// Where `mediad` wants the file.
-    file_at: u64,
     /// Notes about the sound ring logged so far (at most four a file).
     sound_notes: u32,
 }
 
-fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
+pub fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
 
 /// Waits (letting interrupts and other CPUs run) until `done` or `ms` pass.
 /// The kernel task serves `pid`'s memory requests meanwhile (the desktop loop that normally does is waiting here).
@@ -107,32 +104,30 @@ fn read_ctl(pid: u32, at: u64) -> Option<Ctl> {
     (c.magic == ipc::MAGIC && c.version == ipc::VERSION).then_some(c)
 }
 
-impl Playback {
-    /// Starts `mediad` for a file of `size` bytes, which the caller then brings with `fill` and `go`. It is read
-    /// (parsed, and for some formats decoded whole) while the desktop goes on: `step` reports when it is ready, or
-    /// the error.
-    pub fn open(path: &str, size: u64, image: &[u8], hda: Option<&mut Hda>) -> Result<Playback, String> {
+/// A `mediad` with room for the file. It ends with this.
+pub struct Decoder {
+    pub pid: u32,
+    ctl: u64,
+    /// Where it wants the file, and how long that is.
+    file_at: u64,
+    size: u64,
+    /// It ended, or was ended: its number may be another process's now.
+    over: bool,
+}
+
+impl Decoder {
+    /// Starts one for a file of `size` bytes and gives it `msg`, which says what the file is for.
+    pub fn start(size: u64, image: &[u8], msg: &[u8], prio: Option<u64>) -> Result<Decoder, String> {
         if size == 0 { return Err(String::from("the file is empty")); }
         if size > ipc::FILE_MAX { return Err(format!("the file is larger than the decoder takes ({} MiB)", ipc::FILE_MAX >> 20)); }
         let pid = proc::spawn_held("mediad", image, MEDIA_UID, "media").map_err(|e| format!("the decoder did not start: {}", e))?;
         proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
         proc::set_map_limit(pid, MAP_LIMIT_PAGES);
-        // Pictures are due on time: ahead of ordinary programs, never real-time.
-        proc::set_prio(pid, sysabi::PRIO_HIGH);
+        if let Some(p) = prio { proc::set_prio(pid, p); }
         proc::mark_service(pid);
         proc::release(pid);
-        let mut pb = Playback { path: String::from(path), pid, ctl: 0, playing: false, ended: false, log: Vec::new(), error: None,
-            audio_failed: false, video: String::new(), audio: String::new(), dur_ms: 0, flags: 0, presented: 0, shown: 0, dropped: 0, pos_ms: 0,
-            frame_seen: 0, log_seen: 0, levels_seen: 0, sink_seen: 0, cmd_seq: 0, toggles: 0, asked: false, ring_rd: 0, last_step: 0, gap_notes: 0, gone: false,
-            opening: None, opened: false, opened_at: 0, started: false, size: size as usize, file_at: 0, sound_notes: 0 };
-        // The path as mediad names the file in its log lines (the end of it, if it is too long for one message).
-        let name = path.as_bytes();
-        let name = &name[name.len().saturating_sub(sysabi::MSG_MAX - 9)..];
-        let mut msg = Vec::with_capacity(sysabi::MSG_MAX);
-        msg.push(ipc::MSG_OPEN);
-        msg.extend_from_slice(&size.to_le_bytes());
-        msg.extend_from_slice(name);
-        if !proc::kernel_send(pid, &msg) { return Err(String::from("the decoder did not take the file")); }
+        let mut d = Decoder { pid, ctl: 0, file_at: 0, size, over: false };
+        if !proc::kernel_send(pid, msg) { return Err(String::from("the decoder did not take the file")); }
         // mediad names its control block once it has mapped the file buffer.
         let mut ctl = 0;
         wait_until(pid, OPEN_WAIT_MS, || {
@@ -141,10 +136,44 @@ impl Playback {
             }
             ctl != 0 || !proc::alive(pid)
         });
-        let c = (ctl != 0).then(|| read_ctl(pid, ctl)).flatten().ok_or_else(|| String::from("the decoder did not answer"))?;
+        d.ctl = ctl;
+        let c = d.look().ok_or_else(|| String::from("the decoder did not answer"))?;
         if c.state != ipc::STATE_BUFFER || c.file_cap != size { return Err(String::from("the decoder made no room for the file")); }
-        pb.ctl = ctl;
-        pb.file_at = c.file_addr;
+        d.file_at = c.file_addr;
+        Ok(d)
+    }
+    /// The control block, while it runs.
+    pub fn look(&self) -> Option<Ctl> { if self.ctl != 0 && !self.over && proc::alive(self.pid) { read_ctl(self.pid, self.ctl) } else { None } }
+    pub fn fill(&self, off: usize, part: &[u8]) -> bool {
+        off.checked_add(part.len()).is_some_and(|end| end as u64 <= self.size) && proc::poke(self.pid, self.file_at + off as u64, part)
+    }
+    pub fn go(&self) { proc::kernel_send(self.pid, &[ipc::MSG_GO]); }
+    fn put(&self, off: usize, bytes: &[u8]) -> bool { !self.over && proc::poke(self.pid, self.ctl.wrapping_add(off as u64), bytes) }
+    pub fn end(&mut self) {
+        if !self.over && proc::alive(self.pid) { let _ = proc::end(self.pid, 0, true); }
+        self.over = true;
+    }
+}
+impl Drop for Decoder { fn drop(&mut self) { self.end(); } }
+
+impl Playback {
+    /// Starts `mediad` for a file of `size` bytes, which the caller then brings with `fill` and `go`. It is read
+    /// (parsed, and for some formats decoded whole) while the desktop goes on: `step` reports when it is ready, or
+    /// the error.
+    pub fn open(path: &str, size: u64, image: &[u8], hda: Option<&mut Hda>) -> Result<Playback, String> {
+        // The path as mediad names the file in its log lines (the end of it, if it is too long for one message).
+        let name = path.as_bytes();
+        let name = &name[name.len().saturating_sub(sysabi::MSG_MAX - 9)..];
+        let mut msg = Vec::with_capacity(sysabi::MSG_MAX);
+        msg.push(ipc::MSG_OPEN);
+        msg.extend_from_slice(&size.to_le_bytes());
+        msg.extend_from_slice(name);
+        // Pictures are due on time: ahead of ordinary programs, never real-time.
+        let dec = Decoder::start(size, image, &msg, Some(sysabi::PRIO_HIGH))?;
+        let mut pb = Playback { path: String::from(path), dec, playing: false, ended: false, log: Vec::new(), error: None,
+            audio_failed: false, video: String::new(), audio: String::new(), dur_ms: 0, flags: 0, presented: 0, shown: 0, dropped: 0, pos_ms: 0,
+            frame_seen: 0, log_seen: 0, levels_seen: 0, sink_seen: 0, cmd_seq: 0, toggles: 0, asked: false, ring_rd: 0, last_step: 0, gap_notes: 0, gone: false,
+            opening: None, opened: false, opened_at: 0, started: false, size: size as usize, sound_notes: 0 };
         pb.put(offset_of!(Ctl, hda_ready), &(hda.as_ref().is_some_and(|h| h.ready()) as u32).to_le_bytes());
         pb.opening = Some(now_ms());
         Ok(pb)
@@ -152,11 +181,11 @@ impl Playback {
     /// A part of the file, for `mediad`. False if it could not be handed over.
     pub fn fill(&mut self, off: usize, part: &[u8]) -> bool {
         self.opening = Some(now_ms());
-        off.checked_add(part.len()).is_some_and(|end| end <= self.size) && proc::poke(self.pid, self.file_at + off as u64, part)
+        self.dec.fill(off, part)
     }
     /// All of the file is there: `mediad` reads it now.
     pub fn go(&mut self) {
-        proc::kernel_send(self.pid, &[ipc::MSG_GO]);
+        self.dec.go();
         self.opening = Some(now_ms());
     }
     /// The file could not be brought.
@@ -175,9 +204,8 @@ impl Playback {
     /// While opening: None until `mediad` has read the file, then Ok, or the reason it could not.
     fn poll_open(&mut self) -> Option<Result<(), String>> {
         let since = self.opening?;
-        let alive = proc::alive(self.pid);
-        if alive { proc::serve_memory_only(self.pid); }
-        let c = if alive { read_ctl(self.pid, self.ctl) } else { None };
+        if proc::alive(self.dec.pid) { proc::serve_memory_only(self.dec.pid); }
+        let c = self.dec.look();
         let r = match c {
             None => Err(String::from("the decoder ended while reading the file")),
             Some(c) if c.state == ipc::STATE_OPENED => {
@@ -195,14 +223,14 @@ impl Playback {
         Some(r)
     }
 
-    pub fn pid(&self) -> u32 { self.pid }
+    pub fn pid(&self) -> u32 { self.dec.pid }
     pub fn duration_ms(&self) -> u64 { self.dur_ms }
     pub fn video_text(&self) -> String { self.video.clone() }
     pub fn audio_text(&self) -> String { if self.audio_failed { String::from("AAC track could not be decoded") } else { self.audio.clone() } }
     pub fn native_video(&self) -> bool { self.flags & ipc::FLAG_NATIVE_VIDEO != 0 }
     pub fn native_audio(&self) -> bool { self.flags & ipc::FLAG_NATIVE_AUDIO != 0 }
 
-    fn put(&self, off: usize, bytes: &[u8]) -> bool { proc::poke(self.pid, self.ctl.wrapping_add(off as u64), bytes) }
+    fn put(&self, off: usize, bytes: &[u8]) -> bool { self.dec.put(off, bytes) }
 
     /// Play or pause (handed to mediad on the next step).
     pub fn toggle(&mut self, _hda: Option<&mut Hda>, _now_ms: u64) {
@@ -222,7 +250,7 @@ impl Playback {
     }
 
     fn end_decoder(&mut self) {
-        if !self.gone && proc::alive(self.pid) { let _ = proc::end(self.pid, 0, true); }
+        self.dec.end();
         self.gone = true;
     }
 
@@ -243,12 +271,12 @@ impl Playback {
             self.log.push(format!("player: {} ms between two passes of the desktop loop", now_ms - self.last_step));
         }
         self.last_step = now_ms;
-        let Some(c) = (if proc::alive(self.pid) { read_ctl(self.pid, self.ctl) } else { None }) else {
-            self.log.push(format!("player: the decoder (pid {}) ended; playback of {} stopped", self.pid, self.path));
+        let Some(c) = self.dec.look() else {
+            self.log.push(format!("player: the decoder (pid {}) ended; playback of {} stopped", self.dec.pid, self.path));
             self.error = Some(String::from("the decoder stopped"));
             if let Some(h) = hda.as_deref_mut() { h.stop(); }
             self.playing = false;
-            self.gone = true;
+            self.end_decoder();
             return idle;
         };
         // Sound first, so a stream that starts has its first pages.
@@ -288,7 +316,7 @@ impl Playback {
         self.put(offset_of!(Ctl, clock), &clock);
         self.put(offset_of!(Ctl, underruns), &underruns.to_le_bytes());
         if self.put(offset_of!(Ctl, sink_ack), &self.sink_seen.to_le_bytes()) && c.sink_ack != self.sink_seen {
-            proc::kernel_send(self.pid, &[ipc::MSG_WAKE]);
+            proc::kernel_send(self.dec.pid, &[ipc::MSG_WAKE]);
         }
         // The newest picture.
         let mut frame = None;
@@ -317,7 +345,7 @@ impl Playback {
             self.cmd_seq = self.cmd_seq.wrapping_add(1);
             self.put(offset_of!(Ctl, cmd), &ipc::CMD_TOGGLE.to_le_bytes());
             self.put(offset_of!(Ctl, cmd_seq), &self.cmd_seq.to_le_bytes());
-            proc::kernel_send(self.pid, &[ipc::MSG_WAKE]);
+            proc::kernel_send(self.dec.pid, &[ipc::MSG_WAKE]);
             self.asked = true;
         }
         self.playing = c.playing != 0;
@@ -352,7 +380,7 @@ impl Playback {
         while got < data.len() {
             let at = (self.ring_rd + got as u64) % ipc::RING_BYTES;
             let n = (data.len() - got).min((ipc::RING_BYTES - at) as usize);
-            if !proc::peek(self.pid, ring + at, &mut data[got..got + n]) {
+            if !proc::peek(self.dec.pid, ring + at, &mut data[got..got + n]) {
                 if self.sound_notes < 4 {
                     self.sound_notes += 1;
                     self.log.push(format!("[warn] player: could not read the decoder's sound ring at {:#x}+{:#x}; trying again", ring, at));
