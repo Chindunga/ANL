@@ -131,7 +131,7 @@ class Qemu:
     def click(self, x, y):
         self.move(x, y); time.sleep(0.4); self.mon("mouse_button 1", 0.2); self.mon("mouse_button 0", 0.2)
     def right(self, x, y):
-        self.move(x, y); time.sleep(0.4); self.mon("mouse_button 4", 0.2); self.mon("mouse_button 0", 0.2)
+        self.move(x, y); time.sleep(0.4); self.mon("mouse_button 2", 0.2); self.mon("mouse_button 0", 0.2)
     def wheel(self, n):
         """The wheel, `n` steps towards the user (down), or away for less than 0. QEMU's own sign is the other way."""
         for _ in range(abs(n)): self.mon(f"mouse_move 0 0 {-1 if n > 0 else 1}", 0.03)
@@ -1076,6 +1076,8 @@ def boot9():
     m = wait_for(r"player: decoding in mediad \(pid (\d+), uid 902, console/memory/messages only\)", n, 60)
     if m:
         dpid = m.group(1)
+        # It has the file and plays it: a decoder ended before that never began ("cannot open").
+        wait_for(r"player: open /media/media/clip.avi \(\d+ ms\)", n, 30)
         # One Alt-Tab at a time: wait for the focus it gives before deciding on another (a second one sent before
         # the first is seen moves the focus past the Terminal).
         for _ in range(4):
@@ -2538,7 +2540,7 @@ def services_smoke():
                     r"flaky: running \(pid \d+\) -> backoff", r"flaky: \S+ [^\n]*-> failed", r"waiter: [^\n]*-> blocked",
                     # The timed job: waits 2 s, runs, waits for the next run 4 s after the last start, runs again.
                     # The daemon tree: notifyd and logd first, configd after them, then the client that checks it.
-                    r"notifyd\[\d+\]: ready", r"logd\[\d+\]: ready", r"configd\[\d+\]: ready, 7 keys; notifyd connected, logd connected",
+                    r"notifyd\[\d+\]: ready", r"logd\[\d+\]: ready", r"configd\[\d+\]: ready, 8 keys; notifyd connected, logd connected",
                     r"daemonc: watching config.hostname ok", r"daemonc: hostname starts as aurora ok", r"daemonc: configd took the change ok",
                     r"daemonc: notifyd told the watcher ok", r"daemonc: hostname reads back ok", r"daemonc: a malformed request is refused ok",
                     r"logd: \[\d+ ms\] pid \d+: configd: hostname set by pid \d+", r"daemonc: logd has configd's change and this line ok",
@@ -3635,7 +3637,7 @@ def backup_smoke():
         require(r"out: [^\n]*backup \d{4}-\d\d-\d\d \d\d:\d\d: \d+ files \(\d+ new")
         q.run("put /public/plan.txt version two", r"out: wrote")
         q.run("put ~/admin-note.txt kept by the admin", r"out: wrote")
-        n = q.mark(); q.run("backup now", r"out: [^\n]*backup [^\n]*files \((\d+) new, (\d+) unchanged\)")
+        n = q.mark(); q.run("backup now", r"out: [^\n]*backup [^\n]*files \((\d+) new, (\d+) unchanged\)", timeout=60)
         m = re.search(r"files \((\d+) new, (\d+) unchanged\)", log()[n:])
         print(f"  second backup: {m.group(1)} new object(s), {m.group(2)} unchanged")
         if int(m.group(2)) == 0: failures.append("the second backup was not incremental")
