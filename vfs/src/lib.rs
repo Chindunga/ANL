@@ -23,6 +23,7 @@ pub mod apfs;
 pub mod aura;
 pub mod backup;
 mod copying;
+mod reading;
 pub mod exfat;
 pub mod ext;
 pub mod fat;
@@ -43,6 +44,7 @@ use core::cell::RefCell;
 use core::ops::{Deref, DerefMut};
 
 pub use copying::Copying;
+pub use reading::Reading;
 pub use aurafs::{normalize, AuraFs, BlockDevice, Cred, FsError, Listing, NodeKind, Result, Sphere, Stat, ADMIN_UID, SYSTEM_UID};
 
 /// Where foreign volumes appear.
@@ -714,6 +716,13 @@ impl<D: BlockDevice> Vfs<D> {
             None => self.root.held_read(h.id, off, len),
             Some(nr) => self.mounts.iter_mut().find(|m| m.nr == nr).ok_or(FsError::NotFound)?.vol.held_read(h.id, off, len),
         }
+    }
+    /// Begins to make a damaged file on the system volume readable (`AuraFs::salvage`).
+    pub fn salvage(&mut self, c: &Cred, path: &str, fill: u8) -> Result<aurafs::Salvage> {
+        let p = normalize("/", path);
+        if !matches!(self.at(&p), At::Root) { return Err(FsError::Unsupported); }
+        if self.cache.is_some_and(|pc| pc.holds(&p)) { return Err(FsError::Busy); }
+        self.root.salvage(c, &p, fill)
     }
     pub fn release(&mut self, h: Held) {
         match h.mount {

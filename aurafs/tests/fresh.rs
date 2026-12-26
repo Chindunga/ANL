@@ -45,7 +45,7 @@ fn dress<D: BlockDevice>(mut fs: AuraFs<D>) -> AuraFs<D> {
     fs.provision_dir("/home/alice", 1000, Sphere::Private).unwrap();
     fs.provision_dir("/home/bob", 1001, Sphere::Private).unwrap();
     fs.provision_dir("/public", 0, Sphere::Public).unwrap();
-    fs.seal_by_block(&K).unwrap();
+    fs.upgrade(&K).unwrap();
     fs.unlock(1000, [7; 32]);
     fs.unlock(1001, [8; 32]);
     fs

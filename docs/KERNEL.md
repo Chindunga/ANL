@@ -589,7 +589,7 @@ Shell commands (repair, trim and the encrypted-disk commands need the admin):
 
 | Format | What the check covers |
 |---|---|
-| AuraFS | what a repair would find, by the same code: inodes and their checksums, lists of extents, attributes, folders, what is in no folder, blocks that two files claim, the bitmap |
+| AuraFS | what a repair would find, by the same code: inodes and their checksums, lists of extents, attributes, folders, what is in no folder, blocks that two files claim, the bitmap. What is in files: `check files` |
 | FAT12/16/32 | cluster chains, cross-links, lost clusters, free count |
 | exFAT | boot sectors and their copy, every entry, cluster chains, the bitmap against what is in use, the table of capital letters |
 | ext2/3/4 | the superblock, the group list and their copies, the journal, every inode and its blocks, the maps against what is in use, folders with their index, the tree and the numbers of names; checksums. Volumes with features Aurora does not write (bigalloc, encryption, quotas and others): checksums and free counts |
@@ -597,7 +597,7 @@ Shell commands (repair, trim and the encrypted-disk commands need the admin):
 | APFS | node checksums, object-map lookups, folder entries against inodes, extents inside the container |
 | ISO 9660 | the volume fits the device, directory records are well formed, extents inside the volume, no folder loops |
 
-**Repair.** `check repair` covers AuraFS (v1 to v3), FAT, exFAT and ext4. What was repaired is clean for a check and for a second repair; what cannot be is said as "NOT REPAIRED".
+**Repair.** `check repair` covers AuraFS (all but v4), FAT, exFAT and ext4. What was repaired is clean for a check and for a second repair; what cannot be is said as "NOT REPAIRED".
 - AuraFS (`aurafs/src/repair.rs`; the rules are in [AURAFS.md](AURAFS.md#repair-and-trim)): a damaged file is set apart when the
   volume is mounted, and the rest of it can be used.
   - Of damaged files and folders the repair keeps what is surely their own. If it cannot tell whose something is, that
@@ -667,7 +667,8 @@ Limits:
 - Repair covers AuraFS, FAT, exFAT and ext4. ext2, ext3, NTFS and ext4 with features Aurora does not write need another system (`e2fsck`, `chkdsk`).
 - The check of an ext volume keeps its maps in memory, up to 280 MiB. Above some 2 TB (4 KiB blocks) it can say "too large".
 - An AuraFS volume that has lost its superblock and the copy, or its top folder, is not mounted, nor repaired. A v4 volume (snapshots) is mounted only if it is whole.
-- The contents of plain files have no checksums on AuraFS: a disk that gives back wrong bytes is not noticed there.
+- Files on FAT, exFAT, ext and NTFS have no checksums: a disk that gives back wrong bytes is not noticed there. On AuraFS it is, in files written since volume version 5 (`disk upgrade` for a disk from before).
+- `check files` runs when somebody asks for it, not by itself.
 - SMART self-tests are not started, and health is not watched in the background.
 
 Tested in QEMU:

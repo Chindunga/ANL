@@ -227,7 +227,7 @@ pub(crate) fn hardware_events(con: &mut Console) {
     if let Some(why) = pwrprov::take_emergency() {
         svclog!("[fail] power: emergency: {}; shutting down in order", why);
         let rec = format!("{} {}\n", rtc::now().iso(), why);
-        let _ = con.s.fs.write_file(&Cred::KERNEL, pwrprov::EMERGENCY_LOG, rec.as_bytes(), true);
+        let _ = con.s.fs.root.log(pwrprov::EMERGENCY_LOG, rec.as_bytes());
         let _ = con.s.fs.sync();
         Host::power_off(&mut con.s.host);
     }

@@ -259,7 +259,7 @@ pub(crate) fn flush_service_log(s: &mut Sess, last: bool) {
             let _ = fs.rename(k, SVC_LOG_PATH, &old);
             let _ = fs.provision_file(SVC_LOG_PATH, 0, aurafs::Sphere::System, aurafs::NodeKind::File, text.as_bytes());
         }
-        Ok(_) => { let _ = fs.write_file(k, SVC_LOG_PATH, text.as_bytes(), true); }
+        Ok(_) => { let _ = fs.root.log(SVC_LOG_PATH, text.as_bytes()); }
         Err(_) => { let _ = fs.provision_file(SVC_LOG_PATH, 0, aurafs::Sphere::System, aurafs::NodeKind::File, text.as_bytes()); }
     }
     let _ = fs.sync();

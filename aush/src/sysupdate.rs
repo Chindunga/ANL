@@ -44,7 +44,7 @@ struct Copying { head: Header, manifest: Vec<u8>, version: u::Version, at: u64, 
 fn files(s: Slot) -> (&'static str, &'static str) { match s { Slot::A => ("a.efi", "a.man"), Slot::B => ("b.efi", "b.man") } }
 
 /// What this system is, as a manifest has it.
-fn mine() -> Compat { Compat { abi_major: 1, abi_minor: sysabi::ABI_MINOR as u16, fs_min: aurafs::OLDEST_VERSION as u16, fs_max: aurafs::SHARED_VERSION as u16 } }
+fn mine() -> Compat { Compat { abi_major: 1, abi_minor: sysabi::ABI_MINOR as u16, fs_min: aurafs::OLDEST_VERSION as u16, fs_max: aurafs::VERSION as u16 } }
 
 /// Whether a system with this manifest can follow the one that runs.
 fn fits(info: &BootInfo, manifest: &[u8]) -> Result<Header, String> {

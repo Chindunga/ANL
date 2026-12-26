@@ -7,7 +7,8 @@
 //!
 //! What a part of an encrypted file proves: each block opens only in its place in this file, behind the block it was
 //! written behind (`sealed.rs`). Reading all of a file therefore proves that no two versions of it were mixed.
-//! Reading parts proves that for the blocks next to each other in each part, not between parts.
+//! Reading parts proves that for the blocks next to each other in each part, not between parts. In other files each block
+//! has sums that say the same of faults of the disk (`checked.rs`).
 use alloc::{vec, vec::Vec};
 use crate::*;
 
@@ -52,6 +53,7 @@ impl Held {
     /// Contents that are no file's, or are to be read with another key than their owner's.
     pub(crate) fn of(ino: u32, node: Inode, key: Option<[u8; 32]>) -> Held { Held { ino, node, key, pieces: vec![0] } }
     pub(crate) fn size(&self) -> u64 { plain_size(&self.node) }
+    pub(crate) fn node(&self) -> &Inode { &self.node }
     fn encrypted(&self) -> bool { self.node.flags & F_ENCRYPTED != 0 }
 }
 
@@ -110,10 +112,10 @@ impl<D: BlockDevice> AuraFs<D> {
             let (first, last) = ((off / BLOCK as u64) as usize, ((end - 1) / BLOCK as u64) as usize);
             while h.pieces.len() <= last + 1 {
                 let at = *h.pieces.last().ok_or(FsError::Corrupt)?;
-                let head = self.stored(n, at, compression::HEADER)?;
+                let head = self.contents(h.ino, n, at, compression::HEADER)?;
                 h.pieces.push(at + compression::piece_len(&head)? as u64);
             }
-            let raw = self.stored(n, h.pieces[first], (h.pieces[last + 1] - h.pieces[first]) as usize)?;
+            let raw = self.contents(h.ino, n, h.pieces[first], (h.pieces[last + 1] - h.pieces[first]) as usize)?;
             out = Vec::with_capacity((last + 1 - first) * BLOCK);
             for i in first..=last {
                 let piece = (h.pieces[i] - h.pieces[first]) as usize..(h.pieces[i + 1] - h.pieces[first]) as usize;
@@ -134,7 +136,7 @@ impl<D: BlockDevice> AuraFs<D> {
             out = sealed::open_part(key, sealed::Of { ino: h.ino, owner: n.owner }, u32::try_from(first).map_err(|_| FsError::Corrupt)?, before, raw, ends)?;
             skip = (off - first * body) as usize;
         } else {
-            return self.stored(n, off, take);
+            return self.contents(h.ino, n, off, take);
         }
         if out.len() < skip + take { return Err(FsError::Corrupt); }
         out.truncate(skip + take);

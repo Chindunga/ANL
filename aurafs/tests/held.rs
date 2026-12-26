@@ -19,7 +19,7 @@ fn dress(mut fs: AuraFs<RamDisk>) -> AuraFs<RamDisk> {
 fn plain() -> AuraFs<RamDisk> { dress(AuraFs::format(RamDisk::new(1200), "t", 1, 7).unwrap()) }
 fn sealed() -> AuraFs<RamDisk> {
     let mut fs = plain();
-    fs.seal_by_block(&Cred::KERNEL).unwrap();
+    fs.upgrade(&Cred::KERNEL).unwrap();
     fs.unlock(1000, [7; 32]);
     fs
 }

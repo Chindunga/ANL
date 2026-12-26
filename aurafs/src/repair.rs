@@ -11,6 +11,9 @@
 //! no other damage that its blocks may come from. Otherwise it goes to the administrator and is private. A file whose access
 //! list and labels are lost gets the highest label, and what is in no folder comes to one that only the administrator can
 //! open. So a repair never lets anyone see more than before.
+//!
+//! What is in files is not looked at here, as that takes long on a large volume: reading does it (`checked.rs`). But where a
+//! record is damaged, or two name the same blocks, their sums say whose they are.
 use super::*;
 
 /// The kind of a record that is in use, and lost.
@@ -383,7 +386,7 @@ impl<D: BlockDevice> AuraFs<D> {
         if self.unread.contains(&0) { return Err(FsError::Io); }
         let mut m = Mend { fix: true, held: self.claims(false)?.0, ..Mend::default() };
         self.find_loose(&mut m);
-        let Kept::Yes((what, done)) = self.salvage(&mut m, ROOT, NodeKind::Dir, ROOT)? else { return Err(FsError::Corrupt) };
+        let Kept::Yes((what, done)) = self.recover(&mut m, ROOT, NodeKind::Dir, ROOT)? else { return Err(FsError::Corrupt) };
         // Without what was in it, it is of no use, unless there is nothing.
         if self.read_items_of(ROOT)?.0.is_empty() && (2..self.sb.inode_count).any(|i| self.in_use(i)) { return Err(FsError::Corrupt); }
         self.found.push(format!("of the top folder, {what}; {done}"));
@@ -537,7 +540,7 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     /// Makes of a damaged record what can be made of it, for the entry of folder `dir` that says it is of `kind`.
-    fn salvage(&mut self, m: &mut Mend, ino: u32, kind: NodeKind, dir: u32) -> Result<Kept> {
+    fn recover(&mut self, m: &mut Mend, ino: u32, kind: NodeKind, dir: u32) -> Result<Kept> {
         let b = self.record(ino).to_vec();
         let certain = sound(&b);
         let why = self.hurt.get(&ino).copied().unwrap_or(0);
@@ -568,7 +571,12 @@ impl<D: BlockDevice> AuraFs<D> {
                 }
             }
         } else { n.overflow = 0; }
-        lost |= !ex.iter().all(|&e| self.is_data(e)) || !self.fits(&n, &ex);
+        lost |= !ex.iter().all(|&e| self.is_data(e));
+        if !lost && !self.fits(&n, &ex) {
+            // The length is wrong, or something else is: with sums the blocks say where the file ends.
+            n.size = cut_of(&ex) * BLOCK as u64;
+            lost = certain || n.kind != NodeKind::File || n.size == 0 || !self.sums_files() || cut_of(&ex) > self.sb.total || !self.prove(ino, &mut n, &ex, false);
+        }
         // Of a record that cannot be believed only what nobody else has, and what is in use.
         lost |= !certain && !lost && ex.iter().any(|&e| spans(e).any(|(i, k)| m.held[i] & k != 0 || self.bitmap[i] & k != k));
         if n.kind == NodeKind::Dir && !lost && !certain && n.size > 0 {
@@ -586,11 +594,14 @@ impl<D: BlockDevice> AuraFs<D> {
             also(&mut done, &format!("its first {} KiB kept", n.size.div_ceil(1024)));
         }
 
+        // Blocks with sums say whether they are its own.
+        let proven = !lost && n.kind == NodeKind::File && n.size > 0 && self.sums_files() && (!certain || n.flags & F_CHECKED != 0) && self.prove(ino, &mut n, &ex, certain);
+
         // Whose it is, and who may see it.
-        if let Some(home) = home.as_ref().filter(|_| !certain || shares && n.kind != NodeKind::Dir) {
+        if let Some(home) = home.as_ref().filter(|_| !certain || shares && !proven && n.kind != NodeKind::Dir) {
             let blank = b[0] == LOST || n.kind == NodeKind::Dir && lost;
             // Its blocks may be of something else that is lost.
-            let doubt = shares || n.kind != NodeKind::Dir && (m.alone != ino || rd32(&b, 92) != dir);
+            let doubt = !proven && (shares || n.kind != NodeKind::Dir && (m.alone != ino || rd32(&b, 92) != dir));
             if blank || doubt || n.owner != home.owner || n.sphere != home.sphere {
                 if blank { n.owner = home.owner; } else if (doubt || n.owner != home.owner) && n.flags & F_ENCRYPTED == 0 { n.owner = ADMIN_UID; }
                 n.sphere = Sphere::Private;
@@ -674,29 +685,60 @@ impl<D: BlockDevice> AuraFs<D> {
         }
         if let Some(body) = body {
             let (from, to) = (n.clone(), &mut n);
-            if self.with_room(m, |fs| { to.clone_from(&from); fs.write_data(ino, to, &body) })?.is_none() { return stuck(m, &from); }
+            if self.with_room(m, |fs| { to.clone_from(&from); let body = fs.with_sums(ino, to, body.clone())?; fs.write_data(ino, to, &body) })?.is_none() { return stuck(m, &from); }
             m.hold_all(&n, true);
         }
         self.put_inode(ino, &n)?;
         let whole = self.decode_inode(self.record(ino)).is_ok();
         if !whole { m.hold_all(&n, false); return Ok(Kept::No); }
         self.hurt.remove(&ino);
-        if what.is_empty() { what.push_str(if shares { "its blocks may be of something else too" } else { "its record is damaged" }); }
+        if what.is_empty() { what.push_str(if proven { "something else has its blocks too" } else if shares { "its blocks may be of something else too" } else { "its record is damaged" }); }
         if done.is_empty() { done.push_str("put right"); }
         Ok(Kept::Yes((what, done)))
+    }
+
+    /// Whether all blocks of a file are its own, by their sums (`checked.rs`). In a damaged record this puts right what they
+    /// tell: how the file is stored, its stamp, where its last block ends, and the sums of that one.
+    fn prove(&mut self, ino: u32, n: &mut Inode, ex: &[Extent], certain: bool) -> bool {
+        let count = n.size.div_ceil(BLOCK as u64);
+        let mut stamp = certain.then_some(n.stamp);
+        let (mut all, mut last) = (true, None);
+        let mut buf = vec![0u8; BLOCK];
+        for (k, b) in (0..count as u32).zip(ex.iter().flat_map(|e| e.start..e.start + e.len)) {
+            let ends = u64::from(k) + 1 == count;
+            let mut len = if ends { (n.size - u64::from(k) * BLOCK as u64) as usize } else { BLOCK };
+            if self.fetch(u64::from(b), &mut buf).is_err() { all = false; continue; }
+            if stamp.is_none() { stamp = checked::stamp_of(ino, k, &buf[..len]); }
+            let mut holds = false;
+            if let Some(of) = stamp.map(|stamp| checked::Of { ino, stamp }) {
+                holds = checked::hold(of, k, &mut buf[..len]).is_ok();
+                if ends && !holds && !certain {
+                    let exact = |len: usize| checked::sums_of(&buf[..len]) == Ok(checked::sums(of, k, &buf[..len - checked::SUMS]));
+                    if let Some(l) = (checked::SUMS + 1..=BLOCK).find(|&l| exact(l)) { (len, holds) = (l, true); n.size = u64::from(k) * BLOCK as u64 + l as u64; }
+                }
+                if ends && holds { last = checked::sums_of(&buf[..len]).ok(); }
+            }
+            all &= holds;
+        }
+        let Some(stamp) = stamp else { return false };
+        n.flags = n.flags & !(F_ENCRYPTED | F_CHUNKED) | F_CHECKED;
+        n.stamp = stamp;
+        if let Some(s) = last { n.sums = s; }
+        all
     }
 
     /// What a record says, as far as it can be so.
     fn decode_loosely(&self, b: &[u8], kind: NodeKind, dir: u32) -> Inode {
         let certain = sound(b);
         let mut n = Inode::blank(kind, Sphere::from(b[1]), rd32(b, 4), dir, self.clock);
-        (n.size, n.flags, n.overflow) = (rd64(b, 8), rd16(b, 2) & (F_ENCRYPTED | F_COMPRESSED | F_CHUNKED), rd32(b, 88));
+        (n.size, n.flags, n.overflow) = (rd64(b, 8), rd16(b, 2) & F_FORM, rd32(b, 88));
         if b[0] != LOST { (n.ctime, n.mtime) = (rd64(b, 16), rd64(b, 24)); if !certain { (n.ctime, n.mtime) = (n.ctime.min(self.clock), n.mtime.min(self.clock)); } }
         if !certain && b[1] > Sphere::System as u8 { n.sphere = Sphere::Private; }
         if n.kind != NodeKind::File { n.flags = 0; }
         if n.flags & F_ENCRYPTED != 0 { n.sphere = Sphere::Private; }
         if self.sb.version >= 3 { (n.logical_size, n.attrs) = (rd64(b, 96), rd32(b, 108)); }
         if n.flags & F_COMPRESSED == 0 { n.logical_size = 0; }
+        if n.flags & F_CHECKED != 0 { (n.stamp, n.sums) = (rd32(b, 112), rd64(b, 116)); }
         n
     }
 
@@ -732,7 +774,7 @@ impl<D: BlockDevice> AuraFs<D> {
                 taken.insert(e.name.clone());
                 m.seen[e.ino as usize] = true;
                 if self.hurt.contains_key(&e.ino) {
-                    match self.salvage(m, e.ino, e.kind, d)? {
+                    match self.recover(m, e.ino, e.kind, d)? {
                         Kept::Yes((what, done)) => { m.say(format!("{p}: {what}"), done); }
                         Kept::No => {
                             let line = m.say(format!("{p}: its record is damaged, and what was in it cannot be told"), "removed");
@@ -759,7 +801,8 @@ impl<D: BlockDevice> AuraFs<D> {
     }
     fn mend_file(&mut self, m: &mut Mend, ino: u32, n: &Inode, p: &str) {
         m.files += 1;
-        if n.flags & F_COMPRESSED != 0 && self.read_plain(ino, n).is_err() { m.say(format!("{p}: its packed contents are damaged, and can only be removed"), ""); }
+        // (With sums it is for whoever reads all files to say that.)
+        if n.flags & F_COMPRESSED != 0 && n.flags & F_CHECKED == 0 && self.read_plain(ino, n).is_err() { m.say(format!("{p}: its packed contents are damaged, and can only be removed"), ""); }
     }
     /// Gives up a record.
     fn clear(&mut self, ino: u32) -> Result<()> { self.hurt.remove(&ino); self.free_inode(ino) }
@@ -789,7 +832,7 @@ impl<D: BlockDevice> AuraFs<D> {
             let mut said = None;
             if self.hurt.contains_key(&o) {
                 let kind = if m.loose.iter().any(|l| l.1 == o) { NodeKind::Dir } else { NodeKind::from(self.record(o)[0]) };
-                match self.salvage(m, o, kind, if up == 0 { ROOT } else { up })? {
+                match self.recover(m, o, kind, if up == 0 { ROOT } else { up })? {
                     // An empty file without a name is nothing.
                     Kept::Yes(s) if self.inode_header(o)?.size > 0 || self.inode_header(o)?.kind == NodeKind::Dir => said = Some(s),
                     Kept::Stuck(why) => { m.say(format!("inode {o} is damaged and in no folder, and {why}"), ""); continue; }
@@ -1014,13 +1057,15 @@ mod tests {
         (dev.into_bytes(), out)
     }
 
-    /// The blocks that say where things are, whose they are and what they are called.
+    /// The blocks that say where things are, whose they are and what they are called; and where files have sums, their
+    /// contents too, up to so many blocks of each.
     fn tables(bytes: &[u8]) -> (Vec<u64>, u64) {
         let fs = AuraFs::mount(RamDisk::from_bytes(bytes.to_vec()), 2).unwrap();
         let mut t: BTreeSet<u64> = (u64::from(fs.sb.bitmap_start)..u64::from(fs.sb.itable_start + fs.sb.inode_count.div_ceil(INODES_PER_BLOCK as u32))).collect();
         for i in fs.good() {
             let n = fs.inode_header(i).unwrap();
             t.extend(all_of(&n).skip(if n.kind == NodeKind::Dir { 0 } else { n.extents.len() }).flat_map(|e| u64::from(e.start)..u64::from(e.start + e.len)));
+            if fs.sums_files() { t.extend(n.extents.iter().flat_map(|e| u64::from(e.start)..u64::from(e.start + e.len)).take(2)); }
         }
         // Most of the table of files is empty.
         let used = fs.good().into_iter().max().unwrap() as u64 / INODES_PER_BLOCK as u64;
@@ -1062,6 +1107,11 @@ mod tests {
             let _ = fs.walk(&who, "/", &mut |p, l| if l.kind != NodeKind::Dir { seen.push(String::from(p)); });
             for p in seen {
                 let Ok(b) = fs.read_file(&who, &p) else { continue };
+                // With sums it is all of one file, from its beginning on, or an error.
+                if fs.sums_files() && b.len() >= 8 {
+                    let whole = files.iter().find(|m| m.id == rd32(&b, 0)).is_some_and(|m| m.body.starts_with(&b)) || p.contains("/x") || p.contains("/y");
+                    assert!(whole || p == "/home/bob/new.txt", "{when}: account {} reads {} bytes in {p} that nobody wrote", who.uid, b.len());
+                }
                 let label = fs.xattr_get(&ADMIN, &p, LABEL).is_ok();
                 for id in b.chunks_exact(8).map(|c| rd32(c, 0)).collect::<BTreeSet<_>>() {
                     let Some(m) = files.iter().find(|m| m.id == id) else { continue };
@@ -1104,8 +1154,8 @@ mod tests {
     #[test]
     fn any_damage_keeps_what_it_did_not_reach() {
         let env = |n: &str| std::env::var(n).ok().and_then(|n| n.parse::<u32>().ok());
-        let (from, runs) = (env("DAMAGE_FROM").unwrap_or(1), env("DAMAGE_RUNS").unwrap_or(150));
-        let volumes: Vec<_> = [(3, Compression::None), (3, Compression::Lz4), (1, Compression::None)].into_iter().map(|(v, c)| { let (g, f) = made(v, c); let (t, n) = (tables(&g), f.iter().map(|m| needs(&g, &m.path)).collect::<Vec<_>>()); (g, f, t, n) }).collect();
+        let (from, runs) = (env("DAMAGE_FROM").unwrap_or(1), env("DAMAGE_RUNS").unwrap_or(250));
+        let volumes: Vec<_> = [(VERSION, Compression::None), (VERSION, Compression::Lz4), (PLAIN_VERSION, Compression::None), (PLAIN_VERSION, Compression::Lz4), (1, Compression::None)].into_iter().map(|(v, c)| { let (g, f) = made(v, c); let (t, n) = (tables(&g), f.iter().map(|m| needs(&g, &m.path)).collect::<Vec<_>>()); (g, f, t, n) }).collect();
         let (mut failed, mut refused, mut whole) = (BTreeMap::<String, (u32, u32)>::new(), 0, 0);
         for seed in from..from + runs {
             let (good, files, (tables, first), needs) = &volumes[seed as usize % volumes.len()];
@@ -1173,7 +1223,12 @@ mod tests {
     /// The machine may stop at any moment of a repair: it goes on the next time.
     #[test]
     fn a_repair_that_is_cut_off_goes_on() {
-        let (good, files) = made(3, Compression::None);
+        let mut cuts = 0;
+        for version in [PLAIN_VERSION, VERSION] { cuts += cut_off(version); }
+        assert!(cuts > 250, "{cuts}");
+    }
+    fn cut_off(version: u32) -> usize {
+        let (good, files) = made(version, Compression::None);
         let ((tables, first), needs) = (tables(&good), files.iter().map(|m| needs(&good, &m.path)).collect::<Vec<_>>());
         let mut cuts = 0;
         for seed in 1..40 {
@@ -1201,13 +1256,15 @@ mod tests {
                 cuts += 1;
             }
         }
-        assert!(cuts > 200, "{cuts}");
+        cuts
     }
 
     /// A small volume to damage at one place: what a file or folder has is found by its path.
     struct Small(AuraFs<RamDisk>);
     impl Small {
-        fn new() -> Small { Small::with(3, Compression::None) }
+        fn new() -> Small { Small::with(PLAIN_VERSION, Compression::None) }
+        /// With sums over what is in files.
+        fn summed() -> Small { Small::with(VERSION, Compression::None) }
         fn with(version: u32, c: Compression) -> Small {
             let mut fs = AuraFs::format_version(RamDisk::new(600), "test", 1, 7, c, version).unwrap();
             for (p, owner, s) in [("/home", 0, Sphere::System), ("/home/alice", 1000, Sphere::Private), ("/public", 0, Sphere::Public)] { fs.provision_dir(p, owner, s).unwrap(); }
@@ -1313,6 +1370,47 @@ mod tests {
             "/home/alice/1.txt: 3 of its blocks belong to another file too; it is the administrator's and private now, and copied", "3 block(s) are marked in use and belong to nothing (leaked); freed"]);
         for p in ["/public/3.txt", "/home/alice/1.txt"] { assert_eq!((fs.read_file(&BOB, p), fs.read_file(&ADMIN, p)), (Err(FsError::Denied), Ok(body(1, 9000)))); }
         assert_eq!(fs.read_file(&ALICE, "/public/3.txt"), Err(FsError::Denied));
+    }
+
+    /// Where files have sums, those say whose the blocks are, and what a damaged record has to say of them.
+    #[test]
+    fn sums_say_whose_the_blocks_are() {
+        // Two files name the same blocks: they are the one's that they were written for, and it stays whose it was.
+        let mut v = Small::summed();
+        let other = v.node("/home/alice/1.txt").extents[0].start;
+        forge(v.record("/public/3.txt"), 40, other);
+        let mut fs = v.repair(&["/public/3.txt: its blocks may be of something else too; it is the administrator's and private now",
+            "/home/alice/1.txt: 3 of its blocks belong to another file too; copied", "3 block(s) are marked in use and belong to nothing (leaked); freed"]);
+        assert_eq!((fs.read_file(&ALICE, "/home/alice/1.txt"), fs.read_file(&BOB, "/home/alice/1.txt")), (Ok(body(1, 9000)), Err(FsError::Denied)));
+        assert_eq!((fs.read_file(&ADMIN, "/public/3.txt"), fs.read_file(&BOB, "/public/3.txt")), (Err(FsError::Corrupt), Err(FsError::Denied)));
+        // The other way round the owner of the blocks comes first.
+        let mut v = Small::summed();
+        let other = v.node("/public/3.txt").extents[0].start;
+        forge(v.record("/home/alice/5.txt"), 40, other);
+        let mut fs = v.repair(&["/public/3.txt: something else has its blocks too; put right",
+            "/home/alice/5.txt: 3 of its blocks belong to another file too; it is the administrator's and private now, and copied", "3 block(s) are marked in use and belong to nothing (leaked); freed"]);
+        assert_eq!((fs.read_file(&BOB, "/public/3.txt"), fs.read_file(&ADMIN, "/home/alice/5.txt")), (Ok(body(13, 9000)), Err(FsError::Corrupt)));
+
+        // A record that lost how it is stored, its stamp, its sums, its length within the last block, or all of that: the
+        // blocks have it. (Two bytes at least: one is put right at the mount.)
+        for what in [vec![2, 3], vec![112, 113, 114], (116..124).collect(), vec![8, 9, 10], vec![8, 16], vec![2, 8, 112, 113, 118]] {
+            let mut v = Small::summed();
+            let r = v.record("/home/alice/3.txt");
+            for &i in &what { r[i] ^= 0x15; }
+            let mut fs = v.repair(&["/home/alice/3.txt: its record is damaged; put right as far as it can be told"]);
+            assert_eq!(fs.read_file(&ALICE, "/home/alice/3.txt"), Ok(body(3, 9000)), "{what:?}");
+            fs.write_file(&ALICE, "/home/alice/3.txt", b"more", true).unwrap();
+            assert_eq!(fs.read_file(&ALICE, "/home/alice/3.txt").unwrap().len(), 9004);
+        }
+        // One block of it is damaged as well: the others are read.
+        let mut v = Small::summed();
+        let at = v.node("/home/alice/3.txt").extents[0].start;
+        garbage(&mut v.block(at)[100..700]);
+        v.record("/home/alice/3.txt")[112..116].fill(0x3C);
+        let mut fs = v.repair(&["/home/alice/3.txt: its record is damaged; put right as far as it can be told"]);
+        assert_eq!(fs.read_file(&ALICE, "/home/alice/3.txt"), Err(FsError::Corrupt));
+        let (h, _) = fs.hold(&ALICE, "/home/alice/3.txt").unwrap();
+        assert_eq!((fs.held_read(h, 0, 1), fs.held_read(h, checked::BODY as u64, 9000)), (Err(FsError::Corrupt), Ok(body(3, 9000)[checked::BODY..].to_vec())));
     }
 
     /// Sets a record's fields as something that writes checksums would.

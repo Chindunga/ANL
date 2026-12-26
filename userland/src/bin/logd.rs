@@ -63,7 +63,12 @@ impl LogFile {
         let data = core::mem::take(&mut self.pending);
         let r = if self.size + data.len() > FILE_MAX {
             // The full log becomes services.log.1 (replacing the older one); this burst starts the new one.
-            load(FILE, &mut self.reply).and_then(|old| store(OLD, "w", &old, &mut self.reply)).and_then(|_| store(FILE, "w", &data, &mut self.reply))
+            // One that is damaged cannot be kept.
+            let kept = match load(FILE, &mut self.reply) {
+                Ok(old) => store(OLD, "w", &old, &mut self.reply),
+                Err(e) => { Line::new().s("logd: ").s(FILE).s(" could not be read: ").s(&e).s("; a new one is begun").say(); Ok(()) }
+            };
+            kept.and_then(|_| store(FILE, "w", &data, &mut self.reply))
                 .map(|_| { self.moved += 1; self.size = data.len(); })
         } else {
             store(FILE, "a", &data, &mut self.reply).map(|_| self.size += data.len())

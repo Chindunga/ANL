@@ -504,7 +504,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     } else { mount_root(now.epoch(), probes, &mut drives, enrollment_verifier) };
     hw.drives = drives;
     let rec = format!("{} mount #{} {}\n", now.iso(), fs.mounts(), VERSION);
-    let _ = fs.write_file(&Cred::KERNEL, "/var/log/boot.log", rec.as_bytes(), true);
+    let _ = fs.log("/var/log/boot.log", rec.as_bytes());
     let _ = fs.sync();
     let mut installed = 0;
     {

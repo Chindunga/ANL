@@ -20,6 +20,7 @@ documents and commits named in each record.
 | [0009](0009-aurafs-files-in-parts.md) | Long files are written in parts, and no file is read whole without a limit | Accepted |
 | [0010](0010-foreign-files-in-parts.md) | Files on other systems' disks are held and come in parts too | Accepted |
 | [0011](0011-long-work-in-steps.md) | Long work goes on in steps in the kernel's main loop, and backups keep long files in pieces | Accepted |
+| [0012](0012-aurafs-sums-in-files.md) | Every block of a plain file on AuraFS ends in checksums, in a volume format of its own | Accepted |
 
 ## Template
 

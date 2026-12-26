@@ -852,8 +852,7 @@ fn vault_rotate_shred_and_scrub() {
     assert!(!s.fs.root.device().data.windows(40).any(|w| w == [b'A'; 40]));
     assert!(text(&s.exec("become alice 1111")).contains("signed in as alice"));
     assert!(text(&s.exec("disk scrub")).contains("only the admin"));
-    // New volumes have the block-by-block form already.
-    assert!(text(&s.exec("disk upgrade")).contains("already sealed block by block"));
+    assert!(text(&s.exec("disk upgrade")).contains("has the newest format"));
 }
 
 /// Power fails at the write that uses the budget up. What was written stays, for whoever has the disk as well.
@@ -1512,6 +1511,49 @@ fn admin_on(bytes: Vec<u8>) -> Session<RamDisk, MockHost> {
     r
 }
 
+/// A damaged end of the log is given up, and one whose key is damaged is set aside: events are recorded all the same.
+#[test]
+fn audit_log_goes_on_after_damage() {
+    let mut s = session("admin");
+    s.exec("become admin 0000");
+    for i in 0..60 { s.audit(None, &std::format!("event {}", i)); }
+    let d = &mut s.fs.root.device().data;
+    let at = d.windows(9).rposition(|w| w == b"\tevent 59").unwrap();
+    d[at - 30..at].fill(0);
+    assert_eq!(s.fs.root.read_file(&Cred::KERNEL, audit::LOG), Err(FsError::Corrupt));
+    s.audit(None, "the one after");
+    let t = text(&s.exec("audit 200"));
+    assert!(t.contains("event 1") && t.contains("(not a record) ") && t.contains("the one after") && !t.contains("event 59"), "{t}");
+    assert!(text(&s.exec("audit verify")).contains(" is not a record") && s.audit_lost() == 0);
+    // Its key.
+    s.fs.root.write_file(&Cred::KERNEL, audit::KEY, b"noise", false).unwrap();
+    let mut s = Session::new(AuraFs::mount(s.fs.root.into_device(), 9).unwrap(), MockHost, "admin");
+    (s.strict_surface, s.fixtures) = (false, true);
+    s.exec("become admin 0000");
+    s.exec("clearance alice internal");
+    let t = text(&s.exec("audit"));
+    assert!(t.contains("audit log started; the one before is /var/log/audit.log.1, and its key is lost") && t.contains("alice cleared for internal"), "{t}");
+    assert!(text(&s.exec("audit verify")).contains("intact and in order"));
+    assert!(String::from_utf8(s.fs.root.read_file(&Cred::KERNEL, "/var/log/audit.log.1").unwrap()).unwrap().contains("event 7") && s.fs.root.read_file(&Cred { uid: 1000, admin: false }, "/var/log/audit.log.1") == Err(FsError::Denied));
+}
+
+/// A program's log goes on beside the damaged one.
+#[test]
+fn a_programs_log_goes_on_after_damage() {
+    let mut s = session("alice");
+    s.exec("become alice 1111");
+    for i in 0..3 { s.applog_append("clock", 7, &std::format!("line {}", i)).unwrap(); }
+    // Everything of alice's is encrypted: what is wrong in it cannot be opened.
+    let p = "/home/alice/Library/Logs/clock.log";
+    let (_, raw) = s.fs.root.read_raw(&Cred::KERNEL, p).unwrap();
+    let d = &mut s.fs.root.device().data;
+    let at = d.windows(40).rposition(|w| w == &raw[..40]).unwrap();
+    d[at..at + 9].fill(0);
+    assert_eq!(s.fs.read_file(&Cred { uid: 1000, admin: false }, p), Err(FsError::Corrupt));
+    s.applog_append("clock", 7, "and on").unwrap();
+    assert!(text(&s.exec("applog show clock")).contains("and on") && s.fs.exists(&Cred::KERNEL, &std::format!("{p}.1")));
+}
+
 #[test]
 fn audit_log_survives_a_power_cut_at_every_write() {
     // A log with a few records, on disk.
@@ -2080,7 +2122,7 @@ fn a_newer_system_goes_into_the_other_slot() {
     part.put("a.man", b"its manifest");
     let key = aurora_crypto::sign::public_of(&SEED);
     let info = BootInfo { slot: Slot::A, trial: false, generation: 3, floor: 3, other: Other::Free, fell_back: false, key };
-    let compat = Compat { abi_major: 1, abi_minor: sysabi::ABI_MINOR as u16, fs_min: 1, fs_max: aurafs::SHARED_VERSION as u16 };
+    let compat = Compat { abi_major: 1, abi_minor: sysabi::ABI_MINOR as u16, fs_min: 1, fs_max: aurafs::VERSION as u16 };
     let image = |g: u64| (0..40_500u32).map(|i| (i as u64 * g) as u8).collect::<Vec<u8>>();
     // The list: 4 as it should be, 5 signed by someone else, 6 for older disks, 8 as it should be, 99 too far ahead.
     let items = [(4, SEED, 1), (5, [77; 32], 1), (6, SEED, 2), (8, SEED, 1), (99, SEED, 1)].map(|(g, seed, oldest)| {

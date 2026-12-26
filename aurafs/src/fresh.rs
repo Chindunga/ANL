@@ -29,6 +29,9 @@ pub(crate) struct Fresh {
     rest: Vec<u8>,
     /// The tag of the block before.
     before: [u8; aurora_crypto::aead::TAG],
+    /// If it gets sums: its stamp, and those of the last block written.
+    stamp: Option<u32>,
+    sums: u64,
     size: u64,
     /// Blocks that become free when this takes the place of the old version.
     old: u64,
@@ -47,7 +50,7 @@ impl Drop for Fresh {
     }
 }
 impl Fresh {
-    fn unit(&self) -> usize { if self.key.is_some() { sealed::BODY } else { BLOCK } }
+    fn unit(&self) -> usize { if self.key.is_some() { sealed::BODY } else if self.stamp.is_some() { checked::BODY } else { BLOCK } }
     fn written(&self) -> u64 { self.extents.iter().map(|e| u64::from(e.len)).sum() }
     pub(crate) fn runs(&self) -> impl Iterator<Item = &Extent> { self.extents.iter().chain(&self.next) }
     pub(crate) fn owner(&self) -> u32 { self.owner }
@@ -55,8 +58,13 @@ impl Fresh {
     pub(crate) fn wants(&self, ino: u32) -> bool { self.made && self.ino == ino }
     pub(crate) fn is_sealed(&self) -> bool { self.key.is_some() }
     /// How long it is as it is stored, when it is complete.
-    fn stored(&self) -> u64 { if self.key.is_none() { self.size } else { self.size + self.written() * aurora_crypto::aead::OVERHEAD as u64 } }
-    fn flags(&self) -> u16 { if self.key.is_some() { F_ENCRYPTED | F_CHUNKED } else { 0 } }
+    fn stored(&self) -> u64 { self.size + self.written() * (BLOCK - self.unit()) as u64 }
+    fn flags(&self) -> u16 { if self.key.is_some() { F_ENCRYPTED | F_CHUNKED } else if self.stamp.is_some() { F_CHECKED } else { 0 } }
+    /// Says in `n` how its contents are stored.
+    fn describe(&self, n: &mut Inode) {
+        n.flags = n.flags & !F_FORM | self.flags();
+        (n.logical_size, n.stamp, n.sums) = (0, self.stamp.unwrap_or(0), self.sums);
+    }
 }
 
 /// What a file at some path is to be, or would be.
@@ -75,16 +83,19 @@ impl<D: BlockDevice> AuraFs<D> {
         let p = self.plan(c, path)?;
         let (ino, made) = match p.ino { Some(i) => (i, false), None => (self.alloc_inode()?, true) };
         let id = self.next_id();
-        let mut f = Self::blank(ino, made, &p);
-        f.leaves = APPEND_LEAVES;
-        f.expect = size.div_ceil(f.unit() as u64);
-        if f.expect > 0 {
-            let need = f.expect.saturating_add(f.leaves);
-            if need > self.count_available(need) { return Err(FsError::NoSpace); }
-            self.charge(f.owner, f.old, f.expect)?;
-        }
+        let mut f = self.blank(ino, made, &p);
+        self.expect(&mut f, size)?;
         self.fresh.insert(id, f);
         Ok(id)
+    }
+    /// It will be this long, if that is known (else 0). Whether there is room.
+    fn expect(&mut self, f: &mut Fresh, size: u64) -> Result<()> {
+        f.leaves = APPEND_LEAVES;
+        f.expect = size.div_ceil(f.unit() as u64);
+        if f.expect == 0 { return Ok(()); }
+        let need = f.expect.saturating_add(f.leaves);
+        if need > self.count_available(need) { return Err(FsError::NoSpace); }
+        self.charge(f.owner, f.old, f.expect)
     }
 
     /// The next bytes of it. After an error it is gone.
@@ -115,8 +126,9 @@ impl<D: BlockDevice> AuraFs<D> {
     /// How many files are being written.
     pub fn being_written(&self) -> usize { self.fresh.len() }
 
-    fn blank(ino: u32, made: bool, p: &Plan) -> Fresh {
-        Fresh { ino, owner: p.owner, made, key: p.key, extents: Vec::new(), next: Vec::new(), rest: Vec::new(), before: sealed::START, size: 0, old: p.old, has: 0, tail: None, leaves: 0, expect: 0 }
+    fn blank(&mut self, ino: u32, made: bool, p: &Plan) -> Fresh {
+        let stamp = (p.key.is_none() && self.sums_files()).then(|| self.new_stamp());
+        Fresh { stamp, sums: 0, ino, owner: p.owner, made, key: p.key, extents: Vec::new(), next: Vec::new(), rest: Vec::new(), before: sealed::START, size: 0, old: p.old, has: 0, tail: None, leaves: 0, expect: 0 }
     }
 
     fn plan(&mut self, c: &Cred, path: &str) -> Result<Plan> {
@@ -182,7 +194,14 @@ impl<D: BlockDevice> AuraFs<D> {
                 f.before = sealed::tag_of(&s)?;
                 s
             }
-            None => f.rest.clone(),
+            None => {
+                let mut b = f.rest.clone();
+                if let Some(stamp) = f.stamp {
+                    f.sums = checked::sums(checked::Of { ino: f.ino, stamp }, number, &b);
+                    b.extend_from_slice(&f.sums.to_le_bytes());
+                }
+                b
+            }
         };
         b[..body.len()].copy_from_slice(&body);
         f.rest.clear();
@@ -241,8 +260,7 @@ impl<D: BlockDevice> AuraFs<D> {
         for b in f.extents.iter().flat_map(|e| e.start..e.start + e.len).skip(f.has as usize) { self.set_bit(b, true); }
         let all = core::mem::take(&mut n.extents);
         let old = if f.has > 0 { Vec::from_iter(f.tail) } else { all };
-        n.flags = n.flags & !(F_ENCRYPTED | F_CHUNKED | F_COMPRESSED) | f.flags();
-        n.logical_size = 0;
+        f.describe(n);
         self.place(f.ino, n, f.extents.clone(), &old, &[], &[], f.stored())
     }
 
@@ -250,7 +268,8 @@ impl<D: BlockDevice> AuraFs<D> {
     fn for_another(&mut self, c: &Cred, f: &Fresh, path: &str) -> Result<Fresh> {
         let id = self.begin(c, path, f.size)?;
         let mut to = self.fresh.remove(&id).ok_or(FsError::NotFound)?;
-        let node = Inode { size: f.stored(), flags: f.flags(), extents: f.extents.clone(), ..Inode::blank(NodeKind::File, Sphere::Private, f.owner, 0, 0) };
+        let mut node = Inode { size: f.stored(), extents: f.extents.clone(), ..Inode::blank(NodeKind::File, Sphere::Private, f.owner, 0, 0) };
+        f.describe(&mut node);
         self.pour(&mut to, &mut Held::of(f.ino, node, f.key))?;
         self.end(&mut to)?;
         Ok(to)
@@ -273,7 +292,7 @@ impl<D: BlockDevice> AuraFs<D> {
     pub(crate) fn rewrite(&mut self, ino: u32, n: &mut Inode, from: Option<&Inode>, more: &[u8]) -> Result<()> {
         if self.sharing.is_some() || from.is_some_and(|o| o.flags & F_ENCRYPTED != 0 && o.flags & F_CHUNKED == 0) { return Err(FsError::Unsupported); }
         let key = self.seal_for(n)?;
-        let mut f = Self::blank(ino, false, &Plan { ino: Some(ino), owner: n.owner, key, old: if from.is_none_or(|o| o.owner == n.owner) { blocks_of(n) } else { 0 } });
+        let mut f = self.blank(ino, false, &Plan { ino: Some(ino), owner: n.owner, key, old: if from.is_none_or(|o| o.owner == n.owner) { blocks_of(n) } else { 0 } });
         f.expect = (from.map_or(0, plain_size) + more.len() as u64).div_ceil(f.unit() as u64);
         let r = (|| {
             if let Some(old) = from { self.pour(&mut f, &mut Held::of(ino, old.clone(), None))?; }
@@ -285,10 +304,33 @@ impl<D: BlockDevice> AuraFs<D> {
         r
     }
 
+    /// Begins to write once more what the file `ino` holds.
+    pub(crate) fn again(&mut self, ino: u32, n: &Inode) -> Result<Fresh> {
+        let key = self.seal_for(n)?;
+        let mut f = self.blank(ino, false, &Plan { ino: Some(ino), owner: n.owner, key, old: blocks_of(n) });
+        self.expect(&mut f, plain_size(n))?;
+        Ok(f)
+    }
+    /// It takes the place of the blocks that `old` has, if the file still has those: else somebody wrote it meanwhile. Its
+    /// date stays.
+    pub(crate) fn take_over(&mut self, mut f: Fresh, old: &Inode) -> Result<()> {
+        self.end(&mut f)?;
+        self.edit(|fs| {
+            let mut n = match fs.inode(f.ino) { Err(FsError::NotFound) => return Ok(()), n => n? };
+            if (&n.extents, n.size) != (&old.extents, old.size) { return Ok(()); }
+            let when = n.mtime;
+            fs.install(&mut n, &f, f.old)?;
+            n.mtime = when;
+            fs.put_inode(f.ino, &n)
+        })
+    }
+
     /// Adds `data` to a file whose blocks are full but for the last, which is copied to a new place.
     pub(crate) fn go_on(&mut self, ino: u32, n: &mut Inode, data: &[u8]) -> Result<()> {
-        let mut f = Self::blank(ino, false, &Plan { ino: Some(ino), owner: n.owner, key: self.seal_for(n)?, old: blocks_of(n) });
+        let key = self.seal_for(n)?;
+        let mut f = self.blank(ino, false, &Plan { ino: Some(ino), owner: n.owner, key, old: blocks_of(n) });
         (f.extents, f.size) = (n.extents.clone(), plain_size(n));
+        if n.flags & F_CHECKED != 0 { (f.stamp, f.sums) = (Some(n.stamp), n.sums); }
         // A sealed last block is opened even when full: it says that it is the last.
         let filled = (n.size % BLOCK as u64) as usize;
         if filled != 0 || f.key.is_some() {
@@ -308,6 +350,11 @@ impl<D: BlockDevice> AuraFs<D> {
                 }
                 let number = u32::try_from(f.written()).map_err(|_| FsError::TooLarge)?;
                 sealed::open(key, sealed::Of { ino, owner: n.owner }, number, f.before, &b)?
+            } else if let Some(stamp) = f.stamp {
+                checked::hold(checked::Of { ino, stamp }, u32::try_from(f.written()).map_err(|_| FsError::TooLarge)?, &mut b)?;
+                if checked::sums_of(&b)? != n.sums { return Err(FsError::Corrupt); }
+                b.truncate(b.len() - checked::SUMS);
+                b
             } else { b };
         }
         f.has = f.written();

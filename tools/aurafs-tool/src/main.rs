@@ -1,5 +1,5 @@
 //! `aurafs` - host tool for AuraFS disk images.
-//!   aurafs mkfs <img> [MiB] [none|lz4|zstd] [v4]  format + seed the standard tree
+//!   aurafs mkfs <img> [MiB] [none|lz4|zstd] [v3|v4]  format + seed the standard tree
 //!   aurafs ls   <img> [path]
 //!   aurafs cat  <img> <path>
 //!   aurafs tree <img> [path]
@@ -163,13 +163,20 @@ fn main() {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
             let disk = RamDisk::new(mib.checked_mul(1024 * 1024 / BLOCK).unwrap_or_else(|| die("image too large")));
             let format = match a.get(5).map(String::as_str) {
-                None | Some("v3") => AuraFs::format_with_compression,
+                None | Some("v5") => AuraFs::format_with_compression,
+                Some("v3") => AuraFs::format_plain,
                 Some("v4") => AuraFs::format_shared,
-                _ => die("format must be v3 or v4"),
+                _ => die("format must be v3, v4 or v5"),
             };
             let mut fs = format(disk, "Aurora Disk", now, now ^ 0xA0A0_5EED, compression)
                 .unwrap_or_else(|e| die(format!("format: {e:?}")));
-            aush::seed::populate(&mut fs, None).unwrap_or_else(|e| die(format!("seed: {e:?}")));
+            let seeded = match a.get(6).map(String::as_str) {
+                None => aush::seed::populate(&mut fs, None),
+                #[cfg(feature = "test-accounts")]
+                Some("accounts") => aush::seed::populate_fixture(&mut fs),
+                _ => die("test accounts need a tool built with --features test-accounts"),
+            };
+            seeded.unwrap_or_else(|e| die(format!("seed: {e:?}")));
             fs.sync().unwrap();
             let u = fs.usage();
             std::fs::write(img, fs.into_device().into_bytes()).unwrap_or_else(|e| die(e));

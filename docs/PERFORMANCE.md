@@ -57,11 +57,9 @@ emulation costs. They are not hardware numbers, and are meaningful only next to 
 | `service` | 1.0 ms | One call to the system service (the session summary) |
 | `file.write` | 553 KB/s | 32 appends of 7000 bytes to a file in the program's own folder (encrypted); 239 KB/s before 2026-12-24. See below |
 | `file.read` | 3.5 GB/s | The same file read through a mapping, every page touched: served from memory |
-| `file.read.cold` | 12 to 24 MB/s | A 512 KiB file of random bytes (so not stored compressed) mapped and every page touched right after `sync drop` emptied the block cache (added 2026-12-24; main suite, `perfbase make`/`read`). Read-ahead brings the 128 blocks in with 9 misses and 12 disk requests (printed as `perfbase read:`). Runs on one machine differ this much with what else the host does; since files are mapped on demand (2026-12-25) it was 12 to 14 MB/s in the four runs so far |
-| `file.part.cold` | 7 to 13 ms | 4000 bytes from the middle of that file after another `sync drop`: opened, read and closed (added 2026-12-25; `perfbase part`). Only the blocks they are in are read and checked. Before, opening read all of it, the 33 ms of a cold read, and that grew with the file |
+| `file.read.cold` | 9 to 24 MB/s | A 512 KiB file of random bytes (so not stored compressed) mapped and every page touched right after `sync drop` emptied the block cache (added 2026-12-24; main suite, `perfbase make`/`read`). Read-ahead brings the 128 blocks in with 9 misses and 12 disk requests (printed as `perfbase read:`). Runs on one machine differ this much with what else the host does; since files are mapped on demand (2026-12-25) it was 12 to 14 MB/s in the four runs so far |
+| `file.part.cold` | 7 to 14 ms | 4000 bytes from the middle of that file after another `sync drop`: opened, read and closed (added 2026-12-25; `perfbase part`). Only the blocks they are in are read and checked. Before, opening read all of it, the 33 ms of a cold read, and that grew with the file |
 | `file.read.warm` | 24 MB/s | The same mapping again, every block cached. The file is in the program's private folder, so this is mostly decryption (XChaCha20-Poly1305 in software, on QEMU's emulated CPU), not the cache: the disk adds about 12 ms of the cold read's 33. The emulated CPU sets this speed: run directly on the build machine, the same code opens 4 KiB blocks at 330 MB/s without and about 600 MB/s with vector instructions (2026-12-25) |
-
-`file.read` above times only touching pages that `mmap` had already filled, so it is memory speed; `file.read.warm` includes the read.
 | `file.copy` | 2.4 to 5.0 MB/s | That 224 KB file copied whole four times, each copy written and committed to the disk (added 2026-12-23; emulated storage varies about 2x between runs) |
 | `file.sync` | 11 ms | `sync` after a 4000-byte save, every volume flushed to its disk, median of 9 (added 2026-12-23) |
 | `reclaim` | 1.6 to 4 µs per page | 8 MiB of touched memory given back with `munmap`, 1 to 2.5 GB/s; was 34 µs per page (added 2026-12-23, see below) |
@@ -78,6 +76,11 @@ emulation costs. They are not hardware numbers, and are meaningful only next to 
 | `mixed.read.busy` | 6.3 ms | The same read while another process saves 4000-byte files without pause (median of 40). 8.8 ms until 2026-12-25: waiting reads are now served right after each write and between the slow phases of a pass, instead of in the next pass; what is left is the write under way |
 | `mixed.read.worst` | 10 to 17 ms | The slowest of those 40 |
 | `mixed.write` | 332 KB/s | What the writer stored meanwhile |
+
+`file.read` above times only touching pages that `mmap` had already filled, so it is memory speed; `file.read.warm` includes the read.
+
+The files of `perfbase` are private: their seal is what is checked. The sums in plain files (AuraFS format 5) cost 0.17 ms for each MB read: from memory,
+on the build machine, a 16 MB file is read at 2.2 GB/s instead of 3.5. Writing takes the same time as before (2026-12-26).
 
 ## What the measurements changed
 

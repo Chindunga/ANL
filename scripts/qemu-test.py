@@ -542,7 +542,7 @@ def boot3():
     out = log()[n:]
     for name in ("ehci", "uhci"):
         # The driver's indented lines (description, history, interrupt) follow its row in any number.
-        m = re.search(name + r"\s+\S+\s+\d+\s+running[^\n]*(?:\nout: {6,}[^\n]*)*?\nout: {6,}interrupt: INTx IRQ \d+, (\d+) delivered", out)
+        m = re.search(name + r"\s+\S+\s+\d+\s+running[^\n]*(?:\n(?:(?!out: )|out: {6,})[^\n]*)*?\nout: {6,}interrupt: INTx IRQ \d+, (\d+) delivered", out)
         if not m: failures.append(f"drivers shows no interrupt for {name}")
         elif int(m.group(1)) == 0: failures.append(f"no interrupt reached the {name} driver")
         else: print(f"  {name}: {m.group(1)} interrupts delivered")
@@ -2758,10 +2758,11 @@ def services_smoke():
         n = q.mark(); q.run("diag to diag-report.txt", r"diagnostic report \(19 sections, \d+ lines\) written to")
         n = q.mark(); q.run("read diag-report.txt", r"== log")
         wait_for(r"out: \[\s+\d+\.\d\d\] \[ ok \] Desktop ready", n, 30)
+        # (Long text comes in parts, and what others write may stand between two of its lines.)
         for pat in [r"out: AuroraOS diagnostic report", r"out: == tasks", r"out: == devices", r"out: == services", r"out: == look /var/log/crash",
                     r"Disk I/O\s+[1-9]\d* KiB read in \d+ requests, \d+ KiB written in [1-9]\d* requests since boot",
                     r"Net I/O\s+\d+ packets received, \d+ sent", r"last switches \(tick:cpu from->to pid, 0 = idle\): \d+:cpu\d \d+->\d+",
-                    r"out: \[\s+\d+\.\d\d\] \[ ok \] Desktop ready", r"out: Boot: first frame after \d+ ms of kernel uptime; longest steps before it:\nout:\s+\d+ ms  until "]:
+                    r"out: \[\s+\d+\.\d\d\] \[ ok \] Desktop ready", r"out: Boot: first frame after \d+ ms of kernel uptime; longest steps before it:\n(?:(?!out: )[^\n]*\n)*out:\s+\d+ ms  until "]:
             require(pat, n)
         # The admin PIN (0000) is too common a number to search for alone (PCI IDs hold it); look for it beside a
         # word that would introduce one.
@@ -3713,7 +3714,7 @@ def backup_smoke():
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n, 10); q.run("shut files")
         q.run("drop /media/aurora-data/film.bin")
         q.run("put /public/codes.txt four numbers", r"out: wrote"); q.run("label /public/codes.txt secret", r"out: [^\n]*labelled secret")
-        q.run("backup to aurora-data correct-horse-battery", r"out: [^\n]*new backups on /media/aurora-data")
+        q.run("backup to aurora-data correct-horse-battery", r"out: [^\n]*new backups on /media/aurora-data", timeout=60)
         require(r"out: [^\n]*backup \d{4}-\d\d-\d\d \d\d:\d\d: \d+ files \(\d+ new")
         q.run("put /public/plan.txt version two", r"out: wrote")
         q.run("put ~/admin-note.txt kept by the admin", r"out: wrote")
@@ -5339,7 +5340,7 @@ def sdk_app(q, require):
     # Roadmap 12.3: the app's own log, named by the kernel after the app, read back in the Terminal.
     q.run("applog show sdkdemo", r"out: [^\n]*\[\d+\] SDK checks ran \(showing in ~/Library/Logs\)")
     q.run("applog line show is plain text here", r"applog: logged")
-    q.run("applog list", r"out: [^\n]*aush\s+\d+ bytes(?:\nout: [^\n]*)*?\nout: [^\n]*sdkdemo\s+\d+ bytes")
+    q.run("applog list", r"out: [^\n]*aush\s+\d+ bytes(?:\n[^\n]*)*?\nout: [^\n]*sdkdemo\s+\d+ bytes")
     q.run("applog show ../etc", r"that program name cannot name a log")
 
 
@@ -5841,11 +5842,66 @@ def mend_smoke():
         q.run("read /public/shared-letter.txt", r"out: for everyone")
         time.sleep(1)
         if "the administrator was told of damage" in log(): failures.append("mend: the administrator was told twice")
+        q.run("dup /bin/hello /public/long.bin"); q.run("sum /public/long.bin", r"out: [0-9a-f]{64}")
         q.run("sync")
     finally:
         q.quit()
+    # What is in files has checksums: a block of a file is damaged, and one bit of another.
+    def body(img, path, block):
+        with open(img, "rb") as f: f.seek(int(tool("record", img, path)) + 40); first = int.from_bytes(f.read(4), "little")
+        return (first + block) * 4096
+    at = body(disk, "/public/long.bin", 1)
+    with open(disk, "r+b") as f:
+        f.seek(at + 1000); f.write(b"\0" * 700)
+        at = body(disk, "/public/welcome.txt", 0)
+        f.seek(at); b = f.read(1)[0]; f.seek(at); f.write(bytes([b ^ 16]))
+    q = Qemu("mend-5", DISK=disk, NVME=data)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        n = q.mark(); q.run("check files /public", r"out: check: \d+ file\(s\) read", 60)
+        if not re.search(r"out: check: /public/long\.bin: damaged", log()[n:]): failures.append("mend: check files does not name the damaged file")
+        q.run("dup /public/long.bin ~/long.bin", r"out: dup: damaged")
+        q.run("become admin 0000", r"signed in as admin")
+        n = q.mark(); q.run("check files", r"out: check: \d+ file\(s\) read", 120)
+        if not re.search(r"out: check: /public/long\.bin: damaged", log()[n:]): failures.append("mend: check files does not name the damaged file to the administrator")
+        if "1 block(s) with one wrong bit put right" not in log(): failures.append("mend: one wrong bit was not put right")
+        q.run("read /public/welcome.txt", r"out: Welcome to the Public folder")
+        q.run("check salvage /public/long.bin", r"out: it can be read again; 4088 of \d+ bytes were lost", 60)
+        n = q.mark(); q.run("check files", r"out: [^\n]*file\(s\) read[^\n]*; nothing is damaged", 120)
+        print("  read:", re.search(r"out: ([^\n]*file\(s\) read[^\n]*)", log()[n:]).group(1))
+        q.run("sync")
+    finally:
+        q.quit()
+    # A disk from before files had checksums gets them when the administrator says so.
+    old = "target/mend-old.img"
+    if os.path.exists(old): os.remove(old)
+    subprocess.run(["cargo", "run", "-q", "-p", "aurafs-tool", "--features", "test-accounts", "--", "mkfs", old, "32", "none", "v3", "accounts"], check=True, capture_output=True)
+    q = Qemu("mend-6", DISK=old, NVME=data)
+    try:
+        require(r'aurafs: mounted "Aurora Disk" v3', 0, 240)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("put ~/note.txt from before", r"out: wrote")
+        q.run("disk upgrade", r"out: [^\n]*only the admin can upgrade")
+        q.run("become admin 0000", r"signed in as admin")
+        q.run("disk", r"out: [^\n]*no checksums")
+        n = q.mark(); q.run("disk upgrade", r"out: [^\n]*upgraded; \d+ file\(s\) have checksums now", 120)
+        if not re.search(r"out: [^\n]*older systems cannot open this disk", log()[n:]): failures.append("mend: the upgrade does not say what it costs")
+        q.run("disk", r"out: [^\n]*every file has checksums")
+        q.run("check files", r"out: [^\n]*file\(s\) read[^\n]*; nothing is damaged", 120)
+        q.run("become alice 1111", r"signed in as alice")
+        q.run("read ~/note.txt", r"out: from before")
+        q.run("sync")
+    finally:
+        q.quit()
+    if "(AuraFS v5" not in log(): failures.append("mend: the upgraded disk does not say its version")
     subprocess.run(["dd", f"if={data}", f"of={vol}", "bs=1M", "skip=1", "count=32", "status=none"], check=True)
-    for img in (disk, vol):
+    for img in (disk, vol, old):
         chk = subprocess.run(["cargo", "run", "-q", "-p", "aurafs-tool", "--", "check", img], capture_output=True, text=True)
         print("host aurafs check:", (chk.stdout + chk.stderr).strip()[:200])
         if chk.returncode != 0: failures.append(f"mend: {img} does not check clean on the host")

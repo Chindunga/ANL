@@ -505,13 +505,17 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             if !self.fs.exists(&c, d) { self.fs.make_dir(&c, d).map_err(|e| String::from(e.as_str()))?; }
         }
         let path = self.applog_path(&app);
-        if self.fs.stat(&c, &path).map_or(0, |s| s.size) >= Self::APPLOG_FILE_MAX as u64 {
+        let aside = |fs: &mut vfs::Vfs<D>| {
             let old = format!("{}.1", path);
-            if self.fs.exists(&c, &old) { let _ = self.fs.remove(&c, &old); }
-            self.fs.rename(&c, &path, &old).map_err(|e| String::from(e.as_str()))?;
-        }
+            if fs.exists(&c, &old) { let _ = fs.remove(&c, &old); }
+            fs.rename(&c, &path, &old).map_err(|e| String::from(e.as_str()))
+        };
+        if self.fs.stat(&c, &path).map_or(0, |s| s.size) >= Self::APPLOG_FILE_MAX as u64 { aside(&mut self.fs)?; }
         let line = format!("{} {} [{}] {}\n", self.host.clock_text(), self.host.uptime_ms(), pid, text);
-        self.fs.write_file(&c, &path, line.as_bytes(), true).map_err(|e| String::from(e.as_str()))
+        // Nothing can be added to one with a damaged end.
+        let mut r = self.fs.write_file(&c, &path, line.as_bytes(), true);
+        if r == Err(FsError::Corrupt) { aside(&mut self.fs)?; r = self.fs.write_file(&c, &path, line.as_bytes(), true); }
+        r.map_err(|e| String::from(e.as_str()))
     }
 
     /// `applog [line] <text>` (as the shell; `line` lets a text start with `show` or `list`), `applog show <app> [n]` (the newest n lines, 20 by default), `applog list`.
@@ -1581,20 +1585,14 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 show(out, "system disk", h);
                 for (dev, d) in self.fs.disks.iter_mut() { let h = d.health(); show(out, dev, h); }
             }
-            // An older volume seals each private file as one, so every append rewrites it. The newer form is
-            // opt-in there because an older kernel, such as the one in the other boot slot, cannot read it.
-            DISK if a.first() == Some(&"upgrade") => {
-                let out = &mut r.lines;
-                if self.fs.root.sealed_by_block() { out.push(format!("{}private files are already sealed block by block", style::OK)); return; }
-                match self.fs.root.seal_by_block(&c) {
-                    Ok(()) => {
-                        out.push(format!("{}private files are now sealed block by block, each when it is next written", style::OK));
-                        out.push(format!("{}  older kernels cannot read the files written from now on", style::DIM));
-                    }
-                    Err(FsError::Denied) => out.push(err(name, "only the admin can upgrade the disk")),
-                    Err(e) => out.push(err(name, e.as_str())),
-                }
-            }
+            // Files on an older volume have no checksums, and each private one is sealed as one, so every append rewrites it.
+            // It is not done unasked because an older system, such as the one in the other boot slot, cannot open the disk then.
+            DISK if a.first() == Some(&"upgrade") => self.disk_upgrade(name, r),
+            CHECK if a.first() == Some(&"salvage") => match a.get(1) {
+                Some(p) => self.check_salvage(name, p, r),
+                None => r.lines.push(err(name, "usage: check salvage <file>")),
+            },
+            CHECK if a.first() == Some(&"files") => self.check_files(name, a.get(1).copied().unwrap_or("/"), r),
             DISK if a.first() == Some(&"scrub") => {
                 let out = &mut r.lines;
                 match self.fs.root.scrub_free(&c) {
@@ -1739,7 +1737,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             }
             SYS => {
                 for (k, v) in self.host.sys() { out.push(format!("  {:<10}{}", k, v)); }
-                out.push(format!("  {:<10}AuraFS v{} \"{}\", mount #{}", "volume", aurafs::VERSION, self.fs.label(), self.fs.mounts()));
+                out.push(format!("  {:<10}AuraFS v{} \"{}\", mount #{}", "volume", self.fs.root.version(), self.fs.label(), self.fs.mounts()));
                 out.push(format!("  {:<10}{}", "uptime", fmt_uptime(self.host.uptime_ms())));
             }
             MEM => {
@@ -1770,12 +1768,17 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             DISK => {
                 let u = self.fs.usage();
                 let bs = aurafs::BLOCK as u64;
-                out.push(format!("{}{}  (AuraFS v{}, serial {:08x})", style::HEAD, self.fs.label(), aurafs::VERSION, self.fs.serial()));
+                out.push(format!("{}{}  (AuraFS v{}, serial {:08x})", style::HEAD, self.fs.label(), self.fs.root.version(), self.fs.serial()));
                 out.push(format!("  size     {}", human(u.blocks * bs)));
                 out.push(format!("  used     {}", human((u.blocks - u.free_blocks) * bs)));
                 out.push(format!("  free     {}", human(u.free_blocks * bs)));
                 out.push(format!("  inodes   {} of {} free", u.free_inodes, u.inodes));
                 out.push(format!("  mounts   {}", self.fs.mounts()));
+                out.push(format!("  contents {}", match (self.fs.root.sums_files(), self.fs.root.without_sums()) {
+                    (true, 0) => String::from("every file has checksums"),
+                    (true, n) => format!("checksums, but for {n} file(s) from before (`disk upgrade`)"),
+                    _ => String::from("no checksums (`disk upgrade` adds them)"),
+                }));
                 for m in self.fs.visible(&c) {
                     let (t, f) = m.vol.capacity();
                     out.push(format!("{}{}  ({}, {})", style::HEAD, m.vol.label(), m.vol.fs_name(), m.point()));
@@ -2416,7 +2419,7 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
         let mut v = self.host.sys();
         let u = self.fs.usage();
         let bs = aurafs::BLOCK as u64;
-        v.push((String::from("Volume"), format!("{} (AuraFS v{}), mount #{}", self.fs.label(), aurafs::VERSION, self.fs.mounts())));
+        v.push((String::from("Volume"), format!("{} (AuraFS v{}), mount #{}", self.fs.label(), self.fs.root.version(), self.fs.mounts())));
         v.push((String::from("Storage"), format!("{} free of {}", human(u.free_blocks * bs), human(u.blocks * bs))));
         let m = self.host.mem();
         v.push((String::from("Memory"), format!("{} heap in use, {} usable", human(m.heap_used), human(m.phys))));

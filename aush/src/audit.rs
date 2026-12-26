@@ -102,15 +102,23 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         self.audit = State { key: Some(key), next, prev, sealed: sealed.unwrap_or_default(), first: None, denials: (0, 0, 0), lost: 0 };
     }
 
-    /// Starts a new log. Its first key is sealed to the admin's escrow key, so there must be one.
-    fn audit_start(&mut self) -> bool {
-        let Some(p) = self.admin_public() else { return false };
-        if self.fs.root.stat(&Cred::KERNEL, LOG).is_ok() || self.fs.root.stat(&Cred::KERNEL, KEY).is_ok() { return false; }
+    /// Starts a new log, and answers its first event. Its first key is sealed to the admin's escrow key, so there must be one.
+    fn audit_start(&mut self) -> Option<String> {
+        let p = self.admin_public()?;
+        let (k, fs) = (&Cred::KERNEL, &mut self.fs.root);
+        // One whose key is lost cannot be added to. It stays beside the new one.
+        let mut first = String::from("audit log started");
+        if fs.stat(k, KEY).is_ok() { fs.remove(k, KEY).ok()?; first.push_str("; the key of the one before was damaged"); }
+        if fs.stat(k, LOG).is_ok() {
+            let old = (1..).map(|n| format!("{LOG}.{n}")).find(|p| fs.stat(k, p).is_err())?;
+            fs.rename(k, LOG, &old).ok()?;
+            first = format!("audit log started; the one before is {old}, and its key is lost");
+        }
         let mut k: [u8; 32] = aurora_crypto::rng::bytes();
         self.audit = State { key: Some(k), next: 0, prev: [0; 32], sealed: sealbox::seal(&p, AAD, &k), first: Some(k), denials: (0, 0, 0), lost: 0 };
         k.iter_mut().for_each(|b| unsafe { core::ptr::write_volatile(b, 0) });
-        if self.audit_save().is_err() { self.audit.key = None; return false; }
-        true
+        if self.audit_save().is_err() { self.audit.key = None; return None; }
+        Some(first)
     }
 
     fn audit_save(&mut self) -> Result<(), FsError> {
@@ -128,7 +136,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 
     /// Records an event. `user` defaults to the signed-in account.
     pub fn audit(&mut self, user: Option<&str>, event: &str) {
-        if self.audit.key.is_none() && self.audit_start() { self.audit(Some("kernel"), "audit log started"); }
+        if self.audit.key.is_none() { if let Some(first) = self.audit_start() { self.audit(Some("kernel"), &first); } }
         if self.audit.key.is_none() { return; }
         // Events lost before this one are recorded first, as one record with their number.
         if self.audit.lost > 0 {
@@ -149,7 +157,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let (n, time) = (self.audit.next, self.host.epoch());
         let tag = tag_of(&k, &self.audit.prev, n, time, user, event);
         let line = format!("{}\t{}\t{}\t{}\t{}\n", n, time, user, event, hex(&tag));
-        let r = if self.fs.root.stat(&Cred::KERNEL, LOG).is_ok() { self.fs.root.write_file(&Cred::KERNEL, LOG, line.as_bytes(), true) }
+        let r = if self.fs.root.stat(&Cred::KERNEL, LOG).is_ok() { self.fs.root.log(LOG, line.as_bytes()) }
             else { self.fs.root.provision_file(LOG, aurafs::SYSTEM_UID, Sphere::Private, NodeKind::File, line.as_bytes()) };
         if r.is_err() { return false; }
         // The old key is gone once the new one is saved.
@@ -205,7 +213,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 for l in &lines[lines.len().saturating_sub(want)..] {
                     match parse(l) {
                         Some(r) => out.push(format!("{:>6}  {:<16}  {:<10} {}", r.n, crate::backup::when(r.time, zone), r.user, r.event)),
-                        None => out.push(format!("{}  (not a record) {}", style::DIM, l)),
+                        None => out.push(format!("{}  (not a record) {}", style::DIM, l.chars().take(60).collect::<String>())),
                     }
                 }
                 if self.audit.lost > 0 { out.push(format!("{}{} newer event(s) could not be written (disk full or write error)", style::ERR, self.audit.lost)); }

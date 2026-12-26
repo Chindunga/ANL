@@ -8,8 +8,8 @@ in the ring-3 file-system service (`fsd`) and are in `vfs/src/`.
 
 | Role | File systems | Why |
 |---|---|---|
-| System volume (installation target) | AuraFS v3 only | Owners, spheres, per-file encryption, journal and the System Integrity rules exist only there. The installer formats v3 |
-| Second internal disk | AuraFS v3, AuraFS v4 (snapshots), either inside full-disk encryption (`fde`) | Same reasons; v4 is opt-in, for snapshots and reflinks |
+| System volume (installation target) | AuraFS v5 (v3 on disks from before 2026-12-26, until `disk upgrade`) | Owners, spheres, per-file encryption, journal and the System Integrity rules exist only there. The installer formats v3 |
+| Second internal disk | AuraFS v5 or v3, AuraFS v4 (snapshots), either inside full-disk encryption (`fde`) | Same reasons; v4 is opt-in, for snapshots and reflinks |
 | Removable and foreign media | FAT12/16/32, exFAT, ext4 (read and write); ext2/ext3, NTFS, ISO 9660, APFS (read only) | Exchange with other systems. Mounted under `/media/<name>`, admin-only until shared |
 | Recognised but not opened | HFS+, XFS, Btrfs, Linux swap, unknown partition types | Named in `volumes` so the person knows what the disk holds; never mounted |
 
@@ -17,7 +17,7 @@ in the ring-3 file-system service (`fsd`) and are in `vfs/src/`.
 
 Y = yes, R = read only, – = not supported (the operation fails cleanly, see below).
 
-| | AuraFS v3 | AuraFS v4 | FAT12/16/32 | exFAT | ext4 | ext2, ext3 | NTFS | ISO 9660 | APFS |
+| | AuraFS v5, v3 | AuraFS v4 | FAT12/16/32 | exFAT | ext4 | ext2, ext3 | NTFS | ISO 9660 | APFS |
 |---|---|---|---|---|---|---|---|---|---|
 | Read files and folders | Y | Y | Y | Y | Y | Y | Y | Y | Y |
 | Create, change, rename, delete | Y | Y | Y | Y | Y | R | R | R | R |
@@ -64,7 +64,7 @@ Notes:
   shorter), and what is added to a file at one time.
 - NTFS files that are compressed or encrypted, and APFS files that are compressed, cannot be read; the rest of the
   volume can.
-- AuraFS v4 drops access lists, extended attributes and quotas, which v3 has. See AURAFS.md, "Feature interplay".
+- AuraFS v4 drops access lists, extended attributes and quotas, which v3 and v5 have. See AURAFS.md, "Feature interplay".
 
 ## Unsupported operations: one rule
 

@@ -391,7 +391,7 @@ held in a sorted table and resolved by binary search; dispatch is a single
 | `0x41` | `mem` | `free` | - | memory in use and available |
 | `0x42` | `up` | `uptime` | - | time since boot |
 | `0x43` | `time` | `date` | - | local date and time |
-| `0x44` | `disk` | `df` | - | usage of AuraFS and of every disk under /media you may use |
+| `0x44` | `disk` | `df` | `[scrub \| trim \| upgrade]` | usage of AuraFS and of every disk under /media you may use; `upgrade` gives a disk from before the newest format, with checksums in files (admin) |
 | `0x45` | `log` | `dmesg` | - | kernel boot log |
 | `0x46` | `sync` | - | - | flush every volume to disk |
 | `0x47` | `restart` | `reboot` | - | sync disks and reboot |
@@ -412,7 +412,7 @@ held in a sorted table and resolved by binary search; dispatch is a single
 | `0x73` | `net` | `ip` | `[ping\|dns\|udp\|get\|serve ...]` | interface and DHCP lease; `net ping <ip>`, `net dns <name>`, `net udp <ip> <port> <text>`, `net get <ip> <port> <path>`; `net serve [port\|stop]` serves `/public` read-only over HTTP (admin only) |
 | `0x74` | `power` | `poweroff` | `[off\|sleep [s]\|schedule\|status]` | `power` / `power off`: sync and power off (S5, admin only). `power sleep 30`: suspend to RAM (S3) and wake on the RTC alarm 30 s later (any user). `power schedule sleep 23:00 wake 07:00`: daily schedule in `/etc/aura/power` (admin only; `power schedule off` removes it). `power status`: S3 support and sleep history |
 | `0x75` | `cpu` | `lscpu` | - | processor model, features and cores |
-| `0x76` | `check` | `fsck` | - | verify the volume and its journal, and every disk under /media you may use |
+| `0x76` | `check` | `fsck` | `[repair \| files [folder] \| salvage <file>]` | verify the volume and its journal, and every disk under /media you may use; `repair` fixes what it can (admin); `files` reads all files and names damaged ones; `salvage` makes one readable again |
 | `0x77` | `eject` | `umount` | `<volume>` | sync and detach a disk under /media |
 | `0x78` | `grant` | - | `<volume> everyone\|admin\|<user>` | admin only: who may use a disk under /media (remembered per disk) |
 | `0x79` | `drivers` | `lsmod` | - | user-mode drivers: device, pid, state, restarts, and where they were installed from |

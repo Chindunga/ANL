@@ -199,9 +199,11 @@ mod tests {
     const ALICE: Cred = Cred { uid: 1000, admin: false };
 
     /// The disk of a machine with accounts, and where records are on it.
-    fn disk() -> Vec<u8> {
+    fn disk() -> Vec<u8> { filled(AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap()) }
+    /// One of a format in which files have no checksums.
+    fn plain() -> Vec<u8> { filled(AuraFs::format_plain(RamDisk::new(4096), "Aurora Disk", 1, 1, aurafs::Compression::None).unwrap()) }
+    fn filled(mut fs: AuraFs<RamDisk>) -> Vec<u8> {
         users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
-        let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
         seed::populate_fixture(&mut fs).unwrap();
         for p in ["/bin/tool", "/System/Library/Packages/a.aap"] { seed::put_file(&mut fs, p, b"program").unwrap(); }
         fs.sync().unwrap();
@@ -336,11 +338,12 @@ mod tests {
     }
 
     #[test]
-    fn the_list_of_accounts_has_a_copy() {
+    fn the_list_of_accounts_has_a_copy() { for d in [plain(), disk()] { a_copy_of(d); } }
+    fn a_copy_of(disk: Vec<u8>) {
         let k = Cred::KERNEL;
         let body = |fs: &mut AuraFs<RamDisk>, p: &str| fs.read_file(&k, p).map(|b| String::from_utf8(b).unwrap());
         // The first start after an update makes it, and nobody is told of that.
-        let mut fs = mount(disk());
+        let mut fs = mount(disk);
         assert!(at_start(&mut fs, "now").said.is_empty() && !news(&mut fs));
         let list = body(&mut fs, seed::USERS).unwrap();
         assert!(body(&mut fs, COPY).unwrap().ends_with(&list));
@@ -362,9 +365,9 @@ mod tests {
             let mut s = Session::new_locked(fs, MockHost);
             Provider::sign_in(&mut s, "alice", "1111").unwrap();
         };
-        // One wrong letter in it, which only the copy tells.
+        // One wrong letter in it, which without checksums only the copy tells. (Of two bits: one is put right with them.)
         let mut d = good.clone();
-        for at in at_disk(&d) { let i = at + list.find("$").unwrap() + 40; d[i] = if d[i] == b'a' { b'b' } else { b'a' }; }
+        for at in at_disk(&d) { d[at + list.find("$").unwrap() + 40] ^= 5; }
         restored(mount(d), "a wrong letter");
         // The whole block gone, or the record, or the entry.
         let mut d = good.clone();

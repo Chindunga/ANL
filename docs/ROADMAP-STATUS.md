@@ -967,7 +967,13 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   their owners back, and tells an administrator (`aush/src/mended.rs`). `owner` gives a file to somebody. Host tests:
   12 chosen kinds of damage and 40,000 random ones, after which no account may read more than before and all that was not
   damaged is as it was. QEMU: `mend`. The list of accounts, without which nobody could sign in, has a copy with a digest
-  now. Open: checksums of what is in files.
+  now.
+- **Checksums of what is in files (2026-12-26).** Every block of a plain file on AuraFS ends in two CRC-32C that name the file, the place
+  and the version ([ADR 0012](adr/0012-aurafs-sums-in-files.md)). Damaged contents, blocks in the wrong place and lost writes are errors
+  and no longer data; one wrong bit is put right. That is volume version 5: new disks have it, `disk upgrade` gives it to
+  others. `check files` names damaged files, `check salvage` makes one readable again. Repairs use the sums to tell whose a block is.
+  Host tests: every form of file with damage in every place, 500 lost writes, a cut at the writes of the upgrade, random damage to tables and contents
+  (`any_damage`). QEMU: `mend`. Open: reading all files by itself now and then, sums on version 4.
 - **Long files in parts, on AuraFS (2026-12-26).** A file was read and written whole in the kernel's memory, so `cat` on a
   file of a few MiB could stop the machine (seen in QEMU). AuraFS now writes files in parts as it reads them
   ([ADR 0009](adr/0009-aurafs-files-in-parts.md)): 64 MiB in less than 6 MiB of memory, and still the old file or the

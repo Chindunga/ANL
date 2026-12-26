@@ -1,4 +1,5 @@
-//! Long work in small steps: copies, moves to another volume, deleting folders, backups, restoring and checking them. The call that asks
+//! Long work in small steps: copies, moves to another volume, deleting folders, backups, restoring and checking them,
+//! reading all files, and giving old ones their checksums. The call that asks
 //! for it does the first of them and, if that was not all, answers with `Run::later`; the rest is done by `jobs_pass`,
 //! which the host calls again and again, and which gives the call's lines at the end. So a long copy holds up the
 //! program that waits for it and nobody else.
@@ -8,7 +9,10 @@ use alloc::boxed::Box;
 /// How long one pass goes on. (The time comes in steps of 10 ms.)
 const SLICE_MS: u64 = 20;
 
-pub(crate) enum Work { Copy(vfs::Copying), Backup(Box<backup::Running>), Restore(Box<backup::Restore>), Verify(Box<backup::Verify>) }
+pub(crate) enum Work { Copy(vfs::Copying), Backup(Box<backup::Running>), Restore(Box<backup::Restore>), Verify(Box<backup::Verify>), Read(Box<Reading>), Upgrade(aurafs::Summing), Salvage(aurafs::Salvage) }
+
+/// `check files`: what is read, and how many blocks had been put right before.
+pub(crate) struct Reading { all: vfs::Reading, healed: u32 }
 
 pub(crate) struct Job {
     n: u32,
@@ -70,6 +74,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             Work::Backup(b) => self.backup_step(b, j.stop.as_deref()),
             Work::Restore(b) => self.restore_step(b, j.stop.as_deref()),
             Work::Verify(b) => self.verify_step(b, j.stop.as_deref()),
+            Work::Read(k) => self.read_step(&j.c, k, j.stop.as_deref()),
+            Work::Upgrade(k) => self.upgrade_step(k, j.stop.as_deref()),
+            Work::Salvage(k) => self.salvage_step(k, j.stop.as_deref()),
         };
         let Some(end) = end else { self.jobs.insert(i, j); return None };
         match end { Ok(Some(l)) => j.lines.push(format!("{}{}", style::OK, l)), Ok(None) => {} Err(all) => for l in all { j.lines.push(err(&j.name, l)); } }
@@ -89,6 +96,91 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             Err(e) => Err(alloc::vec![match stop.take() { Some(why) => why, None if k.many() => format!("{}: {}", self.pretty(&k.at), e.as_str()), None => String::from(e.as_str()) }]),
             _ => Ok(None),
         })
+    }
+
+    /// `check files [folder]`: reads all the caller may read there, and says what is damaged.
+    pub(crate) fn check_files(&mut self, name: &str, path: &str, r: &mut Run) {
+        let (c, p) = (self.cred(), self.abs(path));
+        let all = match vfs::Reading::below(&mut self.fs, &c, &p) { Ok(k) => k, Err(e) => { r.lines.push(err(name, e.as_str())); return; } };
+        // From the disk, not from memory. (Everybody's next reads take longer for it.)
+        if c.admin && self.fs.sync_all().is_ok() { self.fs.root.device().drop_cache(); }
+        let healed = self.fs.root.healed();
+        self.job_start(name, Work::Read(Box::new(Reading { all, healed })), r);
+    }
+    fn read_step(&mut self, c: &Cred, k: &mut Reading, stop: Option<&str>) -> Option<Result<Option<String>, Vec<String>>> {
+        // (What is above the caller's clearance is not named either.)
+        if let Some(p) = k.all.next().map(String::from) { if !self.mac_allows(c, &p, false) { k.all.skip(); } }
+        if stop.is_none() && !k.all.step(&mut self.fs) { return None; }
+        k.all.stop(&mut self.fs);
+        let (all, mut lines) = (&k.all, Vec::new());
+        const SHOWN: usize = 20;
+        for (p, e) in all.bad.iter().take(SHOWN) { lines.push(format!("{}: {}", self.pretty(p), e.as_str())); }
+        if all.bad.len() > SHOWN { lines.push(format!("and {} more", all.bad.len() - SHOWN)); }
+        if !all.bad.is_empty() && self.backup.configured() { lines.push(String::from("a backup may have them as they were: `backup restore <file>`")); }
+        if all.bad.iter().any(|(_, e)| *e == FsError::Corrupt) { lines.push(String::from("`check salvage <file>` makes one readable, with zeros for what is lost")); }
+        let mut read = format!("{} file(s) read, {}", all.files, human(all.bytes));
+        if all.locked > 0 { read.push_str(&format!("; {} encrypted one(s) of people who are not signed in were not", all.locked)); }
+        let healed = self.fs.root.healed().saturating_sub(k.healed);
+        if healed > 0 { read.push_str(&format!("; {healed} block(s) with one wrong bit put right")); }
+        let older = self.fs.root.without_sums();
+        if older > 0 { read.push_str(&format!("; {older} file(s) from before have no checksums (`disk upgrade` adds them)")); }
+        else if !self.fs.root.sums_files() { read.push_str("; this disk has no checksums for what is in files (`disk upgrade` adds them)"); }
+        if let Some(why) = stop { lines.push(format!("{why} after {read}")); }
+        else if !lines.is_empty() { lines.push(read); }
+        else { return Some(Ok(Some(if all.files > 0 { format!("{read}; nothing is damaged") } else { read }))); }
+        Some(Err(lines))
+    }
+
+    /// `check salvage <file>`: a damaged file can be read again, with zeros for what is lost.
+    pub(crate) fn check_salvage(&mut self, name: &str, path: &str, r: &mut Run) {
+        let (c, p) = (self.cred(), self.abs(path));
+        if !self.mac_allows(&c, &p, true) { r.lines.push(err(name, "above your clearance")); return; }
+        match self.fs.salvage(&c, &p, 0) {
+            Ok(k) => self.job_start(name, Work::Salvage(k), r),
+            Err(FsError::Unsupported) => r.lines.push(err(name, "only files on the system disk can be salvaged, and not those sealed as one before `disk upgrade`")),
+            Err(e) => r.lines.push(err(name, e.as_str())),
+        }
+    }
+    fn salvage_step(&mut self, k: &mut aurafs::Salvage, stop: Option<&str>) -> Option<Result<Option<String>, Vec<String>>> {
+        if let Some(why) = stop { self.fs.root.salvage_stop(k); return Some(Err(alloc::vec![format!("{why}; the file is as it was")])); }
+        match self.fs.root.salvage_step(k) {
+            Ok(false) => None,
+            Ok(true) if k.lost == 0 => Some(Ok(Some(String::from("nothing in it is damaged; it stays as it is")))),
+            Ok(true) => Some(Ok(Some(format!("it can be read again; {} of {} bytes were lost and are zeros now", k.lost, k.size)))),
+            Err(e) => Some(Err(alloc::vec![String::from(e.as_str())])),
+        }
+    }
+
+    /// `disk upgrade`: the system disk gets the newer format, and all its files their checksums.
+    pub(crate) fn disk_upgrade(&mut self, name: &str, r: &mut Run) {
+        let c = self.cred();
+        if self.fs.root.sums_files() && self.fs.root.without_sums() == 0 { r.lines.push(format!("{}this disk has the newest format, and all files have their checksums", style::OK)); return; }
+        if self.jobs.iter().any(|j| matches!(j.work, Work::Upgrade(_))) { r.lines.push(err(name, "the disk is being upgraded already")); return; }
+        let was = self.fs.root.version();
+        match self.fs.root.upgrade(&c) {
+            Ok(()) => {
+                if self.fs.root.version() != was {
+                    self.audit(None, &format!("the system disk was upgraded from format {} to {}", was, self.fs.root.version()));
+                    r.lines.push(format!("{}  older systems cannot open this disk from now on", style::DIM));
+                }
+                self.job_start(name, Work::Upgrade(Default::default()), r);
+            }
+            Err(FsError::Denied) => r.lines.push(err(name, "only the admin can upgrade the disk")),
+            Err(FsError::Unsupported) => r.lines.push(err(name, &format!("a disk of format {was} cannot be upgraded"))),
+            Err(e) => r.lines.push(err(name, e.as_str())),
+        }
+    }
+    fn upgrade_step(&mut self, k: &mut aurafs::Summing, stop: Option<&str>) -> Option<Result<Option<String>, Vec<String>>> {
+        if let Some(why) = stop {
+            self.fs.root.sum_stop(k);
+            return Some(Err(alloc::vec![format!("{} after {} file(s); `disk upgrade` goes on with the rest", why, k.done)]));
+        }
+        match self.fs.root.sum_step(k) {
+            Ok(false) => None,
+            Ok(true) if k.left == 0 => Some(Ok(Some(format!("upgraded; {} file(s) have checksums now", k.done)))),
+            Ok(true) => Some(Err(alloc::vec![format!("{} file(s) have checksums now; {} not, being damaged or too long for the free space", k.done, k.left)])),
+            Err(e) => Some(Err(alloc::vec![String::from(e.as_str())])),
+        }
     }
 }
 
@@ -160,6 +252,95 @@ pub(crate) mod tests {
         s.fs.root.provision_file("/home/alice/Trip/in/b2.txt", 0, Sphere::System, NodeKind::File, b"").unwrap();
         let (passes, t) = call(&mut s, MOVE, &["/home/alice/Trip", "/media/vault/again"]);
         assert!(passes > 5 && t.contains("b2.txt: access denied") && s.fs.exists(&Cred::KERNEL, "/media/vault/again/in/b.txt"), "{t}");
+    }
+
+    /// Every file is read, those that are damaged are named, and only to people who may read them.
+    #[test]
+    fn damaged_files_are_found_and_named() {
+        let mut s = quick("admin", Access::Everyone);
+        let long: Vec<u8> = (0..1_500_000u32).map(|i| (i / 5) as u8 ^ (i >> 11) as u8).collect();
+        for (p, b) in [("/public/long", &long[..]), ("/public/short", b"a short file with some words in it"), ("/public/more", b"another one of a few words")] { s.fs.root.provision_file(p, 1000, Sphere::Public, NodeKind::File, b).unwrap(); }
+        s.exec("backup to vault correct-horse-battery");
+        s.exec("become alice 1111");
+        s.exec("put ~/own only the one who wrote this reads it");
+        s.exec("become admin 0000");
+        let (passes, t) = call(&mut s, CHECK, &["files"]);
+        assert!(passes > 10 && t.contains("file(s) read, ") && t.ends_with("; nothing is damaged") && !t.contains("sign"), "{t}");
+        // One bit of one file, and more of two others.
+        let find = |s: &mut Session<RamDisk, Quick>, what: &[u8]| s.fs.root.device().data.windows(what.len()).rposition(|w| w == what).unwrap();
+        let (a, b, c) = (find(&mut s, b"some words"), find(&mut s, &long[900_000..900_040]), find(&mut s, b"another one"));
+        let d = &mut s.fs.root.device().data;
+        d[a] ^= 8;
+        d[b..b + 30].fill(0);
+        d[c..c + 5].fill(0);
+        let (_, t) = call(&mut s, CHECK, &["files"]);
+        assert!(["/public/long: damaged: it is not what was written there", "/public/more: damaged", "a backup may have them as they were", "; 1 block(s) with one wrong bit put right"].iter().all(|w| t.contains(w)), "{t}");
+        assert!(!t.contains("/public/short") && text(&s.exec("read /public/short").lines).contains("some words"));
+        // One folder only, and another disk only when it is named.
+        let (t, u) = (call(&mut s, CHECK, &["files", "/public"]).1, call(&mut s, CHECK, &["files", "/home"]).1);
+        assert!(t.lines().count() == 5 && u.contains("nothing is damaged"), "{t}\n{u}");
+        assert!(call(&mut s, CHECK, &["files", "/media/vault"]).1.contains("nothing is damaged") && call(&mut s, CHECK, &["files", "/nowhere"]).1.contains("no such file"));
+        // Someone else learns of what they may read, and what they are not cleared for is not named.
+        s.exec("become bob 2222");
+        let t = call(&mut s, CHECK, &["files"]).1;
+        assert!(t.contains("/public/long: damaged") && !t.contains("alice"), "{t}");
+        s.exec("become admin 0000");
+        s.exec("label /public/long secret");
+        s.exec("become bob 2222");
+        let t = call(&mut s, CHECK, &["files"]).1;
+        assert!(t.contains("/public/more: damaged") && !t.contains("/public/long"), "{t}");
+        // One of them made readable: by whom it belongs to, or the administrator.
+        assert!(call(&mut s, CHECK, &["salvage", "/public/more"]).1.contains("access denied") && call(&mut s, CHECK, &["salvage", "/public/long"]).1.contains("clearance"));
+        s.exec("become admin 0000");
+        let n = s.call(CHECK, &["salvage", "/public/long"]).later.unwrap();
+        s.job_stop(n);
+        let d = loop { if let Some(d) = s.jobs_pass().pop() { break d; } };
+        assert!(text(&d.lines).contains("stopped; the file is as it was") && s.fs.read_file(&Cred::KERNEL, "/public/long") == Err(FsError::Corrupt));
+        assert_eq!(call(&mut s, CHECK, &["salvage", "/public/long"]).1, "it can be read again; 4088 of 1500000 bytes were lost and are zeros now");
+        assert_eq!(call(&mut s, CHECK, &["salvage", "/public/long"]).1, "nothing in it is damaged; it stays as it is");
+        let now = s.fs.read_file(&Cred::KERNEL, "/public/long").unwrap();
+        assert!(now.len() == long.len() && now.chunks(4088).zip(long.chunks(4088)).filter(|(a, b)| a != b).count() == 1);
+        assert!(call(&mut s, CHECK, &["salvage", "/media/vault/none"]).1.contains("only files on the system disk"));
+        // Stopped half way.
+        let n = s.call(CHECK, &["files"]).later.unwrap();
+        s.job_stop(n);
+        let d = loop { if let Some(d) = s.jobs_pass().pop() { break d; } };
+        assert!(text(&d.lines).starts_with("check: stopped after ") && s.fs.root.held() == (0, 0));
+        // Encrypted files of people who are not signed in cannot be read, damaged or not.
+        let mut s = Session::new(AuraFs::mount(s.fs.root.into_device(), 2).unwrap(), Quick { ms: std::cell::Cell::new(0), epoch: 1_800_000_000 }, "admin");
+        let t = call(&mut s, CHECK, &["files", "/home/alice"]).1;
+        assert_eq!(t, "0 file(s) read, 0 B; 8 encrypted one(s) of people who are not signed in were not");
+    }
+
+    /// A disk from before gets the newer format when its administrator says so, beside all other work.
+    #[test]
+    fn an_older_disk_is_upgraded() {
+        let mut fs = AuraFs::format_plain(RamDisk::new(4096), "Aurora Disk", 1, 1, aurafs::Compression::None).unwrap();
+        seed::populate_fixture(&mut fs).unwrap();
+        fs.provision_file("/public/long", 1000, Sphere::Public, NodeKind::File, &alloc::vec![7u8; 3_000_000]).unwrap();
+        let mut s = Session::new(fs, Quick { ms: std::cell::Cell::new(0), epoch: 1_800_000_000 }, "admin");
+        s.strict_surface = false;
+        s.fixtures = true;
+        assert!(text(&s.exec("disk").lines).contains("(AuraFS v3, ") && text(&s.exec("disk").lines).contains("no checksums (`disk upgrade`"));
+        assert!(call(&mut s, CHECK, &["files"]).1.contains("this disk has no checksums for what is in files"));
+        s.exec("become alice 1111");
+        assert!(text(&s.exec("disk upgrade").lines).contains("only the admin can upgrade"));
+        s.exec("become admin 0000");
+        // Stopped, it goes on where it was.
+        let n = s.call(DISK, &["upgrade"]).later.unwrap();
+        for _ in 0..4 { assert!(s.jobs_pass().is_empty()); }
+        assert!(text(&s.call(DISK, &["upgrade"]).lines).contains("being upgraded already"));
+        s.job_stop(n);
+        let t = loop { if let Some(d) = s.jobs_pass().pop() { break text(&d.lines); } };
+        assert!(t.contains("older systems cannot open this disk") && t.contains("stopped after 4 file(s)") || t.contains("stopped after 5 file(s)"), "{t}");
+        let t = text(&s.exec("disk").lines);
+        assert!(t.contains("(AuraFS v5, ") && t.contains("file(s) from before (`disk upgrade`)"), "{t}");
+        assert!(call(&mut s, CHECK, &["files"]).1.contains("file(s) from before have no checksums"));
+        let (passes, t) = call(&mut s, DISK, &["upgrade"]);
+        assert!(passes > 5 && t.contains("upgraded; ") && !t.contains("older systems"), "{t}");
+        assert!(text(&s.exec("disk").lines).contains("every file has checksums") && text(&s.exec("disk upgrade").lines).contains("has the newest format"));
+        assert!(call(&mut s, CHECK, &["files"]).1.ends_with("nothing is damaged") && s.fs.read_file(&Cred::KERNEL, "/public/long").unwrap() == alloc::vec![7u8; 3_000_000]);
+        assert!(text(&s.exec("audit").lines).contains("upgraded from format 3 to 5"));
     }
 
     /// A label deeper in a folder holds when the folder is copied, and what has one comes back from a backup with it.

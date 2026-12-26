@@ -1,0 +1,83 @@
+//! A damaged file gets a version that can be read: what is left of it, and filler in the places of the blocks that are lost.
+use crate::fresh::PART;
+use crate::*;
+
+/// A file that is being salvaged, a part at a time.
+pub struct Salvage {
+    from: u32,
+    to: u32,
+    at: u64,
+    fill: u8,
+    /// The least that can be told apart: what one block holds.
+    unit: u64,
+    pub size: u64,
+    /// How many bytes were lost, so far.
+    pub lost: u64,
+}
+
+impl<D: BlockDevice> AuraFs<D> {
+    /// Begins with the file at `path`: whoever may write to it. Its date stays, as nobody changed it. `Unsupported`: a
+    /// file sealed as one, which is lost as one.
+    pub fn salvage(&mut self, c: &Cred, path: &str, fill: u8) -> Result<Salvage> {
+        let ino = self.resolve(c, path)?;
+        let n = self.inode(ino)?;
+        if n.kind == NodeKind::Dir { return Err(FsError::IsDir); }
+        if !Self::can_write(c, &n) { return Err(FsError::Denied); }
+        if self.sharing.is_some() { return Err(FsError::Unsupported); }
+        let (from, size) = self.hold(c, path)?;
+        match self.again(ino, &n) {
+            Ok(f) => {
+                let to = self.next_id();
+                self.fresh.insert(to, f);
+                let unit = if n.flags & F_COMPRESSED != 0 { BLOCK } else if n.flags & F_ENCRYPTED != 0 { sealed::BODY } else if n.flags & F_CHECKED != 0 { checked::BODY } else { BLOCK };
+                Ok(Salvage { from, to, at: 0, fill, unit: unit as u64, size, lost: 0 })
+            }
+            Err(e) => { self.release(from); Err(e) }
+        }
+    }
+    /// Goes on with it; true when it is done. A file that is not damaged stays as it is.
+    pub fn salvage_step(&mut self, s: &mut Salvage) -> Result<bool> {
+        let r = self.salvage_part(s);
+        if !matches!(r, Ok(false)) { self.salvage_stop(s); }
+        r
+    }
+    pub fn salvage_stop(&mut self, s: &mut Salvage) { self.release(s.from); self.abandon(s.to); }
+
+    fn salvage_part(&mut self, s: &mut Salvage) -> Result<bool> {
+        if s.at >= s.size {
+            if s.lost == 0 { return Ok(true); }
+            let old = self.holds.get(&s.from).ok_or(FsError::NotFound)?.node().clone();
+            let f = self.fresh.remove(&s.to).ok_or(FsError::NotFound)?;
+            let r = self.take_over(f, &old);
+            self.keep_again();
+            return r.map(|()| true);
+        }
+        let lost = |fs: &Self, e: FsError| if e == FsError::Corrupt || e == FsError::Io && !fs.io_failed { Ok(()) } else { Err(e) };
+        let end = (s.at + PART as u64).min(s.size);
+        match self.held_read(s.from, s.at, (end - s.at) as usize) {
+            Ok(b) if b.len() as u64 == end - s.at => { s.at = end; self.put(s.to, &b)?; return Ok(false); }
+            Ok(_) => {}
+            Err(e) => lost(self, e)?,
+        }
+        while s.at < end {
+            let len = (s.unit - s.at % s.unit).min(end - s.at) as usize;
+            let b = match self.held_read(s.from, s.at, len) {
+                Ok(b) if b.len() == len => b,
+                r => { if let Err(e) = r { lost(self, e)?; } s.lost += len as u64; vec![s.fill; len] }
+            };
+            self.put(s.to, &b)?;
+            s.at += len as u64;
+        }
+        Ok(false)
+    }
+
+    /// Adds to a log of the system. Nothing can be added behind a damaged end: that is given up then, for a line of dots.
+    pub fn log(&mut self, path: &str, text: &[u8]) -> Result<()> {
+        let k = &Cred::KERNEL;
+        let r = self.write_file(k, path, text, true);
+        if r != Err(FsError::Corrupt) { return r; }
+        let done = self.salvage(k, path, b'.').and_then(|mut s| { while !self.salvage_step(&mut s)? {} Ok(s.lost) });
+        if !matches!(done, Ok(1..)) { return self.write_file(k, path, text, false); }
+        self.write_file(k, path, &[b"\n", text].concat(), true)
+    }
+}

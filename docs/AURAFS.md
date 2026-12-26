@@ -6,7 +6,7 @@ part of every inode: each node lives in a sphere (Private, Public or System),
 and access checks happen in the file system itself, not in a layer above it.
 All integers are little-endian. The block size is 4096 bytes.
 
-## Volume layout (v1 to v3)
+## Volume layout (v1 to v3, v5)
 
 | Blocks | Content |
 |---|---|
@@ -25,7 +25,7 @@ is the root directory `/`.
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | magic `AURAFS\0\x01` |
-| 8 | 4 | version (3 by default, 4 opt-in; v2 has a journal, v1 does not) |
+| 8 | 4 | version: 5 for new volumes; 3 has no sums in files; 4 has snapshots (opt-in); v2 has a journal, v1 does not |
 | 12 | 4 | block size (4096) |
 | 16 | 8 | total blocks |
 | 24 | 4 | inode count |
@@ -51,8 +51,8 @@ write destination. If the primary fails validation, mount uses the backup
 geometry, replays a valid committed journal, and rewrites the primary. Without
 a replayable journal, diagnostic counters can restart from the backup; free
 counts are recalculated. This does not repair damage to both copies, or add
-a backup to an existing v1/v2 volume. New volumes are v3; no in-place
-migration or compatibility with older v2-only writers is provided.
+a backup to an existing v1/v2 volume. New volumes are v5, and `disk upgrade` makes
+a v3 volume one. There is no such way from v1 and v2.
 
 ## Inode (128 bytes)
 
@@ -60,7 +60,7 @@ migration or compatibility with older v2-only writers is provided.
 |---|---|---|
 | 0 | 1 | kind: 0 free, 1 file, 2 directory, 3 app bundle |
 | 1 | 1 | sphere: 0 Private, 1 Public, 2 System |
-| 2 | 2 | flags |
+| 2 | 2 | flags: 1 encrypted, 2 packed, 4 sealed block by block, 8 blocks end in sums (v5) |
 | 4 | 4 | owner uid (0 = admin) |
 | 8 | 8 | size in bytes |
 | 16 / 24 | 8+8 | ctime, mtime |
@@ -69,8 +69,10 @@ migration or compatibility with older v2-only writers is provided.
 | 40 | 48 | 6 direct extents: (start u32, length u32) |
 | 88 | 4 | overflow block (0 = none): u32 count + up to 511 more extents; the last 4 bytes are its CRC-32 (0: written before 2026-12-26, not checked) |
 | 92 | 4 | parent directory inode. It decides: an entry of another folder for this inode is not followed |
-| 96 | 8 | uncompressed file length when flag bit 1 is set (v3) |
+| 96 | 8 | uncompressed file length when it is packed (v3) |
 | 108 | 4 | attribute block (0 = none): access list and extended attributes (v3) |
+| 112 | 4 | stamp of the last writing of the whole file, when its blocks end in sums (v5) |
+| 116 | 8 | sums of its last block (v5) |
 | 124 | 4 | CRC-32 of bytes 0..124 |
 
 Files are allocated as runs of contiguous blocks (extents). The allocator
@@ -89,7 +91,45 @@ A directory's data is a packed list of records:
 | 1 | name length (1..255) |
 | n | name (UTF-8, no `/`) |
 
-## Copy-on-write and journal (versions 2 and 3)
+## Sums of what is in files (version 5)
+
+Every block of a file that is not encrypted ends in 8 bytes of checksums (`aurafs/src/checked.rs`, why:
+[ADR 0012](adr/0012-aurafs-sums-in-files.md)):
+- A full block has 4088 bytes of the file, then the sums. In the last block they follow what there is. `size` in the inode
+  counts them; programs are told the length without them. Of a packed file, the packed bytes are what has sums.
+- They are two CRC-32C, one over the even words of 8 bytes, one over the odd ones. Both begin with the inode number, the number
+  of the block in the file, and the stamp. The stamp is a new number for each writing of the whole file; an append keeps it.
+- The sums of the last block are in the inode as well, since an append writes that block again under the same stamp.
+
+What that shows, whenever a block is read, whole file or part:
+
+| On the disk | A read says |
+|---|---|
+| one wrong bit | the right data; the block is written once more (`AuraFs::healed` counts them) |
+| more wrong bits, a lost sector, noise | `Corrupt`, for that block only |
+| a block of another file, or of another place in this one | `Corrupt` |
+| an earlier version of the block, because a write was lost | `Corrupt` |
+
+They are against faults. Somebody who writes to the disk can make sums that fit; see [STORAGE-CRYPTO.md](STORAGE-CRYPTO.md).
+Encrypted files have none, as their seals show all of this. An empty file has no block and no sums.
+
+**Finding damage.** `check files [folder]` reads every file its caller may read, a part at a time (`vfs::Reading`), and names those that
+cannot be read. For an administrator the system disk's cache is emptied first, so it is the disk that is read. It counts the
+encrypted files of people who are not signed in, and files without sums.
+
+**What is left of a file.** `check salvage <file>` (`AuraFs::salvage`) writes a new version with zeros in the places of the
+blocks that are lost. It works for encrypted files too, and for packed ones up to the damage. The date stays, so a backup keeps the last good version it
+has. `AuraFs::log` does the same for logs of the system, with dots, when a line cannot be added behind a damaged end.
+
+**Volumes from before.** `disk upgrade` (admin, `AuraFs::upgrade`) changes a v3 volume into a v5 one: the recovery superblock first,
+then the first one through the journal. A cut in between leaves a volume that opens as one or the other, and both are true. Then each file gets
+its sums (`sum_step`), one at a time or in parts of 1 MiB; dates stay, and what is in a file at that moment is taken for right. Until then, and
+if there is no room for a second version, it is read as before. `disk` says how many files are left. A file gets them as well whenever it is written.
+
+A kernel from before 2026-12-26 does not open a v5 volume. It has to be one that cannot know it: it repairs its system disk at the
+start, and would take the new files for damaged ones.
+
+## Copy-on-write and journal (versions 2, 3 and 5)
 
 A file or directory replacement writes fresh extents, including any overflow
 extent block. The allocator does not reuse blocks referenced by the committed
@@ -130,11 +170,11 @@ operation was rolled back.
 
 `check` (call `0x76`, alias `fsck`) verifies every inode CRC, every directory
 link, that each extent is in range and used once, and that the allocation
-bitmap matches, then prints the journal statistics.
+bitmap matches, then prints the journal statistics. `check files` reads the files themselves.
 See [offline check and recovery](BOOT-RECOVERY.md#check-or-recover-an-aurafs-image-offline)
 for working on a copy without rewriting the source.
 
-## Transparent compression (v3)
+## Transparent compression (v3 and v5)
 
 Choose `lz4` or `zstd` when formatting a new volume; ordinary installer
 formats default to `none`. An eligible non-private regular file is split
@@ -204,7 +244,7 @@ the allocatable region.
   are not secure erase, backups, or boot rollback.
 
 Create a new v4 volume explicitly. No in-place migration is provided.
-The standard installer still formats v3, and the
+The standard installer formats v5, and the
 current kernel can mount an existing v4 volume. The v4 APIs are in AuraFS;
 the offline tool exposes them without adding desktop or shell controls.
 Offline mutations make a new image rather than overwriting their input:
@@ -296,9 +336,8 @@ have superblock byte 137 set to 1, an encrypted file is a run of stored blocks i
   unnoticed, as before (M1 in [STORAGE-CRYPTO.md](STORAGE-CRYPTO.md)).
 - An append opens the last block, seals it again with the new data, and leaves the rest alone.
 
-New v3 volumes have it. A volume made earlier keeps the whole-file seal until the admin runs `disk upgrade`, because
-an older kernel (perhaps the one in the other boot slot) reports such files as damaged. After that each file
-changes over when it is next written, and both forms are always read. v4 volumes keep the whole-file seal.
+New volumes have it since 2026-12-24. One made earlier keeps the whole-file seal until the admin runs `disk upgrade`. After that
+each private file changes over when it is next written, and both forms are always read. v4 volumes keep the whole-file seal.
 
 ### Files held open
 A program that opens a file for reading holds it (`AuraFs::hold`, `aurafs/src/held.rs`). It then reads any part
@@ -366,7 +405,7 @@ available on v4 volumes, where snapshots may still hold the blocks.
 An append leaves the old copy of the last block behind in the same way.
 
 ### Repair and TRIM
-**At the mount** (v1 to v3) every inode is looked at (`aurafs/src/repair.rs`). What is damaged is set apart, and the rest of
+**At the mount** (all but v4) every inode is looked at (`aurafs/src/repair.rs`). What is damaged is set apart, and the rest of
 the volume can be used:
 - One wrong byte in an inode, in a list of extents or in a block of attributes is put right, as the CRC-32 tells which it is.
 - An inode that is damaged beyond that, or whose list of extents or attributes cannot be read, answers `Corrupt`. So do two
@@ -381,7 +420,9 @@ the volume can be used:
 - Whose it is and who may see it are believed only if they are the same as its folder's, and the inode is the only damaged
   one, so that all blocks nobody else has are its own. Otherwise it goes to the administrator and is private. Encrypted files
   keep their owner, as nobody else has the key.
-- What two files claim goes to the administrator, and the second gets a copy of its own.
+- What two files claim goes to the administrator, and the second gets a copy of its own. In v5 the sums tell whose the blocks are: that
+  file keeps its owner, and only the other one goes to the administrator.
+- In v5 the blocks of a plain file also give back how it is stored, its stamp and where it ends, if the inode has lost that.
 - Lost attributes: the file gets the label `secret`, as it may have had one. Of the top folder the limits of accounts are gone.
 - An entry that names nothing is removed. An inode that no folder names goes back to the folder it says it is in, under its
   old name if that can be told and as `inode-N` if not. Without a folder it goes to `/lost+found`, which is the administrator's and private.

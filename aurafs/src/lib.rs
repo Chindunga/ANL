@@ -21,6 +21,8 @@
 //!   overflow block of 511 extents; the allocator prefers contiguous runs.
 //! * **Checksummed metadata.** The superblock and every inode are CRC-32
 //!   protected and verified on load.
+//! * **Checked contents (v5).** Each block of a file ends in sums over what it holds, whose it is and which writing of
+//!   the file it belongs to (`checked.rs`), or in a seal (`sealed.rs`): a damaged block is an error, never wrong data.
 //! * **Hashed directory records.** Each entry stores an FNV-1a name hash, so
 //!   lookups compare one integer before touching the name.
 //! * **Copy-on-write data, journaled metadata (v2/v3).** Replacement file,
@@ -31,6 +33,7 @@
 //!   may see, which is what feeds the Universal Directory Search Protocol.
 #![no_std]
 extern crate alloc;
+mod checked;
 mod compression;
 pub mod cache;
 pub mod fde;
@@ -41,6 +44,12 @@ mod repair;
 pub use repair::{LABEL, LABEL_TOP};
 mod sealed;
 mod sharing;
+mod salvage;
+mod upgrade;
+#[cfg(test)]
+mod tests_checked;
+pub use salvage::Salvage;
+pub use upgrade::Summing;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -50,11 +59,14 @@ use alloc::vec::Vec;
 
 pub const BLOCK: usize = 4096;
 pub const MAGIC: [u8; 8] = *b"AURAFS\0\x01";
-/// Default installer format, also supported by pre-sharing AuraFS readers.
-pub const VERSION: u32 = 3;
+/// The format of new volumes, and the newest there is: version 3, and what is in files has sums (`checked.rs`). It has a
+/// number of its own because a system that does not know those would take the files for damaged, and repair them.
+pub const VERSION: u32 = 5;
+/// The same without those sums (`upgrade` adds them).
+pub const PLAIN_VERSION: u32 = 3;
 /// Opt-in copy-on-write inode trees and persistent extent sharing.
 pub const SHARED_VERSION: u32 = 4;
-/// The oldest format version this build mounts (the newest is `SHARED_VERSION`). System update manifests
+/// The oldest format version this build mounts (the newest is `VERSION`). System update manifests
 /// carry both, so the boot selector refuses a trial that could not mount the current volumes.
 pub const OLDEST_VERSION: u32 = 1;
 const RECOVERY_BLOCK: u64 = 1;
@@ -92,7 +104,7 @@ impl FsError {
         match self {
             FsError::Io => "device error",
             FsError::BadMagic => "not an AuraFS volume",
-            FsError::Corrupt => "checksum mismatch (corrupt metadata)",
+            FsError::Corrupt => "damaged: it is not what was written there",
             FsError::NotFound => "no such file or folder",
             FsError::Exists => "already exists",
             FsError::NotDir => "not a folder",
@@ -273,12 +285,23 @@ pub struct Inode {
     pub acl: Vec<(u32, u8)>,
     /// Block holding the access list and extended attributes (0 = none).
     attrs: u32,
+    /// With `F_CHECKED`: which writing of the whole file this is, and the sums of its last block.
+    stamp: u32,
+    sums: u64,
 }
 
 impl Inode {
     fn blank(kind: NodeKind, sphere: Sphere, owner: u32, parent: u32, now: u64) -> Self {
         Self { kind, sphere, flags: 0, owner, size: 0, logical_size: 0, ctime: now, mtime: now, parent, extents: Vec::new(), overflow: 0, map: 0,
-               acl: Vec::new(), attrs: 0 }
+               acl: Vec::new(), attrs: 0, stamp: 0, sums: 0 }
+    }
+    /// Where block `number` of its contents is.
+    fn block_at(&self, mut number: u64) -> Option<u32> {
+        for e in &self.extents {
+            if number < u64::from(e.len) { return Some(e.start + number as u32); }
+            number -= u64::from(e.len);
+        }
+        None
     }
     pub fn blocks(&self) -> u64 {
         self.extents.iter().map(|e| e.len as u64).sum::<u64>() + (self.overflow != 0 || self.map != 0) as u64 + (self.attrs != 0) as u64
@@ -438,7 +461,7 @@ struct Super {
     version: u32,
     compression: Compression,
     /// Encrypted files are written sealed block by block (`F_CHUNKED`). A kernel from before that form cannot read
-    /// them, so only a volume made with it, or upgraded by the admin, uses it.
+    /// them, so of volumes of version 3 only those made with it, or upgraded by the admin, use it. Version 5 has it.
     chunked: bool,
 }
 
@@ -477,7 +500,7 @@ impl Super {
         if b[0..8] != MAGIC { return Err(FsError::BadMagic); }
         if rd32(b, 508) != crc32(&b[..508]) { return Err(FsError::Corrupt); }
         let version = rd32(b, 8);
-        if !(OLDEST_VERSION..=SHARED_VERSION).contains(&version) || rd32(b, 12) != BLOCK as u32 { return Err(FsError::BadMagic); }
+        if !(OLDEST_VERSION..=VERSION).contains(&version) || rd32(b, 12) != BLOCK as u32 { return Err(FsError::BadMagic); }
         let v2 = version >= 2;
         let mut label = [0u8; 32];
         label.copy_from_slice(&b[72..104]);
@@ -489,7 +512,7 @@ impl Super {
             journal_start: if v2 { rd32(b, 116) } else { 0 }, journal_blocks: if v2 { rd32(b, 120) } else { 0 },
             journal_seq: if v2 { rd64(b, 124) } else { 0 }, replays: if v2 { rd32(b, 132) } else { 0 }, version,
             compression: if version >= 3 { Compression::from_byte(b[136])? } else { Compression::None },
-            chunked: version == VERSION && b[137] & 1 != 0,
+            chunked: version == VERSION || version == PLAIN_VERSION && b[137] & 1 != 0,
         })
     }
 
@@ -516,11 +539,13 @@ impl Super {
     }
 
     fn same_layout(&self, other: &Self) -> bool {
+        // (Those two have everything in the same place: an upgrade may have been cut short.)
+        let of = |s: &Self| if s.version == VERSION { PLAIN_VERSION } else { s.version };
         self.total == other.total && self.inode_count == other.inode_count
             && self.bitmap_start == other.bitmap_start && self.bitmap_blocks == other.bitmap_blocks
             && self.itable_start == other.itable_start && self.itable_blocks == other.itable_blocks
             && self.journal_start == other.journal_start && self.journal_blocks == other.journal_blocks
-            && self.data_start == other.data_start && self.version == other.version && self.root == other.root
+            && self.data_start == other.data_start && of(self) == of(other) && self.root == other.root
             && self.compression == other.compression
     }
 }
@@ -604,8 +629,10 @@ fn plain_size(n: &Inode) -> u64 {
     if n.flags & F_COMPRESSED != 0 { n.logical_size }
     else if n.flags & F_CHUNKED != 0 { sealed::plain_len(n.size).unwrap_or(0) }
     else if n.flags & F_ENCRYPTED != 0 { n.size.saturating_sub(aurora_crypto::aead::OVERHEAD as u64) }
-    else { n.size }
+    else { sumless(n) }
 }
+/// How long the contents are as they are stored (packed, if they are), without their sums.
+fn sumless(n: &Inode) -> u64 { if n.flags & F_CHECKED != 0 { checked::plain_len(n.size).unwrap_or(0) } else { n.size } }
 
 pub fn normalize(cwd: &str, path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
@@ -692,6 +719,9 @@ pub struct AuraFs<D: BlockDevice> {
     given: Vec<u32>,
     /// Blocks of the tables that the disk does not give.
     dead: usize,
+    /// How many files got a stamp (`checked.rs`) since the mount, and how many wrong bits in files were put right.
+    stamps: u32,
+    healed: u32,
 }
 
 /// Inode flag: the content is `XChaCha20-Poly1305(owner key, aad = ino, owner)`.
@@ -699,6 +729,10 @@ pub const F_ENCRYPTED: u16 = 1;
 const F_COMPRESSED: u16 = 2;
 /// With `F_ENCRYPTED`: each block is sealed by itself (`sealed.rs`), not the file as one.
 const F_CHUNKED: u16 = 4;
+/// Without `F_ENCRYPTED`: each block ends in its sums (`checked.rs`).
+const F_CHECKED: u16 = 8;
+/// All that say how contents are stored.
+const F_FORM: u16 = F_ENCRYPTED | F_COMPRESSED | F_CHUNKED | F_CHECKED;
 
 /// Encryption-at-rest summary for `disk` / `vault`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -727,6 +761,11 @@ impl<D: BlockDevice> AuraFs<D> {
         Self::format_version(dev, label, now, serial, compression, SHARED_VERSION)
     }
 
+    /// Formats a volume of version 3, for systems from before there were sums over what is in files.
+    pub fn format_plain(dev: D, label: &str, now: u64, serial: u64, compression: Compression) -> Result<Self> {
+        Self::format_version(dev, label, now, serial, compression, PLAIN_VERSION)
+    }
+
     fn format_version(mut dev: D, label: &str, now: u64, serial: u64, compression: Compression, version: u32) -> Result<Self> {
         let total = dev.block_count();
         if total < 64 { return Err(FsError::NoSpace); }
@@ -751,7 +790,7 @@ impl<D: BlockDevice> AuraFs<D> {
             total, inode_count, bitmap_start, bitmap_blocks, itable_start, itable_blocks, data_start, root: ROOT,
             free_blocks: (total as u32).saturating_sub(data_start), free_inodes: inode_count - 2,
             mounts: 1, created: now, label: lb, serial, state: 1,
-            journal_start, journal_blocks, journal_seq: 0, replays: 0, version, compression, chunked: version == VERSION,
+            journal_start, journal_blocks, journal_seq: 0, replays: 0, version, compression, chunked: [PLAIN_VERSION, VERSION].contains(&version),
         };
         sb.validate_layout(total)?;
         let zero = vec![0u8; BLOCK];
@@ -762,7 +801,7 @@ impl<D: BlockDevice> AuraFs<D> {
             itable: vec![0u8; itable_blocks as usize * BLOCK], ovf: BTreeMap::new(), attr_map: BTreeMap::new(), sb, clock: now, sharing, holds: BTreeMap::new(), fresh: BTreeMap::new(), kept: held::Marks::default(), last_hold: 0,
             pending: BTreeMap::new(), io_failed: false, stats: JournalStats::default(), keys: BTreeMap::new(), sealed: Default::default(),
             changes: None, edit_changes: Vec::new(), changes_lost: false, move_cookie: 0,
-            hurt: BTreeMap::new(), unread: BTreeSet::new(), found: Vec::new(), mending: None, given: Vec::new(), dead: 0,
+            hurt: BTreeMap::new(), unread: BTreeSet::new(), found: Vec::new(), mending: None, given: Vec::new(), dead: 0, stamps: 0, healed: 0,
         };
         for b in 0..data_start { fs.set_bit(b, true); }
         // Blocks past the end of the device are never allocatable.
@@ -805,7 +844,7 @@ impl<D: BlockDevice> AuraFs<D> {
                             pending: BTreeMap::new(), io_failed: false, stats: JournalStats { replayed: replayed as u32, ..Default::default() },
                             keys: BTreeMap::new(), sealed: Default::default(),
                             changes: None, edit_changes: Vec::new(), changes_lost: false, move_cookie: 0,
-                            hurt: BTreeMap::new(), unread: BTreeSet::new(), found: Vec::new(), mending: None, given: Vec::new(), dead: 0 };
+                            hurt: BTreeMap::new(), unread: BTreeSet::new(), found: Vec::new(), mending: None, given: Vec::new(), dead: 0, stamps: 0, healed: 0 };
         if fs.sharing.is_some() {
             fs.load_shared()?;
             fs.validate_shared()?;
@@ -1086,19 +1125,22 @@ impl<D: BlockDevice> AuraFs<D> {
             ctime: rd64(b, 16), mtime: rd64(b, 24), parent: rd32(b, 92), extents, overflow,
             map: if self.sharing.is_some() { rd32(b, 104) } else { 0 },
             acl: Vec::new(),
-            attrs: if self.sharing.is_none() && self.sb.version >= 3 { rd32(b, 108) } else { 0 },
+            attrs: if self.sharing.is_none() && self.sb.version >= 3 { rd32(b, 108) } else { 0 }, stamp: 0, sums: 0,
         };
+        let checked = ino_v.flags & F_CHECKED != 0;
+        if checked { (ino_v.stamp, ino_v.sums) = (rd32(b, 112), rd64(b, 116)); }
         if ino_v.attrs != 0 {
             ino_v.acl = self.attr_map.get(&ino_v.attrs).ok_or(FsError::Corrupt)?.acl.clone();
         }
         if ino_v.flags & F_COMPRESSED != 0 && (self.sb.compression == Compression::None
             || ino_v.kind != NodeKind::File || ino_v.sphere == Sphere::Private || ino_v.flags & F_ENCRYPTED != 0
             || !(BLOCK as u64 + 1..=compression::MAX_LOGICAL as u64).contains(&ino_v.logical_size)
-            || ino_v.size == 0 || ino_v.size.div_ceil(BLOCK as u64) >= ino_v.logical_size.div_ceil(BLOCK as u64)) {
+            || ino_v.size == 0 || ino_v.size.div_ceil(BLOCK as u64) >= if checked { checked::stored_len(ino_v.logical_size) } else { ino_v.logical_size }.div_ceil(BLOCK as u64)) {
             return Err(FsError::Corrupt);
         }
-        if ino_v.flags & !(F_ENCRYPTED | F_COMPRESSED | F_CHUNKED) != 0 || (ino_v.flags & F_CHUNKED != 0 && (self.sb.version != VERSION || ino_v.flags & F_ENCRYPTED == 0
-            || ino_v.kind != NodeKind::File || sealed::plain_len(ino_v.size).is_none())) {
+        if ino_v.flags & !F_FORM != 0 || (ino_v.flags & F_CHUNKED != 0 && (![PLAIN_VERSION, VERSION].contains(&self.sb.version) || ino_v.flags & F_ENCRYPTED == 0
+            || ino_v.kind != NodeKind::File || sealed::plain_len(ino_v.size).is_none()))
+            || (checked && (self.sb.version != VERSION || ino_v.flags & F_ENCRYPTED != 0 || ino_v.kind != NodeKind::File || checked::plain_len(ino_v.size).is_none())) {
             return Err(FsError::Corrupt);
         }
         if self.sharing.is_some() {
@@ -1146,6 +1188,7 @@ impl<D: BlockDevice> AuraFs<D> {
         wr32(&mut b, 92, n.parent);
         if self.sharing.is_none() && self.sb.version >= 3 { wr32(&mut b, 108, n.attrs); }
         if self.sb.version >= 3 { wr64(&mut b, 96, n.logical_size); }
+        if n.flags & F_CHECKED != 0 { wr32(&mut b, 112, n.stamp); wr64(&mut b, 116, n.sums); }
         let c = crc32(&b[..124]);
         wr32(&mut b, 124, c);
         let o = ino as usize * INODE_SIZE;
@@ -1192,6 +1235,58 @@ impl<D: BlockDevice> AuraFs<D> {
         Ok(out)
     }
 
+    /// `len` bytes from `off` on, of the contents of a file as they are stored, without their sums. `Corrupt`: some of it is
+    /// not what was written.
+    fn contents(&mut self, ino: u32, n: &Inode, off: u64, len: usize) -> Result<Vec<u8>> {
+        if n.flags & F_CHECKED == 0 { return self.stored(n, off, len); }
+        if len == 0 { return Ok(Vec::new()); }
+        let end = off.checked_add(len as u64).filter(|&e| e <= sumless(n)).ok_or(FsError::Corrupt)?;
+        let (body, block) = (checked::BODY as u64, BLOCK as u64);
+        let (first, last) = (off / body, (end - 1) / body);
+        let mut raw = self.stored(n, first * block, ((last + 1) * block).min(n.size).saturating_sub(first * block) as usize)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(|_| FsError::NoMemory)?;
+        for (number, b) in (first..).zip(raw.chunks_mut(BLOCK)) {
+            let of = checked::Of { ino, stamp: n.stamp };
+            if checked::hold(of, u32::try_from(number).map_err(|_| FsError::Corrupt)?, b)? { self.heal(n, number, b); }
+            if (number + 1) * block >= n.size && checked::sums_of(b)? != n.sums { return Err(FsError::Corrupt); }
+            let (from, to) = (off.saturating_sub(number * body) as usize, (end - number * body).min(body) as usize);
+            out.extend_from_slice(b.get(from..to).ok_or(FsError::Corrupt)?);
+        }
+        Ok(out)
+    }
+    /// One bit of block `number` of a file was wrong, and `b` is what it should be. It is written where it is: whatever a
+    /// power cut leaves of that differs from it in that one bit at most.
+    fn heal(&mut self, n: &Inode, number: u64, b: &[u8]) {
+        if self.mending == Some(false) || self.io_failed { return; }
+        self.healed = self.healed.saturating_add(1);
+        let Some(at) = n.block_at(number) else { return };
+        let mut whole = vec![0u8; BLOCK];
+        whole[..b.len()].copy_from_slice(b);
+        let _ = self.dev.write_block(u64::from(at), &whole);
+    }
+    /// How many wrong bits in files were put right since the mount.
+    pub fn healed(&self) -> u32 { self.healed }
+    /// Whether what is in files has sums, for those written since it does.
+    pub fn sums_files(&self) -> bool { self.sb.version == VERSION }
+    /// A number that no earlier writing of any file has, or as good as: the journal's number, and a count for those within one.
+    fn new_stamp(&mut self) -> u32 {
+        self.stamps = self.stamps.wrapping_add(1);
+        let mut b = [0u8; 12];
+        wr64(&mut b, 0, self.sb.journal_seq);
+        wr32(&mut b, 8, self.stamps);
+        crc32(&b)
+    }
+    /// `body` as this volume stores it, for `n`: with sums, where files have them.
+    fn with_sums(&mut self, ino: u32, n: &mut Inode, body: Vec<u8>) -> Result<Vec<u8>> {
+        n.flags &= !F_CHECKED;
+        if !self.sums_files() { return Ok(body); }
+        let stamp = self.new_stamp();
+        let (stored, sums) = checked::wrap(checked::Of { ino, stamp }, &body)?;
+        (n.flags, n.stamp, n.sums) = (n.flags | F_CHECKED, stamp, sums);
+        Ok(stored)
+    }
+
     fn write_data(&mut self, ino: u32, n: &mut Inode, data: &[u8]) -> Result<()> {
         let need = u32::try_from(data.len().div_ceil(BLOCK)).map_err(|_| FsError::TooLarge)?;
         if self.sharing.is_none() {
@@ -1204,7 +1299,7 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     /// Adds `data` to a plain file, or one sealed block by block, without touching the blocks before its last:
-    /// that one, unless it is plain and full, is copied to a new place, as every change here goes to free space.
+    /// that one, unless it is full and not sealed, is copied to a new place, as every change here goes to free space.
     /// Answers false, having changed nothing, when the file must be written anew: it is shared (v4), or so many appends
     /// landed apart that one rewrite should join its pieces.
     fn append_data(&mut self, ino: u32, n: &mut Inode, data: &[u8]) -> Result<bool> {
@@ -1213,6 +1308,8 @@ impl<D: BlockDevice> AuraFs<D> {
         // number of blocks on average whatever the file's size.
         let pieces = (have / 16).clamp(16, OVERFLOW_MAX as u64) as usize;
         if self.sharing.is_some() || have != n.size.div_ceil(BLOCK as u64) || n.extents.len() >= pieces { return Ok(false); }
+        // One from before the upgrade gets its sums.
+        if self.sums_files() && n.flags & (F_ENCRYPTED | F_CHECKED) == 0 { return Ok(false); }
         // Its blocks have the key from before: one file has one key.
         if n.flags & F_ENCRYPTED != 0 && self.keys.get(&n.owner).is_some_and(|k| k.before.is_some()) && self.key_that_opens(ino, n)? != self.keys.get(&n.owner).map(|k| k.now) { return Ok(false); }
         self.go_on(ino, n, data)?;
@@ -1462,15 +1559,6 @@ impl<D: BlockDevice> AuraFs<D> {
     }
     /// Are encrypted files written so that an append seals only their end?
     pub fn sealed_by_block(&self) -> bool { self.sb.chunked }
-    /// From now on encrypted files are sealed block by block when they are next written (admin; v3 volumes).
-    /// A kernel from before that form cannot read them any more, so a volume is not changed unasked.
-    pub fn seal_by_block(&mut self, c: &Cred) -> Result<()> {
-        if !c.admin { return Err(FsError::Denied); }
-        if self.sb.version != VERSION { return Err(FsError::Unsupported); }
-        if self.io_failed { return Err(FsError::Io); }
-        self.sb.chunked = true;
-        self.commit()
-    }
     fn aad(ino: u32, owner: u32) -> [u8; 16] {
         let mut a = [0u8; 16];
         a[..8].copy_from_slice(b"aurafs-e");
@@ -1490,11 +1578,11 @@ impl<D: BlockDevice> AuraFs<D> {
             }
             return Ok(out);
         }
-        let raw = self.read_data(n)?;
-        if n.flags & F_COMPRESSED != 0 {
-            return compression::unpack(self.sb.compression, &raw, n.logical_size as usize);
+        if n.flags & F_ENCRYPTED == 0 {
+            let raw = if n.flags & F_CHECKED != 0 { self.contents(ino, n, 0, sumless(n) as usize)? } else { self.read_data(n)? };
+            return if n.flags & F_COMPRESSED != 0 { compression::unpack(self.sb.compression, &raw, n.logical_size as usize) } else { Ok(raw) };
         }
-        if n.flags & F_ENCRYPTED == 0 { return Ok(raw); }
+        let raw = self.read_data(n)?;
         let Keys { now, before } = *self.keys.get(&n.owner).ok_or(FsError::Locked)?;
         let open = |key: &[u8; 32]| {
             if n.flags & F_CHUNKED != 0 { return sealed::open(key, sealed::Of { ino, owner: n.owner }, 0, sealed::START, &raw); }
@@ -1517,14 +1605,19 @@ impl<D: BlockDevice> AuraFs<D> {
         let seals = self.wants_encryption(n);
         if self.packs(n, body.len() as u64) {
             if let Some(packed) = compression::pack(self.sb.compression, body) {
-                n.flags = n.flags & !(F_ENCRYPTED | F_CHUNKED) | F_COMPRESSED;
-                n.logical_size = body.len() as u64;
-                return self.write_data(ino, n, &packed);
+                let packed = self.with_sums(ino, n, packed)?;
+                // (With the sums it may take as many blocks after all.)
+                let whole = if n.flags & F_CHECKED != 0 { checked::stored_len(body.len() as u64) } else { body.len() as u64 };
+                if (packed.len() as u64).div_ceil(BLOCK as u64) < whole.div_ceil(BLOCK as u64) {
+                    n.flags = n.flags & !(F_ENCRYPTED | F_CHUNKED) | F_COMPRESSED;
+                    n.logical_size = body.len() as u64;
+                    return self.write_data(ino, n, &packed);
+                }
             }
         }
         match self.rewrite(ino, n, None, body) { Err(FsError::Unsupported) => {} r => return r }
         // On a volume with snapshots, or one that seals every file as one.
-        n.flags &= !(F_ENCRYPTED | F_CHUNKED | F_COMPRESSED);
+        n.flags &= !F_FORM;
         n.logical_size = 0;
         if !seals { return self.write_data(ino, n, body); }
         let key = self.keys.get(&n.owner).ok_or(FsError::Locked)?.now;
@@ -1541,13 +1634,15 @@ impl<D: BlockDevice> AuraFs<D> {
     fn packs(&self, n: &Inode, size: u64) -> bool {
         self.sb.compression != Compression::None && n.kind == NodeKind::File && n.sphere != Sphere::Private && size > BLOCK as u64 && size <= compression::MAX_LOGICAL as u64
     }
-    /// Writes the contents of a file (`old` is its record as it is) once more, for the record `new`.
+    /// Writes the contents of a file (`old` is its record as it is) once more, for the record `new`. It was not changed, so
+    /// its date stays.
     fn rewrite_all(&mut self, ino: u32, old: &Inode, new: &mut Inode) -> Result<()> {
-        if !self.packs(new, plain_size(old)) {
-            match self.rewrite(ino, new, Some(old), &[]) { Err(FsError::Unsupported) => {} r => return r }
-        }
-        let body = self.read_plain(ino, old)?;
-        self.write_plain(ino, new, &body)
+        let whole = if self.packs(new, plain_size(old)) { true } else {
+            match self.rewrite(ino, new, Some(old), &[]) { Err(FsError::Unsupported) => true, r => { r?; false } }
+        };
+        if whole { let body = self.read_plain(ino, old)?; self.write_plain(ino, new, &body)?; }
+        new.mtime = old.mtime;
+        self.put_inode(ino, new)
     }
     /// Re-encodes a file whose sphere changed (Private <-> Public). Call with
     /// the old inode (to decrypt) and the new one (to decide).
@@ -1585,10 +1680,11 @@ impl<D: BlockDevice> AuraFs<D> {
         }
         s
     }
-    /// Raw stored bytes of a file (ciphertext if encrypted): admin tools only.
+    /// Raw stored bytes of a file (ciphertext if encrypted), without their sums: admin tools only.
     pub fn read_raw(&mut self, c: &Cred, path: &str) -> Result<(bool, Vec<u8>)> {
         let ino = self.resolve(c, path)?;
         let n = self.inode(ino)?;
+        if n.flags & F_CHECKED != 0 { return Ok((false, self.contents(ino, &n, 0, sumless(&n) as usize)?)); }
         Ok((n.flags & F_ENCRYPTED != 0, self.read_data(&n)?))
     }
 
@@ -2173,7 +2269,7 @@ mod tests {
     #[test]
     fn format_version_survives_use_by_a_newer_kernel() {
         let mut tested = std::vec::Vec::new();
-        for v in 1..=SHARED_VERSION {
+        for v in 1..=VERSION {
             let fs = AuraFs::format_version(RamDisk::new(2048), "old", 1, 7, Compression::None, v);
             let Ok(mut fs) = fs else { continue }; // a version this build can no longer create
             fs.provision_dir("/home", 0, Sphere::System).unwrap();
@@ -2189,7 +2285,7 @@ mod tests {
             assert_eq!(fs.read_file(&ALICE, "/home/alice/a.txt").unwrap().len(), 9004);
             tested.push(v);
         }
-        assert!(tested.contains(&VERSION) && tested.contains(&SHARED_VERSION), "{tested:?}");
+        assert!([PLAIN_VERSION, SHARED_VERSION, VERSION].iter().all(|v| tested.contains(v)), "{tested:?}");
         std::println!("format versions kept through use: {tested:?}");
     }
 
@@ -2329,7 +2425,7 @@ mod tests {
         for i in 0..20 { fs.write_file(&ALICE, &std::format!("/home/alice/f{}", i), b"x", false).unwrap(); }
         for i in (0..20).step_by(2) { fs.remove(&ALICE, &std::format!("/home/alice/f{}", i)).unwrap(); }
         let free = fs.usage().free_blocks as usize;
-        let data: std::vec::Vec<u8> = (0..(free - 2) * BLOCK).map(|i| (i % 251) as u8).collect();
+        let data: std::vec::Vec<u8> = (0..(free - 2) * checked::BODY).map(|i| (i % 251) as u8).collect();
         fs.write_file(&ALICE, "/home/alice/frag", &data, false).unwrap();
         let st = fs.stat(&ALICE, "/home/alice/frag").unwrap();
         assert!(st.extents > DIRECT, "extents={}", st.extents);
@@ -2600,7 +2696,9 @@ mod tests {
     /// the admin says otherwise; then each file changes over when it is next written, and both forms are read.
     #[test]
     fn an_older_volume_keeps_the_whole_file_seal_until_upgraded() {
-        let mut fs = vol();
+        let mut fs = AuraFs::format_plain(RamDisk::new(4096), "t", 1, 7, Compression::None).unwrap();
+        for (p, owner) in [("/home", 0), ("/home/alice", 1000)] { fs.provision_dir(p, owner, Sphere::Private).unwrap(); }
+        fs.set_sphere(&Cred::KERNEL, "/home", Sphere::System).unwrap();
         fs.sb.chunked = false;
         fs.commit().unwrap();
         let mut fs = AuraFs::mount(fs.into_device(), 2).unwrap();
@@ -2612,8 +2710,8 @@ mod tests {
         let flags = |fs: &mut AuraFs<RamDisk>, p: &str| { let i = fs.stat(&ALICE, p).unwrap().ino; fs.inode(i).unwrap().flags };
         assert_eq!(flags(&mut fs, a), F_ENCRYPTED);
         assert_eq!(fs.begin(&ALICE, a, 0), Err(FsError::Unsupported));
-        assert_eq!(fs.seal_by_block(&ALICE), Err(FsError::Denied));
-        fs.seal_by_block(&Cred::KERNEL).unwrap();
+        assert_eq!(fs.upgrade(&ALICE), Err(FsError::Denied));
+        fs.upgrade(&Cred::KERNEL).unwrap();
         let mut fs = AuraFs::mount(fs.into_device(), 3).unwrap();
         assert!(fs.sealed_by_block());
         assert_eq!(fs.stat(&ALICE, a).unwrap().size, 9001);
@@ -2625,16 +2723,16 @@ mod tests {
         assert_eq!(fs.stat(&ALICE, a).unwrap().size, 9003);
         assert_eq!(fs.read_file(&ALICE, a).unwrap(), [body.as_slice(), b"xyz"].concat());
         assert_eq!(fs.read_file(&ALICE, b).unwrap(), [body.as_slice(), b"x"].concat());
-        // A new key, and publishing, take either form; a public file has neither flag.
+        // A new key, and publishing, take either form; a public file has sums.
         fs.rekey_begin(1000, [8; 32]).unwrap();
         assert_eq!(fs.rekey_rest(1000).unwrap(), (2, 0));
         fs.rekey_end(1000);
         assert_eq!(fs.read_file(&ALICE, a).unwrap().len(), 9003);
         fs.set_sphere(&ALICE, a, Sphere::Public).unwrap();
-        assert_eq!(flags(&mut fs, a), 0);
+        assert_eq!(flags(&mut fs, a), F_CHECKED);
         assert_eq!(fs.read_file(&ALICE, a).unwrap().len(), 9003);
         assert!(fs.check().unwrap().errors.is_empty());
-        assert_eq!(AuraFs::format_shared(RamDisk::new(2048), "s", 1, 1, Compression::None).unwrap().seal_by_block(&Cred::KERNEL), Err(FsError::Unsupported));
+        assert_eq!(AuraFs::format_shared(RamDisk::new(2048), "s", 1, 1, Compression::None).unwrap().upgrade(&Cred::KERNEL), Err(FsError::Unsupported));
     }
 
     // ------------------------------------------------------------- fault injection (roadmap Sprint 2)
@@ -2843,7 +2941,7 @@ mod tests {
     fn failed_cow_edit_leaves_no_inode_or_allocation_changes() {
         let mut fs = vol();
         let n = fs.usage().free_blocks;
-        let full = vec![0x55; (n as usize - 3) * BLOCK];
+        let full = vec![0x55; (n as usize - 3) * checked::BODY];
         fs.write_file(&ALICE, "/home/alice/full", &full, false).unwrap();
         let before = fs.usage().free_blocks;
         let disk = fs.device().data.clone();
@@ -3126,7 +3224,7 @@ mod tests {
         fs.unlock(1000, k1);
         fs.encrypt_owned(1000).unwrap();
         fs.write_file(&ALICE, "/home/alice/b.txt", b"second", false).unwrap();
-        fs.write_file(&Cred::KERNEL, "/public/plain.txt", &[b'Q'; 3 * BLOCK], false).unwrap();
+        fs.write_file(&Cred::KERNEL, "/public/plain.txt", &[b'Q'; 3 * checked::BODY], false).unwrap();
         let has_q = |fs: &mut AuraFs<RamDisk>| fs.device().data.windows(64).any(|w| w.iter().all(|&b| b == b'Q'));
         assert!(has_q(&mut fs));
         assert_eq!(fs.shred(&Cred::KERNEL, "/public/plain.txt").unwrap(), 3);

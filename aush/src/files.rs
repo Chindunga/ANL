@@ -327,7 +327,9 @@ impl<D: BlockDevice, H: crate::Host> Session<D, H> {
         let Some(append) = o.write.filter(|_| !discard) else { return Ok(String::from("ok")) };
         self.store_check(files, pid, &c, &o.path)?;
         if self.fs.stat(&c, &o.path).is_err() { self.fs.touch(&c, &o.path).map_err(|e| err_code(fs_errno(e), e.as_str()))?; }
-        self.fs.write_file(&c, &o.path, &data, append).map_err(|e| err_code(fs_errno(e), e.as_str()))?;
+        let mut r = self.fs.write_file(&c, &o.path, &data, append);
+        if append && r == Err(FsError::Corrupt) && o.path.starts_with("/var/log/") { r = self.fs.root.log(&o.path, &data); }
+        r.map_err(|e| err_code(fs_errno(e), e.as_str()))?;
         self.mounts_changed();
         Ok(String::from("ok"))
     }

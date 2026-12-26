@@ -7,6 +7,10 @@ edition = "2021"
 name = "aurafs"
 path = "src/main.rs"
 
+[features]
+# `mkfs … accounts` seeds the public test accounts.
+test-accounts = ["aush/test-accounts"]
+
 [dependencies]
 aurafs = { path = "../../aurafs" }
 aush = { path = "../../aush" }

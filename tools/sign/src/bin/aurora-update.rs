@@ -9,7 +9,7 @@ mod sysabi;
 
 /// What an image built from this tree is compatible with.
 fn this_tree() -> update::Compat {
-    update::Compat { abi_major: 1, abi_minor: sysabi::ABI_MINOR as u16, fs_min: aurafs::OLDEST_VERSION as u16, fs_max: aurafs::SHARED_VERSION as u16 }
+    update::Compat { abi_major: 1, abi_minor: sysabi::ABI_MINOR as u16, fs_min: aurafs::OLDEST_VERSION as u16, fs_max: aurafs::VERSION as u16 }
 }
 
 fn die(error: impl std::fmt::Display) -> ! { eprintln!("aurora-update: {error}"); exit(1) }
