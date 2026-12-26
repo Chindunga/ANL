@@ -213,3 +213,33 @@ fn the_sheet_asks_the_printer_and_sends_what_was_chosen() {
     key(&mut d, &mut p, Key::Enter);
     assert_eq!(p.printed[1], ("/home/alice/page.txt".into(), "old".into(), String::new()));
 }
+
+/// A program asks for the sheet (ABI 1.36): the one in front only, and not over something else that asks.
+#[test]
+fn a_program_asks_for_the_sheet() {
+    let mut p = Machine { rows: vec![printer("office")], ..Default::default() };
+    let mut d = desktop(&mut p);
+    d.surface_new(7, 200, 120, "One").expect("a window");
+    d.surface_new(8, 200, 120, "Two").expect("a window");
+    let file = "/home/alice/letter.txt";
+    let ask = |d: &mut Desktop, p: &mut Machine, id: u32| { let a = d.surface_print(id, file, p).0; a.split(' ').take(2).collect::<Vec<_>>().join(" ") };
+    let (acces, again) = (format!("err {}", aurora_gfx::sysabi::Errno::Acces as i32), format!("err {}", aurora_gfx::sysabi::Errno::Again as i32));
+    assert_eq!((ask(&mut d, &mut p, 7), ask(&mut d, &mut p, 9)), (acces.clone(), acces.clone()));
+    assert!(d.sheet.is_none());
+    assert_eq!(ask(&mut d, &mut p, 8), "ok");
+    assert_eq!(d.sheet.as_ref().unwrap().path, file);
+    assert_eq!(ask(&mut d, &mut p, 8), again);
+    // The keys are the sheet's, and the program's again when it is gone.
+    d.surface_events.clear();
+    key(&mut d, &mut p, Key::Char('x'));
+    assert!(d.surface_events.iter().all(|e| e.1 != aurora_gfx::sysabi::SURF_EV_KEY));
+    key(&mut d, &mut p, Key::Enter);
+    assert_eq!(p.printed, [(file.to_string(), "office".to_string(), String::new())]);
+    assert!(d.sheet.is_none());
+    d.surface_events.clear();
+    key(&mut d, &mut p, Key::Char('x'));
+    assert!(d.surface_events.iter().any(|e| (e.0, e.1) == (8, aurora_gfx::sysabi::SURF_EV_KEY)));
+    // Behind the lock there is no window in front.
+    d.lock("test", &mut p);
+    assert_eq!(ask(&mut d, &mut p, 8), acces);
+}

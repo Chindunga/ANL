@@ -667,7 +667,7 @@ understands.
   state, whether it accepts jobs and the formats it takes, shown in `print status`; `print check <name>` asks
   again. It also says what can be chosen for a job, which `print printers` shows in words.
 - **What is chosen for a job.** Copies, pages (`1-3,5`, `4-`), both sides (turned on the long or the short
-  edge), greyscale and the paper: in the print sheet of Files and Notes, or as words after the file, `print
+  edge), greyscale and the paper: in the print sheet of Files and Notes, which programs can open too (`SURF_PRINT`, ABI 1.36; Text Editor and Pictures do), or as words after the file, `print
   report.pdf copies 2 pages 1-3 two-sided grey paper a4`. They go to the printer as attributes of the job
   (`copies`, `page-ranges`, `sides`, `print-color-mode`, `media`), only those that were chosen. What the printer said
   it cannot do is refused before anything is sent; a printer that never said is asked for it. One that prints

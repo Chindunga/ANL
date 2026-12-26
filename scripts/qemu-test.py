@@ -5449,11 +5449,11 @@ def text_editor(q, require):
     k = q.mark(); q.right(x0 + 106, y0 + 24); time.sleep(0.8); q.shot("text-editor-menu"); keys("up", "ret")
     keys("shift-f10", "down", "down", "ret"); require(r"clipboard: 12 character\(s\) from", k, 15)
     # Its menus are on the bar at the top of the screen, by the keyboard and by the pointer; the program does what is chosen.
-    k = q.mark(); keys("meta_l-f10"); require(r"menu: of the program \(6 item", k, 15); keys("right"); require(r"menu: of the program \(9 item", k, 15)
+    k = q.mark(); keys("meta_l-f10"); require(r"menu: of the program \(7 item", k, 15); keys("right"); require(r"menu: of the program \(9 item", k, 15)
     time.sleep(0.4); q.shot("text-editor-bar"); keys("s", "ret"); require(r"menu: chose \(an item of the program\)", k, 15); keys("ctrl-c"); require(r"clipboard: 12 character\(s\) from", k, 15)
-    keys("end"); k = q.mark(); q.click(130, 16); require(r"menu: of the program \(6 item", k, 15); keys("o", "ret"); require(r"proc: edit: open dialog", k, 15); time.sleep(0.8)
+    keys("end"); k = q.mark(); q.click(130, 16); require(r"menu: of the program \(7 item", k, 15); keys("o", "ret"); require(r"proc: edit: open dialog", k, 15); time.sleep(0.8)
     # While it asks for a file nothing in them can be chosen.
-    k = q.mark(); keys("meta_l-f10"); require(r"menu: of the program \(6 item", k, 15); time.sleep(0.3); q.shot("text-editor-bar-off"); keys("ret", "esc", "esc")
+    k = q.mark(); keys("meta_l-f10"); require(r"menu: of the program \(7 item", k, 15); time.sleep(0.3); q.shot("text-editor-bar-off"); keys("ret", "esc", "esc")
     if "menu: chose" in log()[k:]: failures.append("text editor: something was chosen behind the file dialog")
     # A second press takes the word, a third the line with its tab.
     for n_presses, chars in ((2, 5), (3, 11)):
@@ -5696,6 +5696,8 @@ def pictures(q, require):
     m = require(r'wm: open app window "Screenshot[^"]*" 760x520 at (-?\d+),(-?\d+)', k, 60); x0, y0 = int(m.group(1)), int(m.group(2))
     require(r"proc: pictures: PNG 1024x768", k, 30); require(r"proc: pictures: read 640x480 in \d+ ms(?=\s)", k, 60)
     time.sleep(1.0); q.shot("pictures-fit")
+    # The system's print sheet for it, and away again; the picture has the keys afterwards.
+    k = q.mark(); keys("ctrl-p"); require(r"proc: pictures: print sheet", k, 15); require(r"print sheet: open for ", k, 15); time.sleep(0.4); q.shot("pictures-print"); keys("esc"); require(r"print sheet: closed", k, 15)
     k = q.mark(); keys("right"); require(r"proc: pictures: PNG 600x430", k, 30); require(r"proc: pictures: read 600x430 in", k, 60)
     # The area that was chosen on the screen, pixel for pixel: the row in the middle is found in the window.
     k = q.mark(); keys("right"); require(r"proc: pictures: PNG 301x201", k, 30); require(r"proc: pictures: read 301x201 in", k, 60)
@@ -7442,6 +7444,15 @@ def print_smoke():
             if len(got) != (2 if how else 1) or not all(re.fullmatch(want, g) for g in got): failures.append(f"print: the picture{how} became {got}")
         n = q.mark(); q.run("print /media/aurora-data/torn.png on drawn", r"out: [^\n]*job \d+ for 'drawn'")
         require(rf"\[fail\] print: job \d+ to {re.escape(P)}/ipp/pages: the file is damaged", n, 60)
+        # And from Pictures, by the system's sheet.
+        q.run("print default drawn", r"out: [^\n]*drawn"); q.run("permit pictures files.read", r"out: [^\n]*pictures may now use")
+        q.click(100, 300); n = q.mark(); q.run("run pictures /media/aurora-data/halves.png", r"started pictures as pid \d+"); require(r"proc: pictures: read \d+x\d+ in", n, 60); time.sleep(0.5)
+        n = q.mark(); q.mon("sendkey ctrl-p", 0.3); require(r"print sheet: open for halves\.png", n, 15); require(r"print sheet: drawn can: ", n, 15); q.shot("print-picture")
+        n = q.mark(); q.mon("sendkey ret", 0.3); require(r"print sheet: halves\.png sent to 'drawn'", n, 15)
+        got = drawn(n, f"{P}/ipp/pages")
+        if len(got) != 1 or "colours ff0000 0000ff" not in got[0]: failures.append(f"print: the picture from Pictures became {got}")
+        n = q.mark(); q.mon("sendkey ctrl-w", 0.3); require(r'wm: app window "halves\.png" gone', n, 15); q.click(100, 300)
+        q.run("print default office", r"out: [^\n]*office")
         q.run("print remove drawn", r"out: [^\n]*printer 'drawn' removed")
         q.run("print remove nobody", r"out: [^\n]*printer 'nobody' removed")
         q.run("print ~/page.txt on nobody", r"out: [^\n]*no printer of that name")
@@ -7497,6 +7508,15 @@ def print_smoke():
         if not printer_said(r"chosen copies=3 sides=two-sided-long-edge print-color-mode=monochrome media=iso_a4_210x297mm page-ranges=2-4\n"):
             failures.append("print: what was chosen in the sheet did not come to the printer")
         n = q.mark(); q.mon("sendkey esc", 0.3); require(r"frame: [^\n]*focus=(?!Notes)", n, 10)
+        # From programs: the Text Editor prints its file, after a change was saved.
+        q.click(100, 300); q.run("permit edit all", r"out: [^\n]*edit may now use"); q.run("permit pictures files.read", r"out: [^\n]*pictures may now use")
+        n = q.mark(); q.run("run edit page.txt", r"started edit as pid \d+"); require(r"proc: edit: opened \(\d{2,} bytes\)", n, 30); time.sleep(0.8)
+        n = q.mark(); q.mon("sendkey x", 0.3); q.mon("sendkey ctrl-p", 0.3); require(r"proc: edit: asked", n, 15); q.shot("print-edit-asks")
+        q.mon("sendkey tab", 0.3); q.mon("sendkey ret", 0.3); require(r"proc: edit: saved \(\d+ bytes\)", n, 15); require(r"print sheet: open for page.txt", n, 15); q.shot("print-edit")
+        n = q.mark(); q.mon("sendkey ret", 0.3); require(r"print sheet: page.txt sent to 'office'", n, 15)
+        require(rf"\[ ok \] print: job \d+ \({len(text) + 1} bytes\) sent to {re.escape(P)}/ipp/print", n, 30)
+        n = q.mark(); q.mon("sendkey ctrl-w", 0.3); require(r'wm: app window "page\.txt" gone', n, 15)
+        q.click(100, 300)
         # Printers in Settings: found, added, made the default, trusted by the certificate that is shown, and removed.
         n = q.mark(); q.click(300, 300); q.run("open settings"); require(r"focus=Settings", n, 15)
         for _ in range(8): q.mon("sendkey ctrl-tab", 0.3)

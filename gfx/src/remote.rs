@@ -49,6 +49,8 @@ pub enum Cmd {
     Appearance(u32),
     /// Opens a file the kernel checked the caller may read (in the Player for sound and video).
     OpenFile { id: u32, path: String },
+    /// ABI 1.36: the print sheet for a file, asked for by the program of surface `id`.
+    SurfacePrint { id: u32, path: String },
     /// The program of surface `id` (`prog`, its program name) stopped: `why` (a fault, out of memory, a panic).
     /// Comes before its `SurfaceGone`; the desktop offers to reopen it.
     AppCrashed { id: u32, prog: String, why: String },
@@ -244,6 +246,7 @@ impl Wire for Cmd {
             Cmd::NetState(s) => { w.u8(31); w.u8(*s); }
             Cmd::SurfaceAccess { id, text } => { w.u8(32); id.put(w); text.put(w); }
             Cmd::SurfaceMenus { id, text } => { w.u8(37); id.put(w); text.put(w); }
+            Cmd::SurfacePrint { id, path } => { w.u8(38); id.put(w); path.put(w); }
             Cmd::SurfaceLimits { id, min, max } => { w.u8(33); id.put(w); min.put(w); max.put(w); }
             Cmd::SurfaceTitle { id, title } => { w.u8(34); id.put(w); title.put(w); }
         }
@@ -278,6 +281,7 @@ impl Wire for Cmd {
             28 => Cmd::MediaInfo(r.get()?),
             36 => Cmd::Backdrop { size: r.get()?, why: r.get()? },
             30 => Cmd::GpuLayers(r.get()?),
+            38 => Cmd::SurfacePrint { id: r.get()?, path: r.get()? },
             31 => Cmd::NetState(r.u8()?),
             _ => return None,
         })
@@ -346,6 +350,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::SurfaceLimits { id, min, max } => { o.answer = d.surface_limits(id, min, max); Redraw::None }
         Cmd::SurfaceTitle { id, title } => { let (a, r) = d.surface_title(id, &title); o.answer = a; r }
         Cmd::OpenFile { id, path } => { let (a, r) = d.surface_open(id, &path, p); o.answer = a; r }
+        Cmd::SurfacePrint { id, path } => { let (a, r) = d.surface_print(id, &path, p); o.answer = a; r }
         Cmd::AppCrashed { id, prog, why } => { d.app_crashed(id, &prog, &why); Redraw::Full }
         Cmd::DropTake { id, token, text } => { o.answer = d.surface_drop(id, token, text); Redraw::None }
         Cmd::TextDrag { id, text } => { let (a, r) = d.surface_drag(id, text); o.answer = a; r }
@@ -411,7 +416,7 @@ mod tests {
             Cmd::Media { frame: Some((2, 2)), pos_ms: 9, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },
             Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 }, Cmd::Outputs(alloc::vec![(1024, 768, 1, 0, 1, 0), (800, 600, 2, 1, 2, -200)]), Cmd::Outputs(Vec::new()), Cmd::MediaInfo(crate::provider::MediaInfo { title: "song.mp3".into(), video: String::new(), audio: "MP3".into(), output: "HD Audio, line out".into(), dur_ms: 5000 }), Cmd::GpuLayers(true), Cmd::GpuLayers(false), Cmd::NetState(0), Cmd::NetState(3),
             Cmd::SurfaceNotify { id: 3, text: "Saved\nnotes.txt".into() }, Cmd::ClipSet { id: 3, text: "a\nb".into() }, Cmd::ClipGet(3),
-            Cmd::Appearance(3), Cmd::OpenFile { id: 3, path: "/public/chime.wav".into() },
+            Cmd::Appearance(3), Cmd::OpenFile { id: 3, path: "/public/chime.wav".into() }, Cmd::SurfacePrint { id: 3, path: "/home/alice/letter.txt".into() },
             Cmd::Backdrop { size: Some((2, 2)), why: String::new() }, Cmd::Backdrop { size: None, why: "the file is gone".into() },
             Cmd::AppCrashed { id: 3, prog: "demo".into(), why: "a page fault".into() }, Cmd::DropTake { id: 3, token: 2, text: false }, Cmd::DropTake { id: 3, token: 3, text: true }, Cmd::TextDrag { id: 3, text: "a\nb".into() },
             Cmd::SurfaceLimits { id: 3, min: (200, 100), max: (1024, 768) }, Cmd::SurfaceTitle { id: 3, title: "letter.txt".into() },

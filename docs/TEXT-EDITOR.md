@@ -17,6 +17,7 @@ Opens, changes and saves plain text files. It comes with the system, sealed unde
 | Key | Does |
 |---|---|
 | Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+W | New, Open, Save, Close |
+| Ctrl+P | Print: the system's [print sheet](DRIVERS.md) for the file. Unsaved changes are saved first, if you say so |
 | Ctrl+Z, Ctrl+Y | Undo, Redo: a word typed is one step |
 | Ctrl+X, Ctrl+C, Ctrl+V, Ctrl+A | Cut, Copy, Paste, Select all |
 | Ctrl+F, Ctrl+G | Find, Find again. In the find bar: Enter for the next, Escape to close it. Small and capital letters are the same |

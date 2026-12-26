@@ -946,10 +946,13 @@ impl Desktop {
             Some(App::Notes) if !self.notes.path.is_empty() => Some(self.notes.path.clone()),
             _ => None,
         };
-        let Some(path) = path else { return Redraw::None };
+        path.map_or(Redraw::None, |path| self.sheet_for(&path, p))
+    }
+
+    fn sheet_for(&mut self, path: &str, p: &mut dyn Provider) -> Redraw {
         if self.wifi.is_some() { self.set_wifi(false, p); }
         if self.centre.open { self.set_centre(false); }
-        let s = PrintSheet::new(&path, p.printers());
+        let s = PrintSheet::new(path, p.printers());
         self.trace.push(format!("print sheet: open for {}, {} printer(s)", s.name(), s.printers.len()));
         self.sheet = Some(s);
         self.present_rect(printsheet::extent(self.w as f32, self.h as f32));
@@ -1495,6 +1498,17 @@ impl Desktop {
         self.trace.push(format!("player: app window \"{}\" plays {}", win, path));
         self.open_media(path, p);
         (String::from("ok"), Redraw::Full)
+    }
+
+    /// Whether a question or the print sheet has the keys.
+    fn asked(&self) -> bool { self.elevate.is_some() || self.prompt.is_some() || self.sheet.is_some() || self.asking.is_some() }
+
+    /// The print sheet for a file, asked for by the program of surface `id` (ABI 1.36). The kernel checked that the program may
+    /// read it. Only the program in front may ask, and not over something else that asks.
+    pub fn surface_print(&mut self, id: u32, path: &str, p: &mut dyn Provider) -> (String, Redraw) {
+        if self.focused_client() != Some(id) { return (err(Errno::Acces, "only the window with the keyboard focus may ask for the print sheet"), Redraw::None); }
+        if self.asked() || self.find_open { return (err(Errno::Again, "something else asks the person"), Redraw::None); }
+        (String::from("ok"), self.sheet_for(path, p))
     }
 
     /// Surface `id` is gone (its program destroyed it or ended): its window closes.
@@ -2505,7 +2519,7 @@ impl Desktop {
         if let Event::Key(Key::Shot(what)) = ev { return self.shoot(what); }
         if let Some(r) = self.pick_event(ev) { return r; }
         // Escape ends a drag, and so does a question on the screen.
-        let asked = self.elevate.is_some() || self.prompt.is_some() || self.sheet.is_some() || self.asking.is_some();
+        let asked = self.asked();
         if (asked || ev == Event::Key(Key::Escape)) && self.drag_ends() && !asked { self.trace.push(String::from("drag: given up")); return Redraw::Full; }
         if self.elevate.is_some() { return self.elevate_event(ev, p); }
         if self.prompt.is_some() { return self.prompt_event(ev, p); }

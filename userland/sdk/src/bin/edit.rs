@@ -44,7 +44,8 @@ const OPEN: usize = 1;
 const SAVE: usize = 2;
 const SAVE_AS: usize = 3;
 const REVERT: usize = 4;
-const QUIT: usize = 6;
+const PRINT: usize = 6;
+const QUIT: usize = 8;
 /// Items of the Edit menu.
 const UNDO: usize = 0;
 const REDO: usize = 1;
@@ -64,7 +65,7 @@ const DRAFT_MS: u64 = 2000;
 const BAR_H: i32 = 36;
 
 /// What a question is about; the answer Yes does it.
-enum Ask { Replace(String), Overwrite, Revert, Forget }
+enum Ask { Replace(String), Overwrite, Revert, Forget, Print }
 
 struct Editor {
     /// What to open first.
@@ -124,6 +125,7 @@ impl Editor {
             Ask::Overwrite => (String::from("Another program changed this file. Save over it?"), "Save"),
             Ask::Revert => (String::from("Go back to the saved text?"), "Go back"),
             Ask::Forget => (String::from("This text has no file. Throw it away?"), "Throw away"),
+            Ask::Print => (String::from("The file is printed. Save the changes first?"), "Save"),
         };
         cx.ui.set_text(QUESTION, &q);
         cx.ui.set_text(YES, yes);
@@ -142,6 +144,7 @@ impl Editor {
         if !yes { return; }
         match what {
             Ask::Replace(p) => self.write(cx, &p),
+            Ask::Print => { self.save(cx); if !self.changed { self.print(cx); } }
             Ask::Forget => { self.changed = false; self.show(cx, Doc::new("")); }
             Ask::Overwrite => { let p = self.doc.path.clone(); self.write(cx, &p) }
             Ask::Revert => {
@@ -234,6 +237,16 @@ impl Editor {
         }
     }
 
+    /// The system's print sheet for the file, which has the text as it was saved.
+    fn print(&mut self, cx: &mut Cx) {
+        if self.doc.path.is_empty() { return self.say("Save the text first, then print it"); }
+        if self.changed { return self.ask(cx, Ask::Print); }
+        match cx.print(&self.doc.path) {
+            Ok(()) => log("print sheet"),
+            Err(e) => { log(&format!("print: {}", e.text())); self.say(&format!("Cannot print: {}", if e == Errno::NoSys { "this system has no print sheet" } else { e.text() })); }
+        }
+    }
+
     fn save_as(&mut self, cx: &mut Cx) {
         let dir = if self.doc.path.is_empty() { aurora_sdk::home() } else { String::from(textedit::folder(&self.doc.path)) };
         cx.open_dialog(NAMED, Mode::Save, &dir);
@@ -323,7 +336,7 @@ impl App for Editor {
     fn build(&mut self, ui: &mut Ui) {
         let (w, h) = ui.size();
         self.top = ui.app_menus(MENUS, alloc::vec![
-            Menu::new("File", &["New\tCtrl+N", "Open...\tCtrl+O", "Save\tCtrl+S", "Save as...", "Go back to saved", "-", "Close\tCtrl+W"]),
+            Menu::new("File", &["New\tCtrl+N", "Open...\tCtrl+O", "Save\tCtrl+S", "Save as...", "Go back to saved", "-", "Print...\tCtrl+P", "-", "Close\tCtrl+W"]),
             Menu::new("Edit", &["Undo\tCtrl+Z", "Redo\tCtrl+Y", "-", "Cut\tCtrl+X", "Copy\tCtrl+C", "Paste\tCtrl+V", "Select all\tCtrl+A", "-", "Find...\tCtrl+F", "Find again\tCtrl+G", "Replace...\tCtrl+H"])]);
         let at = places(w as i32, h as i32, self.top, 0);
         let r = |id: u16| at.iter().find(|p| p.0 == id).map_or(Rect::new(0, 0, 0, 0), |p| p.1);
@@ -398,6 +411,7 @@ impl App for Editor {
             }
             Action::Menu(MENUS, FILE, SAVE) => self.save(cx),
             Action::Menu(MENUS, FILE, SAVE_AS) => self.save_as(cx),
+            Action::Menu(MENUS, FILE, PRINT) => self.print(cx),
             Action::Menu(MENUS, FILE, REVERT) => self.ask(cx, Ask::Revert),
             Action::Menu(MENUS, FILE, QUIT) => { log("close"); cx.quit(); }
             Action::Menu(MENUS, EDIT, UNDO) => if cx.ui.undo(TEXT) { self.edited(cx); },

@@ -21,7 +21,7 @@ Shows PNG, JPEG and BMP files, one after the other in their folder. It comes wit
 | +, - | Larger, smaller: 5, 10, 25, 50, 75, 100, 200, 400 and 800 percent. Smaller than what fits is not offered |
 | 0, 1 | As large as fits, and full size: one pixel of the picture for one of the screen |
 | R, L | Turn right, turn left. Only what is seen turns; the file is never changed |
-| Ctrl+O, Ctrl+W | Open, Close |
+| Ctrl+O, Ctrl+P, Ctrl+W | Open, Print, Close |
 
 The menus on the bar at the top of the screen and the buttons at the bottom have the same. With the mouse, dragging moves a picture that is larger than the window, and
 the wheel makes it larger and smaller. The line at the bottom says how large the picture is, its format, the size it is shown in and which
@@ -36,6 +36,12 @@ one of the folder it is. The screen reader is told the name and the size.
 | BMP | 1, 4, 8, 16, 24 and 32 bits | Packed ones (RLE), headers before Windows 3 |
 
 What is transparent shows the window's own colour. Colour profiles and gamma are not looked at.
+
+## Printing
+
+Print in the File menu opens the system's [print sheet](DRIVERS.md) for the file. The printer gets the file itself if it takes its kind,
+otherwise one page that is drawn from it: all of the picture, as the camera held it, turned if it is larger on the paper that way. How it is turned or
+how large it is shown in the window does not count. A damaged picture is not printed.
 
 ## A picture as the wallpaper
 
@@ -74,4 +80,4 @@ The log has sizes and times, never a name.
 
 ## Limits
 
-One window shows one picture. Nothing can be changed or saved; there is no GIF, WebP, TIFF or HEIC, and no printing yet.
+One window shows one picture. Nothing can be changed or saved; there is no GIF, WebP, TIFF or HEIC.

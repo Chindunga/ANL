@@ -114,7 +114,7 @@ pub(crate) fn net_call(s: &mut Sess, pid: u32, id: u8, args: &[&str], room: usiz
 
 /// Serves one `call` from a user process: runs the Aura call with the
 /// process's own credentials and sends back the folder/user header + output.
-/// Whether the program of `req` may read `path` (`SURF_PLAY`, ABI 1.22): its path limits, then, for an app,
+/// Whether the program of `req` may read `path` (`SURF_PLAY`, ABI 1.22; `SURF_PRINT`, 1.36): its path limits, then, for an app,
 /// its permissions, as for `CALL_OPEN` to read. No prompt is offered: an app asks for `files.read` there by
 /// opening the file itself first.
 pub(crate) fn play_allowed(con: &mut Console, req: &proc::CallReq, path: &str) -> Result<(), String> {
@@ -131,7 +131,7 @@ pub(crate) fn play_allowed(con: &mut Console, req: &proc::CallReq, path: &str) -
     match apppkg::check(&caller, aush::calls::READ, &[path], &resolve) {
         apppkg::Verdict::Allow => Ok(()),
         _ => {
-            serial::write_line(&format!("[deny] pid {}: may not play {} (it cannot read it)", req.pid, abs));
+            serial::write_line(&format!("[deny] pid {}: may not have {} played or printed (it cannot read it)", req.pid, abs));
             Err(format!("this program may not read {}", abs))
         }
     }

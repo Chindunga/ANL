@@ -5302,11 +5302,11 @@ def text_editor(q, require):
     k = q.mark(); q.right(x0 + 106, y0 + 24); time.sleep(0.8); q.shot("text-editor-menu"); keys("up", "ret")
     keys("shift-f10", "down", "down", "ret"); require(r"clipboard: 12 character\(s\) from", k, 15)
     # Its menus are on the bar at the top of the screen, by the keyboard and by the pointer; the program does what is chosen.
-    k = q.mark(); keys("meta_l-f10"); require(r"menu: of the program \(6 item", k, 15); keys("right"); require(r"menu: of the program \(9 item", k, 15)
+    k = q.mark(); keys("meta_l-f10"); require(r"menu: of the program \(7 item", k, 15); keys("right"); require(r"menu: of the program \(9 item", k, 15)
     time.sleep(0.4); q.shot("text-editor-bar"); keys("s", "ret"); require(r"menu: chose \(an item of the program\)", k, 15); keys("ctrl-c"); require(r"clipboard: 12 character\(s\) from", k, 15)
-    keys("end"); k = q.mark(); q.click(130, 16); require(r"menu: of the program \(6 item", k, 15); keys("o", "ret"); require(r"proc: edit: open dialog", k, 15); time.sleep(0.8)
+    keys("end"); k = q.mark(); q.click(130, 16); require(r"menu: of the program \(7 item", k, 15); keys("o", "ret"); require(r"proc: edit: open dialog", k, 15); time.sleep(0.8)
     # While it asks for a file nothing in them can be chosen.
-    k = q.mark(); keys("meta_l-f10"); require(r"menu: of the program \(6 item", k, 15); time.sleep(0.3); q.shot("text-editor-bar-off"); keys("ret", "esc", "esc")
+    k = q.mark(); keys("meta_l-f10"); require(r"menu: of the program \(7 item", k, 15); time.sleep(0.3); q.shot("text-editor-bar-off"); keys("ret", "esc", "esc")
     if "menu: chose" in log()[k:]: failures.append("text editor: something was chosen behind the file dialog")
     # A second press takes the word, a third the line with its tab.
     for n_presses, chars in ((2, 5), (3, 11)):
@@ -5549,6 +5549,8 @@ def pictures(q, require):
     m = require(r'wm: open app window "Screenshot[^"]*" 760x520 at (-?\d+),(-?\d+)', k, 60); x0, y0 = int(m.group(1)), int(m.group(2))
     require(r"proc: pictures: PNG 1024x768", k, 30); require(r"proc: pictures: read 640x480 in \d+ ms(?=\s)", k, 60)
     time.sleep(1.0); q.shot("pictures-fit")
+    # The system's print sheet for it, and away again; the picture has the keys afterwards.
+    k = q.mark(); keys("ctrl-p"); require(r"proc: pictures: print sheet", k, 15); require(r"print sheet: open for ", k, 15); time.sleep(0.4); q.shot("pictures-print"); keys("esc"); require(r"print sheet: closed", k, 15)
     k = q.mark(); keys("right"); require(r"proc: pictures: PNG 600x430", k, 30); require(r"proc: pictures: read 600x430 in", k, 60)
     # The area that was chosen on the screen, pixel for pixel: the row in the middle is found in the window.
     k = q.mark(); keys("right"); require(r"proc: pictures: PNG 301x201", k, 30); require(r"proc: pictures: read 301x201 in", k, 60)

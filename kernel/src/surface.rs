@@ -73,6 +73,8 @@ static NOTES: AtomicU64 = AtomicU64::new(0);
 static CLIPS: AtomicU64 = AtomicU64::new(0);
 static LOOKS: AtomicU64 = AtomicU64::new(0);
 static PLAYS: AtomicU64 = AtomicU64::new(0);
+/// Print sheets programs asked for (ABI 1.36).
+static SHEETS: AtomicU64 = AtomicU64::new(0);
 static DROPS: AtomicU64 = AtomicU64::new(0);
 static ACCESS: AtomicU64 = AtomicU64::new(0);
 /// Sizes a window may have and new titles, told by programs (ABI 1.31).
@@ -273,7 +275,7 @@ impl Surfaces {
                 service_answer(&req, reply, &DROPS);
                 Redraw::None
             }
-            sysabi::SURF_NOTIFY | sysabi::SURF_CLIP_SET | sysabi::SURF_CLIP_GET | sysabi::SURF_APPEARANCE | sysabi::SURF_PLAY => {
+            sysabi::SURF_NOTIFY | sysabi::SURF_CLIP_SET | sysabi::SURF_CLIP_GET | sysabi::SURF_APPEARANCE | sysabi::SURF_PLAY | sysabi::SURF_PRINT => {
                 let Some(id) = u32_at(d, 2) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
                 let Some(k) = self.list.iter().position(|s| s.id == id && s.pid == req.pid) else { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None };
                 let Ok(text) = core::str::from_utf8(&d[6.min(d.len())..]) else { answer(&req, Err((Errno::Inval, "text is not UTF-8"))); return Redraw::None };
@@ -293,14 +295,18 @@ impl Surfaces {
                     }
                     sysabi::SURF_CLIP_GET => (Cmd::ClipGet(id), &CLIPS),
                     sysabi::SURF_APPEARANCE => (Cmd::Appearance(id), &LOOKS),
-                    // The caller's right to read the file was checked before this (`main.rs`, as for CALL_OPEN).
+                    // The caller's right to read the file was checked before this (`desk.rs`, as for CALL_OPEN), here too.
+                    sysabi::SURF_PRINT => {
+                        crate::serial::write_line(&format!("[ ok ] surface: pid {} asks for the print sheet", req.pid));
+                        (Cmd::SurfacePrint { id, path: text }, &SHEETS)
+                    }
                     _ => {
                         crate::serial::write_line(&format!("[ ok ] surface: pid {} plays {}", req.pid, text));
                         (Cmd::OpenFile { id, path: text }, &PLAYS)
                     }
                 };
                 let reply = desk.surface_service(cmd, p);
-                let full = op == sysabi::SURF_PLAY && reply.as_deref() == Some("ok");
+                let full = matches!(op, sysabi::SURF_PLAY | sysabi::SURF_PRINT) && reply.as_deref() == Some("ok");
                 service_answer(&req, reply, counter);
                 if full { Redraw::Full } else { Redraw::None }
             }
@@ -436,6 +442,6 @@ impl Surfaces {
 /// For `display`: surfaces now, and since start.
 pub fn status() -> String {
     let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
-    format!("app surfaces: {} open, {} created, {} commit(s), {} resize(s), {} presented notice(s), {} refused\napp services: {} notification(s), {} clipboard use(s), {} appearance ask(s), {} play(s), {} drop(s) taken, {} drop read(s), {} crash notice(s), {} description(s) for the reader, {} title(s) and size limit(s)",
-        g(&OPEN), g(&CREATED), g(&COMMITS), g(&RESIZES), g(&PRESENTED), g(&REFUSED), g(&NOTES), g(&CLIPS), g(&LOOKS), g(&PLAYS), g(&DROPS), g(&GRANTS_USED), g(&CRASHES), g(&ACCESS), g(&TOLD))
+    format!("app surfaces: {} open, {} created, {} commit(s), {} resize(s), {} presented notice(s), {} refused\napp services: {} notification(s), {} clipboard use(s), {} appearance ask(s), {} play(s), {} drop(s) taken, {} drop read(s), {} crash notice(s), {} description(s) for the reader, {} title(s) and size limit(s), {} print sheet(s)",
+        g(&OPEN), g(&CREATED), g(&COMMITS), g(&RESIZES), g(&PRESENTED), g(&REFUSED), g(&NOTES), g(&CLIPS), g(&LOOKS), g(&PLAYS), g(&DROPS), g(&GRANTS_USED), g(&CRASHES), g(&ACCESS), g(&TOLD), g(&SHEETS))
 }

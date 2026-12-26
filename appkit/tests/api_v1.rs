@@ -130,6 +130,13 @@ fn the_1_9_interface() {
     let _ = Action::Drag("text".into());
 }
 
+/// What 1.12 added to this crate: whether the system has a print sheet.
+#[test]
+fn the_1_12_interface() {
+    assert!(appkit::SDK_VERSION >= (1, 12));
+    assert!(Features::for_abi(36).print && !Features::for_abi(35).print);
+}
+
 /// What 1.6 added to this crate.
 #[test]
 fn the_1_6_interface() {

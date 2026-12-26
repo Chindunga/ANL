@@ -35,7 +35,8 @@ const FILE: usize = 0;
 const VIEW: usize = 1;
 /// Items of the File menu.
 const OPEN: usize = 0;
-const QUIT: usize = 2;
+const PRINT: usize = 2;
+const QUIT: usize = 4;
 /// Items of the View menu.
 const NEXT: usize = 0;
 const PREVIOUS: usize = 1;
@@ -200,6 +201,7 @@ impl Viewer {
         if ui.text(STATUS) != text { ui.set_text(STATUS, &text); }
         let (some, more) = (self.view.is_some(), self.folder.len() > 1);
         for (id, on) in [(BEFORE, more), (AFTER, more), (SMALLER, some), (LARGER, some), (FIT, some)] { ui.set_enabled(id, on); }
+        ui.set_item_enabled(MENUS, FILE, PRINT, some);
         for (item, on) in [(NEXT, more), (PREVIOUS, more), (ZOOM_IN, some), (ZOOM_OUT, some), (WHOLE, some), (FULL, some), (RIGHT, some), (LEFT, some)] { ui.set_item_enabled(MENUS, VIEW, item, on); }
     }
 
@@ -233,7 +235,7 @@ impl App for Viewer {
     fn build(&mut self, ui: &mut Ui) {
         let (w, h) = ui.size();
         self.top = ui.app_menus(MENUS, alloc::vec![
-            Menu::new("File", &["Open...\tCtrl+O", "-", "Close\tCtrl+W"]),
+            Menu::new("File", &["Open...\tCtrl+O", "-", "Print...\tCtrl+P", "-", "Close\tCtrl+W"]),
             Menu::new("View", &["Next\tRight", "Previous\tLeft", "-", "Larger\t+", "Smaller\t-", "Fit\t0", "Full size\t1", "-", "Turn right\tR", "Turn left\tL"])]);
         let at = places(w as i32, h as i32, self.top);
         let r = |id: u16| at.iter().find(|p| p.0 == id).map_or(Rect::new(0, 0, 0, 0), |p| p.1);
@@ -315,6 +317,14 @@ impl App for Viewer {
             Action::Menu(MENUS, FILE, OPEN) => {
                 let dir = if self.path.is_empty() { format!("{}/Pictures", aurora_sdk::home().trim_end_matches('/')) } else { String::from(split(&self.path).0) };
                 cx.open_dialog(OPENED, Mode::Open, &if fs::exists(&dir) { dir } else { aurora_sdk::home() });
+                return;
+            }
+            Action::Menu(MENUS, FILE, PRINT) => {
+                if self.view.is_none() { return; }
+                match cx.print(&self.path) {
+                    Ok(()) => log("print sheet"),
+                    Err(e) => { log(&format!("print: {}", e.text())); cx.ui.set_text(STATUS, &format!("Cannot print: {}", if e == Errno::NoSys { "this system has no print sheet" } else { e.text() })); }
+                }
                 return;
             }
             Action::Menu(MENUS, FILE, QUIT) => { log("close"); return cx.quit(); }

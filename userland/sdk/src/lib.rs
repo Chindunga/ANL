@@ -114,6 +114,12 @@ impl Cx<'_> {
         if !self.features.services { return Err(Errno::NoSys); }
         service(sysabi::SURF_PLAY, self.surface, path.as_bytes()).map(|_| ())
     }
+    /// Opens the system's print sheet for a file, named from the root (1.12, ABI 1.36). The person chooses the printer there, or
+    /// closes it. The app must be able to read the file, and its window must have the keyboard focus.
+    pub fn print(&mut self, path: &str) -> Result<(), Errno> {
+        if !self.features.print { return Err(Errno::NoSys); }
+        service(sysabi::SURF_PRINT, self.surface, path.as_bytes()).map(|_| ())
+    }
     /// The path of a file dropped on the window (`Event::Drop`), once per token. The app may then read that
     /// file once (`fs::read`), within a minute, even outside what its permissions reach (ABI 1.23).
     pub fn take_drop(&mut self, token: u32) -> Result<String, Errno> {

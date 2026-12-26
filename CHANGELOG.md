@@ -29,6 +29,7 @@
 - Printers in Settings: an administrator finds the printers on the network, adds them with a click or by address, compares and trusts the certificate of an encrypted one, chooses the default and removes them. The Terminal was needed for that before.
 - Printing: copies, pages, paper, both sides and greyscale can be chosen in the print sheet and with `print` (`print report.pdf copies 2 pages 1-3 two-sided`), as far as the printer has them. If a printer leaves something out, the notice of the finished job says so. `print default <name>` changes the default printer.
 - Printing: text files print on printers that take no text, which are most of the newer ones. They were refused there. The pages are drawn on this computer, in the letters of the Terminal, with name and page number at the foot. PNG and BMP pictures, screenshots for example, print there too: as large as the paper lets them be.
+- Text Editor and Pictures print: Print in the File menu, or Ctrl+P, opens the system's print sheet. Any app can ask for it for a file it may read (SDK 1.12, ABI 1.36); the printer is chosen by you, and the app is not told which.
 - Memory: the print service takes memory as it needs it, not 24 MiB from the start.
 - Printing: a printer that is switched off no longer keeps jobs for other printers waiting.
 - Files: Ctrl+Z takes back what was moved, renamed, copied, made or put into the Trash, and Ctrl+Y does it again. Edit in Text Editor is in the menus, or Ctrl+E.

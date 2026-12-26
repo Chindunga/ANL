@@ -74,6 +74,8 @@ impl Demo {
         check("a missing file", fs::read(&format!("{}/none", dir), 16) == Err(Errno::NoEnt));
         check("a file outside its permissions is refused", fs::read("/public/welcome.txt", 4096).is_err_and(aurora_sdk::denied));
         check("a file it may not read is not played", cx.play("/public/welcome.txt") == Err(Errno::Acces));
+        check("nor printed", cx.print("/public/welcome.txt") == Err(Errno::Acces));
+        check("a file to print is named from the root", cx.print("welcome.txt") == Err(Errno::Inval));
         check("a text file is not played", cx.play(&path) == Err(Errno::Inval));
         check("a line in its own log", aurora_sdk::log::line("SDK checks ran (showing in ~/Library/Logs)").is_ok());
         check("an empty line is refused", aurora_sdk::log::line("   ").is_err());

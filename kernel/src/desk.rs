@@ -197,8 +197,10 @@ impl Desk {
             // App windows: served here, where the desktop is.
             if req.data.first() == Some(&sysabi::CALL_SURFACE) && req.token == 0 {
                 let uid = con.s.me.uid;
-                if req.data.get(1) == Some(&sysabi::SURF_PLAY) {
+                if matches!(req.data.get(1), Some(&(sysabi::SURF_PLAY | sysabi::SURF_PRINT))) {
                     let path = String::from_utf8_lossy(req.data.get(6..).unwrap_or(&[])).into_owned();
+                    // (The sheet reads the file later, as the person: from another folder it would be another file.)
+                    if req.data[1] == sysabi::SURF_PRINT && !path.starts_with('/') { surface::refuse(&req, sysabi::Errno::Inval, "the path starts at the root"); continue; }
                     if let Err(why) = play_allowed(con, &req, &path) { surface::refuse(&req, sysabi::Errno::Acces, &why); continue; }
                 }
                 let r = self.surfaces.serve(&mut self.screen, con, req, uid);

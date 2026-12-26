@@ -33,8 +33,8 @@ pub const MAGIC: u32 = 0x4B53_4544; // "DESK"
 /// screenshot goes to its file). 14: `Look` instead of `Theme`, `Backdrop`, and the provider's `backdrop` and `keep` calls. 15:
 /// `SurfaceMenus` (ABI 1.35). 16: `UpdateNote` says what is installed by itself. 17: the
 /// provider's `printers` says what each printer can do, `print_file` takes what was chosen for the job, and
-/// `printers_found` and `printer_do` are new (Settings > Printers).
-pub const VERSION: u32 = 17;
+/// `printers_found` and `printer_do` are new (Settings > Printers). 18: `SurfacePrint` (ABI 1.36).
+pub const VERSION: u32 = 18;
 /// Messages from the kernel (the first byte; sender pid 0).
 pub const MSG_HELLO: u8 = 1;
 pub const MSG_WAKE: u8 = 2;

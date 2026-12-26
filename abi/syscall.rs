@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 35;
+pub const ABI_MINOR: u32 = 36;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,6 +443,11 @@ pub const CALL_STAT: u8 = 0xF9;
 /// most `SURF_MENUS_N` menus of `SURF_MENUS_ITEMS` items, names of `SURF_MENU_NAME` characters; no text: no menus. Answers
 /// `ok <n>`, which grows with every change. An item that was chosen sends `SURF_EV_MENU` (a = menu | item << 16, from 0; b = the
 /// n of the menus it was chosen in).
+///
+/// Printing (ABI 1.36): `SURF_PRINT` id u32, path (from the root): the system's print sheet opens for that file. The person chooses
+/// the printer there and what is asked of it, or closes it; the program is not told which. The window must have the
+/// keyboard focus, and the caller must be able to read the file itself, as for `SURF_PLAY` (`Acces` otherwise). `Again` while
+/// something else asks the person.
 pub const CALL_SURFACE: u8 = 0xFA;
 pub const SURF_CREATE: u8 = 1;
 pub const SURF_COMMIT: u8 = 2;
@@ -496,6 +501,8 @@ pub const SURF_DRAG: u8 = 16;
 pub const SURF_TAKE_TEXT: u8 = 17;
 /// ABI 1.35.
 pub const SURF_MENUS: u8 = 18;
+/// ABI 1.36.
+pub const SURF_PRINT: u8 = 19;
 pub const SURF_MENUS_MAX: usize = 4096;
 pub const SURF_MENUS_N: usize = 8;
 pub const SURF_MENUS_ITEMS: usize = 32;
