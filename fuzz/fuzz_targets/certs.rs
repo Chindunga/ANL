@@ -1,6 +1,7 @@
 //! The certificates a TLS server shows, checked against the trust store (`netproto::chain`). Nobody can sign for the
 //! authorities here (their keys are gone), so whatever is taken has to be what they signed.
-//! Input: a byte that picks the name asked for, then certificates, each after its length (two bytes, little-endian).
+//! Input: a byte that picks the name asked for, then certificates, each after its length (two bytes, little-endian). With bit 7 of
+//! the first byte the last of them is a list of withdrawn certificates that lies in the trust store.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use netproto::{chain, x509};
@@ -27,6 +28,13 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(i) = chain::check(&STORE, &shown, host, NOW) {
         assert!(i < STORE.len());
         assert!(GOOD.iter().any(|(h, c)| *h == host && shown[0].starts_with(&c[..1]) && shown[0].windows(signed(c).len()).any(|w| w == signed(c))), "taken for {host}, and nobody signed it");
+    }
+    // A list can only take away, and only what its authority says: nobody can say it in the place of these.
+    if let (true, Some(list)) = (pick & 0x80 != 0, shown.pop()) {
+        let _ = (x509::list_date(list), chain::list_is_good(list), x509::trusted(list));
+        let (without, with) = (chain::check(&STORE, &shown, host, NOW), chain::check(&[&STORE[..], &[list]].concat(), &shown, host, NOW));
+        // (Anything else there may be a certificate: whoever puts one in the trust store trusts it.)
+        assert!(x509::list_date(list).is_none() || with == without || with.is_err_and(|w| !w.contains("was withdrawn")), "{without:?}, and with a list {with:?}");
     }
     for c in &shown {
         let _ = (x509::names(c), x509::validity(c), x509::p256_key(c));

@@ -23,6 +23,7 @@ the kernel runs; nothing is copied into a test double.
 | `print` | HTTP and IPP answers from a printer. | Any device on the network can say it is a printer. |
 | `updates` | What an update server sends: addresses, HTTP answers cut anywhere, the list before and after its signature is checked; the facts the kernel writes for `updaterd`. | The server, or whoever answers in its place, may be hostile. |
 | `certs` | The certificates a TLS server shows, checked against a trust store: names, dates, paths, signatures. It fails if anything counts that no authority there signed. | Anyone on the network can show certificates. |
+| `tls` | A TLS connection (`tls/`), both versions, with a server in the same process and somebody between who changes, removes, repeats or adds bytes; or made-up bytes for a server. It fails if the program hears anything the server did not say, takes a cut connection for the end, or an honest one does not work. | Anyone on the way can do this. |
 | `net` | The packet filter, router advertisements, DHCPv6 answers and certificates. | They arrive from the network. |
 | `stack` | netd's TCP/IP stack: smoltcp with netd's features, sizes and sockets. Raw frames, TCP segments that follow its sequence numbers, DHCP and UDP datagrams, time passing and what programs do. Everything it sends must be whole, and it must come to rest. | Every frame the firewall lets in reaches it. |
 | `wifi` | 802.11 frames as a station receives them, and the WPA handshake. | Anyone in radio range can send them. |
@@ -72,6 +73,7 @@ The same day `updates` was added with the update server (876,399 runs in 4 minut
 and `fs_image` ran for 5 minutes on ext4 volumes with something in their journals (163,806 runs, 6,870 edges, clean).
 On 2026-12-26 it ran for 15 minutes with a new rule, that a volume is clean for a check after its repair (91,560 runs, 7,518 edges, clean).
 `certs` was added with the new certificate check (851,820 runs in 200 s, 3,267 edges, clean).
+`tls` was added with the new TLS library (273,186), and `certs` learned lists of withdrawn certificates (4,753,096).
 
 `elf` and `shell` run slowly, so their counts are low for the time spent.
 

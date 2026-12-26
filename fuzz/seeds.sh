@@ -4,7 +4,7 @@
 # shell lines from the tests. Run from the repository root after `scripts/build-media.sh`.
 set -euo pipefail
 C=fuzz/corpus; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/net $C/print $C/wifi $C/aml $C/stack $C/updates $C/certs $C/picture $C/paper $C/zip
+mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/net $C/print $C/wifi $C/aml $C/stack $C/updates $C/certs $C/tls $C/picture $C/paper $C/zip
 sel() { { printf "\\x$(printf %02x "$1")"; cat "$2"; } > "$3"; }
 # File systems (first byte: 0 scan, 1 FAT12, 2 FAT16, 3 FAT32, 4 exFAT, 5 ext, 6 NTFS, 7 ISO, 8 AuraFS, 9 APFS).
 truncate -s 1M $T/f12; mkfs.fat -F 12 $T/f12 >/dev/null; MTOOLS_SKIP_CHECK=1 mmd -i $T/f12 ::/d; echo hi > $T/hi; MTOOLS_SKIP_CHECK=1 mcopy -i $T/f12 $T/hi ::/d/hi.txt
@@ -50,6 +50,18 @@ der = lambda n: open(f"{sys.argv[1]}/{n}.der", "rb").read()
 for name, pick, shown in [("rsa-p384-p256", 0, ["web-p256", "mid-p384"]), ("rsa", 1, ["web-rsa", "mid-rsa"]), ("p384", 2, ["web-p384"]), ("ed25519", 3, ["web-ed25519"]), ("address", 4, ["web-p256", "root-rsa", "mid-p384"]),
                           ("shop", 5, ["shop"]), ("inside", 6, ["web-inside", "own"]), ("itself", 7, ["own-made"]), ("forged", 0, ["forged", "shop"]), ("below", 0, ["web-below", "below", "mid-p384"]), ("outside", 0, ["web-outside", "own"])]:
     open(f"{sys.argv[2]}/{name}", "wb").write(bytes([pick]) + b"".join(len(c).to_bytes(2, "little") + c for c in map(der, shown)))
+# With a list of withdrawn certificates in the trust store: of an authority that is not there, and in the name of one that is.
+for name in ("root-mid", "stranger"):
+    l = open(f"{sys.argv[1]}/../withdrawn/{name}.crl", "rb").read()
+    open(f"{sys.argv[2]}/list-{name}", "wb").write(b"\x80" + b"".join(len(c).to_bytes(2, "little") + c for c in (der("web-p256"), der("mid-p384"), l)))
+PY
+# A TLS connection: every version, cipher and key exchange, with the server's certificate checked or only seen, in small and large pieces.
+python3 - "$C/tls" <<'PY'
+import sys
+for how in range(24):
+    for step in (0, 3, 255):
+        for who in (0, 0x40): open(f"{sys.argv[1]}/{how}-{step}-{who}", "wb").write(bytes([how | who, step]))
+for kind in range(5): open(f"{sys.argv[1]}/changed-{kind}", "wb").write(bytes([0, 9, kind, 200, 0, 3, kind, 0x20, 4, 1]))
 PY
 # Pictures: the part and the size first, all of it in 40x30 here.
 for f in pictures/tests/data/*; do { printf '\x27\x00\x1d\x00\x00\x00\x00\x00\x00\x06'; cat "$f"; } > $C/picture/$(basename "$f"); done

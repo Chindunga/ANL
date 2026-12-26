@@ -807,45 +807,66 @@ Not yet for IPv6: DHCPv6 prefix delegation.
 
 ### TLS for programs
 
-Programs get TLS 1.3 from a library that runs inside them, not from a system service, so a flaw in TLS stays
-inside the program that uses it. The library is `embedded-tls` 0.19; who the server is, `netproto::chain` checks. The
-`tlsget` app (`userland/src/bin/tlsget.rs`) shows how a program uses it.
+Programs get TLS 1.3 and 1.2 from a library that runs inside them, not from a system service, so a flaw in TLS stays
+inside the program that uses it. The crate is `tls/` (`aurora-tls`, `no_std`); `tlsget`, `updaterd` and `printd` use it. The
+`tlsget` app (`userland/src/bin/tlsget.rs`) shows how.
 
-- **Protocol.** TLS 1.3 only, cipher suite `TLS_AES_128_GCM_SHA256`, key exchange on P-256. The connection
-  under it is an ordinary `CALL_NET_*` TCP connection, so the `network` permission, the system-call filter and
-  the firewall govern it as before.
+- **What does what.** `rustls` 0.23 does the handshake and the records, without its own cipher library.
+  `tls/src/suites.rs` gives it the ciphers, hashes and key exchanges of RustCrypto and dalek. `tls/src/who.rs` decides whom
+  to believe: `netproto::chain` against the trust store, or one certificate that is expected (printers).
+- **Protocol.** The newest version that both sides know. A server that knows 1.3 and answers with 1.2 is refused, as
+  somebody on the way may have taken 1.3 out of the offer (RFC 8446 §4.1.3).
+  - Ciphers: ChaCha20-Poly1305, AES-128-GCM and AES-256-GCM. Key exchange: X25519, P-256 and P-384, always with keys made
+    for the one connection.
+  - Not there, because they are weak: TLS 1.1 and older, CBC ciphers, key exchange with the certificate's RSA key, SHA-1,
+    renegotiation, compression. Nothing is kept from one connection for the next (no session tickets, no early data).
+  - The connection under it is an ordinary `CALL_NET_*` TCP connection, so the `network` permission, the system-call
+    filter and the firewall govern it as before.
+  - A connection that ends without the server saying so is an error for a web server's file, as it may have been cut.
 - **Certificate checks.** None can be turned off.
   - The trust store is `/System/Library/Certificates`. Every DER or PEM certificate in it counts
-    (`netproto::x509::certificates`). Only the admin writes there.
+    (`netproto::x509::trusted`). Only the admin writes there.
   - The path from the server to an authority is worked out by `rustls-webpki`: every signature, each certificate's
     dates against the clock, that each issuer is an authority at all, may issue for this name and this far down, and
     that the certificate is one for servers. It may carry RSA (2048 bits and more), P-256, P-384 and Ed25519 keys,
     in any mixture, and the order in which the server shows its certificates does not matter.
   - The server's certificate must name the host or the address the program asked for (SNI is sent for a name). A
     server's own certificate in the trust store counts for that server.
+  - Withdrawn certificates: an authority's list of them (a CRL, DER or PEM) may lie in the trust store too. A certificate
+    on it, or one that depends on an authority on it, is refused. The newest list of an authority counts, however old it is.
+    An authority without a list withdraws nothing. A list that is not signed by the authority it names makes that
+    authority's certificates refused; one that only says what changed since another (a delta) is not used, and the log says so.
   - The server's signature over the handshake must be made with the certificate's key.
   - Whatever is wrong ends the handshake before anything is sent, and the program can say what it was.
-  - Until 2026-12-25 the library's own check was used. It did not ask whether an issuer was an authority: whoever had
+  - Until 2026-12-25 the TLS library's own check was used. It did not ask whether an issuer was an authority: whoever had
     an ordinary certificate under a trusted authority could make one for any other name. It also knew P-256 only.
-- **Randomness.** Keys come from `CALL_RANDOM`.
+- **Randomness.** Keys come from `CALL_RANDOM`; without it there is no connection.
 - **Build.** The userland has no SSE, so the AES and GHASH code is forced onto its portable software paths
   (`aes_force_soft`, `polyval_force_soft` in `userland/.cargo/config.toml`). They are constant-time but slower
-  than hardware AES.
+  than hardware AES, so ChaCha20 is offered first.
+- **Until 2026-12-26** the library was `embedded-tls` 0.19: TLS 1.3 with one cipher and P-256 only. Its P-256 code had a
+  timing weakness (RUSTSEC-2026-0387), which is gone with it.
 - **Tests.**
+  - `tls/tests/openssl.rs` (host) talks to OpenSSL's server: 24 combinations of version, cipher, key exchange and signature,
+    each with three ways to know the server; servers to refuse; a byte changed at hundreds of places, and the connection cut
+    at dozens; the offer talked down to 1.2; new keys during a connection.
+  - The fuzz target `tls` has a server in the same process and somebody between who changes, removes or adds bytes: the
+    program must hear nothing that the server did not say.
   - The test certificates are in `scripts/testdata/tls`. The keys of the two test authorities were
     deleted after they had signed. Only `test-serial` kernels put these authorities in the trust store.
-  - The QEMU main suite runs the harness's TLS 1.3 servers on the host. `run tlsget 10.0.2.2 8443
+  - The QEMU main suite runs the harness's TLS servers on the host. `run tlsget 10.0.2.2 8443
     aurora-test.invalid /hello.txt` must fetch the page and name the authority that checked the certificate.
   - A wrong name (`wrong-name.invalid`) must be refused before the request is sent.
   - A self-signed certificate (port 8444) must be refused as an unknown issuer, and so must one for `bank.invalid`
-    made with the key of the first server (port 8445).
-  - A P-256 server under a P-384 authority under an RSA one (port 8446) and an RSA server asked for by its address
-    (port 8447) must be reached.
-  - Host tests of `netproto::chain` go through 25 certificates, good and bad, and the fuzz target `certs` changes them.
+    made with the key of the first server (port 8445), and one that its authority withdrew (port 8449).
+  - A P-256 server under a P-384 authority under an RSA one (port 8446), an RSA server asked for by its address
+    (port 8447) and one that knows TLS 1.2 only (port 8448) must be reached. The `print` suite has an encrypted printer with
+    TLS 1.2 only as well.
+  - Host tests of `netproto::chain` go through 25 certificates, good and bad, and five lists; the fuzz target `certs` changes them.
   - 3 host tests cover `netproto::x509` (names, PEM, DER).
 
-Not yet for TLS: TLS 1.2 servers; revocation (OCSP, CRLs); client certificates; a system
-trust store with public authorities (release images ship it empty); TLS in system services.
+Not yet for TLS: asking for revocation over the network (OCSP, fetching lists); client certificates; a system
+trust store with public authorities (release images ship it empty); TLS in the kernel's HTTP server and `net get`.
 
 Not yet (rest of §10.1):
 - a Wi-Fi driver for a real chip (the station itself runs over a simulated radio);
@@ -1407,7 +1428,7 @@ suite writes each run to `target/perf-latest.txt` and compares it with `docs/evi
 | Measure boot, syscall, scheduling, reclaim, storage, IPC, graphics, network | Each area has numbers that every run records and compares with a baseline (`perf-compare.py`), from 2026-12-23: boot; system calls; scheduling (`switch`, a round trip to another process, and `spawn`, besides `schedbench`); reclaim (`reclaim`); storage (`file.*`); IPC (pipes, messages, service calls); graphics (`frame.full` and `frame.part`, draw-and-present times from the frame lines); network (`net.udp.rtt`, `net.http`, `net.tcp.down` from `nettest perf` in the main suite). What they found is in [PERFORMANCE.md](PERFORMANCE.md#what-the-measurements-changed): the comparison had been comparing nothing (fixed), service calls take 3.5 times as long as on 2026-12-22, and the network path is slow (67 ms for a datagram's round trip). Reads from the disk are still not measured (the benchmark's reads come from the block cache) |
 | Multi-monitor | Partly: a second monitor extends the desktop on any side (`display <n> extend\|left\|right\|above\|below`), mirrors it or stays dark, and devd keeps the choice (QEMU `monitors` suite). Up to three extended outputs, each beside the primary or another (`display 2 right of 1`), anywhere along its edge (`by <pixels>`); per-output scale is not done ([GRAPHICS.md](GRAPHICS.md)) |
 | GPU-accelerated composition | Evaluated in four stages ([GRAPHICS.md](GRAPHICS.md), `gpu-compose` suite): on a virtio-gpu with 3D the driver composes on the GPU (self-tested at start, software otherwise), blends there, and lifts a dragged window onto a GPU layer of its own; stage 4 measured what remained and found redraws nobody needed, not composition the GPU could take. Every window on its own layer, and native GPUs, are next |
-| Bluetooth, camera, printing, peripherals | Printing to network printers (2026-12-24): `printd` under initd sends jobs with IPP over HTTP, retries busy or silent printers and reports job results; QEMU tested (`print` suite, against an IPP printer written apart, `scripts/ippprinter.py`); no physical printer tried. Printers are found by DNS-SD over multicast DNS (`print find`), against a responder written apart (`scripts/mdnsprinters.py`). Files and Notes print through a sheet that lists the printers, and the owner of a job is told when it printed or failed. Printers are found, added, trusted, made the default and removed in Settings > Printers, and the sheet and `print` have copies, pages, paper, both sides and greyscale, as far as the printer says it has them (2026-12-26; `printproto::options`). `ipps://` printers are spoken to over TLS 1.3 and are used only once an admin confirmed the SHA-256 of their certificate (`print trust`); another certificate at the address is refused before a document is sent. Their certificates may be P-256 or RSA (2048 to 4096 bits). `print find` lists printers announced for IPP (`_ipp`) and for IPP over TLS (`_ipps`). A text file goes as PWG raster to a printer that takes no text: `printd` lays it out and draws it while it is sent (`gfx::paper`, `printproto::raster`; the page headers agree with what CUPS 2.4.7 writes in 96 combinations of sides, sheet back, colour and paper), and so does a picture it does not take. Open: PDF as PWG raster, Apple raster, printers that offer only TLS 1.2, and USB printers. Bluetooth and cameras not started: QEMU emulates neither. Besides: the parallel-port printer path and USB storage, keyboard and mouse |
+| Bluetooth, camera, printing, peripherals | Printing to network printers (2026-12-24): `printd` under initd sends jobs with IPP over HTTP, retries busy or silent printers and reports job results; QEMU tested (`print` suite, against an IPP printer written apart, `scripts/ippprinter.py`); no physical printer tried. Printers are found by DNS-SD over multicast DNS (`print find`), against a responder written apart (`scripts/mdnsprinters.py`). Files and Notes print through a sheet that lists the printers, and the owner of a job is told when it printed or failed. Printers are found, added, trusted, made the default and removed in Settings > Printers, and the sheet and `print` have copies, pages, paper, both sides and greyscale, as far as the printer says it has them (2026-12-26; `printproto::options`). `ipps://` printers are spoken to over TLS and are used only once an admin confirmed the SHA-256 of their certificate (`print trust`); another certificate at the address is refused before a document is sent. Their certificates may be P-256 or RSA (2048 to 4096 bits). `print find` lists printers announced for IPP (`_ipp`) and for IPP over TLS (`_ipps`). A text file goes as PWG raster to a printer that takes no text: `printd` lays it out and draws it while it is sent (`gfx::paper`, `printproto::raster`; the page headers agree with what CUPS 2.4.7 writes in 96 combinations of sides, sheet back, colour and paper), and so does a picture it does not take. Open: PDF as PWG raster, Apple raster, and USB printers. Bluetooth and cameras not started: QEMU emulates neither. Besides: the parallel-port printer path and USB storage, keyboard and mouse |
 | Filesystem caching and read-ahead from measurements | Block cache and read-ahead exist and are counted (`iotest`). Measured: mapped reads come from memory at 3.5 GB/s; a 512 KiB encrypted file from the disk (`sync drop` first, admin only) at 16 MB/s against 24 MB/s with its blocks cached (`file.read.cold`, `file.read.warm`); read-ahead fetches its 128 blocks in 12 disk requests, so the disk is a third of a cold read and decryption most of the rest; appends copy only the last block since 2026-12-24 ([ADR 0007](adr/0007-aurafs-sealed-by-block.md)). A long file opened by a program is read in the parts it asks for (2026-12-25, [ADR 0008](adr/0008-aurafs-held-files.md), `file.part.cold`). So are the pages of a mapped one, as they are touched (ABI 1.32). Requests to the disk were counted for usual work and cut where they were most (2026-12-26, [PERFORMANCE.md](PERFORMANCE.md), "Requests to the disk"): writes go in runs of up to 128 KiB in all file systems and on the swap area, a change of AuraFS takes three flushes instead of four, and the cache keeps what is used again. Tests fail when they grow. Open: a cache of unmapped files, and reads that go on while the caller works |
 | VPN and network isolation | WireGuard carries what programs do on the network (2026-12-25): connections, listeners and name look-ups for the networks in `AllowedIPs`, IPv4 and IPv6, with the firewall judging the packets inside the tunnel; it survives a restart of netd and can come up at every start ([KERNEL.md](KERNEL.md), `vpn` suite against boringtun). Isolation: `network` permission, the hosts an app may reach, and the firewall. No proxies, network namespaces or several peers |
 | Desktop workflows and customization | Beyond §11.3 (2026-12-26): context menus, box selection, undo and the trash can in Files, dragging text and files between programs, placing windows by keyboard, screenshots of the screen, a window or an area (the QEMU `display` suite compares the file with the emulator's own picture, pixel by pixel), four desktops ([GRAPHICS.md](GRAPHICS.md)), an app that shows pictures, a picture of one's own as the wallpaper ([PICTURES.md](PICTURES.md)), and light or dark, wallpaper and accent kept for each person; programs' own menus stand on the bar (ABI 1.35, SDK 1.11); the desktop's keys can be changed and apps, files and folders opened by one, for each person. What a key does is one table in the desktop now (`gfx/src/keys.rs`); the kernel had two, for USB and PS/2 |

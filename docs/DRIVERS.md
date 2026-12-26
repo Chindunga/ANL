@@ -703,11 +703,12 @@ understands.
 - **Privacy.** The log names jobs by number, size, format and printer; never their content.
 - **Finding printers.** Find in Settings > Printers, or `print find`, asks by multicast DNS for `_ipp._tcp` and `_ipps._tcp` (plain and over
   TLS). A printer that announces both is listed twice, once per address.
-- **Encrypted printers.** `ipps://` is TLS 1.3 only. The printer signs with a P-256 key, or with an RSA key of
-  2048 to 4096 bits (RSA-PSS with SHA-256, 384 or 512; `netproto::rsa`). An admin confirms the certificate once, by its
+- **Encrypted printers.** `ipps://` is TLS 1.3, or 1.2 for printers that have no newer one (`tls/`, see
+  [TLS for programs](ROADMAP-STATUS.md#tls-for-programs)). The printer signs with a P-256 key, or with an RSA key of
+  2048 to 4096 bits. An admin confirms the certificate once, by its
   SHA-256: Settings shows all of it, and Trust takes the one that was shown and no other. Jobs go before checks, so
   a printer that is switched off does not keep a job for another one waiting.
-- **Not done.** Printers that offer only TLS 1.2, PDF for printers that take none, documents over 4 MiB, Apple raster (URF) for printers without PWG raster, and USB printers (USB printer
+- **Not done.** Printers that know only TLS 1.1 or older ciphers (CBC), PDF for printers that take none, documents over 4 MiB, Apple raster (URF) for printers without PWG raster, and USB printers (USB printer
   class). The `print` suite tests against `scripts/ippprinter.py`, an IPP printer written apart from
   `printproto`, which reads the pages it gets and checks how many lines are on them; the fuzz target `paper` lays out and draws any
   text and any picture. No physical printer has been tried.

@@ -11,7 +11,9 @@
 extern crate alloc;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use aurora_tls::Authority;
 use apppkg::updates::{self, Facts, Item, List, Pace, What};
 use aurora_userland::sysabi::{self as s, Errno};
 use aurora_userland::updateipc::*;
@@ -25,7 +27,6 @@ use sha2::{Digest, Sha256};
 mod tls;
 #[path = "../web.rs"]
 mod web;
-use tls::Authority;
 use web::{Failure, Sink};
 /// Grows as a list needs it: a full one has thousands of entries.
 #[global_allocator]
@@ -88,7 +89,7 @@ fn gone(server: &str) -> bool {
 
 struct Daemon {
     facts: Facts,
-    store: Vec<Authority>,
+    store: Arc<Vec<Authority>>,
     /// The last good list, and the server it came from.
     list: Option<(String, List)>,
     /// Files the kernel did not take: not fetched again while the list names the same ones.
@@ -125,6 +126,7 @@ impl Daemon {
         while let Some((len, rest)) = certs.split_first_chunk::<4>() {
             let len = u32::from_le_bytes(*len) as usize;
             let Some(der) = rest.get(..len) else { break };
+            if netproto::x509::list_date(der).is_some() && !netproto::chain::list_is_good(der) { say_line("[warn] updates: the trust store has a list of withdrawn certificates that cannot be used"); }
             store.push(Authority { der: der.to_vec(), file: String::new() });
             certs = &rest[len..];
         }
@@ -132,7 +134,7 @@ impl Daemon {
         put!(taken_seq, seq);
         let Some(f) = facts else { say_line("updaterd: what the kernel said cannot be read"); return false };
         self.facts = f;
-        self.store = store;
+        self.store = Arc::new(store);
         true
     }
 
@@ -265,7 +267,7 @@ extern "C" fn start() -> ! {
     put!(version, VERSION);
     put!(magic, MAGIC);
     Line::new().s(LINE_CTL).hex(ctl() as u64).say();
-    let mut d = Daemon { facts: Facts::default(), store: Vec::new(), list: None, refused: Vec::new(), failed: Vec::new(), offers: 0, new_facts: false, check: false };
+    let mut d = Daemon { facts: Facts::default(), store: Arc::default(), list: None, refused: Vec::new(), failed: Vec::new(), offers: 0, new_facts: false, check: false };
     let (mut pace, mut due, mut asked) = (Pace::new(), 0u64, None::<u64>);
     // The files are looked over without a new list: something changed here, and the list is not old.
     let mut look = false;

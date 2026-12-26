@@ -749,7 +749,7 @@ live VT-d context and engine ownership can be established and verified.
   cannot be rotated and there is no certificate expiry for developers.
 - The kernel image is mapped W^X; only the two low pages for
   the AP and S3 trampolines are writable and executable.
-- TLS 1.3 is available to programs (client side, certificate checks always on; see [ROADMAP-STATUS.md](docs/ROADMAP-STATUS.md#tls-for-programs)), but `net get` and the built-in HTTP server are still plain HTTP.
+- TLS 1.3 and 1.2 are available to programs (client side, certificate checks always on; see [ROADMAP-STATUS.md](docs/ROADMAP-STATUS.md#tls-for-programs)), but `net get` and the built-in HTTP server are still plain HTTP.
 - The crypto crates are well-reviewed implementations, but this composition of
   them has not had an independent security review.
 - Media decoding runs in a sandboxed ring-3 `mediad` process, and the

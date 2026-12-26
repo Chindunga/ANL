@@ -119,7 +119,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         Facts { server, key: self.host.signing_key().unwrap_or_default(), seen: if same { seen } else { 0 }, checked: if same { checked } else { 0 }, revoked: self.revocation.as_ref().map_or(0, |r| r.generation), have, kept, asked, system: self.system_reach() }
     }
 
-    /// The certificate authorities of the trust store (DER).
+    /// The files of the trust store: certificate authorities, and lists of certificates they withdrew.
     pub fn certificate_authorities(&mut self) -> Vec<Vec<u8>> {
         let dir = "/System/Library/Certificates";
         let mut out = Vec::new();

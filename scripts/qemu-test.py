@@ -500,7 +500,9 @@ www = subprocess.Popen([sys.executable, "-m", "http.server", "8080", "-d", "targ
 echo = subprocess.Popen([sys.executable, "-c", "import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\ns.bind(('0.0.0.0',7777))\nwhile True:\n d,a=s.recvfrom(65535); s.sendto(b'echo: '+d,a)"])
 TLS = "scripts/testdata/tls/"
 tls = [subprocess.Popen([sys.executable, TLS + "serve.py", str(port), TLS + c + ".pem", TLS + c + ".key", "target/www"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for port, c in [(8443, "server"), (8444, "untrusted"), (8445, "forged"), (8446, "web"), (8447, "web-rsa")]]
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for port, c in [(8443, "server"), (8444, "untrusted"), (8445, "forged"), (8446, "web"), (8447, "web-rsa"), (8449, "web-gone")]]
+# One that is some years old: no TLS 1.3.
+tls.append(subprocess.Popen([sys.executable, TLS + "serve.py", "8448", TLS + "web-rsa.pem", TLS + "web-rsa.key", "target/www", "old"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
 dns6 = subprocess.Popen([sys.executable, "scripts/testdata/dns-fixture.py"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 sink = subprocess.Popen([sys.executable, "scripts/testdata/upload-sink.py", "7778"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 import atexit; atexit.register(lambda: [p.kill() for p in [www, echo, dns6, sink] + tls])
@@ -7356,11 +7358,11 @@ def print_smoke():
     printer = subprocess.Popen([sys.executable, "-I", "scripts/ippprinter.py", "47631", jobs, "900"], stdout=plog, stderr=subprocess.STDOUT, text=True)
     mlog = open("target/mdnsprinters.log", "w")
     announcer = subprocess.Popen([sys.executable, "-I", "scripts/mdnsprinters.py", "47631", "47632", "900"], stdout=mlog, stderr=subprocess.STDOUT, text=True)
-    def tls_printer(cert):
-        """An ipps:// printer on port 47632 with that certificate (scripts/testdata/tls)."""
+    def tls_printer(cert, *old):
+        """An ipps:// printer on port 47632 with that certificate (scripts/testdata/tls); "old": one that knows no TLS newer than 1.2."""
         d = "scripts/testdata/tls/"
         log = open("target/ippsprinter.log", "a")
-        p = subprocess.Popen([sys.executable, "-I", "scripts/ippprinter.py", "47632", jobs + "-tls", "900", d + cert + ".pem", d + cert + ".key"], stdout=log, stderr=subprocess.STDOUT, text=True)
+        p = subprocess.Popen([sys.executable, "-I", "scripts/ippprinter.py", "47632", jobs + "-tls", "900", d + cert + ".pem", d + cert + ".key", *old], stdout=log, stderr=subprocess.STDOUT, text=True)
         log.close()
         return p
     open("target/ippsprinter.log", "w").close()
@@ -7603,13 +7605,13 @@ def print_smoke():
         require(rf"\[fail\] print: job \d+ to {re.escape(S)}: its certificate is not the one trusted for it", n, 30)
         n = q.mark(); q.run("print trust vault", r"out:   NOT the one trusted before")
         if open("target/ippsprinter.log").read().count("Print-Job") != before: failures.append("print: a document went to a printer with another certificate")
-        # The printer the search found on _ipps, with an RSA certificate.
+        # The printer the search found on _ipps: an older one, with TLS 1.2 and an RSA certificate.
         secure.terminate(); secure.wait(10)
-        secure = tls_printer("printer-rsa"); time.sleep(1)
+        secure = tls_printer("printer-rsa", "old"); time.sleep(1)
         cert = fingerprint("printer-rsa")
         L = "ipps://strongroom.local:47632/ipp/print"
         n = q.mark(); q.run("print add strong 3", rf"out: [^\n]*printer 'strong' added: {re.escape(L)}")
-        require(rf"\[ ok \] print: {re.escape(L)}: TLS 1.3, certificate {cert}, not trusted yet", n, 30)
+        require(rf"\[ ok \] print: {re.escape(L)}: TLS 1.2, certificate {cert}, not trusted yet", n, 30)
         q.run(f"print trust strong {cert[:16]}", r"out: [^\n]*printer 'strong' is trusted by its certificate")
         n = q.mark(); q.run("print ~/page.txt on strong", r"out: [^\n]*job \d+ for 'strong'")
         m = require(rf"\[ ok \] print: job \d+ \(\d+ bytes\) sent to {re.escape(L)}: printer job (\d+)", n, 30)
@@ -8946,7 +8948,7 @@ if net_perf:
         cmp = subprocess.run([sys.executable, "scripts/perf-compare.py", "target/perf-main.txt", "docs/evidence/perf-baseline-main.txt"], capture_output=True, text=True)
         for l in cmp.stdout.splitlines(): print("  " + l)
 q.run("net get 10.0.2.2 8080 /hello.txt", r"out: [^\n]*Hello from the host web server")
-# Roadmap 10.1: TLS 1.3 for programs. tlsget checks the server against the system trust store, which test builds
+# Roadmap 10.1: TLS for programs. tlsget checks the server against the system trust store, which test builds
 # seed with the test certificate authority; a wrong name and an unknown issuer are refused.
 q.run("pkg install tlsget", r"out: [^\n]*installed[^\n]*tlsget")
 q.run("permit tlsget all", r"out: [^\n]*tlsget may now use")
@@ -8954,8 +8956,8 @@ n = q.mark()
 q.run("run tlsget 10.0.2.2 8443 aurora-test.invalid /hello.txt")
 if not wait_for(r"tlsget: \| Hello from the host web server", n, 90): failures.append("tlsget: no page over TLS")
 tl = log()[n:]
-for pat, what in [(r"tlsget: 2 certificate authorities in the trust store", "the trust store"),
-                  (r"tlsget: TLS 1\.3 with aurora-test\.invalid \(TLS_AES_128_GCM_SHA256\) in \d+ ms; certificate checked against aurora-test-ca\.der", "the handshake"),
+for pat, what in [(r"tlsget: 2 certificate authorities and 1 list of withdrawn certificates in the trust store", "the trust store"),
+                  (r"tlsget: TLS 1\.3 with aurora-test\.invalid \(TLS_[A-Z0-9_]+\) in \d+ ms; certificate checked against aurora-test-ca\.der", "the handshake"),
                   (r"tlsget: HTTP/1\.0 200", "the status line")]:
     if not re.search(pat, tl): failures.append(f"tlsget: {what}")
 n = q.mark()
@@ -8965,18 +8967,23 @@ if "Hello from the host web server" in log()[n:]: failures.append("tlsget: a pag
 n = q.mark()
 q.run("run tlsget 10.0.2.2 8444 aurora-test.invalid /hello.txt")
 if not wait_for(r"tlsget: TLS handshake with aurora-test\.invalid refused", n, 60): failures.append("tlsget: an unknown issuer was not refused")
-if not re.search(r"tlsget: no certificate authority in the trust store issued", log()[n:]): failures.append("tlsget: no line for the unknown issuer")
+if not re.search(r"refused: no certificate authority in the trust store issued", log()[n:]): failures.append("tlsget: no line for the unknown issuer")
 # A server with a good certificate for its own name made this one with its key: until 2026-12-25 it was taken.
 n = q.mark()
 q.run("run tlsget 10.0.2.2 8445 bank.invalid /hello.txt")
 if not wait_for(r"tlsget: TLS handshake with bank\.invalid refused", n, 60): failures.append("tlsget: a certificate made with another server's key was not refused")
-if not re.search(r"tlsget: its certificate was issued by somebody who is no certificate authority", log()[n:]): failures.append("tlsget: no line for the forged certificate")
-# As much of the web has it: an RSA authority, a P-384 one under it, a P-256 server; and an RSA server, by its address.
-for port, host in ((8446, "www.aurora-test.invalid"), (8447, "10.0.2.2")):
+if not re.search(r"refused: its certificate was issued by somebody who is no certificate authority", log()[n:]): failures.append("tlsget: no line for the forged certificate")
+# As much of the web has it: an RSA authority, a P-384 one under it, a P-256 server; an RSA server, by its address; and one that
+# knows no TLS newer than 1.2.
+for port, host, version in ((8446, "www.aurora-test.invalid", "1.3"), (8447, "10.0.2.2", "1.3"), (8448, "aurora-test.invalid", "1.2")):
     n = q.mark()
     q.run(f"run tlsget 10.0.2.2 {port} {host} /hello.txt")
     if not wait_for(r"tlsget: \| Hello from the host web server", n, 90): failures.append(f"tlsget: no page from port {port}")
-    if not re.search(rf"tlsget: TLS 1\.3 with {re.escape(host)} [^\n]*; certificate checked against aurora-test-web-ca\.der", log()[n:]): failures.append(f"tlsget: the authority of port {port}")
+    if not re.search(rf"tlsget: TLS {re.escape(version)} with {re.escape(host)} [^\n]*; certificate checked against aurora-test-web-ca\.der", log()[n:]): failures.append(f"tlsget: the authority of port {port}")
+# A server whose certificate the authority withdrew: the list of those is in the trust store too.
+n = q.mark()
+q.run("run tlsget 10.0.2.2 8449 gone.aurora-test.invalid /hello.txt")
+if not wait_for(r"tlsget: TLS handshake with gone\.aurora-test\.invalid refused: its certificate, or that of an authority it depends on, was withdrawn", n, 60): failures.append("tlsget: a withdrawn certificate was not refused")
 # IPv6 for programs: AAAA lookups through the harness's DNS server (10.0.2.2:5353), and CALL_NET_OPEN with
 # IPv6 addresses and names (`nettest v6`).
 q.run("net dns server 10.0.2.2:5353", r"out: [^\n]*only the admin can name the DNS server")

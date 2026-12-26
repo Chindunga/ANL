@@ -1,9 +1,8 @@
-//! An HTTPS request over TLS 1.3 (embedded-tls: TLS_AES_128_GCM_SHA256, P-256 key exchange; `netproto::chain` checks the server),
-//! through a network connection of the system service (`CALL_NET_*`).
+//! An HTTPS request over TLS 1.3 or 1.2 (`aurora-tls`), through a network connection of the system service (`CALL_NET_*`).
 //!
 //! `tlsget <address> <port> <name> [path]`: connects to the address, asks for `name` (SNI) and checks that the
 //! server's certificate chain ends at a certificate authority in the system trust store
-//! (`/System/Library/Certificates`, DER or PEM files) and names `name`, and is valid now. Prints the answer's
+//! (`/System/Library/Certificates`, DER or PEM files), was not withdrawn as far as a list there says, and names `name`, and is valid now. Prints the answer's
 //! status line and the start of its body. Refuses servers it cannot check: there is no way to skip the checks.
 #![no_std]
 #![no_main]
@@ -12,12 +11,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use aurora_userland::sysabi;
 use aurora_userland::*;
-use embedded_tls::blocking::{TlsConnection, TlsContext};
-use embedded_tls::Aes128GcmSha256;
+use alloc::sync::Arc;
+use aurora_tls::{Authority, Client, Refused, Seen, Who};
 #[path = "../tls.rs"]
 #[allow(dead_code)]
 mod tls;
-use tls::{hello, Authority, Checked, Stream, READ_BUF, WRITE_BUF};
+use tls::{Stream, SYS};
 entry!(main);
 heap!(768 * 1024);
 
@@ -69,7 +68,7 @@ fn read_file(path: &str, reply: &mut Vec<u8>) -> Result<Vec<u8>, String> {
     r.map(|_| data)
 }
 
-/// Every certificate in the trust store, with the file it came from.
+/// Every certificate in the trust store and every list of withdrawn ones, with the file it came from.
 fn trust_store() -> Vec<Authority> {
     let mut reply = alloc::vec![0u8; 512 + sysabi::FILE_CHUNK_MAX];
     let names: Vec<String> = match file_call(sysabi::CALL_LIST, &[STORE], &mut reply) {
@@ -81,7 +80,10 @@ fn trust_store() -> Vec<Authority> {
     for n in names.iter().take(256) {
         let path = alloc::format!("{}/{}", STORE, n);
         match read_file(&path, &mut reply) {
-            Ok(d) => for c in netproto::x509::certificates(&d) { out.push(Authority { der: c, file: n.clone() }); },
+            Ok(d) => for c in netproto::x509::trusted(&d) {
+                if netproto::x509::list_date(&c).is_some() && !netproto::chain::list_is_good(&c) { say_all(alloc::format!("tlsget: {}: a list of withdrawn certificates that cannot be used\n", path).as_bytes()); }
+                out.push(Authority { der: c, file: n.clone() });
+            },
             Err(e) => say_all(alloc::format!("tlsget: {}: skipped: {}\n", path, e).as_bytes()),
         }
     }
@@ -98,26 +100,29 @@ fn run() -> i32 {
     };
     let path = a.get(3).copied().unwrap_or("/");
     let cas = trust_store();
-    say_all(alloc::format!("tlsget: {} certificate authorit{} in the trust store\n", cas.len(), if cas.len() == 1 { "y" } else { "ies" }).as_bytes());
+    let lists = cas.iter().filter(|c| netproto::x509::list_date(&c.der).is_some()).count();
+    let count = |n: usize, one: &str, more: &str| alloc::format!("{} {}", n, if n == 1 { one } else { more });
+    say_all(alloc::format!("tlsget: {}{} in the trust store\n", count(cas.len() - lists, "certificate authority", "certificate authorities"),
+        if lists == 0 { String::new() } else { alloc::format!(" and {} of withdrawn certificates", count(lists, "list", "lists")) }).as_bytes());
     let conn = match net_open("tcp", addr, port) {
         Ok(c) => c,
         Err(e) => { say_all(alloc::format!("tlsget: connection to {}:{} not opened: {}\n", addr, port, e.text()).as_bytes()); return 1; }
     };
     let t0 = uptime_ms();
-    let mut rbuf = alloc::vec![0u8; READ_BUF];
-    let mut wbuf = alloc::vec![0u8; WRITE_BUF];
-    let config = hello(name);
-    let mut tls: TlsConnection<'_, Stream, Aes128GcmSha256> = TlsConnection::new(Stream::idle(conn, u64::MAX, 10_000), &mut rbuf, &mut wbuf);
-    let mut provider = Checked::new(&cas, name);
-    if let Err(e) = tls.open(TlsContext::new(&config, &mut provider)) {
-        if let Some(why) = provider.trust.why { say_all(alloc::format!("tlsget: {}\n", why).as_bytes()); }
-        say_all(alloc::format!("tlsget: TLS handshake with {} refused: {:?}\n", name, e).as_bytes());
-        let _ = net_close(conn);
-        return 1;
-    }
-    say_all(alloc::format!("tlsget: TLS 1.3 with {} (TLS_AES_128_GCM_SHA256) in {} ms; certificate checked against {}\n", name, uptime_ms() - t0, provider.trust.anchor.unwrap_or("")).as_bytes());
+    let mut seen = Seen::default();
+    let mut tls = match Client::open(Stream::idle(conn, u64::MAX, 10_000), name, Who::Named(Arc::new(cas)), SYS, &mut seen) {
+        Ok(t) => t,
+        Err(e) => {
+            let why = match e { Refused::Who(w) => String::from(w), Refused::Tls(w) => w, Refused::Lost | Refused::Cut => String::from("the connection ended") };
+            say_all(alloc::format!("tlsget: TLS handshake with {} refused: {}\n", name, why).as_bytes());
+            let _ = net_close(conn);
+            return 1;
+        }
+    };
+    let (version, cipher) = tls.terms();
+    say_all(alloc::format!("tlsget: {} with {} ({}) in {} ms; certificate checked against {}\n", version, name, cipher, uptime_ms() - t0, seen.file.as_deref().unwrap_or("")).as_bytes());
     let req = alloc::format!("GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: AuroraOS tlsget\r\nConnection: close\r\n\r\n", path, name);
-    if tls.write(req.as_bytes()).is_err() || tls.flush().is_err() { say("tlsget: the request was not sent\n"); return 1; }
+    if tls.write(req.as_bytes()).is_err() { say("tlsget: the request was not sent\n"); return 1; }
     let mut answer = Vec::new();
     let mut buf = [0u8; 2048];
     while answer.len() < 64 * 1024 {
@@ -127,6 +132,7 @@ fn run() -> i32 {
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     say_all(alloc::format!("tlsget: {}\n", head.lines().next().unwrap_or("(no status line)")).as_bytes());
     for l in body.lines().filter(|l| !l.trim().is_empty()).take(8) { say_all(alloc::format!("tlsget: | {}\n", l.trim_end()).as_bytes()); }
-    let _ = tls.close();
+    tls.close();
+    let _ = net_close(conn);
     0
 }

@@ -1,0 +1,21 @@
+[package]
+name = "aurora-tls"
+version = "0.1.0"
+edition = "2021"
+description = "TLS 1.3 and 1.2 for programs (no_std + alloc): rustls with ciphers from RustCrypto and dalek, and this system's checks of who a server is"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# The handshake and the records. Without `std` and without a cipher library of its own: `suites` has them.
+rustls = { version = "0.23", default-features = false, features = ["tls12"] }
+netproto = { path = "../netproto", features = ["chain"] }
+aead = { version = "0.5", default-features = false, features = ["alloc"] }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+hmac = { version = "0.12", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+p256 = { version = "0.14", default-features = false, features = ["ecdh"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdh"] }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
+spin = "0.9"
+zeroize = { version = "1", default-features = false }

@@ -77,6 +77,7 @@ holds that role yet.
 | `abi/` | kernel and userland | Syscall numbers, IPC message layouts and versions |
 | `aurafs/` | kernel (root), fsd, aurafs-tool | Native file system: extents, checksummed inodes, spheres, encryption |
 | `crypto/` | kernel, netd, apppkg | CSPRNG, AEAD, Argon2id, HKDF, X25519, Ed25519 |
+| `tls/` | tlsget, updaterd, printd | TLS 1.3 and 1.2 for programs: `rustls` with RustCrypto and dalek, and the checks of who a server is |
 | `apppkg/` | kernel, aush | App packages, permissions, signing, restart policy |
 | `drvpack/` | kernel, build | Signed driver packages (`.adp`) |
 | `tpm2/` | kernel | TPM 2.0 command encoding, quotes, event log |

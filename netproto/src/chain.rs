@@ -8,7 +8,7 @@
 use crate::{rsa, x509};
 use pki_types::{alg_id, AlgorithmIdentifier, CertificateDer, InvalidSignature, ServerName, SignatureVerificationAlgorithm, UnixTime};
 use sha2::{Digest, Sha256, Sha384, Sha512};
-use webpki::{EndEntityCert, Error, KeyUsage};
+use webpki::{BorrowedCertRevocationList, CertRevocationList, EndEntityCert, Error, ExpirationPolicy, KeyUsage, RevocationOptionsBuilder, UnknownStatusPolicy};
 
 /// A signature algorithm: the kind of key, the kind of signature, and the check of (key, message, signature).
 struct Alg { key: AlgorithmIdentifier, sig: AlgorithmIdentifier, check: fn(&[u8], &[u8], &[u8]) -> bool }
@@ -64,8 +64,8 @@ fn handshake(scheme: u16) -> Option<Alg> {
 }
 
 /// Checks the certificates a server showed, its own first, for the name (or address) `host` at the time `now` (Unix
-/// seconds). `store` holds the authorities; the place of the one that vouches for the server is the answer. A server's
-/// own certificate in the store vouches for itself. Otherwise the reason, for people to read ("its certificate …").
+/// seconds). `store` holds the authorities, and lists of certificates they withdrew; the place of the authority that vouches
+/// for the server is the answer. A server's own certificate in the store vouches for itself. Otherwise the reason, for people to read ("its certificate …").
 pub fn check<S: AsRef<[u8]>>(store: &[S], shown: &[&[u8]], host: &str, now: u64) -> Result<usize, &'static str> {
     let (&own, others) = shown.split_first().ok_or("it showed no certificate")?;
     let name = ServerName::try_from(host).map_err(|_| "that is no name a certificate could be for")?;
@@ -83,10 +83,18 @@ pub fn check<S: AsRef<[u8]>>(store: &[S], shown: &[&[u8]], host: &str, now: u64)
     let (places, anchors): (alloc::vec::Vec<usize>, alloc::vec::Vec<_>) = ders.iter().enumerate().filter_map(|(i, d)| Some((i, webpki::anchor_from_trusted_cert(d).ok()?))).unzip();
     let between: alloc::vec::Vec<CertificateDer> = others.iter().map(|c| CertificateDer::from(*c)).collect();
     let time = UnixTime::since_unix_epoch(core::time::Duration::from_secs(now));
-    let path = leaf.verify_for_usage(&ISSUED, &anchors, &between, time, KeyUsage::server_auth(), None, None).map_err(why)?;
+    // The newest list of an authority counts, however old it is: what was withdrawn stays so. An authority without one says nothing.
+    let mut lists: alloc::vec::Vec<(u64, CertRevocationList)> = store.iter().filter_map(|a| Some((x509::list_date(a.as_ref())?, BorrowedCertRevocationList::from_der(a.as_ref()).ok()?.into()))).collect();
+    lists.sort_by_key(|l| core::cmp::Reverse(l.0));
+    let lists: alloc::vec::Vec<&CertRevocationList> = lists.iter().map(|l| &l.1).collect();
+    let withdrawn = RevocationOptionsBuilder::new(&lists).ok().map(|b| b.with_status_policy(UnknownStatusPolicy::Allow).with_expiration_policy(ExpirationPolicy::Ignore).build());
+    let path = leaf.verify_for_usage(&ISSUED, &anchors, &between, time, KeyUsage::server_auth(), withdrawn, None).map_err(why)?;
     named(&leaf)?;
     anchors.iter().position(|a| core::ptr::eq(a, path.anchor())).map(|i| places[i]).ok_or(UNKNOWN)
 }
+
+/// Whether this list of withdrawn certificates can be used. (One that only says what changed since another cannot.)
+pub fn list_is_good(list: &[u8]) -> bool { x509::list_date(list).is_some() && BorrowedCertRevocationList::from_der(list).is_ok() }
 
 /// Whether the holder of the certificate `own` made `sig` over `message` in the handshake.
 pub fn proved(own: &[u8], scheme: u16, message: &[u8], sig: &[u8]) -> bool {
@@ -95,7 +103,26 @@ pub fn proved(own: &[u8], scheme: u16, message: &[u8], sig: &[u8]) -> bool {
     leaf.verify_signature(&alg, message, sig).is_ok()
 }
 
+/// The same in TLS 1.2 (RFC 5246 §7.4.3), where the number says the hash but not the curve (RFC 8422 §5.1.1), and RSA may
+/// sign as certificates are signed.
+pub fn proved_12(own: &[u8], scheme: u16, message: &[u8], sig: &[u8]) -> bool {
+    let (curve, rsa) = (|sig, a: fn(&[u8], &[u8], &[u8]) -> bool, b: fn(&[u8], &[u8], &[u8]) -> bool| [Alg { key: alg_id::ECDSA_P256, sig, check: a }, Alg { key: alg_id::ECDSA_P384, sig, check: b }],
+        |sig, check| Alg { key: alg_id::RSA_ENCRYPTION, sig, check });
+    let der = CertificateDer::from(own);
+    let Ok(leaf) = EndEntityCert::try_from(&der) else { return false };
+    let any = |a: &[Alg]| a.iter().any(|a| leaf.verify_signature(a, message, sig).is_ok());
+    match scheme {
+        0x0403 => any(&curve(alg_id::ECDSA_SHA256, on_p256::<Sha256>, on_p384::<Sha256>)),
+        0x0503 => any(&curve(alg_id::ECDSA_SHA384, on_p256::<Sha384>, on_p384::<Sha384>)),
+        0x0401 => any(&[rsa(alg_id::RSA_PKCS1_SHA256, pkcs1::<Sha256>)]),
+        0x0501 => any(&[rsa(alg_id::RSA_PKCS1_SHA384, pkcs1::<Sha384>)]),
+        0x0601 => any(&[rsa(alg_id::RSA_PKCS1_SHA512, pkcs1::<Sha512>)]),
+        _ => proved(own, scheme, message, sig),
+    }
+}
+
 const EXPIRED: &str = "its certificate has expired";
+const WITHDRAWN: &str = "its certificate, or that of an authority it depends on, was withdrawn";
 const UNKNOWN: &str = "no certificate authority in the trust store issued the server's certificate";
 
 fn why(e: Error) -> &'static str {
@@ -104,6 +131,9 @@ fn why(e: Error) -> &'static str {
         Error::UnknownIssuer | Error::CaUsedAsEndEntity => UNKNOWN,
         Error::UnsupportedCriticalExtension => "its certificate has a condition this system does not know",
         Error::CertExpired { .. } => EXPIRED,
+        Error::CertRevoked => WITHDRAWN,
+        Error::InvalidCrlSignatureForPublicKey | Error::IssuerNotCrlSigner | Error::UnsupportedCrlSignatureAlgorithmContext(_) | Error::UnsupportedCrlSignatureAlgorithmForPublicKeyContext(_) =>
+            "the trust store has a list of withdrawn certificates that is not from the authority it names",
         Error::CertNotValidYet { .. } | Error::InvalidCertValidity => "its certificate is not valid yet, or this computer's clock is behind",
         Error::CertNotValidForName(_) | Error::MalformedDnsIdentifier => "its certificate is for another name",
         Error::EndEntityUsedAsCa | Error::PathLenConstraintViolated => "its certificate was issued by somebody who is no certificate authority",
@@ -131,6 +161,38 @@ mod tests {
     fn at(shown: &[&str], host: &str, now: u64) -> Result<&'static str, &'static str> {
         let (store, shown): (Vec<_>, Vec<_>) = (ROOTS.iter().map(|n| der(n)).collect(), shown.iter().map(|n| der(n)).collect());
         check(&store, &shown.iter().map(|d| &d[..]).collect::<Vec<_>>(), host, now).map(|i| ROOTS[i])
+    }
+
+    #[test]
+    fn withdrawn_certificates() {
+        // Files made by `testdata/withdrawn/make.py`.
+        let file = |n: &str| std::fs::read(alloc::format!("{}/testdata/withdrawn/{}", env!("CARGO_MANIFEST_DIR"), n)).unwrap();
+        let see = |lists: &[&str], who: &str, mid: &str| {
+            let store: Vec<Vec<u8>> = core::iter::once("root.der").chain(lists.iter().copied()).flat_map(|n| x509::trusted(&file(n))).collect();
+            assert_eq!(store.len(), 1 + lists.len());
+            let shown = [file(&alloc::format!("{who}.der")), file(&alloc::format!("{mid}.der"))];
+            check(&store, &[&shown[0], &shown[1]], &alloc::format!("{}.example", if who == "same-number" { "same" } else { who }), NOW)
+        };
+        // Without a list, nobody says anything.
+        assert_eq!((see(&[], "good", "mid"), see(&[], "bad", "mid")), (Ok(0), Ok(0)));
+        // The newest list counts, in whatever order they are, though its time is over.
+        for lists in [&["mid-bad.pem"][..], &["mid-none.crl", "mid-bad.pem"], &["mid-bad.pem", "mid-none.crl"]] {
+            assert_eq!((see(lists, "good", "mid"), see(lists, "bad", "mid")), (Ok(0), Err(WITHDRAWN)), "{lists:?}");
+        }
+        assert_eq!(see(&["mid-none.crl"], "bad", "mid"), Ok(0));
+        // It says nothing of another authority's certificate with the same number.
+        assert_eq!(see(&["mid-bad.pem"], "same-number", "other"), Ok(0));
+        // An authority that was withdrawn takes all of its certificates with it, and no others.
+        assert_eq!((see(&["root-mid.crl"], "good", "mid"), see(&["root-mid.crl"], "same-number", "other")), (Err(WITHDRAWN), Ok(0)));
+        // A list in the root's name that is not from it, and one that cannot be used by itself.
+        assert!(see(&["forged.crl"], "good", "mid").unwrap_err().contains("not from the authority it names"));
+        assert_eq!(see(&["mid-changes.crl"], "good", "mid"), Ok(0));
+        assert!(!list_is_good(&file("mid-changes.crl")) && list_is_good(&file("root-mid.crl")) && !list_is_good(&file("root.der")));
+        assert_eq!((x509::list_date(&file("root.der")), x509::list_date(&file("mid-none.crl"))), (None, Some(1_769_904_000)));
+        assert!(x509::certificates(&file("mid-bad.pem")).is_empty());
+        // Cut anywhere, it is no list.
+        let l = file("root-mid.crl");
+        for n in 0..l.len() { assert!(!list_is_good(&l[..n])); }
     }
 
     #[test]

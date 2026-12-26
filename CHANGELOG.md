@@ -28,6 +28,8 @@
 - The number pad types digits and signs. It typed nothing in all earlier versions. A dead key followed by Space gives its sign (`^`), and Super or Alt with a letter that nothing is for no longer types the letter.
 - Programs give memory back that they no longer need. One that needed large blocks of ever new sizes, one after the other, could run out although most of it was free.
 - Files shows by itself what other programs and the Terminal put into a folder, take out or change, and disks that are plugged in or removed. Until now it had to be opened again for that. If the folder itself goes, the one above it shows.
+- Encrypted connections also work with servers and printers that have no TLS newer than 1.2, with more ciphers and key exchanges than before (AES-256, ChaCha20, X25519, P-384). Most printers a few years old could not print encrypted until now. A server that knows TLS 1.3 cannot be talked down to 1.2 by somebody on the way. The library is another one, `rustls`; the one before had a weakness in how long its P-256 arithmetic took (RUSTSEC-2026-0387).
+- Withdrawn certificates: an administrator can put an authority's list of them (a `.crl` file) beside the authority in `/System/Library/Certificates`. Servers on it are refused from then on.
 - Programs can watch folders on disks under `/media`, too (ABI 1.37).
 - Apps: Ctrl+C or Ctrl+X in an empty field no longer empties the clipboard.
 - Apps: typing the first letters goes to a row of a list, in the Open and Save dialogs for example.

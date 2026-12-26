@@ -290,8 +290,13 @@ fn tell(s: &mut crate::Sess, pid: u32, ctl: u64, buf: u64, written: u32) {
     let (mut text, mut certs) = (String::from("server \n"), Vec::new());
     if !now.0.is_empty() {
         text = s.update_facts().text();
-        for c in s.certificate_authorities().iter().flat_map(|f| netproto::x509::certificates(f)) {
-            if text.len() + certs.len() + 4 + c.len() > ipc::FACTS_BYTES { break; }
+        for c in s.certificate_authorities().iter().flat_map(|f| netproto::x509::trusted(f)) {
+            // (Without a list of withdrawn certificates more would count than should: then nothing does.)
+            if text.len() + certs.len() + 4 + c.len() > ipc::FACTS_BYTES {
+                klog!("[warn] updates: the trust store is larger than updaterd can take; no server with https is trusted");
+                certs.clear();
+                break;
+            }
             certs.extend_from_slice(&(c.len() as u32).to_le_bytes());
             certs.extend_from_slice(&c);
         }

@@ -3,7 +3,7 @@
 //! initd starts it; the kernel gives it its own account and leaves it the console, memory, messages and network
 //! connections. It keeps the queue of jobs, sends each to its printer with IPP (Print-Job, over HTTP), tries
 //! again while a printer is busy or does not answer, and asks printers what they are (Get-Printer-Attributes).
-//! An `ipps://` printer is spoken to over TLS 1.3 and must show the certificate an admin trusted for it (`pintls`).
+//! An `ipps://` printer is spoken to over TLS and must show the certificate an admin trusted for it (`pintls`).
 //! It finds printers on the network, and the address of a `.local` name each time it is needed, by multicast DNS.
 //! A text file for a printer that takes none goes to it as pages, drawn here while they are sent (`gfx::paper`), and so
 //! does a picture of a kind the printer does not take.
@@ -410,18 +410,18 @@ impl Printd {
             let _ = net_close(conn);
             return self.fail(work, String::from("no certificate is trusted for this printer"), false, now);
         }
-        let mut seen = None;
+        let mut met = pintls::Met::default();
         let text = match &work { Work::Print(j) => j.text(), Work::Check(_) => "" };
         // (Many pages take longer than the time there is for one request.)
         let until = until + pages.as_ref().map_or(0, |p| p.printed() as u64 * 5_000);
         let mut first = Some(out);
         let next = || first.take().or_else(|| pages.as_mut()?.next(text));
-        let r = pintls::exchange(conn, &uri.host, pin, next, until, &mut seen, |got, closed| match http::answer(got, closed) {
+        let r = pintls::exchange(conn, &uri.host, pin, next, until, &mut met, |got, closed| match http::answer(got, closed) {
             http::Answer::Partial => None,
             a => Some(a),
         });
         let _ = net_close(conn);
-        if let Some(s) = seen {
+        if let Some(s) = met.print {
             let (u, s) = (uri.text(), hex(&s));
             self.certs.retain(|c| c.0 != u);
             self.certs.push((u, s));
@@ -430,7 +430,7 @@ impl Printd {
         let now = uptime_ms();
         match r {
             Ok(http::Answer::Done(code, body)) => {
-                if let Some(s) = seen { log(&format!("[ ok ] print: {}: TLS 1.3, certificate {}{}", uri.text(), hex(&s), if pin.is_some() { " (the trusted one)" } else { ", not trusted yet" })); }
+                if let Some(s) = met.print { log(&format!("[ ok ] print: {}: {}, certificate {}{}", uri.text(), met.version, hex(&s), if pin.is_some() { " (the trusted one)" } else { ", not trusted yet" })); }
                 self.answered(work, code, body, now)
             }
             Ok(_) => self.fail(work, String::from("the printer's answer is not HTTP"), false, now),

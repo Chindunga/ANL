@@ -132,9 +132,10 @@ pub(crate) static SAMPLE_APPDEMO_NEXT: &[u8] = include_bytes!("../../target/sign
 
 /// Test builds trust the test certificate authorities (scripts/testdata/tls), whose keys are gone, for the TLS checks.
 #[cfg(feature = "test-serial")]
-pub(crate) static TEST_CAS: [(&str, &[u8]); 2] = [
+pub(crate) static TEST_CAS: [(&str, &[u8]); 3] = [
     ("aurora-test-ca.der", include_bytes!("../../scripts/testdata/tls/test-ca.der")),
     ("aurora-test-web-ca.der", include_bytes!("../../scripts/testdata/tls/web-ca.der")),
+    ("aurora-test-web-ca.crl", include_bytes!("../../scripts/testdata/tls/web-ca.crl")),
 ];
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.

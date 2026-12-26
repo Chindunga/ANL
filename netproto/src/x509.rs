@@ -116,15 +116,40 @@ fn b64(c: u8) -> Option<u32> {
     Some(match c { b'A'..=b'Z' => c - b'A', b'a'..=b'z' => c - b'a' + 26, b'0'..=b'9' => c - b'0' + 52, b'+' => 62, b'/' => 63, _ => return None } as u32)
 }
 
+/// When an authority made this list of certificates it withdrew (a CRL, RFC 5280 §5.1), in Unix seconds; None if it is no such list.
+pub fn list_date(list: &[u8]) -> Option<u64> {
+    let (t, _, c) = element(list)?;
+    let (u, _, mut tbs) = element(c)?;
+    if t != 0x30 || u != 0x30 { return None; }
+    if tbs.first() == Some(&0x02) { let (_, whole, _) = element(tbs)?; tbs = &tbs[whole.len()..]; }
+    // signature algorithm, issuer; the time comes next, where a certificate has two of them in a SEQUENCE.
+    for _ in 0..2 { let (t, whole, _) = element(tbs)?; if t != 0x30 { return None; } tbs = &tbs[whole.len()..]; }
+    time(tbs)
+}
+
 /// The certificates in a file: DER as it is, or every `CERTIFICATE` block of a PEM file.
 pub fn certificates(file: &[u8]) -> Vec<Vec<u8>> {
     if file.first() == Some(&0x30) { return alloc::vec![file.to_vec()]; }
+    let mut out = blocks(file, "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----");
+    out.retain(|c| names(c).is_some());
+    out
+}
+
+/// What a file in the trust store holds: certificates, and lists of withdrawn ones ([`list_date`] tells them apart).
+pub fn trusted(file: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = certificates(file);
+    if file.first() != Some(&0x30) { out.extend(blocks(file, "-----BEGIN X509 CRL-----", "-----END X509 CRL-----").into_iter().filter(|l| list_date(l).is_some())); }
+    out
+}
+
+/// The blocks of a PEM file between these lines, as bytes.
+fn blocks(file: &[u8], begin: &str, end: &str) -> Vec<Vec<u8>> {
     let Ok(text) = core::str::from_utf8(file) else { return Vec::new() };
     let mut out = Vec::new();
     let mut rest = text;
-    while let Some(b) = rest.find("-----BEGIN CERTIFICATE-----") {
-        let after = &rest[b + 27..];
-        let Some(e) = after.find("-----END CERTIFICATE-----") else { break };
+    while let Some(b) = rest.find(begin) {
+        let after = &rest[b + begin.len()..];
+        let Some(e) = after.find(end) else { break };
         let (mut der, mut acc, mut bits, mut ok) = (Vec::new(), 0u32, 0u32, true);
         for c in after[..e].bytes().filter(|c| !c.is_ascii_whitespace()) {
             if c == b'=' { break; }
@@ -132,8 +157,8 @@ pub fn certificates(file: &[u8]) -> Vec<Vec<u8>> {
             acc = (acc << 6) | v; bits += 6;
             if bits >= 8 { bits -= 8; der.push((acc >> bits) as u8); acc &= (1 << bits) - 1; }
         }
-        if ok && names(&der).is_some() { out.push(der); }
-        rest = &after[e + 25..];
+        if ok { out.push(der); }
+        rest = &after[e + end.len()..];
     }
     out
 }

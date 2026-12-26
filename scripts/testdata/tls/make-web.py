@@ -1,6 +1,7 @@
-"""Makes `web-ca.der`, `web.pem`, `web-rsa.pem` and `forged.pem` with their keys (Python with `cryptography`), beside this
-file: servers as the web has them, and one with a certificate it made for itself with another server's key. The keys of the
-authorities are thrown away, so nothing else can be issued under them."""
+"""Makes `web-ca.der`, `web.pem`, `web-rsa.pem`, `web-gone.pem` and `forged.pem` with their keys, and `web-ca.crl` (Python with
+`cryptography`), beside this file: servers as the web has them, one whose certificate the authority withdrew (that is what the list
+says), and one with a certificate it made for itself with another server's key. The keys of the authorities are thrown away, so
+nothing else can be issued under them."""
 import datetime, ipaddress, os
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization as ser
@@ -29,6 +30,11 @@ mid = cert(ec.generate_private_key(ec.SECP384R1()), "AuroraOS Test Web Authority
 open(here + "/web-ca.der", "wb").write(root[0].public_bytes(ser.Encoding.DER))
 save("web", cert(ec.generate_private_key(ec.SECP256R1()), "aurora-test.invalid", mid, names), mid[0])
 save("web-rsa", cert(rsa.generate_private_key(65537, 2048), "aurora-test.invalid", root, names))
+gone = cert(ec.generate_private_key(ec.SECP256R1()), "gone.aurora-test.invalid", root, [x509.DNSName("gone.aurora-test.invalid")])
+save("web-gone", gone)
+crl = (x509.CertificateRevocationListBuilder().issuer_name(root[0].subject).last_update(day(2026)).next_update(day(2100)).add_extension(x509.CRLNumber(1), False)
+       .add_revoked_certificate(x509.RevokedCertificateBuilder().serial_number(gone[0].serial_number).revocation_date(day(2026)).build()))
+open(here + "/web-ca.crl", "wb").write(crl.sign(root[1], hashes.SHA256()).public_bytes(ser.Encoding.PEM))
 # `server` has a good certificate for its own name. With its key it makes one for somebody else's.
 server = x509.load_pem_x509_certificate(open(here + "/server.pem", "rb").read()), ser.load_pem_private_key(open(here + "/server.key", "rb").read(), None)
 save("forged", cert(ec.generate_private_key(ec.SECP256R1()), "bank.invalid", server, [x509.DNSName("bank.invalid")]), server[0])

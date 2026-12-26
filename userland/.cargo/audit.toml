@@ -1,9 +1,3 @@
-# cargo audit for the ring-3 programs (roadmap §14.1, CI job `audit`). Every ignored advisory says why.
+# cargo audit for the ring-3 programs (roadmap §14.1, CI job `audit`). An ignored advisory says why; there is none.
 [advisories]
-ignore = [
-    # crypto-bigint 0.5.5, timing variability, through p256 0.13 in embedded-tls 0.19 (the TLS client in tlsget
-    # and apps). No embedded-tls release takes a fixed p256 yet. The exposure is the ephemeral ECDHE scalar of
-    # one TLS handshake, timed from outside over the network.
-    # printd uses the same p256 only to check signatures, which handles public values.
-    "RUSTSEC-2026-0387",
-]
+ignore = []

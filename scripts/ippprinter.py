@@ -2,9 +2,9 @@
 """A network printer for the `print` test suite: IPP/1.1 over HTTP (RFC 8010, 8011), written apart from the
 guest's `printproto` so the two check each other.
 
-    ippprinter.py <port> <folder> [seconds] [<certificate> <key>]
+    ippprinter.py <port> <folder> [seconds] [<certificate> <key> [old]]
 
-With a certificate it is an ipps:// printer: TLS 1.3 from the first byte (RFC 7472).
+With a certificate it is an ipps:// printer: TLS from the first byte (RFC 7472), 1.3 only, or 1.2 only if it is "old".
 
 Printers, by path:
   /ipp/print   "Aurora Test Printer": takes text/plain, application/pdf and application/octet-stream; prints up to 99
@@ -195,7 +195,11 @@ if __name__ == "__main__":
     srv = ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler)
     if len(sys.argv) > 5:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        if sys.argv[6:] == ["old"]:
+            ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+            # Without the extended master secret (RFC 7627), as they were made then: SSL_OP_NO_EXTENDED_MASTER_SECRET.
+            ctx.options |= 1
+        else: ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         ctx.load_cert_chain(sys.argv[4], sys.argv[5])
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     if len(sys.argv) > 3: threading.Timer(float(sys.argv[3]), srv.shutdown).start()

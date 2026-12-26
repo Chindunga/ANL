@@ -21,6 +21,9 @@ aush = { path = "../aush", features = ["test-accounts"] }
 sha2 = { version = "0.10", default-features = false }
 netproto = { path = "../netproto", features = ["chain"] }
 printproto = { path = "../printproto" }
+aurora-tls = { path = "../tls" }
+rustls = { version = "0.23", default-features = false, features = ["tls12"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 wgproto = { path = "../wgproto" }
 wifiproto = { path = "../wifiproto" }
 aurora-gfx = { path = "../gfx" }
@@ -223,6 +226,13 @@ bench = false
 [[bin]]
 name = "certs"
 path = "fuzz_targets/certs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tls"
+path = "fuzz_targets/tls.rs"
 test = false
 doc = false
 bench = false

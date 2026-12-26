@@ -1,14 +1,13 @@
-//! Fetching a file from a web server, over TLS 1.3 or in the clear, handed on as it comes in. A program takes this file in as a module beside
+//! Fetching a file from a web server, over TLS or in the clear, handed on as it comes in. A program takes this file in as a module beside
 //! `tls.rs`.
-use crate::tls::{hello, Authority, Checked, Stream, READ_BUF, WRITE_BUF};
+use crate::tls::{Stream, SYS};
+use aurora_tls::{Authority, Client, Refused, Seen, Who, Wire};
 use aurora_userland::*;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
-use embedded_io::{Read, Write};
-use embedded_tls::blocking::{TlsConnection, TlsContext};
-use embedded_tls::{Aes128GcmSha256, TlsError};
 use netproto::http::{self, Body, Head, Url};
 
 /// Why a file did not come.
@@ -31,7 +30,7 @@ pub trait Sink {
 }
 
 /// Asks for the file at `url`, from byte `from` on, until `until` (uptime, ms) at the latest. `Ok` once all of it came.
-pub fn get(url: &Url, from: u64, agent: &str, store: &[Authority], until: u64, sink: &mut dyn Sink) -> Result<(), Failure> {
+pub fn get(url: &Url, from: u64, agent: &str, store: &Arc<Vec<Authority>>, until: u64, sink: &mut dyn Sink) -> Result<(), Failure> {
     let mut url = url.clone();
     for _ in 0..=FOLLOW {
         match one(&url, from, agent, store, until, sink)? { None => return Ok(()), Some(to) => url = to }
@@ -40,7 +39,7 @@ pub fn get(url: &Url, from: u64, agent: &str, store: &[Authority], until: u64, s
 }
 
 /// One request; answers where to ask instead, if the server says so.
-fn one(url: &Url, from: u64, agent: &str, store: &[Authority], until: u64, sink: &mut dyn Sink) -> Result<Option<Url>, Failure> {
+fn one(url: &Url, from: u64, agent: &str, store: &Arc<Vec<Authority>>, until: u64, sink: &mut dyn Sink) -> Result<Option<Url>, Failure> {
     let conn = match net_open("tcp", &url.host, url.port) {
         Ok(c) => c,
         Err(sysabi::Errno::NoEnt) => return no("its name has no address", true),
@@ -51,32 +50,22 @@ fn one(url: &Url, from: u64, agent: &str, store: &[Authority], until: u64, sink:
     r
 }
 
-fn talk(conn: NetConn, url: &Url, ask: &[u8], from: u64, store: &[Authority], until: u64, sink: &mut dyn Sink) -> Result<Option<Url>, Failure> {
+fn talk(conn: NetConn, url: &Url, ask: &[u8], from: u64, store: &Arc<Vec<Authority>>, until: u64, sink: &mut dyn Sink) -> Result<Option<Url>, Failure> {
     let mut plain = Stream::idle(conn, until, IDLE_MS);
     if !url.https {
-        if plain.write_all(ask).is_err() { return no("it does not answer", true); }
+        if plain.write(ask).is_err() { return no("it does not answer", true); }
         return hear(url, from, sink, |b| plain.read(b).map_err(|_| ()));
     }
-    let mut rbuf = alloc::vec![0u8; READ_BUF];
-    let mut wbuf = alloc::vec![0u8; WRITE_BUF];
-    let config = hello(&url.host);
-    let mut tls: TlsConnection<'_, Stream, Aes128GcmSha256> = TlsConnection::new(plain, &mut rbuf, &mut wbuf);
-    let mut checked = Checked::new(store, &url.host);
-    let opened = tls.open(TlsContext::new(&config, &mut checked));
-    if let Some(why) = checked.trust.why { return no(why, false); }
-    match opened {
-        Ok(()) if checked.trust.anchor.is_some() => {}
-        Ok(()) => return no("its certificate was not checked", false),
-        Err(TlsError::Io(_) | TlsError::IoError | TlsError::ConnectionClosed) => return no("the connection ended during the TLS handshake", true),
-        Err(e) => return no(format!("no TLS 1.3 connection ({:?})", e), false),
-    }
-    let mut sent = 0;
-    while sent < ask.len() {
-        match tls.write(&ask[sent..]) { Ok(k) if k > 0 => sent += k, _ => return no("the connection ended while asking", true) }
-    }
-    if tls.flush().is_err() { return no("the connection ended while asking", true); }
-    let r = hear(url, from, sink, |b| match tls.read(b) { Ok(k) => Ok(k), Err(TlsError::ConnectionClosed) => Ok(0), Err(_) => Err(()) });
-    let _ = tls.close();
+    let mut tls = match Client::open(plain, &url.host, Who::Named(store.clone()), SYS, &mut Seen::default()) {
+        Ok(t) => t,
+        Err(Refused::Who(why)) => return no(why, false),
+        Err(Refused::Tls(why)) => return no(format!("no TLS connection: {}", why), false),
+        Err(Refused::Lost | Refused::Cut) => return no("the connection ended during the TLS handshake", true),
+    };
+    if tls.write(ask).is_err() { return no("the connection ended while asking", true); }
+    // (A connection that ends without the server saying so is an error here: it may have been cut.)
+    let r = hear(url, from, sink, |b| tls.read(b).map_err(|_| ()));
+    tls.close();
     r
 }
 
