@@ -35,7 +35,11 @@ same place takes the word and a third the line.
   is one such draft for each file, and one for a text without a file.
 - **A file comes back as it was.** Files that are not UTF-8 text, hold a zero byte or are larger than 1 MiB are not opened, so that they
   cannot be saved damaged. Lines ended the Windows way and a byte order mark are kept.
-- **Other programs' changes are not overwritten unasked.** Before saving it compares the file with what it read.
+- **Other programs' changes show, and are not overwritten unasked.** When another program changes the file, the window takes the new text
+  if nothing in it is unsaved, as one step that Undo takes back. Otherwise it asks, without taking the keys from what you type. If you keep
+  yours, Save asks once more. Before saving it always compares the file with what it read.
+- **It goes along with the file.** A file that gets another name in its folder is followed. If it is deleted, or moved to another folder, the window
+  keeps the text and says so; Save makes the file again.
 - **A file is saved whole or not at all** (`CALL_CLOSE`).
 - **Nothing of the text is logged,** nor what is searched for: the log has counts.
 

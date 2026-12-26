@@ -292,7 +292,8 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             apppkg::Verdict::NeedsPermission(p) => {
                 let declined = con.refused.iter().any(|(pid, m)| *pid == req.pid && *m == p.0);
                 // Ask the person at the screen. Only the signed-in user's own apps can ask, and only once per process and permission.
-                if !declined && req.uid == saved.0.uid && saved.0.uid != 65534 {
+                // A watch asks nobody: it is something beside what a program was started for.
+                if !declined && id != sysabi::CALL_WATCH && req.uid == saved.0.uid && saved.0.uid != 65534 {
                     // What exactly: the first path the call names, else the call; and the program, if it is not the app itself.
                     let mut detail = if apppkg::file_args(id) > 0 && !args.is_empty() { aurora_gfx::text::plain(&con.s.abs(args[0]), 72) }
                         else if id == sysabi::CALL_NET_OPEN && args.len() >= 3 { net_detail(args[1], args[2]) }

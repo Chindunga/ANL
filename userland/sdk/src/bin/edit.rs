@@ -18,7 +18,8 @@ use aurora_sdk::appkit::ui::{Action, Rect, Ui};
 use aurora_sdk::{fs, App, Cx};
 use aurora_userland::sysabi::Errno;
 use aurora_userland::*;
-use textedit::{Doc, Unfit};
+use aurora_sdk::fs::What;
+use textedit::{Doc, News, Unfit};
 aurora_sdk::app_heap!();
 entry!(main);
 
@@ -61,11 +62,13 @@ const OPENED: u32 = 1;
 const NAMED: u32 = 2;
 /// How long after the last change a draft is written.
 const DRAFT_MS: u64 = 2000;
+/// How long after another program changed the file it is looked at: such changes seldom come alone.
+const LOOK_MS: u64 = 300;
 /// A bar above the status line, for finding, for replacing (below that), and for questions.
 const BAR_H: i32 = 36;
 
 /// What a question is about; the answer Yes does it.
-enum Ask { Replace(String), Overwrite, Revert, Forget, Print }
+enum Ask { Replace(String), Overwrite, Theirs(Doc), Revert, Forget, Print }
 
 struct Editor {
     /// What to open first.
@@ -78,6 +81,12 @@ struct Editor {
     ask: Option<Ask>,
     /// When the text was changed last, if that is not in the draft yet.
     dirty_at: Option<u64>,
+    /// The folder of the file, or the file alone, watched for what others do; when to look at the file; and the name it has now.
+    watch: Option<fs::Watch>,
+    look_at: Option<u64>,
+    moved: Option<String>,
+    /// It was deleted: saving makes it again.
+    gone: bool,
     /// There is a draft of this document.
     drafted: bool,
     /// What the status line says beside the place, until the next change.
@@ -123,6 +132,7 @@ impl Editor {
         let (q, yes) = match &what {
             Ask::Replace(p) => (format!("{} is there already. Replace it?", textedit::name(p)), "Replace"),
             Ask::Overwrite => (String::from("Another program changed this file. Save over it?"), "Save"),
+            Ask::Theirs(_) => (String::from("Another program changed this file. Take its text? Undo brings yours"), "Take it"),
             Ask::Revert => (String::from("Go back to the saved text?"), "Go back"),
             Ask::Forget => (String::from("This text has no file. Throw it away?"), "Throw away"),
             Ask::Print => (String::from("The file is printed. Save the changes first?"), "Save"),
@@ -130,10 +140,12 @@ impl Editor {
         cx.ui.set_text(QUESTION, &q);
         cx.ui.set_text(YES, yes);
         cx.ui.set_about(NO, &q);
+        // A question that comes by itself does not take the keys: the person may be typing.
+        let by_itself = matches!(what, Ask::Theirs(_));
         self.ask = Some(what);
         self.bars(cx.ui);
-        cx.ui.focus(Some(NO));
-        log("asked");
+        if !by_itself { cx.ui.focus(Some(NO)); }
+        log(if by_itself { "asked by itself" } else { "asked" });
     }
 
     fn answer(&mut self, cx: &mut Cx, yes: bool) {
@@ -147,6 +159,7 @@ impl Editor {
             Ask::Print => { self.save(cx); if !self.changed { self.print(cx); } }
             Ask::Forget => { self.changed = false; self.show(cx, Doc::new("")); }
             Ask::Overwrite => { let p = self.doc.path.clone(); self.write(cx, &p) }
+            Ask::Theirs(d) => self.take(cx, d),
             Ask::Revert => {
                 let saved = self.doc.saved.clone();
                 cx.ui.select_text(TEXT, 0, usize::MAX);
@@ -187,10 +200,76 @@ impl Editor {
         }
     }
 
+    /// Watches the file: with its folder, which also tells the name it gets, or alone if that is all the editor may see.
+    fn follow(&mut self) {
+        (self.look_at, self.moved, self.gone) = (None, None, false);
+        let path = &self.doc.path;
+        self.watch = if path.is_empty() { None } else { fs::Watch::new(textedit::folder(path)).or_else(|_| fs::Watch::new(path)).ok() };
+    }
+    /// What others did since the last time; true if the file should be looked at now.
+    fn hear(&mut self, now: u64) -> bool {
+        while let Some(c) = self.watch.as_mut().and_then(|w| w.next()) {
+            let at = self.moved.as_ref().unwrap_or(&self.doc.path);
+            match c.what {
+                What::Properties => continue,
+                What::Moved { from } if from == *at => self.moved = Some(c.path),
+                // (Of a folder that went, its own name is told.)
+                _ if c.path != *at && c.path != self.doc.path && c.path != textedit::folder(&self.doc.path) => continue,
+                _ => {}
+            }
+            self.look_at.get_or_insert(now + LOOK_MS);
+        }
+        self.look_at.is_some_and(|t| now >= t) && self.ask.is_none()
+    }
+    /// Others may have changed the file, given it another name or deleted it.
+    fn look(&mut self, cx: &mut Cx) {
+        self.look_at = None;
+        // Another file may have taken its place under the old name: programs save that way. Otherwise it is followed.
+        if let Some(to) = self.moved.take().filter(|_| !fs::exists(&self.doc.path)) {
+            if fs::exists(&to) {
+                if self.drafted { let _ = fs::remove(&draft_path(&self.doc.path)); self.drafted = false; }
+                self.doc.path = to;
+                self.dirty_at = Some(uptime_ms());
+                self.gone = false;
+                let _ = cx.set_title(&self.doc.title(self.changed));
+                self.say(&format!("The file is called {} now", self.doc.name()));
+                log("follows the file");
+            }
+        }
+        let now = match fs::read(&self.doc.path, 2 * textedit::MOST) {
+            Ok(b) => Some(b),
+            Err(Errno::NoEnt) => None,
+            Err(e) => { log(&format!("look: {}", e.text())); return; }
+        };
+        let was_gone = core::mem::replace(&mut self.gone, now.is_none());
+        match self.doc.news(now.as_deref(), cx.ui.text(TEXT)) {
+            News::Same => if was_gone { self.say("The file is there again"); },
+            News::Agrees(d) => { self.doc = d; self.compare(cx); self.keep(cx.ui); }
+            News::Take(d) => self.take(cx, d),
+            News::Asks(d) => self.ask(cx, Ask::Theirs(d)),
+            News::Unfit(why) => { log("the file is no text now"); self.say(&format!("Another program changed the file. {}", why.text())); }
+            News::Gone => if !was_gone { log("the file is gone"); self.say("The file was deleted; Save makes it again"); },
+        }
+    }
+    /// The text that the file has now, as a change, so that Undo shows the one before. The caret stays where it was, or at the end.
+    fn take(&mut self, cx: &mut Cx, d: Doc) {
+        let (at, len) = (cx.ui.caret(TEXT).unwrap_or(0), cx.ui.text(TEXT).chars().count());
+        cx.ui.select_text(TEXT, 0, usize::MAX);
+        cx.ui.insert(TEXT, &d.saved);
+        let at = if at == len && len > 0 { usize::MAX } else { at };
+        cx.ui.select_text(TEXT, at, at);
+        self.doc = d;
+        self.compare(cx);
+        self.keep(cx.ui);
+        self.say("Another program changed the file; this is its text now");
+        log(&format!("taken from the file ({} bytes)", self.doc.saved.len()));
+    }
+
     /// Another document takes the window; what is not saved of this one is kept.
     fn show(&mut self, cx: &mut Cx, doc: Doc) {
         self.keep(cx.ui);
         self.doc = doc;
+        self.follow();
         self.said.clear();
         cx.ui.set_text(TEXT, &self.doc.saved);
         self.changed = false;
@@ -261,6 +340,7 @@ impl Editor {
                 if self.drafted && path != self.doc.path { let _ = fs::remove(&draft_path(&self.doc.path)); self.drafted = false; }
                 self.doc.path = String::from(path);
                 self.doc.saved = text;
+                self.follow();
                 self.changed = false;
                 self.keep(cx.ui);
                 let _ = cx.set_title(&self.doc.title(false));
@@ -322,7 +402,7 @@ impl Editor {
         if !self.said.is_empty() { s.push_str(" \u{b7} "); s.push_str(&self.said); }
         if cx.ui.text(STATUS) != s { cx.ui.set_text(STATUS, &s); }
         let (undo, redo) = cx.ui.can_undo(TEXT);
-        for (menu, item, on) in [(EDIT, UNDO, undo), (EDIT, REDO, redo), (FILE, SAVE, self.changed || self.doc.path.is_empty()), (FILE, REVERT, self.changed)] {
+        for (menu, item, on) in [(EDIT, UNDO, undo), (EDIT, REDO, redo), (FILE, SAVE, self.changed || self.gone || self.doc.path.is_empty()), (FILE, REVERT, self.changed)] {
             cx.ui.set_item_enabled(MENUS, menu, item, on);
         }
     }
@@ -368,7 +448,7 @@ impl App for Editor {
             State::Running if !self.first.is_empty() => { let p = core::mem::take(&mut self.first); self.open(cx, &p); }
             // The first time: a text without a file, with what was left of the last one.
             State::Running if self.shown.0 == 0 => self.show(cx, Doc::new("")),
-            State::Closing => self.keep(cx.ui),
+            State::Closing => { self.watch = None; self.keep(cx.ui); }
             _ => {}
         }
         self.status(cx);
@@ -441,6 +521,7 @@ impl App for Editor {
 
     fn tick(&mut self, cx: &mut Cx, now_ms: u64) {
         if self.dirty_at.is_some_and(|t| now_ms >= t + DRAFT_MS) { self.keep(cx.ui); }
+        if self.hear(now_ms) { self.look(cx); self.status(cx); }
         let now = (cx.ui.caret(TEXT).unwrap_or(0), cx.ui.text(TEXT).len());
         if now != self.seen { self.seen = now; self.status(cx); }
     }
@@ -451,5 +532,5 @@ fn main() -> i32 {
     // A path that does not start at the root is in the folder it was started from.
     let first = args.into_iter().next().unwrap_or_default();
     let first = if first.is_empty() || first.starts_with('/') { first } else { format!("{}/{}", aurora_sdk::started_in().trim_end_matches('/'), first) };
-    aurora_sdk::run(&mut Editor { first, doc: Doc::default(), changed: false, finding: false, replacing: false, ask: None, dirty_at: None, drafted: false, said: String::new(), shown: (0, 0, 0, false), seen: (0, 0), top: 0 })
+    aurora_sdk::run(&mut Editor { first, doc: Doc::default(), changed: false, finding: false, replacing: false, ask: None, dirty_at: None, watch: None, look_at: None, moved: None, gone: false, drafted: false, said: String::new(), shown: (0, 0, 0, false), seen: (0, 0), top: 0 })
 }

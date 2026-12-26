@@ -120,6 +120,13 @@ impl View {
 
 /// Sorts names as people do: small and capital letters alike, and numbers by what they are worth.
 pub fn sorted(names: &mut [String]) { names.sort_by(|a, b| order(a, b).then_with(|| a.cmp(b))); }
+/// Which of `names` (sorted) to show when the folder has changed, and whether it is still the one that was shown. If that is gone, the
+/// next one has its place, or the last one if it was that.
+pub fn place(names: &[String], shown: &str) -> Option<(usize, bool)> {
+    if let Some(i) = names.iter().position(|n| n == shown) { return Some((i, true)); }
+    let next = names.iter().position(|n| order(n, shown).is_gt());
+    Some((next.unwrap_or(names.len().checked_sub(1)?), false))
+}
 fn order(a: &str, b: &str) -> core::cmp::Ordering {
     let (mut a, mut b) = (a.chars().flat_map(char::to_lowercase).peekable(), b.chars().flat_map(char::to_lowercase).peekable());
     loop {
@@ -163,6 +170,16 @@ mod tests {
         for room in [(1, 1), (3, 900), (900, 3), (0, 0)] { let k = kept(&v, room, 4000, 3000); assert!(v.does(&k, room), "{room:?}"); let _ = v.draw(&k, room); }
         let long = View::new(&info(100_000, 1));
         assert_eq!(long.read((500, 500)).1, Want { x: 0, y: 0, w: 100_000, h: 1, to_w: 500, to_h: 1 });
+    }
+
+    #[test]
+    fn what_is_shown_when_the_folder_changes() {
+        let names = |n: &[&str]| { let mut n: Vec<String> = n.iter().map(|n| n.to_string()).collect(); sorted(&mut n); n };
+        let all = names(&["b10.png", "B2.png", "a.jpg", "c.bmp"]);
+        assert_eq!(all, ["a.jpg", "B2.png", "b10.png", "c.bmp"]);
+        assert_eq!((place(&all, "b10.png"), place(&all, "c.bmp")), (Some((2, true)), Some((3, true))));
+        assert_eq!((place(&all, "b3.png"), place(&all, "0.png"), place(&all, "z.png")), (Some((2, false)), Some((0, false)), Some((3, false))));
+        assert_eq!(place(&[], "a.jpg"), None);
     }
 
     #[test]

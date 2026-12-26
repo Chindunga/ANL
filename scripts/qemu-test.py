@@ -5484,13 +5484,29 @@ def text_editor(q, require):
     x0, y0, pid, n = edit("letter.txt", "run edit letter.txt")
     require(r"proc: edit: opened \(12 bytes\)", n, 30); require(r"proc: edit: draft back \(13 bytes\)", n, 30); time.sleep(0.5)
     k = q.mark(); keys("ctrl-z"); require(r"proc: edit: as saved", k, 15); require(r"proc: edit: draft gone", k, 15)
-    # Another program changes the file: saving asks. No leaves it, Yes saves over it.
-    q.click(100, 300); q.run("put letter.txt other", r"out: ")
-    k = q.mark(); q.click(x0 + 560, y0 + 300); keys("y", "ctrl-s"); require(r"proc: edit: asked", k, 15); time.sleep(0.5); q.shot("text-editor-ask")
-    keys("ret"); require(r"proc: edit: answer no", k, 15)
-    k = q.mark(); keys("ctrl-s"); require(r"proc: edit: asked", k, 15); keys("tab", "ret"); require(r"proc: edit: answer yes", k, 15); require(r"proc: edit: saved \(13 bytes\)", k, 15)
-    k = q.mark(); keys("ctrl-w"); require(r'wm: app window "letter\.txt" gone', k, 15)
-    q.click(100, 300); q.run("read letter.txt", r"out: hello")
+    # Another program changes the file. With nothing unsaved the window takes its text, as a change to undo; else it asks, without
+    # taking the keys. After No, saving asks again; Yes saves over it.
+    def terminal(line, expect=None): q.click(100, 300); q.run(line, expect)
+    k = q.mark(); terminal("put letter.txt other", r"out: "); require(r"proc: edit: taken from the file \((\d+) bytes\)", k, 15); time.sleep(0.5); q.shot("text-editor-taken")
+    k = q.mark(); q.click(x0 + 560, y0 + 300); keys("ctrl-z"); require(r"proc: edit: edited", k, 15); keys("ctrl-y"); require(r"proc: edit: as saved", k, 15)
+    k = q.mark(); keys("y"); require(r"proc: edit: draft kept", k, 15)
+    k = q.mark(); terminal("put letter.txt again", r"out: "); require(r"proc: edit: asked by itself", k, 15); time.sleep(0.5); q.shot("text-editor-ask")
+    k = q.mark(); q.click(x0 + 560, y0 + 300); keys("z"); time.sleep(0.5)
+    if "answer" in log()[k:]: failures.append("text editor: a key that was typed answered the question")
+    keys("esc"); require(r"proc: edit: answer no", k, 15)
+    k = q.mark(); keys("ctrl-s"); require(r"proc: edit: asked(?! by)", k, 15); keys("ret"); require(r"proc: edit: answer no", k, 15)
+    k = q.mark(); keys("ctrl-s"); require(r"proc: edit: asked(?! by)", k, 15); keys("tab", "ret"); require(r"proc: edit: answer yes", k, 15); require(r"proc: edit: saved \(\d+ bytes\)", k, 15)
+    q.click(100, 300); q.run("read letter.txt", r"out: other")
+    # Taken after all: Undo brings back what was typed.
+    k = q.mark(); q.click(x0 + 560, y0 + 300); keys("w"); require(r"proc: edit: draft kept", k, 15)
+    k = q.mark(); terminal("put letter.txt third", r"out: "); require(r"proc: edit: asked by itself", k, 15); q.click(x0 + 504, y0 + 394); require(r"proc: edit: answer yes", k, 15); require(r"proc: edit: taken from the file", k, 15); require(r"proc: edit: draft gone", k, 15)
+    k = q.mark(); keys("ctrl-z"); require(r"proc: edit: edited", k, 15); keys("ctrl-y"); require(r"proc: edit: as saved", k, 15)
+    # It gets another name: the window goes along. It is deleted: that is said, and saving makes it again.
+    k = q.mark(); terminal("move letter.txt brief.txt"); require(r"proc: edit: follows the file", k, 15)
+    k = q.mark(); terminal("drop brief.txt"); require(r"proc: edit: the file is gone", k, 15); time.sleep(0.5); q.shot("text-editor-gone")
+    k = q.mark(); q.click(x0 + 560, y0 + 300); keys("ctrl-s"); require(r"proc: edit: saved \(\d+ bytes\)", k, 15)
+    k = q.mark(); keys("ctrl-w"); require(r'wm: app window "brief\.txt" gone', k, 15)
+    q.click(100, 300); q.run("read brief.txt", r"out: third")
     # Notes: its document in the editor, and what is saved shows.
     k = q.mark(); q.mon("sendkey ctrl-spc", 0.6); require(r"find: open", k, 15)
     q.type("notes.md"); require(r"event: open /home/alice/notes\.md", k, 15); time.sleep(0.8)
@@ -5743,8 +5759,15 @@ def pictures(q, require):
     k = q.mark(); keys("right"); require(r"proc: pictures: JPEG \d+x\d+", k, 30); require(r"proc: pictures: read ", k, 30)
     k = q.mark(); keys("right"); require(r"proc: pictures: JPEG 61x43", k, 30); require(r"proc: pictures: read 61x43 in \d+ ms, damaged", k, 30); time.sleep(0.6); q.shot("pictures-damaged")
     k = q.mark(); keys("right"); require(r"proc: pictures: no picture: ", k, 30); time.sleep(0.6); q.shot("pictures-none")
-    k = q.mark(); keys("right"); require(r"proc: pictures: PNG 4000x3000", k, 30)
+    # The folder changes meanwhile: one more, that one under another name, and it is deleted; then the next one is shown.
+    show = "/media/aurora-data/SHOW"
+    k = q.mark(); keys("meta_l-down"); require(r"proc: pictures: window 760x520", k, 15)
+    k = q.mark(); q.click(100, 300); q.run(f"dup {show}/C.JPG {show}/X.JPG"); require(r"proc: pictures: folder changed, 5 of 6", k, 30)
+    k = q.mark(); q.click(x0 + 30, y0 + 470); keys("right"); require(r"proc: pictures: read 61x43 in \d+ ms(?=\s)", k, 30)
+    k = q.mark(); q.click(100, 300); q.run(f"move {show}/X.JPG {show}/B.JPG"); require(r"proc: pictures: folder changed, 1 of 6, another name", k, 30)
+    k = q.mark(); q.run(f"drop {show}/B.JPG"); require(r"proc: pictures: folder changed, 1 of 5, the next one", k, 30); require(r"proc: pictures: PNG 4000x3000", k, 30)
     # Closed while it reads.
+    q.click(x0 + 30, y0 + 470)
     k = q.mark(); keys("ctrl-w"); require(r'wm: app window "BIG\.PNG" gone', k, 15); q.click(100, 300)
 
 

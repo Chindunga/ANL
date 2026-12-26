@@ -27,6 +27,9 @@ The menus on the bar at the top of the screen and the buttons at the bottom have
 the wheel makes it larger and smaller. The line at the bottom says how large the picture is, its format, the size it is shown in and which
 one of the folder it is. The screen reader is told the name and the size.
 
+New pictures in the folder, and ones that go, count at once, on other disks too. If the one on the screen is changed it is read again; if it is deleted
+the next one shows; if it gets another name the window goes along.
+
 ## What it reads
 
 | Format | Read | Not read |

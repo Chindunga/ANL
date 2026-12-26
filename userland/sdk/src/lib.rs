@@ -211,6 +211,7 @@ pub fn denied(e: Errno) -> bool { matches!(e, Errno::Acces | Errno::Perm) }
 pub mod fs {
     use super::*;
     use appkit::dialog::{parse_listing, Entry};
+    pub use appkit::watch::{Change, What};
 
     fn file_call(id: u8, args: &[&[u8]], reply: &mut [u8]) -> Result<(String, usize, usize), Errno> {
         let mut req = alloc::vec![id];
@@ -348,6 +349,34 @@ pub mod fs {
         req.extend_from_slice(path.as_bytes());
         call_result(&req, &mut [0u8; 512])?;
         if exists(path) { Ok(()) } else { Err(Errno::Acces) }
+    }
+
+    /// Watches a file, or a folder and what is in it, for changes made by anybody (1.14). It tells of them when asked, for example
+    /// ten times a second in `App::tick`; nothing waits. Several changes in a row to one file are common: a program that wants to
+    /// read it should wait a moment for the last. What the app may not read it hears nothing of. (Files on other disks: since ABI 1.37.)
+    pub struct Watch { here: u32, there: u32, notices: appkit::watch::Notices, notice: Vec<u8>, asked: bool }
+    impl Watch {
+        /// It must be there. `Errno::Again`: the app has 16 watches already, or the system no room for one more.
+        pub fn new(path: &str) -> Result<Watch, Errno> {
+            let (here, there) = chan_create()?;
+            let w = Watch { here, there, notices: Default::default(), notice: alloc::vec![0; 4096], asked: false };
+            fs_watch(path, there, false)?;
+            Ok(w)
+        }
+        /// The next change, or None if there was no other so far.
+        pub fn next(&mut self) -> Option<Change> {
+            loop {
+                if let Some(c) = self.notices.rest(false) { return Some(c); }
+                match chan_read(self.here, &mut self.notice, &mut []) {
+                    Ok((n, _)) => { self.asked = false; if let Some(c) = self.notices.take(&self.notice[..n]) { return Some(c); } }
+                    // The other half of a move may be on its way: it is taken for missing the next time.
+                    Err(_) => return self.notices.rest(core::mem::replace(&mut self.asked, true)),
+                }
+            }
+        }
+    }
+    impl Drop for Watch {
+        fn drop(&mut self) { let _ = (fs_unwatch(self.there), handle_close(self.there), handle_close(self.here)); }
     }
 
     /// A folder's entries.

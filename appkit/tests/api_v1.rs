@@ -144,6 +144,17 @@ fn the_1_13_interface() {
     let _ = appkit::dialog::FileDialog::new(appkit::dialog::Mode::Any, "/");
 }
 
+/// What 1.14 added to this crate: changes to files, as the system tells them.
+#[test]
+fn the_1_14_interface() {
+    use appkit::watch::{Change, Notices, What};
+    assert!(appkit::SDK_VERSION >= (1, 14));
+    let mut n = Notices::default();
+    assert_eq!(n.take(b"\x02\0\0\0\0\0\0\0/a"), Some(Change { path: "/a".into(), what: What::Changed }));
+    assert_eq!(n.rest(true), None);
+    let _ = [What::Made, What::Gone, What::Moved { from: "/a".into() }, What::Properties, What::Missed];
+}
+
 /// What 1.6 added to this crate.
 #[test]
 fn the_1_6_interface() {

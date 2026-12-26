@@ -17,7 +17,8 @@ use aurora_sdk::appkit::ui::{Action, Rect, Ui};
 use aurora_sdk::{fs, App, Cx};
 use aurora_userland::sysabi::Errno;
 use aurora_userland::*;
-use ::pictures::view::{sorted, Kept, Part, View};
+use aurora_sdk::fs::What;
+use ::pictures::view::{place, sorted, Kept, Part, View};
 use ::pictures::{is_picture, Job, Source, Why};
 aurora_sdk::app_heap!();
 entry!(main);
@@ -50,6 +51,8 @@ const LEFT: usize = 9;
 const OPENED: u32 = 1;
 /// How long it reads before it looks at keys and clicks again.
 const TURN_MS: u64 = 25;
+/// How long after something in the folder changed it is looked at: such changes seldom come alone.
+const LOOK_MS: u64 = 400;
 /// What an arrow key and a step of the wheel move, in pixels of the window.
 const STEP: i32 = 60;
 
@@ -65,6 +68,8 @@ struct Viewer {
     path: String,
     /// The pictures in its folder, by name, and which one this is.
     folder: Vec<String>, at: usize,
+    /// The folder, watched for what others do in it; when to look; whether the picture itself changed, and the name it has now.
+    watch: Option<fs::Watch>, look_at: Option<u64>, changed: bool, moved: Option<String>,
     view: Option<View>,
     format: &'static str,
     /// What is read, and the reading that goes on, for which part.
@@ -85,6 +90,13 @@ struct Viewer {
 fn log(s: &str) { Line::new().s("pictures: ").s(s).say(); }
 fn split(path: &str) -> (&str, &str) { path.rsplit_once('/').map_or(("", path), |(d, n)| (if d.is_empty() { "/" } else { d }, n)) }
 
+/// The pictures in a folder, by name.
+fn in_folder(dir: &str) -> Result<Vec<String>, Errno> {
+    let mut all: Vec<String> = fs::list(dir)?.into_iter().filter(|e| !e.dir && is_picture(&e.name)).map(|e| e.name).collect();
+    sorted(&mut all);
+    Ok(all)
+}
+
 /// The place for the picture, below a row of menus that is `top` high.
 fn picture_at(w: i32, h: i32, top: i32) -> Rect { Rect::new(0, top, w, h - top - 40) }
 /// Where everything goes in a window of this size.
@@ -99,13 +111,59 @@ impl Viewer {
     fn open(&mut self, cx: &mut Cx, path: &str) {
         self.path = String::from(path);
         let (dir, name) = split(path);
-        let mut all: Vec<String> = fs::list(dir).unwrap_or_default().into_iter().filter(|e| !e.dir && is_picture(&e.name)).map(|e| e.name).collect();
+        (self.look_at, self.changed, self.moved) = (None, false, None);
+        // (Before the folder is read, so that nothing falls between.)
+        self.watch = fs::Watch::new(dir).ok();
+        let mut all = in_folder(dir).unwrap_or_default();
         if !all.iter().any(|n| n == name) { all.push(String::from(name)); }
         sorted(&mut all);
         self.at = all.iter().position(|n| n == name).unwrap_or(0);
         self.folder = all;
         self.begin(cx);
     }
+    /// What others did in the folder since the last time; true if it should be looked at now.
+    fn hear(&mut self, now: u64) -> bool {
+        let dir = split(&self.path).0;
+        while let Some(c) = self.watch.as_mut().and_then(|w| w.next()) {
+            let shown = self.moved.as_ref().unwrap_or(&self.path);
+            let own = c.path == *shown;
+            let mut counts = own || c.path == dir || is_picture(split(&c.path).1);
+            match c.what {
+                What::Properties => counts = false,
+                What::Moved { from } => { counts |= is_picture(split(&from).1); if from == *shown { (self.moved, counts) = (Some(c.path), true); } else { self.changed |= own; } }
+                What::Changed => { counts = own; self.changed |= own; }
+                What::Made => self.changed |= own,
+                What::Gone | What::Missed => {}
+            }
+            if counts { self.look_at.get_or_insert(now + LOOK_MS); }
+        }
+        self.look_at.is_some_and(|t| now >= t)
+    }
+    /// The folder has other pictures now, or this one is another. One that was deleted gives way to the next.
+    fn look(&mut self, cx: &mut Cx) {
+        let changed = core::mem::take(&mut self.changed);
+        self.look_at = None;
+        let was = self.path.clone();
+        let dir = split(&was).0;
+        if let Some(to) = self.moved.take().filter(|to| split(to).0 == dir && !fs::exists(&was)) { self.path = to; }
+        // The folder went: what is on the screen stays.
+        let Ok(mut all) = in_folder(dir) else { return };
+        // It may have been opened by another kind of name.
+        let own = String::from(split(&self.path).1);
+        if !is_picture(&own) && fs::exists(&self.path) { all.push(own.clone()); sorted(&mut all); }
+        let Some((at, same)) = place(&all, &own) else {
+            (self.folder, self.at) = (all, 0);
+            return self.fail(cx.ui, "the file is not there any more");
+        };
+        self.at = at;
+        self.path = format!("{}/{}", dir.trim_end_matches('/'), all[at]);
+        self.folder = all;
+        log(&format!("folder changed, {} of {}{}", at + 1, self.folder.len(), if !same { ", the next one" } else if self.path != was { ", another name" } else if changed { ", another picture" } else { "" }));
+        if !same || changed { return self.begin(cx); }
+        if self.path != was { let _ = cx.set_title(split(&self.path).1); }
+        self.show(cx.ui);
+    }
+
     /// Another one of the folder.
     fn go(&mut self, cx: &mut Cx, on: bool) {
         let n = self.folder.len();
@@ -336,11 +394,13 @@ impl App for Viewer {
     fn file_chosen(&mut self, cx: &mut Cx, _tag: u32, path: Option<String>) { if let Some(p) = path { self.open(cx, &p); } }
 
     fn work(&mut self, cx: &mut Cx) -> bool { self.on(cx.ui) }
+
+    fn tick(&mut self, cx: &mut Cx, now_ms: u64) { if self.hear(now_ms) { self.look(cx); } }
 }
 
 fn main() -> i32 {
     let first = aurora_sdk::args().into_iter().next().unwrap_or_default();
     // A path that does not start at the root is in the folder it was started from.
     let first = if first.is_empty() || first.starts_with('/') { first } else { format!("{}/{}", aurora_sdk::started_in().trim_end_matches('/'), first) };
-    aurora_sdk::run(&mut Viewer { first, path: String::new(), folder: Vec::new(), at: 0, view: None, format: "", kept: None, job: None, started: 0, damaged: false, why: String::new(), room: (1, 1), held: None, top: 0 })
+    aurora_sdk::run(&mut Viewer { first, path: String::new(), folder: Vec::new(), at: 0, watch: None, look_at: None, changed: false, moved: None, view: None, format: "", kept: None, job: None, started: 0, damaged: false, why: String::new(), room: (1, 1), held: None, top: 0 })
 }

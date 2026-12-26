@@ -585,6 +585,7 @@ These are requests to the system service, sent with `call` or `call_async` like 
 - **Overflow:** when the channel is full, notices are dropped and one `FSW_OVERFLOW` is sent once there is room. The same happens if more than 4,096 changes pile up between two passes.
 - **Ending:** `CALL_UNWATCH` handle [path] ends a watch. A closed channel or an ended process ends it too.
 - **Limits:** 16 watches per process, 256 in all.
+- **No question:** an app that may not read there yet is refused, without a prompt; it can ask again after a file was opened.
 - **Gone with it:** when a disk goes, or a folder above is moved, the notice (`FSW_REMOVE`, `FSW_MOVED_FROM`) names the watched path itself.
 - **Source:** AuraFS keeps a log of committed edits while any watch exists; a failed edit logs nothing. What happens on other disks is written down where every write to them passes (`vfs/src/changes.rs`), in the kernel: the file servers know nothing of it. `check repair` counts as an overflow.
 - **The desktop:** it names the folder Files shows (`watch_files`) and is told once when something of it changed; it asks again when it has read the folder. Nothing polls, and a program that writes all the time has it read about twice a second at most, a large folder less often.

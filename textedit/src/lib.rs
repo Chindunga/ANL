@@ -30,6 +30,22 @@ impl Unfit {
     pub fn text(self) -> &'static str { match self { Unfit::NotText => "This is not a text file", Unfit::TooLarge => "This file is too large (1 MiB at most)" } }
 }
 
+/// What became of the file while it was open here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum News {
+    /// Nothing, as far as its contents go.
+    Same,
+    /// It has what the window has, saved by somebody else: this is the document now.
+    Agrees(Doc),
+    /// It has another text, and nothing here is unsaved: the window can take it.
+    Take(Doc),
+    /// It has another text, and so has the window: which one counts is for the person to say.
+    Asks(Doc),
+    /// It has nothing any more that could be edited here.
+    Unfit(Unfit),
+    Gone,
+}
+
 const MARK: &str = "\u{FEFF}";
 
 impl Doc {
@@ -54,6 +70,18 @@ impl Doc {
         if self.mark { out.push_str(MARK); }
         if self.crlf { out.push_str(&text.replace('\n', "\r\n")); } else { out.push_str(text); }
         out.into_bytes()
+    }
+
+    /// The file has these bytes now (None: it is not there), and the window has `text`.
+    pub fn news(&self, now: Option<&[u8]>, text: &str) -> News {
+        let Some(bytes) = now else { return News::Gone };
+        if bytes == self.bytes(&self.saved) { return News::Same; }
+        match Doc::read(&self.path, bytes) {
+            Err(why) => News::Unfit(why),
+            Ok(d) if d.saved == text => News::Agrees(d),
+            Ok(d) if text == self.saved => News::Take(d),
+            Ok(d) => News::Asks(d),
+        }
     }
 
     /// What it is called: the file's name.
@@ -104,6 +132,22 @@ mod tests {
         assert_eq!(Doc::read("/x", b"\x7FELF\0"), Err(Unfit::NotText));
         assert_eq!(Doc::read("/x", &alloc::vec![b'a'; MOST + 1]), Err(Unfit::TooLarge));
         assert_eq!(Doc::new("/a/b.txt").bytes("x\n"), b"x\n");
+    }
+
+    #[test]
+    fn what_others_do_to_the_file() {
+        let d = Doc::read("/x", b"a\r\nb\r\n").unwrap();
+        let other = |b: &[u8]| Doc::read("/x", b).unwrap();
+        assert_eq!(d.news(Some(b"a\r\nb\r\n"), "mine"), News::Same);
+        assert_eq!(d.news(Some(b"new\n"), "a\nb\n"), News::Take(other(b"new\n")));
+        assert_eq!(d.news(Some(b"new\n"), "mine\n"), News::Asks(other(b"new\n")));
+        assert_eq!(d.news(Some(b"mine\n"), "mine\n"), News::Agrees(other(b"mine\n")));
+        // Only its line ends are others: the text is the same, but not what is written.
+        assert_eq!(d.news(Some(b"a\nb\n"), "a\nb\n"), News::Agrees(other(b"a\nb\n")));
+        assert_eq!((d.news(Some(b"\xFF"), "a\nb\n"), d.news(None, "a\nb\n")), (News::Unfit(Unfit::NotText), News::Gone));
+        // A file that is made only now.
+        assert_eq!(Doc::new("/y").news(Some(b"t"), ""), News::Take(Doc::read("/y", b"t").unwrap()));
+        assert_eq!(Doc::new("/y").news(Some(b""), ""), News::Same);
     }
 
     #[test]
