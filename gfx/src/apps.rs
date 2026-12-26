@@ -1086,17 +1086,33 @@ pub struct PlayerState {
     /// Recent loudness, oldest first, 0..1 (audio-only files).
     pub levels: Vec<f32>,
     pub pos_ms: u64, pub dur_ms: u64,
+    /// Where the person is taking it: it shows there until it has come (or this time, once the button is up).
+    pub aim: Option<(u64, u64)>,
     pub playing: bool, pub ended: bool,
     pub presented: u64, pub dropped: u64,
     pub error: Option<String>,
 }
 
-pub fn fmt_time(ms: u64) -> String { let s = ms / 1000; format!("{}:{:02}", s / 60, s % 60) }
+pub fn fmt_time(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 3600 { format!("{}:{:02}", s / 60, s % 60) } else { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) }
+}
+
+impl PlayerState {
+    /// The moment that is shown.
+    pub fn at(&self) -> u64 { self.aim.map_or(self.pos_ms, |a| a.0) }
+    /// Whether it can be taken elsewhere.
+    pub fn seekable(&self) -> bool { self.dur_ms > 0 && self.error.is_none() && self.dur_ms != u64::MAX }
+}
 
 /// Where the picture goes inside the Player window.
 pub fn player_stage(w: f32, h: f32) -> (f32, f32, f32, f32) { (14.0, TITLE_H, w - 28.0, h - TITLE_H - 104.0) }
 /// Centre of the play / pause button.
 pub fn player_button(w: f32, h: f32) -> (f32, f32) { (w * 0.5, h - 38.0) }
+/// The moment under the pointer at `x`, for a track of `dur` ms.
+pub fn player_moment(w: f32, h: f32, x: f32, dur: u64) -> u64 { let (tx, _, tw) = player_track(w, h); (((x - tx) / tw).clamp(0.0, 1.0) as f64 * dur as f64) as u64 }
+/// Where a press takes the Player to another moment: the track, with its handle at either end.
+pub fn player_bar(w: f32, h: f32) -> Rect { let (x, y, tw) = player_track(w, h); Rect::new(x - 8.0, y - 12.0, tw + 16.0, 24.0) }
 /// The seek track: (x, y, width).
 pub fn player_track(w: f32, h: f32) -> (f32, f32, f32) { (24.0, h - 86.0, w - 48.0) }
 
@@ -1189,11 +1205,11 @@ pub fn player_controls(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Col
     cv.fill_rect(1, r0 as i32, cv.w as i32 - 2, (r1 - r0) as i32, bg, 1.0);
     // Seek track.
     let (tx, ty, tw) = player_track(w, h);
-    let frac = if s.dur_ms > 0 { (s.pos_ms as f32 / s.dur_ms as f32).clamp(0.0, 1.0) } else { 0.0 };
+    let frac = if s.dur_ms > 0 { (s.at() as f64 / s.dur_ms as f64).clamp(0.0, 1.0) as f32 } else { 0.0 };
     cv.fill_rrect(tx, ty - 2.0, tw, 4.0, 2.0, WHITE, 0.14);
     if frac > 0.0 { cv.fill_rrect(tx, ty - 2.0, (tw * frac).max(4.0), 4.0, 2.0, acc, 1.0); }
     cv.fill_circle(tx + tw * frac, ty, 6.0, WHITE, 1.0);
-    f.draw(cv, Face::Regular, T_SMALL, tx, ty + 22.0, &fmt_time(s.pos_ms), ON_GLASS_DIM, 1.0, 0.0);
+    f.draw(cv, Face::Regular, T_SMALL, tx, ty + 22.0, &fmt_time(s.at()), ON_GLASS_DIM, 1.0, 0.0);
     f.draw_right(cv, Face::Regular, T_SMALL, tx + tw, ty + 22.0, &fmt_time(s.dur_ms), ON_GLASS_DIM, 1.0);
 
     // Play / pause.
@@ -1209,7 +1225,7 @@ pub fn player_controls(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Col
     // Format on the left, sync on the right.
     let fmt = if s.video_info.is_empty() { s.audio_info.clone() } else { s.video_info.clone() };
     f.draw(cv, Face::Regular, T_SMALL, 24.0, by - 4.0, &fmt, ON_GLASS, 1.0, 0.0);
-    let sub = if s.audio_failed { String::from("AAC decode failed; playing silently") }
+    let sub = if s.audio_failed { String::from("The sound failed; playing silently") }
         else if s.video_info.is_empty() { s.output.clone() } else { s.audio_info.clone() };
     f.draw(cv, Face::Regular, T_LABEL, 24.0, by + 12.0, &sub, ON_GLASS_DIM, 1.0, 0.0);
     let chip = if s.ended { String::from("Finished") }

@@ -16,10 +16,11 @@ Screenshots from a real QEMU run:
 
 | File | Inside | Notes |
 |---|---|---|
-| `.wav` | PCM 8, 16, 24 or 32-bit, 32-bit float, WAVE_FORMAT_EXTENSIBLE | any sample rate and channel count |
+| `.wav` | PCM 8, 16, 24 or 32-bit, 32-bit float, WAVE_FORMAT_EXTENSIBLE | any sample rate and channel count; also over 4 GiB (RF64) |
 | `.mp3` | MPEG-1 or MPEG-2 layer III | decoded by `nanomp3` (a Rust port of minimp3) |
-| `.avi` | Motion JPEG video, with PCM or MP3 sound (or no sound) | RIFF and OpenDML (large) AVI |
+| `.avi` | Motion JPEG video, with PCM or MP3 sound (or no sound) | RIFF and OpenDML (large) AVI; sound of another kind is left out |
 | `.mp4` | H.264/AVC or H.265/HEVC video, optionally with AAC-LC | Flat MP4; mono/stereo AAC-LC at 44.1 or 48 kHz |
+| `.m4a` | AAC-LC sound in an MP4 file without video | The same |
 | `.h264` | H.264/AVC elementary stream | Annex B, video only |
 | `.h265`, `.hevc` | H.265/HEVC elementary stream | Annex B, video only; 8-bit and Main 10 |
 | `.jpg`, `.jpeg` | Baseline or progressive JPEG (grey, or colour at 4:4:4, 4:2:2, 4:4:0 or 4:2:0) | Still picture, for programs that ask the Player; from Files and with `open`, [Pictures](PICTURES.md) shows it |
@@ -32,13 +33,16 @@ decoding and presentation are distinct. A recognized container is not a
 promise that its tracks can be decoded.
 
 Player decodes AVC and HEVC in Rust on the CPU without FFmpeg in the guest.
-Native playback accepts progressive 4:2:0 input up to 1280 × 736 coded pixels
-and 24 MiB per file. MP4 video follows its composition timestamps. Raw AVC
+Native playback accepts progressive 4:2:0 input up to 1280 × 736 coded pixels.
+Files are read in parts as they play, so their size does not matter: a film may
+last 24 hours and have a million pictures. Only elementary streams (`.h264`,
+`.h265`, `.hevc`), which have no table of their pictures, are read whole and have
+at most 24 MiB. MP4 video follows its composition timestamps. Raw AVC
 and HEVC use the timing in the stream header when available, otherwise 25 fps.
 `x265` encodes HEVC; it is not a separate playback format. Matroska/WebM,
 AV1, VP9, Opus, and FLAC are not supported for native playback here.
-Standalone AAC and other MP4 audio profiles (including HE-AAC and ALAC)
-are not supported.
+AAC outside an MP4 file (`.aac`) and other MP4 audio profiles (including HE-AAC
+and ALAC) are not supported.
 
 ## 2. Make a file the Player can play
 
@@ -71,8 +75,10 @@ Tips:
 - Keep video at 640 pixels wide or less. Pictures are decoded and scaled on
   the CPU; large frames mean more skipped pictures (sound is never skipped).
 - `-q:v` runs from 2 (best, largest) to 31 (smallest). 3 to 5 is a good range.
-- The file is read into memory before it plays, so very long videos need a lot
-  of RAM. Short clips (a few minutes at 640 pixels) are the comfortable case.
+- Long files are fine: a song of ten minutes takes under 2 MiB of the decoder's
+  memory, besides 6 MiB for the parts of the file that are kept.
+- Give films a key picture every few seconds (`-g 100` at 25 pictures a second).
+  A jump goes to one of them.
 
 Test files, the same kind the automated test uses:
 
@@ -117,11 +123,17 @@ The Player window opens and starts playing straight away.
 |---|---|
 | Pause / play | the round button under the picture, or Space or Enter while the Player is focused |
 | Play again after it finished | the same button, or Space; it starts from the beginning |
+| Go to another place | click the bar under the picture, or hold its handle and move it: the time shows while the button is down, and playback goes there when it is up |
+| Ten seconds back or on | Left and Right; pressed several times, they add up |
+| Back to the beginning | Home |
 | Close (stops playback) | Esc, or the window's close button |
 | Move, resize, minimise | like any window: drag the header, drag an edge or corner, the header buttons |
 
-The bar under the picture shows the position and the length. Clicking it does
-not seek yet.
+The bar under the picture shows the position and the length. Sound goes on
+from exactly the place that was chosen (an MP3 of varying bit rate without
+Xing or VBRI header: within half a second). A film goes on from the last
+picture before it that needs no others, or from the next one if that would not
+be a step forward. While paused, the picture of the new place shows.
 
 ## 6. What the Player shows
 
@@ -154,13 +166,13 @@ picture-to-sound gap (AVI with audio) or presentation delay (native video).
 ## 8. Limits
 
 - One stream at a time, output only, 48 kHz 16-bit. No mixing, no volume
-  control yet, no USB audio, no seeking.
+  control yet, no USB audio.
 - No GPU video decoding, fragmented MP4, general edit-list support, subtitles,
   DRM, or HDR tone mapping. MP4 AAC supports simple priming/start-delay edits;
   arbitrary video edits are not applied. On x86-64 SSE2 accelerates conversion
-  to 8-bit RGB. The size limit does not guarantee smooth playback at its upper end.
-- The decoders currently run in the kernel. Treat native AVC/HEVC/AAC as a preview
-  for trusted local media, not an isolated or hardened decoder for untrusted files.
+  to 8-bit RGB. Pictures of the largest size do not play smoothly on every computer.
+- A file that ends too early (an interrupted download) is refused.
+- A disk that is pulled out while a file plays from it stops the Player.
 - `cargo test -p aurora-media` compares the native output in display order
   against FFmpeg reference frames. `ONLY=player BOOT=media ./scripts/qemu-test.sh`
   exercises the desktop Player in QEMU. Native video is not verified on a
@@ -173,10 +185,12 @@ Every file the Player opens gets its own `mediad` process:
 - It runs as the media account (uid 902), which owns no files, with a system-call
   filter that leaves it the console, memory and messages only. It cannot open files,
   start programs, use the network or reach devices.
-- The kernel copies the file into a buffer `mediad` mapped for it (at most 32 MiB), a part on every pass of the
-  desktop loop, so the desktop goes on while a long file is read. The file is held open meanwhile and stays what it
-  was, and the kernel needs no memory for all of it. Then `mediad` parses it and reports the tracks, or the reason it
-  cannot play them.
+- `mediad` asks for the parts of the file it needs, 256 KiB each: the headers first, then what is played, and up to
+  2 MiB ahead of that. The kernel reads them and copies them into its memory, for one tick at most on every pass of the
+  desktop loop, so the desktop goes on. It checks that a part is one of this file and no longer than that, and a part
+  that cannot be read is answered as such. `mediad` keeps the last 24 parts (6 MiB). The file is held open as long as
+  the Player has it and stays what it was, also if it is replaced meanwhile. `mediad` parses it and reports the
+  tracks, or the reason it cannot play them.
 - While playing, `mediad` writes 48 kHz stereo sound into a 512 KiB ring and pictures
   into two slots. On every pass of the desktop loop the kernel moves whole pages of
   sound to the HD Audio stream, carries out start, pause and stop requests, and copies
@@ -201,11 +215,12 @@ limit (43 to 46 ms in the last run); passes of 200 ms and more while another win
 focus make pictures late, and `mediad` and the kernel log such stalls (`one step took`,
 `between two passes`, `the sound position stood still`).
 
-Opening does not wait for `mediad` (since 2026-12-23). The kernel starts it, hands over the file
-and returns; the Player window shows "Opening..." while `mediad` reads the file (an MP3 is decoded
-whole at this point: a 5 s song took 820 ms in QEMU, during which the desktop used to stand still,
-and a long track could pass the 60 s limit). The kernel's event loop checks each pass; once the
-file is read, the details reach the desktop (`Cmd::MediaInfo`), and a file `mediad` cannot read
+Opening does not wait for `mediad` (since 2026-12-23). The kernel starts it and returns; the Player
+window shows "Opening..." while `mediad` reads the headers. (An MP3 without a header that says how
+long it is is gone through once, frame by frame, without decoding it. Until 2026-12-26 every MP3 was
+decoded whole at this point, which took 820 ms for 5 s in QEMU, and one of more than about a minute
+and a half did not fit into the decoder's memory.) The kernel's event loop checks each pass; once
+that is done, the details reach the desktop (`Cmd::MediaInfo`), and a file `mediad` cannot read
 shows its error in the window. The kernel holds `mediad`'s "start the sound" until the desktop is calm again: the first pass
 that comes within 150 ms of the one before, after the frames that draw the details, the window and
 whatever else changed (two to four slow frames under emulation), and at most 1.5 s after the file
@@ -213,6 +228,10 @@ was read. The clock does not start while the desktop cannot take pictures. Holdi
 only was not enough: with a 210 ms and a 280 ms pass after it, the first AAC pictures were 146 ms
 late (seen in the main suite). A hold longer than 300 ms is logged (`player: sound started N ms
 after opening`). The kernel logs
-`[ ok ] player: open ...` with the details when the file has been read.
+`[ ok ] player: open ...` with the details then.
+
+A jump (`CMD_SEEK`) stops the card, drops what it still had, and starts it again with the sound of the new place,
+once there is a picture to show with it. Of several jumps that `mediad` has not heard of the last one counts.
+`mediad` logs where it went (`player: at 216000 ms of 270027`).
 
 Limits: the kernel still copies every picture (one copy more than before).

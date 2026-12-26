@@ -1,12 +1,18 @@
-//! AVC / HEVC software playback. Compressed NALs are indexed once, then
+//! AVC / HEVC software playback. Coded pictures are read when they are due and
 //! decoded in bounded batches; only a bounded reorder window is retained.
-use crate::{mp4, Error, Image, Kind, Result};
+use crate::mp4::{self, Entry};
+use crate::source::Source;
+use crate::{Error, Image, Kind, Result};
 use alloc::{borrow::Cow, boxed::Box, collections::VecDeque, format, string::String, vec::Vec};
 use core::ops::Range;
 use rust_h264::{decoder::{Frame as AvcFrame, OrderedDecoder}, nal::{NalUnit, NalUnitType}};
 use aurora_hevc::{Decoder as HevcDecoder, Frame as HevcFrame, PixelData};
 
+/// The largest file that is nothing but NAL units (`.h264`, `.hevc`): it is searched through and kept whole.
 pub const MAX_FILE: usize = 24 * 1024 * 1024;
+const MAX_NALS: usize = 100_000;
+/// Parameter sets given again after a jump in such a file.
+const SETS: usize = 64;
 
 fn bad(s: &'static str) -> Error { Error::Format(s) }
 fn unsupported(s: &str) -> Error { Error::Unsupported(String::from(s)) }
@@ -24,7 +30,7 @@ fn annex_b(file: &[u8]) -> Result<Vec<Range<usize>>> {
         let next = code(&file[start..]).map(|n| n + start);
         let mut end = next.unwrap_or(file.len());
         while end > start && file[end - 1] == 0 { end -= 1; }
-        if end <= start || end - start > 2 * 1024 * 1024 || nals.len() >= mp4::MAX_NALS {
+        if end <= start || end - start > 2 * 1024 * 1024 || nals.len() >= MAX_NALS {
             return Err(bad("invalid or oversized Annex B NAL"));
         }
         nals.push(start..end);
@@ -228,16 +234,69 @@ impl Codec {
     }
 }
 
+/// The video of a film as the decoder takes it: NAL units in the order they are stored.
+struct Feed {
+    /// Parameter sets, given first and again after each jump, and how many of them have been given.
+    sets: Vec<Vec<u8>>,
+    given: usize,
+    from: From,
+}
+enum From {
+    /// A file that is nothing but NAL units, all of it in memory.
+    Units { data: Vec<u8>, nals: Vec<Range<usize>>, next: usize },
+    /// Samples of an MP4 file, read one after the other (but for those in `skip`): `at` is where in `buf` the next unit is.
+    Samples { list: mp4::Samples, width: usize, next: usize, skip: Range<usize>, buf: Vec<u8>, at: usize },
+}
+impl Feed {
+    fn next(&mut self, file: &dyn Source) -> Result<Option<&[u8]>> {
+        if self.given < self.sets.len() { self.given += 1; return Ok(Some(&self.sets[self.given - 1])); }
+        match &mut self.from {
+            From::Units { data, nals, next } => { *next += 1; Ok(nals.get(*next - 1).map(|r| &data[r.clone()])) }
+            From::Samples { list, width, next, skip, buf, at } => loop {
+                if let Some(r) = mp4::next_nal(buf, at, *width)? { return Ok(Some(&buf[r])); }
+                while skip.contains(next) { *next += 1; }
+                let Some((from, len)) = list.get(*next) else { return Ok(None) };
+                buf.resize(len as usize, 0);
+                file.read(from, buf)?;
+                (*next, *at) = (*next + 1, 0);
+            },
+        }
+    }
+    /// The units of the first picture or so, for what describes the film.
+    fn begin(&mut self, file: &dyn Source, mut look: impl FnMut(&[u8]) -> bool) -> Result<()> {
+        for _ in 0..128 { match self.next(file)? { Some(b) if !look(b) => {} _ => break } }
+        self.go(0, 0..0);
+        Ok(())
+    }
+    fn go(&mut self, to: usize, leave: Range<usize>) {
+        self.given = 0;
+        match &mut self.from {
+            From::Units { next, .. } => *next = to,
+            From::Samples { next, skip, buf, at, .. } => { (*next, *skip, *at) = (to, leave, 0); buf.clear(); }
+        }
+    }
+}
+
+/// When pictures are shown, in that order.
+enum Times {
+    /// One after the other, this many microseconds each.
+    Even(usize, u64),
+    /// In 1/`.1` seconds.
+    Listed(Vec<u64>, u64),
+}
+impl Times {
+    fn count(&self) -> usize { match self { Times::Even(n, _) => *n, Times::Listed(l, _) => l.len() } }
+    fn us(&self, i: usize) -> u64 { match self { Times::Even(_, us) => i as u64 * us, Times::Listed(l, scale) => (l[i] as u128 * 1_000_000 / *scale as u128) as u64 } }
+}
+
 pub struct Video {
     kind: Kind,
-    pub has_muted_audio: bool,
-    pub audio: Option<crate::mp4audio::Stream>,
     shape: Shape,
-    nals: Vec<Range<usize>>,
-    pts: Vec<u64>,
+    feed: Feed,
+    times: Times,
+    entries: Vec<Entry>,
     pub duration_us: u64,
     codec: Codec,
-    next: usize,
     eof: bool,
     queue: VecDeque<Picture>,
     shown: usize,
@@ -253,35 +312,48 @@ fn first_slice(kind: Kind, b: &[u8]) -> bool {
     if kind == Kind::H264 { matches!(h & 31, 1 | 5) && b.get(1).is_some_and(|b| b & 0x80 != 0) }
     else { (h >> 1) <= 31 && b.get(2).is_some_and(|b| b & 0x80 != 0) }
 }
+/// A slice of a picture after which nothing needs what came before it (but for pictures that are shown earlier).
+fn fresh(kind: Kind, b: &[u8]) -> bool { if kind == Kind::H264 { b[0] & 31 == 5 } else { matches!(b[0] >> 1, 16..=21) } }
+fn parameter_set(kind: Kind, b: &[u8]) -> bool { if kind == Kind::H264 { matches!(b[0] & 31, 7 | 8 | 13 | 15) } else { matches!(b[0] >> 1, 32..=34) } }
 
 /// Pictures kept decoded ahead (the one waiting to be shown and the next).
 const AHEAD: usize = 2;
+/// Pictures looked at for one that a jump can begin with, on each side of where it is to go.
+const TRIES: usize = 32;
 
 impl Video {
-    pub fn open(file: &[u8], format: Kind) -> Result<Self> {
-        if !matches!(format, Kind::IsoBmff | Kind::H264 | Kind::Hevc) {
-            return Err(unsupported("not an AVC or HEVC video"));
+    /// The film in an MP4 file.
+    pub(crate) fn from_track(file: &dyn Source, t: mp4::Track) -> Result<Self> {
+        let feed = Feed { sets: t.config, given: 0, from: From::Samples { list: t.samples, width: t.width, next: 0, skip: 0..0, buf: Vec::new(), at: 0 } };
+        Self::new(file, t.kind, feed, Times::Listed(t.pts, t.scale), t.entries, t.duration_us)
+    }
+    /// A file that is nothing but the coded video.
+    pub(crate) fn from_units(file: &dyn Source, kind: Kind) -> Result<Self> {
+        if file.len() > MAX_FILE as u64 { return Err(unsupported("native video input exceeds 24 MiB")); }
+        let data = file.bytes(0, file.len() as usize)?;
+        let nals = annex_b(&data)?;
+        let (mut entries, mut count) = (Vec::new(), 0u32);
+        for (k, r) in nals.iter().enumerate().filter(|(_, r)| first_slice(kind, &data[(*r).clone()])) {
+            // (Pictures shown before one that can come first are stored before it, except after a CRA picture.)
+            if fresh(kind, &data[r.clone()]) && data[r.start] >> 1 != 21 { entries.push(Entry { sample: k as u32, rank: count, lead: 0 }); }
+            count += 1;
         }
-        if file.len() > MAX_FILE { return Err(unsupported("native video input exceeds 24 MiB")); }
-        let track = if format == Kind::IsoBmff { Some(mp4::parse(file)?) } else { None };
-        let (kind, nals, mut pts, mut duration_us, has_muted_audio, audio) = match track {
-            Some(t) => (t.kind, t.nals, t.pts, t.duration_us, t.silent_track, t.audio.map(crate::mp4audio::Stream::new)),
-            None => (format, annex_b(file)?, Vec::new(), 0, false, None),
-        };
-        let shape = nals.iter().take(128).find_map(|r| {
-            let b = &file[r.clone()];
-            if kind == Kind::H264 && b[0] & 31 == 7 { Some(avc_nal(b).and_then(|n| avc_shape(&n))) }
-            else if kind == Kind::Hevc && b[0] >> 1 == 33 { Some(hevc_nal(b).and_then(|n| hevc_shape(&n))) }
-            else { None }
-        }).ok_or(bad("missing AVC or HEVC sequence header"))??;
-        if pts.is_empty() {
-            let count = nals.iter().filter(|r| first_slice(kind, &file[(*r).clone()])).count();
-            if count == 0 || count > mp4::MAX_SAMPLES { return Err(bad("invalid Annex B picture count")); }
-            pts = (0..count as u64).map(|i| i * shape.frame_us).collect();
-            duration_us = count as u64 * shape.frame_us;
-        }
+        if count == 0 { return Err(bad("invalid Annex B picture count")); }
+        let feed = Feed { sets: Vec::new(), given: 0, from: From::Units { data, nals, next: 0 } };
+        let mut v = Self::new(file, kind, feed, Times::Even(count as usize, 0), entries, 0)?;
+        (v.times, v.duration_us) = (Times::Even(count as usize, v.shape.frame_us), count as u64 * v.shape.frame_us);
+        Ok(v)
+    }
+    fn new(file: &dyn Source, kind: Kind, mut feed: Feed, times: Times, entries: Vec<Entry>, duration_us: u64) -> Result<Self> {
+        let mut shape = None;
+        feed.begin(file, |b| {
+            if kind == Kind::H264 && b[0] & 31 == 7 { shape = Some(avc_nal(b).and_then(|n| avc_shape(&n))) }
+            else if kind == Kind::Hevc && b[0] >> 1 == 33 { shape = Some(hevc_nal(b).and_then(|n| hevc_shape(&n))) }
+            shape.is_some()
+        })?;
+        let shape = shape.ok_or(bad("missing AVC or HEVC sequence header"))??;
         let codec = Codec::new(kind, shape);
-        Ok(Self { kind, has_muted_audio, audio, shape, nals, pts, duration_us, codec, next: 0, eof: false,
+        Ok(Self { kind, shape, feed, times, entries, duration_us, codec, eof: false,
             queue: VecDeque::new(), shown: 0, presented: 0, dropped: 0, max_skew_us: 0, latest_frame: 0 })
     }
 
@@ -291,15 +363,57 @@ impl Video {
     }
 
     pub fn rewind(&mut self) {
-        self.codec = Codec::new(self.kind, self.shape);
-        self.next = 0;
-        self.eof = false;
-        self.queue.clear();
-        self.shown = 0;
+        self.go(0, 0, 0..0);
         self.presented = 0;
         self.dropped = 0;
         self.max_skew_us = 0;
         self.latest_frame = 0;
+    }
+    fn go(&mut self, to: usize, rank: usize, leave: Range<usize>) {
+        self.codec = Codec::new(self.kind, self.shape);
+        self.feed.go(to, leave);
+        self.eof = false;
+        self.queue.clear();
+        self.shown = rank;
+    }
+
+    fn entry(&self, i: usize) -> Entry { self.entries.get(i).copied().unwrap_or(Entry { sample: i as u32, rank: i as u32, lead: 0 }) }
+    /// Whether a jump can really begin with this one: the file says so of pictures that need earlier ones, too.
+    fn fits(&mut self, file: &dyn Source, i: usize) -> Result<bool> {
+        let e = self.entry(i);
+        if e.sample == 0 { return Ok(true); }
+        let From::Samples { list, width, .. } = &mut self.feed.from else { return Ok(true) };
+        let Some((from, len)) = list.get(e.sample as usize) else { return Ok(false) };
+        let b = file.bytes(from, len as usize)?;
+        let (mut at, kind) = (0, self.kind);
+        while let Some(r) = mp4::next_nal(&b, &mut at, *width)? { if first_slice(kind, &b[r.clone()]) { return Ok(fresh(kind, &b[r])); } }
+        Ok(false)
+    }
+    /// Goes to a picture that needs none before it: the last one up to `to`, or, if that would not be a step forward from
+    /// `now` although `to` is, the first one after it. Says when it is shown; none if there is no such picture.
+    pub fn seek(&mut self, file: &dyn Source, to: u64, now: u64) -> Result<Option<u64>> {
+        let n = if self.entries.is_empty() { self.times.count() } else { self.entries.len() };
+        let (mut a, mut b) = (0, n);
+        while a < b { let m = (a + b) / 2; if self.times.us(self.entry(m).rank as usize) <= to { a = m + 1 } else { b = m } }
+        let back = (a.saturating_sub(TRIES)..a).rev();
+        let mut found = None;
+        for i in back { if self.fits(file, i)? { found = Some(i); break; } }
+        if to > now && found.is_none_or(|i| self.times.us(self.entry(i).rank as usize) <= now) {
+            found = None;
+            for i in a..n.min(a + TRIES) { if self.fits(file, i)? { found = Some(i); break; } }
+            if found.is_none() { return Ok(None); }
+        }
+        // (The first picture can always come first.)
+        let e = self.entry(found.unwrap_or(0));
+        let k = e.sample as usize;
+        if let From::Units { data, nals, .. } = &self.feed.from {
+            // What was said before this picture counts.
+            let mut sets: Vec<Vec<u8>> = nals[..k].iter().rev().map(|r| &data[r.clone()]).filter(|b| parameter_set(self.kind, b)).take(SETS).map(<[u8]>::to_vec).collect();
+            sets.reverse();
+            self.feed.sets = sets;
+        }
+        self.go(k, e.rank as usize, k + 1..k + 1 + e.lead as usize);
+        Ok(Some(self.times.us(e.rank as usize)))
     }
 
     pub fn ready(&self) -> bool { !self.queue.is_empty() }
@@ -308,20 +422,18 @@ impl Video {
     /// Keep decoder work per desktop tick bounded, even before first output. One picture is decoded ahead of
     /// the one waiting to be shown, so a picture that falls due is presented at once instead of waiting for its
     /// own decode (and the sound refill of the same step).
-    pub fn pump(&mut self, file: &[u8]) -> Result<()> {
+    pub fn pump(&mut self, file: &dyn Source) -> Result<()> {
         if self.eof || self.queue.len() >= AHEAD { return Ok(()); }
         for _ in 0..4 {
-            let Some(r) = self.nals.get(self.next) else {
+            let Some(b) = self.feed.next(file)? else {
                 match &mut self.codec {
                     Codec::Avc(d) => self.queue.extend(d.flush().into_iter().map(Picture::Avc)),
                     Codec::Hevc(d) => self.queue.extend(core::iter::from_fn(|| d.flush()).map(Picture::Hevc)),
                 }
                 self.eof = true;
-                if self.shown + self.queue.len() != self.pts.len() { return Err(bad("decoded picture count differs from video timeline")); }
+                if self.shown + self.queue.len() != self.times.count() { return Err(bad("decoded picture count differs from video timeline")); }
                 return Ok(());
             };
-            let b = file.get(r.clone()).ok_or(Error::Truncated)?;
-            self.next += 1;
             let shape = self.shape;
             let check = |actual: Shape| {
                 if (actual.w, actual.h, actual.depth, actual.reorder, actual.full_range, actual.hd_matrix, actual.frame_us)
@@ -342,15 +454,13 @@ impl Video {
                     self.queue.extend(core::iter::from_fn(|| d.next_output()).map(Picture::Hevc));
                 }
             }
-            if self.shown + self.queue.len() > self.pts.len() { return Err(bad("extra decoded picture")); }
+            if self.shown + self.queue.len() > self.times.count() { return Err(bad("extra decoded picture")); }
             if self.queue.len() >= AHEAD { break; }
         }
         Ok(())
     }
 
-    pub fn due(&self, clock: u64) -> bool {
-        self.ready() && self.pts.get(self.shown).is_some_and(|&p| p <= clock)
-    }
+    pub fn due(&self, clock: u64) -> bool { self.ready() && self.shown < self.times.count() && self.times.us(self.shown) <= clock }
 
     pub fn present(&mut self, clock: u64, pixels: Vec<u32>) -> Result<Option<Image>> {
         let mut latest = None;
@@ -361,7 +471,7 @@ impl Video {
         }
         if let Some(p) = latest {
             self.presented += 1;
-            let late = clock.saturating_sub(self.pts[self.shown - 1]);
+            let late = clock.saturating_sub(self.times.us(self.shown - 1));
             if late > self.max_skew_us { self.max_skew_us = late; self.latest_frame = self.shown - 1; }
             p.rgb(self.shape, pixels).map(Some)
         } else { Ok(None) }
@@ -391,12 +501,11 @@ mod tests {
             let mut m = crate::Media::open(&data, name).unwrap();
             let vfr = name == "vfr.mp4";
             assert_eq!(m.duration_ms(), if vfr { 1150 } else { 900 }, "{name}");
-            assert!(m.audio.is_empty());
+            assert!(!m.mute);
             let v = m.native_video.as_mut().unwrap();
-            assert!(!v.has_muted_audio);
             assert_eq!((v.shape.w, v.shape.h, v.shape.depth), (96, 64, depth));
             let pts_at = |i: u64| (i + if vfr { i / 3 } else { 0 }) * 50_000;
-            assert_eq!(v.pts, (0..18).map(pts_at).collect::<Vec<_>>(), "{name}");
+            assert_eq!((0..v.times.count()).map(|i| v.times.us(i)).collect::<Vec<_>>(), (0..18).map(pts_at).collect::<Vec<_>>(), "{name}");
             let ylen = 96 * 64;
             let plane_len = ylen * usize::from(if depth == 10 { 2u8 } else { 1 });
             assert_eq!(yuv.len(), 18 * plane_len * 3 / 2);
@@ -438,19 +547,19 @@ mod tests {
             assert!(v.present(0, Vec::new()).unwrap().is_some());
 
             if name.ends_with(".mp4") {
-                assert!(crate::Media::open(&data[..data.len() - 11], name).is_err(), "{name} truncated");
+                assert!(crate::Media::open(&&data[..data.len() - 11], name).is_err(), "{name} truncated");
             }
         }
         let f = fs::read(out.join("fragment.mp4")).unwrap();
         assert!(matches!(crate::Media::open(&f, "fragment.mp4"), Err(Error::Unsupported(_))));
-        assert!(crate::Media::open(b"\0\0\x01\x67\x01", "broken.h264").is_err());
-        assert!(crate::Media::open(b"\0\0\x01\x42\x01\x80", "broken.hevc").is_err());
+        assert!(crate::Media::open(&&b"\0\0\x01\x67\x01"[..], "broken.h264").is_err());
+        assert!(crate::Media::open(&&b"\0\0\x01\x42\x01\x80"[..], "broken.hevc").is_err());
 
         for (name, rate, ch, min_snr) in [("avc.mp4", 44_100, 1, 45.0), ("hevc-aac.mp4", 48_000, 2, 65.0)] {
             let file = fs::read(out.join(name)).unwrap();
             let mut m = crate::Media::open(&file, name).unwrap();
-            let stream = m.native_video.as_mut().unwrap().audio.as_mut().expect("AAC track");
-            assert_eq!(stream.source(), (rate, ch));
+            let stream = m.sound.as_mut().expect("AAC track");
+            assert_eq!(stream.source(), (rate, ch, "AAC-LC"));
             let mut samples = Vec::new();
             let mut buf = [0; 1186]; // Deliberately not a multiple of the AAC frame length.
             loop {
@@ -464,28 +573,29 @@ mod tests {
             assert!(reference.status.success());
             let decoded = reference.stdout.chunks_exact(2).map(|x| i16::from_le_bytes([x[0], x[1]])).collect::<Vec<_>>();
             assert!(decoded.len() >= (rate * 9 / 10 * u32::from(ch)) as usize);
-            let stereo = crate::resample::to_stereo48(&crate::Pcm { rate, channels: ch, samples: decoded });
+            let both: Vec<i16> = decoded.chunks(ch as usize).flat_map(|c| [c[0], c[c.len() - 1]]).collect();
+            let stereo = crate::tests::to_48k(rate, &both);
             let (power, error) = samples.iter().zip(&stereo).fold((0f64, 0f64), |(s, e), (&a, &b)| {
                 (s + f64::from(b).powi(2), e + (f64::from(a) - f64::from(b)).powi(2))
             });
             let snr = 10.0 * (power / error.max(1.0)).log10();
             std::eprintln!("{name}: {snr:.1} dB against FFmpeg");
             assert!(snr > min_snr, "{name} SNR {snr}");
-            stream.rewind();
+            stream.seek(0);
             assert_eq!(stream.read(&file, &mut buf).unwrap(), buf.len());
             assert_eq!(buf, samples[..buf.len()]);
             // Simulate refilling DMA from a point in the already decoded buffer.
             assert!(stream.resume_at(123));
             assert_eq!(stream.read(&file, &mut buf).unwrap(), buf.len());
             assert_eq!(buf, samples[246..246 + buf.len()]);
-            stream.rewind();
-            assert!(stream.read(&file[..32], &mut buf).is_err());
+            stream.seek(0);
+            assert!(stream.read(&&file[..32], &mut buf).is_err());
         }
         let file = fs::read(out.join("alac.mp4")).unwrap();
-        let v = crate::Media::open(&file, "alac.mp4").unwrap().native_video.unwrap();
-        assert!(v.has_muted_audio && v.audio.is_none());
+        let m = crate::Media::open(&file, "alac.mp4").unwrap();
+        assert!(m.mute && m.sound.is_none() && m.native_video.is_some());
         let file = fs::read(out.join("delayed.mp4")).unwrap();
-        let mut stream = crate::Media::open(&file, "delayed.mp4").unwrap().native_video.unwrap().audio.unwrap();
+        let mut stream = crate::Media::open(&file, "delayed.mp4").unwrap().sound.unwrap();
         let mut buf = alloc::vec![0i16; 24_000];
         assert_eq!(stream.read(&file, &mut buf).unwrap(), buf.len());
         // FFmpeg may absorb the priming frames into the delayed media interval.

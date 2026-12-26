@@ -1,9 +1,9 @@
 //! Every control of the system's own windows by keyboard and for the screen reader: Tab comes to each of them and back
 //! to the first, each has a name and is outlined where it is, and there is nothing to click that is not one of them.
 use aurora_gfx::a11y::{Node, Role, DISABLED, SELECTED, CHECKED, UNLOGGED};
-use aurora_gfx::provider::{ElevateReq, MediaCtl, PromptReq};
+use aurora_gfx::provider::{ElevateReq, MediaCtl, MediaInfo, PromptReq};
 use aurora_gfx::theme::TITLE_H;
-use aurora_gfx::{App, Desktop, Event, Key};
+use aurora_gfx::{App, Desktop, Event, Key, MediaTick};
 mod common;
 use common::fonts;
 #[path = "common/full.rs"]
@@ -107,6 +107,9 @@ fn every_control_of_every_window() {
     d.close(App::Notes);
     d.ensure_open(App::Player, p);
     check(&mut d, p, "Player");
+    d.close(App::Player);
+    d.open_media("/public/song.mp3", p);
+    check(&mut d, p, "Player, with a song");
     d.close(App::Player);
     d.ensure_open(App::Settings, p);
     for page in ["About", "Permissions", "Appearance", "Status", "Accessibility", "Backups", "Wi-Fi", "Region", "Printers"] {
@@ -249,6 +252,59 @@ fn what_a_key_does_on_a_control() {
     d.ensure_open(App::Player, p);
     key(&mut d, p, Key::Enter);
     assert_eq!(d.media_requests, [MediaCtl::Toggle]);
+}
+
+#[test]
+fn the_player_goes_where_it_is_taken() {
+    let p = &mut Full::default();
+    let mut d = start(p);
+    d.ensure_open(App::Player, p);
+    // With nothing open there is nowhere to go.
+    key(&mut d, p, Key::Right);
+    assert!(d.media_requests.is_empty());
+    d.open_media("/public/song.mp3", p);
+    let tick = |pos_ms, dur_ms| MediaTick { frame: None, pos_ms, dur_ms, playing: true, ended: false, presented: 0, dropped: 0, levels: None, error: None, audio_failed: false };
+    d.media_info(MediaInfo { audio: "MP3".into(), dur_ms: 100_000, ..Default::default() });
+    d.media_tick(tick(40_000, 100_000));
+    // Steps add up although the decoder has not come to the first place yet, and end where the song does.
+    for _ in 0..2 { key(&mut d, p, Key::Right); }
+    key(&mut d, p, Key::Left);
+    key(&mut d, p, Key::Home);
+    assert_eq!(std::mem::take(&mut d.media_requests), [50_000, 60_000, 50_000, 0].map(MediaCtl::Seek));
+    let shown = |d: &Desktop| window(d, App::Player).children.iter().find(|n| n.name == "Position").expect("a position").value.clone();
+    assert_eq!(shown(&d), "0:00 of 1:40");
+    // An old place that still comes in is not shown; the new one is, and what follows.
+    d.media_tick(tick(40_100, 100_000));
+    assert_eq!(shown(&d), "0:00 of 1:40");
+    d.media_tick(tick(20, 100_000));
+    d.media_tick(tick(7_000, 100_000));
+    assert_eq!(shown(&d), "0:07 of 1:40");
+    // By pointer: the place shows while the button is down, and playback goes there once, when it is up.
+    let b = window(&d, App::Player).children.iter().find(|n| n.name == "Position").unwrap().bounds;
+    let at = |part: f32| Event::Pointer { x: (b.x + 8.0 + (b.w - 16.0) * part) as i32, y: (b.y + b.h / 2.0) as i32 };
+    for e in [at(0.2), Event::Button(true), at(0.5), at(0.75)] { d.handle(e, p); }
+    d.media_tick(tick(8_000, 100_000));
+    assert!(d.media_requests.is_empty() && shown(&d).starts_with("1:1"), "{}", shown(&d));
+    d.handle(Event::Button(false), p);
+    let [MediaCtl::Seek(to)] = std::mem::take(&mut d.media_requests)[..] else { panic!("one place") };
+    assert!((74_500..=75_100).contains(&to), "{to}");
+    // A film goes on from certain pictures only: after a moment its own place counts.
+    d.media_tick(tick(72_000, 100_000));
+    assert!(shown(&d).starts_with("1:1"));
+    d.tick(5_000, p);
+    d.media_tick(tick(73_000, 100_000));
+    assert_eq!(shown(&d), "1:13 of 1:40");
+    // Past the last moment there is nothing, and hours are written as such.
+    d.media_tick(tick(3_599_000, 3_605_000));
+    key(&mut d, p, Key::Right);
+    assert_eq!(std::mem::take(&mut d.media_requests), [MediaCtl::Seek(3_605_000)]);
+    assert_eq!(shown(&d), "1:00:05 of 1:00:05");
+    // Closed with the button down: nothing is asked for.
+    for e in [at(0.2), Event::Button(true)] { d.handle(e, p); }
+    d.close(App::Player);
+    d.media_requests.clear();
+    d.handle(Event::Button(false), p);
+    assert!(d.media_requests.is_empty());
 }
 
 #[test]

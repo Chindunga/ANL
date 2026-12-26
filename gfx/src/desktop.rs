@@ -274,6 +274,7 @@ pub struct MediaTick<'a> {
     /// A new picture (pixels, width, height), if one became due.
     pub frame: Option<(&'a [u32], usize, usize)>,
     pub pos_ms: u64,
+    pub dur_ms: u64,
     pub playing: bool,
     pub ended: bool,
     pub presented: u64,
@@ -287,10 +288,13 @@ pub struct MediaTick<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaDraw { None, Rect(usize, usize, usize, usize), Full }
 
-/// File types the Player opens.
+/// How far the arrow keys take the Player.
+const PLAYER_STEP_MS: u64 = 10_000;
+
 /// The refusal of an application service: `err <errno> <why>`.
 fn err(e: Errno, why: &str) -> String { format!("err {} {}", e as i32, why) }
 
+/// File types the Player opens.
 pub fn is_media(path: &str) -> bool {
     let l = path.to_ascii_lowercase();
     matches!(l.rsplit_once('.').map(|(_, ext)| ext),
@@ -462,6 +466,8 @@ pub struct Desktop {
     with_next: (bool, bool),
     /// The scroll bar whose handle is held, and how far below its top.
     bar_drag: Option<(App, f32)>,
+    /// The Player's place is held by the pointer.
+    time_drag: bool,
     /// Files dropped on program windows and not yet taken (ABI 1.23): (surface id, token, path).
     drops: Vec<dragged::Drop>,
     next_drop: u32,
@@ -624,7 +630,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, time_drag: false, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, stale: None, read_at: 0, more: Vec::new(), from: None },
             notes: NotesState::default(),
@@ -1635,7 +1641,7 @@ impl Desktop {
                 self.trace.push(format!("wm: closed app window \"{}\" (surface {})", c.title, c.id));
             }
         }
-        if app == App::Player && self.idx(app).is_some() { self.media_requests.push(MediaCtl::Stop); self.player.playing = false; }
+        if app == App::Player && self.idx(app).is_some() { self.media_requests.push(MediaCtl::Stop); self.player.playing = false; self.time_drag = false; }
         if app == App::TaskManager { self.tasks = task_manager::State::default(); }
         if app == App::Software { self.soft.sel = None; self.soft.file = None; }
         if let Some(i) = self.idx(app) {
@@ -1751,10 +1757,16 @@ impl Desktop {
             pl.frame.clear(); pl.frame.extend_from_slice(px); pl.fw = w; pl.fh = h; pic = true;
         }
         if let Some(l) = t.levels { pl.levels.clear(); pl.levels.extend_from_slice(l); pic = true; }
-        let ctl = pl.pos_ms / 1000 != t.pos_ms / 1000 || pl.playing != t.playing || pl.ended != t.ended
+        // Where the person takes it, until it is there (or went elsewhere: a film goes on from certain pictures only).
+        let was = pl.at();
+        pl.pos_ms = t.pos_ms;
+        if !self.time_drag && pl.aim.is_some_and(|(to, until)| until == u64::MAX || self.now >= until || to.abs_diff(t.pos_ms) < 300) { pl.aim = None; }
+        let ctl = was / 1000 != pl.at() / 1000 || pl.dur_ms / 1000 != t.dur_ms / 1000 || pl.playing != t.playing || pl.ended != t.ended
             || pl.dropped != t.dropped || pl.audio_failed != t.audio_failed;
         pl.audio_failed = t.audio_failed;
-        pl.pos_ms = t.pos_ms; pl.playing = t.playing; pl.ended = t.ended; pl.presented = t.presented; pl.dropped = t.dropped;
+        // (Known once it is open: `media_info` brought it.)
+        if pl.dur_ms != 0 { pl.dur_ms = t.dur_ms; }
+        pl.playing = t.playing; pl.ended = t.ended; pl.presented = t.presented; pl.dropped = t.dropped;
         if !(pic || ctl) { return MediaDraw::None; }
         if self.wins[i].min { self.wins[i].dirty = true; return MediaDraw::None; }
         let top = i + 1 == self.wins.len();
@@ -2559,6 +2571,7 @@ impl Desktop {
             Event::Pointer { x, y } => {
                 self.cursor = self.onto_outputs(x, y);
                 if let Some((app, grab)) = self.bar_drag.filter(|_| self.button) { return self.bar_moved(app, grab); }
+                if self.time_drag && self.button { return self.time_moved(); }
                 if self.term_drag.is_some() && self.button { return self.term_select(); }
                 if self.files.band.is_some() && self.button { return self.band_moved(); }
                 // A drag that began in a program window's content goes on being that window's.
@@ -2617,8 +2630,11 @@ impl Desktop {
             Event::Button(down) => {
                 if down == self.button { return Redraw::None; }
                 self.button = down;
+                // (Let go of while the screen was locked, say: that went nowhere.)
+                if down { self.time_drag = false; }
                 if !down {
                     if self.bar_drag.take().is_some() { return Redraw::None; }
+                    if core::mem::take(&mut self.time_drag) { if let Some((to, _)) = self.player.aim { self.player_to(to); } return Redraw::Full; }
                     if self.term_drag.take().is_some() { self.term_selected(); return Redraw::None; }
                     if let Some(b) = self.files.band.take() { return if b.moved { self.files_chose(); Redraw::Full } else { Redraw::None }; }
                     if let Some((id, slot)) = self.press_client.take() {
@@ -2932,9 +2948,33 @@ impl Desktop {
             App::Player => {
                 let (bx, by) = apps::player_button(r.w, r.h);
                 if (lx - bx) * (lx - bx) + (ly - by) * (ly - by) <= 24.0 * 24.0 { self.media_requests.push(MediaCtl::Toggle); self.trace.push(String::from("player: toggle")); }
+                if self.player.seekable() && apps::player_bar(r.w, r.h).contains(lx, ly) {
+                    // It is there once the button is up.
+                    self.player.aim = Some((apps::player_moment(r.w, r.h, lx, self.player.dur_ms), u64::MAX));
+                    self.time_drag = true;
+                    self.mark(App::Player);
+                }
             }
             _ => {}
         }
+    }
+
+    /// The pointer moved with the Player's place.
+    fn time_moved(&mut self) -> Redraw {
+        let Some(i) = self.idx(App::Player) else { self.time_drag = false; return Redraw::Cursor };
+        let r = self.wins[i].r;
+        let to = apps::player_moment(r.w, r.h, self.cursor.0 as f32 - r.x, self.player.dur_ms);
+        if self.player.aim.is_some_and(|a| a.0 == to) { return Redraw::Cursor; }
+        self.player.aim = Some((to, u64::MAX));
+        self.mark(App::Player);
+        Redraw::Full
+    }
+    /// Takes the Player to a moment.
+    fn player_to(&mut self, ms: u64) {
+        self.player.aim = Some((ms, self.now + 600));
+        self.media_requests.push(MediaCtl::Seek(ms));
+        self.trace.push(format!("player: go to {} ms", ms));
+        self.mark(App::Player);
     }
 
     /// `held`: with the pointer, whose button is down now. Then the item that may be dragged, and whether it was chosen before.
@@ -3245,6 +3285,10 @@ impl Desktop {
                 match k {
                     Key::Char(' ') | Key::Enter => { self.media_requests.push(MediaCtl::Toggle); self.trace.push(String::from("player: toggle")); }
                     Key::Escape => self.close(App::Player),
+                    Key::Left | Key::Right | Key::Home if self.player.seekable() => {
+                        let at = self.player.at();
+                        self.player_to(match k { Key::Left => at.saturating_sub(PLAYER_STEP_MS), Key::Right => (at + PLAYER_STEP_MS).min(self.player.dur_ms), _ => 0 });
+                    }
                     _ => return Redraw::None,
                 }
                 Redraw::Full

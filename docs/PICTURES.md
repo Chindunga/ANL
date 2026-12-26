@@ -56,7 +56,7 @@ connected it cannot be shown, which is said, and the first of the system's own w
 The picture is only yours. The sign-in screen has the system's wallpaper, and another person who signs in has their own choice. A file
 marked [internal or higher](SECURITY-BASELINE.md) cannot be a wallpaper, as whoever is near sees it.
 
-Neither the kernel nor the desktop reads the file. The kernel copies it, a part at a time, to a `mediad` of its own, which may use the
+Neither the kernel nor the desktop reads the file. The kernel gives the parts that are asked for to a `mediad` of its own, which may use the
 console, memory and messages only ([Kernel](KERNEL.md#the-media-decoder-process)). `mediad` decodes it with the same crate and gives back
 nothing but pixels in the size of the screen. A file has at most 32 MiB. On a second display the picture is scaled from the first one's.
 

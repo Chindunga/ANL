@@ -167,7 +167,8 @@ impl Desktop {
         let title = if s.title.is_empty() { "Nothing is open" } else { &s.title };
         v.push(Control::new(MAIN, Kind::Button, Node::new(Role::Button, if s.playing { "Pause" } else { "Play" }, Rect::new(x - 24.0, y - 24.0, 48.0, 48.0)).value(title)));
         let (tx, ty, tw) = apps::player_track(w, h);
-        v.push(Control::new(0, Kind::Said, Node::new(Role::Status, "Position", Rect::new(tx, ty - 8.0, tw, 24.0)).value(format!("{} of {}", apps::fmt_time(s.pos_ms), apps::fmt_time(s.dur_ms)))));
+        let time = Node::new(Role::Slider, "Position", apps::player_bar(w, h)).value(format!("{} of {}", apps::fmt_time(s.at()), apps::fmt_time(s.dur_ms)));
+        v.push(if s.seekable() { Control::new(FIRST, Kind::Own, time) } else { Control::new(0, Kind::Said, time.states(DISABLED)) });
         if let Some(e) = &s.error { v.push(Control::message(e, Rect::new(tx, ty - 8.0, tw, 24.0))); }
     }
 
@@ -487,8 +488,8 @@ impl Desktop {
                 self.mark_content(app);
                 Some(Redraw::Full)
             }
-            // The arrows belong to lists: on a button they do nothing.
-            Kind::Button if matches!(k, Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End | Key::PageUp | Key::PageDown) => Some(Redraw::None),
+            // The arrows belong to lists: on a button they do nothing. (The Player has no list, and goes on or back with them.)
+            Kind::Button if app != App::Player && matches!(k, Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End | Key::PageUp | Key::PageDown) => Some(Redraw::None),
             _ => None,
         }
     }

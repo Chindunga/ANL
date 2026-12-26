@@ -1,10 +1,11 @@
-//! AuroraOS media layer (`no_std` + `alloc`, linked into the kernel).
+//! AuroraOS media layer (`no_std` + `alloc`), which runs in the decoder process `mediad`.
 //!
 //! * Containers: RIFF WAVE, RIFF AVI (MJPEG video, PCM or MP3 audio), raw MP3,
-//!   and flat MP4 and Annex B for H.264/AVC and H.265/HEVC video.
+//!   flat MP4 (H.264/AVC or H.265/HEVC video, AAC-LC sound, or either alone) and Annex B.
 //! * Codecs: PCM (8/16/24/32-bit integer, 32-bit float), MP3 / MP2 / MP1
-//!   (nanomp3, a pure-Rust port of minimp3), baseline and progressive JPEG
+//!   (nanomp3, a pure-Rust port of minimp3), AAC-LC, baseline and progressive JPEG
 //!   (zune-jpeg) for Motion JPEG frames.
+//! * A file is a [`source::Source`]: it is read in parts as it plays, and never kept whole.
 //! * Output: 48 kHz stereo 16-bit PCM, the format the HD Audio driver plays.
 //! * [`sync::AvSync`]: video frames are presented against the audio clock
 //!   (samples the sound card has played); late frames are dropped, never
@@ -18,7 +19,8 @@ pub mod jpeg;
 pub mod mp3;
 mod mp4;
 pub mod native;
-pub mod resample;
+pub mod sound;
+pub mod source;
 pub mod sync;
 pub mod playback;
 pub mod mp4audio;
@@ -27,20 +29,29 @@ pub mod wav;
 
 use alloc::{format, string::String};
 use alloc::vec::Vec;
+use source::Source;
 
 /// Output rate of the mixer and the sound card.
 pub const RATE: u32 = 48_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Error { Format(&'static str), Unsupported(String), Truncated }
+pub enum Error {
+    Format(&'static str),
+    Unsupported(String),
+    Truncated,
+    /// The file could be read before, and no longer can be: its disk is gone, for instance.
+    Gone,
+}
 pub type Result<T> = core::result::Result<T, Error>;
-
-/// Decoded audio: interleaved signed 16-bit samples.
-#[derive(Clone, Debug, Default)]
-pub struct Pcm { pub rate: u32, pub channels: u16, pub samples: Vec<i16> }
-impl Pcm {
-    pub fn frames(&self) -> usize { if self.channels == 0 { 0 } else { self.samples.len() / self.channels as usize } }
-    pub fn duration_ms(&self) -> u64 { if self.rate == 0 { 0 } else { self.frames() as u64 * 1000 / self.rate as u64 } }
+impl Error {
+    pub fn text(self) -> String {
+        match self {
+            Error::Format(s) => String::from(s),
+            Error::Unsupported(s) => s,
+            Error::Truncated => String::from("the file is cut short"),
+            Error::Gone => String::from("the file can no longer be read"),
+        }
+    }
 }
 
 /// A decoded picture, 0x00RRGGBB per pixel.
@@ -72,7 +83,7 @@ impl Kind {
 /// Identify file headers, not the codecs inside generic containers. Extensions
 /// only disambiguate Annex B and ADTS; they never by themselves identify a file.
 pub fn probe(b: &[u8], name: &str) -> Option<Kind> {
-    if b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WAVE" { return Some(Kind::Wav); }
+    if b.len() >= 12 && matches!(&b[0..4], b"RIFF" | b"RF64") && &b[8..12] == b"WAVE" { return Some(Kind::Wav); }
     if b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"AVI " { return Some(Kind::Avi); }
     if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP") { return Some(Kind::WebP); }
     for (sig, kind) in [
@@ -122,49 +133,64 @@ pub fn probe(b: &[u8], name: &str) -> Option<Kind> {
     None
 }
 
-/// An opened media file, ready to play: audio already at 48 kHz stereo.
+/// Looked at to tell what a file is.
+const HEAD: usize = 16 << 10;
+/// The largest single picture: it is read whole.
+const STILL_FILE_MAX: u64 = 32 << 20;
+
+/// An opened media file, ready to play.
 pub struct Media {
     pub kind: Kind,
-    /// 48 kHz interleaved stereo.
-    pub audio: Vec<i16>,
-    /// Format of the audio track before conversion (rate, channels, codec).
-    pub source: (u32, u16, &'static str),
+    pub sound: Option<sound::Sound>,
+    /// It has sound that cannot be decoded.
+    pub mute: bool,
     pub video: Option<avi::Avi>,
     pub native_video: Option<native::Video>,
     pub still: Option<Image>,
 }
 
 impl Media {
-    pub fn open(b: &[u8], name: &str) -> Result<Media> {
-        let kind = probe(b, name).ok_or(Error::Format("unrecognized or incomplete media header"))?;
-        if matches!(kind, Kind::Jpeg | Kind::Bmp) {
-            let image = if kind == Kind::Jpeg { jpeg::decode(b)? } else { bmp::decode(b)? };
-            return Ok(Media { kind, audio: Vec::new(), source: (0, 0, ""), video: None, native_video: None, still: Some(image) });
-        }
-        if matches!(kind, Kind::H264 | Kind::Hevc | Kind::IsoBmff) {
-            let native_video = Some(native::Video::open(b, kind)?);
-            return Ok(Media { kind, audio: Vec::new(), source: (0, 0, ""), video: None, native_video, still: None });
-        }
-        let (pcm, codec, video) = match kind {
-            Kind::Wav => { let (p, c) = wav::decode(b)?; (p, c, None) }
-            Kind::Mp3 => (mp3::decode(b)?, "MP3", None),
+    pub fn open(file: &dyn Source, name: &str) -> Result<Media> {
+        use sound::{Codec, Sound};
+        let kind = probe(&file.bytes(0, file.len().min(HEAD as u64) as usize)?, name).ok_or(Error::Format("unrecognized or incomplete media header"))?;
+        let mut m = Media { kind, sound: None, mute: false, video: None, native_video: None, still: None };
+        let sound = |c: Codec, delay: u64| Some(Sound::new(c, delay, playback::KEEP));
+        match kind {
+            Kind::Jpeg | Kind::Bmp => {
+                if file.len() > STILL_FILE_MAX { return Err(Error::Unsupported(String::from("a picture file over 32 MiB"))); }
+                let b = file.bytes(0, file.len() as usize)?;
+                m.still = Some(if kind == Kind::Jpeg { jpeg::decode(&b)? } else { bmp::decode(&b)? });
+            }
+            Kind::H264 | Kind::Hevc => m.native_video = Some(native::Video::from_units(file, kind)?),
+            Kind::IsoBmff => {
+                let t = mp4::parse(file)?;
+                m.mute = t.silent_track;
+                m.sound = t.audio.and_then(|a| { let delay = a.delay48; sound(Codec::Aac(mp4audio::Aac::new(a)), delay) });
+                m.native_video = t.video.map(|v| native::Video::from_track(file, v)).transpose()?;
+            }
+            Kind::Wav => m.sound = sound(Codec::Pcm(wav::open(file)?), 0),
+            Kind::Mp3 => m.sound = sound(Codec::Mpeg(mp3::Mpeg::open(file, source::Pieces::one(0, file.len()))?), 0),
             Kind::Avi => {
-                let a = avi::parse(b)?;
-                let (p, c) = a.audio_pcm(b)?;
-                (p, c, Some(a))
+                let a = avi::parse(file)?;
+                match a.sound(file) {
+                    Some(Ok(c)) => m.sound = sound(c, 0),
+                    // A film whose sound cannot be played is still a film.
+                    Some(Err(_)) if !a.frames.is_empty() => m.mute = true,
+                    Some(Err(e)) => return Err(e),
+                    None if a.frames.is_empty() => return Err(Error::Format("AVI without pictures or sound")),
+                    None => {}
+                }
+                m.video = Some(a).filter(|a| !a.frames.is_empty());
             }
             other => return Err(Error::Unsupported(format!("{} recognized; no native decoder for this format", other.label()))),
-        };
-        let source = (pcm.rate, pcm.channels, codec);
-        let audio = if pcm.samples.is_empty() { Vec::new() } else { resample::to_stereo48(&pcm) };
-        Ok(Media { kind, audio, source, video, native_video: None, still: None })
+        }
+        Ok(m)
     }
-    /// Length in milliseconds (the longer of the audio and video tracks).
+    /// Length in milliseconds (the longer of the audio and video tracks). For some sound files this is an estimate until
+    /// their end was reached.
     pub fn duration_ms(&self) -> u64 {
-        let a = self.audio.len() as u64 / 2 * 1000 / RATE as u64;
-        let v = self.video.as_ref().map(|v| v.frames.len() as u64 * v.frame_us / 1000).unwrap_or(0);
-        a.max(v).max(self.native_video.as_ref().map(|v| v.duration_us.div_ceil(1000)
-            .max(v.audio.as_ref().map_or(0, |a| a.duration_ms()))).unwrap_or(0))
+        let v = self.video.as_ref().map_or(0, |v| v.duration_us() / 1000).max(self.native_video.as_ref().map_or(0, |v| v.duration_us.div_ceil(1000)));
+        self.sound.as_ref().map_or(0, |s| s.duration_ms()).max(v)
     }
 }
 

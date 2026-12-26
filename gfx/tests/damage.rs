@@ -90,7 +90,7 @@ fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String 
             let levels = vec![0.5; 16];
             let kind = dice.roll(3);
             let t = MediaTick {
-                frame: (kind == 1).then_some((&pic[..], 64, 36)), levels: (kind == 2).then_some(&levels[..]), pos_ms: *now % 5000, playing: dice.roll(4) == 0,
+                frame: (kind == 1).then_some((&pic[..], 64, 36)), levels: (kind == 2).then_some(&levels[..]), pos_ms: *now % 5000, dur_ms: 5000, playing: dice.roll(4) == 0,
                 ended: false, presented: 0, dropped: 0, error: None, audio_failed: false,
             };
             let before = d.back().px.clone();

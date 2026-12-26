@@ -35,6 +35,7 @@
 - Apps: Ctrl+C or Ctrl+X in an empty field no longer empties the clipboard.
 - Apps: typing the first letters goes to a row of a list, in the Open and Save dialogs for example.
 - Apps: shortcuts such as Ctrl+1 reach them (ABI 1.37). Only Ctrl with a letter did before.
+- Player: long songs and films play. A song of more than about a minute and a half did not, nor did any file over 32 MiB (MP4 over 24 MiB). Files are read in parts now while they play, so it does not matter how long they are, and they start at once. You can go to another place: click the bar or move its handle, Left and Right for ten seconds, Home for the beginning. Sound files in MP4 (`.m4a`) and WAV files over 4 GiB play, too, and an AVI whose sound is of an unknown kind is shown without it.
 - Three new apps in Software, for whoever wants them. Calculator reckons with 30 exact digits, so 0.1 + 0.2 is 0.3. Archive opens zip files, unpacks all or one of what is in them, and makes new ones; a name in an archive can never lead out of the folder it is unpacked into. Clock shows the time in other places, and has a timer and a stopwatch.
 - Apps can say which files they open (`opens=zip` in the manifest). Files and `open` start such an app; they showed every unknown file as text before.
 - Programs are smaller: what is installed no longer carries the names of its functions, which only the developer's copy needs.

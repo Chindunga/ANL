@@ -829,28 +829,32 @@ memory (`abi/mediaipc.rs`); no new system call was needed.
 
 1. The kernel starts `mediad` held, as uid 902 (`media`), with the filter
    console + memory + messages, and lets it map up to 32768 pages (the default is 4096).
-2. It sends `MSG_OPEN` (file size and name). `mediad` maps its control block, a file
-   buffer and a 512 KiB sound ring, and prints `mediad: ctl 0x...`. The kernel reads that
-   line (`proc::take_lines`; it does not reach the log), checks the block's magic,
-   version and buffer size, copies the file in with `proc::poke`, and sends `MSG_GO`.
-3. `mediad` parses the file and sets the state to opened or failed (with the reason).
-   While the kernel waits it serves only `mediad`'s memory requests
+2. It sends `MSG_OPEN` (file size and name). `mediad` maps its control block and a
+   512 KiB sound ring, and prints `mediad: ctl 0x...`. The kernel reads that
+   line (`proc::take_lines`; it does not reach the log) and checks the block's magic and
+   version. While it waits for that it serves only `mediad`'s memory requests
    (`proc::serve_memory_only`), because the desktop loop that normally does is waiting.
+3. `mediad` asks for parts of the file in the block (`wants`: place in the file, length up to
+   256 KiB, address; up to four at a time). On each pass the desktop loop (`Decoder::serve`, for one
+   tick at most) reads them from the held file, copies them in with `proc::poke` and counts them
+   as answered (`got_seq`, with a bit for each that could not be read). `mediad` parses the headers and sets the
+   state to opened or failed (with the reason), and goes on asking for parts while it plays.
 4. During playback each pass of the desktop loop reads the block with `proc::peek`,
    moves whole sound pages from the ring to the HD Audio stream, carries out the
    stream operation `mediad` asked for (start, pause, stop) and acknowledges it,
    publishes the card's position and underruns, copies the newest picture (size checked
    against 4096 × 4096 and 4096 × 2304 pixels) and relays log lines and level bars.
-   Play/pause goes the other way as a numbered command. `MSG_WAKE` wakes `mediad`
+   Play/pause and jumps go the other way as numbered commands. `MSG_WAKE` wakes `mediad`
    when the kernel answered.
 
-Everything `mediad` writes is treated as untrusted: offsets wrap inside the ring, a
+Everything `mediad` writes is treated as untrusted: a part of the file must be one of this
+file (nothing else can be read through it), offsets wrap inside the ring, a
 picture that is too large is skipped, and `peek` fails on an unmapped page instead of
 faulting. If `mediad` ends, the Player stops with "the decoder stopped". Closing the
 Player, or dropping the `Playback`, ends the process.
 
 A person's picture for the wallpaper goes the same way (`kernel/src/still.rs`): `MSG_STILL` has the file's length and the size of the
-screen, the file follows in parts, and in the state "opened" the pixels are at `slot_addr[0]`. The kernel checks that they have the size it
+screen, the file is asked for in the same way (32 MiB at most), and in the state "opened" the pixels are at `slot_addr[0]`. The kernel checks that they have the size it
 asked for, copies them page by page into `desktopd` (`Cmd::Backdrop`) and ends that `mediad`. It never looks into the file.
 
 ## ACPI events

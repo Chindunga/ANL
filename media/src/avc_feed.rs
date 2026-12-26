@@ -1,12 +1,16 @@
 //! Read-only AVC bitstream feed shared by bring-up tools and future device clients.
 //! Preserves container access-unit boundaries and decode order without decoding pixels.
 use crate::{mp4, native, Error, Result};
+use alloc::vec::Vec;
 use core::ops::Range;
 use rust_h264::nal::NalUnitType;
 
 pub struct Feed<'a> {
     src: &'a [u8],
-    track: mp4::Track,
+    config: Vec<Vec<u8>>,
+    /// Bytes of the length before each NAL unit, and where each access unit is.
+    width: usize,
+    units: Vec<Range<usize>>,
     dimensions: (u32, u32),
 }
 
@@ -15,12 +19,12 @@ impl<'a> Feed<'a> {
     /// starts at an IDR, and one primary picture per MP4 sample.
     pub fn open(src: &'a [u8]) -> Result<Self> {
         if src.len() > native::MAX_FILE { return Err(Error::Format("AVC input exceeds 24 MiB")); }
-        let track = mp4::avc_feed(src)?;
-        let mut feed = Self { src, track, dimensions: (0, 0) };
-        let mut sps = None;
-        let mut pps = None;
-        let mut dimensions = (0, 0);
-        for raw in feed.config() {
+        let mut track = mp4::avc_feed(&src)?;
+        let units: Vec<Range<usize>> = (0..track.samples.count()).filter_map(|i| track.samples.get(i)).map(|(at, len)| at as usize..at as usize + len as usize).collect();
+        // Lengths first: the iterators below only end at one that is wrong.
+        for u in &units { let mut at = 0; while mp4::next_nal(&src[u.clone()], &mut at, track.width)?.is_some() {} }
+        let (mut sps, mut pps, mut dimensions) = (None, None, (0, 0));
+        for raw in &track.config {
             let n = native::avc_nal(raw)?;
             match n.nal_unit_type {
                 NalUnitType::Sps if sps.is_none() => {
@@ -32,26 +36,22 @@ impl<'a> Feed<'a> {
             }
         }
         let (Some(sps), Some(pps)) = (sps, pps) else { return Err(Error::Format("missing AVC SPS or PPS")); };
-        feed.dimensions = dimensions;
-        for (idx, units) in feed.access_units().enumerate() {
-            check_unit(units, sps, pps, idx == 0)?;
-        }
+        let (sps, pps) = (sps.clone(), pps.clone());
+        let feed = Self { src, config: track.config, width: track.width, units, dimensions };
+        for (idx, nals) in feed.access_units().enumerate() { check_unit(nals, &sps, &pps, idx == 0)?; }
         Ok(feed)
     }
 
     pub fn dimensions(&self) -> (u32, u32) { self.dimensions }
-    pub fn frames(&self) -> usize { self.track.access_units.len() }
-
-    fn nals(&self, range: Range<usize>) -> impl Iterator<Item = &'a [u8]> + '_ {
-        self.track.nals[range].iter().map(|r| &self.src[r.clone()])
-    }
-
-    pub fn config(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
-        self.nals(0..self.track.config_nals)
-    }
+    pub fn frames(&self) -> usize { self.units.len() }
+    pub fn config(&self) -> impl Iterator<Item = &[u8]> + '_ { self.config.iter().map(Vec::as_slice) }
 
     pub fn access_units(&self) -> impl Iterator<Item = impl Iterator<Item = &'a [u8]> + '_> + '_ {
-        self.track.access_units.iter().map(|r| self.nals(r.clone()))
+        let (src, width) = (self.src, self.width);
+        self.units.iter().map(move |r| {
+            let (b, mut at) = (&src[r.clone()], 0);
+            core::iter::from_fn(move || mp4::next_nal(b, &mut at, width).ok().flatten().map(|n| &b[n]))
+        })
     }
 }
 

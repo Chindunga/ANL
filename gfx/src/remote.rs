@@ -33,7 +33,7 @@ pub enum Cmd {
     /// Room for a Player picture of this many pixels at `pic_addr`.
     PicRoom(u64),
     /// One playback step; a new picture (`frame` = width, height) is already at `pic_addr`.
-    Media { frame: Option<(u32, u32)>, pos_ms: u64, playing: bool, ended: bool, presented: u64, dropped: u64, levels: Option<Vec<f32>>, error: Option<String>, audio_failed: bool },
+    Media { frame: Option<(u32, u32)>, pos_ms: u64, dur_ms: u64, playing: bool, ended: bool, presented: u64, dropped: u64, levels: Option<Vec<f32>>, error: Option<String>, audio_failed: bool },
     /// A program's surface `id` (`CALL_SURFACE`): a window of `w` x `h` pixels. The outcome's `surface_addr`
     /// says where its pixels go (0: refused).
     SurfaceNew { id: u32, w: u32, h: u32, title: String },
@@ -134,8 +134,8 @@ impl Wire for App {
     }
 }
 impl Wire for MediaCtl {
-    fn put(&self, w: &mut W) { w.u8(match self { MediaCtl::Toggle => 0, MediaCtl::Stop => 1 }); }
-    fn get(r: &mut R) -> Option<Self> { match r.u8()? { 0 => Some(MediaCtl::Toggle), 1 => Some(MediaCtl::Stop), _ => None } }
+    fn put(&self, w: &mut W) { match self { MediaCtl::Toggle => { w.u8(0); } MediaCtl::Stop => { w.u8(1); } MediaCtl::Seek(ms) => { w.u8(2); ms.put(w); } } }
+    fn get(r: &mut R) -> Option<Self> { match r.u8()? { 0 => Some(MediaCtl::Toggle), 1 => Some(MediaCtl::Stop), 2 => Some(MediaCtl::Seek(r.get()?)), _ => None } }
 }
 impl Wire for char {
     fn put(&self, w: &mut W) { w.u32(*self as u32); }
@@ -226,8 +226,8 @@ impl Wire for Cmd {
             Cmd::Render => { w.u8(12); }
             Cmd::UpdateCursor => { w.u8(13); }
             Cmd::PicRoom(n) => { w.u8(14); n.put(w); }
-            Cmd::Media { frame, pos_ms, playing, ended, presented, dropped, levels, error, audio_failed } => {
-                w.u8(15); frame.put(w); pos_ms.put(w); playing.put(w); ended.put(w); presented.put(w); dropped.put(w);
+            Cmd::Media { frame, pos_ms, dur_ms, playing, ended, presented, dropped, levels, error, audio_failed } => {
+                w.u8(15); frame.put(w); pos_ms.put(w); dur_ms.put(w); playing.put(w); ended.put(w); presented.put(w); dropped.put(w);
                 levels.put(w); error.put(w); audio_failed.put(w);
             }
             Cmd::SurfaceNew { id, w: sw, h, title } => { w.u8(16); id.put(w); sw.put(w); h.put(w); title.put(w); }
@@ -263,7 +263,7 @@ impl Wire for Cmd {
             5 => Cmd::SetClock(r.get()?), 6 => Cmd::Lock(r.get()?), 7 => Cmd::Resume { now_ms: r.get()?, fresh: r.get()? },
             8 => Cmd::Close(r.get()?), 9 => Cmd::EnsureOpen(r.get()?), 10 => Cmd::Carry { cursor: (r.get()?, r.get()?), zoom: r.get()?, chosen: r.get()? },
             11 => Cmd::IdleReset, 12 => Cmd::Render, 13 => Cmd::UpdateCursor, 14 => Cmd::PicRoom(r.get()?),
-            15 => Cmd::Media { frame: r.get()?, pos_ms: r.get()?, playing: r.get()?, ended: r.get()?, presented: r.get()?, dropped: r.get()?,
+            15 => Cmd::Media { frame: r.get()?, pos_ms: r.get()?, dur_ms: r.get()?, playing: r.get()?, ended: r.get()?, presented: r.get()?, dropped: r.get()?,
                 levels: r.get()?, error: r.get()?, audio_failed: r.get()? },
             16 => Cmd::SurfaceNew { id: r.get()?, w: r.get()?, h: r.get()?, title: r.get()? },
             17 => Cmd::SurfaceCommit(r.get()?), 18 => Cmd::SurfaceGone(r.get()?),
@@ -373,9 +373,9 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::GpuLayers(on) => { d.layers_ok = on; Redraw::Full }
         Cmd::NetState(s) => { d.set_net(s); Redraw::None }
         Cmd::FilesChanged => { d.files_changed(); Redraw::None }
-        Cmd::Media { frame, pos_ms, playing, ended, presented, dropped, levels, error, audio_failed } => {
+        Cmd::Media { frame, pos_ms, dur_ms, playing, ended, presented, dropped, levels, error, audio_failed } => {
             let px = frame.and_then(|(w, h)| { let n = w as usize * h as usize; (n <= pic.len()).then(|| (&pic[..n], w as usize, h as usize)) });
-            let t = MediaTick { frame: px, pos_ms, playing, ended, presented, dropped, levels: levels.as_deref(), error: error.as_deref(), audio_failed };
+            let t = MediaTick { frame: px, pos_ms, dur_ms, playing, ended, presented, dropped, levels: levels.as_deref(), error: error.as_deref(), audio_failed };
             match d.media_tick(t) {
                 MediaDraw::None => {}
                 MediaDraw::Rect(x0, y0, x1, y1) => { o.media = 1; o.rect = Some(rect32((x0, y0, x1, y1))); }
@@ -419,7 +419,7 @@ mod tests {
             Cmd::Event(Event::Key(Key::Char('é'))), Cmd::Event(Event::Key(Key::Zoom(-1))), Cmd::Event(Event::Pointer { x: -3, y: 9 }),
             Cmd::Event(Event::Button(true)), Cmd::Event(Event::With { ctrl: true, shift: false }), Cmd::Event(Event::Menu), Cmd::Event(Event::Key(Key::ContextMenu)), Cmd::Event(Event::Key(Key::Shot(crate::desktop::Shot::Window))), Cmd::Event(Event::Key(Key::Desk(crate::desktop::desks::To::Nr(3)))), Cmd::Event(Event::Key(Key::Desk(crate::desktop::desks::To::TakeNext))), Cmd::Event(Event::Key(Key::Erase)), Cmd::Event(Event::Held(Key::Stroke(crate::keys::Stroke { mods: 12, key: b'E' }))), Cmd::Event(Event::Wheel(-2)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),
             Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3, chosen: true }, Cmd::Render,
-            Cmd::Media { frame: Some((2, 2)), pos_ms: 9, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },
+            Cmd::Media { frame: Some((2, 2)), pos_ms: 9, dur_ms: 90, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },
             Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 }, Cmd::Outputs(alloc::vec![(1024, 768, 1, 0, 1, 0), (800, 600, 2, 1, 2, -200)]), Cmd::Outputs(Vec::new()), Cmd::MediaInfo(crate::provider::MediaInfo { title: "song.mp3".into(), video: String::new(), audio: "MP3".into(), output: "HD Audio, line out".into(), dur_ms: 5000 }), Cmd::GpuLayers(true), Cmd::GpuLayers(false), Cmd::NetState(0), Cmd::NetState(3),
             Cmd::SurfaceNotify { id: 3, text: "Saved\nnotes.txt".into() }, Cmd::ClipSet { id: 3, text: "a\nb".into() }, Cmd::ClipGet(3),
             Cmd::Appearance(3), Cmd::OpenFile { id: 3, path: "/public/chime.wav".into() }, Cmd::SurfacePrint { id: 3, path: "/home/alice/letter.txt".into() },
@@ -437,7 +437,7 @@ mod tests {
             assert_eq!(w.0, w2.0);
         }
         let o = Outcome { redraw: 2, rect: Some((1, 2, 3, 4)), media: 1, cursor: (5, -6), zoom: 2, zoom_chosen: true, view: (40, -1), locked: true, last_input: 77,
-            status: "s".into(), trace: vec!["t".into()], media_requests: vec![MediaCtl::Stop], damage: vec![(0, 0, 8, 8), (9, 9, 10, 10)],
+            status: "s".into(), trace: vec!["t".into()], media_requests: vec![MediaCtl::Stop, MediaCtl::Seek(7)], damage: vec![(0, 0, 8, 8), (9, 9, 10, 10)],
             surface_addr: 0x1000, surface_events: vec![(3, 1, 'q' as u32, 0), (3, 3, 5, (-1i32) as u32)], wake: 12345, answer: "ok 1".into(), layer: Some((3, -40, 70, 600, 480)), layer_addr: 0x2000 };
         let mut w = W::new(); o.put(&mut w);
         assert_eq!(Outcome::get(&mut R::new(&w.0)), Some(o));

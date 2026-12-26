@@ -88,7 +88,9 @@ pub struct MediaInfo {
 
 /// Player buttons and keys, handed to the kernel (see `Desktop::media_requests`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MediaCtl { Toggle, Stop }
+pub enum MediaCtl { Toggle, Stop,
+    /// To this moment (ms).
+    Seek(u64) }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskRow {

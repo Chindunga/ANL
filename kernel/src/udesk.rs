@@ -491,7 +491,7 @@ impl Screen {
             (Some(pc), Screen::Remote(r, _)) => r.give_picture(pc, p).then_some((pc.w as u32, pc.h as u32)),
             _ => None,
         };
-        let cmd = Cmd::Media { frame, pos_ms: t.pos_ms, playing: t.playing, ended: t.ended, presented: t.presented, dropped: t.dropped,
+        let cmd = Cmd::Media { frame, pos_ms: t.pos_ms, dur_ms: t.dur_ms, playing: t.playing, ended: t.ended, presented: t.presented, dropped: t.dropped,
             levels: t.levels.map(|l| l.to_vec()), error: t.error.map(String::from), audio_failed: t.audio_failed };
         match self.go(cmd, p) {
             Some(o) if o.media == 1 => match o.rect {

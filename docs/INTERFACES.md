@@ -34,11 +34,11 @@ are untrusted, and the kernel clips and checks them.
 
 | Interface | Defined in | Version | Peer | Tests |
 |---|---|---|---|---|
-| Desktop control block, commands and outcomes | `abi/deskipc.rs`, `gfx/src/remote.rs` | 21 (what each one added is in the file) | `desktopd` | `aurora-gfx` round-trip test; QEMU main, sessions, task-manager, accessibility |
+| Desktop control block, commands and outcomes | `abi/deskipc.rs`, `gfx/src/remote.rs` | 22 (what each one added is in the file) | `desktopd` | `aurora-gfx` round-trip test; QEMU main, sessions, task-manager, accessibility |
 | Desktop session calls (`Provider`, 71 methods) | `gfx/src/provider.rs`, `gfx/src/wire.rs` | with deskipc | kernel answers for `desktopd` | `aurora-gfx` wire tests (mock provider) |
 | File-system service | `abi/fsipc.rs` | 2 | `fsd` (one per foreign volume) | `aurora-vfs` (46); QEMU storage, hotswap, boot 8 |
 | Network service | `abi/netipc.rs` | 4 | `netd` | `netproto` (host; fuzz targets `net`, `dns`, `certs`, `tls`), `wgproto` (18), `wifiproto` (14); QEMU firewall, vpn, wifi, ipv6 (also multicast DNS), main (DHCP/DNS/HTTP) |
-| Media decoder | `abi/mediaipc.rs` | 3 | `mediad` | `aurora-media` (12), `pictures` (15); QEMU player, main, display |
+| Media decoder | `abi/mediaipc.rs` | 4 | `mediad` | `aurora-media` (23), `pictures` (15); QEMU player, main, display |
 | Update port | `abi/updateipc.rs` | 2 | `updaterd` | `apppkg` (list and facts), fuzz target `updates`; QEMU `updates`, `system-update` |
 | What the boot selector tells the system: UEFI variable `AuroraBootInfo1` (volatile, boot services only, 72 bytes) | `crypto/src/update.rs` (`BootInfo`), `boot-selector/src/efi.rs`, `kernel/src/trial.rs` | 1 | the system that is started | `aurora-crypto` (`BootInfo` round trip); QEMU `system-update` |
 | Power port | `abi/poweripc.rs` | 3 | `powerd` | `powerd` scenarios (13); QEMU main (sleep/wake) |

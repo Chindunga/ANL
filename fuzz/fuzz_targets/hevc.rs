@@ -23,9 +23,9 @@ fuzz_target!(|data: &[u8]| {
             if aurora_hevc::sps::parse_sps(&n.rbsp).is_ok_and(|s| s.pic_width_in_luma_samples as u64 * s.pic_height_in_luma_samples as u64 > 256 * 256) { return; }
         }
     }
-    let Ok(mut m) = Media::open(data, "a.hevc") else { return };
+    let Ok(mut m) = Media::open(&data, "a.hevc") else { return };
     let Some(v) = &mut m.native_video else { return };
-    for _ in 0..256 { if v.pump(data).is_err() || v.finished() { break; } if v.present(u64::MAX, Vec::new()).is_err() { break; } }
+    for _ in 0..256 { if v.pump(&data).is_err() || v.finished() { break; } if v.present(u64::MAX, Vec::new()).is_err() { break; } }
 });
 
 fuzz_mutator!(|data: &mut [u8], size: usize, max: usize, seed: u32| {

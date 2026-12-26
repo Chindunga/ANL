@@ -1009,6 +1009,78 @@ def boot8():
 MEDIA, WAVOUT = "target/media-fat.img", "target/hda-out.wav"
 SPOKEN = None  # what the reader said in full in boot 9 (for the voice check)
 
+# Files that do not fit into the decoder at once: a song of four and a half minutes, a recording of 40 MiB, a film of 40 s.
+# Every ten seconds of the first two sound at a pitch of their own, so the recording of the card tells where they were played.
+LONG_MP3 = lambda s: 2000 + 50 * (s // 10)
+LONG_WAV = lambda s: 500 + 50 * (s // 10)
+def make_long_media(t):
+    sh(f"ffmpeg -v error -y -f lavfi -i \"aevalsrc='0.3*sin(2*PI*(2000+50*floor(t/10))*t)':s=44100:d=270\" -ac 2 -c:a libmp3lame -b:a 128k {t}/long.mp3")
+    sh(f"ffmpeg -v error -y -f lavfi -i \"aevalsrc='0.3*sin(2*PI*(500+50*floor(t/10))*t)':s=48000:d=220\" -ac 2 -c:a pcm_s16le {t}/long.wav")
+    sh(f"ffmpeg -v error -y -f lavfi -i testsrc=size=160x120:rate=25:duration=40 -f lavfi -i sine=frequency=200:sample_rate=48000:duration=40 "
+       f"-c:v libx264 -preset fast -pix_fmt yuv420p -g 25 -bf 2 -c:a aac -b:a 64k {t}/long.mp4")
+
+# Pitches that must be in the recording for at least half a second, and ones that must not be.
+LONG_HEARD, LONG_NEVER = [], []
+def long_media(q):
+    """The Player with those files: they start at once, and it goes where the person takes it."""
+    bar = lambda part: (300 + 24 + int(part * 632), 70 + 540 - 86)
+    def opened(name, what):
+        n = q.mark(); q.type(f"open /media/media/{name}")
+        m = wait_for(rf"player: open /media/media/{re.escape(name)} \((\d+) ms\)[^\n]*{what}", n, 60)
+        if m: print(f"player: {name} was open after {m.group(1)} ms")
+        return n
+    def came(n, lo, hi, what):
+        m = wait_for(r"player: at (\d+) ms of \d+", n, 20)
+        if m and not lo <= int(m.group(1)) <= hi: failures.append(f"player: {what} went to {m.group(1)} ms, not {lo}-{hi}")
+        return m
+    opened("long.mp3", "MP3 44.1 kHz stereo")
+    time.sleep(1.0)
+    n = q.mark()
+    for _ in range(3): q.mon("sendkey right", 0.1)
+    # They add up, whether or not the decoder was as fast as the keys.
+    t0 = time.time()
+    while time.time() - t0 < 20 and not any(30000 <= int(x) < 40000 for x in re.findall(r"player: at (\d+) ms", log()[n:])): time.sleep(0.2)
+    seen = re.findall(r"player: at (\d+) ms", log()[n:])
+    if not seen or not 30000 <= int(seen[-1]) < 40000: failures.append(f"player: three steps of ten seconds came to {seen}")
+    time.sleep(1.5); LONG_HEARD.append(LONG_MP3(30))
+    n = q.mark(); q.click(*bar(0.8)); came(n, 214000, 218000, "a click at four fifths of long.mp3")
+    time.sleep(1.5); q.shot("36-player-long"); LONG_HEARD.append(LONG_MP3(215)); LONG_NEVER.append(LONG_MP3(120))
+    n = q.mark(); q.click(*bar(0.995)); came(n, 267000, 270000, "a click near the end of long.mp3")
+    wait_for(r"player: finished /media/media/long.mp3", n, 30)
+    n = q.mark(); q.mon("sendkey home", 0.3); came(n, 0, 0, "Home")
+    n = q.mark(); q.mon("sendkey esc", 0.5); wait_for(r"player: closed", n, 30)
+    opened("long.wav", "WAV")
+    n = q.mark(); q.click(*bar(0.75)); came(n, 163000, 167000, "a click at three quarters of long.wav")
+    time.sleep(1.5); LONG_HEARD.append(LONG_WAV(165))
+    # Held and moved: it goes there once the button is up, and nowhere before.
+    n = q.mark(); q.drag(*bar(0.75), *bar(0.25)); came(n, 53000, 57000, "the handle dragged to a quarter of long.wav")
+    time.sleep(1.5); LONG_HEARD.append(LONG_WAV(55)); LONG_NEVER.append(LONG_WAV(110))
+    if len(re.findall(r"player: go to", log()[n:])) != 1: failures.append("player: dragging went to more than the last place")
+    n = q.mark(); q.mon("sendkey esc", 0.5); wait_for(r"player: closed", n, 30)
+    opened("long.mp4", r"H\.264 / AVC 160x120")
+    n = q.mark(); q.click(*bar(0.5)); came(n, 19000, 21000, "a click in the middle of long.mp4")
+    time.sleep(1.0); q.shot("37-player-film")
+    n = q.mark(); q.click(*bar(0.9)); came(n, 35000, 37000, "a click near the end of long.mp4")
+    m = wait_for(r"player: finished /media/media/long.mp4: (\d+) frames presented, (\d+) dropped[^\n]*?(\d+) underruns", n, 30)
+    if m: print(f"player: long.mp4 with two jumps: {m.group(1)} pictures, {m.group(2)} dropped, {m.group(3)} underruns")
+    n = q.mark(); q.mon("sendkey esc", 0.5); wait_for(r"player: closed", n, 30)
+    if re.search(r"cannot be read any further|the decoder \(pid \d+\) ended", log()[n:]): failures.append("player: a long file stopped")
+
+def pitch_heard(pcm, hz):
+    """The longest time (s) that a pure tone of this pitch goes on in the recording."""
+    import math
+    step, win = 4, 600    # 12 kHz, parts of 50 ms
+    x = pcm[0::2 * step]
+    k = 2 * math.cos(2 * math.pi * hz * step / 48000)
+    run = best = 0
+    for at in range(0, len(x) - win, win):
+        a = b = 0.0; e = 0
+        for v in x[at:at + win]: a, b = v + k * a - b, a; e += v * v
+        tone = (a * a + b * b - k * a * b) * 2 / win
+        run = run + 1 if e > 1e6 * win and tone > 0.8 * e else 0
+        best = max(best, run)
+    return best * 0.05
+
 def make_boot9_disk():
     t = "target/b9src"; subprocess.run(["rm", "-rf", t]); os.makedirs(t)
     # Video: test pattern with a frame counter, a white flash and a 1 kHz beep
@@ -1024,8 +1096,9 @@ def make_boot9_disk():
     for ext in ("jpg", "bmp"):
         sh(f"ffmpeg -v error -y -f lavfi -i color=blue:size=160x120 -frames:v 1 -threads 1 {t}/still.{ext}")
     subprocess.run(["bash", "scripts/native-video-fixtures.sh", t], check=True)
+    make_long_media(t)
     if os.path.exists(MEDIA): os.remove(MEDIA)
-    sh(f"truncate -s 32M {MEDIA} && mkfs.fat -F 32 -n MEDIA {MEDIA} && MTOOLS_SKIP_CHECK=1 mcopy -i {MEDIA} {t}/* ::/")
+    sh(f"truncate -s 128M {MEDIA} && mkfs.fat -F 32 -n MEDIA {MEDIA} && MTOOLS_SKIP_CHECK=1 mcopy -i {MEDIA} {t}/* ::/")
 
 def wav_samples(path):
     import struct
@@ -1184,6 +1257,7 @@ def boot9():
         pulled, shown, _, whole = map(int, mc.groups())
         print(f"presentation: {pulled} KiB pulled, {shown} KiB presented, whole screen each frame would be {whole} KiB")
         if pulled >= whole: failures.append(f"presentation: {pulled} KiB copied from desktopd, no less than the whole screen every frame ({whole} KiB)")
+    long_media(q)
     # The screen reader's voice: speechd (started by initd) says the announcement on the card; the host finds the
     # same sound, made by the same synthesizer, in the recording below.
     n = q.mark()
@@ -1213,6 +1287,9 @@ def boot9():
     # Host check: what the emulated sound card played, against the decoder's own output.
     fmt, pcm = wav_samples(WAVOUT)
     print("host: wav", fmt, len(pcm) // 2, "frames")
+    for hz, want in [(h, True) for h in LONG_HEARD] + [(h, False) for h in LONG_NEVER]:
+        s = pitch_heard(pcm, hz)
+        if (s >= 0.5) != want: failures.append(f"audio: {hz} Hz was {'not ' if want else ''}heard ({s:.2f} s): the Player was not where it was taken")
     exp = subprocess.run(["cargo", "run", "-q", "-p", "aurora-media", "--example", "decode", "--", "target/b9src/clip.avi"], capture_output=True).stdout
     import struct
     e = struct.unpack(f"<{len(exp)//2}h", exp[:len(exp)//2*2])

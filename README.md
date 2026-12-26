@@ -600,10 +600,10 @@ import helper for formats the Player cannot yet decode.
 |---|---|
 | HD Audio driver (`userland/src/bin/hda.rs`, ring 3) | Ours. Resets the controller, talks to the codec over CORB/RIRB, picks an output pin (speaker, then headphones, then line out) and its DAC, powers and unmutes the path, and runs one 48 kHz 16-bit stereo output stream from a 512 KiB cyclic DMA ring. The controller writes the stream position into the shared mailbox (its DMA position buffer); that is the playback clock. |
 | `aurora-media` crate | WAV (8/16/24/32-bit PCM, 32-bit float, WAVE_FORMAT_EXTENSIBLE), MP3 (MPEG-1/2 layer III through `nanomp3`, a Rust port of minimp3), AVI (RIFF and OpenDML) with Motion JPEG video through `zune-jpeg` (missing Huffman tables are filled in, as MJPEG cameras expect) and PCM or MP3 sound; any rate and channel count is converted to 48 kHz stereo. `no_std`, so `mediad` uses it as is. |
-| Native AVC / HEVC | Rust software decoding of progressive 4:2:0 AVC and HEVC from regular MP4 or Annex B, including HEVC Main 10. MP4 composition timestamps control presentation. SSE2 accelerates conversion to display RGB on x86-64, not compressed video decoding. The preview is for trusted files up to 24 MiB and 1280 × 736 coded pixels. |
+| Native AVC / HEVC | Rust software decoding of progressive 4:2:0 AVC and HEVC from regular MP4 or Annex B, including HEVC Main 10. MP4 composition timestamps control presentation. SSE2 accelerates conversion to display RGB on x86-64, not compressed video decoding. Pictures of up to 1280 × 736 coded pixels; films in MP4 may be as long as they like, as files are read in parts while they play. |
 | MP4 sound | Native AAC-LC at 44.1 or 48 kHz, mono or stereo, decoded on demand using the [freestanding `rusty_aac` port](media/vendor/rusty_aac/README.md). The Player applies common AAC priming and leading-silence edits and sends 48 kHz stereo to HD Audio. |
 | A/V sync (`media/src/sync.rs`, `kernel/src/player.rs`) | Sound is the master clock. Each pass of the event loop reads how many sample frames the card has played, and shows the newest picture whose time has come; pictures that are late are skipped, never sound. Without a sound card, the 100 Hz system timer is the clock. |
-| Player app | Our design: a dark stage that fits the picture, a level meter for sound-only files, seek bar, play/pause (Space), the format, the output device, and a live "In sync" count of skipped pictures. Only the picture and controls are redrawn while it plays. |
+| Player app | Our design: a dark stage that fits the picture, a level meter for sound-only files, seek bar (click, drag, Left and Right), play/pause (Space), the format, the output device, and a live "In sync" count of skipped pictures. Only the picture and controls are redrawn while it plays. |
 
 How it was checked:
 - `cargo test -p aurora-media`: every WAV format against ffmpeg's
@@ -635,9 +635,8 @@ Limits, plainly:
   the CPU in emulation. Sound is never skipped.
 - Step-by-step use (making files with ffmpeg, putting them on a stick,
   controls, the sync badge): [docs/PLAYER.md](docs/PLAYER.md).
-- No native VP9, AV1, GPU video decoding, or seeking yet (the bar shows
-  position). The native AVC/HEVC/AAC decoders run in the kernel and
-  are not hardened for untrusted media.
+- No native VP9, AV1 or GPU video decoding, and no volume control yet. All
+  decoders run in `mediad`, a process that can reach nothing but its own memory.
 - QEMU's `hda-duplex` must run with `use-timer=off` for the recorded output
   to be sample-exact; with its default timer mode QEMU itself drops a block
   of 2048 frames to stay on its own clock (seen in testing and checked by

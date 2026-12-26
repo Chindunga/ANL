@@ -40,8 +40,12 @@ impl AvSync {
     }
     pub fn shown(&self) -> Option<usize> { self.shown }
     pub fn finished(&self, clock_us: u64) -> bool { clock_us >= self.frames as u64 * self.frame_us }
-    /// Seeking: forget what is on screen.
-    pub fn reset(&mut self) { self.shown = None; }
+    /// Seeking: the frame of that moment is shown next, and none is counted as dropped. Says when it is due.
+    pub fn seek(&mut self, to_us: u64) -> u64 {
+        let i = ((to_us / self.frame_us) as usize).min(self.frames.saturating_sub(1));
+        self.shown = i.checked_sub(1);
+        self.pts_us(i)
+    }
 }
 
 /// Audio sample frames at 48 kHz -> microseconds.

@@ -362,8 +362,9 @@ impl Desk {
             for req in self.screen.take_media_requests() {
                 let hda = con.s.host.hw.hda.as_mut();
                 match (req, con.player.as_mut()) {
-                    (aurora_gfx::provider::MediaCtl::Toggle, Some(pb)) => { pb.toggle(hda, now_ms); serial::write_line(&format!("player: {}", if pb.playing { "pause" } else { "play" })); }
+                    (aurora_gfx::provider::MediaCtl::Toggle, Some(pb)) => { pb.toggle(); serial::write_line(&format!("player: {}", if pb.playing { "pause" } else { "play" })); }
                     (aurora_gfx::provider::MediaCtl::Stop, Some(pb)) => { pb.stop(hda); serial::write_line(&format!("player: closed {}", pb.path)); con.player = None; }
+                    (aurora_gfx::provider::MediaCtl::Seek(ms), Some(pb)) => pb.seek(ms),
                     _ => {}
                 }
             }
@@ -387,7 +388,7 @@ impl Desk {
                 let (presented, dropped) = pb.stats();
                 if let Some(n) = st.frame.and_then(|_| pb.picture_note()) { serial::write_line(&format!("av: frame {} at clock {} ms, {} dropped", n, st.pos_ms, dropped)); }
                 let pic = st.frame.map(|(addr, w, h)| udesk::Picture { pid: pb.pid(), addr, w, h });
-                let tick = aurora_gfx::MediaTick { frame: None, pos_ms: st.pos_ms, playing: pb.playing, ended: pb.ended, presented, dropped, levels: st.levels.as_ref().map(|l| &l[..]), error: pb.error.as_deref(), audio_failed: pb.audio_failed };
+                let tick = aurora_gfx::MediaTick { frame: None, pos_ms: st.pos_ms, dur_ms: pb.duration_ms(), playing: pb.playing, ended: pb.ended, presented, dropped, levels: st.levels.as_ref().map(|l| &l[..]), error: pb.error.as_deref(), audio_failed: pb.audio_failed };
                 let draw = self.screen.media_tick(tick, pic, con);
                 if st.frame.is_some() { pb.release(); }
                 match draw {
