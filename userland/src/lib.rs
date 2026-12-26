@@ -1198,14 +1198,22 @@ pub mod drv {
     /// How long an idle driver sleeps. A driver whose device interrupt is wired keeps short sleeps until it
     /// has seen the interrupt work: a sleep that ended before its last tick (a wake-up) followed by work from
     /// the device. From then on it sleeps `long`, and the interrupt (or a request from the kernel) wakes it.
-    /// If the interrupt never arrives, the driver keeps polling every `short` ms as before.
-    pub struct Rest { irq: bool, proven: bool, early: bool, short: u64, long: u64 }
+    /// If the interrupt never arrives, the driver keeps polling: every `short` ms while the device has news, and after
+    /// [`Rest::QUIET_MS`] without any every [`Rest::LOOK_MS`]. (A USB controller with nothing plugged in never has any, and a
+    /// keyboard nobody touches; such drivers used to look a hundred times a second for good.) If the interrupt does not
+    /// work, the first key after a pause is seen that much later, and no other.
+    pub struct Rest { irq: bool, proven: bool, early: bool, short: u64, long: u64, news: u64 }
     impl Rest {
-        pub fn new(dev: &Dev, short: u64, long: u64) -> Rest { Rest { irq: dev.interrupts(), proven: false, early: false, short, long } }
+        pub fn new(dev: &Dev, short: u64, long: u64) -> Rest { Rest::with(dev.interrupts(), short, long) }
+        /// The same for a device that is no PCI function: `irq` says whether it has an interrupt.
+        pub fn with(irq: bool, short: u64, long: u64) -> Rest { Rest { irq, proven: false, early: false, short, long, news: super::uptime_ms() } }
+        /// How long after the last news a driver takes its device to be at rest, and how long it sleeps then.
+        const QUIET_MS: u64 = 2000;
+        const LOOK_MS: u64 = 100;
         /// Whether the interrupt has been seen to work.
         pub fn proven(&self) -> bool { self.proven }
         /// The controller was set up again (after wake from sleep): prove the interrupt again.
-        pub fn reset(&mut self) { self.proven = false; self.early = false; }
+        pub fn reset(&mut self) { self.proven = false; self.early = false; self.news = super::uptime_ms(); }
         /// The end of a network driver's pass. `work`: it moved frames; `news`: some came from the adapter, and the
         /// kernel is told, which would otherwise find them at its next tick. Without work the driver sleeps until a
         /// frame, a link change or the kernel wakes it. While its interrupt has not proven itself it looks again a
@@ -1223,9 +1231,11 @@ pub mod drv {
         pub fn pass(&mut self, device: bool, busy: bool) {
             if device && self.early && self.irq { self.proven = true; }
             self.early = false;
-            if busy { return; }
-            let want = if self.proven { self.long } else { self.short };
             let t0 = super::uptime_ms();
+            if device || busy { self.news = t0; }
+            if busy { return; }
+            let quiet = self.irq && t0.saturating_sub(self.news) >= Self::QUIET_MS;
+            let want = if self.proven { self.long } else if quiet { Self::LOOK_MS.clamp(self.short, self.long) } else { self.short };
             super::sleep(want);
             // `sleep` ends at a tick boundary `ceil(want / 10)` ticks on; anything sooner was a wake-up.
             self.early = super::uptime_ms().saturating_sub(t0) < want.div_ceil(10) * 10;

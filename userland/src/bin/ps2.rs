@@ -114,6 +114,7 @@ fn main() -> i32 {
     fence(SeqCst);
     wr32(va + O_READY as u64, 1);
     let mut loops = 0u32;
+    let mut rest = drv::Rest::with(true, 20, 500);
     // When the mouse last sent a byte.
     let mut last = 0u64;
     loop {
@@ -125,17 +126,20 @@ fn main() -> i32 {
             (k, mouse) = bring_up();
             ring.describe(k, mouse.as_ref());
             wr32(va + O_ACK as u64, seen);
+            rest.reset();
             say("[ ok ] resume: PS/2 controller back");
         }
         // Up to 12 scancodes per ring entry, one movement; all in arrival order.
         let mut buf = [0u8; 12];
         let mut n = 0;
+        let mut news = false;
         while !ring.full() {
             let s = status();
             if s == 0xFF || s & 1 == 0 { break; }
             let of_mouse = s & 0x20 != 0;
             if n > 0 && of_mouse { ring.push(ROLE_KEYBOARD, &buf[..n]); n = 0; if ring.full() { break; } }
             let Some(b) = drv::pio_read(DATA, 1) else { break };
+            news = true;
             if of_mouse {
                 // The bytes of one packet follow each other at once: after a pause this one starts another.
                 let now = uptime_ms();
@@ -152,7 +156,7 @@ fn main() -> i32 {
         if n > 0 { ring.push(ROLE_KEYBOARD, &buf[..n]); }
         loops = loops.wrapping_add(1);
         if loops % 64 == 0 { wr32(va + O_HEARTBEAT as u64, loops); }
-        // IRQ1 and IRQ12 cut this short.
-        sleep(20);
+        // IRQ1 and IRQ12 cut this short. Until one was seen to do so, it looks 50 times a second.
+        if ring.full() { sleep(20); } else { rest.pass(news, false); }
     }
 }

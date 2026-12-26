@@ -188,6 +188,8 @@ struct Task {
     call_at: u64,
     /// Bytes a process moved with its data calls (`Io`); on the group leader.
     io: [u64; 4],
+    /// How often it was woken from a wait: in the ten seconds that are being counted, and in those before.
+    wakes: (u32, u32),
 }
 
 /// What a signal frame on the user stack holds: the whole saved frame.
@@ -221,6 +223,9 @@ struct Sched {
     /// Accounts whose session is parked in the background (fast user switching): their programs get
     /// 1/`PARKED_SHARE_DIV` of their CPU weight. `u32::MAX`: unused.
     parked: [u32; 4],
+    /// Wake-ups (`power wakes`): the tick the count began, how many ticks the one shown took, and for each processor its
+    /// count so far and what is shown.
+    wakes_from: u64, wakes_over: u64, awake: [(u64, u64); MAXCPU],
     /// Children that ended and were cleared away before their parent collected them: (parent, pid, code). A
     /// `wait` still finds them, as long as the parent lives.
     exits: Vec<(u32, u32, i64)>,
@@ -231,7 +236,7 @@ static SCHED: crate::klock::Mutex<Sched> = crate::klock::sched(Sched {
     rt_credit: [RT_FULL; MAXCPU], rt_spent: [false; MAXCPU], vclock: [0; MAXCPU], aged: [u64::MAX; MAXCPU], charged: [0; MAXCPU], charged_tsc: [0; MAXCPU], share_now: [(u64::MAX, 0, 1, 1); MAXCPU],
     next_wake: 0, child_wait: false,
     shares: [(u32::MAX, 0); 16],
-    parked: [u32::MAX; 4],
+    parked: [u32::MAX; 4], wakes_from: 0, wakes_over: 0, awake: [(0, 0); MAXCPU],
     exits: Vec::new(),
 });
 /// Exit records kept per parent at most; a parent that never collects loses the oldest first.
@@ -389,7 +394,7 @@ fn text(b: &[u8; 16]) -> String { String::from_utf8_lossy(&b[..b.iter().position
 
 fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
     Task { pid, uid, name: fixed(name), user: fixed(user), ruid: uid, suid: uid, ruser: fixed(user), suser: fixed(user), state: State::Ready, rsp: 0, cr3: paging::kernel_root(), kstack_top: 0,
-        kstack: None, space: None, thread: false, out: [0; OUT], head: 0, tail: 0, ended: (0, 0), ticks: 0, part: 0, io: [0; 4], started: TICKS.load(Ordering::Relaxed), code: 0,
+        kstack: None, space: None, thread: false, out: [0; OUT], head: 0, tail: 0, ended: (0, 0), ticks: 0, part: 0, io: [0; 4], wakes: (0, 0), started: TICKS.load(Ordering::Relaxed), code: 0,
         fault: (0, 0, 0), fault_ctx: (0, 0), fault_regs: [0; 15], image: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
         nice: 0, vrun: 0, boost: 0, app: false, appname: [0; 16], agent: false,
         parent: 0, group: pid, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, mem_limit: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),

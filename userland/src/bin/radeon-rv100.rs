@@ -68,7 +68,8 @@ fn main() -> i32 {
     Line::new().s("[ ok ] radeon-rv100: 1280x800 BGRX scanout on QEMU RV100").say();
     loop {
         match drv::damage() {
-            Damage::Nothing => sleep(10),
+            // The kernel wakes the driver after each frame.
+            Damage::Nothing => sleep(500),
             Damage::Rect(x0, y0, x1, y1) => copy_rect(screen, vram, (x0, y0, x1, y1)),
             Damage::Reset => {
                 mode(regs);

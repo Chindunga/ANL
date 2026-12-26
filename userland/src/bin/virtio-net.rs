@@ -237,7 +237,7 @@ fn main() -> i32 {
     wr32(m(O_READY), 1);
     Line::new().s("virtio-net: ready, ").u(net.rx.size as u64).s(" receive and ").u(net.tx.size as u64).s(" transmit buffers, ")
         .s(if net.msix { "MSI-X" } else if dev.interrupts() { "INTx" } else { "polled" }).say();
-    let mut rest = drv::Rest::new(&dev, 1, 50);
+    let mut rest = drv::Rest::new(&dev, 1, 250);
     let (mut idle, mut loops, mut news) = (0u32, 0u32, false);
     let mut f = [0u8; 1514];
     drv::pm_take();

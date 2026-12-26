@@ -121,7 +121,7 @@ fn main() -> i32 {
     wr32(mb + O_ACK as u64, epoch);
     wr32(mb + O_READY as u64, 1);
     let (mut idle, mut loops, mut asked) = (0u32, 0u32, 0u32);
-    let mut rest = drv::Rest::new(&dev, 1, 50);
+    let mut rest = drv::Rest::new(&dev, 1, 250);
     let mut news = false;
     let m = |o: usize| mb + o as u64;
     drv::pm_take();

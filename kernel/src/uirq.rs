@@ -155,18 +155,32 @@ fn setup(pid: u32, dev: &pci::Dev, bars: &[(u64, u64, bool); 6]) -> Armed {
         }
     }
     let line = dev.irq;
-    if (1..16).contains(&line) && RESERVED_LINES & (1 << line) == 0 {
-        if let Some(slot) = LINE_PID[line as usize].iter().find(|s| s.compare_exchange(0, pid, Relaxed, Relaxed).is_ok()) {
-            let _ = slot;
-            // INTx on: clear the disable bit the kernel set at launch.
-            let c = pci::read32(b, d, f, 0x04);
-            pci::write32(b, d, f, 0x04, (c & 0xFFFF) & !0x400);
-            LINE_OWNED.fetch_or(1 << line, Relaxed);
-            set_mask(line, false);
-            a.mode = Mode::Intx(line);
-        }
-    }
+    if take_line(pid, line, || {
+        // INTx on: clear the disable bit the kernel set at launch.
+        let c = pci::read32(b, d, f, 0x04);
+        pci::write32(b, d, f, 0x04, (c & 0xFFFF) & !0x400);
+    }) { a.mode = Mode::Intx(line); }
     a
+}
+/// Takes PIC line `line` for the driver `pid`, if it is one a driver may have; `on` lets the device raise it.
+fn take_line(pid: u32, line: u8, on: impl FnOnce()) -> bool {
+    if !(1..16).contains(&line) || RESERVED_LINES & (1 << line) != 0 { return false; }
+    if !LINE_PID[line as usize].iter().any(|s| s.compare_exchange(0, pid, Relaxed, Relaxed).is_ok()) { return false; }
+    on();
+    LINE_OWNED.fetch_or(1 << line, Relaxed);
+    set_mask(line, false);
+    true
+}
+/// The fixed line of a device that is no PCI function (the second serial port), whose made-up address is `dev`.
+pub fn arm_fixed(pid: u32, dev: (u8, u8, u8), line: u8) -> Irq {
+    let mode = if take_line(pid, line, || {}) { Mode::Intx(line) } else { Mode::None };
+    Irq { pid, dev: Some(dev), armed: Armed { mode, ..Armed::NONE } }
+}
+/// After wake from sleep, for such a device: the PIC forgot the line.
+pub fn rearm_fixed(a: &Armed) {
+    let Mode::Intx(l) = a.mode else { return };
+    LINE_HELD.fetch_and(!(1 << l), Relaxed);
+    set_mask(l, false);
 }
 
 fn program_msi(b: u8, d: u8, f: u8, p: u8, m: &Message) {

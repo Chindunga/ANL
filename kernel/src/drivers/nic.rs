@@ -58,8 +58,11 @@ impl UserNic {
             let len = r32(slot, 0) as usize;
             let pkt = (14..=MAX_FRAME).contains(&len).then(|| mmio::bytes(slot, 8, len));
             w32(b, O_RX_CONS, cons.wrapping_add(1));
-            Some(pkt)
-        }).flatten().flatten();
+            Some((pkt, prod.wrapping_sub(cons) == SLOTS))
+        }).flatten();
+        let (p, was_full) = p?;
+        // The driver left frames in the adapter for want of room, and sleeps: nothing else tells it to go on.
+        if was_full { if let Some(pid) = crate::udrv::nic_pid() { crate::proc::nudge(pid); } }
         if p.is_some() { self.rx_packets += 1; }
         p
     }

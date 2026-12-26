@@ -269,6 +269,23 @@ pub fn calibrate() -> u32 {
     per
 }
 
+/// Application processors that stopped their timer: they have nothing to run.
+static TIMER_OFF: [AtomicBool; MAXCPU] = [const { AtomicBool::new(false) }; MAXCPU];
+pub fn timer_off(cpu: usize) -> bool { TIMER_OFF.get(cpu).is_some_and(|t| t.load(Ordering::Acquire)) }
+/// Stops the timer of `cpu`, the processor this runs on (interrupts off). A processor with nothing to do then sleeps until
+/// someone has work for it ([`resched`]), instead of looking for some 100 times a second.
+pub fn stop_timer(cpu: usize) {
+    if TIMER_COUNT.load(Ordering::Relaxed) == 0 || timer_off(cpu) { return; }
+    lapic_write(0x380, 0);
+    TIMER_OFF[cpu].store(true, Ordering::Release);
+}
+/// Starts it again before a task runs there: time slices end with it.
+pub fn start_timer(cpu: usize) {
+    if !timer_off(cpu) { return; }
+    TIMER_OFF[cpu].store(false, Ordering::Release);
+    lapic_write(0x380, TIMER_COUNT.load(Ordering::Relaxed));
+}
+
 fn wait_ticks(n: u64) {
     let t = TICKS.load(Ordering::SeqCst);
     while TICKS.load(Ordering::SeqCst) < t + n { core::hint::spin_loop(); }
@@ -343,12 +360,16 @@ extern "sysv64" fn ap_entry(cpu: u64) -> ! {
     GUARDS[cpu].store(crate::arch::guards_in_force(), Ordering::SeqCst);
     crate::arch::gdt::init_cpu(cpu);
     crate::arch::idt::load();
+    TIMER_OFF[cpu].store(false, Ordering::Release);
     lapic_enable(true);
     crate::proc::register_idle(cpu);
     STARTED[cpu].store(true, Ordering::SeqCst);
     ONLINE.fetch_add(1, Ordering::SeqCst);
     loop {
-        if crate::proc::parking() { x86_64::instructions::interrupts::disable(); crate::proc::parked(cpu); loop { x86_64::instructions::hlt(); } }
+        // Interrupts are off from the look to the halt: one that says "park" in between ends the halt. No tick would.
+        x86_64::instructions::interrupts::disable();
+        if crate::proc::parking() { crate::proc::parked(cpu); loop { x86_64::instructions::hlt(); } }
         x86_64::instructions::interrupts::enable_and_hlt();
+        crate::proc::awake(cpu);
     }
 }

@@ -20,6 +20,8 @@ use aurora_userland::*;
 entry!(main);
 
 // virtio PCI capability types and device status bits.
+/// How often the displays are looked at (hot plug), in ms.
+const LOOK_MS: u64 = 250;
 const CAP_COMMON: u32 = 1;
 const CAP_NOTIFY: u32 = 2;
 const CAP_DEVICE: u32 = 4;
@@ -873,13 +875,14 @@ fn main() -> i32 {
     loop {
         // Display hot plug, four times a second (the control queue is polled; so is the event register).
         if uptime_ms() >= next_look {
-            next_look = uptime_ms() + 250;
+            next_look = uptime_ms() + LOOK_MS;
             g.hot_plug();
             g.answers();
         }
         // Rectangle by rectangle: a frame that changed a corner and the clock sends two small updates.
         match drv::damage_next() {
-            Damage::Nothing => sleep(10),
+            // The kernel wakes the driver after each frame; otherwise it sleeps until the next look at the displays.
+            Damage::Nothing => sleep(next_look.saturating_sub(uptime_ms()).max(1)),
             Damage::Reset => {
                 if let Err(e) = bring_up(&mut g, notify, mul, false) { return fail(e); }
             }

@@ -2551,6 +2551,16 @@ def process_smoke():
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
         q.run("become admin " + ADMIN_PIN, r"signed in as admin"); time.sleep(1.5)
         if not slow_exit("3 processors"): raise RuntimeError("no processor ever came near a stack in use: the test shows nothing")
+        # What keeps an idle machine awake: with nothing to run the other processors sleep without a timer, and no program
+        # looks for work many times a second. The counts are of whole stretches of ten seconds: the second is all idle.
+        time.sleep(21)
+        n = q.mark(); q.run("power wakes", r"out: +\d+\.\d +all programs"); time.sleep(1)
+        rates = re.findall(r"out: +(\d+)\.\d +(CPU \d+|all programs|[\w-]+ \(pid \d+\))", log()[n:])
+        print("  wake-ups a second, idle: " + ", ".join(f"{who} {r}" for r, who in rates[:12]))
+        for r, who in rates:
+            most = {"CPU 0": 200, "all programs": 100}.get(who, 120 if who.startswith("CPU") else 15)
+            if int(r) > most: failures.append(f"idle: {who} wakes {r} times a second (at most {most})")
+        if len([1 for _, who in rates if who.startswith("CPU")]) != 3: failures.append("power wakes: not every processor is listed")
     finally:
         q.quit()
 

@@ -75,6 +75,6 @@ fn main() -> i32 {
         }
         wr32(m(O_TX_CONS), cons);
         wr32(m(O_STATUS), status());
-        if work { idle = 0; } else if idle < 50 { idle += 1; yield_now(); } else { sleep(20); }
+        if work { idle = 0; } else if idle < 50 { idle += 1; yield_now(); } else { sleep(500); } // (the kernel wakes it when it has something to print)
     }
 }

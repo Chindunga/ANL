@@ -417,7 +417,7 @@ held in a sorted table and resolved by binary search; dispatch is a single
 | `0x71` | `drives` | `lsblk` | - | every disk: SATA, NVMe, IDE, USB |
 | `0x72` | `usb` | `lsusb` | - | USB controllers and attached devices |
 | `0x73` | `net` | `ip` | `[ping\|dns\|udp\|get\|serve ...]` | interface and DHCP lease; `net ping <ip>`, `net dns <name>`, `net udp <ip> <port> <text>`, `net get <ip> <port> <path>`; `net serve [port\|stop]` serves `/public` read-only over HTTP (admin only) |
-| `0x74` | `power` | `poweroff` | `[off\|sleep [s]\|schedule\|status]` | `power` / `power off`: sync and power off (S5, admin only). `power sleep 30`: suspend to RAM (S3) and wake on the RTC alarm 30 s later (any user). `power schedule sleep 23:00 wake 07:00`: daily schedule in `/etc/aura/power` (admin only; `power schedule off` removes it). `power status`: S3 support and sleep history |
+| `0x74` | `power` | `poweroff` | `[off\|sleep [s]\|schedule\|status\|wakes]` | `power` / `power off`: sync and power off (S5, admin only). `power sleep 30`: suspend to RAM (S3) and wake on the RTC alarm 30 s later (any user). `power schedule sleep 23:00 wake 07:00`: daily schedule in `/etc/aura/power` (admin only; `power schedule off` removes it). `power status`: S3 support and sleep history |
 | `0x75` | `cpu` | `lscpu` | - | processor model, features and cores |
 | `0x76` | `check` | `fsck` | `[repair \| files [folder] \| salvage <file>]` | verify the volume and its journal, and every disk under /media you may use; `repair` fixes what it can (admin); `files` reads all files and names damaged ones; `salvage` makes one readable again |
 | `0x77` | `eject` | `umount` | `<volume>` | sync and detach a disk under /media |
@@ -434,7 +434,8 @@ held in a sorted table and resolved by binary search; dispatch is a single
   slot at `0x4000_0000_0000`, so one program cannot see another's memory.
 - `run <program>` loads a static ELF from `/bin` (read with your own
   permissions), maps it with a 64 KiB stack and starts it in ring 3. The timer
-  preempts every 10 ms (round robin, per-CPU local APIC timer) and switches CR3
+  preempts every 10 ms (round robin, per-CPU local APIC timer, which an idle CPU
+  turns off) and switches CR3
   and the TSS stack. `tasks` shows which CPU each program is on.
 - A fault in a program (page fault, protection fault, invalid opcode, divide)
   ends only that program; the kernel reports it and carries on.

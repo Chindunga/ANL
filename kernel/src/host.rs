@@ -332,6 +332,7 @@ impl Host for Kernel {
         Ok(String::from("checking the drivers' suspend and resume (no sleep); see `power status`"))
     }
     fn power_status(&self) -> Vec<String> { power::status(self.hw.acpi.as_ref()) }
+    fn power_wakes(&self, uid: u32, admin: bool) -> Vec<String> { proc::wakes_report(uid, admin) }
     fn keyboard(&mut self, name: Option<&str>) -> Result<String, String> {
         use aurora_gfx::intl::layout::Layout;
         if let Some(n) = name {

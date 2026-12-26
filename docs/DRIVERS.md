@@ -172,12 +172,15 @@ Which drivers use them:
 
 | Driver | Interrupt in QEMU | Turned on in the device | Idle behaviour |
 |---|---|---|---|
-| xHCI | MSI-X | IMAN.IE and USBCMD.INTE; IOC on transfer TRBs | sleeps 100 ms once the interrupt has been seen to work, else polls every tick |
+| xHCI | MSI-X | IMAN.IE and USBCMD.INTE; IOC on transfer TRBs | sleeps 250 ms once the interrupt has been seen to work, else polls every tick |
 | EHCI, UHCI | INTx | USBINTR; IOC on interrupt-transfer descriptors | the same |
-| e1000 | INTx | IMS: received frames, link changes | sleeps 50 ms once proven; the kernel also wakes it for each frame it queues |
+| e1000 | INTx | IMS: received frames, link changes | sleeps 250 ms once proven; the kernel also wakes it for each frame it queues, and when there is room again for frames after its mailbox was full |
 | AHCI, NVMe | MSI, MSI-X | not turned on | sleep 500 ms; the kernel wakes them for each request |
-| HD Audio | MSI | not turned on | unchanged (100 ms) |
-| PS/2 | IRQ 1, 12 | yes | woken by its interrupts |
+| HD Audio | MSI | not turned on | sleeps 500 ms; the kernel wakes it for each request |
+| PS/2 | IRQ 1, 12 | yes | sleeps 500 ms once an interrupt was seen to wake it, else looks every 20 ms |
+| Second serial port | IRQ 3 | IER: received bytes | sleeps 500 ms once proven, else looks every tick (also in loopback, which cuts the interrupt off) |
+| Printer port | none | - | sleeps 500 ms; the kernel wakes it when there is something to print |
+| virtio-gpu, Radeon | - | - | the kernel wakes it after each frame; virtio-gpu looks for displays that came or went every 250 ms |
 
 "Seen to work" (`drv::Rest`): a sleep that ended before its last timer tick, followed by news from the device.
 Until then the driver keeps polling as before, so a machine whose interrupt routing does not work only loses

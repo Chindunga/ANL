@@ -136,6 +136,8 @@ pub trait Host {
     fn version(&self) -> &'static str { "0.0.0" }
     /// Sleep support and history, for `power status`.
     fn power_status(&self) -> Vec<String> { Vec::new() }
+    /// What woke the processors and which programs woke, for `power wakes`.
+    fn power_wakes(&self, _uid: u32, _admin: bool) -> Vec<String> { Vec::new() }
     /// The power daemon's state, settings, hooks and assertions, for `pmset -g`.
     fn power_report(&self) -> Vec<String> { Vec::new() }
     /// Checks a power setting and passes it to the power daemon; returns the key's canonical name.
@@ -2119,6 +2121,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     }
                 }
                 Some("status") => out.extend(self.host.power_status()),
+                Some("wakes") => out.extend(self.host.power_wakes(self.me.uid, self.me.admin)),
                 Some("check") => {
                     if !self.me.admin { out.push(err(name, "only the admin can check the drivers' suspend and resume")); return; }
                     match self.host.power_check() { Ok(m) => out.push(format!("{}{}", style::OK, m)), Err(e) => out.push(err(name, e)) }

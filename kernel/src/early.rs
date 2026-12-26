@@ -184,6 +184,7 @@ pub(crate) mod harden_selftest {
             "wedge-cpu" => {
                 if crate::smp::online() < 2 { crate::serial::write_line("kselftest: wedge-cpu needs two CPUs"); return; }
                 crate::watchdog::WEDGE_AP.store(400, core::sync::atomic::Ordering::Relaxed);
+                crate::smp::resched(1); // (its timer may be off)
                 return;
             }
             // The other processors take no timer interrupts for 40 s, or until the next call: programs there must

@@ -148,6 +148,18 @@ A time slice still ends with the CPU's own timer interrupt. If a CPU has had no 
 
 **One processor on a kernel stack.** A processor that switches to another task finishes the handler on the stack of the task it leaves, with the scheduler's lock already released. Until 2026-12-25 another processor could pick that task meanwhile and handle its next call on the same stack, over the frames the first one still returned through. That stopped the kernel with a general protection fault now and then, mostly at the start, when CPU 0 is lent to the file servers. Each processor now notes the task it leaves, the entry stubs clear the note once they are on the new stack, and `run` waits for it (see KERNEL-INVARIANTS.md). `kselftest slow-exit` makes the way out take 3 ms, has the other processors prefer just such a task, and looks for foreign writes on the old stack: 5 in 1,811 switches before, none since. The process suite runs it.
 
+### Idle processors
+
+An application processor that found nothing to run in a whole tick stops its own timer (`smp::stop_timer`) and halts until another processor has work for it. Before, each one looked 100 times a second for as long as the machine ran. The timer starts again before a task runs there, as time slices end with it. Three things follow from it:
+
+- Whoever makes a task ready already sends an idle processor a reschedule interrupt (`kick_idle`). What that misses (a request that found the scheduler's lock taken, a task that was held back for some ticks) CPU 0's clock finds at its next tick (`late_cpus`).
+- The watchdog no longer takes a silent idle processor for a dead one. It reports one that was told of work and did not answer for 3 s.
+- Before the machine sleeps, every processor is told to park by an interrupt, and looks for that with interrupts off before it halts.
+
+CPU 0 keeps its clock, 100 ticks a second: the time of day, timeouts and the kernel's own loop hang on it.
+
+`power wakes` shows how often each processor came out of its halt and each program out of a wait, over the last ten seconds ([POWER.md](POWER.md#what-wakes-an-idle-machine)).
+
 ### Timers and wake-ups
 
 The scheduler keeps the earliest timeout of any sleeping or waiting task (`sleep`, `msg_recv`, `futex`) and scans the task table for expired timeouts only once that time has passed; a task registers its timeout when it blocks. Child waits are checked only while some task waits for a child. When a task becomes ready outside a scheduler pass (a message, a futex wake, a signal, a finished child, a completed spawn or memory request, a new thread), idle application processors that could run it get a reschedule interrupt (vector 0xFC) and switch to it at once instead of at their next 10 ms tick. CPU 0 gets one only while the kernel task dozes there and a program could use it.
@@ -1008,7 +1020,7 @@ get their own domains like the other user-mode drivers.
   asks for, and sets the controller and codec up again with the same code as an S3
   resume.
 - QEMU's HD Audio has no PM capability, so in QEMU it stays on (`[info] pm: HD Audio 00:07.0 has no PCI power management capability; it stays on`) and that path is untested. The boot policy is tested with an igb NIC, which has no AuroraOS driver.
-- CPUs run `hlt` (C1) when idle. Deeper C-states need the `_CST` objects in AML.
+- CPUs run `hlt` (C1) when idle, all but CPU 0 without a timer (see [Idle processors](#idle-processors)). Deeper C-states need the `_CST` objects in AML.
 
 `power status` shows the idle policy, the sound card's state and count of suspends, the
 suspended devices, and the IOMMU's domains.

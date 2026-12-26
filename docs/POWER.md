@@ -193,6 +193,39 @@ their events, a method that tries to write, and a lid that closes and puts the m
 random AML, the
 telemetry records (unreadable devices flagged, not invented) and mAh batteries.
 
+## What wakes an idle machine
+
+A processor that halts saves power until something wakes it. `power wakes` in the Terminal shows what did, over the last ten
+seconds: each processor, and each program that came out of a wait. An administrator sees every program; others see
+their own, and the rest as one line.
+
+Measured in QEMU with three processors, the desktop at rest with a Terminal open, a USB keyboard and an EHCI and a UHCI controller
+with nothing plugged in (2026-12-26; host use is of one of its processors, two runs each):
+
+| | Before | Now |
+|---|---|---|
+| All programs, wake-ups a second | 386 | 67 |
+| Processors 1 and 2, each | 170 | 70 |
+| Processor 0 (its clock is 100 of them) | 99 | 99 |
+| What QEMU uses of a host processor | 32 to 35 % | 22 % |
+
+What changed:
+
+- **Processors without work have no timer** ([KERNEL.md](KERNEL.md#idle-processors)).
+- **Drivers whose device is at rest.** A driver looks at its device often until it has seen the interrupt work, since on some machines it
+  never comes. A controller with nothing plugged in, or a keyboard nobody touches, never proved it, so EHCI, UHCI and PS/2 looked 50 to 100 times a
+  second for good. After two seconds without news a driver now looks ten times a second (`drv::Rest`). If the
+  interrupt does not work, the first key after a pause is up to 0.1 s late; if it does, nothing is.
+- **Drivers the kernel wakes anyway** (sound, the printer port, the display, the second serial port) sleep half a second instead of 20 to 100 ms.
+- **`netd`** looks twice a second when nothing has moved for five seconds and neither a radio nor a VPN is on; a frame or a request wakes it at once.
+- **`agentd`** waits for a message or a connection instead of looking for one.
+
+The QEMU `process` suite fails if an idle machine goes back above 100 wake-ups a second for all programs, 15 for one, or 120 for a processor
+other than the first.
+
+Still to come: the first processor's clock (100 ticks a second), an open app's `tick` (ten times a second), and the disk drivers and
+`initd` (once or twice a second).
+
 ## Not done
 
 - Driver contracts for EHCI, UHCI, PS/2, the legacy ports and the display drivers: these are still quiesced and

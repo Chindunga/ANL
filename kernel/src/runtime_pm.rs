@@ -10,8 +10,8 @@
 //! host parts) to D3hot, the HD Audio controller after [`HDA_IDLE_MS`] without sound. It comes back to D0
 //! (with the controller and codec set up again) when the Player opens a file, whoever decided.
 //!
-//! CPU idle: every CPU halts (`hlt`, C1) when it has nothing to run; deeper C-states need MWAIT hints from the
-//! ACPI `_CST` objects, which take an AML interpreter.
+//! CPU idle: every CPU halts (`hlt`, C1) when it has nothing to run, all but CPU 0 without a timer; deeper
+//! C-states need MWAIT hints from the ACPI `_CST` objects, which take an AML interpreter.
 use crate::drivers::pci::Dev;
 use alloc::format;
 use alloc::string::String;

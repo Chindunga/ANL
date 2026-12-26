@@ -516,6 +516,6 @@ fn main() -> i32 {
         // Commands are rare and the kernel wakes the driver out of its sleep when it posts one (or raises the
         // epoch), so it sleeps long: the media decoder needs the CPU more than this loop does. A wake that
         // races with going to sleep costs one sleep at most.
-        if work { idle = 0; } else if idle < 64 { idle += 1; yield_now(); } else { sleep(100); }
+        if work { idle = 0; } else if idle < 64 { idle += 1; yield_now(); } else { sleep(500); }
     }
 }

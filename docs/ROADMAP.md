@@ -548,7 +548,7 @@ System-level priorities are:
 - [x] Evaluate advanced networking such as VPN support and network isolation. (WireGuard carries programs' connections, listeners and names, judged by the firewall, `vpn` suite; per-app hosts and ports. Open: several peers, proxies, network namespaces.)
 - [ ] Add advanced desktop workflows and customization.
 - [ ] Expand localization and application ecosystem.
-- [ ] Continue power efficiency work.
+- [ ] Continue power efficiency work. (Idle processors without a timer and drivers that rest: [POWER.md](POWER.md#what-wakes-an-idle-machine). Open: the first processor's clock, `_CST`.)
 ### Acceptance criteria
 - Optimizations demonstrate measurable improvement without weakening correctness.
 - New hardware and advanced features have documented support and test coverage.

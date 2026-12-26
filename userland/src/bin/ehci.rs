@@ -328,7 +328,7 @@ fn bring_up(base: u64, dma: Dma) -> Result<Bus<Ehci>, Dma> {
 fn main() -> i32 {
     heap_init();
     let Some(dev) = drv::dev() else { return 1 };
-    let mut rest = drv::Rest::new(&dev, 5, 100);
+    let mut rest = drv::Rest::new(&dev, 5, 250);
     let Some(base) = drv::map_bar(0) else { return 2 };
     let Some(mut dma) = Dma::new(DMA_PAGES) else { return 3 };
     let Some(mut boxes) = Boxes::register(&mut dma, sysabi::usb::KIND_EHCI) else { return 4 };

@@ -78,6 +78,7 @@ pub const LPT_BDF: (u8, u8, u8) = (0xFF, 0xFE, 0);
 pub const COM2_BDF: (u8, u8, u8) = (0xFF, 0xFD, 0);
 pub const LPT_PORT: u64 = 0x378;
 pub const COM2_PORT: u64 = 0x2F8;
+const COM2_LINE: u8 = 3;
 /// The PS/2 driver's pid, for the IRQ1/IRQ12 handlers (0: none).
 static PS2_PID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
@@ -397,8 +398,9 @@ pub fn usb_with<R>(bdf: (u8, u8, u8), f: impl FnOnce(u64, u64, u32) -> R) -> Opt
 pub fn rearm_irqs() {
     let list: Vec<(u32, pci::Dev)> = LIST.lock().iter().filter(|d| d.pid != 0).map(|d| (d.pid, d.dev.clone())).collect();
     for (pid, dev) in list {
-        let g = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == pid && !g.ps2 && !g.chr).map(|g| (g.bars, g.irqs.armed())));
-        let Some((bars, a)) = g else { continue };
+        let g = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == pid && !g.ps2).map(|g| (g.bars, g.irqs.armed(), g.chr)));
+        let Some((bars, a, chr)) = g else { continue };
+        if chr { crate::uirq::rearm_fixed(&a); continue; }
         crate::uirq::rearm(pid, &dev, &bars, &a);
         // Setting the messages up again also switched them on: a stormed device's stay off, for good or for now.
         let held = STORMS.lock().held(pid);
@@ -875,11 +877,12 @@ impl Drivers {
         }
         let bdf = (d.dev.bus, d.dev.dev, d.dev.func);
         if bdf == LPT_BDF || bdf == COM2_BDF {
-            // No PCI function, no DMA by the device, no interrupt (the driver polls): the grant is eight ports.
+            // No PCI function, no DMA by the device: the grant is eight ports, and the serial port's interrupt. (A printer
+            // port has nothing to say by itself.)
             let mut bars = [(0u64, 0u64, false); 6];
             bars[0] = (if bdf == LPT_BDF { LPT_PORT } else { COM2_PORT }, 8, false);
             let g = Grant { pid, bus: bdf.0, dev: bdf.1, func: bdf.2, vendor: 0, device: 0, irq: 0, bars, display: false, nic: false, mailbox: None,
-                blk: false, snd: false, usb: false, usb_box: None, ps2: false, chr: true, sensor: false, irqs: crate::uirq::Irq::none(crate::uirq::Armed::NONE), probe_base: None };
+                blk: false, snd: false, usb: false, usb_box: None, ps2: false, chr: true, sensor: false, irqs: if bdf == COM2_BDF { crate::uirq::arm_fixed(pid, bdf, COM2_LINE) } else { crate::uirq::Irq::none(crate::uirq::Armed::NONE) }, probe_base: None };
             without_interrupts(|| GRANTS.lock().push(g));
             proc::release(pid);
             d.pid = pid;
@@ -1277,7 +1280,10 @@ pub fn recover_blk(bdf: (u8, u8, u8)) -> bool {
 }
 
 /// After wake from sleep: display drivers set their device up again.
-pub fn resume() { without_interrupts(|| { let mut s = SCREEN.lock(); s.reset = true; s.damage = Some((0, 0, s.w, s.h)); s.regions.add_full(); }) }
+pub fn resume() {
+    let owner = without_interrupts(|| { let mut s = SCREEN.lock(); s.reset = true; s.damage = Some((0, 0, s.w, s.h)); s.regions.add_full(); s.owner });
+    if owner != 0 { proc::nudge(owner); }
+}
 
 // ---- The driver power contract (`drv_pm`, ABI 1.20; states and deadlines in `aurora_drvpack::sleep`).
 

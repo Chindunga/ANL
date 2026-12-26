@@ -1403,7 +1403,7 @@ suite writes each run to `target/perf-latest.txt` and compares it with `docs/evi
 | VPN and network isolation | WireGuard carries what programs do on the network (2026-12-25): connections, listeners and name look-ups for the networks in `AllowedIPs`, IPv4 and IPv6, with the firewall judging the packets inside the tunnel; it survives a restart of netd and can come up at every start ([KERNEL.md](KERNEL.md), `vpn` suite against boringtun). Isolation: `network` permission, the hosts an app may reach, and the firewall. No proxies, network namespaces or several peers |
 | Desktop workflows and customization | §11.3 features only |
 | Localization and app ecosystem | §11.4 and §12 |
-| Power efficiency | powerd phases 8 and 11 (dark wake, device runtime power) |
+| Power efficiency | powerd phases 8 and 11 (dark wake, device runtime power). An idle machine is woken by its programs 67 times a second instead of 386, and idle processors but the first have no timer; `power wakes` shows it and the `process` suite holds it there ([POWER.md](POWER.md#what-wakes-an-idle-machine)). Open: the first processor's clock, deeper C-states |
 | Regressions tracked over time | `perf-compare.py` reports every process-suite run against the baseline, and every main-suite run's network numbers against theirs (reported, not enforced: QEMU timing varies with the host). Until 2026-12-23 only the boot time reached the comparison (a moved log mark); fewer than 20 perfbase lines now fail the suite |
 
 Found and fixed with `perfbase`: memory requests, spawn and every call to the system service waited for the

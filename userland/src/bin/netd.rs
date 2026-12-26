@@ -37,6 +37,10 @@ static ALLOC: GrowHeap = GrowHeap::new(1 << 20, 16 << 20);
 const STACK_BYTES: usize = 512 << 10;
 /// Longest sleep between polls when smoltcp has no timer due sooner.
 const IDLE_MS: u64 = 50;
+/// The same on a network where nothing moved for [`QUIET_AFTER_MS`]: what netd times itself (router solicitations,
+/// leases, address checks) may come that late then. The radio and a VPN tunnel keep the short one.
+const QUIET_MS: u64 = 500;
+const QUIET_AFTER_MS: u64 = 5_000;
 /// What a frame grows by over the radio (the air header, the 802.11 header, LLC/SNAP and CCMP).
 const AIR_EXTRA: usize = 52;
 /// The packet size smoltcp is given for links of `mtu`. It fills IPv4 fragments to the brim, but every one of them
@@ -1810,6 +1814,7 @@ extern "C" fn run() -> ! {
         apps: Vec::new(), next_sock: 1, mac, ll6: ndp::link_local(mac), nets6: ndp::Nets::default(), checks6: ndp::Checks::default(), router6: None, dhcp6: dhcp6::Client::new(mac), want6: dhcp6::Want::Nothing, dhcp6_sock: None, rs_sent: 0, rs_at: 0, ra_seen: false };
     net.v6_addrs();
     put!(state, ipc::STATE_READY);
+    let (mut moved, mut moved_at) = ((0, 0, 0), uptime_ms());
     loop {
         net.poll();
         net.v6_step();
@@ -1820,7 +1825,10 @@ extern "C" fn run() -> ! {
         net.poll();
         net.publish();
         if STOP.load(Ordering::Relaxed) { net.leave(); exit(0); }
-        let delay = net.delay(IDLE_MS);
+        let at = (get!(rx_rd), get!(tx_wr), done);
+        if at != moved { (moved, moved_at) = (at, uptime_ms()); }
+        let quiet = net.rings.radio.is_none() && net.vpn.is_none() && uptime_ms() - moved_at > QUIET_AFTER_MS;
+        let delay = net.delay(if quiet { QUIET_MS } else { IDLE_MS });
         // A connection waiting for a file or with data still to send is looked at again soon.
         let busy = net.serve.as_ref().is_some_and(|s| s.conns.iter().any(|c| c.waiting.is_some() || (c.sent < c.out.len())))
             || net.apps.iter().any(|a| a.closing.is_some());

@@ -315,7 +315,7 @@ fn bring_up(io: u16, dma: Dma) -> Result<Bus<Uhci>, Dma> {
 fn main() -> i32 {
     heap_init();
     let Some(dev) = drv::dev() else { return 1 };
-    let mut rest = drv::Rest::new(&dev, 5, 100);
+    let mut rest = drv::Rest::new(&dev, 5, 250);
     let Some(bar) = dev.bars.iter().find(|b| !b.mem && b.len >= 0x20 && b.base > 0 && b.base < 0x10000) else { return 2 };
     let io = bar.base as u16;
     let Some(mut dma) = Dma::new(DMA_PAGES) else { return 3 };

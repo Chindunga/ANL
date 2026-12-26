@@ -82,6 +82,7 @@ pub(crate) fn run(mut desk: Desk, con: &mut Console, media: intel_media::Topolog
         reads(con);
         memserve::pageins(&mut con.s);
         desk.draw(con);
+        crate::video::tell_driver();
         watchdog::phase(watchdog::MEDIA);
         net_between(con);
         reads(con);

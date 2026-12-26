@@ -189,7 +189,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: PKG, name: "pkg", args: "<list|search|info|inspect|install|remove|check|update|rollback|history> [name|file] [--system]", about: "package manager: signed catalogs, dependencies, bundles, updates from a server, delta updates, rollback", alias: "" },
     CallDef { id: PMSET,   name: "pmset",   args: "[-g | sleepnow [s] | <setting> <value>]", about: "power daemon: state, hooks, assertions; idle sleep and other settings (admin)", alias: "" },
     CallDef { id: POLICY_, name: "policy", args: "<app> <allow|block|ask> <permission|all>", about: "admin: system-wide permission policy for an app", alias: "" },
-    CallDef { id: POWER,   name: "power",   args: "[off|sleep [s]|schedule|status|check]", about: "power off (S5), sleep with RTC wake (S3), daily sleep schedule, driver suspend/resume check", alias: "poweroff" },
+    CallDef { id: POWER,   name: "power",   args: "[off|sleep [s]|schedule|status|wakes|check]", about: "power off (S5), sleep with RTC wake (S3), daily sleep schedule, what wakes the machine while it is idle, driver suspend/resume check", alias: "poweroff" },
     CallDef { id: PRINT,   name: "print",   args: "<file> [on <printer>|lpt] | status | printers | find | found | add|trust|remove|check <name> | cancel <job>", about: "send a text file to the printer on the parallel port", alias: "lp" },
     CallDef { id: PROGS,   name: "progs",   args: "",                about: "programs installed in /bin",              alias: "" },
     CallDef { id: PUT,     name: "put",     args: "<file> <text>",   about: "write text to a file (replaces it)",      alias: "" },

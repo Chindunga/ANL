@@ -96,6 +96,47 @@ pub fn halted() {
     HALTED.store(true, Ordering::Release);
     x86_64::instructions::interrupts::enable_and_hlt();
     HALTED.store(false, Ordering::Release);
+    awake(0);
+}
+
+/// How often each processor came out of its halt: what keeps an idle machine from saving power.
+static AWAKE: [AtomicU64; MAXCPU] = [const { AtomicU64::new(0) }; MAXCPU];
+pub fn awake(cpu: usize) { AWAKE[cpu].fetch_add(1, Ordering::Relaxed); }
+
+/// Wake-ups are counted over this many ticks, for `power wakes`.
+const WAKES_TICKS: u64 = 1000;
+
+/// CPU 0's tick: the counts of the last [`WAKES_TICKS`] are what is shown, and the next ones begin.
+fn count_wakes(s: &mut Sched, now: u64) {
+    if now.saturating_sub(s.wakes_from) < WAKES_TICKS { return; }
+    s.wakes_over = now - s.wakes_from;
+    s.wakes_from = now;
+    for (cpu, w) in s.awake.iter_mut().enumerate() { let n = AWAKE[cpu].load(Ordering::Relaxed); *w = (n, n - w.0); }
+    for t in s.tasks.iter_mut().flatten() { t.wakes = (0, t.wakes.0); }
+}
+
+/// What woke the machine in the last ten seconds: each processor from its halt, each program from its wait. How often
+/// other people's programs do is for administrators to know; here they are one line.
+pub fn wakes_report(uid: u32, admin: bool) -> Vec<String> {
+    let (over, cpus, mut rows) = without_interrupts(|| {
+        let s = SCHED.lock();
+        let rows: Vec<(u32, u32, String)> = s.tasks.iter().flatten().filter(|t| t.pid != 0 && t.wakes.1 != 0)
+            .map(|t| if admin || t.uid == uid || t.service { (t.wakes.1, t.pid, text(&t.name)) } else { (t.wakes.1, 0, String::new()) }).collect();
+        (s.wakes_over, s.awake, rows)
+    });
+    if over == 0 { return alloc::vec![String::from("  counted over ten seconds: not yet")]; }
+    let rate = |n: u64| { let t = n * 1000 / over; format!("{:>5}.{}", t / 10, t % 10) };
+    let mut v = alloc::vec![format!("\u{5}  WAKE-UPS A SECOND, over the last {} s", over / 100)];
+    for cpu in 0..smp::online().min(MAXCPU) {
+        let why = if cpu == 0 { "  (100 are the clock)" } else if smp::timer_off(cpu) { "  (asleep, no timer)" } else { "" };
+        v.push(format!("  {}  CPU {}{}", rate(cpus[cpu].1), cpu, why));
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    v.push(format!("  {}  all programs", rate(rows.iter().map(|r| r.0 as u64).sum())));
+    v.extend(rows.iter().filter(|r| r.1 != 0).map(|(n, pid, name)| format!("  {}    {} (pid {})", rate(*n as u64), name, pid)));
+    let others: u64 = rows.iter().filter(|r| r.1 == 0).map(|r| r.0 as u64).sum();
+    if others != 0 { v.push(format!("  {}    other people's programs", rate(others))); }
+    v
 }
 
 /// Whether the interrupt being handled on `cpu` stopped the kernel task at work. It may hold the heap's lock or any
@@ -434,6 +475,7 @@ pub static LOCK_MISSES: AtomicU64 = AtomicU64::new(0);
 fn resched_rust(rsp: u64) -> u64 {
     smp::eoi();
     let cpu = smp::cpu();
+    crate::watchdog::answered(cpu);
     let Some(mut lock) = sched_soon() else { return rsp };
     let s = &mut *lock;
     // CPU 0 is only woken (the kernel's doorbell); an application processor looks for the best task, which may
@@ -471,6 +513,8 @@ pub(super) fn charge(s: &mut Sched, cpu: usize) {
     let cycles = tsc.saturating_sub(core::mem::replace(&mut s.charged_tsc[cpu], tsc));
     let n = match CYCLES_PER_TICK.load(Ordering::Relaxed) {
         0 => ticks.min(100) * TICK,
+        // An idle processor without its timer: its first pass in a long while.
+        _ if ticks > 100 && s.cur[cpu] == s.idle[cpu] => ticks * TICK,
         rate => cycles.min(rate * 100) * TICK / rate,
     };
     if n == 0 { return; }
@@ -519,15 +563,22 @@ pub(super) const RT_FULL: i64 = 100 * TICK as i64;
 /// A CPU without a scheduling pass for this many ticks has lost its timer, or nearly.
 const LATE_TICKS: u64 = 3;
 
-/// CPU 0's tick stands in for the timer of a processor that runs one task while others wait for it: without a pass
-/// there, that task would keep the CPU for good.
-fn late_cpus(s: &Sched) {
+/// CPU 0's tick stands in for the timer of the other processors:
+/// - one that runs one task while others wait for it: without a pass there, that task would keep the CPU for good;
+/// - an idle one, whose timer is off. Whoever makes a task ready wakes one ([`kick_idle`]); here is what that missed (a
+///   request that found the lock taken, a task that was held back for some ticks).
+fn late_cpus(s: &mut Sched) {
     if PARKING.load(Ordering::Relaxed) { return; }
     let now = TICKS.load(Ordering::Relaxed);
     let online = smp::online().min(MAXCPU);
     for c in 1..online {
-        if s.idle[c] == usize::MAX || s.cur[c] == s.idle[c] || now.saturating_sub(s.charged[c]) < LATE_TICKS { continue; }
+        if s.idle[c] == usize::MAX { continue; }
+        let idle = s.cur[c] == s.idle[c];
+        if if idle { !smp::timer_off(c) } else { now.saturating_sub(s.charged[c]) < LATE_TICKS } { continue; }
+        // A second without a pass there is a second without work.
+        if idle && now.saturating_sub(s.charged[c]) >= 100 { s.load[c] = 0; s.load_ready[c] = true; }
         if s.tasks.iter().enumerate().any(|(i, t)| i != s.cur[c] && t.as_ref().is_some_and(|t| t.on == NONE && eligible(t, c, online > 1))) {
+            if idle { crate::watchdog::called(c); smp::resched(c); continue; }
             LATE_CPUS.fetch_add(1, Ordering::Relaxed);
             PREEMPT_ASK[c].store(true, Ordering::Release);
             smp::resched(c);
@@ -540,7 +591,7 @@ pub(super) fn tick(cpu: usize, rsp: u64) -> u64 {
     let Some(mut lock) = sched_soon() else { return rsp };
     let s = &mut *lock;
     charge(s, cpu);
-    if cpu == 0 { late_cpus(s); }
+    if cpu == 0 { late_cpus(s); count_wakes(s, TICKS.load(Ordering::Relaxed)); }
     if let Some(t) = s.tasks[s.cur[cpu]].as_mut() {
         if t.cpu_limit != 0 && t.ticks >= t.cpu_limit && t.state != State::Dead && !t.idle && t.pid != 0 {
             t.state = State::Dead; t.code = sysabi::EXIT_CPU_LIMIT; t.died = TICKS.load(Ordering::Relaxed);
@@ -551,7 +602,11 @@ pub(super) fn tick(cpu: usize, rsp: u64) -> u64 {
         let i = s.idle[cpu];
         return park_switch(s, cpu, rsp, i);
     }
-    switch(s, cpu, rsp)
+    let rsp = switch(s, cpu, rsp);
+    // Nothing to run in a whole tick: no more of them until there is. (Not as soon as it is idle: most of the time the next
+    // work comes within the tick, and stopping and starting would cost more.)
+    if cpu != 0 && s.cur[cpu] == s.idle[cpu] { smp::stop_timer(cpu); }
+    rsp
 }
 
 /// Thermal throttle: of every `THROTTLE_STEPS` ticks, this many are taken from applications (0: none). Set by
@@ -616,6 +671,7 @@ pub(super) fn switch(s: &mut Sched, cpu: usize, rsp: u64) -> u64 {
         Some(State::WaitChild(_)) => s.child_wait = true,
         _ => {}
     }
+    if let Some(t) = s.tasks[cur].as_mut().filter(|t| !matches!(t.state, State::Ready | State::Dead)) { t.wakes.0 += 1; }
     if now >= s.next_wake {
         TIMER_SCANS.fetch_add(1, Ordering::Relaxed);
         let mut next = u64::MAX;
@@ -785,6 +841,7 @@ pub(super) fn run(s: &mut Sched, cpu: usize, next: usize) -> u64 {
         LEAVING[cpu].0.store(prev + 1, Ordering::Release);
     }
     let t = s.tasks[next].as_mut().unwrap();
+    if cpu != 0 && !t.idle { smp::start_timer(cpu); }
     t.on = cpu as u8;
     t.last = cpu as u8;
     if t.kstack_top != 0 { gdt::set_rsp0(cpu, t.kstack_top); }
@@ -898,6 +955,8 @@ pub fn park_aps() -> bool {
     let want = smp::online() - 1;
     PARKED.store(0, Ordering::SeqCst);
     PARKING.store(true, Ordering::SeqCst);
+    // An idle one has no timer to tell it.
+    for cpu in 1..MAXCPU { smp::resched(cpu); }
     let t = TICKS.load(Ordering::SeqCst);
     while PARKED.load(Ordering::SeqCst) < want && TICKS.load(Ordering::SeqCst) < t + 100 { core::hint::spin_loop(); }
     PARKED.load(Ordering::SeqCst) >= want

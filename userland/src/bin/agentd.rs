@@ -31,11 +31,10 @@ const UNITS_MAX: usize = 16;
 const TIMERS: &str = ".aura-timers";
 /// Lines of agentd's own log kept for `agents log`.
 const LOG_LINES: usize = 64;
-/// Longest wait in the message loop, so control requests are answered quickly.
-const STEP_MS: u64 = 200;
 
 /// The system calls, with agentd's log kept in memory instead of printed (it would land in the user's terminal).
-struct Agent { log: VecDeque<String>, timers: String }
+/// `listener`: control requests come here, and end a wait for messages.
+struct Agent { log: VecDeque<String>, timers: String, listener: u32 }
 
 impl Agent {
     fn note(&mut self, line: String) {
@@ -54,7 +53,9 @@ impl Sys for Agent {
     fn reap(&mut self) -> Option<(Pid, i64)> { try_wait(0).ok().map(|(p, c)| (p as Pid, c)) }
     fn recv(&mut self, buf: &mut [u8], timeout_ms: u64) -> Option<(Pid, usize)> {
         let mut raw = [0u8; 4 + sysabi::MSG_MAX];
-        let (from, n) = msg_recv_wait(&mut raw, timeout_ms.min(STEP_MS)).ok()?;
+        // A message, or somebody at the listener (the main loop serves it after this step).
+        if chan_wait(&[sysabi::WAIT_MAILBOX, self.listener], timeout_ms) != Ok(0) { return None; }
+        let (from, n) = msg_recv(&mut raw).ok()?;
         let n = n.min(buf.len());
         buf[..n].copy_from_slice(&raw[4..4 + n]);
         Some((from as Pid, n))
@@ -154,7 +155,7 @@ fn main() -> i32 {
         let timers = alloc::format!("{}/{}", home, TIMERS);
         let mut reply = alloc::vec![0u8; 512 + 4096];
         let marks = svcfile::load_most(&timers, 4096, &mut reply).unwrap_or_default();
-        let mut sys = Agent { log: core::mem::take(&mut kept), timers };
+        let mut sys = Agent { log: core::mem::take(&mut kept), timers, listener };
         let mut units = Vec::new();
         for (file, src) in svcfile::units(&dir, UNITS_MAX, &mut |l| sys.note(alloc::format!("agentd: {}", l))).unwrap_or_default() {
             match initcore::aurora::admit_scoped(&mut units, &src, Scope::User) {
@@ -165,7 +166,7 @@ fn main() -> i32 {
         let mut init = match Init::new_scoped(units, sys, Scope::User) {
             Ok(i) => i,
             Err(problems) => {
-                let mut s = Agent { log: VecDeque::new(), timers: String::new() };
+                let mut s = Agent { log: VecDeque::new(), timers: String::new(), listener };
                 for p in problems { s.note(alloc::format!("agentd: {}", p)); }
                 Init::new_scoped(Vec::new(), s, Scope::User).ok().unwrap()
             }
@@ -176,7 +177,7 @@ fn main() -> i32 {
         loop {
             if init.finished() { break; }
             init.step();
-            // A request ends the step's wait at most STEP_MS later.
+            // A request ended the step's wait.
             while let Ok((h, _, _)) = sock_accept(listener) {
                 let a = serve(&mut init, h);
                 if a != After::Nothing && after == After::Nothing {

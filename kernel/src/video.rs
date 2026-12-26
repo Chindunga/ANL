@@ -3,7 +3,7 @@
 //! user-mode display driver shows (see `udrv` and `userland/src/bin/virtio-gpu.rs`).
 use aurora_gfx::damage::{Damage, Region};
 use aurora_gfx::Canvas;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, Ordering::Relaxed};
 use x86_64::instructions::interrupts::without_interrupts;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -132,11 +132,23 @@ pub mod pace {
         if held != 0 && start.saturating_sub(held) > 2 * PERIOD_US.load(Relaxed) { LATE.fetch_add(1, Relaxed); }
         LAST.store(start, Relaxed);
         FRAMES.fetch_add(1, Relaxed);
+        super::tell_driver();
         SLOWEST_US.fetch_max(end.saturating_sub(start), Relaxed);
     }
 }
 
+/// Something changed since the display driver was last woken.
+static UNTOLD: AtomicBool = AtomicBool::new(false);
+/// Wakes the display driver if the screen changed: after each frame and each pass of the kernel's loop, not for each
+/// rectangle, or it would start with half a frame. (It sleeps until then; it used to look 100 times a second.)
+pub fn tell_driver() {
+    if !UNTOLD.swap(false, Relaxed) { return; }
+    let owner = without_interrupts(|| SCREEN.lock().owner);
+    if owner != 0 { crate::proc::nudge(owner); }
+}
+
 pub fn damage(x0: usize, y0: usize, x1: usize, y1: usize) {
+    UNTOLD.store(true, Relaxed);
     without_interrupts(|| {
         let mut s = SCREEN.lock();
         let r = (x0 as u32, y0 as u32, x1 as u32, y1 as u32);

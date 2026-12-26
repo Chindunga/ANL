@@ -3,7 +3,8 @@
 //!
 //! - the kernel task busy for `SPIN_TICKS` without a pass of its loop or a doze (spinning with interrupts on);
 //! - no pass of the kernel loop for `LOOP_TICKS`, even though it dozes (waiting on something that never comes);
-//! - an application processor without a timer tick for `AP_TICKS` (stuck with interrupts off, or dead).
+//! - an application processor without a timer tick for `AP_TICKS` (stuck with interrupts off, or dead). An idle one has its
+//!   timer off, and is only asked for if it does not answer when there is work for it.
 //!
 //! The report names the loop phase and, for a busy kernel task, the code address it was interrupted at
 //! (with the image base, so it can be looked up in the kernel's symbol table). It runs in the timer interrupt:
@@ -43,7 +44,18 @@ static AP_FIRED: [AtomicBool; MAXCPU] = [const { AtomicBool::new(false) }; MAXCP
 pub static SPINS: AtomicU64 = AtomicU64::new(0);
 pub static WAITS: AtomicU64 = AtomicU64::new(0);
 pub static AP_STALLS: AtomicU64 = AtomicU64::new(0);
-/// Test images: the next timer tick on application processor 1 spins this many CPU-0 ticks with interrupts off.
+/// Processors whose timer is off and that were told of work ([`called`]).
+static AP_CALLED: [AtomicBool; MAXCPU] = [const { AtomicBool::new(false) }; MAXCPU];
+/// CPU 0 told an idle processor that there is work.
+pub fn called(cpu: usize) { AP_CALLED[cpu].store(true, Relaxed); }
+/// It took the interrupt.
+pub fn answered(cpu: usize) {
+    if cpu >= MAXCPU { return; }
+    AP_CALLED[cpu].store(false, Relaxed);
+    #[cfg(feature = "test-serial")]
+    wedge(cpu);
+}
+/// Test images: the next interrupt of the scheduler's on application processor 1 spins this many CPU-0 ticks with interrupts off.
 #[cfg(feature = "test-serial")]
 pub static WEDGE_AP: AtomicU64 = AtomicU64::new(0);
 
@@ -116,10 +128,17 @@ pub fn dozed() { SPIN_AT.store(now(), Relaxed); }
 pub fn ap_tick(cpu: usize) {
     if cpu < MAXCPU { AP_AT[cpu].store(now(), Relaxed); }
     #[cfg(feature = "test-serial")]
-    if cpu == 1 {
-        let n = WEDGE_AP.swap(0, Relaxed);
-        if n != 0 { let until = now() + n; while now() < until { core::hint::spin_loop(); } AP_AT[cpu].store(now(), Relaxed); }
-    }
+    wedge(cpu);
+}
+#[cfg(feature = "test-serial")]
+fn wedge(cpu: usize) {
+    if cpu != 1 { return; }
+    let n = WEDGE_AP.swap(0, Relaxed);
+    if n == 0 { return; }
+    crate::smp::start_timer(cpu);
+    let until = now() + n;
+    while now() < until { core::hint::spin_loop(); }
+    AP_AT[cpu].store(now(), Relaxed);
 }
 
 /// CPU 0's timer tick. `kernel` holds the interrupted code address when the kernel task was the one running.
@@ -153,6 +172,7 @@ pub fn check(kernel: Option<u64>, parked: bool) {
     for cpu in 1..crate::smp::online().min(MAXCPU) {
         if !crate::smp::ap_online(cpu) { continue; }
         if parked { AP_AT[cpu].store(t, Relaxed); continue; }
+        if crate::smp::timer_off(cpu) && !AP_CALLED[cpu].load(Relaxed) { AP_AT[cpu].store(t, Relaxed); }
         let quiet = t.saturating_sub(AP_AT[cpu].load(Relaxed));
         let fired = AP_FIRED[cpu].load(Relaxed);
         if quiet >= AP_TICKS && !fired {

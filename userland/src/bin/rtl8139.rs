@@ -181,7 +181,7 @@ fn main() -> i32 {
     wr32(m(O_ACK), epoch);
     wr32(m(O_READY), 1);
     Line::new().s("rtl8139: ready, ring 32 KiB, 4 transmit slots").say();
-    let mut rest = drv::Rest::new(&dev, 1, 50);
+    let mut rest = drv::Rest::new(&dev, 1, 250);
     let (mut idle, mut loops, mut news) = (0u32, 0u32, false);
     let mut frame = [0u8; MAX_FRAME];
     drv::pm_take();
