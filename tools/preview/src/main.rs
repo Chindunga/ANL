@@ -55,7 +55,40 @@ fn fonts() -> Fonts {
     f
 }
 
+/// `aurora-preview paper <text file or picture> <out.pwg> [options] [raster]`: a text file as `printd` sends it to a printer that takes
+/// no text, with options such as `sides=two-sided-long-edge pages=2-` and a printer such as `raster=300/rotated`.
+fn paper(a: &[String]) {
+    use printproto::options::{Can, Options};
+    let mut f = fonts();
+    f.add_more(aurora_gfx::text::Face::Mono, include_bytes!("../../../assets/fonts/JetBrainsMono-Regular-more.ttf"));
+    let arg = |k: usize| a.get(k).map_or("", |t| t.as_str());
+    let how = Can::parse(if arg(3).is_empty() { "raster=300/normal" } else { arg(3) }).and_then(|c| c.raster).expect("raster=<dpi>/<back>[/srgb]");
+    let t = Instant::now();
+    if pictures::is_picture(&a[0]) {
+        let (file, opts) = (std::fs::read(&a[0]).expect("a picture"), Options::parse(arg(2)).expect("options"));
+        let i = pictures::look(&file[..]).expect("a picture");
+        let place = aurora_gfx::paper::Photo::place(&i, &opts, how, None).unwrap();
+        let mut job = pictures::Job::new(&file[..], 0xFF_FFFF, |i| place.want(i)).unwrap();
+        while !job.step().unwrap() {}
+        let (read, want) = (t.elapsed(), job.want);
+        let mut p = aurora_gfx::paper::Photo::new(pictures::page::Page::new(job, place), &opts, how, None).unwrap();
+        let mut out = Vec::new();
+        while p.more(&mut out) {}
+        println!("{} x {} pixels read as {} x {} in {read:?}, on {} at {place:?}, all in {:?}, {} bytes", i.w, i.h, want.to_w, want.to_h, p.paper(), t.elapsed(), out.len());
+        return std::fs::write(&a[1], out).unwrap();
+    }
+    let text = std::fs::read_to_string(&a[0]).expect("a text file");
+    let mut s = aurora_gfx::paper::Sheets::new(&mut f, &text, a[0].rsplit('/').next().unwrap(), &Options::parse(arg(2)).expect("options"), how, None).unwrap();
+    let laid = t.elapsed();
+    let mut out = Vec::new();
+    while s.more(&mut f, &text, &mut out) {}
+    println!("{} of {} pages on {}: laid out in {laid:?}, all in {:?}, {} bytes", s.printed(), s.pages(), s.paper(), t.elapsed(), out.len());
+    std::fs::write(&a[1], out).unwrap();
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "paper") && args.len() > 2 { return paper(&args[1..]); }
     let fonts = fonts();
     let mut fs = AuraFs::format(RamDisk::new(8192), "Aurora Disk", 1, 0xA0A0).unwrap();
     seed::populate_fixture(&mut fs).unwrap();

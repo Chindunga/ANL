@@ -5,6 +5,8 @@ edition = "2021"
 
 [dependencies]
 aurora-gfx = { path = "../../gfx" }
+printproto = { path = "../../printproto" }
+pictures = { path = "../../pictures" }
 aurafs = { path = "../../aurafs" }
 aush = { path = "../../aush", features = ["test-accounts"] }
 aurora-vfs = { path = "../../vfs" }

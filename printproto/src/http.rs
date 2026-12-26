@@ -12,6 +12,21 @@ pub fn post(host: &str, port: u16, path: &str, body: &[u8]) -> Vec<u8> {
     v
 }
 
+/// The start of a POST whose body comes in pieces ([`chunk`]), as pages do that are drawn while they are sent.
+pub fn post_in_pieces(host: &str, port: u16, path: &str) -> Vec<u8> {
+    format!(
+        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/ipp\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nUser-Agent: AuroraOS-printd/1\r\n\r\n",
+        path, host, port).into_bytes()
+}
+
+/// A piece of such a body. An empty one is its end.
+pub fn chunk(piece: &[u8]) -> Vec<u8> {
+    let mut v = format!("{:x}\r\n", piece.len()).into_bytes();
+    v.extend_from_slice(piece);
+    v.extend_from_slice(b"\r\n");
+    v
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Answer {
     /// More bytes are needed (or the close, when the answer has no length).

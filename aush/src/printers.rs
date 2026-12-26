@@ -129,21 +129,7 @@ pub fn confirms(typed: &str, pin: &str) -> bool {
     t.len() >= 16 && pin.starts_with(&t)
 }
 
-/// The document format for a file name, from its extension; anything else goes as
-/// `application/octet-stream`, for the printer to recognise.
-pub fn format_of(name: &str) -> &'static str {
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    match ext.as_str() {
-        "txt" | "text" | "md" | "log" | "csv" | "conf" | "toml" | "rs" | "py" | "sh" => "text/plain",
-        "pdf" => "application/pdf",
-        "ps" => "application/postscript",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "pwg" => "image/pwg-raster",
-        "urf" => "image/urf",
-        _ => "application/octet-stream",
-    }
-}
+pub use printproto::options::format_of;
 
 #[cfg(test)]
 mod tests {

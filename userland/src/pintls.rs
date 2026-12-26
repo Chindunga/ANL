@@ -76,10 +76,10 @@ impl CryptoProvider for Provider<'_> {
     fn verifier(&mut self) -> Result<&mut impl TlsVerifier<Aes128GcmSha256>, TlsError> { Ok(&mut self.pinned) }
 }
 
-/// Sends `out` over TLS on `conn` and reads until `done` has made something of the answer (`done` gets all of it so
+/// Sends what `out` gives, piece by piece until it gives none, over TLS on `conn` and reads until `done` has made something of the answer (`done` gets all of it so
 /// far, and whether the other side closed). Stops at `until` (uptime, ms). `seen` gets the fingerprint of the
 /// certificate shown, also when it is refused. The caller closes `conn`.
-pub fn exchange<T>(conn: NetConn, name: &str, pin: Option<[u8; 32]>, out: &[u8], until: u64, seen: &mut Option<[u8; 32]>, mut done: impl FnMut(&[u8], bool) -> Option<T>) -> Result<T, Failure> {
+pub fn exchange<T>(conn: NetConn, name: &str, pin: Option<[u8; 32]>, mut out: impl FnMut() -> Option<Vec<u8>>, until: u64, seen: &mut Option<[u8; 32]>, mut done: impl FnMut(&[u8], bool) -> Option<T>) -> Result<T, Failure> {
     let late = |what: &str| Failure { why: if uptime_ms() >= until { String::from("no answer in time") } else { String::from(what) }, again: true };
     let mut rbuf = alloc::vec![0u8; 16640];
     let mut wbuf = alloc::vec![0u8; 16640];
@@ -95,9 +95,11 @@ pub fn exchange<T>(conn: NetConn, name: &str, pin: Option<[u8; 32]>, out: &[u8],
     }
     // The library calls both checks in every handshake; this holds even if one day it did not.
     if !provider.pinned.proved { return Err(Failure { why: String::from("it did not prove that the certificate is its own"), again: false }); }
-    let mut sent = 0;
-    while sent < out.len() {
-        match tls.write(&out[sent..]) { Ok(k) if k > 0 => sent += k, _ => return Err(late("the connection ended while sending")) }
+    while let Some(piece) = out() {
+        let mut sent = 0;
+        while sent < piece.len() {
+            match tls.write(&piece[sent..]) { Ok(k) if k > 0 => sent += k, _ => return Err(late("the connection ended while sending")) }
+        }
     }
     if tls.flush().is_err() { return Err(late("the connection ended while sending")); }
     let mut got = Vec::new();

@@ -672,7 +672,21 @@ understands.
   (`copies`, `page-ranges`, `sides`, `print-color-mode`, `media`), only those that were chosen. What the printer said
   it cannot do is refused before anything is sent; a printer that never said is asked for it. One that prints
   without something of it says so (RFC 8011, 4.1.7), and the notice of the finished job tells which. The printer
-  does the work: a file is sent as it is, whatever was chosen.
+  does the work: a file is sent as it is, whatever was chosen. A text drawn here is the exception.
+- **Text and pictures.** Most printers of the last ten years take no text files and no PNG, only PDF, JPEG and pages as pictures. A printer
+  that names no `text/plain` but PWG raster (PWG 5102.4) gets a text file as pages: `printd` lays it out
+  (`gfx::paper`: 9.5 point JetBrains Mono with the other alphabets of the desktop, 15 mm margins, lines broken between
+  words, form feeds, name and page number at the foot if there is more than one) and draws it while it is sent, one
+  line of text high at a time, so a long text needs no more memory than a short one. Chosen pages, copies and empty
+  backs are made here, and backs are turned the way the printer says it needs (`pwg-raster-document-sheet-back`). At
+  300 dots per inch if the printer has them, in grey if it takes grey; otherwise with what comes nearest. The
+  page headers are those CUPS writes, byte for byte. A printer nothing was heard from is asked first what it takes. If
+  the connection ends after pages were sent, the job fails and is not tried again: some may be printed.
+  A picture of a kind the printer does not take (PNG and BMP nearly always, JPEG rarely) goes the same way
+  (`gfx::paper::Photo`, `pictures::page`): one page, in the middle, turned if it is larger that way, 10 mm from the edges
+  or 72 of its pixels an inch, whichever is smaller; in colour if the printer takes that and greyscale was not chosen. Up
+  to 3 million of its pixels are kept, about 200 an inch on A4. It is read 20 ms at a time, so `printd` answers meanwhile,
+  and a damaged one is refused before anything is printed.
 - **Jobs.** `print <file>` sends to the default printer, `print <file> on <name>` to another, `on lpt` to the
   parallel port (the only printer when no network printer is listed). The file is read with the asker's rights
   and clearance, as for the parallel port, and its format comes from its extension (`text/plain`,
@@ -693,9 +707,10 @@ understands.
   2048 to 4096 bits (RSA-PSS with SHA-256, 384 or 512; `netproto::rsa`). An admin confirms the certificate once, by its
   SHA-256: Settings shows all of it, and Trust takes the one that was shown and no other. Jobs go before checks, so
   a printer that is switched off does not keep a job for another one waiting.
-- **Not done.** Printers that offer only TLS 1.2, turning documents into a format a printer takes (a PDF to raster filter), and USB printers (USB printer
+- **Not done.** Printers that offer only TLS 1.2, PDF for printers that take none, documents over 4 MiB, Apple raster (URF) for printers without PWG raster, and USB printers (USB printer
   class). The `print` suite tests against `scripts/ippprinter.py`, an IPP printer written apart from
-  `printproto`; no physical printer has been tried.
+  `printproto`, which reads the pages it gets and checks how many lines are on them; the fuzz target `paper` lays out and draws any
+  text and any picture. No physical printer has been tried.
 
 ## Printer port and second serial port (LPT1, COM2, ring 3)
 

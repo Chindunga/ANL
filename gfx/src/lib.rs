@@ -12,6 +12,7 @@ pub mod desktop;
 pub mod icons;
 pub mod lock;
 pub mod menubar;
+pub mod paper;
 pub mod progmenu;
 pub mod provider;
 pub mod region;

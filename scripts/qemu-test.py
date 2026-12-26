@@ -7340,7 +7340,19 @@ def print_smoke():
     disk = "target/print-root.img"
     with open(disk, "wb") as image:
         image.truncate(32 * 1024 * 1024)
-    q = Qemu("print", DISK=disk)
+    # A text of six pages on the data disk.
+    nvme = "target/print-nvme.img"
+    make_nvme_fixture(nvme)
+    with open("target/print-long.txt", "w") as f: f.write("".join(f"Line {k} of a long text, which has {'a few more words ' * (k % 7)}in it.\n" for k in range(1, 301)))
+    # A picture, red on the left and blue on the right, and one that ends in the middle.
+    import struct, zlib
+    part = lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+    png = b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", 640, 400, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress((b"\0" + b"\xff\0\0" * 320 + b"\0\0\xff" * 320) * 400)) + part(b"IEND", b"")
+    for name, body in (("halves.png", png), ("torn.png", png[:len(png) * 2 // 3])):
+        with open("target/print-" + name, "wb") as f: f.write(body)
+    for name in ("long.txt", "halves.png", "torn.png"):
+        subprocess.run(["mcopy", "-i", nvme + "@@1M", "target/print-" + name, "::/" + name], check=True, env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+    q = Qemu("print", DISK=disk, NVME=nvme)
     P = "ipp://10.0.2.2:47631"
     try:
         require(r"frame: [^\n]*locked=true", 0, 240)
@@ -7404,6 +7416,33 @@ def print_smoke():
         require(r"out:   job \d+  page.txt  admin  -> ipp://10.0.2.2:47631/ipp/picky  failed: the printer does not take that document format", n, 5)
         require(rf"out:   job {jm.group(1)}  page.txt  admin  -> ipp://10.0.2.2:47639/ipp/print  canceled", n, 5)
         require(r"out:   printer ipp://10.0.2.2:47631/ipp/print: Aurora Test Printer, idle", n, 5)
+        # A printer that takes no text gets pages that are drawn here, and those that were chosen, as often as was asked.
+        def drawn(n, uri, by="ippprinter", timeout=60):
+            """The job's printed pages, as the printer read them."""
+            m = require(rf"\[ ok \] print: job \d+ \(\d+ bytes\) sent to {re.escape(uri)}: printer job (\d+), pending", n, timeout)
+            return re.findall(rf"ipp: job {m.group(1)} page \d+: ([^\n]*)", open(f"target/{by}.log").read())
+        n = q.mark(); q.run(f"print add drawn {P}/ipp/pages", r"out: [^\n]*printer 'drawn' added")
+        require(rf"\[ ok \] print: {re.escape(P)}/ipp/pages can: copies=1 sides=one-sided papers=iso_a4_210x297mm,na_letter_8.5x11in jpeg raster=300/rotated/both", n, 30)
+        n = q.mark(); q.run("print ~/page.txt on drawn", r"out: [^\n]*job \d+ for 'drawn'")
+        require(r"\[ ok \] print: job \d+ goes as pages that are drawn here: 1 of 1 on iso_a4_210x297mm, 300 dots per inch", n, 30)
+        got = drawn(n, f"{P}/ipp/pages")
+        if len(got) != 1 or not re.fullmatch(r"2480x3507 at 300 on iso_a4_210x297mm, 1 line\(s\), first at (1[89]\d|20\d)", got[0]): failures.append(f"print: the page that was drawn is {got}")
+        t0 = time.time(); n = q.mark(); q.run("print /media/aurora-data/long.txt on drawn copies 2 pages 2-3,5 two-sided paper letter", r"out: [^\n]*job \d+ for 'drawn'")
+        m = require(r"\[ ok \] print: job \d+ goes as pages that are drawn here: 6 of (\d+) on na_letter_8.5x11in", n, 30)
+        got = drawn(n, f"{P}/ipp/pages", timeout=120)
+        print(f"  print: 7 pages drawn, sent and read in {time.time() - t0:.1f} s")
+        if len(got) != 7 or [("turned" in g, " 0 line" in g) for g in got] != [(False, False), (True, False), (False, False), (True, True), (False, False), (True, False), (False, False)] \
+                or any(not g.startswith("2550x3300 at 300 on na_letter_8.5x11in, both sides") for g in got): failures.append(f"print: the pages that were chosen are {got}")
+        q.run("print ~/page.txt on drawn pages 2", r"out: [^\n]*job \d+ for 'drawn'"); require(r"\[fail\] print: job \d+ to [^\n]*: it has one page only", n, 30)
+        # So does a picture of a kind it does not take: in the middle, turned to be larger, in colour if that is wanted.
+        for how, want in (("", r"2480x3507 at 300 on iso_a4_210x297mm, 1 line\(s\), first at 420, colours ff0000 0000ff"), (" grey copies 2", r"2480x3507 at 300 on iso_a4_210x297mm, 1 line\(s\), first at 420")):
+            n = q.mark(); q.run("print /media/aurora-data/halves.png on drawn" + how, r"out: [^\n]*job \d+ for 'drawn'")
+            require(rf"\[ ok \] print: job \d+ goes as pages that are drawn here: {2 if how else 1} of 1 on iso_a4_210x297mm, 300 dots per inch", n, 60)
+            got = drawn(n, f"{P}/ipp/pages")
+            if len(got) != (2 if how else 1) or not all(re.fullmatch(want, g) for g in got): failures.append(f"print: the picture{how} became {got}")
+        n = q.mark(); q.run("print /media/aurora-data/torn.png on drawn", r"out: [^\n]*job \d+ for 'drawn'")
+        require(rf"\[fail\] print: job \d+ to {re.escape(P)}/ipp/pages: the file is damaged", n, 60)
+        q.run("print remove drawn", r"out: [^\n]*printer 'drawn' removed")
         q.run("print remove nobody", r"out: [^\n]*printer 'nobody' removed")
         q.run("print ~/page.txt on nobody", r"out: [^\n]*no printer of that name")
         # printd runs under initd: restarted, it comes back and prints again.
@@ -7519,6 +7558,13 @@ def print_smoke():
         n = q.mark(); q.run("print ~/page.txt on strong", r"out: [^\n]*job \d+ for 'strong'")
         m = require(rf"\[ ok \] print: job \d+ \(\d+ bytes\) sent to {re.escape(L)}: printer job (\d+)", n, 30)
         if open(f"{jobs}-tls/job-{m.group(1)}.bin", "rb").read().rstrip(b"\n") != text.encode(): failures.append("print: the printer with an RSA certificate got something else than the page")
+        # Pages that are drawn while they are sent, over TLS.
+        T = "ipps://strongroom.local:47632/ipp/pages"
+        n = q.mark(); q.run(f"print add sealed {T}", r"out: [^\n]*printer 'sealed' added"); require(rf"\[ ok \] print: {re.escape(T)} can: [^\n]*raster=300/rotated", n, 30)
+        q.run(f"print trust sealed {cert[:16]}", r"out: [^\n]*printer 'sealed' is trusted by its certificate")
+        n = q.mark(); q.run("print /media/aurora-data/long.txt on sealed pages 1-3", r"out: [^\n]*job \d+ for 'sealed'")
+        got = drawn(n, T, "ippsprinter", 180)
+        if len(got) != 3 or any(" 0 line" in g for g in got): failures.append(f"print: the pages over TLS are {got}")
         # Plain HTTP where TLS is expected: refused, no document sent.
         q.run("print add plain ipps://10.0.2.2:47631/ipp/print", r"out: [^\n]*printer 'plain' added")
         require(r"\[warn\] print: ipps://10.0.2.2:47631/ipp/print did not answer the check: ", n, 30)

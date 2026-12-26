@@ -185,6 +185,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "paper"
+path = "fuzz_targets/paper.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "text"
 path = "fuzz_targets/text.rs"
 test = false

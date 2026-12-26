@@ -2,6 +2,7 @@
 //! colours, PWG 5101.1 for the names of papers). Both have a form of one line of text, for the ways between the
 //! person and `printd`.
 use crate::ipp::{Response, Value};
+use crate::raster::Back;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -38,6 +39,24 @@ fn is_paper(k: &str) -> bool { !k.is_empty() && k.len() <= 64 && k.bytes().all(|
 pub fn paper(t: &str) -> Option<String> {
     let t = t.trim().to_ascii_lowercase();
     PAPERS.iter().find(|p| p.1 == t || p.2.to_ascii_lowercase() == t).map(|p| String::from(p.0)).or_else(|| (is_paper(&t) && t.contains('_')).then_some(t))
+}
+
+/// The size of a paper in hundredths of a millimetre, across and along: the last part of its keyword (PWG 5101.1).
+pub fn paper_size(keyword: &str) -> Option<(u32, u32)> {
+    let size = keyword.rsplit('_').next()?;
+    let (size, inch) = match size.strip_suffix("mm") { Some(s) => (s, false), None => (size.strip_suffix("in")?, true) };
+    let (w, h) = size.split_once('x')?;
+    let one = |t: &str| {
+        // Thousandths, so that 4.125 in is exact.
+        let (whole, part) = t.split_once('.').unwrap_or((t, ""));
+        if whole.is_empty() || whole.len() > 5 || part.len() > 3 { return None; }
+        let part = format!("{:0<3}", part);
+        let n = whole.parse::<u32>().ok()? * 1000 + part.parse::<u32>().ok()?;
+        let n = if inch { n * 254 / 100 } else { n / 10 };
+        // From a stamp to a poster.
+        (1_000..=200_000).contains(&n).then_some(n)
+    };
+    Some((one(w)?, one(h)?))
 }
 
 /// What a paper is called: `om_small-photo_100x150mm`, which has no name here, is `small photo (100 x 150 mm)`.
@@ -131,6 +150,26 @@ impl Options {
     }
 }
 
+/// A picture that can be drawn here.
+pub fn is_picture(format: &str) -> bool { matches!(format, "image/png" | "image/jpeg" | "image/bmp") }
+
+/// The document format for a file name, from its extension; anything else goes as
+/// `application/octet-stream`, for the printer to recognise.
+pub fn format_of(name: &str) -> &'static str {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "txt" | "text" | "md" | "log" | "csv" | "conf" | "toml" | "rs" | "py" | "sh" => "text/plain",
+        "pdf" => "application/pdf",
+        "ps" => "application/postscript",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "bmp" => "image/bmp",
+        "pwg" => "image/pwg-raster",
+        "urf" => "image/urf",
+        _ => "application/octet-stream",
+    }
+}
+
 /// What a printer said it went on without, in words. Its own words are never repeated: it may be anything on the network.
 pub fn left_out(names: &[&str]) -> String {
     let mut out: Vec<&str> = Vec::new();
@@ -156,6 +195,57 @@ pub struct Can {
     pub pages: bool,
     /// Papers it knows, the one it takes by itself first.
     pub papers: Vec<String>,
+    /// It takes text files, and pictures of these kinds.
+    pub text: bool,
+    pub png: bool,
+    pub jpeg: bool,
+    /// It takes pages as PWG raster.
+    pub raster: Option<Raster>,
+}
+
+/// How a printer takes pages that are drawn for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Raster { pub dpi: u16, pub back: Back, pub kinds: Kinds }
+
+/// The pages a printer takes: grey ones, coloured ones, or both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kinds { #[default] Grey, Colour, Both }
+
+/// Pages are drawn with this many dots per inch if there is a choice, and never with fewer or more than these.
+const DPI: u16 = 300;
+const DPI_MIN: i32 = 150;
+const DPI_MAX: i32 = 600;
+
+impl Raster {
+    /// From what a printer that takes PWG raster said of it; none: there is no kind of page that both know.
+    fn of(r: &Response) -> Option<Raster> {
+        let dpi = match r.get("pwg-raster-document-resolution-supported") {
+            None => DPI,
+            Some(a) => {
+                let mut v: Vec<i32> = a.values.iter().filter_map(|v| match *v { Value::Dots(x, y, true) if x == y && (DPI_MIN..=DPI_MAX).contains(&x) => Some(x), _ => None }).collect();
+                v.sort_unstable();
+                *v.iter().find(|&&d| d == DPI as i32).or(v.iter().find(|&&d| d > DPI as i32)).or(v.last())? as u16
+            }
+        };
+        let kinds = r.texts("pwg-raster-document-type-supported");
+        let kinds = match (kinds.is_empty() || kinds.contains(&"sgray_8"), kinds.contains(&"srgb_8")) {
+            (true, false) => Kinds::Grey,
+            (true, true) => Kinds::Both,
+            (false, true) => Kinds::Colour,
+            (false, false) => return None,
+        };
+        Some(Raster { dpi, back: r.text("pwg-raster-document-sheet-back").and_then(Back::of).unwrap_or_default(), kinds })
+    }
+
+    /// `300/rotated` for one that takes grey pages, `300/rotated/srgb` for coloured ones only, `300/rotated/both`.
+    fn text(&self) -> String { format!("{}/{}{}", self.dpi, self.back.keyword(), ["", "/srgb", "/both"][self.kinds as usize]) }
+    fn parse(t: &str) -> Option<Raster> {
+        let mut p = t.split('/');
+        let dpi = p.next()?.parse().ok().filter(|&d: &u16| (DPI_MIN..=DPI_MAX).contains(&(d as i32)))?;
+        let back = Back::of(p.next()?)?;
+        let kinds = match (p.next(), p.next()) { (None, _) => Kinds::Grey, (Some("srgb"), None) => Kinds::Colour, (Some("both"), None) => Kinds::Both, _ => return None };
+        Some(Raster { dpi, back, kinds })
+    }
 }
 
 impl Can {
@@ -164,6 +254,8 @@ impl Can {
         let copies = match r.get("copies-supported").and_then(|a| a.values.last()) { Some(&Value::Range(_, n) | &Value::Int(n)) => n.clamp(1, COPIES_MAX as i32) as u16, _ => 1 };
         let yes = |n: &str| matches!(r.get(n).and_then(|a| a.values.first()), Some(Value::Bool(true)));
         let modes = r.texts("print-color-mode-supported");
+        let formats = r.texts("document-format-supported");
+        let takes = |f: &str| formats.iter().any(|t| t.split(';').next().is_some_and(|t| t.trim().eq_ignore_ascii_case(f)));
         let mut papers: Vec<String> = Vec::new();
         let known = r.texts("media-supported");
         let common = PAPERS.iter().map(|p| p.0).filter(|p| known.contains(p));
@@ -177,7 +269,23 @@ impl Can {
             grey: modes.contains(&"monochrome") && (modes.contains(&"color") || yes("color-supported")),
             pages: yes("page-ranges-supported"),
             papers,
+            text: takes("text/plain"),
+            png: takes("image/png"),
+            jpeg: takes("image/jpeg"),
+            raster: if takes("image/pwg-raster") { Raster::of(r) } else { None },
         }
+    }
+
+    /// A document of this type is no use to the printer as it is, and is sent as pages that are drawn here.
+    pub fn drawn(&self, format: &str) -> bool {
+        self.raster.is_some() && match format { "text/plain" => !self.text, "image/png" => !self.png, "image/jpeg" => !self.jpeg, "image/bmp" => true, _ => false }
+    }
+
+    /// What can be chosen for a document of this type: pages that are drawn here can be any of them, any number of times. A
+    /// picture has one page.
+    pub fn with(mut self, format: &str) -> Can {
+        if self.drawn(format) { (self.copies, self.pages) = (COPIES_MAX, !is_picture(format)); }
+        self
     }
 
     pub fn text(&self) -> String {
@@ -186,6 +294,8 @@ impl Can {
         if self.grey { t.push_str(" grey"); }
         if self.pages { t.push_str(" pages"); }
         if !self.papers.is_empty() { t.push_str(&format!(" papers={}", self.papers.join(","))); }
+        for (has, word) in [(self.text, " text"), (self.png, " png"), (self.jpeg, " jpeg")] { if has { t.push_str(word); } }
+        if let Some(r) = &self.raster { t.push_str(&format!(" raster={}", r.text())); }
         t
     }
 
@@ -195,6 +305,10 @@ impl Can {
             match w.split_once('=') {
                 None if w == "grey" => c.grey = true,
                 None if w == "pages" => c.pages = true,
+                None if w == "text" => c.text = true,
+                None if w == "png" => c.png = true,
+                None if w == "jpeg" => c.jpeg = true,
+                Some(("raster", r)) => c.raster = Some(Raster::parse(r)?),
                 Some(("copies", n)) => c.copies = n.parse().ok().filter(|n| (1..=COPIES_MAX).contains(n))?,
                 Some(("sides", s)) => { c.two_sided = true; c.sides = Sides::of(s)?; }
                 Some(("papers", p)) => c.papers = p.split(',').filter(|p| is_paper(p)).take(PAPERS_MAX).map(String::from).collect(),

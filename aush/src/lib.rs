@@ -709,7 +709,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     Some(printers::Printer { name: pn, uri: u, pin }) => {
                         if u.starts_with("ipps://") && pin.is_empty() { out.push(err(name, format!("'{}' is not trusted yet (an admin: print trust {})", pn, pn))); return; }
                         // What it said it can do; one that was not heard yet is asked with the job.
-                        if let Some(why) = printers::heard(&self.host.print_queue(), &u).1.and_then(|can| how.refused_by(&can)) { out.push(err(name, format!("'{}' cannot do that: {}", pn, why))); return; }
+                        if let Some(why) = printers::heard(&self.host.print_queue(), &u).1.and_then(|can| how.refused_by(&can.with(printers::format_of(&p)))) { out.push(err(name, format!("'{}' cannot do that: {}", pn, why))); return; }
                         if data.is_empty() { out.push(err(name, "the file is empty")); return; }
                         let job = p.rsplit('/').next().unwrap_or("document");
                         let user = self.me.name.clone();

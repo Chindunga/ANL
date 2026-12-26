@@ -204,6 +204,8 @@ dependencies = [
  "aurora-gfx",
  "aurora-vfs",
  "aush",
+ "pictures",
+ "printproto",
  "udsp",
 ]
 

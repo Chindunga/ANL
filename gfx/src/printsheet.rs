@@ -10,7 +10,7 @@ use crate::theme::*;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use printproto::options::{self, Can, Options, Sides, COPIES_MAX};
+use printproto::options::{self, format_of, Can, Options, Sides, COPIES_MAX};
 
 pub const PANEL_W: f32 = 440.0;
 pub const ROW_H: f32 = 44.0;
@@ -51,8 +51,8 @@ impl Sheet {
     pub fn new(path: &str, printers: Vec<PrinterRow>) -> Sheet { Sheet { path: String::from(path), printers, ..Sheet::default() } }
     pub fn name(&self) -> &str { self.path.rsplit('/').next().unwrap_or("") }
     pub fn chosen(&self) -> Option<&PrinterRow> { self.printers.get(self.sel) }
-    /// What the chosen printer can do, once it said so.
-    pub fn can(&self) -> Option<Can> { self.chosen().filter(|p| !p.can.is_empty()).and_then(|p| Can::parse(&p.can)) }
+    /// What the chosen printer can do with this file, once it said so.
+    pub fn can(&self) -> Option<Can> { self.chosen().filter(|p| !p.can.is_empty()).and_then(|p| Can::parse(&p.can)).map(|c| c.with(format_of(&self.path))) }
     /// A printer of the network, which can be asked.
     pub fn asks(&self) -> bool { self.chosen().is_some_and(|p| p.uri.contains("://") && p.can.is_empty()) }
 

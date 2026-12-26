@@ -12,6 +12,10 @@ Printers, by path:
                What else is asked of it is left out, and its answer says so (successful-ok-ignored-or-substituted-attributes).
   /ipp/busy    "Busy Printer": answers server-error-busy to its first two Print-Job requests, then prints.
   /ipp/picky   "PDF Only Printer": takes application/pdf only (client-error-document-format-not-supported).
+  /ipp/pages   "Driverless Printer": takes application/pdf, image/jpeg and image/pwg-raster, one copy of whole documents, on
+               both sides, with 600 or 300 dots per inch; its backs have to be turned round. The pages are read as PWG 5102.4
+               says, and what is on them is printed: the size, how the page is turned, how many lines of ink it has, and of a
+               coloured one what is in the middle a quarter and three quarters down.
 Each document printed is saved as <folder>/job-<n>.bin. One line is printed per request: the operation, the
 path, the attributes that matter, and for a print the size and SHA-256 of the document (never its text), then what was
 chosen for the job.
@@ -23,8 +27,10 @@ PRINTERS = {
     "/ipp/print": ("Aurora Test Printer", ["text/plain", "application/pdf", "application/octet-stream"]),
     "/ipp/busy": ("Busy Printer", ["text/plain", "application/octet-stream"]),
     "/ipp/picky": ("PDF Only Printer", ["application/pdf"]),
+    "/ipp/pages": ("Driverless Printer", ["application/pdf", "image/jpeg", "image/pwg-raster"]),
 }
-KNOWN = ("copies", "sides", "print-color-mode", "media", "page-ranges")
+KNOWN = {"/ipp/print": ("copies", "sides", "print-color-mode", "media", "page-ranges"), "/ipp/pages": ("sides", "print-color-mode", "media")}
+SIDES = {"/ipp/pages": ["one-sided", "two-sided-long-edge", "two-sided-short-edge"]}
 CAN = {"sides": ["one-sided", "two-sided-long-edge"], "print-color-mode": ["auto", "color", "monochrome"], "media": ["iso_a4_210x297mm", "na_letter_8.5x11in"]}
 lock = threading.Lock()
 state = {"job": 100, "busy": 0}
@@ -54,7 +60,8 @@ def parse(b):
 def attr(tag, name, *values):
     out = b""
     for k, v in enumerate(values):
-        raw = struct.pack(">i", v) if tag in (0x21, 0x23) else bytes([v]) if tag == 0x22 else struct.pack(">ii", *v) if tag == 0x33 else v.encode()
+        raw = struct.pack(">i", v) if tag in (0x21, 0x23) else bytes([v]) if tag == 0x22 else struct.pack(">ii", *v) if tag == 0x33 \
+            else struct.pack(">iib", *v, 3) if tag == 0x32 else v.encode()
         n = name.encode() if k == 0 else b""
         out += bytes([tag]) + struct.pack(">H", len(n)) + n + struct.pack(">H", len(raw)) + raw
     return out
@@ -64,6 +71,44 @@ def answer(status, rid, groups):
     out = b"\x01\x01" + struct.pack(">HI", status, rid) + b"\x01" + attr(0x47, "attributes-charset", "utf-8") + attr(0x48, "attributes-natural-language", "en")
     for tag, body in groups: out += bytes([tag]) + body
     return out + b"\x03"
+
+
+def pages(doc, save):
+    """What is on each page of a PWG raster file, in words. Each page is saved as <save>-<n>.pgm."""
+    if doc[:4] != b"RaS2": raise ValueError("no PWG raster")
+    i, out = 4, []
+    while i < len(doc):
+        h = doc[i:i + 1796]; i += 1796
+        if len(h) != 1796: raise ValueError("a header that ends early")
+        u = lambda at: struct.unpack(">I", h[at:at + 4])[0]
+        w, height, bits, per_line, space = u(372), u(376), u(388), u(392), u(400)
+        if h[:10] != b"PwgRaster\0" or (bits, space) not in ((8, 18), (24, 19)) or per_line != w * bits // 8 or u(384) != 8: raise ValueError("a header that is wrong")
+        px, rows, marks = bits // 8, [], []
+        while len(rows) < height:
+            again = doc[i] + 1; i += 1
+            row = bytearray()
+            while len(row) < per_line:
+                c = doc[i]; i += 1
+                if c == 128: raise ValueError("a count of 128")
+                if c < 128: row += doc[i:i + px] * (c + 1); i += px
+                else: k = (257 - c) * px; row += doc[i:i + k]; i += k
+            if len(row) != per_line: raise ValueError("a row that is too long")
+            rows += [bytes(row[px // 2::px])] * again
+            if px == 3 and len(rows) > height // 4 and len(marks) == 0 or px == 3 and len(rows) > height * 3 // 4 and len(marks) == 1: marks.append(bytes(row[w // 2 * 3:w // 2 * 3 + 3]).hex())
+        if len(rows) != height: raise ValueError("rows past the end of the page")
+        across, along = u(456) == 0xFFFFFFFF, u(460) == 0xFFFFFFFF
+        # The way it is seen on paper.
+        if along: rows.reverse()
+        if across: rows = [r[::-1] for r in rows]
+        ink = [min(r) < 128 for r in rows]
+        lines = sum(1 for y in range(height) if ink[y] and not any(ink[max(0, y - 3):y]))
+        out.append(f"{w}x{height} at {u(276)} on {h[1732:1796].split(bytes(1))[0].decode()}{', both sides' if u(272) else ''}{', short edge' if u(368) else ''}"
+            f"{', turned' if across or along else ''}, {lines} line(s), first at {next((y for y in range(height) if ink[y]), -1)}{', colours ' + ' '.join(marks) if marks else ''}")
+        with open(f"{save}-{len(out)}.pgm", "wb") as f: f.write(b"P5\n%d %d\n255\n" % (w, height) + b"".join(rows))
+        if u(452) == 0: raise ValueError("no number of pages")
+        total = u(452)
+    if len(out) != total: raise ValueError(f"{len(out)} pages, and {total} were said")
+    return out
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -79,8 +124,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        n = int(self.headers.get("Content-Length", "0"))
-        body = self.rfile.read(n)
+        if self.headers.get("Transfer-Encoding") == "chunked":
+            body = bytearray()
+            while True:
+                size = int(self.rfile.readline().strip(), 16)
+                body += self.rfile.read(size)
+                if self.rfile.readline() != b"\r\n": print("ipp: a chunk that ends wrong", flush=True); return self.send(b"", 400)
+                if size == 0: break
+            body = bytes(body)
+        else: body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         printer = PRINTERS.get(self.path)
         if self.headers.get("Content-Type") != "application/ipp" or printer is None:
             print(f"ipp: refused {self.path}: content type {self.headers.get('Content-Type')!r}", flush=True)
@@ -99,6 +151,11 @@ class Handler(BaseHTTPRequestHandler):
                 g += attr(0x33, "copies-supported", (1, 99)) + attr(0x44, "sides-supported", *CAN["sides"]) + attr(0x44, "sides-default", "one-sided") \
                     + attr(0x44, "print-color-mode-supported", *CAN["print-color-mode"]) + attr(0x22, "page-ranges-supported", 1) \
                     + attr(0x44, "media-supported", "custom_max_216x356mm", *CAN["media"]) + attr(0x44, "media-default", "iso_a4_210x297mm") + attr(0x44, "media-ready", "iso_a4_210x297mm")
+            if self.path == "/ipp/pages":
+                g += attr(0x33, "copies-supported", (1, 1)) + attr(0x44, "sides-supported", *SIDES[self.path]) + attr(0x44, "sides-default", "one-sided") \
+                    + attr(0x22, "page-ranges-supported", 0) + attr(0x44, "media-supported", *CAN["media"]) + attr(0x44, "media-default", "iso_a4_210x297mm") \
+                    + attr(0x32, "pwg-raster-document-resolution-supported", (600, 600), (300, 300)) + attr(0x44, "pwg-raster-document-type-supported", "srgb_8", "sgray_8") \
+                    + attr(0x44, "pwg-raster-document-sheet-back", "rotated")
             return self.send(answer(0x0000, rid, [(0x04, g)]))
         if op != 0x0002:
             print(f"ipp: operation {op:#06x} not supported on {self.path}", flush=True)
@@ -119,9 +176,16 @@ class Handler(BaseHTTPRequestHandler):
             job = state["job"]
         with open(os.path.join(sys.argv[2], f"job-{job}.bin"), "wb") as f: f.write(doc)
         # What this printer cannot do it leaves out, and says so.
-        left = [n for n in chosen if self.path != "/ipp/print" or (n in CAN and attrs[n][0] not in CAN[n]) or n not in KNOWN]
+        can = {**CAN, "sides": SIDES.get(self.path, CAN["sides"])}
+        left = [n for n in chosen if (n in can and attrs[n][0] not in can[n]) or n not in KNOWN.get(self.path, ())]
         words = " ".join(f"{n}={','.join(map(str, attrs[n]))}" for n in chosen)
         print(f"{head}: job {job}, {len(doc)} bytes, sha256 {hashlib.sha256(doc).hexdigest()}, chosen {words or 'nothing'}{', without ' + ','.join(left) if left else ''}", flush=True)
+        if fmt == "image/pwg-raster":
+            try:
+                for k, p in enumerate(pages(doc, os.path.join(sys.argv[2], f"job-{job}"))): print(f"ipp: job {job} page {k + 1}: {p}", flush=True)
+            except Exception as e:
+                print(f"ipp: job {job}: the pages cannot be read: {e}", flush=True)
+                return self.send(answer(0x0411, rid, []))
         g = attr(0x21, "job-id", job) + attr(0x45, "job-uri", f"{uri}/{job}") + attr(0x23, "job-state", 3)
         self.send(answer(0x0001 if left else 0x0000, rid, ([(0x05, b"".join(attr(0x44, n, str(attrs[n][0])) for n in left))] if left else []) + [(0x02, g)]))
 

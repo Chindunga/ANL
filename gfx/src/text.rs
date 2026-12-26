@@ -80,6 +80,9 @@ fn complex(ch: char) -> bool {
     matches!(ch as u32, 0x0590..=0x08FF | 0x200E..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)
 }
 
+/// Whether a line is written from right to left: its first letter says so.
+pub fn from_right(s: &str) -> bool { s.chars().find(|c| c.is_alphabetic()).is_some_and(complex) }
+
 /// May the second font of a face have it (`scripts/gen-fonts.py`)?
 fn wide(ch: char) -> bool { matches!(ch as u32, 0x100..=0x58F | 0x1E00..=0x1EFF | 0x2000..=0x25FF) }
 

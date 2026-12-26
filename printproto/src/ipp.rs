@@ -19,6 +19,7 @@ pub const TAG_UNSUPPORTED: u8 = 0x05;
 pub const V_INTEGER: u8 = 0x21;
 pub const V_BOOLEAN: u8 = 0x22;
 pub const V_ENUM: u8 = 0x23;
+pub const V_RESOLUTION: u8 = 0x32;
 pub const V_RANGE: u8 = 0x33;
 pub const V_TEXT: u8 = 0x41;
 pub const V_NAME: u8 = 0x42;
@@ -40,6 +41,8 @@ pub enum Value {
     Enum(i32),
     /// From and to.
     Range(i32, i32),
+    /// A resolution, across and along, and whether that is for an inch (else for a centimetre).
+    Dots(i32, i32, bool),
     Text(String),
     Other(u8, Vec<u8>),
 }
@@ -127,7 +130,8 @@ pub fn get_printer_attributes(id: u32, uri: &str, user: &str) -> Vec<u8> {
     let mut r = Request::new(GET_PRINTER_ATTRIBUTES, id, uri, user);
     r.attr(V_KEYWORD, "requested-attributes", b"printer-name");
     for a in ["printer-state", "printer-state-reasons", "printer-is-accepting-jobs", "document-format-supported", "printer-make-and-model",
-        "copies-supported", "sides-supported", "sides-default", "print-color-mode-supported", "color-supported", "page-ranges-supported", "media-supported", "media-default", "media-ready"] {
+        "copies-supported", "sides-supported", "sides-default", "print-color-mode-supported", "color-supported", "page-ranges-supported", "media-supported", "media-default", "media-ready",
+        "pwg-raster-document-resolution-supported", "pwg-raster-document-type-supported", "pwg-raster-document-sheet-back"] {
         r.more(V_KEYWORD, a.as_bytes());
     }
     r.finish(&[])
@@ -199,6 +203,8 @@ fn value(tag: u8, raw: &[u8]) -> Option<Value> {
         V_INTEGER | V_ENUM => return None,
         V_RANGE if raw.len() == 8 => Value::Range(i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]), i32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]])),
         V_RANGE => return None,
+        V_RESOLUTION if raw.len() == 9 => Value::Dots(i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]), i32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]), raw[8] == 3),
+        V_RESOLUTION => return None,
         V_BOOLEAN if raw.len() == 1 => Value::Bool(raw[0] != 0),
         V_BOOLEAN => return None,
         0x41..=0x49 => Value::Text(String::from_utf8_lossy(raw).into_owned()),

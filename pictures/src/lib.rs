@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 mod bmp;
 pub mod cover;
 mod jpeg;
+pub mod page;
 mod png;
 mod turn;
 pub mod view;

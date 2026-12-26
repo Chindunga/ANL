@@ -29,19 +29,21 @@ pub fn cover<S: Source>(src: S, w: u32, h: u32, out: &mut [u32]) -> Result<bool,
     Ok(damaged)
 }
 
+/// The place of the middle of pixel `i` of `n` among `m`, in 256ths, counted from the middle of the first one: the two it is
+/// between, and how far it is on the way.
+pub(crate) fn between(i: u32, n: u32, m: u32) -> (u32, u32, u32) {
+    let v = ((2 * i as u64 + 1) * m as u64 * 128 / n as u64).saturating_sub(128).min((m as u64 - 1) * 256);
+    ((v >> 8) as u32, ((v >> 8) as u32 + 1).min(m - 1), (v & 255) as u32)
+}
+
 /// `px` (three bytes a pixel, stored `size`) as it is seen, made `w` x `h`: between two pixels it is a mix of both.
 fn stretch(px: &[u8], size: (u32, u32), turn: Turn, w: u32, h: u32, out: &mut [u32]) {
     let (sw, sh) = turn.size(size.0, size.1);
     if px.len() != size.0 as usize * size.1 as usize * 3 || px.is_empty() { return; }
     let at = |x: u32, y: u32| { let (sx, sy) = turn.stored(x, y, size.0, size.1); let i = (sy as usize * size.0 as usize + sx as usize) * 3; [px[i] as u32, px[i + 1] as u32, px[i + 2] as u32] };
-    // The place of the middle of pixel `i` of `n` among `m`, in 256ths, counted from the middle of the first one.
-    let place = |i: u32, n: u32, m: u32| -> (u32, u32, u32) {
-        let v = ((2 * i as u64 + 1) * m as u64 * 128 / n as u64).saturating_sub(128).min((m as u64 - 1) * 256);
-        ((v >> 8) as u32, ((v >> 8) as u32 + 1).min(m - 1), (v & 255) as u32)
-    };
-    let across: Vec<(u32, u32, u32)> = (0..w).map(|x| place(x, w, sw)).collect();
+    let across: Vec<(u32, u32, u32)> = (0..w).map(|x| between(x, w, sw)).collect();
     for (y, row) in out.chunks_exact_mut(w as usize).enumerate() {
-        let (y0, y1, fy) = place(y as u32, h, sh);
+        let (y0, y1, fy) = between(y as u32, h, sh);
         for (o, &(x0, x1, fx)) in row.iter_mut().zip(&across) {
             *o = if fx == 0 && fy == 0 { let c = at(x0, y0); c[0] << 16 | c[1] << 8 | c[2] } else {
                 let (a, b, c, d) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));

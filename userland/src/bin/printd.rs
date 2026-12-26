@@ -5,12 +5,15 @@
 //! again while a printer is busy or does not answer, and asks printers what they are (Get-Printer-Attributes).
 //! An `ipps://` printer is spoken to over TLS 1.3 and must show the certificate an admin trusted for it (`pintls`).
 //! It finds printers on the network, and the address of a `.local` name each time it is needed, by multicast DNS.
+//! A text file for a printer that takes none goes to it as pages, drawn here while they are sent (`gfx::paper`), and so
+//! does a picture of a kind the printer does not take.
 //! The protocol with the kernel is in `abi/printipc.rs`; the IPP and HTTP in the `printproto` crate.
 #![no_std]
 #![no_main]
 extern crate alloc;
 use alloc::collections::VecDeque;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use aurora_userland::printipc::{self as ipc, Ctl};
@@ -18,7 +21,9 @@ use aurora_userland::sysabi::{self as s};
 use aurora_userland::*;
 use core::ptr::{addr_of, addr_of_mut, read_volatile as rv, write_volatile as wv};
 use core::sync::atomic::{fence, Ordering};
-use printproto::{http, ipp, mdns, options::{left_out, Can, Options}, uri::PrinterUri};
+use gfx::{paper::{Photo, Sheets}, text::{Face, Fonts}};
+use pictures::page::{Page as OnPage, Place};
+use printproto::{http, ipp, mdns, options::{is_picture, left_out, Can, Options, Sides}, uri::PrinterUri};
 entry!(main);
 #[path = "../pintls.rs"]
 mod pintls;
@@ -28,7 +33,7 @@ mod tls;
 
 #[global_allocator]
 static ALLOC: UserHeap = UserHeap::empty();
-const HEAP_BYTES: usize = 24 << 20;
+const HEAP_BYTES: usize = ipc::HEAP_BYTES as usize;
 /// Documents waiting, in all (a job beyond it is refused).
 const QUEUE_BYTES: usize = 16 << 20;
 /// Tries for a printer that is busy or does not answer, and the wait between them.
@@ -37,6 +42,8 @@ const RETRY_MS: u64 = 3_000;
 /// The longest a check or a job may take, from the connection to the last byte of the answer.
 const CHECK_MS: u64 = 8_000;
 const JOB_MS: u64 = 60_000;
+/// How long a printer may take no more of the pages that are drawn for it: it prints meanwhile.
+const PAGES_MS: u64 = 180_000;
 /// How long a search for printers listens, and how long a printer's name is looked for before the try fails.
 const FIND_MS: u64 = 3_000;
 const NAME_MS: u64 = 3_000;
@@ -58,8 +65,8 @@ fn log(t: &str) { say(t); say("\n"); }
 
 fn dotted(a: [u8; 4]) -> String { format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]) }
 
-fn map(bytes: usize) -> *mut u8 {
-    match mmap_anon(bytes, true, true) { Ok(p) => p, Err(_) => { log("printd: out of memory"); exit(1) } }
+fn map(bytes: usize, now: bool) -> *mut u8 {
+    match mmap_anon(bytes, true, now) { Ok(p) => p, Err(_) => { log("printd: out of memory"); exit(1) } }
 }
 
 struct Job {
@@ -71,12 +78,70 @@ struct Job {
     how: Options,
     /// The certificate an `ipps://` printer must show.
     pin: Option<[u8; 32]>,
-    doc: Vec<u8>,
+    doc: Doc,
+    /// What it takes of the queue's room.
+    room: usize,
     tries: u32,
     /// Not before this time (a retry).
     at_ms: u64,
     /// Why the last try failed.
     last: String,
+    /// Its printer was asked what it takes, as nothing had been heard from it.
+    asked: bool,
+}
+
+/// A document. While it is read as a picture, two have it.
+#[derive(Clone)]
+struct Doc(Rc<Vec<u8>>);
+impl core::ops::Deref for Doc { type Target = [u8]; fn deref(&self) -> &[u8] { &self.0 } }
+impl pictures::Source for Doc { fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Option<usize> { (&self.0[..]).read_at(off, buf) } }
+
+impl Job {
+    fn text(&self) -> &str { core::str::from_utf8(&self.doc).unwrap_or("") }
+}
+
+/// The font of text on paper: the Terminal's, with letters of other scripts. It is read when it is needed.
+fn fonts() -> Fonts {
+    static MONO: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular-sub.ttf");
+    let mut f = Fonts::new(MONO, MONO, MONO);
+    f.add_more(Face::Mono, include_bytes!("../../../assets/fonts/JetBrainsMono-Regular-more.ttf"));
+    f.add_fallback(include_bytes!("../../../assets/fonts/NotoSansArabic-sub.ttf"));
+    f.add_fallback(include_bytes!("../../../assets/fonts/NotoSansHebrew-sub.ttf"));
+    f
+}
+
+/// What is drawn on them.
+enum Drawn { Text(Sheets, Fonts), Picture(Photo) }
+
+/// A document on its way as pages.
+struct Pages { drawn: Drawn, /// Pieces that went out.
+    pieces: u32, over: bool }
+
+/// A picture for paper that is being read, a little at a time: a large one takes seconds, and the kernel's requests go on.
+struct Reading { job: Job, pic: pictures::Job<Doc>, place: Place, can: Can }
+/// So long at a time.
+const READ_MS: u64 = 20;
+
+impl Pages {
+    fn new(drawn: Drawn) -> Pages { Pages { drawn, pieces: 0, over: false } }
+    fn printed(&self) -> usize { match &self.drawn { Drawn::Text(s, _) => s.printed(), Drawn::Picture(p) => p.printed() } }
+    /// For the log: how many pages of how many, on what paper, how fine.
+    fn about(&self) -> String {
+        let (n, all, paper, dpi) = match &self.drawn { Drawn::Text(s, _) => (s.printed(), s.pages(), s.paper(), s.dpi()), Drawn::Picture(p) => (p.printed(), 1, p.paper(), p.dpi()) };
+        format!("{} of {} on {}, {} dots per inch", n, all, paper, dpi)
+    }
+    /// The next piece of the request, and after the last one its end; then nothing.
+    fn next(&mut self, text: &str) -> Option<Vec<u8>> {
+        if self.over { return None; }
+        self.pieces += 1;
+        let mut v = Vec::new();
+        self.over = !match &mut self.drawn { Drawn::Text(s, f) => s.more(f, text, &mut v), Drawn::Picture(p) => p.more(&mut v) };
+        let mut out = if v.is_empty() { Vec::new() } else { http::chunk(&v) };
+        if self.over { out.extend_from_slice(&http::chunk(&[])); }
+        Some(out)
+    }
+    /// The printer has some of it, and may have begun to print: another try could print pages twice.
+    fn begun(&self) -> bool { self.pieces > 1 }
 }
 
 /// A job that is done, in the status.
@@ -100,7 +165,12 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
 }
 
 /// One request on its way: the connection, what is still to send, what came back.
-struct Xfer { conn: NetConn, out: Vec<u8>, sent: usize, got: Vec<u8>, since: u64, limit: u64, work: Work }
+struct Xfer { conn: NetConn, out: Vec<u8>, sent: usize, got: Vec<u8>, since: u64, limit: u64, work: Work, pages: Option<Pages> }
+
+impl Xfer {
+    /// Whether another try can do no harm: the printer has not begun with the pages.
+    fn again(&self) -> bool { !self.pages.as_ref().is_some_and(Pages::begun) }
+}
 
 /// A question to the network on its way: printers, or the address of the printer `work` is for.
 struct Search { conn: NetConn, ask: mdns::Finder, since: u64, asked: usize, work: Option<Work> }
@@ -114,6 +184,9 @@ struct Printd {
     /// The certificates `ipps://` printers showed last, by address.
     certs: Vec<(String, String)>,
     xfer: Option<Xfer>,
+    reading: Option<Reading>,
+    /// The picture that was read last, for the job with that number, and what is asked of the printer for it.
+    ready: Option<(u32, Photo, Options)>,
     /// A search was asked for and has not started.
     find: bool,
     search: Option<Search>,
@@ -131,10 +204,11 @@ fn short(name: &str) -> &str { let mut e = name.len().min(40); while !name.is_ch
 impl Printd {
     fn status(&self) {
         let mut t = String::from("Print service (printd)\n");
-        if self.queue.is_empty() && self.done.is_empty() && self.xfer.as_ref().is_none_or(|x| matches!(x.work, Work::Check(_))) { t.push_str("  no jobs\n"); }
+        if self.queue.is_empty() && self.done.is_empty() && self.reading.is_none() && self.xfer.as_ref().is_none_or(|x| matches!(x.work, Work::Check(_))) { t.push_str("  no jobs\n"); }
         if let Some(Xfer { work: Work::Print(j), .. }) = self.xfer.as_ref() {
             t.push_str(&format!("  job {}  {}  {}  -> {}  sending ({} bytes, try {} of {})\n", j.no, short(&j.name), j.user, j.uri.text(), j.doc.len(), j.tries + 1, TRIES));
         }
+        if let Some(Reading { job: j, .. }) = &self.reading { t.push_str(&format!("  job {}  {}  {}  -> {}  drawing its page\n", j.no, short(&j.name), j.user, j.uri.text())); }
         for j in &self.queue {
             let why = if j.last.is_empty() { String::new() } else { format!(": {}", j.last) };
             t.push_str(&format!("  job {}  {}  {}  -> {}  waiting (try {} of {}){}\n", j.no, short(&j.name), j.user, j.uri.text(), j.tries + 1, TRIES, why));
@@ -163,7 +237,8 @@ impl Printd {
 
     fn finish(&mut self, j: Job, result: String, ok: bool) {
         if ok { put!(printed, get!(printed).wrapping_add(1)); } else { put!(failed, get!(failed).wrapping_add(1)); }
-        self.queued_bytes = self.queued_bytes.saturating_sub(j.doc.len());
+        self.queued_bytes = self.queued_bytes.saturating_sub(j.room);
+        if self.ready.as_ref().is_some_and(|r| r.0 == j.no) { self.ready = None; }
         self.done.push_back(Done { no: j.no, name: j.name, user: j.user, uri: j.uri.text(), result });
         while self.done.len() > DONE_KEPT { self.done.pop_front(); }
     }
@@ -194,12 +269,12 @@ impl Printd {
                     }
                     Some(uri) => {
                         let buf = get!(buf_addr) as *const u8;
-                        let doc = unsafe { core::slice::from_raw_parts(buf, len) }.to_vec();
+                        let doc = Doc(Rc::new(unsafe { core::slice::from_raw_parts(buf, len) }.to_vec()));
                         self.queued_bytes += doc.len();
                         let how = how.unwrap_or_default();
                         let chosen = how.text();
                         log(&format!("[ ok ] print: job {} ({} bytes, {}) queued for {}{}{}", seq, doc.len(), format, uri.text(), if chosen.is_empty() { "" } else { ": " }, chosen));
-                        self.queue.push_back(Job { no: seq, uri, name: name.into(), user: user.into(), format: format.into(), how, pin, doc, tries: 0, at_ms: 0, last: String::new() });
+                        self.queue.push_back(Job { no: seq, uri, name: name.into(), user: user.into(), format: format.into(), how, pin, room: doc.len(), doc, tries: 0, at_ms: 0, last: String::new(), asked: false });
                     }
                 }
             }
@@ -209,6 +284,7 @@ impl Printd {
             },
             ipc::POST_CANCEL => {
                 let no = first.trim().parse::<u32>().unwrap_or(0);
+                if self.reading.as_ref().is_some_and(|r| r.job.no == no) { if let Some(r) = self.reading.take() { self.queue.push_front(r.job); } }
                 match self.queue.iter().position(|j| j.no == no) {
                     Some(i) => { let j = self.queue.remove(i).unwrap(); log(&format!("[ ok ] print: job {} canceled before it was sent", no)); self.finish(j, String::from("canceled"), false); }
                     None => log(&format!("[warn] print: job {} is not waiting (sent, done or unknown); nothing canceled", no)),
@@ -231,9 +307,24 @@ impl Printd {
     /// Starts the next request if none is on its way: the first job whose time has come, then a check (a printer that is
     /// gone would keep the jobs waiting).
     fn start(&mut self, now: u64) {
-        if self.xfer.is_some() || self.search.is_some() { return; }
+        if self.xfer.is_some() || self.search.is_some() || self.reading.is_some() { return; }
         if core::mem::take(&mut self.find) { return self.look(None, now); }
-        let work = if let Some(i) = self.queue.iter().position(|j| j.at_ms <= now) { Work::Print(self.queue.remove(i).unwrap()) }
+        let work = if let Some(i) = self.queue.iter().position(|j| j.at_ms <= now) {
+                let mut j = self.queue.remove(i).unwrap();
+                if (j.format == "text/plain" || is_picture(&j.format)) && !j.asked && self.can(&j.uri).is_none() {
+                    // Whether it takes such a document has to be known first.
+                    j.asked = true;
+                    let c = Check { uri: j.uri.clone(), pin: j.pin };
+                    self.queue.push_front(j);
+                    Work::Check(c)
+                } else {
+                    let can = self.can(&j.uri).filter(|c| is_picture(&j.format) && c.drawn(&j.format)).cloned();
+                    match can {
+                        Some(can) if self.ready.as_ref().is_none_or(|r| r.0 != j.no) => return self.read(j, can, now),
+                        _ => Work::Print(j),
+                    }
+                }
+            }
             else if let Some(u) = self.checks.pop_front() { Work::Check(u) }
             else { return };
         let uri = work.to();
@@ -243,22 +334,76 @@ impl Printd {
         } else { uri.host.clone() };
         self.request_id = self.request_id.wrapping_add(1).max(1);
         let id = self.request_id;
-        let (uri, body, limit) = match &work {
-            Work::Check(c) => (c.uri.clone(), ipp::get_printer_attributes(id, &c.uri.text(), "print"), CHECK_MS),
-            Work::Print(j) => (j.uri.clone(), ipp::print_job(id, &j.uri.text(), &j.user, &j.name, &j.format, &j.how, &j.doc), JOB_MS),
+        let mut work = work;
+        let mut pages = None;
+        let (uri, out, limit) = match &mut work {
+            Work::Check(c) => (c.uri.clone(), http::post(&c.uri.host, c.uri.port, &c.uri.path, &ipp::get_printer_attributes(id, &c.uri.text(), "print")), CHECK_MS),
+            Work::Print(j) => match self.can(&j.uri).filter(|c| c.drawn(&j.format)).cloned() {
+                None => (j.uri.clone(), http::post(&j.uri.host, j.uri.port, &j.uri.path, &ipp::print_job(id, &j.uri.text(), &j.user, &j.name, &j.format, &j.how, &j.doc)), JOB_MS),
+                Some(can) => match self.ready.take().filter(|r| r.0 == j.no).map_or_else(|| draw(j, &can), |r| Ok((Pages::new(Drawn::Picture(r.1)), r.2))) {
+                    Ok((p, how)) => {
+                        log(&format!("[ ok ] print: job {} goes as pages that are drawn here: {}", j.no, p.about()));
+                        let mut out = http::post_in_pieces(&j.uri.host, j.uri.port, &j.uri.path);
+                        out.extend_from_slice(&http::chunk(&ipp::print_job(id, &j.uri.text(), &j.user, &j.name, "image/pwg-raster", &how, &[])));
+                        pages = Some(p);
+                        (j.uri.clone(), out, PAGES_MS)
+                    }
+                    Err(why) => return self.fail(work, why, false, now),
+                },
+            },
         };
-        let out = http::post(&uri.host, uri.port, &uri.path, &body);
         match net_open("tcp", &host, uri.port) {
-            Ok(conn) if uri.tls => return self.over_tls(conn, &uri, out, now + limit, work),
-            Ok(conn) => self.xfer = Some(Xfer { conn, out, sent: 0, got: Vec::new(), since: now, limit, work }),
+            Ok(conn) if uri.tls => return self.over_tls(conn, &uri, out, pages, now + limit, work),
+            Ok(conn) => self.xfer = Some(Xfer { conn, out, sent: 0, got: Vec::new(), since: now, limit, work, pages }),
             Err(e) => self.fail(work, format!("no connection to {}:{} ({})", uri.host, uri.port, e.text()), true, now),
         }
         self.status();
     }
 
+    /// Begins to read a picture for a printer that does not take it.
+    fn read(&mut self, j: Job, can: Can, now: u64) {
+        let begun = (|| {
+            let raster = can.raster.ok_or("it takes no pages")?;
+            let i = pictures::look(j.doc.clone()).map_err(|e| e.text())?;
+            let place = Photo::place(&i, &j.how, raster, can.papers.first().map(|p| p.as_str()))?;
+            // (Paper is white.)
+            Ok::<_, String>((pictures::Job::new(j.doc.clone(), 0xFF_FFFF, |i| place.want(i)).map_err(|e| e.text())?, place))
+        })();
+        match begun {
+            Ok((pic, place)) => { self.reading = Some(Reading { job: j, pic, place, can }); self.status(); }
+            Err(why) => self.fail(Work::Print(j), why, false, now),
+        }
+    }
+
+    /// Reads on; true while there is more to read.
+    fn reading(&mut self, now: u64) -> bool {
+        let Some(r) = self.reading.as_mut() else { return false };
+        let done = loop {
+            match r.pic.step() { Ok(false) if uptime_ms().saturating_sub(now) < READ_MS => {} e => break e }
+        };
+        if done == Ok(false) { return true; }
+        let Some(Reading { job, pic, place, can }) = self.reading.take() else { return false };
+        // Half a picture is a wasted sheet.
+        let r = match done { Err(e) => Err(String::from(e.text())), Ok(_) if pic.damaged() => Err(String::from(pictures::Why::Damaged.text())), Ok(_) => Ok(()) };
+        let made = r.and_then(|_| {
+            let raster = can.raster.ok_or("it takes no pages")?;
+            let photo = Photo::new(OnPage::new(pic, place), &job.how, raster, can.papers.first().map(|p| p.as_str()))?;
+            let mut how = job.how.clone();
+            if can.papers.iter().any(|p| p == photo.paper()) { how.paper = String::from(photo.paper()); }
+            // (Every copy is a sheet of its own.)
+            (how.copies, how.pages, how.sides) = (1, Vec::new(), can.two_sided.then_some(Sides::One));
+            Ok((photo, how))
+        });
+        match made {
+            Ok((photo, how)) => { self.ready = Some((job.no, photo, how)); self.queue.push_front(job); }
+            Err(why) => self.fail(Work::Print(job), why, false, now),
+        }
+        false
+    }
+
     /// A request to an `ipps://` printer, whole: the queue waits for it (for `until` at most). A document goes only
     /// to the certificate trusted for that printer.
-    fn over_tls(&mut self, conn: NetConn, uri: &PrinterUri, out: Vec<u8>, until: u64, work: Work) {
+    fn over_tls(&mut self, conn: NetConn, uri: &PrinterUri, out: Vec<u8>, mut pages: Option<Pages>, until: u64, work: Work) {
         let pin = match &work { Work::Print(j) => j.pin, Work::Check(c) => c.pin };
         let now = uptime_ms();
         if pin.is_none() && matches!(work, Work::Print(_)) {
@@ -266,7 +411,12 @@ impl Printd {
             return self.fail(work, String::from("no certificate is trusted for this printer"), false, now);
         }
         let mut seen = None;
-        let r = pintls::exchange(conn, &uri.host, pin, &out, until, &mut seen, |got, closed| match http::answer(got, closed) {
+        let text = match &work { Work::Print(j) => j.text(), Work::Check(_) => "" };
+        // (Many pages take longer than the time there is for one request.)
+        let until = until + pages.as_ref().map_or(0, |p| p.printed() as u64 * 5_000);
+        let mut first = Some(out);
+        let next = || first.take().or_else(|| pages.as_mut()?.next(text));
+        let r = pintls::exchange(conn, &uri.host, pin, next, until, &mut seen, |got, closed| match http::answer(got, closed) {
             http::Answer::Partial => None,
             a => Some(a),
         });
@@ -284,7 +434,7 @@ impl Printd {
                 self.answered(work, code, body, now)
             }
             Ok(_) => self.fail(work, String::from("the printer's answer is not HTTP"), false, now),
-            Err(f) => self.fail(work, f.why, f.again, now),
+            Err(f) => self.fail(work, f.why, f.again && !pages.is_some_and(|p| p.begun()), now),
         }
     }
 
@@ -373,6 +523,9 @@ impl Printd {
         self.status();
     }
 
+    /// What the printer at `u` can do, once it said so.
+    fn can(&self, u: &PrinterUri) -> Option<&Can> { let u = u.text(); self.printers.iter().find(|p| p.0 == u)?.2.as_ref() }
+
     /// What a printer was heard to say. What it can do stays known while it does not answer.
     fn heard(&mut self, uri: String, what: String, can: Option<Can>) {
         match self.printers.iter_mut().find(|p| p.0 == uri) {
@@ -426,8 +579,15 @@ impl Printd {
         if now.saturating_sub(x.since) > x.limit {
             let x = self.xfer.take().unwrap();
             let _ = net_close(x.conn);
-            self.fail(x.work, format!("no answer within {} s", x.limit / 1000), true, now);
+            let again = x.again();
+            self.fail(x.work, format!("no answer within {} s", x.limit / 1000), again, now);
             return false;
+        }
+        // Its next pages, once it took the last ones. (One piece a time: the kernel's requests are not kept waiting.)
+        if x.sent == x.out.len() {
+            if let (Some(p), Work::Print(j)) = (x.pages.as_mut(), &x.work) {
+                if let Some(piece) = p.next(j.text()) { (x.out, x.sent, x.since) = (piece, 0, now); }
+            }
         }
         while x.sent < x.out.len() {
             // Past the start, the room it needs is taken from what went out before.
@@ -435,7 +595,7 @@ impl Printd {
             match r {
                 Ok(0) => break,
                 Ok(k) => x.sent += k,
-                Err(e) => { let x = self.xfer.take().unwrap(); let _ = net_close(x.conn); self.fail(x.work, format!("the connection failed ({})", e.text()), true, now); return false; }
+                Err(e) => { let x = self.xfer.take().unwrap(); let _ = net_close(x.conn); let again = x.again(); self.fail(x.work, format!("the connection failed ({})", e.text()), again, now); return false; }
             }
         }
         let mut buf = [0u8; NET_PIECE];
@@ -447,21 +607,36 @@ impl Printd {
                     if closed && x.sent < x.out.len() && x.got.is_empty() {
                         let x = self.xfer.take().unwrap();
                         let _ = net_close(x.conn);
-                        self.fail(x.work, String::from("the printer did not take the connection"), true, now);
+                        let again = x.again();
+                        self.fail(x.work, String::from("the printer did not take the connection"), again, now);
                         return false;
                     }
                     match http::answer(&x.got, closed) {
                         http::Answer::Done(code, body) => { let x = self.xfer.take().unwrap(); let _ = net_close(x.conn); self.answered(x.work, code, body, now); return false; }
                         http::Answer::Bad => { let x = self.xfer.take().unwrap(); let _ = net_close(x.conn); self.fail(x.work, String::from("the printer's answer is not HTTP"), false, now); return false; }
-                        http::Answer::Partial if closed => { let x = self.xfer.take().unwrap(); let _ = net_close(x.conn); self.fail(x.work, String::from("the printer closed the connection early"), true, now); return false; }
+                        http::Answer::Partial if closed => { let x = self.xfer.take().unwrap(); let _ = net_close(x.conn); let again = x.again(); self.fail(x.work, String::from("the printer closed the connection early"), again, now); return false; }
                         http::Answer::Partial => if k == 0 { break },
                     }
                 }
-                Err(e) => { let x = self.xfer.take().unwrap(); let _ = net_close(x.conn); self.fail(x.work, format!("the connection failed ({})", e.text()), true, now); return false; }
+                Err(e) => { let x = self.xfer.take().unwrap(); let _ = net_close(x.conn); let again = x.again(); self.fail(x.work, format!("the connection failed ({})", e.text()), again, now); return false; }
             }
         }
         true
     }
+}
+
+/// Lays a text file out for a printer that takes none, and says what is asked of the printer then: which pages, and how
+/// often, is seen to here.
+fn draw(j: &mut Job, can: &Can) -> Result<(Pages, Options), String> {
+    if core::str::from_utf8(&j.doc).is_err() { j.doc = Doc(Rc::new(String::from_utf8_lossy(&j.doc).into_owned().into_bytes())); }
+    let raster = can.raster.ok_or("it takes no pages")?;
+    let mut how = j.how.clone();
+    if how.sides.is_none() && can.two_sided { how.sides = Some(can.sides); }
+    let mut fonts = fonts();
+    let sheets = Sheets::new(&mut fonts, j.text(), &j.name, &how, raster, can.papers.first().map(|p| p.as_str()))?;
+    if can.papers.iter().any(|p| p == sheets.paper()) { how.paper = String::from(sheets.paper()); }
+    (how.copies, how.pages) = (1, Vec::new());
+    Ok((Pages::new(Drawn::Text(sheets, fonts)), how))
 }
 
 /// The TLS handshake needs more stack than a program starts with.
@@ -469,17 +644,18 @@ fn main() -> i32 { run_on_stack(512 * 1024, serve) }
 
 extern "C" fn serve() -> ! {
     let _ = restrict(s::ALLOW_CONSOLE | s::ALLOW_MEMORY | s::ALLOW_IPC | s::ALLOW_FILES | s::ALLOW_NET, true);
-    let heap = map(HEAP_BYTES);
+    // (The heap takes memory as it is used: most of the time little of it is.)
+    let heap = map(HEAP_BYTES, false);
     unsafe { ALLOC.init(heap, HEAP_BYTES) };
     let mut b = [0u8; s::MSG_MAX + 4];
     loop {
         if let Ok((0, n)) = msg_recv_wait(&mut b, 1000) { if n > 0 && b[4] == ipc::MSG_START { break; } }
     }
     let ctl_bytes = (core::mem::size_of::<Ctl>() + 4095) & !4095;
-    unsafe { CTL = map(ctl_bytes) as *mut Ctl };
-    put!(buf_addr, map(ipc::BUF_BYTES as usize) as u64);
+    unsafe { CTL = map(ctl_bytes, true) as *mut Ctl };
+    put!(buf_addr, map(ipc::BUF_BYTES as usize, true) as u64);
     put!(version, ipc::VERSION);
-    let mut d = Printd { queue: VecDeque::new(), checks: VecDeque::new(), done: VecDeque::new(), printers: Vec::new(), certs: Vec::new(), xfer: None, find: false, search: None, found: None, names: Vec::new(), queued_bytes: 0, request_id: 0 };
+    let mut d = Printd { queue: VecDeque::new(), checks: VecDeque::new(), done: VecDeque::new(), printers: Vec::new(), certs: Vec::new(), xfer: None, reading: None, ready: None, find: false, search: None, found: None, names: Vec::new(), queued_bytes: 0, request_id: 0 };
     d.status();
     fence(Ordering::SeqCst);
     put!(magic, ipc::MAGIC);
@@ -489,6 +665,8 @@ extern "C" fn serve() -> ! {
         d.post();
         d.start(now);
         let busy = d.step(now);
+        // While a picture is read, or there are pages to draw, nothing is waited for.
+        if d.reading(now) || d.xfer.as_ref().is_some_and(|x| x.sent == x.out.len() && x.pages.as_ref().is_some_and(|p| !p.over)) { let _ = msg_recv(&mut b); continue; }
         // A request on its way: wait for its connection (briefly, so posts are taken too); otherwise for the
         // kernel, or until the next retry is due.
         if d.listen(now) {

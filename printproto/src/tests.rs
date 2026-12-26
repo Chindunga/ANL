@@ -1,8 +1,10 @@
 use alloc::format;
 use crate::http::{self, Answer};
 use crate::ipp::{self, Response, Value};
-use crate::options::{self, Can, Options, Sides};
+use crate::options::{self, Can, Kinds, Options, Raster, Sides};
+use crate::raster::{self, Back};
 use crate::uri::PrinterUri;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 fn attr(out: &mut Vec<u8>, tag: u8, name: &str, v: &[u8]) {
@@ -85,6 +87,8 @@ fn pages_and_papers_as_people_write_them() {
     assert_eq!(options::paper("A4").as_deref(), Some("iso_a4_210x297mm"));
     assert_eq!(options::paper("no. 10 envelope").as_deref(), Some("na_number-10_4.125x9.5in"));
     assert_eq!(options::paper("om_small-photo_100x150mm").as_deref(), Some("om_small-photo_100x150mm"));
+    assert_eq!([options::paper_size("iso_a4_210x297mm"), options::paper_size("na_number-10_4.125x9.5in"), options::paper_size("na_letter_8.5x11in")], [Some((21000, 29700)), Some((10477, 24130)), Some((21590, 27940))]);
+    for bad in ["iso_a4", "a_b_c", "x_1x1mm", "x_9999x10mm", "x_210x297", "x_-5x10in", "x_1.2345x10in", "x_.5x3in", "x_1e3x5in", ""] { assert_eq!(options::paper_size(bad), None, "{bad}"); }
     assert_eq!((options::paper("a9"), options::paper("a b_c")), (None, None));
     assert_eq!(options::paper_name("om_small-photo_100x150mm"), "small photo (100 x 150 mm)");
     assert_eq!((options::paper_name("na_letter_8.5x11in"), options::paper_name("odd"), options::paper_name("a_b_c")), ("Letter".into(), "odd".into(), "a_b_c".into()));
@@ -109,6 +113,45 @@ fn what_a_printer_can_do() {
     let can = Can::of(&Response::parse(&b).unwrap());
     assert_eq!(can.text(), "copies=99 sides=two-sided-long-edge grey pages papers=iso_a4_210x297mm,om_card_54x86mm,na_letter_8.5x11in,iso_a5_148x210mm");
     assert_eq!((Can::parse(&can.text()).as_ref(), can.about()), (Some(&can), "both sides, colour, A4, card (54 x 86 mm), Letter, A5".into()));
+    // How it takes documents: this one no text, but pages that are drawn for it.
+    assert_eq!((can.text, can.raster, can.drawn("text/plain")), (false, None, false));
+    b.pop();
+    attr(&mut b, 0x49, "document-format-supported", b"application/pdf");
+    attr(&mut b, 0x49, "", b"image/pwg-raster");
+    let most = Can::of(&Response::parse(&[&b[..], &[3]].concat()).unwrap());
+    assert_eq!(most.raster, Some(Raster { dpi: 300, back: Back::Normal, kinds: Kinds::Grey }), "what the standard asks of every one");
+    let dots = |x: i32, y: i32, unit: u8| [&x.to_be_bytes()[..], &y.to_be_bytes(), &[unit]].concat();
+    attr(&mut b, 0x32, "pwg-raster-document-resolution-supported", &dots(120, 120, 4));
+    for d in [dots(1200, 1200, 3), dots(600, 600, 3), dots(300, 600, 3), dots(200, 200, 3)] { attr(&mut b, 0x32, "", &d); }
+    attr(&mut b, 0x44, "pwg-raster-document-type-supported", b"srgb_8");
+    attr(&mut b, 0x44, "pwg-raster-document-sheet-back", b"rotated");
+    let odd = Can::of(&Response::parse(&[&b[..], &[3]].concat()).unwrap());
+    assert_eq!(odd.raster, Some(Raster { dpi: 600, back: Back::Rotated, kinds: Kinds::Colour }));
+    assert!(odd.text().ends_with(" raster=600/rotated/srgb") && Can::parse(&odd.text()).as_ref() == Some(&odd));
+    assert!(odd.drawn("text/plain") && !odd.drawn("application/pdf"));
+    // Of those any pages can be printed, any number of times, whatever the printer can.
+    let few = Can { copies: 1, pages: false, ..odd.clone() };
+    assert_eq!((few.clone().with("text/plain").copies, few.clone().with("text/plain").pages, few.clone().with("application/pdf")), (99, true, few));
+    for (kinds, takes) in [(&b"black_1"[..], None), (b"sgray_8", Some(300))] {
+        let mut b = alloc::vec![0x01, 0x01, 0x00, 0x00, 0, 0, 0, 2, 0x04];
+        attr(&mut b, 0x49, "document-format-supported", b"Text/Plain; charset=utf-8");
+        attr(&mut b, 0x49, "", b"image/pwg-raster");
+        attr(&mut b, 0x44, "pwg-raster-document-type-supported", kinds);
+        b.push(3);
+        let c = Can::of(&Response::parse(&b).unwrap());
+        assert_eq!((c.text, c.raster.map(|r| r.dpi), c.drawn("text/plain")), (true, takes, false));
+    }
+    // Pictures: those it does not take itself are drawn too, one page each; in colour if it takes that.
+    let mut b2 = alloc::vec![0x01, 0x01, 0x00, 0x00, 0, 0, 0, 2, 0x04];
+    for (k, f) in ["image/jpeg", "image/pwg-raster", "text/plain"].into_iter().enumerate() { attr(&mut b2, 0x49, if k == 0 { "document-format-supported" } else { "" }, f.as_bytes()); }
+    for (k, f) in ["srgb_8", "sgray_8"].into_iter().enumerate() { attr(&mut b2, 0x44, if k == 0 { "pwg-raster-document-type-supported" } else { "" }, f.as_bytes()); }
+    b2.push(3);
+    let c = Can::of(&Response::parse(&b2).unwrap());
+    assert_eq!((c.text().as_str(), Can::parse(&c.text()).as_ref()), ("copies=1 text jpeg raster=300/normal/both", Some(&c)));
+    assert_eq!(["image/jpeg", "image/png", "image/bmp", "image/gif"].map(|f| c.drawn(f)), [false, true, true, false]);
+    let one = c.with("image/png");
+    assert_eq!((one.copies, one.pages, options::format_of("a.PNG"), options::format_of("b.bmp")), (99, false, "image/png", "image/bmp"));
+    for bad in ["raster=300", "raster=300/up", "raster=100/normal", "raster=300/normal/x", "raster=300/normal/srgb/x"] { assert_eq!(Can::parse(bad), None, "{bad}"); }
     // One that says nothing of it.
     let old = Can::of(&Response::parse(&[1, 1, 0, 0, 0, 0, 0, 2, 4, 3]).unwrap());
     assert_eq!((old.text(), Can::parse("copies=1")), ("copies=1".into(), Some(old.clone())));
@@ -141,7 +184,7 @@ fn get_printer_attributes_asks_for_several_values_of_one_attribute() {
     // Read back with the response reader (the layout of a request and a response is the same after the header).
     let r = Response::parse(&b).unwrap();
     let a = r.get("requested-attributes").unwrap();
-    assert_eq!(a.values.len(), 15);
+    assert_eq!(a.values.len(), 18);
     assert_eq!(a.values[1], Value::Text("printer-state".into()));
     assert_eq!(*b.last().unwrap(), ipp::TAG_END);
 }
@@ -255,4 +298,87 @@ fn http_answers_made_to_break_the_reader() {
     assert_eq!(http::answer(&a, false), Answer::Partial);
     a.resize(http::ANSWER_MAX + 1, b'x');
     assert_eq!(http::answer(&a, false), Answer::Bad);
+}
+
+/// Reads rows as the standard describes them.
+fn rows(mut b: &[u8], width: usize, px: usize, height: usize) -> (Vec<Vec<u8>>, &[u8]) {
+    let mut v: Vec<Vec<u8>> = Vec::new();
+    while v.len() < height {
+        let n = b[0] as usize + 1;
+        b = &b[1..];
+        let mut row = Vec::new();
+        while row.len() < width * px {
+            let c = b[0] as usize;
+            assert_ne!(c, 128);
+            let k = if c < 128 { px } else { (257 - c) * px };
+            let one = &b[1..1 + k];
+            for _ in 0..if c < 128 { c + 1 } else { 1 } { row.extend_from_slice(one); }
+            b = &b[1 + k..];
+        }
+        assert_eq!(row.len(), width * px);
+        for _ in 0..n { v.push(row.clone()); }
+    }
+    assert_eq!(v.len(), height);
+    (v, b)
+}
+
+#[test]
+fn rows_of_a_page_come_back() {
+    let mut seed = 7u32;
+    let mut next = |n: u32| { seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345); (seed >> 16) % n };
+    for (width, colour) in [(1u32, false), (2, true), (127, false), (128, true), (129, false), (700, false), (700, true)] {
+        let page = raster::Page { dpi: 300, width, height: 0, paper: "iso_a4_210x297mm", size: (21000, 29700), colour, duplex: false, short: false, turned: (false, false), pages: 1 };
+        let mut want: Vec<Vec<u8>> = Vec::new();
+        let (mut w, mut out) = (raster::Rows::new(&page), Vec::new());
+        for k in 0..60 {
+            // Runs of all lengths, single pixels, and the same row often enough to go over what one byte can say.
+            let mut row = Vec::new();
+            while row.len() < page.row_bytes() {
+                let p: Vec<u8> = (0..page.pixel()).map(|_| next(3) as u8 * 100).collect();
+                for _ in 0..[1, 1, 2, 3, 130, 300][next(6) as usize] { if row.len() < page.row_bytes() { row.extend_from_slice(&p); } }
+            }
+            let n = [1, 1, 2, 256, 257, 600][k % 6];
+            w.push(&row, n, &mut out);
+            for _ in 0..n { want.push(row.clone()); }
+        }
+        w.flush(&mut out);
+        let (got, rest) = rows(&out, width as usize, page.pixel(), want.len());
+        assert!(got == want && rest.is_empty(), "{width} {colour}");
+        assert!(out.len() < 60 * (page.row_bytes() + page.row_bytes() / 60 + 8) + 60 * 3 * 700, "{}", out.len());
+    }
+    // A white page takes next to nothing.
+    let page = raster::Page { dpi: 300, width: 2480, height: 3508, paper: "iso_a4_210x297mm", size: (21000, 29700), colour: false, duplex: true, short: false, turned: Back::Rotated.turned(false), pages: 2 };
+    let (mut w, mut out) = (raster::Rows::new(&page), Vec::new());
+    page.head(&mut out);
+    assert_eq!((out.len(), &out[..9], &out[456..464], &out[452..456]), (raster::HEAD, &b"PwgRaster"[..], &[255; 8][..], &[0, 0, 0, 2][..]));
+    w.push(&alloc::vec![255; 2480], 3508, &mut out);
+    w.flush(&mut out);
+    assert_eq!(out.len(), raster::HEAD + 14 * (1 + 2 * 20));
+}
+
+#[test]
+fn a_document_in_pieces() {
+    let mut b = http::post_in_pieces("p.local", 631, "/ipp/print");
+    assert!(b.starts_with(b"POST /ipp/print HTTP/1.1\r\nHost: p.local:631\r\n") && b.ends_with(b"\r\n\r\n"));
+    assert!(!String::from_utf8_lossy(&b).contains("Content-Length") && String::from_utf8_lossy(&b).contains("\r\nTransfer-Encoding: chunked\r\n"));
+    b.clear();
+    for p in [&[7u8; 300][..], b"x", b""] { b.extend_from_slice(&http::chunk(p)); }
+    assert_eq!((&b[..5], b.len(), &b[b.len() - 11..]), (&b"12c\r\n"[..], 5 + 302 + 3 + 3 + 5, &b"1\r\nx\r\n0\r\n\r\n"[..]));
+    // Read back as an answer's chunks are.
+    let all = [&b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..], &b].concat();
+    assert_eq!(http::answer(&all, false), Answer::Done(200, [&[7u8; 300][..], b"x"].concat()));
+}
+
+/// The header CUPS 2.4.7 writes for this page (`cupsRasterInitPWGHeader`, written with `CUPS_RASTER_WRITE_PWG`), the words
+/// in it that are not 0.
+#[test]
+fn a_page_header_is_the_one_cups_writes() {
+    let page = raster::Page { dpi: 300, width: 2480, height: 3507, paper: "iso_a4_210x297mm", size: (21000, 29700), colour: false, duplex: true, short: true, turned: Back::Flipped.turned(true), pages: 2 };
+    let mut h = Vec::new();
+    page.head(&mut h);
+    let words: Vec<(usize, u32)> = (64..1732).step_by(4).map(|i| (i, u32::from_be_bytes(h[i..i + 4].try_into().unwrap()))).filter(|w| w.1 != 0).collect();
+    assert_eq!(words, [(272, 1), (276, 300), (280, 300), (292, 595), (296, 841), (340, 1), (352, 595), (356, 841), (368, 1), (372, 2480), (376, 3507), (384, 8), (388, 8), (392, 2480), (400, 18), (420, 1),
+        (452, 2), (456, u32::MAX), (460, 1), (480, 0xFF_FFFF)]);
+    let text = |at: usize| core::str::from_utf8(&h[at..at + 64]).unwrap().trim_end_matches('\0');
+    assert_eq!((text(0), text(1732), h.len()), ("PwgRaster", "iso_a4_210x297mm", raster::HEAD));
 }

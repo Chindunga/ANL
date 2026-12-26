@@ -38,6 +38,9 @@ pub const POST_FIND: u32 = 4;
 
 /// The document buffer: the largest document one request carries.
 pub const BUF_BYTES: u64 = 4 << 20;
+/// The daemon's heap: the jobs that wait, the one on its way, and the fonts while a text is drawn. The kernel lets it map
+/// this, the document buffer and a little more.
+pub const HEAP_BYTES: u64 = 32 << 20;
 pub const POST_TEXT: usize = 1024;
 pub const STATUS_BYTES: usize = 16384;
 
