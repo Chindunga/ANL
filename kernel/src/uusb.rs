@@ -200,15 +200,3 @@ pub fn resume(bdf: (u8, u8, u8)) {
         wr32(b, crate::proc::sysabi::blk::O_EPOCH, rd32(b, crate::proc::sysabi::blk::O_EPOCH).wrapping_add(1));
     });
 }
-
-/// HID usage ID -> (plain, shifted) character.
-pub fn usage_char(u: u8) -> Option<(char, char)> {
-    Some(match u {
-        0x04..=0x1D => { let c = (b'a' + u - 0x04) as char; (c, c.to_ascii_uppercase()) }
-        0x1E..=0x26 => { let d = (b'1' + u - 0x1E) as char; (d, b"!@#$%^&*("[(u - 0x1E) as usize] as char) }
-        0x27 => ('0', ')'), 0x2C => (' ', ' '), 0x2D => ('-', '_'), 0x2E => ('=', '+'), 0x2F => ('[', '{'),
-        0x30 => (']', '}'), 0x31 => ('\\', '|'), 0x33 => (';', ':'), 0x34 => ('\'', '"'), 0x35 => ('`', '~'),
-        0x36 => (',', '<'), 0x37 => ('.', '>'), 0x38 => ('/', '?'),
-        _ => return None,
-    })
-}

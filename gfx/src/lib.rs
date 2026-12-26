@@ -10,6 +10,7 @@ pub mod compositor;
 pub mod damage;
 pub mod desktop;
 pub mod icons;
+pub mod keys;
 pub mod lock;
 pub mod menubar;
 pub mod paper;

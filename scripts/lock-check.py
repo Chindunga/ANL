@@ -18,7 +18,6 @@ import collections, glob, os, re, sys
 UNDER = {
     "acpisvc::SVC": ["acpi_events::SEEN"],        # an event is noted while what acpid said is taken over
     "keyboard::HELD": ["keyboard::COMPOSER", "keyboard::PENDING"],  # a report's keys are composed one by one
-    "keyboard::COMPOSER": ["keyboard::PENDING"],
     "log::LOG": ["log::LOG_AT"],                  # the lines and their times, line for line
     "proc::AIO_INFLIGHT": ["proc::AIO"],          # a request moves back, and `call_cancel` must find it in one of them
     "runtime_pm::STATE": ["devlife::TABLE", "pci::CFG"],

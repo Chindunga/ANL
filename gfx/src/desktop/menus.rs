@@ -123,13 +123,13 @@ impl Desktop {
             "View" => {
                 if is(App::Terminal) { v.push(Item::new("Clear", Cmd::Clear).keys("Ctrl+L")); }
                 if is(App::TaskManager) { v.extend(TaskView::ALL.map(|t| Item::new(t.label(), Cmd::Tasks(t)).tick(self.tasks.view == t))); }
-                v.push(Item::new("Dark Appearance", Cmd::Dark).tick(self.dark).part());
-                v.push(Item::new("Zoom In", Cmd::Zoom(1)).keys("Super+=").on(self.zoom < ZOOM_MAX).part());
-                v.push(Item::new("Zoom Out", Cmd::Zoom(-1)).keys("Super+-").on(self.zoom > 1));
-                v.push(Item::new("Actual Size", Cmd::Zoom(0)).keys("Super+0").on(self.zoom > 1));
-                v.push(Item::new("Take Screenshot", Cmd::Shot(Shot::Screen)).keys("Print").part());
-                v.push(Item::new("Screenshot of the Window", Cmd::Shot(Shot::Window)).keys("Alt+Print").on(front.is_some()));
-                v.push(Item::new("Screenshot of an Area\u{2026}", Cmd::Shot(Shot::Area)).keys("Shift+Print"));
+                v.push(Item::new("Dark Appearance", Cmd::Dark).keys(self.key_for("dark")).tick(self.dark).part());
+                v.push(Item::new("Zoom In", Cmd::Zoom(1)).keys(self.key_for("zoom-in")).on(self.zoom < ZOOM_MAX).part());
+                v.push(Item::new("Zoom Out", Cmd::Zoom(-1)).keys(self.key_for("zoom-out")).on(self.zoom > 1));
+                v.push(Item::new("Actual Size", Cmd::Zoom(0)).keys(self.key_for("zoom-off")).on(self.zoom > 1));
+                v.push(Item::new("Take Screenshot", Cmd::Shot(Shot::Screen)).keys(self.key_for("screenshot")).part());
+                v.push(Item::new("Screenshot of the Window", Cmd::Shot(Shot::Window)).keys(self.key_for("screenshot-window")).on(front.is_some()));
+                v.push(Item::new("Screenshot of an Area\u{2026}", Cmd::Shot(Shot::Area)).keys(self.key_for("screenshot-area")));
             }
             "Go" => {
                 if is(App::Files) { v.push(Item::new("Enclosing Folder", Cmd::Up).keys("Backspace").on(self.files.path != "/")); }
@@ -142,28 +142,28 @@ impl Desktop {
                 v.push(Item::new("Applications", Cmd::Folder(apppkg::SYSTEM_APPS)));
                 v.push(Item::new("Software", Cmd::App(App::Software)).part());
                 v.push(Item::new("Settings", Cmd::App(App::Settings)));
-                v.push(Item::new("Task Manager", Cmd::App(App::TaskManager)).keys("Ctrl+Shift+Esc"));
-                v.push(Item::new("Notifications", Cmd::Notifications).keys("Super+N").part());
+                v.push(Item::new("Task Manager", Cmd::App(App::TaskManager)).keys(self.key_for("tasks")));
+                v.push(Item::new("Notifications", Cmd::Notifications).keys(self.key_for("notifications")).part());
                 v.push(Item::new("Wi-Fi Networks", Cmd::Wifi));
-                v.push(Item::new("Lock Screen", Cmd::Lock).keys("Super+L"));
+                v.push(Item::new("Lock Screen", Cmd::Lock).keys(self.key_for("lock")));
             }
             "Window" => {
                 let any = front.is_some();
                 let placed = at.and_then(|i| self.wins[i].placed).map(|p| p.1);
                 let sizes = front.is_some_and(|a| self.size_range(a).is_some());
                 v.push(Item::new("Minimise", Cmd::Minimise).keys(if placed.is_none() { "Super+Down" } else { "" }).on(any));
-                v.push(Item::new(if placed == Some(Spot::Full) { "Restore" } else { "Maximise" }, Cmd::Maximise).keys("Super+Up").on(sizes));
-                v.push(Item::new("Left Half", Cmd::Half(false)).keys("Super+Left").on(any).tick(placed == Some(Spot::Left)));
-                v.push(Item::new("Right Half", Cmd::Half(true)).keys("Super+Right").on(any).tick(placed == Some(Spot::Right)));
-                v.push(Item::new("Move", Cmd::Move).keys("Alt+F7").on(any));
-                v.push(Item::new("Size", Cmd::Size).keys("Alt+F8").on(sizes));
-                v.push(Item::new("Next Window", Cmd::Next).keys("Alt+Tab").on(self.wins.iter().filter(|w| !w.min).count() > 1));
-                v.push(Item::new("Close Window", Cmd::Close).keys("Alt+F4").on(any));
+                v.push(Item::new(if placed == Some(Spot::Full) { "Restore" } else { "Maximise" }, Cmd::Maximise).keys(self.key_for("maximise")).on(sizes));
+                v.push(Item::new("Left Half", Cmd::Half(false)).keys(self.key_for("left")).on(any).tick(placed == Some(Spot::Left)));
+                v.push(Item::new("Right Half", Cmd::Half(true)).keys(self.key_for("right")).on(any).tick(placed == Some(Spot::Right)));
+                v.push(Item::new("Move", Cmd::Move).keys(self.key_for("move")).on(any));
+                v.push(Item::new("Size", Cmd::Size).keys(self.key_for("size")).on(sizes));
+                v.push(Item::new("Next Window", Cmd::Next).keys(self.key_for("windows")).on(self.wins.iter().filter(|w| !w.min).count() > 1));
+                v.push(Item::new("Close Window", Cmd::Close).keys(self.key_for("close")).on(any));
                 let (first, last) = (self.desk == 0, self.desk + 1 == desks::DESKS);
-                v.push(Item::new("Previous Desktop", Cmd::Desk(To::Before)).keys("Super+Ctrl+Left").on(!first).part());
-                v.push(Item::new("Next Desktop", Cmd::Desk(To::Next)).keys("Super+Ctrl+Right").on(!last));
-                v.push(Item::new("Move to Previous Desktop", Cmd::Desk(To::TakeBefore)).keys("Super+Ctrl+Shift+Left").on(any && !first));
-                v.push(Item::new("Move to Next Desktop", Cmd::Desk(To::TakeNext)).keys("Super+Ctrl+Shift+Right").on(any && !last));
+                v.push(Item::new("Previous Desktop", Cmd::Desk(To::Before)).keys(self.key_for("desktop-before")).on(!first).part());
+                v.push(Item::new("Next Desktop", Cmd::Desk(To::Next)).keys(self.key_for("desktop-next")).on(!last));
+                v.push(Item::new("Move to Previous Desktop", Cmd::Desk(To::TakeBefore)).keys(self.key_for("take-before")).on(any && !first));
+                v.push(Item::new("Move to Next Desktop", Cmd::Desk(To::TakeNext)).keys(self.key_for("take-next")).on(any && !last));
                 // The built-in apps in their order, then program windows in the order they opened.
                 let apps = App::ALL.into_iter().filter(|&a| self.idx(a).is_some()).map(|a| (a, String::from(crate::theme::tr(a.name()))));
                 let programs = self.clients.iter().map(|c| (App::Client(c.slot), c.title.clone()));
@@ -177,7 +177,7 @@ impl Desktop {
             }
             _ => {
                 v.push(Item::new("Keyboard Shortcuts", Cmd::Keys));
-                v.push(Item::new("Find", Cmd::Find).keys("Super+Space"));
+                v.push(Item::new("Find", Cmd::Find).keys(self.key_for("find")));
                 v.push(Item::new("Accessibility", Cmd::Page(4)).part());
                 v.push(Item::new("About AuroraOS", Cmd::Page(0)));
             }
@@ -458,7 +458,7 @@ impl Desktop {
             Cmd::Lock => self.lock("menu", p),
             Cmd::Shot(what) => { self.shoot(what); }
             Cmd::Desk(to) => { self.desk_key(to, p); }
-            Cmd::Keys => { self.keys_list = Some(0); self.present_rect(menubar::keys_extent(self.w as f32, self.h as f32)); }
+            Cmd::Keys => self.open_keys(p),
         }
     }
 
@@ -475,44 +475,10 @@ impl Desktop {
         self.clip_at = self.now;
     }
 
-    /// Every event while the list of keys is shown: Escape, Enter or a click takes it away.
-    pub(super) fn keys_event(&mut self, ev: Event, p: &mut dyn Provider) -> Option<Redraw> {
-        let sel = self.keys_list?;
-        let last = menubar::KEYS.len() - 1;
-        let to = match ev {
-            Event::Pointer { x, y } => { self.cursor = self.onto_outputs(x, y); return Some(Redraw::Cursor); }
-            Event::Button(down) => {
-                if down == self.button { return Some(Redraw::None); }
-                self.button = down;
-                if !down { return Some(Redraw::None); }
-                None
-            }
-            Event::Wheel(_) | Event::Held(_) | Event::With { .. } | Event::Menu => return Some(Redraw::None),
-            Event::Key(k) => match k {
-                Key::Up | Key::BackTab => Some(sel.saturating_sub(1)),
-                Key::Down | Key::Tab => Some((sel + 1).min(last)),
-                Key::Home => Some(0),
-                Key::End => Some(last),
-                Key::Escape | Key::Enter | Key::Char(' ') | Key::Lock => None,
-                _ => return Some(Redraw::None),
-            },
-        };
-        self.keys_list = to;
-        self.present_rect(menubar::keys_extent(self.w as f32, self.h as f32));
-        if ev == Event::Key(Key::Lock) { self.lock("Super+L", p); }
-        Some(Redraw::Full)
-    }
-
     /// The open menu, or the list of keys, for the screen reader.
     pub(super) fn menu_node(&self) -> Option<crate::a11y::Node> {
-        use crate::a11y::{Node, Role, CHECKED, DISABLED, FOCUSED, SELECTED};
-        let (w, h) = (self.w as f32, self.h as f32);
-        if let Some(sel) = self.keys_list {
-            let n = menubar::KEYS.len();
-            let list = menubar::KEYS.iter().enumerate().fold(Node::new(Role::List, "", menubar::keys_rect(w, h)), |l, (i, (keys, what))|
-                l.child(Node::new(Role::ListItem, crate::theme::tr(what), menubar::keys_row(w, h, i)).value(*keys).pos(i, n).states(if i == sel { FOCUSED | SELECTED } else { 0 })));
-            return Some(Node::new(Role::Dialog, crate::theme::tr("Keyboard Shortcuts"), menubar::keys_rect(w, h)).child(list));
-        }
+        use crate::a11y::{Node, Role, CHECKED, DISABLED, FOCUSED};
+        if self.key_list.is_some() { return self.keys_node(); }
         let m = self.menu.as_ref()?;
         let n = m.items.len();
         let mut menu = Node::new(Role::Menu, m.name.clone(), m.panel).states(if m.sel.is_none() { FOCUSED } else { 0 });

@@ -295,7 +295,8 @@ real volumes when running serial-traced diagnostic media.
   search, arrows to select, Enter to open, Esc to close.
 - The menus in the bar (File, Edit, View, Go, Window, Help) belong to the window
   in front. Click one, or press Super+F10 and use the arrow keys, a first letter,
-  Enter and Esc. Help > Keyboard Shortcuts lists the keys.
+  Enter and Esc. Help > Keyboard Shortcuts lists the keys, and there you can
+  choose others, or give an app a key.
 - The right mouse button, or the Menu key or Shift+F10, opens a menu for what is
   there: files and folders, an open folder, the Terminal, Notes, a title bar, the
   desktop. Dragging from an empty place in Files draws a box that chooses what it

@@ -1,6 +1,7 @@
 //! How a person wants their desktop to look: kept in `~/.aura-prefs` beside the accessibility choices (`theme`, Settings).
 use crate::*;
 use aurora_gfx::desktop::look;
+use aurora_gfx::keys::{self, written, Own, Stroke, What, ACTIONS};
 
 /// The largest picture that is read for the wallpaper (`mediad` takes no more).
 pub const WALLPAPER_MOST: u64 = 32 << 20;
@@ -24,6 +25,37 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         if l > 0 { return Err(format!("it is marked {}, and a wallpaper is seen by whoever is near", mac::name(l))); }
         if st.size > WALLPAPER_MOST { return Err(format!("it is larger than {} MiB", WALLPAPER_MOST >> 20)); }
         Ok(st.size)
+    }
+
+    /// `keys`: which keys do what on the desktop. What is chosen is kept for the person (`aurora_gfx::keys`).
+    pub(crate) fn keys(&mut self, a: &[&str], r: &mut Run) {
+        let path = format!("{}/{}", self.me.home.trim_end_matches('/'), Self::PREFS);
+        let c = self.cred();
+        let kept = self.fs.read_small(&c, &path, SMALL_MOST).ok().map(|d| String::from_utf8_lossy(&d).into_owned()).unwrap_or_default();
+        let mut own = kept.lines().find_map(|l| l.strip_prefix("keys ")).and_then(Own::parse).unwrap_or_default();
+        let what = |s: &mut Self, t: &str| What::parse(t).or_else(|| if t.contains('/') { What::parse(&s.abs(t)) } else { None }).ok_or_else(|| format!("no {}: `keys` lists what can have keys, or give the path of an app or a file", t));
+        let done = match *a {
+            [] => {
+                let row = |w: &What| format!("  {:<18} {}{}", w.text(), written(&own.keys(w)), if own.has(w) { "  (your own)" } else { "" });
+                r.lines.extend(ACTIONS.iter().enumerate().filter(|(_, x)| x.free).map(|(i, _)| row(&What::Action(i))));
+                r.lines.extend(own.opened().map(|p| row(&What::Open(String::from(p)))));
+                return;
+            }
+            ["default"] => { own = Own::default(); Ok(String::from("the standard keys again")) }
+            [w, "default"] => what(self, w).map(|w| { own.reset(&w); format!("{}: {}", w.text(), written(&own.keys(&w))) }),
+            [w, k] => what(self, w).and_then(|w| {
+                let s = Stroke::parse(k).ok_or_else(|| format!("{} is not a shortcut: hold Super or Alt with a key, or take F1 to F12", k))?;
+                if let What::Open(p) = &w { self.fs.stat(&c, p).map_err(|e| String::from(e.as_str()))?; }
+                if own.is_full() && !own.has(&w) { return Err(format!("{} of your own is the most", keys::MOST)); }
+                own.set(w.clone(), s).map_err(|other| match &other { What::Action(i) if !ACTIONS[*i].free => format!("{} is always for the same", s.text()), o => format!("{} is for {} already", s.text(), o.text()) })?;
+                Ok(format!("{}: {}", w.text(), s.text()))
+            }),
+            _ => Err(String::from("usage: keys [<action|app|path> <keys|default> | default]")),
+        };
+        match done.and_then(|said| self.keep_look("keys", &own.text()).map(|_| said)) {
+            Ok(said) => { r.lines.push(format!("{}{}", style::OK, said)); r.effects.push(Effect::Look(String::from("keys"), own.text())); }
+            Err(e) => r.lines.push(err("keys", &e)),
+        }
     }
 
     /// `theme` but for its effects. What it says is the desktop's, which has the answer when the picture was read.

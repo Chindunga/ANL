@@ -1469,6 +1469,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 },
                 Some(_) => self.theme(a, r),
             },
+            KEYS => self.keys(a, r),
             A11Y => {
                 let (k, v) = match (a.first().copied(), a.get(1).copied()) {
                     (None, _) | (Some("status"), _) => ("status", ""),

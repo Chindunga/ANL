@@ -770,58 +770,6 @@ fn trunc(s: &str, n: usize) -> String { s.chars().take(n).collect() }
 fn aush_head() -> char { aurora_gfx::provider::style::HEAD }
 fn aush_dim() -> char { aurora_gfx::provider::style::DIM }
 
-/// USB HID usage -> desktop key.
-pub fn usb_key(usage: u8, mods: u8) -> Option<aurora_gfx::Key> {
-    use aurora_gfx::{desktop::{desks::To, Shot, Way}, Key};
-    let shift = mods & 0x22 != 0;
-    let ctrl_or_super = mods & 0x99 != 0;
-    let alt = if crate::keyboard::altgr_layout() { mods & 0x04 != 0 } else { mods & 0x44 != 0 };
-    let altgr = crate::keyboard::altgr_layout() && mods & 0x40 != 0;
-    let super_key = mods & 0x88 != 0;
-    Some(match usage {
-        0x29 if shift && mods & 0x11 != 0 => Key::TaskManager,
-        0x2B if alt => Key::CycleWindow(shift),
-        0x3D if alt => Key::CloseWindow,
-        0x3F if super_key => Key::FocusShelf,
-        0x43 if super_key => Key::FocusMenus,
-        0x43 if shift => return Some(Key::ContextMenu),
-        0x65 => return Some(Key::ContextMenu),
-        0x40 if alt => Key::MoveWindow,
-        0x41 if alt => Key::SizeWindow,
-        0x3B => Key::Rename,
-        0x52 if super_key => Key::MaximizeWindow,
-        0x51 if super_key => Key::Place(Way::Down),
-        0x50 if super_key && mods & 0x11 != 0 => Key::Desk(To::Before),
-        0x4F if super_key && mods & 0x11 != 0 => Key::Desk(To::Next),
-        0x50 if super_key => Key::Place(Way::Left),
-        0x4F if super_key => Key::Place(Way::Right),
-        0x2E if super_key => Key::Zoom(1),
-        0x2D if super_key => Key::Zoom(-1),
-        0x27 if super_key => Key::Zoom(0),
-        0x46 => Key::Shot(if mods & 0x44 != 0 { Shot::Window } else if shift { Shot::Area } else { Shot::Screen }),
-        0x20 if super_key && shift => Key::Shot(Shot::Screen),
-        0x21 if super_key && shift => Key::Shot(Shot::Area),
-        0x22 if super_key && shift => Key::Shot(Shot::Window),
-        0x1E..=0x21 if super_key && !shift => Key::Desk(To::Nr(usage - 0x1E)),
-        0x28 | 0x58 => Key::Enter, 0x29 => Key::Escape, 0x2A => Key::Backspace,
-        0x2B if mods & 0x11 != 0 => Key::SwitchTab(shift),
-        0x2B => if shift { Key::BackTab } else { Key::Tab },
-        0x2C if ctrl_or_super => Key::ToggleFind,
-        0x0F if super_key => Key::Lock,
-        0x11 if super_key => Key::Notifications,
-        0x4A => Key::Home, 0x4D => Key::End, 0x4C => Key::Delete,
-        0x4F => Key::Right, 0x50 => Key::Left, 0x51 => Key::Down, 0x52 => Key::Up, 0x4B => Key::PageUp, 0x4E => Key::PageDown,
-        0x2C => Key::Char(' '),
-        u => {
-            // Character keys go through the layout (and its dead keys) by position.
-            let code = aurora_gfx::intl::layout::usage_to_set1(u);
-            if code != 0 { return crate::keyboard::typed(code, shift, altgr, mods & 0x11 != 0); }
-            let (lo, hi) = crate::uusb::usage_char(u)?;
-            if mods & 0x11 != 0 && lo.is_ascii_lowercase() { Key::Ctrl(lo) } else { Key::Char(if shift { hi } else { lo }) }
-        }
-    }.with_shift(shift))
-}
-
 impl Hw {
     /// After S3 wake every controller has been reset by the platform:
     /// initialize them again and enumerate their buses from scratch.

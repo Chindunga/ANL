@@ -5071,7 +5071,7 @@ def display_smoke():
                 q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
-                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); text_drag(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); taken = screenshots(q, require); pictures(q, require); own_look(q, require); desktops(q, require); wheel_desktop(q, require); advanced_output(q, require)
+                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); text_drag(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); taken = screenshots(q, require); pictures(q, require); own_look(q, require); desktops(q, require); own_keys(q, require); wheel_desktop(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
@@ -5646,6 +5646,38 @@ def desktops(q, require):
     k = q.mark(); keys("meta_l-2"); require(r"wm: desktop 2 \(1 window", k, 15)
     k = q.mark(); keys("meta_l-ctrl-shift-left"); require(r"wm: desktop 1 \([2-9]\d* window\(s\)\), with Files", k, 15)
     q.click(100, 300)
+
+
+def own_keys(q, require):
+    """Keys of one's own: from the list under Help and by the shell; whose they are, and what a key does that is nobody's. Then the
+    number pad, and a dead key with Space."""
+    def keys(*ks):
+        for k in ks: q.mon(f"sendkey {k}", 0.25)
+    q.click(100, 300); q.run("wipe")
+    k = q.mark(); keys("meta_l-f10", "left"); require(r"menu: Help", k, 15); keys("ret"); require(r"menu: chose Keyboard Shortcuts", k, 15)
+    # The first of the apps that come with the system (a page is 22 lines on this screen).
+    keys("pgdn", *["down"] * 5, "ret"); time.sleep(0.6); q.shot("keys-waiting")
+    k = q.mark(); keys("meta_l-l"); require(r"keys: taken by lock", k, 15)
+    k = q.mark(); keys("meta_l-e"); require(r"keys: others for files", k, 15); time.sleep(0.6); q.shot("keys-chosen"); keys("esc")
+    q.run("read ~/.aura-prefs", r"out: [^\n]*keys Super\+E files")
+    k = q.mark(); keys("meta_l-e"); require(r"focus=Files", k, 15)
+    if "locked=true" in log()[k:]: failures.append("own keys: the screen was locked")
+    # Something to open, by its path; and another key for what has one.
+    q.click(100, 300); q.run("keys \"/System/Applications/Text Editor.app\" super+shift+t", r"Text Editor\.app: Super\+Shift\+T")
+    q.run("keys lock Super+E", r"Super\+E is for files already"); q.run("keys lock Super+Shift+Q", r"lock: Super\+Shift\+Q")
+    k = q.mark(); keys("meta_l-shift-t"); require(r"keys: opens what a person chose", k, 15); require(r'wm: open app window "', k, 60); keys("alt-f4")
+    # Another person has none of them, and the first finds them again.
+    q.click(100, 300); q.run("become bob 2222", r"session: user bob"); q.run("keys", r"lock +Super\+L\b")
+    k = q.mark(); keys("meta_l-e"); time.sleep(1.0)
+    if "focus=Files" in log()[k:]: failures.append("own keys: alice's key works for bob")
+    k = q.mark(); q.run("become alice 1111", r"session: user alice"); q.click(100, 300); q.run("keys", r"lock +Super\+Shift\+Q  \(your own\)")
+    k = q.mark(); keys("meta_l-shift-q"); require(r"lock: screen locked", k, 15)
+    signin(q); q.click(100, 300); q.run("keys default", r"the standard keys again")
+    # A letter with Super that nothing is for types nothing; the number pad types.
+    k = q.mark(); keys("e", "c", "h", "o", "spc", "meta_l-k", "alt-k", "kp_4", "kp_2", "kp_add", "kp_7", "kp_enter"); require(r"out: 42\+7", k, 15)
+    q.run("keyboard de", r"keyboard: layout de")
+    k = q.mark(); keys("e", "c", "h", "o", "spc", "grave_accent", "spc", "grave_accent", "o", "ret"); require(r"out: \^\u00f4", k, 15)
+    k = q.mark(); keys("k", "e", "z", "b", "o", "a", "r", "d", "spc", "u", "s", "ret"); require(r"keyboard: layout us", k, 15)
 
 
 def same_picture(disk, path, shot):

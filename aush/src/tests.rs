@@ -852,6 +852,35 @@ fn the_look_is_kept_per_person() {
 }
 
 #[test]
+fn keys_of_ones_own_are_kept_per_person() {
+    let mut s = session("alice");
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    let look = |v: &str| [Effect::Look("keys".into(), v.into())];
+    let t = text(&s.exec("keys"));
+    assert!(t.contains("lock               Super+L") && t.contains("dark") && !t.contains("your own"), "{t}");
+    assert_eq!(s.exec("keys files super+e").effects, look("Super+E files"));
+    // What does something else already, and what types, is not taken.
+    for (line, why) in [("keys notes Super+E", "for files already"), ("keys notes Super+2", "always for the same"), ("keys notes E", "not a shortcut"), ("keys nothing Super+T", "no nothing"),
+        ("keys ~/gone.txt Super+T", "no such"), ("keys files", "usage"), ("keys a b c", "usage")] {
+        let r = s.exec(line);
+        assert!(text(&r).contains(why) && r.effects.is_empty(), "{line}: {}", text(&r));
+    }
+    // An app or a file, by its path: with blanks too.
+    assert!(!text(&s.exec("put \"~/my notes.txt\" x")).contains("put: "));
+    assert_eq!(s.exec("keys \"~/my notes.txt\" Alt+N").effects, look("Super+E files;Alt+N /home/alice/my notes.txt"));
+    assert_eq!(s.exec("keys lock Super+Shift+Q").effects, look("Super+E files;Alt+N /home/alice/my notes.txt;Super+Shift+Q lock"));
+    assert!(text(&s.exec("keys")).contains("Super+Shift+Q  (your own)"));
+    assert_eq!(s.exec("keys files Super+L").effects, look("Alt+N /home/alice/my notes.txt;Super+Shift+Q lock;Super+L files"));
+    assert!(text(&s.exec("read /home/alice/.aura-prefs")).contains("keys Alt+N /home/alice/my notes.txt;Super+Shift+Q lock;Super+L files"));
+    assert_eq!(s.exec("keys files default").effects, look("Alt+N /home/alice/my notes.txt;Super+Shift+Q lock"));
+    assert_eq!(s.exec("keys default").effects, look(""));
+    // The desktop keeps them by the same way, and only what is a list of keys.
+    use aurora_gfx::provider::Provider;
+    assert!(s.keep("keys", "Super+T terminal").is_ok() && s.keep("keys", "Super+T").is_err() && s.keep("keys", "Super+T terminal\nmode dark").is_err());
+    assert!(text(&s.exec("keys")).contains("Super+T  (your own)"));
+}
+
+#[test]
 fn syscalls_lists_the_kernel_table() {
     let mut s = session("alice");
     let t = sh(&mut s, "syscalls");

@@ -207,11 +207,13 @@ fn menus(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     show(d, &[Key::FocusMenus], "menu-file");
     show(d, &[Key::Right, Key::Right, Key::Right, Key::Down], "menu-go");
     show(d, &[Key::Right], "menu-window");
-    show(d, &[Key::Right, Key::Enter, Key::Down], "menu-keys");
+    d.set_own_keys("Super+Shift+Q lock;Super+E files;Super+T terminal");
+    show(d, &[Key::Right, Key::Enter, Key::End, Key::PageUp, Key::Up, Key::Up], "menu-keys");
     let de = aurora_gfx::intl::LOCALES.iter().find(|l| l.tag.starts_with("de")).unwrap();
     aurora_gfx::theme::set_locale(de);
     d.set_theme(false); // (Everything is drawn again.)
     show(d, &[Key::Escape, Key::FocusMenus, Key::Right, Key::Right], "menu-german");
+    show(d, &[Key::End, Key::Right, Key::Right, Key::Right, Key::Enter, Key::Down, Key::Enter], "menu-keys-german");
 }
 
 /// 0.9 scenes: sign-in screen, Files (light and dark), toast.

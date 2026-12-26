@@ -12,6 +12,7 @@ pub fn known(key: &str, value: &str) -> bool {
         "mode" => matches!(value, "light" | "dark"),
         "wallpaper" => value == "own" || wallpaper(value).is_some(),
         "accent" => value == "auto" || accent(value).is_some(),
+        "keys" => crate::keys::Own::parse(value).is_some(),
         "picture" => value.starts_with('/') && !value.contains(char::is_control),
         _ => false,
     }
@@ -218,6 +219,7 @@ impl Desktop {
             "mode" => String::from(if self.dark { "dark" } else { "light" }),
             "accent" => accent_name(self.settings.look.accent),
             "picture" => self.settings.look.own.clone(),
+            "keys" => self.own_keys.text(),
             _ if self.wall_kind == OWN_WALL && self.own_shown != self.settings.look.own => String::new(),
             _ => wallpaper_name(self.wall_kind),
         }
@@ -227,6 +229,7 @@ impl Desktop {
         let mut out = Vec::new();
         let ok = crate::provider::style::OK;
         match key {
+            "keys" => self.set_own_keys(value),
             "mode" => { self.set_theme(value == "dark"); self.mark(App::Settings); out.push(format!("{}appearance: {}", ok, value)); }
             "accent" => { self.set_look(self.settings.look.wall, accent(value)); out.push(format!("{}accent: {}", ok, value)); }
             // The next line says whether it is shown.
@@ -250,6 +253,7 @@ impl Desktop {
     /// Somebody else signed in here: what they see does not start with a picture of the last person's.
     pub(super) fn look_forget(&mut self) {
         self.own_asked = None;
+        self.own_keys = Default::default();
         self.settings.look.own.clear();
         self.settings.look.own_thumb = None;
         if self.wall_kind == OWN_WALL { self.set_look(0, self.settings.look.accent); }

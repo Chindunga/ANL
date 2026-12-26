@@ -114,6 +114,12 @@ These parts work without a pointer:
   item, a letter to the next item that begins with it; Enter or Space chooses, Escape closes. What cannot be used now is
   passed over. The screen reader reads each item with the keys that do the same. Help > Keyboard Shortcuts lists the
   desktop's keys, and Up and Down read them one by one.
+- **Keys of your own:** in that list Enter waits for other keys for the chosen line; Delete brings the standard ones back.
+  Lines without a key can have one: an app, or Dark Appearance. A key needs Super or Alt, or is one of F1 to F12. If it does
+  something else already, the list says what, and waits for another. `keys` does the same in the Terminal of a test system,
+  for files and folders too (`keys ~/notes.txt Super+J`, `keys default`). They are kept for each person in `~/.aura-prefs`; on
+  the sign-in screen the standard keys hold. Keys that go together (Super+1 to Super+4, Super+Shift with an arrow) and those
+  inside a window stay as they are.
 - **The menu for what is chosen** (that of the other mouse button): the Menu key or Shift+F10. In Files it is for the chosen
   items, or for the folder if none is; in the Terminal, Notes and the texts of programs for the text; in other windows for the window.
 - **The Terminal's text:** Shift+Up and Shift+Down select lines from the last one upwards, and the screen reader reads

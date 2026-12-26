@@ -39,6 +39,7 @@ mod dragged;
 mod filework;
 pub mod look;
 mod menus;
+pub mod ownkeys;
 mod printers;
 pub mod place;
 mod region;
@@ -81,6 +82,9 @@ pub enum Key {
     Desk(desks::To),
     /// Print, or Super+Shift with 3, 4 or 5: a picture of the screen goes to Pictures.
     Shot(Shot),
+    /// A press for the desktop, before it is known what it does (`keys.rs`): the kernel sends no other of the keys above that need
+    /// Super, Alt or a function key.
+    Stroke(crate::keys::Stroke),
 }
 
 /// What a picture is taken of: a whole display, an area that is chosen then, or the window in front.
@@ -422,7 +426,9 @@ pub struct Desktop {
     /// The bar's menus: where each is now, the open one, and the line the list of keys is on while it shows.
     bar_menus: Vec<(usize, Rect, String)>,
     pub menu: Option<crate::menubar::Menu>,
-    keys_list: Option<usize>,
+    key_list: Option<ownkeys::KeyList>,
+    /// The keys the person chose themselves.
+    own_keys: crate::keys::Own,
     /// The window being moved or sized with the arrow keys.
     placing: Option<place::Placing>,
     /// The desktop that shows, and until when its name does.
@@ -613,7 +619,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, keys_list: None, placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, more: Vec::new(), from: None },
             notes: NotesState::default(),
@@ -2166,7 +2172,7 @@ impl Desktop {
         // The menu goes, and a passphrase being typed with it.
         self.wifi = None;
         self.menu = None;
-        self.keys_list = None;
+        self.key_list = None;
         self.placing = None;
         self.desk_told = None;
         self.shots_forget(true, p);
@@ -2492,6 +2498,10 @@ impl Desktop {
     }
 
     fn handle_inner(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
+        let ev = match ev {
+            Event::Key(Key::Stroke(s)) | Event::Held(Key::Stroke(s)) => match self.stroke(s, matches!(ev, Event::Held(_)), p) { Ok(e) => e, Err(r) => { self.last_input = self.now; self.led_by(true); return r; } },
+            e => e,
+        };
         let ev = match ev { Event::Held(k) if !self.goes_on(k) => return Redraw::None, Event::Held(k) => Event::Key(k), e => e };
         self.last_input = self.now;
         match ev {
@@ -3807,7 +3817,7 @@ impl Desktop {
         let mut want: Vec<(&str, String)> = alloc::vec![("reader", String::from("off")), ("text", String::from("100")), ("contrast", String::from("off")),
             ("motion", String::from("full")), ("zoom", String::from("1")), ("repeat", String::from("normal")), ("locale", String::from("en-GB")), ("keyboard", String::from("us")),
             // (`picture` is where the person's own wallpaper is: before `wallpaper`, which may ask for it.)
-            ("picture", String::new()), ("wallpaper", crate::theme::WALLPAPERS[0].to_lowercase()), ("accent", String::from("auto")), ("mode", String::from("light"))];
+            ("picture", String::new()), ("wallpaper", crate::theme::WALLPAPERS[0].to_lowercase()), ("accent", String::from("auto")), ("mode", String::from("light")), ("keys", String::new())];
         let mut saved = 0;
         for l in text.lines().take(32) {
             let Some((k, v)) = l.split_once(' ') else { continue };
@@ -3838,6 +3848,7 @@ impl Desktop {
             if now == v { continue; }
             match k {
                 "locale" | "keyboard" => self.run_quiet(&format!("{} {}", k, v), p),
+                "keys" => self.set_own_keys(&v),
                 "picture" | "wallpaper" | "accent" | "mode" => { let _ = self.look_command(k, &v, p); }
                 _ => { let _ = self.access_command(k, &v); }
             }
@@ -3855,7 +3866,7 @@ impl Desktop {
     /// The accessibility tree of what is on the screen now (see `a11y.rs`).
     /// The window that has the keyboard, if nothing in front of the windows has it.
     fn keyboard_app(&self) -> Option<App> {
-        let other = self.locked.is_some() || self.sheet.is_some() || self.asking.is_some() || self.menu.is_some() || self.keys_list.is_some() || self.wifi.is_some()
+        let other = self.locked.is_some() || self.sheet.is_some() || self.asking.is_some() || self.menu.is_some() || self.key_list.is_some() || self.wifi.is_some()
             || self.find_open || self.shelf_focus.is_some() || self.prompt.is_some() || self.elevate.is_some() || self.switcher.is_some() || self.centre.at.is_some();
         self.focused().filter(|_| !other)
     }
@@ -4619,7 +4630,7 @@ impl Desktop {
 
     /// Something is drawn over the windows (a panel, a menu, a question, a caption), besides a toast.
     fn covered(&self) -> bool {
-        self.locked.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.menu.is_some() || self.label.is_some() || self.keys_list.is_some() || self.placing.is_some() || self.shots.picking() || self.sheet.is_some() || self.asking.is_some()
+        self.locked.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.menu.is_some() || self.label.is_some() || self.key_list.is_some() || self.placing.is_some() || self.shots.picking() || self.sheet.is_some() || self.asking.is_some()
             || self.switcher.is_some() || self.desk_told.is_some() || self.prompt.is_some() || self.elevate.is_some() || self.ime.is_some() || !self.ime_caption.is_empty()
             || (self.access.reader && !self.caption.is_empty())
     }
@@ -4889,7 +4900,7 @@ impl Desktop {
             m.draw(&mut self.comp.back, &mut self.fonts, self.accent, part.map_or((0, 0), |p| p.shift()));
             self.comp.back.set_clip(Some(clip));
         }
-        if let Some(sel) = self.keys_list { crate::menubar::keys_panel(&mut self.comp.back, &mut self.fonts, sel, self.accent, self.w as f32, self.h as f32); }
+        self.draw_keys();
         if let Some(s) = &self.sheet { printsheet::panel(&mut self.comp.back, &mut self.fonts, s, self.accent, self.w as f32, self.h as f32); }
         if let Some(s) = &self.asking { crate::filesheet::panel(&mut self.comp.back, &mut self.fonts, s, self.accent, self.w as f32, self.h as f32); }
         if let Some((order, sel, _)) = &self.switcher {

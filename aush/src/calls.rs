@@ -96,6 +96,7 @@ pub const THEME: u8 = 0x53;
 pub const A11Y: u8 = 0x54;
 pub const LOCALE: u8 = 0x55;
 pub const KEYBOARD: u8 = 0x56;
+pub const KEYS: u8 = 0x57;
 pub const RUN: u8 = 0x60;
 pub const TASKS: u8 = 0x61;
 pub const END: u8 = 0x62;
@@ -170,6 +171,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: INSTALL, name: "install", args: "<package.aap> [--system]", about: "install a signed app package as a bundle (for you, or --system as admin)", alias: "" },
     CallDef { id: IPC,     name: "ipc",     args: "[trace <pid>|off]", about: "IPC: channels, queued bytes against the budget, handles moved; trace one process's IPC to the log (admin)", alias: "" },
     CallDef { id: KEYBOARD, name: "keyboard", args: "[us|gb|de|fr|dvorak]", about: "keyboard layout (dead keys and AltGr where the layout has them)", alias: "setxkbmap" },
+    CallDef { id: KEYS,    name: "keys",    args: "[<action|app|path> <keys|default> | default]", about: "the desktop's shortcuts, and others of your own (Super+E files)", alias: "" },
     CallDef { id: LABEL,   name: "label",   args: "<path> [<level>|-]", about: "a file's sensitivity level: public, internal, confidential, secret (admin sets)", alias: "" },
     CallDef { id: LOCALE,  name: "locale",  args: "[en-US|en-GB|de-DE|fr-FR|ar-EG|he-IL]", about: "language, number, date and time formats", alias: "" },
     CallDef { id: LOCK,    name: "lock",    args: "",                about: "lock encrypted files (keys erased from memory)", alias: "" },
@@ -244,7 +246,7 @@ pub const ALIASES: &[(&str, u8)] = &[
 
 /// Calls that drive the graphical desktop (windows, appearance, lock). The
 /// Terminal handles text commands; the desktop owns these.
-pub const fn graphical(id: u8) -> bool { matches!(id, OPEN | SHUT | THEME | AWAY | A11Y) }
+pub const fn graphical(id: u8) -> bool { matches!(id, OPEN | SHUT | THEME | KEYS | AWAY | A11Y) }
 
 /// Where a graphical call is done on the desktop.
 pub fn desktop_hint(id: u8) -> &'static str {
@@ -252,6 +254,7 @@ pub fn desktop_hint(id: u8) -> &'static str {
         OPEN => "windows open from the desktop: use the shelf, Find or Files",
         SHUT => "close windows with their controls, or end a task in Task Manager",
         THEME => "appearance is set in Settings, under Appearance",
+        KEYS => "keys are listed and changed under Help, Keyboard Shortcuts",
         A11Y => "accessibility is set in Settings, under Accessibility",
         _ => "lock the screen from the bar menu or press Super+L",
     }

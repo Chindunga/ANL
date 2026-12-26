@@ -48,7 +48,7 @@ pub struct Item {
 
 impl Item {
     pub fn new(name: &'static str, cmd: Cmd) -> Item { Item { name, text: String::from(tr(name)), keys: Cow::Borrowed(""), cmd, on: true, tick: false, part: false } }
-    pub fn keys(mut self, k: &'static str) -> Item { self.keys = Cow::Borrowed(k); self }
+    pub fn keys(mut self, k: impl Into<Cow<'static, str>>) -> Item { self.keys = k.into(); self }
     pub fn on(mut self, on: bool) -> Item { self.on = on; self }
     pub fn tick(mut self, t: bool) -> Item { self.tick = t; self }
     pub fn part(mut self) -> Item { self.part = true; self }
@@ -164,73 +164,61 @@ impl Menu {
     }
 }
 
-/// The keys Help lists, and what they do.
-pub const KEYS: [(&str, &str); 33] = [
-    ("Super+Space", "Find apps, files and folders"),
-    ("Super+F10", "The menus on the bar"),
-    ("Shift+F10  Menu", "The menu for what is chosen, as with the right button"),
-    ("Super+F6", "The shelf"),
-    ("Alt+Tab", "Switch between windows"),
-    ("Tab  Shift+Tab", "The next control of a window, the one before"),
-    ("Ctrl+Tab", "The next tab of a window"),
-    ("Super+Up", "Maximise or restore the window"),
-    ("Super+Left  Super+Right", "Fill a half of the screen, then a quarter"),
-    ("Super+Down", "Restore or minimise the window"),
-    ("Super+Shift+Arrow", "Move the window to another display"),
-    ("Super+Ctrl+Left  +Right", "The desktop before, the next one"),
-    ("Super+Ctrl+Shift+Arrow", "Take the window there"),
-    ("Super+1  to  Super+4", "Go to a desktop"),
-    ("Alt+F7  Alt+F8", "Move or size the window with the arrow keys"),
-    ("Alt+F4", "Close the window"),
-    ("Ctrl+Shift+Esc", "Task Manager"),
-    ("Super+N", "Notifications"),
-    ("Print  Super+Shift+3", "Take a screenshot"),
-    ("Alt+Print  Shift+Print", "Screenshot of the window, of an area you choose"),
-    ("Super+L", "Lock the screen"),
-    ("Super+=  Super+-  Super+0", "Magnify the screen: more, less, off"),
-    ("Ctrl+X  Ctrl+C  Ctrl+V", "Cut, copy and paste in Files"),
-    ("F2  Delete", "Rename or delete in Files"),
-    ("Ctrl+Z  Ctrl+Y", "Undo the last change in Files, or do it again"),
-    ("Shift+Delete", "Delete for good in Files"),
-    ("Shift+Arrow  Ctrl+A", "Choose several in Files, or all"),
-    ("Ctrl+N", "New folder in Files"),
-    ("Ctrl+P", "Print in Files and Notes"),
-    ("Ctrl+E", "Edit in Text Editor"),
-    ("Ctrl+U", "Type a character by its code"),
-    ("Ctrl+C", "Stop a program in the Terminal"),
-    ("Ctrl+Shift+C", "Copy what is selected in the Terminal"),
-];
-
 /// The shadows of a menu and of the list of keys: how far below them, and how soft.
 const MENU_SHADOW: (f32, f32) = (10.0, 24.0);
 const KEYS_SHADOW: (f32, f32) = (12.0, 28.0);
 
-/// How far apart its rows are: closer on a low screen.
-fn keys_step(h: f32) -> f32 { ((h - BAR_H - 12.0 - 74.0) / KEYS.len() as f32).clamp(16.0, 28.0) as i32 as f32 }
+/// The list of keys: how far apart its rows are, and what is above and below them.
+const KEY_STEP: f32 = 27.0;
+const KEYS_HEAD: f32 = 52.0;
+const KEYS_FOOT: f32 = 44.0;
+/// So many rows show on the lowest screen.
+pub const KEY_ROWS_LEAST: usize = 6;
 
-/// Where the list of keys is, on a screen of `w` x `h`.
+/// How many of `n` rows show at a time on a screen `h` high.
+pub fn keys_shown(h: f32, n: usize) -> usize { n.min((((h - BAR_H - 40.0 - KEYS_HEAD - KEYS_FOOT) / KEY_STEP) as usize).clamp(KEY_ROWS_LEAST, 22)) }
+
+/// Where the list of keys is, on a screen of `w` x `h`: always as large as it can be, whatever is in it.
 pub fn keys_rect(w: f32, h: f32) -> Rect {
-    let (pw, ph) = (560f32.min(w - 16.0), 60.0 + KEYS.len() as f32 * keys_step(h) + 14.0);
+    let (pw, ph) = (620f32.min(w - 16.0), KEYS_HEAD + keys_shown(h, usize::MAX) as f32 * KEY_STEP + KEYS_FOOT);
     Rect::new(((w - pw) * 0.5) as i32 as f32, ((h - ph) * 0.42).max(BAR_H + 4.0) as i32 as f32, pw, ph)
 }
 /// With its shadow.
 pub fn keys_extent(w: f32, h: f32) -> Rect { keys_rect(w, h).with_shadow(KEYS_SHADOW.0, KEYS_SHADOW.1) }
-pub fn keys_row(w: f32, h: f32, i: usize) -> Rect { let p = keys_rect(w, h); Rect::new(p.x + 10.0, p.y + 54.0 + i as f32 * keys_step(h), p.w - 20.0, keys_step(h)) }
+/// The `i`th row that shows.
+pub fn keys_row(w: f32, h: f32, i: usize) -> Rect { let p = keys_rect(w, h); Rect::new(p.x + 10.0, p.y + KEYS_HEAD + i as f32 * KEY_STEP, p.w - 28.0, KEY_STEP) }
 
-pub fn keys_panel(cv: &mut Canvas, f: &mut Fonts, sel: usize, accent: Color, w: f32, h: f32) {
+/// A row of it as it is drawn. `own`: the person chose its keys; `fixed`: nobody can.
+pub struct KeyRow { pub what: String, pub keys: String, pub sel: bool, pub own: bool, pub fixed: bool, pub waiting: bool }
+
+/// `at`: the first row, and how many there are in all. `foot`: what can be done, or (`warns`) why something was not.
+#[allow(clippy::too_many_arguments)]
+pub fn keys_panel(cv: &mut Canvas, f: &mut Fonts, rows: &[KeyRow], at: (usize, usize), foot: &str, warns: bool, accent: Color, w: f32, h: f32) {
     let p = keys_rect(w, h);
     cv.shadow(p.x, p.y + KEYS_SHADOW.0, p.w, p.h, 16.0, KEYS_SHADOW.1, BLACK, 0.45);
     cv.fill_rrect(p.x, p.y, p.w, p.h, 16.0, GLASS_TINT, 0.97);
     cv.stroke_rrect(p.x, p.y, p.w, p.h, 16.0, 1.0, WHITE, 0.16);
     f.draw(cv, Face::Semibold, T_TITLE, p.x + 22.0, p.y + 34.0, tr("Keyboard Shortcuts"), ON_GLASS, 1.0, 0.0);
-    for (i, (keys, what)) in KEYS.iter().enumerate() {
+    for (i, row) in rows.iter().enumerate() {
         let r = keys_row(w, h, i);
-        if i == sel { cv.fill_rrect(r.x, r.y, r.w, r.h, 7.0, accent, 0.30); }
-        let (base, split) = (r.y + r.h * 0.5 + 4.5, 190f32.min(r.w * 0.4));
-        f.draw(cv, Face::Semibold, T_BODY, r.x + 12.0, base, keys, ON_GLASS, 1.0, 0.0);
-        let what = f.fit(Face::Regular, T_BODY, tr(what), r.w - split - 20.0, "\u{2026}");
-        f.draw(cv, Face::Regular, T_BODY, r.x + split + 8.0, base, &what, ON_GLASS, 0.86, 0.0);
+        if row.sel { cv.fill_rrect(r.x, r.y, r.w, r.h, 7.0, accent, if row.waiting { 0.55 } else { 0.30 }); }
+        let base = r.y + r.h * 0.5 + 4.5;
+        let keys = f.fit(Face::Semibold, T_BODY, &row.keys, r.w * 0.5, "\u{2026}");
+        let kw = f.measure(Face::Semibold, T_BODY, &keys, 0.0);
+        // Those of one's own are marked with a dot.
+        if row.own && !row.waiting { cv.fill_rrect(r.x + r.w - 12.0, r.y + r.h * 0.5 - 3.0, 6.0, 6.0, 3.0, accent, 1.0); }
+        f.draw(cv, Face::Semibold, T_BODY, r.x + r.w - 20.0 - kw, base, &keys, ON_GLASS, if row.fixed { 0.55 } else { 1.0 }, 0.0);
+        let what = f.fit(Face::Regular, T_BODY, &row.what, r.w - kw - 44.0, "\u{2026}");
+        f.draw(cv, Face::Regular, T_BODY, r.x + 12.0, base, &what, ON_GLASS, if row.fixed { 0.62 } else { 0.92 }, 0.0);
     }
+    // How far down the list this is.
+    if at.1 > rows.len() {
+        let (y0, room) = (p.y + KEYS_HEAD, rows.len() as f32 * KEY_STEP);
+        let (from, len) = (room * at.0 as f32 / at.1 as f32, room * rows.len() as f32 / at.1 as f32);
+        cv.fill_rrect(p.x + p.w - 12.0, y0 + from, 4.0, len, 2.0, WHITE, 0.35);
+    }
+    let foot = f.fit(Face::Regular, T_SMALL, foot, p.w - 44.0, "\u{2026}");
+    f.draw(cv, if warns { Face::Semibold } else { Face::Regular }, T_SMALL, p.x + 22.0, p.y + p.h - 17.0, &foot, ON_GLASS, if warns { 1.0 } else { 0.7 }, 0.0);
 }
 
 /// The menus' places on a bar `w` wide, with the name `app` of what is in front and the clock in the middle. The name

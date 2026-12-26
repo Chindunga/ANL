@@ -1,14 +1,15 @@
 //! PS/2 keyboard: the ring-3 `ps2` driver passes raw scancodes on (`ups2`); the main loop decodes set 1.
 //!
-//! Characters come from the keyboard layout (`keyboard <layout>` in the shell; `intl::layout`), which USB
-//! keyboards share through [`typed`]. With a layout other than US the right Alt key is AltGr, and dead keys
-//! compose with the next letter (one composer for every keyboard).
-use aurora_gfx::{desktop::{desks::To, Shot, Way}, Key};
+//! What a key means is the desktop crate's to say, for these and USB keyboards alike (`aurora_gfx::keys`). Characters come
+//! from the keyboard layout (`keyboard <layout>` in the shell; `intl::layout`). With a layout other than US the right Alt key
+//! is AltGr, and dead keys compose with the next letter (one composer for every keyboard).
+use aurora_gfx::{keys::{self, Press}, Key};
 use aurora_gfx::intl::layout::{self, Composer, Layout, Out};
 use core::sync::atomic::{AtomicU8, Ordering};
 use crate::keyrepeat::{pace, Held, Pace};
 use crate::klock::Mutex;
 
+const SPACE: u8 = 0x2C;
 static LAYOUT: AtomicU8 = AtomicU8::new(0);
 static COMPOSER: Mutex<Composer> = Mutex::new(Composer::new_const());
 /// A second key from one keystroke (a dead key that did not compose), handed out next.
@@ -19,17 +20,18 @@ pub fn set_layout(l: Layout) { LAYOUT.store(l.id(), Ordering::Relaxed); COMPOSER
 /// True when the right Alt key is AltGr (every layout but US).
 pub fn altgr_layout() -> bool { layout() != Layout::Us }
 
-/// The key a character position types (`code` is the set-1 scancode of the position), through the layout
-/// and the dead-key composer. None: nothing yet (a dead key) or no character there.
-pub fn typed(code: u8, shift: bool, altgr: bool, ctrl: bool) -> Option<Key> {
-    let lay = layout();
-    let c = layout::lookup(lay, code, shift, altgr)?;
+/// The key a character position types, through the layout and the dead-key composer. None: nothing yet (a dead key) or no
+/// character there.
+fn typed(usage: u8, shift: bool, altgr: bool, ctrl: bool) -> Option<Key> {
+    let (lay, code) = (layout(), layout::usage_to_set1(usage));
+    let c = if usage == SPACE { ' ' } else { layout::lookup(lay, code, shift, altgr)? };
     if ctrl && !altgr {
         let lo = layout::lookup(lay, code, false, false)?;
         COMPOSER.lock().reset();
         return lo.is_ascii_lowercase().then_some(Key::Ctrl(lo).with_shift(shift));
     }
-    match COMPOSER.lock().feed(lay, c) {
+    let got = COMPOSER.lock().feed(lay, c);
+    match got {
         Out::None => None,
         Out::One(x) => Some(Key::Char(x)),
         Out::Two(a, b) => { *PENDING.lock() = Some(Key::Char(b)); Some(Key::Char(a)) }
@@ -54,7 +56,7 @@ pub fn usb_report(new: &[(u8, u8)], report: &[u8; 8], out: &mut alloc::vec::Vec<
     if let Some(k) = held.key().filter(|k| *k >= USB_KEY && !report[2..8].contains(&(*k as u8))) { held.up(k); }
     for &(usage, mods) in new {
         // A dead key types nothing yet, so it does not repeat; neither does the key before it any more.
-        let key = crate::hw::usb_key(usage, mods);
+        let key = meaning(usage, mods);
         held.down(USB_KEY | usage as u16, now_ms(), if key.is_some() { chosen() } else { None });
         out.extend(key);
         out.extend(take_pending());
@@ -70,8 +72,8 @@ pub fn ctrl_shift() -> (bool, bool) {
 /// The key that is still held and types again now.
 pub fn repeated() -> Option<Key> {
     let k = HELD.lock().due(now_ms(), chosen())?;
-    if k >= USB_KEY { crate::hw::usb_key(k as u8, USB_MODIFIERS.load(Ordering::Relaxed)) }
-    else { let bits = STATE.lock().bits; decode(k & 0x80 != 0, k as u8 & 0x7F, bits) }
+    if k >= USB_KEY { meaning(k as u8, USB_MODIFIERS.load(Ordering::Relaxed)) }
+    else { let bits = STATE.lock().bits; meaning(keys::from_set1(k & 0x80 != 0, k as u8 & 0x7F), bits) }
 }
 
 /// Forgets what is held: the machine slept, and may not hear of the release.
@@ -131,65 +133,21 @@ pub fn pop_key() -> Option<Key> {
         // The keyboard repeats a held key by itself; ours do that here (`repeated`).
         if release { HELD.lock().up(id); continue; }
         if HELD.lock().key() == Some(id) { continue; }
-        let key = decode(ext, code, bits);
+        let key = meaning(keys::from_set1(ext, code), bits);
         HELD.lock().down(id, now_ms(), if key.is_some() { chosen() } else { None });
         if key.is_some() { return key; }
     }
     None
 }
 
-/// What a set-1 code of a PS/2 keyboard means with these modifiers.
-fn decode(ext: bool, code: u8, bits: u8) -> Option<Key> {
-    let altgr = altgr_layout() && bits & 0x40 != 0;
-    let (super_key, ctrl, shift, alt) = (bits & 0x88 != 0, bits & 0x11 != 0, bits & 0x22 != 0, if altgr_layout() { bits & 0x04 != 0 } else { bits & 0x44 != 0 });
-    let key = match (ext, code) {
-        (false, 0x39) if super_key || ctrl => Key::ToggleFind,
-        (false, 0x26) if super_key => Key::Lock,
-        (false, 0x31) if super_key => Key::Notifications,
-        (false, 0x40) if super_key => Key::FocusShelf,
-        (false, 0x44) if super_key => Key::FocusMenus,
-        (false, 0x44) if shift => Key::ContextMenu,
-        (true, 0x5D) => Key::ContextMenu,
-        (false, 0x0F) if alt => Key::CycleWindow(shift),
-        (false, 0x3E) if alt => Key::CloseWindow,
-        (false, 0x41) if alt => Key::MoveWindow,
-        (false, 0x42) if alt => Key::SizeWindow,
-        (false, 0x3C) => Key::Rename,
-        (true, 0x48) if super_key => Key::MaximizeWindow,
-        (true, 0x50) if super_key => Key::Place(Way::Down),
-        (true, 0x4B) if super_key && ctrl => Key::Desk(To::Before),
-        (true, 0x4D) if super_key && ctrl => Key::Desk(To::Next),
-        (true, 0x4B) if super_key => Key::Place(Way::Left),
-        (true, 0x4D) if super_key => Key::Place(Way::Right),
-        (false, 0x0D) if super_key => Key::Zoom(1),
-        (false, 0x0C) if super_key => Key::Zoom(-1),
-        (false, 0x0B) if super_key => Key::Zoom(0),
-        // Print; with Alt it has a code of its own.
-        (false, 0x54) => Key::Shot(Shot::Window),
-        (true, 0x37) => Key::Shot(if bits & 0x44 != 0 { Shot::Window } else if shift { Shot::Area } else { Shot::Screen }),
-        (false, 0x04) if super_key && shift => Key::Shot(Shot::Screen),
-        (false, 0x05) if super_key && shift => Key::Shot(Shot::Area),
-        (false, 0x06) if super_key && shift => Key::Shot(Shot::Window),
-        (false, 0x02..=0x05) if super_key && !shift => Key::Desk(To::Nr(code - 0x02)),
-        (false, 0x39) => Key::Char(' '),
-        (false, 0x01) if ctrl && shift => Key::TaskManager,
-        (false, 0x01) => Key::Escape,
-        (false, 0x0E) => Key::Backspace,
-        (_, 0x1C) => Key::Enter,
-        (true, 0x48) => Key::Up,
-        (true, 0x50) => Key::Down,
-        (true, 0x4B) => Key::Left,
-        (true, 0x4D) => Key::Right,
-        (true, 0x47) => Key::Home,
-        (true, 0x4F) => Key::End,
-        (true, 0x49) => Key::PageUp,
-        (true, 0x51) => Key::PageDown,
-        (true, 0x35) => Key::Char('/'),
-        (true, 0x53) => Key::Delete,
-        (false, 0x0F) if ctrl => Key::SwitchTab(shift),
-        (false, 0x0F) => if shift { Key::BackTab } else { Key::Tab },
-        (false, c) => match typed(c, shift, altgr, ctrl) { Some(k) => k, None => return None },
-        _ => return None,
-    };
-    Some(key.with_shift(shift))
+/// What a key means with these modifiers held (their bits are the same on both kinds of keyboard): a press for the desktop, a key
+/// that edits, or a character by the layout.
+fn meaning(usage: u8, held: u8) -> Option<Key> {
+    match keys::press(layout(), usage, held) {
+        Press::Desk(s) => { COMPOSER.lock().reset(); Some(Key::Stroke(s)) }
+        // (A dead key waits for the next character.)
+        Press::Edit(k) => { COMPOSER.lock().reset(); Some(k) }
+        Press::Types => typed(usage, held & 0x22 != 0, altgr_layout() && held & 0x40 != 0, held & 0x11 != 0),
+        Press::Nothing => None,
+    }
 }

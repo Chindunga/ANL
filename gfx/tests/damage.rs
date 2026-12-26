@@ -21,13 +21,16 @@ impl Dice {
 }
 
 const APPS: [App; 7] = [App::Files, App::Terminal, App::Notes, App::Settings, App::TaskManager, App::Software, App::Player];
-const KEYS: [Key; 54] = [
+/// A press the desktop finds the meaning of.
+const fn held(mods: u8, key: u8) -> Key { Key::Stroke(aurora_gfx::keys::Stroke { mods, key }) }
+const KEYS: [Key; 60] = [
     Key::Char('a'), Key::Char('s'), Key::Char(' '), Key::Char('1'), Key::Backspace, Key::Enter, Key::Escape, Key::Up, Key::Down, Key::Left, Key::Right, Key::Tab, Key::Tab, Key::BackTab,
     Key::Home, Key::End, Key::PageUp, Key::PageDown, Key::Delete, Key::Ctrl('f'), Key::Ctrl('a'), Key::ToggleFind, Key::TaskManager, Key::FocusShelf, Key::FocusMenus, Key::Copy,
     Key::CycleWindow(false), Key::CycleWindow(true), Key::CloseWindow, Key::MaximizeWindow, Key::SwitchTab(false), Key::Notifications, Key::Shift(Way::Down), Key::Shift(Way::Left),
     Key::Place(Way::Left), Key::Place(Way::Right), Key::Place(Way::Down), Key::Display(Way::Right), Key::Display(Way::Left), Key::MoveWindow, Key::SizeWindow, Key::MaximizeWindow,
     Key::Rename, Key::Ctrl('n'), Key::Ctrl('c'), Key::Ctrl('x'), Key::Ctrl('v'), Key::Ctrl('v'),
     Key::Erase, Key::Ctrl('a'), Key::Shift(Way::Right), Key::Shift(Way::Down), Key::ContextMenu, Key::ContextMenu,
+    held(8, b'E'), held(8, b'E'), held(8, b'Q'), held(4, 0x94), held(8, b'='), held(8, 0x9A),
 ];
 
 /// Does one thing, and says what.
