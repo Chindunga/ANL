@@ -8,9 +8,9 @@ use crate::{serial, settings};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use apppkg::updates::{FILE_MAX, SYSTEM_FILE};
+use apppkg::updates::{Auto, FILE_MAX, SYSTEM_FILE, SYSTEM_NAME};
 use core::mem::offset_of;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[path = "../../abi/updateipc.rs"]
 #[allow(dead_code)]
@@ -52,6 +52,13 @@ const NONE: Port = Port { pid: 0, ctl: 0, facts: 0, written: 0, said: (String::n
 static PORT: crate::klock::Mutex<Port> = crate::klock::Mutex::new(NONE);
 /// An `updaterd` initd started that the main loop has not taken over yet (0: none).
 static PENDING: AtomicU32 = AtomicU32::new(0);
+
+/// There may be something to install that nobody asks for (`install_unasked`): since the start, and whenever something
+/// came, somebody else signed in, or an administrator chose otherwise.
+static UNASKED: AtomicBool = AtomicBool::new(true);
+/// Programs that ran when they were to be renewed, looked at again after a while.
+const BUSY_MS: u64 = if crate::TEST_SERIAL { 2_000 } else { 60_000 };
+pub fn look_again() { UNASKED.store(true, Ordering::Relaxed); }
 
 pub fn pid() -> u32 { PORT.lock().pid }
 
@@ -190,7 +197,11 @@ fn rests(s: &mut crate::Sess, r: &str) {
     // The same trouble again is said once.
     if !why.is_empty() && why != was { klog!("[warn] updates: {}", why); }
     let mut notes = s.finish_asked(&why);
-    let new = if came { s.updates_waiting() } else { Vec::new() };
+    if came { look_again(); }
+    // What is installed by itself is told when it is.
+    let auto = settings::auto_update();
+    let mut new = if came && auto != Auto::All { s.updates_waiting() } else { Vec::new() };
+    if auto == Auto::Programs { new.retain(|n| n.0 == SYSTEM_NAME); }
     if !new.is_empty() {
         let mut t: Vec<String> = new.iter().take(NAMED_MAX).map(|(n, v)| format!("{} {}", n, v)).collect();
         if new.len() > NAMED_MAX { t.push(format!("{} more", new.len() - NAMED_MAX)); }
@@ -199,10 +210,34 @@ fn rests(s: &mut crate::Sess, r: &str) {
         PORT.lock().notes.retain(|n| n.0 != READY);
         notes.push((String::from(READY), format!("{}. Software installs them.", t.join(", ")), false));
     }
+    note(notes);
+}
+
+fn note(notes: Vec<aush::updates::Note>) {
     let mut p = PORT.lock();
     p.notes.extend(notes);
     let over = p.notes.len().saturating_sub(NOTES_MAX);
     p.notes.drain(..over);
+}
+
+/// Installs what came without anybody asking, if an administrator chose so. The caller knows that nobody is at the machine
+/// (`passes::unasked`). Answers after how many milliseconds it is worth another look.
+pub fn install_unasked(s: &mut crate::Sess) -> u64 {
+    const LOOK_MS: u64 = 1_000;
+    static BUSY: crate::klock::Mutex<Vec<String>> = crate::klock::Mutex::new(Vec::new());
+    if settings::auto_update() == Auto::Off { return LOOK_MS; }
+    let anew = UNASKED.swap(false, Ordering::Relaxed);
+    let busy = BUSY.lock().clone();
+    // The packages are read and checked for this, so not for programs that run still.
+    if !anew && busy.iter().all(|n| proc::runs(n)) { return if busy.is_empty() { LOOK_MS } else { BUSY_MS }; }
+    let r = s.install_unasked();
+    for (l, ok) in &r.lines { klog!("[{}] updates: {}", if *ok { " ok " } else { "warn" }, l); }
+    for n in r.busy.iter().filter(|n| !busy.contains(n)) { klog!("[info] updates: {} runs now; it is renewed when it does not", n); }
+    // Nobody may have seen that they were ready.
+    if !r.notes.is_empty() { PORT.lock().notes.retain(|n| n.0 != READY); }
+    *BUSY.lock() = r.busy;
+    note(r.notes);
+    BUSY_MS
 }
 
 /// Looks at the file the daemon fetched, keeps it if it is good, and says so.
@@ -240,6 +275,10 @@ fn tell(s: &mut crate::Sess, pid: u32, ctl: u64, buf: u64, written: u32) {
     let server = settings::update_server().filter(|_| up).unwrap_or_default();
     let uid = s.me.uid;
     let now = (server, uid, s.fs.root.is_unlocked(uid));
+    // Somebody else is here, with programs of their own.
+    static WHO: AtomicU64 = AtomicU64::new(0);
+    let who = u64::from(uid) << 1 | u64::from(now.2);
+    if WHO.swap(who, Ordering::Relaxed) != who { look_again(); }
     {
         let changed = s.updates_changed();
         let mut p = PORT.lock();

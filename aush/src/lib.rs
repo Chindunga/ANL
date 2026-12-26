@@ -133,6 +133,9 @@ pub trait Host {
     fn updates_ready(&mut self) -> Result<(), String> { Err(String::from("this host fetches nothing")) }
     fn updates_check(&mut self) -> Result<(), String> { self.updates_ready() }
     fn updates_status(&self) -> updates::Doing { updates::Doing::default() }
+    /// What is installed without anybody asking, and whether a program runs now, whoever started it.
+    fn auto_update(&self) -> apppkg::updates::Auto { apppkg::updates::Auto::Off }
+    fn runs(&self, _program: &str) -> bool { false }
     /// What the boot selector said of its slots, if it started this system; and which version this is.
     fn boot_info(&self) -> Option<aurora_crypto::update::BootInfo> { None }
     fn version(&self) -> &'static str { "0.0.0" }
@@ -1509,7 +1512,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         out.push(format!("  {:<30} {}{}", n, aurora_gfx::intl::tz_text(m), then));
                     }
                 }
-                _ => out.push(String::from("usage: config [set hostname|locale|timezone|discoverable|network-time|time-server|update-server|file-check <value>] | zones [part of a name]")),
+                _ => out.push(String::from("usage: config [set hostname|locale|timezone|discoverable|network-time|time-server|update-server|auto-update|file-check <value>] | zones [part of a name]")),
             },
             KEYBOARD => match a.first().copied() {
                 None => match self.host.keyboard(None) {

@@ -358,7 +358,7 @@ impl Host for Kernel {
         let mut v = alloc::vec![(String::from("hostname"), hostname()), (String::from("locale"), String::from(rtc::locale().tag)), (String::from("timezone"), settings::zone().0),
             (String::from("discoverable"), String::from(if settings::discoverable() { "on" } else { "off" })),
             (String::from("network-time"), String::from(if settings::time_server().is_some() { "on" } else { "off" })), (String::from("time-server"), settings::time_server_name()),
-            (String::from("update-server"), settings::update_server().unwrap_or_else(|| String::from("none"))), (String::from("file-check"), String::from(settings::file_check_name()))];
+            (String::from("update-server"), settings::update_server().unwrap_or_else(|| String::from("none"))), (String::from("auto-update"), String::from(settings::auto_update().name())), (String::from("file-check"), String::from(settings::file_check_name()))];
         // Not settings: what set the clock last, what is wrong with the server, and what others find this computer by.
         if let Some(t) = timeport::set_text() { v.push((String::from("clock-set"), t)); }
         let trouble = timeport::trouble();
@@ -373,6 +373,8 @@ impl Host for Kernel {
     fn updates_ready(&mut self) -> Result<(), String> { updateport::ready() }
     fn updates_check(&mut self) -> Result<(), String> { updateport::check() }
     fn updates_status(&self) -> aush::updates::Doing { updateport::status() }
+    fn auto_update(&self) -> apppkg::updates::Auto { settings::auto_update() }
+    fn runs(&self, program: &str) -> bool { proc::runs(program) }
     fn boot_info(&self) -> Option<aurora_crypto::update::BootInfo> { crate::trial::info() }
     fn version(&self) -> &'static str { crate::VERSION.split(' ').nth(1).unwrap_or("") }
     fn config_set(&mut self, k: &str, v: &str) -> Result<String, String> {

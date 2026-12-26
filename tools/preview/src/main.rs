@@ -244,9 +244,12 @@ fn perms(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     d.render(); save(d.back(), "software-search");
     d.handle(Event::Key(Key::Escape), s);
     // An update server: what it says of itself under the list, a program that is only there, and one on its way.
-    d.soft.server = Some(UpdateNote { server: "updates.example.org".into(), state: "asked 12 min ago".into(), trouble: false });
+    d.soft.server = Some(UpdateNote { server: "updates.example.org".into(), state: "asked 12 min ago".into(), trouble: false, auto: "programs".into() });
     d.soft.query.clear(); d.soft.look = u64::MAX; d.set_theme(false);
     d.render(); save(d.back(), "software-server");
+    // An administrator also chooses what is installed by itself.
+    d.admin = true; d.set_theme(false); d.render(); save(d.back(), "software-server-admin");
+    d.admin = false;
     d.soft.server = Some(UpdateNote { state: "the server did not answer in time; it is asked again in a while".into(), trouble: true, ..d.soft.server.clone().unwrap() });
     d.soft.rows.push(PkgRow { name: "paint".into(), title: "Paint".into(), summary: "Draws and colours pictures.".into(), version: "2.0".into(), source: "updates.example.org".into(), away: 1_700_000, ..Default::default() });
     d.soft.rows.push(PkgRow { name: "tunes".into(), title: "Tunes".into(), summary: "Plays music.".into(), version: "1.4".into(), source: "updates.example.org".into(), away: 900_000, coming: true, ..Default::default() });

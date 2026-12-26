@@ -26,12 +26,12 @@ impl Outbox {
 }
 
 /// PCI Express slots that take drives while running, and when they and the backups are looked at next (ticks).
-pub(crate) struct Watch { slots: Vec<hotplug::Slot>, hotplug_at: u64, backup_at: u64, round_at: u64 }
+pub(crate) struct Watch { slots: Vec<hotplug::Slot>, hotplug_at: u64, backup_at: u64, round_at: u64, unasked_at: u64 }
 impl Watch {
     pub(crate) fn new(con: &Console) -> Watch {
         let slots = hotplug::slots(&con.s.host.hw.pci);
         for sl in &slots { klog!("[ ok ] hotplug: PCIe slot {} (bus {:02x}) watched for drives{}", sl.name(), sl.sec, if sl.present() { ", occupied at boot" } else { "" }); }
-        Watch { slots, hotplug_at: 0, backup_at: 0, round_at: 0 }
+        Watch { slots, hotplug_at: 0, backup_at: 0, round_at: 0, unasked_at: 0 }
     }
 }
 
@@ -269,7 +269,7 @@ pub(crate) fn storage(con: &mut Console, w: &mut Watch, out: &mut Outbox) {
     }
 }
 
-/// How long nobody has used the machine when it begins to read its files through.
+/// How long nobody has used the machine when it begins to do what it does by itself.
 const IDLE_MS: u64 = if TEST_SERIAL { 3_000 } else { 120_000 };
 /// All files of the system disk are read now and then (`config set file-check`), for damage that nobody would notice: only
 /// while nobody is at the machine, nothing long is being done and it is not on its battery, and a tenth of the time at most.
@@ -278,11 +278,24 @@ pub(crate) fn rounds(con: &mut Console, last_input: u64, w: &mut Watch) {
     if t < w.round_at { return; }
     w.round_at = t + 100;
     let due = con.s.round_due(settings::file_check().into());
-    if !due || t * 10 < last_input + IDLE_MS || con.s.jobs_running() > 0 || con.player.as_ref().is_some_and(|p| p.playing) || SHUTDOWN.load(Ordering::SeqCst) != 0 { return; }
+    if !due || !unused(con, last_input) { return; }
     if acpisvc::on_battery() { return; }
     if let Some(e) = con.s.round_step() { rootfs::read_through(&e); }
     let now = arch::idt::TICKS.load(Ordering::Relaxed);
     w.round_at = now + ((now - t) * 9).max(2);
+}
+
+/// Whether nobody is at the machine and nothing long is being done.
+fn unused(con: &Console, last_input: u64) -> bool {
+    arch::idt::TICKS.load(Ordering::Relaxed) * 10 >= last_input + IDLE_MS && con.s.jobs_running() == 0 && !con.player.as_ref().is_some_and(|p| p.playing) && SHUTDOWN.load(Ordering::SeqCst) == 0
+}
+
+/// What the update server brought is installed while nobody uses the machine, if an administrator chose so.
+pub(crate) fn unasked(con: &mut Console, last_input: u64, w: &mut Watch) {
+    let now = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+    if now < w.unasked_at { return; }
+    w.unasked_at = now + 1_000;
+    if unused(con, last_input) { w.unasked_at = now + updateport::install_unasked(&mut con.s); }
 }
 
 /// Sleep and wake: asks powerd, passes on acpid's readings, and puts the machine to sleep when a plan is ready.

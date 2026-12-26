@@ -14,9 +14,10 @@
 //! configd is the one authority for the system's settings (docs/DAEMONS.md): `hostname`, `locale`,
 //! `timezone`, `discoverable` (whether others on the network may find the computer by its name), `network-time` (whether the
 //! network sets the clock), `time-server` (which server says what time it is), `update-server` (the web address of the list
-//! of updates, or `none`) and `file-check` (how often all files of the system disk are read through). Their values are
+//! of updates, or `none`), `auto-update` (what of it is installed without anybody asking) and `file-check` (how often all files of the
+//! system disk are read through). Their values are
 //! checked (a host name of letters, digits and dashes; a locale the system has; a time zone `UTC`, `UTC+H`, `UTC-H[:MM]`
-//! or a name such as `Europe/Berlin`; `on` or `off`; a name or address, with a port or not; a web address; `off`, `weekly` or `monthly`), and the system applies them
+//! or a name such as `Europe/Berlin`; `on` or `off`; a name or address, with a port or not; a web address; `off`, `programs` or `all`; `off`, `weekly` or `monthly`), and the system applies them
 //! from configd: when it is ready and after every change it writes `configd: apply <key> <value>`, which the kernel reads from initd's configd only. The
 //! shell's `locale` and `config set` reach configd through the kernel (messages from pid 0, `set` only).
 #![no_std]
@@ -34,7 +35,7 @@ entry!(main);
 fn key_ok(k: &str) -> bool { !k.is_empty() && k.len() <= 24 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') }
 
 /// The settings the system applies, with their defaults.
-const SYSTEM: [(&str, &str); 8] = [("hostname", "aurora"), ("locale", "en-GB"), ("timezone", "UTC+2"), ("discoverable", "off"), ("network-time", "off"), ("time-server", "time.cloudflare.com"), ("update-server", "none"), ("file-check", "monthly")];
+const SYSTEM: [(&str, &str); 9] = [("hostname", "aurora"), ("locale", "en-GB"), ("timezone", "UTC+2"), ("discoverable", "off"), ("network-time", "off"), ("time-server", "time.cloudflare.com"), ("update-server", "none"), ("auto-update", "off"), ("file-check", "monthly")];
 
 /// Is `v` a value the system can apply for `k`? Other keys take any value.
 fn value_ok(k: &str, v: &str) -> bool {
@@ -45,6 +46,7 @@ fn value_ok(k: &str, v: &str) -> bool {
         "discoverable" | "network-time" => matches!(v, "on" | "off"),
         "time-server" => netproto::ntp::server(v).is_some(),
         "file-check" => matches!(v, "off" | "weekly" | "monthly"),
+        "auto-update" => apppkg::updates::Auto::of(v).is_some(),
         "update-server" => v == "none" || netproto::http::Url::parse(v).is_some(),
         _ => true,
     }

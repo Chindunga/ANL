@@ -49,7 +49,8 @@ impl Provider for Full {
     fn pkg_install(&mut self, n: &str, everyone: bool) -> Result<String, String> { self.ask(format!("install {n} {everyone}")) }
     fn update_note(&mut self) -> Option<UpdateNote> {
         let asked = self.config.iter().any(|c| c.0 == "checked");
-        Some(UpdateNote { server: "updates.example".into(), state: if asked { "asking for the list" } else { "asked 5 min ago" }.into(), trouble: false })
+        let auto = self.config.iter().rev().find(|c| c.0 == "auto-update").map_or("off".into(), |c| c.1.clone());
+        Some(UpdateNote { server: "updates.example".into(), state: if asked { "asking for the list" } else { "asked 5 min ago" }.into(), trouble: false, auto })
     }
     fn updates_check(&mut self) -> Result<(), String> { self.config.push(("checked".into(), String::new())); self.ask(String::from("check")).map(|_| ()) }
     fn pkg_remove(&mut self, n: &str) -> Result<String, String> { self.ask(format!("remove {n}")) }

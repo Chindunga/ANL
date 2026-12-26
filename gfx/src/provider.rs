@@ -198,7 +198,9 @@ pub struct PkgRow {
 
 /// The update server, for the Software window: which one, what is known of it, and whether something is wrong.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct UpdateNote { pub server: String, pub state: String, pub trouble: bool }
+pub struct UpdateNote { pub server: String, pub state: String, pub trouble: bool,
+    /// What is installed by itself: `off`, `programs` or `all` (the setting `auto-update`).
+    pub auto: String }
 
 /// A held app request waiting for the person at the screen.
 #[derive(Clone, Debug, PartialEq, Eq)]

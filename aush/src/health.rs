@@ -118,7 +118,7 @@ mod tests {
     #[test]
     fn updates_and_backups_explain_what_to_do() {
         assert_eq!(updates(&[], 3, None).level, 0);
-        let gone = |trouble| Some(UpdateNote { server: "here".into(), state: "no answer".into(), trouble });
+        let gone = |trouble| Some(UpdateNote { server: "here".into(), state: "no answer".into(), trouble, auto: "off".into() });
         assert_eq!((updates(&[], 3, gone(false)).level, updates(&[], 3, gone(true)).state.as_str()), (0, "here: no answer"));
         let u = updates(&[String::from("notes")], 3, gone(true));
         assert!(u.state.contains("notes") && u.fix.contains("pkg update"));

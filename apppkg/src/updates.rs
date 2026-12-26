@@ -80,6 +80,23 @@ pub fn package_file(name: &str, v: Version) -> String { alloc::format!("{}-{}.aa
 pub fn delta_file(name: &str, from: Version, to: Version) -> String { alloc::format!("{}-{}-{}.aad", name, version_text(from), version_text(to)) }
 pub fn system_file(generation: u64) -> String { alloc::format!("{}{}", SYSTEM_FILE, generation) }
 pub const SYSTEM_FILE: &str = "system-";
+/// What is installed without anybody asking, once the server has brought it. An administrator chooses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Auto {
+    #[default]
+    Off,
+    /// Programs, while nobody uses them.
+    Programs,
+    /// The system too: it starts with the next restart, on trial.
+    All,
+}
+impl Auto {
+    pub const ALL: [Auto; 3] = [Auto::Off, Auto::Programs, Auto::All];
+    /// As the setting has it.
+    pub fn name(self) -> &'static str { match self { Auto::Off => "off", Auto::Programs => "programs", Auto::All => "all" } }
+    pub fn of(name: &str) -> Option<Auto> { Auto::ALL.into_iter().find(|a| a.name() == name) }
+}
+
 pub fn version_text(v: Version) -> String { alloc::format!("{}.{}.{}", v.0, v.1, v.2) }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

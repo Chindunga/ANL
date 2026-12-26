@@ -488,6 +488,10 @@ pub fn soft_search(w: f32) -> Rect { Rect::new(w - 16.0 - 104.0 - 8.0 - 170.0, T
 pub fn soft_sort(w: f32) -> Rect { Rect::new(w - 16.0 - 104.0, TITLE_H + 4.0, 104.0, 28.0) }
 /// "Check now", under the list on the Installed tab when an update server is set.
 pub fn soft_check(h: f32) -> Rect { Rect::new(16.0, h - 46.0, 108.0, 32.0) }
+/// What is installed without anybody asking, beside it, for administrators; a narrow window has no room for it.
+pub fn soft_auto(w: f32, h: f32) -> Option<Rect> { (w >= 560.0).then(|| Rect::new(132.0, h - 46.0, 150.0, 32.0)) }
+/// The setting's values and what the button says of them, in the order a press goes through them.
+pub const AUTO: [(&str, &str); 3] = [("off", "Automatic: Off"), ("programs", "Automatic: Programs"), ("all", "Automatic: All")];
 /// "Update all", under the list on the Installed tab while updates are waiting.
 pub fn soft_update_all(w: f32, h: f32) -> Rect { Rect::new(w - 16.0 - 140.0, h - 46.0, 140.0, 32.0) }
 
@@ -521,6 +525,8 @@ impl SoftState {
             Some(s) => format!("{}  \u{b7}  {}", waiting, s.state),
         }
     }
+    /// Where the server's note has what is installed by itself, in `AUTO`.
+    pub fn auto(&self) -> Option<usize> { let n = self.server.as_ref()?; AUTO.iter().position(|a| a.0 == n.auto) }
     /// Installed packages with a newer version in a catalog.
     pub fn updates(&self) -> usize { self.rows.iter().filter(|r| r.installed.is_some() && r.update).count() }
     pub fn detail(&self) -> Option<&PkgRow> {
@@ -664,9 +670,12 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
     }
     if s.tab == 1 && (updates > 0 || s.server.is_some()) {
         let (all, check) = (soft_update_all(w, h), soft_check(h));
-        let (x, end) = (if s.server.is_some() { check.x + check.w + 12.0 } else { 24.0 }, if updates > 0 { all.x - 10.0 } else { w - 20.0 });
+        let auto = s.auto().filter(|_| admin).and_then(|k| Some((soft_auto(w, h)?, AUTO[k].1)));
+        let left = auto.map_or(check, |a| a.0);
+        let (x, end) = (if s.server.is_some() { left.x + left.w + 12.0 } else { 24.0 }, if updates > 0 { all.x - 10.0 } else { w - 20.0 });
         if updates > 0 { button(cv, f, all, &format!("Update all ({})", updates), true, false, acc, pal); }
         if s.server.is_some() { button(cv, f, check, "Check now", false, false, acc, pal); }
+        if let Some((r, says)) = auto { button(cv, f, r, says, false, false, acc, pal); }
         // What an action did is said here too, in place of the server.
         let (mut t, c) = if s.msg.is_empty() { (s.under(), if s.server.as_ref().is_some_and(|n| n.trouble) { ROSE } else { pal.ink3 }) } else { (s.msg.clone(), if s.ok { pal.ink2 } else { ROSE }) };
         if f.measure(Face::Regular, T_SMALL, &t, 0.0) > end - x {
@@ -1010,7 +1019,9 @@ mod tests {
         let bare = SoftState { tab: 1, ..SoftState::default() };
         assert_eq!((s.under().as_str(), bare.under().as_str()), ("2 updates waiting", ""));
         assert!(s.capacity(500.0) < bare.capacity(500.0));
-        s.server = Some(UpdateNote { server: "here".into(), state: "asked 5 min ago".into(), trouble: false });
+        s.server = Some(UpdateNote { server: "here".into(), state: "asked 5 min ago".into(), auto: "programs".into(), ..Default::default() });
+        assert_eq!((s.auto(), bare.auto()), (Some(1), None));
+        assert!(soft_auto(640.0, 520.0).is_some_and(|r| r.x > soft_check(520.0).x + soft_check(520.0).w && r.x + r.w < soft_update_all(640.0, 520.0).x) && soft_auto(500.0, 520.0).is_none());
         assert_eq!(s.under(), "2 updates waiting  \u{b7}  asked 5 min ago");
         assert_eq!(SoftState { tab: 1, server: s.server.clone(), ..SoftState::default() }.under(), "here  \u{b7}  asked 5 min ago");
         let far = PkgRow { away: 3 << 20, ..PkgRow::default() };

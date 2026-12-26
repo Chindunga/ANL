@@ -291,6 +291,8 @@ pub fn init_service(name: &str) -> Option<u32> {
         s.tasks.iter().flatten().find(|t| init != 0 && t.parent == init && t.uid == SERVICE_UID && t.state != State::Dead && !t.idle && name_is(&t.name, name)).map(|t| t.pid)
     })
 }
+/// Whether a program of this name runs, whoever started it.
+pub fn runs(name: &str) -> bool { without_interrupts(|| SCHED.lock().tasks.iter().flatten().any(|t| t.pid != 0 && !t.idle && t.state != State::Dead && name_is(&t.name, name))) }
 /// The live daemon `name` that initd started under any account (powerd runs under its own), if there is one.
 pub fn init_child(name: &str) -> Option<u32> {
     without_interrupts(|| {

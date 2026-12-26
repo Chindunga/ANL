@@ -17,6 +17,8 @@ use aurora_gfx::provider::PkgRow;
 pub const NAME: &str = "system";
 /// Which version lies in the other slot: its generation, and what the list called it.
 const VERSION_FILE: &str = "system";
+/// The generation of a system that an administrator took back before it was started (`keep_system`): only a person installs it.
+const HELD_FILE: &str = "held";
 
 #[derive(Default)]
 pub struct State {
@@ -145,7 +147,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             Some((_, Stage::Installed(h))) => { let v = self.system_version(h.generation); return Err(format!("{} {} starts at the next restart already", u::SYSTEM_NAME, v)); }
             Some((i, Stage::Here(h))) => (i, h),
         };
-        if !self.me.admin { return Err(String::from("only the admin can renew the system")); }
+        if !self.may_renew() { return Err(String::from("only the admin can renew the system")); }
         let (_, man) = files(info.slot.other());
         let v = self.system_version(h.generation);
         // It may have been revoked, or damaged, since it came.
@@ -171,8 +173,17 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         self.fs.write_slot(man, None, false).map_err(text)?;
         self.system.stage = Some(Stage::Here(h));
         self.updates.changed = true;
+        self.keep_update(HELD_FILE, format!("{}\n", h.generation).as_bytes())?;
         self.audit(None, &format!("system generation {} does not start next any more", h.generation));
         Ok(format!("{} {} stays", u::SYSTEM_NAME, self.host.version()))
+    }
+
+    /// The system that may be installed without anybody asking: it is here, the list still has it, and nobody took it back.
+    pub(crate) fn system_unasked(&mut self, list: &u::List) -> Option<(u64, u::Version)> {
+        let (_, Stage::Here(h)) = self.stage()? else { return None };
+        let held = self.fs.read_file(&Cred::KERNEL, &format!("{}/{}", updates::DIR, HELD_FILE)).ok();
+        if held.is_some_and(|b| String::from_utf8_lossy(&b).trim().parse() == Ok(h.generation)) { return None; }
+        list.items.iter().find_map(|i| if let What::System(s) = &i.what { (s.generation == h.generation).then_some((h.generation, s.version)) } else { None })
     }
 
     fn drop_system(&mut self) {

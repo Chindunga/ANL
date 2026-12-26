@@ -6058,9 +6058,10 @@ def mend_smoke():
         # A PIN is dots while it is typed, and in the line that is given up.
         q.type("unlock 9753", enter=False); time.sleep(1); q.shot("terminal-pin")
         q.mon("sendkey ctrl-c", 0.5)
-        q.run("config", r"out:   file-check\s+monthly")
+        q.run("config", r"out:   file-check\s+monthly"); q.run("config", r"out:   auto-update\s+off")
         q.run("become admin 0000", r"signed in as admin")
         q.run("config set file-check yearly", r"out: [^\n]*file-check not changed: that is not a value the system can use")
+        q.run("config set auto-update yes", r"out: [^\n]*auto-update not changed: that is not a value the system can use")
         n = q.mark(); q.run("config set file-check weekly", r"out: [^\n]*asked configd"); require(r"config: file-check weekly \(from configd\)", n)
         n = q.mark(); q.run("clock set 2027-02-20 09:00", r"out: [^\n]*2027")
         m = require(r"aurafs: all (\d+) files were read, \d+ MiB: (\d+) damaged, named in /var/log/repair\.log", n, 240)

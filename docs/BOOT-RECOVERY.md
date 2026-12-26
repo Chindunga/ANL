@@ -178,7 +178,8 @@ kernel's service layer (`aush/src/sysupdate.rs`) writes it into the slot that is
    not revoked.
 2. The slot's manifest is removed first, then the image is written in pieces and its SHA-256 compared with the manifest.
    The manifest goes to `next.man`, which the selector does not read. A power cut at any point leaves nothing that starts.
-3. "Update" in Software, or `pkg update system`, by an administrator, writes the manifest to the slot. From then on the
+3. "Update" in Software, or `pkg update system`, by an administrator, writes the manifest to the slot; with
+   `config set auto-update all` that happens by itself, while nobody is at the machine. From then on the
    version starts at the next restart, on trial. "Keep <version>" (`pkg rollback system`) takes it away again.
 4. After the restart people are told that it runs for the first time, or that it did not run well and the version before
    was kept. A version that failed is not fetched again; a later one is.

@@ -59,6 +59,7 @@ pub(crate) fn run(mut desk: Desk, con: &mut Console, media: intel_media::Topolog
         memserve::pageins(&mut con.s);
         passes::storage(con, &mut watch, &mut out);
         passes::rounds(con, desk.last_input(), &mut watch);
+        passes::unasked(con, desk.last_input(), &mut watch);
         desk.deliver(con, &mut out);
         watchdog::phase(watchdog::DESKTOP);
         desk.tick(con);

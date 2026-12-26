@@ -936,6 +936,13 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   be renewed again. It tells the system where it stands (`AuroraBootInfo1`), and a power cut while the TPM's counter goes
   up several steps is mended at the next start. The `system-update` suite goes through all of it with Secure Boot and a TPM. See
   [Boot recovery](BOOT-RECOVERY.md#new-versions-from-a-server). Open: deltas of the system.
+- **Updates that install themselves (2026-12-26).** `auto-update` is a setting of configd's, `off` at first. With `programs`, what
+  came from the server is installed while nobody has used the machine for two minutes: only what the list still names, not
+  what runs, not a version somebody rolled back from, and nothing that is not installed yet. With `all`, a version of the system goes in
+  place as well and starts, on trial, when people restart. People are told, and the package history says `by itself`
+  (`aush::updates::install_unasked`; the `updates` and `system-update` suites). See [App packages](APP-PACKAGES.md#updates-from-a-server).
+- **Slow programs and the size of their windows (2026-12-26).** A program that needed more than a second to answer while its window
+  was being made larger could move the window back to a size on the way with its late answers. They no longer do (`gfx/tests/sizes.rs`).
 - **A power cut on FAT and exFAT (2026-12-25).** Host tests (`vfs/src/tests_cut.rs`) record every write and flush of a
   change and cut the power after each one, also with any part of what was not flushed missing. After each cut
   the volume must open, `fsck` must find nothing worse than space to reclaim, and each file must be the old

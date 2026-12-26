@@ -322,6 +322,7 @@ impl Desktop {
                 v.push(Control::new(MAIN, Kind::Own, if n == 0 { list.value(sysui::none_shown(s)) } else { list }));
                 if s.tab == 1 && s.updates() > 0 { v.push(Control::button(FIRST, format!("Update all ({})", s.updates()), sysui::soft_update_all(w, h), true)); }
                 if s.tab == 1 { if let Some(n) = &s.server { v.push(Control::new(SECOND, Kind::Button, Node::new(Role::Button, "Check now", sysui::soft_check(h)).value(format!("{}, {}", n.server, n.state)))); } }
+                if let (1, true, Some(k), Some(r)) = (s.tab, self.admin, s.auto(), sysui::soft_auto(w, h)) { v.push(Control::button(THIRD, sysui::AUTO[k].1, r, true)); }
             }
         }
         if !s.msg.is_empty() { v.push(Control::message(&s.msg, foot)); }

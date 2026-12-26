@@ -4115,6 +4115,17 @@ impl Desktop {
                 self.mark_content(App::Software);
                 return;
             }
+            if let Some(k) = self.soft.auto().filter(|_| self.soft.tab == 1 && self.admin && sysui::soft_auto(w, h).is_some_and(|r| r.contains(lx, ly))) {
+                let next = sysui::AUTO[(k + 1) % sysui::AUTO.len()].0;
+                match p.config_set("auto-update", next) {
+                    // The note says so once the settings service has it (`soft_tick`).
+                    Ok(_) => { self.trace.push(format!("software: automatic updates {} asked for", next)); self.soft.msg.clear(); }
+                    Err(e) => { self.soft.msg = e; self.soft.ok = false; }
+                }
+                self.soft.look = self.now;
+                self.mark_content(App::Software);
+                return;
+            }
             if self.soft.tab == 1 && self.soft.updates() > 0 && sysui::soft_update_all(w, h).contains(lx, ly) { self.soft_update_all(p); return; }
         }
         let names: Vec<String> = self.soft.visible().iter().map(|r| r.name.clone()).collect();
@@ -4191,7 +4202,7 @@ impl Desktop {
         self.soft.look = now + SOFT_LOOK_MS;
         let note = p.update_note();
         if note == self.soft.server { return false; }
-        if let Some(n) = &note { self.trace.push(format!("software: {}, {}", n.server, n.state)); }
+        if let Some(n) = &note { self.trace.push(format!("software: {}, {}, automatic {}", n.server, n.state, n.auto)); }
         self.soft.server = note;
         self.soft.rows = p.pkg_rows();
         self.soft.at = self.soft.at.min(self.soft.visible().len().saturating_sub(1));

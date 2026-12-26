@@ -222,6 +222,14 @@ fn what_a_key_does_on_a_control() {
     key(&mut d, p, Key::Enter);
     d.tick(5_000, p);
     assert_eq!((p.asked.as_slice(), on(&d).value.as_str()), (&["check".to_string()][..], "updates.example, asking for the list"));
+    // What is installed by itself: an administrator goes through the choices.
+    p.asked.clear();
+    tab_to(&mut d, p, "Automatic: Off");
+    for (k, (wants, says)) in [("programs", "Automatic: Programs"), ("all", "Automatic: All"), ("off", "Automatic: Off")].into_iter().enumerate() {
+        key(&mut d, p, Key::Enter);
+        d.tick(6_000 + 1_000 * k as u64, p);
+        assert_eq!((p.asked.last().unwrap().as_str(), on(&d).name.as_str()), (&*format!("set auto-update {wants}"), says));
+    }
     // Task Manager: end a process, asked twice.
     p.asked.clear();
     key(&mut d, p, Key::TaskManager);

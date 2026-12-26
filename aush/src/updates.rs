@@ -5,7 +5,7 @@
 //! The daemon is not believed: a file is kept only if the list names it with this digest and the list is signed, and its
 //! own signature is good besides. The generation of the last list is kept, so that an older one is noticed.
 use super::*;
-use apppkg::updates::{self as u, Facts, Item, List, What};
+use apppkg::updates::{self as u, Auto, Facts, Item, List, What};
 use apppkg::Avail;
 use aurora_gfx::provider::{PkgRow, UpdateNote};
 
@@ -28,6 +28,20 @@ pub struct State {
     asked: Vec<Asked>,
     /// What is installed, or asked for, changed since `take_changed`.
     pub(crate) changed: bool,
+    /// The computer installs by itself now, as an administrator chose; nobody asked for this one.
+    acting: bool,
+    /// What it could not install, so that it is said once.
+    told: Vec<(String, u::Version)>,
+}
+
+/// What came of installing without being asked.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Unasked {
+    pub notes: Vec<Note>,
+    /// For the log, and whether it went well.
+    pub lines: Vec<(String, bool)>,
+    /// Programs that have a newer version and run now.
+    pub busy: Vec<String>,
 }
 
 /// What the daemon does now, as the kernel knows it.
@@ -69,7 +83,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             else if !d.what.is_empty() { (d.what, false) }
             else if !d.why.is_empty() { (d.why, true) }
             else { (match self.updates_checked() { 0 => String::from("not asked yet"), at => format!("asked {}", ago(self.host.epoch().saturating_sub(at))) }, false) };
-        Some(UpdateNote { server: u::host(&server), state, trouble })
+        Some(UpdateNote { server: u::host(&server), state, trouble, auto: String::from(self.host.auto_update().name()) })
     }
 
     /// The list in force: from the server that is set, signed, and not past its last day.
@@ -290,6 +304,57 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         self.software_rows().into_iter().filter(|r| r.update).map(|r| (r.title, r.version)).collect()
     }
 
+    /// Who is written down as the one who installs, and whether that may be for everyone.
+    pub(crate) fn by(&self) -> &str { if self.updates.acting { "by itself" } else { &self.me.name } }
+    pub(crate) fn may_renew(&self) -> bool { self.me.admin || self.updates.acting }
+
+    /// Installs what the server brought without anybody asking, as far as an administrator allowed it: programs for everyone,
+    /// and those of whoever is signed in. Only from the server, and only what its list still has: what was withdrawn stays
+    /// where it is. A program that runs keeps its version until it does not, one that somebody went back from stays there until
+    /// there is a newer one than that, and nothing comes along that is not installed yet.
+    pub fn install_unasked(&mut self) -> Unasked {
+        let mut out = Unasked::default();
+        let what = self.host.auto_update();
+        let Some(list) = self.update_list().filter(|_| what != Auto::Off).cloned() else { return out };
+        let dirs = [String::from(DIR)];
+        let (cat, deltas) = (self.catalog_in(&dirs), self.deltas_in(&dirs));
+        let mut done = Vec::new();
+        let mut wrong = Vec::new();
+        for b in self.installed_bundles() {
+            let Some(way) = Self::newer(&b, &cat, &deltas) else { continue };
+            let (to, title) = (way.0, if b.m.title.is_empty() { b.m.name.clone() } else { b.m.title.clone() });
+            if !list.items.iter().any(|i| i.name() == b.m.name && i.version() == to) { continue; }
+            if apppkg::parse_version(&self.kept_version(&b)).is_some_and(|v| v >= to) { continue; }
+            if self.host.runs(&b.m.name) { out.busy.push(b.m.name.clone()); continue; }
+            self.updates.acting = true;
+            let r = self.renew(&b, way, false);
+            self.updates.acting = false;
+            match r {
+                Ok((now, how)) => { out.lines.push((format!("{} {} -> {} by itself, {}", b.m.name, b.m.version_text(), now, how), true)); done.push(format!("{} {}", title, now)); }
+                Err(e) => wrong.push((title, b.m.name.clone(), to, e)),
+            }
+        }
+        if !done.is_empty() { out.notes.push((String::from("Updated"), few(&done), false)); }
+        if what == Auto::All {
+            if let Some((generation, version)) = self.system_unasked(&list) {
+                self.updates.acting = true;
+                let r = self.install_system();
+                self.updates.acting = false;
+                match r {
+                    Ok(m) => { out.lines.push((m.clone(), true)); out.notes.push((String::from("Installed"), m, false)); }
+                    Err(e) => wrong.push((String::from(u::SYSTEM_NAME), format!("system generation {}", generation), version, e)),
+                }
+            }
+        }
+        for (title, name, to, e) in wrong {
+            if self.updates.told.contains(&(name.clone(), to)) { continue; }
+            out.lines.push((format!("{} {} not installed: {}", name, u::version_text(to), e), false));
+            out.notes.push((format!("{} {} not installed", title, u::version_text(to)), e, true));
+            self.updates.told.push((name, to));
+        }
+        out
+    }
+
     /// `pkg check`: has the server asked now, and says what is known.
     pub(crate) fn check_call(&mut self, name: &str, r: &mut Run) {
         let asked = self.host.updates_check();
@@ -302,6 +367,11 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         }
         let line = self.system_line();
         r.lines.push(format!("  system   {}", line));
+        r.lines.push(format!("  install  {}", match self.host.auto_update() {
+            Auto::Off => "when somebody asks for it",
+            Auto::Programs => "programs by themselves, while nobody uses them",
+            Auto::All => "all by itself: programs while nobody uses them, the system at the next restart",
+        }));
         match asked { Ok(()) => r.lines.push(format!("{}the server is asked; what is new for this computer is fetched, and `pkg update` installs it", style::OK)), Err(e) => r.lines.push(err(name, e)) }
     }
 
@@ -321,6 +391,14 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         self.audit(None, &msg);
         Ok(msg)
     }
+}
+
+/// The first of them, and how many more there are.
+fn few(all: &[String]) -> String {
+    const NAMED: usize = 4;
+    let mut t = all[..all.len().min(NAMED)].join(", ");
+    if all.len() > NAMED { t.push_str(&format!(" and {} more", all.len() - NAMED)); }
+    t
 }
 
 /// How long ago something was, in words.

@@ -1943,7 +1943,7 @@ fn a_long_file_on_a_stick_goes_there_in_parts() {
 
 /// A machine that has a server for updates.
 #[derive(Default)]
-struct UpdateHost { server: Option<String>, day: u8, revoked: u32, boot: Option<aurora_crypto::update::BootInfo> }
+struct UpdateHost { server: Option<String>, day: u8, revoked: u32, boot: Option<aurora_crypto::update::BootInfo>, auto: apppkg::updates::Auto, running: Vec<String> }
 impl Host for UpdateHost {
     fn uptime_ms(&self) -> u64 { 0 }
     fn clock_text(&self) -> String { std::format!("2026-12-{:02}T14:05:00", self.day) }
@@ -1955,6 +1955,8 @@ impl Host for UpdateHost {
     fn update_server(&self) -> Option<String> { self.server.clone() }
     fn updates_ready(&mut self) -> Result<(), String> { self.server.as_ref().map(|_| ()).ok_or(String::from("no server is set")) }
     fn updates_status(&self) -> crate::updates::Doing { crate::updates::Doing { running: true, up: true, ..Default::default() } }
+    fn auto_update(&self) -> apppkg::updates::Auto { self.auto }
+    fn runs(&self, program: &str) -> bool { self.running.iter().any(|r| r == program) }
     fn revocation_changed(&mut self, _: &[u8]) { self.revoked += 1; }
     fn boot_info(&self) -> Option<aurora_crypto::update::BootInfo> { self.boot }
     fn version(&self) -> &'static str { "0.9.0" }
@@ -2069,6 +2071,58 @@ fn what_a_new_version_replaces_is_dropped() {
 }
 
 #[test]
+fn what_an_administrator_allowed_installs_by_itself() {
+    use apppkg::updates::Auto;
+    let mut s = with_updates(Some("http://here/list"));
+    let v = |name: &str, n: &str, more: &str| package_named(name, n, "files.read", more);
+    let put = |s: &mut Session<RamDisk, UpdateHost>, name: &str, more: &str| {
+        s.fs.write_file(&Cred::KERNEL, "/tmp/p.aap", &v(name, "1.0.0", ""), false).unwrap();
+        let t = text(&s.exec(&std::format!("install /tmp/p.aap {more}")));
+        assert!(t.contains("installed"), "{t}");
+    };
+    s.exec("become admin 0000");
+    for n in ["paint", "tunes", "bobs"] { put(&mut s, n, "--system"); }
+    s.exec("become alice 1111");
+    put(&mut s, "viewer", "");
+    let version = |s: &mut Session<RamDisk, UpdateHost>, n: &str| apppkg::updates::version_text(s.app_manifest(n).unwrap().version);
+    assert_eq!(fetch(&mut s, &shelf(1, &[&v("viewer", "1.1.0", ""), &v("tunes", "1.1.0", "title=Tunes\n"), &v("paint", "1.1.0", "requires=colours\n"), &v("bobs", "1.1.0", ""), &v("other", "3.0.0", "")], &[], None)), [""; 0]);
+    // Nobody allowed it.
+    assert_eq!(s.install_unasked(), crate::updates::Unasked::default());
+    // Programs for everyone and her own, though she is no administrator; not what runs, and nothing that is new here.
+    s.host.auto = Auto::Programs;
+    s.host.running.push("viewer".into());
+    let r = s.install_unasked();
+    assert_eq!((version(&mut s, "tunes"), version(&mut s, "bobs"), version(&mut s, "viewer"), version(&mut s, "paint")), ("1.1.0".into(), "1.1.0".into(), "1.0.0".into(), "1.0.0".into()));
+    assert_eq!(r.busy, ["viewer"]);
+    assert_eq!(r.notes, [("Updated".into(), "bobs 1.1.0, tunes 1.1.0".into(), false), ("paint 1.1.0 not installed".into(), "it needs colours, which is not installed".into(), true)]);
+    assert!(s.find_bundle("colours").is_none() && s.find_bundle("other").is_none());
+    let t = text(&s.exec("pkg history"));
+    assert!(t.contains("by itself  update  tunes 1.1.0  ok"), "{t}");
+    // What went wrong is said once. She may still not do it herself.
+    assert_eq!(s.install_unasked(), crate::updates::Unasked { busy: std::vec!["viewer".into()], ..Default::default() });
+    assert!(text(&s.exec("pkg update paint")).contains("by the admin") && !s.may_renew() && s.by() == "alice");
+    // The program ended.
+    s.host.running.clear();
+    assert_eq!(s.install_unasked().notes, [("Updated".into(), "viewer 1.1.0".into(), false)]);
+    // Who goes back from a version stays there, until there is one after it.
+    s.rollback_package("viewer").unwrap();
+    assert_eq!((s.install_unasked(), version(&mut s, "viewer")), (crate::updates::Unasked::default(), "1.0.0".into()));
+    assert_eq!(fetch(&mut s, &shelf(2, &[&v("viewer", "1.2.0", "")], &[], None)), [""; 0]);
+    // The server withdrew it before it was installed.
+    s.take_update("list", &shelf(3, &[&v("viewer", "1.1.0", "")], &[], None).list).unwrap();
+    assert_eq!(s.install_unasked(), crate::updates::Unasked::default());
+    s.take_update("list", &shelf(4, &[&v("viewer", "1.2.0", "")], &[], None).list).unwrap();
+    assert_eq!((s.install_unasked().notes.len(), version(&mut s, "viewer")), (1, "1.2.0".into()));
+    // Without a server, or when the list is over, nothing changes any more.
+    assert_eq!(fetch(&mut s, &shelf(5, &[&v("viewer", "1.3.0", "")], &[], None)), [""; 0]);
+    s.host.server = None;
+    s.update_facts();
+    assert_eq!(s.install_unasked(), crate::updates::Unasked::default());
+    let t = text(&s.exec("pkg check"));
+    assert!(t.contains("install  programs by themselves"), "{t}");
+}
+
+#[test]
 fn a_program_only_the_server_has_is_fetched_and_installed() {
     let mut s = with_updates(None);
     let there = shelf(1, &[&package_named("paint", "1.0.0", "files.read", "requires=colours\n"), &package_named("colours", "2.0.0", "files.read", ""), &package_named("greet", "1.0.0", "files.read", "kind=tool\n"), &package_named("lost", "1.0.0", "files.read", "requires=nowhere\n")], &[], None);
@@ -2083,7 +2137,7 @@ fn a_program_only_the_server_has_is_fetched_and_installed() {
     let (paint, colours) = (there.get("paint-1.0.0.aap").len(), there.get("colours-2.0.0.aap").len());
     let row = s.software_rows().pop().unwrap();
     assert_eq!((row.away as usize, row.source.as_str()), (paint + colours, "here"));
-    assert_eq!(s.update_note().unwrap(), aurora_gfx::provider::UpdateNote { server: "here".into(), state: "asked just now".into(), trouble: false });
+    assert_eq!(s.update_note().unwrap(), aurora_gfx::provider::UpdateNote { server: "here".into(), state: "asked just now".into(), trouble: false, auto: "off".into() });
     let t = text(&s.exec("pkg install paint"));
     assert!(t.contains("paint 1.0.0 is being fetched") && s.updates_changed(), "{t}");
     assert_eq!(rows(&mut s)[2], ("paint".to_string(), true, true));
@@ -2247,6 +2301,23 @@ fn a_newer_system_goes_into_the_other_slot() {
     // A newer one takes its place.
     assert!(bring_system(&mut s, 8, &image(8), 99).unwrap().is_some());
     assert!(s.exec("pkg update").lines.join("\n").contains("0.9.8 starts at the next restart"));
+    // By itself, if an administrator chose so for all, whoever is here; what one took back stays away until a newer one comes.
+    let mut a = start(info, "become admin 0000");
+    a.fs.mount(std::boxed::Box::new(Part { room: 2 << 20, ..Part::default() }), "sata1p1", true, vfs::Access::Admin);
+    bring_system(&mut a, 4, &image(4), 99).unwrap().unwrap();
+    a.exec("become alice 1111");
+    a.host.auto = Auto::Programs;
+    assert_eq!(a.install_unasked(), crate::updates::Unasked::default());
+    a.host.auto = Auto::All;
+    let r = a.install_unasked();
+    assert!(r.notes.len() == 1 && r.notes[0].0 == "Installed" && r.notes[0].1.contains("0.9.4 starts at the next restart, on trial first"), "{r:?}");
+    assert_eq!(a.install_unasked(), crate::updates::Unasked::default());
+    a.exec("become admin 0000");
+    a.keep_system().unwrap();
+    assert_eq!(a.install_unasked(), crate::updates::Unasked::default());
+    assert!(a.system_row().unwrap().update, "a person still can");
+    bring_system(&mut a, 8, &image(8), 99).unwrap().unwrap();
+    assert!(a.install_unasked().notes[0].1.contains("0.9.8 starts"));
     // On trial nothing changes: slot A is the way back.
     let mut t = start(BootInfo { slot: Slot::B, trial: true, generation: 8, ..info }, "become admin 0000");
     mount(&mut t);

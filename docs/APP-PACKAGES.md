@@ -271,11 +271,32 @@ a failure again in 5 minutes, then twice as late each time, up to 6 hours).
 
 It fetches the newest version of what is installed here, as a delta if the list
 has a fitting one, and a newer revocation list, which is put to work at once.
-Nothing is installed without a person: a notification says that updates are
+Nothing is installed without a person, unless an administrator allowed it (below): a
+notification says that updates are
 ready, and `pkg update` or Software installs them. Programs that are only on the
 server are in `pkg list`, `pkg search` and Software with the size to
 fetch. Installing one fetches it with what it requires, then installs it
 for the person who asked, who gets a notification.
+
+**By itself.** An administrator can choose that what comes from the server installs itself:
+
+    config set auto-update off|programs|all
+
+`off` is the default. The Automatic button beside Check now in Software goes through the same three.
+With `programs`, what is installed for everyone and for whoever is signed in is renewed while nobody has
+used the machine for two minutes, nothing plays and no job runs. A notification then says what was
+updated, and `pkg history` has `by itself` where a person's name would be. It stays within these limits
+(`aush::updates::install_unasked`):
+
+- Only what the list in force still names. What the server withdrew is not installed, nor is anything from another catalog.
+- A program that runs keeps its version until it does not run.
+- A version that somebody rolled back from does not come again; the next one after it does.
+- Nothing comes along that is not installed yet. If a new version needs something else, a person has to install it.
+- Permissions that a new version asks for in addition are not granted; the program asks, as after any update.
+
+With `all`, a new version of the system is put in place too. It starts at the next restart, whenever people
+do that, on trial and with the way back as always. If an administrator chose Keep, that version is not put in place again
+unless somebody asks.
 
 **The server** is any web server with a folder of files. `aurora-index` (in
 `tools/sign`) writes the list:
@@ -313,7 +334,7 @@ place, five times at most and never from `https` to `http`.
 list's format. Tests: `apppkg`, `netproto::http` and `aush` host tests, the
 `updates` fuzz target, and the QEMU suite `updates` with a server that cuts
 transfers, sends altered files, old, expired, unsigned and forged lists, loops and
-wrong certificates (`scripts/updateserver.py`).
+wrong certificates (`scripts/updateserver.py`), and with programs that renew themselves; `system-update` does the same with the system.
 
 ## Software
 
@@ -335,7 +356,8 @@ shows the versions it goes from and to, and Update all updates them in one go,
 each where it is installed, and says which failed (host test
 `software_lists_search_sort_and_count_updates`; the preview's `perms` pictures;
 QEMU `app-permissions` searches and sorts). With an update server, the line at
-the bottom of Installed says when it was asked and what went wrong, and Check now asks it.
+the bottom of Installed says when it was asked and what went wrong, and Check now asks it. An administrator has a button
+beside it that says what installs itself: Automatic: Off, Programs or All.
 
 A computer that starts with the boot selector has the system itself among what is installed, as AuroraOS
 (`PkgRow.base`; `system` in `pkg`). It cannot be opened or removed. When a new version is here, an administrator has

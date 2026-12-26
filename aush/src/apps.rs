@@ -252,7 +252,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     pub fn record_history(&mut self, action: &str, what: &str, result: &Result<String, String>) {
         let clock = self.host.clock_text();
         let when = clock.split(" (").next().unwrap_or("").replace('T', " ");
-        let line = format!("{}  {}  {}  {}  {}", if when.is_empty() { String::from("-") } else { when }, self.me.name, action, what,
+        let line = format!("{}  {}  {}  {}  {}", if when.is_empty() { String::from("-") } else { when }, self.by(), action, what,
             match result { Ok(_) => String::from("ok"), Err(e) => format!("failed: {}", e) });
         let old = self.fs.read_file(&Cred::KERNEL, apppkg::HISTORY).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         let mut lines: Vec<&str> = old.lines().collect();
@@ -323,7 +323,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         }
         let (m, signer) = (pkg.manifest.clone(), pkg.signer());
         let scope = if m.kind == Kind::Tool { Scope::Tool } else if system { Scope::System } else { Scope::User };
-        if scope != Scope::User && !self.me.admin {
+        if scope != Scope::User && !self.may_renew() {
             return Err(String::from(if scope == Scope::Tool { "only the admin can install command-line tools" } else { "only the admin can install for everyone" }));
         }
         let (dir, c) = self.scope_dir(scope);
@@ -356,7 +356,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             self.fs.write_file(&c, &format!("{}/Contents/manifest", staged), &file[6..6 + n], false)?;
             self.fs.write_file(&c, &format!("{}/Contents/package", staged), file, false)?;
             if let Some(p) = previous.as_ref().filter(|p| self.fs.exists(&c, p)) { self.fs.copy(&c, p, &format!("{}/Contents/previous", staged))?; }
-            let receipt = format!("name={}\nversion={}\nwhere={:?}\nsource={}\ninstalled-by={}\nat={}\n", m.name, m.version_text(), scope, source, self.me.name, self.host.epoch());
+            let receipt = format!("name={}\nversion={}\nwhere={:?}\nsource={}\ninstalled-by={}\nat={}\n", m.name, m.version_text(), scope, source, self.by(), self.host.epoch());
             // The receipt is written last: a staged bundle with one is complete.
             self.fs.write_file(&c, &format!("{}/Contents/receipt", staged), receipt.as_bytes(), false)
         })();
@@ -499,14 +499,20 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 
     // ---------------------------------------------------------------- catalogs and `pkg`
 
-    /// Verified packages in every catalog: system catalogs and `/media/*/Packages`.
-    pub fn catalog(&mut self) -> Vec<Entry> {
-        let Some(key) = self.host.signing_key() else { return Vec::new() };
+    /// The folders with packages: the system's, and those of the disks that are plugged in.
+    fn catalog_dirs(&mut self) -> Vec<String> {
         let mut dirs: Vec<String> = apppkg::CATALOGS.iter().map(|s| s.to_string()).collect();
         for l in self.fs.list(&Cred::KERNEL, "/media").unwrap_or_default() { dirs.push(format!("/media/{}/Packages", l.name)); }
+        dirs
+    }
+
+    /// Verified packages in every catalog: system catalogs and `/media/*/Packages`.
+    pub fn catalog(&mut self) -> Vec<Entry> { let dirs = self.catalog_dirs(); self.catalog_in(&dirs) }
+    pub(crate) fn catalog_in(&mut self, dirs: &[String]) -> Vec<Entry> {
+        let Some(key) = self.host.signing_key() else { return Vec::new() };
         let mut out: Vec<Entry> = Vec::new();
         for d in dirs {
-            for l in self.fs.list(&Cred::KERNEL, &d).unwrap_or_default() {
+            for l in self.fs.list(&Cred::KERNEL, d).unwrap_or_default() {
                 if !l.name.ends_with(".aap") { continue; }
                 let file = format!("{}/{}", d, l.name);
                 let Ok(bytes) = self.fs.read_file(&Cred::KERNEL, &file) else { continue };
@@ -535,12 +541,11 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
 
     /// Package deltas in the catalogs: (header, file).
-    pub(crate) fn deltas(&mut self) -> Vec<(apppkg::delta::Header, String)> {
-        let mut dirs: Vec<String> = apppkg::CATALOGS.iter().map(|s| s.to_string()).collect();
-        for l in self.fs.list(&Cred::KERNEL, "/media").unwrap_or_default() { dirs.push(format!("/media/{}/Packages", l.name)); }
+    pub(crate) fn deltas(&mut self) -> Vec<(apppkg::delta::Header, String)> { let dirs = self.catalog_dirs(); self.deltas_in(&dirs) }
+    pub(crate) fn deltas_in(&mut self, dirs: &[String]) -> Vec<(apppkg::delta::Header, String)> {
         let mut out = Vec::new();
         for d in dirs {
-            for l in self.fs.list(&Cred::KERNEL, &d).unwrap_or_default() {
+            for l in self.fs.list(&Cred::KERNEL, d).unwrap_or_default() {
                 if !l.name.ends_with(".aad") { continue; }
                 let file = format!("{}/{}", d, l.name);
                 let Ok(bytes) = self.fs.read_file(&Cred::KERNEL, &file) else { continue };
@@ -552,7 +557,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 
     /// The way to a newer version of an installed package, if a catalog has one: the version, the whole package, and a delta
     /// from the installed one.
-    fn newer<'a>(b: &Bundle, cat: &'a [Entry], deltas: &'a [(apppkg::delta::Header, String)]) -> Option<Newer<'a>> {
+    pub(crate) fn newer<'a>(b: &Bundle, cat: &'a [Entry], deltas: &'a [(apppkg::delta::Header, String)]) -> Option<Newer<'a>> {
         let full = cat.iter().find(|e| e.m.name == b.m.name && e.m.version > b.m.version);
         let delta = deltas.iter().filter(|(h, _)| h.name == b.m.name && h.from == b.m.version && h.to > b.m.version).max_by_key(|(h, _)| h.to);
         full.map(|e| e.m.version).max(delta.map(|(h, _)| h.to)).map(|v| (v, full, delta))
@@ -581,44 +586,53 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 lines.push(format!("{} {} can be updated to {}.{}.{} by the admin", b.m.name, b.m.version_text(), target.0, target.1, target.2));
                 continue;
             }
-            let c = if b.scope == Scope::User { self.cred() } else { Cred::KERNEL };
-            let installed = self.fs.read_file(&c, &format!("{}/Contents/package", b.path)).map_err(|e| e.as_str().to_string())?;
-            let mut how = String::new();
-            let mut bytes = None;
-            if let Some((h, file)) = delta.filter(|(h, _)| h.to == target) {
-                let d = self.fs.read_file(&Cred::KERNEL, file).map_err(|e| e.as_str().to_string())?;
-                // The package a delta makes must be this app, signed by the build key, before it is used.
-                let key = self.host.signing_key().ok_or("no signing key on this host")?;
-                let made = apppkg::delta::apply(&installed, &d).and_then(|v| match apppkg::open(&key, &v) {
-                    Ok(p) if p.manifest.name == b.m.name && p.manifest.version == h.to => Ok(v),
-                    Ok(_) => Err("the delta makes another package than it names"),
-                    Err(e) => Err(e),
-                });
-                match made {
-                    Ok(v) => { how = format!("from a delta ({} bytes instead of {})", d.len(), h.target_len); bytes = Some(v); }
-                    Err(e) => how = format!("delta refused ({}); ", e),
-                }
-            }
-            let bytes = match bytes {
-                Some(v) => v,
-                None => {
-                    let Some(e) = full.filter(|e| e.m.version == target) else { lines.push(format!("{} not updated: {}no full package of {}.{}.{}", b.m.name, how, target.0, target.1, target.2)); continue };
-                    how.push_str("from the full package");
-                    self.fs.read_file(&Cred::KERNEL, &e.file).map_err(|x| x.as_str().to_string())?
-                }
-            };
-            // Anything the new version needs that is not installed comes first.
-            let needs = apppkg::peek(&bytes).map(|m| m.requires).unwrap_or_default();
-            let missing = needs.iter().find_map(|r| if self.find_bundle(r).is_some() { None } else { self.install_from_catalog(r, b.scope != Scope::User).err() });
-            if let Some(why) = missing { lines.push(format!("{} not updated: {}", b.m.name, why)); continue; }
-            match self.install_package_opts(&bytes, b.scope != Scope::User, "update", false) {
-                Ok((m, _)) => lines.push(format!("updated {} {} -> {} {}", m.name, b.m.version_text(), m.version_text(), how)),
+            match self.renew(&b, (target, full, delta), true) {
+                Ok((now, how)) => lines.push(format!("updated {} {} -> {} {}", b.m.name, b.m.version_text(), now, how)),
                 Err(e) => lines.push(format!("{} not updated: {}", b.m.name, e)),
             }
         }
         if only.is_none() && self.system_row().is_some_and(|r| r.update) { lines.push(self.install_system()?); }
         if lines.is_empty() { lines.push(String::from(match only { Some(_) => "it is up to date", None => "everything is up to date" })); }
         Ok(lines)
+    }
+
+    /// Brings an installed program to a newer version, from a delta if one leads there. Answers which it is now, and how it
+    /// came. What it needs and is not installed is installed first, if `more` may be.
+    pub(crate) fn renew(&mut self, b: &Bundle, (target, full, delta): Newer, more: bool) -> Result<(String, String), String> {
+        let c = if b.scope == Scope::User { self.cred() } else { Cred::KERNEL };
+        let mut how = String::new();
+        let mut bytes = None;
+        if let Some((h, file)) = delta.filter(|(h, _)| h.to == target) {
+            let installed = self.fs.read_file(&c, &format!("{}/Contents/package", b.path)).map_err(|e| e.as_str().to_string())?;
+            let d = self.fs.read_file(&Cred::KERNEL, file).map_err(|e| e.as_str().to_string())?;
+            // The package a delta makes must be this app, signed by the build key, before it is used.
+            let key = self.host.signing_key().ok_or("no signing key on this host")?;
+            let made = apppkg::delta::apply(&installed, &d).and_then(|v| match apppkg::open(&key, &v) {
+                Ok(p) if p.manifest.name == b.m.name && p.manifest.version == h.to => Ok(v),
+                Ok(_) => Err("the delta makes another package than it names"),
+                Err(e) => Err(e),
+            });
+            match made {
+                Ok(v) => { how = format!("from a delta ({} bytes instead of {})", d.len(), h.target_len); bytes = Some(v); }
+                Err(e) => how = format!("delta refused ({}); ", e),
+            }
+        }
+        let bytes = match bytes {
+            Some(v) => v,
+            None => {
+                let Some(e) = full.filter(|e| e.m.version == target) else { return Err(format!("{}no full package of {}", how, apppkg::updates::version_text(target))) };
+                how.push_str("from the full package");
+                self.fs.read_file(&Cred::KERNEL, &e.file).map_err(|x| x.as_str().to_string())?
+            }
+        };
+        // Anything the new version needs that is not installed comes first.
+        for r in apppkg::peek(&bytes).map(|m| m.requires).unwrap_or_default() {
+            if self.find_bundle(&r).is_some() { continue; }
+            if !more { return Err(format!("it needs {}, which is not installed", r)); }
+            self.install_from_catalog(&r, b.scope != Scope::User)?;
+        }
+        let (m, _) = self.install_package_opts(&bytes, b.scope != Scope::User, "update", false)?;
+        Ok((m.version_text(), how))
     }
 
     /// Goes back to the version an update or install replaced (kept in the bundle); doing it again goes forward.
@@ -661,7 +675,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 
     /// The version of the package kept in an installed bundle for `pkg rollback` ("" when none is kept, or it
     /// cannot be read by this person).
-    fn kept_version(&mut self, b: &Bundle) -> String {
+    pub(crate) fn kept_version(&mut self, b: &Bundle) -> String {
         let c = if b.scope == Scope::User { self.cred() } else { Cred::KERNEL };
         self.fs.read_file(&c, &format!("{}/Contents/previous", b.path)).ok()
             .and_then(|p| apppkg::peek(&p).ok()).map(|m| m.version_text()).unwrap_or_default()

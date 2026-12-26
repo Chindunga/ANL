@@ -126,7 +126,7 @@ record!(TaskSnapshot { system_cpu, ram_used, ram_total, disk_busy, disk_rates, g
 record!(ServiceRow { name, state, note, own });
 record!(PermRow { name, title, group, note, version, declared, user, allow, deny, running, locked });
 record!(PkgRow { name, title, summary, version, tool, perms, requires, installed, update, source, signer, previous, away, coming, base, waits });
-record!(UpdateNote { server, state, trouble });
+record!(UpdateNote { server, state, trouble, auto });
 record!(PromptReq { app, perm, what });
 record!(ElevateReq { program, pid, user, reason });
 record!(Run { lines, effects, later });
