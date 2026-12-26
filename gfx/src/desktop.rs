@@ -748,6 +748,12 @@ impl Desktop {
     fn present_rect(&mut self, r: Rect) {
         self.comp.present(self.on_screen(r));
     }
+    /// The same for something that may be on any output, or on several.
+    fn present_anywhere(&mut self, r: Rect) {
+        let (x0, y0, x1, y1) = (r.x as i32, r.y as i32, libm::ceilf(r.x + r.w) as i32, libm::ceilf(r.y + r.h) as i32);
+        let r = desk_region(self.comp.fold, x0.max(self.bounds().0), y0.max(self.bounds().1), x1, y1.max(0));
+        self.comp.present(r);
+    }
     /// The pixels of the primary output that `r` touches.
     fn on_screen(&self, r: Rect) -> Region {
         Region::from_i32(r.x.max(0.0) as i32, r.y.max(0.0) as i32, (libm::ceilf(r.x + r.w) as i32).min(self.w as i32), (libm::ceilf(r.y + r.h) as i32).min(self.h as i32))

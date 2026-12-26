@@ -42,6 +42,7 @@ impl T {
     fn ev(&mut self, e: Event) {
         self.d.handle(e, &mut self.p);
         self.d.render();
+        self.d.take_damage();
         let bad: Vec<&String> = self.d.trace.iter().filter(|t| t.contains("changed outside")).collect();
         assert!(bad.is_empty(), "{e:?}: {bad:?}");
     }
@@ -384,6 +385,27 @@ fn a_menu_on_the_second_display() {
     assert!(m.on == 1 && m.panel.x >= 1280.0 && m.panel.y + m.panel.h <= 480.0, "{:?}", m.panel);
     let now: Vec<u32> = t.d.back().px.chunks(t.d.back().w).flat_map(|r| r[..1280].to_vec()).collect();
     assert!(first == now);
+    // Its pixels are handed over as it changes and as it goes, also from a display on the other side.
+    for k in [Key::Down, Key::End, Key::Escape] { t.key(k); }
+    assert!(t.d.menu.is_none());
+    for side in [Side::Left, Side::Above, Side::Below, Side::Right] {
+        t.d.set_outputs(&[Out { w: 640, h: 480, side, of: 0, id: 2, along: 0 }]).unwrap();
+        t.d.render();
+        let (x, y) = match side { Side::Left => (-600.0, 300.0), Side::Above => (300.0, -200.0), Side::Below => (300.0, 1000.0), Side::Right => (1290.0, 300.0) };
+        t.at(x, y);
+        t.ev(Event::Menu);
+        assert_eq!(t.d.menu.as_ref().map(|m| m.on), Some(1), "{side:?}");
+        for k in [Key::Down, Key::End, Key::Escape] { t.key(k); }
+        assert!(t.d.menu.is_none());
+        // Also when something on the first display changes in the same picture.
+        t.ev(Event::Menu);
+        t.d.handle(Event::Key(Key::Escape), &mut t.p);
+        t.key(Key::Notifications);
+        assert!(t.d.menu.is_none(), "{side:?}");
+        t.key(Key::Notifications);
+    }
+    t.at(1290.0, 300.0);
+    t.ev(Event::Menu);
     let (x, y) = t.row("Settings");
     t.click(x, y);
     assert_eq!(t.d.focused(), Some(App::Settings));

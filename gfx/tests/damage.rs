@@ -101,7 +101,7 @@ fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String 
             _ => { p.question = None; p.rights = None; "asks no more".into() }
         },
         _ => match dice.roll(4) {
-            0 => { let o = [Out { w: 640, h: 480, side: Side::Right, of: 0, id: 2, along: 0 }]; let n = dice.roll(2); d.set_outputs(&o[..n]).expect("fits"); format!("{n} more screens") }
+            0 => { let side = [Side::Right, Side::Right, Side::Left, Side::Above, Side::Below][dice.roll(5)]; let o = [Out { w: 640, h: 480, side, of: 0, id: 2, along: 0 }]; let n = dice.roll(2); d.set_outputs(&o[..n]).expect("fits"); format!("{n} more screens") }
             1 => { d.set_theme(dice.roll(2) == 0); "theme".into() }
             _ => { d.print(&["a line".into(), "another".into()]); "print".into() }
         },
@@ -182,4 +182,19 @@ fn a_window_that_comes_back_takes_the_focus() {
     d.ensure_open(App::Notes, p);
     d.render();
     assert!(!d.trace.iter().any(|t| t.contains("changed outside") || t.contains("differ from")), "{:?}", d.trace);
+}
+
+/// While a toast slides in at the edge of its screen, what the screen beside it shows is not in its glass.
+#[test]
+fn a_toast_blurs_only_its_own_screen() {
+    use aurora_gfx::{canvas::Canvas, lock};
+    let t = lock::Toast { title: "Note".into(), body: "some words".into(), warn: false, since: 1, until: 9 };
+    let drawn = |beside: u32| {
+        let mut cv = Canvas::new(800, 200, 0x204060);
+        cv.fill_rect(400, 0, 400, 200, beside, 1.0);
+        lock::toast(&mut cv, &mut fonts(), &t, 0x40_80_C0, 100.0, 400);
+        assert!((0..200).all(|y| cv.px[y * 800 + 400..(y + 1) * 800].iter().all(|p| *p == cv.px[400])));
+        (0..200).flat_map(|y| cv.px[y * 800..y * 800 + 400].to_vec()).collect::<Vec<u32>>()
+    };
+    assert!(drawn(0) == drawn(0xFF_FFFF));
 }

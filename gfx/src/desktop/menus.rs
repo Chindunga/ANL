@@ -150,7 +150,7 @@ impl Desktop {
     fn show_menu(&mut self, mut m: Menu, name: &str, keyboard: bool) {
         if keyboard { m.sel = m.step(false); }
         self.trace.push(format!("menu: {} ({} item(s))", name, m.items.len()));
-        self.present_rect(m.extent());
+        self.present_anywhere(m.extent());
         self.menu = Some(m);
     }
 
@@ -259,7 +259,7 @@ impl Desktop {
         self.menu_on(on, (r.x + x, r.y + y), true)
     }
 
-    fn drop_menu(&mut self) { if let Some(m) = self.menu.take() { self.present_rect(m.extent()); } }
+    fn drop_menu(&mut self) { if let Some(m) = self.menu.take() { self.present_anywhere(m.extent()); } }
 
     pub(super) fn close_menu(&mut self) {
         if self.menu.is_none() { return; }
@@ -277,7 +277,7 @@ impl Desktop {
         let Some(m) = self.menu.as_mut().filter(|m| m.sel != sel) else { return Redraw::None };
         m.sel = sel;
         let r = m.extent();
-        self.present_rect(r);
+        self.present_anywhere(r);
         Redraw::Full
     }
 

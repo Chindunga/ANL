@@ -28,7 +28,7 @@ impl T {
     fn ev(&mut self, e: Event) -> Redraw {
         self.d.input_ms = self.ms;
         let r = self.d.handle(e, &mut System);
-        if r != Redraw::None { self.d.render(); }
+        if r != Redraw::None { self.d.render(); self.d.take_damage(); }
         let bad: Vec<&String> = self.d.trace.iter().filter(|t| t.contains("changed outside")).collect();
         assert!(bad.is_empty(), "{e:?}: {bad:?}");
         r

@@ -95,7 +95,9 @@ impl T {
         d.ensure_open(App::Files, &mut p);
         T { d, p, now: 1000 }
     }
-    fn key(&mut self, k: Key) { self.d.handle(Event::Key(k), &mut self.p); self.d.render(); }
+    fn key(&mut self, k: Key) { self.d.handle(Event::Key(k), &mut self.p); self.show(); }
+    /// Draws, and takes what is to be presented: what changes outside of it is noted.
+    fn show(&mut self) { self.d.render(); self.d.take_damage(); }
     fn typed(&mut self, t: &str) { for c in t.chars() { self.key(Key::Char(c)); } }
     fn tick(&mut self) { self.now += 400; self.d.tick(self.now, &mut self.p); }
     fn choose(&mut self, name: &str) { let i = self.d.files.items.iter().position(|i| i.name == name); self.d.files.choose(i); assert!(self.d.files.sel.is_some(), "{name}"); }
@@ -132,15 +134,15 @@ fn choosing_with_a_box() {
     for i in 0..30 { t.p.all.insert(format!("/home/alice/note {i:02}.txt"), false); }
     t.d.navigate("/home/alice", &mut t.p);
     t.d.set_verify(true);
-    t.d.render();
+    t.show();
     let folders: Vec<String> = t.d.files.items.iter().filter(|i| i.folder).map(|i| i.name.clone()).collect();
     let r = t.window();
     let spot = |t: &T, name: &str| t.spot(name);
     // From the edge beside the items, over a part of the first folder.
     let (x, y) = spot(&t, &folders[0]);
     let edge = r.x + aurora_gfx::theme::RAIL_W + 6.0;
-    let press = |t: &mut T, x: f32, y: f32, ctrl: bool| { t.at(x, y); t.d.handle(Event::With { ctrl, shift: false }, &mut t.p); t.button(true); t.d.render(); };
-    let to = |t: &mut T, x: f32, y: f32| { t.at(x, y); t.d.render(); };
+    let press = |t: &mut T, x: f32, y: f32, ctrl: bool| { t.at(x, y); t.d.handle(Event::With { ctrl, shift: false }, &mut t.p); t.button(true); t.show(); };
+    let to = |t: &mut T, x: f32, y: f32| { t.at(x, y); t.show(); };
     press(&mut t, edge, y, false);
     to(&mut t, edge + 2.0, y);
     assert!(t.names().is_empty() && !t.d.files.band.as_ref().unwrap().moved, "a slip is no box");
@@ -148,7 +150,7 @@ fn choosing_with_a_box() {
     assert_eq!(t.names(), [folders[0].as_str()]);
     t.button(false);
     assert!(t.d.files.band.is_none() && t.names() == [folders[0].as_str()]);
-    t.d.render();
+    t.show();
     // Down to the pointer below the window: it scrolls on until the end, and all files are chosen.
     let (_, first) = spot(&t, "note 00.txt");
     press(&mut t, edge, first, false);
@@ -157,7 +159,7 @@ fn choosing_with_a_box() {
     assert!(shown > 2 && shown < 30, "{shown}");
     assert!(t.d.next_wake() <= t.now + 60, "it goes on by itself");
     let mut steps = 0;
-    while t.d.next_wake() <= t.now + 60 && steps < 200 { t.now += 50; t.d.tick(t.now, &mut t.p); t.d.render(); steps += 1; }
+    while t.d.next_wake() <= t.now + 60 && steps < 200 { t.now += 50; t.d.tick(t.now, &mut t.p); t.show(); steps += 1; }
     assert!(steps > 5 && steps < 200, "{steps}");
     assert!(t.names().len() == 30 && t.names().iter().all(|n| n.starts_with("note ")), "{:?}", t.names());
     assert_eq!(t.chosen(), "note 29.txt", "the keyboard goes on from the last");
@@ -165,7 +167,7 @@ fn choosing_with_a_box() {
     to(&mut t, x, r.y + 200.0);
     assert!(t.names().len() < 30);
     t.button(false);
-    t.d.render();
+    t.show();
     // With Ctrl the ones before stay, and without a box too.
     t.key(Key::Home);
     let (_, y) = spot(&t, "note 00.txt");

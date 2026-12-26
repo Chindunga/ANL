@@ -272,7 +272,10 @@ pub fn toast(cv: &mut Canvas, f: &mut Fonts, t: &Toast, accent: Color, dx: f32, 
 
 fn toast_at(cv: &mut Canvas, f: &mut Fonts, t: &Toast, accent: Color, (x, y, w, h): (f32, f32, f32, f32)) {
     cv.shadow(x, y + TOAST_SHADOW.0, w, h, 16.0, TOAST_SHADOW.1, BLACK, 0.40);
-    cv.glass(x, y, w, h, 16.0, 14, GLASS_TINT, 0.62);
+    // As it slides in, it blurs what is under it on its own screen, and nothing of a screen beside it.
+    let (x0, y0, x1, y1) = (x.max(0.0) as usize, y as usize, (libm::ceilf(x + w) as usize).min(cv.clip().2), libm::ceilf(y + h) as usize);
+    let under = cv.blur_region(x0, y0, x1, y1, 14);
+    cv.glass_pre(x, y, w, h, 16.0, &under, x0, y0, x1.saturating_sub(x0), GLASS_TINT, 0.62);
     cv.stroke_rrect(x, y, w, h, 16.0, 1.0, WHITE, 0.12);
     let (ix, iy) = (x + 34.0, y + h * 0.5);
     let c = if t.warn { ROSE } else { accent };

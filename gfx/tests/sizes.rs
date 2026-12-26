@@ -82,6 +82,7 @@ fn a_programs_window_takes_other_titles() {
     assert!(d.surface_title(8, "x").0.starts_with("err 2 "));
     // The bar shows it, and nothing outside what was damaged changes.
     d.render();
+    d.take_damage();
     d.set_verify(true);
     let bar = |d: &Desktop| d.back().px[..1280 * 32].to_vec();
     let before = bar(&d);
