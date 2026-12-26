@@ -126,7 +126,8 @@ impl Desktop {
             Ok(path) => {
                 let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
                 self.trace.push(format!("screenshot: saved, {} byte(s), {}", bytes, name));
-                if self.files.path == dir { self.files_again(&[], p); }
+                // The folder above says how many files there are in it.
+                if self.files.path == dir || dir.rsplit_once('/').is_some_and(|(up, _)| self.files.path == up) { self.files_again(&[], p); }
                 self.notify(tr("Screenshot"), &format!("{}  \u{b7}  {}", apps::files_title(dir, &self.home, &self.files.devices), name), false);
             }
             Err(e) => {

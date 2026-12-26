@@ -24,7 +24,7 @@ USERLAND_FEATURES=()
 [[ "${TEST_SERIAL:-0}" != 1 ]] || USERLAND_FEATURES=(--features test-units)
 (cd userland && cargo build --release --locked "${USERLAND_FEATURES[@]}")
 # SDK apps (userland/sdk, roadmap 11.2): built against the application SDK, like a third party's app would be.
-(cd userland && cargo build --release --locked -p aurora-sdk --bin sdkdemo --bin sdkpad --bin sdkstarter --bin edit)
+(cd userland && cargo build --release --locked -p aurora-sdk --bin sdkdemo --bin sdkpad --bin sdkstarter --bin edit --bin pictures)
 U=userland/target/x86_64-unknown-none/release
 # The media decoder and the desktop again, for the SSE2 variant of the target (hardware floating point; see
 # userland/.cargo/config.toml). With soft float the desktop took over 15 s to draw its wallpaper under emulation.

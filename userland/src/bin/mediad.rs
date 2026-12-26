@@ -148,10 +148,15 @@ fn main() -> i32 {
     unsafe { core::arch::asm!("mov rsp, {0}", "call {1}", "ud2", in(reg) top, in(reg) run as extern "C" fn() -> !, options(noreturn)) }
 }
 
+/// How long the kernel may take to read why there is nothing.
+const FAILED_MS: u64 = 5000;
 fn failed(why: &str) -> ! {
     publish_text(unsafe { addr_of_mut!((*ctl()).error) }, why);
     fence(Ordering::SeqCst);
     put!(state, ipc::STATE_FAILED);
+    // The kernel ends this process once it has read why. Gone before that, nobody would know.
+    let (mut b, t0): (Msg, _) = ([0; s::MSG_MAX + 4], uptime_ms());
+    while uptime_ms().saturating_sub(t0) < FAILED_MS { wait_kernel(100, &mut b); }
     exit(0)
 }
 

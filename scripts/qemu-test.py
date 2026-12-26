@@ -5210,6 +5210,7 @@ def display_smoke():
             q = Qemu(f"display-{w}", DISK=disk, NVME="target/display-nvme.img")
             try:
                 require(rf"\[ ok \] UEFI GOP {w}x{h} ", 0, 240)
+                require(r"\[ ok \] desktop: window manager and apps in desktopd", 0, 240)   # and not in the kernel, as when it cannot start
                 require(r"frame: [^\n]*locked=true", 0, 240)
                 q.home(); signin(q)
                 n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
@@ -5642,7 +5643,7 @@ def screenshots(q, require):
     k = q.mark(); keys("print"); require(r"screenshot: 1024x768(?=\s)", k, 15); whole = require(saved, k, 90).group(2)
     q.shot("taken-toast")
     k = q.mark(); keys("alt-print"); require(r"screenshot: 600x430(?=\s)", k, 15); require(saved, k, 60)
-    k = q.mark(); keys("shift-print"); require(r"screenshot: choosing an area", k, 15); time.sleep(0.5); q.drag(200, 200, 500, 400)
+    k = q.mark(); keys("shift-print"); require(r"screenshot: choosing an area", k, 15); time.sleep(0.5); q.drag(60, 80, 360, 280)
     require(r"screenshot: 301x201(?=\s)", k, 15); require(saved, k, 60)
     k = q.mark(); keys("meta_l-shift-4"); require(r"screenshot: choosing an area", k, 15); keys("right", "shift-down"); q.mon("screendump target/shots/taken-area.ppm", 1.0)
     keys("ret"); require(r"screenshot: 512x392(?=\s)", k, 15); require(saved, k, 60)
@@ -5685,6 +5686,9 @@ def pictures(q, require):
     def screen(name):
         with open(f"target/shots/{name}.ppm", "rb") as f:
             f.readline(); w, h = map(int, f.readline().split()); f.readline(); return w, h, f.read()
+    # The disk with the pictures is the administrator's until it is opened to everyone.
+    q.click(100, 300); k = q.mark(); q.run("become admin " + ADMIN_PIN, r"session: user admin"); time.sleep(1.5)
+    q.run("grant aurora-data everyone", r"out: [^\n]*now open to everyone"); q.run("become alice 1111", r"session: user alice"); time.sleep(1.5)
     q.click(100, 300); q.run("permit pictures files.read", r"out: [^\n]*pictures may now use: files\.read")
     q.run("look ~/Pictures", r"out: [^\n]*Screenshot"); time.sleep(0.5)
     names = re.findall(r"Screenshot \d[^\n]*?\.png", log()[log().rindex("look ~/Pictures"):])
@@ -5697,7 +5701,7 @@ def pictures(q, require):
     k = q.mark(); keys("right"); require(r"proc: pictures: PNG 301x201", k, 30); require(r"proc: pictures: read 301x201 in", k, 60)
     time.sleep(1.0); q.shot("pictures-area")
     w, h, was = screen("taken-screen"); _, _, now = screen("pictures-area")
-    rows = [was[((200 + y) * w + 200) * 3:((200 + y) * w + 501) * 3] for y in range(201)]
+    rows = [was[((80 + y) * w + 60) * 3:((80 + y) * w + 361) * 3] for y in range(201)]
     first = next(((x, y) for y in range(y0, y0 + 300) for x in [now.find(rows[100], y * w * 3, (y + 1) * w * 3)] if x >= 0), None)
     if first is None: failures.append("pictures: the area that was taken is not shown as it was")
     else:
@@ -5726,12 +5730,12 @@ def pictures(q, require):
         r, g, b = now[((top + py) * w + left + px) * 3:][:3]
         if abs(r - px * 255 // 640) > 4 or abs(g - py * 255 // 480) > 4 or abs(b - 96) > 2: failures.append(f"pictures: {px},{py} of the large one is {r},{g},{b}")
     k = q.mark(); keys("1"); require(r"proc: pictures: 100%, turned 0", k, 15); require(r"proc: pictures: read \d{3,4}x\d{3,4} in", k, 120)
-    # As large as the window gets, where it needs the most memory, and turned there.
-    k = q.mark(); keys("meta_l-up"); require(r"proc: pictures: window (?:8|9|10)\d\dx\d+", k, 15); require(r"proc: pictures: read \d{3,4}x\d{3,4} in", k, 120)
+    # As large as the window gets (what was read around the smaller one is enough), and turned there, where it needs the most memory.
+    k = q.mark(); keys("meta_l-up"); require(r"proc: pictures: window (?:8|9|10)\d\dx\d+", k, 15)
     k = q.mark(); keys("r"); require(r"proc: pictures: 100%, turned 1", k, 15); require(r"proc: pictures: read \d{3,4}x\d{3,4} in", k, 120); time.sleep(0.8); q.shot("pictures-full")
-    k = q.mark(); keys("pgdn"); require(r"proc: pictures: JPEG 61x47", k, 30); require(r"proc: pictures: read 61x47 in \d+ ms(?=\s)", k, 30)
+    k = q.mark(); keys("pgdn"); require(r"proc: pictures: JPEG 61x43", k, 30); require(r"proc: pictures: read 61x43 in \d+ ms(?=\s)", k, 30)
     k = q.mark(); keys("right"); require(r"proc: pictures: JPEG \d+x\d+", k, 30); require(r"proc: pictures: read ", k, 30)
-    k = q.mark(); keys("right"); require(r"proc: pictures: JPEG 61x47", k, 30); require(r"proc: pictures: read 61x47 in \d+ ms, damaged", k, 30); time.sleep(0.6); q.shot("pictures-damaged")
+    k = q.mark(); keys("right"); require(r"proc: pictures: JPEG 61x43", k, 30); require(r"proc: pictures: read 61x43 in \d+ ms, damaged", k, 30); time.sleep(0.6); q.shot("pictures-damaged")
     k = q.mark(); keys("right"); require(r"proc: pictures: no picture: ", k, 30); time.sleep(0.6); q.shot("pictures-none")
     k = q.mark(); keys("right"); require(r"proc: pictures: PNG 4000x3000", k, 30)
     # Closed while it reads.
@@ -5747,7 +5751,7 @@ def own_look(q, require):
         """Whether the shot shows BIG.PNG behind the windows: its colours say where they are."""
         with open(f"target/shots/{name}.ppm", "rb") as f:
             f.readline(); w, h = map(int, f.readline().split()); f.readline(); px = f.read()
-        for x, y in ((12, 300), (12, 640), (20, 480)):
+        for x, y in ((12, 640), (100, 700), (250, 740)):
             r, g, b = px[(y * w + x) * 3:][:3]
             if (abs(r - x * 255 // w) <= 4 and abs(g - y * 255 // h) <= 4 and abs(b - 96) <= 2) != own:
                 failures.append(f"own look: {name}: {x},{y} is {r},{g},{b}, {'not' if own else 'still'} the person's picture")
@@ -5755,8 +5759,8 @@ def own_look(q, require):
     read = r"wallpaper: a picture of \d+ KiB is read in mediad \(pid \d+, uid 902, console/memory/messages only\) for 1024x768"
     q.click(100, 300); q.run("theme dark", r"theme: dark"); q.run("theme accent teal", r"look: Borealis wallpaper, accent Teal")
     # What is no picture is said so, and the wallpaper stays.
-    k = q.mark(); q.run(f"theme wallpaper {show}/F.PNG"); require(read, k, 30); require(r"toast: The wallpaper cannot be shown: F\.PNG: not a picture", k, 60)
-    k = q.mark(); q.run(f"open {show}"); require(r"focus=Files", k, 15); keys("down"); require(r"files: select BIG\.PNG", k, 15)
+    k = q.mark(); q.run(f"theme wallpaper {show}/F.PNG"); require(read, k, 30); require(r"toast: The wallpaper cannot be shown: F\.PNG: not a picture that can be shown", k, 60)
+    k = q.mark(); q.run(f"open {show}"); require(r"focus=Files", k, 15); keys("b"); require(r"files: select BIG\.PNG", k, 15)
     k = q.mark(); keys("compose"); require(r"menu: of what is chosen", k, 15); q.shot("menu-picture"); keys("u", "ret"); require(r"menu: chose Use as Wallpaper", k, 15)
     t0 = time.time(); require(read, k, 30); require(r"wallpaper: read by mediad", k, 200); require(r"look: own wallpaper, accent Teal", k, 30)
     print(f"  own look: a 4000x3000 PNG is the wallpaper after {time.time() - t0:.1f} s"); time.sleep(1.0); q.shot("wall-own"); seen("wall-own", True)

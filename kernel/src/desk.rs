@@ -16,8 +16,8 @@ pub(crate) struct Desk {
     /// blanked, when no frames are drawn and the desktop's own idea of the last input is not current.
     raw_input_at: u64,
     last_min: i64, last_s: u64, last_bars: u8, next_bars: u64,
-    /// The next pass draws the whole screen: a media step asked for it, or a frame was held.
-    media_full: bool, held_full: bool,
+    /// The next pass draws the whole screen: a frame was held.
+    held_full: bool,
     /// Desktops of sessions running in the background (fast user switching), by uid.
     parked: Vec<(u32, udesk::Screen)>,
     /// App windows of programs (`CALL_SURFACE`).
@@ -30,14 +30,15 @@ impl Desk {
     pub(crate) fn new(screen: udesk::Screen, fb: video::Framebuffer, minute: i64) -> Desk {
         let (px, py) = ((fb.w / 2) as i32, (fb.h / 2) as i32);
         Desk { screen, fb, redraw: Redraw::None, px, py, button: false, other: false, raw_input_at: 0, last_min: minute, last_s: 0, last_bars: 0, next_bars: 0,
-            media_full: false, held_full: false, parked: Vec::new(), surfaces: surface::Surfaces::default(), layers_told: false }
+            held_full: false, parked: Vec::new(), surfaces: surface::Surfaces::default(), layers_told: false }
     }
     pub(crate) fn framebuffer(&self) -> &video::Framebuffer { &self.fb }
     pub(crate) fn last_input(&self) -> u64 { self.screen.last_input() }
     pub(crate) fn locked(&self) -> bool { self.screen.locked() }
-    /// Starts a pass: nothing to draw, unless the last one left a whole frame owing.
+    /// Starts a pass: nothing to draw, unless the last one left a frame owing (`draw` waited for the screen's refresh, or
+    /// something changed after it, in `media`).
     pub(crate) fn begin(&mut self) {
-        self.redraw = if core::mem::take(&mut self.media_full) || self.held_full { Redraw::Full } else { Redraw::None };
+        if self.held_full { self.redraw = Redraw::Full; }
         if ups2::poll() > 0 { self.raw_input_at = arch::idt::TICKS.load(Ordering::Relaxed) * 10; }
     }
     fn bump(&mut self, r: Redraw) {
@@ -279,7 +280,7 @@ impl Desk {
             }
             if pwrprov::display_blanked() { if self.redraw != Redraw::None { self.held_full = true; } self.redraw = Redraw::None; }
         }
-        match self.redraw {
+        match core::mem::replace(&mut self.redraw, Redraw::None) {
             Redraw::None => {}
             Redraw::Cursor => {
                 let (x0, y0, x1, y1) = self.screen.update_cursor(con);
@@ -371,7 +372,7 @@ impl Desk {
                 for l in pb.log.drain(..) { serial::write_line(&format!("[ ok ] {}", l)); }
                 if pb.take_opened() {
                     let info = media_info_of(&pb, con.s.host.hw.hda.as_ref());
-                    if self.screen.media_info(info, con) != Redraw::None { self.media_full = true; }
+                    if self.screen.media_info(info, con) != Redraw::None { self.repaint(); }
                 }
                 let (presented, dropped) = pb.stats();
                 if let Some(n) = st.frame.and_then(|_| pb.picture_note()) { serial::write_line(&format!("av: frame {} at clock {} ms, {} dropped", n, st.pos_ms, dropped)); }
@@ -382,7 +383,7 @@ impl Desk {
                 match draw {
                     aurora_gfx::MediaDraw::None => {}
                     aurora_gfx::MediaDraw::Rect(x0, y0, x1, y1) => self.fb.present_rect(self.screen.back(), x0, y0, x1, y1),
-                    aurora_gfx::MediaDraw::Full => self.media_full = true,
+                    aurora_gfx::MediaDraw::Full => self.repaint(),
                 }
                 // Unless the step itself started another clip.
                 if con.player.is_none() { con.player = Some(pb); } else { pb.stop(con.s.host.hw.hda.as_mut()); }
