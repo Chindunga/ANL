@@ -76,6 +76,13 @@ pub enum Event {
     Size { w: u32, h: u32 },
     /// The other mouse button was pressed at (x, y) (1.8, on ABI 1.33). A text there opens its menu by itself.
     Menu { x: i32, y: i32 },
+    /// Text is dragged over the window at (x, y), or left it again (1.9, on ABI 1.34). A text that can be typed in shows
+    /// where it would go by itself.
+    Over { x: i32, y: i32 },
+    Away,
+    /// Text was dropped on the window at (x, y) (1.9, on ABI 1.34). A text that can be typed in takes it by itself, unless
+    /// the app does with `aurora_sdk::Cx::take_text`.
+    DropText { token: u32, x: i32, y: i32 },
 }
 
 /// Decodes surface messages. Keep one per window.
@@ -108,14 +115,21 @@ impl Decoder {
             abi::SURF_EV_POINTER => {
                 self.pointer_seen = true;
                 let (x, y) = ((a as u32 & 0xFFFF) as i32, (a as u32 >> 16) as i32);
-                if b & 0xFF == abi::SURF_PTR_MENU { out.push(Event::Menu { x, y }); return out; }
-                let phase = match b & 0xFF { abi::SURF_PTR_DOWN => Phase::Down, abi::SURF_PTR_UP => Phase::Up, _ => Phase::Move };
+                let phase = match b & 0xFF {
+                    abi::SURF_PTR_DOWN => Phase::Down,
+                    abi::SURF_PTR_UP => Phase::Up,
+                    abi::SURF_PTR_MENU => { out.push(Event::Menu { x, y }); return out; }
+                    abi::SURF_PTR_OVER => { out.push(Event::Over { x, y }); return out; }
+                    abi::SURF_PTR_AWAY => { out.push(Event::Away); return out; }
+                    _ => Phase::Move,
+                };
                 self.pointer(&mut out, Pointer { x, y, phase, buttons: (b >> 8) as u8 });
             }
             abi::SURF_EV_CLOSED => out.push(Event::Closed),
             abi::SURF_EV_PRESENTED => out.push(Event::Presented { seq: a as u32, at_ms: b as u32 }),
             abi::SURF_EV_FOCUS => out.push(Event::Focus(a != 0)),
             abi::SURF_EV_DROP => out.push(Event::Drop { token: a as u32, x: (b & 0xFFFF) as i32, y: ((b >> 16) & 0xFFFF) as i32 }),
+            abi::SURF_EV_DROP_TEXT => out.push(Event::DropText { token: a as u32, x: (b & 0xFFFF) as i32, y: ((b >> 16) & 0xFFFF) as i32 }),
             abi::SURF_EV_SCROLL => out.push(Event::Scroll { x: (a & 0xFFFF) as i32, y: ((a >> 16) & 0xFFFF) as i32, by: b }),
             abi::SURF_EV_SIZE => out.push(Event::Size { w: a as u32 & 0xFFFF, h: a as u32 >> 16 }),
             _ => {}
@@ -160,6 +174,9 @@ mod tests {
         assert_eq!(d.decode(abi::SURF_EV_SPECIAL, abi::SURF_KEY_ENTER, abi::SURF_MOD_SHIFT), vec![Event::Key(Key::Enter)]);
         assert_eq!(d.decode(abi::SURF_EV_SPECIAL, abi::SURF_KEY_MENU, 0), vec![Event::Key(Key::Menu)]);
         assert_eq!(d.decode(abi::SURF_EV_POINTER, 30 | (40 << 16), abi::SURF_PTR_MENU), vec![Event::Menu { x: 30, y: 40 }]);
+        assert_eq!(d.decode(abi::SURF_EV_POINTER, 30 | (40 << 16), abi::SURF_PTR_OVER), vec![Event::Over { x: 30, y: 40 }]);
+        assert_eq!(d.decode(abi::SURF_EV_POINTER, 0, abi::SURF_PTR_AWAY), vec![Event::Away]);
+        assert_eq!(d.decode(abi::SURF_EV_DROP_TEXT, 4, 30 | (40 << 16)), vec![Event::DropText { token: 4, x: 30, y: 40 }]);
         assert!(d.decode(abi::SURF_EV_SPECIAL, 99, 0).is_empty());
         assert!(d.decode(200, 0, 0).is_empty(), "unknown kinds are ignored, so newer systems can add more");
     }

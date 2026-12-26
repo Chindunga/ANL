@@ -26,6 +26,13 @@ impl Desktop {
     pub(super) fn term_press(&mut self, lx: f32, ly: f32, r: Rect) {
         let grain = self.pressed.3;
         let (a, b) = self.term_grain(grain, lx, ly, r);
+        // What is selected can be dragged away, by a character of it: beside a line there is none.
+        let on = apps::term_at(&mut self.fonts, &self.term, r.w, r.h, lx, ly, true);
+        let there = on < self.term.end() && on.1 < self.term.line(on.0).chars().count();
+        if grain == 1 && there && self.term.span().is_some_and(|(from, to)| from <= on && on < to) {
+            if let Some(text) = self.term.selected() { self.hold_text(text); }
+            if self.text_drag.is_some() { return; }
+        }
         self.term_drag = Some((grain, a, b));
         self.term.sel = Some((a, b));
         self.mark_content(App::Terminal);

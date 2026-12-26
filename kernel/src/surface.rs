@@ -259,12 +259,13 @@ impl Surfaces {
                 answer(&req, Ok(String::from("ok")));
                 Redraw::Full
             }
-            sysabi::SURF_DROP => {
+            sysabi::SURF_DROP | sysabi::SURF_TAKE_TEXT => {
+                let text = op == sysabi::SURF_TAKE_TEXT;
                 let Some(id) = u32_at(d, 2) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
                 if !self.list.iter().any(|s| s.id == id && s.pid == req.pid) { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None; }
                 let Some(token) = core::str::from_utf8(&d[6.min(d.len())..]).ok().and_then(|t| t.trim().parse::<u32>().ok()) else { answer(&req, Err((Errno::Inval, "the token is a decimal number"))); return Redraw::None };
-                let reply = desk.surface_service(aurora_gfx::remote::Cmd::DropTake { id, token }, p);
-                if let Some(path) = reply.as_deref().and_then(|r| r.strip_prefix("ok ")) {
+                let reply = desk.surface_service(aurora_gfx::remote::Cmd::DropTake { id, token, text }, p);
+                if let Some(path) = reply.as_deref().and_then(|r| r.strip_prefix("ok ")).filter(|_| !text) {
                     let until = crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 + sysabi::SURF_DROP_GRANT_MS;
                     x86_64::instructions::interrupts::without_interrupts(|| { let mut g = GRANTS.lock(); if g.len() >= 32 { g.remove(0); } g.push((req.pid, String::from(path), until)); });
                     crate::serial::write_line(&format!("[ ok ] surface: pid {} may read {} once (dropped on its window)", req.pid, path));
@@ -302,6 +303,16 @@ impl Surfaces {
                 let full = op == sysabi::SURF_PLAY && reply.as_deref() == Some("ok");
                 service_answer(&req, reply, counter);
                 if full { Redraw::Full } else { Redraw::None }
+            }
+            sysabi::SURF_DRAG => {
+                let Some(id) = u32_at(d, 2) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
+                if !self.list.iter().any(|s| s.id == id && s.pid == req.pid) { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None; }
+                let text = &d[6.min(d.len())..];
+                if text.is_empty() || text.len() > sysabi::SURF_CLIP_MAX { bump(&REFUSED); answer(&req, Err((Errno::Inval, "a drag has 1 to 16384 bytes of text"))); return Redraw::None; }
+                let Ok(text) = core::str::from_utf8(text) else { answer(&req, Err((Errno::Inval, "text is not UTF-8"))); return Redraw::None };
+                let (reply, r) = desk.surface_told(aurora_gfx::remote::Cmd::TextDrag { id, text: String::from(text) }, p);
+                service_answer(&req, reply, &DROPS);
+                r
             }
             sysabi::SURF_ACCESS => {
                 let Some(id) = u32_at(d, 2) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };

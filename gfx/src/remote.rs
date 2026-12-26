@@ -58,8 +58,11 @@ pub enum Cmd {
     /// it is), and a new title for it.
     SurfaceLimits { id: u32, min: (u32, u32), max: (u32, u32) },
     SurfaceTitle { id: u32, title: String },
-    /// ABI 1.23: the program of surface `id` takes the file dropped with `token`; the answer is `ok <path>`.
-    DropTake { id: u32, token: u32 },
+    /// ABI 1.23: the program of surface `id` takes the file dropped with `token`; the answer is `ok <path>`. With `text` it is
+    /// the text dropped with it (ABI 1.34), `ok <text>`.
+    DropTake { id: u32, token: u32, text: bool },
+    /// ABI 1.34: text dragged out of surface `id`; the answer is `ok <number>`.
+    TextDrag { id: u32, text: String },
     /// An extended display `w` x `h` right of the primary output (`side`: 0 right, 1 left, 2 above, 3 below; compositor::Side), or 0 x 0 when it went
     /// away (docs/GRAPHICS.md).
     Extend { w: u32, h: u32, side: u8 },
@@ -223,7 +226,8 @@ impl Wire for Cmd {
             Cmd::Appearance(id) => { w.u8(23); id.put(w); }
             Cmd::OpenFile { id, path } => { w.u8(24); id.put(w); path.put(w); }
             Cmd::AppCrashed { id, prog, why } => { w.u8(25); id.put(w); prog.put(w); why.put(w); }
-            Cmd::DropTake { id, token } => { w.u8(26); id.put(w); token.put(w); }
+            Cmd::DropTake { id, token, text } => { w.u8(26); id.put(w); token.put(w); text.put(w); }
+            Cmd::TextDrag { id, text } => { w.u8(35); id.put(w); text.put(w); }
             Cmd::Extend { w: ew, h, side } => { w.u8(27); ew.put(w); h.put(w); w.u8(*side); }
             Cmd::Outputs(list) => { w.u8(29); w.u8(list.len().min(crate::compositor::MAX_EXT) as u8); for o in list.iter().take(crate::compositor::MAX_EXT) { o.0.put(w); o.1.put(w); w.u8(o.2); w.u8(o.3); w.u8(o.4); o.5.put(w); } }
             Cmd::MediaInfo(m) => { w.u8(28); m.put(w); }
@@ -251,7 +255,7 @@ impl Wire for Cmd {
             22 => Cmd::ClipGet(r.get()?), 23 => Cmd::Appearance(r.get()?),
             24 => Cmd::OpenFile { id: r.get()?, path: r.get()? },
             25 => Cmd::AppCrashed { id: r.get()?, prog: r.get()?, why: r.get()? },
-            26 => Cmd::DropTake { id: r.get()?, token: r.get()? }, 32 => Cmd::SurfaceAccess { id: r.get()?, text: r.get()? },
+            26 => Cmd::DropTake { id: r.get()?, token: r.get()?, text: r.get()? }, 35 => Cmd::TextDrag { id: r.get()?, text: r.get()? }, 32 => Cmd::SurfaceAccess { id: r.get()?, text: r.get()? },
             33 => Cmd::SurfaceLimits { id: r.get()?, min: r.get()?, max: r.get()? }, 34 => Cmd::SurfaceTitle { id: r.get()?, title: r.get()? },
             27 => Cmd::Extend { w: r.get()?, h: r.get()?, side: r.u8()? },
             29 => {
@@ -331,7 +335,8 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::SurfaceTitle { id, title } => { let (a, r) = d.surface_title(id, &title); o.answer = a; r }
         Cmd::OpenFile { id, path } => { let (a, r) = d.surface_open(id, &path, p); o.answer = a; r }
         Cmd::AppCrashed { id, prog, why } => { d.app_crashed(id, &prog, &why); Redraw::Full }
-        Cmd::DropTake { id, token } => { o.answer = d.surface_drop(id, token); Redraw::None }
+        Cmd::DropTake { id, token, text } => { o.answer = d.surface_drop(id, token, text); Redraw::None }
+        Cmd::TextDrag { id, text } => { let (a, r) = d.surface_drag(id, text); o.answer = a; r }
         Cmd::Extend { w, h, side } => { d.set_extended(w as usize, h as usize, crate::compositor::Side::from_u8(side)); Redraw::Full }
         Cmd::Outputs(list) => {
             let outs: Vec<crate::desktop::Out> = list.iter().map(|o| crate::desktop::Out { w: o.0 as usize, h: o.1 as usize, side: crate::compositor::Side::from_u8(o.2), of: o.3, id: o.4, along: o.5.clamp(-9999, 9999) as i16 }).collect();
@@ -391,7 +396,7 @@ mod tests {
             Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 }, Cmd::Outputs(alloc::vec![(1024, 768, 1, 0, 1, 0), (800, 600, 2, 1, 2, -200)]), Cmd::Outputs(Vec::new()), Cmd::MediaInfo(crate::provider::MediaInfo { title: "song.mp3".into(), video: String::new(), audio: "MP3".into(), output: "HD Audio, line out".into(), dur_ms: 5000 }), Cmd::GpuLayers(true), Cmd::GpuLayers(false), Cmd::NetState(0), Cmd::NetState(3),
             Cmd::SurfaceNotify { id: 3, text: "Saved\nnotes.txt".into() }, Cmd::ClipSet { id: 3, text: "a\nb".into() }, Cmd::ClipGet(3),
             Cmd::Appearance(3), Cmd::OpenFile { id: 3, path: "/public/chime.wav".into() },
-            Cmd::AppCrashed { id: 3, prog: "demo".into(), why: "a page fault".into() }, Cmd::DropTake { id: 3, token: 2 },
+            Cmd::AppCrashed { id: 3, prog: "demo".into(), why: "a page fault".into() }, Cmd::DropTake { id: 3, token: 2, text: false }, Cmd::DropTake { id: 3, token: 3, text: true }, Cmd::TextDrag { id: 3, text: "a\nb".into() },
             Cmd::SurfaceLimits { id: 3, min: (200, 100), max: (1024, 768) }, Cmd::SurfaceTitle { id: 3, title: "letter.txt".into() },
             Cmd::SurfaceAccess { id: 3, text: "0 button 1 0 0 9 9 0 0\tOK\t\n".into() }, Cmd::Event(Event::Key(Key::Left.with_shift(true))), Cmd::Event(Event::Key(Key::PageDown.with_shift(true))),
         ];

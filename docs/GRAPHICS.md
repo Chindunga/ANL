@@ -70,6 +70,20 @@ draws the sheet that asks for a name or whether to delete, and three `Provider` 
 - **The clipboard** holds a file's path here, not its contents, and not beyond the lock screen or for another account. A
   program cannot read it. Text that is copied takes its place, and the other way round.
 
+## Dragging text and files
+
+`gfx/src/desktop/dragged.rs` has what is held. A press that moves 8 pixels becomes a drag, and a label with the file's name or the start of
+the text goes with the pointer, drawn like a menu over the windows, on every display it reaches.
+
+- **Text out of a program (ABI 1.34).** The program gives it with `SURF_DRAG`, which is taken only while the button is held that was pressed in its
+  content. The rest of that press is the desktop's. So no program can put text elsewhere without the person's hand on the button.
+- **Over a program** the text sends `SURF_PTR_OVER` with the place, so that the program can show where it would go, and `SURF_PTR_AWAY` when it leaves.
+  Let go, it sends `SURF_EV_DROP_TEXT` with a number, and only that program takes the text, once (`SURF_TAKE_TEXT`). What was not taken goes with the window.
+- **On the Terminal** the first line goes to the command line without control characters, as with Ctrl+V. Nothing is run. Files put their paths there,
+  in quotes if they have blanks.
+- **Out of the Terminal:** a press on what is selected holds it. If the pointer does not move, that press ends the selection.
+- **Given up** by Escape, by the lock screen and by a question on the screen. The log has the number of characters, never the text.
+
 ## Selecting in the Terminal
 
 `gfx/src/desktop/select.rs` turns presses and keys into a selection, and `TermState` in `gfx/src/apps.rs` keeps it.

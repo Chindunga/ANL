@@ -24,15 +24,17 @@ use crate::icons;
 fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 use crate::centre::{self, Centre, Note};
 use crate::theme::*;
-use crate::sysabi::{Errno, SURF_CLIP_MAX, SURF_EV_CLICK, SURF_EV_CLOSED, SURF_EV_FOCUS, SURF_EV_KEY, SURF_EV_POINTER, SURF_EV_SCROLL, SURF_EV_SPECIAL, SURF_PTR_DOWN, SURF_PTR_MOVE, SURF_PTR_UP, SURF_KEY_BACKSPACE, SURF_KEY_DOWN, SURF_KEY_ENTER,
+use crate::sysabi::{Errno, SURF_CLIP_MAX, SURF_EV_CLICK, SURF_EV_CLOSED, SURF_EV_FOCUS, SURF_EV_KEY, SURF_EV_POINTER, SURF_EV_SCROLL, SURF_EV_SPECIAL, SURF_PTR_DOWN, SURF_PTR_MOVE, SURF_PTR_OVER, SURF_PTR_UP, SURF_KEY_BACKSPACE, SURF_KEY_DOWN, SURF_KEY_ENTER,
     SURF_KEY_ESCAPE, SURF_KEY_LEFT, SURF_KEY_RIGHT, SURF_KEY_TAB, SURF_KEY_UP, SURF_KEY_BACKTAB, SURF_KEY_HOME, SURF_KEY_END, SURF_KEY_DELETE, SURF_KEY_CTRL, SURF_KEY_PAGE_UP, SURF_KEY_PAGE_DOWN, SURF_MOD_SHIFT, SURF_EV_DROP, SURF_EV_SIZE, SURF_SIZE_WAIT_MS, SURF_DROPS_MAX, SURF_MAX, SURF_MAX_SIDE, SURF_TITLE_MAX};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use udsp::Kind;
+use dragged::{Dragged, DraggedText, DRAG_START};
 
 mod controls;
+mod dragged;
 mod filework;
 mod menus;
 pub mod place;
@@ -348,10 +350,6 @@ pub fn place_outputs(w: usize, h: usize, outs: &[Out]) -> Result<Vec<Part>, Stri
     Ok(parts)
 }
 
-/// What is held in Files: the item under the pointer, where the button went down, whether the pointer has moved since, and
-/// whether the item was chosen before.
-struct Dragged { path: String, item: usize, x: i32, y: i32, moved: bool, again: bool }
-
 pub struct Desktop {
     prof: [u64; 4],
     /// The window bodies the last `render` drew again, for the same note.
@@ -403,7 +401,9 @@ pub struct Desktop {
     carried: Option<filework::Carried>,
     /// The Alt+Tab overlay: windows in order, the one coming forward, and when it goes.
     switcher: Option<(Vec<App>, usize, u64)>,
-    /// What is held in Files, and may be a drag.
+    /// What is held in Files, or of a text, and may be a drag; and the label beside the pointer while it is one.
+    text_drag: Option<DraggedText>,
+    label: Option<dragged::Label>,
     file_drag: Option<Dragged>,
     /// What Files did, the last at the end, and what of it was taken back; and what the work begun next is of the two.
     did: Vec<filework::Did>,
@@ -415,7 +415,7 @@ pub struct Desktop {
     /// The scroll bar whose handle is held, and how far below its top.
     bar_drag: Option<(App, f32)>,
     /// Files dropped on program windows and not yet taken (ABI 1.23): (surface id, token, path).
-    drops: Vec<(u32, u32, String)>,
+    drops: Vec<dragged::Drop>,
     next_drop: u32,
     pub wins: Vec<Win>,
     pub accent: Color,
@@ -565,8 +565,6 @@ pub const CLIP_TTL_MS: u64 = 10 * 60 * 1000;
 const SOFT_LOOK_MS: u64 = 1_000;
 /// How often a backup or a restore that goes on is asked how far it is.
 const BACKUP_LOOK_MS: u64 = 400;
-/// A press that moves this far (pixels) out of Files becomes a drag.
-const DRAG_START: i32 = 8;
 
 impl Desktop {
     pub fn new(w: usize, h: usize, fonts: Fonts, p: &mut dyn Provider, boot_log: Vec<String>, clock: String) -> Self {
@@ -576,7 +574,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, keys_list: None, placing: None, focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, with: (false, false), with_next: (false, false), bar_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, keys_list: None, placing: None, focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, more: Vec::new(), from: None },
             notes: NotesState::default(),
@@ -1361,10 +1359,10 @@ impl Desktop {
 
     fn pointer_event(&mut self, id: u32, phase: i32, (x, y): (i32, i32)) {
         let a = (x.clamp(0, u16::MAX as i32) as u32 | (y.clamp(0, u16::MAX as i32) as u32) << 16) as i32;
-        let b = phase | if self.button { 1 << 8 } else { 0 };
+        let b = phase | if self.button && phase <= SURF_PTR_MOVE { 1 << 8 } else { 0 };
         // Moves not yet handed out are merged: the program learns where the pointer is now.
-        if phase == SURF_PTR_MOVE {
-            if let Some(last) = self.surface_events.last_mut().filter(|e| e.0 == id && e.1 == SURF_EV_POINTER && e.3 & 0xFF == SURF_PTR_MOVE) { last.2 = a; return; }
+        if phase == SURF_PTR_MOVE || phase == SURF_PTR_OVER {
+            if let Some(last) = self.surface_events.last_mut().filter(|e| e.0 == id && e.1 == SURF_EV_POINTER && e.3 & 0xFF == phase) { last.2 = a; return; }
         }
         self.surface_events.push((id, SURF_EV_POINTER, a, b));
     }
@@ -1437,6 +1435,7 @@ impl Desktop {
     pub fn surface_gone(&mut self, id: u32) {
         let Some(k) = self.clients.iter().position(|c| c.id == id) else { return };
         let c = self.clients.remove(k);
+        self.drops_of_gone(id);
         self.notes_may_change();
         self.trace.push(format!("wm: app window \"{}\" gone (surface {}, {} commits)", c.title, c.id, c.commits));
         if let Some(i) = self.idx(App::Client(c.slot)) { self.remove_window(i); }
@@ -1448,42 +1447,6 @@ impl Desktop {
         let title = self.client_title(id).unwrap_or_else(|| String::from(prog));
         self.trace.push(format!("crash: {} ({}); reopen offered", prog, why));
         self.notify_with(&format!("{} quit unexpectedly", title), &format!("{} \u{b7} Reopen it from the notifications (click the clock)", why), true, Some(String::from(prog)));
-    }
-
-    /// The program of surface `id` takes the file dropped on its window with `token` (ABI 1.23); once.
-    pub fn surface_drop(&mut self, id: u32, token: u32) -> String {
-        let Some(k) = self.drops.iter().position(|d| d.0 == id && d.1 == token) else { return err(Errno::NoEnt, "no such drop (each is taken once)") };
-        let (_, _, path) = self.drops.remove(k);
-        self.trace.push(format!("drop: surface {} took drop {}", id, token));
-        format!("ok {}", path)
-    }
-
-    /// A file dragged out of Files was let go: over a program window's content it is offered to that program.
-    fn drop_file(&mut self, path: String, p: &mut dyn Provider) {
-        let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
-        let name = path.rsplit('/').next().unwrap_or("").to_string();
-        let Some(i) = (0..self.wins.len()).rev().find(|&i| !self.wins[i].min && self.wins[i].r.contains(x, y)) else {
-            self.trace.push(format!("drop: {} on the desktop (nothing takes it)", name)); return
-        };
-        if self.wins[i].app == App::Files {
-            // All that was chosen with it comes along.
-            let all = self.files.chosen().into_iter().map(|i| Self::join(&self.files.path, &self.files.items[i].name)).collect();
-            match self.files_over() { Some((dir, _)) => self.files_dropped(all, &dir, p), None => self.trace.push(format!("drop: {} beside the folders of Files", name)) }
-            return;
-        }
-        if self.files.items.iter().any(|i| i.folder && i.name == name) && self.files.path == aurafs_parent(&path) { self.trace.push(format!("drop: {} is a folder (programs take files)", name)); return; }
-        let App::Client(slot) = self.wins[i].app else { self.trace.push(format!("drop: {} on {} (it takes no drops)", name, self.wins[i].app.name())); return };
-        let Some(c) = self.clients.iter().find(|c| c.slot == slot) else { return };
-        let (id, title) = (c.id, c.title.clone());
-        let Some((cx, cy)) = self.client_point(slot).filter(|&(cx, cy)| cx >= 0 && cy >= 0) else { self.trace.push(format!("drop: {} on the title of \"{}\"", name, title)); return };
-        self.next_drop = self.next_drop.wrapping_add(1).max(1);
-        let token = self.next_drop;
-        if self.drops.len() >= SURF_DROPS_MAX { self.drops.remove(0); }
-        self.drops.push((id, token, path));
-        if i + 1 != self.wins.len() { self.raise(i); }
-        let at = (cx.clamp(0, u16::MAX as i32) as u32 | (cy.clamp(0, u16::MAX as i32) as u32) << 16) as i32;
-        self.surface_events.push((id, SURF_EV_DROP, token as i32, at));
-        self.trace.push(format!("drop: {} on app window \"{}\" (token {})", name, title, token));
     }
 
     /// Brings window `i` to the top. What changes: that window and its shadow (now the focused one), the
@@ -2126,6 +2089,7 @@ impl Desktop {
         self.asking = None;
         self.switcher = None;
         (self.file_drag, self.files.over, self.files.band) = (None, None, None);
+        (self.text_drag, self.label) = (None, None);
     }
 
     /// Time passes: runs a pending sign-in, expires toasts, locks when idle.
@@ -2463,6 +2427,9 @@ impl Desktop {
                 Event::Wheel(_) | Event::Held(_) | Event::With { .. } | Event::Menu => Redraw::None,
             };
         }
+        // Escape ends a drag, and so does a question on the screen.
+        let asked = self.elevate.is_some() || self.prompt.is_some() || self.sheet.is_some() || self.asking.is_some();
+        if (asked || ev == Event::Key(Key::Escape)) && self.drag_ends() && !asked { self.trace.push(String::from("drag: given up")); return Redraw::Full; }
         if self.elevate.is_some() { return self.elevate_event(ev, p); }
         if self.prompt.is_some() { return self.prompt_event(ev, p); }
         if self.sheet.is_some() { return self.sheet_event(ev, p); }
@@ -2480,18 +2447,8 @@ impl Desktop {
                     if let Some(pt) = self.client_point(slot) { self.pointer_event(id, SURF_PTR_MOVE, pt); }
                     return Redraw::Cursor;
                 }
-                if let Some(d) = self.file_drag.as_mut().filter(|_| self.button) {
-                    if !d.moved && ((self.cursor.0 - d.x).abs() > DRAG_START || (self.cursor.1 - d.y).abs() > DRAG_START) {
-                        d.moved = true;
-                        let name = d.path.rsplit('/').next().unwrap_or("").to_string();
-                        self.trace.push(format!("drag: {} from Files", name));
-                    }
-                    let over = if d.moved { self.files_over().map(|o| o.1) } else { None };
-                    if over == self.files.over { return Redraw::Cursor; }
-                    self.files.over = over;
-                    self.mark_content(App::Files);
-                    return Redraw::Full;
-                }
+                if self.file_drag.is_some() && self.button { return self.file_moved(); }
+                if self.text_drag.is_some() && self.button { return self.text_moved(); }
                 if let Some((app, edges, r0, px, py)) = self.resize {
                     if let Some(i) = self.idx(app) {
                         let (dx, dy) = (self.cursor.0 as f32 - px, self.cursor.1 as f32 - py);
@@ -2550,6 +2507,8 @@ impl Desktop {
                     }
                 }
                 if down {
+                    // One that something else ended (a question on the screen) is over.
+                    self.drag_ends();
                     self.stop_placing(true);
                     self.count_press();
                     let had_keyboard_focus = self.shelf_focus.take().is_some() || self.keyboard_window;
@@ -2558,6 +2517,7 @@ impl Desktop {
                     if had_keyboard_focus { self.dirty_all(); return Redraw::Full; }
                     return result;
                 }
+                if self.text_drag.is_some() { return self.drop_text(p); }
                 if let Some(d) = self.file_drag.take() {
                     if self.files.over.take().is_some() { self.mark_content(App::Files); }
                     if d.moved { self.drop_file(d.path, p); return Redraw::Full; }
@@ -3096,10 +3056,9 @@ impl Desktop {
                     Key::Ctrl('l') => t.clear(),
                     // Ctrl+V: the clipboard's first line onto the command line (the Terminal has the focus).
                     Key::Ctrl('v') => {
-                        let line: String = self.clipboard.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
-                        let n = line.chars().count();
-                        for c in line.chars() { t.edit(Key::Char(c)); }
-                        t.scroll = 0;
+                        let text = core::mem::take(&mut self.clipboard);
+                        let n = self.term_type(&text, p);
+                        self.clipboard = text;
                         self.trace.push(format!("clipboard: pasted into Terminal ({} character(s))", n));
                     }
                     k => {
@@ -4630,7 +4589,7 @@ impl Desktop {
 
     /// Something is drawn over the windows (a panel, a menu, a question, a caption), besides a toast.
     fn covered(&self) -> bool {
-        self.locked.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.menu.is_some() || self.keys_list.is_some() || self.placing.is_some() || self.sheet.is_some() || self.asking.is_some()
+        self.locked.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.menu.is_some() || self.label.is_some() || self.keys_list.is_some() || self.placing.is_some() || self.sheet.is_some() || self.asking.is_some()
             || self.switcher.is_some() || self.prompt.is_some() || self.elevate.is_some() || self.ime.is_some() || !self.ime_caption.is_empty()
             || (self.access.reader && !self.caption.is_empty())
     }
@@ -4916,6 +4875,7 @@ impl Desktop {
         if let Some(e) = &self.elevate { if self.locked.is_none() { sysui::elevation_prompt(&mut self.comp.back, &mut self.fonts, e, self.accent, &pal); } }
         self.draw_placing();
         self.draw_toast();
+        self.draw_label();
         self.draw_caption();
     }
 

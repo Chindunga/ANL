@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 33;
+pub const ABI_MINOR: u32 = 34;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,6 +406,13 @@ pub const CALL_STAT: u8 = 0xF9;
 /// `SURF_PTR_MENU`, and the Menu key (or Shift+F10) sends `SURF_EV_SPECIAL` with `SURF_KEY_MENU`. The program shows what
 /// it has for that place, or nothing.
 ///
+/// Dragging text (ABI 1.34): `SURF_DRAG` id u32, text (UTF-8, 1 to `SURF_CLIP_MAX` bytes) gives the desktop the text that the
+/// person drags out of the window. It is taken only while the button is held that was pressed in the content (`Acces`
+/// otherwise), answers `ok <number>`, and the program hears no more of that press. Over a program window's content the text
+/// sends `SURF_EV_POINTER` with `SURF_PTR_OVER` (the place it would go to), and `SURF_PTR_AWAY` when it leaves or is given up.
+/// Let go there, it sends `SURF_EV_DROP_TEXT` (a = the number, b = x | y << 16); `SURF_TAKE_TEXT` id u32, number (decimal text)
+/// answers `ok <text>`, once. The number tells a program whether it is its own text that came back.
+///
 /// Drag and drop (ABI 1.23): a file dragged from Files and let go over a program window sends
 /// `SURF_EV_DROP` (a = a token, b = x | y << 16 in the content). `SURF_DROP` id u32, token (decimal text)
 /// answers `ok <path>` once per token, and grants the caller one read of that file: one `CALL_OPEN` for
@@ -455,11 +462,16 @@ pub const SURF_EV_FOCUS: u8 = 7;
 pub const SURF_EV_DROP: u8 = 8;
 pub const SURF_EV_SCROLL: u8 = 9;
 pub const SURF_EV_SIZE: u8 = 10;
+/// ABI 1.34.
+pub const SURF_EV_DROP_TEXT: u8 = 11;
 pub const SURF_PTR_DOWN: i32 = 1;
 pub const SURF_PTR_UP: i32 = 2;
 pub const SURF_PTR_MOVE: i32 = 3;
 /// The other button was pressed (ABI 1.33).
 pub const SURF_PTR_MENU: i32 = 4;
+/// Dragged text is over the content, or left it (ABI 1.34).
+pub const SURF_PTR_OVER: i32 = 5;
+pub const SURF_PTR_AWAY: i32 = 6;
 pub const SURF_NOTIFY: u8 = 7;
 pub const SURF_CLIP_SET: u8 = 8;
 pub const SURF_CLIP_GET: u8 = 9;
@@ -469,6 +481,9 @@ pub const SURF_DROP: u8 = 12;
 pub const SURF_ACCESS: u8 = 13;
 pub const SURF_LIMITS: u8 = 14;
 pub const SURF_RETITLE: u8 = 15;
+/// ABI 1.34.
+pub const SURF_DRAG: u8 = 16;
+pub const SURF_TAKE_TEXT: u8 = 17;
 pub const SURF_SIZE_WAIT_MS: u64 = 1000;
 /// Longest description `SURF_ACCESS` takes, in bytes.
 pub const SURF_ACCESS_MAX: usize = 4096;

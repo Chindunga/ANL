@@ -117,6 +117,18 @@ impl Cx<'_> {
         if !self.features.drop { return Err(Errno::NoSys); }
         service(sysabi::SURF_DROP, self.surface, alloc::format!("{}", token).as_bytes())
     }
+    /// Gives the system text that the person drags out of the window: while the button is held that was pressed in its
+    /// content, and only then. The rest of the press is the system's. The answer is the number an `Event::DropText` has if
+    /// the text comes back to this window. What is selected in the controls is dragged without this (1.9, ABI 1.34).
+    pub fn drag(&mut self, text: &str) -> Result<u32, Errno> {
+        if !self.features.text_drag { return Err(Errno::NoSys); }
+        service(sysabi::SURF_DRAG, self.surface, text.as_bytes())?.parse().map_err(|_| Errno::Inval)
+    }
+    /// The text dropped on the window (`Event::DropText`), once per token; the controls do not get it then (1.9, ABI 1.34).
+    pub fn take_text(&mut self, token: u32) -> Result<String, Errno> {
+        if !self.features.text_drag { return Err(Errno::NoSys); }
+        service(sysabi::SURF_TAKE_TEXT, self.surface, alloc::format!("{}", token).as_bytes())
+    }
     /// Asks the system for the current appearance and applies it to the controls.
     pub fn refresh_theme(&mut self) -> Theme {
         if let Some(t) = appearance(self.surface, self.features) { self.theme = t; self.ui.set_theme(t); }
@@ -404,6 +416,7 @@ pub fn run<A: App>(app: &mut A) -> i32 {
     fonts.add_more(Face::Semibold, include_bytes!("../../../assets/fonts/Inter-SemiBold-more.ttf"));
     let mut win = Win { id, generation: 1, w, cv: Canvas::new(w as usize, h as usize, theme.palette().bg) };
     let mut ui = Ui::new(w, h, theme);
+    ui.drag_texts(features.text_drag);
     app.build(&mut ui);
     if let Some((least, most)) = app.size_limits().filter(|_| features.sizes) {
         if let Err(e) = surface_limits(id, least, most) { Line::new().s("sdk: size limits: ").s(e.text()).say(); }
@@ -419,6 +432,8 @@ pub fn run<A: App>(app: &mut A) -> i32 {
     { let mut c = cx!(); app.lifecycle(&mut c, State::Running); after!(c); }
     let mut msg = [0u8; 64];
     let mut last_tick = 0u64;
+    // The number of the text that was dragged out of this window last.
+    let mut dragged = None;
     let mut told = Told { text: String::new(), at: 0, stale: false };
     loop {
         // What the app asked for in its last callback.
@@ -426,6 +441,7 @@ pub fn run<A: App>(app: &mut A) -> i32 {
         if let Some((tag, mode, dir)) = cx_state.3.take() {
             if parked.is_none() {
                 let mut dui = Ui::new(w, h, ui.theme);
+                dui.drag_texts(features.text_drag);
                 let mut dlg = FileDialog::new(mode, &dir);
                 dlg.build(&mut dui, w, h);
                 dlg.show(&dir, fs::list(&dir).map_err(|e| String::from(e.text())), &mut dui);
@@ -489,6 +505,11 @@ pub fn run<A: App>(app: &mut A) -> i32 {
             if parked.is_none() || matches!(e, Event::Drop { .. } | Event::Presented { .. }) { let mut c = cx!(); app.event(&mut c, &e); after!(c); }
             ui.time(uptime_ms());
             let mut acts = VecDeque::from(ui.event(&e));
+            if let Event::DropText { token, x, y } = e {
+                // The app may have taken it.
+                let got = { let mut c = cx!(); c.take_text(token) };
+                if let Some(f) = got.ok().and_then(|t| ui.drop_text(x, y, &t, dragged == Some(token))) { acts.push_back(Action::Edited(f)); }
+            }
             if parked.is_some() && acts.is_empty() && e == Event::Key(Key::Escape) { acts.push_back(Action::Pressed(CANCEL)); }
             // What the clipboard did not take is not cut.
             let mut uncut = false;
@@ -497,6 +518,7 @@ pub fn run<A: App>(app: &mut A) -> i32 {
                 // The standard clipboard keys of text fields. A paste changes the text like any other key.
                 match &act {
                     Action::Copy(t) => { let mut c = cx!(); uncut = c.copy(t).is_err(); }
+                    Action::Drag(t) => { let mut c = cx!(); dragged = c.drag(t).ok(); }
                     Action::Paste(f) => { let got = { let mut c = cx!(); c.paste() }; if got.is_ok_and(|t| ui.insert(*f, &t)) { acts.push_front(Action::Edited(*f)); } }
                     _ => {}
                 }

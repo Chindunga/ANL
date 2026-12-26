@@ -5063,7 +5063,7 @@ def display_smoke():
                 q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
-                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); wheel_desktop(q, require); advanced_output(q, require)
+                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); text_drag(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); wheel_desktop(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
@@ -5337,6 +5337,52 @@ def text_editor(q, require):
     q.click(100, 300)
 
 
+def text_drag(q, require):
+    """What is selected is dragged: to another place in the same text, onto the Terminal's line, and out of the Terminal into the
+    Text Editor. A file dragged out of Files puts its path on the Terminal's line."""
+    def keys(*ks):
+        for k in ks: q.mon(f"sendkey {k}", 0.25)
+    def hold(x, y, *way):
+        """The button goes down at a point and the pointer along `way`; it stays down."""
+        q.move(x, y); time.sleep(0.8); q.mon("mouse_button 1", 0.4)
+        for a in way: q.move(*a); time.sleep(0.3)
+    def let_go(): q.mon("mouse_button 0", 0.3)
+    q.click(100, 300); q.run("wipe"); q.run("put zebra.txt zebra", r"out: "); q.run("read zebra.txt", r"out: zebra")
+    k = q.mark(); q.run("run edit drag.txt", r"started edit as pid \d+")
+    m = require(r'wm: open app window "drag\.txt" 640x440 at (-?\d+),(-?\d+)', k, 30); x0, y0 = int(m.group(1)), int(m.group(2))
+    require(r"proc: edit: opened \(0 bytes\)", k, 30); time.sleep(0.8)
+    k = q.mark(); q.type("drag.txt there", enter=False); keys("ctrl-s"); require(r"proc: edit: saved \(14 bytes\)", k, 15)
+    # The file's name goes behind the other word. The text starts 16 pixels from the window's edge.
+    row = y0 + 50
+    keys("home", *["shift-right"] * 8); k = q.mark(); hold(x0 + 40, row, (x0 + 60, row + 4), (x0 + 220, row + 2))
+    require(r"drag: 8 character\(s\) from surface \d+", k, 15); let_go()
+    require(r'drop: 8 character\(s\) on app window "drag\.txt" \(token \d+\)', k, 15); require(r"proc: edit: edited", k, 15)
+    k = q.mark(); keys("ctrl-s"); require(r"proc: edit: saved \(14 bytes\)", k, 15); q.shot("text-dropped")
+    # It is selected where it is now, and goes from there onto the Terminal's line; nothing is run until Enter. " there" is 45 pixels wide.
+    q.click(100, 300); q.type("read ", enter=False); k = q.mark(); hold(x0 + 90, row, (x0 + 60, row + 60), (100, 300))
+    require(r"drag: 8 character\(s\) from surface \d+", k, 15); time.sleep(0.5)
+    q.mon("screendump target/shots/text-dragged.ppm", 1.0); print("shot text-dragged")
+    if re.search(r"cmd: ", log()[k:]): failures.append("text drag: something was run")
+    let_go(); require(r"drop: 8 character\(s\) on Terminal", k, 15); keys("ret"); require(r"out: +theredrag\.txt", k, 15)
+    # Escape gives a drag up, and the text stays as it was.
+    k = q.mark(); hold(x0 + 90, row, (x0 + 60, row + 60)); require(r"drag: 8 character", k, 15); keys("esc"); require(r"drag: given up", k, 15); let_go()
+    # Out of the Terminal: a word of the second answer, whose row is known when the screen is empty.
+    q.click(100, 300); q.run("wipe"); q.run("read zebra.txt", r"out: zebra"); time.sleep(0.8)
+    at = (58 + 18, 130 + 18); q.move(*at); time.sleep(0.8); k = q.mark()
+    for _ in range(2): q.mon("mouse_button 1", 0.04); q.mon("mouse_button 0", 0.04)
+    require(r"term: 5 character\(s\) selected", k, 15); time.sleep(1.0)
+    k = q.mark(); hold(*at, (120, 200), (x0 + 200, y0 + 300)); let_go()
+    require(r"drag: 5 character\(s\) from Terminal", k, 15); require(r'drop: 5 character\(s\) on app window "drag\.txt"', k, 15); require(r"proc: edit: edited", k, 15)
+    k = q.mark(); keys("ctrl-s"); require(r"proc: edit: saved \(19 bytes\)", k, 15); keys("ctrl-w"); require(r'wm: app window "drag\.txt" gone', k, 15)
+    # A folder out of Files.
+    k = q.mark(); q.click(363, 721); require(r"focus=Files", k, 15); q.click(510, 278); require(r"files: /home/alice \(", k, 15); time.sleep(0.5)
+    k = q.mark(); hold(748, 306, (700, 320), (100, 300)); m = require(r"drag: (\S+) from Files", k, 15); let_go()
+    require(rf"drop: {re.escape(m.group(1))} on Terminal \(1 path\(s\)\)", k, 15); keys("ret"); require(rf"cmd: [^\n]*/home/alice/{re.escape(m.group(1))}", k, 15)
+    # Nothing of what was dragged is in the desktop's lines.
+    if re.search(r"(?:drag|drop): [^\n]*(?:zebra|there)", log()): failures.append("text drag: the log has some of the text")
+    q.run("drop zebra.txt", r"out: "); q.run("drop drag.txt", r"out: ")
+
+
 def menu_bar(q, require):
     """The menus on the bar: opened, changed and closed by the pointer and by the keyboard, and what they do."""
     def keys(*ks):
@@ -5435,7 +5481,7 @@ def terminal_select(q, require):
     q.type("echo ", enter=False); q.mon("sendkey ctrl-v", 0.3); q.mon("sendkey ret", 0.3); require(r"cmd: [^\n]*\$ echo alpha-beta(?=\s)", k, 15)
     if re.search(r"term: ctrl-c", log()[k:]): failures.append("terminal: Ctrl+Shift+C interrupted")
     k = presses(3, 1, 3); require(r"term: 16 character\(s\) selected", k, 10)
-    time.sleep(1.0); k = q.mark(); q.drag(*at(1, 0), *at(1, 5)); require(r"term: 5 character\(s\) selected", k, 10)
+    q.mon("sendkey esc", 0.3); time.sleep(1.0); k = q.mark(); q.drag(*at(1, 0), *at(1, 5)); require(r"term: 5 character\(s\) selected", k, 10)
     # The menu has it too, and Escape lets go of it before it clears the command line.
     k = q.mark(); q.mon("sendkey meta_l-f10", 0.4); q.mon("sendkey right", 0.4); require(r"menu: Edit \(3 item", k, 15); q.shot("terminal-menu")
     q.mon("sendkey c", 0.3); q.mon("sendkey ret", 0.3); require(r"clipboard: 5 character\(s\) from Terminal", k, 10)

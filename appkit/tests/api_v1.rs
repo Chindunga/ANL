@@ -117,6 +117,19 @@ fn the_1_8_interface() {
     let _ = Key::Menu;
 }
 
+/// What 1.9 added to this crate: dragging text.
+#[test]
+fn the_1_9_interface() {
+    assert!(appkit::SDK_VERSION >= (1, 9));
+    assert!(matches!(Decoder::new().decode(6, 30 | 40 << 16, 5)[..], [Event::Over { x: 30, y: 40 }]));
+    assert!(matches!(Decoder::new().decode(6, 0, 6)[..], [Event::Away]));
+    assert!(matches!(Decoder::new().decode(11, 7, 30 | 40 << 16)[..], [Event::DropText { token: 7, x: 30, y: 40 }]));
+    assert!(Features::for_abi(34).text_drag && !Features::for_abi(33).text_drag);
+    let _: fn(&mut Ui, bool) = Ui::drag_texts;
+    let _: fn(&mut Ui, i32, i32, &str, bool) -> Option<WidgetId> = Ui::drop_text;
+    let _ = Action::Drag("text".into());
+}
+
 /// What 1.6 added to this crate.
 #[test]
 fn the_1_6_interface() {

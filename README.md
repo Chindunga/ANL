@@ -300,6 +300,9 @@ real volumes when running serial-traced diagnostic media.
   there: files and folders, an open folder, the Terminal, Notes, a title bar, the
   desktop. Dragging from an empty place in Files draws a box that chooses what it
   touches; Ctrl keeps what was chosen before.
+- Selected text is dragged to another place, into another program or onto the
+  Terminal's line, and a file from Files onto a program or the Terminal. Esc
+  gives a drag up.
 - Super+F6 focuses the shelf. Use Left/Right or Tab/Shift+Tab to move,
   Home/End to jump, Enter/Space to open, and Esc to return to the desktop.
   A high-contrast outline and label identify the focused item.

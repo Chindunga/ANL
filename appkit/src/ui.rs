@@ -92,6 +92,9 @@ pub enum Action {
     Focused(WidgetId),
     /// A menu's item was chosen (1.2): the menu bar, the menu and the item in it.
     Menu(WidgetId, usize, usize),
+    /// What is selected in a text is dragged away (1.9, only after [`Ui::drag_texts`]): it is given to the system, which
+    /// takes it to where the button is let go.
+    Drag(String),
 }
 
 /// Lays controls out top to bottom.
@@ -146,6 +149,7 @@ pub struct Ui {
     /// The last press: when, where, and how often in a row it was made there; and the characters it selected.
     presses: (u64, i32, i32, u8),
     pub(crate) taken: (usize, usize),
+    pub(crate) drags: crate::drag::Drags,
 }
 
 /// Presses this close in time and place are a double or a triple click.
@@ -154,7 +158,7 @@ const AGAIN_PX: i32 = 4;
 
 impl Ui {
     pub fn new(w: u32, h: u32, theme: Theme) -> Ui {
-        let mut u = Ui { widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), taken: (0, 0) };
+        let mut u = Ui { widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), taken: (0, 0), drags: Default::default() };
         u.invalidate_all();
         u
     }
@@ -176,7 +180,7 @@ impl Ui {
     pub fn text_view(&mut self, id: WidgetId, r: Rect, text: &str) -> WidgetId { self.add(id, Kind::TextArea { text: String::from(text), caret: 0, top: 0, editable: false }, r, "") }
 
     /// Removes every control (for a new screen in the same window).
-    pub fn clear(&mut self) { self.widgets.clear(); self.history.clear(); self.hidden.clear(); self.found = None; self.about.clear(); self.tabs.clear(); self.focus = None; self.anchor = None; self.pressed = None; self.drag = None; self.popup = None; self.invalidate_all(); }
+    pub fn clear(&mut self) { self.widgets.clear(); self.drags.forget(); self.history.clear(); self.hidden.clear(); self.found = None; self.about.clear(); self.tabs.clear(); self.focus = None; self.anchor = None; self.pressed = None; self.drag = None; self.popup = None; self.invalidate_all(); }
 
     pub(crate) fn idx(&self, id: WidgetId) -> Option<usize> { self.widgets.iter().position(|w| w.id == id) }
     pub fn widget(&self, id: WidgetId) -> Option<&Widget> { self.idx(id).map(|i| &self.widgets[i]) }
@@ -339,6 +343,8 @@ impl Ui {
             // With `Decoder::touch_from_pointer` a press comes both ways: once is enough.
             Event::Scroll { x, y, by } => self.wheel(x, y, by),
             Event::Menu { x, y } => self.menu_at(x, y, &mut out),
+            Event::Over { x, y } => self.over(Some((x, y))),
+            Event::Away | Event::DropText { .. } => self.over(None),
             Event::Touch(t) if t.id == 0 => if self.pointed.take() != Some((t.x, t.y, t.phase)) { self.pointer(t.x, t.y, t.phase, &mut out) },
             _ => {}
         }
@@ -478,8 +484,9 @@ impl Ui {
                 // A menu leaves the keyboard where it is: what it does is mostly about the control being worked in.
                 if matches!(self.widgets[i].kind, Kind::MenuBar { .. }) { return self.press_popup_owner(i, x); }
                 let id = self.widgets[i].id;
+                let held = self.presses.3 == 1 && self.hold(i, x, y);
                 if self.focus(Some(id)) { out.push(Action::Focused(id)); }
-                if self.press_bar(i, x, y) { return; }
+                if held || self.press_bar(i, x, y) { return; }
                 if matches!(self.widgets[i].kind, Kind::Choice { .. }) { return self.press_popup_owner(i, x); }
                 self.pressed = Some(i);
                 let r = self.widgets[i].rect;
@@ -498,6 +505,7 @@ impl Ui {
                 self.touch(i);
             }
             Phase::Up => {
+                self.let_go(x, y);
                 let Some(i) = self.pressed.take() else { return };
                 self.touch(i);
                 if hit != Some(i) { return; }
@@ -509,7 +517,7 @@ impl Ui {
                 }
             }
             // Text is selected by dragging over it.
-            Phase::Move => if let Some(i) = self.pressed { self.point_text(i, x, y, self.presses.3, true); },
+            Phase::Move => if self.pull(x, y, out) {} else if let Some(i) = self.pressed { self.point_text(i, x, y, self.presses.3, true); },
         }
     }
 
@@ -621,6 +629,11 @@ impl Ui {
                 if text.is_empty() && !focused { fonts.draw(cv, Face::Regular, size, x + FIELD_PAD, mid, &w.text, pal.dim, 1.0, 0.0); }
                 else { fonts.draw(cv, Face::Regular, size, x + FIELD_PAD - shift, mid, text, fg, 1.0, 0.0); }
                 if focused { cv.fill_rect((x + FIELD_PAD + at - shift) as i32, (y + 5.0) as i32, 2, (hh - 10.0) as i32, pal.accent, 1.0); }
+                // Where what is dragged over it would go.
+                if let Some(m) = self.mark_in(i) {
+                    let m = fonts.measure(Face::Regular, size, &text[..crate::drag::within(text, m)], 0.0);
+                    cv.fill_rect((x + FIELD_PAD + m - shift) as i32, (y + 5.0) as i32, 2, (hh - 10.0) as i32, fg, 1.0);
+                }
                 cv.set_clip(Some((cx0, cy0, cx1, cy1)));
             }
             Kind::List { items, selected, top } => {
@@ -668,6 +681,13 @@ impl Ui {
                 if focused && *editable && (*top..*top + rows).contains(&l) {
                     let cx = left + self.span(fonts, size, &text[ls[l].0..at]);
                     cv.fill_rect(cx as i32, w.rect.y + AREA_TOP + (l - top) as i32 * line_h + 1, 2, line_h - 2, pal.accent, 1.0);
+                }
+                if let Some(m) = self.mark_in(i).map(|m| crate::drag::within(text, m)) {
+                    let l = area::line_of(&ls, m);
+                    if (*top..*top + rows).contains(&l) {
+                        let cx = left + self.span(fonts, size, &text[ls[l].0..m]);
+                        cv.fill_rect(cx as i32, w.rect.y + AREA_TOP + (l - top) as i32 * line_h + 1, 2, line_h - 2, fg, 1.0);
+                    }
                 }
                 cv.set_clip(Some(clip));
                 self.draw_bar(i, cv);
@@ -720,7 +740,7 @@ fn narrow(cv: &mut Canvas, x0: i32, x1: i32) -> (usize, usize, usize, usize) {
 pub(crate) fn byte_at(s: &str, n: usize) -> usize { s.char_indices().nth(n).map_or(s.len(), |(b, _)| b) }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     extern crate std;
     use super::*;
     use crate::event::Pointer;
@@ -806,7 +826,7 @@ mod tests {
         assert_eq!(u.event(&Event::Key(Key::Home)), vec![Action::Selected(5, 0)]);
     }
 
-    fn fonts() -> Fonts {
+    pub(crate) fn fonts() -> Fonts {
         let r = include_bytes!("../../assets/fonts/Inter-Regular-sub.ttf");
         Fonts::new(r, include_bytes!("../../assets/fonts/Inter-SemiBold-sub.ttf"), r)
     }

@@ -100,11 +100,11 @@ impl Ui {
         let ((a, b), (text, _)) = (self.selected_in(i)?, text_of(&self.widgets[i].kind)?);
         Some((byte_at(text, a), byte_at(text, b)))
     }
-    fn set_caret(&mut self, i: usize, to: usize) {
+    pub(crate) fn set_caret(&mut self, i: usize, to: usize) {
         if let Kind::TextField { caret, .. } | Kind::TextArea { caret, .. } = &mut self.widgets[i].kind { *caret = to; }
     }
     /// The lines of a text control: a field has one.
-    fn text_lines(&self, i: usize) -> Vec<(usize, usize)> {
+    pub(crate) fn text_lines(&self, i: usize) -> Vec<(usize, usize)> {
         match &self.widgets[i].kind { Kind::TextField { text, .. } => alloc::vec![(0, text.len())], _ => self.area_lines(i) }
     }
 
@@ -219,7 +219,7 @@ impl Ui {
     }
 
     /// The caret was put somewhere: what is typed there is undone by itself.
-    fn part(&mut self, i: usize) {
+    pub(crate) fn part(&mut self, i: usize) {
         let id = self.widgets[i].id;
         if let Some(h) = self.history.iter_mut().find(|h| h.id == id) { h.apart = true; }
     }

@@ -979,6 +979,11 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   whichever display that is. In Files a box can be drawn around items, and the folder scrolls on under it. Tests:
   `gfx/tests/{menus,files,damage}.rs`, QEMU `main` (`context_menus`). In programs' windows the desktop passes the button and the key on (ABI 1.33), and the
   SDK's texts open a menu of their own (SDK 1.8; `appkit/src/menu.rs`, QEMU `text_editor`). It is in English, as all of the SDK's own words are.
+- **Dragging text (2026-12-26).** What is selected in a program's text or in the Terminal goes with the pointer to another program, to
+  another place in the same text, or onto the Terminal's line (ABI 1.34, SDK 1.9; `desktop/dragged.rs`, `appkit/src/drag.rs`). A file dragged from
+  Files onto the Terminal puts its path there. A label beside the pointer says what is dragged, on every display. A program can give text only while its
+  window is held, and only the one it is let go over gets it. Tests: `gfx/tests/{drag,damage}.rs`, `appkit`, QEMU `display` (`text_drag`). Open: files out of
+  programs, and scrolling a text while something is held at its edge.
 - **Undo and Redo in Files (2026-12-26).** Ctrl+Z and Ctrl+Y, and the menus, take back moves, names, copies, new folders and what went into the
   trash can, up to 50 steps, until somebody else signs in. A copy or a new folder goes into the trash can by it, on other disks after a
   question. Deleting for good is not taken back. Tests: `gfx/tests/files.rs`, QEMU `main` (`context_menus`).
@@ -1006,8 +1011,7 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
 - **Files changes files (2026-12-26).** It could only show and open them. Now it makes folders, renames, copies, moves and
   deletes, by menu, key and dragging, with progress and Stop for long work ([GRAPHICS.md](GRAPHICS.md)). Host tests in
   `gfx/tests/files.rs` and `aush/src/filework.rs`; QEMU `display` and `backup`. Several items at once
-  and a trash can with Put Back followed (tests in the same places). Open: dragging between
-  program windows.
+  and a trash can with Put Back followed (tests in the same places).
 - **Long files on other systems' disks (2026-12-26).** 24 MiB was the longest file on FAT, exFAT, ext, NTFS, ISO 9660 and APFS
   disks, as each went whole through `fsd` and the kernel. They are held open and come in parts now, as on AuraFS
   ([ADR 0010](adr/0010-foreign-files-in-parts.md)), and adding to a file on exFAT and ext4 goes behind its end. Host tests: files of
@@ -1250,7 +1254,7 @@ Verification: host tests (`gfx::centre`, `aush::health`, appkit) and the QEMU di
 
 The fast-user-switching test checks the background share.
 
-Not yet: dragging between program windows or out of them, text drops, notification actions other than
+Not yet: files dragged out of program windows (text can be since ABI 1.34), notification actions other than
 Reopen, and a fixed memory limit for parked sessions (they get less CPU, and give up memory first when it is short).
 
 ## Phase 6, §11.4: Accessibility and localization

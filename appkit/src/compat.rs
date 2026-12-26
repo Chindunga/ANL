@@ -21,11 +21,13 @@ pub struct Features {
     pub access: bool,
     /// Windows the person can make larger and smaller, and new titles for them (1.31).
     pub sizes: bool,
+    /// Text dragged out of the window and into it (1.34).
+    pub text_drag: bool,
 }
 
 impl Features {
     pub fn for_abi(minor: u32) -> Features {
-        Features { windows: minor >= MIN_ABI, network: minor >= 16, surface_contract: minor >= 21, services: minor >= 22, drop: minor >= 23, access: minor >= 30, sizes: minor >= 31 }
+        Features { windows: minor >= MIN_ABI, network: minor >= 16, surface_contract: minor >= 21, services: minor >= 22, drop: minor >= 23, access: minor >= 30, sizes: minor >= 31, text_drag: minor >= 34 }
     }
     /// Whether an SDK app can run at all.
     pub fn runnable(&self) -> bool { self.windows }
@@ -56,7 +58,9 @@ mod tests {
         let f = Features::for_abi(30);
         assert!(f.drop && f.access && !f.sizes);
         let f = Features::for_abi(31);
-        assert!(f.access && f.sizes);
+        assert!(f.access && f.sizes && !f.text_drag);
+        let f = Features::for_abi(34);
+        assert!(f.sizes && f.text_drag);
         assert_eq!(Features::for_abi(40), f, "later systems keep every service");
     }
 }

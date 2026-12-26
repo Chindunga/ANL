@@ -79,6 +79,8 @@ fn dragging() {
     assert_eq!(t.text(), "world\n[ ok ]");
     t.drag((0, 40), (3, 2));
     assert_eq!(t.text(), "\n[ ok ] second\n\nla");
+    // (On what is selected a press would drag it: `drag.rs`.)
+    t.key(Key::Escape);
     t.drag((1, 7), (9, 3));
     assert_eq!(t.text(), "second\n\nlast");
     // A press alone takes nothing and lets go of what was selected.

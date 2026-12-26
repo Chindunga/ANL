@@ -51,6 +51,8 @@ fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String 
                     d.render();
                     d.handle(Event::Pointer { x: x as i32 + dice.roll(300) as i32 - 150, y: y as i32 + dice.roll(200) as i32 - 100 }, p);
                     if dice.roll(3) == 0 { *now += 60; d.tick(*now, p); }
+                    // A program whose window is held may give text to drag.
+                    if dice.roll(3) == 0 { d.surface_drag(7 + dice.roll(3) as u32, "some text from it ".repeat(dice.roll(4))); }
                 }
                 d.render();
             }
