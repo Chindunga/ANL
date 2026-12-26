@@ -72,6 +72,37 @@ fn a_programs_window_takes_other_sizes() {
 }
 
 #[test]
+fn a_slow_programs_late_answers_do_not_move_its_window() {
+    let p = &mut System;
+    let mut d = desktop();
+    d.surface_new(7, 300, 200, "Letter").expect("a window");
+    d.surface_limits(7, (200, 100), (1000, 500));
+    d.tick(1_000, p);
+    let (x, y) = corner(&d);
+    point(&mut d, x, y);
+    d.handle(Event::Button(true), p);
+    point(&mut d, x + 20.0, y);
+    assert_eq!(asked(&mut d), [(320, 200)]);
+    // A second later the pointer is somewhere else, and there is no answer yet: it is asked again, and once more.
+    point(&mut d, x + 60.0, y);
+    d.tick(2_000, p);
+    assert_eq!(asked(&mut d), [(360, 200)]);
+    point(&mut d, x + 80.0, y);
+    d.tick(3_000, p);
+    assert_eq!(asked(&mut d), [(380, 200)]);
+    d.handle(Event::Button(false), p);
+    // Now it gets to them, one after the other: the window stays where the person left it.
+    for w in [320, 360, 380] {
+        assert!(d.surface_resize(7, w, 200).is_some());
+        assert_eq!((inside(&d), asked(&mut d)), ((380, 200), vec![]), "{w}");
+    }
+    d.tick(5_000, p);
+    // One of its own later on takes the window along again.
+    d.surface_resize(7, 320, 200);
+    assert_eq!(inside(&d), (320, 200));
+}
+
+#[test]
 fn a_programs_window_takes_other_titles() {
     let mut d = desktop();
     d.surface_new(7, 300, 200, "Letter").expect("a window");

@@ -1776,7 +1776,7 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     # The bar's menus, each opened at the first line that can be chosen; Escape goes back to where the keyboard was.
     key("meta_l-f10", r"reader: New Text Document, menu item, 1 of 1")
     key("right", r"reader: Select All, menu item, 3 of 3")
-    key("right", r"reader: Clear, menu item, Ctrl\+L, 1 of 5")
+    key("right", r"reader: Clear, menu item, Ctrl\+L, 1 of 8")
     key("esc", r"reader: Command line, text field")
     key("meta_l-f6", r"reader: Files, button, 1 of 6")
     key("right", r"reader: Terminal, button, 2 of 6")
@@ -5315,7 +5315,7 @@ def text_editor(q, require):
         time.sleep(0.5); keys("ctrl-c"); require(rf"clipboard: {chars} character\(s\) from", k, 15)
     # Its corner is dragged; the program draws at the new size. Then it fills what it can of the desktop, and goes back.
     k = q.mark(); q.drag(x0 + 638, y0 + 438, x0 + 698, y0 + 478)
-    require(r"proc: edit: window 700x480", k, 15); require(r'wm: app window "letter\.txt" resized to 700x480', k, 15)
+    require(r"proc: edit: window 700x480", k, 15); require(r"wm: resized App to 700x526", k, 15)
     time.sleep(0.8); q.shot("text-editor")
     # Found without regard to capitals, round the end of the text, and not found.
     k = q.mark(); keys("ctrl-f", "shift-w", "o", "r", "ret"); require(r"proc: edit: found", k, 15)

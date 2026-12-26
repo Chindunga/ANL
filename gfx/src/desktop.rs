@@ -253,6 +253,8 @@ struct Client { slot: u8, id: u32, title: String, w: usize, h: usize, px: Vec<u3
     limits: Option<((usize, usize), (usize, usize))>,
     /// The size its program was asked for (`SURF_EV_SIZE`) and has not taken yet, and when it was asked.
     asked: Option<(usize, usize, u64)>,
+    /// Sizes it was asked for before that, while the person went on making the window larger or smaller: it may still answer them.
+    overdue: Vec<(usize, usize)>,
     /// Its own menus for the bar (`SURF_MENUS`), and how often they changed.
     menus: Vec<crate::progmenu::ProgMenu>,
     menus_n: u32 }
@@ -597,6 +599,8 @@ pub const IDLE_LOCK_MS: u64 = 5 * 60 * 1000;
 pub const CLIP_TTL_MS: u64 = 10 * 60 * 1000;
 /// How often an open Software window looks at what the update server brought.
 const SOFT_LOOK_MS: u64 = 1_000;
+/// Sizes a slow program may still answer, at most.
+const OVERDUE_MAX: usize = 8;
 /// How often a backup or a restore that goes on is asked how far it is.
 const BACKUP_LOOK_MS: u64 = 400;
 
@@ -1223,7 +1227,7 @@ impl Desktop {
         let title = clean_title(title);
         let px = alloc::vec![0x00F4_F4F4u32; w * h];
         let addr = px.as_ptr() as u64;
-        self.clients.push(Client { slot, id, title: title.clone(), w, h, px, commits: 0, access: Vec::new(), limits: None, asked: None, menus: Vec::new(), menus_n: 0 });
+        self.clients.push(Client { slot, id, title: title.clone(), w, h, px, commits: 0, access: Vec::new(), limits: None, asked: None, overdue: Vec::new(), menus: Vec::new(), menus_n: 0 });
         let app = App::Client(slot);
         let r = self.default_rect(app);
         let before = self.wins.iter().rposition(|w| !w.min);
@@ -1258,7 +1262,10 @@ impl Desktop {
         // What the window shows until the program draws it again.
         let cols = w.min(c.w);
         for y in 0..h.min(c.h) { px[y * w..y * w + cols].copy_from_slice(&c.px[y * c.w..y * c.w + cols]); }
-        let asked = c.asked.take().is_some_and(|(aw, ah, _)| (aw, ah) == (w, h));
+        // An answer to an older question says nothing about the last one.
+        let old = c.overdue.iter().position(|&s| s == (w, h));
+        if let Some(k) = old { c.overdue.drain(..=k); }
+        let asked = old.is_some() || c.asked.take().is_some_and(|(aw, ah, _)| (aw, ah) == (w, h));
         c.w = w; c.h = h;
         c.px = px;
         let (addr, slot, title) = (c.px.as_ptr() as u64, c.slot, c.title.clone());
@@ -1333,10 +1340,19 @@ impl Desktop {
     /// if one did.
     fn unanswered_sizes(&mut self) -> bool {
         let now = self.now;
-        let late: Vec<(u8, usize, usize)> = self.clients.iter_mut().filter(|c| c.asked.is_some_and(|a| now >= a.2 + SURF_SIZE_WAIT_MS)).map(|c| { c.asked = None; (c.slot, c.w, c.h) }).collect();
-        for &(slot, w, h) in &late {
+        let late: Vec<(u8, usize, usize, (usize, usize))> = self.clients.iter_mut().filter_map(|c| {
+            let a = c.asked.take_if(|a| now >= a.2 + SURF_SIZE_WAIT_MS)?;
+            Some((c.slot, c.w, c.h, (a.0, a.1)))
+        }).collect();
+        for &(slot, w, h, a) in &late {
             let app = App::Client(slot);
-            if self.resize.is_some_and(|r| r.0 == app) { self.ask_size(slot); continue; }
+            if self.resize.is_some_and(|r| r.0 == app) {
+                // It is slow, and the pointer is somewhere else by now.
+                if let Some(c) = self.clients.iter_mut().find(|c| c.slot == slot) { if c.overdue.len() < OVERDUE_MAX { c.overdue.push(a); } }
+                self.ask_size(slot);
+                continue;
+            }
+            if let Some(c) = self.clients.iter_mut().find(|c| c.slot == slot) { c.overdue.clear(); }
             let Some(i) = self.idx(app) else { continue };
             self.trace.push(format!("wm: app window {} stays {}x{} (its program took no other size)", slot, w, h));
             let before = self.win_extent(i);

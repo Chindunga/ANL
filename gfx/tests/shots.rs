@@ -93,6 +93,7 @@ impl T {
 fn the_whole_screen_and_nothing_but_it() {
     let mut t = T::new();
     t.d.ensure_open(App::Settings, &mut t.p);
+    t.d.navigate("/System", &mut t.p);
     t.wait(2_000);
     let want = t.screen();
     // The pointer is in the middle of it, and not in the picture.
