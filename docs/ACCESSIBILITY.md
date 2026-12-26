@@ -138,7 +138,10 @@ These parts work without a pointer:
 - **Escape:** closes Settings, Notes and Files (in Files, the first Escape clears the selection).
 - **Files:** Home and End jump to the first and last item, and what is chosen is scrolled into view. Page Up and Page
   Down scroll by a page. A letter goes to the next item that begins with it.
-  - Ctrl+N makes a folder, F2 gives another name, Delete deletes after a question; Ctrl+C, Ctrl+X and Ctrl+V copy and move.
+  - Ctrl+N makes a folder, F2 gives another name; Ctrl+C, Ctrl+X and Ctrl+V copy and move. Delete puts things into the
+    trash can, Shift+Delete deletes for good after a question. Put Back and Empty Trash are in the File menu.
+  - Shift with an arrow, Home or End chooses several items, Ctrl+A all. The screen reader says how many are chosen, and each
+    item in the list says whether it is.
     In the sheets, Tab goes from the name to the buttons.
   - The Stop button of a long copy has how far it is as its value, and the screen reader says how it ended.
 - **Notes:** Home and End go to the first and last page, Page Up and Page Down by a page.

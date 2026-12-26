@@ -8,13 +8,16 @@ use aurora_gfx::theme::RAIL_W;
 use aurora_gfx::{apps, App, Desktop, Event, Key};
 use std::collections::BTreeMap;
 
-/// A small file system. Work on names with "big" in them goes on for some questions about it.
-struct Disk { all: BTreeMap<String, bool>, late: Option<(FileDo, String, String)>, left: usize, stopped: bool, fails: &'static str }
+const BIN: &str = "/home/alice/Library/Trash";
+
+/// A small file system. Work on names with "big" in them goes on for some questions about it. Those with "system" in them are
+/// not the person's.
+struct Disk { all: BTreeMap<String, bool>, was: BTreeMap<String, String>, user: &'static str, late: Option<(FileDo, String, String)>, left: usize, stopped: bool, fails: &'static str }
 impl Disk {
     fn new() -> Disk {
         let all = ["/", "/home", "/home/alice", "/home/alice/Documents", "/home/alice/Trip", "/home/alice/Trip/in", "/media", "/media/stick"].map(|d| (d.to_string(), true)).into_iter()
             .chain(["/home/alice/letter.txt", "/home/alice/big.bin", "/home/alice/Trip/a.txt"].map(|f| (f.to_string(), false))).collect();
-        Disk { all, late: None, left: 0, stopped: false, fails: "" }
+        Disk { all, was: BTreeMap::new(), user: "alice", late: None, left: 0, stopped: false, fails: "" }
     }
     fn has(&self, p: &str) -> bool { self.all.contains_key(p) }
     fn done(&mut self, what: FileDo, from: &str, to: &str) {
@@ -26,7 +29,7 @@ impl Disk {
     }
 }
 impl Provider for Disk {
-    fn user_name(&self) -> String { "alice".into() }
+    fn user_name(&self) -> String { self.user.into() }
     fn is_admin(&self) -> bool { false }
     fn home(&self) -> String { "/home/alice".into() }
     fn prompt(&self) -> String { "$".into() }
@@ -47,6 +50,21 @@ impl Provider for Disk {
     fn file_do(&mut self, what: FileDo, path: &str, to: &str) -> Result<bool, String> {
         if what == FileDo::Folder { return if self.has(path) { Err("already exists".into()) } else { self.all.insert(path.into(), true); Ok(false) }; }
         if matches!(what, FileDo::Copy | FileDo::Move) && self.has(to) && path.to_lowercase() != to.to_lowercase() { return Err("there is something with that name already".into()); }
+        if path.contains("system") { return Err("access denied".into()); }
+        if what == FileDo::Trash {
+            self.all.insert("/home/alice/Library".into(), true);
+            self.all.insert(BIN.into(), true);
+            let name = path.rsplit('/').next().unwrap();
+            let at = (1..).map(|n| if n == 1 { format!("{BIN}/{name}") } else { format!("{BIN}/{name} {n}") }).find(|p| !self.has(p)).unwrap();
+            self.was.insert(at.clone(), path.into());
+            self.done(FileDo::Move, path, &at);
+            return Ok(false);
+        }
+        if what == FileDo::PutBack {
+            let Some(to) = self.was.remove(path) else { return Err("where it was is not known".into()) };
+            self.done(FileDo::Move, path, &to);
+            return Ok(false);
+        }
         if !path.contains("big") { self.done(what, path, to); return Ok(false); }
         self.late = Some((what, path.into(), to.into()));
         self.left = 3;
@@ -76,7 +94,7 @@ impl T {
     fn key(&mut self, k: Key) { self.d.handle(Event::Key(k), &mut self.p); self.d.render(); }
     fn typed(&mut self, t: &str) { for c in t.chars() { self.key(Key::Char(c)); } }
     fn tick(&mut self) { self.now += 400; self.d.tick(self.now, &mut self.p); }
-    fn choose(&mut self, name: &str) { self.d.files.sel = self.d.files.items.iter().position(|i| i.name == name); assert!(self.d.files.sel.is_some(), "{name}"); }
+    fn choose(&mut self, name: &str) { let i = self.d.files.items.iter().position(|i| i.name == name); self.d.files.choose(i); assert!(self.d.files.sel.is_some(), "{name}"); }
     fn chosen(&self) -> &str { self.d.files.sel.map_or("", |i| self.d.files.items[i].name.as_str()) }
     fn at(&mut self, x: f32, y: f32) { self.d.handle(Event::Pointer { x: x as i32, y: y as i32 }, &mut self.p); }
     fn button(&mut self, down: bool) { self.d.handle(Event::Button(down), &mut self.p); }
@@ -88,6 +106,16 @@ impl T {
         let g = apps::files_layout(&f.items, r.w, r.h, f.scroll);
         let s = g.slots.iter().find(|s| f.items[s.item].name == name).unwrap();
         (r.x + s.x + s.w * 0.5, r.y + s.y + s.h * 0.5)
+    }
+    fn names(&self) -> Vec<&str> { self.d.files.chosen().into_iter().map(|i| self.d.files.items[i].name.as_str()).collect() }
+    /// A click with keys held.
+    fn click_with(&mut self, name: &str, ctrl: bool, shift: bool) {
+        let (x, y) = self.spot(name);
+        self.at(x, y);
+        self.d.handle(Event::With { ctrl, shift }, &mut self.p);
+        self.button(true);
+        self.button(false);
+        self.d.render();
     }
     fn toast(&self) -> String { self.d.toast.as_ref().map(|t| format!("{}: {}", t.title, t.body)).unwrap_or_default() }
 }
@@ -140,27 +168,204 @@ fn folders_and_names() {
 }
 
 #[test]
-fn nothing_is_deleted_without_asking() {
+fn nothing_is_deleted_for_good_without_asking() {
     let mut t = T::new();
-    t.key(Key::Delete);
+    t.key(Key::Erase);
     assert!(t.d.asking.is_none(), "nothing is chosen");
     t.choose("Trip");
-    t.key(Key::Delete);
+    t.key(Key::Erase);
     assert!(t.d.a11y_tree().children.last().unwrap().name.contains("“Trip” and everything in it? This can’t be undone."));
     // One key more does nothing yet.
     t.key(Key::Enter);
     assert!(t.d.asking.is_none() && t.p.has("/home/alice/Trip"));
-    t.key(Key::Delete);
+    t.key(Key::Erase);
     t.key(Key::Tab);
     assert_eq!(t.d.asking.as_ref().unwrap().at, Stop::Go);
     t.key(Key::Enter);
     assert!(!t.p.has("/home/alice/Trip") && !t.p.has("/home/alice/Trip/a.txt") && t.d.files.sel.is_none() && t.d.files.items.iter().all(|i| i.name != "Trip"));
     // By pointer.
     t.choose("letter.txt");
-    t.key(Key::Delete);
+    t.key(Key::Erase);
     let (_, go) = filesheet::buttons(1280.0, 800.0);
     t.click(go.x + 20.0, go.y + 10.0);
     assert!(!t.p.has("/home/alice/letter.txt"));
+}
+
+#[test]
+fn deleted_things_wait_in_the_trash() {
+    let mut t = T::new();
+    let trash = |t: &mut T| t.d.navigate(BIN, &mut t.p);
+    // There is no such folder yet: it is empty, and nothing is wrong.
+    trash(&mut t);
+    assert!(t.d.files.error.is_none() && t.d.files.items.is_empty());
+    let count = |t: &T| { let r = t.window(); t.d.files.rail_counts[apps::rail_rows(&t.d.files.devices, r.h).iter().position(|r| r.name == "Trash").unwrap()] };
+    assert_eq!(count(&t), Some(0));
+    t.d.navigate("/home/alice", &mut t.p);
+    t.choose("Trip");
+    t.key(Key::Delete);
+    assert!(t.d.asking.is_none() && !t.p.has("/home/alice/Trip") && t.p.has(&format!("{BIN}/Trip/a.txt")) && count(&t) == Some(1));
+    // Dropped on it is the same.
+    let (r, letter) = (t.window(), t.spot("letter.txt"));
+    let row = apps::rail_rows(&t.d.files.devices, r.h).into_iter().find(|r| r.name == "Trash").unwrap().rect();
+    t.at(letter.0, letter.1);
+    t.button(true);
+    t.at(r.x + row.x + 20.0, r.y + row.y + 5.0);
+    t.button(false);
+    assert!(t.p.has(&format!("{BIN}/letter.txt")) && !t.p.has("/home/alice/letter.txt"));
+    // From there back; or, after the question, for good.
+    trash(&mut t);
+    assert_eq!(apps::crumbs(BIN, "/home/alice", &t.d.files.devices), [("Trash".to_string(), BIN.to_string())]);
+    t.key(Key::Ctrl('n'));
+    assert!(t.d.asking.is_none(), "no new folders in there");
+    t.choose("Trip");
+    t.key(Key::FocusMenus);
+    let items: Vec<&str> = t.d.menu.as_ref().unwrap().items.iter().map(|i| i.name).collect();
+    assert_eq!(items, ["New Text Document", "New Folder\u{2026}", "Open", "Rename\u{2026}", "Print\u{2026}", "Put Back", "Delete\u{2026}", "Empty Trash\u{2026}"]);
+    t.key(Key::Char('p'));
+    if t.d.menu.is_some() { t.key(Key::Char('p')); }
+    if t.d.menu.is_some() { t.key(Key::Enter); }
+    assert!(t.p.has("/home/alice/Trip/a.txt") && !t.p.has(&format!("{BIN}/Trip")), "{:?}", t.d.trace);
+    t.choose("letter.txt");
+    t.key(Key::Delete);
+    assert!(t.d.asking.as_ref().unwrap().question().contains("letter.txt"));
+    t.key(Key::Escape);
+    t.d.navigate("/home/alice", &mut t.p);
+    t.choose("big.bin");
+    t.key(Key::Delete);
+    trash(&mut t);
+    t.key(Key::FocusMenus);
+    t.key(Key::Up);
+    t.key(Key::Enter);
+    assert_eq!(t.d.asking.as_ref().unwrap().question(), "Delete everything in the Trash?");
+    t.key(Key::Tab);
+    t.key(Key::Enter);
+    // (The big one takes a while, the other waits for it.)
+    assert!(t.d.files.work.as_ref().is_some_and(|k| k.text == "Deleting big.bin (1/2)"));
+    for _ in 0..4 { t.tick(); }
+    assert!(t.d.files.work.is_none() && t.d.files.items.is_empty() && t.p.has(BIN));
+    // What the can does not take, and what another disk has, is asked about.
+    t.p.all.insert("/home/alice/system.txt".into(), false);
+    t.d.navigate("/home/alice", &mut t.p);
+    t.choose("system.txt");
+    t.key(Key::Delete);
+    assert_eq!(t.d.asking.as_ref().map(|s| (s.msg.as_str(), s.old.as_str())), Some(("access denied", "system.txt")));
+    t.key(Key::Escape);
+    t.p.all.insert("/media/stick/old.txt".into(), false);
+    t.d.navigate("/media/stick", &mut t.p);
+    t.choose("old.txt");
+    t.key(Key::Delete);
+    assert!(t.d.asking.is_some() && t.p.has("/media/stick/old.txt"));
+}
+
+#[test]
+fn several_at_once() {
+    let mut t = T::new();
+    // By the keyboard: from the first on, as they stand in the window (folders, then files).
+    t.key(Key::Home);
+    t.key(Key::Right.with_shift(true));
+    assert_eq!(t.names(), ["Documents", "Trip"]);
+    t.key(Key::Down.with_shift(true));
+    assert_eq!(t.names(), ["Documents", "Trip", "big.bin"]);
+    t.key(Key::Up.with_shift(true));
+    assert_eq!(t.names().len(), 1 + (t.chosen() == "Trip") as usize);
+    let tree = t.d.a11y_tree();
+    assert_eq!(tree.count_focused(), 1);
+    t.key(Key::Ctrl('a'));
+    assert_eq!(t.names().len(), 4);
+    assert!(t.d.a11y_tree().messages().iter().any(|n| n.name == "4 of 4 items chosen"));
+    t.key(Key::Rename);
+    // One name for all of them there is not, and nothing to print.
+    assert!(t.d.asking.is_none() && t.d.files.printable().is_none());
+    // By the pointer: with Ctrl one more or less, with Shift all up to there; without, that one alone.
+    t.click_with("Trip", false, false);
+    assert_eq!(t.names(), ["Trip"]);
+    t.click_with("letter.txt", true, false);
+    t.click_with("Documents", true, false);
+    t.click_with("Trip", true, false);
+    assert_eq!(t.names(), ["Documents", "letter.txt"]);
+    t.click_with("letter.txt", false, false);
+    t.click_with("Documents", false, true);
+    assert_eq!(t.names().len(), 4);
+    // A click on one of several chooses it alone, and does not open it; the next click does.
+    t.click_with("letter.txt", false, false);
+    assert_eq!((t.names(), t.d.wins.iter().any(|w| w.app == App::Notes)), (vec!["letter.txt"], false));
+    t.click_with("letter.txt", false, false);
+    assert!(t.d.wins.iter().any(|w| w.app == App::Notes));
+    t.d.close(App::Notes);
+    // Copied beside themselves, each gets a name of its own, and the copies are chosen.
+    t.p.all.insert("/home/alice/letter copy.txt".into(), false);
+    t.d.navigate("/home/alice", &mut t.p);
+    t.choose("letter.txt");
+    t.click_with("letter copy.txt", true, false);
+    t.key(Key::Ctrl('c'));
+    t.key(Key::Ctrl('v'));
+    assert_eq!(t.names(), ["letter copy 2.txt", "letter copy 3.txt"]);
+    // Moved by dragging one of them; what is taken there is said, and the others go.
+    t.p.all.insert("/home/alice/Documents/letter copy 2.txt".into(), false);
+    let (from, to) = (t.spot("letter copy 3.txt"), t.spot("Documents"));
+    t.at(from.0, from.1);
+    t.button(true);
+    t.at(to.0, to.1);
+    t.button(false);
+    assert!(t.p.has("/home/alice/Documents/letter copy 3.txt") && t.p.has("/home/alice/letter copy 2.txt") && !t.p.has("/home/alice/letter copy 3.txt"));
+    assert_eq!(t.toast(), "Not moved: letter copy 2.txt: there is something with that name already");
+    // Into the trash together, after which nothing is chosen.
+    t.key(Key::Ctrl('a'));
+    t.click_with("Documents", true, false);
+    t.click_with("big.bin", true, false);
+    t.key(Key::Delete);
+    assert_eq!(t.d.files.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["Documents", "Library", "big.bin"]);
+    assert!(t.names().is_empty());
+    // For good: how many.
+    t.key(Key::Ctrl('a'));
+    t.key(Key::Erase);
+    assert_eq!(t.d.asking.as_ref().unwrap().question(), "Delete 3 items and everything in them?");
+}
+
+#[test]
+fn many_go_on_behind_the_lock_and_can_be_stopped() {
+    let mut t = T::new();
+    for i in 0..40 { t.p.all.insert(format!("/home/alice/Documents/f{i:02}.txt"), false); }
+    for i in 0..3 { t.p.all.insert(format!("/home/alice/Documents/big{i}.bin"), false); }
+    t.d.navigate("/home/alice/Documents", &mut t.p);
+    t.key(Key::Ctrl('a'));
+    t.key(Key::Ctrl('c'));
+    t.d.navigate("/media/stick", &mut t.p);
+    t.key(Key::Ctrl('v'));
+    // The three that take long come first; the desktop has a picture between them and the many short ones.
+    let there = |t: &T| t.p.all.keys().filter(|p| p.starts_with("/media/stick/")).count();
+    assert_eq!(there(&t), 0);
+    t.d.lock("test", &mut t.p);
+    for _ in 0..13 { t.tick(); }
+    assert!(there(&t) > 3 && there(&t) < 43 && t.d.files.work.is_some() && t.d.next_wake() <= t.now, "{}", there(&t));
+    for _ in 0..3 { t.tick(); }
+    assert_eq!((there(&t), t.d.files.work.is_none()), (43, true));
+    // What was done is not on the sign-in screen.
+    assert!(t.d.toast.is_none() && t.d.trace.iter().any(|l| l == "toast: kept quiet (screen locked): Copied"));
+    t.d.locked = None;
+    // Stopped: those that are done stay, the rest is not begun.
+    t.d.navigate("/home/alice/Documents", &mut t.p);
+    t.key(Key::Ctrl('a'));
+    t.key(Key::Ctrl('c'));
+    t.d.navigate("/home/alice/Trip/in", &mut t.p);
+    t.key(Key::Ctrl('v'));
+    for _ in 0..4 { t.tick(); }
+    let (r, s) = (t.window(), apps::files_stop(t.window().w, t.window().h));
+    t.click(r.x + s.x + 10.0, r.y + s.y + 10.0);
+    t.tick();
+    assert!(t.d.files.work.is_none() && t.p.has("/home/alice/Trip/in/big0.bin") && !t.p.has("/home/alice/Trip/in/f00.txt"));
+    // Somebody else who signs in has none of it done in their name.
+    t.p.fails = "";
+    t.d.navigate("/home/alice/Trip", &mut t.p);
+    t.d.navigate("/home/alice/Documents", &mut t.p);
+    t.key(Key::Ctrl('a'));
+    t.key(Key::Ctrl('c'));
+    t.d.navigate("/home/alice/Trip", &mut t.p);
+    t.key(Key::Ctrl('v'));
+    let n = t.p.all.len();
+    t.p.user = "bob";
+    for _ in 0..9 { t.tick(); }
+    assert_eq!(t.p.all.len(), n);
 }
 
 #[test]
@@ -182,10 +387,10 @@ fn copies_and_moves_go_on_beside_the_desktop() {
     t.d.navigate("/home/alice", &mut t.p);
     t.choose("letter.txt");
     t.key(Key::Ctrl('x'));
-    assert_eq!(t.d.files.cut.as_deref(), Some("/home/alice/letter.txt"));
+    assert_eq!(t.d.files.cut, ["/home/alice/letter.txt"]);
     t.d.navigate("/home/alice/Documents", &mut t.p);
     t.key(Key::Ctrl('v'));
-    assert!(t.p.has("/home/alice/Documents/letter.txt") && !t.p.has("/home/alice/letter.txt") && t.d.files.cut.is_none() && t.chosen() == "letter.txt");
+    assert!(t.p.has("/home/alice/Documents/letter.txt") && !t.p.has("/home/alice/letter.txt") && t.d.files.cut.is_empty() && t.chosen() == "letter.txt");
     t.key(Key::Ctrl('v'));
     assert_eq!(t.p.all.keys().filter(|p| p.starts_with("/home/alice/Documents/")).count(), 1);
     // One that takes long: how far it is, and what else is done meanwhile.
@@ -263,15 +468,15 @@ fn dragged_onto_a_folder_or_a_place() {
     let (trip, big) = (t.spot("Trip"), t.spot("big.bin"));
     let n = t.p.all.len();
     assert!(drag(&mut t, big, (big.0 - 60.0, big.1)).is_none());
-    t.d.files.sel = None;
+    t.d.files.choose(None);
     drag(&mut t, trip, (trip.0 + 20.0, trip.1));
-    t.d.files.sel = None;
+    t.d.files.choose(None);
     let out = (r.x + r.w - 30.0, r.y + r.h + 60.0);
     drag(&mut t, big, out);
     assert_eq!(t.p.all.len(), n);
     // What has the name already is not overwritten.
     t.p.all.insert("/home/alice/Documents/big.bin".into(), false);
-    t.d.files.sel = None;
+    t.d.files.choose(None);
     let docs = t.spot("Documents");
     drag(&mut t, big, docs);
     assert_eq!(t.toast(), "Not moved: there is something with that name already");

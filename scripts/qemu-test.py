@@ -3709,7 +3709,7 @@ def backup_smoke():
         q.move(1193, 619); time.sleep(0.6); n = q.mark(); q.mon("sendkey ctrl-v", 0.15); q.mon("mouse_button 1", 0.1); q.mon("mouse_button 0", 0.1); require(r"files: copy FILM\.BIN: stopped", n, 30)
         n = q.mark(); q.mon("sendkey ctrl-v", 0.1); require(r"files: copying FILM\.BIN", n, 15); q.shot("files-copying"); require(r"files: copy FILM\.BIN: done", n, 60)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n, 10); q.run('sum "/public/FILM copy.BIN"', r"out: [^\n]*" + film_sum, 120)
-        n = q.mark(); q.run("open files"); require(r"wm: focus Files", n, 10); q.mon("sendkey delete", 0.3); q.mon("sendkey tab", 0.3); q.mon("sendkey ret", 0.3); require(r"files: delete FILM copy\.BIN: done", n, 20)
+        n = q.mark(); q.run("open files"); require(r"wm: focus Files", n, 10); q.mon("sendkey shift-delete", 0.3); q.mon("sendkey tab", 0.3); q.mon("sendkey ret", 0.3); require(r"files: delete FILM copy\.BIN: done", n, 20)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n, 10); q.run("shut files")
         q.run("drop /media/aurora-data/film.bin")
         q.run("put /public/codes.txt four numbers", r"out: wrote"); q.run("label /public/codes.txt secret", r"out: [^\n]*labelled secret")
@@ -5488,7 +5488,8 @@ def menu_bar(q, require):
 
 
 def files_work(q, require):
-    """Files by keyboard: a folder is made, given another name, copied, moved and deleted, the last only after a question."""
+    """Files by keyboard: a folder is made, given another name, copied, moved, put into the trash and back, and with another
+    one deleted for good, that only after a question."""
     def keys(*ks):
         for k in ks: q.mon(f"sendkey {k}", 0.3)
     k = q.mark(); q.click(363, 721); require(r"focus=Files", k, 15); time.sleep(0.5)
@@ -5499,12 +5500,28 @@ def files_work(q, require):
     # The copy is chosen now: into the first one with it.
     k = q.mark(); keys("ctrl-x", "r"); require(r"files: select Reise(?=\s)", k, 15); keys("ret"); require(r"files: /home/alice/Reise \(0 item", k, 15)
     keys("ctrl-v"); require(r"files: move Reise copy: done", k, 15); keys("backspace"); require(r"files: /home/alice \(", k, 15)
-    # Enter alone does not delete.
+    # Delete puts it into the trash can without a question; from there it comes back.
+    k = q.mark(); keys("r", "delete"); require(r"files: trash Reise: done", k, 15)
+    q.click(510, 390); require(r"files: /home/alice/Library/Trash \(1 item", k, 15); q.shot("files-trash")
+    k = q.mark(); keys("r", "meta_l-f10", "p", "ret"); require(r"files: put back Reise: done", k, 15); keys("backspace")
+    q.click(510, 278); require(r"files: /home/alice \(", k, 15)
+    # Several: with Shift from the keyboard, and with Ctrl held while the pointer presses (on what is first there).
+    k = q.mark(); keys("ctrl-n"); require(r"files: asks \(Folder\)", k, 15); q.type("Rom"); require(r"files: new folder Rom: done", k, 15)
+    k = q.mark(); keys("shift-left"); require(r"files: 2 chosen", k, 15)
+    for n in (3, 2):
+        q.move(748, 306); time.sleep(0.5); k = q.mark(); q.mon("sendkey ctrl 1500", 0.4); q.mon("mouse_button 1", 0.1); q.mon("mouse_button 0", 1.6); require(rf"files: {n} chosen", k, 15)
+        q.shot(f"files-chosen-{n}")
+    k = q.mark(); keys("delete"); require(r"files: trash Reise: done", k, 15); require(r"files: trash Rom: done", k, 15)
+    if re.search(r"files: asks", log()[k:]): failures.append("files: the trash can asks")
+    # For good only after a question, and Enter alone does not do it.
+    q.click(510, 390); require(r"files: /home/alice/Library/Trash \(2 item", k, 15)
     k = q.mark(); keys("r", "delete"); require(r"files: asks \(Delete\)", k, 15); q.shot("files-delete"); keys("ret")
-    keys("delete", "tab", "ret"); require(r"files: delete Reise: done", k, 15)
-    if len(re.findall(r"files: deleting", log()[k:])) != 1: failures.append("files: deleted without the question")
-    n = q.mark(); q.click(100, 300); q.run("look ~"); time.sleep(1)
-    if "Reise" in re.sub(r"files: [^\n]*", "", log()[n:]): failures.append("files: the folder is still there")
+    keys("meta_l-f10", "up", "ret"); require(r"files: asks \(Empty\)", k, 15); q.shot("files-empty"); keys("tab", "ret")
+    require(r"files: delete Reise: done", k, 15); require(r"files: delete Rom: done", k, 15)
+    if len(re.findall(r"files: deleting", log()[k:])) != 2: failures.append("files: deleted without the question")
+    q.click(510, 278); require(r"files: /home/alice \(", k, 15)
+    n = q.mark(); q.click(100, 300); q.run("look ~"); q.run("look ~/Library/Trash"); time.sleep(1)
+    if re.search(r"Reise|Rom\b", re.sub(r"files: [^\n]*", "", log()[n:])): failures.append("files: the folders are still there")
 
 
 def terminal_select(q, require):

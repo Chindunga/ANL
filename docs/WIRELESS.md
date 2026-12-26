@@ -90,7 +90,7 @@ row with its security. Trace lines start `wifi page:`.
 **The bar's signal icon** shows the state: faint bars while not connected, and one to three lit bars by signal
 (-55 dBm and better three, -70 and better two) while connected. Every 3 s the kernel asks netd for the status,
 only when the radio can be in use (a network remembered, or a join since boot), and sends a change to the
-desktop (`NetState`, deskipc version 9), which damages only the icon. The menu and Settings update it at once
+desktop (`NetState`, since deskipc version 9), which damages only the icon. The menu and Settings update it at once
 from what they learn; after any join, leave, scan or forget through the kernel, the next check sends the state
 even if it looks unchanged, so the two never disagree for longer than one check. The trace line is `bar: wifi connected, N bar(s)` or `bar: wifi not connected`.
 

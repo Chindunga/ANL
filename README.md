@@ -326,8 +326,9 @@ For native console programs, see the [versioned console ABI](docs/NATIVE-CONSOLE
 - Ctrl+E (or Edit in the title bar) opens the document in Notes in the [Text Editor](docs/TEXT-EDITOR.md), which can
   also be started from Files, Find, or with `run edit <file>`.
 - Files makes folders (Ctrl+N), gives other names (F2), copies and moves (Ctrl+C, Ctrl+X and Ctrl+V, or dragging onto a
-  folder or a place at the side) and deletes (Delete, after a question, for good). A long copy shows how far it is and
-  has a Stop button.
+  folder or a place at the side). Delete puts things into the Trash, from where File > Put Back returns them;
+  Shift+Delete deletes for good, after a question. Shift or Ctrl with a click, Shift with the arrows and Ctrl+A choose
+  several. A long copy shows how far it is and has a Stop button.
 - Ctrl+P (or Print in the title bar) prints the file chosen in Files or open in
   Notes: pick a printer with Up and Down, then Enter.
 - Super+L, clicking your avatar in the bar, `away` (alias `xlock`), waking from

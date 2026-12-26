@@ -129,7 +129,12 @@ impl Desk {
             if wheel != 0 && (to != (self.px, self.py) || b != self.button) { self.pointer(con, &mut moved, Some(Event::Wheel(core::mem::take(&mut wheel)))); }
             moved |= to != (self.px, self.py);
             (self.px, self.py) = to;
-            if b != self.button { self.button = b; self.pointer(con, &mut moved, Some(Event::Button(b))); }
+            if b != self.button {
+                self.button = b;
+                let (ctrl, shift) = keyboard::ctrl_shift();
+                if b && (ctrl || shift) { self.pointer(con, &mut moved, Some(Event::With { ctrl, shift })); }
+                self.pointer(con, &mut moved, Some(Event::Button(b)));
+            }
             wheel += m.wheel as i32;
         }
         self.pointer(con, &mut moved, (wheel != 0).then_some(Event::Wheel(wheel)));

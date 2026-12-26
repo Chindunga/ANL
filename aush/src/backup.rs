@@ -135,9 +135,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let (store, i) = self.open_store()?;
         let now = self.host.epoch();
         self.backup.tried = now;
+        // What people have deleted is in the backups from before that.
+        let bins: Vec<String> = self.accounts.iter().map(|a| aurora_gfx::apps::expand(aurora_gfx::provider::TRASH, a.home.trim_end_matches('/'))).collect();
+        let skip: Vec<&str> = SKIP.iter().copied().chain(bins.iter().map(|b| b.as_str())).collect();
         let vfs::Vfs { root, mounts, .. } = &mut self.fs;
         let mount = mounts[i].number();
-        match Making::begin(&store, root, &mut *mounts[i].vol, now, SKIP) {
+        match Making::begin(&store, root, &mut *mounts[i].vol, now, &skip) {
             Ok(making) => Ok(Work::Backup(Box::new(Running { store, mount, making }))),
             Err(e) => { self.backup.status = format!("backup failed: {}", e.as_str()); Err(self.backup.status.clone()) }
         }

@@ -413,7 +413,9 @@
 - A disk driver that hung is replaced by a new one. The disk controller could still have written to the old one's memory while others used it already. That memory now waits until the controller is confirmed stopped, and so does the new driver.
 - Disk controllers, network cards and USB controllers that the firmware left running are stopped before the kernel uses any memory. They kept their access until the drivers were set up.
 - Copying a long file, moving one to another disk, making a backup and restoring from one no longer hold up the desktop and other programs. Ctrl-C in the Terminal ends them, and nothing unfinished is left.
-- Files makes folders, renames, copies, cuts, pastes and deletes, from its menus, by keys and by dragging onto a folder or a place at the side. Long work shows how far it is and can be stopped. Nothing is written over, and deleting, which is for good, asks first.
+- Files makes folders, renames, copies, cuts, pastes and deletes, from its menus, by keys and by dragging onto a folder or a place at the side. Long work shows how far it is and can be stopped. Nothing is written over.
+- Files has a Trash. Delete puts things there without a question, Put Back in the File menu returns them to where they were, and Empty Trash or Shift+Delete deletes for good after one. Each account has its own. Backups and Find leave it out. Things on other disks are deleted for good, after the question.
+- Files works on several items at once: Shift or Ctrl with a click, Shift with the arrow keys, or Ctrl+A.
 - Desktop: the shadow of the window behind could stay too dark when a minimised window came back.
 - `drop <folder> all` deletes a folder with everything in it. `drop a b` deleted `a` alone without a word about `b`; now it deletes nothing and says how it is used.
 - Moving something to another disk that may not be deleted where it is made a copy there before it failed. It is refused at once now.

@@ -61,6 +61,12 @@ pub fn usb_report(new: &[(u8, u8)], report: &[u8; 8], out: &mut alloc::vec::Vec<
     }
 }
 
+/// Whether Ctrl and Shift are held, on either kind of keyboard (for a press of the pointer's button).
+pub fn ctrl_shift() -> (bool, bool) {
+    let bits = STATE.lock().bits | USB_MODIFIERS.load(Ordering::Relaxed);
+    (bits & 0x11 != 0, bits & 0x22 != 0)
+}
+
 /// The key that is still held and types again now.
 pub fn repeated() -> Option<Key> {
     let k = HELD.lock().due(now_ms(), chosen())?;

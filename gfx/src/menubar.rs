@@ -20,7 +20,7 @@ const NAME_MAX: f32 = 280.0;
 /// What an item does.
 #[derive(Clone, PartialEq)]
 pub enum Cmd {
-    NewText, File(crate::filesheet::Ask), Open, EditNotes, Print, Cut, Copy, Paste, SelectAll, CopyPath, CopyAll, Clear, Tasks(crate::task_manager::View), Dark, Zoom(i8),
+    NewText, File(crate::filesheet::Ask), Open, EditNotes, Print, Trash, PutBack, Cut, Copy, Paste, SelectAll, CopyPath, CopyAll, Clear, Tasks(crate::task_manager::View), Dark, Zoom(i8),
     Up, Folder(&'static str), App(App), Page(usize), Minimise, Maximise, Half(bool), Move, Size, Close, Next, Window(App), Find, Keys, Notifications, Wifi, Lock,
 }
 
@@ -135,7 +135,7 @@ impl Menu {
 }
 
 /// The keys Help lists, and what they do.
-pub const KEYS: [(&str, &str); 24] = [
+pub const KEYS: [(&str, &str); 26] = [
     ("Super+Space", "Find apps, files and folders"),
     ("Super+F10", "The menus on the bar"),
     ("Super+F6", "The shelf"),
@@ -154,6 +154,8 @@ pub const KEYS: [(&str, &str); 24] = [
     ("Super+=  Super+-  Super+0", "Magnify the screen: more, less, off"),
     ("Ctrl+X  Ctrl+C  Ctrl+V", "Cut, copy and paste in Files"),
     ("F2  Delete", "Rename or delete in Files"),
+    ("Shift+Delete", "Delete for good in Files"),
+    ("Shift+Arrow  Ctrl+A", "Choose several in Files, or all"),
     ("Ctrl+N", "New folder in Files"),
     ("Ctrl+P", "Print in Files and Notes"),
     ("Ctrl+E", "Edit in Text Editor"),

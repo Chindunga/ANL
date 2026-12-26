@@ -43,7 +43,7 @@ fn lib_dirs(home: &str) -> [String; 3] {
 }
 
 impl<D: BlockDevice, H: Host> Session<D, H> {
-    fn mkdirs(&mut self, c: &Cred, path: &str) -> Result<(), FsError> {
+    pub(crate) fn mkdirs(&mut self, c: &Cred, path: &str) -> Result<(), FsError> {
         let mut cur = String::new();
         for part in path.split('/').filter(|p| !p.is_empty()) {
             cur.push('/'); cur.push_str(part);

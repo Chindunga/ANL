@@ -26,8 +26,9 @@ pub const MAGIC: u32 = 0x4B53_4544; // "DESK"
 /// new buffer). 6: application services (`SurfaceNotify`, `ClipSet`, `ClipGet`, `Appearance`, `OpenFile`). 7:
 /// `AppCrashed`, `DropTake`, and the provider's `health` call. 8: GPU layers (`GpuLayers`; the outcome's `layer` and
 /// `layer_addr`, a dragged window lifted off the desktop for the display driver to blend over it). 9: `NetState`
-/// (the Wi-Fi state for the bar's signal icon).
-pub const VERSION: u32 = 9;
+/// (the Wi-Fi state for the bar's signal icon). 10: `Event::With` (Ctrl or Shift at the next press), `Key::Erase`, and the
+/// trash can's kinds of file work.
+pub const VERSION: u32 = 10;
 /// Messages from the kernel (the first byte; sender pid 0).
 pub const MSG_HELLO: u8 = 1;
 pub const MSG_WAKE: u8 = 2;

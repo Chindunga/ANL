@@ -75,6 +75,16 @@ pub fn home(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
     cv.fill_rrect(cx - s * 0.3, cy - s * 0.08, s * 0.6, s * 0.48, s * 0.08, c, a);
 }
 
+/// A trash can: the lid with its handle, and the body with two lines down it.
+pub fn bin(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
+    let line = (s * 0.09).max(0.8);
+    cv.line(cx - s * 0.4, cy - s * 0.3, cx + s * 0.4, cy - s * 0.3, line, c, a);
+    cv.line(cx - s * 0.13, cy - s * 0.43, cx + s * 0.13, cy - s * 0.43, line, c, a);
+    cv.fill_rrect(cx - s * 0.3, cy - s * 0.2, s * 0.6, s * 0.66, s * 0.12, c, a * 0.24);
+    cv.stroke_rrect(cx - s * 0.3, cy - s * 0.2, s * 0.6, s * 0.66, s * 0.12, line, c, a);
+    for x in [-0.1, 0.1] { cv.line(cx + s * x, cy - s * 0.02, cx + s * x, cy + s * 0.28, line * 0.8, c, a); }
+}
+
 pub fn disk(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
     let (x, y) = (cx - s * 0.46, cy - s * 0.36);
     cv.fill_rrect(x, y, s * 0.92, s * 0.72, s * 0.17, c, a * 0.24);

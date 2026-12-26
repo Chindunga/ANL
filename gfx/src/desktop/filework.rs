@@ -3,17 +3,21 @@
 use super::*;
 use crate::apps::FilesWork;
 use crate::filesheet::{self, Ask, Sheet, Stop};
-use crate::provider::FileDo;
+use crate::provider::{FileDo, TRASH};
 use crate::theme::tr;
 
 /// How often Files asks how far it is.
 const LOOK_MS: u64 = 300;
 
-/// What was copied or cut in Files, until it is put somewhere or something else is copied.
-pub(super) struct Carried { path: String, name: String, folder: bool, cut: bool }
+/// How many things that are done at once are done between two pictures.
+const AT_ONCE: usize = 16;
+
+/// What was copied or cut in Files, until it is put somewhere or something else is copied: paths, and whether each is a folder.
+pub(super) struct Carried { items: Vec<(String, bool)>, cut: bool }
 
 /// The volume a path is on.
 fn volume(p: &str) -> &str { p.strip_prefix("/media/").map_or("/", |r| r.split('/').next().unwrap_or(r)) }
+fn last(path: &str) -> &str { path.rsplit('/').next().unwrap_or("") }
 fn within(path: &str, folder: &str) -> bool { path == folder || path.strip_prefix(folder).is_some_and(|r| r.starts_with('/')) }
 
 /// `name`, or if that is taken "name copy", "name copy 2"...: of a file the ending stays the ending.
@@ -25,28 +29,55 @@ fn free_name(name: &str, folder: bool, taken: impl Fn(&str) -> bool) -> String {
     (1u32..).map(|n| if n == 1 { format!("{stem} copy{end}") } else { format!("{stem} copy {n}{end}") }).find(|n| !taken(n)).unwrap_or_default()
 }
 
+/// How it is called: while it goes on, in the log, when it failed, and when it is done.
+fn words(what: FileDo) -> (&'static str, &'static str, &'static str, &'static str) {
+    match what {
+        FileDo::Copy | FileDo::Folder => ("Copying", "copy", "Not copied", "Copied"),
+        FileDo::Move => ("Moving", "move", "Not moved", "Moved"),
+        FileDo::Remove => ("Deleting", "delete", "Not deleted", "Deleted"),
+        FileDo::Trash => ("Deleting", "trash", "Not deleted", "In the Trash"),
+        FileDo::PutBack => ("Putting back", "put back", "Not put back", "Put back"),
+    }
+}
+
 impl Desktop {
-    /// The path, name and kind of the item chosen in Files.
-    fn file_chosen(&self) -> Option<(String, String, bool)> { let it = self.files.items.get(self.files.sel?)?; Some((Self::join(&self.files.path, &it.name), it.name.clone(), it.folder)) }
+    /// The names of what is chosen in Files, and which are folders.
+    fn files_chosen(&self) -> Vec<(String, bool)> { self.files.chosen().into_iter().map(|i| &self.files.items[i]).map(|i| (i.name.clone(), i.folder)).collect() }
     /// Names are compared without regard to case: some volumes know no difference.
     fn file_taken(&self, name: &str) -> bool { let n = name.to_lowercase(); self.files.items.iter().any(|i| i.name.to_lowercase() == n) }
-    pub(super) fn files_can_paste(&self) -> bool { self.carried.is_some() && self.files.work.is_none() }
+    pub(super) fn files_can_paste(&self) -> bool { self.carried.is_some() && self.files.work.is_none() && !self.in_trash(&self.files.path) }
+
+    fn trash(&self) -> String { apps::expand(TRASH, &self.home) }
+    pub(super) fn in_trash(&self, path: &str) -> bool { within(path, &self.trash()) }
+    pub(super) fn trash_open(&self) -> bool { self.files.path == self.trash() }
+    /// Whether what is deleted in the open folder goes to the trash can: not on another disk, and not in the can itself.
+    pub(super) fn trash_takes(&self) -> bool { volume(&self.files.path) == "/" && !self.in_trash(&self.files.path) }
 
     /// Asks for a name, or whether to delete.
     pub(super) fn file_ask(&mut self, ask: Ask, p: &mut dyn Provider) -> Redraw {
         let dir = self.files.path.clone();
-        let sheet = match (ask, self.file_chosen()) {
-            (Ask::Folder, _) => { let name = free_name(tr("New Folder"), true, |n| self.file_taken(n)); Sheet::new(ask, &dir, "", true, &name) }
-            (Ask::Rename, Some((_, name, folder))) => Sheet::new(ask, &dir, &name, folder, &name),
-            (Ask::Delete, Some((_, name, folder))) => Sheet::new(ask, &dir, &name, folder, ""),
+        let mut chosen = self.files_chosen();
+        let sheet = match ask {
+            Ask::Folder if !self.in_trash(&dir) => { let name = free_name(tr("New Folder"), true, |n| self.file_taken(n)); Sheet::new(ask, &dir, "", true, &name) }
+            Ask::Rename if chosen.len() == 1 => { let (name, folder) = chosen.remove(0); Sheet::new(ask, &dir, &name, folder, &name) }
+            Ask::Delete if !chosen.is_empty() => { let folder = chosen[0].1; Sheet::deleting(ask, &dir, chosen.into_iter().map(|c| c.0).collect(), folder) }
+            Ask::Empty => {
+                let all: Vec<String> = p.list(&self.trash()).map(|v| v.into_iter().map(|i| i.name).collect()).unwrap_or_default();
+                if all.is_empty() { return Redraw::None; }
+                Sheet::deleting(ask, &self.trash(), all, true)
+            }
             _ => return Redraw::None,
         };
+        self.asks(sheet, p);
+        Redraw::Full
+    }
+    fn asks(&mut self, sheet: Sheet, p: &mut dyn Provider) {
+        let ask = sheet.ask;
         if self.wifi.is_some() { self.set_wifi(false, p); }
         if self.centre.open { self.set_centre(false); }
         self.trace.push(format!("files: asks ({:?})", ask));
         self.asking = Some(sheet);
         self.asking_changed();
-        Redraw::Full
     }
     fn asking_changed(&mut self) { self.present_rect(filesheet::extent(self.w as f32, self.h as f32)); }
     fn asking_close(&mut self) -> Redraw { if self.asking.take().is_some() { self.asking_changed(); } Redraw::Full }
@@ -70,7 +101,7 @@ impl Desktop {
                     Some(Some(Stop::Cancel)) => return self.asking_close(),
                 }
             }
-            Event::Held(_) | Event::Wheel(_) => return Redraw::None,
+            Event::Held(_) | Event::With { .. } | Event::Wheel(_) => return Redraw::None,
             Event::Key(Key::Lock) => { self.lock("Super+L", p); return Redraw::Full; }
             Event::Key(k) => match (k, s.at) {
                 (Key::Escape, _) | (Key::Enter | Key::Char(' '), Stop::Cancel) => return self.asking_close(),
@@ -90,7 +121,12 @@ impl Desktop {
         let Some(s) = self.asking.as_ref() else { return Redraw::None };
         let (ask, dir, old, name) = (s.ask, s.dir.clone(), s.old.clone(), s.name.clone());
         let done = match ask {
-            Ask::Delete => { self.asking_close(); self.file_begin(FileDo::Remove, &Self::join(&dir, &old), "", p); return Redraw::Full; }
+            Ask::Delete | Ask::Empty => {
+                let all = s.all.iter().map(|n| (Self::join(&dir, n), String::new())).collect();
+                self.asking_close();
+                self.files_do(FileDo::Remove, all, false, p);
+                return Redraw::Full;
+            }
             _ if name.trim().is_empty() => Err(String::from(tr("Type a name first."))),
             _ if name.contains('/') || name == "." || name == ".." => Err(String::from(tr("That can’t be a name."))),
             Ask::Rename if name == old => return self.asking_close(),
@@ -99,18 +135,22 @@ impl Desktop {
         };
         self.trace.push(format!("files: {} {}: {}", if ask == Ask::Folder { "new folder" } else { "rename" }, if ask == Ask::Folder { &name } else { &old }, if done.is_ok() { "done" } else { "failed" }));
         match done {
-            Ok(_) => { self.asking_close(); self.files_again(Some(&name), p); }
+            Ok(_) => { self.asking_close(); self.files_again(core::slice::from_ref(&name), p); }
             Err(e) => { if let Some(s) = self.asking.as_mut() { s.msg = e; s.at = Stop::Name; } self.asking_changed(); }
         }
         Redraw::Full
     }
 
-    /// Reads the folder again, with the same place in it, and chooses what is called `name`.
-    fn files_again(&mut self, name: Option<&str>, p: &mut dyn Provider) {
+    /// Reads the folder again, with the same place in it, and chooses what is called one of `names`; without any, what
+    /// was chosen before.
+    fn files_again(&mut self, names: &[String], p: &mut dyn Provider) {
         let (path, scroll) = (self.files.path.clone(), self.files.scroll);
-        let was = self.files.sel.and_then(|i| self.files.items.get(i)).map(|i| i.name.clone());
+        let was: Vec<String> = if names.is_empty() { self.files_chosen().into_iter().map(|c| c.0).collect() } else { names.to_vec() };
         self.navigate(&path, p);
-        self.files.sel = name.or(was.as_deref()).and_then(|n| self.files.items.iter().position(|i| i.name == n));
+        let mut on: Vec<usize> = (0..self.files.items.len()).filter(|&i| was.contains(&self.files.items[i].name)).collect();
+        let first = (!on.is_empty()).then(|| on.remove(0));
+        self.files.choose(first);
+        self.files.more = on;
         let r = self.wins.iter().find(|w| w.app == App::Files).map_or(Rect::new(0.0, 0.0, 770.0, 486.0), |w| w.r);
         let g = apps::files_layout(&self.files.items, r.w, r.h, scroll);
         let at = self.files.sel.and_then(|i| g.slots.iter().position(|s| s.item == i));
@@ -119,38 +159,67 @@ impl Desktop {
 
     /// Copies or cuts what is chosen. It is one clipboard: the text that was on it goes.
     pub(super) fn files_carry(&mut self, cut: bool) -> Redraw {
-        let Some((path, name, folder)) = self.file_chosen() else { return Redraw::None };
+        let chosen = self.files_chosen();
+        let Some(first) = chosen.first() else { return Redraw::None };
+        let what = if chosen.len() > 1 { format!("{} items", chosen.len()) } else { String::from(if first.1 { "a folder" } else { "a file" }) };
         self.clipboard.clear();
-        self.trace.push(format!("clipboard: a {} from Files ({})", if folder { "folder" } else { "file" }, if cut { "cut" } else { "copied" }));
-        self.carried = Some(Carried { path, name, folder, cut });
-        self.files.cut = if cut { self.carried.as_ref().map(|c| c.path.clone()) } else { None };
+        self.trace.push(format!("clipboard: {} from Files ({})", what, if cut { "cut" } else { "copied" }));
+        let items: Vec<(String, bool)> = chosen.into_iter().map(|(n, d)| (Self::join(&self.files.path, &n), d)).collect();
+        self.files.cut = if cut { items.iter().map(|i| i.0.clone()).collect() } else { Vec::new() };
+        self.carried = Some(Carried { items, cut });
         self.mark_content(App::Files);
         Redraw::Full
     }
     /// Something else was copied, or the screen locks.
-    pub(super) fn drop_carried(&mut self) { if self.carried.take().is_some() && self.files.cut.take().is_some() { self.mark_content(App::Files); } }
+    pub(super) fn drop_carried(&mut self) {
+        self.carried = None;
+        if !core::mem::take(&mut self.files.cut).is_empty() { self.mark_content(App::Files); }
+    }
 
     /// Puts what was copied or cut into the folder that is open.
     pub(super) fn files_paste(&mut self, p: &mut dyn Provider) -> Redraw {
-        let Some(c) = self.carried.as_ref() else { return Redraw::None };
-        let (path, name, folder, cut, dir) = (c.path.clone(), c.name.clone(), c.folder, c.cut, self.files.path.clone());
-        if cut && aurafs_parent(&path) == dir { self.drop_carried(); return Redraw::Full; }
+        let dir = self.files.path.clone();
+        let Some(c) = self.carried.as_ref().filter(|_| !self.in_trash(&dir)) else { return Redraw::None };
+        let (items, cut) = (c.items.clone(), c.cut);
+        // Cut and put where it was: nothing moves.
+        if cut && items.iter().all(|i| aurafs_parent(&i.0) == dir) { self.drop_carried(); return Redraw::Full; }
         let what = if cut { FileDo::Move } else { FileDo::Copy };
-        if folder && within(&dir, &path) { self.file_failed(what, tr("A folder can’t go into itself.")); return Redraw::Full; }
-        let to = if cut { name } else { free_name(&name, folder, |n| self.file_taken(n)) };
-        if self.file_begin(what, &path, &Self::join(&dir, &to), p) && cut { self.drop_carried(); }
+        if items.iter().any(|(path, folder)| *folder && within(&dir, path)) { self.file_failed(what, tr("A folder can’t go into itself.")); return Redraw::Full; }
+        // A copy gets a name that neither the folder has nor another of these copies.
+        let mut new: Vec<String> = Vec::new();
+        let mut all = Vec::new();
+        for (path, folder) in items {
+            let name = if cut { String::from(last(&path)) } else { free_name(last(&path), folder, |n| self.file_taken(n) || new.contains(&n.to_lowercase())) };
+            new.push(name.to_lowercase());
+            all.push((path, Self::join(&dir, &name)));
+        }
+        if self.files_do(what, all, false, p) && cut { self.drop_carried(); }
         Redraw::Full
     }
 
-    /// A file or folder of Files was let go in its window, over a folder or a place: on the same volume it moves there,
-    /// onto another one it is copied.
-    pub(super) fn files_dropped(&mut self, path: &str, dir: &str, p: &mut dyn Provider) {
-        let name = path.rsplit('/').next().unwrap_or("");
-        let what = if volume(path) == volume(dir) { FileDo::Move } else { FileDo::Copy };
-        if aurafs_parent(path) == dir || path == dir { return; }
-        if within(dir, path) { return self.file_failed(what, tr("A folder can’t go into itself.")); }
-        let done = self.file_begin(what, path, &Self::join(dir, name), p) && self.files.work.is_none();
-        if done { self.file_said(what, name); }
+    /// What was dragged in Files was let go in its window, over a folder or a place: on the same volume it moves there,
+    /// onto another one it is copied. Onto the trash can it is deleted.
+    pub(super) fn files_dropped(&mut self, all: Vec<String>, dir: &str, p: &mut dyn Provider) {
+        let Some(first) = all.first() else { return };
+        if aurafs_parent(first) == dir || all.iter().any(|i| i == dir) { return; }
+        if self.in_trash(dir) { self.file_delete(false, p); return; }
+        let what = if volume(first) == volume(dir) { FileDo::Move } else { FileDo::Copy };
+        if all.iter().any(|i| within(dir, i)) { return self.file_failed(what, tr("A folder can’t go into itself.")); }
+        let all = all.into_iter().map(|i| { let to = Self::join(dir, last(&i)); (i, to) }).collect();
+        self.files_do(what, all, true, p);
+    }
+
+    /// Deletes what is chosen: into the trash can, or for good after a question.
+    pub(super) fn file_delete(&mut self, for_good: bool, p: &mut dyn Provider) -> Redraw {
+        if for_good || !self.trash_takes() { return self.file_ask(Ask::Delete, p); }
+        self.each_chosen(FileDo::Trash, p)
+    }
+    pub(super) fn files_put_back(&mut self, p: &mut dyn Provider) -> Redraw { if self.trash_open() { self.each_chosen(FileDo::PutBack, p) } else { Redraw::None } }
+    fn each_chosen(&mut self, what: FileDo, p: &mut dyn Provider) -> Redraw {
+        let all: Vec<(String, String)> = self.files_chosen().into_iter().map(|c| (Self::join(&self.files.path, &c.0), String::new())).collect();
+        if all.is_empty() { return Redraw::None; }
+        self.files_do(what, all, false, p);
+        Redraw::Full
     }
     /// The folder a drag is over in Files: (its path, where it is in the window).
     pub(super) fn files_over(&self) -> Option<(String, Rect)> {
@@ -163,67 +232,116 @@ impl Desktop {
         g.slots.iter().find(|s| s.item == i).map(|s| (Self::join(&self.files.path, &self.files.items[i].name), Rect::new(s.x, s.y, s.w, s.h)))
     }
 
-    /// Asks for the work. True: it is done, or it goes on. Why not is said.
-    fn file_begin(&mut self, what: FileDo, path: &str, to: &str, p: &mut dyn Provider) -> bool {
-        let name = String::from(path.rsplit('/').next().unwrap_or(""));
-        let verb = match what { FileDo::Copy => "Copying", FileDo::Move => "Moving", _ => "Deleting" };
-        self.trace.push(format!("files: {} {}", verb.to_lowercase(), name));
-        let r = p.file_do(what, path, to);
-        match r {
-            Ok(goes_on) => {
-                self.files.work = Some(FilesWork { what, text: format!("{} {}", tr(verb), name), name, path: String::from(path), to: String::from(to), how: String::new(), part: None, look: self.now + LOOK_MS, stopping: false });
-                if goes_on { self.mark_content(App::Files); } else { self.file_done(Ok(()), false, p); }
-                true
-            }
-            Err(e) => { self.file_ended(what, &name, "failed"); self.file_failed(what, &e); false }
-        }
+    /// Has it done with each of `all` (which, where to), one after the other. `say`: how it went is said also to who is
+    /// at Files. True: some of it is done, or it goes on.
+    fn files_do(&mut self, what: FileDo, mut all: Vec<(String, String)>, say: bool, p: &mut dyn Provider) -> bool {
+        if self.files.work.is_some() { self.file_failed(what, tr("Files is still at something else.")); return false; }
+        let n = all.len();
+        all.reverse();
+        self.files.work = Some(FilesWork { what, todo: all, all: n, say, ..FilesWork::default() });
+        self.files_next(p) < n
     }
-    fn file_ended(&mut self, what: FileDo, name: &str, how: &str) { self.trace.push(format!("files: {} {}: {}", match what { FileDo::Copy => "copy", FileDo::Move => "move", _ => "delete" }, name, how)); }
-    fn file_failed(&mut self, what: FileDo, why: &str) { self.notify(tr(match what { FileDo::Copy => "Not copied", FileDo::Move => "Not moved", _ => "Not deleted" }), why, true); }
-    fn file_said(&mut self, what: FileDo, name: &str) { self.notify(tr(match what { FileDo::Copy => "Copied", FileDo::Move => "Moved", _ => "Deleted" }), name, false); }
+
+    /// Goes on with what waits. How many failed, once all is done.
+    fn files_next(&mut self, p: &mut dyn Provider) -> usize {
+        for _ in 0..AT_ONCE {
+            let Some(k) = self.files.work.as_mut() else { return 0 };
+            let Some((path, to)) = k.todo.pop() else { return self.files_done(p) };
+            let what = k.what;
+            let (doing, _, _, _) = words(what);
+            let of = if k.all > 1 { format!(" ({}/{})", k.all - k.todo.len(), k.all) } else { String::new() };
+            (k.name, k.path, k.to, k.part) = (String::from(last(&path)), path.clone(), to.clone(), None);
+            k.text = format!("{} {}{}", tr(doing), k.name, of);
+            k.how.clear();
+            let t = format!("files: {} {}", doing.to_lowercase(), k.name);
+            self.trace.push(t);
+            match p.file_do(what, &path, &to) {
+                Ok(true) => {
+                    if let Some(k) = self.files.work.as_mut() { (k.going, k.long, k.look) = (true, true, self.now + LOOK_MS); }
+                    self.mark_content(App::Files);
+                    return 0;
+                }
+                r => self.file_one(r.map(|_| ())),
+            }
+        }
+        // The rest with the next picture.
+        if let Some(k) = self.files.work.as_mut() { k.look = self.now; }
+        self.mark_content(App::Files);
+        0
+    }
+
+    /// One of them is done, or was not.
+    fn file_one(&mut self, r: Result<(), String>) {
+        let Some(k) = self.files.work.as_mut() else { return };
+        k.going = false;
+        let how = match &r { Ok(()) => "done", Err(_) if k.stopping => "stopped", Err(_) => "failed" };
+        let t = format!("files: {} {}: {}", words(k.what).1, k.name, how);
+        match r {
+            Ok(()) => {
+                if k.what != FileDo::Copy { k.gone.push(k.path.clone()); }
+                if aurafs_parent(&k.to) == self.files.path { k.made.push(String::from(last(&k.to))); }
+            }
+            Err(_) if k.stopping => {}
+            Err(e) => k.failed.push((k.path.clone(), e)),
+        }
+        self.trace.push(t);
+    }
+
+    fn file_failed(&mut self, what: FileDo, why: &str) { self.notify(tr(words(what).2), why, true); }
+
+    /// All of it is over: how many failed.
+    fn files_done(&mut self, p: &mut dyn Provider) -> usize {
+        let Some(k) = self.files.work.take() else { return 0 };
+        // What is in the folder that is open has changed, or how much is in one of those in it, or there is no such any more.
+        let here = self.files.path.clone();
+        match k.gone.iter().find(|g| within(&here, g)) { Some(g) => { let up = aurafs_parent(g); self.navigate(&up, p); } None => self.files_again(&k.made, p) }
+        let n = k.failed.len();
+        if let Some((path, why)) = k.failed.first() {
+            // What the trash can does not take can be deleted for good, if the person wants that.
+            if k.what == FileDo::Trash && self.locked.is_none() && self.keyboard_app() == Some(App::Files) {
+                let dir = aurafs_parent(path);
+                let folder = self.files.items.iter().any(|i| i.folder && i.name == last(path));
+                let mut s = Sheet::deleting(Ask::Delete, &dir, k.failed.iter().map(|f| String::from(last(&f.0))).collect(), folder);
+                s.msg = why.clone();
+                self.asks(s, p);
+                return n;
+            }
+            let more = if n > 1 { format!(" (+{})", n - 1) } else { String::new() };
+            let text = if k.all > 1 { format!("{}: {}{}", last(path), why, more) } else { why.clone() };
+            // (Names of files are not for the sign-in screen, where warnings show.)
+            self.notify(tr(words(k.what).2), &text, self.locked.is_none());
+        } else if !k.stopping && (k.say || k.long && (self.locked.is_some() || self.keyboard_app() != Some(App::Files))) {
+            let text = if k.all > 1 { tr("{} items").replace("{}", &format!("{}", k.all)) } else { k.name };
+            self.notify(tr(words(k.what).3), &text, false);
+        }
+        n
+    }
 
     pub(super) fn files_stop(&mut self, p: &mut dyn Provider) {
         let Some(k) = self.files.work.as_mut().filter(|k| !k.stopping) else { return };
         k.stopping = true;
-        p.file_stop();
+        k.todo.clear();
+        if k.going { p.file_stop(); }
         self.mark_content(App::Files);
     }
 
     pub(super) fn files_tick(&mut self, now: u64, p: &mut dyn Provider) -> bool {
-        // (Not while the screen is locked: nobody is signed in to ask for.)
-        if self.locked.is_some() { return false; }
         let Some(k) = self.files.work.as_mut().filter(|k| now >= k.look) else { return false };
         k.look = now + LOOK_MS;
+        // It goes on behind the sign-in screen, but not for somebody else who signed in to the session.
+        if p.user_name() != self.user { return false; }
+        if !k.going { self.files_next(p); return true; }
         match p.file_work() {
             Ok(Some(w)) => {
                 k.part = (w.of > 0).then(|| (w.bytes as f32 / w.of as f32).min(1.0));
                 k.how = if w.of > 0 { format!("{} / {}", apps::size_text(w.bytes), apps::size_text(w.of)) }
                     else if w.files == 0 && w.bytes == 0 { String::new() }
-                    else { format!("{} items{}", w.files, if w.bytes > 0 { format!(", {}", apps::size_text(w.bytes)) } else { String::new() }) };
+                    else { format!("{}{}", tr("{} items").replace("{}", &format!("{}", w.files)), if w.bytes > 0 { format!(", {}", apps::size_text(w.bytes)) } else { String::new() }) };
                 self.mark_content(App::Files);
             }
-            Ok(None) => self.file_done(Ok(()), true, p),
-            Err(e) => self.file_done(Err(e), true, p),
+            r => { self.file_one(r.map(|_| ())); self.files_next(p); }
         }
         true
-    }
-
-    /// The work is over. `long`: it went on for a while, so the person may be at something else by now.
-    fn file_done(&mut self, r: Result<(), String>, long: bool, p: &mut dyn Provider) {
-        let Some(k) = self.files.work.take() else { return };
-        self.file_ended(k.what, &k.name, match &r { Ok(()) => "done", Err(_) if k.stopping => "stopped", Err(_) => "failed" });
-        // What is in the folder that is open has changed, or how much is in one of those in it, or there is no such any more.
-        let here = self.files.path.clone();
-        if k.what != FileDo::Copy && r.is_ok() && within(&here, &k.path) { let up = aurafs_parent(&k.path); self.navigate(&up, p); }
-        else {
-            let new = (aurafs_parent(&k.to) == here && r.is_ok()).then(|| String::from(k.to.rsplit('/').next().unwrap_or("")));
-            self.files_again(new.as_deref(), p);
-        }
-        match r {
-            Err(e) if !k.stopping => self.file_failed(k.what, &e),
-            Ok(()) if long && self.keyboard_app() != Some(App::Files) => self.file_said(k.what, &k.name),
-            _ => {}
-        }
     }
 
     /// The sheet for the screen reader.
@@ -234,7 +352,7 @@ impl Desktop {
         let (cancel, go) = filesheet::buttons(w, h);
         let panel = filesheet::panel_rect(w, h);
         let on = |stop: Stop| if s.at == stop { FOCUSED } else { 0 };
-        let mut d = if s.ask == Ask::Delete { Node::new(Role::Dialog, format!("{} {}", s.question(), tr("This can’t be undone.")), panel).states(OWN_NAME) }
+        let mut d = if !s.all.is_empty() { Node::new(Role::Dialog, format!("{} {}", s.question(), tr("This can’t be undone.")), panel).states(OWN_NAME) }
             else { Node::new(Role::Dialog, s.title(), panel).child(Node::new(Role::TextField, tr("Name"), filesheet::field(w, h)).value(s.name.clone()).states(OWN_VALUE | on(Stop::Name))) };
         d = d.child(Node::new(Role::Button, tr("Cancel"), cancel).states(on(Stop::Cancel))).child(Node::new(Role::Button, s.go(), go).states(on(Stop::Go)));
         if !s.msg.is_empty() { d = d.child(Node::new(Role::Status, s.msg.clone(), panel).live(Live::Said)); }

@@ -24,8 +24,11 @@ pub type SetupCode = zeroize::Zeroizing<String>;
 pub enum Power { Sleep, Restart, ShutDown }
 
 /// What Files asks for with files (`Provider::file_do`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileDo { Folder, Copy, Move, Remove }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileDo { Folder, #[default] Copy, Move, Remove, /** Into the person's trash can. */ Trash, /** From there to where it was. */ PutBack }
+
+/// The trash can, in a person's home folder.
+pub const TRASH: &str = "~/Library/Trash";
 
 /// How far copying, moving or deleting is: files and bytes done, how many bytes there are if that is known (else 0), and
 /// the name of what it is at.

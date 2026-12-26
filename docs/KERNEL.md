@@ -708,7 +708,7 @@ and was ejected.
 - Each snapshot is one sealed manifest under `snapshots/`: path, owner, sphere, size, time and object id of every file and folder, and the access list, labels and tags of those that have some. Earlier versions of AuroraOS refuse a snapshot that has any of the last three or a long file.
 - A run reads only files whose size, time, owner or sphere changed, plus files changed within two minutes of the last snapshot (file times move once a minute). Objects are written before the manifest, so a run cut short leaves no snapshot.
 - Thinning after each run keeps every snapshot of the last day, one a day for a month, then one a week; objects no snapshot names are removed.
-- `/tmp`, `/var/swap`, `/var/cache`, `/bin`, `/System` and `/lost+found` are skipped.
+- `/tmp`, `/var/swap`, `/var/cache`, `/bin`, `/System`, `/lost+found` and every account's trash can are skipped.
 
 **The key at boot.** The settings live in `/etc/aura/backup` with the master key sealed to the admin's escrow public key. The key opens when the admin signs in. After that the main loop runs a backup whenever one is due and the disk is connected, and logs a line such as `[ ok ] backup: … 2 new, 26 unchanged`.
 

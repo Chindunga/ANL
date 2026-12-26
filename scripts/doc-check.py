@@ -9,6 +9,8 @@ Checks every Markdown file in docs/ and the top-level README and CHANGELOG:
    exists, unless the line says it was removed or renamed.
 4. Shell calls: every command shown in backticks in docs/SECURITY-CLAIMS.md names a call in aush's table, so a
    claim cannot point at a command that no longer exists.
+5. Protocol versions: a table row in docs/IPC.md or docs/INTERFACES.md that names an abi/*ipc.rs has its VERSION, and
+   docs/IPC.md has a row for each of them.
 
     python3 scripts/doc-check.py                   # report and exit 1 on findings
     python3 scripts/doc-check.py --since <commit>  # also: interface changes since <commit> came with docs
@@ -64,6 +66,17 @@ for row in claims.splitlines():
         for t in re.findall(r"`([^`]+)`", row.rstrip("|").split("|")[-1]):
             if t not in suites:
                 findings.append(f"docs/SECURITY-CLAIMS.md: test `{t}` is not a QEMU suite")
+
+# The versions of the protocols between the kernel and its services.
+versions = {p: re.search(r"^pub const VERSION: u32 = (\d+);", open(p).read(), re.M) for p in sorted(glob.glob("abi/*ipc.rs"))}
+for path in ("docs/IPC.md", "docs/INTERFACES.md"):
+    lines = open(path, encoding="utf-8").read().splitlines()
+    for p, v in versions.items():
+        if v is None: continue
+        rows = [(no, line) for no, line in enumerate(lines, 1) if line.startswith("|") and f"`{p}`" in line]
+        if not rows and path == "docs/IPC.md": findings.append(f"{path}: has no row for {p}")
+        for no, line in rows:
+            if not re.search(rf"\| {v.group(1)}(?= [|(])", line): findings.append(f"{path}:{no}: the version of {p} is {v.group(1)}")
 
 # 7. Ownership (roadmap §14.4): every top-level directory has a row in docs/OWNERS.md, and the issue forms offer
 #    exactly the areas that page names.

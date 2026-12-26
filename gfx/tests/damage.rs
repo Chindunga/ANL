@@ -21,12 +21,13 @@ impl Dice {
 }
 
 const APPS: [App; 7] = [App::Files, App::Terminal, App::Notes, App::Settings, App::TaskManager, App::Software, App::Player];
-const KEYS: [Key; 48] = [
+const KEYS: [Key; 52] = [
     Key::Char('a'), Key::Char('s'), Key::Char(' '), Key::Char('1'), Key::Backspace, Key::Enter, Key::Escape, Key::Up, Key::Down, Key::Left, Key::Right, Key::Tab, Key::Tab, Key::BackTab,
     Key::Home, Key::End, Key::PageUp, Key::PageDown, Key::Delete, Key::Ctrl('f'), Key::Ctrl('a'), Key::ToggleFind, Key::TaskManager, Key::FocusShelf, Key::FocusMenus, Key::Copy,
     Key::CycleWindow(false), Key::CycleWindow(true), Key::CloseWindow, Key::MaximizeWindow, Key::SwitchTab(false), Key::Notifications, Key::Shift(Way::Down), Key::Shift(Way::Left),
     Key::Place(Way::Left), Key::Place(Way::Right), Key::Place(Way::Down), Key::Display(Way::Right), Key::Display(Way::Left), Key::MoveWindow, Key::SizeWindow, Key::MaximizeWindow,
     Key::Rename, Key::Ctrl('n'), Key::Ctrl('c'), Key::Ctrl('x'), Key::Ctrl('v'), Key::Ctrl('v'),
+    Key::Erase, Key::Ctrl('a'), Key::Shift(Way::Right), Key::Shift(Way::Down),
 ];
 
 /// Does one thing, and says what.

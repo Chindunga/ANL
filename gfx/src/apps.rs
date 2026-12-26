@@ -4,7 +4,7 @@ use crate::canvas::{mix, rgb, sd_rrect, Canvas, Color};
 use crate::chrome::controls;
 use crate::desktop::Rect;
 use crate::icons;
-use crate::provider::{style, Item, Vol};
+use crate::provider::{style, Item, Vol, TRASH};
 use crate::text::{Face, Fonts};
 use crate::theme::*;
 use alloc::format;
@@ -383,7 +383,10 @@ pub struct FilesState {
     /// The folders on the way to it and itself, as the title bar names them, and where they are.
     pub trail: Vec<(String, Rect)>,
     pub items: Vec<Item>,
+    /// The item the keyboard is on; it is chosen, and with it those in `more`. With Shift, all from `from` on are.
     pub sel: Option<usize>,
+    pub more: Vec<usize>,
+    pub from: Option<usize>,
     pub error: Option<String>,
     pub free: String,
     pub note: String,
@@ -398,15 +401,27 @@ pub struct FilesState {
     /// Copying, moving or deleting that goes on.
     pub work: Option<FilesWork>,
     /// What was cut and waits to be put somewhere.
-    pub cut: Option<String>,
+    pub cut: Vec<String>,
     /// The folder or place something is dragged over (where it is in the window).
     pub over: Option<Rect>,
 }
 
 /// Work that goes on for Files: what is done with which file or folder, where to, and how far it is, in words and, if
 /// that is known, as a part of the whole.
+#[derive(Default)]
 pub struct FilesWork {
     pub what: crate::provider::FileDo,
+    /// What waits, the next one last: (which, where to); how many there were; and whether the provider is at one.
+    pub todo: Vec<(String, String)>,
+    pub all: usize,
+    pub going: bool,
+    /// What came of those before: gone from where they were, new in the folder that is open, and not done, with why.
+    pub gone: Vec<String>,
+    pub made: Vec<String>,
+    pub failed: Vec<(String, String)>,
+    /// The end is said wherever the person is; it took a while.
+    pub say: bool,
+    pub long: bool,
     pub name: String,
     pub path: String,
     pub to: String,
@@ -423,11 +438,13 @@ pub fn files_stop(w: f32, h: f32) -> Rect { Rect::new(w - 76.0, h - FOOT + 6.0, 
 /// Sidebar rows: (label, path, icon kind). Paths starting with `~` are home-relative.
 /// The DEVICES section is built from [`Provider::volumes`] at run time.
 pub const RAIL_ITEMS: [(&str, &[(&str, &str, u8)]); 2] = [
-    ("PLACES", &[("Home", "~", 0), ("Documents", "~/Documents", 1), ("Downloads", "~/Downloads", 1), ("Projects", "~/Projects", 1)]),
+    ("PLACES", &[("Home", "~", 0), ("Documents", "~/Documents", 1), ("Downloads", "~/Downloads", 1), ("Projects", "~/Projects", 1), ("Trash", TRASH, 5)]),
     ("SHARED", &[("Public", "/public", 2), ("Team", "/public/Team", 2), ("Temporary", "/tmp", 2)]),
 ];
 
 pub const RAIL_TOP: f32 = 98.0;
+/// How far apart the rows of the places are.
+const RAIL_STEP: f32 = 28.0;
 /// Search pill in the sidebar (opens Find).
 pub const RAIL_SEARCH: (f32, f32, f32, f32) = (12.0, 54.0, RAIL_W - 24.0, 30.0);
 
@@ -446,9 +463,9 @@ pub fn rail_rows(devices: &[Vol], h: f32) -> Vec<RailRow> {
         let mut first = true;
         ry += 20.0;
         for (n, p, ic) in items.iter() {
-            out.push(RailRow { section: if first { Some(*title) } else { None }, name: String::from(*n), path: String::from(*p), icon: *ic, y: ry, h: 32.0 });
+            out.push(RailRow { section: if first { Some(*title) } else { None }, name: String::from(*n), path: String::from(*p), icon: *ic, y: ry, h: RAIL_STEP });
             first = false;
-            ry += 32.0;
+            ry += RAIL_STEP;
         }
         ry += 10.0;
     }
@@ -552,11 +569,50 @@ fn device_of<'a>(path: &str, devs: &'a [Vol]) -> Option<&'a Vol> {
 
 impl FilesState {
     /// The chosen item, if it is a file (a folder does not print).
-    pub fn printable(&self) -> Option<&Item> { self.sel.and_then(|i| self.items.get(i)).filter(|i| !i.folder) }
+    pub fn printable(&self) -> Option<&Item> { self.sel.filter(|_| self.more.is_empty()).and_then(|i| self.items.get(i)).filter(|i| !i.folder) }
+    /// Chooses one item, or none.
+    pub fn choose(&mut self, i: Option<usize>) { (self.sel, self.from) = (i, i); self.more.clear(); }
+    pub fn is_chosen(&self, i: usize) -> bool { self.sel == Some(i) || self.more.contains(&i) }
+    /// What is chosen, in the order of the folder.
+    pub fn chosen(&self) -> Vec<usize> {
+        let mut v = self.more.clone();
+        v.extend(self.sel);
+        v.sort_unstable();
+        v.dedup();
+        v.retain(|i| *i < self.items.len());
+        v
+    }
+    /// Chooses `i` as well, or not any more.
+    pub fn toggle(&mut self, i: usize) {
+        if !self.is_chosen(i) { self.more.extend(self.sel); (self.sel, self.from) = (Some(i), Some(i)); return; }
+        self.more.retain(|k| *k != i);
+        if self.sel == Some(i) { self.sel = self.more.pop(); }
+        self.from = self.sel;
+    }
+    /// Chooses all from where the choosing began to `i`, as they stand in the window.
+    pub fn extend(&mut self, i: usize, slots: &[Slot]) {
+        let from = self.from.or(self.sel).unwrap_or(i);
+        let at = |k: usize| slots.iter().position(|s| s.item == k);
+        let (Some(a), Some(b)) = (at(from), at(i)) else { return self.choose(Some(i)) };
+        self.more = slots[a.min(b)..=a.max(b)].iter().map(|s| s.item).filter(|k| *k != i).collect();
+        (self.sel, self.from) = (Some(i), Some(from));
+    }
+    pub fn choose_all(&mut self) {
+        let Some(last) = self.items.len().checked_sub(1) else { return };
+        let on = self.sel.unwrap_or(last);
+        self.more = (0..=last).filter(|k| *k != on).collect();
+        (self.sel, self.from) = (Some(on), Some(on));
+    }
+    /// How many are chosen, if there are several.
+    pub fn several(&self) -> Option<String> {
+        let n = self.chosen().len();
+        (n > 1).then(|| crate::theme::tr("{} of {} items chosen").replacen("{}", &format!("{n}"), 1).replacen("{}", &format!("{}", self.items.len()), 1))
+    }
 }
 
 pub fn files_title(path: &str, home: &str, devs: &[Vol]) -> String {
     if path == home { return String::from("Home"); }
+    if path == expand(TRASH, home) { return String::from("Trash"); }
     if path == "/" { return devs.first().map(|d| d.name.clone()).unwrap_or_else(|| String::from("Aurora Disk")); }
     if let Some(d) = device_of(path, devs) { if d.path == path { return d.name.clone(); } }
     cap(path.rsplit('/').next().unwrap_or(path))
@@ -565,7 +621,13 @@ pub fn files_title(path: &str, home: &str, devs: &[Vol]) -> String {
 /// Breadcrumb segments: (label, path). Home-relative paths start at Home.
 pub fn crumbs(path: &str, home: &str, devs: &[Vol]) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let (mut cur, rest) = if path == home || path.starts_with(&format!("{}/", home)) {
+    let bin = expand(TRASH, home);
+    let (mut cur, rest) = if path == bin || path.starts_with(&format!("{}/", bin)) {
+        // The trash can is a place of its own.
+        out.push((String::from("Trash"), bin.clone()));
+        let rest = &path[bin.len()..];
+        (bin, rest)
+    } else if path == home || path.starts_with(&format!("{}/", home)) {
         out.push((String::from("Home"), home.to_string()));
         (home.to_string(), &path[home.len()..])
     } else if let Some(d) = device_of(path, devs) {
@@ -622,6 +684,7 @@ fn rail_icon(cv: &mut Canvas, icon: u8, x: f32, y: f32, c: Color) {
         1 => icons::folder(cv, x - 7.5, y - 8.5, 15.0, mix(c, WHITE, 0.15), c),
         2 => icons::people(cv, x, y, 15.0, c),
         3 => icons::disk(cv, x, y, 15.0, c, 1.0),
+        5 => icons::bin(cv, x, y, 15.0, c, 1.0),
         _ => removable(cv, x, y, c),
     }
 }
@@ -709,7 +772,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         f.draw_centered(cv, Face::Semibold, T_TITLE, mid, 200.0, "You can't open this folder", pal.ink, 1.0);
         f.draw_centered(cv, Face::Regular, T_BODY, mid, 222.0, e, pal.ink3, 1.0);
     } else if s.items.is_empty() {
-        f.draw_centered(cv, Face::Regular, T_BODY, mid, 200.0, "This folder is empty", pal.ink3, 1.0);
+        f.draw_centered(cv, Face::Regular, T_BODY, mid, 200.0, if s.path == expand(TRASH, home) { crate::theme::tr("The Trash is empty") } else { "This folder is empty" }, pal.ink3, 1.0);
     }
 
     let g = files_layout(&s.items, w, h, s.scroll);
@@ -738,7 +801,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         || device_of(&s.path, &s.devices).map(|d| d.shared).unwrap_or(false);
     for sl in g.slots.iter().filter(|s| s.y + s.h > TITLE_H && s.y < TITLE_H + g.view) {
         let it = &s.items[sl.item];
-        let sel = s.sel == Some(sl.item);
+        let sel = s.is_chosen(sl.item);
         if sl.card {
             if !pal.dark { cv.shadow(sl.x, sl.y + 2.0, sl.w, sl.h, 14.0, 6.0, BLACK, 0.06); }
             cv.fill_rrect(sl.x, sl.y, sl.w, sl.h, 14.0, pal.card, 1.0);
@@ -791,7 +854,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
             f.draw_right(cv, Face::Regular, T_SMALL, x0 + cw - 12.0, cy + 4.0, &size_text(it.size), pal.ink2, 1.0);
         }
         // Cut: it is on its way.
-        if s.cut.as_deref().and_then(|c| c.rsplit_once('/')).is_some_and(|(d, n)| n == it.name && d == s.path.trim_end_matches('/')) { cv.fill_rrect(sl.x, sl.y, sl.w, sl.h - if sl.card { 0.0 } else { 1.0 }, 14.0, pal.surface, 0.55); }
+        if s.cut.iter().filter_map(|c| c.rsplit_once('/')).any(|(d, n)| n == it.name && d == s.path.trim_end_matches('/')) { cv.fill_rrect(sl.x, sl.y, sl.w, sl.h - if sl.card { 0.0 } else { 1.0 }, 14.0, pal.surface, 0.55); }
     }
     draw_handle(cv, bar_handle(files_track(w, h), g.height, g.view, g.scroll), pal.ink3);
     if let Some(r) = s.over.filter(|r| r.x >= RAIL_W) { cv.stroke_rrect(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, 13.0, 2.0, acc, 1.0); }
@@ -816,7 +879,13 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         f.draw_centered(cv, Face::Semibold, T_SMALL, b.x + b.w * 0.5, b.y + 15.5, crate::theme::tr("Stop"), if k.stopping { pal.ink3 } else { pal.ink }, 1.0);
         return;
     }
-    let status = format!("{} items  ·  {}", s.items.len(), s.free);
+    let status = match s.several() {
+        Some(n) => {
+            let bytes: u64 = s.chosen().iter().map(|&i| &s.items[i]).filter(|i| !i.folder).map(|i| i.size as u64).sum();
+            if bytes > 0 { format!("{}  ·  {}", n, size_text(bytes)) } else { n }
+        }
+        None => format!("{} items  ·  {}", s.items.len(), s.free),
+    };
     f.draw(cv, Face::Regular, T_SMALL, cx0 + 22.0, fy + 21.5, &status, pal.ink3, 1.0, 0.0);
     let nw = f.draw_right(cv, Face::Regular, T_SMALL, w - 20.0, fy + 21.5, &s.note, pal.ink3, 1.0);
     icons::lock(cv, w - 38.0 - nw, fy + 11.0, 12.0, pal.ink3, 1.0);

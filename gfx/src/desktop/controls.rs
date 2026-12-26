@@ -122,9 +122,11 @@ impl Desktop {
                 let mut list = Node::new(Role::List, s.path.clone(), area);
                 for (k, it) in s.items.iter().enumerate().take(200) {
                     let r = geo.slots.iter().find(|s| s.item == k).map_or(area, |s| Rect::new(s.x, s.y, s.w, s.h));
-                    list = list.child(row(it.name.clone(), r, k, s.items.len(), s.sel == Some(k)).value(if it.folder { "folder" } else { "" }));
+                    let on = if s.is_chosen(k) { SELECTED } else { 0 } | if s.sel == Some(k) { FOCUSED } else { 0 };
+                    list = list.child(row(it.name.clone(), r, k, s.items.len(), false).states(on).value(if it.folder { "folder" } else { "" }));
                 }
                 v.push(Control::new(MAIN, Kind::Own, list));
+                if let Some(n) = s.several() { v.push(Control::message(&n, Rect::new(RAIL_W, h - 34.0, w - RAIL_W, 34.0))); }
                 if let Some(k) = &s.work {
                     v.push(Control::message(&k.text, Rect::new(RAIL_W, h - 34.0, w - RAIL_W, 34.0)));
                     // How far it is comes with the button: said when the keyboard gets there, not all the time.

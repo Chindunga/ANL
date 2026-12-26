@@ -16,7 +16,7 @@ use crate::wifimenu::{self, Menu as WifiMenu};
 use crate::filesheet::Ask;
 use crate::printsheet::{self, Sheet as PrintSheet};
 use crate::provider::SignInMode;
-use crate::provider::{PermGroup, PromptReq, Answer, Effect, Found, MediaCtl, Provider};
+use crate::provider::{PermGroup, PromptReq, Answer, Effect, Found, MediaCtl, Provider, TRASH};
 use crate::task_manager::{self, Layout as TaskLayout, View as TaskView};
 use crate::text::Fonts;
 use crate::icons;
@@ -61,6 +61,8 @@ pub enum Key {
     MoveWindow, SizeWindow,
     /// F2: another name for what is chosen.
     Rename,
+    /// Shift+Delete: in Files, for good. Anywhere else it is Delete.
+    Erase,
     /// Super+N: the notification centre.
     Notifications,
     /// Super+= (1), Super+- (-1), Super+0 (0): screen magnifier in, out, off.
@@ -83,11 +85,13 @@ impl Key {
             Key::Ctrl('c') => return Key::Copy,
             Key::Place(way) => return Key::Display(way),
             Key::MaximizeWindow => return Key::Display(Way::Up),
+            Key::Delete => return Key::Erase,
             _ => return self,
         })
     }
     /// The key without Shift, and whether Shift was held.
     fn plain(self) -> (Key, bool) {
+        if self == Key::Erase { return (Key::Delete, true); }
         let Key::Shift(w) = self else { return (self, false) };
         (match w {
             Way::Up => Key::Up, Way::Down => Key::Down, Way::Left => Key::Left, Way::Right => Key::Right,
@@ -97,7 +101,8 @@ impl Key {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Event { Key(Key), Pointer { x: i32, y: i32 }, Button(bool), /** The wheel turned: so many steps down, or up for less than 0. */ Wheel(i32),
+pub enum Event { Key(Key), Pointer { x: i32, y: i32 }, Button(bool),
+    /** Ctrl or Shift is held at the press that comes next. */ With { ctrl: bool, shift: bool }, /** The wheel turned: so many steps down, or up for less than 0. */ Wheel(i32),
     /// A key that is held down types again. What moves or types goes on; nothing is pressed or answered twice by it.
     Held(Key) }
 
@@ -339,6 +344,10 @@ pub fn place_outputs(w: usize, h: usize, outs: &[Out]) -> Result<Vec<Part>, Stri
     Ok(parts)
 }
 
+/// What is held in Files: the item under the pointer, where the button went down, whether the pointer has moved since, and
+/// whether the item was chosen before.
+struct Dragged { path: String, item: usize, x: i32, y: i32, moved: bool, again: bool }
+
 pub struct Desktop {
     prof: [u64; 4],
     /// The window bodies the last `render` drew again, for the same note.
@@ -390,8 +399,11 @@ pub struct Desktop {
     carried: Option<filework::Carried>,
     /// The Alt+Tab overlay: windows in order, the one coming forward, and when it goes.
     switcher: Option<(Vec<App>, usize, u64)>,
-    /// A file being dragged out of Files: (path, where the press was, whether it moved far enough to be a drag).
-    file_drag: Option<(String, i32, i32, bool)>,
+    /// What is held in Files, and may be a drag.
+    file_drag: Option<Dragged>,
+    /// Ctrl and Shift at the press that is being handled, and at the one that comes next.
+    with: (bool, bool),
+    with_next: (bool, bool),
     /// The scroll bar whose handle is held, and how far below its top.
     bar_drag: Option<(App, f32)>,
     /// Files dropped on program windows and not yet taken (ABI 1.23): (surface id, token, path).
@@ -556,9 +568,9 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), bar_menus: Vec::new(), menu: None, keys_list: None, placing: None, focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, bar_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), bar_menus: Vec::new(), menu: None, keys_list: None, placing: None, focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, with: (false, false), with_next: (false, false), bar_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
-            files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: None, over: None },
+            files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, more: Vec::new(), from: None },
             notes: NotesState::default(),
             notes_edited: None,
             settings: SettingsState::default(), soft: SoftState::default(), prompt: None, elevate: None,
@@ -938,7 +950,7 @@ impl Desktop {
                     Some(printsheet::Hit::Cancel) | None => return self.close_sheet(),
                 }
             }
-            Event::Held(_) => return Redraw::None,
+            Event::Held(_) | Event::With { .. } => return Redraw::None,
             Event::Wheel(n) => { let Some(s) = self.sheet.as_mut() else { return Redraw::None }; s.step(n.clamp(-100, 100) as isize); }
             Event::Key(Key::Lock) => { self.lock("Super+L", p); return Redraw::Full; }
             Event::Key(k) => {
@@ -1434,7 +1446,9 @@ impl Desktop {
             self.trace.push(format!("drop: {} on the desktop (nothing takes it)", name)); return
         };
         if self.wins[i].app == App::Files {
-            match self.files_over() { Some((dir, _)) => self.files_dropped(&path, &dir, p), None => self.trace.push(format!("drop: {} beside the folders of Files", name)) }
+            // All that was chosen with it comes along.
+            let all = self.files.chosen().into_iter().map(|i| Self::join(&self.files.path, &self.files.items[i].name)).collect();
+            match self.files_over() { Some((dir, _)) => self.files_dropped(all, &dir, p), None => self.trace.push(format!("drop: {} beside the folders of Files", name)) }
             return;
         }
         if self.files.items.iter().any(|i| i.folder && i.name == name) && self.files.path == aurafs_parent(&path) { self.trace.push(format!("drop: {} is a folder (programs take files)", name)); return; }
@@ -1567,16 +1581,20 @@ impl Desktop {
         self.files.path = path.to_string();
         match p.list(path) {
             Ok(items) => { self.files.items = items; self.files.error = None; }
-            Err(e) => { self.files.items.clear(); self.files.error = Some(e); }
+            Err(e) => {
+                self.files.items.clear();
+                // The trash can is made when the first thing goes there.
+                self.files.error = (path != apps::expand(TRASH, &self.home) || p.is_dir(path).is_some()).then_some(e);
+            }
         }
-        self.files.sel = None;
+        self.files.choose(None);
         self.files.scroll = 0.0;
         let base = self.files.path.clone();
         self.files.sub = self.files.items.iter().map(|it| if it.folder { p.list(&Self::join(&base, &it.name)).ok().map(|v| v.len()) } else { None }).collect();
         let home = self.home.clone();
         self.files.devices = p.volumes();
         let rh = self.wins.iter().find(|w| w.app == App::Files).map(|w| w.r.h).unwrap_or(486.0);
-        self.files.rail_counts = apps::rail_rows(&self.files.devices, rh).iter().map(|r| p.list(&apps::expand(&r.path, &home)).ok().map(|v| v.len())).collect();
+        self.files.rail_counts = apps::rail_rows(&self.files.devices, rh).iter().map(|r| p.list(&apps::expand(&r.path, &home)).ok().map(|v| v.len()).or((r.path == TRASH && p.is_dir(&apps::expand(TRASH, &home)).is_none()).then_some(0))).collect();
         self.files.free = p.free_text_at(path);
         self.files.note = p.sphere_note(path);
         self.trace.push(format!("files: {} ({} items{})", path, self.files.items.len(),
@@ -2037,7 +2055,7 @@ impl Desktop {
         if let Some(a) = &self.settings.region.asked { soon(a.3); }
         if let Some(n) = self.settings.region.net { soon(n.1); }
         if self.settings.backups.work.is_some() { soon(self.settings.backups.look); }
-        if let Some(k) = self.files.work.as_ref().filter(|_| self.locked.is_none()) { soon(k.look); }
+        if let Some(k) = &self.files.work { soon(k.look); }
         if !self.clipboard.is_empty() { soon(self.clip_at.saturating_add(CLIP_TTL_MS)); }
         if let Some(l) = &self.locked {
             if l.pending && l.shown { soon(0); }
@@ -2376,7 +2394,7 @@ impl Desktop {
     fn goes_on(&self, k: Key) -> bool {
         match k {
             Key::Up | Key::Down | Key::Left | Key::Right | Key::Home | Key::End | Key::PageUp | Key::PageDown | Key::Shift(_) | Key::Tab | Key::BackTab | Key::CycleWindow(_) => true,
-            Key::Char(_) | Key::Backspace | Key::Delete | Key::Enter | Key::Ctrl(_) => {
+            Key::Char(_) | Key::Backspace | Key::Delete | Key::Erase | Key::Enter | Key::Ctrl(_) => {
                 let program = matches!(self.keyboard_app(), Some(App::Client(_)));
                 let types = !matches!(k, Key::Enter | Key::Ctrl(_));
                 self.a11y_tree().focused().is_some_and(|n| match n.role {
@@ -2393,6 +2411,11 @@ impl Desktop {
     fn handle_inner(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
         let ev = match ev { Event::Held(k) if !self.goes_on(k) => return Redraw::None, Event::Held(k) => Event::Key(k), e => e };
         self.last_input = self.now;
+        match ev {
+            Event::With { ctrl, shift } => { self.with_next = (ctrl, shift); return Redraw::None; }
+            Event::Button(true) => self.with = core::mem::take(&mut self.with_next),
+            _ => {}
+        }
         let ev = match ev { Event::Key(k) => { let (k, shift) = k.plain(); self.shift = shift; Event::Key(if k == Key::Copy && self.focused() != Some(App::Terminal) { Key::Ctrl('c') } else { k }) } e => e };
         // The magnifier works everywhere, the lock screen and prompts included.
         if let Event::Key(Key::Zoom(d)) = ev { return self.zoom_key(d, p); }
@@ -2407,7 +2430,7 @@ impl Desktop {
                     if down { self.lock_press(p) } else { Redraw::None }
                 }
                 Event::Key(k) => self.lock_key(k, p),
-                Event::Wheel(_) | Event::Held(_) => Redraw::None,
+                Event::Wheel(_) | Event::Held(_) | Event::With { .. } => Redraw::None,
             };
         }
         if self.elevate.is_some() { return self.elevate_event(ev, p); }
@@ -2427,12 +2450,12 @@ impl Desktop {
                     return Redraw::Cursor;
                 }
                 if let Some(d) = self.file_drag.as_mut().filter(|_| self.button) {
-                    if !d.3 && ((self.cursor.0 - d.1).abs() > DRAG_START || (self.cursor.1 - d.2).abs() > DRAG_START) {
-                        d.3 = true;
-                        let name = d.0.rsplit('/').next().unwrap_or("").to_string();
+                    if !d.moved && ((self.cursor.0 - d.x).abs() > DRAG_START || (self.cursor.1 - d.y).abs() > DRAG_START) {
+                        d.moved = true;
+                        let name = d.path.rsplit('/').next().unwrap_or("").to_string();
                         self.trace.push(format!("drag: {} from Files", name));
                     }
-                    let over = if d.3 { self.files_over().map(|o| o.1) } else { None };
+                    let over = if d.moved { self.files_over().map(|o| o.1) } else { None };
                     if over == self.files.over { return Redraw::Cursor; }
                     self.files.over = over;
                     self.mark_content(App::Files);
@@ -2503,9 +2526,14 @@ impl Desktop {
                     if had_keyboard_focus { self.dirty_all(); return Redraw::Full; }
                     return result;
                 }
-                if let Some((path, _, _, moved)) = self.file_drag.take() {
+                if let Some(d) = self.file_drag.take() {
                     if self.files.over.take().is_some() { self.mark_content(App::Files); }
-                    if moved { self.drop_file(path, p); return Redraw::Full; }
+                    if d.moved { self.drop_file(d.path, p); return Redraw::Full; }
+                    // A click on what was chosen already: of several it chooses that one, and one alone it opens.
+                    if d.again && self.files.items.get(d.item).is_some_and(|i| Self::join(&self.files.path, &i.name) == d.path) {
+                        if self.files.more.is_empty() { self.open_item(d.item, p); } else { self.files.choose(Some(d.item)); self.mark_content(App::Files); }
+                        return Redraw::Full;
+                    }
                 }
                 if let Some((app, _, _, _, _)) = self.resize.take() {
                     if let Some(i) = self.idx(app) {
@@ -2525,7 +2553,7 @@ impl Desktop {
             }
             Event::Key(k) => self.key(k, p),
             Event::Wheel(n) => self.wheel(n),
-            Event::Held(_) => Redraw::None, // it became a key above
+            Event::Held(_) | Event::With { .. } => Redraw::None, // it became a key above
         }
     }
 
@@ -2741,13 +2769,9 @@ impl Desktop {
             self.control_reset(app);
             if app == App::Terminal { self.term_press(lx, ly, r); }
             if app == App::Files {
-                // A press on something not yet selected may become a drag (onto a program window, a folder or a place).
-                let g = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll);
-                let hit = (lx >= RAIL_W).then(|| g.at(lx, ly)).flatten();
-                let candidate = hit.filter(|&i| self.files.sel != Some(i))
-                    .map(|i| Self::join(&self.files.path, &self.files.items[i].name));
-                self.files_click(lx, ly, r.w, r.h, p);
-                self.file_drag = candidate.map(|path| (path, self.cursor.0, self.cursor.1, false));
+                // A press on something may become a drag (onto a program window, a folder or a place).
+                self.file_drag = self.files_click(lx, ly, r.w, r.h, true, p)
+                    .map(|(item, again)| Dragged { path: Self::join(&self.files.path, &self.files.items[item].name), item, x: self.cursor.0, y: self.cursor.1, moved: false, again });
             }
             if app != App::Files { self.body_press(app, lx, ly, r, p); }
             return Redraw::Full;
@@ -2788,7 +2812,7 @@ impl Desktop {
     /// A press in one of the system's windows, under its title bar.
     fn body_press(&mut self, app: App, lx: f32, ly: f32, r: Rect, p: &mut dyn Provider) {
         match app {
-            App::Files => self.files_click(lx, ly, r.w, r.h, p),
+            App::Files => { self.files_click(lx, ly, r.w, r.h, false, p); }
             App::TaskManager => self.task_click(lx, ly, r, p),
             App::Settings => self.settings_click(lx, ly, r, p),
             App::Software => self.soft_click(lx, ly, r, p),
@@ -2800,23 +2824,40 @@ impl Desktop {
         }
     }
 
-    fn files_click(&mut self, lx: f32, ly: f32, w: f32, h: f32, p: &mut dyn Provider) {
-        if self.files.work.is_some() && apps::files_stop(w, h).contains(lx, ly) { return self.files_stop(p); }
+    /// `held`: with the pointer, whose button is down now. Then the item that may be dragged, and whether it was chosen before.
+    fn files_click(&mut self, lx: f32, ly: f32, w: f32, h: f32, held: bool, p: &mut dyn Provider) -> Option<(usize, bool)> {
+        if self.files.work.is_some() && apps::files_stop(w, h).contains(lx, ly) { self.files_stop(p); return None; }
         if lx < RAIL_W {
             let (sx, sy, sw, sh) = apps::RAIL_SEARCH;
-            if lx >= sx && ly >= sy && lx < sx + sw && ly < sy + sh { self.set_find(true, p); self.dirty_all(); return; }
+            if lx >= sx && ly >= sy && lx < sx + sw && ly < sy + sh { self.set_find(true, p); self.dirty_all(); return None; }
             for r in apps::rail_rows(&self.files.devices, h) {
-                if r.rect().contains(lx, ly) { let t = apps::expand(&r.path, &self.home); self.navigate(&t, p); return; }
+                if r.rect().contains(lx, ly) { let t = apps::expand(&r.path, &self.home); self.navigate(&t, p); return None; }
             }
-            return;
+            return None;
         }
         let g = apps::files_layout(&self.files.items, w, h, self.files.scroll);
         if let Some(i) = g.at(lx, ly) {
-            if self.files.sel == Some(i) { self.open_item(i, p); }
-            else { self.files.sel = Some(i); self.trace.push(format!("files: select {}", self.files.items[i].name)); self.mark_content(App::Files); }
-            return;
+            let (ctrl, shift) = if held { self.with } else { (false, false) };
+            if ctrl || shift {
+                if ctrl { self.files.toggle(i); } else { self.files.extend(i, &g.slots); }
+                self.files_chose();
+                return None;
+            }
+            if held && self.files.is_chosen(i) { return Some((i, true)); }
+            if self.files.sel == Some(i) && self.files.more.is_empty() { self.open_item(i, p); return None; }
+            self.files.choose(Some(i));
+            self.files_chose();
+            return Some((i, false));
         }
-        if self.files.sel.take().is_some() { self.mark_content(App::Files); }
+        if self.files.sel.is_some() { self.files.choose(None); self.mark_content(App::Files); }
+        None
+    }
+    /// Something else is chosen in Files now.
+    fn files_chose(&mut self) {
+        let n = self.files.chosen().len();
+        if n > 1 { self.trace.push(format!("files: {n} chosen")); }
+        else if let Some(i) = self.files.sel { self.trace.push(format!("files: select {}", self.files.items[i].name)); }
+        self.mark_content(App::Files);
     }
 
     fn shelf_click(&mut self, it: ShelfItem, p: &mut dyn Provider) {
@@ -3052,7 +3093,8 @@ impl Desktop {
                     (Key::Ctrl('v'), _) => return self.files_paste(p),
                     (Key::Ctrl('n'), _) => return self.file_ask(Ask::Folder, p),
                     (Key::Rename, _) => return self.file_ask(Ask::Rename, p),
-                    (Key::Delete, _) => return self.file_ask(Ask::Delete, p),
+                    (Key::Delete, _) => return self.file_delete(self.shift, p),
+                    (Key::Ctrl('a'), _) => { self.files.choose_all(); self.files_chose(); return Redraw::Full; }
                     // The next one that begins with this letter.
                     (Key::Char(c), pos) if n > 0 => {
                         let low = |c: char| c.to_lowercase().next();
@@ -3065,7 +3107,8 @@ impl Desktop {
                     (Key::Escape, None) => { self.close(App::Files); return Redraw::Full; }
                     _ => return Redraw::None,
                 };
-                self.files.sel = next.map(|i| g.slots[i].item);
+                let item = next.map(|i| g.slots[i].item);
+                match item { Some(i) if self.shift => { self.files.extend(i, &g.slots); self.files_chose(); } _ => self.files.choose(item) }
                 if let Some(i) = next { self.files.scroll = g.reveal(i); }
                 self.mark_content(App::Files);
                 Redraw::Full
@@ -3149,7 +3192,7 @@ impl Desktop {
                 else if l.allow.contains(x, y) { self.elevate_answer(true, p) }
                 else { Redraw::None }
             }
-            Event::Wheel(_) | Event::Held(_) => Redraw::None,
+            Event::Wheel(_) | Event::Held(_) | Event::With { .. } => Redraw::None,
             Event::Key(k) => {
                 let Some(e) = self.elevate.as_mut() else { return Redraw::None };
                 match k {
@@ -3179,7 +3222,7 @@ impl Desktop {
                 else if l.always.contains(x, y) { self.prompt_answer(Answer::Always, p) }
                 else { Redraw::None }
             }
-            Event::Wheel(_) | Event::Held(_) => Redraw::None,
+            Event::Wheel(_) | Event::Held(_) | Event::With { .. } => Redraw::None,
             Event::Key(k) => {
                 let Some((_, f)) = self.prompt.as_mut() else { return Redraw::None };
                 match k {

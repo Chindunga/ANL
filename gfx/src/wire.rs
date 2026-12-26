@@ -132,7 +132,7 @@ record!(ElevateReq { program, pid, user, reason });
 record!(Run { lines, effects, later });
 choice!(SignInMode [SignIn, EnrollAdmin, Blocked]);
 choice!(Power [Sleep, Restart, ShutDown]);
-choice!(FileDo [Folder, Copy, Move, Remove]);
+choice!(FileDo [Folder, Copy, Move, Remove, Trash, PutBack]);
 choice!(PermGroup [BuiltIn, Installed, Process]);
 choice!(Answer [Deny, Once, Always]);
 choice!(Kind [Folder, Document, App, Setting]);

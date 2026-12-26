@@ -24,11 +24,16 @@ impl Desktop {
                 v.push(Item::new("New Text Document", Cmd::NewText));
                 if is(App::Files) {
                     let chosen = self.files.sel.is_some();
-                    v.push(Item::new("New Folder\u{2026}", Cmd::File(Ask::Folder)).keys("Ctrl+N"));
+                    let bin = self.in_trash(&self.files.path);
+                    v.push(Item::new("New Folder\u{2026}", Cmd::File(Ask::Folder)).keys("Ctrl+N").on(!bin));
                     v.push(Item::new("Open", Cmd::Open).keys("Enter").on(chosen).part());
-                    v.push(Item::new("Rename\u{2026}", Cmd::File(Ask::Rename)).keys("F2").on(chosen));
+                    v.push(Item::new("Rename\u{2026}", Cmd::File(Ask::Rename)).keys("F2").on(chosen && self.files.more.is_empty()));
                     v.push(Item::new("Print\u{2026}", Cmd::Print).keys("Ctrl+P").on(self.files.printable().is_some()));
-                    v.push(Item::new("Delete\u{2026}", Cmd::File(Ask::Delete)).keys("Delete").on(chosen).part());
+                    if self.trash_open() { v.push(Item::new("Put Back", Cmd::PutBack).on(chosen).part()); }
+                    if self.trash_takes() { v.push(Item::new("Move to Trash", Cmd::Trash).keys("Delete").on(chosen).part()); }
+                    let good = Item::new("Delete\u{2026}", Cmd::File(Ask::Delete)).keys(if self.trash_takes() { "Shift+Delete" } else { "Delete" }).on(chosen);
+                    v.push(if self.trash_takes() || self.trash_open() { good } else { good.part() });
+                    if self.trash_open() { v.push(Item::new("Empty Trash\u{2026}", Cmd::File(Ask::Empty)).on(!self.files.items.is_empty())); }
                 }
                 if is(App::Notes) {
                     let on = !self.notes.path.is_empty();
@@ -47,6 +52,7 @@ impl Desktop {
                     v.push(Item::new("Cut", Cmd::Cut).keys("Ctrl+X").on(chosen));
                     v.push(Item::new("Copy", Cmd::Copy).keys("Ctrl+C").on(chosen));
                     v.push(Item::new("Paste", Cmd::Paste).keys("Ctrl+V").on(self.files_can_paste()));
+                    v.push(Item::new("Select All", Cmd::SelectAll).keys("Ctrl+A").on(!self.files.items.is_empty()));
                     v.push(Item::new("Copy Path", Cmd::CopyPath).part());
                 }
                 Some(App::Notes) => v.push(Item::new("Copy All", Cmd::CopyAll).on(!self.notes.text.is_empty() && self.notes.text.len() <= SURF_CLIP_MAX)),
@@ -186,7 +192,7 @@ impl Desktop {
                 match self.menu_under(x, y) { Some(t) if t != title => self.open_menu(t, false, p), _ => self.close_menu() }
                 Redraw::Full
             }
-            Event::Wheel(_) | Event::Held(_) => Redraw::None,
+            Event::Wheel(_) | Event::Held(_) | Event::With { .. } => Redraw::None,
             Event::Key(k) => match k {
                 Key::Escape | Key::FocusMenus => { self.close_menu(); Redraw::Full }
                 Key::Left | Key::Right | Key::Tab | Key::BackTab => {
@@ -226,9 +232,12 @@ impl Desktop {
             Cmd::EditNotes => { self.edit_notes(p); }
             Cmd::Print => { self.open_sheet(p); }
             Cmd::File(ask) => { self.file_ask(ask, p); }
+            Cmd::Trash => { self.file_delete(false, p); }
+            Cmd::PutBack => { self.files_put_back(p); }
             Cmd::Cut => { self.files_carry(true); }
             Cmd::Copy if front == Some(App::Files) => { self.files_carry(false); }
             Cmd::Copy => { self.term_select_key(Key::Copy); }
+            Cmd::SelectAll if front == Some(App::Files) => { self.key(Key::Ctrl('a'), p); }
             Cmd::SelectAll => self.term_select_all(),
             Cmd::Paste if front == Some(App::Files) => { self.files_paste(p); }
             Cmd::Paste => { self.key(Key::Ctrl('v'), p); }
@@ -286,7 +295,7 @@ impl Desktop {
                 if !down { return Some(Redraw::None); }
                 None
             }
-            Event::Wheel(_) | Event::Held(_) => return Some(Redraw::None),
+            Event::Wheel(_) | Event::Held(_) | Event::With { .. } => return Some(Redraw::None),
             Event::Key(k) => match k {
                 Key::Up | Key::BackTab => Some(sel.saturating_sub(1)),
                 Key::Down | Key::Tab => Some((sel + 1).min(last)),

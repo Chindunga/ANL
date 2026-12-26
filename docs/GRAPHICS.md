@@ -40,7 +40,7 @@ them and does what is chosen.
 ## Working with files in Files
 
 New folder, rename, copy, move and delete are in the File and Edit menus, on keys (Ctrl+N, F2, Ctrl+C, Ctrl+X, Ctrl+V,
-Delete) and, for copy and move, by dragging. `gfx/src/desktop/filework.rs` decides what is done, `gfx/src/filesheet.rs`
+Delete) and, except for the first two, by dragging. `gfx/src/desktop/filework.rs` decides what is done, `gfx/src/filesheet.rs`
 draws the sheet that asks for a name or whether to delete, and three `Provider` calls ask the kernel: `file_do` begins,
 `file_work` says how far it is, `file_stop` ends it. The kernel does the work as the person, in the steps of
 [ADR 0011](adr/0011-long-work-in-steps.md), so owners, access lists, labels and volumes count as they do for `dup`,
@@ -50,8 +50,21 @@ draws the sheet that asks for a name or whether to delete, and three `Provider` 
   copy.txt", "letter copy 2.txt"). A move or a new name that is taken is refused and says so.
 - **Dragging** onto a folder or a place at the side moves within a volume and copies to another one. The folder that would
   take it has an outline. Let go anywhere else, nothing happens.
-- **Deleting is for good**; there is no trash can. The sheet says so, and Cancel is what Enter does until Tab goes to Delete.
-- **One at a time.** Work that takes long shows its progress at the bottom of Files, with Stop. The person can go on
+- **Several at once.** Shift with an arrow, Home or End, or with a click, chooses all from where the choosing began; Ctrl
+  with a click takes one more or one less; Ctrl+A takes all. The kernel says which of the two keys is held just before it
+  hands over a press (`Event::With`). A press on one of several keeps them all, so that they can be dragged; let go
+  without moving, that one alone is chosen. Rename, Open and Print need exactly one.
+- **Delete puts things into the trash can**, the folder `~/Library/Trash`, which each account has for itself and which is
+  made when the first thing goes there. Nothing is asked. Every item there remembers where it was (the tag
+  `aurora.trashed`), and Put Back takes it there again, under another name if its own is taken by now. A folder that is
+  gone is made again. The search and backups leave the trash can out.
+- **For good, after a question:** Shift+Delete, Delete inside the trash can and on another disk (`/media`), and Empty
+  Trash. Cancel is what Enter does there until Tab goes to Delete. What cannot go to the trash can (somebody else's file, one
+  with a label above that of the trash can) is not deleted either; the question comes up with the reason.
+- **One after the other.** Of several items, up to 16 quick ones are done between two pictures. Two copies in one go never
+  get the same name, and one that fails does not keep the rest from being done: a notice names the first and how many more
+  there are. It goes on behind the lock screen, whose notices name no files, but not for another person who signs in.
+- **One thing at a time.** Work that takes long shows its progress at the bottom of Files, with Stop. The person can go on
   meanwhile. When it is done, Files chooses the new item, or a notice says it if the person is elsewhere. What was stopped
   or failed leaves nothing unfinished behind; of a folder that is moved or deleted, what was done already stays done.
 - **The clipboard** holds a file's path here, not its contents, and not beyond the lock screen or for another account. A

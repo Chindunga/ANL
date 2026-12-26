@@ -2354,7 +2354,9 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
         let all: Vec<Found> = self.index.query(&u, q, limit * 4).into_iter().map(|h| Found {
             name: h.entry.name.clone(), path: h.entry.path.clone(), kind: h.entry.kind, vis: h.entry.vis.clone(),
         }).collect();
-        all.into_iter().filter(|f| self.mac_allows(&c, &f.path, false)).take(limit).collect()
+        // What was deleted is not looked for.
+        let bin = format!("{}/", self.trash());
+        all.into_iter().filter(|f| !f.path.starts_with(&bin) && self.mac_allows(&c, &f.path, false)).take(limit).collect()
     }
 
     fn run(&mut self, line: &str) -> Run {

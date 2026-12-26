@@ -4,7 +4,9 @@ use crate::canvas::{Canvas, Color};
 use crate::desktop::{Key, Rect};
 use crate::text::{Face, Fonts};
 use crate::theme::*;
+use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 const PANEL_W: f32 = 440.0;
 const PANEL_H: f32 = 196.0;
@@ -12,7 +14,11 @@ const PANEL_H: f32 = 196.0;
 const NAME_MAX: usize = 255;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ask { Folder, Rename, Delete }
+pub enum Ask { Folder, Rename, Delete, /** Everything in the trash can. */ Empty }
+impl Ask {
+    /// Whether something goes for good.
+    fn deletes(self) -> bool { matches!(self, Ask::Delete | Ask::Empty) }
+}
 /// What the keyboard is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop { Name, Cancel, Go }
@@ -24,6 +30,8 @@ pub struct Sheet {
     /// The item it is about, and whether that is a folder.
     pub old: String,
     pub folder: bool,
+    /// All that is to be deleted.
+    pub all: Vec<String>,
     /// The name as it is typed, where the caret is, and how much from the start on the next key replaces (bytes).
     pub name: String,
     pub caret: usize,
@@ -38,14 +46,24 @@ impl Sheet {
         // Of a file's name the part before the ending is likely to change.
         let marked = if folder { name.len() } else { name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len()) };
         // What cannot be undone is not one key away.
-        let at = if ask == Ask::Delete { Stop::Cancel } else { Stop::Name };
-        Sheet { ask, dir: String::from(dir), old: String::from(old), folder, name: String::from(name), caret: marked, marked, at, msg: String::new() }
+        let at = if ask.deletes() { Stop::Cancel } else { Stop::Name };
+        Sheet { ask, dir: String::from(dir), old: String::from(old), folder, all: Vec::new(), name: String::from(name), caret: marked, marked, at, msg: String::new() }
     }
-    pub fn title(&self) -> &'static str { tr(match self.ask { Ask::Folder => "New Folder", Ask::Rename => "Rename", Ask::Delete => "Delete" }) }
+    /// Asks whether to delete `all` in `dir`; `folder`: the first of them is one.
+    pub fn deleting(ask: Ask, dir: &str, all: Vec<String>, folder: bool) -> Sheet {
+        let mut s = Sheet::new(ask, dir, all.first().map_or("", |n| n.as_str()), folder, "");
+        s.all = all;
+        s
+    }
+    pub fn title(&self) -> &'static str { tr(match self.ask { Ask::Folder => "New Folder", Ask::Rename => "Rename", Ask::Delete => "Delete", Ask::Empty => "Empty Trash" }) }
     /// What the button that does it says.
-    pub fn go(&self) -> &'static str { tr(match self.ask { Ask::Folder => "Create", Ask::Rename => "Rename", Ask::Delete => "Delete" }) }
-    pub fn question(&self) -> String { tr(if self.folder { "Delete “{}” and everything in it?" } else { "Delete “{}”?" }).replace("{}", &self.old) }
-    fn stops(&self) -> &'static [Stop] { if self.ask == Ask::Delete { &[Stop::Cancel, Stop::Go] } else { &[Stop::Name, Stop::Cancel, Stop::Go] } }
+    pub fn go(&self) -> &'static str { tr(match self.ask { Ask::Folder => "Create", Ask::Rename => "Rename", Ask::Delete => "Delete", Ask::Empty => "Empty" }) }
+    pub fn question(&self) -> String {
+        if self.ask == Ask::Empty { return String::from(tr("Delete everything in the Trash?")); }
+        if self.all.len() > 1 { return tr("Delete {} items and everything in them?").replace("{}", &format!("{}", self.all.len())); }
+        tr(if self.folder { "Delete “{}” and everything in it?" } else { "Delete “{}”?" }).replace("{}", &self.old)
+    }
+    fn stops(&self) -> &'static [Stop] { if self.ask.deletes() { &[Stop::Cancel, Stop::Go] } else { &[Stop::Name, Stop::Cancel, Stop::Go] } }
     pub fn step(&mut self, back: bool) {
         let all = self.stops();
         let i = all.iter().position(|s| *s == self.at).unwrap_or(0);
@@ -82,7 +100,7 @@ pub fn buttons(w: f32, h: f32) -> (Rect, Rect) {
 pub fn hit(w: f32, h: f32, s: &Sheet, x: f32, y: f32) -> Option<Option<Stop>> {
     if !panel_rect(w, h).contains(x, y) { return None; }
     let (cancel, go) = buttons(w, h);
-    Some(if cancel.contains(x, y) { Some(Stop::Cancel) } else if go.contains(x, y) { Some(Stop::Go) } else if s.ask != Ask::Delete && field(w, h).contains(x, y) { Some(Stop::Name) } else { None })
+    Some(if cancel.contains(x, y) { Some(Stop::Cancel) } else if go.contains(x, y) { Some(Stop::Go) } else if !s.ask.deletes() && field(w, h).contains(x, y) { Some(Stop::Name) } else { None })
 }
 
 pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h: f32) {
@@ -91,7 +109,7 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h
     cv.fill_rrect(p.x, p.y, p.w, p.h, 18.0, GLASS_TINT, 0.97);
     cv.stroke_rrect(p.x, p.y, p.w, p.h, 18.0, 1.0, WHITE, 0.14);
     f.draw(cv, Face::Semibold, T_TITLE, p.x + 22.0, p.y + 36.0, s.title(), ON_GLASS, 1.0, 0.0);
-    if s.ask == Ask::Delete {
+    if s.ask.deletes() {
         let q = f.fit(Face::Regular, T_BODY, &s.question(), p.w - 44.0, "\u{2026}");
         f.draw(cv, Face::Regular, T_BODY, p.x + 22.0, p.y + 66.0, &q, ON_GLASS, 1.0, 0.0);
         f.draw(cv, Face::Regular, T_BODY, p.x + 22.0, p.y + 88.0, tr("This can’t be undone."), ON_GLASS_DIM, 1.0, 0.0);
@@ -121,7 +139,7 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h
         f.draw(cv, Face::Regular, T_SMALL, p.x + 22.0, p.y + 116.0, &t, ROSE, 1.0, 0.0);
     }
     let (cancel, go) = buttons(w, h);
-    let main = if s.ask == Ask::Delete { ROSE } else { accent };
+    let main = if s.ask.deletes() { ROSE } else { accent };
     cv.fill_rrect(cancel.x, cancel.y, cancel.w, cancel.h, 10.0, WHITE, 0.10);
     f.draw_centered(cv, Face::Semibold, T_BODY, cancel.x + cancel.w * 0.5, cancel.y + 23.0, tr("Cancel"), ON_GLASS, 1.0);
     cv.fill_rrect(go.x, go.y, go.w, go.h, 10.0, crate::canvas::mix(main, BLACK, 0.38), 1.0);
