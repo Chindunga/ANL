@@ -58,6 +58,11 @@ pub fn exercise(v: &mut dyn vfs::Volume) {
         let _ = v.rename("/fz/a", "/fz/b");
         let _ = v.remove("/fz/b");
         let _ = v.sync();
+        // A volume that was repaired is a good one. What cannot be is said, and stays.
+        if let Ok(fixed) = v.repair() {
+            let left = v.check();
+            assert!(fixed.iter().any(|l| l.starts_with("NOT REPAIRED")) || left.as_ref().is_ok_and(|l| l.is_empty()), "{fixed:?}, and then {left:?}");
+        }
     }
 }
 

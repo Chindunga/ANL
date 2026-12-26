@@ -3302,6 +3302,27 @@ def make_nvme_fixture(path):
         subprocess.run(["mcopy", "-i", img, os.path.join(t, "Read me first.txt"), os.path.join(t, "budget.csv"), "::/"], env=env, check=True)
         subprocess.run(["mcopy", "-i", img, os.path.join(t, "Holiday plan 2027.md"), "::/Projects/"], env=env, check=True)
 
+def damage_exfat(img):
+    """What a stick that was pulled out, or one that is wearing out, looks like: a boot sector with a wrong bit, the
+    description of a file and the kind of one of its name's entries, and a cluster marked used that nothing has."""
+    import struct
+    b = bytearray(open(img, "rb").read())
+    sec, clu = 1 << b[108], 1 << (b[108] + b[109])
+    heap, clusters, root = struct.unpack_from("<I", b, 88)[0], struct.unpack_from("<I", b, 92)[0], struct.unpack_from("<I", b, 96)[0]
+    at = lambda c: heap * sec + (c - 2) * clu
+    b[200] ^= 4
+    entries = range(at(root), at(root) + clu, 32)
+    bitmap = next(e for e in entries if b[e] == 0x81)
+    last = at(struct.unpack_from("<I", b, bitmap + 20)[0]) + (clusters - 1) // 8
+    b[last] |= 1 << ((clusters - 1) % 8)
+    letter = b.index("letter.txt".encode("utf-16-le")) - 66      # 64 bytes for the two entries before the name's, two in it
+    assert b[letter] == 0x85, "no letter on the stick"
+    b[letter + 12] ^= 0x10                                       # its date
+    long = b.index("A photo with".encode("utf-16-le")) - 66
+    assert b[long] == 0x85 and b[long + 96] == 0xC1, "no photo on the stick"
+    b[long + 96] = 0x41                                          # the second part of its name: as if not there
+    open(img, "wb").write(b)
+
 def storage_smoke():
     """Drive health (SMART on SATA and NVMe), TRIM of free space that the host image really gives back."""
     def require(pat, after=0, t=60):
@@ -3324,6 +3345,9 @@ def storage_smoke():
         for k in range(nfats):
             f.seek(part + (reserved + k * fatsz) * bps + 9000 * 4); f.write((0x0FFFFFFF).to_bytes(4, "little"))
         f.seek(part + fsinfo * bps + 488); f.write((5).to_bytes(4, "little"))
+    stick_img = "target/storage-exfat.img"
+    if os.path.exists(stick_img): os.remove(stick_img)
+    sh(f"truncate -s 32M {stick_img} && mkfs.exfat -L Camera {stick_img}")
     q = Qemu("storage", DISK=disk, DISK_OPTS=",discard=unmap", NVME=nvme)
     try:
         require(r"frame: [^\n]*locked=true", 0, 240)
@@ -3372,6 +3396,28 @@ def storage_smoke():
             require(r"vfs: fsd for FAT32 \"AURORA-DATA\" ended; started again \(pid \d+, restart 1 of 3\)", n, 20)
             q.run("put /media/aurora-data/after-fsd.txt fsd came back", r"out: wrote")
             q.run("read /media/aurora-data/after-fsd.txt", r"out: fsd came back")
+        # An exFAT stick: written, pulled out, damaged on the host, put in again, repaired; fsck.exfat has the last word.
+        def stick(k):
+            n = q.mark()
+            q.mon(f"drive_add 0 if=none,id=ex{k},file={stick_img},format=raw", 0.5); q.mon(f"device_add usb-storage,bus=xhci.0,port=6,drive=ex{k},id=exstick", 1.0)
+            require(r'vfs: mounted exFAT "Camera" usb\d+ at /media/camera', n, 60)
+        def pull():
+            q.run("sync"); n = q.mark(); q.mon("device_del exstick", 1.0); require(r"vfs: usb\d+ unplugged, /media/camera removed", n, 60)
+        stick(1)
+        q.run("put /media/camera/letter.txt dear reader", r"out: wrote")
+        q.run("put \"/media/camera/A photo with a rather long name.txt\" a picture", r"out: wrote")
+        q.run("mkdir /media/camera/Trip"); q.run("put /media/camera/Trip/day1.txt sunny", r"out: wrote")
+        pull(); damage_exfat(stick_img); stick(2)
+        n = q.mark(); q.run("check", r"out: [^\n]*exFAT check"); time.sleep(2)
+        for what in ["the boot sectors are damaged", r"letter.txt: its entry is damaged", r"rather long name.txt: its entry is damaged", r"1 cluster\(s\) are marked used and belong to nothing"]:
+            if not re.search(r"out: [^\n]*" + what, log()[n:]): failures.append(f"exFAT check does not say: {what}")
+        q.run("check repair", r"out: /media/camera \(exFAT\): 4 repair")
+        q.run("check repair", r"out: /media/camera \(exFAT\): nothing to repair")
+        q.run("read \"/media/camera/A photo with a rather long name.txt\"", r"out: a picture")
+        q.run("read /media/camera/letter.txt", r"out: dear reader"); q.run("read /media/camera/Trip/day1.txt", r"out: sunny")
+        pull()
+        r = sh(f"fsck.exfat -n {stick_img}"); print("  fsck.exfat after repair:", (r.stdout + r.stderr).strip().splitlines()[-1])
+        if r.returncode != 0: failures.append("fsck.exfat finds problems after the repair: " + (r.stdout + r.stderr)[-300:])
         # Block-layer faults (roadmap 8.2): a device error reaches the caller and leaves the volume usable once the
         # device works again; an unanswered request ends the driver and is sent again to its replacement.
         q.run("sync")

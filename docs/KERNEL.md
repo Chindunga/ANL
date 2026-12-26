@@ -591,15 +591,17 @@ Shell commands (repair, trim and the encrypted-disk commands need the admin):
 |---|---|
 | AuraFS | inode checksums, folder links, extents against the bitmap |
 | FAT12/16/32 | cluster chains, cross-links, lost clusters, free count |
-| exFAT and ext2/3/4 | their own verifiers |
+| exFAT | boot sectors and their copy, every entry, cluster chains, the bitmap against what is in use, the table of capital letters |
+| ext2/3/4 | the checksums and the free counts |
 | NTFS | record fixups, index entries against records, data runs inside the volume and marked in `$Bitmap`, `$MFTMirr` against `$MFT` |
 | APFS | node checksums, object-map lookups, folder entries against inodes, extents inside the container |
 | ISO 9660 | the volume fits the device, directory records are well formed, extents inside the volume, no folder loops |
 
-**Repair.** `check repair` covers AuraFS (v1 to v3) and FAT.
+**Repair.** `check repair` covers AuraFS (v1 to v3), FAT and exFAT. What was repaired is clean for a check and for a second repair; what cannot be is said as "NOT REPAIRED".
 - AuraFS repairs are one journaled change:
   - folder entries naming a free, unreadable or already linked inode are removed;
   - inodes in no folder go to `/lost+found/inode-N`;
+  - of a damaged folder what can be read is kept, and an entry whose name is damaged is called `inode-N`;
   - the bitmap is rebuilt from what the inodes hold;
   - blocks two files both claim are reported, not changed.
 - FAT repair does what `fsck.fat -a` does:
@@ -607,6 +609,13 @@ Shell commands (repair, trim and the encrypted-disk commands need the admin):
   - file sizes and chain lengths are made to agree;
   - lost clusters are freed;
   - the free count and FSInfo are rewritten.
+- exFAT repair (`vfs/src/exfat/repair.rs`) keeps all that can still be reached:
+  - the boot sectors come back from their copy, or the copy from them;
+  - a file keeps the clusters that are surely its own, up to its size, and is shortened where they end;
+  - of two files that claim a cluster, one whose entry is as it was written comes before one whose entry is damaged, and after that the one found first;
+  - in a damaged entry, the kinds and the number of its parts are put back where its checksum proves them;
+  - names that cannot be, or that are there twice, get another; parts that belong to nothing are removed;
+  - clusters in use are marked so first, and only then are the lost ones freed; clusters marked bad stay as they are.
 
 The other formats answer that they have a check but no repair.
 
@@ -636,7 +645,7 @@ Limits:
 - A drive that was in a slot at boot cannot be ejected while running.
 - A hot-plugged drive is not used as swap.
 - An NVMe controller's queue memory is not returned when its drive leaves.
-- Repair covers AuraFS and FAT only. ext and exFAT volumes need `e2fsck` or `fsck.exfat` on another system.
+- Repair covers AuraFS, FAT and exFAT. ext volumes need `e2fsck` on another system.
 - An AuraFS volume whose bitmap misses a live block refuses to mount, and there is no offline repair for it yet.
 - SMART self-tests are not started, and health is not watched in the background.
 
@@ -644,7 +653,8 @@ Tested in QEMU:
 - `storage`:
   - SMART on SATA and NVMe;
   - `disk trim` on a disk opened with `discard=unmap`: the host image shrank from 2132 to 1108 KiB;
-  - a damaged FAT32 volume found by `check` and fixed by `check repair`, after which `fsck.fat` finds nothing.
+  - a damaged FAT32 volume found by `check` and fixed by `check repair`, after which `fsck.fat` finds nothing;
+  - an exFAT stick written, pulled out, damaged on the host, put in again and repaired: its files read as before, and `fsck.exfat` finds nothing.
 - `sasbay`: a disk on QEMU's MegaRAID SAS controller was served at boot. Another disk was plugged in twice with `device_add scsi-hd`: devd chose `sas-disk` each time and the disk was mounted and written. It was ejected and pulled in one round, and pulled while still mounted in the other. The files were on the images afterwards, and `fsck.fat` was clean. Then a MegaRAID card was put into a PCIe hot-plug slot, with a disk added to it after
 it came up (`sasb4`, mounted and written), and ejected with its disk. An AHCI card followed in the same slot
 and was ejected.

@@ -9,7 +9,7 @@ use std::string::String;
 use std::vec::Vec;
 
 fn tool(name: &str) -> bool { Command::new("sh").arg("-c").arg(format!("command -v {} >/dev/null", name)).status().map(|s| s.success()).unwrap_or(false) }
-fn have_tools() -> bool { ["mkfs.fat", "mcopy", "mmd", "fsck.fat", "mtype", "sfdisk"].iter().all(|t| tool(t)) }
+pub(crate) fn have_tools() -> bool { ["mkfs.fat", "mcopy", "mmd", "fsck.fat", "mtype", "sfdisk"].iter().all(|t| tool(t)) }
 
 fn tmp(name: &str) -> String { format!("{}/aurora-vfs-{}-{}", std::env::temp_dir().display(), std::process::id(), name) }
 
@@ -20,7 +20,7 @@ fn sh(cmd: &str) -> String {
 }
 
 /// Makes a FAT image with mkfs.fat (`bits` = 12, 16 or 32) and seeds it.
-fn image(name: &str, mib: u32, bits: u32) -> String {
+pub(crate) fn image(name: &str, mib: u32, bits: u32) -> String {
     let p = tmp(name);
     let _ = std::fs::remove_file(&p);
     sh(&format!("truncate -s {}M {} && mkfs.fat -F {} -n TESTVOL {} >/dev/null", mib, p, bits, p));

@@ -31,10 +31,10 @@ Y = yes, R = read only, – = not supported (the operation fails cleanly, see be
 | Snapshots, reflinks | – | Y | – | – | – | – | – | – | – |
 | Crash consistency of Aurora's writes | Journal, copy-on-write | Journal, copy-on-write | Ordered, with a flush between: new clusters and the FAT, then the entry, then the old chain freed | The same, with the bitmap | Its own journal: each change whole or absent | – | – | – | – |
 | Check (`check`) | Y | Y | Y | Y | Y | Y | Y | Y | Y |
-| Repair | Y (`check repair`) | – | Y | – | – | – | – | – | – |
+| Repair | Y (`check repair`) | – | Y | Y | – | – | – | – | – |
 | TRIM of free space (`disk trim`) | Y | – | – | – | – | – | – | – | – |
 | Secure removal (`shred`, `disk scrub`) | Y | – | – | – | – | – | – | – | – |
-| Largest file through the file service (to read: AuraFS files may be longer) | 32 MiB | 32 MiB | 32 MiB (4 GiB on the format) | 32 MiB | 32 MiB | 32 MiB | 32 MiB | 32 MiB | 32 MiB |
+| Largest file through the file service (to read: AuraFS files may be longer) | 32 MiB | 32 MiB | 24 MiB (4 GiB on the format) | 24 MiB | 24 MiB | 24 MiB | 24 MiB | 24 MiB | 24 MiB |
 
 Notes:
 

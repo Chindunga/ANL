@@ -22,7 +22,7 @@
 //!   plain linear one first; Linux and `e2fsck` both accept this.
 //! * Volumes using bigalloc, quotas, meta_bg, encryption, casefolding or
 //!   inline data are read-only. ext2/ext3 volumes (no extents) are read-only.
-use crate::util::{crc16, crc32c, held, le16, le32, parts, put16, put32, read_at, same_name, split, valid_name, write_at};
+use crate::util::{crc16, crc32c, FILE_MAX, held, le16, le32, parts, put16, put32, read_at, same_name, split, valid_name, write_at};
 use crate::jbd2::{self, Journal};
 use crate::{Entry, FsError, Result, Sectors, Volume};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -221,7 +221,10 @@ impl<S: Sectors> Ext<S> {
             gdt.extend(self.block(at)?);
         }
         self.gdt = gdt;
-        Ok(())
+        // The bitmaps and the inodes of every group are on the volume.
+        let table = (self.ipg as u64 * self.isz as u64).div_ceil(self.bs);
+        let on = |at: u64, n: u64| at > self.first_data && at.checked_add(n).is_some_and(|e| e <= self.blocks);
+        if (0..self.groups).all(|g| on(self.block_bitmap(g), 1) && on(self.inode_bitmap(g), 1) && on(self.inode_table(g), table)) { Ok(()) } else { Err(FsError::Corrupt) }
     }
 
     /// Whether every group descriptor's checksum holds, and the copy of the superblock in the next group, if there is a
@@ -647,9 +650,14 @@ impl<S: Sectors> Ext<S> {
         }
         Ok(())
     }
+    /// How many entries a node of an extent tree has, and how many levels are below it.
+    fn node(node: &[u8], seen: u32) -> Result<(usize, u16)> {
+        let n = le16(node, 2) as usize;
+        if le16(node, 0) != EXT_MAGIC || seen > 8 || 12 + n * 12 > node.len() { return Err(FsError::Corrupt); }
+        Ok((n, le16(node, 6)))
+    }
     fn walk_extents(&mut self, node: &[u8], out: &mut Vec<(u64, u64, u64, bool)>, depth_seen: u32) -> Result<()> {
-        if le16(node, 0) != EXT_MAGIC || depth_seen > 8 { return Err(FsError::Corrupt); }
-        let (n, depth) = (le16(node, 2) as usize, le16(node, 6));
+        let (n, depth) = Self::node(node, depth_seen)?;
         for i in 0..n {
             let e = &node[12 + i * 12..24 + i * 12];
             if depth == 0 {
@@ -682,9 +690,9 @@ impl<S: Sectors> Ext<S> {
         Ok(v)
     }
     fn tree_walk(&mut self, node: &[u8], v: &mut Vec<u64>, d: u32) -> Result<()> {
-        if le16(node, 0) != EXT_MAGIC || d > 8 { return Err(FsError::Corrupt); }
-        if le16(node, 6) == 0 { return Ok(()); }
-        for i in 0..le16(node, 2) as usize {
+        let (n, depth) = Self::node(node, d)?;
+        if depth == 0 { return Ok(()); }
+        for i in 0..n {
             let e = &node[12 + i * 12..24 + i * 12];
             let child = (le16(e, 8) as u64) << 32 | le32(e, 4) as u64;
             v.push(child);
@@ -704,7 +712,7 @@ impl<S: Sectors> Ext<S> {
 
     fn read_inode_data(&mut self, n: &Inode) -> Result<Vec<u8>> {
         let size = n.size();
-        if size > (1 << 32) { return Err(FsError::TooLarge); }
+        if size > FILE_MAX { return Err(FsError::TooLarge); }
         if n.flags() & FL_INLINE != 0 {
             if size > 60 { return Err(FsError::Unsupported); }
             return Ok(n.iblock()[..size as usize].to_vec());
@@ -1134,6 +1142,7 @@ impl<S: Sectors> Ext<S> {
                 let (eino, rl, nl) = (le32(&blk, o), le16(&blk, o + 4) as usize, blk[o + 6] as usize);
                 if rl < 8 || o + rl > u { break; }
                 let used = if eino == 0 { 0 } else { (8 + nl + 3) & !3 };
+                if used > rl { return Err(FsError::Corrupt); }
                 if rl - used >= need {
                     if used == 0 { put(&mut blk, o, rl); }
                     else { put16(&mut blk, o + 4, used as u16); put(&mut blk, o + used, rl - used); }

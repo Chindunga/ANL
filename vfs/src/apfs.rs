@@ -13,8 +13,9 @@
 //! * Not supported (reported as such): encrypted volumes (FileVault),
 //!   sealed system volumes, and files stored compressed by macOS
 //!   (decmpfs). Writing is not supported.
-use crate::util::{le16, le32, le64, parts, read_at, same_name};
+use crate::util::{le16, le32, le64, parts, read_at, same_name, times, FILE_MAX};
 use crate::{Entry, FsError, Result, Sectors, Volume};
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -32,7 +33,7 @@ const S_IFLNK: u16 = 0o120000;
 const UF_COMPRESSED: u32 = 0x20;
 
 /// Fletcher-64 as APFS uses it (over the block after the checksum field).
-pub fn fletcher64(b: &[u8]) -> u64 {
+pub(crate) fn fletcher64(b: &[u8]) -> u64 {
     let m = 0xFFFF_FFFFu64;
     let (mut s1, mut s2) = (0u64, 0u64);
     for w in b[8..].chunks_exact(4) { s1 = (s1 + le32(w, 0) as u64) % m; s2 = (s2 + s1) % m; }
@@ -102,13 +103,13 @@ pub fn open<S: Sectors + Clone>(mut dev: S) -> Result<(Vec<Apfs<S>>, Vec<String>
     let (dblocks, dbase) = (le32(&sb, 104), le64(&sb, 112));
     if dblocks & 0x8000_0000 == 0 && dblocks < 4096 {
         for i in 0..dblocks as u64 {
-            let Ok(b) = read_at(&mut dev, (dbase + i) * bs, bs as usize) else { continue };
+            let Ok(b) = times(dbase.saturating_add(i), bs).and_then(|at| read_at(&mut dev, at, bs as usize)) else { continue };
             if &b[32..36] == b"NXSB" && le32(&b, 24) & 0xFFFF == 1 && valid(&b) && le64(&b, 16) > le64(&sb, 16) { sb = b; }
         }
     }
     let xid = le64(&sb, 16);
-    let total = le64(&sb, 40) * bs;
-    let omap_phys = read_at(&mut dev, le64(&sb, 160) * bs, bs as usize)?;
+    let total = times(le64(&sb, 40), bs)?;
+    let omap_phys = read_at(&mut dev, times(le64(&sb, 160), bs)?, bs as usize)?;
     let c_omap = le64(&omap_phys, 48);
     let maxfs = (le32(&sb, 180) as usize).min(100);
     let mut out = Vec::new();
@@ -119,14 +120,14 @@ pub fn open<S: Sectors + Clone>(mut dev: S) -> Result<(Vec<Apfs<S>>, Vec<String>
         let probe = Apfs { dev: dev.clone(), bs, xid, omap: c_omap, root: 0, name: String::new(), serial: 0, total, used: 0, hashed_hint: true };
         let mut probe = probe;
         let Ok(pa) = probe.omap_lookup(c_omap, oid) else { continue };
-        let v = read_at(&mut dev, pa * bs, bs as usize)?;
+        let v = read_at(&mut dev, times(pa, bs)?, bs as usize)?;
         if &v[32..36] != b"APSB" { continue; }
         let name = String::from_utf8_lossy(&v[704..960]).trim_end_matches('\0').into();
         let incompat = le64(&v, 56);
         let encrypted = le64(&v, 264) & 1 == 0;
         if encrypted || incompat & 0x20 != 0 { skipped.push(name); continue; }
-        let vom = read_at(&mut dev, le64(&v, 128) * bs, bs as usize)?;
-        let mut a = Apfs { dev: dev.clone(), bs, xid, omap: le64(&vom, 48), root: 0, name, serial: le32(&v, 240), total, used: le64(&v, 88) * bs, hashed_hint: incompat & 0x9 != 0 };
+        let vom = read_at(&mut dev, times(le64(&v, 128), bs)?, bs as usize)?;
+        let mut a = Apfs { dev: dev.clone(), bs, xid, omap: le64(&vom, 48), root: 0, name, serial: le32(&v, 240), total, used: le64(&v, 88).saturating_mul(bs), hashed_hint: incompat & 0x9 != 0 };
         a.root = a.omap_lookup(a.omap, le64(&v, 136))?;
         out.push(a);
     }
@@ -135,7 +136,7 @@ pub fn open<S: Sectors + Clone>(mut dev: S) -> Result<(Vec<Apfs<S>>, Vec<String>
 
 impl<S: Sectors> Apfs<S> {
     fn node(&mut self, paddr: u64) -> Result<Node> {
-        let b = read_at(&mut self.dev, paddr * self.bs, self.bs as usize)?;
+        let b = read_at(&mut self.dev, times(paddr, self.bs)?, self.bs as usize)?;
         if !valid(&b) { return Err(FsError::Corrupt); }
         Node::parse(b, self.bs as usize)
     }
@@ -166,11 +167,12 @@ impl<S: Sectors> Apfs<S> {
     fn records(&mut self, oid: u64, ty: u8) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut out = Vec::new();
         let root = self.root;
-        self.scan(root, oid, ty, &mut out, 0)?;
+        self.scan(root, oid, ty, &mut out, &mut BTreeSet::new())?;
         Ok(out)
     }
-    fn scan(&mut self, paddr: u64, oid: u64, ty: u8, out: &mut Vec<(Vec<u8>, Vec<u8>)>, depth: u32) -> Result<()> {
-        if depth > 16 { return Err(FsError::Corrupt); }
+    fn scan(&mut self, paddr: u64, oid: u64, ty: u8, out: &mut Vec<(Vec<u8>, Vec<u8>)>, seen: &mut BTreeSet<u64>) -> Result<()> {
+        // A node that is reached twice would make a tree without end of a small one.
+        if !seen.insert(paddr) { return Err(FsError::Corrupt); }
         let n = self.node(paddr)?;
         let want = (oid, ty);
         if n.leaf {
@@ -190,7 +192,7 @@ impl<S: Sectors> Apfs<S> {
         for c in kids {
             let omap = self.omap;
             let p = self.omap_lookup(omap, c)?;
-            self.scan(p, oid, ty, out, depth + 1)?;
+            self.scan(p, oid, ty, out, seen)?;
         }
         Ok(())
     }
@@ -202,10 +204,10 @@ impl<S: Sectors> Apfs<S> {
         let mut p: Vec<String> = Vec::new();
         let mut recs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let root = self.root;
-        self.collect(root, 0, &mut recs, &mut p);
+        self.collect(root, &mut BTreeSet::new(), &mut recs, &mut p);
         let blocks = self.total / self.bs;
-        let mut inodes = alloc::collections::BTreeSet::new();
-        let mut named = alloc::collections::BTreeSet::new();
+        let mut inodes = BTreeSet::new();
+        let mut named = BTreeSet::new();
         for (k, v) in &recs {
             let (id, ty) = key_id(k);
             match ty {
@@ -213,7 +215,7 @@ impl<S: Sectors> Apfs<S> {
                 T_DREC if v.len() >= 8 => { named.insert(le64(v, 0)); }
                 T_EXTENT if v.len() >= 16 && k.len() >= 16 => {
                     let (len, phys) = (le64(v, 0) & 0x00FF_FFFF_FFFF_FFFF, le64(v, 8));
-                    if phys != 0 && phys + len.div_ceil(self.bs) > blocks {
+                    if phys != 0 && phys.saturating_add(len.div_ceil(self.bs)) > blocks {
                         p.push(format!("extent of object {} at block {} runs past the container", id, phys));
                     }
                 }
@@ -233,15 +235,15 @@ impl<S: Sectors> Apfs<S> {
     }
 
     /// Every record of the tree under `paddr`; damaged nodes go into `p`.
-    fn collect(&mut self, paddr: u64, depth: u32, out: &mut Vec<(Vec<u8>, Vec<u8>)>, p: &mut Vec<String>) {
-        if depth > 16 { p.push(String::from("file-system tree deeper than 16 levels")); return; }
+    fn collect(&mut self, paddr: u64, seen: &mut BTreeSet<u64>, out: &mut Vec<(Vec<u8>, Vec<u8>)>, p: &mut Vec<String>) {
+        if !seen.insert(paddr) { p.push(format!("tree node at block {} is in the tree twice", paddr)); return; }
         let n = match self.node(paddr) { Ok(n) => n, Err(_) => { p.push(format!("tree node at block {} has a bad checksum or layout", paddr)); return; } };
         for i in 0..n.n {
             let Some((k, v)) = n.kv(i) else { p.push(format!("tree node at block {}: entry {} damaged", paddr, i)); continue };
             if n.leaf { out.push((k.to_vec(), v.to_vec())); continue; }
             let omap = self.omap;
             match self.omap_lookup(omap, le64(v, 0)) {
-                Ok(c) => self.collect(c, depth + 1, out, p),
+                Ok(c) => self.collect(c, seen, out, p),
                 Err(_) => p.push(format!("object {} is missing from the object map", le64(v, 0))),
             }
         }
@@ -281,6 +283,7 @@ impl<S: Sectors> Apfs<S> {
             let n = le16(v, 92) as usize;
             let mut data = 96 + n * 4;
             for i in 0..n {
+                if 96 + i * 4 + 4 > v.len() { break; }
                 let (t, sz) = (v[96 + i * 4], le16(v, 96 + i * 4 + 2) as usize);
                 if t == 8 && data + 8 <= v.len() { size = le64(v, data); }
                 data += (sz + 7) & !7;
@@ -294,7 +297,7 @@ impl<S: Sectors> Apfs<S> {
             let nl = le16(&k, 8) as usize;
             if k.len() >= 10 + nl && &k[10..10 + nl] == b"com.apple.fs.symlink\0" && le16(&v, 0) & 2 != 0 {
                 let l = le16(&v, 2) as usize;
-                let mut t = v[4..(4 + l).min(v.len())].to_vec();
+                let mut t = v.get(4..(4 + l).min(v.len())).unwrap_or_default().to_vec();
                 while t.last() == Some(&0) { t.pop(); }
                 return Ok(t);
             }
@@ -307,13 +310,13 @@ impl<S: Sectors> Apfs<S> {
         let (mode, size, _, private, bsd) = Self::meta(&v);
         if mode & S_IFMT == S_IFDIR { return Err(FsError::IsDir); }
         if bsd & UF_COMPRESSED != 0 { return Err(FsError::Unsupported); }
-        if size > 1 << 32 { return Err(FsError::TooLarge); }
+        if size > FILE_MAX { return Err(FsError::TooLarge); }
         let mut out = vec![0u8; size as usize];
         for (k, val) in self.records(private, T_EXTENT)? {
             let (log, len, phys) = (le64(&k, 8), le64(&val, 0) & 0x00FF_FFFF_FFFF_FFFF, le64(&val, 8));
             if phys == 0 || log >= size { continue; }
             let n = len.min(size - log) as usize;
-            let chunk = read_at(&mut self.dev, phys * self.bs, n)?;
+            let chunk = read_at(&mut self.dev, times(phys, self.bs)?, n)?;
             out[log as usize..log as usize + n].copy_from_slice(&chunk);
         }
         Ok(out)

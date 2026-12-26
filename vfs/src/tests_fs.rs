@@ -10,18 +10,18 @@ use std::string::String;
 use std::vec::Vec;
 
 fn tool(name: &str) -> bool { Command::new("sh").arg("-c").arg(format!("command -v {} >/dev/null", name)).status().map(|s| s.success()).unwrap_or(false) }
-fn tools(t: &[&str]) -> bool { t.iter().all(|t| tool(t)) }
-fn tmp(name: &str) -> String { format!("{}/aurora-fs-{}-{}", std::env::temp_dir().display(), std::process::id(), name) }
-fn run(cmd: &str) -> (bool, String) {
+pub(crate) fn tools(t: &[&str]) -> bool { t.iter().all(|t| tool(t)) }
+pub(crate) fn tmp(name: &str) -> String { format!("{}/aurora-fs-{}-{}", std::env::temp_dir().display(), std::process::id(), name) }
+pub(crate) fn run(cmd: &str) -> (bool, String) {
     let o = Command::new("sh").arg("-c").arg(cmd).output().unwrap();
     (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
 }
-fn sh(cmd: &str) -> String { let (ok, out) = run(cmd); assert!(ok, "{} failed: {}", cmd, out); out }
+pub(crate) fn sh(cmd: &str) -> String { let (ok, out) = run(cmd); assert!(ok, "{} failed: {}", cmd, out); out }
 fn names(v: &mut dyn Volume, p: &str) -> Vec<String> { let mut n: Vec<String> = v.list(p).unwrap().into_iter().map(|e| e.name).collect(); n.sort(); n }
-fn disk(path: &str) -> Shared<MemDisk> { Shared::new(MemDisk(std::fs::read(path).unwrap())) }
-fn save(d: &Shared<MemDisk>, path: &str) { std::fs::write(path, &d.0.borrow().0).unwrap(); }
-fn pattern(n: usize, k: u32) -> Vec<u8> { (0..n as u32).map(|i| (i.wrapping_mul(k) % 251) as u8).collect() }
-fn testdata(name: &str) -> String {
+pub(crate) fn disk(path: &str) -> Shared<MemDisk> { Shared::new(MemDisk(std::fs::read(path).unwrap())) }
+pub(crate) fn save(d: &Shared<MemDisk>, path: &str) { std::fs::write(path, &d.0.borrow().0).unwrap(); }
+pub(crate) fn pattern(n: usize, k: u32) -> Vec<u8> { (0..n as u32).map(|i| (i.wrapping_mul(k) % 251) as u8).collect() }
+pub(crate) fn testdata(name: &str) -> String {
     // Tests run in parallel and several use the same image: give each call its own file,
     // or one test can read another's half-written copy.
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -105,7 +105,7 @@ fn iso9660_rock_ridge_and_joliet_from_xorriso() {
 
 // ---------------------------------------------------------------- ext2/3/4
 
-fn ext_seed(tag: &str) -> String {
+pub(crate) fn ext_seed(tag: &str) -> String {
     let src = tmp(&format!("extsrc-{}", tag));
     let _ = std::fs::remove_dir_all(&src);
     std::fs::create_dir_all(format!("{}/Photos/2026", src)).unwrap();
@@ -421,6 +421,18 @@ fn find_in(img: &[u8], needle: &[u8], unit: usize, at: usize, magic: &[u8]) -> O
     None
 }
 fn utf16(s: &str) -> Vec<u8> { s.encode_utf16().flat_map(|c| c.to_le_bytes()).collect() }
+
+/// Who asks for a file asks how long it is first, and is told how long the link to it is.
+#[test]
+fn a_link_to_a_file_that_is_too_long_is_refused() {
+    if !tools(&["mkfs.ext4"]) { return; }
+    let (src, img) = (tmp("longsrc"), tmp("long.img"));
+    sh(&format!("rm -rf {src} {img}; mkdir {src}; echo hello > {src}/short; truncate -s 3G {src}/long; ln -s long {src}/to-long; ln -s short {src}/to-short; truncate -s 16M {img}; mkfs.ext4 -q -F -d {src} {img}"));
+    let mut v = ext::Ext::mount(disk(&img), true).unwrap();
+    assert!(v.stat("/to-long").unwrap().size < 10);
+    assert_eq!((v.read("/to-long"), v.read("/to-short")), (Err(FsError::TooLarge), Ok(b"hello\n".to_vec())));
+    sh(&format!("rm -rf {src} {img}"));
+}
 
 #[test]
 fn ntfs_check_finds_a_damaged_record() {

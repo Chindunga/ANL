@@ -10,7 +10,7 @@
 //!   duplicates hidden, metadata files ($MFT, $Bitmap, ...) hidden.
 //! * Not supported (reported as such): compressed and encrypted files.
 //!   Writing is not supported; NTFS volumes are mounted read-only.
-use crate::util::{filetime, le16, le32, le64, parts, read_at, same_name, TABLE_MAX, utf16le};
+use crate::util::{filetime, le16, le32, le64, parts, read_at, same_name, times, FILE_MAX, TABLE_MAX, utf16le};
 use crate::{Entry, FsError, Result, Sectors, Volume};
 use alloc::format;
 use alloc::string::String;
@@ -113,17 +113,17 @@ impl<S: Sectors> Ntfs<S> {
         if &b[3..11] != b"NTFS    " { return Err(FsError::BadMagic); }
         let bps = le16(&b, 11) as u64;
         let spc_raw = b[13];
-        let spc = if spc_raw > 0x80 { 1u64 << (256 - spc_raw as u32) } else { spc_raw as u64 };
-        if !matches!(bps, 256..=4096) || spc == 0 { return Err(FsError::Corrupt); }
+        let spc = if spc_raw > 0x80 { 1u64.checked_shl(256 - spc_raw as u32).unwrap_or(0) } else { spc_raw as u64 };
+        if !matches!(bps, 256..=4096) || spc == 0 || bps.saturating_mul(spc) > 2 << 20 { return Err(FsError::Corrupt); }
         let cluster = bps * spc;
         let cpr = b[64] as i8;
-        let rsize = if cpr > 0 { cpr as usize * cluster as usize } else { 1usize << (-(cpr as i32)) as u32 };
+        let rsize = if cpr > 0 { cpr as usize * cluster as usize } else { 1usize.checked_shl(cpr.unsigned_abs() as u32).unwrap_or(0) };
         if !(256..=65536).contains(&rsize) { return Err(FsError::Corrupt); }
-        let total = le64(&b, 40) * bps;
+        let total = times(le64(&b, 40), bps)?;
         let mft_lcn = le64(&b, 48);
         let mut fs = Ntfs { dev, cluster, rsize, mft: vec![(u64::MAX, Some(mft_lcn))], serial: le32(&b, 72), label: String::new(), total, free: 0 };
         // Record 0 ($MFT) describes where the rest of the MFT lives.
-        let mut r0 = read_at(&mut fs.dev, mft_lcn * cluster, rsize)?;
+        let mut r0 = read_at(&mut fs.dev, times(mft_lcn, cluster)?, rsize)?;
         if &r0[0..4] != b"FILE" { return Err(FsError::Corrupt); }
         fixup(&mut r0)?;
         let data = parse_attrs(&r0).into_iter().find(|a| a.ty == T_DATA && a.name.is_empty() && a.nonres).ok_or(FsError::Corrupt)?;
@@ -154,14 +154,15 @@ impl<S: Sectors> Ntfs<S> {
     fn read_runs(&mut self, runs: &[(u64, Option<u64>)], start: u64, len: usize) -> Result<Vec<u8>> {
         // Bytes [start, start+len) of a non-resident stream.
         let mut out = vec![0u8; len];
-        let (mut vpos, end) = (0u64, start + len as u64);
+        let (mut vpos, end) = (0u64, start.checked_add(len as u64).ok_or(FsError::Corrupt)?);
         for &(n, lcn) in runs {
-            let (rs, re) = (vpos * self.cluster, (vpos + n) * self.cluster);
-            vpos += n;
+            let to = vpos.checked_add(n).ok_or(FsError::Corrupt)?;
+            let (rs, re) = (times(vpos, self.cluster)?, times(to, self.cluster)?);
+            vpos = to;
             if re <= start || rs >= end { continue; }
             let Some(l) = lcn else { continue };
             let (a, b) = (rs.max(start), re.min(end));
-            let disk = l * self.cluster + (a - rs);
+            let disk = times(l, self.cluster)?.checked_add(a - rs).ok_or(FsError::Corrupt)?;
             let chunk = read_at(&mut self.dev, disk, (b - a) as usize)?;
             out[(a - start) as usize..(b - start) as usize].copy_from_slice(&chunk);
         }
@@ -170,7 +171,7 @@ impl<S: Sectors> Ntfs<S> {
 
     fn record(&mut self, n: u64) -> Result<Vec<u8>> {
         let mft = self.mft.clone();
-        let mut r = self.read_runs(&mft, n * self.rsize as u64, self.rsize)?;
+        let mut r = self.read_runs(&mft, times(n, self.rsize as u64)?, self.rsize)?;
         if &r[0..4] != b"FILE" { return Err(FsError::NotFound); }
         fixup(&mut r)?;
         if le16(&r, 22) & 1 == 0 { return Err(FsError::NotFound); }
@@ -207,7 +208,7 @@ impl<S: Sectors> Ntfs<S> {
         let mut pieces: Vec<&Attr> = core::iter::once(a).chain(more.iter()).collect();
         pieces.sort_by_key(|p| p.start_vcn);
         let runs: Vec<_> = pieces.iter().flat_map(|p| p.runs.iter().cloned()).collect();
-        if a.size > 1 << 32 { return Err(FsError::TooLarge); }
+        if a.size > FILE_MAX { return Err(FsError::TooLarge); }
         let mut d = self.read_runs(&runs, 0, a.size as usize)?;
         for x in &mut d[(a.init.min(a.size)) as usize..] { *x = 0; }
         Ok(d)
@@ -306,7 +307,7 @@ impl<S: Sectors> Ntfs<S> {
             for a in attrs.iter().filter(|a| a.nonres) {
                 for &(n, lcn) in &a.runs {
                     let Some(l) = lcn else { continue };
-                    if l + n > clusters { p.push(format!("{}: data run {}+{} past the end of the volume", path, l, n)); continue; }
+                    if l.saturating_add(n) > clusters { p.push(format!("{}: data run {}+{} past the end of the volume", path, l, n)); continue; }
                     if let Some(b) = &bits {
                         if let Some(c) = (l..l + n).find(|&c| (c / 8) as usize >= b.len() || b[(c / 8) as usize] & (1 << (c % 8)) == 0) {
                             p.push(format!("{}: cluster {} in use but free in $Bitmap", path, c));

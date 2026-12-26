@@ -949,6 +949,12 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   recovered by both with the same result, and volumes cut off from Linux taken over by Aurora), and by boot 8. Also
   found: on a volume fresh from `mkfs`, most groups are only marked as empty, and Aurora left those out, so a new
   20 GB disk was full after 1.2 GB. They are used now.
+- **Damaged volumes (2026-12-26).** `check repair` repairs exFAT (`vfs/src/exfat/repair.rs`). Host tests damage a volume in
+  chosen ways and in 20,000 random ones, and `fsck.exfat` judges each after the repair. The `storage` suite does it to
+  a USB stick between two visits. `vfs/src/tests_damage.rs` damages the tables of every format, uses the volume as
+  a person would, and allows neither a stop, nor reading without end, nor too much memory; what says it is repaired has to be clean
+  for a check. It found more than ten faults, in all formats but ISO 9660 (finding 22 of [SECURITY-REVIEW.md](SECURITY-REVIEW.md)); the `fs_image` fuzz target has the same
+  rule for repairs now.
 - **The name on the network (2026-12-25).** `discoverable` is a setting of configd's, off at first. With it on, the
   kernel gives netd the name (`OP_NAME`) and opens UDP port 5353 in the firewall. netd tells the DHCP server and keeps
   `<name>.local` with `netproto::mdns` (10 host tests, one with several machines on one link; the `dns` fuzz target).

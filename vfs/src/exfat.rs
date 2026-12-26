@@ -8,6 +8,7 @@
 //!   own up-case table), so `fsck.exfat` and other systems accept them.
 //! * As with FAT, new data goes to new clusters before the directory entry
 //!   points at it; the old clusters are freed afterwards.
+//! * The boot sectors are read from their copy when they are damaged.
 use crate::fat::{epoch_of, fat_time, from_wall, to_wall};
 use crate::util::{held, le16, le32, le64, parts, put16, put32, put64, read_at, same_name, split, utf16le, valid_name, write_at};
 use crate::{Entry, FsError, Result, Sectors, Volume};
@@ -15,6 +16,8 @@ use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+
+mod repair;
 
 const EOC: u32 = 0xFFFF_FFFF;
 const ATTR_DIR: u16 = 0x10;
@@ -64,10 +67,46 @@ fn set_checksum(set: &[u8]) -> u16 {
     c
 }
 
+/// What [`ExFat::tables`] finds, each with where in the root its entry is.
+struct Tables { bitmap: Option<(usize, Chain)>, capitals: Option<(usize, Vec<u16>)> }
+
+/// The checksum of the table of capital letters that nearly every volume has, the one the specification recommends.
+const CAPITALS: u32 = 0xE619_D30D;
+fn capitals_sum(t: &[u8]) -> u32 { t.iter().fold(0, |c: u32, &x| c.rotate_right(1).wrapping_add(x as u32)) }
+/// The volume's table of capital letters (0xFFFF n: the next n letters are their own), if the letters and digits of
+/// ASCII have the ones that the format demands. With others, all names could be one.
+fn capitals(raw: &[u8]) -> Option<Vec<u16>> {
+    let mut map: Vec<u16> = (0..=0xFFFFu32).map(|c| c as u16).collect();
+    let (mut i, mut ch) = (0usize, 0usize);
+    while i + 1 < raw.len() && ch < 0x10000 {
+        let v = le16(raw, i);
+        i += 2;
+        if v == 0xFFFF && i + 1 < raw.len() { ch += le16(raw, i) as usize; i += 2; continue; }
+        map[ch] = v;
+        ch += 1;
+    }
+    (0..128u8).all(|c| map[c as usize] == c.to_ascii_uppercase() as u16).then_some(map)
+}
+
 impl<S: Sectors> ExFat<S> {
+    /// The twelve boot sectors at `off`, if they are what the checksum in the last says.
+    fn region(dev: &mut S, off: u64) -> Option<Vec<u8>> {
+        let shift = read_at(dev, off, 512).ok().filter(|b| &b[3..11] == b"EXFAT   " && (9..=12).contains(&b[108]))?[108];
+        let r = read_at(dev, off, 12 << shift).ok()?;
+        let mut c: u32 = 0;
+        for (i, &x) in r[..11 << shift].iter().enumerate() {
+            // The volume's flags and how full it is may change.
+            if i == 106 || i == 107 || i == 112 { continue; }
+            c = c.rotate_right(1).wrapping_add(x as u32);
+        }
+        (le32(&r, 11 << shift) == c).then_some(r)
+    }
+
     pub fn mount(mut dev: S, ro: bool) -> Result<Self> {
         let b = read_at(&mut dev, 0, 512)?;
         if &b[3..11] != b"EXFAT   " { return Err(FsError::BadMagic); }
+        // The copy lies right after the first twelve sectors, whatever their size is.
+        let b = Self::region(&mut dev, 0).or_else(|| (9..=12).find_map(|shift| Self::region(&mut dev, 12 << shift).filter(|r| r[108] == shift))).ok_or(FsError::Corrupt)?;
         let (bs_shift, spc_shift) = (b[108] as u32, b[109] as u32);
         if !(9..=12).contains(&bs_shift) || bs_shift + spc_shift > 25 { return Err(FsError::Corrupt); }
         let bps = 1u64 << bs_shift;
@@ -78,47 +117,48 @@ impl<S: Sectors> ExFat<S> {
             dirty: BTreeSet::new(), upcase: Vec::new(), free: 0, clock: 0, zone: 0, ro,
         };
         if fs.root < 2 || fs.root >= fs.clusters + 2 { return Err(FsError::Corrupt); }
-        // Boot region checksum (sectors 0-10, sector 11 holds it).
-        let region = read_at(&mut fs.dev, 0, (bps * 12) as usize)?;
-        let mut c: u32 = 0;
-        for (i, &x) in region[..(bps * 11) as usize].iter().enumerate() {
-            if i == 106 || i == 107 || i == 112 { continue; }
-            c = ((if c & 1 != 0 { 0x8000_0000u32 } else { 0 }) + (c >> 1)).wrapping_add(x as u32);
-        }
-        if le32(&region, (bps * 11) as usize) != c { return Err(FsError::Corrupt); }
-        let root = Chain { first: fs.root, len: 0, nofat: false };
-        let data = fs.read_chain(root)?;
-        let mut upcase: Option<Chain> = None;
-        for e in data.chunks_exact(32) {
-            match e[0] {
-                0x00 => break,
-                0x81 if e[1] & 1 == 0 => fs.bitmap_chain = Chain { first: le32(e, 20), len: le64(e, 24), nofat: false },
-                0x82 => upcase = Some(Chain { first: le32(e, 20), len: le64(e, 24), nofat: false }),
-                0x83 => { let n = (e[1] as usize).min(11); fs.label = utf16le(&e[2..2 + n * 2]); }
-                _ => {}
-            }
-        }
-        if fs.bitmap_chain.first == 0 { return Err(FsError::Corrupt); }
+        let clusters = fs.root_clusters()?;
+        let data = fs.read_clusters(&clusters)?;
+        if let Some(e) = data.chunks_exact(32).take_while(|e| e[0] != 0).find(|e| e[0] == 0x83) { fs.label = utf16le(&e[2..2 + (e[1] as usize).min(11) * 2]); }
+        let own = fs.tables(&data);
+        fs.bitmap_chain = own.bitmap.ok_or(FsError::Corrupt)?.1;
         let mut bm = fs.read_chain(fs.bitmap_chain)?;
-        bm.truncate(((fs.clusters + 7) / 8) as usize);
+        let bytes = fs.clusters.div_ceil(8) as usize;
+        if bm.len() < bytes { return Err(FsError::Corrupt); }
+        bm.truncate(bytes);
         fs.bitmap = bm;
         fs.free = (0..fs.clusters).filter(|&i| fs.bitmap[(i / 8) as usize] & (1 << (i % 8)) == 0).count() as u32;
-        // Up-case table (compressed: 0xFFFF n = n identity mappings).
-        let mut map: Vec<u16> = (0..=0xFFFFu32).map(|c| c as u16).collect();
-        if let Some(uc) = upcase {
-            let raw = fs.read_chain(uc)?;
-            let mut i = 0usize;
-            let mut ch = 0usize;
-            while i + 1 < raw.len() && ch < 0x10000 {
-                let v = le16(&raw, i);
-                i += 2;
-                if v == 0xFFFF && i + 1 < raw.len() { ch += le16(&raw, i) as usize; i += 2; continue; }
-                map[ch] = v;
-                ch += 1;
+        fs.upcase = own.capitals.map(|(_, map)| map).unwrap_or_else(|| (0..=0xFFFFu32).map(|c| {
+            let mut up = char::from_u32(c).into_iter().flat_map(char::to_uppercase);
+            match (up.next(), up.next()) { (Some(u), None) => u16::try_from(u as u32).unwrap_or(c as u16), _ => c as u16 }
+        }).collect());
+        Ok(fs)
+    }
+
+    /// The clusters of the root, up to where its chain breaks or comes back to itself.
+    fn root_clusters(&mut self) -> Result<Vec<u32>> {
+        let (mut v, mut had, mut c) = (Vec::new(), BTreeSet::new(), self.root);
+        while self.valid(c) && had.insert(c) { v.push(c); c = self.fat_get(c)?; }
+        Ok(v)
+    }
+
+    /// The bitmap and the table of capital letters that the root names: of each the first that can be one, as damage
+    /// makes other entries look like theirs.
+    fn tables(&mut self, root: &[u8]) -> Tables {
+        let mut own = Tables { bitmap: None, capitals: None };
+        for (at, e) in root.chunks_exact(32).take_while(|e| e[0] != 0).enumerate() {
+            let ch = Chain { first: le32(e, 20), len: le64(e, 24), nofat: false };
+            if e[0] == 0x81 && e[1] & 1 == 0 && own.bitmap.is_none() && self.valid(ch.first) && ch.len == self.clusters.div_ceil(8) as u64 { own.bitmap = Some((at, ch)); }
+            // The table lies in one piece, so if its chain is broken it can still be read.
+            if e[0] == 0x82 && own.capitals.is_none() && ch.len <= 128 << 10 {
+                own.capitals = [false, true].into_iter().find_map(|nofat| {
+                    let raw = self.read_chain(Chain { nofat, ..ch }).ok()?;
+                    let sum = capitals_sum(&raw);
+                    if sum == le32(e, 4) || sum == CAPITALS { capitals(&raw) } else { None }
+                }).map(|map| (at, map));
             }
         }
-        fs.upcase = map;
-        Ok(fs)
+        own
     }
 
     fn csize(&self) -> u64 { self.bps * self.spc }
@@ -151,6 +191,12 @@ impl<S: Sectors> ExFat<S> {
 
     fn read_chain(&mut self, ch: Chain) -> Result<Vec<u8>> {
         let cl = self.clusters_of(ch)?;
+        let mut out = self.read_clusters(&cl)?;
+        if ch.len > 0 { out.truncate(ch.len as usize); }
+        Ok(out)
+    }
+
+    fn read_clusters(&mut self, cl: &[u32]) -> Result<Vec<u8>> {
         let cs = self.csize();
         let mut out = Vec::with_capacity(held(&self.dev, cl.len() as u64 * cs)?);
         // Read runs of consecutive clusters in one go.
@@ -162,7 +208,6 @@ impl<S: Sectors> ExFat<S> {
             out.extend(read_at(&mut self.dev, off, ((j - i) as u64 * cs) as usize)?);
             i = j;
         }
-        if ch.len > 0 { out.truncate(ch.len as usize); }
         Ok(out)
     }
 
@@ -433,34 +478,6 @@ impl<S: Sectors> ExFat<S> {
         for k in 0..n.count { set[k * 32] &= 0x7F; }
         self.put_entries(dir, n.slot, &set)
     }
-
-    /// Consistency check: bitmap against every chain reachable from root.
-    pub fn verify(&mut self) -> Result<Vec<String>> {
-        let mut used = vec![false; self.clusters as usize + 2];
-        let mut bad = Vec::new();
-        let mut mark = |fs: &mut Self, ch: Chain, what: &str, bad: &mut Vec<String>| -> Result<()> {
-            for c in fs.clusters_of(ch)? { if used[c as usize] { bad.push(alloc::format!("cluster {} used twice ({})", c, what)); } used[c as usize] = true; }
-            Ok(())
-        };
-        let root = Chain { first: self.root, len: 0, nofat: false };
-        mark(self, root, "root", &mut bad)?;
-        let bc = self.bitmap_chain;
-        mark(self, bc, "bitmap", &mut bad)?;
-        let rd = self.read_chain(root)?;
-        for e in rd.chunks_exact(32) { if e[0] == 0x82 { mark(self, Chain { first: le32(e, 20), len: le64(e, 24), nofat: false }, "up-case", &mut bad)?; } }
-        let mut stack = alloc::vec![root];
-        while let Some(d) = stack.pop() {
-            let data = self.read_chain(d)?;
-            for n in self.parse(&data) {
-                let set = &data[n.slot * 32..(n.slot + n.count) * 32];
-                if set_checksum(set) != le16(set, 2) { bad.push(alloc::format!("{}: entry set checksum", n.name)); }
-                if n.chain.first != 0 { mark(self, n.chain, &n.name, &mut bad)?; }
-                if n.dir() && n.chain.first != 0 { stack.push(n.chain); }
-            }
-        }
-        for c in 2..self.clusters + 2 { if self.bit(c) != used[c as usize] { bad.push(alloc::format!("cluster {}: bitmap says {}", c, if self.bit(c) { "used" } else { "free" })); if bad.len() > 20 { break; } } }
-        Ok(bad)
-    }
 }
 
 impl<S: Sectors> Volume for ExFat<S> {
@@ -565,6 +582,7 @@ impl<S: Sectors> Volume for ExFat<S> {
     }
     fn restart(&mut self) -> bool { self.dev.restart() }
     fn check(&mut self) -> Result<Vec<String>> { self.verify() }
+    fn repair(&mut self) -> Result<Vec<String>> { ExFat::repair(self) }
 }
 impl<S: Sectors> ExFat<S> {
     fn put_bitmap(&mut self) -> Result<()> {

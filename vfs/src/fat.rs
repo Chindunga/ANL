@@ -39,7 +39,9 @@ fn bpb(s: &[u8]) -> Option<Bpb> {
     let root_entries = le16(s, 17) as u32;
     let total = if le16(s, 19) != 0 { le16(s, 19) as u32 } else { le32(s, 32) };
     let fat_sz = if le16(s, 22) != 0 { le16(s, 22) as u32 } else { le32(s, 36) };
-    if !matches!(bps, 512 | 1024 | 2048 | 4096) || spc == 0 || !spc.is_power_of_two() || reserved == 0 || nfats == 0 || fat_sz == 0 || total == 0 { return None; }
+    if !matches!(bps, 512 | 1024 | 2048 | 4096) || spc == 0 || !spc.is_power_of_two() || reserved == 0 || nfats == 0 || fat_sz == 0 { return None; }
+    // The tables come before the files: then every sum of these is below the volume's size.
+    if reserved as u64 + nfats as u64 * fat_sz as u64 + (root_entries as u64 * 32).div_ceil(bps as u64) >= total as u64 { return None; }
     Some(Bpb { bps, spc, reserved, nfats, root_entries, total, fat_sz })
 }
 
@@ -50,9 +52,7 @@ pub fn kind_of(s0: &[u8]) -> Option<FatKind> {
     let b = bpb(s0)?;
     if le16(s0, 22) == 0 && b.root_entries == 0 { return Some(FatKind::Fat32); }
     let root_secs = (b.root_entries * 32 + b.bps - 1) / b.bps;
-    let meta = b.reserved + b.nfats * b.fat_sz + root_secs;
-    if b.total <= meta { return None; }
-    let clusters = (b.total - meta) / b.spc;
+    let clusters = (b.total - (b.reserved + b.nfats * b.fat_sz + root_secs)) / b.spc;
     Some(if clusters < 4085 { FatKind::Fat12 } else if clusters < 65525 { FatKind::Fat16 } else { FatKind::Fat32 })
 }
 
@@ -286,7 +286,9 @@ impl<S: Sectors> Fat<S> {
         let root_secs = ((b.root_entries * 32 + b.bps - 1) / b.bps) as u64;
         let root_start = b.reserved as u64 + b.nfats as u64 * b.fat_sz as u64;
         let data_start = root_start + root_secs;
-        let clusters = (b.total - data_start as u32) / b.spc;
+        // As many as the table has entries for.
+        let entries = b.fat_sz as u64 * b.bps as u64 * 8 / match kind { FatKind::Fat12 => 12, FatKind::Fat16 => 16, FatKind::Fat32 => 32 };
+        let clusters = ((b.total - data_start as u32) / b.spc).min(entries.saturating_sub(2) as u32);
         let (serial, blabel, root_clus, fsinfo) = if kind == FatKind::Fat32 {
             (le32(&s0, 67), String::from_utf8_lossy(&s0[71..82]).trim_end().to_string(), le32(&s0, 44), le16(&s0, 48) as u64)
         } else {
@@ -664,10 +666,12 @@ impl<S: Sectors> Fat<S> {
                 if e.dot() { continue; }
                 let path = format!("{}/{}", base, e.name);
                 let chain = match self.chain(e.clus) { Ok(c) => c, Err(_) => { problems.push(format!("{}: broken cluster chain", path)); continue; } };
+                let mut own = true;
                 for &c in &chain {
-                    if let Some(o) = owner.insert(c, path.clone()) { problems.push(format!("{}: cluster {} also used by {}", path, c, o)); }
+                    if let Some(o) = owner.get(&c) { if own { problems.push(format!("{}: cluster {} also used by {}", path, c, o)); } own = false; } else { owner.insert(c, path.clone()); }
                 }
-                if e.dir() { if e.clus >= 2 { stack.push((Dir::Chain(e.clus), path)); } }
+                // A folder that is its own or another's again would never end.
+                if e.dir() { if e.clus >= 2 && own { stack.push((Dir::Chain(e.clus), path)); } }
                 else {
                     let need = (e.size as usize + self.cluster_bytes() - 1) / self.cluster_bytes();
                     if chain.len() != need { problems.push(format!("{}: {} clusters for {} bytes", path, chain.len(), e.size)); }

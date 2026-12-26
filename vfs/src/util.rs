@@ -18,6 +18,11 @@ pub fn put64(b: &mut [u8], o: usize, v: u64) { b[o..o + 8].copy_from_slice(&v.to
 /// real volume needs is a few MiB, and a sparse one can claim any size without having the blocks.
 pub const TABLE_MAX: u64 = 16 << 20;
 
+/// A file is read whole, and refused beyond this: what a request to the file server can carry (`FILE_MAX` in
+/// `abi/fsipc.rs`). The server asks for a file's size first, but the size it gets for a symbolic link is the link's own,
+/// and a sparse file can say any size without having the blocks.
+pub const FILE_MAX: u64 = 24 << 20;
+
 /// `len` bytes that the disk says something holds, as a size to reserve: never more than the disk itself has.
 pub fn held(d: &dyn Sectors, len: u64) -> Result<usize> {
     if len > d.sector_count().saturating_mul(SECTOR as u64) { return Err(FsError::Corrupt); }
@@ -38,6 +43,9 @@ pub fn read_at(d: &mut dyn Sectors, off: u64, len: usize) -> Result<Vec<u8>> {
     b.truncate(len);
     Ok(b)
 }
+
+/// `n` units of `size` bytes, both from the disk, as a number of bytes.
+pub fn times(n: u64, size: u64) -> Result<u64> { n.checked_mul(size).ok_or(FsError::Corrupt) }
 
 /// Writes `data` at byte offset `off`; partial sectors are read first.
 pub fn write_at(d: &mut dyn Sectors, off: u64, data: &[u8]) -> Result<()> {

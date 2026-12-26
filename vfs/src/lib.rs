@@ -864,3 +864,5 @@ mod tests_fs;
 mod tests_model;
 #[cfg(test)]
 mod tests_cut;
+#[cfg(test)]
+mod tests_damage;
