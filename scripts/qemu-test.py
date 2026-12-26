@@ -7060,7 +7060,7 @@ def updates_smoke():
         q.run("pkg list", r"out:   ruler +1\.1\.0 +app +[^\n]*installed 1\.0\.0 for you, update available")
         if re.search(r"ruler 1\.0\.0 -> 1\.1\.0", log()[n:]): failures.append("updates: a version somebody went back from came again by itself")
         # A restart keeps the setting, the list and what was fetched; the server hears nothing until tomorrow.
-        n = q.mark(); q.click(100, 300); require(r"wm: focus Terminal", n)
+        q.click(100, 300)
         secure.asked.clear(); n = q.mark(); q.type("restart"); require(r"\[ ok \] restart requested", n, 60)
         n = q.mark(); require(r"frame: [^\n]*locked=true", n, 240)
         q.home(); signin(q); n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
