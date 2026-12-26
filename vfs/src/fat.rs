@@ -10,6 +10,9 @@
 //!   ones (plus at worst some lost clusters). What is added to a file goes behind
 //!   it. A renamed file has its new entry before it loses the old one.
 //!   `tests_cut.rs` cuts every one of these writes.
+//! * A file that comes in parts (`parts.rs`) goes to free clusters, which are a
+//!   chain only when all of it is there. Clusters of files held open are not
+//!   used again until those are released.
 //! * Names are matched case-insensitively, as on every FAT implementation.
 //!   New names that fit 8.3 get a short entry only (with the NT lower-case
 //!   flags); everything else gets long-name entries plus a `BASIS~N` alias.
@@ -27,7 +30,8 @@ impl FatKind {
     pub fn name(&self) -> &'static str { match self { FatKind::Fat12 => "FAT12", FatKind::Fat16 => "FAT16", FatKind::Fat32 => "FAT32" } }
 }
 
-use crate::util::{held, le16, le32};
+use crate::parts::{Body, Parts, Units};
+use crate::util::{FILE_MAX, held, le16, le32, read_at, write_at};
 
 struct Bpb { bps: u32, spc: u32, reserved: u32, nfats: u32, root_entries: u32, total: u32, fat_sz: u32 }
 
@@ -95,6 +99,9 @@ pub struct Fat<S: Sectors> {
     /// Minutes the clocks on the wall are ahead of UTC.
     zone: i32,
     ro: bool,
+    /// The root folder of a FAT32 volume broke off: this one is only read until `repair` has written what was put right.
+    hurt: bool,
+    parts: Parts,
 }
 
 /// FAT long-name checksum of an 11-byte short name.
@@ -298,8 +305,12 @@ impl<S: Sectors> Fat<S> {
             dev, kind, bps: b.bps as usize, spc: b.spc, reserved: b.reserved as u64, nfats: b.nfats, fat_sz: b.fat_sz as u64,
             root_start, root_secs, data_start, clusters, root_clus, fsinfo, label: String::new(), serial,
             fat: BTreeMap::new(), dirty: BTreeSet::new(), free: 0, hint: 2, clock: 0, zone: 0, ro,
+            hurt: false, parts: Parts::default(),
         };
-        if kind == FatKind::Fat32 && (root_clus < 2 || root_clus >= clusters + 2) { return Err(FsError::Corrupt); }
+        if kind == FatKind::Fat32 {
+            if root_clus < 2 || root_clus >= clusters + 2 { return Err(FsError::Corrupt); }
+            if fs.chain(root_clus).is_err() { fs.join_root()?; }
+        }
         let rd = fs.load_dir(fs.root())?;
         let (_, l) = parse(&rd.data);
         fs.label = match l { Some(l) if !l.is_empty() => l, _ if blabel != "NO NAME" => blabel, _ => String::new() };
@@ -397,22 +408,46 @@ impl<S: Sectors> Fat<S> {
         }
     }
 
+    /// Puts the chain of the root right in memory: where it breaks off it goes on as the second table says, or ends.
+    fn join_root(&mut self) -> Result<()> {
+        self.hurt = !self.ro;
+        self.ro = true;
+        let (mut c, mut had) = (self.root_clus, BTreeSet::new());
+        loop {
+            had.insert(c);
+            let good = |fs: &Self, n: u32| fs.is_end(n) || fs.valid(n) && !had.contains(&n);
+            let mut n = self.get(c)?;
+            if !good(self, n) {
+                let (at, mut b) = (u64::from(c) * 4, vec![0u8; self.bps]);
+                n = if self.nfats > 1 && self.rd(self.reserved + self.fat_sz + at / self.bps as u64, &mut b).is_ok() { le32(&b, (at % self.bps as u64) as usize) & 0x0FFF_FFFF } else { 0 };
+                if !good(self, n) { n = self.eoc(); }
+                self.set(c, n)?;
+            }
+            if self.is_end(n) { return Ok(()); }
+            c = n;
+        }
+    }
+    /// Why it is only read although it could be written, or nothing.
+    pub fn read_only_reason(&self) -> &'static str { if self.hurt { crate::DAMAGED } else { "" } }
+
     fn alloc(&mut self, n: usize) -> Result<Vec<u32>> {
         if n == 0 { return Ok(Vec::new()); }
         if self.ro { return Err(FsError::ReadOnly); }
         if n > self.free as usize { return Err(FsError::NoSpace); }
-        let mut got = Vec::with_capacity(n);
-        let total = self.clusters;
-        let mut c = if self.valid(self.hint) { self.hint } else { 2 };
-        for _ in 0..total {
-            if self.get(c)? == 0 { got.push(c); if got.len() == n { break; } }
-            c = if c + 1 >= total + 2 { 2 } else { c + 1 };
+        let runs = self.find(n as u64, self.hint.into())?;
+        self.link(&runs)?;
+        Ok(runs.iter().flat_map(|&(first, count)| first as u32..(first + count) as u32).collect())
+    }
+
+    /// Makes free clusters one chain.
+    fn link(&mut self, runs: &[(u64, u64)]) -> Result<()> {
+        for (i, &(first, count)) in runs.iter().enumerate() {
+            let (first, end) = (first as u32, (first + count) as u32);
+            for c in first..end { let next = if c + 1 < end { c + 1 } else { runs.get(i + 1).map_or(self.eoc(), |r| r.0 as u32) }; self.set(c, next)?; }
+            self.free = self.free.saturating_sub(count as u32);
+            self.hint = end;
         }
-        if got.len() < n { return Err(FsError::NoSpace); }
-        for i in 0..n { let next = if i + 1 < n { got[i + 1] } else { self.eoc() }; self.set(got[i], next)?; }
-        self.free -= n as u32;
-        self.hint = got[n - 1] + 1;
-        Ok(got)
+        Ok(())
     }
 
     fn free_chain(&mut self, first: u32) -> Result<()> {
@@ -625,6 +660,32 @@ impl<S: Sectors> Fat<S> {
         self.store(&rd, slot, slot)
     }
 
+    /// Where a file that is written goes: its folder, its name there, and the file that has it now.
+    fn place_for(&mut self, path: &str) -> Result<(Dir, String, Option<Ent>)> {
+        if self.ro { return Err(FsError::ReadOnly); }
+        let (parent, leaf) = split(path);
+        let d = self.walk_dir(&parent)?;
+        let old = self.lookup(d, &leaf)?;
+        match &old { Some(e) if e.dir() => return Err(FsError::IsDir), Some(_) => {} None => valid_name(&leaf)? }
+        Ok((d, leaf, old))
+    }
+
+    /// The chain at `first`, which is new, becomes the contents of the file `leaf` in `d`, and what `old` had is free.
+    fn point(&mut self, d: Dir, leaf: &str, old: Option<Ent>, first: u32, size: u32) -> Result<()> {
+        if first >= 2 { self.settle()?; }
+        match old {
+            Some(e) => {
+                self.set_entry(d, e.slot, first, size)?;
+                if e.clus >= 2 { self.free_chain(e.clus)?; }
+            }
+            None => {
+                let t = self.sfn([b' '; 11], 0, ATTR_ARCHIVE, first, size);
+                if let Err(e) = self.create(d, leaf, t) { if first >= 2 { let _ = self.free_chain(first); } return Err(e); }
+            }
+        }
+        Ok(())
+    }
+
     fn read_ent(&mut self, e: &Ent) -> Result<Vec<u8>> {
         let size = e.size as usize;
         if size == 0 { return Ok(Vec::new()); }
@@ -658,6 +719,7 @@ impl<S: Sectors> Fat<S> {
     /// mis-sized chains and a wrong free count.
     pub fn verify(&mut self) -> Result<Vec<String>> {
         let mut problems = Vec::new();
+        if self.hurt { problems.push(String::from("/: broken cluster chain")); }
         let mut owner: BTreeMap<u32, String> = BTreeMap::new();
         if self.kind == FatKind::Fat32 { for c in self.chain(self.root_clus)? { owner.insert(c, String::from("/")); } }
         let mut stack = vec![(self.root(), String::new())];
@@ -693,16 +755,14 @@ impl<S: Sectors> Fat<S> {
     /// whose chain is shorter is shortened to what it has; clusters no file owns are freed; the free count is
     /// recounted. Returns what was changed (empty: nothing needed fixing).
     pub fn repair(&mut self) -> Result<Vec<String>> {
-        if self.ro { return Err(FsError::ReadOnly); }
+        if self.ro && !self.hurt { return Err(FsError::ReadOnly); }
         let mut fixed = Vec::new();
+        // The mount put it right (`join_root`), and it is written with the rest.
+        if self.hurt { fixed.push(String::from("/: the chain of the root folder joined again, or ended where it broke")); }
+        (self.ro, self.hurt) = (self.ro && !self.hurt, false);
         let mut owner: BTreeSet<u32> = BTreeSet::new();
         let cb = self.cluster_bytes();
-        if self.kind == FatKind::Fat32 {
-            let (c, cut) = self.sound_chain(self.root_clus, &owner)?;
-            if c.is_empty() { return Err(FsError::Corrupt); }
-            if cut { let last = *c.last().unwrap(); let e = self.eoc(); self.set(last, e)?; fixed.push(String::from("/: root folder chain cut where it broke")); }
-            owner.extend(c);
-        }
+        if self.kind == FatKind::Fat32 { owner.extend(self.chain(self.root_clus)?); }
         // Where each file starts, and its size: a second entry with both the same is the other name of a file whose
         // renaming was cut off.
         let mut starts: BTreeMap<u32, (u32, String)> = BTreeMap::new();
@@ -786,11 +846,50 @@ impl<S: Sectors> Fat<S> {
     }
 }
 
+impl<S: Sectors> Units for Fat<S> {
+    fn parts(&mut self) -> &mut Parts { &mut self.parts }
+    fn unit(&self) -> u64 { self.cluster_bytes() as u64 }
+    fn fetch(&mut self, first: u64, n: u64) -> Result<Vec<u8>> {
+        let (at, len) = (self.clus_sec(first as u32) * self.bps as u64, held(&self.dev, n * self.unit())?);
+        read_at(&mut self.dev, at, len)
+    }
+    fn longest(&self) -> u64 { u32::MAX.into() }
+    fn find(&mut self, n: u64, goal: u64) -> Result<Vec<(u64, u64)>> {
+        let end = self.clusters + 2;
+        if n > self.free.into() { return Err(FsError::NoSpace); }
+        let (mut runs, mut need): (Vec<(u64, u64)>, _) = (Vec::new(), n);
+        let mut c = u32::try_from(goal).ok().filter(|c| self.valid(*c)).unwrap_or(2);
+        // Once round, from there.
+        let mut left = self.clusters;
+        while need > 0 && left > 0 {
+            let past = self.parts.past(c.into()).map_or(c, |p| p.min(end.into()) as u32);
+            if past == c {
+                if self.get(c)? == 0 {
+                    match runs.last_mut() { Some(r) if r.0 + r.1 == u64::from(c) => r.1 += 1, _ => runs.push((c.into(), 1)) }
+                    need -= 1;
+                }
+                c += 1;
+                left -= 1;
+            } else {
+                left = left.saturating_sub(past - c);
+                c = past;
+            }
+            if c >= end { c = 2; }
+        }
+        if need > 0 { Err(FsError::NoSpace) } else { Ok(runs) }
+    }
+    fn store(&mut self, first: u64, skip: u64, data: &[u8]) -> Result<()> {
+        if self.ro { return Err(FsError::ReadOnly); }
+        let at = self.clus_sec(first as u32) * self.bps as u64 + skip;
+        write_at(&mut self.dev, at, data)
+    }
+}
+
 impl<S: Sectors> Volume for Fat<S> {
     fn fs_name(&self) -> &'static str { self.kind.name() }
     fn label(&self) -> String { self.label.clone() }
     fn serial(&self) -> u32 { self.serial }
-    fn capacity(&self) -> (u64, u64) { let cb = self.cluster_bytes() as u64; (self.clusters as u64 * cb, self.free as u64 * cb) }
+    fn capacity(&self) -> (u64, u64) { let cb = self.cluster_bytes() as u64; (self.clusters as u64 * cb, (self.free as u64).saturating_sub(self.parts.coming()) * cb) }
     fn read_only(&self) -> bool { self.ro }
     fn set_clock(&mut self, epoch: u64, zone: i32) { (self.clock, self.zone) = (epoch, zone); }
 
@@ -809,15 +908,45 @@ impl<S: Sectors> Volume for Fat<S> {
     fn read(&mut self, path: &str) -> Result<Vec<u8>> {
         let (_, e) = self.locate(path)?;
         if e.dir() { return Err(FsError::IsDir); }
+        if u64::from(e.size) > FILE_MAX { return Err(FsError::TooLarge); }
         self.read_ent(&e)
     }
 
+    fn hold(&mut self, path: &str) -> Result<(u32, u64)> {
+        let (_, e) = self.locate(path)?;
+        if e.dir() { return Err(FsError::IsDir); }
+        let mut b = Body::new(e.size.into(), e.size.into());
+        let (mut c, need) = (e.clus, u64::from(e.size).div_ceil(self.unit()));
+        while b.units() < need {
+            if !self.valid(c) { return Err(FsError::Corrupt); }
+            b.push(Some(c.into()), 1)?;
+            c = self.get(c)?;
+        }
+        Ok(self.parts.hold(b))
+    }
+    fn held_read(&mut self, id: u32, off: u64, len: usize) -> Result<Vec<u8>> { self.held_part(id, off, len) }
+    fn release(&mut self, id: u32) { self.parts.release(id); }
+
+    fn begin(&mut self, path: &str, size: u64) -> Result<u32> {
+        self.place_for(path)?;
+        if size > self.longest() { return Err(FsError::TooLarge); }
+        if size.div_ceil(self.unit()) > u64::from(self.free).saturating_sub(self.parts.coming()) { return Err(FsError::NoSpace); }
+        Ok(self.parts.begin(self.hint.into()))
+    }
+    fn put(&mut self, id: u32, data: &[u8]) -> Result<()> { self.come(id, data) }
+    fn finish(&mut self, id: u32, path: &str) -> Result<()> {
+        let f = self.all_come(id)?;
+        let r = self.place_for(path).and_then(|(d, leaf, old)| {
+            self.link(&f.runs)?;
+            self.point(d, &leaf, old, f.runs.first().map_or(0, |r| r.0 as u32), f.size as u32)
+        });
+        self.parts.keep_again();
+        r
+    }
+    fn abandon(&mut self, id: u32) { self.parts.abandon(id); }
+
     fn write(&mut self, path: &str, data: &[u8], append: bool) -> Result<()> {
-        if self.ro { return Err(FsError::ReadOnly); }
-        let (parent, leaf) = split(path);
-        let d = self.walk_dir(&parent)?;
-        let old = self.lookup(d, &leaf)?;
-        if old.as_ref().map(|e| e.dir()).unwrap_or(false) { return Err(FsError::IsDir); }
+        let (d, leaf, old) = self.place_for(path)?;
         // A FAT12 entry may lie across two sectors, and half of a changed one would be a wrong link.
         if let (Some(e), true) = (&old, append && self.kind != FatKind::Fat12) {
             if data.is_empty() { return Ok(()); }
@@ -828,32 +957,20 @@ impl<S: Sectors> Volume for Fat<S> {
             _ => data.to_vec(),
         };
         if body.len() > u32::MAX as usize { return Err(FsError::TooLarge); }
-        let mut old_freed = false;
-        let first = match self.write_chain(&body) {
-            Ok(c) => c,
-            Err(FsError::NoSpace) if old.as_ref().map(|e| e.clus >= 2).unwrap_or(false) => {
-                // Not enough room for both copies: give up the old one first.
-                let e = old.as_ref().unwrap();
+        let (first, old) = match (self.write_chain(&body), old) {
+            (Ok(c), old) => (c, old),
+            (Err(FsError::NoSpace), Some(e)) if e.clus >= 2 => {
+                // Not enough room for both copies: give up the old one first, if the new one fits then.
+                let own = self.chain(e.clus)?.into_iter().filter(|c| !self.parts.keeps((*c).into())).count() as u64;
+                if self.capacity().1 / self.unit() + own < (body.len() as u64).div_ceil(self.unit()) { return Err(FsError::NoSpace); }
                 self.set_entry(d, e.slot, 0, 0)?;
                 self.dev.flush()?;
                 self.free_chain(e.clus)?;
-                old_freed = true;
-                self.write_chain(&body)?
+                (self.write_chain(&body)?, Some(Ent { clus: 0, ..e }))
             }
-            Err(e) => return Err(e),
+            (Err(e), _) => return Err(e),
         };
-        if first >= 2 { self.settle()?; }
-        match old {
-            Some(e) => {
-                self.set_entry(d, e.slot, first, body.len() as u32)?;
-                if !old_freed && e.clus >= 2 { self.free_chain(e.clus)?; }
-            }
-            None => {
-                let t = self.sfn([b' '; 11], 0, ATTR_ARCHIVE, first, body.len() as u32);
-                if let Err(e) = self.create(d, &leaf, t) { if first >= 2 { let _ = self.free_chain(first); } return Err(e); }
-            }
-        }
-        Ok(())
+        self.point(d, &leaf, old, first, body.len() as u32)
     }
 
     fn make_dir(&mut self, path: &str) -> Result<()> {

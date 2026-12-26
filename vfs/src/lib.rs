@@ -29,6 +29,7 @@ pub mod iso;
 mod jbd2;
 pub mod ntfs;
 pub mod part;
+mod parts;
 pub mod util;
 
 use alloc::boxed::Box;
@@ -323,6 +324,9 @@ pub fn slug(label: &str, fallback: &str) -> String {
 /// each block, and three bytes for each file there can be, up to 256 MiB (some 2 TB with 4 KiB blocks).
 pub fn check_memory(sectors: u64) -> u64 { (sectors / 16).min(256 << 20) }
 
+/// Why a volume that could be written is only read.
+pub(crate) const DAMAGED: &str = "it is damaged (an administrator can repair it with \"check repair\")";
+
 /// File systems AuroraOS can open, as named by [`part::identify`].
 pub fn readable(kind: &str) -> bool {
     matches!(kind, "FAT12" | "FAT16" | "FAT32" | "exFAT" | "ext2" | "ext3" | "ext4" | "NTFS" | "APFS" | "ISO 9660" | "AuraFS")
@@ -334,7 +338,11 @@ pub fn readable(kind: &str) -> bool {
 pub fn open_volumes<S: Sectors + Clone + 'static>(dev: S, kind: &str, ro: bool, notes: &mut Vec<String>) -> Result<Vec<Box<dyn Volume>>> {
     let one = |v: Box<dyn Volume>| Ok(vec![v]);
     match kind {
-        "FAT12" | "FAT16" | "FAT32" => one(Box::new(fat::Fat::mount(dev, ro)?)),
+        "FAT12" | "FAT16" | "FAT32" => {
+            let f = fat::Fat::mount(dev, ro)?;
+            if !f.read_only_reason().is_empty() { notes.push(format!("{} read-only: {}", kind, f.read_only_reason())); }
+            one(Box::new(f))
+        }
         "exFAT" => one(Box::new(exfat::ExFat::mount(dev, ro)?)),
         "ext2" | "ext3" | "ext4" => {
             let e = ext::Ext::mount(dev, ro)?;
@@ -712,17 +720,29 @@ impl<D: BlockDevice> Vfs<D> {
 
     /// The first bytes of a file, at most `most`, and how long all of it is.
     pub fn read_first(&mut self, c: &Cred, path: &str, most: usize) -> Result<(Vec<u8>, u64)> {
-        if self.stat(c, path)?.size > most as u64 {
+        // The size of a symbolic link is its own: where it leads there can still be too much.
+        let short = if self.stat(c, path)?.size > most as u64 { Err(FsError::TooLarge) } else { self.read_file(c, path) };
+        if short == Err(FsError::TooLarge) {
             match self.hold(c, path) {
                 Ok(h) => { let (r, size) = (self.held_read(&h, 0, most), h.size); self.release(h); return Ok((r?, size)); }
                 Err(FsError::Unsupported) => {}
                 Err(e) => return Err(e),
             }
         }
-        let mut d = self.read_file(c, path)?;
+        let mut d = if short == Err(FsError::TooLarge) { self.read_file(c, path) } else { short }?;
         let size = d.len() as u64;
         d.truncate(most);
         Ok((d, size))
+    }
+    /// Hands over all of a file, in order and in parts.
+    pub fn each_part(&mut self, c: &Cred, path: &str, mut f: impl FnMut(&[u8])) -> Result<()> {
+        let h = match self.hold(c, path) { Ok(h) => h, Err(FsError::Unsupported) => return self.read_file(c, path).map(|d| f(&d)), Err(e) => return Err(e) };
+        let (mut r, mut at) = (Ok(()), 0);
+        while r.is_ok() && at < h.size {
+            r = self.held_read(&h, at, PART).and_then(|b| { f(&b); at += b.len() as u64; if b.is_empty() { Err(FsError::Corrupt) } else { Ok(()) } });
+        }
+        self.release(h);
+        r
     }
     /// All of a file that is not to be longer than `most`; `TooLarge` if it is.
     pub fn read_small(&mut self, c: &Cred, path: &str, most: usize) -> Result<Vec<u8>> {
@@ -809,11 +829,12 @@ impl<D: BlockDevice> Vfs<D> {
     }
     /// Writes the contents of the file `f` to `t`, a new one.
     fn copy_contents(&mut self, c: &Cred, f: &str, t: &str) -> Result<()> {
-        let size = self.stat(c, f)?.size;
-        if size > self.whole_up_to(t) as u64 {
+        // As in `read_first`.
+        let short = if self.stat(c, f)?.size > self.whole_up_to(t) as u64 { Err(FsError::TooLarge) } else { self.read_file(c, f) };
+        if short == Err(FsError::TooLarge) {
             match self.hold(c, f) {
                 Ok(h) => {
-                    let r = self.begin(c, t, size).and_then(|w| self.fill(c, w, &[], &h, 0));
+                    let r = self.begin(c, t, h.size).and_then(|w| self.fill(c, w, &[], &h, 0));
                     self.release(h);
                     if r != Err(FsError::Unsupported) { return r; }
                 }
@@ -821,7 +842,7 @@ impl<D: BlockDevice> Vfs<D> {
                 Err(e) => return Err(e),
             }
         }
-        let data = self.read_file(c, f)?;
+        let data = if short == Err(FsError::TooLarge) { self.read_file(c, f) } else { short }?;
         self.write_file(c, t, &data, false)
     }
 
@@ -1014,5 +1035,7 @@ mod tests_fs;
 mod tests_model;
 #[cfg(test)]
 mod tests_cut;
+#[cfg(test)]
+mod tests_parts;
 #[cfg(test)]
 mod tests_damage;

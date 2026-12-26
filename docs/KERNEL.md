@@ -1087,7 +1087,10 @@ control block; the kernel, waiting for `fsd` anyway, checks that it lies inside 
 write to a read-only mount, carries it out on the partition and answers. The kernel-side `RemoteVolume`
 implements `vfs::Volume`, so `Vfs` still does every access check and mount rule. Requests carry paths and
 data; an answer longer than 256 KiB is fetched in pieces (`OP_MORE`), and data to write is sent ahead in pieces
-(`OP_PUT`). A file of more than 24 MiB is refused with "file too large". `disk trim` on an AuraFS volume
+(`OP_PUT`). That is for files up to 24 MiB. Longer ones, and all that is held open or written in parts, are never whole in
+`fsd`: `OP_HOLD`, `OP_PART` and `OP_RELEASE` read, `OP_BEGIN`, `OP_FILL`, `OP_FINISH` and `OP_ABANDON` write
+([ADR 0010](adr/0010-foreign-files-in-parts.md)). What an `fsd` held or was given goes with it when it ends: a program that
+has such a file open is told that it can no longer be used. `disk trim` on an AuraFS volume
 sends `OP_TRIM`: `fsd` finds the free extents and asks for discards, which the kernel checks against the
 partition like any other transfer (a discard is not limited to 256 sectors).
 
@@ -1175,10 +1178,10 @@ service. ABI 1.11 adds four system-service requests that move raw bytes and noth
 | `CALL_FWRITE` (0xF6) | file, then raw bytes to the end of the request (at most 16 KiB) | `ok <total>` |
 | `CALL_CLOSE` (0xF7) | file, [`drop`] | `ok` |
 
-A file opened for reading stays what it was at that moment. On AuraFS a file of 256 KiB or more is held open and read
-in the parts asked for ("Files held open" in [AURAFS.md](AURAFS.md)); others are read whole at open. A write shows at
+A file opened for reading stays what it was at that moment. A file of 256 KiB or more is held open and read
+in the parts asked for ("Files held open" in [AURAFS.md](AURAFS.md)), also on other systems' disks; others are read whole at open. A write shows at
 close, all of it at once, so a reader never sees half a file and a failed or dropped write leaves the file as it was.
-Until then a short one waits in memory; one that gets longer than 1 MiB on AuraFS (8 MiB on a compressed volume) goes to
+Until then a short one waits in memory; one that gets longer than 1 MiB (8 MiB on a compressed AuraFS volume) goes to
 the disk as it comes ("Files written in parts"). Opening is checked as `read` (mode `r`)
 or `put` (`w`, `a`): sphere and access lists, path limits, app permissions and prompts, System Integrity and other
 processes' exclusive locks; the store at close checks access, labels and locks again. A process holds at most 8

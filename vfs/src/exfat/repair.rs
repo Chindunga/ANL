@@ -466,6 +466,30 @@ mod tests {
         let _ = std::fs::remove_file(&img);
     }
 
+    /// Damage to the bitmap must not lead to a file being written over the root, the bitmap itself or the table of capitals.
+    #[test]
+    fn exfat_keeps_what_the_volume_needs() {
+        let Some((img, good)) = volume("exfat-own.img") else { return };
+        let (d, mut v) = mount(&good);
+        let own: Vec<u32> = (2..v.clusters + 2).filter(|&c| v.parts.keeps(c.into())).collect();
+        assert!(own.len() >= 3 && own.contains(&v.root));
+        for &c in &own { v.set_bit(c, false); }
+        v.sync().unwrap();
+        let mut v = ExFat::mount(d.clone(), false).unwrap();
+        for i in 0..20 { v.write(&format!("/new {i}"), &pattern(40_000, i), false).unwrap(); }
+        for i in 0..20 { assert_eq!(v.read(&format!("/new {i}")).unwrap(), pattern(40_000, i)); }
+        assert_eq!(v.read("/docs/old/letter.txt").unwrap(), b"dear reader");
+        let (fixed, _) = repaired(&img, &d, v);
+        assert!(fixed.iter().any(|l| l.contains("cluster(s)")), "{fixed:?}");
+        // A new file is to be seen also where damage has put the folder's end before other entries.
+        let (_, mut v) = mount(&good);
+        let (dir, n) = v.locate("/9.bin").unwrap();
+        v.put_entries(dir, n.slot, &[0; 32]).unwrap();
+        for i in 0..20 { v.write(&format!("/new {i}"), b"seen", false).unwrap(); }
+        for i in 0..20 { assert_eq!(v.read(&format!("/new {i}")).unwrap(), b"seen"); }
+        let _ = std::fs::remove_file(&img);
+    }
+
     #[test]
     fn exfat_boot_sectors_come_back_from_their_copy() {
         let Some((img, good)) = volume("exfat-boot.img") else { return };

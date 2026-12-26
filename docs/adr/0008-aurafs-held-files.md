@@ -13,7 +13,8 @@ Since [0007](0007-aurafs-sealed-by-block.md) each block of an encrypted file can
   blocks are not used again until it is released. Changes go to new blocks as they always do.
 - **In memory only.** The disk does not know about holds. A crash ends them, and the blocks are free.
 - **Reading.** A read opens the blocks it needs. The chain of tags is checked from the block before the first one.
-- **When not.** Files under 256 KiB, files under one seal and files on other file systems are read whole, as before.
+- **When not.** Files under 256 KiB and files under one seal are read whole, as before. (Files on other file systems were
+  too, until [0010](0010-foreign-files-in-parts.md).)
 
 ## Alternatives
 - **Reading by path each time.** No blocks to keep, but a file changed between two reads gives half of each version.

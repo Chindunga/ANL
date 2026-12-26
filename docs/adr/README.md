@@ -18,6 +18,7 @@ documents and commits named in each record.
 | [0007](0007-aurafs-sealed-by-block.md) | AuraFS seals private files block by block, and appends copy only the last block | Accepted |
 | [0008](0008-aurafs-held-files.md) | Open files are held in the file system and read in parts | Accepted |
 | [0009](0009-aurafs-files-in-parts.md) | Long files are written in parts, and no file is read whole without a limit | Accepted |
+| [0010](0010-foreign-files-in-parts.md) | Files on other systems' disks are held and come in parts too | Accepted |
 
 ## Template
 

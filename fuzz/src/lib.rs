@@ -47,7 +47,16 @@ pub fn exercise(v: &mut dyn vfs::Volume) {
             let p = if dir == "/" { format!("/{}", e.name) } else { format!("{}/{}", dir, e.name) };
             // As `fsd` does: a file may be sparse and say any size, and only up to this much is read.
             let small = v.stat(&p).is_ok_and(|e| e.size <= READ_MAX);
-            if e.dir { if p.matches('/').count() < 6 { todo.push(p); } } else if small { let _ = v.read(&p); }
+            if e.dir { if p.matches('/').count() < 6 { todo.push(p); } continue; }
+            let whole = if small { v.read(&p).ok() } else { None };
+            // Held open it is the same, in whatever parts.
+            if let Ok((id, size)) = v.hold(&p) {
+                for off in [0, size / 2, size.saturating_sub(700)] {
+                    let part = v.held_read(id, off, 70_000);
+                    if let (Some(w), Ok(part)) = (&whole, part) { assert!(w.get(off as usize..).is_some_and(|w| w.starts_with(&part)), "{p} from {off}"); }
+                }
+                v.release(id);
+            }
         }
     }
     let _ = v.check();
@@ -56,6 +65,14 @@ pub fn exercise(v: &mut dyn vfs::Volume) {
         let _ = v.write("/fz/a", b"fuzz", false);
         let _ = v.write("/fz/a", b"more", true);
         let _ = v.rename("/fz/a", "/fz/b");
+        // One that comes in parts while another is written, in the place of one that is held.
+        let held = v.hold("/fz/b");
+        if let Ok(id) = v.begin("/fz/b", 0) {
+            let part = [0x5A; 3000];
+            let came = v.put(id, &part).is_ok() && { let _ = v.write("/fz/c", &part[..700], false); v.put(id, &part).is_ok() };
+            if came && v.finish(id, "/fz/b").is_ok() { if let Ok(d) = v.read("/fz/b") { assert!(d.len() == 6000 && d.iter().all(|b| *b == 0x5A)); } }
+        }
+        if let Ok((id, _)) = held { if let Ok(d) = v.held_read(id, 0, 100) { assert_eq!(d, b"fuzzmore"); } v.release(id); }
         let _ = v.remove("/fz/b");
         let _ = v.sync();
         // A volume that was repaired is a good one. What cannot be is said, and stays.

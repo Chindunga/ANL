@@ -28,7 +28,7 @@ stick was enough to stop the computer. Writing, copying and re-encrypting took t
 - A write to a full disk fails at the part that has no room, not at the end.
 - Only one thing is still whole: what a program adds to a file at one time (32 MiB), as it must go to the end that the
   file has when it is closed.
-- On other file systems files are still taken whole.
+- On other file systems files were still taken whole; [0010](0010-foreign-files-in-parts.md) changes that.
 
 ## Revisit when
 Programs add more than 32 MiB at a time, or a volume with snapshots (v4) has to take long files.

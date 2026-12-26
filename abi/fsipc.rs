@@ -19,12 +19,16 @@
 //! answers it whenever it waits for `fsd`; the kernel makes one request at a time (`req_*`). An answer longer
 //! than [`RESP_MAX`] stays in `fsd`; the kernel fetches the rest with [`OP_MORE`]. Data to write is sent ahead
 //! in pieces with [`OP_PUT`].
+//!
+//! Files of any length are held open and read in parts ([`OP_HOLD`], [`OP_PART`], [`OP_RELEASE`]), and come in parts
+//! ([`OP_BEGIN`], [`OP_FILL`], [`OP_FINISH`], [`OP_ABANDON`]); neither is ever whole in `fsd`. Their numbers are below
+//! 2^30 and mean something to this `fsd` only: the kernel puts how often it started one in front.
 
 extern crate alloc;
 use aurafs::FsError;
 
 pub const MAGIC: u32 = 0x3144_5346; // "FSD1"
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 pub const MSG_START: u8 = 1;
 pub const MSG_WAKE: u8 = 2;
@@ -35,7 +39,7 @@ pub const IO_MAX: usize = 128 << 10;
 /// Request payload (paths, a piece of data to write) and one piece of an answer.
 pub const REQ_MAX: usize = 256 << 10;
 pub const RESP_MAX: usize = 256 << 10;
-/// Largest file `fsd` reads or writes in one call.
+/// Largest file `fsd` reads or writes whole (`OP_READ`, `OP_WRITE`).
 pub const FILE_MAX: usize = 24 << 20;
 pub const TEXT: usize = 128;
 
@@ -64,6 +68,15 @@ pub const OP_REPAIR: u32 = 11; // answer: changes, one a line
 pub const OP_CLOCK: u32 = 12; // a = seconds since 1970; minutes the local clocks are ahead of UTC (i32)
 pub const OP_MORE: u32 = 13; // a = offset into the last long answer
 pub const OP_TRIM: u32 = 14; // answer: free blocks discarded, then ranges (two u64, little-endian)
+pub const OP_HOLD: u32 = 15; // payload: path. Answer: the held file's number (u32) and size (u64)
+pub const OP_PART: u32 = 16; // a = offset; payload: number, how many bytes (two u32), at most RESP_MAX. Answer: them, fewer at the end
+pub const OP_RELEASE: u32 = 17; // a = number
+pub const OP_BEGIN: u32 = 18; // a = how long it will be, or 0; payload: path. Answer: the coming file's number (u32)
+pub const OP_FILL: u32 = 19; // a = number; payload: the next bytes. After an error the file is gone
+pub const OP_FINISH: u32 = 20; // a = number; payload: path
+pub const OP_ABANDON: u32 = 21; // a = number
+/// Numbers of files are below this.
+pub const ID_MAX: u32 = 1 << 30;
 
 #[repr(C)]
 #[derive(Clone, Copy)]

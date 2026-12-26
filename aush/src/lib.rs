@@ -1706,8 +1706,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let out = &mut r.lines;
                 for f in a {
                     let p = self.abs(f);
-                    match self.fs.read_file(&c, &p) {
-                        Ok(d) => out.push(format!("{}  {}", data::sha256_hex(&d), f)),
+                    let mut sum = Sha256::new();
+                    match self.fs.each_part(&c, &p, |b| sum.update(b)) {
+                        Ok(()) => out.push(format!("{}  {}", users::hex(&sum.finalize()), f)),
                         Err(e) => out.push(err(name, format!("{}: {}", f, e.as_str()))),
                     }
                 }

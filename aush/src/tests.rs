@@ -1811,6 +1811,38 @@ fn a_long_file_is_opened_without_reading_it() {
     assert!(e.contains("can no longer be read"), "{e}");
 }
 
+/// The same on a disk of another system: what a program writes there goes to it as it comes, and what it reads stays.
+#[test]
+fn a_long_file_on_a_stick_goes_there_in_parts() {
+    let mut s = session("alice");
+    s.exec("unlock 1111");
+    let stick = vfs::fat::Fat::mount(vfs::MemDisk(vfs::fat::floppy_image("TRAVEL", 1)), false).unwrap();
+    s.fs.mount(std::boxed::Box::new(stick), "usb0", false, vfs::Access::Everyone);
+    let mut f = files::Files::default();
+    let id = |line: &str| line.split(' ').nth(1).unwrap().to_string();
+    let film: Vec<u8> = (0..1_300_000u32).map(|i| (i % 253) as u8).collect();
+    let w = s.file_open(&mut f, 7, "/media/travel/film", "w").unwrap();
+    for b in film.chunks(60_000) { s.file_write(&mut f, 7, &id(&w), b).unwrap(); }
+    assert!(f.held() == 0 && s.fs.stat(&s.cred(), "/media/travel/film").is_err());
+    s.file_close(&mut f, 7, &id(&w), false).unwrap();
+    let r = s.file_open(&mut f, 7, "/media/travel/film", "r").unwrap();
+    assert!(r.ends_with(" 1300000") && f.held() == 0, "{r}");
+    let sum = text(&s.exec("sum /media/travel/film"));
+    assert!(sum.contains(&crate::data::sha256_hex(&film)), "{sum}");
+    s.exec("drop /media/travel/film");
+    let (_, part) = s.file_read(&mut f, 7, &id(&r), "1200000", "48000").unwrap();
+    assert!(part == film[1_200_000..1_248_000]);
+    // No room, and one given up: nothing is left of either.
+    let w = s.file_open(&mut f, 7, "/media/travel/more", "w").unwrap();
+    assert!((0..40).any(|_| s.file_write(&mut f, 7, &id(&w), &film[..60_000]).is_err()));
+    assert!(s.file_close(&mut f, 7, &id(&w), false).is_err());
+    s.file_close(&mut f, 7, &id(&r), false).unwrap();
+    let w = s.file_open(&mut f, 7, "/media/travel/more", "w").unwrap();
+    for b in film.chunks(60_000) { s.file_write(&mut f, 7, &id(&w), b).unwrap(); }
+    s.file_close(&mut f, 7, &id(&w), true).unwrap();
+    assert!(s.fs.list(&s.cred(), "/media/travel").unwrap().is_empty());
+}
+
 /// A machine that has a server for updates.
 #[derive(Default)]
 struct UpdateHost { server: Option<String>, day: u8, revoked: u32, boot: Option<aurora_crypto::update::BootInfo> }

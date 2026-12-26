@@ -285,6 +285,15 @@ impl<S: Sectors> RemoteVolume<S> {
         Ok((data, c.resp_total))
     }
 
+    /// The number that the rest of the kernel knows a file of this `fsd` by.
+    fn number(&mut self, b: &[u8]) -> vfs::Result<u32> {
+        let id = b.first_chunk().map(|b| u32::from_le_bytes(*b)).filter(|n| *n < ipc::ID_MAX).ok_or(FsError::Io)?;
+        const { assert!(RESTARTS as u64 * (ipc::ID_MAX as u64) < 1 << 32) };
+        Ok(self.restarts * ipc::ID_MAX + id)
+    }
+    /// `fsd`'s own number of a file it knows. None: it was another `fsd`'s, which is gone with all it knew.
+    fn known(&self, id: u32) -> Option<u32> { (self.pid != 0 && proc::alive(self.pid) && id / ipc::ID_MAX == self.restarts).then_some(id % ipc::ID_MAX) }
+
     fn entry(b: &[u8], at: &mut usize) -> Option<Entry> {
         let (name, dir, size, mtime) = ipc::take_entry(b, at)?;
         let name: String = String::from_utf8_lossy(name).chars().filter(|ch| !ch.is_control() && *ch != '/').collect();
@@ -327,6 +336,41 @@ impl<S: Sectors> Volume for RemoteVolume<S> {
         for (i, piece) in data.chunks(ipc::REQ_MAX).enumerate() { self.once(ipc::OP_PUT, (i * ipc::REQ_MAX) as u64, piece)?; }
         self.once(ipc::OP_WRITE, append as u64, path.as_bytes()).map(|_| ())
     }
+    fn hold(&mut self, path: &str) -> vfs::Result<(u32, u64)> {
+        let b = self.ask(ipc::OP_HOLD, 0, path.as_bytes())?;
+        let size = b.get(4..).and_then(|b| b.first_chunk()).map(|b| u64::from_le_bytes(*b)).ok_or(FsError::Io)?;
+        Ok((self.number(&b)?, size))
+    }
+    fn held_read(&mut self, id: u32, off: u64, len: usize) -> vfs::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(|_| FsError::NoMemory)?;
+        while out.len() < len {
+            let n = (len - out.len()).min(ipc::RESP_MAX);
+            let mut what = [0u8; 8];
+            what[..4].copy_from_slice(&self.known(id).ok_or(FsError::NotFound)?.to_le_bytes());
+            what[4..].copy_from_slice(&(n as u32).to_le_bytes());
+            let (part, _) = self.once(ipc::OP_PART, off.saturating_add(out.len() as u64), &what)?;
+            out.extend_from_slice(&part[..part.len().min(n)]);
+            if part.len() < n { break; }
+        }
+        Ok(out)
+    }
+    fn release(&mut self, id: u32) { if let Some(id) = self.known(id) { let _ = self.once(ipc::OP_RELEASE, id.into(), &[]); } }
+    fn begin(&mut self, path: &str, size: u64) -> vfs::Result<u32> {
+        if self.read_only { return Err(FsError::ReadOnly); }
+        let b = self.ask(ipc::OP_BEGIN, size, path.as_bytes())?;
+        self.number(&b)
+    }
+    fn put(&mut self, id: u32, data: &[u8]) -> vfs::Result<()> {
+        for piece in data.chunks(ipc::REQ_MAX) { let id = self.known(id).ok_or(FsError::NotFound)?; self.once(ipc::OP_FILL, id.into(), piece)?; }
+        Ok(())
+    }
+    fn finish(&mut self, id: u32, path: &str) -> vfs::Result<()> {
+        let id = self.known(id).ok_or(FsError::NotFound)?;
+        if path.len() > ipc::REQ_MAX { return Err(FsError::InvalidName); }
+        self.once(ipc::OP_FINISH, id.into(), path.as_bytes()).map(|_| ())
+    }
+    fn abandon(&mut self, id: u32) { if let Some(id) = self.known(id) { let _ = self.once(ipc::OP_ABANDON, id.into(), &[]); } }
     fn make_dir(&mut self, path: &str) -> vfs::Result<()> { self.ask(ipc::OP_MKDIR, 0, path.as_bytes()).map(|_| ()) }
     fn remove(&mut self, path: &str) -> vfs::Result<()> { self.ask(ipc::OP_REMOVE, 0, path.as_bytes()).map(|_| ()) }
     fn rename(&mut self, from: &str, to: &str) -> vfs::Result<()> {

@@ -13,7 +13,8 @@
 //! * Not supported (reported as such): encrypted volumes (FileVault),
 //!   sealed system volumes, and files stored compressed by macOS
 //!   (decmpfs). Writing is not supported.
-use crate::util::{le16, le32, le64, parts, read_at, same_name, times, FILE_MAX};
+use crate::parts::{Body, Parts, Units};
+use crate::util::{held, le16, le32, le64, parts, read_at, same_name, times, FILE_MAX};
 use crate::{Entry, FsError, Result, Sectors, Volume};
 use alloc::collections::BTreeSet;
 use alloc::format;
@@ -87,6 +88,7 @@ pub struct Apfs<S: Sectors> {
     total: u64,
     used: u64,
     hashed_hint: bool,
+    parts: Parts,
 }
 
 fn key_id(k: &[u8]) -> (u64, u8) { let h = le64(k, 0); (h & 0x0FFF_FFFF_FFFF_FFFF, (h >> 60) as u8) }
@@ -117,7 +119,7 @@ pub fn open<S: Sectors + Clone>(mut dev: S) -> Result<(Vec<Apfs<S>>, Vec<String>
     for i in 0..maxfs {
         let oid = le64(&sb, 184 + i * 8);
         if oid == 0 { continue; }
-        let probe = Apfs { dev: dev.clone(), bs, xid, omap: c_omap, root: 0, name: String::new(), serial: 0, total, used: 0, hashed_hint: true };
+        let probe = Apfs { dev: dev.clone(), bs, xid, omap: c_omap, root: 0, name: String::new(), serial: 0, total, used: 0, hashed_hint: true, parts: Parts::default() };
         let mut probe = probe;
         let Ok(pa) = probe.omap_lookup(c_omap, oid) else { continue };
         let v = read_at(&mut dev, times(pa, bs)?, bs as usize)?;
@@ -127,7 +129,7 @@ pub fn open<S: Sectors + Clone>(mut dev: S) -> Result<(Vec<Apfs<S>>, Vec<String>
         let encrypted = le64(&v, 264) & 1 == 0;
         if encrypted || incompat & 0x20 != 0 { skipped.push(name); continue; }
         let vom = read_at(&mut dev, times(le64(&v, 128), bs)?, bs as usize)?;
-        let mut a = Apfs { dev: dev.clone(), bs, xid, omap: le64(&vom, 48), root: 0, name, serial: le32(&v, 240), total, used: le64(&v, 88).saturating_mul(bs), hashed_hint: incompat & 0x9 != 0 };
+        let mut a = Apfs { dev: dev.clone(), bs, xid, omap: le64(&vom, 48), root: 0, name, serial: le32(&v, 240), total, used: le64(&v, 88).saturating_mul(bs), hashed_hint: incompat & 0x9 != 0, parts: Parts::default() };
         a.root = a.omap_lookup(a.omap, le64(&v, 136))?;
         out.push(a);
     }
@@ -305,11 +307,29 @@ impl<S: Sectors> Apfs<S> {
         Err(FsError::NotFound)
     }
 
-    fn read_id(&mut self, id: u64) -> Result<Vec<u8>> {
+    /// The file at `path`, or where the symbolic link there leads (up to 8 of them, within the volume).
+    fn file(&mut self, path: &str) -> Result<u64> {
+        let mut p = String::from(path);
+        for _ in 0..8 {
+            let id = self.walk(&p)?;
+            let v = self.inode(id)?;
+            if Self::meta(&v).0 & S_IFMT != S_IFLNK { return Ok(id); }
+            p = crate::util::link_target(&p, &self.symlink(id)?);
+        }
+        Err(FsError::NotFound)
+    }
+
+    /// The size of a file, and what its extents are kept under.
+    fn contents(&mut self, id: u64) -> Result<(u64, u64)> {
         let v = self.inode(id)?;
         let (mode, size, _, private, bsd) = Self::meta(&v);
         if mode & S_IFMT == S_IFDIR { return Err(FsError::IsDir); }
         if bsd & UF_COMPRESSED != 0 { return Err(FsError::Unsupported); }
+        Ok((size, private))
+    }
+
+    fn read_id(&mut self, id: u64) -> Result<Vec<u8>> {
+        let (size, private) = self.contents(id)?;
         if size > FILE_MAX { return Err(FsError::TooLarge); }
         let mut out = vec![0u8; size as usize];
         for (k, val) in self.records(private, T_EXTENT)? {
@@ -320,6 +340,15 @@ impl<S: Sectors> Apfs<S> {
             out[log as usize..log as usize + n].copy_from_slice(&chunk);
         }
         Ok(out)
+    }
+}
+
+impl<S: Sectors> Units for Apfs<S> {
+    fn parts(&mut self) -> &mut Parts { &mut self.parts }
+    fn unit(&self) -> u64 { self.bs }
+    fn fetch(&mut self, first: u64, n: u64) -> Result<Vec<u8>> {
+        let (at, len) = (times(first, self.bs)?, held(&self.dev, times(n, self.bs)?)?);
+        read_at(&mut self.dev, at, len)
     }
 }
 
@@ -350,17 +379,21 @@ impl<S: Sectors> Volume for Apfs<S> {
         let dir = mode & S_IFMT == S_IFDIR;
         Ok(Entry { name: parts(path).last().map(|s| String::from(*s)).unwrap_or_default(), dir, size: if dir { 0 } else { size }, mtime })
     }
-    fn read(&mut self, path: &str) -> Result<Vec<u8>> {
-        // Symbolic links are followed (up to 8 hops) within the volume.
-        let mut p = String::from(path);
-        for _ in 0..8 {
-            let id = self.walk(&p)?;
-            let v = self.inode(id)?;
-            if Self::meta(&v).0 & S_IFMT != S_IFLNK { return self.read_id(id); }
-            p = crate::util::link_target(&p, &self.symlink(id)?);
+    fn read(&mut self, path: &str) -> Result<Vec<u8>> { let id = self.file(path)?; self.read_id(id) }
+    fn hold(&mut self, path: &str) -> Result<(u32, u64)> {
+        let id = self.file(path)?;
+        let (size, private) = self.contents(id)?;
+        let mut b = Body::new(size, size);
+        for (k, val) in self.records(private, T_EXTENT)? {
+            let (log, len, phys) = (le64(&k, 8), le64(&val, 0) & 0x00FF_FFFF_FFFF_FFFF, le64(&val, 8));
+            if log % self.bs != 0 { return Err(FsError::Corrupt); }
+            b.gap(log / self.bs)?;
+            b.push((phys != 0).then_some(phys), len.div_ceil(self.bs))?;
         }
-        Err(FsError::NotFound)
+        Ok(self.parts.hold(b))
     }
+    fn held_read(&mut self, id: u32, off: u64, len: usize) -> Result<Vec<u8>> { self.held_part(id, off, len) }
+    fn release(&mut self, id: u32) { self.parts.release(id); }
     fn write(&mut self, _: &str, _: &[u8], _: bool) -> Result<()> { Err(FsError::ReadOnly) }
     fn make_dir(&mut self, _: &str) -> Result<()> { Err(FsError::ReadOnly) }
     fn remove(&mut self, _: &str) -> Result<()> { Err(FsError::ReadOnly) }

@@ -34,7 +34,8 @@ Y = yes, R = read only, – = not supported (the operation fails cleanly, see be
 | Repair | Y (`check repair`) | – | Y | Y | Y | – | – | – | – |
 | TRIM of free space (`disk trim`) | Y | – | – | – | – | – | – | – | – |
 | Secure removal (`shred`, `disk scrub`) | Y | – | – | – | – | – | – | – | – |
-| Largest file through the file service | As the disk (added at one time: 32 MiB) | As the disk (added at one time: 32 MiB) | 24 MiB (4 GiB on the format) | 24 MiB | 24 MiB | 24 MiB | 24 MiB | 24 MiB | 24 MiB |
+| Largest file through the file service | As the disk | Read as the disk, written 32 MiB | 4 GiB | As the disk | 16 TiB with 4 KiB blocks | As the format | As the disk | As the disk | As the disk |
+| Most that is added to a file at one time | 32 MiB | 32 MiB | 24 MiB | 24 MiB | 24 MiB | – | – | – | – |
 
 Notes:
 
@@ -54,6 +55,13 @@ Notes:
 - FAT and exFAT: after a power cut, or a stick pulled out, each file is the old one or the new one. At worst some space is
   lost until a repair, and right after a rename both names may be there. Tested by cutting the power after every single
   write (`vfs/src/tests_cut.rs`). A drive that says it has flushed and has not is outside this.
+- Files of any length are read in parts, and written in parts beyond 1 MiB, on every format (`vfs/src/parts.rs`,
+  [ADR 0010](adr/0010-foreign-files-in-parts.md)). A file that is open stays what it was when it was opened, also after
+  another program changed or removed it. One that is written shows when all of it is there; until then its clusters or blocks
+  count as free on the disk, so after a cut nothing is left of it. The disk needs room for the old file and the new one,
+  except on FAT: a short file that would not fit beside the old one takes its place, and a cut just then loses it.
+  What cannot be read in parts is limited to 24 MiB: files kept inside ext4 inodes or NTFS records (they are far
+  shorter), and what is added to a file at one time.
 - NTFS files that are compressed or encrypted, and APFS files that are compressed, cannot be read; the rest of the
   volume can.
 - AuraFS v4 drops access lists, extended attributes and quotas, which v3 has. See AURAFS.md, "Feature interplay".

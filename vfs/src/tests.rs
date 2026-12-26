@@ -385,6 +385,52 @@ fn repair_case(bits: u32) {
     let _ = std::fs::remove_file(&p);
 }
 
+/// A FAT32 volume whose root folder breaks off can be opened, and repaired: from the second table if that is whole.
+#[test]
+fn fat32_with_a_broken_root() {
+    if !have_tools() { return; }
+    let p = image("root32.img", 40, 32);
+    let mut fs = Fat::mount(MemDisk(std::fs::read(&p).unwrap()), false).unwrap();
+    // More than one cluster of names.
+    for i in 0..40 { fs.write(&format!("/a rather long name for a file {i}.txt"), &[i as u8; 700], false).unwrap(); }
+    fs.sync().unwrap();
+    let good = fs.into_device().0;
+    let word = |o: usize| u16::from_le_bytes([good[o], good[o + 1]]) as usize;
+    let long = |o: usize| u32::from_le_bytes(good[o..o + 4].try_into().unwrap()) as usize;
+    let (table, size, root) = (word(14) * word(11), long(36) * word(11), long(44));
+    assert!(long(table + root * 4) & 0x0FFF_FFFF < 0x0FFF_FFF0, "the root has a second cluster");
+    for (tables, all) in [(1, true), (2, false)] {
+        for link in [0u32, 1, root as u32, 0x0FFF_FFF7] {
+            let mut img = good.clone();
+            for t in 0..tables { let o = table + t * size + root * 4; img[o..o + 4].copy_from_slice(&link.to_le_bytes()); }
+            let mut notes = Vec::new();
+            let mut v = crate::open_volumes(Shared::new(MemDisk(img.clone())), "FAT32", false, &mut notes).unwrap().remove(0);
+            assert!(notes.iter().any(|n| n.contains("check repair")), "{notes:?}");
+            let had = v.list("/").unwrap().len();
+            assert!(v.read_only() && v.write("/x", b"x", false).is_err() && v.sync().is_ok());
+            assert!(v.check().unwrap()[0].starts_with("/: "));
+            let fixed = v.repair().unwrap();
+            assert!(fixed[0].starts_with("/: "), "{fixed:?}");
+            assert_eq!((v.check().unwrap(), v.repair().unwrap()), (Vec::new(), Vec::<String>::new()));
+            assert!(if all { had == 40 + v.list("/").unwrap().iter().filter(|e| !e.name.starts_with("a rather")).count() } else { had < 40 && had > 4 }, "{had} names");
+            v.write("/x", b"written again", false).unwrap();
+            v.sync().unwrap();
+            // Opened as read-only, it stays as it is.
+            let mut v = Fat::mount(MemDisk(img.clone()), true).unwrap();
+            assert_eq!((v.list("/").unwrap().len(), v.repair()), (had, Err(FsError::ReadOnly)));
+            assert_eq!(v.into_device().0, img);
+        }
+    }
+    // The first case once more, for a judge.
+    let mut img = good.clone();
+    img[table + root * 4..table + root * 4 + 4].fill(0);
+    let mut v = Fat::mount(MemDisk(img), false).unwrap();
+    v.repair().unwrap();
+    std::fs::write(&p, v.into_device().0).unwrap();
+    sh(&format!("fsck.fat -n {} >/dev/null", p));
+    let _ = std::fs::remove_file(&p);
+}
+
 #[test]
 fn fat16_repair_passes_fsck() { if !have_tools() { return; } repair_case(16); }
 #[test]
@@ -566,7 +612,7 @@ fn held_files_on_mounted_volumes() {
     assert_eq!(v.held_read(&h, 0, 1), Err(FsError::NotFound));
     v.release(h);
     assert_eq!(v.held_read(&other, 0, 100).unwrap(), b"another");
-    // The root's, and what cannot be held: on a volume of another kind, or in the page cache.
+    // The root's, and what cannot be held: what is in the page cache.
     let h = v.hold(&ALICE, "/home/alice/diary.txt").unwrap();
     assert_eq!(v.held_read(&h, 1, 3).unwrap(), b"ecr");
     let pc: &'static TestCache = Box::leak(Box::new(TestCache(Default::default(), Default::default())));
@@ -574,7 +620,9 @@ fn held_files_on_mounted_volumes() {
     v.cache = Some(pc);
     assert!(matches!(v.hold(&ALICE, "/home/alice/diary.txt"), Err(FsError::Unsupported)));
     v.write_file(&Cred::KERNEL, "/media/stick/a.txt", b"fat", false).unwrap();
-    assert!(matches!(v.hold(&Cred::KERNEL, "/media/stick/a.txt"), Err(FsError::Unsupported)));
+    let h = v.hold(&Cred::KERNEL, "/media/stick/a.txt").unwrap();
+    v.write_file(&Cred::KERNEL, "/media/stick/a.txt", b"thin", false).unwrap();
+    assert_eq!(v.held_read(&h, 1, 9).unwrap(), b"at");
 }
 
 /// Files longer than what is read as a whole go from volume to volume, and are changed at their beginning.

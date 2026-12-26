@@ -10,7 +10,8 @@
 //!   duplicates hidden, metadata files ($MFT, $Bitmap, ...) hidden.
 //! * Not supported (reported as such): compressed and encrypted files.
 //!   Writing is not supported; NTFS volumes are mounted read-only.
-use crate::util::{filetime, le16, le32, le64, parts, read_at, same_name, times, FILE_MAX, TABLE_MAX, utf16le};
+use crate::parts::{Body, Parts, Units};
+use crate::util::{filetime, held, le16, le32, le64, parts, read_at, same_name, times, FILE_MAX, TABLE_MAX, utf16le};
 use crate::{Entry, FsError, Result, Sectors, Volume};
 use alloc::format;
 use alloc::string::String;
@@ -42,6 +43,7 @@ pub struct Ntfs<S: Sectors> {
     label: String,
     total: u64,
     free: u64,
+    parts: Parts,
 }
 
 /// Applies the update-sequence fixups of a multi-sector record.
@@ -121,7 +123,7 @@ impl<S: Sectors> Ntfs<S> {
         if !(256..=65536).contains(&rsize) { return Err(FsError::Corrupt); }
         let total = times(le64(&b, 40), bps)?;
         let mft_lcn = le64(&b, 48);
-        let mut fs = Ntfs { dev, cluster, rsize, mft: vec![(u64::MAX, Some(mft_lcn))], serial: le32(&b, 72), label: String::new(), total, free: 0 };
+        let mut fs = Ntfs { dev, cluster, rsize, mft: vec![(u64::MAX, Some(mft_lcn))], serial: le32(&b, 72), label: String::new(), total, free: 0, parts: Parts::default() };
         // Record 0 ($MFT) describes where the rest of the MFT lives.
         let mut r0 = read_at(&mut fs.dev, times(mft_lcn, cluster)?, rsize)?;
         if &r0[0..4] != b"FILE" { return Err(FsError::Corrupt); }
@@ -201,13 +203,31 @@ impl<S: Sectors> Ntfs<S> {
         Ok(v)
     }
 
-    fn attr_data(&mut self, a: &Attr, more: &[Attr]) -> Result<Vec<u8>> {
-        if a.flags & 0x4000 != 0 { return Err(FsError::Unsupported); } // encrypted
-        if a.flags & 0x00FF != 0 { return Err(FsError::Unsupported); } // compressed
-        if !a.nonres { return Ok(a.value.clone()); }
+    /// Where the clusters of a stream are that is not in its record.
+    fn runs_of(a: &Attr, more: &[Attr]) -> Vec<(u64, Option<u64>)> {
         let mut pieces: Vec<&Attr> = core::iter::once(a).chain(more.iter()).collect();
         pieces.sort_by_key(|p| p.start_vcn);
-        let runs: Vec<_> = pieces.iter().flat_map(|p| p.runs.iter().cloned()).collect();
+        pieces.iter().flat_map(|p| p.runs.iter().cloned()).collect()
+    }
+    fn plain(a: &Attr) -> Result<()> {
+        if a.flags & 0x4000 != 0 { return Err(FsError::Unsupported); } // encrypted
+        if a.flags & 0x00FF != 0 { return Err(FsError::Unsupported); } // compressed
+        Ok(())
+    }
+    /// The pieces of what a file holds, in order.
+    fn contents(&mut self, path: &str) -> Result<Vec<Attr>> {
+        let n = self.walk(path)?;
+        let a = self.attrs(n)?;
+        if self.record(n).map(|r| le16(&r, 22) & 2 != 0).unwrap_or(false) { return Err(FsError::IsDir); }
+        let mut datas: Vec<Attr> = a.into_iter().filter(|a| a.ty == T_DATA && a.name.is_empty()).collect();
+        datas.sort_by_key(|a| a.start_vcn);
+        Ok(datas)
+    }
+
+    fn attr_data(&mut self, a: &Attr, more: &[Attr]) -> Result<Vec<u8>> {
+        Self::plain(a)?;
+        if !a.nonres { return Ok(a.value.clone()); }
+        let runs = Self::runs_of(a, more);
         if a.size > FILE_MAX { return Err(FsError::TooLarge); }
         let mut d = self.read_runs(&runs, 0, a.size as usize)?;
         for x in &mut d[(a.init.min(a.size)) as usize..] { *x = 0; }
@@ -348,6 +368,15 @@ impl<S: Sectors> Ntfs<S> {
     }
 }
 
+impl<S: Sectors> Units for Ntfs<S> {
+    fn parts(&mut self) -> &mut Parts { &mut self.parts }
+    fn unit(&self) -> u64 { self.cluster }
+    fn fetch(&mut self, first: u64, n: u64) -> Result<Vec<u8>> {
+        let (at, len) = (times(first, self.cluster)?, held(&self.dev, times(n, self.cluster)?)?);
+        read_at(&mut self.dev, at, len)
+    }
+}
+
 impl<S: Sectors> Volume for Ntfs<S> {
     fn fs_name(&self) -> &'static str { "NTFS" }
     fn label(&self) -> String { self.label.clone() }
@@ -371,15 +400,20 @@ impl<S: Sectors> Volume for Ntfs<S> {
         Ok(Entry { name: parts(path).last().map(|s| String::from(*s)).unwrap_or_default(), dir, size, mtime })
     }
     fn read(&mut self, path: &str) -> Result<Vec<u8>> {
-        let n = self.walk(path)?;
-        let a = self.attrs(n)?;
-        if self.record(n).map(|r| le16(&r, 22) & 2 != 0).unwrap_or(false) { return Err(FsError::IsDir); }
-        let mut datas: Vec<Attr> = a.into_iter().filter(|a| a.ty == T_DATA && a.name.is_empty()).collect();
-        if datas.is_empty() { return Ok(Vec::new()); }
-        datas.sort_by_key(|a| a.start_vcn);
-        let first = datas.remove(0);
-        self.attr_data(&first, &datas)
+        let datas = self.contents(path)?;
+        let Some((first, more)) = datas.split_first() else { return Ok(Vec::new()) };
+        self.attr_data(first, more)
     }
+    fn hold(&mut self, path: &str) -> Result<(u32, u64)> {
+        let datas = self.contents(path)?;
+        let (first, more) = datas.split_first().filter(|(a, _)| a.nonres).ok_or(FsError::Unsupported)?;
+        Self::plain(first)?;
+        let mut b = Body::new(first.size, first.init);
+        for (n, lcn) in Self::runs_of(first, more) { b.push(lcn, n)?; }
+        Ok(self.parts.hold(b))
+    }
+    fn held_read(&mut self, id: u32, off: u64, len: usize) -> Result<Vec<u8>> { self.held_part(id, off, len) }
+    fn release(&mut self, id: u32) { self.parts.release(id); }
     fn write(&mut self, _: &str, _: &[u8], _: bool) -> Result<()> { Err(FsError::ReadOnly) }
     fn make_dir(&mut self, _: &str) -> Result<()> { Err(FsError::ReadOnly) }
     fn remove(&mut self, _: &str) -> Result<()> { Err(FsError::ReadOnly) }

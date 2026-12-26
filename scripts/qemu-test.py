@@ -3,7 +3,7 @@
 q35 machine (SATA root disk, NVMe, xHCI USB keyboard/mouse/flash drive, e1000).
 Drives input through the QEMU monitor (QEMU routes it to the USB HID devices),
 waits on the kernel's serial trace, and captures screendumps into target/shots/."""
-import os, atexit, signal, tempfile, re, shutil, socket, subprocess, sys, time, functools
+import hashlib, os, atexit, signal, tempfile, re, shutil, socket, subprocess, sys, time, functools
 print = functools.partial(print, flush=True)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -3392,6 +3392,11 @@ def storage_smoke():
     for name, byte in (("LINES.TXT", b"\n"), ("JUNK.BIN", b"\xff")):
         with open("target/storage-long", "wb") as f: f.write(byte * (6 << 20))
         subprocess.run(["mcopy", "-i", nvme + "@@1M", "target/storage-long", "::/" + name], check=True, env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+    # And one longer than the kernel or a file server keeps in memory.
+    long_text = b"".join(((i * 0x9E3779B1) & 0xFFFFFFFF).to_bytes(4, "little") for i in range(26 * (1 << 18) + 25))
+    long_sum = hashlib.sha256(long_text).hexdigest()
+    with open("target/storage-long", "wb") as f: f.write(long_text)
+    subprocess.run(["mcopy", "-i", nvme + "@@1M", "target/storage-long", "::/LONG.BIN"], check=True, env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
     os.remove("target/storage-long")
     part = 2048 * 512
     with open(nvme, "r+b") as f:
@@ -3453,6 +3458,9 @@ def storage_smoke():
         if re.search(r"out: [^\n]*(belongs to no file|free count)", log()[n:]): failures.append("check still finds problems after repair")
         q.run("read /media/aurora-data/budget.csv", r"out: Jan,120")
         q.run("check repair", r"out: /media/aurora-data \(FAT32\): nothing to repair")
+        # A file longer than what is read whole, off that volume.
+        q.run("dup /media/aurora-data/long.bin ~/long.bin"); q.run("sum ~/long.bin", r"out: [^\n]*" + long_sum, 180)
+        q.run("drop /media/aurora-data/long.bin")
         q.run("sync")
         # FAT32 is parsed in fsd: ended, the next call starts another and the volume reads as before.
         m = re.search(r"vfs: FAT32 volume served by fsd \(pid (\d+)", log())
@@ -3482,6 +3490,7 @@ def storage_smoke():
         q.run("check repair", r"out: /media/camera \(exFAT\): nothing to repair")
         q.run("read \"/media/camera/A photo with a rather long name.txt\"", r"out: a picture")
         q.run("read /media/camera/letter.txt", r"out: dear reader"); q.run("read /media/camera/Trip/day1.txt", r"out: sunny")
+        q.run("dup ~/long.bin /media/camera/long.bin"); q.run("sum /media/camera/long.bin", r"out: [^\n]*" + long_sum, 180)
         pull()
         r = sh(f"fsck.exfat -n {stick_img}"); print("  fsck.exfat after repair:", (r.stdout + r.stderr).strip().splitlines()[-1])
         if r.returncode != 0: failures.append("fsck.exfat finds problems after the repair: " + (r.stdout + r.stderr)[-300:])
@@ -3502,10 +3511,17 @@ def storage_smoke():
         q.run("read /media/backup/letter.txt", r"out: dear reader")
         q.run("put /media/backup/more.txt now it is written to", r"out: wrote")
         q.run("read /media/backup/more.txt", r"out: now it is written to")
+        q.run("dup ~/long.bin /media/backup/long.bin"); q.run("sum /media/backup/long.bin", r"out: [^\n]*" + long_sum, 180)
         pull("backup")
         r = sh(f"e2fsck -E journal_only -fy {ext_img} >/dev/null 2>&1; e2fsck -fn {ext_img}"); print("  e2fsck after repair:", (r.stdout.strip() or r.stderr.strip()).splitlines()[-1])
         if r.returncode != 0: failures.append("e2fsck finds problems after the repair: " + (r.stdout + r.stderr)[-300:])
         if "now it is written to" not in sh(f"debugfs -R 'cat /more.txt' {ext_img}").stdout: failures.append("the repaired ext4 volume does not have the new file")
+        # From FAT32 to AuraFS to ext4, and read by another program.
+        sh(f"debugfs -R 'dump /long.bin target/storage-long' {ext_img}")
+        with open("target/storage-long", "rb") as f: same = f.read() == long_text
+        print("  a file of", len(long_text), "bytes over three disks:", "the same" if same else "NOT the same")
+        if not same: failures.append("the long file on ext4 is not what it was on FAT32")
+        os.remove("target/storage-long")
         # Block-layer faults (roadmap 8.2): a device error reaches the caller and leaves the volume usable once the
         # device works again; an unanswered request ends the driver and is sent again to its replacement.
         q.run("sync")

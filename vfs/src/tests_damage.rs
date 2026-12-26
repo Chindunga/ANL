@@ -13,13 +13,20 @@ use std::eprintln;
 
 /// Counts what each thread has of memory, so that a test can say that a driver took too much.
 struct Counted;
-std::thread_local! { static HAS: Cell<i64> = const { Cell::new(0) }; }
-fn count(n: i64) { let _ = HAS.try_with(|h| h.set(h.get() + n)); }
+std::thread_local! { static HAS: Cell<i64> = const { Cell::new(0) }; static MOST: Cell<i64> = const { Cell::new(0) }; }
+fn count(n: i64) { let _ = HAS.try_with(|h| { h.set(h.get() + n); let _ = MOST.try_with(|m| m.set(m.get().max(h.get()))); }); }
+/// The bytes that `f` had more than there were before, at most.
+pub(crate) fn most<T>(f: impl FnOnce() -> T) -> (T, i64) {
+    let before = HAS.get();
+    MOST.set(before);
+    let r = f();
+    (r, MOST.get() - before)
+}
 unsafe impl std::alloc::GlobalAlloc for Counted {
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 { count(l.size() as i64); unsafe { std::alloc::System.alloc(l) } }
     unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 { count(l.size() as i64); unsafe { std::alloc::System.alloc_zeroed(l) } }
     unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) { count(-(l.size() as i64)); unsafe { std::alloc::System.dealloc(p, l) } }
-    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 { count(n as i64 - l.size() as i64); unsafe { std::alloc::System.realloc(p, l, n) } }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 { /* Both are there while it is copied. */ count(n as i64); count(-(l.size() as i64)); unsafe { std::alloc::System.realloc(p, l, n) } }
 }
 #[global_allocator]
 static COUNTED: Counted = Counted;
@@ -61,7 +68,10 @@ fn look(v: &mut dyn Volume, read: bool) -> usize {
             if seen > 600 { return seen; }
             let p = if dir == "/" { format!("/{}", e.name) } else { format!("{}/{}", dir, e.name) };
             let size = v.stat(&p).map(|e| e.size);
-            if e.dir { if p.matches('/').count() < 8 { todo.push(p); } } else if read && size.is_ok_and(|s| s <= 4 << 20) { let _ = v.read(&p); }
+            if e.dir { if p.matches('/').count() < 8 { todo.push(p); } } else if read {
+                if size.is_ok_and(|s| s <= 4 << 20) { let _ = v.read(&p); }
+                if let Ok((id, size)) = v.hold(&p) { for off in [0, size / 2, size.saturating_sub(5000)] { let _ = v.held_read(id, off, 300_000); } v.release(id); }
+            }
         }
     }
     seen
@@ -76,6 +86,11 @@ fn use_it(v: &mut dyn Volume, d: &Watched, judge: Option<&str>) {
     let _ = v.write("/new/a", &pattern(30_000, 3), false);
     let _ = v.write("/new/a", b"more", true);
     let _ = v.rename("/new/a", "/b");
+    if let Ok(id) = v.begin("/b", 90_000) {
+        let _ = v.put(id, &pattern(90_000, 7));
+        let _ = v.write("/new/c", b"meanwhile", false);
+        if v.finish(id, "/b").is_ok() { assert_eq!(v.read("/b"), Ok(pattern(90_000, 7))); }
+    }
     for e in v.list("/").unwrap_or_default().into_iter().take(6) {
         let p = format!("/{}", e.name);
         if e.dir { let _ = v.write(&format!("{p}/more"), b"x", false); let _ = v.rename(&p, "/moved"); let _ = v.rename("/moved", &p); }

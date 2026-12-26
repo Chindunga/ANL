@@ -64,6 +64,8 @@ struct Mend {
     called: BTreeMap<u32, (u32, String)>,
     /// Inodes of the volume's own, which no folder names.
     own: BTreeSet<u32>,
+    /// Those in no folder for which the volume has no room for one: left as they are.
+    adrift: BTreeSet<u32>,
 }
 
 impl Mend {
@@ -112,7 +114,7 @@ impl<S: Sectors> Ext<S> {
 
     fn mend(&mut self, fix: bool) -> Result<Vec<String>> {
         let mut m = Mend { fix, said: Vec::new(), more: 0, fixed: Vec::new(), used: vec![Vec::new(); self.groups as usize], held: 0, most: MAPS + crate::check_memory(self.dev.sector_count()), first: self.first_data, bpg: self.bpg as u64, kinds: BTreeMap::new(), names: BTreeMap::new(), had: BTreeMap::new(),
-            folders: BTreeMap::new(), attrs: BTreeMap::new(), anew: Vec::new(), called: BTreeMap::new(), own: BTreeSet::new() };
+            folders: BTreeMap::new(), attrs: BTreeMap::new(), anew: Vec::new(), called: BTreeMap::new(), own: BTreeSet::new(), adrift: BTreeSet::new() };
         for (what, done) in self.hurt.clone() { m.say(0, what, done); }
         let ro = core::mem::replace(&mut self.ro, false);
         let features = (self.compat, self.incompat, self.ro_compat);
@@ -333,13 +335,7 @@ impl<S: Sectors> Ext<S> {
 
     /// Marks what the volume itself needs.
     fn fix_places(&mut self, m: &mut Mend) {
-        let head = 1 + self.gdt.len() as u64 / self.bs + le16(&self.sb, 0xCE) as u64;
-        let table = (self.ipg as u64 * self.isz as u64).div_ceil(self.bs);
-        let mut v = Vec::new();
-        for g in 0..self.groups {
-            if self.has_super(g) { let f = self.group_first(g); v.push((f, (f + head).min(self.blocks))); }
-            v.extend([(self.block_bitmap(g), 1), (self.inode_bitmap(g), 1), (self.inode_table(g), table)].map(|(at, n)| (at, at + n)));
-        }
+        let mut v: Vec<(u64, u64)> = self.places().into_iter().filter(|p| p.0 < self.blocks).map(|(at, n)| (at, at.saturating_add(n).min(self.blocks))).collect();
         v.sort_unstable();
         let mut twice = false;
         for (from, to) in v {
@@ -831,11 +827,18 @@ impl<S: Sectors> Ext<S> {
 
     // ---- blocks written down anew
     fn mend_blocks(&mut self, m: &mut Mend) -> Result<()> {
-        for (ino, mut runs, copies) in core::mem::take(&mut m.anew) {
+        // What it takes to say where so many pieces are, when an inode has no room for them. Copies leave that much free.
+        let per = (self.bs - 16) / 12;
+        let tree = |pieces: usize| if pieces <= 4 { 1 } else { let leaves = (pieces as u64).div_ceil(per); leaves + leaves.div_ceil(per) + 1 };
+        let anew = core::mem::take(&mut m.anew);
+        let mut later: u64 = anew.iter().map(|(_, runs, copies)| tree(runs.len() + copies.len())).sum();
+        for (ino, mut runs, copies) in anew {
             let mut n = self.inode(ino)?;
             let goal = (ino - 1) / self.ipg;
+            let before = runs.len() + copies.len();
             for (l, p, c, written) in copies {
-                let Ok(got) = self.alloc_blocks(c, goal) else { m.say(ino, format!("{c} of its blocks belong to another file, and there is no room to copy them"), "they read as zeros now"); continue };
+                let got = self.room_for(c + later).and_then(|()| self.alloc_blocks(c, goal));
+                let Ok(got) = got else { m.say(ino, format!("{c} of its blocks belong to another file, and there is no room to copy them"), "they read as zeros now"); continue };
                 let mut done = 0;
                 for (to, k) in got {
                     if m.fix && written {
@@ -852,7 +855,16 @@ impl<S: Sectors> Ext<S> {
                 for r in &mut runs { r.0 = at; at += r.2; }
                 n.set_size(at * self.bs);
             }
-            self.set_extents(&mut n, &runs)?;
+            later -= tree(before);
+            match self.set_extents(&mut n, &runs) {
+                Err(FsError::NoSpace) if runs.len() > 4 => {
+                    let rest = runs.split_off(4);
+                    self.free_runs(&rest.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>())?;
+                    self.set_extents(&mut n, &runs)?;
+                    m.say(ino, "the volume is too full to write down where all of it is", "the end of it is gone");
+                }
+                r => r?,
+            }
             if n.mode() & S_IFMT == S_IFREG {
                 let end = runs.iter().filter(|r| r.3).map(|r| r.0 + r.2).max().unwrap_or(0) * self.bs;
                 if n.size() + self.bs < end { n.set_size(end); }
@@ -968,6 +980,9 @@ impl<S: Sectors> Ext<S> {
         let mut dir = self.inode(ino)?;
         let blocks: Vec<u64> = self.map(&dir)?.into_iter().flat_map(|(_, p, c, _)| p..p + c).collect();
         if blocks.is_empty() {
+            // The index was in what it had.
+            let fl = dir.flags() & !FL_INDEX;
+            put32(&mut dir.raw, 0x20, fl);
             self.fill_folder(&mut dir, ino)?;
             m.say(ino, "the folder has no place for its entries", "made empty");
             return self.put_inode(&mut dir);
@@ -1171,11 +1186,19 @@ impl<S: Sectors> Ext<S> {
                 m.say(0, format!("inode {ino} is an empty file in no folder"), "removed");
                 continue;
             }
-            if place == 0 { place = self.lost_folder(m)?; }
-            let mut dir = self.inode(place)?;
             let mut name = format!("#{ino}");
-            while self.lookup(&dir, &name)?.is_some() { name.push('~'); }
-            self.add_name(&mut dir, &Name { ino, kind: what, name: name.clone().into_bytes() })?;
+            let named = (|| {
+                if place == 0 { place = self.lost_folder(m)?; }
+                let mut dir = self.inode(place)?;
+                while self.lookup(&dir, &name)?.is_some() { name.push('~'); }
+                self.add_name(&mut dir, &Name { ino, kind: what, name: name.clone().into_bytes() })
+            })();
+            if named == Err(FsError::NoSpace) {
+                m.say(ino, "it is in no folder, and the volume is too full to put it in one", "");
+                m.adrift.insert(ino);
+                continue;
+            }
+            named?;
             if what == 2 { self.name_folder(m, place, ino, name.as_bytes()); } else { self.count_name(m, ino); m.called.insert(ino, (place, name)); }
             m.say(ino, "it was in no folder", "it is here now");
             self.save(m)?;
@@ -1191,6 +1214,8 @@ impl<S: Sectors> Ext<S> {
             if self.kind_of(m, e.ino) == 2 { return Ok(e.ino); }
             name.push('~');
         }
+        // A block for it, one for its name in the root, and what says where those are.
+        self.room_for(4)?;
         let ino = self.alloc_inode(true, 0)?;
         let mut n = self.new_inode(ino, S_IFDIR | 0o700);
         self.fill_folder(&mut n, ROOT)?;
@@ -1210,6 +1235,7 @@ impl<S: Sectors> Ext<S> {
         for (&ino, f) in &m.folders { if ino != ROOT { *inside.entry(f.parent).or_default() += 1; } }
         for (ino, f) in m.folders.clone() {
             let parent = if ino == ROOT { ROOT } else { f.parent };
+            if m.adrift.contains(&ino) { continue; }
             let n = self.inode(ino)?;
             let at = self.map(&n)?.first().map(|r| r.1).ok_or(FsError::Corrupt)?;
             let mut b = self.block(at)?;
@@ -1223,7 +1249,7 @@ impl<S: Sectors> Ext<S> {
         for g in m.kinds.keys().copied().collect::<Vec<_>>() {
             for i in 0..self.ipg as usize {
                 let (ino, what) = (g * self.ipg + i as u32 + 1, m.kinds[&g][i]);
-                if what == 0 { continue; }
+                if what == 0 || m.adrift.contains(&ino) { continue; }
                 let has = m.had.get(&ino).copied().unwrap_or(1);
                 let named = m.names.get(&g).map_or(0, |n| n[i]);
                 let want = if m.own.contains(&ino) { 1 } else if what == 2 { let n = 2 + inside.get(&ino).copied().unwrap_or(0); if n > 65000 { 1 } else { n as u16 } } else { named };
@@ -1415,6 +1441,8 @@ mod tests {
             case(&|v| { let n = v.walk("/docs").unwrap(); let b = v.map(&n).unwrap()[0].1; raw(v, b, |b| { let o = 24 + le16(b, 28) as usize; put16(b, o + 4, 7); }); }, &["/docs: the entries of the folder are damaged; put right as far as they can be read"], whole);
             // The index of a large folder.
             case(&|v| { let n = v.walk("/many").unwrap(); assert!(n.flags() & FL_INDEX != 0); let b = v.map(&n).unwrap()[0].1; raw(v, b, |b| put32(b, 40 + 4, 0x0FFF_FFF0)); }, &["/many: the index of the folder is damaged; removed"], &|v| all_there(v, &[]));
+            // The same folder with none of its blocks.
+            case(&|v| { let mut n = v.walk("/many").unwrap(); assert!(n.flags() & FL_INDEX != 0); n.raw[0x28..0x28 + 60].fill(0x5A); v.put_inode(&mut n).unwrap(); }, &["/many: where its blocks are is damaged", "the number of free blocks in group", "belong to nothing; freed", "/many: the folder has no place for its entries; made empty", "it was in no folder", " more"], &|v| { assert!(v.list("/many").unwrap().is_empty()); all_there(v, &["/many"]); });
             // Two folders, each in the other.
             case(&|v| {
                 for p in ["/one", "/one/two"] { v.make_dir(p).unwrap(); }
@@ -1457,6 +1485,69 @@ mod tests {
                 });
             let _ = std::fs::remove_file(&img);
         }
+    }
+
+    /// Damage to the bitmaps must not lead to a file being written over what the volume needs.
+    #[test]
+    fn ext4_keeps_what_the_volume_needs() {
+        let Some((img, good)) = volume("extrepair-own", 20, "-b 1024 -O ^metadata_csum,^uninit_bg") else { return };
+        let (d, mut v) = mount(&good);
+        for g in 0..v.groups {
+            // Nothing is in use, it says.
+            let at = v.block_bitmap(g);
+            let n = v.group_blocks(g);
+            v.put_block(at, vec![0; v.bs as usize]).unwrap();
+            v.set_gd16(g, 0xC, 0x2C, n);
+        }
+        v.commit().unwrap();
+        v.sync().unwrap();
+        let mut v = Ext::mount(d.clone(), false).unwrap();
+        v.set_clock(NOW, 0);
+        let mut wrote = 0;
+        for i in 0..200 { if v.write(&format!("/new {i}"), &pattern(90_000, i), false).is_ok() { wrote += 1; } }
+        assert!(wrote > 150, "{wrote} files");
+        v.sync().unwrap();
+        // What others had is lost where it was written over, but the volume is there, and so is what was written last.
+        let mut v = Ext::mount(d.clone(), false).unwrap();
+        assert!(!v.read_only(), "{}", v.read_only_reason());
+        for i in 0..wrote { assert_eq!(v.read(&format!("/new {i}")).unwrap(), pattern(90_000, i)); }
+        // It is full now, and files are in no folder: the rest is repaired, and they are once there is room.
+        let fixed = v.repair().unwrap();
+        assert!(fixed.iter().any(|l| l.contains("where all of it is")), "{fixed:#?}");
+        for i in 0..5 { v.remove(&format!("/new {i}")).unwrap(); }
+        v.repair().unwrap();
+        v.sync().unwrap();
+        assert_eq!(v.check().unwrap(), Vec::<String>::new());
+        judged(&img, &d, &"the repair");
+
+        // Files in no folder, no `lost+found`, and not a block for one: the rest is repaired, and those are once there is room.
+        let Some((img, good)) = volume("extrepair-full", 20, "-m 0 -b 1024 -O ^metadata_csum,^uninit_bg") else { return };
+        let (d, mut v) = mount(&good);
+        for e in v.list("/lost+found").unwrap() { panic!("{}", e.name); }
+        v.remove("/lost+found").unwrap();
+        let docs = v.stat("/docs/old").unwrap();
+        assert!(docs.dir);
+        for size in [60_000, 1000] { for i in 0.. { if v.write(&format!("/docs/full {size} {i}"), &vec![7; size], false).is_err() { break; } } }
+        assert_eq!(v.capacity().1, 0);
+        change(&mut v, "/whole.bin", true, |n| n.set_links(9));
+        let (dir, e) = { let root = v.inode(ROOT).unwrap(); let e = v.dir_entries(&root).unwrap().into_iter().find(|e| e.name == "docs").unwrap(); (root, e) };
+        v.remove_entry(&mut dir.clone(), &e).unwrap();
+        v.commit().unwrap();
+        v.sync().unwrap();
+        let mut v = Ext::mount(d.clone(), false).unwrap();
+        v.set_clock(NOW, 0);
+        let wrong = v.check().unwrap();
+        let fixed = v.repair().unwrap();
+        assert_eq!(wrong.len(), fixed.len(), "{wrong:#?} {fixed:#?}");
+        assert!(fixed.iter().any(|l| l.starts_with("NOT REPAIRED") && l.contains("too full")) && fixed.iter().any(|l| l.contains("says 9; put right")), "{fixed:#?}");
+        assert!(v.check().unwrap().iter().all(|l| l.contains("too full")), "{:#?}", v.check());
+        v.remove("/whole.bin").unwrap();
+        v.repair().unwrap();
+        v.sync().unwrap();
+        assert_eq!(v.check().unwrap(), Vec::<String>::new());
+        assert!(v.list("/lost+found").unwrap().iter().any(|e| e.dir && v.read(&format!("/lost+found/{}/old/letter.txt", e.name)).is_ok_and(|d| d == b"dear reader")));
+        judged(&img, &d, &"the second repair");
+        let _ = std::fs::remove_file(&img);
     }
 
     #[test]

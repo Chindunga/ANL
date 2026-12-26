@@ -59,6 +59,8 @@ pub struct Found { pub home: BTreeMap<u64, (u64, bool)>, next: u32, pub bad: boo
 pub const DAMAGED: &str = "its journal is damaged (check it on Linux)";
 
 impl Journal {
+    /// Its blocks on the volume: (first, how many).
+    pub fn places(&self) -> impl Iterator<Item = (u64, u64)> + '_ { self.runs.iter().map(|r| (r.1, r.2)) }
     /// The journal whose superblock is `sb`; or why Aurora cannot use it.
     pub fn open(sb: Vec<u8>, bs: u64, runs: Vec<(u64, u64, u64)>) -> core::result::Result<Self, &'static str> {
         let kind = be32(&sb, 4);

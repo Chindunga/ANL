@@ -5,6 +5,7 @@
 //! * Rock Ridge names (`NM`) are preferred, then Joliet (UCS-2), then the
 //!   plain 8.3-style names with the `;1` version suffix removed.
 //! * Multi-extent files (larger than 4 GiB) are joined.
+use crate::parts::{Body, Parts, Units};
 use crate::util::{held, le16, le32, parts, read_at, same_name, TABLE_MAX, utf16be};
 use crate::{Entry, FsError, Result, Sectors, Volume};
 use alloc::format;
@@ -26,6 +27,7 @@ pub struct Iso<S: Sectors> {
     label: String,
     serial: u32,
     blocks: u64,
+    parts: Parts,
 }
 
 fn date7(b: &[u8]) -> u64 {
@@ -75,7 +77,7 @@ impl<S: Sectors> Iso<S> {
         let created = &pvd[813..830];
         let serial = created.iter().fold(0x1505u32, |h, &c| h.wrapping_mul(33) ^ c as u32);
         let root_of = |d: &[u8]| Rec { name: String::new(), dir: true, extents: alloc::vec![(le32(d, 156 + 2), le32(d, 156 + 10))], mtime: date7(&d[156 + 18..156 + 25]) };
-        let mut fs = Iso { dev, root: root_of(&pvd), joliet: false, rock: false, label: label_p, serial, blocks };
+        let mut fs = Iso { dev, root: root_of(&pvd), joliet: false, rock: false, label: label_p, serial, blocks, parts: Parts::default() };
         // Rock Ridge: the root's "." record carries an SP entry.
         if let Ok(b) = read_at(&mut fs.dev, fs.root.extents[0].0 as u64 * BLOCK, BLOCK as usize) {
             let (len, nl) = (b[0] as usize, b[32] as usize);
@@ -199,6 +201,12 @@ fn prev_multi(data: &[u8], i: usize) -> bool {
     match prev { Some(p) => data[p + 25] & 0x80 != 0, None => false }
 }
 
+impl<S: Sectors> Units for Iso<S> {
+    fn parts(&mut self) -> &mut Parts { &mut self.parts }
+    fn unit(&self) -> u64 { BLOCK }
+    fn fetch(&mut self, first: u64, n: u64) -> Result<Vec<u8>> { let len = held(&self.dev, n * BLOCK)?; read_at(&mut self.dev, first * BLOCK, len) }
+}
+
 impl<S: Sectors> Volume for Iso<S> {
     fn fs_name(&self) -> &'static str { "ISO 9660" }
     fn label(&self) -> String { self.label.clone() }
@@ -219,6 +227,17 @@ impl<S: Sectors> Volume for Iso<S> {
         if r.dir { return Err(FsError::IsDir); }
         self.data(&r)
     }
+    fn hold(&mut self, path: &str) -> Result<(u32, u64)> {
+        let r = self.locate(path)?;
+        if r.dir { return Err(FsError::IsDir); }
+        // The parts of a file in several are whole blocks, but for the last.
+        if r.extents.iter().rev().skip(1).any(|e| e.1 as u64 % BLOCK != 0) { return Err(FsError::Unsupported); }
+        let mut b = Body::new(r.size(), r.size());
+        for &(lba, len) in &r.extents { b.push(Some(lba.into()), (len as u64).div_ceil(BLOCK))?; }
+        Ok(self.parts.hold(b))
+    }
+    fn held_read(&mut self, id: u32, off: u64, len: usize) -> Result<Vec<u8>> { self.held_part(id, off, len) }
+    fn release(&mut self, id: u32) { self.parts.release(id); }
     fn write(&mut self, _: &str, _: &[u8], _: bool) -> Result<()> { Err(FsError::ReadOnly) }
     fn make_dir(&mut self, _: &str) -> Result<()> { Err(FsError::ReadOnly) }
     fn remove(&mut self, _: &str) -> Result<()> { Err(FsError::ReadOnly) }

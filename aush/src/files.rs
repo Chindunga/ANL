@@ -114,7 +114,12 @@ impl<D: BlockDevice, H: crate::Host> Session<D, H> {
                     Err(FsError::Unsupported) => {
                         if st.size as usize > sysabi::FILE_BYTES_MAX { return Err(err_code(Errno::TooBig, "file is larger than 32 MiB, and its volume reads files only whole")); }
                         if files.held() + st.size as usize > HELD_MAX { return Err(err_code(Errno::Again, "too many bytes held for open files; try again")); }
-                        Data::Whole(self.fs.read_file(&c, &p).map_err(|e| err_code(fs_errno(e), e.as_str()))?)
+                        match self.fs.read_file(&c, &p) {
+                            // The size of a symbolic link is its own, and says nothing of what it leads to.
+                            Ok(d) if files.held() + d.len() > HELD_MAX => return Err(err_code(Errno::Again, "too many bytes held for open files; try again")),
+                            Err(FsError::TooLarge) => Data::Held(self.fs.hold(&c, &p).map_err(|e| err_code(fs_errno(e), e.as_str()))?),
+                            r => Data::Whole(r.map_err(|e| err_code(fs_errno(e), e.as_str()))?),
+                        }
                     }
                     Err(e) => return Err(err_code(fs_errno(e), e.as_str())),
                 };

@@ -941,7 +941,8 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   the volume must open, `fsck` must find nothing worse than space to reclaim, and each file must be the old
   one or the new one. They found that a cut could damage the file being written and lose one being renamed, in all
   versions before. New data and the FAT are now flushed before the entry that names them, a rename adds the new name before it
-  takes the old one, and adding to a file on FAT16, FAT32 and exFAT no longer writes all of it again.
+  takes the old one, and adding to a file on FAT16 and FAT32 no longer writes all of it again (on exFAT and ext4 since
+  2026-12-26).
 - **ext4 through its journal (2026-12-25).** The same tests found ext4 worse off: written in no fixed order, a cut could
   lose a file or leave the volume unreadable. Every change is now one record in the volume's own journal, and a volume
   with something in its journal is recovered at the mount instead of being read-only. Checked by `e2fsck` after
@@ -973,6 +974,15 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   new one after a cut at any write. `vault rotate` goes file by file and survives a power cut; it lost files before. `read`
   shows files in the shell program, and says where it stops. QEMU: `storage` (40 MiB by a program, and what stopped the
   machine), `fde`. Open: the same for the formats of `fsd`, and backups of long files.
+- **Long files on other systems' disks (2026-12-26).** 24 MiB was the longest file on FAT, exFAT, ext, NTFS, ISO 9660 and APFS
+  disks, as each went whole through `fsd` and the kernel. They are held open and come in parts now, as on AuraFS
+  ([ADR 0010](adr/0010-foreign-files-in-parts.md)), and adding to a file on exFAT and ext4 goes behind its end. Host tests: files of
+  30 MiB on each format with a limit on memory, judged by `fsck.fat`, `fsck.exfat` and `e2fsck` and read back by mtools and `debugfs`;
+  an ext4 file in 9,000 pieces and one beyond 2 GiB; the random model with files held and coming all along; the power cuts.
+  The `storage` suite takes 26 MiB from FAT32 to AuraFS, exFAT and ext4. Open: a copy keeps the kernel's main loop busy.
+  The damage tests, with longer files in them, and the `fs_image` fuzzer found that a damaged map let a new file be written over
+  an exFAT root folder or an ext4 superblock, that a file could land behind the end of an exFAT folder, that a FAT32 volume with
+  a broken root could not be opened or repaired, and that a full ext4 volume could not be repaired. All fixed.
 - **Labels, whichever way (2026-12-26).** What a process has read by any call, a mapped file or another thread counts for
   what it may store (finding 26 of [SECURITY-REVIEW.md](SECURITY-REVIEW.md)). QEMU: `audit`.
 - **The name on the network (2026-12-25).** `discoverable` is a setting of configd's, off at first. With it on, the

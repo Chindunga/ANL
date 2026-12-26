@@ -139,6 +139,17 @@ fn a_power_cut_leaves_the_old_file_or_the_new_one() {
         c("add", &[f, "/gap0"], false, &|v| v.write(f, &text(20_000, 3), true));
         c("add a little", &[f, "/gap0"], false, &|v| v.write(f, b"x", true));
         c("add to an empty one", &["/d/empty", f], false, &|v| v.write("/d/empty", &text(3000, 3), true));
+        let parts = |v: &mut dyn Volume, p: &str, n: usize| { let id = v.begin(p, 0)?; text(n, 5).chunks(7777).try_for_each(|b| v.put(id, b))?; v.finish(id, p) };
+        c("replace in parts", &[f, "/gap0"], false, &|v| parts(v, f, 20_000));
+        c("new in parts", &["/d/new one", f], false, &|v| parts(v, "/d/new one", 9000));
+        c("two in parts, one given up", &["/d/new one", f, "/gap0"], false, &|v| {
+            let id = v.begin("/gap2", 0)?;
+            v.put(id, &text(6000, 6))?;
+            parts(v, "/d/new one", 9000)?;
+            v.put(id, &text(6000, 6))?;
+            v.abandon(id);
+            parts(v, f, 12_000)
+        });
         c("new", &["/d/new one", f], false, &|v| v.write("/d/new one", &text(6000, 4), false));
         c("folder", &["/d/folder", f], false, &|v| v.make_dir("/d/folder"));
         c("many, so that the folder grows", &["/other/0 is a file with a long name", "/other/7 is a file with a long name", f], false, &|v| (0..8).try_for_each(|i| v.write(&format!("/other/{i} is a file with a long name"), &text(700, i), false)));

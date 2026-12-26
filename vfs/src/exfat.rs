@@ -7,10 +7,15 @@
 //! * Every entry set gets its SetChecksum and NameHash (using the volume's
 //!   own up-case table), so `fsck.exfat` and other systems accept them.
 //! * As with FAT, new data goes to new clusters before the directory entry
-//!   points at it; the old clusters are freed afterwards.
+//!   points at it; the old clusters are freed afterwards. What is added to a
+//!   file goes behind it.
+//! * A file that comes in parts (`parts.rs`) goes to free clusters, which are
+//!   marked as used only when all of it is there. Clusters of files held open
+//!   are not used again until those are released.
 //! * The boot sectors are read from their copy when they are damaged.
 use crate::fat::{epoch_of, fat_time, from_wall, to_wall};
-use crate::util::{held, le16, le32, le64, parts, put16, put32, put64, read_at, same_name, split, utf16le, valid_name, write_at};
+use crate::parts::{Body, Parts, Units};
+use crate::util::{FILE_MAX, held, le16, le32, le64, parts, put16, put32, put64, read_at, same_name, split, utf16le, valid_name, write_at};
 use crate::{Entry, FsError, Result, Sectors, Volume};
 use alloc::collections::BTreeSet;
 use alloc::string::String;
@@ -55,6 +60,9 @@ pub struct ExFat<S: Sectors> {
     /// Minutes the clocks on the wall are ahead of UTC.
     zone: i32,
     ro: bool,
+    parts: Parts,
+    /// The piece of the FAT that was read last, and where it is on the disk.
+    near: (u64, Vec<u8>),
 }
 
 /// Rotating checksum used for entry sets (skipping bytes 2-3) and names.
@@ -115,12 +123,20 @@ impl<S: Sectors> ExFat<S> {
             dev, bps, spc, fat_off: le32(&b, 80) as u64 * bps, heap: le32(&b, 88) as u64 * bps, clusters: le32(&b, 92), root: le32(&b, 96),
             serial: le32(&b, 100), label: String::new(), bitmap: Vec::new(), bitmap_chain: Chain { first: 0, len: 0, nofat: false },
             dirty: BTreeSet::new(), upcase: Vec::new(), free: 0, clock: 0, zone: 0, ro,
+            parts: Parts::default(), near: (0, Vec::new()),
         };
         if fs.root < 2 || fs.root >= fs.clusters + 2 { return Err(FsError::Corrupt); }
         let clusters = fs.root_clusters()?;
         let data = fs.read_clusters(&clusters)?;
         if let Some(e) = data.chunks_exact(32).take_while(|e| e[0] != 0).find(|e| e[0] == 0x83) { fs.label = utf16le(&e[2..2 + (e[1] as usize).min(11) * 2]); }
         let own = fs.tables(&data);
+        let mut needed = clusters;
+        for at in [own.bitmap.map(|b| b.0), own.capitals.as_ref().map(|c| c.0)].into_iter().flatten() {
+            let ch = Chain { first: le32(&data, at * 32 + 20), len: le64(&data, at * 32 + 24), nofat: true };
+            // In a row, as every program that makes volumes has them, and where the chain says.
+            for nofat in [true, false] { if let Ok(cl) = fs.clusters_of(Chain { nofat, ..ch }) { needed.extend(cl); } }
+        }
+        fs.parts.needed(needed.into_iter().map(|c| (c.into(), 1)));
         fs.bitmap_chain = own.bitmap.ok_or(FsError::Corrupt)?.1;
         let mut bm = fs.read_chain(fs.bitmap_chain)?;
         let bytes = fs.clusters.div_ceil(8) as usize;
@@ -166,10 +182,34 @@ impl<S: Sectors> ExFat<S> {
     fn coff(&self, c: u32) -> u64 { self.heap + (c as u64 - 2) * self.csize() }
     fn valid(&self, c: u32) -> bool { c >= 2 && c < self.clusters + 2 }
 
-    fn fat_get(&mut self, c: u32) -> Result<u32> { Ok(le32(&read_at(&mut self.dev, self.fat_off + c as u64 * 4, 4)?, 0)) }
-    fn fat_set(&mut self, c: u32, v: u32) -> Result<()> {
+    fn fat_get(&mut self, c: u32) -> Result<u32> {
+        let at = self.fat_off + c as u64 * 4;
+        if self.near.1.is_empty() || at < self.near.0 || at + 4 > self.near.0 + self.near.1.len() as u64 {
+            let from = at / 4096 * 4096;
+            // (The end of a small disk may be nearer.)
+            let len = (self.dev.sector_count() * crate::SECTOR as u64).saturating_sub(from).min(4096) as usize;
+            self.near = (from, read_at(&mut self.dev, from, len)?);
+            if at + 4 > from + len as u64 { return Err(FsError::Io); }
+        }
+        Ok(le32(&self.near.1, (at - self.near.0) as usize))
+    }
+    fn fat_set(&mut self, c: u32, v: u32) -> Result<()> { self.fat_put(c, &v.to_le_bytes()) }
+    /// Writes entries of the FAT from that of `c` on.
+    fn fat_put(&mut self, c: u32, entries: &[u8]) -> Result<()> {
         if self.ro { return Err(FsError::ReadOnly); }
-        write_at(&mut self.dev, self.fat_off + c as u64 * 4, &v.to_le_bytes())
+        self.near.1.clear();
+        write_at(&mut self.dev, self.fat_off + c as u64 * 4, entries)
+    }
+    /// Makes clusters a chain in the FAT, which goes on with `next` behind them.
+    fn link(&mut self, runs: &[(u64, u64)], next: u32) -> Result<()> {
+        for (i, &(first, count)) in runs.iter().enumerate() {
+            let (end, after) = (first + count, runs.get(i + 1).map_or(next, |r| r.0 as u32));
+            for from in (first..end).step_by(1 << 14) {
+                let entries: Vec<u8> = (from..end.min(from + (1 << 14))).flat_map(|c| if c + 1 < end { c as u32 + 1 } else { after }.to_le_bytes()).collect();
+                self.fat_put(from as u32, &entries)?;
+            }
+        }
+        Ok(())
     }
 
     fn clusters_of(&mut self, ch: Chain) -> Result<Vec<u32>> {
@@ -292,32 +332,36 @@ impl<S: Sectors> ExFat<S> {
     /// a FAT chain. The clusters are zeroed only if `zero`.
     fn alloc(&mut self, n: u32, zero: bool) -> Result<Chain> {
         if n == 0 { return Ok(Chain { first: 0, len: 0, nofat: false }); }
-        if n > self.free { return Err(FsError::NoSpace); }
-        let mut run_start = 0u32;
-        let mut run = 0u32;
-        let mut found = None;
-        for c in 2..self.clusters + 2 {
-            if self.bit(c) { run = 0; continue; }
-            if run == 0 { run_start = c; }
-            run += 1;
-            if run == n { found = Some(run_start); break; }
-        }
-        let ch = if let Some(s) = found {
-            for c in s..s + n { self.set_bit(c, true); }
-            Chain { first: s, len: 0, nofat: true }
-        } else {
-            let mut got = Vec::new();
-            for c in 2..self.clusters + 2 { if !self.bit(c) { got.push(c); if got.len() == n as usize { break; } } }
-            for &c in &got { self.set_bit(c, true); }
-            for w in got.windows(2) { self.fat_set(w[0], w[1])?; }
-            self.fat_set(*got.last().unwrap(), EOC)?;
-            Chain { first: got[0], len: 0, nofat: false }
-        };
+        let room = self.room(n.into());
+        let runs = self.find(n.into(), if room.1 >= n.into() { room.0 } else { 2 })?;
+        let ch = self.take(&runs)?;
         if zero {
             let z = vec![0u8; self.csize() as usize];
             for c in self.clusters_of(Chain { len: n as u64 * self.csize(), ..ch })? { let off = self.coff(c); write_at(&mut self.dev, off, &z)?; }
         }
         Ok(ch)
+    }
+
+    /// Whether nothing may be put in this cluster.
+    fn used(&self, c: u32) -> bool { self.bit(c) || self.parts.keeps(c.into()) }
+
+    /// The first row of at least `n` free clusters, or else the longest: where it is and how long, up to `n`.
+    fn room(&self, n: u64) -> (u64, u64) {
+        let (mut best, mut run) = ((2, 0), 0);
+        for c in 2..self.clusters + 2 {
+            if self.used(c) { run = 0; continue; }
+            run += 1;
+            if run > best.1 { best = (u64::from(c) + 1 - run, run); }
+            if run >= n { break; }
+        }
+        best
+    }
+
+    /// Free clusters get used: a chain, unless they are in a row.
+    fn take(&mut self, runs: &[(u64, u64)]) -> Result<Chain> {
+        for c in runs.iter().flat_map(|r| r.0..r.0 + r.1) { self.set_bit(c as u32, true); }
+        if runs.len() > 1 { self.link(runs, EOC)?; }
+        Ok(Chain { first: runs.first().map_or(0, |r| r.0 as u32), len: 0, nofat: runs.len() == 1 })
     }
 
     /// Everything written so far is on the disk once this returns, and the bitmap as it is now: before an entry that
@@ -334,7 +378,10 @@ impl<S: Sectors> ExFat<S> {
     fn free_chain(&mut self, ch: Chain) -> Result<()> {
         if ch.first == 0 { return Ok(()); }
         let cl = self.clusters_of(ch)?;
-        for c in cl { if self.valid(c) { self.set_bit(c, false); if !ch.nofat { self.fat_set(c, 0)?; } } }
+        for run in cl.chunk_by(|a, b| a + 1 == *b) {
+            for &c in run { self.set_bit(c, false); }
+            if !ch.nofat { for some in run.chunks(1 << 14) { self.fat_put(some[0], &vec![0; some.len() * 4])?; } }
+        }
         Ok(())
     }
 
@@ -357,6 +404,79 @@ impl<S: Sectors> ExFat<S> {
             i = j;
         }
         Ok(ch)
+    }
+
+    /// Adds `data` behind the file `o`, whose entry is `raw`: fills its last cluster up and hangs new ones on, and then
+    /// changes its entry. What it has is not touched.
+    fn add(&mut self, dch: Chain, o: &Node, raw: &[u8], data: &[u8]) -> Result<()> {
+        let (cs, size) = (self.csize(), o.chain.len);
+        // (A damaged chain may be longer. What it has more may be another file's, so it is left to the repair.)
+        let mut cl = self.clusters_of(o.chain)?;
+        cl.truncate(size.div_ceil(cs) as usize);
+        let last = cl.last().copied().filter(|_| cl.len() as u64 == size.div_ceil(cs)).ok_or(FsError::Corrupt)?;
+        let (fits, more) = data.split_at(((size.next_multiple_of(cs) - size) as usize).min(data.len()));
+        let mut new = o.chain;
+        new.len = size + data.len() as u64;
+        if !fits.is_empty() { let at = self.coff(last) + size % cs; write_at(&mut self.dev, at, fits)?; }
+        let mut runs = Vec::new();
+        if !more.is_empty() {
+            runs = self.find((more.len() as u64).div_ceil(cs), u64::from(last) + 1)?;
+            let mut done = 0;
+            for &(first, count) in &runs {
+                let n = (more.len() - done).min((count * cs) as usize);
+                self.store(first, 0, &more[done..done + n])?;
+                done += n;
+            }
+            for c in runs.iter().flat_map(|r| r.0..r.0 + r.1) { self.set_bit(c as u32, true); }
+            // As long as they are in a row it needs no chain.
+            new.nofat = o.chain.nofat && runs.len() == 1 && runs[0].0 == u64::from(last) + 1;
+        }
+        let r = (|| {
+            if !runs.is_empty() && !new.nofat {
+                self.link(&runs, EOC)?;
+                if o.chain.nofat {
+                    // Not read before the entry says so.
+                    let had: Vec<(u64, u64)> = cl.chunk_by(|a, b| a + 1 == *b).map(|r| (r[0].into(), r.len() as u64)).collect();
+                    self.link(&had, runs[0].0 as u32)?;
+                }
+            }
+            self.settle()?;
+            if !runs.is_empty() && !o.chain.nofat { self.fat_set(last, runs[0].0 as u32)?; self.dev.flush()?; }
+            let set = self.entry_set(&o.name, o.attr | ATTR_ARCHIVE, new, new.len, Some(Created::of(raw)))?;
+            if set.len() / 32 != o.count { return Err(FsError::Corrupt); }
+            self.put_entries(dch, o.slot, &set)
+        })();
+        if r.is_err() {
+            for c in runs.iter().flat_map(|r| r.0..r.0 + r.1) { self.set_bit(c as u32, false); }
+            if !runs.is_empty() && !o.chain.nofat { let _ = self.fat_set(last, EOC); }
+        }
+        r
+    }
+
+    /// Where a file that is written goes: its folder, its name, and the file that has it now.
+    fn place_for(&mut self, path: &str) -> Result<(String, String, Chain, Option<Node>)> {
+        if self.ro { return Err(FsError::ReadOnly); }
+        let (parent, leaf) = split(path);
+        valid_name(&leaf)?;
+        let (dch, _, nodes) = self.open_dir(&parent)?;
+        let old = nodes.into_iter().find(|n| same_name(&n.name, &leaf));
+        if old.as_ref().is_some_and(|n| n.dir()) { return Err(FsError::IsDir); }
+        Ok((parent, leaf, dch, old))
+    }
+
+    /// `ch`, which is new, becomes the contents of the file `leaf` in `dch`, the folder `parent`, and what `old` had is free.
+    fn point(&mut self, parent: &str, leaf: &str, dch: Chain, old: Option<Node>, ch: Chain) -> Result<()> {
+        if ch.first != 0 { self.settle()?; }
+        let r = (|| {
+            let Some(o) = &old else { let set = self.entry_set(leaf, ATTR_ARCHIVE, ch, ch.len, None)?; return self.insert(parent, &set) };
+            let raw = self.read_chain(dch)?;
+            let set = self.entry_set(&o.name, o.attr | ATTR_ARCHIVE, ch, ch.len, Some(Created::of(&raw[o.slot * 32..])))?;
+            if set.len() / 32 != o.count { return Err(FsError::Corrupt); }
+            self.put_entries(dch, o.slot, &set)?;
+            self.free_old(o.chain)
+        })();
+        if r.is_err() { let _ = self.free_chain(ch); }
+        r
     }
 
     // ---- entry sets
@@ -423,11 +543,12 @@ impl<S: Sectors> ExFat<S> {
         let need = set.len() / 32;
         let (ch, data, _) = self.open_dir(path)?;
         let n = data.len() / 32;
-        let mut run = 0;
-        let mut at = None;
+        let (mut run, mut at, mut ended) = (0, None, false);
         for i in 0..n {
             let t = data[i * 32];
-            if t & 0x80 == 0 { run += 1; if run == need { at = Some(i + 1 - need); break; } } else { run = 0; }
+            // Whatever lies behind the end does not count, and what is put there would not be seen.
+            ended |= t == 0;
+            if ended || t & 0x80 == 0 { run += 1; if run == need { at = Some(i + 1 - need); break; } } else { run = 0; }
         }
         let ch = match at {
             Some(_) => ch,
@@ -444,7 +565,7 @@ impl<S: Sectors> ExFat<S> {
         let last = *cl.last().ok_or(FsError::Corrupt)?;
         let z = vec![0u8; cs as usize];
         let mut new = ch;
-        if ch.nofat && self.valid(last + 1) && !self.bit(last + 1) {
+        if ch.nofat && self.valid(last + 1) && !self.used(last + 1) {
             self.set_bit(last + 1, true);
             let off = self.coff(last + 1);
             write_at(&mut self.dev, off, &z)?;
@@ -481,11 +602,38 @@ impl<S: Sectors> ExFat<S> {
     }
 }
 
+impl<S: Sectors> Units for ExFat<S> {
+    fn parts(&mut self) -> &mut Parts { &mut self.parts }
+    fn unit(&self) -> u64 { self.csize() }
+    fn fetch(&mut self, first: u64, n: u64) -> Result<Vec<u8>> {
+        let (at, len) = (self.coff(first as u32), held(&self.dev, n * self.csize())?);
+        read_at(&mut self.dev, at, len)
+    }
+    fn find(&mut self, n: u64, goal: u64) -> Result<Vec<(u64, u64)>> {
+        if n > self.free.into() { return Err(FsError::NoSpace); }
+        let end = self.clusters + 2;
+        let from = u32::try_from(goal).ok().filter(|c| self.valid(*c)).unwrap_or(2);
+        let (mut runs, mut need): (Vec<(u64, u64)>, _) = (Vec::new(), n);
+        for c in (from..end).chain(2..from) {
+            if need == 0 { break; }
+            if self.used(c) { continue; }
+            match runs.last_mut() { Some(r) if r.0 + r.1 == u64::from(c) => r.1 += 1, _ => runs.push((c.into(), 1)) }
+            need -= 1;
+        }
+        if need > 0 { Err(FsError::NoSpace) } else { Ok(runs) }
+    }
+    fn store(&mut self, first: u64, skip: u64, data: &[u8]) -> Result<()> {
+        if self.ro { return Err(FsError::ReadOnly); }
+        let at = self.coff(first as u32) + skip;
+        write_at(&mut self.dev, at, data)
+    }
+}
+
 impl<S: Sectors> Volume for ExFat<S> {
     fn fs_name(&self) -> &'static str { "exFAT" }
     fn label(&self) -> String { self.label.clone() }
     fn serial(&self) -> u32 { self.serial }
-    fn capacity(&self) -> (u64, u64) { (self.clusters as u64 * self.csize(), self.free as u64 * self.csize()) }
+    fn capacity(&self) -> (u64, u64) { (self.clusters as u64 * self.csize(), (self.free as u64).saturating_sub(self.parts.coming()) * self.csize()) }
     fn read_only(&self) -> bool { self.ro }
     fn set_clock(&mut self, epoch: u64, zone: i32) { (self.clock, self.zone) = (epoch, zone); }
     fn list(&mut self, path: &str) -> Result<Vec<Entry>> {
@@ -500,32 +648,64 @@ impl<S: Sectors> Volume for ExFat<S> {
     fn read(&mut self, path: &str) -> Result<Vec<u8>> {
         let (_, n) = self.locate(path)?;
         if n.dir() { return Err(FsError::IsDir); }
+        if n.chain.len > FILE_MAX { return Err(FsError::TooLarge); }
         let mut d = self.read_chain(n.chain)?;
         d.resize(n.chain.len as usize, 0);
         for x in &mut d[(n.valid.min(n.chain.len)) as usize..] { *x = 0; }
         Ok(d)
     }
+    fn hold(&mut self, path: &str) -> Result<(u32, u64)> {
+        let (_, n) = self.locate(path)?;
+        if n.dir() { return Err(FsError::IsDir); }
+        let mut b = Body::new(n.chain.len, n.valid);
+        let need = n.chain.len.div_ceil(self.csize());
+        if n.chain.nofat && n.chain.first != 0 {
+            if !self.valid(n.chain.first) || (n.chain.first as u64).saturating_add(need) > self.clusters as u64 + 2 { return Err(FsError::Corrupt); }
+            b.push(Some(n.chain.first.into()), need)?;
+        }
+        let mut c = n.chain.first;
+        // What a chain that breaks off lacks is zeros, as for `read`.
+        while b.units() < need.min(self.clusters.into()) && self.valid(c) {
+            b.push(Some(c.into()), 1)?;
+            c = self.fat_get(c)?;
+        }
+        Ok(self.parts.hold(b))
+    }
+    fn held_read(&mut self, id: u32, off: u64, len: usize) -> Result<Vec<u8>> { self.held_part(id, off, len) }
+    fn release(&mut self, id: u32) { self.parts.release(id); }
+
+    fn begin(&mut self, path: &str, size: u64) -> Result<u32> {
+        self.place_for(path)?;
+        let n = size.div_ceil(self.csize());
+        if n > u64::from(self.free).saturating_sub(self.parts.coming()) { return Err(FsError::NoSpace); }
+        // In a row if it can be. How long it gets may not be known: then where the most room is.
+        let goal = self.room(if n == 0 { u64::MAX } else { n }).0;
+        Ok(self.parts.begin(goal))
+    }
+    fn put(&mut self, id: u32, data: &[u8]) -> Result<()> { self.come(id, data) }
+    fn finish(&mut self, id: u32, path: &str) -> Result<()> {
+        let f = self.all_come(id)?;
+        let r = self.place_for(path).and_then(|(parent, leaf, dch, old)| {
+            let ch = self.take(&f.runs)?;
+            self.point(&parent, &leaf, dch, old, Chain { len: f.size, ..ch })
+        });
+        self.parts.keep_again();
+        r
+    }
+    fn abandon(&mut self, id: u32) { self.parts.abandon(id); }
     fn write(&mut self, path: &str, data: &[u8], append: bool) -> Result<()> {
-        if self.ro { return Err(FsError::ReadOnly); }
-        let (parent, leaf) = split(path);
-        valid_name(&leaf)?;
-        let (dch, _, nodes) = self.open_dir(&parent)?;
-        let old = nodes.into_iter().find(|n| same_name(&n.name, &leaf));
-        if old.as_ref().map(|n| n.dir()).unwrap_or(false) { return Err(FsError::IsDir); }
+        let (parent, leaf, dch, old) = self.place_for(path)?;
+        if let (Some(o), true) = (&old, append) {
+            if data.is_empty() { return Ok(()); }
+            // Where its last bytes were never written they would have to be zeros first.
+            if o.chain.len > 0 && o.valid >= o.chain.len && o.chain.first != 0 {
+                let raw = self.read_chain(dch)?;
+                return self.add(dch, o, &raw[o.slot * 32..], data);
+            }
+        }
         let body = match (&old, append) { (Some(_), true) => { let mut v = self.read(path)?; v.extend_from_slice(data); v } _ => data.to_vec() };
         let ch = self.write_data(&body)?;
-        if ch.first != 0 { self.settle()?; }
-        let r = match &old {
-            Some(o) => {
-                let raw = self.read_chain(dch)?;
-                let set = self.entry_set(&o.name, o.attr | ATTR_ARCHIVE, ch, ch.len, Some(Created::of(&raw[o.slot * 32..])))?;
-                if set.len() / 32 != o.count { return Err(FsError::Corrupt); }
-                self.put_entries(dch, o.slot, &set).and_then(|_| self.free_old(o.chain))
-            }
-            None => { let set = self.entry_set(&leaf, ATTR_ARCHIVE, ch, ch.len, None)?; self.insert(&parent, &set) }
-        };
-        if r.is_err() { let _ = self.free_chain(ch); }
-        r
+        self.point(&parent, &leaf, dch, old, ch)
     }
     fn make_dir(&mut self, path: &str) -> Result<()> {
         if self.ro { return Err(FsError::ReadOnly); }

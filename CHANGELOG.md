@@ -18,6 +18,11 @@
 - Labels: an app that has read confidential data can no longer put it into a file that more people may read by using the simple file calls, a mapped file or another thread. Only files it had opened counted before.
 - A person's own timed jobs with `catch_up = true` make up for a run missed while nobody was signed in. The service manager was refused the file in which it keeps the times, so they never did.
 - Programs can write files longer than 32 MiB on AuraFS disks. They go to the disk as they come, and still show only when they are complete.
+- USB sticks and disks of other systems (FAT, exFAT, ext4, NTFS, APFS, CDs): files of any length can be opened, copied and written. 24 MiB was the most before. A file that is open there stays what it was when it was opened, as on Aurora's own disks, and adding to a long file on exFAT and ext4 no longer writes all of it again.
+- A full FAT disk: a file that was replaced by one too long for the disk was lost. It is kept now.
+- FAT32 sticks whose main folder is damaged on the disk can be opened, read and repaired. They could not be opened at all.
+- Damaged exFAT and ext4 disks: a new file can no longer be written over the main folder or the disk's own tables, and on exFAT it is always seen. Where damage said that their place was free, it was used.
+- `check repair` on a full ext4 disk repairs what it can and says what is left. It stopped with "no space" and repaired nothing.
 - `vault rotate`: a power cut while the files get their new key no longer loses files. Both keys are kept until the last file has the new one, and the next sign-in completes what was interrupted. The files that had the new key already were lost before.
 - After a repair, files whose owner cannot be told belong to the administrator and are private. The new command `owner <file> <user>` (also `chown`) gives them back.
 - `check` names damaged files only to administrators. Others see how many there are.

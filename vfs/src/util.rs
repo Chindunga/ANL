@@ -18,9 +18,9 @@ pub fn put64(b: &mut [u8], o: usize, v: u64) { b[o..o + 8].copy_from_slice(&v.to
 /// real volume needs is a few MiB, and a sparse one can claim any size without having the blocks.
 pub const TABLE_MAX: u64 = 16 << 20;
 
-/// A file is read whole, and refused beyond this: what a request to the file server can carry (`FILE_MAX` in
+/// A file that is read whole is refused beyond this: what a request to the file server can carry (`FILE_MAX` in
 /// `abi/fsipc.rs`). The server asks for a file's size first, but the size it gets for a symbolic link is the link's own,
-/// and a sparse file can say any size without having the blocks.
+/// and a sparse file can say any size without having the blocks. Longer ones are held and read in parts (parts.rs).
 pub const FILE_MAX: u64 = 24 << 20;
 
 /// `len` bytes that the disk says something holds, as a size to reserve: never more than the disk itself has.

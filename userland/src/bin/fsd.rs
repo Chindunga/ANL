@@ -157,6 +157,26 @@ impl Server {
             ipc::OP_REPAIR => self.vol.repair().map(lines),
             ipc::OP_CLOCK => { self.vol.set_clock(a, payload.first_chunk().map_or(0, |z| i32::from_le_bytes(*z))); Ok(Vec::new()) }
             ipc::OP_TRIM => self.vol.trim().map(|(t, f)| { let mut b = t.to_le_bytes().to_vec(); b.extend_from_slice(&f.to_le_bytes()); b }),
+            ipc::OP_HOLD => {
+                let (id, size) = self.vol.hold(Self::path(payload)?)?;
+                if id >= ipc::ID_MAX { self.vol.release(id); return Err(FsError::Unsupported); }
+                let mut b = id.to_le_bytes().to_vec();
+                b.extend_from_slice(&size.to_le_bytes());
+                Ok(b)
+            }
+            ipc::OP_PART => {
+                let n = |i: usize| payload.get(i..i + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).ok_or(FsError::Io);
+                self.vol.held_read(n(0)?, a, (n(4)? as usize).min(ipc::RESP_MAX))
+            }
+            ipc::OP_RELEASE => { self.vol.release(a as u32); Ok(Vec::new()) }
+            ipc::OP_BEGIN => {
+                let id = self.vol.begin(Self::path(payload)?, a)?;
+                if id >= ipc::ID_MAX { self.vol.abandon(id); return Err(FsError::Unsupported); }
+                Ok(id.to_le_bytes().to_vec())
+            }
+            ipc::OP_FILL => self.vol.put(a as u32, payload).map(|_| Vec::new()),
+            ipc::OP_FINISH => self.vol.finish(a as u32, Self::path(payload)?).map(|_| Vec::new()),
+            ipc::OP_ABANDON => { self.vol.abandon(a as u32); Ok(Vec::new()) }
             _ => Err(FsError::Unsupported),
         }
     }
