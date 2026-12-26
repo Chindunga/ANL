@@ -5768,7 +5768,12 @@ def own_look(q, require):
     q.click(100, 300); k = q.mark(); q.run("become bob 2222", r"session: user bob"); require(r"look: Borealis wallpaper, accent auto", k, 15); require(r"theme: light", k, 15)
     time.sleep(1.0); q.shot("wall-bob"); seen("wall-bob", False)
     k = q.mark(); q.run("become alice 1111", r"session: user alice"); require(r"theme: dark", k, 15); require(r"wallpaper: read by mediad", k, 200); require(r"look: own wallpaper, accent Teal", k, 30)
-    k = q.mark(); q.run("open settings"); require(r"focus=Settings", k, 15); keys("ctrl-tab", "ctrl-tab"); require(r"settings: page Appearance", k, 15); time.sleep(0.8); q.shot("wall-settings"); keys("esc")
+    k = q.mark(); q.run("open settings"); require(r"focus=Settings", k, 15)
+    # It is on the page where it was left.
+    for _ in range(9):
+        keys("ctrl-tab")
+        if wait_for(r"settings: page Appearance", k, 2): break
+    require(r"settings: page Appearance", k, 15); time.sleep(0.8); q.shot("wall-settings"); keys("esc")
     k = q.mark(); q.run("away"); require(r"lock: screen locked", k, 15); time.sleep(1.0); q.shot("wall-locked"); seen("wall-locked", False)
     k = q.mark(); q.type("1111"); require(r"lock: signed in as alice", k, 60); time.sleep(1.0); q.shot("wall-back"); seen("wall-back", True)
     q.click(100, 300); q.run("read ~/.aura-prefs", r"out: [^\n]*picture /media/aurora-data/SHOW/BIG\.PNG")
