@@ -1493,6 +1493,8 @@ mod tests {
         case(&|v| { v.sb_mut()[0xFD] = 0; log_inode(v); }, &["the journal is damaged; made empty", "nothing is left of the journal; the volume goes on without one", "block(s) are marked used and belong to nothing; freed", "the number of free blocks in group"], &|v| { whole(v); assert!(v.log.is_none()); });
         // The superblock names another file as the journal.
         case(&|v| { let n = v.walk("/whole.bin").unwrap().ino; let mut sb = v.sb.clone(); put32(&mut sb, 0xE0, n); on_disk(v, 1024, &sb); }, &["the superblock is damaged; taken from its copy"], &whole);
+        // It says that it has a feature that there never was.
+        case(&|v| { let mut sb = v.sb.clone(); let r = le32(&sb, 100) | R_BTREE_DIR; put32(&mut sb, 100, r); on_disk(v, 1024, &sb); }, &["the superblock is damaged; taken from its copy"], &whole);
         // The list of the blocks that are kept for growing.
         case(&|v| { let n = v.inode(RESIZE).unwrap(); let b = le32(n.iblock(), 52) as u64; raw(v, b, |b| b.fill(7)); }, &["the list of the room for growing is damaged; put right"], &whole);
         case(&|v| v.clear_inode(RESIZE).unwrap(), &["the list of the room for growing is damaged; the room is given up", "block(s) are marked used and belong to nothing; freed", "the number of free blocks in group"], &whole);

@@ -275,7 +275,9 @@ impl<S: Sectors> Ext<S> {
         if inode != 0 || c & C_HAS_JOURNAL != 0 && !elsewhere { c |= C_HAS_JOURNAL; put32(&mut b, 0xE0, 8); }
         if c & C_HAS_JOURNAL == 0 { put32(&mut b, 96, incompat & !I_RECOVER); }
         c = if le32(sb, 0x280) != 0 { c | C_ORPHAN_FILE } else { c & !C_ORPHAN_FILE };
-        if c & C_ORPHAN_FILE == 0 { put32(&mut b, 100, ro_compat & !R_ORPHANS); }
+        // A name that was given to a feature nobody made: Linux ignores it, and its fsck refuses the volume.
+        let ro = ro_compat & !R_BTREE_DIR;
+        put32(&mut b, 100, if c & C_ORPHAN_FILE == 0 { ro & !R_ORPHANS } else { ro });
         put32(&mut b, 92, c);
         (b != sb).then_some(b)
     }
