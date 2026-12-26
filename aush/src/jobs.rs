@@ -1,4 +1,4 @@
-//! Long work in small steps: copies, moves to another volume, backups, restoring and checking them. The call that asks
+//! Long work in small steps: copies, moves to another volume, deleting folders, backups, restoring and checking them. The call that asks
 //! for it does the first of them and, if that was not all, answers with `Run::later`; the rest is done by `jobs_pass`,
 //! which the host calls again and again, and which gives the call's lines at the end. So a long copy holds up the
 //! program that waits for it and nobody else.
@@ -59,6 +59,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     pub fn job_stop(&mut self, n: u32) { if let Some(j) = self.jobs.iter_mut().find(|j| j.n == n) { j.stop.get_or_insert(String::from("stopped")); } }
     pub fn jobs_running(&self) -> usize { self.jobs.len() }
 
+    /// How far copying, moving or deleting is.
+    pub(crate) fn job_copying(&self, n: u32) -> Option<&vfs::Copying> { self.jobs.iter().find(|j| j.n == n).and_then(|j| match &j.work { Work::Copy(k) => Some(k), _ => None }) }
+
     /// One step of the job in place `i`.
     fn job_once(&mut self, i: usize) -> Option<Done> {
         let mut j = self.jobs.remove(i);
@@ -71,12 +74,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let Some(end) = end else { self.jobs.insert(i, j); return None };
         match end { Ok(Some(l)) => j.lines.push(format!("{}{}", style::OK, l)), Ok(None) => {} Err(all) => for l in all { j.lines.push(err(&j.name, l)); } }
         if let Some((who, what)) = &j.audit { self.audit_done(who, what, &j.lines); }
+        self.filework_ended(j.n, &mut j.lines);
         Some(Done { job: j.n, name: j.name, lines: j.lines })
     }
 
     fn copy_step(&mut self, c: &Cred, k: &mut vfs::Copying, stop: &mut Option<String>) -> Option<Result<Option<String>, Vec<String>>> {
-        // Of a folder each file: it can have a label of its own.
-        if stop.is_none() { if let Some((f, t)) = k.next().map(|(f, t)| (String::from(f), String::from(t))) { *stop = self.mac_carry(c, &f, &t); } }
+        // Of a folder each file: it can have a label of its own. (Deleting one takes the clearance only.)
+        if stop.is_none() { if let Some((f, t)) = k.next().or(k.removes().map(|p| (p, p))).map(|(f, t)| (String::from(f), String::from(t))) { *stop = self.mac_carry(c, &f, &t); } }
         if stop.is_some() { k.fail(&mut self.fs, FsError::Denied); }
         let r = k.step(&mut self.fs);
         if r == Ok(false) { return None; }
@@ -89,14 +93,14 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use aurafs::RamDisk;
     use vfs::{fat::Fat, MemDisk};
     extern crate std;
 
     /// Its clock goes on so fast that no more than one step fits into a pass.
-    struct Quick { ms: std::cell::Cell<u64>, epoch: u64 }
+    pub(crate) struct Quick { ms: std::cell::Cell<u64>, epoch: u64 }
     impl Host for Quick {
         fn uptime_ms(&self) -> u64 { self.ms.set(self.ms.get() + SLICE_MS); self.ms.get() }
         fn epoch(&self) -> u64 { self.epoch }
@@ -105,7 +109,7 @@ mod tests {
         fn sys(&self) -> Vec<(String, String)> { Vec::new() }
         fn boot_log(&self) -> Vec<String> { Vec::new() }
     }
-    fn quick(user: &str, stick: Access) -> Session<RamDisk, Quick> {
+    pub(crate) fn quick(user: &str, stick: Access) -> Session<RamDisk, Quick> {
         users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
         let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
         seed::populate_fixture(&mut fs).unwrap();
@@ -118,7 +122,7 @@ mod tests {
         s
     }
     fn text(l: &[String]) -> String { l.iter().map(|l| style::strip(l)).collect::<Vec<_>>().join("\n") }
-    fn done_well(l: &[String]) { assert!(!l.iter().any(|l| l.starts_with(style::ERR)), "{}", text(l)); }
+    pub(crate) fn done_well(l: &[String]) { assert!(!l.iter().any(|l| l.starts_with(style::ERR)), "{}", text(l)); }
     /// The call as a program makes it, and all passes until it is answered.
     fn call(s: &mut Session<RamDisk, Quick>, id: u8, a: &[&str]) -> (usize, String) {
         let r = s.call(id, a);

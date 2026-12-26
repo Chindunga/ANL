@@ -1687,7 +1687,8 @@ impl<D: BlockDevice> AuraFs<D> {
     pub fn remove(&mut self, c: &Cred, path: &str) -> Result<()> {
         self.edit(|fs| fs.remove_inner(c, path))
     }
-    fn remove_inner(&mut self, c: &Cred, path: &str) -> Result<()> {
+    /// Whether `c` could remove what is at `path`, were it empty.
+    pub fn may_remove(&mut self, c: &Cred, path: &str) -> Result<()> {
         let (parent, name) = split(path);
         if name.is_empty() { return Err(FsError::Denied); }
         let pino = self.resolve(c, &parent)?;
@@ -1695,7 +1696,14 @@ impl<D: BlockDevice> AuraFs<D> {
         let ino = self.lookup(pino, &name)?.ok_or(FsError::NotFound)?;
         let n = self.inode(ino)?;
         if !Self::can_read(c, &n) { return Err(FsError::NotFound); }
-        if !Self::can_remove(c, &pn, &n) { return Err(FsError::Denied); }
+        if Self::can_remove(c, &pn, &n) { Ok(()) } else { Err(FsError::Denied) }
+    }
+    fn remove_inner(&mut self, c: &Cred, path: &str) -> Result<()> {
+        self.may_remove(c, path)?;
+        let (parent, name) = split(path);
+        let pino = self.resolve(c, &parent)?;
+        let ino = self.lookup(pino, &name)?.ok_or(FsError::NotFound)?;
+        let n = self.inode(ino)?;
         if n.kind == NodeKind::Dir && !self.read_dir(ino)?.is_empty() { return Err(FsError::NotEmpty); }
         if self.sharing.is_none() {
             self.free_extents(&n.extents);

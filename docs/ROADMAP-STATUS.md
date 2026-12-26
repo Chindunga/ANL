@@ -984,6 +984,10 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   ([ADR 0011](adr/0011-long-work-in-steps.md)). Backups hold files of any length, in pieces, and labels, tags and access lists. A full
   backup disk makes room by itself. Settings shows how far a backup or a restore is. Host tests in `aurora-vfs`,
   `aush` (with other calls in between) and `aurora-gfx`; QEMU `backup`.
+- **Files changes files (2026-12-26).** It could only show and open them. Now it makes folders, renames, copies, moves and
+  deletes, by menu, key and dragging, with progress and Stop for long work ([GRAPHICS.md](GRAPHICS.md)). Host tests in
+  `gfx/tests/files.rs` and `aush/src/filework.rs`; QEMU `display` and `backup`. Open: choosing several at once, a trash can,
+  dragging between program windows.
 - **Long files on other systems' disks (2026-12-26).** 24 MiB was the longest file on FAT, exFAT, ext, NTFS, ISO 9660 and APFS
   disks, as each went whole through `fsd` and the kernel. They are held open and come in parts now, as on AuraFS
   ([ADR 0010](adr/0010-foreign-files-in-parts.md)), and adding to a file on exFAT and ext4 goes behind its end. Host tests: files of

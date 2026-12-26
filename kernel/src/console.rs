@@ -156,6 +156,9 @@ impl Provider for Console {
     fn update_note(&mut self) -> Option<aurora_gfx::provider::UpdateNote> { self.s.update_note() }
     fn updates_check(&mut self) -> Result<(), String> { updateport::check() }
     fn backup(&mut self, args: &str) -> Vec<String> { self.s.backup_view(args) }
+    fn file_do(&mut self, what: aurora_gfx::provider::FileDo, path: &str, to: &str) -> Result<bool, String> { self.s.file_do(what, path, to) }
+    fn file_work(&mut self) -> Result<Option<aurora_gfx::provider::FileWork>, String> { self.s.file_work() }
+    fn file_stop(&mut self) { self.s.file_stop() }
     fn config(&mut self) -> Vec<(String, String)> { Provider::config(&mut self.s) }
     fn config_set(&mut self, key: &str, value: &str) -> Result<String, String> { Provider::config_set(&mut self.s, key, value) }
     fn pkg_install(&mut self, name: &str, system: bool) -> Result<String, String> { Provider::pkg_install(&mut self.s, name, system) }

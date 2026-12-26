@@ -23,6 +23,15 @@ pub type SetupCode = zeroize::Zeroizing<String>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Power { Sleep, Restart, ShutDown }
 
+/// What Files asks for with files (`Provider::file_do`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileDo { Folder, Copy, Move, Remove }
+
+/// How far copying, moving or deleting is: files and bytes done, how many bytes there are if that is known (else 0), and
+/// the name of what it is at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileWork { pub files: usize, pub bytes: u64, pub of: u64, pub at: String }
+
 #[derive(Clone, Debug)]
 pub struct Found { pub name: String, pub path: String, pub kind: Kind, pub vis: Visibility }
 
@@ -271,6 +280,13 @@ pub trait Provider {
     /// Settings > Backups: `backup` with these arguments (none, `list`, `now`, or `restore ...`), answered at
     /// once, as the signed-in person; the output lines as the Terminal would show them.
     fn backup(&mut self, _args: &str) -> Vec<String> { Vec::new() }
+    /// What Files asks for: a new folder at `path`, `path` copied or moved to `to` (which is not there yet), or `path`
+    /// deleted with all in it. True: it goes on, and `file_work` tells how far it is; one at a time.
+    fn file_do(&mut self, _what: FileDo, _path: &str, _to: &str) -> Result<bool, String> { Err(String::from("not available here")) }
+    /// None: it is done. An error is said once.
+    fn file_work(&mut self) -> Result<Option<FileWork>, String> { Ok(None) }
+    /// Ends it; nothing half copied stays.
+    fn file_stop(&mut self) {}
     /// Settings > Region: `hostname`, `locale` and `timezone` as the system has them, and `now`, in seconds since 1970.
     fn config(&mut self) -> Vec<(String, String)> { Vec::new() }
     /// Asks the settings service to change one of them. What it takes shows in [`Provider::config`] a moment later.

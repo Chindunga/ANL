@@ -13,6 +13,7 @@ use crate::damage::Region;
 use crate::chrome::{self, BarInfo, FindView, ShelfItem, Sprite};
 use crate::lock::{self, LockState, Toast};
 use crate::wifimenu::{self, Menu as WifiMenu};
+use crate::filesheet::Ask;
 use crate::printsheet::{self, Sheet as PrintSheet};
 use crate::provider::SignInMode;
 use crate::provider::{PermGroup, PromptReq, Answer, Effect, Found, MediaCtl, Provider};
@@ -32,6 +33,7 @@ use alloc::vec::Vec;
 use udsp::Kind;
 
 mod controls;
+mod filework;
 mod menus;
 pub mod place;
 mod region;
@@ -57,6 +59,8 @@ pub enum Key {
     Display(Way),
     /// Alt+F7, Alt+F8: the arrow keys move the window, or size it.
     MoveWindow, SizeWindow,
+    /// F2: another name for what is chosen.
+    Rename,
     /// Super+N: the notification centre.
     Notifications,
     /// Super+= (1), Super+- (-1), Super+0 (0): screen magnifier in, out, off.
@@ -380,6 +384,10 @@ pub struct Desktop {
     placing: Option<place::Placing>,
     /// The print sheet, while open (Ctrl+P in Files and Notes). It takes every event until it goes.
     pub sheet: Option<PrintSheet>,
+    /// What Files asks (a name, or whether to delete), while it does. It takes every event too.
+    pub asking: Option<crate::filesheet::Sheet>,
+    /// What was copied or cut in Files. The clipboard has text or this.
+    carried: Option<filework::Carried>,
     /// The Alt+Tab overlay: windows in order, the one coming forward, and when it goes.
     switcher: Option<(Vec<App>, usize, u64)>,
     /// A file being dragged out of Files: (path, where the press was, whether it moved far enough to be a drag).
@@ -548,9 +556,9 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), bar_menus: Vec::new(), menu: None, keys_list: None, placing: None, focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, switcher: None, file_drag: None, bar_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), bar_menus: Vec::new(), menu: None, keys_list: None, placing: None, focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, bar_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
-            files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0 },
+            files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: None, over: None },
             notes: NotesState::default(),
             notes_edited: None,
             settings: SettingsState::default(), soft: SoftState::default(), prompt: None, elevate: None,
@@ -1354,6 +1362,7 @@ impl Desktop {
         // The text itself is never logged: it is the person's.
         self.trace.push(format!("clipboard: {} character(s) from surface {}", text.chars().count(), id));
         let n = text.chars().count();
+        self.drop_carried();
         self.clipboard = text;
         self.clip_from = self.client_title(id).unwrap_or_default();
         self.clip_at = self.now;
@@ -1418,12 +1427,17 @@ impl Desktop {
     }
 
     /// A file dragged out of Files was let go: over a program window's content it is offered to that program.
-    fn drop_file(&mut self, path: String) {
+    fn drop_file(&mut self, path: String, p: &mut dyn Provider) {
         let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
         let name = path.rsplit('/').next().unwrap_or("").to_string();
         let Some(i) = (0..self.wins.len()).rev().find(|&i| !self.wins[i].min && self.wins[i].r.contains(x, y)) else {
             self.trace.push(format!("drop: {} on the desktop (nothing takes it)", name)); return
         };
+        if self.wins[i].app == App::Files {
+            match self.files_over() { Some((dir, _)) => self.files_dropped(&path, &dir, p), None => self.trace.push(format!("drop: {} beside the folders of Files", name)) }
+            return;
+        }
+        if self.files.items.iter().any(|i| i.folder && i.name == name) && self.files.path == aurafs_parent(&path) { self.trace.push(format!("drop: {} is a folder (programs take files)", name)); return; }
         let App::Client(slot) = self.wins[i].app else { self.trace.push(format!("drop: {} on {} (it takes no drops)", name, self.wins[i].app.name())); return };
         let Some(c) = self.clients.iter().find(|c| c.slot == slot) else { return };
         let (id, title) = (c.id, c.title.clone());
@@ -1888,6 +1902,8 @@ impl Desktop {
             // Another person: what the last one copied and was told is theirs.
             self.centre = Centre::default();
             self.clipboard.clear();
+            self.drop_carried();
+            self.files.work = None;
             self.drops.clear();
             self.term.clear();
             self.term.set_input(String::new());
@@ -2019,6 +2035,7 @@ impl Desktop {
         if let Some(a) = &self.settings.region.asked { soon(a.3); }
         if let Some(n) = self.settings.region.net { soon(n.1); }
         if self.settings.backups.work.is_some() { soon(self.settings.backups.look); }
+        if let Some(k) = self.files.work.as_ref().filter(|_| self.locked.is_none()) { soon(k.look); }
         if !self.clipboard.is_empty() { soon(self.clip_at.saturating_add(CLIP_TTL_MS)); }
         if let Some(l) = &self.locked {
             if l.pending && l.shown { soon(0); }
@@ -2055,6 +2072,7 @@ impl Desktop {
             self.clipboard.clear();
             self.trace.push(String::from("clipboard: emptied (screen locked)"));
         }
+        self.drop_carried();
         (self.centre.open, self.centre.at) = (false, None);
         // The menu goes, and a passphrase being typed with it.
         self.wifi = None;
@@ -2062,8 +2080,9 @@ impl Desktop {
         self.keys_list = None;
         self.placing = None;
         self.sheet = None;
+        self.asking = None;
         self.switcher = None;
-        self.file_drag = None;
+        (self.file_drag, self.files.over) = (None, None);
     }
 
     /// Time passes: runs a pending sign-in, expires toasts, locks when idle.
@@ -2085,6 +2104,7 @@ impl Desktop {
         if self.region_tick(now_ms, p) { r = Redraw::Full; }
         if self.soft_tick(now_ms, p) { r = Redraw::Full; }
         if self.backup_tick(now_ms, p) { r = Redraw::Full; }
+        if self.files_tick(now_ms, p) { r = Redraw::Full; }
         if let Some(l) = self.locked.as_mut() {
             if l.issued.is_some() && now_ms >= l.issued_until {
                 l.toggle_reset();
@@ -2391,6 +2411,7 @@ impl Desktop {
         if self.elevate.is_some() { return self.elevate_event(ev, p); }
         if self.prompt.is_some() { return self.prompt_event(ev, p); }
         if self.sheet.is_some() { return self.sheet_event(ev, p); }
+        if self.asking.is_some() { return self.asking_event(ev, p); }
         if let Some(r) = self.keys_event(ev, p) { return r; }
         if let Some(r) = self.menu_event(ev, p) { return r; }
         match ev {
@@ -2409,7 +2430,11 @@ impl Desktop {
                         let name = d.0.rsplit('/').next().unwrap_or("").to_string();
                         self.trace.push(format!("drag: {} from Files", name));
                     }
-                    return Redraw::Cursor;
+                    let over = if d.3 { self.files_over().map(|o| o.1) } else { None };
+                    if over == self.files.over { return Redraw::Cursor; }
+                    self.files.over = over;
+                    self.mark_content(App::Files);
+                    return Redraw::Full;
                 }
                 if let Some((app, edges, r0, px, py)) = self.resize {
                     if let Some(i) = self.idx(app) {
@@ -2477,7 +2502,8 @@ impl Desktop {
                     return result;
                 }
                 if let Some((path, _, _, moved)) = self.file_drag.take() {
-                    if moved { self.drop_file(path); return Redraw::Full; }
+                    if self.files.over.take().is_some() { self.mark_content(App::Files); }
+                    if moved { self.drop_file(path, p); return Redraw::Full; }
                 }
                 if let Some((app, _, _, _, _)) = self.resize.take() {
                     if let Some(i) = self.idx(app) {
@@ -2713,10 +2739,10 @@ impl Desktop {
             self.control_reset(app);
             if app == App::Terminal { self.term_press(lx, ly, r); }
             if app == App::Files {
-                // A press on a file not yet selected may become a drag (onto a program window).
+                // A press on something not yet selected may become a drag (onto a program window, a folder or a place).
                 let g = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll);
                 let hit = (lx >= RAIL_W).then(|| g.at(lx, ly)).flatten();
-                let candidate = hit.filter(|&i| self.files.sel != Some(i) && !self.files.items[i].folder)
+                let candidate = hit.filter(|&i| self.files.sel != Some(i))
                     .map(|i| Self::join(&self.files.path, &self.files.items[i].name));
                 self.files_click(lx, ly, r.w, r.h, p);
                 self.file_drag = candidate.map(|path| (path, self.cursor.0, self.cursor.1, false));
@@ -2773,6 +2799,7 @@ impl Desktop {
     }
 
     fn files_click(&mut self, lx: f32, ly: f32, w: f32, h: f32, p: &mut dyn Provider) {
+        if self.files.work.is_some() && apps::files_stop(w, h).contains(lx, ly) { return self.files_stop(p); }
         if lx < RAIL_W {
             let (sx, sy, sw, sh) = apps::RAIL_SEARCH;
             if lx >= sx && ly >= sy && lx < sx + sw && ly < sy + sh { self.set_find(true, p); self.dirty_all(); return; }
@@ -3018,6 +3045,19 @@ impl Desktop {
                         let page = g.view - 40.0;
                         let i = self.wins.len() - 1;
                         return if self.scroll_to(i, g.scroll + if k == Key::PageDown { page } else { -page }) { Redraw::Full } else { Redraw::None };
+                    }
+                    (Key::Ctrl('c' | 'x') | Key::Copy, _) => return self.files_carry(k == Key::Ctrl('x')),
+                    (Key::Ctrl('v'), _) => return self.files_paste(p),
+                    (Key::Ctrl('n'), _) => return self.file_ask(Ask::Folder, p),
+                    (Key::Rename, _) => return self.file_ask(Ask::Rename, p),
+                    (Key::Delete, _) => return self.file_ask(Ask::Delete, p),
+                    // The next one that begins with this letter.
+                    (Key::Char(c), pos) if n > 0 => {
+                        let low = |c: char| c.to_lowercase().next();
+                        let from = pos.map_or(0, |i| i + 1);
+                        let Some(i) = (0..n).map(|d| (from + d) % n).find(|&i| self.files.items[g.slots[i].item].name.chars().next().and_then(low) == low(c)) else { return Redraw::None };
+                        self.trace.push(format!("files: select {}", self.files.items[g.slots[i].item].name));
+                        Some(i)
                     }
                     (Key::Escape, Some(_)) => None,
                     (Key::Escape, None) => { self.close(App::Files); return Redraw::Full; }
@@ -3734,7 +3774,7 @@ impl Desktop {
     /// The accessibility tree of what is on the screen now (see `a11y.rs`).
     /// The window that has the keyboard, if nothing in front of the windows has it.
     fn keyboard_app(&self) -> Option<App> {
-        let other = self.locked.is_some() || self.sheet.is_some() || self.menu.is_some() || self.keys_list.is_some() || self.wifi.is_some()
+        let other = self.locked.is_some() || self.sheet.is_some() || self.asking.is_some() || self.menu.is_some() || self.keys_list.is_some() || self.wifi.is_some()
             || self.find_open || self.shelf_focus.is_some() || self.prompt.is_some() || self.elevate.is_some() || self.switcher.is_some() || self.centre.at.is_some();
         self.focused().filter(|_| !other)
     }
@@ -3783,6 +3823,7 @@ impl Desktop {
             if !s.msg.is_empty() { d = d.child(Node::new(Role::Status, s.msg.clone(), panel).live(Live::Said)); }
             return root.child(d);
         }
+        if let Some(d) = self.asking_node().filter(|_| self.prompt.is_none() && self.elevate.is_none()) { return root.child(d); }
         if let Some(m) = self.menu_node().filter(|_| self.prompt.is_none() && self.elevate.is_none()) { return root.child(m); }
         // The Wi-Fi menu has the keys while open: its rows, or its passphrase field (how many characters, never which).
         if let Some(m) = &self.wifi {
@@ -4496,7 +4537,7 @@ impl Desktop {
 
     /// Something is drawn over the windows (a panel, a menu, a question, a caption), besides a toast.
     fn covered(&self) -> bool {
-        self.locked.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.menu.is_some() || self.keys_list.is_some() || self.placing.is_some() || self.sheet.is_some()
+        self.locked.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.menu.is_some() || self.keys_list.is_some() || self.placing.is_some() || self.sheet.is_some() || self.asking.is_some()
             || self.switcher.is_some() || self.prompt.is_some() || self.elevate.is_some() || self.ime.is_some() || !self.ime_caption.is_empty()
             || (self.access.reader && !self.caption.is_empty())
     }
@@ -4760,6 +4801,7 @@ impl Desktop {
         if let Some(m) = &self.menu { m.draw(&mut self.comp.back, &mut self.fonts, self.accent); }
         if let Some(sel) = self.keys_list { crate::menubar::keys_panel(&mut self.comp.back, &mut self.fonts, sel, self.accent, self.w as f32, self.h as f32); }
         if let Some(s) = &self.sheet { printsheet::panel(&mut self.comp.back, &mut self.fonts, s, self.accent, self.w as f32, self.h as f32); }
+        if let Some(s) = &self.asking { crate::filesheet::panel(&mut self.comp.back, &mut self.fonts, s, self.accent, self.w as f32, self.h as f32); }
         if let Some((order, sel, _)) = &self.switcher {
             let Desktop { comp, fonts, wins, clients, accent, w, h, .. } = self;
             let tiles: Vec<centre::Tile> = order.iter().filter_map(|app| {

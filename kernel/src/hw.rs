@@ -786,6 +786,7 @@ pub fn usb_key(usage: u8, mods: u8) -> Option<aurora_gfx::Key> {
         0x43 if super_key => Key::FocusMenus,
         0x40 if alt => Key::MoveWindow,
         0x41 if alt => Key::SizeWindow,
+        0x3B => Key::Rename,
         0x52 if super_key => Key::MaximizeWindow,
         0x51 if super_key => Key::Place(Way::Down),
         0x50 if super_key => Key::Place(Way::Left),

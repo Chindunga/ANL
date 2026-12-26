@@ -89,6 +89,18 @@ fn every_control_of_every_window() {
     d.navigate("/home/alice", p);
     for _ in 0..3 { key(&mut d, p, Key::Down); }
     check(&mut d, p, "Files with a file chosen");
+    // While it copies there is a button that ends that.
+    d.files.sel = Some(2);
+    key(&mut d, p, Key::Ctrl('c'));
+    key(&mut d, p, Key::Ctrl('v'));
+    d.tick(400, p);
+    check(&mut d, p, "Files, copying");
+    tab_to(&mut d, p, "Stop");
+    assert_eq!(on(&d).value, "1.0 MB / 4.0 MB");
+    key(&mut d, p, Key::Enter);
+    assert!(p.asked.last().unwrap() == "stop" && window(&d, App::Files).children.iter().any(|n| n.name == "Stop" && n.states & DISABLED != 0));
+    d.tick(800, p);
+    assert!(window(&d, App::Files).children.iter().all(|n| n.name != "Stop"));
     d.close(App::Files);
     d.open_file("/home/alice/letter.txt", p);
     check(&mut d, p, "Notes");

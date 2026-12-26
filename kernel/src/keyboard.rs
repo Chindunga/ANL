@@ -146,6 +146,7 @@ fn decode(ext: bool, code: u8, bits: u8) -> Option<Key> {
         (false, 0x3E) if alt => Key::CloseWindow,
         (false, 0x41) if alt => Key::MoveWindow,
         (false, 0x42) if alt => Key::SizeWindow,
+        (false, 0x3C) => Key::Rename,
         (true, 0x48) if super_key => Key::MaximizeWindow,
         (true, 0x50) if super_key => Key::Place(Way::Down),
         (true, 0x4B) if super_key => Key::Place(Way::Left),

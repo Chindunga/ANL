@@ -712,7 +712,7 @@ and was ejected.
 
 **The key at boot.** The settings live in `/etc/aura/backup` with the master key sealed to the admin's escrow public key. The key opens when the admin signs in. After that the main loop runs a backup whenever one is due and the disk is connected, and logs a line such as `[ ok ] backup: … 2 new, 26 unchanged`.
 
-**Beside everything else.** A backup, a restore, a check and a copy or move to another disk go on in steps of the main loop ([ADR 0011](adr/0011-long-work-in-steps.md)): the desktop and other programs are served in between. In the Terminal, Ctrl-C ends the one it waits for; an unfinished file is removed.
+**Beside everything else.** A backup, a restore, a check and a copy or move to another disk go on in steps of the main loop ([ADR 0011](adr/0011-long-work-in-steps.md)): the desktop and other programs are served in between. In the Terminal, Ctrl-C ends the one it waits for; an unfinished file is removed. `drop <folder> all`, which deletes a folder with everything in it, goes the same way, as does what Files does for a person (`Provider::file_do`, desktop calls 62 to 64; `aush/src/filework.rs`).
 
 **Who sees what.** Users list and restore only their own files and public ones; the admin, anything. Restores keep owner and sphere. A file of an account that is locked cannot be read: its last backed-up version stays in the new snapshot, and a new file of a locked account waits until that account signs in.
 

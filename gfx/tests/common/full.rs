@@ -1,9 +1,9 @@
 //! A system for the tests of the desktop's windows.
-use aurora_gfx::provider::{Answer, ElevateReq, Found, HardwareSnapshot, Health, Item, MediaInfo, PermGroup, PermRow, PkgRow, Person, Power, PromptReq, Provider, Run, ServiceRow, TaskRow, UpdateNote, TaskSnapshot, Vol};
+use aurora_gfx::provider::{Answer, ElevateReq, FileDo, FileWork, Found, HardwareSnapshot, Health, Item, MediaInfo, PermGroup, PermRow, PkgRow, Person, Power, PromptReq, Provider, Run, ServiceRow, TaskRow, UpdateNote, TaskSnapshot, Vol};
 
 /// A system with something of everything. What the desktop asks of it is in `asked`.
 #[derive(Default)]
-pub struct Full { pub ran: usize, pub asked: Vec<String>, pub question: Option<PromptReq>, pub rights: Option<ElevateReq>, pub config: Vec<(String, String)> }
+pub struct Full { pub ran: usize, pub asked: Vec<String>, pub question: Option<PromptReq>, pub rights: Option<ElevateReq>, pub config: Vec<(String, String)>, pub work: u64 }
 
 impl Full {
     fn ask(&mut self, what: impl Into<String>) -> Result<String, String> { let what = what.into(); self.asked.push(what.clone()); Ok(format!("done: {what}")) }
@@ -79,6 +79,17 @@ impl Provider for Full {
         let row = |pid, can_end| TaskRow { pid, name: format!("prog{pid}"), owner: "alice".into(), state: "ready", cpu_ms: 5, pages: 9, files: 0, net: 0, can_end };
         TaskSnapshot { processes: (0..30).map(|i| row(i + 1, i > 0)).collect(), hardware: Some(HardwareSnapshot::default()), ..TaskSnapshot::default() }
     }
+    fn file_do(&mut self, what: FileDo, path: &str, to: &str) -> Result<bool, String> {
+        self.ask(format!("{what:?} {path} {to}"))?;
+        if path.ends_with("Pictures") && what == FileDo::Move { return Err("access denied".into()); }
+        if what != FileDo::Folder { self.work = 4; }
+        Ok(what != FileDo::Folder)
+    }
+    fn file_work(&mut self) -> Result<Option<FileWork>, String> {
+        self.work = self.work.saturating_sub(1);
+        Ok((self.work > 0).then(|| FileWork { files: 4 - self.work as usize, bytes: (4 - self.work) << 20, of: (self.work % 2) << 22, at: "x".into() }))
+    }
+    fn file_stop(&mut self) { self.work = 0; self.asked.push("stop".into()); }
     fn task_end(&mut self, pid: u32) -> Result<(), String> { self.ask(format!("end {pid}")).map(|_| ()) }
     fn services(&mut self) -> Vec<ServiceRow> { ["netd", "logd"].map(|n| ServiceRow { name: n.into(), state: "running".into(), note: "(pid 9)".into(), own: false }).into() }
     fn service_control(&mut self, v: &str, n: &str, _: bool) -> Result<String, String> { self.ask(format!("{v} {n}")) }

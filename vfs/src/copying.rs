@@ -1,8 +1,8 @@
-//! Copying and moving files and folders, on one volume or between any two, in small steps: a folder, a file or one part
-//! of a long file at a time. Whoever drives it can do something else in between.
+//! Copying, moving and removing files and folders with all in them, on one volume or between any two, in small steps: a
+//! folder, a file or one part of a long file at a time. Whoever drives it can do something else in between.
 use super::*;
 
-/// A file or a folder with all in it being copied, or moved to another volume.
+/// A file or a folder with all in it being copied, moved to another volume, or removed.
 pub struct Copying {
     c: Cred,
     from: String,
@@ -13,12 +13,15 @@ pub struct Copying {
     /// Something is there already, which goes again if the rest fails.
     made: bool,
     moves: bool,
+    /// Nothing is copied: `from` is removed.
+    only: bool,
     /// Being removed (with those looked into already marked): the original once all is copied, or the copy that failed.
     remove: Vec<(String, bool)>,
     copied: bool,
     failed: Option<FsError>,
     /// The file it is at, or was when it failed.
     pub at: String,
+    /// Copied so far, or removed.
     pub files: usize,
     pub bytes: u64,
 }
@@ -35,14 +38,30 @@ impl Copying {
         if fs.stat(c, &to).is_ok_and(|t| t.kind == NodeKind::Dir) { to = normalize(&to, &aurafs::split(&from).1); }
         if fs.exists(c, &to) { return Err(FsError::Exists); }
         if folder && format!("{}/", to).starts_with(&format!("{}/", from.trim_end_matches('/'))) { return Err(FsError::Busy); }
+        if moves { fs.may_remove(c, &from)?; }
         Ok(Copying {
-            c: *c, at: from.clone(), left: vec![(from.clone(), to.clone())], from, to, long: None, made: false, moves,
+            c: *c, at: from.clone(), left: vec![(from.clone(), to.clone())], from, to, long: None, made: false, moves, only: false,
             remove: Vec::new(), copied: false, failed: None, files: 0, bytes: 0,
+        })
+    }
+
+    /// Removes `path`, and of a folder first all in it. What cannot be removed ends it; the rest is left as it is then.
+    pub fn removing<D: BlockDevice>(fs: &mut Vfs<D>, c: &Cred, path: &str) -> Result<Copying> {
+        let path = normalize("/", path);
+        fs.may_remove(c, &path)?;
+        // The folders the system is made of, by which the administrator would end it.
+        let st = fs.stat(c, &path)?;
+        if st.kind == NodeKind::Dir && st.sphere == Sphere::System && aurafs::split(&path).0 == "/" { return Err(FsError::Denied); }
+        Ok(Copying {
+            c: *c, at: path.clone(), left: Vec::new(), from: path.clone(), to: String::new(), long: None, made: false, moves: false, only: true,
+            remove: vec![(path, false)], copied: true, failed: None, files: 0, bytes: 0,
         })
     }
 
     /// The file or folder that the next step begins with, and where it goes.
     pub fn next(&self) -> Option<(&str, &str)> { if self.long.is_none() && self.failed.is_none() { self.left.last().map(|(f, t)| (f.as_str(), t.as_str())) } else { None } }
+    /// What the next step looks into or removes, when nothing is copied.
+    pub fn removes(&self) -> Option<&str> { if self.only && self.failed.is_none() { self.remove.last().map(|(p, _)| p.as_str()) } else { None } }
     /// Whether it is a folder with more than one thing to name.
     pub fn many(&self) -> bool { self.at != self.from }
 
@@ -58,7 +77,10 @@ impl Copying {
         if self.copied {
             if self.remove.is_empty() { return Ok(true); }
             // All of it is there: an original that cannot go leaves the copy as it is.
-            return self.remove_one(fs).map(|()| false);
+            let n = self.remove.len();
+            self.remove_one(fs)?;
+            if self.only && self.remove.len() < n { self.files += 1; }
+            return Ok(false);
         }
         if let Err(e) = self.part(fs) { self.fail(fs, e); }
         Ok(false)
@@ -66,6 +88,7 @@ impl Copying {
 
     /// Ends it with this error; the steps that are left remove what is there of it. Once all is copied it goes on.
     pub fn fail<D: BlockDevice>(&mut self, fs: &mut Vfs<D>, e: FsError) {
+        if self.only { self.remove.clear(); self.failed.get_or_insert(e); }
         if self.copied || self.failed.is_some() { return; }
         if let Some((h, w, _)) = self.long.take() { fs.abandon(w); fs.release(h); }
         self.left.clear();
@@ -127,19 +150,32 @@ impl Copying {
     fn remove_one<D: BlockDevice>(&mut self, fs: &mut Vfs<D>) -> Result<()> {
         let Some((p, seen)) = self.remove.pop() else { return Ok(()) };
         self.at = p.clone();
-        if !seen && fs.stat(&self.c, &p)?.kind == NodeKind::Dir {
-            let below = fs.list(&self.c, &p)?;
-            self.remove.push((p.clone(), true));
-            self.remove.extend(below.iter().map(|it| (normalize(&p, &it.name), false)));
-            return Ok(());
+        if !seen {
+            let st = match fs.stat(&self.c, &p) { Err(FsError::NotFound) => return Ok(()), r => r? };
+            if st.kind == NodeKind::Dir {
+                let below = fs.list(&self.c, &p)?;
+                self.remove.push((p.clone(), true));
+                self.remove.extend(below.iter().rev().map(|it| (normalize(&p, &it.name), false)));
+                return Ok(());
+            }
         }
-        fs.remove(&self.c, &p)
+        // (Somebody else was faster.)
+        match fs.remove(&self.c, &p) { Err(FsError::NotFound) => Ok(()), r => r }
     }
 }
 
 impl<D: BlockDevice> Vfs<D> {
     /// Copies a file, or a folder with all in it, at once.
     pub fn copy(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> { let j = Copying::copy(self, c, from, to)?; self.run(j) }
+    /// Whether `path` itself could be removed: not what may be in it.
+    fn may_remove(&mut self, c: &Cred, path: &str) -> Result<()> {
+        match self.at(path) {
+            At::Root => self.root.may_remove(c, path),
+            At::Media => Err(FsError::Denied),
+            At::Vol(_, a) if a == "/" => Err(FsError::Busy),
+            At::Vol(i, a) => self.vol_for(c, i, true)?.vol.stat(&a).map(|_| ()),
+        }
+    }
     pub(crate) fn run(&mut self, mut j: Copying) -> Result<()> { while !j.step(self)? {} Ok(()) }
 
     /// Moves or renames. On one volume that is done when it returns; between two it takes copying, which is returned.
@@ -240,5 +276,43 @@ mod tests {
             assert!(v.moving(&ALICE, &format!("/media/stick/{from}"), &format!("/media/stick/{to}")).unwrap().is_none());
             assert!(all(&mut v, "/media/stick").iter().any(|(n, _)| n == now), "{from} to {to}: {:?}", all(&mut v, "/media/stick"));
         }
+    }
+
+    #[test]
+    fn folders_are_removed_with_all_in_them() {
+        let mut v = with_folder(100_000);
+        let free = v.root.usage().free_blocks;
+        v.copy(&ALICE, "/home/alice/Trip", "/media/stick").unwrap();
+        for at in ["/media/stick/Trip", "/home/alice/Trip"] {
+            let mut j = Copying::removing(&mut v, &ALICE, at).unwrap();
+            let mut seen = Vec::new();
+            while let Some(p) = j.removes().map(String::from) { seen.push(p); assert_eq!(j.step(&mut v), Ok(false)); }
+            assert_eq!((j.step(&mut v), j.files, seen.len()), (Ok(true), 6, 9), "{seen:?}");
+            assert!(!v.exists(&ALICE, at));
+        }
+        assert!(v.root.usage().free_blocks > free && v.root.check().unwrap().errors.is_empty());
+        // What cannot go itself is refused before anything in it does; also what the system is made of.
+        for f in ["/home/alice/a", "/home/alice/b"] { v.write_file(&ALICE, f, b"x", false).unwrap(); }
+        for (who, at, why) in [(ALICE, "/home/alice", FsError::Denied), (ALICE, "/home", FsError::Denied), (Cred { uid: 0, admin: true }, "/home", FsError::Denied),
+            (ALICE, "/", FsError::Denied), (ALICE, "/media/stick", FsError::Busy), (ALICE, "/media", FsError::Denied), (ALICE, "/home/alice/c", FsError::NotFound)] {
+            assert_eq!(Copying::removing(&mut v, &who, at).err(), Some(why), "{at}");
+        }
+        assert_eq!(v.moving(&ALICE, "/home/alice", "/media/stick/all").err(), Some(FsError::Denied));
+        assert!(v.exists(&ALICE, "/home/alice/a") && !v.exists(&ALICE, "/media/stick/all"));
+        // Stopped, and something in it that cannot go: the rest stays as it is then. What went in between does not matter.
+        for d in ["/home/alice/K", "/home/alice/K/k"] { v.make_dir(&ALICE, d).unwrap(); }
+        for f in ["1", "2", "3", "k/4"] { v.write_file(&ALICE, &format!("/home/alice/K/{f}"), b"x", false).unwrap(); }
+        let mut j = Copying::removing(&mut v, &ALICE, "/home/alice/K").unwrap();
+        for _ in 0..3 { assert_eq!(j.step(&mut v), Ok(false)); }
+        j.fail(&mut v, FsError::Busy);
+        assert_eq!(j.removes(), None);
+        assert_eq!(j.step(&mut v), Err(FsError::Busy));
+        assert_eq!(all(&mut v, "/home/alice/K").len(), 4);
+        v.root.provision_file("/home/alice/K/3x", 0, Sphere::System, NodeKind::File, b"").unwrap();
+        let mut j = Copying::removing(&mut v, &ALICE, "/home/alice/K").unwrap();
+        assert_eq!(j.step(&mut v), Ok(false));
+        v.remove(&ALICE, "/home/alice/K/2").unwrap();
+        let r = loop { match j.step(&mut v) { Ok(false) => {} r => break r } };
+        assert_eq!((r, j.at.as_str()), (Err(FsError::Denied), "/home/alice/K/3x"));
     }
 }

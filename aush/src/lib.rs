@@ -16,6 +16,7 @@ pub mod data;
 pub mod files;
 pub mod health;
 pub mod jobs;
+pub mod filework;
 pub mod mac;
 pub mod mended;
 pub mod printers;
@@ -31,7 +32,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use aurafs::{normalize, AuraFs, BlockDevice, Cred, FsError, NodeKind, Sphere};
 use vfs::{Access, Vfs};
-use aurora_gfx::provider::{style, Effect, Found, Item, Person, Power, Provider, Run, SignInMode};
+use aurora_gfx::provider::{style, Effect, FileDo, FileWork, Found, Item, Person, Power, Provider, Run, SignInMode};
 use calls::*;
 
 /// The calls a diagnostic report (`diag`) is made of, in order (roadmap §14.2). Each only reads; none prints a
@@ -217,6 +218,8 @@ pub struct Session<D: BlockDevice, H: Host> {
     /// Long copies, backups and the like that are going on.
     jobs: Vec<jobs::Job>,
     job_no: u32,
+    /// What Files is having done.
+    filework: Option<filework::Asked>,
 }
 
 /// Daily sleep/wake schedule (`sleep=HH:MM`, `wake=HH:MM`).
@@ -358,7 +361,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         for a in &accounts { if a.vault.is_some() { fs.require_encryption(a.uid); } }
         let me = Account { uid: 65534, name: "guest".into(), admin: false, pin: String::new(), home: "/public".into(), vault: None };
         let mut s = Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, keep_keys: Vec::new(), index: Index::new(), index_dirty: true,
-            fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(),
+            fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(), filework: None,
             audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new(), revocation: None, updates: updates::State::default(), system: sysupdate::State::default(), jobs: Vec::new(), job_no: 0 };
         s.backup_load();
         s.mac_load();
@@ -1164,7 +1167,19 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 if !self.need(a, 1, name, r) { return; }
                 let out = &mut r.lines;
                 let p = self.abs(a[0]);
-                match self.fs.remove(&c, &p) { Ok(()) => self.index_dirty = true, Err(e) => out.push(err(name, e.as_str())) }
+                match a.get(1) {
+                    None => match self.fs.remove(&c, &p) {
+                        Ok(()) => self.index_dirty = true,
+                        Err(FsError::NotEmpty) => out.push(err(name, format!("folder is not empty (`{} {} all` deletes it with all in it)", name, a[0]))),
+                        Err(e) => out.push(err(name, e.as_str())),
+                    },
+                    Some(&"all") if a.len() == 2 => match vfs::Copying::removing(&mut self.fs, &c, &p) {
+                        Ok(j) => self.job_start(name, jobs::Work::Copy(j), r),
+                        Err(e) => out.push(err(name, e.as_str())),
+                    },
+                    // More than one name is a mistake (a blank in a name without quotes): nothing goes.
+                    Some(_) => { self.need(&[], 1, name, r); }
+                }
             }
             MOVE | DUP => {
                 if !self.need(a, 2, name, r) { return; }
@@ -2211,6 +2226,9 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn update_note(&mut self) -> Option<aurora_gfx::provider::UpdateNote> { Session::update_note(self) }
     fn updates_check(&mut self) -> Result<(), String> { self.host.updates_check() }
     fn backup(&mut self, args: &str) -> Vec<String> { self.backup_view(args) }
+    fn file_do(&mut self, what: FileDo, path: &str, to: &str) -> Result<bool, String> { Session::file_do(self, what, path, to) }
+    fn file_work(&mut self) -> Result<Option<FileWork>, String> { Session::file_work(self) }
+    fn file_stop(&mut self) { Session::file_stop(self) }
     fn config(&mut self) -> Vec<(String, String)> {
         let mut v = self.host.settings();
         if !v.is_empty() { v.push((String::from("now"), format!("{}", self.host.epoch()))); }

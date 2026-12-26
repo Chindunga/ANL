@@ -117,6 +117,7 @@ macro_rules! choice {
 
 record!(Item { name, folder, public, size, encrypted, system });
 record!(Person { name, admin });
+record!(FileWork { files, bytes, of, at });
 record!(Vol { name, path, fs, read_only, shared });
 record!(Health { area, level, state, fix });
 record!(MediaInfo { title, video, audio, output, dur_ms });
@@ -131,6 +132,7 @@ record!(ElevateReq { program, pid, user, reason });
 record!(Run { lines, effects, later });
 choice!(SignInMode [SignIn, EnrollAdmin, Blocked]);
 choice!(Power [Sleep, Restart, ShutDown]);
+choice!(FileDo [Folder, Copy, Move, Remove]);
 choice!(PermGroup [BuiltIn, Installed, Process]);
 choice!(Answer [Deny, Once, Always]);
 choice!(Kind [Folder, Document, App, Setting]);
@@ -193,7 +195,7 @@ macro_rules! plain_arg {
         impl PutArg for $t { fn put_arg(&self, w: &mut W) { self.put(w); } }
     )* };
 }
-plain_arg!(u8, u16, u32, usize, bool, Answer, Power);
+plain_arg!(u8, u16, u32, usize, bool, Answer, Power, FileDo);
 
 /// Carries one encoded call to the provider and brings back the encoded answer.
 pub trait Link { fn ask(&mut self, req: &[u8]) -> Vec<u8>; }
@@ -333,6 +335,9 @@ calls! {
     59 mut config_set(key: &str => String, value: &str => String) -> Result<String, String>;
     60 mut update_note() -> Option<UpdateNote>;
     61 mut updates_check() -> Result<(), String>;
+    62 mut file_do(what: FileDo => FileDo, path: &str => String, to: &str => String) -> Result<bool, String>;
+    63 mut file_work() -> Result<Option<FileWork>, String>;
+    64 mut file_stop() -> ();
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

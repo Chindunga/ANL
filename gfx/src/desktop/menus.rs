@@ -23,8 +23,12 @@ impl Desktop {
             "File" => {
                 v.push(Item::new("New Text Document", Cmd::NewText));
                 if is(App::Files) {
-                    v.push(Item::new("Open", Cmd::Open).keys("Enter").on(self.files.sel.is_some()));
-                    v.push(Item::new("Print\u{2026}", Cmd::Print).keys("Ctrl+P").on(self.files.printable().is_some()).part());
+                    let chosen = self.files.sel.is_some();
+                    v.push(Item::new("New Folder\u{2026}", Cmd::File(Ask::Folder)).keys("Ctrl+N"));
+                    v.push(Item::new("Open", Cmd::Open).keys("Enter").on(chosen).part());
+                    v.push(Item::new("Rename\u{2026}", Cmd::File(Ask::Rename)).keys("F2").on(chosen));
+                    v.push(Item::new("Print\u{2026}", Cmd::Print).keys("Ctrl+P").on(self.files.printable().is_some()));
+                    v.push(Item::new("Delete\u{2026}", Cmd::File(Ask::Delete)).keys("Delete").on(chosen).part());
                 }
                 if is(App::Notes) {
                     let on = !self.notes.path.is_empty();
@@ -38,7 +42,13 @@ impl Desktop {
                     v.push(Item::new("Paste", Cmd::Paste).keys("Ctrl+V").on(!self.clipboard.is_empty()));
                     v.push(Item::new("Select All", Cmd::SelectAll).on(!self.term.lines.is_empty()));
                 }
-                Some(App::Files) => v.push(Item::new("Copy Path", Cmd::CopyPath)),
+                Some(App::Files) => {
+                    let chosen = self.files.sel.is_some();
+                    v.push(Item::new("Cut", Cmd::Cut).keys("Ctrl+X").on(chosen));
+                    v.push(Item::new("Copy", Cmd::Copy).keys("Ctrl+C").on(chosen));
+                    v.push(Item::new("Paste", Cmd::Paste).keys("Ctrl+V").on(self.files_can_paste()));
+                    v.push(Item::new("Copy Path", Cmd::CopyPath).part());
+                }
                 Some(App::Notes) => v.push(Item::new("Copy All", Cmd::CopyAll).on(!self.notes.text.is_empty() && self.notes.text.len() <= SURF_CLIP_MAX)),
                 _ => {}
             },
@@ -134,7 +144,7 @@ impl Desktop {
     /// A menu goes when another window comes to the front, or something else asks for the keys.
     pub(super) fn settle_menu(&mut self) {
         let Some(m) = &self.menu else { return };
-        if m.front != self.focused() || self.find_open || self.centre.open || self.wifi.is_some() || self.sheet.is_some() || self.prompt.is_some() || self.elevate.is_some() { self.close_menu(); }
+        if m.front != self.focused() || self.find_open || self.centre.open || self.wifi.is_some() || self.sheet.is_some() || self.asking.is_some() || self.prompt.is_some() || self.elevate.is_some() { self.close_menu(); }
     }
 
     fn menu_sel(&mut self, sel: Option<usize>) -> Redraw {
@@ -191,7 +201,7 @@ impl Desktop {
                 Key::End => { let s = m.items.iter().rposition(|i| i.on); self.menu_sel(s) }
                 Key::Enter | Key::Char(' ') => { let s = m.sel; s.map_or(Redraw::None, |i| self.menu_pick(i, p)) }
                 Key::Char(c) => { let s = m.typed(c).or(m.sel); self.menu_sel(s) }
-                Key::Lock | Key::ToggleFind | Key::TaskManager | Key::FocusShelf | Key::CycleWindow(_) | Key::CloseWindow | Key::MaximizeWindow | Key::Place(_) | Key::Display(_) | Key::MoveWindow | Key::SizeWindow | Key::Ctrl(_) | Key::Copy => { self.close_menu(); return None; }
+                Key::Lock | Key::ToggleFind | Key::TaskManager | Key::FocusShelf | Key::CycleWindow(_) | Key::CloseWindow | Key::MaximizeWindow | Key::Place(_) | Key::Display(_) | Key::MoveWindow | Key::SizeWindow | Key::Ctrl(_) | Key::Copy | Key::Rename => { self.close_menu(); return None; }
                 _ => Redraw::None,
             },
         })
@@ -215,8 +225,12 @@ impl Desktop {
             Cmd::Open => if let Some(i) = self.files.sel { self.open_item(i, p); },
             Cmd::EditNotes => { self.edit_notes(p); }
             Cmd::Print => { self.open_sheet(p); }
+            Cmd::File(ask) => { self.file_ask(ask, p); }
+            Cmd::Cut => { self.files_carry(true); }
+            Cmd::Copy if front == Some(App::Files) => { self.files_carry(false); }
             Cmd::Copy => { self.term_select_key(Key::Copy); }
             Cmd::SelectAll => self.term_select_all(),
+            Cmd::Paste if front == Some(App::Files) => { self.files_paste(p); }
             Cmd::Paste => { self.key(Key::Ctrl('v'), p); }
             Cmd::Clear => { self.key(Key::Ctrl('l'), p); }
             Cmd::CopyPath => {
@@ -254,6 +268,7 @@ impl Desktop {
             return;
         }
         self.trace.push(format!("clipboard: {} character(s) from {}", text.chars().count(), from.name()));
+        self.drop_carried();
         self.clipboard = text;
         self.clip_from = String::from(from.name());
         self.clip_at = self.now;

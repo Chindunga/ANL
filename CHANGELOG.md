@@ -413,6 +413,10 @@
 - A disk driver that hung is replaced by a new one. The disk controller could still have written to the old one's memory while others used it already. That memory now waits until the controller is confirmed stopped, and so does the new driver.
 - Disk controllers, network cards and USB controllers that the firmware left running are stopped before the kernel uses any memory. They kept their access until the drivers were set up.
 - Copying a long file, moving one to another disk, making a backup and restoring from one no longer hold up the desktop and other programs. Ctrl-C in the Terminal ends them, and nothing unfinished is left.
+- Files makes folders, renames, copies, cuts, pastes and deletes, from its menus, by keys and by dragging onto a folder or a place at the side. Long work shows how far it is and can be stopped. Nothing is written over, and deleting, which is for good, asks first.
+- `drop <folder> all` deletes a folder with everything in it. `drop a b` deleted `a` alone without a word about `b`; now it deletes nothing and says how it is used.
+- Moving something to another disk that may not be deleted where it is made a copy there before it failed. It is refused at once now.
+- For programs (SDK 1.7): `fs::Writer` writes a file of any length in parts; the file is there whole when it is finished, or as it was.
 - Backups hold files of any length. One over 32 MiB was missing from them before, or made the backup fail, and so did one over 24 MiB on a backup disk with FAT, exFAT or ext4. Of a long file that changed, only the parts that changed are stored.
 - Backups hold labels, tags and access lists, and a restored file has them again. A labelled file can be restored to any folder and keeps its level there. `backup show` no longer names files that are above a person's clearance. Earlier versions cannot read a backup that has any of these or a file over 1 MiB.
 - A full backup disk makes room: the oldest backups go, one by one, and never for a backup that would not fit anyway. Before, no further backup was made.

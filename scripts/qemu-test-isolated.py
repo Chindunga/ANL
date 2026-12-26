@@ -3612,10 +3612,20 @@ def backup_smoke():
         q.run("become admin 0000", r"signed in as admin")
         q.run("put /public/plan.txt version one", r"out: wrote")
         # A long copy goes on in the main loop: the desktop is drawn and answers meanwhile, and Ctrl-C ends it.
-        n = q.mark(); q.type("dup /media/aurora-data/film.bin /public/film.bin"); require(r"cmd: dup ", n, 20); q.mon("sendkey ctrl-c 160", 0.3)
+        n = q.mark(); q.type("dup /media/aurora-data/film.bin /public/film.bin"); require(r"cmd: [^\n]*\$ dup ", n, 20); q.mon("sendkey ctrl-c 160", 0.3)
         require(r"terminal: ctrl-c stops 1 call\(s\)", n, 30); require(r"out: [^\n]*dup: stopped", n, 30)
         q.run("read /public/film.bin", r"out: [^\n]*(?:no such|not found)")
         q.run("dup /media/aurora-data/film.bin /public/film.bin"); q.run("sum /public/film.bin", r"out: [^\n]*" + film_sum, 120)
+        # The same in Files: it says how far it is, can be stopped there, and does not write over what has the name.
+        n = q.mark(); q.run("open /media/aurora-data"); require(r"files: /media/aurora-data \(", n, 20); time.sleep(1)
+        q.mon("sendkey f", 0.3); require(r"files: select FILM\.BIN", n, 15); q.mon("sendkey ctrl-c", 0.3); require(r"clipboard: a file from Files \(copied\)", n, 15)
+        q.mon("sendkey backspace", 0.8); q.mon("sendkey backspace", 0.8); q.mon("sendkey p", 0.3); q.mon("sendkey ret", 0.3); require(r"files: /public \(", n, 20)
+        # The pointer waits over Stop: the copy takes a second or two.
+        q.move(1193, 619); time.sleep(0.6); n = q.mark(); q.mon("sendkey ctrl-v", 0.15); q.mon("mouse_button 1", 0.1); q.mon("mouse_button 0", 0.1); require(r"files: copy FILM\.BIN: stopped", n, 30)
+        n = q.mark(); q.mon("sendkey ctrl-v", 0.1); require(r"files: copying FILM\.BIN", n, 15); q.shot("files-copying"); require(r"files: copy FILM\.BIN: done", n, 60)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n, 10); q.run('sum "/public/FILM copy.BIN"', r"out: [^\n]*" + film_sum, 120)
+        n = q.mark(); q.run("open files"); require(r"wm: focus Files", n, 10); q.mon("sendkey delete", 0.3); q.mon("sendkey tab", 0.3); q.mon("sendkey ret", 0.3); require(r"files: delete FILM copy\.BIN: done", n, 20)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n, 10); q.run("shut files")
         q.run("drop /media/aurora-data/film.bin")
         q.run("put /public/codes.txt four numbers", r"out: wrote"); q.run("label /public/codes.txt secret", r"out: [^\n]*labelled secret")
         q.run("backup to aurora-data correct-horse-battery", r"out: [^\n]*new backups on /media/aurora-data")
@@ -3648,7 +3658,7 @@ def backup_smoke():
         time.sleep(0.5); q.shot("backup-settings")
         n = q.mark(); q.click(380 + 346 + 150, 84 + 218 + 17)
         require(r"backups: restore home from snapshot 2: done", n, 60)
-        require(r"wm: focus Files", n, 10)
+        require(r"wm: (?:focus|open) Files", n, 10)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n, 10)
         q.run("shut files"); q.run("shut settings")
         n = q.mark(); q.run("ls ~", r"out: [^\n]*Restored-")
@@ -5048,7 +5058,7 @@ def display_smoke():
                 q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
-                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); menu_bar(q, require); terminal_select(q, require); wheel_desktop(q, require); advanced_output(q, require)
+                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); menu_bar(q, require); files_work(q, require); terminal_select(q, require); wheel_desktop(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
@@ -5235,7 +5245,7 @@ def sdk_pad(q, require):
     k = q.mark(); q.mon("sendkey ctrl-o", 0.3)
     require(r"proc: sdkpad: open dialog", k, 15); time.sleep(0.5)
     for key in ["p", "a", "d", "dot", "t", "x", "t", "ret"]: q.mon(f"sendkey {key}", 0.25)
-    require(r"proc: sdkpad: opened \(97 bytes\)", k, 20)
+    require(r"proc: sdkpad: opened \(97 bytes\)", k, 20); time.sleep(1.0)  # The line comes before the text is on the screen.
     # The wheel in the text (fourteen lines, about ten of them showing), then the scroll bar.
     text = (x0 + 16, y0 + 44, 360, 190)
     end = q.region("sdk-pad-end", *text)
@@ -5338,6 +5348,26 @@ def menu_bar(q, require):
     k = q.mark(); keys("meta_l-f10", "left", "left"); require(r"menu: Window", k, 15); keys("ret")
     require(r"menu: chose Minimise", k, 15); require(r"wm: minimise Files", k, 15)
     q.click(100, 300)
+
+
+def files_work(q, require):
+    """Files by keyboard: a folder is made, given another name, copied, moved and deleted, the last only after a question."""
+    def keys(*ks):
+        for k in ks: q.mon(f"sendkey {k}", 0.3)
+    k = q.mark(); q.click(363, 721); require(r"focus=Files", k, 15); time.sleep(0.5)
+    k = q.mark(); q.click(232, 16); require(r"menu: Go", k, 15); q.click(280, 90); require(r"files: /home/alice \(", k, 15)
+    k = q.mark(); keys("ctrl-n"); require(r"files: asks \(Folder\)", k, 15); q.type("Trip"); require(r"files: new folder Trip: done", k, 15)
+    k = q.mark(); keys("f2"); require(r"files: asks \(Rename\)", k, 15); q.shot("files-rename"); q.type("Reise"); require(r"files: rename Trip: done", k, 15)
+    k = q.mark(); keys("ctrl-c", "ctrl-v"); require(r"clipboard: a folder from Files \(copied\)", k, 15); require(r"files: copy Reise: done", k, 15)
+    # The copy is chosen now: into the first one with it.
+    k = q.mark(); keys("ctrl-x", "r"); require(r"files: select Reise(?=\s)", k, 15); keys("ret"); require(r"files: /home/alice/Reise \(0 item", k, 15)
+    keys("ctrl-v"); require(r"files: move Reise copy: done", k, 15); keys("backspace"); require(r"files: /home/alice \(", k, 15)
+    # Enter alone does not delete.
+    k = q.mark(); keys("r", "delete"); require(r"files: asks \(Delete\)", k, 15); q.shot("files-delete"); keys("ret")
+    keys("delete", "tab", "ret"); require(r"files: delete Reise: done", k, 15)
+    if len(re.findall(r"files: deleting", log()[k:])) != 1: failures.append("files: deleted without the question")
+    n = q.mark(); q.click(100, 300); q.run("look ~"); time.sleep(1)
+    if "Reise" in re.sub(r"files: [^\n]*", "", log()[n:]): failures.append("files: the folder is still there")
 
 
 def terminal_select(q, require):

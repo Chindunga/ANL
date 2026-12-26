@@ -137,7 +137,10 @@ These parts work without a pointer:
   prints, Escape closes; the screen reader reads each printer with its address.
 - **Escape:** closes Settings, Notes and Files (in Files, the first Escape clears the selection).
 - **Files:** Home and End jump to the first and last item, and what is chosen is scrolled into view. Page Up and Page
-  Down scroll by a page.
+  Down scroll by a page. A letter goes to the next item that begins with it.
+  - Ctrl+N makes a folder, F2 gives another name, Delete deletes after a question; Ctrl+C, Ctrl+X and Ctrl+V copy and move.
+    In the sheets, Tab goes from the name to the buttons.
+  - The Stop button of a long copy has how far it is as its value, and the screen reader says how it ended.
 - **Notes:** Home and End go to the first and last page, Page Up and Page Down by a page.
 - **Magnifier:** Super+= zooms in, Super+- zooms out, Super+0 turns it off. See [Magnifier](#magnifier).
 - **Software:** typing searches from anywhere in the window. Up and Down choose an app, Enter opens its page, Escape goes

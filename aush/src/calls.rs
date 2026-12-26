@@ -157,7 +157,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: DISPLAY, name: "display", args: "[mode <width>x<height> | mode auto | <output> extend|left|right|above|below [of <output>]|mirror|dark]", about: "screen size, outputs and modes; what each further monitor shows and where; the mode for the next start (admin)", alias: "xrandr" },
     CallDef { id: DRIVERS, name: "drivers", args: "",                about: "user-mode drivers, their devices and media", alias: "lsmod" },
     CallDef { id: DRIVES,  name: "drives",  args: "[health]",        about: "every disk: SATA, NVMe, IDE, USB; health shows SMART", alias: "lsblk" },
-    CallDef { id: DROP,    name: "drop",    args: "<path>",          about: "delete a file or an empty folder",        alias: "rm" },
+    CallDef { id: DROP,    name: "drop",    args: "<path> [all]",    about: "delete a file or an empty folder, or all in it", alias: "rm" },
     CallDef { id: DUP,     name: "dup",     args: "<from> <to>",     about: "duplicate a file",                        alias: "cp" },
     CallDef { id: EJECT,   name: "eject",   args: "<volume>",        about: "sync and detach a disk under /media",     alias: "umount" },
     CallDef { id: END,     name: "end",     args: "<pid>",           about: "stop a process you own",                  alias: "kill" },

@@ -37,6 +37,26 @@ them and does what is chosen.
   composes nothing again. It goes when another window comes to the front, or a prompt asks something.
 - **The log** has the English name of the menu and the item. A window is "(a window)"; its title is not logged there.
 
+## Working with files in Files
+
+New folder, rename, copy, move and delete are in the File and Edit menus, on keys (Ctrl+N, F2, Ctrl+C, Ctrl+X, Ctrl+V,
+Delete) and, for copy and move, by dragging. `gfx/src/desktop/filework.rs` decides what is done, `gfx/src/filesheet.rs`
+draws the sheet that asks for a name or whether to delete, and three `Provider` calls ask the kernel: `file_do` begins,
+`file_work` says how far it is, `file_stop` ends it. The kernel does the work as the person, in the steps of
+[ADR 0011](adr/0011-long-work-in-steps.md), so owners, access lists, labels and volumes count as they do for `dup`,
+`move` and `drop`.
+
+- **Nothing is written over.** A copy beside its original, or where the name is taken, gets the next free name ("letter
+  copy.txt", "letter copy 2.txt"). A move or a new name that is taken is refused and says so.
+- **Dragging** onto a folder or a place at the side moves within a volume and copies to another one. The folder that would
+  take it has an outline. Let go anywhere else, nothing happens.
+- **Deleting is for good**; there is no trash can. The sheet says so, and Cancel is what Enter does until Tab goes to Delete.
+- **One at a time.** Work that takes long shows its progress at the bottom of Files, with Stop. The person can go on
+  meanwhile. When it is done, Files chooses the new item, or a notice says it if the person is elsewhere. What was stopped
+  or failed leaves nothing unfinished behind; of a folder that is moved or deleted, what was done already stays done.
+- **The clipboard** holds a file's path here, not its contents, and not beyond the lock screen or for another account. A
+  program cannot read it. Text that is copied takes its place, and the other way round.
+
 ## Selecting in the Terminal
 
 `gfx/src/desktop/select.rs` turns presses and keys into a selection, and `TermState` in `gfx/src/apps.rs` keeps it.

@@ -35,7 +35,7 @@ are untrusted, and the kernel clips and checks them.
 | Interface | Defined in | Version | Peer | Tests |
 |---|---|---|---|---|
 | Desktop control block, commands and outcomes | `abi/deskipc.rs`, `gfx/src/remote.rs` | 4 (2: damage rectangles; 3: program windows; 4: `wake`, when the desktop next needs a tick, and the `Visual` effect) | `desktopd` | `aurora-gfx` round-trip test; QEMU main, sessions, task-manager, accessibility |
-| Desktop session calls (`Provider`, 42 methods) | `gfx/src/provider.rs`, `gfx/src/wire.rs` | with deskipc | kernel answers for `desktopd` | `aurora-gfx` wire tests (mock provider) |
+| Desktop session calls (`Provider`, 66 methods) | `gfx/src/provider.rs`, `gfx/src/wire.rs` | with deskipc | kernel answers for `desktopd` | `aurora-gfx` wire tests (mock provider) |
 | File-system service | `abi/fsipc.rs` | 1 | `fsd` (one per foreign volume) | `aurora-vfs` (46); QEMU storage, hotswap, boot 8 |
 | Network service | `abi/netipc.rs` | 4 | `netd` | `netproto` (host; fuzz targets `net`, `dns`, `certs`), `wgproto` (18), `wifiproto` (14); QEMU firewall, vpn, wifi, ipv6 (also multicast DNS), main (DHCP/DNS/HTTP) |
 | Media decoder | `abi/mediaipc.rs` | 1 | `mediad` | `aurora-media` (12); QEMU player, main |

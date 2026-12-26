@@ -325,6 +325,9 @@ For native console programs, see the [versioned console ABI](docs/NATIVE-CONSOLE
   toward the 0.8 lockout.
 - Ctrl+E (or Edit in the title bar) opens the document in Notes in the [Text Editor](docs/TEXT-EDITOR.md), which can
   also be started from Files, Find, or with `run edit <file>`.
+- Files makes folders (Ctrl+N), gives other names (F2), copies and moves (Ctrl+C, Ctrl+X and Ctrl+V, or dragging onto a
+  folder or a place at the side) and deletes (Delete, after a question, for good). A long copy shows how far it is and
+  has a Stop button.
 - Ctrl+P (or Print in the title bar) prints the file chosen in Files or open in
   Notes: pick a printer with Up and Down, then Enter.
 - Super+L, clicking your avatar in the bar, `away` (alias `xlock`), waking from
@@ -364,7 +367,7 @@ held in a sorted table and resolved by binary search; dispatch is a single
 | `0x15` | `nest` | `mkdir` | `<folder>` | create a folder |
 | `0x16` | `put` | - | `<file> <text>` | write text to a file (replaces it) |
 | `0x17` | `add` | - | `<file> <text>` | append a line of text to a file |
-| `0x18` | `drop` | `rm` | `<path>` | delete a file or an empty folder |
+| `0x18` | `drop` | `rm` | `<path> [all]` | delete a file or an empty folder, or all in it |
 | `0x19` | `move` | `mv` | `<from> <to>` | move or rename |
 | `0x1A` | `dup` | `cp` | `<from> <to>` | duplicate a file |
 | `0x1B` | `info` | `stat` | `<path>` | sphere, owner, size, extents, times |

@@ -101,34 +101,36 @@ impl TermState {
     pub fn caret(&self) -> usize { self.input[..self.at()].chars().count() }
     pub fn take_input(&mut self) -> String { self.cursor = 0; core::mem::take(&mut self.input) }
     fn at(&self) -> usize { let mut c = self.cursor.min(self.input.len()); while !self.input.is_char_boundary(c) { c -= 1; } c }
-    fn prev(&self, i: usize) -> usize { self.input[..i].char_indices().next_back().map_or(0, |(k, _)| k) }
-    fn next(&self, i: usize) -> usize { self.input[i..].chars().next().map_or(i, |c| i + c.len_utf8()) }
     /// Line editing: true if the key was one of these.
-    pub fn edit(&mut self, k: crate::desktop::Key) -> bool {
-        use crate::desktop::Key;
-        let i = self.at();
-        match k {
-            Key::Char(c) => { if self.input.len() + c.len_utf8() <= INPUT_MAX { self.input.insert(i, c); self.cursor = i + c.len_utf8(); } }
-            Key::Backspace => { if i > 0 { let p = self.prev(i); self.input.replace_range(p..i, ""); self.cursor = p; } }
-            Key::Delete | Key::Ctrl('d') => { if i < self.input.len() { let n = self.next(i); self.input.replace_range(i..n, ""); } }
-            Key::Left | Key::Ctrl('b') => self.cursor = self.prev(i),
-            Key::Right | Key::Ctrl('f') => self.cursor = self.next(i),
-            Key::Home | Key::Ctrl('a') => self.cursor = 0,
-            Key::End | Key::Ctrl('e') => self.cursor = self.input.len(),
-            Key::Escape => { self.input.clear(); self.cursor = 0; }
-            // Cut to the start, to the end, or the word before the cursor.
-            Key::Ctrl('u') => { self.input.replace_range(..i, ""); self.cursor = 0; }
-            Key::Ctrl('k') => self.input.truncate(i),
-            Key::Ctrl('w') => {
-                let head = &self.input[..i];
-                let start = head.trim_end().rfind(' ').map_or(0, |p| p + 1);
-                self.input.replace_range(start..i, "");
-                self.cursor = start;
-            }
-            _ => return false,
+    pub fn edit(&mut self, k: crate::desktop::Key) -> bool { self.cursor = self.at(); edit_line(&mut self.input, &mut self.cursor, INPUT_MAX, k) }
+}
+
+/// Edits a line of at most `most` bytes with the caret at byte `at` of it: true if the key was one for that.
+pub fn edit_line(line: &mut String, at: &mut usize, most: usize, k: crate::desktop::Key) -> bool {
+    use crate::desktop::Key;
+    let i = *at;
+    let prev = line[..i].char_indices().next_back().map_or(0, |(k, _)| k);
+    let next = line[i..].chars().next().map_or(i, |c| i + c.len_utf8());
+    match k {
+        Key::Char(c) => { if line.len() + c.len_utf8() <= most { line.insert(i, c); *at = i + c.len_utf8(); } }
+        Key::Backspace => { line.replace_range(prev..i, ""); *at = prev; }
+        Key::Delete | Key::Ctrl('d') => line.replace_range(i..next, ""),
+        Key::Left | Key::Ctrl('b') => *at = prev,
+        Key::Right | Key::Ctrl('f') => *at = next,
+        Key::Home | Key::Ctrl('a') => *at = 0,
+        Key::End | Key::Ctrl('e') => *at = line.len(),
+        Key::Escape => { line.clear(); *at = 0; }
+        // Cut to the start, to the end, or the word before the caret.
+        Key::Ctrl('u') => { line.replace_range(..i, ""); *at = 0; }
+        Key::Ctrl('k') => line.truncate(i),
+        Key::Ctrl('w') => {
+            let start = line[..i].trim_end().rfind(' ').map_or(0, |p| p + 1);
+            line.replace_range(start..i, "");
+            *at = start;
         }
-        true
+        _ => return false,
     }
+    true
 }
 
 /// Program output as the Terminal shows it: ANSI colour codes (SGR) become the line's style, other escape
@@ -393,7 +395,30 @@ pub struct FilesState {
     pub devices: Vec<Vol>,
     /// How far the folder's content is scrolled down, in pixels.
     pub scroll: f32,
+    /// Copying, moving or deleting that goes on.
+    pub work: Option<FilesWork>,
+    /// What was cut and waits to be put somewhere.
+    pub cut: Option<String>,
+    /// The folder or place something is dragged over (where it is in the window).
+    pub over: Option<Rect>,
 }
+
+/// Work that goes on for Files: what is done with which file or folder, where to, and how far it is, in words and, if
+/// that is known, as a part of the whole.
+pub struct FilesWork {
+    pub what: crate::provider::FileDo,
+    pub name: String,
+    pub path: String,
+    pub to: String,
+    pub text: String,
+    pub how: String,
+    pub part: Option<f32>,
+    /// When to ask again.
+    pub look: u64,
+    pub stopping: bool,
+}
+/// The button that ends it, in the bottom bar.
+pub fn files_stop(w: f32, h: f32) -> Rect { Rect::new(w - 76.0, h - FOOT + 6.0, 58.0, 23.0) }
 
 /// Sidebar rows: (label, path, icon kind). Paths starting with `~` are home-relative.
 /// The DEVICES section is built from [`Provider::volumes`] at run time.
@@ -586,7 +611,7 @@ pub fn crumb_spans(f: &mut Fonts, path: &str, home: &str, devs: &[Vol]) -> Vec<(
     out
 }
 
-fn size_text(n: u64) -> String {
+pub(crate) fn size_text(n: u64) -> String {
     if n < 1024 { format!("{} B", n) } else if n < 1024 * 1024 { format!("{}.{} KB", n / 1024, (n % 1024) * 10 / 1024) }
     else { format!("{}.{} MB", n >> 20, ((n >> 10) & 1023) * 10 / 1024) }
 }
@@ -765,12 +790,32 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
             f.draw(cv, Face::Semibold, 10.0, bx + 7.0, cy + 3.5, chip, mix(cc, if pal.dark { WHITE } else { INK }, 0.45), 1.0, 0.0);
             f.draw_right(cv, Face::Regular, T_SMALL, x0 + cw - 12.0, cy + 4.0, &size_text(it.size), pal.ink2, 1.0);
         }
+        // Cut: it is on its way.
+        if s.cut.as_deref().and_then(|c| c.rsplit_once('/')).is_some_and(|(d, n)| n == it.name && d == s.path.trim_end_matches('/')) { cv.fill_rrect(sl.x, sl.y, sl.w, sl.h - if sl.card { 0.0 } else { 1.0 }, 14.0, pal.surface, 0.55); }
     }
     draw_handle(cv, bar_handle(files_track(w, h), g.height, g.view, g.scroll), pal.ink3);
+    if let Some(r) = s.over.filter(|r| r.x >= RAIL_W) { cv.stroke_rrect(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, 13.0, 2.0, acc, 1.0); }
     cv.set_clip(Some(clip));
+    if let Some(r) = s.over.filter(|r| r.x < RAIL_W) { cv.stroke_rrect(r.x, r.y, r.w, r.h, 9.0, 2.0, acc, 1.0); }
 
     let fy = h - FOOT;
     cv.fill_rect(cx0 as i32, fy as i32, (w - RAIL_W) as i32, 1, pal.hairline, 1.0);
+    if let Some(k) = &s.work {
+        let b = files_stop(w, h);
+        let mut end = b.x - 16.0;
+        if let Some(part) = k.part {
+            let r = Rect::new(end - 120.0, fy + 14.5, 120.0, 6.0);
+            cv.fill_rrect(r.x, r.y, r.w, r.h, 3.0, pal.ink, 0.12);
+            cv.fill_rrect(r.x, r.y, (r.w * part).max(6.0), r.h, 3.0, acc, 1.0);
+            end = r.x - 14.0;
+        }
+        if !k.how.is_empty() { end -= f.draw_right(cv, Face::Regular, T_SMALL, end, fy + 21.5, &k.how, pal.ink3, 1.0) + 14.0; }
+        let t = f.fit(Face::Regular, T_SMALL, &k.text, end - cx0 - 22.0, "\u{2026}");
+        f.draw(cv, Face::Regular, T_SMALL, cx0 + 22.0, fy + 21.5, &t, pal.ink2, 1.0, 0.0);
+        cv.fill_rrect(b.x, b.y, b.w, b.h, 8.0, pal.ink, if k.stopping { 0.03 } else { 0.08 });
+        f.draw_centered(cv, Face::Semibold, T_SMALL, b.x + b.w * 0.5, b.y + 15.5, crate::theme::tr("Stop"), if k.stopping { pal.ink3 } else { pal.ink }, 1.0);
+        return;
+    }
     let status = format!("{} items  ·  {}", s.items.len(), s.free);
     f.draw(cv, Face::Regular, T_SMALL, cx0 + 22.0, fy + 21.5, &status, pal.ink3, 1.0, 0.0);
     let nw = f.draw_right(cv, Face::Regular, T_SMALL, w - 20.0, fy + 21.5, &s.note, pal.ink3, 1.0);

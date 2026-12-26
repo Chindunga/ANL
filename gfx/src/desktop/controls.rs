@@ -28,6 +28,7 @@ const BACK: u8 = 16;
 pub(super) const NAME: u8 = 17;
 const SHARE: u8 = 18;
 const CLOCK: u8 = 19;
+const STOP: u8 = 20;
 const SWITCHES: u8 = 32;
 
 /// Where the keyboard is in a window: a control, the item of it, and whether to outline it.
@@ -124,6 +125,13 @@ impl Desktop {
                     list = list.child(row(it.name.clone(), r, k, s.items.len(), s.sel == Some(k)).value(if it.folder { "folder" } else { "" }));
                 }
                 v.push(Control::new(MAIN, Kind::Own, list));
+                if let Some(k) = &s.work {
+                    v.push(Control::message(&k.text, Rect::new(RAIL_W, h - 34.0, w - RAIL_W, 34.0)));
+                    // How far it is comes with the button: said when the keyboard gets there, not all the time.
+                    let mut stop = Control::button(STOP, "Stop", apps::files_stop(w, h), !k.stopping);
+                    stop.nodes = stop.nodes.into_iter().map(|n| n.value(k.how.clone()).live(Live::Quiet)).collect();
+                    v.push(stop);
+                }
             }
             App::Notes => {
                 let s = &self.notes;
