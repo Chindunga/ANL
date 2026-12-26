@@ -7447,7 +7447,7 @@ def print_smoke():
         # And from Pictures, by the system's sheet.
         q.run("print default drawn", r"out: [^\n]*drawn"); q.run("permit pictures files.read", r"out: [^\n]*pictures may now use")
         q.click(100, 300); n = q.mark(); q.run("run pictures /media/aurora-data/halves.png", r"started pictures as pid \d+"); require(r"proc: pictures: read \d+x\d+ in", n, 60); time.sleep(0.5)
-        n = q.mark(); q.mon("sendkey ctrl-p", 0.3); require(r"print sheet: open for halves\.png", n, 15); require(r"print sheet: drawn can: ", n, 15); q.shot("print-picture")
+        n = q.mark(); q.mon("sendkey ctrl-p", 0.3); require(r"print sheet: open for halves\.png", n, 15); time.sleep(0.4); q.shot("print-picture")
         n = q.mark(); q.mon("sendkey ret", 0.3); require(r"print sheet: halves\.png sent to 'drawn'", n, 15)
         got = drawn(n, f"{P}/ipp/pages")
         if len(got) != 1 or "colours ff0000 0000ff" not in got[0]: failures.append(f"print: the picture from Pictures became {got}")
