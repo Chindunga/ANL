@@ -48,7 +48,9 @@ Notes:
   is written. What is free is counted from the group descriptors at each mount, as Linux brings the counts in the
   superblock up to date only when it is done. The journal stays open between changes and is closed by `sync`, eject and
   shutdown; a disk taken out without that is recovered by the next system. A journal on another disk, or
-  one with fast commits in it, leaves the volume read-only; a damaged one, or a damaged superblock or group list, until `check repair`. An ext4 volume without a journal is written in an order that
+  one with fast commits in it, leaves the volume read-only; a damaged one, or a damaged superblock or group list, until `check repair`. Where
+  the journal is comes from its inode, which must lead to none of the volume's own blocks and be like the copy in the superblock; otherwise
+  either is only read, and nothing is written until the repair has chosen the one that is a journal. An ext4 volume without a journal is written in an order that
   keeps files whole; some space may be lost until a repair.
 - When a write to an ext4 volume fails halfway, the volume is read again from the disk before anything else is done
   with it, so the change is there or not, as after a cut.

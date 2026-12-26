@@ -419,16 +419,32 @@ impl<S: Sectors> Ext<S> {
         let inum = le32(&self.sb, 0xE0);
         let give_up = |fs: &mut Self, why| { if fs.why_ro.is_empty() { fs.why_ro = why; } };
         if inum == 0 { give_up(self, "its journal is on another disk"); return Ok(()); }
-        let runs = self.inode(inum).and_then(|n| if self.inode_holds(&n) { self.map(&n) } else { Err(FsError::Corrupt) }).unwrap_or_default();
-        let runs: Vec<_> = runs.into_iter().filter(|r| r.3 && r.1.checked_add(r.2).is_some_and(|e| e <= self.blocks)).map(|r| (r.0, r.1, r.2)).collect();
-        let damaged = |fs: &mut Self| if fs.known() { fs.hurt.push((HURT_JOURNAL, "made empty")); } else { give_up(fs, jbd2::DAMAGED); };
-        let Some(&(0, at, _)) = runs.first() else { damaged(self); return Ok(()) };
-        let sb = read_at(&mut self.dev, at * self.bs, jbd2::SUPER)?;
-        let mut log = match Journal::open(sb, self.bs, runs) { Ok(l) => l, Err(jbd2::DAMAGED) => { damaged(self); return Ok(()) } Err(why) => { give_up(self, why); return Ok(()) } };
-        let found = log.scan(self.blocks, &mut |b| self.block(b))?;
+        let damaged = |fs: &mut Self| match fs.known() {
+            _ if fs.hurt.iter().any(|h| h.0 == HURT_JOURNAL) => {}
+            true => fs.hurt.push((HURT_JOURNAL, "made empty")),
+            false => give_up(fs, jbd2::DAMAGED),
+        };
+        let (places, sure) = self.log_places(inum);
+        // One that may be in the wrong place is read, and never written to.
+        if !sure { damaged(self); }
+        let mut read = Err(jbd2::DAMAGED);
+        for runs in places {
+            let at = runs[0].1;
+            let sb = read_at(&mut self.dev, at * self.bs, jbd2::SUPER)?;
+            match Journal::open(sb, self.bs, runs) {
+                Ok(l) => {
+                    let f = l.scan(self.blocks, &mut |b| self.block(b))?;
+                    let whole = !f.bad;
+                    if whole || read.is_err() { read = Ok((l, f, at)); }
+                    if whole { break; }
+                }
+                Err(why) => if read.is_err() { read = Err(why); }
+            }
+        }
+        let (mut log, found, at) = match read { Ok(l) => l, Err(jbd2::DAMAGED) => { damaged(self); return Ok(()) } Err(why) => { give_up(self, why); return Ok(()) } };
         let marked = self.incompat & I_RECOVER != 0;
         if found.bad && marked { damaged(self); }
-        if !self.why_ro.is_empty() || found.bad && marked {
+        if !self.why_ro.is_empty() || !sure || found.bad && marked {
             if marked { self.in_log = found.home; }
         } else {
             // Without the mark, what is in the log was in its place already.
@@ -457,8 +473,45 @@ impl<S: Sectors> Ext<S> {
             }
         }
         if log.errors() { self.hurt.push((HURT_ERRORS, "cleared")); }
-        if !found.bad { self.log = Some(log); }
+        if !found.bad && sure { self.log = Some(log); }
         Ok(())
+    }
+    /// Where the journal's blocks may be: (first in the journal, on the volume, how many), and whether that is sure. What the
+    /// volume changes is written there first, so with one in the wrong place something else is lost. Its inode is believed if
+    /// it leads to none of the volume's own blocks and is like the copy that the superblock has of it. If not, either may
+    /// lead to what the journal holds.
+    fn log_places(&mut self, inum: u32) -> (Vec<Vec<(u64, u64, u64)>>, bool) {
+        let copy = self.log_copy(inum);
+        let inode = self.inode(inum).ok().filter(|n| self.inode_holds(n));
+        let mut runs_of = |n: &Inode| self.map(n).ok().filter(|runs| self.log_can_be(runs)).map(|runs| runs.iter().map(|r| (r.0, r.1, r.2)).collect::<Vec<_>>());
+        let same = match (&inode, &copy) { (Some(n), Some(c)) => n.iblock() == c.iblock(), (_, None) => true, _ => false };
+        let runs = inode.and_then(|n| runs_of(&n));
+        if same && runs.is_some() { return (runs.into_iter().collect(), true); }
+        (runs.into_iter().chain(copy.and_then(|c| runs_of(&c))).collect(), false)
+    }
+    /// The journal's inode as the superblock has it, if it does.
+    fn log_copy(&self, inum: u32) -> Option<Inode> {
+        if self.sb[0xFD] != 1 { return None; }
+        let copy = &self.sb[0x10C..0x10C + 68];
+        let mut n = Inode { ino: inum, raw: vec![0; self.isz] };
+        put16(&mut n.raw, 0, S_IFREG | 0o600);
+        n.set_links(1);
+        n.raw[0x28..0x28 + 60].copy_from_slice(&copy[..60]);
+        n.set_size((le32(copy, 60) as u64) << 32 | le32(copy, 64) as u64);
+        if le16(n.iblock(), 0) == EXT_MAGIC { put32(&mut n.raw, 0x20, FL_EXTENTS); }
+        if self.isz > 128 { put16(&mut n.raw, 0x80, 32.min(self.isz as u16 - 128)); }
+        Some(n)
+    }
+    /// Whether these can be the journal's blocks: from the first on without a gap, all different, and none that the volume
+    /// itself needs.
+    fn log_can_be(&self, runs: &[(u64, u64, u64, bool)]) -> bool {
+        let mut at = 0;
+        for r in runs { if r.0 != at || !r.3 || r.2 == 0 || r.1 <= self.first_data || r.1.checked_add(r.2).is_none_or(|e| e > self.blocks) { return false; } at += r.2; }
+        let mut taken: Vec<(u64, u64)> = runs.iter().map(|r| (r.1, r.2)).collect();
+        taken.sort_unstable();
+        // The volume's own may be at one place twice, if it is damaged; the journal has nothing to do with that.
+        at > 0 && taken.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0)
+            && self.places().iter().all(|&(p, n)| { let i = taken.partition_point(|t| t.0 + t.1 <= p); taken.get(i).is_none_or(|t| t.0 >= p.saturating_add(n)) })
     }
 
     /// The block that the superblock is in, and where in it.

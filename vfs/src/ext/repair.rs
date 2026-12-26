@@ -222,27 +222,31 @@ impl<S: Sectors> Ext<S> {
         self.incompat &= !I_RECOVER;
         let i = self.incompat;
         put32(self.sb_mut(), 96, i);
-        let mut n = self.inode(inum)?;
         let good = |fs: &mut Self, m: &Mend, n: &Inode| -> Result<Option<Shape>> {
             if kind(n.mode()) != 1 { return Ok(None); }
             let s = fs.shape(m, n)?;
-            let end = s.runs.iter().try_fold(0, |at, r| (r.0 == at && r.3).then_some(at + r.2)).unwrap_or(0);
-            Ok((s.whole && end >= 1024 && end * fs.bs <= u32::MAX as u64 * 1024).then_some(s))
+            let end = s.runs.iter().map(|r| r.2).sum::<u64>();
+            Ok((s.whole && fs.log_can_be(&s.runs) && end >= 1024 && end * fs.bs <= u32::MAX as u64 * 1024).then_some(s))
         };
-        let mut found = good(self, m, &n)?;
-        if found.is_none() && self.sb[0xFD] == 1 {
-            let copy = self.sb[0x10C..0x10C + 68].to_vec();
-            n = Inode { ino: inum, raw: vec![0; self.isz] };
-            put16(&mut n.raw, 0, S_IFREG | 0o600);
-            n.set_links(1);
-            n.raw[0x28..0x28 + 60].copy_from_slice(&copy[..60]);
-            n.set_size((le32(&copy, 60) as u64) << 32 | le32(&copy, 64) as u64);
-            if le16(n.iblock(), 0) == EXT_MAGIC { put32(&mut n.raw, 0x20, FL_EXTENTS); }
-            if self.isz > 128 { put16(&mut n.raw, 0x80, 32.min(self.isz as u16 - 128)); }
-            found = good(self, m, &n)?;
-            if let Some(s) = &found { self.count_blocks(&mut n, s); self.put_inode(&mut n)?; }
+        // The inode, or the copy if that is more like a journal: it begins like one, and all its blocks are in use.
+        let mut found: Option<(u32, bool, Inode, Shape)> = None;
+        for (copy, n) in [(false, Some(self.inode(inum)?)), (true, self.log_copy(inum))] {
+            let Some(n) = n else { continue };
+            let Some(s) = good(self, m, &n)? else { continue };
+            let like = jbd2::is_one(&self.block(s.runs[0].1)?) as u32 + self.all_used(&s.runs)? as u32;
+            if found.as_ref().is_none_or(|f| like > f.0) { found = Some((like, copy, n, s)); }
         }
-        let Some(Shape { runs, .. }) = found else {
+        if let Some((_, copy, n, s)) = &mut found {
+            if *copy { self.count_blocks(n, s); self.put_inode(n)?; }
+            else if self.sb[0xFD] == 1 {
+                let (map, size) = (n.iblock().to_vec(), n.size());
+                let sb = self.sb_mut();
+                sb[0x10C..0x10C + 60].copy_from_slice(&map);
+                put32(sb, 0x10C + 60, (size >> 32) as u32);
+                put32(sb, 0x10C + 64, size as u32);
+            }
+        }
+        let Some((.., Shape { runs, .. })) = found else {
             self.no_journal();
             self.clear_inode(inum)?;
             m.own.remove(&inum);
@@ -255,6 +259,20 @@ impl<S: Sectors> Ext<S> {
         let next = crc32c(self.clock as u32, &self.block(runs[0].1)?);
         blk[..jbd2::SUPER].copy_from_slice(&Journal::fresh(len as u32, self.bs, &self.sb[104..120], next));
         self.put_block(runs[0].1, blk)
+    }
+    /// Whether the maps say of all these blocks that they are in use. (A damaged map says nothing.)
+    fn all_used(&mut self, runs: &[Run]) -> Result<bool> {
+        for r in runs {
+            let mut b = r.1;
+            while b < r.1 + r.2 {
+                let (g, first) = (((b - self.first_data) / self.bpg as u64) as u32, (b - self.first_data) / self.bpg as u64 * self.bpg as u64 + self.first_data);
+                let Some(map) = self.blocks_used(g)? else { return Ok(false) };
+                let end = (r.1 + r.2).min(first + self.bpg as u64);
+                if !(b - first..end - first).all(|i| map[i as usize / 8] & 1 << (i % 8) != 0) { return Ok(false); }
+                b = end;
+            }
+        }
+        Ok(true)
     }
     /// Says in the superblock that there is no journal.
     fn no_journal(&mut self) {
@@ -1582,6 +1600,40 @@ mod tests {
         case(&log_inode, &["the journal is damaged; made empty"], &|v| { whole(v); assert!(v.log.is_some()); });
         // The journal cannot be found again: its blocks are free then.
         case(&|v| { v.sb_mut()[0xFD] = 0; log_inode(v); }, &["the journal is damaged; made empty", "nothing is left of the journal; the volume goes on without one", "block(s) are marked used and belong to nothing; freed", "the number of free blocks in group"], &|v| { whole(v); assert!(v.log.is_none()); });
+        // The inode leads to other blocks of the volume, and holds: what is there would be written over. The copy knows better.
+        let last_run = |n: &mut Inode, to: u32| { let i = le16(n.iblock(), 2) as usize - 1; put32(&mut n.raw, 0x28 + 12 + i * 12 + 8, to); };
+        for to in [0, 3, 90, 6000] {
+            let moved = |v: &mut Fs| { let mut n = v.inode(8).unwrap(); last_run(&mut n, to); v.put_inode(&mut n).unwrap(); v.commit().unwrap(); v.sync().unwrap(); v.log = None; };
+            read_only(&moved, HURT_JOURNAL);
+            case(&moved, &["the journal is damaged; made empty"], &|v| { whole(v); assert!(v.log.is_some() && v.inode(8).unwrap().iblock() == &v.sb[0x10C..0x10C + 60]); });
+        }
+        // The copy is what is damaged.
+        case(&|v| { v.sb_mut()[0x10C + 20] ^= 1; }, &["the journal is damaged; made empty"], &|v| { whole(v); assert!(v.log.is_some() && v.inode(8).unwrap().iblock() == &v.sb[0x10C..0x10C + 60]); });
+        // Cut off with a change that is only in the journal, whose inode is damaged besides: the change is not lost.
+        {
+            let (d, mut v) = mount(&good);
+            let (bs, runs, at) = (v.bs as usize, { let n = v.inode(8).unwrap(); v.map(&n).unwrap() }, v.inode_loc(8).unwrap() as usize);
+            v.write("/cut.txt", b"in the journal", false).unwrap();
+            let new = d.0.borrow().0.clone();
+            let mut cut = good.clone();
+            // (What is in the file is written to its place before.)
+            let data = { let n = v.walk("/cut.txt").unwrap(); v.map(&n).unwrap() };
+            for r in runs.iter().chain(&data) { let r = r.1 as usize * bs..(r.1 + r.2) as usize * bs; cut[r.clone()].copy_from_slice(&new[r]); }
+            cut[1024..2048].copy_from_slice(&new[1024..2048]);
+            assert!(le32(&cut[1024..], 96) & I_RECOVER != 0);
+            cut[at + 0x28..at + 0x28 + 60].fill(0xEE);
+            let d = Shared::new(MemDisk(cut));
+            let mut v = Ext::mount(d.clone(), false).unwrap();
+            assert!(v.read_only() && v.read("/cut.txt").unwrap() == b"in the journal");
+            all_there(&mut v, &[]);
+            v.set_clock(NOW, 0);
+            assert_eq!(v.repair().unwrap(), ["the journal is damaged; made empty"]);
+            v.sync().unwrap();
+            let mut v = Ext::mount(d.clone(), false).unwrap();
+            assert!(!v.read_only() && v.read("/cut.txt").unwrap() == b"in the journal");
+            all_there(&mut v, &[]);
+            judged(&img, &d, &"the journal's inode");
+        }
         // The superblock names another file as the journal.
         case(&|v| { let n = v.walk("/whole.bin").unwrap().ino; let mut sb = v.sb.clone(); put32(&mut sb, 0xE0, n); on_disk(v, 1024, &sb); }, &["the superblock is damaged; taken from its copy"], &whole);
         // It says that it has a feature that there never was.

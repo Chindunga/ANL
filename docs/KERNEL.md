@@ -625,7 +625,7 @@ Shell commands (repair, trim and the encrypted-disk commands need the admin):
   - names that cannot be, or that are there twice, get another; parts that belong to nothing are removed;
   - clusters in use are marked so first, and only then are the lost ones freed; clusters marked bad stay as they are.
 - ext4 repair (`vfs/src/ext/repair.rs`) follows `e2fsck`:
-  - the superblock and the list of groups come back from a copy; a journal that cannot be read is made empty, and its inode comes back from the superblock;
+  - the superblock and the list of groups come back from a copy; a journal that cannot be read is made empty, after what it still held was put in its place; its inode comes back from the superblock if that is the better of the two;
   - an inode that is not what its checksum says keeps what can be told of it: its kind, its size and the blocks that are surely its own;
   - a block that two files name is copied for the second;
   - of a damaged folder what can be read is kept, and a damaged index is dropped (the folder is then read from end to end);

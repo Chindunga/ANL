@@ -33,6 +33,9 @@ pub const SUPER: usize = 1024;
 fn be32(b: &[u8], o: usize) -> u32 { b.get(o..o + 4).map_or(0, |s| u32::from_be_bytes([s[0], s[1], s[2], s[3]])) }
 fn set32(b: &mut [u8], o: usize, v: u32) { b[o..o + 4].copy_from_slice(&v.to_be_bytes()); }
 
+/// Whether a block begins like a journal.
+pub fn is_one(b: &[u8]) -> bool { be32(b, 0) == MAGIC && matches!(be32(b, 4), SUPER_V1 | SUPER_V2) }
+
 pub struct Journal {
     sb: Vec<u8>,
     bs: usize,
