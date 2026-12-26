@@ -182,6 +182,9 @@ impl Desk {
         }
     }
 
+    /// What Files shows changed: it is told, and reads it again when it has the time.
+    pub(crate) fn files(&mut self, con: &mut Console) { if core::mem::take(&mut con.shown.changed) { self.screen.files_changed(con); } }
+
     /// Calls programs made since the last pass. App windows are served here, where the desktop is; the rest by `calls`.
     pub(crate) fn calls(&mut self, con: &mut Console) {
         // The IO scheduler: requests best rank first, until this pass's time budget is used; the rest wait.

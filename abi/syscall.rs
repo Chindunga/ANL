@@ -296,7 +296,8 @@ pub const CALL_FLOCK: u8 = 0xF0;
 /// the other end) for each change to `path` and, for a folder, its entries (`r` in flags: everything below).
 /// Notices are `FSW_*` kind (u8), three zero bytes, a cookie (u32, pairs the two halves of a move), then the
 /// absolute path. Only changes to nodes the watcher may read are sent. When the channel is full notices are
-/// dropped, and `FSW_OVERFLOW` is sent once there is room. Up to 16 watches per process. AuraFS root volume only.
+/// dropped, and `FSW_OVERFLOW` is sent once there is room. Up to 16 watches per process. Since ABI 1.37 also on
+/// `/media`, for who may use the disk; if the disk or a folder above goes, the notice names what is watched.
 pub const CALL_WATCH: u8 = 0xF1;
 /// `CALL_UNWATCH` handle, [path]: ends the watches through `handle` (on `path`, or all of them).
 pub const CALL_UNWATCH: u8 = 0xF2;

@@ -2237,6 +2237,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     if read && matches!(res, Err(FsError::ReadOnly | FsError::Unsupported)) { continue; }
                     report(out, what, res);
                 }
+                self.fs.changed_unseen();
                 self.index_dirty = true;
             }
             CHECK => {

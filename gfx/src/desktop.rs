@@ -626,7 +626,7 @@ impl Desktop {
         let mut d = Self {
             prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
-            files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, more: Vec::new(), from: None },
+            files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, stale: None, read_at: 0, more: Vec::new(), from: None },
             notes: NotesState::default(),
             notes_edited: None,
             settings: SettingsState::default(), soft: SoftState::default(), prompt: None, elevate: None,
@@ -1555,6 +1555,7 @@ impl Desktop {
     }
 
     pub fn ensure_open(&mut self, app: App, p: &mut dyn Provider) {
+        if app == App::Files && self.files.stale.is_some() && self.locked.is_none() { self.files_fresh(p); }
         if app == App::Settings { self.settings.rows = p.about(); self.refresh_perms(p, None); self.mark(App::Settings); }
         if app == App::Software {
             if self.idx(app).is_none() { self.soft = SoftState::default(); }
@@ -1658,28 +1659,37 @@ impl Desktop {
 
     pub fn navigate(&mut self, path: &str, p: &mut dyn Provider) {
         self.files.path = path.to_string();
-        match p.list(path) {
+        self.files_read(p);
+        self.files.choose(None);
+        self.files.band = None;
+        self.files.scroll = 0.0;
+        self.trace.push(format!("files: {} ({} items{})", path, self.files.items.len(),
+            if self.files.error.is_some() { ", denied" } else { "" }));
+        self.mark(App::Files);
+    }
+
+    /// Reads the folder that shows, and how much is in those beside it.
+    fn files_read(&mut self, p: &mut dyn Provider) {
+        let (path, home) = (self.files.path.clone(), self.home.clone());
+        self.files.devices = p.volumes();
+        let rh = self.wins.iter().find(|w| w.app == App::Files).map(|w| w.r.h).unwrap_or(486.0);
+        let counted: Vec<String> = apps::rail_rows(&self.files.devices, rh).iter().map(|r| apps::expand(&r.path, &home)).collect();
+        // From here on it hears of changes: one that is made while this reads is not missed.
+        p.watch_files(&path, &counted);
+        (self.files.stale, self.files.read_at) = (None, self.now);
+        let trash = apps::expand(TRASH, &home);
+        match p.list(&path) {
             Ok(items) => { self.files.items = items; self.files.error = None; }
             Err(e) => {
                 self.files.items.clear();
                 // The trash can is made when the first thing goes there.
-                self.files.error = (path != apps::expand(TRASH, &self.home) || p.is_dir(path).is_some()).then_some(e);
+                self.files.error = (path != trash || p.is_dir(&path).is_some()).then_some(e);
             }
         }
-        self.files.choose(None);
-        self.files.band = None;
-        self.files.scroll = 0.0;
-        let base = self.files.path.clone();
-        self.files.sub = self.files.items.iter().map(|it| if it.folder { p.list(&Self::join(&base, &it.name)).ok().map(|v| v.len()) } else { None }).collect();
-        let home = self.home.clone();
-        self.files.devices = p.volumes();
-        let rh = self.wins.iter().find(|w| w.app == App::Files).map(|w| w.r.h).unwrap_or(486.0);
-        self.files.rail_counts = apps::rail_rows(&self.files.devices, rh).iter().map(|r| p.list(&apps::expand(&r.path, &home)).ok().map(|v| v.len()).or((r.path == TRASH && p.is_dir(&apps::expand(TRASH, &home)).is_none()).then_some(0))).collect();
-        self.files.free = p.free_text_at(path);
-        self.files.note = p.sphere_note(path);
-        self.trace.push(format!("files: {} ({} items{})", path, self.files.items.len(),
-            if self.files.error.is_some() { ", denied" } else { "" }));
-        self.mark(App::Files);
+        self.files.sub = self.files.items.iter().map(|it| if it.folder { p.list(&Self::join(&path, &it.name)).ok().map(|v| v.len()) } else { None }).collect();
+        self.files.rail_counts = counted.iter().map(|c| p.list(c).ok().map(|v| v.len()).or((*c == trash && p.is_dir(c).is_none()).then_some(0))).collect();
+        self.files.free = p.free_text_at(&path);
+        self.files.note = p.sphere_note(&path);
     }
 
     pub fn open_file(&mut self, path: &str, p: &mut dyn Provider) {
@@ -2135,6 +2145,7 @@ impl Desktop {
         if let Some(n) = self.settings.region.net { soon(n.1); }
         if self.settings.backups.work.is_some() { soon(self.settings.backups.look); }
         if let Some(k) = &self.files.work { soon(k.look); }
+        if let Some(at) = self.files_due() { soon(at); }
         if self.shots.busy() { soon(0); }
         if self.band_pull() != 0.0 { soon(self.now + BAND_MS); }
         if !self.clipboard.is_empty() { soon(self.clip_at.saturating_add(CLIP_TTL_MS)); }
@@ -2211,6 +2222,7 @@ impl Desktop {
         if self.printers_tick(now_ms, p) { r = Redraw::Full; }
         if self.sheet_tick(now_ms, p) { r = Redraw::Full; }
         if self.files_tick(now_ms, p) { r = Redraw::Full; }
+        if self.files_due().is_some_and(|at| now_ms >= at) && self.files_fresh(p) { r = Redraw::Full; }
         if self.shots_tick(p) { r = Redraw::Full; }
         if self.band_tick() { r = Redraw::Full; }
         if let Some(l) = self.locked.as_mut() {

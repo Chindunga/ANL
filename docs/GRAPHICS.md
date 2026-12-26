@@ -59,6 +59,9 @@ draws the sheet that asks for a name or whether to delete, and three `Provider` 
   with a click takes one more or one less; Ctrl+A takes all. The kernel says which of the two keys is held just before it
   hands over a press (`Event::With`). A press on one of several keeps them all, so that they can be dragged; let go
   without moving, that one alone is chosen. Rename, Open and Print need exactly one.
+- **What others do shows by itself:** a file an app saves, one the Terminal removes, a disk that is plugged in. What is
+  chosen stays chosen and the folder stays where it was scrolled to. It is read again when nothing is held or being
+  drawn there, and only while it can be seen. A folder that is gone gives way to the one above it.
 - **Delete puts things into the trash can**, the folder `~/Library/Trash`, which each account has for itself and which is
   made when the first thing goes there. Nothing is asked. Every item there remembers where it was (the tag
   `aurora.trashed`), and Put Back takes it there again, under another name if its own is taken by now. A folder that is

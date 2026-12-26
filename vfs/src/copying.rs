@@ -190,7 +190,9 @@ impl<D: BlockDevice> Vfs<D> {
                 if a.to_lowercase() != b.to_lowercase() && m.vol.stat(&b).is_ok_and(|e| e.dir) { b = normalize(&b, &aurafs::split(&a).1); }
                 if a == b { return Ok(None); }
                 m.vol.rename(&a, &b)?;
-                m.vol.keep()?;
+                let to = format!("{}{}", m.point(), b);
+                self.note_move(i, &f, to);
+                self.mounts[i].vol.keep()?;
             }
             (At::Media, _) | (_, At::Media) => return Err(FsError::Denied),
             (At::Vol(_, a), _) if a == "/" => return Err(FsError::Busy),

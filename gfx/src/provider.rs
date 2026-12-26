@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use udsp::{Kind, Visibility};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub name: String, pub folder: bool, pub public: bool,
     /// Plaintext size in bytes (files) and whether it is encrypted at rest.
@@ -300,6 +300,9 @@ pub trait Provider {
     fn start_app(&mut self, _app: &str, _file: &str) -> Result<(), String> { Err(String::from("not supported")) }
     /// The installed app that says it opens files with this ending.
     fn opener(&mut self, _ending: &str) -> Option<String> { None }
+    /// Files shows `shown`, and says how much is in the folders `counted` and in each folder of `shown`. The desktop is told
+    /// once ([`crate::remote::Cmd::FilesChanged`]) when something of that changed since this call.
+    fn watch_files(&mut self, _shown: &str, _counted: &[String]) {}
     fn is_dir(&mut self, path: &str) -> Option<bool>;
     fn search(&mut self, q: &str, limit: usize) -> Vec<Found>;
     fn run(&mut self, line: &str) -> Run;

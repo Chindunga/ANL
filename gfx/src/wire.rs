@@ -191,6 +191,8 @@ impl Owned for Option<String> { type Arg<'a> = Option<&'a str>; fn arg(&self) ->
 pub trait PutArg { fn put_arg(&self, w: &mut W); }
 impl Owned for Vec<u8> { type Arg<'a> = &'a [u8]; fn arg(&self) -> &[u8] { self } }
 impl PutArg for &str { fn put_arg(&self, w: &mut W) { w.u32(self.len() as u32); w.0.extend_from_slice(self.as_bytes()); } }
+impl Owned for Vec<String> { type Arg<'a> = &'a [String]; fn arg(&self) -> &[String] { self } }
+impl PutArg for &[String] { fn put_arg(&self, w: &mut W) { w.u32(self.len() as u32); for s in *self { s.put(w); } } }
 impl PutArg for &[u8] { fn put_arg(&self, w: &mut W) { w.u32(self.len() as u32); w.0.extend_from_slice(self); } }
 impl PutArg for Option<&str> { fn put_arg(&self, w: &mut W) { match self { None => { w.u8(0); } Some(s) => { w.u8(1); s.put_arg(w); } } } }
 macro_rules! plain_arg {
@@ -351,6 +353,7 @@ calls! {
     70 mut printers_found() -> PrinterSearch;
     71 mut printer_do(what: &str => String) -> Result<String, String>;
     72 mut opener(ending: &str => String) -> Option<String>;
+    73 mut watch_files(shown: &str => String, counted: &[String] => Vec<String>) -> ();
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

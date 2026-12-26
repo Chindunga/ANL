@@ -126,8 +126,30 @@ impl<T> Locks<T> {
 /// below) see a change to `path`? A watch also sees changes to `dir` itself.
 pub fn matches(dir: &str, recursive: bool, path: &str) -> bool {
     if path == dir { return true; }
-    let rest = if dir == "/" { path.strip_prefix('/') } else { path.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) };
-    match rest { Some(r) if !r.is_empty() => recursive || !r.contains('/'), _ => false }
+    match below(dir, path) { Some(r) => recursive || !r.contains('/'), None => false }
+}
+/// What comes after folder `dir` in `path`, if that is in it. On other disks (FAT, exFAT, NTFS) capitals don't count.
+fn below<'a>(dir: &str, path: &'a str) -> Option<&'a str> {
+    if dir == "/" { return path.strip_prefix('/').filter(|r| !r.is_empty()); }
+    let (a, r) = (path.get(..dir.len())?, path.get(dir.len()..)?);
+    if a != dir && !(dir.starts_with("/media/") && a.eq_ignore_ascii_case(dir)) { return None; }
+    r.strip_prefix('/').filter(|r| !r.is_empty())
+}
+
+/// The folder the desktop shows (`Provider::watch_files`), and those it says the number of things in. It is told once that
+/// something of that changed (`changed`), and asks again when it has read it.
+#[derive(Default)]
+pub struct Shown { pub at: String, pub counted: Vec<String>, pub waits: bool, pub changed: bool }
+
+impl Shown {
+    /// Whether a change to `path` shows there. `names`: something came, went or has another name.
+    pub fn shows(&self, path: &str, names: bool) -> bool {
+        // In it, one of the folders in it, itself or what it is in, or a disk (the list of them is beside it).
+        let up = |p: &str| p.rsplit_once('/').map(|(p, _)| String::from(if p.is_empty() { "/" } else { p }));
+        let dir = up(path);
+        matches(&self.at, false, path) || path == "/" || below(path, &self.at).is_some() || below("/media", path).is_some_and(|r| !r.contains('/'))
+            || names && (dir.as_deref().is_some_and(|d| matches(&self.at, false, d)) || self.counted.iter().any(|c| matches(c, false, path)))
+    }
 }
 
 /// A change notice: kind (u8), three zero bytes, cookie (u32 LE, pairs the
@@ -243,6 +265,21 @@ mod tests {
         assert!(matches("/", false, "/tmp"));
         assert!(!matches("/", false, "/tmp/x"));
         assert!(matches("/", true, "/tmp/x"));
+        assert!(matches("/media/stick/Docs", false, "/media/STICK/docs/a") && !matches("/home/a", false, "/home/A/x") && !matches("/media/stick/é", false, "/media/stick/x"));
+    }
+
+    #[test]
+    fn what_shows_in_the_folder_on_the_screen() {
+        let s = Shown { at: "/home/a/Trip".into(), counted: std::vec!["/home/a".into(), "/public".into()], ..Default::default() };
+        // What is in it, whatever happens to it; what comes and goes in its folders; itself and what it is in.
+        assert!(s.shows("/home/a/Trip/x.txt", false) && s.shows("/home/a/Trip/in", true));
+        assert!(s.shows("/home/a/Trip/in/y", true) && !s.shows("/home/a/Trip/in/y", false) && !s.shows("/home/a/Trip/in/deep/y", true));
+        assert!(s.shows("/home/a/Trip", true) && s.shows("/home/a", false) && s.shows("/", true));
+        // Beside it: how much is in the places, and the disks.
+        assert!(s.shows("/public/new", true) && !s.shows("/public/new", false) && !s.shows("/public/in/new", true) && s.shows("/home/a/other", true));
+        assert!(s.shows("/media/stick", true) && !s.shows("/media/stick/a", true) && !s.shows("/var/log/aurora.log", true) && !s.shows("/home/b/x", true));
+        let root = Shown { at: "/".into(), ..Default::default() };
+        assert!(root.shows("/tmp", false) && root.shows("/tmp/x", true) && !root.shows("/tmp/x", false) && !root.shows("/var/log/x", true));
         let e = event(5, 7, "/a/b");
         assert_eq!(&e[..8], &[5, 0, 0, 0, 7, 0, 0, 0]);
         assert_eq!(&e[8..], b"/a/b");

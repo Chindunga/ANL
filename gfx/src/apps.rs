@@ -412,6 +412,9 @@ pub struct FilesState {
     pub over: Option<Rect>,
     /// The box being drawn around items.
     pub band: Option<Band>,
+    /// Something in it changed since it was read: when to read it again. And when it was read.
+    pub stale: Option<u64>,
+    pub read_at: u64,
 }
 
 /// A box drawn with the pointer: from where to where in the folder's content (not scrolled), and what was chosen before.

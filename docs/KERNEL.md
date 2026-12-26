@@ -579,13 +579,15 @@ These are requests to the system service, sent with `call` or `call_async` like 
 - **Limits:** 32 locks per process, 256 in all.
 
 **Watches:**
-- **Setup:** `CALL_WATCH` path, handle, flags watches a file, a folder's entries, or with `r` everything below it. Notices are written through channel end `handle` (so they reach its other end).
+- **Setup:** `CALL_WATCH` path, handle, flags watches a file, a folder's entries, or with `r` everything below it, on the system disk and (since ABI 1.37) on disks under `/media`. `/media` itself tells of disks that come and go. Notices are written through channel end `handle` (so they reach its other end).
 - **Notices:** `FSW_CREATE`, `MODIFY`, `REMOVE`, `MOVED_FROM`, `MOVED_TO` and `ATTRIB` (sphere, owner, access list, attributes, touch). Each is the kind (u8), three zero bytes, a cookie (u32, the same on both halves of a move), then the absolute path.
-- **Visibility:** a watcher is sent only changes to nodes it may read, reached through folders it may walk. A removal is checked against the node as it was.
+- **Visibility:** a watcher is sent only changes to nodes it may read, reached through folders it may walk, and only of disks it may use. A removal is checked against the node as it was.
 - **Overflow:** when the channel is full, notices are dropped and one `FSW_OVERFLOW` is sent once there is room. The same happens if more than 4,096 changes pile up between two passes.
 - **Ending:** `CALL_UNWATCH` handle [path] ends a watch. A closed channel or an ended process ends it too.
 - **Limits:** 16 watches per process, 256 in all.
-- **Source:** AuraFS keeps a log of committed edits while any watch exists; a failed edit logs nothing.
+- **Gone with it:** when a disk goes, or a folder above is moved, the notice (`FSW_REMOVE`, `FSW_MOVED_FROM`) names the watched path itself.
+- **Source:** AuraFS keeps a log of committed edits while any watch exists; a failed edit logs nothing. What happens on other disks is written down where every write to them passes (`vfs/src/changes.rs`), in the kernel: the file servers know nothing of it. `check repair` counts as an overflow.
+- **The desktop:** it names the folder Files shows (`watch_files`) and is told once when something of it changed; it asks again when it has read the folder. Nothing polls, and a program that writes all the time has it read about twice a second at most, a large folder less often.
 
 Program `locktest` (QEMU `process` test) covers:
 - the five notice kinds and their paths, and the move cookie;
@@ -598,7 +600,6 @@ Program `locktest` (QEMU `process` test) covers:
 - locks released when a process ends.
 
 Limits:
-- Only the AuraFS system volume is watched; disks under `/media` are not.
 - Locks are whole-file; there are no byte ranges.
 - Changes are sent once per pass of the kernel task, not as they happen.
 

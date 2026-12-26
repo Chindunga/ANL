@@ -38,6 +38,8 @@ pub(crate) struct Console { pub(crate) s: Sess, pub(crate) queue: VecDeque<Strin
     pub(crate) once: Vec<(u32, u16)>, pub(crate) refused: Vec<(u32, u16)>,
     /// File locks (a waiting lock is a call not answered yet) and change watches.
     pub(crate) locks: fslock::Locks<proc::CallReq>, pub(crate) watches: fslock::Watches,
+    /// What Files shows.
+    pub(crate) shown: fslock::Shown,
     /// Files programs opened as byte streams (`CALL_OPEN`).
     pub(crate) files: aush::files::Files,
     /// Requests for admin rights waiting for the person at the screen, and processes refused once.
@@ -283,6 +285,12 @@ impl Provider for Console {
     fn list(&mut self, p: &str) -> Result<Vec<Item>, String> { self.s.list(p) }
     fn read_text(&mut self, p: &str) -> Result<String, String> { self.s.read_text(p) }
     fn is_dir(&mut self, p: &str) -> Option<bool> { self.s.is_dir(p) }
+    fn watch_files(&mut self, shown: &str, counted: &[String]) {
+        // What changed until now it is about to read.
+        self.tell_changes();
+        self.shown = fslock::Shown { at: self.s.abs(shown), counted: counted.iter().map(|c| self.s.abs(c)).collect(), waits: true, changed: false };
+        self.s.fs.track_changes(true);
+    }
     fn search(&mut self, q: &str, n: usize) -> Vec<Found> { self.s.search(q, n) }
     fn run(&mut self, line: &str) -> Run {
         if line.trim().is_empty() { return Run::default(); }

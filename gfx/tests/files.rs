@@ -12,12 +12,12 @@ const BIN: &str = "/home/alice/Library/Trash";
 
 /// A small file system. Work on names with "big" in them goes on for some questions about it. Those with "system" in them are
 /// not the person's.
-struct Disk { all: BTreeMap<String, bool>, was: BTreeMap<String, String>, user: &'static str, late: Option<(FileDo, String, String)>, left: usize, stopped: bool, fails: &'static str, went: String }
+struct Disk { all: BTreeMap<String, bool>, was: BTreeMap<String, String>, user: &'static str, late: Option<(FileDo, String, String)>, left: usize, stopped: bool, fails: &'static str, went: String, told_of: Vec<String>, reads: usize }
 impl Disk {
     fn new() -> Disk {
         let all = ["/", "/home", "/home/alice", "/home/alice/Documents", "/home/alice/Trip", "/home/alice/Trip/in", "/media", "/media/stick"].map(|d| (d.to_string(), true)).into_iter()
             .chain(["/home/alice/letter.txt", "/home/alice/big.bin", "/home/alice/Trip/a.txt"].map(|f| (f.to_string(), false))).collect();
-        Disk { all, was: BTreeMap::new(), user: "alice", late: None, left: 0, stopped: false, fails: "", went: String::new() }
+        Disk { all, was: BTreeMap::new(), user: "alice", late: None, left: 0, stopped: false, fails: "", went: String::new(), told_of: Vec::new(), reads: 0 }
     }
     fn has(&self, p: &str) -> bool { self.all.contains_key(p) }
     fn done(&mut self, what: FileDo, from: &str, to: &str) {
@@ -46,7 +46,8 @@ impl Provider for Disk {
     fn sphere_note(&mut self, _: &str) -> String { String::new() }
     fn about(&mut self) -> Vec<(String, String)> { Vec::new() }
     fn complete(&self, _: &str) -> Vec<String> { Vec::new() }
-    fn volumes(&mut self) -> Vec<Vol> { [("Aurora Disk", "/"), ("Stick", "/media/stick")].map(|(n, p)| Vol { name: n.into(), path: p.into(), fs: "FAT32".into(), read_only: false, shared: false }).into() }
+    fn volumes(&mut self) -> Vec<Vol> { [("Aurora Disk", "/"), ("Stick", "/media/stick")].into_iter().filter(|v| self.has(v.1)).map(|(n, p)| Vol { name: n.into(), path: p.into(), fs: "FAT32".into(), read_only: false, shared: false }).collect() }
+    fn watch_files(&mut self, shown: &str, counted: &[String]) { self.reads += 1; self.told_of = [shown.to_string()].into_iter().chain(counted.iter().cloned()).collect(); }
     fn file_do(&mut self, what: FileDo, path: &str, to: &str) -> Result<bool, String> {
         if what == FileDo::Folder { return if self.has(path) { Err("already exists".into()) } else { self.all.insert(path.into(), true); Ok(false) }; }
         if matches!(what, FileDo::Copy | FileDo::Move) && self.has(to) && path.to_lowercase() != to.to_lowercase() { return Err("there is something with that name already".into()); }
@@ -642,4 +643,91 @@ fn dragged_onto_a_folder_or_a_place() {
     let docs = t.spot("Documents");
     drag(&mut t, big, docs);
     assert_eq!(t.toast(), "Not moved: there is something with that name already");
+}
+
+/// What others do in the folder shows, with the same things chosen and at the same place; it is read again once for many
+/// changes, and not while nobody sees it or something is held.
+#[test]
+fn what_others_change_shows() {
+    let mut t = T::new();
+    t.d.set_verify(true);
+    for i in 0..30 { t.p.all.insert(format!("/home/alice/note {i:02}.txt"), false); }
+    t.d.navigate("/home/alice", &mut t.p);
+    t.tick();
+    t.show();
+    assert!(t.p.told_of[0] == "/home/alice" && t.p.told_of.iter().any(|p| p == BIN) && t.p.told_of.iter().any(|p| p == "/media/stick"), "{:?}", t.p.told_of);
+    t.choose("note 05.txt");
+    let at = |t: &T, n: &str| t.d.files.items.iter().position(|i| i.name == n).unwrap();
+    t.d.files.more = vec![at(&t, "note 07.txt"), at(&t, "note 09.txt")];
+    t.d.files.scroll = 100.0;
+    t.show();
+    // Three files at once: the desktop is told once, and asks to be woken once.
+    let reads = t.p.reads;
+    for n in ["a new one.txt", "note 00a.txt", "Zoo.txt"] { t.p.all.insert(format!("/home/alice/{n}"), false); }
+    t.p.all.remove("/home/alice/note 07.txt");
+    for _ in 0..3 { t.d.files_changed(); }
+    assert!(t.d.next_wake() <= t.now + 1000 && !t.d.files.items.iter().any(|i| i.name == "Zoo.txt"));
+    for _ in 0..5 { t.tick(); t.show(); }
+    assert_eq!(t.p.reads, reads + 1);
+    assert!(t.d.files.items.iter().any(|i| i.name == "Zoo.txt"));
+    assert_eq!(t.names(), ["note 05.txt", "note 09.txt"], "chosen by name, not by place");
+    assert_eq!(t.d.files.scroll, 100.0);
+    assert_eq!(t.d.files.stale, None);
+    // Told of something that does not show: nothing is drawn.
+    t.d.files_changed();
+    t.now += 2000;
+    assert!(t.d.tick(t.now, &mut t.p) == aurora_gfx::Redraw::None);
+    // Not while a button is held (what is under it stays there), nor minimised, nor behind the sign-in screen.
+    let (x, y) = t.spot("note 09.txt");
+    t.at(x, y);
+    t.button(true);
+    t.p.all.insert("/home/alice/late.txt".into(), false);
+    t.d.files_changed();
+    for _ in 0..5 { t.tick(); }
+    assert!(!t.d.files.items.iter().any(|i| i.name == "late.txt"));
+    t.button(false);
+    assert!(t.d.next_wake() <= t.now);
+    t.tick();
+    assert!(t.d.files.items.iter().any(|i| i.name == "late.txt"));
+    let i = t.d.wins.iter().position(|w| w.app == App::Files).unwrap();
+    t.d.wins[i].min = true;
+    let reads = t.p.reads;
+    t.p.all.remove("/home/alice/late.txt");
+    t.d.files_changed();
+    for _ in 0..5 { t.tick(); }
+    assert_eq!(t.p.reads, reads);
+    t.d.ensure_open(App::Files, &mut t.p);
+    assert!(t.p.reads == reads + 1 && !t.d.files.items.iter().any(|i| i.name == "late.txt"));
+    t.show();
+}
+
+/// The folder that shows goes, or its disk: the next one up that is there shows. A disk that comes shows beside it.
+#[test]
+fn a_folder_or_a_disk_goes_and_comes() {
+    let mut t = T::new();
+    t.d.navigate("/home/alice/Trip/in", &mut t.p);
+    t.p.done(FileDo::Remove, "/home/alice/Trip", "");
+    t.d.files_changed();
+    t.now += 2000;
+    t.tick();
+    assert!(t.d.files.path == "/home/alice" && t.d.files.error.is_none());
+    t.d.navigate("/media/stick", &mut t.p);
+    assert_eq!(t.d.files.devices.len(), 2);
+    t.p.all.remove("/media/stick");
+    t.d.files_changed();
+    t.now += 2000;
+    t.tick();
+    assert_eq!((t.d.files.path.as_str(), t.d.files.devices.len()), ("/media", 1));
+    t.d.navigate("/home/alice", &mut t.p);
+    t.p.all.insert("/media/stick".into(), true);
+    t.d.files_changed();
+    t.now += 2000;
+    t.tick();
+    assert_eq!((t.d.files.path.as_str(), t.d.files.devices.len()), ("/home/alice", 2));
+    // The trash can is made when the first thing goes there: without it, it shows as empty and stays.
+    t.d.navigate(BIN, &mut t.p);
+    t.d.files_changed();
+    t.now += 2000;
+    t.tick();
+    assert!(t.d.files.path == BIN && t.d.files.error.is_none());
 }

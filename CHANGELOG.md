@@ -27,6 +27,8 @@
 - Keys of your own: Help > Keyboard Shortcuts not only lists the desktop's keys now, others can be chosen there. An app, or Dark Appearance, can be given a key too. They are kept for each person, and the menus show them.
 - The number pad types digits and signs. It typed nothing in all earlier versions. A dead key followed by Space gives its sign (`^`), and Super or Alt with a letter that nothing is for no longer types the letter.
 - Programs give memory back that they no longer need. One that needed large blocks of ever new sizes, one after the other, could run out although most of it was free.
+- Files shows by itself what other programs and the Terminal put into a folder, take out or change, and disks that are plugged in or removed. Until now it had to be opened again for that. If the folder itself goes, the one above it shows.
+- Programs can watch folders on disks under `/media`, too (ABI 1.37).
 - Apps: Ctrl+C or Ctrl+X in an empty field no longer empties the clipboard.
 - Apps: typing the first letters goes to a row of a list, in the Open and Save dialogs for example.
 - Apps: shortcuts such as Ctrl+1 reach them (ABI 1.37). Only Ctrl with a letter did before.

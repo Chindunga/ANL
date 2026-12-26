@@ -502,22 +502,20 @@ pub(crate) fn file_service(con: &mut Console, req: &proc::CallReq, id: u8, args:
         sysabi::CALL_WATCH => {
             let (Some(path), Some(h)) = (args.first(), args.get(1).and_then(|h| h.parse::<u32>().ok())) else { return fail(Errno::Inval, "usage: path handle [r]") };
             let path = con.s.abs(path);
-            if con.s.fs.mount_of(&path).is_some() || path == "/media" { return fail(Errno::Inval, "only the AuraFS system volume can be watched"); }
             if let Err(e) = con.s.fs.stat(&cred, &path) { return fs_fail(e); }
             let Some(group) = proc::group_of(req.pid) else { return fail(Errno::Srch, "no such process") };
             if !chan::is_message(group, h) { return fail(Errno::BadF, "not a message channel end of this process"); }
             let recursive = args.get(2).is_some_and(|f| f.contains('r'));
-            let first = con.watches.list.is_empty();
             let w = fslock::Watch { pid: req.pid, group, handle: h, uid: cred.uid, admin: cred.admin, path, recursive, overflow: false };
             if con.watches.add(w).is_err() { return fail(Errno::Again, "too many watches"); }
-            if first { con.s.fs.root.track_changes(true); }
+            con.s.fs.track_changes(true);
             ok
         }
         _ => {
             let Some(h) = args.first().and_then(|h| h.parse::<u32>().ok()) else { return fail(Errno::Inval, "usage: handle [path]") };
             let path = args.get(1).map(|p| con.s.abs(p));
             let n = con.watches.remove(req.pid, h, path.as_deref());
-            if con.watches.list.is_empty() { con.s.fs.root.track_changes(false); }
+            con.track_as_needed();
             if n == 0 { fail(Errno::NoEnt, "no such watch") } else { ok }
         }
     }
@@ -607,10 +605,21 @@ impl Console {
             let why = match e { fslock::Refused::Busy(p) => format!("still held by process {} when the timeout passed", p), fslock::Refused::Limit => String::from("too many locks") };
             self.answer_later(&r, &format!("{}{} {}", aurora_gfx::provider::style::ERR, proc::sysabi::Errno::Again as i32, why));
         }
-        if self.watches.list.is_empty() { return; }
+        self.tell_changes();
+    }
+
+    /// Changes are written down only while somebody waits for them.
+    fn track_as_needed(&mut self) { self.s.fs.track_changes(!self.watches.list.is_empty() || self.shown.waits); }
+
+    /// Tells the programs that watch, and the desktop, what changed since the last time.
+    pub(crate) fn tell_changes(&mut self) {
+        if self.watches.list.is_empty() && !self.shown.waits { return; }
         self.watches.list.retain(|w| proc::alive(w.pid));
-        let (changes, lost) = self.s.fs.root.take_changes();
+        let (changes, lost) = self.s.fs.take_changes();
         if lost { for w in &mut self.watches.list { w.overflow = true; } }
+        if self.shown.waits && (lost || changes.iter().any(|c| self.shown.shows(&c.path, !matches!(c.kind, aurafs::ChangeKind::Modify | aurafs::ChangeKind::Attrib)))) {
+            (self.shown.waits, self.shown.changed) = (false, true);
+        }
         let mut dead: Vec<(u32, u32)> = Vec::new();
         for w in &mut self.watches.list {
             if w.overflow {
@@ -621,12 +630,12 @@ impl Console {
                 }
             }
             let cred = Cred { uid: w.uid, admin: w.admin };
-            for c in changes.iter().filter(|c| fslock::matches(&w.path, w.recursive, &c.path)) {
-                // Only nodes the watcher may read, reached through folders it may walk.
-                if !aurafs::AuraFs::<Disk>::can_read(&cred, &c.node) { continue; }
-                let parent = c.path.rsplit_once('/').map(|(p, _)| if p.is_empty() { "/" } else { p }).unwrap_or("/");
-                if c.path != w.path && self.s.fs.root.stat(&cred, parent).is_err() { continue; }
-                match proc::notify(w.group, w.handle, &fslock::event(c.kind as u8, c.cookie, &c.path)) {
+            for c in &changes {
+                // A disk that went, or a folder that was moved, took it along.
+                let along = matches!(c.kind, aurafs::ChangeKind::Remove | aurafs::ChangeKind::MovedFrom) && fslock::matches(&c.path, true, &w.path);
+                if !along && !fslock::matches(&w.path, w.recursive, &c.path) { continue; }
+                if !self.s.fs.may_see(&cred, c, &w.path) { continue; }
+                match proc::notify(w.group, w.handle, &fslock::event(c.kind as u8, c.cookie, if along { &w.path } else { &c.path })) {
                     Ok(true) => {}
                     Ok(false) => { w.overflow = true; break; }
                     Err(_) => { dead.push((w.pid, w.handle)); break; }
@@ -634,7 +643,7 @@ impl Console {
             }
         }
         for (pid, h) in dead { self.watches.remove(pid, h, None); }
-        if self.watches.list.is_empty() { self.s.fs.root.track_changes(false); }
+        self.track_as_needed();
     }
 }
 

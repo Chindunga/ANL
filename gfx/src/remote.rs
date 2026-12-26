@@ -18,6 +18,8 @@ pub enum Cmd {
     SetClock(String),
     /// The Wi-Fi state for the bar: 0 not connected, 1 to 3 bars of signal while connected.
     NetState(u8),
+    /// Something in the folders Files last asked to be told of (`Provider::watch_files`) is not as it was.
+    FilesChanged,
     Lock(String),
     Resume { now_ms: u64, fresh: bool },
     Close(App),
@@ -246,6 +248,7 @@ impl Wire for Cmd {
             Cmd::Backdrop { size, why } => { w.u8(36); size.put(w); why.put(w); }
             Cmd::GpuLayers(on) => { w.u8(30); on.put(w); }
             Cmd::NetState(s) => { w.u8(31); w.u8(*s); }
+            Cmd::FilesChanged => { w.u8(39); }
             Cmd::SurfaceAccess { id, text } => { w.u8(32); id.put(w); text.put(w); }
             Cmd::SurfaceMenus { id, text } => { w.u8(37); id.put(w); text.put(w); }
             Cmd::SurfacePrint { id, path } => { w.u8(38); id.put(w); path.put(w); }
@@ -284,7 +287,7 @@ impl Wire for Cmd {
             36 => Cmd::Backdrop { size: r.get()?, why: r.get()? },
             30 => Cmd::GpuLayers(r.get()?),
             38 => Cmd::SurfacePrint { id: r.get()?, path: r.get()? },
-            31 => Cmd::NetState(r.u8()?),
+            31 => Cmd::NetState(r.u8()?), 39 => Cmd::FilesChanged,
             _ => return None,
         })
     }
@@ -369,6 +372,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         }
         Cmd::GpuLayers(on) => { d.layers_ok = on; Redraw::Full }
         Cmd::NetState(s) => { d.set_net(s); Redraw::None }
+        Cmd::FilesChanged => { d.files_changed(); Redraw::None }
         Cmd::Media { frame, pos_ms, playing, ended, presented, dropped, levels, error, audio_failed } => {
             let px = frame.and_then(|(w, h)| { let n = w as usize * h as usize; (n <= pic.len()).then(|| (&pic[..n], w as usize, h as usize)) });
             let t = MediaTick { frame: px, pos_ms, playing, ended, presented, dropped, levels: levels.as_deref(), error: error.as_deref(), audio_failed };

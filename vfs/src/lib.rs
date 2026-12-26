@@ -22,6 +22,7 @@ extern crate alloc;
 pub mod apfs;
 pub mod aura;
 pub mod backup;
+mod changes;
 mod copying;
 mod reading;
 pub mod exfat;
@@ -43,6 +44,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ops::{Deref, DerefMut};
 
+pub use changes::{Change, ChangeKind};
 pub use copying::Copying;
 pub use reading::Reading;
 pub use aurafs::{normalize, AuraFs, BlockDevice, Cred, FsError, Listing, NodeKind, Result, Sphere, Stat, ADMIN_UID, SYSTEM_UID};
@@ -421,6 +423,7 @@ pub struct Vfs<D: BlockDevice> {
     /// kept up to date by every write, so `read`, `put` and mappings see the same bytes.
     pub cache: Option<&'static dyn PageCache>,
     mounted: u32,
+    log: changes::Log,
 }
 
 /// Whether volume source `s` ("nvme1n1", "nvme1n1p2") lives on disk `disk`.
@@ -449,7 +452,7 @@ fn dir_listing(name: &str, a: Access) -> Listing {
 }
 
 impl<D: BlockDevice> Vfs<D> {
-    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new(), locked: Vec::new(), spare: Vec::new(), disks: Vec::new(), cache: None, mounted: 0 } }
+    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new(), locked: Vec::new(), spare: Vec::new(), disks: Vec::new(), cache: None, mounted: 0, log: changes::Log::default() } }
 
     /// Runs background work of mounted volumes (key rotations). True while some is left.
     pub fn maintain(&mut self) -> bool {
@@ -473,6 +476,7 @@ impl<D: BlockDevice> Vfs<D> {
         let i = self.find_mount(name).ok_or(FsError::NotFound)?;
         if self.mounts[i].vol.crypto().is_none() { return Err(FsError::Unsupported); }
         let m = self.mounts.remove(i);
+        self.note_mount(ChangeKind::Remove, &m.name, m.access);
         let src = m.source.clone();
         match m.vol.relock() {
             Some(lb) => { self.locked.push((src.clone(), lb)); Ok(src) }
@@ -540,6 +544,7 @@ impl<D: BlockDevice> Vfs<D> {
         self.mounted += 1;
         let mut m = Mount { name: name.clone(), source: source.to_string(), access, ro, vol, nr: self.mounted };
         if let Some(a) = self.saved_access(&m.key()) { m.access = a; }
+        self.note_mount(ChangeKind::Create, &name, m.access);
         self.mounts.push(m);
         name
     }
@@ -612,7 +617,9 @@ impl<D: BlockDevice> Vfs<D> {
         if !self.mounts[i].access.allows(c) { return Err(FsError::NotFound); }
         if !c.admin && self.mounts[i].access == Access::Everyone { return Err(FsError::Denied); }
         let _ = self.mounts[i].vol.sync();
-        Ok(self.mounts.remove(i))
+        let m = self.mounts.remove(i);
+        self.note_mount(ChangeKind::Remove, &m.name, m.access);
+        Ok(m)
     }
 
     /// A disk went away (unplugged): drops every mount from `source` or its
@@ -621,13 +628,13 @@ impl<D: BlockDevice> Vfs<D> {
         let mut gone = Vec::new();
         self.mounts.retain(|m| {
             let hit = on_disk(&m.source, source);
-            if hit { gone.push(m.name.clone()); }
+            if hit { gone.push((m.name.clone(), m.access)); }
             !hit
         });
         self.locked.retain(|(s, _)| !on_disk(s, source));
         self.spare.retain(|(s, _)| !on_disk(s, source));
         self.disks.retain(|(s, _)| s != source);
-        gone
+        gone.into_iter().map(|(name, who)| { self.note_mount(ChangeKind::Remove, &name, who); name }).collect()
     }
 
     /// Orderly removal of disk `source`: every volume on it is synced, then unmounted as by [`Vfs::unplug`].
@@ -650,7 +657,10 @@ impl<D: BlockDevice> Vfs<D> {
     pub fn set_access(&mut self, c: &Cred, name: &str, a: Access) -> Result<()> {
         if !c.admin { return Err(FsError::Denied); }
         let i = self.find_mount(name).ok_or(FsError::NotFound)?;
-        self.mounts[i].access = a;
+        let had = core::mem::replace(&mut self.mounts[i].access, a);
+        let name = self.mounts[i].name.clone();
+        if had != a { self.note_mount(ChangeKind::Attrib, &name, had); }
+        self.note_mount(ChangeKind::Attrib, &name, a);
         let key = self.mounts[i].key();
         let old = self.root.read_file(&Cred::KERNEL, VOLUMES_FILE).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         let mut body: String = old.lines().filter(|l| !l.starts_with(&format!("{} ", key))).map(|l| format!("{}\n", l)).collect();
@@ -822,9 +832,10 @@ impl<D: BlockDevice> Vfs<D> {
             None => self.root.finish(c, w.id, &w.path)?,
             Some(nr) => match self.at(&w.path) {
                 At::Vol(i, rel) if self.mounts[i].nr == nr && self.mounts[i].access.allows(c) && !self.mounts[i].read_only() => {
-                    let v = &mut self.mounts[i].vol;
-                    v.finish(w.id, &rel)?;
-                    v.keep()?;
+                    let what = self.wrote(i, &rel);
+                    self.mounts[i].vol.finish(w.id, &rel)?;
+                    self.note(what, i, &w.path);
+                    self.mounts[i].vol.keep()?;
                 }
                 _ => { self.abandon(w); return Err(FsError::NotFound); }
             },
@@ -879,7 +890,14 @@ impl<D: BlockDevice> Vfs<D> {
         match self.at(&p) {
             At::Root => self.root.write_file(c, &p, data, append),
             At::Media => Err(FsError::IsDir),
-            At::Vol(i, rel) => { if rel == "/" { return Err(FsError::IsDir); } let m = self.vol_for(c, i, true)?; m.vol.write(&rel, data, append)?; m.vol.keep() }
+            At::Vol(i, rel) => {
+                if rel == "/" { return Err(FsError::IsDir); }
+                self.vol_for(c, i, true)?;
+                let what = self.wrote(i, &rel);
+                self.mounts[i].vol.write(&rel, data, append)?;
+                self.note(what, i, &p);
+                self.mounts[i].vol.keep()
+            }
         }?;
         if let Some(pc) = self.cache { pc.wrote(&p, data, append); }
         Ok(())
@@ -908,7 +926,11 @@ impl<D: BlockDevice> Vfs<D> {
         match self.at(&p) {
             At::Vol(i, rel) => {
                 let m = self.vol_for(c, i, true)?;
-                match m.vol.stat(&rel) { Ok(_) => Ok(()), Err(FsError::NotFound) => { m.vol.write(&rel, &[], false)?; m.vol.keep() } Err(e) => Err(e) }
+                match m.vol.stat(&rel) {
+                    Ok(_) => Ok(()),
+                    Err(FsError::NotFound) => { m.vol.write(&rel, &[], false)?; self.note(ChangeKind::Create, i, &p); self.mounts[i].vol.keep() }
+                    Err(e) => Err(e),
+                }
             }
             At::Media => Err(FsError::Exists),
             At::Root => self.root.touch(c, &p),
@@ -920,7 +942,7 @@ impl<D: BlockDevice> Vfs<D> {
         match self.at(&p) {
             At::Root => self.root.make_dir(c, &p),
             At::Media => Err(FsError::Exists),
-            At::Vol(i, rel) => { if rel == "/" { return Err(FsError::Exists); } let m = self.vol_for(c, i, true)?; m.vol.make_dir(&rel)?; m.vol.keep() }
+            At::Vol(i, rel) => { if rel == "/" { return Err(FsError::Exists); } self.vol_for(c, i, true)?.vol.make_dir(&rel)?; self.note(ChangeKind::Create, i, &p); self.mounts[i].vol.keep() }
         }
     }
 
@@ -929,7 +951,7 @@ impl<D: BlockDevice> Vfs<D> {
         match self.at(&p) {
             At::Root => self.root.remove(c, &p),
             At::Media => Err(FsError::Denied),
-            At::Vol(i, rel) => { if rel == "/" { return Err(FsError::Busy); } let m = self.vol_for(c, i, true)?; m.vol.remove(&rel)?; m.vol.keep() }
+            At::Vol(i, rel) => { if rel == "/" { return Err(FsError::Busy); } self.vol_for(c, i, true)?.vol.remove(&rel)?; self.note(ChangeKind::Remove, i, &p); self.mounts[i].vol.keep() }
         }?;
         if let Some(pc) = self.cache { pc.gone(&p); }
         Ok(())

@@ -826,6 +826,10 @@ def boot7():
     time.sleep(0.5); q.shot("29-volumes")
     n = q.mark(); q.run("open /media/aurora-data/Projects"); wait_for(r"files: /media/aurora-data/Projects", n)
     time.sleep(1.0); q.shot("30-files-disks")
+    # What others put there shows by itself. (Files is in front now.)
+    n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
+    n = q.mark(); q.run('put "/media/aurora-data/Projects/From elsewhere.txt" one'); wait_for(r"files: read again \(\d+ items\)", n, 20)
+    time.sleep(0.5); q.shot("30-files-changed")
     n = q.mark(); q.mon("sendkey meta_l-spc"); wait_for(r"find: open", n)
     q.type("holiday", enter=False); wait_for(r'frame: find=true query="holiday"', n)
     time.sleep(1.0); q.shot("31-find-disk")
@@ -963,6 +967,7 @@ def boot8():
     n = q.mark(); q.click(200, 300); wait_for(r"wm: focus Terminal", n)
     n = q.mark(); q.mon("device_del hpstick", 1.0)
     wait_for(r"vfs: usb\d+ unplugged, /media/aurora-disc removed", n, 60)
+    wait_for(r"files: read again \(\d+ items\)", n, 20)
     q.run('read "/media/aurora-disc/Music/Track list.txt"', r"out: [^\n]*no such file")
     if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("[fail] in boot8 serial log")
     q.quit()
@@ -1100,21 +1105,18 @@ def boot9():
         # Something open again for the next step to close.
         k = q.mark(); q.type("open /media/media/song.mp3")
         wait_for(r"player: open /media/media/song.mp3", k, 60)
+    # Pictures open in the app for them.
+    n = q.mark(); q.mon("sendkey esc", 0.5); wait_for(r"player: closed", n, 30)
+    q.run("permit pictures files.read", r"out: [^\n]*pictures may now use: files\.read")
     for ext, label in (("jpg", "JPEG"), ("bmp", "BMP")):
-        n = q.mark()
-        q.mon("sendkey esc", 0.5)
-        wait_for(r"player: closed", n, 30)
-        n = q.mark()
-        q.type(f"open /media/media/still.{ext}")
-        wait_for(r"player: open /media/media/still\." + ext + r" [^\n]*" + label + r" 160x120", n, 30)
-        wait_for(r"av: frame 0 at clock 0 ms, 0 dropped", n, 30)
+        n = q.mark(); q.run(f"open /media/media/still.{ext}")
+        wait_for(r"proc: pictures: " + label + r" 160x120", n, 30); wait_for(r"proc: pictures: read 160x120 in \d+ ms(?=\s)", n, 30)
+        n = q.mark(); q.mon("sendkey ctrl-w", 0.5); wait_for(r'wm: app window "still\.' + ext + r'" gone', n, 30)
     for name, codec, depth in (("avc.mp4", "H.264 / AVC", 8), ("hevc.mp4", "H.265 / HEVC", 8),
                                ("hevc-aac.mp4", "H.265 / HEVC", 8),
                                ("avc.h264", "H.264 / AVC", 8), ("hevc.hevc", "H.265 / HEVC", 8),
                                ("main10.mp4", "H.265 / HEVC", 10)):
-        n = q.mark()
-        q.mon("sendkey esc", 0.5)
-        wait_for(r"player: closed", n, 30)
+        if name != "avc.mp4": n = q.mark(); q.mon("sendkey esc", 0.5); wait_for(r"player: closed", n, 30)
         n = q.mark()
         path = f"/media/media/{name}"
         q.type(f"open {path}")

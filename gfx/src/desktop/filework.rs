@@ -9,6 +9,9 @@ use crate::theme::tr;
 /// How often Files asks how far it is.
 const LOOK_MS: u64 = 300;
 
+/// How long after it was read a folder that changed is read again, at the least.
+const FRESH_MS: u64 = 400;
+
 /// How many things that are done at once are done between two pictures.
 const AT_ONCE: usize = 16;
 
@@ -216,6 +219,48 @@ impl Desktop {
         let g = apps::files_layout(&self.files.items, r.w, r.h, scroll);
         let at = self.files.sel.and_then(|i| g.slots.iter().position(|s| s.item == i));
         self.files.scroll = at.map_or(g.scroll, |i| g.reveal(i));
+    }
+
+    /// Something in the folder that shows, or in one that is counted, is not as it was. A program that goes on writing there
+    /// has it read again now and then, the more seldom the more there is to read.
+    pub fn files_changed(&mut self) {
+        let folders = self.files.sub.iter().flatten().count();
+        self.files.stale.get_or_insert(self.files.read_at + FRESH_MS + (self.files.items.len() + 8 * folders) as u64);
+    }
+    /// When it is to be read again: not while nobody sees it, nor while its items are held by their place in it.
+    pub(super) fn files_due(&self) -> Option<u64> {
+        let seen = self.idx(App::Files).is_some_and(|i| !self.wins[i].min && self.wins[i].desk == self.desk);
+        let held = self.button || self.files.band.is_some() || self.file_drag.is_some() || self.files.work.is_some();
+        self.files.stale.filter(|_| seen && !held && self.locked.is_none())
+    }
+    /// Reads the folder again, with the same things chosen and the same place in it. Whether that shows anything new.
+    pub(super) fn files_fresh(&mut self, p: &mut dyn Provider) -> bool {
+        // (Signed out meanwhile, or somebody else signed in.)
+        if p.user_name() != self.user { self.files.stale = None; return false; }
+        // Without the folder, or the disk it is on, the next one up that is there.
+        let (path, trash) = (self.files.path.clone(), self.trash());
+        let mut at = path.clone();
+        while at != "/" && at != trash && p.is_dir(&at).is_none() { at = aurafs_parent(&at); }
+        if at != path { self.navigate(&at, p); return true; }
+        let named = |f: &apps::FilesState, i: Option<usize>| i.and_then(|i| f.items.get(i)).map(|i| i.name.clone());
+        let (sel, from) = (named(&self.files, self.files.sel), named(&self.files, self.files.from));
+        let more: Vec<String> = self.files.more.iter().filter_map(|&i| named(&self.files, Some(i))).collect();
+        let f = &mut self.files;
+        let had = (core::mem::take(&mut f.items), core::mem::take(&mut f.sub), core::mem::take(&mut f.devices), core::mem::take(&mut f.rail_counts));
+        let said = (f.error.take(), core::mem::take(&mut f.free), core::mem::take(&mut f.note));
+        self.files_read(p);
+        let f = &mut self.files;
+        let place = |n: &String| f.items.iter().position(|i| i.name == *n);
+        let mut on: Vec<usize> = more.iter().filter_map(place).collect();
+        let (sel, from) = (sel.as_ref().and_then(place), from.as_ref().and_then(place));
+        f.sel = sel.or_else(|| if on.is_empty() { None } else { Some(on.remove(0)) });
+        (f.more, f.from) = (on, from.or(f.sel));
+        let other = had.0 != f.items || had.1 != f.sub || had.2 != f.devices || had.3 != f.rail_counts || said.0 != f.error;
+        if !other && said.1 == f.free && said.2 == f.note { return false; }
+        if let Some(r) = self.wins.iter().find(|w| w.app == App::Files).map(|w| w.r) { self.files.scroll = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll).scroll; }
+        if other { self.trace.push(format!("files: read again ({} items)", self.files.items.len())); }
+        self.mark(App::Files);
+        true
     }
 
     /// Copies or cuts what is chosen. It is one clipboard: the text that was on it goes.
