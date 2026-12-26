@@ -5900,6 +5900,33 @@ def mend_smoke():
     finally:
         q.quit()
     if "(AuraFS v5" not in log(): failures.append("mend: the upgraded disk does not say its version")
+    # A month later all files are read by themselves while nobody is at the machine: what became damaged is told to an administrator.
+    at = body(old, "/public/welcome.txt", 0)
+    with open(old, "r+b") as f: f.seek(at + 4); f.write(b"\0" * 9)
+    q = Qemu("mend-7", DISK=old, NVME=data)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("disk", r"out:   reading  every 30 days while the machine is idle; not yet")
+        q.run("config", r"out:   file-check\s+monthly")
+        q.run("become admin 0000", r"signed in as admin")
+        q.run("config set file-check yearly", r"out: [^\n]*file-check not changed: that is not a value the system can use")
+        n = q.mark(); q.run("config set file-check weekly", r"out: [^\n]*asked configd"); require(r"config: file-check weekly \(from configd\)", n)
+        n = q.mark(); q.run("clock set 2027-02-20 09:00", r"out: [^\n]*2027")
+        m = require(r"aurafs: all (\d+) files were read, \d+ MiB: (\d+) damaged, named in /var/log/repair\.log", n, 240)
+        print("  read by itself:", m.group(0))
+        if m.group(2) != "1": failures.append(f"mend: {m.group(2)} files were found damaged instead of 1")
+        require(r"the administrator was told of damage", n, 30)
+        q.shot("mend-damaged")
+        q.run("read /var/log/repair.log", r"out:   /public/welcome\.txt: damaged")
+        q.run("disk", r"out:   reading  every 7 days while the machine is idle; last on 2027-02-20 [\d:]+, 1 damaged")
+        n = q.mark(); time.sleep(8)
+        if "files were read" in log()[n:]: failures.append("mend: all files were read again at once")
+        q.run("sync")
+    finally:
+        q.quit()
     subprocess.run(["dd", f"if={data}", f"of={vol}", "bs=1M", "skip=1", "count=32", "status=none"], check=True)
     for img in (disk, vol, old):
         chk = subprocess.run(["cargo", "run", "-q", "-p", "aurafs-tool", "--", "check", img], capture_output=True, text=True)

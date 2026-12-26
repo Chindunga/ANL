@@ -8,6 +8,9 @@ use crate::*;
 pub const LOG: &str = "/var/log/repair.log";
 /// On the report while no administrator has been told of it.
 const NEWS: &str = "system.news";
+/// What there is to tell: the disk was repaired; files on it are damaged.
+pub const REPAIRED: u8 = 1;
+pub const DAMAGED: u8 = 2;
 /// Where the system keeps files of its own.
 const OWN: [&str; 7] = ["/bin/", "/etc/", "/var/", "/System/", "/Library/", "/boot/", "/opt/"];
 /// A report that has become longer than this begins anew.
@@ -39,8 +42,15 @@ pub fn settle<D: BlockDevice>(fs: &mut AuraFs<D>, lines: &mut Vec<String>, when:
         }
     }
     if lines.is_empty() { fs.sync()?; return Ok(anew); }
+    report(fs, when, lines, if tell { REPAIRED } else { 0 })?;
+    Ok(anew)
+}
+
+/// Adds to the report that only the administrator reads. `tell`: what that person has yet to hear of.
+pub(crate) fn report<D: BlockDevice>(fs: &mut AuraFs<D>, when: &str, lines: &[String], tell: u8) -> Result<(), FsError> {
+    let k = Cred::KERNEL;
     let mut body = format!("{}\n", when);
-    for l in lines.iter() { body.push_str("  "); body.push_str(l); body.push('\n'); }
+    for l in lines { body.push_str("  "); body.push_str(l); body.push('\n'); }
     match fs.stat(&k, LOG) {
         // Not one that somebody else may read.
         Ok(n) if n.kind == NodeKind::File && n.sphere == Sphere::Private && n.owner == aurafs::SYSTEM_UID => fs.write_file(&k, LOG, body.as_bytes(), n.size < LOG_MAX)?,
@@ -48,9 +58,8 @@ pub fn settle<D: BlockDevice>(fs: &mut AuraFs<D>, lines: &mut Vec<String>, when:
         Err(_) => fs.provision_file(LOG, aurafs::SYSTEM_UID, Sphere::Private, NodeKind::File, body.as_bytes())?,
     }
     // (Volumes from before version 3 have no attributes: there nobody is told but by the log.)
-    if tell { let _ = fs.xattr_set(&k, LOG, NEWS, Some(b"1")); }
-    fs.sync()?;
-    Ok(anew)
+    if tell != 0 { let all = tell | news(fs); let _ = fs.xattr_set(&k, LOG, NEWS, Some(&[b'0' + all])); }
+    fs.sync()
 }
 
 /// A second list of accounts: without the first nobody can sign in. Its first line has when the first list was written, and
@@ -161,8 +170,8 @@ pub fn at_start<D: BlockDevice>(fs: &mut AuraFs<D>, when: &str) -> Start {
     out
 }
 
-/// Whether an administrator has yet to be told of a repair.
-pub fn news<D: BlockDevice>(fs: &mut AuraFs<D>) -> bool { fs.xattr_get(&Cred::KERNEL, LOG, NEWS).is_ok() }
+/// What an administrator has yet to be told of ([`REPAIRED`], [`DAMAGED`]).
+pub fn news<D: BlockDevice>(fs: &mut AuraFs<D>) -> u8 { fs.xattr_get(&Cred::KERNEL, LOG, NEWS).ok().and_then(|v| Some(v.first()?.wrapping_sub(b'0') & 3)).unwrap_or(0) }
 pub fn told<D: BlockDevice>(fs: &mut AuraFs<D>) { let _ = fs.xattr_set(&Cred::KERNEL, LOG, NEWS, None).and_then(|()| fs.sync()); }
 
 impl<D: BlockDevice, H: Host> Session<D, H> {
@@ -226,7 +235,7 @@ mod tests {
         // Nothing wrong: nothing is done, and nobody is told.
         let mut fs = mount(disk());
         let s = at_start(&mut fs, "now");
-        assert!(s.said.is_empty() && s.repairs == 0 && !s.failing && !news(&mut fs), "{s:?}");
+        assert!(s.said.is_empty() && s.repairs == 0 && !s.failing && news(&mut fs) == 0, "{s:?}");
         assert!(fs.stat(&Cred::KERNEL, LOG).is_err());
 
         let had = mount(disk()).read_file(&Cred::KERNEL, seed::USERS).unwrap().len();
@@ -237,7 +246,7 @@ mod tests {
             let s = at_start(&mut fs, "2026-12-26 10:00 UTC  at the start");
             assert!(s.repairs > 0 && !s.failing && s.said.iter().any(|l| l.starts_with("repaired: ")), "{harmed:?}: {s:?}");
             assert!(s.said.iter().all(|l| !l.contains("alice") && !l.contains("users")), "{s:?}");
-            assert!(news(&mut fs));
+            assert_eq!(news(&mut fs), REPAIRED);
             // Everything is whose it was, and nobody reads more than before.
             assert!(harmed == [seed::USERS] || s.repairs > harmed.len(), "it says what it gave back: {s:?}");
             for (p, owner, sphere) in [(seed::USERS, aurafs::SYSTEM_UID, Sphere::Private), ("/etc", 0, Sphere::System), ("/etc/aura", 0, Sphere::System), ("/home", 0, Sphere::System), ("/home/alice", 1000, Sphere::Private)] {
@@ -251,9 +260,9 @@ mod tests {
             assert!(log.starts_with("2026-12-26 10:00 UTC  at the start\n  /"), "{log}");
             // The next start finds nothing, and the news stays until it is told.
             let mut fs = mount(fs.into_device().into_bytes());
-            assert!(at_start(&mut fs, "later").said.is_empty() && news(&mut fs));
+            assert!(at_start(&mut fs, "later").said.is_empty() && news(&mut fs) == REPAIRED);
             told(&mut fs);
-            assert!(!news(&mut fs));
+            assert_eq!(news(&mut fs), 0);
             let mut s = Session::new_locked(fs, MockHost);
             s.strict_surface = false;
             Provider::sign_in(&mut s, "alice", "1111").unwrap();
@@ -344,7 +353,7 @@ mod tests {
         let body = |fs: &mut AuraFs<RamDisk>, p: &str| fs.read_file(&k, p).map(|b| String::from_utf8(b).unwrap());
         // The first start after an update makes it, and nobody is told of that.
         let mut fs = mount(disk);
-        assert!(at_start(&mut fs, "now").said.is_empty() && !news(&mut fs));
+        assert!(at_start(&mut fs, "now").said.is_empty() && news(&mut fs) == 0);
         let list = body(&mut fs, seed::USERS).unwrap();
         assert!(body(&mut fs, COPY).unwrap().ends_with(&list));
         let n = fs.stat(&k, COPY).unwrap();
@@ -359,7 +368,7 @@ mod tests {
             assert!(s.said.iter().any(|l| l.contains("its copy is in use")) && s.repairs >= 1, "{what}: {s:?}");
             assert_eq!(body(&mut fs, seed::USERS).unwrap(), list, "{what}");
             assert_eq!((fs.stat(&k, seed::USERS).unwrap().owner, fs.stat(&k, seed::USERS).unwrap().sphere), (aurafs::SYSTEM_UID, Sphere::Private));
-            assert!(news(&mut fs) && body(&mut fs, LOG).unwrap().contains("made anew from its copy"));
+            assert!(news(&mut fs) == REPAIRED && body(&mut fs, LOG).unwrap().contains("made anew from its copy"));
             let mut fs = mount(fs.into_device().into_bytes());
             assert!(at_start(&mut fs, "later").said.is_empty(), "{what}");
             let mut s = Session::new_locked(fs, MockHost);

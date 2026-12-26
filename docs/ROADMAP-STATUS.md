@@ -973,7 +973,10 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   and no longer data; one wrong bit is put right. That is volume version 5: new disks have it, `disk upgrade` gives it to
   others. `check files` names damaged files, `check salvage` makes one readable again. Repairs use the sums to tell whose a block is.
   Host tests: every form of file with damage in every place, 500 lost writes, a cut at the writes of the upgrade, random damage to tables and contents
-  (`any_damage`). QEMU: `mend`. Open: reading all files by itself now and then, sums on version 4.
+  (`any_damage`). QEMU: `mend`. Open: sums on version 4.
+- **Reading the system disk through (2026-12-26).** Once a month, while nobody is at the machine, all files are read from the disk, a tenth of the
+  time at most; damaged ones are named to an administrator while a backup may still have them ([AURAFS.md](AURAFS.md), `config set file-check`).
+  Host tests: a restart on the way, files that change, go or are shredded meanwhile. QEMU: `mend`. Open: other AuraFS disks.
 - **Long files in parts, on AuraFS (2026-12-26).** A file was read and written whole in the kernel's memory, so `cat` on a
   file of a few MiB could stop the machine (seen in QEMU). AuraFS now writes files in parts as it reads them
   ([ADR 0009](adr/0009-aurafs-files-in-parts.md)): 64 MiB in less than 6 MiB of memory, and still the old file or the

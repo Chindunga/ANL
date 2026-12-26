@@ -113,7 +113,7 @@ fn sh(cmd: &str) -> (bool, String) {
 fn model(kind: &str, mkfs: &str, fsck: &str, mount: &dyn Fn(Shared<MemDisk>) -> Box<dyn Volume>) {
     let cases: u64 = std::env::var("VFS_MODEL_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
     for seed in 1..=cases {
-        let img = format!("{}/aurora-model-{}-{}-{}.img", std::env::temp_dir().display(), std::process::id(), kind, seed);
+        let img = crate::tests_fs::tmp(&format!("model-{kind}-{seed}.img"));
         let (ok, out) = sh(&mkfs.replace("{i}", &img));
         assert!(ok, "{}: {}", mkfs, out);
         let d = Shared::new(MemDisk(std::fs::read(&img).unwrap()));

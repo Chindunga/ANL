@@ -149,6 +149,12 @@ impl BlockDevice for Disk {
         Ok(())
     }
     fn health(&mut self) -> Option<Vec<String>> { self.dev.health() }
+    fn read_from_disk(&mut self, n: u64, b: &mut [u8]) -> Result<(), aurafs::FsError> {
+        if n + (b.len() / aurafs::BLOCK) as u64 > self.block_count() { return Err(aurafs::FsError::Io); }
+        let most = self.dev.max_run().max(1);
+        for (i, part) in b.chunks_mut(most * aurafs::BLOCK).enumerate() { self.dev.read_blocks(n + (i * most) as u64, part)?; }
+        Ok(())
+    }
     fn drop_cache(&mut self) -> usize {
         let Some(c) = self.cache.as_mut() else { return 0 };
         let len = c.len();
@@ -164,14 +170,25 @@ static FAILING: AtomicBool = AtomicBool::new(false);
 /// Lines of the repair at this start (for the audit log).
 pub(crate) static REPAIRS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 pub(crate) fn news_waits() -> bool { NEWS.load(Ordering::Relaxed) }
+/// All files were read through: what that found is told.
+pub(crate) fn read_through(e: &aush::rounds::Ended) {
+    let bad = e.damaged > 0 || e.unsaid.is_some();
+    klog!("[{}] aurafs: all {} files were read, {} MiB: {}{}{}", if bad { "warn" } else { " ok " }, e.files, e.bytes >> 20,
+        if e.damaged > 0 { format!("{} damaged, named in {}", e.damaged, aush::mended::LOG) } else { String::from("nothing damaged") },
+        if e.healed > 0 { format!("; {} wrong bit(s) put right", e.healed) } else { String::new() },
+        e.unsaid.map_or(String::new(), |e| format!("; the report could not be written ({})", e.as_str())));
+    if e.failing { FAILING.store(true, Ordering::Relaxed); }
+    if e.damaged > 0 || e.failing { NEWS.store(true, Ordering::Relaxed); }
+}
 /// Titles and texts of the notices about it, once. Only for an administrator: the report names everybody's files.
 pub(crate) fn news(s: &mut Sess) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if !NEWS.swap(false, Ordering::Relaxed) { return out; }
     let w = aurora_gfx::intl::mended::words(&crate::rtc::locale());
-    if aush::mended::news(&mut s.fs.root) {
-        aush::mended::told(&mut s.fs.root);
-        out.push((String::from(w.repaired), w.repaired_text.replace("{}", aush::mended::LOG)));
+    let what = aush::mended::news(&mut s.fs.root);
+    if what != 0 { aush::mended::told(&mut s.fs.root); }
+    for (bit, title, text) in [(aush::mended::REPAIRED, w.repaired, w.repaired_text), (aush::mended::DAMAGED, w.damaged, w.damaged_text)] {
+        if what & bit != 0 { out.push((String::from(title), text.replace("{}", aush::mended::LOG))); }
     }
     // (Again after each start, as long as it is so.)
     if FAILING.load(Ordering::Relaxed) { out.push((String::from(w.failing), String::from(w.failing_text))); }
@@ -190,7 +207,7 @@ pub(crate) fn try_root(d: Disk, existing: bool, desc: &str, now: u64, verifier: 
                 for l in &seen.said { klog!("[warn] aurafs: {}", l); }
                 if seen.failing { klog!("[warn] aurafs: parts of {} cannot be read; it is failing", desc); FAILING.store(true, Ordering::Relaxed); }
                 REPAIRS.store(seen.repairs, Ordering::Relaxed);
-                NEWS.store(seen.failing || aush::mended::news(&mut fs), Ordering::Relaxed);
+                NEWS.store(seen.failing || aush::mended::news(&mut fs) != 0, Ordering::Relaxed);
                 Some(fs)
             }
             Err(e) => { klog!("[fail] aurafs: mount of {} failed: {:?}", desc, e); None }

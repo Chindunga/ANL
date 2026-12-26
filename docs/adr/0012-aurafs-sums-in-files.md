@@ -33,7 +33,7 @@ picture was wrong, and the next backup took the wrong version for the file.
 
 ## Consequences
 - A damaged file is noticed when it is read, copied or backed up, and a backup keeps the last good version. `check files` reads
-  all files and names those that are damaged. `check salvage` makes one readable again, with zeros in the place of what is lost.
+  all files and names those that are damaged; the system disk is read through once a month by itself. `check salvage` makes one readable again, with zeros in the place of what is lost.
 - The blocks say whose they are, so a repair can tell which of two files is the owner of a block, and can restore a damaged
   inode's length and form from them.
 - Files take 0.2 % more room, and a file whose length is a multiple of 4096 takes one block more.

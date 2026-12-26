@@ -668,7 +668,7 @@ Limits:
 - The check of an ext volume keeps its maps in memory, up to 280 MiB. Above some 2 TB (4 KiB blocks) it can say "too large".
 - An AuraFS volume that has lost its superblock and the copy, or its top folder, is not mounted, nor repaired. A v4 volume (snapshots) is mounted only if it is whole.
 - Files on FAT, exFAT, ext and NTFS have no checksums: a disk that gives back wrong bytes is not noticed there. On AuraFS it is, in files written since volume version 5 (`disk upgrade` for a disk from before).
-- `check files` runs when somebody asks for it, not by itself.
+- Only the system disk is read through by itself (once a month, `config set file-check`); other AuraFS disks when somebody runs `check files`.
 - SMART self-tests are not started, and health is not watched in the background.
 
 Tested in QEMU:

@@ -21,6 +21,7 @@ pub mod mac;
 pub mod mended;
 pub mod printers;
 pub mod revoke;
+pub mod rounds;
 pub mod seed;
 pub mod sysupdate;
 pub mod updates;
@@ -206,6 +207,7 @@ pub struct Session<D: BlockDevice, H: Host> {
     pub strict_surface: bool,
     /// The backup service (`backup`).
     pub backup: backup::State,
+    pub(crate) rounds: rounds::State,
     /// The audit log's writer.
     pub audit: audit::State,
     /// Clearances other than public, by uid (`clearance`).
@@ -361,7 +363,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         for a in &accounts { if a.vault.is_some() { fs.require_encryption(a.uid); } }
         let me = Account { uid: 65534, name: "guest".into(), admin: false, pin: String::new(), home: "/public".into(), vault: None };
         let mut s = Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, keep_keys: Vec::new(), index: Index::new(), index_dirty: true,
-            fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(), filework: None,
+            fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(), rounds: rounds::State::default(), filework: None,
             audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new(), revocation: None, updates: updates::State::default(), system: sysupdate::State::default(), jobs: Vec::new(), job_no: 0 };
         s.backup_load();
         s.mac_load();
@@ -1474,7 +1476,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         out.push(format!("  {:<30} {}{}", n, aurora_gfx::intl::tz_text(m), then));
                     }
                 }
-                _ => out.push(String::from("usage: config [set hostname|locale|timezone|discoverable|network-time|time-server|update-server <value>] | zones [part of a name]")),
+                _ => out.push(String::from("usage: config [set hostname|locale|timezone|discoverable|network-time|time-server|update-server|file-check <value>] | zones [part of a name]")),
             },
             KEYBOARD => match a.first().copied() {
                 None => match self.host.keyboard(None) {
@@ -1779,6 +1781,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     (true, n) => format!("checksums, but for {n} file(s) from before (`disk upgrade`)"),
                     _ => String::from("no checksums (`disk upgrade` adds them)"),
                 }));
+                out.push(format!("  reading  {}", self.rounds_line()));
                 for m in self.fs.visible(&c) {
                     let (t, f) = m.vol.capacity();
                     out.push(format!("{}{}  ({}, {})", style::HEAD, m.vol.label(), m.vol.fs_name(), m.point()));

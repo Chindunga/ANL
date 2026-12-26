@@ -33,10 +33,11 @@ pub fn network(lines: &[String]) -> Health {
     }
 }
 
-/// Free space on the system disk.
-pub fn storage(free: u64, total: u64) -> Health {
+/// Free space on the system disk, and how many damaged files were on it when all were last read.
+pub fn storage(free: u64, total: u64, damaged: u32) -> Health {
     let pct = if total == 0 { 0 } else { free * 100 / total };
     let state = format!("{} free of {} ({}%)", human(free), human(total), pct);
+    if damaged > 0 { return row("Storage", 2, format!("{damaged} damaged file(s); {state}"), "`check files` (admin) names them; a backup may have them as they were"); }
     if pct < FULL_PCT { row("Storage", 2, state, "Almost full: delete or move large files (`tree` shows sizes), then empty Trash") }
     else if pct < LOW_PCT { row("Storage", 1, state, "Getting full: remove files you no longer need") }
     else { row("Storage", 0, state, "") }
@@ -70,12 +71,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let rows = self.software_rows();
         let pending: Vec<String> = rows.iter().filter(|r| r.update && r.installed.is_some()).map(|r| r.name.clone()).collect();
         let installed = rows.iter().filter(|r| r.installed.is_some()).count();
+        let damaged = self.rounds.damaged();
         let b = &self.backup;
         let (configured, unlocked, every, last) = (b.configured(), b.unlocked(), b.every, b.last);
         let connected = configured && self.backup_mount().is_some();
         alloc::vec![
             network(&net),
-            storage(u.free_blocks * bs, u.blocks * bs),
+            storage(u.free_blocks * bs, u.blocks * bs, damaged),
             updates(&pending, installed, self.update_note()),
             backups(configured, unlocked, connected, every, last, self.host.epoch(), self.host.zone()),
         ]
@@ -104,11 +106,13 @@ mod tests {
 
     #[test]
     fn storage_levels_follow_free_share() {
-        assert_eq!(storage(50, 100).level, 0);
-        assert_eq!(storage(10, 100).level, 1);
-        assert_eq!(storage(2, 100).level, 2);
-        assert!(storage(2, 100).fix.contains("delete"));
-        assert_eq!(storage(0, 0).level, 2);
+        assert_eq!(storage(50, 100, 0).level, 0);
+        assert_eq!(storage(10, 100, 0).level, 1);
+        assert_eq!(storage(2, 100, 0).level, 2);
+        assert!(storage(2, 100, 0).fix.contains("delete"));
+        assert_eq!(storage(0, 0, 0).level, 2);
+        let d = storage(50, 100, 3);
+        assert!(d.level == 2 && d.state.starts_with("3 damaged file(s); ") && d.fix.contains("check files"));
     }
 
     #[test]

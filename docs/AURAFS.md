@@ -117,6 +117,17 @@ Encrypted files have none, as their seals show all of this. An empty file has no
 cannot be read. For an administrator the system disk's cache is emptied first, so it is the disk that is read. It counts the
 encrypted files of people who are not signed in, and files without sums.
 
+**Finding it unasked.** Once a month all files of the system disk are read from the disk itself (`AuraFs::round_step`, `aush/src/rounds.rs`),
+so that damage in what nobody opens is found while a backup may still have it. `config set file-check weekly|monthly|off` says how often.
+- It goes by inode numbers, up to 256 KiB a step, past the block cache, which stays as it is. Sums are checked, and seals where the key
+  is there; of other files it is seen only that the disk gives them.
+- The main loop does a step when nobody has used the machine for two minutes, no copy, backup or other long call is going on, nothing plays
+  and the machine is not on its battery. It then waits nine times as long as the step took.
+- Where it is, is kept in `/etc/aura/rounds` every ten minutes and at shutdown, so it goes on after a restart. The file it was at is begun anew.
+- At the end each file that did not hold is read once more. Those that still do not are named in `/var/log/repair.log`, and an
+  administrator is told after signing in. `disk` and Settings > Status show how many there are, to everybody. If the disk did not give a
+  block at all, the notice says that the disk is failing.
+
 **What is left of a file.** `check salvage <file>` (`AuraFs::salvage`) writes a new version with zeros in the places of the
 blocks that are lost. It works for encrypted files too, and for packed ones up to the damage. The date stays, so a backup keeps the last good version it
 has. `AuraFs::log` does the same for logs of the system, with dots, when a line cannot be added behind a damaged end.

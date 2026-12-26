@@ -50,7 +50,7 @@ fn cuts(kind: &str, name: &str, image: &[u8], paths: &[&str], moved: bool, chang
     let mut look = |disk: Vec<u8>, when: std::string::String, tools: bool| {
         // The volume's own tools take it from there too: once they have gone through the journal nothing is wrong.
         if tools && kind == "ext" {
-            let p = std::env::temp_dir().join(format!("aurora-cut-e2-{}", std::process::id()));
+            let p = std::path::PathBuf::from(crate::tests_fs::tmp("cut-e2"));
             std::fs::write(&p, &disk).unwrap();
             let o = Command::new("sh").arg("-c").arg(format!("e2fsck -E journal_only -fy {0}; e2fsck -fn {0}", p.display())).output().unwrap();
             let quiet = Log::default();
@@ -105,7 +105,7 @@ fn cuts(kind: &str, name: &str, image: &[u8], paths: &[&str], moved: bool, chang
 fn a_power_cut_leaves_the_old_file_or_the_new_one() {
     let mut bad = Vec::new();
     for (kind, bits, size) in [("ext", "-O ^has_journal", "4M"), ("ext", "", "8M"), ("fat", "-F 12", "1M"), ("fat", "-F 16", "9M"), ("fat", "-F 32 -s 1", "2M"), ("exfat", "-c 512", "4M")] {
-        let p = std::env::temp_dir().join(format!("aurora-cut-{}-{}", std::process::id(), size));
+        let p = std::path::PathBuf::from(crate::tests_fs::tmp(&format!("cut-{size}")));
         let (f, mk) = (p.display(), match kind { "fat" => "mkfs.fat", "ext" => "mkfs.ext4", _ => "mkfs.exfat" });
         if !Command::new("sh").arg("-c").arg(format!("truncate -s {size} {f} && {mk} {bits} {f} >/dev/null 2>&1")).status().unwrap().success() { std::eprintln!("no {mk} here"); continue; }
         let text = |n: usize, k: u8| (0..n).map(|i| (i % 251) as u8 ^ k).collect::<Vec<u8>>();
@@ -164,7 +164,7 @@ fn a_power_cut_leaves_the_old_file_or_the_new_one() {
 /// there, for Aurora and for the volume's own tools, also when blocks went from folders to files meanwhile.
 #[test]
 fn the_ext4_journal_goes_round() {
-    let p = std::env::temp_dir().join(format!("aurora-round-{}", std::process::id()));
+    let p = std::path::PathBuf::from(crate::tests_fs::tmp("round"));
     let f = p.display();
     if !Command::new("sh").arg("-c").arg(format!("truncate -s 12M {f} && mkfs.ext4 -q -F -b 1024 -J size=1 {f}")).status().unwrap().success() { std::eprintln!("no mkfs.ext4 here"); return; }
     let log = Log::default();
@@ -212,7 +212,7 @@ impl Sectors for Faulty {
 /// A write that fails, at any place of a change, leaves the change whole or undone, and the volume in use.
 #[test]
 fn an_ext4_change_whose_write_fails_is_whole_or_undone() {
-    let p = std::env::temp_dir().join(format!("aurora-fault-{}", std::process::id()));
+    let p = std::path::PathBuf::from(crate::tests_fs::tmp("fault"));
     let f = p.display();
     if !Command::new("sh").arg("-c").arg(format!("truncate -s 8M {f} && mkfs.ext4 -q -F {f}")).status().unwrap().success() { std::eprintln!("no mkfs.ext4 here"); return; }
     let d = Faulty { disk: Arc::new(Mutex::new(std::fs::read(&p).unwrap())), left: Arc::default() };

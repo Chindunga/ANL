@@ -271,3 +271,75 @@ fn a_file_that_only_changes_its_form_keeps_its_date() {
         fs.set_clock(50);
     }
 }
+
+/// Nothing in it repeats, so that it is not packed.
+fn noise(id: usize, len: usize) -> Vec<u8> {
+    let mut x = id as u64 * 2 + 1;
+    (0..len).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 32) as u8 }).collect()
+}
+
+/// A round reads every file from the disk and tells which are damaged: a part at a time, going on after a restart, and
+/// while files change.
+#[test]
+fn a_round_finds_what_is_damaged() {
+    let mut fs = volume(VERSION, Compression::Lz4, 4096);
+    fs.unlock(1000, KEY);
+    for i in 0..30 { fs.write_file(&K, &format!("/public/{i}"), &noise(i, 1000 + i * 9000), false).unwrap(); }
+    fs.write_file(&K, "/public/packed", &dull(3, 700_000), false).unwrap();
+    fs.write_file(&ALICE, "/home/alice/long", &noise(40, 900_000), false).unwrap();
+    fs.write_file(&ALICE, "/home/alice/short", b"dear diary", false).unwrap();
+    let all = |fs: &mut AuraFs<Cut>, r: &mut Round| { let mut steps = 0; while !fs.round_step(r).unwrap() { steps += 1; } steps };
+    let mut r = Round::default();
+    assert!(all(&mut fs, &mut r) > 35);
+    assert_eq!((r.files, r.bad.len(), r.more, r.healed), (33, 0, 0, 0));
+    assert_eq!(fs.round_ends(&mut r).unwrap(), []);
+    assert_eq!(fs.held(), (0, 0));
+
+    let hit = |fs: &mut AuraFs<Cut>, p: &str, k: usize, how: u8| { let b = blocks(fs, p)[k]; fs.device().ram.data[b * BLOCK + 77] ^= how; };
+    hit(&mut fs, "/public/7", 3, 0x10);
+    hit(&mut fs, "/public/9", 3, 0x55);
+    hit(&mut fs, "/public/12", 20, 0x55);
+    hit(&mut fs, "/public/20", 0, 0x55);
+    hit(&mut fs, "/public/packed", 1, 0x55);
+    hit(&mut fs, "/home/alice/long", 100, 0x55);
+    let mut r = Round::default();
+    // The machine is turned off now and then on the way.
+    while !fs.round_step(&mut r).unwrap() {
+        let b = r.blocks;
+        if b % 5 == 0 { let mut q = r.clone(); fs.round_stop(&mut q); r = Round::parse(&q.text()).unwrap(); assert_eq!(r, q); while r.blocks == b && !fs.round_step(&mut r).unwrap() {} }
+    }
+    assert_eq!((r.files, r.bad.len(), r.healed), (33, 5, 1));
+    // One of them is written anew before it is over, and one is gone.
+    fs.write_file(&K, "/public/12", b"new", false).unwrap();
+    fs.remove(&K, "/public/20").unwrap();
+    let named: Vec<(String, FsError)> = fs.round_ends(&mut r).unwrap().into_iter().map(|b| (b.path, b.why)).collect();
+    assert_eq!(named, ["/home/alice/long", "/public/9", "/public/packed"].map(|p| (String::from(p), FsError::Corrupt)));
+    assert_eq!(r.bad.len(), 3);
+
+    // With nobody signed in the sealed one is only read, and nothing is said about it.
+    fs.lock(1000);
+    let mut r = Round::default();
+    all(&mut fs, &mut r);
+    assert_eq!((r.files, r.bad.len()), (32, 2));
+
+    // Files that go, change or are shredded while they are read.
+    let mut r = Round::default();
+    let mut n = 0;
+    while !fs.round_step(&mut r).unwrap() {
+        n += 1;
+        if n % 4 == 0 { let p = format!("/public/{}", 29 - n / 4 % 30); let _ = if n % 8 == 0 { fs.remove(&K, &p) } else { fs.shred(&K, &p).map(drop) }; }
+        if n % 4 == 1 { let _ = fs.write_file(&K, &format!("/public/{}", 100 + n), &noise(n, 30_000), false); }
+        assert!(n < 1000);
+    }
+    assert_eq!(fs.held(), (0, 0));
+    assert!(r.bad.len() <= 2 && fs.check().unwrap().errors.is_empty());
+    // Too many to remember each.
+    let mut fs = volume(VERSION, Compression::None, 2048);
+    for i in 0..80 { fs.write_file(&K, &format!("/public/{i}"), &noise(i, 3000), false).unwrap(); hit(&mut fs, &format!("/public/{i}"), 0, 0x55); }
+    let mut r = Round::default();
+    all(&mut fs, &mut r);
+    assert_eq!((r.bad.len(), r.more), (64, 16));
+    assert_eq!(Round::parse(&r.text()), Some(r.clone()));
+    assert_eq!(fs.round_ends(&mut r).unwrap().len(), 64);
+    for s in ["", "1 2 3", "1 2 3 4 x", &format!("{} 9", r.text())] { assert_eq!(Round::parse(s), None, "{s}"); }
+}

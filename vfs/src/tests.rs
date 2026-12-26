@@ -11,7 +11,7 @@ use std::vec::Vec;
 fn tool(name: &str) -> bool { Command::new("sh").arg("-c").arg(format!("command -v {} >/dev/null", name)).status().map(|s| s.success()).unwrap_or(false) }
 pub(crate) fn have_tools() -> bool { ["mkfs.fat", "mcopy", "mmd", "fsck.fat", "mtype", "sfdisk"].iter().all(|t| tool(t)) }
 
-fn tmp(name: &str) -> String { format!("{}/aurora-vfs-{}-{}", std::env::temp_dir().display(), std::process::id(), name) }
+use crate::tests_fs::tmp;
 
 fn sh(cmd: &str) -> String {
     let o = Command::new("sh").arg("-c").arg(cmd).env("MTOOLS_SKIP_CHECK", "1").output().unwrap();

@@ -169,6 +169,15 @@ pub fn sleep_button() {
     if s.tele_at == 0 { s.tele_at = now_ms(); }
 }
 
+/// Whether the machine runs on its battery, as far as anybody says.
+pub fn on_battery() -> bool {
+    use crate::pwrport::ipc as w;
+    let ac = |r: &Rec| r.0 == w::TELE_AC && r.2 & w::TF_UNREADABLE == 0;
+    let online = |r: &Rec| matches!(w::Telemetry::decode(r.0, &r.3), Some(w::Telemetry::Ac { online: true }));
+    let set = merged(&SVC.lock());
+    set.iter().any(ac) && !set.iter().any(|r| ac(r) && online(r))
+}
+
 /// The last set again (a powerd that just started), under a new sequence number.
 pub fn latest_telemetry() -> Option<(u64, Vec<Rec>, u64)> {
     let mut s = SVC.lock();

@@ -192,7 +192,8 @@ pub(crate) mod tests {
     extern crate std;
 
     /// Its clock goes on so fast that no more than one step fits into a pass.
-    pub(crate) struct Quick { ms: std::cell::Cell<u64>, epoch: u64 }
+    pub(crate) struct Quick { ms: std::cell::Cell<u64>, pub(crate) epoch: u64 }
+    impl Quick { pub(crate) fn at(epoch: u64) -> Quick { Quick { ms: std::cell::Cell::new(0), epoch } } }
     impl Host for Quick {
         fn uptime_ms(&self) -> u64 { self.ms.set(self.ms.get() + SLICE_MS); self.ms.get() }
         fn epoch(&self) -> u64 { self.epoch }
@@ -213,7 +214,7 @@ pub(crate) mod tests {
         s.mounts_changed();
         s
     }
-    fn text(l: &[String]) -> String { l.iter().map(|l| style::strip(l)).collect::<Vec<_>>().join("\n") }
+    pub(crate) fn text(l: &[String]) -> String { l.iter().map(|l| style::strip(l)).collect::<Vec<_>>().join("\n") }
     pub(crate) fn done_well(l: &[String]) { assert!(!l.iter().any(|l| l.starts_with(style::ERR)), "{}", text(l)); }
     /// The call as a program makes it, and all passes until it is answered.
     fn call(s: &mut Session<RamDisk, Quick>, id: u8, a: &[&str]) -> (usize, String) {

@@ -53,6 +53,7 @@ impl Held {
     /// Contents that are no file's, or are to be read with another key than their owner's.
     pub(crate) fn of(ino: u32, node: Inode, key: Option<[u8; 32]>) -> Held { Held { ino, node, key, pieces: vec![0] } }
     pub(crate) fn size(&self) -> u64 { plain_size(&self.node) }
+    pub(crate) fn ino(&self) -> u32 { self.ino }
     pub(crate) fn node(&self) -> &Inode { &self.node }
     fn encrypted(&self) -> bool { self.node.flags & F_ENCRYPTED != 0 }
 }

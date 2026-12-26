@@ -44,10 +44,12 @@ mod repair;
 pub use repair::{LABEL, LABEL_TOP};
 mod sealed;
 mod sharing;
+mod round;
 mod salvage;
 mod upgrade;
 #[cfg(test)]
 mod tests_checked;
+pub use round::{Bad, Round};
 pub use salvage::Salvage;
 pub use upgrade::Summing;
 
@@ -144,6 +146,8 @@ pub trait BlockDevice {
     fn discard(&mut self, _n: u64, _count: u64) -> Result<()> { Err(FsError::Unsupported) }
     /// The drive's own health report (SMART), first line the verdict; None if it gives none.
     fn health(&mut self) -> Option<Vec<String>> { None }
+    /// `read_blocks` from the device itself, whatever a cache in front of it holds; that stays as it is.
+    fn read_from_disk(&mut self, n: u64, buf: &mut [u8]) -> Result<()> { self.read_blocks(n, buf) }
     /// Empties any cache in front of the device (writes are already through); answers the blocks dropped. For
     /// measuring reads from the disk itself.
     fn drop_cache(&mut self) -> usize { 0 }

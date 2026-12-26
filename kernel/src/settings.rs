@@ -67,8 +67,14 @@ pub(crate) fn time_server() -> Option<String> { NETWORK_TIME.load(Ordering::Rela
 static UPDATE_SERVER: crate::klock::Mutex<String> = crate::klock::Mutex::new(String::new());
 pub(crate) fn update_server() -> Option<String> { Some(UPDATE_SERVER.lock().clone()).filter(|s| !s.is_empty()) }
 
+/// Every how many days all files of the system disk are read through; 0: not unasked.
+static FILE_CHECK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+const FILE_CHECKS: [(&str, u32); 3] = [("off", 0), ("weekly", 7), ("monthly", 30)];
+pub(crate) fn file_check() -> u32 { FILE_CHECK.load(Ordering::Relaxed) }
+pub(crate) fn file_check_name() -> &'static str { let d = file_check(); FILE_CHECKS.iter().find(|c| c.1 == d).map_or("off", |c| c.0) }
+
 /// The settings configd keeps for the system, and the longest value.
-pub(crate) const SETTINGS: [&str; 7] = ["hostname", "locale", "timezone", "discoverable", "network-time", "time-server", "update-server"];
+pub(crate) const SETTINGS: [&str; 8] = ["hostname", "locale", "timezone", "discoverable", "network-time", "time-server", "update-server", "file-check"];
 pub(crate) const VALUE_MAX: usize = 96;
 
 /// Takes a setting from configd's `configd: apply <key> <value>` line. configd checked it; it is checked again.
@@ -92,6 +98,7 @@ pub(crate) fn apply_setting(r: &str) {
             let was = core::mem::replace(&mut *TIME_SERVER.lock(), String::from(v));
             !was.is_empty() && was != v
         }
+        "file-check" => match FILE_CHECKS.iter().find(|c| c.0 == v) { Some(&(_, days)) => FILE_CHECK.swap(days, Ordering::Relaxed) != days, None => return },
         "update-server" if v == "none" || (v.len() <= VALUE_MAX && netproto::http::Url::parse(v).is_some()) => {
             let new = String::from(if v == "none" { "" } else { v });
             let was = core::mem::replace(&mut *UPDATE_SERVER.lock(), new.clone());

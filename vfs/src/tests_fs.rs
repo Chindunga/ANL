@@ -11,7 +11,21 @@ use std::vec::Vec;
 
 fn tool(name: &str) -> bool { Command::new("sh").arg("-c").arg(format!("command -v {} >/dev/null", name)).status().map(|s| s.success()).unwrap_or(false) }
 pub(crate) fn tools(t: &[&str]) -> bool { t.iter().all(|t| tool(t)) }
-pub(crate) fn tmp(name: &str) -> String { format!("{}/aurora-fs-{}-{}", std::env::temp_dir().display(), std::process::id(), name) }
+/// A place for a file of this run. All are in one folder; what earlier runs left there goes at the first call.
+pub(crate) fn tmp(name: &str) -> String {
+    static MINE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let mine = MINE.get_or_init(|| {
+        let all = std::env::temp_dir().join("aurora-vfs-tests");
+        for d in std::fs::read_dir(&all).into_iter().flatten().flatten() {
+            let ended = d.file_name().to_str().and_then(|n| n.parse::<u32>().ok()).is_some_and(|pid| std::path::Path::new("/proc/self").exists() && !std::path::Path::new(&format!("/proc/{pid}")).exists());
+            if ended { let _ = std::fs::remove_dir_all(d.path()); }
+        }
+        let mine = all.join(format!("{}", std::process::id()));
+        std::fs::create_dir_all(&mine).unwrap();
+        String::from(mine.to_str().unwrap())
+    });
+    format!("{mine}/{name}")
+}
 pub(crate) fn run(cmd: &str) -> (bool, String) {
     let o = Command::new("sh").arg("-c").arg(cmd).output().unwrap();
     (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))

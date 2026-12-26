@@ -357,7 +357,7 @@ impl Host for Kernel {
         let mut v = alloc::vec![(String::from("hostname"), hostname()), (String::from("locale"), String::from(rtc::locale().tag)), (String::from("timezone"), settings::zone().0),
             (String::from("discoverable"), String::from(if settings::discoverable() { "on" } else { "off" })),
             (String::from("network-time"), String::from(if settings::time_server().is_some() { "on" } else { "off" })), (String::from("time-server"), settings::time_server_name()),
-            (String::from("update-server"), settings::update_server().unwrap_or_else(|| String::from("none")))];
+            (String::from("update-server"), settings::update_server().unwrap_or_else(|| String::from("none"))), (String::from("file-check"), String::from(settings::file_check_name()))];
         // Not settings: what set the clock last, what is wrong with the server, and what others find this computer by.
         if let Some(t) = timeport::set_text() { v.push((String::from("clock-set"), t)); }
         let trouble = timeport::trouble();
