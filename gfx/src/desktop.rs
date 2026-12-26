@@ -1481,6 +1481,8 @@ impl Desktop {
         match self.idx(app) {
             Some(i) => {
                 let was_min = self.wins[i].min;
+                // (The window that has the focus until now: `raise` can't tell it once this one is back.)
+                if let (true, Some(b)) = (was_min, self.wins.iter().rposition(|w| !w.min)) { self.dirty_region(self.win_extent(b)); }
                 self.wins[i].min = false;
                 self.raise(i);
                 if was_min { self.dirty_shelf(); }

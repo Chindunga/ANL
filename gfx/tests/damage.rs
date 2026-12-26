@@ -148,3 +148,28 @@ fn every_changed_pixel_is_reported() {
     }
     assert!(good, "frames left something on the screen");
 }
+
+/// A minimised window that is the last in the order comes back: the one that had the focus until then loses its deeper shadow.
+#[test]
+fn a_window_that_comes_back_takes_the_focus() {
+    let p = &mut Full::default();
+    let mut d = Desktop::new(1280, 800, fonts(), p, Vec::new(), "08:30".into());
+    d.set_verify(true);
+    d.set_outputs(&[Out { w: 640, h: 480, side: Side::Right, of: 0, id: 2, along: 0 }]).expect("fits");
+    d.close(App::Terminal);
+    d.ensure_open(App::Player, p);
+    d.handle(Event::Key(Key::MaximizeWindow), p);
+    d.ensure_open(App::Notes, p);
+    d.render();
+    let r = d.wins.last().unwrap().r;
+    // Its second button puts it on the shelf.
+    d.handle(Event::Pointer { x: (r.x + r.w) as i32 - 80, y: r.y as i32 + 20 }, p);
+    d.handle(Event::Button(true), p);
+    d.handle(Event::Button(false), p);
+    assert!(d.wins.last().unwrap().min && d.wins.last().unwrap().app == App::Notes);
+    for _ in 0..4 { d.render(); d.take_damage(); }
+    d.trace.clear();
+    d.ensure_open(App::Notes, p);
+    d.render();
+    assert!(!d.trace.iter().any(|t| t.contains("changed outside") || t.contains("differ from")), "{:?}", d.trace);
+}

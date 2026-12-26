@@ -414,6 +414,7 @@
 - Disk controllers, network cards and USB controllers that the firmware left running are stopped before the kernel uses any memory. They kept their access until the drivers were set up.
 - Copying a long file, moving one to another disk, making a backup and restoring from one no longer hold up the desktop and other programs. Ctrl-C in the Terminal ends them, and nothing unfinished is left.
 - Files makes folders, renames, copies, cuts, pastes and deletes, from its menus, by keys and by dragging onto a folder or a place at the side. Long work shows how far it is and can be stopped. Nothing is written over, and deleting, which is for good, asks first.
+- Desktop: the shadow of the window behind could stay too dark when a minimised window came back.
 - `drop <folder> all` deletes a folder with everything in it. `drop a b` deleted `a` alone without a word about `b`; now it deletes nothing and says how it is used.
 - Moving something to another disk that may not be deleted where it is made a copy there before it failed. It is refused at once now.
 - For programs (SDK 1.7): `fs::Writer` writes a file of any length in parts; the file is there whole when it is finished, or as it was.
