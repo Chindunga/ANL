@@ -2064,9 +2064,10 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let res = self.fs.root.repair(&c);
                 report(out, String::from("/"), res);
                 for m in self.fs.mounts.iter_mut() {
-                    if m.read_only() { continue; }
-                    let what = format!("{} ({})", m.point(), m.vol.fs_name());
-                    let res = m.vol.repair();
+                    // One that is only read because it is damaged is what this is for.
+                    let (read, what) = (m.read_only(), format!("{} ({})", m.point(), m.vol.fs_name()));
+                    let res = if m.ro { continue } else { m.vol.repair() };
+                    if read && matches!(res, Err(FsError::ReadOnly | FsError::Unsupported)) { continue; }
                     report(out, what, res);
                 }
                 self.index_dirty = true;

@@ -5,7 +5,7 @@
 //! `DAMAGE_RUNS=5000 DAMAGE_KIND=ext4 cargo test -p aurora-vfs damage` for longer.
 use super::*;
 use crate::tests::{have_tools, image};
-use crate::tests_fs::{ext_seed, pattern, sh, testdata, tmp, tools};
+use crate::tests_fs::{E2FSCK, ext_seed, pattern, run, sh, testdata, tmp, tools};
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::cell::{Cell, RefCell};
 extern crate std;
@@ -26,11 +26,12 @@ static COUNTED: Counted = Counted;
 /// More than any of these volumes, of a few MiB each, may need.
 const MEMORY: i64 = 128 << 20;
 
-/// A disk that remembers what was read of it, and ends the test if that goes on for ever.
+/// A disk that remembers what was read of it, and ends the test if that goes on for ever. (A folder that a damaged number
+/// makes as large as the volume is read whole for each file in it: 9 million sectors in all, in the worst case seen.)
 #[derive(Clone)]
 struct Watched { data: Rc<RefCell<Vec<u8>>>, seen: Rc<RefCell<BTreeSet<u64>>>, left: Rc<Cell<u64>>, most: i64 }
 impl Watched {
-    fn new(data: Vec<u8>) -> Watched { Watched { data: Rc::new(RefCell::new(data)), seen: Rc::default(), left: Rc::new(Cell::new(4_000_000)), most: HAS.get() + MEMORY } }
+    fn new(data: Vec<u8>) -> Watched { Watched { data: Rc::new(RefCell::new(data)), seen: Rc::default(), left: Rc::new(Cell::new(16_000_000)), most: HAS.get() + MEMORY } }
 }
 impl Sectors for Watched {
     fn sector_count(&self) -> u64 { (self.data.borrow().len() / SECTOR) as u64 }
@@ -65,12 +66,12 @@ fn look(v: &mut dyn Volume, read: bool) -> usize {
     }
     seen
 }
-fn use_it(v: &mut dyn Volume) {
+/// `judge`: a program that says whether a volume is as it should be, and the disk, for after a repair.
+fn use_it(v: &mut dyn Volume, d: &Watched, judge: Option<&str>) {
     let _ = (v.label(), v.serial(), v.capacity());
     look(v, true);
     let _ = v.check();
-    if v.read_only() { return; }
-    v.set_clock(1_798_000_000, 60);
+    if v.read_only() { mended(v, d, judge); return; }
     let _ = v.make_dir("/new");
     let _ = v.write("/new/a", &pattern(30_000, 3), false);
     let _ = v.write("/new/a", b"more", true);
@@ -81,19 +82,38 @@ fn use_it(v: &mut dyn Volume) {
         else { let _ = v.write(&p, b"other", false); let _ = v.remove(&p); }
     }
     let _ = v.sync();
+    mended(v, d, judge);
+}
+fn mended(v: &mut dyn Volume, d: &Watched, judge: Option<&str>) {
+    let told = v.check();
     if let Ok(fixed) = v.repair() {
         if fixed.iter().any(|l| l.starts_with("NOT REPAIRED")) { return; }
         let left = v.check();
         assert!(left.as_ref().is_ok_and(|l| l.is_empty()), "repaired: {fixed:?}\nand then: {left:?}");
         assert_eq!(v.repair(), Ok(Vec::new()), "repaired: {fixed:?}\nand then again");
+        assert!(judge.is_none() || told.as_ref().is_ok_and(|t| t.len() == fixed.len()), "a check: {told:?}\nrepaired: {fixed:?}");
+        let judged = |v: &mut dyn Volume, when: &str| {
+            let _ = v.sync();
+            let Some(judge) = judge else { return };
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let p = tmp(&format!("judged-{}.img", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+            std::fs::write(&p, &*d.data.borrow()).unwrap();
+            let (ok, out) = run(&format!("{judge} {p}"));
+            let _ = std::fs::remove_file(&p);
+            assert!(ok, "{when}: {out}\nrepaired: {fixed:#?}");
+        };
+        judged(v, "after the repair");
         look(v, true);
+        if v.read_only() { return; }
+        let _ = (v.write("/after.txt", &pattern(9000, 5), false), v.make_dir("/after"), v.write("/after/more", b"more", false), v.remove("/after.txt"));
+        judged(v, "used after the repair");
     }
 }
 
 /// `mend` puts checksums right after the damage, as whoever makes a volume on purpose would.
 /// Returns whether all went well.
 #[must_use]
-fn damage(kind: &str, name: &str, good: Vec<u8>, mend: fn(&mut [u8], &[u8])) -> bool {
+fn damage(kind: &str, name: &str, good: Vec<u8>, mend: fn(&mut [u8], &[u8]), judge: Option<&str>) -> bool {
     if std::env::var("DAMAGE_KIND").is_ok_and(|k| !name.starts_with(&k)) { return true; }
     let runs: u32 = std::env::var("DAMAGE_RUNS").ok().and_then(|n| n.parse().ok()).unwrap_or(60);
     let open = |d: &Watched, ro| open_volumes(d.clone(), kind, ro, &mut Vec::new());
@@ -104,7 +124,8 @@ fn damage(kind: &str, name: &str, good: Vec<u8>, mend: fn(&mut [u8], &[u8])) -> 
     let tables: Vec<u64> = d.seen.borrow().iter().copied().collect();
     let mut found: BTreeMap<String, (u32, u32)> = BTreeMap::new();
     let only = std::env::var("DAMAGE_SEED").ok().and_then(|n| n.parse().ok());
-    for seed in 1..=runs {
+    let from: u32 = std::env::var("DAMAGE_FROM").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+    for seed in from..from + runs {
         if only.is_some_and(|o: u32| o != seed) { continue; }
         let mut x = seed.wrapping_mul(0x9E37_79B9) | 1;
         let mut dice = |n: usize| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x as usize % n };
@@ -130,7 +151,8 @@ fn damage(kind: &str, name: &str, good: Vec<u8>, mend: fn(&mut [u8], &[u8])) -> 
         std::thread::spawn(move || if ended.recv_timeout(std::time::Duration::from_secs(60)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) { let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{what}: it does not come back\n").as_bytes()); std::process::abort(); });
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let d = Watched::new(bytes);
-            for mut v in open(&d, false).unwrap_or_default() { use_it(&mut *v); }
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            for mut v in open(&d, false).unwrap_or_default() { v.set_clock(now, 60); if seed % 2 == 0 { mended(&mut *v, &d, judge); } else { use_it(&mut *v, &d, judge); } }
         }));
         drop(done);
         let took = start.elapsed().as_secs();
@@ -157,7 +179,7 @@ fn damage_to_fat() {
         v.make_dir("/more").unwrap();
         for i in 0..40 { v.write(&format!("/more/a file with a long name {i}.txt"), &pattern(100 * i, 3), false).unwrap(); }
         v.sync().unwrap();
-        good &= damage(&format!("FAT{bits}"), &format!("FAT{bits}"), v.into_device().0, as_it_is);
+        good &= damage(&format!("FAT{bits}"), &format!("FAT{bits}"), v.into_device().0, as_it_is, None);
         let _ = std::fs::remove_file(&p);
     }
     assert!(good, "see above");
@@ -174,7 +196,7 @@ fn damage_to_exfat() {
     for i in 0..60 { v.write(&format!("/more/a file with a long name {i}.txt"), &pattern(100 * i as usize, 3), false).unwrap(); }
     v.sync().unwrap();
     let bytes = d.0.borrow().0.clone();
-    assert!(damage("exFAT", "exFAT", bytes, as_it_is), "see above");
+    assert!(damage("exFAT", "exFAT", bytes, as_it_is, None), "see above");
     let _ = std::fs::remove_file(&p);
 }
 
@@ -182,10 +204,14 @@ fn damage_to_exfat() {
 fn damage_to_ext() {
     if !tools(&["mkfs.ext4", "mkfs.ext3", "mkfs.ext2"]) { return; }
     let (src, mut good) = (ext_seed("damage"), true);
-    for (kind, name, opts) in [("ext4", "ext4", "-b 1024 -O metadata_csum"), ("ext4", "ext4-no-sums", "-b 1024 -O ^metadata_csum,^uninit_bg"), ("ext3", "ext3", "-b 1024"), ("ext2", "ext2", "-b 1024")] {
+    // One with several groups, and so with copies of the superblock and of the list of groups.
+    for (kind, name, mib, opts) in [("ext4", "ext4-plain", 6, "-b 1024 -O metadata_csum -N 512"), ("ext4", "ext4-no-sums", 6, "-b 1024 -O ^metadata_csum,^uninit_bg -N 512"),
+        ("ext4", "ext4-groups", 26, "-b 1024 -O metadata_csum,64bit"), ("ext4", "ext4-old-sums", 26, "-b 1024 -O ^metadata_csum,uninit_bg,^flex_bg,^64bit -I 128 -N 1024"),
+        ("ext4", "ext4-orphans", 9, "-b 2048 -O metadata_csum,orphan_file"), ("ext4", "ext4-wide", 12, "-b 4096 -O metadata_csum,^resize_inode"),
+        ("ext3", "ext3", 6, "-b 1024 -N 512"), ("ext2", "ext2", 6, "-b 1024 -N 512")] {
         let p = tmp(&format!("damage-{name}.img"));
-        sh(&format!("rm -f {p}; truncate -s 6M {p} && mkfs.{kind} -q -F {opts} -N 512 {} -d {src} {p}", if kind == "ext2" { "" } else { "-J size=1" }));
-        good &= damage(kind, name, std::fs::read(&p).unwrap(), as_it_is);
+        sh(&format!("rm -f {p}; truncate -s {mib}M {p} && mkfs.{kind} -q -F {opts} {} -d {src} {p}", match (kind, name) { ("ext2", _) => "", (_, "ext4-wide") => "-J size=4", (_, "ext4-orphans") => "-J size=2", _ => "-J size=1" }));
+        good &= damage(kind, name, std::fs::read(&p).unwrap(), as_it_is, Some(E2FSCK));
         let _ = std::fs::remove_file(&p);
     }
     let _ = std::fs::remove_dir_all(&src);
@@ -202,13 +228,13 @@ fn volume(name: &str) -> Vec<u8> {
 #[test]
 fn damage_to_formats_that_are_read() {
     if !tools(&["gunzip"]) { return; }
-    let mut good = damage("NTFS", "NTFS", volume("ntfs"), as_it_is);
-    good &= damage("ISO 9660", "ISO", volume("iso9660"), as_it_is);
+    let mut good = damage("NTFS", "NTFS", volume("ntfs"), as_it_is, None);
+    good &= damage("ISO 9660", "ISO", volume("iso9660"), as_it_is, None);
     good &= damage("APFS", "APFS", volume("apfs"), |bytes, good| {
         for (b, g) in bytes.chunks_exact_mut(4096).zip(good.chunks_exact(4096)) {
             if b != g && g[..8] == apfs::fletcher64(g).to_le_bytes() { let sum = apfs::fletcher64(b); b[..8].copy_from_slice(&sum.to_le_bytes()); }
         }
-    });
+    }, None);
     assert!(good, "see above");
 }
 
@@ -218,5 +244,5 @@ fn damage_to_aurafs() {
     fs.provision_dir("/home", ADMIN_UID, Sphere::System).unwrap();
     fs.provision_dir("/home/files", ADMIN_UID, Sphere::Public).unwrap();
     for i in 0..60 { fs.write_file(&Cred::KERNEL, &format!("/home/files/a file with a long name {i}.txt"), &pattern(200 * i as usize, 3), false).unwrap(); }
-    assert!(damage("AuraFS", "AuraFS", fs.into_device().into_bytes(), as_it_is), "see above");
+    assert!(damage("AuraFS", "AuraFS", fs.into_device().into_bytes(), as_it_is, None), "see above");
 }

@@ -540,7 +540,7 @@ Real QEMU captures from boot 7:
 [`check` and `disk` covering both volumes](docs/screenshots/qemu-29-volumes.png).
 
 More checks, added with the readers and writers above:
-- `cargo test -p aurora-vfs` (46 tests): ext4 images made by `mkfs.ext4`
+- `cargo test -p aurora-vfs` (58 tests): ext4 images made by `mkfs.ext4`
   (default and 1 KiB blocks without checksums) are edited by AuroraOS and
   then pass `e2fsck -fn`, with `debugfs` reading the changes; exFAT images
   made by `mkfs.exfat` pass `fsck.exfat` after edits; NTFS images made by
@@ -548,7 +548,9 @@ More checks, added with the readers and writers above:
   by `mkapfs` are read; and images made on other systems (the dfVFS test set:
   APFS from macOS, ext4, NTFS, ISO 9660) are read file for file. Changes on
   FAT, exFAT and ext4 are cut off after every single write, as a power cut
-  would: each file is then the old one or the new one.
+  would: each file is then the old one or the new one. exFAT and ext4
+  volumes are damaged in chosen and random ways and repaired; `fsck.exfat`
+  and `e2fsck` find nothing afterwards.
 - Boot 8 of `qemu-test.py`: ext4 (SATA), NTFS (SATA) and exFAT (USB stick)
   volumes made on the host are mounted; ext4 and exFAT are written, a folder
   moves from ext4 to the stick, then a USB stick holding an ISO 9660 image is

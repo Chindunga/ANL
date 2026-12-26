@@ -955,6 +955,11 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   a person would, and allows neither a stop, nor reading without end, nor too much memory; what says it is repaired has to be clean
   for a check. It found more than ten faults, in all formats but ISO 9660 (finding 22 of [SECURITY-REVIEW.md](SECURITY-REVIEW.md)); the `fs_image` fuzz target has the same
   rule for repairs now.
+- **Repair of ext4 (2026-12-26).** `check repair` repairs ext4 as well (`vfs/src/ext/repair.rs`), and the check of ext2, ext3 and
+  ext4 now covers all that `e2fsck` looks at; before, it added up checksums and free counts. A damaged superblock, group list or
+  journal no longer keeps a volume from being opened: it is read-only until it is repaired. Host tests damage volumes of eight
+  kinds at random, repair and use them, and `e2fsck` judges each twice (32,000 volumes with 1.47.2). The `storage` suite does
+  it to a USB stick.
 - **The name on the network (2026-12-25).** `discoverable` is a setting of configd's, off at first. With it on, the
   kernel gives netd the name (`OP_NAME`) and opens UDP port 5353 in the firewall. netd tells the DHCP server and keeps
   `<name>.local` with `netproto::mdns` (10 host tests, one with several machines on one link; the `dns` fuzz target).

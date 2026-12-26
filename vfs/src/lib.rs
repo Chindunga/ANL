@@ -303,6 +303,10 @@ pub fn slug(label: &str, fallback: &str) -> String {
     if s.is_empty() { fallback.to_ascii_lowercase() } else { s }
 }
 
+/// Bytes that a check of a volume of `sectors` sectors may need for its maps, beyond what every volume may have: a bit for
+/// each block, and three bytes for each file there can be, up to 256 MiB (some 2 TB with 4 KiB blocks).
+pub fn check_memory(sectors: u64) -> u64 { (sectors / 16).min(256 << 20) }
+
 /// File systems AuroraOS can open, as named by [`part::identify`].
 pub fn readable(kind: &str) -> bool {
     matches!(kind, "FAT12" | "FAT16" | "FAT32" | "exFAT" | "ext2" | "ext3" | "ext4" | "NTFS" | "APFS" | "ISO 9660" | "AuraFS")

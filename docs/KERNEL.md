@@ -592,12 +592,12 @@ Shell commands (repair, trim and the encrypted-disk commands need the admin):
 | AuraFS | inode checksums, folder links, extents against the bitmap |
 | FAT12/16/32 | cluster chains, cross-links, lost clusters, free count |
 | exFAT | boot sectors and their copy, every entry, cluster chains, the bitmap against what is in use, the table of capital letters |
-| ext2/3/4 | the checksums and the free counts |
+| ext2/3/4 | the superblock, the group list and their copies, the journal, every inode and its blocks, the maps against what is in use, folders with their index, the tree and the numbers of names; checksums. Volumes with features Aurora does not write (bigalloc, encryption, quotas and others): checksums and free counts |
 | NTFS | record fixups, index entries against records, data runs inside the volume and marked in `$Bitmap`, `$MFTMirr` against `$MFT` |
 | APFS | node checksums, object-map lookups, folder entries against inodes, extents inside the container |
 | ISO 9660 | the volume fits the device, directory records are well formed, extents inside the volume, no folder loops |
 
-**Repair.** `check repair` covers AuraFS (v1 to v3), FAT and exFAT. What was repaired is clean for a check and for a second repair; what cannot be is said as "NOT REPAIRED".
+**Repair.** `check repair` covers AuraFS (v1 to v3), FAT, exFAT and ext4. What was repaired is clean for a check and for a second repair; what cannot be is said as "NOT REPAIRED".
 - AuraFS repairs are one journaled change:
   - folder entries naming a free, unreadable or already linked inode are removed;
   - inodes in no folder go to `/lost+found/inode-N`;
@@ -616,6 +616,17 @@ Shell commands (repair, trim and the encrypted-disk commands need the admin):
   - in a damaged entry, the kinds and the number of its parts are put back where its checksum proves them;
   - names that cannot be, or that are there twice, get another; parts that belong to nothing are removed;
   - clusters in use are marked so first, and only then are the lost ones freed; clusters marked bad stay as they are.
+- ext4 repair (`vfs/src/ext/repair.rs`) follows `e2fsck`:
+  - the superblock and the list of groups come back from a copy; a journal that cannot be read is made empty, and its inode comes back from the superblock;
+  - an inode that is not what its checksum says keeps what can be told of it: its kind, its size and the blocks that are surely its own;
+  - a block that two files name is copied for the second;
+  - of a damaged folder what can be read is kept, and a damaged index is dropped (the folder is then read from end to end);
+  - what no folder names comes to `/lost+found/#N`; a folder inside itself is taken out and comes there too;
+  - the maps of blocks and inodes, all counts and the numbers of names are made to agree.
+
+A check of an ext4 volume is a repair whose changes stay in memory, so both say the same. A volume whose superblock, group list or
+journal is damaged is mounted read-only and says so; after `check repair` it can be written at once. A repair may take 30 minutes
+before the kernel ends its `fsd`, any other request 5.
 
 The other formats answer that they have a check but no repair.
 
@@ -645,7 +656,8 @@ Limits:
 - A drive that was in a slot at boot cannot be ejected while running.
 - A hot-plugged drive is not used as swap.
 - An NVMe controller's queue memory is not returned when its drive leaves.
-- Repair covers AuraFS, FAT and exFAT. ext volumes need `e2fsck` on another system.
+- Repair covers AuraFS, FAT, exFAT and ext4. ext2, ext3, NTFS and ext4 with features Aurora does not write need another system (`e2fsck`, `chkdsk`).
+- The check of an ext volume keeps its maps in memory, up to 280 MiB. Above some 2 TB (4 KiB blocks) it can say "too large".
 - An AuraFS volume whose bitmap misses a live block refuses to mount, and there is no offline repair for it yet.
 - SMART self-tests are not started, and health is not watched in the background.
 
@@ -654,7 +666,8 @@ Tested in QEMU:
   - SMART on SATA and NVMe;
   - `disk trim` on a disk opened with `discard=unmap`: the host image shrank from 2132 to 1108 KiB;
   - a damaged FAT32 volume found by `check` and fixed by `check repair`, after which `fsck.fat` finds nothing;
-  - an exFAT stick written, pulled out, damaged on the host, put in again and repaired: its files read as before, and `fsck.exfat` finds nothing.
+  - an exFAT stick written, pulled out, damaged on the host, put in again and repaired: its files read as before, and `fsck.exfat` finds nothing;
+  - the same with ext4: read-only until the repair, written after it, and `e2fsck` finds nothing.
 - `sasbay`: a disk on QEMU's MegaRAID SAS controller was served at boot. Another disk was plugged in twice with `device_add scsi-hd`: devd chose `sas-disk` each time and the disk was mounted and written. It was ejected and pulled in one round, and pulled while still mounted in the other. The files were on the images afterwards, and `fsck.fat` was clean. Then a MegaRAID card was put into a PCIe hot-plug slot, with a disk added to it after
 it came up (`sasb4`, mounted and written), and ejected with its disk. An AHCI card followed in the same slot
 and was ejected.
@@ -1057,7 +1070,7 @@ uid 904 (`fs`), with the filter console + memory + messages, and sends `MSG_STAR
 read-only flag, the volume index (an APFS container has several) and the format. `fsd` maps a control block
 (`abi/fsipc.rs`) and three buffers (128 KiB of sectors, 256 KiB for a request, 256 KiB for an answer), prints
 `fsd: ctl 0x...` and mounts the volume. Its heap grows 2 MiB at a time, up to 64 MiB (`GrowHeap`), so an idle
-`fsd` costs well under 2 MiB.
+`fsd` costs well under 2 MiB. On a large volume it may have up to 256 MiB more, for the maps of a check (`vfs::check_memory`).
 
 `fsd` has no device. Each transfer it needs (read, write, flush or discard of up to 256 sectors) goes into the
 control block; the kernel, waiting for `fsd` anyway, checks that it lies inside the partition and is not a

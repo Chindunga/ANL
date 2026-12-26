@@ -105,6 +105,8 @@ fn iso9660_rock_ridge_and_joliet_from_xorriso() {
 
 // ---------------------------------------------------------------- ext2/3/4
 
+/// Judges an ext volume, whatever this machine's clock is.
+pub(crate) const E2FSCK: &str = "printf '[options]\nbroken_system_clock=1\n' > /tmp/aurora-e2fsck.conf; E2FSCK_CONFIG=/tmp/aurora-e2fsck.conf e2fsck -fn";
 pub(crate) fn ext_seed(tag: &str) -> String {
     let src = tmp(&format!("extsrc-{}", tag));
     let _ = std::fs::remove_dir_all(&src);

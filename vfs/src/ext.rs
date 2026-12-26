@@ -16,7 +16,11 @@
 //! record, so after a power cut it is there as a whole or not at all, and a
 //! volume that Linux or Aurora was cut off from is put right at the mount.
 //! A volume without a journal is written in an order that keeps each file
-//! whole. Limits, refused cleanly:
+//! whole.
+//!
+//! Damage: what of the superblock, the group descriptors and the journal is
+//! damaged is found at the mount; a copy is used, and the volume is only
+//! read until it is repaired (ext/repair.rs). Limits, refused cleanly:
 //! * A journal on another disk, or with fast commits still in it.
 //! * Adding a name to a hashed (htree) folder turns that folder back into a
 //!   plain linear one first; Linux and `e2fsck` both accept this.
@@ -31,11 +35,15 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+mod repair;
+
 const ROOT: u32 = 2;
 const S_IFMT: u16 = 0xF000;
 const S_IFDIR: u16 = 0x4000;
 const S_IFREG: u16 = 0x8000;
 const S_IFLNK: u16 = 0xA000;
+/// What a block of extended attributes begins with.
+const ATTRS: u32 = 0xEA02_0000;
 const FL_INDEX: u32 = 0x1000;
 const FL_EXTENTS: u32 = 0x80000;
 const FL_HUGE: u32 = 0x40000;
@@ -45,6 +53,9 @@ const MAX_LEN: u64 = 32768;
 
 // feature bits
 const C_HAS_JOURNAL: u32 = 0x4;
+const C_SPARSE_2: u32 = 0x200;
+/// Those there are at all.
+const C_KNOWN: u32 = 0x1E3F;
 const C_ORPHAN_FILE: u32 = 0x1000;
 const I_FILETYPE: u32 = 0x2;
 const I_RECOVER: u32 = 0x4;
@@ -77,6 +88,12 @@ const WRITE_RO: u32 = R_SPARSE | R_LARGE_FILE | R_BTREE_DIR | R_HUGE_FILE | R_GD
 // group flags
 const BG_INODE_UNINIT: u16 = 0x1;
 const BG_BLOCK_UNINIT: u16 = 0x2;
+// what is known at the mount to be damaged
+const HURT_SUPER: &str = "the superblock is damaged";
+const HURT_GROUPS: &str = "the list of block groups is damaged";
+const HURT_JOURNAL: &str = "the journal is damaged";
+const HURT_ERRORS: &str = "the journal says that the volume has errors";
+const HURT_ORPHANS: &str = "files that were being deleted are damaged";
 
 /// Whether `n` is 0, 1 or a power of 3, 5 or 7 (sparse_super backups).
 fn sparse_group(n: u32) -> bool {
@@ -98,6 +115,9 @@ impl Inode {
     fn set_links(&mut self, n: u16) { put16(&mut self.raw, 0x1A, n); }
     fn flags(&self) -> u32 { le32(&self.raw, 0x20) }
     fn generation(&self) -> u32 { le32(&self.raw, 0x64) }
+    fn owner(&self) -> (u16, u16) { (le16(&self.raw, 2), le16(&self.raw, 0x18)) }
+    /// Whether nothing was ever stored here: there are dates at most.
+    fn is_blank(&self) -> bool { self.mode() == 0 && self.owner() == (0, 0) && self.raw[4..8].iter().chain(&self.raw[0x1A..0x24]).chain(&self.raw[0x28..0x64]).chain(&self.raw[0x68..0x78]).all(|&b| b == 0) }
     fn iblock(&self) -> &[u8] { &self.raw[0x28..0x28 + 60] }
 }
 
@@ -132,6 +152,13 @@ pub struct Ext<S: Sectors> {
     log: Option<Journal>,
     /// On a volume that is only read and whose journal was not empty: the blocks to read from there instead.
     in_log: BTreeMap<u64, (u64, bool)>,
+    /// What the mount found damaged, and what a repair does about it. The volume is only read until then.
+    hurt: Vec<(&'static str, &'static str)>,
+    /// The groups whose descriptor comes from a copy, which says where everything is but not what is used.
+    regained: BTreeSet<u32>,
+    /// The volume is being checked or repaired; `dry`: nothing may be written.
+    mending: bool,
+    dry: bool,
     /// The change being made: its blocks of metadata, and the group descriptors and the superblock as they were.
     changed: BTreeMap<u64, Vec<u8>>,
     old_groups: BTreeMap<u32, Vec<u8>>,
@@ -142,7 +169,7 @@ impl<S: Sectors> Ext<S> {
     pub fn mount(dev: S, want_ro: bool) -> Result<Self> {
         let mut fs = Ext { dev, bs: 1024, sb: Vec::new(), gdt: Vec::new(), groups: 0, bpg: 0, ipg: 0, isz: 0, dsz: 0, first_data: 0, blocks: 0,
             compat: 0, incompat: 0, ro_compat: 0, seed: 0, name: "", ro: want_ro, why_ro: "", clock: 0, want_ro, stale: false, log: None,
-            in_log: BTreeMap::new(), changed: BTreeMap::new(), old_groups: BTreeMap::new(), old_sb: None };
+            in_log: BTreeMap::new(), hurt: Vec::new(), regained: BTreeSet::new(), mending: false, dry: false, changed: BTreeMap::new(), old_groups: BTreeMap::new(), old_sb: None };
         fs.load()?;
         Ok(fs)
     }
@@ -152,13 +179,9 @@ impl<S: Sectors> Ext<S> {
         self.log = None;
         self.in_log.clear();
         self.forget();
-        self.sb = read_at(&mut self.dev, 1024, 1024)?;
-        self.read_super()?;
-        self.read_groups()?;
-        // A cut between the two sectors of the superblock leaves one that does not add up. The group descriptors have
-        // checksums of their own, made from what the superblock says: if all of them hold, only the counts can be wrong.
-        let torn = !self.super_holds();
-        if torn && !self.geometry_holds() { return Err(FsError::Corrupt); }
+        self.hurt.clear();
+        let sb = read_at(&mut self.dev, 1024, 1024)?;
+        self.read_head(sb)?;
         self.ro = true;
         self.why_ro = if self.want_ro { "mounted read-only" }
             else if self.incompat & I_EXTENTS == 0 { "ext2/ext3 volumes are read-only in AuroraOS" }
@@ -167,18 +190,96 @@ impl<S: Sectors> Ext<S> {
             else { "" };
         if self.compat & C_HAS_JOURNAL != 0 { self.open_log()?; }
         let wrong = self.recount();
-        if self.why_ro.is_empty() {
+        if self.why_ro.is_empty() && self.hurt.is_empty() {
             self.ro = false;
             if wrong { self.old_sb = Some(self.sb.clone()); }
             if self.change(|fs| fs.settle()).is_err() {
-                (self.ro, self.why_ro) = (true, "files that were deleted while in use are still to be cleaned up (mount it on Linux once)");
+                self.ro = true;
+                self.hurt.push((HURT_ORPHANS, "cleared"));
             }
         }
+        if self.why_ro.is_empty() && !self.hurt.is_empty() { self.why_ro = "it is damaged (an administrator can repair it with \"check repair\")"; }
         self.stale = false;
         // Nothing of what the mount itself wrote is left open.
         if self.log.as_ref().is_some_and(|l| l.live) { self.sync()?; }
         Ok(())
     }
+
+    /// Takes over the superblock `sb` and reads the list of groups. Where one is damaged its copy is used.
+    fn read_head(&mut self, sb: Vec<u8>) -> Result<()> {
+        if le16(&sb, 56) != 0xEF53 { return Err(FsError::BadMagic); }
+        let fresh = |fs: &mut Self| { fs.hurt.retain(|h| h.0 != HURT_SUPER && h.0 != HURT_GROUPS); fs.regained.clear(); };
+        fresh(self);
+        let summed = le32(&sb, 100) & R_METADATA_CSUM != 0;
+        // Without a checksum, damage shows in what does not fit the rest.
+        let holds = if summed { Self::sum_holds(&sb) } else { Self::fitting(&sb).is_none() };
+        self.sb = sb;
+        match self.read_super() {
+            Ok(()) if holds => return self.read_groups(),
+            // A cut between the two sectors of the superblock leaves one that does not add up. The group descriptors have
+            // checksums of their own, made from what the superblock says: if all of them hold, only the counts can be wrong.
+            Ok(()) => if summed && Self::fitting(&self.sb).is_none() && self.read_groups().is_ok() && self.regained.is_empty() && self.geometry_holds() { return Ok(()); },
+            Err(FsError::Unsupported) if holds => return Err(FsError::Unsupported),
+            Err(_) => {}
+        }
+        let own = self.sb.clone();
+        for bs in (0..7).map(|i| 1024u64 << i) {
+            let at = (bs * 8 + (bs == 1024) as u64) * bs;
+            if at + 1024 > self.dev.sector_count() * 512 { break; }
+            let mut copy = read_at(&mut self.dev, at, 1024)?;
+            if le16(&copy, 56) != 0xEF53 || le16(&copy, 0x5A) != 1 || !Self::sum_holds(&copy) { continue; }
+            // It does not say whether the volume was in use.
+            put16(&mut copy, 0x5A, 0);
+            if le32(&copy, 92) & C_HAS_JOURNAL != 0 { let f = le32(&copy, 96) | I_RECOVER; put32(&mut copy, 96, f); }
+            if le32(&copy, 92) & C_ORPHAN_FILE != 0 { let f = le32(&copy, 100) | R_ORPHANS; put32(&mut copy, 100, f); }
+            self.sb = copy;
+            fresh(self);
+            if self.read_super().is_ok() && self.bs == bs && self.bpg as u64 == bs * 8 && self.read_groups().is_ok() {
+                self.hurt.insert(0, (HURT_SUPER, "taken from its copy"));
+                return Ok(());
+            }
+        }
+        // No copy: then with what can be told from the rest. If the groups are where it says, it is right in what matters.
+        self.sb = Self::fitting(&own).unwrap_or(own);
+        fresh(self);
+        self.read_super()?;
+        self.read_groups()?;
+        self.hurt.insert(0, (HURT_SUPER, "put right as far as the rest tells"));
+        Ok(())
+    }
+    /// A superblock with all that follows from the rest of it put right; None if it is right.
+    fn fitting(sb: &[u8]) -> Option<Vec<u8>> {
+        let (mut b, compat, incompat, ro_compat) = (sb.to_vec(), le32(sb, 92), le32(sb, 96), le32(sb, 100));
+        if incompat & !(WRITE_INCOMPAT | I_RECOVER) != 0 || ro_compat & !(WRITE_RO | R_ORPHANS) != 0 || compat & C_SPARSE_2 != 0 { return None; }
+        let isz = le16(sb, 88);
+        if le32(sb, 76) == 0 && (compat | incompat | ro_compat) != 0 && isz >= 128 && isz.is_power_of_two() { put32(&mut b, 76, 1); }
+        if le32(sb, 76) > 1 { put32(&mut b, 76, 1); }
+        if ro_compat & R_METADATA_CSUM != 0 { b[0x175] = 1; }
+        let new = le32(&b, 76) != 0;
+        // Blocks are clusters here.
+        put32(&mut b, 28, le32(sb, 24));
+        put32(&mut b, 36, le32(sb, 32));
+        put32(&mut b, 20, (le32(sb, 24) == 0) as u32);
+        let blocks = le32(sb, 4) as u64 | if incompat & I_64BIT != 0 { (le32(sb, 0x150) as u64) << 32 } else { 0 };
+        let kept = le32(sb, 8) as u64 | if incompat & I_64BIT != 0 { (le32(sb, 0x154) as u64) << 32 } else { 0 };
+        if kept > blocks / 2 { put32(&mut b, 8, (blocks / 20) as u32); put32(&mut b, 0x154, (blocks / 20 >> 32) as u32); }
+        if new {
+            // `mkfs` makes no others.
+            put32(&mut b, 84, 11);
+            for o in [0x15C, 0x15E] { let v = le16(sb, o); if isz > 128 && v != 0 && (v < 4 || v > isz - 128 || v % 4 != 0) { put16(&mut b, o, 32.min(isz - 128)); } }
+            if sb[0x174] > 31 { b[0x174] = 4; }
+        }
+        // The journal is inode 8, or on another disk.
+        let (inode, elsewhere) = (le32(sb, 0xE0), le32(sb, 0xE4) != 0 && sb[0xD0..0xE0].iter().any(|&b| b != 0));
+        let mut c = compat & C_KNOWN;
+        if inode != 0 || c & C_HAS_JOURNAL != 0 && !elsewhere { c |= C_HAS_JOURNAL; put32(&mut b, 0xE0, 8); }
+        if c & C_HAS_JOURNAL == 0 { put32(&mut b, 96, incompat & !I_RECOVER); }
+        c = if le32(sb, 0x280) != 0 { c | C_ORPHAN_FILE } else { c & !C_ORPHAN_FILE };
+        if c & C_ORPHAN_FILE == 0 { put32(&mut b, 100, ro_compat & !R_ORPHANS); }
+        put32(&mut b, 92, c);
+        (b != sb).then_some(b)
+    }
+    fn sum_holds(sb: &[u8]) -> bool { le32(sb, 100) & R_METADATA_CSUM == 0 || crc32c(!0, &sb[..0x3FC]) == le32(sb, 0x3FC) }
 
     /// Takes over what the superblock in `self.sb` says of the volume.
     fn read_super(&mut self) -> Result<()> {
@@ -193,11 +294,12 @@ impl<S: Sectors> Ext<S> {
         let blocks = le32(sb, 4) as u64 | if incompat & I_64BIT != 0 { (le32(sb, 0x150) as u64) << 32 } else { 0 };
         let first_data = le32(sb, 20) as u64;
         if bpg == 0 || ipg == 0 || blocks <= first_data { return Err(FsError::Corrupt); }
+        if !isz.is_power_of_two() || !dsz.is_power_of_two() || incompat & I_64BIT != 0 && (dsz < 64 || incompat & I_EXTENTS == 0) || le16(sb, 0xCE) as u64 > bs / 4 { return Err(FsError::Corrupt); }
         // An inode and a group descriptor each fit in a block, and so do a group's bitmaps.
         if isz < 128 || isz as u64 > bs || dsz as u64 > bs || ipg as u64 > bs * 8 || bpg as u64 > bs * 8 && ro_compat & R_BIGALLOC == 0 { return Err(FsError::Corrupt); }
         if blocks.checked_mul(bs).is_none_or(|n| n > self.dev.sector_count() * 512) { return Err(FsError::Corrupt); }
         let groups = u32::try_from((blocks - first_data).div_ceil(bpg as u64)).map_err(|_| FsError::Corrupt)?;
-        if ipg.checked_mul(groups).is_none() { return Err(FsError::Corrupt); }
+        if ipg.checked_mul(groups) != Some(le32(sb, 0)) || ipg % 8 != 0 || bpg % 8 != 0 { return Err(FsError::Corrupt); }
         self.seed = if incompat & I_CSUM_SEED != 0 { le32(sb, 0x270) } else { crc32c(!0, &sb[104..120]) };
         self.name = if incompat & (I_EXTENTS | I_64BIT | I_FLEX_BG) != 0 || ro_compat & (R_HUGE_FILE | R_METADATA_CSUM | R_EXTRA_ISIZE) != 0 { "ext4" }
             else if compat & C_HAS_JOURNAL != 0 { "ext3" } else { "ext2" };
@@ -206,25 +308,69 @@ impl<S: Sectors> Ext<S> {
         Ok(())
     }
     fn super_sum(&self) -> u32 { crc32c(!0, &self.sb[..0x3FC]) }
-    fn super_holds(&self) -> bool { !self.csum() || self.super_sum() == le32(&self.sb, 0x3FC) }
+    fn super_holds(&self) -> bool { Self::sum_holds(&self.sb) }
 
-    fn read_groups(&mut self) -> Result<()> {
+    /// The list of groups as group `of` has it: 0 has the one that counts, others may have a copy.
+    fn group_list(&mut self, of: u32) -> Result<Vec<u8>> {
         let per = (self.bs as usize / self.dsz) as u32;
         let nblk = self.groups.div_ceil(per);
         let first_meta = if self.incompat & I_META_BG != 0 { le32(&self.sb, 0x104) } else { u32::MAX };
         let mut gdt = Vec::with_capacity(held(&self.dev, nblk as u64 * self.bs)?);
         for i in 0..nblk {
-            let at = if i < first_meta { self.first_data + 1 + i as u64 } else {
+            let at = if i < first_meta { self.group_first(of) + 1 + i as u64 } else {
                 let g = i * per;
                 self.group_first(g) + self.has_super(g) as u64
             };
             gdt.extend(self.block(at)?);
         }
-        self.gdt = gdt;
-        // The bitmaps and the inodes of every group are on the volume.
+        Ok(gdt)
+    }
+    fn read_groups(&mut self) -> Result<()> {
+        self.gdt = self.group_list(0)?;
+        if self.incompat & I_META_BG != 0 || !self.known() { return if (0..self.groups).all(|g| self.places_on(g)) { Ok(()) } else { Err(FsError::Corrupt) }; }
+        if (0..self.groups).all(|g| self.group_holds(g)) && self.apart() { return Ok(()); }
+        for of in (1..self.groups).filter(|&g| self.has_super(g)).take(8).collect::<Vec<_>>() {
+            let Ok(copy) = self.group_list(of) else { continue };
+            // Without checksums it cannot be said which of those that are in each other's way are wrong.
+            let all = (0..self.groups).all(|g| self.group_holds(g));
+            for g in 0..self.groups {
+                let o = g as usize * self.dsz;
+                if !all && self.group_holds(g) || all && self.gdt[o..o + 12] == copy[o..o + 12] { continue; }
+                let was = self.gdt[o..o + self.dsz].to_vec();
+                self.gdt[o..o + self.dsz].copy_from_slice(&copy[o..o + self.dsz]);
+                if !self.group_holds(g) { self.gdt[o..o + self.dsz].copy_from_slice(&was); continue; }
+                let f = self.gflags(g) & !(BG_INODE_UNINIT | BG_BLOCK_UNINIT);
+                put16(&mut self.gdt, o + 0x12, f);
+                put16(&mut self.gdt, o + 0x1C, 0);
+                if self.dsz >= 64 { put16(&mut self.gdt, o + 0x32, 0); }
+                self.stamp_group(g);
+                self.regained.insert(g);
+            }
+            if (0..self.groups).all(|g| self.group_holds(g)) && self.apart() {
+                self.hurt.push((HURT_GROUPS, "taken from its copy"));
+                return Ok(());
+            }
+        }
+        Err(FsError::Corrupt)
+    }
+    fn stamp_group(&mut self, g: u32) {
+        if self.ro_compat & (R_GDT_CSUM | R_METADATA_CSUM) != 0 { let c = self.gd_checksum(g); let o = g as usize * self.dsz; put16(&mut self.gdt, o + 0x1E, c); }
+    }
+    /// Whether the bitmaps and the inodes of a group are on the volume.
+    fn places_on(&self, g: u32) -> bool {
         let table = (self.ipg as u64 * self.isz as u64).div_ceil(self.bs);
         let on = |at: u64, n: u64| at > self.first_data && at.checked_add(n).is_some_and(|e| e <= self.blocks);
-        if (0..self.groups).all(|g| on(self.block_bitmap(g), 1) && on(self.inode_bitmap(g), 1) && on(self.inode_table(g), table)) { Ok(()) } else { Err(FsError::Corrupt) }
+        on(self.block_bitmap(g), 1) && on(self.inode_bitmap(g), 1) && on(self.inode_table(g), table)
+    }
+    fn group_holds(&self, g: u32) -> bool {
+        self.places_on(g) && (self.ro_compat & (R_GDT_CSUM | R_METADATA_CSUM) == 0 || self.gd_checksum(g) == le16(self.gd(g), 0x1E))
+    }
+    /// Whether no two groups have their bitmaps or inodes at the same place.
+    fn apart(&self) -> bool {
+        let table = (self.ipg as u64 * self.isz as u64).div_ceil(self.bs);
+        let mut v: Vec<(u64, u64)> = (0..self.groups).flat_map(|g| [(self.block_bitmap(g), 1), (self.inode_bitmap(g), 1), (self.inode_table(g), table)]).collect();
+        v.sort_unstable();
+        v.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0)
     }
 
     /// Whether every group descriptor's checksum holds, and the copy of the superblock in the next group, if there is a
@@ -237,7 +383,7 @@ impl<S: Sectors> Ext<S> {
         if le16(&copy, 56) != 0xEF53 || crc32c(!0, &copy[..0x3FC]) != le32(&copy, 0x3FC) { return true; }
         let same = |o: usize, but: u32| le32(&copy, o) & !but == le32(&self.sb, o) & !but;
         [0, 4, 20, 24, 32, 40, 76, 92, 104, 108, 112, 116, 0xE0, 0x150].iter().all(|&o| same(o, 0)) && same(96, I_RECOVER) && same(100, R_ORPHANS)
-            && le16(&copy, 88) == le16(&self.sb, 88) && le16(&copy, 254) == le16(&self.sb, 254)
+            && [88, 0xCE].iter().all(|&o| le16(&copy, o) == le16(&self.sb, o)) && le16(&copy, 254) == le16(&self.sb, 254)
     }
     /// Counts what is free from the group descriptors: Linux brings the counts in the superblock up to date only when it
     /// is done with a volume. Returns whether they were wrong, or the superblock's checksum was.
@@ -259,14 +405,16 @@ impl<S: Sectors> Ext<S> {
         let inum = le32(&self.sb, 0xE0);
         let give_up = |fs: &mut Self, why| { if fs.why_ro.is_empty() { fs.why_ro = why; } };
         if inum == 0 { give_up(self, "its journal is on another disk"); return Ok(()); }
-        let n = self.inode(inum)?;
-        let runs: Vec<_> = self.map(&n)?.into_iter().filter(|r| r.3 && r.1.checked_add(r.2).is_some_and(|e| e <= self.blocks)).map(|r| (r.0, r.1, r.2)).collect();
-        let Some(&(0, at, _)) = runs.first() else { give_up(self, "its journal is damaged (check it on Linux)"); return Ok(()) };
+        let runs = self.inode(inum).and_then(|n| if self.inode_holds(&n) { self.map(&n) } else { Err(FsError::Corrupt) }).unwrap_or_default();
+        let runs: Vec<_> = runs.into_iter().filter(|r| r.3 && r.1.checked_add(r.2).is_some_and(|e| e <= self.blocks)).map(|r| (r.0, r.1, r.2)).collect();
+        let damaged = |fs: &mut Self| if fs.known() { fs.hurt.push((HURT_JOURNAL, "made empty")); } else { give_up(fs, jbd2::DAMAGED); };
+        let Some(&(0, at, _)) = runs.first() else { damaged(self); return Ok(()) };
         let sb = read_at(&mut self.dev, at * self.bs, jbd2::SUPER)?;
-        let mut log = match Journal::open(sb, self.bs, runs) { Ok(l) => l, Err(why) => { give_up(self, why); return Ok(()) } };
-        let found = match log.scan(self.blocks, &mut |b| self.block(b))? { Ok(f) => f, Err(why) => { give_up(self, why); return Ok(()) } };
+        let mut log = match Journal::open(sb, self.bs, runs) { Ok(l) => l, Err(jbd2::DAMAGED) => { damaged(self); return Ok(()) } Err(why) => { give_up(self, why); return Ok(()) } };
+        let found = log.scan(self.blocks, &mut |b| self.block(b))?;
         let marked = self.incompat & I_RECOVER != 0;
-        if !self.why_ro.is_empty() {
+        if found.bad && marked { damaged(self); }
+        if !self.why_ro.is_empty() || found.bad && marked {
             if marked { self.in_log = found.home; }
         } else {
             // Without the mark, what is in the log was in its place already.
@@ -286,16 +434,16 @@ impl<S: Sectors> Ext<S> {
         if marked {
             // The superblock and the descriptors may have been in it.
             let (b, o) = self.super_place();
-            self.sb = self.block(b)?[o..o + 1024].to_vec();
-            self.read_super()?;
-            self.read_groups()?;
-            if self.why_ro.is_empty() {
+            let sb = self.block(b)?[o..o + 1024].to_vec();
+            self.read_head(sb)?;
+            if self.why_ro.is_empty() && self.hurt.is_empty() {
                 self.recount();
                 self.mark_log(false)?;
                 self.dev.flush()?;
             }
         }
-        self.log = Some(log);
+        if log.errors() { self.hurt.push((HURT_ERRORS, "cleared")); }
+        if !found.bad { self.log = Some(log); }
         Ok(())
     }
 
@@ -335,7 +483,7 @@ impl<S: Sectors> Ext<S> {
     /// Between two steps of a change on a volume without a journal: what the first did is on the disk before anything
     /// of the second. With a journal all steps are one.
     fn step(&mut self) -> Result<()> {
-        if self.log.is_some() { return Ok(()); }
+        if self.log.is_some() || self.dry { return Ok(()); }
         self.commit()?;
         self.dev.flush()
     }
@@ -356,9 +504,7 @@ impl<S: Sectors> Ext<S> {
     fn seal(&mut self) -> Result<()> {
         let per = self.bs as usize / self.dsz;
         let groups: Vec<u32> = self.old_groups.keys().copied().collect();
-        for &g in &groups {
-            if self.ro_compat & (R_GDT_CSUM | R_METADATA_CSUM) != 0 { let c = self.gd_checksum(g); let o = g as usize * self.dsz; put16(&mut self.gdt, o + 0x1E, c); }
-        }
+        for &g in &groups { self.stamp_group(g); }
         for i in groups.iter().map(|&g| g as usize / per).collect::<BTreeSet<_>>() {
             let s = i * self.bs as usize;
             let data = self.gdt[s..s + self.bs as usize].to_vec();
@@ -460,7 +606,7 @@ impl<S: Sectors> Ext<S> {
     }
     /// One of them. Returns the number that its deletion time stood for: the next in the list.
     fn settle_inode(&mut self, ino: u32) -> Result<u32> {
-        let mut n = self.inode(ino)?;
+        let mut n = self.named(ino)?;
         let next = le32(&n.raw, 0x14);
         if n.links() == 0 { self.delete_inode(&mut n)?; return Ok(next); }
         put32(&mut n.raw, 0x14, 0);
@@ -597,6 +743,12 @@ impl<S: Sectors> Ext<S> {
             }
         }
         c
+    }
+    /// Whether an inode has the checksum it should.
+    fn inode_holds(&self, n: &Inode) -> bool {
+        if !self.csum() { return true; }
+        let (c, wide) = (self.inode_csum(n), self.isz > 128 && le16(&n.raw, 0x80) >= 4);
+        le16(&n.raw, 0x7C) == c as u16 && (!wide || le16(&n.raw, 0x82) == (c >> 16) as u16)
     }
     fn put_inode(&mut self, n: &mut Inode) -> Result<()> {
         if self.csum() {
@@ -778,12 +930,22 @@ impl<S: Sectors> Ext<S> {
         Ok(i.map(|i| ents[i].clone()))
     }
 
+    /// The first inode that a file or folder may have; those before it are the format's own.
+    fn first_ino(&self) -> u32 { if le32(&self.sb, 76) == 0 { 11 } else { le32(&self.sb, 84) } }
+    /// The inode that a folder's entry names, or the list of deleted files. A damaged one may name one of the volume's own,
+    /// such as the journal, which must not be written to or deleted as a file.
+    fn named(&mut self, ino: u32) -> Result<Inode> {
+        let own = self.compat & C_HAS_JOURNAL != 0 && ino == le32(&self.sb, 0xE0) || self.compat & C_ORPHAN_FILE != 0 && ino == le32(&self.sb, 0x280);
+        if own || ino < self.first_ino() && ino != ROOT { return Err(FsError::Corrupt); }
+        self.inode(ino)
+    }
+
     fn walk(&mut self, path: &str) -> Result<Inode> {
         let mut cur = self.inode(ROOT)?;
         for p in parts(path) {
             if !cur.is_dir() { return Err(FsError::NotDir); }
             let e = self.lookup(&cur, p)?.ok_or(FsError::NotFound)?;
-            cur = self.inode(e.ino)?;
+            cur = self.named(e.ino)?;
         }
         Ok(cur)
     }
@@ -811,12 +973,20 @@ impl<S: Sectors> Ext<S> {
         if inode { self.set_gd16(g, 0x1A, 0x3A, c); } else { self.set_gd16(g, 0x18, 0x38, c); }
     }
 
+    /// Whether a bitmap has the checksum it should.
+    fn map_holds(&self, g: u32, bmp: &[u8], inode: bool) -> bool {
+        if !self.csum() { return true; }
+        let (n, at) = if inode { (self.ipg, (0x1A, 0x3A)) } else { (self.bpg, (0x18, 0x38)) };
+        let c = crc32c(self.seed, &bmp[..(n as usize / 8).min(bmp.len())]);
+        self.gd16(g, at.0, at.1) == if self.dsz >= 64 { c } else { c & 0xFFFF }
+    }
+
     /// Allocates `n` blocks, preferring group `goal`; returns runs (start, len).
     fn alloc_blocks(&mut self, n: u64, goal: u32) -> Result<Vec<(u64, u64)>> {
         let mut runs: Vec<(u64, u64)> = Vec::new();
         let mut need = n;
         let total_free = le32(&self.sb, 12) as u64 | self.free_hi().map(|h| (le32(&self.sb, h) as u64) << 32).unwrap_or(0);
-        let reserved = le32(&self.sb, 8) as u64;
+        let reserved = if self.mending { 0 } else { le32(&self.sb, 8) as u64 };
         if n + reserved > total_free { return Err(FsError::NoSpace); }
         for k in 0..self.groups {
             if need == 0 { break; }
@@ -855,6 +1025,11 @@ impl<S: Sectors> Ext<S> {
     /// `mkfs` put there, which follows from the layout. None: it does not add up, so the group is left alone.
     fn blocks_used(&mut self, g: u32) -> Result<Option<Vec<u8>>> {
         if self.gflags(g) & BG_BLOCK_UNINIT == 0 || self.ro_compat & (R_GDT_CSUM | R_METADATA_CSUM) == 0 { return self.block(self.block_bitmap(g)).map(Some); }
+        let bmp = self.fresh_map(g);
+        Ok((bmp.iter().map(|b| b.count_zeros()).sum::<u32>() == self.free_blocks_in(g)).then_some(bmp))
+    }
+    /// The bitmap of a group that nothing was ever stored in.
+    fn fresh_map(&self, g: u32) -> Vec<u8> {
         let (first, count) = (self.group_first(g), self.group_blocks(g) as u64);
         let mut bmp = vec![0u8; self.bs as usize];
         let mut set = |from: u64, n: u64| for b in from.max(first)..from.saturating_add(n).min(first + count) { let i = (b - first) as usize; bmp[i / 8] |= 1 << (i % 8); };
@@ -862,9 +1037,8 @@ impl<S: Sectors> Ext<S> {
         set(self.block_bitmap(g), 1);
         set(self.inode_bitmap(g), 1);
         set(self.inode_table(g), (self.ipg as u64 * self.isz as u64).div_ceil(self.bs));
-        if count - bmp.iter().map(|b| b.count_ones() as u64).sum::<u64>() != self.free_blocks_in(g) as u64 { return Ok(None); }
         for i in count as usize..bmp.len() * 8 { bmp[i / 8] |= 1 << (i % 8); }
-        Ok(Some(bmp))
+        bmp
     }
 
     fn free_runs(&mut self, runs: &[(u64, u64)]) -> Result<()> {
@@ -894,7 +1068,7 @@ impl<S: Sectors> Ext<S> {
     }
 
     fn alloc_inode(&mut self, dir: bool, goal: u32) -> Result<u32> {
-        let first_ino = if le32(&self.sb, 76) == 0 { 11 } else { le32(&self.sb, 84) };
+        let first_ino = self.first_ino();
         for k in 0..self.groups {
             let g = (goal + k) % self.groups;
             if self.free_inodes_in(g) == 0 { continue; }
@@ -975,6 +1149,12 @@ impl<S: Sectors> Ext<S> {
         put32(blk, at, c);
     }
 
+    /// Whether a block of an extent tree has the checksum it should.
+    fn node_holds(&self, n: &Inode, blk: &[u8]) -> bool {
+        let at = 12 + le16(blk, 4) as usize * 12;
+        !self.csum() || at + 4 <= blk.len() && le32(blk, at) == crc32c(self.inode_seed(n), &blk[..at])
+    }
+
     /// Points inode `n` at `runs` (logical, physical, len, written). i_blocks is set from data, tree and attributes.
     fn set_extents(&mut self, n: &mut Inode, runs: &[(u64, u64, u64, bool)]) -> Result<()> {
         let ents = Self::extent_entries(runs);
@@ -1025,17 +1205,15 @@ impl<S: Sectors> Ext<S> {
         let b = Self::attr_block(n);
         if b == 0 { return Ok(()); }
         let mut blk = self.block(b)?;
-        if le32(&blk, 0) != 0xEA02_0000 { return Err(FsError::Corrupt); }
+        if le32(&blk, 0) != ATTRS { return Err(FsError::Corrupt); }
         let left = le32(&blk, 4).saturating_sub(1);
         if left == 0 { return self.free_runs(&[(b, 1)]); }
         put32(&mut blk, 4, left);
-        if self.csum() {
-            put32(&mut blk, 16, 0);
-            let c = crc32c(crc32c(self.seed, &b.to_le_bytes()), &blk);
-            put32(&mut blk, 16, c);
-        }
+        if self.csum() { let c = self.attr_sum(b, &blk); put32(&mut blk, 16, c); }
         self.put_block(b, blk)
     }
+
+    fn attr_sum(&self, at: u64, b: &[u8]) -> u32 { crc32c(crc32c(crc32c(crc32c(self.seed, &at.to_le_bytes()), &b[..16]), &[0; 4]), &b[20..]) }
 
     fn release(&mut self, n: &Inode) -> Result<()> {
         if n.flags() & FL_INLINE != 0 || (n.mode() & S_IFMT == S_IFLNK && le32(&n.raw, 0x1C) == 0) { return Ok(()); }
@@ -1095,6 +1273,11 @@ impl<S: Sectors> Ext<S> {
         let c = crc32c(self.inode_seed(dir), &blk[..bs - 12]);
         put32(blk, bs - 4, c);
     }
+    /// Whether a block of a folder has the checksum it should.
+    fn names_hold(&self, dir: &Inode, blk: &[u8]) -> bool {
+        let e = blk.len();
+        !self.csum() || le32(blk, e - 12) == 0 && le32(blk, e - 8) == 0xDE00_000C && le32(blk, e - 4) == crc32c(self.inode_seed(dir), &blk[..e - 12])
+    }
     fn usable(&self) -> usize { self.bs as usize - if self.csum() { 12 } else { 0 } }
 
     /// Turns a hashed folder into a linear one (every block a leaf).
@@ -1122,8 +1305,8 @@ impl<S: Sectors> Ext<S> {
         self.put_inode(dir)
     }
 
-    fn add_entry(&mut self, dir: &mut Inode, name: &str, ino: u32, ftype: u8) -> Result<()> {
-        let nb = name.as_bytes();
+    fn add_entry(&mut self, dir: &mut Inode, name: &str, ino: u32, ftype: u8) -> Result<()> { self.add_entry_bytes(dir, name.as_bytes(), ino, ftype) }
+    fn add_entry_bytes(&mut self, dir: &mut Inode, nb: &[u8], ino: u32, ftype: u8) -> Result<()> {
         if nb.len() > 255 { return Err(FsError::InvalidName); }
         if dir.flags() & FL_INLINE != 0 { return Err(FsError::Unsupported); }
         self.unindex(dir)?;
@@ -1199,8 +1382,8 @@ impl<S: Sectors> Ext<S> {
 
     fn check_writable(&mut self) -> Result<()> { self.awake()?; if self.ro { Err(FsError::ReadOnly) } else { Ok(()) } }
 
-    /// Light consistency check: checksums and free counts.
-    pub fn verify(&mut self) -> Result<Vec<String>> {
+    /// A light check, for volumes with things in them that are not known here: checksums and free counts.
+    fn glance(&mut self) -> Result<Vec<String>> {
         let mut bad = Vec::new();
         if !self.super_holds() { bad.push(String::from("superblock checksum")); }
         let mut free_b = 0u64;
@@ -1249,7 +1432,8 @@ impl<S: Sectors> Volume for Ext<S> {
         let mut out = Vec::new();
         for e in ents {
             if e.name == "." || e.name == ".." || (d.ino == ROOT && e.name == "lost+found") { continue; }
-            let n = self.inode(e.ino)?;
+            // One that names nothing is no reason to hide the others.
+            let n = match self.named(e.ino) { Err(FsError::Corrupt) => continue, n => n? };
             if let Some(en) = self.entry_of(e.name, &n) { out.push(en); }
         }
         Ok(out)
@@ -1285,7 +1469,7 @@ impl<S: Sectors> Volume for Ext<S> {
         self.change(|fs| {
             match fs.lookup(&dir, &leaf)? {
                 Some(e) => {
-                    let mut n = fs.inode(e.ino)?;
+                    let mut n = fs.named(e.ino)?;
                     if n.is_dir() { return Err(FsError::IsDir); }
                     if n.mode() & S_IFMT != S_IFREG { return Err(FsError::Unsupported); }
                     let body = if append { let mut v = fs.read_inode_data(&n)?; v.extend_from_slice(data); v } else { data.to_vec() };
@@ -1353,7 +1537,7 @@ impl<S: Sectors> Volume for Ext<S> {
         let mut dir = self.walk(&parent)?;
         let e = self.lookup(&dir, &leaf)?.ok_or(FsError::NotFound)?;
         if e.name == "." || e.name == ".." { return Err(FsError::InvalidName); }
-        let mut n = self.inode(e.ino)?;
+        let mut n = self.named(e.ino)?;
         let is_dir = n.is_dir();
         if is_dir && self.dir_entries(&n)?.iter().any(|x| x.name != "." && x.name != "..") { return Err(FsError::NotEmpty); }
         self.change(|fs| {
@@ -1375,7 +1559,7 @@ impl<S: Sectors> Volume for Ext<S> {
         valid_name(&tl)?;
         let src = self.walk(&fp)?;
         let e = self.lookup(&src, &fl)?.ok_or(FsError::NotFound)?;
-        let n = self.inode(e.ino)?;
+        let n = self.named(e.ino)?;
         let mut dst = self.walk(&tp)?;
         if !dst.is_dir() { return Err(FsError::NotDir); }
         // Onto itself: nothing to do (as on the other formats).
@@ -1430,4 +1614,5 @@ impl<S: Sectors> Volume for Ext<S> {
     fn keep(&mut self) -> Result<()> { if self.log.is_some() { self.awake() } else { self.sync() } }
     fn restart(&mut self) -> bool { self.dev.restart() }
     fn check(&mut self) -> Result<Vec<String>> { self.awake()?; self.verify() }
+    fn repair(&mut self) -> Result<Vec<String>> { self.awake()?; self.mend_all() }
 }

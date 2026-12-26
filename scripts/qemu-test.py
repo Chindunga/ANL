@@ -3323,6 +3323,23 @@ def damage_exfat(img):
     b[long + 96] = 0x41                                          # the second part of its name: as if not there
     open(img, "wb").write(b)
 
+def damage_ext4(img):
+    """A superblock with a number that cannot be, a journal that is not one, a file whose kind is lost, and a map of
+    the blocks with nothing in it."""
+    def ask(what): return sh(f"debugfs -R '{what}' {img}").stdout
+    b = bytearray(open(img, "rb").read())
+    bs = 1024 << int.from_bytes(b[1024 + 24:1024 + 28], "little")
+    m = re.search(r"located at block (\d+), offset 0x([0-9a-f]+)", ask("imap /letter.txt"))
+    letter = int(m.group(1)) * bs + int(m.group(2), 16)
+    journal = int(ask("bmap <8> 0").strip()) * bs
+    groups = (1 + (bs == 1024)) * bs
+    blocks = int.from_bytes(b[groups:groups + 4], "little") * bs
+    b[1024 + 32:1024 + 36] = b"\0" * 4                            # how many blocks a group has
+    b[letter:letter + 2] = b"\0" * 2
+    b[journal:journal + 1024] = b"Z" * 1024
+    b[blocks:blocks + bs] = b"\0" * bs
+    open(img, "wb").write(b)
+
 def storage_smoke():
     """Drive health (SMART on SATA and NVMe), TRIM of free space that the host image really gives back."""
     def require(pat, after=0, t=60):
@@ -3348,6 +3365,9 @@ def storage_smoke():
     stick_img = "target/storage-exfat.img"
     if os.path.exists(stick_img): os.remove(stick_img)
     sh(f"truncate -s 32M {stick_img} && mkfs.exfat -L Camera {stick_img}")
+    ext_img = "target/storage-ext4.img"
+    if os.path.exists(ext_img): os.remove(ext_img)
+    sh(f"truncate -s 64M {ext_img} && mkfs.ext4 -q -F -b 1024 -L Backup {ext_img}")
     q = Qemu("storage", DISK=disk, DISK_OPTS=",discard=unmap", NVME=nvme)
     try:
         require(r"frame: [^\n]*locked=true", 0, 240)
@@ -3397,12 +3417,12 @@ def storage_smoke():
             q.run("put /media/aurora-data/after-fsd.txt fsd came back", r"out: wrote")
             q.run("read /media/aurora-data/after-fsd.txt", r"out: fsd came back")
         # An exFAT stick: written, pulled out, damaged on the host, put in again, repaired; fsck.exfat has the last word.
-        def stick(k):
+        def stick(k, img=stick_img, what='exFAT "Camera"', at="camera"):
             n = q.mark()
-            q.mon(f"drive_add 0 if=none,id=ex{k},file={stick_img},format=raw", 0.5); q.mon(f"device_add usb-storage,bus=xhci.0,port=6,drive=ex{k},id=exstick", 1.0)
-            require(r'vfs: mounted exFAT "Camera" usb\d+ at /media/camera', n, 60)
-        def pull():
-            q.run("sync"); n = q.mark(); q.mon("device_del exstick", 1.0); require(r"vfs: usb\d+ unplugged, /media/camera removed", n, 60)
+            q.mon(f"drive_add 0 if=none,id=ex{k},file={img},format=raw", 0.5); q.mon(f"device_add usb-storage,bus=xhci.0,port=6,drive=ex{k},id=exstick", 1.0)
+            require(rf'vfs: mounted {what} usb\d+ at /media/{at}', n, 60)
+        def pull(at="camera"):
+            q.run("sync"); n = q.mark(); q.mon("device_del exstick", 1.0); require(rf"vfs: usb\d+ unplugged, /media/{at} removed", n, 60)
         stick(1)
         q.run("put /media/camera/letter.txt dear reader", r"out: wrote")
         q.run("put \"/media/camera/A photo with a rather long name.txt\" a picture", r"out: wrote")
@@ -3418,6 +3438,27 @@ def storage_smoke():
         pull()
         r = sh(f"fsck.exfat -n {stick_img}"); print("  fsck.exfat after repair:", (r.stdout + r.stderr).strip().splitlines()[-1])
         if r.returncode != 0: failures.append("fsck.exfat finds problems after the repair: " + (r.stdout + r.stderr)[-300:])
+        # The same with ext4. A damaged one can be read and is not written to until an administrator has it repaired.
+        stick(3, ext_img, 'ext4 "Backup"', "backup")
+        q.run("put /media/backup/letter.txt dear reader", r"out: wrote")
+        q.run("mkdir /media/backup/Trip"); q.run("put /media/backup/Trip/day1.txt sunny", r"out: wrote")
+        pull("backup"); damage_ext4(ext_img)
+        n = q.mark(); stick(4, ext_img, 'ext4 "Backup"', "backup")
+        if not re.search(r'ext4 read-only: it is damaged \(an administrator can repair it with "check repair"\)', log()[n:]): failures.append("the damaged ext4 volume is not said to be read-only")
+        q.run("read /media/backup/Trip/day1.txt", r"out: sunny")
+        q.run("put /media/backup/more.txt not yet", r"out: [^\n]*read-only")
+        n = q.mark(); q.run("check", r"out: [^\n]*ext4 check"); time.sleep(2)
+        for what in ["the superblock is damaged", "the journal is damaged", r"/letter.txt: its inode is damaged", r"the map of the blocks of group 0 is damaged"]:
+            if not re.search(r"out: [^\n]*" + what, log()[n:]): failures.append(f"ext4 check does not say: {what}")
+        q.run("check repair", r"out: /media/backup \(ext4\): \d+ repair")
+        q.run("check repair", r"out: /media/backup \(ext4\): nothing to repair")
+        q.run("read /media/backup/letter.txt", r"out: dear reader")
+        q.run("put /media/backup/more.txt now it is written to", r"out: wrote")
+        q.run("read /media/backup/more.txt", r"out: now it is written to")
+        pull("backup")
+        r = sh(f"e2fsck -E journal_only -fy {ext_img} >/dev/null 2>&1; e2fsck -fn {ext_img}"); print("  e2fsck after repair:", (r.stdout.strip() or r.stderr.strip()).splitlines()[-1])
+        if r.returncode != 0: failures.append("e2fsck finds problems after the repair: " + (r.stdout + r.stderr)[-300:])
+        if "now it is written to" not in sh(f"debugfs -R 'cat /more.txt' {ext_img}").stdout: failures.append("the repaired ext4 volume does not have the new file")
         # Block-layer faults (roadmap 8.2): a device error reaches the caller and leaves the volume usable once the
         # device works again; an unanswered request ends the driver and is sent again to its replacement.
         q.run("sync")

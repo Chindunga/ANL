@@ -52,21 +52,23 @@ pub struct Journal {
     pub held: BTreeSet<u64>,
 }
 
-/// What the log holds: for each block of the volume, where its newest contents are, and whether they were escaped.
-pub struct Found { pub home: BTreeMap<u64, (u64, bool)>, next: u32 }
+/// What the log holds: for each block of the volume, where its newest contents are, and whether they were escaped. `bad`:
+/// a record is damaged; it and what comes after it are left out.
+pub struct Found { pub home: BTreeMap<u64, (u64, bool)>, next: u32, pub bad: bool }
 
-const DAMAGED: &str = "its journal is damaged (check it on Linux)";
+pub const DAMAGED: &str = "its journal is damaged (check it on Linux)";
 
 impl Journal {
     /// The journal whose superblock is `sb`; or why Aurora cannot use it.
     pub fn open(sb: Vec<u8>, bs: u64, runs: Vec<(u64, u64, u64)>) -> core::result::Result<Self, &'static str> {
         let kind = be32(&sb, 4);
         if sb.len() != SUPER || be32(&sb, 0) != MAGIC || !matches!(kind, SUPER_V1 | SUPER_V2) || be32(&sb, 12) as u64 != bs { return Err(DAMAGED); }
+        // What only the second kind has: its features, and how many volumes use it.
+        if if kind == SUPER_V1 { [0x24, 0x28, 0x2C, 0x40].iter().any(|&o| be32(&sb, o) != 0) } else { be32(&sb, 0x40) > 1 } { return Err(DAMAGED); }
         let (len, first, start) = (be32(&sb, 0x10), be32(&sb, 0x14), be32(&sb, 0x1C));
         let mut have = 0;
         for &(l, _, n) in &runs { if l != have { break; } have += n; }
         if first == 0 || first >= len || len as u64 > have || start != 0 && !(first..len).contains(&start) { return Err(DAMAGED); }
-        if be32(&sb, 0x20) != 0 { return Err("its journal says that the volume has errors (check it on Linux)"); }
         let features = if kind == SUPER_V2 { be32(&sb, 0x28) } else { 0 };
         if features & !(REVOKES | WIDE | ASYNC | SUMS_V2 | SUMS_V3 | FAST) != 0 || kind == SUPER_V2 && be32(&sb, 0x2C) != 0 { return Err("its journal is of a kind Aurora does not know"); }
         let j = Journal { seed: crc32c(!0, &sb[0x30..0x40]), sb, bs: bs as usize, runs, first, end: len, features, seq: 0, head: first, used: 0, live: false, held: BTreeSet::new() };
@@ -76,6 +78,17 @@ impl Journal {
         if start != 0 && (features & FAST != 0 || features & ASYNC != 0 && !j.sums()) { return Err("its journal needs recovery by Linux (mount it there once)"); }
         Ok(j)
     }
+
+    /// An empty journal of `len` blocks for the volume `uuid`; the first record gets the number `next`.
+    pub fn fresh(len: u32, bs: u64, uuid: &[u8], next: u32) -> Vec<u8> {
+        let mut b = vec![0; SUPER];
+        for (o, v) in [(0, MAGIC), (4, SUPER_V2), (12, bs as u32), (0x10, len), (0x14, 1), (0x18, next.max(1)), (0x40, 1)] { set32(&mut b, o, v); }
+        b[0x30..0x40].copy_from_slice(uuid);
+        b
+    }
+    /// Whether the volume was found to have errors when it was used last.
+    pub fn errors(&self) -> bool { be32(&self.sb, 0x20) != 0 }
+    pub fn forgive(&mut self) { set32(&mut self.sb, 0x20, 0); }
 
     fn sums(&self) -> bool { self.features & (SUMS_V2 | SUMS_V3) != 0 }
     fn super_sum(&self) -> u32 {
@@ -95,10 +108,11 @@ impl Journal {
     fn block_sum(&self, seq: u32, b: &[u8]) -> u32 { crc32c(crc32c(self.seed, &seq.to_be_bytes()), b) }
 
     /// Goes through the log from where it starts. `read` gives a block of the volume, which has `blocks` of them.
-    pub fn scan(&self, blocks: u64, read: &mut dyn FnMut(u64) -> Result<Vec<u8>>) -> Result<core::result::Result<Found, &'static str>> {
+    pub fn scan(&self, blocks: u64, read: &mut dyn FnMut(u64) -> Result<Vec<u8>>) -> Result<Found> {
         let (start, mut seq) = (be32(&self.sb, 0x1C), be32(&self.sb, 0x18));
         let mut home = BTreeMap::new();
-        if start == 0 { return Ok(Ok(Found { home, next: seq.wrapping_add(1) })); }
+        if start == 0 { return Ok(Found { home, next: seq.wrapping_add(1), bad: false }); }
+        let mut bad = false;
         // Each block is looked at once, whatever the log says.
         let (mut at, mut left) = (start, self.end - self.first);
         let (mut new, mut gone): (Vec<(u64, u64, bool, u32)>, BTreeSet<u64>) = (Vec::new(), BTreeSet::new());
@@ -115,7 +129,7 @@ impl Journal {
                         let (sum, flags) = if self.features & SUMS_V3 != 0 { (be32(&b, o + 12), be32(&b, o + 4)) } else { (be32(&b, o + 4) >> 16, be32(&b, o + 4) & 0xFFFF) };
                         let block = be32(&b, o) as u64 | if self.features & WIDE != 0 { (be32(&b, o + 8) as u64) << 32 } else { 0 };
                         if left == 0 { break 'log; }
-                        if block >= blocks { return Ok(Err(DAMAGED)); }
+                        if block >= blocks { bad = true; break 'log; }
                         new.push((block, self.place(at)?, flags & ESCAPED != 0, sum));
                         (at, left) = (self.after(at), left - 1);
                         o += n + if flags & SAME_UUID == 0 { 16 } else { 0 };
@@ -134,7 +148,8 @@ impl Journal {
                         if if self.features & SUMS_V3 != 0 { is != *sum } else { is & 0xFFFF != *sum } {
                             // With asynchronous commits the last record may have come only in part.
                             if self.features & ASYNC != 0 { break 'log; }
-                            return Ok(Err(DAMAGED));
+                            bad = true;
+                            break 'log;
                         }
                     }
                     // A block that this record gives up is not put back from it or from any before.
@@ -147,7 +162,7 @@ impl Journal {
             }
         }
         // One number is left out, so that nothing of a record that was cut off can count as part of a later one.
-        Ok(Ok(Found { home, next: seq.wrapping_add(1) }))
+        Ok(Found { home, next: seq.wrapping_add(1), bad })
     }
 
     /// Undoes the escape of a block that began like one of the journal's own.

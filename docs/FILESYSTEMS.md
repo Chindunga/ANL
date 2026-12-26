@@ -31,7 +31,7 @@ Y = yes, R = read only, – = not supported (the operation fails cleanly, see be
 | Snapshots, reflinks | – | Y | – | – | – | – | – | – | – |
 | Crash consistency of Aurora's writes | Journal, copy-on-write | Journal, copy-on-write | Ordered, with a flush between: new clusters and the FAT, then the entry, then the old chain freed | The same, with the bitmap | Its own journal: each change whole or absent | – | – | – | – |
 | Check (`check`) | Y | Y | Y | Y | Y | Y | Y | Y | Y |
-| Repair | Y (`check repair`) | – | Y | Y | – | – | – | – | – |
+| Repair | Y (`check repair`) | – | Y | Y | Y | – | – | – | – |
 | TRIM of free space (`disk trim`) | Y | – | – | – | – | – | – | – | – |
 | Secure removal (`shred`, `disk scrub`) | Y | – | – | – | – | – | – | – | – |
 | Largest file through the file service (to read: AuraFS files may be longer) | 32 MiB | 32 MiB | 24 MiB (4 GiB on the format) | 24 MiB | 24 MiB | 24 MiB | 24 MiB | 24 MiB | 24 MiB |
@@ -46,9 +46,9 @@ Notes:
   Linux had marked as deleted while still in use. Mounted read-only, or ext3, it is read through the journal and nothing
   is written. What is free is counted from the group descriptors at each mount, as Linux brings the counts in the
   superblock up to date only when it is done. The journal stays open between changes and is closed by `sync`, eject and
-  shutdown; a disk taken out without that is recovered by the next system. A journal on another disk, a damaged one, or
-  one with fast commits in it leaves the volume read-only. An ext4 volume without a journal is written in an order that
-  keeps files whole; some space may be lost until `e2fsck`.
+  shutdown; a disk taken out without that is recovered by the next system. A journal on another disk, or
+  one with fast commits in it, leaves the volume read-only; a damaged one, or a damaged superblock or group list, until `check repair`. An ext4 volume without a journal is written in an order that
+  keeps files whole; some space may be lost until a repair.
 - When a write to an ext4 volume fails halfway, the volume is read again from the disk before anything else is done
   with it, so the change is there or not, as after a cut.
 - FAT and exFAT: after a power cut, or a stick pulled out, each file is the old one or the new one. At worst some space is

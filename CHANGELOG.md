@@ -9,6 +9,7 @@
 - ext4 disks: the same, through the disk's own journal, as Linux does it. A cut could even leave such a disk unreadable before. A disk that Linux was cut off from can now be written too; it was read-only until Linux had opened it once.
 - ext4 disks: a new, large disk was reported as full long before it was (20 GB after 1.2 GB). All of it can be used now.
 - `check repair` repairs exFAT disks and sticks: boot sectors, broken chains, damaged entries and names, and space that was lost. What can still be reached is kept. FAT and AuraFS could be repaired before.
+- `check repair` repairs ext4 disks too: superblock and group list from their copies, the journal, damaged files and folders, blocks that two files share, and lost files, which come to `lost+found`. A disk with such damage can be opened and read now; it is written again after the repair. `check` finds much more on ext2, ext3 and ext4 than before.
 - `check repair` on AuraFS keeps what can be read of a damaged folder, and gives entries with damaged names new ones. Before, it could say that all was well when it was not.
 - Damaged or malicious disks: several kinds of damage could end the program that reads the disk, or keep it busy without end. The disk was then gone until the next start, but other disks and programs were not affected.
 - Terminal: a line in the middle of a long output is no longer broken in two. It was, wherever a program had written 8 KiB faster than the desktop took them.

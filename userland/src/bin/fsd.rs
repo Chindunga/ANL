@@ -24,9 +24,10 @@ entry!(main);
 
 #[global_allocator]
 static ALLOC: GrowHeap = GrowHeap::new(HEAP_STEP, HEAP_LIMIT);
-/// The heap grows 2 MiB at a time, as the files read and written need it.
+/// The heap grows 2 MiB at a time, as the files read and written need it. The kernel gives it 64 MiB, and more to check a
+/// large volume (`vfs::check_memory`).
 const HEAP_STEP: usize = 2 << 20;
-const HEAP_LIMIT: usize = 64 << 20;
+const HEAP_LIMIT: usize = 336 << 20;
 const STACK_BYTES: usize = 512 << 10;
 /// How long a sector transfer may wait for the kernel.
 const IO_WAIT_MS: u64 = 30_000;
@@ -189,6 +190,7 @@ impl Server {
         let (t, f) = self.vol.capacity();
         put!(total, t);
         put!(free, f);
+        put!(read_only, self.vol.read_only() as u32);
         put!(resp_status, status);
         put!(resp_len, piece as u32);
         put!(resp_total, total as u64);

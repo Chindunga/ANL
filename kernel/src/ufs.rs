@@ -27,14 +27,17 @@ use ipc::Ctl;
 
 /// The file-system account: owns no files of the system's own disks.
 pub const FS_UID: u32 = 904;
-/// Pages one `fsd` may map: its heap (which grows as needed, to 64 MiB), its stack and its buffers.
-const MAP_LIMIT_PAGES: u64 = 20_480;
+/// Pages one `fsd` may map: its heap (which grows as needed), its stack and its buffers. A check keeps a map of the volume
+/// in memory, so a large volume has more.
+fn map_limit(sectors: u64) -> u64 { 20_480 + vfs::check_memory(sectors) / 4096 }
 /// How long `fsd` may go without asking for a sector or answering before it is ended.
 const STALL_MS: u64 = 15_000;
 /// One request may keep the kernel task serving `fsd`'s sector transfers at most this long, and move at most
 /// four times the partition (plus 32 MiB): a parser looping on a crafted volume must not hold the kernel forever.
 /// A whole check or format of the volume stays well inside both.
 const REQUEST_MS: u64 = 300_000;
+/// A repair that is ended halfway leaves more to repair, so it has longer.
+const REPAIR_MS: u64 = 1_800_000;
 fn request_sectors(dev: u64) -> u64 { dev.saturating_mul(4).saturating_add(65_536) }
 const RESTARTS: u32 = 3;
 
@@ -92,13 +95,15 @@ pub struct RemoteVolume<S: Sectors> {
     /// What it was told last: the time, and how far the local clocks are ahead of UTC.
     clock: (u64, i32),
     restarts: u32,
+    /// How long the request that is being made may take.
+    patience: u64,
 }
 
 impl<S: Sectors> RemoteVolume<S> {
     fn start(dev: S, kind: &str, ro: bool, index: u32, notes: &mut Vec<String>) -> vfs::Result<RemoteVolume<S>> {
         let kind = NAMES.iter().copied().find(|n| *n == kind).ok_or(FsError::Unsupported)?;
         let mut v = RemoteVolume { dev, kind, ro, index: index as u8, count: 1, pid: 0, ctl: 0, io_ack: 0, req_seq: 0, name: kind, label: String::new(),
-            serial: 0, read_only: ro, total: 0, free: 0, clock: (0, 0), restarts: 0 };
+            serial: 0, read_only: ro, total: 0, free: 0, clock: (0, 0), restarts: 0, patience: REQUEST_MS };
         v.spawn(notes)?;
         Ok(v)
     }
@@ -108,7 +113,7 @@ impl<S: Sectors> RemoteVolume<S> {
         let image = image().ok_or(FsError::Unsupported)?;
         let pid = proc::spawn_held("fsd", image, FS_UID, "fs").map_err(|_| FsError::Io)?;
         proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
-        proc::set_map_limit(pid, MAP_LIMIT_PAGES);
+        proc::set_map_limit(pid, map_limit(self.dev.sector_count()));
         proc::mark_service(pid);
         proc::release(pid);
         STARTED.fetch_add(1, Ordering::Relaxed);
@@ -202,7 +207,7 @@ impl<S: Sectors> RemoteVolume<S> {
             let Some(c) = read_ctl(pid, self.ctl) else { self.kill(); return None };
             if c.io_seq != self.io_ack {
                 moved = moved.saturating_add(if c.io_op == ipc::IO_DISCARD { 1 } else { c.io_count.max(1) });
-                if moved > limit || now_ms().saturating_sub(began) > REQUEST_MS {
+                if moved > limit || now_ms().saturating_sub(began) > self.patience {
                     crate::serial::write_line(&format!("[warn] vfs: fsd (pid {}) for {} kept transferring ({} sectors in {} s) for one request; ended", pid, self.name, moved, now_ms().saturating_sub(began) / 1000));
                     self.kill();
                     return None;
@@ -265,9 +270,12 @@ impl<S: Sectors> RemoteVolume<S> {
         let seq = self.req_seq;
         self.put(offset_of!(Ctl, req_seq), &seq.to_le_bytes());
         self.wake();
+        self.patience = if op == ipc::OP_REPAIR { REPAIR_MS } else { REQUEST_MS };
         let c = self.wait(|c| c.resp_seq == seq).ok_or(FsError::Io)?;
         self.total = c.total;
         self.free = c.free.min(c.total);
+        // A repair can make a volume writable, and a failed write read-only.
+        self.read_only = self.ro || c.read_only != 0;
         if c.resp_status != 0 { return Err(ipc::code_err(c.resp_status)); }
         let n = (c.resp_len as usize).min(ipc::RESP_MAX);
         let mut data = vec![0u8; n];
