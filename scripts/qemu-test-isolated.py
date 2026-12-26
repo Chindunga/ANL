@@ -2052,9 +2052,10 @@ def app_permissions_smoke():
         # Settings > Permissions.
         n = q.mark(); q.click(20, 16); require(r"wm: open Settings", n)
         n = q.mark(); q.click(380 + 16 + 1 * 93 + 44, 148); require(r"settings: page Permissions", n)
-        # After the built-in apps, the Text Editor, which comes with the system too, then what was installed.
+        # After the built-in apps, the Text Editor and Pictures, which come with the system too, then what was installed.
         n = q.mark(); q.click(500, 515); require(r"settings: permissions of edit", n)
-        n = q.mark(); q.click(500, 555); require(r"settings: permissions of appdemo", n)
+        n = q.mark(); q.click(500, 555); require(r"settings: permissions of pictures", n)
+        n = q.mark(); q.click(500, 595); require(r"settings: permissions of appdemo", n)
         time.sleep(0.5); q.shot("settings-permissions")
         n = q.mark(); q.click(1103, 342); require(r"permission: appdemo files\.read off", n)
         time.sleep(0.5); q.shot("settings-permission-off")
@@ -5058,7 +5059,8 @@ def display_smoke():
             with open(conf, "w") as f: f.write(f"mode {w}x{h}\n")
             disk = "target/display-root.img"
             with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
-            q = Qemu(f"display-{w}", DISK=disk)
+            pictures_volume("target/display-nvme.img")
+            q = Qemu(f"display-{w}", DISK=disk, NVME="target/display-nvme.img")
             try:
                 require(rf"\[ ok \] UEFI GOP {w}x{h} ", 0, 240)
                 require(r"frame: [^\n]*locked=true", 0, 240)
@@ -5068,7 +5070,7 @@ def display_smoke():
                 q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
-                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); text_drag(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); taken = screenshots(q, require); desktops(q, require); wheel_desktop(q, require); advanced_output(q, require)
+                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); text_drag(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); taken = screenshots(q, require); pictures(q, require); desktops(q, require); wheel_desktop(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
@@ -5493,6 +5495,93 @@ def screenshots(q, require):
     k = q.mark(); keys("shift-print"); require(r"screenshot: choosing an area", k, 15); keys("esc"); require(r"screenshot: given up", k, 15)
     q.run(f'dup "/home/alice/Pictures/{whole}" /public/taken.png'); q.run("info /public/taken.png", r"out: [^\n]*KiB"); q.run("sync", r"cmd: ")
     return "/public/taken.png", "taken-screen"
+
+
+def pictures_volume(path):
+    """A copy of the NVMe disk's image with pictures on it: a large PNG whose colours say where they are, JPEGs as they come and turned,
+    one that breaks off, and a text that says it is a PNG."""
+    import struct, zlib
+    shutil.copy("target/nvme-fat.img", path)
+    def chunk(name, data): return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+    w, h = 4000, 3000
+    z = zlib.compressobj(1)
+    # Red goes across, green down, in steps of 8 pixels.
+    red = [bytes([x * 255 // w & 255, 0, 96]) * 8 for x in range(0, w, 8)]
+    data = b""
+    for y in range(0, h, 8):
+        row = bytearray(b"".join(red)); row[1::3] = bytes([y * 255 // h]) * w
+        data += z.compress((b"\0" + row) * 8)
+    data += z.flush()
+    files = {"BIG.PNG": b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", data) + chunk(b"IEND", b"")}
+    for name, src in (("C.JPG", "progressive"), ("D.JPG", "turned")): files[name] = open(f"pictures/tests/data/{src}.jpg", "rb").read()
+    files["E.JPG"] = files["C.JPG"][:len(files["C.JPG"]) * 2 // 3]
+    files["F.PNG"] = b"this is no picture\n"
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    subprocess.run(["mmd", "-i", path + "@@1M", "::/SHOW"], check=True, env=env)
+    for name, data in files.items():
+        with open("target/picture.part", "wb") as f: f.write(data)
+        subprocess.run(["mcopy", "-i", path + "@@1M", "target/picture.part", "::/SHOW/" + name], check=True, env=env)
+
+
+def pictures(q, require):
+    """Pictures, sealed with the system: opens what Files gives it, goes through the folder, larger, smaller, moved and turned. What it
+    shows is compared with what was on the screen; a picture larger than the memory a program may have is shown, too."""
+    def keys(*ks):
+        for k in ks: q.mon(f"sendkey {k}", 0.3)
+    def screen(name):
+        with open(f"target/shots/{name}.ppm", "rb") as f:
+            f.readline(); w, h = map(int, f.readline().split()); f.readline(); return w, h, f.read()
+    q.click(100, 300); q.run("permit pictures files.read", r"out: [^\n]*pictures may now use: files\.read")
+    q.run("look ~/Pictures", r"out: [^\n]*Screenshot"); time.sleep(0.5)
+    names = re.findall(r"Screenshot \d[^\n]*?\.png", log()[log().rindex("look ~/Pictures"):])
+    k = q.mark(); q.run(f'open "/home/alice/Pictures/{names[0]}"')
+    m = require(r'wm: open app window "Screenshot[^"]*" 760x520 at (-?\d+),(-?\d+)', k, 60); x0, y0 = int(m.group(1)), int(m.group(2))
+    require(r"proc: pictures: PNG 1024x768", k, 30); require(r"proc: pictures: read 597x448 in \d+ ms(?=\s)", k, 60)
+    time.sleep(1.0); q.shot("pictures-fit")
+    k = q.mark(); keys("right"); require(r"proc: pictures: PNG 600x430", k, 30); require(r"proc: pictures: read 600x430 in", k, 60)
+    # The area that was chosen on the screen, pixel for pixel: the row in the middle is found in the window.
+    k = q.mark(); keys("right"); require(r"proc: pictures: PNG 301x201", k, 30); require(r"proc: pictures: read 301x201 in", k, 60)
+    time.sleep(1.0); q.shot("pictures-area")
+    w, h, was = screen("taken-screen"); _, _, now = screen("pictures-area")
+    rows = [was[((200 + y) * w + 200) * 3:((200 + y) * w + 501) * 3] for y in range(201)]
+    first = next(((x, y) for y in range(y0, y0 + 300) for x in [now.find(rows[100], y * w * 3, (y + 1) * w * 3)] if x >= 0), None)
+    if first is None: failures.append("pictures: the area that was taken is not shown as it was")
+    else:
+        at, y = first
+        off = sum(now[at + (r - 100) * w * 3:at + (r - 100) * w * 3 + 903] != rows[r] for r in range(201))
+        # Rows of one colour are alike, so the one that was found may be another one.
+        if off and len(set(rows)) > 1: 
+            tops = [t for t in range(y0, y0 + 320) if now[(t * w + at // 3 % w) * 3:][:903] == rows[0]]
+            off = min([sum(now[((t + r) * w + at // 3 % w) * 3:][:903] != rows[r] for r in range(201)) for t in tops] or [201])
+        print(f"  pictures: {off} of 201 rows differ from the screen that was taken")
+        if off: failures.append(f"pictures: {off} rows are not as they were on the screen")
+    k = q.mark(); keys("equal"); require(r"proc: pictures: 200%, turned 0", k, 15); keys("r"); require(r"proc: pictures: 200%, turned 1", k, 15); require(r"proc: pictures: read ", k, 30)
+    keys("down", "right"); q.drag(x0 + 380, y0 + 300, x0 + 300, y0 + 220); time.sleep(0.8); q.shot("pictures-large")
+    k = q.mark(); keys("0"); require(r"proc: pictures: 100%, turned 1", k, 15); keys("left"); require(r"proc: pictures: PNG 600x430", k, 30)
+    # Larger window, more of it.
+    k = q.mark(); keys("home", "right", "right"); require(r"proc: pictures: PNG 512x392", k, 30)
+    k = q.mark(); keys("ctrl-w"); require(r'wm: app window "Screenshot[^"]*" gone', k, 15)
+    # From Files, by the way a person opens it; the first of the folder is larger than what a program may map.
+    k = q.mark(); q.click(100, 300); q.run("open /media/aurora-data/SHOW/BIG.PNG")
+    m = require(r'wm: open app window "BIG\.PNG" 760x520 at (-?\d+),(-?\d+)', k, 60); x0, y0 = int(m.group(1)), int(m.group(2))
+    require(r"proc: pictures: PNG 4000x3000", k, 30); m = require(r"proc: pictures: read 597x448 in (\d+) ms(?=\s)", k, 200)
+    print(f"  pictures: 4000x3000 PNG in {m.group(1)} ms"); time.sleep(1.0); q.shot("pictures-big")
+    w, h, now = screen("pictures-big")
+    left, top = x0 + (760 - 597) // 2, y0 + 32 + 32
+    for px, py in ((60, 60), (300, 200), (500, 400)):
+        r, g, b = now[((top + py) * w + left + px) * 3:][:3]
+        if abs(r - px * 255 // 597) > 4 or abs(g - py * 255 // 448) > 14 or abs(b - 96) > 2: failures.append(f"pictures: {px},{py} of the large one is {r},{g},{b}")
+    k = q.mark(); keys("1"); require(r"proc: pictures: 100%, turned 0", k, 15); require(r"proc: pictures: read \d{3,4}x\d{3,4} in", k, 120)
+    # As large as the window gets, where it needs the most memory, and turned there.
+    k = q.mark(); keys("meta_l-up"); require(r"proc: pictures: window (?:8|9|10)\d\dx\d+", k, 15); require(r"proc: pictures: read \d{3,4}x\d{3,4} in", k, 120)
+    k = q.mark(); keys("r"); require(r"proc: pictures: 100%, turned 1", k, 15); require(r"proc: pictures: read \d{3,4}x\d{3,4} in", k, 120); time.sleep(0.8); q.shot("pictures-full")
+    k = q.mark(); keys("pgdn"); require(r"proc: pictures: JPEG 61x47", k, 30); require(r"proc: pictures: read 61x47 in \d+ ms(?=\s)", k, 30)
+    k = q.mark(); keys("right"); require(r"proc: pictures: JPEG \d+x\d+", k, 30); require(r"proc: pictures: read ", k, 30)
+    k = q.mark(); keys("right"); require(r"proc: pictures: JPEG 61x47", k, 30); require(r"proc: pictures: read 61x47 in \d+ ms, damaged", k, 30); time.sleep(0.6); q.shot("pictures-damaged")
+    k = q.mark(); keys("right"); require(r"proc: pictures: no picture: ", k, 30); time.sleep(0.6); q.shot("pictures-none")
+    k = q.mark(); keys("right"); require(r"proc: pictures: PNG 4000x3000", k, 30)
+    # Closed while it reads.
+    k = q.mark(); keys("ctrl-w"); require(r'wm: app window "BIG\.PNG" gone', k, 15); q.click(100, 300)
 
 
 def desktops(q, require):

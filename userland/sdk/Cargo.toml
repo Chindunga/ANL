@@ -12,6 +12,7 @@ test = false
 aurora-userland = { path = ".." }
 appkit = { path = "../../appkit" }
 textedit = { path = "../../textedit" }
+pictures = { path = "../../pictures" }
 gfx = { package = "aurora-gfx", path = "../../gfx" }
 
 # The new-app template (docs/SDK.md) is built with every image, so it never stops compiling.
@@ -30,3 +31,7 @@ path = "src/bin/sdkpad.rs"
 [[bin]]
 name = "edit"
 path = "src/bin/edit.rs"
+
+[[bin]]
+name = "pictures"
+path = "src/bin/pictures.rs"

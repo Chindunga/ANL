@@ -141,6 +141,7 @@ dependencies = [
  "fontdue",
  "libm",
  "miniz_oxide",
+ "pictures",
  "rustybuzz",
  "udsp",
  "unicode-bidi",
@@ -1130,6 +1131,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62d9a86c292b165f757e47e7fd66855def189b2564609bc4203727b27c33db22"
 dependencies = [
  "x86_64",
+]
+
+[[package]]
+name = "pictures"
+version = "1.0.0"
+dependencies = [
+ "miniz_oxide",
 ]
 
 [[package]]

@@ -127,6 +127,11 @@ pub const REPEATS: [&str; 4] = ["off", "slow", "normal", "fast"];
 
 /// The app that changes text files, as `run` knows it.
 const EDITOR: &str = "edit";
+/// The app that shows them, by the name `run` knows.
+const PICTURES: &str = "pictures";
+
+/// Whether Files opens this in Pictures (`pictures::is_picture` is what that reads).
+pub fn is_picture(path: &str) -> bool { path.rsplit_once('.').is_some_and(|(_, e)| ["png", "jpg", "jpeg", "bmp"].iter().any(|p| e.eq_ignore_ascii_case(p))) }
 /// How long after an app's last new picture Notes reads its document again.
 const NOTES_WAIT_MS: u64 = 700;
 /// How often Files scrolls on while a box is drawn beyond what shows of the folder.
@@ -1614,6 +1619,7 @@ impl Desktop {
 
     pub fn open_file(&mut self, path: &str, p: &mut dyn Provider) {
         if path.ends_with(".aap") { self.open_package(path, p); return; }
+        if is_picture(path) { self.start_app(PICTURES, path, p); return; }
         if is_media(path) { self.open_media(path, p); return; }
         self.notes.path = path.to_string();
         self.notes.text = match p.read_text(path) { Ok(t) => t, Err(e) => format!("Cannot open this document: {}", e) };

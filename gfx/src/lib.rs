@@ -30,6 +30,6 @@ pub mod sysabi;
 pub mod task_manager;
 
 pub use canvas::{mix, rgb, Canvas, Color};
-pub use desktop::{is_media, App, Desktop, Event, Key, MediaDraw, MediaTick, Redraw};
+pub use desktop::{is_media, is_picture, App, Desktop, Event, Key, MediaDraw, MediaTick, Redraw};
 pub use text::{Face, Fonts};
 pub use intl;

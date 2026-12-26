@@ -14,3 +14,6 @@ intl = { package = "aurora-intl", path = "../intl" }
 apppkg = { path = "../apppkg" }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+
+[dev-dependencies]
+pictures = { path = "../pictures" }

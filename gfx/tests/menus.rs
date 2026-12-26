@@ -415,3 +415,13 @@ fn a_menu_on_the_second_display() {
     t.d.set_outputs(&[]).unwrap();
     assert!(t.d.menu.is_none());
 }
+
+/// Pictures go to the app that reads them, and it reads what is sent there.
+#[test]
+fn pictures_open_in_their_app() {
+    use aurora_gfx::is_picture;
+    for n in ["/a/b.png", "x.JPG", "c.jpeg", "d.Bmp", "e.gif", "png", "f.txt", "/a.png/readme", "", "clip.avi"] { assert_eq!(is_picture(n), pictures::is_picture(n), "{n}"); }
+    let (mut d, mut p) = (common::desktop(), Sys::default());
+    d.open_file("/home/alice/Pictures/Trip 1.png", &mut p);
+    assert_eq!(p.started, [("pictures".to_string(), "/home/alice/Pictures/Trip 1.png".to_string())]);
+}

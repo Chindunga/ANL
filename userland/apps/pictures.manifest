@@ -1,0 +1,6 @@
+name=pictures
+version=1.0.0
+abi=1
+title=Pictures
+summary=Shows PNG, JPEG and BMP pictures
+permissions=files.read

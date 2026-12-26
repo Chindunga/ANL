@@ -4,7 +4,7 @@
 # shell lines from the tests. Run from the repository root after `scripts/build-media.sh`.
 set -euo pipefail
 C=fuzz/corpus; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/net $C/print $C/wifi $C/aml $C/stack $C/updates $C/certs
+mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/net $C/print $C/wifi $C/aml $C/stack $C/updates $C/certs $C/picture
 sel() { { printf "\\x$(printf %02x "$1")"; cat "$2"; } > "$3"; }
 # File systems (first byte: 0 scan, 1 FAT12, 2 FAT16, 3 FAT32, 4 exFAT, 5 ext, 6 NTFS, 7 ISO, 8 AuraFS, 9 APFS).
 truncate -s 1M $T/f12; mkfs.fat -F 12 $T/f12 >/dev/null; MTOOLS_SKIP_CHECK=1 mmd -i $T/f12 ::/d; echo hi > $T/hi; MTOOLS_SKIP_CHECK=1 mcopy -i $T/f12 $T/hi ::/d/hi.txt
@@ -51,6 +51,8 @@ for name, pick, shown in [("rsa-p384-p256", 0, ["web-p256", "mid-p384"]), ("rsa"
                           ("shop", 5, ["shop"]), ("inside", 6, ["web-inside", "own"]), ("itself", 7, ["own-made"]), ("forged", 0, ["forged", "shop"]), ("below", 0, ["web-below", "below", "mid-p384"]), ("outside", 0, ["web-outside", "own"])]:
     open(f"{sys.argv[2]}/{name}", "wb").write(bytes([pick]) + b"".join(len(c).to_bytes(2, "little") + c for c in map(der, shown)))
 PY
+# Pictures: the part and the size first, all of it in 40x30 here.
+for f in pictures/tests/data/*; do { printf '\x27\x00\x1d\x00\x00\x00\x00\x00\x00\x06'; cat "$f"; } > $C/picture/$(basename "$f"); done
 # Programs.
 for p in hello aiotest sigtest memtest; do cp userland/target/x86_64-unknown-none/release/$p $C/elf/$p; done
 # Media.

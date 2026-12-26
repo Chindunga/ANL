@@ -91,7 +91,7 @@ the text goes with the pointer, drawn like a menu over the windows, on every dis
 - **What is taken:** Print (or Super+Shift+3) takes the display the pointer is on, Alt+Print (Super+Shift+5) the window in front, and
   Shift+Print (Super+Shift+4) an area, chosen by dragging or with the arrow keys. The View menu has all three. The pointer is
   never on them. A window's picture has only the window, also where another covers it, and its round corners are clear.
-- **Where it goes:** `~/Pictures/Screenshot <date> <time>.png`. A notice says so.
+- **Where it goes:** `~/Pictures/Screenshot <date> <time>.png`. A notice says so. Files opens it in [Pictures](PICTURES.md).
 - **No program can take one**, and none is told of one. There is no call for it: the picture goes from the desktop to the
   kernel, which writes it as the person (`aush/src/pictures.rs`).
 - **Labels:** the file gets the highest [level](SECURITY-BASELINE.md#labels-and-clearances) of what the person has read since

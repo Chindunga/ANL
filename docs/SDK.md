@@ -48,6 +48,7 @@ Every other method has a default that does nothing:
 - `lifecycle` is told when the app's state changes.
 - `file_chosen` receives the answer from the file dialog.
 - `tick` runs about ten times a second.
+- `work` (1.10) is for what takes longer: it does a piece and says whether there is more. It is called again at once as long as there is, with keys, clicks and drawing in between, so a piece should take less than 50 ms.
 
 `cx.set_title` (1.4) gives the window another title, such as the name of the file it shows. `aurora_sdk::args()` and `started_in()` (1.4) are the words after `run <app>` and the folder it was started from.
 
@@ -245,7 +246,7 @@ Event::Drop { token, .. } => {
 
 | Version | Rule |
 |---|---|
-| SDK version | `appkit::SDK_VERSION` is 1.9 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader; 1.4 undo, finding, tabs, double presses, and windows that change their size and title; 1.5 files read in parts; 1.6 the date and time; 1.7 files written in parts; 1.8 the menu of a text; 1.9 dragging text). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
+| SDK version | `appkit::SDK_VERSION` is 1.10 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader; 1.4 undo, finding, tabs, double presses, and windows that change their size and title; 1.5 files read in parts; 1.6 the date and time; 1.7 files written in parts; 1.8 the menu of a text; 1.9 dragging text; 1.10 long work in pieces). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
 | Supported systems | ABI 1.15 and later (`appkit::compat::MIN_ABI`). `Features::for_abi(aurora_sdk::abi_minor())` says what a system offers, and the runner checks it. |
 | Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop, before 1.29 no mouse wheel, and before 1.30 no Page Up and Page Down, while the arrow keys come without Shift and the screen reader knows only the window's title. Before 1.31 windows keep their size and title, before 1.33 there is no menu of a text, and before 1.34 no text is dragged. |
 | How it is tested | `appkit` has host tests (47, plus the API tests). The QEMU display suite (`sdk_app` in `scripts/qemu-test.py`) runs `sdkdemo`, which checks the services itself. The suite then drives it as a person would: typing, clicks, the clipboard keys, a notification, the save dialog, losing and regaining the focus, and closing it. It drives `sdkpad` as well (`sdk_pad`), and the accessibility suite does with the screen reader on (`accessible_app`). |
@@ -260,7 +261,7 @@ Event::Drop { token, .. } => {
 `userland/sdk/src/bin/sdkpad.rs` is a small notepad with what 1.2 and 1.3 added: menus with shortcuts, a text area
 with parts of it cut, copied and pasted, a choice and a picture. It keeps its text in its own folder.
 
-`userland/sdk/src/bin/edit.rs` is the system's [Text Editor](TEXT-EDITOR.md), a whole app with what 1.4 added.
+`userland/sdk/src/bin/edit.rs` is the system's [Text Editor](TEXT-EDITOR.md), a whole app with what 1.4 added. `pictures.rs` beside it is [Pictures](PICTURES.md), which shows how to do long work (1.10) and draw its result.
 
 ## Not yet
 

@@ -1,0 +1,63 @@
+# Pictures
+
+Shows PNG, JPEG and BMP files, one after the other in their folder. It comes with the system, sealed under
+`/System/Applications/Pictures.app`, and is an app like any other: written with the [SDK](SDK.md)
+(`userland/sdk/src/bin/pictures.rs`), in ring 3, asking for `files.read` the first time it reads a file.
+
+## Starting it
+
+- Open a picture in Files or Find, or with `open <file>` in the Terminal. [Screenshots](GRAPHICS.md#screenshots) are in the
+  folder Pictures of your home.
+- Open the app from `/System/Applications`, or by its name in Find, and choose a file with Ctrl+O.
+- `run pictures [file]` in the Terminal.
+- Drop a file from Files on its window.
+
+## Keys
+
+| Key | Does |
+|---|---|
+| Right, Left | The next and the previous picture of the folder, while all of this one is to be seen. When it is larger than the window: move in it, as Up and Down do |
+| Page Down, Page Up | The next and the previous one, always |
+| +, - | Larger, smaller: 5, 10, 25, 50, 75, 100, 200, 400 and 800 percent. Smaller than what fits is not offered |
+| 0, 1 | As large as fits, and full size: one pixel of the picture for one of the screen |
+| R, L | Turn right, turn left. Only what is seen turns; the file is never changed |
+| Ctrl+O, Ctrl+W | Open, Close |
+
+The menu bar and the buttons at the bottom have the same. With the mouse, dragging moves a picture that is larger than the window, and
+the wheel makes it larger and smaller. The line at the bottom says how large the picture is, its format, the size it is shown in and which
+one of the folder it is. The screen reader is told the name and the size.
+
+## What it reads
+
+| Format | Read | Not read |
+|---|---|---|
+| PNG | All kinds: grey, colours, a list of colours, 1 to 16 bits, transparent, interlaced | Moving ones show their first picture |
+| JPEG | Baseline and progressive; grey, YCbCr, RGB, CMYK and YCCK, any sampling. Turned as the camera says (Exif) | Arithmetic coding, lossless, 12 bits |
+| BMP | 1, 4, 8, 16, 24 and 32 bits | Packed ones (RLE), headers before Windows 3 |
+
+What is transparent shows the window's own colour. Colour profiles and gamma are not looked at.
+
+## Large pictures
+
+An app may map 16 MiB, and a photo of 12 megapixels has 36 MiB of pixels. So the picture is never in memory as a whole: the
+decoder (the `pictures` crate, `no_std`, without `unsafe`) reads the file as it goes and keeps only what the window shows, in the
+size it shows it. What is seen smaller is the exact mean of the pixels it stands for. At full size only the part in the window is kept,
+and some around it, so that moving in it is quick. A JPEG that is shown much smaller is decoded at an eighth, a quarter or half of its size.
+
+What it takes depends on the window, not on the file. The one exception is a progressive JPEG, whose coefficients are needed until the last scan: they are
+kept only for the part and the size that is shown, and there is a limit. A picture for which there is not enough memory says so. Sides can
+have up to 100,000 pixels.
+
+It reads for 25 ms at a time, so keys and clicks count meanwhile, and going on to the next picture does not wait for this one.
+
+## Damaged and hostile files
+
+A file that breaks off or has wrong data in the middle shows what could be read, and the line at the bottom says "damaged". A picture is
+decoded in the app's own process, with no more rights than to read files: it has no network, and cannot write. The decoder is checked by
+host tests, against pictures decoded by libjpeg and with each byte of a file damaged in turn, and by the fuzz target `picture`.
+
+The log has sizes and times, never a name.
+
+## Limits
+
+One window shows one picture. Nothing can be changed or saved; there is no GIF, WebP, TIFF or HEIC, and no printing yet.

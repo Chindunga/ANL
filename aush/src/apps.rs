@@ -36,7 +36,7 @@ pub const BUILT_IN: [&str; 8] = ["Files", "Terminal", "Find", "Settings", "Notes
 
 /// Programs of their own that come sealed with the system: the name `run` knows, and what they are called. Each asks
 /// for its permissions like an installed app. They are renewed with the system, never installed, changed or removed.
-pub const SEALED: [(&str, &str); 1] = [("edit", "Text Editor")];
+pub const SEALED: [(&str, &str); 2] = [("edit", "Text Editor"), ("pictures", "Pictures")];
 
 fn lib_dirs(home: &str) -> [String; 3] {
     [format!("{}/Library", home), format!("{}/Library/Application Support", home), format!("{}/Library/Preferences", home)]

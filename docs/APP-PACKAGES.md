@@ -16,7 +16,7 @@ Name.app/Contents/Resources/   bundle resources
 
 | Location | What lives there | Who can change it |
 |---|---|---|
-| `/System/Applications` | Built-in apps: Files, Terminal, Find, Settings, Notes, Task Manager, Player, Software, and [Text Editor](TEXT-EDITOR.md) | Nobody while the system runs (System Integrity). The kernel puts Text Editor there, a signed package in a bundle like any other; it asks for its permissions, and cannot be installed over or removed |
+| `/System/Applications` | Built-in apps: Files, Terminal, Find, Settings, Notes, Task Manager, Player, Software, [Text Editor](TEXT-EDITOR.md) and [Pictures](PICTURES.md) | Nobody while the system runs (System Integrity). The kernel puts the last two there, signed packages in bundles like any other; they ask for their permissions, and cannot be installed over or removed |
 | `/System/Library/Packages` | Signed catalog shipped with the system (sample app and tool) | Nobody (sealed) |
 | `/Applications` | Apps installed for everyone | Admin |
 | `~/Applications` | Apps installed for one user | That user |

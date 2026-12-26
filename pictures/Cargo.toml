@@ -1,0 +1,8 @@
+[package]
+name = "pictures"
+version = "1.0.0"
+edition = "2021"
+description = "PNG, JPEG and BMP pictures read as a stream: only the part and the size that is shown is kept, whatever the file's size"
+
+[dependencies]
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }

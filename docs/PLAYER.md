@@ -22,8 +22,8 @@ Screenshots from a real QEMU run:
 | `.mp4` | H.264/AVC or H.265/HEVC video, optionally with AAC-LC | Flat MP4; mono/stereo AAC-LC at 44.1 or 48 kHz |
 | `.h264` | H.264/AVC elementary stream | Annex B, video only |
 | `.h265`, `.hevc` | H.265/HEVC elementary stream | Annex B, video only; 8-bit and Main 10 |
-| `.jpg`, `.jpeg` | Baseline or progressive JPEG (grey, or colour at 4:4:4, 4:2:2, 4:4:0 or 4:2:0) | Still picture |
-| `.bmp` | Uncompressed 24-bit BGR or 32-bit BGRX | Still picture |
+| `.jpg`, `.jpeg` | Baseline or progressive JPEG (grey, or colour at 4:4:4, 4:2:2, 4:4:0 or 4:2:0) | Still picture, for programs that ask the Player; from Files and with `open`, [Pictures](PICTURES.md) shows it |
+| `.bmp` | Uncompressed 24-bit BGR or 32-bit BGRX | The same |
 
 Audio is converted to 48 kHz 16-bit stereo. Files uses the extension to
 route a file to Player; Player then checks its contents. Like [VLC's core

@@ -216,7 +216,7 @@ contact, with no details of the hole.
 | `media/` | `aurora-media`: freestanding WAV, MP3, AVI/MJPEG, H.264/AVC and H.265/HEVC decoding, plus stereo conversion and presentation timing |
 | `aush/` | Aura Shell: the call list, accounts (`/etc/aura/users`), the first-boot FHS seed, and the session that runs commands |
 | `gfx/` | `no_std` renderer and window manager: SDF shapes, blur/glass, shadows, text, icons, windows (drag, edge resize, focus, minimise, maximise, close), Terminal, Files, Notes, Settings, Player, Find |
-| `appkit/`, `userland/sdk/`, `textedit/` | The application SDK: controls, input, lifecycle and file dialog (host-tested), and the system side (the app runner, files, clipboard, notifications); see `docs/SDK.md`. The Text Editor is built with it (`docs/TEXT-EDITOR.md`) |
+| `appkit/`, `userland/sdk/`, `textedit/`, `pictures/` | The application SDK: controls, input, lifecycle and file dialog (host-tested), and the system side (the app runner, files, clipboard, notifications); see `docs/SDK.md`. The Text Editor (`docs/TEXT-EDITOR.md`) and Pictures (`docs/PICTURES.md`) are built with it; `pictures/` reads PNG, JPEG and BMP in little memory |
 | `udsp/` | Universal Directory Search Protocol: per-user index; authorisation happens before matching |
 | `tools/preview/` | Runs the real desktop + shell + AuraFS on the host (RAM disk) and writes `target/preview/*.ppm` |
 | `crypto/` | `aurora-crypto`: CSPRNG, AEAD, Argon2id/HKDF, sealed boxes, program signatures (thin wrappers over the crates above) |
@@ -339,6 +339,8 @@ For native console programs, see the [versioned console ABI](docs/NATIVE-CONSOLE
   toward the 0.8 lockout.
 - Ctrl+E (or Edit in the title bar) opens the document in Notes in the [Text Editor](docs/TEXT-EDITOR.md), which can
   also be started from Files, Find, or with `run edit <file>`.
+- A PNG, JPEG or BMP file opens in [Pictures](docs/PICTURES.md): Left and Right go through the folder, + and - make it larger
+  and smaller, R and L turn it.
 - Files makes folders (Ctrl+N), gives other names (F2), copies and moves (Ctrl+C, Ctrl+X and Ctrl+V, or dragging onto a
   folder or a place at the side). Delete puts things into the Trash, from where File > Put Back returns them;
   Shift+Delete deletes for good, after a question. Shift or Ctrl with a click, Shift with the arrows and Ctrl+A choose
