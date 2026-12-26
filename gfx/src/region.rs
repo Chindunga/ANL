@@ -1,5 +1,5 @@
 //! Settings > Region: the language with an example of what it writes, the keyboard, the computer's name, what sets the
-//! clock, and the time zone. The language and the keyboard are the person's; the other two are the system's, which its settings service
+//! clock, the date and the time, and the time zone. The language and the keyboard are the person's; the other two are the system's, which its settings service
 //! keeps (`Provider::config`), and an administrator's to change.
 use crate::canvas::{mix, Canvas, Color};
 use crate::desktop::Rect;
@@ -16,6 +16,64 @@ pub const PAGE: usize = 7;
 pub const NAME_MAX: usize = 32;
 const QUERY_MAX: usize = 32;
 
+/// A date and a time that are being chosen, part by part: year, month, day, hour, minute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct When {
+    pub parts: [u32; 5],
+    /// The part the keyboard is at, and how many digits of it were typed.
+    pub at: usize,
+    typed: usize,
+}
+/// What the parts can be. The system takes no other years (`kernel/src/timeport.rs`).
+const PARTS: [(u32, u32); 5] = [(2026, 2099), (1, 12), (1, 31), (0, 23), (0, 59)];
+
+impl When {
+    /// `now` is in seconds since 1970; `zone` how far the clock on the wall is from that, in minutes.
+    pub fn new(now: i64, zone: i32) -> When {
+        let c = zones::civil(now, zone);
+        When { parts: [(c.year.max(0) as u32).clamp(PARTS[0].0, PARTS[0].1), c.month, c.day, c.hour, c.minute], at: 0, typed: 0 }
+    }
+    /// The most this part can be: a month has its own last day.
+    fn most(&self, part: usize) -> u32 {
+        let [y, m, ..] = self.parts;
+        if part != 2 { return PARTS[part].1; }
+        match m { 4 | 6 | 9 | 11 => 30, 2 => if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 29 } else { 28 }, _ => 31 }
+    }
+    /// Nothing is half typed any more, and it is a day that there is.
+    pub fn settle(&mut self) {
+        self.typed = 0;
+        for i in 0..5 { self.parts[i] = self.parts[i].clamp(PARTS[i].0, self.most(i)); }
+    }
+    pub fn go(&mut self, to: usize) { self.settle(); self.at = to.min(4); }
+    /// One more or one less, round the end.
+    pub fn step(&mut self, up: bool) {
+        self.settle();
+        let (least, most, v) = (PARTS[self.at].0, self.most(self.at), &mut self.parts[self.at]);
+        *v = if up { if *v >= most { least } else { *v + 1 } } else if *v <= least { most } else { *v - 1 };
+        self.settle();
+    }
+    /// A digit, or what stands between two parts; false for anything else.
+    pub fn key(&mut self, c: char) -> bool {
+        let Some(d) = c.to_digit(10) else {
+            // Behind a part that is complete it is there already.
+            if matches!(c, '-' | '/' | '.' | ' ' | ':') { if self.typed > 0 { self.go(self.at + 1); } return true; }
+            return false;
+        };
+        let (wide, v) = (if self.at == 0 { 4 } else { 2 }, &mut self.parts[self.at]);
+        *v = if self.typed == 0 { d } else { *v * 10 + d };
+        self.typed += 1;
+        // No other digit fits, so this part is complete.
+        if self.typed == wide || self.at > 0 && *v * 10 > PARTS[self.at].1 { self.go(self.at + 1); }
+        true
+    }
+    /// As the system takes it: `2026-12-25 17:30`.
+    pub fn text(&self) -> String { let [y, m, d, h, min] = self.parts; format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}") }
+    fn part(&self, i: usize) -> String {
+        let v = self.parts[i];
+        if i == self.at && self.typed > 0 { format!("{v}") } else if i == 0 { format!("{v:04}") } else { format!("{v:02}") }
+    }
+}
+
 #[derive(Default)]
 pub struct RegionState {
     /// As the system has them.
@@ -30,8 +88,11 @@ pub struct RegionState {
     pub server: String,
     pub clock_set: String,
     pub clock_trouble: String,
-    /// When they were read, in seconds since 1970; 0 without a system that says.
+    /// The time, in seconds since 1970, and when that was so for the desktop, in ms; 0 without a system that says.
     pub now: i64,
+    pub now_at: u64,
+    /// The date and the time as they are being chosen.
+    pub when: Option<When>,
     /// The computer's name as it is being typed.
     pub name: Option<String>,
     pub query: String,
@@ -77,6 +138,11 @@ impl RegionState {
         if fits { name.push(c); }
         fits
     }
+
+    /// The date and the time shown: what is being chosen, or what the clock says.
+    pub fn shown_time(&self) -> When { self.when.clone().unwrap_or_else(|| When::new(self.now, zones::find(&self.zone).map_or(0, |z| z.offset(self.now)))) }
+    /// Whether a person may set the clock: not while the network does.
+    pub fn can_set(&self, admin: bool) -> bool { admin && !self.net_clock && self.now > 0 }
 
     /// The name that was typed, if the computer has another one.
     pub fn new_name(&self) -> Option<&str> { self.name.as_deref().filter(|n| !n.is_empty() && *n != self.hostname) }
@@ -130,6 +196,14 @@ pub fn name_rect(w: f32) -> Rect { Rect::new(16.0, TOP + 178.0, half(w) - 96.0, 
 pub fn rename_rect(w: f32) -> Rect { Rect::new(16.0 + half(w) - 88.0, TOP + 178.0, 88.0, 38.0) }
 pub fn share_rect(w: f32) -> Rect { Rect::new(16.0, TOP + 258.0, half(w), 62.0) }
 pub fn clock_rect(w: f32) -> Rect { Rect::new(16.0, TOP + 330.0, half(w), 62.0) }
+pub fn when_rect(w: f32) -> Rect { Rect::new(16.0, TOP + 400.0, half(w) - 96.0, 36.0) }
+pub fn set_rect(w: f32) -> Rect { Rect::new(16.0 + half(w) - 88.0, TOP + 400.0, 88.0, 36.0) }
+/// Where a part of the date and the time is.
+pub fn part_rect(w: f32, i: usize) -> Rect {
+    let r = when_rect(w);
+    let x = if i == 0 { 0.0 } else { 44.0 + (i - 1) as f32 * 34.0 + if i > 2 { 10.0 } else { 0.0 } };
+    Rect::new(r.x + 10.0 + x, r.y + 6.0, if i == 0 { 38.0 } else { 26.0 }, r.h - 12.0)
+}
 pub fn zone_rect(w: f32) -> Rect { Rect::new(right(w), TOP, half(w), 60.0) }
 pub fn search_rect(w: f32) -> Rect { Rect::new(right(w), TOP + 70.0, half(w), 30.0) }
 pub fn row_rect(w: f32, slot: usize) -> Rect { Rect::new(right(w), TOP + 108.0 + slot as f32 * ROW_H, half(w), ROW_H - 2.0) }
@@ -185,6 +259,25 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, layout: &str, admin
         crate::sysui::toggle(cv, Rect::new(r.x + r.w - 62.0, r.y + 9.0, 46.0, 24.0), on, !admin, acc, pal);
     }
 
+    let r = when_rect(w);
+    let (can, when) = (s.can_set(admin), s.shown_time());
+    if s.now > 0 {
+        cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, pal.card, 1.0);
+        cv.stroke_rrect(r.x, r.y, r.w, r.h, 12.0, 1.0, if s.when.is_some() { acc } else { pal.ink3 }, if s.when.is_some() { 0.8 } else { 0.25 });
+        for i in 0..5 {
+            let c = part_rect(w, i);
+            let on = s.when.is_some() && i == when.at;
+            if on { cv.fill_rrect(c.x, c.y, c.w, c.h, 6.0, mix(acc, pal.card, 0.70), 1.0); }
+            let ink = if can { pal.ink } else { pal.ink3 };
+            f.draw_centered(cv, Face::Regular, T_BODY, c.x + c.w * 0.5, r.y + 22.5, &when.part(i), ink, 1.0);
+            if let Some(t) = ["-", "-", "", ":"].get(i) { f.draw_centered(cv, Face::Regular, T_BODY, c.x + c.w + 4.0, r.y + 22.0, t, pal.ink3, 1.0); }
+        }
+        let b = set_rect(w);
+        let on = can && s.when.is_some();
+        cv.fill_rrect(b.x, b.y, b.w, b.h, 12.0, if on { mix(acc, BLACK, 0.30) } else { pal.card }, 1.0);
+        f.draw_centered(cv, Face::Semibold, T_BODY, b.x + b.w * 0.5, b.y + 22.5, "Set", if on { WHITE } else { pal.ink3 }, 1.0);
+    }
+
     let r = zone_rect(w);
     cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0);
     f.draw(cv, Face::Regular, T_BODY, r.x + 16.0, r.y + 26.0, msg(&l, Msg::TimeZone), pal.ink, 1.0, 0.0);
@@ -204,4 +297,38 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, layout: &str, admin
         f.draw_right(cv, Face::Regular, T_SMALL, r.x + r.w - 14.0, r.y + 18.5, &intl::tz_text(*m), pal.ink2, 1.0);
     }
     if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 14.0, &s.msg, if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn typed(w: &When, t: &str) -> String { let mut w = w.clone(); for c in t.chars() { assert!(w.key(c), "{c}"); } w.settle(); w.text() }
+
+    #[test]
+    fn a_date_and_a_time_are_chosen() {
+        let w = When::new(1_798_219_200, 60);
+        assert_eq!(w.text(), "2026-12-25 18:20");
+        // All of it, with and without what stands between the parts, and parts of one digit.
+        for t in ["2028-02-29 23:59", "202802292359", "2028/2/29 23.59", "2028 2 29 23 59"] { assert_eq!(typed(&w, t), "2028-02-29 23:59", "{t}"); }
+        assert_eq!(typed(&w, "2027-6-5 7:8"), "2027-06-05 07:08");
+        // Only some of it, and what is no date.
+        assert_eq!(typed(&w, "2031"), "2031-12-25 18:20");
+        assert_eq!(typed(&w, "2027-02-31 24:5"), "2027-02-28 23:05");
+        assert_eq!(typed(&w, "1999-00-00 00:00"), "2026-01-01 00:00");
+        assert_eq!(typed(&w, "9999"), "2099-12-25 18:20");
+        assert!(!w.clone().key('x'));
+    }
+    #[test]
+    fn steps_go_round() {
+        let mut w = When::new(1_798_219_200, 60);
+        w.go(1); w.step(true); assert_eq!(w.text(), "2026-01-25 18:20");
+        w.step(false); w.step(false); assert_eq!(w.text(), "2026-11-25 18:20");
+        w.go(2); for _ in 0..6 { w.step(true); } assert_eq!(w.text(), "2026-11-01 18:20");
+        w.step(false); assert_eq!(w.text(), "2026-11-30 18:20");
+        // A shorter month has another last day.
+        w.go(1); for _ in 0..3 { w.step(true); } assert_eq!(w.text(), "2026-02-28 18:20");
+        w.go(9); w.step(false); assert_eq!((w.at, w.text().as_str()), (4, "2026-02-28 18:19"));
+        w.go(0); w.step(false); assert_eq!(w.text(), "2099-02-28 18:19");
+    }
 }

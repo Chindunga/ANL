@@ -32,6 +32,8 @@ const STOP: u8 = 20;
 pub(super) const FIND: u8 = 21;
 pub(super) const NEARBY: u8 = 22;
 pub(super) const ADD: u8 = 23;
+pub(super) const WHEN: u8 = 24;
+const SET: u8 = 25;
 const SWITCHES: u8 = 32;
 
 /// Where the keyboard is in a window: a control, the item of it, and whether to outline it.
@@ -254,6 +256,11 @@ impl Desktop {
                 v.push(Control::button(THIRD, "Rename", region::rename_rect(w), self.admin && k.new_name().is_some()));
                 for (id, name, r, about, on) in [(SHARE, intl::Msg::OnTheNetwork, region::share_rect(w), k.about_name(), k.shared), (CLOCK, intl::Msg::NetworkClock, region::clock_rect(w), k.about_clock(), k.net_clock)] {
                     v.push(Control::new(id, Kind::Button, Node::new(Role::CheckBox, m(name), r).value(about).states(if on { CHECKED } else { UNCHECKED } | if self.admin { 0 } else { DISABLED })));
+                }
+                if k.now > 0 {
+                    let can = k.can_set(self.admin);
+                    v.push(Control::new(WHEN, Kind::Own, Node::new(Role::TextField, m(intl::Msg::DateAndTime), region::when_rect(w)).value(k.shown_time().text()).states(if can { 0 } else { DISABLED })));
+                    v.push(Control::button(SET, "Set", region::set_rect(w), can && k.when.is_some()));
                 }
                 v.push(Control::new(0, Kind::Said, Node::new(Role::Status, m(intl::Msg::TimeZone), region::zone_rect(w)).value(format!("{}, {}", k.zone, k.about_zone()))));
                 v.push(Control::new(SEARCH, Kind::Own, Node::new(Role::TextField, "Search", region::search_rect(w)).value(k.query.clone())));

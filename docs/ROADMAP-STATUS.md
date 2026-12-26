@@ -935,7 +935,7 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   the language, the keyboard and the computer's name.
 - **The clock (2026-12-25).** `timed` is a new daemon under initd and the sole authority for the time of day. It asks
   a server with NTP (`netproto::ntp`, 7 host tests, the `dns` fuzz target), once an administrator has switched that on
-  (`network-time`, off at first), and takes a time set by hand (`clock set`). The kernel sets its clock and the clock
+  (`network-time`, off at first), and takes a time set by hand (`clock set`, or the field in Settings > Region). The kernel sets its clock and the clock
   chip by what `timed` says, but only for a server that is to be asked, and only to a time between 2026 and 2099. Changes of a minute
   or more are in the audit log. A round is two questions that agree, then an hour or more of rest; without a server
   the daemon never runs. The question holds 64 random bits and nothing of the machine. The `clock` suite has a server

@@ -201,7 +201,9 @@ for the session but cannot be saved.
 
 Settings > Region has the language and the keyboard as well, and the system's time zone and name, which an administrator
 can change. The language shows how it writes a date, a time and a number. Typing finds a time zone by a part of its name,
-and Enter takes it; the page then says whether the system has it. A switch lets others on the network find the computer by its name, and says by which. Its layout is in `gfx/src/region.rs`. The host test
+and Enter takes it; the page then says whether the system has it. A switch lets others on the network find the computer by its name, and says by which. An
+administrator sets the date and the time in a field: digits fill it part by part, Left and Right go between the parts, Up and
+Down change one, Enter sets the clock. It is not available while the network sets the clock. The page's layout is in `gfx/src/region.rs`. The host test
 `settings_region` and the services suite go through it.
 
 Settings > Printers works by keyboard alone as well: Up and Down choose a printer, Tab goes on to its buttons, the search, what

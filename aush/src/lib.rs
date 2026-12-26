@@ -1024,6 +1024,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         Ok(())
     }
 
+    /// A person sets the clock, by the wall clock of the system's time zone.
+    fn clock_by_hand(&mut self, day: &str, time: &str) -> Result<String, String> {
+        let t = moment(day, time, self.host.zone()).ok_or_else(|| format!("{} {} is no date and time; write them as 2026-12-25 17:30 or 2026-12-25 17:30:15", day, time))?;
+        let who = self.me.name.clone();
+        self.host.clock_set(t, &who).map(|()| format!("set to {} {}", day, time))
+    }
+
     /// Runs one command line.
     pub fn exec(&mut self, line: &str) -> Run {
         let mut r = Run::default();
@@ -1820,13 +1827,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 }
                 ["set", ..] | ["sync"] if !self.me.admin => out.push(err(name, "the clock is the system's; setting it needs an admin")),
                 ["sync"] => match self.host.clock_sync() { Ok(()) => out.push(format!("{}clock: the server is asked; `clock` says what it answered", style::OK)), Err(e) => out.push(err(name, e)) },
-                ["set", day, time] => match moment(day, time, self.host.zone()) {
-                    None => out.push(err(name, format!("{} {} is no date and time; write them as 2026-12-25 17:30 or 2026-12-25 17:30:15", day, time))),
-                    Some(t) => {
-                        let who = self.me.name.clone();
-                        match self.host.clock_set(t, &who) { Ok(()) => out.push(format!("{}clock: set to {} {}", style::OK, day, time)), Err(e) => out.push(err(name, e)) }
-                    }
-                },
+                ["set", day, time] => match self.clock_by_hand(day, time) { Ok(m) => out.push(format!("{}clock: {}", style::OK, m)), Err(e) => out.push(err(name, e)) },
                 _ => out.push(String::from("usage: clock [set <year-month-day> <hour:minute[:second]> | sync]")),
             },
             DISK => {
@@ -2311,6 +2312,8 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     /// Also what `config set` does.
     fn config_set(&mut self, key: &str, value: &str) -> Result<String, String> {
         if !self.me.admin { return Err(String::from("changing the system's settings needs an admin")); }
+        // The time is no setting that is kept: timed is asked for it.
+        if key == "clock" { return value.split_once(' ').map_or(Err(String::from("no date and time")), |(day, time)| self.clock_by_hand(day, time)); }
         self.host.config_set(key, value)
     }
     fn pkg_install(&mut self, name: &str, system: bool) -> Result<String, String> {

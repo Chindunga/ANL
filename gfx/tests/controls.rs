@@ -523,6 +523,53 @@ fn settings_region() {
     for _ in 0..100 { now += 200; d.tick(now, p); }
     assert!(d.settings.region.net.is_none() && !clock(&d).0);
 
+    // The date and the time by hand: typed, by the arrow keys, by a click on a part, and set by Enter and by the button.
+    assert_eq!(value(&d, "Date and time"), "2026-12-25 12:20");
+    press(&mut d, p, page::when_rect(r.w));
+    typed(&mut d, p, "x");
+    press(&mut d, p, page::part_rect(r.w, 0));
+    typed(&mut d, p, "2027-3-9 7");
+    assert_eq!((on(&d).name, on(&d).value), ("Date and time".into(), "2027-03-09 07:20".into()));
+    key(&mut d, p, Key::Right);
+    key(&mut d, p, Key::Up);
+    let before = p.asked.len();
+    key(&mut d, p, Key::Enter);
+    assert_eq!(p.asked[before..], ["set clock 2027-03-09 07:21"]);
+    d.render();
+    let w = window(&d, App::Settings);
+    assert!(w.children.iter().any(|n| n.role == Role::Status && n.name == "The clock is set to 2027-03-09 07:21."), "{:#?}", w.lines());
+    // Nothing was chosen since, so there is nothing to set; Escape gives up what was.
+    press(&mut d, p, page::set_rect(r.w));
+    press(&mut d, p, page::part_rect(r.w, 3));
+    key(&mut d, p, Key::Down);
+    key(&mut d, p, Key::Escape);
+    assert!(d.settings.region.when.is_none());
+    press(&mut d, p, page::set_rect(r.w));
+    assert_eq!(p.asked.len(), before + 1);
+    press(&mut d, p, page::part_rect(r.w, 3));
+    typed(&mut d, p, "9");
+    press(&mut d, p, page::set_rect(r.w));
+    assert_eq!(p.asked[before + 1..], ["set clock 2026-12-25 09:20"]);
+    // It goes on while the page is there.
+    now += 60_000;
+    d.tick(now, p);
+    d.render();
+    assert_eq!(value(&d, "Date and time"), "2026-12-25 12:21");
+    // While the network sets the clock nobody else does.
+    press(&mut d, p, page::clock_rect(r.w));
+    for _ in 0..3 { now += 200; d.tick(now, p); }
+    d.render();
+    let before = p.asked.len();
+    press(&mut d, p, page::part_rect(r.w, 0));
+    typed(&mut d, p, "2030");
+    press(&mut d, p, page::set_rect(r.w));
+    assert!(d.settings.region.when.is_none() && p.asked.len() == before);
+    d.settings.region.query.clear();
+    d.settings.region.find();
+    press(&mut d, p, page::clock_rect(r.w));
+    for _ in 0..3 { now += 200; d.tick(now, p); }
+    d.render();
+
     // A zone by a click, and the wheel.
     let first = d.settings.region.shown[d.settings.region.top + 2].0.clone();
     press(&mut d, p, page::row_rect(r.w, 2));

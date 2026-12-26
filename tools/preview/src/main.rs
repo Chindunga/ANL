@@ -187,6 +187,7 @@ fn region(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     show(d, Some(at(aurora_gfx::sysui::settings_tab(r.w, page::PAGE))), "", "region");
     show(d, None, "new y", "region-search");
     show(d, Some(at(page::name_rect(r.w))), "-desk", "region-name");
+    show(d, Some(at(page::part_rect(r.w, 1))), "3", "region-clock");
     for tag in ["ar", "de"] {
         let l = aurora_gfx::intl::find(tag).unwrap();
         d.locale = l;

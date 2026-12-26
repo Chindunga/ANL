@@ -1,5 +1,5 @@
 //! What is done in Settings > Region (`crate::region` has its layout and what it says).
-use super::controls::{At, MAIN, NAME, SEARCH};
+use super::controls::{At, MAIN, NAME, SEARCH, WHEN};
 use super::*;
 use crate::region::{self, PAGE};
 
@@ -17,6 +17,7 @@ impl Desktop {
         s.found_as.clear();
         s.clock_set.clear();
         s.clock_trouble.clear();
+        s.now_at = self.now;
         for (k, v) in p.config() {
             match k.as_str() {
                 "hostname" => s.hostname = v,
@@ -70,7 +71,7 @@ impl Desktop {
 
     /// The settings service was asked for a change: whether the system has it now.
     pub(super) fn region_tick(&mut self, now: u64, p: &mut dyn Provider) -> bool {
-        let named = self.region_named(now, p);
+        let named = self.region_named(now, p) | self.region_minute(now);
         let Some((key, value, until, _)) = self.settings.region.asked.take_if(|a| now >= a.3) else { return named };
         let has = p.config().iter().any(|(k, v)| k == key && *v == value);
         if !has && now < until { self.settings.region.asked = Some((key, value, until, now + LOOK_MS)); return named; }
@@ -95,6 +96,16 @@ impl Desktop {
         true
     }
 
+    /// The page's clock goes on while it is there.
+    fn region_minute(&mut self, now: u64) -> bool {
+        let s = &mut self.settings.region;
+        let secs = (now.saturating_sub(s.now_at) / 1000) as i64;
+        if self.settings.page != PAGE || s.now == 0 || (s.now + secs) / 60 == s.now / 60 { return false; }
+        (s.now, s.now_at) = (s.now + secs, s.now_at + secs as u64 * 1000);
+        self.mark_content(App::Settings);
+        self.idx(App::Settings).is_some()
+    }
+
     /// The network finds out whether the name is free, and what time it is: what it says is shown when it says it.
     fn region_named(&mut self, now: u64, p: &mut dyn Provider) -> bool {
         let Some((until, _)) = self.settings.region.net.take_if(|n| now >= n.1) else { return false };
@@ -109,6 +120,7 @@ impl Desktop {
             s.found_as = name;
         } else if (&set, &trouble) == (&s.clock_set, &s.clock_trouble) { return false; }
         (s.clock_set, s.clock_trouble) = (set, trouble);
+        (s.now, s.now_at) = (all.iter().find(|(k, _)| k == "now").and_then(|k| k.1.parse().ok()).unwrap_or(s.now), now);
         self.mark_content(App::Settings);
         true
     }
@@ -126,6 +138,29 @@ impl Desktop {
         if let Some(n) = self.settings.region.new_name().map(String::from) { self.region_ask("hostname", n, p); }
     }
 
+    /// The clock gets the date and the time that were chosen. It is the same as `clock set`.
+    fn region_set_clock(&mut self, p: &mut dyn Provider) {
+        let s = &mut self.settings.region;
+        if !s.can_set(p.is_admin()) { return; }
+        let Some(when) = s.when.as_mut().map(|w| { w.settle(); w.text() }) else { return };
+        let result = p.config_set("clock", &when);
+        self.trace.push(format!("region: clock: {}", if result.is_ok() { "asked" } else { "refused" }));
+        let s = &mut self.settings.region;
+        (s.ok, s.msg) = match result {
+            // What the clock says now, it says when it has been set.
+            Ok(_) => { s.when = None; s.net = Some((self.now + NAMED_MS, self.now + LOOK_MS)); (true, format!("The clock is set to {}.", when)) }
+            Err(e) => (false, e),
+        };
+        self.mark_content(App::Settings);
+    }
+    /// The date and the time are changed from now on, at part `i` or where the keyboard was.
+    fn region_when(&mut self, i: Option<usize>) {
+        let s = &mut self.settings.region;
+        let mut w = s.shown_time();
+        if let Some(i) = i { w.go(i); }
+        s.when = Some(w);
+    }
+
     pub(super) fn region_click(&mut self, lx: f32, ly: f32, r: Rect, p: &mut dyn Provider) {
         if region::language_rect(r.w).contains(lx, ly) { self.next_locale(1, p); }
         else if region::keyboard_rect(r.w).contains(lx, ly) { self.next_layout(1, p); }
@@ -133,6 +168,13 @@ impl Desktop {
         else if region::rename_rect(r.w).contains(lx, ly) { self.region_rename(p); }
         else if region::share_rect(r.w).contains(lx, ly) { let to = if self.settings.region.shared { "off" } else { "on" }; self.region_ask("discoverable", String::from(to), p); }
         else if region::clock_rect(r.w).contains(lx, ly) { let to = if self.settings.region.net_clock { "off" } else { "on" }; self.region_ask("network-time", String::from(to), p); }
+        else if region::when_rect(r.w).contains(lx, ly) {
+            if !self.settings.region.can_set(self.admin) { return; }
+            self.region_when(Some((0..5).rev().find(|&i| lx >= region::part_rect(r.w, i).x - 4.0).unwrap_or(0)));
+            self.region_focus(WHEN, true);
+            self.mark_content(App::Settings);
+        }
+        else if region::set_rect(r.w).contains(lx, ly) { self.region_set_clock(p); }
         else if region::search_rect(r.w).contains(lx, ly) { self.region_focus(SEARCH, true); self.mark_content(App::Settings); }
         else if let Some(slot) = (0..region::capacity(r.h)).find(|&k| region::row_rect(r.w, k).contains(lx, ly)) { self.region_take(self.settings.region.top + slot, p); }
     }
@@ -152,6 +194,19 @@ impl Desktop {
             (NAME, Key::Escape) if s.name.is_some() => s.name = None,
             (NAME, Key::Enter) => self.region_rename(p),
             (NAME, _) => return Redraw::None,
+            (WHEN, Key::Enter) => self.region_set_clock(p),
+            (WHEN, Key::Escape) if s.when.is_some() => s.when = None,
+            (WHEN, Key::Char(_) | Key::Left | Key::Right | Key::Up | Key::Down) if s.can_set(self.admin) => {
+                self.region_when(None);
+                let Some(w) = self.settings.region.when.as_mut() else { return Redraw::None };
+                match k {
+                    Key::Char(c) => { w.key(c); }
+                    Key::Left => { let to = w.at.saturating_sub(1); w.go(to); }
+                    Key::Right => { let to = w.at + 1; w.go(to); }
+                    _ => w.step(k == Key::Up),
+                }
+            }
+            (WHEN, _) => return Redraw::None,
             (_, Key::Char(c)) => { if !s.search(c) { return Redraw::None; } self.region_show(); self.region_focus(SEARCH, true); }
             (_, Key::Backspace | Key::Escape) if !s.query.is_empty() => { if k == Key::Escape { s.query.clear(); } else { s.query.pop(); } s.find(); self.region_show(); self.region_focus(SEARCH, true); }
             (_, Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End) => {

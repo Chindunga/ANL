@@ -1125,10 +1125,16 @@ fn the_clock_is_set_by_an_administrator() {
         assert!(text(&s.exec(&format!("clock set {bad}"))).contains("is no date and time"), "{bad}");
     }
     assert!(text(&s.exec("clock set 2026-12-25")).contains("usage: clock"));
+    // Settings does the same.
+    let before = s.host.0.len();
+    assert_eq!(Provider::config_set(&mut s, "clock", "2026-12-25 18:20").as_deref(), Ok("set to 2026-12-25 18:20"));
+    assert_eq!((s.host.0.len(), &s.host.0[before]), (before + 1, &s.host.0[0]));
+    for bad in ["2026-12-25", "2026-02-30 10:00", ""] { assert!(Provider::config_set(&mut s, "clock", bad).is_err_and(|e| e.contains("no date and time")), "{bad}"); }
     assert!(text(&s.exec("clock sync")).contains("cannot be set"));
     assert!(text(&s.exec("become alice 1111")).contains("signed in as alice"));
     for not in ["clock set 2026-12-25 18:20", "clock sync"] { assert!(text(&s.exec(not)).contains("needs an admin"), "{not}"); }
-    assert_eq!(s.host.0.len(), 2);
+    assert!(Provider::config_set(&mut s, "clock", "2026-12-25 18:20").is_err_and(|e| e.contains("needs an admin")));
+    assert_eq!(s.host.0.len(), before + 1);
 }
 
 #[test]
