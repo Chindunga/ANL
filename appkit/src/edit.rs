@@ -309,17 +309,23 @@ impl Ui {
         to != at || (sel.is_some() && !extend)
     }
 
-    /// The pointer at (x, y) on a text control after `presses` presses: the caret goes there, or the word (2) or the
-    /// line (3) there is selected. With `extend` the selection goes on from what the press took to there.
-    pub(crate) fn point_text(&mut self, i: usize, x: i32, y: i32, presses: u8, extend: bool) {
+    /// The line of a text control under (x, y), how far into it that is, and the byte nearest to it.
+    pub(crate) fn text_under(&self, i: usize, x: i32, y: i32) -> Option<(usize, f32, usize)> {
         let r = self.widgets[i].rect;
-        let Some((text, caret)) = text_of(&self.widgets[i].kind) else { return };
+        let (text, caret) = text_of(&self.widgets[i].kind)?;
         let ls = self.text_lines(i);
         let (l, x) = match &self.widgets[i].kind {
             Kind::TextArea { top, .. } => (((*top as i32).saturating_add((y - r.y - AREA_TOP).div_euclid(self.line_h()))).clamp(0, ls.len() as i32 - 1) as usize, (x - r.x - AREA_PAD) as f32),
             _ => (0, (x - r.x) as f32 - FIELD_PAD + crate::ui::field_shift(self.widths.sum(&text[..byte_at(text, caret)]), r.w as f32)),
         };
-        let at = area::at_x(text, &ls, l, x, &self.widths);
+        Some((l, x, area::at_x(text, &ls, l, x, &self.widths)))
+    }
+
+    /// The pointer at (x, y) on a text control after `presses` presses: the caret goes there, or the word (2) or the
+    /// line (3) there is selected. With `extend` the selection goes on from what the press took to there.
+    pub(crate) fn point_text(&mut self, i: usize, x: i32, y: i32, presses: u8, extend: bool) {
+        let (Some((l, x, at)), Some((text, caret))) = (self.text_under(i, x, y), text_of(&self.widgets[i].kind)) else { return };
+        let ls = self.text_lines(i);
         let (from, to) = match presses {
             // The character under the pointer counts, not the gap nearest to it.
             2 => word(text, if at > ls[l].0 && self.widths.sum(&text[ls[l].0..at]) > x { at - text[..at].chars().next_back().map_or(0, char::len_utf8) } else { at }),

@@ -109,6 +109,14 @@ fn the_1_4_interface() {
     assert!(appkit::compat::Features::for_abi(31).sizes);
 }
 
+/// What 1.8 added.
+#[test]
+fn the_1_8_interface() {
+    assert!(appkit::SDK_VERSION >= (1, 8));
+    assert!(matches!(Decoder::new().decode(6, 30 | 40 << 16, 4)[..], [Event::Menu { x: 30, y: 40 }]));
+    let _ = Key::Menu;
+}
+
 /// What 1.6 added to this crate.
 #[test]
 fn the_1_6_interface() {

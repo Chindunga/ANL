@@ -17,6 +17,8 @@ pub enum Key {
     PageUp, PageDown,
     /// A key that moves with Shift held, which selects text (1.3; before ABI 1.30 it comes without Shift).
     Select(Way),
+    /// The Menu key, or Shift+F10 (1.8, on ABI 1.33). In a text it opens the menu of the text.
+    Menu,
 }
 
 impl Key {
@@ -72,6 +74,8 @@ pub enum Event {
     /// The person gave the window's content this size (ABI 1.31); the runner has made it so and tells the app with
     /// `App::resized`.
     Size { w: u32, h: u32 },
+    /// The other mouse button was pressed at (x, y) (1.8, on ABI 1.33). A text there opens its menu by itself.
+    Menu { x: i32, y: i32 },
 }
 
 /// Decodes surface messages. Keep one per window.
@@ -104,6 +108,7 @@ impl Decoder {
             abi::SURF_EV_POINTER => {
                 self.pointer_seen = true;
                 let (x, y) = ((a as u32 & 0xFFFF) as i32, (a as u32 >> 16) as i32);
+                if b & 0xFF == abi::SURF_PTR_MENU { out.push(Event::Menu { x, y }); return out; }
                 let phase = match b & 0xFF { abi::SURF_PTR_DOWN => Phase::Down, abi::SURF_PTR_UP => Phase::Up, _ => Phase::Move };
                 self.pointer(&mut out, Pointer { x, y, phase, buttons: (b >> 8) as u8 });
             }
@@ -134,7 +139,7 @@ pub fn special(a: i32) -> Option<Key> {
         abi::SURF_KEY_UP => Key::Up, abi::SURF_KEY_DOWN => Key::Down, abi::SURF_KEY_LEFT => Key::Left, abi::SURF_KEY_RIGHT => Key::Right,
         abi::SURF_KEY_TAB => Key::Tab, abi::SURF_KEY_BACKTAB => Key::BackTab, abi::SURF_KEY_HOME => Key::Home,
         abi::SURF_KEY_END => Key::End, abi::SURF_KEY_DELETE => Key::Delete,
-        abi::SURF_KEY_PAGE_UP => Key::PageUp, abi::SURF_KEY_PAGE_DOWN => Key::PageDown,
+        abi::SURF_KEY_PAGE_UP => Key::PageUp, abi::SURF_KEY_PAGE_DOWN => Key::PageDown, abi::SURF_KEY_MENU => Key::Menu,
         _ => return None,
     })
 }
@@ -153,6 +158,8 @@ mod tests {
         assert_eq!(d.decode(abi::SURF_EV_SPECIAL, abi::SURF_KEY_HOME, 0), vec![Event::Key(Key::Home)]);
         assert_eq!(d.decode(abi::SURF_EV_SPECIAL, abi::SURF_KEY_HOME, abi::SURF_MOD_SHIFT), vec![Event::Key(Key::Select(Way::Home))]);
         assert_eq!(d.decode(abi::SURF_EV_SPECIAL, abi::SURF_KEY_ENTER, abi::SURF_MOD_SHIFT), vec![Event::Key(Key::Enter)]);
+        assert_eq!(d.decode(abi::SURF_EV_SPECIAL, abi::SURF_KEY_MENU, 0), vec![Event::Key(Key::Menu)]);
+        assert_eq!(d.decode(abi::SURF_EV_POINTER, 30 | (40 << 16), abi::SURF_PTR_MENU), vec![Event::Menu { x: 30, y: 40 }]);
         assert!(d.decode(abi::SURF_EV_SPECIAL, 99, 0).is_empty());
         assert!(d.decode(200, 0, 0).is_empty(), "unknown kinds are ignored, so newer systems can add more");
     }

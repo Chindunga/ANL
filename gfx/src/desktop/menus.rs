@@ -1,6 +1,7 @@
 //! The bar's menus at work: what each has for the window in front, the pointer and the keyboard in them, and what an
 //! item does. Almost every item is something a key, a button or a click does too.
 use super::place::Spot;
+use crate::sysabi::{SURF_KEY_MENU, SURF_PTR_MENU};
 use super::*;
 use crate::menubar::{self, Cmd, Item, Menu, HERE};
 
@@ -219,6 +220,11 @@ impl Desktop {
             }
             App::Terminal => On::Terminal,
             App::Notes => On::Notes,
+            App::Client(slot) => {
+                let id = self.clients.iter().find(|c| c.slot == slot).map(|c| c.id);
+                if let (Some(id), Some(pt)) = (id, self.client_point(slot)) { self.pointer_event(id, SURF_PTR_MENU, pt); }
+                return Redraw::Full;
+            }
             _ => return Redraw::Full,
         };
         self.menu_on(on, (x, y), false)
@@ -244,6 +250,10 @@ impl Desktop {
             }
             App::Terminal => (On::Terminal, 30.0, TITLE_H + 24.0),
             App::Notes => (On::Notes, 30.0, TITLE_H + 24.0),
+            App::Client(_) => {
+                if let Some(id) = self.focused_client() { self.surface_events.push((id, SURF_EV_SPECIAL, SURF_KEY_MENU, 0)); }
+                return Redraw::None;
+            }
             _ => (On::Window, 30.0, TITLE_H),
         };
         self.menu_on(on, (r.x + x, r.y + y), true)

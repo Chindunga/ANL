@@ -229,6 +229,43 @@ fn menus_fit_beside_the_clock() {
     aurora_gfx::theme::set_locale(&aurora_gfx::intl::DEFAULT);
 }
 
+/// A program's window is told of the other button and of the Menu key, and shows its own menu (ABI 1.33).
+#[test]
+fn a_programs_window_has_its_own_menu() {
+    use common::System;
+    use aurora_gfx::sysabi::{SURF_EV_CLICK, SURF_EV_POINTER, SURF_EV_SPECIAL, SURF_KEY_MENU, SURF_PTR_MENU};
+    let p = &mut System;
+    let mut d = common::desktop();
+    d.surface_new(7, 300, 200, "Letter").expect("a window");
+    d.tick(1_000, p);
+    let r = d.wins.last().unwrap().r;
+    let press = |d: &mut Desktop, x: f32, y: f32| {
+        d.surface_events.clear();
+        d.handle(Event::Pointer { x: (r.x + x) as i32, y: (r.y + y) as i32 }, &mut System);
+        d.handle(Event::Menu, &mut System);
+        std::mem::take(&mut d.surface_events)
+    };
+    let top = aurora_gfx::theme::TITLE_H;
+    assert_eq!(press(&mut d, 40.0, top + 30.0), [(7, SURF_EV_POINTER, 40 | 30 << 16, SURF_PTR_MENU)]);
+    assert!(d.menu.is_none());
+    d.handle(Event::Key(Key::ContextMenu), p);
+    assert_eq!(std::mem::take(&mut d.surface_events), [(7, SURF_EV_SPECIAL, SURF_KEY_MENU, 0)]);
+    // Its title bar is the desktop's.
+    assert!(press(&mut d, 60.0, 10.0).is_empty());
+    assert!(d.menu.is_some());
+    d.handle(Event::Key(Key::Escape), p);
+    // Behind another window it comes to the front by it. While the button is held there is none.
+    d.ensure_open(App::Terminal, p);
+    let t = d.wins.last().unwrap().r;
+    let clear = (20..200).step_by(20).flat_map(|y| (10..290).step_by(20).map(move |x| (x as f32, y as f32))).find(|&(x, y)| !t.contains(r.x + x, r.y + top + y) && r.y + top + y < 640.0);
+    let (x, y) = clear.expect("some of it shows");
+    assert!(press(&mut d, x, top + y).iter().any(|e| e.1 == SURF_EV_POINTER && e.3 == SURF_PTR_MENU));
+    assert_eq!(d.focused(), Some(App::Client(0)));
+    d.handle(Event::Button(true), p);
+    assert!(d.surface_events.iter().any(|e| e.1 == SURF_EV_CLICK));
+    assert!(!press(&mut d, 40.0, top + 30.0).iter().any(|e| e.3 & 0xFF == SURF_PTR_MENU));
+}
+
 /// The other button: the menu for what is under the pointer, and the Menu key: for what is chosen.
 #[test]
 fn the_menu_of_the_other_button() {

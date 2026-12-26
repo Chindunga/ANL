@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 32;
+pub const ABI_MINOR: u32 = 33;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -402,6 +402,10 @@ pub const CALL_STAT: u8 = 0xF9;
 /// Shift and paging (ABI 1.30): `SURF_EV_SPECIAL` for an arrow key, Home, End, Page Up or Page Down has
 /// b = `SURF_MOD_SHIFT` while Shift is held (0 before), and `SURF_KEY_PAGE_UP` and `SURF_KEY_PAGE_DOWN` are sent.
 ///
+/// Context menus (ABI 1.33): the other mouse button, pressed in the content, sends `SURF_EV_POINTER` with
+/// `SURF_PTR_MENU`, and the Menu key (or Shift+F10) sends `SURF_EV_SPECIAL` with `SURF_KEY_MENU`. The program shows what
+/// it has for that place, or nothing.
+///
 /// Drag and drop (ABI 1.23): a file dragged from Files and let go over a program window sends
 /// `SURF_EV_DROP` (a = a token, b = x | y << 16 in the content). `SURF_DROP` id u32, token (decimal text)
 /// answers `ok <path>` once per token, and grants the caller one read of that file: one `CALL_OPEN` for
@@ -454,6 +458,8 @@ pub const SURF_EV_SIZE: u8 = 10;
 pub const SURF_PTR_DOWN: i32 = 1;
 pub const SURF_PTR_UP: i32 = 2;
 pub const SURF_PTR_MOVE: i32 = 3;
+/// The other button was pressed (ABI 1.33).
+pub const SURF_PTR_MENU: i32 = 4;
 pub const SURF_NOTIFY: u8 = 7;
 pub const SURF_CLIP_SET: u8 = 8;
 pub const SURF_CLIP_GET: u8 = 9;
@@ -489,6 +495,8 @@ pub const SURF_KEY_CTRL: i32 = 0x1000;
 /// ABI 1.30.
 pub const SURF_KEY_PAGE_UP: i32 = 13;
 pub const SURF_KEY_PAGE_DOWN: i32 = 14;
+/// The Menu key (ABI 1.33).
+pub const SURF_KEY_MENU: i32 = 15;
 /// In b of a `SURF_EV_SPECIAL` that moves (ABI 1.30): Shift was held.
 pub const SURF_MOD_SHIFT: i32 = 1;
 /// `CALL_NET_OPEN` proto, host, port (ABI 1.16): a network connection. `proto` is `tcp` (a stream to the

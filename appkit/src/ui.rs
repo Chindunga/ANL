@@ -297,6 +297,8 @@ impl Ui {
     pub fn set_tabs(&mut self, id: WidgetId, on: bool) { self.tabs.retain(|t| *t != id); if on { self.tabs.push(id); } }
     pub fn visible(&self, id: WidgetId) -> bool { !self.hidden.contains(&id) }
     /// Shown and not switched off: it takes clicks and shortcuts.
+    /// Whether the button is held on a control.
+    pub(crate) fn is_pressed(&self) -> bool { self.pressed.is_some() }
     pub(crate) fn live(&self, i: usize) -> bool { self.widgets[i].enabled && self.visible(self.widgets[i].id) }
     fn can_focus(&self, i: usize) -> bool { self.widgets[i].focusable() && self.visible(self.widgets[i].id) }
 
@@ -336,6 +338,7 @@ impl Ui {
             Event::Pointer(p) => { self.pointed = Some((p.x, p.y, p.phase)); self.pointer(p.x, p.y, p.phase, &mut out) }
             // With `Decoder::touch_from_pointer` a press comes both ways: once is enough.
             Event::Scroll { x, y, by } => self.wheel(x, y, by),
+            Event::Menu { x, y } => self.menu_at(x, y, &mut out),
             Event::Touch(t) if t.id == 0 => if self.pointed.take() != Some((t.x, t.y, t.phase)) { self.pointer(t.x, t.y, t.phase, &mut out) },
             _ => {}
         }
@@ -357,6 +360,7 @@ impl Ui {
             _ => {}
         }
         let Some(i) = self.focus else { return };
+        if k == Key::Menu { return self.menu_of_text(i, None); }
         let id = self.widgets[i].id;
         let rows = (self.widgets[i].rect.h / self.row_h()).max(1) as usize;
         let mut changed = true;
@@ -1230,6 +1234,71 @@ mod tests {
         assert!(click(&mut u, 20, 28 + 5 + 5).is_empty());
         assert_eq!(key(&mut u, Key::Tab), vec![Action::Focused(3)], "Tab closes it and goes on");
         assert!(u.popup.is_none());
+    }
+
+    /// The other button and the Menu key open the menu of a text, which does what the keys do.
+    #[test]
+    fn a_text_has_a_menu() {
+        let mut u = menus();
+        u.resize(320, 300);
+        u.text_area(4, Rect::new(10, 115, 200, 72), "Notes");
+        let other = |u: &mut Ui, x: i32, y: i32| u.event(&Event::Menu { x, y });
+        let on = |u: &Ui| u.open_items().iter().filter(|n| n.states & gfx::a11y::DISABLED == 0).map(|n| n.name.clone()).collect::<Vec<_>>();
+        // Nothing to take back or copy yet. The field gets the keyboard.
+        assert_eq!(other(&mut u, 20, 50), vec![Action::Focused(2)]);
+        assert_eq!(on(&u), ["Paste"]);
+        assert_eq!(u.open_items().len(), 6);
+        assert_eq!((key(&mut u, Key::Down), key(&mut u, Key::Enter)), (vec![], vec![Action::Paste(2)]));
+        assert!(u.popup.is_none());
+        for c in "one two".chars() { key(&mut u, Key::Char(c)); }
+        // By the keyboard its first item is marked, and it is told where that is.
+        key(&mut u, Key::Menu);
+        assert_eq!(on(&u), ["Undo", "Paste", "Select All"]);
+        let t = u.access();
+        let (field, list) = (&t[1], &t[1].children[0]);
+        assert_eq!((field.states & gfx::a11y::FOCUSED, list.name.as_str(), list.children[0].states, field.count_focused()), (0, "Edit", gfx::a11y::FOCUSED, 1));
+        assert!(!u.access_text().contains("one two"), "what was typed is not told");
+        key(&mut u, Key::End);
+        assert!(key(&mut u, Key::Enter).is_empty());
+        assert_eq!(u.selected_text(2), "one two");
+        // A press in what is selected keeps it; one beside it does not.
+        assert!(other(&mut u, 24, 50).is_empty());
+        assert_eq!((on(&u), u.selected_text(2).len()), (vec!["Undo".into(), "Cut".into(), "Copy".into(), "Paste".into()], 7));
+        assert!(key(&mut u, Key::Escape).is_empty() && u.selected_text(2) == "one two");
+        other(&mut u, 24, 50);
+        key(&mut u, Key::Up);
+        key(&mut u, Key::Up);
+        assert_eq!(key(&mut u, Key::Enter), vec![Action::Copy("one two".into())]);
+        other(&mut u, 24, 50);
+        for _ in 0..2 { key(&mut u, Key::Down); }
+        assert_eq!(key(&mut u, Key::Enter), vec![Action::Copy("one two".into()), Action::Edited(2)]);
+        assert_eq!(u.text(2), "");
+        key(&mut u, Key::Menu);
+        assert_eq!(key(&mut u, Key::Enter), vec![Action::Edited(2)], "taken back");
+        assert_eq!(u.text(2), "one two");
+        key(&mut u, Key::Menu);
+        assert_eq!(on(&u), ["Undo", "Redo", "Paste", "Select All"]);
+        // Low in the window it opens over what is there, whole.
+        assert_eq!(other(&mut u, 200, 180), vec![Action::Focused(4)]);
+        let at = u.popup.as_ref().unwrap().area().grow(-10);
+        assert!(at.y >= 0 && at.y + at.h <= 300 && at.x + at.w <= 320, "{at:?}");
+        // What is only read can be copied. Other controls have no menu, and none opens while the button is held.
+        let mut u = menus();
+        u.resize(320, 300);
+        u.text_view(4, Rect::new(10, 115, 200, 72), "to read\nand more");
+        other(&mut u, 20, 125);
+        assert_eq!(on(&u), ["Select All"]);
+        assert_eq!(key(&mut u, Key::Down), vec![]);
+        key(&mut u, Key::Enter);
+        key(&mut u, Key::Menu);
+        assert_eq!(on(&u), ["Copy"]);
+        for (x, y) in [(5, 5), (20, 90), (315, 195)] { assert!(other(&mut u, x, y).is_empty() && u.popup.is_none(), "{x},{y}"); }
+        point(&mut u, 20, 125, Phase::Down);
+        other(&mut u, 20, 125);
+        assert!(u.popup.is_none());
+        point(&mut u, 20, 125, Phase::Up);
+        u.focus(Some(3));
+        assert!(key(&mut u, Key::Menu).is_empty() && u.popup.is_none());
     }
 
     #[test]

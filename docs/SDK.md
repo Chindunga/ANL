@@ -89,13 +89,14 @@ A launch that cannot open a window ends at once. The runner reports each change 
 
 | Event | Meaning |
 |---|---|
-| `Key(Key)` | Characters, arrows, Enter, Backspace, Escape, Tab, Shift-Tab, Home, End, Delete, and Ctrl+letter. |
+| `Key(Key)` | Characters, arrows, Enter, Backspace, Escape, Tab, Shift-Tab, Home, End, Delete, and Ctrl+letter. `Key::Menu` (1.8, ABI 1.33) is the Menu key, or Shift+F10. |
 | `Pointer` | Press, release and drag in the content's coordinates, with the buttons held. |
 | `Touch` | Touch points. |
 | `Scroll { x, y, by }` | The mouse wheel, `by` steps down or, for less than 0, up. The controls take it by themselves; an app that draws its own content reads it here. |
 | `Focus(bool)` | The window took or lost the keyboard focus. |
 | `Presented { seq, at_ms }` | Frame pacing (see GRAPHICS.md, "The surface contract"). |
 | `Size { w, h }` (1.4, ABI 1.31) | The person made the window larger or smaller. The runner takes the new size and calls `App::resized`. |
+| `Menu { x, y }` (1.8, ABI 1.33) | The other mouse button was pressed there. A text opens its menu by itself; an app may show something of its own elsewhere. |
 | `Closed` | The window was closed. |
 
 Notes:
@@ -127,6 +128,9 @@ Other behaviour:
 - **The screen reader (1.3, ABI 1.30):** it follows the keyboard through the controls without the app doing anything: "Save, button", "Cover, choice, Forest", "Open..., menu item, 2 of 4". It takes the name of a control from its caption or placeholder, and from an image's text. `set_caption` names a list or a `text_view`, which show none. What is typed is never told, only how much. See [Accessibility](ACCESSIBILITY.md).
 - **Page Up and Page Down (1.3, ABI 1.30):** they move a list or text by what shows, less one line.
 - **Undo and Redo (1.4):** Ctrl-Z and Ctrl-Y in text fields and areas, and `undo`, `redo` and `can_undo` for a menu. Typing is undone a word at a time; a paste, a cut and a new line each stand alone. `set_text` starts anew: what was undone before it is forgotten. At most 500 changes and 1 MiB are kept for each control.
+- **The menu of a text (1.8, ABI 1.33):** the other mouse button, the Menu key and Shift+F10 open one over text fields, areas and views, with
+  Undo, Redo, Cut, Copy, Paste and Select All, or what of that applies. Each does what its key does and gives the same actions, so an app
+  need not do anything. A press beside what is selected moves the caret there first.
 - **Replacing (1.4):** `replace_found(id, text, with)` changes the place `find` marked, if it still has that text, and `replace_all` every place as one step to undo.
 - **Finding (1.4):** `find(id, text, back)` selects the next place in a text, or the one before, and goes on from the other end. Small and capital letters are the same. The keyboard stays where it is: from a search field the place is only marked, and becomes the selection when the text gets the keys.
 - **Tabs (1.4):** a tab goes to the next stop, every four characters. `set_tabs(id, true)` lets the Tab key type one in a text area; Shift-Tab still leaves it.
@@ -231,10 +235,10 @@ Event::Drop { token, .. } => {
 
 | Version | Rule |
 |---|---|
-| SDK version | `appkit::SDK_VERSION` is 1.7 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader; 1.4 undo, finding, tabs, double presses, and windows that change their size and title; 1.5 files read in parts; 1.6 the date and time; 1.7 files written in parts). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
+| SDK version | `appkit::SDK_VERSION` is 1.8 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader; 1.4 undo, finding, tabs, double presses, and windows that change their size and title; 1.5 files read in parts; 1.6 the date and time; 1.7 files written in parts; 1.8 the menu of a text). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
 | Supported systems | ABI 1.15 and later (`appkit::compat::MIN_ABI`). `Features::for_abi(aurora_sdk::abi_minor())` says what a system offers, and the runner checks it. |
-| Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop, before 1.29 no mouse wheel, and before 1.30 no Page Up and Page Down, while the arrow keys come without Shift and the screen reader knows only the window's title. Before 1.31 windows keep their size and title. |
-| How it is tested | `appkit` has host tests (40, plus the API tests). The QEMU display suite (`sdk_app` in `scripts/qemu-test.py`) runs `sdkdemo`, which checks the services itself. The suite then drives it as a person would: typing, clicks, the clipboard keys, a notification, the save dialog, losing and regaining the focus, and closing it. It drives `sdkpad` as well (`sdk_pad`), and the accessibility suite does with the screen reader on (`accessible_app`). |
+| Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop, before 1.29 no mouse wheel, and before 1.30 no Page Up and Page Down, while the arrow keys come without Shift and the screen reader knows only the window's title. Before 1.31 windows keep their size and title, and before 1.33 there is no menu of a text. |
+| How it is tested | `appkit` has host tests (44, plus the API tests). The QEMU display suite (`sdk_app` in `scripts/qemu-test.py`) runs `sdkdemo`, which checks the services itself. The suite then drives it as a person would: typing, clicks, the clipboard keys, a notification, the save dialog, losing and regaining the focus, and closing it. It drives `sdkpad` as well (`sdk_pad`), and the accessibility suite does with the screen reader on (`accessible_app`). |
 
 ## The samples
 

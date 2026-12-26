@@ -38,13 +38,15 @@ impl Ui {
             // With the keyboard it has its caret in it, which the magnifier follows.
             Kind::TextField { .. } | Kind::TextArea { editable: true, .. } => {
                 let n = node(Role::TextField, &w.text).value(self.amount(i)).states(on);
+                if open { return n.child(self.text_menu_node()); }
                 match self.caret_rect(i).filter(|_| focused) { Some(r) => n.child(Node::caret(at(r))), None => n }
             }
             // What is only read is read out a line at a time, as it scrolls.
             Kind::TextArea { text, top, .. } => {
                 let ls = self.area_lines(i);
                 let n = (*top).min(ls.len() - 1);
-                node(Role::TextField, &w.text).value(format!("line {} of {}: {}", n + 1, ls.len(), text[ls[n].0..ls[n].1].trim_end())).states(on | OWN_VALUE)
+                let n = node(Role::TextField, &w.text).value(format!("line {} of {}: {}", n + 1, ls.len(), text[ls[n].0..ls[n].1].trim_end())).states(on | OWN_VALUE);
+                if open { n.child(self.text_menu_node()) } else { n }
             }
             Kind::List { items, selected, .. } => {
                 let (_, rows, top) = self.extent(i).unwrap_or((0, 0, 0));
@@ -67,9 +69,7 @@ impl Ui {
                 for (k, m) in menus.iter().enumerate() {
                     let mut n = Node::new(Role::Menu, m.title.as_str(), at(self.title_rect(i, k))).pos(k, menus.len()).states(if *now == k { on } else { 0 });
                     if open && self.popup.as_ref().is_some_and(|p| p.menu == k) {
-                        let items = self.open_items();
-                        if items.iter().all(|n| n.states & FOCUSED == 0) { n = n.states(FOCUSED); }
-                        for c in items { n = n.child(c); }
+                        n = self.with_open_items(n);
                     }
                     bar = bar.child(n);
                 }
@@ -78,8 +78,17 @@ impl Ui {
         }
     }
 
+    /// A menu with the items that show; the keyboard is on it while it is on none of them.
+    fn with_open_items(&self, mut n: Node) -> Node {
+        let items = self.open_items();
+        if items.iter().all(|n| n.states & FOCUSED == 0) { n = n.states(FOCUSED); }
+        for c in items { n = n.child(c); }
+        n
+    }
+    fn text_menu_node(&self) -> Node { self.with_open_items(Node::new(Role::Menu, "Edit", at(self.popup.as_ref().map_or(Rect::default(), |p| p.area())))) }
+
     /// Where the caret of a text control shows in the window; None when it is scrolled away.
-    fn caret_rect(&self, i: usize) -> Option<Rect> {
+    pub(crate) fn caret_rect(&self, i: usize) -> Option<Rect> {
         let r = self.widgets[i].rect;
         match &self.widgets[i].kind {
             Kind::TextField { text, caret } => {

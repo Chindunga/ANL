@@ -977,7 +977,8 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
 - **Menus of the other mouse button (2026-12-26).** The kernel passed only the first button on. The right one, the Menu key and Shift+F10
   open a menu for the item, folder, text, window or desktop there (`desktop/menus.rs`; its items are those of the bar's menus), on
   whichever display that is. In Files a box can be drawn around items, and the folder scrolls on under it. Tests:
-  `gfx/tests/{menus,files,damage}.rs`, QEMU `main` (`context_menus`). Programs' windows get none of this yet.
+  `gfx/tests/{menus,files,damage}.rs`, QEMU `main` (`context_menus`). In programs' windows the desktop passes the button and the key on (ABI 1.33), and the
+  SDK's texts open a menu of their own (SDK 1.8; `appkit/src/menu.rs`, QEMU `text_editor`). It is in English, as all of the SDK's own words are.
 - **Undo and Redo in Files (2026-12-26).** Ctrl+Z and Ctrl+Y, and the menus, take back moves, names, copies, new folders and what went into the
   trash can, up to 50 steps, until somebody else signs in. A copy or a new folder goes into the trash can by it, on other disks after a
   question. Deleting for good is not taken back. Tests: `gfx/tests/files.rs`, QEMU `main` (`context_menus`).

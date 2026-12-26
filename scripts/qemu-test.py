@@ -5424,6 +5424,9 @@ def text_editor(q, require):
     require(r"proc: edit: draft kept \(12 bytes\)", n, 15)
     k = q.mark(); keys("ctrl-s"); require(r"proc: edit: saved \(12 bytes\)", k, 15); require(r"proc: edit: draft gone", k, 15)
     k = q.mark(); keys("ctrl-z"); require(r"proc: edit: edited", k, 15); keys("ctrl-y"); require(r"proc: edit: as saved", k, 15)
+    # The other button opens the menu of the text, and so does the Menu key; it does what the keys do.
+    k = q.mark(); q.right(x0 + 106, y0 + 50); time.sleep(0.8); q.shot("text-editor-menu"); keys("up", "ret")
+    keys("shift-f10", "down", "down", "ret"); require(r"clipboard: 12 character\(s\) from", k, 15)
     # A second press takes the word, a third the line with its tab.
     for n_presses, chars in ((2, 5), (3, 11)):
         q.move(x0 + 106, y0 + 50); time.sleep(0.8); k = q.mark()

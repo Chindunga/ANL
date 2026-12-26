@@ -1,5 +1,6 @@
 //! Menus: a bar of them at the top of a window, and choices that open a list (1.2). What opens lies over the other
-//! controls and takes every key and click until it closes.
+//! controls and takes every key and click until it closes. A text has a menu of its own, for the other mouse button and
+//! the Menu key (1.8).
 use crate::event::{Key, Phase};
 use crate::ui::{Action, Kind, Rect, Ui, WidgetId, FIELD_PAD, TEXT};
 use alloc::string::String;
@@ -46,7 +47,40 @@ fn shortcut_key(t: &str) -> Option<char> {
     c.next().filter(|_| c.next().is_none()).map(|c| c.to_ascii_lowercase())
 }
 
+/// What the menu of a text has: all of it does what the key beside it does.
+const EDITS: [&str; 8] = ["Undo\tCtrl+Z", "Redo\tCtrl+Y", "-", "Cut\tCtrl+X", "Copy\tCtrl+C", "Paste\tCtrl+V", "-", "Select All\tCtrl+A"];
+/// The same for a text that is only read.
+const READS: [&str; 2] = ["Copy\tCtrl+C", "Select All\tCtrl+A"];
+
 impl Ui {
+    /// The other mouse button at (x, y): the menu of the text there. The caret goes there too, unless it is in what is
+    /// selected.
+    pub(crate) fn menu_at(&mut self, x: i32, y: i32, out: &mut Vec<Action>) {
+        self.close_popup();
+        if self.drag.is_some() || self.is_pressed() { return; }
+        let Some(i) = (0..self.widgets.len()).find(|&i| self.live(i) && self.widgets[i].rect.contains(x, y)) else { return };
+        let Some((_, _, at)) = self.text_under(i, x, y) else { return };
+        let id = self.widgets[i].id;
+        if self.focus(Some(id)) { out.push(Action::Focused(id)); }
+        if !self.selected_bytes(i).is_some_and(|(from, to)| (from..=to).contains(&at)) { self.point_text(i, x, y, 1, false); }
+        self.menu_of_text(i, Some((x, y)));
+    }
+    /// The menu of text control `i` at a point, or at its caret with the first item marked.
+    pub(crate) fn menu_of_text(&mut self, i: usize, at: Option<(i32, i32)>) {
+        if !matches!(self.widgets[i].kind, Kind::TextField { .. } | Kind::TextArea { .. }) { return; }
+        let r = self.widgets[i].rect;
+        let from = match at { Some((x, y)) => Rect::new(x, y, 0, 0), None => self.caret_rect(i).unwrap_or(Rect::new(r.x + FIELD_PAD as i32, r.y, 2, self.line_h().min(r.h))) };
+        self.open_at(i, 0, from, at.is_none());
+    }
+    fn text_items(&self, i: usize) -> Vec<MenuItem> {
+        let (w, chosen) = (&self.widgets[i], self.selected_bytes(i));
+        let (list, len): (&[&str], _) = match &w.kind { Kind::TextField { text, .. } | Kind::TextArea { text, editable: true, .. } => (&EDITS, text.len()), Kind::TextArea { text, .. } => (&READS, text.len()), _ => return Vec::new() };
+        let (undo, redo) = self.can_undo(w.id);
+        list.iter().map(|t| MenuItem { text: String::from(*t), enabled: match shortcut_key(t.split_once('\t').map_or("", |p| p.1)) {
+            Some('z') => undo, Some('y') => redo, Some('x' | 'c') => chosen.is_some(), Some('a') => len > 0 && chosen != Some((0, len)), _ => true,
+        } }).collect()
+    }
+
     /// A row of menus, for the top of the window. An item chosen comes as [`Action::Menu`].
     pub fn menu_bar(&mut self, id: WidgetId, r: Rect, menus: Vec<Menu>) -> WidgetId { self.add(id, Kind::MenuBar { menus, at: 0 }, r, "") }
     /// One of several choices; `prompt` shows while none is made. A choice comes as [`Action::Selected`]; the calls for
@@ -99,28 +133,32 @@ impl Ui {
         match &self.widgets[owner].kind {
             Kind::MenuBar { menus, .. } => menus.get(menu).map_or(Vec::new(), |m| m.items.clone()),
             Kind::Choice { items, .. } => items.iter().map(|t| MenuItem { text: t.replace('\t', " "), enabled: true }).collect(),
-            _ => Vec::new(),
+            _ => self.text_items(owner),
         }
     }
 
     /// Opens menu `menu` of control `i`, or its choices. With `keys` its first item, or the present choice, is marked.
     pub(crate) fn open_popup(&mut self, i: usize, menu: usize, keys: bool) {
+        let from = if matches!(self.widgets[i].kind, Kind::MenuBar { .. }) { self.title_rect(i, menu) } else { self.widgets[i].rect };
+        self.open_at(i, menu, from, keys);
+    }
+    fn open_at(&mut self, i: usize, menu: usize, from: Rect, keys: bool) {
         self.close_popup();
         let items = self.items_of(i, menu);
         if items.is_empty() { return; }
         let chosen = match &mut self.widgets[i].kind { Kind::Choice { selected, .. } => *selected, Kind::MenuBar { at, .. } => { *at = menu; None } _ => None };
-        let bar = matches!(self.widgets[i].kind, Kind::MenuBar { .. });
-        let from = if bar { self.title_rect(i, menu) } else { self.widgets[i].rect };
+        let (list, free) = (matches!(self.widgets[i].kind, Kind::Choice { .. }), !matches!(self.widgets[i].kind, Kind::Choice { .. } | Kind::MenuBar { .. }));
         let widest = items.iter().map(|t| { let (a, b) = t.parts(); self.widths.sum(a) + if b.is_empty() { 0.0 } else { self.widths.sum(b) + 24.0 } }).fold(0.0, f32::max);
-        let w = (widest as i32 + 2 * SIDE).max(if bar { 120 } else { from.w }).min(self.w);
+        let w = (widest as i32 + 2 * SIDE).max(if list { from.w } else { 120 }).min(self.w);
         let row = self.item_h();
-        // Below its control; above it where there is more room; no more rows than fit.
+        // Below its control; above it where there is more room; no more rows than fit. The menu of a text may lie over it.
         let (below, above) = (self.h - (from.y + from.h), from.y);
         let want = items.len() as i32 * row + 2 * EDGE;
         let up = want > below && above > below;
-        let rows = ((if up { above } else { below } - 2 * EDGE) / row).clamp(1, items.len() as i32);
+        let rows = ((if free { self.h } else if up { above } else { below } - 2 * EDGE) / row).clamp(1, items.len() as i32);
         let h = rows * row + 2 * EDGE;
         let y = if up { from.y - h } else { from.y + from.h };
+        let y = if free { y.min(self.h - h).max(0) } else { y };
         let rect = Rect::new(from.x.min(self.w - w).max(0), y, w, h);
         let hot = chosen.or_else(|| if keys { items.iter().position(MenuItem::can) } else { None });
         self.popup = Some(Popup { owner: i, menu, rect, top: 0, hot });
@@ -154,11 +192,13 @@ impl Ui {
     fn choose(&mut self, k: usize, out: &mut Vec<Action>) {
         if !self.popup_items().get(k).is_some_and(MenuItem::can) { return; }
         let (owner, menu) = self.popup.as_ref().map_or((0, 0), |p| (p.owner, p.menu));
+        let key = self.popup_items().get(k).and_then(|t| shortcut_key(t.parts().1));
         self.close_popup();
         let id = self.widgets[owner].id;
         match &mut self.widgets[owner].kind {
             Kind::Choice { selected, .. } => if *selected != Some(k) { *selected = Some(k); out.push(Action::Selected(id, k)); },
-            _ => out.push(Action::Menu(id, menu, k)),
+            Kind::MenuBar { .. } => out.push(Action::Menu(id, menu, k)),
+            _ => if let Some(c) = key { if self.text_key(owner, Key::Ctrl(c), out) { self.touch(owner); } },
         }
     }
 
