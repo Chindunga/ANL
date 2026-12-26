@@ -202,6 +202,32 @@ pub struct UpdateNote { pub server: String, pub state: String, pub trouble: bool
     /// What is installed by itself: `off`, `programs` or `all` (the setting `auto-update`).
     pub auto: String }
 
+/// A printer the machine knows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrinterRow {
+    pub name: String,
+    pub uri: String,
+    /// What it said of itself when it was last asked, or why it did not answer; empty: it was not asked yet.
+    pub heard: String,
+    /// What it can do (`printproto`'s `Can` as text); empty: not known.
+    pub can: String,
+    /// It is spoken to encrypted, and an administrator trusts its certificate.
+    pub encrypted: bool,
+    pub trusted: bool,
+    /// The certificate it shows (SHA-256, hex), if that is not the trusted one.
+    pub shown: String,
+}
+
+/// What a search for printers on the network found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrinterSearch {
+    pub looking: bool,
+    /// One was made since the start.
+    pub made: bool,
+    /// (name, model, address)
+    pub found: Vec<(String, String, String)>,
+}
+
 /// A held app request waiting for the person at the screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromptReq { pub app: String, pub perm: u16, pub what: String }
@@ -244,10 +270,15 @@ pub trait Provider {
     fn wifi_forget(&mut self, _ssid: &str) -> Result<String, String> { Err(String::from("no Wi-Fi")) }
     /// One line: the network in use and how ("Connected to ..."), or "Not connected".
     fn wifi_status(&mut self) -> String { String::from("Wi-Fi is not available") }
-    /// The printers files can go to, the default first: "name<TAB>address".
-    fn printers(&mut self) -> Vec<String> { Vec::new() }
-    /// Prints a file, read with the person's rights, on the printer of that name. Answers what was done.
-    fn print_file(&mut self, _path: &str, _printer: &str) -> Result<String, String> { Err(String::from("no print service")) }
+    /// The printers files can go to, the default first.
+    fn printers(&mut self) -> Vec<PrinterRow> { Vec::new() }
+    fn printers_found(&mut self) -> PrinterSearch { PrinterSearch::default() }
+    /// What `print` does with printers: `find`, `add <name> <address>`, `default|remove|check <name>`, `trust <name> <fingerprint>`.
+    /// Answers what was done.
+    fn printer_do(&mut self, _what: &str) -> Result<String, String> { Err(String::from("no print service")) }
+    /// Prints a file, read with the person's rights, on the printer of that name, as `how` says (`printproto`'s `Options` as
+    /// text). Answers what was done.
+    fn print_file(&mut self, _path: &str, _printer: &str, _how: &str) -> Result<String, String> { Err(String::from("no print service")) }
     /// Goes back to the version kept with the installed one (`pkg rollback`).
     fn pkg_rollback(&mut self, _name: &str) -> Result<String, String> { Err(String::from("not supported")) }
     /// Reads a package file for the install sheet (signature is checked again at install).

@@ -1017,7 +1017,9 @@ pub struct SettingsState { pub rows: Vec<(String, String)>, pub page: usize, pub
     /// Settings > Wi-Fi.
     pub wifi: crate::sysui::WifiPage,
     /// Settings > Region.
-    pub region: crate::region::RegionState }
+    pub region: crate::region::RegionState,
+    /// Settings > Printers.
+    pub printers: crate::printers::PrintersState }
 
 /// A row of Settings > About.
 pub fn about_row_rect(w: f32, i: usize) -> Rect { Rect::new(20.0, TITLE_H + 156.0 + i as f32 * 34.0, w - 40.0, 34.0) }
@@ -1038,6 +1040,7 @@ pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, layout: &str,
     if s.page == 5 { crate::sysui::backups(cv, f, &s.backups, admin, acc, pal); return; }
     if s.page == 6 { crate::sysui::wifi(cv, f, &s.wifi, s.wifi.status.starts_with("Connected"), acc, pal); return; }
     if s.page == crate::region::PAGE { crate::region::draw(cv, f, &s.region, layout, admin, acc, pal); return; }
+    if s.page == crate::printers::PAGE { crate::printers::draw(cv, f, &s.printers, admin, acc, pal); return; }
     let top = TITLE_H + 38.0;
 
     // Hero card.

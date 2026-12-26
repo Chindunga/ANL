@@ -45,7 +45,7 @@ fn pill(cv: &mut Canvas, f: &mut Fonts, x: f32, y: f32, text: &str, c: Color, pa
 
 // ---------------------------------------------------------------- Settings tabs
 
-pub const SETTINGS_PAGES: [&str; 8] = ["About", "Permissions", "Appearance", "Status", "Accessibility", "Backups", "Wi-Fi", "Region"];
+pub const SETTINGS_PAGES: [&str; 9] = ["About", "Permissions", "Appearance", "Status", "Accessibility", "Backups", "Wi-Fi", "Region", "Printers"];
 /// Narrower when the window is.
 pub fn settings_tab(w: f32, i: usize) -> Rect {
     let step = ((w - 28.0) / SETTINGS_PAGES.len() as f32).min(93.0);

@@ -35,7 +35,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use aurafs::{normalize, AuraFs, BlockDevice, Cred, FsError, NodeKind, Sphere};
 use vfs::{Access, Vfs};
-use aurora_gfx::provider::{style, Effect, FileDo, FileWork, Found, Item, Person, Power, Provider, Run, SignInMode};
+use aurora_gfx::provider::{style, Effect, FileDo, FileWork, Found, Item, Person, Power, PrinterRow, PrinterSearch, Provider, Run, SignInMode};
 use calls::*;
 
 /// The calls a diagnostic report (`diag`) is made of, in order (roadmap §14.2). Each only reads; none prints a
@@ -80,7 +80,7 @@ pub trait Host {
     fn printer_status(&mut self) -> Vec<String> { alloc::vec![String::from("no printer on this host")] }
     /// Network printing (the print service, `printd`): hands it a job for the printer at `uri`; answers the job
     /// number.
-    fn print_net(&mut self, _uri: &str, _job: &str, _user: &str, _format: &str, _pin: &str, _data: &[u8]) -> Result<u32, String> { Err(String::from("no print service on this host")) }
+    fn print_net(&mut self, _uri: &str, _job: &str, _user: &str, _format: &str, _pin: &str, _how: &str, _data: &[u8]) -> Result<u32, String> { Err(String::from("no print service on this host")) }
     /// Asks the printer at `uri` what it is (the answer shows in `print_queue`).
     fn print_check(&mut self, _uri: &str, _pin: &str) -> Result<(), String> { Err(String::from("no print service on this host")) }
     /// Looks for printers on the network (what it finds shows in `print_queue`).
@@ -563,21 +563,34 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         self.fs.read_file(&Cred::KERNEL, printers::FILE).map(|b| printers::parse(&String::from_utf8_lossy(&b))).unwrap_or_default()
     }
 
+    /// What `print` answers in its first line.
+    fn print_said(&mut self, a: &[&str]) -> Result<String, String> {
+        let c = self.cred();
+        let mut out = Vec::new();
+        self.print_call(&c, a, &mut out);
+        let line = out.first().cloned().unwrap_or_default();
+        let text = style::strip(&line);
+        if line.starts_with(style::OK) { Ok(text) } else { Err(text.trim_start_matches("print: ").to_string()) }
+    }
+
     /// `print`: files to the parallel port or to a network printer (the print service), and the printer list.
     fn print_call(&mut self, c: &Cred, a: &[&str], out: &mut Vec<String>) {
         let name = "print";
         let list = self.printers();
         match a {
-            [] => out.push(err(name, "usage: print <file> [on <printer>|lpt] | status | printers | find | found | add <name> <ipp[s]://...|number found> | trust <name> [<fingerprint>] | remove <name> | check <name> | cancel <job>")),
+            [] => out.push(err(name, "usage: print <file> [on <printer>|lpt] [copies <n>] [pages 1-3,5] [two-sided] [grey] [paper <size>] | status | printers | find | found | add <name> <ipp[s]://...|number found> | default <name> | trust <name> [<fingerprint>] | remove <name> | check <name> | cancel <job>")),
             ["status"] => {
                 out.extend(self.host.printer_status());
-                out.extend(self.host.print_queue());
+                // What each printer can do is in `print printers`, in words.
+                out.extend(self.host.print_queue().into_iter().filter(|l| !l.starts_with("  can ")));
             }
             ["printers"] => {
                 out.push(format!("{}Printers", style::HEAD));
+                let q = self.host.print_queue();
                 if list.is_empty() { out.push(String::from("  none on the network; `print <file>` uses the parallel port (LPT1)")); }
                 for (i, p) in list.iter().enumerate() {
                     out.push(format!("  {:<16} {}{}{}", p.name, p.uri, if i == 0 { "   (default)" } else { "" }, if !p.tls() { "" } else if p.pin.is_empty() { "   (not trusted yet)" } else { "   (encrypted)" }));
+                    if let Some(about) = printers::heard(&q, &p.uri).1.map(|c| c.about()).filter(|a| !a.is_empty()) { out.push(format!("  {:<16} {}", "", about)); }
                 }
             }
             ["find"] => match self.host.print_find() {
@@ -643,6 +656,15 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 out.push(format!("{}printer '{}' is trusted by its certificate; documents go to it encrypted", style::OK, n));
                 let _ = self.host.print_check(&uri, &cert);
             }
+            ["default", n] => {
+                if !c.admin { out.push(err(name, "only an admin chooses the default printer")); return; }
+                let mut list = list;
+                let Some(at) = list.iter().position(|p| p.name == *n) else { out.push(err(name, "no printer of that name (see print printers)")); return; };
+                list[..=at].rotate_right(1);
+                if let Err(e) = self.fs.write_file(&Cred::KERNEL, printers::FILE, printers::text(&list).as_bytes(), false) { out.push(err(name, e.as_str())); return; }
+                self.audit(None, &format!("printer {} is the default", n));
+                out.push(format!("{}printer '{}' is the default", style::OK, n));
+            }
             ["remove", n] => {
                 if !c.admin { out.push(err(name, "only an admin removes printers")); return; }
                 let mut list = list;
@@ -665,12 +687,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 }
             }
             [f, rest @ ..] => {
-                let target = match rest {
-                    [] => list.first().cloned(),
-                    ["on", "lpt"] => None,
-                    ["on", p] => match list.iter().find(|x| x.name == *p) { Some(x) => Some(x.clone()), None => { out.push(err(name, "no printer of that name (see print printers)")); return; } },
-                    _ => { out.push(err(name, "usage: print <file> [on <printer>|lpt]")); return; }
+                let (on, how) = match printers::job(rest) { Ok(j) => j, Err(e) => { out.push(err(name, e)); return; } };
+                let target = match on.as_deref() {
+                    None => list.first().cloned(),
+                    Some("lpt") => None,
+                    Some(p) => match list.iter().find(|x| x.name == p) { Some(x) => Some(x.clone()), None => { out.push(err(name, "no printer of that name (see print printers)")); return; } },
                 };
+                if target.is_none() && how != Default::default() { out.push(err(name, "the parallel port prints the file as it is: nothing can be chosen")); return; }
                 let p = self.abs(f);
                 if !self.mac_allows(c, &p, false) { self.audit_denial(None, &format!("print refused: {} is above this account's clearance", p)); out.push(err(name, "above your clearance")); return; }
                 let data = match self.fs.read_small(c, &p, PRINT_MOST) {
@@ -685,10 +708,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     },
                     Some(printers::Printer { name: pn, uri: u, pin }) => {
                         if u.starts_with("ipps://") && pin.is_empty() { out.push(err(name, format!("'{}' is not trusted yet (an admin: print trust {})", pn, pn))); return; }
+                        // What it said it can do; one that was not heard yet is asked with the job.
+                        if let Some(why) = printers::heard(&self.host.print_queue(), &u).1.and_then(|can| how.refused_by(&can)) { out.push(err(name, format!("'{}' cannot do that: {}", pn, why))); return; }
                         if data.is_empty() { out.push(err(name, "the file is empty")); return; }
                         let job = p.rsplit('/').next().unwrap_or("document");
                         let user = self.me.name.clone();
-                        match self.host.print_net(&u, job, &user, printers::format_of(job), &pin, &data) {
+                        match self.host.print_net(&u, job, &user, printers::format_of(job), &pin, &how.text(), &data) {
                             Ok(no) => {
                                 self.audit(None, &format!("printed {} ({} bytes) on {} as job {}", p, data.len(), pn, no));
                                 out.push(format!("{}{}: job {} for '{}' ({} bytes, {}); see print status", style::OK, self.pretty(&p), no, pn, data.len(), printers::format_of(job)));
@@ -2371,21 +2396,40 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
         }
     }
 
-    fn printers(&mut self) -> Vec<String> {
-        let mut v: Vec<String> = Session::printers(self).into_iter().map(|p| format!("{}\t{}", p.name, p.uri)).collect();
-        if self.host.printer_status().len() > 1 { v.push(String::from("lpt\tparallel port (LPT1)")); }
+    fn printers(&mut self) -> Vec<PrinterRow> {
+        let q = self.host.print_queue();
+        let mut v: Vec<PrinterRow> = Session::printers(self).into_iter().map(|p| {
+            let (heard, can) = printers::heard(&q, &p.uri);
+            let shown = printers::certificate(&q, &p.uri).filter(|c| *c != p.pin).unwrap_or_default();
+            PrinterRow { encrypted: p.tls(), trusted: !p.pin.is_empty(), shown, can: can.map(|c| c.text()).unwrap_or_default(), heard, name: p.name, uri: p.uri }
+        }).collect();
+        if self.host.printer_status().len() > 1 { v.push(PrinterRow { name: String::from("lpt"), uri: String::from("parallel port (LPT1)"), ..Default::default() }); }
         v
     }
 
-    fn print_file(&mut self, path: &str, printer: &str) -> Result<String, String> {
-        let c = self.cred();
-        let mut out = Vec::new();
+    fn printers_found(&mut self) -> PrinterSearch {
+        let q = self.host.print_queue();
+        PrinterSearch {
+            looking: q.iter().any(|l| l.starts_with("  looking ")),
+            made: q.iter().any(|l| l.starts_with("  found ")),
+            found: printers::found_rows(&q),
+        }
+    }
+
+    fn printer_do(&mut self, what: &str) -> Result<String, String> {
+        let a: Vec<&str> = what.split_whitespace().collect();
+        if !matches!(a.first(), Some(&("find" | "add" | "default" | "trust" | "remove" | "check"))) { return Err(String::from("not something done with printers")); }
+        self.print_said(&a)
+    }
+
+    fn print_file(&mut self, path: &str, printer: &str, how: &str) -> Result<String, String> {
+        let how = printproto::options::Options::parse(how).ok_or("what was chosen does not read")?;
         // An absolute path is never one of the words `print` takes itself.
         let p = self.abs(path);
-        self.print_call(&c, &[&p, "on", printer], &mut out);
-        let line = out.first().cloned().unwrap_or_default();
-        let text = style::strip(&line);
-        if line.starts_with(style::OK) { Ok(text) } else { Err(text.trim_start_matches("print: ").to_string()) }
+        let words = how.words();
+        let mut a = alloc::vec![p.as_str(), "on", printer];
+        a.extend(words.iter().map(|w| w.as_str()));
+        self.print_said(&a)
     }
 
     fn is_dir(&mut self, path: &str) -> Option<bool> {

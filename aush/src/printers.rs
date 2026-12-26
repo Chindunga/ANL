@@ -2,6 +2,7 @@
 //! default. An `ipps://` printer has a third field once an admin trusts it: its certificate's SHA-256, in hex. The file is the system's (only an admin changes it); `printd` sends the jobs.
 use alloc::string::String;
 use alloc::vec::Vec;
+use printproto::options::{Can, Options, Sides};
 
 pub const FILE: &str = "/etc/aura/printers";
 pub const MAX: usize = 16;
@@ -20,8 +21,11 @@ impl Printer {
 
 fn is_pin(p: &str) -> bool { p.len() == 64 && p.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) }
 
+/// A name a new printer can have: one that reads, and not a word `print` came to use since.
+pub fn valid_name(n: &str) -> bool { reads(n) && n != "default" }
+
 /// A printer's name: letters, digits, `-`, `_` and `.`, at most 32; not a word `print` uses itself.
-pub fn valid_name(n: &str) -> bool {
+fn reads(n: &str) -> bool {
     !n.is_empty() && n.len() <= 32 && n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b'.')
         && !matches!(n, "lpt" | "add" | "remove" | "printers" | "status" | "check" | "cancel" | "on" | "find" | "found" | "trust")
 }
@@ -33,7 +37,7 @@ pub fn parse(text: &str) -> Vec<Printer> {
         let Some((n, u)) = l.split_once('\t') else { continue };
         let (u, pin) = u.split_once('\t').unwrap_or((u, ""));
         let (u, pin) = (u.trim(), pin.trim());
-        if valid_name(n) && printproto::uri::PrinterUri::parse(u).is_some() && !v.iter().any(|p| p.name == n) && v.len() < MAX {
+        if reads(n) && printproto::uri::PrinterUri::parse(u).is_some() && !v.iter().any(|p| p.name == n) && v.len() < MAX {
             // A pin that does not read is no pin: the printer must be trusted again.
             let pin = if u.starts_with("ipps://") && is_pin(pin) { String::from(pin) } else { String::new() };
             v.push(Printer { name: String::from(n), uri: String::from(u), pin });
@@ -55,6 +59,43 @@ pub fn text(list: &[Printer]) -> String {
 /// The address written the way `printd` will use it (port 631 left out), or why it is not one.
 pub fn address(u: &str) -> Result<String, &'static str> {
     printproto::uri::PrinterUri::parse(u).map(|p| p.text()).ok_or("not a printer address (ipp:// or ipps://host[:port]/path)")
+}
+
+/// One a search found, as people are shown it: (name, model, address).
+pub fn found_rows(status: &[String]) -> Vec<(String, String, String)> {
+    status.iter().filter_map(|l| {
+        let (_, rest) = l.strip_prefix("  found ")?.split_once(": ")?;
+        let (what, uri) = rest.rsplit_once("  ")?;
+        let (name, model) = what.rsplit_once("  (").and_then(|(n, m)| m.strip_suffix(')').map(|m| (n, m))).unwrap_or((what, ""));
+        Some((String::from(name), String::from(model), address(uri).ok()?))
+    }).collect()
+}
+
+/// What the printer at `uri` said of itself when it was last asked, and what it can do.
+pub fn heard(status: &[String], uri: &str) -> (String, Option<Can>) {
+    let after = |head: &str, end: &str| status.iter().find_map(|l| l.strip_prefix(head)?.strip_prefix(uri)?.strip_prefix(end)).map(String::from);
+    (after("  printer ", ": ").unwrap_or_default(), after("  can ", " ").and_then(|t| Can::parse(&t)))
+}
+
+/// What comes after the file in `print <file> ...`: the printer (`lpt`: the parallel port) and what is chosen, in any order.
+pub fn job(words: &[&str]) -> Result<(Option<String>, Options), String> {
+    let (mut on, mut how) = (None, Options::default());
+    let mut w = words.iter().copied();
+    while let Some(k) = w.next() {
+        let mut next = |what: &str| w.next().ok_or(alloc::format!("{} needs {}", k, what));
+        match k {
+            "on" => on = Some(String::from(next("a printer")?)),
+            "copies" => how.copies = next("a number")?.parse().ok().filter(|n| (1..=printproto::options::COPIES_MAX).contains(n)).ok_or("copies are a number from 1 to 99")?,
+            "pages" => how.pages = printproto::options::pages(next("pages, like 1-3,5")?)?,
+            "paper" => how.paper = printproto::options::paper(next("a size, like a4 or letter")?).ok_or("that is no size of paper (a4, letter, a5, a3, legal, a6, b5, tabloid, dl, c5, no10, 4x6, 5x7)")?,
+            "one-sided" => how.sides = Some(Sides::One),
+            "two-sided" => how.sides = Some(Sides::Long),
+            "two-sided-short" => how.sides = Some(Sides::Short),
+            "grey" | "gray" => how.grey = true,
+            _ => return Err(alloc::format!("{} is not known here: on <printer>|lpt, copies <n>, pages 1-3,5, two-sided, two-sided-short, one-sided, grey, paper <size>", k)),
+        }
+    }
+    Ok((on, how))
 }
 
 /// The printers a search found, as the print service lists them (`  found <n>: <name>  <address>`): the number and
@@ -132,6 +173,23 @@ mod tests {
     fn found_printers_are_read_from_the_status() {
         let s = ["Print service (printd)", "  found 1: Office 2: ipp://x/  (Laser)  ipp://p7.local/ipp/print", "  found no printers", "  found 2: Bad  http://x/", "  found 12: B  ipp://10.0.0.9:8631/"].map(String::from);
         assert_eq!(found(&s), [(1, String::from("ipp://p7.local/ipp/print")), (12, String::from("ipp://10.0.0.9:8631/"))]);
+    }
+    #[test]
+    fn what_printers_said_is_read_from_the_status() {
+        let s = ["  printer ipp://h/x: Office, idle", "  printer ipp://h/x2: Other", "  can ipp://h/x copies=9 grey", "  can ipp://h/x2 what", "  found 1: Attic (2. floor)  ipp://a.local/x", "  found 2: Lab  (Laser (new))  ipps://l.local/x", "  found 3: no address"].map(String::from);
+        assert_eq!(heard(&s, "ipp://h/x"), (String::from("Office, idle"), Can::parse("copies=9 grey")));
+        assert_eq!((heard(&s, "ipp://h/x2"), heard(&s, "ipp://h/")), ((String::from("Other"), None), (String::new(), None)));
+        let rows = found_rows(&s);
+        assert_eq!(rows.iter().map(|r| (r.0.as_str(), r.1.as_str(), r.2.as_str())).collect::<Vec<_>>(), [("Attic (2. floor)", "", "ipp://a.local/x"), ("Lab", "Laser (new)", "ipps://l.local/x")]);
+    }
+    #[test]
+    fn what_is_chosen_for_a_job() {
+        let (on, how) = job(&["copies", "2", "on", "office", "pages", "1-3,5", "two-sided", "grey", "paper", "A4"]).unwrap();
+        assert_eq!((on.as_deref(), how.text().as_str()), (Some("office"), "copies=2 sides=two-sided-long-edge grey paper=iso_a4_210x297mm pages=1-3,5"));
+        assert_eq!(job(&[]), Ok((None, Options::default())));
+        for bad in [&["on"][..], &["copies"], &["copies", "0"], &["pages", "5-1"], &["paper", "a9"], &["office"]] { assert!(job(bad).is_err(), "{bad:?}"); }
+        // A printer that was called by a word that `print` uses now stays.
+        assert!(!valid_name("default") && parse("default\tipp://h/x\n").len() == 1);
     }
     #[test]
     fn formats_and_addresses() {

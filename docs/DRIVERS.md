@@ -660,11 +660,19 @@ Printing to a printer on the network goes through `printd`, the print daemon (a 
 `printproto` crate), which nearly every network printer of the last fifteen years and every CUPS server
 understands.
 
-- **Printers.** An admin adds one by name and address: `print add office ipp://10.0.2.2:47631/ipp/print`
-  (port 631 when none is given). The list is `/etc/aura/printers`, one `name<TAB>address` per line, the first
-  the default; `print printers` shows it, `print remove <name>` takes one out. Adding asks the printer what it
-  is (Get-Printer-Attributes): its name, state, whether it accepts jobs and the formats it takes, shown in
-  `print status`; `print check <name>` asks again.
+- **Printers.** An admin adds one in Settings > Printers, or by name and address: `print add office
+  ipp://10.0.2.2:47631/ipp/print` (port 631 when none is given). The list is `/etc/aura/printers`, one
+  `name<TAB>address` per line, the first the default (`print default <name>` changes it); `print printers` shows
+  it, `print remove <name>` takes one out. Adding asks the printer what it is (Get-Printer-Attributes): its name,
+  state, whether it accepts jobs and the formats it takes, shown in `print status`; `print check <name>` asks
+  again. It also says what can be chosen for a job, which `print printers` shows in words.
+- **What is chosen for a job.** Copies, pages (`1-3,5`, `4-`), both sides (turned on the long or the short
+  edge), greyscale and the paper: in the print sheet of Files and Notes, or as words after the file, `print
+  report.pdf copies 2 pages 1-3 two-sided grey paper a4`. They go to the printer as attributes of the job
+  (`copies`, `page-ranges`, `sides`, `print-color-mode`, `media`), only those that were chosen. What the printer said
+  it cannot do is refused before anything is sent; a printer that never said is asked for it. One that prints
+  without something of it says so (RFC 8011, 4.1.7), and the notice of the finished job tells which. The printer
+  does the work: a file is sent as it is, whatever was chosen.
 - **Jobs.** `print <file>` sends to the default printer, `print <file> on <name>` to another, `on lpt` to the
   parallel port (the only printer when no network printer is listed). The file is read with the asker's rights
   and clearance, as for the parallel port, and its format comes from its extension (`text/plain`,
@@ -679,10 +687,12 @@ understands.
 - **Limits.** One document is at most 4 MiB, and at most 16 MiB wait in all. A restarted `printd` starts with
   an empty queue: jobs waiting in it are lost (the log names them only by number).
 - **Privacy.** The log names jobs by number, size, format and printer; never their content.
-- **Finding printers.** `print find` asks by multicast DNS for `_ipp._tcp` and `_ipps._tcp` (plain and over
+- **Finding printers.** Find in Settings > Printers, or `print find`, asks by multicast DNS for `_ipp._tcp` and `_ipps._tcp` (plain and over
   TLS). A printer that announces both is listed twice, once per address.
 - **Encrypted printers.** `ipps://` is TLS 1.3 only. The printer signs with a P-256 key, or with an RSA key of
-  2048 to 4096 bits (RSA-PSS with SHA-256, 384 or 512; `netproto::rsa`). An admin confirms the certificate once.
+  2048 to 4096 bits (RSA-PSS with SHA-256, 384 or 512; `netproto::rsa`). An admin confirms the certificate once, by its
+  SHA-256: Settings shows all of it, and Trust takes the one that was shown and no other. Jobs go before checks, so
+  a printer that is switched off does not keep a job for another one waiting.
 - **Not done.** Printers that offer only TLS 1.2, turning documents into a format a printer takes (a PDF to raster filter), and USB printers (USB printer
   class). The `print` suite tests against `scripts/ippprinter.py`, an IPP printer written apart from
   `printproto`; no physical printer has been tried.

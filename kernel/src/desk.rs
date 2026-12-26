@@ -339,7 +339,12 @@ impl Desk {
                 if e.user != con.s.me.name { continue; }
                 // Behind the sign-in screen a warning would show the file's name: there it only waits in the centre.
                 let warn = !e.ok && !self.screen.locked();
-                let note = aurora_gfx::provider::Effect::Notify(String::from(if e.ok { "Printed" } else { "Not printed" }), if e.ok { e.name } else { format!("{}: {}", e.name, e.how) }, warn);
+                let text = match e.how.split_once(", without: ") {
+                    Some((_, what)) if e.ok => format!("{}. The printer left out: {}", e.name, what.trim_end_matches(')')),
+                    _ if e.ok => e.name,
+                    _ => format!("{}: {}", e.name, e.how),
+                };
+                let note = aurora_gfx::provider::Effect::Notify(String::from(if e.ok { "Printed" } else { "Not printed" }), text, warn);
                 let r = self.screen.shell_effects(alloc::vec![note], con);
                 self.bump(r);
             }

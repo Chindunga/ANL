@@ -18,7 +18,7 @@ use aurora_userland::sysabi::{self as s};
 use aurora_userland::*;
 use core::ptr::{addr_of, addr_of_mut, read_volatile as rv, write_volatile as wv};
 use core::sync::atomic::{fence, Ordering};
-use printproto::{http, ipp, mdns, uri::PrinterUri};
+use printproto::{http, ipp, mdns, options::{left_out, Can, Options}, uri::PrinterUri};
 entry!(main);
 #[path = "../pintls.rs"]
 mod pintls;
@@ -35,7 +35,7 @@ const QUEUE_BYTES: usize = 16 << 20;
 const TRIES: u32 = 4;
 const RETRY_MS: u64 = 3_000;
 /// The longest a check or a job may take, from the connection to the last byte of the answer.
-const CHECK_MS: u64 = 15_000;
+const CHECK_MS: u64 = 8_000;
 const JOB_MS: u64 = 60_000;
 /// How long a search for printers listens, and how long a printer's name is looked for before the try fails.
 const FIND_MS: u64 = 3_000;
@@ -44,6 +44,8 @@ const NAME_MS: u64 = 3_000;
 const ASK_AT_MS: [u64; 3] = [0, 400, 1_300];
 /// An address learned from a name is used this long (RFC 6762 §10: 120 s for host names).
 const NAME_KEPT_MS: u64 = 120_000;
+/// Printers whose answers and certificates are kept: as many as the machine can know.
+const HEARD_KEPT: usize = 16;
 /// Jobs kept in the status once they are done.
 const DONE_KEPT: usize = 8;
 
@@ -66,6 +68,7 @@ struct Job {
     name: String,
     user: String,
     format: String,
+    how: Options,
     /// The certificate an `ipps://` printer must show.
     pin: Option<[u8; 32]>,
     doc: Vec<u8>,
@@ -106,7 +109,8 @@ struct Printd {
     queue: VecDeque<Job>,
     checks: VecDeque<Check>,
     done: VecDeque<Done>,
-    printers: Vec<(String, String)>,
+    /// What was heard from each, and what it can do once it said so.
+    printers: Vec<(String, String, Option<Can>)>,
     /// The certificates `ipps://` printers showed last, by address.
     certs: Vec<(String, String)>,
     xfer: Option<Xfer>,
@@ -136,7 +140,10 @@ impl Printd {
             t.push_str(&format!("  job {}  {}  {}  -> {}  waiting (try {} of {}){}\n", j.no, short(&j.name), j.user, j.uri.text(), j.tries + 1, TRIES, why));
         }
         for d in self.done.iter().rev() { t.push_str(&format!("  job {}  {}  {}  -> {}  {}\n", d.no, short(&d.name), d.user, d.uri, d.result)); }
-        for (u, p) in &self.printers { t.push_str(&format!("  printer {}: {}\n", u, p)); }
+        for (u, p, can) in &self.printers {
+            t.push_str(&format!("  printer {}: {}\n", u, p));
+            if let Some(c) = can { t.push_str(&format!("  can {} {}\n", u, c.text())); }
+        }
         for (u, c) in &self.certs { t.push_str(&format!("  certificate {} {}\n", u, c)); }
         if let Some(v) = &self.found {
             if v.is_empty() { t.push_str("  found no printers on the network\n"); }
@@ -145,8 +152,9 @@ impl Printd {
             }
         }
         if self.find || self.search.as_ref().is_some_and(|s| s.work.is_none()) { t.push_str("  looking for printers on the network\n"); }
+        // Whole lines: half an address is another one.
         let b = t.as_bytes();
-        let n = b.len().min(ipc::STATUS_BYTES);
+        let n = if b.len() <= ipc::STATUS_BYTES { b.len() } else { b[..ipc::STATUS_BYTES].iter().rposition(|&c| c == b'\n').map_or(0, |e| e + 1) };
         unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), addr_of_mut!((*ctl()).status) as *mut u8, n) };
         put!(status_len, n as u32);
         fence(Ordering::SeqCst);
@@ -175,9 +183,11 @@ impl Printd {
             ipc::POST_PRINT => {
                 let (name, user, format) = (lines.next().unwrap_or("document"), lines.next().unwrap_or(""), lines.next().unwrap_or("application/octet-stream"));
                 let pin = lines.next().and_then(unhex);
+                let how = Options::parse(lines.next().unwrap_or(""));
                 put!(jobs, get!(jobs).wrapping_add(1));
                 match PrinterUri::parse(first) {
                     None => { log(&format!("[fail] print: job {}: {:?} is not an ipp:// printer address", seq, first)); self.failed_now(seq, name, user, first, "not a printer address"); }
+                    Some(_) if how.is_none() => { log(&format!("[fail] print: job {}: what was chosen for it does not read", seq)); self.failed_now(seq, name, user, first, "what was chosen for it does not read"); }
                     Some(_) if self.queued_bytes + len > QUEUE_BYTES => {
                         log(&format!("[fail] print: job {}: the queue is full ({} bytes waiting)", seq, self.queued_bytes));
                         self.failed_now(seq, name, user, first, "refused: the queue is full");
@@ -186,8 +196,10 @@ impl Printd {
                         let buf = get!(buf_addr) as *const u8;
                         let doc = unsafe { core::slice::from_raw_parts(buf, len) }.to_vec();
                         self.queued_bytes += doc.len();
-                        log(&format!("[ ok ] print: job {} ({} bytes, {}) queued for {}", seq, doc.len(), format, uri.text()));
-                        self.queue.push_back(Job { no: seq, uri, name: name.into(), user: user.into(), format: format.into(), pin, doc, tries: 0, at_ms: 0, last: String::new() });
+                        let how = how.unwrap_or_default();
+                        let chosen = how.text();
+                        log(&format!("[ ok ] print: job {} ({} bytes, {}) queued for {}{}{}", seq, doc.len(), format, uri.text(), if chosen.is_empty() { "" } else { ": " }, chosen));
+                        self.queue.push_back(Job { no: seq, uri, name: name.into(), user: user.into(), format: format.into(), how, pin, doc, tries: 0, at_ms: 0, last: String::new() });
                     }
                 }
             }
@@ -216,12 +228,13 @@ impl Printd {
         while self.done.len() > DONE_KEPT { self.done.pop_front(); }
     }
 
-    /// Starts the next request if none is on its way: a check first, then the first job whose time has come.
+    /// Starts the next request if none is on its way: the first job whose time has come, then a check (a printer that is
+    /// gone would keep the jobs waiting).
     fn start(&mut self, now: u64) {
         if self.xfer.is_some() || self.search.is_some() { return; }
         if core::mem::take(&mut self.find) { return self.look(None, now); }
-        let work = if let Some(u) = self.checks.pop_front() { Work::Check(u) }
-            else if let Some(i) = self.queue.iter().position(|j| j.at_ms <= now) { Work::Print(self.queue.remove(i).unwrap()) }
+        let work = if let Some(i) = self.queue.iter().position(|j| j.at_ms <= now) { Work::Print(self.queue.remove(i).unwrap()) }
+            else if let Some(u) = self.checks.pop_front() { Work::Check(u) }
             else { return };
         let uri = work.to();
         let host = if mdns::is_local(&uri.host) {
@@ -232,7 +245,7 @@ impl Printd {
         let id = self.request_id;
         let (uri, body, limit) = match &work {
             Work::Check(c) => (c.uri.clone(), ipp::get_printer_attributes(id, &c.uri.text(), "print"), CHECK_MS),
-            Work::Print(j) => (j.uri.clone(), ipp::print_job(id, &j.uri.text(), &j.user, &j.name, &j.format, &j.doc), JOB_MS),
+            Work::Print(j) => (j.uri.clone(), ipp::print_job(id, &j.uri.text(), &j.user, &j.name, &j.format, &j.how, &j.doc), JOB_MS),
         };
         let out = http::post(&uri.host, uri.port, &uri.path, &body);
         match net_open("tcp", &host, uri.port) {
@@ -262,7 +275,7 @@ impl Printd {
             let (u, s) = (uri.text(), hex(&s));
             self.certs.retain(|c| c.0 != u);
             self.certs.push((u, s));
-            if self.certs.len() > 8 { self.certs.remove(0); }
+            if self.certs.len() > HEARD_KEPT { self.certs.remove(0); }
         }
         let now = uptime_ms();
         match r {
@@ -342,7 +355,7 @@ impl Printd {
         match work {
             Work::Check(Check { uri: u, .. }) => {
                 log(&format!("[warn] print: {} did not answer the check: {}", u.text(), why));
-                self.heard(u.text(), format!("not answering ({})", why));
+                self.heard(u.text(), format!("not answering ({})", why), None);
             }
             Work::Print(mut j) => {
                 j.tries += 1;
@@ -360,8 +373,12 @@ impl Printd {
         self.status();
     }
 
-    fn heard(&mut self, uri: String, what: String) {
-        match self.printers.iter_mut().find(|p| p.0 == uri) { Some(p) => p.1 = what, None => { self.printers.push((uri, what)); if self.printers.len() > 8 { self.printers.remove(0); } } }
+    /// What a printer was heard to say. What it can do stays known while it does not answer.
+    fn heard(&mut self, uri: String, what: String, can: Option<Can>) {
+        match self.printers.iter_mut().find(|p| p.0 == uri) {
+            Some(p) => { p.1 = what; if can.is_some() { p.2 = can; } }
+            None => { self.printers.push((uri, what, can)); if self.printers.len() > HEARD_KEPT { self.printers.remove(0); } }
+        }
     }
 
     /// The answer to a request, read whole.
@@ -370,7 +387,7 @@ impl Printd {
         let Some(r) = ipp::Response::parse(&body) else { return self.fail(work, String::from("the printer's answer is not IPP"), false, now) };
         match work {
             Work::Check(Check { uri: u, .. }) => {
-                if !r.ok() { log(&format!("[warn] print: {}: {}", u.text(), ipp::status_text(r.status))); self.heard(u.text(), ipp::status_text(r.status)); return self.status(); }
+                if !r.ok() { log(&format!("[warn] print: {}: {}", u.text(), ipp::status_text(r.status))); self.heard(u.text(), ipp::status_text(r.status), None); return self.status(); }
                 let name = r.text("printer-name").unwrap_or("a printer");
                 let state = r.int("printer-state").map_or("in an unknown state", ipp::printer_state);
                 let accepting = match r.get("printer-is-accepting-jobs").and_then(|a| a.values.first()) { Some(ipp::Value::Bool(false)) => "not accepting jobs", _ => "accepting jobs" };
@@ -378,8 +395,10 @@ impl Printd {
                 let mut f = formats.iter().take(6).copied().collect::<Vec<_>>().join(", ");
                 if formats.len() > 6 { f.push_str(", ..."); }
                 let what = format!("{}, {}, {}, takes {}", short(name), state, accepting, if f.is_empty() { "formats it does not list" } else { &f });
+                let can = Can::of(&r);
                 log(&format!("[ ok ] print: {} is {}", u.text(), what));
-                self.heard(u.text(), what);
+                log(&format!("[ ok ] print: {} can: {}", u.text(), can.text()));
+                self.heard(u.text(), what, Some(can));
                 self.status();
             }
             Work::Print(j) => {
@@ -390,7 +409,10 @@ impl Printd {
                 }
                 let id = r.int("job-id").map_or(String::from("no job number"), |n| format!("printer job {}", n));
                 let state = r.int("job-state").map_or("", ipp::job_state);
-                let what = if state.is_empty() { id } else { format!("{}, {}", id, state) };
+                let mut what = if state.is_empty() { id } else { format!("{}, {}", id, state) };
+                // It printed without something that was asked for, and says so.
+                let without = left_out(&r.ignored());
+                if !without.is_empty() { what.push_str(", without: "); what.push_str(&without); }
                 log(&format!("[ ok ] print: job {} ({} bytes) sent to {}: {}", j.no, j.doc.len(), j.uri.text(), what));
                 self.finish(j, format!("printed ({})", what), true);
                 self.status();

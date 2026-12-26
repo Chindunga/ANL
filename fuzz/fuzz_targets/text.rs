@@ -2,7 +2,7 @@
 //! wrapped, laid out in both directions with the fallback fonts, measured and drawn, small and large.
 //! (The fonts are the ones built into the system, which are signed with it; only the text is anybody's.)
 #![no_main]
-use aurora_gfx::{apps::{self, TermState}, canvas::Canvas, printsheet, sysui, text::{self, Face, Fonts}, wifimenu, provider::ServiceRow};
+use aurora_gfx::{apps::{self, TermState}, canvas::Canvas, printsheet, sysui, text::{self, Face, Fonts}, wifimenu, provider::{PrinterRow, ServiceRow}};
 use libfuzzer_sys::fuzz_target;
 use std::cell::RefCell;
 
@@ -55,7 +55,9 @@ fuzz_target!(|data: &[u8]| {
                 apps::terminal(cv, f, &t, 0x33AAFF);
             }
             2 => {
-                let mut sheet = printsheet::Sheet::new(&s, &lines);
+                // What a printer says of itself comes from the network too.
+                let rows = lines.iter().map(|l| PrinterRow { name: l.clone(), uri: l.clone(), heard: s.clone().into_owned(), can: l.clone(), ..Default::default() }).collect();
+                let mut sheet = printsheet::Sheet::new(&s, rows);
                 sheet.step(how as isize & 15);
                 printsheet::panel(cv, f, &sheet, 0x33AAFF, 420.0, 200.0);
             }

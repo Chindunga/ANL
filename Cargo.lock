@@ -142,6 +142,7 @@ dependencies = [
  "libm",
  "miniz_oxide",
  "pictures",
+ "printproto",
  "rustybuzz",
  "udsp",
  "unicode-bidi",

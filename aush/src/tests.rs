@@ -24,16 +24,17 @@ fn session_with(user: &str, blocks: usize) -> Session<RamDisk, MockHost> {
 }
 
 /// A machine with a print service that takes everything but empty jobs.
-struct PrintHost { jobs: std::vec::Vec<(String, String, String, String)>, pins: std::vec::Vec<String>, checks: std::vec::Vec<(String, String)>, status: std::vec::Vec<String> }
+struct PrintHost { jobs: std::vec::Vec<(String, String, String, String)>, pins: std::vec::Vec<String>, how: std::vec::Vec<String>, checks: std::vec::Vec<(String, String)>, status: std::vec::Vec<String> }
 impl Host for PrintHost {
     fn uptime_ms(&self) -> u64 { 0 }
     fn clock_text(&self) -> String { String::new() }
     fn mem(&self) -> MemInfo { MemInfo { heap_used: 0, heap_total: 0, phys: 0 } }
     fn sys(&self) -> Vec<(String, String)> { Vec::new() }
     fn boot_log(&self) -> Vec<String> { Vec::new() }
-    fn print_net(&mut self, uri: &str, job: &str, user: &str, format: &str, pin: &str, _: &[u8]) -> Result<u32, String> {
+    fn print_net(&mut self, uri: &str, job: &str, user: &str, format: &str, pin: &str, how: &str, _: &[u8]) -> Result<u32, String> {
         self.jobs.push((uri.into(), job.into(), user.into(), format.into()));
         self.pins.push(pin.into());
+        self.how.push(how.into());
         Ok(self.jobs.len() as u32)
     }
     fn print_check(&mut self, uri: &str, pin: &str) -> Result<(), String> { self.checks.push((uri.into(), pin.into())); Ok(()) }
@@ -45,24 +46,25 @@ fn the_print_sheet_lists_printers_and_prints_with_the_persons_rights() {
     users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
     let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
     seed::populate_fixture(&mut fs).unwrap();
-    let mut s = Session::new(fs, PrintHost { jobs: Vec::new(), pins: Vec::new(), checks: Vec::new(), status: Vec::new() }, "alice");
+    let mut s = Session::new(fs, PrintHost { jobs: Vec::new(), pins: Vec::new(), how: Vec::new(), checks: Vec::new(), status: Vec::new() }, "alice");
     s.strict_surface = false;
     assert!(Provider::printers(&mut s).is_empty(), "no printers, and no parallel port on this host");
     s.fs.write_file(&Cred::KERNEL, printers::FILE, b"office\tipp://10.0.0.5/ipp/print\n", false).unwrap();
-    assert_eq!(Provider::printers(&mut s), [String::from("office\tipp://10.0.0.5/ipp/print")]);
+    let office = PrinterRow { name: "office".into(), uri: "ipp://10.0.0.5/ipp/print".into(), ..Default::default() };
+    assert_eq!(Provider::printers(&mut s), [office.clone()]);
     // A name with spaces and a word `print` uses are only a file here.
     let c = s.cred();
     s.fs.write_file(&c, "/public/my status on lpt.txt", b"page", false).unwrap();
-    let r = s.print_file("/public/my status on lpt.txt", "office").unwrap();
+    let r = s.print_file("/public/my status on lpt.txt", "office", "copies=2 sides=two-sided-long-edge pages=1-3,5").unwrap();
     assert!(r.contains("job 1 for 'office'"), "{r}");
     assert_eq!(s.host.jobs, [("ipp://10.0.0.5/ipp/print".into(), "my status on lpt.txt".into(), "alice".into(), "text/plain".into())]);
     // Another person's private file, a printer that is not there, an empty file.
-    let e = s.print_file("/home/bob/diary.txt", "office").unwrap_err();
+    let e = s.print_file("/home/bob/diary.txt", "office", "").unwrap_err();
     assert!(!e.starts_with("print") && !e.is_empty(), "{e}");
-    assert_eq!(s.print_file("/public/my status on lpt.txt", "attic").unwrap_err(), "no printer of that name (see print printers)");
+    assert_eq!(s.print_file("/public/my status on lpt.txt", "attic", "").unwrap_err(), "no printer of that name (see print printers)");
     s.fs.write_file(&c, "/public/empty.txt", b"", false).unwrap();
-    assert_eq!(s.print_file("/public/empty.txt", "office").unwrap_err(), "the file is empty");
-    assert_eq!(s.host.jobs.len(), 1);
+    assert_eq!(s.print_file("/public/empty.txt", "office", "").unwrap_err(), "the file is empty");
+    assert_eq!((s.host.jobs.len(), s.host.how.as_slice()), (1, &["copies=2 sides=two-sided-long-edge pages=1-3,5".to_string()][..]));
 
     // An encrypted printer: nothing goes to it before its certificate is trusted, by an admin who typed it.
     let print = |s: &mut Session<RamDisk, PrintHost>, admin: bool, a: &[&str]| {
@@ -74,7 +76,7 @@ fn the_print_sheet_lists_printers_and_prints_with_the_persons_rights() {
     let pin = "0123456789abcdef".repeat(4);
     assert!(print(&mut s, true, &["add", "vault", "ipps://10.0.0.6/ipp/print"]).contains("until its certificate is trusted"));
     assert_eq!(s.host.checks, [("ipps://10.0.0.6/ipp/print".into(), String::new())]);
-    assert!(s.print_file("/public/my status on lpt.txt", "vault").unwrap_err().contains("not trusted yet"));
+    assert!(s.print_file("/public/my status on lpt.txt", "vault", "").unwrap_err().contains("not trusted yet"));
     assert!(print(&mut s, true, &["trust", "vault"]).contains("not shown a certificate yet"));
     assert!(print(&mut s, true, &["trust", "office"]).contains("only an ipps:// printer"));
     s.host.status = std::vec![format!("  certificate ipps://10.0.0.6/ipp/print {pin}")];
@@ -82,13 +84,41 @@ fn the_print_sheet_lists_printers_and_prints_with_the_persons_rights() {
     assert!(print(&mut s, false, &["trust", "vault", &pin]).contains("only an admin"));
     assert!(print(&mut s, true, &["trust", "vault", "0123"]).contains("not the start"));
     assert!(print(&mut s, true, &["trust", "vault", "01:23:45:67:89:ab:cd:ef"]).contains("is trusted"));
-    s.print_file("/public/my status on lpt.txt", "vault").unwrap();
+    s.print_file("/public/my status on lpt.txt", "vault", "").unwrap();
     assert_eq!(s.host.pins, [String::new(), pin.clone()]);
     // Another certificate at its address is told apart; the trusted one stays what jobs ask for.
     s.host.status = std::vec![format!("  certificate ipps://10.0.0.6/ipp/print {}", "f".repeat(64))];
     assert!(print(&mut s, true, &["trust", "vault"]).contains("NOT the one trusted before"));
-    s.print_file("/public/my status on lpt.txt", "vault").unwrap();
+    s.print_file("/public/my status on lpt.txt", "vault", "").unwrap();
     assert_eq!(s.host.pins[2], pin);
+    let rows = Provider::printers(&mut s);
+    assert!(rows[0] == office && rows[1].encrypted && rows[1].trusted && rows[1].shown == "f".repeat(64));
+
+    // What a printer said it can do is what is asked of it; one that said nothing is asked for all.
+    s.host.status = std::vec!["  printer ipp://10.0.0.5/ipp/print: Office, idle".to_string(), "  can ipp://10.0.0.5/ipp/print copies=9 pages papers=iso_a4_210x297mm".into(), "  found 1: Lab  (Laser)  ipp://lab.local/x".into(), "  looking for printers on the network".into()];
+    let row = Provider::printers(&mut s).remove(0);
+    assert_eq!((row.heard.as_str(), row.can.as_str()), ("Office, idle", "copies=9 pages papers=iso_a4_210x297mm"));
+    let status = print(&mut s, false, &["status"]);
+    assert!(status.contains("Office, idle") && !status.contains("copies=9"), "{status}");
+    let search = s.printers_found();
+    assert!(search.looking && search.made && search.found == [("Lab".to_string(), "Laser".into(), "ipp://lab.local/x".into())]);
+    for (words, says) in [(&["two-sided"][..], "'office' cannot do that: it prints on one side only"), (&["copies", "10"], "it prints 9 copies at most"), (&["paper", "a3"], "it has no A3"), (&["on", "lpt", "grey"], "nothing can be chosen"), (&["twice"], "twice is not known here")] {
+        let mut a = std::vec!["/public/my status on lpt.txt"];
+        a.extend(words);
+        let r = print(&mut s, false, &a);
+        assert!(r.contains(says), "{r}");
+    }
+    assert!(print(&mut s, false, &["/public/my status on lpt.txt", "paper", "a4", "pages", "2-", "copies", "9"]).contains("job 4 for 'office'"));
+    assert_eq!(s.host.how[3], "copies=9 paper=iso_a4_210x297mm pages=2-");
+    // The one that is used when none is named, by an administrator; from Settings the same.
+    assert!(print(&mut s, false, &["default", "vault"]).contains("only an admin"));
+    assert!(print(&mut s, true, &["default", "attic"]).contains("no printer of that name"));
+    assert!(print(&mut s, true, &["default", "vault"]).contains("printer 'vault' is the default"));
+    assert_eq!(Provider::printers(&mut s).iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["vault", "office"]);
+    assert_eq!(s.printer_do("remove office").unwrap_err(), "only an admin removes printers");
+    assert_eq!(s.printer_do("/public/empty.txt").unwrap_err(), "not something done with printers");
+    s.printer_do("check office").unwrap();
+    assert_eq!(s.host.checks.last().unwrap().0, "ipp://10.0.0.5/ipp/print");
 }
 
 fn text(r: &Run) -> String { r.lines.join("\n") }

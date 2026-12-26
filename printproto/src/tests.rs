@@ -1,6 +1,7 @@
 use alloc::format;
 use crate::http::{self, Answer};
 use crate::ipp::{self, Response, Value};
+use crate::options::{self, Can, Options, Sides};
 use crate::uri::PrinterUri;
 use alloc::vec::Vec;
 
@@ -38,7 +39,7 @@ fn reads_the_rfc_8010_print_job_response() {
 #[test]
 fn print_job_request_is_laid_out_as_rfc_8010_says() {
     let doc = b"hello\n";
-    let b = ipp::print_job(7, "ipp://10.0.2.2:47631/ipp/print", "alice", "notes.txt", "text/plain", doc);
+    let b = ipp::print_job(7, "ipp://10.0.2.2:47631/ipp/print", "alice", "notes.txt", "text/plain", &Options::default(), doc);
     let mut want = alloc::vec![0x01, 0x01, 0x00, 0x02, 0, 0, 0, 7, 0x01];
     attr(&mut want, 0x47, "attributes-charset", b"utf-8");
     attr(&mut want, 0x48, "attributes-natural-language", b"en");
@@ -51,6 +52,88 @@ fn print_job_request_is_laid_out_as_rfc_8010_says() {
     assert_eq!(b, want);
 }
 
+/// What was chosen comes in the job's group, after the operation's (RFC 8011 §4.2.1).
+#[test]
+fn what_a_person_chose_is_in_the_request() {
+    let how = Options { copies: 3, sides: Some(Sides::Long), grey: true, paper: "iso_a4_210x297mm".into(), pages: alloc::vec![(1, 3), (5, 5)] };
+    let b = ipp::print_job(7, "ipp://h/x", "alice", "a.pdf", "application/pdf", &how, b"%PDF");
+    let mut want = alloc::vec![0x02];
+    attr(&mut want, 0x21, "copies", &3i32.to_be_bytes());
+    attr(&mut want, 0x44, "sides", b"two-sided-long-edge");
+    attr(&mut want, 0x44, "print-color-mode", b"monochrome");
+    attr(&mut want, 0x44, "media", b"iso_a4_210x297mm");
+    attr(&mut want, 0x33, "page-ranges", &[0, 0, 0, 1, 0, 0, 0, 3]);
+    attr(&mut want, 0x33, "", &[0, 0, 0, 5, 0, 0, 0, 5]);
+    want.extend_from_slice(b"\x03%PDF");
+    assert!(b.ends_with(&want));
+    let r = Response::parse(&b).unwrap();
+    assert_eq!((r.int("copies"), r.get("copies").unwrap().group, r.get("document-format").unwrap().group), (Some(3), ipp::TAG_JOB, ipp::TAG_OPERATION));
+    assert_eq!(r.get("page-ranges").unwrap().values, [Value::Range(1, 3), Value::Range(5, 5)]);
+    // As a line of text and back.
+    assert_eq!(how.text(), "copies=3 sides=two-sided-long-edge grey paper=iso_a4_210x297mm pages=1-3,5");
+    assert_eq!((Options::parse(&how.text()), Options::parse("")), (Some(how), Some(Options::default())));
+    for bad in ["copies=0", "copies=100", "copies=x", "sides=both", "paper=A4!", "paper=", "pages=3-1", "pages=2,2", "colour", "x=y"] { assert_eq!(Options::parse(bad), None, "{bad}"); }
+}
+
+#[test]
+fn pages_and_papers_as_people_write_them() {
+    assert_eq!(options::pages(" 1-3, 5,8- "), Ok(alloc::vec![(1, 3), (5, 5), (8, 9999)]));
+    assert_eq!((options::pages(""), options::pages("  ")), (Ok(Vec::new()), Ok(Vec::new())));
+    assert_eq!(options::pages_text(&options::pages("1-3,5,8-").unwrap()), "1-3,5,8-");
+    for bad in ["0", "1-0", "-3", "a", "1,,2", "3,1", "1-5,5", "1-2-3", "10000", "4294967297"] { assert!(options::pages(bad).is_err(), "{bad}"); }
+    assert!(options::pages(&(1..40).map(|n| format!("{n}")).collect::<Vec<_>>().join(",")).is_err());
+    assert_eq!(options::paper("A4").as_deref(), Some("iso_a4_210x297mm"));
+    assert_eq!(options::paper("no. 10 envelope").as_deref(), Some("na_number-10_4.125x9.5in"));
+    assert_eq!(options::paper("om_small-photo_100x150mm").as_deref(), Some("om_small-photo_100x150mm"));
+    assert_eq!((options::paper("a9"), options::paper("a b_c")), (None, None));
+    assert_eq!(options::paper_name("om_small-photo_100x150mm"), "small photo (100 x 150 mm)");
+    assert_eq!((options::paper_name("na_letter_8.5x11in"), options::paper_name("odd"), options::paper_name("a_b_c")), ("Letter".into(), "odd".into(), "a_b_c".into()));
+}
+
+#[test]
+fn what_a_printer_can_do() {
+    let mut b = alloc::vec![0x01, 0x01, 0x00, 0x00, 0, 0, 0, 2, 0x04];
+    attr(&mut b, 0x33, "copies-supported", &[0, 0, 0, 1, 0, 0, 3, 0xE7]);
+    attr(&mut b, 0x44, "sides-supported", b"one-sided");
+    attr(&mut b, 0x44, "", b"two-sided-long-edge");
+    attr(&mut b, 0x44, "sides-default", b"two-sided-long-edge");
+    attr(&mut b, 0x44, "print-color-mode-supported", b"color");
+    attr(&mut b, 0x44, "", b"monochrome");
+    attr(&mut b, 0x22, "page-ranges-supported", &[1]);
+    attr(&mut b, 0x44, "media-supported", b"na_letter_8.5x11in");
+    for m in ["custom_max_216x356mm", "iso_a5_148x210mm", "iso_a4_210x297mm", "roc_16k_7.75x10.75in", "BAD NAME"] { attr(&mut b, 0x44, "", m.as_bytes()); }
+    attr(&mut b, 0x44, "media-default", b"iso_a4_210x297mm");
+    attr(&mut b, 0x44, "media-ready", b"iso_a4_210x297mm");
+    attr(&mut b, 0x44, "", b"om_card_54x86mm");
+    b.push(0x03);
+    let can = Can::of(&Response::parse(&b).unwrap());
+    assert_eq!(can.text(), "copies=99 sides=two-sided-long-edge grey pages papers=iso_a4_210x297mm,om_card_54x86mm,na_letter_8.5x11in,iso_a5_148x210mm");
+    assert_eq!((Can::parse(&can.text()).as_ref(), can.about()), (Some(&can), "both sides, colour, A4, card (54 x 86 mm), Letter, A5".into()));
+    // One that says nothing of it.
+    let old = Can::of(&Response::parse(&[1, 1, 0, 0, 0, 0, 0, 2, 4, 3]).unwrap());
+    assert_eq!((old.text(), Can::parse("copies=1")), ("copies=1".into(), Some(old.clone())));
+    let o = |t: &str| Options::parse(t).unwrap();
+    assert_eq!(o("copies=2 sides=two-sided-short-edge pages=1 paper=iso_a5_148x210mm grey").refused_by(&can), None);
+    assert_eq!(o("paper=iso_a3_297x420mm").refused_by(&can).as_deref(), Some("it has no A3"));
+    for (t, why) in [("copies=2", "it prints one copy at a time"), ("sides=two-sided-long-edge", "it prints on one side only"), ("pages=2", "it prints whole documents only")] {
+        assert_eq!(o(t).refused_by(&old).as_deref(), Some(why));
+    }
+    assert_eq!((o("sides=one-sided").refused_by(&old), o("paper=iso_a3_297x420mm").refused_by(&old)), (None, None));
+    for bad in ["copies=0", "sides=x", "what", "a=b"] { assert_eq!(Can::parse(bad), None, "{bad}"); }
+    // What a printer went on without.
+    let mut b = alloc::vec![0x01, 0x01, 0x00, 0x01, 0, 0, 0, 2, 0x01];
+    attr(&mut b, 0x47, "attributes-charset", b"utf-8");
+    b.push(0x05);
+    attr(&mut b, 0x44, "sides", b"two-sided-long-edge");
+    b.push(0x02);
+    attr(&mut b, 0x21, "job-id", &9i32.to_be_bytes());
+    b.push(0x03);
+    let r = Response::parse(&b).unwrap();
+    assert_eq!((r.ok(), r.ignored(), r.int("job-id")), (true, alloc::vec!["sides"], Some(9)));
+    assert_eq!(options::left_out(&["sides", "x-evil\nline", "media", "other", "sides"]), "the sides, something else, the paper");
+    assert_eq!(options::left_out(&[]), "");
+}
+
 #[test]
 fn get_printer_attributes_asks_for_several_values_of_one_attribute() {
     let b = ipp::get_printer_attributes(2, "ipp://p/ipp/print", "print");
@@ -58,7 +141,7 @@ fn get_printer_attributes_asks_for_several_values_of_one_attribute() {
     // Read back with the response reader (the layout of a request and a response is the same after the header).
     let r = Response::parse(&b).unwrap();
     let a = r.get("requested-attributes").unwrap();
-    assert_eq!(a.values.len(), 6);
+    assert_eq!(a.values.len(), 15);
     assert_eq!(a.values[1], Value::Text("printer-state".into()));
     assert_eq!(*b.last().unwrap(), ipp::TAG_END);
 }

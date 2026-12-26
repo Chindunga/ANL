@@ -2,6 +2,7 @@
 //!
 //! A message is a version (1.1), an operation id (requests) or status code (responses), a request id, groups of
 //! attributes each opened by a delimiter tag, an end tag, then the document for Print-Job.
+use crate::options::Options;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -18,6 +19,7 @@ pub const TAG_UNSUPPORTED: u8 = 0x05;
 pub const V_INTEGER: u8 = 0x21;
 pub const V_BOOLEAN: u8 = 0x22;
 pub const V_ENUM: u8 = 0x23;
+pub const V_RANGE: u8 = 0x33;
 pub const V_TEXT: u8 = 0x41;
 pub const V_NAME: u8 = 0x42;
 pub const V_KEYWORD: u8 = 0x44;
@@ -36,6 +38,8 @@ pub enum Value {
     Int(i32),
     Bool(bool),
     Enum(i32),
+    /// From and to.
+    Range(i32, i32),
     Text(String),
     Other(u8, Vec<u8>),
 }
@@ -85,6 +89,8 @@ impl Request {
         self.buf.extend_from_slice(v);
         self
     }
+    /// Opens another group of attributes.
+    pub fn group(&mut self, tag: u8) -> &mut Self { self.buf.push(tag); self }
     /// The end tag, then the document (empty for anything but Print-Job).
     pub fn finish(mut self, document: &[u8]) -> Vec<u8> {
         self.buf.push(TAG_END);
@@ -96,20 +102,32 @@ impl Request {
 fn clip(v: &[u8]) -> &[u8] { &v[..v.len().min(1023)] }
 
 /// Print-Job: `document` of MIME type `format` (`text/plain`, `application/pdf`, `application/octet-stream`
-/// for the printer to recognise...), named `job` in the printer's queue.
-pub fn print_job(id: u32, uri: &str, user: &str, job: &str, format: &str, document: &[u8]) -> Vec<u8> {
+/// for the printer to recognise...), named `job` in the printer's queue. What `how` leaves open is not in it. A printer
+/// that cannot do something of it prints without it (`ipp-attribute-fidelity` is not asked for) and says so
+/// ([`Response::ignored`]).
+pub fn print_job(id: u32, uri: &str, user: &str, job: &str, format: &str, how: &Options, document: &[u8]) -> Vec<u8> {
     let mut r = Request::new(PRINT_JOB, id, uri, user);
     r.attr(V_NAME, "job-name", job.as_bytes());
     r.attr(V_MIME, "document-format", format.as_bytes());
+    if *how != Options::default() { r.group(TAG_JOB); }
+    if how.copies > 1 { r.attr(V_INTEGER, "copies", &i32::from(how.copies).to_be_bytes()); }
+    if let Some(s) = how.sides { r.attr(V_KEYWORD, "sides", s.keyword().as_bytes()); }
+    if how.grey { r.attr(V_KEYWORD, "print-color-mode", b"monochrome"); }
+    if !how.paper.is_empty() { r.attr(V_KEYWORD, "media", how.paper.as_bytes()); }
+    for (k, &(a, b)) in how.pages.iter().enumerate() {
+        let v = [(a as i32).to_be_bytes(), (b as i32).to_be_bytes()].concat();
+        if k == 0 { r.attr(V_RANGE, "page-ranges", &v); } else { r.more(V_RANGE, &v); }
+    }
     r.finish(document)
 }
 
-/// Get-Printer-Attributes for what `printd` shows: the printer's name, state and its reasons, and the
-/// document formats it takes.
+/// Get-Printer-Attributes for what `printd` shows: the printer's name, state and its reasons, the
+/// document formats it takes, and what a person can choose on it ([`Can::of`](crate::options::Can::of)).
 pub fn get_printer_attributes(id: u32, uri: &str, user: &str) -> Vec<u8> {
     let mut r = Request::new(GET_PRINTER_ATTRIBUTES, id, uri, user);
     r.attr(V_KEYWORD, "requested-attributes", b"printer-name");
-    for a in ["printer-state", "printer-state-reasons", "printer-is-accepting-jobs", "document-format-supported", "printer-make-and-model"] {
+    for a in ["printer-state", "printer-state-reasons", "printer-is-accepting-jobs", "document-format-supported", "printer-make-and-model",
+        "copies-supported", "sides-supported", "sides-default", "print-color-mode-supported", "color-supported", "page-ranges-supported", "media-supported", "media-default", "media-ready"] {
         r.more(V_KEYWORD, a.as_bytes());
     }
     r.finish(&[])
@@ -168,6 +186,8 @@ impl Response {
         self.get(name).map(|a| a.values.iter().filter_map(|v| match v { Value::Text(t) => Some(t.as_str()), _ => None }).collect()).unwrap_or_default()
     }
     pub fn text(&self, name: &str) -> Option<&str> { self.texts(name).first().copied() }
+    /// What of a request the printer went on without.
+    pub fn ignored(&self) -> Vec<&str> { self.attrs.iter().filter(|a| a.group == TAG_UNSUPPORTED).map(|a| a.name.as_str()).collect() }
 }
 
 fn value(tag: u8, raw: &[u8]) -> Option<Value> {
@@ -177,6 +197,8 @@ fn value(tag: u8, raw: &[u8]) -> Option<Value> {
             if tag == V_INTEGER { Value::Int(v) } else { Value::Enum(v) }
         }
         V_INTEGER | V_ENUM => return None,
+        V_RANGE if raw.len() == 8 => Value::Range(i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]), i32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]])),
+        V_RANGE => return None,
         V_BOOLEAN if raw.len() == 1 => Value::Bool(raw[0] != 0),
         V_BOOLEAN => return None,
         0x41..=0x49 => Value::Text(String::from_utf8_lossy(raw).into_owned()),

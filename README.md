@@ -347,7 +347,8 @@ For native console programs, see the [versioned console ABI](docs/NATIVE-CONSOLE
   Shift+Delete deletes for good, after a question. Shift or Ctrl with a click, Shift with the arrows and Ctrl+A choose
   several. A long copy shows how far it is and has a Stop button.
 - Ctrl+P (or Print in the title bar) prints the file chosen in Files or open in
-  Notes: pick a printer with Up and Down, then Enter.
+  Notes: pick a printer with Up and Down, then Enter. Tab goes on to the copies, paper, sides, colour and pages,
+  as far as the printer has them. An administrator finds and adds printers in Settings > Printers.
 - Super+L, clicking your avatar in the bar, `away` (alias `xlock`), waking from
   sleep, and 5 minutes without input all return to the sign-in screen.
 - Fast user switching: signing in as someone else on the sign-in screen keeps

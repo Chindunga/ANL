@@ -198,6 +198,10 @@ can change. The language shows how it writes a date, a time and a number. Typing
 and Enter takes it; the page then says whether the system has it. A switch lets others on the network find the computer by its name, and says by which. Its layout is in `gfx/src/region.rs`. The host test
 `settings_region` and the services suite go through it.
 
+Settings > Printers works by keyboard alone as well: Up and Down choose a printer, Tab goes on to its buttons, the search, what
+it found and the address. The reader says of each printer what it said of itself, and reads a certificate's SHA-256 in fours.
+The print sheet's copies, paper, sides, colour and pages are controls of their own, changed with Left and Right or by typing.
+
 The Settings tab names and the Accessibility row labels come from the message catalogs, so they follow the
 language.
 

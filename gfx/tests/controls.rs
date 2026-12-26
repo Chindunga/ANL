@@ -109,7 +109,7 @@ fn every_control_of_every_window() {
     check(&mut d, p, "Player");
     d.close(App::Player);
     d.ensure_open(App::Settings, p);
-    for page in ["About", "Permissions", "Appearance", "Status", "Accessibility", "Backups", "Wi-Fi", "Region"] {
+    for page in ["About", "Permissions", "Appearance", "Status", "Accessibility", "Backups", "Wi-Fi", "Region", "Printers"] {
         assert!(window(&d, App::Settings).children.iter().any(|n| n.role == Role::Tab && n.name == page && n.states & SELECTED != 0));
         check(&mut d, p, page);
         key(&mut d, p, Key::SwitchTab(false));

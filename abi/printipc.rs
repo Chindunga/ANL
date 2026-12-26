@@ -16,18 +16,20 @@
 //! `post_text`, then `post_seq` (one more than before), and sends `[MSG_POST]`. `printd` copies what it needs
 //! and sets `taken_seq` to `post_seq`; the kernel posts nothing new before that. `post_text` is lines:
 //!   * [`POST_PRINT`]: the printer's `ipp://` address, the job's name, the user, the document format, the certificate
-//!     trusted for an `ipps://` printer (SHA-256, hex; empty for `ipp://`);
+//!     trusted for an `ipps://` printer (SHA-256, hex; empty for `ipp://`), what was chosen for the job (`printproto`'s
+//!     `Options` as text, such as `copies=2 grey pages=1-3`; empty when nothing was);
 //!   * [`POST_CHECK`]: the printer's address, then the certificate trusted for it if there is one (asks it for its name, state and formats);
 //!   * [`POST_CANCEL`]: the job number (a job still waiting; one being sent is finished);
 //!   * [`POST_FIND`]: nothing (looks for printers on the network; what it finds goes into `status`).
 //!
 //! `printd` writes what it knows as text into `status` (jobs waiting and done, the printers it has heard from,
+//! what those can do (`can <address> <printproto's Can as text>`),
 //! and those the last search found: `found <n>: <name>  <model>  <address>`,
 //! and the certificates `ipps://` printers showed: `certificate <address> <SHA-256, hex>`), then moves `status_gen`. It logs one line per job (number, printer, result), never the document.
 pub const MSG_START: u8 = 1;
 pub const MSG_POST: u8 = 2;
 pub const MAGIC: u32 = 0x5052_4e31; // "PRN1"
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 pub const POST_PRINT: u32 = 1;
 pub const POST_CHECK: u32 = 2;
@@ -36,8 +38,8 @@ pub const POST_FIND: u32 = 4;
 
 /// The document buffer: the largest document one request carries.
 pub const BUF_BYTES: u64 = 4 << 20;
-pub const POST_TEXT: usize = 512;
-pub const STATUS_BYTES: usize = 8192;
+pub const POST_TEXT: usize = 1024;
+pub const STATUS_BYTES: usize = 16384;
 
 #[repr(C)]
 pub struct Ctl {

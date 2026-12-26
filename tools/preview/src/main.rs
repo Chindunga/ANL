@@ -18,6 +18,21 @@ impl Host for Sim {
     fn boot_log(&self) -> Vec<String> { vec!["[ ok ] host preview".into()] }
     fn epoch(&self) -> u64 { 1_798_219_200 }
     fn settings(&self) -> Vec<(String, String)> { [("hostname", "aurora"), ("locale", "en-GB"), ("timezone", "Europe/Berlin")].map(|(k, v)| (k.into(), v.into())).into() }
+    /// What a print service would know of some printers.
+    fn print_queue(&mut self) -> Vec<String> {
+        let office = "ipp://printer-1.local/ipp/print";
+        vec![
+            format!("  printer {office}: Office Laser, idle, accepting jobs, takes text/plain, application/pdf"),
+            format!("  can {office} copies=99 sides=one-sided grey pages papers=iso_a4_210x297mm,na_letter_8.5x11in,iso_a5_148x210mm,om_small-photo_100x150mm"),
+            "  printer ipps://safe.local/ipp/print: Strongroom, idle, accepting jobs, takes application/pdf".into(),
+            "  can ipps://safe.local/ipp/print copies=9 papers=iso_a4_210x297mm".into(),
+            format!("  certificate ipps://safe.local/ipp/print {}", "0123456789abcdef".repeat(4)),
+            "  found 1: Attic (2. floor)  (Aurora Laser 400)  ipp://attic.local/ipp/print".into(),
+            format!("  found 2: Office Laser  {office}"),
+            "  found 3: A printer with a rather long name in the hall on the ground floor  ipps://hall.local/ipp/print".into(),
+        ]
+    }
+    fn print_check(&mut self, _: &str, _: &str) -> Result<(), String> { Ok(()) }
 }
 
 fn save(cv: &aurora_gfx::Canvas, name: &str) {
@@ -791,9 +806,25 @@ fn print_sheet(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     s.fs.write_file(&aurafs::Cred::KERNEL, "/etc/aura/printers", file.as_bytes(), false).unwrap();
     for k in [Key::Ctrl('p'), Key::Down] { key(d, s, k); }
     d.render(); save(d.back(), "print-sheet");
+    for k in [Key::Tab, Key::Up, Key::Tab, Key::Right, Key::Tab, Key::Right, Key::Tab, Key::Right, Key::Tab, Key::Char('2'), Key::Char('-'), Key::Char('4')] { key(d, s, k); }
+    d.render(); save(d.back(), "print-options");
     key(d, s, Key::Enter);
     d.render(); save(d.back(), "print-refused");
     key(d, s, Key::Escape);
     d.render(); save(d.back(), "print-closed");
+    // The page in Settings: with some printers, one that is encrypted chosen, dark, and with none.
+    let file = "office\tipp://printer-1.local/ipp/print\nhall\tipp://hall.local/ipp/print\nsafe\tipps://safe.local/ipp/print\n";
+    s.fs.write_file(&aurafs::Cred::KERNEL, "/etc/aura/printers", file.as_bytes(), false).unwrap();
+    d.admin = true;
+    d.ensure_open(aurora_gfx::App::Settings, s);
+    for _ in 0..aurora_gfx::printers::PAGE { key(d, s, Key::SwitchTab(false)); }
+    d.render(); save(d.back(), "printers");
+    key(d, s, Key::End);
+    d.set_theme(true);
+    d.render(); save(d.back(), "printers-dark");
+    d.admin = false;
+    s.fs.write_file(&aurafs::Cred::KERNEL, "/etc/aura/printers", b"", false).unwrap();
+    d.tick(60_000, s);
+    d.render(); save(d.back(), "printers-none");
     for l in d.trace.drain(..) { println!("  {l}"); }
 }

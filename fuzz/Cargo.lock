@@ -147,6 +147,7 @@ dependencies = [
  "fontdue",
  "libm",
  "miniz_oxide",
+ "printproto",
  "rustybuzz",
  "udsp",
  "unicode-bidi",

@@ -14,7 +14,7 @@ use crate::chrome::{self, BarInfo, FindView, ShelfItem, Sprite};
 use crate::lock::{self, LockState, Toast};
 use crate::wifimenu::{self, Menu as WifiMenu};
 use crate::filesheet::Ask;
-use crate::printsheet::{self, Sheet as PrintSheet};
+use crate::printsheet::{self, At, Sheet as PrintSheet};
 use crate::provider::SignInMode;
 use crate::provider::{PermGroup, PromptReq, Answer, Effect, Found, MediaCtl, Provider, TRASH};
 use crate::task_manager::{self, Layout as TaskLayout, View as TaskView};
@@ -39,6 +39,7 @@ mod dragged;
 mod filework;
 pub mod look;
 mod menus;
+mod printers;
 pub mod place;
 mod region;
 mod select;
@@ -948,7 +949,7 @@ impl Desktop {
         let Some(path) = path else { return Redraw::None };
         if self.wifi.is_some() { self.set_wifi(false, p); }
         if self.centre.open { self.set_centre(false); }
-        let s = PrintSheet::new(&path, &p.printers());
+        let s = PrintSheet::new(&path, p.printers());
         self.trace.push(format!("print sheet: open for {}, {} printer(s)", s.name(), s.printers.len()));
         self.sheet = Some(s);
         self.present_rect(printsheet::extent(self.w as f32, self.h as f32));
@@ -963,14 +964,31 @@ impl Desktop {
         Redraw::Full
     }
 
+    /// A printer that has not said what it can do is asked; the sheet shows it when it has.
+    fn sheet_tick(&mut self, now: u64, p: &mut dyn Provider) -> bool {
+        let Some(s) = self.sheet.as_mut() else { return false };
+        if !s.asks() || now < s.look { return false; }
+        s.look = now + 300;
+        let name = s.chosen().map(|r| r.name.clone()).unwrap_or_default();
+        match &s.asked {
+            Some((n, at)) if *n == name => if now > at + 12_000 { return false; },
+            _ => { let _ = p.printer_do(&format!("check {}", name)); s.asked = Some((name, now)); return false; }
+        }
+        if !s.reread(p.printers()) { return false; }
+        self.trace.push(format!("print sheet: {} can: {}", s.chosen().map_or("", |r| r.name.as_str()), s.can().map_or(String::from("nothing it said"), |c| c.text())));
+        self.present_rect(printsheet::extent(self.w as f32, self.h as f32));
+        true
+    }
+
     /// Hands the file to the chosen printer; a refusal stays in the sheet.
     fn sheet_print(&mut self, p: &mut dyn Provider) -> Redraw {
         let Some(s) = self.sheet.as_mut() else { return Redraw::None };
-        let Some((printer, _)) = s.printers.get(s.sel).cloned() else { return Redraw::None };
-        match p.print_file(&s.path, &printer) {
-            Ok(_) => {
+        let Some(printer) = s.chosen().map(|r| r.name.clone()) else { return Redraw::None };
+        let result = s.options().map_err(String::from).and_then(|o| { let how = o.text(); p.print_file(&s.path, &printer, &how).map(|_| how) });
+        match result {
+            Ok(how) => {
                 let name = String::from(s.name());
-                self.trace.push(format!("print sheet: {} sent to '{}'", name, printer));
+                self.trace.push(format!("print sheet: {} sent to '{}'{}{}", name, printer, if how.is_empty() { "" } else { ": " }, how));
                 self.close_sheet();
                 self.notify("Printing", &format!("{} on {}", name, printer), false);
             }
@@ -994,7 +1012,12 @@ impl Desktop {
                 if !down { return Redraw::None; }
                 let Some(s) = self.sheet.as_mut() else { return Redraw::None };
                 match printsheet::hit(w, h, s, self.cursor.0 as f32, self.cursor.1 as f32) {
-                    Some(printsheet::Hit::Row(i)) => { s.sel = i; s.msg.clear(); }
+                    Some(printsheet::Hit::Row(i)) => { s.choose(i); s.at = printsheet::At::Printers; }
+                    Some(printsheet::Hit::Cell(at, by)) => {
+                        if !s.has(at) { return Redraw::None; }
+                        s.at = at;
+                        s.turn(at, by);
+                    }
                     Some(printsheet::Hit::Print) => return self.sheet_print(p),
                     Some(printsheet::Hit::Panel) => return Redraw::None,
                     Some(printsheet::Hit::Cancel) | None => return self.close_sheet(),
@@ -1007,12 +1030,24 @@ impl Desktop {
                 let Some(s) = self.sheet.as_mut() else { return Redraw::None };
                 match k {
                     Key::Escape => return self.close_sheet(),
+                    Key::Enter if s.at == At::Cancel => return self.close_sheet(),
                     Key::Enter => return self.sheet_print(p),
-                    Key::Up | Key::BackTab => s.step(-1),
-                    Key::Down | Key::Tab => s.step(1),
-                    Key::Home => s.step(-(s.sel as isize)),
-                    Key::End => s.step(s.printers.len() as isize),
-                    _ => return Redraw::None,
+                    Key::Tab => s.go(false),
+                    Key::BackTab => s.go(true),
+                    _ => match (s.at, k) {
+                        (At::Printers, Key::Up) => s.step(-1),
+                        (At::Printers, Key::Down) => s.step(1),
+                        (At::Printers, Key::Home) => s.choose(0),
+                        (At::Printers, Key::End) => s.choose(usize::MAX),
+                        (At::Cancel, Key::Char(' ')) => return self.close_sheet(),
+                        (At::Print, Key::Char(' ')) => return self.sheet_print(p),
+                        (At::Pages, Key::Char(c)) => if !s.letter(c) { return Redraw::None; },
+                        (At::Pages, Key::Backspace) => { s.pages.pop(); s.msg.clear(); }
+                        // Up is more copies, and the next of the others.
+                        (at, Key::Up | Key::Right | Key::Char(' ')) => if !s.turn(at, 1) { return Redraw::None; },
+                        (at, Key::Down | Key::Left) => if !s.turn(at, -1) { return Redraw::None; },
+                        _ => return Redraw::None,
+                    },
                 }
             }
         }
@@ -2147,6 +2182,8 @@ impl Desktop {
         if self.region_tick(now_ms, p) { r = Redraw::Full; }
         if self.soft_tick(now_ms, p) { r = Redraw::Full; }
         if self.backup_tick(now_ms, p) { r = Redraw::Full; }
+        if self.printers_tick(now_ms, p) { r = Redraw::Full; }
+        if self.sheet_tick(now_ms, p) { r = Redraw::Full; }
         if self.files_tick(now_ms, p) { r = Redraw::Full; }
         if self.shots_tick(p) { r = Redraw::Full; }
         if self.band_tick() { r = Redraw::Full; }
@@ -3422,6 +3459,7 @@ impl Desktop {
             5 => self.refresh_backups(p),
             6 => self.refresh_wifi_page(p),
             crate::region::PAGE => self.open_region(p),
+            crate::printers::PAGE => self.open_printers(p),
             _ => {}
         }
         self.trace.push(format!("settings: page {}", sysui::SETTINGS_PAGES[i]));
@@ -3437,6 +3475,7 @@ impl Desktop {
         }
         if self.settings.page == 2 { self.look_click(lx, ly, r.w, p); return; }
         if self.settings.page == crate::region::PAGE { self.region_click(lx, ly, r, p); return; }
+        if self.settings.page == crate::printers::PAGE { self.printers_click(lx, ly, r, p); return; }
         if self.settings.page == 6 {
             let (disc, forget) = sysui::wifi_buttons(r.w);
             if disc.contains(lx, ly) { self.wifi_page_disconnect(p); return; }
@@ -3517,6 +3556,11 @@ impl Desktop {
         if self.settings.page == crate::region::PAGE {
             let at = self.wins.last().and_then(|w| w.at.id).unwrap_or(controls::MAIN);
             let r = self.region_key(at, k, p);
+            if r != Redraw::None || k != Key::Escape { return r; }
+        }
+        if self.settings.page == crate::printers::PAGE {
+            let at = self.wins.last().and_then(|w| w.at.id).unwrap_or(controls::MAIN);
+            let r = self.printers_key(at, k, p);
             if r != Redraw::None || k != Key::Escape { return r; }
         }
         if k == Key::Escape { self.close(App::Settings); return Redraw::Full; }
@@ -3833,18 +3877,7 @@ impl Desktop {
             return root.child(d);
         }
         if let Some(s) = self.sheet.as_ref().filter(|_| self.prompt.is_none() && self.elevate.is_none()) {
-            let (cancel, print) = printsheet::buttons(wf, hf);
-            let k = s.printers.len();
-            let panel = printsheet::panel_rect(wf, hf);
-            let mut list = Node::new(Role::List, "Printers", panel);
-            for (i, (n, at)) in s.printers.iter().enumerate() {
-                list = list.child(Node::new(Role::ListItem, n.clone(), s.row_of(wf, hf, i)).value(at.clone()).pos(i, k).states(if i == s.sel { SELECTED | FOCUSED } else { 0 }));
-            }
-            if k == 0 { list = list.states(FOCUSED).value("no printers yet"); }
-            let mut d = Node::new(Role::Dialog, format!("Print {}", s.name()), panel).child(list)
-                .child(Node::new(Role::Button, "Cancel", cancel)).child(Node::new(Role::Button, "Print", print));
-            if !s.msg.is_empty() { d = d.child(Node::new(Role::Status, s.msg.clone(), panel).live(Live::Said)); }
-            return root.child(d);
+            return root.child(s.node(wf, hf));
         }
         if let Some(d) = self.asking_node().filter(|_| self.prompt.is_none() && self.elevate.is_none()) { return root.child(d); }
         if let Some(m) = self.menu_node().filter(|_| self.prompt.is_none() && self.elevate.is_none()) { return root.child(m); }

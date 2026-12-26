@@ -29,6 +29,9 @@ pub(super) const NAME: u8 = 17;
 const SHARE: u8 = 18;
 const CLOCK: u8 = 19;
 const STOP: u8 = 20;
+pub(super) const FIND: u8 = 21;
+pub(super) const NEARBY: u8 = 22;
+pub(super) const ADD: u8 = 23;
 const SWITCHES: u8 = 32;
 
 /// Where the keyboard is in a window: a control, the item of it, and whether to outline it.
@@ -261,6 +264,33 @@ impl Desktop {
                     t.child(row(name.replace('_', " "), place, j, n, false).value(intl::tz_text(*min)).states(used | if j == k.at { FOCUSED } else { 0 }))
                 });
                 v.push(Control::new(MAIN, Kind::Own, if n == 0 { rows.value("No time zone has that in its name.") } else { rows }));
+                if !k.msg.is_empty() { v.push(Control::message(&k.msg, foot)); }
+            }
+            crate::printers::PAGE => {
+                use crate::printers;
+                let k = &s.printers;
+                let (n, cap, top) = (k.rows.len(), printers::capacity(h), printers::first(k, h));
+                let rows = k.rows.iter().enumerate().fold(list(crate::theme::page_name(printers::PAGE)), |l, (j, r)| {
+                    let place = if (top..top + cap).contains(&j) { printers::row_rect(w, j - top) } else { below };
+                    l.child(row(r.name.clone(), place, j, n, j == k.sel).value(format!("{}{}", if j == 0 { "default, " } else { "" }, printers::state(r))).live(Live::Quiet))
+                });
+                v.push(Control::new(MAIN, Kind::Own, if n == 0 { rows.value("none yet") } else { rows }));
+                if let Some(r) = k.chosen() {
+                    let (what, hex) = printers::trust(r);
+                    v.push(Control::new(0, Kind::Said, Node::new(Role::Status, r.uri.clone(), printers::card_rect(w, h)).value([&printers::about(r), what, &hex].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" "))));
+                    for (j, (name, on)) in printers::actions(k, self.admin).into_iter().enumerate() { v.push(Control::button([FIRST, SECOND, THIRD][j], name, printers::buttons(w, h)[j], on)); }
+                }
+                v.push(Control::button(FIND, "Find", printers::find_rect(w), !k.search.looking));
+                let (n, cap, top) = (k.search.found.len(), printers::near_capacity(h), printers::near_first(k, h));
+                let near = k.search.found.iter().enumerate().fold(list("On the network"), |l, (j, (name, model, uri))| {
+                    let place = if (top..top + cap).contains(&j) { printers::near_rect(w, j - top) } else { below };
+                    l.child(row(name.clone(), place, j, n, false).value(format!("{}{}", printers::found_note(model, uri), if k.known(uri) { ", added" } else { "" })).states(if j == k.near { FOCUSED } else { 0 }))
+                });
+                if n > 0 { v.push(Control::new(NEARBY, Kind::Own, near)); }
+                if self.admin {
+                    v.push(Control::new(NAME, Kind::Own, Node::new(Role::TextField, "Address of a printer", printers::address_rect(w, h)).value(k.address.clone())));
+                    v.push(Control::button(ADD, "Add", printers::add_rect(w, h), k.typed().is_some()));
+                }
                 if !k.msg.is_empty() { v.push(Control::message(&k.msg, foot)); }
             }
             _ => {

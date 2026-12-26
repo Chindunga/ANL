@@ -26,6 +26,9 @@
 - Programs: the menus of Text Editor and Pictures are on the bar at the top of the screen, beside Window and Help, and no longer inside their windows. Any app can do that (SDK 1.11, ABI 1.35).
 - Programs give memory back that they no longer need. One that needed large blocks of ever new sizes, one after the other, could run out although most of it was free.
 - For developers: a program too large to be started (2 MiB of code, data and first stack) is refused when its package is built, not when somebody opens it.
+- Printers in Settings: an administrator finds the printers on the network, adds them with a click or by address, compares and trusts the certificate of an encrypted one, chooses the default and removes them. The Terminal was needed for that before.
+- Printing: copies, pages, paper, both sides and greyscale can be chosen in the print sheet and with `print` (`print report.pdf copies 2 pages 1-3 two-sided`), as far as the printer has them. If a printer leaves something out, the notice of the finished job says so. `print default <name>` changes the default printer.
+- Printing: a printer that is switched off no longer keeps jobs for other printers waiting.
 - Files: Ctrl+Z takes back what was moved, renamed, copied, made or put into the Trash, and Ctrl+Y does it again. Edit in Text Editor is in the menus, or Ctrl+E.
 - Terminal: a PIN or passphrase shows as dots while it is typed (`become`, `unlock`, `backup to`, `net wifi join` and others). It was readable until Enter, and stayed on the screen when the line was given up with Ctrl+C.
 - Writing files takes far fewer requests to the disk, on the system disk, USB sticks (FAT, exFAT) and ext4 disks: 4 MB took over 1000, and take about 40 now. Copying a 9 MB file takes less than half the time in QEMU. Small files that are read one after another come in together, and a long file that is read once no longer pushes what is in use out of memory.

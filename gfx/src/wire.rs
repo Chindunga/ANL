@@ -127,6 +127,8 @@ record!(ServiceRow { name, state, note, own });
 record!(PermRow { name, title, group, note, version, declared, user, allow, deny, running, locked });
 record!(PkgRow { name, title, summary, version, tool, perms, requires, installed, update, source, signer, previous, away, coming, base, waits });
 record!(UpdateNote { server, state, trouble, auto });
+record!(PrinterRow { name, uri, heard, can, encrypted, trusted, shown });
+record!(PrinterSearch { looking, made, found });
 record!(PromptReq { app, perm, what });
 record!(ElevateReq { program, pid, user, reason });
 record!(Run { lines, effects, later });
@@ -273,6 +275,7 @@ impl Fallback for usize { fn fallback() -> Self { 0 } }
 impl Fallback for () { fn fallback() -> Self {} }
 impl Fallback for Run { fn fallback() -> Self { Run { lines: alloc::vec![String::from("\u{3}the system service did not answer")], effects: Vec::new(), later: None } } }
 impl Fallback for SignInMode { fn fallback() -> Self { SignInMode::Blocked } }
+impl Fallback for PrinterSearch { fn fallback() -> Self { PrinterSearch::default() } }
 impl Fallback for TaskSnapshot { fn fallback() -> Self { TaskSnapshot::default() } }
 
 calls! {
@@ -327,8 +330,8 @@ calls! {
     49 mut wifi_known() -> Vec<String>;
     50 mut wifi_forget(ssid: &str => String) -> Result<String, String>;
     51 mut wifi_status() -> String;
-    52 mut printers() -> Vec<String>;
-    53 mut print_file(path: &str => String, printer: &str => String) -> Result<String, String>;
+    52 mut printers() -> Vec<PrinterRow>;
+    53 mut print_file(path: &str => String, printer: &str => String, how: &str => String) -> Result<String, String>;
     54 mut services() -> Vec<ServiceRow>;
     55 mut service_control(verb: &str => String, name: &str => String, own: bool => bool) -> Result<String, String>;
     56 mut service_detail(name: &str => String, own: bool => bool) -> Vec<String>;
@@ -345,6 +348,8 @@ calls! {
     67 mut picture_part(at: u32 => u32, data: &[u8] => Vec<u8>, last: bool => bool) -> Result<String, String>;
     68 mut backdrop(path: &str => String, w: u32 => u32, h: u32 => u32) -> Result<(), String>;
     69 mut keep(key: &str => String, value: &str => String) -> Result<(), String>;
+    70 mut printers_found() -> PrinterSearch;
+    71 mut printer_do(what: &str => String) -> Result<String, String>;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

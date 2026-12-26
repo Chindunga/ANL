@@ -1803,9 +1803,9 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     key("right", r"reader: Find, button, 3 of 6")
     key("right", r"reader: Settings, button, 4 of 6")
     key("ret", r"wm: focus Settings")
-    require(r"reader: About, tab, selected, 1 of 8")
+    require(r"reader: About, tab, selected, 1 of 9")
     # Tab goes through what is in the window; Enter and Space press it. Ctrl+Tab is for the window's tabs.
-    key("ctrl-tab", r"reader: Permissions, tab, selected, 2 of 8")
+    key("ctrl-tab", r"reader: Permissions, tab, selected, 2 of 9")
     key("ctrl-tab", r"reader: Mode, slider, (Light|Dark), 1 of 3")
     key("right", r"theme: (dark|light)")
     key("left", r"theme: (dark|light)")
@@ -2071,7 +2071,7 @@ def app_permissions_smoke():
         n = q.mark(); q.run(f"end {holder}"); require(r"appdemo lock: answered ok", n)
         # Settings > Permissions.
         n = q.mark(); q.click(20, 16); require(r"wm: open Settings", n)
-        n = q.mark(); q.click(380 + 16 + 1 * 93 + 44, 148); require(r"settings: page Permissions", n)
+        n = q.mark(); q.click(380 + 16 + 1 * 83 + 40, 148); require(r"settings: page Permissions", n)
         # After the built-in apps, the Text Editor and Pictures, which come with the system too, then what was installed.
         n = q.mark(); q.click(500, 515); require(r"settings: permissions of edit", n)
         n = q.mark(); q.click(500, 555); require(r"settings: permissions of pictures", n)
@@ -2208,7 +2208,7 @@ def prism_smoke():
         q.mon("sendkey ret", 0.04)
         require(r"cmd: [^\n]*say hello world\n", n)
         n = q.mark(); q.click(20, 16); require(r"wm: open Settings", n)
-        n = q.mark(); q.click(380 + 16 + 2 * 93 + 44, 148); require(r"settings: page Appearance", n)
+        n = q.mark(); q.click(380 + 16 + 2 * 83 + 40, 148); require(r"settings: page Appearance", n)
         time.sleep(0.5); q.shot("settings-appearance")
         n = q.mark(); q.click(710, 326); require(r"look: Bloom wallpaper", n)
         n = q.mark(); q.click(721, 455); require(r"accent Violet", n)
@@ -2822,7 +2822,7 @@ def services_smoke():
         q.run("config", r"out:\s+timezone\s+Europe/Berlin"); q.run("time", r"out: 2026-12-30 13:\d\d \(Europe/Berlin, UTC\+1\)")
         # Settings > Region: a zone is found by a part of its name, and Enter makes it the system's; then the computer's name.
         n = q.mark(); q.run("open settings"); require(r"wm: open Settings", n); time.sleep(0.5)
-        n = q.mark(); q.click(380 + 16 + 7 * 93 + 44, 84 + 50 + 14); require(r"settings: page Region", n, 10)
+        n = q.mark(); q.click(380 + 16 + 7 * 83 + 40, 84 + 50 + 14); require(r"settings: page Region", n, 10)
         time.sleep(0.6); q.shot("settings-region")
         q.type("kolk", enter=False); time.sleep(0.3); q.mon("sendkey ret")
         require(r"\[ ok \] config: timezone Asia/Kolkata \(from configd\)", n, 10); require(r"region: timezone Asia/Kolkata: done", n, 10)
@@ -3759,7 +3759,7 @@ def backup_smoke():
         q.run("rm ~/admin-note.txt")
         q.run("open settings")
         time.sleep(1.0)
-        n = q.mark(); q.click(380 + 16 + 5 * 93 + 44, 84 + 50 + 14); require(r"settings: page Backups", n, 10)
+        n = q.mark(); q.click(380 + 16 + 5 * 83 + 40, 84 + 50 + 14); require(r"settings: page Backups", n, 10)
         require(r"backups: 2 snapshot\(s\) shown", n, 20)
         time.sleep(0.5); q.shot("backup-settings")
         n = q.mark(); q.click(380 + 346 + 150, 84 + 218 + 17)
@@ -5942,7 +5942,7 @@ def desktop_fundamentals(q, require):
     q.click(100, 300)
     q.run("shut settings"); q.run("open settings")
     time.sleep(1.0)
-    k = q.mark(); q.click(380 + 16 + 3 * 93 + 44, 84 + 50 + 14)
+    k = q.mark(); q.click(380 + 16 + 3 * 83 + 40, 84 + 50 + 14)
     require(r"settings: page Status", k, 10)
     for area in ["Network", "Storage", "Updates", "Backup"]:
         require(r"status: " + area + r" (ok|look|problem): ", k, 10)
@@ -6795,7 +6795,7 @@ def wifi_smoke():
         time.sleep(3.5)   # the kernel's state check (every 3 s) has shown it on the bar
         q.run("a11y reader on", r"reader: Screen reader on")
         n = q.mark(); q.run("open settings"); require(r"wm: (open|focus) Settings", n, 15); time.sleep(0.5)
-        n = q.mark(); q.click(380 + 16 + 6 * 93 + 44, 84 + 50 + 14); require(r"settings: page Wi-Fi", n, 10)
+        n = q.mark(); q.click(380 + 16 + 6 * 83 + 40, 84 + 50 + 14); require(r"settings: page Wi-Fi", n, 10)
         require(r"wifi page: connected; 2 remembered", n, 10)
         require(r"reader: AuroraNet6, list item, WPA3-Personal, selected, 1 of 2", n, 10)
         time.sleep(0.5); q.shot("wifi-settings")
@@ -7356,6 +7356,7 @@ def print_smoke():
         require(rf"\[ ok \] print: {re.escape(P)}/ipp/print is Aurora Test Printer, idle, accepting jobs, takes text/plain, application/pdf, application/octet-stream", n, 30)
         if not printer_said(r"ipp: Get-Printer-Attributes /ipp/print uri=ipp://10.0.2.2:47631/ipp/print asked=printer-name,printer-state,"):
             failures.append("print: the printer was not asked for its attributes")
+        require(rf"\[ ok \] print: {re.escape(P)}/ipp/print can: copies=99 sides=one-sided grey pages papers=iso_a4_210x297mm,na_letter_8.5x11in", n, 10)
         q.run(f"print add busy {P}/ipp/busy", r"out: [^\n]*printer 'busy' added")
         q.run(f"print add picky {P}/ipp/picky", r"out: [^\n]*printer 'picky' added")
         n = q.mark(); q.run("print add nobody ipp://10.0.2.2:47639/ipp/print", r"out: [^\n]*printer 'nobody' added")
@@ -7374,6 +7375,15 @@ def print_smoke():
             body = open(f"{jobs}/job-{pj.group(1)}.bin", "rb").read()
             if body.rstrip(b"\n") != text.encode(): failures.append(f"print: the printer got {body[:60]!r}, not the page")
             if pj.group(1) != m.group(3): failures.append("print: the printer's job number was not reported")
+        # What is chosen for a job goes with it; what the printer cannot do is refused here, or left out by the printer, which says so.
+        n = q.mark(); q.run("print ~/page.txt copies 2 pages 1-3,5 two-sided grey paper letter", r"out: [^\n]*job \d+ for 'office'")
+        require(rf"\[ ok \] print: job \d+ \(\d+ bytes, text/plain\) queued for {re.escape(P)}/ipp/print: copies=2 sides=two-sided-long-edge grey paper=na_letter_8.5x11in pages=1-3,5", n, 30)
+        if not printer_said(r"chosen copies=2 sides=two-sided-long-edge print-color-mode=monochrome media=na_letter_8.5x11in page-ranges=1-3,5-5\n"):
+            failures.append("print: what was chosen did not come to the printer")
+        n = q.mark(); q.run("print ~/page.txt two-sided-short", r"out: [^\n]*job \d+ for 'office'")
+        require(rf"\[ ok \] print: job \d+ \(\d+ bytes\) sent to {re.escape(P)}/ipp/print: printer job \d+, pending, without: the sides", n, 30)
+        q.run("print ~/page.txt on picky copies 2", r"out: [^\n]*'picky' cannot do that: it prints one copy at a time")
+        q.run("print ~/page.txt paper a3", r"out: [^\n]*'office' cannot do that: it has no A3")
         # A busy printer: printd tries again until it takes the job.
         n = q.mark(); q.run("print ~/page.txt on busy", r"out: [^\n]*job \d+ for 'busy'")
         require(rf"\[warn\] print: job \d+ to {re.escape(P)}/ipp/busy: the printer is busy; trying again in 3 s \(try 2 of 4\)", n, 30)
@@ -7438,6 +7448,38 @@ def print_smoke():
         n = q.mark(); q.mon("sendkey ret", 0.3); require(r"print sheet: page.txt sent to 'picky'", n, 10)
         require(r"toast: Not printed: page.txt: the printer does not take that document format", n, 30)
         n = q.mark(); q.mon("sendkey esc", 0.3); require(r"frame: [^\n]*focus=(?!Notes)", n, 10)
+        # What the printer can do is there to choose in the sheet, with the keys: copies, paper, sides, colour and pages.
+        q.click(300, 300); n = q.mark(); q.run("open ~/page.txt"); require(r"frame: [^\n]*focus=Notes", n, 15)
+        n = q.mark(); q.mon("sendkey ctrl-p", 0.3); require(r"print sheet: open for page.txt", n, 10)
+        for k in ("tab", "up", "up", "tab", "right", "tab", "right", "tab", "spc", "tab", "2", "minus", "4"): q.mon(f"sendkey {k}", 0.2)
+        q.shot("print-options")
+        n = q.mark(); q.mon("sendkey ret", 0.3)
+        require(r"print sheet: page.txt sent to 'office': copies=3 sides=two-sided-long-edge grey paper=iso_a4_210x297mm pages=2-4", n, 10)
+        if not printer_said(r"chosen copies=3 sides=two-sided-long-edge print-color-mode=monochrome media=iso_a4_210x297mm page-ranges=2-4\n"):
+            failures.append("print: what was chosen in the sheet did not come to the printer")
+        n = q.mark(); q.mon("sendkey esc", 0.3); require(r"frame: [^\n]*focus=(?!Notes)", n, 10)
+        # Printers in Settings: found, added, made the default, trusted by the certificate that is shown, and removed.
+        n = q.mark(); q.click(300, 300); q.run("open settings"); require(r"focus=Settings", n, 15)
+        for _ in range(8): q.mon("sendkey ctrl-tab", 0.3)
+        require(r"settings: page Printers", n, 10); require(r"printers: 6 known, 3 found", n, 5)
+        def on_page(x, y): q.click(380 + x, 84 + y)
+        n = q.mark(); on_page(708, 102); require(r"printers: find: done", n, 10); require(r"printers: the search found 3", n, 20)
+        n = q.mark(); on_page(577, 143); require(r"printers: add Attic-2-floor: done", n, 10)
+        require(r"\[ ok \] print: ipp://attic.local:47631/ipp/busy is Busy Printer, idle", n, 20)
+        n = q.mark(); on_page(82, 503); require(r"printers: default Attic-2-floor: done", n, 10); time.sleep(1); q.shot("settings-printers")
+        n = q.mark(); on_page(315, 503); require(r"printers: remove Attic-2-floor: done", n, 10)
+        n = q.mark(); on_page(577, 235); require(r"printers: add Strongroom: done", n, 10)
+        require(r"\[ ok \] print: ipps://strongroom.local:47632/ipp/print: TLS 1.3, certificate [0-9a-f]{64}, not trusted yet", n, 30)
+        time.sleep(2); q.shot("settings-printer-trust")
+        n = q.mark(); on_page(199, 503); require(r"printers: trust Strongroom: done", n, 10)
+        require(r"\[ ok \] print: ipps://strongroom.local:47632/ipp/print: TLS 1.3, certificate [0-9a-f]{64} \(the trusted one\)", n, 30)
+        n = q.mark(); on_page(315, 503); require(r"printers: remove Strongroom: done", n, 10)
+        n = q.mark(); on_page(537, 509); q.type("10.0.2.2:47631/ipp/picky"); require(r"printers: that address is known", n, 15)
+        n = q.mark(); q.type("aurora-printer.local:47631/ipp/picky"); require(r"printers: add aurora-printer: done", n, 15)
+        n = q.mark(); on_page(315, 503); require(r"printers: remove aurora-printer: done", n, 10)
+        n = q.mark(); q.mon("sendkey esc", 0.3); require(r"frame: [^\n]*focus=(?!Settings)", n, 10)
+        q.click(300, 300); n = q.mark(); q.run("print printers", r"out:   office\s+ipp://10.0.2.2:47631/ipp/print\s+\(default\)")
+        require(r"out: +both sides, colour, A4, Letter", n, 5)
         # An encrypted printer (ipps://) with a certificate it signed itself: nothing is printed on it before an
         # admin confirms the certificate, and nothing once another certificate answers in its place.
         import base64, hashlib

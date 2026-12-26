@@ -1,5 +1,5 @@
 //! A system for the tests of the desktop's windows.
-use aurora_gfx::provider::{Answer, ElevateReq, FileDo, FileWork, Found, HardwareSnapshot, Health, Item, MediaInfo, PermGroup, PermRow, PkgRow, Person, Power, PromptReq, Provider, Run, ServiceRow, TaskRow, UpdateNote, TaskSnapshot, Vol};
+use aurora_gfx::provider::{Answer, ElevateReq, FileDo, FileWork, Found, HardwareSnapshot, Health, Item, MediaInfo, PermGroup, PermRow, PkgRow, Person, Power, PrinterRow, PrinterSearch, PromptReq, Provider, Run, ServiceRow, TaskRow, UpdateNote, TaskSnapshot, Vol};
 
 /// A system with something of everything. What the desktop asks of it is in `asked`.
 #[derive(Default)]
@@ -67,7 +67,15 @@ impl Provider for Full {
             ("time-server".into(), "time.example".into()), ("clock-set".into(), kept("clock-set", "")), ("clock-trouble".into(), kept("clock-trouble", ""))]
     }
     fn config_set(&mut self, k: &str, v: &str) -> Result<String, String> { self.config.push((k.into(), v.into())); self.ask(format!("set {k} {v}")) }
-    fn printers(&mut self) -> Vec<String> { vec!["Office\t10.0.2.9".into()] }
+    fn printers(&mut self) -> Vec<PrinterRow> {
+        let can = "copies=99 sides=one-sided grey pages papers=iso_a4_210x297mm,na_letter_8.5x11in";
+        let row = |n: &str, uri: &str| PrinterRow { name: n.into(), uri: uri.into(), heard: "Office, idle, accepting jobs, takes text/plain".into(), can: can.into(), ..Default::default() };
+        vec![row("Office", "ipp://10.0.2.9/ipp/print"), PrinterRow { encrypted: true, shown: "0123456789abcdef".repeat(4), ..row("Vault", "ipps://10.0.2.10/ipp/print") }]
+    }
+    fn printers_found(&mut self) -> PrinterSearch {
+        PrinterSearch { looking: false, made: true, found: vec![("Attic (2. floor)".into(), "Laser".into(), "ipp://attic.local/ipp/print".into()), ("Office".into(), String::new(), "ipp://10.0.2.9/ipp/print".into())] }
+    }
+    fn printer_do(&mut self, w: &str) -> Result<String, String> { self.ask(w.to_string()) }
     fn health(&mut self) -> Vec<Health> { vec![Health { area: "Network".into(), level: 0, state: "Connected".into(), fix: String::new() }, Health { area: "Storage".into(), level: 1, state: "Nearly full".into(), fix: "Delete something".into() }] }
     fn backup(&mut self, a: &str) -> Vec<String> {
         match a {

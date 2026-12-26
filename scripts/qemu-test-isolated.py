@@ -1783,9 +1783,9 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     key("right", r"reader: Find, button, 3 of 6")
     key("right", r"reader: Settings, button, 4 of 6")
     key("ret", r"wm: focus Settings")
-    require(r"reader: About, tab, selected, 1 of 8")
+    require(r"reader: About, tab, selected, 1 of 9")
     # Tab goes through what is in the window; Enter and Space press it. Ctrl+Tab is for the window's tabs.
-    key("ctrl-tab", r"reader: Permissions, tab, selected, 2 of 8")
+    key("ctrl-tab", r"reader: Permissions, tab, selected, 2 of 9")
     key("ctrl-tab", r"reader: Mode, slider, (Light|Dark), 1 of 3")
     key("right", r"theme: (dark|light)")
     key("left", r"theme: (dark|light)")
@@ -2051,7 +2051,7 @@ def app_permissions_smoke():
         n = q.mark(); q.run(f"end {holder}"); require(r"appdemo lock: answered ok", n)
         # Settings > Permissions.
         n = q.mark(); q.click(20, 16); require(r"wm: open Settings", n)
-        n = q.mark(); q.click(380 + 16 + 1 * 93 + 44, 148); require(r"settings: page Permissions", n)
+        n = q.mark(); q.click(380 + 16 + 1 * 83 + 40, 148); require(r"settings: page Permissions", n)
         # After the built-in apps, the Text Editor and Pictures, which come with the system too, then what was installed.
         n = q.mark(); q.click(500, 515); require(r"settings: permissions of edit", n)
         n = q.mark(); q.click(500, 555); require(r"settings: permissions of pictures", n)
@@ -2188,7 +2188,7 @@ def prism_smoke():
         q.mon("sendkey ret", 0.04)
         require(r"cmd: [^\n]*say hello world\n", n)
         n = q.mark(); q.click(20, 16); require(r"wm: open Settings", n)
-        n = q.mark(); q.click(380 + 16 + 2 * 93 + 44, 148); require(r"settings: page Appearance", n)
+        n = q.mark(); q.click(380 + 16 + 2 * 83 + 40, 148); require(r"settings: page Appearance", n)
         time.sleep(0.5); q.shot("settings-appearance")
         n = q.mark(); q.click(710, 326); require(r"look: Bloom wallpaper", n)
         n = q.mark(); q.click(721, 455); require(r"accent Violet", n)
@@ -3664,7 +3664,7 @@ def backup_smoke():
         q.run("rm ~/admin-note.txt")
         q.run("open settings")
         time.sleep(1.0)
-        n = q.mark(); q.click(380 + 16 + 5 * 93 + 44, 84 + 50 + 14); require(r"settings: page Backups", n, 10)
+        n = q.mark(); q.click(380 + 16 + 5 * 83 + 40, 84 + 50 + 14); require(r"settings: page Backups", n, 10)
         require(r"backups: 2 snapshot\(s\) shown", n, 20)
         time.sleep(0.5); q.shot("backup-settings")
         n = q.mark(); q.click(380 + 346 + 150, 84 + 218 + 17)
@@ -5795,7 +5795,7 @@ def desktop_fundamentals(q, require):
     q.click(100, 300)
     q.run("shut settings"); q.run("open settings")
     time.sleep(1.0)
-    k = q.mark(); q.click(380 + 16 + 3 * 93 + 44, 84 + 50 + 14)
+    k = q.mark(); q.click(380 + 16 + 3 * 83 + 40, 84 + 50 + 14)
     require(r"settings: page Status", k, 10)
     for area in ["Network", "Storage", "Updates", "Backup"]:
         require(r"status: " + area + r" (ok|look|problem): ", k, 10)

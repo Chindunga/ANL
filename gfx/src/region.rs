@@ -143,7 +143,7 @@ fn fit(f: &mut Fonts, face: Face, size: f32, t: &str, w: f32, end: bool) -> Stri
 }
 
 /// A field with what was typed in it, or a word on what it is for.
-fn field(cv: &mut Canvas, f: &mut Fonts, r: Rect, text: &str, hint: &str, typing: bool, acc: Color, pal: &Pal) {
+pub(crate) fn field(cv: &mut Canvas, f: &mut Fonts, r: Rect, text: &str, hint: &str, typing: bool, acc: Color, pal: &Pal) {
     cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, pal.card, 1.0);
     cv.stroke_rrect(r.x, r.y, r.w, r.h, 12.0, 1.0, if typing { acc } else { pal.ink3 }, if typing { 0.8 } else { 0.25 });
     let y = r.y + r.h * 0.5 + 4.5;

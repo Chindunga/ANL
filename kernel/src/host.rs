@@ -140,8 +140,8 @@ impl Host for Kernel {
         serial::write_line(&format!("[ ok ] printer: queued a job of {} bytes for LPT1 ({} bytes waiting)", job.len(), waiting));
         Ok(format!("{} bytes sent to the printer on LPT1 ({} waiting)", job.len(), waiting))
     }
-    fn print_net(&mut self, uri: &str, job: &str, user: &str, format: &str, pin: &str, data: &[u8]) -> Result<u32, String> {
-        let no = printport::post(printport::ipc::POST_PRINT, format!("{}\n{}\n{}\n{}\n{}", uri, job, user, format, pin), data.to_vec())?;
+    fn print_net(&mut self, uri: &str, job: &str, user: &str, format: &str, pin: &str, how: &str, data: &[u8]) -> Result<u32, String> {
+        let no = printport::post(printport::ipc::POST_PRINT, format!("{}\n{}\n{}\n{}\n{}\n{}", uri, job, user, format, pin, how), data.to_vec())?;
         serial::write_line(&format!("[ ok ] print: job {} ({} bytes, {}) handed to printd for {}", no, data.len(), format, uri));
         Ok(no)
     }
