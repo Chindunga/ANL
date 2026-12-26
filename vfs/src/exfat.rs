@@ -146,7 +146,8 @@ impl<S: Sectors> ExFat<S> {
     /// makes other entries look like theirs.
     fn tables(&mut self, root: &[u8]) -> Tables {
         let mut own = Tables { bitmap: None, capitals: None };
-        for (at, e) in root.chunks_exact(32).take_while(|e| e[0] != 0).enumerate() {
+        // A damaged entry may look like the folder's end, so what comes after one is looked at too.
+        for (at, e) in root.chunks_exact(32).enumerate() {
             let ch = Chain { first: le32(e, 20), len: le64(e, 24), nofat: false };
             if e[0] == 0x81 && e[1] & 1 == 0 && own.bitmap.is_none() && self.valid(ch.first) && ch.len == self.clusters.div_ceil(8) as u64 { own.bitmap = Some((at, ch)); }
             // The table lies in one piece, so if its chain is broken it can still be read.

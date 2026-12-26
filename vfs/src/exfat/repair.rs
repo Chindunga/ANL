@@ -18,7 +18,8 @@ type Names = BTreeSet<Vec<u16>>;
 struct Folder { chain: Chain, clusters: Vec<u32>, path: String }
 
 /// The entries of one file or folder: the one they begin at, what the disk has there, and what they are.
-struct Item { at: usize, disk: Vec<u8>, set: Vec<u8> }
+/// `behind`: what looked like the folder's end is before it.
+struct Item { at: usize, disk: Vec<u8>, set: Vec<u8>, behind: bool }
 
 struct Mend {
     /// Whether to repair, or only to say what is wrong.
@@ -31,6 +32,8 @@ struct Mend {
     folders: Vec<Folder>,
     /// Entries that are not what their checksum says: they get what is left.
     doubtful: Vec<(Folder, Item)>,
+    /// Where the volume's own entries in the root end.
+    own: usize,
     said: Vec<String>,
 }
 impl Mend {
@@ -46,7 +49,7 @@ impl<S: Sectors> ExFat<S> {
     pub fn repair(&mut self) -> Result<Vec<String>> { if self.ro { Err(FsError::ReadOnly) } else { self.mend(true) } }
 
     fn mend(&mut self, fix: bool) -> Result<Vec<String>> {
-        let mut m = Mend { fix, had: vec![false; self.clusters as usize + 2], starts: BTreeMap::new(), folders: Vec::new(), doubtful: Vec::new(), said: Vec::new() };
+        let mut m = Mend { fix, had: vec![false; self.clusters as usize + 2], starts: BTreeMap::new(), folders: Vec::new(), doubtful: Vec::new(), own: 0, said: Vec::new() };
         match (Self::region(&mut self.dev, 0), Self::region(&mut self.dev, 12 * self.bps)) {
             (Some(own), None) => { if fix { write_at(&mut self.dev, 12 * self.bps, &own)?; } m.say(String::from("the copy of the boot sectors is damaged"), "written anew"); }
             (None, Some(copy)) => { if fix { write_at(&mut self.dev, 0, &copy)?; } m.say(String::from("the boot sectors are damaged"), "brought back from their copy"); }
@@ -56,12 +59,14 @@ impl<S: Sectors> ExFat<S> {
         let root = Chain { first: self.root, len: 0, nofat: false };
         let clusters = self.root_clusters()?;
         let data = self.read_clusters(&clusters)?;
-        let entries = || data.chunks_exact(32).take_while(|e| e[0] != 0).enumerate().filter(|(_, e)| matches!(e[0], 0x81 | 0x82));
+        let entries = || data.chunks_exact(32).enumerate().filter(|(_, e)| matches!(e[0], 0x81 | 0x82));
         let own = self.tables(&data);
         let own = [own.bitmap.map(|b| b.0), own.capitals.map(|c| c.0).or(entries().find(|(_, e)| e[0] == 0x82).map(|(at, _)| at))];
+        m.own = own.iter().flatten().max().map_or(0, |at| at + 1);
+        let end = Self::end_of(&data).max(m.own);
         // With two allocation tables, there are two bitmaps.
         let two = read_at(&mut self.dev, 110, 1)?[0] == 2;
-        for (at, e) in entries() {
+        for (at, e) in entries().take_while(|e| e.0 < end) {
             if !own.contains(&Some(at)) && !(two && e[0] == 0x81 && e[1] & 1 == 1) {
                 let mut e = e.to_vec();
                 e[0] &= 0x7F;
@@ -82,8 +87,8 @@ impl<S: Sectors> ExFat<S> {
             else if let Some((f, i)) = m.doubtful.pop() {
                 // The names beside it. Its own is put away if it is one of them.
                 let data = self.read_clusters(&f.clusters)?;
-                let (mut names, mut k) = (Names::new(), 0);
-                while k * 32 < data.len() && data[k * 32] != 0 {
+                let (mut names, mut k, end) = (Names::new(), 0, Self::end_of(&data));
+                while k < end {
                     let Some(other) = Self::whole(&data, k) else { k += 1; continue };
                     if k != i.at { names.insert(self.large(&Self::letters(&other.set, set_checksum(&other.set) != le16(&other.set, 2)).0)); }
                     k += other.set.len() / 32;
@@ -183,7 +188,20 @@ impl<S: Sectors> ExFat<S> {
         let kind = |k: usize| set[k * 32];
         let names = (2..set.len() / 32).take_while(|&k| kind(k) == 0xC1).count();
         let good = kind(1) == 0xC0 && names > 0 && (2 + names..set.len() / 32).all(|k| kind(k) & 0xC0 == 0xC0 && kind(k) != 0xC1);
-        good.then(|| Item { at: i, disk: data[i * 32..i * 32 + set.len()].to_vec(), set })
+        good.then(|| Item { at: i, disk: data[i * 32..i * 32 + set.len()].to_vec(), set, behind: false })
+    }
+
+    /// Where the entries of a folder end. An entry of zeros says so, and behind it there is nothing; if there is a file as
+    /// it was written, the zeros are damage.
+    fn end_of(data: &[u8]) -> usize {
+        let (mut k, mut end, mut seems) = (0, 0, false);
+        while k * 32 < data.len() {
+            seems |= data[k * 32] == 0;
+            let item = Self::whole(data, k);
+            k += item.as_ref().map_or(1, |i| i.set.len() / 32);
+            if !seems || item.is_some_and(|i| set_checksum(&i.set) == le16(&i.set, 2)) { end = k; }
+        }
+        end
     }
 
     /// The name in the entries of a file or folder, and how many letters they have room for. If they are damaged, the
@@ -218,11 +236,23 @@ impl<S: Sectors> ExFat<S> {
 
     fn mend_folder(&mut self, m: &mut Mend, f: &Folder) -> Result<()> {
         let data = self.read_clusters(&f.clusters)?;
-        let (mut i, mut loose, mut names) = (0, false, Names::new());
-        while i * 32 < data.len() && data[i * 32] != 0 {
-            if let Some(item) = Self::whole(&data, i) {
+        let (mut i, mut loose, mut behind, mut names) = (0, false, false, Names::new());
+        let end = Self::end_of(&data).max(if f.path.is_empty() { m.own } else { 0 });
+        while i < end {
+            if data[i * 32] == 0 {
+                // One that is not in use, and is not the end either.
+                let mut e = data[i * 32..i * 32 + 32].to_vec();
+                e[0] = 5;
+                if m.fix { self.put_entries(f.chain, i, &e)?; }
+                if !behind { m.say(format!("{}/: the folder's end is marked where it is not", f.path), "removed"); }
+                (i, loose, behind) = (i + 1, false, true);
+                continue;
+            }
+            if let Some(mut item) = Self::whole(&data, i) {
                 let count = item.set.len() / 32;
-                if set_checksum(&item.set) == le16(&item.set, 2) { self.mend_item(m, f, item, &mut names, false)?; } else { m.doubtful.push((f.clone(), item)); }
+                // An old entry can be behind the end too. It gets what nothing else has.
+                item.behind = behind;
+                if !behind && set_checksum(&item.set) == le16(&item.set, 2) { self.mend_item(m, f, item, &mut names, false)?; } else { m.doubtful.push((f.clone(), item)); }
                 (i, loose) = (i + count, false);
                 continue;
             }
@@ -235,6 +265,12 @@ impl<S: Sectors> ExFat<S> {
                 if !loose { m.say(format!("{}/: an entry that is not whole", f.path), "removed"); }
             }
             (i, loose) = (i + 1, part);
+        }
+        let mut said = false;
+        for i in (end..data.len() / 32).filter(|i| data[i * 32] != 0) {
+            if m.fix { self.put_entries(f.chain, i, &[0; 32])?; }
+            if !said { m.say(format!("{}/: there is something behind the folder's end", f.path), "removed"); }
+            said = true;
         }
         Ok(())
     }
@@ -256,6 +292,7 @@ impl<S: Sectors> ExFat<S> {
                 valid = if n.dir() { room } else { n.valid.min(new.len) };
                 if n.dir() { m.folders.push(Folder { chain: new, clusters: v, path: path.clone() }); }
             } else if n.dir() { gone = Some(format!("{}: a folder at a cluster that cannot be its own", path)); }
+            else if i.behind { gone = Some(format!("{}: an old entry", path)); }
         }
         if let Some(why) = gone {
             for e in set.chunks_exact_mut(32) { e[0] &= 0x7F; }
@@ -341,7 +378,6 @@ mod tests {
         assert_eq!((v.verify().unwrap(), v.repair().unwrap()), (Vec::new(), Vec::<String>::new()), "after {fixed:#?}");
         save(d, img);
         let (ok, out) = run(&format!("fsck.exfat -n {img}"));
-        if !ok { let _ = std::fs::copy(img, "/tmp/claude-0/s/874064861972/scratchpad/exbad.img"); }
         assert!(ok && out.contains("clean"), "{out}\nafter {fixed:#?}");
         (fixed, ExFat::mount(d.clone(), false).unwrap())
     }
@@ -394,6 +430,12 @@ mod tests {
         for hurt in [|s: &mut [u8]| s[32] = 0x40, |s: &mut [u8]| s[4 * 32] = 0xF2, |s: &mut [u8]| s[3 * 32] = 0, |s: &mut [u8]| s[1] = 9, |s: &mut [u8]| s[1] = 3] {
             case(&|v| change(v, LONG, false, hurt), &["東京.txt: its entry is damaged; put right"], &|v| assert_eq!(v.read(LONG).unwrap(), b"long"));
         }
+        // An entry of zeros in the midst of a folder, which would hide all files behind it; and in the root, before the
+        // bitmap. Something behind the real end.
+        case(&|v| change(v, "/docs/1.txt", false, |s| s[..32].fill(0)), &["/docs/: the folder's end is marked where it is not; removed", "/docs/: an entry that is not whole", "1 cluster(s)"],
+            &|v| { assert_eq!(v.list("/docs").unwrap().len(), 101); assert_eq!(v.read("/docs/149.txt").unwrap(), pattern(449, 3)); });
+        case(&|v| { let root = Chain { first: v.root, len: 0, nofat: false }; v.put_entries(root, 0, &[0; 32]).unwrap(); }, &["/: the folder's end is marked where it is not; removed"], &|v| { whole(v); pieces(v); });
+        case(&|v| { let c = at(v, "/docs/old"); v.put_entries(c, 20, &[0x40; 64]).unwrap(); }, &["/docs/old/: there is something behind the folder's end; removed"], &|v| whole(v));
         case(&|v| change(v, LONG, false, |s| { s[4 * 32] = 0xF2; s[8] ^= 1; }), &["東京.txt: its entry is damaged; put right"], &|v| assert_eq!(v.read(LONG).unwrap(), b"long"));
         // A file at a cluster that is not there, a folder at one, and an empty file with a cluster.
         case(&|v| change(v, "/whole.bin", true, |s| put32(s, 32 + 20, 99_999)), &["/whole.bin: 50000 bytes long, with clusters for 0; now 0", "13 cluster(s)"], &|v| assert!(v.read("/whole.bin").unwrap().is_empty()));
