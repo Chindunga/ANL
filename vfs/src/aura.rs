@@ -51,6 +51,8 @@ impl<S: Sectors + Clone + 'static> AuraVol<S> {
     pub fn mount_plain(s: S, now: u64) -> Result<Self> {
         Ok(Self { fs: AuraFs::mount(Dev::Plain(SectorBlocks(s.clone())), now)?, sectors: s })
     }
+    /// What the mount found damaged. Nothing in it names a file.
+    pub fn found(&self) -> &[String] { self.fs.found() }
     fn fde(&mut self) -> Option<&mut Fde<SectorBlocks<S>>> { match self.fs.device() { Dev::Sealed(f) => Some(f), _ => None } }
 }
 

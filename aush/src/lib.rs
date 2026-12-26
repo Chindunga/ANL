@@ -16,6 +16,7 @@ pub mod data;
 pub mod files;
 pub mod health;
 pub mod mac;
+pub mod mended;
 pub mod printers;
 pub mod revoke;
 pub mod seed;
@@ -1462,6 +1463,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             }
             BACKUP => self.backup_call(&c, a, &mut r.lines),
             LABEL => self.label_call(&c, a, &mut r.lines),
+            OWNER => self.owner_call(&c, a, &mut r.lines),
             CLEARANCE => self.clearance_call(&c, a, &mut r.lines),
             AUDIT => self.audit_call(&c, a, &mut r.lines),
             ATTEST => self.attest_call(&c, a, &mut r.lines),
@@ -2052,17 +2054,32 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             },
             CHECK if a.first() == Some(&"repair") => {
                 if !c.admin { out.push(err(name, "only the admin can repair volumes")); return; }
+                const SHOWN: usize = 20;
+                let (mut full, mut restart) = (false, false);
                 let report = |out: &mut Vec<String>, what: String, res: Result<Vec<String>, FsError>| match res {
                     Ok(f) if f.is_empty() => out.push(format!("{}{}: nothing to repair", style::OK, what)),
                     Ok(f) => {
                         out.push(format!("{}{}: {} repair(s)", style::HEAD, what, f.len()));
-                        for l in f.iter().take(20) { out.push(if l.starts_with("NOT REPAIRED") { err(name, l) } else { format!("  {}", l) }); }
+                        for l in f.iter().take(SHOWN) { out.push(if l.starts_with("NOT REPAIRED") { err(name, l) } else { format!("  {}", l) }); }
                     }
                     Err(FsError::Unsupported) => out.push(format!("{}{}: this format has a check but no repair", style::DIM, what)),
                     Err(e) => out.push(err(name, &format!("{}: {}", what, e.as_str()))),
                 };
-                let res = self.fs.root.repair(&c);
+                let mut res = self.fs.root.repair(&c);
+                // What was done names other people's files: all of it is kept where only the administrator reads it.
+                if let Ok(lines) = &mut res {
+                    let when = format!("{}  check repair", self.host.clock_text());
+                    match mended::settle(&mut self.fs.root, lines, &when, false) {
+                        Ok(anew) => {
+                            (full, restart) = (lines.len() > SHOWN, anew);
+                            if !lines.is_empty() { let n = lines.len(); self.audit(None, &format!("the system disk was repaired: {} line(s) in {}", n, mended::LOG)); }
+                        }
+                        Err(e) => lines.push(format!("NOT REPAIRED: {} could not be written ({})", mended::LOG, e.as_str())),
+                    }
+                }
                 report(out, String::from("/"), res);
+                if full { out.push(format!("  all of it is in {}", mended::LOG)); }
+                if restart { out.push(String::from("  files of the system are among them: restart the computer, which writes those anew")); }
                 for m in self.fs.mounts.iter_mut() {
                     // One that is only read because it is damaged is what this is for.
                     let (read, what) = (m.read_only(), format!("{} ({})", m.point(), m.vol.fs_name()));
@@ -2084,7 +2101,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     out.push(String::from("  journal  none (v1 volume)"));
                 }
                 if rep.errors.is_empty() { out.push(format!("{}clean: no errors", style::OK)); }
-                for e in rep.errors.iter().take(12) { out.push(err(name, e.as_str())); }
+                // They name files of others, which are not to be seen in their folders either.
+                if !c.admin && !rep.errors.is_empty() { out.push(err(name, format!("{} problem(s); only the admin sees where, and can repair them (`check repair`)", rep.errors.len()))); }
+                else { for e in rep.errors.iter().take(12) { out.push(err(name, e.as_str())); } }
                 for i in 0..self.fs.mounts.len() {
                     if !self.fs.mounts[i].access.allows(&c) { continue; }
                     let m = &mut self.fs.mounts[i];

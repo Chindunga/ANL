@@ -589,7 +589,7 @@ Shell commands (repair, trim and the encrypted-disk commands need the admin):
 
 | Format | What the check covers |
 |---|---|
-| AuraFS | inode checksums, folder links, extents against the bitmap |
+| AuraFS | what a repair would find, by the same code: inodes and their checksums, lists of extents, attributes, folders, what is in no folder, blocks that two files claim, the bitmap |
 | FAT12/16/32 | cluster chains, cross-links, lost clusters, free count |
 | exFAT | boot sectors and their copy, every entry, cluster chains, the bitmap against what is in use, the table of capital letters |
 | ext2/3/4 | the superblock, the group list and their copies, the journal, every inode and its blocks, the maps against what is in use, folders with their index, the tree and the numbers of names; checksums. Volumes with features Aurora does not write (bigalloc, encryption, quotas and others): checksums and free counts |
@@ -598,12 +598,18 @@ Shell commands (repair, trim and the encrypted-disk commands need the admin):
 | ISO 9660 | the volume fits the device, directory records are well formed, extents inside the volume, no folder loops |
 
 **Repair.** `check repair` covers AuraFS (v1 to v3), FAT, exFAT and ext4. What was repaired is clean for a check and for a second repair; what cannot be is said as "NOT REPAIRED".
-- AuraFS repairs are one journaled change:
-  - folder entries naming a free, unreadable or already linked inode are removed;
-  - inodes in no folder go to `/lost+found/inode-N`;
-  - of a damaged folder what can be read is kept, and an entry whose name is damaged is called `inode-N`;
-  - the bitmap is rebuilt from what the inodes hold;
-  - blocks two files both claim are reported, not changed.
+- AuraFS (`aurafs/src/repair.rs`; the rules are in [AURAFS.md](AURAFS.md#repair-and-trim)): a damaged file is set apart when the
+  volume is mounted, and the rest of it can be used.
+  - Of damaged files and folders the repair keeps what is surely their own. If it cannot tell whose something is, that
+    goes to the administrator and is private.
+  - Folders that come with the system, homes and the list of accounts get their owners back (`aush/src/mended.rs`). The
+    system's own files are written anew at the next start.
+  - The administrator gives other files back with `owner <path> <user>`. An encrypted file needs the keys of both.
+  - What was done is in `/var/log/repair.log`, which only the administrator reads. `check` says to others how many problems there are, not where.
+- **The system disk repairs itself at the start** when files on it are damaged, before anybody signs in. The kernel's log says
+  how much was done, without names; an administrator is told by a notice after signing in. If parts of the disk's tables cannot be read, the disk
+  is failing: it is repaired only if the accounts or a folder of the system would be missing, and the administrator is told
+  to make a backup.
 - FAT repair does what `fsck.fat -a` does:
   - chains that break, loop or run into another file are cut;
   - file sizes and chain lengths are made to agree;
@@ -658,7 +664,8 @@ Limits:
 - An NVMe controller's queue memory is not returned when its drive leaves.
 - Repair covers AuraFS, FAT, exFAT and ext4. ext2, ext3, NTFS and ext4 with features Aurora does not write need another system (`e2fsck`, `chkdsk`).
 - The check of an ext volume keeps its maps in memory, up to 280 MiB. Above some 2 TB (4 KiB blocks) it can say "too large".
-- An AuraFS volume whose bitmap misses a live block refuses to mount, and there is no offline repair for it yet.
+- An AuraFS volume that has lost its superblock and the copy, or its top folder, is not mounted, nor repaired. A v4 volume (snapshots) is mounted only if it is whole.
+- The contents of plain files have no checksums on AuraFS: a disk that gives back wrong bytes is not noticed there.
 - SMART self-tests are not started, and health is not watched in the background.
 
 Tested in QEMU:
@@ -668,6 +675,7 @@ Tested in QEMU:
   - a damaged FAT32 volume found by `check` and fixed by `check repair`, after which `fsck.fat` finds nothing;
   - an exFAT stick written, pulled out, damaged on the host, put in again and repaired: its files read as before, and `fsck.exfat` finds nothing;
   - the same with ext4: read-only until the repair, written after it, and `e2fsck` finds nothing.
+- `mend`: damaged records of the accounts, a home, a system folder, a program and a shared file on the system disk, and one on a data disk. The machine repairs its own disk at the start, everybody signs in, only the administrator is told, `check repair` repairs the data disk, and a third start finds nothing.
 - `sasbay`: a disk on QEMU's MegaRAID SAS controller was served at boot. Another disk was plugged in twice with `device_add scsi-hd`: devd chose `sas-disk` each time and the disk was mounted and written. It was ejected and pulled in one round, and pulled while still mounted in the other. The files were on the images afterwards, and `fsck.fat` was clean. Then a MegaRAID card was put into a PCIe hot-plug slot, with a disk added to it after
 it came up (`sasb4`, mounted and written), and ejected with its disk. An AHCI card followed in the same slot
 and was ejected.

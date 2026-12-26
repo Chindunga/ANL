@@ -10,7 +10,11 @@
 - ext4 disks: a new, large disk was reported as full long before it was (20 GB after 1.2 GB). All of it can be used now.
 - `check repair` repairs exFAT disks and sticks: boot sectors, broken chains, damaged entries and names, and space that was lost. What can still be reached is kept. FAT and AuraFS could be repaired before.
 - `check repair` repairs ext4 disks too: superblock and group list from their copies, the journal, damaged files and folders, blocks that two files share, and lost files, which come to `lost+found`. A disk with such damage can be opened and read now; it is written again after the repair. `check` finds much more on ext2, ext3 and ext4 than before.
-- `check repair` on AuraFS keeps what can be read of a damaged folder, and gives entries with damaged names new ones. Before, it could say that all was well when it was not.
+- AuraFS disks, also the system disk: one damaged entry in the disk's tables no longer keeps the whole disk from being opened. Only the damaged file or folder is unusable until the repair, which keeps all that can still be read. In all earlier versions such a computer did not find its system disk any more.
+- The system disk repairs itself when the computer starts and finds damage. An administrator is told after signing in; what was done is in `/var/log/repair.log`, which only administrators can read. If the disk itself is failing, that is said too, with the advice to make a backup.
+- After a repair, files whose owner cannot be told belong to the administrator and are private. The new command `owner <file> <user>` (also `chown`) gives them back.
+- `check` names damaged files only to administrators. Others see how many there are.
+- `check repair` could say that all was well on an AuraFS disk when it was not. A damaged folder on such a disk could lead into another folder's files, or round in circles.
 - Damaged or malicious disks: several kinds of damage could end the program that reads the disk, or keep it busy without end. The disk was then gone until the next start, but other disks and programs were not affected.
 - Terminal: a line in the middle of a long output is no longer broken in two. It was, wherever a program had written 8 KiB faster than the desktop took them.
 - Settings: `config set` says so in the Terminal when a value cannot be used. That was only in the log.

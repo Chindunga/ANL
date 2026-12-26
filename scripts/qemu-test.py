@@ -5597,6 +5597,94 @@ def aurafs_data_smoke():
     print("host aurafs check:", (chk.stdout + chk.stderr).strip()[:200])
     if chk.returncode != 0: failures.append("the AuraFS data disk does not check clean on the host")
 
+def mend_smoke():
+    """A system disk and a data disk with damaged records: the machine starts, puts its own disk right before anybody signs
+    in, tells the administrator and nobody else, and `check repair` puts the data disk right."""
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m: raise RuntimeError(f"mend workflow did not reach {pat!r}")
+        return m
+    def tool(*a, ok=True): return subprocess.run(["cargo", "run", "-q", "-p", "aurafs-tool", "--", *a], capture_output=True, text=True, check=ok).stdout
+    def harm(img, path, at=(5, 18, 26), first=0):
+        """Whose it is and when it was written: more than the checksum puts right."""
+        where = first + int(tool("record", img if not first else vol, path))
+        with open(img, "r+b") as f:
+            for i in at:
+                f.seek(where + i); b = f.read(1)[0]
+                f.seek(where + i); f.write(bytes([b ^ 0x55]))
+    disk, data, vol = "target/mend-root.img", "target/mend-data.img", "target/mend-vol.img"
+    for f in (disk, data, vol):
+        if os.path.exists(f): os.remove(f)
+    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    tool("mkfs", vol, "32")
+    with open(data, "wb") as f: f.truncate(40 * 1024 * 1024)
+    subprocess.run(["sfdisk", "-q", data], input='label: gpt\nstart=2048, size=65536, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="Aurora Data"\n', text=True, check=True)
+    subprocess.run(["dd", f"if={vol}", f"of={data}", "bs=1M", "seek=1", "conv=notrunc", "status=none"], check=True)
+    q = Qemu("mend-1", DISK=disk, NVME=data)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        if re.search(r"\[warn\] aurafs:", log()): failures.append("mend: a new disk was found damaged")
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("put /public/shared-letter.txt for everyone", r"out: wrote")
+        q.run("sync")
+    finally:
+        q.quit()
+    for p in ("/etc/aura/users", "/etc/aura", "/home/alice", "/public/shared-letter.txt", "/bin/hello"): harm(disk, p)
+    harm(data, "/public/welcome.txt", first=1024 * 1024)
+    q = Qemu("mend-2", DISK=disk, NVME=data)
+    try:
+        require(r"\[warn\] aurafs: 5 file\(s\) or folder\(s\) are damaged", 0, 240)
+        m = require(r"\[warn\] aurafs: repaired: (\d+) line\(s\) in /var/log/repair\.log", 0, 30)
+        if int(m.group(1)) < 5: failures.append(f"mend: only {m.group(1)} line(s) of repairs for five damaged records")
+        require(r"vfs: [^\n]*AuraFS: 1 file\(s\) or folder\(s\) are damaged", 0, 60)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        if "shared-letter" in log(): failures.append("mend: the kernel's log names a file")
+        q.home()
+        # Alice has her account and her home back. She is not told, and cannot read what names other people's files.
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("read ~/todo.txt", r"out: [^\n]*review")
+        q.run("read /public/shared-letter.txt", r"out: [^\n]*(not permitted|permission|denied)")
+        q.run("read /var/log/repair.log", r"out: [^\n]*(not permitted|permission|denied)")
+        q.run("hello", r"[Hh]ello")
+        if "the administrator was told of damage" in log(): failures.append("mend: somebody else was told of the damage")
+        n = q.mark(); q.run("become admin 0000", r"signed in as admin")
+        require(r"aurafs: the administrator was told of damage on the system disk", n, 20)
+        time.sleep(1.5); q.shot("mend-notice")
+        q.run("read /var/log/repair.log", r"out: [^\n]*/public/shared-letter\.txt: its record is damaged")
+        q.run("owner /public/shared-letter.txt alice", r"out: [^\n]*belongs to alice now")
+        n = q.mark(); q.run("check", r"out: [^\n]*clean: no errors")
+        require(r"out: [^\n]*/public/welcome\.txt: its record is damaged", n, 20)
+        n = q.mark(); q.run("check repair", r"out: [^\n]*/: nothing to repair", 60)
+        require(r"out: [^\n]*/media/aurora-disk[^\n]*: \d+ repair\(s\)", n, 60)
+        q.run("read /media/aurora-disk/public/welcome.txt", r"out: Welcome to the Public folder")
+        n = q.mark(); q.run("check repair", r"out: [^\n]*/media/aurora-disk[^\n]*: nothing to repair", 60)
+        q.run("sync")
+    finally:
+        q.quit()
+    # Nothing is left to do, and nobody is told again.
+    q = Qemu("mend-3", DISK=disk, NVME=data)
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        if re.search(r"\[warn\] aurafs:|AuraFS: \d+ file", log()): failures.append("mend: the disks are still damaged at the next start")
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("become admin 0000", r"signed in as admin")
+        q.run("read /public/shared-letter.txt", r"out: for everyone")
+        time.sleep(1)
+        if "the administrator was told of damage" in log(): failures.append("mend: the administrator was told twice")
+        q.run("sync")
+    finally:
+        q.quit()
+    subprocess.run(["dd", f"if={data}", f"of={vol}", "bs=1M", "skip=1", "count=32", "status=none"], check=True)
+    for img in (disk, vol):
+        chk = subprocess.run(["cargo", "run", "-q", "-p", "aurafs-tool", "--", "check", img], capture_output=True, text=True)
+        print("host aurafs check:", (chk.stdout + chk.stderr).strip()[:200])
+        if chk.returncode != 0: failures.append(f"mend: {img} does not check clean on the host")
+
 def faults_smoke():
     """Fault injection (test images): frame allocation, channel creation and process creation fail on
     purpose while programs run. The kernel must stay up, programs must fail cleanly, and the system must work
@@ -5767,6 +5855,10 @@ def power_cut_smoke():
     if replays == 0: print("  power cut: no journal replay was needed (every cut fell between transactions)")
     else: print(f"  power cut: {replays} journal replay(s) on mount")
 
+if os.environ.get("ONLY") == "mend":
+    mend_smoke()
+    print("MEND SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
+    sys.exit(1 if failures else 0)
 if os.environ.get("ONLY") == "aurafs-data":
     aurafs_data_smoke()
     print("AURAFS DATA SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))

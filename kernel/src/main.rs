@@ -513,8 +513,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         samples.extend([("iowriter", SAMPLE_IOWRITER), ("netlimit", SAMPLE_NETLIMIT)]);
         for (n, img) in samples {
             let path = format!("/System/Library/Packages/{}.aap", n);
-            if fs.stat(&Cred::KERNEL, &path).is_ok() { let _ = fs.write_file(&Cred::KERNEL, &path, img, false); }
-            else { let _ = fs.provision_file(&path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, img); }
+            let _ = aush::seed::put_file(&mut fs, &path, img);
         }
         for (title, img) in SEALED_APPS {
             match aush::seed::seal_app(&mut fs, title, img) {
@@ -527,8 +526,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         {
             if fs.stat(&Cred::KERNEL, "/System/Library/Testing").is_err() { let _ = fs.provision_dir("/System/Library/Testing", 0, aurafs::Sphere::System); }
             let path = "/System/Library/Testing/appdemo-1.1.0.aap";
-            if fs.stat(&Cred::KERNEL, path).is_ok() { let _ = fs.write_file(&Cred::KERNEL, path, SAMPLE_APPDEMO_NEXT, false); }
-            else { let _ = fs.provision_file(path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, SAMPLE_APPDEMO_NEXT); }
+            let _ = aush::seed::put_file(&mut fs, path, SAMPLE_APPDEMO_NEXT);
         }
         #[cfg(feature = "test-serial")]
         for (name, der) in TEST_CAS {
@@ -543,9 +541,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     }
     for (name, img) in PROGRAMS {
         let path = format!("/bin/{}", name);
-        let r = if fs.stat(&Cred::KERNEL, &path).is_ok() { fs.write_file(&Cred::KERNEL, &path, img, false) }
-                else { fs.provision_file(&path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, img) };
-        if r.is_ok() { installed += 1; }
+        if aush::seed::put_file(&mut fs, &path, img).is_ok() { installed += 1; }
     }
     let _ = fs.sync();
     klog!("[ ok ] Installed {} user programs in /bin (ring 3, own address space each)", installed);
@@ -561,6 +557,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     #[cfg(not(feature = "test-accounts"))]
     let mut session = Session::new_locked(fs, host);
     session.audit(Some("kernel"), &format!("system started: {}", VERSION));
+    let mended = rootfs::REPAIRS.load(Ordering::Relaxed);
+    if mended > 0 { session.audit(Some("kernel"), &format!("the system disk was repaired at the start: {} line(s) in {}", mended, aush::mended::LOG)); }
     if let Ok(list) = session.fs.root.read_file(&Cred::KERNEL, aush::revoke::FILE) {
         match set_revocation(&list) {
             Ok(g) => klog!("[ ok ] revocation list generation {} in force", g),

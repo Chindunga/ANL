@@ -158,13 +158,39 @@ impl BlockDevice for Disk {
     }
 }
 
+/// An administrator has yet to be told that the system disk was repaired, or that it is failing.
+static NEWS: AtomicBool = AtomicBool::new(false);
+static FAILING: AtomicBool = AtomicBool::new(false);
+/// Lines of the repair at this start (for the audit log).
+pub(crate) static REPAIRS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub(crate) fn news_waits() -> bool { NEWS.load(Ordering::Relaxed) }
+/// Titles and texts of the notices about it, once. Only for an administrator: the report names everybody's files.
+pub(crate) fn news(s: &mut Sess) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if !NEWS.swap(false, Ordering::Relaxed) { return out; }
+    let w = aurora_gfx::intl::mended::words(&crate::rtc::locale());
+    if aush::mended::news(&mut s.fs.root) {
+        aush::mended::told(&mut s.fs.root);
+        out.push((String::from(w.repaired), w.repaired_text.replace("{}", aush::mended::LOG)));
+    }
+    // (Again after each start, as long as it is so.)
+    if FAILING.load(Ordering::Relaxed) { out.push((String::from(w.failing), String::from(w.failing_text))); }
+    out
+}
+
 /// Mounts AuraFS on `d`, or formats it if blank.
 pub(crate) fn try_root(d: Disk, existing: bool, desc: &str, now: u64, verifier: Option<PendingEnrollment>) -> Option<AuraFs<Disk>> {
     if existing {
         match AuraFs::mount(d, now) {
-            Ok(fs) => {
+            Ok(mut fs) => {
                 klog!("[ ok ] aurafs: mounted \"{}\" v{}, mount #{}, journal {} blocks{}", fs.label(), fs.version(), fs.mounts(),
                     fs.journal_blocks(), if fs.replays() > 0 { format!(", {} replays", fs.replays()) } else { String::new() });
+                // (Without a zone: the setting for that is on this disk.)
+                let seen = aush::mended::at_start(&mut fs, &format!("{} UTC  at the start of the computer", crate::rtc::Time::at(now).iso()));
+                for l in &seen.said { klog!("[warn] aurafs: {}", l); }
+                if seen.failing { klog!("[warn] aurafs: parts of {} cannot be read; it is failing", desc); FAILING.store(true, Ordering::Relaxed); }
+                REPAIRS.store(seen.repairs, Ordering::Relaxed);
+                NEWS.store(seen.failing || aush::mended::news(&mut fs), Ordering::Relaxed);
                 Some(fs)
             }
             Err(e) => { klog!("[fail] aurafs: mount of {} failed: {:?}", desc, e); None }

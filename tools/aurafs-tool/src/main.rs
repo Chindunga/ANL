@@ -214,6 +214,21 @@ fn main() {
             println!("inodes  {} total, {} free", u.inodes, u.free_inodes);
         }
         (Some("check"), Some(img)) => { checked(img); }
+        (Some("repair"), Some(img)) if a.len() == 4 => {
+            let mut fs = open(img);
+            let done = fs.repair(&Cred::KERNEL).unwrap_or_else(|e| die(format!("repair: {}", e.as_str())));
+            for l in &done { println!("{l}"); }
+            fs.sync().unwrap_or_else(|e| die(e.as_str()));
+            save_new(&a[3], &fs.into_device().into_bytes());
+            println!("{img}: {} repair(s), written to {}", done.len(), a[3]);
+        }
+        // Where the record of a file or folder is, for tests that damage it.
+        (Some("record"), Some(img)) => {
+            let path = need(&a, 3, "path");
+            let mut fs = open(img);
+            let ino = fs.stat(&Cred::KERNEL, &path).unwrap_or_else(|e| die(format!("{path}: {}", e.as_str()))).ino;
+            println!("{}", fs.record_at(ino).unwrap_or_else(|| die("a shared volume keeps no table")));
+        }
         (Some("snapshots"), Some(img)) => {
             let fs = open(img);
             for id in fs.snapshots(k).unwrap_or_else(|e| die(e.as_str())) { println!("{id}"); }
@@ -385,7 +400,7 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("usage: aurafs <command> <img> [arguments]\n  mkfs|ls|cat|get|raw|tree|df|check|recover\n  snapshots|snapshot-create|snapshot-delete|snapshot-ls|snapshot-get|snapshot-gc|snapshot-restore|reflink\n  backup-keygen <new-key>\n  backup-seal|backup-open <source> <new-output> <key-file>\n  tm-stores <disk>; tm-list|tm-verify <disk> <store>; tm-restore <disk> <store> <n|latest> <path> <new-dir>\n  tm-rebuild <disk> <store> <n|latest> <new-image> [MiB]");
+            eprintln!("usage: aurafs <command> <img> [arguments]\n  mkfs|ls|cat|get|raw|tree|df|check|recover\n  repair <img> <new-image>; record <img> <path>\n  snapshots|snapshot-create|snapshot-delete|snapshot-ls|snapshot-get|snapshot-gc|snapshot-restore|reflink\n  backup-keygen <new-key>\n  backup-seal|backup-open <source> <new-output> <key-file>\n  tm-stores <disk>; tm-list|tm-verify <disk> <store>; tm-restore <disk> <store> <n|latest> <path> <new-dir>\n  tm-rebuild <disk> <store> <n|latest> <new-image> [MiB]");
             exit(2)
         }
     }

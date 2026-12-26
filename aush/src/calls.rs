@@ -73,6 +73,7 @@ pub const SHRED: u8 = 0x87;
 pub const BACKUP: u8 = 0x88;
 pub const LABEL: u8 = 0x89;
 pub const CLEARANCE: u8 = 0x8A;
+pub const OWNER: u8 = 0x8D;
 pub const AUDIT: u8 = 0x8B;
 pub const ATTEST: u8 = 0x8C;
 pub const ENROL: u8 = 0x33;
@@ -181,6 +182,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: NET,     name: "net",     args: "[ping|dns|udp|get|serve|firewall|static|dhcp|diag ...]", about: "network (smoltcp): lease or static address, diagnostics, ping, DNS, UDP, HTTP GET, HTTP server for /public, firewall", alias: "ip" },
     CallDef { id: NEW,     name: "new",     args: "<file>",          about: "create an empty file",                    alias: "touch" },
     CallDef { id: OPEN,    name: "open",    args: "<app|path>",      about: "open an app, folder or document",         alias: "xdg-open" },
+    CallDef { id: OWNER,   name: "owner",   args: "<path> [<user>]", about: "whose a file or folder is; the admin gives it to somebody", alias: "chown" },
     CallDef { id: PACK,    name: "pack",    args: "<file>",          about: "gzip-compress a file to <file>.gz",       alias: "gzip" },
     CallDef { id: PEOPLE,  name: "people",  args: "",                about: "list accounts",                           alias: "users" },
     CallDef { id: PERMIT, name: "permit", args: "<app> <permission|all>", about: "allow an app a permission it asked for", alias: "" },
@@ -232,7 +234,7 @@ pub const CALLS: &[CallDef] = &[
 
 /// Sorted alias table: (alias, call number).
 pub const ALIASES: &[(&str, u8)] = &[
-    ("appearance", THEME), ("arecord", RECORD), ("cat", READ), ("cd", GO), ("clear", WIPE), ("codesign", TRUST), ("cp", DUP), ("date", TIME), ("df", DISK), ("dmesg", LOG),
+    ("appearance", THEME), ("arecord", RECORD), ("cat", READ), ("cd", GO), ("chown", OWNER), ("clear", WIPE), ("codesign", TRUST), ("cp", DUP), ("date", TIME), ("df", DISK), ("dmesg", LOG),
     ("echo", SAY), ("edquota", QUOTA), ("exec", RUN), ("find", SEEK), ("free", MEM), ("fsck", CHECK), ("fscrypt", VAULT), ("gunzip", UNPACK), ("gzip", PACK),
     ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("loginctl", SESSIONS), ("lp", PRINT), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lsmod", DRIVERS), ("lspci", DEVICES),
     ("lsusb", USB), ("mkdir", NEST), ("mount", VOLUMES), ("mv", MOVE), ("passwd", REPIN), ("poweroff", POWER), ("ps", TASKS), ("pwd", HERE), ("reboot", RESTART),

@@ -9,7 +9,7 @@
 
 use crate::*;
 
-pub const LABEL: &str = "system.label";
+pub const LABEL: &str = aurafs::LABEL;
 pub const CLEARANCE: &str = "/etc/aura/clearance";
 pub const LEVELS: [&str; 4] = ["public", "internal", "confidential", "secret"];
 pub const TOP: u8 = 3;

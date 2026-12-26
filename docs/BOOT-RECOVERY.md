@@ -294,9 +294,12 @@ cargo run --locked -p aurafs-tool --bin aurafs -- recover aurafs-backup.img aura
 cargo run --locked -p aurafs-tool --bin aurafs -- check aurafs-recovered.img
 ```
 
+A volume that was damaged is repaired the same way, to a new image: `aurafs repair aurafs-backup.img aurafs-repaired.img`
+does what `check repair` does on a running computer, and prints what it did. That names files of every account.
+
 The tool replays a valid journal in memory, then checks the file system.
 Recovery writes a new, private output and refuses to overwrite an existing
-path. It does not edit the source, fix arbitrary corruption, decrypt private
-files without their keys, or reset an enrolled administrator. Preserve the
+path. Neither edits the source, decrypts private
+files without their keys, or resets an enrolled administrator. Preserve the
 source and original backup; inspect or test a recovered copy on a disposable
 VM before using it. Discard any output marked incomplete.

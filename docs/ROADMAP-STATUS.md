@@ -960,6 +960,12 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   journal no longer keeps a volume from being opened: it is read-only until it is repaired. Host tests damage volumes of eight
   kinds at random, repair and use them, and `e2fsck` judges each twice (32,000 volumes with 1.47.2). The `storage` suite does
   it to a USB stick.
+- **Repair of AuraFS (2026-12-26).** One damaged inode or one wrong bit in the bitmap kept a whole AuraFS volume from being
+  mounted, also the system disk. Now only what is damaged is set apart, and `check repair` puts it right or says what is lost
+  (`aurafs/src/repair.rs`). The system disk does it by itself at the start, gives homes, system folders and the accounts
+  their owners back, and tells an administrator (`aush/src/mended.rs`). `owner` gives a file to somebody. Host tests:
+  12 chosen kinds of damage and 40,000 random ones, after which no account may read more than before and all that was not
+  damaged is as it was. QEMU: `mend`. Open: a second copy of the list of accounts, and checksums of what is in files.
 - **The name on the network (2026-12-25).** `discoverable` is a setting of configd's, off at first. With it on, the
   kernel gives netd the name (`OP_NAME`) and opens UDP port 5353 in the firewall. netd tells the DHCP server and keeps
   `<name>.local` with `netproto::mdns` (10 host tests, one with several machines on one link; the `dns` fuzz target).

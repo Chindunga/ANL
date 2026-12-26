@@ -67,8 +67,8 @@ migration or compatibility with older v2-only writers is provided.
 | 32 | 4 | link count (1) |
 | 36 | 4 | number of extents |
 | 40 | 48 | 6 direct extents: (start u32, length u32) |
-| 88 | 4 | overflow block (0 = none): u32 count + up to 511 more extents |
-| 92 | 4 | parent directory inode |
+| 88 | 4 | overflow block (0 = none): u32 count + up to 511 more extents; the last 4 bytes are its CRC-32 (0: written before 2026-12-26, not checked) |
+| 92 | 4 | parent directory inode. It decides: an entry of another folder for this inode is not followed |
 | 96 | 8 | uncompressed file length when flag bit 1 is set (v3) |
 | 108 | 4 | attribute block (0 = none): access list and extended attributes (v3) |
 | 124 | 4 | CRC-32 of bytes 0..124 |
@@ -343,12 +343,32 @@ available on v4 volumes, where snapshots may still hold the blocks.
 An append leaves the old copy of the last block behind in the same way.
 
 ### Repair and TRIM
-`AuraFs::repair` (admin, shell `check repair`) fixes, in one journaled change:
-- folder entries that name a free, unreadable or already linked inode;
-- inodes in no folder (moved to `/lost+found/inode-N`, or cleared if unreadable);
-- a block bitmap that disagrees with what the inodes hold.
+**At the mount** (v1 to v3) every inode is looked at (`aurafs/src/repair.rs`). What is damaged is set apart, and the rest of
+the volume can be used:
+- One wrong byte in an inode, in a list of extents or in a block of attributes is put right, as the CRC-32 tells which it is.
+- An inode that is damaged beyond that, or whose list of extents or attributes cannot be read, answers `Corrupt`. So do two
+  that name the same block. In a folder it is seen by the administrator, and by the owner of a private folder, as private and empty.
+- A block that is in use but marked free is marked again, so nothing is written over it.
+- A block of the inode table that the disk does not give sets its inodes apart; nothing is written to it.
+- Without the superblock (block 0 and its copy in block 1) or the top folder there is no volume, and the mount fails.
 
-Blocks claimed by two files are reported only. `AuraFs::trim_free` (shell `disk trim`) passes every free data
+**The repair** (`AuraFs::repair`; admin, shell `check repair`) works on a mounted volume:
+- An inode keeps its contents if its blocks are in use, belong to nobody else, and can be what it says they are (a folder's
+  entries can be read; what is compressed can be unpacked). Of a long file whose list of extents is lost, the first six extents stay.
+- Whose it is and who may see it are believed only if they are the same as its folder's, and the inode is the only damaged
+  one, so that all blocks nobody else has are its own. Otherwise it goes to the administrator and is private. Encrypted files
+  keep their owner, as nobody else has the key.
+- What two files claim goes to the administrator, and the second gets a copy of its own.
+- Lost attributes: the file gets the label `secret`, as it may have had one. Of the top folder the limits of accounts are gone.
+- An entry that names nothing is removed. An inode that no folder names goes back to the folder it says it is in, under its
+  old name if that can be told and as `inode-N` if not. Without a folder it goes to `/lost+found`, which is the administrator's and private.
+- The bitmap is made anew from what the inodes hold.
+
+A repair that would not fit the journal is written in steps, each of which leaves the volume better than before; one that is
+cut off can be run again. `AuraFs::check` is the same code, run in memory, so it finds what a repair would do. A damaged volume
+never shows an account something it could not read before; the host tests check this for each file and account after random damage.
+
+`AuraFs::trim_free` (shell `disk trim`) passes every free data
 block and the unused journal to `BlockDevice::discard`. Both refuse v4 volumes. See KERNEL.md, "Disk upkeep".
 
 ## Full-disk encryption of other disks (`fde`)

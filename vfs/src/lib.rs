@@ -327,7 +327,11 @@ pub fn open_volumes<S: Sectors + Clone + 'static>(dev: S, kind: &str, ro: bool, 
         }
         "NTFS" => one(Box::new(ntfs::Ntfs::mount(dev)?)),
         "ISO 9660" => one(Box::new(iso::Iso::mount(dev)?)),
-        "AuraFS" => one(Box::new(aura::AuraVol::mount_plain(dev, 0)?)),
+        "AuraFS" => {
+            let v = aura::AuraVol::mount_plain(dev, 0)?;
+            notes.extend(v.found().iter().map(|l| format!("AuraFS: {l}")));
+            one(Box::new(v))
+        }
         "APFS" => {
             let (vols, skipped) = apfs::open(dev)?;
             for s in skipped { notes.push(format!("APFS volume \"{}\" is encrypted or sealed (not readable)", s)); }
@@ -825,6 +829,18 @@ impl<D: BlockDevice> Vfs<D> {
         match self.at(&p) { At::Root => self.root.set_sphere(c, &p, s), _ => Err(FsError::Unsupported) }
     }
 
+    /// Gives `path` to `owner`, and of a folder all in it that belonged to the same person. Returns how many were given.
+    pub fn give(&mut self, c: &Cred, path: &str, owner: u32) -> Result<usize> {
+        let p = normalize("/", path);
+        if !matches!(self.at(&p), At::Root) { return Err(FsError::Unsupported); }
+        let had = self.root.stat(c, &p)?;
+        let mut all = vec![p.clone()];
+        if had.kind == NodeKind::Dir { self.root.walk(c, &p, &mut |p, l| if l.owner == had.owner && l.sphere != Sphere::System { all.push(String::from(p)); })?; }
+        // The folder at last: what was not given can be found by the one who gives.
+        for q in all.iter().rev() { self.root.give(c, q, owner)?; }
+        Ok(all.len())
+    }
+
     /// Access lists, extended attributes and quotas live on the AuraFS root
     /// volume only; other mounts answer `Unsupported`.
     pub fn attrs(&mut self, c: &Cred, path: &str) -> Result<aurafs::Attrs> {
@@ -850,11 +866,11 @@ impl<D: BlockDevice> Vfs<D> {
     /// Depth-first walk of everything `c` may see under `path`, across volumes.
     pub fn walk(&mut self, c: &Cred, path: &str, f: &mut dyn FnMut(&str, &Listing)) -> Result<()> {
         let base = normalize("/", path);
-        let items = self.list(c, &base)?;
-        for it in items {
-            let p = normalize(&base, &it.name);
+        // Not by calls of itself: how deep a disk's folders go is not ours to say. What comes next is at the end.
+        let mut todo: Vec<(String, Listing)> = self.list(c, &base)?.into_iter().rev().map(|it| (normalize(&base, &it.name), it)).collect();
+        while let Some((p, it)) = todo.pop() {
             f(&p, &it);
-            if it.kind == NodeKind::Dir { let _ = self.walk(c, &p, f); }
+            if it.kind == NodeKind::Dir { todo.extend(self.list(c, &p).unwrap_or_default().into_iter().rev().map(|it| (normalize(&p, &it.name), it))); }
         }
         Ok(())
     }

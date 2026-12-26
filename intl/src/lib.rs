@@ -9,6 +9,7 @@ extern crate alloc;
 
 pub mod catalog;
 pub mod menus;
+pub mod mended;
 pub mod stopped;
 pub mod layout;
 pub mod zones;

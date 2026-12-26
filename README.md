@@ -550,7 +550,8 @@ More checks, added with the readers and writers above:
   FAT, exFAT and ext4 are cut off after every single write, as a power cut
   would: each file is then the old one or the new one. exFAT and ext4
   volumes are damaged in chosen and random ways and repaired; `fsck.exfat`
-  and `e2fsck` find nothing afterwards.
+  and `e2fsck` find nothing afterwards. AuraFS volumes too: no account reads
+  more after it than before.
 - Boot 8 of `qemu-test.py`: ext4 (SATA), NTFS (SATA) and exFAT (USB stick)
   volumes made on the host are mounted; ext4 and exFAT are written, a folder
   moves from ext4 to the stick, then a USB stick holding an ISO 9660 image is

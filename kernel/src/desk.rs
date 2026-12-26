@@ -316,6 +316,13 @@ impl Desk {
                     self.bump(r);
                 }
             }
+            if rootfs::news_waits() && !self.screen.locked() && con.s.me.admin {
+                for (title, text) in rootfs::news(&mut con.s) {
+                    klog!("[info] aurafs: the administrator was told of damage on the system disk");
+                    let r = self.screen.shell_effects(alloc::vec![aurora_gfx::provider::Effect::Notify(title, text, true)], con);
+                    self.bump(r);
+                }
+            }
             for e in printport::take_ended() {
                 // Told to its owner while they are the one signed in; `print status` keeps it for later.
                 if e.user != con.s.me.name { continue; }

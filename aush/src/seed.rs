@@ -5,6 +5,7 @@ use alloc::string::String;
 use crate::users::{format_users, Account};
 #[cfg(any(test, feature = "test-accounts"))]
 use alloc::vec;
+use crate::apps;
 use aurafs::{AuraFs, BlockDevice, NodeKind, Result, Sphere};
 
 pub const USERS: &str = "/etc/aura/users";
@@ -76,8 +77,7 @@ pub fn populate_fixture<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<()> {
 /// the installed ones, `/System/Library/Packages` the catalog shipped with the system.
 pub fn ensure_layout<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<()> {
     let k = aurafs::Cred::KERNEL;
-    for p in ["/System", "/System/Applications", "/System/Library", "/System/Library/Packages", "/System/Library/Certificates", "/Library", "/Library/Packages", "/Library/Updates", "/Library/LaunchDaemons",
-              "/Applications", "/opt", "/opt/aura"] {
+    for p in LAYOUT {
         if fs.stat(&k, p).is_err() { fs.provision_dir(p, 0, Sphere::System)?; }
     }
     // WireGuard configurations hold private keys: a private folder of the admin's, so nobody else reads them.
@@ -94,6 +94,21 @@ pub fn ensure_layout<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<()> {
     Ok(())
 }
 
+/// Whether folder `p` is on every disk from the start.
+pub(crate) fn always(p: &str) -> bool { FOLDERS.iter().any(|f| f.0 == p) }
+
+/// Writes a file that comes with the system, which everybody may read. One that is there but not the system's any more (a
+/// repair could not tell whose it is) is replaced.
+pub fn put_file<D: BlockDevice>(fs: &mut AuraFs<D>, path: &str, data: &[u8]) -> Result<()> {
+    let k = aurafs::Cred::KERNEL;
+    match fs.stat(&k, path) {
+        Ok(n) if n.kind == NodeKind::File && n.sphere == Sphere::System => return fs.write_file(&k, path, data, false),
+        Ok(n) if n.kind == NodeKind::File => fs.remove(&k, path)?,
+        _ => {}
+    }
+    fs.provision_file(path, 0, Sphere::System, NodeKind::File, data)
+}
+
 /// Puts a program that comes with the system in its bundle, `/System/Applications/<title>.app` (`apps::SEALED`), if it
 /// is not there as it should be. Answers whether anything was written.
 pub fn seal_app<D: BlockDevice>(fs: &mut AuraFs<D>, title: &str, package: &[u8]) -> Result<bool> {
@@ -105,11 +120,29 @@ pub fn seal_app<D: BlockDevice>(fs: &mut AuraFs<D>, title: &str, package: &[u8])
     let mut wrote = false;
     for (name, data) in [("/Contents/package", package), ("/Contents/manifest", manifest)] {
         let path = dir.clone() + name;
-        if fs.read_file(&k, &path).is_ok_and(|had| had == data) { continue; }
+        if fs.stat(&k, &path).is_ok_and(|n| n.sphere == Sphere::System) && fs.read_file(&k, &path).is_ok_and(|had| had == data) { continue; }
         wrote = true;
-        if fs.stat(&k, &path).is_ok() { fs.write_file(&k, &path, data, false)?; } else { fs.provision_file(&path, 0, Sphere::System, NodeKind::File, data)?; }
+        put_file(fs, &path, data)?;
     }
     Ok(wrote)
+}
+
+/// The folders of a new disk, all the administrator's.
+const FOLDERS: &[(&str, Sphere)] = &[
+    ("/bin", Sphere::System), ("/boot", Sphere::System), ("/dev", Sphere::System), ("/etc", Sphere::System), ("/etc/aura", Sphere::System),
+    ("/usr", Sphere::System), ("/usr/share", Sphere::System), ("/var", Sphere::System), ("/var/log", Sphere::System),
+    ("/home", Sphere::System), ("/root", Sphere::Private), ("/tmp", Sphere::Public), ("/public", Sphere::Public),
+];
+/// Those that [`ensure_layout`] adds.
+const LAYOUT: &[&str] = &["/System", "/System/Applications", "/System/Library", "/System/Library/Packages", "/System/Library/Certificates", "/Library", "/Library/Packages",
+    "/Library/Updates", "/Library/LaunchDaemons", "/Applications", "/opt", "/opt/aura"];
+
+/// The folders that the system needs as they are here, whoever uses the machine: whose is known, the administrator's, and
+/// who may see them.
+pub fn folders() -> impl Iterator<Item = (String, Sphere)> {
+    let own = apps::BUILT_IN.iter().flat_map(|a| [alloc::format!("/System/Applications/{a}.app"), alloc::format!("/System/Applications/{a}.app/Contents")]);
+    FOLDERS.iter().map(|&(p, s)| (String::from(p), s)).chain(LAYOUT.iter().map(|&p| (String::from(p), Sphere::System)))
+        .chain([(String::from(crate::VPN_DIR), Sphere::Private)]).chain(own.map(|p| (p, Sphere::System)))
 }
 
 fn populate_with<D: BlockDevice>(fs: &mut AuraFs<D>, fixtures: bool) -> Result<()> {
@@ -117,15 +150,12 @@ fn populate_with<D: BlockDevice>(fs: &mut AuraFs<D>, fixtures: bool) -> Result<(
     use Sphere::*;
     const A: u32 = 1000;
     const B: u32 = 1001;
-    for (p, o, s) in [
-        ("/bin", 0, System), ("/boot", 0, System), ("/dev", 0, System), ("/etc", 0, System), ("/etc/aura", 0, System),
-        ("/usr", 0, System), ("/usr/share", 0, System), ("/var", 0, System), ("/var/log", 0, System),
-        ("/home", 0, System), ("/root", 0, Private), ("/tmp", 0, Public),
-        ("/public", 0, Public), ("/public/Reports", 0, Public), ("/public/Team", 0, Public),
+    for (p, o, s) in FOLDERS.iter().map(|&(p, s)| (p, 0, s)).chain([
+        ("/public/Reports", 0, Public), ("/public/Team", 0, Public),
         ("/home/alice", A, Private), ("/home/alice/Documents", A, Private), ("/home/alice/Downloads", A, Private),
         ("/home/alice/Pictures", A, Private), ("/home/alice/Projects", A, Private), ("/home/alice/Projects/aurora-os", A, Private),
         ("/home/bob", B, Private), ("/home/bob/Pictures", B, Private),
-    ] {
+    ]) {
         if o == 0 || fixtures { fs.provision_dir(p, o, s)?; }
     }
     let files: &[(&str, u32, Sphere, &str)] = &[

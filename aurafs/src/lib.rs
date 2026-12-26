@@ -36,6 +36,8 @@ pub mod cache;
 pub mod fde;
 pub use compression::Compression;
 mod held;
+mod repair;
+pub use repair::{LABEL, LABEL_TOP};
 mod sealed;
 mod sharing;
 
@@ -132,6 +134,7 @@ pub trait BlockDevice {
 }
 
 /// In-memory block device (tests, host tools, previews).
+#[derive(Clone)]
 pub struct RamDisk { pub data: Vec<u8> }
 
 impl RamDisk {
@@ -652,6 +655,16 @@ pub struct AuraFs<D: BlockDevice> {
     edit_changes: Vec<Change>,
     changes_lost: bool,
     move_cookie: u32,
+    /// Damage (`repair`): inodes that nothing may use until a repair, and why; blocks of the table that the disk did not
+    /// give; what the mount found.
+    hurt: BTreeMap<u32, u8>,
+    unread: BTreeSet<usize>,
+    found: Vec<String>,
+    /// A check (false: nothing is written) or a repair is going on. And what repairs gave to the administrator.
+    mending: Option<bool>,
+    given: Vec<u32>,
+    /// Blocks of the tables that the disk does not give.
+    dead: usize,
 }
 
 /// Inode flag: the content is `XChaCha20-Poly1305(owner key, aad = ino, owner)`.
@@ -722,6 +735,7 @@ impl<D: BlockDevice> AuraFs<D> {
             itable: vec![0u8; itable_blocks as usize * BLOCK], ovf: BTreeMap::new(), attr_map: BTreeMap::new(), sb, clock: now, sharing, holds: BTreeMap::new(), kept: Vec::new(), last_hold: 0,
             pending: BTreeMap::new(), io_failed: false, stats: JournalStats::default(), keys: BTreeMap::new(), sealed: Default::default(),
             changes: None, edit_changes: Vec::new(), changes_lost: false, move_cookie: 0,
+            hurt: BTreeMap::new(), unread: BTreeSet::new(), found: Vec::new(), mending: None, given: Vec::new(), dead: 0,
         };
         for b in 0..data_start { fs.set_bit(b, true); }
         // Blocks past the end of the device are never allocatable.
@@ -734,7 +748,7 @@ impl<D: BlockDevice> AuraFs<D> {
         Ok(fs)
     }
 
-    /// Mounts an existing volume, verifying checksums.
+    /// Mounts an existing volume, verifying checksums. Files and folders that are damaged are set apart (`repair`).
     pub fn mount(mut dev: D, now: u64) -> Result<Self> {
         let mut b = vec![0u8; BLOCK];
         let primary = dev.read_block(0, &mut b).and_then(|()| Super::decode(&b))
@@ -752,32 +766,27 @@ impl<D: BlockDevice> AuraFs<D> {
         let mut sb = Super::decode(&b)?;
         if replayed { sb.replays += 1; }
         let mut bitmap = vec![0u8; sb.bitmap_blocks as usize * BLOCK];
-        for i in 0..sb.bitmap_blocks as usize {
-            dev.read_block(sb.bitmap_start as u64 + i as u64, &mut bitmap[i * BLOCK..(i + 1) * BLOCK])?;
-        }
-        let mut itable = vec![0u8; sb.itable_blocks as usize * BLOCK];
+        let itable = vec![0u8; sb.itable_blocks as usize * BLOCK];
         let sharing = if sb.version == SHARED_VERSION {
-            Some(sharing::State::new(sharing::Geometry::new(sb.journal_start + sb.journal_blocks, sb.total)?))
-        } else {
-            for i in 0..sb.itable_blocks as usize {
-                dev.read_block(sb.itable_start as u64 + i as u64, &mut itable[i * BLOCK..(i + 1) * BLOCK])?;
+            for i in 0..sb.bitmap_blocks as usize {
+                dev.read_block(sb.bitmap_start as u64 + i as u64, &mut bitmap[i * BLOCK..(i + 1) * BLOCK])?;
             }
-            None
-        };
+            Some(sharing::State::new(sharing::Geometry::new(sb.journal_start + sb.journal_blocks, sb.total)?))
+        } else { None };
         sb.mounts += 1;
         let mut fs = Self { dev, sb, committed_bitmap: bitmap.clone(), bitmap, bitmap_dirty: BTreeSet::new(), itable, ovf: BTreeMap::new(), attr_map: BTreeMap::new(), clock: now, sharing, holds: BTreeMap::new(), kept: Vec::new(), last_hold: 0,
                             pending: BTreeMap::new(), io_failed: false, stats: JournalStats { replayed: replayed as u32, ..Default::default() },
                             keys: BTreeMap::new(), sealed: Default::default(),
-                            changes: None, edit_changes: Vec::new(), changes_lost: false, move_cookie: 0 };
+                            changes: None, edit_changes: Vec::new(), changes_lost: false, move_cookie: 0,
+                            hurt: BTreeMap::new(), unread: BTreeSet::new(), found: Vec::new(), mending: None, given: Vec::new(), dead: 0 };
         if fs.sharing.is_some() {
             fs.load_shared()?;
             fs.validate_shared()?;
             fs.sb.free_blocks = fs.count_free_blocks();
             fs.sb.free_inodes = fs.count_free_inodes();
         } else {
-            fs.load_overflow()?;
-            fs.load_attrs()?;
-            fs.validate_allocations()?;
+            fs.read_tables();
+            fs.survey()?;
         }
         if fs.inode(ROOT)?.kind != NodeKind::Dir { return Err(FsError::Corrupt); }
         fs.commit()?;
@@ -909,19 +918,19 @@ impl<D: BlockDevice> AuraFs<D> {
             self.sb.free_inodes = self.count_free_inodes();
             return Ok(());
         }
-        let start = u64::from(self.sb.itable_start);
-        let end = start + u64::from(self.sb.itable_blocks);
-        for &blk in self.pending.range(start..end).map(|(blk, _)| blk) {
-            let off = (blk - start) as usize * BLOCK;
-            self.dev.read_block(blk, &mut self.itable[off..off + BLOCK])?;
-        }
+        self.reread()?;
         self.pending.clear();
         self.bitmap.copy_from_slice(&self.committed_bitmap);
         self.bitmap_dirty.clear();
         self.ovf.clear();
         self.attr_map.clear();
-        self.load_overflow()?;
-        self.load_attrs()
+        for ino in self.good() {
+            if self.load_lists(ino) == (true, true) { continue; }
+            // Of a repair that failed, this may be one that it had not come to an end with.
+            if self.mending.is_none() { return Err(FsError::Io); }
+            self.hurt.insert(ino, 0);
+        }
+        Ok(())
     }
 
     /// Persists dirty bitmap blocks and the superblock.
@@ -1023,187 +1032,6 @@ impl<D: BlockDevice> AuraFs<D> {
     pub fn journal_seq(&self) -> u64 { self.sb.journal_seq }
     pub fn replays(&self) -> u32 { self.sb.replays }
 
-    /// Consistency check (fsck): inode CRCs, directory links, extents vs bitmap.
-    pub fn check(&mut self) -> Result<CheckReport> {
-        if self.sharing.is_some() { return self.check_shared(); }
-        let mut r = CheckReport::default();
-        let mut used = vec![false; self.sb.total as usize];
-        for b in 0..self.sb.data_start as usize { used[b] = true; }
-        let mut seen = vec![false; self.sb.inode_count as usize];
-        let mut stack = vec![ROOT];
-        seen[ROOT as usize] = true;
-        while let Some(ino) = stack.pop() {
-            let n = match self.inode(ino) { Ok(n) => n, Err(_) => { r.errors.push(format!("inode {} unreadable", ino)); continue; } };
-            let mut mark = |b: u32, r: &mut CheckReport| {
-                if b as u64 >= self.sb.total { r.errors.push(format!("inode {} block {} out of range", ino, b)); return; }
-                if used[b as usize] { r.errors.push(format!("block {} used twice (inode {})", b, ino)); }
-                used[b as usize] = true;
-            };
-            for e in &n.extents { for b in e.start..e.start + e.len { mark(b, &mut r); } }
-            if n.overflow != 0 { mark(n.overflow, &mut r); }
-            if n.attrs != 0 { mark(n.attrs, &mut r); }
-            if n.kind == NodeKind::Dir {
-                r.dirs += 1;
-                let (ents, whole) = self.dir_items(ino)?;
-                if !whole { r.errors.push(format!("folder inode {} is damaged", ino)); }
-                let mut names = BTreeSet::new();
-                for (e, good) in ents {
-                    if !good || !names.insert(e.name.clone()) { r.errors.push(format!("folder inode {}: bad name for inode {}", ino, e.ino)); }
-                    if e.ino == 0 || e.ino >= self.sb.inode_count { r.errors.push(format!("{}: bad inode {}", e.name, e.ino)); continue; }
-                    if seen[e.ino as usize] { r.errors.push(format!("{}: inode {} linked twice", e.name, e.ino)); continue; }
-                    seen[e.ino as usize] = true;
-                    if self.inode(e.ino).is_ok_and(|n| n.kind != e.kind) { r.errors.push(format!("{}: inode {} is of another kind", e.name, e.ino)); }
-                    stack.push(e.ino);
-                }
-            } else {
-                r.files += 1;
-                if n.flags & F_COMPRESSED != 0 && self.read_plain(ino, &n).is_err() {
-                    r.errors.push(format!("inode {} has invalid compressed contents", ino));
-                }
-            }
-        }
-        for i in 2..self.sb.inode_count as usize {
-            if self.itable[i * INODE_SIZE] != 0 && !seen[i] { r.errors.push(format!("inode {} allocated but not linked", i)); }
-        }
-        for b in 0..self.sb.total as usize {
-            if used[b] != self.bit(b as u32) {
-                r.errors.push(format!("block {} bitmap={} actual={}", b, self.bit(b as u32), used[b]));
-                if r.errors.len() > 20 { break; }
-            }
-        }
-        r.blocks_used = used.iter().filter(|u| **u).count() as u64;
-        Ok(r)
-    }
-
-    /// Repairs what [`check`](Self::check) finds on a mounted volume (admin; v1 to v3), as one journaled
-    /// change: folder entries naming a free, unreadable or already linked inode are removed; inodes in no folder
-    /// are moved into `/lost+found` (or cleared, if unreadable); the block bitmap is rebuilt from what the
-    /// inodes hold. Of a damaged folder what can be read is kept, and an entry whose name is damaged gets one that says
-    /// which inode it is. Blocks two files both claim are reported, not changed. Returns what was done.
-    pub fn repair(&mut self, c: &Cred) -> Result<Vec<String>> {
-        if !c.admin { return Err(FsError::Denied); }
-        if self.sharing.is_some() { return Err(FsError::Unsupported); }
-        self.edit(|fs| fs.repair_inner())
-    }
-
-    fn repair_inner(&mut self) -> Result<Vec<String>> {
-        let mut fixed = Vec::new();
-        let count = self.sb.inode_count as usize;
-        let mut seen = vec![false; count];
-        seen[ROOT as usize] = true;
-        self.repair_tree(ROOT, &mut seen, &mut fixed)?;
-        let orphans: Vec<u32> = (2..count as u32).filter(|&i| self.itable[i as usize * INODE_SIZE] != 0 && !seen[i as usize]).collect();
-        let mut lost = None;
-        for o in orphans {
-            if seen[o as usize] { continue; }
-            let Ok(mut n) = self.inode(o) else {
-                self.free_inode(o)?;
-                fixed.push(format!("inode {} was unreadable and in no folder; cleared", o));
-                continue;
-            };
-            let lf = match lost {
-                Some(ref l) => l,
-                None => {
-                    // Something else may have the name.
-                    let mut name = String::from("lost+found");
-                    let l = loop {
-                        match self.lookup(ROOT, &name)? {
-                            Some(l) if self.inode(l)?.kind == NodeKind::Dir => break l,
-                            Some(_) => name.push('+'),
-                            None => break self.create(&Cred::KERNEL, &format!("/{name}"), NodeKind::Dir, ADMIN_UID, Some(Sphere::System))?,
-                        }
-                    };
-                    seen[l as usize] = true;
-                    lost.insert((l, name))
-                }
-            };
-            let (lf, lost_name) = (lf.0, &lf.1);
-            let mut ents = self.read_dir(lf)?;
-            let name = Self::name_for(o, &ents.iter().map(|e| e.name.clone()).collect());
-            ents.push(DirEntry { ino: o, kind: n.kind, name: name.clone() });
-            self.write_dir(lf, &ents)?;
-            n.parent = lf;
-            self.put_inode(o, &n)?;
-            seen[o as usize] = true;
-            if n.kind == NodeKind::Dir { self.repair_tree(o, &mut seen, &mut fixed)?; }
-            fixed.push(format!("inode {} was in no folder; moved to /{}/{}", o, lost_name, name));
-        }
-        // Rebuild the bitmap from what the inodes hold now.
-        let total = self.sb.total as usize;
-        let mut used = vec![false; total];
-        for b in used.iter_mut().take(self.sb.data_start as usize) { *b = true; }
-        let mut twice = 0;
-        for ino in 1..count as u32 {
-            if self.itable[ino as usize * INODE_SIZE] == 0 { continue; }
-            let Ok(n) = self.inode(ino) else { continue };
-            let blocks = n.extents.iter().flat_map(|e| e.start..e.start + e.len).chain([n.overflow, n.attrs].into_iter().filter(|&b| b != 0));
-            for b in blocks {
-                if b as usize >= total { continue; }
-                if used[b as usize] { twice += 1; }
-                used[b as usize] = true;
-            }
-        }
-        let (mut freed, mut claimed) = (0, 0);
-        for b in 0..total as u32 {
-            let u = used[b as usize];
-            if u && !self.bit(b) { self.set_bit(b, true); claimed += 1; }
-            // A block freed earlier in this same change is still held by the last commit; leave it be.
-            if !u && self.bit(b) && self.committed_bit(b) { self.set_bit(b, false); freed += 1; }
-        }
-        if freed > 0 { fixed.push(format!("{} leaked block(s) that no file holds freed", freed)); }
-        if claimed > 0 { fixed.push(format!("{} block(s) in use but marked free now marked in use", claimed)); }
-        if twice > 0 { fixed.push(format!("NOT REPAIRED: {} block(s) belong to two files; copy those files elsewhere", twice)); }
-        if !self.bitmap_dirty.is_empty() { self.commit()?; }
-        Ok(fixed)
-    }
-
-    /// Walks the folder tree under `dir`, dropping entries that name a free, unreadable or already linked
-    /// inode; marks what it reaches in `seen`.
-    fn repair_tree(&mut self, dir: u32, seen: &mut [bool], fixed: &mut Vec<String>) -> Result<()> {
-        let mut stack = vec![dir];
-        while let Some(d) = stack.pop() {
-            let Ok((ents, whole)) = self.dir_items(d) else { fixed.push(format!("NOT REPAIRED: folder inode {} is unreadable", d)); continue };
-            let mut changed = !whole;
-            if !whole { fixed.push(format!("folder inode {} was damaged after its first {} entries; the rest removed", d, ents.len())); }
-            let mut names: BTreeSet<String> = ents.iter().filter(|(_, good)| *good).map(|(e, _)| e.name.clone()).collect();
-            let mut taken = BTreeSet::new();
-            let mut keep = Vec::with_capacity(ents.len());
-            for (mut e, good) in ents {
-                let why = if e.ino == 0 || e.ino >= self.sb.inode_count { Some("an invalid inode") }
-                    else if seen[e.ino as usize] { Some("an inode linked elsewhere already") }
-                    else if self.itable[e.ino as usize * INODE_SIZE] == 0 { Some("a free inode") }
-                    else if self.inode(e.ino).is_err() { Some("an unreadable inode") }
-                    else { None };
-                if let Some(w) = why {
-                    fixed.push(format!("entry {:?} in folder inode {} named {} ({}); removed", e.name, d, w, e.ino));
-                    changed = true;
-                    continue;
-                }
-                seen[e.ino as usize] = true;
-                let kind = self.inode(e.ino)?.kind;
-                if e.kind != kind { fixed.push(format!("entry {:?} in folder inode {}: inode {} is of another kind; corrected", e.name, d, e.ino)); (e.kind, changed) = (kind, true); }
-                if !good || !taken.insert(e.name.clone()) {
-                    let name = Self::name_for(e.ino, &names);
-                    fixed.push(format!("the name of inode {} in folder inode {} was damaged, or another entry's too; now {}", e.ino, d, name));
-                    names.insert(name.clone());
-                    taken.insert(name.clone());
-                    (e.name, changed) = (name, true);
-                }
-                if kind == NodeKind::Dir { stack.push(e.ino); }
-                keep.push(e);
-            }
-            if changed { self.write_dir(d, &keep)?; }
-        }
-        Ok(())
-    }
-
-    /// A name for something whose own is lost, which nothing in `taken` has.
-    fn name_for(ino: u32, taken: &BTreeSet<String>) -> String {
-        let mut name = format!("inode-{ino}");
-        while taken.contains(&name) { name.push('+'); }
-        name
-    }
-
     pub fn sync(&mut self) -> Result<()> { self.commit() }
 
     // ---- inodes
@@ -1215,6 +1043,7 @@ impl<D: BlockDevice> AuraFs<D> {
 
     fn inode_header(&self, ino: u32) -> Result<Inode> {
         if ino == 0 || ino >= self.sb.inode_count { return Err(FsError::NotFound); }
+        if self.hurt.contains_key(&ino) { return Err(FsError::Corrupt); }
         let b = &self.itable[ino as usize * INODE_SIZE..(ino as usize + 1) * INODE_SIZE];
         self.decode_inode(b)
     }
@@ -1271,6 +1100,8 @@ impl<D: BlockDevice> AuraFs<D> {
 
     fn put_inode(&mut self, ino: u32, n: &Inode) -> Result<()> {
         if ino == 0 || ino >= self.sb.inode_count { return Err(FsError::NotFound); }
+        // What else is in that block of the table is not known, so it is not written but by a repair.
+        if self.mending.is_none() && self.unread.contains(&(ino as usize / INODES_PER_BLOCK)) { return Err(FsError::Io); }
         let mut b = [0u8; INODE_SIZE];
         b[0] = n.kind as u8;
         b[1] = n.sphere as u8;
@@ -1413,6 +1244,19 @@ impl<D: BlockDevice> AuraFs<D> {
         Ok(true)
     }
 
+    /// Stages the extents of `ex` that the record has no room for. The block ends in a checksum; before 2026-12-26 that was
+    /// zero.
+    fn stage_list(&mut self, at: u32, ex: &[Extent]) {
+        let mut blk = vec![0u8; BLOCK];
+        let rest = &ex[DIRECT..];
+        wr32(&mut blk, 0, rest.len() as u32);
+        for (i, e) in rest.iter().enumerate() { wr32(&mut blk, 4 + i * 8, e.start); wr32(&mut blk, 8 + i * 8, e.len); }
+        let c = crc32(&blk[..BLOCK - 4]).max(1);
+        wr32(&mut blk, BLOCK - 4, c);
+        self.stage(u64::from(at), blk);
+        self.ovf.insert(at, rest.to_vec());
+    }
+
     /// Makes `ex` the extents of a file or folder of `size` bytes: `data` goes to the blocks of `new` (part of
     /// `ex`), and the blocks of `old` and the previous overflow block are freed.
     #[allow(clippy::too_many_arguments)]
@@ -1442,63 +1286,13 @@ impl<D: BlockDevice> AuraFs<D> {
             }
         }
         if overflow != 0 {
-            let mut blk = vec![0u8; BLOCK];
-            let rest = &ex[DIRECT..];
-            wr32(&mut blk, 0, rest.len() as u32);
-            for (i, e) in rest.iter().enumerate() { wr32(&mut blk, 4 + i * 8, e.start); wr32(&mut blk, 8 + i * 8, e.len); }
-            self.stage(u64::from(overflow), blk);
-            self.ovf.insert(overflow, rest.to_vec());
+            self.stage_list(overflow, &ex);
         }
         n.overflow = overflow;
         n.extents = ex;
         n.size = size;
         n.mtime = self.clock;
         self.put_inode(ino, n)
-    }
-
-    /// Loads overflow extent blocks into RAM after mount.
-    fn load_overflow(&mut self) -> Result<()> {
-        let mut buf = vec![0u8; BLOCK];
-        for i in 1..self.sb.inode_count {
-            let o = i as usize * INODE_SIZE;
-            if self.itable[o] == 0 { continue; }
-            let ovf = rd32(&self.itable[o..o + INODE_SIZE], 88);
-            if ovf == 0 { continue; }
-            if ovf < self.sb.data_start || u64::from(ovf) >= self.sb.total || !self.bit(ovf) { return Err(FsError::Corrupt); }
-            self.dev.read_block(ovf as u64, &mut buf)?;
-            let n = rd32(&buf, 0) as usize;
-            if n > OVERFLOW_MAX { return Err(FsError::Corrupt); }
-            let v = (0..n).map(|k| Extent { start: rd32(&buf, 4 + k * 8), len: rd32(&buf, 8 + k * 8) }).collect();
-            self.ovf.insert(ovf, v);
-        }
-        Ok(())
-    }
-
-    /// The allocator must not trust a free bit for a live data extent.
-    fn validate_allocations(&self) -> Result<()> {
-        let mut seen = vec![0u8; self.bitmap.len()];
-        for ino in 1..self.sb.inode_count {
-            if self.itable[ino as usize * INODE_SIZE] == 0 { continue; }
-            let n = self.inode_header(ino)?;
-            let mut mark = |start: u32, len: u32| -> Result<()> {
-                let end = start.checked_add(len).ok_or(FsError::Corrupt)?;
-                if len == 0 || start < self.sb.data_start || u64::from(end) > self.sb.total { return Err(FsError::Corrupt); }
-                for b in start..end {
-                    let byte = &mut seen[b as usize / 8];
-                    let bit = 1 << (b % 8);
-                    if *byte & bit != 0 || !self.bit(b) { return Err(FsError::Corrupt); }
-                    *byte |= bit;
-                }
-                Ok(())
-            };
-            for e in &n.extents { mark(e.start, e.len)?; }
-            if n.overflow != 0 { mark(n.overflow, 1)?; }
-            if n.attrs != 0 { mark(n.attrs, 1)?; }
-            if n.extents.iter().map(|e| u64::from(e.len)).sum::<u64>() != n.size.div_ceil(BLOCK as u64) {
-                return Err(FsError::Corrupt);
-            }
-        }
-        Ok(())
     }
 
     // ---- directories
@@ -1510,31 +1304,14 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     fn decode_dir(raw: &[u8]) -> Result<Vec<DirEntry>> {
-        let (ents, whole) = Self::decode_items(raw);
-        if whole { Ok(ents.into_iter().map(|(e, _)| e).collect()) } else { Err(FsError::Corrupt) }
-    }
-
-    /// The entries of a folder up to the first that cannot be read, each with whether it can be found by its name, and
-    /// whether that was all.
-    fn dir_items(&mut self, ino: u32) -> Result<(Vec<(DirEntry, bool)>, bool)> {
-        let n = self.inode(ino)?;
-        if n.kind != NodeKind::Dir { return Err(FsError::NotDir); }
-        let raw = self.read_data(&n)?;
-        Ok(Self::decode_items(&raw))
-    }
-    fn decode_items(raw: &[u8]) -> (Vec<(DirEntry, bool)>, bool) {
-        let mut out = Vec::new();
-        let mut i = 0;
+        let (mut out, mut i) = (Vec::new(), 0);
         while i + 10 <= raw.len() {
-            let kind = NodeKind::from(raw[i + 8]);
-            let len = raw[i + 9] as usize;
-            if i + 10 + len > raw.len() { return (out, false); }
-            let name = String::from_utf8_lossy(&raw[i + 10..i + 10 + len]).into_owned();
-            let good = name.as_bytes() == &raw[i + 10..i + 10 + len] && valid_name(&name) && rd32(raw, i + 4) == name_hash(&name);
-            out.push((DirEntry { ino: rd32(raw, i), kind, name }, good));
-            i += 10 + len;
+            let end = i + 10 + raw[i + 9] as usize;
+            let name = String::from_utf8_lossy(raw.get(i + 10..end).ok_or(FsError::Corrupt)?).into_owned();
+            out.push(DirEntry { ino: rd32(raw, i), kind: NodeKind::from(raw[i + 8]), name });
+            i = end;
         }
-        (out, i == raw.len())
+        if i == raw.len() { Ok(out) } else { Err(FsError::Corrupt) }
     }
 
     fn write_dir(&mut self, ino: u32, entries: &[DirEntry]) -> Result<()> {
@@ -1550,6 +1327,13 @@ impl<D: BlockDevice> AuraFs<D> {
         self.write_data(ino, &mut n, &raw)
     }
 
+    /// Whether something that folder `dir` names says that it is in another one: then the entry is damaged, and to follow it
+    /// may lead round in circles, or past a folder that is private.
+    fn astray(&self, dir: u32, ino: u32) -> bool {
+        self.sharing.is_none() && ino < self.sb.inode_count && !self.hurt.contains_key(&ino) && self.itable[ino as usize * INODE_SIZE] != 0
+            && (ino == ROOT || rd32(&self.itable, ino as usize * INODE_SIZE + 92) != dir)
+    }
+
     fn lookup(&mut self, dir: u32, name: &str) -> Result<Option<u32>> {
         let n = self.inode(dir)?;
         if n.kind != NodeKind::Dir { return Err(FsError::NotDir); }
@@ -1560,7 +1344,8 @@ impl<D: BlockDevice> AuraFs<D> {
             let len = raw[i + 9] as usize;
             if i + 10 + len > raw.len() { return Err(FsError::Corrupt); }
             if rd32(&raw, i + 4) == h && &raw[i + 10..i + 10 + len] == name.as_bytes() {
-                return Ok(Some(rd32(&raw, i)));
+                let ino = rd32(&raw, i);
+                return if self.astray(dir, ino) { Err(FsError::Corrupt) } else { Ok(Some(ino)) };
             }
             i += 10 + len;
         }
@@ -1623,7 +1408,13 @@ impl<D: BlockDevice> AuraFs<D> {
     pub fn list(&mut self, c: &Cred, path: &str) -> Result<Vec<Listing>> {
         let ino = self.resolve(c, path)?;
         let mut out = Vec::new();
+        let dir = self.inode_header(ino)?;
         for e in self.read_dir(ino)? {
+            if self.hurt.contains_key(&e.ino) || self.astray(ino, e.ino) {
+                // It is there and cannot be used. Its name is for those who may know that of everything here.
+                if c.admin || dir.sphere == Sphere::Private && dir.owner == c.uid { out.push(Listing { name: e.name, ino: e.ino, kind: e.kind, sphere: Sphere::Private, owner: dir.owner, size: 0, mtime: 0 }); }
+                continue;
+            }
             let n = self.inode(e.ino)?;
             if !Self::can_read(c, &n) { continue; }
             out.push(Listing { name: e.name, ino: e.ino, kind: n.kind, sphere: n.sphere, owner: n.owner, size: plain_size(&n), mtime: n.mtime });
@@ -1658,6 +1449,28 @@ impl<D: BlockDevice> AuraFs<D> {
         n.owner = owner;
         self.note(ChangeKind::Attrib, path, &n, 0);
         self.put_inode(ino, &n)
+    }
+    /// Gives a file or a folder (not what is in it) to `owner`. An encrypted file is read with the key of the one who had it
+    /// and written with the new owner's, so both have to be unlocked; what is not encrypted yet is when `owner` next signs in.
+    pub fn give(&mut self, c: &Cred, path: &str, owner: u32) -> Result<()> {
+        if !c.admin { return Err(FsError::Denied); }
+        self.edit(|fs| {
+            let ino = fs.resolve(c, path)?;
+            let old = fs.inode(ino)?;
+            if ino == ROOT || old.owner == SYSTEM_UID || old.sphere == Sphere::System { return Err(FsError::Denied); }
+            if old.owner == owner { return Ok(()); }
+            let mut n = old.clone();
+            n.owner = owner;
+            fs.charge(owner, 0, old.size.div_ceil(BLOCK as u64) + (old.overflow != 0) as u64 + (old.attrs != 0) as u64)?;
+            // It may be encrypted for `owner` already, if a repair could not tell whose it is: the key says so.
+            let theirs = old.flags & F_ENCRYPTED != 0 && fs.keys.contains_key(&owner) && fs.read_plain(ino, &n).is_ok();
+            if !theirs && (old.flags & F_ENCRYPTED != 0 || (fs.wants_encryption(&n) && fs.keys.contains_key(&owner))) {
+                let body = fs.read_plain(ino, &old)?;
+                fs.write_plain(ino, &mut n, &body)?;
+            }
+            fs.note(ChangeKind::Attrib, path, &n, 0);
+            fs.put_inode(ino, &n)
+        })
     }
     pub fn is_unlocked(&self, uid: u32) -> bool { self.keys.contains_key(&uid) }
     pub fn is_sealed(&self, uid: u32) -> bool { self.sealed.contains(&uid) }
@@ -2040,7 +1853,8 @@ impl<D: BlockDevice> AuraFs<D> {
         let mut files = Vec::new();
         for ino in 2..self.sb.inode_count {
             if self.itable[ino as usize * INODE_SIZE] == 0 { continue; }
-            let Ok(n) = self.inode(ino) else { continue };
+            // One that is damaged may be the owner's, and would not open any more after this.
+            let n = self.inode(ino)?;
             if n.owner == uid && n.flags & F_ENCRYPTED != 0 { files.push(ino); }
         }
         // Decrypt everything first: a wrong old key changes nothing.
@@ -2092,22 +1906,6 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     // ---- access lists, extended attributes and quotas
-    /// Loads attribute blocks into RAM after mount.
-    fn load_attrs(&mut self) -> Result<()> {
-        if self.sb.version < 3 { return Ok(()); }
-        let mut buf = vec![0u8; BLOCK];
-        for i in 1..self.sb.inode_count {
-            let o = i as usize * INODE_SIZE;
-            if self.itable[o] == 0 { continue; }
-            let a = rd32(&self.itable[o..o + INODE_SIZE], 108);
-            if a == 0 { continue; }
-            if a < self.sb.data_start || u64::from(a) >= self.sb.total || !self.bit(a) { return Err(FsError::Corrupt); }
-            self.dev.read_block(u64::from(a), &mut buf)?;
-            self.attr_map.insert(a, Attrs::decode(&buf)?);
-        }
-        Ok(())
-    }
-
     /// Rewrites a node's attribute block copy-on-write: the new block is
     /// published with the inode, the old one freed in the same transaction.
     fn modify_attrs(&mut self, ino: u32, f: impl FnOnce(&mut Attrs) -> Result<()>) -> Result<()> {
@@ -2219,7 +2017,7 @@ impl<D: BlockDevice> AuraFs<D> {
     pub fn owner_usage(&self, uid: u32) -> u64 {
         (1..self.sb.inode_count as usize).map(|i| {
             let b = &self.itable[i * INODE_SIZE..(i + 1) * INODE_SIZE];
-            if b[0] == 0 || rd32(b, 4) != uid { return 0; }
+            if b[0] == 0 || rd32(b, 4) != uid || self.hurt.contains_key(&(i as u32)) { return 0; }
             rd64(b, 8).div_ceil(BLOCK as u64) + (rd32(b, 88) != 0) as u64 + (self.sharing.is_none() && rd32(b, 108) != 0) as u64
         }).sum()
     }
@@ -2241,7 +2039,7 @@ impl<D: BlockDevice> AuraFs<D> {
     /// Refuses growth from `old` to `new` blocks past the owner's limit.
     /// Shrinking is always allowed, so an owner over quota can clean up.
     fn charge(&self, owner: u32, old: u64, new: u64) -> Result<()> {
-        if new <= old { return Ok(()); }
+        if new <= old || self.mending.is_some() { return Ok(()); }
         let Some(limit) = self.quota_limit(owner) else { return Ok(()) };
         if (self.owner_usage(owner) + self.kept_by(owner)).saturating_sub(old) + new > limit { return Err(FsError::Quota); }
         Ok(())
@@ -2250,11 +2048,13 @@ impl<D: BlockDevice> AuraFs<D> {
     /// Depth-first walk of everything `c` may see under `path`.
     pub fn walk(&mut self, c: &Cred, path: &str, f: &mut dyn FnMut(&str, &Listing)) -> Result<()> {
         let base = normalize("/", path);
-        let items = self.list(c, &base)?;
-        for it in items {
-            let p = normalize(&base, &it.name);
+        // What comes next is at the end.
+        let mut todo: Vec<(String, Listing)> = self.list(c, &base)?.into_iter().rev().map(|it| (normalize(&base, &it.name), it)).collect();
+        // A damaged folder may have another twice.
+        let mut been = BTreeSet::new();
+        while let Some((p, it)) = todo.pop() {
             f(&p, &it);
-            if it.kind == NodeKind::Dir { let _ = self.walk(c, &p, f); }
+            if it.kind == NodeKind::Dir && (been.insert(it.ino) || self.sharing.is_some()) { todo.extend(self.list(c, &p).unwrap_or_default().into_iter().rev().map(|it| (normalize(&p, &it.name), it))); }
         }
         Ok(())
     }
@@ -2454,11 +2254,10 @@ mod tests {
 
     #[test]
     fn corruption_is_detected() {
-        let fs = vol();
-        let itable = fs.sb.itable_start as usize;
-        let mut dev = fs.into_device();
-        // Flip a byte inside the inode table (root inode lives in the first itable block).
-        dev.data[itable * BLOCK + INODE_SIZE + 9] ^= 0xFF;
+        let mut dev = vol().into_device();
+        // A superblock whose copy is damaged too. (What becomes of damage elsewhere: `repair`.)
+        dev.data[90] ^= 0xFF;
+        dev.data[RECOVERY_BLOCK as usize * BLOCK + 90] ^= 0xFF;
         assert_eq!(AuraFs::mount(dev, 4).err(), Some(FsError::Corrupt));
         let mut blank = RamDisk::new(64);
         let mut b = std::vec![0u8; BLOCK];
@@ -2984,14 +2783,19 @@ mod tests {
     }
 
     #[test]
-    fn mount_rejects_a_free_bit_for_a_live_extent() {
+    fn a_block_in_use_that_is_marked_free_is_not_given_away() {
         let mut fs = vol();
         let ino = fs.resolve(&ALICE, "/home/alice/notes.md").unwrap();
         let block = fs.inode(ino).unwrap().extents[0].start as usize;
         let bitmap = fs.sb.bitmap_start as usize * BLOCK;
         let mut disk = fs.into_device();
         disk.data[bitmap + block / 8] &= !(1 << (block % 8));
-        assert_eq!(AuraFs::mount(disk, 9).err(), Some(FsError::Corrupt));
+        let mut fs = AuraFs::mount(disk, 9).unwrap();
+        assert_eq!(fs.found(), ["1 block(s) in use were marked free; put right"]);
+        assert!(fs.bit(block as u32) && fs.check().unwrap().errors.is_empty());
+        let mut fs = AuraFs::mount(fs.into_device(), 10).unwrap();
+        assert!(fs.found().is_empty());
+        assert_eq!(fs.read_file(&ALICE, "/home/alice/notes.md").unwrap(), b"hello");
     }
 
     #[test]
@@ -3262,7 +3066,7 @@ mod tests {
         fs.write_file(&Cred::KERNEL, "/public/kept.txt", b"kept", false).unwrap();
         fs.write_file(&Cred::KERNEL, "/public/lost.txt", b"lost but found", false).unwrap();
         assert_eq!(fs.repair(&Cred::KERNEL).unwrap(), Vec::<String>::new(), "a clean volume needs nothing");
-        // Damage: a leaked block, a file whose folder entry vanished, and an entry naming a free inode.
+        // Damage: a leaked block, a file whose folder entry vanished, and an entry naming a free inode as a folder.
         let free = (fs.sb.data_start..fs.sb.total as u32).rev().find(|&b| !fs.bit(b)).unwrap();
         let public = fs.resolve(&Cred::KERNEL, "/public").unwrap();
         let lost = fs.resolve(&Cred::KERNEL, "/public/lost.txt").unwrap();
@@ -3270,20 +3074,20 @@ mod tests {
         fs.edit(|fs| {
             fs.set_bit(free, true);
             let mut ents: Vec<DirEntry> = fs.read_dir(public)?.into_iter().filter(|e| e.ino != lost).collect();
-            ents.push(DirEntry { ino: ghost, kind: NodeKind::File, name: "ghost.txt".into() });
+            ents.push(DirEntry { ino: ghost, kind: NodeKind::Dir, name: "ghost.txt".into() });
             fs.write_dir(public, &ents)?;
             fs.commit()
         }).unwrap();
         let errs = fs.check().unwrap().errors;
         assert!(errs.iter().any(|e| e.contains("allocated but not linked")), "{:?}", errs);
-        assert!(errs.iter().any(|e| e.contains("bitmap=true actual=false")), "{:?}", errs);
+        assert!(errs.iter().any(|e| e.contains("1 block(s) are marked in use and belong to nothing")), "{:?}", errs);
         assert_eq!(fs.repair(&ALICE), Err(FsError::Denied));
         let fixed = fs.repair(&Cred::KERNEL).unwrap();
         assert!(fixed.iter().any(|l| l.contains("ghost.txt") && l.contains("free inode")), "{:?}", fixed);
-        assert!(fixed.iter().any(|l| l.contains(&format!("/lost+found/inode-{}", lost))), "{:?}", fixed);
-        assert!(fixed.iter().any(|l| l.contains("leaked block")), "{:?}", fixed);
+        assert!(fixed.iter().any(|l| l.contains(&format!("back in its folder as /public/inode-{lost}"))), "{:?}", fixed);
+        assert!(fixed.iter().any(|l| l.contains("leaked")) && fixed.len() == errs.len(), "{:?}", fixed);
         assert_eq!(fs.check().unwrap().errors, Vec::<String>::new());
-        assert_eq!(fs.read_file(&Cred::KERNEL, &format!("/lost+found/inode-{}", lost)).unwrap(), b"lost but found");
+        assert_eq!(fs.read_file(&Cred::KERNEL, &format!("/public/inode-{lost}")).unwrap(), b"lost but found");
         assert_eq!(fs.read_file(&Cred::KERNEL, "/public/kept.txt").unwrap(), b"kept");
         // The repair was committed: a fresh mount agrees.
         let mut fs = AuraFs::mount(fs.into_device(), 2).unwrap();
