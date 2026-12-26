@@ -175,6 +175,31 @@ fn first_boot_authenticates_once_and_persists_only_the_admin() {
     assert_eq!(trace_line("add /Library/VPN/wg0.conf PublicKey = d3d3="), "add /Library/VPN/wg0.conf PublicKey = d3d3=");
 }
 
+/// While it is typed, a PIN or passphrase is hidden from its first character on; the rest of the line can be read.
+#[test]
+fn secrets_are_hidden_as_they_are_typed() {
+    let open = |line: &str| match secret_at(line) { Some(n) => line.chars().take(n).collect(), None => String::from(line) };
+    for (line, seen) in [
+        ("become admin 0000", "become admin "), ("become admin ", "become admin "), ("su  \"admin\"  \"0 0", "su  \"admin\"  "), ("0x34 old new", "0x34 "),
+        ("unlock 1", "unlock "), ("enrol zoé Running-Cloud-42", "enrol zoé "), ("repin 1111 2222", "repin "),
+        ("backup to usb1 correct horse", "backup to usb1 "), ("backup to usb1", "backup to usb1"), ("backup restore /home/a b c", "backup restore /home/a b c"),
+        ("net wifi join \"My Home\" secret", "net wifi join \"My Home\" "), ("net wifi join Home", "net wifi join Home"), ("net wifi AuroraNet correct-horse", "net wifi AuroraNet "),
+        ("net wifi jion Home secret", "net wifi jion "), ("net wifi forget Home", "net wifi forget Home"),
+        ("volumes unlock usb1 pass", "volumes unlock usb1 "), ("volumes encrypt usb1 pass Label", "volumes encrypt usb1 "),
+        ("volumes keys data add pass", "volumes keys data add "), ("volumes lock data", "volumes lock data"),
+        ("add /Library/VPN/wg0.conf PrivateKey = ESES", "add /Library/VPN/wg0.conf PrivateKey"), ("add w \"PresharedKey=x", "add w \"PresharedKey"),
+        ("put note.txt become admin 0000", "put note.txt become admin 0000"), ("", ""), ("  ", "  "),
+    ] {
+        assert_eq!(open(line), seen, "{line}");
+        // Whatever is hidden while it is typed is not kept either; and no prefix shows more than the whole line does.
+        if secret_at(line).is_some() { assert!(private_command(line).is_some(), "{line}"); }
+        for n in 0..line.chars().count() {
+            let part: String = line.chars().take(n).collect();
+            assert!(seen.starts_with(&open(&part)), "{part}: {}", open(&part));
+        }
+    }
+}
+
 #[test]
 fn recovery_rotates_setup_code_only_while_pending() {
     const SETUP: &str = "0123456789abcdef0123456789abcdef";

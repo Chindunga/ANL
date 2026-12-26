@@ -282,18 +282,21 @@ pub fn human(bytes: u64) -> String {
 /// Where `unpack` puts what is in the archive `p` when no place is named.
 pub(crate) fn unpacked(p: &str) -> String { match p.strip_suffix(".gz") { Some(s) => String::from(s), None => format!("{}.out", p) } }
 
-pub fn tokenize(line: &str) -> Vec<String> {
+pub fn tokenize(line: &str) -> Vec<String> { words(line).into_iter().map(|w| w.1).collect() }
+/// The words of a line, and at which character each begins.
+fn words(line: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
-    let mut cur = String::new();
+    let (mut cur, mut from) = (String::new(), 0);
     let (mut quoted, mut any) = (false, false);
-    for ch in line.chars() {
+    for (i, ch) in line.chars().enumerate() {
+        if !any { from = i; }
         match ch {
             '"' => { quoted = !quoted; any = true; }
-            c if c.is_whitespace() && !quoted => { if any { out.push(core::mem::take(&mut cur)); any = false; } }
+            c if c.is_whitespace() && !quoted => { if any { out.push((from, core::mem::take(&mut cur))); any = false; } }
             c => { cur.push(c); any = true; }
         }
     }
-    if any { out.push(cur); }
+    if any { out.push((from, cur)); }
     out
 }
 
@@ -313,6 +316,29 @@ pub fn private_command(line: &str) -> Option<&'static str> {
         id if t.iter().any(|w| w.starts_with("PrivateKey") || w.starts_with("PresharedKey")) => def(id).map(|c| c.name),
         _ => None,
     }
+}
+
+/// Which character of a line that is being typed is the first of its PIN or passphrase: from there on the Terminal shows
+/// dots. What follows a passphrase is hidden with it.
+pub fn secret_at(line: &str) -> Option<usize> {
+    private_command(line)?;
+    let w = words(line);
+    let arg = |i: usize| w.get(i).map(|w| w.1.as_str());
+    let word = match resolve(arg(0)?)? {
+        REPIN | UNLOCK => 1,
+        BECOME | ENROL => 2,
+        // (A mistyped one: the passphrase may stand where the name of the network belongs.)
+        NET if arg(2) == Some("join") => 4,
+        BACKUP | NET => 3,
+        VOLUMES if arg(1) == Some("keys") => 4,
+        VOLUMES => 3,
+        // `add /Library/VPN/wg0.conf PrivateKey = ...`: all behind that word.
+        _ => {
+            let (at, len) = ["PrivateKey", "PresharedKey"].iter().filter_map(|k| Some((line.find(k)?, k.len()))).min()?;
+            return Some(line[..at + len].chars().count());
+        }
+    };
+    w.get(word).map(|w| w.0)
 }
 
 /// The line as the diagnostic trace may show it: a private command keeps only the word that was typed.
@@ -2224,6 +2250,7 @@ pub fn fmt_uptime(ms: u64) -> String {
 
 impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn private_command(&self, line: &str) -> Option<&'static str> { private_command(line) }
+    fn secret_at(&self, line: &str) -> Option<usize> { secret_at(line) }
     fn perm_rows(&mut self) -> Vec<aurora_gfx::provider::PermRow> { self.permission_rows() }
     fn set_user_perm(&mut self, app: &str, perm: u16, on: bool) -> Result<(), String> { self.set_user_permission(app, perm, on) }
     fn set_system_perm(&mut self, app: &str, perm: u16, state: u8) -> Result<(), String> { self.set_system_permission(app, perm, state) }

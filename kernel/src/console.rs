@@ -123,6 +123,7 @@ impl Provider for Console {
         found.unwrap_or_else(|| alloc::vec![format!("Nothing is known about {}", name)])
     }
     fn private_command(&self, line: &str) -> Option<&'static str> { aush::private_command(line) }
+    fn secret_at(&self, line: &str) -> Option<usize> { aush::secret_at(line) }
     fn perm_rows(&mut self) -> Vec<aurora_gfx::provider::PermRow> {
         use aurora_gfx::provider::{PermGroup, PermRow};
         let mut rows = self.s.perm_rows();

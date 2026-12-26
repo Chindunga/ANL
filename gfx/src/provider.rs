@@ -270,6 +270,8 @@ pub trait Provider {
     fn run(&mut self, line: &str) -> Run;
     /// Whether the arguments must be excluded from terminal echo and history.
     fn private_command(&self, _line: &str) -> Option<&'static str> { None }
+    /// Which character of a line that is being typed is the first of a PIN or passphrase: from there on it shows as dots.
+    fn secret_at(&self, _line: &str) -> Option<usize> { None }
     /// `private_command` as an owned name, for the desktop's message boundary (`wire`).
     fn private_command_name(&self, line: &str) -> Option<String> { self.private_command(line).map(String::from) }
     /// Ctrl+C in the Terminal: sends an interrupt to the programs started from it that still run; returns how many.

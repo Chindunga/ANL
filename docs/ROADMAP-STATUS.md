@@ -974,6 +974,8 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   others. `check files` names damaged files, `check salvage` makes one readable again. Repairs use the sums to tell whose a block is.
   Host tests: every form of file with damage in every place, 500 lost writes, a cut at the writes of the upgrade, random damage to tables and contents
   (`any_damage`). QEMU: `mend`. Open: sums on version 4.
+- **PINs and passphrases on the command line (2026-12-26).** `become`, `unlock`, `enrol`, `repin`, `backup to`, `volumes`, `net wifi join` and
+  WireGuard keys: the Terminal shows dots from the first character of the secret on, and in the line that Ctrl+C or Ctrl+Z leaves.
 - **Reading the system disk through (2026-12-26).** Once a month, while nobody is at the machine, all files are read from the disk, a tenth of the
   time at most; damaged ones are named to an administrator while a backup may still have them ([AURAFS.md](AURAFS.md), `config set file-check`).
   Host tests: a restart on the way, files that change, go or are shredded meanwhile. QEMU: `mend`. Open: other AuraFS disks.

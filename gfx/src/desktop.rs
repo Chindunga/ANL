@@ -1875,7 +1875,7 @@ impl Desktop {
                 for r in rows { self.term.push(r); }
             }
             // `become` in the Terminal: what was typed after the command is the same person's, so it stays.
-            Effect::UserChanged => { let typed = self.term.take_input(); self.user_changed(p); self.term.set_input(typed); }
+            Effect::UserChanged => { let typed = self.term.take_input(); self.user_changed(p); self.term.set_input(typed); self.hide_secret(p); }
             Effect::Lock => self.lock("away", p),
             Effect::Notify(t, b, warn) => self.notify(&t, &b, warn),
             Effect::Theme(d) => self.set_theme(d),
@@ -2333,6 +2333,12 @@ impl Desktop {
             _ => return Redraw::None,
         }
         Redraw::Full
+    }
+
+    /// A PIN or passphrase on the command line shows as dots while it is typed. (The first word is none, whatever it is.)
+    fn hide_secret(&mut self, p: &dyn Provider) {
+        let t = &mut self.term;
+        t.secret = if t.input.contains(char::is_whitespace) { p.secret_at(&t.input) } else { None };
     }
 
     fn run_command(&mut self, p: &mut dyn Provider) {
@@ -3032,8 +3038,8 @@ impl Desktop {
                     Key::Tab | Key::BackTab => self.complete(p),
                     // Ctrl+C: drop the typed line and interrupt the programs started from the Terminal.
                     Key::Ctrl('c') => {
-                        let typed = t.take_input();
-                        t.push(format!("{}{}{}^C", PROMPT, t.prompt, typed));
+                        t.push(format!("{}{}{}^C", PROMPT, t.prompt, t.shown_input()));
+                        t.take_input();
                         let n = p.interrupt();
                         if n > 0 { self.term.push(format!("{}interrupt sent to {} program{}", crate::provider::style::DIM, n, if n == 1 { "" } else { "s" })); }
                         self.trace.push(format!("term: ctrl-c, {} interrupted", n));
@@ -3041,7 +3047,7 @@ impl Desktop {
                     }
                     // Ctrl+Z: stop the programs started from the Terminal (`fg` or `bg` continues them).
                     Key::Ctrl('z') => {
-                        t.push(format!("{}{}{}^Z", PROMPT, t.prompt, t.input));
+                        t.push(format!("{}{}{}^Z", PROMPT, t.prompt, t.shown_input()));
                         let n = p.job_control(true);
                         if n > 0 { self.term.push(format!("{}stopped {} program{}; fg continues", crate::provider::style::DIM, n, if n == 1 { "" } else { "s" })); }
                         self.trace.push(format!("term: ctrl-z, {} stopped", n));
@@ -3062,6 +3068,7 @@ impl Desktop {
                         if matches!(k, Key::Char(_)) { t.scroll = 0; }
                     }
                 }
+                self.hide_secret(p);
                 self.mark_content(App::Terminal);
                 Redraw::Full
             }

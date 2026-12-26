@@ -338,6 +338,7 @@ calls! {
     62 mut file_do(what: FileDo => FileDo, path: &str => String, to: &str => String) -> Result<bool, String>;
     63 mut file_work() -> Result<Option<FileWork>, String>;
     64 mut file_stop() -> ();
+    65 ref secret_at(line: &str => String) -> Option<usize>;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

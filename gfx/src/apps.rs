@@ -26,6 +26,8 @@ pub struct TermState {
     /// What is selected: where that began, and where it goes to now. Only what was written is, never the command line.
     pub sel: Option<(TermPos, TermPos)>,
     pub input: String,
+    /// From which character of `input` on it is a PIN or passphrase, and shows as dots.
+    pub secret: Option<usize>,
     /// Where typing goes in `input` (a byte offset on a character boundary).
     pub cursor: usize,
     pub history: Vec<String>,
@@ -41,7 +43,7 @@ pub const INPUT_MAX: usize = 240;
 
 impl TermState {
     pub fn new(lines: Vec<String>, prompt: String) -> Self {
-        TermState { lines, gone: 0, sel: None, input: String::new(), cursor: 0, history: Vec::new(), hist_pos: 0, prompt, scroll: 0 }
+        TermState { lines, gone: 0, sel: None, input: String::new(), secret: None, cursor: 0, history: Vec::new(), hist_pos: 0, prompt, scroll: 0 }
     }
     pub fn push(&mut self, s: String) {
         self.lines.push(clean_line(&s));
@@ -95,11 +97,15 @@ impl TermState {
     }
     /// Replaces the typed line; the cursor goes to its end.
     pub fn set_input(&mut self, s: String) { self.input = s; self.cursor = self.input.len(); }
+    /// The typed line as it may be seen.
+    pub fn shown_input(&self) -> String {
+        match self.secret { Some(n) => self.input.chars().enumerate().map(|(i, c)| if i < n { c } else { '\u{2022}' }).collect(), None => self.input.clone() }
+    }
     /// How many characters the command line holds.
     pub fn input_len(&self) -> usize { self.input.chars().count() }
     /// Where the caret is, in characters from the start of the command line.
     pub fn caret(&self) -> usize { self.input[..self.at()].chars().count() }
-    pub fn take_input(&mut self) -> String { self.cursor = 0; core::mem::take(&mut self.input) }
+    pub fn take_input(&mut self) -> String { (self.cursor, self.secret) = (0, None); core::mem::take(&mut self.input) }
     fn at(&self) -> usize { let mut c = self.cursor.min(self.input.len()); while !self.input.is_char_boundary(c) { c -= 1; } c }
     /// Line editing: true if the key was one of these.
     pub fn edit(&mut self, k: crate::desktop::Key) -> bool { self.cursor = self.at(); edit_line(&mut self.input, &mut self.cursor, INPUT_MAX, k) }
@@ -229,7 +235,7 @@ fn term_view(f: &mut Fonts, t: &TermState, w: f32, h: f32) -> TermView {
         tail.push(parts);
     }
     let rows: Vec<TermRow> = tail.into_iter().rev().flatten().collect();
-    let input = wrap_mono(&format!("{}{}", t.prompt, t.input), cols);
+    let input = wrap_mono(&format!("{}{}", t.prompt, t.shown_input()), cols);
     let end = (rows.len() + input.len()).saturating_sub(t.scroll);
     TermView { show: end.saturating_sub(shown)..end, rows, input, cols, adv }
 }

@@ -9,6 +9,7 @@ impl Provider for System {
     fn is_admin(&self) -> bool { false }
     fn home(&self) -> String { "/home/alice".into() }
     fn prompt(&self) -> String { "$".into() }
+    fn secret_at(&self, l: &str) -> Option<usize> { l.strip_prefix("become admin ").filter(|r| !r.is_empty()).map(|_| 13) }
     fn list(&mut self, _: &str) -> Result<Vec<Item>, String> { Ok(Vec::new()) }
     fn read_text(&mut self, _: &str) -> Result<String, String> { Err("no".into()) }
     fn is_dir(&mut self, _: &str) -> Option<bool> { None }

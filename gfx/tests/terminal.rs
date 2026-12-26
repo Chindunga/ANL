@@ -46,6 +46,28 @@ impl T {
     fn text(&self) -> String { self.d.term.selected().unwrap_or_default() }
 }
 
+/// A PIN on the command line is dots while it is typed, and stays so when the line is given up.
+#[test]
+fn a_pin_is_never_on_the_screen() {
+    let mut t = T::new(&[]);
+    let keys = |t: &mut T, s: &str| for c in s.chars() { t.key(Key::Char(c)); };
+    keys(&mut t, "become admin 12");
+    assert_eq!(t.d.term.shown_input(), "become admin \u{2022}\u{2022}");
+    let two = t.d.back().px.clone();
+    t.key(Key::Backspace);
+    keys(&mut t, "7");
+    assert!(t.d.back().px == two, "another digit looks the same");
+    // An edit further ahead makes it something else, or not.
+    t.key(Key::Home); keys(&mut t, "x");
+    assert_eq!(t.d.term.shown_input(), "xbecome admin 17");
+    t.key(Key::Backspace); t.key(Key::End); keys(&mut t, "3");
+    t.key(Key::Ctrl('c'));
+    assert!(t.d.term.lines.iter().any(|l| l.ends_with("become admin \u{2022}\u{2022}\u{2022}^C")) && !t.d.term.lines.iter().any(|l| l.contains('7')), "{:?}", t.d.term.lines);
+    assert!(t.d.term.input.is_empty() && t.d.term.shown_input().is_empty());
+    keys(&mut t, "look 12");
+    assert_eq!(t.d.term.shown_input(), "look 12");
+}
+
 #[test]
 fn dragging() {
     let mut t = T::new(&["hello world", "[ ok ] second", "", "last"]);

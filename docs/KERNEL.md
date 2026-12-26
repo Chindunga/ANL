@@ -1267,7 +1267,7 @@ PersistentKeepalive = 25     # optional
 
 Keys the file does not support (a second `[Peer]`, `Table`, `PostUp` and the like) are refused, so nothing is silently
 ignored. Errors name the line and the key, never a value. A shell line that carries `PrivateKey` or `PresharedKey`
-is traced as `[arguments hidden]`, like a PIN.
+is traced as `[arguments hidden]`, like a PIN. While it is typed, the Terminal shows dots for it (`aush::secret_at` says from where on).
 
 | Command | Effect |
 |---|---|

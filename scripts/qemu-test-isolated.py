@@ -5773,6 +5773,9 @@ def mend_smoke():
         signin(q)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
         q.run("disk", r"out:   reading  every 30 days while the machine is idle; not yet")
+        # A PIN is dots while it is typed, and in the line that is given up.
+        q.type("unlock 9753", enter=False); time.sleep(1); q.shot("terminal-pin")
+        q.mon("sendkey ctrl-c", 0.5)
         q.run("config", r"out:   file-check\s+monthly")
         q.run("become admin 0000", r"signed in as admin")
         q.run("config set file-check yearly", r"out: [^\n]*file-check not changed: that is not a value the system can use")
