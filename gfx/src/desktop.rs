@@ -1262,9 +1262,9 @@ impl Desktop {
         // What the window shows until the program draws it again.
         let cols = w.min(c.w);
         for y in 0..h.min(c.h) { px[y * w..y * w + cols].copy_from_slice(&c.px[y * c.w..y * c.w + cols]); }
-        // An answer to an older question says nothing about the last one.
+        // An answer to an older question says nothing about the last one, which it gets to next: its time begins anew.
         let old = c.overdue.iter().position(|&s| s == (w, h));
-        if let Some(k) = old { c.overdue.drain(..=k); }
+        if let Some(k) = old { c.overdue.drain(..=k); if let Some(a) = &mut c.asked { a.2 = self.now; } }
         let asked = old.is_some() || c.asked.take().is_some_and(|(aw, ah, _)| (aw, ah) == (w, h));
         c.w = w; c.h = h;
         c.px = px;

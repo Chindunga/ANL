@@ -92,11 +92,12 @@ fn a_slow_programs_late_answers_do_not_move_its_window() {
     assert_eq!(asked(&mut d), [(380, 200)]);
     d.handle(Event::Button(false), p);
     // Now it gets to them, one after the other: the window stays where the person left it.
-    for w in [320, 360, 380] {
+    for (w, at) in [(320, 3_900), (360, 4_800), (380, 5_700)] {
+        d.tick(at, p);
         assert!(d.surface_resize(7, w, 200).is_some());
         assert_eq!((inside(&d), asked(&mut d)), ((380, 200), vec![]), "{w}");
     }
-    d.tick(5_000, p);
+    d.tick(9_000, p);
     // One of its own later on takes the window along again.
     d.surface_resize(7, 320, 200);
     assert_eq!(inside(&d), (320, 200));
