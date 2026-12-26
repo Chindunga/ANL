@@ -281,7 +281,7 @@ impl Playback {
             } else if c.sink_op == ipc::SINK_STOP { self.ring_rd = c.ring_wr; }
             self.sink_seen = c.sink_seq;
         }
-        let (played, at, underruns) = match hda.as_deref_mut() { Some(h) => (h.played(), if h.running() { self::now_ms() } else { 0 }, h.underruns), None => (0, 0, 0) };
+        let (played, at, underruns) = match hda.as_deref_mut() { Some(h) => (h.played(), if h.running() { self::now_ms() } else { 0 }, h.underruns()), None => (0, 0, 0) };
         let mut clock = [0u8; 24];
         for (to, v) in clock.chunks_exact_mut(8).zip([played, at, played ^ at]) { to.copy_from_slice(&v.to_le_bytes()); }
         self.put(offset_of!(Ctl, ring_rd), &self.ring_rd.to_le_bytes());
@@ -364,7 +364,7 @@ impl Playback {
         let got = got / 4096 * 4096;
         if got == 0 { return; }
         let mut off = 0usize;
-        h.feed_pages(queued + got / 4096, &mut |buf: &mut [i16]| {
+        h.feed_pages(got / 4096, &mut |buf: &mut [i16]| {
             let n = (buf.len() * 2).min(got - off);
             for (j, v) in buf[..n / 2].iter_mut().enumerate() { *v = i16::from_le_bytes([data[off + 2 * j], data[off + 2 * j + 1]]); }
             off += n;

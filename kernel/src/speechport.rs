@@ -231,7 +231,7 @@ fn move_sound(p: &mut Port, hda: Option<&mut Hda>, player: bool) {
         }
         let got = got / 4096 * 4096;
         let mut off = 0usize;
-        h.feed_pages(queued + got / 4096, &mut |buf: &mut [i16]| {
+        h.feed_pages(got / 4096, &mut |buf: &mut [i16]| {
             let n = (buf.len() * 2).min(got - off);
             for (j, v) in buf[..n / 2].iter_mut().enumerate() { *v = i16::from_le_bytes([data[off + 2 * j], data[off + 2 * j + 1]]); }
             off += n;
@@ -250,8 +250,7 @@ fn move_sound(p: &mut Port, hda: Option<&mut Hda>, player: bool) {
     // Everything said and handed over: a little silence, then the card stops (and rewinds) once it played it.
     if p.playing && idle == 1 && p.rd == wr {
         if p.tail == 0 {
-            let q = h.queued_pages();
-            h.feed_pages(q + TAIL_PAGES, &mut |_buf: &mut [i16]| 0);
+            h.feed_pages(TAIL_PAGES, &mut |_buf: &mut [i16]| 0);
             p.tail = h.end();
         } else if h.past(p.tail) {
             h.stop();

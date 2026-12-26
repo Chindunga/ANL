@@ -70,6 +70,7 @@ mod player;
 mod udrv;
 mod restart;
 mod ublk;
+mod soundring;
 mod usnd;
 mod uusb;
 mod ups2;
