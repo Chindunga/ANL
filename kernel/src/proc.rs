@@ -1200,9 +1200,12 @@ fn cancel_async(group: u32, handle: u32, tag: u32) -> Result<bool, Errno> {
 
 /// Asynchronous requests of process `group` not answered yet.
 fn aio_outstanding(group: u32) -> usize {
-    AIO.lock().iter().filter(|x| x.1.group == group).count()
-        + AIO_INFLIGHT.lock().values().filter(|x| x.tgt.group == group).count()
-        + AIO_RETRY.lock().iter().filter(|x| x.0.group == group).count()
+    // One after the other, each let go before the next: in one expression the first stayed locked to its end, while `untake`
+    // on another processor held the second and waited for the first.
+    let queued = AIO.lock().iter().filter(|x| x.1.group == group).count();
+    let inflight = AIO_INFLIGHT.lock().values().filter(|x| x.tgt.group == group).count();
+    let retry = AIO_RETRY.lock().iter().filter(|x| x.0.group == group).count();
+    queued + inflight + retry
 }
 
 /// Answers a `call`: copies `data` into the reply buffer; rax = bytes copied.
@@ -1430,7 +1433,7 @@ pub fn collect() -> Vec<(u32, u32, String)> {
                 let mut q = DMA_QUARANTINE.lock();
                 q.push((now, stop == crate::udrv::DmaStop::Unsure, sp));
                 if stop == crate::udrv::DmaStop::Unsure {
-                    lines.push((0, 0, format!("\u{3}{} (pid {}) ended, but the IOMMU did not confirm its device is blocked: its memory is held until it is", text(&t.name), t.pid)));
+                    lines.push((0, 0, format!("\u{3}{} (pid {}) ended, but it is not confirmed that its device stopped writing to memory: that memory is held, and no other driver starts for it, until it is", text(&t.name), t.pid)));
                 }
             },
         }

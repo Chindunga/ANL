@@ -41,6 +41,7 @@ mod usensor;
 mod ata;
 mod drivers;
 mod heap;
+mod irqstorm;
 mod klock;
 mod watchdog;
 mod faultinj;
@@ -321,6 +322,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     // 3. Leave firmware boot services: from here the kernel owns the hardware.
     // SAFETY: no boot-services pointer or protocol is used after this line.
     let mmap = unsafe { boot::exit_boot_services(None) };
+    for l in hw::after_firmware() { klog!("{}", l); }
     let usable: u64 = mmap.entries()
         .filter(|d| matches!(d.ty, MemoryType::CONVENTIONAL | MemoryType::BOOT_SERVICES_CODE | MemoryType::BOOT_SERVICES_DATA))
         .map(|d| d.page_count * 4096)

@@ -974,6 +974,11 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   new one after a cut at any write. `vault rotate` goes file by file and survives a power cut; it lost files before. `read`
   shows files in the shell program, and says where it stops. QEMU: `storage` (40 MiB by a program, and what stopped the
   machine), `fde`. Open: the same for the formats of `fsd`, and backups of long files.
+- **Devices after the firmware (2026-12-26).** Bus mastering is off in every PCI device but displays, bridges and an AMD
+  IOMMU right after boot services end, and read back. An ended driver's memory stays held, and its device without a driver, until
+  the device is confirmed stopped ([DMA-POSTURE.md](DMA-POSTURE.md); every QEMU suite checks the first, `faults` the second).
+- **Lock order (2026-12-26).** No lock is waited for under a leaf lock but seven listed kinds of pairs; `lock-check.py`
+  refuses others in CI, and test images report any circle ([KERNEL-INVARIANTS.md](KERNEL-INVARIANTS.md) §1).
 - **Long files on other systems' disks (2026-12-26).** 24 MiB was the longest file on FAT, exFAT, ext, NTFS, ISO 9660 and APFS
   disks, as each went whole through `fsd` and the kernel. They are held open and come in parts now, as on AuraFS
   ([ADR 0010](adr/0010-foreign-files-in-parts.md)), and adding to a file on exFAT and ext4 goes behind its end. Host tests: files of

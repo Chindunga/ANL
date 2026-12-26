@@ -28,21 +28,48 @@ what AuroraOS claims and does not claim. Code: `kernel/src/iommu.rs` (policy; `i
 - Its interrupts, as wake-ups. It is never given another device, port I/O
   outside its BARs (except named legacy ranges), or the kernel's memory.
 
+## From the firmware to the first driver
+
+The firmware leaves devices with access to memory: the disk it started from, a network card set up for a network start,
+USB controllers. The kernel treats that memory as free once boot services have ended, and it is a while until the IOMMU
+is on, if there is one.
+
+1. **Right after `ExitBootServices`,** before the memory map is used, the kernel turns bus mastering off in every PCI
+   function except displays, bridges and an AMD IOMMU (`pci::host_part`), and reads it back (`hw::after_firmware`,
+   `drivers/busmaster.rs`). The log says `[ ok ] DMA: N device(s) the firmware left with access to memory stopped`. (Since
+   2026-12-26. Before, this came with the driver setup, after page tables, ACPI, the IOMMU and the other processors.)
+2. The IOMMU is switched on with nothing allowed but displays.
+3. Before the first driver, the bus is scanned again. A device that has access to memory again is stopped and named in a
+   `[warn] DMA:` line.
+
+A device whose bit is fixed, so that it cannot be turned off, is named in a `[warn] DMA:` line. It does not keep the
+machine from starting: with an IOMMU it is blocked in step 2, and without one any device could ignore the bit as
+well. A function that answers with all ones is gone, and counts as stopped.
+
+What this does not cover: DMA before `ExitBootServices`, the few milliseconds the scan takes, displays, devices that
+are not PCI functions, and functions that hide themselves from the scan.
+
 ## Teardown order
 
 When a driver task ends (exit, crash or `end`):
 
 1. `udrv::ended` disarms its interrupt, clears bus mastering in the command
-   register, and, with VT-d, clears the device's context entry and
-   invalidates the context cache and IOTLB.
+   register and reads it back, and, with an IOMMU, blocks the device and
+   invalidates what the unit remembers of its domain.
 2. The driver's address space, which holds its DMA buffers, goes to a
    **quarantine** for 50 ms before its frames return to the heap. Writes the
    device had already posted then land in memory nobody else uses yet.
    (Added 2026-12-16. Before that, the memory was freed at once.)
-3. If the IOMMU does not confirm the invalidation, the space stays in
-   quarantine until a retried block succeeds. The log says so.
-4. The driver is restarted (at most three times), and the device gets a
-   fresh domain.
+3. If that is not confirmed, by the IOMMU or, without one, by the device's own
+   register, the space stays in quarantine until a later try succeeds. The log
+   says so, and again when the memory is free.
+4. Once it is confirmed, the driver is restarted (at most three times), and the
+   device gets a fresh domain. Until then no driver starts for the device.
+   (Before 2026-12-26 a restart that came too early failed, and the device
+   stayed without a driver.)
+
+The `faults` suite makes both a disk's and a network card's end go unconfirmed (`kselftest fault dmastop`) and checks
+that the memory waits, that no driver starts meanwhile, and that both work again afterwards.
 
 ## Grant and shared-buffer lifetime (audited 2026-12-16)
 
@@ -61,8 +88,8 @@ covered by the quarantine above.
 ## Domains, invalidation and failure (reviewed 2026-12-24)
 
 - **Default deny.** The unit is switched on with tables in which nothing is allowed except the display devices
-  named above. The kernel clears the bus-master bit of every other device (bridges excepted) when it scans the
-  bus, and sets it again only when a driver is started for that device.
+  named above. The kernel clears the bus-master bit of every other device (bridges excepted) right after the firmware,
+  and sets it again only when a driver is started for that device.
 - **Order of a change.** An entry is cleared, flushed from the cache, rewritten, and only then marked present, so
   the unit never reads half of one. Then the context cache and the IOTLB are invalidated, with the write buffer
   flushed first where the unit asks for it (RWBF). An invalidation waits for an earlier one that is still
@@ -183,7 +210,7 @@ AuroraOS does **not** claim:
 - malformed or inconsistent PCI bridge paths: those scopes are not accepted, and ring-3 driver admission remains fail-closed;
 - protection against a display device before its driver starts (it stays in pass-through);
 - that a device without an IOMMU honours a cleared bus-master bit;
-- protection before the kernel takes over (firmware and boot-time DMA);
+- protection before the kernel takes over (DMA while the firmware runs, and until the first scan of the bus is through);
 - isolation of peer-to-peer traffic below a PCIe switch without ACS.
 
 ## Gaps and next steps

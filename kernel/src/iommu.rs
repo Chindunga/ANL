@@ -212,6 +212,8 @@ pub fn resume() -> bool {
 }
 
 pub fn active() -> bool { UNIT.lock().is_some() }
+/// Whether there is a unit that everything `bdf` reads and writes goes through.
+pub fn covers(bdf: Bdf) -> bool { UNIT.lock().as_ref().is_some_and(|u| u.hw.covers(bdf)) }
 /// Whether firmware requires DMA remapping, including when the advertised unit failed to initialize.
 pub fn required() -> bool { REQUIRED.load(Ordering::Acquire) }
 /// True if device `bdf` has its own IOMMU domain (its DMA reaches only what was mapped for it).

@@ -17,7 +17,7 @@
 //! bus mastering is switched off before its memory is freed, and the kernel
 //! starts it again (three times at most).
 use crate::arch::cpu;
-use crate::drivers::{mmio, pci};
+use crate::drivers::{busmaster, mmio, pci};
 use crate::paging;
 use crate::proc::{self, DEV_BASE, DMA_BASE, LAYER_BASE, SCREEN_BASE};
 use crate::video::SCREEN;
@@ -25,6 +25,7 @@ use aurora_gfx::damage::Region;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use crate::irqstorm::{self, Act, Storms};
 use x86_64::instructions::interrupts::without_interrupts;
 
 /// Folder on the installation media and on the installed system.
@@ -400,7 +401,8 @@ pub fn rearm_irqs() {
         let Some((bars, a)) = g else { continue };
         crate::uirq::rearm(pid, &dev, &bars, &a);
         // Setting the messages up again also switched them on: a stormed device's stay off, for good or for now.
-        if STORMS.lock().iter().any(|e| e.pid == pid && e.until != u64::MAX) { crate::uirq::hold((dev.bus, dev.dev, dev.func), &a, true); }
+        let held = STORMS.lock().held(pid);
+        if held { crate::uirq::hold((dev.bus, dev.dev, dev.func), &a, true); }
     }
 }
 
@@ -499,15 +501,20 @@ fn usb_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
 pub enum DmaStop {
     /// Not a DMA driver: free at once.
     NotDma,
-    /// Bus mastering is off (and the IOMMU blocks the device, if there is one). Writes the device had already
+    /// The IOMMU blocks the device, or, without one, its bus mastering is off. Writes the device had already
     /// sent may still land for a short while, so the memory waits briefly before it is reused.
     Stopped,
-    /// The IOMMU did not confirm the block: keep the memory until a later block of the device succeeds.
+    /// That is not confirmed: keep the memory, and start no other driver for the device, until `retry_blocks` succeeds.
     Unsure,
 }
 
+/// Drivers whose end `recover_blk` saw to, before `proc::collect` found their tasks and asks what to do with the memory.
+static ENDED_EARLY: crate::klock::Mutex<Vec<(u32, DmaStop)>> = crate::klock::Mutex::new(Vec::new());
+
 /// A task ended: stop its device's DMA, then forget the grant.
 pub fn ended(pid: u32) -> DmaStop {
+    let early = { let mut v = ENDED_EARLY.lock(); v.iter().position(|e| e.0 == pid).map(|i| v.swap_remove(i).1) };
+    if let Some(how) = early { return how; }
     let g = without_interrupts(|| {
         let mut v = GRANTS.lock();
         v.iter().position(|g| g.pid == pid).map(|i| v.swap_remove(i))
@@ -515,31 +522,46 @@ pub fn ended(pid: u32) -> DmaStop {
     if let Some(g) = g.as_ref().filter(|g| g.ps2) { let _ = PS2_PID.compare_exchange(g.pid, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed); }
     let Some(g) = g.filter(|g| g.probe_base.is_none() && !g.ps2 && !g.chr) else { return DmaStop::NotDma };
     drop(g.irqs); // its messages stop, and the vector or line is free again
-    let c = pci::read32(g.bus, g.dev, g.func, 0x04);
-    pci::write32(g.bus, g.dev, g.func, 0x04, (c & 0xFFFF) & !0x4);
-    // And with an IOMMU, the device can no longer reach any memory at all, even if it ignored that.
-    let blocked = crate::iommu::block((g.bus, g.dev, g.func));
+    let bdf = (g.bus, g.dev, g.func);
+    let stopped = stop_dma(bdf);
     if g.display { without_interrupts(|| { let mut s = SCREEN.lock(); if s.owner == pid { s.owner = 0; s.announced = false; } }); }
-    if blocked { DmaStop::Stopped } else { UNSURE.lock().push((g.bus, g.dev, g.func)); DmaStop::Unsure }
+    if stopped { DmaStop::Stopped } else { unsure(bdf); DmaStop::Unsure }
 }
 
-/// Devices whose IOMMU block was not confirmed; `retry_blocks` tries again.
-static UNSURE: crate::klock::Mutex<Vec<(u8, u8, u8)>> = crate::klock::Mutex::new(Vec::new());
+/// Takes a device's access to memory away. False while nothing confirms it: neither the IOMMU nor, if it does not stand
+/// before the device, the device itself.
+fn stop_dma(bdf: (u8, u8, u8)) -> bool {
+    if crate::faultinj::fail(crate::faultinj::Point::DmaStop) { return false; }
+    let off = busmaster::stop(&mut pci::Machine, bdf) != busmaster::Stop::Stuck;
+    // Blocked, it can no longer reach any memory at all, even if it ignored that.
+    crate::iommu::block(bdf) && (off || crate::iommu::covers(bdf))
+}
 
-/// Tries the unconfirmed IOMMU blocks again; true when none is left (memory held for them may then be freed).
-pub fn retry_blocks() -> bool {
+/// Devices whose access to memory is not confirmed gone; `retry_blocks` tries again. Each entry has a number of its own.
+static UNSURE: crate::klock::Mutex<Vec<(u64, (u8, u8, u8))>> = crate::klock::Mutex::new(Vec::new());
+static UNSURE_NO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+fn unsure(bdf: (u8, u8, u8)) {
+    let n = UNSURE_NO.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let mut u = UNSURE.lock();
-    u.retain(|&bdf| !crate::iommu::block(bdf));
-    u.is_empty()
+    // Under its new number: a confirmation that is on its way was for the time before.
+    u.retain(|e| e.1 != bdf);
+    u.push((n, bdf));
+}
+fn is_unsure(bdf: (u8, u8, u8)) -> bool { UNSURE.lock().iter().any(|e| e.1 == bdf) }
+
+/// Tries again to stop what is not confirmed stopped; true when nothing is left (memory held for it may then be freed).
+///
+/// The list keeps what is being tried, so nobody finds it empty too early, and it is not held meanwhile: the IOMMU and the
+/// configuration space have locks of their own.
+pub fn retry_blocks() -> bool {
+    let all = UNSURE.lock().clone();
+    for (n, bdf) in all {
+        if stop_dma(bdf) { UNSURE.lock().retain(|e| e.0 != n); }
+    }
+    UNSURE.lock().is_empty()
 }
 
-/// A driver whose device stormed: when its messages start again (0: held for good), and its recent storms.
-struct Storm { pid: u32, until: u64, strikes: u32, first: u64 }
-static STORMS: crate::klock::Mutex<Vec<Storm>> = crate::klock::Mutex::new(Vec::new());
-/// Ticks a stormed device's messages stay off, and how many storms in `STRIKE_TICKS` leave them off for good.
-const HOLD_TICKS: u64 = 10;
-const STRIKES: u32 = 5;
-const STRIKE_TICKS: u64 = 1000;
+static STORMS: crate::klock::Mutex<Storms> = crate::klock::Mutex::new(Storms::new());
 
 /// Interrupt storms (kernel loop): a vector over `uirq::STORM_PER_TICK` gets its device's messages stopped for
 /// 100 ms; five storms within 10 s stop them until the driver restarts, and it polls meanwhile.
@@ -550,40 +572,23 @@ pub fn police_irqs(log: &mut dyn FnMut(String)) {
     }
     let now = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
     let bits = crate::uirq::take_storms();
-    let grants: Vec<(u32, (u8, u8, u8), crate::uirq::Armed)> = if bits != 0 || !STORMS.lock().is_empty() {
-        without_interrupts(|| GRANTS.lock().iter().map(|g| (g.pid, (g.bus, g.dev, g.func), g.irqs.armed())).collect())
-    } else { return };
-    // Looked up before STORMS is taken: a leaf lock, never held while SCHED is waited for.
-    let names: Vec<(u32, String)> = if bits != 0 { grants.iter().map(|g| (g.0, proc::name_of(g.0).unwrap_or_default())).collect() } else { Vec::new() };
-    let mut st = STORMS.lock();
-    st.retain(|e| grants.iter().any(|g| g.0 == e.pid) && !(e.until == u64::MAX && now.saturating_sub(e.first) > STRIKE_TICKS));
-    for i in 0..crate::uirq::COUNT {
-        if bits & (1 << i) == 0 { continue; }
-        let Some(&(pid, bdf, a)) = grants.iter().find(|g| crate::uirq::vector_index(&g.2) == Some(i)) else { continue };
-        let e = match st.iter().position(|e| e.pid == pid) {
-            Some(k) => &mut st[k],
-            None => { st.push(Storm { pid, until: 0, strikes: 0, first: now }); st.last_mut().unwrap() }
-        };
-        if now.saturating_sub(e.first) > STRIKE_TICKS { e.first = now; e.strikes = 0; }
-        e.strikes += 1;
-        crate::uirq::hold(bdf, &a, true);
-        let name = names.iter().find(|n| n.0 == pid).map_or("", |n| n.1.as_str());
-        if e.strikes >= STRIKES {
-            e.until = 0;
-            log(format!("[warn] irq: storm on {} of {} (pid {}): {} storms in 10 s; its messages stay off and the driver polls", a.mode.label(), name, pid, e.strikes));
-        } else {
-            e.until = now + HOLD_TICKS;
-            log(format!("[warn] irq: storm on {} of {} (pid {}): over {} per second; its messages are off for {} ms", a.mode.label(), name, pid, crate::uirq::STORM_PER_TICK * 100, HOLD_TICKS * 10));
-        }
-    }
-    for e in st.iter_mut() {
-        if e.until != 0 && now >= e.until {
-            e.until = u64::MAX;
-            if let Some(&(pid, bdf, a)) = grants.iter().find(|g| g.0 == e.pid) {
-                crate::uirq::hold(bdf, &a, false);
-                log(format!("[ ok ] irq: {} of pid {} delivers again", a.mode.label(), pid));
-            }
-        }
+    let quiet = STORMS.lock().is_empty();
+    if bits == 0 && quiet { return; }
+    let grants: Vec<(u32, (u8, u8, u8), crate::uirq::Armed)> =
+        without_interrupts(|| GRANTS.lock().iter().map(|g| (g.pid, (g.bus, g.dev, g.func), g.irqs.armed())).collect());
+    let stormed: Vec<u32> = grants.iter().filter(|g| crate::uirq::vector_index(&g.2).is_some_and(|i| bits & (1 << i) != 0)).map(|g| g.0).collect();
+    let drivers: Vec<u32> = grants.iter().map(|g| g.0).collect();
+    // Decided under the lock, done without it: the devices' registers, the names and the log have locks of their own.
+    let acts = STORMS.lock().step(now, &stormed, &drivers);
+    for (pid, act) in acts {
+        let Some(&(_, bdf, a)) = grants.iter().find(|g| g.0 == pid) else { continue };
+        crate::uirq::hold(bdf, &a, act != Act::Resume);
+        let storm = || format!("[warn] irq: storm on {} of {} (pid {})", a.mode.label(), proc::name_of(pid).unwrap_or_default(), pid);
+        log(match act {
+            Act::Pause => format!("{}: over {} per second; its messages are off for {} ms", storm(), crate::uirq::STORM_PER_TICK * 100, irqstorm::HOLD_TICKS * 10),
+            Act::Stop(n) => format!("{}: {} storms in 10 s; its messages stay off and the driver polls", storm(), n),
+            Act::Resume => format!("[ ok ] irq: {} of pid {} delivers again", a.mode.label(), pid),
+        });
     }
 }
 
@@ -880,10 +885,13 @@ impl Drivers {
             d.pid = pid;
             return Ok(pid);
         }
+        // The device may still write to the memory of its last driver.
+        if !settled(bdf) {
+            let _ = proc::end(pid, 0, true);
+            return Err(format!("it is not confirmed that {} stopped writing to its last driver's memory", d.dev.slot()));
+        }
         // With an IOMMU the device starts in an empty DMA domain; each `dma` buffer is added to it.
         if crate::iommu::required() {
-            let bdf = (d.dev.bus, d.dev.dev, d.dev.func);
-            retry_blocks(); // an unconfirmed domain of an earlier driver would stand in the way
             match crate::iommu::confine(bdf) {
                 Ok(None) => {
                     let _ = proc::end(pid, 0, true);
@@ -893,7 +901,7 @@ impl Drivers {
                 Err(e) => {
                     let _ = proc::end(pid, 0, true);
                     // A domain the unit did not confirm is taken down later, or no driver could ever start here.
-                    if crate::iommu::confines(bdf) { let mut u = UNSURE.lock(); if !u.contains(&bdf) { u.push(bdf); } }
+                    if crate::iommu::confines(bdf) { unsure(bdf); }
                     return Err(format!("the IOMMU could not confine {}: {}", d.dev.slot(), e));
                 }
             }
@@ -1165,8 +1173,8 @@ impl Drivers {
         if d.entry.probe { return None; } // one snapshot; never rebind via the writable path
         if d.pid == 0 || proc::alive(d.pid) { return None; }
         let old = d.pid;
-        // Wait until the old task is off every CPU and its grant is gone (DMA off).
-        if granted_now(old) { return None; }
+        // Wait until the old task is off every CPU, its grant is gone and its device surely stopped.
+        if granted_now(old) || !settled((d.dev.bus, d.dev.dev, d.dev.func)) { return None; }
         // Storage controllers (PCI class 1) serve the disk the system, initd and devd live on: the kernel's.
         if d.dev.class != 0x01 {
             if let Some(devd) = proc::init_service("devd") {
@@ -1235,6 +1243,13 @@ fn settle() { for _ in 0..2000 { core::hint::spin_loop(); } }
 
 fn granted_now(pid: u32) -> bool { without_interrupts(|| granted(pid)) }
 
+/// Whether a driver may start for the device: nothing says any more that it writes to an earlier one's memory.
+fn settled(bdf: (u8, u8, u8)) -> bool {
+    if !is_unsure(bdf) { return true; }
+    retry_blocks();
+    !is_unsure(bdf)
+}
+
 /// One step of bringing back the storage driver of `bdf` from inside a disk request (the main loop is
 /// the caller, so it cannot do this for it): releases the grant of a driver that ended once its task
 /// is off every CPU, starts the replacement, and answers its setup calls. The caller repeats it until
@@ -1242,7 +1257,11 @@ fn granted_now(pid: u32) -> bool { without_interrupts(|| granted(pid)) }
 /// False when nothing can come back: the driver was stopped or used up its restarts.
 pub fn recover_blk(bdf: (u8, u8, u8)) -> bool {
     let owner = without_interrupts(|| GRANTS.lock().iter().find(|g| g.blk && (g.bus, g.dev, g.func) == bdf).map(|g| g.pid));
-    if let Some(pid) = owner { if proc::dead_and_off_cpu(pid) { ended(pid); } }
+    if let Some(pid) = owner.filter(|&pid| proc::dead_and_off_cpu(pid)) {
+        // Its memory is still there, and waits as that of any driver once `proc::collect` finds the task.
+        let how = ended(pid);
+        ENDED_EARLY.lock().push((pid, how));
+    }
     if let Some(mut list) = LIST.try_lock() {
         match list.iter_mut().find(|d| (d.dev.bus, d.dev.dev, d.dev.func) == bdf) {
             Some(d) => {
@@ -1278,13 +1297,14 @@ fn pm_now() -> u64 { crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::
 pub fn pm_call(pid: u32, op: u64, seq: u64, ok: u64) -> u64 {
     use proc::sysabi::{DRV_PM_ANSWER, DRV_PM_POLL, DRV_PM_RESUME, DRV_PM_SUSPEND, DRV_PM_TAKE};
     if !granted(pid) { return u64::MAX; }
+    // A slot of a driver that ended is free again. (Looked at without the lock; only this call, under the scheduler's, fills one.)
+    let takers = PM.lock().takers;
+    let gone = takers.map(|p| p == 0 || !granted(p));
     let mut pm = PM.lock();
     match op {
         DRV_PM_TAKE => {
             if pm.takers.contains(&pid) { return 0; }
-            // A slot of a driver that ended is free again.
-            let free = (0..MAX_DEVICES).find(|&i| pm.takers[i] == 0 || !granted(pm.takers[i]));
-            match free { Some(i) => { pm.takers[i] = pid; 0 } None => proc::sysabi::Errno::NoSpc.ret() }
+            match gone.iter().position(|g| *g) { Some(i) => { pm.takers[i] = pid; 0 } None => proc::sysabi::Errno::NoSpc.ret() }
         }
         DRV_PM_POLL => {
             if pm.muted.contains(&pid) { return 0; }

@@ -803,7 +803,7 @@ pub fn set_map_limit(pid: u32, pages: u64) {
 /// Output lines `(pid, uid, line)` from processes, plus exit notices for finished
 /// ones (which are then freed once no CPU can still be on their stack).
 /// Address spaces of ended drivers, kept until their devices' in-flight DMA has surely landed: (when parked,
-/// waiting for an unconfirmed IOMMU block, space).
+/// waiting until the device is confirmed stopped, space).
 pub(super) static DMA_QUARANTINE: crate::klock::Mutex<Vec<(u64, bool, Space)>> = crate::klock::Mutex::new(Vec::new());
 
 /// How long a stopped driver's memory waits before reuse (ticks of 10 ms).
@@ -811,17 +811,22 @@ pub(super) const DMA_QUARANTINE_TICKS: u64 = 5;
 
 /// Frees quarantined driver memory whose time is up. Runs on the kernel task, with no lock held.
 pub(super) fn release_quarantine(now: u64) {
-    let mut q = DMA_QUARANTINE.lock();
-    if q.is_empty() { return; }
-    let unsure_clear = !q.iter().any(|e| e.1) || crate::udrv::retry_blocks();
-    // Dropping a Space returns its frames; do it after the lock is let go.
-    let mut free = Vec::new();
-    let mut i = 0;
-    while i < q.len() {
-        if now >= q[i].0 + DMA_QUARANTINE_TICKS && (!q[i].1 || unsure_clear) { free.push(q.swap_remove(i)); } else { i += 1; }
+    // Taken out before the devices are asked again: that takes locks of its own, and a driver that ends meanwhile waits
+    // for the next time. Dropping a Space returns its frames, also with no lock held.
+    let mut due = Vec::new();
+    {
+        let mut q = DMA_QUARANTINE.lock();
+        let mut i = 0;
+        while i < q.len() { if now >= q[i].0 + DMA_QUARANTINE_TICKS { due.push(q.swap_remove(i)); } else { i += 1; } }
     }
-    drop(q);
-    drop(free);
+    let held = due.iter().filter(|e| e.1).count();
+    if held == 0 { return; }
+    if crate::udrv::retry_blocks() {
+        crate::serial::write_line(&alloc::format!("[ ok ] drivers: the memory of {} ended driver(s) is free again: their devices are confirmed stopped", held));
+    } else {
+        let mut q = DMA_QUARANTINE.lock();
+        while let Some(i) = due.iter().position(|e| e.1) { q.push(due.swap_remove(i)); }
+    }
 }
 
 /// Driver address spaces waiting in quarantine (for reports and tests).

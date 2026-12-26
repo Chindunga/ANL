@@ -13,13 +13,13 @@ ports.
 
 ## 1. Locks
 
-The kernel has 44 `spin::Mutex` statics. None of them is re-entrant, and none
+The kernel has about 80 `spin::Mutex` statics. None of them is re-entrant, and none
 disables interrupts by itself.
 
 ### Lock order
 
 Take locks only in this order (left before right). A lock not listed is a
-leaf: hold no other lock while it is held.
+leaf: hold no other lock while it is held, except for the few pairs below.
 
 ```
 LIST (udrv), PORT (pwrport), IO (ublk), layer STATE (video)   kernel task only
@@ -59,11 +59,48 @@ PICS (pic) – leaf, interrupts off
   `Mutex::new`. Waiting for SCHED with a leaf held logs `lockcheck:` with both
   places, once per pair, and `cpu` counts it ("scheduler lock taken under a
   leaf lock N"). Every QEMU suite in `qemu-test.py` fails on such a line. The
-  check sees only paths a test runs, and only the order against SCHED.
+  check sees only paths a test runs.
+- **Circles are found without the deadlock** in test images since 2026-12-26:
+  each pair of locks of which the second was waited for while the first was
+  held is remembered. When a new pair closes a circle, of two locks or more,
+  `lockcheck: circle:` names the places. Both orders need only have been taken
+  at some time, not at the same moment.
 - **Checked in the source** by `scripts/lock-check.py` (CI, "Host tests"): it
   lists every call to a function that takes SCHED made while a leaf's guard
-  lives. It reads text, so it does not follow method calls or function
-  pointers; the two checks cover each other's gaps.
+  lives and, since 2026-12-26, every other lock waited for there that is not
+  one of the pairs below, and every circle. It reads text, so it does not
+  follow method calls or function pointers; the two checks cover each other's
+  gaps.
+
+#### Locks that may be waited for under a leaf
+
+None of them leads back to where it began. The list is `UNDER` in
+`lock-check.py`; add to both, with the reason.
+
+| Held | Then | Why |
+|---|---|---|
+| GRANTS (udrv) | CFG (pci) | A driver writes a register of its device only while it has its grant. Without that it could turn bus mastering on again right after `ended` turned it off |
+| AIO_INFLIGHT (proc) | AIO | A request moves back to the queue, and `call_cancel` must find it in one of the two |
+| OBJECTS (shm) | PENDING | A file's pages move between the two lists |
+| STATE (runtime_pm) | CFG (pci), TABLE (devlife) | A device's power state, and what is known of it |
+| LOG | LOG_AT | The lines and their times, line for line |
+| HELD, COMPOSER (keyboard) | COMPOSER, PENDING | A report's keys are composed one by one |
+| SVC (acpisvc) | SEEN (acpi_events) | An event is noted while what `acpid` said is taken over |
+
+CFG is the innermost of all: nothing is called under it.
+
+**Fixed 2026-12-26:**
+
+- `aio_outstanding` counted three lists in one expression, so it kept AIO
+  locked while it waited for AIO_INFLIGHT. `untake` takes them the other way
+  round. A program that made an asynchronous call at the moment the main loop
+  put another one back could stop the whole machine. A guard made inside an
+  expression lives to the end of the statement: count into a variable first.
+- `retry_blocks` waited for the IOMMU with its list locked, and
+  `release_quarantine` with the quarantine locked. `police_irqs` wrote to devices
+  and to the log with the storm list locked. `pm_call` looked at GRANTS under
+  PM. None of these had a circle, and each could have got one with the next
+  change.
 - **Everything → heap.** Any code may allocate with any lock held. So the
   heap code must take no other lock and never call out. Verified: `heap.rs`
   calls nothing outside itself.
@@ -256,12 +293,21 @@ confirms every other CPU has flushed.
 ## 5. Driver memory after the driver ends
 
 - **Invariant D-1:** a driver's DMA buffers (held in its `Space`) are not
-  reused until (a) bus mastering is off, (b) the IOMMU has confirmed the
-  device is blocked, when there is one, and (c) 50 ms have passed for writes
-  already posted. `proc::collect` parks the space in `DMA_QUARANTINE`.
-  `release_quarantine` frees it on the kernel task. See
-  [DMA-POSTURE.md](DMA-POSTURE.md). Added 2026-12-16; before that, the space
-  was freed right after bus mastering was cleared.
+  reused until (a) the IOMMU has confirmed the device is blocked or, without
+  one before the device, bus mastering is off and was read back as off, and
+  (b) 50 ms have passed for writes already posted. `proc::collect` parks the
+  space in `DMA_QUARANTINE`. `release_quarantine` frees it on the kernel task.
+  See [DMA-POSTURE.md](DMA-POSTURE.md). Added 2026-12-16; before that, the
+  space was freed right after bus mastering was cleared.
+- While (a) is not confirmed, the device is in `UNSURE`. No other driver starts
+  for it (`settled`), and `retry_blocks` tries again. It goes through a copy of
+  the list, and the list keeps an entry until its device is confirmed: whoever
+  finds the list empty may free memory.
+- **Fixed 2026-12-26:** a disk driver that hung is ended inside the disk request
+  (`recover_blk`), which stopped its device but told nobody how that went.
+  When `proc::collect` found the task, its grant was gone, so its memory was
+  freed at once, without the wait and also when the IOMMU had not confirmed.
+  The result is now kept for it (`ENDED_EARLY`).
 
 ## 6. Resources with an owner
 
@@ -356,7 +402,7 @@ the `cpu` command. Tested by `kselftest hang` and `kselftest wedge-cpu` (test im
 
 A ring-3 driver's device interrupts through one MSI or MSI-X vector, delivered to CPU 0 (`uirq.rs`). The
 handler counts messages per vector per 10 ms tick. At 1000 it flags a storm, and the kernel loop
-(`udrv::police_irqs`, driver-requests phase) stops the device's messages: it clears the MSI enable bit or
+(`udrv::police_irqs`, driver-requests phase; what to do is decided in `irqstorm.rs`, which has host tests) stops the device's messages: it clears the MSI enable bit or
 sets the MSI-X function mask, for 100 ms. Five storms within 10 s leave them off until the driver
 restarts. Ring-3 drivers also wake on a timer, so a held device is served more slowly, not dropped. Legacy
 INTx lines need none of this: the handler masks the line until a driver on it sleeps.
@@ -375,6 +421,7 @@ switched off again right after, so a hold outlasts sleep (checked by the hardeni
 | `chan` | channel and pipe creation | `NoMem` to the caller |
 | `spawn` | process creation | `run` reports the failure |
 | `pagein` | a user page fault, as if the frame pool were empty (optionally for one program) | retry; after 2 s the program is ended as out of memory |
+| `dmastop` | the confirmation that an ended driver's device was stopped | its memory stays in quarantine and no driver starts for the device; `retry_blocks` tries again |
 
 Page-table frames the kernel needs for itself (`paging::frame`) are not injected: a failure there is a panic
 by design. The `faults` QEMU suite (`ONLY=faults`) checks that each point fails cleanly. It also checks that

@@ -32,6 +32,13 @@ pub fn write32(b: u8, d: u8, f: u8, off: u8, v: u32) {
     })
 }
 
+/// The machine's configuration space.
+pub struct Machine;
+impl super::busmaster::Config for Machine {
+    fn read(&mut self, (b, d, f): super::busmaster::Bdf, off: u8) -> u32 { read32(b, d, f, off) }
+    fn write(&mut self, (b, d, f): super::busmaster::Bdf, off: u8, v: u32) { write32(b, d, f, off, v) }
+}
+
 impl Dev {
     pub fn read(&self, off: u8) -> u32 { read32(self.bus, self.dev, self.func, off) }
     pub fn write(&self, off: u8, v: u32) { write32(self.bus, self.dev, self.func, off, v) }

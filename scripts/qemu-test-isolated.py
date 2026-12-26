@@ -171,6 +171,10 @@ class Qemu:
         import shutil; shutil.copy(SER, f"target/serial-{self.tag}.log")
         # Test images log every break of the kernel's lock order (KERNEL-INVARIANTS.md §1) once per place.
         for l in sorted(set(re.findall(r"lockcheck: [^\n]*", log()))): failures.append(f"{self.tag}: {l}")
+        # Whatever the firmware left with access to memory is stopped before the kernel lays out its own, and stays so.
+        if (m := re.search(r"Paging: own PML4", log())) and not re.search(r"\[ ok \] DMA: \d+ device\(s\) the firmware left with access to memory stopped", log()[:m.start()]):
+            failures.append(f"{self.tag}: the devices were not stopped before the kernel's page tables")
+        for l in sorted(set(re.findall(r"\[warn\] DMA: [^\n]*", log()))): failures.append(f"{self.tag}: {l}")
         # What a daemon with a kernel port writes is the port's: here it went where any program's lines go.
         for d in sorted(set(re.findall(r"^proc: (powerd|netd|acpid|speechd|printd|timed|updaterd): ", log(), re.M))): failures.append(f"{self.tag}: a line of {d}'s missed its port")
         # They also compare every frame with the last one, and samples of them with a full composition: a pixel that
@@ -5712,16 +5716,35 @@ def faults_smoke():
         if not m: failures.append("faults: no AHCI driver found")
         else:
             pid = m.group(1)
+            # And nothing confirms at first that the disk controller stopped writing to the old driver's memory.
+            n = q.mark(); q.type("kselftest fault dmastop 1 3"); require(r"kselftest: fault: dmastop fails every 1", n, 20)
             n = q.mark(); q.type(f"kselftest freeze {pid}"); require(rf"kselftest: freeze pid {pid}: done", n, 20)
             q.run("put ~/hung.txt written past a hung driver", r"out: wrote", 15)
             q.run("sync")
             require(rf"\[warn\] storage: driver pid {pid} did not answer a request to [^\n]* in 10 s; ending it", n, 60)
             m2 = require(r"drivers: ahci \(pid " + pid + r"\) ended; restarted as pid (\d+)", n, 60)
             print("  hung driver ended and restarted as pid " + m2.group(1))
+            if not wait_for(r"drivers: the memory of 1 ended driver\(s\) is free again: their devices are confirmed stopped", n, 20):
+                failures.append("faults: the hung disk driver's memory did not wait for its device")
             time.sleep(2)
             q.run("read ~/hung.txt", r"out: written past a hung driver", 20)
             q.run("check", r"out: [^\n]*clean: no errors", 60)
             if re.search(r"storage: no working driver|still busy with a request that timed out", log()[n:]): failures.append("faults: the disk did not recover from a hung driver")
+        # A device that cannot be confirmed stopped: its driver's memory is kept and no other driver starts for it, until it is.
+        net = lambda: re.findall(r"drivers: started e1000\S* for \S+ [^\n]* as pid (\d+)|drivers: e1000\S* \(pid \d+\) ended; restarted as pid (\d+)", log())[-1]
+        m = "".join(net())
+        n = q.mark(); q.type("kselftest fault dmastop 1 1000000"); require(r"kselftest: fault: dmastop fails every 1", n, 20)
+        q.run("become admin " + ADMIN_PIN, r"signed in as admin")
+        n = q.mark(); q.run(f"end {m}", rf"ended pid {m}")
+        require(rf"\(pid {m}\) ended, but it is not confirmed that its device stopped writing to memory: that memory is held", n, 30)
+        time.sleep(4)
+        if re.search(r"restarted as pid|is free again|devd decides", log()[n:]): failures.append("faults: a driver started, or memory was freed, while the network card was not confirmed stopped")
+        n = q.mark(); q.type("kselftest fault off"); require(r"kselftest: fault: all points off", n, 20)
+        require(r"drivers: the memory of 1 ended driver\(s\) is free again", n, 30)
+        require(rf"drivers: e1000\S* \(pid {m}\) ended; restarted as pid \d+", n, 60)
+        # netd went on with the address it had.
+        require(r"drivers: pid \d+ registered its network mailbox", n, 60)
+        q.run("net ping 10.0.2.2", r"out:   reply from 10\.0\.2\.2: seq 3", 30)
         text = log()
         for bad in ["KERNEL PANIC", "kernel fault", "[fail] exception in kernel", "double fault"]:
             if bad in text: failures.append(f"faults: kernel reported {bad!r}")

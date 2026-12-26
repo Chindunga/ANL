@@ -1,6 +1,6 @@
 //! Hardware bring-up: PCI enumeration, driver binding, drive inventory and
 //! the reports behind the shell's hardware calls (0x70..0x75).
-use crate::drivers::{acpi::Acpi, nic, stack::Net, pci, pci_caps};
+use crate::drivers::{acpi::Acpi, busmaster, nic, stack::Net, pci, pci_caps};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -30,17 +30,42 @@ pub enum Probe { User(crate::ublk::UserBlock) }
 
 pub fn drivers_hda_kib() -> usize { crate::usnd::BUF_BYTES / 1024 }
 
+/// Takes the access to memory away from every device but those the machine itself needs (`host_part`): how many had it, and
+/// which of them keep it.
+fn stop_dma(devs: &[pci::Dev]) -> (usize, Vec<String>) {
+    let (mut n, mut stuck) = (0, Vec::new());
+    for d in devs.iter().filter(|d| !pci::host_part(d.class, d.subclass)) {
+        match busmaster::stop(&mut pci::Machine, (d.bus, d.dev, d.func)) {
+            busmaster::Stop::Off => {}
+            busmaster::Stop::Stopped => n += 1,
+            busmaster::Stop::Stuck => stuck.push(d.slot()),
+        }
+    }
+    (n, stuck)
+}
+
+/// The first thing the kernel does with the hardware, right after the firmware let go of it: the devices the firmware used
+/// (a disk it started from, a network card set up for a network start) may still write to memory the kernel now takes, and
+/// it is a while until an IOMMU is on, if there is one. Log lines.
+///
+/// A device that keeps its access does not stop the start. With an IOMMU it is blocked soon. Without one it is no worse than
+/// any device, which can ignore the bit as well; the memory of its driver is not used again once that ends (`udrv::ended`).
+pub fn after_firmware() -> Vec<String> {
+    let (n, stuck) = stop_dma(&pci::scan());
+    let mut v = alloc::vec![format!("[ ok ] DMA: {} device(s) the firmware left with access to memory stopped, before anything else is set up", n)];
+    if !stuck.is_empty() { v.push(format!("[warn] DMA: {} did not give up access to memory (the bit is fixed)", stuck.join(", "))); }
+    v
+}
 
 /// Scans PCI and starts every driver we have. Returns the hardware state and
 /// the block devices that may hold the root volume.
 pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String)) -> (Hw, Vec<Probe>) {
     let mut devs = pci::scan();
-    // Firmware may leave devices able to write memory (a network card set up for a network start, say). None may
-    // until its driver starts (`Dev::enable`), except what the machine itself needs (`host_part`).
-    for d in devs.iter().filter(|d| !pci::host_part(d.class, d.subclass)) {
-        let c = d.read(0x04);
-        if c & 0x4 != 0 { d.write(0x04, (c & 0xFFFF) & !0x4); }
-    }
+    // No device has access to memory until its driver starts (`Dev::enable`). `after_firmware` saw to that; one that has it
+    // again was plugged in since, or something else in the machine still works with it.
+    let (again, stuck) = stop_dma(&devs);
+    if again > 0 { log(format!("[warn] DMA: {} device(s) had access to memory again before their drivers started; stopped", again)); }
+    if !stuck.is_empty() && !crate::iommu::active() { log(format!("[warn] DMA: no IOMMU keeps {} from memory", stuck.join(", "))); }
     log(format!("[ ok ] PCI: {} functions on {} buses", devs.len(), {
         let mut b: Vec<u8> = devs.iter().map(|d| d.bus).collect(); b.dedup(); b.len() }));
     let mut hw = Hw { pci: Vec::new(), acpi, usb: Vec::new(), bays: Vec::new(), bmc: None, nic: None, net_log: Vec::new(), drives: Vec::new(), audio: Vec::new(), hda: None, gpu: Vec::new() };
