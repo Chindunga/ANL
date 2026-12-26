@@ -189,6 +189,19 @@ pub fn format_users(a: &[Account]) -> String {
     s
 }
 
+/// The accounts of a file that is whole: every line is an account, no name or number is there twice, and there is an administrator.
+pub fn parse_whole(body: &str) -> Option<Vec<Account>> {
+    let all = parse_users(body);
+    let good = all.iter().any(|a| a.uid == 0 && a.admin && a.name == "admin" && a.home == "/root")
+        && all.len() == body.lines().count()
+        && all.iter().enumerate().all(|(i, a)| {
+            a.uid < 65534 && (a.uid == 0 || a.name != "admin")
+                && !a.name.is_empty() && a.name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                && !all[..i].iter().any(|b| a.uid == b.uid || a.name == b.name)
+        });
+    good.then_some(all)
+}
+
 pub fn parse_users(t: &str) -> Vec<Account> {
     t.lines().filter_map(|l| {
         let p: Vec<&str> = l.split(':').collect();

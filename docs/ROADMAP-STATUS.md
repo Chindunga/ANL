@@ -965,7 +965,8 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   (`aurafs/src/repair.rs`). The system disk does it by itself at the start, gives homes, system folders and the accounts
   their owners back, and tells an administrator (`aush/src/mended.rs`). `owner` gives a file to somebody. Host tests:
   12 chosen kinds of damage and 40,000 random ones, after which no account may read more than before and all that was not
-  damaged is as it was. QEMU: `mend`. Open: a second copy of the list of accounts, and checksums of what is in files.
+  damaged is as it was. QEMU: `mend`. The list of accounts, without which nobody could sign in, has a copy with a digest
+  now. Open: checksums of what is in files.
 - **The name on the network (2026-12-25).** `discoverable` is a setting of configd's, off at first. With it on, the
   kernel gives netd the name (`OP_NAME`) and opens UDP port 5353 in the firewall. netd tells the DHCP server and keeps
   `<name>.local` with `netproto::mdns` (10 host tests, one with several machines on one link; the `dns` fuzz target).

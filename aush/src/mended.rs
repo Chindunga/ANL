@@ -13,21 +13,21 @@ const OWN: [&str; 7] = ["/bin/", "/etc/", "/var/", "/System/", "/Library/", "/bo
 /// A report that has become longer than this begins anew.
 const LOG_MAX: u64 = 256 << 10;
 
-/// To be called after each repair of the system disk. `lines`: what it said. `when`: date, time and how it came to it.
+/// To be called after each repair of the system disk. `lines`: what it said; what is done here is added. `when`: date, time and how it came to it.
 /// `tell`: an administrator has yet to hear of it. Answers whether files of the system are among what lost its rights: the
 /// next start writes those anew.
-pub fn settle<D: BlockDevice>(fs: &mut AuraFs<D>, lines: &[String], when: &str, tell: bool) -> Result<bool, FsError> {
+pub fn settle<D: BlockDevice>(fs: &mut AuraFs<D>, lines: &mut Vec<String>, when: &str, tell: bool) -> Result<bool, FsError> {
     let k = Cred::KERNEL;
     let given = fs.take_given();
     let mut anew = false;
     if !given.is_empty() {
-        let back = |fs: &mut AuraFs<D>, p: &str, kind: NodeKind, owner: u32, s: Sphere| if fs.stat(&k, p).is_ok_and(|n| n.kind == kind && given.contains(&n.ino)) {
-            let _ = fs.set_sphere(&k, p, s).and_then(|()| fs.chown(&k, p, owner));
+        let mut back = |fs: &mut AuraFs<D>, p: &str, kind: NodeKind, owner: u32, s: Sphere| if fs.stat(&k, p).is_ok_and(|n| n.kind == kind && given.contains(&n.ino)) {
+            // (In this order: a private file of the administrator would be encrypted.)
+            let r = fs.chown(&k, p, owner).and_then(|()| fs.set_sphere(&k, p, s));
+            lines.push(match r { Ok(()) => format!("{p}: whose it is was known all the same; given back"), Err(e) => format!("NOT REPAIRED: {p} could not be given back ({})", e.as_str()) });
         };
         for (p, s) in seed::folders() { back(fs, &p, NodeKind::Dir, 0, s); }
-        if let Ok(b) = fs.read_file(&k, seed::USERS) {
-            for a in users::parse_users(&String::from_utf8_lossy(&b)) { back(fs, &a.home, NodeKind::Dir, a.uid, Sphere::Private); }
-        }
+        for (home, uid) in homes(fs) { back(fs, &home, NodeKind::Dir, uid, Sphere::Private); }
         // Files where the system keeps its own are the system's. (The administrator's would be encrypted when that person next
         // signs in, and the system could not read its settings at the start.) Whether everybody could read one is lost, and
         // what is in it may be from elsewhere: only the administrator sees it.
@@ -40,7 +40,7 @@ pub fn settle<D: BlockDevice>(fs: &mut AuraFs<D>, lines: &[String], when: &str, 
     }
     if lines.is_empty() { fs.sync()?; return Ok(anew); }
     let mut body = format!("{}\n", when);
-    for l in lines { body.push_str("  "); body.push_str(l); body.push('\n'); }
+    for l in lines.iter() { body.push_str("  "); body.push_str(l); body.push('\n'); }
     match fs.stat(&k, LOG) {
         // Not one that somebody else may read.
         Ok(n) if n.kind == NodeKind::File && n.sphere == Sphere::Private && n.owner == aurafs::SYSTEM_UID => fs.write_file(&k, LOG, body.as_bytes(), n.size < LOG_MAX)?,
@@ -51,6 +51,65 @@ pub fn settle<D: BlockDevice>(fs: &mut AuraFs<D>, lines: &[String], when: &str, 
     if tell { let _ = fs.xattr_set(&k, LOG, NEWS, Some(b"1")); }
     fs.sync()?;
     Ok(anew)
+}
+
+/// A second list of accounts: without the first nobody can sign in. Its first line has when the first list was written, and
+/// the digest of what follows.
+pub const COPY: &str = "/etc/aura/users.copy";
+const COPY_HEAD: &str = "aurora-accounts-copy-v1 ";
+
+/// Writes a file that only the system and the administrator read.
+pub(crate) fn put_own<D: BlockDevice>(fs: &mut AuraFs<D>, path: &str, body: &[u8]) -> Result<(), FsError> {
+    let k = Cred::KERNEL;
+    match fs.stat(&k, path) {
+        Ok(n) if n.kind == NodeKind::File && n.sphere == Sphere::Private && n.owner == aurafs::SYSTEM_UID => return fs.write_file(&k, path, body, false),
+        Ok(n) if n.kind == NodeKind::File => fs.remove(&k, path)?,
+        _ => {}
+    }
+    fs.provision_file(path, aurafs::SYSTEM_UID, Sphere::Private, NodeKind::File, body)
+}
+
+/// Writes the copy of the list of accounts, `body`, that was just written.
+pub fn copy_accounts<D: BlockDevice>(fs: &mut AuraFs<D>, body: &str) -> Result<(), FsError> {
+    let at = fs.stat(&Cred::KERNEL, seed::USERS)?.mtime;
+    let text = zeroize::Zeroizing::new(format!("{}{} {}\n{}", COPY_HEAD, at, aurora_crypto::hex(&Sha256::digest(body.as_bytes())), body));
+    put_own(fs, COPY, text.as_bytes())
+}
+/// What the copy says, if it is whole: when the list was written, and the list.
+fn copy<D: BlockDevice>(fs: &mut AuraFs<D>) -> Option<(u64, String)> {
+    let n = fs.stat(&Cred::KERNEL, COPY).ok()?;
+    if n.kind != NodeKind::File || n.sphere != Sphere::Private || n.owner != aurafs::SYSTEM_UID { return None; }
+    let text = String::from_utf8(fs.read_file(&Cred::KERNEL, COPY).ok()?).ok()?;
+    let (head, body) = text.split_once('\n')?;
+    let (at, sum) = head.strip_prefix(COPY_HEAD)?.split_once(' ')?;
+    if aurora_crypto::hex(&Sha256::digest(body.as_bytes())) != sum { return None; }
+    users::parse_whole(body)?;
+    Some((at.parse().ok()?, String::from(body)))
+}
+
+/// Looks whether the list of accounts and its copy are whole, and renews one from the other. Answers whether the copy had to
+/// serve. A list that says something else than its copy was written after it, unless both are from the same time: then the
+/// disk gave back something else than was written.
+fn look_after_accounts<D: BlockDevice>(fs: &mut AuraFs<D>) -> Result<bool, FsError> {
+    let k = Cred::KERNEL;
+    let list = fs.read_file(&k, seed::USERS).ok().and_then(|b| String::from_utf8(b).ok());
+    let written = fs.stat(&k, seed::USERS).map_or(0, |n| n.mtime);
+    // Before the first account there is nothing to copy; and nothing that was before may let somebody set the machine up again.
+    if list.as_deref().is_some_and(|l| PendingEnrollment::parse(l).is_some()) { return Ok(false); }
+    let whole = list.filter(|l| users::parse_whole(l).is_some());
+    match (whole, copy(fs)) {
+        (Some(l), Some((_, c))) if l == c => Ok(false),
+        (Some(_), Some((at, c))) if at == written => { put_own(fs, seed::USERS, c.as_bytes())?; copy_accounts(fs, &c)?; Ok(true) }
+        (Some(l), _) => copy_accounts(fs, &l).map(|()| false),
+        (None, Some((_, c))) => { put_own(fs, seed::USERS, c.as_bytes())?; copy_accounts(fs, &c)?; Ok(true) }
+        (None, None) => Ok(false),
+    }
+}
+
+/// The homes of all accounts, and whose they are.
+fn homes<D: BlockDevice>(fs: &mut AuraFs<D>) -> Vec<(String, u32)> {
+    let list = fs.read_file(&Cred::KERNEL, seed::USERS).ok().and_then(|b| users::parse_whole(&String::from_utf8_lossy(&b)));
+    list.or_else(|| copy(fs).and_then(|(_, c)| users::parse_whole(&c))).unwrap_or_default().into_iter().map(|a| (a.home, a.uid)).collect()
 }
 
 /// What [`at_start`] saw and did. Nothing in it names a file.
@@ -69,23 +128,30 @@ pub fn at_start<D: BlockDevice>(fs: &mut AuraFs<D>, when: &str) -> Start {
     let k = Cred::KERNEL;
     let mut out = Start { said: fs.found().to_vec(), ..Start::default() };
     let failing = fs.unreadable() > 0;
-    let users = fs.read_file(&k, seed::USERS);
     let mut need: Vec<String> = seed::folders().map(|f| f.0).collect();
-    if let Ok(b) = &users { need.extend(users::parse_users(&String::from_utf8_lossy(b)).into_iter().map(|a| a.home)); }
+    need.extend(homes(fs).into_iter().map(|h| h.0));
     // One that is not there is made (`ensure_layout`), but the accounts and the folders of a new disk always are.
-    let gone = need.iter().filter(|p| fs.list(&k, p).is_err_and(|e| e != FsError::NotFound || seed::always(p))).count() + users.is_err() as usize;
+    let gone = need.iter().filter(|p| fs.list(&k, p).is_err_and(|e| e != FsError::NotFound || seed::always(p))).count() + fs.read_file(&k, seed::USERS).is_err() as usize;
     if gone > 0 { out.said.push(format!("{gone} of the folders and files that the system needs cannot be read")); }
-    if gone == 0 && (failing || fs.hurt() == 0) { out.failing = failing; return out; }
-    match fs.repair(&k) {
-        Ok(lines) => {
-            out.repairs = lines.len();
-            let not = lines.iter().filter(|l| l.starts_with("NOT REPAIRED")).count();
-            out.said.push(format!("repaired: {} line(s) in {}{}", lines.len(), LOG, if not > 0 { format!(", {not} of them could not be") } else { String::new() }));
-            if let Err(e) = settle(fs, &lines, when, true) { out.said.push(format!("{} could not be written: {}", LOG, e.as_str())); }
+    let mut lines = Vec::new();
+    if gone > 0 || (!failing && fs.hurt() > 0) {
+        match fs.repair(&k) { Ok(l) => lines = l, Err(e) => out.said.push(format!("the repair stopped: {}", e.as_str())) }
+    }
+    match look_after_accounts(fs) {
+        Ok(true) => {
+            out.said.push(String::from("the list of accounts was damaged; its copy is in use"));
+            lines.push(format!("{}: it was damaged; made anew from its copy", seed::USERS));
         }
-        Err(e) => out.said.push(format!("the repair stopped: {}", e.as_str())),
+        Ok(false) => {}
+        // (A full disk; the list itself is whole.)
+        Err(e) => out.said.push(format!("the list of accounts could not be copied: {}", e.as_str())),
     }
     out.failing = fs.unreadable() > 0;
+    if lines.is_empty() { return out; }
+    if let Err(e) = settle(fs, &mut lines, when, true) { out.said.push(format!("{} could not be written: {}", LOG, e.as_str())); }
+    out.repairs = lines.len();
+    let not = lines.iter().filter(|l| l.starts_with("NOT REPAIRED")).count();
+    out.said.push(format!("repaired: {} line(s) in {}{}", lines.len(), LOG, if not > 0 { format!(", {not} of them could not be") } else { String::new() }));
     out
 }
 
@@ -165,6 +231,7 @@ mod tests {
             assert!(s.said.iter().all(|l| !l.contains("alice") && !l.contains("users")), "{s:?}");
             assert!(news(&mut fs));
             // Everything is whose it was, and nobody reads more than before.
+            assert!(harmed == [seed::USERS] || s.repairs > harmed.len(), "it says what it gave back: {s:?}");
             for (p, owner, sphere) in [(seed::USERS, aurafs::SYSTEM_UID, Sphere::Private), ("/etc", 0, Sphere::System), ("/etc/aura", 0, Sphere::System), ("/home", 0, Sphere::System), ("/home/alice", 1000, Sphere::Private)] {
                 let n = fs.stat(&Cred::KERNEL, p).unwrap();
                 assert_eq!((n.owner, n.sphere), (owner, sphere), "{harmed:?}: {p}");
@@ -213,14 +280,23 @@ mod tests {
         let t = text(&s.exec("check"));
         assert!(t.contains("only the admin sees where") && !t.contains("/bin") && !t.contains("diary") && !t.contains("bob"), "{t}");
         assert!(text(&s.exec("check repair")).contains("only the admin"));
-        let mut s = Session::new(s.fs.root, MockHost, "admin");
-        s.strict_surface = false;
+        // (With the administrator's key at hand, as in a session.)
+        let mut s = Session::new_locked(mount(harm(s.fs.root.into_device().into_bytes(), &[seed::USERS])), MockHost);
+        assert!(s.accounts.is_empty());
+        s.accounts = users::parse_whole(&String::from_utf8(mount(disk()).read_file(&Cred::KERNEL, seed::USERS).unwrap()).unwrap()).unwrap();
+        for u in [0, 1000, 1001] { s.fs.root.require_encryption(u); }
+        (s.strict_surface, s.fixtures) = (false, true);
+        Provider::sign_in(&mut s, "admin", "0000").unwrap();
         let t = text(&s.exec("check"));
         assert!(t.contains("/bin/tool") && t.contains("/home/bob/diary.txt"), "{t}");
         let t = text(&s.exec("check repair"));
         assert!(t.contains("/bin/tool") && t.contains("restart the computer") && !t.contains("NOT REPAIRED"), "{t}");
         assert!(text(&s.exec("check")).contains("clean: no errors") && text(&s.exec("check repair")).contains("/: nothing to repair"));
         assert!(text(&s.exec("read /var/log/repair.log")).contains("check repair\n  /"));
+        for p in ["/bin/tool", seed::USERS] {
+            let n = s.fs.root.stat(&Cred::KERNEL, p).unwrap();
+            assert_eq!((n.owner, n.sphere, s.fs.root.read_raw(&Cred::KERNEL, p).unwrap().0), (aurafs::SYSTEM_UID, Sphere::Private, false), "{p}");
+        }
     }
 
     #[test]
@@ -251,5 +327,106 @@ mod tests {
         let was = s.fs.root.read_raw(&Cred::KERNEL, "/home/alice/one.txt").unwrap();
         assert_eq!(s.fs.give(&Cred::KERNEL, "/home/alice/one.txt", 1001), Err(FsError::Locked));
         assert_eq!((s.fs.root.read_raw(&Cred::KERNEL, "/home/alice/one.txt").unwrap(), s.fs.stat(&Cred::KERNEL, "/home/alice/one.txt").unwrap().owner), (was, 1000));
+    }
+
+    #[test]
+    fn the_list_of_accounts_has_a_copy() {
+        let k = Cred::KERNEL;
+        let body = |fs: &mut AuraFs<RamDisk>, p: &str| fs.read_file(&k, p).map(|b| String::from_utf8(b).unwrap());
+        // The first start after an update makes it, and nobody is told of that.
+        let mut fs = mount(disk());
+        assert!(at_start(&mut fs, "now").said.is_empty() && !news(&mut fs));
+        let list = body(&mut fs, seed::USERS).unwrap();
+        assert!(body(&mut fs, COPY).unwrap().ends_with(&list));
+        let n = fs.stat(&k, COPY).unwrap();
+        assert_eq!((n.owner, n.sphere), (aurafs::SYSTEM_UID, Sphere::Private));
+        assert_eq!(fs.read_file(&ALICE, COPY), Err(FsError::Denied));
+        let good = fs.into_device().into_bytes();
+
+        // Where the list's text is on the disk.
+        let at_disk = |d: &[u8]| { let line = list.lines().next().unwrap().as_bytes(); let all: Vec<usize> = (0..d.len() - line.len()).step_by(aurafs::BLOCK).filter(|&i| d[i..].starts_with(line)).collect(); all };
+        let restored = |mut fs: AuraFs<RamDisk>, what: &str| {
+            let s = at_start(&mut fs, "now");
+            assert!(s.said.iter().any(|l| l.contains("its copy is in use")) && s.repairs >= 1, "{what}: {s:?}");
+            assert_eq!(body(&mut fs, seed::USERS).unwrap(), list, "{what}");
+            assert_eq!((fs.stat(&k, seed::USERS).unwrap().owner, fs.stat(&k, seed::USERS).unwrap().sphere), (aurafs::SYSTEM_UID, Sphere::Private));
+            assert!(news(&mut fs) && body(&mut fs, LOG).unwrap().contains("made anew from its copy"));
+            let mut fs = mount(fs.into_device().into_bytes());
+            assert!(at_start(&mut fs, "later").said.is_empty(), "{what}");
+            let mut s = Session::new_locked(fs, MockHost);
+            Provider::sign_in(&mut s, "alice", "1111").unwrap();
+        };
+        // One wrong letter in it, which only the copy tells.
+        let mut d = good.clone();
+        for at in at_disk(&d) { let i = at + list.find("$").unwrap() + 40; d[i] = if d[i] == b'a' { b'b' } else { b'a' }; }
+        restored(mount(d), "a wrong letter");
+        // The whole block gone, or the record, or the entry.
+        let mut d = good.clone();
+        for at in at_disk(&d) { d[at..at + aurafs::BLOCK].fill(0xEE); }
+        restored(mount(d), "a block");
+        let ino = mount(good.clone()).stat(&k, seed::USERS).unwrap().ino;
+        let mut d = good.clone();
+        let at = u32::from_le_bytes(d[36..40].try_into().unwrap()) as usize * aurafs::BLOCK + ino as usize * 128;
+        d[at..at + 128].fill(0x5A);
+        restored(mount(d), "the record");
+        let mut fs = mount(good.clone());
+        fs.remove(&k, seed::USERS).unwrap();
+        restored(fs, "the entry");
+
+        // A list that was written after the copy is the one that counts, and so is one whose copy is damaged.
+        let newer = list.replace(":bob:", ":rob:");
+        let mut fs = mount(good.clone());
+        fs.set_clock(500);
+        fs.write_file(&k, seed::USERS, newer.as_bytes(), false).unwrap();
+        assert!(at_start(&mut fs, "now").said.is_empty());
+        assert_eq!(body(&mut fs, seed::USERS).unwrap(), newer);
+        assert!(body(&mut fs, COPY).unwrap().ends_with(&newer));
+        let mut fs = mount(good.clone());
+        let mut c = body(&mut fs, COPY).unwrap().replace(":alice:", ":malic:");
+        fs.write_file(&k, COPY, c.as_bytes(), false).unwrap();
+        assert!(at_start(&mut fs, "now").said.is_empty() && body(&mut fs, COPY).unwrap().ends_with(&list) && body(&mut fs, seed::USERS).unwrap() == list);
+        // Neither one that is damaged itself nor one that somebody else could have written serves for a list that is gone.
+        for other in [false, true] {
+            let mut fs = mount(good.clone());
+            fs.remove(&k, seed::USERS).unwrap();
+            if other { c = body(&mut fs, COPY).unwrap(); fs.remove(&k, COPY).unwrap(); fs.provision_file(COPY, 1000, Sphere::Private, NodeKind::File, c.as_bytes()).unwrap(); }
+            else { fs.write_file(&k, COPY, c.as_bytes(), false).unwrap(); }
+            at_start(&mut fs, "now");
+            assert!(fs.stat(&k, seed::USERS).is_err() && Session::new_locked(fs, MockHost).accounts.is_empty());
+        }
+        // A list that is lost while the computer runs is written anew from what is known there, and nobody else can read it.
+        let mut s = Session::new_locked(mount(good.clone()), MockHost);
+        (s.strict_surface, s.fixtures) = (false, true);
+        Provider::sign_in(&mut s, "admin", "0000").unwrap();
+        for lost in [false, true] {
+            if lost { s.fs.root.remove(&k, seed::USERS).unwrap(); } else { s.fs.root.write_file(&k, seed::USERS, b"noise", false).unwrap(); }
+            s.fs.root.remove(&k, COPY).unwrap();
+            // (Something else for the repair to do.)
+            let mut d = s.fs.root.device().data.clone();
+            d = harm(d, &["/home/alice/todo.txt"]);
+            let mut fs = mount(d);
+            for (u, key) in [(0, [1; 32])] { fs.unlock(u, key); }
+            s.fs.root = fs;
+            let t = text(&s.exec("check repair"));
+            assert!(t.contains("written anew"), "{t}");
+            assert_eq!(body(&mut s.fs.root, seed::USERS).unwrap(), format_users(&s.accounts));
+            assert!(body(&mut s.fs.root, COPY).is_ok() && s.fs.root.read_file(&ALICE, seed::USERS) == Err(FsError::Denied));
+        }
+        // Every change of the accounts renews it.
+        let mut s = Session::new_locked(mount(good), MockHost);
+        (s.strict_surface, s.fixtures) = (false, true);
+        Provider::sign_in(&mut s, "alice", "1111").unwrap();
+        s.exec("repin 1111 4321");
+        let now = body(&mut s.fs.root, seed::USERS).unwrap();
+        assert!(now != list && body(&mut s.fs.root, COPY).unwrap().ends_with(&now));
+    }
+
+    #[test]
+    fn a_machine_that_is_not_set_up_has_no_copy_of_its_code() {
+        let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
+        seed::populate(&mut fs, PendingEnrollment::from_verifiers([7; 32], None)).unwrap();
+        assert!(at_start(&mut fs, "now").said.is_empty());
+        assert!(fs.stat(&Cred::KERNEL, COPY).is_err());
+        assert!(!Session::new_locked(fs, MockHost).enrollment.is_none());
     }
 }

@@ -606,6 +606,8 @@ Shell commands (repair, trim and the encrypted-disk commands need the admin):
     system's own files are written anew at the next start.
   - The administrator gives other files back with `owner <path> <user>`. An encrypted file needs the keys of both.
   - What was done is in `/var/log/repair.log`, which only the administrator reads. `check` says to others how many problems there are, not where.
+- **The list of accounts has a copy**, `/etc/aura/users.copy`, with a digest of its own; both are the system's, and only it and
+  the administrator read them. At the start, a list that is lost, or that says something else than a copy from the same time, is made anew from it.
 - **The system disk repairs itself at the start** when files on it are damaged, before anybody signs in. The kernel's log says
   how much was done, without names; an administrator is told by a notice after signing in. If parts of the disk's tables cannot be read, the disk
   is failing: it is repaired only if the accounts or a folder of the system would be missing, and the administrator is told
@@ -675,7 +677,7 @@ Tested in QEMU:
   - a damaged FAT32 volume found by `check` and fixed by `check repair`, after which `fsck.fat` finds nothing;
   - an exFAT stick written, pulled out, damaged on the host, put in again and repaired: its files read as before, and `fsck.exfat` finds nothing;
   - the same with ext4: read-only until the repair, written after it, and `e2fsck` finds nothing.
-- `mend`: damaged records of the accounts, a home, a system folder, a program and a shared file on the system disk, and one on a data disk. The machine repairs its own disk at the start, everybody signs in, only the administrator is told, `check repair` repairs the data disk, and a third start finds nothing.
+- `mend`: damaged records of the accounts, a home, a system folder, a program and a shared file on the system disk, and one on a data disk. The machine repairs its own disk at the start, everybody signs in, only the administrator is told, `check repair` repairs the data disk. Then the list of accounts is damaged beyond repair, and its copy serves. A fourth start finds nothing.
 - `sasbay`: a disk on QEMU's MegaRAID SAS controller was served at boot. Another disk was plugged in twice with `device_add scsi-hd`: devd chose `sas-disk` each time and the disk was mounted and written. It was ejected and pulled in one round, and pulled while still mounted in the other. The files were on the images afterwards, and `fsck.fat` was clean. Then a MegaRAID card was put into a PCIe hot-plug slot, with a disk added to it after
 it came up (`sasb4`, mounted and written), and ejected with its disk. An AHCI card followed in the same slot
 and was ejected.

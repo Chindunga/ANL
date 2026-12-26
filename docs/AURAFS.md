@@ -466,6 +466,8 @@ owners. `/public` and `/tmp` are Public, and system folders are System.
 `/etc/aura/users` holds either the first-boot pending verifier or enrolled
 accounts as `uid:name:role:pinhash:home:vault` (older accounts may lack a
 vault). See [administrator enrollment](ENROLLMENT.md) for provisioning.
+Enrolled accounts are also in `/etc/aura/users.copy`: a line with the time the list was written and its SHA-256, then the
+list. It serves when the list is damaged (`aush/src/mended.rs`). A pending verifier is not copied.
 `/var/log/boot.log` gets one line appended on every boot.
 
 ## Tools

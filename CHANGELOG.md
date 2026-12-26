@@ -12,6 +12,7 @@
 - `check repair` repairs ext4 disks too: superblock and group list from their copies, the journal, damaged files and folders, blocks that two files share, and lost files, which come to `lost+found`. A disk with such damage can be opened and read now; it is written again after the repair. `check` finds much more on ext2, ext3 and ext4 than before.
 - AuraFS disks, also the system disk: one damaged entry in the disk's tables no longer keeps the whole disk from being opened. Only the damaged file or folder is unusable until the repair, which keeps all that can still be read. In all earlier versions such a computer did not find its system disk any more.
 - The system disk repairs itself when the computer starts and finds damage. An administrator is told after signing in; what was done is in `/var/log/repair.log`, which only administrators can read. If the disk itself is failing, that is said too, with the advice to make a backup.
+- The list of accounts is kept twice. One damaged block no longer locks everybody out.
 - After a repair, files whose owner cannot be told belong to the administrator and are private. The new command `owner <file> <user>` (also `chown`) gives them back.
 - `check` names damaged files only to administrators. Others see how many there are.
 - `check repair` could say that all was well on an AuraFS disk when it was not. A damaged folder on such a disk could lead into another folder's files, or round in circles.

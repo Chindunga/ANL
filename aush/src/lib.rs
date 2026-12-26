@@ -40,7 +40,7 @@ pub const DIAG_SECTIONS: &[&str] = &[
     "sessions", "ipc", "net", "power status", "pkg history 20", "look /var/log/crash", "log",
 ];
 use udsp::{Index, Kind, User, Visibility};
-use users::{format_users, parse_users, Account};
+use users::{format_users, Account};
 use seed::PendingEnrollment;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -328,18 +328,11 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         enrollment = Some(pending);
                     }
                 } else {
-                    let parsed = parse_users(body);
-                    let valid = parsed.iter().any(|a| a.uid == 0 && a.admin && a.name == "admin" && a.home == "/root")
-                        && parsed.len() == body.lines().count()
-                        && parsed.iter().enumerate().all(|(i, a)| {
-                            a.uid < 65534 && (a.uid == 0 || a.name != "admin")
-                                && !a.name.is_empty() && a.name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                                && !parsed[..i].iter().any(|b| a.uid == b.uid || a.name == b.name)
-                        });
-                    if valid && st.kind == NodeKind::File && st.sphere == Sphere::Private
+                    let parsed = users::parse_whole(body);
+                    if parsed.is_some() && st.kind == NodeKind::File && st.sphere == Sphere::Private
                         && (st.owner == aurafs::SYSTEM_UID || (st.owner == aurafs::ADMIN_UID
                             && fs.chown(&Cred::KERNEL, seed::USERS, aurafs::SYSTEM_UID).is_ok())) {
-                        accounts = parsed;
+                        accounts = parsed.unwrap_or_default();
                     }
                 }
             }
@@ -439,6 +432,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         self.fs.write_file(&Cred::KERNEL, seed::USERS, body.as_bytes(), false)
             .and_then(|_| self.fs.sync())
             .map_err(|_| String::from("Could not save setup; restart and check the disk"))?;
+        let _ = mended::copy_accounts(&mut self.fs.root, &body);
         self.fs.require_encryption(0);
         self.accounts.push(admin);
         self.fails = 0;
@@ -895,7 +889,11 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 
     fn save_accounts(&mut self) -> Result<(), FsError> {
         let body = format_users(&self.accounts);
-        self.fs.write_file(&Cred::KERNEL, seed::USERS, body.as_bytes(), false)
+        // (Never as a file that takes its folder's rights, should it be gone.)
+        mended::put_own(&mut self.fs.root, seed::USERS, body.as_bytes())?;
+        // The disk may have no room for the copy; it is made at the next start then.
+        let _ = mended::copy_accounts(&mut self.fs.root, &body);
+        Ok(())
     }
 
     /// Runs one command line.
@@ -2069,6 +2067,10 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 // What was done names other people's files: all of it is kept where only the administrator reads it.
                 if let Ok(lines) = &mut res {
                     let when = format!("{}  check repair", self.host.clock_text());
+                    // The accounts are still known here, whatever became of the list on the disk.
+                    if !lines.is_empty() && !self.accounts.is_empty() && self.fs.root.read_file(&Cred::KERNEL, seed::USERS).ok().as_deref() != Some(format_users(&self.accounts).as_bytes()) {
+                        lines.push(match self.save_accounts() { Ok(()) => format!("{}: it was damaged; written anew", seed::USERS), Err(e) => format!("NOT REPAIRED: {} could not be written ({})", seed::USERS, e.as_str()) });
+                    }
                     match mended::settle(&mut self.fs.root, lines, &when, false) {
                         Ok(anew) => {
                             (full, restart) = (lines.len() > SHOWN, anew);

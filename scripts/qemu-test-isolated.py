@@ -291,6 +291,28 @@ def secure_boot_smoke():
             q.quit()
 
 
+def misread_code(readings, digest):
+    """The code of 32 hex digits with this digest that is at most two characters away from one of `readings`, or None.
+    One code in eight has a digit that tesseract reads wrongly, twice or not at all."""
+    import hashlib
+    def near(t):
+        for i in range(len(t) + 1):
+            if i < len(t): yield t[:i] + t[i + 1:]
+            for c in "0123456789abcdef":
+                yield t[:i] + c + t[i:]
+                if i < len(t): yield t[:i] + c + t[i + 1:]
+    tried = set()
+    for edits in (1, 2):
+        for r in sorted(readings):
+            if abs(len(r) - 32) > edits: continue
+            for once in near(r):
+                for t in (once,) if edits == 1 else near(once):
+                    if len(t) != 32 or (edits == 1 and t in tried): continue
+                    if edits == 1: tried.add(t)
+                    if hashlib.sha256(t.encode()).hexdigest() == digest: return t
+    return None
+
+
 def account_smoke():
     import glob, hashlib, pathlib, stat, tempfile
     if os.environ.get("RUN_BUILD", "1") == "1":
@@ -376,7 +398,7 @@ def account_smoke():
         assert len(record) == 3 and record[0] == "aurora-enrollment-v2"
         assert record[1] != verifier.hex() and record[2] == recovery_verifier.hex()
         width, height = map(int, subprocess.check_output(["identify", "-format", "%w %h", shot + "0"]).split())
-        replacement = None
+        replacement, readings = None, set()
         for i, threshold in [(i, t) for i in range(4) for t in ("38%", "53%", "65%")]:
             crop = subprocess.check_output(["convert", f"{shot}{i}", "-crop", f"510x36+{width // 2 - 255}+{height // 2 + 116}",
                                             "+repage", "-colorspace", "gray", "-negate", "-resize", "300%",
@@ -385,11 +407,13 @@ def account_smoke():
                 guess = subprocess.check_output(["tesseract", "stdin", "stdout", "--psm", psm,
                                                  "-c", "tessedit_char_whitelist=0123456789abcdef"],
                                                 input=crop, stderr=subprocess.DEVNULL).strip()
+                readings.add(guess.decode("ascii"))
                 if len(guess) == 32 and hashlib.sha256(guess).hexdigest() == record[1]:
                     replacement = guess.decode("ascii")
                     break
             if replacement is not None:
                 break
+        replacement = replacement or misread_code(readings, record[1])
         assert replacement is not None, "the replacement could not be verified from the framebuffer"
     print("Setup reset persisted a replacement verified from the QEMU display")
 
@@ -5527,8 +5551,23 @@ def mend_smoke():
         q.run("sync")
     finally:
         q.quit()
-    # Nothing is left to do, and nobody is told again.
+    # The list of accounts itself is lost: its copy serves. The administrator is told of that too.
+    harm(disk, "/etc/aura/users", at=(40, 41, 5))
     q = Qemu("mend-3", DISK=disk, NVME=data)
+    try:
+        require(r"\[warn\] aurafs: the list of accounts was damaged; its copy is in use", 0, 240)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("read ~/todo.txt", r"out: [^\n]*review")
+        n = q.mark(); q.run("become admin 0000", r"signed in as admin")
+        require(r"aurafs: the administrator was told of damage on the system disk", n, 20)
+        q.run("sync")
+    finally:
+        q.quit()
+    # Nothing is left to do, and nobody is told again.
+    q = Qemu("mend-4", DISK=disk, NVME=data)
     try:
         require(r"frame: [^\n]*locked=true", 0, 240)
         if re.search(r"\[warn\] aurafs:|AuraFS: \d+ file", log()): failures.append("mend: the disks are still damaged at the next start")
