@@ -25,13 +25,13 @@ jobs:
   host-tests:
     name: Host workspace tests
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Check out source
         uses: actions/checkout@v4
       - name: Install media test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          bash scripts/ci-packages.sh ffmpeg
       - name: Install Rust nightly
         uses: dtolnay/rust-toolchain@master
         with:
@@ -56,6 +56,7 @@ jobs:
   lint:
     name: Clippy correctness lints
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -80,6 +81,7 @@ jobs:
   audit:
     name: Dependency advisories
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -145,6 +147,7 @@ jobs:
   docs:
     name: Documentation references
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Check out source
         uses: actions/checkout@v4

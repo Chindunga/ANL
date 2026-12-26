@@ -40,8 +40,7 @@ jobs:
 
       - name: Install image tools and QEMU build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y dosfstools mtools fdisk ovmf swtpm sbsigntool python3-pil python3-cryptography imagemagick \
+          bash scripts/ci-packages.sh dosfstools mtools fdisk ovmf swtpm sbsigntool python3-pil python3-cryptography imagemagick \
             ninja-build libglib2.0-dev libpixman-1-dev libslirp-dev libfdt-dev zlib1g-dev flex bison python3-venv pkg-config \
             libvirglrenderer-dev libepoxy-dev libgbm-dev libegl-dev libdrm-dev libgl1-mesa-dri libegl-mesa0
 
@@ -180,8 +179,7 @@ jobs:
 
       - name: Install image tools and QEMU build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y dosfstools mtools fdisk ovmf swtpm sbsigntool python3-pil python3-cryptography imagemagick \
+          bash scripts/ci-packages.sh dosfstools mtools fdisk ovmf swtpm sbsigntool python3-pil python3-cryptography imagemagick \
             ninja-build libglib2.0-dev libpixman-1-dev libslirp-dev libfdt-dev zlib1g-dev flex bison python3-venv pkg-config \
             libvirglrenderer-dev libepoxy-dev libgbm-dev libegl-dev libdrm-dev libgl1-mesa-dri libegl-mesa0
 

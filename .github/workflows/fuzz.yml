@@ -50,8 +50,7 @@ jobs:
 
       - name: Install tools
         run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y dosfstools mtools fdisk e2fsprogs ffmpeg ovmf qemu-system-x86
+          bash scripts/ci-packages.sh dosfstools mtools fdisk e2fsprogs ffmpeg ovmf qemu-system-x86
 
       - name: Install Rust nightly
         uses: dtolnay/rust-toolchain@master
