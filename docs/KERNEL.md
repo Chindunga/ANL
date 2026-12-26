@@ -703,19 +703,22 @@ and was ejected.
 
 **The store** (`vfs/src/backup.rs`) is a folder `/Aurora Backups/<label>-<serial>` on any writable disk Aurora mounts (FAT, exFAT, ext, AuraFS).
 - `key` holds a random master key, sealed with a key from the passphrase (Argon2id). The passphrase alone opens the store on another machine.
-- Each file's contents are an object under `objects/xx/<id>`, sealed with AES-GCM. The id is a keyed SHA-256 of the contents, so equal files are stored once and the names show nothing.
-- Each snapshot is one sealed manifest under `snapshots/`: path, owner, sphere, size, time and object id of every file and folder.
+- Each file's contents are an object under `objects/xx/<id>`, sealed with XChaCha20-Poly1305. The id is a keyed SHA-256 of the contents, so equal files are stored once and the names show nothing.
+- A file over 1 MiB is kept in pieces of 1 MiB, each an object, with one more object that lists them. Of a long file that changed, only the pieces that differ are stored, and no file is too long (since 2026-12-26; 32 MiB before, 24 MiB on disks of other systems).
+- Each snapshot is one sealed manifest under `snapshots/`: path, owner, sphere, size, time and object id of every file and folder, and the access list, labels and tags of those that have some. Earlier versions of AuroraOS refuse a snapshot that has any of the last three or a long file.
 - A run reads only files whose size, time, owner or sphere changed, plus files changed within two minutes of the last snapshot (file times move once a minute). Objects are written before the manifest, so a run cut short leaves no snapshot.
 - Thinning after each run keeps every snapshot of the last day, one a day for a month, then one a week; objects no snapshot names are removed.
 - `/tmp`, `/var/swap`, `/var/cache`, `/bin`, `/System` and `/lost+found` are skipped.
 
 **The key at boot.** The settings live in `/etc/aura/backup` with the master key sealed to the admin's escrow public key. The key opens when the admin signs in. After that the main loop runs a backup whenever one is due and the disk is connected, and logs a line such as `[ ok ] backup: … 2 new, 26 unchanged`.
 
+**Beside everything else.** A backup, a restore, a check and a copy or move to another disk go on in steps of the main loop ([ADR 0011](adr/0011-long-work-in-steps.md)): the desktop and other programs are served in between. In the Terminal, Ctrl-C ends the one it waits for; an unfinished file is removed.
+
 **Who sees what.** Users list and restore only their own files and public ones; the admin, anything. Restores keep owner and sphere. A file of an account that is locked cannot be read: its last backed-up version stays in the new snapshot, and a new file of a locked account waits until that account signs in.
 
-Limits:
-- Whole files only: a changed file is stored again in full.
-- If the backup disk fills, the run fails and says so; old snapshots are not removed early to make room.
+**A full disk.** First goes what thinning would remove anyway, then the oldest snapshots, one by one, until there is room; the result says how many. The newest one always stays, and nothing goes for a backup that would not fit even then: that one fails and says so.
+
+**When something is wrong.** A run that fails does not count as the last backup; the next is tried when it is due. After a damaged snapshot the next run goes on from the newest one that opens. A clock that was set back does not stop backups.
 
 **Settings > Backups** is the graphical side. It shows the state (`backup`) and the snapshots the person may
 see, newest first, with two buttons:
@@ -724,14 +727,14 @@ see, newest first, with two buttons:
   a new folder `Restored-<date>-<time>` inside it, then opens that folder in Files. Nothing is overwritten. From
   there the person moves back what they want with Files.
 
-The page asks the session directly (`Provider::backup`, desktop call 44), and only `backup`, `list`, `now` and
-`restore` are accepted there. Setting backups up, the schedule and `off` take a passphrase or change policy,
+The page asks the session directly (`Provider::backup`, desktop call 44), and only `backup`, `list`, `now`, `work` and
+`restore` are accepted there. `now` and `restore` answer at once; the page then asks with `work` how far it is, and says what came of it. Setting backups up, the schedule and `off` take a passphrase or change policy,
 so they stay in the Terminal.
 
 **A whole system onto new storage.** `aurafs tm-rebuild` builds a new system volume from a snapshot on another
 machine. [BOOT-RECOVERY.md](BOOT-RECOVERY.md) has the procedure.
 
-Tested: `aush` and `vfs` host tests, and QEMU `backup`. In QEMU, a file was changed between two runs: 2 new objects and 26 unchanged. An older version was restored to a new path. `verify` found every object intact, and the raw disk image held no plaintext. After a restart the key stayed closed until `become admin`, which reopened it without the passphrase, and a restore from the second snapshot gave the newer version.
+Tested: `aush` and `vfs` host tests, and QEMU `backup`. In QEMU, a file was changed between two runs: 2 new objects and 26 unchanged. An older version was restored to a new path. `verify` found every object intact, and the raw disk image held no plaintext. After a restart the key stayed closed until `become admin`, which reopened it without the passphrase, and a restore from the second snapshot gave the newer version. Since 2026-12-26 also a file of 9 MiB there and back, and with the host tool; a label that comes back with its file, also on a rebuilt system disk; and Ctrl-C during a long copy.
 
 ## ABI 1.9 additions (unreleased)
 
@@ -1199,8 +1202,12 @@ before, one thread at a time):
   writes there shows at once.
 - What a person types in the Terminal with `put`, `add` or `tag` does not count as what the shell has read, and each
   command of the shell counts by itself: what it showed is on the screen and no longer in its hands.
-- `backup restore` goes by the level of the old place: what was there may not come back to a lower one. Backups do not
-  hold labels themselves yet, so a file whose own label went with it comes back with the label of its folder.
+- What `backup restore` brings back keeps the level it had in the backup, or has now if that is higher, wherever it is put.
+  A file or folder gets back the label it had, and one that had its level from a folder above it gets a label of its own
+  if the new place has a lower one. (Backups from before 2026-12-26 hold no labels; the levels of now count.) Nobody gets
+  back or sees in `backup show` what is above their clearance.
+- A folder that is copied, or moved to another disk, is checked file by file: one with a label that the new place would
+  not keep stops it.
 
 What one program hands to another (arguments, messages, the clipboard, shared memory) or sends over the network is not
 followed.

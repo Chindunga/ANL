@@ -7,6 +7,7 @@
 extern crate alloc;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use aurora_sdk::appkit::dialog::Mode;
 use aurora_sdk::appkit::event::{Event, Phase};
 use aurora_sdk::appkit::lifecycle::State;
@@ -52,6 +53,24 @@ impl Demo {
         check("write a file in its data folder", fs::write(&path, "written by the SDK\n".as_bytes()).is_ok());
         check("read it back", fs::read(&path, 4096).as_deref() == Ok(&b"written by the SDK\n"[..]));
         check("it is listed", fs::list(&dir).is_ok_and(|l| l.iter().any(|e| e.name == "notes.txt" && !e.dir)));
+        // In parts, longer than this program's memory would take at once; each part tells where it belongs.
+        let long = format!("{}/long.bin", dir);
+        let part = |i: u32| -> Vec<u8> { (0..16384u32).flat_map(|k| (i << 16 | k).to_le_bytes()).collect() };
+        let make = |n: u32| -> Result<fs::Writer, Errno> { let mut w = fs::Writer::create(&long)?; for i in 0..n { w.write(&part(i))?; } Ok(w) };
+        match make(36) {
+            Ok(w) => {
+                check("a file written in parts is not there before it is finished", w.written() == 36 << 16 && !fs::exists(&long));
+                check("it is finished", w.finish().is_ok());
+            }
+            Err(e) => check(&format!("write a file in parts ({:?})", e), false),
+        }
+        let is = |i: u32| fs::File::open(&long).is_ok_and(|mut f| { let mut b = alloc::vec![0u8; 1 << 16]; f.read_at((i as u64) << 16, &mut b) == Ok(1 << 16) && b == part(i) });
+        check("every part is where it belongs", fs::File::open(&long).is_ok_and(|f| f.size() == 36 << 16) && (0..36).all(is));
+        drop(make(3));
+        check("one that is given up changes nothing", fs::File::open(&long).is_ok_and(|f| f.size() == 36 << 16) && is(1));
+        let more = fs::Writer::append(&long).and_then(|mut w| { w.write(&part(36))?; w.finish() });
+        check("a part added to the end", more.is_ok() && is(35) && is(36));
+        check("it is removed", fs::remove(&long).is_ok() && !fs::exists(&long));
         check("a missing file", fs::read(&format!("{}/none", dir), 16) == Err(Errno::NoEnt));
         check("a file outside its permissions is refused", fs::read("/public/welcome.txt", 4096).is_err_and(aurora_sdk::denied));
         check("a file it may not read is not played", cx.play("/public/welcome.txt") == Err(Errno::Acces));

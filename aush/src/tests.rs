@@ -1055,8 +1055,8 @@ fn backups_run_list_restore_and_verify_from_the_shell() {
     assert!(text(&s.exec("backup restore /public/notes.txt 1 to /public/old.txt")).contains("already exists"));
     // A label holds for what comes back too.
     s.exec("clearance admin secret"); s.exec("label /public/notes.txt confidential"); s.exec("nest /public/vault"); s.exec("label /public/vault secret");
-    let t = text(&s.exec("backup restore /public/notes.txt 1 to /public/leak.txt"));
-    assert!(t.contains("may not be copied or moved to") && s.fs.stat(&Cred::KERNEL, "/public/leak.txt").is_err(), "{}", t);
+    let t = text(&s.exec("backup restore /public/notes.txt 1 to /public/again.txt"));
+    assert!(t.contains("1 file(s) from snapshot 1") && s.label_of("/public/again.txt") == 2, "{}", t);
     assert!(text(&s.exec("backup restore /public/notes.txt 1 to /public/vault/notes.txt")).contains("1 file(s) from snapshot 1"));
     assert!(text(&s.exec("backup verify")).contains("every snapshot and object opens"));
     let st = text(&s.exec("backup"));

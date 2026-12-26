@@ -70,7 +70,7 @@ touch after its grant is revoked mid-transfer (roadmap 7.2). The device lifecycl
 | AuraFS volume (superblock `AURAFS\0\x01`) | `aurafs/src/lib.rs` | 3; shared volumes 4 | `aurafs` (67), `aurafs-tool`; QEMU aurafs-data, mend, fde, main |
 | AuraFS journal (`AURAJNL1`) and extended attributes (`AXA1`) | `aurafs/src/lib.rs` | 1 | `aurafs` host tests (journal replay) |
 | Full-disk encryption of AuraFS volumes | `aurafs/src/fde.rs`, [AURAFS.md](AURAFS.md) | per volume header | `aurafs`; QEMU fde |
-| Backup store (`/Aurora Backups/<name>`: key, objects, snapshots) | `vfs/src/backup.rs` | implicit | `aurora-vfs`, `aush`; QEMU backup |
+| Backup store (`/Aurora Backups/<name>`: key, objects, snapshots) | `vfs/src/backup.rs` | implicit: a snapshot with a long file, a label, a tag or an access list is refused by versions before 2026-12-26 | `aurora-vfs`, `aush`; QEMU backup |
 | Application packages (`AAP1`) and deltas (`AAD1`) | `apppkg/src/lib.rs`, `apppkg/src/delta.rs`, [APP-PACKAGES.md](APP-PACKAGES.md) | magic only | `apppkg` (20); QEMU app-permissions; fuzz `packages` |
 | Installation media (GPT, FAT32 ESP, `MANIFEST.txt`, enrollment hashes) | `scripts/make-media.sh` | none | QEMU every boot |
 | Service units (TOML) | `initd/src/unit.rs`, `userland/units/*.toml`, [SERVICES.md](SERVICES.md) | none | `initd` |

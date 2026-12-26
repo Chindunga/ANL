@@ -49,7 +49,11 @@ pub enum Effect {
 }
 
 #[derive(Default)]
-pub struct Run { pub lines: Vec<String>, pub effects: Vec<Effect> }
+pub struct Run {
+    pub lines: Vec<String>, pub effects: Vec<Effect>,
+    /// The work it started goes on, under this number; its other lines come when it is done.
+    pub later: Option<u32>,
+}
 
 /// A disk shown in the Files sidebar.
 /// One line of Settings > Status: an area ("Network"), how it is (`level` 0 fine, 1 needs a look, 2 a

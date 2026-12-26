@@ -3591,9 +3591,15 @@ def backup_smoke():
         return m
     disk = "target/backup-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(64 * 1024 * 1024)
     dest = "target/backup-nvme.img"
     shutil.copy("target/nvme-fat.img", dest)
+    # A film longer than what is read whole: it is copied and backed up in pieces.
+    film = b"".join(((i * 0x9E3779B1) & 0xFFFFFFFF).to_bytes(4, "little") for i in range(9 * (1 << 18) + 25))
+    film_sum = hashlib.sha256(film).hexdigest()
+    with open("target/backup-film", "wb") as f: f.write(film)
+    subprocess.run(["mcopy", "-i", dest + "@@1M", "target/backup-film", "::/FILM.BIN"], check=True, env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+    os.remove("target/backup-film")
     q = Qemu("backup", DISK=disk, NVME=dest)
     try:
         require(r"frame: [^\n]*locked=true", 0, 240)
@@ -3605,6 +3611,13 @@ def backup_smoke():
         q.run("put ~/notes.txt a private note", r"out: wrote")
         q.run("become admin 0000", r"signed in as admin")
         q.run("put /public/plan.txt version one", r"out: wrote")
+        # A long copy goes on in the main loop: the desktop is drawn and answers meanwhile, and Ctrl-C ends it.
+        n = q.mark(); q.type("dup /media/aurora-data/film.bin /public/film.bin"); require(r"cmd: dup ", n, 20); q.mon("sendkey ctrl-c 160", 0.3)
+        require(r"terminal: ctrl-c stops 1 call\(s\)", n, 30); require(r"out: [^\n]*dup: stopped", n, 30)
+        q.run("read /public/film.bin", r"out: [^\n]*(?:no such|not found)")
+        q.run("dup /media/aurora-data/film.bin /public/film.bin"); q.run("sum /public/film.bin", r"out: [^\n]*" + film_sum, 120)
+        q.run("drop /media/aurora-data/film.bin")
+        q.run("put /public/codes.txt four numbers", r"out: wrote"); q.run("label /public/codes.txt secret", r"out: [^\n]*labelled secret")
         q.run("backup to aurora-data correct-horse-battery", r"out: [^\n]*new backups on /media/aurora-data")
         require(r"out: [^\n]*backup \d{4}-\d\d-\d\d \d\d:\d\d: \d+ files \(\d+ new")
         q.run("put /public/plan.txt version two", r"out: wrote")
@@ -3618,7 +3631,12 @@ def backup_smoke():
         q.run("backup restore /public/plan.txt 1 to /public/old-plan.txt", r"out: [^\n]*1 file\(s\) from snapshot 1")
         q.run("read /public/old-plan.txt", r"out: version one")
         q.run("read /public/plan.txt", r"out: version two")
-        q.run("backup verify", r"out: [^\n]*every snapshot and object opens and matches")
+        # The film comes back whole, and what has a label with it, wherever it is put.
+        q.run("backup restore /public/film.bin 2 to /public/film2.bin", r"out: [^\n]*1 file\(s\) from snapshot 2", 120)
+        q.run("sum /public/film2.bin", r"out: [^\n]*" + film_sum, 120); q.run("drop /public/film2.bin")
+        q.run("backup restore /public/codes.txt 2 to /public/codes2.txt", r"out: [^\n]*1 file\(s\) from snapshot 2")
+        q.run("label /public/codes2.txt", r"out: [^\n]*secret")
+        q.run("backup verify", r"out: [^\n]*every snapshot and object opens and matches", 120)
         q.run("backup", r"out:\s+key\s+open")
         # The graphical restore (roadmap 8.3): Settings > Backups lists the snapshots; Restore home folder
         # copies the admin's home from the newest one into a new folder and shows it in Files.
@@ -3678,6 +3696,13 @@ def backup_smoke():
             r = tm("tm-restore", dest, st, snap, "/public/plan.txt", out)
             got = open(f"{out}/public/plan.txt").read() if os.path.exists(f"{out}/public/plan.txt") else r.stderr
             if want not in got: failures.append(f"tm-restore {snap}: got {got!r}")
+        out = "target/tm-restore-film"
+        shutil.rmtree(out, ignore_errors=True)
+        r = tm("tm-restore", dest, st, "1", "/public/film.bin", out)
+        try: same = open(out + "/public/film.bin", "rb").read() == film
+        except OSError: same = False
+        if not same: failures.append(f"tm-restore: the long file is not what it was: {r.stdout or r.stderr}")
+        shutil.rmtree(out, ignore_errors=True)
         r = tm("tm-list", dest, st, pw=dict(os.environ, AURAFS_BACKUP_PASSPHRASE="wrong"))
         if r.returncode == 0: failures.append("tm-list opened the store with a wrong passphrase")
         # Damage a copy: one object deleted, one with a byte changed.
@@ -3702,7 +3727,7 @@ def backup_smoke():
         # files are back.
         rebuilt = "target/backup-rebuilt.img"
         if os.path.exists(rebuilt): os.remove(rebuilt)
-        r = tm("tm-rebuild", dest, st, "latest", rebuilt, "32")
+        r = tm("tm-rebuild", dest, st, "latest", rebuilt, "64")
         print("  tm-rebuild:", (r.stdout or r.stderr).strip().replace("\n", " | "))
         if r.returncode != 0 or not os.path.exists(rebuilt): failures.append(f"tm-rebuild: {r.stdout or r.stderr}")
         else:
@@ -3715,6 +3740,8 @@ def backup_smoke():
                 q.run("read ~/notes.txt", r"out: a private note")
                 q.run("become admin 0000", r"signed in as admin")
                 q.run("read /public/plan.txt", r"out: version two")
+                q.run("sum /public/film.bin", r"out: [^\n]*" + film_sum, 120)
+                q.run("label /public/codes.txt", r"out: [^\n]*secret")
                 q.run("sync")
                 time.sleep(1)
             finally:

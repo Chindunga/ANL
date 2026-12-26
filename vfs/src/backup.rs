@@ -9,7 +9,14 @@
 //!   Each object is sealed with XChaCha20-Poly1305 under a key derived from the master key, with its id as
 //!   associated data.
 //! * `snapshots/<time>.snap`: one sealed manifest per backup: every folder and file (path, owner, sphere,
-//!   size, modification time, object id).
+//!   size, modification time, object id), and the access list and tags of those that have some.
+//!
+//! A file longer than [`PIECE`] is kept in pieces of that length, each an object; one more object names them in
+//! order, and stands in the snapshot as `*<id>`. So no file has to fit into memory, and of a long file that changed
+//! only the pieces that differ are written. A line `A` after an item has its access list and tags. Versions before
+//! 2026-12-26 know neither and refuse such a snapshot as a whole, so they never take the pieces for unused objects.
+//!
+//! Making a backup, thinning, checking and putting back go in small steps (`steps`), between which others get their turn.
 //!
 //! A backup is incremental: a file whose size, time and owner match the previous snapshot keeps its object
 //! without being read again; a new object is written only for contents the store does not hold. That needs times
@@ -17,18 +24,21 @@
 //! without changing its size could be taken for the same one. Snapshots say since then that their times can be
 //! trusted; after one that does not say so everything is read again. Thinning
 //! keeps every snapshot of the last day, the newest of each day for a month and of each week after that,
-//! then deletes the objects no snapshot names any more.
+//! then deletes the objects no snapshot names any more. When the disk is full the oldest snapshots go first.
+pub mod steps;
+#[cfg(test)]
+mod tests;
 use crate::{Result, Volume};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use aurafs::{AuraFs, BlockDevice, Cred, FsError, NodeKind, Sphere};
-use aurora_crypto::{aead, hex, kdf, rng, sha256, unhex_n};
+use aurafs::{Attrs, AuraFs, BlockDevice, Cred, FsError, Sphere};
+use aurora_crypto::{aead, hex, kdf, rng, sha256, unhex, unhex_n};
 
 pub const ROOT: &str = "/Aurora Backups";
-/// Files whose time lies within this many seconds of the last snapshot are read again.
-const SETTLE: u64 = 120;
+/// A longer file is kept in pieces of this length.
+pub const PIECE: usize = 1 << 20;
 const DAY: u64 = 86_400;
 /// What a folder's line has in the place of an object id (`-` before the times could be trusted).
 const DATED: &str = "+";
@@ -42,7 +52,10 @@ pub struct Item {
     pub sphere: Sphere,
     pub size: u64,
     pub mtime: u64,
+    /// The object with its contents, or (`long`) with the ids of its pieces.
     pub id: [u8; 32],
+    pub long: bool,
+    pub attrs: Attrs,
 }
 
 /// What one backup did.
@@ -60,6 +73,10 @@ pub struct Report {
     /// The same, with no previous version: not in this snapshot.
     pub locked_missing: u32,
     pub unreadable: u32,
+    /// Snapshots thinned, the oldest ones that had to go because the disk was full, and objects dropped with them.
+    pub thinned: u32,
+    pub for_room: u32,
+    pub dropped: u32,
 }
 
 /// An open store: where it lives and its keys (zeroed when dropped).
@@ -136,6 +153,25 @@ pub fn with_key(folder: &str, master: &[u8; 32]) -> Store {
     }
 }
 
+/// The access list and tags as the line after their item has them, and back.
+fn attrs_line(a: &Attrs) -> String {
+    let acl: Vec<String> = a.acl.iter().map(|(u, r)| format!("{}:{}", u, r)).collect();
+    let tags: Vec<String> = a.xattrs.iter().map(|(k, v)| format!("{}={}", hex(k.as_bytes()), hex(v))).collect();
+    format!("A\t{}\t{}\n", acl.join(","), tags.join(","))
+}
+fn attrs_of(acl: &str, tags: &str) -> Option<Attrs> {
+    let mut a = Attrs::default();
+    for e in acl.split(',').filter(|e| !e.is_empty()) { let (u, r) = e.split_once(':')?; a.acl.push((u.parse().ok()?, r.parse().ok()?)); }
+    for e in tags.split(',').filter(|e| !e.is_empty()) { let (k, v) = e.split_once('=')?; a.xattrs.push((String::from_utf8(unhex(k)?).ok()?, unhex(v)?)); }
+    Some(a)
+}
+
+/// The items of `snap` at `path` and under it.
+pub fn under<'a>(snap: &'a mut [Item], path: &str) -> impl Iterator<Item = &'a mut Item> {
+    let (path, base) = (path.to_string(), path.trim_end_matches('/').to_string());
+    snap.iter_mut().filter(move |i| i.path == path || i.path.strip_prefix(base.as_str()).is_some_and(|r| r.starts_with('/')))
+}
+
 impl Store {
     fn id_of(&self, data: &[u8]) -> [u8; 32] { sha256(&[&self.ids, &(data.len() as u64).to_le_bytes(), data]) }
     fn object_path(&self, id: &[u8; 32]) -> String { let h = hex(id); format!("{}/objects/{}/{}", self.folder, &h[..2], h) }
@@ -157,16 +193,18 @@ impl Store {
         let blob = vol.read(&self.snap_path(t))?;
         let raw = aead::open(&self.enc, format!("snapshot {}", t).as_bytes(), &blob).ok_or(FsError::Corrupt)?;
         let text = String::from_utf8(raw).map_err(|_| FsError::Corrupt)?;
-        let mut out = Vec::new();
+        let mut out: Vec<Item> = Vec::new();
         let mut dated = false;
         for l in text.lines() {
             let f: Vec<&str> = l.splitn(7, '\t').collect();
+            if let (["A", acl, tags], Some(i)) = (&f[..], out.last_mut()) { i.attrs = attrs_of(acl, tags).ok_or(FsError::Corrupt)?; continue; }
             if f.len() != 7 { return Err(FsError::Corrupt); }
             dated |= f[0] == "D" && f[5] == "+";
             let num = |s: &str| s.parse::<u64>().map_err(|_| FsError::Corrupt);
+            let (long, id) = match f[5].strip_prefix('*') { Some(id) => (true, id), None => (false, f[5]) };
             out.push(Item {
                 dir: f[0] == "D", owner: num(f[1])? as u32, sphere: sphere_of(num(f[2])? as u8), size: num(f[3])?, mtime: num(f[4])?,
-                id: if f[0] == "D" { [0; 32] } else { unhex_n(f[5]).ok_or(FsError::Corrupt)? }, path: f[6].to_string(),
+                id: if f[0] == "D" { [0; 32] } else { unhex_n(id).ok_or(FsError::Corrupt)? }, long, path: f[6].to_string(), attrs: Attrs::default(),
             });
         }
         Ok((out, dated))
@@ -176,102 +214,58 @@ impl Store {
         let mut text = String::new();
         for i in items {
             text.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\n", if i.dir { "D" } else { "F" }, i.owner, i.sphere as u8, i.size, i.mtime,
-                if i.dir { String::from(folder) } else { hex(&i.id) }, i.path));
+                if i.dir { String::from(folder) } else if i.long { format!("*{}", hex(&i.id)) } else { hex(&i.id) }, i.path));
+            if !i.attrs.is_empty() { text.push_str(&attrs_line(&i.attrs)); }
         }
         vol.write(&self.snap_path(t), &aead::seal(&self.enc, format!("snapshot {}", t).as_bytes(), text.as_bytes()), false)
     }
 
-    /// Backs up everything on `src` except paths under `skip`, as snapshot `now` (or the next free second).
-    pub fn backup<D: BlockDevice>(&self, src: &mut AuraFs<D>, vol: &mut dyn Volume, now: u64, skip: &[&str]) -> Result<Report> {
-        let times = self.snapshots(vol)?;
-        // File times move in steps, so a file changed soon after the last snapshot can keep its size and time: those
-        // are read again rather than trusted.
-        let (prev, dated) = match times.last() { Some(&t) => self.load_all(vol, t)?, None => (Vec::new(), true) };
-        let prev: BTreeMap<String, Item> = prev.into_iter().map(|i| (i.path.clone(), i)).collect();
-        let settled = times.last().filter(|_| dated).map_or(0, |&t| t.saturating_sub(SETTLE));
-        let mut found: Vec<(String, aurafs::Listing)> = Vec::new();
-        let skipped = |p: &str| skip.iter().any(|s| p == *s || p.strip_prefix(s).is_some_and(|r| r.starts_with('/')));
-        src.walk(&Cred::KERNEL, "/", &mut |p, l| if !skipped(p) { found.push((p.to_string(), l.clone())); })?;
-        let mut r = Report { time: times.last().map_or(now, |&l| now.max(l + 1)), ..Report::default() };
-        let mut items = Vec::with_capacity(found.len());
-        let mut written: BTreeSet<[u8; 32]> = BTreeSet::new();
-        for (path, l) in found {
-            if l.kind == NodeKind::Dir {
-                r.folders += 1;
-                items.push(Item { path, dir: true, owner: l.owner, sphere: l.sphere, size: 0, mtime: l.mtime, id: [0; 32] });
-                continue;
-            }
-            let old = prev.get(&path).filter(|o| !o.dir);
-            if let Some(o) = old.filter(|o| o.size == l.size && o.mtime == l.mtime && l.mtime < settled && o.owner == l.owner && o.sphere == l.sphere) {
-                r.files += 1;
-                r.reused += 1;
-                items.push(o.clone());
-                continue;
-            }
-            let data = match src.read_file(&Cred::KERNEL, &path) {
-                Ok(d) => d,
-                Err(FsError::Locked) => {
-                    match old { Some(o) => { r.locked_kept += 1; r.files += 1; items.push(o.clone()); } None => r.locked_missing += 1 }
-                    continue;
-                }
-                Err(_) => {
-                    r.unreadable += 1;
-                    if let Some(o) = old { r.files += 1; items.push(o.clone()); }
-                    continue;
-                }
-            };
-            let id = self.id_of(&data);
-            let at = self.object_path(&id);
-            if written.contains(&id) || vol.stat(&at).is_ok() {
-                r.reused += 1;
-            } else {
-                ensure_dir(vol, &at[..at.rfind('/').unwrap()])?;
-                vol.write(&at, &aead::seal(&self.enc, &id, &data), false)?;
-                written.insert(id);
-                r.new_objects += 1;
-                r.new_bytes += data.len() as u64;
-            }
-            r.files += 1;
-            items.push(Item { path, dir: false, owner: l.owner, sphere: l.sphere, size: l.size, mtime: l.mtime, id });
-        }
-        // Objects first, then the snapshot that names them: a backup cut short leaves no snapshot behind.
-        vol.sync()?;
-        self.save(vol, r.time, &items, DATED)?;
-        vol.sync()?;
-        Ok(r)
+    /// An object, checked against its id.
+    fn object(&self, vol: &mut dyn Volume, id: &[u8; 32]) -> Result<Vec<u8>> {
+        let blob = vol.read(&self.object_path(id))?;
+        let data = aead::open(&self.enc, id, &blob).ok_or(FsError::Corrupt)?;
+        if self.id_of(&data) != *id { return Err(FsError::Corrupt); }
+        Ok(data)
+    }
+    /// The ids of the pieces that object `id` names.
+    fn pieces(&self, vol: &mut dyn Volume, id: &[u8; 32]) -> Result<Vec<[u8; 32]>> {
+        let (ids, rest) = { let b = self.object(vol, id)?; (b.chunks_exact(32).map(|c| c.try_into().unwrap()).collect(), b.len() % 32) };
+        if rest != 0 { return Err(FsError::Corrupt); }
+        Ok(ids)
     }
 
-    /// The contents of a file in a snapshot, checked against its id.
+    /// Backs up everything on `src` except paths under `skip`, as snapshot `now` (or the next free second), without thinning.
+    pub fn backup<D: BlockDevice>(&self, src: &mut AuraFs<D>, vol: &mut dyn Volume, now: u64, skip: &[&str]) -> Result<Report> {
+        let mut m = steps::Making::begin(self, src, vol, now, skip)?;
+        while !m.saved() { if let Err(e) = m.step(self, src, vol) { m.stop(src); return Err(e); } }
+        Ok(m.report)
+    }
+
+    /// The contents of a file in a snapshot, checked against their ids. Of a long file all of it, in memory.
     pub fn read(&self, vol: &mut dyn Volume, item: &Item) -> Result<Vec<u8>> {
+        let mut all = Vec::new();
+        self.each_piece(vol, item, &mut |p| { all.try_reserve(p.len()).map_err(|_| FsError::NoMemory)?; all.extend_from_slice(p); Ok(()) })?;
+        Ok(all)
+    }
+    /// The same, piece by piece.
+    pub fn each_piece(&self, vol: &mut dyn Volume, item: &Item, f: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
         if item.dir { return Err(FsError::IsDir); }
-        let blob = vol.read(&self.object_path(&item.id))?;
-        let data = aead::open(&self.enc, &item.id, &blob).ok_or(FsError::Corrupt)?;
-        if self.id_of(&data) != item.id { return Err(FsError::Corrupt); }
-        Ok(data)
+        if !item.long { return f(&self.object(vol, &item.id)?); }
+        for id in self.pieces(vol, &item.id)? { f(&self.object(vol, &id)?)?; }
+        Ok(())
     }
 
     /// Puts `path` (a file, or a folder and everything under it) from `snap` back onto `dst` at `to`, with the
-    /// owners and spheres it had. Only what `c` owns, unless `c` is the admin. Nothing is overwritten: an
-    /// existing target is an error. Returns the files restored.
+    /// owners, spheres, access lists and tags it had. Only what `c` owns, unless `c` is the admin. Nothing is
+    /// overwritten: an existing target is an error. Returns the files restored.
     pub fn restore<D: BlockDevice>(&self, vol: &mut dyn Volume, snap: &[Item], path: &str, dst: &mut AuraFs<D>, to: &str, c: &Cred) -> Result<u32> {
-        let path = aurafs::normalize("/", path);
-        let under = |p: &str| p == path || path == "/" || p.strip_prefix(path.as_str()).is_some_and(|r| r.starts_with('/'));
-        let picked: Vec<&Item> = snap.iter().filter(|i| under(&i.path)).collect();
-        if picked.is_empty() { return Err(FsError::NotFound); }
-        if !c.admin && picked.iter().any(|i| i.owner != c.uid) { return Err(FsError::Denied); }
-        if dst.stat(&Cred::KERNEL, to).is_ok() { return Err(FsError::Exists); }
-        let mut n = 0;
-        for i in picked {
-            let target = format!("{}{}", to, &i.path[path.len()..]);
-            if i.dir {
-                match dst.provision_dir(&target, i.owner, i.sphere) { Ok(()) | Err(FsError::Exists) => {} Err(e) => return Err(e) }
-            } else {
-                let data = self.read(vol, i)?;
-                dst.provision_file(&target, i.owner, i.sphere, NodeKind::File, &data)?;
-                n += 1;
-            }
-        }
-        Ok(n)
+        let mut r = steps::Restoring::begin(snap, path, dst, to, c)?;
+        loop { match r.step(self, vol, dst) { Ok(true) => return Ok(r.files), Ok(false) => {} Err(e) => { r.stop(dst); return Err(e); } } }
+    }
+    /// Puts one file or folder back at `to`, where nothing is.
+    pub fn put_back<D: BlockDevice>(&self, vol: &mut dyn Volume, item: &Item, dst: &mut AuraFs<D>, to: &str) -> Result<()> {
+        let mut r = steps::Restoring::one(item, to);
+        loop { match r.step(self, vol, dst) { Ok(true) => return Ok(()), Ok(false) => {} Err(e) => { r.stop(dst); return Err(e); } } }
     }
 
     /// Snapshot times thinning keeps at `now`: all of the last day, the newest of each day for 30 days, the
@@ -294,41 +288,15 @@ impl Store {
     /// Deletes the snapshots [`Store::keep`] drops, then every object no remaining snapshot names.
     /// Returns (snapshots removed, objects removed).
     pub fn thin(&self, vol: &mut dyn Volume, now: u64) -> Result<(u32, u32)> {
-        let times = self.snapshots(vol)?;
-        let keep = Self::keep(&times, now);
-        let mut gone = 0;
-        for t in times.iter().filter(|t| !keep.contains(t)) { vol.remove(&self.snap_path(*t))?; gone += 1; }
-        let mut live = BTreeSet::new();
-        for &t in &keep { for i in self.load(vol, t)? { if !i.dir { live.insert(hex(&i.id)); } } }
-        let mut dropped = 0;
-        let objects = format!("{}/objects", self.folder);
-        for d in vol.list(&objects)?.into_iter().filter(|d| d.dir) {
-            let dir = format!("{}/{}", objects, d.name);
-            for f in vol.list(&dir)? {
-                if !live.contains(&f.name) { vol.remove(&format!("{}/{}", dir, f.name))?; dropped += 1; }
-            }
-        }
-        vol.sync()?;
-        Ok((gone, dropped))
+        let mut t = steps::Thinning::by_age(self.snapshots(vol)?, now);
+        while !t.step(self, vol)? {}
+        Ok((t.gone, t.dropped))
     }
 
     /// Checks that every snapshot opens and every object it names is present, opens and matches its id.
     pub fn verify(&self, vol: &mut dyn Volume) -> Result<Vec<String>> {
-        let mut p = Vec::new();
-        let mut checked = BTreeSet::new();
-        for t in self.snapshots(vol)? {
-            let items = match self.load(vol, t) { Ok(i) => i, Err(_) => { p.push(format!("snapshot {} does not open", t)); continue; } };
-            for i in items.iter().filter(|i| !i.dir) {
-                if !checked.insert(i.id) { continue; }
-                match self.read(vol, i) {
-                    Ok(_) => {}
-                    Err(FsError::NotFound) => p.push(format!("{} (snapshot {}): its contents are missing from the store", i.path, t)),
-                    Err(FsError::Corrupt) => p.push(format!("{} (snapshot {}): its contents are damaged (they do not authenticate)", i.path, t)),
-                    Err(e) => p.push(format!("{} (snapshot {}): {}", i.path, t, e.as_str())),
-                }
-                if p.len() >= 50 { return Ok(p); }
-            }
-        }
-        Ok(p)
+        let mut v = steps::Checking::begin(self, vol)?;
+        while !v.step(self, vol) {}
+        Ok(v.wrong)
     }
 }

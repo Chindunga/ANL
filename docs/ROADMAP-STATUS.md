@@ -973,18 +973,23 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   ([ADR 0009](adr/0009-aurafs-files-in-parts.md)): 64 MiB in less than 6 MiB of memory, and still the old file or the
   new one after a cut at any write. `vault rotate` goes file by file and survives a power cut; it lost files before. `read`
   shows files in the shell program, and says where it stops. QEMU: `storage` (40 MiB by a program, and what stopped the
-  machine), `fde`. Open: the same for the formats of `fsd`, and backups of long files.
+  machine), `fde`. The formats of `fsd` and backups followed, see below.
 - **Devices after the firmware (2026-12-26).** Bus mastering is off in every PCI device but displays, bridges and an AMD
   IOMMU right after boot services end, and read back. An ended driver's memory stays held, and its device without a driver, until
   the device is confirmed stopped ([DMA-POSTURE.md](DMA-POSTURE.md); every QEMU suite checks the first, `faults` the second).
 - **Lock order (2026-12-26).** No lock is waited for under a leaf lock but seven listed kinds of pairs; `lock-check.py`
   refuses others in CI, and test images report any circle ([KERNEL-INVARIANTS.md](KERNEL-INVARIANTS.md) §1).
+- **Long work beside everything else (2026-12-26).** Copies, moves to another disk, backups, restoring and checking them go on
+  in steps of 20 ms in the main loop, so the desktop and other programs are served meanwhile, and Ctrl-C ends one
+  ([ADR 0011](adr/0011-long-work-in-steps.md)). Backups hold files of any length, in pieces, and labels, tags and access lists. A full
+  backup disk makes room by itself. Settings shows how far a backup or a restore is. Host tests in `aurora-vfs`,
+  `aush` (with other calls in between) and `aurora-gfx`; QEMU `backup`.
 - **Long files on other systems' disks (2026-12-26).** 24 MiB was the longest file on FAT, exFAT, ext, NTFS, ISO 9660 and APFS
   disks, as each went whole through `fsd` and the kernel. They are held open and come in parts now, as on AuraFS
   ([ADR 0010](adr/0010-foreign-files-in-parts.md)), and adding to a file on exFAT and ext4 goes behind its end. Host tests: files of
   30 MiB on each format with a limit on memory, judged by `fsck.fat`, `fsck.exfat` and `e2fsck` and read back by mtools and `debugfs`;
   an ext4 file in 9,000 pieces and one beyond 2 GiB; the random model with files held and coming all along; the power cuts.
-  The `storage` suite takes 26 MiB from FAT32 to AuraFS, exFAT and ext4. Open: a copy keeps the kernel's main loop busy.
+  The `storage` suite takes 26 MiB from FAT32 to AuraFS, exFAT and ext4.
   The damage tests, with longer files in them, and the `fs_image` fuzzer found that a damaged map let a new file be written over
   an exFAT root folder or an ext4 superblock, that a file could land behind the end of an exFAT folder, that a FAT32 volume with
   a broken root could not be opened or repaired, and that a full ext4 volume could not be repaired. All fixed.

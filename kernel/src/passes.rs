@@ -255,12 +255,13 @@ pub(crate) fn storage(con: &mut Console, w: &mut Watch, out: &mut Outbox) {
     con.files_housekeeping(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
     // Key rotations of encrypted disks, a few hundred blocks a pass.
     con.s.fs.maintain();
+    con.jobs_step();
     let t = arch::idt::TICKS.load(Ordering::Relaxed);
     if !w.slots.is_empty() && t >= w.hotplug_at {
         w.hotplug_at = t + 25;
         if storage_hotplug(&mut con.s, &mut w.slots) { con.s.mounts_changed(); out.repaint(); }
     }
-    // Scheduled backups: checked every ten seconds, run when due and the disk is there.
+    // Scheduled backups: checked every ten seconds, begun when due and the disk is there.
     if t >= w.backup_at {
         w.backup_at = t + 1000;
         if let Some(l) = con.s.backup_tick() { klog!("[ ok ] backup: {}", l); }

@@ -69,7 +69,7 @@ Limits:
 - An account cleared for a level can still retype what it read into a lower file. Only copies, moves and archives are stopped, and there is no per-session working level, as Bell-LaPadula's star property would need.
 - Names of labelled files are visible in listings of a folder the reader may see.
 - Labels live on AuraFS volumes. Other formats have no extended attributes, so their files are `public` unless a folder above them is labelled.
-- Backups keep a file's contents but not its label. A restore takes the level of the folder it lands in.
+- Backups hold labels, and what is restored keeps its level. Those made before 2026-12-26 do not: what they bring back has the level that the file, or the folder it was in, has now.
 
 ## Audit log
 

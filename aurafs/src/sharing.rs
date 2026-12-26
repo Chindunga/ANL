@@ -688,7 +688,7 @@ impl<D: BlockDevice> AuraFs<D> {
             let n = self.view_inode(root, e.ino)?;
             if Self::can_read(c, &n) {
                 out.push(Listing { name: e.name, ino: e.ino, kind: n.kind, sphere: n.sphere, owner: n.owner,
-                    size: plain_size(&n), mtime: n.mtime });
+                    size: plain_size(&n), mtime: n.mtime, attrs: n.attrs != 0 });
             }
         }
         out.sort_by(|a, b| (b.kind == NodeKind::Dir).cmp(&(a.kind == NodeKind::Dir)).then(a.name.cmp(&b.name)));

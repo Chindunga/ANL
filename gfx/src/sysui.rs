@@ -121,7 +121,13 @@ pub struct BackupsState {
     /// Why there is no list (the key is closed, the disk is away), or the result of the last action.
     pub msg: String,
     pub msg_ok: bool,
+    /// Asked for here and going on, and when to look at it again.
+    pub work: Option<BackupWork>,
+    pub look: u64,
 }
+
+#[derive(Clone, PartialEq)]
+pub enum BackupWork { Backup, Restore { from: u32, to: String } }
 
 impl BackupsState {
     /// Reads `backup list` output; the header and notes are skipped, newest snapshot first.

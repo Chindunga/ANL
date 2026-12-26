@@ -412,6 +412,14 @@
 - A program that made an asynchronous call at the wrong moment could stop the whole computer. This was possible in all versions that have such calls.
 - A disk driver that hung is replaced by a new one. The disk controller could still have written to the old one's memory while others used it already. That memory now waits until the controller is confirmed stopped, and so does the new driver.
 - Disk controllers, network cards and USB controllers that the firmware left running are stopped before the kernel uses any memory. They kept their access until the drivers were set up.
+- Copying a long file, moving one to another disk, making a backup and restoring from one no longer hold up the desktop and other programs. Ctrl-C in the Terminal ends them, and nothing unfinished is left.
+- Backups hold files of any length. One over 32 MiB was missing from them before, or made the backup fail, and so did one over 24 MiB on a backup disk with FAT, exFAT or ext4. Of a long file that changed, only the parts that changed are stored.
+- Backups hold labels, tags and access lists, and a restored file has them again. A labelled file can be restored to any folder and keeps its level there. `backup show` no longer names files that are above a person's clearance. Earlier versions cannot read a backup that has any of these or a file over 1 MiB.
+- A full backup disk makes room: the oldest backups go, one by one, and never for a backup that would not fit anyway. Before, no further backup was made.
+- Backups went wrong in more ways: one damaged backup stopped all later ones, a backup that failed counted as the last one made, and none was made for as long as the clock had been set back.
+- Settings > Backups shows how far a backup or a restore is, and what came of it.
+- `backup restore /` put the files beside the folder that was named, not into it.
+- A folder with a labelled file somewhere in it can no longer be copied or moved to a disk that does not keep labels. The file lost its label.
 
 ## 0.11.0 "Prism" (tagged release, 2026-12-01)
 

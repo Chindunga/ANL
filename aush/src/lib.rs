@@ -15,6 +15,7 @@ pub mod calls;
 pub mod data;
 pub mod files;
 pub mod health;
+pub mod jobs;
 pub mod mac;
 pub mod mended;
 pub mod printers;
@@ -213,6 +214,9 @@ pub struct Session<D: BlockDevice, H: Host> {
     /// New versions from a server (`updaterd`), of programs and of the system.
     pub updates: updates::State,
     pub system: sysupdate::State,
+    /// Long copies, backups and the like that are going on.
+    jobs: Vec<jobs::Job>,
+    job_no: u32,
 }
 
 /// Daily sleep/wake schedule (`sleep=HH:MM`, `wake=HH:MM`).
@@ -355,7 +359,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let me = Account { uid: 65534, name: "guest".into(), admin: false, pin: String::new(), home: "/public".into(), vault: None };
         let mut s = Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, keep_keys: Vec::new(), index: Index::new(), index_dirty: true,
             fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(),
-            audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new(), revocation: None, updates: updates::State::default(), system: sysupdate::State::default() };
+            audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new(), revocation: None, updates: updates::State::default(), system: sysupdate::State::default(), jobs: Vec::new(), job_no: 0 };
         s.backup_load();
         s.mac_load();
         s.revocation_load();
@@ -966,6 +970,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let name = def(id).map(|d| d.name).unwrap_or("?");
         let args: Vec<&str> = argv[1..].iter().map(|s| s.as_str()).collect();
         self.dispatch_audited(id, name, &args, &mut r);
+        if let Some(n) = r.later.take() { r.lines = self.job_through(n); }
         r
     }
 
@@ -1040,10 +1045,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     fn dispatch_audited(&mut self, id: u8, name: &str, a: &[&str], r: &mut Run) {
         let who = self.me.name.clone();
         self.dispatch(id, name, a, r);
-        if let Some(what) = audit::describe(id, a) {
-            if r.lines.iter().any(|l| l.starts_with(style::ERR)) { self.audit_denial(Some(&who), &format!("{} (failed)", what)); }
-            else { self.audit(Some(&who), &what); }
-        }
+        let Some(what) = audit::describe(id, a) else { return };
+        match r.later { Some(n) => self.job_audit(n, who, what), None => self.audit_done(&who, &what, &r.lines) }
+    }
+    fn audit_done(&mut self, who: &str, what: &str, lines: &[String]) {
+        if lines.iter().any(|l| l.starts_with(style::ERR)) { self.audit_denial(Some(who), &format!("{} (failed)", what)); }
+        else { self.audit(Some(who), what); }
     }
 
     /// Runs one already-resolved call for the system-call path: the user-mode
@@ -1161,10 +1168,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             }
             MOVE | DUP => {
                 if !self.need(a, 2, name, r) { return; }
-                let out = &mut r.lines;
                 let (f, t) = (self.abs(a[0]), self.abs(a[1]));
-                let res = if id == MOVE { self.fs.rename(&c, &f, &t) } else { self.fs.copy(&c, &f, &t) };
-                match res { Ok(()) => self.index_dirty = true, Err(e) => out.push(err(name, e.as_str())) }
+                match if id == MOVE { self.fs.moving(&c, &f, &t) } else { vfs::Copying::copy(&mut self.fs, &c, &f, &t).map(Some) } {
+                    Ok(Some(j)) => self.job_start(name, jobs::Work::Copy(j), r),
+                    Ok(None) => self.index_dirty = true,
+                    Err(e) => r.lines.push(err(name, e.as_str())),
+                }
             }
             SHARE | SEAL => {
                 if !self.need(a, 1, name, r) { return; }
@@ -1509,7 +1518,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 out.push(format!("  unlocked  {} of {} account key(s) in memory", st.unlocked, st.owners));
                 out.push(format!("{}  names, sizes and folder structure are not encrypted", style::DIM));
             }
-            BACKUP => self.backup_call(&c, a, &mut r.lines),
+            BACKUP => self.backup_call(&c, a, r),
             LABEL => self.label_call(&c, a, &mut r.lines),
             OWNER => self.owner_call(&c, a, &mut r.lines),
             CLEARANCE => self.clearance_call(&c, a, &mut r.lines),

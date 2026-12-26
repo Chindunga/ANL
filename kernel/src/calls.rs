@@ -4,6 +4,9 @@ use super::*;
 /// A held `CALL_NET_WAIT`: the call, its connections, what it waits for (`READY_*`) and its deadline.
 pub(crate) struct NetWait { req: proc::CallReq, ids: Vec<u32>, want: u8, until_ms: u64 }
 
+/// A call whose work goes on in steps: the call, the job's number, and the folder the caller was in.
+pub(crate) struct JobWait { pub(crate) req: proc::CallReq, pub(crate) job: u32, cwd: String }
+
 /// The answer to a `CALL_NET_WAIT` for these readiness bytes, or None when nothing it wants is ready.
 pub(crate) fn net_wait_answer(ids: &[u32], ready: &[u8], want: u8) -> Option<String> {
     use drivers::stack::ipc as ni;
@@ -432,6 +435,15 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             Run { lines: alloc::vec![format!("{}call: {}", aurora_gfx::provider::style::ERR, why)], ..Run::default() }
         }
         else { con.s.call(id, &args) };
+    // Long work goes on in the main loop, and the caller waits for the end of it (`jobs_step`).
+    if let Some(job) = r.later {
+        let cwd = con.s.cwd.clone();
+        proc::now_waits(&req);
+        con.job_waits.push(JobWait { req, job, cwd });
+        if is_shell { return r.effects; }
+        con.s.me = saved.0; con.s.cwd = saved.1;
+        return Vec::new();
+    }
     let mut body = format!("{}\n{}\n{}\n{}\0", con.s.cwd, con.s.me.name, con.s.me.home, if con.s.me.admin { 1 } else { 0 });
     for l in &r.lines { body.push_str(l); body.push('\n'); }
     // A changed account (`become`) moves the caller with it; initd's borrowed rights for the unit folder never do.
@@ -525,12 +537,29 @@ fn lock_allowed(s: &mut Sess, once: &[(u32, u16)], req: &proc::CallReq, path: &s
 
 impl Console {
     /// Answers a held file-service request with one line, after the usual header.
-    pub(crate) fn answer_later(&self, req: &proc::CallReq, line: &str) {
+    pub(crate) fn answer_later(&self, req: &proc::CallReq, line: &str) { self.answer_from(req, None, &[String::from(line)]) }
+    /// The same with any number of lines, for a caller in the folder `cwd`.
+    fn answer_from(&self, req: &proc::CallReq, cwd: Option<&str>, lines: &[String]) {
         // The held network waits of printd, timed and updaterd are answered under their own accounts (they have no other calls to hold).
         let service = net_service(req.uid, req.pid, sysabi::CALL_NET_WAIT);
         let Some(acc) = self.s.accounts.iter().find(|a| a.uid == req.uid).or(service.as_ref()) else { return };
-        let body = format!("{}\n{}\n{}\n{}\0{}\n", acc.home, acc.name, acc.home, if acc.admin { 1 } else { 0 }, line);
+        let mut body = format!("{}\n{}\n{}\n{}\0", cwd.unwrap_or(&acc.home), acc.name, acc.home, if acc.admin { 1 } else { 0 });
+        for l in lines { body.push_str(l); body.push('\n'); }
         proc::answer_call(req, body.as_bytes());
+    }
+
+    /// Long copies, backups and the like: some of each a pass. Whoever waits for one is answered when it is done; one that
+    /// nobody waits for any more ends.
+    pub(crate) fn jobs_step(&mut self) {
+        let s = &mut self.s;
+        self.job_waits.retain(|w| { let wanted = proc::alive(w.req.pid) && proc::still_wanted(&w.req); if !wanted { s.job_stop(w.job); } wanted });
+        if s.jobs_running() == 0 { return; }
+        for d in s.jobs_pass() {
+            match self.job_waits.iter().position(|w| w.job == d.job) {
+                Some(i) => { let w = self.job_waits.remove(i); if proc::begin(&w.req) { self.answer_from(&w.req, Some(&w.cwd), &d.lines); } }
+                None => for l in &d.lines { klog!("[{}] {}", if l.starts_with(aurora_gfx::provider::style::ERR) { "warn" } else { " ok " }, aurora_gfx::provider::style::strip(l)); },
+            }
+        }
     }
 
     /// Held `CALL_NET_WAIT` calls: looked at again when frames came in and once per 10 ms tick; answered when a connection they want is

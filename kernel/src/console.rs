@@ -46,7 +46,9 @@ pub(crate) struct Console { pub(crate) s: Sess, pub(crate) queue: VecDeque<Strin
     pub(crate) switch: Option<u32>,
     /// `CALL_NET_WAIT` calls held until a connection is ready or their time passes, and when they were last
     /// looked at.
-    pub(crate) net_waits: Vec<NetWait>, pub(crate) net_waits_ms: u64 }
+    pub(crate) net_waits: Vec<NetWait>, pub(crate) net_waits_ms: u64,
+    /// Calls whose work goes on in steps (`aush::jobs`).
+    pub(crate) job_waits: Vec<JobWait> }
 
 /// A held call waiting for the person's answer. `detail` says exactly what it would do (the file or call, and the
 /// program, when a child runs on an app's behalf), so the prompt names the request, not only the permission.
@@ -303,7 +305,11 @@ impl Provider for Console {
         self.s.host.jobs.retain(|p| proc::alive(*p));
         let n = proc::interrupt(&self.s.host.jobs, self.s.me.uid);
         serial::write_line(&format!("[ ok ] terminal: ctrl-c sent SIGINT to {} program(s)", n));
-        n
+        // A long call the shell waits in ends too.
+        let mut calls = 0;
+        for w in self.job_waits.iter().filter(|w| w.req.pid == self.shell) { self.s.job_stop(w.job); calls += 1; }
+        if calls > 0 { serial::write_line(&format!("[ ok ] terminal: ctrl-c stops {} call(s)", calls)); }
+        n + calls
     }
     fn job_control(&mut self, stop: bool) -> usize {
         self.s.host.jobs.retain(|p| proc::alive(*p));

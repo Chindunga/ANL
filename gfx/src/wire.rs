@@ -128,7 +128,7 @@ record!(PkgRow { name, title, summary, version, tool, perms, requires, installed
 record!(UpdateNote { server, state, trouble });
 record!(PromptReq { app, perm, what });
 record!(ElevateReq { program, pid, user, reason });
-record!(Run { lines, effects });
+record!(Run { lines, effects, later });
 choice!(SignInMode [SignIn, EnrollAdmin, Blocked]);
 choice!(Power [Sleep, Restart, ShutDown]);
 choice!(PermGroup [BuiltIn, Installed, Process]);
@@ -267,7 +267,7 @@ impl Fallback for String { fn fallback() -> Self { String::new() } }
 impl Fallback for bool { fn fallback() -> Self { false } }
 impl Fallback for usize { fn fallback() -> Self { 0 } }
 impl Fallback for () { fn fallback() -> Self {} }
-impl Fallback for Run { fn fallback() -> Self { Run { lines: alloc::vec![String::from("\u{3}the system service did not answer")], effects: Vec::new() } } }
+impl Fallback for Run { fn fallback() -> Self { Run { lines: alloc::vec![String::from("\u{3}the system service did not answer")], effects: Vec::new(), later: None } } }
 impl Fallback for SignInMode { fn fallback() -> Self { SignInMode::Blocked } }
 impl Fallback for TaskSnapshot { fn fallback() -> Self { TaskSnapshot::default() } }
 
@@ -358,7 +358,7 @@ mod tests {
         fn read_text(&mut self, _: &str) -> Result<String, String> { Ok("hi".into()) }
         fn is_dir(&mut self, p: &str) -> Option<bool> { Some(p == "/") }
         fn search(&mut self, q: &str, n: usize) -> Vec<Found> { vec![Found { name: q.into(), path: "/x".into(), kind: Kind::Document, vis: Visibility::Private("alice".into()) }; n.min(2)] }
-        fn run(&mut self, line: &str) -> Run { Run { lines: vec![line.into()], effects: vec![Effect::Notify("t".into(), "b".into(), true), Effect::Theme(true)] } }
+        fn run(&mut self, line: &str) -> Run { Run { lines: vec![line.into()], effects: vec![Effect::Notify("t".into(), "b".into(), true), Effect::Theme(true)], later: None } }
         fn free_text(&mut self) -> String { "27 MiB free".into() }
         fn sphere_note(&mut self, _: &str) -> String { "Private".into() }
         fn about(&mut self) -> Vec<(String, String)> { vec![("CPU".into(), "x86".into())] }

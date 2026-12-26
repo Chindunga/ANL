@@ -337,15 +337,17 @@ fn main() {
             let dest = std::path::Path::new(&a[6]);
             if dest.exists() { die(format!("{}: already exists; give a new folder", a[6])); }
             let mut n = 0;
-            for item in items.iter().filter(|i| i.path == want || i.path.starts_with(&format!("{want}/")) || want.is_empty()) {
+            // (The main folder has an entry only for what it has of its own, such as quotas.)
+            for item in items.iter().filter(|i| i.path != "/" && (i.path == want || i.path.starts_with(&format!("{want}/")) || want.is_empty())) {
                 // Paths come from the store: refuse any that could climb out of the destination.
                 let rel = item.path.trim_start_matches('/');
                 if rel.split('/').any(|c| c.is_empty() || c == "." || c == "..") { die(format!("refusing unsafe path {:?} in the snapshot", item.path)); }
                 let out = dest.join(rel);
                 if item.dir { std::fs::create_dir_all(&out).unwrap_or_else(|e| die(format!("{}: {e}", out.display()))); continue; }
                 if let Some(p) = out.parent() { std::fs::create_dir_all(p).unwrap_or_else(|e| die(format!("{}: {e}", p.display()))); }
-                let data = s.read(&mut *v, item).unwrap_or_else(|e| die(format!("{}: {}", item.path, e.as_str())));
-                std::fs::write(&out, &data).unwrap_or_else(|e| die(format!("{}: {e}", out.display())));
+                let mut to = File::create(&out).unwrap_or_else(|e| die(format!("{}: {e}", out.display())));
+                s.each_piece(&mut *v, item, &mut |p| { to.write_all(p).unwrap_or_else(|e| die(format!("{}: {e}", out.display()))); Ok(()) })
+                    .unwrap_or_else(|e| { let _ = std::fs::remove_file(&out); die(format!("{}: {}", item.path, e.as_str())) });
                 n += 1;
             }
             if n == 0 && !items.iter().any(|i| i.path == want) { die(format!("{want}: not in snapshot {}", a[4])); }
@@ -354,7 +356,7 @@ fn main() {
         (Some("tm-rebuild"), Some(img)) if a.len() == 6 || a.len() == 7 => {
             // Full-system recovery onto replacement storage: a new AuraFS volume with the system files of this
             // build, then everything the snapshot holds (accounts and their key vaults, settings, every
-            // user's files), with the owners and spheres it had.
+            // user's files), with the owners, spheres, labels, tags and access lists it had.
             let (mut v, s) = store(img, &a[3]);
             let times = s.snapshots(&mut *v).unwrap_or_else(|e| die(e.as_str()));
             let t = match a[4].as_str() {
@@ -372,22 +374,14 @@ fn main() {
                 .unwrap_or_else(|e| die(format!("format: {e:?}")));
             aush::seed::populate(&mut fs, None).unwrap_or_else(|e| die(format!("seed: {e:?}")));
             let (mut files, mut dirs, mut private) = (0u32, 0u32, 0u32);
-            for item in items.iter().filter(|i| i.path != "/") {
+            for item in &items {
                 let rel = item.path.trim_start_matches('/');
-                if rel.split('/').any(|c| c.is_empty() || c == "." || c == "..") { die(format!("refusing unsafe path {:?} in the snapshot", item.path)); }
-                if item.dir {
-                    match fs.provision_dir(&item.path, item.owner, item.sphere) {
-                        Ok(()) => dirs += 1,
-                        Err(aurafs::FsError::Exists) => {}
-                        Err(e) => die(format!("{}: {}", item.path, e.as_str())),
-                    }
-                    continue;
-                }
-                let data = s.read(&mut *v, item).unwrap_or_else(|e| die(format!("{}: {}", item.path, e.as_str())));
+                if item.path != "/" && rel.split('/').any(|c| c.is_empty() || c == "." || c == "..") { die(format!("refusing unsafe path {:?} in the snapshot", item.path)); }
+                let new = fs.stat(k, &item.path).is_err();
                 // A file the system seeded (a default setting) gives way to the one in the backup.
-                if fs.stat(k, &item.path).is_ok() { fs.remove(k, &item.path).unwrap_or_else(|e| die(format!("{}: {}", item.path, e.as_str()))); }
-                fs.provision_file(&item.path, item.owner, item.sphere, aurafs::NodeKind::File, &data)
-                    .unwrap_or_else(|e| die(format!("{}: {}", item.path, e.as_str())));
+                if !item.dir && !new { fs.remove(k, &item.path).unwrap_or_else(|e| die(format!("{}: {}", item.path, e.as_str()))); }
+                s.put_back(&mut *v, item, &mut fs, &item.path).unwrap_or_else(|e| die(format!("{}: {}", item.path, e.as_str())));
+                if item.dir { dirs += new as u32; continue; }
                 files += 1;
                 if item.sphere == aurafs::Sphere::Private { private += 1; }
             }

@@ -28,7 +28,8 @@ backup onto such a disk failed at the first longer file. AuraFS files are held a
 ## Consequences
 - The memory for a file no longer depends on its length: less than 8 MiB in the host tests, most of it the test's own.
 - A file that is replaced while a program reads it takes its room on the disk until the program closes it.
-- A copy still keeps the kernel's main loop busy until it is done, and so does each `add` of up to 24 MiB.
+- A copy kept the kernel's main loop busy until it was done; it goes in steps since [ADR 0011](0011-long-work-in-steps.md). Each `add` of up
+  to 24 MiB still does.
 
 ## Revisit when
 NTFS is written, or files with holes are.

@@ -310,7 +310,7 @@ const ATTR_MAGIC: [u8; 4] = *b"AXA1";
 pub struct Attrs { pub acl: Vec<(u32, u8)>, pub xattrs: Vec<(String, Vec<u8>)> }
 
 impl Attrs {
-    fn is_empty(&self) -> bool { self.acl.is_empty() && self.xattrs.is_empty() }
+    pub fn is_empty(&self) -> bool { self.acl.is_empty() && self.xattrs.is_empty() }
 
     fn encode(&self) -> Result<Vec<u8>> {
         let mut b = vec![0u8; BLOCK];
@@ -394,6 +394,8 @@ pub struct Listing {
     pub owner: u32,
     pub size: u64,
     pub mtime: u64,
+    /// It has an access list or tags of its own.
+    pub attrs: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1385,12 +1387,12 @@ impl<D: BlockDevice> AuraFs<D> {
         for e in self.read_dir(ino)? {
             if self.hurt.contains_key(&e.ino) || self.astray(ino, e.ino) {
                 // It is there and cannot be used. Its name is for those who may know that of everything here.
-                if c.admin || dir.sphere == Sphere::Private && dir.owner == c.uid { out.push(Listing { name: e.name, ino: e.ino, kind: e.kind, sphere: Sphere::Private, owner: dir.owner, size: 0, mtime: 0 }); }
+                if c.admin || dir.sphere == Sphere::Private && dir.owner == c.uid { out.push(Listing { name: e.name, ino: e.ino, kind: e.kind, sphere: Sphere::Private, owner: dir.owner, size: 0, mtime: 0, attrs: false }); }
                 continue;
             }
             let n = self.inode(e.ino)?;
             if !Self::can_read(c, &n) { continue; }
-            out.push(Listing { name: e.name, ino: e.ino, kind: n.kind, sphere: n.sphere, owner: n.owner, size: plain_size(&n), mtime: n.mtime });
+            out.push(Listing { name: e.name, ino: e.ino, kind: n.kind, sphere: n.sphere, owner: n.owner, size: plain_size(&n), mtime: n.mtime, attrs: n.attrs != 0 });
         }
         out.sort_by(|a, b| (b.kind == NodeKind::Dir).cmp(&(a.kind == NodeKind::Dir)).then(a.name.cmp(&b.name)));
         Ok(out)
@@ -1451,6 +1453,8 @@ impl<D: BlockDevice> AuraFs<D> {
         })
     }
     pub fn is_unlocked(&self, uid: u32) -> bool { self.keys.contains_key(&uid) }
+    /// A volume of the version whose files can share blocks, with snapshots.
+    pub fn has_snapshots(&self) -> bool { self.sharing.is_some() }
     pub fn is_sealed(&self, uid: u32) -> bool { self.sealed.contains(&uid) }
 
     fn wants_encryption(&self, n: &Inode) -> bool {

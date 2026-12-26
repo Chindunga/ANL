@@ -226,25 +226,57 @@ pub mod fs {
         Ok(data)
     }
 
+    /// A file being written in parts (1.7), so it may be longer than would fit in memory. Nobody sees any of it before
+    /// [`Writer::finish`]; dropped without that, or after an error, it leaves everything as it was.
+    pub struct Writer { id: String, sent: u64, reply: Vec<u8>, open: bool }
+    impl Writer {
+        /// Makes the file at `path`, or replaces it.
+        pub fn create(path: &str) -> Result<Writer, Errno> { Self::start(path, b"w") }
+        /// Adds to the end of the file at `path` (at most 32 MiB at one time). What others add meanwhile stays too.
+        pub fn append(path: &str) -> Result<Writer, Errno> { Self::start(path, b"a") }
+        fn start(path: &str, mode: &[u8]) -> Result<Writer, Errno> {
+            let mut reply = alloc::vec![0u8; 512];
+            let (line, _, _) = file_call(sysabi::CALL_OPEN, &[b"", path.as_bytes(), mode], &mut reply)?;
+            Ok(Writer { id: String::from(line.split(' ').next().unwrap_or("")), sent: 0, reply, open: true })
+        }
+        /// How much was written so far.
+        pub fn written(&self) -> u64 { self.sent }
+        /// The next bytes. After an error it is over: `Errno::NoSpc` when the disk is full, `Errno::Pipe` when the volume was
+        /// taken out or its owner signed out.
+        pub fn write(&mut self, data: &[u8]) -> Result<(), Errno> {
+            if !self.open { return Err(Errno::BadF); }
+            for part in data.chunks(sysabi::NET_CHUNK_MAX) {
+                let all = self.sent + part.len() as u64;
+                // The answer is how long it is now: every byte must have arrived.
+                let r = match file_call(sysabi::CALL_FWRITE, &[b"", self.id.as_bytes(), part], &mut self.reply) {
+                    Ok((total, _, _)) if total.trim().parse() == Ok(all) => Ok(()),
+                    Ok(_) => Err(Errno::Pipe),
+                    Err(e) => Err(e),
+                };
+                if r.is_err() { self.give_up(); return r; }
+                self.sent = all;
+            }
+            Ok(())
+        }
+        /// It is complete: from now on it is the file.
+        pub fn finish(mut self) -> Result<(), Errno> {
+            if !self.open { return Err(Errno::BadF); }
+            self.open = false;
+            file_call(sysabi::CALL_CLOSE, &[b"", self.id.as_bytes()], &mut self.reply).map(|_| ())
+        }
+        fn give_up(&mut self) {
+            if core::mem::take(&mut self.open) { let _ = file_call(sysabi::CALL_CLOSE, &[b"", self.id.as_bytes(), b"drop"], &mut self.reply); }
+        }
+    }
+    impl Drop for Writer {
+        fn drop(&mut self) { self.give_up(); }
+    }
+
     /// Replaces (or makes) a file; readers never see half of it.
     pub fn write(path: &str, data: &[u8]) -> Result<(), Errno> {
-        let mut reply = alloc::vec![0u8; 512];
-        let (line, _, _) = file_call(sysabi::CALL_OPEN, &[b"", path.as_bytes(), b"w"], &mut reply)?;
-        let fid = String::from(line.split(' ').next().unwrap_or(""));
-        let mut res = Ok(());
-        let mut sent = 0;
-        for chunk in data.chunks(sysabi::NET_CHUNK_MAX) {
-            sent += chunk.len();
-            match file_call(sysabi::CALL_FWRITE, &[b"", fid.as_bytes(), chunk], &mut reply) {
-                // The answer is how long the file is now: every byte must have arrived.
-                Ok((total, _, _)) if total.trim().parse() == Ok(sent) => {}
-                Ok(_) => { res = Err(Errno::Pipe); break; }
-                Err(e) => { res = Err(e); break; }
-            }
-        }
-        let close: &[&[u8]] = if res.is_ok() { &[b"", fid.as_bytes()] } else { &[b"", fid.as_bytes(), b"drop"] };
-        let c = file_call(sysabi::CALL_CLOSE, close, &mut reply).map(|_| ());
-        res.and(c)
+        let mut w = Writer::create(path)?;
+        w.write(data)?;
+        w.finish()
     }
 
     /// Whether there is something at `path` (1.4). What may not be seen is not there.

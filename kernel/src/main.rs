@@ -592,7 +592,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         shell_restarts: apppkg::Restarts::new(SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS),
         init_restarts: apppkg::Restarts::new(INIT_RESTART_LIMIT, INIT_RESTART_WINDOW_MS),
         pending: VecDeque::new(), once: Vec::new(), refused: Vec::new(),
-        locks: fslock::Locks::default(), watches: fslock::Watches::default(), files: aush::files::Files::new(|p| proc::group_of(p).unwrap_or(p)), net_waits: Vec::new(), net_waits_ms: 0,
+        locks: fslock::Locks::default(), watches: fslock::Watches::default(), files: aush::files::Files::new(|p| proc::group_of(p).unwrap_or(p)), net_waits: Vec::new(), job_waits: Vec::new(), net_waits_ms: 0,
         elev: VecDeque::new(), elev_refused: Vec::new(), account_ids: Vec::new(), parked_shells: Vec::new(), switch: None };
     if cfg!(feature = "test-accounts") {
         match start_shell(&mut session) {

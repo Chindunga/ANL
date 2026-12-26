@@ -22,6 +22,7 @@ extern crate alloc;
 pub mod apfs;
 pub mod aura;
 pub mod backup;
+mod copying;
 pub mod exfat;
 pub mod ext;
 pub mod fat;
@@ -41,6 +42,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ops::{Deref, DerefMut};
 
+pub use copying::Copying;
 pub use aurafs::{normalize, AuraFs, BlockDevice, Cred, FsError, Listing, NodeKind, Result, Sphere, Stat, ADMIN_UID, SYSTEM_UID};
 
 /// Where foreign volumes appear.
@@ -303,6 +305,8 @@ pub struct Coming { mount: Option<u32>, id: u32, path: String }
 pub const PART: usize = 1 << 20;
 
 impl Mount {
+    /// A number that no other mount has had since the start.
+    pub fn number(&self) -> u32 { self.nr }
     pub fn point(&self) -> String { format!("{}/{}", MEDIA, self.name) }
     pub fn read_only(&self) -> bool { self.ro || self.vol.read_only() }
     /// Key used in VOLUMES_FILE.
@@ -405,7 +409,7 @@ impl<D: BlockDevice> Deref for Vfs<D> { type Target = AuraFs<D>; fn deref(&self)
 impl<D: BlockDevice> DerefMut for Vfs<D> { fn deref_mut(&mut self) -> &mut AuraFs<D> { &mut self.root } }
 
 fn dir_listing(name: &str, a: Access) -> Listing {
-    Listing { name: name.to_string(), ino: 0, kind: NodeKind::Dir, sphere: a.sphere(), owner: a.owner(), size: 0, mtime: 0 }
+    Listing { name: name.to_string(), ino: 0, kind: NodeKind::Dir, sphere: a.sphere(), owner: a.owner(), size: 0, mtime: 0, attrs: false }
 }
 
 impl<D: BlockDevice> Vfs<D> {
@@ -642,7 +646,7 @@ impl<D: BlockDevice> Vfs<D> {
     pub fn visible(&self, c: &Cred) -> Vec<&Mount> { self.mounts.iter().filter(|m| m.access.allows(c)).collect() }
 
     fn to_listing(e: Entry, m: &Mount) -> Listing {
-        Listing { name: e.name, ino: 0, kind: if e.dir { NodeKind::Dir } else { NodeKind::File }, sphere: m.access.sphere(), owner: m.access.owner(), size: e.size, mtime: e.mtime }
+        Listing { name: e.name, ino: 0, kind: if e.dir { NodeKind::Dir } else { NodeKind::File }, sphere: m.access.sphere(), owner: m.access.owner(), size: e.size, mtime: e.mtime, attrs: false }
     }
 
     // ---- the same calls as AuraFS, for every volume
@@ -827,25 +831,6 @@ impl<D: BlockDevice> Vfs<D> {
         if r.is_err() { self.abandon(w); return r; }
         self.finish(c, w)
     }
-    /// Writes the contents of the file `f` to `t`, a new one.
-    fn copy_contents(&mut self, c: &Cred, f: &str, t: &str) -> Result<()> {
-        // As in `read_first`.
-        let short = if self.stat(c, f)?.size > self.whole_up_to(t) as u64 { Err(FsError::TooLarge) } else { self.read_file(c, f) };
-        if short == Err(FsError::TooLarge) {
-            match self.hold(c, f) {
-                Ok(h) => {
-                    let r = self.begin(c, t, h.size).and_then(|w| self.fill(c, w, &[], &h, 0));
-                    self.release(h);
-                    if r != Err(FsError::Unsupported) { return r; }
-                }
-                Err(FsError::Unsupported) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        let data = if short == Err(FsError::TooLarge) { self.read_file(c, f) } else { short }?;
-        self.write_file(c, t, &data, false)
-    }
-
     pub fn write_file(&mut self, c: &Cred, path: &str, data: &[u8], append: bool) -> Result<()> {
         let p = normalize("/", path);
         match self.at(&p) {
@@ -905,65 +890,6 @@ impl<D: BlockDevice> Vfs<D> {
         }?;
         if let Some(pc) = self.cache { pc.gone(&p); }
         Ok(())
-    }
-
-    pub fn rename(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> {
-        let (f, t) = (normalize("/", from), normalize("/", to));
-        self.rename_inner(c, &f, &t)?;
-        // Both names: the old one no longer holds this file, the new one no longer holds what it held.
-        if let Some(pc) = self.cache { pc.gone(&f); pc.gone(&t); }
-        Ok(())
-    }
-
-    fn rename_inner(&mut self, c: &Cred, f: &str, t: &str) -> Result<()> {
-        let (f, t) = (f.to_string(), t.to_string());
-        match (self.at(&f), self.at(&t)) {
-            (At::Root, At::Root) => self.root.rename(c, &f, &t),
-            (At::Vol(i, a), At::Vol(j, b)) if i == j => {
-                if a == "/" || b == "/" { return Err(FsError::Busy); }
-                let m = self.vol_for(c, i, true)?; m.vol.rename(&a, &b)?; m.vol.keep()
-            }
-            (At::Media, _) | (_, At::Media) => Err(FsError::Denied),
-            (At::Vol(_, a), _) if a == "/" => Err(FsError::Busy),
-            (_, At::Vol(_, b)) if b == "/" => Err(FsError::Busy),
-            _ => {
-                // Across volumes: copy everything, then remove the original.
-                if self.stat(c, &f)?.kind == NodeKind::Dir {
-                    if (t.clone() + "/").starts_with(&(f.clone() + "/")) { return Err(FsError::Busy); }
-                    self.copy_tree(c, &f, &t)?;
-                    return self.remove_tree(c, &f);
-                }
-                self.copy(c, &f, &t)?;
-                self.remove(c, &f)
-            }
-        }
-    }
-
-    pub fn copy(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> {
-        let (f, t) = (normalize("/", from), normalize("/", to));
-        if let (At::Root, At::Root) = (self.at(&f), self.at(&t)) { return self.root.copy(c, &f, &t); }
-        if self.stat(c, &f)?.kind == NodeKind::Dir { return Err(FsError::IsDir); }
-        if self.exists(c, &t) { return Err(FsError::Exists); }
-        self.copy_contents(c, &f, &t)
-    }
-
-    /// Copies a folder and everything in it (any volumes). If anything
-    /// fails, the partial copy is removed and the error returned.
-    pub fn copy_tree(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> {
-        let (f, t) = (normalize("/", from), normalize("/", to));
-        if self.stat(c, &f)?.kind != NodeKind::Dir { return self.copy(c, &f, &t); }
-        if self.exists(c, &t) { return Err(FsError::Exists); }
-        if (t.clone() + "/").starts_with(&(f.clone() + "/")) { return Err(FsError::Busy); }
-        self.make_dir(c, &t)?;
-        let r = (|| {
-            for it in self.list(c, &f)? {
-                let (a, b) = (normalize(&f, &it.name), normalize(&t, &it.name));
-                if it.kind == NodeKind::Dir { self.copy_tree(c, &a, &b)?; } else { self.copy(c, &a, &b)?; }
-            }
-            Ok(())
-        })();
-        if r.is_err() { let _ = self.remove_tree(c, &t); }
-        r
     }
 
     /// Removes a folder and everything in it.

@@ -263,7 +263,7 @@ snapshot number from `tm-list` or `latest`, and a size in MiB (32 by default). I
 
 1. formats a new AuraFS volume and puts this build's system files on it (the folders backups skip, such as
    `/bin` and `/System`);
-2. copies every folder and file of the snapshot onto it with the owner and sphere each had. That includes
+2. copies every folder and file of the snapshot onto it with the owner, sphere, access list, labels and tags each had. That includes
    `/etc`, so the accounts, their PINs and key vaults, the settings and the backup configuration come back;
 3. checks the new volume and writes it to a new file (an existing file is never overwritten).
 

@@ -19,6 +19,7 @@ documents and commits named in each record.
 | [0008](0008-aurafs-held-files.md) | Open files are held in the file system and read in parts | Accepted |
 | [0009](0009-aurafs-files-in-parts.md) | Long files are written in parts, and no file is read whole without a limit | Accepted |
 | [0010](0010-foreign-files-in-parts.md) | Files on other systems' disks are held and come in parts too | Accepted |
+| [0011](0011-long-work-in-steps.md) | Long work goes on in steps in the kernel's main loop, and backups keep long files in pieces | Accepted |
 
 ## Template
 

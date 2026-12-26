@@ -31,6 +31,9 @@ pub fn label_on<D: BlockDevice>(fs: &mut AuraFs<D>, path: &str) -> u8 {
     best
 }
 
+fn own_label(i: &vfs::backup::Item) -> u8 {
+    i.attrs.xattrs.iter().find(|(k, _)| k == LABEL).and_then(|(_, v)| level(core::str::from_utf8(v).ok()?)).unwrap_or(0)
+}
 pub fn level(s: &str) -> Option<u8> { LEVELS.iter().position(|l| *l == s).map(|i| i as u8) }
 pub fn name(l: u8) -> &'static str { LEVELS.get(l as usize).copied().unwrap_or("secret") }
 
@@ -105,11 +108,32 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let (l, t) = (self.label_of(from), self.label_of(to));
         (t < l).then(|| format!("{} is {}; it may not be copied or moved to {}, which is {}", self.pretty(from), name(l), self.pretty(to), name(t)))
     }
-    /// The same for a file or folder that comes back from a backup, by the level its old place has now.
-    pub(crate) fn mac_restore(&mut self, c: &Cred, from: &str, to: &str) -> Option<String> {
-        let (l, clear) = (self.label_of(from).max(self.label_of(to)), self.clearance(c));
+    /// Whether `c` may copy one file or folder of many there: why not.
+    pub(crate) fn mac_carry(&mut self, c: &Cred, from: &str, to: &str) -> Option<String> {
+        let (l, clear) = (self.label_of(from), self.clearance(c));
         if l > clear { return Some(format!("{} is {}; your clearance is {}", self.pretty(from), name(l), name(clear))); }
         self.lower(from, to)
+    }
+    /// The level of a path in a backup: what it had then, or has now if that is higher.
+    pub(crate) fn mac_then(&mut self, snap: &[vfs::backup::Item], path: &str) -> u8 {
+        let above = |p: &str| p == "/" || path == p || path.strip_prefix(p).is_some_and(|r| r.starts_with('/'));
+        snap.iter().filter(|i| !i.attrs.xattrs.is_empty() && above(&i.path)).map(own_label).max().unwrap_or(0).max(self.label_of(path))
+    }
+    /// Whether `c` may have a file or folder back from a backup: why not. Everything comes back with the label it had
+    /// then, or has now if that is higher; and what had its level from a folder above it gets a label of its own where it
+    /// would have a lower one.
+    pub(crate) fn mac_restore(&mut self, c: &Cred, snap: &mut [vfs::backup::Item], from: &str, to: &str) -> Option<String> {
+        let (then, there, clear) = (self.mac_then(snap, from), self.label_of(to), self.clearance(c));
+        if then.max(there) > clear { return Some(format!("{} is {}; your clearance is {}", self.pretty(from), name(then.max(there)), name(clear))); }
+        for i in vfs::backup::under(snap, from) {
+            let now = self.fs.xattr_get(&Cred::KERNEL, &i.path, LABEL).ok().and_then(|v| level(core::str::from_utf8(&v).ok()?)).unwrap_or(0);
+            let now = if i.path == from && there < then { then } else { now };
+            if now > own_label(i) {
+                i.attrs.xattrs.retain(|(k, _)| k != LABEL);
+                i.attrs.xattrs.push((String::from(LABEL), name(now).as_bytes().to_vec()));
+            }
+        }
+        None
     }
 
     /// `label <path> [<level> | -]`: shows a path's level, or (admin) sets or removes its label.
