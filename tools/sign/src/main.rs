@@ -78,6 +78,9 @@ fn main() {
         // The kernel starts no program that takes more. (`apppkg::build` looks after the apps.)
         let most = apppkg::size::SYSTEM_PAGES;
         if let Some(n) = apppkg::size::pages(&body).filter(|n| *n > most) { eprintln!("aurora-sign: {}: too large: it takes {} pages of memory to start, and may take {}", p, n, most); exit(1) }
+        // (A driver's package has a few lines before the program.)
+        let start = body.windows(5).position(|w| w == b"\x7fELF\x02").unwrap_or(body.len());
+        let body = [&body[..start], &apppkg::size::trimmed(&body[start..])[..]].concat();
         let signed = sign::sign_program(&seed, &name, &body);
         assert!(matches!(sign::verify_program(&pk, &name, &signed).0, sign::Check::Valid));
         fs::write(od.join(&name), &signed).expect("write signed program");

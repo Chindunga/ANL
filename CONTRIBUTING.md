@@ -100,7 +100,7 @@ Each run leaves the serial log in `target/serial.log` (and `target/serial-<suite
 - **A program crashed.** Its report is in `/var/log/crash/NNNN-<program>-<pid>.txt` and its memory in the
   `.core` next to it. On the host, name the functions with
   `python3 scripts/symbolize.py <report.txt>` (it finds the build in the userland `target` directory), and open the core
-  with `gdb <program> <core>`.
+  with `gdb <program> <core>`, where `<program>` is the file in the `target` directory too: what is installed has no symbols.
 - **A driver keeps failing.** `drivers` lists each driver with its restarts and its last events; `devices` shows each device's lifecycle state.
 - **Tracing.** `ipc trace <pid>` logs a process's IPC; the `trace` program shows system calls; `tasks` shows
   the last context switches.

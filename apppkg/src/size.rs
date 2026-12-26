@@ -29,10 +29,53 @@ pub fn pages(elf: &[u8]) -> Option<usize> {
     usize::try_from(all).ok()?.checked_add(STACK_PAGES)
 }
 
+/// The image without what is never loaded: the names of its functions (a quarter of a program) and the table of its sections. They
+/// stay in the build's own file, where `scripts/symbolize.py` and gdb look for them. Anything that is not an ELF image with
+/// sound headers, or has something else in the way, stays as it is.
+pub fn trimmed(elf: &[u8]) -> alloc::vec::Vec<u8> {
+    let cut = || -> Option<alloc::vec::Vec<u8>> {
+        pages(elf)?;
+        let n16 = |at: usize| Some(usize::from(u16::from_le_bytes(elf.get(at..at + 2)?.try_into().ok()?)));
+        let n64 = |at: usize| usize::try_from(u64::from_le_bytes(elf.get(at..at + 8)?.try_into().ok()?)).ok();
+        let (table, size, count) = (n64(32)?, n16(54)?, n16(56)?);
+        let mut end = table.checked_add(size * count)?.max(64);
+        for i in 0..count {
+            let at = table + i * size;
+            end = end.max(n64(at + 8)?.checked_add(n64(at + 32)?)?);
+        }
+        let mut out = elf.get(..end)?.to_vec();
+        out[40..48].fill(0);
+        out[60..64].fill(0);
+        Some(out)
+    };
+    cut().unwrap_or_else(|| elf.to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec::Vec;
+
+    #[test]
+    fn what_is_not_loaded_goes() {
+        let mut e = elf(&[(1, 0, 0x100), (2, 0x40, 8)]);
+        // Where the parts are in the file: the first to 0x100, the second within it.
+        for (i, (at, len)) in [(0u64, 0x100u64), (0x40, 8)].into_iter().enumerate() {
+            e[64 + i * 56 + 8..][..8].copy_from_slice(&at.to_le_bytes());
+            e[64 + i * 56 + 32..][..8].copy_from_slice(&len.to_le_bytes());
+        }
+        e.resize(0x100, 7);
+        let whole = { let mut w = e.clone(); w[40] = 9; w[41] = 1; w[60] = 5; w[62] = 4; w.extend_from_slice(b"names of functions"); w };
+        assert_eq!(trimmed(&whole), e);
+        assert_eq!(trimmed(&e), e);
+        assert_eq!(pages(&trimmed(&whole)), pages(&whole));
+        // What is cut short, or is something else, stays as it is.
+        assert_eq!(trimmed(&whole[..0xF0]), &whole[..0xF0]);
+        for other in [&b""[..], b"text", b"\x7fELF\x02"] { assert_eq!(trimmed(other), other); }
+        let mut far = whole.clone();
+        far[64 + 32..][..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(trimmed(&far), far);
+    }
 
     fn elf(parts: &[(u32, u64, u64)]) -> Vec<u8> {
         let mut b = alloc::vec![0u8; 64];
