@@ -257,13 +257,19 @@ pub fn controls(cv: &mut Canvas, right: f32, cy: f32, dark: bool) {
 /// Wi-Fi state, 0 not connected (faint bars), 1 to 3 bars lit by signal.
 pub struct BarInfo<'a> { pub app: &'a str, pub clock: &'a str, pub find_open: bool, pub accent: Color, pub user: &'a str, pub admin: bool, pub unread: bool, pub net: u8,
     /// The menus (see `menubar::places`).
-    pub menus: &'a [(usize, crate::desktop::Rect)] }
+    pub menus: &'a [(usize, crate::desktop::Rect)],
+    /// Which desktop shows, and which have windows (bits), if there is more than one.
+    pub desks: Option<(u8, u8)> }
 
 /// Hit regions on the bar (for the window manager).
 pub fn bar_find_pill(w: f32) -> (f32, f32, f32, f32) {
     let right = bar_status_right(w) - 36.0 - 36.0 - 30.0;
     (right - 74.0, BAR_H * 0.5 - 11.0, 74.0, 22.0)
 }
+/// The boxes for the desktops, left of the Find button.
+fn bar_desk(w: f32, i: u8) -> (f32, f32, f32, f32) { (bar_find_pill(w).0 - 74.0 + i as f32 * 15.0, BAR_H * 0.5 - 4.5, 11.0, 9.0) }
+/// The one at `x`.
+pub fn bar_desk_at(w: f32, x: f32) -> Option<u8> { (0..crate::desktop::desks::DESKS).find(|&i| { let b = bar_desk(w, i); x >= b.0 - 2.0 && x < b.0 + b.2 + 2.0 }) }
 /// The account avatar at the right end of the bar (click to lock the screen).
 pub fn bar_avatar(w: f32) -> (f32, f32, f32, f32) {
     (bar_status_right(w) - 22.0, 0.0, 24.0, BAR_H)
@@ -302,6 +308,13 @@ pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
     icons::battery(cv, rx - 22.0, cy - 6.0, 22.0, 12.0, 0.82, ON_GLASS, 0.95);
     rx -= 36.0;
     icons::signal(cv, rx - 16.0, cy - 7.0, 14.0, b.net, ON_GLASS, 0.95);
+    if let Some((on, used)) = b.desks {
+        for i in 0..crate::desktop::desks::DESKS {
+            let (x, y, w, h) = bar_desk(w, i);
+            let (c, a) = if i == on { (b.accent, 1.0) } else { (WHITE, if used >> i & 1 != 0 { 0.62 } else { 0.22 }) };
+            cv.fill_rrect(x, y, w, h, 2.5, c, a);
+        }
+    }
     let (px, py, pw, ph) = bar_find_pill(w);
     let (pa, pc) = if b.find_open { (0.30, b.accent) } else { (0.10, WHITE) };
     cv.fill_rrect(px, py, pw, ph, 11.0, pc, pa);
@@ -472,7 +485,7 @@ mod bar_tests {
         let w = 1280usize;
         let draw = |f: &mut Fonts, net: u8| {
             let mut cv = Canvas::new(w, BAR_H as usize, 0x506070);
-            let b = BarInfo { app: "Terminal", clock: "Thu 10:00", find_open: false, accent: WHITE, user: "alice", admin: false, unread: false, net, menus: &[] };
+            let b = BarInfo { app: "Terminal", clock: "Thu 10:00", find_open: false, accent: WHITE, user: "alice", admin: false, desks: Some((1, 3)), unread: false, net, menus: &[] };
             bar(&mut cv, f, &b, w as f32);
             cv.px
         };

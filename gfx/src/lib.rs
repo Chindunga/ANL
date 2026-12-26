@@ -22,6 +22,7 @@ pub mod wifimenu;
 pub mod printsheet;
 pub mod filesheet;
 pub mod remote;
+pub mod shot;
 pub mod surfspec;
 /// The system-call table and constants (for the app-surface protocol, `CALL_SURFACE`).
 #[path = "../../abi/syscall.rs"]

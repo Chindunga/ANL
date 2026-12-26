@@ -178,7 +178,7 @@ fn a_window_that_comes_back_takes_the_focus() {
     d.handle(Event::Pointer { x: (r.x + r.w) as i32 - 80, y: r.y as i32 + 20 }, p);
     d.handle(Event::Button(true), p);
     d.handle(Event::Button(false), p);
-    assert!(d.wins.last().unwrap().min && d.wins.last().unwrap().app == App::Notes);
+    assert!(d.wins.iter().any(|w| w.min && w.app == App::Notes) && d.wins.last().is_some_and(|w| w.app == App::Player));
     for _ in 0..4 { d.render(); d.take_damage(); }
     d.trace.clear();
     d.ensure_open(App::Notes, p);

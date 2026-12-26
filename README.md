@@ -282,8 +282,8 @@ Existing private administrator passwords continue to work; the old public
 password does not. See [First-boot administrator enrollment](docs/ENROLLMENT.md)
 for the upgrade procedure and what to do if setup cannot continue.
 After sign-in, `enrol <name> <password>` adds standard users with private
-homes. Terminal credential arguments are visible while typing, although
-desktop history, echo and the diagnostic serial trace omit them. Never enter real credentials or attach
+homes. The Terminal shows PINs and passwords as dots while they are typed, and
+its history and the diagnostic serial trace leave them out. Never enter real credentials or attach
 real volumes when running serial-traced diagnostic media.
 
 ## Using the desktop
@@ -303,6 +303,13 @@ real volumes when running serial-traced diagnostic media.
 - Selected text is dragged to another place, into another program or onto the
   Terminal's line, and a file from Files onto a program or the Terminal. Esc
   gives a drag up.
+- Print (or Super+Shift+3) takes a picture of the screen, Alt+Print
+  (Super+Shift+5) of the window and Shift+Print (Super+Shift+4) of an area you
+  choose. They go to Pictures in your home. No program can take one.
+- There are four desktops. Super+Ctrl+Left and Super+Ctrl+Right go from one to
+  the next, with Shift the window goes along, and Super+1 to Super+4 go straight
+  there. So do the boxes on the bar, and the Window menu
+  ([how both work](docs/GRAPHICS.md#screenshots)).
 - Super+F6 focuses the shelf. Use Left/Right or Tab/Shift+Tab to move,
   Home/End to jump, Enter/Space to open, and Esc to return to the desktop.
   A high-contrast outline and label identify the focused item.

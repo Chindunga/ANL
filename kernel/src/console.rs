@@ -161,6 +161,7 @@ impl Provider for Console {
     fn file_work(&mut self) -> Result<Option<aurora_gfx::provider::FileWork>, String> { self.s.file_work() }
     fn file_stop(&mut self) { self.s.file_stop() }
     fn file_went(&self) -> String { self.s.file_went() }
+    fn picture_part(&mut self, at: u32, data: &[u8], last: bool) -> Result<String, String> { self.s.picture_part(at, data, last) }
     fn config(&mut self) -> Vec<(String, String)> { Provider::config(&mut self.s) }
     fn config_set(&mut self, key: &str, value: &str) -> Result<String, String> { Provider::config_set(&mut self.s, key, value) }
     fn pkg_install(&mut self, name: &str, system: bool) -> Result<String, String> { Provider::pkg_install(&mut self.s, name, system) }

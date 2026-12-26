@@ -133,6 +133,11 @@ These parts work without a pointer:
     Escape puts it back, and anything else (another window, a click) keeps it and goes on. The screen reader says what the
     keys do, and after each step where the window is or how large.
   - The Window menu has all of these but the quarters and the displays (`gfx/src/desktop/place.rs`).
+- **Desktops:** Super+Ctrl+Left and Super+Ctrl+Right go to the desktop before and the next one, with Shift the window goes
+  along, and Super+1 to Super+4 go to one. The screen reader says its name. See [Several desktops](GRAPHICS.md#several-desktops).
+- **Screenshots:** Print takes the screen, Alt+Print the window, Shift+Print an area; on keyboards without that key it is
+  Super+Shift with 3, 5 and 4. The arrow keys move the area and size it with Shift, Home, End, Page Up and Page Down take it
+  to the edges, Enter takes the picture and Escape gives it up. The screen reader says where the area is and how large.
 - **Find:** Super+Space opens it.
 - **Edit:** Ctrl+E in Notes opens its document in the [Text Editor](TEXT-EDITOR.md).
 - **Print:** Ctrl+P in Files (for the chosen file) and Notes. Up, Down, Home and End choose the printer, Enter

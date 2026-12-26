@@ -772,7 +772,7 @@ fn aush_dim() -> char { aurora_gfx::provider::style::DIM }
 
 /// USB HID usage -> desktop key.
 pub fn usb_key(usage: u8, mods: u8) -> Option<aurora_gfx::Key> {
-    use aurora_gfx::{desktop::Way, Key};
+    use aurora_gfx::{desktop::{desks::To, Shot, Way}, Key};
     let shift = mods & 0x22 != 0;
     let ctrl_or_super = mods & 0x99 != 0;
     let alt = if crate::keyboard::altgr_layout() { mods & 0x04 != 0 } else { mods & 0x44 != 0 };
@@ -791,11 +791,18 @@ pub fn usb_key(usage: u8, mods: u8) -> Option<aurora_gfx::Key> {
         0x3B => Key::Rename,
         0x52 if super_key => Key::MaximizeWindow,
         0x51 if super_key => Key::Place(Way::Down),
+        0x50 if super_key && mods & 0x11 != 0 => Key::Desk(To::Before),
+        0x4F if super_key && mods & 0x11 != 0 => Key::Desk(To::Next),
         0x50 if super_key => Key::Place(Way::Left),
         0x4F if super_key => Key::Place(Way::Right),
         0x2E if super_key => Key::Zoom(1),
         0x2D if super_key => Key::Zoom(-1),
         0x27 if super_key => Key::Zoom(0),
+        0x46 => Key::Shot(if mods & 0x44 != 0 { Shot::Window } else if shift { Shot::Area } else { Shot::Screen }),
+        0x20 if super_key && shift => Key::Shot(Shot::Screen),
+        0x21 if super_key && shift => Key::Shot(Shot::Area),
+        0x22 if super_key && shift => Key::Shot(Shot::Window),
+        0x1E..=0x21 if super_key && !shift => Key::Desk(To::Nr(usage - 0x1E)),
         0x28 | 0x58 => Key::Enter, 0x29 => Key::Escape, 0x2A => Key::Backspace,
         0x2B if mods & 0x11 != 0 => Key::SwitchTab(shift),
         0x2B => if shift { Key::BackTab } else { Key::Tab },

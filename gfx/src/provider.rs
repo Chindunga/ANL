@@ -294,6 +294,10 @@ pub trait Provider {
     fn file_stop(&mut self) {}
     /// Where the last thing went that `file_do` put into the trash can, or back.
     fn file_went(&self) -> String { String::new() }
+    /// The next bytes of a picture of the screen, which go to `at` in a new file in the person's Pictures; with the
+    /// `last` it is there, and this answers its path. `at` 0 gives up one that was not finished, and with no bytes that
+    /// is all.
+    fn picture_part(&mut self, _at: u32, _data: &[u8], _last: bool) -> Result<String, String> { Err(String::from("not available here")) }
     /// Settings > Region: `hostname`, `locale` and `timezone` as the system has them, and `now`, in seconds since 1970.
     fn config(&mut self) -> Vec<(String, String)> { Vec::new() }
     /// Asks the settings service to change one of them. What it takes shows in [`Provider::config`] a moment later.

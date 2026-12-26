@@ -77,8 +77,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         best
     }
 
-    /// Whether `c` may read (or with `write`, change) `path`.
-    pub fn mac_allows(&mut self, c: &Cred, path: &str, _write: bool) -> bool { self.label_of(path) <= self.clearance(c) }
+    /// Whether `c` may read (or with `write`, change) `path`. What it is allowed may come on the screen (`pictures`).
+    pub fn mac_allows(&mut self, c: &Cred, path: &str, _write: bool) -> bool {
+        let l = self.label_of(path);
+        let ok = l <= self.clearance(c);
+        if ok { self.shown = self.shown.max(l); }
+        ok
+    }
 
     /// The check made before every call: None to go on, or why it is refused.
     pub(crate) fn mac_check(&mut self, c: &Cred, id: u8, a: &[&str]) -> Option<String> {
@@ -99,6 +104,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         for (p, l) in paths.iter().zip(&levels) {
             if *l > clear { return Some(format!("{} is {}; your clearance is {}", self.pretty(p), name(*l), name(clear))); }
         }
+        self.shown = levels.iter().copied().fold(self.shown, u8::max);
         // Contents keep their level: a copy, move, archive or unpacked archive may not land lower than its source.
         if matches!(id, crate::calls::DUP | crate::calls::MOVE | crate::calls::PACK | crate::calls::UNPACK) && levels.len() == 2 { return self.lower(&paths[0], &paths[1]); }
         None

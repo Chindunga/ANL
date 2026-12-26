@@ -1,6 +1,6 @@
 //! The bar's menus at work: what each has for the window in front, the pointer and the keyboard in them, and what an
 //! item does. Almost every item is something a key, a button or a click does too.
-use super::place::Spot;
+use super::{desks::To, place::Spot};
 use crate::sysabi::{SURF_KEY_MENU, SURF_PTR_MENU};
 use super::*;
 use crate::menubar::{self, Cmd, Item, Menu, HERE};
@@ -77,6 +77,9 @@ impl Desktop {
                 v.push(Item::new("Zoom In", Cmd::Zoom(1)).keys("Super+=").on(self.zoom < ZOOM_MAX).part());
                 v.push(Item::new("Zoom Out", Cmd::Zoom(-1)).keys("Super+-").on(self.zoom > 1));
                 v.push(Item::new("Actual Size", Cmd::Zoom(0)).keys("Super+0").on(self.zoom > 1));
+                v.push(Item::new("Take Screenshot", Cmd::Shot(Shot::Screen)).keys("Print").part());
+                v.push(Item::new("Screenshot of the Window", Cmd::Shot(Shot::Window)).keys("Alt+Print").on(front.is_some()));
+                v.push(Item::new("Screenshot of an Area\u{2026}", Cmd::Shot(Shot::Area)).keys("Shift+Print"));
             }
             "Go" => {
                 if is(App::Files) { v.push(Item::new("Enclosing Folder", Cmd::Up).keys("Backspace").on(self.files.path != "/")); }
@@ -106,12 +109,18 @@ impl Desktop {
                 v.push(Item::new("Size", Cmd::Size).keys("Alt+F8").on(sizes));
                 v.push(Item::new("Next Window", Cmd::Next).keys("Alt+Tab").on(self.wins.iter().filter(|w| !w.min).count() > 1));
                 v.push(Item::new("Close Window", Cmd::Close).keys("Alt+F4").on(any));
+                let (first, last) = (self.desk == 0, self.desk + 1 == desks::DESKS);
+                v.push(Item::new("Previous Desktop", Cmd::Desk(To::Before)).keys("Super+Ctrl+Left").on(!first).part());
+                v.push(Item::new("Next Desktop", Cmd::Desk(To::Next)).keys("Super+Ctrl+Right").on(!last));
+                v.push(Item::new("Move to Previous Desktop", Cmd::Desk(To::TakeBefore)).keys("Super+Ctrl+Shift+Left").on(any && !first));
+                v.push(Item::new("Move to Next Desktop", Cmd::Desk(To::TakeNext)).keys("Super+Ctrl+Shift+Right").on(any && !last));
                 // The built-in apps in their order, then program windows in the order they opened.
                 let apps = App::ALL.into_iter().filter(|&a| self.idx(a).is_some()).map(|a| (a, String::from(crate::theme::tr(a.name()))));
                 let programs = self.clients.iter().map(|c| (App::Client(c.slot), c.title.clone()));
                 for (k, (a, title)) in apps.chain(programs).enumerate() {
                     let mut it = Item::new("(a window)", Cmd::Window(a)).tick(is(a));
                     it.text = title;
+                    if let Some(there) = self.idx(a).and_then(|i| self.elsewhere(&self.wins[i])) { it.keys = there; }
                     it.part = k == 0;
                     v.push(it);
                 }
@@ -161,7 +170,7 @@ impl Desktop {
             On::Folder => &[(FILE, &["New Folder\u{2026}", "New Text Document"]), (EDIT, &["Paste", "Select All", "Copy Path"]), (EDIT, &["Undo", "Redo"]), (FILE, &["Empty Trash\u{2026}"])],
             On::Terminal => &[(EDIT, &["Copy", "Paste", "Select All"]), (VIEW, &["Clear"])],
             On::Notes => &[(EDIT, &["Copy All"]), (FILE, &["Edit in Text Editor", "Print\u{2026}"])],
-            On::Window => &[(WINDOW, &["Minimise", "Maximise", "Restore", "Left Half", "Right Half"]), (WINDOW, &["Move", "Size"]), (WINDOW, &["Close Window"])],
+            On::Window => &[(WINDOW, &["Minimise", "Maximise", "Restore", "Left Half", "Right Half"]), (WINDOW, &["Move", "Size"]), (WINDOW, &["Move to Previous Desktop", "Move to Next Desktop"]), (WINDOW, &["Close Window"])],
             On::Desktop => &[(FILE, &["New Text Document"]), (GO, &["Home", "Applications", "Software", "Settings"]), (VIEW, &["Dark Appearance"])],
         };
         let mut v: Vec<Item> = Vec::new();
@@ -331,7 +340,7 @@ impl Desktop {
                 Key::End => { let s = m.items.iter().rposition(|i| i.on); self.menu_sel(s) }
                 Key::Enter | Key::Char(' ') => { let s = m.sel; s.map_or(Redraw::None, |i| self.menu_pick(i, p)) }
                 Key::Char(c) => { let s = m.typed(c).or(m.sel); self.menu_sel(s) }
-                Key::Lock | Key::ToggleFind | Key::TaskManager | Key::FocusShelf | Key::CycleWindow(_) | Key::CloseWindow | Key::MaximizeWindow | Key::Place(_) | Key::Display(_) | Key::MoveWindow | Key::SizeWindow | Key::Ctrl(_) | Key::Copy | Key::Rename => { self.close_menu(); return None; }
+                Key::Lock | Key::ToggleFind | Key::TaskManager | Key::FocusShelf | Key::CycleWindow(_) | Key::CloseWindow | Key::MaximizeWindow | Key::Place(_) | Key::Display(_) | Key::Desk(_) | Key::MoveWindow | Key::SizeWindow | Key::Ctrl(_) | Key::Copy | Key::Rename => { self.close_menu(); return None; }
                 _ => Redraw::None,
             },
         })
@@ -393,6 +402,8 @@ impl Desktop {
             Cmd::Notifications => self.centre_keys(),
             Cmd::Wifi => self.set_wifi(true, p),
             Cmd::Lock => self.lock("menu", p),
+            Cmd::Shot(what) => { self.shoot(what); }
+            Cmd::Desk(to) => { self.desk_key(to, p); }
             Cmd::Keys => { self.keys_list = Some(0); self.present_rect(menubar::keys_extent(self.w as f32, self.h as f32)); }
         }
     }

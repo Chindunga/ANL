@@ -187,7 +187,9 @@ impl Owned for String { type Arg<'a> = &'a str; fn arg(&self) -> &str { self } }
 impl Owned for Option<String> { type Arg<'a> = Option<&'a str>; fn arg(&self) -> Option<&str> { self.as_deref() } }
 /// An argument as the proxy method receives it, encoded as its owned form.
 pub trait PutArg { fn put_arg(&self, w: &mut W); }
+impl Owned for Vec<u8> { type Arg<'a> = &'a [u8]; fn arg(&self) -> &[u8] { self } }
 impl PutArg for &str { fn put_arg(&self, w: &mut W) { w.u32(self.len() as u32); w.0.extend_from_slice(self.as_bytes()); } }
+impl PutArg for &[u8] { fn put_arg(&self, w: &mut W) { w.u32(self.len() as u32); w.0.extend_from_slice(self); } }
 impl PutArg for Option<&str> { fn put_arg(&self, w: &mut W) { match self { None => { w.u8(0); } Some(s) => { w.u8(1); s.put_arg(w); } } } }
 macro_rules! plain_arg {
     ($($t:ty),*) => { $(
@@ -340,6 +342,7 @@ calls! {
     64 mut file_stop() -> ();
     65 ref secret_at(line: &str => String) -> Option<usize>;
     66 ref file_went() -> String;
+    67 mut picture_part(at: u32 => u32, data: &[u8] => Vec<u8>, last: bool => bool) -> Result<String, String>;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

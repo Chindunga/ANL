@@ -364,7 +364,7 @@ impl Desktop {
             _ => {
                 let chosen = s.window.max(start).min(start + l.capacity - 1);
                 apps.iter().enumerate().fold(Node::new(Role::List, "Open windows", below), |t, (k, &a)|
-                    t.child(row(crate::theme::tr(a.name()), place(k), k, count, false).value(if self.idx(a).is_some_and(|i| self.wins[i].min) { "minimized" } else { "" }).states(if k == chosen { FOCUSED } else { 0 })))
+                    t.child(row(crate::theme::tr(a.name()), place(k), k, count, false).value(match self.idx(a) { Some(i) if self.wins[i].min => self.elsewhere(&self.wins[i]).unwrap_or("minimized"), _ => "" }).states(if k == chosen { FOCUSED } else { 0 })))
             }
         };
         v.push(Control::new(MAIN, Kind::Own, main));

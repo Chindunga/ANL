@@ -34,12 +34,14 @@ use udsp::Kind;
 use dragged::{Dragged, DraggedText, DRAG_START};
 
 mod controls;
+pub mod desks;
 mod dragged;
 mod filework;
 mod menus;
 pub mod place;
 mod region;
 mod select;
+mod shoot;
 mod zoom;
 
 /// Most the screen magnifier enlarges.
@@ -73,7 +75,15 @@ pub enum Key {
     Zoom(i8),
     /// Shift with a key that moves: programs select text with it, everything else takes it as the key alone.
     Shift(Way),
+    /// Super+Ctrl with Left or Right, with Shift too, or Super with 1 to 4: another desktop.
+    Desk(desks::To),
+    /// Print, or Super+Shift with 3, 4 or 5: a picture of the screen goes to Pictures.
+    Shot(Shot),
 }
+
+/// What a picture is taken of: a whole display, an area that is chosen then, or the window in front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shot { Screen, Area, Window }
 
 /// The keys that move.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +99,8 @@ impl Key {
             Key::Ctrl('c') => return Key::Copy,
             Key::Place(way) => return Key::Display(way),
             Key::MaximizeWindow => return Key::Display(Way::Up),
+            Key::Desk(desks::To::Before) => return Key::Desk(desks::To::TakeBefore),
+            Key::Desk(desks::To::Next) => return Key::Desk(desks::To::TakeNext),
             Key::Delete => return Key::Erase,
             _ => return self,
         })
@@ -166,7 +178,11 @@ pub struct Win {
     pub r: Rect,
     /// What it was made to fill, and where it was before.
     pub placed: Option<(Rect, place::Spot)>,
+    /// It does not show: it is minimised, or on another desktop.
     pub min: bool,
+    /// Which desktop it is on, and while that is another one, whether it is minimised there.
+    pub desk: u8,
+    min_there: bool,
     body: Option<Canvas>,
     mask: Vec<u8>,
     shadow: Vec<u8>,
@@ -188,7 +204,7 @@ impl Win {
 
 impl Win {
     fn new(app: App, r: Rect) -> Self {
-        Self { app, r, placed: None, min: false, body: None, mask: Vec::new(), shadow: Vec::new(), shadow_key: (0, 0, false), dirty: true, diff: false, gen: 0, at: controls::At::default() }
+        Self { app, r, placed: None, min: false, desk: 0, min_there: false, body: None, mask: Vec::new(), shadow: Vec::new(), shadow_key: (0, 0, false), dirty: true, diff: false, gen: 0, at: controls::At::default() }
     }
 }
 
@@ -393,6 +409,11 @@ pub struct Desktop {
     keys_list: Option<usize>,
     /// The window being moved or sized with the arrow keys.
     placing: Option<place::Placing>,
+    /// The desktop that shows, and until when its name does.
+    desk: u8,
+    desk_told: Option<u64>,
+    /// Pictures of the screen, asked for and on their way to a file.
+    shots: shoot::Shots,
     /// The print sheet, while open (Ctrl+P in Files and Notes). It takes every event until it goes.
     pub sheet: Option<PrintSheet>,
     /// What Files asks (a name, or whether to delete), while it does. It takes every event too.
@@ -574,7 +595,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, keys_list: None, placing: None, focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, keys_list: None, placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, more: Vec::new(), from: None },
             notes: NotesState::default(),
@@ -799,7 +820,7 @@ impl Desktop {
                 return Some(Redraw::Full);
             }
             // Something else is asked for: the panel goes, and it is done.
-            Key::ToggleFind | Key::FocusShelf | Key::FocusMenus | Key::ContextMenu | Key::TaskManager | Key::CycleWindow(_) | Key::Lock | Key::Place(_) | Key::Display(_) | Key::MoveWindow | Key::SizeWindow => { self.set_centre(false); return None; }
+            Key::ToggleFind | Key::FocusShelf | Key::FocusMenus | Key::ContextMenu | Key::TaskManager | Key::CycleWindow(_) | Key::Lock | Key::Place(_) | Key::Display(_) | Key::Desk(_) | Key::MoveWindow | Key::SizeWindow => { self.set_centre(false); return None; }
             _ => return Some(Redraw::None),
         };
         self.centre.go(to);
@@ -1212,7 +1233,7 @@ impl Desktop {
         let app = App::Client(slot);
         let r = self.default_rect(app);
         let before = self.wins.iter().rposition(|w| !w.min);
-        self.wins.push(Win::new(app, r));
+        self.wins.push(Win { desk: self.desk, ..Win::new(app, r) });
         self.trace.push(format!("wm: open app window \"{}\" {}x{} at {},{} (surface {})", title, w, h, r.x, r.y + TITLE_H, id));
         // The new window with its shadow, the shadow of the window that had the focus, and the bar.
         self.dirty_region(self.win_extent(self.wins.len() - 1));
@@ -1477,6 +1498,8 @@ impl Desktop {
         }
         match self.idx(app) {
             Some(i) => {
+                if self.wins[i].desk != self.desk { self.go_desk(self.wins[i].desk, false); }
+                let Some(i) = self.idx(app) else { return };
                 let was_min = self.wins[i].min;
                 // (The window that has the focus until now: `raise` can't tell it once this one is back.)
                 if let (true, Some(b)) = (was_min, self.wins.iter().rposition(|w| !w.min)) { self.dirty_region(self.win_extent(b)); }
@@ -1489,7 +1512,7 @@ impl Desktop {
                 // (the focused app's name) and the shelf (which apps run).
                 let before = self.wins.iter().rposition(|w| !w.min);
                 let r = self.default_rect(app);
-                self.wins.push(Win::new(app, r));
+                self.wins.push(Win { desk: self.desk, ..Win::new(app, r) });
                 self.trace.push(format!("wm: open {}", app.name()));
                 let top = self.wins.len() - 1;
                 self.dirty_region(self.win_extent(top));
@@ -1527,6 +1550,9 @@ impl Desktop {
         if let Some(top) = self.wins.iter().rposition(|w| !w.min) { self.dirty_region(self.win_extent(top)); }
         self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
         self.dirty_shelf();
+        // Under the others: the last one is the one in front.
+        let w = self.wins.remove(i);
+        self.wins.insert(0, w);
     }
 
     pub fn close(&mut self, app: App) {
@@ -1854,7 +1880,7 @@ impl Desktop {
             Effect::Windows => {
                 let rows: Vec<String> = self.wins.iter().rev().enumerate().map(|(z, w)| format!("  {:<9} {:>4}x{:<4} at {:>4},{:<4} {}",
                     w.app.name(), w.r.w as i32, w.r.h as i32, w.r.x as i32, w.r.y as i32,
-                    if w.min { "minimised" } else if z == 0 { "focused" } else { "" })).collect();
+                    if w.desk != self.desk { crate::desktop::desks::NAMES[w.desk as usize] } else if w.min { "minimised" } else if z == 0 { "focused" } else { "" })).collect();
                 self.term.push(format!("{}{} windows (top first)", crate::provider::style::DIM, rows.len()));
                 for r in rows { self.term.push(r); }
             }
@@ -1899,6 +1925,7 @@ impl Desktop {
         self.navigate(&home, p);
         if !same {
             self.files_forget();
+            self.shots_forget(false, p);
             self.close(App::TaskManager);
             self.close(App::Player);
             self.close(App::Software);
@@ -2035,12 +2062,14 @@ impl Desktop {
             else { soon(t.until); }
         }
         if let Some(s) = &self.switcher { soon(s.2); }
+        if let Some(t) = self.desk_told { soon(t); }
         for a in self.clients.iter().filter_map(|c| c.asked) { soon(a.2 + SURF_SIZE_WAIT_MS); }
         if let Some(at) = self.notes_edited { soon(at); }
         if let Some(a) = &self.settings.region.asked { soon(a.3); }
         if let Some(n) = self.settings.region.net { soon(n.1); }
         if self.settings.backups.work.is_some() { soon(self.settings.backups.look); }
         if let Some(k) = &self.files.work { soon(k.look); }
+        if self.shots.busy() { soon(0); }
         if self.band_pull() != 0.0 { soon(self.now + BAND_MS); }
         if !self.clipboard.is_empty() { soon(self.clip_at.saturating_add(CLIP_TTL_MS)); }
         if let Some(l) = &self.locked {
@@ -2085,6 +2114,8 @@ impl Desktop {
         self.menu = None;
         self.keys_list = None;
         self.placing = None;
+        self.desk_told = None;
+        self.shots_forget(true, p);
         self.sheet = None;
         self.asking = None;
         self.switcher = None;
@@ -2112,6 +2143,7 @@ impl Desktop {
         if self.soft_tick(now_ms, p) { r = Redraw::Full; }
         if self.backup_tick(now_ms, p) { r = Redraw::Full; }
         if self.files_tick(now_ms, p) { r = Redraw::Full; }
+        if self.shots_tick(p) { r = Redraw::Full; }
         if self.band_tick() { r = Redraw::Full; }
         if let Some(l) = self.locked.as_mut() {
             if l.issued.is_some() && now_ms >= l.issued_until {
@@ -2207,6 +2239,7 @@ impl Desktop {
         if self.toast.as_ref().map_or(false, |t| t.since != 0 && now_ms >= t.until) { self.toast = None; self.toast_damage(); r = Redraw::Full; }
         if self.unanswered_sizes() { r = Redraw::Full; }
         if self.switcher.as_ref().is_some_and(|s| now_ms >= s.2) { self.hide_switcher(); r = Redraw::Full; }
+        if self.desk_tick() { r = Redraw::Full; }
         if !self.clipboard.is_empty() && now_ms >= self.clip_at.saturating_add(CLIP_TTL_MS) {
             self.clipboard.clear();
             self.trace.push(format!("clipboard: emptied ({} min old)", CLIP_TTL_MS / 60_000));
@@ -2427,6 +2460,8 @@ impl Desktop {
                 Event::Wheel(_) | Event::Held(_) | Event::With { .. } | Event::Menu => Redraw::None,
             };
         }
+        if let Event::Key(Key::Shot(what)) = ev { return self.shoot(what); }
+        if let Some(r) = self.pick_event(ev) { return r; }
         // Escape ends a drag, and so does a question on the screen.
         let asked = self.elevate.is_some() || self.prompt.is_some() || self.sheet.is_some() || self.asking.is_some();
         if (asked || ev == Event::Key(Key::Escape)) && self.drag_ends() && !asked { self.trace.push(String::from("drag: given up")); return Redraw::Full; }
@@ -2693,6 +2728,7 @@ impl Desktop {
             if inside(chrome::bar_avatar(wf)) { self.lock("bar", p); return Redraw::Full; }
             if wifimenu::icon_rect(wf).contains(x, y) { let o = self.wifi.is_none(); self.set_wifi(o, p); return Redraw::Full; }
             if inside(chrome::bar_find_pill(wf)) { let o = !self.find_open; self.set_find(o, p); return Redraw::Full; }
+            if self.desks_used().is_some() { if let Some(n) = chrome::bar_desk_at(wf, x) { self.go_desk(n, false); return Redraw::Full; } }
             if let Some(t) = self.menu_under(x, y) {
                 self.open_menu(t, false, p);
                 if let Some(m) = &mut self.menu { m.held = true; }
@@ -2979,6 +3015,7 @@ impl Desktop {
         match k {
             Key::Place(way) => return self.place_key(way),
             Key::Display(way) => return self.display_key(way),
+            Key::Desk(to) => return self.desk_key(to, p),
             Key::MoveWindow | Key::SizeWindow => return self.start_placing(k == Key::SizeWindow),
             _ => {}
         }
@@ -3992,7 +4029,7 @@ impl Desktop {
             root = root.child(d);
         }
         if let Some(t) = &self.toast { root = root.child(Node::new(Role::Status, t.title.clone(), full).value(t.body.clone())); }
-        self.placing_nodes().into_iter().fold(root, |r, n| r.child(n))
+        self.placing_nodes().into_iter().chain(self.desk_node()).chain(self.pick_nodes()).fold(root, |r, n| r.child(n))
     }
 
     /// The Unicode input method. Returns the key to handle (a composed character, or `k` untouched), or None
@@ -4464,10 +4501,11 @@ impl Desktop {
                 win.body = Some(Canvas::new(bw, bh, 0));
                 win.mask = corner_mask(bw, bh);
             }
+            let here = self.desk;
             let previews: Vec<_> = apps.into_iter().filter(|_| tasks.view == TaskView::Windows).filter_map(|app| {
                 let w = low.iter().chain(high.iter()).find(|w| w.app == app)?;
                 let input_hidden = app == App::Terminal && !term.input.is_empty();
-                Some(task_manager::Preview { app, pixels: if input_hidden { None } else { w.body.as_ref() }, minimized: w.min, input_hidden })
+                Some(task_manager::Preview { app, pixels: if input_hidden { None } else { w.body.as_ref() }, away: if w.desk != here { Some(desks::NAMES[w.desk as usize]) } else if w.min { Some("Minimized") } else { None }, input_hidden })
             }).collect();
             let cv = win.body.as_mut().unwrap();
             cv.px.fill(0);
@@ -4563,7 +4601,7 @@ impl Desktop {
         // A program's window goes by its title.
         let front = top.and_then(|i| match self.wins[i].app { App::Client(slot) => self.clients.iter().find(|c| c.slot == slot), _ => None }).map(|c| c.title.clone());
         let app = front.as_deref().unwrap_or_else(|| top.map_or("Aurora", |i| crate::theme::tr(self.wins[i].app.name())));
-        let titles = self.menu_titles();
+        let (titles, desks) = (self.menu_titles(), self.desks_used());
         let (app, menus) = crate::menubar::places(&mut self.fonts, app, &self.clock, &titles, wf);
         self.bar_menus = menus;
         let (accent, find_open, admin, unread, net) = (self.accent, self.find_open, self.admin, self.centre.unread > 0, self.net);
@@ -4580,7 +4618,7 @@ impl Desktop {
                 cv.fill_rrect(x - width / 2.0, sy - 31.0, width, 26.0, 6.0, BLACK, 1.0);
                 fonts.draw_centered(cv, face, 15.0, x, sy - 13.0, label, WHITE, 1.0);
             }
-            let info = BarInfo { app: &app, clock, find_open, accent, user, admin, unread, net, menus };
+            let info = BarInfo { app: &app, clock, find_open, accent, user, admin, unread, net, menus, desks };
             chrome::bar(cv, fonts, &info, wf);
         });
         self.trace.append(&mut self.comp.trace);
@@ -4589,8 +4627,8 @@ impl Desktop {
 
     /// Something is drawn over the windows (a panel, a menu, a question, a caption), besides a toast.
     fn covered(&self) -> bool {
-        self.locked.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.menu.is_some() || self.label.is_some() || self.keys_list.is_some() || self.placing.is_some() || self.sheet.is_some() || self.asking.is_some()
-            || self.switcher.is_some() || self.prompt.is_some() || self.elevate.is_some() || self.ime.is_some() || !self.ime_caption.is_empty()
+        self.locked.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.menu.is_some() || self.label.is_some() || self.keys_list.is_some() || self.placing.is_some() || self.shots.picking() || self.sheet.is_some() || self.asking.is_some()
+            || self.switcher.is_some() || self.desk_told.is_some() || self.prompt.is_some() || self.elevate.is_some() || self.ime.is_some() || !self.ime_caption.is_empty()
             || (self.access.reader && !self.caption.is_empty())
     }
     /// The bar, or the shelf (its shadow, or the name over what has the keyboard there), is drawn over a window at `r`.
@@ -4830,6 +4868,7 @@ impl Desktop {
         self.comp.back.set_clip(Some((0, 0, self.w, self.h)));
         self.draw_overlays();
         self.comp.back.set_clip(None);
+        self.keep_shot();
         self.saved_at = None;
         // A lifted window carries the pointer in its layer.
         if self.lift.is_none() { self.draw_cursor(); }
@@ -4874,8 +4913,10 @@ impl Desktop {
         if let Some((req, focus)) = &self.prompt { sysui::permission_prompt(&mut self.comp.back, &mut self.fonts, req, *focus, self.accent, &pal); }
         if let Some(e) = &self.elevate { if self.locked.is_none() { sysui::elevation_prompt(&mut self.comp.back, &mut self.fonts, e, self.accent, &pal); } }
         self.draw_placing();
+        self.draw_desk();
         self.draw_toast();
         self.draw_label();
+        self.draw_pick();
         self.draw_caption();
     }
 

@@ -19,6 +19,7 @@ pub mod jobs;
 pub mod filework;
 pub mod mac;
 pub mod mended;
+pub mod pictures;
 pub mod printers;
 pub mod revoke;
 pub mod rounds;
@@ -226,6 +227,9 @@ pub struct Session<D: BlockDevice, H: Host> {
     filework: Option<filework::Asked>,
     /// Where the last thing went that Files put into the trash can or back.
     went: String,
+    /// A picture of the screen on its way into a file, and the highest label of anything there was to see.
+    picture: Option<pictures::Coming>,
+    shown: u8,
 }
 
 /// Daily sleep/wake schedule (`sleep=HH:MM`, `wake=HH:MM`).
@@ -393,7 +397,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         for a in &accounts { if a.vault.is_some() { fs.require_encryption(a.uid); } }
         let me = Account { uid: 65534, name: "guest".into(), admin: false, pin: String::new(), home: "/public".into(), vault: None };
         let mut s = Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, keep_keys: Vec::new(), index: Index::new(), index_dirty: true,
-            fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(), rounds: rounds::State::default(), filework: None, went: String::new(),
+            fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(), rounds: rounds::State::default(), filework: None, went: String::new(), picture: None, shown: 0,
             audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new(), revocation: None, updates: updates::State::default(), system: sysupdate::State::default(), jobs: Vec::new(), job_no: 0 };
         s.backup_load();
         s.mac_load();
@@ -2268,6 +2272,7 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn file_work(&mut self) -> Result<Option<FileWork>, String> { Session::file_work(self) }
     fn file_stop(&mut self) { Session::file_stop(self) }
     fn file_went(&self) -> String { Session::file_went(self) }
+    fn picture_part(&mut self, at: u32, data: &[u8], last: bool) -> Result<String, String> { Session::picture_part(self, at, data, last) }
     fn config(&mut self) -> Vec<(String, String)> {
         let mut v = self.host.settings();
         if !v.is_empty() { v.push((String::from("now"), format!("{}", self.host.epoch()))); }

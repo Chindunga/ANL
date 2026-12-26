@@ -121,11 +121,12 @@ fn the_keyboard_in_menus() {
     t.key(Key::Right);
     assert_eq!((t.open(), t.chosen().as_str()), (Some("View"), "Dark Appearance"));
     // What cannot be used is passed over, around the ends too; a letter goes to the next that begins with it.
-    t.key(Key::Down);
-    t.key(Key::Down);
-    assert_eq!(t.chosen(), "Dark Appearance");
+    for next in ["Zoom In", "Take Screenshot", "Screenshot of an Area\u{2026}", "Dark Appearance"] {
+        t.key(Key::Down);
+        assert_eq!(t.chosen(), next);
+    }
     t.key(Key::End);
-    assert_eq!(t.chosen(), "Zoom In");
+    assert_eq!(t.chosen(), "Screenshot of an Area\u{2026}");
     t.key(Key::Char('d'));
     let dark = t.d.dark;
     t.key(Key::Enter);
@@ -344,7 +345,7 @@ fn the_menu_of_the_other_button() {
     // Title bars have the window's; the button does nothing while the other one is held, nor on the bar.
     t.at(r.x + r.w * 0.6, r.y + 12.0);
     t.ev(Event::Menu);
-    assert_eq!(items(&t), ["Minimise", "Maximise", "Left Half", "Right Half", "Move", "Size", "Close Window"]);
+    assert_eq!(items(&t), ["Minimise", "Maximise", "Left Half", "Right Half", "Move", "Size", "Move to Next Desktop", "Close Window"]);
     t.key(Key::Char('c'));
     t.key(Key::Enter);
     assert_eq!(t.d.focused(), None);

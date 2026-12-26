@@ -199,7 +199,7 @@ impl Desktop {
 
     /// Reads the folder again, with the same place in it, and chooses what is called one of `names`; without any, what
     /// was chosen before.
-    fn files_again(&mut self, names: &[String], p: &mut dyn Provider) {
+    pub(super) fn files_again(&mut self, names: &[String], p: &mut dyn Provider) {
         let (path, scroll) = (self.files.path.clone(), self.files.scroll);
         let was: Vec<String> = if names.is_empty() { self.files_chosen().into_iter().map(|c| c.0).collect() } else { names.to_vec() };
         self.navigate(&path, p);

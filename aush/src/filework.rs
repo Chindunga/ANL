@@ -45,7 +45,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     fn quietly(&mut self, id: u8, args: &[&str]) -> Result<(), String> { why(&self.call(id, args).lines).map_or(Ok(()), Err) }
 
     /// `name` in `dir`, or if that is taken "name 2", "name 3"...
-    fn free_in(&mut self, c: &Cred, dir: &str, name: &str) -> String {
+    pub(crate) fn free_in(&mut self, c: &Cred, dir: &str, name: &str) -> String {
         let (stem, end) = match name.rfind('.') { Some(i) if i > 0 => name.split_at(i), _ => (name, "") };
         let mut n = 1;
         loop {

@@ -23,7 +23,7 @@ const NAME_MAX: f32 = 280.0;
 #[derive(Clone, PartialEq)]
 pub enum Cmd {
     NewText, File(crate::filesheet::Ask), Open, EditFile, EditNotes, Print, Trash, PutBack, Undo, Redo, Cut, Copy, Paste, SelectAll, CopyPath, CopyAll, Clear, Tasks(crate::task_manager::View), Dark, Zoom(i8),
-    Up, Folder(&'static str), App(App), Page(usize), Minimise, Maximise, Half(bool), Move, Size, Close, Next, Window(App), Find, Keys, Notifications, Wifi, Lock,
+    Up, Folder(&'static str), App(App), Page(usize), Minimise, Maximise, Half(bool), Move, Size, Close, Next, Window(App), Find, Keys, Notifications, Wifi, Lock, Shot(crate::desktop::Shot), Desk(crate::desktop::desks::To),
 }
 
 #[derive(Clone)]
@@ -158,7 +158,7 @@ impl Menu {
 }
 
 /// The keys Help lists, and what they do.
-pub const KEYS: [(&str, &str); 28] = [
+pub const KEYS: [(&str, &str); 33] = [
     ("Super+Space", "Find apps, files and folders"),
     ("Super+F10", "The menus on the bar"),
     ("Shift+F10  Menu", "The menu for what is chosen, as with the right button"),
@@ -170,10 +170,15 @@ pub const KEYS: [(&str, &str); 28] = [
     ("Super+Left  Super+Right", "Fill a half of the screen, then a quarter"),
     ("Super+Down", "Restore or minimise the window"),
     ("Super+Shift+Arrow", "Move the window to another display"),
+    ("Super+Ctrl+Left  +Right", "The desktop before, the next one"),
+    ("Super+Ctrl+Shift+Arrow", "Take the window there"),
+    ("Super+1  to  Super+4", "Go to a desktop"),
     ("Alt+F7  Alt+F8", "Move or size the window with the arrow keys"),
     ("Alt+F4", "Close the window"),
     ("Ctrl+Shift+Esc", "Task Manager"),
     ("Super+N", "Notifications"),
+    ("Print  Super+Shift+3", "Take a screenshot"),
+    ("Alt+Print  Shift+Print", "Screenshot of the window, of an area you choose"),
     ("Super+L", "Lock the screen"),
     ("Super+=  Super+-  Super+0", "Magnify the screen: more, less, off"),
     ("Ctrl+X  Ctrl+C  Ctrl+V", "Cut, copy and paste in Files"),

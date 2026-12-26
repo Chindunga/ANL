@@ -5068,7 +5068,7 @@ def display_smoke():
                 q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
-                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); text_drag(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); wheel_desktop(q, require); advanced_output(q, require)
+                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); text_drag(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); taken = screenshots(q, require); desktops(q, require); wheel_desktop(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
@@ -5078,6 +5078,7 @@ def display_smoke():
             finally:
                 import shutil; shutil.copy(SER, f"target/serial-display-{w}.log")
                 q.quit()
+        same_picture(disk, *taken)
     finally:
         if os.path.exists(conf): os.remove(conf)
 
@@ -5471,8 +5472,69 @@ def context_menus(q, require):
     for x in (720, 860, 1000): q.move(x, 330); time.sleep(0.2)
     q.shot("files-box"); q.mon("mouse_button 0", 0.4); require(r"files: \d+ chosen", k, 15)
     k = q.mark(); q.right(1000, 690); require(r"menu: of the desktop \(6 item", k, 15); q.shot("menu-desktop"); q.click(500, 667); require(r"menu: closed", k, 15)
-    k = q.mark(); q.right(700, 162); require(r"menu: of the window \(7 item", k, 15); keys("esc")
+    k = q.mark(); q.right(700, 162); require(r"menu: of the window \(8 item", k, 15); keys("esc")
     q.click(100, 300)
+
+
+def screenshots(q, require):
+    """Print takes a picture of the screen, with Alt of the window in front, with Shift of an area that is chosen then. They
+    go to Pictures. Returns what `same_picture` compares once the machine is off."""
+    def keys(*ks):
+        for k in ks: q.mon(f"sendkey {k}", 0.3)
+    saved = r"screenshot: saved, (\d+) byte\(s\), (Screenshot \d[^\n]*?\.png)"
+    q.click(100, 300); q.run("wipe"); time.sleep(1.0); q.shot("taken-screen")
+    k = q.mark(); keys("print"); require(r"screenshot: 1024x768(?=\s)", k, 15); whole = require(saved, k, 90).group(2)
+    q.shot("taken-toast")
+    k = q.mark(); keys("alt-print"); require(r"screenshot: 600x430(?=\s)", k, 15); require(saved, k, 60)
+    k = q.mark(); keys("shift-print"); require(r"screenshot: choosing an area", k, 15); time.sleep(0.5); q.drag(200, 200, 500, 400)
+    require(r"screenshot: 301x201(?=\s)", k, 15); require(saved, k, 60)
+    k = q.mark(); keys("meta_l-shift-4"); require(r"screenshot: choosing an area", k, 15); keys("right", "shift-down"); q.mon("screendump target/shots/taken-area.ppm", 1.0)
+    keys("ret"); require(r"screenshot: 512x392(?=\s)", k, 15); require(saved, k, 60)
+    k = q.mark(); keys("shift-print"); require(r"screenshot: choosing an area", k, 15); keys("esc"); require(r"screenshot: given up", k, 15)
+    q.run(f'dup "/home/alice/Pictures/{whole}" /public/taken.png'); q.run("info /public/taken.png", r"out: [^\n]*KiB"); q.run("sync", r"cmd: ")
+    return "/public/taken.png", "taken-screen"
+
+
+def desktops(q, require):
+    """Four desktops: by the keyboard, by the boxes on the bar, with the window in front, and by what brings a window to the front."""
+    def keys(*ks):
+        for k in ks: q.mon(f"sendkey {k}", 0.3)
+    k = q.mark(); keys("meta_l-ctrl-right"); require(r"wm: desktop 2 \(0 window", k, 15); q.shot("desktop-two")
+    k = q.mark(); q.click(363, 721); require(r"wm: desktop 1 \([1-9]", k, 15); require(r"focus=Files", k, 15)
+    k = q.mark(); keys("meta_l-ctrl-shift-right"); require(r"wm: desktop 2 \(1 window\(s\)\), with Files", k, 15); time.sleep(1.2); q.shot("desktop-files")
+    k = q.mark(); q.click(757, 16); require(r"wm: desktop 1 \([1-9]", k, 15); q.click(100, 300); q.run("echo on the first", r"out: on the first")
+    k = q.mark(); keys("meta_l-2"); require(r"wm: desktop 2 \(1 window", k, 15)
+    k = q.mark(); keys("meta_l-ctrl-shift-left"); require(r"wm: desktop 1 \([2-9]\d* window\(s\)\), with Files", k, 15)
+    q.click(100, 300)
+
+
+def same_picture(disk, path, shot):
+    """The picture in the file on `disk` is what QEMU's own picture `shot` of the screen shows, but for the pointer and the clock."""
+    import struct, zlib
+    out = "target/taken.png"
+    if os.path.exists(out): os.remove(out)
+    subprocess.run(["cargo", "run", "-q", "-p", "aurafs-tool", "--", "get", disk, path, out], check=True)
+    b, at, z = open(out, "rb").read(), 8, b""
+    w, h, depth, kind = struct.unpack(">IIBB", b[16:26])
+    while at < len(b):
+        n, name = struct.unpack(">I4s", b[at:at + 8]); data = b[at + 8:at + 8 + n]
+        if struct.unpack(">I", b[at + 8 + n:at + 12 + n])[0] != zlib.crc32(name + data): failures.append(f"screenshot: the sum of {name} is wrong")
+        if name == b"IDAT": z += data
+        at += 12 + n
+    raw, rows, above = zlib.decompress(z), [], bytearray(w * 3)
+    for y in range(h):
+        kind_of, row = raw[y * (w * 3 + 1)], bytearray(raw[y * (w * 3 + 1) + 1:(y + 1) * (w * 3 + 1)])
+        if kind_of == 1:
+            for i in range(3, len(row)): row[i] = (row[i] + row[i - 3]) & 255
+        elif kind_of == 2: row = bytearray((a + b) & 255 for a, b in zip(row, above))
+        rows.append(row); above = row
+    with open(f"target/shots/{shot}.ppm", "rb") as f:
+        f.readline(); size = tuple(map(int, f.readline().split())); f.readline(); screen = f.read()
+    if (w, h, depth, kind) != (*size, 8, 2): failures.append(f"screenshot: {w}x{h}, depth {depth}, kind {kind}, of a screen {size}"); return
+    # The bar has the clock, and the pointer is beside the shelf.
+    off = [(x, y) for y in range(32, h) for x in range(w) if not (980 <= x and 680 <= y) and rows[y][x * 3:x * 3 + 3] != screen[(y * w + x) * 3:(y * w + x) * 3 + 3]]
+    print(f"  screenshot: {len(b)} bytes, {len(off)} pixel(s) differ from the screen")
+    if off: failures.append(f"screenshot: {len(off)} pixel(s) are not as on the screen, the first at {off[0]}")
 
 
 def terminal_select(q, require):

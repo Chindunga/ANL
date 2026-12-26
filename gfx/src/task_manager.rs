@@ -158,7 +158,8 @@ impl State {
 pub struct Preview<'a> {
     pub app: App,
     pub pixels: Option<&'a Canvas>,
-    pub minimized: bool,
+    /// Why it does not show.
+    pub away: Option<&'static str>,
     pub input_hidden: bool,
 }
 
@@ -505,7 +506,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
             f.draw(cv, Face::Semibold, T_BODY, r.x + 36.0, cy + 4.5, win.app.name(), pal.ink, 1.0, 0.0);
             if r.w >= 146.0 {
                 f.draw_right(cv, Face::Regular, T_SMALL, r.x + r.w - 11.0, cy + 4.0,
-                    if win.minimized { "Minimized" } else { "Live" }, pal.ink2, 1.0);
+                    win.away.unwrap_or("Live"), pal.ink2, 1.0);
             }
         }
     }

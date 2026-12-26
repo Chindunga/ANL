@@ -84,6 +84,37 @@ the text goes with the pointer, drawn like a menu over the windows, on every dis
 - **Out of the Terminal:** a press on what is selected holds it. If the pointer does not move, that press ends the selection.
 - **Given up** by Escape, by the lock screen and by a question on the screen. The log has the number of characters, never the text.
 
+## Screenshots
+
+`gfx/src/desktop/shoot.rs` takes them and `gfx/src/shot.rs` makes the PNG file.
+
+- **What is taken:** Print (or Super+Shift+3) takes the display the pointer is on, Alt+Print (Super+Shift+5) the window in front, and
+  Shift+Print (Super+Shift+4) an area, chosen by dragging or with the arrow keys. The View menu has all three. The pointer is
+  never on them. A window's picture has only the window, also where another covers it, and its round corners are clear.
+- **Where it goes:** `~/Pictures/Screenshot <date> <time>.png`. A notice says so.
+- **No program can take one**, and none is told of one. There is no call for it: the picture goes from the desktop to the
+  kernel, which writes it as the person (`aush/src/pictures.rs`).
+- **Labels:** the file gets the highest [level](SECURITY-BASELINE.md#labels-and-clearances) of what the person has read since
+  signing in, as that may be on the screen. It is refused if that is above their clearance.
+- **Never of the lock screen,** nor while a permission or administrator question is up. What was asked for before the screen
+  was locked, and not drawn by then, is dropped, and all of it is when another person signs in.
+- **It does not hold the desktop up:** the file is made and written in pieces of at most 40 KiB, one between two pictures. At most four wait.
+- **The log** has the kind and the size of a picture, never what is on it.
+
+## Several desktops
+
+`gfx/src/desktop/desks.rs` has four desktops, which share the displays. Each window is on one of them.
+
+- **Going there:** Super+Ctrl with Left or Right, Super+1 to Super+4, the Window menu, or the boxes on the bar, which are there
+  as soon as a second desktop is in use. With Shift, Super+Ctrl+Left or Right takes the window in front along. There is no going
+  around at the ends, and nothing happens while the mouse button is held.
+- **A window elsewhere** is treated as a minimised one: it is not drawn and gets no keys, and its program goes on. It
+  remembers whether it was minimised on its own desktop.
+- **Whatever brings a window to the front goes to its desktop:** the shelf, the Window menu (which says where each window
+  is), the Task Manager, Find, a file opened in it. A new window comes up on the desktop that shows. Alt+Tab stays on it.
+- **Its name** shows for a moment in the middle of the screen, and the screen reader says it.
+- **All displays change together.** The desktops are the session's: they are as they were when the person comes back.
+
 ## Selecting in the Terminal
 
 `gfx/src/desktop/select.rs` turns presses and keys into a selection, and `TermState` in `gfx/src/apps.rs` keeps it.

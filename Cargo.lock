@@ -140,6 +140,7 @@ dependencies = [
  "aurora-intl",
  "fontdue",
  "libm",
+ "miniz_oxide",
  "rustybuzz",
  "udsp",
  "unicode-bidi",
