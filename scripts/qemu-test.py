@@ -7546,7 +7546,8 @@ def print_smoke():
         n = q.mark(); q.mon("sendkey x", 0.3); q.mon("sendkey ctrl-p", 0.3); require(r"proc: edit: asked", n, 15); q.shot("print-edit-asks")
         q.mon("sendkey tab", 0.3); q.mon("sendkey ret", 0.3); require(r"proc: edit: saved \(\d+ bytes\)", n, 15); require(r"print sheet: open for page.txt", n, 15); q.shot("print-edit")
         n = q.mark(); q.mon("sendkey ret", 0.3); require(r"print sheet: page.txt sent to 'office'", n, 15)
-        require(rf"\[ ok \] print: job \d+ \({len(text) + 1} bytes\) sent to {re.escape(P)}/ipp/print", n, 30)
+        # (The file ends with a new line, and there is an x more.)
+        require(rf"\[ ok \] print: job \d+ \({len(text) + 2} bytes\) sent to {re.escape(P)}/ipp/print", n, 30)
         n = q.mark(); q.mon("sendkey ctrl-w", 0.3); require(r'wm: app window "page\.txt" gone', n, 15)
         q.click(100, 300)
         # Printers in Settings: found, added, made the default, trusted by the certificate that is shown, and removed.
@@ -7610,6 +7611,11 @@ def print_smoke():
         n = q.mark(); q.run("print ~/page.txt on strong", r"out: [^\n]*job \d+ for 'strong'")
         m = require(rf"\[ ok \] print: job \d+ \(\d+ bytes\) sent to {re.escape(L)}: printer job (\d+)", n, 30)
         if open(f"{jobs}-tls/job-{m.group(1)}.bin", "rb").read().rstrip(b"\n") != text.encode(): failures.append("print: the printer with an RSA certificate got something else than the page")
+        # More than fits into one record.
+        long = open("target/print-long.txt", "rb").read()
+        n = q.mark(); q.run("print /media/aurora-data/long.txt on strong", r"out: [^\n]*job \d+ for 'strong'")
+        m = require(rf"\[ ok \] print: job \d+ \({len(long)} bytes\) sent to {re.escape(L)}: printer job (\d+)", n, 30)
+        if open(f"{jobs}-tls/job-{m.group(1)}.bin", "rb").read() != long: failures.append("print: a longer document came over TLS as something else")
         # Pages that are drawn while they are sent, over TLS.
         T = "ipps://strongroom.local:47632/ipp/pages"
         n = q.mark(); q.run(f"print add sealed {T}", r"out: [^\n]*printer 'sealed' added"); require(rf"\[ ok \] print: {re.escape(T)} can: [^\n]*raster=300/rotated", n, 30)

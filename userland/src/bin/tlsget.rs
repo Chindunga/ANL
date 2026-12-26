@@ -17,7 +17,7 @@ use embedded_tls::Aes128GcmSha256;
 #[path = "../tls.rs"]
 #[allow(dead_code)]
 mod tls;
-use tls::{hello, Authority, Checked, Stream};
+use tls::{hello, Authority, Checked, Stream, READ_BUF, WRITE_BUF};
 entry!(main);
 heap!(768 * 1024);
 
@@ -104,8 +104,8 @@ fn run() -> i32 {
         Err(e) => { say_all(alloc::format!("tlsget: connection to {}:{} not opened: {}\n", addr, port, e.text()).as_bytes()); return 1; }
     };
     let t0 = uptime_ms();
-    let mut rbuf = alloc::vec![0u8; 16640];
-    let mut wbuf = alloc::vec![0u8; 16640];
+    let mut rbuf = alloc::vec![0u8; READ_BUF];
+    let mut wbuf = alloc::vec![0u8; WRITE_BUF];
     let config = hello(name);
     let mut tls: TlsConnection<'_, Stream, Aes128GcmSha256> = TlsConnection::new(Stream::idle(conn, u64::MAX, 10_000), &mut rbuf, &mut wbuf);
     let mut provider = Checked::new(&cas, name);

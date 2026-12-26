@@ -6,7 +6,7 @@
 //!
 //! P-256 and RSA certificates (2048 to 4096 bits, PSS signatures: TLS 1.3 has no other for RSA). embedded-tls does the
 //! handshake and records; the signature is checked here.
-use crate::tls::{hello, signed, Rng, Stream};
+use crate::tls::{hello, signed, Rng, Stream, READ_BUF, WRITE_BUF};
 use aurora_userland::*;
 use alloc::boxed::Box;
 use alloc::format;
@@ -81,8 +81,8 @@ impl CryptoProvider for Provider<'_> {
 /// certificate shown, also when it is refused. The caller closes `conn`.
 pub fn exchange<T>(conn: NetConn, name: &str, pin: Option<[u8; 32]>, mut out: impl FnMut() -> Option<Vec<u8>>, until: u64, seen: &mut Option<[u8; 32]>, mut done: impl FnMut(&[u8], bool) -> Option<T>) -> Result<T, Failure> {
     let late = |what: &str| Failure { why: if uptime_ms() >= until { String::from("no answer in time") } else { String::from(what) }, again: true };
-    let mut rbuf = alloc::vec![0u8; 16640];
-    let mut wbuf = alloc::vec![0u8; 16640];
+    let mut rbuf = alloc::vec![0u8; READ_BUF];
+    let mut wbuf = alloc::vec![0u8; WRITE_BUF];
     let config = hello(name);
     let mut tls: TlsConnection<'_, Stream, Aes128GcmSha256> = TlsConnection::new(Stream::new(conn, until), &mut rbuf, &mut wbuf);
     let mut provider = Provider { rng: Rng, pinned: Pinned { pin, seen, key: None, hash: None, why: None, proved: false } };

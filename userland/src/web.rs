@@ -1,6 +1,6 @@
 //! Fetching a file from a web server, over TLS 1.3 or in the clear, handed on as it comes in. A program takes this file in as a module beside
 //! `tls.rs`.
-use crate::tls::{hello, Authority, Checked, Stream};
+use crate::tls::{hello, Authority, Checked, Stream, READ_BUF, WRITE_BUF};
 use aurora_userland::*;
 use alloc::format;
 use alloc::string::String;
@@ -57,8 +57,8 @@ fn talk(conn: NetConn, url: &Url, ask: &[u8], from: u64, store: &[Authority], un
         if plain.write_all(ask).is_err() { return no("it does not answer", true); }
         return hear(url, from, sink, |b| plain.read(b).map_err(|_| ()));
     }
-    let mut rbuf = alloc::vec![0u8; 16640];
-    let mut wbuf = alloc::vec![0u8; 16640];
+    let mut rbuf = alloc::vec![0u8; READ_BUF];
+    let mut wbuf = alloc::vec![0u8; WRITE_BUF];
     let config = hello(&url.host);
     let mut tls: TlsConnection<'_, Stream, Aes128GcmSha256> = TlsConnection::new(plain, &mut rbuf, &mut wbuf);
     let mut checked = Checked::new(store, &url.host);

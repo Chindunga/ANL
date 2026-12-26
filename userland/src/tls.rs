@@ -53,6 +53,11 @@ impl embedded_io::Write for Stream {
     fn flush(&mut self) -> Result<(), IoErr> { Ok(()) }
 }
 
+/// The buffers for a connection. A record holds 16 KiB at most: the library fills the one it writes with all but the 128
+/// bytes it keeps for itself, and a longer record ends the connection.
+pub const READ_BUF: usize = 16 * 1024 + 256;
+pub const WRITE_BUF: usize = 16 * 1024 + 128;
+
 pub struct Rng;
 impl rand_core::RngCore for Rng {
     fn next_u32(&mut self) -> u32 { let mut b = [0u8; 4]; self.fill_bytes(&mut b); u32::from_le_bytes(b) }
