@@ -58,7 +58,9 @@ impl Desktop {
                 }
                 Some(App::Files) => {
                     let chosen = self.files.sel.is_some();
-                    v.push(Item::new("Cut", Cmd::Cut).keys("Ctrl+X").on(chosen));
+                    v.push(Item::new("Undo", Cmd::Undo).keys("Ctrl+Z").on(self.files_can(apps::Turn::Undo)));
+                    v.push(Item::new("Redo", Cmd::Redo).keys("Ctrl+Y").on(self.files_can(apps::Turn::Redo)));
+                    v.push(Item::new("Cut", Cmd::Cut).keys("Ctrl+X").on(chosen).part());
                     v.push(Item::new("Copy", Cmd::Copy).keys("Ctrl+C").on(chosen));
                     v.push(Item::new("Paste", Cmd::Paste).keys("Ctrl+V").on(self.files_can_paste()));
                     v.push(Item::new("Select All", Cmd::SelectAll).keys("Ctrl+A").on(!self.files.items.is_empty()));
@@ -155,7 +157,7 @@ impl Desktop {
     fn items_on(&self, on: On) -> Vec<Item> {
         let parts: &[(usize, &[&str])] = match on {
             On::Items => &[(FILE, &["Open", "Edit in Text Editor", "Put Back"]), (EDIT, &["Cut", "Copy", "Copy Path"]), (FILE, &["Rename\u{2026}", "Print\u{2026}"]), (FILE, &["Move to Trash", "Delete\u{2026}"])],
-            On::Folder => &[(FILE, &["New Folder\u{2026}", "New Text Document"]), (EDIT, &["Paste", "Select All", "Copy Path"]), (FILE, &["Empty Trash\u{2026}"])],
+            On::Folder => &[(FILE, &["New Folder\u{2026}", "New Text Document"]), (EDIT, &["Paste", "Select All", "Copy Path"]), (EDIT, &["Undo", "Redo"]), (FILE, &["Empty Trash\u{2026}"])],
             On::Terminal => &[(EDIT, &["Copy", "Paste", "Select All"]), (VIEW, &["Clear"])],
             On::Notes => &[(EDIT, &["Copy All"]), (FILE, &["Edit in Text Editor", "Print\u{2026}"])],
             On::Window => &[(WINDOW, &["Minimise", "Maximise", "Restore", "Left Half", "Right Half"]), (WINDOW, &["Move", "Size"]), (WINDOW, &["Close Window"])],
@@ -347,6 +349,8 @@ impl Desktop {
             Cmd::File(ask) => { self.file_ask(ask, p); }
             Cmd::Trash => { self.file_delete(false, p); }
             Cmd::PutBack => { self.files_put_back(p); }
+            Cmd::Undo => { self.files_turn(apps::Turn::Undo, p); }
+            Cmd::Redo => { self.files_turn(apps::Turn::Redo, p); }
             Cmd::Cut => { self.files_carry(true); }
             Cmd::Copy if front == Some(App::Files) => { self.files_carry(false); }
             Cmd::Copy => { self.term_select_key(Key::Copy); }

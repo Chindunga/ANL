@@ -405,6 +405,10 @@ pub struct Desktop {
     switcher: Option<(Vec<App>, usize, u64)>,
     /// What is held in Files, and may be a drag.
     file_drag: Option<Dragged>,
+    /// What Files did, the last at the end, and what of it was taken back; and what the work begun next is of the two.
+    did: Vec<filework::Did>,
+    undone: Vec<filework::Did>,
+    turning: apps::Turn,
     /// Ctrl and Shift at the press that is being handled, and at the one that comes next.
     with: (bool, bool),
     with_next: (bool, bool),
@@ -572,7 +576,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), bar_menus: Vec::new(), menu: None, keys_list: None, placing: None, focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, with: (false, false), with_next: (false, false), bar_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, keys_list: None, placing: None, focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, with: (false, false), with_next: (false, false), bar_drag: None, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, more: Vec::new(), from: None },
             notes: NotesState::default(),
@@ -1925,6 +1929,7 @@ impl Desktop {
         let home = self.home.clone();
         self.navigate(&home, p);
         if !same {
+            self.files_forget();
             self.close(App::TaskManager);
             self.close(App::Player);
             self.close(App::Software);
@@ -3129,6 +3134,8 @@ impl Desktop {
                     (Key::Ctrl('n'), _) => return self.file_ask(Ask::Folder, p),
                     (Key::Rename, _) => return self.file_ask(Ask::Rename, p),
                     (Key::Delete, _) => return self.file_delete(self.shift, p),
+                    (Key::Ctrl('z'), _) => return self.files_turn(apps::Turn::Undo, p),
+                    (Key::Ctrl('y'), _) => return self.files_turn(apps::Turn::Redo, p),
                     (Key::Ctrl('a'), _) => { self.files.choose_all(); self.files_chose(); return Redraw::Full; }
                     // The next one that begins with this letter.
                     (Key::Char(c), pos) if n > 0 => {

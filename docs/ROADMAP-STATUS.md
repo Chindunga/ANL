@@ -978,6 +978,9 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   open a menu for the item, folder, text, window or desktop there (`desktop/menus.rs`; its items are those of the bar's menus), on
   whichever display that is. In Files a box can be drawn around items, and the folder scrolls on under it. Tests:
   `gfx/tests/{menus,files,damage}.rs`, QEMU `main` (`context_menus`). Programs' windows get none of this yet.
+- **Undo and Redo in Files (2026-12-26).** Ctrl+Z and Ctrl+Y, and the menus, take back moves, names, copies, new folders and what went into the
+  trash can, up to 50 steps, until somebody else signs in. A copy or a new folder goes into the trash can by it, on other disks after a
+  question. Deleting for good is not taken back. Tests: `gfx/tests/files.rs`, QEMU `main` (`context_menus`).
 - **PINs and passphrases on the command line (2026-12-26).** `become`, `unlock`, `enrol`, `repin`, `backup to`, `volumes`, `net wifi join` and
   WireGuard keys: the Terminal shows dots from the first character of the secret on, and in the line that Ctrl+C or Ctrl+Z leaves.
 - **Reading the system disk through (2026-12-26).** Once a month, while nobody is at the machine, all files are read from the disk, a tenth of the
@@ -1002,7 +1005,7 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
 - **Files changes files (2026-12-26).** It could only show and open them. Now it makes folders, renames, copies, moves and
   deletes, by menu, key and dragging, with progress and Stop for long work ([GRAPHICS.md](GRAPHICS.md)). Host tests in
   `gfx/tests/files.rs` and `aush/src/filework.rs`; QEMU `display` and `backup`. Several items at once
-  and a trash can with Put Back followed (tests in the same places). Open: undo, dragging between
+  and a trash can with Put Back followed (tests in the same places). Open: dragging between
   program windows.
 - **Long files on other systems' disks (2026-12-26).** 24 MiB was the longest file on FAT, exFAT, ext, NTFS, ISO 9660 and APFS
   disks, as each went whole through `fsd` and the kernel. They are held open and come in parts now, as on AuraFS

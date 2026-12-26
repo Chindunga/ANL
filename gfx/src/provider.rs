@@ -292,6 +292,8 @@ pub trait Provider {
     fn file_work(&mut self) -> Result<Option<FileWork>, String> { Ok(None) }
     /// Ends it; nothing half copied stays.
     fn file_stop(&mut self) {}
+    /// Where the last thing went that `file_do` put into the trash can, or back.
+    fn file_went(&self) -> String { String::new() }
     /// Settings > Region: `hostname`, `locale` and `timezone` as the system has them, and `now`, in seconds since 1970.
     fn config(&mut self) -> Vec<(String, String)> { Vec::new() }
     /// Asks the settings service to change one of them. What it takes shows in [`Provider::config`] a moment later.

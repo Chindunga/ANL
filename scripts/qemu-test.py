@@ -5539,6 +5539,10 @@ def context_menus(q, require):
     k = q.mark(); keys("shift-f10"); require(r"menu: of what is chosen", k, 15); keys("c", "c", "ret")
     require(r"menu: chose Copy(?=\s)", k, 15); require(r"clipboard: a folder from Files \(copied\)", k, 15)
     k = q.mark(); q.click(1100, 590); keys("compose"); require(r"menu: of the folder", k, 15); keys("esc"); require(r"menu: closed", k, 15)
+    # What was made is taken back, into the trash can, and made again.
+    k = q.mark(); keys("ctrl-n"); require(r"files: asks \(Folder\)", k, 15); q.type("Oslo"); require(r"files: new folder Oslo: done", k, 15)
+    k = q.mark(); keys("ctrl-z"); require(r"files: undo 1 item", k, 15); require(r"files: trash Oslo: done", k, 15)
+    k = q.mark(); keys("ctrl-y"); require(r"files: redo 1 item", k, 15); require(r"files: put back Oslo: done", k, 15); keys("ctrl-z"); require(r"files: trash Oslo: done", k, 15)
     # From the edge beside the first folder over the row.
     k = q.mark(); q.move(673, 262); time.sleep(0.4); q.mon("mouse_button 1", 0.4)
     for x in (720, 860, 1000): q.move(x, 330); time.sleep(0.2)

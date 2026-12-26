@@ -438,6 +438,9 @@ pub struct FilesWork {
     pub gone: Vec<String>,
     pub made: Vec<String>,
     pub failed: Vec<(String, String)>,
+    /// What is done: (where it was, where it is now). And what this work is: something new, or something taken back.
+    pub done: Vec<(String, String)>,
+    pub turn: Turn,
     /// The end is said wherever the person is; it took a while.
     pub say: bool,
     pub long: bool,
@@ -451,6 +454,10 @@ pub struct FilesWork {
     pub look: u64,
     pub stopping: bool,
 }
+/// Whether work in Files is new, takes the last back (Undo), or does that again (Redo).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum Turn { #[default] New, Undo, Redo }
+
 /// The button that ends it, in the bottom bar.
 pub fn files_stop(w: f32, h: f32) -> Rect { Rect::new(w - 76.0, h - FOOT + 6.0, 58.0, 23.0) }
 

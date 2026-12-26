@@ -1,7 +1,7 @@
 //! What Files does with files: a new folder, another name, copying, moving and deleting. The provider does the work with
 //! the person's rights; what takes longer goes on while the desktop does, and Files shows how far it is.
 use super::*;
-use crate::apps::FilesWork;
+use crate::apps::{FilesWork, Turn};
 use crate::filesheet::{self, Ask, Sheet, Stop};
 use crate::provider::{FileDo, TRASH};
 use crate::theme::tr;
@@ -14,6 +14,11 @@ const AT_ONCE: usize = 16;
 
 /// What was copied or cut in Files, until it is put somewhere or something else is copied: paths, and whether each is a folder.
 pub(super) struct Carried { items: Vec<(String, bool)>, cut: bool }
+
+/// Something Files did that can be taken back: where each thing was, and where it is now.
+pub(super) struct Did { what: FileDo, pairs: Vec<(String, String)> }
+/// How many of them are remembered.
+const DID_MAX: usize = 50;
 
 /// The volume a path is on.
 fn volume(p: &str) -> &str { p.strip_prefix("/media/").map_or("/", |r| r.split('/').next().unwrap_or(r)) }
@@ -181,7 +186,12 @@ impl Desktop {
         };
         self.trace.push(format!("files: {} {}: {}", if ask == Ask::Folder { "new folder" } else { "rename" }, if ask == Ask::Folder { &name } else { &old }, if done.is_ok() { "done" } else { "failed" }));
         match done {
-            Ok(_) => { self.asking_close(); self.files_again(core::slice::from_ref(&name), p); }
+            Ok(_) => {
+                let new = Self::join(&dir, &name);
+                self.files_did(if ask == Ask::Folder { FileDo::Folder } else { FileDo::Move }, vec![(if ask == Ask::Folder { String::new() } else { Self::join(&dir, &old) }, new)], Turn::New);
+                self.asking_close();
+                self.files_again(core::slice::from_ref(&name), p);
+            }
             Err(e) => { if let Some(s) = self.asking.as_mut() { s.msg = e; s.at = Stop::Name; } self.asking_changed(); }
         }
         Redraw::Full
@@ -284,8 +294,47 @@ impl Desktop {
         if self.files.work.is_some() { self.file_failed(what, tr("Files is still at something else.")); return false; }
         let n = all.len();
         all.reverse();
-        self.files.work = Some(FilesWork { what, todo: all, all: n, say, ..FilesWork::default() });
+        let turn = core::mem::take(&mut self.turning);
+        self.files.work = Some(FilesWork { what, todo: all, all: n, say, turn, ..FilesWork::default() });
         self.files_next(p) < n
+    }
+
+    /// Remembers what was done, so that it can be taken back. What is deleted for good cannot.
+    fn files_did(&mut self, what: FileDo, pairs: Vec<(String, String)>, turn: Turn) {
+        if pairs.is_empty() || what == FileDo::Remove { return; }
+        if turn == Turn::New { self.undone.clear(); }
+        let to = if turn == Turn::Undo { &mut self.undone } else { &mut self.did };
+        to.push(Did { what, pairs });
+        if to.len() > DID_MAX { to.remove(0); }
+    }
+    pub(super) fn files_can(&self, turn: Turn) -> bool { self.files.work.is_none() && !if turn == Turn::Undo { &self.did } else { &self.undone }.is_empty() }
+    pub(super) fn files_forget(&mut self) { self.did.clear(); self.undone.clear(); }
+
+    /// Takes back the last thing Files did, or the last that was taken back. What was copied or made goes into the trash
+    /// can: something may have been changed in it since.
+    pub(super) fn files_turn(&mut self, turn: Turn, p: &mut dyn Provider) -> Redraw {
+        if !self.files_can(turn) { return Redraw::None; }
+        let Some(d) = if turn == Turn::Undo { &mut self.did } else { &mut self.undone }.pop() else { return Redraw::None };
+        let (what, all): (FileDo, Vec<(String, String)>) = match d.what {
+            FileDo::Move => (FileDo::Move, d.pairs.into_iter().rev().map(|(from, to)| (to, from)).collect()),
+            FileDo::Trash => (FileDo::PutBack, d.pairs.into_iter().rev().map(|(_, to)| (to, String::new())).collect()),
+            _ => (FileDo::Trash, d.pairs.into_iter().rev().map(|(_, to)| (to, String::new())).collect()),
+        };
+        let Some(first) = all.first() else { return Redraw::None };
+        // Where it happens may not be the folder that shows.
+        let here = |path: &str| aurafs_parent(path) == self.files.path;
+        let say = !here(&first.0) && !here(&first.1);
+        self.trace.push(format!("files: {} {} item(s)", if turn == Turn::Undo { "undo" } else { "redo" }, all.len()));
+        // Another disk has no trash can: a copy there is deleted, if the person wants that.
+        if what == FileDo::Trash && volume(&first.0) != "/" {
+            let dir = aurafs_parent(&first.0);
+            let folder = p.is_dir(&first.0) == Some(true);
+            self.asks(Sheet::deleting(Ask::Delete, &dir, all.iter().map(|a| String::from(last(&a.0))).collect(), folder), p);
+            return Redraw::Full;
+        }
+        self.turning = turn;
+        self.files_do(what, all, say, p);
+        Redraw::Full
     }
 
     /// Goes on with what waits. How many failed, once all is done.
@@ -307,7 +356,7 @@ impl Desktop {
                     self.mark_content(App::Files);
                     return 0;
                 }
-                r => self.file_one(r.map(|_| ())),
+                r => self.file_one(r.map(|_| ()), p),
             }
         }
         // The rest with the next picture.
@@ -317,7 +366,7 @@ impl Desktop {
     }
 
     /// One of them is done, or was not.
-    fn file_one(&mut self, r: Result<(), String>) {
+    fn file_one(&mut self, r: Result<(), String>, p: &dyn Provider) {
         let Some(k) = self.files.work.as_mut() else { return };
         k.going = false;
         let how = match &r { Ok(()) => "done", Err(_) if k.stopping => "stopped", Err(_) => "failed" };
@@ -325,6 +374,9 @@ impl Desktop {
         match r {
             Ok(()) => {
                 if k.what != FileDo::Copy { k.gone.push(k.path.clone()); }
+                // In the trash can, and from there, it may have got another name.
+                if matches!(k.what, FileDo::Trash | FileDo::PutBack) { k.to = p.file_went(); }
+                k.done.push((k.path.clone(), k.to.clone()));
                 if aurafs_parent(&k.to) == self.files.path { k.made.push(String::from(last(&k.to))); }
             }
             Err(_) if k.stopping => {}
@@ -337,7 +389,8 @@ impl Desktop {
 
     /// All of it is over: how many failed.
     fn files_done(&mut self, p: &mut dyn Provider) -> usize {
-        let Some(k) = self.files.work.take() else { return 0 };
+        let Some(mut k) = self.files.work.take() else { return 0 };
+        self.files_did(k.what, core::mem::take(&mut k.done), k.turn);
         // What is in the folder that is open has changed, or how much is in one of those in it, or there is no such any more.
         let here = self.files.path.clone();
         match k.gone.iter().find(|g| within(&here, g)) { Some(g) => { let up = aurafs_parent(g); self.navigate(&up, p); } None => self.files_again(&k.made, p) }
@@ -385,7 +438,7 @@ impl Desktop {
                     else { format!("{}{}", tr("{} items").replace("{}", &format!("{}", w.files)), if w.bytes > 0 { format!(", {}", apps::size_text(w.bytes)) } else { String::new() }) };
                 self.mark_content(App::Files);
             }
-            r => { self.file_one(r.map(|_| ())); self.files_next(p); }
+            r => { self.file_one(r.map(|_| ()), p); self.files_next(p); }
         }
         true
     }

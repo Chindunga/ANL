@@ -222,6 +222,8 @@ pub struct Session<D: BlockDevice, H: Host> {
     job_no: u32,
     /// What Files is having done.
     filework: Option<filework::Asked>,
+    /// Where the last thing went that Files put into the trash can or back.
+    went: String,
 }
 
 /// Daily sleep/wake schedule (`sleep=HH:MM`, `wake=HH:MM`).
@@ -389,7 +391,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         for a in &accounts { if a.vault.is_some() { fs.require_encryption(a.uid); } }
         let me = Account { uid: 65534, name: "guest".into(), admin: false, pin: String::new(), home: "/public".into(), vault: None };
         let mut s = Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, keep_keys: Vec::new(), index: Index::new(), index_dirty: true,
-            fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(), rounds: rounds::State::default(), filework: None,
+            fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(), rounds: rounds::State::default(), filework: None, went: String::new(),
             audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new(), revocation: None, updates: updates::State::default(), system: sysupdate::State::default(), jobs: Vec::new(), job_no: 0 };
         s.backup_load();
         s.mac_load();
@@ -2262,6 +2264,7 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn file_do(&mut self, what: FileDo, path: &str, to: &str) -> Result<bool, String> { Session::file_do(self, what, path, to) }
     fn file_work(&mut self) -> Result<Option<FileWork>, String> { Session::file_work(self) }
     fn file_stop(&mut self) { Session::file_stop(self) }
+    fn file_went(&self) -> String { Session::file_went(self) }
     fn config(&mut self) -> Vec<(String, String)> {
         let mut v = self.host.settings();
         if !v.is_empty() { v.push((String::from("now"), format!("{}", self.host.epoch()))); }

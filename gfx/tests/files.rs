@@ -12,12 +12,12 @@ const BIN: &str = "/home/alice/Library/Trash";
 
 /// A small file system. Work on names with "big" in them goes on for some questions about it. Those with "system" in them are
 /// not the person's.
-struct Disk { all: BTreeMap<String, bool>, was: BTreeMap<String, String>, user: &'static str, late: Option<(FileDo, String, String)>, left: usize, stopped: bool, fails: &'static str }
+struct Disk { all: BTreeMap<String, bool>, was: BTreeMap<String, String>, user: &'static str, late: Option<(FileDo, String, String)>, left: usize, stopped: bool, fails: &'static str, went: String }
 impl Disk {
     fn new() -> Disk {
         let all = ["/", "/home", "/home/alice", "/home/alice/Documents", "/home/alice/Trip", "/home/alice/Trip/in", "/media", "/media/stick"].map(|d| (d.to_string(), true)).into_iter()
             .chain(["/home/alice/letter.txt", "/home/alice/big.bin", "/home/alice/Trip/a.txt"].map(|f| (f.to_string(), false))).collect();
-        Disk { all, was: BTreeMap::new(), user: "alice", late: None, left: 0, stopped: false, fails: "" }
+        Disk { all, was: BTreeMap::new(), user: "alice", late: None, left: 0, stopped: false, fails: "", went: String::new() }
     }
     fn has(&self, p: &str) -> bool { self.all.contains_key(p) }
     fn done(&mut self, what: FileDo, from: &str, to: &str) {
@@ -58,11 +58,14 @@ impl Provider for Disk {
             let at = (1..).map(|n| if n == 1 { format!("{BIN}/{name}") } else { format!("{BIN}/{name} {n}") }).find(|p| !self.has(p)).unwrap();
             self.was.insert(at.clone(), path.into());
             self.done(FileDo::Move, path, &at);
+            self.went = at;
             return Ok(false);
         }
         if what == FileDo::PutBack {
-            let Some(to) = self.was.remove(path) else { return Err("where it was is not known".into()) };
+            let Some(mut to) = self.was.remove(path) else { return Err("where it was is not known".into()) };
+            if self.has(&to) { to.push_str(" 2"); }
             self.done(FileDo::Move, path, &to);
+            self.went = to;
             return Ok(false);
         }
         if !path.contains("big") { self.done(what, path, to); return Ok(false); }
@@ -79,6 +82,7 @@ impl Provider for Disk {
         Ok(None)
     }
     fn file_stop(&mut self) { self.stopped = true; }
+    fn file_went(&self) -> String { self.went.clone() }
 }
 
 struct T { d: Desktop, p: Disk, now: u64 }
@@ -176,6 +180,104 @@ fn choosing_with_a_box() {
     assert!(t.names().is_empty());
     let bad: Vec<&String> = t.d.trace.iter().filter(|t| t.contains("changed outside") || t.contains("differ")).collect();
     assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// Undo takes back what Files did, the last first, and Redo does it again; something new ends the redoing. What was
+/// copied or made goes into the trash can, and nothing is ever written over.
+#[test]
+fn what_was_done_is_taken_back() {
+    let mut t = T::new();
+    let start = t.p.all.clone();
+    let same = |t: &T| t.p.all.iter().filter(|(p, _)| !p.starts_with("/home/alice/Library")).collect::<Vec<_>>() == start.iter().collect::<Vec<_>>();
+    let undo = |t: &mut T| { t.key(Key::Ctrl('z')); for _ in 0..8 { t.tick(); } };
+    let redo = |t: &mut T| { t.key(Key::Ctrl('y')); for _ in 0..8 { t.tick(); } };
+    undo(&mut t);
+    redo(&mut t);
+    assert!(same(&t) && !t.d.trace.iter().any(|l| l.contains("undo") || l.contains("redo")), "nothing to take back yet");
+    // Another name, and a new folder.
+    t.choose("letter.txt");
+    t.key(Key::Rename);
+    t.typed("post");
+    t.key(Key::Enter);
+    t.key(Key::Ctrl('n'));
+    t.typed("New");
+    t.key(Key::Enter);
+    assert!(t.p.has("/home/alice/post.txt") && t.p.has("/home/alice/New"));
+    undo(&mut t);
+    assert!(!t.p.has("/home/alice/New") && t.p.has(&format!("{BIN}/New")), "a new folder may have something in it by now");
+    undo(&mut t);
+    assert!(same(&t) && t.chosen() == "letter.txt", "{:?}", t.p.all);
+    redo(&mut t);
+    redo(&mut t);
+    assert!(t.p.has("/home/alice/post.txt") && t.p.has("/home/alice/New") && !t.p.has(&format!("{BIN}/New")));
+    undo(&mut t);
+    undo(&mut t);
+    assert!(same(&t));
+    // Several moved at once, one of them slowly, and copies; with the folder they went to open.
+    t.choose("letter.txt");
+    t.key(Key::Ctrl('a'));
+    t.d.files.toggle(t.d.files.items.iter().position(|i| i.name == "Documents").unwrap());
+    t.key(Key::Ctrl('x'));
+    t.d.navigate("/home/alice/Documents", &mut t.p);
+    t.key(Key::Ctrl('v'));
+    for _ in 0..8 { t.tick(); }
+    assert!(["letter.txt", "big.bin", "Trip/in"].iter().all(|n| t.p.has(&format!("/home/alice/Documents/{n}")) && !t.p.has(&format!("/home/alice/{n}"))), "{:?}", t.p.all);
+    undo(&mut t);
+    assert!(same(&t) && t.d.files.items.is_empty());
+    redo(&mut t);
+    assert!(t.p.has("/home/alice/Documents/big.bin"));
+    undo(&mut t);
+    // Deleted things come back; one of that name made since stays, and is not deleted by doing it again.
+    t.d.navigate("/home/alice", &mut t.p);
+    t.choose("letter.txt");
+    t.key(Key::Delete);
+    t.p.all.insert("/home/alice/letter.txt".into(), false);
+    undo(&mut t);
+    assert!(t.p.has("/home/alice/letter.txt 2"));
+    redo(&mut t);
+    assert!(t.p.has("/home/alice/letter.txt") && !t.p.has("/home/alice/letter.txt 2") && t.p.has(&format!("{BIN}/letter.txt 2")));
+    // Something new: what was taken back before is not done again.
+    undo(&mut t);
+    t.choose("letter.txt 2");
+    t.key(Key::Ctrl('c'));
+    t.key(Key::Ctrl('v'));
+    t.key(Key::FocusMenus);
+    t.key(Key::Right);
+    let can = |t: &T, n: &str| t.d.menu.as_ref().unwrap().items.iter().find(|i| i.name == n).unwrap().on;
+    assert!(can(&t, "Undo") && !can(&t, "Redo"));
+    t.key(Key::Enter);
+    assert!(t.d.trace.iter().any(|l| l == "menu: chose Undo") && !t.p.has("/home/alice/letter copy.txt 2"), "{:?}", t.p.all);
+    // On a stick a copy is deleted for good, so that is asked first.
+    t.choose("Trip");
+    t.key(Key::Ctrl('c'));
+    t.d.navigate("/media/stick", &mut t.p);
+    t.key(Key::Ctrl('v'));
+    assert!(t.p.has("/media/stick/Trip"));
+    t.key(Key::Ctrl('z'));
+    assert_eq!(t.d.asking.as_ref().map(|s| s.question()), Some("Delete “Trip” and everything in it?".into()));
+    t.key(Key::Escape);
+    assert!(t.p.has("/media/stick/Trip"));
+    // It says so where the person cannot see it. And nobody else takes back what one has done.
+    t.d.navigate("/home/alice", &mut t.p);
+    t.choose("letter.txt");
+    t.key(Key::Delete);
+    t.d.navigate("/home/alice/Documents", &mut t.p);
+    undo(&mut t);
+    assert_eq!(t.toast(), "Put back: letter.txt");
+    t.key(Key::Ctrl('n'));
+    t.key(Key::Enter);
+    assert!(can_undo(&mut t));
+    t.p.user = "bob";
+    t.d.shell_effects(vec![aurora_gfx::provider::Effect::UserChanged], &mut t.p);
+    assert!(!can_undo(&mut t));
+}
+fn can_undo(t: &mut T) -> bool {
+    t.d.ensure_open(App::Files, &mut t.p);
+    t.key(Key::FocusMenus);
+    t.key(Key::Right);
+    let on = t.d.menu.as_ref().unwrap().items.iter().find(|i| i.name == "Undo").unwrap().on;
+    t.key(Key::Escape);
+    on
 }
 
 #[test]

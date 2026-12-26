@@ -72,7 +72,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         // The tag first: something in the trash can always says where it was. Elsewhere it means nothing.
         self.quietly(TAG, &[p, TRASHED, p])?;
         let r = self.quietly(MOVE, &[p, &to]);
-        if r.is_err() { let _ = self.fs.xattr_set(c, p, TRASHED, None); }
+        if r.is_err() { let _ = self.fs.xattr_set(c, p, TRASHED, None); } else { self.went = to; }
         r
     }
 
@@ -83,8 +83,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let to = self.free_in(c, &dir, &name);
         self.quietly(MOVE, &[p, &to])?;
         let _ = self.fs.xattr_set(c, &to, TRASHED, None);
+        self.went = to;
         Ok(())
     }
+
+    /// Where the last thing went that was put into the trash can or back: under that name there may have been something.
+    pub fn file_went(&self) -> String { self.went.clone() }
 
     pub fn file_work(&mut self) -> Result<Option<FileWork>, String> {
         let me = self.me.uid;
@@ -172,6 +176,8 @@ mod tests {
         let text = |s: &mut Session<_, _>, p: &str| s.fs.read_file(&Cred::KERNEL, p).ok().map(|b| String::from_utf8(b).unwrap());
         // Two of one name; a folder goes as it is; the ending stays the ending.
         for p in [at("a.txt"), at("Old/a.txt"), at("Trip"), "/public/plan.txt".into()] { assert_eq!(s.file_do(FileDo::Trash, &p, ""), Ok(false), "{p}"); }
+        assert_eq!(s.file_went(), bin("plan.txt"));
+        // (Two of one name: it says where each went.)
         let c = s.cred();
         let mut names: Vec<String> = s.fs.list(&c, &bin("")).unwrap().into_iter().map(|e| e.name).collect();
         names.sort();
@@ -184,7 +190,7 @@ mod tests {
         // Back, where the folder it was in is gone, and where the name is taken by now.
         s.fs.remove(&c, &at("Old")).unwrap();
         done_well(&s.exec("put ~/a.txt new").lines);
-        for n in ["a.txt", "a 2.txt", "plan.txt"] { assert_eq!(s.file_do(FileDo::PutBack, &bin(n), ""), Ok(false), "{n}"); }
+        for n in ["a.txt", "a 2.txt", "plan.txt"] { assert_eq!(s.file_do(FileDo::PutBack, &bin(n), ""), Ok(false), "{n}"); if n == "a.txt" { assert_eq!(s.file_went(), at("a 2.txt")); } }
         assert_eq!((text(&mut s, &at("a.txt")), text(&mut s, &at("a 2.txt")), text(&mut s, &at("Old/a.txt"))), (Some("new\n".into()), Some("two\n".into()), Some("three\n".into())));
         assert_eq!(s.fs.stat(&c, "/public/plan.txt").unwrap().sphere, Sphere::Public);
         assert_eq!(s.fs.attrs(&c, &at("a 2.txt")).unwrap().xattrs.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["user.colour"]);
