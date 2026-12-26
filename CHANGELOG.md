@@ -8,6 +8,7 @@
 - USB sticks and other FAT and exFAT disks: a power cut, or pulling the stick out, no longer damages the file that is being written or loses one that is being renamed. Both could happen in all earlier versions. Adding to a long file is much faster, as only the new part is written.
 - ext4 disks: the same, through the disk's own journal, as Linux does it. A cut could even leave such a disk unreadable before. A disk that Linux was cut off from can now be written too; it was read-only until Linux had opened it once.
 - ext4 disks: a new, large disk was reported as full long before it was (20 GB after 1.2 GB). All of it can be used now.
+- `check repair` on AuraFS keeps what can be read of a damaged folder, and gives entries with damaged names new ones. Before, it could say that all was well when it was not.
 - Terminal: a line in the middle of a long output is no longer broken in two. It was, wherever a program had written 8 KiB faster than the desktop took them.
 - Settings: `config set` says so in the Terminal when a value cannot be used. That was only in the log.
 - Security: crash reports in `/var/log/crash/` hold what the program had in memory, up to 4 MiB of it, and every account on the computer could read them. This was so in all earlier versions. They are now private to the account whose program it was, and encrypted. Reports from earlier versions become readable for administrators only at the first start.

@@ -1044,10 +1044,15 @@ impl<D: BlockDevice> AuraFs<D> {
             if n.attrs != 0 { mark(n.attrs, &mut r); }
             if n.kind == NodeKind::Dir {
                 r.dirs += 1;
-                for e in self.read_dir(ino)? {
+                let (ents, whole) = self.dir_items(ino)?;
+                if !whole { r.errors.push(format!("folder inode {} is damaged", ino)); }
+                let mut names = BTreeSet::new();
+                for (e, good) in ents {
+                    if !good || !names.insert(e.name.clone()) { r.errors.push(format!("folder inode {}: bad name for inode {}", ino, e.ino)); }
                     if e.ino == 0 || e.ino >= self.sb.inode_count { r.errors.push(format!("{}: bad inode {}", e.name, e.ino)); continue; }
                     if seen[e.ino as usize] { r.errors.push(format!("{}: inode {} linked twice", e.name, e.ino)); continue; }
                     seen[e.ino as usize] = true;
+                    if self.inode(e.ino).is_ok_and(|n| n.kind != e.kind) { r.errors.push(format!("{}: inode {} is of another kind", e.name, e.ino)); }
                     stack.push(e.ino);
                 }
             } else {
@@ -1073,7 +1078,8 @@ impl<D: BlockDevice> AuraFs<D> {
     /// Repairs what [`check`](Self::check) finds on a mounted volume (admin; v1 to v3), as one journaled
     /// change: folder entries naming a free, unreadable or already linked inode are removed; inodes in no folder
     /// are moved into `/lost+found` (or cleared, if unreadable); the block bitmap is rebuilt from what the
-    /// inodes hold. Blocks two files both claim are reported, not changed. Returns what was done.
+    /// inodes hold. Of a damaged folder what can be read is kept, and an entry whose name is damaged gets one that says
+    /// which inode it is. Blocks two files both claim are reported, not changed. Returns what was done.
     pub fn repair(&mut self, c: &Cred) -> Result<Vec<String>> {
         if !c.admin { return Err(FsError::Denied); }
         if self.sharing.is_some() { return Err(FsError::Unsupported); }
@@ -1096,26 +1102,31 @@ impl<D: BlockDevice> AuraFs<D> {
                 continue;
             };
             let lf = match lost {
-                Some(l) => l,
+                Some(ref l) => l,
                 None => {
-                    let l = match self.lookup(ROOT, "lost+found")? {
-                        Some(l) => l,
-                        None => self.create(&Cred::KERNEL, "/lost+found", NodeKind::Dir, ADMIN_UID, Some(Sphere::System))?,
+                    // Something else may have the name.
+                    let mut name = String::from("lost+found");
+                    let l = loop {
+                        match self.lookup(ROOT, &name)? {
+                            Some(l) if self.inode(l)?.kind == NodeKind::Dir => break l,
+                            Some(_) => name.push('+'),
+                            None => break self.create(&Cred::KERNEL, &format!("/{name}"), NodeKind::Dir, ADMIN_UID, Some(Sphere::System))?,
+                        }
                     };
                     seen[l as usize] = true;
-                    lost = Some(l);
-                    l
+                    lost.insert((l, name))
                 }
             };
-            let name = format!("inode-{}", o);
+            let (lf, lost_name) = (lf.0, &lf.1);
             let mut ents = self.read_dir(lf)?;
+            let name = Self::name_for(o, &ents.iter().map(|e| e.name.clone()).collect());
             ents.push(DirEntry { ino: o, kind: n.kind, name: name.clone() });
             self.write_dir(lf, &ents)?;
             n.parent = lf;
             self.put_inode(o, &n)?;
             seen[o as usize] = true;
             if n.kind == NodeKind::Dir { self.repair_tree(o, &mut seen, &mut fixed)?; }
-            fixed.push(format!("inode {} was in no folder; moved to /lost+found/{}", o, name));
+            fixed.push(format!("inode {} was in no folder; moved to /{}/{}", o, lost_name, name));
         }
         // Rebuild the bitmap from what the inodes hold now.
         let total = self.sb.total as usize;
@@ -1133,7 +1144,7 @@ impl<D: BlockDevice> AuraFs<D> {
             }
         }
         let (mut freed, mut claimed) = (0, 0);
-        for b in self.sb.data_start..total as u32 {
+        for b in 0..total as u32 {
             let u = used[b as usize];
             if u && !self.bit(b) { self.set_bit(b, true); claimed += 1; }
             // A block freed earlier in this same change is still held by the last commit; leave it be.
@@ -1151,25 +1162,46 @@ impl<D: BlockDevice> AuraFs<D> {
     fn repair_tree(&mut self, dir: u32, seen: &mut [bool], fixed: &mut Vec<String>) -> Result<()> {
         let mut stack = vec![dir];
         while let Some(d) = stack.pop() {
-            let Ok(ents) = self.read_dir(d) else { fixed.push(format!("NOT REPAIRED: folder inode {} is unreadable", d)); continue };
+            let Ok((ents, whole)) = self.dir_items(d) else { fixed.push(format!("NOT REPAIRED: folder inode {} is unreadable", d)); continue };
+            let mut changed = !whole;
+            if !whole { fixed.push(format!("folder inode {} was damaged after its first {} entries; the rest removed", d, ents.len())); }
+            let mut names: BTreeSet<String> = ents.iter().filter(|(_, good)| *good).map(|(e, _)| e.name.clone()).collect();
+            let mut taken = BTreeSet::new();
             let mut keep = Vec::with_capacity(ents.len());
-            for e in ents {
+            for (mut e, good) in ents {
                 let why = if e.ino == 0 || e.ino >= self.sb.inode_count { Some("an invalid inode") }
                     else if seen[e.ino as usize] { Some("an inode linked elsewhere already") }
                     else if self.itable[e.ino as usize * INODE_SIZE] == 0 { Some("a free inode") }
                     else if self.inode(e.ino).is_err() { Some("an unreadable inode") }
                     else { None };
                 if let Some(w) = why {
-                    fixed.push(format!("entry \"{}\" in folder inode {} named {} ({}); removed", e.name, d, w, e.ino));
+                    fixed.push(format!("entry {:?} in folder inode {} named {} ({}); removed", e.name, d, w, e.ino));
+                    changed = true;
                     continue;
                 }
                 seen[e.ino as usize] = true;
-                if e.kind == NodeKind::Dir || self.inode(e.ino)?.kind == NodeKind::Dir { stack.push(e.ino); }
+                let kind = self.inode(e.ino)?.kind;
+                if e.kind != kind { fixed.push(format!("entry {:?} in folder inode {}: inode {} is of another kind; corrected", e.name, d, e.ino)); (e.kind, changed) = (kind, true); }
+                if !good || !taken.insert(e.name.clone()) {
+                    let name = Self::name_for(e.ino, &names);
+                    fixed.push(format!("the name of inode {} in folder inode {} was damaged, or another entry's too; now {}", e.ino, d, name));
+                    names.insert(name.clone());
+                    taken.insert(name.clone());
+                    (e.name, changed) = (name, true);
+                }
+                if kind == NodeKind::Dir { stack.push(e.ino); }
                 keep.push(e);
             }
-            if keep.len() != self.read_dir(d)?.len() { self.write_dir(d, &keep)?; }
+            if changed { self.write_dir(d, &keep)?; }
         }
         Ok(())
+    }
+
+    /// A name for something whose own is lost, which nothing in `taken` has.
+    fn name_for(ino: u32, taken: &BTreeSet<String>) -> String {
+        let mut name = format!("inode-{ino}");
+        while taken.contains(&name) { name.push('+'); }
+        name
     }
 
     pub fn sync(&mut self) -> Result<()> { self.commit() }
@@ -1478,19 +1510,31 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     fn decode_dir(raw: &[u8]) -> Result<Vec<DirEntry>> {
+        let (ents, whole) = Self::decode_items(raw);
+        if whole { Ok(ents.into_iter().map(|(e, _)| e).collect()) } else { Err(FsError::Corrupt) }
+    }
+
+    /// The entries of a folder up to the first that cannot be read, each with whether it can be found by its name, and
+    /// whether that was all.
+    fn dir_items(&mut self, ino: u32) -> Result<(Vec<(DirEntry, bool)>, bool)> {
+        let n = self.inode(ino)?;
+        if n.kind != NodeKind::Dir { return Err(FsError::NotDir); }
+        let raw = self.read_data(&n)?;
+        Ok(Self::decode_items(&raw))
+    }
+    fn decode_items(raw: &[u8]) -> (Vec<(DirEntry, bool)>, bool) {
         let mut out = Vec::new();
         let mut i = 0;
         while i + 10 <= raw.len() {
-            let e_ino = rd32(raw, i);
             let kind = NodeKind::from(raw[i + 8]);
             let len = raw[i + 9] as usize;
-            if i + 10 + len > raw.len() { return Err(FsError::Corrupt); }
+            if i + 10 + len > raw.len() { return (out, false); }
             let name = String::from_utf8_lossy(&raw[i + 10..i + 10 + len]).into_owned();
-            out.push(DirEntry { ino: e_ino, kind, name });
+            let good = name.as_bytes() == &raw[i + 10..i + 10 + len] && valid_name(&name) && rd32(raw, i + 4) == name_hash(&name);
+            out.push((DirEntry { ino: rd32(raw, i), kind, name }, good));
             i += 10 + len;
         }
-        if i != raw.len() { return Err(FsError::Corrupt); }
-        Ok(out)
+        (out, i == raw.len())
     }
 
     fn write_dir(&mut self, ino: u32, entries: &[DirEntry]) -> Result<()> {
