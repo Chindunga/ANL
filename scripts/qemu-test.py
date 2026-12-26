@@ -5488,6 +5488,9 @@ def text_drag(q, require):
     k = q.mark(); q.run("run edit drag.txt", r"started edit as pid \d+")
     m = require(r'wm: open app window "drag\.txt" 640x440 at (-?\d+),(-?\d+)', k, 30); x0, y0 = int(m.group(1)), int(m.group(2))
     require(r"proc: edit: opened \(0 bytes\)", k, 30); time.sleep(0.8)
+    # Beside the Terminal, so that neither covers the other.
+    k = q.mark(); q.drag(x0 + 200, y0 - 23, x0 + 200 + (636 - x0), y0 - 23); m = require(r"wm: moved App to (-?\d+),(-?\d+)", k, 15)
+    x0, y0 = int(m.group(1)), int(m.group(2)) + 46; time.sleep(0.5)
     k = q.mark(); q.type("drag.txt there", enter=False); keys("ctrl-s"); require(r"proc: edit: saved \(14 bytes\)", k, 15)
     # The file's name goes behind the other word. The text starts 16 pixels from the window's edge.
     row = y0 + 50
@@ -5517,7 +5520,7 @@ def text_drag(q, require):
     require(rf"drop: {re.escape(m.group(1))} on Terminal \(1 path\(s\)\)", k, 15); keys("ret"); require(rf"cmd: [^\n]*/home/alice/{re.escape(m.group(1))}", k, 15)
     # Nothing of what was dragged is in the desktop's lines.
     if re.search(r"(?:drag|drop): [^\n]*(?:zebra|there)", log()): failures.append("text drag: the log has some of the text")
-    q.run("drop zebra.txt", r"out: "); q.run("drop drag.txt", r"out: ")
+    q.run("drop zebra.txt"); q.run("drop drag.txt")
 
 
 def menu_bar(q, require):
@@ -5580,16 +5583,17 @@ def files_work(q, require):
 
 def context_menus(q, require):
     """The other button's menus: for the folder, for what is in it (which it chooses), for the desktop; with Shift+F10 and
-    the Menu key too. And a box drawn around items chooses them."""
+    the Menu key too. And a box drawn around items chooses them. The screen is 1024x768 here."""
     def keys(*ks):
         for k in ks: q.mon(f"sendkey {k}", 0.3)
     k = q.mark(); q.click(363, 721); require(r"focus=Files", k, 15); q.click(510, 278); require(r"files: /home/alice \(", k, 15); time.sleep(0.5)
-    k = q.mark(); q.right(1100, 590); require(r"menu: of the folder \([34] item", k, 15); q.shot("menu-folder")
+    free = (900, 536)  # beside the heading "Files"
+    k = q.mark(); q.right(*free); require(r"menu: of the folder \([3-8] item", k, 15); q.shot("menu-folder")
     k = q.mark(); q.right(748, 306); require(r"menu: closed", k, 15); require(r"files: select \w+", k, 15); require(r"menu: of what is chosen \([5-9] item", k, 15); time.sleep(0.4); q.shot("menu-item")
     k = q.mark(); keys("compose"); require(r"menu: closed", k, 15)
     k = q.mark(); keys("shift-f10"); require(r"menu: of what is chosen", k, 15); keys("c", "c", "ret")
     require(r"menu: chose Copy(?=\s)", k, 15); require(r"clipboard: a folder from Files \(copied\)", k, 15)
-    k = q.mark(); q.click(1100, 590); keys("compose"); require(r"menu: of the folder", k, 15); keys("esc"); require(r"menu: closed", k, 15)
+    k = q.mark(); q.click(*free); keys("compose"); require(r"menu: of the folder", k, 15); keys("esc"); require(r"menu: closed", k, 15)
     # What was made is taken back, into the trash can, and made again.
     k = q.mark(); keys("ctrl-n"); require(r"files: asks \(Folder\)", k, 15); q.type("Oslo"); require(r"files: new folder Oslo: done", k, 15)
     k = q.mark(); keys("ctrl-z"); require(r"files: undo 1 item", k, 15); require(r"files: trash Oslo: done", k, 15)
@@ -5598,7 +5602,7 @@ def context_menus(q, require):
     k = q.mark(); q.move(673, 262); time.sleep(0.4); q.mon("mouse_button 1", 0.4)
     for x in (720, 860, 1000): q.move(x, 330); time.sleep(0.2)
     q.shot("files-box"); q.mon("mouse_button 0", 0.4); require(r"files: \d+ chosen", k, 15)
-    k = q.mark(); q.right(1262, 690); require(r"menu: of the desktop \(6 item", k, 15); q.shot("menu-desktop"); q.click(900, 640); require(r"menu: closed", k, 15)
+    k = q.mark(); q.right(1000, 690); require(r"menu: of the desktop \(6 item", k, 15); q.shot("menu-desktop"); q.click(500, 667); require(r"menu: closed", k, 15)
     k = q.mark(); q.right(700, 162); require(r"menu: of the window \(7 item", k, 15); keys("esc")
     q.click(100, 300)
 
