@@ -7321,8 +7321,8 @@ def clock_smoke():
         n = q.mark(); q.click(380 + 16 + 7 * 83 + 40, 84 + 50 + 14); require(r"settings: page Region", n, 10); time.sleep(0.5)
         n = q.mark(); q.click(425, 592); q.type("2029-7-4 9:15", enter=False); time.sleep(0.5); q.shot("settings-clock-hand"); q.mon("sendkey ret")
         require(r"region: clock: asked", n, 10); require(r"\[ ok \] clock: set 49\d days forward by admin, to within 1 s", n, 20)
-        late = chip() - calendar.timegm((2029, 7, 4, 6, 15, 0))
-        if not 0 <= late <= 20: failures.append(f"clock: the chip is {late} s from 2029-07-04 06:15 UTC")
+        late = chip() - calendar.timegm((2029, 7, 4, 7, 15, 0))
+        if not 0 <= late <= 20: failures.append(f"clock: the chip is {late} s from 2029-07-04 07:15 UTC")
         time.sleep(0.6); q.shot("settings-clock-hand-done")
         n = q.mark(); q.click(100, 300); require(r"wm: focus Terminal", n); q.run("time", r"out: 2029-07-04 09:1\d"); q.run("shut settings")
         # Nobody was asked for the time so far. Now the server is.
