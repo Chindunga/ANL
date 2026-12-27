@@ -223,7 +223,7 @@ pub fn thumbnail(src: &Canvas, tw: usize, th: usize) -> Canvas {
 /// every app has its own colour at a glance. Corners follow the window radius.
 pub fn wash(cv: &mut Canvas, hue: Color, dark: bool) {
     let (w, rows) = (cv.w as i32, 78.min(cv.h as i32));
-    let peak = if dark { 0.26 } else { 0.20 };
+    let peak = if dark { 0.16 } else { 0.10 };
     let r = WIN_R;
     for y in 0..rows {
         let a = peak * { let t = 1.0 - y as f32 / rows as f32; t * t };
@@ -265,14 +265,14 @@ pub fn controls(cv: &mut Canvas, right: f32, cy: f32, dark: bool) {
     let bg = if dark { WHITE } else { INK };
     let mut cx = right - 16.0;
     // close
-    cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 7.0, bg, if dark { 0.15 } else { 0.09 });
+    cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 10.5, bg, if dark { 0.18 } else { 0.12 });
     cv.line(cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, 1.6, fg, 1.0);
     cv.line(cx - 3.5, cy + 3.5, cx + 3.5, cy - 3.5, 1.6, fg, 1.0);
     cx -= 28.0;
-    cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 7.0, bg, if dark { 0.08 } else { 0.05 });
+    cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 10.5, bg, if dark { 0.12 } else { 0.08 });
     cv.stroke_rrect(cx - 4.0, cy - 4.0, 8.0, 8.0, 2.0, 1.5, fg, 1.0);
     cx -= 28.0;
-    cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 7.0, bg, if dark { 0.08 } else { 0.05 });
+    cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 10.5, bg, if dark { 0.12 } else { 0.08 });
     cv.line(cx - 4.0, cy + 0.5, cx + 4.0, cy + 0.5, 1.6, fg, 1.0);
 }
 
