@@ -43,6 +43,38 @@ pub const NAME_BYTES: usize = 64;
 pub const PIECE_BYTES: usize = 128 << 10;
 pub const ANSWER_BYTES: usize = 160;
 
+/// Names are exact ASCII file identifiers, never normalized or truncated by the broker.
+pub fn valid_offer_name(name: &str) -> bool {
+    (1..=NAME_BYTES).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Validate complete-file and system-chunk descriptors before the kernel allocates or reads.
+pub fn valid_offer_extent(system: bool, from: u64, total: u64, len: u64, file_max: u64, system_max: u64) -> bool {
+    len != 0 && if system {
+        total <= system_max && len <= PIECE_BYTES as u64 && from <= total && len <= total - from
+    } else {
+        from == 0 && total == len && len <= file_max
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn offer_validation_is_exact_and_overflow_safe() {
+        for name in ["list", "revoked", "system-12", "app-1.2.0.aap"] { assert!(valid_offer_name(name)); }
+        for name in ["", "li\nst", "../file", "list ", "líst", "a/b", "a\\b"] { assert!(!valid_offer_name(name)); }
+        assert!(valid_offer_extent(false, 0, 10, 10, 16, 32));
+        assert!(!valid_offer_extent(false, 0, 12, 10, 16, 32));
+        assert!(!valid_offer_extent(false, 1, 10, 10, 16, 32));
+        assert!(!valid_offer_extent(false, 0, 0, 0, 16, 32));
+        assert!(valid_offer_extent(true, 16, 32, 16, 16, 32));
+        assert!(!valid_offer_extent(true, u64::MAX, 32, 16, 16, 32));
+        assert!(!valid_offer_extent(true, 16, 32, 17, 16, 32));
+        assert!(!valid_offer_extent(true, 0, 33, 16, 16, 32));
+    }
+}
+
 #[repr(C)]
 pub struct Ctl {
     pub magic: u32,

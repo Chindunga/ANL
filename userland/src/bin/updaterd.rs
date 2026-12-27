@@ -168,7 +168,8 @@ impl Daemon {
     /// Hands on the part of a file that begins at `at`.
     fn offer_piece(&mut self, name: &str, d: &[u8], at: usize, total: usize) -> Result<(), String> {
         self.offers = self.offers.wrapping_add(1).max(1);
-        let name = &name.as_bytes()[..name.len().min(NAME_BYTES)];
+        if !valid_offer_name(name) { return Err(String::from("invalid update file name")); }
+        let name = name.as_bytes();
         let mut n = [0u8; NAME_BYTES];
         n[..name.len()].copy_from_slice(name);
         put!(offer_name, n);
