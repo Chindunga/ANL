@@ -261,7 +261,7 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     // Without powerd the kernel prepares on its own (there are no clients to tell).
     if phase() == Phase::Running { enter(Phase::Preparing); }
     // Finish the durability preflight before requesting any driver's suspension.
-    let synced = if crate::faultinj::fail(crate::faultinj::Point::SleepFlush) { Err(aurafs::FsError::Io) }
+    let synced = if crate::faultinj::fail(crate::faultinj::Point::SleepFlush) || !crate::memserve::flush_writebacks(s) { Err(aurafs::FsError::Io) }
         else { s.fs.sync_all().and_then(|_| aurafs::BlockDevice::flush(s.fs.device())) };
     if let Err(e) = synced {
         enter(Phase::Running);

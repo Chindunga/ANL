@@ -2977,6 +2977,17 @@ def smp_memory_smoke():
                 failures.append(f"smp-memory: {point}/{mode} reported a failed check")
             n = q.mark(); q.type("kselftest fault off")
             require(r"kselftest: fault: all points off", n, 20)
+        # Deferred dirty pages must survive a failed persistence attempt and then be synced.
+        n = q.mark(); q.type("kselftest fault cachewrite 1 1")
+        require(r"kselftest: fault: cachewrite fails every 1", n, 20)
+        n = q.mark(); q.run("run filemap")
+        require(r"pcache: retrying [^\n]*filemap/data.txt after device error", n, 120)
+        require(r"pcache: wrote \d+ bytes back to [^\n]*filemap/data.txt as uid \d+: ok", n, 120)
+        require(r"filemap: done", n, 120)
+        if re.search(r"filemap: [^\n]*\bBAD\b", log()[n:]):
+            failures.append("smp-memory: filemap reported a failure during writeback retry")
+        n = q.mark(); q.type("kselftest fault off")
+        require(r"kselftest: fault: all points off", n, 20)
     finally:
         q.quit()
 
@@ -3165,7 +3176,7 @@ def driver_recovery_smoke():
     with open(disk, "wb") as image:
         image.truncate(32 * 1024 * 1024)
     q = Qemu("driver-recovery", ["-device", "intel-iommu", "-parallel", "file:target/recovery-lpt.out",
-                                   "-serial", "file:target/recovery-com2.out"], DISK=disk, SMP="5")
+                                   "-serial", "file:target/recovery-com2.out"], DISK=disk, SMP="5", NIC="e1000")
     try:
         require(r"frame: [^\n]*locked=true", 0, 240)
         q.home()
@@ -3174,6 +3185,7 @@ def driver_recovery_smoke():
         q.run("become admin " + ADMIN_PIN, r"admin")
         q.run("serial test", r"out: [^\n]*COM2 loopback passed", 30)
         require(r"lifecycle: \S+ hda: assigned -> active", 0, 120)
+        nic = require(r"lifecycle: \S+ (e1000-[0-9a-f]{4}): assigned -> active", 0, 120).group(1)
         q.run("put ~/before-recovery.txt preserved", r"out: [^\n]*wrote")
         # A failed sync must cancel a sleep before asking drivers to suspend or parking CPUs.
         n = q.mark(); q.type("kselftest fault sleepflush 1 1")
@@ -3199,17 +3211,17 @@ def driver_recovery_smoke():
         require(r"kselftest: fault: all points off", n, 20)
         # The network driver does not receive the suspend request. The round fails closed,
         # then the device is recovered by the existing supervisor without spending HDA's restart budget.
-        n = q.mark(); q.type("kselftest fault pmlate 1 1 e1000")
+        n = q.mark(); q.type("kselftest fault pmlate 1 1 " + nic)
         require(r"kselftest: fault: pmlate fails every 1", n, 20)
         n = q.mark(); q.run("power sleep 5")
-        old_nic = require(r"power: suspend request to e1000 \(pid (\d+)\) dropped on purpose", n, 60).group(1)
+        old_nic = require(r"power: suspend request to " + re.escape(nic) + r" \(pid (\d+)\) dropped on purpose", n, 60).group(1)
         require(r"power: sleep cancelled: driver suspend handshake incomplete", n, 60)
         require(r"power: state quiescing -> resuming", n, 20)
         require(r"power: state resuming -> running", n, 20)
         if re.search(r"power: going to sleep|power: state quiescing -> suspended", log()[n:]):
             failures.append("driver-recovery: incomplete driver suspend handshake did not prevent sleep")
-        require(r"drivers: e1000 \(pid " + old_nic + r"\) ended; restarted as pid \d+", n, 90)
-        require(r"lifecycle: \S+ e1000: assigned -> active", n, 90)
+        require(r"drivers: " + re.escape(nic) + r" \(pid " + old_nic + r"\) ended; restarted as pid \d+", n, 90)
+        require(r"lifecycle: \S+ " + re.escape(nic) + r": assigned -> active", n, 90)
         n = q.mark(); q.type("kselftest fault off")
         require(r"kselftest: fault: all points off", n, 20)
         q.run("read ~/before-recovery.txt", r"out: [^\n]*preserved")

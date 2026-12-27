@@ -249,6 +249,10 @@ fn dates_round_trip() {
 struct TestCache(std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>, std::sync::Mutex<Vec<String>>);
 impl PageCache for TestCache {
     fn holds(&self, path: &str) -> bool { self.0.lock().unwrap().contains_key(path) }
+    fn holds_tree(&self, path: &str) -> bool {
+        let under = format!("{}/", path);
+        self.0.lock().unwrap().keys().any(|k| k == path || k.starts_with(&under))
+    }
     fn read(&self, path: &str) -> Option<Vec<u8>> { self.0.lock().unwrap().get(path).cloned() }
     fn wrote(&self, path: &str, data: &[u8], append: bool) {
         if let Some(v) = self.0.lock().unwrap().get_mut(path) { if append { v.extend_from_slice(data); } else { *v = data.to_vec(); } }
@@ -279,6 +283,42 @@ fn page_cache_hook_sees_reads_and_writes() {
     assert!(pc.read("/home/alice/diary.txt").is_none());
     v.remove(&ALICE, "/home/alice/old.txt").unwrap();
     assert_eq!(*pc.1.lock().unwrap(), ["/home/alice/diary.txt", "/home/alice/old.txt", "/home/alice/old.txt"]);
+}
+
+#[test]
+fn detached_mount_cannot_supply_cached_bytes_to_its_replacement() {
+    let mut v = vfs_with_stick();
+    let pc: &'static TestCache = Box::leak(Box::new(TestCache(Default::default(), Default::default())));
+    v.cache = Some(pc);
+    let path = "/media/stick/record.txt";
+    v.write_file(&ADMIN, path, b"old disk", false).unwrap();
+    pc.0.lock().unwrap().insert(String::from(path), b"old private cached bytes".to_vec());
+    assert_eq!(v.read_file(&ADMIN, path).unwrap(), b"old private cached bytes");
+    // Manual eject is refused while the cache owns a mapping or pending writeback.
+    assert_eq!(v.eject(&ADMIN, "stick").err(), Some(FsError::Busy));
+    assert_eq!(v.read_file(&ADMIN, path).unwrap(), b"old private cached bytes");
+    // A physical removal cannot wait. It must invalidate the whole mount, including descendants.
+    assert_eq!(v.unplug("usb0"), ["stick"]);
+    assert!(!pc.holds_tree("/media/stick"));
+    pc.0.lock().unwrap().insert(String::from(path), b"stale entry".to_vec());
+    let mut disk = Fat::mount(MemDisk(fat_in_memory()), false).unwrap();
+    disk.write("/record.txt", b"new disk", false).unwrap();
+    assert_eq!(v.mount(Box::new(disk), "usb1", false, Access::Admin), "stick");
+    assert_eq!(v.read_file(&ADMIN, path).unwrap(), b"new disk");
+    assert!(!pc.holds_tree("/media/stick"));
+    assert!(v.eject(&ADMIN, "stick").is_ok());
+}
+
+#[test]
+fn physical_eject_reports_cached_mappings_as_unsynced() {
+    let mut v = vfs_with_stick();
+    let pc: &'static TestCache = Box::leak(Box::new(TestCache(Default::default(), Default::default())));
+    v.cache = Some(pc);
+    pc.0.lock().unwrap().insert(String::from("/media/stick/a/b"), b"dirty".to_vec());
+    let (gone, failed) = v.eject_disk("usb0");
+    assert_eq!(gone, ["stick"]);
+    assert_eq!(failed, ["stick"]);
+    assert!(!pc.holds_tree("/media/stick"));
 }
 
 #[test]
@@ -326,6 +366,12 @@ fn encrypted_volume_lifecycle() {
     while v.maintain() { passes += 1; assert!(passes < 100); }
     assert!(passes >= 3, "the rotation took several passes: {}", passes);
     assert_eq!(v.lock_volume(&alice, &name), Err(FsError::Denied));
+    let pc: &'static TestCache = Box::leak(Box::new(TestCache(Default::default(), Default::default())));
+    v.cache = Some(pc);
+    let cached = format!("/media/{}/secret.txt", name);
+    pc.0.lock().unwrap().insert(cached.clone(), b"mapped".to_vec());
+    assert_eq!(v.lock_volume(&admin, &name), Err(FsError::Busy));
+    pc.gone(&cached);
     assert_eq!(v.lock_volume(&admin, &name).unwrap(), "disk1");
     assert!(v.read_file(&admin, &format!("/media/{}/secret.txt", name)).is_err(), "gone while locked");
     assert_eq!(v.unlock_volume(&admin, "disk1", b"wrong", 6), Err(FsError::Denied));

@@ -441,6 +441,8 @@ fn on_disk(s: &str, disk: &str) -> bool {
 pub trait PageCache {
     /// Whether the cache holds `path`.
     fn holds(&self, path: &str) -> bool;
+    /// Whether a mapped or pending cache entry exists under `path`, including the path itself.
+    fn holds_tree(&self, path: &str) -> bool;
     /// The cached contents of `path`, if the cache holds it.
     fn read(&self, path: &str) -> Option<Vec<u8>>;
     /// `path` was written (replaced, or `append`ed to) with `data`.
@@ -480,7 +482,11 @@ impl<D: BlockDevice> Vfs<D> {
         if !c.admin { return Err(FsError::Denied); }
         let i = self.find_mount(name).ok_or(FsError::NotFound)?;
         if self.mounts[i].vol.crypto().is_none() { return Err(FsError::Unsupported); }
+        let point = self.mounts[i].point();
+        if self.cache.is_some_and(|pc| pc.holds_tree(&point)) { return Err(FsError::Busy); }
+        self.mounts[i].vol.sync()?;
         let m = self.mounts.remove(i);
+        if let Some(pc) = self.cache { pc.gone(&point); }
         self.note_mount(ChangeKind::Remove, &m.name, m.access);
         let src = m.source.clone();
         match m.vol.relock() {
@@ -549,6 +555,9 @@ impl<D: BlockDevice> Vfs<D> {
         self.mounted += 1;
         let mut m = Mount { name: name.clone(), source: source.to_string(), access, ro, vol, nr: self.mounted };
         if let Some(a) = self.saved_access(&m.key()) { m.access = a; }
+        // A mount point can reuse a former disk's name. Retire any stale cached pages before
+        // a read of the new volume can consult the cache.
+        if let Some(pc) = self.cache { pc.gone(&m.point()); }
         self.note_mount(ChangeKind::Create, &name, m.access);
         self.mounts.push(m);
         name
@@ -621,8 +630,11 @@ impl<D: BlockDevice> Vfs<D> {
         let i = self.find_mount(name).ok_or(FsError::NotFound)?;
         if !self.mounts[i].access.allows(c) { return Err(FsError::NotFound); }
         if !c.admin && self.mounts[i].access == Access::Everyone { return Err(FsError::Denied); }
-        let _ = self.mounts[i].vol.sync();
+        let point = self.mounts[i].point();
+        if self.cache.is_some_and(|pc| pc.holds_tree(&point)) { return Err(FsError::Busy); }
+        self.mounts[i].vol.sync()?;
         let m = self.mounts.remove(i);
+        if let Some(pc) = self.cache { pc.gone(&point); }
         self.note_mount(ChangeKind::Remove, &m.name, m.access);
         Ok(m)
     }
@@ -639,15 +651,22 @@ impl<D: BlockDevice> Vfs<D> {
         self.locked.retain(|(s, _)| !on_disk(s, source));
         self.spare.retain(|(s, _)| !on_disk(s, source));
         self.disks.retain(|(s, _)| s != source);
-        gone.into_iter().map(|(name, who)| { self.note_mount(ChangeKind::Remove, &name, who); name }).collect()
+        gone.into_iter().map(|(name, who)| {
+            if let Some(pc) = self.cache { pc.gone(&format!("{}/{}", MEDIA, name)); }
+            self.note_mount(ChangeKind::Remove, &name, who);
+            name
+        }).collect()
     }
 
     /// Orderly removal of disk `source`: every volume on it is synced, then unmounted as by [`Vfs::unplug`].
-    /// Returns the mounts removed and the ones whose sync failed (their last changes may be lost).
+    /// Returns the mounts removed and the ones whose sync failed or still had cached mappings
+    /// (physical eject cannot keep a volume mounted; their last changes may be lost).
     pub fn eject_disk(&mut self, source: &str) -> (Vec<String>, Vec<String>) {
         let mut failed = Vec::new();
+        let cache = self.cache;
         for m in self.mounts.iter_mut().filter(|m| on_disk(&m.source, source)) {
-            if m.vol.sync().is_err() { failed.push(m.name.clone()); }
+            let cached = cache.is_some_and(|pc| pc.holds_tree(&m.point()));
+            if m.vol.sync().is_err() || cached { failed.push(m.name.clone()); }
         }
         (self.unplug(source), failed)
     }

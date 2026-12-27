@@ -5,7 +5,8 @@ use proc::{sysabi::Errno, FileOp, Filed, SwapOp};
 
 /// The kernel task's part of memory: files mapped by programs, programs started by programs, and the swap area.
 pub(crate) fn pass(s: &mut Sess, files: &mut aush::files::Files) {
-    write_back(s);
+    let now = arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+    if now >= WRITEBACK_RETRY.load(core::sync::atomic::Ordering::Relaxed) { let _ = flush_writebacks(s); }
     for h in filemap::take_let_go() {
         s.fs.release(h);
         if TEST_SERIAL { serial::write_line(&format!("mmap: a file is let go of; {} still held", s.fs.root.held().0)); }
@@ -20,15 +21,50 @@ pub(crate) fn programs(s: &mut Sess, files: &mut aush::files::Files) { proc::ser
 /// Between the kernel loop's slow phases: the pages on disk that programs began to wait for meanwhile.
 pub(crate) fn pageins(s: &mut Sess) { proc::serve_pageins(false, &mut |op| swap_area(s, op)); }
 
-/// Page-cache entries whose last writable mapping went away: write them back with that user's rights (the
-/// write was checked when the mapping was made). The mapped bytes replace the start of the file.
-fn write_back(s: &mut Sess) {
-    for (path, uid, data) in shm::take_writebacks() {
-        let Some(acc) = s.accounts.iter().find(|a| a.uid == uid).cloned() else { continue };
+/// Retry transient writeback failures no faster than once per second during the main loop.
+/// Suspend and orderly shutdown can invoke the barrier immediately.
+static WRITEBACK_RETRY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Only the BSP mutates files and takes these snapshots. Keep every pending entry visible until
+/// its write AND storage sync succeeds. Recheck the current account and write permission; never
+/// recreate a file that was removed or write to it after access was revoked.
+pub(crate) fn flush_writebacks(s: &mut Sess) -> bool {
+    use aurafs::FsError;
+    use core::sync::atomic::Ordering::Relaxed;
+    for id in shm::pending_writebacks() {
+        let Some((path, uid, data)) = shm::writeback(id) else { continue };
+        let Some(acc) = s.accounts.iter().find(|a| a.uid == uid).cloned() else {
+            serial::write_line(&format!("[warn] pcache: discarded {}: writer account is gone", path));
+            shm::finish_writeback(id);
+            continue;
+        };
         let cred = Cred { uid: acc.uid, admin: acc.admin };
-        let ok = s.fs.write_start(&cred, &path, &data).is_ok() && s.fs.sync_all().is_ok();
-        if TEST_SERIAL { serial::write_line(&format!("pcache: wrote {} bytes back to {} as uid {}: {}", data.len(), path, uid, if ok { "ok" } else { "failed" })); }
+        let access = if s.mac_allows(&cred, &path, false) { s.fs.check_write(&cred, &path) } else { Err(FsError::Denied) };
+        match access {
+            Err(e @ (FsError::Denied | FsError::NotFound | FsError::NotDir | FsError::IsDir)) => {
+                serial::write_line(&format!("[warn] pcache: discarded {}: {}", path, e.as_str()));
+                shm::finish_writeback(id);
+                continue;
+            }
+            Err(e) => {
+                serial::write_line(&format!("[warn] pcache: retrying {} after {}", path, e.as_str()));
+                continue;
+            }
+            Ok(()) => {}
+        }
+        let result = if crate::faultinj::fail(crate::faultinj::Point::CacheWrite) { Err(FsError::Io) }
+            else { s.fs.write_start(&cred, &path, &data).and_then(|_| s.fs.sync_all()) };
+        match result {
+            Ok(()) => {
+                shm::finish_writeback(id);
+                if TEST_SERIAL { serial::write_line(&format!("pcache: wrote {} bytes back to {} as uid {}: ok", data.len(), path, uid)); }
+            }
+            Err(e) => serial::write_line(&format!("[warn] pcache: retrying {} after {}", path, e.as_str())),
+        }
     }
+    let clear = shm::pending_writebacks().is_empty();
+    WRITEBACK_RETRY.store(if clear { 0 } else { arch::idt::TICKS.load(Relaxed).saturating_add(100) }, Relaxed);
+    clear
 }
 
 /// Starts a program for another one (`SYS_SPAWN`): from a file it named, a port daemon for initd, or a built-in one.
@@ -100,7 +136,7 @@ fn file(s: &mut Sess, files: &mut aush::files::Files, pid: u32, path: &str, uid:
     }
     let fs_err = |e: aurafs::FsError| match e { aurafs::FsError::Denied | aurafs::FsError::ReadOnly => Errno::Acces, aurafs::FsError::NotFound => Errno::NoEnt,
         aurafs::FsError::Quota | aurafs::FsError::NoSpace => Errno::NoSpc, aurafs::FsError::TooLarge => Errno::TooBig,
-        aurafs::FsError::NoMemory => Errno::NoMem, _ => Errno::Inval };
+        aurafs::FsError::NoMemory => Errno::NoMem, aurafs::FsError::Io => Errno::Again, _ => Errno::Inval };
     if matches!(op, FileOp::MapParts) && s.fs.stat(&cred, path).map_err(fs_err)?.size >= aush::files::IN_PARTS_FROM {
         match s.fs.hold(&cred, path) {
             Ok(h) => return Ok(Filed::Held(filemap::HeldFile::new(h))),
@@ -113,7 +149,7 @@ fn file(s: &mut Sess, files: &mut aush::files::Files, pid: u32, path: &str, uid:
         // The mapped bytes replace the start of the file; anything after them stays.
         s.fs.read_first(&cred, path, 0).map_err(fs_err)?;
         s.fs.write_start(&cred, path, data).map_err(fs_err)?;
-        let _ = s.fs.sync_all();
+        s.fs.sync_all().map_err(fs_err)?;
         return Ok(Filed::Bytes(Vec::new()));
     }
     if matches!(op, FileOp::MapWrite) { s.fs.check_write(&cred, path).map_err(fs_err)?; }

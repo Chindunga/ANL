@@ -245,7 +245,8 @@ pub(crate) fn shutdown(con: &mut Console) {
         for (_, uid, l) in proc::collect() { if uid == proc::SERVICE_UID { svclog!("{}", l.chars().filter(|c| *c as u32 >= 0x20).collect::<String>()); } }
         flush_service_log(&mut con.s, true);
         con.s.round_pause();
-        let _ = con.s.fs.sync_all();
+        if !memserve::flush_writebacks(&mut con.s) { serial::write_line("[warn] shutdown: mapped file writebacks remain unsynced"); }
+        if let Err(e) = con.s.fs.sync_all() { serial::write_line(&format!("[warn] shutdown: storage sync failed: {}", e.as_str())); }
         if shutting == 1 { con.s.host.power_off_now(); } else { con.s.host.reboot_now(); }
     }
 }

@@ -127,7 +127,8 @@ pub fn attach_file(writer: Option<u32>, path: &str, data: &[u8], pages: u64) -> 
                 if let Some(k) = pend.iter().position(|o| live(o, path)) {
                     all.push(pend.swap_remove(k));
                 } else {
-                    if all.iter().filter(|o| o.file.is_some()).count() >= sysabi::SHM_MAX_OBJECTS { return Err(Errno::NoMem); }
+                    // Failed writebacks still own their pages and count against the cache limit.
+                    if all.iter().filter(|o| o.file.is_some()).count() + pend.len() >= sysabi::SHM_MAX_OBJECTS { return Err(Errno::NoMem); }
                     let need = (data.len() as u64).div_ceil(4096).max(1);
                     let mut frames = Vec::new();
                     frames.try_reserve_exact(need as usize).map_err(|_| Errno::NoMem)?;
@@ -154,10 +155,26 @@ pub fn attach_file(writer: Option<u32>, path: &str, data: &[u8], pages: u64) -> 
     })
 }
 
-/// Entries to write back: (path, user, contents). Their frames are freed.
-pub fn take_writebacks() -> Vec<(String, u32, Vec<u8>)> {
-    let done: Vec<Obj> = without_interrupts(|| core::mem::take(&mut *PENDING.lock()));
-    done.into_iter().map(|o| { let v = bytes(&o); (o.file.unwrap_or_default(), o.writer.unwrap_or(0), v) }).collect()
+/// Outstanding writebacks, including those whose last disk operation failed. Only the kernel
+/// task takes snapshots and acknowledges them; a retry never drops the newest cached contents.
+pub fn pending_writebacks() -> Vec<u32> {
+    without_interrupts(|| PENDING.lock().iter().filter(|o| !o.cut).map(|o| o.id).collect())
+}
+
+pub fn writeback(id: u32) -> Option<(String, u32, Vec<u8>)> {
+    without_interrupts(|| {
+        let all = PENDING.lock();
+        let o = all.iter().find(|o| o.id == id && !o.cut)?;
+        Some((o.file.as_ref()?.clone(), o.writer?, bytes(o)))
+    })
+}
+
+/// Frees a pending entry only after successful persistence, or an explicit invalidation.
+pub fn finish_writeback(id: u32) {
+    without_interrupts(|| {
+        let mut all = PENDING.lock();
+        if let Some(i) = all.iter().position(|o| o.id == id) { all.swap_remove(i); }
+    });
 }
 
 /// The page cache as the file system sees it (`vfs::PageCache`).
@@ -173,6 +190,11 @@ fn with_entry<R>(path: &str, f: impl FnOnce(&mut Obj) -> R) -> Option<R> {
 }
 impl vfs::PageCache for Cache {
     fn holds(&self, path: &str) -> bool { file_shared(path) }
+    fn holds_tree(&self, path: &str) -> bool {
+        let under = alloc::format!("{}/", path);
+        let hit = |o: &Obj| !o.cut && o.file.as_deref().is_some_and(|f| f == path || f.starts_with(&under));
+        without_interrupts(|| OBJECTS.lock().iter().any(hit) || PENDING.lock().iter().any(hit))
+    }
     fn read(&self, path: &str) -> Option<Vec<u8>> {
         with_entry(path, |o| if o.flen <= o.frames.len() as u64 * 4096 { Some(bytes(o)) } else { None }).flatten()
     }

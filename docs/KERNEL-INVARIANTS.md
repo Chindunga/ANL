@@ -280,6 +280,31 @@ INIT-SIPI (the existing S3 wake/refusal path). A reset-generation token prevents
 point withholds commit and exercises the rollback; the subsequent five-CPU
 W^X test requires global TLB acknowledgement from the resumed processors.
 
+### Mapped-file cache ownership and durability
+
+The VFS invalidates the entire mount subtree on physical removal, and again
+before reusing a mount point. An orderly eject or encrypted-volume relock
+refuses while an active or pending file-cache entry exists and propagates sync
+failure instead of discarding the mount. Physical hotplug cannot necessarily
+wait for mappings; it reports cached or unsynced mounts and cuts their entries
+so no old pages can become the contents of a newly mounted volume.
+
+The last dirty shared mapping transfers its frames to PENDING. Its entry
+continues to count against the page-cache limit. Only the kernel task snapshots
+the pending bytes, rechecks the writer's account and current access, writes the
+file, and confirms the sync before releasing the entry. Transient storage
+failures leave it available for retry after one second; access revocation or
+file removal invalidates it rather than recreating a file. S3 preflight tries
+pending writebacks before the disk barrier, and explicit msync reports a
+failed sync. Orderly shutdown makes a final attempt and logs unresolved errors.
+The cache still uses normalized paths, not stable per-file identities; alias
+coherence and explicit private writeback across pathname replacement remain
+separate audit targets.
+
+The cachewrite fault point exercises a deferred writeback failure through the
+same recovery path. The SMP memory QEMU suite requires both the failed attempt
+and a later successful sync.
+
 ## 4. TLB shootdown
 
 Frames that leave a running address space wait in limbo until a shootdown
