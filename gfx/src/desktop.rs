@@ -603,6 +603,7 @@ impl Fx {
 
 /// How long a toast takes to slide in (and out).
 pub const ANIM_MS: u64 = 200;
+const TOAST_SPRING_MS: u64 = 520;
 /// Animation frames are asked for this often (the kernel paces presentation to the display).
 pub const FRAME_MS: u64 = 16;
 /// `next_wake` when nothing is scheduled.
@@ -2117,16 +2118,16 @@ impl Desktop {
     fn toast_dx(&self) -> f32 { self.toast.as_ref().map_or(0.0, |t| self.toast_offset(t)) }
     fn toast_offset(&self, t: &Toast) -> f32 {
         let away = lock::TOAST_W + 2.0 * WINDOW_MARGIN;
-        if !self.fx.animations { return 0.0; }
+        if !self.fx.animations || self.access.reduce_motion { return 0.0; }
         if t.since == 0 { return away; }
         let phase = self.now.saturating_sub(t.since).min(t.until.saturating_sub(self.now));
-        if phase >= ANIM_MS { return 0.0; }
-        let k = 1.0 - phase as f32 / ANIM_MS as f32;
-        // Ease out: fast at first, settling into place.
-        libm::roundf(away * k * k * k)
+        if phase >= TOAST_SPRING_MS { return 0.0; }
+        let mut spring = icons::StatusSpring::new(1.0);
+        spring.advance_profile(0.0, phase, true, icons::MotionProfile::Gentle);
+        libm::roundf(away * spring.value.clamp(0.0, 1.0))
     }
     fn toast_animating(&self) -> bool {
-        self.fx.animations && self.toast.as_ref().is_some_and(|t| t.since == 0 || self.now < t.since + ANIM_MS || self.now + ANIM_MS > t.until)
+        self.fx.animations && !self.access.reduce_motion && self.toast.as_ref().is_some_and(|t| t.since == 0 || self.now.saturating_sub(t.since) < TOAST_SPRING_MS || t.until.saturating_sub(self.now) <= TOAST_SPRING_MS)
     }
 
     /// When the desktop next needs a tick (ms since boot; [`NEVER`] when nothing is scheduled): an animation
@@ -2139,7 +2140,7 @@ impl Desktop {
         if let Some(t) = &self.toast {
             if t.since == 0 { soon(0); }
             else if self.toast_animating() { soon(self.now + FRAME_MS); }
-            else if self.fx.animations { soon(t.until.saturating_sub(ANIM_MS)); }
+            else if self.fx.animations && !self.access.reduce_motion { soon(t.until.saturating_sub(TOAST_SPRING_MS)); }
             else { soon(t.until); }
         }
         if let Some(s) = &self.switcher { soon(s.2); }
