@@ -5,6 +5,15 @@
 use aurora_userland::*;
 use aurora_userland::sysabi::*;
 entry!(main);
+use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
+static WAITING: AtomicU32 = AtomicU32::new(0);
+static WAIT_RESULT: AtomicU32 = AtomicU32::new(0);
+fn wait_for_moved_handle(h: u64) {
+    WAITING.store(1, SeqCst);
+    let good = chan_wait(&[h as u32], 3000) == Err(Errno::BadF);
+    WAIT_RESULT.store(if good { 1 } else { 2 }, SeqCst);
+    futex_wake(&WAIT_RESULT, 1);
+}
 fn ok(what: &str, good: bool) { Line::new().s("chantest: ").s(what).s(if good { " ok" } else { " BAD" }).say(); }
 fn main() -> i32 {
     let Ok((a, b)) = chan_create() else { say("chantest: create BAD\n"); return 1 };
@@ -65,7 +74,37 @@ fn main() -> i32 {
     ok("the handle table is limited", chan_create() == Err(Errno::NoMem));
     for h in ends.iter().take(made * 2) { let _ = handle_close(*h); }
     for h in [a, b, x] { let _ = handle_close(h); }
-    ok("handles are reusable after closing", chan_create().is_ok());
+    let reusable = chan_create();
+    ok("handles are reusable after closing", reusable.is_ok());
+    if let Ok((u, v)) = reusable { let _ = handle_close(u); let _ = handle_close(v); }
+    // A message with two capabilities stays intact if the receiver has no table slots.
+    let Ok((tx, rx)) = chan_create() else { return 1 };
+    let Ok((l, r)) = chan_create() else { return 1 };
+    if chan_write(tx, b"atomic", &[l, r]).is_err() { return 1; }
+    let mut fill = [0u32; 62];
+    for pair in fill.chunks_exact_mut(2) {
+        let Ok((u, v)) = chan_create() else { return 1 };
+        pair.copy_from_slice(&[u, v]);
+    }
+    ok("a full receiver does not consume a capability message", chan_read(rx, &mut got, &mut hs) == Err(Errno::NoMem));
+    let _ = handle_close(fill[0]); let _ = handle_close(fill[1]);
+    let received = chan_read(rx, &mut got, &mut hs) == Ok((6, 2)) && &got[..6] == b"atomic";
+    let roundtrip = received && chan_write(hs[0], b"live", &[]).is_ok() && chan_read(hs[1], &mut got, &mut []) == Ok((4, 0)) && &got[..4] == b"live";
+    ok("both capabilities arrive after slots are freed", roundtrip);
+    if received { let _ = handle_close(hs[0]); let _ = handle_close(hs[1]); }
+    for &h in &fill[2..] { let _ = handle_close(h); }
+    let _ = handle_close(tx); let _ = handle_close(rx);
+    // A thread waiting on an endpoint must be reawakened if another thread moves it.
+    let Ok((tx, rx)) = chan_create() else { return 1 };
+    let Ok((peer, victim)) = chan_create() else { return 1 };
+    let Ok(stack) = mem_grow(4) else { return 1 };
+    if thread(wait_for_moved_handle, victim as u64, stack, 4 * 4096).is_err() { return 1; }
+    for _ in 0..100 { if WAITING.load(SeqCst) != 0 { break; } sleep(10); }
+    sleep(50);
+    let moved = chan_write(tx, b"moved", &[victim]).is_ok();
+    if WAIT_RESULT.load(SeqCst) == 0 { let _ = futex_wait(&WAIT_RESULT, 0, 2000); }
+    ok("moving an endpoint wakes its blocked waiter", moved && WAIT_RESULT.load(SeqCst) == 1);
+    let _ = handle_close(tx); let _ = handle_close(rx); let _ = handle_close(peer);
     // A channel carrying its own other end, then closed, can never be read again: the kernel must collect it
     // rather than let 300 of them fill the system-wide table (256 channels).
     let mut kept: u64 = 0;

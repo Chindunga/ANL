@@ -591,7 +591,7 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
                     let (Some(data), Some(hb)) = (user_copy(sp, ptr, len), user_copy(sp, hptr, hn * 4)) else { f.rax = Errno::Fault.ret(); return rsp; };
                     let hs: Vec<u32> = hb.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
                     let uid = s.tasks[cur].as_ref().unwrap().uid;
-                    f.rax = match crate::chan::write(group, h, &data, &hs, uid) { Ok((c, n)) => { wake_chan(s, c); if stream { n as u64 } else { 0 } } Err(e) => e.ret() };
+                    f.rax = match crate::chan::write(group, h, &data, &hs, uid) { Ok((c, n)) => { if hs.is_empty() { wake_chan(s, c); } else { wake_chan_waiters(s); } if stream { n as u64 } else { 0 } } Err(e) => e.ret() };
                 }
                 sysabi::SYS_CHAN_READ => {
                     let (h, ptr, cap, hptr, hcap) = (f.rdi as u32, f.rsi, f.rdx, f.r10, f.r8);
@@ -600,11 +600,16 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
                     if (cap > 0 && !sp.user_buffer(ptr, cap, true)) || (hcap > 0 && !sp.user_buffer(hptr, hcap * 4, true)) { f.rax = Errno::Fault.ret(); return rsp; }
                     f.rax = match crate::chan::read(group, h, cap as usize, hcap as usize) {
                         Ok(crate::chan::Read::Msg(data, hs)) => {
-                            let hb: Vec<u8> = hs.iter().flat_map(|x| x.to_le_bytes()).collect();
-                            let copied = copy_out(sp, ptr, &data) && copy_out(sp, hptr, &hb);
+                            let mut hb = [0u8; sysabi::CHAN_HANDLES_MAX * 4];
+                            for (i, h) in hs.iter().enumerate() { hb[i * 4..i * 4 + 4].copy_from_slice(&h.to_le_bytes()); }
+                            let copied = copy_out(sp, ptr, &data) && copy_out(sp, hptr, &hb[..hs.len() * 4]);
                             // Room was made: a writer waiting on a full pipe or queue may go on.
                             if let Some(c) = crate::chan::chan_of(group, h) { wake_chan(s, c); }
-                            if copied { data.len() as u64 | (hs.len() as u64) << 32 } else { Errno::Fault.ret() }
+                            if copied { data.len() as u64 | (hs.len() as u64) << 32 } else {
+                                // No received handle may be left hidden in the table on a failed copy-out.
+                                for h in hs { if let Ok(cs) = crate::chan::close(group, h) { for c in cs { wake_chan(s, c); } } }
+                                Errno::Fault.ret()
+                            }
                         }
                         Ok(crate::chan::Read::Empty) => Errno::Again.ret(),
                         Ok(crate::chan::Read::Closed) => Errno::Pipe.ret(),
@@ -872,7 +877,10 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
             let with_args = f.rdx & sysabi::SPAWN_ARGS != 0;
             if with_args && f.r9 > sysabi::ARGS_MAX { f.rax = Errno::TooBig.ret(); return rsp; }
             if with_args && f.r9 > 0 && !s.tasks[cur].as_mut().unwrap().sp_mut(&mut s.spaces).is_some_and(|sp| sp.user_buffer(f.r8, f.r9, false)) { f.rax = Errno::Fault.ret(); return rsp; }
-            if f.rdx & sysabi::SPAWN_HANDLE != 0 && crate::chan::chan_of(s.tasks[cur].as_ref().unwrap().group, f.r10 as u32).is_none() { f.rax = Errno::BadF.ret(); return rsp; }
+            let handle = if f.rdx & sysabi::SPAWN_HANDLE != 0 {
+                let Some(ticket) = u32::try_from(f.r10).ok().and_then(|h| crate::chan::handle_ticket(s.tasks[cur].as_ref().unwrap().group, h)) else { f.rax = Errno::BadF.ret(); return rsp; };
+                ticket
+            } else { f.r10 };
             let (me, ok, bad) = { let t = s.tasks[cur].as_mut().unwrap(); (t.pid, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid), t.sp_mut(&mut s.spaces).map_or(true, |sp| f.rsi == 0 || f.rsi > max || !sp.user_buffer(f.rdi, f.rsi, false))) };
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
             if bad { f.rax = Errno::Fault.ret(); return rsp; }
@@ -887,7 +895,7 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
                 if s.tasks.iter().flatten().filter(|c| c.parent == me && !c.idle).count() >= limit { f.rax = Errno::Again.ret(); return rsp; }
             }
             let t = s.tasks[cur].as_mut().unwrap();
-            t.req = (f.rdi, f.rsi, f.rdx, f.r10);
+            t.req = (f.rdi, f.rsi, f.rdx, handle);
             t.req2 = if with_args { (f.r8, f.r9) } else { (0, 0) };
             t.svc = if exec { 20 } else { 2 };
             t.taken = false;

@@ -19,6 +19,8 @@ use crate::proc::sysabi::{self, Errno};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use crate::klock::Mutex;
+#[path = "chan_ticket.rs"]
+mod ticket;
 
 /// What a handle refers to: one end (0 or 1) of a channel.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -59,6 +61,7 @@ fn budget(st: &State, uid: u32) -> usize {
     if uid >= FIRST_USER_UID { sys.min(sysabi::IPC_USER_BYTES.saturating_sub(st.held.get(&uid).copied().unwrap_or(0))) } else { sys }
 }
 fn charge(st: &mut State, uid: u32, n: usize) {
+    if n == 0 { return; }
     *st.held.entry(uid).or_insert(0) += n;
     st.total += n;
     st.peak = st.peak.max(st.total);
@@ -236,8 +239,10 @@ pub fn write(group: u32, h: u32, data: &[u8], hs: &[u32], uid: u32) -> Result<(u
                     if room == 0 { st.refused += 1; }
                     return Err(Errno::Again);
                 }
+                // An empty stream write queues neither bytes nor a payer record.
+                if n == 0 { return Ok((e.chan, 0)); }
                 c.s[peer].try_reserve(n).map_err(|_| Errno::NoMem)?;
-                c.pay[peer].try_reserve(1).map_err(|_| Errno::NoMem)?;
+                if !c.pay[peer].back().is_some_and(|p| p.0 == uid) { c.pay[peer].try_reserve(1).map_err(|_| Errno::NoMem)?; }
                 c.s[peer].extend(&data[..n]);
                 match c.pay[peer].back_mut() { Some(b) if b.0 == uid => b.1 += n, _ => c.pay[peer].push_back((uid, n)) }
                 charge(st, uid, n);
@@ -262,12 +267,18 @@ pub fn write(group: u32, h: u32, data: &[u8], hs: &[u32], uid: u32) -> Result<(u
     body.try_reserve_exact(data.len()).map_err(|_| Errno::NoMem)?;
     body.extend_from_slice(data);
     let c = st.chans.get_mut(&e.chan).ok_or(Errno::BadF)?;
+    c.q[peer].try_reserve(1).map_err(|_| Errno::NoMem)?;
     c.q[peer].push_back(Msg { data: body, ends, payer: uid });
     c.bytes[peer] += data.len();
     charge(&mut st, uid, cost);
     let t = table(&mut st, group);
     for &x in hs { t[x as usize] = None; }
-    if !hs.is_empty() { MOVED.fetch_add(hs.len() as u64, core::sync::atomic::Ordering::Relaxed); }
+    if !hs.is_empty() {
+        MOVED.fetch_add(hs.len() as u64, core::sync::atomic::Ordering::Relaxed);
+        // Moving an end into its own unreachable queue can sever the last reference immediately.
+        // The syscall caller wakes channel waiters after any such transfer.
+        let _ = collect_unreachable(&mut st);
+    }
     // The audit line names the channel ends that moved, not just the sender's handle numbers.
     if traced(group) && !hs.is_empty() {
         let moved: Vec<alloc::string::String> = hs.iter().zip(st.chans.get(&e.chan).and_then(|c| c.q[peer].back()).map(|m| m.ends.clone()).unwrap_or_default())
@@ -313,15 +324,24 @@ pub fn read(group: u32, h: u32, cap: usize, hcap: usize) -> Result<Read, Errno> 
     // Room in the reader's table for every handle first, so nothing is lost half way.
     let (free, have) = st.tables.get(&group).map_or((0, 0), |t| (t.iter().filter(|x| x.is_none()).count(), t.len()));
     if free + sysabi::HANDLES_MAX.saturating_sub(have) < need { return Err(Errno::NoMem); }
+    let mut hs = Vec::new();
+    // Reserve both the return vector and every new table slot BEFORE removing the message.
+    // A failed allocation must not consume data, refund the charge or lose capabilities.
+    hs.try_reserve_exact(need).map_err(|_| Errno::NoMem)?;
+    if need > free { table(st, group).try_reserve(need - free).map_err(|_| Errno::NoMem)?; }
     let c = st.chans.get_mut(&e.chan).unwrap();
     let m = c.q[side].pop_front().unwrap();
     c.bytes[side] -= m.data.len();
     refund(&mut st.held, &mut st.total, m.payer, m.data.len() + sysabi::IPC_MSG_COST);
-    let mut hs = Vec::new();
-    let ends = m.ends.clone();
-    for x in m.ends { hs.push(install(st, group, x).unwrap_or(u32::MAX)); }
+    if need != 0 {
+        let t = table(st, group);
+        for &x in &m.ends {
+            if let Some(i) = t.iter().position(|v| v.is_none()) { t[i] = Some(x); hs.push(i as u32); }
+            else { t.push(Some(x)); hs.push(t.len() as u32 - 1); }
+        }
+    }
     if traced(group) && !hs.is_empty() {
-        let got: Vec<alloc::string::String> = hs.iter().zip(ends).map(|(h, x)| alloc::format!("channel {} end {} as handle {}", x.chan, x.side, h)).collect();
+        let got: Vec<alloc::string::String> = hs.iter().zip(&m.ends).map(|(h, x)| alloc::format!("channel {} end {} as handle {}", x.chan, x.side, h)).collect();
         crate::serial::write_line(&alloc::format!("ipc: group {} received through channel {} end {}: {}", group, e.chan, e.side, got.join(", ")));
     }
     Ok(Read::Msg(m.data, hs))
@@ -387,6 +407,8 @@ pub fn connect(group: u32, pid: u32, uid: u32, name: &[u8]) -> Result<(u32, u32)
         _ => return Err(Errno::NoEnt),
     }
     room(&mut st, uid)?;
+    // Collection can remove an unreachable named listener. Do not return an orphan connection.
+    if st.names.get(name) != Some(&lid) { return Err(Errno::NoEnt); }
     let id = new_id(&mut st, Kind::Stream { oneway: false }, uid);
     let h = match install(&mut st, group, End { chan: id, side: 0 }) { Ok(h) => h, Err(e) => { st.chans.remove(&id); return Err(e); } };
     if let Some(Chan { kind: Kind::Listen { pending, .. }, .. }) = st.chans.get_mut(&lid) {
@@ -421,7 +443,13 @@ pub fn close(group: u32, h: u32) -> Result<Vec<u32>, Errno> {
     let mut st = ST.lock();
     let e = get(&st, group, h)?;
     table(&mut st, group)[h as usize] = None;
-    Ok(close_end(&mut st, e))
+    let mut touched = close_end(&mut st, e);
+    // The last handle to a capability cycle may have been closed. Most ordinary closes
+    // have no queued capabilities and need no graph walk.
+    if st.chans.values().any(|c| c.q.iter().any(|q| q.iter().any(|m| !m.ends.is_empty())) || matches!(&c.kind, Kind::Listen { pending, .. } if !pending.is_empty())) {
+        touched.extend(collect_unreachable(&mut st));
+    }
+    Ok(touched)
 }
 
 /// A process ended: closes all its handles. Returns the channels touched.
@@ -436,13 +464,22 @@ pub fn close_all(group: u32) -> Vec<u32> {
     chans
 }
 
-/// Moves handle `h` of `from` into the table of the new process `to`; returns its number there.
-pub fn give(from: u32, h: u32, to: u32) -> Result<u32, Errno> {
+/// Captures an endpoint's identity under SCHED when a spawn request is queued.
+pub fn handle_ticket(group: u32, h: u32) -> Option<u64> {
+    get(&ST.lock(), group, h).ok().map(|e| ticket::encode(h, e.chan, e.side))
+}
+
+/// Moves exactly the requested endpoint to a held child's table. Return the channel to wake waiters.
+pub fn give_ticket(from: u32, token: u64, to: u32) -> Result<u32, Errno> {
     let mut st = ST.lock();
+    let (h, chan, side) = ticket::decode(token);
     let e = get(&st, from, h)?;
-    let n = install(&mut st, to, e)?;
+    if e != (End { chan, side }) { return Err(Errno::BadF); }
+    // A newly held child has an empty table; it must receive handle 0.
+    if st.tables.get(&to).is_some_and(|t| t.iter().any(Option::is_some)) { return Err(Errno::Again); }
+    install(&mut st, to, e)?;
     table(&mut st, from)[h as usize] = None;
-    Ok(n)
+    Ok(chan)
 }
 
 /// (channels, handles, queued messages, named listeners) in the system.

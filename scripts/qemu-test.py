@@ -2293,7 +2293,8 @@ def process_smoke():
                     "a handle sent along with a message", "the sent handle left this process", "the child answered on its handle 0",
                     "the child answered through the handle it was sent", "one wait covers a channel and the message queue", "closing an end",
                     "the child read what was left, then saw the end closed", "an ended process's handles are closed", "the handle table is limited",
-                    "handles are reusable after closing", "unreachable channels are collected"]:
+                    "handles are reusable after closing", "a full receiver does not consume a capability message",
+                    "both capabilities arrive after slots are freed", "moving an endpoint wakes its blocked waiter", "unreachable channels are collected"]:
             if not re.search(r"chantest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"chantest: {pat}")
         # ABI 1.7 pipes and local sockets.
         n = q.mark(); q.run("run socktest"); wait_for(r"socktest: done", n, 120)

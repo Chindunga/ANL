@@ -493,3 +493,24 @@ stall meanwhile, because the kernel task waits for its disk by spinning.
   replacement through its startup deadline, checks legacy serial with VT-d
   enabled, and checks storage recovery and data preservation. Host predicates
   test BDF, BAR, MSI-X, disk identity and deadline bounds.
+
+## IPC and process creation (GPT Phase 4)
+
+- A capability-bearing receive reserves all table slots and its return vector
+  before dequeuing or refunding the message. On allocation failure the message
+  remains readable, with every endpoint intact. A failed user copy-out closes
+  any newly installed handles rather than leaving hidden capabilities.
+- Stream writes of zero bytes do not allocate or charge a payer record.
+  Capability transfers and the last close of a potential capability cycle
+  collect newly unreachable ends. A transfer wakes channel waiters so a
+  sibling that waited on a now-moved handle can see BadF instead of hanging.
+- A delayed spawn request carries the exact channel ID, endpoint side and
+  handle slot that it requested. At commit time the still-held child receives
+  that endpoint only if the handle still refers to it. The scheduler lock
+  serializes the check, transfer, inherited policy and the transition to ready.
+  A missing/cancelled requester cannot cause spawning with fallback unrestricted
+  privileges. On a failed commit the held child is discarded. initd may still
+  adopt a live, already-running port daemon without changing its scheduler state.
+- Host tests check ticket identity; `chantest` exercises a full receiver table,
+  retry with intact capabilities and moving a handle while a peer thread waits.
+  The tests do not exhaust all possible scheduler interleavings.

@@ -528,30 +528,51 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                         }
                     }
                     Ok(pid) => {
-                        without_interrupts(|| {
+                        let prepared = without_interrupts(|| {
                             let mut lock = SCHED.lock(); let s = &mut *lock;
-                            // A child joins its parent's process group and session,
-                            // and keeps its system-call filter, so a restricted process cannot escape it by starting another.
-                            let (pg, sd, al, st, vl, rc) = s.tasks.iter().flatten().find(|p| p.pid == j.pid).map_or((pid, pid, sysabi::ALLOW_ALL, false, None, Vec::new()), |p| (p.pgid, p.sid, p.allow, p.strict, p.veil.clone(), p.reach.clone()));
-                            // A child of an app runs on the app's behalf: the app's name and permissions, never more.
-                            let app = s.tasks.iter().flatten().find(|p| p.pid == j.pid && p.app).map(|p| (p.declared, p.appname));
-                            if let Some(c) = find(&mut s.tasks, pid) {
+                            let result = (|| -> Result<(), Errno> {
+                                // The child is still held. If its requester was killed or the request changed
+                                // while loading the image, do not start it with a default unrestricted policy.
+                                let p = s.tasks.iter().flatten().find(|p| p.pid == j.pid && p.group == j.group
+                                    && p.state == State::Grow && p.svc == 2 && p.taken && p.on == NONE
+                                    && p.req == j.req && p.uid == j.uid).ok_or(Errno::Srch)?;
+                                let (pg, sd, al, st, vl, rc) = (p.pgid, p.sid, p.allow, p.strict, p.veil.clone(), p.reach.clone());
+                                let app = p.app.then_some((p.declared, p.appname));
+                                let child = s.tasks.iter().flatten().find(|c| c.pid == pid && c.state != State::Dead).ok_or(Errno::Srch)?;
+                                let held = child.state == State::Sleeping(u64::MAX) && child.on == NONE;
+                                // initd is allowed to adopt an already-running privileged port daemon after boot.
+                                // Adoption never transfers a requested handle or changes its scheduler state.
+                                if !held && !(port && !agent && is_init(j.pid) && j.req.2 & (sysabi::SPAWN_HANDLE | sysabi::SPAWN_STOPPED) == 0) { return Err(Errno::Srch); }
+                                // Verify the original capability and move it under SCHED, before the child can run.
+                                if j.req.2 & sysabi::SPAWN_HANDLE != 0 {
+                                    let chan = crate::chan::give_ticket(j.group, j.req.3, pid)?;
+                                    wake_chan(s, chan);
+                                }
+                                let c = find(&mut s.tasks, pid).ok_or(Errno::Srch)?;
                                 if let Some((declared, name)) = app { c.declared = if c.app { c.declared & declared } else { declared }; c.app = true; c.appname = name; }
-                                // A service the kernel marked (a port daemon) keeps the priority it was given.
-                                // A person's service manager runs like their programs, in a session of its own.
+                                // A service the kernel marked keeps the priority it was given.
                                 if !c.service && !agent { c.prio = j.prio; c.nice = j.nice; }
                                 c.parent = j.pid; c.agent = agent; (c.pgid, c.sid) = if agent { (pid, pid) } else { (pg, sd) }; c.allow = al & c.allow; c.strict = st || c.strict; if vl.is_some() { c.veil = vl; }
                                 add_reach(&mut c.reach, rc);
                                 c.args = core::mem::take(&mut j.data);
-                                // SPAWN_STOPPED: it waits for SIGCONT, so the parent can set its limits first.
                                 if j.req.2 & sysabi::SPAWN_STOPPED != 0 { c.stopped = true; }
+                                // Commit the child's policy, handle and readiness atomically.
+                                if held { c.state = State::Ready; woke(); }
+                                Ok(())
+                            })();
+                            if result.is_err() {
+                                // There is no successful child PID to return. Discard the held shell without
+                                // leaving a zombie for the caller, and let normal collection release resources.
+                                if let Some(c) = find(&mut s.tasks, pid) {
+                                    if c.state == State::Sleeping(u64::MAX) && c.on == NONE {
+                                        c.parent = 0; c.state = State::Dead; c.code = -9; c.died = TICKS.load(Ordering::Relaxed);
+                                        note_exit();
+                                    }
+                                }
                             }
+                            result
                         });
-                        // SPAWN_HANDLE: the child's handle 0, given before its first instruction.
-                        if j.req.2 & sysabi::SPAWN_HANDLE != 0 { let _ = crate::chan::give(j.group, j.req.3 as u32, pid); }
-                        // The child was created held, so it starts only now, with all of the above in place.
-                        release(pid);
-                        pid as u64
+                        match prepared { Ok(()) => pid as u64, Err(e) => e.ret() }
                     }
                     Err(e) => e.ret(),
                 }

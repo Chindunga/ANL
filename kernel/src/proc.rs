@@ -455,6 +455,11 @@ fn wake_chan(s: &mut Sched, chan: u32) {
     }
 }
 
+/// Handle transfer can make several endpoints unreachable, including ones other tasks wait on.
+fn wake_chan_waiters(s: &mut Sched) {
+    for t in s.tasks.iter_mut().flatten() { if matches!(t.state, State::ChanWait(_)) { restart_wait(t); } }
+}
+
 /// A message from the kernel (sender pid 0, which no process can forge). False if `to` is gone or its queue is full.
 /// Like `kernel_send`, but only while `to`'s mailbox keeps `free` slots after it, so the kernel never crowds out
 /// the messages of a server's own clients.
