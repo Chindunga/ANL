@@ -8101,6 +8101,24 @@ def sessions_smoke():
         # bob signs in again: a fresh session (the ended one is gone).
         n = switch(["left"], "2222", "bob")
         require(r"session: started bob", n)
+        # App windows must survive a fast switch without receiving another user's input.
+        q.click(300, 300); time.sleep(0.6)
+        n = q.mark()
+        q.run("run surfdemo", r"started surfdemo as pid")
+        app = require(r'wm: open app window "Surface demo" 320x200 at (\d+),(\d+) \(surface (\d+)\)', n, 30)
+        x, y, sid = map(int, app.groups())
+        require(r"proc: surfdemo: shown as surface", n, 30)
+        switch(["left"], ALICE_PIN, "alice")
+        q.mon("sendkey a", 0.3)
+        switch(["right"], "2222", "bob")
+        if re.search(rf"surface: {sid} of pid \d+ gone", log()[n:]):
+            raise RuntimeError("a parked desktop lost its app surface")
+        if re.search(r"proc: surfdemo: key a,", log()[n:]):
+            raise RuntimeError("a parked desktop received the foreground user's input")
+        k = q.mark(); q.click(x + 100, y + 120); q.mon("sendkey a", 0.3)
+        require(r"proc: surfdemo: key a, commit \d+", k, 15)
+        q.mon("sendkey q", 0.3)
+        require(r"proc: surfdemo: quit after", k, 15)
     finally:
         q.quit()
 

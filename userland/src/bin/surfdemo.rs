@@ -49,7 +49,9 @@ fn main() -> i32 {
     let (mut keys, mut commits) = (0usize, 1u64);
     let mut idle = 0u64;
     let mut msg = [0u8; 64];
-    while idle < 60_000 {
+    // Test images also keep the window through the multi-session and pressure scenarios.
+    let idle_limit = if cfg!(feature = "test-units") { 180_000 } else { 60_000 };
+    while idle < idle_limit {
         let Ok((from, n)) = msg_recv_wait(&mut msg, 250) else { idle += 250; continue };
         let Some((sid, kind, a, b)) = surface_event(&msg[4..4 + n]).filter(|_| from == 0) else { continue };
         if sid != id { continue; }
@@ -86,7 +88,7 @@ fn main() -> i32 {
         }
     }
     let _ = surface_destroy(id);
-    say("surfdemo: no input for a minute; closing\n");
+    say("surfdemo: idle timeout; closing\n");
     0
 }
 

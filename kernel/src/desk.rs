@@ -56,7 +56,7 @@ impl Desk {
             match w {
                 Word::Print(lines) => { let r = self.screen.print(&lines, con); self.bump(r); }
                 Word::Repaint => self.repaint(),
-                Word::Lock(why) => self.screen.lock(why, con),
+                Word::Lock(why) => { self.screen.lock(why, con); self.surfaces.clear_sensitive(); }
                 Word::Output(all) => {
                     let c = con.s.cred();
                     // A background session's programs write to their own person's desktop, which shows it on return.
@@ -191,6 +191,7 @@ impl Desk {
     /// Calls programs made since the last pass. App windows are served here, where the desktop is; the rest by `calls`.
     pub(crate) fn calls(&mut self, con: &mut Console) {
         // The IO scheduler: requests best rank first, until this pass's time budget is used; the rest wait.
+        self.surfaces.sync_screen(&self.screen);
         proc::retry_async();
         let pass = arch::idt::TICKS.load(Ordering::Relaxed);
         let mut reqs = proc::take_calls().into_iter();
@@ -229,13 +230,15 @@ impl Desk {
         self.bump(r);
         // The desktop can authenticate a different user during Tick.
         if con.switch.is_some() { self.sessions(con); }
-        if self.surfaces.tend(&mut self.screen, con) { self.repaint(); }
+        let parked: Vec<u32> = self.parked.iter().filter_map(|(_, d)| d.desktop_pid()).collect();
+        if self.surfaces.tend(&mut self.screen, &parked, con) { self.repaint(); }
     }
 
     /// Fast user switching, and background sessions the admin ended.
     pub(crate) fn sessions(&mut self, con: &mut Console) {
         // Fast user switching: a sign-in parked the previous person's desktop; show the new person's.
         if let Some(from) = con.switch.take() {
+            self.surfaces.clear_sensitive();
             desk_trace(self.screen.take_trace());
             let to = con.s.me.uid;
             let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
@@ -313,7 +316,8 @@ impl Desk {
                 if let Some(l) = self.screen.sync_layer() { if TEST_SERIAL { serial::write_line(&l); } }
                 let us1 = video::pace::now_us();
                 video::pace::presented(us0, us1);
-                self.surfaces.presented(arch::idt::TICKS.load(Ordering::Relaxed) * 10, self.screen.desktop_pid());
+                let dp = if self.screen.locked() { None } else { self.screen.desktop_pid() };
+                self.surfaces.presented(arch::idt::TICKS.load(Ordering::Relaxed) * 10, dp);
                 let ms = (arch::idt::TICKS.load(Ordering::Relaxed) - t0) * 10;
                 let px: usize = rects.iter().map(|r| (r.2 - r.0) * (r.3 - r.1)).sum();
                 video::stats::add(&video::stats::FRAMES, 1);

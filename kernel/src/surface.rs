@@ -62,6 +62,7 @@ fn valid_buffer(addr: u64, desc: Desc) -> bool {
 pub struct Surfaces {
     list: Vec<Surf>,
     next: u32,
+    active: Option<u32>,
     /// Input of closed surfaces not delivered yet (the close notice last): (pid, messages).
     late: Vec<(u32, VecDeque<[u8; sysabi::SURF_MSG_LEN]>)>,
 }
@@ -87,20 +88,20 @@ static TOLD: AtomicU64 = AtomicU64::new(0);
 static GRANTS_USED: AtomicU64 = AtomicU64::new(0);
 static CRASHES: AtomicU64 = AtomicU64::new(0);
 
-/// One-time reads granted by drag and drop (ABI 1.23): (pid, absolute path, until, in ms since boot).
-static GRANTS: crate::klock::Mutex<Vec<(u32, String, u64)>> = crate::klock::Mutex::new(Vec::new());
+/// One-time reads granted by drag and drop: (app pid, desktop pid, absolute path, expiry ms).
+static GRANTS: crate::klock::Mutex<Vec<(u32, u32, String, u64)>> = crate::klock::Mutex::new(Vec::new());
 
 /// Whether process `pid` holds a drop grant for reading `path` (absolute); `take` uses it up. Grants that ran
 /// out go here.
 pub fn drop_grant(pid: u32, path: &str, take: bool) -> bool {
     let now = crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10;
     // GRANTS is a leaf lock, and `alive` takes SCHED: ask first.
-    let pids: Vec<u32> = x86_64::instructions::interrupts::without_interrupts(|| GRANTS.lock().iter().map(|x| x.0).collect());
+    let pids: Vec<u32> = x86_64::instructions::interrupts::without_interrupts(|| GRANTS.lock().iter().flat_map(|x| [x.0, x.1]).collect());
     let ended: Vec<u32> = pids.into_iter().filter(|&p| !proc::alive(p)).collect();
     x86_64::instructions::interrupts::without_interrupts(|| {
         let mut g = GRANTS.lock();
-        g.retain(|x| x.2 > now && !ended.contains(&x.0));
-        let Some(k) = g.iter().position(|x| x.0 == pid && x.1 == path) else { return false };
+        g.retain(|x| x.3 > now && !ended.contains(&x.0) && !ended.contains(&x.1));
+        let Some(k) = g.iter().position(|x| x.0 == pid && x.2 == path) else { return false };
         if take { g.remove(k); GRANTS_USED.fetch_add(1, Ordering::Relaxed); }
         true
     })
@@ -152,9 +153,9 @@ impl Surfaces {
         // A restarted desktop owns none of the previous instance's windows.
         if op != sysabi::SURF_CREATE {
             if let Some(id) = u32_at(d, 2) {
-                if let Some(k) = self.list.iter().position(|s| s.id == id && s.pid == req.pid && Some(s.dpid) != desk.desktop_pid()) {
-                    self.drop_at(k);
-                    answer(&req, Err((Errno::NoEnt, "the desktop was restarted")));
+                if self.list.iter().any(|s| s.id == id && s.pid == req.pid && Some(s.dpid) != desk.desktop_pid()) {
+                    // A still-live parked desktop retains its registry entry; tend reaps dead instances.
+                    answer(&req, Err((Errno::NoEnt, "the surface is not on the active desktop")));
                     return Redraw::None;
                 }
             }
@@ -260,6 +261,11 @@ impl Surfaces {
                 let seq = s.seq;
                 bump(&COMMITS);
                 let r = desk.surface_commit(id, p);
+                if desk.desktop_pid() != Some(dpid) {
+                    self.drop_at(k);
+                    answer(&req, Err((Errno::NoEnt, "the desktop was restarted")));
+                    return r;
+                }
                 answer(&req, Ok(if submit { format!("ok {}", seq) } else { String::from("ok") }));
                 r
             }
@@ -312,12 +318,12 @@ impl Surfaces {
             sysabi::SURF_DROP | sysabi::SURF_TAKE_TEXT => {
                 let text = op == sysabi::SURF_TAKE_TEXT;
                 let Some(id) = u32_at(d, 2) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
-                if !self.list.iter().any(|s| s.id == id && s.pid == req.pid) { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None; }
+                let Some(dpid) = self.list.iter().find(|s| s.id == id && s.pid == req.pid).map(|s| s.dpid) else { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None; };
                 let Some(token) = core::str::from_utf8(&d[6.min(d.len())..]).ok().and_then(|t| t.trim().parse::<u32>().ok()) else { answer(&req, Err((Errno::Inval, "the token is a decimal number"))); return Redraw::None };
                 let reply = desk.surface_service(aurora_gfx::remote::Cmd::DropTake { id, token, text }, p);
-                if let Some(path) = reply.as_deref().and_then(|r| r.strip_prefix("ok ")).filter(|_| !text) {
-                    let until = crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 + sysabi::SURF_DROP_GRANT_MS;
-                    x86_64::instructions::interrupts::without_interrupts(|| { let mut g = GRANTS.lock(); if g.len() >= 32 { g.remove(0); } g.push((req.pid, String::from(path), until)); });
+                if let Some(path) = reply.as_deref().and_then(|r| r.strip_prefix("ok ")).filter(|_| !text && desk.desktop_pid() == Some(dpid) && !desk.locked()) {
+                    let until = (crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10).saturating_add(sysabi::SURF_DROP_GRANT_MS);
+                    x86_64::instructions::interrupts::without_interrupts(|| { let mut g = GRANTS.lock(); if g.len() >= 32 { g.remove(0); } g.push((req.pid, dpid, String::from(path), until)); });
                     crate::serial::write_line(&format!("[ ok ] surface: pid {} may read {} once (dropped on its window)", req.pid, path.escape_debug()));
                 }
                 service_answer(&req, reply, &DROPS);
@@ -433,19 +439,29 @@ impl Surfaces {
         }
     }
 
-    /// Each pass: hands input to the programs, and drops surfaces whose window was closed, whose program ended,
-    /// or whose `desktopd` was replaced. Returns whether the desktop must be drawn again.
-    pub fn tend(&mut self, desk: &mut Screen, p: &mut dyn Provider) -> bool {
+    /// Input and one-time read grants must never carry over a lock or user transition.
+    pub fn clear_sensitive(&mut self) {
+        x86_64::instructions::interrupts::without_interrupts(|| GRANTS.lock().clear());
+        for s in &mut self.list { s.pending.clear(); }
+        for (_, q) in &mut self.late { q.retain(|m| m[5] == sysabi::SURF_EV_CLOSED); }
+    }
+
+    /// Revoke grants immediately when the foreground desktop identity or lock state changes.
+    pub fn sync_screen(&mut self, desk: &Screen) {
+        let dp = desk.desktop_pid();
+        if self.active != dp || desk.locked() {
+            self.clear_sensitive();
+            self.active = dp;
+        }
+    }
+
+    /// Each pass: hands input to the foreground programs and reaps dead surfaces. A desktop kept
+    /// for fast user switching is still live, so its windows remain registered but receive no input.
+    pub fn tend(&mut self, desk: &mut Screen, parked: &[u32], p: &mut dyn Provider) -> bool {
         let mut redraw = false;
+        self.sync_screen(desk);
         let dp = desk.desktop_pid();
         let locked = desk.locked();
-        if locked || self.list.iter().any(|s| dp != Some(s.dpid)) {
-            x86_64::instructions::interrupts::without_interrupts(|| GRANTS.lock().clear());
-        }
-        if locked {
-            for s in &mut self.list { s.pending.clear(); }
-            for (_, q) in &mut self.late { q.retain(|m| m[5] == sysabi::SURF_EV_CLOSED); }
-        }
         for (id, kind, a, b) in desk.take_surface_events() {
             let Ok(kind) = u8::try_from(kind) else { continue };
             if !matches!(kind, sysabi::SURF_EV_KEY | sysabi::SURF_EV_SPECIAL | sysabi::SURF_EV_CLICK | sysabi::SURF_EV_CLOSED | sysabi::SURF_EV_POINTER | sysabi::SURF_EV_FOCUS | sysabi::SURF_EV_DROP | sysabi::SURF_EV_SCROLL | sysabi::SURF_EV_SIZE | sysabi::SURF_EV_DROP_TEXT | sysabi::SURF_EV_MENU) || (locked && kind != sysabi::SURF_EV_CLOSED) { continue; }
@@ -482,7 +498,10 @@ impl Surfaces {
         while i < self.list.len() {
             let (id, pid, dpid) = (self.list[i].id, self.list[i].pid, self.list[i].dpid);
             if dp != Some(dpid) {
-                // desktopd was replaced: the window is gone with it.
+                // A parked desktop remains alive and its window will be usable again on resume.
+                // If its app dies, clean the window when the desktop returns (no background RPC).
+                if parked.contains(&dpid) && proc::alive(dpid) { i += 1; continue; }
+                // desktopd was replaced or the parked session ended: the window is gone with it.
                 proc::kernel_send(pid, &[sysabi::SURF_MSG, id as u8, (id >> 8) as u8, (id >> 16) as u8, (id >> 24) as u8, sysabi::SURF_EV_CLOSED, 0, 0, 0, 0, 0, 0, 0, 0]);
                 self.drop_at(i);
             } else if !proc::alive(pid) {
