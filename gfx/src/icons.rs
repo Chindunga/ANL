@@ -39,24 +39,55 @@ pub fn wifi_expressive(cv: &mut Canvas, x: f32, y: f32, s: f32, strength: f32, c
     }
 }
 
-/// Native critically damped spring, with stiffness in s^-2 and unit mass.
-/// Exact solution retains velocity across target changes without numerical integration drift.
+/// Named motion profiles, normalized to unit mass.
+#[derive(Clone, Copy, Debug)]
+pub enum MotionProfile { Precise, Responsive, Expressive, Elastic, Spatial, Gentle }
+impl MotionProfile {
+    pub fn parameters(self) -> (f32, f32) {
+        match self {
+            Self::Precise => (576.0, 1.0),
+            Self::Responsive => (800.0, 0.85),
+            Self::Expressive => (400.0, 0.75),
+            Self::Elastic => (300.0, 0.55),
+            Self::Spatial => (250.0, 0.85),
+            Self::Gentle => (150.0, 1.0),
+        }
+    }
+}
+
+/// Analytic spring solution, retaining velocity across target changes.
 #[derive(Clone, Copy, Debug)]
 pub struct StatusSpring { pub value: f32, pub velocity: f32 }
 impl StatusSpring {
     pub const fn new(value: f32) -> Self { Self { value, velocity: 0.0 } }
     pub fn advance(&mut self, target: f32, elapsed_ms: u64, animations: bool) {
+        self.advance_profile(target, elapsed_ms, animations, MotionProfile::Precise);
+    }
+    pub fn advance_profile(&mut self, target: f32, elapsed_ms: u64, animations: bool, profile: MotionProfile) {
         if !animations || elapsed_ms >= 1000 {
             *self = Self::new(target);
             return;
         }
         let t = elapsed_ms as f32 * 0.001;
-        let omega = 24.0;
+        let (k, z) = profile.parameters();
+        let omega = libm::sqrtf(k);
         let d = self.value - target;
-        let b = self.velocity + omega * d;
-        let decay = libm::expf(-omega * t);
-        self.value = target + (d + b * t) * decay;
-        self.velocity = (self.velocity - omega * b * t) * decay;
+        let v = self.velocity;
+        let alpha = z * omega;
+        let decay = libm::expf(-alpha * t);
+        if z == 1.0 {
+            let b = v + omega * d;
+            self.value = target + (d + b * t) * decay;
+            self.velocity = (v - omega * b * t) * decay;
+        } else {
+            let beta = omega * libm::sqrtf(1.0 - z * z);
+            let b = (v + alpha * d) / beta;
+            let c = libm::cosf(beta * t);
+            let s = libm::sinf(beta * t);
+            let q = d * c + b * s;
+            self.value = target + decay * q;
+            self.velocity = decay * (beta * (-d * s + b * c) - alpha * q);
+        }
         if (self.value - target).abs() < 0.005 && self.velocity.abs() < 0.05 {
             *self = Self::new(target);
         }
@@ -324,5 +355,20 @@ mod status_spring_tests {
         assert!(s.settled(0.0));
         s.advance(3.0, 0, false);
         assert!(s.settled(3.0));
+    }
+}
+
+#[cfg(test)]
+mod motion_profile_tests {
+    use super::{MotionProfile, StatusSpring};
+    #[test]
+    fn profiles_settle_and_elastic_overshoots() {
+        for p in [MotionProfile::Precise, MotionProfile::Responsive, MotionProfile::Expressive, MotionProfile::Elastic, MotionProfile::Spatial, MotionProfile::Gentle] {
+            let mut s = StatusSpring::new(0.0);
+            let mut peak = 0.0f32;
+            for _ in 0..250 { s.advance_profile(1.0, 16, true, p); peak = peak.max(s.value); }
+            assert!(s.settled(1.0));
+            if matches!(p, MotionProfile::Elastic) { assert!(peak > 1.05); }
+        }
     }
 }
