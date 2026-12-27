@@ -410,7 +410,7 @@ pub mod resources {
     static NEXT_POOL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
     impl ImagePool {
         pub fn new(caps: Capabilities, budget: usize) -> Self {
-            let id = NEXT_POOL.fetch_update(core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1)).unwrap_or(0);
+            let id = NEXT_POOL.try_update(core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1)).unwrap_or(0);
             Self { id, caps, budget, used: 0, slots: Vec::new() }
         }
         pub fn used_bytes(&self) -> usize { self.used }
