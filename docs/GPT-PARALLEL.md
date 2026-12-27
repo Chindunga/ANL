@@ -21,8 +21,33 @@ Do not rewrite, force-push, or reset this branch: each development stream must p
 - `39df5d222485f542e7a192341da5580cbf7c1712`: exact cached package authentication rebased onto the parallel
   graphics commits. A later graphics push canceled its branch-specific CI; verify it as part of the next integrated
   snapshot.
+- `7d2b8c9`: bounded VFS tree traversal, strict leaf names and filesystem daemon transfer accounting.
+  The independent snapshot passed the UEFI compile, Clippy, dependency, documentation, filesystem fuzz and
+  eight overflow QEMU suites. Its standalone host runner could not link the filesystem ABI's dependency;
+  the harness and workspace coverage were corrected. The hostile-driver suite missed one fault record.
+- `3853b4f` and `65080db`: exercise filesystem and update IPC validators from their owning host crates,
+  check reconnected filesystem daemon identity, and keep foreign read-only formats read-only.
+- `32513ef` and `97ade69`: validate application-surface source and destination ranges before transfer;
+  enforce consecutive desktop provider sequences, exact encoded reply lengths, a 120-second absolute
+  command deadline, 4096 provider calls per command and authorized picture geometry. Desktop IPC adds
+  validation helpers, not a wire-layout change; the desk IPC protocol version stays unchanged.
+- `c1ecae5` and `17318f4`: exercise stale DMA before a restarted driver gets new allocations, separate
+  denial probes in time and report VT-d fault-record overflow. Serial evidence showed subsequent
+  instances denied both the out-of-range and stale addresses; the first missing fault record is not
+  proof of access or proof of denial. Re-run the hostile-driver suite.
+- `41726e3` and `30e6c4b`: provider calls are denied for detached desktop commands; during a
+  fast-user handover the departing desktop may only query the switching state. Keep parked
+  surfaces attached to their original daemon, with no background delivery of foreground input.
+  Revoke transient drag-and-drop file-read grants on lock, handover or desktop death; surface
+  presentation is not reported for a hidden session. A QEMU session regression exercises window
+  retention and foreground input routing; its runtime result is pending.
 - Physical validation, independent security review, alias-aware shared mappings of foreign filesystems and release
   readiness remain open. A passing virtual-machine test is not a substitute for physical hardware testing.
 
 See [RISKS.md](RISKS.md), [KERNEL-INVARIANTS.md](KERNEL-INVARIANTS.md), [SECURITY-REVIEW.md](SECURITY-REVIEW.md)
 and [BOOT-RECOVERY.md](BOOT-RECOVERY.md) for subsystem constraints.
+
+The desktop provider is still a privileged broker for the foreground person's session. These changes do not
+provide a trusted input path against a malicious sign-in UI; the no-park low-memory sign-in path still needs
+separate isolation review. A parked app that exits has its window reaped when its desktop is next shown,
+without making provider calls in another person's context.
