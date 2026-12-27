@@ -109,10 +109,10 @@ const RUN_MAX: usize = 64;
 const PIECE: usize = 128 << 10;
 
 impl<B: BlockDevice> Sectors for Blocks<B> {
-    fn sector_count(&self) -> u64 { self.inner.block_count() * PER }
+    fn sector_count(&self) -> u64 { self.inner.block_count().saturating_mul(PER) }
     fn read_sectors(&mut self, lba: u64, out: &mut [u8]) -> Result<()> {
-        if out.len() % SECTOR != 0 || lba + (out.len() / SECTOR) as u64 > self.sector_count() { return Err(FsError::Io); }
-        let end = (lba + (out.len() / SECTOR) as u64).div_ceil(PER);
+        if out.len() % SECTOR != 0 { return Err(FsError::Io); }
+        let end = lba.checked_add((out.len() / SECTOR) as u64).filter(|&end| end <= self.sector_count()).ok_or(FsError::Io)?.div_ceil(PER);
         let (mut done, mut said) = (0, 0);
         while done < out.len() {
             let s = lba + (done / SECTOR) as u64;
@@ -128,7 +128,7 @@ impl<B: BlockDevice> Sectors for Blocks<B> {
         Ok(())
     }
     fn write_sectors(&mut self, lba: u64, data: &[u8]) -> Result<()> {
-        if data.len() % SECTOR != 0 || lba + (data.len() / SECTOR) as u64 > self.sector_count() { return Err(FsError::Io); }
+        if data.len() % SECTOR != 0 || lba.checked_add((data.len() / SECTOR) as u64).is_none_or(|end| end > self.sector_count()) { return Err(FsError::Io); }
         let mut done = 0;
         while done < data.len() {
             let s = lba + (done / SECTOR) as u64;
@@ -153,19 +153,21 @@ impl<B: BlockDevice> Sectors for Blocks<B> {
     fn flush(&mut self) -> Result<()> { self.inner.flush() }
     /// Only whole 4 KiB blocks inside the range are discarded.
     fn discard_sectors(&mut self, lba: u64, count: u64) -> Result<()> {
-        let (first, end) = (lba.div_ceil(PER), (lba + count) / PER);
-        if lba + count > self.sector_count() { return Err(FsError::Io); }
+        let limit = lba.checked_add(count).filter(|&end| end <= self.sector_count()).ok_or(FsError::Io)?;
+        let (first, end) = (lba.div_ceil(PER), limit / PER);
         if end <= first { return Ok(()); }
         if self.cached.is_some_and(|b| b >= first && b < end) { self.cached = None; }
         self.inner.discard(first, end - first)
     }
     fn health(&mut self) -> Option<Vec<String>> { self.inner.health() }
     fn will_read_sectors(&mut self, lba: u64, count: u64) -> u64 {
-        let (first, end) = (lba / PER, lba.saturating_add(count).div_ceil(PER));
-        let took = first + self.inner.will_read(first, end.saturating_sub(first));
-        (took * PER).saturating_sub(lba).max(1)
+        let limit = self.sector_count();
+        if lba >= limit || count == 0 { return 1; }
+        let (first, end) = (lba / PER, lba.saturating_add(count).min(limit).div_ceil(PER));
+        let took = first + self.inner.will_read(first, end - first).min(end - first);
+        took.saturating_mul(PER).saturating_sub(lba).max(1)
     }
-    fn max_sectors(&self) -> usize { self.inner.max_run().max(1) * PER as usize }
+    fn max_sectors(&self) -> usize { self.inner.max_run().max(1).saturating_mul(PER as usize) }
 }
 
 /// A disk shared by several partitions (each mount holds a clone).
@@ -191,17 +193,20 @@ impl<S: Sectors> Partition<S> {
     /// The disk address of `lba..lba + n` in the partition, if it lies inside it (a partition table on an
     /// untrusted disk can name any start and size, so every sum is checked).
     fn at(&self, lba: u64, n: u64) -> Result<u64> {
-        if lba.checked_add(n).is_none_or(|end| end > self.count) { return Err(FsError::Io); }
+        let end = lba.checked_add(n).filter(|&end| end <= self.count).ok_or(FsError::Io)?;
+        if self.start.checked_add(end).is_none_or(|end| end > self.disk.sector_count()) { return Err(FsError::Io); }
         self.start.checked_add(lba).ok_or(FsError::Io)
     }
 }
 impl<S: Sectors> Sectors for Partition<S> {
     fn sector_count(&self) -> u64 { self.count }
     fn read_sectors(&mut self, lba: u64, b: &mut [u8]) -> Result<()> {
+        if b.len() % SECTOR != 0 { return Err(FsError::Io); }
         let at = self.at(lba, (b.len() / SECTOR) as u64)?;
         self.disk.read_sectors(at, b)
     }
     fn write_sectors(&mut self, lba: u64, b: &[u8]) -> Result<()> {
+        if b.len() % SECTOR != 0 { return Err(FsError::Io); }
         let at = self.at(lba, (b.len() / SECTOR) as u64)?;
         self.disk.write_sectors(at, b)
     }
@@ -223,13 +228,13 @@ pub struct MemDisk(pub Vec<u8>);
 impl Sectors for MemDisk {
     fn sector_count(&self) -> u64 { (self.0.len() / SECTOR) as u64 }
     fn read_sectors(&mut self, lba: u64, b: &mut [u8]) -> Result<()> {
+        if b.len() % SECTOR != 0 || lba.checked_add((b.len() / SECTOR) as u64).is_none_or(|end| end > self.sector_count()) { return Err(FsError::Io); }
         let o = lba as usize * SECTOR;
-        if o + b.len() > self.0.len() { return Err(FsError::Io); }
         b.copy_from_slice(&self.0[o..o + b.len()]); Ok(())
     }
     fn write_sectors(&mut self, lba: u64, b: &[u8]) -> Result<()> {
+        if b.len() % SECTOR != 0 || lba.checked_add((b.len() / SECTOR) as u64).is_none_or(|end| end > self.sector_count()) { return Err(FsError::Io); }
         let o = lba as usize * SECTOR;
-        if o + b.len() > self.0.len() { return Err(FsError::Io); }
         self.0[o..o + b.len()].copy_from_slice(b); Ok(())
     }
 }

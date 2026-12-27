@@ -551,3 +551,41 @@ fn long_files_go_across_volumes_in_parts() {
     v.finish(&ALICE, w).unwrap();
     assert_eq!((pc.read("/home/alice/a").unwrap(), v.begin(&ALICE, "/home/alice/a", 0).unwrap_err()), (b"written in parts".to_vec(), FsError::Unsupported));
 }
+
+#[test]
+fn storage_adapters_refuse_overflow_and_invalid_partitions() {
+    use aurafs::{BlockDevice, RamDisk, BLOCK};
+    let data = [0x5a; BLOCK];
+    let mut sectors = Blocks::new(RamDisk::new(2));
+    let before = sectors.inner.data.clone();
+    assert_eq!(sectors.write_sectors(u64::MAX, &data), Err(FsError::Io));
+    assert_eq!(sectors.read_sectors(u64::MAX, &mut [0; BLOCK]), Err(FsError::Io));
+    assert_eq!(sectors.discard_sectors(1, u64::MAX), Err(FsError::Io));
+    assert_eq!(sectors.inner.data, before);
+
+    let mut p = Partition { disk: MemDisk(vec![0; BLOCK]), start: u64::MAX - 1, count: 8 };
+    assert_eq!(p.write_sectors(0, &data), Err(FsError::Io));
+    assert_eq!(p.read_sectors(0, &mut [0; SECTOR]), Err(FsError::Io));
+    let mut p = Partition { disk: MemDisk(vec![0; BLOCK]), start: 7, count: 2 };
+    assert_eq!(p.write_sectors(0, &[1; 2 * SECTOR]), Err(FsError::Io));
+    assert_eq!(p.write_sectors(0, &[1; 3]), Err(FsError::Io));
+    assert!(p.disk.0.iter().all(|&b| b == 0));
+
+    let mut mem = MemDisk(vec![0; BLOCK]);
+    let wrapped = 1u64 << (usize::BITS - 9);
+    assert_eq!(mem.write_sectors(wrapped, &[1; SECTOR]), Err(FsError::Io));
+    assert_eq!(mem.read_sectors(wrapped, &mut [0; SECTOR]), Err(FsError::Io));
+    assert_eq!(mem.write_sectors(0, &[1; 3]), Err(FsError::Io));
+    assert!(mem.0.iter().all(|&b| b == 0));
+
+    let mut b = crate::aura::SectorBlocks(MemDisk(vec![0; 2 * BLOCK]));
+    let wrapped_block = 1u64 << 61;
+    assert_eq!(b.write_block(wrapped_block, &data), Err(FsError::Io));
+    assert_eq!(b.read_block(wrapped_block, &mut [0; BLOCK]), Err(FsError::Io));
+    assert_eq!(b.write_run(1, &[&data, &data]), Err(FsError::Io));
+    assert_eq!(b.write_block(0, &[1; 7]), Err(FsError::Io));
+    assert_eq!(b.discard(1, u64::MAX), Err(FsError::Io));
+    assert!(b.0.0.iter().all(|&v| v == 0));
+    b.write_block(1, &data).unwrap();
+    assert_eq!(&b.0.0[BLOCK..], &data);
+}

@@ -136,6 +136,7 @@ pub trait BlockDevice {
     fn flush(&mut self) -> Result<()> { Ok(()) }
     /// Reads `buf.len() / BLOCK` consecutive blocks from `n`. Devices that can do it in one command override this.
     fn read_blocks(&mut self, n: u64, buf: &mut [u8]) -> Result<()> {
+        if buf.len() % BLOCK != 0 || n.checked_add((buf.len() / BLOCK) as u64).is_none_or(|end| end > self.block_count()) { return Err(FsError::Io); }
         for (i, b) in buf.chunks_exact_mut(BLOCK).enumerate() { self.read_block(n + i as u64, b)?; }
         Ok(())
     }
@@ -144,6 +145,7 @@ pub trait BlockDevice {
     /// Writes consecutive blocks from `n`, at most `max_run`. Devices that can do it in one command override this. When it
     /// fails or the power goes, any of them may be written and the others not, as if they had been written one by one.
     fn write_run(&mut self, n: u64, blocks: &[&[u8]]) -> Result<()> {
+        if blocks.iter().any(|b| b.len() < BLOCK) || n.checked_add(blocks.len() as u64).is_none_or(|end| end > self.block_count()) { return Err(FsError::Io); }
         for (i, b) in blocks.iter().enumerate() { self.write_block(n + i as u64, b)?; }
         Ok(())
     }
@@ -195,20 +197,20 @@ impl RamDisk {
 impl BlockDevice for RamDisk {
     fn block_count(&self) -> u64 { (self.data.len() / BLOCK) as u64 }
     fn read_block(&mut self, n: u64, buf: &mut [u8]) -> Result<()> {
+        if n >= self.block_count() || buf.len() < BLOCK { return Err(FsError::Io); }
         let o = n as usize * BLOCK;
-        if o + BLOCK > self.data.len() { return Err(FsError::Io); }
         buf[..BLOCK].copy_from_slice(&self.data[o..o + BLOCK]);
         Ok(())
     }
     fn write_block(&mut self, n: u64, buf: &[u8]) -> Result<()> {
+        if n >= self.block_count() || buf.len() < BLOCK { return Err(FsError::Io); }
         let o = n as usize * BLOCK;
-        if o + BLOCK > self.data.len() { return Err(FsError::Io); }
         self.data[o..o + BLOCK].copy_from_slice(&buf[..BLOCK]);
         Ok(())
     }
     fn discard(&mut self, n: u64, count: u64) -> Result<()> {
-        let (o, e) = (n as usize * BLOCK, (n + count) as usize * BLOCK);
-        if e > self.data.len() { return Err(FsError::Io); }
+        let end = n.checked_add(count).filter(|&end| end <= self.block_count()).ok_or(FsError::Io)?;
+        let (o, e) = (n as usize * BLOCK, end as usize * BLOCK);
         self.data[o..e].fill(0);
         Ok(())
     }
@@ -2289,6 +2291,28 @@ impl<D: BlockDevice> AuraFs<D> {
 mod tests {
     use super::*;
     extern crate std;
+
+    #[test]
+    fn ram_disk_refuses_wrapped_or_partial_transfers_without_mutation() {
+        let mut d = RamDisk::new(2);
+        let block = [0x34; BLOCK];
+        d.write_block(1, &block).unwrap();
+        let before = d.data.clone();
+        let mut read = [0; BLOCK];
+        let wrapped = 1u64 << (usize::BITS - 12);
+        for n in [2, wrapped, u64::MAX] {
+            assert_eq!(d.read_block(n, &mut read), Err(FsError::Io));
+            assert_eq!(d.write_block(n, &block), Err(FsError::Io));
+        }
+        assert_eq!(d.write_block(0, &[1; 7]), Err(FsError::Io));
+        assert_eq!(d.read_block(0, &mut [0; 7]), Err(FsError::Io));
+        assert_eq!(d.read_blocks(0, &mut [0; BLOCK + 1]), Err(FsError::Io));
+        assert_eq!(d.write_run(1, &[&block, &block]), Err(FsError::Io));
+        assert_eq!(d.write_run(0, &[&block, &[1; 7]]), Err(FsError::Io));
+        assert_eq!(d.discard(wrapped, 1), Err(FsError::Io));
+        assert_eq!(d.discard(1, u64::MAX), Err(FsError::Io));
+        assert_eq!(d.data, before);
+    }
 
     const ALICE: Cred = Cred { uid: 1000, admin: false };
     const BOB: Cred = Cred { uid: 1001, admin: false };

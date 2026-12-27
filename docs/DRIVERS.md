@@ -553,6 +553,22 @@ the controller and codec up again.
 Limits: one output and one capture stream, fixed 48 kHz stereo, no volume or input gain control, no
 recording indicator on screen yet (the log and the audit trail only), polled.
 
+## Storage durability boundaries (GPT hardening)
+
+- USB mass-storage flushes now require a successful SCSI SYNCHRONIZE CACHE
+  status. One transient failure can be retried; a second failure is reported
+  as I/O error, including on devices that do not implement that command.
+  Such devices are not assumed to be write-through without evidence.
+- Legacy ATA PIO verifies the final status of reads, writes and flushes
+  (including ERR, DF and a disconnected bus), and rejects requests crossing
+  the LBA28 limit. USB READ/WRITE(10) checks the complete 32-bit sector span.
+- A failed filesystem sync or root-device flush cancels S3 before any driver
+  suspend request. The power-state machine returns to Running and reports
+  failure to the caller; persistent power-setting writes also report sync errors.
+- The power-cut QEMU workflow is included in the overflow-check CI matrix.
+  QEMU forced termination and host write-back fault models do not replace
+  power interruption tests on physical drives or controllers.
+
 ## xHCI (USB, ring 3)
 
 `userland/src/bin/xhci.rs` drives the xHCI controller (class 0C:03, interface 30). It is built into the

@@ -3,6 +3,10 @@
 use alloc::string::String;
 use aurafs::{BlockDevice, FsError, BLOCK};
 use crate::arch::cpu::{in16, in8 as inb, out16, out8 as outb};
+#[allow(dead_code)]
+#[path = "../../abi/storage_guard.rs"]
+mod storage_guard;
+use storage_guard::{ata_status, ata_range, AtaStatus};
 
 const SECT: usize = 512;
 const PER: u64 = (BLOCK / SECT) as u64;
@@ -13,14 +17,33 @@ impl Ata {
     fn status(&self) -> u8 { inb(self.base + 7) }
     fn delay(&self) { for _ in 0..4 { inb(self.ctrl); } }
     fn wait_bsy(&self) -> Result<u8, FsError> {
-        for _ in 0..5_000_000 { let s = self.status(); if s & 0x80 == 0 { return Ok(s); } }
+        for _ in 0..5_000_000 {
+            let s = self.status();
+            if s == 0 || s == 0xff { return Err(FsError::Io); }
+            if s & 0x80 == 0 { return Ok(s); }
+        }
         Err(FsError::Io)
     }
     fn wait_drq(&self) -> Result<(), FsError> {
         for _ in 0..5_000_000 {
-            let s = self.status();
-            if s & 0x01 != 0 || s & 0x20 != 0 { return Err(FsError::Io); }
-            if s & 0x80 == 0 && s & 0x08 != 0 { return Ok(()); }
+            match ata_status(self.status()) {
+                AtaStatus::Data => return Ok(()),
+                AtaStatus::Failed => return Err(FsError::Io),
+                _ => {}
+            }
+        }
+        Err(FsError::Io)
+    }
+
+    /// ERR/DF after the last sector or a flush is an I/O failure, even if all data words transferred.
+    fn wait_complete(&self) -> Result<(), FsError> {
+        self.delay();
+        for _ in 0..5_000_000 {
+            match ata_status(self.status()) {
+                AtaStatus::Complete => return Ok(()),
+                AtaStatus::Failed => return Err(FsError::Io),
+                _ => {}
+            }
         }
         Err(FsError::Io)
     }
@@ -40,7 +63,9 @@ impl Ata {
         a.wait_drq().ok()?;
         let mut id = [0u16; 256];
         for w in id.iter_mut() { *w = in16(base); }
-        a.sectors = id[60] as u64 | (id[61] as u64) << 16;
+        a.wait_complete().ok()?;
+        a.sectors = (id[60] as u64 | (id[61] as u64) << 16).min(1 << 28);
+        if a.sectors == 0 { return None; }
         for w in &id[27..47] {
             for b in [(w >> 8) as u8, *w as u8] { a.model.push(b as char); }
         }
@@ -51,7 +76,7 @@ impl Ata {
     pub fn mib(&self) -> u64 { self.sectors * SECT as u64 / (1024 * 1024) }
 
     fn setup(&self, lba: u64, count: u8, cmd: u8) -> Result<(), FsError> {
-        if lba + count as u64 > self.sectors || lba >= 1 << 28 { return Err(FsError::Io); }
+        if !ata_range(lba, count as u64, self.sectors) { return Err(FsError::Io); }
         self.wait_bsy()?;
         outb(self.base + 6, 0xE0 | ((lba >> 24) & 0x0F) as u8);
         outb(self.base + 2, count);
@@ -65,13 +90,15 @@ impl Ata {
 
 impl BlockDevice for Ata {
     fn block_count(&self) -> u64 { self.sectors / PER }
-    fn read_block(&mut self, n: u64, buf: &mut [u8]) -> Result<(), FsError> { self.read_blocks(n, &mut buf[..BLOCK]) }
+    fn read_block(&mut self, n: u64, buf: &mut [u8]) -> Result<(), FsError> {
+        self.read_blocks(n, buf.get_mut(..BLOCK).ok_or(FsError::Io)?)
+    }
     fn max_run(&self) -> usize { 16 }
     /// One READ SECTORS command for up to 16 blocks (128 sectors).
     fn read_blocks(&mut self, n: u64, buf: &mut [u8]) -> Result<(), FsError> {
         let blocks = (buf.len() / BLOCK) as u64;
-        if blocks == 0 || blocks > 16 { return Err(FsError::Io); }
-        self.setup(n * PER, (blocks * PER) as u8, 0x20)?;
+        if blocks == 0 || blocks > 16 || buf.len() % BLOCK != 0 { return Err(FsError::Io); }
+        self.setup(n.checked_mul(PER).ok_or(FsError::Io)?, (blocks * PER) as u8, 0x20)?;
         for s in 0..(blocks * PER) as usize {
             self.delay();
             self.wait_drq()?;
@@ -81,10 +108,11 @@ impl BlockDevice for Ata {
                 buf[o] = w as u8; buf[o + 1] = (w >> 8) as u8;
             }
         }
-        Ok(())
+        self.wait_complete()
     }
     fn write_block(&mut self, n: u64, buf: &[u8]) -> Result<(), FsError> {
-        self.setup(n * PER, PER as u8, 0x30)?;
+        if buf.len() < BLOCK { return Err(FsError::Io); }
+        self.setup(n.checked_mul(PER).ok_or(FsError::Io)?, PER as u8, 0x30)?;
         for s in 0..PER as usize {
             self.delay();
             self.wait_drq()?;
@@ -93,13 +121,11 @@ impl BlockDevice for Ata {
                 out16(self.base, buf[o] as u16 | (buf[o + 1] as u16) << 8);
             }
         }
-        self.wait_bsy()?;
-        Ok(())
+        self.wait_complete()
     }
     fn flush(&mut self) -> Result<(), FsError> {
         self.wait_bsy()?;
         outb(self.base + 7, 0xE7);
-        self.delay();
-        self.wait_bsy().map(|_| ())
+        self.wait_complete()
     }
 }

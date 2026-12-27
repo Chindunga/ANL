@@ -17,20 +17,42 @@ const PER: u64 = (aurafs::BLOCK / SECTOR) as u64;
 /// A 4 KiB block view of 512-byte sectors.
 pub struct SectorBlocks<S: Sectors>(pub S);
 
+impl<S: Sectors> SectorBlocks<S> {
+    /// Validate the entire request in block units before converting to sectors.
+    fn span(&self, n: u64, count: u64) -> Result<(u64, u64)> {
+        if n.checked_add(count).is_none_or(|end| end > self.0.sector_count() / PER) { return Err(FsError::Io); }
+        Ok((n * PER, count * PER))
+    }
+}
+
 impl<S: Sectors> BlockDevice for SectorBlocks<S> {
     fn block_count(&self) -> u64 { self.0.sector_count() / PER }
-    fn read_block(&mut self, n: u64, buf: &mut [u8]) -> Result<()> { self.0.read_sectors(n * PER, &mut buf[..aurafs::BLOCK]) }
-    fn write_block(&mut self, n: u64, buf: &[u8]) -> Result<()> { self.0.write_sectors(n * PER, &buf[..aurafs::BLOCK]) }
+    fn read_block(&mut self, n: u64, buf: &mut [u8]) -> Result<()> {
+        let (lba, _) = self.span(n, 1)?;
+        self.0.read_sectors(lba, buf.get_mut(..aurafs::BLOCK).ok_or(FsError::Io)?)
+    }
+    fn write_block(&mut self, n: u64, buf: &[u8]) -> Result<()> {
+        let (lba, _) = self.span(n, 1)?;
+        self.0.write_sectors(lba, buf.get(..aurafs::BLOCK).ok_or(FsError::Io)?)
+    }
     fn write_run(&mut self, n: u64, blocks: &[&[u8]]) -> Result<()> {
         if let [one] = blocks { return self.write_block(n, one); }
-        let mut all = Vec::with_capacity(blocks.len() * aurafs::BLOCK);
+        let (lba, _) = self.span(n, blocks.len() as u64)?;
+        if blocks.iter().any(|b| b.len() < aurafs::BLOCK) { return Err(FsError::Io); }
+        let bytes = blocks.len().checked_mul(aurafs::BLOCK).ok_or(FsError::Io)?;
+        let mut all = Vec::new();
+        all.try_reserve_exact(bytes).map_err(|_| FsError::NoMemory)?;
         for b in blocks { all.extend_from_slice(&b[..aurafs::BLOCK]); }
-        self.0.write_sectors(n * PER, &all)
+        self.0.write_sectors(lba, &all)
     }
     fn max_run(&self) -> usize { (self.0.max_sectors() / PER as usize).max(1) }
-    fn will_read(&mut self, n: u64, count: u64) -> u64 { (self.0.will_read_sectors(n * PER, count * PER) / PER).max(1) }
+    fn will_read(&mut self, n: u64, count: u64) -> u64 {
+        let count = count.min(self.block_count().saturating_sub(n));
+        if count == 0 { return 1; }
+        self.span(n, count).map_or(1, |(lba, sectors)| (self.0.will_read_sectors(lba, sectors) / PER).max(1))
+    }
     fn flush(&mut self) -> Result<()> { self.0.flush() }
-    fn discard(&mut self, n: u64, count: u64) -> Result<()> { self.0.discard_sectors(n * PER, count * PER) }
+    fn discard(&mut self, n: u64, count: u64) -> Result<()> { let (lba, sectors) = self.span(n, count)?; self.0.discard_sectors(lba, sectors) }
 }
 
 /// Blocks re-encrypted per [`Volume::maintain`] call while a key rotation runs.

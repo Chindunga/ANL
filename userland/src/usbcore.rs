@@ -5,6 +5,8 @@
 #![allow(dead_code)]
 use aurora_userland::drv::{self, rd32, wr32, wr8};
 use aurora_userland::sysabi;
+#[path = "../../abi/storage_guard.rs"]
+mod storage_guard;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering::SeqCst};
@@ -223,7 +225,7 @@ impl Boxes {
         let st = match (id, op) {
             (None, _) => ST_IO,
             (Some(id), OP_READ | OP_WRITE) => {
-                if count == 0 || count > DATA_BLOCKS as u64 || lba.checked_add(count).is_none_or(|end| end > blocks) || (lba + count) * 8 > u32::MAX as u64 {
+                if count > DATA_BLOCKS as u64 || !storage_guard::usb_range(lba, count, blocks) {
                     ST_INVALID
                 } else {
                     let mut ok = true;
@@ -235,7 +237,7 @@ impl Boxes {
                     if ok { ST_OK } else { ST_IO }
                 }
             }
-            (Some(id), OP_FLUSH) => { let _ = io(id, None); ST_OK }
+            (Some(id), OP_FLUSH) => if storage_guard::usb_flush(|| io(id, None)) { ST_OK } else { ST_IO },
             _ => ST_UNSUPPORTED,
         };
         wr32(m(O_STATUS), st);

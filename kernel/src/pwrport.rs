@@ -182,8 +182,7 @@ fn write_setting(s: &mut Sess, key: &str, value: u64) -> Result<(), String> {
     let r = if s.fs.stat(&Cred::KERNEL, SETTINGS_FILE).is_ok() { s.fs.write_file(&Cred::KERNEL, SETTINGS_FILE, body.as_bytes(), false) }
         else { s.fs.provision_file(SETTINGS_FILE, 0, aurafs::Sphere::System, aurafs::NodeKind::File, body.as_bytes()).map(|_| ()) };
     r.map_err(|e| String::from(e.as_str()))?;
-    let _ = s.fs.sync();
-    Ok(())
+    s.fs.sync().map_err(|e| String::from(e.as_str()))
 }
 
 /// Checks a setting against the table: the key's canonical name, or why not.

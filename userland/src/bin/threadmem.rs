@@ -76,7 +76,40 @@ fn jit_round_trip() -> bool {
     // The worker acknowledges only after it has finished accessing the mapping.
     munmap(page, 4096).is_ok()
 }
+/// Runs in a child of the harness for the expected fatal execution attempt.
+fn fault_round_trip(revoke_probe: bool) -> i32 {
+    let Ok(page) = mmap_anon(4096, true, true) else { return 90 };
+    unsafe { core::ptr::copy_nonoverlapping([0xB8u8, 42, 0, 0, 0, 0xC3].as_ptr(), page, 6); }
+    JIT.store(page as u64, SeqCst);
+    if jit_step(1) != Some(42) { return 91; }
+    let rx = PROT_READ | PROT_EXEC;
+    let refused = mprotect_prot(page, 4096, rx) == Err(Errno::Again);
+    ok("missing protection acknowledgement returns Again", refused);
+    if !refused { return 92; }
+    if revoke_probe {
+        // The first flush result was withheld: execution must never have been granted.
+        // The parent must observe a protection fault, not a normal return from this function.
+        say("threadmem: attempting execution after refused revocation\n");
+        let _ = unsafe { call_generated(page) };
+        say("threadmem: execution after refused revocation BAD\n");
+        return 93;
+    }
+    let retry = mprotect_prot(page, 4096, rx).is_ok() && jit_step(2) == Some(42);
+    ok("retry restores executable mapping on a peer", retry);
+    if !retry { return 94; }
+    if munmap(page, 4096).is_err() { return 95; }
+    STOP.store(1, SeqCst);
+    while DONE.load(SeqCst) < WORKERS as u32 { let d = DONE.load(SeqCst); let _ = futex_wait(&DONE, d, 2000); }
+    0
+}
 fn main() -> i32 {
+    let mut buf = [0u8; 128];
+    let mode = arg_block(args_into(&mut buf)).0.next().unwrap_or("");
+    if mode == "fault-revoke" {
+        let code = spawn_with_args("threadmem", b"revoke-probe\0").and_then(wait).map(|(_, code)| code).unwrap_or(96);
+        ok("unconfirmed revocation withholds executable permission", code == -11);
+        return if code == -11 { 0 } else { 1 };
+    }
     let w = match mmap_anon(4 * 4096, true, false) { Ok(p) => p, Err(_) => return 1 };
     let a = match mmap_anon(64 * 4096, true, true) { Ok(p) => p, Err(_) => return 1 };
     let b = match mmap_anon(64 * 4096, true, true) { Ok(p) => p, Err(_) => return 1 };
@@ -85,6 +118,7 @@ fn main() -> i32 {
     let stacks = match mem_grow(4 * WORKERS) { Ok(p) => p, Err(_) => return 1 };
     for i in 0..WORKERS { if thread(worker, i, unsafe { stacks.add(i as usize * 4 * 4096) }, 4 * 4096).is_err() { return 1; } }
     sleep(200);
+    if matches!(mode, "revoke-probe" | "fault-retry") { return fault_round_trip(mode == "revoke-probe"); }
     // The leader's heap is shared with its running threads too. Shrinking it must retire
     // the frame through the same shootdown protocol as an mmap region.
     let heap_page = match mem_grow(1) { Ok(p) => p, Err(_) => return 1 };

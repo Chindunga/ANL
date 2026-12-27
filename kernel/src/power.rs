@@ -258,14 +258,20 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
         None => (0, 0, 0, 0, 0),
     };
     let wake = smp::WAKE_PAGE.load(Ordering::SeqCst);
-    if cnt == 0 || wake == 0 || evt == 0 {
-        if phase() == Phase::Preparing { enter(Phase::Running); }
-        return say(String::from("[fail] power: ACPI S3 is not available on this machine"));
-    }
     // Without powerd the kernel prepares on its own (there are no clients to tell).
     if phase() == Phase::Running { enter(Phase::Preparing); }
-    let _ = s.fs.sync_all();
-    let _ = aurafs::BlockDevice::flush(s.fs.device());
+    // Finish the durability preflight before requesting any driver's suspension.
+    let synced = if crate::faultinj::fail(crate::faultinj::Point::SleepFlush) { Err(aurafs::FsError::Io) }
+        else { s.fs.sync_all().and_then(|_| aurafs::BlockDevice::flush(s.fs.device())) };
+    if let Err(e) = synced {
+        enter(Phase::Running);
+        remember(format!("S3 refused: storage flush failed: {}", e.as_str()));
+        return say(format!("[fail] power: sleep cancelled: storage flush failed: {}", e.as_str()));
+    }
+    if cnt == 0 || wake == 0 || evt == 0 {
+        enter(Phase::Running);
+        return say(String::from("[fail] power: ACPI S3 is not available on this machine"));
+    }
     // Devices after services: the drivers that took the power contract finish their work and stop DMA.
     enter(Phase::Quiescing);
     let (down, down_log) = crate::udrv::pm_round(Step::Suspend, SUSPEND_MS);

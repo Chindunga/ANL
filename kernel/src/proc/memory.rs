@@ -430,11 +430,15 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
             for p in &mut pending {
                 let Some(t) = find(&mut s.tasks, p.pid) else { continue };
                 let live = t.state == State::Grow;
+                // Test-only withheld acknowledgement: the real IPI still completed, so it is safe to
+                // retire frames, but this caller must observe the same fail-closed permission transition.
+                let revoke_failed = p.protect.is_some() && live && flushed
+                    && crate::faultinj::fail_named(crate::faultinj::Point::ProtectRevoke, &t.name);
                 if let Some(sp) = t.sp_mut(&mut s.spaces) {
                     if flushed { sp.flush_later(); sp.finish_limbo(through); }
                     sp.defer = false;
                     if let Some((addr, len, write, exec)) = p.protect {
-                        if !flushed { p.ret = Errno::Again.ret(); }
+                        if !flushed || revoke_failed { p.ret = Errno::Again.ret(); }
                         else if live {
                             // Opposing permissions have now been revoked on every CPU.
                             match sp.protect(addr, len, write, exec) {
@@ -454,7 +458,9 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
             let mut lock = SCHED.lock(); let s = &mut *lock;
             for p in pending {
                 let Some(t) = find(&mut s.tasks, p.pid) else { continue };
-                let ret = if p.protect.is_some() && p.ret == 0 && !published_flushed { Errno::Again.ret() } else { p.ret };
+                let publish_failed = p.protect.is_some() && p.ret == 0 && t.state == State::Grow
+                    && published_flushed && crate::faultinj::fail_named(crate::faultinj::Point::ProtectPublish, &t.name);
+                let ret = if p.protect.is_some() && p.ret == 0 && (!published_flushed || publish_failed) { Errno::Again.ret() } else { p.ret };
                 if t.state == State::Grow { complete(t, &s.spaces, 0, 0, &[], ret); }
             }
         });

@@ -2958,6 +2958,25 @@ def smp_memory_smoke():
                 require(rf"{prog}: {re.escape(check)} ok", n)
             if re.search(rf"{prog}: [^\n]*\bBAD\b", log()[n:]):
                 failures.append(f"smp-memory: {prog} reported a failed check")
+        # Acknowledgement loss, after actual IPIs: first check the no-grant guarantee with a child
+        # that must fault; then retry both the revocation and the publication failure paths.
+        q.run("become admin " + ADMIN_PIN, r"admin")
+        for point, mode, result in [
+            ("protectrevoke", "fault-revoke", r"threadmem: unconfirmed revocation withholds executable permission ok"),
+            ("protectrevoke", "fault-retry", r"threadmem: retry restores executable mapping on a peer ok"),
+            ("protectpublish", "fault-retry", r"threadmem: retry restores executable mapping on a peer ok"),
+        ]:
+            n = q.mark(); q.type(f"kselftest fault {point} 1 1 threadmem")
+            require(rf"kselftest: fault: {point} fails every 1", n, 20)
+            n = q.mark(); q.run("run threadmem " + mode)
+            require(r"threadmem: missing protection acknowledgement returns Again ok", n, 120)
+            if mode == "fault-revoke":
+                require(r"threadmem: attempting execution after refused revocation", n, 30)
+            require(result, n, 120)
+            if re.search(r"threadmem: [^\n]*\bBAD\b", log()[n:]):
+                failures.append(f"smp-memory: {point}/{mode} reported a failed check")
+            n = q.mark(); q.type("kselftest fault off")
+            require(r"kselftest: fault: all points off", n, 20)
     finally:
         q.quit()
 
@@ -3156,6 +3175,17 @@ def driver_recovery_smoke():
         q.run("serial test", r"out: [^\n]*COM2 loopback passed", 30)
         require(r"lifecycle: \S+ hda: assigned -> active", 0, 120)
         q.run("put ~/before-recovery.txt preserved", r"out: [^\n]*wrote")
+        # A failed sync must cancel a sleep before asking drivers to suspend or parking CPUs.
+        n = q.mark(); q.type("kselftest fault sleepflush 1 1")
+        require(r"kselftest: fault: sleepflush fails every 1", n, 20)
+        n = q.mark(); q.run("power sleep 5")
+        require(r"power: sleep cancelled: storage flush failed", n, 60)
+        require(r"power: state preparing -> running", n, 20)
+        if re.search(r"power: state preparing -> quiescing|power: going to sleep", log()[n:]):
+            failures.append("driver-recovery: suspend proceeded despite a failed storage barrier")
+        n = q.mark(); q.type("kselftest fault off")
+        require(r"kselftest: fault: all points off", n, 20)
+        q.run("read ~/before-recovery.txt", r"out: [^\n]*preserved")
         n = q.mark(); q.type("kselftest fault sndhang 1 1")
         require(r"kselftest: fault: sndhang fails every 1", n, 20)
         n = q.mark(); q.run("record ~/interrupted.wav 2")

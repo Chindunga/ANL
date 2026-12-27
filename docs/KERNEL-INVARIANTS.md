@@ -313,6 +313,11 @@ confirms every other CPU has flushed.
   and synchronize other threads before accessing code or data whose rights
   change. The SMP test exercises a worker writing and executing the same page
   through repeated W-to-X and X-to-W transitions.
+  In test images `protectrevoke` and `protectpublish` simulate a withheld
+  acknowledgement for a named caller after actual IPIs complete. The former
+  must withhold new execute permission (a child faults if it tries to execute);
+  both must return `Again` and permit a correctly synchronized retry. This tests
+  failure policy, not the timing or failure of physical interrupt delivery.
 - A failed disk or mapped-file page read invalidates only the slot/file mapping
   identified by the original request, not a replacement at the same virtual address.
 - The `smp-memory` QEMU suite (five CPUs, overflow-check kernel) runs `memtest`,
