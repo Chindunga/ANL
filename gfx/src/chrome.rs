@@ -335,7 +335,9 @@ pub fn bar_animated(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32, net_vis
     let mut rx = bar_status_right(w);
     icons::avatar(cv, f, rx - 10.0, cy, 10.5, b.user, b.admin);
     rx -= 36.0;
-    icons::battery(cv, rx - 22.0, cy - 6.0, 22.0, 12.0, 0.82, ON_GLASS, 0.95);
+    // No battery telemetry is available here yet: show an unknown state, not a fabricated charge.
+    icons::battery(cv, rx - 22.0, cy - 6.0, 22.0, 12.0, 0.0, ON_GLASS, 0.65);
+    f.draw_centered(cv, Face::Semibold, 10.0, rx - 12.0, cy + 3.5, "?", ON_GLASS, 0.95);
     rx -= 36.0;
     icons::wifi_expressive(cv, rx - 16.0, cy - 7.0, 14.0, net_visual.clamp(0.0, 3.0), ON_GLASS, 0.95);
     if let Some((on, used)) = b.desks {
