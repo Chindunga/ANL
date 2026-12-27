@@ -229,6 +229,48 @@ pub mod abi {
     }
 }
 
+/// Explicit image states for future GPU command validation. This is a logical
+/// state machine, not a hardware cache flush or synchronization primitive.
+pub mod state {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ImageState { Undefined, TransferDst, TransferSrc, ShaderRead, ColorAttachment, Storage, Present }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Error { StateMismatch, InvalidTransition, Unsupported }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ImageBarrier { pub before: ImageState, pub after: ImageState }
+    impl ImageBarrier {
+        pub fn validate(self, current: ImageState, compute: bool, presentable: bool) -> Result<ImageState, Error> {
+            if current != self.before { return Err(Error::StateMismatch); }
+            if self.after == ImageState::Undefined { return Err(Error::InvalidTransition); }
+            if self.after == ImageState::Storage && !compute { return Err(Error::Unsupported); }
+            if self.after == ImageState::Present && !presentable { return Err(Error::Unsupported); }
+            // Newly allocated resources may be initialized, but not read before
+            // initialization. This deliberately conservative contract must be
+            // supplemented by content-validity tracking in render passes.
+            if current == ImageState::Undefined && !matches!(self.after, ImageState::TransferDst | ImageState::ColorAttachment | ImageState::Storage) {
+                return Err(Error::InvalidTransition);
+            }
+            Ok(self.after)
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn rejects_mismatched_and_unsupported_transitions() {
+            let b = ImageBarrier { before: ImageState::Undefined, after: ImageState::TransferDst };
+            assert_eq!(b.validate(ImageState::Undefined, false, false), Ok(ImageState::TransferDst));
+            assert_eq!(b.validate(ImageState::TransferSrc, false, false), Err(Error::StateMismatch));
+            let b = ImageBarrier { before: ImageState::TransferDst, after: ImageState::Present };
+            assert_eq!(b.validate(ImageState::TransferDst, false, false), Err(Error::Unsupported));
+            let b = ImageBarrier { before: ImageState::Undefined, after: ImageState::ShaderRead };
+            assert_eq!(b.validate(ImageState::Undefined, false, false), Err(Error::InvalidTransition));
+            let b = ImageBarrier { before: ImageState::TransferDst, after: ImageState::Storage };
+            assert_eq!(b.validate(ImageState::TransferDst, false, false), Err(Error::Unsupported));
+        }
+    }
+}
+
 /// Per-device image ownership and aggregate memory accounting. Handles are
 /// opaque, scoped to this pool, and invalidated before a slot is reused.
 pub mod resources {
