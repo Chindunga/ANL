@@ -201,6 +201,20 @@ fn on_the_sign_in_screen_the_note_covers_nobody() {
 }
 
 #[test]
+fn what_a_notification_said_is_not_read_behind_the_sign_in_screen() {
+    let mut t = T::new(None);
+    t.d.notify("Mail", "from somebody", false);
+    t.draw();
+    t.d.lock("test", &mut t.p);
+    assert!(t.d.toast.is_none());
+    // A warning is for whoever is there, as it is if it comes later.
+    t.d.locked = None;
+    t.d.notify("Disk", "failing", true);
+    t.d.lock("test", &mut t.p);
+    assert!(t.d.toast.is_some());
+}
+
+#[test]
 fn nobody_gets_what_another_person_chose() {
     let mut t = T::new(Some((60, true)));
     t.sign_in(t.p.who);

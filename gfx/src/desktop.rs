@@ -2223,6 +2223,8 @@ impl Desktop {
         self.switcher = None;
         (self.file_drag, self.files.over, self.files.band) = (None, None, None);
         (self.text_drag, self.label) = (None, None);
+        // As `notify_with` has it: whoever is at the screen now reads warnings only.
+        self.toast.take_if(|t| !t.warn);
     }
 
     /// Time passes: runs a pending sign-in, expires toasts, locks when idle.
