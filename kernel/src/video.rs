@@ -298,7 +298,7 @@ pub mod layer {
     /// The screen area the layer covers, for the driver to compose again.
     fn damage_at(x: i32, y: i32, w: u32, h: u32) {
         let (sw, sh) = without_interrupts(|| { let s = SCREEN.lock(); (s.w as i32, s.h as i32) });
-        let (x0, y0, x1, y1) = (x.max(0), y.max(0), (x + w as i32).min(sw), (y + h as i32).min(sh));
+        let (x0, y0, x1, y1) = (x.max(0), y.max(0), x.saturating_add(w.min(i32::MAX as u32) as i32).min(sw), y.saturating_add(h.min(i32::MAX as u32) as i32).min(sh));
         if x0 < x1 && y0 < y1 { damage(x0 as usize, y0 as usize, x1 as usize, y1 as usize); }
     }
 
@@ -308,8 +308,10 @@ pub mod layer {
         if BUF.load(Relaxed) == 0 { return None; }
         let mut st = STATE.lock();
         let pulled_now = super::stats::get(&super::stats::PULLED);
-        let fits = |w: u32, h: u32| w > 0 && h > 0 && (w as u64) * (h as u64) <= CAP.load(Relaxed);
-        if let Some((seq, x, y, w, h)) = want.filter(|l| ok() && fits(l.3, l.4)) {
+        let fits = |x: i32, y: i32, w: u32, h: u32| w > 0 && h > 0 && (w as u64) * (h as u64) <= CAP.load(Relaxed)
+            && i32::try_from(w).ok().and_then(|w| x.checked_add(w)).is_some()
+            && i32::try_from(h).ok().and_then(|h| y.checked_add(h)).is_some();
+        if let Some((seq, x, y, w, h)) = want.filter(|l| ok() && fits(l.1, l.2, l.3, l.4)) {
             let old = st.on.then_some((st.x, st.y, st.w, st.h));
             if !st.on || seq != st.seq || (w, h) != (st.w, st.h) {
                 let n = w as usize * h as usize * 4;
@@ -325,11 +327,11 @@ pub mod layer {
                 if !copied { drop(st); return update(pid, None, 0); }
                 BYTES.fetch_add(n as u64, Relaxed);
                 PAINTS.fetch_add(1, Relaxed);
-                st.paints += 1;
+                st.paints = st.paints.saturating_add(1);
             } else if (x, y) != (st.x, st.y) {
                 begin(); put(H_X, x as u32); put(H_Y, y as u32); end();
                 MOVES.fetch_add(1, Relaxed);
-                st.moves += 1;
+                st.moves = st.moves.saturating_add(1);
             } else { st.pulled_seen = pulled_now; return None; }
             st.pulled_seen = pulled_now;
             if let Some((ox, oy, ow, oh)) = old { damage_at(ox, oy, ow, oh); }

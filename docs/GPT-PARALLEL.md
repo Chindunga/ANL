@@ -51,3 +51,7 @@ The desktop provider is still a privileged broker for the foreground person's se
 provide a trusted input path against a malicious sign-in UI; the no-park low-memory sign-in path still needs
 separate isolation review. A parked app that exits has its window reaped when its desktop is next shown,
 without making provider calls in another person's context.
+
+Display IPC bounds cursor, viewport and lifted-window coordinates before forwarding them to a driver. The
+in-kernel fallback validates media picture dimensions and uses fallible allocations, just like the remote
+path. The GPU damage calculation independently checks or saturates signed coordinates.

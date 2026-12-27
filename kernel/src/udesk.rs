@@ -275,6 +275,11 @@ impl Remote {
         let (w, h) = (c.back_w as usize, c.back_h as usize);
         let before = (self.back.w, self.back.h);
         let Some(n) = ipc::back_pixels(c.back_w, c.back_h, before, proposed, init, MAP_LIMIT_PAGES * 4096 / 4) else { return false; };
+        if !ipc::screen_point(o.cursor.0, o.cursor.1) || !ipc::screen_point(o.view.0, o.view.1) { return false; }
+        if let Some((_, x, y, lw, lh)) = o.layer {
+            let Some(pixels) = ipc::layer_pixels(x, y, lw, lh, MAP_LIMIT_PAGES * 4096 / 4) else { return false; };
+            if o.layer_addr % 4 != 0 || proc::user_span(o.layer_addr, 0, pixels as u64 * 4).is_none() { return false; }
+        }
         if c.back_addr % 4 != 0 || proc::user_span(c.back_addr, 0, n as u64 * 4).is_none()
             || c.pic_cap > ipc::PIC_MAX_PIXELS
             || (c.pic_cap != 0 && (c.pic_addr % 4 != 0 || proc::user_span(c.pic_addr, 0, c.pic_cap * 4).is_none()))
@@ -298,7 +303,7 @@ impl Remote {
         self.zoom_chosen = o.zoom_chosen;
         self.view = o.view;
         self.locked = o.locked;
-        self.last_input = o.last_input;
+        self.last_input = o.last_input.min(now_ms());
         self.wake = o.wake;
         if !o.status.is_empty() { self.status = o.status.clone(); }
         let mut trace_bytes = self.trace.iter().map(|l| l.len()).sum::<usize>();
@@ -339,8 +344,7 @@ impl Remote {
     /// Hands a Player picture over (more room first if it does not fit): copied once, straight from the
     /// decoder's slot into `desktopd`'s picture buffer.
     fn give_picture(&mut self, src: Picture, p: &mut dyn Provider) -> bool {
-        let Some(n) = src.w.checked_mul(src.h).map(|n| n as u64) else { return false };
-        if n == 0 || n > ipc::PIC_MAX_PIXELS { return false; }
+        let Some(n) = ipc::picture_pixels(src.w, src.h).map(|n| n as u64) else { return false; };
         if self.pic_cap < n && self.cmd(Cmd::PicRoom(n), p).is_none() { return false; }
         let Some(c) = read_ctl(self.pid, self.ctl) else { return false };
         if c.pic_cap < n || c.pic_cap > ipc::PIC_MAX_PIXELS { return false; }
@@ -351,6 +355,18 @@ impl Remote {
 /// A picture in another process's memory (a decoder's slot), `w` x `h` pixels at `addr`.
 #[derive(Clone, Copy)]
 pub struct Picture { pub pid: u32, pub addr: u64, pub w: usize, pub h: usize }
+
+impl Picture {
+    /// Even the in-kernel desktop fallback must validate and allocate fallibly.
+    fn read(self) -> Result<Vec<u32>, String> {
+        let n = ipc::picture_pixels(self.w, self.h).ok_or_else(|| String::from("invalid picture size"))?;
+        let mut px = Vec::new();
+        px.try_reserve_exact(n).map_err(|_| String::from("there is no room for the picture"))?;
+        px.resize(n, 0);
+        if !proc::peek(self.pid, self.addr, crate::video::pixel_bytes(&mut px)) { return Err(String::from("it cannot be read")); }
+        Ok(px)
+    }
+}
 
 /// The desktop the event loop draws through.
 pub enum Screen { Local(Box<Desktop>), Remote(Remote, u32) }
@@ -556,12 +572,11 @@ impl Screen {
     /// The picture for the wallpaper is there, or why it is not.
     pub fn backdrop(&mut self, pic: Result<Picture, String>, p: &mut dyn Provider) -> Redraw {
         if let Screen::Local(d) = self {
-            let mut buf = Vec::new();
-            let got = pic.and_then(|pc| {
-                buf.resize(pc.w * pc.h, 0u32);
-                if proc::peek(pc.pid, pc.addr, crate::video::pixel_bytes(&mut buf)) { Ok((&buf[..], pc.w, pc.h)) } else { Err(String::from("it cannot be read")) }
-            });
-            return d.backdrop(got, p);
+            let got = pic.and_then(|pc| pc.read().map(|px| (px, pc.w, pc.h)));
+            return d.backdrop(match &got {
+                Ok((px, w, h)) => Ok((px.as_slice(), *w, *h)),
+                Err(why) => Err(why.clone()),
+            }, p);
         }
         let (size, why) = match (pic, &mut *self) {
             (Ok(pc), Screen::Remote(r, _)) => if r.give_picture(pc, p) { (Some((pc.w as u32, pc.h as u32)), String::new()) } else { (None, String::from("there is no room for it")) },
@@ -574,13 +589,8 @@ impl Screen {
     pub fn media_tick(&mut self, t: MediaTick, pic: Option<Picture>, p: &mut dyn Provider) -> MediaDraw {
         if let Screen::Local(d) = self {
             // The kernel's own desktop needs the pixels here.
-            let mut buf = Vec::new();
-            if let Some(pc) = pic {
-                buf.resize(pc.w * pc.h, 0u32);
-                let bytes = crate::video::pixel_bytes(&mut buf);
-                if !proc::peek(pc.pid, pc.addr, bytes) { buf.clear(); }
-            }
-            let t = MediaTick { frame: pic.filter(|_| !buf.is_empty()).map(|pc| (&buf[..], pc.w, pc.h)), ..t };
+            let buf = pic.and_then(|pc| pc.read().ok().map(|px| (px, pc.w, pc.h)));
+            let t = MediaTick { frame: buf.as_ref().map(|(px, w, h)| (px.as_slice(), *w, *h)), ..t };
             return d.media_tick(t);
         }
         let frame = match (pic, &mut *self) {

@@ -50,6 +50,8 @@ pub const OUT_MAX: usize = 256 << 10;
 /// The largest screen and the largest Player picture.
 pub const SCREEN_MAX_SIDE: u32 = 7680;
 pub const PIC_MAX_PIXELS: u64 = 4096 * 2304;
+/// A primary and three extended outputs, plus room for a window's shadow outside the visible screen.
+pub const SCREEN_COORD_LIMIT: u32 = SCREEN_MAX_SIDE * 4 + 1024;
 
 pub const STATE_STARTING: u32 = 0;
 pub const STATE_READY: u32 = 1;
@@ -96,6 +98,25 @@ pub fn provider_call_allowed(attached: bool, switching: bool, switch_query: bool
     attached && (!switching || switch_query)
 }
 
+/// All untrusted picture dimensions are checked before allocation, multiplication or conversion.
+pub fn picture_pixels(w: usize, h: usize) -> Option<usize> {
+    if w == 0 || h == 0 || w > SCREEN_MAX_SIDE as usize || h > SCREEN_MAX_SIDE as usize { return None; }
+    let n = w.checked_mul(h)?;
+    (n as u64 <= PIC_MAX_PIXELS).then_some(n)
+}
+
+pub fn screen_point(x: i32, y: i32) -> bool {
+    x.unsigned_abs() <= SCREEN_COORD_LIMIT && y.unsigned_abs() <= SCREEN_COORD_LIMIT
+}
+
+/// A lifted window can extend beyond the screen; never accept coordinates or extents
+/// that can overflow a driver or the kernel's damage calculations.
+pub fn layer_pixels(x: i32, y: i32, w: u32, h: u32, max_pixels: u64) -> Option<usize> {
+    if !screen_point(x, y) || w == 0 || h == 0 || w > SCREEN_COORD_LIMIT || h > SCREEN_COORD_LIMIT { return None; }
+    let n = (w as usize).checked_mul(h as usize)?;
+    (n as u64 <= max_pixels).then_some(n)
+}
+
 /// Validate the desktop's claimed back-buffer geometry before allocating or copying.
 /// Only Init may establish the initial dimensions; later changes must be authorized
 /// by a kernel-issued output command (a refused layout may keep the original size).
@@ -126,6 +147,20 @@ mod tests {
         assert!(!provider_call_allowed(true, true, false));
         assert!(!provider_call_allowed(false, false, false));
         assert!(!provider_call_allowed(false, true, true));
+    }
+    #[test]
+    fn pictures_and_layers_are_bounded() {
+        assert_eq!(picture_pixels(4096, 2304), Some(9_437_184));
+        assert_eq!(picture_pixels(usize::MAX, 2), None);
+        assert_eq!(picture_pixels(0, 1), None);
+        assert_eq!(picture_pixels(7680, 7680), None);
+        assert!(screen_point(-7680, 20));
+        assert!(!screen_point(i32::MIN, 0));
+        assert!(!screen_point(0, i32::MAX));
+        assert_eq!(layer_pixels(-80, 20, 640, 480, 1_000_000), Some(307_200));
+        assert_eq!(layer_pixels(i32::MAX, 0, 2, 2, 1_000_000), None);
+        assert_eq!(layer_pixels(0, 0, u32::MAX, 1, u64::MAX), None);
+        assert_eq!(layer_pixels(0, 0, 4096, 4096, 1_000_000), None);
     }
     #[test]
     fn desktop_geometry_cannot_change_without_permission() {
