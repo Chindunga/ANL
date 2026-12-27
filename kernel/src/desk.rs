@@ -351,7 +351,7 @@ impl Desk {
             }
             for e in printport::take_ended() {
                 // Told to its owner while they are the one signed in; `print status` keeps it for later.
-                if e.user != con.s.me.name { continue; }
+                if e.uid != con.s.me.uid { continue; }
                 // Behind the sign-in screen a warning would show the file's name: there it only waits in the centre.
                 let warn = !e.ok && !self.screen.locked();
                 let text = match e.how.split_once(", without: ") {

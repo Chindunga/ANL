@@ -140,8 +140,15 @@ impl Host for Kernel {
         serial::write_line(&format!("[ ok ] printer: queued a job of {} bytes for LPT1 ({} bytes waiting)", job.len(), waiting));
         Ok(format!("{} bytes sent to the printer on LPT1 ({} waiting)", job.len(), waiting))
     }
-    fn print_net(&mut self, uri: &str, job: &str, user: &str, format: &str, pin: &str, how: &str, data: &[u8]) -> Result<u32, String> {
-        let no = printport::post(printport::ipc::POST_PRINT, format!("{}\n{}\n{}\n{}\n{}\n{}", uri, job, user, format, pin, how), data.to_vec())?;
+    fn print_net_for(&mut self, uid: u32, uri: &str, job: &str, user: &str, format: &str, pin: &str, how: &str, data: &[u8]) -> Result<u32, String> {
+        let text = format!("{}\n{}\n{}\n{}\n{}\n{}", uri, job, user, format, pin, how);
+        if !printport::ipc::valid_post(printport::ipc::POST_PRINT, &text, data.len() as u64) {
+            return Err(String::from("invalid print request or document size"));
+        }
+        let mut doc = Vec::new();
+        doc.try_reserve_exact(data.len()).map_err(|_| String::from("there is no room for the print job"))?;
+        doc.extend_from_slice(data);
+        let no = printport::post_job(uid, text, doc)?;
         serial::write_line(&format!("[ ok ] print: job {} ({} bytes, {}) handed to printd for {}", no, data.len(), format, uri));
         Ok(no)
     }
@@ -149,6 +156,7 @@ impl Host for Kernel {
     fn print_find(&mut self) -> Result<(), String> { printport::post(printport::ipc::POST_FIND, String::new(), Vec::new()).map(|_| ()) }
     fn print_cancel(&mut self, job: u32) -> Result<(), String> { printport::post(printport::ipc::POST_CANCEL, format!("{}", job), Vec::new()).map(|_| ()) }
     fn print_queue(&mut self) -> Vec<String> { printport::status() }
+    fn print_queue_for(&mut self, uid: u32, admin: bool) -> Vec<String> { printport::status_for(uid, admin) }
     fn printer_status(&mut self) -> Vec<String> {
         use proc::sysabi::chr::*;
         let Some(s) = uchr::status(udrv::LPT_BDF) else { return alloc::vec![String::from("no printer port (LPT1) on this machine")] };

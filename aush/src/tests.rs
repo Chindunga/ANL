@@ -100,6 +100,10 @@ fn the_print_sheet_lists_printers_and_prints_with_the_persons_rights() {
     assert_eq!((row.heard.as_str(), row.can.as_str()), ("Office, idle", "copies=9 pages papers=iso_a4_210x297mm"));
     let status = print(&mut s, false, &["status"]);
     assert!(status.contains("Office, idle") && !status.contains("copies=9"), "{status}");
+    // A generic host without a trusted owner table must not publish another user's job.
+    s.host.status.push("  job 91  bob-private.txt  bob  -> ipp://10.0.0.5/ipp/print  waiting".into());
+    assert!(!print(&mut s, false, &["status"]).contains("bob-private.txt"));
+    assert!(print(&mut s, true, &["status"]).contains("bob-private.txt"));
     let search = s.printers_found();
     assert!(search.looking && search.made && search.found == [("Lab".to_string(), "Laser".into(), "ipp://lab.local/x".into())]);
     for (words, says) in [(&["two-sided"][..], "'office' cannot do that: it prints on one side only"), (&["copies", "10"], "it prints 9 copies at most"), (&["paper", "a3"], "it has no A3"), (&["on", "lpt", "grey"], "nothing can be chosen"), (&["twice"], "twice is not known here")] {

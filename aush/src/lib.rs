@@ -81,6 +81,10 @@ pub trait Host {
     /// Network printing (the print service, `printd`): hands it a job for the printer at `uri`; answers the job
     /// number.
     fn print_net(&mut self, _uri: &str, _job: &str, _user: &str, _format: &str, _pin: &str, _how: &str, _data: &[u8]) -> Result<u32, String> { Err(String::from("no print service on this host")) }
+    /// UID-bound network printing. Hosts with no ownership-aware queue may implement print_net instead.
+    fn print_net_for(&mut self, _uid: u32, uri: &str, job: &str, user: &str, format: &str, pin: &str, how: &str, data: &[u8]) -> Result<u32, String> {
+        self.print_net(uri, job, user, format, pin, how, data)
+    }
     /// Asks the printer at `uri` what it is (the answer shows in `print_queue`).
     fn print_check(&mut self, _uri: &str, _pin: &str) -> Result<(), String> { Err(String::from("no print service on this host")) }
     /// Looks for printers on the network (what it finds shows in `print_queue`).
@@ -89,6 +93,10 @@ pub trait Host {
     fn print_cancel(&mut self, _job: u32) -> Result<(), String> { Err(String::from("no print service on this host")) }
     /// The print service's jobs and the printers it heard from.
     fn print_queue(&mut self) -> Vec<String> { Vec::new() }
+    /// An ordinary caller may see only their own job rows; hosts lacking trusted ownership hide all job rows.
+    fn print_queue_for(&mut self, _uid: u32, admin: bool) -> Vec<String> {
+        self.print_queue().into_iter().filter(|l| admin || !l.starts_with("  job ")).collect()
+    }
     /// Starts recording `secs` seconds from the microphone into `path` (already created, empty, by the caller's
     /// rights); the host writes the WAV file as `caller` when the time is up.
     fn record(&mut self, _caller: &Cred, _path: &str, _secs: u32) -> Result<String, String> { Err(String::from("no microphone on this host")) }
@@ -582,7 +590,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             ["status"] => {
                 out.extend(self.host.printer_status());
                 // What each printer can do is in `print printers`, in words.
-                out.extend(self.host.print_queue().into_iter().filter(|l| !l.starts_with("  can ")));
+                out.extend(self.host.print_queue_for(c.uid, c.admin).into_iter().filter(|l| !l.starts_with("  can ")));
             }
             ["printers"] => {
                 out.push(format!("{}Printers", style::HEAD));
@@ -712,8 +720,8 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         if let Some(why) = printers::heard(&self.host.print_queue(), &u).1.and_then(|can| how.refused_by(&can.with(printers::format_of(&p)))) { out.push(err(name, format!("'{}' cannot do that: {}", pn, why))); return; }
                         if data.is_empty() { out.push(err(name, "the file is empty")); return; }
                         let job = p.rsplit('/').next().unwrap_or("document");
-                        let user = self.me.name.clone();
-                        match self.host.print_net(&u, job, &user, printers::format_of(job), &pin, &how.text(), &data) {
+                        let user = self.accounts.iter().find(|a| a.uid == c.uid).map(|a| a.name.clone()).unwrap_or_else(|| format!("uid-{}", c.uid));
+                        match self.host.print_net_for(c.uid, &u, job, &user, printers::format_of(job), &pin, &how.text(), &data) {
                             Ok(no) => {
                                 self.audit(None, &format!("printed {} ({} bytes) on {} as job {}", p, data.len(), pn, no));
                                 out.push(format!("{}{}: job {} for '{}' ({} bytes, {}); see print status", style::OK, self.pretty(&p), no, pn, data.len(), printers::format_of(job)));

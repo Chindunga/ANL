@@ -60,3 +60,9 @@ Media IPC requires a stable decoder sound-ring address, whole-page producer posi
 operations. The kernel validates picture extents before publishing every frame; wallpaper bounds are enforced
 in both the kernel and decoder, and picture/audio-copy allocations are fallible. Visualizer samples are finite
 normalized values. These are validation changes only; the media control block layout and version are unchanged.
+
+The print broker binds queued job visibility and notifications to a trusted caller UID. Normal users see
+only their jobs; unknown job ownership fails closed. Job and metadata queues have byte/count caps, and an
+unacknowledged request ends the unresponsive daemon after 30 seconds. The print IPC version is now 5:
+status publication uses an odd/even generation so the kernel does not settle or expose a half-written row.
+The exact post framing and explicit terminal-state parser are covered by host unit tests.
