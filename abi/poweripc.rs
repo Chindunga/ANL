@@ -474,6 +474,57 @@ pub struct Ctl {
     pub out_rd: u32,
 }
 
+/// The control block and each buffer must have independent, non-overflowing ranges.
+/// The kernel separately checks that the ranges lie in user space and that the
+/// pages are mapped each time it copies. Their addresses never change after attach.
+pub fn layout_ranges(at: u64, c: &Ctl) -> Option<[(u64, u64); 4]> {
+    let starts = [at, c.ev_addr, c.out_addr, c.status_addr];
+    let sizes = [core::mem::size_of::<Ctl>() as u64, (SLOTS * EVENT_BYTES) as u64,
+        (SLOTS * OUT_BYTES) as u64, STATUS_MAX as u64];
+    let mut spans = [(0, 0); 4];
+    for i in 0..4 {
+        if starts[i] == 0 || starts[i] % 8 != 0 { return None; }
+        spans[i] = (starts[i], starts[i].checked_add(sizes[i])?);
+        if spans[..i].iter().any(|&(lo, hi)| spans[i].0 < hi && lo < spans[i].1) { return None; }
+    }
+    Some(spans)
+}
+
+/// Both outstanding tickets and uncollected replies consume the same budget.
+pub fn ticket_room(pending: usize, results: usize, max: usize) -> bool {
+    pending.saturating_add(results) < max
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    fn ctl() -> Ctl {
+        Ctl { magic: MAGIC, version: VERSION, state: STATE_READY, _pad: 0,
+            ev_addr: 0x2000, out_addr: 0x3000, status_addr: 0x4000,
+            ev_rd: 0, out_wr: 0, status_seq: 0, status_len: 0, ev_wr: 0, out_rd: 0 }
+    }
+    #[test]
+    fn independent_ranges() {
+        let mut c = ctl();
+        assert!(layout_ranges(0x1000, &c).is_some());
+        c.out_addr = 0x2800;
+        assert!(layout_ranges(0x1000, &c).is_none());
+        c.out_addr = 0x3000;
+        assert!(layout_ranges(0x4000, &c).is_none());
+        c.status_addr = u64::MAX - 7;
+        assert!(layout_ranges(0x1000, &c).is_none());
+        c.status_addr = 0x4001;
+        assert!(layout_ranges(0x1000, &c).is_none());
+    }
+    #[test]
+    fn replies_count_against_ticket_limit() {
+        assert!(ticket_room(2, 13, 16));
+        assert!(!ticket_room(0, 16, 16));
+        assert!(!ticket_room(8, 8, 16));
+        assert!(!ticket_room(usize::MAX, 1, 16));
+    }
+}
+
 /// Copies `s` into a zero-padded name field (cut at a character boundary).
 pub fn set_name(dst: &mut [u8; NAME], s: &str) {
     *dst = [0; NAME];

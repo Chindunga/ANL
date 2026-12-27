@@ -35,8 +35,12 @@ the port: the kernel finds the block from that process's first line, so another 
 
 Neither side trusts the ring. The kernel reads `powerd`'s orders in one place (`Order::read`), which checks every field.
 It carries out at most 16 changes to devices and processors a second and logs 2 notes; what is more is answered "busy",
-and `powerd` asks again a second later. `powerd` learns of a program's end after all its requests, and that notice is never
-dropped, so an assertion goes with the program that held it.
+and `powerd` asks again a second later. The control block and three buffers must have disjoint user-space
+ranges and fixed addresses. Kernel-owned cursors must agree with the kernel's copies; each ring is bounded
+to 64 entries. Client death notices stay ordered behind earlier requests. A full 512-event kernel backlog,
+invalid cursor, failed copy or unanswered ticket (60 seconds) is a transport failure: the kernel ends the
+daemon rather than silently losing state, completes outstanding tickets with `Srch`, and uses its fallback
+policy until supervision restarts powerd. Assertions and subscriptions must then be re-established by clients.
 The fuzz target `power` runs `powerd` itself against a model of the kernel's side.
 
 Sleep, from request to S3:
@@ -54,7 +58,7 @@ Sleep, from request to S3:
 
 Clients use the `power` system call (ABI 1.10, see [SYSCALLS.md](SYSCALLS.md)). The kernel stamps each request
 with the caller's pid, which the caller cannot choose, and returns a ticket; the answer is collected with
-`POWER_RESULT`. At most 16 requests per process are on their way at once. Assertions and hooks belong to the
+`POWER_RESULT`. At most 16 outstanding or uncollected tickets per process, 512 system-wide, and 256 queued requests (including those being drained) are retained. Acknowledgements do not consume reply slots; uncollected replies expire after 60 seconds. Assertions and hooks belong to the
 process and go when it ends (the kernel tells `powerd`). The user library wraps it: `power_assert`,
 `power_release`, `power_hook`, `power_ack`, `power_status`.
 

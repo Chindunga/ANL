@@ -66,3 +66,8 @@ only their jobs; unknown job ownership fails closed. Job and metadata queues hav
 unacknowledged request ends the unresponsive daemon after 30 seconds. The print IPC version is now 5:
 status publication uses an odd/even generation so the kernel does not settle or expose a half-written row.
 The exact post framing and explicit terminal-state parser are covered by host unit tests.
+
+### Power transport follow-up
+
+- Retained replies count against the same per-client and global power ticket budget; queue accounting includes a batch being drained. Keep lifecycle events ordered and restart a wedged or inconsistent powerd instead of silently dropping state. The daemon's shared-memory layout and kernel-owned counters are validated throughout attachment; protocol versions 1–3 remain supported.
+- These are bounded failure/restart rules, not proof of crash-safe power delivery. Real ACPI, thermal, battery and suspend/resume hardware validation remains outstanding.
