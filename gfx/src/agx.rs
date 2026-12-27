@@ -48,6 +48,78 @@ mod tests {
 }
 
  
+/// Native graphics adapter capabilities. Software is the only advertised backend
+/// until a hardware implementation has successfully initialized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend { Software, Vulkan }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    pub backend: Backend,
+    pub max_image_dimension: u32,
+    pub max_image_bytes: usize,
+    pub compute: bool,
+}
+impl Capabilities {
+    pub const fn software(max_image_bytes: usize) -> Self {
+        Self { backend: Backend::Software, max_image_dimension: 16384, max_image_bytes, compute: false }
+    }
+    pub fn validate_image(&self, desc: ImageDesc) -> Result<usize, Error> {
+        if desc.width > self.max_image_dimension || desc.height > self.max_image_dimension {
+            return Err(Error::InvalidExtent);
+        }
+        desc.checked_bytes(self.max_image_bytes)
+    }
+}
+
+/// A monotonically increasing completion serial for synchronous submissions.
+/// This is not a GPU fence; asynchronous backends must signal only on completion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SoftwareQueue { completed: u64 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmitError { SerialExhausted, InvalidTarget }
+impl SoftwareQueue {
+    pub fn completed(&self) -> u64 { self.completed }
+    pub fn submit(&mut self, buffer: &commands::CommandBuffer, target: &mut crate::Canvas) -> Result<u64, SubmitError> {
+        if target.w > i32::MAX as usize || target.h > i32::MAX as usize ||
+            target.w.checked_mul(target.h) != Some(target.px.len()) {
+            return Err(SubmitError::InvalidTarget);
+        }
+        let serial = self.completed.checked_add(1).ok_or(SubmitError::SerialExhausted)?;
+        buffer.execute_software(target);
+        self.completed = serial;
+        Ok(serial)
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+    use commands::{Command, Encoder};
+    #[test]
+    fn software_submission_orders_commands_and_preserves_clip() {
+        let mut target = crate::Canvas::new(4, 4, 0);
+        target.set_clip(Some((1, 1, 3, 3)));
+        let mut encoder = Encoder::new();
+        encoder.record(Command::Clear(0x112233)).unwrap();
+        encoder.record(Command::Rect { x: 2, y: 2, w: 8, h: 8, color: 0xabcdef }).unwrap();
+        let buffer = encoder.finish();
+        let mut queue = SoftwareQueue::default();
+        assert_eq!(queue.submit(&buffer, &mut target), Ok(1));
+        assert_eq!(target.px[0], 0);
+        assert_eq!(target.px[5], 0x112233);
+        assert_eq!(target.px[10], 0xabcdef);
+        assert_eq!(target.px[15], 0);
+        assert_eq!(queue.submit(&buffer, &mut target), Ok(2));
+    }
+    #[test]
+    fn capabilities_reject_oversized_images() {
+        let caps = Capabilities::software(usize::MAX);
+        assert_eq!(caps.validate_image(ImageDesc { width: 16385, height: 1, format: Format::Rgba8 }), Err(Error::InvalidExtent));
+        assert!(!caps.compute);
+    }
+}
+
 /// Bounded, ordered software command recording. No hardware execution is implied.
 pub mod commands {
     use alloc::vec::Vec;
