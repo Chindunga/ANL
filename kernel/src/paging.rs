@@ -383,8 +383,8 @@ impl Space {
         self.pages.push(f);
         Ok(())
     }
-    /// Unmaps an owned anonymous user page and frees its frame. Returns false if none was mapped.
-    /// The caller must make sure no CPU is running in this address space.
+    /// Unmaps an owned anonymous user page. While another thread may run, defer its frame until
+    /// a confirmed shootdown just like munmap. Returns false if none was mapped.
     pub fn unmap_user(&mut self, va: u64) -> bool {
         if !(USER_BASE..USER_END).contains(&va) || va & 0xFFF != 0 { return false; }
         let mut t = table(self.root);
@@ -397,8 +397,9 @@ impl Space {
         if *slot & P == 0 { return false; }
         let f = *slot & ADDR;
         let Some(owned) = owned::take(&mut self.pages, f) else { return false; };
-        *slot = 0;
-        drop(owned);
+        entry(slot).swap(0, Ordering::SeqCst);
+        x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(va));
+        self.release(owned);
         true
     }
     fn leaf(&mut self, va: u64) -> &'static mut u64 {
@@ -834,8 +835,10 @@ impl Space {
         Fault::Mapped
     }
     /// The page at `va` cannot be read: touching it ends the program.
-    pub fn lose_file_page(&mut self, va: u64) {
-        if let Some(slot) = self.leaf_slot(va, false).ok().flatten() { if *slot & P == 0 { *slot = SWAPBIT; } }
+    pub fn lose_file_page(&mut self, w: &FileWant) {
+        // An I/O error for an old mapping must not poison a newer mapping at the same address.
+        if !self.back.from(w.va).is_some_and(|(f, off)| Arc::ptr_eq(f, &w.file) && off == w.off) { return; }
+        if let Some(slot) = self.leaf_slot(w.va, false).ok().flatten() { if *slot & P == 0 { *slot = SWAPBIT; } }
     }
     /// Marks the region starting at `va` as one that can never become writable (its file was opened for reading).
     pub fn hold_readonly(&mut self, va: u64) { if let Some(v) = self.vmas.iter_mut().find(|v| v.start == va) { v.readonly = true; } }
@@ -850,21 +853,23 @@ impl Space {
         }
         true
     }
-    fn split(&mut self, addr: u64, end: u64, prot: Option<(bool, bool)>) -> Result<(), Errno> {
+    // Plan and reserve the replacement regions before changing any PTE or object reference.
+    fn split_plan(&self, addr: u64, end: u64, prot: Option<(bool, bool)>) -> Result<Vec<Vma>, Errno> {
         let mut out: Vec<Vma> = Vec::new();
         out.try_reserve(self.vmas.len() + 2).map_err(|_| Errno::NoMem)?;
-        for v in self.vmas.clone() {
+        for &v in &self.vmas {
             if v.end() <= addr || v.start >= end || v.kind == Kind::Guard { out.push(v); continue; }
             let (lo, hi) = (v.start.max(addr), v.end().min(end));
             if v.start < lo { out.push(Vma { pages: (lo - v.start) / 4096, ..v }); }
             match prot {
                 Some((w, x)) => out.push(Vma { start: lo, pages: (hi - lo) / 4096, write: w, exec: x, ..v }),
-                None => if let Kind::Shm(id) = v.kind { if self.defer { self.later_shm.push(id); } else { crate::shm::detach(id); } },
+                None => {} // shared references are released after the page tables no longer map them
             }
             if v.end() > hi { out.push(Vma { start: hi, pages: (v.end() - hi) / 4096, ..v }); }
         }
-        self.vmas = out;
-        Ok(())
+        let regions = out.iter().filter(|v| v.kind != Kind::Guard).count();
+        if regions > sysabi::MMAP_MAX_REGIONS && regions > self.regions() { return Err(Errno::NoMem); }
+        Ok(out)
     }
     /// Whether the space owns the frame at `f` (rather than sharing it, or a device's).
     fn owns(&self, f: u64) -> bool { self.pages.iter().any(|x| x.at() == f) }
@@ -885,9 +890,11 @@ impl Space {
         let end = addr.checked_add(rounded).ok_or(Errno::Inval)?;
         if !self.range_ok(addr, end) { return Err(Errno::Inval); }
         if !self.back.reserve() { return Err(Errno::NoMem); }
+        let next_vmas = self.split_plan(addr, end, None)?;
         // Shared pages written through this mapping are noted before their entries go.
         let shared: Vec<(u32, u64, u64)> = self.vmas.iter().filter_map(|v| match v.kind { Kind::Shm(id) if v.start < end && v.end() > addr => Some((id, v.start.max(addr), v.end().min(end))), _ => None }).collect();
-        for (id, lo, hi) in shared { self.note_dirty(id, lo, hi); }
+        if self.defer { self.later_shm.try_reserve(shared.len()).map_err(|_| Errno::NoMem)?; }
+        for &(id, lo, hi) in &shared { self.note_dirty(id, lo, hi); }
         let mut removed = 0;
         // Frames whose entries were cleared: taken out of `pages` in one pass at the end (a search of `pages` per
         // page made unmapping quadratic: 35 us a page for 8 MiB).
@@ -921,7 +928,9 @@ impl Space {
                 if gone.binary_search(&self.pages[k].at()).is_ok() { let f = self.pages.swap_remove(k); self.release(f); } else { k += 1; }
             }
         }
-        self.split(addr, end, None)?;
+        self.vmas = next_vmas;
+        // range_ok requires shared objects to be covered whole: one detach per removed region.
+        for (id, _, _) in shared { if self.defer { self.later_shm.push(id); } else { crate::shm::detach(id); } }
         self.back.cut(addr, end);
         // A file mapping that loses pages can no longer be written back.
         self.files.retain(|(s, n, _)| *s + n.div_ceil(4096) * 4096 <= addr || *s >= end);
@@ -958,7 +967,7 @@ impl Space {
             let mut p = addr;
             while p < end { let v = self.vma_at(p).unwrap(); if v.kind != Kind::Anon || v.cow { return Err(Errno::Inval); } p = v.end().min(end); }
         }
-        self.split(addr, end, Some((write, exec)))?;
+        self.vmas = self.split_plan(addr, end, Some((write, exec)))?;
         if write { self.back.writable(addr, end); }
         let mut p = addr;
         while p < end {
@@ -997,7 +1006,7 @@ impl Space {
                 // The page was swapped out. In memory it is unpacked now; on disk the kernel task must fetch it first.
                 match self.swapped.get(&va) {
                     None => return Fault::Segv,
-                    Some(Slot::Disk { .. }) | Some(Slot::Limbo(_)) => { swap::want(va); return Fault::Wait; }
+                    Some(Slot::Disk { .. }) | Some(Slot::Limbo(..)) => { swap::want(va); return Fault::Wait; }
                     Some(Slot::Ram(_)) => {}
                 }
                 let Some(f) = pool_take() else { return Fault::NoFrame };
@@ -1146,8 +1155,7 @@ impl Space {
                     if e & P == 0 { p += 4096; continue; }
                     if let Some(f) = owned::take(&mut self.pages, e & ADDR) {
                         a.swap(SWAPBIT, Ordering::SeqCst);
-                        self.swapped.insert(p, Slot::Limbo(Some(f)));
-                        swap::LIMBO.fetch_add(1, Ordering::Relaxed);
+                        self.swapped.insert(p, Slot::limbo(f));
                         moved += 1;
                     }
                 }
@@ -1189,14 +1197,13 @@ impl Space {
             let a = entry(slot);
             let Some(f) = owned::take(&mut sp.pages, a.load(Ordering::SeqCst) & ADDR) else { return false };
             a.swap(SWAPBIT, Ordering::SeqCst);
-            sp.swapped.insert(p, Slot::Limbo(Some(f)));
-            swap::LIMBO.fetch_add(1, Ordering::Relaxed);
+            sp.swapped.insert(p, Slot::limbo(f));
             true
         })
     }
     /// Completes `reclaim_limbo` once no CPU holds a translation of these pages: compresses them and frees the frames.
-    pub fn finish_limbo(&mut self) -> u64 {
-        let vas: Vec<u64> = self.swapped.iter().filter(|(_, s)| matches!(s, Slot::Limbo(Some(_)))).map(|(v, _)| *v).collect();
+    pub fn finish_limbo(&mut self, through: u64) -> u64 {
+        let vas: Vec<u64> = self.swapped.iter().filter(|(_, s)| s.ready_after(through)).map(|(v, _)| *v).collect();
         let mut done = 0;
         for va in vas {
             let Some(f) = self.swapped.get_mut(&va).and_then(|s| s.take_limbo()) else { continue };
@@ -1261,7 +1268,9 @@ impl Space {
         1
     }
     /// Gives up on a page that cannot be read back; touching it ends the process.
-    pub fn lose_page(&mut self, va: u64) { self.swapped.remove(&va); }
+    pub fn lose_page(&mut self, va: u64, cluster: u32, idx: u16) {
+        if self.disk_slot(va) == Some((cluster, idx)) { self.swapped.remove(&va); }
+    }
     /// Tells the shared object `id` if this space wrote to its pages in `[lo, hi)` (the CPU set the dirty bit).
     pub fn note_dirty(&mut self, id: u32, lo: u64, hi: u64) {
         let mut va = lo & !0xFFF;

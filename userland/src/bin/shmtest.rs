@@ -15,6 +15,7 @@ fn main() -> i32 {
     ok("opening a missing object refused", shm_open("nope", 0, 0) == Err(Errno::NoEnt));
     ok("bad name refused", shm_open("a/b", 1, SHM_CREATE) == Err(Errno::Inval));
     ok("oversized object refused", shm_open("big", 1000, SHM_CREATE) == Err(Errno::Inval));
+    ok("overflow-sized object refused before reclaim", shm_open("big", usize::MAX, SHM_CREATE) == Err(Errno::Inval));
     let id = match shm_open("buf", 2, SHM_CREATE | SHM_EXCL) { Ok(i) => i, Err(e) => { Line::new().s("shmtest: create failed: ").s(e.text()).say(); return 1; } };
     ok("exclusive create twice refused", shm_open("buf", 2, SHM_CREATE | SHM_EXCL) == Err(Errno::Exist));
     ok("open by name returns the same id", shm_open("buf", 0, 0) == Ok(id));
@@ -52,6 +53,16 @@ fn main() -> i32 {
     ok("partial unmap of a shared region refused", munmap(shared, 4096) == Err(Errno::Inval));
     ok("whole unmap", munmap(shared, 2 * 4096).is_ok() && munmap(cow, 2 * 4096).is_ok());
     Line::new().s("shmtest: shared pages left in the system ").u(mem_stat(STAT_SHM_PAGES)).say();
+    // Unlinking the name does not release a live object's charge against its owner's quota.
+    let mut mapped = [core::ptr::null_mut(); 8];
+    for p in &mut mapped {
+        let id = match shm_open("held", 1, SHM_CREATE | SHM_EXCL) { Ok(id) => id, Err(_) => return 1 };
+        *p = match mmap_shm(id, 1, true, false) { Ok(p) => p, Err(_) => return 1 };
+        if shm_unlink("held").is_err() { return 1; }
+    }
+    ok("unlinked live objects still count against quota", shm_open("held", 1, SHM_CREATE) == Err(Errno::NoMem));
+    for p in mapped { let _ = munmap(p, 4096); }
+    ok("quota returned after unmap", shm_open("held", 1, SHM_CREATE | SHM_EXCL).is_ok() && shm_unlink("held").is_ok());
     say("shmtest: done\n");
     0
 }

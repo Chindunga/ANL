@@ -37,6 +37,12 @@ fn main() -> i32 {
     let stacks = match mem_grow(4 * WORKERS) { Ok(p) => p, Err(_) => return 1 };
     for i in 0..WORKERS { if thread(worker, i, unsafe { stacks.add(i as usize * 4 * 4096) }, 4 * 4096).is_err() { return 1; } }
     sleep(200);
+    // The leader's heap is shared with its running threads too. Shrinking it must retire
+    // the frame through the same shootdown protocol as an mmap region.
+    let heap_page = match mem_grow(1) { Ok(p) => p, Err(_) => return 1 };
+    unsafe { heap_page.write_volatile(0x6D); }
+    let shrink_before = mem_stat(STAT_SHOOTDOWNS);
+    ok("heap shrink with running threads", mem_shrink(1).is_ok() && mem_stat(STAT_SHOOTDOWNS) > shrink_before);
     let s0 = mem_stat(STAT_SHOOTDOWNS);
     let used = mem_stat(STAT_USED);
     ok("munmap with running threads", munmap(b, 64 * 4096).is_ok());

@@ -8,8 +8,8 @@ S1 bug (see [RISKS.md](RISKS.md)).
 Audit started 2026-12-16. It covers `proc.rs` (since split into
 `proc/`), `smp.rs`, `paging.rs`,
 `heap.rs`, `udrv.rs`, `uirq.rs`, `arch/idt.rs` and `arch/pic.rs`. Not yet
-audited: `chan.rs`, `shm.rs`, `swap.rs` internals, `video.rs`, the service
-ports.
+audited: `chan.rs`, `video.rs`, the service ports, and the remaining internals
+of `shm.rs` and `swap.rs` beyond the Phase 2 changes below.
 
 ## 1. Locks
 
@@ -287,8 +287,37 @@ confirms every other CPU has flushed.
   answered, the reference is kept until the process ends, so the frames leak
   rather than being reused.
 - Callers: only the kernel task (`serve_memory_of`, `serve_swap`). Two
-  shootdowns never overlap. The generation scheme would stay correct if they
-  did.
+  shootdowns never overlap. The hardware acknowledgement generation scheme would stay correct if they did.
+- **GPT hardening (2026-12-27):** an application CPU can reclaim pages during a
+  shootdown while the kernel task has dropped SCHED. Each limbo slot now carries
+  the retirement epoch assigned under SCHED; the kernel closes that epoch under
+  SCHED before issuing the IPI. Acknowledgements release only slots retired in
+  that or an older epoch. A timeout releases none; a later confirmed flush may
+  release them. The limbo counter follows frame ownership rather than being reset
+  after a flush. Host tests cover the epoch boundary and retry.
+- Heap shrink now defers owned frames when a peer can still use the address
+  space, then requests a shootdown. A peer marked Dead but still on a CPU counts
+  as such a user for unmap, protect, page-out and heap shrink. The same predicate
+  gates exec both at request and at commit; a queued thread creation also checks
+  that its requesting task still owns the live request. The old CR3 cannot be
+  discarded merely because a thread was marked dead.
+- A failed disk or mapped-file page read invalidates only the slot/file mapping
+  identified by the original request, not a replacement at the same virtual address.
+- The `smp-memory` QEMU suite (five CPUs, overflow-check kernel) runs `memtest`,
+  `shmtest`, `threadmem` and the existing synchronous reclaim stress suite.
+  It checks heap-shrink shootdowns, the region limit, failed unmap state, object
+  quotas and preservation of data under concurrent memory pressure. This does not
+  prove correctness on physical CPUs or cover every possible interleaving.
+
+### Region and shared-object bounds
+
+Shared and huge mappings must still be unmapped/protected whole; the range check
+prevents reference-count splits. Anonymous VMA splits are planned and bounded by
+`MMAP_MAX_REGIONS` before page entries or shared references are changed. If a
+split would exceed the limit, it returns NoMem without changing the old mapping.
+Shared-object open validates the page count before entering the memory
+reclaimer; unlinked objects with live mappings remain charged to the owner's
+eight-object quota. These are exercised by the focused QEMU memory gate.
 
 ## 5. Driver memory after the driver ends
 

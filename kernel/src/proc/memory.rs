@@ -62,7 +62,7 @@ pub(super) fn over_budget(s: &Sched, extra: u64) -> bool {
     let (used, total) = crate::heap::stats();
     let (rused, rtotal) = crate::paging::ram_frames();
     let room = total.saturating_sub(used) + rtotal.saturating_sub(rused) as usize;
-    user_in_use(s) + extra > sysabi::USER_BUDGET_PAGES || room < HEAP_RESERVE + (extra as usize) * 4096
+    user_in_use(s).saturating_add(extra) > sysabi::USER_BUDGET_PAGES || room < HEAP_RESERVE.saturating_add((extra as usize).saturating_mul(4096))
 }
 
 /// The ordinary-user process holding the most memory, where that of a session in the background counts for more
@@ -153,13 +153,13 @@ pub(super) fn make_room(s: &mut Sched, me: u32, extra: u64) -> Room { make_room_
 /// that fills the memory set aside for it is on its way to the disk.
 pub(super) fn make_room_wait(s: &mut Sched, me: u32, extra: u64, may_wait: bool) -> Room {
     if over_budget(s, extra) {
-        let over = (user_in_use(s) + extra).saturating_sub(sysabi::USER_BUDGET_PAGES);
+        let over = user_in_use(s).saturating_add(extra).saturating_sub(sysabi::USER_BUDGET_PAGES);
         reclaim(s, over.max(1) + 32, false);
     }
     if over_budget(s, extra) {
         // Synchronous reclaim from running programs: their pages go to limbo now (the entries are cleared
         // atomically, the frames are kept until every CPU has flushed), so nobody has to be ended for them.
-        let over = (user_in_use(s) + extra).saturating_sub(sysabi::USER_BUDGET_PAGES);
+        let over = user_in_use(s).saturating_add(extra).saturating_sub(sysabi::USER_BUDGET_PAGES);
         let got = reclaim(s, over.max(1) + 32, true);
         SYNC_RECLAIMED.fetch_add(got, Ordering::Relaxed);
         let coming = got > 0 || crate::swap::LIMBO.load(Ordering::Relaxed) > 0 || crate::swap::spill_due(TICKS.load(Ordering::Relaxed));
@@ -276,12 +276,12 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
         sp.read_vec(ptr, len as usize).unwrap_or_default()
     };
     let mut pending: Vec<(u32, u64)> = Vec::new();
-    without_interrupts(|| {
+    let flush_through = without_interrupts(|| {
         let mut lock = SCHED.lock(); let s = &mut *lock;
         for i in 0..MAX {
             // Does the process have other live threads (which may be running on other CPUs)?
             let multi = match s.tasks[i].as_ref() {
-                Some(t) if t.state == State::Grow && !t.taken && t.on == NONE => { let g = t.group; s.tasks.iter().flatten().filter(|o| o.group == g && o.state != State::Dead && !o.idle).count() > 1 }
+                Some(t) if t.state == State::Grow && !t.taken && t.on == NONE => space_has_peer(s, t.group, t.pid),
                 _ => false,
             };
             let Some(t) = s.tasks[i].as_mut() else { continue };
@@ -296,10 +296,12 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                 1 => {
                     let mut freed = 0;
                     if let Some(sp) = t.sp_mut(&mut s.spaces) {
+                        sp.defer = multi;
                         while freed < pages && sp.unmap_user(top + (t.heap - 1 - freed) * 4096) { freed += 1; }
                     }
                     t.heap -= freed;
-                    complete(t, &s.spaces, 0, 0, &[], if freed == pages { 0 } else { Errno::Fault.ret() });
+                    let ret = if freed == pages { 0 } else { Errno::Fault.ret() };
+                    if multi { pending.push((pid, ret)); } else { complete(t, &s.spaces, 0, 0, &[], ret); }
                 }
                 11 => {
                     // msync: copy the mapping now; the file is written after the lock is dropped.
@@ -344,7 +346,7 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                             match t.sp_mut(&mut s.spaces) { Some(sp) => sp.mmap_huge(pages / sysabi::HUGE_PAGES, write), None => Err(Errno::Fault) }
                         } else if flags & sysabi::MAP_SHM != 0 {
                             match crate::shm::attach(obj as u32, uid, pages) {
-                                Ok(frames) => match t.sp_mut(&mut s.spaces) { Some(sp) => sp.mmap_region(pages, write, paging::Kind::Shm(obj as u32), flags & sysabi::MAP_PRIVATE != 0, false, frames, req2.1), None => Err(Errno::Fault) },
+                                Ok(frames) => match t.sp_mut(&mut s.spaces) { Some(sp) => sp.mmap_region(pages, write, paging::Kind::Shm(obj as u32), flags & sysabi::MAP_PRIVATE != 0, false, frames, req2.1), None => { crate::shm::detach(obj as u32); Err(Errno::Fault) } },
                                 Err(e) => Err(e),
                             }
                         } else { match t.sp_mut(&mut s.spaces) { Some(sp) => sp.mmap_region(pages, write, paging::Kind::Anon, false, eager, Vec::new(), req2.1), None => Err(Errno::Fault) } };
@@ -368,6 +370,10 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                 7 | 8 => {
                     let name = t.sp(&s.spaces).map(|sp| user_bytes(sp, req.0, req.1)).unwrap_or_default();
                     let create = svc == 7 && req.3 & sysabi::SHM_CREATE != 0;
+                    // Revalidate snapshotted user data before the reclaimer has any side effects.
+                    if svc == 7 && (req.2 > sysabi::SHM_MAX_PAGES || !crate::shm::valid_name(&name)) {
+                        complete(t, &s.spaces, 0, 0, &[], Errno::Inval.ret()); continue;
+                    }
                     let room = if create { make_room(s, pid, req.2) } else { Room::Ok };
                     let Some(t) = s.tasks[i].as_mut() else { continue };
                     if t.state == State::Dead { continue; }
@@ -399,15 +405,18 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                 }
             }
         }
+        // Close the epoch while holding SCHED. AP faults may reclaim more pages after the lock
+        // is released, but those pages must wait for a later shootdown.
+        (!pending.is_empty()).then(crate::swap::begin_flush)
     });
-    if !pending.is_empty() {
+    if let Some(through) = flush_through {
         // Every CPU drops its cached translations before the frames are freed and the callers go on.
         let flushed = smp::shootdown();
         without_interrupts(|| {
             let mut lock = SCHED.lock(); let s = &mut *lock;
             for (pid, ret) in pending {
                 let Some(t) = find(&mut s.tasks, pid) else { continue };
-                if let Some(sp) = t.sp_mut(&mut s.spaces) { if flushed { sp.flush_later(); sp.finish_limbo(); } sp.defer = false; }
+                if let Some(sp) = t.sp_mut(&mut s.spaces) { if flushed { sp.flush_later(); sp.finish_limbo(through); } sp.defer = false; }
                 if t.state == State::Grow { complete(t, &s.spaces, 0, 0, &[], ret); }
             }
         });
@@ -514,8 +523,8 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                     // exec: the new program's address space and first instruction move into the caller.
                     Ok(pid) if j.kind == 20 => {
                         match exec_into(j.pid, pid, core::mem::take(&mut j.data)) {
-                            true => { crate::serial::write_line(&format!("proc: pid {} now runs {}", j.pid, base)); continue; }
-                            false => Errno::Srch.ret(),
+                            Ok(()) => { crate::serial::write_line(&format!("proc: pid {} now runs {}", j.pid, base)); continue; }
+                            Err(e) => e.ret(),
                         }
                     }
                     Ok(pid) => {
@@ -548,7 +557,7 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                 }
             }
         } else {
-            match make_thread(&j.tname, j.uid, &j.user, j.req, j.group, j.space, j.cr3, j.prio) {
+            match make_thread(j.pid, &j.tname, j.uid, &j.user, j.req, j.group, j.space, j.cr3, j.prio) {
                 Ok(pid) => {
                     without_interrupts(|| if let Some(c) = find(&mut SCHED.lock().tasks, pid) { c.nice = j.nice; });
                     pid as u64
@@ -582,8 +591,9 @@ pub fn serve_swap(swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u8>, ()>) {
     // Pages taken from running processes: wait until every CPU has dropped its translation, then free them.
     if swap::LIMBO.load(Ordering::Relaxed) > 0 {
         // If a CPU does not answer, the pages stay in limbo and the next round tries again.
+        let through = without_interrupts(|| { let _s = SCHED.lock(); swap::begin_flush() });
         if smp::shootdown() {
-            without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; for t in s.tasks.iter_mut().flatten() { if let Some(sp) = t.own_mut(&mut s.spaces) { sp.finish_limbo(); } } swap::LIMBO.store(0, Ordering::Relaxed); });
+            without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; for t in s.tasks.iter_mut().flatten() { if let Some(sp) = t.own_mut(&mut s.spaces) { sp.finish_limbo(through); } } });
         }
     }
     serve_pageins(true, swapper);
@@ -675,10 +685,10 @@ fn pageins_once(swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u8>, ()>) -> bool 
                     }
                     r
                 }
-                (None, Some(sp)) => { sp.lose_page(va); 2 }
+                (None, Some(sp)) => { sp.lose_page(va, c, i); 2 }
                 _ => 2,
             };
-            if r != 0 { t.pagein = 0; }
+            if r != 0 && t.pagein == va { t.pagein = 0; }
             came |= r == 1;
         });
     }
@@ -708,7 +718,7 @@ fn file_pages(pid: u32, va: u64, swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u
     let data = swapper(SwapOp::Part(&w.file, w.off, w.len)).unwrap_or_default();
     if data.len() != w.len {
         crate::serial::write_line(&format!("[warn] mmap: a page of a file pid {} has mapped cannot be read", pid));
-        with(pid, |sp, _| sp.lose_file_page(va));
+        with(pid, |sp, _| sp.lose_file_page(&w));
         done();
         return false;
     }

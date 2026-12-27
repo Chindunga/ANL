@@ -2930,6 +2930,37 @@ def memory_smoke():
             failures.append(f"missing {pat!r}")
 
 
+def smp_memory_smoke():
+    """Focused regression gate for VMA limits, shared-object accounting and SMP heap/TLB ownership."""
+    def require(pat, after=0, t=120):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"SMP memory workflow did not reach {pat!r}")
+        return m
+    disk = "target/smp-memory-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("smp-memory", DISK=disk, SMP="5")
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        for prog, checks in [
+            ("memtest", ["region splits respect the quota", "refused split unmap preserves data", "split regions can still be released"]),
+            ("shmtest", ["overflow-sized object refused before reclaim", "unlinked live objects still count against quota", "quota returned after unmap"]),
+            ("threadmem", ["heap shrink with running threads", "reused frames intact", "no increment lost"]),
+        ]:
+            n = q.mark(); q.run("run " + prog)
+            require(rf"{prog}: done", n, 180)
+            for check in checks:
+                require(rf"{prog}: {re.escape(check)} ok", n)
+            if re.search(rf"{prog}: [^\n]*\bBAD\b", log()[n:]):
+                failures.append(f"smp-memory: {prog} reported a failed check")
+    finally:
+        q.quit()
+
+
 def swap_partition_smoke():
     """A GPT disk with a Linux swap partition: the kernel claims it and disk swap goes there instead of /var/swap."""
     def require(pat, after=0, t=60):
@@ -8574,6 +8605,12 @@ if os.environ.get("ONLY") == "sync-reclaim":
 if os.environ.get("ONLY") == "swap-partition":
     swap_partition_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("SWAP PARTITION SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "smp-memory":
+    smp_memory_smoke()
+    sync_reclaim_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("SMP MEMORY SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "memory":

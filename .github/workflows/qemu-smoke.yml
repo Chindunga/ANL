@@ -179,7 +179,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [uaccess, process, services, iommu, fde, hostile-driver]
+        suite: [uaccess, process, services, iommu, fde, hostile-driver, smp-memory]
     steps:
       - name: Check out source
         uses: actions/checkout@v4

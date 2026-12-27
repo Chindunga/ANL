@@ -24,9 +24,13 @@ static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(
 
 fn same(o: &Obj, uid: u32, name: &[u8]) -> bool { !o.unlinked && o.uid == uid && &o.name[..o.len as usize] == name }
 
+pub fn valid_name(name: &[u8]) -> bool {
+    !name.is_empty() && name.len() <= sysabi::SHM_NAME_MAX as usize && name.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_' || *c == b'.')
+}
+
 /// Opens or creates the object `name` for `uid`. Returns its id.
 pub fn open(uid: u32, name: &[u8], pages: u64, flags: u64) -> Result<u32, Errno> {
-    if name.is_empty() || name.len() > sysabi::SHM_NAME_MAX as usize || !name.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_' || *c == b'.') { return Err(Errno::Inval); }
+    if !valid_name(name) || pages > sysabi::SHM_MAX_PAGES || flags & !(sysabi::SHM_CREATE | sysabi::SHM_EXCL) != 0 { return Err(Errno::Inval); }
     without_interrupts(|| {
         let mut all = OBJECTS.lock();
         if let Some(o) = all.iter().find(|o| same(o, uid, name) || (uid == 0 && !o.unlinked && &o.name[..o.len as usize] == name)) {
@@ -36,7 +40,7 @@ pub fn open(uid: u32, name: &[u8], pages: u64, flags: u64) -> Result<u32, Errno>
         }
         if flags & sysabi::SHM_CREATE == 0 { return Err(Errno::NoEnt); }
         if pages == 0 || pages > sysabi::SHM_MAX_PAGES { return Err(Errno::Inval); }
-        if all.iter().filter(|o| o.file.is_none()).count() >= sysabi::SHM_MAX_OBJECTS || all.iter().filter(|o| o.uid == uid && !o.unlinked).count() >= 8 { return Err(Errno::NoMem); }
+        if all.iter().filter(|o| o.file.is_none()).count() >= sysabi::SHM_MAX_OBJECTS || all.iter().filter(|o| o.uid == uid && o.file.is_none()).count() >= 8 { return Err(Errno::NoMem); }
         let mut frames = Vec::new();
         frames.try_reserve_exact(pages as usize).map_err(|_| Errno::NoMem)?;
         for _ in 0..pages { frames.push(Frame::new().ok_or(Errno::NoMem)?); }
