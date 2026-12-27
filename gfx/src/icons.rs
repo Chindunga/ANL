@@ -39,6 +39,31 @@ pub fn wifi_expressive(cv: &mut Canvas, x: f32, y: f32, s: f32, strength: f32, c
     }
 }
 
+/// Native critically damped spring, with stiffness in s^-2 and unit mass.
+/// Exact solution retains velocity across target changes without numerical integration drift.
+#[derive(Clone, Copy, Debug)]
+pub struct StatusSpring { pub value: f32, pub velocity: f32 }
+impl StatusSpring {
+    pub const fn new(value: f32) -> Self { Self { value, velocity: 0.0 } }
+    pub fn advance(&mut self, target: f32, elapsed_ms: u64, animations: bool) {
+        if !animations || elapsed_ms >= 1000 {
+            *self = Self::new(target);
+            return;
+        }
+        let t = elapsed_ms as f32 * 0.001;
+        let omega = 24.0;
+        let d = self.value - target;
+        let b = self.velocity + omega * d;
+        let decay = libm::expf(-omega * t);
+        self.value = target + (d + b * t) * decay;
+        self.velocity = (self.velocity - omega * b * t) * decay;
+        if (self.value - target).abs() < 0.005 && self.velocity.abs() < 0.05 {
+            *self = Self::new(target);
+        }
+    }
+    pub fn settled(&self, target: f32) -> bool { self.value == target && self.velocity == 0.0 }
+}
+
 /// Finite expressive transition; callers supply elapsed milliseconds and accessibility preference.
 pub fn status_motion(from: f32, to: f32, elapsed_ms: u32, animations: bool) -> f32 {
     if !animations || elapsed_ms >= 240 { return to; }
@@ -282,5 +307,22 @@ mod expressive_status_tests {
         assert_eq!(status_motion(0.0, 3.0, 240, true), 3.0);
         assert_eq!(status_motion(0.0, 3.0, 0, false), 3.0);
         for ms in 0..240 { assert!((0.0..=3.0).contains(&status_motion(3.0, 0.0, ms, true))); }
+    }
+}
+
+#[cfg(test)]
+mod status_spring_tests {
+    use super::StatusSpring;
+    #[test]
+    fn settles_and_preserves_velocity_on_retarget() {
+        let mut s = StatusSpring::new(0.0);
+        s.advance(3.0, 32, true);
+        assert!(s.value > 0.0 && s.value < 3.0 && s.velocity > 0.0);
+        s.advance(0.0, 0, true);
+        assert!(s.velocity > 0.0);
+        for _ in 0..100 { s.advance(0.0, 16, true); }
+        assert!(s.settled(0.0));
+        s.advance(3.0, 0, false);
+        assert!(s.settled(3.0));
     }
 }
