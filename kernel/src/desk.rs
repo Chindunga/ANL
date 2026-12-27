@@ -49,7 +49,10 @@ impl Desk {
 
     /// Shows what the services left for the screen, in order.
     pub(crate) fn deliver(&mut self, con: &mut Console, out: &mut Outbox) {
+        // Never send the new session's output to the departing desktop.
+        if con.switch.is_some() { self.sessions(con); }
         for w in core::mem::take(&mut out.0) {
+            if con.switch.is_some() { self.sessions(con); }
             match w {
                 Word::Print(lines) => { let r = self.screen.print(&lines, con); self.bump(r); }
                 Word::Repaint => self.repaint(),
@@ -59,7 +62,7 @@ impl Desk {
                     // A background session's programs write to their own person's desktop, which shows it on return.
                     let mut lines: Vec<String> = Vec::new();
                     for (uid, l) in all {
-                        if let Some((_, d)) = self.parked.iter_mut().find(|(u, _)| *u == uid) { let _ = d.print(&[l], con); continue; }
+                        if let Some((_, d)) = self.parked.iter_mut().find(|(u, _)| *u == uid) { d.parked_print(&[l], con); continue; }
                         if c.admin || c.uid == uid { lines.push(l); }
                     }
                     let r = self.screen.print(&lines, con);
@@ -197,6 +200,7 @@ impl Desk {
                 for r in reqs.by_ref() { proc::untake(r); }
                 break;
             }
+            if con.switch.is_some() { self.sessions(con); }
             // App windows: served here, where the desktop is.
             if req.data.first() == Some(&sysabi::CALL_SURFACE) && req.token == 0 {
                 let uid = con.s.me.uid;
@@ -223,6 +227,8 @@ impl Desk {
         let ask = con.ui_ask();
         let r = self.screen.tick(arch::idt::TICKS.load(Ordering::Relaxed) * 10, ask, con);
         self.bump(r);
+        // The desktop can authenticate a different user during Tick.
+        if con.switch.is_some() { self.sessions(con); }
         if self.surfaces.tend(&mut self.screen, con) { self.repaint(); }
     }
 
@@ -244,7 +250,7 @@ impl Desk {
             };
             next.carry(self.screen.cursor(), self.screen.zoomed(), con);
             let mut old = core::mem::replace(&mut self.screen, next);
-            old.close(aurora_gfx::App::Player, con);
+            old.park(con);
             self.parked.push((from, old));
             self.screen.resume(con, now_ms, fresh);
             serial::write_line(&format!("session: {} at the screen, {} session(s) in the background ({} KiB heap in use)",

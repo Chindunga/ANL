@@ -147,6 +147,12 @@ impl Remote {
     /// Sends one command and serves the session calls it makes until it is done. None if `desktopd` ended,
     /// broke its control block or stalled (it is ended then).
     fn cmd(&mut self, cmd: Cmd, p: &mut dyn Provider) -> Option<Outcome> {
+        self.command(cmd, p, true)
+    }
+
+    /// Detached commands may update a parked desktop's private memory, but must never use the
+    /// provider (which is bound to the person currently at the screen).
+    fn command(&mut self, cmd: Cmd, p: &mut dyn Provider, permit_calls: bool) -> Option<Outcome> {
         if self.pid == 0 || !proc::alive(self.pid) { self.pid = 0; return None; }
         // The daemon may acknowledge only a size dictated by a trusted display command.
         let init = matches!(&cmd, Cmd::Init { .. });
@@ -182,7 +188,7 @@ impl Remote {
             }
             let Some(c) = read_ctl(self.pid, self.ctl) else { self.kill(); return None };
             if c.call_seq != self.served {
-                if calls >= COMMAND_CALLS_MAX || !ipc::valid_call(c.call_seq, self.served, c.call_len) || !self.serve_call(&c, p) {
+                if calls >= COMMAND_CALLS_MAX || !ipc::valid_call(c.call_seq, self.served, c.call_len) || !self.serve_call(&c, p, permit_calls) {
                     serial::write_line("[warn] desktop: invalid or excessive provider calls");
                     self.kill();
                     return None;
@@ -240,12 +246,17 @@ impl Remote {
     }
 
     /// One session call from `desktopd`, answered by the provider.
-    fn serve_call(&mut self, c: &Ctl, p: &mut dyn Provider) -> bool {
+    fn serve_call(&mut self, c: &Ctl, p: &mut dyn Provider, permit_calls: bool) -> bool {
         let n = c.call_len as usize;
         let mut req = Vec::new();
         if n == 0 || n > ipc::CALL_MAX || req.try_reserve_exact(n).is_err() { return false; }
         req.resize(n, 0u8);
         if !proc::peek(self.pid, c.call_addr, &mut req) { return false; }
+        // A successful fast-user sign-in changes the provider's identity inside this command.
+        // The old desktop is allowed to learn that it is switching, but nothing about the new
+        // session until Desk::sessions has installed that person's own desktop.
+        let switch_query = req.len() == 1 && wire::CALLS.iter().any(|&(id, name)| id == req[0] && name == "switching");
+        if !ipc::provider_call_allowed(permit_calls, p.switching(), switch_query) { return false; }
         let ans = wire::serve(p, &req).unwrap_or_default();
         // An answer that does not fit is not sent at all; the desktop shows the call as failed.
         let ans = if ans.len() > ipc::ANS_MAX { Vec::new() } else { ans };
@@ -361,6 +372,12 @@ impl Screen {
     fn remote(&mut self, cmd: Cmd, p: &mut dyn Provider, fonts: &dyn Fn() -> Fonts) -> Option<Outcome> {
         let Screen::Remote(r, restarts) = self else { return None };
         if let Some(o) = r.cmd(cmd, p) { return Some(o); }
+        // Do not restart the departing desktop with the arriving user's provider: Desk::sessions
+        // is responsible for installing the right desktop. Leave the failed old one stopped.
+        if p.switching() {
+            r.kill();
+            return Some(Outcome { redraw: 2, media: 2, ..Outcome::default() });
+        }
         // The picture spans an extended display too; the new desktop is made at the primary output's size.
         let (w, h, cursor, zoom) = (r.primary.0, r.primary.1, r.cursor, (r.zoom, r.zoom_chosen));
         let n = *restarts + 1;
@@ -408,6 +425,24 @@ impl Screen {
         if lines.is_empty() { return Redraw::None; }
         match self { Screen::Local(d) => d.print(lines), _ => self.go(Cmd::Print(lines.to_vec()), p).map_or(Redraw::None, |o| redraw_of(o.redraw)) }
     }
+    /// A background user's program can still write to that user's terminal. This command never
+    /// restarts a failed parked daemon or gives it access to the foreground user's provider.
+    pub fn parked_print(&mut self, lines: &[String], p: &mut dyn Provider) {
+        if lines.is_empty() { return; }
+        match self {
+            Screen::Local(d) => { d.print(lines); }
+            Screen::Remote(r, _) => { let _ = r.command(Cmd::Print(lines.to_vec()), p, false); }
+        }
+    }
+
+    /// The old desktop is being detached: its Player may close without any session RPC.
+    pub fn park(&mut self, p: &mut dyn Provider) {
+        match self {
+            Screen::Local(d) => d.close(App::Player),
+            Screen::Remote(r, _) => { let _ = r.command(Cmd::Close(App::Player), p, false); }
+        }
+    }
+
     pub fn shell_effects(&mut self, fx: Vec<Effect>, p: &mut dyn Provider) -> Redraw {
         match self { Screen::Local(d) => d.shell_effects(fx, p), _ => self.go(Cmd::ShellEffects(fx), p).map_or(Redraw::None, |o| redraw_of(o.redraw)) }
     }
@@ -595,7 +630,7 @@ impl Screen {
         match self { Screen::Local(d) => core::mem::take(&mut d.media_requests), Screen::Remote(r, _) => core::mem::take(&mut r.media_requests) }
     }
     /// The `desktopd` process (None while the desktop runs in the kernel, which takes no program windows).
-    pub fn desktop_pid(&self) -> Option<u32> { match self { Screen::Remote(r, _) => Some(r.pid), Screen::Local(_) => None } }
+    pub fn desktop_pid(&self) -> Option<u32> { match self { Screen::Remote(r, _) if r.pid != 0 => Some(r.pid), _ => None } }
     /// A window for surface `id`: where its pixels go in `desktopd` (0 or None: refused).
     pub fn surface_new(&mut self, id: u32, w: u32, h: u32, title: &str, p: &mut dyn Provider) -> Option<u64> {
         if matches!(self, Screen::Local(_)) { return None; }

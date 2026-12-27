@@ -90,6 +90,12 @@ pub fn valid_call(seq: u32, served: u32, len: u32) -> bool {
     seq == served.wrapping_add(1) && len != 0 && len as usize <= CALL_MAX
 }
 
+/// Detached desktops can never use the provider. During the handover following a successful
+/// sign-in, the old desktop may only query whether it needs to yield to the new session.
+pub fn provider_call_allowed(attached: bool, switching: bool, switch_query: bool) -> bool {
+    attached && (!switching || switch_query)
+}
+
 /// Validate the desktop's claimed back-buffer geometry before allocating or copying.
 /// Only Init may establish the initial dimensions; later changes must be authorized
 /// by a kernel-issued output command (a refused layout may keep the original size).
@@ -112,6 +118,14 @@ mod tests {
         assert!(!valid_call(2, 0, 8));
         assert!(!valid_call(1, 0, 0));
         assert!(!valid_call(1, 0, CALL_MAX as u32 + 1));
+    }
+    #[test]
+    fn provider_calls_are_bound_to_the_attached_session() {
+        assert!(provider_call_allowed(true, false, false));
+        assert!(provider_call_allowed(true, true, true));
+        assert!(!provider_call_allowed(true, true, false));
+        assert!(!provider_call_allowed(false, false, false));
+        assert!(!provider_call_allowed(false, true, true));
     }
     #[test]
     fn desktop_geometry_cannot_change_without_permission() {
