@@ -51,8 +51,29 @@ pub fn wait_expired(elapsed_ticks: u64, elapsed_cycles: u64, cycles_per_us: u64,
         else { polls >= 1 << 22 }
 }
 
+/// An offset into an untrusted address range must not wrap or leave the permitted
+/// window. Validate the base too: a hostile offset cannot turn a kernel address
+/// into a user address. The returned start and its entire length are in bounds.
+pub fn checked_span(base: u64, offset: u64, len: u64, low: u64, high: u64) -> Option<u64> {
+    if !(low..high).contains(&base) { return None; }
+    let start = base.checked_add(offset)?;
+    (start < high && start.checked_add(len).is_some_and(|end| end <= high)).then_some(start)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn service_buffers_cannot_wrap_or_cross_the_user_window() {
+        let (lo, hi) = (0x4000, 0x8000);
+        assert_eq!(checked_span(lo, 8, 4, lo, hi), Some(lo + 8));
+        assert_eq!(checked_span(hi - 4, 0, 4, lo, hi), Some(hi - 4));
+        assert_eq!(checked_span(hi - 4, 0, 5, lo, hi), None);
+        assert_eq!(checked_span(lo, hi - lo, 0, lo, hi), None);
+        assert_eq!(checked_span(0, lo, 4, lo, hi), None);
+        assert_eq!(checked_span(u64::MAX, lo + 1, 4, lo, hi), None);
+        assert_eq!(checked_span(lo, u64::MAX, 4, lo, hi), None);
+        assert_eq!(checked_span(lo, 0, u64::MAX, lo, hi), None);
+    }
     use super::*;
     #[test]
     fn synthetic_legacy_addresses_never_reach_pci() {

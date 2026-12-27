@@ -196,7 +196,7 @@ pub fn check_setting(key: &str, value: u64) -> Result<&'static str, String> {
 
 impl Port {
     // (Addresses powerd names may be any number: added up wrapping, and looked up before use.)
-    fn put(&self, off: usize, bytes: &[u8]) -> bool { proc::poke(self.pid, self.ctl.wrapping_add(off as u64), bytes) }
+    fn put(&self, off: usize, bytes: &[u8]) -> bool { proc::poke_at(self.pid, self.ctl, off as u64, bytes) }
     fn wake(&self) { proc::kernel_send(self.pid, &[ipc::MSG_WAKE]); }
 
     /// Adds an event to `powerd`'s ring; false when the ring is full.
@@ -206,7 +206,7 @@ impl Port {
         if self.ev_wr.wrapping_sub(c.ev_rd) >= ipc::SLOTS as u32 { return false; }
         // SAFETY: `Event` is `repr(C)` integers without padding, and `transmute` checks the size.
         let raw: [u8; ipc::EVENT_BYTES] = unsafe { core::mem::transmute(e) };
-        if !proc::poke(self.pid, c.ev_addr.wrapping_add(((self.ev_wr as usize % ipc::SLOTS) * ipc::EVENT_BYTES) as u64), &raw) { return false; }
+        if !proc::poke_at(self.pid, c.ev_addr, ((self.ev_wr as usize % ipc::SLOTS) * ipc::EVENT_BYTES) as u64, &raw) { return false; }
         core::sync::atomic::fence(Ordering::SeqCst);
         self.ev_wr = self.ev_wr.wrapping_add(1);
         self.put(offset_of!(Ctl, ev_wr), &self.ev_wr.to_le_bytes())
@@ -561,7 +561,7 @@ pub fn poll(s: &mut Sess, last_input_ms: u64) -> Option<Plan> {
     if n > ipc::SLOTS as u32 { p.lost("broke its answer ring"); return None; }
     for _ in 0..n {
         let mut raw = [0u8; ipc::OUT_BYTES];
-        if !proc::peek(p.pid, c.out_addr.wrapping_add(((p.out_rd as usize % ipc::SLOTS) * ipc::OUT_BYTES) as u64), &mut raw) { p.lost("unmapped its answer ring"); return None; }
+        if !proc::peek_at(p.pid, c.out_addr, ((p.out_rd as usize % ipc::SLOTS) * ipc::OUT_BYTES) as u64, &mut raw) { p.lost("unmapped its answer ring"); return None; }
         p.out_rd = p.out_rd.wrapping_add(1);
         let o: Out = proc::plain(&raw);
         let Some(order) = Order::read(&o, p.version) else { continue };

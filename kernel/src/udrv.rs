@@ -954,7 +954,14 @@ impl Drivers {
                 }
             }
         }
-        d.dev.enable();
+        // Controllers that can inherit a running schedule after a previous
+        // instance died must not master the bus until their new driver resets
+        // them and publishes valid DMA addresses.
+        let class = (d.dev.class, d.dev.subclass, d.dev.prog_if);
+        if matches!(class, (0x04, 0x03, _) | (0x0C, 0x03, 0x00)) {
+            let decode = if class.0 == 0x04 { 2 } else { 1 };
+            d.dev.write(0x04, (d.dev.read(0x04) & 0xFFFF & !4) | decode | 0x400);
+        } else { d.dev.enable(); }
         let bars = d.dev.bars();
         let irqs = crate::uirq::arm(pid, &d.dev, &bars);
         crate::serial::write_line(&format!("[ ok ] drivers: {} ({}) interrupt: {}", d.dev.slot(), d.entry.name,

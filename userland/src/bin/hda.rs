@@ -31,6 +31,7 @@ entry!(main);
 const GCAP: u64 = 0x00;
 const GCTL: u64 = 0x08;
 const STATESTS: u64 = 0x0E;
+const INTCTL: u64 = 0x20;
 const DPLBASE: u64 = 0x70;
 const DPUBASE: u64 = 0x74;
 const CORBLBASE: u64 = 0x40;
@@ -98,14 +99,34 @@ impl Hda {
     /// The first input stream's descriptor.
     fn cap_sd(&self) -> u64 { self.base + 0x80 }
 
+    /// Stop every implemented DMA engine before acknowledging suspend or changing
+    /// the link and ring addresses. PCI mastering stays disabled through reset.
+    fn quiesce(&self) -> bool {
+        let b = self.base;
+        let mut stopped = true;
+        if rd32(b + GCTL) & 1 != 0 {
+            wr32(b + INTCTL, 0);
+            let bi = u64::from((rd16(b + GCAP) >> 3) & 0x1F);
+            let count = (self.iss + self.oss + bi).min(30);
+            for n in 0..count {
+                let sd = b + 0x80 + n * 0x20;
+                wr8(sd, rd8(sd) & !2);
+            }
+            stopped &= wait(100, || (0..count).all(|n| rd8(b + 0x80 + n * 0x20) & 2 == 0));
+            wr8(b + CORBCTL, 0);
+            wr8(b + RIRBCTL, 0);
+            stopped &= wait(100, || rd8(b + CORBCTL) & 2 == 0 && rd8(b + RIRBCTL) & 2 == 0);
+            wr32(b + DPLBASE, 0);
+        }
+        let cmd = drv::cfg_read(0x04);
+        let off = drv::cfg_write(0x04, cmd & 0xFFFF & !4) && drv::cfg_read(0x04) & 4 == 0;
+        stopped && off
+    }
+
     /// Controller reset: CRST low, then high; codecs announce themselves in STATESTS. Returns the codec mask.
     fn reset(&mut self) -> Option<u16> {
         let b = self.base;
-        // Stop all old controller DMA before reprogramming addresses. In particular a
-        // replacement driver may inherit running capture and position-buffer DMA.
-        wr8(b + CORBCTL, 0);
-        wr8(b + RIRBCTL, 0);
-        wr32(b + DPLBASE, 0);
+        if !self.quiesce() { return None; }
         wr16(b + STATESTS, rd16(b + STATESTS));
         wr32(b + GCTL, rd32(b + GCTL) & !1);
         if !wait(100, || rd32(b + GCTL) & 1 == 0) { return None; }
@@ -138,9 +159,15 @@ impl Hda {
         wait(5, || rd16(b + CORBRP) & 0x8000 == 0);
         wr16(b + CORBWP, 0);
         wr16(b + RIRBWP, 0x8000);
-        wr16(b + RINTCNT, 0xFF);
+        // Ask for a response-status bit per verb and acknowledge it after reading.
+        // DMA-only RIRB mode leaves QEMU's internal response counter full after
+        // repeated setup/codec commands, preventing further CORB progress.
+        // INTCTL remains zero so this is still a polled driver.
+        wr16(b + RINTCNT, 1);
+        wr8(b + RIRBSTS, 0x05);
         self.rirb_rp = 0;
-        wr8(b + CORBCTL, 2); wr8(b + RIRBCTL, 2);
+        wr8(b + RIRBCTL, 3);
+        wr8(b + CORBCTL, 2);
         // The controller writes each stream's position into the mailbox (bit 0 enables it).
         let pos = self.mb_p + POSITION_AT as u64;
         wr32(b + DPUBASE, (pos >> 32) as u32);
@@ -162,9 +189,13 @@ impl Hda {
             return None;
         }
         self.rirb_rp = rd16(b + RIRBWP) & 0xFF;
-        let resp = rd32(self.rirb.va + self.rirb_rp as u64 * 8);
-        wr8(b + RIRBSTS, 0x05); // acknowledge (QEMU pauses the CORB once RINTCNT responses are pending)
-        Some(resp)
+        fence(SeqCst);
+        let addr = self.rirb.va + self.rirb_rp as u64 * 8;
+        let resp = rd32(addr);
+        let ex = rd32(addr + 4);
+        wr8(b + RIRBSTS, 0x05); // acknowledge and allow the next CORB command
+        // Do not treat unsolicited events or another codec's reply as this verb's result.
+        (ex & 0x1F == u32::from(self.codec)).then_some(resp)
     }
     fn param(&mut self, nid: u8, p: u8) -> u32 { self.verb(nid, 0xF00 << 8 | p as u32).unwrap_or(0) }
 
@@ -419,6 +450,11 @@ impl Hda {
         if self.oss == 0 { let _ = writeln!(self.log, "controller has no output stream"); return false; }
         let Some(codecs) = self.reset() else { let _ = writeln!(self.log, "controller reset failed"); return false };
         self.rings();
+        fence(SeqCst);
+        let cmd = drv::cfg_read(0x04);
+        if !drv::cfg_write(0x04, (cmd & 0xFFFF) | 0x06 | 0x400) || drv::cfg_read(0x04) & 4 == 0 {
+            let _ = writeln!(self.log, "controller bus mastering could not be enabled"); return false;
+        }
         let (maj, min, oss, iss) = (rd8(self.base + 0x03), rd8(self.base + 0x02), self.oss, self.iss);
         let _ = writeln!(self.log, "HDA {}.{}: {} output / {} input streams, codec mask {:#06b}", maj, min, oss, iss, codecs);
         // A controller may not re-announce a still-present codec after driver replacement.
@@ -503,6 +539,11 @@ fn main() -> i32 {
         codec: 0, vendor: 0, dac: 0, pin: 0, pin_kind: PIN_NONE, mb, mb_p, log: Log { at: mb + LOG_AT as u64, len: 0 } };
     let m = |o: usize| mb + o as u64;
     let up = h.init();
+    // Report setup failures even if no kernel recording request reaches the new instance.
+    let log = unsafe { core::slice::from_raw_parts((mb + LOG_AT as u64) as *const u8, h.log.len) };
+    if let Ok(text) = core::str::from_utf8(log) {
+        for line in text.lines() { Line::new().s("hda: ").s(line).say(); }
+    }
     h.publish();
     let mut epoch = rd32(m(O_EPOCH));
     wr32(m(O_ACK), epoch);
@@ -513,18 +554,26 @@ fn main() -> i32 {
     let (mut idle, mut loops) = (0u32, 0u32);
     drv::pm_take();
     loop {
-        // A suspend stops the streams with the controller reset that follows; nothing plays across a sleep.
-        let pm = drv::pm_check(|| wr32(m(O_READY), 0));
+        // Confirm that DMA ended before allowing sleep, not just that the mailbox is inactive.
+        let pm = match drv::pm_poll() {
+            Some((sysabi::DRV_PM_SUSPEND, seq)) => {
+                wr32(m(O_READY), 0);
+                drv::pm_answer(seq, h.quiesce());
+                Some(drv::pm_wait_resume())
+            }
+            Some((_, seq)) => Some(seq),
+            None => None,
+        };
         let e = rd32(m(O_EPOCH));
         if e != epoch || pm.is_some() {
             epoch = e;
             wr32(m(O_READY), 0);
-            h.init();
+            let up = h.init();
             h.publish();
             wr32(m(O_ACK), e);
             fence(SeqCst);
             wr32(m(O_READY), 1);
-            if let Some(s) = pm { drv::pm_answer(s, true); }
+            if let Some(s) = pm { drv::pm_answer(s, up || h.adc != 0); }
         }
         let seq = rd32(m(O_SEQ));
         let mut work = false;

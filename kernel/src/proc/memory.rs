@@ -818,18 +818,33 @@ fn file_pages(pid: u32, va: u64, swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u
 /// so other CPUs are not kept from scheduling (and this one from its interrupts) for the whole copy.
 pub(super) const COPY_CHUNK: usize = 64 * 1024;
 
+/// Arithmetic validation for a daemon-published address. Actual page permissions
+/// and presence are still checked under the scheduler lock during each copy.
+pub fn user_span(base: u64, offset: u64, len: u64) -> Option<u64> {
+    crate::driver_guard::checked_span(base, offset, len, paging::USER_BASE, paging::USER_END)
+}
+
+pub fn peek_at(pid: u32, base: u64, offset: u64, out: &mut [u8]) -> bool {
+    user_span(base, offset, out.len() as u64).is_some_and(|addr| peek(pid, addr, out))
+}
+
+pub fn poke_at(pid: u32, base: u64, offset: u64, data: &[u8]) -> bool {
+    user_span(base, offset, data.len() as u64).is_some_and(|addr| poke(pid, addr, data))
+}
+
 /// Copies `out.len()` bytes at `addr` out of process `pid`'s memory, a page at a time. False if the
 /// process is gone or a page is not mapped.
 pub fn peek(pid: u32, addr: u64, out: &mut [u8]) -> bool {
-    let mut done = 0;
+    if !out.is_empty() && user_span(addr, 0, out.len() as u64).is_none() { return false; }
+    let mut done = 0usize;
     while done < out.len() {
-        let end = (done + COPY_CHUNK).min(out.len());
+        let end = done.saturating_add(COPY_CHUNK).min(out.len());
         let ok = without_interrupts(|| {
             let mut lock = SCHED.lock(); let s = &mut *lock;
             let Some(t) = find(&mut s.tasks, pid) else { return false };
             if t.state == State::Dead { return false; }
             let Some(sp) = t.sp(&s.spaces) else { return false };
-            sp.read_all(addr.wrapping_add(done as u64), &mut out[done..end])
+            sp.read_all(addr + done as u64, &mut out[done..end])
         });
         if !ok { return false; }
         done = end;
@@ -839,15 +854,16 @@ pub fn peek(pid: u32, addr: u64, out: &mut [u8]) -> bool {
 
 /// Copies `data` into process `pid`'s memory at `addr`, a page at a time; every page must be mapped writable.
 pub fn poke(pid: u32, addr: u64, data: &[u8]) -> bool {
-    let mut done = 0;
+    if !data.is_empty() && user_span(addr, 0, data.len() as u64).is_none() { return false; }
+    let mut done = 0usize;
     while done < data.len() {
-        let end = (done + COPY_CHUNK).min(data.len());
+        let end = done.saturating_add(COPY_CHUNK).min(data.len());
         let ok = without_interrupts(|| {
             let mut lock = SCHED.lock(); let s = &mut *lock;
             let Some(t) = find(&mut s.tasks, pid) else { return false };
             if t.state == State::Dead { return false; }
             let Some(sp) = t.sp(&s.spaces) else { return false };
-            sp.write_all(addr.wrapping_add(done as u64), &data[done..end])
+            sp.write_all(addr + done as u64, &data[done..end])
         });
         if !ok { return false; }
         done = end;
@@ -858,16 +874,16 @@ pub fn poke(pid: u32, addr: u64, data: &[u8]) -> bool {
 /// Copies `len` bytes from process `from`'s memory at `src` straight into process `to`'s at `dst` (one copy,
 /// no kernel buffer). Every source page must be mapped, every destination page mapped writable.
 pub fn transfer(from: u32, src: u64, to: u32, dst: u64, len: usize) -> bool {
-    if from == to { return false; }
-    let mut done = 0;
+    if from == to || (len != 0 && (user_span(src, 0, len as u64).is_none() || user_span(dst, 0, len as u64).is_none())) { return false; }
+    let mut done = 0usize;
     while done < len {
-        let end = (done + COPY_CHUNK).min(len);
+        let end = done.saturating_add(COPY_CHUNK).min(len);
         let ok = without_interrupts(|| {
             let mut lock = SCHED.lock(); let s = &mut *lock;
             let Some(from) = find(&mut s.tasks, from).filter(|t| t.state != State::Dead).and_then(|t| t.sp(&s.spaces)) else { return false };
             let Some(to) = find(&mut s.tasks, to).filter(|t| t.state != State::Dead).and_then(|t| t.sp(&s.spaces)) else { return false };
             while done < end {
-                let n = from.copy_page_to(src.wrapping_add(done as u64), to, dst.wrapping_add(done as u64), end - done);
+                let n = from.copy_page_to(src + done as u64, to, dst + done as u64, end - done);
                 if n == 0 { return false; }
                 done += n;
             }

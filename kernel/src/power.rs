@@ -349,7 +349,12 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     }
     // Before the devices' own accesses and interrupts, which go through its tables.
     if crate::iommu::resume() {
-        for (d, regs) in s.host.hw.pci.iter().zip(saved.iter()) { d.write(0x04, regs[1] & 0xFFFF); }
+        for (d, regs) in s.host.hw.pci.iter().zip(saved.iter()) {
+            // UHCI and HDA drivers own bus-master enable once their DMA schedules
+            // and stream addresses are valid again after platform reset.
+            let hold = if matches!((d.class, d.subclass, d.prog_if), (0x0C, 0x03, 0x00) | (0x04, 0x03, _)) { 4 } else { 0 };
+            d.write(0x04, regs[1] & 0xFFFF & !hold);
+        }
     }
     let sts = in16(evt);
     out16(evt, 0xFFFF);

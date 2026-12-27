@@ -138,17 +138,17 @@ impl Decoder {
         });
         d.ctl = ctl;
         let c = d.look().ok_or_else(|| String::from("the decoder did not answer"))?;
-        if c.state != ipc::STATE_BUFFER || c.file_cap != size { return Err(String::from("the decoder made no room for the file")); }
+        if c.state != ipc::STATE_BUFFER || c.file_cap != size || proc::user_span(c.file_addr, 0, size).is_none() { return Err(String::from("the decoder made no room for the file")); }
         d.file_at = c.file_addr;
         Ok(d)
     }
     /// The control block, while it runs.
     pub fn look(&self) -> Option<Ctl> { if self.ctl != 0 && !self.over && proc::alive(self.pid) { read_ctl(self.pid, self.ctl) } else { None } }
     pub fn fill(&self, off: usize, part: &[u8]) -> bool {
-        off.checked_add(part.len()).is_some_and(|end| end as u64 <= self.size) && proc::poke(self.pid, self.file_at + off as u64, part)
+        off.checked_add(part.len()).is_some_and(|end| end as u64 <= self.size) && proc::poke_at(self.pid, self.file_at, off as u64, part)
     }
     pub fn go(&self) { proc::kernel_send(self.pid, &[ipc::MSG_GO]); }
-    fn put(&self, off: usize, bytes: &[u8]) -> bool { !self.over && proc::poke(self.pid, self.ctl.wrapping_add(off as u64), bytes) }
+    fn put(&self, off: usize, bytes: &[u8]) -> bool { !self.over && proc::poke_at(self.pid, self.ctl, off as u64, bytes) }
     pub fn end(&mut self) {
         if !self.over && proc::alive(self.pid) { let _ = proc::end(self.pid, 0, true); }
         self.over = true;
@@ -380,7 +380,7 @@ impl Playback {
         while got < data.len() {
             let at = (self.ring_rd + got as u64) % ipc::RING_BYTES;
             let n = (data.len() - got).min((ipc::RING_BYTES - at) as usize);
-            if !proc::peek(self.dec.pid, ring + at, &mut data[got..got + n]) {
+            if !proc::peek_at(self.dec.pid, ring, at, &mut data[got..got + n]) {
                 if self.sound_notes < 4 {
                     self.sound_notes += 1;
                     self.log.push(format!("[warn] player: could not read the decoder's sound ring at {:#x}+{:#x}; trying again", ring, at));

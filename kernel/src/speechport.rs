@@ -94,11 +94,11 @@ pub fn pid() -> u32 { PORT.lock().pid }
 /// Reads a u32 or u64 field of the control block.
 fn get32(pid: u32, ctl: u64, off: usize) -> Option<u32> {
     let mut b = [0u8; 4];
-    proc::peek(pid, ctl + off as u64, &mut b).then(|| u32::from_le_bytes(b))
+    proc::peek_at(pid, ctl, off as u64, &mut b).then(|| u32::from_le_bytes(b))
 }
 fn get64(pid: u32, ctl: u64, off: usize) -> Option<u64> {
     let mut b = [0u8; 8];
-    proc::peek(pid, ctl + off as u64, &mut b).then(|| u64::from_le_bytes(b))
+    proc::peek_at(pid, ctl, off as u64, &mut b).then(|| u64::from_le_bytes(b))
 }
 
 /// Sends the start message and waits for the control block. Called without the `PORT` lock (the wait dozes).
@@ -116,7 +116,8 @@ fn handshake(pid: u32) -> Result<(u64, u64), String> {
     if ctl == 0 { return Err(String::from("it did not answer")); }
     let ok = get32(pid, ctl, offset_of!(ipc::Ctl, magic)) == Some(ipc::MAGIC) && get32(pid, ctl, offset_of!(ipc::Ctl, version)) == Some(ipc::VERSION);
     let ring = get64(pid, ctl, offset_of!(ipc::Ctl, ring_addr)).unwrap_or(0);
-    if !ok || ring == 0 { return Err(String::from("its control block is not valid")); }
+    if !ok || proc::user_span(ctl, 0, core::mem::size_of::<ipc::Ctl>() as u64).is_none()
+        || proc::user_span(ring, 0, ipc::RING_BYTES as u64).is_none() { return Err(String::from("its control block or buffer is not valid")); }
     Ok((ctl, ring))
 }
 
@@ -191,7 +192,7 @@ fn move_sound(p: &mut Port, hda: Option<&mut Hda>, player: bool) {
     let (pid, ctl) = (p.pid, p.ctl);
     let (Some(wr), Some(seq), Some(at), Some(idle)) = (get64(pid, ctl, offset_of!(ipc::Ctl, ring_wr)), get32(pid, ctl, offset_of!(ipc::Ctl, say_seq)),
         get64(pid, ctl, offset_of!(ipc::Ctl, say_at)), get32(pid, ctl, offset_of!(ipc::Ctl, idle))) else { return };
-    let Some(h) = hda else { p.rd = wr; let rd = p.rd; let _ = proc::poke(pid, ctl + offset_of!(ipc::Ctl, ring_rd) as u64, &rd.to_le_bytes()); return };
+    let Some(h) = hda else { p.rd = wr; let rd = p.rd; let _ = proc::poke_at(pid, ctl, offset_of!(ipc::Ctl, ring_rd) as u64, &rd.to_le_bytes()); return };
     // The Player holds the card: speech waits, and what was queued is dropped.
     if player {
         if wr != p.rd || !p.found {
@@ -200,7 +201,7 @@ fn move_sound(p: &mut Port, hda: Option<&mut Hda>, player: bool) {
             p.found = true;
             p.rd = wr;
             let rd = p.rd;
-            let _ = proc::poke(pid, ctl + offset_of!(ipc::Ctl, ring_rd) as u64, &rd.to_le_bytes());
+            let _ = proc::poke_at(pid, ctl, offset_of!(ipc::Ctl, ring_rd) as u64, &rd.to_le_bytes());
         }
         // Speech on the card when the Player opened: stopped (and rewound) before the Player's sound goes in.
         if p.playing { h.stop(); p.playing = false; p.tail = 0; }
@@ -226,7 +227,7 @@ fn move_sound(p: &mut Port, hda: Option<&mut Hda>, player: bool) {
         while got < data.len() {
             let off = (p.rd + got as u64) % ipc::RING_BYTES;
             let n = (data.len() - got).min((ipc::RING_BYTES - off) as usize);
-            if !proc::peek(pid, p.ring + off, &mut data[got..got + n]) { break; }
+            if !proc::peek_at(pid, p.ring, off, &mut data[got..got + n]) { break; }
             got += n;
         }
         let got = got / 4096 * 4096;
@@ -260,6 +261,6 @@ fn move_sound(p: &mut Port, hda: Option<&mut Hda>, player: bool) {
         }
     }
     let rd = p.rd;
-    let _ = proc::poke(pid, ctl + offset_of!(ipc::Ctl, ring_rd) as u64, &rd.to_le_bytes());
+    let _ = proc::poke_at(pid, ctl, offset_of!(ipc::Ctl, ring_rd) as u64, &rd.to_le_bytes());
     if moved > 0 { let _ = proc::kernel_send(pid, &[ipc::MSG_WAKE]); }
 }

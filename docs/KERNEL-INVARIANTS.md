@@ -576,3 +576,12 @@ stall meanwhile, because the kernel task waits for its disk by spinning.
 - Host tests check ticket identity; `chantest` exercises a full receiver table,
   retry with intact capabilities and moving a handle while a peer thread waits.
   The tests do not exhaust all possible scheduler interleavings.
+
+### Daemon-published IPC buffers
+Kernel brokers must use `proc::peek_at`/`poke_at` for daemon-published bases
+plus offsets. These check both the base and complete span against the private
+user address window before computing the effective address; individual pages
+are then checked under the scheduler lock. The bulk `peek`, `poke` and
+`transfer` helpers also reject an out-of-window whole span up front. This
+does not make a malicious daemon trustworthy: protocol length, content,
+sequence and authorization checks remain the broker's responsibility.

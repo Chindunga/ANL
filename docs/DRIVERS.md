@@ -799,3 +799,20 @@ reported, not acted on (no throttling when it is lost).
 **SFP and SFP+ transceivers** are not supported. A transceiver's presence and identity (SFF-8472 EEPROM at
 I2C addresses A0h and A2h) are read by the network card it plugs into. None of Aurora's network drivers
 (e1000, RTL8139, virtio-net) drives a card with SFP cages, and QEMU emulates none.
+
+### HDA command-ring recovery and UHCI resume
+HDA halts stream DMA and both codec-command rings before acknowledging
+suspend, and PCI mastering stays disabled until reset and the new DMA
+addresses are programmed. The polled RIRB enables per-response status
+and acknowledges each reply; global controller interrupts remain off.
+This prevents response-credit exhaustion across repeated codec operations
+and lets a replacement driver initialise without using the previous
+instance's DMA addresses. Responses from other codecs or unsolicited
+events are not accepted as solicited command results.
+
+UHCI joins the driver power contract. It disables interrupts, halts the
+controller and turns off bus mastering before acknowledging suspend.
+The kernel does not set its PCI master bit during S3 restore: the driver
+sets it only after restoring the frame list and queue heads. A failure to
+halt or disable mastering is an incomplete handshake, not permission to
+sleep.

@@ -92,13 +92,13 @@ pub fn pid() -> u32 { PORT.lock().pid }
 
 fn get32(pid: u32, ctl: u64, off: usize) -> Option<u32> {
     let mut b = [0u8; 4];
-    proc::peek(pid, ctl + off as u64, &mut b).then(|| u32::from_le_bytes(b))
+    proc::peek_at(pid, ctl, off as u64, &mut b).then(|| u32::from_le_bytes(b))
 }
 fn get64(pid: u32, ctl: u64, off: usize) -> Option<u64> {
     let mut b = [0u8; 8];
-    proc::peek(pid, ctl + off as u64, &mut b).then(|| u64::from_le_bytes(b))
+    proc::peek_at(pid, ctl, off as u64, &mut b).then(|| u64::from_le_bytes(b))
 }
-fn put32(pid: u32, ctl: u64, off: usize, v: u32) -> bool { proc::poke(pid, ctl + off as u64, &v.to_le_bytes()) }
+fn put32(pid: u32, ctl: u64, off: usize, v: u32) -> bool { proc::poke_at(pid, ctl, off as u64, &v.to_le_bytes()) }
 
 /// Sends the start message and waits for the control block. Called without the `PORT` lock (the wait dozes).
 fn handshake(pid: u32) -> Result<(u64, u64), String> {
@@ -115,7 +115,8 @@ fn handshake(pid: u32) -> Result<(u64, u64), String> {
     if ctl == 0 { return Err(String::from("it did not answer")); }
     let ok = get32(pid, ctl, offset_of!(ipc::Ctl, magic)) == Some(ipc::MAGIC) && get32(pid, ctl, offset_of!(ipc::Ctl, version)) == Some(ipc::VERSION);
     let buf = get64(pid, ctl, offset_of!(ipc::Ctl, buf_addr)).unwrap_or(0);
-    if !ok || buf == 0 { return Err(String::from("its control block is not valid")); }
+    if !ok || proc::user_span(ctl, 0, core::mem::size_of::<ipc::Ctl>() as u64).is_none()
+        || proc::user_span(buf, 0, ipc::BUF_BYTES as u64).is_none() { return Err(String::from("its control block or buffer is not valid")); }
     Ok((ctl, buf))
 }
 
@@ -212,7 +213,7 @@ pub fn poll() {
                 && put32(pid, ctl, offset_of!(ipc::Ctl, post_kind), post.kind)
                 && put32(pid, ctl, offset_of!(ipc::Ctl, post_len), post.doc.len() as u32)
                 && put32(pid, ctl, offset_of!(ipc::Ctl, post_text_len), post.text.len() as u32)
-                && proc::poke(pid, ctl + offset_of!(ipc::Ctl, post_text) as u64, post.text.as_bytes());
+                && proc::poke_at(pid, ctl, offset_of!(ipc::Ctl, post_text) as u64, post.text.as_bytes());
             core::sync::atomic::fence(Ordering::SeqCst);
             if ok && put32(pid, ctl, offset_of!(ipc::Ctl, post_seq), post.seq) {
                 if let Some(mut p) = same() { p.written = post.seq; }
@@ -226,7 +227,7 @@ pub fn poll() {
     if new != gen {
         let n = (get32(pid, ctl, offset_of!(ipc::Ctl, status_len)).unwrap_or(0) as usize).min(ipc::STATUS_BYTES);
         let mut b = alloc::vec![0u8; n];
-        if proc::peek(pid, ctl + offset_of!(ipc::Ctl, status) as u64, &mut b) {
+        if proc::peek_at(pid, ctl, offset_of!(ipc::Ctl, status) as u64, &mut b) {
             // Printable text only: it comes from a process.
             let text = b.iter().map(|&c| if c == b'\n' || (0x20..0x7F).contains(&c) { c as char } else { '?' }).collect();
             if let Some(mut p) = same() { p.status = text; p.gen = new; p.settle(); }

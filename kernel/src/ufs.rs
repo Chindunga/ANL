@@ -163,7 +163,7 @@ impl<S: Sectors> RemoteVolume<S> {
     }
 
     /// (Not `put`: a volume has a method of that name.)
-    fn set(&self, off: usize, bytes: &[u8]) -> bool { proc::poke(self.pid, self.ctl.wrapping_add(off as u64), bytes) }
+    fn set(&self, off: usize, bytes: &[u8]) -> bool { proc::poke_at(self.pid, self.ctl, off as u64, bytes) }
     fn wake(&self) { proc::kernel_send(self.pid, &[ipc::MSG_WAKE]); }
 
     /// One sector transfer `fsd` asked for, checked against the partition.
