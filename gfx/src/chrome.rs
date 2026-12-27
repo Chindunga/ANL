@@ -333,7 +333,7 @@ pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
     rx -= 36.0;
     icons::battery(cv, rx - 22.0, cy - 6.0, 22.0, 12.0, 0.82, ON_GLASS, 0.95);
     rx -= 36.0;
-    icons::signal(cv, rx - 16.0, cy - 7.0, 14.0, b.net, ON_GLASS, 0.95);
+    icons::wifi_expressive(cv, rx - 16.0, cy - 7.0, 14.0, b.net.min(3) as f32, ON_GLASS, 0.95);
     if let Some((on, used)) = b.desks {
         for i in 0..crate::desktop::desks::DESKS {
             let (x, y, w, h) = bar_desk(w, i);
