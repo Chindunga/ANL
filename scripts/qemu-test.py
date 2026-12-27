@@ -7121,6 +7121,9 @@ def check_uaccess(q):
     if not wait_for(r"filemap: done", n, 90): failures.append("filemap: did not finish")
     text = log()[n:]
     if "filemap: a read-only shared mapping cannot be made writable ok" not in text: failures.append("filemap: a read-only shared mapping was made writable")
+    for mode in ["private", "shared"]:
+        if f"filemap: stale {mode} msync cannot replace a new file ok" not in text:
+            failures.append(f"filemap: stale {mode} writeback was not rejected")
     for bad in re.findall(r"filemap: [^\n]*\bBAD\b", text): failures.append(bad)
 
 

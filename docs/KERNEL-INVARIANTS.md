@@ -297,9 +297,13 @@ failures leave it available for retry after one second; access revocation or
 file removal invalidates it rather than recreating a file. S3 preflight tries
 pending writebacks before the disk barrier, and explicit msync reports a
 failed sync. Orderly shutdown makes a final attempt and logs unresolved errors.
-The cache still uses normalized paths, not stable per-file identities; alias
-coherence and explicit private writeback across pathname replacement remain
-separate audit targets.
+Explicit writeback mappings also hold a live VFS pathname-incarnation token.
+Removal, rename and mount replacement invalidate it even if a later file has
+the same name or reuses an inode. The syscall and the BSP both check the token,
+and shared writebacks also check that the original cache entry was not cut.
+Native AuraFS mappings retain the existing semantics. Foreign volumes remain
+available for private file mappings, but shared and explicit-writeback modes
+fail closed until alias-aware stable identities exist.
 
 The cachewrite fault point exercises a deferred writeback failure through the
 same recovery path. The SMP memory QEMU suite requires both the failed attempt

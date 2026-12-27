@@ -236,12 +236,12 @@ pub fn demand_fault(f: &x86_64::structures::idt::InterruptStackFrame, addr: u64,
 
 /// What the kernel task asks of a file for a program: map it, map it shared and writable (the write check too), map
 /// it page by page if it can be held, start it, or write mapped bytes back.
-pub enum FileOp<'a> { Map, MapWrite, MapParts, Exec, Write(&'a [u8]) }
+pub enum FileOp<'a> { Map, MapShared, MapWrite, MapWriteback, MapParts, Exec, Write(&'a [u8], &'a vfs::MappingBinding) }
 /// The answer: what is in it, or for `MapParts` the file itself.
-pub enum Filed { Bytes(Vec<u8>), Held(crate::filemap::HeldFile) }
+pub enum Filed { Bytes(Vec<u8>, Option<vfs::MappingBinding>), Held(crate::filemap::HeldFile) }
 impl Filed {
-    fn bytes(self) -> Result<Vec<u8>, Errno> { match self { Filed::Bytes(b) => Ok(b), Filed::Held(_) => Err(Errno::Inval) } }
-    fn len(&self) -> u64 { match self { Filed::Bytes(b) => b.len() as u64, Filed::Held(h) => h.size() } }
+    fn bytes(self) -> Result<Vec<u8>, Errno> { match self { Filed::Bytes(b, _) => Ok(b), Filed::Held(_) => Err(Errno::Inval) } }
+    fn len(&self) -> u64 { match self { Filed::Bytes(b, _) => b.len() as u64, Filed::Held(h) => h.size() } }
 }
 
 /// Serves the setup calls that allocate (`mem_grow`, `mem_shrink`, `spawn`, `thread`, `mmap`, `munmap`,
@@ -269,7 +269,7 @@ pub fn serve_memory_quick() {
 }
 
 pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> Result<u32, Errno>, filer: &mut dyn FnMut(u32, &str, u32, &str, FileOp) -> Result<Filed, Errno>) {
-    struct Job { pid: u32, kind: u8, name: String, uid: u32, user: String, req: (u64, u64, u64, u64), group: u32, space: Option<SpaceId>, cr3: u64, prio: u8, nice: i8, tname: [u8; 16], data: Vec<u8> }
+    struct Job { pid: u32, kind: u8, name: String, uid: u32, user: String, req: (u64, u64, u64, u64), group: u32, space: Option<SpaceId>, cr3: u64, prio: u8, nice: i8, tname: [u8; 16], data: Vec<u8>, writeback: Option<paging::Writeback> }
     paging::pool_refill();
     let mut jobs: Vec<Job> = Vec::new();
     let user_bytes = |sp: &Space, ptr: u64, len: u64| -> Vec<u8> {
@@ -308,13 +308,14 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                 }
                 11 => {
                     // msync: copy the mapping now; the file is written after the lock is dropped.
-                    let entry = t.sp(&s.spaces).and_then(|sp| sp.files.iter().find(|(s, _, _)| *s == req.0).cloned());
+                    let entry = t.sp(&s.spaces).and_then(|sp| sp.files.iter().find(|f| f.start == req.0).cloned());
                     match entry {
                         None => complete(t, &s.spaces, 0, 0, &[], Errno::Inval.ret()),
-                        Some((start, len, path)) => {
-                            match t.sp(&s.spaces).and_then(|sp| user_copy(sp, start, len)) {
+                        Some(f) if !f.live() => complete(t, &s.spaces, 0, 0, &[], Errno::NoEnt.ret()),
+                        Some(f) => {
+                            match t.sp(&s.spaces).and_then(|sp| user_copy(sp, f.start, f.len)) {
                                 None => complete(t, &s.spaces, 0, 0, &[], Errno::Again.ret()),
-                                Some(data) => jobs.push(Job { pid, kind: 11, name: path, uid, user: text(&t.user), req, group: t.group, space: None, cr3: 0, prio: 0, nice: 0, tname: t.name, data }),
+                                Some(data) => jobs.push(Job { pid, kind: 11, name: String::from(f.binding.path()), uid, user: text(&t.user), req, group: t.group, space: None, cr3: 0, prio: 0, nice: 0, tname: t.name, data, writeback: Some(f) }),
                             }
                         }
                     }
@@ -323,11 +324,11 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                     let (mut name, mut data) = (Vec::new(), Vec::new());
                     if t.svc == 2 || t.svc == 20 { if let Some(sp) = t.sp(&s.spaces) { name = user_bytes(sp, t.req.0, t.req.1); if req2.1 > 0 { data = user_bytes(sp, req2.0, req2.1); } } }
                     jobs.push(Job { pid: t.pid, kind: t.svc, name: String::from_utf8_lossy(&name).into_owned(), uid: t.uid, user: text(&t.user), req: t.req,
-                        group: t.group, space: t.space, cr3: t.cr3, prio: t.prio, nice: t.nice, tname: t.name, data });
+                        group: t.group, space: t.space, cr3: t.cr3, prio: t.prio, nice: t.nice, tname: t.name, data, writeback: None });
                 }
                 4 if req.2 & sysabi::MAP_FILE != 0 => {
                     let path = t.sp(&s.spaces).map(|sp| user_bytes(sp, req.3, req2.0)).unwrap_or_default();
-                    jobs.push(Job { pid, kind: 9, name: String::from_utf8_lossy(&path).into_owned(), uid, user: text(&t.user), req, group: t.group, space: None, cr3: 0, prio: 0, nice: 0, tname: t.name, data: Vec::new() });
+                    jobs.push(Job { pid, kind: 9, name: String::from_utf8_lossy(&path).into_owned(), uid, user: text(&t.user), req, group: t.group, space: None, cr3: 0, prio: 0, nice: 0, tname: t.name, data: Vec::new(), writeback: None });
                 }
                 4 => {
                     // Anonymous pages are only counted when touched (demand paging); shared pages already exist.
@@ -467,7 +468,10 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
     }
     for mut j in jobs {
         if j.kind == 11 {
-            let ret = match filer(j.pid, &j.name, j.uid, &j.user, FileOp::Write(&j.data)) { Ok(_) => j.data.len() as u64, Err(e) => e.ret() };
+            let ret = match j.writeback.as_ref().filter(|f| f.live()) {
+                Some(f) => match filer(j.pid, &j.name, j.uid, &j.user, FileOp::Write(&j.data, &f.binding)) { Ok(_) => j.data.len() as u64, Err(e) => e.ret() },
+                None => Errno::NoEnt.ret(),
+            };
             without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; if let Some(t) = find(&mut s.tasks, j.pid) { if t.state == State::Grow { complete(t, &s.spaces, 0, 0, &[], ret); } } });
             continue;
         }
@@ -476,10 +480,13 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
             let shared_write = j.req.2 & sysabi::MAP_SHARED != 0 && j.req.1 & 2 != 0;
             // A private mapping that is never written back needs no page before it is touched.
             let parts = j.req.2 & (sysabi::MAP_SHARED | sysabi::MAP_WRITEBACK | sysabi::MAP_POPULATE) == 0;
-            let data = filer(j.pid, &j.name, j.uid, &j.user, if shared_write { FileOp::MapWrite } else if parts { FileOp::MapParts } else { FileOp::Map });
+            let explicit = j.req.2 & sysabi::MAP_WRITEBACK != 0;
+            let op = if explicit { FileOp::MapWriteback } else if shared_write { FileOp::MapWrite }
+                else if j.req.2 & sysabi::MAP_SHARED != 0 { FileOp::MapShared } else if parts { FileOp::MapParts } else { FileOp::Map };
+            let data = filer(j.pid, &j.name, j.uid, &j.user, op);
             let key = aurafs::normalize("/", &j.name);
             let data = data.and_then(|d| match d {
-                Filed::Bytes(b) if b.len() as u64 > sysabi::MAP_FILE_MAX_PAGES * 4096 => Err(Errno::TooBig),
+                Filed::Bytes(b, _) if b.len() as u64 > sysabi::MAP_FILE_MAX_PAGES * 4096 => Err(Errno::TooBig),
                 d if d.len() == 0 => Err(Errno::Inval),
                 d => Ok(d),
             });
@@ -498,7 +505,7 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                             match t.sp_mut(&mut s.spaces).map(|sp| sp.mmap_file(pages, write, alloc::sync::Arc::new(file))) { Some(Ok(va)) => va, Some(Err(e)) => e.ret(), None => Errno::Fault.ret() }
                         }
                     }
-                    Ok(Filed::Bytes(b)) => {
+                    Ok(Filed::Bytes(b, binding)) => {
                         let n = (b.len() as u64).min(len) as usize;
                         let pages = (n as u64).div_ceil(4096);
                         let shared = j.req.2 & sysabi::MAP_SHARED != 0;
@@ -508,37 +515,42 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                         let room = if !fresh { Room::Ok } else if committed(s).saturating_add(need) > commit_limit() { Room::Refused } else { make_room(s, j.pid, need) };
                         let Some(t) = s.tasks[i].as_mut() else { return };
                         if t.state == State::Dead { return; }
-                        if room != Room::Ok { Errno::NoMem.ret() } else if shared {
-                            {
+                        if room != Room::Ok { Errno::NoMem.ret() }
+                        else if explicit != binding.is_some() { Errno::Inval.ret() }
+                        else if let Some(sp) = t.sp_mut(&mut s.spaces) {
+                            if explicit && sp.files.try_reserve(1).is_err() { Errno::NoMem.ret() }
+                            else if shared {
                                 match crate::shm::attach_file(if shared_write { Some(j.uid) } else { None }, &key, &b, pages) {
                                     Err(e) => e.ret(),
                                     Ok((id, frames)) => {
                                         let got = frames.len() as u64;
-                                        match t.sp_mut(&mut s.spaces).map(|sp| (sp.mmap_region(got, prot & 2 != 0, paging::Kind::Shm(id), false, false, frames, 0), sp)) {
-                                            Some((Ok(va), sp)) => {
+                                        match sp.mmap_region(got, prot & 2 != 0, paging::Kind::Shm(id), false, false, frames, 0) {
+                                            Ok(va) => {
                                                 if !shared_write { sp.hold_readonly(va); }
-                                                let size = (b.len() as u64).min(got * 4096);
-                                                if j.req.2 & sysabi::MAP_WRITEBACK != 0 && sp.files.try_reserve(1).is_ok() { sp.files.push((va, size, j.name.clone())); }
+                                                if let Some(binding) = binding {
+                                                    let size = (b.len() as u64).min(got * 4096);
+                                                    sp.files.push(paging::Writeback { start: va, len: size, binding, shared_id: Some(id) });
+                                                }
                                                 va
                                             }
-                                            Some((Err(e), _)) => e.ret(),
-                                            None => { crate::shm::detach(id); Errno::Fault.ret() }
+                                            Err(e) => e.ret(),
                                         }
                                     }
                                 }
-                            }
-                        } else {
-                            match t.sp_mut(&mut s.spaces).map(|sp| (sp.mmap_region(pages, true, paging::Kind::Anon, false, true, Vec::new(), 0), sp)) {
-                                Some((Ok(va), sp)) => {
-                                    sp.write(va, &b[..n]);
-                                    if prot & 2 == 0 { let _ = sp.mprotect(va, pages * 4096, false); }
-                                    if j.req.2 & sysabi::MAP_WRITEBACK != 0 && sp.files.try_reserve(1).is_ok() { sp.files.push((va, n as u64, j.name.clone())); }
-                                    va
+                            } else {
+                                match sp.mmap_region(pages, true, paging::Kind::Anon, false, true, Vec::new(), 0) {
+                                    Ok(va) => {
+                                        sp.write(va, &b[..n]);
+                                        if prot & 2 == 0 { let _ = sp.mprotect(va, pages * 4096, false); }
+                                        if let Some(binding) = binding {
+                                            sp.files.push(paging::Writeback { start: va, len: n as u64, binding, shared_id: None });
+                                        }
+                                        va
+                                    }
+                                    Err(e) => e.ret(),
                                 }
-                                Some((Err(e), _)) => e.ret(),
-                                None => Errno::Fault.ret(),
                             }
-                        }
+                        } else { Errno::Fault.ret() }
                     }
                 };
                 if let Some(t) = s.tasks[i].as_mut() { if t.state == State::Grow { complete(t, &s.spaces, 0, 0, &[], ret); } }

@@ -264,6 +264,20 @@ pub fn map_mmio(phys: u64, len: u64) {
     }
 }
 
+/// Explicit msync authorization follows the original mapping, not whichever file later uses its name.
+#[derive(Clone)]
+pub struct Writeback {
+    pub start: u64,
+    pub len: u64,
+    pub binding: vfs::MappingBinding,
+    pub shared_id: Option<u32>,
+}
+impl Writeback {
+    pub fn live(&self) -> bool {
+        self.binding.live() && self.shared_id.is_none_or(|id| crate::shm::file_mapping_live(id, self.binding.path()))
+    }
+}
+
 /// A process address space: kernel half shared (supervisor-only), user slot private.
 pub struct Space { pub root: u64,
     /// What the space owns. Fields are dropped in this order, after `Drop` has let go of shared objects and swap; the
@@ -277,8 +291,8 @@ pub struct Space { pub root: u64,
     pub defer: bool, later: Vec<Frame>, later_blocks: Vec<Block>, later_shm: Vec<u32>,
     /// Private pages that come from files.
     back: Backing<Arc<HeldFile>>,
-    /// File mappings that `msync` writes back: start address, length in bytes, path.
-    pub files: Vec<(u64, u64, alloc::string::String)>,
+    /// File mappings that `msync` can write back, tied to their original pathname incarnation.
+    pub files: Vec<Writeback>,
     /// Where the clock page is mapped (0: not mapped).
     pub time_page: u64,
     /// Pages `mmap` may map in all (`MMAP_MAX_PAGES` unless the kernel raised it for a program it started).
@@ -937,7 +951,7 @@ impl Space {
         for (id, _, _) in shared { if self.defer { self.later_shm.push(id); } else { crate::shm::detach(id); } }
         self.back.cut(addr, end);
         // A file mapping that loses pages can no longer be written back.
-        self.files.retain(|(s, n, _)| *s + n.div_ceil(4096) * 4096 <= addr || *s >= end);
+        self.files.retain(|f| f.start + f.len.div_ceil(4096) * 4096 <= addr || f.start >= end);
         self.mapped = self.mapped.saturating_sub(removed);
         // Guard pages with no region next to them are not needed any more.
         let regions: Vec<(u64, u64)> = self.vmas.iter().filter(|v| v.kind != Kind::Guard).map(|v| (v.start, v.end())).collect();

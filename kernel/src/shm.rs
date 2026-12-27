@@ -113,6 +113,11 @@ fn bytes(o: &Obj) -> Vec<u8> {
 /// Whether the page cache holds the file at `path` (normalised absolute path).
 pub fn file_shared(path: &str) -> bool { without_interrupts(|| OBJECTS.lock().iter().any(|o| live(o, path)) || PENDING.lock().iter().any(|o| live(o, path))) }
 
+/// A shared writeback must also refer to a still-live cache entry, not one cut by a later file growth.
+pub fn file_mapping_live(id: u32, path: &str) -> bool {
+    without_interrupts(|| OBJECTS.lock().iter().any(|o| o.id == id && live(o, path)))
+}
+
 /// The page-cache entry of the file at `path` (normalised), made from `data` if there is none yet: its id and up
 /// to `pages` of its frames, with a mapping reference taken. Every process mapping the file shares these pages.
 /// `writer` is the user of a writable mapping (checked for write access by the caller).

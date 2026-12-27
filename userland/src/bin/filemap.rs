@@ -156,6 +156,28 @@ fn main() -> i32 {
         }
         Err(e) => { Line::new().s("filemap: shared mapping BAD: ").s(e.text()).say(); }
     }
+    // A path is not an identity: explicit private and shared msync cannot write a replacement file.
+    let mut stale = [0u8; 230];
+    let mut sn = 0;
+    for part in [dir, "/stale.txt"] { for &b in part.as_bytes() { stale[sn] = b; sn += 1; } }
+    let stale = core::str::from_utf8(&stale[..sn]).unwrap_or("/x");
+    for shared in [false, true] {
+        let _ = call_text(0x16, &[stale, "original contents"], &mut r);
+        let mapped = if shared { mmap_file_shared(stale, 4096, true, true) } else { mmap_file_writeback(stale, 4096) };
+        let what = if shared { "stale shared msync cannot replace a new file" } else { "stale private msync cannot replace a new file" };
+        if let Ok(m) = mapped {
+            unsafe { m.write_volatile(b'!'); }
+            let _ = call_text(0x18, &[stale], &mut r);
+            let _ = call_text(0x16, &[stale, "replacement contents"], &mut r);
+            let refused = msync(m) == Err(Errno::NoEnt);
+            let unmapped = munmap(m, 4096).is_ok();
+            sleep(300);
+            let n = call_text(0x13, &[stale], &mut r);
+            let new = core::str::from_utf8(&r[..n]).unwrap_or("");
+            ok(what, refused && unmapped && new.contains("replacement contents") && !new.contains("!riginal"));
+        } else { ok(what, false); }
+        let _ = call_text(0x18, &[stale], &mut r);
+    }
     ok("MAP_SHARED needs MAP_FILE", syscall6(SYS_MMAP, 0, 4096, PROT_READ, MAP_SHARED, 0, 0) == Errno::Inval.ret());
     if let Ok(a) = mmap_anon(4096, true, false) { ok("msync of anonymous memory refused", msync(a) == Err(Errno::Inval)); }
     ok("write-back needs write access", syscall6(SYS_MMAP, 0, 4096, PROT_READ, MAP_FILE | MAP_WRITEBACK, path.as_ptr() as u64, path.len() as u64) == Errno::Inval.ret());

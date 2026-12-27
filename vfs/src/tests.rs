@@ -322,6 +322,30 @@ fn physical_eject_reports_cached_mappings_as_unsynced() {
 }
 
 #[test]
+fn private_writeback_binding_does_not_follow_a_reused_path() {
+    let mut v = vfs_with_stick();
+    let path = "/home/alice/diary.txt";
+    let previous = v.bind_writeback(&ALICE, path).unwrap();
+    assert_eq!(v.verify_writeback(&ALICE, path, &previous), Ok(()));
+    v.write_file(&ALICE, path, b"ordinary replacement of contents", false).unwrap();
+    assert_eq!(v.verify_writeback(&ALICE, path, &previous), Ok(()));
+    assert!(v.verify_writeback(&BOB, path, &previous).is_err());
+    v.rename(&ALICE, path, "/home/alice/old.txt").unwrap();
+    v.write_file(&ALICE, path, b"new file", false).unwrap();
+    let current = v.bind_writeback(&ALICE, path).unwrap();
+    assert!(!previous.live());
+    assert_eq!(v.verify_writeback(&ALICE, path, &previous), Err(FsError::NotFound));
+    assert_eq!(v.verify_writeback(&ALICE, path, &current), Ok(()));
+    v.remove(&ALICE, path).unwrap();
+    v.write_file(&ALICE, path, b"another incarnation", false).unwrap();
+    assert_eq!(v.verify_writeback(&ALICE, path, &current), Err(FsError::NotFound));
+    assert!(!v.mapping_supported("/media/stick/a.txt"));
+    v.write_file(&ADMIN, "/media/stick/a.txt", b"fat", false).unwrap();
+    assert!(matches!(v.bind_writeback(&ADMIN, "/media/stick/a.txt"), Err(FsError::Unsupported)));
+    assert_eq!(v.read_file(&ADMIN, "/media/stick/a.txt").unwrap(), b"fat");
+}
+
+#[test]
 fn check_write_matches_write_rules() {
     let mut v = vfs_with_stick();
     v.root.provision_file("/etc/aura/conf", ADMIN_UID, Sphere::System, NodeKind::File, b"x").unwrap();
@@ -372,6 +396,9 @@ fn encrypted_volume_lifecycle() {
     pc.0.lock().unwrap().insert(cached.clone(), b"mapped".to_vec());
     assert_eq!(v.lock_volume(&admin, &name), Err(FsError::Busy));
     pc.gone(&cached);
+    let mapping = v.bind_writeback(&admin, &cached).unwrap();
+    assert_eq!(v.lock_volume(&admin, &name), Err(FsError::Busy));
+    drop(mapping);
     assert_eq!(v.lock_volume(&admin, &name).unwrap(), "disk1");
     assert!(v.read_file(&admin, &format!("/media/{}/secret.txt", name)).is_err(), "gone while locked");
     assert_eq!(v.unlock_volume(&admin, "disk1", b"wrong", 6), Err(FsError::Denied));
@@ -513,6 +540,13 @@ fn held_files_on_mounted_volumes() {
     assert_eq!(v.held_read(&h, 0, 1), Err(FsError::NotFound));
     v.release(h);
     assert_eq!(v.held_read(&other, 0, 100).unwrap(), b"another");
+    let mapping = v.bind_writeback(&ALICE, "/media/vault-disk/film").unwrap();
+    assert_eq!(v.eject(&ALICE, "vault-disk").err(), Some(FsError::Busy));
+    assert_eq!(v.unplug("usb1"), ["vault-disk"]);
+    assert!(!mapping.live());
+    let vol = aura::lockbox(disk.clone()).unlock(b"long passphrase", 8).unwrap();
+    assert_eq!(v.mount(vol, "usb1", false, Access::User(1000)), "vault-disk");
+    assert_eq!(v.verify_writeback(&ALICE, "/media/vault-disk/film", &mapping), Err(FsError::NotFound));
     // The root's, and what cannot be held: what is in the page cache.
     let h = v.hold(&ALICE, "/home/alice/diary.txt").unwrap();
     assert_eq!(v.held_read(&h, 1, 3).unwrap(), b"ecr");

@@ -105,14 +105,14 @@ fn file(s: &mut Sess, files: &mut aush::files::Files, pid: u32, path: &str, uid:
     let Some(acc) = s.accounts.iter().find(|a| a.uid == uid).cloned() else { return Err(Errno::Acces) };
     if !path.starts_with('/') || path.contains("..") { return Err(Errno::Inval); }
     if let Some(v) = proc::veil_of(pid) {
-        let mode = if matches!(op, FileOp::Write(_) | FileOp::MapWrite) { apppkg::VEIL_READ | apppkg::VEIL_WRITE } else { apppkg::VEIL_READ };
+        let mode = if matches!(op, FileOp::Write(_, _) | FileOp::MapWrite | FileOp::MapWriteback) { apppkg::VEIL_READ | apppkg::VEIL_WRITE } else { apppkg::VEIL_READ };
         if !v.allows(&aurafs::normalize("/", path), mode) { serial::write_line(&format!("[deny] pid {}: {} is outside its limits", pid, path)); return Err(Errno::Acces); }
     }
     let (app, declared) = proc::app_of(pid).unwrap_or_default();
     let (effective, blocked) = s.app_access(uid, &app, declared);
     let caller = apppkg::Caller { app: &app, home: &acc.home, declared: apppkg::Perms(declared), effective, blocked };
     let resolve = |p: &str| String::from(p);
-    let call = if matches!(op, FileOp::Write(_) | FileOp::MapWrite) { aush::calls::PUT } else { aush::calls::READ };
+    let call = if matches!(op, FileOp::Write(_, _) | FileOp::MapWrite | FileOp::MapWriteback) { aush::calls::PUT } else { aush::calls::READ };
     let exempt = matches!(op, FileOp::Exec) && !proc::is_app(pid);
     if !exempt && apppkg::check(&caller, call, &[path], &resolve) != apppkg::Verdict::Allow { return Err(Errno::Perm); }
     let cred = Cred { uid: acc.uid, admin: acc.admin };
@@ -127,16 +127,16 @@ fn file(s: &mut Sess, files: &mut aush::files::Files, pid: u32, path: &str, uid:
         let (saved, at) = (core::mem::replace(&mut s.me, acc.clone()), aurafs::normalize("/", path));
         let r = match op {
             FileOp::Exec => Ok(()),
-            FileOp::Map | FileOp::MapParts => s.may_read(files, pid, &at),
-            FileOp::MapWrite => s.maps(files, pid, &at),
-            FileOp::Write(_) => s.may_store(files, pid, &at),
+            FileOp::Map | FileOp::MapShared | FileOp::MapParts => s.may_read(files, pid, &at),
+            FileOp::MapWrite | FileOp::MapWriteback => s.maps(files, pid, &at),
+            FileOp::Write(_, _) => s.may_store(files, pid, &at),
         };
         s.me = saved;
         if let Err(why) = r { serial::write_line(&format!("[deny] pid {}: {}", pid, why)); return Err(Errno::Acces); }
     }
     let fs_err = |e: aurafs::FsError| match e { aurafs::FsError::Denied | aurafs::FsError::ReadOnly => Errno::Acces, aurafs::FsError::NotFound => Errno::NoEnt,
         aurafs::FsError::Quota | aurafs::FsError::NoSpace => Errno::NoSpc, aurafs::FsError::TooLarge => Errno::TooBig,
-        aurafs::FsError::NoMemory => Errno::NoMem, aurafs::FsError::Io => Errno::Again, _ => Errno::Inval };
+        aurafs::FsError::NoMemory => Errno::NoMem, aurafs::FsError::Io => Errno::Again, aurafs::FsError::Unsupported => Errno::NoSys, _ => Errno::Inval };
     if matches!(op, FileOp::MapParts) && s.fs.stat(&cred, path).map_err(fs_err)?.size >= aush::files::IN_PARTS_FROM {
         match s.fs.hold(&cred, path) {
             Ok(h) => return Ok(Filed::Held(filemap::HeldFile::new(h))),
@@ -145,16 +145,20 @@ fn file(s: &mut Sess, files: &mut aush::files::Files, pid: u32, path: &str, uid:
             Err(e) => return Err(fs_err(e)),
         }
     }
-    if let FileOp::Write(data) = op {
+    if let FileOp::Write(data, binding) = op {
+        s.fs.verify_writeback(&cred, path, binding).map_err(fs_err)?;
         // The mapped bytes replace the start of the file; anything after them stays.
         s.fs.read_first(&cred, path, 0).map_err(fs_err)?;
         s.fs.write_start(&cred, path, data).map_err(fs_err)?;
         s.fs.sync_all().map_err(fs_err)?;
-        return Ok(Filed::Bytes(Vec::new()));
+        return Ok(Filed::Bytes(Vec::new(), None));
     }
-    if matches!(op, FileOp::MapWrite) { s.fs.check_write(&cred, path).map_err(fs_err)?; }
+    if matches!(op, FileOp::MapShared | FileOp::MapWrite | FileOp::MapWriteback) && !s.fs.mapping_supported(path) { return Err(Errno::NoSys); }
+    if matches!(op, FileOp::MapWrite | FileOp::MapWriteback) { s.fs.check_write(&cred, path).map_err(fs_err)?; }
     let most = if matches!(op, FileOp::Exec) { proc::sysabi::SPAWN_FILE_MAX as usize } else { aurafs::WHOLE_MAX as usize };
-    s.fs.read_small(&cred, path, most).map(Filed::Bytes).map_err(fs_err)
+    let bytes = s.fs.read_small(&cred, path, most).map_err(fs_err)?;
+    let binding = if matches!(op, FileOp::MapWriteback) { Some(s.fs.bind_writeback(&cred, path).map_err(fs_err)?) } else { None };
+    Ok(Filed::Bytes(bytes, binding))
 }
 
 /// The swap area: sealed cluster files under /var/swap on the root volume, or a swap partition when the kernel claimed

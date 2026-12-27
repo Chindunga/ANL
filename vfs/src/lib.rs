@@ -22,6 +22,7 @@ extern crate alloc;
 pub mod apfs;
 pub mod aura;
 pub mod backup;
+mod binding;
 mod changes;
 mod copying;
 mod reading;
@@ -44,6 +45,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ops::{Deref, DerefMut};
 
+pub use binding::MappingBinding;
 pub use changes::{Change, ChangeKind};
 pub use copying::Copying;
 pub use reading::Reading;
@@ -429,6 +431,7 @@ pub struct Vfs<D: BlockDevice> {
     pub cache: Option<&'static dyn PageCache>,
     mounted: u32,
     log: changes::Log,
+    bindings: binding::Bindings,
 }
 
 /// Whether volume source `s` ("nvme1n1", "nvme1n1p2") lives on disk `disk`.
@@ -459,7 +462,52 @@ fn dir_listing(name: &str, a: Access) -> Listing {
 }
 
 impl<D: BlockDevice> Vfs<D> {
-    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new(), locked: Vec::new(), spare: Vec::new(), disks: Vec::new(), cache: None, mounted: 0, log: changes::Log::default() } }
+    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new(), locked: Vec::new(), spare: Vec::new(), disks: Vec::new(), cache: None, mounted: 0, log: changes::Log::default(), bindings: binding::Bindings::new() } }
+
+    /// Only native AuraFS uses the pathname/inode rules the mapping cache can currently enforce.
+    /// Other volumes can still be read privately; shared/explicit writeback needs alias-aware identity.
+    pub fn mapping_supported(&self, path: &str) -> bool {
+        match self.at(&normalize("/", path)) {
+            At::Root => true,
+            At::Vol(i, _) => matches!(self.mounts[i].vol.fs_name(), "AuraFS" | "AuraFS encrypted"),
+            At::Media => false,
+        }
+    }
+
+    fn mapping_origin(&mut self, c: &Cred, path: &str) -> Result<binding::Origin> {
+        if !self.mapping_supported(path) { return Err(FsError::Unsupported); }
+        let stat = self.stat(c, path)?;
+        if stat.kind == NodeKind::Dir { return Err(FsError::IsDir); }
+        Ok(match self.at(path) {
+            At::Root => binding::Origin::Root(stat.ino, stat.ctime),
+            At::Vol(i, _) => binding::Origin::Mount(self.mounts[i].nr),
+            At::Media => return Err(FsError::IsDir),
+        })
+    }
+
+    pub fn bind_writeback(&mut self, c: &Cred, path: &str) -> Result<MappingBinding> {
+        let path = normalize("/", path);
+        let origin = self.mapping_origin(c, &path)?;
+        self.check_write(c, &path)?;
+        self.bindings.get(&path, origin)
+    }
+
+    pub fn verify_writeback(&mut self, c: &Cred, path: &str, binding: &MappingBinding) -> Result<()> {
+        let path = normalize("/", path);
+        if !binding.live() || binding.path() != path { return Err(FsError::NotFound); }
+        let origin = self.mapping_origin(c, &path)?;
+        if !binding.agrees(origin) { return Err(FsError::NotFound); }
+        self.check_write(c, &path)
+    }
+
+    fn retire_mappings(&mut self, path: &str) {
+        self.bindings.invalidate(path);
+        if let Some(pc) = self.cache { pc.gone(path); }
+    }
+
+    fn mapped_tree(&self, path: &str) -> bool {
+        self.bindings.holds_tree(path) || self.cache.is_some_and(|pc| pc.holds_tree(path))
+    }
 
     /// Runs background work of mounted volumes (key rotations). True while some is left.
     pub fn maintain(&mut self) -> bool {
@@ -483,10 +531,10 @@ impl<D: BlockDevice> Vfs<D> {
         let i = self.find_mount(name).ok_or(FsError::NotFound)?;
         if self.mounts[i].vol.crypto().is_none() { return Err(FsError::Unsupported); }
         let point = self.mounts[i].point();
-        if self.cache.is_some_and(|pc| pc.holds_tree(&point)) { return Err(FsError::Busy); }
+        if self.mapped_tree(&point) { return Err(FsError::Busy); }
         self.mounts[i].vol.sync()?;
         let m = self.mounts.remove(i);
-        if let Some(pc) = self.cache { pc.gone(&point); }
+        self.retire_mappings(&point);
         self.note_mount(ChangeKind::Remove, &m.name, m.access);
         let src = m.source.clone();
         match m.vol.relock() {
@@ -557,7 +605,7 @@ impl<D: BlockDevice> Vfs<D> {
         if let Some(a) = self.saved_access(&m.key()) { m.access = a; }
         // A mount point can reuse a former disk's name. Retire any stale cached pages before
         // a read of the new volume can consult the cache.
-        if let Some(pc) = self.cache { pc.gone(&m.point()); }
+        self.retire_mappings(&m.point());
         self.note_mount(ChangeKind::Create, &name, m.access);
         self.mounts.push(m);
         name
@@ -631,10 +679,10 @@ impl<D: BlockDevice> Vfs<D> {
         if !self.mounts[i].access.allows(c) { return Err(FsError::NotFound); }
         if !c.admin && self.mounts[i].access == Access::Everyone { return Err(FsError::Denied); }
         let point = self.mounts[i].point();
-        if self.cache.is_some_and(|pc| pc.holds_tree(&point)) { return Err(FsError::Busy); }
+        if self.mapped_tree(&point) { return Err(FsError::Busy); }
         self.mounts[i].vol.sync()?;
         let m = self.mounts.remove(i);
-        if let Some(pc) = self.cache { pc.gone(&point); }
+        self.retire_mappings(&point);
         self.note_mount(ChangeKind::Remove, &m.name, m.access);
         Ok(m)
     }
@@ -652,7 +700,7 @@ impl<D: BlockDevice> Vfs<D> {
         self.spare.retain(|(s, _)| !on_disk(s, source));
         self.disks.retain(|(s, _)| s != source);
         gone.into_iter().map(|(name, who)| {
-            if let Some(pc) = self.cache { pc.gone(&format!("{}/{}", MEDIA, name)); }
+            self.retire_mappings(&format!("{}/{}", MEDIA, name));
             self.note_mount(ChangeKind::Remove, &name, who);
             name
         }).collect()
@@ -664,8 +712,10 @@ impl<D: BlockDevice> Vfs<D> {
     pub fn eject_disk(&mut self, source: &str) -> (Vec<String>, Vec<String>) {
         let mut failed = Vec::new();
         let cache = self.cache;
+        let bindings = &self.bindings;
         for m in self.mounts.iter_mut().filter(|m| on_disk(&m.source, source)) {
-            let cached = cache.is_some_and(|pc| pc.holds_tree(&m.point()));
+            let point = m.point();
+            let cached = bindings.holds_tree(&point) || cache.is_some_and(|pc| pc.holds_tree(&point));
             if m.vol.sync().is_err() || cached { failed.push(m.name.clone()); }
         }
         (self.unplug(source), failed)
@@ -975,9 +1025,16 @@ impl<D: BlockDevice> Vfs<D> {
         match self.at(&p) {
             At::Root => self.root.remove(c, &p),
             At::Media => Err(FsError::Denied),
-            At::Vol(i, rel) => { if rel == "/" { return Err(FsError::Busy); } self.vol_for(c, i, true)?.vol.remove(&rel)?; self.note(ChangeKind::Remove, i, &p); self.mounts[i].vol.keep() }
+            At::Vol(i, rel) => {
+                if rel == "/" { return Err(FsError::Busy); }
+                self.vol_for(c, i, true)?.vol.remove(&rel)?;
+                self.note(ChangeKind::Remove, i, &p);
+                // Invalidate even if the mutation's subsequent durability barrier fails.
+                self.retire_mappings(&p);
+                return self.mounts[i].vol.keep();
+            }
         }?;
-        if let Some(pc) = self.cache { pc.gone(&p); }
+        self.retire_mappings(&p);
         Ok(())
     }
 

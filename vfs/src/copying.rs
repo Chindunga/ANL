@@ -192,14 +192,17 @@ impl<D: BlockDevice> Vfs<D> {
                 m.vol.rename(&a, &b)?;
                 let to = format!("{}{}", m.point(), b);
                 self.note_move(i, &f, to);
+                self.retire_mappings(&f);
+                self.retire_mappings(&t);
                 self.mounts[i].vol.keep()?;
+                return Ok(None);
             }
             (At::Media, _) | (_, At::Media) => return Err(FsError::Denied),
             (At::Vol(_, a), _) if a == "/" => return Err(FsError::Busy),
             _ => return Copying::moving(self, c, &f, &t).map(Some),
         }
         // Both names: the old one no longer holds this file, the new one no longer holds what it held.
-        if let Some(pc) = self.cache { pc.gone(&f); pc.gone(&t); }
+        self.retire_mappings(&f); self.retire_mappings(&t);
         Ok(None)
     }
     pub fn rename(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> { match self.moving(c, from, to)? { Some(j) => self.run(j), None => Ok(()) } }

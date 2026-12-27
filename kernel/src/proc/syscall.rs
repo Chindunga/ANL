@@ -969,7 +969,8 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
         sysabi::SYS_MSYNC => {
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
-            let Some((start, len)) = t.sp(&s.spaces).and_then(|sp| sp.files.iter().find(|(s, _, _)| *s == f.rdi).map(|(s, n, _)| (*s, *n))) else { f.rax = Errno::Inval.ret(); return rsp; };
+            let Some((start, len, live)) = t.sp(&s.spaces).and_then(|sp| sp.files.iter().find(|m| m.start == f.rdi).map(|m| (m.start, m.len, m.live()))) else { f.rax = Errno::Inval.ret(); return rsp; };
+            if !live { f.rax = Errno::NoEnt.ret(); return rsp; }
             // Pages swapped to disk come back first (a Fault here restarts the call once they are in).
             if !t.sp_mut(&mut s.spaces).is_some_and(|sp| sp.user_buffer(start, len, false)) { f.rax = Errno::Fault.ret(); return rsp; }
             t.req = (start, len, 0, 0);
