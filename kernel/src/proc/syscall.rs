@@ -591,7 +591,13 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
                     let (Some(data), Some(hb)) = (user_copy(sp, ptr, len), user_copy(sp, hptr, hn * 4)) else { f.rax = Errno::Fault.ret(); return rsp; };
                     let hs: Vec<u32> = hb.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
                     let uid = s.tasks[cur].as_ref().unwrap().uid;
-                    f.rax = match crate::chan::write(group, h, &data, &hs, uid) { Ok((c, n)) => { if hs.is_empty() { wake_chan(s, c); } else { wake_chan_waiters(s); } if stream { n as u64 } else { 0 } } Err(e) => e.ret() };
+                    f.rax = match crate::chan::write(group, h, &data, &hs, uid) {
+                        Ok((c, n)) => {
+                            if hs.is_empty() { wake_chan(s, c); } else { wake_chan_waiters(s); }
+                            if stream { n as u64 } else { 0 }
+                        }
+                        Err(e) => e.ret(),
+                    };
                 }
                 sysabi::SYS_CHAN_READ => {
                     let (h, ptr, cap, hptr, hcap) = (f.rdi as u32, f.rsi, f.rdx, f.r10, f.r8);

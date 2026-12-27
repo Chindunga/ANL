@@ -275,7 +275,8 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
     let user_bytes = |sp: &Space, ptr: u64, len: u64| -> Vec<u8> {
         sp.read_vec(ptr, len as usize).unwrap_or_default()
     };
-    let mut pending: Vec<(u32, u64)> = Vec::new();
+    struct Pending { pid: u32, group: u32, ret: u64, protect: Option<(u64, u64, bool, bool)> }
+    let mut pending: Vec<Pending> = Vec::new();
     let flush_through = without_interrupts(|| {
         let mut lock = SCHED.lock(); let s = &mut *lock;
         for i in 0..MAX {
@@ -287,6 +288,8 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
             let Some(t) = s.tasks[i].as_mut() else { continue };
             if t.state != State::Grow || t.taken || t.on != NONE { continue; }
             if only.is_some_and(|p| t.group != p) { continue; }
+            // A staged permission change and its flush must finish before another request can edit this space.
+            if pending.iter().any(|p| p.group == t.group) { continue; }
             if quick && (matches!(t.svc, 2 | 3 | 11 | 20) || (t.svc == 4 && t.req.2 & sysabi::MAP_FILE != 0)) { continue; }
             t.taken = true;
             let (pid, uid, svc, req, req2) = (t.pid, t.uid, t.svc, t.req, t.req2);
@@ -301,7 +304,7 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                     }
                     t.heap -= freed;
                     let ret = if freed == pages { 0 } else { Errno::Fault.ret() };
-                    if multi { pending.push((pid, ret)); } else { complete(t, &s.spaces, 0, 0, &[], ret); }
+                    if multi { pending.push(Pending { pid, group: t.group, ret, protect: None }); } else { complete(t, &s.spaces, 0, 0, &[], ret); }
                 }
                 11 => {
                     // msync: copy the mapping now; the file is written after the lock is dropped.
@@ -358,14 +361,23 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                     if let Some(sp) = t.sp_mut(&mut s.spaces) { sp.defer = multi; }
                     let r = match t.sp_mut(&mut s.spaces) { Some(sp) => if multi { sp.pageout_limbo(req.0, req.1) } else { sp.pageout(req.0, req.1, req.2 & sysabi::PAGEOUT_FORCE != 0) }, None => Err(Errno::Fault) };
                     let ret = match r { Ok(n) => n, Err(e) => e.ret() };
-                    if multi { pending.push((pid, ret)); } else { complete(t, &s.spaces, 0, 0, &[], ret); }
+                    if multi { pending.push(Pending { pid, group: t.group, ret, protect: None }); } else { complete(t, &s.spaces, 0, 0, &[], ret); }
                 }
                 5 | 6 => {
                     if let Some(sp) = t.sp_mut(&mut s.spaces) { sp.defer = multi; }
-                    let r = match t.sp_mut(&mut s.spaces) { Some(sp) => if svc == 5 { sp.munmap(req.0, req.1) } else { sp.protect(req.0, req.1, req.2 & sysabi::PROT_WRITE != 0, req.2 & sysabi::PROT_EXEC != 0) }, None => Err(Errno::Fault) };
+                    let (write, exec) = (req.2 & sysabi::PROT_WRITE != 0, req.2 & sysabi::PROT_EXEC != 0);
+                    let r = match t.sp_mut(&mut s.spaces) {
+                        Some(sp) if svc == 5 => sp.munmap(req.0, req.1),
+                        Some(sp) if multi => sp.prepare_protect(req.0, req.1, write, exec),
+                        Some(sp) => sp.protect(req.0, req.1, write, exec),
+                        None => Err(Errno::Fault),
+                    };
                     let ret = match r { Ok(()) => 0, Err(e) => e.ret() };
-                    // Other threads may hold translations of the changed pages: finish after a TLB shootdown.
-                    if multi { pending.push((pid, ret)); } else { complete(t, &s.spaces, 0, 0, &[], ret); }
+                    if multi {
+                        // A failed validation never published a staged protection.
+                        let protect = (svc == 6 && ret == 0).then_some((req.0, req.1, write, exec));
+                        pending.push(Pending { pid, group: t.group, ret, protect });
+                    } else { complete(t, &s.spaces, 0, 0, &[], ret); }
                 }
                 7 | 8 => {
                     let name = t.sp(&s.spaces).map(|sp| user_bytes(sp, req.0, req.1)).unwrap_or_default();
@@ -412,11 +424,37 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
     if let Some(through) = flush_through {
         // Every CPU drops its cached translations before the frames are freed and the callers go on.
         let flushed = smp::shootdown();
+        let published = without_interrupts(|| {
+            let mut lock = SCHED.lock(); let s = &mut *lock;
+            let mut published = false;
+            for p in &mut pending {
+                let Some(t) = find(&mut s.tasks, p.pid) else { continue };
+                let live = t.state == State::Grow;
+                if let Some(sp) = t.sp_mut(&mut s.spaces) {
+                    if flushed { sp.flush_later(); sp.finish_limbo(through); }
+                    sp.defer = false;
+                    if let Some((addr, len, write, exec)) = p.protect {
+                        if !flushed { p.ret = Errno::Again.ret(); }
+                        else if live {
+                            // Opposing permissions have now been revoked on every CPU.
+                            match sp.protect(addr, len, write, exec) {
+                                Ok(()) => published = true,
+                                Err(e) => p.ret = e.ret(),
+                            }
+                        }
+                    }
+                } else if p.protect.is_some() { p.ret = Errno::Fault.ret(); }
+            }
+            published
+        });
+        // A peer may have cached the restrictive intermediate PTE after its first acknowledgement.
+        // Drop those translations too before reporting the new protection as usable.
+        let published_flushed = !published || smp::shootdown();
         without_interrupts(|| {
             let mut lock = SCHED.lock(); let s = &mut *lock;
-            for (pid, ret) in pending {
-                let Some(t) = find(&mut s.tasks, pid) else { continue };
-                if let Some(sp) = t.sp_mut(&mut s.spaces) { if flushed { sp.flush_later(); sp.finish_limbo(through); } sp.defer = false; }
+            for p in pending {
+                let Some(t) = find(&mut s.tasks, p.pid) else { continue };
+                let ret = if p.protect.is_some() && p.ret == 0 && !published_flushed { Errno::Again.ret() } else { p.ret };
                 if t.state == State::Grow { complete(t, &s.spaces, 0, 0, &[], ret); }
             }
         });

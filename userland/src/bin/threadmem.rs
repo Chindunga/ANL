@@ -12,13 +12,38 @@ static STOP: AtomicU32 = AtomicU32::new(0);
 static DONE: AtomicU32 = AtomicU32::new(0);
 static BAD: AtomicU32 = AtomicU32::new(0);
 static W: AtomicU64 = AtomicU64::new(0);
+static JIT: AtomicU64 = AtomicU64::new(0);
+static JIT_REQ: AtomicU32 = AtomicU32::new(0);
+static JIT_DONE: AtomicU32 = AtomicU32::new(0);
+static JIT_RET: AtomicU64 = AtomicU64::new(0);
 const WORKERS: u64 = 3;
 static LOOPS: [AtomicU64; WORKERS as usize] = [const { AtomicU64::new(0) }; WORKERS as usize];
 fn ok(what: &str, good: bool) { Line::new().s("threadmem: ").s(what).s(if good { " ok" } else { " BAD" }).say(); }
 fn worker(i: u64) {
     let p = W.load(SeqCst) as *mut u64;
     let mut n = 0u64;
+    let mut jit_seen = 0;
     while STOP.load(SeqCst) == 0 {
+        if i == 0 {
+            let req = JIT_REQ.load(SeqCst);
+            if req != jit_seen {
+                let page = JIT.load(SeqCst) as *mut u8;
+                // Cache the same page's writable/executable translations on a worker, then
+                // switch its permissions on the leader before the next request.
+                let value = match req {
+                    1 | 3 => unsafe {
+                        let v = if req == 1 { 42 } else { 7 };
+                        page.add(1).write_volatile(v);
+                        page.add(1).read_volatile() as u64
+                    },
+                    2 | 4 => unsafe { call_generated(page) as u64 },
+                    _ => u64::MAX,
+                };
+                JIT_RET.store(value, SeqCst);
+                jit_seen = req;
+                JIT_DONE.store(req, SeqCst);
+            }
+        }
         unsafe { let v = p.add(i as usize * 8).read_volatile(); p.add(i as usize * 8).write_volatile(v + 1); }
         n += 1;
     }
@@ -27,6 +52,29 @@ fn worker(i: u64) {
     if seen != n { BAD.fetch_add(1, SeqCst); }
     DONE.fetch_add(1, SeqCst);
     futex_wake(&DONE, 1);
+}
+fn jit_step(req: u32) -> Option<u64> {
+    JIT_REQ.store(req, SeqCst);
+    for _ in 0..200 {
+        if JIT_DONE.load(SeqCst) == req { return Some(JIT_RET.load(SeqCst)); }
+        sleep(10);
+    }
+    None
+}
+fn jit_round_trip() -> bool {
+    let Ok(page) = mmap_anon(4096, true, true) else { return false };
+    unsafe { core::ptr::copy_nonoverlapping([0xB8u8, 42, 0, 0, 0, 0xC3].as_ptr(), page, 6); }
+    JIT.store(page as u64, SeqCst);
+    let rx = PROT_READ | PROT_EXEC;
+    // Do not issue a worker command until the preceding protection call succeeds.
+    if jit_step(1) != Some(42) || mprotect_prot(page, 4096, rx).is_err()
+        || jit_step(2) != Some(42) || mprotect(page, 4096, true).is_err()
+        || jit_step(3) != Some(7) || mprotect_prot(page, 4096, rx).is_err()
+        || mprotect_prot(page, 4096, rx).is_err() || jit_step(4) != Some(7) {
+        return false;
+    }
+    // The worker acknowledges only after it has finished accessing the mapping.
+    munmap(page, 4096).is_ok()
 }
 fn main() -> i32 {
     let w = match mmap_anon(4 * 4096, true, false) { Ok(p) => p, Err(_) => return 1 };
@@ -51,6 +99,7 @@ fn main() -> i32 {
     ok("contents unchanged", (0..64).all(|i| unsafe { a.add(i * 4096).read() } == 0x5A));
     ok("mprotect back to writable", mprotect(a, 64 * 4096, true).is_ok());
     ok("the page can be written again", { unsafe { a.write(7); a.read() == 7 } });
+    ok("SMP W^X transitions", jit_round_trip());
     let mut moved = 0;
     let mut churn_bad = 0u64;
     for round in 0..60u64 {

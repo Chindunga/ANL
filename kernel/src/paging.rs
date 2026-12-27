@@ -854,7 +854,7 @@ impl Space {
         true
     }
     // Plan and reserve the replacement regions before changing any PTE or object reference.
-    fn split_plan(&self, addr: u64, end: u64, prot: Option<(bool, bool)>) -> Result<Vec<Vma>, Errno> {
+    fn split_plan(&self, addr: u64, end: u64, prot: Option<(bool, bool, bool)>) -> Result<Vec<Vma>, Errno> {
         let mut out: Vec<Vma> = Vec::new();
         out.try_reserve(self.vmas.len() + 2).map_err(|_| Errno::NoMem)?;
         for &v in &self.vmas {
@@ -862,7 +862,11 @@ impl Space {
             let (lo, hi) = (v.start.max(addr), v.end().min(end));
             if v.start < lo { out.push(Vma { pages: (lo - v.start) / 4096, ..v }); }
             match prot {
-                Some((w, x)) => out.push(Vma { start: lo, pages: (hi - lo) / 4096, write: w, exec: x, ..v }),
+                Some((w, x, revoke_only)) => out.push(Vma {
+                    start: lo, pages: (hi - lo) / 4096,
+                    write: w && (!revoke_only || v.write),
+                    exec: x && (!revoke_only || v.exec), ..v
+                }),
                 None => {} // shared references are released after the page tables no longer map them
             }
             if v.end() > hi { out.push(Vma { start: hi, pages: (v.end() - hi) / 4096, ..v }); }
@@ -958,6 +962,15 @@ impl Space {
     }
     /// Like `mprotect`, and `exec` makes private anonymous pages executable (and read-only: W^X).
     pub fn protect(&mut self, addr: u64, len: u64, write: bool, exec: bool) -> Result<(), Errno> {
+        self.protect_inner(addr, len, write, exec, false)
+    }
+    /// Before changing permissions in a shared address space, remove permissions that the target
+    /// disallows, but grant nothing new. The caller must wait for a global TLB acknowledgement
+    /// before calling `protect` to publish the requested permissions.
+    pub fn prepare_protect(&mut self, addr: u64, len: u64, write: bool, exec: bool) -> Result<(), Errno> {
+        self.protect_inner(addr, len, write, exec, true)
+    }
+    fn protect_inner(&mut self, addr: u64, len: u64, write: bool, exec: bool, revoke_only: bool) -> Result<(), Errno> {
         if addr & 0xFFF != 0 || len == 0 || len > (1 << 38) || (write && exec) { return Err(Errno::Inval); }
         let rounded = len.div_ceil(4096).checked_mul(4096).ok_or(Errno::Inval)?;
         let end = addr.checked_add(rounded).ok_or(Errno::Inval)?;
@@ -967,13 +980,13 @@ impl Space {
             let mut p = addr;
             while p < end { let v = self.vma_at(p).unwrap(); if v.kind != Kind::Anon || v.cow { return Err(Errno::Inval); } p = v.end().min(end); }
         }
-        self.vmas = self.split_plan(addr, end, Some((write, exec)))?;
-        if write { self.back.writable(addr, end); }
+        self.vmas = self.split_plan(addr, end, Some((write, exec, revoke_only)))?;
+        if write && !revoke_only { self.back.writable(addr, end); }
         let mut p = addr;
         while p < end {
             let v = self.vma_at(p).unwrap();
             if v.kind == Kind::Huge {
-                if p & (HUGE_BYTES - 1) == 0 { if let Some(pd) = self.pd_slot(p, false) { *pd = (*pd & !RW) | if write { RW } else { 0 }; x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(p)); } }
+                if p & (HUGE_BYTES - 1) == 0 { if let Some(pd) = self.pd_slot(p, false) { let rw = v.write && (!revoke_only || *pd & RW != 0); *pd = (*pd & !RW) | if rw { RW } else { 0 }; x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(p)); } }
                 p += 4096;
                 continue;
             }
@@ -981,8 +994,9 @@ impl Space {
                 if *slot & P != 0 {
                     let f = *slot & ADDR;
                     let owned = self.owns(f);
-                    let rw = write && (!v.cow || owned);
-                    *slot = (*slot & !(RW | NX())) | user_bits(rw, exec);
+                    let rw = v.write && (!v.cow || owned) && (!revoke_only || *slot & RW != 0);
+                    let x = v.exec && (!revoke_only || *slot & NX() == 0);
+                    *slot = (*slot & !(RW | NX())) | user_bits(rw, x);
                     x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(p));
                 }
             }

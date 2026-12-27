@@ -301,6 +301,18 @@ confirms every other CPU has flushed.
   gates exec both at request and at commit; a queued thread creation also checks
   that its requesting task still owns the live request. The old CR3 cannot be
   discarded merely because a thread was marked dead.
+- **GPT hardening (2026-12-27):** shared-space `mprotect` first intersects
+  existing permissions with the requested permissions; it preserves existing
+  same-mode rights but grants no new PTE permissions. It waits for a confirmed
+  global flush before granting new rights, then flushes once more before the
+  caller can observe success. This closes the cross-CPU W^X transition window.
+  The kernel serializes pending requests for the same group during this protocol.
+  A timeout returns `Again`: on the first flush the mapping stays at the
+  entitlement intersection; on the second flush the new permissions are
+  published but a CPU may retain a restrictive translation. Callers must retry
+  and synchronize other threads before accessing code or data whose rights
+  change. The SMP test exercises a worker writing and executing the same page
+  through repeated W-to-X and X-to-W transitions.
 - A failed disk or mapped-file page read invalidates only the slot/file mapping
   identified by the original request, not a replacement at the same virtual address.
 - The `smp-memory` QEMU suite (five CPUs, overflow-check kernel) runs `memtest`,
