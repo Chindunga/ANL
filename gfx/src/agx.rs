@@ -180,6 +180,98 @@ pub mod commands {
 }
 
  
+/// Backend-independent submission completion accounting. A driver may only
+/// advance completion after all earlier submissions have finished.
+pub mod sync {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Error { Exhausted, FutureCompletion, Regression }
+    #[derive(Debug, Default)]
+    pub struct Timeline { submitted: u64, completed: u64 }
+    impl Timeline {
+        pub const fn new() -> Self { Self { submitted: 0, completed: 0 } }
+        pub fn submitted(&self) -> u64 { self.submitted }
+        pub fn completed(&self) -> u64 { self.completed }
+        pub fn reserve(&mut self) -> Result<u64, Error> {
+            let next = self.submitted.checked_add(1).ok_or(Error::Exhausted)?;
+            self.submitted = next;
+            Ok(next)
+        }
+        pub fn complete_through(&mut self, serial: u64) -> Result<(), Error> {
+            if serial > self.submitted { return Err(Error::FutureCompletion); }
+            if serial < self.completed { return Err(Error::Regression); }
+            self.completed = serial;
+            Ok(())
+        }
+        pub fn is_complete(&self, serial: u64) -> bool { serial <= self.completed }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn timeline_is_monotonic_and_bounded() {
+            let mut t = Timeline::new();
+            assert_eq!(t.reserve(), Ok(1));
+            assert_eq!(t.reserve(), Ok(2));
+            assert!(!t.is_complete(1));
+            assert_eq!(t.complete_through(3), Err(Error::FutureCompletion));
+            assert_eq!(t.complete_through(1), Ok(()));
+            assert!(t.is_complete(1));
+            assert!(!t.is_complete(2));
+            assert_eq!(t.complete_through(0), Err(Error::Regression));
+            assert_eq!(t.complete_through(2), Ok(()));
+            assert_eq!(t.completed(), t.submitted());
+            let mut exhausted = Timeline { submitted: u64::MAX, completed: 0 };
+            assert_eq!(exhausted.reserve(), Err(Error::Exhausted));
+        }
+    }
+}
+
+/// Minimal backend contract for existing Canvas targets. Hardware-specific
+/// resources and asynchronous submission will require a separate target API.
+pub mod hal {
+    use super::{Backend, Capabilities, SoftwareQueue, SubmitError, commands::CommandBuffer};
+    use crate::Canvas;
+
+    pub trait CanvasBackend {
+        fn capabilities(&self) -> Capabilities;
+        fn submit(&mut self, commands: &CommandBuffer, target: &mut Canvas) -> Result<u64, SubmitError>;
+        fn completed(&self) -> u64;
+    }
+    pub struct SoftwareDevice {
+        caps: Capabilities,
+        queue: SoftwareQueue,
+    }
+    impl SoftwareDevice {
+        pub fn new(image_budget: usize) -> Self {
+            Self { caps: Capabilities::software(image_budget), queue: SoftwareQueue::default() }
+        }
+        pub fn backend(&self) -> Backend { Backend::Software }
+    }
+    impl CanvasBackend for SoftwareDevice {
+        fn capabilities(&self) -> Capabilities { self.caps }
+        fn submit(&mut self, commands: &CommandBuffer, target: &mut Canvas) -> Result<u64, SubmitError> {
+            self.queue.submit(commands, target)
+        }
+        fn completed(&self) -> u64 { self.queue.completed() }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::agx::commands::{Encoder, Command};
+        #[test]
+        fn software_device_uses_existing_canvas() {
+            let mut d = SoftwareDevice::new(64);
+            assert_eq!(d.capabilities().backend, Backend::Software);
+            let mut e = Encoder::new();
+            e.record(Command::Clear(0x123456)).unwrap();
+            let mut target = Canvas::new(2, 2, 0);
+            assert_eq!(d.submit(&e.finish(), &mut target), Ok(1));
+            assert_eq!(d.completed(), 1);
+            assert_eq!(target.px, alloc::vec![0x123456; 4]);
+        }
+    }
+}
+
 /// Fixed-width C-compatible descriptors. No Rust enum discriminants or pointers
 /// cross this boundary; the caller must validate all numeric values.
 /// These are layout contracts, not exported dynamic-library entry points.
