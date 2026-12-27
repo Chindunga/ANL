@@ -178,7 +178,7 @@ class Qemu:
             failures.append(f"{self.tag}: the devices were not stopped before the kernel's page tables")
         for l in sorted(set(re.findall(r"\[warn\] DMA: [^\n]*", log()))): failures.append(f"{self.tag}: {l}")
         # What a daemon with a kernel port writes is the port's: here it went where any program's lines go.
-        for d in sorted(set(re.findall(r"^proc: (powerd|netd|acpid|speechd|printd|timed|updaterd): ", log(), re.M))): failures.append(f"{self.tag}: a line of {d}'s missed its port")
+        for d in sorted(set(re.findall(r"^proc: (powerd|netd|acpid|soundd|speechd|printd|timed|updaterd): ", log(), re.M))): failures.append(f"{self.tag}: a line of {d}'s missed its port")
         # They also compare every frame with the last one, and samples of them with a full composition: a pixel that
         # changed and was not reported stays wrong on the display until something else draws over it.
         wrong = re.findall(r"damage: \d+ pixels changed outside[^\n]*|compose: \d+ pixels differ from a full composition[^\n]*", log())
@@ -993,7 +993,7 @@ def boot8():
         if want not in d: failures.append(f"dump.exfat: {want} missing")
 
 MEDIA, WAVOUT = "target/media-fat.img", "target/hda-out.wav"
-SPOKEN = None  # what the reader said in full in boot 9 (for the voice check)
+SPOKEN = SPOKEN_OVER = None  # what the reader said in full in boot 9, and what while the Player played (for the voice check)
 
 # Files that do not fit into the decoder at once: a song of four and a half minutes, a recording of 40 MiB, a film of 40 s.
 # Every ten seconds of the first two sound at a pitch of their own, so the recording of the card tells where they were played.
@@ -1042,6 +1042,14 @@ def long_media(q):
     n = q.mark(); q.drag(*bar(0.75), *bar(0.25)); came(n, 53000, 57000, "the handle dragged to a quarter of long.wav")
     time.sleep(1.5); LONG_HEARD.append(LONG_WAV(55)); LONG_NEVER.append(LONG_WAV(110))
     if len(re.findall(r"player: go to", log()[n:])) != 1: failures.append("player: dragging went to more than the last place")
+    # The daemon that mixes ends in the middle of it: the next one goes on where the song was.
+    n = q.mark(); q.click(*bar(0.85)); came(n, 185000, 189000, "a click at 85 percent of long.wav")
+    pid = re.findall(r"sound: soundd \(pid (\d+),", log())[-1]
+    k = q.mark(); q.click(100, 300); wait_for(r"wm: focus Terminal", k)
+    k = q.mark(); q.run(f"end {pid}", r"sound: soundd \(pid \d+\) ended", 10)
+    wait_for(r"sound: soundd \(pid \d+, [^\n]*started by initd", k, 20); wait_for(r"sound: start\n", k, 10)
+    time.sleep(7); LONG_HEARD.append(LONG_WAV(195))
+    q.click(640, 90); time.sleep(0.5)
     n = q.mark(); q.mon("sendkey esc", 0.5); wait_for(r"player: closed", n, 30)
     opened("long.mp4", r"H\.264 / AVC 160x120")
     n = q.mark(); q.click(*bar(0.5)); came(n, 19000, 21000, "a click in the middle of long.mp4")
@@ -1067,6 +1075,25 @@ def pitch_heard(pcm, hz):
         best = max(best, run)
     return best * 0.05
 
+# Left a tone that goes up all the time, so that every place of it is like no other; right nothing. What else is mixed with it
+# can be told from it: on the right there is only that.
+SIDE_S = 16
+def side_tone():
+    import math
+    return [round(8000 * math.sin(2 * math.pi * (300 + 40 * t) * t)) for t in (i / 48000 for i in range(48000 * SIDE_S))]
+def make_side(path):
+    import array, wave
+    both = array.array("h", [x for v in side_tone() for x in (v, 0)])
+    with wave.open(path, "wb") as w:
+        w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000); w.writeframes(both.tobytes())
+
+def speech_done(q, n, secs=30):
+    """The reader has said everything: what that was, frames of it so far."""
+    m = wait_for(r"speech: done, \d+ announcement\(s\) and ([1-9]\d*) frames of sound", n, secs)
+    if not m: failures.append("speech: the reader's announcement was not played"); return None, 0
+    said = re.findall(r"speech: say ([^\n]*)", log()[n:].split("speech: done")[0])
+    return (said[-1] if said else None), int(m.group(1))
+
 def make_boot9_disk():
     t = "target/b9src"; subprocess.run(["rm", "-rf", t]); os.makedirs(t)
     # Video: test pattern with a frame counter, a white flash and a 1 kHz beep
@@ -1083,6 +1110,7 @@ def make_boot9_disk():
         sh(f"ffmpeg -v error -y -f lavfi -i color=blue:size=160x120 -frames:v 1 -threads 1 {t}/still.{ext}")
     subprocess.run(["bash", "scripts/native-video-fixtures.sh", t], check=True)
     make_long_media(t)
+    make_side(f"{t}/side.wav")
     if os.path.exists(MEDIA): os.remove(MEDIA)
     sh(f"truncate -s 128M {MEDIA} && mkfs.fat -F 32 -n MEDIA {MEDIA} && MTOOLS_SKIP_CHECK=1 mcopy -i {MEDIA} {t}/* ::/")
 
@@ -1246,22 +1274,30 @@ def boot9():
     long_media(q)
     # The screen reader's voice: speechd (started by initd) says the announcement on the card; the host finds the
     # same sound, made by the same synthesizer, in the recording below.
+    for d, uid in (("sound: soundd", 912), ("speech: speechd", 908)):
+        if not re.search(rf"\[ ok \] {d} \(pid \d+, uid {uid}, console/memory/messages only\) started by initd", log()): failures.append(f"{d} was not started by initd")
+    wait_for(r"sound: stop after \d+ frames\n", log().rfind("sound: start"), 10)
+    global SPOKEN, SPOKEN_OVER
     n = q.mark()
-    if not re.search(r"\[ ok \] speech: speechd \(pid \d+, uid 908, console/memory/messages only\) started by initd", log()):
-        failures.append("speech: speechd was not started by initd")
     q.run("a11y reader on", r"reader: Screen reader on")
-    global SPOKEN
-    SPOKEN = None
-    if not wait_for(r"speech: done, \d+ announcement\(s\) and [1-9]\d* pages of sound", n, 30):
-        failures.append("speech: the reader's announcement was not played")
-    else:
-        # What was said in full: the last text passed to speechd before the card stopped.
-        upto = log()[n:]
-        upto = upto[:upto.index("speech: done")]
-        said = re.findall(r"speech: say ([^\n]*)", upto)
-        SPOKEN = said[-1] if said else None
-        if not SPOKEN or "Screen reader on" not in "".join(said): failures.append(f"speech: speechd was not given the announcement ({said})")
+    SPOKEN, words = speech_done(q, n)
+    # The card stops soon after the last word.
+    end = wait_for(r"speech: done[^\n]*\n(?:[^\n]*\n)*?[^\n]*sound: stop after (\d+) frames", n, 10)
+    extra = (int(end.group(1)) - words) / 48000 if end else None
+    print(f"speech: the card ran {extra:.2f} s past the last word" if end else "speech: no stop line")
+    if extra is None or not 0.5 < extra < 2: failures.append(f"speech: the card ran on after the last word ({extra} s)")
+    if not SPOKEN or "Screen reader on" not in log()[n:].split("speech: done")[0]: failures.append(f"speech: speechd was not given the announcement ({SPOKEN})")
     q.run("a11y reader off", r"a11y: screen reader off")
+    # It speaks while the Player plays, which goes on, quieter meanwhile.
+    n = q.mark(); q.type("open /media/media/side.wav")
+    wait_for(r"player: open /media/media/side.wav [^\n]*48 kHz stereo", n, 60)
+    q.click(100, 300); wait_for(r"wm: focus Terminal", n)
+    time.sleep(1.5)
+    k = q.mark(); q.run("a11y reader on", r"reader: Screen reader on")
+    SPOKEN_OVER, _ = speech_done(q, k)
+    q.run("a11y reader off", r"a11y: screen reader off")
+    m = wait_for(r"player: finished /media/media/side.wav: clock (\d+) ms \(HD Audio stream position, (\d+) underruns", n, 30)
+    if m and (int(m.group(2)) or not SIDE_S * 1000 <= int(m.group(1)) <= SIDE_S * 1000 + 200): failures.append(f"sound: side.wav under the reader's voice ended at {m.group(1)} ms with {m.group(2)} underruns")
     if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("[fail] in boot9 serial log")
     q.quit()
     # Host check: what the emulated sound card played, against the decoder's own output.
@@ -1346,40 +1382,51 @@ def boot9():
         if snr < 30:
             print(f"host: with one lost codec buffer of the emulator (2048 frames) allowed for, {gap:.1f} dB")
             if gap < 30: failures.append(f"audio: HDA {name} waveform SNR {snr:.1f} dB")
-    # What the reader said ("Screen reader on" and the focus after it): the synthesizer is deterministic, so the card must have played exactly
-    # what the host's copy of it makes (both channels carry the same voice).
-    subprocess.run(["cargo", "run", "-q", "--release", "-p", "aurora-speech", "--example", "say", "--", "target/b9-speech.wav", SPOKEN or "Screen reader on"], check=True, capture_output=True)
-    _, said = wav_samples("target/b9-speech.wav")
-    voice = list(said)
-    while voice and voice[-1] == 0: voice.pop()
-    if len(voice) < 24000:
-        failures.append("speech: the host synthesizer made no sound")
-    else:
-        # The card plays the sound bit for bit: find 64 samples of its loudest part in the left channel exactly.
-        from array import array
+    # What the reader said ("Screen reader on" and the focus after it): the synthesizer is deterministic, so the card must have
+    # played exactly what the host's copy of it makes (both channels carry the same voice).
+    from array import array
+    left, right = array("h", pcm[0::2]), array("h", pcm[1::2])
+    def voice_at(text, channel, what, last=False):
+        """Where the voice is in one channel (the first or the last time it says this), and how long."""
+        subprocess.run(["cargo", "run", "-q", "--release", "-p", "aurora-speech", "--example", "say", "--", "target/b9-speech.wav", text or "Screen reader on"], check=True, capture_output=True)
+        voice = list(wav_samples("target/b9-speech.wav")[1])
+        while voice and voice[-1] == 0: voice.pop()
+        if len(voice) < 24000: failures.append("speech: the host synthesizer made no sound"); return None
+        # Bit for bit: find 64 samples of its loudest part.
         top = max(range(64, len(voice) - 64), key=lambda i: abs(voice[i]))
-        pat = array("h", voice[top - 32:top + 32]).tobytes()
-        left = array("h", pcm[0::2]).tobytes()
-        at = left.find(pat)
+        raw, part = channel.tobytes(), array("h", voice[top - 32:top + 32]).tobytes()
+        at = raw.rfind(part) if last else raw.find(part)
         lag = at // 2 - (top - 32) if at >= 0 and at % 2 == 0 else -1
-        if lag < 0 or lag + len(voice) > len(pcm) // 2:
-            failures.append("speech: the reader's voice is not in the recording")
-        else:
-            heard_l = [pcm[(lag + j) * 2] for j in range(len(voice))]
-            heard_r = [pcm[(lag + j) * 2 + 1] for j in range(len(voice))]
-            pwr = sum(x * x for x in voice)
-            err = sum((x - y) ** 2 for x, y in zip(voice, heard_l)) + sum((x - y) ** 2 for x, y in zip(voice, heard_r))
-            snr = 10 * math.log10(2 * pwr / max(err, 1))
-            print(f"host: screen reader voice found at {lag / 48000:.2f} s, {len(voice) / 48:.0f} ms, SNR {snr:.1f} dB against the synthesizer")
-            if snr < 30: failures.append(f"speech: the card played the reader's voice at SNR {snr:.1f} dB")
-    # A new stream starts with less than one ring of sound written. More means the sound of a file closed
-    # before its stream started was still counted, and the new file's sound went where the card does not
-    # start (avc.mp4 played as silence, 2026-12-23).
-    starts = re.findall(r"sound: start: (\d+) bytes written, 0 played", log())
-    stale = [int(w) for w in starts if int(w) >= 512 * 1024]
-    print(f"host: {len(starts)} sound stream start(s), {len(stale)} after unplayed sound")
-    if not starts: failures.append("audio: no sound stream start was logged")
-    if stale: failures.append(f"audio: a stream started after {stale[0]} bytes of an earlier file's unplayed sound")
+        if lag < 0 or lag + len(voice) > len(channel): failures.append(f"speech: the reader's voice {what} is not in the recording"); return None
+        err = sum((x - y) ** 2 for x, y in zip(voice, channel[lag:]))
+        snr = 10 * math.log10(sum(x * x for x in voice) / max(err, 1))
+        print(f"host: screen reader voice {what} found at {lag / 48000:.2f} s, {len(voice) / 48:.0f} ms, SNR {snr:.1f} dB against the synthesizer")
+        if snr < 30: failures.append(f"speech: the card played the reader's voice {what} at SNR {snr:.1f} dB")
+        return lag, len(voice)
+    voice_at(SPOKEN, left, "alone, left,")
+    voice_at(SPOKEN, right, "alone, right,")
+    under = voice_at(SPOKEN_OVER, right, "over the Player", last=True)
+    # The tone under it: as it is in the file before and after, a quarter as loud meanwhile, and nothing of it left out.
+    tone = side_tone()
+    at = left.tobytes().find(array("h", tone[24000:24064]).tobytes())
+    if at < 0 or at % 2: failures.append("sound: side.wav is not in the recording")
+    elif under:
+        lag, lost = at // 2 - 24000, 0
+        def fits(k, n, quarter):
+            """Whether the tone is there from its frame k on. (A codec buffer the emulator lost moves everything after it.)"""
+            nonlocal lost
+            want = [v >> 2 if quarter else v for v in tone[k:k + n]]
+            for more in range(3 - lost):
+                o = lag + k - 2048 * (lost + more)
+                if all(a - b == w for a, b, w in zip(left[o:o + n], right[o:o + n], want)): lost += more; return True
+            return False
+        begin, end = under[0] - lag, under[0] - lag + under[1]
+        spots = [("before the voice", k, False) for k in (4800, 24000)] + [("under the voice", int(begin + (end - begin) * p), True) for p in (0.2, 0.5, 0.8)] + [("after the voice", k, False) for k in (48000 * SIDE_S - 48000, 48000 * SIDE_S - 9600)]
+        wrong = [f"{what} at {k / 48000:.2f} s" for what, k, q4 in spots if not fits(k, 4800, q4)]
+        print(f"host: side.wav is in the recording from {lag / 48000:.2f} s on, the voice over it from {begin / 48000:.2f} to {end / 48000:.2f} s of it; {len(spots) - len(wrong)} of {len(spots)} places bit for bit, {lost} codec buffer(s) lost by the emulator")
+        if wrong or lost > 1: failures.append(f"sound: side.wav was not played as it should be {', '.join(wrong)} ({lost} buffers lost)")
+    if not re.search(r"sound: start\n", log()): failures.append("audio: no start of the sound card was logged")
+    if "sound: the card did not start" in log(): failures.append("audio: the sound card did not start when it was asked to")
 
 # ---------------- boot 10: install media + virtio-gpu shown by the user-mode driver
 INSTALL, ROOT10 = "target/aurora-install-test-serial.img", "target/b10-root.img"

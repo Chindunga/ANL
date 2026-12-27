@@ -191,15 +191,13 @@ Every file the Player opens gets its own `mediad` process:
   that cannot be read is answered as such. `mediad` keeps the last 24 parts (6 MiB). The file is held open as long as
   the Player has it and stays what it was, also if it is replaced meanwhile. `mediad` parses it and reports the
   tracks, or the reason it cannot play them.
-- While playing, `mediad` writes 48 kHz stereo sound into a 512 KiB ring and pictures
-  into two slots. On every pass of the desktop loop the kernel moves whole pages of
-  sound to the HD Audio stream, carries out start, pause and stop requests, and copies
+- While playing, `mediad` writes 48 kHz stereo sound into a stream it shares with `soundd`, which mixes it with
+  what other programs play ([DRIVERS.md](DRIVERS.md#hd-audio-sound-ring-3)), and pictures
+  into two slots. On every pass of the desktop loop the kernel copies
   the newest picture after checking its size. The shared layout is in
-  `abi/mediaipc.rs`. Sound reaches the card only after it was read from `mediad`: a
-  read that fails leaves the ring where it was and logs a `[warn]` line, so nothing
-  unread is counted as played.
-- Closing the Player rewinds the HD Audio stream whether it was playing or paused, so
-  the next file's sound starts where the card starts.
+  `abi/mediaipc.rs`.
+- The screen reader speaks while something plays; the film or song is quieter meanwhile and goes on.
+- When the computer sleeps, the Player pauses, and is where it was after waking. (Until 2026-12-26 it went to the end.)
 - Closing the Player, opening another file or a decoder fault ends the process. If a
   crafted file breaks a decoder, `mediad` ends and the Player shows "the decoder
   stopped"; the kernel keeps running.

@@ -50,6 +50,19 @@ fn main() -> i32 {
     c.expect("setuid with an unknown mode", syscall(s::SYS_SETUID, 0x55, uid()), Errno::Inval.ret());
     c.expect("setuid to an id the caller does not hold", syscall(s::SYS_SETUID, s::SETUID_EFFECTIVE, 0x7fff_0000), if uid() == 0 { Errno::Inval.ret() } else { Errno::Perm.ret() });
     c.expect("a driver call from a process that has no device", syscall(s::SYS_DEV, buf.as_mut_ptr() as u64, 16), u64::MAX);
+    // Sound: what only `soundd` and the reader's voice may do, and how many streams a program can have.
+    let sound = |op, a, b| syscall4(s::SYS_SOUND, op, a, b, 0);
+    c.expect("sound: the state, asked by a program that is not soundd", sound(s::SOUND_STATE, buf.as_mut_ptr() as u64, 16), Errno::Perm.ret());
+    c.expect("sound: the card, started by a program that is not soundd", sound(s::SOUND_CARD, 1, 1), Errno::Perm.ret());
+    c.expect("sound: a stream of the reader's voice", sound(s::SOUND_OPEN, soundipc::SPEECH as u64, 0), Errno::Perm.ret());
+    c.expect("sound: a stream of an unknown kind", sound(s::SOUND_OPEN, 7, 0), Errno::Inval.ret());
+    c.expect("sound: an unknown operation", sound(99, 0, 0), Errno::Inval.ret());
+    c.expect("sound: closing a stream that is not there", sound(s::SOUND_CLOSE, 0, 0), Errno::NoEnt.ret());
+    let two = [sound::Stream::open(soundipc::PLAIN), sound::Stream::open(soundipc::PLAIN)];
+    c.expect("sound: two streams", two.iter().flatten().count() as u64, 2);
+    c.expect("sound: a third one", sound(s::SOUND_OPEN, soundipc::PLAIN as u64, 0), Errno::Again.ret());
+    drop(two);
+    c.expect("sound: another one after they ended", sound::Stream::open(soundipc::PLAIN).is_ok() as u64, 1);
     Line::new().s("abiconf: ABI 1.").u(s::ABI_MINOR as u64).s(", ").u(s::TABLE.len() as u64).s(" calls, ").u(unknown)
         .s(" other numbers; ").u(c.passed as u64).s(" checks passed, ").u(c.failed as u64).s(" failed").say();
     if c.failed == 0 { say("abiconf: the kernel conforms to the system-call table\n"); 0 } else { 1 }

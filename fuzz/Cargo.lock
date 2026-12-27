@@ -144,6 +144,7 @@ dependencies = [
  "aurora-gfx",
  "aurora-hevc",
  "aurora-media",
+ "aurora-mixer",
  "aurora-tls",
  "aurora-tpm2",
  "aurora-vfs",
@@ -200,6 +201,10 @@ dependencies = [
  "zune-core",
  "zune-jpeg",
 ]
+
+[[package]]
+name = "aurora-mixer"
+version = "0.1.0"
 
 [[package]]
 name = "aurora-tls"

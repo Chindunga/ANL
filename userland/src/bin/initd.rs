@@ -37,6 +37,7 @@ static UNITS: &[(&str, &str)] = &[
     ("powerd.toml", include_str!("../../units/powerd.toml")),
     ("netd.toml", include_str!("../../units/netd.toml")),
     ("acpid.toml", include_str!("../../units/acpid.toml")),
+    ("soundd.toml", include_str!("../../units/soundd.toml")),
     ("speechd.toml", include_str!("../../units/speechd.toml")),
     ("printd.toml", include_str!("../../units/printd.toml")),
     ("timed.toml", include_str!("../../units/timed.toml")),

@@ -33,6 +33,7 @@ aurora-aac = { path = "../media/vendor/rusty_aac" }
 aurora-hevc = { path = "../media/vendor/rust_h265" }
 powercore = { package = "powerd", path = "../powerd" }
 pictures = { path = "../pictures" }
+aurora-mixer = { path = "../mixer" }
 archive-logic = { path = "../apps/archive/logic" }
 # The version and features netd is built with (userland/Cargo.toml).
 smoltcp = { version = "=0.12.0", default-features = false, features = ["std", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "iface-max-addr-count-8", "proto-dhcpv4", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4",
@@ -156,6 +157,13 @@ bench = false
 [[bin]]
 name = "stack"
 path = "fuzz_targets/stack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mixer"
+path = "fuzz_targets/mixer.rs"
 test = false
 doc = false
 bench = false

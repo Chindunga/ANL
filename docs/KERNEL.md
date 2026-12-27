@@ -829,8 +829,8 @@ memory (`abi/mediaipc.rs`); no new system call was needed.
 
 1. The kernel starts `mediad` held, as uid 902 (`media`), with the filter
    console + memory + messages, and lets it map up to 32768 pages (the default is 4096).
-2. It sends `MSG_OPEN` (file size and name). `mediad` maps its control block and a
-   512 KiB sound ring, and prints `mediad: ctl 0x...`. The kernel reads that
+2. It sends `MSG_OPEN` (file size and name). `mediad` maps its control block
+   and prints `mediad: ctl 0x...`. The kernel reads that
    line (`proc::take_lines`; it does not reach the log) and checks the block's magic and
    version. While it waits for that it serves only `mediad`'s memory requests
    (`proc::serve_memory_only`), because the desktop loop that normally does is waiting.
@@ -840,15 +840,15 @@ memory (`abi/mediaipc.rs`); no new system call was needed.
    as answered (`got_seq`, with a bit for each that could not be read). `mediad` parses the headers and sets the
    state to opened or failed (with the reason), and goes on asking for parts while it plays.
 4. During playback each pass of the desktop loop reads the block with `proc::peek`,
-   moves whole sound pages from the ring to the HD Audio stream, carries out the
-   stream operation `mediad` asked for (start, pause, stop) and acknowledges it,
-   publishes the card's position and underruns, copies the newest picture (size checked
+   copies the newest picture (size checked
    against 4096 × 4096 and 4096 × 2304 pixels) and relays log lines and level bars.
+   It says once that the sound may start (`go`), when the window is on the screen. The sound itself
+   goes from `mediad` to `soundd`, in memory the two share ([below](#sound-driver-in-ring-3)).
    Play/pause and jumps go the other way as numbered commands. `MSG_WAKE` wakes `mediad`
    when the kernel answered.
 
 Everything `mediad` writes is treated as untrusted: a part of the file must be one of this
-file (nothing else can be read through it), offsets wrap inside the ring, a
+file (nothing else can be read through it), a
 picture that is too large is skipped, and `peek` fails on an unmapped page instead of
 faulting. If `mediad` ends, the Player stops with "the decoder stopped". Closing the
 Player, or dropping the `Playback`, ends the process.
@@ -927,14 +927,16 @@ of the next moves.
 
 The HD Audio driver (`userland/src/bin/hda.rs`) is built into the kernel image like the storage drivers and
 started after them, once the scan has left the first controller to it (`udrv::SND_PENDING`). Its mailbox
-(`snd`, `sysabi::snd`) is a header page plus the 512 KiB PCM ring. `usnd.rs` keeps the old in-kernel
-interface (`feed_pages`, `played`, `start`, `pause`, `stop`), so the Player did not change:
+(`snd`, `sysabi::snd`) is a header page, a page for the positions the controller writes, and the 512 KiB PCM ring.
+The kernel does not touch the ring (`usnd.rs`, `soundport.rs`; [ADR 0013](adr/0013-sound-mixed-by-a-daemon.md)):
 
-- sound pages are copied into the ring under the grant lock, so a driver that ends cannot free it mid-copy;
-- the clock is the position the controller writes into the header (DMA position buffer), taken modulo the
-  ring size. The driver could write a false position there too; that only mistimes playback;
+- the ring and the positions are lent to `soundd` as a shared object made of the driver's own pages (`shm::lend`). The pages
+  stay as long as somebody has them, so a driver that ends frees nothing that is still mapped;
+- `soundd` asks for the card to be started or stopped (`sound`, `SOUND_CARD`), and the main loop does it, after waking
+  the controller. If `soundd` ends, the card is stopped, as it would play its ring round and round;
 - commands wait 1 s at most; a driver that does not answer leaves the kernel without sound;
-- a restarted driver is noticed by its new pid, and the ring starts silent;
+- a restarted driver is noticed by its new pid: the card begins anew (`begun`), with a silent ring, which is lent instead of
+  the old one;
 - after S3 or D3hot the kernel raises the epoch and the driver sets the controller and codec up again
   (`Hw::resume_audio`, after the application processors are back).
 
@@ -1036,9 +1038,8 @@ get their own domains like the other user-mode drivers.
 
 - At boot, a PCI function no driver claimed goes to D3hot, unless it is a bridge, a
   display or an SMBus controller. Its command register is cleared first.
-- The HD Audio controller goes to D3hot after 30 s with no stream running and no Player
-  open: `[ ok ] pm: HD Audio 00:07.0 suspended (D3hot) after 30 s without sound`. Opening a
-  file (and `kselftest iommu`) brings it back to D0, waits the 10 ms the PCI PM spec
+- The HD Audio controller goes to D3hot after 30 s with no stream running: `[ ok ] pm: HD Audio 00:07.0 suspended (D3hot) after 30 s without sound`. Opening a
+  file, sound to be played (and `kselftest iommu`) bring it back to D0, waits the 10 ms the PCI PM spec
   asks for, and sets the controller and codec up again with the same code as an S3
   resume.
 - QEMU's HD Audio has no PM capability, so in QEMU it stays on (`[info] pm: HD Audio 00:07.0 has no PCI power management capability; it stays on`) and that path is untested. The boot policy is tested with an igb NIC, which has no AuroraOS driver.

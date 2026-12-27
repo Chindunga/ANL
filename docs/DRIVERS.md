@@ -529,11 +529,17 @@ headphones, then line out, the DAC that reaches it directly or through one mixer
 EAPD on) and one 48 kHz 16-bit stereo output stream.
 
 The kernel and the driver share one mailbox in the driver's DMA memory (`snd`, call 0x8A, layout
-`sysabi::snd`): a header page and the 512 KiB PCM ring the stream plays from. The kernel's media player
-writes sound pages into the ring and posts one command at a time (start, pause, stop, codec id). The
-controller writes its own play position into the header (its DMA position buffer), so the kernel's
-playback clock comes from the device, not from the driver. The kernel reads fixed offsets only, checks
-the stream index, filters the setup log, and touches the ring only under the grant lock.
+`sysabi::snd`): a header page, a page for the positions the controller stores (its DMA position buffer), and the 512 KiB
+PCM ring the stream plays from. The kernel posts one command at a time (start, stop, volume, codec id). It reads fixed offsets
+only, checks the stream index and filters the setup log.
+
+**Mixing.** The ring and the positions are lent to `soundd`, a daemon under initd that mixes what programs play
+([ADR 0013](adr/0013-sound-mixed-by-a-daemon.md)); no sound goes through the kernel. A program opens a stream with the call
+`sound` and writes 48 kHz stereo into memory it shares with `soundd` (`abi/soundipc.rs`, `userland/src/sound.rs`). `soundd`
+puts all there is into the card's ring, up to 2.7 s ahead, and mixes anew what the card has not reached yet when
+a stream starts, stops or changes. While the screen reader speaks, the others are 12 dB quieter. A stream that plays alone reaches
+the card bit for bit. The card stops a second after the last sound. If `soundd` ends, the kernel stops the card, and the next
+`soundd` goes on where the streams are. `services` says how many streams are open.
 
 **Volume.** One of the amplifiers on the way from the DAC to the pin sets how loud it is: the one with the widest
 range, as its capabilities say; the others stay at 0 dB (`userland/src/amp.rs`, host-tested; `volume: 74 steps at node 2`
@@ -558,7 +564,7 @@ A driver that ends is restarted like the others; the next call sees the new proc
 silent ring. After wake from sleep, or from D3hot, the kernel raises the mailbox epoch and the driver sets
 the controller and codec up again.
 
-Limits: one output and one capture stream, fixed 48 kHz stereo, one volume for all that plays, no input gain control, no
+Limits: one output and one capture stream of the card, fixed 48 kHz stereo, sound is up to 50 ms late, one volume for all that plays, no input gain control, no
 recording indicator on screen yet (the log and the audit trail only), polled.
 
 ## xHCI (USB, ring 3)

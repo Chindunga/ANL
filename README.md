@@ -110,7 +110,7 @@ Everything below runs in QEMU only; the full list is in [CHANGELOG.md](CHANGELOG
   where possible, and installed when a person says so ([App packages](docs/APP-PACKAGES.md#updates-from-a-server)).
 - **Drivers out of the kernel:** the AHCI SATA, NVMe, HD Audio, USB (xHCI, EHCI, UHCI) and PS/2 drivers now run in ring 3 (signed programs
   built into the kernel image, confined by the IOMMU; a hot-plugged NVMe drive gets its own driver process). Disks, USB
-  sticks, keyboard and mouse reports and the sound ring are reached through checked mailboxes, and a driver crash is a
+  sticks, keyboard and mouse reports and the sound card are reached through checked mailboxes, and a driver crash is a
   restart, not a kernel failure: the disk request that finds its driver gone brings it back and is sent again.
   [USERSPACE-MIGRATION.md](docs/USERSPACE-MIGRATION.md) has what comes next (the network stack runs in the `netd` service, the parsers for foreign disks in `fsd`, and the sleep and wake policy in the `powerd` daemon; see [POWER.md](docs/POWER.md)).
 - **Storage:** block cache with read-ahead, asynchronous requests and an IO scheduler, access lists, extended attributes and
@@ -602,10 +602,11 @@ import helper for formats the Player cannot yet decode.
 | Part | What it does |
 |---|---|
 | HD Audio driver (`userland/src/bin/hda.rs`, ring 3) | Ours. Resets the controller, talks to the codec over CORB/RIRB, picks an output pin (speaker, then headphones, then line out) and its DAC, powers and unmutes the path, and runs one 48 kHz 16-bit stereo output stream from a 512 KiB cyclic DMA ring. The controller writes the stream position into the shared mailbox (its DMA position buffer); that is the playback clock. |
+| Sound daemon (`userland/src/bin/soundd.rs`, `mixer/`, ring 3) | Ours. Mixes what programs play into the card's ring, which the driver shares with it; other sounds are quieter while the screen reader speaks. No sound goes through the kernel. |
 | `aurora-media` crate | WAV (8/16/24/32-bit PCM, 32-bit float, WAVE_FORMAT_EXTENSIBLE), MP3 (MPEG-1/2 layer III through `nanomp3`, a Rust port of minimp3), AVI (RIFF and OpenDML) with Motion JPEG video through `zune-jpeg` (missing Huffman tables are filled in, as MJPEG cameras expect) and PCM or MP3 sound; any rate and channel count is converted to 48 kHz stereo. `no_std`, so `mediad` uses it as is. |
 | Native AVC / HEVC | Rust software decoding of progressive 4:2:0 AVC and HEVC from regular MP4 or Annex B, including HEVC Main 10. MP4 composition timestamps control presentation. SSE2 accelerates conversion to display RGB on x86-64, not compressed video decoding. Pictures of up to 1280 × 736 coded pixels; films in MP4 may be as long as they like, as files are read in parts while they play. |
 | MP4 sound | Native AAC-LC at 44.1 or 48 kHz, mono or stereo, decoded on demand using the [freestanding `rusty_aac` port](media/vendor/rusty_aac/README.md). The Player applies common AAC priming and leading-silence edits and sends 48 kHz stereo to HD Audio. |
-| A/V sync (`media/src/sync.rs`, `kernel/src/player.rs`) | Sound is the master clock. Each pass of the event loop reads how many sample frames the card has played, and shows the newest picture whose time has come; pictures that are late are skipped, never sound. Without a sound card, the 100 Hz system timer is the clock. |
+| A/V sync (`media/src/sync.rs`, `kernel/src/player.rs`) | Sound is the master clock. `mediad` reads how many sample frames were heard, and shows the newest picture whose time has come; pictures that are late are skipped, never sound. Without a sound card, the 100 Hz system timer is the clock. |
 | Player app | Our design: a dark stage that fits the picture, a level meter for sound-only files, seek bar (click, drag, Left and Right), play/pause (Space), the format, the output device, and a live "In sync" count of skipped pictures. Only the picture and controls are redrawn while it plays. |
 
 How it was checked:
@@ -644,7 +645,7 @@ Limits, plainly:
   to be sample-exact; with its default timer mode QEMU itself drops a block
   of 2048 frames to stay on its own clock (seen in testing and checked by
   the 124 dB result with the option off).
-- Only one stream, output only, 48 kHz 16-bit. No mixing of several sounds,
+- 48 kHz 16-bit stereo; several programs can play at once (`soundd` mixes them), with
   one volume for everything that plays, no USB audio, and only the HD Audio controller
   family (most PCs since 2004) is supported.
 

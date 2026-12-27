@@ -43,6 +43,7 @@ fn start(name: &str, file: Option<&[u8]>, uid: u32, user: &str) -> Result<u32, E
     let daemon: Option<(&str, u32, fn() -> Result<u32, String>)> = match name {
         "acpid" => Some(("acpi", acpisvc::ACPI_UID, acpisvc::spawn_for_init)),
         "netd" => Some(("net", drivers::stack::NET_UID, drivers::stack::spawn_for_init)),
+        "soundd" => Some(("sound", soundport::SOUND_UID, soundport::spawn_for_init)),
         "speechd" => Some(("speech", speechport::SPEECH_UID, speechport::spawn_for_init)),
         "printd" => Some(("print", printport::PRINT_UID, printport::spawn_for_init)),
         "timed" => Some(("time", timeport::TIME_UID, timeport::spawn_for_init)),

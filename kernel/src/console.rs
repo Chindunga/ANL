@@ -418,15 +418,13 @@ impl Provider for Console {
     fn switching(&self) -> bool { self.switch.is_some() }
     fn power(&mut self, a: aurora_gfx::provider::Power) -> Result<(), String> { Provider::power(&mut self.s, a) }
     fn media_open(&mut self, path: &str) -> Result<aurora_gfx::provider::MediaInfo, String> {
-        if let Some(mut old) = self.player.take() { old.stop(self.s.host.hw.hda.as_mut()); }
+        if let Some(mut old) = self.player.take() { old.stop(); }
         let abs = self.s.abs(path);
         let Some((_, image)) = PROGRAMS.iter().find(|(n, _)| *n == "mediad") else { return Err(String::from("the media decoder is not installed")) };
-        if let Some(h) = self.s.host.hw.hda.as_mut() {
-            if let Some(l) = runtime_pm::hda_wake(h) { serial::write_line(&l); }
-            if h.running() { h.stop(); }
-        }
+        // (While the window is made, so that the sound does not wait for it.)
+        if let Some(l) = self.s.host.hw.hda.as_mut().and_then(runtime_pm::hda_wake) { serial::write_line(&l); }
         let (size, data) = self.take_up(&abs)?;
-        let pb = match player::Playback::open(&abs, size, image, self.s.host.hw.hda.as_mut()) {
+        let pb = match player::Playback::open(&abs, size, image) {
             Ok(pb) => pb,
             Err(e) => { self.let_go(data); return Err(e); }
         };

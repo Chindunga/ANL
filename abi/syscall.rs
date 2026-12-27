@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 37;
+pub const ABI_MINOR: u32 = 38;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,6 +205,18 @@ pub const AIO_REPLY_MAX: usize = CHAN_MSG_MAX - 8;
 /// it is being carried out, which cannot be undone; its answer comes. `NoEnt`: no such request is outstanding;
 /// it was answered already (the answer may be waiting to be read) or never sent.
 pub const SYS_CALL_CANCEL: u64 = 0xb5;
+/// `sound(op, a, b, c)` (ABI 1.38): streams of sound, which `soundd` mixes and the sound card plays (`abi/soundipc.rs`).
+/// `SOUND_OPEN` (a = kind) makes a stream and returns its id, for `mmap` with `MAP_SHM`; `SOUND_CLOSE` (a = id) ends it, as the
+/// end of the program does; `SOUND_KICK` (a = id) says that there is something new in it, so that `soundd` looks at once.
+/// `SOUND_STATE` (a = buffer, b = its size) and `SOUND_CARD` (a = 1 to start the card, 0 to stop it, b = the `begun` this is
+/// about, c = frames it has played; returns the request's number) are `soundd`'s own. Errors: `Perm`, `NoEnt` (no such stream
+/// of the caller), `Again` (as many streams as there can be), `NoMem`, `Srch` (`soundd` does not run), `Fault`, `Inval`.
+pub const SYS_SOUND: u64 = 0xb6;
+pub const SOUND_OPEN: u64 = 0;
+pub const SOUND_CLOSE: u64 = 1;
+pub const SOUND_KICK: u64 = 2;
+pub const SOUND_STATE: u64 = 3;
+pub const SOUND_CARD: u64 = 4;
 /// The `getid` selector for the address of the clock page (0 if the process has none).
 pub const ID_TIME_PAGE: u64 = 10;
 
@@ -654,6 +666,7 @@ pub const fn since(nr: u64) -> Option<u32> {
         SYS_LIMIT => 19,
         SYS_DRV_PM => 20,
         SYS_CALL_CANCEL => 26,
+        SYS_SOUND => 38,
         _ => return None,
     })
 }
@@ -671,7 +684,7 @@ pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
         SYS_SPAWN | SYS_EXEC if a3 & SPAWN_PATH != 0 => ALLOW_PROC | ALLOW_FILES,
         SYS_SPAWN | SYS_EXEC | SYS_THREAD => ALLOW_PROC,
         SYS_KILL | SYS_SIGACTION | SYS_SIGMASK | SYS_SETPGID | SYS_SETSID | SYS_NICE | SYS_SETPRIO | SYS_AFFINITY | SYS_CPU_SHARES | SYS_TRACE => ALLOW_SIGNAL,
-        SYS_MSG_SEND | SYS_MSG_RECV | SYS_CHAN_CREATE | SYS_CHAN_WRITE | SYS_CHAN_READ | SYS_CHAN_WAIT | SYS_HANDLE_CLOSE | SYS_PIPE_CREATE | SYS_POWER => ALLOW_IPC,
+        SYS_MSG_SEND | SYS_MSG_RECV | SYS_CHAN_CREATE | SYS_CHAN_WRITE | SYS_CHAN_READ | SYS_CHAN_WAIT | SYS_HANDLE_CLOSE | SYS_PIPE_CREATE | SYS_POWER | SYS_SOUND => ALLOW_IPC,
         SYS_SOCK_LISTEN | SYS_SOCK_CONNECT | SYS_SOCK_ACCEPT => ALLOW_SOCKET,
         SYS_SVC_REPORT => ALLOW_SERVICE,
         SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK | SYS_SND | SYS_USB | SYS_PIO | SYS_DRV_PM => ALLOW_DRIVER,
@@ -1129,7 +1142,10 @@ pub mod blk {
 pub mod snd {
     pub const MAGIC: u32 = 0x3144_4E53; // "SND1"
     pub const HEADER_BYTES: usize = 4096;
-    pub const RING_AT: usize = HEADER_BYTES;
+    /// The controller's DMA position buffer, in a page of its own: 8 bytes per stream, the first 4 the stream's position in the
+    /// ring. This page and the ring behind it are lent to `soundd`.
+    pub const POSITION_AT: usize = HEADER_BYTES;
+    pub const RING_AT: usize = POSITION_AT + 4096;
     pub const RING_PAGES: usize = 128;
     pub const RING_BYTES: usize = RING_PAGES * 4096;
     /// The capture ring (microphone or line in): the controller writes 48 kHz 16-bit stereo here, cyclically.
@@ -1173,8 +1189,6 @@ pub mod snd {
     pub const CAP_INPUT: u32 = 3;
     pub const LOG_AT: usize = 256;
     pub const LOG_BYTES: usize = 1536;
-    /// The controller's DMA position buffer: 8 bytes per stream, the first 4 the stream's position in the ring.
-    pub const POSITION_AT: usize = 2048;
     pub const MAX_STREAMS: usize = 30;
     pub const PIN_NONE: u32 = 0;
     pub const PIN_SPEAKER: u32 = 1;
@@ -1183,8 +1197,6 @@ pub mod snd {
     pub const PIN_OUTPUT: u32 = 4;
     /// Start the stream (the device plays from the ring).
     pub const OP_START: u32 = 1;
-    /// Pause it (the position stays).
-    pub const OP_PAUSE: u32 = 2;
     /// Stop it and rewind to the start of a silent ring.
     pub const OP_STOP: u32 = 3;
     /// Ask the codec for its id (one verb through the CORB and RIRB); the answer goes in `RESULT`.
@@ -1405,6 +1417,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_UNVEIL, name: "unveil", args: "path, len, mode", class: Class::Process, who: Who::Any, about: "path limits: once a process names a path, files outside the paths it named cannot be reached (UNVEIL_READ, UNVEIL_WRITE, 0 hides; the longest match decides; up to 16); unveil(0, 0, 0) locks them; threads share them, children inherit them (ABI 1.8)" },
     Sys { nr: SYS_SETUID, name: "setuid", args: "mode, uid", class: Class::Process, who: Who::Any, about: "change user ids: SETUID_EFFECTIVE switches the effective id, SETUID_ALL sets real, effective and saved ids (gives up the rest); without admin rights only to an id already held; threads share them, children inherit them (ABI 1.9)" },
     Sys { nr: SYS_POWER, name: "power", args: "op, a, b, name", class: Class::Service, who: Who::Any, about: "ask the power daemon: hold or release a sleep assertion, register for sleep and wake notices and acknowledge them, change a setting or sleep now (admin), collect an answer by its ticket, read the power status (ABI 1.10)" },
+    Sys { nr: SYS_SOUND, name: "sound", args: "op, a, b, c", class: Class::Service, who: Who::Any, about: "make a stream of sound, end it, or say there is something new in it; the sound daemon reads what streams there are and starts and stops the card (ABI 1.38)" },
     Sys { nr: SYS_MSYNC, name: "msync", args: "addr", class: Class::Memory, who: Who::Any, about: "write a file mapping made with MAP_WRITEBACK back to its file, with the caller's write rights; the file keeps its length (ABI 1.5)" },
     Sys { nr: SYS_SHM_OPEN, name: "shm_open", args: "name, len, pages, flags", class: Class::Memory, who: Who::Any, about: "create (SHM_CREATE, SHM_EXCL) or open a named shared object of the caller's user; returns its id" },
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
@@ -1476,6 +1489,7 @@ mod tests {
         assert_eq!(since(SYS_SIGMASK), Some(13));
         assert_eq!(since(SYS_TRACE), Some(14));
         assert_eq!(since(SYS_CALL_CANCEL), Some(26));
+        assert_eq!(since(SYS_SOUND), Some(38));
     }
     #[test]
     fn trace_records_round_trip() {

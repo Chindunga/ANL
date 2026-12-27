@@ -30,6 +30,7 @@ a top-level directory has no row here or the forms list an area this page does n
 | `media/` | Media | Graphics |
 | `intl/` | Accessibility and localization | Userland |
 | `speech/` | Accessibility and localization | Userland |
+| `mixer/` | Media | Graphics |
 | `netproto/src/ntp.rs`, `userland/src/bin/timed.rs`, `kernel/src/timeport.rs`, `scripts/ntpserver.py` | Networking | Networking |
 | `apppkg/src/updates.rs`, `aush/src/sysupdate.rs`, `netproto/src/http.rs`, `userland/src/bin/updaterd.rs`, `kernel/src/updateport.rs`, `tools/sign/src/bin/aurora-index.rs`, `scripts/updateserver.py` | Packages and permissions | Security |
 | `printproto/`, `userland/src/bin/printd.rs`, `kernel/src/printport.rs`, `scripts/ippprinter.py` | Drivers | Drivers |

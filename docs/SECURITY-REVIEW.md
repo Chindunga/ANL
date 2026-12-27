@@ -33,6 +33,7 @@ the kernel runs; nothing is copied into a test double.
 | `usb` | USB descriptors, the report descriptors and reports of mice and tablets, and PS/2 mouse packets. | Any device can be plugged in. |
 | `usbbus` | The class drivers (hubs, keyboards, mice, sticks) with controllers and devices that mostly behave and then do not: they stall, fall silent, answer short, lie in their status, come and go. | As above. |
 | `power` | The real `powerd` against a model of the kernel's power port, with clients that send anything. | Any program can talk to it, and it decides when the machine sleeps. |
+| `mixer` | The sound daemon's mixer, with owners of streams that say anything about them beside one that is honest: as much of that one is heard as without the others. | Any program can have a stream. |
 | `deskipc` | The desktop's messages to the kernel. | The desktop is an ordinary process. |
 | `shell` | Lines typed at the shell, run as an account and as the admin on a fixture disk. | The shell runs inside the kernel. |
 

@@ -1,0 +1,8 @@
+[package]
+name = "aurora-mixer"
+version = "0.1.0"
+edition = "2021"
+description = "AuroraOS sound: several streams mixed into the ring a sound card plays from, changed while it plays (no_std, no allocation)"
+
+[lib]
+name = "mixer"

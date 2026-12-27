@@ -378,6 +378,16 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                     };
                     complete(t, &s.spaces, 0, 0, &[], ret);
                 }
+                21 => {
+                    let g = t.group;
+                    let room = make_room(s, pid, crate::soundport::ipc::PAGES);
+                    let gone = |p: u32| !s.tasks.iter().flatten().any(|t| t.pid == p && t.state != State::Dead);
+                    let made = if room != Room::Ok { Err(Errno::NoMem) } else { crate::soundport::open(g, uid, req.1 as u32, gone) };
+                    if let Ok((_, soundd)) = made { wake_sleeper(s, soundd); }
+                    let ret = match made { Ok((id, _)) => id as u64, Err(e) => e.ret() };
+                    let Some(t) = s.tasks[i].as_mut() else { continue };
+                    if t.state != State::Dead { complete(t, &s.spaces, 0, 0, &[], ret); }
+                }
                 _ => {
                     // mem_grow: refuse only when no process can be ended to make room.
                     let may_wait = mem_may_wait(s, i);

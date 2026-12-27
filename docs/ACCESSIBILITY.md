@@ -97,15 +97,16 @@ it says to a file.
 The reader speaks through `speechd` (2026-12-23), a daemon initd starts and restarts (unit `speechd`). The
 kernel gives it its own account (speech, uid 908), the console, memory and messages only, and the speech port
 (`abi/speechipc.rs`, `kernel/src/speechport.rs`). Each `reader:` announcement goes to `speechd` as text;
-`speechd` writes its sound into a ring, and the kernel plays the ring on the HD Audio card. Announcements from
+`speechd` plays its sound like any other program, in a stream that `soundd` mixes with the others
+([DRIVERS.md](DRIVERS.md#hd-audio-sound-ring-3)). Announcements from
 one step are said together, and of several about the same element only the last ("Command line, text field,
-4 characters", not each count on the way); the next step cuts them short. While the Player plays, speech is
-held off and what was queued is dropped (the Player has the card first). Without `speechd` the reader shows
-captions only. The QEMU media boot turns the reader on and finds the announcement, bit for bit, in what the
-emulated card played (the host makes the same sound with the same crate).
+4 characters", not each count on the way); the next step cuts them short. While it speaks, everything else that plays
+is 12 dB quieter and goes on; until 2026-12-26 the reader was silent as long as the Player was open. A long announcement goes
+in parts of 119 bytes (it was cut there before, and not said at all if the cut fell inside a letter). Without `speechd` the
+reader shows captions only. The QEMU media boot turns the reader on and finds the announcement, bit for bit, in what the
+emulated card played (the host makes the same sound with the same crate), alone and over a sound the Player plays.
 
-Not yet: voices for other languages, a speaking rate or voice setting, speech mixed over the Player's sound,
-and braille.
+Not yet: voices for other languages, a speaking rate or voice setting, and braille.
 
 ## Keyboard operation
 

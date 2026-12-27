@@ -24,6 +24,10 @@ pub mod deskipc;
 /// The kernel and the speech daemon.
 #[path = "../../abi/speechipc.rs"]
 pub mod speechipc;
+/// Programs that play sound, and the sound daemon.
+#[path = "../../abi/soundipc.rs"]
+pub mod soundipc;
+pub mod sound;
 #[path = "../../abi/printipc.rs"]
 pub mod printipc;
 #[path = "../../abi/timeipc.rs"]

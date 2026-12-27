@@ -180,7 +180,6 @@ dependencies = [
  "aurora-crypto",
  "aurora-drvpack",
  "aurora-gfx",
- "aurora-media",
  "aurora-tpm2",
  "aurora-vfs",
  "aush",
@@ -209,6 +208,10 @@ dependencies = [
  "zune-core",
  "zune-jpeg",
 ]
+
+[[package]]
+name = "aurora-mixer"
+version = "0.1.0"
 
 [[package]]
 name = "aurora-preview"

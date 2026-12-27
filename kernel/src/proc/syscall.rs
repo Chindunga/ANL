@@ -1153,6 +1153,37 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
             f.rax = 0;
             switch(s, cpu, rsp)
         }
+        sysabi::SYS_SOUND => {
+            let t = s.tasks[cur].as_mut().unwrap();
+            if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
+            // Threads share their process's streams.
+            let g = t.group;
+            let r = match f.rdi {
+                // Made by the kernel task, which can take memory from others for it.
+                sysabi::SOUND_OPEN => {
+                    t.req = (0, f.rsi, 0, 0);
+                    t.svc = 21;
+                    t.taken = false;
+                    t.state = State::Grow;
+                    ask_kernel();
+                    f.rax = 0;
+                    return switch(s, cpu, rsp);
+                }
+                sysabi::SOUND_CLOSE => crate::soundport::close(g, f.rsi as u32).map(|()| { ask_kernel(); 0 }),
+                sysabi::SOUND_KICK => crate::soundport::kick(g, f.rsi as u32).map(|d| { wake_sleeper(s, d); 0 }),
+                sysabi::SOUND_STATE => crate::soundport::state(g).and_then(|w| {
+                    let mut b = [0u8; 4 * crate::soundport::ipc::STATE_WORDS];
+                    for (to, w) in b.chunks_exact_mut(4).zip(w) { to.copy_from_slice(&w.to_le_bytes()); }
+                    if f.rdx < b.len() as u64 { return Err(Errno::Inval); }
+                    let sp = t.sp_mut(&mut s.spaces).ok_or(Errno::Fault)?;
+                    if sp.user_buffer(f.rsi, b.len() as u64, true) && sp.write_all(f.rsi, &b) { Ok(b.len() as u64) } else { Err(Errno::Fault) }
+                }),
+                sysabi::SOUND_CARD => crate::soundport::card(g, f.rsi == 1, f.rdx as u32, f.r10).map(|n| { ask_kernel(); n as u64 }),
+                _ => Err(Errno::Inval),
+            };
+            f.rax = r.unwrap_or_else(|e| e.ret());
+            rsp
+        }
         sysabi::SYS_MEM_STAT => {
             let t = s.tasks[cur].as_ref().unwrap();
             f.rax = match f.rdi {

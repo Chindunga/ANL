@@ -376,6 +376,7 @@ fn snd_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
         mmio::wr32(base, O_MAGIC, MAGIC);
         mmio::wr32(base, O_EPOCH, 1);
         mmio::wr32(base, O_VOLUME, crate::usnd::volume_word());
+        crate::usnd::registered(pid, sp.dma_share(va));
         without_interrupts(|| { if let Some(g) = GRANTS.lock().iter_mut().find(|g| g.pid == pid) { g.mailbox = Some(base); } });
         ok.set(true);
         (0, None)

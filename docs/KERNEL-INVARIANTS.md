@@ -43,6 +43,8 @@ PICS (pic) – leaf, interrupts off
   **Do not take `LIST` from the syscall gate or an interrupt.**
 - **pwrport PORT → SCHED.** Power decisions call `proc` with the port held.
   Only the kernel task takes it; the syscall gate's side is `SHARED`, a leaf.
+  (`soundport`'s `PORT` is a leaf like any other. System calls take it with SCHED held, so everybody takes it with
+  interrupts off, through `with`; whoever has to be woken is returned and woken after it.)
 - **ublk IO → SCHED.** A gate, not a data lock: one disk request at a time,
   held while the driver works. It is only ever tried, so nobody spins on it.
 - **video layer STATE → SCHED.** Held while the window's pixels are copied out
@@ -321,7 +323,7 @@ early return cannot leak one, and nothing can give one back twice.
 | `owned::Block` | Contiguous bytes: a huge page, a DMA buffer, an IOMMU table | `Space` (`huge`, `dma`, `later_blocks`), `iommu::Tables` | As above. For DMA also D-1 (§5) |
 | `iommu::Domain` | A domain id and its tables | The unit's list | Only in `block`, after the unit confirmed the invalidation. If the unit is lost, its domains are kept for good on purpose |
 | `uirq::Irq` | An MSI or MSI-X vector, or an INTx line | The driver's `Grant` | When the grant ends; the device's messages are stopped first |
-| `proc::SpaceId`, `swap::Slot`, `player::Playback` | An address space's name, a swapped page, a clip's process and sound | See §3, `swap.rs`, `player.rs` | |
+| `proc::SpaceId`, `swap::Slot`, `player::Playback` | An address space's name, a swapped page, a clip's process | See §3, `swap.rs`, `player.rs` | |
 
 - `keep` gives a handle up on purpose. It is used for the kernel's own page
   tables, the clock page and the IOMMU's root and context tables.
@@ -357,7 +359,7 @@ early return cannot leak one, and nothing can give one back twice.
 | `udesk.rs` (desktop port) | No defect. Rectangles from `desktopd` are clamped to the picture and empty ones skipped before copying; presentation clamps again. Picture size is capped by `SCREEN_MAX_SIDE`. |
 | `ublk.rs` (block port) | No defect. Requests are range-checked; waits have timeouts and notice a driver that ended. The `IO` lock is held while spinning on the driver, but nothing under it dozes. |
 | `pwrport.rs` (powerd port) | One fix (§1: start without the lock). The control block is accepted only with the right magic and version. |
-| `usnd.rs`, `uchr.rs`, `player.rs` | No defect. Ring positions from the drivers and `mediad` are taken modulo the ring size; a producer more than one ring ahead is resynchronised; driver log text is reduced to printable ASCII before it is cut, so a cut cannot split a character; Player pictures are capped (`PICTURE_MAX_SIDE`, `PICTURE_MAX_PIXELS`) before the copy; sound is moved only up to the ring size. |
+| `usnd.rs`, `uchr.rs`, `player.rs` | No defect. Ring positions from the drivers and `mediad` are taken modulo the ring size; a producer more than one ring ahead is resynchronised; driver log text is reduced to printable ASCII before it is cut, so a cut cannot split a character; Player pictures are capped (`PICTURE_MAX_SIDE`, `PICTURE_MAX_PIXELS`) before the copy; the sound does not go through the kernel. `soundport.rs`: a stream is an object of the kernel's making and of a fixed size; `soundd` may ask only for start and stop, and a request about the time before the card began anew is dropped. |
 
 Per-user quota (added 2026-12-16): a channel counts against the user who made
 it (for a socket connection, the connector). An account (uid ≥ 1000) may hold

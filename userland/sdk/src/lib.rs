@@ -98,6 +98,7 @@ pub struct Cx<'a> {
     quit: bool,
     rebuild: bool,
     dialog: Option<(u32, Mode, String)>,
+    once: &'a mut Option<Once>,
 }
 
 impl Cx<'_> {
@@ -134,6 +135,18 @@ impl Cx<'_> {
     pub fn play(&mut self, path: &str) -> Result<(), Errno> {
         if !self.features.services { return Err(Errno::NoSys); }
         service(sysabi::SURF_PLAY, self.surface, path.as_bytes()).map(|_| ())
+    }
+    /// Plays a sound of the app's own once (1.15, ABI 1.38): 48 kHz, 16-bit, left and right in turn, such as
+    /// [`sound::bells`] makes. What it played before in this way ends; an empty one does only that. It ends with the app.
+    pub fn sound(&mut self, frames: Vec<i16>) -> Result<(), Errno> {
+        *self.once = None;
+        if !frames.is_empty() {
+            let mut out = sound::Stream::new()?;
+            out.play(true);
+            *self.once = Some(Once { out, frames, given: 0 });
+            Once::go_on(self.once);
+        }
+        Ok(())
     }
     /// Opens the system's print sheet for a file, named from the root (1.12, ABI 1.36). The person chooses the printer there, or
     /// closes it. The app must be able to read the file, and its window must have the keyboard focus.
@@ -403,6 +416,51 @@ pub mod time {
     pub fn now() -> Option<DateTime> { unix().map(|t| DateTime::new(t, zone())) }
 }
 
+/// Sound of the app's own (1.15, ABI 1.38), which needs no permission. For a short one there is `Cx::sound`.
+///
+/// It is 48 kHz, 16-bit, left and right in turn. How loud it is, the person says for all programs together; and it is quieter
+/// while the screen reader speaks. What an app plays while somebody else is at the screen stands still until its person is back.
+pub mod sound {
+    use super::*;
+    pub use appkit::sound::{bells, Note, RATE};
+
+    /// A stream of sound that the app fills as it is played. An app can have two at a time (`Cx::sound` is one).
+    pub struct Stream(aurora_userland::sound::Stream);
+    impl Stream {
+        /// `Errno::Again`: the app has two already, or all the system can play at once are taken.
+        pub fn new() -> Result<Stream, Errno> {
+            if !Features::for_abi(abi_minor()).sound { return Err(Errno::NoSys); }
+            aurora_userland::sound::Stream::open(aurora_userland::soundipc::PLAIN).map(Stream)
+        }
+        /// Starts it, or stops it where it is.
+        pub fn play(&mut self, on: bool) { self.0.play(on); }
+        pub fn playing(&self) -> bool { self.0.playing() }
+        /// Gives it frames to play after those it has. Returns how many it took: it holds up to 2.7 seconds.
+        pub fn write(&mut self, frames: &[i16]) -> usize { self.0.write(frames) }
+        /// How many frames it would take now.
+        pub fn room(&self) -> usize { self.0.room() as usize }
+        /// How many of the frames were heard so far. This is the time to go by for whatever is shown with the sound: it is right
+        /// to 20 ms. On a computer without a sound card it stays 0.
+        pub fn heard(&self) -> u64 { self.0.clock().0 }
+        /// How many frames it was given, or, after [`Stream::forget`], the place where it goes on.
+        pub fn written(&self) -> u64 { self.0.written() }
+        /// Drops what was not heard yet.
+        pub fn forget(&mut self) { self.0.drop_rest(); }
+        /// Whether there is a sound card. None: not known yet, a moment after the stream was made.
+        pub fn heard_here(&self) -> Option<bool> { self.0.here() }
+    }
+}
+/// A sound that is played once: what there is no room for in the stream follows, and then the stream ends.
+struct Once { out: sound::Stream, frames: Vec<i16>, given: usize }
+impl Once {
+    fn go_on(this: &mut Option<Once>) {
+        let Some(o) = this else { return };
+        o.given += o.out.write(&o.frames[o.given * 2..]);
+        let over = o.given * 2 >= o.frames.len() / 2 * 2 && o.out.heard() >= o.out.written();
+        if over || o.out.heard_here() == Some(false) { *this = None; }
+    }
+}
+
 /// The app's own log (`~/Library/Logs/<app>.log`; `applog show <app>` in the Terminal reads it back).
 /// [`log::Line`] writes to the system's log instead, for whoever builds the app (1.13).
 pub mod log { pub use aurora_userland::{applog as line, Line, APPLOG_LINE_MAX}; }
@@ -497,9 +555,10 @@ pub fn run<A: App>(app: &mut A) -> i32 {
     let mut decoder = Decoder::new();
     // The app's own controls while a file dialog has the window.
     let mut parked: Option<(Ui, FileDialog, u32)> = None;
+    let mut once = None::<Once>;
     let mut cx_state = (theme, false, false, None::<(u32, Mode, String)>);
     // While a file dialog has the window, the app still has its own controls.
-    macro_rules! cx { () => { Cx { ui: if let Some(p) = parked.as_mut() { &mut p.0 } else { &mut ui }, features, surface: id, theme: cx_state.0, quit: false, rebuild: false, dialog: None } } }
+    macro_rules! cx { () => { Cx { ui: if let Some(p) = parked.as_mut() { &mut p.0 } else { &mut ui }, features, surface: id, theme: cx_state.0, quit: false, rebuild: false, dialog: None, once: &mut once } } }
     macro_rules! after { ($cx:expr) => {{ let mut c = $cx; cx_state = (c.theme, c.quit, c.rebuild, c.dialog.take()); }} }
     life.apply(Change::Shown);
     { let mut c = cx!(); app.lifecycle(&mut c, State::Running); after!(c); }
@@ -546,6 +605,7 @@ pub fn run<A: App>(app: &mut A) -> i32 {
         told.tell(id, &ui, now);
         if now >= last_tick + 100 {
             last_tick = now;
+            Once::go_on(&mut once);
             let mut c = cx!(); app.tick(&mut c, now); after!(c);
             continue;
         }

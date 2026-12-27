@@ -155,6 +155,16 @@ fn the_1_14_interface() {
     let _ = [What::Made, What::Gone, What::Moved { from: "/a".into() }, What::Properties, What::Missed];
 }
 
+/// What 1.15 added to this crate: short sounds that an app makes.
+#[test]
+fn the_1_15_interface() {
+    use appkit::sound::{bells, Note, RATE};
+    assert!(appkit::SDK_VERSION >= (1, 15));
+    assert!(Features::for_abi(38).sound && !Features::for_abi(37).sound);
+    assert_eq!(RATE, 48_000);
+    let _: Vec<i16> = bells(&[Note { at_ms: 0, hz: 440 }]);
+}
+
 /// What 1.6 added to this crate.
 #[test]
 fn the_1_6_interface() {

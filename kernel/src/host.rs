@@ -274,6 +274,8 @@ impl Host for Kernel {
             if np != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "netd", np, drivers::stack::NET_UID)); }
             let ap = acpisvc::acpid_pid();
             if ap != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "acpid", ap, acpisvc::ACPI_UID)); }
+            let sp = soundport::pid();
+            if sp != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {}): {}", "soundd", sp, soundport::SOUND_UID, soundport::summary())); }
             let sp = speechport::pid();
             if sp != 0 { v.push(format!("    {:<13} running  pid {}, started by initd (port daemon, uid {})", "speechd", sp, speechport::SPEECH_UID)); }
             let pp = printport::pid();

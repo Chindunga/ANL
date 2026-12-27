@@ -245,7 +245,7 @@ impl Desk {
             let to = con.s.me.uid;
             let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
             // Sound and pictures belong to the screen: the previous person's playback stops.
-            if let Some(mut pb) = con.player.take() { pb.stop(con.s.host.hw.hda.as_mut()); serial::write_line(&format!("player: closed {} (session switch)", pb.path)); }
+            if let Some(mut pb) = con.player.take() { pb.stop(); serial::write_line(&format!("player: closed {} (session switch)", pb.path)); }
             let (mut next, fresh) = match self.parked.iter().position(|(u, _)| *u == to) {
                 Some(i) => (self.parked.remove(i).1, false),
                 None => {
@@ -335,8 +335,8 @@ impl Desk {
     pub(crate) fn media(&mut self, con: &mut Console) {
         {
             let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
-            // The reader's voice first: it gives the card up before the Player's sound goes in.
-            speechport::poll(con.s.host.hw.hda.as_mut(), con.player.is_some());
+            speechport::poll();
+            soundport::poll(con.s.host.hw.hda.as_mut(), con.s.me.uid);
             printport::poll();
             if stop::notice_waits() && !self.screen.locked() {
                 if let Some((title, text)) = stop::notice() {
@@ -373,10 +373,9 @@ impl Desk {
                 self.bump(r);
             }
             for req in self.screen.take_media_requests() {
-                let hda = con.s.host.hw.hda.as_mut();
                 match (req, con.player.as_mut()) {
                     (aurora_gfx::provider::MediaCtl::Toggle, Some(pb)) => { pb.toggle(); serial::write_line(&format!("player: {}", if pb.playing { "pause" } else { "play" })); }
-                    (aurora_gfx::provider::MediaCtl::Stop, Some(pb)) => { pb.stop(hda); serial::write_line(&format!("player: closed {}", pb.path)); con.player = None; }
+                    (aurora_gfx::provider::MediaCtl::Stop, Some(pb)) => { pb.stop(); serial::write_line(&format!("player: closed {}", pb.path)); con.player = None; }
                     (aurora_gfx::provider::MediaCtl::Seek(ms), Some(pb)) => pb.seek(ms),
                     _ => {}
                 }
@@ -392,7 +391,7 @@ impl Desk {
             con.feed_player();
             // The player is taken out while the desktop works on the step: the desktop may call into the session.
             if let Some(mut pb) = con.player.take() {
-                let st = pb.step(con.s.host.hw.hda.as_mut(), now_ms);
+                let st = pb.step(now_ms);
                 for l in pb.log.drain(..) { serial::write_line(&format!("[ ok ] {}", l)); }
                 if pb.take_opened() {
                     let info = media_info_of(&pb, con.s.host.hw.hda.as_ref());
@@ -410,7 +409,7 @@ impl Desk {
                     aurora_gfx::MediaDraw::Full => self.repaint(),
                 }
                 // Unless the step itself started another clip.
-                if con.player.is_none() { con.player = Some(pb); } else { pb.stop(con.s.host.hw.hda.as_mut()); }
+                if con.player.is_none() { con.player = Some(pb); } else { pb.stop(); }
             }
         }
     }

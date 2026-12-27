@@ -14,9 +14,9 @@ shared, duplicated, or held by the kernel. [ARCHITECTURE-MAP.md](ARCHITECTURE-MA
 ## Port daemons: how a daemon with a kernel port runs under initd
 
 Some daemons serve a domain the kernel exposes through a port: a control block in the daemon's memory that
-the kernel reads and writes (`pwrport.rs` for powerd, `drivers/stack.rs` for netd, `acpisvc.rs` for acpid, `speechport.rs` for speechd,
-`printport.rs` for printd). updaterd's (`updateport.rs`) also has a place for the file it hands over.
-timed has a port of messages and lines instead (`timeport.rs`): a time is all it says.
+the kernel reads and writes (`pwrport.rs` for powerd, `drivers/stack.rs` for netd, `acpisvc.rs` for acpid, `printport.rs` for printd). updaterd's (`updateport.rs`) also has a place for the file it hands over.
+timed and speechd have a port of messages and lines instead (`timeport.rs`, `speechport.rs`): a time is all the one says, and
+text all the other is given. soundd asks for the state of its port by a system call (`soundport.rs`).
 They run under their own account and sandbox, which only the kernel can give. Under initd they start like
 this:
 
@@ -53,7 +53,8 @@ the port daemons itself.
 | Networking: stack, DHCP, DNS, HTTP server, WireGuard | netd | **initd** (unit `netd`) | the adapter and the frame relay; the HTTP server's port and the static address, handed to each new netd | **One authority under initd** |
 | Firewall policy and rules | the kernel (`drivers/stack.rs`, `netproto::filter`) | — | everything | One authority, in ring 0 by choice (see below) |
 | Battery, AC, lid and thermal readings (AML) | acpid | **initd** (unit `acpid`, restarted on failure) | the tables it hands over; ends an acpid whose AML hangs | **One authority under initd** |
-| Speech (the screen reader's voice) | speechd | **initd** (unit `speechd`, restarted always) | the text to say (the reader's announcements) and the HD Audio card, which the Player has first | **One authority under initd** (2026-12-23) |
+| Sound: what the card plays | soundd | **initd** (unit `soundd`, restarted always) | who has a stream and how many; starting and stopping the card, its volume and its power (`usnd.rs`, `runtime_pm.rs`), as soundd asks or a person sets it | **One authority under initd** (2026-12-26): it mixes all that plays; the ring is memory it shares with the driver, so the kernel moves no sound |
+| Speech (the screen reader's voice) | speechd | **initd** (unit `speechd`, restarted always) | the text to say (the reader's announcements) | **One authority under initd** (2026-12-23); it plays through soundd |
 | Printing to network printers | printd | **initd** (unit `printd`, restarted always) | the printer list and the certificates trusted for `ipps://` printers (`/etc/aura/printers`), the reading of files to print with the asker's rights, the parallel port (LPT1); `printd` has no file system | **One authority under initd** (2026-12-24): the queue, the talk with printers (IPP), finding them (multicast DNS, which no other program may ask), TLS to `ipps://` printers, retries and job results; its account (print, uid 909) makes network calls only |
 | The time of day | timed | **initd** (unit `timed`, restarted always) | the clock and the machine's clock chip, set by what timed says between 2026 and 2099; which server may be asked (configd's `network-time` and `time-server`), and only while the network is up | **One authority under initd** (2026-12-25): asks the server (NTP) and takes the time an administrator sets; its account (time, uid 910) makes network calls only |
 | New versions of programs and of the system from a server | updaterd | **initd** (unit `updaterd`, restarted always) | which server may be asked (configd's `update-server`, none at first), and only while the network is up; what is installed here; the files that came (`/Library/Updates`, a system in the boot slot that is not in use), after its own check of their signatures; the installing, when a person says so or an administrator allowed it (configd's `auto-update`) | **One authority under initd** (2026-12-25): when the server is asked, whether its list is to be believed, what is fetched; its account (update, uid 911) makes network calls and has no files |

@@ -23,10 +23,11 @@ pub mod lifecycle;
 pub mod menu;
 mod picture;
 mod scroll;
+pub mod sound;
 pub mod theme;
 pub mod time;
 pub mod ui;
 pub mod watch;
 
 /// The SDK's version (major, minor). Apps built against 1.x keep working with every later 1.y.
-pub const SDK_VERSION: (u32, u32) = (1, 14);
+pub const SDK_VERSION: (u32, u32) = (1, 15);

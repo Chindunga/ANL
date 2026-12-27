@@ -1,0 +1,13 @@
+# Sound: the sole authority for what the sound card plays. initd decides when it runs; the kernel gives it its own account
+# (sound, uid 912), a sandbox of console, memory and messages, and the sound port (the streams programs play, and the sound
+# driver's ring, as shared memory), and refuses to start it for anyone but initd.
+[service]
+name = "soundd"
+exec = "soundd"
+
+[restart]
+policy = "always"
+max = 5
+backoff = "exponential"
+base_ms = 200
+stable_ms = 10000

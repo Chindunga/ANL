@@ -471,10 +471,6 @@ impl Hda {
         let sd = self.sd();
         match op {
             OP_START => { wr8(sd, rd8(sd) | 2); (ST_OK, 0) }
-            OP_PAUSE => {
-                wr8(sd, rd8(sd) & !2);
-                (if wait(20, || rd8(sd) & 2 == 0) { ST_OK } else { ST_IO }, 0)
-            }
             OP_STOP => {
                 self.setup_stream();
                 let dac = self.dac;

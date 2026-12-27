@@ -217,6 +217,7 @@ They need no permission and make no system call. The time zone may change while 
 | `cx.paste()` | Reads the clipboard. |
 | `cx.notify(title, body)` | Shows a notification with the window's title. At most one a second (`Errno::Again`); none while the screen is locked. |
 | `cx.play(path)` | Plays a sound or video file in the system player. The app must be able to read the file itself; anything else is `Errno::Inval`. |
+| `cx.sound(frames)` (1.15) | Plays a short sound of the app's own once: 48 kHz, 16-bit, left and right in turn. What it played before in this way ends; an empty one does only that. `Errno::NoSys` before ABI 1.38. |
 | `cx.print(path)` (1.12) | Opens the system's print sheet for a file the app can read, named from the root. The person chooses the printer, copies, paper and the rest there, or closes it; the app is not told which. Only while the window has the keyboard focus. What is printed is the file, so an app saves first. Printers take text, PNG, JPEG, BMP and PDF ([Printers](DRIVERS.md)); `Errno::NoSys` before ABI 1.36. |
 
 The clipboard belongs to the window that has the keyboard focus. A window in the background gets `Errno::Acces` for both `copy` and `paste`: it can neither read nor replace what the person copied.
@@ -224,6 +225,21 @@ The clipboard belongs to the window that has the keyboard focus. A window in the
 The clipboard is also emptied when the screen locks, when another person signs in, and 10 minutes after it was last set. The Terminal pastes its first line with Ctrl+V. `clipboard` in the Terminal says how much it holds and which window put it there (never what), and `clipboard clear` empties it.
 
 Notifications are kept in the notification centre (click the clock). Do Not Disturb keeps them out of sight there; they are still kept. If an app stops with its window open (a fault, out of memory, or a panic), the person gets a warning, and the notification centre offers to reopen the app.
+
+`aurora_sdk::sound` (1.15) has more: `bells(&[Note { at_ms, hz }])` makes a small bell of a few notes for `cx.sound`, and `Stream` is for
+sound that goes on:
+
+| Call | Does |
+|---|---|
+| `Stream::new()` | A stream; an app can have two at a time (`cx.sound` is one). `Errno::Again` if there is no room. It ends when it is dropped. |
+| `.write(frames)`, `.room()` | Gives it sound to play after what it has. It holds 2.7 seconds, and `write` says how many frames it took. |
+| `.play(on)`, `.forget()` | Starts it or stops it where it is; drops what was not heard yet. |
+| `.heard()`, `.written()` | How many frames were heard, and how many given. `heard` is the clock for whatever is shown with the sound, right to 20 ms. |
+| `.heard_here()` | Whether there is a sound card (`None` in the first moment). |
+
+Several programs can be heard at once, and no permission is needed. How loud it is, the person says for all together; an app cannot change
+it. While the screen reader speaks, everything else is quieter. What an app plays while somebody else is at the screen stands still
+until its person is back.
 
 ## Drag and drop
 
@@ -258,9 +274,9 @@ Event::Drop { token, .. } => {
 
 | Version | Rule |
 |---|---|
-| SDK version | `appkit::SDK_VERSION` is 1.14 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader; 1.4 undo, finding, tabs, double presses, and windows that change their size and title; 1.5 files read in parts; 1.6 the date and time; 1.7 files written in parts; 1.8 the menu of a text; 1.9 dragging text; 1.10 long work in pieces; 1.11 the app's menus on the bar; 1.12 printing; 1.13 limiting oneself, new folders, choosing a folder, the time in other places, and what a project of its own needs; 1.14 watching files). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
+| SDK version | `appkit::SDK_VERSION` is 1.15 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader; 1.4 undo, finding, tabs, double presses, and windows that change their size and title; 1.5 files read in parts; 1.6 the date and time; 1.7 files written in parts; 1.8 the menu of a text; 1.9 dragging text; 1.10 long work in pieces; 1.11 the app's menus on the bar; 1.12 printing; 1.13 limiting oneself, new folders, choosing a folder, the time in other places, and what a project of its own needs; 1.14 watching files; 1.15 sound of its own). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
 | Supported systems | ABI 1.15 and later (`appkit::compat::MIN_ABI`). `Features::for_abi(aurora_sdk::abi_minor())` says what a system offers, and the runner checks it. |
-| Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop, before 1.29 no mouse wheel, and before 1.30 no Page Up and Page Down, while the arrow keys come without Shift and the screen reader knows only the window's title. Before 1.31 windows keep their size and title, before 1.33 there is no menu of a text, before 1.34 no text is dragged, before 1.35 an app's menus are in its window, before 1.36 an app cannot print, and before 1.37 Ctrl with a digit or a sign does not reach it, so a shortcut like `Ctrl+1` does nothing there, and files on other disks (`/media`) cannot be watched. |
+| Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop, before 1.29 no mouse wheel, and before 1.30 no Page Up and Page Down, while the arrow keys come without Shift and the screen reader knows only the window's title. Before 1.31 windows keep their size and title, before 1.33 there is no menu of a text, before 1.34 no text is dragged, before 1.35 an app's menus are in its window, before 1.36 an app cannot print, before 1.37 Ctrl with a digit or a sign does not reach it, so a shortcut like `Ctrl+1` does nothing there, and files on other disks (`/media`) cannot be watched, and before 1.38 it has no sound of its own. |
 | How it is tested | `appkit` has host tests (48, plus the API tests). The QEMU display suite (`sdk_app` in `scripts/qemu-test.py`) runs `sdkdemo`, which checks the services itself. The suite then drives it as a person would: typing, clicks, the clipboard keys, a notification, the save dialog, losing and regaining the focus, and closing it. It drives `sdkpad` as well (`sdk_pad`), and the accessibility suite does with the screen reader on (`accessible_app`). |
 
 ## The samples
@@ -283,5 +299,5 @@ with parts of it cut, copied and pasted, a choice and a picture. It keeps its te
 - **Rich text and more controls:** sliders, tables and text in several styles are not done.
 - **Accessibility:** what an app draws itself is an image with a text to the screen reader. An app cannot describe parts of it yet.
 - **Drag and drop:** files can be dragged into an app but not out of one.
-- **Sound:** an app can play files through the system player, but cannot hand it samples of its own.
+- **Sound:** an app cannot record, and there is no part of the SDK that reads sound files.
 - **Language bindings:** there are none. The SDK is Rust only.

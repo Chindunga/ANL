@@ -193,7 +193,7 @@ pub(crate) fn init(con: &mut Console) {
 pub(crate) fn hardware_events(con: &mut Console) {
     for l in iommu::faults() { svclog!("[deny] {}", l); }
     {
-        let busy = con.player.is_some() || con.s.host.rec.is_some() || con.s.host.hw.hda.as_ref().is_some_and(|h| h.running());
+        let busy = con.s.host.rec.is_some() || con.s.host.hw.hda.as_ref().is_some_and(|h| h.running());
         if let Some(l) = runtime_pm::hda_tick(busy) { serial::write_line(&l); }
         // No protocol-3 powerd decides device power states: the kernel's built-in rules.
         if runtime_pm::fallback_due(pwrport::deciding_devices()) {
@@ -320,14 +320,13 @@ pub(crate) fn power(con: &mut Console, fb: &video::Framebuffer, last_input: u64,
         out.print(keep);
     }
     if let Some(pw) = plan {
+        if let Some(pb) = con.player.as_mut() { pb.rest(); }
         let (lines, slept) = power::sleep_now(&mut con.s, pw, fb);
         out.print(lines);
         if slept { out.lock("wake"); }
         pwrport::resumed(slept);
         acpisvc::resumed();
         con.resource = telemetry::Recorder::default();
-        // The sound card was reset while asleep: a clip starts over from the beginning.
-        if let Some(pb) = con.player.as_mut() { pb.stop(None); pb.ended = true; }
         out.repaint();
     }
 }
@@ -363,7 +362,7 @@ pub(crate) fn exits(con: &mut Console, out: &mut Outbox) {
                 continue;
             }
             // The last words of a daemon with a kernel port (while it runs, its port reads them).
-            let daemon = [drivers::stack::NET_UID, pwrport::POWER_UID, acpisvc::ACPI_UID, speechport::SPEECH_UID, printport::PRINT_UID, timeport::TIME_UID, updateport::UPDATE_UID].contains(uid);
+            let daemon = [drivers::stack::NET_UID, pwrport::POWER_UID, acpisvc::ACPI_UID, soundport::SOUND_UID, speechport::SPEECH_UID, printport::PRINT_UID, timeport::TIME_UID, updateport::UPDATE_UID].contains(uid);
             if *uid == udesk::DESKTOP_UID || daemon { klog!("{}", c); continue; }
             if TEST_SERIAL { serial::write_line(&format!("{}: {}", if *pid == con.shell { "out" } else { "proc" }, c)); }
         }

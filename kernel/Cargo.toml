@@ -27,7 +27,6 @@ aurora-gfx = { path = "../gfx" }
 udsp = { path = "../udsp" }
 aurafs = { path = "../aurafs" }
 aurora-vfs = { path = "../vfs" }
-aurora-media = { path = "../media" }
 libm = "0.2"
 aush = { path = "../aush", default-features = false }
 aurora-crypto = { path = "../crypto" }

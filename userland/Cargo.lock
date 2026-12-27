@@ -159,6 +159,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "aurora-mixer"
+version = "0.1.0"
+
+[[package]]
 name = "aurora-sdk"
 version = "1.0.0"
 dependencies = [
@@ -203,6 +207,7 @@ dependencies = [
  "aurafs",
  "aurora-gfx",
  "aurora-media",
+ "aurora-mixer",
  "aurora-speech",
  "aurora-tls",
  "aurora-vfs",

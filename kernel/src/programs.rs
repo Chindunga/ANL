@@ -139,7 +139,7 @@ pub(crate) static TEST_CAS: [(&str, &[u8]); 3] = [
 ];
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-pub(crate) static PROGRAMS: [(&str, &[u8]); 106] = [
+pub(crate) static PROGRAMS: [(&str, &[u8]); 107] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -196,6 +196,7 @@ pub(crate) static PROGRAMS: [(&str, &[u8]); 106] = [
     ("fsd", include_bytes!("../../target/signed/fsd")),
     ("powerd", include_bytes!("../../target/signed/powerd")),
     ("acpid", include_bytes!("../../target/signed/acpid")),
+    ("soundd", include_bytes!("../../target/signed/soundd")),
     ("speechd", include_bytes!("../../target/signed/speechd")),
     ("printd", include_bytes!("../../target/signed/printd")),
     ("timed", include_bytes!("../../target/signed/timed")),

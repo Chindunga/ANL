@@ -40,6 +40,8 @@ wifiproto = { path = "../wifiproto" }
 apppkg = { path = "../apppkg" }
 # IPP and HTTP for printd (network printing).
 printproto = { path = "../printproto" }
+# Several sounds at once, for soundd.
+mixer = { package = "aurora-mixer", path = "../mixer" }
 # Text to speech for speechd (the screen reader's voice).
 speech = { package = "aurora-speech", path = "../speech" }
 # Battery, AC adapter, lid, fan and thermal readings from the firmware's AML, for acpid.

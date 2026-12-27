@@ -38,7 +38,6 @@
 - Player: long songs and films play. A song of more than about a minute and a half did not, nor did any file over 32 MiB (MP4 over 24 MiB). Files are read in parts now while they play, so it does not matter how long they are, and they start at once. You can go to another place: click the bar or move its handle, Left and Right for ten seconds, Home for the beginning. Sound files in MP4 (`.m4a`) and WAV files over 4 GiB play, too, and an AVI whose sound is of an unknown kind is shown without it.
 - Volume: the speaker in the bar opens a slider and a mute button, and the keyboard's keys for louder, quieter, mute and play work, also those of USB headsets, and also on the sign-in screen. `volume 40`, `volume up` and `volume mute` do the same in the Terminal. Everybody's is kept for them. There was no volume control before: everything played as loud as the sound card can.
 - The battery in the bar and on the sign-in screen shows what the battery has and whether it is being charged. It was a picture that always showed 82 %, also on computers without a battery; those show none now. The sign-in screen shows the real Wi-Fi signal, too.
-- A notification that is on the screen when it is locked goes with it. It could still be read for some seconds before; only warnings stay, as they show there anyway.
 - Three new apps in Software, for whoever wants them. Calculator reckons with 30 exact digits, so 0.1 + 0.2 is 0.3. Archive opens zip files, unpacks all or one of what is in them, and makes new ones; a name in an archive can never lead out of the folder it is unpacked into. Clock shows the time in other places, and has a timer and a stopwatch.
 - Apps can say which files they open (`opens=zip` in the manifest). Files and `open` start such an app; they showed every unknown file as text before.
 - Programs are smaller: what is installed no longer carries the names of its functions, which only the developer's copy needs.
@@ -475,6 +474,11 @@
 - Settings > Backups shows how far a backup or a restore is, and what came of it.
 - `backup restore /` put the files beside the folder that was named, not into it.
 - A folder with a labelled file somewhere in it can no longer be copied or moved to a disk that does not keep labels. The file lost its label.
+- The screen reader speaks while the Player plays. The film or song goes on, quieter meanwhile. The reader was silent before as long as the Player was open, also when it was paused.
+- The screen reader says long announcements to their end. They were cut after 115 characters, and some with letters like é were not said at all.
+- The Player pauses when the computer sleeps, and is where it was after waking. It went to the end before.
+- A notification that is on the screen when it is locked goes with it. It could still be read for some seconds before; only warnings stay, as they show there anyway.
+- Clock rings when a timer is over; any of its buttons ends that. Apps can play sounds of their own, several at once (SDK 1.15, ABI 1.38).
 
 ## 0.11.0 "Prism" (tagged release, 2026-12-01)
 

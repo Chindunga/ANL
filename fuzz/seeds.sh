@@ -4,7 +4,7 @@
 # shell lines from the tests. Run from the repository root after `scripts/build-media.sh`.
 set -euo pipefail
 C=fuzz/corpus; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/net $C/print $C/wifi $C/aml $C/stack $C/updates $C/certs $C/tls $C/picture $C/paper $C/zip
+mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/mixer $C/net $C/print $C/wifi $C/aml $C/stack $C/updates $C/certs $C/tls $C/picture $C/paper $C/zip
 sel() { { printf "\\x$(printf %02x "$1")"; cat "$2"; } > "$3"; }
 # File systems (first byte: 0 scan, 1 FAT12, 2 FAT16, 3 FAT32, 4 exFAT, 5 ext, 6 NTFS, 7 ISO, 8 AuraFS, 9 APFS).
 truncate -s 1M $T/f12; mkfs.fat -F 12 $T/f12 >/dev/null; MTOOLS_SKIP_CHECK=1 mmd -i $T/f12 ::/d; echo hi > $T/hi; MTOOLS_SKIP_CHECK=1 mcopy -i $T/f12 $T/hi ::/d/hi.txt
@@ -225,7 +225,7 @@ for m in re.finditer(b"DSDT", d):
     if 36 < n < 65536 and sum(t) & 255 == 0: open(sys.argv[2], "wb").write(t); sys.exit(0)
 sys.exit("no DSDT in the machine's memory")
 PY
-# USB controllers with devices that mostly behave, and powerd with busy clients: any bytes are a run.
+# USB controllers with devices that mostly behave, powerd with busy clients, and the mixer: any bytes are a run.
 python3 - "$C" <<'PY'
 import os, random, sys
 for i in range(12):
@@ -233,6 +233,7 @@ for i in range(12):
     d = bytes([i & 1]) + bytes(r.randrange(9) if r.randrange(40) == 0 else r.randrange(9, 109) for _ in range(500))
     open(os.path.join(sys.argv[1], "usbbus", f"lives{i}"), "wb").write(d)
     open(os.path.join(sys.argv[1], "power", f"days{i}"), "wb").write(bytes([[0, 1, 2, 3][i % 4]]) + r.randbytes(800))
+    open(os.path.join(sys.argv[1], "mixer", f"owners{i}"), "wb").write(bytes(b for _ in range(200) for b in (r.choice((0x11, 0x25, 0x33, 0x81, 0x82, 0xA1, 0xD0, 0xD2, r.randrange(256))), r.randrange(256))))
 PY
 # USB descriptors: a keyboard and a mass-storage configuration (first byte picks the parser).
 python3 - "$C/usb" <<'PY'

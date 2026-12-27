@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use aurora_sdk::appkit::menu::Menu;
 use aurora_sdk::appkit::theme::Theme;
 use aurora_sdk::appkit::ui::{Action, Rect, Ui};
-use aurora_sdk::{fs, log::Line, time, App, Cx};
+use aurora_sdk::{fs, log::Line, sound, time, App, Cx};
 use clocks_logic::{apart, digits, left_written, read, written, Stopwatch, Timer};
 aurora_sdk::app_heap!();
 aurora_sdk::entry!(main);
@@ -177,6 +177,9 @@ impl Clocks {
     }
 }
 
+/// What a timer that is over sounds like: three times two notes.
+fn ring() -> [sound::Note; 6] { core::array::from_fn(|i| sound::Note { at_ms: i as u32 / 2 * 1200 + i as u32 % 2 * 180, hz: [1047, 1568][i % 2] }) }
+
 /// A tenth of the way from one colour to the other.
 fn mixed(a: u32, b: u32) -> u32 { [0, 8, 16].into_iter().fold(0, |c, s| c | (((a >> s & 255) * 9 + (b >> s & 255)) / 10) << s) }
 
@@ -207,8 +210,9 @@ impl App for Clocks {
     fn action(&mut self, cx: &mut Cx, a: Action) {
         match a {
             Action::Selected(PAGE, n) => if let Some(p) = PAGES.get(n) { self.turn_to(cx.ui, p.0); },
-            Action::Pressed(LEFT) | Action::Submitted(TYPED) => self.press(cx.ui, true),
-            Action::Pressed(RIGHT) => self.press(cx.ui, false),
+            // (Any button also ends the ringing.)
+            Action::Pressed(LEFT) | Action::Submitted(TYPED) => { let _ = cx.sound(Vec::new()); self.press(cx.ui, true) }
+            Action::Pressed(RIGHT) => { let _ = cx.sound(Vec::new()); self.press(cx.ui, false) }
             Action::Selected(LIST, _) => self.refresh(cx.ui),
             Action::Menu(MENUS, 0, n @ 0..=2) => self.turn_to(cx.ui, PAGES[n].0),
             Action::Menu(MENUS, 0, 4) => cx.quit(),
@@ -223,6 +227,8 @@ impl App for Clocks {
             let told = cx.notify("Timer", &t).is_ok();
             say(if told { "timer over, told" } else { "timer over, not told" });
             if self.page == Page::Timer { cx.ui.set_text(NOTE, &t); }
+            // (Without a sound card, or on an older system, the note has to do.)
+            if cx.sound(sound::bells(&ring())).is_ok() { say("rings"); }
         }
         self.refresh(cx.ui);
     }

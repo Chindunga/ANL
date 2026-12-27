@@ -18,13 +18,13 @@ holds that role yet.
 ```
  ring 3   apps (aush, Files, Notes, Player, Terminal, third-party .app)
           desktopd (compositor + WM)   mediad (sandboxed decoders)
-          initd ── notifyd  logd  configd  devd; port daemons: powerd  netd  acpid  speechd
-            printd  timed  updaterd
+          initd ── notifyd  logd  configd  devd; port daemons: powerd  netd  acpid  soundd
+            speechd  printd  timed  updaterd
           workers bound to a resource: desktopd (per session)  fsd (per volume)
             mediad (per clip)
             drivers (per device): ahci nvme hda xhci/ehci/uhci ps2 e1000 rtl8139
             virtio-net virtio-gpu radeon-rv100 uart lpt intel-hsw-probe
- ─────────────── syscalls (ABI 1.14, 75 calls) / channels / shared memory ───
+ ─────────────── syscalls (ABI 1.38, 79 calls) / channels / shared memory ───
  ring 0   scheduler + processes (proc, smp)   memory (paging, heap, swap, shm)
           IPC (chan, fslock)   driver brokers (udrv, uirq, ublk, uchr, uusb,
           usnd, ups2, nic, udesk, ufs, pwrport)   security (measure, entropy,
@@ -60,7 +60,8 @@ holds that role yet.
 | powerd | `userland/src/bin/powerd.rs`, crate `powerd/` | The sole power authority: sleep/wake state machine, assertions, power domains. Started and restarted by initd (unit `powerd`); only initd may start it | `pwrport`, initd | Hardware enablement |
 | netd | `userland/src/bin/netd.rs`, crates `netproto/`, `wgproto/`, `wifiproto/` | smoltcp stack, DHCP, DNS, HTTP server, WireGuard, the Wi-Fi station (the firewall runs in the kernel, and judges decrypted Wi-Fi frames netd hands back). Started and restarted by initd (unit `netd`) | `drivers/stack.rs`, NIC drivers, initd | Networking (proposed) |
 | acpid | `userland/src/bin/acpid.rs` | Runs the firmware's AML for battery, AC, lid, fan and thermal readings; reports only (powerd decides). Started and restarted by initd (unit `acpid`) | `acpisvc.rs`, initd | Hardware enablement |
-| speechd | `userland/src/bin/speechd.rs`, crate `speech/` | The screen reader's voice: turns the reader's announcements into sound (English) and hands it to the kernel for the HD Audio card. Started and restarted by initd (unit `speechd`); only initd may start it | `speechport.rs`, initd | Accessibility |
+| soundd | `userland/src/bin/soundd.rs`, crate `mixer/`, `userland/src/sound.rs` | Mixes what programs play into the sound card's ring. Started and restarted by initd (unit `soundd`); only initd may start it | `soundport.rs`, `usnd.rs`, initd | Graphics/media |
+| speechd | `userland/src/bin/speechd.rs`, crate `speech/` | The screen reader's voice: turns the reader's announcements into sound (English) and plays it. Started and restarted by initd (unit `speechd`); only initd may start it | `speechport.rs`, initd | Accessibility |
 | printd | `userland/src/bin/printd.rs`, crate `printproto/` | Printing to network printers: the queue, IPP and IPPS, finding printers. Started and restarted by initd (unit `printd`); only initd may start it | `printport.rs`, netd, initd | Drivers |
 | timed | `userland/src/bin/timed.rs`, `netproto::ntp` | The time of day: asks a server on the network (NTP) if an administrator wants that, or takes the time an administrator sets. Started and restarted by initd (unit `timed`); only initd may start it | `timeport.rs`, netd, configd's settings, initd | Networking |
 | updaterd | `userland/src/bin/updaterd.rs`, `apppkg::updates`, `netproto::http` | New versions of programs and of the system: asks the server an administrator named for its signed list and fetches what is newer than what is here. Installs nothing. Started and restarted by initd (unit `updaterd`); only initd may start it | `updateport.rs`, netd, configd's settings, initd | Packages and permissions |

@@ -270,11 +270,11 @@ pub struct Space { pub root: u64,
     /// last CPU left the space before it is dropped (`release_quarantine` holds a driver's until its DMA stopped).
     pages: Vec<Frame>, tables: Vec<Frame>, top: Frame,
     /// DMA buffers, each with the address it is mapped at.
-    dma: Vec<(Block, u64)>, pub dma_bytes: usize, pub dma_next: usize, vmas: Vec<Vma>, pub mapped: u64, pub mmap_base: u64, huge: Vec<Block>, swapped: BTreeMap<u64, Slot>,
+    dma: Vec<(Arc<Block>, u64)>, pub dma_bytes: usize, pub dma_next: usize, vmas: Vec<Vma>, pub mapped: u64, pub mmap_base: u64, huge: Vec<Block>, swapped: BTreeMap<u64, Slot>,
     /// Where the last search for pages to swap out stopped (`sweep`).
     hand: u64,
     /// While set (other threads may be running), frames and huge pages that leave the space are kept in `later` until a TLB shootdown has been done.
-    pub defer: bool, later: Vec<Frame>, later_blocks: Vec<Block>, later_shm: Vec<u32>,
+    pub defer: bool, later: Vec<Frame>, later_blocks: Vec<Arc<Block>>, later_shm: Vec<u32>,
     /// Private pages that come from files.
     back: Backing<Arc<HeldFile>>,
     /// File mappings that `msync` writes back: start address, length in bytes, path.
@@ -445,7 +445,7 @@ impl Space {
         let next_offset = usize::try_from(end - DMA_BASE).ok()?;
         let new_total = self.dma_bytes.checked_add(size)?;
         self.dma.try_reserve(1).ok()?;
-        let b = Block::new(size, 4096)?;
+        let b = Arc::new(Block::new(size, 4096)?);
         let p = b.at();
         let mut mapped = 0usize;
         while mapped < pages {
@@ -488,6 +488,8 @@ impl Space {
             va >= *start && end <= allocation_end
         })
     }
+    /// The DMA allocation that starts at `va`, to be lent to another program. It is kept until both have let go of it.
+    pub fn dma_share(&self, va: u64) -> Option<Arc<Block>> { self.dma.iter().find(|(_, start)| *start == va).map(|(b, _)| b.clone()) }
     /// Removes a DMA allocation only after its IOMMU mapping has been revoked and invalidated.
     pub fn unmap_dma(&mut self, va: u64) -> bool {
         let Some(i) = self.dma.iter().position(|(_, mapped_va)| *mapped_va == va) else { return false; };
@@ -1056,7 +1058,7 @@ impl Space {
         x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(va));
         if let Some(i) = self.huge.iter().position(|h| h.at() == f) {
             let b = self.huge.swap_remove(i);
-            if self.defer { self.later_blocks.push(b); }
+            if self.defer { self.later_blocks.push(Arc::new(b)); }
         }
     }
     /// Maps `count` 2 MiB pages of zeroed anonymous memory, 2 MiB aligned, allocated at once.

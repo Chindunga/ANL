@@ -2,10 +2,14 @@
 //! same uid) can open it by name, and names are scoped by uid, so two users can reuse a name without
 //! seeing each other. Pages are zeroed 4 KiB frames; an object lives until it is unlinked and the
 //! last mapping of it is gone.
-use crate::owned::Frame;
+//!
+//! Two kinds have no name and can be mapped by one more user, the guest: streams of sound (`stream`), and the part of a
+//! driver's DMA memory that is lent (`lend`). Both live until the kernel (`soundport`) and every mapping let go of them.
+use crate::owned::{Block, Frame};
 use crate::paging;
 use crate::proc::sysabi::{self, Errno};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use crate::klock::Mutex;
 use x86_64::instructions::interrupts::without_interrupts;
@@ -16,7 +20,8 @@ use x86_64::instructions::interrupts::without_interrupts;
 /// whose file was removed, renamed or outgrew it: its mappings keep their pages, nothing else sees them.
 /// `dirty`: a mapping of a file entry wrote to it (the CPU's dirty bit, gathered when each mapping goes or at
 /// `msync`); a writable file mapping that never wrote is not written back.
-struct Obj { id: u32, uid: u32, name: [u8; 24], len: u8, frames: Vec<Frame>, refs: u32, unlinked: bool, file: Option<String>, flen: u64, writer: Option<u32>, cut: bool, dirty: bool }
+/// `guest`: who may map it besides its user. `lent`: its pages are these of a driver's block (and `frames` is empty).
+struct Obj { guest: Option<u32>, lent: Option<(Arc<Block>, usize, usize)>, id: u32, uid: u32, name: [u8; 24], len: u8, frames: Vec<Frame>, refs: u32, unlinked: bool, file: Option<String>, flen: u64, writer: Option<u32>, cut: bool, dirty: bool }
 static OBJECTS: Mutex<Vec<Obj>> = Mutex::new(Vec::new());
 /// Cache entries whose last mapping is gone, waiting for the kernel task to write them back.
 static PENDING: Mutex<Vec<Obj>> = Mutex::new(Vec::new());
@@ -36,16 +41,35 @@ pub fn open(uid: u32, name: &[u8], pages: u64, flags: u64) -> Result<u32, Errno>
         }
         if flags & sysabi::SHM_CREATE == 0 { return Err(Errno::NoEnt); }
         if pages == 0 || pages > sysabi::SHM_MAX_PAGES { return Err(Errno::Inval); }
-        if all.iter().filter(|o| o.file.is_none()).count() >= sysabi::SHM_MAX_OBJECTS || all.iter().filter(|o| o.uid == uid && !o.unlinked).count() >= 8 { return Err(Errno::NoMem); }
-        let mut frames = Vec::new();
-        frames.try_reserve_exact(pages as usize).map_err(|_| Errno::NoMem)?;
-        for _ in 0..pages { frames.push(Frame::new().ok_or(Errno::NoMem)?); }
+        if all.iter().filter(|o| o.file.is_none() && o.guest.is_none()).count() >= sysabi::SHM_MAX_OBJECTS || all.iter().filter(|o| o.uid == uid && !o.unlinked).count() >= 8 { return Err(Errno::NoMem); }
+        let frames = zeroed(pages)?;
         let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let mut n = [0u8; 24];
         n[..name.len()].copy_from_slice(name);
-        all.push(Obj { id, uid, name: n, len: name.len() as u8, frames, refs: 0, unlinked: false, file: None, flen: 0, writer: None, cut: false, dirty: false });
+        all.push(Obj { guest: None, lent: None, id, uid, name: n, len: name.len() as u8, frames, refs: 0, unlinked: false, file: None, flen: 0, writer: None, cut: false, dirty: false });
         Ok(id)
     })
+}
+
+fn zeroed(pages: u64) -> Result<Vec<Frame>, Errno> {
+    let mut frames = Vec::new();
+    frames.try_reserve_exact(pages as usize).map_err(|_| Errno::NoMem)?;
+    for _ in 0..pages { frames.push(Frame::new().ok_or(Errno::NoMem)?); }
+    Ok(frames)
+}
+
+/// An object of `uid`'s without a name that `guest` may map, too. The caller holds it, and lets go with `detach`.
+pub fn stream(uid: u32, pages: u64, guest: u32) -> Result<u32, Errno> { Ok(nameless(uid, zeroed(pages)?, None, guest)) }
+/// The same with `pages` pages of a driver's block, from the byte `from` on, which only `guest` may map.
+pub fn lend(block: Arc<Block>, from: usize, pages: usize, guest: u32) -> Option<u32> {
+    if from % 4096 != 0 || from.checked_add(pages.checked_mul(4096)?)? > block.size() { return None; }
+    Some(nameless(guest, Vec::new(), Some((block, from, pages)), guest))
+}
+fn nameless(uid: u32, frames: Vec<Frame>, lent: Option<(Arc<Block>, usize, usize)>, guest: u32) -> u32 {
+    let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let o = Obj { guest: Some(guest), lent, id, uid, name: [0; 24], len: 0, frames, refs: 1, unlinked: true, file: None, flen: 0, writer: None, cut: false, dirty: false };
+    without_interrupts(|| OBJECTS.lock().push(o));
+    id
 }
 
 pub fn unlink(uid: u32, name: &[u8]) -> Result<(), Errno> {
@@ -63,21 +87,25 @@ pub fn attach(id: u32, uid: u32, pages: u64) -> Result<Vec<u64>, Errno> {
     without_interrupts(|| {
         let mut all = OBJECTS.lock();
         let Some(o) = all.iter_mut().find(|o| o.id == id && o.file.is_none()) else { return Err(Errno::NoEnt) };
-        if uid != 0 && o.uid != uid { return Err(Errno::Acces); }
-        if pages == 0 || pages > o.frames.len() as u64 { return Err(Errno::Inval); }
+        if uid != 0 && o.uid != uid && o.guest != Some(uid) { return Err(Errno::Acces); }
+        let there = o.lent.as_ref().map_or(o.frames.len(), |l| l.2);
+        if pages == 0 || pages > there as u64 { return Err(Errno::Inval); }
         let mut v = Vec::new();
         v.try_reserve_exact(pages as usize).map_err(|_| Errno::NoMem)?;
-        v.extend(o.frames[..pages as usize].iter().map(Frame::at));
+        match &o.lent {
+            Some((b, from, _)) => v.extend((0..pages).map(|i| b.at() + *from as u64 + i * 4096)),
+            None => v.extend(o.frames[..pages as usize].iter().map(Frame::at)),
+        }
         o.refs += 1;
         Ok(v)
     })
 }
 
-/// Drops a mapping reference; frees the object if it was unlinked and unused.
 /// Records that a mapping wrote to entry `id`.
 pub fn mark_dirty(id: u32) {
     without_interrupts(|| { if let Some(o) = OBJECTS.lock().iter_mut().find(|o| o.id == id) { o.dirty = true; } })
 }
+/// Drops a reference (a mapping's, or the kernel's own); frees the object if it was unlinked and unused.
 pub fn detach(id: u32) {
     without_interrupts(|| {
         let mut all = OBJECTS.lock();
@@ -134,7 +162,7 @@ pub fn attach_file(writer: Option<u32>, path: &str, data: &[u8], pages: u64) -> 
                         frames.push(f);
                     }
                     let id = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                    all.push(Obj { id, uid: 0, name: [0; 24], len: 0, frames, refs: 0, unlinked: true, file: Some(String::from(path)), flen: data.len() as u64, writer: None, cut: false, dirty: false });
+                    all.push(Obj { guest: None, lent: None, id, uid: 0, name: [0; 24], len: 0, frames, refs: 0, unlinked: true, file: Some(String::from(path)), flen: data.len() as u64, writer: None, cut: false, dirty: false });
                 }
                 all.len() - 1
             }

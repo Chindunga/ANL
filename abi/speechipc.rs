@@ -2,52 +2,49 @@
 //!
 //! `speechd` is the sole authority for speech. initd starts it (its `speechd` unit); the kernel creates it
 //! under its own account (speech, uid 908) with the console, memory and messages only, and refuses to start
-//! it for anyone but initd. It turns text into sound with the `speech` crate and hands the sound to the kernel,
-//! which plays it on the HD Audio card between clips of the Player (the Player comes first).
+//! it for anyone but initd. It turns text into sound with the `speech` crate and plays it as a stream of its own
+//! (`abi/soundipc.rs`); what else plays is quieter meanwhile.
 //!
-//! Start-up:
-//!   1. The kernel sends `[MSG_START]`.
-//!   2. `speechd` maps the control block ([`Ctl`]) and the sound ring ([`RING_BYTES`]) and prints
-//!      `speechd: ctl <hex address>` once.
-//!
-//! Then, for each thing to say, the kernel sends `[MSG_SAY, seq: u32 LE, text...]` (UTF-8, at most
-//! [`TEXT_MAX`] bytes; `seq` counts up from 1). A new message replaces whatever is still being said: `speechd`
-//! stops making the old sound, sets `say_at` to the ring position where the new sound starts and then
-//! `say_seq` to its `seq`, and writes the new sound from there. The kernel drops everything before `say_at`
-//! once it sees the `seq` it sent. `speechd` writes whole pages of 48 kHz 16-bit stereo, the last one padded
-//! with silence, and moves `ring_wr` after each. It writes only while `ring_wr - ring_rd` leaves a page free;
-//! the kernel sends `[MSG_WAKE]` after it took pages. `idle` is 1 once everything sent has been written.
-//! `MSG_STOP` drops what is left (the Player started, or the reader was turned off).
+//! The kernel first sends `[MSG_START, test image: 0 or 1]` (test images have one line in the log for each time that everything
+//! was said). Then, for each thing to say, it sends `[MSG_SAY, text...]` (UTF-8, at most [`TEXT_MAX`] bytes), which replaces
+//! whatever is still being said. What is longer goes on in `[MSG_MORE, text...]`, up to [`PARTS`] messages in all.
 //!
 //! `speechd` makes no decision about what is said: the kernel passes on the screen reader's announcements.
 pub const MSG_START: u8 = 1;
 pub const MSG_SAY: u8 = 2;
-pub const MSG_WAKE: u8 = 3;
-pub const MSG_STOP: u8 = 4;
-pub const MAGIC: u32 = 0x5350_4b31; // "SPK1"
-pub const VERSION: u32 = 1;
-/// The sound ring: 256 KiB, about 1.4 s of 48 kHz stereo.
-pub const RING_BYTES: u64 = 256 * 1024;
-/// Longest text in one message.
-pub const TEXT_MAX: usize = 200;
+pub const MSG_MORE: u8 = 3;
+/// Longest text in one message (`MSG_MAX`, less the kind), and most messages for one thing to say: a mailbox holds four.
+pub const TEXT_MAX: usize = 119;
+pub const PARTS: usize = 3;
 
-#[repr(C)]
-pub struct Ctl {
-    pub magic: u32,
-    pub version: u32,
-    /// The ring's address in `speechd`.
-    pub ring_addr: u64,
-    /// Bytes written to the ring since start (counts up; the ring position is this modulo `RING_BYTES`).
-    pub ring_wr: u64,
-    /// Bytes the kernel has taken (written by the kernel).
-    pub ring_rd: u64,
-    /// The last `seq` whose sound has started (written after `say_at`).
-    pub say_seq: u32,
-    /// 1 when everything sent has been turned into sound and written.
-    pub idle: u32,
-    /// Where the sound of `say_seq` starts in the ring (a `ring_wr` value).
-    pub say_at: u64,
-    /// Things said since start, and milliseconds of sound made (for `services` and the tests).
-    pub said: u32,
-    pub said_ms: u32,
+/// Cuts a text into messages, between words where that is possible. What does not fit is left out.
+pub fn parts(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    (0..PARTS).map_while(move |_| {
+        if rest.is_empty() { return None; }
+        let mut end = rest.len().min(TEXT_MAX);
+        while !rest.is_char_boundary(end) { end -= 1; }
+        if end < rest.len() { if let Some(i) = rest[..end].rfind(' ').filter(|i| *i > 0) { end = i + 1; } }
+        let (part, more) = rest.split_at(end);
+        rest = more;
+        Some(part)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_long_text_is_cut_between_words() {
+        assert_eq!(parts("").count(), 0);
+        assert_eq!(parts("Files").collect::<std::vec::Vec<_>>(), ["Files"]);
+        let long = "wort ".repeat(60);
+        let p: std::vec::Vec<_> = parts(&long).collect();
+        assert_eq!((p.len(), p.concat().len()), (3, 300));
+        assert!(p.iter().all(|t| t.len() <= TEXT_MAX && t.ends_with(' ')));
+        // One word that does not fit is cut between two letters.
+        let long = "é".repeat(400);
+        let p: std::vec::Vec<_> = parts(&long).collect();
+        assert_eq!(p.iter().map(|t| t.len()).collect::<std::vec::Vec<_>>(), [118, 118, 118]);
+    }
 }

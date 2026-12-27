@@ -1,12 +1,10 @@
-//! The Player's kernel side: the sound card and the screen.
+//! The Player's kernel side: the file and the screen.
 //!
 //! Files are parsed and decoded outside the kernel, in `mediad` (see `abi/mediaipc.rs` and
 //! `userland/src/bin/mediad.rs`): one process per opened file, under the media account, with a system-call
 //! filter that leaves it the console, memory and messages. On every pass of the desktop loop the kernel copies in the
-//! parts of the file that it asks for, moves whole pages of sound from `mediad`'s ring to the HD Audio stream, carries
-//! out the stream operations it asks for, and takes the newest picture. A file that breaks a decoder ends
-//! `mediad`, not the kernel: the Player shows an error.
-use crate::usnd::Hda;
+//! parts of the file that it asks for and takes the newest picture. The sound does not come this way (`soundport`). A file that
+//! breaks a decoder ends `mediad`, not the kernel: the Player shows an error.
 use crate::proc;
 use crate::proc::sysabi;
 use alloc::format;
@@ -27,9 +25,9 @@ pub const MEDIA_UID: u32 = 902;
 const MAP_LIMIT_PAGES: u64 = 32768;
 const OPEN_WAIT_MS: u64 = 5_000;
 const PARSE_WAIT_MS: u64 = 60_000;
+/// How long it may take to pause before the machine sleeps.
+const REST_WAIT_MS: u64 = 300;
 
-/// Pages of sound the card takes at most.
-const PAGES_ON_CARD: usize = crate::usnd::CARD_PAGES;
 /// A desktop pass this soon after the one before is calm: the next picture can be taken in time.
 const CALM_MS: u64 = 150;
 /// The longest the sound waits for a calm pass after the file turned out readable.
@@ -60,14 +58,12 @@ pub struct Playback {
     frame_seen: u32,
     log_seen: u32,
     levels_seen: u32,
-    sink_seen: u32,
     cmd_seq: u32,
     /// What the person did that was not yet handed to `mediad` (command, moment), and whether something is waiting for its answer.
     todo: VecDeque<(u32, u64)>,
     asked: bool,
     /// Where it is going: that is where it is, for the window and the next step from there, until `mediad` is there.
     aim: Option<u64>,
-    ring_rd: u64,
     /// When the last step ran and how many slow passes were logged (diagnostics: a long desktop pass delays pictures).
     last_step: u64,
     gap_notes: u32,
@@ -78,12 +74,10 @@ pub struct Playback {
     opened: bool,
     /// When the file turned out readable (ms; 0 before): the sound waits for a calm desktop pass after it.
     opened_at: u64,
-    /// The sound has started (or may start) on its own: no more holding.
+    /// The sound may start.
     started: bool,
     /// Size of the file handed over, in bytes (for the log).
     pub size: u64,
-    /// Notes about the sound ring logged so far (at most four a file).
-    sound_notes: u32,
     /// Something about the file could not be read, and was logged.
     noted: bool,
 }
@@ -190,7 +184,7 @@ impl Drop for Decoder { fn drop(&mut self) { self.end(); } }
 impl Playback {
     /// Starts `mediad` for a file of `size` bytes, whose parts the caller then brings with `supply` as long as this lives.
     /// `step` reports when it knows what is in it, or the error.
-    pub fn open(path: &str, size: u64, image: &[u8], hda: Option<&mut Hda>) -> Result<Playback, String> {
+    pub fn open(path: &str, size: u64, image: &[u8]) -> Result<Playback, String> {
         // The path as mediad names the file in its log lines (the end of it, if it is too long for one message).
         let name = path.as_bytes();
         let name = &name[name.len().saturating_sub(sysabi::MSG_MAX - 9)..];
@@ -202,9 +196,8 @@ impl Playback {
         let dec = Decoder::start(size, image, &msg, Some(sysabi::PRIO_HIGH))?;
         let mut pb = Playback { path: String::from(path), dec, playing: false, ended: false, log: Vec::new(), error: None,
             audio_failed: false, video: String::new(), audio: String::new(), dur_ms: 0, flags: 0, presented: 0, shown: 0, dropped: 0, pos_ms: 0,
-            frame_seen: 0, log_seen: 0, levels_seen: 0, sink_seen: 0, cmd_seq: 0, todo: VecDeque::new(), asked: false, aim: None, ring_rd: 0, last_step: 0, gap_notes: 0, gone: false,
-            opening: None, opened: false, opened_at: 0, started: false, size, sound_notes: 0, noted: false };
-        pb.put(offset_of!(Ctl, hda_ready), &(hda.as_ref().is_some_and(|h| h.ready()) as u32).to_le_bytes());
+            frame_seen: 0, log_seen: 0, levels_seen: 0, cmd_seq: 0, todo: VecDeque::new(), asked: false, aim: None, last_step: 0, gap_notes: 0, gone: false,
+            opening: None, opened: false, opened_at: 0, started: false, size, noted: false };
         pb.opening = Some(now_ms());
         Ok(pb)
     }
@@ -268,15 +261,31 @@ impl Playback {
         self.aim = Some(to_ms);
     }
 
-    /// Stops for good (window closed): the decoder ends and the sound card is rewound, running or not. Rewinding
-    /// only a running stream left behind the sound written for one that had not started yet (a file closed
-    /// while its start waited for a calm desktop): the next file's sound went after it while the card started
-    /// from the ring's beginning, so the stale part played instead (boot 9's avc.mp4, intermittently,
-    /// 2026-12-23).
-    pub fn stop(&mut self, hda: Option<&mut Hda>) {
-        if let Some(h) = hda { h.stop(); }
+    /// Stops for good (window closed). The decoder ends, and its stream of sound with it.
+    pub fn stop(&mut self) {
         self.end_decoder();
         self.playing = false;
+    }
+
+    fn command(&mut self, cmd: u32, arg: u64) {
+        self.cmd_seq = self.cmd_seq.wrapping_add(1);
+        self.put(offset_of!(Ctl, cmd), &cmd.to_le_bytes());
+        self.put(offset_of!(Ctl, cmd_arg), &arg.to_le_bytes());
+        self.put(offset_of!(Ctl, cmd_seq), &self.cmd_seq.to_le_bytes());
+        proc::kernel_send(self.dec.pid, &[ipc::MSG_WAKE]);
+        self.asked = true;
+    }
+    /// Pauses, and waits a moment until it has: the machine is about to sleep. It is there after the wake, where it was.
+    pub fn rest(&mut self) {
+        if self.gone || self.opening.is_some() { return; }
+        self.todo.clear();
+        self.aim = None;
+        // What it was asked before may have been to pause.
+        for ask in [false, true] {
+            if ask { if !self.dec.look().is_some_and(|c| c.playing != 0) { return; } self.command(ipc::CMD_TOGGLE, 0); }
+            let (dec, seq) = (&self.dec, self.cmd_seq);
+            wait_until(dec.pid, REST_WAIT_MS, || dec.look().is_none_or(|c| c.cmd_ack == seq));
+        }
     }
 
     fn end_decoder(&mut self) {
@@ -284,8 +293,8 @@ impl Playback {
         self.gone = true;
     }
 
-    /// One pass of the desktop loop: sound to the card, stream operations, the newest picture, status.
-    pub fn step(&mut self, mut hda: Option<&mut Hda>, now_ms: u64) -> Step {
+    /// One pass of the desktop loop: the newest picture, status, commands.
+    pub fn step(&mut self, now_ms: u64) -> Step {
         let idle = Step { frame: None, pos_ms: self.pos_ms, levels: None };
         if self.gone { return idle; }
         if self.opening.is_some() {
@@ -304,48 +313,19 @@ impl Playback {
         let Some(c) = self.dec.look() else {
             self.log.push(format!("player: the decoder (pid {}) ended; playback of {} stopped", self.dec.pid, self.path));
             self.error = Some(String::from("the decoder stopped"));
-            if let Some(h) = hda.as_deref_mut() { h.stop(); }
             self.playing = false;
             self.end_decoder();
             return idle;
         };
-        // Sound first, so a stream that starts has its first pages.
-        let t0 = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
-        if let Some(h) = hda.as_deref_mut() { self.move_sound(h, c.ring_wr, c.ring_addr); }
-        let t1 = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
-        if (t1 - t0) * 10 > 40 && self.gap_notes < 6 { self.gap_notes += 1; self.log.push(format!("player: moving sound to the card took {} ms", (t1 - t0) * 10)); }
         // After the file turned out readable, the desktop draws the Player's details, its window and whatever else
         // changed (two to four slow frames under emulation). The sound, and with it the clock, starts in the first
         // calm pass after them (one that came within `CALM_MS` of the one before), so no picture falls due while
         // the desktop cannot take it; at most `START_HOLD_MS` after opening, however busy the desktop stays.
-        let hold = c.sink_op == ipc::SINK_START && !self.started && self.opened_at != 0
-            && (self.opened || gap > CALM_MS) && now_ms.saturating_sub(self.opened_at) < START_HOLD_MS;
-        if c.sink_op == ipc::SINK_START && c.sink_seq != self.sink_seen && !hold && self.opened_at != 0 && !self.started {
+        let waited = now_ms.saturating_sub(self.opened_at);
+        if !self.started && self.opened_at != 0 && (!self.opened && gap <= CALM_MS || waited >= START_HOLD_MS) {
             self.started = true;
-            let waited = now_ms.saturating_sub(self.opened_at);
             if waited > 2 * CALM_MS { self.log.push(format!("player: sound started {} ms after opening, once the desktop was calm", waited)); }
-        }
-        if c.sink_seq != self.sink_seen && !hold {
-            if let Some(h) = hda.as_deref_mut() {
-                let t2 = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
-                match c.sink_op {
-                    ipc::SINK_START => h.start(),
-                    ipc::SINK_PAUSE => h.pause(),
-                    ipc::SINK_STOP => { h.stop(); self.ring_rd = c.ring_wr; }
-                    _ => {}
-                }
-                let t3 = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
-                if (t3 - t2) * 10 > 40 && self.gap_notes < 6 { self.gap_notes += 1; self.log.push(format!("player: sound request {} took {} ms in the driver", c.sink_op, (t3 - t2) * 10)); }
-            } else if c.sink_op == ipc::SINK_STOP { self.ring_rd = c.ring_wr; }
-            self.sink_seen = c.sink_seq;
-        }
-        let (played, at, underruns) = match hda.as_deref_mut() { Some(h) => (h.played(), if h.running() { self::now_ms() } else { 0 }, h.underruns()), None => (0, 0, 0) };
-        let mut clock = [0u8; 24];
-        for (to, v) in clock.chunks_exact_mut(8).zip([played, at, played ^ at]) { to.copy_from_slice(&v.to_le_bytes()); }
-        self.put(offset_of!(Ctl, ring_rd), &self.ring_rd.to_le_bytes());
-        self.put(offset_of!(Ctl, clock), &clock);
-        self.put(offset_of!(Ctl, underruns), &underruns.to_le_bytes());
-        if self.put(offset_of!(Ctl, sink_ack), &self.sink_seen.to_le_bytes()) && c.sink_ack != self.sink_seen {
+            self.put(offset_of!(Ctl, go), &1u32.to_le_bytes());
             proc::kernel_send(self.dec.pid, &[ipc::MSG_WAKE]);
         }
         // The newest picture.
@@ -371,12 +351,7 @@ impl Playback {
         // Commands: one at a time, each answered before the next goes.
         if self.asked && c.cmd_ack == self.cmd_seq { self.asked = false; }
         if let Some((cmd, arg)) = if self.asked || c.cmd_ack != self.cmd_seq { None } else { self.todo.pop_front() } {
-            self.cmd_seq = self.cmd_seq.wrapping_add(1);
-            self.put(offset_of!(Ctl, cmd), &cmd.to_le_bytes());
-            self.put(offset_of!(Ctl, cmd_arg), &arg.to_le_bytes());
-            self.put(offset_of!(Ctl, cmd_seq), &self.cmd_seq.to_le_bytes());
-            proc::kernel_send(self.dec.pid, &[ipc::MSG_WAKE]);
-            self.asked = true;
+            self.command(cmd, arg);
         }
         self.playing = c.playing != 0;
         self.ended = c.ended != 0;
@@ -389,49 +364,6 @@ impl Playback {
         self.dur_ms = c.dur_ms;
         if c.has_error != 0 && self.error.is_none() { self.error = Some(String::from(ipc::text(&c.error))); }
         Step { frame, pos_ms: self.pos_ms, levels }
-    }
-
-    /// Moves whole pages from mediad's sound ring to the card, as far as both allow. The pages are read from
-    /// mediad first and only what was read goes to the card: a read that fails leaves the ring where it was for
-    /// the next pass (and is logged), where it used to be fed to the card as pages of silence that the clock
-    /// counted as played.
-    fn move_sound(&mut self, h: &mut Hda, wr: u64, ring: u64) {
-        if wr < self.ring_rd || wr - self.ring_rd > ipc::RING_BYTES {
-            if self.sound_notes < 4 {
-                self.sound_notes += 1;
-                self.log.push(format!("player: the decoder's sound ring moved from {} to {}; skipped to its write position", self.ring_rd, wr));
-            }
-            self.ring_rd = wr;
-            return;
-        }
-        let queued = h.queued_pages();
-        let room = PAGES_ON_CARD.saturating_sub(queued);
-        let pages = (((wr - self.ring_rd) / 4096) as usize).min(room);
-        if pages == 0 { return; }
-        let mut data = alloc::vec![0u8; pages * 4096];
-        let mut got = 0usize;
-        while got < data.len() {
-            let at = (self.ring_rd + got as u64) % ipc::RING_BYTES;
-            let n = (data.len() - got).min((ipc::RING_BYTES - at) as usize);
-            if !proc::peek(self.dec.pid, ring + at, &mut data[got..got + n]) {
-                if self.sound_notes < 4 {
-                    self.sound_notes += 1;
-                    self.log.push(format!("[warn] player: could not read the decoder's sound ring at {:#x}+{:#x}; trying again", ring, at));
-                }
-                break;
-            }
-            got += n;
-        }
-        let got = got / 4096 * 4096;
-        if got == 0 { return; }
-        let mut off = 0usize;
-        h.feed_pages(got / 4096, &mut |buf: &mut [i16]| {
-            let n = (buf.len() * 2).min(got - off);
-            for (j, v) in buf[..n / 2].iter_mut().enumerate() { *v = i16::from_le_bytes([data[off + 2 * j], data[off + 2 * j + 1]]); }
-            off += n;
-            n / 2
-        });
-        self.ring_rd += off as u64;
     }
 
     pub fn stats(&self) -> (u64, u64) { (self.presented, self.dropped) }

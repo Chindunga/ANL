@@ -1,7 +1,8 @@
 //! The kernel and the media decoder process (`mediad`).
 //!
 //! Files are parsed and decoded in `mediad`, a ring-3 process with a system-call filter (console, memory and
-//! messages only) under its own account. The kernel keeps the sound card and the screen. They share one
+//! messages only) under its own account. The kernel keeps the screen; the sound is a stream of its own (`abi/soundipc.rs`),
+//! which does not concern the kernel. They share one
 //! control block, [`Ctl`], which lives in `mediad`'s memory; the kernel reads and writes it there.
 //!
 //! Start-up: the kernel starts `mediad` and sends it [`MSG_OPEN`] (file length, then the file name).
@@ -14,10 +15,8 @@
 //!
 //! Playback: `mediad` runs the player every few milliseconds. Each field below is written by one side only.
 //! Pictures go through two slots: picture `n` is written to slot `n % 2` and published by `frame_seq = n`;
-//! it is written only once the kernel has taken picture `n - 2` (`frame_taken`). Sound goes through a ring
-//! of whole 4 KiB pages of 48 kHz stereo samples (`ring_wr` and `ring_rd` count bytes since the start).
-//! Sound-card operations (start, pause, stop) are requests (`sink_seq`, `sink_op`) the kernel carries out
-//! and acknowledges (`sink_ack`), with the samples played published in `clock`.
+//! it is written only once the kernel has taken picture `n - 2` (`frame_taken`). The sound, and
+//! the clock with it, does not start before the kernel says so (`go`): when the window is on the screen.
 //! Commands from the Player window (play or pause, go to a moment) go the other way (`cmd_seq`, `cmd`, `cmd_arg`, `cmd_ack`).
 //!
 //! A picture for the wallpaper starts with [`MSG_STILL`] in place of [`MSG_OPEN`]; the file is read the same way. In
@@ -25,12 +24,10 @@
 //! `mediad`.
 
 pub const MAGIC: u32 = 0x4D45_4449; // "MEDI"
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 pub const TEXT: usize = 160;
 pub const LOGS: usize = 4;
 pub const BARS: usize = 32;
-/// Sound ring: as large as the card's own buffer.
-pub const RING_BYTES: u64 = 128 * 4096;
 /// Parts of the file on their way at once, and how long one is at most.
 pub const WANTS: usize = 4;
 pub const PART_MAX: u32 = 256 << 10;
@@ -43,7 +40,7 @@ pub const STILL_MAX_SIDE: u32 = 7680;
 
 /// Messages from the kernel (the first byte; sender pid 0).
 pub const MSG_OPEN: u8 = 1;
-/// Something for `mediad` to look at: a part of the file, a command or a sound-card acknowledgement.
+/// Something for `mediad` to look at: a part of the file, a command, or that the sound may start.
 pub const MSG_WAKE: u8 = 3;
 /// A picture is to cover so many pixels: file length (u64), then width and height (u32), little-endian.
 pub const MSG_STILL: u8 = 4;
@@ -56,10 +53,6 @@ pub const STATE_FAILED: u32 = 3;
 
 pub const FLAG_NATIVE_VIDEO: u32 = 1;
 pub const FLAG_NATIVE_AUDIO: u32 = 2;
-
-pub const SINK_START: u32 = 1;
-pub const SINK_PAUSE: u32 = 2;
-pub const SINK_STOP: u32 = 3;
 
 pub const CMD_TOGGLE: u32 = 1;
 /// Goes to the moment `cmd_arg` (ms).
@@ -96,25 +89,17 @@ pub struct Ctl {
     pub cmd_ack: u32,
     pub levels: [f32; BARS],
     pub log_seq: u32,
-    pub sink_seq: u32,
+    pub _pad3: u32,
     pub log: [[u8; TEXT]; LOGS],
     pub frame_seq: u32,
     pub frame_w: u32,
     pub frame_h: u32,
-    pub sink_op: u32,
+    pub _pad4: u32,
     pub slot_addr: [u64; 2],
-    pub ring_addr: u64,
-    pub ring_wr: u64,
     // Written by the kernel.
-    pub ring_rd: u64,
-    /// The card's position: sample frames played, when that was read (the clock page's ms; 0 while the card stands
-    /// still), and both combined with XOR. The kernel reads it once per desktop pass, 100 ms and more apart while the
-    /// desktop draws, so `mediad` counts on from the time. The third value tells a half-written pair.
-    pub clock: [u64; 3],
     pub frame_taken: u32,
-    pub sink_ack: u32,
-    pub hda_ready: u32,
-    pub underruns: u32,
+    /// Not 0: the sound may start.
+    pub go: u32,
     pub cmd_seq: u32,
     pub cmd: u32,
     pub cmd_arg: u64,

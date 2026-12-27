@@ -1214,8 +1214,8 @@ Status of each work item:
   window.
 - **Networking:** `aurora_sdk::net`.
 - **Permissions:** `permissions()` and `denied()`. App permissions are still enforced call by call.
-- **Sound and notifications:** `play` (the system player) and `notify`. An app cannot yet hand the player
-  samples of its own.
+- **Sound and notifications:** `play` (the system player) and `notify`; since 2026-12-26 sound of the app's own
+  (`cx.sound`, `sound::Stream`, SDK 1.15), mixed with what else plays.
 - **Clipboard:** `copy` and `paste`.
 - **Appearance:** dark, accent, animations and scale, followed on every focus gain.
 - **Screen reader (2026-12-25, SDK 1.3, ABI 1.30):** the runner describes the controls to the desktop, whose tree has them
@@ -1347,7 +1347,7 @@ Not yet:
 - CJK and Indic fonts, and conversion input methods.
 
 Speech output since 2026-12-23: `speechd` under initd speaks the reader's announcements on the HD Audio card
-(English, formant synthesizer, QEMU tested bit for bit). See [ACCESSIBILITY.md](ACCESSIBILITY.md#screen-reader).
+(English, formant synthesizer, QEMU tested bit for bit), since 2026-12-26 also while something else plays. See [ACCESSIBILITY.md](ACCESSIBILITY.md#screen-reader).
 
 Program windows since 2026-12-25: the tree and the reader have the controls of apps built with the SDK (`SURF_ACCESS`,
 ABI 1.30). Host tests in `appkit`, `gfx/tests/access.rs` and the `deskipc` fuzz target; the QEMU suite goes through
