@@ -311,7 +311,7 @@ fn bar_status_right(w: f32) -> f32 { w - BAR_PAD_X - 14.0 }
 
 fn bar_surface(cv: &mut Canvas) {
     cv.fill_rect(0, 0, cv.w as i32, BAR_H as i32, GLASS_TINT, 0.94);
-    cv.fill_rect(0, BAR_H as i32 - 1, cv.w as i32, 1, WHITE, 0.13);
+    cv.fill_rect(0, BAR_H as i32 - 1, cv.w as i32, 1, WHITE, 0.18);
 }
 
 pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
@@ -344,8 +344,7 @@ pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
     let (px, py, pw, ph) = bar_find_pill(w);
     let (pa, pc) = if b.find_open { (0.30, b.accent) } else { (0.10, WHITE) };
     cv.fill_rrect(px, py, pw, ph, 11.0, pc, pa);
-    icons::magnifier(cv, px + 15.0, cy, 12.0, ON_GLASS, 1.0);
-    f.draw(cv, Face::Semibold, 12.0, px + 27.0, cy + 4.2, "Find", ON_GLASS, 1.0, 0.0);
+    icons::magnifier(cv, px + pw * 0.5, cy, 15.0, ON_GLASS, 1.0);
 }
 
 #[cfg(test)]
@@ -582,8 +581,8 @@ pub fn shelf_layout(w: f32, h: f32) -> (f32, f32, f32, [(ShelfItem, f32); 6]) {
 pub fn shelf(cv: &mut Canvas, running: &dyn Fn(ShelfItem) -> bool, accent: Color, w: f32, h: f32) {
     let (sx, sy, sw, items) = shelf_layout(w, h);
     cv.shadow(sx, sy + 6.0, sw, SHELF_H, SHELF_R, 18.0, BLACK, 0.45);
-    cv.glass(sx, sy, sw, SHELF_H, SHELF_R, 12, GLASS_TINT, 0.50);
-    cv.stroke_rrect(sx, sy, sw, SHELF_H, SHELF_R, 1.0, WHITE, 0.12);
+    cv.glass(sx, sy, sw, SHELF_H, SHELF_R, 12, GLASS_TINT, 0.64);
+    cv.stroke_rrect(sx, sy, sw, SHELF_H, SHELF_R, 1.0, WHITE, 0.24);
     let icy = sy + 29.0;
     for (it, ix) in items.iter() {
         let icon = match it {
@@ -594,7 +593,7 @@ pub fn shelf(cv: &mut Canvas, running: &dyn Fn(ShelfItem) -> bool, accent: Color
             cv.fill_rect((ix - SHELF_ICON * 0.5 - 15.0) as i32, (sy + 14.0) as i32, 1, 36, WHITE, 0.18);
         }
         icons::app(cv, icon, *ix, icy, SHELF_ICON);
-        if running(*it) { cv.fill_rrect(ix - 7.0, sy + SHELF_H - 8.0, 14.0, 3.0, 1.5, accent, 1.0); }
+        if running(*it) { cv.fill_circle(*ix, sy + SHELF_H - 6.5, 2.5, accent, 1.0); }
     }
 }
 
