@@ -68,6 +68,7 @@ mod power;
 mod video;
 mod player;
 mod udrv;
+mod driver_guard;
 mod restart;
 mod ublk;
 mod soundring;

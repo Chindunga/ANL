@@ -120,12 +120,48 @@ pub fn grant_of(pid: u32) -> Option<String> {
     Some(format!("{} [{}] {}{}", dev, bars.join(" "), dma, if boxes.is_empty() { String::new() } else { format!(", mailbox {}", boxes.join("+")) }))
 }
 
-/// Whether driver `pid` has finished setting up: it registered its mailbox, shows the screen, or is a probe.
+/// True only when a driver actually reports ready, not just when it allocates its mailbox.
 fn serving(pid: u32) -> bool {
+    use proc::sysabi::{blk, chr, nic, sensor, snd, usb};
     let owner = without_interrupts(|| SCREEN.lock().owner);
-    without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid
-        && (g.mailbox.is_some() || g.usb_box.is_some() || g.probe_base.is_some() || (g.display && owner == pid))))
+    let ready = |base: Option<u64>, magic: u32, m, r| base.is_some_and(|b| mmio::rd32(b, m) == magic && mmio::rd32(b, r) == 1);
+    without_interrupts(|| GRANTS.lock().iter().any(|g| {
+        if g.pid != pid { return false; }
+        if g.display { return owner == pid; }
+        if g.usb { return ready(g.mailbox, blk::MAGIC, blk::O_MAGIC, blk::O_READY) && ready(g.usb_box, usb::MAGIC, usb::O_MAGIC, usb::O_READY); }
+        if g.ps2 { return ready(g.usb_box, usb::MAGIC, usb::O_MAGIC, usb::O_READY); }
+        if g.chr { return ready(g.usb_box, chr::MAGIC, chr::O_MAGIC, chr::O_READY); }
+        if g.sensor { return ready(g.usb_box, sensor::MAGIC, sensor::O_MAGIC, sensor::O_READY); }
+        if g.blk { return ready(g.mailbox, blk::MAGIC, blk::O_MAGIC, blk::O_READY); }
+        if g.nic { return ready(g.mailbox, nic::MAGIC, nic::O_MAGIC, nic::O_READY); }
+        if g.snd { return ready(g.mailbox, snd::MAGIC, snd::O_MAGIC, snd::O_READY); }
+        g.probe_base.is_some()
+    }))
 }
+
+/// Boot/restart watchdog is for drivers with a defined readiness protocol.
+fn has_ready_protocol(d: &pci::Dev) -> bool {
+    matches!((d.class, d.subclass), (1, 4 | 6 | 8) | (2 | 3, _) | (4, 3) | (0x0C, 3 | 7))
+        || matches!((d.bus, d.dev, d.func), PS2_BDF | LPT_BDF | COM2_BDF)
+}
+const START_TIMEOUT_MS: u64 = 30_000;
+
+/// A bounded broker wait even if CPU 0's timer cannot deliver ticks. TSC is calibrated by proc;
+/// an uncalibrated boot uses a finite poll count as a fail-closed fallback.
+pub struct WaitLimit { start: u64, cycles: u64, ticks: u64, polls: u64 }
+impl WaitLimit {
+    pub fn new(ticks: u64) -> Self {
+        Self { start: crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed),
+            cycles: crate::entropy::tsc(), ticks, polls: 0 }
+    }
+    pub fn expired(&mut self) -> bool {
+        self.polls = self.polls.saturating_add(1);
+        crate::driver_guard::wait_expired(
+            crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed).saturating_sub(self.start),
+            crate::entropy::tsc().wrapping_sub(self.cycles), proc::tsc_per_us(), self.ticks, self.polls)
+    }
+}
+
 
 pub fn dma_granted(pid: u32) -> bool { GRANTS.lock().iter().any(|g| g.pid == pid && g.probe_base.is_none()) }
 
@@ -133,13 +169,14 @@ pub fn dma_granted(pid: u32) -> bool { GRANTS.lock().iter().any(|g| g.pid == pid
 pub fn cfg(pid: u32, off: u64, val: u64) -> u64 {
     let g = GRANTS.lock();
     let Some(g) = g.iter().find(|g| g.pid == pid) else { return u64::MAX };
-    if g.probe_base.is_some() || g.ps2 { return u64::MAX; }
+    if g.probe_base.is_some() || g.ps2 || g.chr || !crate::driver_guard::valid_bdf(g.dev, g.func) { return u64::MAX; }
     if off >= 256 || off % 4 != 0 { return u64::MAX; }
     if val == u64::MAX { return pci::read32(g.bus, g.dev, g.func, off as u8) as u64; }
     // The kernel owns the interrupt: a driver could otherwise aim its device's messages anywhere.
     if g.irqs.protected(off) { return u64::MAX; }
-    // Moving a BAR or the expansion ROM could point the device at RAM.
-    if (0x10..0x28).contains(&off) || off == 0x30 { return u64::MAX; }
+    // The kernel owns the PCI header (BARs, ROM, capability list and interrupt routing).
+    // Drivers may still change command bits and their non-interrupt device-specific capabilities.
+    if off < 0x40 && off != 0x04 { return u64::MAX; }
     pci::write32(g.bus, g.dev, g.func, off as u8, val as u32);
     0
 }
@@ -150,6 +187,8 @@ pub fn pio(pid: u32, port: u64, op: u64, val: u64) -> u64 {
     use proc::sysabi::PIO_WRITE;
     let width = op & !PIO_WRITE;
     if !matches!(width, 1 | 2 | 4) || op & !(PIO_WRITE | 7) != 0 || port > 0xFFFF || port % width != 0 { return u64::MAX; }
+    // PCI configuration ports are kernel-owned even if firmware describes an overlapping I/O BAR.
+    if port < 0xD00 && port + width > 0xCF8 { return u64::MAX; }
     if let Some(r) = crate::acpisvc::ec_pio(pid, port as u16, width, (op & PIO_WRITE != 0).then_some(val)) { return r; }
     let g = GRANTS.lock();
     let Some(g) = g.iter().find(|g| g.pid == pid && g.probe_base.is_none()) else { return u64::MAX };
@@ -306,7 +345,7 @@ fn nic_register(pid: u32, op: u64, va: u64, log: &mut dyn FnMut(String)) {
         m
     });
     let epoch = NIC_EPOCH.load(core::sync::atomic::Ordering::Relaxed);
-    let is_nic = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.nic && g.probe_base.is_none()));
+    let is_nic = without_interrupts(|| GRANTS.lock().iter().any(|g| g.pid == pid && g.nic && g.probe_base.is_none() && g.mailbox.is_none()));
     let ok = core::cell::Cell::new(false);
     proc::answer(pid, |sp| {
         if !is_nic || op != 0 { return (u64::MAX, None); }
@@ -606,7 +645,7 @@ pub fn first_vector() -> Option<(u8, bool)> {
 /// Serves the setup requests (`dev`, `map`, `dma`, `screen` op 0).
 pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(String)) {
     for r in proc::take_driver() {
-        let info = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == r.pid).map(|g| (g.bus, g.dev, g.func, g.vendor, g.device, g.irq, g.bars, g.display, g.probe_base, g.ps2, g.irqs.armed())));
+        let info = without_interrupts(|| GRANTS.lock().iter().find(|g| g.pid == r.pid).map(|g| (g.bus, g.dev, g.func, g.vendor, g.device, g.irq, g.bars, g.display, g.probe_base, g.ps2 || g.chr, g.irqs.armed())));
         let Some((bus, dev, func, vendor, device, irq, bars, display, probe_base, platform, irqs)) = info else { proc::answer(r.pid, |_| (u64::MAX, None)); continue };
         if r.op == proc::SYS_VCS_PROBE {
             // Only the signed live probe may ask, only for the root IGD, and
@@ -659,14 +698,15 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
             }
             proc::SYS_MAP => {
                 let i = r.a as usize;
-                let ok = i < 6 && bars[i].2 && bars[i].1 > 0 && bars[i].1 <= 256 << 20;
+                let ok = i < 6 && crate::driver_guard::user_bar(bars[i]);
                 if !ok { log(format!("[deny] drivers: pid {} asked for BAR {} (not a memory BAR of its device)", r.pid, i)); proc::answer(r.pid, |_| (0, None)); continue; }
                 let (base, len) = (bars[i].0, bars[i].1);
                 let va = DEV_BASE + i as u64 * 0x1000_0000;
+                // No mapping at all for a malformed MSI-X layout or a fully reserved BAR.
+                let runs = crate::uirq::map_runs(&irqs, i, len);
+                if runs.is_empty() { proc::answer(r.pid, |_| (0, None)); continue; }
                 paging::map_mmio(base, len);
-                // The MSI-X table and pending bits stay out of the driver's mapping (`uirq::map_runs`).
-                let runs = crate::uirq::map_runs(&irqs, i, len + (base & 0xFFF));
-                proc::answer(r.pid, |sp| { for &(o, n) in &runs { sp.map_device(va + o, (base & !0xFFF) + o, n); } (va + (base & 0xFFF), None) });
+                proc::answer(r.pid, |sp| { for &(o, n) in &runs { sp.map_device(va + o, base + o, n); } (va, None) });
             }
             proc::SYS_DMA => {
                 let pages = r.a as usize;
@@ -746,7 +786,9 @@ pub const SENSOR_PENDING: &str = "user-mode platform management (starting)";
 /// A driver the kernel started.
 pub struct Running { pub entry: Entry, pub image: Vec<u8>, pub slot: String, pub pid: u32, pub restarts: u32, pub dev: pci::Dev, pub history: History,
     /// Ended, and devd was asked what to do: (when, the pid that ended).
-    pub waiting: Option<(u64, u32)> }
+    pub waiting: Option<(u64, u32)>,
+    /// Time when the current instance was launched, for the startup watchdog.
+    pub started_at: u64 }
 
 // ---------------------------------------------------------------- devd
 // devd, under initd, is the authority for restarting drivers started after boot (docs/DAEMONS.md). When one
@@ -785,8 +827,10 @@ pub fn devd_line(l: &str) {
     let mut w = l.split(' ');
     let restart = match w.next() { Some("restart") => true, Some("give-up") => false, _ => return };
     let (Some(slot), Some(n)) = (w.next(), w.next().and_then(|n| n.parse::<u32>().ok())) else { return };
+    // devd may reset its count after a stable run, but it may never exceed the kernel's per-burst ceiling.
+    if n > MAX_RESTARTS || (restart && n == 0) { return; }
     let mut q = DECISIONS.lock();
-    if q.len() < 64 { q.push((String::from(slot), restart, n.min(1000))); }
+    if q.len() < 64 { q.push((String::from(slot), restart, n)); }
 }
 
 /// The last few things that happened to one driver (roadmap §14.2: driver health and restart history): when, in
@@ -849,7 +893,7 @@ impl Drivers {
         let entry = Entry { name: NATIVE_PROBE_NAME.into(), file: NATIVE_PROBE_NAME.into(),
             id: aurora_drvpack::Id::Exact(dev.vendor, dev.device), version: 0,
             probe: true, desc: "Intel Haswell read-only display probe; firmware scanout retained".into(), builtin: false };
-        LIST.lock().push(Running { entry, image, slot: dev.slot(), pid, restarts: 0, dev: dev.clone(), history: History::default(), waiting: None });
+        LIST.lock().push(Running { entry, image, slot: dev.slot(), pid, restarts: 0, dev: dev.clone(), history: History::default(), waiting: None, started_at: ms() });
         log(format!("[ ok ] native GPU live probe: started {} for {} as pid {} (ring 3)", NATIVE_PROBE_NAME, dev.slot(), pid));
         proc::release(pid);
     }
@@ -858,6 +902,7 @@ impl Drivers {
     fn launch(d: &mut Running) -> Result<u32, String> {
         // Only verified package payloads reach this cache.
         let pid = proc::spawn_held(&d.entry.name, &d.image, DRIVER_UID, "driver")?;
+        d.started_at = ms();
         if d.history.0.is_empty() { d.history.note(format!("started as pid {}", pid)); }
         crate::devlife::set((d.dev.bus, d.dev.dev, d.dev.func), aurora_drvpack::life::Life::Assigned, &d.entry.name);
         // A device's interrupt wakes its driver ahead of ordinary programs.
@@ -871,7 +916,7 @@ impl Drivers {
                 blk: false, snd: false, usb: false, usb_box: None, ps2: true, chr: false, sensor: false, irqs: crate::uirq::Irq::none(crate::uirq::Armed { mode: crate::uirq::Mode::Intx(1), ..crate::uirq::Armed::NONE }), probe_base: None };
             without_interrupts(|| GRANTS.lock().push(g));
             PS2_PID.store(pid, core::sync::atomic::Ordering::Relaxed);
-            proc::release(pid);
+            Self::release_driver(pid, &d.entry.name);
             d.pid = pid;
             return Ok(pid);
         }
@@ -884,7 +929,7 @@ impl Drivers {
             let g = Grant { pid, bus: bdf.0, dev: bdf.1, func: bdf.2, vendor: 0, device: 0, irq: 0, bars, display: false, nic: false, mailbox: None,
                 blk: false, snd: false, usb: false, usb_box: None, ps2: false, chr: true, sensor: false, irqs: if bdf == COM2_BDF { crate::uirq::arm_fixed(pid, bdf, COM2_LINE) } else { crate::uirq::Irq::none(crate::uirq::Armed::NONE) }, probe_base: None };
             without_interrupts(|| GRANTS.lock().push(g));
-            proc::release(pid);
+            Self::release_driver(pid, &d.entry.name);
             d.pid = pid;
             return Ok(pid);
         }
@@ -918,9 +963,16 @@ impl Drivers {
             blk: (d.dev.class == 1 && matches!(d.dev.subclass, 4 | 6 | 8)) || (d.dev.class, d.dev.subclass) == (0x0C, 3),
             snd: (d.dev.class, d.dev.subclass) == (4, 3), usb: (d.dev.class, d.dev.subclass) == (0x0C, 3), usb_box: None, ps2: false, chr: false, sensor: (d.dev.class, d.dev.subclass) == (0x0C, 7), irqs, probe_base: None };
         without_interrupts(|| GRANTS.lock().push(g));
-        proc::release(pid);
+        Self::release_driver(pid, &d.entry.name);
         d.pid = pid;
         Ok(pid)
+    }
+
+    /// Test images can keep the next matching instance held to exercise the real startup watchdog.
+    fn release_driver(pid: u32, name: &str) {
+        if crate::faultinj::fail_for(crate::faultinj::Point::DrvStart, name.as_bytes()) {
+            crate::serial::write_line(&format!("[warn] drivers: {} (pid {}) setup held on purpose", name, pid));
+        } else { proc::release(pid); }
     }
 
     /// The desktop has one shared screen. Never override a working GOP.
@@ -944,7 +996,7 @@ impl Drivers {
         candidates.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
         for (_, _, i, e, elf) in candidates {
             let dev = &mut pci[i];
-            let mut r = Running { entry: e.clone(), image: elf.clone(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone(), history: History::default(), waiting: None };
+            let mut r = Running { entry: e.clone(), image: elf.clone(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone(), history: History::default(), waiting: None, started_at: ms() };
             match Self::launch(&mut r) {
                 Ok(pid) => {
                     dev.driver = "user-mode driver";
@@ -986,7 +1038,7 @@ impl Drivers {
                 }
                 continue;
             };
-            let mut r = Running { entry: e.clone(), image: elf.clone(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone(), history: History::default(), waiting: None };
+            let mut r = Running { entry: e.clone(), image: elf.clone(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone(), history: History::default(), waiting: None, started_at: ms() };
             match Self::launch(&mut r) {
                 Ok(pid) => {
                     dev.driver = "user-mode driver";
@@ -1029,7 +1081,7 @@ impl Drivers {
         for dev in pci.iter_mut().filter(|d| d.driver == pending && (d.class, d.subclass) == class) {
             let entry = Entry { name: name.into(), file: name.into(), id: aurora_drvpack::Id::Compatible(dev.class, dev.subclass),
                 version: 1, probe: false, desc: String::from(desc), builtin: true };
-            let mut r = Running { entry, image: elf.to_vec(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone(), history: History::default(), waiting: None };
+            let mut r = Running { entry, image: elf.to_vec(), slot: dev.slot(), pid: 0, restarts: 0, dev: dev.clone(), history: History::default(), waiting: None, started_at: ms() };
             let pid = match Self::launch(&mut r) {
                 Ok(pid) => pid,
                 Err(e) => { dev.driver = "no driver (start failed)"; log(format!("[fail] drivers: {}: {}", name, e)); continue; }
@@ -1038,9 +1090,10 @@ impl Drivers {
             log(format!("[ ok ] drivers: started {} for {} {} as pid {} (ring 3, built-in signed driver, {} bytes)", name, r.slot, r.entry.desc, pid, elf.len()));
             let bdf = (dev.bus, dev.dev, dev.func);
             let t0 = TICKS.load(Relaxed);
+            let mut limit = WaitLimit::new(1000);
             loop {
                 serve(topology, log);
-                if ready(bdf) || !proc::alive(pid) || TICKS.load(Relaxed) > t0 + 1000 { break; }
+                if ready(bdf) || !proc::alive(pid) || limit.expired() { break; }
                 settle();
             }
             if !proc::alive(pid) { log(format!("[fail] {} {}: the driver ended while it set the device up", name, r.slot)); }
@@ -1058,7 +1111,7 @@ impl Drivers {
         let dev = pci::Dev { bus: PS2_BDF.0, dev: PS2_BDF.1, func: PS2_BDF.2, vendor: 0, device: 0, class: 0x09, subclass: 0, prog_if: 0, irq: 1, driver: "ps2" };
         let entry = Entry { name: "ps2".into(), file: "ps2".into(), id: aurora_drvpack::Id::Compatible(0x09, 0), version: 1, probe: false,
             desc: String::from("i8042 PS/2 keyboard and mouse controller"), builtin: true };
-        let mut r = Running { entry, image: elf.to_vec(), slot: String::from("i8042"), pid: 0, restarts: 0, dev, history: History::default(), waiting: None };
+        let mut r = Running { entry, image: elf.to_vec(), slot: String::from("i8042"), pid: 0, restarts: 0, dev, history: History::default(), waiting: None, started_at: ms() };
         let pid = match Self::launch(&mut r) {
             Ok(pid) => pid,
             Err(e) => { log(format!("[fail] drivers: ps2: {}", e)); return None; }
@@ -1066,9 +1119,10 @@ impl Drivers {
         log(format!("[ ok ] drivers: started ps2 for i8042 {} as pid {} (ring 3, built-in signed driver, {} bytes)", r.entry.desc, pid, elf.len()));
         let t0 = TICKS.load(Relaxed);
         let topology = self.topology;
+        let mut limit = WaitLimit::new(300);
         loop {
             serve(topology, log);
-            if ready() || !proc::alive(pid) || TICKS.load(Relaxed) > t0 + 300 { break; }
+            if ready() || !proc::alive(pid) || limit.expired() { break; }
             settle();
         }
         let ms = (TICKS.load(Relaxed) - t0) * 10;
@@ -1085,7 +1139,7 @@ impl Drivers {
         let entry = Entry { name: name.into(), file: name.into(), id: aurora_drvpack::Id::Compatible(0x07, dev.subclass), version: 1, probe: false,
             desc: String::from(desc), builtin: true };
         let slot = String::from(if bdf == LPT_BDF { "lpt1" } else { "com2" });
-        let mut r = Running { entry, image: elf.to_vec(), slot, pid: 0, restarts: 0, dev, history: History::default(), waiting: None };
+        let mut r = Running { entry, image: elf.to_vec(), slot, pid: 0, restarts: 0, dev, history: History::default(), waiting: None, started_at: ms() };
         let pid = match Self::launch(&mut r) {
             Ok(pid) => pid,
             Err(e) => { log(format!("[fail] drivers: {}: {}", name, e)); return None; }
@@ -1093,9 +1147,10 @@ impl Drivers {
         log(format!("[ ok ] drivers: started {} for {} {} as pid {} (ring 3, built-in signed driver, {} bytes)", name, r.slot, desc, pid, elf.len()));
         let t0 = TICKS.load(Relaxed);
         let topology = self.topology;
+        let mut limit = WaitLimit::new(300);
         loop {
             serve(topology, log);
-            if ready(bdf) || !proc::alive(pid) || TICKS.load(Relaxed) > t0 + 300 { break; }
+            if ready(bdf) || !proc::alive(pid) || limit.expired() { break; }
             settle();
         }
         let ms = (TICKS.load(Relaxed) - t0) * 10;
@@ -1122,8 +1177,14 @@ impl Drivers {
             if let Some(l) = Self::revive(d) { log(l); }
             // A driver that registered serves its device: assigned (or back from sleep) becomes active.
             let bdf = (d.dev.bus, d.dev.dev, d.dev.func);
-            if d.pid != 0 && matches!(crate::devlife::state(bdf), Some(Life::Assigned | Life::Suspended)) && serving(d.pid) && proc::alive(d.pid) {
+            let life = crate::devlife::state(bdf);
+            if d.pid == 0 || d.entry.probe || !matches!(life, Some(Life::Assigned | Life::Suspended)) || !proc::alive(d.pid) { continue; }
+            if serving(d.pid) {
                 crate::devlife::set(bdf, Life::Active, &d.entry.name);
+            } else if life == Some(Life::Assigned) && has_ready_protocol(&d.dev) && ms().saturating_sub(d.started_at) >= START_TIMEOUT_MS {
+                d.history.note(format!("pid {} failed to report ready", d.pid));
+                log(format!("[warn] drivers: {} (pid {}) did not report ready within {} ms; ending it", d.entry.name, d.pid, START_TIMEOUT_MS));
+                let _ = proc::end(d.pid, 0, true);
             }
         }
     }
@@ -1178,8 +1239,9 @@ impl Drivers {
         let old = d.pid;
         // Wait until the old task is off every CPU, its grant is gone and its device surely stopped.
         if granted_now(old) || !settled((d.dev.bus, d.dev.dev, d.dev.func)) { return None; }
-        // Storage controllers (PCI class 1) serve the disk the system, initd and devd live on: the kernel's.
-        if d.dev.class != 0x01 {
+        // Storage and USB hosts can serve the disk the kernel is synchronously waiting for. devd cannot
+        // answer while that same main loop is blocked inside recover_blk, so both use the kernel's budget.
+        if d.dev.class != 0x01 && (d.dev.class, d.dev.subclass) != (0x0C, 3) {
             if let Some(devd) = proc::init_service("devd") {
                 let m = format!("ended {} {} {}", d.slot, d.entry.name, d.restarts);
                 if proc::kernel_send(devd, m.as_bytes()) {

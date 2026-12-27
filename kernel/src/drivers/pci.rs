@@ -20,12 +20,14 @@ fn addr(b: u8, d: u8, f: u8, off: u8) -> u32 {
 /// other cores reach configuration space through the kernel too.
 static CFG: crate::klock::Mutex<()> = crate::klock::Mutex::new(());
 pub fn read32(b: u8, d: u8, f: u8, off: u8) -> u32 {
+    if !crate::driver_guard::valid_bdf(d, f) { return u32::MAX; }
     x86_64::instructions::interrupts::without_interrupts(|| {
         let _g = CFG.lock();
         out32(0xCF8, addr(b, d, f, off)); in32(0xCFC)
     })
 }
 pub fn write32(b: u8, d: u8, f: u8, off: u8, v: u32) {
+    if !crate::driver_guard::valid_bdf(d, f) { return; }
     x86_64::instructions::interrupts::without_interrupts(|| {
         let _g = CFG.lock();
         out32(0xCF8, addr(b, d, f, off)); out32(0xCFC, v)

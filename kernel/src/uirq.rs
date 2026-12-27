@@ -67,10 +67,12 @@ pub struct Armed {
     pub caps: [(u8, u8); 2],
     /// MSI-X table and pending bits: (BAR index, offset in the BAR, length), page-rounded when mapped.
     pub holes: [(u8, u64, u64); 2],
+    /// A malformed MSI-X description means no BAR mapping can be proven safe.
+    pub map_safe: bool,
 }
 
 impl Armed {
-    pub const NONE: Armed = Armed { mode: Mode::None, caps: [(0, 0); 2], holes: [(0xFF, 0, 0); 2] };
+    pub const NONE: Armed = Armed { mode: Mode::None, caps: [(0, 0); 2], holes: [(0xFF, 0, 0); 2], map_safe: true };
     /// Whether a 4-byte configuration write at `off` touches an interrupt capability.
     pub fn protected(&self, off: u64) -> bool {
         self.caps.iter().any(|&(s, n)| n > 0 && off + 4 > s as u64 && off < s as u64 + n as u64)
@@ -129,8 +131,29 @@ fn setup(pid: u32, dev: &pci::Dev, bars: &[(u64, u64, bool); 6]) -> Armed {
     let mut a = Armed::NONE;
     let msi = find_cap(b, d, f, 0x05);
     let msix = find_cap(b, d, f, 0x11);
-    if let Some(p) = msi { let ctl = pci::read32(b, d, f, p) >> 16; a.caps[0] = (p, if ctl & 0x80 != 0 { 24 } else { 20 }); }
-    if let Some(p) = msix { a.caps[1] = (p, 12); }
+    // Disable firmware's previous message mode and protect the capability even if we cannot arm it.
+    let msi = msi.filter(|&p| {
+        let dw = pci::read32(b, d, f, p);
+        let n = if (dw >> 16) & 0x80 != 0 { 24 } else { 20 };
+        a.caps[0] = (p, n);
+        pci::write32(b, d, f, p, dw & !(1 << 16));
+        crate::driver_guard::cap_fits(p, u16::from(n))
+    });
+    let msix = msix.and_then(|p| {
+        a.caps[1] = (p, 12);
+        let dw = pci::read32(b, d, f, p);
+        pci::write32(b, d, f, p, dw & !(0x8000 << 16));
+        // Always keep table/PBA pages from ring 3, including when MSI or INTx wins.
+        let layout = if crate::driver_guard::cap_fits(p, 12) {
+            let n = ((dw >> 16) & 0x7FF) as u64 + 1;
+            crate::driver_guard::msix_layout(bars, pci::read32(b, d, f, p + 4),
+                pci::read32(b, d, f, p + 8), n).map(|holes| (holes, n))
+        } else { None };
+        match layout {
+            Some((holes, n)) => { a.holes = holes; Some((p, n)) }
+            None => { a.map_safe = false; None }
+        }
+    });
     if lapic_ready() {
         if let Some(p) = msi {
             if let Some((v, m)) = take_vector(pid, (b, d, f)) {
@@ -139,20 +162,12 @@ fn setup(pid: u32, dev: &pci::Dev, bars: &[(u64, u64, bool); 6]) -> Armed {
                 return a;
             }
         }
-        if let Some(p) = msix {
-            let t = pci::read32(b, d, f, p + 4);
-            let pba = pci::read32(b, d, f, p + 8);
-            let n = ((pci::read32(b, d, f, p) >> 16) & 0x7FF) as u64 + 1;
-            let (tbar, toff) = ((t & 7) as usize, (t & !7) as u64);
-            let (pbar, poff) = ((pba & 7) as usize, (pba & !7) as u64);
-            let fits = tbar < 6 && bars[tbar].2 && toff + n * 16 <= bars[tbar].1;
-            if fits {
-                if let Some((v, m)) = take_vector(pid, (b, d, f)) {
-                    a.holes = [(tbar as u8, toff, n * 16), (pbar as u8, poff, n.div_ceil(64) * 8)];
-                    program_msix(b, d, f, p, bars[tbar].0 + toff, n, &m);
-                    a.mode = Mode::MsiX(v);
-                    return a;
-                }
+        if let Some((p, n)) = msix {
+            if let Some((v, m)) = take_vector(pid, (b, d, f)) {
+                let (bar, off, _) = a.holes[0];
+                program_msix(b, d, f, p, bars[bar as usize].0 + off, n, &m);
+                a.mode = Mode::MsiX(v);
+                return a;
             }
         }
     }
@@ -188,6 +203,7 @@ pub fn rearm_fixed(a: &Armed) {
 fn program_msi(b: u8, d: u8, f: u8, p: u8, m: &Message) {
     let ctl = pci::read32(b, d, f, p) >> 16;
     let wide = ctl & 0x80 != 0;
+    if !crate::driver_guard::cap_fits(p, if wide { 24 } else { 20 }) { return; }
     // Off while it is changed; one message (multiple message enable = 0).
     pci::write32(b, d, f, p, (pci::read32(b, d, f, p) & 0xFFFF) | ((ctl & !0x71) << 16));
     pci::write32(b, d, f, p + 4, m.address);
@@ -248,12 +264,19 @@ pub fn rearm(pid: u32, dev: &pci::Dev, bars: &[(u64, u64, bool); 6], a: &Armed) 
                 return crate::serial::write_line(&alloc::format!("[warn] irq: the IOMMU did not take vector {:#x} back after sleep; pid {} polls its device", v, pid));
             };
             if let Mode::Msi(_) = a.mode {
-                if let Some(p) = find_cap(b, d, f, 0x05) { program_msi(b, d, f, p, &m); }
-            } else if let Some(p) = find_cap(b, d, f, 0x11) {
-                let t = pci::read32(b, d, f, p + 4);
+                if let Some(p) = find_cap(b, d, f, 0x05).filter(|&p| a.caps[0].0 == p) { program_msi(b, d, f, p, &m); }
+            } else if let Some(p) = find_cap(b, d, f, 0x11).filter(|&p| crate::driver_guard::cap_fits(p, 12)) {
                 let n = ((pci::read32(b, d, f, p) >> 16) & 0x7FF) as u64 + 1;
-                let tbar = (t & 7) as usize;
-                if tbar < 6 { program_msix(b, d, f, p, bars[tbar].0 + (t & !7) as u64, n, &m); }
+                let holes = crate::driver_guard::msix_layout(bars, pci::read32(b, d, f, p + 4),
+                    pci::read32(b, d, f, p + 8), n);
+                // Existing user mappings exclude the original holes, not a relocated table.
+                if p == a.caps[1].0 && holes == Some(a.holes) && a.map_safe {
+                    let (bar, off, _) = a.holes[0];
+                    program_msix(b, d, f, p, bars[bar as usize].0 + off, n, &m);
+                } else {
+                    let dw = pci::read32(b, d, f, p);
+                    pci::write32(b, d, f, p, dw & !(0x8000 << 16));
+                }
             }
         }
         Mode::Intx(l) => {
@@ -268,6 +291,7 @@ pub fn rearm(pid: u32, dev: &pci::Dev, bars: &[(u64, u64, bool); 6], a: &Armed) 
 
 /// The 4 KiB pages of BAR `bar` (of length `len`) the driver may map, as (offset, length) runs.
 pub fn map_runs(a: &Armed, bar: usize, len: u64) -> alloc::vec::Vec<(u64, u64)> {
+    if !a.map_safe || len == 0 || len % 4096 != 0 { return alloc::vec::Vec::new(); }
     let mut cut: alloc::vec::Vec<(u64, u64)> = a.holes.iter().filter(|h| h.0 as usize == bar && h.2 > 0)
         .map(|h| (h.1 & !0xFFF, (h.1 + h.2 + 0xFFF) & !0xFFF)).collect();
     cut.sort();
@@ -275,8 +299,9 @@ pub fn map_runs(a: &Armed, bar: usize, len: u64) -> alloc::vec::Vec<(u64, u64)> 
     let mut runs = alloc::vec::Vec::new();
     let mut at = 0;
     for (s, e) in cut {
-        if s > at { runs.push((at, s.min(end) - at)); }
-        at = at.max(e);
+        let s = s.min(end);
+        if s > at { runs.push((at, s - at)); }
+        at = at.max(e.min(end));
     }
     if at < end { runs.push((at, end - at)); }
     runs

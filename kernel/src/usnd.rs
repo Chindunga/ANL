@@ -10,7 +10,6 @@
 //! The driver is not trusted: offsets are fixed, the stream index and log are checked, and a driver that
 //! ends or stops answering leaves the kernel with no sound rather than a stall. When the driver is
 //! restarted, the next call notices the new process and starts from a silent ring.
-use crate::arch::idt::TICKS;
 use crate::proc::sysabi::snd::*;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -87,7 +86,7 @@ impl Hda {
 
     /// Notices a restarted driver: its ring is new and silent.
     fn sync(&mut self) -> bool {
-        match crate::udrv::snd_with(|b, pid| (pid, rd32(b, O_READY) == 1)) {
+        match crate::udrv::snd_with(|b, pid| (pid, rd32(b, O_MAGIC) == MAGIC && rd32(b, O_READY) == 1)) {
             Some((pid, true)) if pid == self.pid => true,
             Some((_, true)) => { self.refresh(); true }
             _ => { self.running = false; false }
@@ -95,29 +94,38 @@ impl Hda {
     }
 
     pub fn ready(&self) -> bool {
-        self.output && crate::udrv::snd_with(|b, pid| pid == self.pid && rd32(b, O_READY) == 1).unwrap_or(false)
+        self.output && crate::udrv::snd_with(|b, pid| pid == self.pid && rd32(b, O_MAGIC) == MAGIC && rd32(b, O_READY) == 1).unwrap_or(false)
     }
 
     /// One command; the driver's `RESULT` when it succeeded.
     fn command(&mut self, op: u32) -> Option<u32> {
-        if !self.sync() { return None; }
+        if !self.sync() || (!x86_64::instructions::interrupts::are_enabled() && crate::smp::online() < 2) { return None; }
         let posted = crate::udrv::snd_with(|b, pid| {
             let seq = rd32(b, O_SEQ);
-            if rd32(b, O_DONE) != seq { return None; } // an earlier command that timed out is still running
+            if rd32(b, O_DONE) != seq { return Err(pid); } // one kernel command at a time: this one is wedged
             wr32(b, O_OP, op);
             wr32(b, O_STATUS, u32::MAX);
             fence(Ordering::SeqCst);
             let next = seq.wrapping_add(1);
             wr32(b, O_SEQ, next);
-            Some((pid, next))
-        }).flatten();
-        let (pid, seq) = posted?;
+            Ok((pid, next))
+        });
+        let (pid, seq) = match posted? {
+            Ok(posted) => posted,
+            Err(pid) => {
+                crate::serial::write_line(&alloc::format!("[warn] audio: driver pid {} left its command slot busy; ending it", pid));
+                let _ = crate::proc::end(pid, 0, true);
+                self.running = false; self.capturing = false;
+                return None;
+            }
+        };
         crate::proc::nudge(pid);
-        let t0 = TICKS.load(Ordering::Relaxed);
+        let mut limit = crate::udrv::WaitLimit::new(COMMAND_TICKS);
+        let inject_hang = crate::faultinj::fail(crate::faultinj::Point::SndHang);
         loop {
             let r = crate::udrv::snd_with(|b, p| {
-                if p != pid { return Some(None); }
-                if rd32(b, O_DONE) != seq { return None; }
+                if p != pid || rd32(b, O_MAGIC) != MAGIC { return Some(None); }
+                if inject_hang || rd32(b, O_DONE) != seq { return None; }
                 fence(Ordering::SeqCst);
                 Some((rd32(b, O_STATUS) == ST_OK).then(|| rd32(b, O_RESULT)))
             });
@@ -126,8 +134,10 @@ impl Hda {
                 Some(Some(v)) => return v,
                 Some(None) => {}
             }
-            if TICKS.load(Ordering::Relaxed) > t0 + COMMAND_TICKS {
-                crate::serial::write_line(&alloc::format!("[warn] audio: driver pid {} did not answer command {} in {} ms", pid, op, COMMAND_TICKS * 10));
+            if limit.expired() {
+                crate::serial::write_line(&alloc::format!("[warn] audio: driver pid {} did not answer command {} in {} ms; ending it", pid, op, COMMAND_TICKS * 10));
+                let _ = crate::proc::end(pid, 0, true);
+                self.running = false; self.capturing = false;
                 return None;
             }
             for _ in 0..64 { core::hint::spin_loop(); }
@@ -145,9 +155,15 @@ impl Hda {
             (pid, e)
         }) else { return false };
         crate::proc::nudge(pid);
-        let t0 = TICKS.load(Ordering::Relaxed);
-        while TICKS.load(Ordering::Relaxed) < t0 + 500 {
-            if crate::udrv::snd_with(|b, _| rd32(b, O_ACK) == e && rd32(b, O_READY) == 1).unwrap_or(false) { break; }
+        let mut limit = crate::udrv::WaitLimit::new(500);
+        loop {
+            let Some(back) = crate::udrv::snd_with(|b, p| (p == pid && rd32(b, O_MAGIC) == MAGIC).then(|| rd32(b, O_ACK) == e && rd32(b, O_READY) == 1)).flatten() else { return false };
+            if back { break; }
+            if limit.expired() {
+                let _ = crate::proc::end(pid, 0, true);
+                self.running = false; self.capturing = false;
+                return false;
+            }
             core::hint::spin_loop();
         }
         self.refresh();

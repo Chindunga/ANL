@@ -233,3 +233,15 @@ AuroraOS does **not** claim:
 
 
 DMA allocation addresses use a monotonic per-address-space cursor. Mailbox registration validates the requested span against one live allocation, not merely the aggregate byte count, so a failed grant or reclaimed hole cannot authorize an adjacent or stale buffer.
+
+### Driver BAR and interrupt aperture hardening
+
+The GPT branch rejects legacy synthetic BDFs at the PCI access boundary and
+does not expose partial-page memory BARs or BARs crossing the private user
+address-space aperture. This is intentionally fail-closed; hardware relying on
+small unaligned BARs needs mediated MMIO support. The kernel validates both
+MSI-X ranges and excludes their pages from driver mappings even when MSI or
+INTx is selected. A malformed MSI-X capability refuses BAR mappings; after
+resume a changed table layout is not programmed through the old grant. This
+does not establish DMA confinement without an IOMMU, and real device/firmware
+validation remains outstanding.

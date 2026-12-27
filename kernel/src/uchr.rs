@@ -69,13 +69,13 @@ pub fn pump() {
         let mut devs = DEVS.lock();
         let d = &mut devs[slot(bdf)];
         if d.queue.is_empty() { continue; }
-        let moved = chr_with(bdf, |u, pid| {
-            if rd32(u, O_MAGIC) != MAGIC || rd32(u, O_READY) != 1 { return 0; }
+        let (moved, pid) = chr_with(bdf, |u, pid| {
+            if rd32(u, O_MAGIC) != MAGIC || rd32(u, O_READY) != 1 { return (0, pid); }
             let prod = rd32(u, O_TX_PROD);
             let cons = rd32(u, O_TX_CONS);
             let used = prod.wrapping_sub(cons);
             // A consumer index past the producer, or more than a ring behind it, is the driver's error: wait.
-            if used > TX_BYTES as u32 { return 0; }
+            if used > TX_BYTES as u32 { return (0, pid); }
             let room = TX_BYTES - used as usize;
             let n = room.min(d.queue.len());
             for i in 0..n {
@@ -84,10 +84,12 @@ pub fn pump() {
             }
             fence(Ordering::SeqCst);
             wr32(u, O_TX_PROD, prod.wrapping_add(n as u32));
-            if n > 0 { crate::proc::nudge(pid); }
-            n
-        }).unwrap_or(0);
+            (n, pid)
+        }).unwrap_or((0, 0));
         d.sent += moved as u64;
+        drop(devs);
+        // Do not enter the scheduler under the driver grant or character-device state locks.
+        if moved > 0 { crate::proc::nudge(pid); }
     }
 }
 
@@ -126,20 +128,21 @@ pub fn status(bdf: (u8, u8, u8)) -> Option<Status> {
 pub fn set_mode(bdf: (u8, u8, u8), mode: u32) -> bool {
     // A machine with one CPU runs the driver only when the timer can preempt this wait.
     if !x86_64::instructions::interrupts::are_enabled() && crate::smp::online() < 2 { return false; }
-    let Some(epoch) = chr_with(bdf, |u, pid| {
+    let Some((pid, epoch)) = chr_with(bdf, |u, pid| {
         let e = rd32(u, O_EPOCH).wrapping_add(1);
         wr32(u, O_MODE, mode);
         fence(Ordering::SeqCst);
         wr32(u, O_EPOCH, e);
-        crate::proc::nudge(pid);
-        e
+        (pid, e)
     }) else { return false };
-    let t0 = crate::arch::idt::TICKS.load(Ordering::Relaxed);
-    while crate::arch::idt::TICKS.load(Ordering::Relaxed) < t0 + 100 {
-        if chr_with(bdf, |u, _| rd32(u, O_ACK) == epoch).unwrap_or(false) { return true; }
+    crate::proc::nudge(pid);
+    let mut limit = crate::udrv::WaitLimit::new(100);
+    loop {
+        let Some(back) = chr_with(bdf, |u, p| (p == pid && rd32(u, O_MAGIC) == MAGIC).then(|| rd32(u, O_ACK) == epoch)).flatten() else { return false };
+        if back { return true; }
+        if limit.expired() { let _ = crate::proc::end(pid, 0, true); return false; }
         core::hint::spin_loop();
     }
-    false
 }
 
 /// The serial self-test: turns the chip's internal loopback on, sends a pattern, checks that the same bytes come
@@ -169,7 +172,7 @@ pub fn loopback_test() -> Result<String, String> {
 /// After wake from sleep: each driver sets its port up again.
 pub fn resume() {
     for bdf in [LPT_BDF, COM2_BDF] {
-        chr_with(bdf, |u, pid| { wr32(u, O_EPOCH, rd32(u, O_EPOCH).wrapping_add(1)); crate::proc::nudge(pid); });
+        if let Some(pid) = chr_with(bdf, |u, pid| { wr32(u, O_EPOCH, rd32(u, O_EPOCH).wrapping_add(1)); pid }) { crate::proc::nudge(pid); }
     }
 }
 

@@ -3133,6 +3133,57 @@ def flush_order_smoke():
 AMD_REMAP = ",dma-remap=on"
 
 
+def driver_recovery_smoke():
+    """An unresponsive audio request and a replacement that never starts must be contained, with storage
+    still usable. Legacy character devices must also work with DMA confinement advertised."""
+    def require(pat, after=0, t=120):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"driver recovery workflow did not reach {pat!r}")
+        return m
+    disk = "target/driver-recovery-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(32 * 1024 * 1024)
+    q = Qemu("driver-recovery", ["-device", "intel-iommu", "-parallel", "file:target/recovery-lpt.out",
+                                   "-serial", "file:target/recovery-com2.out"], DISK=disk, SMP="5")
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("become admin " + ADMIN_PIN, r"admin")
+        q.run("serial test", r"out: [^\n]*COM2 loopback passed", 30)
+        require(r"lifecycle: \S+ hda: assigned -> active", 0, 120)
+        q.run("put ~/before-recovery.txt preserved", r"out: [^\n]*wrote")
+        n = q.mark(); q.type("kselftest fault sndhang 1 1")
+        require(r"kselftest: fault: sndhang fails every 1", n, 20)
+        n = q.mark(); q.run("record ~/interrupted.wav 2")
+        old = require(r"audio: driver pid (\d+) did not answer command \d+ in \d+ ms; ending it", n).group(1)
+        current = require(r"drivers: hda \(pid " + old + r"\) ended; restarted as pid (\d+)", n).group(1)
+        require(r"lifecycle: \S+ hda: assigned -> active", n)
+        # Exercise a replacement that never gets past setup, rather than injecting the end itself.
+        n = q.mark(); q.type("kselftest fault drvstart 1 1 hda")
+        require(r"kselftest: fault: drvstart fails every 1", n, 20)
+        n = q.mark(); q.run("end " + current, r"ended pid " + current)
+        hung = require(r"drivers: hda \(pid (\d+)\) setup held on purpose", n).group(1)
+        require(r"drivers: hda \(pid " + hung + r"\) did not report ready within 30000 ms; ending it", n, 120)
+        require(r"drivers: hda \(pid " + hung + r"\) ended; restarted as pid \d+", n)
+        require(r"lifecycle: \S+ hda: assigned -> active", n)
+        n = q.mark(); q.type("kselftest fault off"); require(r"kselftest: fault: all points off", n, 20)
+        q.run("read ~/before-recovery.txt", r"out: [^\n]*preserved")
+        n = q.mark(); q.run("record ~/recovered.wav 2", r"out: [^\n]*recording 2 s from the ", 20)
+        require(r"\[ ok \] audio: recorded \d+ ms \(\d+ bytes", n, 40)
+        # Storage's own synchronous recovery path continues to work after a driver is contained.
+        n = q.mark(); q.type("kselftest fault blkhang 1 1")
+        require(r"kselftest: fault: blkhang fails every 1", n, 20)
+        q.run("put ~/after-recovery.txt still writable"); q.run("sync")
+        require(r"storage: driver pid \d+ did not answer a request to \S+ \(injected\); ending it", n, 60)
+        require(r"drivers: \S+ \(pid \d+\) ended; restarted as pid \d+", n, 60)
+        q.run("read ~/after-recovery.txt", r"out: [^\n]*still writable")
+    finally:
+        q.quit()
+
+
 def hostile_driver_smoke():
     """Roadmap §7.2 and §9.1: a hostile ring-3 driver (baddrv, for QEMU's edu device) tries every route past its grant and is
     refused each time; it crashes, is restarted three times and then given up; the other drivers and the disk keep working."""
@@ -8621,6 +8672,11 @@ if os.environ.get("ONLY") == "memory":
 if os.environ.get("ONLY") == "flush-order":
     flush_order_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("FLUSH ORDER SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "driver-recovery":
+    driver_recovery_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("DRIVER RECOVERY SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "hostile-driver":

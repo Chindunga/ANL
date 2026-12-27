@@ -461,3 +461,35 @@ freezes the root disk's AHCI driver. The block layer (`ublk.rs`) gives up on a r
 flush and trim), ends the driver and resends the request to its replacement. The watchdog reports the
 stall meanwhile, because the kernel task waits for its disk by spinning.
 
+
+## Driver-boundary and broker recovery (GPT Phase 3)
+
+- Synthetic legacy device addresses are never valid PCI BDFs. The PCI accessors
+  reject out-of-range device/function numbers as a second boundary, and legacy
+  port drivers may allocate local mailbox memory without a fictitious IOMMU domain.
+  PCI configuration ports cannot be exposed through a firmware I/O BAR.
+- The PCI header belongs to the kernel apart from its command register. An MSI-X
+  table and pending-bit array are validated and excluded from user mappings
+  whether the selected interrupt is MSI-X, MSI, INTx or polled. A malformed
+  aperture prevents user BAR mapping. Resume must not program a relocated
+  MSI-X table in a BAR already mapped to the driver.
+- Only page-aligned, page-sized memory BARs within the driver's bounded mapping
+  aperture are exposed. Rounding a sub-page BAR can grant registers owned by a
+  different device. Such BARs now need a mediated register path (not implemented).
+- Startup readiness requires the driver's actual mailbox magic and ready bit (both
+  mailboxes for USB), or the display owner. Known protocols have a 30 s watchdog
+  during assignment. The existing restart policy still applies; synchronous USB
+  storage restart uses the kernel's budget like other storage controllers.
+- Storage and audio command waits, storage recovery, and legacy serial mode
+  changes also use elapsed calibrated TSC time and a finite uncalibrated poll
+  budget. End a timed-out task outside GRANTS, never by clearing its request slot
+  while it can still execute. A replacement's acknowledgment is not the original
+  task's acknowledgment.
+- Check a mounted disk's table entry, port, block count, sector size and serial
+  before posting I/O or accepting a resume. This is a fail-closed mismatch
+  check, not authentication: a driver can lie, and serial-less identical media
+  or concurrent table changes are not fully distinguished by this ABI.
+- The driver-recovery QEMU gate injects a real audio-command timeout, holds a
+  replacement through its startup deadline, checks legacy serial with VT-d
+  enabled, and checks storage recovery and data preservation. Host predicates
+  test BDF, BAR, MSI-X, disk identity and deadline bounds.
