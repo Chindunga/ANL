@@ -706,3 +706,47 @@ fn boot_slots_require_the_unique_boot_time_volume() {
     assert_eq!(v.bind_boot_slots(token), Err(FsError::Denied));
     assert_eq!(v.read_file(&ADMIN, &format!("/media/{real}/aurora/slots/a.man")).unwrap(), b"original");
 }
+
+/// A compromised parser can describe arbitrary paths even when the disk itself is confined.
+struct HostileNames(&'static str);
+impl Volume for HostileNames {
+    fn fs_name(&self) -> &'static str { "FAT32" }
+    fn label(&self) -> String { "Hostile".into() }
+    fn serial(&self) -> u32 { 0xbad }
+    fn capacity(&self) -> (u64, u64) { (1 << 20, 1 << 19) }
+    fn list(&mut self, _: &str) -> Result<Vec<Entry>> {
+        Ok(vec![Entry { name: self.0.into(), dir: true, size: 0, mtime: 0 }])
+    }
+    fn stat(&mut self, _: &str) -> Result<Entry> { Ok(Entry { name: "folder".into(), dir: true, size: 0, mtime: 0 }) }
+    fn read(&mut self, _: &str) -> Result<Vec<u8>> { Err(FsError::IsDir) }
+    fn write(&mut self, _: &str, _: &[u8], _: bool) -> Result<()> { Err(FsError::Denied) }
+    fn make_dir(&mut self, _: &str) -> Result<()> { Err(FsError::Denied) }
+    fn remove(&mut self, _: &str) -> Result<()> { panic!("a malformed enumeration must not remove anything") }
+    fn rename(&mut self, _: &str, _: &str) -> Result<()> { Err(FsError::Denied) }
+    fn sync(&mut self) -> Result<()> { Ok(()) }
+}
+
+#[test]
+fn hostile_directory_entries_never_escape_the_mount() {
+    for name in ["..", ".", "/home/alice", "sub/../../home", "", "a\0b", "a\nb"] {
+        let mut v = vfs_with_stick();
+        let mount = v.mount(Box::new(HostileNames(name)), "bad0", false, Access::Everyone);
+        let path = format!("/media/{mount}/folder");
+        assert_eq!(v.list(&ADMIN, &path).err(), Some(FsError::Corrupt), "{name:?}");
+        assert_eq!(v.walk(&ADMIN, &path, &mut |_, _| panic!("escaped")), Err(FsError::Corrupt));
+        assert_eq!(v.remove_tree(&ADMIN, &path), Err(FsError::Corrupt));
+        assert_eq!(v.copy(&ALICE, &path, "/home/alice/copied"), Err(FsError::Corrupt));
+        assert!(!v.exists(&ALICE, "/home/alice/copied"));
+        assert_eq!(v.read_file(&ALICE, "/home/alice/diary.txt").unwrap(), b"secret");
+    }
+}
+
+#[test]
+fn tree_traversal_bounds_depth_and_never_normalizes_child() {
+    assert_eq!(tree_child("/", "ordinary.txt").unwrap(), "/ordinary.txt");
+    assert_eq!(tree_child("/media/stick", ".."), Err(FsError::Corrupt));
+    let deep = "/x".repeat(TREE_DEPTH_MAX);
+    assert_eq!(tree_child(&deep, "x"), Err(FsError::TooLarge));
+    let long = format!("/{}", "x".repeat(TREE_PATH_MAX));
+    assert_eq!(tree_child(&long, "x"), Err(FsError::TooLarge));
+}

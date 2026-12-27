@@ -350,6 +350,36 @@ pub struct Coming { mount: Option<u32>, id: u32, path: String }
 
 /// Long files are read and written in parts of this size.
 pub const PART: usize = 1 << 20;
+/// Bounds for untrusted directory enumeration and tree operations.
+pub const DIR_ENTRIES_MAX: usize = 65_536;
+const TREE_VISITS_MAX: usize = 1_000_000;
+const TREE_DEPTH_MAX: usize = 128;
+const TREE_PATH_MAX: usize = 4096;
+
+/// An entry returned by a foreign filesystem is a leaf, never a path or a navigation command.
+pub fn valid_leaf_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 1024 && !matches!(name, "." | "..") &&
+        !name.chars().any(|ch| ch == '/' || ch.is_control())
+}
+
+/// Joins a validated component without giving the volume another chance to interpret it as a path.
+fn tree_child(parent: &str, name: &str) -> Result<String> {
+    if !valid_leaf_name(name) { return Err(FsError::Corrupt); }
+    let parent = parent.trim_end_matches('/');
+    if parent.bytes().filter(|&b| b == b'/').count() >= TREE_DEPTH_MAX { return Err(FsError::TooLarge); }
+    let len = parent.len().checked_add(1).and_then(|n| n.checked_add(name.len())).filter(|&n| n <= TREE_PATH_MAX).ok_or(FsError::TooLarge)?;
+    let mut path = String::new();
+    path.try_reserve_exact(len).map_err(|_| FsError::NoMemory)?;
+    path.push_str(parent);
+    path.push('/');
+    path.push_str(name);
+    Ok(path)
+}
+
+fn tree_reserve<T>(todo: &mut Vec<T>, count: usize) -> Result<()> {
+    if count > DIR_ENTRIES_MAX.saturating_sub(todo.len()) { return Err(FsError::TooLarge); }
+    todo.try_reserve(count).map_err(|_| FsError::NoMemory)
+}
 
 impl Mount {
     /// A number that no other mount has had since the start.
@@ -838,7 +868,14 @@ impl<D: BlockDevice> Vfs<D> {
             }
             At::Vol(i, rel) => {
                 let m = self.vol_for(c, i, false)?;
-                let mut v: Vec<Listing> = m.vol.list(&rel)?.into_iter().map(|e| Self::to_listing(e, m)).collect();
+                let entries = m.vol.list(&rel)?;
+                if entries.len() > DIR_ENTRIES_MAX { return Err(FsError::TooLarge); }
+                let mut v = Vec::new();
+                v.try_reserve_exact(entries.len()).map_err(|_| FsError::NoMemory)?;
+                for e in entries {
+                    if !valid_leaf_name(&e.name) { return Err(FsError::Corrupt); }
+                    v.push(Self::to_listing(e, m));
+                }
                 v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
                 Ok(v)
             }
@@ -1095,11 +1132,21 @@ impl<D: BlockDevice> Vfs<D> {
 
     /// Removes a folder and everything in it.
     pub fn remove_tree(&mut self, c: &Cred, path: &str) -> Result<()> {
-        let p = normalize("/", path);
-        if self.stat(c, &p)?.kind == NodeKind::Dir {
-            for it in self.list(c, &p)? { self.remove_tree(c, &normalize(&p, &it.name))?; }
+        // Post-order, without kernel stack recursion or trusting a volume's returned names.
+        let mut todo = vec![(normalize("/", path), false)];
+        let mut visited = 0;
+        while let Some((p, seen)) = todo.pop() {
+            visited += 1;
+            if visited > TREE_VISITS_MAX { return Err(FsError::TooLarge); }
+            if !seen && self.stat(c, &p)?.kind == NodeKind::Dir {
+                let entries = self.list(c, &p)?;
+                tree_reserve(&mut todo, entries.len().checked_add(1).ok_or(FsError::TooLarge)?)?;
+                // The directory itself is removed after its children.
+                todo.push((p.clone(), true));
+                for it in entries.into_iter().rev() { todo.push((tree_child(&p, &it.name)?, false)); }
+            } else { self.remove(c, &p)?; }
         }
-        self.remove(c, &p)
+        Ok(())
     }
 
     pub fn set_sphere(&mut self, c: &Cred, path: &str, s: Sphere) -> Result<()> {
@@ -1145,10 +1192,24 @@ impl<D: BlockDevice> Vfs<D> {
     pub fn walk(&mut self, c: &Cred, path: &str, f: &mut dyn FnMut(&str, &Listing)) -> Result<()> {
         let base = normalize("/", path);
         // Not by calls of itself: how deep a disk's folders go is not ours to say. What comes next is at the end.
-        let mut todo: Vec<(String, Listing)> = self.list(c, &base)?.into_iter().rev().map(|it| (normalize(&base, &it.name), it)).collect();
+        let entries = self.list(c, &base)?;
+        let mut todo = Vec::new();
+        tree_reserve(&mut todo, entries.len())?;
+        for it in entries.into_iter().rev() { todo.push((tree_child(&base, &it.name)?, it)); }
+        let mut visited = 0;
         while let Some((p, it)) = todo.pop() {
+            visited += 1;
+            if visited > TREE_VISITS_MAX { return Err(FsError::TooLarge); }
             f(&p, &it);
-            if it.kind == NodeKind::Dir { todo.extend(self.list(c, &p).unwrap_or_default().into_iter().rev().map(|it| (normalize(&p, &it.name), it))); }
+            if it.kind == NodeKind::Dir {
+                let entries = match self.list(c, &p) {
+                    Ok(entries) => entries,
+                    Err(FsError::Denied | FsError::NotFound | FsError::Locked) => continue,
+                    Err(e) => return Err(e),
+                };
+                tree_reserve(&mut todo, entries.len())?;
+                for it in entries.into_iter().rev() { todo.push((tree_child(&p, &it.name)?, it)); }
+            }
         }
         Ok(())
     }

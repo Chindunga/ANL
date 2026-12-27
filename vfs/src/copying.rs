@@ -19,6 +19,7 @@ pub struct Copying {
     remove: Vec<(String, bool)>,
     copied: bool,
     failed: Option<FsError>,
+    visited: usize,
     /// The file it is at, or was when it failed.
     pub at: String,
     /// Copied so far, or removed.
@@ -41,7 +42,7 @@ impl Copying {
         if moves { fs.may_remove(c, &from)?; }
         Ok(Copying {
             c: *c, at: from.clone(), left: vec![(from.clone(), to.clone())], from, to, long: None, made: false, moves, only: false,
-            remove: Vec::new(), copied: false, failed: None, files: 0, bytes: 0,
+            remove: Vec::new(), copied: false, failed: None, visited: 0, files: 0, bytes: 0,
         })
     }
 
@@ -54,7 +55,7 @@ impl Copying {
         if st.kind == NodeKind::Dir && st.sphere == Sphere::System && aurafs::split(&path).0 == "/" { return Err(FsError::Denied); }
         Ok(Copying {
             c: *c, at: path.clone(), left: Vec::new(), from: path.clone(), to: String::new(), long: None, made: false, moves: false, only: true,
-            remove: vec![(path, false)], copied: true, failed: None, files: 0, bytes: 0,
+            remove: vec![(path, false)], copied: true, failed: None, visited: 0, files: 0, bytes: 0,
         })
     }
 
@@ -72,6 +73,7 @@ impl Copying {
             // (What cannot be removed stays.)
             if self.remove.is_empty() { return Err(e); }
             let _ = self.remove_one(fs);
+            if self.visited >= TREE_VISITS_MAX { self.remove.clear(); }
             return Ok(false);
         }
         if self.copied {
@@ -92,6 +94,7 @@ impl Copying {
         if self.copied || self.failed.is_some() { return; }
         if let Some((h, w, _)) = self.long.take() { fs.abandon(w); fs.release(h); }
         self.left.clear();
+        self.visited = 0;
         if self.made { self.remove.push((self.to.clone(), false)); }
         self.failed = Some(e);
     }
@@ -100,10 +103,11 @@ impl Copying {
         if let Some((h, w, at)) = &mut self.long {
             if *at < h.size {
                 let b = fs.held_read(h, *at, PART)?;
-                if b.is_empty() { return Err(FsError::Corrupt); }
+                if b.is_empty() || b.len() as u64 > h.size - *at { return Err(FsError::Corrupt); }
+                let bytes = self.bytes.checked_add(b.len() as u64).ok_or(FsError::TooLarge)?;
                 fs.put(w, &b)?;
                 *at += b.len() as u64;
-                self.bytes += b.len() as u64;
+                self.bytes = bytes;
                 return Ok(());
             }
             let (h, w, _) = self.long.take().unwrap();
@@ -114,9 +118,12 @@ impl Copying {
         }
         let Some((f, t)) = self.left.pop() else {
             self.copied = true;
+            self.visited = 0;
             if self.moves { self.remove.push((self.from.clone(), false)); }
             return Ok(());
         };
+        self.visited += 1;
+        if self.visited > TREE_VISITS_MAX { return Err(FsError::TooLarge); }
         self.at = f.clone();
         let st = match fs.stat(&self.c, &f) {
             // Removed since its folder was looked into.
@@ -125,15 +132,17 @@ impl Copying {
         };
         if st.kind == NodeKind::Dir {
             let below = fs.list(&self.c, &f)?;
+            tree_reserve(&mut self.left, below.len())?;
+            for it in below.into_iter().rev() { self.left.push((tree_child(&f, &it.name)?, tree_child(&t, &it.name)?)); }
             fs.make_dir(&self.c, &t)?;
             self.made = true;
-            self.left.extend(below.iter().rev().map(|it| (normalize(&f, &it.name), normalize(&t, &it.name))));
             return Ok(());
         }
         if st.size > fs.whole_up_to(&t) as u64 && self.in_parts(fs, &f, &t)? { return Ok(()); }
         let data = match fs.read_file(&self.c, &f) { Err(FsError::TooLarge) if self.in_parts(fs, &f, &t)? => return Ok(()), r => r? };
+        let bytes = self.bytes.checked_add(data.len() as u64).ok_or(FsError::TooLarge)?;
         fs.write_file(&self.c, &t, &data, false)?;
-        self.bytes += data.len() as u64;
+        self.bytes = bytes;
         Ok(self.one_more())
     }
     fn one_more(&mut self) { self.made = true; self.files += 1; }
@@ -149,13 +158,16 @@ impl Copying {
 
     fn remove_one<D: BlockDevice>(&mut self, fs: &mut Vfs<D>) -> Result<()> {
         let Some((p, seen)) = self.remove.pop() else { return Ok(()) };
+        self.visited += 1;
+        if self.visited > TREE_VISITS_MAX { return Err(FsError::TooLarge); }
         self.at = p.clone();
         if !seen {
             let st = match fs.stat(&self.c, &p) { Err(FsError::NotFound) => return Ok(()), r => r? };
             if st.kind == NodeKind::Dir {
                 let below = fs.list(&self.c, &p)?;
+                tree_reserve(&mut self.remove, below.len().checked_add(1).ok_or(FsError::TooLarge)?)?;
                 self.remove.push((p.clone(), true));
-                self.remove.extend(below.iter().rev().map(|it| (normalize(&p, &it.name), false)));
+                for it in below.into_iter().rev() { self.remove.push((tree_child(&p, &it.name)?, false)); }
                 return Ok(());
             }
         }

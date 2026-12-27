@@ -6,6 +6,7 @@ on:
       - main
       - "claude/**"
       - GPT
+      - "GPT-verify/**"
       - "security/dma-*"
   pull_request:
   workflow_dispatch:

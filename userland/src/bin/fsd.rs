@@ -119,13 +119,13 @@ impl Server {
         match op {
             ipc::OP_LIST => {
                 let mut out = Vec::new();
-                for e in self.vol.list(Self::path(payload)?)? { ipc::put_entry(&mut out, &e.name, e.dir, e.size, e.mtime); }
+                for e in self.vol.list(Self::path(payload)?)? { ipc::put_entry(&mut out, &e.name, e.dir, e.size, e.mtime)?; }
                 Ok(out)
             }
             ipc::OP_STAT => {
                 let e = self.vol.stat(Self::path(payload)?)?;
                 let mut out = Vec::new();
-                ipc::put_entry(&mut out, &e.name, e.dir, e.size, e.mtime);
+                ipc::put_entry(&mut out, &e.name, e.dir, e.size, e.mtime)?;
                 Ok(out)
             }
             ipc::OP_READ => {
