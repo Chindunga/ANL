@@ -2141,6 +2141,28 @@ fn updates_from_a_server_are_kept_and_installed_by_a_person() {
 }
 
 #[test]
+fn a_cached_version_must_match_the_current_signed_offer() {
+    let mut s = with_updates(Some("http://here/list"));
+    let old = package_named("viewer", "1.0.0", "files.read", "");
+    let first = package_named("viewer", "1.1.0", "files.read", "title=First\n");
+    let replacement = package_named("viewer", "1.1.0", "files.read", "title=Replacement\n");
+    s.fs.write_file(&Cred::KERNEL, "/tmp/viewer.aap", &old, false).unwrap();
+    s.exec("install /tmp/viewer.aap");
+    assert!(fetch(&mut s, &shelf(1, &[&first], &[], None)).is_empty());
+    let second = shelf(2, &[&replacement], &[], None);
+    s.take_update("list", &second.list).unwrap();
+    s.host.auto = apppkg::updates::Auto::Programs;
+    assert!(s.update_facts().kept.is_empty(), "a cache with the wrong digest must not suppress fetch");
+    assert_eq!(s.install_unasked(), crate::updates::Unasked::default());
+    assert!(text(&s.exec("pkg update viewer")).contains("cached file no longer matches"));
+    assert_eq!(s.app_manifest("viewer").unwrap().version, (1, 0, 0));
+    s.take_update("viewer-1.1.0.aap", second.get("viewer-1.1.0.aap")).unwrap();
+    assert!(s.update_facts().kept.contains(&String::from("viewer-1.1.0.aap")));
+    assert!(!s.install_unasked().notes.is_empty());
+    assert_eq!(s.app_manifest("viewer").unwrap().title, "Replacement");
+}
+
+#[test]
 fn what_a_new_version_replaces_is_dropped() {
     let mut s = with_updates(Some("http://here/list"));
     let v = |n: &str| package_named("viewer", n, "files.read", "");

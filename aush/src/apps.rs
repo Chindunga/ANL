@@ -505,7 +505,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     // ---------------------------------------------------------------- catalogs and `pkg`
 
     /// The folders with packages: the system's, and those of the disks that are plugged in.
-    fn catalog_dirs(&mut self) -> Vec<String> {
+    pub(crate) fn catalog_dirs(&mut self) -> Vec<String> {
         let mut dirs: Vec<String> = apppkg::CATALOGS.iter().map(|s| s.to_string()).collect();
         for l in self.fs.list(&Cred::KERNEL, "/media").unwrap_or_default() { dirs.push(format!("/media/{}/Packages", l.name)); }
         dirs
@@ -513,7 +513,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 
     /// Verified packages in every catalog: system catalogs and `/media/*/Packages`.
     pub fn catalog(&mut self) -> Vec<Entry> { let dirs = self.catalog_dirs(); self.catalog_in(&dirs) }
-    pub(crate) fn catalog_in(&mut self, dirs: &[String]) -> Vec<Entry> {
+    pub(crate) fn catalog_in(&mut self, dirs: &[String]) -> Vec<Entry> { self.catalog_in_list(dirs, None) }
+    /// When a server list is supplied, filter by exact signed offer before choosing the newest entry.
+    pub(crate) fn catalog_in_list(&mut self, dirs: &[String], list: Option<&apppkg::updates::List>) -> Vec<Entry> {
         let Some(key) = self.host.signing_key() else { return Vec::new() };
         let mut out: Vec<Entry> = Vec::new();
         for d in dirs {
@@ -524,6 +526,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let Ok(p) = apppkg::open(&key, &bytes) else { continue };
                 let signer = signer_text(&p);
                 let m = p.manifest;
+                if list.is_some_and(|l| !updates::listed_file(l, &apppkg::updates::package_file(&m.name, m.version), &bytes)) { continue; }
                 match out.iter_mut().find(|e| e.m.name == m.name) {
                     Some(e) if e.m.version >= m.version => {}
                     Some(e) => *e = Entry { file, m, source: d.clone(), signer },
@@ -547,14 +550,18 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 
     /// Package deltas in the catalogs: (header, file).
     pub(crate) fn deltas(&mut self) -> Vec<(apppkg::delta::Header, String)> { let dirs = self.catalog_dirs(); self.deltas_in(&dirs) }
-    pub(crate) fn deltas_in(&mut self, dirs: &[String]) -> Vec<(apppkg::delta::Header, String)> {
+    pub(crate) fn deltas_in(&mut self, dirs: &[String]) -> Vec<(apppkg::delta::Header, String)> { self.deltas_in_list(dirs, None) }
+    pub(crate) fn deltas_in_list(&mut self, dirs: &[String], list: Option<&apppkg::updates::List>) -> Vec<(apppkg::delta::Header, String)> {
         let mut out = Vec::new();
         for d in dirs {
             for l in self.fs.list(&Cred::KERNEL, d).unwrap_or_default() {
                 if !l.name.ends_with(".aad") { continue; }
                 let file = format!("{}/{}", d, l.name);
                 let Ok(bytes) = self.fs.read_file(&Cred::KERNEL, &file) else { continue };
-                if let Ok((h, _)) = apppkg::delta::header(&bytes) { out.push((h, file)); }
+                if let Ok((h, _)) = apppkg::delta::header(&bytes) {
+                    if list.is_some_and(|l| !updates::listed_file(l, &apppkg::updates::delta_file(&h.name, h.from, h.to), &bytes)) { continue; }
+                    out.push((h, file));
+                }
             }
         }
         out
@@ -610,12 +617,15 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         if let Some((h, file)) = delta.filter(|(h, _)| h.to == target) {
             let installed = self.fs.read_file(&c, &format!("{}/Contents/package", b.path)).map_err(|e| e.as_str().to_string())?;
             let d = self.fs.read_file(&Cred::KERNEL, file).map_err(|e| e.as_str().to_string())?;
-            // The package a delta makes must be this app, signed by the build key, before it is used.
+            // The package a delta makes must be this app, signed by the build key, and the
+            // delta itself must match the current offer. A refused delta can fall back to a full package.
             let key = self.host.signing_key().ok_or("no signing key on this host")?;
-            let made = apppkg::delta::apply(&installed, &d).and_then(|v| match apppkg::open(&key, &v) {
-                Ok(p) if p.manifest.name == b.m.name && p.manifest.version == h.to => Ok(v),
-                Ok(_) => Err("the delta makes another package than it names"),
-                Err(e) => Err(e),
+            let made = self.check_remote_file(file, &apppkg::updates::delta_file(&h.name, h.from, h.to), &d).and_then(|_| {
+                apppkg::delta::apply(&installed, &d).and_then(|v| match apppkg::open(&key, &v) {
+                    Ok(p) if p.manifest.name == b.m.name && p.manifest.version == h.to => Ok(v),
+                    Ok(_) => Err("the delta makes another package than it names"),
+                    Err(e) => Err(e),
+                }).map_err(String::from)
             });
             match made {
                 Ok(v) => { how = format!("from a delta ({} bytes instead of {})", d.len(), h.target_len); bytes = Some(v); }
@@ -627,7 +637,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             None => {
                 let Some(e) = full.filter(|e| e.m.version == target) else { return Err(format!("{}no full package of {}", how, apppkg::updates::version_text(target))) };
                 how.push_str("from the full package");
-                self.fs.read_file(&Cred::KERNEL, &e.file).map_err(|x| x.as_str().to_string())?
+                let bytes = self.fs.read_file(&Cred::KERNEL, &e.file).map_err(|x| x.as_str().to_string())?;
+                self.check_remote_file(&e.file, &apppkg::updates::package_file(&e.m.name, e.m.version), &bytes)?;
+                bytes
             }
         };
         // Anything the new version needs that is not installed comes first.
@@ -698,6 +710,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             let step = (|| -> Result<Manifest, String> {
                 let e = cat.iter().find(|e| &e.m.name == n).ok_or_else(|| format!("{} is not available", n))?;
                 let bytes = self.fs.read_file(&Cred::KERNEL, &e.file).map_err(|x| x.as_str().to_string())?;
+                self.check_remote_file(&e.file, &apppkg::updates::package_file(&e.m.name, e.m.version), &bytes)?;
                 Ok(self.install_package(&bytes, system, &e.source)?.0)
             })();
             match step {

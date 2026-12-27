@@ -58,6 +58,15 @@ pub struct Doing {
 /// Something a person is told: the title, the text, and whether it is a warning.
 pub type Note = (String, String, bool);
 
+/// A catalogue name and version are not an identity. Require the size and exact SHA-256
+/// of the signed offer before a cached file can satisfy it.
+pub(crate) fn listed_file(list: &List, name: &str, bytes: &[u8]) -> bool {
+    let mut candidates = list.items.iter().filter(|i| i.file() == name && i.size == bytes.len() as u64).peekable();
+    if candidates.peek().is_none() { return false; }
+    let digest = aurora_crypto::sha256(&[bytes]);
+    candidates.any(|i| i.sha256 == digest)
+}
+
 impl<D: BlockDevice, H: Host> Session<D, H> {
     /// Whether the daemon has to hear anew what is here.
     pub fn updates_changed(&mut self) -> bool { self.slots_moved() | core::mem::take(&mut self.updates.changed) }
@@ -120,9 +129,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let mut have: Vec<(String, u::Version)> = self.installed_bundles().into_iter().map(|b| (b.m.name, b.m.version)).collect();
         have.sort();
         have.dedup();
-        // What a catalog has already need not be fetched, whatever its file is called there.
-        let mut kept: Vec<String> = self.catalog().into_iter().map(|e| u::package_file(&e.m.name, e.m.version)).collect();
-        kept.extend(self.deltas().into_iter().map(|(h, _)| u::delta_file(&h.name, h.from, h.to)));
+        // A same-version file with different contents must not suppress the fetch.
+        let mut kept = Vec::new();
+        if let Some(list) = self.update_list().cloned() {
+            let dirs = self.catalog_dirs();
+            kept.extend(self.catalog_in_list(&dirs, Some(&list)).into_iter().map(|e| u::package_file(&e.m.name, e.m.version)));
+            kept.extend(self.deltas_in_list(&dirs, Some(&list)).into_iter().map(|(h, _)| u::delta_file(&h.name, h.from, h.to)));
+        }
         let mut asked: Vec<String> = self.updates.asked.iter().map(|a| a.name.clone()).collect();
         asked.dedup();
         Facts { server, key: self.host.signing_key().unwrap_or_default(), seen: if same { seen } else { 0 }, checked: if same { checked } else { 0 }, revoked: self.revocation.as_ref().map_or(0, |r| r.generation), have, kept, asked, system: self.system_reach() }
@@ -145,6 +158,20 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let required = self.update_list().and_then(|l| l.items.iter().filter_map(|i| if let What::Revoked(g) = i.what { Some(g) } else { None }).max()).unwrap_or(0);
         if required > have { return Err(format!("revocation list {} must be installed before other updates", required)); }
         Ok(())
+    }
+
+    /// Cached remote files must still satisfy the current offer when used, even when a
+    /// user explicitly requests installation. With updates disabled, explicit local use remains possible.
+    pub(crate) fn check_remote_file(&mut self, path: &str, name: &str, bytes: &[u8]) -> Result<(), String> {
+        if !path.strip_prefix(DIR).is_some_and(|p| p.starts_with('/')) { return Ok(()); }
+        self.require_update_revocations()?;
+        let needs_list = self.updates.acting || self.host.update_server().is_some();
+        match self.update_list() {
+            Some(list) if listed_file(list, name, bytes) => Ok(()),
+            Some(_) => Err(String::from("the cached file no longer matches the signed update list")),
+            None if needs_list => Err(String::from("there is no current signed update list")),
+            None => Ok(()),
+        }
     }
 
     /// Looks at a file the daemon fetched and keeps it, or says why not. Answers what it is, for the log.
@@ -210,6 +237,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let systems = match list.items.iter().filter(|i| matches!(i.what, What::System(_))).count() { 0 => String::new(), k => format!(", {} system{}", k, if k == 1 { "" } else { "s" }) };
         self.updates.list_context = self.host.signing_key().map(|key| (server.clone(), day, key));
         self.updates.list = Some(Some(list));
+        self.updates.changed = true;
         Ok(format!("list {} from {}, {} package{}{}", g, server, n, if n == 1 { "" } else { "s" }, systems))
     }
 
@@ -345,7 +373,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let Some(list) = self.update_list().filter(|_| what != Auto::Off).cloned() else { return out };
         if self.require_update_revocations().is_err() { return out; }
         let dirs = [String::from(DIR)];
-        let (cat, deltas) = (self.catalog_in(&dirs), self.deltas_in(&dirs));
+        let (cat, deltas) = (self.catalog_in_list(&dirs, Some(&list)), self.deltas_in_list(&dirs, Some(&list)));
         let mut done = Vec::new();
         let mut wrong = Vec::new();
         for b in self.installed_bundles() {

@@ -199,6 +199,11 @@ impl Daemon {
         let day = updates::date(unix_time());
         let list = updates::open(&self.facts.key, file.bytes(), day).map_err(|e| no(String::from(e)))?;
         list.fresh(day, self.facts.seen).map_err(no)?;
+        // The kernel's earlier kept names referred to an earlier catalogue. Until it
+        // recalculates them against this exact list, do not suppress any needed fetch.
+        if !self.list.as_ref().is_some_and(|(server, old)| server == &self.facts.server && old == &list) {
+            self.facts.kept.clear();
+        }
         self.offer(updates::LIST_FILE, file.bytes()).map_err(no)?;
         self.refused.retain(|r| list.items.iter().any(|i| i.sha256 == *r));
         self.facts.seen = list.generation;
