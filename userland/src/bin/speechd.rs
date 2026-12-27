@@ -73,9 +73,13 @@ fn main() -> i32 {
                 // The old sound stops here; the new one starts at the current write position.
                 put!(idle, 0);
                 let pcm = speech::speak(text, &voice);
-                put!(say_at, get!(ring_wr));
+                let gen = get!(say_gen);
+                put!(say_gen, gen.wrapping_add(1));
                 fence(Ordering::SeqCst);
+                put!(say_at, get!(ring_wr));
                 put!(say_seq, seq);
+                fence(Ordering::SeqCst);
+                put!(say_gen, gen.wrapping_add(2));
                 put!(said, get!(said).wrapping_add(1));
                 put!(said_ms, get!(said_ms).wrapping_add((pcm.len() as u64 * 1000 / speech::RATE as u64) as u32));
                 now = if pcm.is_empty() { None } else { Some(Saying { pcm, at: 0 }) };
@@ -86,12 +90,16 @@ fn main() -> i32 {
         // Whole pages while the ring has room: 1024 stereo frames each, the last padded with silence.
         if let Some(sp) = now.as_mut() {
             let mut wr = get!(ring_wr);
-            while sp.at < sp.pcm.len() && wr + 4096 - get!(ring_rd) <= ipc::RING_BYTES {
+            while sp.at < sp.pcm.len() {
+                let rd = get!(ring_rd);
+                let Some(used) = ipc::ring_window(rd, wr) else { bail("invalid sound ring cursor") };
+                if used >= ipc::RING_BYTES { break; }
+                let Some(next) = wr.checked_add(ipc::PAGE_BYTES) else { bail("sound ring cursor overflow") };
                 let mut page = [0i16; 2048];
                 for (j, v) in sp.pcm[sp.at..(sp.at + 1024).min(sp.pcm.len())].iter().enumerate() { page[2 * j] = *v; page[2 * j + 1] = *v; }
                 unsafe { core::ptr::copy_nonoverlapping(page.as_ptr() as *const u8, (ring + wr % ipc::RING_BYTES) as *mut u8, 4096) };
                 sp.at += 1024;
-                wr += 4096;
+                wr = next;
                 fence(Ordering::SeqCst);
                 put!(ring_wr, wr);
             }

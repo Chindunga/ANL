@@ -101,7 +101,11 @@ kernel gives it its own account (speech, uid 908), the console, memory and messa
 one step are said together, and of several about the same element only the last ("Command line, text field,
 4 characters", not each count on the way); the next step cuts them short. While the Player plays, speech is
 held off and what was queued is dropped (the Player has the card first). Without `speechd` the reader shows
-captions only. The QEMU media boot turns the reader on and finds the announcement, bit for bit, in what the
+captions only. Speech protocol 2 publishes the announcement sequence and starting cursor together. The
+kernel rejects overlapping buffers, invalid page-aligned ring windows and changes to the ring address;
+a failed copy ends speechd for initd to supervise. A failed send does not advance the expected announcement,
+and speech stops on an audio underrun rather than looping old PCM. The kernel and speechd must be updated
+together for protocol 2. The QEMU media boot turns the reader on and finds the announcement, bit for bit, in what the
 emulated card played (the host makes the same sound with the same crate).
 
 Not yet: voices for other languages, a speaking rate or voice setting, speech mixed over the Player's sound,

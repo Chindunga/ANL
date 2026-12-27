@@ -44,6 +44,8 @@ struct Port {
     /// The card is playing speech; silence has been queued after the end.
     playing: bool,
     tail: u64,
+    /// Last position fed to the card; stop on underrun rather than replay old PCM.
+    audio_end: u64,
     /// Announcements dropped while the Player held the card (logged once each time it starts holding it).
     held_noted: bool,
     /// Announcements passed on, pages played (for `services` and the tests).
@@ -54,12 +56,14 @@ struct Port {
 
 impl Port {
     const fn none(gen: u64) -> Port {
-        Port { pid: 0, gen, ctl: 0, ring: 0, rd: 0, seq: 0, found: true, playing: false, tail: 0, held_noted: false, said: 0, pages: 0, first_noted: false }
+        Port { pid: 0, gen, ctl: 0, ring: 0, rd: 0, seq: 0, found: true, playing: false, tail: 0, audio_end: 0, held_noted: false, said: 0, pages: 0, first_noted: false }
     }
     fn same(&self, o: &Port) -> bool { self.pid == o.pid && self.gen == o.gen }
 }
 
 static PORT: crate::klock::Mutex<Port> = crate::klock::Mutex::new(Port::none(0));
+// Serialize senders while keeping the port's leaf lock out of scheduler calls.
+static SEND: crate::klock::Mutex<()> = crate::klock::outer(());
 /// A `speechd` initd started that the main loop has not taken over yet (0: none).
 static PENDING: AtomicU32 = AtomicU32::new(0);
 
@@ -116,23 +120,23 @@ fn handshake(pid: u32) -> Result<(u64, u64), String> {
     if ctl == 0 { return Err(String::from("it did not answer")); }
     let ok = get32(pid, ctl, offset_of!(ipc::Ctl, magic)) == Some(ipc::MAGIC) && get32(pid, ctl, offset_of!(ipc::Ctl, version)) == Some(ipc::VERSION);
     let ring = get64(pid, ctl, offset_of!(ipc::Ctl, ring_addr)).unwrap_or(0);
-    if !ok || proc::user_span(ctl, 0, core::mem::size_of::<ipc::Ctl>() as u64).is_none()
+    if !ok || !ipc::layout_valid(ctl, ring) || proc::user_span(ctl, 0, core::mem::size_of::<ipc::Ctl>() as u64).is_none()
         || proc::user_span(ring, 0, ipc::RING_BYTES as u64).is_none() { return Err(String::from("its control block or buffer is not valid")); }
+    if get64(pid, ctl, offset_of!(ipc::Ctl, ring_rd)) != Some(0) ||
+        get64(pid, ctl, offset_of!(ipc::Ctl, ring_wr)) != Some(0) { return Err(String::from("its sound ring did not start empty")); }
     Ok((ctl, ring))
 }
 
 /// Something for the reader to say, and what of it may be logged. Dropped when `speechd` is not running (the caption
 /// still shows it).
 pub fn say(text: &str, logged: &str) {
-    let p = {
-        let mut p = PORT.lock();
-        if p.pid == 0 { return; }
-        p.seq = p.seq.wrapping_add(1).max(1);
-        *p
-    };
+    let _send = SEND.lock();
+    let p = *PORT.lock();
+    if p.pid == 0 { return; }
+    let seq = p.seq.wrapping_add(1).max(1);
     let mut m = alloc::vec::Vec::with_capacity(5 + ipc::TEXT_MAX);
     m.push(ipc::MSG_SAY);
-    m.extend_from_slice(&p.seq.to_le_bytes());
+    m.extend_from_slice(&seq.to_le_bytes());
     // At most TEXT_MAX bytes, cut at a character boundary.
     let mut end = text.len().min(ipc::TEXT_MAX);
     while !text.is_char_boundary(end) { end -= 1; }
@@ -141,6 +145,7 @@ pub fn say(text: &str, logged: &str) {
     {
         let mut now = PORT.lock();
         if !now.same(&p) { return; }
+        now.seq = seq;
         now.found = false;
         now.said += 1;
     }
@@ -150,7 +155,7 @@ pub fn say(text: &str, logged: &str) {
 
 /// One pass of the main loop: takes over a `speechd` initd started, passes its log lines on, and moves its sound
 /// to the card. `player` is true while the Player holds the card: speech waits (and what is queued is dropped).
-pub fn poll(hda: Option<&mut Hda>, player: bool) {
+pub fn poll(mut hda: Option<&mut Hda>, player: bool) {
     let pending = PENDING.load(Ordering::Relaxed);
     if pending != 0 && PORT.lock().pid == 0 {
         PENDING.store(0, Ordering::Relaxed);
@@ -177,7 +182,14 @@ pub fn poll(hda: Option<&mut Hda>, player: bool) {
     }
     for l in proc::take_lines(pid) { serial::write_line(&l); }
     let mut p = old;
-    move_sound(&mut p, hda, player);
+    if !move_sound(&mut p, hda.as_deref_mut(), player) {
+        if p.playing { if let Some(h) = hda { h.stop(); } }
+        serial::write_line("[warn] speech: invalid sound transport; initd may restart speechd");
+        if proc::alive(pid) { let _ = proc::end(pid, 0, true); }
+        let mut now = PORT.lock();
+        if now.same(&old) { *now = Port::none(old.gen); }
+        return;
+    }
     let mut now = PORT.lock();
     if !now.same(&old) { return; }
     // What `say` changed meanwhile stays: its announcement has not been looked for yet.
@@ -187,47 +199,91 @@ pub fn poll(hda: Option<&mut Hda>, player: bool) {
     *now = p;
 }
 
-/// Moves `speechd`'s new sound to the card, on a copy of the port (no lock held).
-fn move_sound(p: &mut Port, hda: Option<&mut Hda>, player: bool) {
+/// Reads one stable announcement and PCM window. A changing sequence is
+/// retried on the next pass; an invalid layout, cursor or failed copy is fatal.
+fn snapshot(p: &Port) -> Result<Option<(u64, u32, u64, u32)>, ()> {
     let (pid, ctl) = (p.pid, p.ctl);
-    let (Some(wr), Some(seq), Some(at), Some(idle)) = (get64(pid, ctl, offset_of!(ipc::Ctl, ring_wr)), get32(pid, ctl, offset_of!(ipc::Ctl, say_seq)),
-        get64(pid, ctl, offset_of!(ipc::Ctl, say_at)), get32(pid, ctl, offset_of!(ipc::Ctl, idle))) else { return };
-    let Some(h) = hda else { p.rd = wr; let rd = p.rd; let _ = proc::poke_at(pid, ctl, offset_of!(ipc::Ctl, ring_rd) as u64, &rd.to_le_bytes()); return };
+    if get32(pid, ctl, offset_of!(ipc::Ctl, magic)) != Some(ipc::MAGIC) ||
+        get32(pid, ctl, offset_of!(ipc::Ctl, version)) != Some(ipc::VERSION) ||
+        get64(pid, ctl, offset_of!(ipc::Ctl, ring_addr)) != Some(p.ring) ||
+        get64(pid, ctl, offset_of!(ipc::Ctl, ring_rd)) != Some(p.rd) { return Err(()); }
+    let gen = get32(pid, ctl, offset_of!(ipc::Ctl, say_gen)).ok_or(())?;
+    if gen & 1 != 0 { return Ok(None); }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let seq = get32(pid, ctl, offset_of!(ipc::Ctl, say_seq)).ok_or(())?;
+    let at = get64(pid, ctl, offset_of!(ipc::Ctl, say_at)).ok_or(())?;
+    let wr = get64(pid, ctl, offset_of!(ipc::Ctl, ring_wr)).ok_or(())?;
+    let idle = get32(pid, ctl, offset_of!(ipc::Ctl, idle)).ok_or(())?;
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if get64(pid, ctl, offset_of!(ipc::Ctl, ring_wr)).ok_or(())? != wr ||
+        get32(pid, ctl, offset_of!(ipc::Ctl, say_gen)).ok_or(())? != gen { return Ok(None); }
+    if idle > 1 || at > wr || at % ipc::PAGE_BYTES != 0 || ipc::ring_window(p.rd, wr).is_none() { return Err(()); }
+    Ok(Some((wr, seq, at, idle)))
+}
+
+fn stop(p: &mut Port, h: &mut Hda) {
+    if p.playing { h.stop(); }
+    p.playing = false;
+    p.tail = 0;
+    p.audio_end = 0;
+}
+
+/// Moves `speechd`'s new sound to the card, on a copy of the port (no lock held).
+/// False means the daemon has broken its transport.
+fn move_sound(p: &mut Port, hda: Option<&mut Hda>, player: bool) -> bool {
+    let (pid, ctl) = (p.pid, p.ctl);
+    let sample = match snapshot(p) { Ok(s) => s, Err(()) => return false };
+    let Some(h) = hda else {
+        let Some((wr, seq, _, _)) = sample else { return true };
+        if seq == p.seq { p.found = true; }
+        p.rd = wr;
+        return proc::poke_at(pid, ctl, offset_of!(ipc::Ctl, ring_rd) as u64, &wr.to_le_bytes());
+    };
+    // Do not leave old speech looping while a new announcement is synthesized
+    // or a control snapshot is temporarily unstable.
+    if p.playing && (player || !p.found) { stop(p, h); }
+    let Some((wr, seq, at, idle)) = sample else {
+        if p.playing && h.past(p.audio_end) { stop(p, h); }
+        return true;
+    };
     // The Player holds the card: speech waits, and what was queued is dropped.
     if player {
         if wr != p.rd || !p.found {
             if !p.held_noted { serial::write_line("speech: held while the Player plays"); p.held_noted = true; }
-            let _ = proc::kernel_send(pid, &[ipc::MSG_STOP]);
-            p.found = true;
+            if proc::kernel_send(pid, &[ipc::MSG_STOP]) { p.found = true; }
             p.rd = wr;
             let rd = p.rd;
-            let _ = proc::poke_at(pid, ctl, offset_of!(ipc::Ctl, ring_rd) as u64, &rd.to_le_bytes());
+            if !proc::poke_at(pid, ctl, offset_of!(ipc::Ctl, ring_rd) as u64, &rd.to_le_bytes()) { return false; }
         }
         // Speech on the card when the Player opened: stopped (and rewound) before the Player's sound goes in.
-        if p.playing { h.stop(); p.playing = false; p.tail = 0; }
-        return;
+        stop(p, h);
+        return true;
     }
     p.held_noted = false;
     // A new announcement: drop what is left of the old one, on the card too.
     if !p.found && seq == p.seq {
         p.found = true;
-        if at >= p.rd && at <= wr { p.rd = at; }
-        if p.playing { h.stop(); p.playing = false; }
-        p.tail = 0;
+        p.rd = p.rd.max(at);
+        if !proc::poke_at(pid, ctl, offset_of!(ipc::Ctl, ring_rd) as u64, &p.rd.to_le_bytes()) { return false; }
+        stop(p, h);
     }
-    if !p.found { return; }
-    if wr < p.rd || wr - p.rd > ipc::RING_BYTES { p.rd = wr; }
+    if !p.found || seq != p.seq { stop(p, h); return true; }
     let queued = h.queued_pages();
     let room = CARD_PAGES.saturating_sub(queued);
     let pages = (((wr - p.rd) / 4096) as usize).min(room);
     let mut moved = 0usize;
     if pages > 0 {
-        let mut data = alloc::vec![0u8; pages * 4096];
+        let mut data = alloc::vec::Vec::new();
+        if data.try_reserve_exact(pages * 4096).is_err() {
+            if p.playing && h.past(p.audio_end) { stop(p, h); }
+            return true;
+        }
+        data.resize(pages * 4096, 0);
         let mut got = 0usize;
         while got < data.len() {
             let off = (p.rd + got as u64) % ipc::RING_BYTES;
             let n = (data.len() - got).min((ipc::RING_BYTES - off) as usize);
-            if !proc::peek_at(pid, p.ring, off, &mut data[got..got + n]) { break; }
+            if !proc::peek_at(pid, p.ring, off, &mut data[got..got + n]) { return false; }
             got += n;
         }
         let got = got / 4096 * 4096;
@@ -242,6 +298,7 @@ fn move_sound(p: &mut Port, hda: Option<&mut Hda>, player: bool) {
         p.rd += off as u64;
         p.pages += moved as u64;
         p.tail = 0;
+        p.audio_end = h.end();
     }
     if moved > 0 && !h.running() {
         h.start();
@@ -253,14 +310,15 @@ fn move_sound(p: &mut Port, hda: Option<&mut Hda>, player: bool) {
         if p.tail == 0 {
             h.feed_pages(TAIL_PAGES, &mut |_buf: &mut [i16]| 0);
             p.tail = h.end();
+            p.audio_end = p.tail;
         } else if h.past(p.tail) {
-            h.stop();
-            p.playing = false;
-            p.tail = 0;
+            stop(p, h);
             if crate::TEST_SERIAL { serial::write_line(&format!("speech: done, {} announcement(s) and {} pages of sound so far", p.said, p.pages)); }
         }
     }
+    if p.playing && idle == 0 && moved == 0 && h.past(p.audio_end) { stop(p, h); }
     let rd = p.rd;
-    let _ = proc::poke_at(pid, ctl, offset_of!(ipc::Ctl, ring_rd) as u64, &rd.to_le_bytes());
+    if !proc::poke_at(pid, ctl, offset_of!(ipc::Ctl, ring_rd) as u64, &rd.to_le_bytes()) { return false; }
     if moved > 0 { let _ = proc::kernel_send(pid, &[ipc::MSG_WAKE]); }
+    true
 }

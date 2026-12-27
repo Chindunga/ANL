@@ -71,3 +71,7 @@ The exact post framing and explicit terminal-state parser are covered by host un
 
 - Retained replies count against the same per-client and global power ticket budget; queue accounting includes a batch being drained. Keep lifecycle events ordered and restart a wedged or inconsistent powerd instead of silently dropping state. The daemon's shared-memory layout and kernel-owned counters are validated throughout attachment; protocol versions 1–3 remain supported.
 - These are bounded failure/restart rules, not proof of crash-safe power delivery. Real ACPI, thermal, battery and suspend/resume hardware validation remains outstanding.
+
+### Accessibility transport follow-up
+
+Speech protocol 2 validates fixed disjoint buffers and page-aligned PCM cursors; the announcement metadata has a sequence counter. Failed sends do not replace the expected announcement. Invalid mappings end the daemon and audio underruns stop the card rather than looping the prior audio. The kernel and speech daemon are shipped together at this protocol version. Test coverage is transport arithmetic plus existing QEMU voice integration; physical audio codec tests are still required.

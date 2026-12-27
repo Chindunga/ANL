@@ -149,7 +149,7 @@ memory plus a doorbell message. Each such protocol has a version:
 | Media decoder (`mediad`) | `abi/mediaipc.rs` | `VERSION` in the control block | 3 |
 | Power port (`powerd`) | `abi/poweripc.rs` | `VERSION` in the control block | 3 |
 | Printing (`printd`) | `abi/printipc.rs` | `VERSION` in the control block | 5 |
-| Speech (`speechd`) | `abi/speechipc.rs` | `VERSION` in the control block | 1 |
+| Speech (`speechd`) | `abi/speechipc.rs` | `VERSION` in the control block | 2 |
 | Updates (`updaterd`) | `abi/updateipc.rs` | `VERSION` in the control block | 2 |
 | Service manager messages (`svc`) | `initd/src/aurora.rs`, `userland/src/lib.rs` (`svc`) | the `version` request, answered `svc <n>` | 1 |
 
