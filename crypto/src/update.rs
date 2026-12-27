@@ -117,6 +117,15 @@ pub fn verify_header(key: &[u8; 32], manifest: &[u8]) -> Result<(u64, Option<Com
 /// How many generations an update may pass over. The TPM's counter goes up one by one, and each step is a write to its memory.
 pub const SKIP_MAX: u64 = 64;
 
+/// A partially advanced counter authorizes finishing only the exact earlier
+/// confirmation, not choosing an arbitrary signed image above the counter.
+/// A legacy selector can lack the intent bit, so a remaining valid trial
+/// proof is sufficient only once the counter has actually moved.
+pub fn may_resume_confirmation(old: u64, target: u64, floor: u64, intent: bool, healthy_proof: bool) -> bool {
+    target > old && target - old <= SKIP_MAX && (old..=target).contains(&floor)
+        && (intent || (floor > old && healthy_proof))
+}
+
 /// What the boot selector tells the system it starts (a UEFI variable that only boot services can read, and that is
 /// gone when the machine is switched off): which slot this is, whether it is on trial, and what became of the other one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,6 +279,20 @@ impl Default for HealthWindow { fn default() -> Self { Self::new() } }
 mod tests {
     use super::*;
     const SEED: [u8; 32] = [13; 32];
+
+    #[test]
+    fn unfinished_confirmation_requires_exact_prior_authorization() {
+        assert!(may_resume_confirmation(9, 12, 9, true, false));
+        assert!(may_resume_confirmation(9, 12, 11, true, false));
+        assert!(may_resume_confirmation(9, 12, 12, true, false));
+        assert!(may_resume_confirmation(9, 12, 11, false, true)); // legacy proof
+        assert!(!may_resume_confirmation(9, 12, 9, false, true));
+        assert!(!may_resume_confirmation(9, 12, 11, false, false));
+        assert!(!may_resume_confirmation(9, 12, 8, true, true));
+        assert!(!may_resume_confirmation(9, 12, 13, true, true));
+        assert!(!may_resume_confirmation(9, 74, 10, true, true));
+        assert!(!may_resume_confirmation(9, 8, 9, true, true));
+    }
 
     #[test]
     fn trial_requires_continuous_daemon_health() {

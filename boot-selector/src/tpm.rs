@@ -99,7 +99,7 @@ impl Floor {
     }
 
     /// Raises the floor from `old` to `new`, one step after the other. A start that is cut off in between leaves it
-    /// where it was then: see `recover_at_floor`.
+    /// where it was then: see the selector's exact confirmation-intent recovery.
     pub fn advance(&mut self, old: u64, new: u64) -> Result<()> {
         if new <= old || new - old > SKIP_MAX || self.current()? != old {
             return Err(Status::SECURITY_VIOLATION);

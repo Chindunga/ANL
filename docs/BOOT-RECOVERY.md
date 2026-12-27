@@ -153,18 +153,19 @@ the selector itself tried. A forged proof could at most confirm such an
 image, never boot an older one.
 
 On confirmation, firmware must first accept the verified EFI bytes. The
-selector then increments the TPM counter, locks it against writes until
-TPM restart, reads it back, and saves the confirmed slot to UEFI NVRAM.
-It also locks and verifies the counter before starting a trial or launching
-the confirmed slot. If power is interrupted after the TPM advances but
-before state is saved, the selector can reconstruct the confirmed state
-from the unique signed image at the TPM floor. The counter can only count
-one by one, so a cut on the way to a generation several steps up leaves it
-between two: then no image has that generation, and the selector takes the
-nearest signed image above, which is the one it was confirming, and counts
-the rest of the way. A missing or unprovisioned
-TPM, a malformed index, a newer UEFI record than the TPM, or missing images
-at the recovered floor do not trigger a legacy fallback. A slot change
+selector persists and reads back a confirmation-intent bit together with
+the tried image identity (generation and digest) before incrementing the
+TPM counter. It then locks the counter, reads it back, saves the confirmed
+slot and clears the intent. A cut before or between increments can continue
+only that exact signed image, never another higher generation. For a
+legacy selector's interrupted automatic confirmation, an exact recorded
+attempt plus its valid retained health proof can authorize completion
+when the TPM has already advanced. Without either authorization, a
+missing or stale UEFI record can be recovered only from a unique signed
+identity at the exact TPM floor. A missing or unprovisioned TPM, malformed
+index, newer UEFI record than the TPM, or no authorized image at or above
+an intermediate floor fails closed instead of choosing the nearest higher
+signed release. A slot change
 does not revert changes to user data.
 
 ### New versions from a server
