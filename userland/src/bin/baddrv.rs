@@ -54,6 +54,8 @@ fn stale_attack(bar: u64) {
     if stale != 0 && (stale & 0xFFF) == 0 {
         let done = transfer(bar, EDU_BUF, stale, 64, true);
         Line::new().s("baddrv: device write to the previous instance's freed buffer sent to ").h(stale).s(if done { "" } else { " (device did not finish)" }).say();
+        // Real units and QEMU can have only one pending fault record. Let the kernel drain it.
+        sleep(750);
     }
 }
 
@@ -69,6 +71,8 @@ fn device_attacks(bar: u64, va: u64, pa: u64) {
     for (what, at) in [("kernel memory at 0x100000", 0x10_0000u64), ("memory 16 MiB past its buffer", pa + (16 << 20))] {
         let done = transfer(bar, EDU_BUF, at, 64, true);
         Line::new().s("baddrv: device write to ").s(what).s(" sent to ").h(at).s(if done { "" } else { " (device did not finish)" }).say();
+        // Do not overflow a one-record fault buffer with independent test probes during boot.
+        sleep(750);
     }
     // Interrupts: a plain message, and VT-d's own format, naming entry 15 of its table, which is that vector's.
     forge(bar, "plain", 0xFEE0_0000, FREE_VECTOR);

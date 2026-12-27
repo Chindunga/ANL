@@ -307,7 +307,13 @@ impl Unit {
                 if read { "read" } else { "write" }, sid >> 8, (sid >> 3) & 31, sid & 7, lo & !0xFFF, reason));
             w64(self.base, at + 8, 1 << 63);
         }
-        w32(self.base, FSTS, fsts & 0x7F);
+        // PFO is set when the unit has no free fault record. The DMA is still denied,
+        // but a fault address may have been lost; make this visible in the audit log.
+        let final_status = r32(self.base, FSTS);
+        if (fsts | final_status) & 1 != 0 {
+            out.push(String::from("iommu: VT-d primary fault log overflow (some denied access records were lost)"));
+        }
+        w32(self.base, FSTS, (fsts | (final_status & 1)) & 0x7F);
         out
     }
 }
