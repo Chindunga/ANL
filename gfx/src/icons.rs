@@ -25,8 +25,8 @@ pub fn signal(cv: &mut Canvas, x: f32, y: f32, s: f32, lit: u8, c: Color, a: f32
 /// Expressive Wi-Fi glyph. Fractional strength supports animated segment transitions.
 pub fn wifi_expressive(cv: &mut Canvas, x: f32, y: f32, s: f32, strength: f32, c: Color, a: f32) {
     let cx = x + s * 0.5;
-    let cy = y + s * 0.88;
-    for (i, radius) in [0.0f32, 0.43, 0.77].iter().enumerate() {
+    let cy = y + s * 0.86;
+    for (i, radius) in [0.0f32, 0.38, 0.70].iter().enumerate() {
         let opacity = a * (0.22 + 0.78 * (strength - i as f32).clamp(0.0, 1.0));
         if i == 0 { cv.fill_circle(cx, cy, s * 0.105, c, opacity); continue; }
         let r = s * radius;
@@ -34,7 +34,7 @@ pub fn wifi_expressive(cv: &mut Canvas, x: f32, y: f32, s: f32, strength: f32, c
             let dx = px - cx;
             let dy = cy - py;
             let radial = libm::fabsf(libm::sqrtf(dx * dx + dy * dy) - r) - s * 0.085;
-            radial.max((libm::fabsf(dx) - dy) * 0.7071)
+            radial.max((libm::fabsf(dx) - dy * 0.65) * 0.8384)
         }, |_, _| c, opacity);
     }
 }
