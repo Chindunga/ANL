@@ -307,7 +307,7 @@ impl Desk {
                 if let Some(l) = self.screen.sync_layer() { if TEST_SERIAL { serial::write_line(&l); } }
                 let us1 = video::pace::now_us();
                 video::pace::presented(us0, us1);
-                self.surfaces.presented(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
+                self.surfaces.presented(arch::idt::TICKS.load(Ordering::Relaxed) * 10, self.screen.desktop_pid());
                 let ms = (arch::idt::TICKS.load(Ordering::Relaxed) - t0) * 10;
                 let px: usize = rects.iter().map(|r| (r.2 - r.0) * (r.3 - r.1)).sum();
                 video::stats::add(&video::stats::FRAMES, 1);
