@@ -163,3 +163,21 @@ tests written/run, verification result, assumptions and remaining defects.
 - API changes: execute_software returns Result; SoftwareQueue is no longer Copy. This is an experimental API.
 - CI: host run 52164685622 documentation references passed; kernel compile, Clippy, workspace tests and dependency checks cancelled. QEMU run 52164685596 cancelled all ten jobs. No successful compilation or runtime result for this commit is established.
 - Next: typed render-pass recording using existing Canvas clipping and blending; preserve the legacy command encoder and caller damage clip.
+
+### Atomic API maintenance and verification — 67f0e7c
+
+- Replaced deprecated AtomicU64::fetch_update with try_update, following the
+  diagnostic from the pinned nightly-2026-12-20 compiler. Retained relaxed
+  ordering, checked addition and exhaustion behavior.
+- 5289c25: host run 52165067672 passed kernel UEFI compilation, documentation
+  references and dependency advisories; workspace tests and Clippy cancelled.
+  QEMU run 52165067653 cancelled all ten jobs. The main QEMU log explicitly
+  reports cancellation during compilation, then skipped runtime suites and
+  a failed aggregate result step. No boot failure was demonstrated.
+- 67f0e7c: host run 52167103803 and QEMU run 52167103807 completed with
+  cancellation of all fifteen jobs. The atomic API fix remains unverified.
+- Repeated cancellations are confirmed, but their initiating cause remains
+  unconfirmed. Inspect workflow concurrency and branch activity before changing
+  CI policy. Avoid additional pushes while the new verification runs are active.
+- Next gate: obtain successful host compilation/tests and QEMU results for a
+  known source revision, then implement render-pass and pipeline state.
