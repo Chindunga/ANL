@@ -11,7 +11,7 @@ pub struct Theme {
     pub scale: u32,
 }
 
-impl Default for Theme { fn default() -> Self { Theme { dark: false, accent: 0x002D_D4BF, animations: true, scale: 100 } } }
+impl Default for Theme { fn default() -> Self { Theme { dark: false, accent: gfx::theme::ACCENT, animations: true, scale: 100 } } }
 
 /// The colours of one look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,19 +29,50 @@ impl Theme {
         Some(Theme { dark, accent, animations, scale })
     }
     pub fn palette(&self) -> Palette {
-        if self.dark {
-            Palette { bg: 0x0010_141E, fg: 0x00EE_F2F8, dim: 0x007D_899C, field: 0x0017_1C28, border: 0x0023_2A38, accent: self.accent, on_accent: 0x000F_172A, focus: self.accent }
-        } else {
-            Palette { bg: 0x00FB_FCFD, fg: 0x000F_172A, dim: 0x0033_4155, field: 0x00FF_FFFF, border: 0x00E2_E7EE, accent: self.accent, on_accent: 0x000F_172A, focus: self.accent }
+        let p = if self.dark { gfx::theme::DARK } else { gfx::theme::LIGHT };
+        Palette {
+            bg: p.surface, fg: p.ink, dim: p.ink2,
+            field: p.card, border: p.hairline, accent: self.accent,
+            on_accent: accent_foreground(self.accent), focus: self.accent,
         }
     }
     /// A size in pixels at this scale.
     pub fn px(&self, v: f32) -> f32 { v * self.scale as f32 / 100.0 }
 }
 
+/// Select black or white using WCAG relative luminance.
+fn accent_foreground(accent: u32) -> u32 {
+    fn linear(v: u32) -> f32 {
+        let c = v as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else {
+            // Fifth root of x^12 via binary search: x^2.4, without std or a new dependency.
+            let x = (c + 0.055) / 1.055;
+            let x2 = x * x;
+            let target = x2 * x2 * x2 * x2 * x2 * x2;
+            let (mut lo, mut hi) = (0.0f32, 1.0f32);
+            for _ in 0..24 {
+                let m = (lo + hi) * 0.5;
+                if m*m*m*m*m < target { lo = m; } else { hi = m; }
+            }
+            (lo + hi) * 0.5
+        }
+    }
+    let l = 0.2126 * linear((accent >> 16) & 255)
+        + 0.7152 * linear((accent >> 8) & 255)
+        + 0.0722 * linear(accent & 255);
+    if l > 0.1791288 { 0 } else { 0x00FF_FFFF }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn accent_text_contrast() {
+        assert_eq!(accent_foreground(0), 0x00FF_FFFF);
+        assert_eq!(accent_foreground(0x00FF_FFFF), 0);
+        assert_eq!(accent_foreground(0x002D_D4BF), 0);
+        assert_eq!(accent_foreground(0x0000_00FF), 0x00FF_FFFF);
+    }
     #[test]
     fn native_surface_palette() {
         let light = Theme::default().palette();
