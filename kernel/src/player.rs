@@ -110,6 +110,7 @@ pub struct Decoder {
     ctl: u64,
     /// Where it wants the file, and how long that is.
     file_at: u64,
+    ring_at: Option<u64>,
     size: u64,
     /// It ended, or was ended: its number may be another process's now.
     over: bool,
@@ -126,7 +127,7 @@ impl Decoder {
         if let Some(p) = prio { proc::set_prio(pid, p); }
         proc::mark_service(pid);
         proc::release(pid);
-        let mut d = Decoder { pid, ctl: 0, file_at: 0, size, over: false };
+        let mut d = Decoder { pid, ctl: 0, file_at: 0, ring_at: None, size, over: false };
         if !proc::kernel_send(pid, msg) { return Err(String::from("the decoder did not take the file")); }
         // mediad names its control block once it has mapped the file buffer.
         let mut ctl = 0;
@@ -140,6 +141,12 @@ impl Decoder {
         let c = d.look().ok_or_else(|| String::from("the decoder did not answer"))?;
         if c.state != ipc::STATE_BUFFER || c.file_cap != size || proc::user_span(c.file_addr, 0, size).is_none() { return Err(String::from("the decoder made no room for the file")); }
         d.file_at = c.file_addr;
+        if msg.first() == Some(&ipc::MSG_OPEN) {
+            if c.ring_addr % 4096 != 0 || proc::user_span(c.ring_addr, 0, ipc::RING_BYTES).is_none() {
+                return Err(String::from("the decoder made no valid sound ring"));
+            }
+            d.ring_at = Some(c.ring_addr);
+        }
         Ok(d)
     }
     /// The control block, while it runs.
@@ -216,6 +223,7 @@ impl Playback {
                 Ok(())
             }
             Some(c) if c.state == ipc::STATE_FAILED => Err(String::from(ipc::text(&c.error))),
+            Some(c) if c.state != ipc::STATE_BUFFER => Err(String::from("invalid decoder state")),
             Some(_) if now_ms().saturating_sub(since) > PARSE_WAIT_MS => Err(String::from("the decoder took too long to read the file")),
             Some(_) => return None,
         };
@@ -279,6 +287,15 @@ impl Playback {
             self.end_decoder();
             return idle;
         };
+        if c.state != ipc::STATE_OPENED || self.dec.ring_at != Some(c.ring_addr)
+            || !ipc::aligned_ring_position(c.ring_wr)
+            || (c.sink_seq != self.sink_seen && !ipc::valid_sink_op(c.sink_op)) {
+            if let Some(h) = hda.as_deref_mut() { h.stop(); }
+            let why = if c.state == ipc::STATE_FAILED { ipc::text(&c.error) } else { "invalid decoder control block" };
+            self.fail(String::from(why));
+            self.playing = false;
+            return idle;
+        }
         // Sound first, so a stream that starts has its first pages.
         let t0 = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
         if let Some(h) = hda.as_deref_mut() { self.move_sound(h, c.ring_wr, c.ring_addr); }
@@ -322,9 +339,10 @@ impl Playback {
         let mut frame = None;
         if c.frame_seq != self.frame_seen {
             let (w, h) = (c.frame_w, c.frame_h);
-            let px = w as u64 * h as u64;
-            if w > 0 && h > 0 && w <= ipc::PICTURE_MAX_SIDE && h <= ipc::PICTURE_MAX_SIDE && px <= ipc::PICTURE_MAX_PIXELS {
-                frame = Some((c.slot_addr[(c.frame_seq % 2) as usize], w as usize, h as usize));
+            let addr = c.slot_addr[(c.frame_seq % 2) as usize];
+            if ipc::frame_pixels(w, h, ipc::PICTURE_MAX_SIDE)
+                .is_some_and(|n| proc::user_span(addr, 0, n as u64 * 4).is_some()) {
+                frame = Some((addr, w as usize, h as usize));
             }
             self.frame_seen = c.frame_seq;
             // Taken at once unless there is a picture to copy (then once it is copied: `release`).
@@ -333,11 +351,11 @@ impl Playback {
         // Log lines.
         if c.log_seq.wrapping_sub(self.log_seen) > ipc::LOGS as u32 { self.log_seen = c.log_seq.wrapping_sub(ipc::LOGS as u32); }
         while self.log_seen != c.log_seq {
-            self.log.push(String::from(ipc::text(&c.log[self.log_seen as usize % ipc::LOGS])));
+            self.log.push(ipc::text(&c.log[self.log_seen as usize % ipc::LOGS]).chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect());
             self.log_seen = self.log_seen.wrapping_add(1);
         }
         self.put(offset_of!(Ctl, log_taken), &self.log_seen.to_le_bytes());
-        let levels = (c.levels_seq != self.levels_seen).then(|| { self.levels_seen = c.levels_seq; c.levels });
+        let levels = (c.levels_seq != self.levels_seen).then(|| { self.levels_seen = c.levels_seq; ipc::clean_levels(c.levels) });
         // Commands: one at a time, each answered before the next goes.
         if self.asked && c.cmd_ack == self.cmd_seq { self.asked = false; }
         if !self.asked && self.toggles > 0 && c.cmd_ack == self.cmd_seq {
@@ -353,9 +371,9 @@ impl Playback {
         self.presented = c.presented;
         self.dropped = c.dropped;
         self.audio_failed = c.audio_failed != 0;
-        self.pos_ms = c.pos_ms;
+        self.pos_ms = if self.dur_ms != 0 { c.pos_ms.min(self.dur_ms) } else { c.pos_ms };
         if c.has_error != 0 && self.error.is_none() { self.error = Some(String::from(ipc::text(&c.error))); }
-        Step { frame, pos_ms: c.pos_ms, levels }
+        Step { frame, pos_ms: self.pos_ms, levels }
     }
 
     /// Moves whole pages from mediad's sound ring to the card, as far as both allow. The pages are read from
@@ -375,7 +393,10 @@ impl Playback {
         let room = PAGES_ON_CARD.saturating_sub(queued);
         let pages = (((wr - self.ring_rd) / 4096) as usize).min(room);
         if pages == 0 { return; }
-        let mut data = alloc::vec![0u8; pages * 4096];
+        let mut data = Vec::new();
+        let bytes = pages * 4096;
+        if data.try_reserve_exact(bytes).is_err() { return; }
+        data.resize(bytes, 0u8);
         let mut got = 0usize;
         while got < data.len() {
             let at = (self.ring_rd + got as u64) % ipc::RING_BYTES;

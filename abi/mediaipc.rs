@@ -119,3 +119,48 @@ pub fn set_text(b: &mut [u8; TEXT], s: &str) {
     b[..n].copy_from_slice(&s.as_bytes()[..n]);
     for c in b[n..].iter_mut() { *c = 0; }
 }
+
+/// Validate both dimensions and the total number of pixels before a copy or allocation.
+pub fn frame_pixels(w: u32, h: u32, side_limit: u32) -> Option<usize> {
+    if w == 0 || h == 0 || w > side_limit || h > side_limit { return None; }
+    let n = u64::from(w).checked_mul(u64::from(h))?;
+    if n > PICTURE_MAX_PIXELS { return None; }
+    usize::try_from(n).ok()
+}
+
+pub fn aligned_ring_position(pos: u64) -> bool { pos % 4096 == 0 }
+
+pub fn valid_sink_op(op: u32) -> bool { matches!(op, SINK_START | SINK_PAUSE | SINK_STOP) }
+
+/// The decoder publishes normalized amplitudes, not arbitrary float payloads.
+pub fn clean_levels(mut levels: [f32; BARS]) -> [f32; BARS] {
+    for x in &mut levels { *x = if x.is_finite() { (*x).clamp(0.0, 1.0) } else { 0.0 }; }
+    levels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn validates_picture_and_ring_bounds() {
+        assert_eq!(frame_pixels(4096, 2304, PICTURE_MAX_SIDE), Some(9_437_184));
+        assert_eq!(frame_pixels(7680, 1080, STILL_MAX_SIDE), Some(8_294_400));
+        assert_eq!(frame_pixels(7680, 7680, STILL_MAX_SIDE), None);
+        assert_eq!(frame_pixels(4097, 1, PICTURE_MAX_SIDE), None);
+        assert_eq!(frame_pixels(0, 1, PICTURE_MAX_SIDE), None);
+        assert_eq!(frame_pixels(u32::MAX, u32::MAX, u32::MAX), None);
+        assert!(aligned_ring_position(0));
+        assert!(aligned_ring_position(RING_BYTES));
+        assert!(!aligned_ring_position(1));
+        assert!(!aligned_ring_position(u64::MAX));
+        assert!(valid_sink_op(SINK_STOP));
+        assert!(!valid_sink_op(0));
+    }
+    #[test]
+    fn sanitizes_visualizer_levels() {
+        let mut l = [0.5; BARS];
+        l[0] = f32::NAN; l[1] = f32::INFINITY; l[2] = -1.0; l[3] = 2.0;
+        let l = clean_levels(l);
+        assert_eq!(&l[..5], &[0.0, 0.0, 0.0, 1.0, 0.5]);
+    }
+}

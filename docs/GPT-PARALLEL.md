@@ -55,3 +55,8 @@ without making provider calls in another person's context.
 Display IPC bounds cursor, viewport and lifted-window coordinates before forwarding them to a driver. The
 in-kernel fallback validates media picture dimensions and uses fallible allocations, just like the remote
 path. The GPU damage calculation independently checks or saturates signed coordinates.
+
+Media IPC requires a stable decoder sound-ring address, whole-page producer positions and known sound
+operations. The kernel validates picture extents before publishing every frame; wallpaper bounds are enforced
+in both the kernel and decoder, and picture/audio-copy allocations are fallible. Visualizer samples are finite
+normalized values. These are validation changes only; the media control block layout and version are unchanged.

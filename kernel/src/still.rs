@@ -21,7 +21,7 @@ pub struct Still {
 impl Still {
     /// Starts `mediad` for a picture of `size` bytes that is to cover `w` x `h` pixels. The file follows with `fill`.
     pub fn open(size: u64, image: &[u8], w: u32, h: u32) -> Result<Still, String> {
-        if w == 0 || h == 0 || w > ipc::STILL_MAX_SIDE || h > ipc::STILL_MAX_SIDE { return Err(String::from("the screen has no such size")); }
+        if ipc::frame_pixels(w, h, ipc::STILL_MAX_SIDE).is_none() { return Err(String::from("the screen is too large for a wallpaper picture")); }
         let mut msg = Vec::with_capacity(17);
         msg.push(ipc::MSG_STILL);
         msg.extend_from_slice(&size.to_le_bytes());
@@ -42,7 +42,9 @@ impl Still {
         if proc::alive(self.dec.pid) { proc::serve_memory_only(self.dec.pid); }
         Some(match self.dec.look() {
             None => Err(String::from("it cannot be read")),
-            Some(c) if c.state == ipc::STATE_OPENED && (c.frame_w, c.frame_h) == self.size_px => Ok((c.slot_addr[0], c.frame_w as usize, c.frame_h as usize)),
+            Some(c) if c.state == ipc::STATE_OPENED && (c.frame_w, c.frame_h) == self.size_px
+                && ipc::frame_pixels(c.frame_w, c.frame_h, ipc::STILL_MAX_SIDE)
+                    .is_some_and(|n| proc::user_span(c.slot_addr[0], 0, n as u64 * 4).is_some()) => Ok((c.slot_addr[0], c.frame_w as usize, c.frame_h as usize)),
             Some(c) if c.state == ipc::STATE_OPENED => Err(String::from("it cannot be read")),
             Some(c) if c.state == ipc::STATE_FAILED => Err(String::from(ipc::text(&c.error))),
             Some(_) if player::now_ms().saturating_sub(since) > READ_WAIT_MS => Err(format!("it took longer than {} s to read", READ_WAIT_MS / 1000)),
