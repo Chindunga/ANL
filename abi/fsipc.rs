@@ -165,7 +165,7 @@ pub fn valid_sector_span(lba: u64, count: u64, sectors: u64, discard: bool) -> b
 /// No data-modifying sector operation is authorized by a read or listing request.
 pub fn may_write(op: u32) -> bool {
     matches!(op, OP_WRITE | OP_MKDIR | OP_REMOVE | OP_RENAME | OP_SYNC | OP_REPAIR | OP_TRIM |
-        OP_RELEASE | OP_BEGIN | OP_FILL | OP_FINISH | OP_ABANDON)
+        OP_BEGIN | OP_FILL | OP_FINISH | OP_ABANDON)
 }
 
 /// OP_MORE and OP_PUT only transfer data already in memory; even reads are unexpected.
@@ -199,7 +199,7 @@ mod tests {
         assert!(!valid_sector_span(u64::MAX, 2, u64::MAX, true));
         assert!(!valid_sector_span(0, 1000, 1000, false));
         assert!(valid_sector_span(0, 1000, 1000, true));
-        assert!(!may_write(OP_LIST) && !may_write(OP_READ) && may_write(OP_REPAIR));
+        assert!(!may_write(OP_LIST) && !may_write(OP_READ) && !may_write(OP_RELEASE) && may_write(OP_REPAIR));
         assert!(!may_io(OP_MORE) && !may_io(OP_PUT));
         let max = 2 * FILE_MAX as u64;
         assert!(valid_response(4, 0, 4, max));

@@ -102,6 +102,9 @@ pub struct RemoteVolume<S: Sectors> {
 impl<S: Sectors> RemoteVolume<S> {
     fn start(dev: S, kind: &str, ro: bool, index: u32, notes: &mut Vec<String>) -> vfs::Result<RemoteVolume<S>> {
         let kind = NAMES.iter().copied().find(|n| *n == kind).ok_or(FsError::Unsupported)?;
+        // These parsers have no write implementation at all. The daemon may not
+        // override that policy by claiming a writable metadata flag.
+        let ro = ro || matches!(kind, "NTFS" | "ISO 9660" | "APFS");
         let mut v = RemoteVolume { dev, kind, ro, index: index as u8, count: 1, pid: 0, ctl: 0, io_ack: 0, req_seq: 0, name: kind, label: String::new(),
             serial: 0, read_only: ro, total: 0, free: 0, clock: (0, 0), restarts: 0, patience: REQUEST_MS };
         v.spawn(notes)?;
@@ -126,6 +129,7 @@ impl<S: Sectors> RemoteVolume<S> {
         self.pid = pid;
         self.io_ack = 0;
         self.req_seq = 0;
+        self.patience = REQUEST_MS;
         // fsd names its control block, then mounts, reading through us.
         let t0 = now_ms();
         let mut ctl = 0;
@@ -145,9 +149,20 @@ impl<S: Sectors> RemoteVolume<S> {
             self.kill();
             return Err(match why.as_str() { "BadMagic" => FsError::BadMagic, "Corrupt" => FsError::Corrupt, "Unsupported" => FsError::Unsupported, _ => FsError::Io });
         }
-        self.count = c.vol_count.max(1);
         let n = ipc::text(&c.fs_name);
-        self.name = NAMES.iter().copied().find(|x| *x == n).unwrap_or(self.kind);
+        let Some(name) = NAMES.iter().copied().find(|x| *x == n) else { self.kill(); return Err(FsError::Corrupt); };
+        // A parser may refine FAT and ext variants, but cannot claim an unrelated
+        // filesystem (in particular a false FAT identity for boot-slot discovery).
+        let same_family = name == self.kind || (name.starts_with("FAT") && self.kind.starts_with("FAT")) ||
+            (name.starts_with("ext") && self.kind.starts_with("ext"));
+        let count = if self.kind == "APFS" { c.vol_count.min(16) } else { c.vol_count };
+        if !same_family || count == 0 || u32::from(self.index) >= count ||
+            (self.kind != "APFS" && count != 1) ||
+            (self.restarts != 0 && (name != self.name || c.serial != self.serial || count != self.count)) {
+            self.kill(); return Err(FsError::Corrupt);
+        }
+        self.count = count;
+        self.name = name;
         self.label = ipc::text(&c.label).chars().filter(|ch| !ch.is_control()).collect();
         self.serial = c.serial;
         self.read_only = self.ro || c.read_only != 0;
