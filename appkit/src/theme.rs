@@ -30,9 +30,9 @@ impl Theme {
     }
     pub fn palette(&self) -> Palette {
         if self.dark {
-            Palette { bg: 0x0011_1826, fg: 0x00E8_EEF6, dim: 0x009A_A6B8, field: 0x001A_2232, border: 0x0033_4155, accent: self.accent, on_accent: 0x000F_172A, focus: self.accent }
+            Palette { bg: 0x0010_141E, fg: 0x00EE_F2F8, dim: 0x007D_899C, field: 0x0017_1C28, border: 0x0023_2A38, accent: self.accent, on_accent: 0x000F_172A, focus: self.accent }
         } else {
-            Palette { bg: 0x00FB_FCFD, fg: 0x000F_172A, dim: 0x0064_7488, field: 0x00FF_FFFF, border: 0x00CB_D5E1, accent: self.accent, on_accent: 0x000F_172A, focus: self.accent }
+            Palette { bg: 0x00FB_FCFD, fg: 0x000F_172A, dim: 0x0033_4155, field: 0x00FF_FFFF, border: 0x00E2_E7EE, accent: self.accent, on_accent: 0x000F_172A, focus: self.accent }
         }
     }
     /// A size in pixels at this scale.
@@ -42,6 +42,13 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_surface_palette() {
+        let light = Theme::default().palette();
+        let dark = Theme { dark: true, ..Theme::default() }.palette();
+        assert_eq!((light.bg, light.fg, light.border), (0x00FB_FCFD, 0x000F_172A, 0x00E2_E7EE));
+        assert_eq!((dark.bg, dark.fg, dark.field, dark.border), (0x0010_141E, 0x00EE_F2F8, 0x0017_1C28, 0x0023_2A38));
+    }
     #[test]
     fn parses_the_system_answer() {
         assert_eq!(Theme::parse("ok 1 0x8b5cf6 0 200"), Some(Theme { dark: true, accent: 0x8B5CF6, animations: false, scale: 200 }));
