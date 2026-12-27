@@ -180,6 +180,55 @@ pub mod commands {
 }
 
  
+/// Fixed-width C-compatible descriptors. No Rust enum discriminants or pointers
+/// cross this boundary; the caller must validate all numeric values.
+/// These are layout contracts, not exported dynamic-library entry points.
+pub mod abi {
+    use super::{Format, ImageDesc, API_VERSION};
+    pub const FORMAT_RGBA8: u32 = 1;
+    pub const FORMAT_BGRA8: u32 = 2;
+    pub const VERSION: u32 = API_VERSION.raw();
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ImageDescV1 {
+        pub struct_size: u32,
+        pub width: u32,
+        pub height: u32,
+        pub format: u32,
+        pub reserved: u32,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Error { Size, Reserved, Format }
+    impl TryFrom<ImageDescV1> for ImageDesc {
+        type Error = Error;
+        fn try_from(d: ImageDescV1) -> Result<Self, Error> {
+            if d.struct_size != core::mem::size_of::<ImageDescV1>() as u32 { return Err(Error::Size); }
+            if d.reserved != 0 { return Err(Error::Reserved); }
+            let format = match d.format {
+                FORMAT_RGBA8 => Format::Rgba8,
+                FORMAT_BGRA8 => Format::Bgra8,
+                _ => return Err(Error::Format),
+            };
+            Ok(Self { width: d.width, height: d.height, format })
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn fixed_layout_and_validation() {
+            assert_eq!(core::mem::size_of::<ImageDescV1>(), 20);
+            assert_eq!(core::mem::align_of::<ImageDescV1>(), 4);
+            let d = ImageDescV1 { struct_size: 20, width: 8, height: 8, format: FORMAT_RGBA8, reserved: 0 };
+            assert_eq!(ImageDesc::try_from(d).unwrap().width, 8);
+            assert_eq!(ImageDesc::try_from(ImageDescV1 { format: 99, ..d }), Err(Error::Format));
+            assert_eq!(ImageDesc::try_from(ImageDescV1 { reserved: 1, ..d }), Err(Error::Reserved));
+            assert_eq!(ImageDesc::try_from(ImageDescV1 { struct_size: 0, ..d }), Err(Error::Size));
+        }
+    }
+}
+
 /// Per-device image ownership and aggregate memory accounting. Handles are
 /// opaque, scoped to this pool, and invalidated before a slot is reused.
 pub mod resources {
