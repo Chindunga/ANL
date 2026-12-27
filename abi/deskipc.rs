@@ -84,3 +84,48 @@ pub struct Ctl {
     pub done_seq: u32,
     pub out_len: u32,
 }
+
+/// A provider call advances exactly once and must fit the published buffer.
+pub fn valid_call(seq: u32, served: u32, len: u32) -> bool {
+    seq == served.wrapping_add(1) && len != 0 && len as usize <= CALL_MAX
+}
+
+/// Validate the desktop's claimed back-buffer geometry before allocating or copying.
+/// Only Init may establish the initial dimensions; later changes must be authorized
+/// by a kernel-issued output command (a refused layout may keep the original size).
+pub fn back_pixels(w: u32, h: u32, before: (usize, usize), proposed: Option<(usize, usize)>, init: bool, max_pixels: u64) -> Option<usize> {
+    if w == 0 || h == 0 || w > SCREEN_MAX_SIDE || h > SCREEN_MAX_SIDE { return None; }
+    let size = (w as usize, h as usize);
+    if (init && proposed != Some(size)) || (!init && before != size && proposed != Some(size)) { return None; }
+    let n = size.0.checked_mul(size.1)?;
+    (n as u64 <= max_pixels).then_some(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn calls_must_be_consecutive_and_complete() {
+        assert!(valid_call(1, 0, 8));
+        assert!(valid_call(0, u32::MAX, CALL_MAX as u32));
+        assert!(!valid_call(0, 0, 8));
+        assert!(!valid_call(2, 0, 8));
+        assert!(!valid_call(1, 0, 0));
+        assert!(!valid_call(1, 0, CALL_MAX as u32 + 1));
+    }
+    #[test]
+    fn desktop_geometry_cannot_change_without_permission() {
+        let old = (1280, 800);
+        let next = (2560, 800);
+        let max = 32768 * 1024;
+        assert_eq!(back_pixels(1280, 800, old, None, false, max), Some(1_024_000));
+        assert_eq!(back_pixels(2560, 800, old, None, false, max), None);
+        assert_eq!(back_pixels(2560, 800, old, Some(next), false, max), Some(2_048_000));
+        assert_eq!(back_pixels(1280, 800, old, Some(next), false, max), Some(1_024_000));
+        assert_eq!(back_pixels(1280, 800, (1, 1), Some(old), true, max), Some(1_024_000));
+        assert_eq!(back_pixels(1, 1, (1, 1), Some(old), true, max), None);
+        assert_eq!(back_pixels(0, 800, old, Some((0, 800)), false, max), None);
+        assert_eq!(back_pixels(7680, 7680, old, Some((7680, 7680)), false, max), None);
+        assert_eq!(back_pixels(u32::MAX, 1, old, None, false, max), None);
+    }
+}

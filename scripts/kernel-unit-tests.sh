@@ -6,8 +6,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-# Included by tools/abidoc, whose tests are part of the workspace.
-ELSEWHERE="abi/syscall.rs"
+# Included by tools/abidoc and vfs (fsipc needs aurafs), whose tests are part of the workspace.
+ELSEWHERE="abi/syscall.rs abi/fsipc.rs"
 files=0; bad=0
 while read -r f; do
   if [[ " $ELSEWHERE " == *" $f "* ]]; then echo "$f: tested through another crate"; continue; fi
