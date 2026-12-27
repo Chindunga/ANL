@@ -46,3 +46,63 @@ mod tests {
         assert_eq!(ImageDesc { width: 0, ..d }.checked_bytes(0), Err(Error::InvalidExtent));
     }
 }
+
+ 
+/// Bounded, ordered software command recording. No hardware execution is implied.
+pub mod commands {
+    use alloc::vec::Vec;
+    use crate::canvas::{Canvas, Color};
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Command { Clear(Color), Rect { x: i32, y: i32, w: i32, h: i32, color: Color } }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Error { Limit, InvalidRect, Allocation }
+    pub const MAX_COMMANDS: usize = 16384;
+    pub struct Encoder { commands: Vec<Command> }
+    pub struct CommandBuffer { commands: Vec<Command> }
+    impl Encoder {
+        pub fn new() -> Self { Self { commands: Vec::new() } }
+        pub fn record(&mut self, c: Command) -> Result<(), Error> {
+            if self.commands.len() >= MAX_COMMANDS { return Err(Error::Limit); }
+            if let Command::Rect { x, y, w, h, .. } = c {
+                if w <= 0 || h <= 0 || x.checked_add(w).is_none() || y.checked_add(h).is_none() {
+                    return Err(Error::InvalidRect);
+                }
+            }
+            self.commands.try_reserve(1).map_err(|_| Error::Allocation)?;
+            self.commands.push(c);
+            Ok(())
+        }
+        pub fn finish(self) -> CommandBuffer { CommandBuffer { commands: self.commands } }
+    }
+    impl CommandBuffer {
+        pub fn len(&self) -> usize { self.commands.len() }
+        pub fn is_empty(&self) -> bool { self.commands.is_empty() }
+        pub fn execute_software(&self, target: &mut Canvas) {
+            let width = target.w.min(i32::MAX as usize) as i32;
+            let height = target.h.min(i32::MAX as usize) as i32;
+            for c in &self.commands {
+                match *c {
+                    Command::Clear(color) => target.fill_rect(0, 0, width, height, color, 1.0),
+                    Command::Rect { x, y, w, h, color } => {
+                        let l = x.max(0).min(width);
+                        let t = y.max(0).min(height);
+                        let r = (x + w).max(0).min(width);
+                        let b = (y + h).max(0).min(height);
+                        if r > l && b > t { target.fill_rect(l, t, r-l, b-t, color, 1.0); }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn rejects_overflow_and_seals_buffer() {
+            let mut e = Encoder::new();
+            assert_eq!(e.record(Command::Rect { x:i32::MAX, y:0, w:1, h:1, color:0 }), Err(Error::InvalidRect));
+            e.record(Command::Clear(0)).unwrap();
+            assert_eq!(e.finish().len(), 1);
+        }
+    }
+}
