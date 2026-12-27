@@ -274,14 +274,14 @@ pub mod state {
 /// Per-device image ownership and aggregate memory accounting. Handles are
 /// opaque, scoped to this pool, and invalidated before a slot is reused.
 pub mod resources {
-    use super::{Capabilities, ImageDesc, Error as DescriptorError};
+    use super::{Capabilities, ImageDesc, Error as DescriptorError, state::{self, ImageState, ImageBarrier}};
     use alloc::vec::Vec;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct ImageHandle { pool: u64, slot: usize, generation: u64 }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Error { Descriptor(DescriptorError), Budget, Limit, Allocation, InvalidHandle, Range }
-    struct Image { desc: ImageDesc, bytes: Vec<u8> }
+    pub enum Error { Descriptor(DescriptorError), Budget, Limit, Allocation, InvalidHandle, Range, State(state::Error) }
+    struct Image { desc: ImageDesc, bytes: Vec<u8>, state: ImageState }
     struct Slot { generation: u64, image: Option<Image> }
     pub struct ImagePool {
         id: u64,
@@ -316,7 +316,7 @@ pub mod resources {
             let mut bytes = Vec::new();
             bytes.try_reserve_exact(size).map_err(|_| Error::Allocation)?;
             bytes.resize(size, 0);
-            let image = Some(Image { desc, bytes });
+            let image = Some(Image { desc, bytes, state: ImageState::Undefined });
             if slot == self.slots.len() {
                 self.slots.push(Slot { generation: 1, image });
             } else {
@@ -332,7 +332,24 @@ pub mod resources {
             slot.image.as_ref().ok_or(Error::InvalidHandle)
         }
         pub fn descriptor(&self, h: ImageHandle) -> Result<ImageDesc, Error> { Ok(self.image(h)?.desc) }
-        pub fn bytes(&self, h: ImageHandle) -> Result<&[u8], Error> { Ok(&self.image(h)?.bytes) }
+        pub fn state(&self, h: ImageHandle) -> Result<ImageState, Error> { Ok(self.image(h)?.state) }
+        fn image_mut(&mut self, h: ImageHandle) -> Result<&mut Image, Error> {
+            if h.pool != self.id { return Err(Error::InvalidHandle); }
+            let slot = self.slots.get_mut(h.slot).ok_or(Error::InvalidHandle)?;
+            if slot.generation != h.generation { return Err(Error::InvalidHandle); }
+            slot.image.as_mut().ok_or(Error::InvalidHandle)
+        }
+        /// Software pool images cannot be presented or used for compute.
+        pub fn barrier(&mut self, h: ImageHandle, barrier: ImageBarrier) -> Result<(), Error> {
+            let image = self.image_mut(h)?;
+            image.state = barrier.validate(image.state, false, false).map_err(Error::State)?;
+            Ok(())
+        }
+        pub fn bytes(&self, h: ImageHandle) -> Result<&[u8], Error> {
+            let image = self.image(h)?;
+            if image.state != ImageState::TransferSrc { return Err(Error::State(state::Error::StateMismatch)); }
+            Ok(&image.bytes)
+        }
         /// Raw bytes in the declared RGBA8 or BGRA8 order. Transfers are
         /// pixel-aligned and tightly packed; no implicit format conversion.
         pub fn upload(&mut self, h: ImageHandle, offset: usize, data: &[u8]) -> Result<(), Error> {
@@ -340,6 +357,7 @@ pub mod resources {
             let slot = self.slots.get_mut(h.slot).ok_or(Error::InvalidHandle)?;
             if slot.generation != h.generation { return Err(Error::InvalidHandle); }
             let image = slot.image.as_mut().ok_or(Error::InvalidHandle)?;
+            if image.state != ImageState::TransferDst { return Err(Error::State(state::Error::StateMismatch)); }
             if offset % 4 != 0 || data.len() % 4 != 0 { return Err(Error::Range); }
             let end = offset.checked_add(data.len()).ok_or(Error::Range)?;
             let dst = image.bytes.get_mut(offset..end).ok_or(Error::Range)?;
@@ -348,6 +366,7 @@ pub mod resources {
         }
         pub fn readback(&self, h: ImageHandle, offset: usize, out: &mut [u8]) -> Result<(), Error> {
             let image = self.image(h)?;
+            if image.state != ImageState::TransferSrc { return Err(Error::State(state::Error::StateMismatch)); }
             if offset % 4 != 0 || out.len() % 4 != 0 { return Err(Error::Range); }
             let end = offset.checked_add(out.len()).ok_or(Error::Range)?;
             let src = image.bytes.get(offset..end).ok_or(Error::Range)?;
@@ -374,10 +393,14 @@ pub mod resources {
         fn transfers_are_bounded_and_atomic_on_error() {
             let mut p = ImagePool::new(Capabilities::software(16), 16);
             let h = p.create(ImageDesc { width: 2, height: 2, format: Format::Bgra8 }).unwrap();
+            assert_eq!(p.upload(h, 12, &[1,2,3,4]), Err(Error::State(state::Error::StateMismatch)));
+            p.barrier(h, ImageBarrier { before: ImageState::Undefined, after: ImageState::TransferDst }).unwrap();
             assert_eq!(p.upload(h, 12, &[1,2,3,4]), Ok(()));
             assert_eq!(p.upload(h, 12, &[9;8]), Err(Error::Range));
             assert_eq!(p.upload(h, 1, &[9;4]), Err(Error::Range));
             assert_eq!(p.upload(h, usize::MAX - 3, &[9;4]), Err(Error::Range));
+            p.barrier(h, ImageBarrier { before: ImageState::TransferDst, after: ImageState::TransferSrc }).unwrap();
+            assert_eq!(p.upload(h, 0, &[0;4]), Err(Error::State(state::Error::StateMismatch)));
             let mut out = [0;4];
             assert_eq!(p.readback(h, 12, &mut out), Ok(()));
             assert_eq!(out, [1,2,3,4]);
@@ -398,6 +421,9 @@ pub mod resources {
             assert_eq!(other.destroy(a), Err(Error::InvalidHandle));
             assert_eq!(pool.used_bytes(), 32);
             assert_eq!(pool.create(desc), Err(Error::Budget));
+            assert_eq!(pool.bytes(a), Err(Error::State(state::Error::StateMismatch)));
+            pool.barrier(a, ImageBarrier { before: ImageState::Undefined, after: ImageState::TransferDst }).unwrap();
+            pool.barrier(a, ImageBarrier { before: ImageState::TransferDst, after: ImageState::TransferSrc }).unwrap();
             assert_eq!(pool.bytes(a).unwrap(), &[0; 16]);
             pool.destroy(a).unwrap();
             assert_eq!(pool.destroy(a), Err(Error::InvalidHandle));
