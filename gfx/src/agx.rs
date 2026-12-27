@@ -238,7 +238,7 @@ pub mod resources {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct ImageHandle { pool: u64, slot: usize, generation: u64 }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Error { Descriptor(DescriptorError), Budget, Limit, Allocation, InvalidHandle }
+    pub enum Error { Descriptor(DescriptorError), Budget, Limit, Allocation, InvalidHandle, Range }
     struct Image { desc: ImageDesc, bytes: Vec<u8> }
     struct Slot { generation: u64, image: Option<Image> }
     pub struct ImagePool {
@@ -291,6 +291,27 @@ pub mod resources {
         }
         pub fn descriptor(&self, h: ImageHandle) -> Result<ImageDesc, Error> { Ok(self.image(h)?.desc) }
         pub fn bytes(&self, h: ImageHandle) -> Result<&[u8], Error> { Ok(&self.image(h)?.bytes) }
+        /// Raw bytes in the declared RGBA8 or BGRA8 order. Transfers are
+        /// pixel-aligned and tightly packed; no implicit format conversion.
+        pub fn upload(&mut self, h: ImageHandle, offset: usize, data: &[u8]) -> Result<(), Error> {
+            if h.pool != self.id { return Err(Error::InvalidHandle); }
+            let slot = self.slots.get_mut(h.slot).ok_or(Error::InvalidHandle)?;
+            if slot.generation != h.generation { return Err(Error::InvalidHandle); }
+            let image = slot.image.as_mut().ok_or(Error::InvalidHandle)?;
+            if offset % 4 != 0 || data.len() % 4 != 0 { return Err(Error::Range); }
+            let end = offset.checked_add(data.len()).ok_or(Error::Range)?;
+            let dst = image.bytes.get_mut(offset..end).ok_or(Error::Range)?;
+            dst.copy_from_slice(data);
+            Ok(())
+        }
+        pub fn readback(&self, h: ImageHandle, offset: usize, out: &mut [u8]) -> Result<(), Error> {
+            let image = self.image(h)?;
+            if offset % 4 != 0 || out.len() % 4 != 0 { return Err(Error::Range); }
+            let end = offset.checked_add(out.len()).ok_or(Error::Range)?;
+            let src = image.bytes.get(offset..end).ok_or(Error::Range)?;
+            out.copy_from_slice(src);
+            Ok(())
+        }
         pub fn destroy(&mut self, h: ImageHandle) -> Result<(), Error> {
             if h.pool != self.id { return Err(Error::InvalidHandle); }
             let slot = self.slots.get_mut(h.slot).ok_or(Error::InvalidHandle)?;
@@ -307,6 +328,22 @@ pub mod resources {
     mod tests {
         use super::*;
         use crate::agx::Format;
+        #[test]
+        fn transfers_are_bounded_and_atomic_on_error() {
+            let mut p = ImagePool::new(Capabilities::software(16), 16);
+            let h = p.create(ImageDesc { width: 2, height: 2, format: Format::Bgra8 }).unwrap();
+            assert_eq!(p.upload(h, 12, &[1,2,3,4]), Ok(()));
+            assert_eq!(p.upload(h, 12, &[9;8]), Err(Error::Range));
+            assert_eq!(p.upload(h, 1, &[9;4]), Err(Error::Range));
+            assert_eq!(p.upload(h, usize::MAX - 3, &[9;4]), Err(Error::Range));
+            let mut out = [0;4];
+            assert_eq!(p.readback(h, 12, &mut out), Ok(()));
+            assert_eq!(out, [1,2,3,4]);
+            assert_eq!(p.readback(h, 16, &mut out), Err(Error::Range));
+            assert_eq!(out, [1,2,3,4]);
+            p.destroy(h).unwrap();
+            assert_eq!(p.upload(h, 0, &[0;4]), Err(Error::InvalidHandle));
+        }
         #[test]
         fn budget_zeroing_and_stale_handle_rejection() {
             let mut pool = ImagePool::new(Capabilities::software(64), 32);
