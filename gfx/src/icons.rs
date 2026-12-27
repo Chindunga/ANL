@@ -22,6 +22,31 @@ pub fn signal(cv: &mut Canvas, x: f32, y: f32, s: f32, lit: u8, c: Color, a: f32
     }
 }
 
+/// Expressive Wi-Fi glyph. Fractional strength supports animated segment transitions.
+pub fn wifi_expressive(cv: &mut Canvas, x: f32, y: f32, s: f32, strength: f32, c: Color, a: f32) {
+    let cx = x + s * 0.5;
+    let cy = y + s * 0.88;
+    for (i, radius) in [0.0f32, 0.43, 0.77].iter().enumerate() {
+        let opacity = a * (0.22 + 0.78 * (strength - i as f32).clamp(0.0, 1.0));
+        if i == 0 { cv.fill_circle(cx, cy, s * 0.105, c, opacity); continue; }
+        let r = s * radius;
+        cv.shape((x, y, x + s, y + s), |px, py| {
+            let dx = px - cx;
+            let dy = cy - py;
+            let radial = libm::fabsf(libm::sqrtf(dx * dx + dy * dy) - r) - s * 0.085;
+            radial.max((libm::fabsf(dx) - dy) * 0.7071)
+        }, |_, _| c, opacity);
+    }
+}
+
+/// Finite expressive transition; callers supply elapsed milliseconds and accessibility preference.
+pub fn status_motion(from: f32, to: f32, elapsed_ms: u32, animations: bool) -> f32 {
+    if !animations || elapsed_ms >= 240 { return to; }
+    let t = elapsed_ms as f32 / 240.0;
+    let k = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+    from + (to - from) * k
+}
+
 pub fn battery(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, level: f32, c: Color, a: f32) {
     cv.stroke_rrect(x, y, w, h, h * 0.35, 1.3, c, a * 0.9);
     cv.fill_rrect(x + w + 1.0, y + h * 0.3, 2.0, h * 0.4, 1.0, c, a * 0.7);
@@ -246,4 +271,16 @@ pub fn contrast(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
     cv.stroke_circle(cx, cy, s * 0.38, s * 0.1, c, a);
     let r = s * 0.38;
     cv.shape((cx, cy - r, cx + r, cy + r), |px, py| libm::sqrtf((px - cx) * (px - cx) + (py - cy) * (py - cy)) - r, |_, _| c, a);
+}
+
+#[cfg(test)]
+mod expressive_status_tests {
+    use super::status_motion;
+    #[test]
+    fn motion_is_bounded_and_respects_reduced_motion() {
+        assert_eq!(status_motion(0.0, 3.0, 0, true), 0.0);
+        assert_eq!(status_motion(0.0, 3.0, 240, true), 3.0);
+        assert_eq!(status_motion(0.0, 3.0, 0, false), 3.0);
+        for ms in 0..240 { assert!((0.0..=3.0).contains(&status_motion(3.0, 0.0, ms, true))); }
+    }
 }
