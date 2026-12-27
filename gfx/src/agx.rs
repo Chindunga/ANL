@@ -187,25 +187,29 @@ pub mod resources {
     use alloc::vec::Vec;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ImageHandle { slot: usize, generation: u64 }
+    pub struct ImageHandle { pool: u64, slot: usize, generation: u64 }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Error { Descriptor(DescriptorError), Budget, Limit, Allocation, InvalidHandle }
     struct Image { desc: ImageDesc, bytes: Vec<u8> }
     struct Slot { generation: u64, image: Option<Image> }
     pub struct ImagePool {
+        id: u64,
         caps: Capabilities,
         budget: usize,
         used: usize,
         slots: Vec<Slot>,
     }
     pub const MAX_IMAGES: usize = 4096;
+    static NEXT_POOL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
     impl ImagePool {
         pub fn new(caps: Capabilities, budget: usize) -> Self {
-            Self { caps, budget, used: 0, slots: Vec::new() }
+            let id = NEXT_POOL.fetch_update(core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1)).unwrap_or(0);
+            Self { id, caps, budget, used: 0, slots: Vec::new() }
         }
         pub fn used_bytes(&self) -> usize { self.used }
         pub fn budget_bytes(&self) -> usize { self.budget }
         pub fn create(&mut self, desc: ImageDesc) -> Result<ImageHandle, Error> {
+            if self.id == 0 { return Err(Error::Limit); }
             let size = self.caps.validate_image(desc).map_err(Error::Descriptor)?;
             let next_used = self.used.checked_add(size).ok_or(Error::Budget)?;
             if next_used > self.budget { return Err(Error::Budget); }
@@ -228,9 +232,10 @@ pub mod resources {
                 self.slots[slot].image = image;
             }
             self.used = next_used;
-            Ok(ImageHandle { slot, generation: self.slots[slot].generation })
+            Ok(ImageHandle { pool: self.id, slot, generation: self.slots[slot].generation })
         }
         fn image(&self, h: ImageHandle) -> Result<&Image, Error> {
+            if h.pool != self.id { return Err(Error::InvalidHandle); }
             let slot = self.slots.get(h.slot).ok_or(Error::InvalidHandle)?;
             if slot.generation != h.generation { return Err(Error::InvalidHandle); }
             slot.image.as_ref().ok_or(Error::InvalidHandle)
@@ -238,6 +243,7 @@ pub mod resources {
         pub fn descriptor(&self, h: ImageHandle) -> Result<ImageDesc, Error> { Ok(self.image(h)?.desc) }
         pub fn bytes(&self, h: ImageHandle) -> Result<&[u8], Error> { Ok(&self.image(h)?.bytes) }
         pub fn destroy(&mut self, h: ImageHandle) -> Result<(), Error> {
+            if h.pool != self.id { return Err(Error::InvalidHandle); }
             let slot = self.slots.get_mut(h.slot).ok_or(Error::InvalidHandle)?;
             if slot.generation != h.generation { return Err(Error::InvalidHandle); }
             let image = slot.image.take().ok_or(Error::InvalidHandle)?;
@@ -258,6 +264,10 @@ pub mod resources {
             let desc = ImageDesc { width: 2, height: 2, format: Format::Rgba8 };
             let a = pool.create(desc).unwrap();
             let b = pool.create(desc).unwrap();
+            let mut other = ImagePool::new(Capabilities::software(64), 32);
+            let foreign = other.create(desc).unwrap();
+            assert_eq!(pool.descriptor(foreign), Err(Error::InvalidHandle));
+            assert_eq!(other.destroy(a), Err(Error::InvalidHandle));
             assert_eq!(pool.used_bytes(), 32);
             assert_eq!(pool.create(desc), Err(Error::Budget));
             assert_eq!(pool.bytes(a).unwrap(), &[0; 16]);
