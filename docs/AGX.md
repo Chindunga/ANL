@@ -154,3 +154,12 @@ tests written/run, verification result, assumptions and remaining defects.
   invariants on every public execution path, introduce render-pass validation,
   then add pipeline and shader interfaces. Do not advertise compute or Vulkan
   capabilities without real backend support.
+
+### Execution core consolidation — 7c35530
+
+- SoftwareQueue now owns the shared Timeline; submitted and completed counters are no longer duplicated.
+- Both queue submission and direct command execution validate Canvas dimensions, pixel-buffer length and clip bounds before drawing.
+- Invalid targets must not consume submission serials or modify pixels. Regression test added.
+- API changes: execute_software returns Result; SoftwareQueue is no longer Copy. This is an experimental API.
+- CI: host run 52164685622 documentation references passed; kernel compile, Clippy, workspace tests and dependency checks cancelled. QEMU run 52164685596 cancelled all ten jobs. No successful compilation or runtime result for this commit is established.
+- Next: typed render-pass recording using existing Canvas clipping and blending; preserve the legacy command encoder and caller damage clip.
