@@ -2116,10 +2116,25 @@ fn updates_from_a_server_are_kept_and_installed_by_a_person() {
     assert!(s.take_update("list", &there.list[..there.list.len() - 1]).is_err());
     s.host.day = 31;
     assert!(s.take_update("list", &there.list).unwrap_err().contains("counted until 2026-12-30"));
+    assert!(s.update_list().is_none(), "cached lists expire without a daemon poll");
     assert!(s.update_facts().seen == 5 && s.update_list().is_none());
     s.host.day = 25;
+    // A power cut after writing the state but before the new list must not expose old contents.
+    let new = shelf(6, &[&v1], &[], None);
+    s.keep_update("state", std::format!("server http://here/list\ngeneration 6\nchecked 0\ndigest {}\n", aurora_crypto::hex(&aurora_crypto::sha256(&[&new.list]))).as_bytes()).unwrap();
+    assert_eq!(s.update_facts().seen, 6);
+    assert!(s.update_list().is_none());
+    assert!(s.take_update("list", &there.list).unwrap_err().contains("number 6 was there before"));
+    assert!(s.take_update("list", &new.list).is_ok());
+    // A different signed list with the same generation is not the persisted offer.
+    let other = shelf(6, &[&v2], &[], None);
+    s.keep_update("list", &other.list).unwrap();
+    s.update_facts();
+    assert!(s.update_list().is_none());
+    assert!(s.take_update("list", &new.list).is_ok());
     // Another server has its own count.
     s.host.server = Some(String::from("http://there/list"));
+    assert!(s.update_list().is_none(), "old cache cannot survive a server change");
     assert_eq!((s.update_facts().seen, s.updates_checked()), (0, 0));
     assert!(s.update_list().is_none());
     assert!(s.take_update("list", &old.list).is_ok());

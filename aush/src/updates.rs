@@ -10,7 +10,7 @@ use apppkg::Avail;
 use aurora_gfx::provider::{PkgRow, UpdateNote};
 
 pub const DIR: &str = "/Library/Updates";
-/// The last good list, and where it came from: `server`, `generation` and `checked` (seconds since 1970), a line each.
+/// The accepted list generation, server, digest and last successful check (seconds since 1970).
 const STATE: &str = "/Library/Updates/state";
 /// What may lie there in all; the disk keeps a tenth free besides.
 const ROOM: u64 = 512 << 20;
@@ -25,6 +25,7 @@ struct Asked { name: String, uid: u32, system: bool }
 pub struct State {
     /// The list, once it was read from the disk.
     list: Option<Option<List>>,
+    list_context: Option<(String, (u16, u8, u8), [u8; 32])>,
     asked: Vec<Asked>,
     /// What is installed, or asked for, changed since `take_changed`.
     pub(crate) changed: bool,
@@ -61,16 +62,16 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     /// Whether the daemon has to hear anew what is here.
     pub fn updates_changed(&mut self) -> bool { self.slots_moved() | core::mem::take(&mut self.updates.changed) }
 
-    /// (server, generation, when) of the last good list.
-    fn update_state(&mut self) -> (String, u64, u64) {
+    /// (server, generation, when, digest) of the last accepted list.
+    fn update_state(&mut self) -> (String, u64, u64, String) {
         let t = self.fs.read_file(&Cred::KERNEL, STATE).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         let v = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix(' ')).unwrap_or("");
-        (String::from(v("server")), v("generation").parse().unwrap_or(0), v("checked").parse().unwrap_or(0))
+        (String::from(v("server")), v("generation").parse().unwrap_or(0), v("checked").parse().unwrap_or(0), String::from(v("digest")))
     }
 
     /// When the server was asked last with success, in seconds since 1970; 0 if never.
     pub fn updates_checked(&mut self) -> u64 {
-        let (server, _, at) = self.update_state();
+        let (server, _, at, _) = self.update_state();
         if self.host.update_server().is_some_and(|s| s == server) { at } else { 0 }
     }
 
@@ -88,13 +89,21 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 
     /// The list in force: from the server that is set, signed, and not past its last day.
     pub fn update_list(&mut self) -> Option<&List> {
+        // A cached signature is only valid for the same server, trust key and date.
+        let context = (self.host.update_server()?, self.today()?, self.host.signing_key()?);
+        if self.updates.list_context.as_ref() != Some(&context) {
+            self.updates.list = None;
+            self.updates.list_context = Some(context.clone());
+        }
         if self.updates.list.is_none() {
             let list = (|| {
-                let (from, _, _) = self.update_state();
-                if self.host.update_server()? != from { return None; }
+                let (from, seen, _, digest) = self.update_state();
+                let (server, day, key) = &context;
+                if server != &from { return None; }
                 let file = self.fs.read_file(&Cred::KERNEL, &format!("{}/{}", DIR, u::LIST_FILE)).ok()?;
-                let day = self.today()?;
-                u::open(&self.host.signing_key()?, &file, day).ok().filter(|l| l.fresh(day, 0).is_ok())
+                // Legacy records have no digest and must at least match the accepted generation.
+                if !digest.is_empty() && digest != aurora_crypto::hex(&aurora_crypto::sha256(&[&file])) { return None; }
+                u::open(key, &file, *day).ok().filter(|l| l.generation == seen && l.fresh(*day, seen).is_ok())
             })();
             self.updates.list = Some(list);
         }
@@ -106,7 +115,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         // Another server may be set, or another day have begun.
         self.updates.list = None;
         let server = self.host.update_server().unwrap_or_default();
-        let (from, seen, checked) = self.update_state();
+        let (from, seen, checked, _) = self.update_state();
         let same = from == server;
         let mut have: Vec<(String, u::Version)> = self.installed_bundles().into_iter().map(|b| (b.m.name, b.m.version)).collect();
         have.sort();
@@ -175,13 +184,21 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let server = self.host.update_server().ok_or("no server is set")?;
         let day = self.today().ok_or("the date is not known")?;
         let list = u::open(&self.host.signing_key().ok_or("no signing key on this host")?, file, day)?;
-        let (from, seen, _) = self.update_state();
+        let (from, seen, _, _) = self.update_state();
         list.fresh(day, if from == server { seen } else { 0 })?;
+        // Persist the generation floor and exact digest before publishing the signed list.
+        // A reset between writes must fail closed and retry, not accept the previous list.
+        let digest = aurora_crypto::hex(&aurora_crypto::sha256(&[file]));
+        let record = |checked| format!("server {}\ngeneration {}\nchecked {}\ndigest {}\n", server, list.generation, checked, digest);
+        self.updates.list = None;
+        self.updates.list_context = None;
+        self.keep_update("state", record(0).as_bytes())?;
         self.keep_update(u::LIST_FILE, file)?;
         let now = self.host.epoch();
-        self.keep_update("state", format!("server {}\ngeneration {}\nchecked {}\n", server, list.generation, now).as_bytes())?;
+        self.keep_update("state", record(now).as_bytes())?;
         let (g, n) = (list.generation, list.items.iter().filter(|i| matches!(i.what, What::Package(_))).count());
         let systems = match list.items.iter().filter(|i| matches!(i.what, What::System(_))).count() { 0 => String::new(), k => format!(", {} system{}", k, if k == 1 { "" } else { "s" }) };
+        self.updates.list_context = self.host.signing_key().map(|key| (server.clone(), day, key));
         self.updates.list = Some(Some(list));
         Ok(format!("list {} from {}, {} package{}{}", g, server, n, if n == 1 { "" } else { "s" }, systems))
     }
