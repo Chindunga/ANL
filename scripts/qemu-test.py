@@ -3186,6 +3186,25 @@ def driver_recovery_smoke():
         n = q.mark(); q.type("kselftest fault off")
         require(r"kselftest: fault: all points off", n, 20)
         q.run("read ~/before-recovery.txt", r"out: [^\n]*preserved")
+        # Force cancellation after the drivers suspended, while APs are waiting for a park decision.
+        n = q.mark(); q.type("kselftest fault sleeppark 1 1")
+        require(r"kselftest: fault: sleeppark fails every 1", n, 20)
+        n = q.mark(); q.run("power sleep 5")
+        require(r"power: state quiescing -> resuming", n, 60)
+        require(r"power: state resuming -> running", n, 30)
+        require(r"power: sleep cancelled: not every CPU parked", n, 20)
+        if re.search(r"power: going to sleep|power: state quiescing -> suspended", log()[n:]):
+            failures.append("driver-recovery: incomplete AP parking did not prevent sleep")
+        n = q.mark(); q.type("kselftest fault off")
+        require(r"kselftest: fault: all points off", n, 20)
+        # A fresh SMP test exercises scheduling and global TLB flushes on every resumed AP.
+        n = q.mark(); q.run("run threadmem")
+        require(r"threadmem: SMP W\^X transitions ok", n, 120)
+        require(r"threadmem: no increment lost ok", n, 120)
+        require(r"threadmem: done", n, 120)
+        if re.search(r"threadmem: [^\n]*\bBAD\b", log()[n:]):
+            failures.append("driver-recovery: SMP memory after cancelled parking failed")
+        q.run("read ~/before-recovery.txt", r"out: [^\n]*preserved")
         n = q.mark(); q.type("kselftest fault sndhang 1 1")
         require(r"kselftest: fault: sndhang fails every 1", n, 20)
         n = q.mark(); q.run("record ~/interrupted.wav 2")

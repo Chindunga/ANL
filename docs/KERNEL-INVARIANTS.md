@@ -264,6 +264,22 @@ read through slices while a program or a driver could write them (now copies).
   the borrow covers the page tables and the books, not the bytes, which user
   threads on other CPUs may change at any time.
 
+### Cancellable CPU parking for S3
+
+The BSP's park request and the set of acknowledging application CPUs share a
+single atomic word. An AP acknowledges only while on its idle stack with
+interrupts disabled. A busy AP can return to idle on the parking IPI even
+if its local timer has stopped. Only the exact online CPU mask can commit
+the park; duplicate acknowledgements never count as another CPU.
+
+Before commit, parked APs wait for a decision and can resume their original
+idle contexts if the deadline expires. The kernel cancels the request,
+resumes suspended drivers, and returns to Running without writing the ACPI
+sleep controls or resetting any scheduler slot. After commit, APs halt until
+INIT-SIPI (the existing S3 wake/refusal path). A reset-generation token prevents a delayed old AP from returning to its retired idle context even if it missed the committed state. The test-only `sleeppark`
+point withholds commit and exercises the rollback; the subsequent five-CPU
+W^X test requires global TLB acknowledgement from the resumed processors.
+
 ## 4. TLB shootdown
 
 Frames that leave a running address space wait in limbo until a shootdown

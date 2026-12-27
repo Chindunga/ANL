@@ -8,7 +8,9 @@ pub static TIMER_SCANS: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 /// Set when a task was made ready; the next scheduler pass sends idle application processors a reschedule interrupt.
 pub(super) static KICK: AtomicBool = AtomicBool::new(false);
 
-pub(super) static PARKING: AtomicBool = AtomicBool::new(false);
+#[path = "park_gate.rs"]
+mod park_gate;
+static PARK_GATE: park_gate::ParkGate = park_gate::ParkGate::new();
 
 /// The kernel's doorbell: a server rang it (`msg_send` to pid 0) since the kernel last looked.
 pub(super) static BELL: AtomicBool = AtomicBool::new(false);
@@ -74,7 +76,7 @@ pub fn doze() {
     if BELL.swap(false, Ordering::AcqRel) { x86_64::instructions::interrupts::enable(); serve_memory_quick(); return; }
     // CPU 0 is lent to any ready program while the kernel has nothing to do; the next tick or a doorbell gives it
     // back (`KDOZE` is cleared there and the kernel task outranks everything again).
-    if smp::online() > 1 && smp::cpu() == 0 && !PARKING.load(Ordering::Relaxed) {
+    if smp::online() > 1 && smp::cpu() == 0 && !PARK_GATE.active() {
         crate::klock::check_none_held("doze");
         KDOZE.store(true, Ordering::Release);
         if ready_for_cpu0() { smp::resched_bsp(); }
@@ -175,8 +177,6 @@ pub(super) fn ask_kernel() {
     kernel_wants_cpu0();
     smp::wake_bsp();
 }
-
-pub(super) static PARKED: AtomicUsize = AtomicUsize::new(0);
 
 /// Registers the running kernel as task 0 (pid 0), pinned to CPU 0.
 pub fn init() {
@@ -445,7 +445,7 @@ fn timer_rust(rsp: u64) -> u64 {
     // The watchdog looks at the interrupted code only when it is the kernel task's (ring 0, not dozing).
     // SAFETY: the stub passes the address of the frame it has just saved on this CPU's stack.
     let f = unsafe { &*(rsp as *const Frame) };
-    crate::watchdog::check((f.cs & 3 == 0 && !KDOZE.load(Ordering::Relaxed)).then_some(f.rip), PARKING.load(Ordering::Relaxed));
+    crate::watchdog::check((f.cs & 3 == 0 && !KDOZE.load(Ordering::Relaxed)).then_some(f.rip), PARK_GATE.active());
     // Every tick the kernel gets CPU 0 back to run its loop; it lends it again when it dozes.
     kernel_wants_cpu0();
     #[cfg(feature = "test-serial")]
@@ -480,7 +480,13 @@ fn resched_rust(rsp: u64) -> u64 {
     let s = &mut *lock;
     // CPU 0 is only woken (the kernel's doorbell); an application processor looks for the best task, which may
     // be a woken server that outranks the one it was running.
-    if PARKING.load(Ordering::Relaxed) { return rsp; }
+    if PARK_GATE.active() {
+        // The parking IPI must hand off a busy AP too, even if its LAPIC timer stopped.
+        if cpu == 0 { return rsp; }
+        charge(s, cpu);
+        let idle = s.idle[cpu];
+        return park_switch(s, cpu, rsp, idle);
+    }
     // On CPU 0 a lent server may take over (or give CPU 0 back once it is no longer lent).
     if cpu == 0 { return if LEND.load(Ordering::Relaxed) != 0 || s.cur[0] != 0 || KDOZE.load(Ordering::Relaxed) { switch(s, 0, rsp) } else { rsp }; }
     // A busy CPU switches only when `kick_idle` asked for it, so ordinary wake-ups keep nice shares intact.
@@ -568,7 +574,7 @@ const LATE_TICKS: u64 = 3;
 /// - an idle one, whose timer is off. Whoever makes a task ready wakes one ([`kick_idle`]); here is what that missed (a
 ///   request that found the lock taken, a task that was held back for some ticks).
 fn late_cpus(s: &mut Sched) {
-    if PARKING.load(Ordering::Relaxed) { return; }
+    if PARK_GATE.active() { return; }
     let now = TICKS.load(Ordering::Relaxed);
     let online = smp::online().min(MAXCPU);
     for c in 1..online {
@@ -597,7 +603,7 @@ pub(super) fn tick(cpu: usize, rsp: u64) -> u64 {
             t.state = State::Dead; t.code = sysabi::EXIT_CPU_LIMIT; t.died = TICKS.load(Ordering::Relaxed);
         }
     }
-    if cpu != 0 && PARKING.load(Ordering::Relaxed) {
+    if cpu != 0 && PARK_GATE.active() {
         // Sleep is pending: hand the current task back and fall into the idle loop.
         let i = s.idle[cpu];
         return park_switch(s, cpu, rsp, i);
@@ -632,7 +638,7 @@ pub(super) fn eligible(t: &Task, cpu: usize, user_cpus: bool) -> bool {
     if t.state != State::Ready || t.idle || t.stopped || (t.on != NONE && t.on as usize != cpu) { return false; }
     if throttled_now(t) { return false; }
     if t.pin != NONE { return t.pin as usize == cpu; }
-    if PARKING.load(Ordering::Relaxed) { return cpu == 0 && !user_cpus; }
+    if PARK_GATE.active() { return cpu == 0 && !user_cpus; }
     // User programs go to the application processors when there are any; CPU 0 is lent to the interactive
     // server the kernel is waiting for (it would only doze otherwise).
     // While the kernel dozes, any program may use CPU 0 too.
@@ -767,7 +773,7 @@ pub(super) fn score(t: &Task, rt_ok: bool) -> i64 {
 /// Sends a reschedule interrupt to each other application processor that sits idle while a ready task could run
 /// there. `cpu` is about to run `next`.
 pub(super) fn kick_idle(s: &Sched, cpu: usize, next: usize) {
-    if PARKING.load(Ordering::Relaxed) { return; }
+    if PARK_GATE.active() { return; }
     let user_cpus = smp::online() > 1;
     let mut kicked = 0usize;
     for c in 1..smp::online().min(MAXCPU) {
@@ -945,21 +951,38 @@ pub fn set_parked(uids: &[u32]) {
     })
 }
 
-pub fn parking() -> bool { PARKING.load(Ordering::SeqCst) }
+pub fn parking() -> bool { PARK_GATE.active() }
 
-pub fn parked(_cpu: usize) { PARKED.fetch_add(1, Ordering::SeqCst); }
+/// Called on the AP's idle stack, interrupts disabled. Only a committed rendezvous halts forever.
+pub fn parked(cpu: usize) {
+    let generation = PARK_GATE.generation();
+    loop {
+        match PARK_GATE.acknowledge(cpu, generation) {
+            park_gate::Action::Run => return,
+            park_gate::Action::Wait => core::hint::spin_loop(),
+            park_gate::Action::Halt => loop { x86_64::instructions::hlt(); },
+        }
+    }
+}
 
-/// Asks every AP to put its task back in the table and halt. Returns true
-/// once all of them are parked.
+/// Asks every online AP to put its task back in the table. Commit the park only when all
+/// acknowledge; if time expires, release the waiting APs and leave the live scheduler intact.
 pub fn park_aps() -> bool {
-    let want = smp::online() - 1;
-    PARKED.store(0, Ordering::SeqCst);
-    PARKING.store(true, Ordering::SeqCst);
-    // An idle one has no timer to tell it.
+    let want = (1..MAXCPU).filter(|&cpu| smp::ap_online(cpu)).fold(0u32, |m, cpu| m | (1 << cpu));
+    if !PARK_GATE.begin() { return false; }
+    let inject_timeout = crate::faultinj::fail(crate::faultinj::Point::SleepPark);
+    let until = TICKS.load(Ordering::SeqCst).saturating_add(100);
     for cpu in 1..MAXCPU { smp::resched(cpu); }
-    let t = TICKS.load(Ordering::SeqCst);
-    while PARKED.load(Ordering::SeqCst) < want && TICKS.load(Ordering::SeqCst) < t + 100 { core::hint::spin_loop(); }
-    PARKED.load(Ordering::SeqCst) >= want
+    loop {
+        if !inject_timeout && PARK_GATE.commit(want) { return true; }
+        if TICKS.load(Ordering::SeqCst) >= until { break; }
+        core::hint::spin_loop();
+    }
+    let _ = PARK_GATE.cancel();
+    // Some APs may have been waiting with interrupts off. The reschedule is delivered when they
+    // return to the idle loop; those that never parked are still running their original tasks.
+    for cpu in 1..MAXCPU { smp::resched(cpu); }
+    false
 }
 
 /// After wake: drop the old idle tasks (the APs restart with fresh stacks).
@@ -974,5 +997,5 @@ pub fn unpark() {
         }
         for t in s.tasks.iter_mut().flatten() { if t.pid != 0 { t.on = NONE; } }
     });
-    PARKING.store(false, Ordering::SeqCst);
+    PARK_GATE.after_reset();
 }

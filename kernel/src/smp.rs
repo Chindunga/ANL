@@ -368,7 +368,7 @@ extern "sysv64" fn ap_entry(cpu: u64) -> ! {
     loop {
         // Interrupts are off from the look to the halt: one that says "park" in between ends the halt. No tick would.
         x86_64::instructions::interrupts::disable();
-        if crate::proc::parking() { crate::proc::parked(cpu); loop { x86_64::instructions::hlt(); } }
+        if crate::proc::parking() { crate::proc::parked(cpu); continue; }
         x86_64::instructions::interrupts::enable_and_hlt();
         crate::proc::awake(cpu);
     }

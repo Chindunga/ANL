@@ -276,10 +276,18 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     enter(Phase::Quiescing);
     let (down, down_log) = crate::udrv::pm_round(Step::Suspend, SUSPEND_MS);
     for l in &down_log { serial::write_line(l); }
+    if !crate::proc::park_aps() {
+        // The rendezvous was cancelled; all APs keep their original stacks and tasks.
+        // No ACPI registers were written and no controller lost power.
+        enter(Phase::Resuming);
+        let (up, up_log) = crate::udrv::pm_round(Step::Resume, RESUME_MS);
+        for l in &up_log { serial::write_line(l); }
+        remember(format!("S3 refused: CPU park timed out; {}, {}", round_text(&down), round_text(&up)));
+        enter(Phase::Running);
+        return say(String::from("[fail] power: sleep cancelled: not every CPU parked"));
+    }
     s.host.drivers.sleeping();
     serial::write_line(&format!("[ ok ] power: going to sleep (ACPI S3) for {} s, reason: {}", plan.secs, plan.why));
-    let parked = crate::proc::park_aps();
-    if !parked { serial::write_line("[warn] power: not every CPU parked; sleeping anyway"); }
 
     x86_64::instructions::interrupts::disable();
     // PCI config space (header type 0 registers) loses its values in S3.

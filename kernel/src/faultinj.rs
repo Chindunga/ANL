@@ -12,14 +12,15 @@
 //! of a driver that ended can no longer write to memory); `sndhang` ignores an audio command acknowledgement
 //! until the real broker timeout expires; `drvstart` leaves a selected replacement driver held until the startup watchdog ends it.
 //! `sleepflush` refuses a suspend durability preflight; `protectrevoke` and `protectpublish` withhold the respective
-//! protection-stage result from a named caller after real TLB IPIs have completed.
+//! protection-stage result from a named caller after real TLB IPIs have completed; `sleeppark` withholds the
+//! commit of the AP parking rendezvous, exercising its cancellation and driver resume.
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[derive(Clone, Copy)]
-pub enum Point { Frame = 0, Chan = 1, Spawn = 2, PageIn = 3, BlkErr = 4, BlkHang = 5, PmLate = 6, DmaStop = 7, SndHang = 8, DrvStart = 9, SleepFlush = 10, ProtectRevoke = 11, ProtectPublish = 12 }
-const N: usize = 13;
+pub enum Point { Frame = 0, Chan = 1, Spawn = 2, PageIn = 3, BlkErr = 4, BlkHang = 5, PmLate = 6, DmaStop = 7, SndHang = 8, DrvStart = 9, SleepFlush = 10, ProtectRevoke = 11, ProtectPublish = 12, SleepPark = 13 }
+const N: usize = 14;
 #[cfg_attr(not(feature = "test-serial"), allow(dead_code))]
-pub const NAMES: [&str; N] = ["frame", "chan", "spawn", "pagein", "blkerr", "blkhang", "pmlate", "dmastop", "sndhang", "drvstart", "sleepflush", "protectrevoke", "protectpublish"];
+pub const NAMES: [&str; N] = ["frame", "chan", "spawn", "pagein", "blkerr", "blkhang", "pmlate", "dmastop", "sndhang", "drvstart", "sleepflush", "protectrevoke", "protectpublish", "sleeppark"];
 
 static EVERY: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static LEFT: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
@@ -78,8 +79,8 @@ pub fn command(args: &str) -> alloc::string::String {
                 LEFT[i].store(c, Relaxed); EVERY[i].store(e, Relaxed);
                 alloc::format!("fault: {} fails every {} call(s), {} time(s){}", name, e, c, rest.first().map_or(alloc::string::String::new(), |w| alloc::format!(", for {} only", w)))
             }
-            _ => alloc::string::String::from("fault: usage: fault frame|chan|spawn|pagein|blkerr|blkhang|pmlate|dmastop|sndhang|drvstart|sleepflush|protectrevoke|protectpublish <every> <count> [program or disk] | off | status"),
+            _ => alloc::string::String::from("fault: usage: fault frame|chan|spawn|pagein|blkerr|blkhang|pmlate|dmastop|sndhang|drvstart|sleepflush|protectrevoke|protectpublish|sleeppark <every> <count> [program or disk] | off | status"),
         },
-        _ => alloc::string::String::from("fault: usage: fault frame|chan|spawn|pagein|blkerr|blkhang|pmlate|dmastop|sndhang|drvstart|sleepflush|protectrevoke|protectpublish <every> <count> [program or disk] | off | status"),
+        _ => alloc::string::String::from("fault: usage: fault frame|chan|spawn|pagein|blkerr|blkhang|pmlate|dmastop|sndhang|drvstart|sleepflush|protectrevoke|protectpublish|sleeppark <every> <count> [program or disk] | off | status"),
     }
 }
