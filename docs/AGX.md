@@ -125,3 +125,32 @@ From the repository root with its pinned Rust toolchain and README dependencies:
 
 For every subsequent change, append the commit, rationale, affected interfaces,
 tests written/run, verification result, assumptions and remaining defects.
+
+## Incremental implementation record
+
+| Commit | Rationale and implementation | Verification |
+| --- | --- | --- |
+| 25cb111 | Add pixel-aligned CPU image upload/readback, checked bounds, overflow handling and atomic rejection of invalid ranges. | Tests written; execution unconfirmed. |
+| cccb1e2 | Define explicit image states and logical barrier validation; reject mismatches and unsupported compute/presentation. | Tests written; execution unconfirmed. |
+| ecfc68a | Enforce TransferDst for upload and TransferSrc for readback/byte access. New resources begin Undefined; pool validates handle and state. | Updated transfer, zeroing and stale-handle regression tests; execution unconfirmed. |
+| c0032f8 | Introduce CanvasBackend and SoftwareDevice plus bounded monotonic Timeline accounting. | Software device rendering and timeline regression tests written; execution unconfirmed. |
+
+### Implementation notes
+
+- CPU images are zero initialized. Undefined denotes the logical access state,
+  not uninitialized CPU memory. Transitioning to TransferDst permits uploads;
+  transitioning from there to TransferSrc permits reading zero-filled or
+  uploaded bytes.
+- The software image pool rejects Storage and Present transitions. ColorAttachment
+  and ShaderRead are logical states only: rendering and sampling integration
+  are not yet implemented.
+- CanvasBackend currently accepts CPU Canvas targets. This interface is not
+  sufficient for asynchronous GPU execution or device-local image ownership.
+- Timeline is an independent bookkeeping primitive; it is not yet wired into
+  SoftwareQueue or a driver. Drivers must not report completion before work
+  actually finishes.
+- No new third-party dependencies were introduced.
+- Next: unify software completion accounting with Timeline, validate target
+  invariants on every public execution path, introduce render-pass validation,
+  then add pipeline and shader interfaces. Do not advertise compute or Vulkan
+  capabilities without real backend support.
