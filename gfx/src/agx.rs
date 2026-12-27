@@ -72,22 +72,30 @@ impl Capabilities {
     }
 }
 
-/// A monotonically increasing completion serial for synchronous submissions.
-/// This is not a GPU fence; asynchronous backends must signal only on completion.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SoftwareQueue { completed: u64 }
+/// A synchronous software queue using the common submission timeline.
+#[derive(Debug, Default)]
+pub struct SoftwareQueue { timeline: sync::Timeline }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubmitError { SerialExhausted, InvalidTarget }
+pub enum SubmitError { SerialExhausted, InvalidTarget, Timeline(sync::Error) }
+
+fn validate_target(target: &crate::Canvas) -> Result<(), SubmitError> {
+    let (l,t,r,b) = target.clip();
+    if target.w == 0 || target.h == 0 ||
+        target.w > i32::MAX as usize || target.h > i32::MAX as usize ||
+        target.w.checked_mul(target.h) != Some(target.px.len()) ||
+        l > r || t > b || r > target.w || b > target.h {
+        return Err(SubmitError::InvalidTarget);
+    }
+    Ok(())
+}
 impl SoftwareQueue {
-    pub fn completed(&self) -> u64 { self.completed }
+    pub fn completed(&self) -> u64 { self.timeline.completed() }
+    pub fn submitted(&self) -> u64 { self.timeline.submitted() }
     pub fn submit(&mut self, buffer: &commands::CommandBuffer, target: &mut crate::Canvas) -> Result<u64, SubmitError> {
-        if target.w > i32::MAX as usize || target.h > i32::MAX as usize ||
-            target.w.checked_mul(target.h) != Some(target.px.len()) {
-            return Err(SubmitError::InvalidTarget);
-        }
-        let serial = self.completed.checked_add(1).ok_or(SubmitError::SerialExhausted)?;
-        buffer.execute_software(target);
-        self.completed = serial;
+        validate_target(target)?;
+        let serial = self.timeline.reserve().map_err(|_| SubmitError::SerialExhausted)?;
+        buffer.execute_software(target)?;
+        self.timeline.complete_through(serial).map_err(SubmitError::Timeline)?;
         Ok(serial)
     }
 }
@@ -111,6 +119,20 @@ mod queue_tests {
         assert_eq!(target.px[10], 0xabcdef);
         assert_eq!(target.px[15], 0);
         assert_eq!(queue.submit(&buffer, &mut target), Ok(2));
+    }
+    #[test]
+    fn invalid_target_never_consumes_serial_or_draws() {
+        let mut q = SoftwareQueue::default();
+        let mut e = Encoder::new();
+        e.record(Command::Clear(0xffffff)).unwrap();
+        let b = e.finish();
+        let mut target = crate::Canvas::new(2, 2, 0);
+        target.px.pop();
+        assert_eq!(b.execute_software(&mut target), Err(SubmitError::InvalidTarget));
+        assert_eq!(q.submit(&b, &mut target), Err(SubmitError::InvalidTarget));
+        assert_eq!(q.submitted(), 0);
+        assert_eq!(q.completed(), 0);
+        assert!(target.px.iter().all(|p| *p == 0));
     }
     #[test]
     fn capabilities_reject_oversized_images() {
@@ -149,7 +171,8 @@ pub mod commands {
     impl CommandBuffer {
         pub fn len(&self) -> usize { self.commands.len() }
         pub fn is_empty(&self) -> bool { self.commands.is_empty() }
-        pub fn execute_software(&self, target: &mut Canvas) {
+        pub fn execute_software(&self, target: &mut Canvas) -> Result<(), super::SubmitError> {
+            super::validate_target(target)?;
             let width = target.w.min(i32::MAX as usize) as i32;
             let height = target.h.min(i32::MAX as usize) as i32;
             for c in &self.commands {
@@ -164,6 +187,7 @@ pub mod commands {
                     }
                 }
             }
+            Ok(())
         }
     }
     #[cfg(test)]
