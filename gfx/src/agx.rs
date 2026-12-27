@@ -178,3 +178,98 @@ pub mod commands {
         }
     }
 }
+
+ 
+/// Per-device image ownership and aggregate memory accounting. Handles are
+/// opaque, scoped to this pool, and invalidated before a slot is reused.
+pub mod resources {
+    use super::{Capabilities, ImageDesc, Error as DescriptorError};
+    use alloc::vec::Vec;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ImageHandle { slot: usize, generation: u64 }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Error { Descriptor(DescriptorError), Budget, Limit, Allocation, InvalidHandle }
+    struct Image { desc: ImageDesc, bytes: Vec<u8> }
+    struct Slot { generation: u64, image: Option<Image> }
+    pub struct ImagePool {
+        caps: Capabilities,
+        budget: usize,
+        used: usize,
+        slots: Vec<Slot>,
+    }
+    pub const MAX_IMAGES: usize = 4096;
+    impl ImagePool {
+        pub fn new(caps: Capabilities, budget: usize) -> Self {
+            Self { caps, budget, used: 0, slots: Vec::new() }
+        }
+        pub fn used_bytes(&self) -> usize { self.used }
+        pub fn budget_bytes(&self) -> usize { self.budget }
+        pub fn create(&mut self, desc: ImageDesc) -> Result<ImageHandle, Error> {
+            let size = self.caps.validate_image(desc).map_err(Error::Descriptor)?;
+            let next_used = self.used.checked_add(size).ok_or(Error::Budget)?;
+            if next_used > self.budget { return Err(Error::Budget); }
+            let vacant = self.slots.iter().position(|s| s.image.is_none() && s.generation != u64::MAX);
+            let slot = match vacant {
+                Some(i) => i,
+                None => {
+                    if self.slots.len() >= MAX_IMAGES { return Err(Error::Limit); }
+                    self.slots.try_reserve(1).map_err(|_| Error::Allocation)?;
+                    self.slots.len()
+                }
+            };
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(size).map_err(|_| Error::Allocation)?;
+            bytes.resize(size, 0);
+            let image = Some(Image { desc, bytes });
+            if slot == self.slots.len() {
+                self.slots.push(Slot { generation: 1, image });
+            } else {
+                self.slots[slot].image = image;
+            }
+            self.used = next_used;
+            Ok(ImageHandle { slot, generation: self.slots[slot].generation })
+        }
+        fn image(&self, h: ImageHandle) -> Result<&Image, Error> {
+            let slot = self.slots.get(h.slot).ok_or(Error::InvalidHandle)?;
+            if slot.generation != h.generation { return Err(Error::InvalidHandle); }
+            slot.image.as_ref().ok_or(Error::InvalidHandle)
+        }
+        pub fn descriptor(&self, h: ImageHandle) -> Result<ImageDesc, Error> { Ok(self.image(h)?.desc) }
+        pub fn bytes(&self, h: ImageHandle) -> Result<&[u8], Error> { Ok(&self.image(h)?.bytes) }
+        pub fn destroy(&mut self, h: ImageHandle) -> Result<(), Error> {
+            let slot = self.slots.get_mut(h.slot).ok_or(Error::InvalidHandle)?;
+            if slot.generation != h.generation { return Err(Error::InvalidHandle); }
+            let image = slot.image.take().ok_or(Error::InvalidHandle)?;
+            self.used -= image.bytes.len();
+            // Retire the slot permanently on generation exhaustion.
+            slot.generation = slot.generation.saturating_add(1);
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::agx::Format;
+        #[test]
+        fn budget_zeroing_and_stale_handle_rejection() {
+            let mut pool = ImagePool::new(Capabilities::software(64), 32);
+            let desc = ImageDesc { width: 2, height: 2, format: Format::Rgba8 };
+            let a = pool.create(desc).unwrap();
+            let b = pool.create(desc).unwrap();
+            assert_eq!(pool.used_bytes(), 32);
+            assert_eq!(pool.create(desc), Err(Error::Budget));
+            assert_eq!(pool.bytes(a).unwrap(), &[0; 16]);
+            pool.destroy(a).unwrap();
+            assert_eq!(pool.destroy(a), Err(Error::InvalidHandle));
+            let c = pool.create(desc).unwrap();
+            assert_ne!(a, c);
+            assert_eq!(pool.descriptor(a), Err(Error::InvalidHandle));
+            assert_eq!(pool.descriptor(c), Ok(desc));
+            pool.destroy(b).unwrap();
+            pool.destroy(c).unwrap();
+            assert_eq!(pool.used_bytes(), 0);
+        }
+    }
+}
