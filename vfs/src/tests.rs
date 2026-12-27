@@ -678,6 +678,7 @@ fn boot_slots_require_the_unique_boot_time_volume() {
         f.make_dir("/aurora/slots").unwrap();
         f.write(BOOT_VOLUME_MARKER, &token, false).unwrap();
         f.write("/aurora/slots/a.man", b"original", false).unwrap();
+        f.write("/aurora/slots/a.efi", b"boot bytes", false).unwrap();
         Box::new(f)
     }
     let token = [17; 32];
@@ -690,6 +691,11 @@ fn boot_slots_require_the_unique_boot_time_volume() {
     v.eject(&ADMIN, &dup).unwrap();
     assert_eq!(v.bind_boot_slots(token), Ok(real.clone()));
     assert_eq!(v.write_boot_health(&[8; 32]), Ok(real.clone()));
+    let mut image = Vec::new();
+    assert_eq!(v.visit_slot_image("a.efi", 10, |b| image.extend_from_slice(b)), Ok(()));
+    assert_eq!(image, b"boot bytes");
+    assert_eq!(v.visit_slot_image("a.efi", 9, |_| panic!("wrong length")), Err(FsError::Corrupt));
+    assert_eq!(v.visit_slot_image("a.man", 8, |_| ()), Err(FsError::Denied));
     assert_eq!(v.write_slot("a.man", Some(b"updated"), false), Ok(()));
     assert_eq!(v.read_file(&ADMIN, &format!("/media/{fake}/aurora/slots/a.man")).unwrap(), b"original");
     assert_eq!(v.read_file(&ADMIN, &format!("/media/{real}/aurora/slots/a.man")).unwrap(), b"updated");

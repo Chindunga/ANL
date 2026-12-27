@@ -677,6 +677,29 @@ impl<D: BlockDevice> Vfs<D> {
         Ok((size, if name.ends_with(".man") && size <= 4096 { v.read(&path)? } else { Vec::new() }))
     }
 
+    /// Streams a bound boot image without loading it into memory. The caller supplies the signed
+    /// length and consumes only exact reads from the held file; always release on failure.
+    pub fn visit_slot_image(&mut self, name: &str, expected: u64, mut visit: impl FnMut(&[u8])) -> Result<()> {
+        if !matches!(name, "a.efi" | "b.efi") { return Err(FsError::Denied); }
+        let (i, path) = (self.slots()?, format!("/aurora/slots/{}", name));
+        let v = &mut self.mounts[i].vol;
+        let (id, size) = v.hold(&path)?;
+        let result = (|| {
+            if size != expected { return Err(FsError::Corrupt); }
+            let mut at = 0;
+            while at < size {
+                let n = (size - at).min(64 << 10) as usize;
+                let bytes = v.held_read(id, at, n)?;
+                if bytes.len() != n { return Err(FsError::Corrupt); }
+                visit(&bytes);
+                at += n as u64;
+            }
+            Ok(())
+        })();
+        v.release(id);
+        result
+    }
+
     /// Writes one of `SLOT_FILES`, or adds to it, or (with None) removes it: it is on the disk once this returns. The
     /// caller sees to it that the slot is not the one in use.
     pub fn write_slot(&mut self, name: &str, data: Option<&[u8]>, append: bool) -> Result<()> {

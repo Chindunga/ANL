@@ -2266,7 +2266,12 @@ fn a_revocation_list_comes_with_the_updates() {
 #[derive(Clone, Default)]
 struct Part { files: std::rc::Rc<core::cell::RefCell<std::collections::BTreeMap<String, Vec<u8>>>>, room: u64 }
 impl Part {
-    fn names(&self) -> Vec<String> { self.files.borrow().keys().map(|k| k.rsplit('/').next().unwrap().to_string()).collect() }
+    fn names(&self) -> Vec<String> { self.files.borrow().keys().filter(|k| k.as_str() != vfs::BOOT_VOLUME_MARKER).map(|k| k.rsplit('/').next().unwrap().to_string()).collect() }
+    fn mount_bound(&self, s: &mut Session<RamDisk, UpdateHost>) {
+        self.files.borrow_mut().insert(vfs::BOOT_VOLUME_MARKER.into(), std::vec![42; 32]);
+        s.fs.mount(std::boxed::Box::new(self.clone()), "sata1p1", true, vfs::Access::Admin);
+        s.fs.bind_boot_slots([42; 32]).unwrap();
+    }
     fn get(&self, n: &str) -> Vec<u8> { self.files.borrow()[&format!("/aurora/slots/{n}")].clone() }
     fn put(&self, n: &str, d: &[u8]) { self.files.borrow_mut().insert(format!("/aurora/slots/{n}"), d.to_vec()); }
     fn used(&self) -> u64 { self.files.borrow().values().map(|f| f.len() as u64).sum() }
@@ -2282,6 +2287,18 @@ impl vfs::Volume for Part {
         self.files.borrow().get(p).map(|f| vfs::Entry { name: p.to_string(), dir: false, size: f.len() as u64, mtime: 0 }).ok_or(FsError::NotFound)
     }
     fn read(&mut self, p: &str) -> aurafs::Result<Vec<u8>> { self.files.borrow().get(p).cloned().ok_or(FsError::NotFound) }
+    fn hold(&mut self, p: &str) -> aurafs::Result<(u32, u64)> {
+        let id = match p { "/aurora/slots/a.efi" => 1, "/aurora/slots/b.efi" => 2, _ => return Err(FsError::Denied) };
+        Ok((id, self.stat(p)?.size))
+    }
+    fn held_read(&mut self, id: u32, off: u64, len: usize) -> aurafs::Result<Vec<u8>> {
+        let p = match id { 1 => "/aurora/slots/a.efi", 2 => "/aurora/slots/b.efi", _ => return Err(FsError::NotFound) };
+        let f = self.files.borrow();
+        let data = f.get(p).ok_or(FsError::NotFound)?;
+        let at = usize::try_from(off).map_err(|_| FsError::Corrupt)?;
+        let end = at.checked_add(len).ok_or(FsError::Corrupt)?;
+        data.get(at..end).map(|b| b.to_vec()).ok_or(FsError::Corrupt)
+    }
     fn write(&mut self, p: &str, d: &[u8], append: bool) -> aurafs::Result<()> {
         if self.used() + d.len() as u64 > self.room { return Err(FsError::NoSpace); }
         let mut f = self.files.borrow_mut();
@@ -2331,7 +2348,7 @@ fn a_newer_system_goes_into_the_other_slot() {
         s.take_update("list", &list).unwrap();
         s
     };
-    let mount = |s: &mut Session<RamDisk, UpdateHost>| s.fs.mount(std::boxed::Box::new(part.clone()), "sata1p1", true, vfs::Access::Admin);
+    let mount = |s: &mut Session<RamDisk, UpdateHost>| part.mount_bound(s);
     let mut s = start(info, "become admin 0000");
     assert_eq!(s.update_facts().system, None, "no boot partition yet");
     s.updates_changed();
@@ -2357,6 +2374,10 @@ fn a_newer_system_goes_into_the_other_slot() {
     assert!(s.system_row().unwrap().summary.contains("0.9.4 is on its way"));
     assert!(s.take_system("system-4", 9000, 40_500, &[0; PIECE]).unwrap_err().contains("in order"));
     assert_eq!(part.names(), ["a.efi", "a.man"]);
+    // A second stream of the same size cannot supply pieces to the first.
+    assert_eq!(bring_system(&mut s, 4, &image(4), 1), Ok(None));
+    assert!(s.take_system("system-8", PIECE as u64, 40_500, &[0; PIECE]).unwrap_err().contains("in order"));
+    assert_eq!(part.names(), ["a.efi", "a.man"]);
     let done = bring_system(&mut s, 4, &image(4), 99).unwrap().unwrap();
     assert_eq!(done, "AuroraOS 0.9.4 (generation 4) is here, in slot B");
     assert_eq!((part.names(), part.get("b.efi")), (std::vec!["a.efi".into(), "a.man".into(), "b.efi".into(), "next.man".into()], image(4)));
@@ -2369,6 +2390,12 @@ fn a_newer_system_goes_into_the_other_slot() {
     assert!(s.install_system().unwrap_err().contains("only the admin"));
     s.exec("become admin 0000");
     assert!(s.updates_waiting().contains(&(String::from("AuroraOS"), String::from("0.9.4"))));
+    let mut corrupt = image(4);
+    corrupt[0] ^= 1;
+    part.put("b.efi", &corrupt);
+    assert!(s.install_system().unwrap_err().contains("stored boot image"));
+    assert_eq!(part.names(), ["a.efi", "a.man"]);
+    bring_system(&mut s, 4, &image(4), 99).unwrap().unwrap();
     let r = s.exec("pkg update system").lines.join("\n");
     assert!(r.contains("AuroraOS 0.9.4 starts at the next restart, on trial first") && r.contains("goes back to 0.9.0"), "{r}");
     assert_eq!(part.names(), ["a.efi", "a.man", "b.efi", "b.man"]);
@@ -2384,7 +2411,7 @@ fn a_newer_system_goes_into_the_other_slot() {
     assert!(s.exec("pkg update").lines.join("\n").contains("0.9.8 starts at the next restart"));
     // By itself, if an administrator chose so for all, whoever is here; what one took back stays away until a newer one comes.
     let mut a = start(info, "become admin 0000");
-    a.fs.mount(std::boxed::Box::new(Part { room: 2 << 20, ..Part::default() }), "sata1p1", true, vfs::Access::Admin);
+    Part { room: 2 << 20, ..Part::default() }.mount_bound(&mut a);
     bring_system(&mut a, 4, &image(4), 99).unwrap().unwrap();
     a.exec("become alice 1111");
     a.host.auto = Auto::Programs;
@@ -2422,7 +2449,7 @@ fn a_newer_system_goes_into_the_other_slot() {
     // No room, and no selector.
     let mut s = start(info, "become admin 0000");
     let small = Part { room: 100_000, ..Part::default() };
-    s.fs.mount(std::boxed::Box::new(small.clone()), "sata1p1", true, vfs::Access::Admin);
+    small.mount_bound(&mut s);
     assert!(bring_system(&mut s, 4, &image(4), 99).unwrap_err().contains("no room"));
     assert!(small.names().is_empty());
     s.host.boot = None;
