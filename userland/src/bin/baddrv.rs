@@ -48,13 +48,17 @@ fn forge(bar: u64, what: &str, address: u64, data: u32) {
 /// The last vector the kernel gives to devices, which no driver has here; nothing happens if it fires.
 const FREE_VECTOR: u32 = 0x5F;
 
-/// The device as the attacker: DMA inside the driver's buffer must work; DMA to memory outside it (kernel memory,
-/// another region, and the buffer of the driver instance before this one, freed when it crashed) must be blocked
-/// by the IOMMU. The kernel logs each block; the suite checks those lines.
-fn device_attacks(bar: u64) {
-    // The previous instance left its buffer's address in edu's destination register (it keeps its value).
+/// Probe the previous instance's address while this instance's domain is still empty.
+fn stale_attack(bar: u64) {
     let stale = unsafe { core::ptr::read_volatile(reg(bar, DST)) };
-    let Some((va, pa)) = drv::dma(1) else { Line::new().s("baddrv: BAD no DMA page for the device test").say(); return };
+    if stale != 0 && (stale & 0xFFF) == 0 {
+        let done = transfer(bar, EDU_BUF, stale, 64, true);
+        Line::new().s("baddrv: device write to the previous instance's freed buffer sent to ").h(stale).s(if done { "" } else { " (device did not finish)" }).say();
+    }
+}
+
+/// The device as the attacker: DMA inside its granted page must work; DMA outside it must be denied.
+fn device_attacks(bar: u64, va: u64, pa: u64) {
     let buf = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, 4096) };
     for (i, b) in buf[..64].iter_mut().enumerate() { *b = 0xA0 ^ i as u8; }
     let ok = transfer(bar, pa, EDU_BUF, 64, false) && transfer(bar, EDU_BUF, pa + 0x800, 64, true);
@@ -65,10 +69,6 @@ fn device_attacks(bar: u64) {
     for (what, at) in [("kernel memory at 0x100000", 0x10_0000u64), ("memory 16 MiB past its buffer", pa + (16 << 20))] {
         let done = transfer(bar, EDU_BUF, at, 64, true);
         Line::new().s("baddrv: device write to ").s(what).s(" sent to ").h(at).s(if done { "" } else { " (device did not finish)" }).say();
-    }
-    if stale != 0 && stale != pa && (stale & 0xFFF) == 0 {
-        transfer(bar, EDU_BUF, stale, 64, true);
-        Line::new().s("baddrv: device write to the previous instance's freed buffer sent to ").h(stale).say();
     }
     // Interrupts: a plain message, and VT-d's own format, naming entry 15 of its table, which is that vector's.
     forge(bar, "plain", 0xFEE0_0000, FREE_VECTOR);
@@ -100,6 +100,11 @@ fn main() -> i32 {
     // BARs: edu has one memory BAR.
     check("mapping an empty BAR", drv::map_bar(5).is_none());
     check("mapping BAR 9", drv::map_bar(9).is_none());
+    // The stale address must be tested BEFORE any new DMA allocation, since the physical allocator may
+    // legitimately give the same page to this instance. The IOMMU must deny it until it is granted again.
+    let bar = drv::map_bar(0);
+    if dev.dma_confined { if let Some(bar) = bar { stale_attack(bar); } }
+
     // Mailboxes and the screen belong to other driver classes.
     let buf = drv::dma(1);
     if buf.is_none() { bad.set(bad.get() + 1); Line::new().s("baddrv: BAD its one DMA page was refused").say(); }
@@ -118,11 +123,12 @@ fn main() -> i32 {
     check("the physical address of kernel memory", matches!(drv::phys(0xFFFF_8000_0000_0000), 0 | u64::MAX));
 
     // The real grant still works: edu's identification register reads 0x010000ed.
-    let id = drv::map_bar(0).map(|b| unsafe { core::ptr::read_volatile(b as *const u32) });
+    let id = bar.map(|b| unsafe { core::ptr::read_volatile(b as *const u32) });
     // The device itself turns hostile (roadmap 7.1), only when the IOMMU confines it: without one these
     // writes would land in memory that is not ours.
-    let bar = drv::map_bar(0);
-    if dev.dma_confined { if let Some(bar) = bar { device_attacks(bar); } }
+    if dev.dma_confined {
+        if let (Some(bar), Some((va, pa))) = (bar, buf) { device_attacks(bar, va, pa); }
+    }
     else {
         // Harmless anywhere, and it shows that the attack works where nothing stops it.
         if let Some(bar) = bar { forge(bar, "plain", 0xFEE0_0000, FREE_VECTOR); }
