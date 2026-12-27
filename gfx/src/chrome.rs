@@ -315,6 +315,10 @@ fn bar_surface(cv: &mut Canvas) {
 }
 
 pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
+    bar_animated(cv, f, b, w, b.net.min(3) as f32);
+}
+
+pub fn bar_animated(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32, net_visual: f32) {
     bar_surface(cv);
     let x = BAR_PAD_X;
     let cy = BAR_H * 0.5;
@@ -333,7 +337,7 @@ pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
     rx -= 36.0;
     icons::battery(cv, rx - 22.0, cy - 6.0, 22.0, 12.0, 0.82, ON_GLASS, 0.95);
     rx -= 36.0;
-    icons::wifi_expressive(cv, rx - 16.0, cy - 7.0, 14.0, b.net.min(3) as f32, ON_GLASS, 0.95);
+    icons::wifi_expressive(cv, rx - 16.0, cy - 7.0, 14.0, net_visual.clamp(0.0, 3.0), ON_GLASS, 0.95);
     if let Some((on, used)) = b.desks {
         for i in 0..crate::desktop::desks::DESKS {
             let (x, y, w, h) = bar_desk(w, i);
