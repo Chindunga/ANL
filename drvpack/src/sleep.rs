@@ -18,9 +18,8 @@
 //!   then asks each contract driver to set its device up again and answer.
 //!
 //! Services go first on the way down and last on the way up; devices sit in between. A driver that does not
-//! answer in time is the kernel's to contain: one that missed the suspend is stopped before the sleep and
-//! started again after the wake; one that missed the resume is stopped and started again. Neither holds up
-//! the machine for longer than the deadline.
+//! answer in time is the kernel's to contain: a failed suspend round prevents S3, and the affected drivers
+//! are ended for supervised restart. A failed resume also ends the affected driver for restart.
 
 /// Drivers followed in one handshake.
 pub const MAX_DEVICES: usize = 32;
@@ -71,7 +70,7 @@ pub struct Entry { pub id: u32, pub answer: Answer, pub ms: u32 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Remedy {
     None,
-    /// Stop it now (no DMA during the sleep); start it again after the wake.
+    /// End it and let the supervisor restart it after the cancelled suspend has unwound.
     StopNowRestartAfterWake,
     /// Stop it and start it again.
     Restart,
@@ -136,6 +135,12 @@ impl Handshake {
     pub fn entries(&self) -> impl Iterator<Item = &Entry> { self.entries.iter().flatten() }
 
     pub fn entry(&self, id: u32) -> Option<&Entry> { self.entries().find(|e| e.id == id) }
+
+    /// Only a complete successful suspend round can authorize moving on to the platform's other safety gates.
+    /// An untracked, waiting, failed or late driver is never equivalent to a successful acknowledgement.
+    pub fn ready_to_suspend(&self) -> bool {
+        self.step == Step::Suspend && self.dropped == 0 && self.entries().all(|e| e.answer == Answer::Done)
+    }
 
     /// What to do about driver `id` once the round is closed.
     pub fn remedy(&self, id: u32) -> Remedy {
@@ -208,6 +213,27 @@ mod tests {
         h.gone(5);
         assert!(h.finished(1));
         assert_eq!(h.remedy(5), Remedy::StopNowRestartAfterWake);
+    }
+
+    #[test]
+    fn suspend_requires_all_acknowledgements_and_no_dropped_members() {
+        let mut h = Handshake::begin(Step::Suspend, 9, [1, 2], 0, 100);
+        assert!(!h.ready_to_suspend());
+        assert!(h.answer(1, 9, true, 50));
+        assert!(!h.ready_to_suspend());
+        assert!(h.answer(2, 9, true, 100));
+        assert!(h.ready_to_suspend());
+        let mut late = Handshake::begin(Step::Suspend, 10, [1], 0, 100);
+        late.close();
+        assert!(!late.ready_to_suspend());
+        let mut failed = Handshake::begin(Step::Suspend, 11, [1], 0, 100);
+        assert!(failed.answer(1, 11, false, 1));
+        assert!(!failed.ready_to_suspend());
+        let mut full = Handshake::begin(Step::Suspend, 12, 1..=(MAX_DEVICES as u32 + 1), 0, 100);
+        for id in 1..=MAX_DEVICES as u32 { assert!(full.answer(id, 12, true, 100)); }
+        assert!(!full.ready_to_suspend());
+        assert!(Handshake::begin(Step::Suspend, 13, [], 0, 100).ready_to_suspend());
+        assert!(!Handshake::begin(Step::Resume, 14, [], 0, 100).ready_to_suspend());
     }
 
     #[test]

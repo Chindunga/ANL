@@ -1403,9 +1403,9 @@ fn pm_members() -> (Vec<(u32, String, (u8, u8, u8))>, usize) {
     (with, without)
 }
 
-/// Asks every contract driver to take `step`, waits for the answers (at most `timeout_ms`) and contains the
-/// drivers that did not answer: they are ended, and the driver supervisor starts them again (on its next pass,
-/// which comes after the wake when this is a suspend). Returns the closed round and the log lines.
+/// Asks every contract driver to take `step`, waits for the answers (at most `timeout_ms`) and requests
+/// termination of the drivers that did not answer. Their grant/DMA cleanup and restart are done by the
+/// driver supervisor; marking a task dead is not a confirmation that its device stopped.
 pub fn pm_round(step: Step, timeout_ms: u64) -> (Handshake, Vec<String>) {
     use aurora_drvpack::life::Life;
     let (members, without) = pm_members();
@@ -1447,9 +1447,9 @@ pub fn pm_round(step: Step, timeout_ms: u64) -> (Handshake, Vec<String>) {
                 crate::devlife::set(*bdf, if step == Step::Suspend { Life::Suspended } else { Life::Active }, name);
                 log.push(format!("[ ok ] power: {} (pid {}) answered the {} in {} ms", name, pid, step.name(), e.ms));
             }
-            r => {
+            _ => {
                 let what = if e.answer == aurora_drvpack::sleep::Answer::Failed { "reported that its device failed the" } else { "did not answer the" };
-                let then = if r == Remedy::StopNowRestartAfterWake { "stopped; it starts again after the wake" } else { "stopped; it starts again now" };
+                let then = "termination requested; restart by the driver supervisor";
                 log.push(format!("[fail] power: {} (pid {}) {} {} within {} ms; {}", name, pid, what, step.name(), timeout_ms, then));
                 let _ = proc::end(*pid, 0, true);
                 let mut pm = PM.lock();
@@ -1461,8 +1461,24 @@ pub fn pm_round(step: Step, timeout_ms: u64) -> (Handshake, Vec<String>) {
     }
     let (ok, failed, late, slowest) = h.summary();
     log.push(format!("[{}] power: drivers {}: {} of {} answered in time (slowest {} ms), {} failed, {} late; {} without the power contract",
-        if failed + late == 0 { " ok " } else { "warn" }, step.name(), ok, ok + failed + late, slowest, failed, late, without));
+        if failed + late + h.dropped == 0 { " ok " } else { "warn" }, step.name(), ok, ok + failed + late, slowest, failed, late, without));
+    if h.dropped != 0 { log.push(format!("[warn] power: {} driver(s) untracked in the {} round", h.dropped, step.name())); }
     (h, log)
+}
+
+/// The final device-side preflight before parking APs. A closed power round is only a
+/// protocol result; ending a task is asynchronous and an outstanding DMA quarantine
+/// means that bus mastering or IOMMU denial was not confirmed.
+pub fn suspend_barrier(h: &Handshake) -> Result<(), &'static str> {
+    if !h.ready_to_suspend() { return Err("driver suspend handshake incomplete"); }
+    if h.entries().any(|e| !proc::alive(e.id)) { return Err("driver exit pending cleanup"); }
+    let pids: Vec<u32> = without_interrupts(|| GRANTS.lock().iter()
+        .filter(|g| g.probe_base.is_none() && !g.ps2 && !g.chr).map(|g| g.pid).collect());
+    if pids.into_iter().any(|pid| !proc::alive(pid)) { return Err("driver exit pending cleanup"); }
+    if !retry_blocks() || crate::faultinj::fail(crate::faultinj::Point::SleepDma) {
+        return Err("DMA containment unconfirmed");
+    }
+    Ok(())
 }
 
 /// Whether the driver of the device at `bdf` took the power contract (for powerd's device tree).

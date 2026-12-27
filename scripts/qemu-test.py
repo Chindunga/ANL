@@ -3186,6 +3186,33 @@ def driver_recovery_smoke():
         n = q.mark(); q.type("kselftest fault off")
         require(r"kselftest: fault: all points off", n, 20)
         q.run("read ~/before-recovery.txt", r"out: [^\n]*preserved")
+        # A missing driver-side DMA containment result likewise prevents ACPI S3.
+        n = q.mark(); q.type("kselftest fault sleepdma 1 1")
+        require(r"kselftest: fault: sleepdma fails every 1", n, 20)
+        n = q.mark(); q.run("power sleep 5")
+        require(r"power: sleep cancelled: DMA containment unconfirmed", n, 60)
+        require(r"power: state quiescing -> resuming", n, 20)
+        require(r"power: state resuming -> running", n, 20)
+        if re.search(r"power: going to sleep|power: state quiescing -> suspended", log()[n:]):
+            failures.append("driver-recovery: unresolved DMA containment did not prevent sleep")
+        n = q.mark(); q.type("kselftest fault off")
+        require(r"kselftest: fault: all points off", n, 20)
+        # The network driver does not receive the suspend request. The round fails closed,
+        # then the device is recovered by the existing supervisor without spending HDA's restart budget.
+        n = q.mark(); q.type("kselftest fault pmlate 1 1 e1000")
+        require(r"kselftest: fault: pmlate fails every 1", n, 20)
+        n = q.mark(); q.run("power sleep 5")
+        old_nic = require(r"power: suspend request to e1000 \(pid (\d+)\) dropped on purpose", n, 60).group(1)
+        require(r"power: sleep cancelled: driver suspend handshake incomplete", n, 60)
+        require(r"power: state quiescing -> resuming", n, 20)
+        require(r"power: state resuming -> running", n, 20)
+        if re.search(r"power: going to sleep|power: state quiescing -> suspended", log()[n:]):
+            failures.append("driver-recovery: incomplete driver suspend handshake did not prevent sleep")
+        require(r"drivers: e1000 \(pid " + old_nic + r"\) ended; restarted as pid \d+", n, 90)
+        require(r"lifecycle: \S+ e1000: assigned -> active", n, 90)
+        n = q.mark(); q.type("kselftest fault off")
+        require(r"kselftest: fault: all points off", n, 20)
+        q.run("read ~/before-recovery.txt", r"out: [^\n]*preserved")
         # Force cancellation after the drivers suspended, while APs are waiting for a park decision.
         n = q.mark(); q.type("kselftest fault sleeppark 1 1")
         require(r"kselftest: fault: sleeppark fails every 1", n, 20)
@@ -4609,12 +4636,12 @@ def acpi_events_smoke():
         n = q.mark(); q.type("kselftest fault pmlate 1 1 hda"); require(r"kselftest: fault: pmlate fails every 1 call\(s\), 1 time\(s\), for hda only", n, 20)
         n = q.mark(); q.run("power check", r"out: [^\n]*checking the drivers")
         require(r"\[warn\] power: suspend request to hda \(pid \d+\) dropped on purpose", n, 20)
-        require(r"\[fail\] power: hda \(pid \d+\) did not answer the suspend within 3000 ms; stopped; it starts again after the wake", n, 20)
+        require(r"\[fail\] power: hda \(pid \d+\) did not answer the suspend within 3000 ms; termination requested; restart by the driver supervisor", n, 20)
         require(r"\[warn\] power: drivers suspend: \d+ of \d+ answered in time \(slowest \d+ ms\), 0 failed, 1 late", n, 20)
         require(r"\[ ok \] power: drivers resume: (\d+) of \1 answered in time", n, 20)
         require(r"drivers: hda \(pid \d+\) ended; restarted as pid \d+", n, 30)
         n2 = q.mark(); q.type("kselftest fault off"); require(r"kselftest: fault: all points off", n2, 20)
-        n = q.mark(); q.run("power status", r"out: [^\n]*cycle    check: suspend \d+/\d+ in \d+ ms \(0 failed, 1 late: contained\)")
+        n = q.mark(); q.run("power status", r"out: [^\n]*cycle    check: suspend \d+/\d+ in \d+ ms \(0 failed, 1 late: restart requested\)")
         # The power button: QEMU raises PWRBTN_STS; the kernel asks initd to stop every unit, then powers off.
         n = q.mark(); q.mon("system_powerdown", 0.5)
         for pat in [r"acpi: power button pressed; shutting down in order", r"power off: asking initd \(pid \d+\) to stop every service first",

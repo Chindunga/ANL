@@ -119,7 +119,7 @@ fn remember(line: String) {
 fn round_text(h: &aurora_drvpack::sleep::Handshake) -> String {
     let (ok, failed, late, slowest) = h.summary();
     format!("{} {}/{} in {} ms{}", h.step.name(), ok, ok + failed + late, slowest,
-        if failed + late > 0 { format!(" ({} failed, {} late: contained)", failed, late) } else { String::new() })
+        if failed + late > 0 { format!(" ({} failed, {} late: restart requested)", failed, late) } else { String::new() })
 }
 
 /// `power check`: asks for a driver suspend and resume without sleeping (run by the main loop).
@@ -276,6 +276,14 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     enter(Phase::Quiescing);
     let (down, down_log) = crate::udrv::pm_round(Step::Suspend, SUSPEND_MS);
     for l in &down_log { serial::write_line(l); }
+    if let Err(why) = crate::udrv::suspend_barrier(&down) {
+        enter(Phase::Resuming);
+        let (up, up_log) = crate::udrv::pm_round(Step::Resume, RESUME_MS);
+        for l in &up_log { serial::write_line(l); }
+        remember(format!("S3 refused: {}; {}, {}", why, round_text(&down), round_text(&up)));
+        enter(Phase::Running);
+        return say(format!("[fail] power: sleep cancelled: {}", why));
+    }
     if !crate::proc::park_aps() {
         // The rendezvous was cancelled; all APs keep their original stacks and tasks.
         // No ACPI registers were written and no controller lost power.
