@@ -172,7 +172,8 @@ chipset's own does, without powerd. For the sleep button, the chipset's own too,
   acpi     summary 1 battery, 1 AC adapter, 1 lid, 1 fan, 1 thermal zone, 1 button
 ```
 
-The battery's model, serial number and OEM strings are never printed. The readings are refreshed every
+The bar shows how full the battery is and whether it is being charged (of several, the one with the least); a machine without one
+has no battery there. The battery's model, serial number and OEM strings are never printed. The readings are refreshed every
 30 s and right after a wake. With them acpid prints one telemetry record per device (`acpid: tele ...`, the
 `Telemetry` layout in `abi/poweripc.rs`) and a counted end record. The kernel validates the set and passes it to
 `powerd`, which decides:

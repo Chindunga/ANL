@@ -342,6 +342,8 @@ impl Host for Kernel {
         }
         Ok(String::from(keyboard::layout().name()))
     }
+    fn volume(&self) -> Option<(u8, bool)> { self.hw.hda.as_ref().and_then(|h| h.volume()) }
+    fn set_volume(&mut self, percent: u8, muted: bool) { if let Some(h) = self.hw.hda.as_mut() { h.set_volume(percent, muted); } }
     fn key_repeat(&mut self, pace: u8) -> Result<(), String> { keyboard::set_repeat(pace); Ok(()) }
     fn locale(&mut self, tag: Option<&str>) -> Result<String, String> {
         if let Some(t) = tag {

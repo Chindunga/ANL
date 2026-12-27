@@ -61,7 +61,9 @@ pub fn ascii(b: &[u8]) -> String {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Role { Keyboard, Mouse, Storage, Printer, Other }
+pub enum Role { Keyboard, Mouse, Storage, Printer, Other,
+    /// Only of a report: keys for the sound (`sysabi::usb::ROLE_MEDIA`), of an interface that is read as a mouse's.
+    Media }
 
 /// The driver's own match for an interface (used at boot, and when devd does not run or answer).
 pub fn local_role(cls: u8, sub: u8, proto: u8) -> Role {
@@ -142,7 +144,7 @@ impl Boxes {
     /// One report (`Bus::poll`) into the input ring (the oldest is overwritten when the kernel is behind).
     pub fn report(&self, role: Role, r: &[u8; 8]) {
         use sysabi::usb::*;
-        let role = match role { Role::Keyboard => ROLE_KEYBOARD, Role::Mouse => ROLE_MOUSE, _ => return };
+        let role = match role { Role::Keyboard => ROLE_KEYBOARD, Role::Mouse => ROLE_MOUSE, Role::Media => ROLE_MEDIA, _ => return };
         let head = rd32(self.usb + O_EV_HEAD as u64);
         let e = self.usb + (EV_AT + (head as usize % EV_SLOTS) * EV_BYTES) as u64;
         wr8(e, role); wr8(e + 1, 8);

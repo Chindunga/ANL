@@ -25,6 +25,7 @@ fuzz_target!(|data: &[u8]| {
         4 => {
             let Some((&n, d)) = d.split_first() else { return };
             let (desc, report) = d.split_at((n as usize * 2).min(d.len()));
+            if let Some(m) = pointer::Media::parse(desc, 64) { assert!(m.read(report, 0) < 16); assert_eq!(m.read(&[], 5), 5); }
             let Some(l) = pointer::Layout::parse(desc) else { return };
             if let Some(m) = l.read(report) {
                 assert!(m.absolute == l.absolute() && (!m.absolute || m.x >= 0 && m.y >= 0) && (l.wheel() || m.wheel == 0));

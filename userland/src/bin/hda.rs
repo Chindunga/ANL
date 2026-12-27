@@ -7,7 +7,9 @@
 //! * Controller reset, CORB/RIRB verb transport, codec discovery (STATESTS).
 //! * Codec walk: the audio function group, its output converters (DACs) and pin complexes; a DAC is
 //!   chosen that a speaker / line-out / headphone pin can reach (directly or through one mixer or
-//!   selector), and that path is powered (D0), unmuted at 0 dB and the pin's output enabled (+EAPD).
+//!   selector), and that path is powered (D0), unmuted and the pin's output enabled (+EAPD).
+//! * The volume: the amplifier of that path with the widest range below 0 dB takes it (`amp.rs`), the others stay at 0 dB.
+//!   A driver that starts anew finds it in the mailbox, so nothing is louder than before for a moment.
 //! * One output stream: 48 kHz, 16-bit stereo PCM from the cyclic ring in the mailbox
 //!   (`sysabi::snd`), described by a buffer descriptor list of 4 KiB pages. The kernel writes the sound;
 //!   the controller stores its play position in the mailbox (DMA position buffer), which is the clock
@@ -17,7 +19,7 @@
 //!   line-in pin reaches (directly or through one selector or mixer), into the capture ring of the mailbox.
 //!   The controller stores its position in the same position buffer, so the kernel knows how much is new.
 //!
-//! The driver serves start, pause, stop, capture start and stop, and codec-id commands. When the kernel raises the epoch (after
+//! The driver serves start, pause, stop, volume, capture start and stop, and codec-id commands. When the kernel raises the epoch (after
 //! wake from sleep or from D3hot) it sets the controller and codec up again. Polled; no interrupts.
 #![no_std]
 #![no_main]
@@ -26,6 +28,9 @@ use aurora_userland::*;
 use core::fmt::Write;
 use core::sync::atomic::{fence, Ordering::SeqCst};
 use sysabi::snd::*;
+#[path = "../amp.rs"]
+mod amp;
+use amp::Amp;
 entry!(main);
 
 const GCAP: u64 = 0x00;
@@ -49,6 +54,8 @@ const RIRBSIZE: u64 = 0x5E;
 const STREAM: u32 = 1;
 /// Stream tag of the capture stream (tags are per direction, but distinct ones are clearer in a trace).
 const STREAM_IN: u32 = 2;
+/// Pin control: output on, with the headphone amplifier.
+const PIN_OUT: u32 = 0x40 | 0x80;
 /// 48 kHz base, x1, /1, 16 bits, 2 channels.
 const FMT_48K_S16_STEREO: u16 = 0x0011;
 
@@ -86,6 +93,8 @@ struct Hda {
     corb_n: u16, rirb_rp: u16,
     iss: u64, oss: u64,
     codec: u8, vendor: u32, dac: u8, pin: u8, pin_kind: u32,
+    /// The path's output amplifiers by their nodes, which of them the volume is set with, and the volume they have.
+    amps: [Option<(u8, Amp)>; 3], loud: Option<usize>, volume: u32,
     /// Mailbox (address here and for the device).
     mb: u64, mb_p: u64,
     log: Log,
@@ -173,16 +182,39 @@ impl Hda {
         got
     }
 
-    fn unmute_out(&mut self, nid: u8) {
-        let caps = self.param(nid, 0x09);
-        if caps & (1 << 2) == 0 { return; } // no output amplifier
-        let amp = { let a = self.param(nid, 0x12); if a == 0 { self.param(1, 0x12) } else { a } };
-        let gain = amp & 0x7F; // the 0 dB step
-        let _ = self.verb(nid, 0x3 << 16 | 0xB000 | gain); // output, left+right, unmuted
+    /// The output amplifiers of `path` (0: no node), and the volume on them.
+    fn setup_amps(&mut self, path: [u8; 3]) {
+        for (k, nid) in path.into_iter().enumerate() {
+            self.amps[k] = None;
+            if nid == 0 || self.param(nid, 0x09) & (1 << 2) == 0 { continue; }
+            let caps = { let a = self.param(nid, 0x12); if a == 0 { self.param(1, 0x12) } else { a } };
+            self.amps[k] = Some((nid, Amp::parse(caps)));
+        }
+        let range = |k: usize| self.amps[k].map_or(0, |a| a.1.range());
+        self.loud = (0..3).rev().max_by_key(|&k| range(k)).filter(|&k| range(k) > 0);
+        self.set_volume();
+        if let Some((nid, a)) = self.loud.and_then(|k| self.amps[k]) { let _ = writeln!(self.log, "volume: {} steps at node {}", a.steps(), nid); }
+    }
+
+    /// Sets every amplifier of the path by the mailbox's volume.
+    fn set_volume(&mut self) {
+        self.volume = rd32(self.mb + O_VOLUME as u64);
+        let percent = self.volume & 0xFF;
+        let off = self.volume & MUTED != 0 || percent == 0;
+        for (k, a) in self.amps.into_iter().enumerate() {
+            let Some((nid, a)) = a else { continue };
+            let step = if self.loud == Some(k) { if off && !a.mutes { 0 } else { a.step(percent) } } else { a.step(100) };
+            let _ = self.verb(nid, 0x3 << 16 | 0xB000 | ((off && a.mutes) as u32) << 7 | step); // output, left+right
+        }
+        // Where no amplifier has a mute of its own the pin is turned off.
+        if self.pin != 0 && !self.amps.iter().flatten().any(|a| a.1.mutes) {
+            let _ = self.verb(self.pin, 0x707 << 8 | if off { 0 } else { PIN_OUT });
+        }
     }
 
     fn setup_codec(&mut self) {
         self.dac = 0; self.pin = 0; self.pin_kind = PIN_NONE;
+        (self.amps, self.loud) = ([None; 3], None);
         self.vendor = self.param(0, 0x00);
         let sub = self.param(0, 0x04);
         let (start, count) = (((sub >> 16) & 0xFF) as u8, (sub & 0xFF) as u8);
@@ -239,10 +271,9 @@ impl Hda {
             self.pin_kind = match dev { 1 => PIN_SPEAKER, 2 => PIN_HEADPHONES, 0 => PIN_LINE_OUT, _ => PIN_OUTPUT };
             for n in [Some(dac), Some(pin), via].into_iter().flatten() {
                 let _ = self.verb(n, 0x705 << 8); // D0
-                self.unmute_out(n);
             }
             if let Some(m) = via { let _ = self.verb(m, 0x3 << 16 | 0x7000); } // mixer inputs unmuted (all, 0 dB index 0)
-            let _ = self.verb(pin, 0x707 << 8 | 0x40 | 0x80); // pin out enable (+headphone amp)
+            let _ = self.verb(pin, 0x707 << 8 | PIN_OUT);
             let _ = self.verb(pin, 0x70C << 8 | 0x02); // EAPD on
             let _ = self.verb(dac, 0x706 << 8 | STREAM << 4); // stream 1, channel 0
             let _ = self.verb(dac, 0x2 << 16 | FMT_48K_S16_STEREO as u32);
@@ -251,6 +282,7 @@ impl Hda {
             let _ = write!(self.log, "codec {} ({:04x}:{:04x}): DAC node {} -> {} pin node {}", codec, vendor >> 16, vendor & 0xFFFF, dac, kind, pin);
             if let Some(m) = via { let _ = write!(self.log, " via node {}", m); }
             let _ = writeln!(self.log);
+            self.setup_amps([dac, via.unwrap_or(0), pin]);
             return;
         }
         // No pin found: drive the first DAC anyway (some virtual codecs need no pin).
@@ -258,11 +290,11 @@ impl Hda {
             self.dac = dac;
             self.pin_kind = PIN_OUTPUT;
             let _ = self.verb(dac, 0x705 << 8);
-            self.unmute_out(dac);
             let _ = self.verb(dac, 0x706 << 8 | STREAM << 4);
             let _ = self.verb(dac, 0x2 << 16 | FMT_48K_S16_STEREO as u32);
             let (codec, vendor) = (self.codec, self.vendor);
             let _ = writeln!(self.log, "codec {} ({:04x}:{:04x}): DAC node {}, no output pin", codec, vendor >> 16, vendor & 0xFFFF, dac);
+            self.setup_amps([dac, 0, 0]);
         } else {
             let _ = writeln!(self.log, "codec has no output converter");
         }
@@ -429,7 +461,11 @@ impl Hda {
         wr32(m(O_LOG_LEN), self.log.len as u32);
         wr32(m(O_CAP_PIN), if self.adc != 0 { self.cap_kind } else { CAP_NONE });
         wr32(m(O_CAP_STREAM), 0);
+        wr32(m(O_STEPS), self.loud.and_then(|k| self.amps[k]).map_or(0, |a| a.1.steps()));
     }
+
+    /// The kernel may have set another volume while the codec was set up, when it could not tell this driver.
+    fn catch_up(&mut self) { if self.dac != 0 && rd32(self.mb + O_VOLUME as u64) != self.volume { self.set_volume(); } }
 
     fn serve(&mut self, op: u32) -> (u32, u32) {
         let sd = self.sd();
@@ -459,6 +495,7 @@ impl Hda {
                 wr8(csd, rd8(csd) & !2);
                 (if wait(20, || rd8(csd) & 2 == 0) { ST_OK } else { ST_IO }, 0)
             }
+            OP_VOLUME if self.dac != 0 => { self.set_volume(); (ST_OK, 0) }
             OP_CODEC_ID => match self.verb(0, 0xF00 << 8) { Some(id) => (ST_OK, id), None => (ST_IO, 0) },
             _ => (ST_INVALID, 0),
         }
@@ -474,7 +511,7 @@ fn main() -> i32 {
     if !drv::snd_register(mb) { return 4; }
     if rd32(mb + O_MAGIC as u64) != MAGIC { return 4; }
     let mut h = Hda { base, corb, rirb, bdl, cap_bdl, adc: 0, in_pin: 0, cap_kind: CAP_NONE, corb_n: 256, rirb_rp: 0, iss: 0, oss: 0,
-        codec: 0, vendor: 0, dac: 0, pin: 0, pin_kind: PIN_NONE, mb, mb_p, log: Log { at: mb + LOG_AT as u64, len: 0 } };
+        codec: 0, vendor: 0, dac: 0, pin: 0, pin_kind: PIN_NONE, amps: [None; 3], loud: None, volume: 0, mb, mb_p, log: Log { at: mb + LOG_AT as u64, len: 0 } };
     let m = |o: usize| mb + o as u64;
     let up = h.init();
     h.publish();
@@ -484,6 +521,8 @@ fn main() -> i32 {
     // Ready even with no output: the kernel learns that from `PIN` and reports it.
     let _ = up;
     wr32(m(O_READY), 1);
+    fence(SeqCst);
+    h.catch_up();
     let (mut idle, mut loops) = (0u32, 0u32);
     drv::pm_take();
     loop {
@@ -498,6 +537,8 @@ fn main() -> i32 {
             wr32(m(O_ACK), e);
             fence(SeqCst);
             wr32(m(O_READY), 1);
+            fence(SeqCst);
+            h.catch_up();
             if let Some(s) = pm { drv::pm_answer(s, true); }
         }
         let seq = rd32(m(O_SEQ));

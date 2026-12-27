@@ -5,7 +5,8 @@
 //! * it writes 48 kHz 16-bit stereo sound into the cyclic PCM ring the device plays from;
 //! * it reads the play position the controller itself stores in the mailbox (its DMA position buffer),
 //!   which is the master clock for media playback (`played()` counts frames the device has consumed);
-//! * it posts start, pause, stop and codec-id commands one at a time and waits a short while for them.
+//! * it posts start, pause, stop, volume and codec-id commands one at a time and waits a short while for them;
+//! * it keeps the volume, so that a driver that starts anew finds it in the mailbox.
 //!
 //! The driver is not trusted: offsets are fixed, the stream index and log are checked, and a driver that
 //! ends or stops answering leaves the kernel with no sound rather than a stall. When the driver is
@@ -15,7 +16,7 @@ use crate::proc::sysabi::snd::*;
 use alloc::string::String;
 use alloc::vec::Vec;
 use crate::soundring::Place;
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicU32, Ordering};
 
 /// Bytes in the ring (128 pages = 512 KiB = 2.7 s at 48 kHz stereo 16-bit), so a slow frame never starves the card.
 pub const BUF_BYTES: usize = RING_BYTES;
@@ -26,6 +27,10 @@ pub const CARD_PAGES: usize = PAGES - 1;
 const COMMAND_TICKS: u64 = 100;
 
 use crate::drivers::mmio::{self, rd32, wr32};
+
+/// How loud the output is, as `O_VOLUME` has it.
+static VOLUME: AtomicU32 = AtomicU32::new(100);
+pub fn volume_word() -> u32 { VOLUME.load(Ordering::Relaxed) }
 
 /// The driver reported it is serving (set up, or found nothing to set up).
 pub fn ready() -> bool { crate::udrv::snd_with(|b, _| rd32(b, O_MAGIC) == MAGIC && rd32(b, O_READY) == 1).unwrap_or(false) }
@@ -40,6 +45,8 @@ pub struct Hda {
     /// The driver's setup log (taken by whoever reports it).
     pub log: Vec<String>,
     running: bool,
+    /// The output's volume can be set.
+    steps: bool,
     /// What was written into the ring and what the card has played of it.
     place: Place,
     /// The capture input (`CAP_*`) and its stream's slot in the position buffer.
@@ -54,7 +61,7 @@ impl Hda {
     /// After the driver reported ready.
     pub fn discover() -> Option<Hda> {
         let pid = crate::udrv::snd_with(|_, pid| pid)?;
-        let mut h = Hda { pid, stream: 0, output: false, codec: 0, pin_kind: "none", log: Vec::new(), running: false,
+        let mut h = Hda { pid, stream: 0, output: false, codec: 0, pin_kind: "none", log: Vec::new(), running: false, steps: false,
             place: Place::new(PAGES), cap: CAP_NONE, cap_stream: 0, capturing: false, cap_pos: 0 };
         h.refresh();
         Some(h)
@@ -68,9 +75,9 @@ impl Hda {
             let len = (rd32(b, O_LOG_LEN) as usize).min(LOG_BYTES);
             let text: String = mmio::bytes(b, LOG_AT, len).into_iter()
                 .map(|c| if c == b'\n' || (0x20..0x7F).contains(&c) { c as char } else { '?' }).collect();
-            (pid, pin, stream, rd32(b, O_CODEC), text, rd32(b, O_CAP_PIN), rd32(b, O_CAP_STREAM) as usize)
+            (pid, pin, stream, rd32(b, O_CODEC), text, rd32(b, O_CAP_PIN), rd32(b, O_CAP_STREAM) as usize, rd32(b, O_STEPS) != 0)
         });
-        let Some((pid, pin, stream, codec, text, cap, cap_stream)) = got else { self.output = false; return };
+        let Some((pid, pin, stream, codec, text, cap, cap_stream, steps)) = got else { self.output = false; return };
         self.cap = if cap_stream < MAX_STREAMS && cap <= CAP_INPUT { cap } else { CAP_NONE };
         self.cap_stream = cap_stream;
         self.capturing = false;
@@ -82,7 +89,22 @@ impl Hda {
         self.pin_kind = match pin { PIN_SPEAKER => "speaker", PIN_HEADPHONES => "headphones", PIN_LINE_OUT => "line out", PIN_OUTPUT => "output", _ => "none" };
         self.log = text.lines().filter(|l| !l.is_empty()).take(16).map(|l| String::from(&l[..l.len().min(160)])).collect();
         self.running = false;
+        self.steps = steps;
         self.place.rewind();
+    }
+
+    /// The volume in percent and whether the sound is off. `None`: nothing plays here, or its volume cannot be set.
+    pub fn volume(&self) -> Option<(u8, bool)> {
+        let v = volume_word();
+        (self.output && self.steps).then_some(((v & 0xFF) as u8, v & MUTED != 0))
+    }
+    /// Sets it. A card that is suspended, or a driver that is starting, sets it once it is up again.
+    pub fn set_volume(&mut self, percent: u8, muted: bool) {
+        let v = percent.min(100) as u32 | if muted { MUTED } else { 0 };
+        if VOLUME.swap(v, Ordering::SeqCst) == v { return; }
+        crate::udrv::snd_with(|b, _| wr32(b, O_VOLUME, v));
+        fence(Ordering::SeqCst);
+        if self.output && !crate::runtime_pm::hda_asleep() { let _ = self.command(OP_VOLUME); }
     }
 
     /// Notices a restarted driver: its ring is new and silent.

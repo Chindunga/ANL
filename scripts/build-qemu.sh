@@ -23,7 +23,7 @@ patches="$(cd "$(dirname "$0")/qemu-patches" && pwd)"
 if [ -x "$PREFIX/bin/qemu-system-x86_64" ] && "$PREFIX/bin/qemu-system-x86_64" --version | grep -q "version $QEMU_VERSION" \
    && "$PREFIX/bin/qemu-system-x86_64" -device help | grep -q virtio-gpu-gl-pci \
    && "$PREFIX/bin/qemu-system-x86_64" -device help | grep -q aurora-ec \
-   && "$PREFIX/bin/qemu-system-x86_64" -device help | grep -q aurora-usb-receiver \
+   && "$PREFIX/bin/qemu-system-x86_64" -device help | grep -q "aurora-usb-receiver.*volume" \
    && "$PREFIX/bin/qemu-system-x86_64" -device usb-storage,help | grep -q aurora-fault-every; then
   echo "QEMU $QEMU_VERSION (with virgl, aurora-ec, the failing USB stick and the receiver) already in $PREFIX"; exit 0
 fi

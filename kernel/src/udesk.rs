@@ -71,7 +71,8 @@ pub struct Remote {
     fresh: bool,
     pub cursor: (i32, i32),
     pub zoom: u32,
-    zoom_chosen: bool,
+    /// The factor, and the volume, were chosen where they could not be kept yet.
+    chosen: (bool, bool),
     pub view: (i32, i32),
     pub locked: bool,
     last_input: u64,
@@ -107,7 +108,7 @@ impl Remote {
         // meanwhile, and the application processors stay free for programs (a video decoder above all).
         if smp::online() > 1 { proc::set_pin(pid, 0); }
         proc::release(pid);
-        let mut r = Remote { pid, ctl: 0, seq: 0, served: 0, pic_cap: 0, back: Canvas::new(1, 1, Default::default()), fresh: true, cursor: ((w / 2) as i32, (h / 2) as i32), zoom: 1, zoom_chosen: false, view: (0, 0),
+        let mut r = Remote { pid, ctl: 0, seq: 0, served: 0, pic_cap: 0, back: Canvas::new(1, 1, Default::default()), fresh: true, cursor: ((w / 2) as i32, (h / 2) as i32), zoom: 1, chosen: (false, false), view: (0, 0),
             locked: false, last_input: 0, ticked: 0, slot: 0, wake: 0, ask: 0, status: String::new(), trace: Vec::new(), media_requests: Vec::new(), surface_events: Vec::new(),
             layer: None, layer_addr: 0 };
         proc::kernel_send(pid, &[ipc::MSG_HELLO]);
@@ -227,7 +228,7 @@ impl Remote {
     fn note(&mut self, o: &Outcome, c: &Ctl) {
         self.cursor = o.cursor;
         self.zoom = o.zoom;
-        self.zoom_chosen = o.zoom_chosen;
+        self.chosen = o.chosen;
         self.view = o.view;
         self.locked = o.locked;
         self.last_input = o.last_input;
@@ -280,12 +281,17 @@ impl Remote {
 #[derive(Clone, Copy)]
 pub struct Picture { pub pid: u32, pub addr: u64, pub w: usize, pub h: usize }
 
+/// A desktop was started since this was last asked: it knows nothing yet of what the kernel says only when it changes.
+pub fn started_anew() -> bool { ANEW.swap(false, Ordering::Relaxed) }
+static ANEW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// The desktop the event loop draws through.
 pub enum Screen { Local(Box<Desktop>), Remote(Remote, u32) }
 
 impl Screen {
     /// The desktop in `desktopd`, or in the kernel if that cannot start.
     pub fn new(w: usize, h: usize, fonts: impl Fn() -> Fonts, p: &mut dyn Provider, boot_log: Vec<String>, clock: String) -> Screen {
+        ANEW.store(true, Ordering::Relaxed);
         match Remote::start(w, h, p, boot_log.clone(), clock.clone()) {
             Ok(r) => Screen::Remote(r, 0),
             Err(e) => {
@@ -301,11 +307,12 @@ impl Screen {
         let Screen::Remote(r, restarts) = self else { return None };
         if let Some(o) = r.cmd(cmd, p) { return Some(o); }
         // The picture spans an extended display too; the new desktop is made at the primary output's size.
-        let (w, h, cursor, zoom) = (r.back.w.saturating_sub(crate::video::ext_w()).max(1), r.back.h.max(1), r.cursor, (r.zoom, r.zoom_chosen));
+        let (w, h, cursor, zoom) = (r.back.w.saturating_sub(crate::video::ext_w()).max(1), r.back.h.max(1), r.cursor, (r.zoom, r.chosen));
         let n = *restarts + 1;
         r.kill();
         serial::write_line(&format!("[warn] desktop: desktopd ended or stopped answering; {}", if n <= RESTARTS { "starting another (screen locked)" } else { "the desktop now runs in the kernel" }));
         let clock = String::new();
+        ANEW.store(true, Ordering::Relaxed);
         let mut next = if n <= RESTARTS {
             match Remote::start(w, h, p, Vec::new(), clock.clone()) { Ok(nr) => Screen::Remote(nr, n), Err(_) => Screen::Local(Box::new(Desktop::new(w, h, fonts(), p, Vec::new(), clock))) }
         } else { Screen::Local(Box::new(Desktop::new(w, h, fonts(), p, Vec::new(), clock))) };
@@ -356,6 +363,9 @@ impl Screen {
     pub fn set_net(&mut self, s: u8, p: &mut dyn Provider) {
         match self { Screen::Local(d) => d.set_net(s), _ => { self.go(Cmd::NetState(s), p); } }
     }
+    pub fn set_machine(&mut self, m: aurora_gfx::provider::Machine, p: &mut dyn Provider) {
+        match self { Screen::Local(d) => d.set_machine(m), _ => { self.go(Cmd::Machine(m), p); } }
+    }
     pub fn files_changed(&mut self, p: &mut dyn Provider) {
         match self { Screen::Local(d) => d.files_changed(), _ => { self.go(Cmd::FilesChanged, p); } }
     }
@@ -383,7 +393,7 @@ impl Screen {
         }
     }
     /// Pointer and magnifier from the desktop this one replaces, and the extended display it showed on.
-    pub fn carry(&mut self, cursor: (i32, i32), (zoom, chosen): (u32, bool), p: &mut dyn Provider) {
+    pub fn carry(&mut self, cursor: (i32, i32), (zoom, chosen): (u32, (bool, bool)), p: &mut dyn Provider) {
         self.set_outputs(&crate::video::desk_list(), p);
         match self { Screen::Local(d) => d.carry(cursor, zoom, chosen), _ => { self.go(Cmd::Carry { cursor, zoom, chosen }, p); } }
     }
@@ -524,7 +534,7 @@ impl Screen {
     }
     pub fn zoom(&self) -> u32 { match self { Screen::Local(d) => d.zoom, Screen::Remote(r, _) => r.zoom } }
     /// The magnifier for the desktop after this one: the factor, and whether it was chosen on the sign-in screen.
-    pub fn zoomed(&self) -> (u32, bool) { match self { Screen::Local(d) => (d.zoom, d.zoom_chosen()), Screen::Remote(r, _) => (r.zoom, r.zoom_chosen) } }
+    pub fn zoomed(&self) -> (u32, (bool, bool)) { match self { Screen::Local(d) => (d.zoom, (d.zoom_chosen(), d.volume_chosen())), Screen::Remote(r, _) => (r.zoom, r.chosen) } }
     /// Top left corner of the part of the screen the magnifier shows.
     pub fn view(&self) -> (i32, i32) { match self { Screen::Local(d) => d.view(), Screen::Remote(r, _) => r.view } }
     pub fn take_trace(&mut self) -> Vec<String> {

@@ -86,6 +86,11 @@ pub struct MediaInfo {
     pub dur_ms: u64,
 }
 
+/// What the bar shows of the machine (`Cmd::Machine`): how loud it is, in percent, and whether the sound is off (`None`: nothing
+/// here has a volume); what its battery has, in percent, and whether that is being charged (`None`: there is none).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Machine { pub volume: Option<(u8, bool)>, pub battery: Option<(u8, bool)> }
+
 /// Player buttons and keys, handed to the kernel (see `Desktop::media_requests`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaCtl { Toggle, Stop,
@@ -378,6 +383,8 @@ pub trait Provider {
     fn backdrop(&mut self, _path: &str, _w: u32, _h: u32) -> Result<(), String> { Err(String::from("pictures cannot be read here")) }
     /// Remembers how the person wants the desktop to look (the keys and values of `Effect::Look`).
     fn keep(&mut self, _key: &str, _value: &str) -> Result<(), String> { Err(String::from("not available here")) }
+    /// Sets how loud the machine is: 0 to 100 percent, and whether the sound is off.
+    fn set_volume(&mut self, _percent: u8, _muted: bool) {}
     /// Opens a WAV, MP3 or AVI file and starts playing it.
     fn media_open(&mut self, _path: &str) -> Result<MediaInfo, String> { Err(String::from("media playback is not available here")) }
     /// Uses the current session's credentials, never an identity supplied by the UI.

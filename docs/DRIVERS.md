@@ -525,8 +525,8 @@ Limits: namespace 1 only, one I/O queue with one command in flight, polled.
 `userland/src/bin/hda.rs` drives the first Intel HD Audio controller (class 04:03). It is built into the
 kernel image like the storage drivers, started after them, and confined by the IOMMU. It owns the
 controller: reset, the CORB and RIRB verb rings, the codec walk (an output pin, speaker first, then
-headphones, then line out, the DAC that reaches it directly or through one mixer, powered and unmuted at
-0 dB, EAPD on) and one 48 kHz 16-bit stereo output stream.
+headphones, then line out, the DAC that reaches it directly or through one mixer, powered and unmuted,
+EAPD on) and one 48 kHz 16-bit stereo output stream.
 
 The kernel and the driver share one mailbox in the driver's DMA memory (`snd`, call 0x8A, layout
 `sysabi::snd`): a header page and the 512 KiB PCM ring the stream plays from. The kernel's media player
@@ -534,6 +534,14 @@ writes sound pages into the ring and posts one command at a time (start, pause, 
 controller writes its own play position into the header (its DMA position buffer), so the kernel's
 playback clock comes from the device, not from the driver. The kernel reads fixed offsets only, checks
 the stream index, filters the setup log, and touches the ring only under the grant lock.
+
+**Volume.** One of the amplifiers on the way from the DAC to the pin sets how loud it is: the one with the widest
+range, as its capabilities say; the others stay at 0 dB (`userland/src/amp.rs`, host-tested; `volume: 74 steps at node 2`
+in the log). 100 percent is 0 dB, never more, and each
+percent less is half a decibel, as far as the amplifier goes; 0 percent and mute are silent. The kernel holds the volume
+and writes it into the mailbox (`O_VOLUME`) before it asks for `OP_VOLUME`, so a driver that starts anew, and the card
+after sleep, have it before anything plays. A codec without such an amplifier says so, and the desktop shows that there
+is no volume control. Everything that plays goes through it, the screen reader's voice too.
 
 **Recording.** The driver also sets up a capture path: an ADC (input converter) that a microphone pin
 reaches, or failing that a line-in or other input pin, directly or through one selector or mixer; powered,
@@ -550,7 +558,7 @@ A driver that ends is restarted like the others; the next call sees the new proc
 silent ring. After wake from sleep, or from D3hot, the kernel raises the mailbox epoch and the driver sets
 the controller and codec up again.
 
-Limits: one output and one capture stream, fixed 48 kHz stereo, no volume or input gain control, no
+Limits: one output and one capture stream, fixed 48 kHz stereo, one volume for all that plays, no input gain control, no
 recording indicator on screen yet (the log and the audit trail only), polled.
 
 ## xHCI (USB, ring 3)
@@ -564,13 +572,15 @@ Everything above the controller is shared by the xHCI, EHCI and UHCI drivers:
 - `userland/src/usbbus.rs`: descriptors, Set Configuration, hubs (up to five deep), hot plug on root ports and
   behind hubs, HID boot keyboards, mice and tablets, and mass storage (SCSI INQUIRY, READ CAPACITY with
   unit-attention retry, READ(10), WRITE(10), SYNCHRONIZE CACHE). A device may have several of these at once, one per
-  interface: a wireless receiver is a keyboard and a mouse, and often volume keys and settings besides, which are left
-  alone. Up to four keyboards and mice are read per device, and one stick or printer. A driver is chosen for each
+  interface: a wireless receiver is a keyboard and a mouse, and often keys for the sound and settings besides, which are
+  left alone. Up to four interfaces with input are read per device, and one stick or printer. A driver is chosen for each
   interface; devd sees the second and later ones as `<port>:<interface>`.
 - `userland/src/pointer.rs`: what a pointing device says about its movements. The driver reads the HID report
   descriptor for the places of the buttons, the axes, the wheel and the sideways wheel in a report, so a mouse with a
   wheel or fine steps works, and so does a tablet, which reports places instead of movements. A mouse whose
-  descriptor cannot be used speaks the boot protocol (three buttons, no wheel). Any other HID device is listed as
+  descriptor cannot be used speaks the boot protocol (three buttons, no wheel). Keys for
+  the sound (louder, quieter, mute, play) that a keyboard, a headset or a remote control reports as consumer controls are
+  found in the same descriptor, whether they are bits, a range or a list of usages. Any other HID device is listed as
   `not a keyboard or mouse; not used`.
 - `userland/src/usbmsc.rs`: the wrappers of the Bulk-Only Transport. A command is done only when its own status
   says so and every byte came. After anything else the stick is reset as the class specification (5.3.4) says and
@@ -579,14 +589,16 @@ Everything above the controller is shared by the xHCI, EHCI and UHCI drivers:
 
 The devices are not trusted. The fuzz target `usbbus` runs these files against devices that misbehave, and the QEMU
 suite `usb` copies files over sticks that make every third command fail, on all three controllers, and plugs sticks
-in and out of root ports and hubs. The same suite types and scrolls with a receiver on each controller (QEMU patch
-0005, `aurora-usb-receiver`: a keyboard, volume keys and a mouse whose reports have a number and 12-bit movements).
+in and out of root ports and hubs. The same suite types and scrolls with a receiver on each controller and presses its volume keys (QEMU patch
+0005, `aurora-usb-receiver`: a keyboard, its volume keys with reports of their own, and a mouse whose reports have a
+number and 12-bit movements).
 
 The kernel and the driver share two mailboxes:
 
 - `usb` (call 0x8B, layout `sysabi::usb`): a ring of 64 input records of 8 bytes and the device list as text, which
   `usb` prints. A keyboard's record is its HID boot report, which the kernel turns into key presses. A pointing
-  device's is a `usb::Motion`, the same for every device: the buttons, how far or where, and the wheels. The kernel
+  device's is a `usb::Motion`, the same for every device: the buttons, how far or where, and the wheels. Keys for the
+  sound are two bytes: which of four went down, and which were let go. The kernel
   reads only fixed-size records and printable text.
 - `blk` (call 0x89): each USB stick is one disk of the disk table, served like any other `ublk` disk, so
   block ranges are checked by the kernel and the block cache sits in front of it. A stick that arrives or

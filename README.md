@@ -298,6 +298,9 @@ real volumes when running serial-traced diagnostic media.
   in front. Click one, or press Super+F10 and use the arrow keys, a first letter,
   Enter and Esc. Help > Keyboard Shortcuts lists the keys, and there you can
   choose others, or give an app a key.
+- The speaker in the bar opens the volume: a slider and a mute button. The wheel
+  over it works too, and so do the keyboard's keys for louder, quieter, mute and
+  play, also on the sign-in screen. Each person's volume is kept.
 - The right mouse button, or the Menu key or Shift+F10, opens a menu for what is
   there: files and folders, an open folder, the Terminal, Notes, a title bar, the
   desktop. Dragging from an empty place in Files draws a box that chooses what it
@@ -491,7 +494,7 @@ Drivers are bound by PCI class at boot. "Verified" means exercised by
 | USB hot plug | xHCI, EHCI and UHCI, on root ports and behind hubs: a stick plugged in is enumerated and mounted, a stick pulled out is unmounted | verified (QEMU `device_add` / `device_del`, `usb` suite) |
 | Network | Intel e1000 (82540EM) driver running in ring 3, with smoltcp 0.12 on top in the ring-3 `netd` service: DHCP, ARP, ICMP echo, UDP, DNS (A records), TCP client (HTTP GET) and a TCP server (HTTP/1.0, 6 connections, `/public` only) | verified (`net ping`, `net dns example.com`, `net udp` to a host echo server, `net get` from a host web server; the host fetched files, a folder listing and 4 parallel requests from `net serve`, and `..` escapes were refused with 403) |
 | PS/2 | keyboard (scancode set 1) and mouse, with a wheel if it has one, on the i8042; the driver runs in ring 3, granted ports 0x60 and 0x64 and woken by IRQ 1 and 12 | verified in QEMU |
-| Audio | Intel HD Audio: CORB/RIRB codec verbs, codec walk (output pin, DAC, optional mixer, amps, EAPD), 48 kHz 16-bit stereo output stream with a 512 KiB cyclic DMA ring, the stream position (DMA position buffer) as the playback clock; the driver runs in ring 3 | verified in QEMU (`intel-hda` + `hda-duplex`): the card's output, recorded by QEMU's wav backend, matches the decoded track at 124 dB SNR |
+| Audio | Intel HD Audio: CORB/RIRB codec verbs, codec walk (output pin, DAC, optional mixer, amps, EAPD), volume and mute in the codec's amplifier, 48 kHz 16-bit stereo output stream with a 512 KiB cyclic DMA ring, the stream position (DMA position buffer) as the playback clock; the driver runs in ring 3 | verified in QEMU (`intel-hda` + `hda-duplex`): the card's output, recorded by QEMU's wav backend, matches the decoded track at 124 dB SNR; the `volume` suite checks how loud each setting is in such a recording |
 | Graphics | any GPU through the UEFI framebuffer; virtio GPU (virtio 1.0, 2D scanout) through the user-mode `virtio-gpu` driver when the firmware gives no framebuffer | framebuffer verified; virtio-gpu verified in QEMU (`-vga none -device virtio-gpu-pci`), including restart and sleep/wake; no native Intel/AMD/NVIDIA driver |
 | CPU | CPUID, ACPI MADT, local APIC timer, AP start-up (INIT/SIPI) | verified with 2 CPUs: cpu0 runs the kernel and desktop, user programs run on cpu1+ |
 
@@ -635,14 +638,14 @@ Limits, plainly:
   the CPU in emulation. Sound is never skipped.
 - Step-by-step use (making files with ffmpeg, putting them on a stick,
   controls, the sync badge): [docs/PLAYER.md](docs/PLAYER.md).
-- No native VP9, AV1 or GPU video decoding, and no volume control yet. All
+- No native VP9, AV1 or GPU video decoding. All
   decoders run in `mediad`, a process that can reach nothing but its own memory.
 - QEMU's `hda-duplex` must run with `use-timer=off` for the recorded output
   to be sample-exact; with its default timer mode QEMU itself drops a block
   of 2048 frames to stay on its own clock (seen in testing and checked by
   the 124 dB result with the option off).
 - Only one stream, output only, 48 kHz 16-bit. No mixing of several sounds,
-  no volume control yet, no USB audio, and only the HD Audio controller
+  one volume for everything that plays, no USB audio, and only the HD Audio controller
   family (most PCs since 2004) is supported.
 
 ## User-mode drivers

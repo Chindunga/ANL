@@ -1012,8 +1012,8 @@ def long_media(q):
     bar = lambda part: (300 + 24 + int(part * 632), 70 + 540 - 86)
     def opened(name, what):
         n = q.mark(); q.type(f"open /media/media/{name}")
-        m = wait_for(rf"player: open /media/media/{re.escape(name)} \((\d+) ms\)[^\n]*{what}", n, 60)
-        if m: print(f"player: {name} was open after {m.group(1)} ms")
+        m = wait_for(rf"player: open /media/media/{re.escape(name)} \(\d+ KiB\): [^\n]*{what}[^\n]* , (\d+) ms\n", n, 60)
+        if m: print(f"player: {name} plays {m.group(1)} ms")
         return n
     def came(n, lo, hi, what):
         m = wait_for(r"player: at (\d+) ms of \d+", n, 20)
@@ -1035,7 +1035,7 @@ def long_media(q):
     wait_for(r"player: finished /media/media/long.mp3", n, 30)
     n = q.mark(); q.mon("sendkey home", 0.3); came(n, 0, 0, "Home")
     n = q.mark(); q.mon("sendkey esc", 0.5); wait_for(r"player: closed", n, 30)
-    opened("long.wav", "WAV")
+    opened("long.wav", "PCM 16-bit 48 kHz stereo")
     n = q.mark(); q.click(*bar(0.75)); came(n, 163000, 167000, "a click at three quarters of long.wav")
     time.sleep(1.5); LONG_HEARD.append(LONG_WAV(165))
     # Held and moved: it goes there once the button is up, and nowhere before.
@@ -4536,12 +4536,16 @@ def usb_smoke():
             n = q.mark(); q.mon(f"device_add {dev},bus={bus},port={port},id=hp{seen.replace('.', '-')}", 0.5)
             require(rf"usb: hot plug: device connected on port {re.escape(seen)}\n", n, 30)
             # QEMU gives its input to the pointer that came last. A tablet's clicks stay where its wheel turned.
+            if dev == "aurora-usb-receiver":
+                # Its keys for the volume have an interface of their own. A key is pressed and let go: each is one step.
+                time.sleep(1.5); n = q.mark(); q.mon("sendkey volumedown", 0.4); q.mon("sendkey volumeup", 0.4); q.mon("sendkey audiomute", 0.4); q.mon("sendkey volumeup", 0.4)
+                require(r"volume: 95\n[\s\S]*volume: 100\n[\s\S]*volume: 100 muted\n[\s\S]*volume: 100\n", n, 10)
             if dev in ("usb-mouse", "usb-tablet", "aurora-usb-receiver"): time.sleep(1.5); wheel_files(q, require, f"{dev} on {bus} port {port}", tablet if "tablet" in dev else None)
         # Files has the keyboard since its wheel was turned.
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
         q.run("usb", r"out: [^\n]*port 5 [^\n]*HID boot mouse with a wheel"); q.run("usb", r"out: [^\n]*port 1\.4 [^\n]*\(places on the screen\)")
-        # The keyboard that came last types: a receiver's, whose mouse was used above. Its volume keys are left alone.
-        for port in (r"16\.2 [^\n]*HID boot keyboard", r"16\.4 [^\n]*HID boot keyboard \+ HID boot mouse with a wheel", r"1\.5 [^\n]*HID boot keyboard \+ HID boot mouse with a wheel", r"6 [^\n]*HID boot keyboard \+ HID boot mouse with a wheel"):
+        # The keyboard that came last types: a receiver's, whose mouse was used above.
+        for port in (r"16\.2 [^\n]*HID boot keyboard", r"16\.4 [^\n]*HID boot keyboard \+ HID \(keys for the sound\) \+ HID boot mouse with a wheel", r"1\.5 [^\n]*HID boot keyboard \+ HID \(keys for the sound\) \+ HID boot mouse with a wheel", r"6 [^\n]*HID boot keyboard \+ HID \(keys for the sound\) \+ HID boot mouse with a wheel"):
             q.run("usb", rf"out: [^\n]*port {port}")
         require(r"usb-\S+-16\.4:2 \(0627:0a01, class 030102\) gets hid-mouse \(chosen by devd\)", 0, 5)
         for gone, seen in [("hp16-2", "16.2"), ("hp15", "15"), ("hp5", "5"), ("hp1-4", "1.4"), ("hp6", "6"), ("hp1-5", "1.5")]:

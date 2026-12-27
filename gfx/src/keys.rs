@@ -89,6 +89,8 @@ pub fn press(lay: Layout, usage: u8, held: u8) -> Press {
         0x4F => Key::Right, 0x50 => Key::Left, 0x51 => Key::Down, 0x52 => Key::Up,
         // The number pad has digits, with NumLock or without: the keyboard has the other keys too.
         0x54..=0x57 => Key::Char(b"/*-+"[usage as usize - 0x54] as char), 0x59..=0x62 => Key::Char(b"1234567890"[usage as usize - 0x59] as char), 0x63 => Key::Char('.'),
+        // Louder, quieter, off and on; and play or pause, which has no number of its own among a keyboard's.
+        0x7F => Key::Volume(0), 0x80 => Key::Volume(1), 0x81 => Key::Volume(-1), PLAY => Key::Play,
         0x2C => return Press::Types,
         u if layout::usage_to_set1(u) != 0 => return Press::Types,
         _ => return Press::Nothing,
@@ -107,11 +109,14 @@ fn letter(lay: Layout, usage: u8) -> Option<u8> {
 /// What a key is with Ctrl held (`Key::Ctrl`): a small letter, a digit or a sign.
 pub fn with_ctrl(lay: Layout, usage: u8) -> Option<char> { letter(lay, usage).map(|c| c.to_ascii_lowercase() as char) }
 
+/// What `press` is asked for the play key: a usage the standard keeps free, and with which some keyboards mean just that.
+pub const PLAY: u8 = 0xE8;
+
 /// The HID usage of a PS/2 set-1 code; `ext`: with E0 before it. 0: a key that is not known.
 pub fn from_set1(ext: bool, code: u8) -> u8 {
     if ext {
         return match code { 0x1C => 0x58, 0x35 => 0x54, 0x37 => 0x46, 0x47 => 0x4A, 0x48 => 0x52, 0x49 => 0x4B, 0x4B => 0x50, 0x4D => 0x4F, 0x4F => 0x4D, 0x50 => 0x51, 0x51 => 0x4E,
-            0x52 => 0x49, 0x53 => 0x4C, 0x5D => 0x65, _ => 0 };
+            0x52 => 0x49, 0x53 => 0x4C, 0x5D => 0x65, 0x20 => 0x7F, 0x30 => 0x80, 0x2E => 0x81, 0x22 => PLAY, _ => 0 };
     }
     match code {
         0x01 => 0x29, 0x0E => 0x2A, 0x0F => 0x2B, 0x1C => 0x28, 0x39 => 0x2C,
@@ -143,7 +148,7 @@ const fn a(id: &'static str, about: &'static str, key: Key, keys: &'static [&'st
 const fn fixed(about: &'static str, key: Key, keys: &'static [&'static str]) -> Action { Action { id: "", about, does: Does::Key(key), keys, free: false } }
 const fn app(id: &'static str, app: App) -> Action { Action { id, about: "", does: Does::App(app), keys: &[], free: true } }
 
-pub const ACTIONS: [Action; 46] = [
+pub const ACTIONS: [Action; 50] = [
     a("find", "Find apps, files and folders", Key::ToggleFind, &["Super+Space", "Ctrl+Space"]),
     a("bar", "The menus on the bar", Key::FocusMenus, &["Super+F10"]),
     a("menu", "The menu for what is chosen, as with the right button", Key::ContextMenu, &["Shift+F10", "Menu"]),
@@ -170,6 +175,11 @@ pub const ACTIONS: [Action; 46] = [
     a("zoom-in", "Zoom In", Key::Zoom(1), &["Super+=", "Super+Shift+="]),
     a("zoom-out", "Zoom Out", Key::Zoom(-1), &["Super+-"]),
     a("zoom-off", "Actual Size", Key::Zoom(0), &["Super+0"]),
+    // Many keyboards have keys of their own for these, and nothing else does.
+    a("louder", "Louder", Key::Volume(1), &[]),
+    a("quieter", "Quieter", Key::Volume(-1), &[]),
+    a("mute", "Sound off or on", Key::Volume(0), &[]),
+    a("play", "Play or pause", Key::Play, &[]),
     Action { id: "dark", about: "Dark Appearance", does: Does::Dark, keys: &[], free: true },
     app("files", App::Files), app("terminal", App::Terminal), app("settings", App::Settings), app("notes", App::Notes), app("player", App::Player), app("software", App::Software),
     fixed("Rename or delete in Files", Key::Rename, &["F2"]),

@@ -1147,6 +1147,10 @@ pub mod snd {
     pub const O_SEQ: usize = 32;
     pub const O_DONE: usize = 36;
     pub const O_OP: usize = 40;
+    /// u32, kernel-written: how loud the output is, 0 to 100 percent (100: the amplifier's 0 dB), and `MUTED`. The driver sets
+    /// the amplifiers by it whenever it sets the codec up, and when it is told to (`OP_VOLUME`).
+    pub const O_VOLUME: usize = 44;
+    pub const MUTED: u32 = 1 << 8;
     pub const O_STATUS: usize = 64;
     pub const O_RESULT: usize = 68;
     /// u32: codec vendor and device id (0: no codec answered).
@@ -1161,6 +1165,8 @@ pub mod snd {
     pub const O_CAP_PIN: usize = 88;
     /// u32: index of the capture stream among all the controller's streams (its slot in the position buffer).
     pub const O_CAP_STREAM: usize = 92;
+    /// u32: how many steps the volume has (0: this output has no amplifier with any, so its volume cannot be set).
+    pub const O_STEPS: usize = 96;
     pub const CAP_NONE: u32 = 0;
     pub const CAP_MIC: u32 = 1;
     pub const CAP_LINE_IN: u32 = 2;
@@ -1187,6 +1193,8 @@ pub mod snd {
     pub const OP_CAP_START: u32 = 5;
     /// Stop capturing.
     pub const OP_CAP_STOP: u32 = 6;
+    /// Set the volume `O_VOLUME` says.
+    pub const OP_VOLUME: u32 = 7;
     pub const ST_OK: u32 = 0;
     pub const ST_IO: u32 = 1;
     pub const ST_INVALID: u32 = 3;
@@ -1240,7 +1248,8 @@ pub mod usb {
     pub const ROLE_STORAGE: u8 = 3;
     pub const ROLE_PRINTER: u8 = 4;
     /// Input reports: `EV_SLOTS` entries of `EV_BYTES`: role (ROLE_*), length, two zero bytes, a keyboard's boot
-    /// protocol report or a mouse's [`Motion`] (8 bytes), four zero bytes.
+    /// protocol report, a mouse's [`Motion`] or the keys for the sound (`MEDIA_*`: those that went down, those that were let
+    /// go; 8 bytes), four zero bytes.
     /// The kernel's loop can stand still for 10 s (a disk driver that hangs); the ring holds what a person types
     /// meanwhile: 256 keys, down and up.
     pub const EV_AT: usize = 256;
@@ -1248,6 +1257,11 @@ pub mod usb {
     pub const EV_BYTES: usize = 16;
     pub const ROLE_KEYBOARD: u8 = 1;
     pub const ROLE_MOUSE: u8 = 2;
+    pub const ROLE_MEDIA: u8 = 5;
+    pub const MEDIA_LOUDER: u8 = 1;
+    pub const MEDIA_QUIETER: u8 = 2;
+    pub const MEDIA_MUTE: u8 = 4;
+    pub const MEDIA_PLAY: u8 = 8;
     /// The device description: lines of ASCII, as `usb` prints them.
     pub const DESC_AT: usize = EV_AT + EV_SLOTS * EV_BYTES;
     pub const DESC_BYTES: usize = BYTES - DESC_AT;

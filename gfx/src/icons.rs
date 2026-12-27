@@ -22,10 +22,20 @@ pub fn signal(cv: &mut Canvas, x: f32, y: f32, s: f32, lit: u8, c: Color, a: f32
     }
 }
 
-pub fn battery(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, level: f32, c: Color, a: f32) {
+/// A battery with so many percent; one that is being charged has a flash of lightning over it.
+pub fn battery(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, (percent, charging): (u8, bool), c: Color, a: f32) {
+    let level = percent as f32 / 100.0;
     cv.stroke_rrect(x, y, w, h, h * 0.35, 1.3, c, a * 0.9);
     cv.fill_rrect(x + w + 1.0, y + h * 0.3, 2.0, h * 0.4, 1.0, c, a * 0.7);
     cv.fill_rrect(x + 2.5, y + 2.5, (w - 5.0) * level.clamp(0.0, 1.0), h - 5.0, (h - 5.0) * 0.40, c, a * 0.90);
+    if charging {
+        let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+        for (sw, c, a) in [(3.4, BLACK, a * 0.75), (1.6, c, a)] {
+            cv.line(cx + h * 0.16, cy - h * 0.48, cx - h * 0.18, cy + h * 0.06, sw, c, a);
+            cv.line(cx - h * 0.18, cy + h * 0.06, cx + h * 0.18, cy - h * 0.06, sw, c, a);
+            cv.line(cx + h * 0.18, cy - h * 0.06, cx - h * 0.16, cy + h * 0.48, sw, c, a);
+        }
+    }
 }
 
 /// Aurora mark: a split ring, teal to violet.

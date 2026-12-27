@@ -178,6 +178,16 @@ pub fn on_battery() -> bool {
     set.iter().any(ac) && !set.iter().any(|r| ac(r) && online(r))
 }
 
+/// What the battery has, in percent, and whether it is being charged; of several the one with the least. `None`: there is none,
+/// or nobody can read it.
+pub fn battery() -> Option<(u8, bool)> {
+    use crate::pwrport::ipc as w;
+    merged(&SVC.lock()).iter().filter(|r| r.2 & w::TF_UNREADABLE == 0).filter_map(|r| match w::Telemetry::decode(r.0, &r.3) {
+        Some(w::Telemetry::Battery { percent, state, .. }) => Some((percent, state == w::BAT_CHARGING)),
+        _ => None,
+    }).min_by_key(|b| b.0)
+}
+
 /// The last set again (a powerd that just started), under a new sequence number.
 pub fn latest_telemetry() -> Option<(u64, Vec<Rec>, u64)> {
     let mut s = SVC.lock();

@@ -159,7 +159,7 @@ fn tracked_centered(cv: &mut Canvas, f: &mut Fonts, face: Face, size: f32, cx: f
     f.draw(cv, face, size, cx - w * 0.5, base, s, c, a, tr);
 }
 
-pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock: &str, accent: Color) {
+pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock: &str, accent: Color, net: u8, battery: Option<(u8, bool)>) {
     cv.blit_from(bg);
     let (w, h) = (cv.w as f32, cv.h as f32);
     let cx = w * 0.5;
@@ -167,8 +167,8 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
     // Corners: brand top-left, status top-right.
     icons::aurora_mark(cv, 30.0, 30.0, 10.0);
     f.draw(cv, Face::Semibold, T_BODY, 48.0, 34.5, "AuroraOS", ON_GLASS, 0.9, 0.0);
-    icons::battery(cv, w - 50.0, 24.0, 22.0, 12.0, 0.82, ON_GLASS, 0.9);
-    icons::signal(cv, w - 84.0, 23.0, 14.0, 3, ON_GLASS, 0.9);
+    if let Some(b) = battery { icons::battery(cv, w - 50.0, 24.0, 22.0, 12.0, b, ON_GLASS, 0.9); }
+    icons::signal(cv, w - if battery.is_some() { 84.0 } else { 42.0 }, 23.0, 14.0, net, ON_GLASS, 0.9);
 
     let (time, date) = split_clock(clock);
     let heading = match l.mode {

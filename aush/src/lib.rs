@@ -112,6 +112,9 @@ pub trait Host {
     fn keyboard(&mut self, _name: Option<&str>) -> Result<String, String> { Err(String::from("keyboard layouts are not supported on this host")) }
     /// How keys repeat while they are held: 0 not at all, 1 slow, 2 normal, 3 fast.
     fn key_repeat(&mut self, _pace: u8) -> Result<(), String> { Ok(()) }
+    /// How loud the machine is, in percent, and whether the sound is off; `None`: nothing here has a volume.
+    fn volume(&self) -> Option<(u8, bool)> { None }
+    fn set_volume(&mut self, _percent: u8, _muted: bool) {}
     /// The locale the system clock and console use: sets it when `tag` is given; answers its tag.
     fn locale(&mut self, _tag: Option<&str>) -> Result<String, String> { Ok(String::from("en-US")) }
     fn power_inject(&mut self, _args: &[&str]) -> Result<String, String> { Err(String::from("power inject is not supported on this host")) }
@@ -1477,6 +1480,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 Some(_) => self.theme(a, r),
             },
             KEYS => self.keys(a, r),
+            VOLUME => self.volume(a, r),
             A11Y => {
                 let (k, v) = match (a.first().copied(), a.get(1).copied()) {
                     (None, _) | (Some("status"), _) => ("status", ""),

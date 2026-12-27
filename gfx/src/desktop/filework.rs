@@ -133,6 +133,7 @@ impl Desktop {
     fn asks(&mut self, sheet: Sheet, p: &mut dyn Provider) {
         let ask = sheet.ask;
         if self.wifi.is_some() { self.set_wifi(false, p); }
+        self.set_sound(false);
         if self.centre.open { self.set_centre(false); }
         self.trace.push(format!("files: asks ({:?})", ask));
         self.asking = Some(sheet);

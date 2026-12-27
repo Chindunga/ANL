@@ -227,6 +227,9 @@ pub fn hda_wake(h: &mut crate::usnd::Hda) -> Option<String> {
     Some(format!("{} pm: HD Audio {:02x}:{:02x}.{} resumed (D0), controller and codec {}", if ok { "[ ok ]" } else { "[fail]" }, bus, dev, func, if ok { "set up again" } else { "did not come back" }))
 }
 
+/// Whether the sound card is suspended: it takes no commands then.
+pub fn hda_asleep() -> bool { STATE.lock().hda_off }
+
 pub fn report() -> Vec<String> {
     let st = STATE.lock();
     let mut v = Vec::new();

@@ -23,7 +23,8 @@ impl Dice {
 const APPS: [App; 7] = [App::Files, App::Terminal, App::Notes, App::Settings, App::TaskManager, App::Software, App::Player];
 /// A press the desktop finds the meaning of.
 const fn held(mods: u8, key: u8) -> Key { Key::Stroke(aurora_gfx::keys::Stroke { mods, key }) }
-const KEYS: [Key; 60] = [
+const KEYS: [Key; 64] = [
+    Key::Volume(1), Key::Volume(-1), Key::Volume(-1), Key::Volume(0),
     Key::Char('a'), Key::Char('s'), Key::Char(' '), Key::Char('1'), Key::Backspace, Key::Enter, Key::Escape, Key::Up, Key::Down, Key::Left, Key::Right, Key::Tab, Key::Tab, Key::BackTab,
     Key::Home, Key::End, Key::PageUp, Key::PageDown, Key::Delete, Key::Ctrl('f'), Key::Ctrl('a'), Key::ToggleFind, Key::TaskManager, Key::FocusShelf, Key::FocusMenus, Key::Copy,
     Key::CycleWindow(false), Key::CycleWindow(true), Key::CloseWindow, Key::MaximizeWindow, Key::SwitchTab(false), Key::Notifications, Key::Shift(Way::Down), Key::Shift(Way::Left),
@@ -36,7 +37,7 @@ const KEYS: [Key; 60] = [
 /// Does one thing, and says what.
 fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String {
     let (w, h) = (d.total_w(), 800);
-    match dice.roll(44) {
+    match dice.roll(45) {
         0..=13 => { let k = KEYS[dice.roll(KEYS.len())]; d.handle(Event::Key(k), p); format!("{k:?}") }
         14..=17 => { let (x, y) = (dice.roll(w) as i32, dice.roll(h) as i32); d.handle(Event::Pointer { x, y }, p); format!("pointer {x},{y}") }
         18..=22 => {
@@ -99,6 +100,15 @@ fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String 
             let out = |i: usize| match r { MediaDraw::Rect(x0, y0, x1, y1) => !(x0..x1).contains(&(i % d.back().w)) || !(y0..y1).contains(&(i / d.back().w)), _ => true };
             assert!(before.iter().zip(&d.back().px).enumerate().all(|(i, (a, b))| a == b || !out(i)), "{r:?}");
             format!("playback {kind}")
+        }
+        44 => {
+            // What the kernel says of the machine, and the bar's speaker.
+            let some = |dice: &mut Dice| (dice.roll(4) > 0).then(|| (dice.roll(101) as u8, dice.roll(2) == 0));
+            if dice.roll(2) == 0 { d.set_machine(aurora_gfx::provider::Machine { volume: some(dice), battery: some(dice) }); return "machine".into(); }
+            let (x, y) = (1280 - 14 - 14 - 36 - 12 - 36 * dice.roll(2) as i32, 12);
+            d.handle(Event::Pointer { x, y }, p); d.handle(Event::Button(true), p); d.handle(Event::Button(false), p);
+            if dice.roll(2) == 0 { d.handle(Event::Wheel(dice.roll(5) as i32 - 2), p); }
+            format!("speaker {x}")
         }
         38 => match dice.roll(3) {
             0 => { p.question = Some(PromptReq { app: "paint".into(), perm: 1, what: "/home/alice/x".into() }); "asks".into() }

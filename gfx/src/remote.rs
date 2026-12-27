@@ -18,6 +18,8 @@ pub enum Cmd {
     SetClock(String),
     /// The Wi-Fi state for the bar: 0 not connected, 1 to 3 bars of signal while connected.
     NetState(u8),
+    /// How loud the machine is, and its battery.
+    Machine(crate::provider::Machine),
     /// Something in the folders Files last asked to be told of (`Provider::watch_files`) is not as it was.
     FilesChanged,
     Lock(String),
@@ -26,7 +28,7 @@ pub enum Cmd {
     EnsureOpen(App),
     /// Pointer and magnifier carried over from another session's desktop.
     /// The pointer and the magnifier from the desktop before this one; `chosen`: on the sign-in screen just now.
-    Carry { cursor: (i32, i32), zoom: u32, chosen: bool },
+    Carry { cursor: (i32, i32), zoom: u32, chosen: (bool, bool) },
     IdleReset,
     Render,
     UpdateCursor,
@@ -95,7 +97,7 @@ pub struct Outcome {
     pub cursor: (i32, i32),
     pub zoom: u32,
     /// The factor was chosen on the sign-in screen: it is for whoever signs in.
-    pub zoom_chosen: bool,
+    pub chosen: (bool, bool),
     /// Top left corner of the part of the screen the magnifier shows.
     pub view: (i32, i32),
     pub locked: bool,
@@ -166,6 +168,7 @@ impl Wire for Key {
             Place(d) => { w.u8(29); w.u8(*d as u8); }
             Display(d) => { w.u8(30); w.u8(*d as u8); }
             MoveWindow => { w.u8(31); } SizeWindow => { w.u8(32); }
+            Volume(by) => { w.u8(39); by.put(w); } Play => { w.u8(40); }
             Rename => { w.u8(33); } Erase => { w.u8(34); }
             Shot(what) => { w.u8(36); w.u8(*what as u8); }
             Stroke(s) => { w.u8(38); w.u8(s.mods); w.u8(s.key); }
@@ -185,6 +188,7 @@ impl Wire for Key {
             }
             25 => FocusMenus, 35 => ContextMenu, 26 => Copy, 27 => SwitchTab(r.get()?), 28 => Notifications, 31 => MoveWindow, 32 => SizeWindow, 33 => Rename, 34 => Erase,
             37 => { use crate::desktop::desks::To as T; Desk(match r.u8()? { 128 => T::Before, 129 => T::Next, 130 => T::TakeBefore, 131 => T::TakeNext, n if n < 128 => T::Nr(n), _ => return None }) }
+            39 => Volume(r.get()?), 40 => Play,
             38 => Stroke(crate::keys::Stroke { mods: r.u8()?, key: r.u8()? }),
             36 => { use crate::desktop::Shot as S; Shot(*[S::Screen, S::Area, S::Window].get(r.u8()? as usize)?) }
             _ => return None,
@@ -248,6 +252,7 @@ impl Wire for Cmd {
             Cmd::Backdrop { size, why } => { w.u8(36); size.put(w); why.put(w); }
             Cmd::GpuLayers(on) => { w.u8(30); on.put(w); }
             Cmd::NetState(s) => { w.u8(31); w.u8(*s); }
+            Cmd::Machine(m) => { w.u8(40); m.volume.put(w); m.battery.put(w); }
             Cmd::FilesChanged => { w.u8(39); }
             Cmd::SurfaceAccess { id, text } => { w.u8(32); id.put(w); text.put(w); }
             Cmd::SurfaceMenus { id, text } => { w.u8(37); id.put(w); text.put(w); }
@@ -287,7 +292,7 @@ impl Wire for Cmd {
             36 => Cmd::Backdrop { size: r.get()?, why: r.get()? },
             30 => Cmd::GpuLayers(r.get()?),
             38 => Cmd::SurfacePrint { id: r.get()?, path: r.get()? },
-            31 => Cmd::NetState(r.u8()?), 39 => Cmd::FilesChanged,
+            31 => Cmd::NetState(r.u8()?), 40 => Cmd::Machine(crate::provider::Machine { volume: r.get()?, battery: r.get()? }), 39 => Cmd::FilesChanged,
             _ => return None,
         })
     }
@@ -295,12 +300,12 @@ impl Wire for Cmd {
 
 impl Wire for Outcome {
     fn put(&self, w: &mut W) {
-        self.redraw.put(w); self.rect.put(w); self.media.put(w); self.cursor.0.put(w); self.cursor.1.put(w); self.zoom.put(w); self.zoom_chosen.put(w); self.view.0.put(w); self.view.1.put(w);
+        self.redraw.put(w); self.rect.put(w); self.media.put(w); self.cursor.0.put(w); self.cursor.1.put(w); self.zoom.put(w); self.chosen.put(w); self.view.0.put(w); self.view.1.put(w);
         self.locked.put(w); self.last_input.put(w); self.status.put(w); self.trace.put(w); self.media_requests.put(w); self.damage.put(w);
         self.surface_addr.put(w); self.surface_events.put(w); self.wake.put(w); self.answer.put(w); self.layer.put(w); self.layer_addr.put(w);
     }
     fn get(r: &mut R) -> Option<Self> {
-        Some(Outcome { redraw: r.get()?, rect: r.get()?, media: r.get()?, cursor: (r.get()?, r.get()?), zoom: r.get()?, zoom_chosen: r.get()?, view: (r.get()?, r.get()?), locked: r.get()?,
+        Some(Outcome { redraw: r.get()?, rect: r.get()?, media: r.get()?, cursor: (r.get()?, r.get()?), zoom: r.get()?, chosen: r.get()?, view: (r.get()?, r.get()?), locked: r.get()?,
             last_input: r.get()?, status: r.get()?, trace: r.get()?, media_requests: r.get()?, damage: r.get()?,
             surface_addr: r.get()?, surface_events: r.get()?, wake: r.get()?, answer: r.get()?, layer: r.get()?, layer_addr: r.get()? })
     }
@@ -372,6 +377,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         }
         Cmd::GpuLayers(on) => { d.layers_ok = on; Redraw::Full }
         Cmd::NetState(s) => { d.set_net(s); Redraw::None }
+        Cmd::Machine(m) => { d.set_machine(m); Redraw::None }
         Cmd::FilesChanged => { d.files_changed(); Redraw::None }
         Cmd::Media { frame, pos_ms, dur_ms, playing, ended, presented, dropped, levels, error, audio_failed } => {
             let px = frame.and_then(|(w, h)| { let n = w as usize * h as usize; (n <= pic.len()).then(|| (&pic[..n], w as usize, h as usize)) });
@@ -387,7 +393,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
     o.redraw = redraw_code(redraw);
     o.cursor = d.cursor;
     o.zoom = d.zoom;
-    o.zoom_chosen = d.zoom_chosen();
+    o.chosen = (d.zoom_chosen(), d.volume_chosen());
     o.view = d.view();
     o.locked = d.locked.is_some();
     o.last_input = d.last_input();
@@ -416,9 +422,10 @@ mod tests {
     fn commands_and_outcomes_survive_the_trip() {
         let cmds = vec![
             Cmd::Init { w: 1280, h: 800, boot_log: vec!["[ ok ] boot".into()], clock: "Tue 10:00".into() },
-            Cmd::Event(Event::Key(Key::Char('é'))), Cmd::Event(Event::Key(Key::Zoom(-1))), Cmd::Event(Event::Pointer { x: -3, y: 9 }),
+            Cmd::Event(Event::Key(Key::Char('é'))), Cmd::Event(Event::Key(Key::Zoom(-1))), Cmd::Event(Event::Held(Key::Volume(-1))), Cmd::Event(Event::Key(Key::Play)),
+            Cmd::Machine(crate::provider::Machine { volume: Some((60, true)), battery: Some((9, false)) }), Cmd::Machine(Default::default()), Cmd::Event(Event::Pointer { x: -3, y: 9 }),
             Cmd::Event(Event::Button(true)), Cmd::Event(Event::With { ctrl: true, shift: false }), Cmd::Event(Event::Menu), Cmd::Event(Event::Key(Key::ContextMenu)), Cmd::Event(Event::Key(Key::Shot(crate::desktop::Shot::Window))), Cmd::Event(Event::Key(Key::Desk(crate::desktop::desks::To::Nr(3)))), Cmd::Event(Event::Key(Key::Desk(crate::desktop::desks::To::TakeNext))), Cmd::Event(Event::Key(Key::Erase)), Cmd::Event(Event::Held(Key::Stroke(crate::keys::Stroke { mods: 12, key: b'E' }))), Cmd::Event(Event::Wheel(-2)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),
-            Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3, chosen: true }, Cmd::Render,
+            Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3, chosen: (false, true) }, Cmd::Render,
             Cmd::Media { frame: Some((2, 2)), pos_ms: 9, dur_ms: 90, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },
             Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 }, Cmd::Outputs(alloc::vec![(1024, 768, 1, 0, 1, 0), (800, 600, 2, 1, 2, -200)]), Cmd::Outputs(Vec::new()), Cmd::MediaInfo(crate::provider::MediaInfo { title: "song.mp3".into(), video: String::new(), audio: "MP3".into(), output: "HD Audio, line out".into(), dur_ms: 5000 }), Cmd::GpuLayers(true), Cmd::GpuLayers(false), Cmd::NetState(0), Cmd::NetState(3),
             Cmd::SurfaceNotify { id: 3, text: "Saved\nnotes.txt".into() }, Cmd::ClipSet { id: 3, text: "a\nb".into() }, Cmd::ClipGet(3),
@@ -436,7 +443,7 @@ mod tests {
             let mut w2 = W::new(); back.put(&mut w2);
             assert_eq!(w.0, w2.0);
         }
-        let o = Outcome { redraw: 2, rect: Some((1, 2, 3, 4)), media: 1, cursor: (5, -6), zoom: 2, zoom_chosen: true, view: (40, -1), locked: true, last_input: 77,
+        let o = Outcome { redraw: 2, rect: Some((1, 2, 3, 4)), media: 1, cursor: (5, -6), zoom: 2, chosen: (true, false), view: (40, -1), locked: true, last_input: 77,
             status: "s".into(), trace: vec!["t".into()], media_requests: vec![MediaCtl::Stop, MediaCtl::Seek(7)], damage: vec![(0, 0, 8, 8), (9, 9, 10, 10)],
             surface_addr: 0x1000, surface_events: vec![(3, 1, 'q' as u32, 0), (3, 3, 5, (-1i32) as u32)], wake: 12345, answer: "ok 1".into(), layer: Some((3, -40, 70, 600, 480)), layer_addr: 0x2000 };
         let mut w = W::new(); o.put(&mut w);

@@ -115,7 +115,7 @@ fn what_is_asked_for_is_gone_to() {
 fn the_bar_shows_them_once_there_are_two() {
     let mut t = T::new();
     t.open(App::Files);
-    let find = aurora_gfx::chrome::bar_find_pill(1280.0);
+    let find = aurora_gfx::chrome::bar_find_pill(1280.0, false);
     let third = find.0 as i32 - 74 + 2 * 15 + 5;
     t.click(third, 15);
     assert_eq!(t.d.desk(), 0, "nothing is there yet");

@@ -39,6 +39,8 @@ fn typed(usage: u8, shift: bool, altgr: bool, ctrl: bool) -> Option<Key> {
 
 /// The number the repeater knows a key by: the set-1 code of a PS/2 keyboard (bit 7: an extended one), or a usage.
 const USB_KEY: u16 = 0x100;
+/// A key for the sound on a USB device that need not be a keyboard: what one reports says nothing of the other.
+const MEDIA_KEY: u16 = 0x200;
 static HELD: Mutex<Held> = Mutex::new(Held::new());
 /// The pace keys repeat at (`keyrepeat::pace`), and the modifiers in the last report of a USB keyboard.
 static PACE: AtomicU8 = AtomicU8::new(2);
@@ -52,13 +54,24 @@ pub fn set_repeat(n: u8) { PACE.store(n, Ordering::Relaxed); }
 pub fn usb_report(new: &[(u8, u8)], report: &[u8; 8], out: &mut alloc::vec::Vec<Key>) {
     USB_MODIFIERS.store(report[0], Ordering::Relaxed);
     let mut held = HELD.lock();
-    if let Some(k) = held.key().filter(|k| *k >= USB_KEY && !report[2..8].contains(&(*k as u8))) { held.up(k); }
+    if let Some(k) = held.key().filter(|k| (USB_KEY..MEDIA_KEY).contains(k) && !report[2..8].contains(&(*k as u8))) { held.up(k); }
     for &(usage, mods) in new {
         // A dead key types nothing yet, so it does not repeat; neither does the key before it any more.
         let key = meaning(usage, mods);
         held.down(USB_KEY | usage as u16, now_ms(), if key.is_some() { chosen() } else { None });
         out.extend(key);
         out.extend(take_pending());
+    }
+}
+
+/// Keys for the sound (`sysabi::usb::MEDIA_*`) of a USB keyboard, headset or remote control: those that went down, and those that
+/// were let go. They mean what a keyboard's own with the same names do.
+pub fn media_report(down: u8, up: u8, out: &mut alloc::vec::Vec<Key>) {
+    use crate::proc::sysabi::usb::*;
+    let mut held = HELD.lock();
+    for (bit, usage) in [(MEDIA_LOUDER, 0x80), (MEDIA_QUIETER, 0x81), (MEDIA_MUTE, 0x7F), (MEDIA_PLAY, keys::PLAY)] {
+        if up & bit != 0 { held.up(MEDIA_KEY | usage as u16); }
+        if down & bit != 0 { held.down(MEDIA_KEY | usage as u16, now_ms(), chosen()); out.extend(meaning(usage, USB_MODIFIERS.load(Ordering::Relaxed))); }
     }
 }
 

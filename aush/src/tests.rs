@@ -471,6 +471,42 @@ fn sign_in_screen_switches_user_and_unlocks() {
     assert!(text(&s.exec("read /home/alice/notes.md")).contains("access denied"));
 }
 
+/// A sound card with a volume, or a machine without one.
+struct Loud(Option<(u8, bool)>);
+impl Host for Loud {
+    fn uptime_ms(&self) -> u64 { 0 }
+    fn clock_text(&self) -> String { String::new() }
+    fn mem(&self) -> MemInfo { MemInfo { heap_used: 0, heap_total: 0, phys: 0 } }
+    fn sys(&self) -> Vec<(String, String)> { Vec::new() }
+    fn boot_log(&self) -> Vec<String> { Vec::new() }
+    fn volume(&self) -> Option<(u8, bool)> { self.0 }
+    fn set_volume(&mut self, percent: u8, muted: bool) { self.0 = Some((percent, muted)); }
+}
+
+#[test]
+fn volume_is_set_shown_and_kept() {
+    users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
+    let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
+    seed::populate_fixture(&mut fs).unwrap();
+    let mut s = Session::new(fs, Loud(Some((60, false))), "alice");
+    s.exec("unlock 1111");
+    assert_eq!(text(&s.exec("volume")).trim(), "volume: 60%");
+    for (line, now) in [("volume 35", (35, false)), ("volume up", (40, false)), ("volume mute", (40, true)), ("volume down", (35, true)), ("volume up", (40, false)), ("volume mute", (40, true)),
+        ("volume unmute", (40, false)), ("volume 98%", (98, false)), ("volume up", (100, false)), ("volume 0", (0, false)), ("volume down", (0, false))] {
+        let r = s.exec(line);
+        assert_eq!(s.host.0, Some(now), "{line}: {}", text(&r));
+        assert!(r.effects.contains(&Effect::Look("volume".into(), aurora_gfx::volume::kept(now))), "{line}");
+    }
+    for bad in ["volume 101", "volume -5", "volume loud", "volume 5 6", "volume 5 muted"] {
+        let r = s.exec(bad);
+        assert!(text(&r).contains("usage: volume") && r.effects.is_empty() && s.host.0 == Some((0, false)), "{bad}: {}", text(&r));
+    }
+    s.exec("volume 45"); s.exec("volume mute");
+    assert!(text(&s.exec("read ~/.aura-prefs")).contains("volume 45 muted"));
+    s.host.0 = None;
+    for line in ["volume", "volume 50", "volume mute"] { let r = s.exec(line); assert!(text(&r).contains("nothing here has a volume") && r.effects.is_empty(), "{line}"); }
+}
+
 #[test]
 fn away_and_theme_emit_effects() {
     let mut s = session("alice");

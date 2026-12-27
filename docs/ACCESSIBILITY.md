@@ -120,6 +120,10 @@ These parts work without a pointer:
   for files and folders too (`keys ~/notes.txt Super+J`, `keys default`). They are kept for each person in `~/.aura-prefs`; on
   the sign-in screen the standard keys hold. Keys that go together (Super+1 to Super+4, Super+Shift with an arrow) and those
   inside a window stay as they are.
+- **Volume:** the keyboard's keys for louder, quieter and mute work everywhere, also on the sign-in screen, and the play key
+  reaches the Player from any window. The screen reader says the new volume. Keyboards without such keys: Go > Volume opens the
+  panel (the arrow keys, Page Up and Page Down, Home and End move the slider, Tab goes to the mute button), and Help > Keyboard
+  Shortcuts can give Louder, Quieter, Sound off or on and Play or pause keys of their own.
 - **The menu for what is chosen** (that of the other mouse button): the Menu key or Shift+F10. In Files it is for the chosen
   items, or for the folder if none is; in the Terminal, Notes and the texts of programs for the text; in other windows for the window.
 - **The Terminal's text:** Shift+Up and Shift+Down select lines from the last one upwards, and the screen reader reads

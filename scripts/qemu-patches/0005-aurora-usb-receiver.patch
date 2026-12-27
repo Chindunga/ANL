@@ -3,13 +3,14 @@ new file mode 100644
 index 0000000..d4abc3e
 --- /dev/null
 +++ b/hw/usb/dev-aurora-receiver.c
-@@ -0,0 +1,275 @@
+@@ -0,0 +1,324 @@
 +/*
 + * A receiver for wireless input devices, for AuroraOS's tests: one USB
-+ * device with a keyboard (interface 0), volume keys that never say
-+ * anything (interface 1) and a mouse (interface 2) whose reports have a
-+ * number, 12-bit movements, a wheel and a sideways wheel, as those of
-+ * real receivers do. Asked for the boot protocol, the mouse speaks that.
++ * device with a keyboard (interface 0), its keys for the volume, which
++ * have reports of their own (interface 1), and a mouse (interface 2)
++ * whose reports have a number, 12-bit movements, a wheel and a sideways
++ * wheel, as those of real receivers do. Asked for the boot protocol, the
++ * mouse speaks that.
 + *
 + * This program is free software; you can redistribute it and/or
 + * modify it under the terms of the GNU General Public License as
@@ -34,8 +35,11 @@ index 0000000..d4abc3e
 +
 +struct AuroraReceiver {
 +    USBDevice dev;
-+    USBEndpoint *keys_ep, *mouse_ep;
++    USBEndpoint *keys_ep, *volume_ep, *mouse_ep;
 +    HIDState keys, mouse;
++    /* The key for the volume that is held, and whether that was said. */
++    uint16_t volume;
++    bool volume_said;
 +};
 +
 +static const uint8_t keys_report[] = {
@@ -152,10 +156,45 @@ index 0000000..d4abc3e
 +    return len;
 +}
 +
++/* The keyboard's report, less the keys that the other interface reports. */
++static int keys_poll(AuroraReceiver *s, uint8_t *buf, int len)
++{
++    uint16_t volume = 0;
++    int i, to = 2;
++
++    len = hid_keyboard_poll(&s->keys, buf, len);
++    for (i = 2; i < len; i++) {
++        switch (buf[i]) {
++        case 0x7f:
++            volume = 0xe2;
++            break;
++        case 0x80:
++            volume = 0xe9;
++            break;
++        case 0x81:
++            volume = 0xea;
++            break;
++        default:
++            buf[to++] = buf[i];
++        }
++    }
++    while (to < len) {
++        buf[to++] = 0;
++    }
++    if (volume != s->volume) {
++        s->volume = volume;
++        s->volume_said = false;
++        usb_wakeup(s->volume_ep, 0);
++    }
++    return len;
++}
++
 +static void receiver_reset(USBDevice *dev)
 +{
 +    AuroraReceiver *s = AURORA_RECEIVER(dev);
 +
++    s->volume = 0;
++    s->volume_said = true;
 +    hid_reset(&s->keys);
 +    hid_reset(&s->mouse);
 +}
@@ -218,6 +257,13 @@ index 0000000..d4abc3e
 +        p->status = USB_RET_STALL;
 +        return;
 +    }
++    if (p->ep->nr == 2 && !s->volume_said) {
++        const uint8_t r[] = { 3, s->volume & 0xff, s->volume >> 8, 0, 0 };
++
++        s->volume_said = true;
++        usb_packet_copy(p, (void *)r, MIN(len, sizeof(r)));
++        return;
++    }
 +    if (hs == &s->mouse) {
 +        hid_pointer_activate(hs);
 +    }
@@ -227,7 +273,7 @@ index 0000000..d4abc3e
 +    }
 +    hid_set_next_idle(hs);
 +    len = hs == &s->mouse ? mouse_poll(s, buf, len)
-+                          : hid_keyboard_poll(hs, buf, len);
++                          : keys_poll(s, buf, len);
 +    usb_packet_copy(p, buf, len);
 +}
 +
@@ -237,7 +283,9 @@ index 0000000..d4abc3e
 +
 +    usb_desc_init(dev);
 +    s->keys_ep = usb_ep_get(dev, USB_TOKEN_IN, 1);
++    s->volume_ep = usb_ep_get(dev, USB_TOKEN_IN, 2);
 +    s->mouse_ep = usb_ep_get(dev, USB_TOKEN_IN, 3);
++    s->volume_said = true;
 +    hid_init(&s->keys, HID_KEYBOARD, keys_changed);
 +    hid_init(&s->mouse, HID_MOUSE, mouse_changed);
 +}
@@ -263,6 +311,7 @@ index 0000000..d4abc3e
 +    uc->handle_reset = receiver_reset;
 +    uc->handle_control = receiver_control;
 +    uc->handle_data = receiver_data;
++    dc->desc = "keyboard with volume keys, and mouse";
 +    set_bit(DEVICE_CATEGORY_INPUT, dc->categories);
 +}
 +

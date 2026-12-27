@@ -153,7 +153,7 @@ fn the_factor_is_kept_for_the_person() {
     // A desktop made for the next person takes over what was chosen on the sign-in screen, and nothing else.
     for (chosen, zoom) in [(true, 3), (false, 1)] {
         let mut d = desktop();
-        d.carry((5, 6), 3, chosen);
+        d.carry((5, 6), 3, (chosen, false));
         d.resume(&mut shell("eve", ""), 1, true);
         assert_eq!((d.zoom, d.cursor), (zoom, (5, 6)));
     }

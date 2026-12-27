@@ -39,8 +39,10 @@ impl Desktop {
     /// Whether the factor was chosen where it could not be kept yet.
     pub fn zoom_chosen(&self) -> bool { self.zoom_unsaved }
 
-    /// Takes the pointer and the magnifier over from the desktop shown before this one.
-    pub fn carry(&mut self, cursor: (i32, i32), zoom: u32, chosen: bool) {
+    /// Takes the pointer and the magnifier over from the desktop shown before this one. `chosen`: the factor, and the volume, were
+    /// chosen where they could not be kept yet.
+    pub fn carry(&mut self, cursor: (i32, i32), zoom: u32, (chosen, volume): (bool, bool)) {
+        self.carry_volume(volume);
         self.cursor = cursor;
         self.zoom = zoom.clamp(1, ZOOM_MAX);
         self.zoom_unsaved = chosen;

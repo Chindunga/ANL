@@ -354,6 +354,7 @@ calls! {
     71 mut printer_do(what: &str => String) -> Result<String, String>;
     72 mut opener(ending: &str => String) -> Option<String>;
     73 mut watch_files(shown: &str => String, counted: &[String] => Vec<String>) -> ();
+    74 mut set_volume(percent: u8 => u8, muted: bool => bool) -> ();
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

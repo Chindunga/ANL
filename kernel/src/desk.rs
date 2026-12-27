@@ -16,6 +16,8 @@ pub(crate) struct Desk {
     /// blanked, when no frames are drawn and the desktop's own idea of the last input is not current.
     raw_input_at: u64,
     last_min: i64, last_s: u64, last_bars: u8, next_bars: u64,
+    /// What the screen was last told of the volume and the battery.
+    machine: aurora_gfx::provider::Machine,
     /// The next pass draws the whole screen: a frame was held.
     held_full: bool,
     /// Desktops of sessions running in the background (fast user switching), by uid.
@@ -29,7 +31,7 @@ pub(crate) struct Desk {
 impl Desk {
     pub(crate) fn new(screen: udesk::Screen, fb: video::Framebuffer, minute: i64) -> Desk {
         let (px, py) = ((fb.w / 2) as i32, (fb.h / 2) as i32);
-        Desk { screen, fb, redraw: Redraw::None, px, py, button: false, other: false, raw_input_at: 0, last_min: minute, last_s: 0, last_bars: 0, next_bars: 0,
+        Desk { screen, fb, redraw: Redraw::None, px, py, button: false, other: false, raw_input_at: 0, last_min: minute, last_s: 0, last_bars: 0, next_bars: 0, machine: Default::default(),
             held_full: false, parked: Vec::new(), surfaces: surface::Surfaces::default(), layers_told: false }
     }
     pub(crate) fn framebuffer(&self) -> &video::Framebuffer { &self.fb }
@@ -99,6 +101,7 @@ impl Desk {
                         let new = x.new_keys(&rep);
                         keyboard::usb_report(&new, &rep, &mut usb_keys);
                     }
+                    uusb::Role::Media => keyboard::media_report(rep[0], rep[1], &mut usb_keys),
                     uusb::Role::Mouse => usb_motion.push(Motion::parse(&rep)),
                 }
             }
@@ -178,8 +181,16 @@ impl Desk {
         if t >= self.next_bars {
             self.next_bars = t + 300;
             let (bars, stale) = con.s.host.hw.nic.as_mut().map_or((0, false), |n| (n.wifi_bars(), core::mem::take(&mut n.wifi_bar_stale)));
-            if bars != self.last_bars || stale { self.last_bars = bars; self.screen.set_net(bars, con); self.repaint(); }
+            let anew = udesk::started_anew();
+            if bars != self.last_bars || stale || anew { self.last_bars = bars; self.screen.set_net(bars, con); self.repaint(); }
+            self.tell_machine(con, anew);
         }
+    }
+
+    /// Tells the screen how loud it is and what the battery has, when that is not what it knows.
+    fn tell_machine(&mut self, con: &mut Console, anew: bool) {
+        let m = aurora_gfx::provider::Machine { volume: con.s.host.hw.hda.as_ref().and_then(|h| h.volume()), battery: acpisvc::battery() };
+        if anew || self.machine != m { self.machine = m; self.screen.set_machine(m, con); self.repaint(); }
     }
 
     /// What Files shows changed: it is told, and reads it again when it has the time.
@@ -246,6 +257,8 @@ impl Desk {
             let mut old = core::mem::replace(&mut self.screen, next);
             old.close(aurora_gfx::App::Player, con);
             self.parked.push((from, old));
+            // Before it applies what its person kept.
+            self.tell_machine(con, true);
             self.screen.resume(con, now_ms, fresh);
             serial::write_line(&format!("session: {} at the screen, {} session(s) in the background ({} KiB heap in use)",
                 con.s.me.name, self.parked.len(), heap::stats().0 / 1024));

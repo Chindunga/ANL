@@ -387,7 +387,7 @@ mod tests {
     }
 
     /// Everything a receiver has is used at once: the keyboard, the mouse with the wheel as it describes it, and the
-    /// stick. Its volume keys are not taken for a mouse.
+    /// stick. Its volume keys are not taken for a mouse, and what is held goes with it.
     #[test]
     fn a_receiver() {
         aurora_userland::start(|| {});
@@ -397,17 +397,23 @@ mod tests {
         bus.enumerate();
         assert_eq!(bus.devices.len(), 1);
         let d = &bus.devices[0];
-        assert_eq!(d.iface, "HID boot keyboard + Mass storage (SCSI, bulk-only) + HID boot mouse with a wheel");
-        assert_eq!((d.pipes.iter().map(|p| p.ep).collect::<Vec<_>>(), d.bulk_in, d.bulk_out, d.ifnum), (vec![0x81, 0x82], 0x84, 0x04, 2));
+        assert_eq!(d.iface, "HID boot keyboard + HID (keys for the sound) + Mass storage (SCSI, bulk-only) + HID boot mouse with a wheel");
+        assert_eq!((d.pipes.iter().map(|p| p.ep).collect::<Vec<_>>(), d.bulk_in, d.bulk_out, d.ifnum), (vec![0x81, 0x83, 0x82], 0x84, 0x04, 2));
         assert_eq!(bus.sticks().len(), 1);
-        // One report of each: no hot plug, the key `a`, nothing more; then a movement by 5 and -2 with one step down.
-        let said = [9, 3, 0, 0, 4, 0, 0, 0, 0, 0, 9, 4, 1, 1, 5, 0xE0, 0xFF, 0xFF, 0x0F, 0, 9];
+        // Reports of each: no hot plug, the key `a`, nothing more; louder, then quieter instead, and the same again; then a
+        // movement by 5 and -2 with one step down.
+        let said = [9, 3, 0, 0, 4, 0, 0, 0, 0, 0, 9, 3, 0xE9, 0, 0, 0, 0, 0, 0, 0, 3, 0xEA, 0, 0, 0, 0, 0, 0, 0, 3, 0xEA, 0, 0, 0, 0, 0, 0, 0, 9, 4, 1, 1, 5, 0xE0, 0xFF, 0xFF, 0x0F, 0, 9];
         bus.hc.script = Script { data: &said, at: 0 };
         let got = bus.poll();
-        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got.len(), 4, "{got:?}");
         assert_eq!(got[0], (crate::usbcore::Role::Keyboard, [0, 0, 4, 0, 0, 0, 0, 0]));
-        let m = usb::Motion::parse(&got[1].1);
+        assert_eq!(got[1..3], [(crate::usbcore::Role::Media, [usb::MEDIA_LOUDER, 0, 0, 0, 0, 0, 0, 0]), (crate::usbcore::Role::Media, [usb::MEDIA_QUIETER, usb::MEDIA_LOUDER, 0, 0, 0, 0, 0, 0])]);
+        let m = usb::Motion::parse(&got[3].1);
         assert_eq!((m.buttons, m.x, m.y, m.wheel), (1, 5, -2, 1), "{m:?}");
+        // Pulled out with keys held: they are let go.
+        assert!(bus.unplug("1"));
+        bus.hc.script = Script { data: &[9], at: 0 };
+        assert_eq!(bus.poll(), [(crate::usbcore::Role::Keyboard, [0; 8]), (crate::usbcore::Role::Media, [0, usb::MEDIA_QUIETER, 0, 0, 0, 0, 0, 0])]);
         for d in std::mem::take(&mut bus.devices) { bus.hc.closed(&d); }
         aurora_userland::stop();
     }

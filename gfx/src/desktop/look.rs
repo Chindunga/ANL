@@ -13,6 +13,7 @@ pub fn known(key: &str, value: &str) -> bool {
         "wallpaper" => value == "own" || wallpaper(value).is_some(),
         "accent" => value == "auto" || accent(value).is_some(),
         "keys" => crate::keys::Own::parse(value).is_some(),
+        "volume" => crate::volume::parse(value).is_some(),
         "picture" => value.starts_with('/') && !value.contains(char::is_control),
         _ => false,
     }
@@ -207,7 +208,7 @@ impl Desktop {
     }
 
     /// Remembers a choice for the next time this person signs in.
-    fn keep(&mut self, key: &str, value: &str, p: &mut dyn Provider) {
+    pub(super) fn keep(&mut self, key: &str, value: &str, p: &mut dyn Provider) {
         if let Err(e) = p.keep(key, value) { self.trace.push(format!("look: {} is not kept: {}", key, e)); }
     }
 
@@ -220,6 +221,7 @@ impl Desktop {
             "accent" => accent_name(self.settings.look.accent),
             "picture" => self.settings.look.own.clone(),
             "keys" => self.own_keys.text(),
+            "volume" => self.volume_now(),
             _ if self.wall_kind == OWN_WALL && self.own_shown != self.settings.look.own => String::new(),
             _ => wallpaper_name(self.wall_kind),
         }
@@ -230,6 +232,7 @@ impl Desktop {
         let ok = crate::provider::style::OK;
         match key {
             "keys" => self.set_own_keys(value),
+            "volume" => self.volume_kept(value, p),
             "mode" => { self.set_theme(value == "dark"); self.mark(App::Settings); out.push(format!("{}appearance: {}", ok, value)); }
             "accent" => { self.set_look(self.settings.look.wall, accent(value)); out.push(format!("{}accent: {}", ok, value)); }
             // The next line says whether it is shown.

@@ -45,6 +45,7 @@ pub mod place;
 mod region;
 mod select;
 mod shoot;
+mod sound;
 mod zoom;
 
 /// Most the screen magnifier enlarges.
@@ -78,6 +79,8 @@ pub enum Key {
     Zoom(i8),
     /// Shift with a key that moves: programs select text with it, everything else takes it as the key alone.
     Shift(Way),
+    /// The keyboard's own keys for the sound: louder (1), quieter (-1), off and on (0); and play or pause.
+    Volume(i8), Play,
     /// Super+Ctrl with Left or Right, with Shift too, or Super with 1 to 4: another desktop.
     Desk(desks::To),
     /// Print, or Super+Shift with 3, 4 or 5: a picture of the screen goes to Pictures.
@@ -430,6 +433,10 @@ pub struct Desktop {
     pub centre: Centre,
     /// The Wi-Fi state on the bar's signal icon: 0 not connected, 1 to 3 bars.
     net: u8,
+    /// What the battery has in percent, and whether it is being charged; None without one.
+    battery: Option<(u8, bool)>,
+    /// How loud it is, its panel and its note (`desktop/sound.rs`).
+    sound: sound::Sound,
     /// The Wi-Fi menu, while open (from the signal icon on the bar).
     pub wifi: Option<WifiMenu>,
     /// The bar's menus: where each is now, the open one, and the line the list of keys is on while it shows.
@@ -636,6 +643,7 @@ impl Desktop {
             notes: NotesState::default(),
             notes_edited: None,
             settings: SettingsState::default(), soft: SoftState::default(), prompt: None, elevate: None,
+            battery: None, sound: Default::default(),
             player: PlayerState::default(), tasks: task_manager::State::default(), media_requests: Vec::new(),
             find_open: false, query: String::new(), sel: 0, hits: Vec::new(),
             user: p.user_name(), admin: p.is_admin(), home,
@@ -706,7 +714,7 @@ impl Desktop {
         if s == self.net { return; }
         self.trace.push(format!("bar: wifi {}", if s == 0 { String::from("not connected") } else { format!("connected, {s} bar(s)") }));
         self.net = s;
-        let (x, y, w, h) = chrome::bar_signal(self.w as f32);
+        let (x, y, w, h) = chrome::bar_signal(self.w as f32, self.battery.is_some());
         self.dirty_region(self.on_screen(Rect::new(x, y, w, h)));
     }
 
@@ -885,6 +893,7 @@ impl Desktop {
         self.present_rect(ext);
         if open {
             if self.centre.open { self.set_centre(false); }
+            self.set_sound(false);
             let m = WifiMenu::new(&p.wifi_networks());
             self.trace.push(format!("wifi menu: open, {} network(s){}", m.nets.len(), m.connected().map(|i| format!(", connected to '{}'", m.nets[i].ssid)).unwrap_or_default()));
             self.wifi = Some(m);
@@ -968,6 +977,7 @@ impl Desktop {
 
     fn sheet_for(&mut self, path: &str, p: &mut dyn Provider) -> Redraw {
         if self.wifi.is_some() { self.set_wifi(false, p); }
+        self.set_sound(false);
         if self.centre.open { self.set_centre(false); }
         let s = PrintSheet::new(path, p.printers());
         self.trace.push(format!("print sheet: open for {}, {} printer(s)", s.name(), s.printers.len()));
@@ -2151,6 +2161,7 @@ impl Desktop {
         }
         if let Some(s) = &self.switcher { soon(s.2); }
         if let Some(t) = self.desk_told { soon(t); }
+        if let Some(t) = self.sound_due() { soon(t); }
         for a in self.clients.iter().filter_map(|c| c.asked) { soon(a.2 + SURF_SIZE_WAIT_MS); }
         if let Some(at) = self.notes_edited { soon(at); }
         if let Some(a) = &self.settings.region.asked { soon(a.3); }
@@ -2177,6 +2188,7 @@ impl Desktop {
     /// Shows the sign-in screen. File keys are kept; signing in checks the
     /// PIN again (and re-derives the keys).
     pub fn lock(&mut self, why: &str, p: &mut dyn Provider) {
+        self.keep_volume(p);
         self.dirty_all();
         self.shelf_focus = None;
         self.keyboard_window = false;
@@ -2200,6 +2212,7 @@ impl Desktop {
         (self.centre.open, self.centre.at) = (false, None);
         // The menu goes, and a passphrase being typed with it.
         self.wifi = None;
+        self.sound_away(true);
         self.menu = None;
         self.key_list = None;
         self.placing = None;
@@ -2331,7 +2344,7 @@ impl Desktop {
         if self.toast.as_ref().map_or(false, |t| t.since != 0 && now_ms >= t.until) { self.toast = None; self.toast_damage(); r = Redraw::Full; }
         if self.unanswered_sizes() { r = Redraw::Full; }
         if self.switcher.as_ref().is_some_and(|s| now_ms >= s.2) { self.hide_switcher(); r = Redraw::Full; }
-        if self.desk_tick() { r = Redraw::Full; }
+        if self.desk_tick() | self.sound_tick(p) { r = Redraw::Full; }
         if !self.clipboard.is_empty() && now_ms >= self.clip_at.saturating_add(CLIP_TTL_MS) {
             self.clipboard.clear();
             self.trace.push(format!("clipboard: emptied ({} min old)", CLIP_TTL_MS / 60_000));
@@ -2513,6 +2526,7 @@ impl Desktop {
     fn goes_on(&self, k: Key) -> bool {
         match k {
             Key::Up | Key::Down | Key::Left | Key::Right | Key::Home | Key::End | Key::PageUp | Key::PageDown | Key::Shift(_) | Key::Tab | Key::BackTab | Key::CycleWindow(_) => true,
+            Key::Volume(by) => by != 0,
             Key::Char(_) | Key::Backspace | Key::Delete | Key::Erase | Key::Enter | Key::Ctrl(_) => {
                 let program = matches!(self.keyboard_app(), Some(App::Client(_)));
                 let types = !matches!(k, Key::Enter | Key::Ctrl(_));
@@ -2542,6 +2556,9 @@ impl Desktop {
         let ev = match ev { Event::Key(k) => { let (k, shift) = k.plain(); self.shift = shift; Event::Key(if k == Key::Copy && self.focused() != Some(App::Terminal) { Key::Ctrl('c') } else { k }) } e => e };
         // The magnifier works everywhere, the lock screen and prompts included.
         if let Event::Key(Key::Zoom(d)) = ev { return self.zoom_key(d, p); }
+        // So do the keys for the sound.
+        if let Event::Key(Key::Volume(by)) = ev { return self.volume_key(by, p); }
+        if ev == Event::Key(Key::Play) { return self.play_key(); }
         self.led_by(matches!(ev, Event::Key(_)));
         self.keep_zoom(p);
         if self.locked.is_some() {
@@ -2572,6 +2589,7 @@ impl Desktop {
                 self.cursor = self.onto_outputs(x, y);
                 if let Some((app, grab)) = self.bar_drag.filter(|_| self.button) { return self.bar_moved(app, grab); }
                 if self.time_drag && self.button { return self.time_moved(); }
+                if self.sound.held && self.button { return self.sound_moved(p); }
                 if self.term_drag.is_some() && self.button { return self.term_select(); }
                 if self.files.band.is_some() && self.button { return self.band_moved(); }
                 // A drag that began in a program window's content goes on being that window's.
@@ -2631,8 +2649,9 @@ impl Desktop {
                 if down == self.button { return Redraw::None; }
                 self.button = down;
                 // (Let go of while the screen was locked, say: that went nowhere.)
-                if down { self.time_drag = false; }
+                if down { (self.time_drag, self.sound.held) = (false, false); }
                 if !down {
+                    if core::mem::take(&mut self.sound.held) { return Redraw::None; }
                     if self.bar_drag.take().is_some() { return Redraw::None; }
                     if core::mem::take(&mut self.time_drag) { if let Some((to, _)) = self.player.aim { self.player_to(to); } return Redraw::Full; }
                     if self.term_drag.take().is_some() { self.term_selected(); return Redraw::None; }
@@ -2679,7 +2698,7 @@ impl Desktop {
                 Redraw::None
             }
             Event::Key(k) => self.key(k, p),
-            Event::Wheel(n) => self.wheel(n),
+            Event::Wheel(n) => self.wheel(n, p),
             Event::Menu => self.menu_here(),
             Event::Held(_) | Event::With { .. } => Redraw::None, // it became a key above
         }
@@ -2738,7 +2757,7 @@ impl Desktop {
     }
 
     /// The wheel turned by `n` steps, down for more than 0: what is under the pointer scrolls, in front or not.
-    fn wheel(&mut self, n: i32) -> Redraw {
+    fn wheel(&mut self, n: i32, p: &mut dyn Provider) -> Redraw {
         let n = n.clamp(-100, 100);
         let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
         let w = self.w as f32;
@@ -2747,6 +2766,7 @@ impl Desktop {
             self.present_rect(centre::panel_extent(w));
             return Redraw::Full;
         }
+        if let Some(r) = self.sound_wheel(n, x, y, p) { return r; }
         if self.find_open || self.switcher.is_some() || self.wifi.as_ref().is_some_and(|m| wifimenu::panel_rect(w, m).contains(x, y)) { return Redraw::None; }
         let Some(i) = (0..self.wins.len()).rev().find(|&i| !self.wins[i].min && self.wins[i].r.contains(x, y)) else { return Redraw::None };
         if let App::Client(slot) = self.wins[i].app {
@@ -2793,6 +2813,7 @@ impl Desktop {
     fn press(&mut self, p: &mut dyn Provider) -> Redraw {
         let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
         let wf = self.w as f32;
+        let batt = self.battery.is_some();
         let inside = |r: (f32, f32, f32, f32)| x >= r.0 && y >= r.1 && x < r.0 + r.2 && y < r.1 + r.3;
         if self.find_open {
             let fr = chrome::find_rect(wf, self.hits.len());
@@ -2803,7 +2824,7 @@ impl Desktop {
                 }
                 return Redraw::None;
             }
-            if !inside(chrome::bar_find_pill(wf)) { self.set_find(false, p); return Redraw::Full; }
+            if !inside(chrome::bar_find_pill(wf, batt)) { self.set_find(false, p); return Redraw::Full; }
         }
         if self.switcher.is_some() { self.hide_switcher(); }
         if self.centre.open {
@@ -2819,16 +2840,21 @@ impl Desktop {
                 }
                 return Redraw::Full;
             }
-            if !wifimenu::icon_rect(wf).contains(x, y) { self.set_wifi(false, p); return Redraw::Full; }
+            if !wifimenu::icon_rect(wf, batt).contains(x, y) { self.set_wifi(false, p); return Redraw::Full; }
+        }
+        if self.sound.open {
+            if let Some(r) = self.sound_press(x, y, p) { return r; }
+            if !inside(chrome::bar_speaker(wf, batt)) { self.set_sound(false); return Redraw::Full; }
         }
         if self.toast.is_some() && inside(lock::toast_rect(wf)) { self.toast = None; self.toast_damage(); return Redraw::Full; }
         // Bar (on the primary output; an extended output above it has none).
         if y >= 0.0 && y < BAR_H && x >= 0.0 && x < wf {
             if centre::clock_rect(wf).contains(x, y) { let o = !self.centre.open; self.set_centre(o); return Redraw::Full; }
             if inside(chrome::bar_avatar(wf)) { self.lock("bar", p); return Redraw::Full; }
-            if wifimenu::icon_rect(wf).contains(x, y) { let o = self.wifi.is_none(); self.set_wifi(o, p); return Redraw::Full; }
-            if inside(chrome::bar_find_pill(wf)) { let o = !self.find_open; self.set_find(o, p); return Redraw::Full; }
-            if self.desks_used().is_some() { if let Some(n) = chrome::bar_desk_at(wf, x) { self.go_desk(n, false); return Redraw::Full; } }
+            if inside(chrome::bar_speaker(wf, batt)) { let o = !self.sound.open; self.set_sound(o); return Redraw::Full; }
+            if wifimenu::icon_rect(wf, batt).contains(x, y) { let o = self.wifi.is_none(); self.set_wifi(o, p); return Redraw::Full; }
+            if inside(chrome::bar_find_pill(wf, batt)) { let o = !self.find_open; self.set_find(o, p); return Redraw::Full; }
+            if self.desks_used().is_some() { if let Some(n) = chrome::bar_desk_at(wf, batt, x) { self.go_desk(n, false); return Redraw::Full; } }
             if let Some(t) = self.menu_under(x, y) {
                 self.open_menu(t, false, p);
                 if let Some(m) = &mut self.menu { m.held = true; }
@@ -3038,6 +3064,7 @@ impl Desktop {
         if k == Key::Lock { self.lock("Super+L", p); return Redraw::Full; }
         if let Some(r) = self.placing_key(k) { return r; }
         if self.wifi.is_some() { let r = self.wifi_key(k, p); if r != Redraw::None || self.wifi.as_ref().is_some_and(|m| m.asking.is_some()) { return r; } }
+        if let Some(r) = self.sound_panel_key(k, p) { return r; }
         if let Some(r) = self.centre_key(k, p) { return r; }
         // Unicode input method for the text fields (Terminal, Find): Ctrl+U, a hex code, Space or Enter.
         let text_field = self.find_open || (self.shelf_focus.is_none() && self.focused() == Some(App::Terminal));
@@ -3875,9 +3902,14 @@ impl Desktop {
     fn load_prefs(&mut self, p: &mut dyn Provider, other_person: bool) {
         let path = format!("{}/.aura-prefs", self.home.trim_end_matches('/'));
         let text = p.read_text(&path).unwrap_or_default();
-        if text.is_empty() && !other_person { return; }
+        if text.is_empty() && !other_person {
+            // The sound card is the machine's: it is as the person at the screen before had it, though this desktop is new.
+            if !self.volume_chosen() { self.volume_kept("100", p); }
+            return;
+        }
         let mut want: Vec<(&str, String)> = alloc::vec![("reader", String::from("off")), ("text", String::from("100")), ("contrast", String::from("off")),
             ("motion", String::from("full")), ("zoom", String::from("1")), ("repeat", String::from("normal")), ("locale", String::from("en-GB")), ("keyboard", String::from("us")),
+            ("volume", String::from("100")),
             // (`picture` is where the person's own wallpaper is: before `wallpaper`, which may ask for it.)
             ("picture", String::new()), ("wallpaper", crate::theme::WALLPAPERS[0].to_lowercase()), ("accent", String::from("auto")), ("mode", String::from("light")), ("keys", String::new())];
         let mut saved = 0;
@@ -3899,7 +3931,7 @@ impl Desktop {
         let on = |b: bool| if b { "on" } else { "off" };
         for (k, v) in want {
             // Chosen on the sign-in screen just now, it is for whoever signed in.
-            if k == "zoom" && self.zoom_unsaved { continue; }
+            if k == "zoom" && self.zoom_unsaved || k == "volume" && self.volume_chosen() { continue; }
             let now = match k {
                 "zoom" => format!("{}", self.zoom),
                 "repeat" => String::from(REPEATS[a.repeat.min(3)]),
@@ -3911,7 +3943,7 @@ impl Desktop {
             match k {
                 "locale" | "keyboard" => self.run_quiet(&format!("{} {}", k, v), p),
                 "keys" => self.set_own_keys(&v),
-                "picture" | "wallpaper" | "accent" | "mode" => { let _ = self.look_command(k, &v, p); }
+                "picture" | "wallpaper" | "accent" | "mode" | "volume" => { let _ = self.look_command(k, &v, p); }
                 _ => { let _ = self.access_command(k, &v); }
             }
         }
@@ -3961,13 +3993,14 @@ impl Desktop {
             }
             // The code to write down is for the eyes: it is not said, and not logged.
             if !ls.msg.is_empty() { d = d.child(Node::new(Role::Status, ls.msg.clone(), full).live(Live::Said)); }
-            return root.child(d);
+            return self.sound_told().into_iter().fold(root.child(d), |r, n| r.child(n));
         }
         if let Some(s) = self.sheet.as_ref().filter(|_| self.prompt.is_none() && self.elevate.is_none()) {
             return root.child(s.node(wf, hf));
         }
         if let Some(d) = self.asking_node().filter(|_| self.prompt.is_none() && self.elevate.is_none()) { return root.child(d); }
         if let Some(m) = self.menu_node().filter(|_| self.prompt.is_none() && self.elevate.is_none()) { return root.child(m); }
+        if let Some(n) = self.sound_node().filter(|_| self.prompt.is_none() && self.elevate.is_none()) { return root.child(n); }
         // The Wi-Fi menu has the keys while open: its rows, or its passphrase field (how many characters, never which).
         if let Some(m) = &self.wifi {
             let panel = crate::wifimenu::panel_rect(wf, m);
@@ -3993,7 +4026,7 @@ impl Desktop {
             return root.child(d);
         }
         let bar = self.bar_menus.iter().fold(Node::new(Role::MenuBar, "Bar", Rect::new(0.0, 0.0, wf, BAR_H)), |b, (_, r, name)| b.child(Node::new(Role::Menu, name.as_str(), *r)));
-        root = root.child(bar.child(Node::new(Role::Status, "Clock", Rect::new(0.0, 0.0, wf, BAR_H)).value(self.clock.clone())));
+        root = root.child(self.bar_nodes(bar.child(Node::new(Role::Status, "Clock", Rect::new(0.0, 0.0, wf, BAR_H)).value(self.clock.clone()))));
         let (_, _, _, items) = chrome::shelf_layout(wf, hf);
         let mut shelf = Node::new(Role::Toolbar, "Shelf", Rect::new(0.0, hf - SHELF_H - 12.0, wf, SHELF_H));
         let n = chrome::SHELF_ITEMS.len();
@@ -4083,7 +4116,7 @@ impl Desktop {
             root = root.child(d);
         }
         if let Some(t) = &self.toast { root = root.child(Node::new(Role::Status, t.title.clone(), full).value(t.body.clone())); }
-        self.placing_nodes().into_iter().chain(self.desk_node()).chain(self.pick_nodes()).fold(root, |r, n| r.child(n))
+        self.placing_nodes().into_iter().chain(self.desk_node()).chain(self.sound_told()).chain(self.pick_nodes()).fold(root, |r, n| r.child(n))
     }
 
     /// The Unicode input method. Returns the key to handle (a composed character, or `k` untouched), or None
@@ -4670,6 +4703,7 @@ impl Desktop {
         let (app, menus) = crate::menubar::places(&mut self.fonts, app, &self.clock, titles, wf);
         self.bar_menus = menus;
         let (accent, find_open, admin, unread, net) = (self.accent, self.find_open, self.admin, self.centre.unread > 0, self.net);
+        let (battery, volume) = (self.battery, self.sound.now);
         let (clock, user, fonts, menus) = (&self.clock, &self.user, &mut self.fonts, &self.bar_menus);
         self.comp.compose(&scene, &mut |cv: &mut Canvas| {
             if let Some(r) = outline { Self::focus_outline(cv, r, WIN_R); }
@@ -4683,7 +4717,7 @@ impl Desktop {
                 cv.fill_rrect(x - width / 2.0, sy - 31.0, width, 26.0, 6.0, BLACK, 1.0);
                 fonts.draw_centered(cv, face, 15.0, x, sy - 13.0, label, WHITE, 1.0);
             }
-            let info = BarInfo { app: &app, clock, find_open, accent, user, admin, unread, net, menus, desks };
+            let info = BarInfo { app: &app, clock, find_open, accent, user, admin, unread, net, battery, volume, menus, desks };
             chrome::bar(cv, fonts, &info, wf);
         });
         self.trace.append(&mut self.comp.trace);
@@ -4693,7 +4727,7 @@ impl Desktop {
     /// Something is drawn over the windows (a panel, a menu, a question, a caption), besides a toast.
     fn covered(&self) -> bool {
         self.locked.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.menu.is_some() || self.label.is_some() || self.key_list.is_some() || self.placing.is_some() || self.shots.picking() || self.sheet.is_some() || self.asking.is_some()
-            || self.switcher.is_some() || self.desk_told.is_some() || self.prompt.is_some() || self.elevate.is_some() || self.ime.is_some() || !self.ime_caption.is_empty()
+            || self.switcher.is_some() || self.desk_told.is_some() || self.sound_covers() || self.prompt.is_some() || self.elevate.is_some() || self.ime.is_some() || !self.ime_caption.is_empty()
             || (self.access.reader && !self.caption.is_empty())
     }
     /// The bar, or the shelf (its shadow, or the name over what has the keyboard there), is drawn over a window at `r`.
@@ -4899,18 +4933,19 @@ impl Desktop {
             if l.pending { l.shown = true; }
             if self.lock_bg.is_none() { self.lock_bg = Some(self.lock_backdrop()); }
             if self.parts.is_empty() {
-                lock::render(&mut self.comp.back, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent);
+                lock::render(&mut self.comp.back, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent, self.net, self.battery);
             } else {
                 // The sign-in screen is laid out on the primary output; the extended one goes dark, so no
                 // window shows there while the screen is locked.
                 let mut prim = Canvas::new(self.w, self.h, 0);
-                lock::render(&mut prim, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent);
+                lock::render(&mut prim, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent, self.net, self.battery);
                 let cw = self.comp.back.w;
                 for y in 0..self.h {
                     self.comp.back.px[y * cw..y * cw + self.w].copy_from_slice(&prim.px[y * self.w..(y + 1) * self.w]);
                     for p in self.comp.back.px[y * cw + self.w..(y + 1) * cw].iter_mut() { *p = 0x0010_1018; }
                 }
             }
+            self.draw_sound();
             self.draw_toast();
             self.draw_caption();
             self.saved_at = None;
@@ -4979,6 +5014,7 @@ impl Desktop {
         if let Some(e) = &self.elevate { if self.locked.is_none() { sysui::elevation_prompt(&mut self.comp.back, &mut self.fonts, e, self.accent, &pal); } }
         self.draw_placing();
         self.draw_desk();
+        self.draw_sound();
         self.draw_toast();
         self.draw_label();
         self.draw_pick();

@@ -280,22 +280,23 @@ pub fn controls(cv: &mut Canvas, right: f32, cy: f32, dark: bool) {
 // ---------------------------------------------------------------- bar
 
 /// `unread`: notifications arrived since the notification centre was last opened (a dot by the clock). `net`: the
-/// Wi-Fi state, 0 not connected (faint bars), 1 to 3 bars lit by signal.
-pub struct BarInfo<'a> { pub app: &'a str, pub clock: &'a str, pub find_open: bool, pub accent: Color, pub user: &'a str, pub admin: bool, pub unread: bool, pub net: u8,
+/// Wi-Fi state, 0 not connected (faint bars), 1 to 3 bars lit by signal. `battery`: what it has, in percent, and whether it is
+/// being charged; a machine without one shows none.
+pub struct BarInfo<'a> { pub app: &'a str, pub clock: &'a str, pub find_open: bool, pub accent: Color, pub user: &'a str, pub admin: bool, pub unread: bool, pub net: u8, pub battery: Option<(u8, bool)>, pub volume: crate::volume::Volume,
     /// The menus (see `menubar::places`).
     pub menus: &'a [(usize, crate::desktop::Rect, String)],
     /// Which desktop shows, and which have windows (bits), if there is more than one.
     pub desks: Option<(u8, u8)> }
 
-/// Hit regions on the bar (for the window manager).
-pub fn bar_find_pill(w: f32) -> (f32, f32, f32, f32) {
-    let right = bar_status_right(w) - 36.0 - 36.0 - 30.0;
+/// Hit regions on the bar (for the window manager). `battery`: whether it shows one, which moves what stands left of it.
+pub fn bar_find_pill(w: f32, battery: bool) -> (f32, f32, f32, f32) {
+    let right = bar_speaker_right(w, battery) - 36.0 - 30.0;
     (right - 74.0, BAR_H * 0.5 - 11.0, 74.0, 22.0)
 }
 /// The boxes for the desktops, left of the Find button.
-fn bar_desk(w: f32, i: u8) -> (f32, f32, f32, f32) { (bar_find_pill(w).0 - 74.0 + i as f32 * 15.0, BAR_H * 0.5 - 4.5, 11.0, 9.0) }
+fn bar_desk(w: f32, battery: bool, i: u8) -> (f32, f32, f32, f32) { (bar_find_pill(w, battery).0 - 74.0 + i as f32 * 15.0, BAR_H * 0.5 - 4.5, 11.0, 9.0) }
 /// The one at `x`.
-pub fn bar_desk_at(w: f32, x: f32) -> Option<u8> { (0..crate::desktop::desks::DESKS).find(|&i| { let b = bar_desk(w, i); x >= b.0 - 2.0 && x < b.0 + b.2 + 2.0 }) }
+pub fn bar_desk_at(w: f32, battery: bool, x: f32) -> Option<u8> { (0..crate::desktop::desks::DESKS).find(|&i| { let b = bar_desk(w, battery, i); x >= b.0 - 2.0 && x < b.0 + b.2 + 2.0 }) }
 /// The account avatar at the right end of the bar (click to lock the screen).
 pub fn bar_avatar(w: f32) -> (f32, f32, f32, f32) {
     (bar_status_right(w) - 22.0, 0.0, 24.0, BAR_H)
@@ -304,9 +305,14 @@ pub fn bar_avatar(w: f32) -> (f32, f32, f32, f32) {
 pub const BAR_NAME_X: f32 = BAR_PAD_X + 40.0;
 pub fn bar_mark() -> (f32, f32, f32, f32) { (0.0, 0.0, BAR_PAD_X + 32.0, BAR_H) }
 /// The signal icon (what a change of the Wi-Fi state damages).
-pub fn bar_signal(w: f32) -> (f32, f32, f32, f32) {
-    (bar_status_right(w) - 36.0 - 36.0 - 22.0, 0.0, 26.0, BAR_H)
+pub fn bar_signal(w: f32, battery: bool) -> (f32, f32, f32, f32) {
+    (bar_speaker_right(w, battery) - 36.0 - 22.0, 0.0, 26.0, BAR_H)
 }
+/// The speaker (click for the volume).
+pub fn bar_speaker(w: f32, battery: bool) -> (f32, f32, f32, f32) { (bar_speaker_right(w, battery) - 25.0, 0.0, 28.0, BAR_H) }
+/// The battery, on a machine that has one.
+pub fn bar_battery(w: f32) -> (f32, f32, f32, f32) { (bar_status_right(w) - 60.0, 0.0, 30.0, BAR_H) }
+fn bar_speaker_right(w: f32, battery: bool) -> f32 { bar_status_right(w) - 36.0 - if battery { 36.0 } else { 0.0 } }
 fn bar_status_right(w: f32) -> f32 { w - BAR_PAD_X - 14.0 }
 
 fn bar_surface(cv: &mut Canvas) {
@@ -329,19 +335,21 @@ pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
     }
 
     let mut rx = bar_status_right(w);
+    let batt = b.battery.is_some();
     icons::avatar(cv, f, rx - 10.0, cy, 10.5, b.user, b.admin);
-    rx -= 36.0;
-    icons::battery(cv, rx - 22.0, cy - 6.0, 22.0, 12.0, 0.82, ON_GLASS, 0.95);
+    if let Some(v) = b.battery { icons::battery(cv, rx - 58.0, cy - 6.0, 22.0, 12.0, v, ON_GLASS, 0.95); }
+    rx = bar_speaker_right(w, batt);
+    crate::volume::speaker(cv, rx - 11.0, cy, 16.0, b.volume, ON_GLASS, 0.95);
     rx -= 36.0;
     icons::signal(cv, rx - 16.0, cy - 7.0, 14.0, b.net, ON_GLASS, 0.95);
     if let Some((on, used)) = b.desks {
         for i in 0..crate::desktop::desks::DESKS {
-            let (x, y, w, h) = bar_desk(w, i);
+            let (x, y, w, h) = bar_desk(w, batt, i);
             let (c, a) = if i == on { (b.accent, 1.0) } else { (WHITE, if used >> i & 1 != 0 { 0.62 } else { 0.22 }) };
             cv.fill_rrect(x, y, w, h, 2.5, c, a);
         }
     }
-    let (px, py, pw, ph) = bar_find_pill(w);
+    let (px, py, pw, ph) = bar_find_pill(w, batt);
     let (pa, pc) = if b.find_open { (0.30, b.accent) } else { (0.10, WHITE) };
     cv.fill_rrect(px, py, pw, ph, 11.0, pc, pa);
     icons::magnifier(cv, px + 15.0, cy, 12.0, ON_GLASS, 1.0);
@@ -504,29 +512,39 @@ mod bar_tests {
     }
 
     #[test]
-    fn wifi_state_changes_only_the_signal_icon() {
+    fn what_the_machine_says_changes_only_its_icon() {
         static R: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular-sub.ttf");
         static S: &[u8] = include_bytes!("../../assets/fonts/Inter-SemiBold-sub.ttf");
         let mut f = Fonts::new(R, S, R);
         let w = 1280usize;
-        let draw = |f: &mut Fonts, net: u8| {
+        type Seen = (u8, Option<(u8, bool)>, crate::volume::Volume);
+        let draw = |f: &mut Fonts, (net, battery, volume): Seen| {
             let mut cv = Canvas::new(w, BAR_H as usize, 0x506070);
-            let b = BarInfo { app: "Terminal", clock: "Thu 10:00", find_open: false, accent: WHITE, user: "alice", admin: false, desks: Some((1, 3)), unread: false, net, menus: &[] };
+            let b = BarInfo { app: "Terminal", clock: "Thu 10:00", find_open: false, accent: WHITE, user: "alice", admin: false, desks: Some((1, 3)), unread: false, net, battery, volume, menus: &[] };
             bar(&mut cv, f, &b, w as f32);
             cv.px
         };
-        let (off, full, one) = (draw(&mut f, 0), draw(&mut f, 3), draw(&mut f, 1));
-        let (x, _, iw, _) = bar_signal(w as f32);
-        let mut changed = 0;
-        for (i, (a, b)) in off.iter().zip(full.iter()).enumerate() {
-            if a != b {
-                let px = (i % w) as f32;
-                assert!(px >= x && px < x + iw, "pixel {px} changed outside the signal icon");
-                changed += 1;
+        // What differs lies within the icon, and can be seen.
+        let only = |a: &[u32], b: &[u32], (x, _, iw, _): (f32, f32, f32, f32), least: usize| {
+            let there: Vec<f32> = a.iter().zip(b).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| (i % w) as f32).collect();
+            assert!(there.iter().all(|&px| px >= x && px < x + iw), "changed outside {x}..{}", x + iw);
+            assert!(there.len() >= least, "only {} pixels changed", there.len());
+        };
+        let loud = Some((60, false));
+        for battery in [None, Some((75, false))] {
+            let batt = battery.is_some();
+            let [off, full, one] = [0, 3, 1].map(|net| draw(&mut f, (net, battery, loud)));
+            only(&off, &full, bar_signal(w as f32, batt), 20);
+            only(&one, &full, bar_signal(w as f32, batt), 10);
+            // The speaker: louder, off, and nothing to set.
+            for v in [Some((100, false)), Some((20, false)), Some((60, true)), Some((0, false)), None] {
+                only(&full, &draw(&mut f, (3, battery, v)), bar_speaker(w as f32, batt), 5);
             }
         }
-        assert!(changed > 20, "connected and not connected look different ({changed} pixels)");
-        assert_ne!(one, full, "the number of bars shows the signal");
+        // The battery: how full it is, and that it is being charged. Without one there is none to see.
+        let [full, low, plugged] = [(100, false), (20, false), (100, true)].map(|b| draw(&mut f, (3, Some(b), loud)));
+        only(&full, &low, bar_battery(w as f32), 20);
+        only(&full, &plugged, bar_battery(w as f32), 5);
     }
 
     #[test]
@@ -541,7 +559,7 @@ mod bar_tests {
             assert!(cv.px[BAR_H as usize * w..].iter().all(|pixel| *pixel == wallpaper));
             assert_eq!(bar_mark().1, 0.0);
             assert_eq!(bar_avatar(w as f32).1, 0.0);
-            let (_, y, _, h) = bar_find_pill(w as f32);
+            let (_, y, _, h) = bar_find_pill(w as f32, false);
             assert!(y >= 0.0 && y + h <= BAR_H);
             assert!(find_rect(w as f32, 1).1 > BAR_H);
         }

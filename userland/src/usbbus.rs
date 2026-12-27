@@ -13,7 +13,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use crate::usbcore::{self, bytes, class_name, delay_ms, Dma, Role, Stick};
 use crate::usbdesc::{self, Config, Endpoint, Interface};
-use crate::pointer::{self, Layout};
+use crate::pointer::{self, Layout, Media};
 use crate::uvc;
 pub use crate::usbdesc::Speed;
 #[path = "usbmsc.rs"]
@@ -63,6 +63,9 @@ pub struct Pipe {
     role: Role,
     /// A mouse's or tablet's reports, as it described them; without, they are the boot protocol's.
     pointer: Option<Layout>,
+    /// Its keys for the sound, and which of them are held.
+    media: Option<Media>,
+    held: u8,
     /// It is polled; how often in a row it failed.
     on: bool, errors: u8,
 }
@@ -108,8 +111,8 @@ impl Dev {
 }
 
 impl Pipe {
-    fn new(ep: &Endpoint, speed: Speed, role: Role, pointer: Option<Layout>) -> Pipe {
-        Pipe { ep: ep.addr, mps: ep.packet(speed), iv: ep.interval, handle: 0, role, pointer, on: false, errors: 0 }
+    fn new(ep: &Endpoint, speed: Speed, role: Role, (pointer, media): (Option<Layout>, Option<Media>)) -> Pipe {
+        Pipe { ep: ep.addr, mps: ep.packet(speed), iv: ep.interval, handle: 0, role, pointer, media, held: 0, on: false, errors: 0 }
     }
 }
 
@@ -271,14 +274,18 @@ fn storage_probe<H: Hc>(hc: &mut H, tag: &mut u32, d: &mut Dev, (va, pa): (u64, 
 }
 
 // ------------------------------------------------------------ keyboards and mice
-/// What the HID interface `i` says about its pointer, or None when it is not a mouse or tablet that can be read.
-fn layout<H: Hc>(hc: &mut H, d: &Dev, i: &Interface, (va, pa): (u64, u64)) -> Option<Layout> {
+/// What the HID interface `i` says about its pointer, when it is a mouse or tablet that can be read, and about its keys for the
+/// sound.
+fn layout<H: Hc>(hc: &mut H, d: &Dev, i: &Interface, (va, pa): (u64, u64)) -> (Option<Layout>, Option<Media>) {
     let n = i.hid_report.min(4096);
-    let ep = i.interrupt_in()?;
-    if n == 0 { return None; }
-    let got = hc.control(d, setup(0x81, 6, 0x2200, i.number as u16, n), pa)?;
+    let Some(ep) = i.interrupt_in().filter(|_| n > 0) else { return (None, None) };
+    let Some(got) = hc.control(d, setup(0x81, 6, 0x2200, i.number as u16, n), pa) else { return (None, None) };
     // One packet is read at a time: a longer report would be taken for two.
-    Layout::parse(&bytes(va, got.min(n as u32) as usize)).filter(|p| p.bytes() <= ep.packet(d.speed) as usize)
+    let (said, longest) = (bytes(va, got.min(n as u32) as usize), ep.packet(d.speed) as usize);
+    let mouse = Layout::parse(&said).filter(|p| p.bytes() <= longest);
+    // A mouse of the boot kind that is not understood speaks that protocol, which has no such keys.
+    let keys = Media::parse(&said, longest).filter(|_| mouse.is_some() || (i.sub, i.proto) != (1, 2));
+    (mouse, keys)
 }
 
 /// Has the pipes of `d` polled that are to be.
@@ -301,11 +308,13 @@ pub struct Bus<H: Hc> {
     pub changed: bool,
     /// A keyboard went: whatever was held on it is not any more.
     let_go: bool,
+    /// Keys for the sound that were held on a device that went.
+    let_go_media: u8,
     tag: u32,
 }
 
 impl<H: Hc> Bus<H> {
-    pub fn new(hc: H, kind: &'static str) -> Self { Bus { hc, kind, devices: Vec::new(), changed: true, let_go: false, tag: 0 } }
+    pub fn new(hc: H, kind: &'static str) -> Self { Bus { hc, kind, devices: Vec::new(), changed: true, let_go: false, let_go_media: 0, tag: 0 } }
 
     fn say(&self, l: String) { usbcore::log(&format!("[ ok ] usb: {}", l)); }
 
@@ -321,7 +330,7 @@ impl<H: Hc> Bus<H> {
     }
 
     /// Forgets the device at `path` and everything behind it. Returns whether there was one.
-    fn unplug(&mut self, path: &str) -> bool {
+    pub fn unplug(&mut self, path: &str) -> bool {
         let mut any = false;
         let mut i = 0;
         while i < self.devices.len() {
@@ -330,6 +339,7 @@ impl<H: Hc> Bus<H> {
                 let d = self.devices.remove(i);
                 // What was held on a keyboard is let go: no report will say so.
                 if d.role == Role::Keyboard || d.pipes.iter().any(|p| p.role == Role::Keyboard) { self.let_go = true; }
+                self.let_go_media |= d.pipes.iter().fold(0, |h, p| h | p.held);
                 self.hc.closed(&d);
                 any = true;
             } else { i += 1; }
@@ -403,16 +413,16 @@ impl<H: Hc> Bus<H> {
             let main = texts.is_empty();
             // What says it is a hub is only that: its input pipe tells of its ports.
             if d.class == 9 {
-                if let Some(ep) = i.interrupt_in() { eps.push(ep); d.pipes.push(Pipe::new(&ep, d.speed, Role::Other, None)); }
+                if let Some(ep) = i.interrupt_in() { eps.push(ep); d.pipes.push(Pipe::new(&ep, d.speed, Role::Other, (None, None))); }
                 texts.push(String::from(class_name(i.class, i.sub, i.proto)));
                 break;
             }
-            // Any interface may be a keyboard, a mouse, a stick or a printer. The others of a device that has one, or
-            // of any other device, are left alone: headsets have volume keys, mice have settings.
+            // Any interface may be a keyboard, a mouse, a stick or a printer, or have keys for the sound, as a second one of
+            // keyboards and one of headsets does. The others are left alone: mice have settings.
             let local = usbcore::local_role(i.class, i.sub, i.proto);
-            let mouse = if local == Role::Mouse { layout(hc, d, i, buf) } else { None };
+            let (mouse, keys) = if local == Role::Mouse { layout(hc, d, i, buf) } else { (None, None) };
             let boot = (i.sub, i.proto) == (1, 2);
-            if !main && (local == Role::Other || local == Role::Mouse && mouse.is_none() && !boot) { continue; }
+            if !main && (local == Role::Other || local == Role::Mouse && mouse.is_none() && keys.is_none() && !boot) { continue; }
             // devd chooses while it runs (checked by the kernel against the class); at boot the driver's own match.
             let path = if main { d.path.clone() } else { format!("{}:{}", d.path, i.number) };
             let role = usbcore::choose(&path, d.vendor, d.product, i.class, i.sub, i.proto);
@@ -427,14 +437,15 @@ impl<H: Hc> Bus<H> {
                 Role::Keyboard | Role::Mouse => {
                     // It says itself where its reports have the wheel and how fine they are. The boot protocol, which a
                     // boot mouse can always speak, has neither; other HID devices are only a mouse if they say so.
-                    let mouse = mouse.filter(|_| role == Role::Mouse);
-                    if role == Role::Mouse && mouse.is_none() && !boot { text.push_str(" (not a keyboard or mouse; not used)"); }
+                    let (mouse, keys) = if role == Role::Mouse { (mouse, keys) } else { (None, None) };
+                    if role == Role::Mouse && mouse.is_none() && keys.is_none() && !boot { text.push_str(" (not a keyboard or mouse; not used)"); }
                     else if let Some(ep) = i.interrupt_in().filter(|ep| fresh(ep) && d.pipes.len() < MAX_PIPES) {
                         if let Some(p) = &mouse { text.push_str(if p.absolute() { " (places on the screen)" } else if p.wheel() { " with a wheel" } else { "" }); }
+                        if keys.is_some() { text.push_str(" (keys for the sound)"); }
                         if i.sub == 1 { hc.control(d, setup(0x21, 0x0B, mouse.is_some() as u16, i.number as u16, 0), 0); } // SET_PROTOCOL: 0 is boot
                         hc.control(d, setup(0x21, 0x0A, 0, i.number as u16, 0), 0); // SET_IDLE
                         eps.push(ep);
-                        d.pipes.push(Pipe::new(&ep, d.speed, role, mouse));
+                        d.pipes.push(Pipe::new(&ep, d.speed, role, (mouse, keys)));
                     }
                 }
                 Role::Storage | Role::Printer => if let (Some(bo), None) = (i.bulk_out().filter(&fresh), Some(()).filter(|_| d.bulk_out != 0)) {
@@ -449,7 +460,7 @@ impl<H: Hc> Bus<H> {
                     eps.push(bo);
                     (d.role, d.ifnum, d.bulk_out, d.bout_mps) = (role, i.number, bo.addr, bo.packet(d.speed));
                 },
-                Role::Other => {}
+                Role::Other | Role::Media => {}
             }
             texts.push(text);
         }
@@ -563,6 +574,7 @@ impl<H: Hc> Bus<H> {
         self.hot_plug();
         let mut out = Vec::new();
         if core::mem::take(&mut self.let_go) { out.push((Role::Keyboard, [0; 8])); }
+        if self.let_go_media != 0 { out.push((Role::Media, [0, core::mem::take(&mut self.let_go_media), 0, 0, 0, 0, 0, 0])); }
         let mut hubs = Vec::new();
         for d in self.devices.iter_mut() {
             let mut changed = 0;
@@ -576,8 +588,12 @@ impl<H: Hc> Bus<H> {
                             match p.role {
                                 Role::Keyboard => out.push((p.role, r.first())),
                                 Role::Mouse => {
-                                    let m = match &p.pointer { Some(l) => l.read(r.bytes()), None => pointer::boot(r.bytes()) };
+                                    let m = match (&p.pointer, &p.media) { (Some(l), _) => l.read(r.bytes()), (None, None) => pointer::boot(r.bytes()), _ => None };
                                     if let Some(m) = m { out.push((p.role, m.record())); }
+                                    if let Some(k) = &p.media {
+                                        let now = k.read(r.bytes(), p.held);
+                                        if now != p.held { out.push((Role::Media, [now & !p.held, p.held & !now, 0, 0, 0, 0, 0, 0])); p.held = now; }
+                                    }
                                 }
                                 _ => changed |= u16::from_le_bytes([r.b[0], r.b[1]]),
                             }

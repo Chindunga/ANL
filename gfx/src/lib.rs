@@ -22,6 +22,7 @@ pub mod text;
 pub mod theme;
 pub mod wire;
 pub mod wifimenu;
+pub mod volume;
 pub mod printers;
 pub mod printsheet;
 pub mod filesheet;

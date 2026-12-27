@@ -99,6 +99,9 @@ pub mod ivrs;
 pub mod usbdesc;
 #[path = "../../userland/src/pointer.rs"]
 pub mod pointer;
+/// The volume steps of a sound codec's amplifiers.
+#[path = "../../userland/src/amp.rs"]
+pub mod amp;
 use aurora_userland::sysabi;
 #[path = "../../userland/src/uvc.rs"]
 pub mod uvc;

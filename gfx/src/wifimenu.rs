@@ -55,14 +55,13 @@ impl Menu {
 
 impl Drop for Menu { fn drop(&mut self) { self.clear_pass(); } }
 
-/// The signal icon on the bar (see `chrome::bar`).
-pub fn icon_rect(w: f32) -> Rect { Rect::new(w - BAR_PAD_X - 14.0 - 72.0 - 22.0, 0.0, 26.0, BAR_H) }
+/// The signal icon on the bar; `battery`: whether that shows one beside it.
+pub fn icon_rect(w: f32, battery: bool) -> Rect { let (x, y, w, h) = crate::chrome::bar_signal(w, battery); Rect::new(x, y, w, h) }
 
 pub fn panel_rect(w: f32, m: &Menu) -> Rect {
     let rows = m.nets.len().max(1) + m.extra();
     let msg = if m.msg.is_empty() { 0.0 } else { 26.0 };
-    let i = icon_rect(w);
-    Rect::new((i.x + i.w * 0.5 - PANEL_W * 0.5).min(w - PANEL_W - 8.0), BAR_H + 6.0, PANEL_W, HEAD + rows as f32 * ROW_H + msg + 10.0)
+    Rect::new(w - PANEL_W - 8.0, BAR_H + 6.0, PANEL_W, HEAD + rows as f32 * ROW_H + msg + 10.0)
 }
 /// Its shadow: how far below it, and how soft.
 const SHADOW: (f32, f32) = (12.0, 28.0);

@@ -138,6 +138,7 @@ static FONT_MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regul
 /// Logs the first HID report each legacy controller delivers per device role.
 fn first_report(bus: &str, role: uusb::Role) {
     use core::sync::atomic::AtomicBool;
+    if role == uusb::Role::Media { return; }
     static SEEN: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
     let i = (bus == "uhci") as usize * 2 + (role == uusb::Role::Mouse) as usize;
     if !SEEN[i].swap(true, Ordering::Relaxed) {

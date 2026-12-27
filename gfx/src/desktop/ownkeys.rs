@@ -107,6 +107,7 @@ impl Desktop {
         if self.find_open { self.set_find(false, p); }
         if self.centre.open { self.set_centre(false); }
         if self.wifi.is_some() { self.set_wifi(false, p); }
+        self.set_sound(false);
         if self.shelf_focus.is_some() { self.set_shelf_focus(None); }
     }
     /// An app, a folder or a file, by its path.

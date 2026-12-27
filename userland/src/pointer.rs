@@ -1,5 +1,5 @@
-//! Mice and tablets: what a USB device's HID report descriptor says about its pointer, its reports, and the packets
-//! of a PS/2 mouse. Everything becomes [`Motion`], the only thing about pointers the kernel reads. Plain `core`, so
+//! Mice and tablets, and the keys for the sound: what a USB device's HID report descriptor says about its pointer and those
+//! keys, its reports, and the packets of a PS/2 mouse. Everything becomes [`Motion`] or a few bits, all the kernel reads. Plain `core`, so
 //! the fuzz crate includes it with `#[path]` (targets `usb` and `usbbus`): the bytes come from a device.
 pub use crate::sysabi::usb::Motion;
 
@@ -42,87 +42,120 @@ const REPORT_BITS: u32 = 64 * 8;
 #[derive(Clone, Copy, Default)]
 struct Globals { page: u32, min: i64, max: i64, max_unsigned: i64, size: u32, count: u32, id: Option<u8> }
 
+/// A main item of a report descriptor, for who looks at one.
+enum Main<'a> {
+    /// A collection begins, so many deep: its kind (1: an application), and its usage.
+    Open(u32, u32, Option<u32>),
+    /// The one so deep ends.
+    Close(u32),
+    Input(Input<'a>),
+}
+
+/// Fields of a report, one after the other from the bit `first`.
+struct Input<'a> { flags: u32, first: u32, g: Globals, usages: &'a [u32], range: (u32, u32) }
+impl Input<'_> {
+    /// The fields that lie in a report that can be read, and are of a size that can: number, first bit.
+    fn fields(&self) -> impl Iterator<Item = (u32, Field)> + '_ {
+        let g = self.g;
+        // A largest value below the smallest was meant without its sign.
+        let max = if g.max < g.min { g.max_unsigned } else { g.max };
+        (0..if (1..=32).contains(&g.size) { g.count.min(REPORT_BITS) } else { 0 })
+            .map(move |k| (k, Field { bit: self.first + k * g.size, size: g.size, min: g.min, max })).take_while(|(_, f)| f.bit + f.size <= REPORT_BITS)
+    }
+    /// The usage of the field `k`. One without a page of its own is of the one in force.
+    fn usage(&self, k: u32) -> u32 {
+        let u = if self.usages.is_empty() { self.range.0.saturating_add(k).min(self.range.1) } else { self.usages[(k as usize).min(self.usages.len() - 1)] };
+        self.g.full(u)
+    }
+}
+impl Globals { fn full(&self, u: u32) -> u32 { if u >> 16 == 0 { self.page | u } else { u } } }
+
+/// Goes through a report descriptor until `f` has seen enough, and says how many bits each report had by then, by its number.
+/// `None`: it makes no sense.
+fn walk(d: &[u8], mut f: impl FnMut(Main) -> bool) -> Option<[u32; 256]> {
+    let mut g = Globals::default();
+    let mut saved = [Globals::default(); 4];
+    let mut depth = 0;
+    // Local items: the usages of the next field, listed or as a range.
+    let (mut usages, mut listed) = ([0u32; 16], 0usize);
+    let mut range = (0u32, 0u32);
+    let mut bits = [0u32; 256];
+    let mut inside = 0u32;
+    let mut at = 0;
+    while let Some(&head) = d.get(at) {
+        // A long item: nothing defined uses one.
+        if head == 0xFE { at += 3 + *d.get(at + 1)? as usize; continue; }
+        let n = [0, 1, 2, 4][head as usize & 3];
+        let Some(b) = d.get(at + 1..at + 1 + n) else { break };
+        at += 1 + n;
+        let v = b.iter().rev().fold(0u32, |v, &b| v << 8 | b as u32);
+        let signed = match n { 1 => v as u8 as i8 as i64, 2 => v as u16 as i16 as i64, _ => v as i32 as i64 };
+        let enough = match head & 0xFC {
+            0x04 => { g.page = v << 16; false }
+            0x14 => { g.min = signed; false }
+            0x24 => { (g.max, g.max_unsigned) = (signed, v as i64); false }
+            0x74 => { g.size = v; false }
+            0x84 => { g.id = Some(v as u8); false }
+            0x94 => { g.count = v; false }
+            0xA4 => { *saved.get_mut(depth)? = g; depth += 1; false }
+            0xB4 => { depth = depth.checked_sub(1)?; g = saved[depth]; false }
+            0x08 => { if let Some(u) = usages.get_mut(listed) { *u = v; listed += 1; } false }
+            0x18 => { range.0 = v; false }
+            0x28 => { range.1 = v; false }
+            0xA0 => { inside += 1; f(Main::Open(inside, v, usages[..listed].first().map(|&u| g.full(u)))) }
+            0xC0 => { let enough = f(Main::Close(inside)); if !enough { inside = inside.checked_sub(1)?; } enough }
+            0x80 => {
+                let start = &mut bits[g.id.unwrap_or(0) as usize];
+                let first = *start;
+                *start = first.saturating_add(g.size.saturating_mul(g.count)).min(REPORT_BITS + 1);
+                f(Main::Input(Input { flags: v, first, g, usages: &usages[..listed], range }))
+            }
+            _ => false,
+        };
+        if enough { break; }
+        // A main item ends what the local ones said.
+        if head & 0x0C == 0 { listed = 0; range = (0, 0); }
+    }
+    Some(bits)
+}
+
+/// How long a report is, its number included.
+fn length(bits: &[u32; 256], id: Option<u8>) -> usize { bits[id.unwrap_or(0) as usize].div_ceil(8) as usize + id.is_some() as usize }
+/// What follows a report's number, if it is the one with that number (or the device has no numbers).
+fn body(r: &[u8], id: Option<u8>) -> Option<&[u8]> { match id { Some(id) => r.split_first().filter(|(n, _)| **n == id).map(|(_, r)| r), None => Some(r) } }
+
 impl Layout {
     /// The first mouse or pointer in a report descriptor that has an X and a Y in one report. `None` for anything
     /// else: a keyboard's volume keys, a joystick, or bytes that make no sense.
     pub fn parse(d: &[u8]) -> Option<Layout> {
-        let mut g = Globals::default();
-        let mut saved = [Globals::default(); 4];
-        let mut depth = 0;
-        // Local items: the usages of the next field, listed or as a range.
-        let (mut usages, mut listed) = ([0u32; 16], 0usize);
-        let mut range = (0u32, 0u32);
-        // How many bits each report has so far, by its number.
-        let mut bits = [0u32; 256];
-        // Collections: how deep, and at what depth the pointer's began.
-        let (mut inside, mut pointer) = (0u32, None);
+        // At what depth the pointer's collection began.
+        let mut pointer = None;
         let (mut id, mut x, mut y, mut wheel, mut pan) = (None, None::<(Field, bool)>, None::<Field>, None, None);
         let mut buttons = [None; 8];
-        let mut at = 0;
-        while let Some(&head) = d.get(at) {
-            // A long item: nothing defined uses one.
-            if head == 0xFE { at += 3 + *d.get(at + 1)? as usize; continue; }
-            let n = [0, 1, 2, 4][head as usize & 3];
-            let Some(b) = d.get(at + 1..at + 1 + n) else { break };
-            at += 1 + n;
-            let v = b.iter().rev().fold(0u32, |v, &b| v << 8 | b as u32);
-            let signed = match n { 1 => v as u8 as i8 as i64, 2 => v as u16 as i16 as i64, _ => v as i32 as i64 };
-            // A usage without a page of its own is of the one in force at the main item.
-            let page = g.page;
-            let full = |u: u32| if u >> 16 == 0 { page | u } else { u };
-            match head & 0xFC {
-                0x04 => g.page = v << 16,
-                0x14 => g.min = signed,
-                0x24 => (g.max, g.max_unsigned) = (signed, v as i64),
-                0x74 => g.size = v,
-                0x84 => g.id = Some(v as u8),
-                0x94 => g.count = v,
-                0xA4 => { *saved.get_mut(depth)? = g; depth += 1; }
-                0xB4 => { depth = depth.checked_sub(1)?; g = saved[depth]; }
-                0x08 => { if let Some(u) = usages.get_mut(listed) { *u = v; listed += 1; } }
-                0x18 => range.0 = v,
-                0x28 => range.1 = v,
-                0xA0 => {
-                    inside += 1;
-                    if v == 1 && pointer.is_none() && listed > 0 && MOUSE.contains(&full(usages[0])) { pointer = Some(inside); }
+        let bits = walk(d, |m| {
+            match m {
+                Main::Open(depth, 1, Some(u)) if pointer.is_none() && MOUSE.contains(&u) => pointer = Some(depth),
+                Main::Close(depth) if pointer == Some(depth) => {
+                    if x.is_some() && y.is_some() { return true; }
+                    (pointer, id, x, y, wheel, pan, buttons) = (None, None, None, None, None, None, [None; 8]);
                 }
-                0xC0 => {
-                    if pointer == Some(inside) {
-                        if x.is_some() && y.is_some() { break; }
-                        (pointer, id, x, y, wheel, pan, buttons) = (None, None, None, None, None, None, [None; 8]);
+                // Only variables, and all in one report.
+                Main::Input(i) if pointer.is_some() && i.flags & 3 == 2 && (x.is_none() && y.is_none() || id == i.g.id) => for (k, f) in i.fields() {
+                    match i.usage(k) {
+                        X if x.is_none() && f.min < f.max => { x = Some((f, i.flags & 4 == 0)); id = i.g.id; }
+                        Y if y.is_none() && f.min < f.max => { y = Some(f); id = i.g.id; }
+                        WHEEL => wheel = Some((i.g.id, f)),
+                        PAN => pan = Some((i.g.id, f)),
+                        u => if let Some(b) = u.checked_sub(BUTTONS + 1).and_then(|b| buttons.get_mut(b as usize)) { *b = Some((i.g.id, f)); },
                     }
-                    inside = inside.checked_sub(1)?;
-                }
-                0x80 => {
-                    let start = &mut bits[g.id.unwrap_or(0) as usize];
-                    let first = *start;
-                    *start = first.saturating_add(g.size.saturating_mul(g.count)).min(REPORT_BITS + 1);
-                    // Of the pointer's fields only variables in reports that can be read, and all in one report.
-                    let good = pointer.is_some() && v & 3 == 2 && (1..=32).contains(&g.size) && (x.is_none() && y.is_none() || id == g.id);
-                    for k in 0..if good { g.count.min(REPORT_BITS) } else { 0 } {
-                        let bit = first + k * g.size;
-                        if bit + g.size > REPORT_BITS { break; }
-                        let u = full(if listed > 0 { usages[(k as usize).min(listed - 1)] } else { range.0.saturating_add(k).min(range.1) });
-                        // A largest value below the smallest was meant without its sign.
-                        let f = Field { bit, size: g.size, min: g.min, max: if g.max < g.min { g.max_unsigned } else { g.max } };
-                        match u {
-                            X if x.is_none() && f.min < f.max => { x = Some((f, v & 4 == 0)); id = g.id; }
-                            Y if y.is_none() && f.min < f.max => { y = Some(f); id = g.id; }
-                            WHEEL => wheel = Some((g.id, f)),
-                            PAN => pan = Some((g.id, f)),
-                            _ => if let Some(b) = u.checked_sub(BUTTONS + 1).and_then(|b| buttons.get_mut(b as usize)) { *b = Some((g.id, f)); },
-                        }
-                    }
-                }
+                },
                 _ => {}
             }
-            // A main item ends what the local ones said.
-            if head & 0x0C == 0 { listed = 0; range = (0, 0); }
-        }
+            false
+        })?;
         let ((x, absolute), y) = (x?, y?);
         let mine = |f: Option<(Option<u8>, Field)>| f.filter(|f| f.0 == id).map(|f| f.1);
-        let bytes = bits[id.unwrap_or(0) as usize].div_ceil(8) as usize + id.is_some() as usize;
-        Some(Layout { id, x, y, absolute, buttons: buttons.map(mine), wheel: mine(wheel), pan: mine(pan), bytes })
+        Some(Layout { id, x, y, absolute, buttons: buttons.map(mine), wheel: mine(wheel), pan: mine(pan), bytes: length(&bits, id) })
     }
 
     pub fn absolute(&self) -> bool { self.absolute }
@@ -131,7 +164,7 @@ impl Layout {
 
     /// A report as movement. `None` if it is another of the device's reports, or too short to have a place in it.
     pub fn read(&self, r: &[u8]) -> Option<Motion> {
-        let r = match self.id { Some(id) => { let (n, r) = r.split_first()?; if *n != id { return None; } r } None => r };
+        let r = body(r, self.id)?;
         let place = |f: &Field| -> Option<i16> {
             let v = f.read(r)?;
             Some(if self.absolute { ((v.clamp(f.min, f.max) - f.min) * i16::MAX as i64 / (f.max - f.min)) as i16 } else { v.clamp(i16::MIN as i64, i16::MAX as i64) as i16 })
@@ -140,6 +173,72 @@ impl Layout {
         let mut m = Motion { absolute: self.absolute, x: place(&self.x)?, y: place(&self.y)?, wheel: -step(&self.wheel), pan: step(&self.pan), buttons: 0 };
         for (k, b) in self.buttons.iter().enumerate() { if b.and_then(|b| b.read(r)).unwrap_or(0) != 0 { m.buttons |= 1 << k; } }
         Some(m)
+    }
+}
+
+/// The keys for the sound that a keyboard, a headset or a remote control has beside its others: the bits of what `Media::read`
+/// gives, and the usages they have.
+pub use crate::sysabi::usb::{MEDIA_LOUDER, MEDIA_MUTE, MEDIA_PLAY, MEDIA_QUIETER};
+const MEDIA: [(u8, u32); 4] = [(MEDIA_LOUDER, 0x000C_00E9), (MEDIA_QUIETER, 0x000C_00EA), (MEDIA_MUTE, 0x000C_00E2), (MEDIA_PLAY, 0x000C_00CD)];
+/// The collection they are in.
+const CONSUMER: u32 = 0x000C_0001;
+
+/// Where such keys are: in `count` numbers from `field` on, each the one of a key that is held. A key with a bit of its own is a
+/// single number that is 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Keys { id: Option<u8>, field: Field, count: u32, values: [Option<i64>; 4] }
+
+/// The keys for the sound a HID device describes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Media { keys: [Option<Keys>; 8] }
+
+impl Media {
+    /// Those in reports of at most `longest` bytes; `None` if there are none.
+    pub fn parse(d: &[u8], longest: usize) -> Option<Media> {
+        let (mut inside, mut keys, mut n) = (None, [None; 8], 0);
+        let mut add = |k: Keys| if let Some(at) = keys.get_mut(n) { *at = Some(k); n += 1; };
+        let bits = walk(d, |m| {
+            match m {
+                Main::Open(depth, 1, Some(CONSUMER)) if inside.is_none() => inside = Some(depth),
+                Main::Close(depth) if inside == Some(depth) => inside = None,
+                // An array: the numbers are those of the keys held, counted from the smallest one can have.
+                Main::Input(i) if inside.is_some() && i.flags & 3 == 0 => {
+                    let of = |u: u32| -> Option<i64> {
+                        let k = if i.usages.is_empty() { (i.g.full(i.range.0)..=i.g.full(i.range.1)).contains(&u).then(|| u - i.g.full(i.range.0)) } else { i.usages.iter().position(|&l| i.g.full(l) == u).map(|k| k as u32) };
+                        k.map(|k| i.g.min + k as i64)
+                    };
+                    let values = MEDIA.map(|(_, u)| of(u));
+                    let count = i.fields().count() as u32;
+                    if let Some((_, field)) = i.fields().next().filter(|_| values.iter().any(|v| v.is_some())) { add(Keys { id: i.g.id, field, count, values }); }
+                }
+                // Bits, one for each key.
+                Main::Input(i) if inside.is_some() && i.flags & 3 == 2 && i.g.size == 1 => for (k, field) in i.fields() {
+                    let u = i.usage(k);
+                    let values = MEDIA.map(|(_, m)| (m == u).then_some(1));
+                    if values.iter().any(|v| v.is_some()) { add(Keys { id: i.g.id, field: Field { min: 0, max: 1, ..field }, count: 1, values }); }
+                },
+                _ => {}
+            }
+            false
+        })?;
+        let keys = keys.map(|k| k.filter(|k| length(&bits, k.id) <= longest));
+        keys.iter().any(|k| k.is_some()).then_some(Media { keys })
+    }
+
+    /// Which are held after a report, when `held` were before it.
+    pub fn read(&self, r: &[u8], held: u8) -> u8 {
+        let (mut seen, mut now) = (0, 0);
+        for k in self.keys.iter().flatten() {
+            let Some(r) = body(r, k.id) else { continue };
+            for i in 0..k.count {
+                let Some(v) = (Field { bit: k.field.bit + i * k.field.size, ..k.field }).read(r) else { break };
+                for ((bit, _), at) in MEDIA.iter().zip(k.values).filter(|(_, at)| at.is_some()) {
+                    seen |= bit;
+                    if at == Some(v) { now |= bit; }
+                }
+            }
+        }
+        held & !seen | now
     }
 }
 
@@ -207,6 +306,42 @@ mod tests {
         assert_eq!(r.read(&[2, 1, 0, 0xFF, 0x1F, 0x00, 0xFF, 0x02]), Some(Motion { pan: 2, ..motion(1, -1, 1, 1) }));
         assert_eq!(r.read(&[3, 1, 0, 0xFF, 0x1F, 0x00, 0xFF, 0x02]), None, "its volume keys");
         assert_eq!((r.read(&[]), r.bytes()), (None, 8));
+    }
+
+    /// The second interface of many keyboards: report 1 powers off, report 2 has one number for the key that is held.
+    const KEYBOARD: &[u8] = &[0x05, 0x01, 0x09, 0x80, 0xA1, 0x01, 0x85, 0x01, 0x19, 0x81, 0x29, 0x83, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02, 0x95, 0x05, 0x81, 0x01, 0xC0,
+        0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x02, 0x19, 0x00, 0x2A, 0x3C, 0x02, 0x15, 0x00, 0x26, 0x3C, 0x02, 0x95, 0x01, 0x75, 0x10, 0x81, 0x00, 0xC0];
+    /// A headset: a bit for each key, louder, quieter, mute, play, and four that are nothing.
+    const HEADSET: &[u8] = &[0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x15, 0x00, 0x25, 0x01, 0x09, 0xE9, 0x09, 0xEA, 0x09, 0xE2, 0x09, 0xCD, 0x75, 0x01, 0x95, 0x04, 0x81, 0x02, 0x95, 0x04, 0x81, 0x01, 0xC0];
+    /// Keys as a list: number 1 is play, 2 is louder, 3 quieter; two at a time.
+    const LISTED: &[u8] = &[0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x15, 0x01, 0x25, 0x03, 0x09, 0xCD, 0x09, 0xE9, 0x09, 0xEA, 0x75, 0x04, 0x95, 0x02, 0x81, 0x00, 0xC0];
+
+    #[test]
+    fn keys_for_the_sound() {
+        let k = Media::parse(KEYBOARD, 8).unwrap();
+        assert_eq!([0xE9, 0xEA, 0xE2, 0xCD, 0xB5, 0].map(|b| k.read(&[2, b, 0], 0)), [MEDIA_LOUDER, MEDIA_QUIETER, MEDIA_MUTE, MEDIA_PLAY, 0, 0]);
+        assert_eq!(k.read(&[2, 0, 0], MEDIA_LOUDER), 0, "let go of");
+        // The device's other report, or one cut short, says nothing of them.
+        for other in [&[1u8, 0xE9, 0][..], &[2, 0xE9], &[2], &[]] { assert_eq!(k.read(other, MEDIA_MUTE), MEDIA_MUTE); }
+        let h = Media::parse(HEADSET, 8).unwrap();
+        assert_eq!([1, 2, 4, 8, 0x13, 0xF0].map(|b| h.read(&[b], MEDIA_PLAY)), [MEDIA_LOUDER, MEDIA_QUIETER, MEDIA_MUTE, MEDIA_PLAY, MEDIA_LOUDER | MEDIA_QUIETER, 0]);
+        let l = Media::parse(LISTED, 8).unwrap();
+        assert_eq!([0x01, 0x23, 0x00, 0x44].map(|b| l.read(&[b], 0)), [MEDIA_PLAY, MEDIA_LOUDER | MEDIA_QUIETER, 0, 0]);
+        // A receiver's are in the interface of its mouse, and each reads its own reports.
+        let (m, k) = (Layout::parse(RECEIVER).unwrap(), Media::parse(RECEIVER, 8).unwrap());
+        let louder = [3, 0xE9, 0, 0, 0];
+        assert_eq!((m.read(&louder), k.read(&louder, 0)), (None, MEDIA_LOUDER));
+        assert_eq!(k.read(&[2, 1, 0, 0xFF, 0x1F, 0x00, 0xFF, 0x02], MEDIA_LOUDER), MEDIA_LOUDER);
+        // Reports that do not come whole are not read; mice have none.
+        assert_eq!(Media::parse(KEYBOARD, 2), None);
+        for none in [QEMU_MOUSE, TABLET, &[], &[0xC0]] { assert_eq!(Media::parse(none, 64), None); }
+        for d in [KEYBOARD, HEADSET, LISTED, RECEIVER] {
+            for n in 0..d.len() { let _ = Media::parse(&d[..n], 64); }
+            for i in 0..d.len() { for b in 0..=255 {
+                let mut e = d.to_vec(); e[i] = b;
+                if let Some(m) = Media::parse(&e, 64) { for r in [&[0xFFu8; 64][..], &[0; 64], &[2; 3], &[0x80; 9]] { assert!(m.read(r, 0) < 16); } }
+            } }
+        }
     }
 
     #[test]

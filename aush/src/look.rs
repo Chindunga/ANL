@@ -58,6 +58,25 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         }
     }
 
+    /// `volume`: how loud it is; what is set is kept for the person.
+    pub(crate) fn volume(&mut self, a: &[&str], r: &mut Run) {
+        use aurora_gfx::volume::{kept, text, STEP};
+        let Some((n, muted)) = self.host.volume() else { r.lines.push(err("volume", "nothing here has a volume that can be set")); return };
+        let v = match *a {
+            [] => { r.lines.push(format!("volume: {}%{}", n, if muted { ", muted" } else { "" })); return; }
+            ["up"] => (n.saturating_add(STEP).min(100), false),
+            ["down"] => (n.saturating_sub(STEP), muted),
+            ["mute"] => (n, true),
+            ["unmute"] => (n, false),
+            [t] => match aurora_gfx::volume::parse(t.trim_end_matches('%')) { Some(v) => v, None => { r.lines.push(err("volume", "usage: volume [0..100 | up | down | mute | unmute]")); return } },
+            _ => { r.lines.push(err("volume", "usage: volume [0..100 | up | down | mute | unmute]")); return }
+        };
+        self.host.set_volume(v.0, v.1);
+        if let Err(e) = self.keep_look("volume", &kept(v)) { r.lines.push(err("volume", &e)); }
+        r.lines.push(format!("{}volume: {}", style::OK, text(Some(v))));
+        r.effects.push(Effect::Look(String::from("volume"), kept(v)));
+    }
+
     /// `theme` but for its effects. What it says is the desktop's, which has the answer when the picture was read.
     pub(crate) fn theme(&mut self, a: &[&str], r: &mut Run) {
         let set: Result<Vec<(&str, String)>, String> = match *a {

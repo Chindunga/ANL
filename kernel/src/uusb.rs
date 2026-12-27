@@ -15,7 +15,7 @@ use core::sync::atomic::{fence, Ordering};
 
 /// What a HID report is from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Role { Keyboard, Mouse }
+pub enum Role { Keyboard, Mouse, Media }
 
 use crate::drivers::mmio::{rd32, wr32, rd8};
 
@@ -131,11 +131,13 @@ impl Host {
                 // The kernel fell a whole ring behind: the oldest reports were overwritten (keys can be lost).
                 crate::serial::write_line(&alloc::format!("[warn] usb: {} input report(s) overwritten before the kernel read them", head.wrapping_sub(tail) - EV_SLOTS as u32));
                 tail = head.wrapping_sub(EV_SLOTS as u32);
+                // One of them may have said that a key was let go.
+                crate::keyboard::let_go();
             }
             fence(Ordering::SeqCst);
             while tail != head {
                 let e = EV_AT + (tail as usize % EV_SLOTS) * EV_BYTES;
-                let role = match rd8(u, e) { ROLE_KEYBOARD => Some(Role::Keyboard), ROLE_MOUSE => Some(Role::Mouse), _ => None };
+                let role = match rd8(u, e) { ROLE_KEYBOARD => Some(Role::Keyboard), ROLE_MOUSE => Some(Role::Mouse), ROLE_MEDIA => Some(Role::Media), _ => None };
                 let mut r = [0u8; 8];
                 for (i, b) in r.iter_mut().enumerate() { *b = rd8(u, e + 4 + i); }
                 if let Some(role) = role { out.push((role, r)); }
@@ -144,7 +146,7 @@ impl Host {
             wr32(u, O_EV_TAIL, tail);
             pid
         });
-        if let Some(pid) = pid { if pid != self.pid { self.pid = pid; self.prev = [0; 8]; } }
+        if let Some(pid) = pid { if pid != self.pid { self.pid = pid; self.prev = [0; 8]; crate::keyboard::let_go(); } }
         out
     }
 

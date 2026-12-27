@@ -145,6 +145,7 @@ impl Desktop {
                 v.push(Item::new("Task Manager", Cmd::App(App::TaskManager)).keys(self.key_for("tasks")));
                 v.push(Item::new("Notifications", Cmd::Notifications).keys(self.key_for("notifications")).part());
                 v.push(Item::new("Wi-Fi Networks", Cmd::Wifi));
+                v.push(Item::new("Volume", Cmd::Volume));
                 v.push(Item::new("Lock Screen", Cmd::Lock).keys(self.key_for("lock")));
             }
             "Window" => {
@@ -194,6 +195,7 @@ impl Desktop {
         if self.menu.is_none() {
             if self.centre.open { self.set_centre(false); }
             if self.wifi.is_some() { self.set_wifi(false, p); }
+            self.set_sound(false);
             if self.find_open { self.set_find(false, p); }
             if self.shelf_focus.is_some() { self.set_shelf_focus(None); }
             if self.switcher.is_some() { self.hide_switcher(); }
@@ -254,7 +256,7 @@ impl Desktop {
     pub(super) fn menu_here(&mut self) -> Redraw {
         let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
         // Not in the middle of a drag, and what is open over the windows has no such menu.
-        if self.button || self.find_open || self.centre.open || self.wifi.is_some() { return Redraw::None; }
+        if self.button || self.find_open || self.centre.open || self.wifi.is_some() || self.sound.open { return Redraw::None; }
         if self.switcher.is_some() { self.hide_switcher(); }
         self.stop_placing(true);
         if self.shelf_focus.is_some() { self.set_shelf_focus(None); }
@@ -329,7 +331,7 @@ impl Desktop {
     /// A menu goes when another window comes to the front, or something else asks for the keys.
     pub(super) fn settle_menu(&mut self) {
         let Some(m) = &self.menu else { return };
-        if m.front != self.focused() || self.switcher.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.sheet.is_some() || self.asking.is_some() || self.prompt.is_some() || self.elevate.is_some() { self.close_menu(); }
+        if m.front != self.focused() || self.switcher.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.sound.open || self.sheet.is_some() || self.asking.is_some() || self.prompt.is_some() || self.elevate.is_some() { self.close_menu(); }
     }
 
     fn menu_sel(&mut self, sel: Option<usize>) -> Redraw {
@@ -455,6 +457,7 @@ impl Desktop {
             Cmd::Find => self.set_find(true, p),
             Cmd::Notifications => self.centre_keys(),
             Cmd::Wifi => self.set_wifi(true, p),
+            Cmd::Volume => self.set_sound(true),
             Cmd::Lock => self.lock("menu", p),
             Cmd::Shot(what) => { self.shoot(what); }
             Cmd::Desk(to) => { self.desk_key(to, p); }

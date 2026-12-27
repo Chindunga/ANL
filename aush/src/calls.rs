@@ -97,6 +97,7 @@ pub const A11Y: u8 = 0x54;
 pub const LOCALE: u8 = 0x55;
 pub const KEYBOARD: u8 = 0x56;
 pub const KEYS: u8 = 0x57;
+pub const VOLUME: u8 = 0x58;
 pub const RUN: u8 = 0x60;
 pub const TASKS: u8 = 0x61;
 pub const END: u8 = 0x62;
@@ -229,6 +230,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: USB,     name: "usb",     args: "",                about: "USB controllers and attached devices",    alias: "lsusb" },
     CallDef { id: USB4,    name: "usb4",    args: "[status | authorize <PCI slot> <router UUID>]", about: "USB4 PCIe tunnel authorization", alias: "" },
     CallDef { id: VAULT,   name: "vault",   args: "[rotate <pin>]",  about: "encryption at rest, keys and escrow; rotate replaces your file key", alias: "fscrypt" },
+    CallDef { id: VOLUME,  name: "volume",  args: "[0..100 | up | down | mute | unmute]", about: "how loud it is; what is chosen is kept for you", alias: "" },
     CallDef { id: VOLUMES, name: "volumes", args: "[unlock|lock|encrypt|keys|rekey|erase ...]", about: "every mounted file system: AuraFS, /media and encrypted disks", alias: "mount" },
     CallDef { id: WINS,    name: "wins",    args: "",                about: "list open windows",                       alias: "wmctrl" },
     CallDef { id: WIPE,    name: "wipe",    args: "",                about: "clear the terminal",                      alias: "clear" },

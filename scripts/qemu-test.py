@@ -1026,8 +1026,8 @@ def long_media(q):
     bar = lambda part: (300 + 24 + int(part * 632), 70 + 540 - 86)
     def opened(name, what):
         n = q.mark(); q.type(f"open /media/media/{name}")
-        m = wait_for(rf"player: open /media/media/{re.escape(name)} \((\d+) ms\)[^\n]*{what}", n, 60)
-        if m: print(f"player: {name} was open after {m.group(1)} ms")
+        m = wait_for(rf"player: open /media/media/{re.escape(name)} \(\d+ KiB\): [^\n]*{what}[^\n]* , (\d+) ms\n", n, 60)
+        if m: print(f"player: {name} plays {m.group(1)} ms")
         return n
     def came(n, lo, hi, what):
         m = wait_for(r"player: at (\d+) ms of \d+", n, 20)
@@ -1049,7 +1049,7 @@ def long_media(q):
     wait_for(r"player: finished /media/media/long.mp3", n, 30)
     n = q.mark(); q.mon("sendkey home", 0.3); came(n, 0, 0, "Home")
     n = q.mark(); q.mon("sendkey esc", 0.5); wait_for(r"player: closed", n, 30)
-    opened("long.wav", "WAV")
+    opened("long.wav", "PCM 16-bit 48 kHz stereo")
     n = q.mark(); q.click(*bar(0.75)); came(n, 163000, 167000, "a click at three quarters of long.wav")
     time.sleep(1.5); LONG_HEARD.append(LONG_WAV(165))
     # Held and moved: it goes there once the button is up, and nowhere before.
@@ -4644,12 +4644,16 @@ def usb_smoke():
             n = q.mark(); q.mon(f"device_add {dev},bus={bus},port={port},id=hp{seen.replace('.', '-')}", 0.5)
             require(rf"usb: hot plug: device connected on port {re.escape(seen)}\n", n, 30)
             # QEMU gives its input to the pointer that came last. A tablet's clicks stay where its wheel turned.
+            if dev == "aurora-usb-receiver":
+                # Its keys for the volume have an interface of their own. A key is pressed and let go: each is one step.
+                time.sleep(1.5); n = q.mark(); q.mon("sendkey volumedown", 0.4); q.mon("sendkey volumeup", 0.4); q.mon("sendkey audiomute", 0.4); q.mon("sendkey volumeup", 0.4)
+                require(r"volume: 95\n[\s\S]*volume: 100\n[\s\S]*volume: 100 muted\n[\s\S]*volume: 100\n", n, 10)
             if dev in ("usb-mouse", "usb-tablet", "aurora-usb-receiver"): time.sleep(1.5); wheel_files(q, require, f"{dev} on {bus} port {port}", tablet if "tablet" in dev else None)
         # Files has the keyboard since its wheel was turned.
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
         q.run("usb", r"out: [^\n]*port 5 [^\n]*HID boot mouse with a wheel"); q.run("usb", r"out: [^\n]*port 1\.4 [^\n]*\(places on the screen\)")
-        # The keyboard that came last types: a receiver's, whose mouse was used above. Its volume keys are left alone.
-        for port in (r"16\.2 [^\n]*HID boot keyboard", r"16\.4 [^\n]*HID boot keyboard \+ HID boot mouse with a wheel", r"1\.5 [^\n]*HID boot keyboard \+ HID boot mouse with a wheel", r"6 [^\n]*HID boot keyboard \+ HID boot mouse with a wheel"):
+        # The keyboard that came last types: a receiver's, whose mouse was used above.
+        for port in (r"16\.2 [^\n]*HID boot keyboard", r"16\.4 [^\n]*HID boot keyboard \+ HID \(keys for the sound\) \+ HID boot mouse with a wheel", r"1\.5 [^\n]*HID boot keyboard \+ HID \(keys for the sound\) \+ HID boot mouse with a wheel", r"6 [^\n]*HID boot keyboard \+ HID \(keys for the sound\) \+ HID boot mouse with a wheel"):
             q.run("usb", rf"out: [^\n]*port {port}")
         require(r"usb-\S+-16\.4:2 \(0627:0a01, class 030102\) gets hid-mouse \(chosen by devd\)", 0, 5)
         for gone, seen in [("hp16-2", "16.2"), ("hp15", "15"), ("hp5", "5"), ("hp1-4", "1.4"), ("hp6", "6"), ("hp1-5", "1.5")]:
@@ -7347,6 +7351,105 @@ def system_update_smoke():
     finally: server.close()
 
 
+def loudness(pcm):
+    """What a constant tone sounds like in the recording: [how loud, how long in s], one after the other."""
+    part, out = 2400 * 2, []    # 50 ms, two channels
+    for at in range(0, len(pcm) - part, part):
+        top = max(pcm[at:at + part:2])
+        if out and abs(top - out[-1][0]) <= max(60, out[-1][0] * 0.02): out[-1][1] += 0.05
+        else: out.append([top, 0.05])
+    return [(round(a), round(s, 2)) for a, s in out if s >= 0.4]
+
+
+def volume_smoke():
+    """How loud it is: by command, by the keyboard's keys, on the bar and on the sign-in screen, kept for each person and over a
+    restart; and what the sound card played at each. Also the battery on the bar."""
+    def require(pat, after=0, t=30):
+        m = wait_for(pat, after, t)
+        if not m: raise RuntimeError(f"volume workflow did not reach {pat!r}")
+        return m
+    disk, img, wav, tone = "target/volume-root.img", "target/volume-tone.img", "target/volume-out.wav", "target/volume-tone.wav"
+    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    for f in (img, wav):
+        if os.path.exists(f): os.remove(f)
+    r = sh(f"ffmpeg -v error -y -f lavfi -i \"aevalsrc='0.5*sin(2*PI*400*t)':s=48000:d=300\" -ac 2 -c:a pcm_s16le {tone} && truncate -s 80M {img} && mkfs.fat -F 32 -n TONE {img} && mcopy -i {img} {tone} ::/tone.wav")
+    if r.returncode: raise RuntimeError("cannot make the tone: " + r.stderr)
+    q = Qemu("volume", args=["-drive", f"if=ide,index=3,format=raw,file={img}"], DISK=disk,
+             AUDIODEV=f"wav,id=snd0,path={wav},out.frequency=48000,out.channels=2,out.format=s16", HDA_OPTS=hda_untimed(),
+             USBSET="ps2")    # QEMU's USB keyboard has no play key; the usb suite has volume keys on USB
+    heard = []    # percent, or 0: in this order
+    def stays(percent): heard.append(percent); time.sleep(1.6)
+    def key(name, *say, times=1):
+        n = q.mark()
+        for _ in range(times): q.mon("sendkey " + name, 0.15)
+        for pat in say: require(pat, n)
+    def play():
+        n = q.mark(); q.run("open /media/tone/tone.wav"); require(r"player: open /media/tone/tone\.wav ", n, 60); time.sleep(0.5)
+        n = q.mark(); q.click(100, 300); require(r"wm: focus Terminal", n)
+    def switch(steps, pin, who):
+        n = q.mark(); q.mon("sendkey meta_l-l", 0.4); require(r"lock: screen locked", n)
+        for k in steps: q.mon("sendkey " + k, 0.3)
+        n = q.mark(); q.type(pin); require(r"lock: signed in as " + who, n, 90); require(r"frame: [^\n]*locked=false", n)
+        return n
+    try:
+        require(r"volume: 7[45] steps at node \d+", 0, 240); require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home(); signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("volume", r"out: [^\n]*volume: 100%")
+        q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
+        q.run("grant tone everyone", r"out: ")
+        # The battery comes, is charged, and shows; what stands left of it moves.
+        n = q.mark(); q.run("power inject battery 0 41", r"out: [^\n]*injected Battery"); require(r"bar: battery 41%\n", n)
+        n = q.mark(); q.run("power inject battery 0 42 charging", r"out: [^\n]*injected Battery"); require(r"bar: battery 42%, charging", n); q.shot("bar-battery")
+        q.run("become alice " + ALICE_PIN, r"alice"); time.sleep(1.5)
+        play(); stays(100)
+        # By command, then by key: held down it goes on, off it is silent, and louder is heard again.
+        n = q.mark(); q.run("volume 60", r"out: [^\n]*volume: 60%"); require(r"volume: 60\n", n); stays(60)
+        key("volumedown", r"volume: 20\n", times=8); q.shot("volume-note"); stays(20)
+        key("audiomute", r"volume: 20 muted"); stays(0)
+        key("volumeup", r"volume: 25\n"); key("volumedown", r"volume: 20\n"); stays(20)
+        n = q.mark(); q.mon("sendkey volumeup 1500", 2.2); m = re.findall(r"volume: (\d+)\n", log()[n:])
+        if len(m) < 4: failures.append(f"volume: a key held for 1.5 s gave {len(m)} steps")
+        # On the bar: the speaker opens a panel, whose slider is dragged to the end; its button is off and on.
+        bar = 1211 - 36
+        n = q.mark(); q.click(bar, 16); require(r"volume panel: open", n); time.sleep(0.3); q.shot("volume-panel")
+        n = q.mark(); q.drag(1100, 100, 1275, 104); require(r"volume: 100\n", n); stays(100)
+        n = q.mark(); q.click(1022, 100); require(r"volume: 100 muted", n); stays(0)
+        n = q.mark(); q.click(1022, 100); require(r"volume: 100\n", n)
+        q.mon("sendkey pgdn", 0.3); q.mon("sendkey pgdn", 0.3); require(r"volume: 60\n", n); stays(60)
+        n = q.mark(); q.mon("sendkey esc", 0.3); require(r"volume panel: closed", n)
+        # The play key works though the Terminal has the keyboard.
+        key("audioplay", r"player: toggle"); time.sleep(1); key("audioplay", r"player: toggle"); time.sleep(1)
+        n = q.mark(); q.run("read ~/.aura-prefs", r"out: volume 60")
+        # Another person has their own; one who chose on the sign-in screen has that.
+        n = switch(["right"], "2222", "bob"); require(r"volume: 100\n", n)
+        key("volumedown", r"volume: 95\n"); time.sleep(1.5)
+        n = q.mark(); q.mon("sendkey meta_l-l", 0.4); require(r"lock: screen locked", n); time.sleep(0.5)
+        key("audiomute", r"volume: 95 muted"); q.shot("volume-locked")
+        n = q.mark(); q.type("2222"); require(r"lock: signed in as bob", n, 90); require(r"frame: [^\n]*locked=false", n); time.sleep(1.5)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal|frame:", n)
+        q.run("volume", r"out: [^\n]*volume: 95%, muted"); q.run("read ~/.aura-prefs", r"out: volume 95 muted")
+        n = switch(["left"], ALICE_PIN, "alice"); require(r"volume: 60\n", n)
+        # And after a restart, when the sound card starts anew.
+        q.click(300, 300); n = q.mark(); q.type("restart"); require(r"\[ ok \] restart requested", n, 60)
+        n = q.mark(); require(r"volume: 7[45] steps at node \d+", n, 240); require(r"frame: [^\n]*locked=true", n, 240)
+        q.home(); n = q.mark(); signin(q); require(r"volume: 60\n", n); n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("volume", r"out: [^\n]*volume: 60%")
+        play(); stays(60)
+        n = q.mark(); q.run("volume 101", r"out: [^\n]*usage: volume"); q.run("volume 0", r"out: [^\n]*volume: 0%"); stays(0)
+        if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("[fail] in the serial log")
+    finally: q.quit()
+    # What QEMU's codec makes of a step: that part of 74, of what comes in.
+    level = lambda p: 0 if p == 0 else 0.5 * 32767 * ((74 - round((100 - p) * 0.5)) * 255 // 74) / 255
+    _, pcm = wav_samples(wav)
+    got = loudness(pcm); print("  volume: heard", got)
+    at = 0
+    for i, p in enumerate(heard):
+        while at < len(got) and abs(got[at][0] - level(p)) > max(80, level(p) * 0.03): at += 1
+        if at == len(got): failures.append(f"volume: step {i + 1}, {p}% (about {level(p):.0f}), was not heard in its place: {heard}"); break
+        at += 1
+
+
 def clock_smoke():
     """The clock: the machine starts with a wrong one, an administrator sets it by hand, then a server on the network does
     (scripts/ntpserver.py), and servers that are wrong do not. The clock chip and the files follow."""
@@ -7865,6 +7968,10 @@ if os.environ.get("ONLY") == "system-update":
 if os.environ.get("ONLY") == "updates":
     updates_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("UPDATES SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+if os.environ.get("ONLY") == "volume":
+    volume_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("VOLUME SMOKE PASSED")
     sys.exit(1 if failures else 0)
 if os.environ.get("ONLY") == "clock":
     clock_smoke()
