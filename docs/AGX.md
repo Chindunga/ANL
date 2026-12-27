@@ -1,0 +1,127 @@
+# Aurora Graphics (AGX) — Architecture and development record
+
+Status: experimental 0.1.0. Working branch: GPT. This record distinguishes
+committed source, verified behavior, and proposed work. It is not a release
+certification.
+
+## Architecture decisions
+
+- Rust and no_std remain the core implementation. Keep the current Canvas and
+  compositor operational as the software fallback.
+- C-compatible fixed-width ABI for future external consumers; no Rust pointers,
+  enum layouts or ownership are exposed as stable foreign interfaces.
+- Selectively integrate C/C++ hardware/compiler components only when dependencies,
+  licensing, memory ownership and error boundaries are reviewed.
+- Slang is the intended shader authoring language, SPIR-V the initial shader IR.
+  Neither compiler nor shader execution is integrated yet.
+- Adopt Vulkan explicit resource/queue concepts, Metal layer/pipeline concepts
+  and Direct3D 12 resource-state/heap concepts without claiming compatibility.
+- Retain Aurora's native theme, AppKit, accessibility and event-driven damage.
+  Motion is native spring physics inspired by Android, not copied Android code.
+- Powerd owns policy; the graphics subsystem should implement verified policy
+  inputs. Do not fabricate battery telemetry.
+
+## Commit ledger (2026-12-27)
+
+| Commit | Change |
+| --- | --- |
+| d867021 | Align AppKit theme colors |
+| 09d3a73 | Share theme palette and choose accent foreground by luminance |
+| f14fa14 | Record design integration principles |
+| 4244299 | Refine menu bar, search glyph and dock |
+| 47b7522 | Refine window chrome |
+| 7916f5f | Exact rounded 8-bit blending |
+| 9d6d907 | Expressive Wi-Fi glyph and motion helper |
+| 8c2c174 | Connect Wi-Fi glyph to menu bar |
+| 8930cc0 | Animated bar rendering entry point |
+| 1e7a129 | Schedule Wi-Fi animation frames |
+| db8b79f | Analytic critically damped status spring |
+| 1da82d4 | Integrate spring with Wi-Fi state |
+| 6a612c1 | Six motion profiles and underdamped solutions |
+| eda581c | Gentle spring notification transitions |
+| 88b1691 | Correct Wi-Fi icon bounds |
+| 56211b2 | AGX version encoding and image descriptors |
+| 9152be7 | Export AGX module |
+| f26a351 | Show unknown battery status rather than fixed 82% |
+| 22e840e | Bounded software command buffers |
+| b2e4d91 | Adapter limits and synchronous software queue |
+| e60c55e | Budgeted image allocation and generation-checked handles |
+| 21d5188 | Pool-scoped handles |
+| 315f033 | C-compatible descriptor validation |
+| f593178 | Matching C/C++ header |
+
+## Current interfaces and limitations
+
+- `gfx::agx::ApiVersion`: checked bit packing, AGX 0.1.0.
+- `ImageDesc`, `Capabilities`: checked 4 bytes/pixel resource sizing,
+  provisional maximum image dimension 16384.
+- `resources::ImagePool`: CPU-backed zeroed bytes, aggregate logical payload
+  budget (not allocator overhead), maximum 4096 slots, pool identity and
+  generation checks. Not a VRAM allocator or interprocess authorization layer.
+- `commands::Encoder`: at most 16384 clear/rectangle commands, checked
+  coordinates, allocation failure handling. Software execution respects Canvas
+  clipping. No programmable pipeline.
+- `SoftwareQueue`: synchronous completion serial, not asynchronous GPU fence.
+- `abi::ImageDescV1`: 20 bytes, alignment 4, fixed-width format identifiers.
+  Size, reserved field and format validated before conversion; converted
+  dimensions must still pass resource validation.
+- `gfx/include/agx.h`: experimental C/C++ layout contract, no exported functions.
+- `MotionProfile`: Precise, Responsive, Expressive, Elastic, Spatial, Gentle.
+  Wi-Fi and notifications are integrated; dock and window physics are pending.
+  Notification exits reverse the entrance curve.
+
+## Provenance and licensing
+
+Version bit encoding is adapted from Khronos Vulkan-Headers v1.3.290,
+include/vulkan/vulkan_core.h (copyright 2015-2024 The Khronos Group Inc.,
+Apache-2.0). Preserve the upstream notice and package the Apache-2.0 license
+before distribution. No full Vulkan implementation, proprietary Apple or
+Microsoft source, or Android source has been imported by these changes.
+Future third-party imports require a pinned revision, license, notices,
+modification record and security review.
+
+## Verification ledger
+
+- b2e4d91: GitHub Actions host run 52159244600 and QEMU run 52159244581 were
+  initially cancelled; reruns accepted. Kernel UEFI compile, Clippy correctness,
+  documentation references and dependency advisories were observed successful.
+  Host workspace tests and ten QEMU jobs were observed in progress.
+  No final pass result is recorded here.
+- 21d5188: host run 52161586560 and QEMU run 52161586493 observed queued.
+- Later changes: no passing build or runtime result recorded yet.
+- Do not use historical main-branch verification as evidence for GPT.
+
+## Repeatable verification steps
+
+From the repository root with its pinned Rust toolchain and README dependencies:
+
+1. Run cargo test -p aurora-gfx and cargo test -p appkit (verify package names
+   against Cargo.toml; use cargo test for full workspace coverage).
+2. Run cargo test and the existing correctness lint and UEFI build workflows.
+3. Compile a C11 and C++11 translation unit including gfx/include/agx.h with
+   warnings treated as errors. Run the Rust descriptor layout tests.
+4. Run cargo run --release -p aurora-preview and inspect actual rendered output.
+5. Run bash scripts/build-media.sh and ONLY=security-smoke ./scripts/qemu-test.sh,
+   then ./scripts/qemu-test.sh for full headless runtime verification.
+6. Verify narrow/wide displays, light/dark/high contrast, reduced motion,
+   Wi-Fi retargeting, notifications, dock, window controls, and damage vs full
+   redraw equivalence. Record screenshots and logs with the tested commit.
+7. Inspect test results and fix failures before calling a milestone complete.
+
+## Next implementation gates
+
+1. Resource upload/readback with checked ranges and explicit pixel formats.
+2. Backend/device abstraction, non-forgeable ownership across process boundaries,
+   resource states, validated transitions and asynchronous timeline semantics.
+3. Render pass and immutable pipeline descriptions; software conformance tests.
+4. SPIR-V validation using reviewed tooling; Slang build integration with
+   reproducible compiler versions and shader caching.
+5. Hardware backend using supported drivers; advertise only real capabilities.
+6. Surface presentation, GPU/CPU synchronization, compositor damage integration.
+7. Layer transactions, text, materials, window/dock/control-centre spring motion.
+8. Powerd telemetry and power-aware rendering; accessibility and performance.
+9. C ABI callable bindings with version negotiation, error codes and ownership.
+10. CI, QEMU and real-device performance/security gates before release.
+
+For every subsequent change, append the commit, rationale, affected interfaces,
+tests written/run, verification result, assumptions and remaining defects.
