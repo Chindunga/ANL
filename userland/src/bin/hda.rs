@@ -101,12 +101,20 @@ impl Hda {
     /// Controller reset: CRST low, then high; codecs announce themselves in STATESTS. Returns the codec mask.
     fn reset(&mut self) -> Option<u16> {
         let b = self.base;
+        // Stop all old controller DMA before reprogramming addresses. In particular a
+        // replacement driver may inherit running capture and position-buffer DMA.
+        wr8(b + CORBCTL, 0);
+        wr8(b + RIRBCTL, 0);
+        wr32(b + DPLBASE, 0);
+        wr16(b + STATESTS, rd16(b + STATESTS));
         wr32(b + GCTL, rd32(b + GCTL) & !1);
-        wait(100, || rd32(b + GCTL) & 1 == 0);
+        if !wait(100, || rd32(b + GCTL) & 1 == 0) { return None; }
+        sleep(10); // keep the link in reset past the controller's minimum reset interval
         wr32(b + GCTL, rd32(b + GCTL) | 1);
         if !wait(100, || rd32(b + GCTL) & 1 == 1) { return None; }
-        wait(50, || rd16(b + STATESTS) != 0);
-        let codecs = rd16(b + STATESTS);
+        sleep(10); // allow codecs to become ready, even if STATESTS was set immediately
+        wait(50, || rd16(b + STATESTS) & 0x7FFF != 0);
+        let codecs = rd16(b + STATESTS) & 0x7FFF;
         wr16(b + STATESTS, codecs);
         Some(codecs)
     }
@@ -403,6 +411,8 @@ impl Hda {
     /// Everything from controller reset; true when an output is ready.
     fn init(&mut self) -> bool {
         self.log.len = 0;
+        self.dac = 0; self.adc = 0; self.pin = 0; self.in_pin = 0;
+        self.pin_kind = PIN_NONE; self.cap_kind = CAP_NONE; self.vendor = 0;
         let gcap = rd16(self.base + GCAP);
         self.iss = ((gcap >> 8) & 0xF) as u64;
         self.oss = ((gcap >> 12) & 0xF) as u64;
@@ -411,8 +421,22 @@ impl Hda {
         self.rings();
         let (maj, min, oss, iss) = (rd8(self.base + 0x03), rd8(self.base + 0x02), self.oss, self.iss);
         let _ = writeln!(self.log, "HDA {}.{}: {} output / {} input streams, codec mask {:#06b}", maj, min, oss, iss, codecs);
-        if codecs == 0 { let _ = writeln!(self.log, "no codec answered"); self.dac = 0; return false; }
-        self.codec = codecs.trailing_zeros() as u8;
+        // A controller may not re-announce a still-present codec after driver replacement.
+        // Verify the advertised codec(s), then try the remaining bus addresses if necessary.
+        let mut found = false;
+        for mask in [codecs, !codecs & 0x7FFF] {
+            for addr in 0..15u8 {
+                if mask & (1u16 << addr) == 0 { continue; }
+                self.codec = addr;
+                let id = self.param(0, 0x00);
+                if id != 0 && id != u32::MAX && id >> 16 != 0xFFFF {
+                    found = true;
+                    break;
+                }
+            }
+            if found { break; }
+        }
+        if !found { let _ = writeln!(self.log, "no codec answered"); return false; }
         self.setup_codec();
         self.setup_stream();
         self.setup_capture();
@@ -448,11 +472,13 @@ impl Hda {
             OP_CAP_START if self.adc != 0 => {
                 self.setup_cap_stream();
                 let adc = self.adc;
-                let _ = self.verb(adc, 0x706 << 8 | STREAM_IN << 4);
-                let _ = self.verb(adc, 0x2 << 16 | FMT_48K_S16_STEREO as u32);
+                if self.verb(adc, 0x706 << 8 | STREAM_IN << 4).is_none()
+                    || self.verb(adc, 0x2 << 16 | FMT_48K_S16_STEREO as u32).is_none() {
+                    return (ST_IO, 0);
+                }
                 let csd = self.cap_sd();
                 wr8(csd, rd8(csd) | 2);
-                (ST_OK, 0)
+                (if wait(20, || rd8(csd) & 2 != 0) { ST_OK } else { ST_IO }, 0)
             }
             OP_CAP_STOP if self.adc != 0 => {
                 let csd = self.cap_sd();

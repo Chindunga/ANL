@@ -90,7 +90,15 @@ pub fn detach(id: u32) {
         if all[i].refs == 0 && all[i].unlinked {
             let o = all.swap_remove(i);
             // The last mapping of a file that was mapped writable: the kernel task writes it back.
-            if o.file.is_some() && o.writer.is_some() && !o.cut && o.dirty { PENDING.lock().push(o); }
+            if o.file.is_some() && o.writer.is_some() && !o.cut && o.dirty {
+                // Only bytes within EOF belong to a file. A failed disk write retains the newest
+                // valid data, not ephemeral writes into the unused tail of its last mapped page.
+                for (k, f) in o.frames.iter().enumerate() {
+                    let keep = (o.flen as usize).saturating_sub(k * 4096).min(4096);
+                    if keep < 4096 { paging::write_frame(f.at(), keep, &[0u8; 4096][..4096 - keep]); }
+                }
+                PENDING.lock().push(o);
+            }
             else if o.file.is_some() && o.writer.is_some() && !o.cut { crate::serial::write_line(&alloc::format!("pcache: {} unchanged, not written back", o.file.as_deref().unwrap_or(""))); }
         }
     })

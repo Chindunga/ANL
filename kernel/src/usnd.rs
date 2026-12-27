@@ -55,21 +55,23 @@ impl Hda {
         let pid = crate::udrv::snd_with(|_, pid| pid)?;
         let mut h = Hda { pid, stream: 0, output: false, codec: 0, pin_kind: "none", log: Vec::new(), running: false,
             place: Place::new(PAGES), cap: CAP_NONE, cap_stream: 0, capturing: false, cap_pos: 0 };
-        h.refresh();
-        Some(h)
+        h.refresh().then_some(h)
     }
 
     /// Reads what the driver published about its setup, and starts a new clock.
-    fn refresh(&mut self) {
+    fn refresh(&mut self) -> bool {
         let got = crate::udrv::snd_with(|b, pid| {
+            if rd32(b, O_MAGIC) != MAGIC || rd32(b, O_READY) != 1 { return None; }
+            fence(Ordering::SeqCst);
             let pin = rd32(b, O_PIN);
             let stream = rd32(b, O_STREAM) as usize;
             let len = (rd32(b, O_LOG_LEN) as usize).min(LOG_BYTES);
             let text: String = mmio::bytes(b, LOG_AT, len).into_iter()
                 .map(|c| if c == b'\n' || (0x20..0x7F).contains(&c) { c as char } else { '?' }).collect();
-            (pid, pin, stream, rd32(b, O_CODEC), text, rd32(b, O_CAP_PIN), rd32(b, O_CAP_STREAM) as usize)
-        });
-        let Some((pid, pin, stream, codec, text, cap, cap_stream)) = got else { self.output = false; return };
+            Some((pid, pin, stream, rd32(b, O_CODEC), text, rd32(b, O_CAP_PIN), rd32(b, O_CAP_STREAM) as usize))
+        }).flatten();
+        let Some((pid, pin, stream, codec, text, cap, cap_stream)) = got else { self.output = false; self.running = false; self.capturing = false; return false };
+        let restarted = pid != self.pid;
         self.cap = if cap_stream < MAX_STREAMS && cap <= CAP_INPUT { cap } else { CAP_NONE };
         self.cap_stream = cap_stream;
         self.capturing = false;
@@ -77,39 +79,47 @@ impl Hda {
         self.pid = pid;
         self.codec = codec;
         self.stream = stream;
-        self.output = pin != PIN_NONE && stream < MAX_STREAMS;
+        self.output = matches!(pin, PIN_SPEAKER | PIN_HEADPHONES | PIN_LINE_OUT | PIN_OUTPUT) && stream < MAX_STREAMS;
         self.pin_kind = match pin { PIN_SPEAKER => "speaker", PIN_HEADPHONES => "headphones", PIN_LINE_OUT => "line out", PIN_OUTPUT => "output", _ => "none" };
         self.log = text.lines().filter(|l| !l.is_empty()).take(16).map(|l| String::from(&l[..l.len().min(160)])).collect();
         self.running = false;
         self.place.rewind();
+        if restarted {
+            for l in &self.log { crate::serial::write_line(&alloc::format!("[info] audio: restarted pid {}: {}", pid, l)); }
+            crate::serial::write_line(&alloc::format!("[info] audio: restarted pid {}: output {}, capture {}", pid, self.pin_kind, self.capture_input().unwrap_or("none")));
+        }
+        true
     }
 
     /// Notices a restarted driver: its ring is new and silent.
     fn sync(&mut self) -> bool {
         match crate::udrv::snd_with(|b, pid| (pid, rd32(b, O_MAGIC) == MAGIC && rd32(b, O_READY) == 1)) {
             Some((pid, true)) if pid == self.pid => true,
-            Some((_, true)) => { self.refresh(); true }
-            _ => { self.running = false; false }
+            Some((_, true)) => self.refresh(),
+            _ => { self.running = false; self.capturing = false; false }
         }
     }
 
     pub fn ready(&self) -> bool {
-        self.output && crate::udrv::snd_with(|b, pid| pid == self.pid && rd32(b, O_MAGIC) == MAGIC && rd32(b, O_READY) == 1).unwrap_or(false)
+        crate::udrv::snd_with(|b, _| rd32(b, O_MAGIC) == MAGIC && rd32(b, O_READY) == 1
+            && matches!(rd32(b, O_PIN), PIN_SPEAKER | PIN_HEADPHONES | PIN_LINE_OUT | PIN_OUTPUT)
+            && (rd32(b, O_STREAM) as usize) < MAX_STREAMS).unwrap_or(false)
     }
 
     /// One command; the driver's `RESULT` when it succeeded.
     fn command(&mut self, op: u32) -> Option<u32> {
         if !self.sync() || (!x86_64::instructions::interrupts::are_enabled() && crate::smp::online() < 2) { return None; }
         let posted = crate::udrv::snd_with(|b, pid| {
+            if pid != self.pid || rd32(b, O_MAGIC) != MAGIC || rd32(b, O_READY) != 1 { return None; }
             let seq = rd32(b, O_SEQ);
-            if rd32(b, O_DONE) != seq { return Err(pid); } // one kernel command at a time: this one is wedged
+            if rd32(b, O_DONE) != seq { return Some(Err(pid)); } // one kernel command at a time: this one is wedged
             wr32(b, O_OP, op);
             wr32(b, O_STATUS, u32::MAX);
             fence(Ordering::SeqCst);
             let next = seq.wrapping_add(1);
             wr32(b, O_SEQ, next);
-            Ok((pid, next))
-        });
+            Some(Ok((pid, next)))
+        }).flatten();
         let (pid, seq) = match posted? {
             Ok(posted) => posted,
             Err(pid) => {
@@ -124,7 +134,7 @@ impl Hda {
         let inject_hang = crate::faultinj::fail(crate::faultinj::Point::SndHang);
         loop {
             let r = crate::udrv::snd_with(|b, p| {
-                if p != pid || rd32(b, O_MAGIC) != MAGIC { return Some(None); }
+                if p != pid || rd32(b, O_MAGIC) != MAGIC || rd32(b, O_READY) != 1 { return Some(None); }
                 if inject_hang || rd32(b, O_DONE) != seq { return None; }
                 fence(Ordering::SeqCst);
                 Some((rd32(b, O_STATUS) == ST_OK).then(|| rd32(b, O_RESULT)))
@@ -166,7 +176,7 @@ impl Hda {
             }
             core::hint::spin_loop();
         }
-        self.refresh();
+        if !self.refresh() { return false; }
         self.log.clear();
         self.ready()
     }
@@ -229,7 +239,7 @@ impl Hda {
     }
 
     pub fn start(&mut self) {
-        if self.running || !self.output { return; }
+        if !self.sync() || self.running || !self.output { return; }
         // The card goes on from where its position stands: zero after `stop`, the paused place after `pause`.
         // `Place` already knows that place (`stop` zeroes it); zeroing it here counted a paused stream's
         // whole position again as played when it resumed.
@@ -257,13 +267,16 @@ impl Hda {
 
     /// The capture input, if the codec has one: "microphone", "line in" or "input".
     pub fn capture_input(&self) -> Option<&'static str> {
-        match self.cap { CAP_MIC => Some("microphone"), CAP_LINE_IN => Some("line in"), CAP_INPUT => Some("input"), _ => None }
+        crate::udrv::snd_with(|b, _| {
+            if rd32(b, O_MAGIC) != MAGIC || rd32(b, O_READY) != 1 || rd32(b, O_CAP_STREAM) as usize >= MAX_STREAMS { return None; }
+            match rd32(b, O_CAP_PIN) { CAP_MIC => Some("microphone"), CAP_LINE_IN => Some("line in"), CAP_INPUT => Some("input"), _ => None }
+        }).flatten()
     }
     pub fn capturing(&self) -> bool { self.capturing }
 
     /// Starts capturing from the start of a cleared capture ring.
     pub fn capture_start(&mut self) -> bool {
-        if self.cap == CAP_NONE || !self.sync() { return false; }
+        if !self.sync() || self.cap == CAP_NONE { return false; }
         if self.capturing { return true; }
         self.cap_pos = 0;
         self.capturing = self.command(OP_CAP_START).is_some();
@@ -278,7 +291,7 @@ impl Hda {
         let me = self.pid;
         let cap_pos = self.cap_pos;
         let got = crate::udrv::snd_with(|b, pid| {
-            if pid != me { return None; }
+            if pid != me || rd32(b, O_MAGIC) != MAGIC || rd32(b, O_READY) != 1 { return None; }
             let pos = rd32(b, at) % CAP_RING_BYTES as u32 & !3;
             let n = (pos + CAP_RING_BYTES as u32 - cap_pos) % CAP_RING_BYTES as u32;
             fence(Ordering::SeqCst);
