@@ -4,6 +4,9 @@
 #![no_main]
 use apppkg::updates::{self, Facts, List, What};
 use libfuzzer_sys::fuzz_target;
+#[path = "../../abi/updateipc.rs"]
+#[allow(dead_code)]
+mod updateipc;
 use netproto::http::{Body, Head, Url};
 
 /// The code, the file's bytes, and whether they were all there, from an answer that arrives in pieces of `step`.
@@ -31,6 +34,16 @@ fn hear(data: &[u8], step: usize) -> Option<(u16, Vec<u8>, bool)> {
 
 fuzz_target!(|data: &[u8]| {
     let Some((&pick, data)) = data.split_first() else { return };
+    let n = |off: usize| data.get(off..off + 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes).unwrap_or(0);
+    let (from, total, len) = (n(0), n(8), n(16));
+    let system = pick & 1 != 0;
+    if updateipc::valid_offer_extent(system, from, total, len, updates::FILE_MAX, updates::SYSTEM_MAX) {
+        assert!(len > 0 && from.checked_add(len).is_some_and(|end| end <= total));
+        assert!(if system { total <= updates::SYSTEM_MAX } else { from == 0 && total == len && len <= updates::FILE_MAX });
+    }
+    if let Ok(name) = core::str::from_utf8(data) {
+        if updateipc::valid_offer_name(name) { assert!(!name.contains('/') && !name.contains(char::is_whitespace)); }
+    }
     match pick % 4 {
         0 => {
             let Ok(t) = core::str::from_utf8(data) else { return };

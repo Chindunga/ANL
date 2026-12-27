@@ -1229,3 +1229,9 @@ mod tests_cost;
 mod tests_parts;
 #[cfg(test)]
 mod tests_damage;
+
+// Exercise the same filesystem IPC parser used by the kernel, not a test-only replica.
+#[cfg(test)]
+#[path = "../../abi/fsipc.rs"]
+#[allow(dead_code)]
+mod fsipc_validation_tests;

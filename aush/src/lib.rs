@@ -2530,3 +2530,9 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
 
 #[cfg(test)]
 mod tests;
+
+// The updater IPC ABI is also compiled by the kernel and userland; run its pure validators on the host.
+#[cfg(test)]
+#[path = "../../abi/updateipc.rs"]
+#[allow(dead_code)]
+mod updateipc_validation_tests;
