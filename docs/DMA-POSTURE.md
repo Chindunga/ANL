@@ -103,6 +103,11 @@ covered by the quarantine above.
   and only then restores bus mastering and the devices' interrupts. If the unit does not come back, bus mastering
   stays off and drivers that need confinement are refused. (Before 2026-12-24 bus mastering came first, for a moment
   without a unit in between.)
+  GPT hardening: an empty unit is now a failure when remapping was advertised, even on later
+  resume attempts; DMA revocation and MSI-vector release require confirmation rather than assuming
+  a lost unit is harmless. PCI interrupts are not rearmed after that failure. A machine which never
+  advertised remapping retains its existing compatibility behavior. Physical failure injection is
+  still required; the QEMU IOMMU suite covers ordinary VT-d/AMD-Vi confinement and S3 recovery.
 - `kselftest iommu` (test images) reads the unit's own tables back and fails if a device without a driver is open,
   or masters the bus.
 

@@ -37,6 +37,28 @@ Attacker model: someone with the powered-off disk who can read and write any blo
 M1, M2 and M6 are the gaps that matter most. All three need a key the attacker does not have at boot, which is
 what system-volume encryption with a preboot unlock (below) provides.
 
+## Rekey crash recovery (GPT hardening)
+
+The header records an explicit rotation phase: flags 5 indicate a clean boundary (including before the
+first batch), flags 7 indicate a prepared batch whose CRC list applies at the recorded progress.
+A batch is prepared in both header copies and flushed before data writes; after data flush, its new
+boundary (or the final key) is recorded in both copies and flushed **before** returning to ordinary
+I/O. Recovery completes only prepared batches, then persists a clean boundary. Unlock chooses the
+newest valid header generation; if one copy cannot be read, the other can be used. A failed header
+write, batch write or flush leaves the mounted instance unavailable until it is reopened, rather than
+risking a second re-encryption of already changed data.
+
+Idle legacy volumes (flags 1) remain readable. Finish rotations and back up important data before
+upgrading, and do not open a rotation started by this version using an older kernel/tool: older
+readers ignore the phase flags. Legacy in-flight headers with valid batch CRCs may be recovered;
+ambiguous all-zero legacy CRC lists are rejected rather than guessed. This protocol assumes complete
+block writes and honored flushes; it does not repair a torn ciphertext block, authenticate headers or
+prevent offline rollback. Those remain separate release blockers.
+
+Host tests cover pre-batch interruption, writes on either side of a persisted boundary, repeated
+reopen after recovery, header-copy selection and injected write/flush failures. QEMU's existing
+`fde` suite exercises the normal online rotation and reboot workflow.
+
 ## Design: authenticated integrity for encrypted storage
 
 Status: design. Not implemented.

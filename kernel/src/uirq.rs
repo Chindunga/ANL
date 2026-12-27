@@ -103,6 +103,8 @@ fn find_cap(b: u8, d: u8, f: u8, id: u8) -> Option<u8> {
 
 /// The message for vector `v`, delivered to the bootstrap CPU. Through the IOMMU where it checks interrupts.
 fn message(dev: (u8, u8, u8), v: u8) -> Option<Message> {
+    // Missing advertised hardware is a failure, not permission to use an unremapped MSI.
+    if iommu::required() && !iommu::active() { return None; }
     let cpu = crate::smp::apic_id_of(0) as u8;
     if iommu::checks_interrupts() { return iommu::interrupt(dev, (v - BASE) as usize, v, cpu); }
     Some(Message { address: 0xFEE0_0000 | u32::from(cpu) << 12, data: u32::from(v) })
@@ -221,7 +223,7 @@ fn disarm(pid: u32, dev: (u8, u8, u8), a: &Armed) {
             }
             // Another device gets the vector only once this one can no longer raise it.
             let i = (v - BASE) as usize;
-            if !iommu::checks_interrupts() || iommu::no_interrupt(dev, i) { let _ = VEC_PID[i].compare_exchange(pid, 0, Relaxed, Relaxed); }
+            if iommu::no_interrupt(dev, i) { let _ = VEC_PID[i].compare_exchange(pid, 0, Relaxed, Relaxed); }
         }
         Mode::Intx(l) => {
             for s in &LINE_PID[l as usize] { let _ = s.compare_exchange(pid, 0, Relaxed, Relaxed); }
@@ -237,6 +239,8 @@ fn disarm(pid: u32, dev: (u8, u8, u8), a: &Armed) {
 
 /// After wake from sleep: configuration space and the PIC lost their state; program both again.
 pub fn rearm(pid: u32, dev: &pci::Dev, bars: &[(u64, u64, bool); 6], a: &Armed) {
+    // Keep PCI interrupts disarmed if advertised remapping failed to resume.
+    if iommu::required() && !iommu::active() { return; }
     let (b, d, f) = (dev.bus, dev.dev, dev.func);
     match a.mode {
         Mode::Msi(v) | Mode::MsiX(v) => {

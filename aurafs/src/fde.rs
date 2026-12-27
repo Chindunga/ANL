@@ -12,7 +12,9 @@
 //! key, the rest under the old one. Each batch of 64 blocks is read and decrypted first, the header then
 //! records the batch's start and the CRC-32 of each plaintext block, and only then are the blocks written
 //! under the new key. After a power cut the batch named in the header is finished by checking, block by
-//! block, which key gives the recorded CRC.
+//! block, which key gives the recorded CRC. A separate on-disk phase distinguishes a prepared batch from a
+//! committed boundary. After flushing data, the boundary is persisted before returning to normal I/O.
+//! An uncertain write/flush fails the mounted device closed; reopen it to recover from the durable header.
 //!
 //! Erasing destroys both headers: without the wrapped keys the rest of the device is unreadable noise.
 
@@ -33,6 +35,11 @@ const CUR_AT: usize = SLOT_AT + SLOTS * SLOT_SIZE;
 const NEXT_AT: usize = CUR_AT + WRAP;
 const CRCS_AT: usize = NEXT_AT + WRAP;
 const NONE: u64 = u64::MAX;
+// Legacy writers used flags=1 for both an idle boundary and an interrupted batch.
+// Explicit phase flags retain the layout, and distinguish a boundary from a prepared batch.
+const LEGACY: u32 = 1;
+const READY: u32 = 5;
+const PREPARED: u32 = 7;
 
 /// Does block 0 start an encrypted volume?
 pub fn probe(block0: &[u8]) -> bool { block0.len() >= 8 && block0[..8] == MAGIC }
@@ -55,6 +62,8 @@ pub struct Fde<D: BlockDevice> {
     next: Option<(wide::Keys, Secret)>,
     progress: u64,
     crcs: Vec<u32>,
+    prepared: bool,
+    poisoned: bool,
     slots: [Option<Slot>; SLOTS],
     generation: u64,
     serial: u64,
@@ -85,7 +94,7 @@ impl<D: BlockDevice> Fde<D> {
         let master = aurora_crypto::rng::bytes::<32>();
         let data = aurora_crypto::rng::bytes::<32>();
         let inner = dev.block_count() - 2;
-        let mut f = Self { dev, master: Secret(master), cur: wide::Keys::new(&data), cur_raw: Secret(data), next: None, progress: NONE, crcs: Vec::new(),
+        let mut f = Self { dev, master: Secret(master), cur: wide::Keys::new(&data), cur_raw: Secret(data), next: None, progress: NONE, crcs: Vec::new(), prepared: false, poisoned: false,
                            slots: Default::default(), generation: 0, serial, inner };
         f.slots[0] = Some(f.make_slot(pass, cost)?);
         f.store_header()?;
@@ -109,12 +118,28 @@ impl<D: BlockDevice> Fde<D> {
             Some((wide::Keys::new(&k), Secret(k)))
         };
         let inner = dev.block_count() - 2;
-        if rd64(&h, 40) != inner || (progress != NONE && progress > inner) { return Err(FsError::Corrupt); }
-        let crcs = (0..BATCH as usize).map(|i| rd32(&h, CRCS_AT + i * 4)).collect();
-        let mut f = Self { dev, master: Secret(master), cur: wide::Keys::new(&data), cur_raw: Secret(data), next, progress, crcs, slots,
-                           generation: rd64(&h, 16), serial: rd64(&h, 32), inner };
-        if f.progress != NONE { f.recover_batch()?; }
+        if rd64(&h, 40) != inner || (progress != NONE && (progress >= inner || !progress.is_multiple_of(BATCH))) {
+            return Err(FsError::Corrupt);
+        }
+        let crcs: Vec<u32> = (0..BATCH as usize).map(|i| rd32(&h, CRCS_AT + i * 4)).collect();
+        let prepared = match rd32(&h, 12) {
+            READY => false,
+            PREPARED if progress != NONE => true,
+            LEGACY if progress == NONE => false,
+            // Old in-flight headers are recoverable only when they describe a real batch.
+            // An all-zero list could mean a rotation that never prepared a batch; do not
+            // guess which key protects those blocks. Finish legacy rotations before upgrade.
+            LEGACY if crcs.iter().any(|&c| c != 0) => true,
+            _ => return Err(FsError::Corrupt),
+        };
+        let mut f = Self { dev, master: Secret(master), cur: wide::Keys::new(&data), cur_raw: Secret(data), next, progress, crcs,
+                           prepared, poisoned: false, slots, generation: rd64(&h, 16), serial: rd64(&h, 32), inner };
+        if f.prepared { f.recover_batch()?; }
         Ok(f)
+    }
+
+    fn check_live(&self) -> Result<()> {
+        if self.poisoned || self.prepared { Err(FsError::Io) } else { Ok(()) }
     }
 
     fn make_slot(&self, pass: &[u8], cost: Cost) -> Result<Slot> {
@@ -134,6 +159,7 @@ impl<D: BlockDevice> Fde<D> {
 
     /// Adds a passphrase; returns its slot. `TooLarge` when all eight are used.
     pub fn add_passphrase(&mut self, pass: &[u8], cost: Cost) -> Result<usize> {
+        self.check_live()?;
         if pass.is_empty() || !sane_fde_cost(cost) { return Err(FsError::InvalidName); }
         let i = self.slots.iter().position(Option::is_none).ok_or(FsError::TooLarge)?;
         self.slots[i] = Some(self.make_slot(pass, cost)?);
@@ -143,6 +169,7 @@ impl<D: BlockDevice> Fde<D> {
 
     /// Removes the slot `pass` opens. The last passphrase cannot be removed (`Busy`).
     pub fn remove_passphrase(&mut self, pass: &[u8]) -> Result<usize> {
+        self.check_live()?;
         let i = (0..SLOTS).find(|&i| self.slots[i].as_ref().is_some_and(|s| {
             slot_key(pass, s).and_then(|k| aead::open(&k, b"aurora fde master", &s.wrapped)).is_some()
         })).ok_or(FsError::Denied)?;
@@ -154,17 +181,19 @@ impl<D: BlockDevice> Fde<D> {
 
     /// Starts rotating the data key. Re-encryption then runs in [`Fde::rekey_step`]s.
     pub fn rekey_begin(&mut self) -> Result<()> {
+        self.check_live()?;
         if self.progress != NONE { return Err(FsError::Busy); }
         let k = aurora_crypto::rng::bytes::<32>();
         self.next = Some((wide::Keys::new(&k), Secret(k)));
         self.progress = 0;
-        self.crcs = vec![0; BATCH as usize];
+        self.crcs.clear();
         self.store_header()
     }
 
     /// Re-encrypts up to `blocks` blocks (whole batches). Returns the blocks left; at 0 the new key has
     /// replaced the old one, which is forgotten.
     pub fn rekey_step(&mut self, blocks: u64) -> Result<u64> {
+        self.check_live()?;
         let mut budget = blocks.max(1);
         while self.progress != NONE && self.progress < self.inner && budget > 0 {
             let start = self.progress;
@@ -177,23 +206,33 @@ impl<D: BlockDevice> Fde<D> {
                 plain.push(buf);
             }
             self.crcs = plain.iter().map(|p| crc32(p)).chain(core::iter::repeat(0)).take(BATCH as usize).collect();
+            self.prepared = true;
             self.store_header()?;
             self.write_batch(start, plain)?;
-            self.progress = end;
+            self.commit_batch(end)?;
             budget = budget.saturating_sub(end - start);
-        }
-        if self.progress == self.inner {
-            let (k, raw) = self.next.take().ok_or(FsError::Corrupt)?;
-            self.cur = k;
-            self.cur_raw = raw;
-            self.progress = NONE;
-            self.crcs.clear();
-            self.store_header()?;
         }
         Ok(if self.progress == NONE { 0 } else { self.inner - self.progress })
     }
 
+    /// Data is durable. Publish a clean boundary (or the final key) before exposing it to writes.
+    fn commit_batch(&mut self, end: u64) -> Result<()> {
+        self.progress = end;
+        self.prepared = false;
+        self.crcs.clear();
+        if end == self.inner {
+            let (k, raw) = self.next.take().ok_or(FsError::Corrupt)?;
+            self.cur = k;
+            self.cur_raw = raw;
+            self.progress = NONE;
+        }
+        self.store_header()
+    }
+
     fn write_batch(&mut self, start: u64, plain: Vec<Vec<u8>>) -> Result<()> {
+        // A partial write or failed flush leaves mixed keys; do not retry against the old key.
+        // Only commit_batch may make the device live again.
+        self.poisoned = true;
         let (k, _) = self.next.as_ref().ok_or(FsError::Corrupt)?;
         for (i, mut p) in plain.into_iter().enumerate() {
             let b = start + i as u64;
@@ -221,10 +260,7 @@ impl<D: BlockDevice> Fde<D> {
             plain.push(raw);
         }
         self.write_batch(start, plain)?;
-        self.progress = end;
-        // Records the move past the batch (and finishes the rotation if it was the last one).
-        if self.progress == self.inner { self.rekey_step(0)?; } else { self.store_header()?; }
-        Ok(())
+        self.commit_batch(end)
     }
 
     fn key_for(&self, b: u64) -> &wide::Keys {
@@ -232,11 +268,14 @@ impl<D: BlockDevice> Fde<D> {
     }
 
     fn store_header(&mut self) -> Result<()> {
-        self.generation += 1;
+        // An interrupted header update may have reached either copy even when it reports an
+        // error. Never continue with an in-memory state whose durability is unknown.
+        self.poisoned = true;
+        self.generation = self.generation.checked_add(1).ok_or(FsError::Corrupt)?;
         let mut h = vec![0u8; BLOCK];
         h[..8].copy_from_slice(&MAGIC);
         wr32(&mut h, 8, 1);
-        wr32(&mut h, 12, 1);
+        wr32(&mut h, 12, if self.prepared { PREPARED } else { READY });
         wr64(&mut h, 16, self.generation);
         wr64(&mut h, 24, self.progress);
         wr64(&mut h, 32, self.serial);
@@ -259,21 +298,31 @@ impl<D: BlockDevice> Fde<D> {
         self.dev.write_block(0, &h)?;
         self.dev.flush()?;
         self.dev.write_block(last, &h)?;
-        self.dev.flush()
+        self.dev.flush()?;
+        self.poisoned = false;
+        Ok(())
     }
 }
 
 fn read_header<D: BlockDevice>(dev: &mut D) -> Result<Vec<u8>> {
     if dev.block_count() < 8 { return Err(FsError::BadMagic); }
     let valid = |h: &[u8]| probe(h) && rd32(h, BLOCK - 4) == crc32(&h[..BLOCK - 4]);
-    let mut h = vec![0u8; BLOCK];
-    dev.read_block(0, &mut h)?;
-    let primary_magic = probe(&h);
-    if valid(&h) { return Ok(h); }
+    let mut primary = vec![0u8; BLOCK];
+    let mut backup = vec![0u8; BLOCK];
+    let first = dev.read_block(0, &mut primary);
     let last = dev.block_count() - 1;
-    dev.read_block(last, &mut h)?;
-    if valid(&h) { return Ok(h); }
-    Err(if primary_magic { FsError::Corrupt } else { FsError::BadMagic })
+    let second = dev.read_block(last, &mut backup);
+    let p = first.is_ok() && valid(&primary);
+    let b = second.is_ok() && valid(&backup);
+    let h = match (p, b) {
+        (true, true) if rd64(&backup, 16) > rd64(&primary, 16) => backup,
+        (true, _) => primary,
+        (false, true) => backup,
+        _ => return Err(if first.is_err() || second.is_err() { FsError::Io }
+            else if probe(&primary) || probe(&backup) { FsError::Corrupt } else { FsError::BadMagic }),
+    };
+    if rd32(&h, 8) != 1 { return Err(FsError::Unsupported); }
+    Ok(h)
 }
 
 fn parse_slots(h: &[u8]) -> [Option<Slot>; SLOTS] {
@@ -304,20 +353,24 @@ pub fn erase<D: BlockDevice>(dev: &mut D) -> Result<()> {
 impl<D: BlockDevice> BlockDevice for Fde<D> {
     fn block_count(&self) -> u64 { self.inner }
     fn read_block(&mut self, n: u64, buf: &mut [u8]) -> Result<()> {
-        if n >= self.inner { return Err(FsError::Io); }
+        self.check_live()?;
+        if n >= self.inner || buf.len() < BLOCK { return Err(FsError::Io); }
         self.dev.read_block(n + 1, buf)?;
         wide::decrypt(self.key_for(n), n, &mut buf[..BLOCK]);
         Ok(())
     }
     fn write_block(&mut self, n: u64, buf: &[u8]) -> Result<()> {
-        if n >= self.inner { return Err(FsError::Io); }
+        self.check_live()?;
+        if n >= self.inner || buf.len() < BLOCK { return Err(FsError::Io); }
         let mut c = buf[..BLOCK].to_vec();
         wide::encrypt(self.key_for(n), n, &mut c);
         self.dev.write_block(n + 1, &c)
     }
     fn max_run(&self) -> usize { self.dev.max_run() }
     fn write_run(&mut self, n: u64, blocks: &[&[u8]]) -> Result<()> {
-        if n.checked_add(blocks.len() as u64).is_none_or(|end| end > self.inner) { return Err(FsError::Io); }
+        self.check_live()?;
+        if n.checked_add(blocks.len() as u64).is_none_or(|end| end > self.inner)
+            || blocks.iter().any(|b| b.len() < BLOCK) { return Err(FsError::Io); }
         let mut c = Vec::with_capacity(blocks.len() * BLOCK);
         for (n, b) in (n..).zip(blocks) {
             let from = c.len();
@@ -327,9 +380,9 @@ impl<D: BlockDevice> BlockDevice for Fde<D> {
         self.dev.write_run(n + 1, &c.chunks_exact(BLOCK).collect::<Vec<_>>())
     }
     fn will_read(&mut self, n: u64, count: u64) -> u64 {
-        if n < self.inner { self.dev.will_read(n + 1, count.min(self.inner - n)) } else { count.max(1) }
+        if !self.poisoned && !self.prepared && n < self.inner { self.dev.will_read(n + 1, count.min(self.inner - n)) } else { count.max(1) }
     }
-    fn flush(&mut self) -> Result<()> { self.dev.flush() }
+    fn flush(&mut self) -> Result<()> { self.check_live()?; self.dev.flush() }
 }
 
 #[cfg(test)]
@@ -408,6 +461,114 @@ mod tests {
         assert!(Fde::unlock(disk, b"second one").is_err());
     }
 
+    /// A write/flush can fail after earlier operations have reached storage.
+    struct FaultDisk { disk: RamDisk, fail_after: Option<usize>, unreadable: Option<u64> }
+    impl FaultDisk {
+        fn tick(&mut self) -> Result<()> {
+            if let Some(n) = &mut self.fail_after {
+                if *n == 0 { return Err(FsError::Io); }
+                *n -= 1;
+            }
+            Ok(())
+        }
+    }
+    impl BlockDevice for FaultDisk {
+        fn block_count(&self) -> u64 { self.disk.block_count() }
+        fn read_block(&mut self, n: u64, buf: &mut [u8]) -> Result<()> {
+            if self.unreadable == Some(n) { return Err(FsError::Io); }
+            self.disk.read_block(n, buf)
+        }
+        fn write_block(&mut self, n: u64, buf: &[u8]) -> Result<()> { self.tick()?; self.disk.write_block(n, buf) }
+        fn flush(&mut self) -> Result<()> { self.tick() }
+    }
+
+    fn small_volume() -> Fde<RamDisk> {
+        let mut f = Fde::format(RamDisk::new(70), b"pass", COST, 1).unwrap();
+        for n in 0..f.inner {
+            f.write_block(n, &vec![n as u8; BLOCK]).unwrap();
+        }
+        f
+    }
+
+    #[test]
+    fn rekey_clean_boundaries_survive_repeated_unlocks_and_writes() {
+        let mut f = small_volume();
+        f.rekey_begin().unwrap();
+        // Power loss before the first batch has been prepared.
+        let mut f = Fde::unlock(f.into_device(), b"pass").unwrap();
+        assert_eq!(f.info().rekey, Some(0));
+        assert_eq!(f.rekey_step(1).unwrap(), 4);
+        // Writes on either side of the durable boundary must never be checked
+        // against the now obsolete CRCs of the completed batch.
+        f.write_block(0, &vec![0xAB; BLOCK]).unwrap();
+        f.write_block(66, &vec![0xCD; BLOCK]).unwrap();
+        for _ in 0..2 {
+            f = Fde::unlock(f.into_device(), b"pass").unwrap();
+            assert_eq!(f.info().rekey, Some(BATCH));
+            for (n, byte) in [(0, 0xAB), (66, 0xCD)] {
+                let mut buf = vec![0; BLOCK];
+                f.read_block(n, &mut buf).unwrap();
+                assert_eq!(buf, vec![byte; BLOCK]);
+            }
+        }
+        assert_eq!(f.rekey_step(1).unwrap(), 0);
+        let mut f = Fde::unlock(f.into_device(), b"pass").unwrap();
+        assert_eq!(f.info().rekey, None);
+        for (n, byte) in [(0, 0xAB), (66, 0xCD)] {
+            let mut buf = vec![0; BLOCK];
+            f.read_block(n, &mut buf).unwrap();
+            assert_eq!(buf, vec![byte; BLOCK]);
+        }
+    }
+
+    #[test]
+    fn failed_rekey_requires_reopen_and_preserves_completed_data() {
+        let disk = small_volume().into_device();
+        // Four operations prepare the headers, 64 data writes and one flush,
+        // followed by four operations committing the new boundary.
+        for fail_after in [0, 2, 4, 9, 68, 69, 71, 72] {
+            let dev = FaultDisk { disk: disk.clone(), fail_after: None, unreadable: None };
+            let mut f = Fde::unlock(dev, b"pass").unwrap();
+            f.rekey_begin().unwrap();
+            f.dev.fail_after = Some(fail_after);
+            assert_eq!(f.rekey_step(1), Err(FsError::Io), "cut at {fail_after}");
+            let mut buf = vec![0; BLOCK];
+            assert_eq!(f.read_block(0, &mut buf), Err(FsError::Io));
+            assert_eq!(f.write_block(0, &buf), Err(FsError::Io));
+            assert_eq!(f.rekey_step(1), Err(FsError::Io));
+            assert_eq!(f.add_passphrase(b"other", COST), Err(FsError::Io));
+            let mut dev = f.into_device();
+            dev.fail_after = None;
+            let mut f = Fde::unlock(dev, b"pass").unwrap();
+            // A second abrupt close before any further rotation must be safe.
+            f = Fde::unlock(f.into_device(), b"pass").unwrap();
+            for n in 0..f.inner {
+                f.read_block(n, &mut buf).unwrap();
+                assert_eq!(buf, vec![n as u8; BLOCK], "cut at {fail_after}, block {n}");
+            }
+            while f.rekey_step(1).unwrap() != 0 {}
+            f = Fde::unlock(f.into_device(), b"pass").unwrap();
+            for n in 0..f.inner {
+                f.read_block(n, &mut buf).unwrap();
+                assert_eq!(buf, vec![n as u8; BLOCK]);
+            }
+        }
+    }
+
+    #[test]
+    fn header_selection_uses_newest_valid_copy_and_survives_read_error() {
+        let mut f = small_volume();
+        let stale = f.dev.data[..BLOCK].to_vec();
+        f.add_passphrase(b"new", COST).unwrap();
+        f.dev.write_block(0, &stale).unwrap();
+        let dev = f.into_device();
+        let f = Fde::unlock(dev.clone(), b"new").unwrap();
+        assert_eq!(f.info().slots, 2);
+        let dev = FaultDisk { disk: dev, fail_after: None, unreadable: Some(0) };
+        let f = Fde::unlock(dev, b"new").unwrap();
+        assert_eq!(f.info().slots, 2);
+    }
+
     #[test]
     fn online_rekey_changes_every_block_and_survives_a_power_cut() {
         let (mut fde, body) = volume();
@@ -424,12 +585,15 @@ mod tests {
         let start = fde.progress;
         let plain: Vec<Vec<u8>> = (start..start + BATCH).map(|b| { let mut v = vec![0u8; BLOCK]; fde.read_block(b, &mut v).unwrap(); v }).collect();
         fde.crcs = plain.iter().map(|p| crc32(p)).collect();
+        fde.prepared = true;
         fde.store_header().unwrap();
         let half: Vec<Vec<u8>> = plain.into_iter().take(20).collect();
         fde.write_batch(start, half).unwrap();
         let disk = fde.into_device();
         let mut fde = Fde::unlock(disk, b"correct horse").unwrap();
         assert_eq!(fde.info().rekey, Some(start + BATCH), "the interrupted batch was finished");
+        fde = Fde::unlock(fde.into_device(), b"correct horse").unwrap();
+        assert_eq!(fde.info().rekey, Some(start + BATCH));
         while fde.rekey_step(100).unwrap() > 0 {}
         assert_eq!(fde.info().rekey, None);
         let after = fde.dev.data.clone();

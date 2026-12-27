@@ -202,7 +202,8 @@ pub fn init(dmar: Option<&[u8]>, ivrs: Option<&[u8]>, ram_top: u64) -> String {
 /// stays off, and the unit counts as failed, so no driver starts or gets DMA memory again (`required`).
 pub fn resume() -> bool {
     let mut g = UNIT.lock();
-    let Some(u) = g.as_mut() else { return true };
+    // A previous resume/setup failure must not become a success merely because UNIT is now empty.
+    let Some(u) = g.as_mut() else { return !required() };
     let ok = (0..2).any(|_| u.hw.resume());
     // Its tables stay allocated: nothing says the unit stopped walking them.
     if !ok { core::mem::forget(g.take()); }
@@ -250,7 +251,8 @@ pub fn allow(bdf: Bdf, phys: u64, len: u64, write: bool) -> bool {
 /// returns true, which means both the leaf entries were cleared and the IOTLB invalidation completed.
 pub fn deny(bdf: Bdf, phys: u64, len: u64) -> bool {
     let mut g = UNIT.lock();
-    let Some(u) = g.as_mut() else { return true };
+    // If advertised hardware was lost, stale translations cannot be ruled out.
+    let Some(u) = g.as_mut() else { return !required() };
     let Some(d) = u.domains.iter().find(|d| d.bdf == bdf) else { return !u.hw.covers(bdf) };
     let did = d.did;
     d.tables.unmap(phys, len) && u.hw.invalidate(did)
@@ -277,7 +279,11 @@ pub fn checks_interrupts() -> bool { UNIT.lock().as_ref().is_some_and(|u| u.hw.c
 pub fn interrupt(bdf: Bdf, i: usize, vector: u8, cpu: u8) -> Option<Message> { UNIT.lock().as_mut()?.hw.interrupt(bdf, i, Some((vector, cpu))) }
 
 /// Takes the `i`th interrupt back from a device. False if the unit did not confirm it.
-pub fn no_interrupt(bdf: Bdf, i: usize) -> bool { UNIT.lock().as_mut().is_none_or(|u| u.hw.interrupt(bdf, i, None).is_some()) }
+pub fn no_interrupt(bdf: Bdf, i: usize) -> bool {
+    let mut g = UNIT.lock();
+    let Some(u) = g.as_mut() else { return !required() };
+    !u.hw.checks_interrupts() || u.hw.interrupt(bdf, i, None).is_some()
+}
 
 /// Cuts a confined device off from all memory (`on`), or gives it its own domain back, keeping the domain's
 /// mappings. For the IOMMU self-test, which checks that a blocked device really is blocked. False when the
