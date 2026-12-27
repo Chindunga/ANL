@@ -2267,14 +2267,21 @@ fn a_revocation_list_comes_with_the_updates() {
     s.fs.write_file(&Cred::KERNEL, "/tmp/viewer.aap", &v("1.0.0"), false).unwrap();
     s.exec("install /tmp/viewer.aap");
     let signed = |g: u64| aurora_crypto::sign::sign_program(&SEED, apppkg::REVOCATION_NAME, std::format!("aurora-revocation 1\ngeneration {g}\npackage viewer 1.1.0\n").as_bytes());
+    // The daemon cannot bypass an announced revocation by offering the package first.
+    let first = shelf(1, &[&v("1.1.0")], &[], Some((3, signed(3))));
+    s.take_update("list", &first.list).unwrap();
+    assert!(s.take_update("viewer-1.1.0.aap", first.get("viewer-1.1.0.aap")).unwrap_err().contains("revocation list 3 must be installed"));
     // The revoked version is not kept, though the server still has it.
-    let wrong = fetch(&mut s, &shelf(1, &[&v("1.1.0")], &[], Some((3, signed(3)))));
+    let wrong = fetch(&mut s, &first);
     assert!(wrong.len() == 1 && wrong[0].contains("viewer 1.1.0 is revoked"), "{wrong:?}");
     assert_eq!((s.revocation.as_ref().unwrap().generation, s.host.revoked, s.update_facts().revoked), (3, 1, 3));
     // An older one under a higher number in the list does not go in.
     let there = shelf(2, &[], &[], Some((9, signed(2))));
     s.take_update("list", &there.list).unwrap();
-    assert!(s.take_update("revoked", there.get("revoked")).unwrap_err().contains("only move forward"));
+    assert!(s.take_update("revoked", there.get("revoked")).unwrap_err().contains("generation does not match"));
+    let stale = shelf(3, &[], &[], Some((2, signed(2))));
+    s.take_update("list", &stale.list).unwrap();
+    assert!(s.take_update("revoked", stale.get("revoked")).unwrap_err().contains("only move forward"));
 }
 
 /// A boot partition of `room` bytes, with its files by path. Another handle on it is what the boot selector sees.

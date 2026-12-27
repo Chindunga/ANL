@@ -213,9 +213,9 @@ impl Daemon {
         let b = file.bytes();
         let took = if matches!(i.what, What::System(_)) { b.chunks(PIECE_BYTES).enumerate().try_for_each(|(k, p)| self.offer_piece(&i.file(), p, k * PIECE_BYTES, b.len())) } else { self.offer(&i.file(), b) };
         match took {
-            Ok(()) => { self.facts.kept.push(i.file()); say_line(&format!("updaterd: fetched {}, {} bytes", i.file(), i.size)); Ok(()) }
+            Ok(()) => { if let What::Revoked(g) = i.what { self.facts.revoked = self.facts.revoked.max(g); } self.facts.kept.push(i.file()); say_line(&format!("updaterd: fetched {}, {} bytes", i.file(), i.size)); Ok(()) }
             Err(why) => {
-                self.refused.push(i.sha256);
+                if !matches!(i.what, What::Revoked(_)) { self.refused.push(i.sha256); }
                 Err(Failure { why: format!("{}: {}", what, why), again: false })
             }
         }
@@ -237,7 +237,7 @@ impl Daemon {
             if let Err(f) = self.bring(&url, &next) {
                 self.failed.push(next.sha256);
                 let f = wrong.get_or_insert(f);
-                if f.again { break; }
+                if f.again || matches!(next.what, What::Revoked(_)) { break; }
             }
         }
         wrong.map_or(Ok(()), Err)
@@ -247,6 +247,9 @@ impl Daemon {
     fn next(&self) -> Option<Item> {
         let (_, list) = self.list.as_ref()?;
         let out = |i: &Item| self.refused.contains(&i.sha256) || self.failed.contains(&i.sha256);
+        if let Some(revocation) = list.items.iter().filter(|i| matches!(i.what, What::Revoked(g) if g > self.facts.revoked)).max_by_key(|i| if let What::Revoked(g) = i.what { g } else { 0 }) {
+            return (!out(revocation)).then(|| revocation.clone());
+        }
         list.wanted(&self.facts).into_iter().find_map(|i| {
             if !out(i) { return Some(i.clone()); }
             if !matches!(i.what, What::Delta { .. }) { return None; }

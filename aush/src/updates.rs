@@ -138,6 +138,15 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         out
     }
 
+    /// A signed catalog that announces a newer revocation list is not an offer of installable
+    /// updates until the revocations it names have been verified and persisted.
+    pub(crate) fn require_update_revocations(&mut self) -> Result<(), String> {
+        let have = self.revocation.as_ref().map_or(0, |r| r.generation);
+        let required = self.update_list().and_then(|l| l.items.iter().filter_map(|i| if let What::Revoked(g) = i.what { Some(g) } else { None }).max()).unwrap_or(0);
+        if required > have { return Err(format!("revocation list {} must be installed before other updates", required)); }
+        Ok(())
+    }
+
     /// Looks at a file the daemon fetched and keeps it, or says why not. Answers what it is, for the log.
     pub fn take_update(&mut self, name: &str, file: &[u8]) -> Result<String, String> {
         if name == u::LIST_FILE { return self.take_list(file); }
@@ -145,9 +154,10 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let item = self.update_list().and_then(|l| l.items.iter().find(|i| i.file() == name && i.sha256 == sum && i.size == file.len() as u64)).cloned();
         let item = item.ok_or("the list does not name this file")?;
         if let What::Revoked(g) = item.what {
-            let msg = self.install_revocation(file)?;
+            let msg = self.install_revocation_from(file, Some(g))?;
             return Ok(format!("{} (the list says {})", msg, g));
         }
+        self.require_update_revocations()?;
         match &item.what {
             What::Package(m) => {
                 let key = self.host.signing_key().ok_or("no signing key on this host")?;
@@ -333,6 +343,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let mut out = Unasked::default();
         let what = self.host.auto_update();
         let Some(list) = self.update_list().filter(|_| what != Auto::Off).cloned() else { return out };
+        if self.require_update_revocations().is_err() { return out; }
         let dirs = [String::from(DIR)];
         let (cat, deltas) = (self.catalog_in(&dirs), self.deltas_in(&dirs));
         let mut done = Vec::new();
@@ -393,18 +404,22 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
 
     /// Installs a revocation list if it is signed and newer than the one in force.
-    pub(crate) fn install_revocation(&mut self, signed: &[u8]) -> Result<String, String> {
+    pub(crate) fn install_revocation(&mut self, signed: &[u8]) -> Result<String, String> { self.install_revocation_from(signed, None) }
+
+    fn install_revocation_from(&mut self, signed: &[u8], expected: Option<u64>) -> Result<String, String> {
         let r = self.open_revocation(signed)?;
+        if expected.is_some_and(|g| g != r.generation) { return Err(String::from("the revocation generation does not match the signed update list")); }
         if let Some(old) = &self.revocation {
             if r.generation <= old.generation { return Err(format!("this list is generation {}; generation {} is installed, and lists only move forward", r.generation, old.generation)); }
         }
         let file = revoke::FILE;
         if self.fs.root.stat(&Cred::KERNEL, file).is_ok() { self.fs.root.write_file(&Cred::KERNEL, file, signed, false) }
         else { self.fs.root.provision_file(file, aurafs::SYSTEM_UID, Sphere::System, NodeKind::File, signed) }.map_err(|e| e.as_str().to_string())?;
-        let _ = self.fs.root.sync();
+        self.fs.root.sync().map_err(|e| e.as_str().to_string())?;
         self.host.revocation_changed(signed);
         let msg = format!("revocation list generation {} installed: {} image(s), {} package rule(s), {} developer(s)", r.generation, r.images.len(), r.packages.len(), r.developers.len());
         self.revocation = Some(r);
+        self.updates.changed = true;
         self.audit(None, &msg);
         Ok(msg)
     }

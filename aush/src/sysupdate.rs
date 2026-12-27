@@ -102,6 +102,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
 
     fn take_piece(&mut self, name: &str, at: u64, total: u64, piece: &[u8]) -> Result<Option<String>, String> {
+        self.require_update_revocations()?;
         let (info, stage) = self.stage().ok_or("new systems cannot be taken now")?;
         let (efi, man) = files(info.slot.other());
         let text = |e: FsError| if e == FsError::NoSpace { String::from("there is no room for it on the boot partition") } else { format!("the boot partition: {}", e.as_str()) };
@@ -159,6 +160,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             Some((i, Stage::Here(h))) => (i, h),
         };
         if !self.may_renew() { return Err(String::from("only the admin can renew the system")); }
+        self.require_update_revocations()?;
         let (efi, man) = files(info.slot.other());
         let v = self.system_version(h.generation);
         // It may have been revoked, or damaged, since it came.
