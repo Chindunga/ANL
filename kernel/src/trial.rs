@@ -11,13 +11,16 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 use crate::klock::Mutex;
-use aurora_crypto::update::{BootInfo, Slot};
+use aurora_crypto::update::{BootInfo, HealthWindow, Slot};
 
 const PREFIX: &[u8] = b"aurora-trial-v1 ";
 /// Healthy running time after the first frame before the proof is written (also in `take_nonce`'s line).
 pub const HEALTHY_MS: u64 = 30_000;
 /// Daemons initd must have running for the trial to count as healthy.
-const CORE: &[&str] = &["logd", "powerd", "devd"];
+const CORE: [&str; 3] = ["logd", "powerd", "devd"];
+static WINDOW: Mutex<HealthWindow> = Mutex::new(HealthWindow::new());
+static RETRY_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static BOOT_TOKEN: Mutex<Option<[u8; 32]>> = Mutex::new(None);
 
 static NONCE: Mutex<Option<[u8; 32]>> = Mutex::new(None);
 /// 0: not a trial or done, 1: waiting to prove health, 2: proof written.
@@ -28,6 +31,8 @@ pub fn take_nonce(loaded: &uefi::proto::loaded_image::LoadedImage) {
     let Some(opt) = loaded.load_options_as_bytes() else { return };
     if !opt.starts_with(PREFIX) { return; }
     if opt.len() != PREFIX.len() + 64 {
+        // SAFETY: same boot-services load-options buffer as the well-formed case below.
+        unsafe { core::ptr::write_bytes(opt.as_ptr() as *mut u8, 0, opt.len()); }
         crate::serial::write_line("[warn] update: trial boot, but the selector's secret is malformed; confirm with C at the next start");
         return;
     }
@@ -52,6 +57,9 @@ pub fn take_nonce(loaded: &uefi::proto::loaded_image::LoadedImage) {
 /// True while this boot is a trial that has not yet proved its health.
 pub fn pending() -> bool { STATE.load(Ordering::Relaxed) == 1 }
 
+/// A suspended machine was not continuously running healthily.
+pub fn reset_health() { *WINDOW.lock() = HealthWindow::new(); }
+
 /// What the selector said of its slots ([`BootInfo`]), if it started this system.
 static INFO: Mutex<Option<BootInfo>> = Mutex::new(None);
 
@@ -71,6 +79,25 @@ pub fn read_info() {
         None => "[warn] update: what the boot selector said cannot be read; this system cannot be renewed from here",
     });
     *INFO.lock() = info;
+    let mut marker = [0u8; 32];
+    if info.is_some() && get_variable(uefi::cstr16!("AuroraBootVolume1"), &vendor, &mut marker)
+        .is_ok_and(|(v, attr)| v.len() == 32 && attr == VariableAttributes::BOOTSERVICE_ACCESS)
+        && marker != [0; 32] {
+        *BOOT_TOKEN.lock() = Some(marker);
+    }
+}
+
+/// Called once after initial mounts, before accepting in-system update requests.
+pub fn bind_volume(fs: &mut vfs::Vfs<crate::Disk>) -> Option<alloc::string::String> {
+    info()?;
+    let token = BOOT_TOKEN.lock().take();
+    Some(match token {
+        Some(token) => match fs.bind_boot_slots(token) {
+            Ok(m) => alloc::format!("[ ok ] update: boot partition bound to /media/{}", m),
+            Err(e) => alloc::format!("[warn] update: boot volume identity not unique or unavailable ({:?}); in-system updates disabled", e),
+        },
+        None => alloc::string::String::from("[warn] update: selector did not provide a boot volume marker; in-system updates disabled"),
+    })
 }
 
 pub fn info() -> Option<BootInfo> { *INFO.lock() }
@@ -78,22 +105,41 @@ pub fn info() -> Option<BootInfo> { *INFO.lock() }
 /// From the kernel loop: writes the health proof once the trial has run healthily. Returns a log line when it
 /// acts (never the secret or the proof).
 pub fn check(fs: &mut vfs::Vfs<crate::Disk>, now_ms: u64, first_frame_ms: u64) -> Option<alloc::string::String> {
-    if !pending() || first_frame_ms == 0 || now_ms < first_frame_ms + HEALTHY_MS { return None; }
-    // Reaching the first frame means the root volume is mounted (the desktop reads its settings from it).
-    if CORE.iter().any(|d| crate::proc::init_child(d).is_none()) { return None; }
-    let proof = {
-        let mut g = NONCE.lock();
-        let n = g.take()?;
-        aurora_crypto::sha256(&[b"aurora-trial-health-v1", &n])
+    if !pending() { return None; }
+    if !fs.root.device().persistent() {
+        if let Some(mut n) = NONCE.lock().take() { n.fill(0); }
+        STATE.store(0, Ordering::Relaxed);
+        return Some(alloc::string::String::from("[warn] update: trial is using a RAM root, not the installed system; confirm with C only after checking the disk"));
+    }
+    let [a, b, c] = CORE.map(crate::proc::init_child);
+    let pids = match (a, b, c) {
+        (Some(a), Some(b), Some(c)) if first_frame_ms != 0 && now_ms >= first_frame_ms => Some([a, b, c]),
+        _ => None,
     };
-    Some(match fs.write_boot_health(&proof) {
+    if !WINDOW.lock().observe(now_ms, pids, HEALTHY_MS, 5_000)
+        || now_ms < RETRY_AT.load(Ordering::Relaxed) { return None; }
+    let proof = {
+        let mut n = (*NONCE.lock())?;
+        let proof = aurora_crypto::sha256(&[b"aurora-trial-health-v1", &n]);
+        n.fill(0);
+        proof
+    };
+    Some(match fs.root.sync().and_then(|_| fs.write_boot_health(&proof)) {
         Ok(m) => {
+            if let Some(mut n) = NONCE.lock().take() { n.fill(0); }
             STATE.store(2, Ordering::Relaxed);
-            alloc::format!("[ ok ] update: trial boot healthy for {} s after the first frame (root mounted, {} running); health proof written to /media/{}: the boot selector confirms this update at the next start", HEALTHY_MS / 1000, CORE.join(", "), m)
+            alloc::format!("[ ok ] update: trial boot healthy for {} continuous s after the first frame (root mounted, {} running); health proof written to /media/{}: the boot selector confirms this update at the next start", HEALTHY_MS / 1000, CORE.join(", "), m)
+        }
+        Err(e @ (aurafs::FsError::Denied | aurafs::FsError::NotFound)) => {
+            if let Some(mut n) = NONCE.lock().take() { n.fill(0); }
+            STATE.store(0, Ordering::Relaxed);
+            alloc::format!("[warn] update: trial boot healthy, but the health proof could not be written to the bound boot partition ({:?}); confirm with C at the next start", e)
         }
         Err(e) => {
-            STATE.store(0, Ordering::Relaxed);
-            alloc::format!("[warn] update: trial boot healthy, but the health proof could not be written to the boot partition ({:?}); confirm with C at the next start", e)
+            // Keep the proof eligibility and secret: transient disk errors are not permanent
+            // failure. Recheck daemon health on each pass and throttle persistence attempts.
+            RETRY_AT.store(now_ms.saturating_add(5_000), Ordering::Relaxed);
+            alloc::format!("[warn] update: trial boot healthy, but the health proof could not be written to the boot partition ({:?}); retrying while healthy, or confirm with C at the next start", e)
         }
     })
 }

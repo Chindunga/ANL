@@ -187,7 +187,26 @@ kernel's service layer (`aush/src/sysupdate.rs`) writes it into the slot that is
 While a system is on trial nothing is written: the other slot is the way back. How things stand the selector says in
 `AuroraBootInfo1`, a volatile variable that only boot services can read or write (slot, trial, generation, counter, what
 became of the other slot, the update key). A system that was started without the selector says in `pkg check` that it is
-renewed from the install medium. The boot partition must have room for the image and 256 KiB more; otherwise the new
+renewed from the install medium. The current selector also writes a fresh random marker to `/aurora/slots/boot.id`
+on its own EFI volume, and passes the value in the boot-services-only volatile
+`AuroraBootVolume1` variable. The kernel binds slot reads and writes, health
+proofs, and update history to the unique matching boot-time read-only FAT
+mount, including its mount incarnation. A duplicate marker or a removed,
+replaced, or unbound volume disables these operations instead of selecting
+another disk. Older selectors without the marker still boot and can confirm
+a trial by hand, but must be upgraded from the installation medium before
+in-system A/B renewal is enabled. The marker is an incarnation check, not
+cryptographic proof of ownership of a physical disk.
+
+Automatic confirmation requires thirty seconds of continuously observed
+health after the desktop's first frame, with an installed root (not a RAM
+fallback), a successful root sync, and the same live logd, powerd, and devd
+process identities. A real suspend also restarts that interval. A missing or restarted daemon, backwards
+clock, or observation gap exceeding five seconds restarts that interval.
+A transient health-file write failure is retried while health remains
+valid; a successful proof is written only once.
+
+The boot partition must have room for the image and 256 KiB more; otherwise the new
 version is refused, and people are told why.
 
 Tested by the host test `a_newer_system_goes_into_the_other_slot`, the A/B smoke (generations skipped after a failed

@@ -29,6 +29,9 @@ const HISTORY_LINES: usize = 24;
 /// What the system that is started is told (`BootInfo`). It reads this before it leaves boot services; nothing else can
 /// read or write it, and it is gone when the machine is switched off.
 const INFO_NAME: &CStr16 = cstr16!("AuroraBootInfo1");
+/// A fresh per-boot marker ties kernel slot I/O to the selector's actual ESP.
+const VOLUME_NAME: &CStr16 = cstr16!("AuroraBootVolume1");
+const VOLUME_MARKER: &CStr16 = cstr16!("\\aurora\\slots\\boot.id");
 type EfiResult<T> = Result<T, Status>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -167,9 +170,24 @@ fn start(child: Handle) -> EfiResult<()> {
 /// Tells the system about to start where it stands. Without it, it runs as well, but takes no system updates.
 fn tell(slot: Slot, generation: u64, floor: u64, trial: bool, other: Other, fell_back: bool, key: &[u8; 32]) {
     let info = BootInfo { slot: if slot == Slot::A { update::Slot::A } else { update::Slot::B }, trial, generation, floor, other, fell_back, key: *key };
-    if let Err(e) = runtime::set_variable(INFO_NAME, &VENDOR, runtime::VariableAttributes::BOOTSERVICE_ACCESS, &info.bytes()) {
+    let attr = runtime::VariableAttributes::BOOTSERVICE_ACCESS;
+    // Never leave a stale volatile marker for a child in this boot-services session.
+    let _ = runtime::set_variable(VOLUME_NAME, &VENDOR, attr, &[]);
+    if let Err(e) = runtime::set_variable(INFO_NAME, &VENDOR, attr, &info.bytes()) {
         say(format_args!("Aurora A/B: could not tell the system about its slots ({:?})", e.status()));
+        return;
     }
+    let bound = (|| {
+        let nonce = new_nonce(&mut Floor)?;
+        let token = aurora_crypto::sha256(&[b"aurora-boot-volume-v1", &nonce]);
+        let mut root = esp_root().ok()?;
+        if !write_whole(&mut root, VOLUME_MARKER, &token) || read(&mut root, VOLUME_MARKER, 32).ok()?.as_slice() != token {
+            return None;
+        }
+        runtime::set_variable(VOLUME_NAME, &VENDOR, attr, &token).ok()?;
+        Some(())
+    })();
+    if bound.is_none() { say(format_args!("Aurora A/B: boot volume marker unavailable; in-system updates are disabled for this boot")); }
 }
 
 /// A fresh trial secret from the TPM's generator, mixed with the firmware's RNG when it has one; none means the

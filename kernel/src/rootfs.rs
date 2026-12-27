@@ -48,6 +48,7 @@ impl Disk {
         let cache = if matches!(dev, Dev::Ram(_)) { None } else { Some(aurafs::cache::BlockCache::new(bcache_target())) };
         Disk { dev, cache }
     }
+    pub(crate) fn persistent(&self) -> bool { !matches!(self.dev, Dev::Ram(_)) }
 }
 
 impl BlockDevice for Dev {

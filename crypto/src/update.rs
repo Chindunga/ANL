@@ -244,10 +244,51 @@ impl Policy {
     }
 }
 
+/// Continuous, sampled health of a trial boot. A daemon restart, missing daemon, clock
+/// reversal or missed observation resets the window. PIDs are identities, not names.
+pub struct HealthWindow {
+    last: Option<([u32; 3], u64, u64)>,
+}
+impl HealthWindow {
+    pub const fn new() -> Self { Self { last: None } }
+
+    /// Returns true only after the same three live processes have been observed for
+    /// the whole interval, with no gap exceeding `max_gap_ms`.
+    pub fn observe(&mut self, now: u64, pids: Option<[u32; 3]>, required_ms: u64, max_gap_ms: u64) -> bool {
+        let Some(pids) = pids else { self.last = None; return false };
+        let since = match self.last {
+            Some((old, since, prev)) if old == pids && now >= prev && now - prev <= max_gap_ms => since,
+            _ => now,
+        };
+        self.last = Some((pids, since, now));
+        now - since >= required_ms
+    }
+}
+impl Default for HealthWindow { fn default() -> Self { Self::new() } }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     const SEED: [u8; 32] = [13; 32];
+
+    #[test]
+    fn trial_requires_continuous_daemon_health() {
+        let mut w = HealthWindow::new();
+        let p = Some([1, 2, 3]);
+        let changed = Some([1, 2, 4]);
+        assert!(!w.observe(5_000, p, 30_000, 5_000));
+        for t in (10_000..35_000).step_by(5_000) { assert!(!w.observe(t, p, 30_000, 5_000)); }
+        assert!(w.observe(35_000, p, 30_000, 5_000));
+        assert!(!w.observe(35_001, changed, 30_000, 5_000));
+        assert!(!w.observe(36_000, None, 30_000, 5_000));
+        assert!(!w.observe(70_000, changed, 30_000, 5_000));
+        assert!(!w.observe(110_000, changed, 30_000, 5_000));
+        assert!(!w.observe(90_000, changed, 30_000, 5_000));
+        for t in (95_000..120_000).step_by(5_000) { assert!(!w.observe(t, changed, 30_000, 5_000)); }
+        assert!(w.observe(120_000, changed, 30_000, 5_000));
+    }
+
+
 
     fn fixture(version: u64) -> Verified {
         let image = version.to_le_bytes();

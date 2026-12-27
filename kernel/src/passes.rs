@@ -323,7 +323,7 @@ pub(crate) fn power(con: &mut Console, fb: &video::Framebuffer, last_input: u64,
     if let Some(pw) = plan {
         let (lines, slept) = power::sleep_now(&mut con.s, pw, fb);
         out.print(lines);
-        if slept { out.lock("wake"); }
+        if slept { trial::reset_health(); out.lock("wake"); }
         pwrport::resumed(slept);
         acpisvc::resumed();
         con.resource = telemetry::Recorder::default();

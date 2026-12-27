@@ -669,3 +669,34 @@ fn storage_adapters_refuse_overflow_and_invalid_partitions() {
     b.write_block(1, &data).unwrap();
     assert_eq!(&b.0.0[BLOCK..], &data);
 }
+
+#[test]
+fn boot_slots_require_the_unique_boot_time_volume() {
+    fn boot_disk(token: [u8; 32]) -> Box<dyn Volume> {
+        let mut f = Fat::mount(MemDisk(fat_in_memory()), false).unwrap();
+        f.make_dir("/aurora").unwrap();
+        f.make_dir("/aurora/slots").unwrap();
+        f.write(BOOT_VOLUME_MARKER, &token, false).unwrap();
+        f.write("/aurora/slots/a.man", b"original", false).unwrap();
+        Box::new(f)
+    }
+    let token = [17; 32];
+    let mut v = vfs_with_stick();
+    let fake = v.mount(boot_disk([99; 32]), "fake0", true, Access::Admin);
+    let real = v.mount(boot_disk(token), "boot0", true, Access::Admin);
+    let dup = v.mount(boot_disk(token), "dup0", true, Access::Admin);
+    assert_eq!(v.slot("a.man"), Err(FsError::Denied));
+    assert_eq!(v.bind_boot_slots(token), Err(FsError::Busy));
+    v.eject(&ADMIN, &dup).unwrap();
+    assert_eq!(v.bind_boot_slots(token), Ok(real.clone()));
+    assert_eq!(v.write_boot_health(&[8; 32]), Ok(real.clone()));
+    assert_eq!(v.write_slot("a.man", Some(b"updated"), false), Ok(()));
+    assert_eq!(v.read_file(&ADMIN, &format!("/media/{fake}/aurora/slots/a.man")).unwrap(), b"original");
+    assert_eq!(v.read_file(&ADMIN, &format!("/media/{real}/aurora/slots/a.man")).unwrap(), b"updated");
+    v.eject(&ADMIN, &real).unwrap();
+    let replacement = v.mount(boot_disk(token), "boot0", true, Access::Admin);
+    assert_eq!(replacement, real);
+    assert_eq!(v.write_slot("a.man", Some(b"bad"), false), Err(FsError::NotFound));
+    assert_eq!(v.bind_boot_slots(token), Err(FsError::Denied));
+    assert_eq!(v.read_file(&ADMIN, &format!("/media/{real}/aurora/slots/a.man")).unwrap(), b"original");
+}

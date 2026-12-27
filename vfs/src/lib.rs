@@ -58,6 +58,8 @@ pub const MEDIA: &str = "/media";
 pub const BOOT_SETTINGS: &[&str] = &["/aurora/display.conf"];
 /// Where a trial boot proves it ran healthily to the A/B boot selector (see boot-selector, `healthy`).
 pub const BOOT_HEALTH: &str = "/aurora/slots/health";
+/// The selector writes a fresh boot marker; this is never a shell-writable slot file.
+pub const BOOT_VOLUME_MARKER: &str = "/aurora/slots/boot.id";
 /// The boot selector's update history on the boot partition (one line per decision, newest last).
 pub const BOOT_HISTORY: &str = "/aurora/slots/history";
 /// What lies in the A/B slots, and beside them the manifest of a system that is there and that nobody has installed yet:
@@ -432,6 +434,7 @@ pub struct Vfs<D: BlockDevice> {
     mounted: u32,
     log: changes::Log,
     bindings: binding::Bindings,
+    boot_slots: Option<(u32, [u8; 32])>,
 }
 
 /// Whether volume source `s` ("nvme1n1", "nvme1n1p2") lives on disk `disk`.
@@ -462,7 +465,7 @@ fn dir_listing(name: &str, a: Access) -> Listing {
 }
 
 impl<D: BlockDevice> Vfs<D> {
-    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new(), locked: Vec::new(), spare: Vec::new(), disks: Vec::new(), cache: None, mounted: 0, log: changes::Log::default(), bindings: binding::Bindings::new() } }
+    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new(), locked: Vec::new(), spare: Vec::new(), disks: Vec::new(), cache: None, mounted: 0, log: changes::Log::default(), bindings: binding::Bindings::new(), boot_slots: None } }
 
     /// Only native AuraFS uses the pathname/inode rules the mapping cache can currently enforce.
     /// Other volumes can still be read privately; shared/explicit writeback needs alias-aware identity.
@@ -628,16 +631,42 @@ impl<D: BlockDevice> Vfs<D> {
     /// Writes the boot selector's trial health proof (`BOOT_HEALTH`) on the read-only boot partition that holds
     /// the A/B slots. Kernel only: no shell call reaches it. Returns the mount's name.
     pub fn write_boot_health(&mut self, data: &[u8]) -> Result<String> {
+        if data.len() != 32 { return Err(FsError::Denied); }
         let i = self.slots()?;
         let v = &mut self.mounts[i].vol;
         if v.read_only() { return Err(FsError::ReadOnly); }
         v.write(BOOT_HEALTH, data, false)?;
         v.sync()?;
+        if v.stat(BOOT_HEALTH)?.size != 32 || v.read(BOOT_HEALTH)?.as_slice() != data {
+            return Err(FsError::Io);
+        }
         Ok(self.mounts[i].name.clone())
     }
 
-    /// The read-only boot partition that holds the A/B slots.
-    fn slots(&mut self) -> Result<usize> { self.mounts.iter_mut().position(|m| m.ro && m.vol.stat("/aurora/slots").is_ok_and(|e| e.dir)).ok_or(FsError::NotFound) }
+    fn boot_marker(m: &mut Mount, token: &[u8; 32]) -> bool {
+        m.ro && m.vol.fs_name().starts_with("FAT")
+            && m.vol.stat(BOOT_VOLUME_MARKER).is_ok_and(|e| !e.dir && e.size == 32)
+            && m.vol.read(BOOT_VOLUME_MARKER).is_ok_and(|b| b.as_slice() == token)
+    }
+
+    /// Binds the selector's per-boot marker to exactly one boot-time mount, never to a
+    /// directory merely named /aurora/slots. Duplicate markers fail closed.
+    pub fn bind_boot_slots(&mut self, token: [u8; 32]) -> Result<String> {
+        if self.boot_slots.is_some() || token == [0; 32] { return Err(FsError::Denied); }
+        let mut found = None;
+        for (i, m) in self.mounts.iter_mut().enumerate() {
+            if Self::boot_marker(m, &token) && found.replace(i).is_some() { return Err(FsError::Busy); }
+        }
+        let i = found.ok_or(FsError::NotFound)?;
+        self.boot_slots = Some((self.mounts[i].nr, token));
+        Ok(self.mounts[i].name.clone())
+    }
+
+    /// Never rebind to a replacement or later hotplug mount, even if its label and marker match.
+    fn slots(&mut self) -> Result<usize> {
+        let (nr, token) = self.boot_slots.ok_or(FsError::Denied)?;
+        self.mounts.iter_mut().position(|m| m.nr == nr && Self::boot_marker(m, &token)).ok_or(FsError::NotFound)
+    }
 
     /// The size of one of `SLOT_FILES`, and what is in it if it is a manifest. Kernel only, as is `write_slot`.
     pub fn slot(&mut self, name: &str) -> Result<(u64, Vec<u8>)> {
@@ -669,7 +698,10 @@ impl<D: BlockDevice> Vfs<D> {
     /// A/B slots: (mount name, text).
     pub fn boot_history(&mut self) -> Result<(String, Vec<u8>)> {
         let i = self.slots()?;
-        let data = self.mounts[i].vol.read(BOOT_HISTORY)?;
+        let v = &mut self.mounts[i].vol;
+        let e = v.stat(BOOT_HISTORY)?;
+        if e.dir || e.size > 8192 { return Err(FsError::Denied); }
+        let data = v.read(BOOT_HISTORY)?;
         Ok((self.mounts[i].name.clone(), data))
     }
 
