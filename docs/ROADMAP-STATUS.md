@@ -166,8 +166,9 @@ On a machine with broken or hostile firmware each of these faults or hangs the b
 slices bounded by each table's length and by the memory the kernel can read. Fields a short table lacks read as
 zero. Regression tests for each case run in the release gate (`fuzz` crate tests).
 
-Not yet: a schedule. Targets run by hand (`cargo fuzz run <target>`), not continuously, and there are no
-coverage trend records.
+Weekly and manual branch campaigns are configured on `main`: see [SECURITY-REVIEW.md](SECURITY-REVIEW.md).
+Each checked-out manifest defines its coverage, and successful campaigns retain branch/group-specific trend records.
+Continuous fuzzing and independent validation remain open; configuration alone is not a passing campaign.
 
 ## Phase 2 §7.2 — Driver and process capabilities (inspection)
 

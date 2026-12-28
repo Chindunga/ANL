@@ -1,0 +1,80 @@
+name: Scheduled and manual fuzzing
+
+# This entrypoint lives on the default branch. Resolve the selected branch once,
+# then run that immutable source in a read-only, same-commit reusable workflow.
+on:
+  schedule:
+    - cron: "23 1 * * 0"
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to fuzz (all includes main)"
+        type: choice
+        options:
+          - all
+          - main
+          - claude
+          - GPT
+        default: all
+      seconds:
+        description: "Seconds per target (1..1800)"
+        type: string
+        default: "480"
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Resolve immutable source commits
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+    steps:
+      - name: Validate inputs and resolve branch heads
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_BRANCH: ${{ inputs.branch || 'all' }}
+          FUZZ_SECONDS: ${{ inputs.seconds || '480' }}
+        run: |
+          set -euo pipefail
+          [[ "$FUZZ_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]] && (( FUZZ_SECONDS <= 1800 )) || { echo "seconds must be 1..1800"; exit 1; }
+          case "$TARGET_BRANCH" in
+            all) branches=(main claude GPT) ;;
+            main|claude|GPT) branches=("$TARGET_BRANCH") ;;
+            *) echo "invalid branch"; exit 1 ;;
+          esac
+          refs="$RUNNER_TEMP/fuzz-refs.tsv"
+          : > "$refs"
+          for branch in "${branches[@]}"; do
+            sha=$(gh api "repos/$GH_REPO/git/ref/heads/$branch" --jq '.object | select(.type == "commit") | .sha')
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "could not resolve $branch"; exit 1; }
+            printf '%s\t%s\t%s\n' "$branch" "$sha" "$FUZZ_SECONDS" >> "$refs"
+          done
+          python3 - "$refs" "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          plan = []
+          for line in Path(sys.argv[1]).read_text().splitlines():
+              branch, sha, seconds = line.split("\t")
+              plan.append({"branch": branch, "sha": sha, "seconds": seconds})
+          with open(sys.argv[2], "a", encoding="utf-8") as out:
+              print("matrix=" + json.dumps({"include": plan}, separators=(",", ":")), file=out)
+          PY
+
+  fuzz:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    # No @branch reference: GitHub uses the exact same commit as this caller.
+    uses: ./.github/workflows/fuzz-campaign.yml
+    with:
+      source_branch: ${{ matrix.branch }}
+      source_sha: ${{ matrix.sha }}
+      seconds: ${{ matrix.seconds }}
