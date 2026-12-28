@@ -480,7 +480,8 @@ pub trait PageCache {
     /// Whether a mapped or pending cache entry exists under `path`, including the path itself.
     fn holds_tree(&self, path: &str) -> bool;
     /// The cached contents of `path`, if the cache holds it.
-    fn read(&self, path: &str) -> Option<Vec<u8>>;
+    /// Failure to copy cached data must not fall back to older disk contents.
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>>;
     /// `path` was written (replaced, or `append`ed to) with `data`.
     fn wrote(&self, path: &str, data: &[u8], append: bool);
     /// `path`, or everything under it, was removed or renamed: drop it from the cache.
@@ -905,7 +906,7 @@ impl<D: BlockDevice> Vfs<D> {
             At::Media => Err(FsError::IsDir),
             At::Vol(i, rel) => self.vol_for(c, i, false)?.vol.read(&rel),
         }?;
-        Ok(self.cache.and_then(|pc| pc.read(&p)).unwrap_or(disk))
+        match self.cache { Some(pc) => Ok(pc.read(&p)?.unwrap_or(disk)), None => Ok(disk) }
     }
 
     /// Holds the file at `path` as it is now, to be read in parts. `Unsupported`: only `read_file` reads it (a volume or

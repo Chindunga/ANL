@@ -34,13 +34,14 @@ Do not rewrite, force-push, or reset this branch: each development stream must p
 - `c1ecae5` and `17318f4`: exercise stale DMA before a restarted driver gets new allocations, separate
   denial probes in time and report VT-d fault-record overflow. Serial evidence showed subsequent
   instances denied both the out-of-range and stale addresses; the first missing fault record is not
-  proof of access or proof of denial. Re-run the hostile-driver suite.
+  proof of access or proof of denial. The independent hostile-driver retest passed on the media snapshot; the integrated `ed1804b` checkpoint also passed.
 - `41726e3` and `30e6c4b`: provider calls are denied for detached desktop commands; during a
   fast-user handover the departing desktop may only query the switching state. Keep parked
   surfaces attached to their original daemon, with no background delivery of foreground input.
   Revoke transient drag-and-drop file-read grants on lock, handover or desktop death; surface
   presentation is not reported for a hidden session. A QEMU session regression exercises window
-  retention and foreground input routing; its runtime result is pending.
+  retention and foreground input routing; it passed in the later integrated `ed1804b` checkpoint.
+- Integrated checkpoint `ed1804b405ec914782891b53c83601e91d9330e0`: host workflow 52167785501 and QEMU workflow 52167785521 passed on the separate verification snapshot; the shared-branch host, QEMU and fuzz workflows (52167758028, 52167758015, 52167758016) also passed. This includes the print protocol documentation correction and power/speech transport changes.
 - Physical validation, independent security review, alias-aware shared mappings of foreign filesystems and release
   readiness remain open. A passing virtual-machine test is not a substitute for physical hardware testing.
 
@@ -80,3 +81,8 @@ Speech protocol 2 validates fixed disjoint buffers and page-aligned PCM cursors;
 
 - Time-service configuration generations reject stale network samples and wait reports; exact, daemon-bound manual requests expire after 30 seconds and are invalid when network time is enabled. Failed sends do not create manual authority. NTP validates turnaround and aggregate uncertainty and bounds consensus input. Matching kernel/daemon builds are required for the revised line protocol.
 - This is not NTS or a trusted-clock implementation. A hostile on-path server can still make internally consistent unsigned NTP replies. Physical RTC and clock rollback policies need separate validation.
+
+### Shared mapping allocation follow-up
+
+- Shared cache snapshots propagate a fallible copy error instead of substituting stale disk bytes. Pending dirty entries remain in the retry queue if snapshot or mapping-view allocation fails. A file mapping reserves its eventual pending slot at creation, before taking ownership of frames, so the last detach does not need to allocate the queue. Object IDs cannot wrap and alias earlier objects. Host VFS tests distinguish cache OOM from a legitimate cache miss and preserve the underlying permission check.
+- These changes do not enable shared mappings of foreign filesystem layouts: their aliases and incarnation identities still require a separate design.

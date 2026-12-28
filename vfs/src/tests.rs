@@ -253,7 +253,7 @@ impl PageCache for TestCache {
         let under = format!("{}/", path);
         self.0.lock().unwrap().keys().any(|k| k == path || k.starts_with(&under))
     }
-    fn read(&self, path: &str) -> Option<Vec<u8>> { self.0.lock().unwrap().get(path).cloned() }
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>> { Ok(self.0.lock().unwrap().get(path).cloned()) }
     fn wrote(&self, path: &str, data: &[u8], append: bool) {
         if let Some(v) = self.0.lock().unwrap().get_mut(path) { if append { v.extend_from_slice(data); } else { *v = data.to_vec(); } }
     }
@@ -277,12 +277,29 @@ fn page_cache_hook_sees_reads_and_writes() {
     assert_eq!(v.read_file(&ALICE, "/home/alice/diary.txt").unwrap(), b"new+more");
     // A refused write changes nothing.
     assert!(v.write_file(&BOB, "/home/alice/diary.txt", b"bob", false).is_err());
-    assert_eq!(pc.read("/home/alice/diary.txt").unwrap(), b"new+more");
+    assert_eq!(pc.read("/home/alice/diary.txt").unwrap().unwrap(), b"new+more");
     // Rename and remove drop the names.
     v.rename(&ALICE, "/home/alice/diary.txt", "/home/alice/old.txt").unwrap();
-    assert!(pc.read("/home/alice/diary.txt").is_none());
+    assert!(pc.read("/home/alice/diary.txt").unwrap().is_none());
     v.remove(&ALICE, "/home/alice/old.txt").unwrap();
     assert_eq!(*pc.1.lock().unwrap(), ["/home/alice/diary.txt", "/home/alice/old.txt", "/home/alice/old.txt"]);
+}
+
+#[test]
+fn cache_copy_failure_is_not_a_disk_fallback() {
+    struct NoMemoryCache;
+    impl PageCache for NoMemoryCache {
+        fn holds(&self, _path: &str) -> bool { true }
+        fn holds_tree(&self, _path: &str) -> bool { true }
+        fn read(&self, _path: &str) -> Result<Option<Vec<u8>>> { Err(FsError::NoMemory) }
+        fn wrote(&self, _path: &str, _data: &[u8], _append: bool) {}
+        fn gone(&self, _path: &str) {}
+    }
+    static CACHE: NoMemoryCache = NoMemoryCache;
+    let mut v = vfs_with_stick();
+    v.cache = Some(&CACHE);
+    assert_eq!(v.read_file(&ALICE, "/home/alice/diary.txt"), Err(FsError::NoMemory));
+    assert_eq!(v.read_file(&BOB, "/home/alice/diary.txt"), Err(FsError::Denied));
 }
 
 #[test]
@@ -629,7 +646,7 @@ fn long_files_go_across_volumes_in_parts() {
     v.put(&w, b"written in parts").unwrap();
     pc.0.lock().unwrap().insert(String::from("/home/alice/a"), b"longer".to_vec());
     v.finish(&ALICE, w).unwrap();
-    assert_eq!((pc.read("/home/alice/a").unwrap(), v.begin(&ALICE, "/home/alice/a", 0).unwrap_err()), (b"written in parts".to_vec(), FsError::Unsupported));
+    assert_eq!((pc.read("/home/alice/a").unwrap().unwrap(), v.begin(&ALICE, "/home/alice/a", 0).unwrap_err()), (b"written in parts".to_vec(), FsError::Unsupported));
 }
 
 #[test]
