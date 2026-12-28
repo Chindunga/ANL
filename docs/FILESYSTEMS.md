@@ -114,8 +114,9 @@ request at a time, so no two operations interleave inside a file system. Between
   be resolved to stable identities through the current VFS API. Until identity-aware locking is available there,
   lock admission, waiting order and mandatory writes use the entire named mount as a conservative lock domain
   (unrelated files can conflict). Unlock still names the exact path and owning process.
-  These checks concern the file service; direct kernel/backup operations, desktop-initiated synchronous mutations
-  and mapped-memory writeback are not yet governed by this lock table.
+  The Files desktop provider also checks its effective source/destination trees, including Trash and Put Back,
+  without borrowing a user process's ownership of locks. Direct kernel/backup operations and mapped-memory
+  writeback are not yet governed by this lock table.
 - The shell, the file service and Find use the same `Vfs` object: there is no second copy of a file system that
   could go stale. Foreign volumes are opened by the one `fsd` process, which keeps their caches (the FAT, the exFAT
   bitmap) and writes them back on `sync`, eject and shutdown.

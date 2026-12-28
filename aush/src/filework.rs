@@ -11,15 +11,31 @@ pub(crate) struct Asked { job: u32, who: u32, of: u64, ended: Option<Result<(), 
 impl<D: BlockDevice, H: Host> Session<D, H> {
     /// True: it goes on (`file_work`).
     pub fn file_do(&mut self, what: FileDo, path: &str, to: &str) -> Result<bool, String> {
+        self.file_do_checked(what, path, to, &mut |_, _| Ok(()))
+    }
+
+    /// Check the desktop's mandatory write policy before the synchronous
+    /// operation or first job slice. `tree` includes descendants; a rename
+    /// may move a complete directory without visiting each child. The
+    /// kernel keeps the lock table serialized with this session. It must
+    /// also check later job slices.
+    pub fn file_do_checked(&mut self, what: FileDo, path: &str, to: &str, check: &mut dyn FnMut(&str, bool) -> Result<(), String>) -> Result<bool, String> {
         let (c, p, t) = (self.cred(), self.abs(path), self.abs(to));
         if what != FileDo::Folder && self.filework.as_ref().is_some_and(|w| w.who == c.uid && w.ended.is_none()) { return Err(String::from("something else is being copied or deleted")); }
         match what {
-            FileDo::Trash => return self.trash_it(&c, &p).map(|()| false),
-            FileDo::PutBack => return self.put_back(&c, &p).map(|()| false),
+            FileDo::Trash => return self.trash_it(&c, &p, check).map(|()| false),
+            FileDo::PutBack => return self.put_back(&c, &p, check).map(|()| false),
             _ => {}
         }
         // The calls would put it into a folder of that name. (Another way to write its own name is none.)
         if matches!(what, FileDo::Copy | FileDo::Move) && p.to_lowercase() != t.to_lowercase() && self.fs.exists(&c, &t) { return Err(String::from("there is something with that name already")); }
+        match what {
+            FileDo::Folder => check(&p, false)?,
+            FileDo::Copy => check(&t, true)?,
+            FileDo::Move => { check(&p, true)?; check(&t, true)?; }
+            FileDo::Remove => check(&p, true)?,
+            FileDo::Trash | FileDo::PutBack => unreachable!(),
+        }
         let (id, args) = match what {
             FileDo::Folder => (NEST, [p.as_str(), ""]),
             FileDo::Copy => (DUP, [p.as_str(), t.as_str()]),
@@ -55,17 +71,33 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         }
     }
 
+    /// Preflight every directory which mkdirs would create, before creating
+    /// any of them. Existing ancestor directories are not changed by mkdirs.
+    fn check_mkdirs(&mut self, c: &Cred, path: &str, check: &mut dyn FnMut(&str, bool) -> Result<(), String>) -> Result<(), String> {
+        let mut cur = String::new();
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            cur.push('/'); cur.push_str(part);
+            if self.fs.stat(c, &cur).is_err() { check(&cur, false)?; }
+        }
+        Ok(())
+    }
+
     /// The trash can is a folder of the person's own, on the system disk: what goes there is moved, not copied, and
     /// remembers where it was. It keeps its owner and access list; as anything else in a home it is encrypted there.
-    fn trash_it(&mut self, c: &Cred, p: &str) -> Result<(), String> {
+    fn trash_it(&mut self, c: &Cred, p: &str, check: &mut dyn FnMut(&str, bool) -> Result<(), String>) -> Result<(), String> {
         let bin = self.trash();
         if self.fs.mount_of(p).is_some() { return Err(String::from("this disk has no trash can")); }
         if bin == p || bin.starts_with(&format!("{p}/")) { return Err(String::from("the trash can is in it")); }
         let st = self.fs.stat(c, p).map_err(|e| String::from(e.as_str()))?;
         // In somebody's trash can it would be out of reach for whom it belongs to.
         if st.owner != c.uid { return Err(String::from("it belongs to somebody else")); }
-        self.mkdirs(c, &bin).map_err(|e| String::from(e.as_str()))?;
+        // Pick the actual destination (including a collision suffix), then
+        // check every mutation before making directories or tagging the source.
         let to = self.free_in(c, &bin, &aurafs::split(p).1);
+        check(p, true)?;
+        self.check_mkdirs(c, &bin, check)?;
+        check(&to, true)?;
+        self.mkdirs(c, &bin).map_err(|e| String::from(e.as_str()))?;
         // A move may not take anything to a lower level, not even there.
         let level = self.label_of(p);
         if self.label_of(&to) < level { return Err(format!("it is {}, and the trash can is not", mac::name(level))); }
@@ -76,11 +108,22 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         r
     }
 
-    fn put_back(&mut self, c: &Cred, p: &str) -> Result<(), String> {
+    fn put_back(&mut self, c: &Cred, p: &str, check: &mut dyn FnMut(&str, bool) -> Result<(), String>) -> Result<(), String> {
         let was = if aurafs::split(p).0 == self.trash() { self.fs.xattr_get(c, p, TRASHED).ok().and_then(|v| String::from_utf8(v).ok()) } else { None };
-        let (dir, name) = aurafs::split(&was.ok_or("where it was is not known")?);
-        self.mkdirs(c, &dir).map_err(|e| String::from(e.as_str()))?;
+        let was = was.ok_or("where it was is not known")?;
+        // The trash operation records an absolute native-root path. A
+        // modified tag must not redirect this synchronous move to a foreign
+        // mount, where quietly(MOVE) could silently leave a pending job.
+        if !was.starts_with('/') { return Err(String::from("where it was is not known")); }
+        let was = self.abs(&was);
+        if self.fs.mount_of(&was).is_some() { return Err(String::from("the original disk has no trash can")); }
+        let (dir, name) = aurafs::split(&was);
         let to = self.free_in(c, &dir, &name);
+        if self.fs.mount_of(&to).is_some() { return Err(String::from("the original disk has no trash can")); }
+        check(p, true)?;
+        self.check_mkdirs(c, &dir, check)?;
+        check(&to, true)?;
+        self.mkdirs(c, &dir).map_err(|e| String::from(e.as_str()))?;
         self.quietly(MOVE, &[p, &to])?;
         let _ = self.fs.xattr_set(c, &to, TRASHED, None);
         self.went = to;
@@ -205,6 +248,74 @@ mod tests {
         }
         assert_eq!(s.file_do(FileDo::Trash, "/home/alice", ""), Err("the trash can is in it".into()));
         assert!(s.fs.attrs(&c, "/public/admins.txt").unwrap().xattrs.is_empty());
+    }
+
+    #[test]
+    fn desktop_write_policy_covers_first_slice_and_native_tree_rename() {
+        let mut s = quick("admin", Access::User(1000));
+        for line in ["become alice 1111", "nest ~/Trip", "put ~/Trip/a.txt one"] { done_well(&s.exec(line).lines); }
+        let source = "/home/alice/Trip";
+        let child = "/home/alice/Trip/a.txt";
+        let deny = String::from("locked");
+        // A native subtree rename or removal must respect a locked child,
+        // and a foreign copy must not create anything before checking its destination.
+        for (what, target, blocked) in [(FileDo::Move, "/home/alice/Other", source), (FileDo::Remove, "", source), (FileDo::Copy, "/media/vault/Trip", "/media/vault/Trip")] {
+            assert_eq!(s.file_do_checked(what, source, target, &mut |path, tree|
+                if path == blocked && tree { Err(deny.clone()) } else { Ok(()) }), Err(deny.clone()));
+            assert!(s.fs.exists(&Cred::KERNEL, child));
+            assert!(!s.fs.exists(&Cred::KERNEL, "/home/alice/Other"));
+            assert!(!s.fs.exists(&Cred::KERNEL, "/media/vault/Trip"));
+            assert_eq!(s.jobs_running(), 0);
+        }
+    }
+
+    #[test]
+    fn desktop_trash_checks_actual_collision_destination_and_tag_before_mutation() {
+        let mut s = quick("admin", Access::User(1000));
+        for line in ["become alice 1111", "put ~/a.txt one", "nest ~/Old", "put ~/Old/a.txt two"] { done_well(&s.exec(line).lines); }
+        assert_eq!(s.file_do(FileDo::Trash, "/home/alice/a.txt", ""), Ok(false));
+        let source = "/home/alice/Old/a.txt";
+        let target = "/home/alice/Library/Trash/a 2.txt";
+        assert_eq!(s.file_do_checked(FileDo::Trash, source, "", &mut |path, tree|
+            if path == target && tree { Err("locked".into()) } else { Ok(()) }), Err("locked".into()));
+        assert!(s.fs.exists(&Cred::KERNEL, source));
+        assert!(!s.fs.exists(&Cred::KERNEL, target));
+        assert!(s.fs.xattr_get(&Cred::KERNEL, source, TRASHED).is_err());
+    }
+
+    #[test]
+    fn desktop_restore_checks_recreated_parent_and_chosen_destination() {
+        let mut s = quick("admin", Access::User(1000));
+        for line in ["become alice 1111", "nest ~/Old", "put ~/Old/a.txt one"] { done_well(&s.exec(line).lines); }
+        let source = "/home/alice/Library/Trash/a.txt";
+        let dir = "/home/alice/Old";
+        assert_eq!(s.file_do(FileDo::Trash, "/home/alice/Old/a.txt", ""), Ok(false));
+        s.fs.remove(&Cred::KERNEL, dir).unwrap();
+        assert_eq!(s.file_do_checked(FileDo::PutBack, source, "", &mut |path, tree|
+            if path == dir && !tree { Err("locked parent".into()) } else { Ok(()) }), Err("locked parent".into()));
+        assert!(!s.fs.exists(&Cred::KERNEL, dir));
+        assert!(s.fs.exists(&Cred::KERNEL, source));
+        for line in ["nest ~/Old", "put ~/Old/a.txt new"] { done_well(&s.exec(line).lines); }
+        let to = "/home/alice/Old/a 2.txt";
+        assert_eq!(s.file_do_checked(FileDo::PutBack, source, "", &mut |path, tree|
+            if path == to && tree { Err("locked destination".into()) } else { Ok(()) }), Err("locked destination".into()));
+        assert!(s.fs.exists(&Cred::KERNEL, source));
+        assert!(!s.fs.exists(&Cred::KERNEL, to));
+        assert!(s.fs.xattr_get(&Cred::KERNEL, source, TRASHED).is_ok());
+    }
+
+    #[test]
+    fn modified_trash_origin_cannot_start_untracked_cross_volume_restore() {
+        let mut s = quick("admin", Access::User(1000));
+        for line in ["become alice 1111", "put ~/a.txt one"] { done_well(&s.exec(line).lines); }
+        let source = "/home/alice/Library/Trash/a.txt";
+        assert_eq!(s.file_do(FileDo::Trash, "/home/alice/a.txt", ""), Ok(false));
+        let c = s.cred();
+        s.fs.xattr_set(&c, source, TRASHED, Some(b"/media/vault/a.txt")).unwrap();
+        assert!(s.file_do(FileDo::PutBack, source, "").is_err());
+        assert!(s.fs.exists(&Cred::KERNEL, source));
+        assert!(!s.fs.exists(&Cred::KERNEL, "/media/vault/a.txt"));
+        assert_eq!(s.jobs_running(), 0);
     }
 
     #[test]

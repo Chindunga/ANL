@@ -72,3 +72,8 @@ Sliced copy/move/removal now exposes the actual mutation to the file service's e
 Partition discovery now rejects an entire MBR or GPT table if any occupied extents overlap, are empty, wrap or exceed valid device/metadata bounds. Adjacent extents and original partition numbering remain valid. Unknown and extended-container regions participate in validation, and kernel swap allocation and mounting share a single checked partition table. The image-inspection tool also refuses malformed tables instead of trying a whole-disk fallback. Damaged GPT signatures cannot designate blank media, and automatic root selection additionally samples the tail block. The latter is a conservative sample, not proof that every sector is blank.
 
 Added synthetic MBR/GPT overlap, adjacency, geometry and missing-protective-entry regressions. This closes table-defined overlapping views, not hardware multipath aliases, external disk writers or GPT CRC/backup-table consistency. Full validation of the new code is pending CI.
+
+
+### Desktop file operations
+
+The Files provider now preflights source and destination mutation subtrees for its synchronous operations and first job slice, with no inherited process lock ownership. Trash and Put Back check the actual collision-suffixed path and any directories to create before tagging or moving an object. Modified trash-origin metadata cannot start an untracked cross-volume restore job. The resumed job policy also applies to desktop work. Added four regressions; mapped memory and internal maintenance/backup writers still require separate integration.
