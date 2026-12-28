@@ -211,12 +211,14 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     if is_shell && con.fresh_cwd { con.fresh_cwd = false; con.s.cwd = con.s.me.home.clone(); }
     else if !cwd.is_empty() { con.s.cwd = cwd; }
     let mut deny = None;
+    let unlocking = id == sysabi::CALL_FLOCK && args.get(1) == Some(&"un");
     // Path limits (unveil, or an app's sandbox) come first: what lies outside them is not offered for a prompt.
     if deny.is_none() {
         if let Some(v) = proc::veil_of(req.pid) {
             let resolve = |p: &str| con.s.abs(p);
             let ok = match id {
                 sysabi::CALL_UNWATCH | sysabi::CALL_FREAD | sysabi::CALL_CLOSE => true,
+                sysabi::CALL_FLOCK if unlocking => true,
                 sysabi::CALL_FLOCK | sysabi::CALL_WATCH => v.allows(&resolve(args.first().copied().unwrap_or(".")), apppkg::VEIL_READ),
                 sysabi::CALL_OPEN | sysabi::CALL_LIST | sysabi::CALL_STAT => v.allows_call(checked_as(id, &args), &args[..args.len().min(1)], &resolve),
                 _ => v.allows_call(id, &args, &resolve),
@@ -263,6 +265,7 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         // Locks and watches need what reading the file needs; ending a watch needs nothing.
         let verdict = match id {
             sysabi::CALL_UNWATCH | sysabi::CALL_FREAD | sysabi::CALL_CLOSE => apppkg::Verdict::Allow,
+            sysabi::CALL_FLOCK if unlocking => apppkg::Verdict::Allow,
             sysabi::CALL_FLOCK | sysabi::CALL_WATCH => apppkg::check(&caller, aush::calls::READ, &args[..args.len().min(1)], &resolve),
             sysabi::CALL_OPEN | sysabi::CALL_LIST | sysabi::CALL_STAT => apppkg::check(&caller, checked_as(id, &args), &args[..args.len().min(1)], &resolve),
             _ => apppkg::check(&caller, id, &args, &resolve),
@@ -275,7 +278,7 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             serial::write_line(&format!("[ ok ] app {} pid {}: reads {} (dropped on its window, once)", app, req.pid, con.s.abs(args[0])));
             apppkg::Verdict::Allow
         } else { verdict };
-        if verdict == apppkg::Verdict::Allow && !app.is_empty() {
+        if verdict == apppkg::Verdict::Allow && !app.is_empty() && !unlocking {
             // A program's own data folders are made on first use, as the user (the folders above them included).
             let paths: Vec<String> = args.iter().map(|a| con.s.abs(a)).collect();
             for top in [apppkg::support_dir(&home, &app), apppkg::prefs_dir(&home, &app)] {
@@ -495,6 +498,8 @@ pub(crate) fn file_service(con: &mut Console, req: &proc::CallReq, id: u8, args:
             let path = con.s.abs(path);
             if *mode == "un" { return if con.locks.unlock(&path, req.pid) { ok } else { fail(Errno::Inval, "not locked by this process") }; }
             let exclusive = match *mode { "ex" => true, "sh" => false, _ => return fail(Errno::Inval, "mode is sh, ex or un") };
+            if !proc::ids_of(req.pid).is_some_and(|(_, uid, _)| uid == req.uid)
+                || con.s.label_of(&path) > con.s.clearance(&cred) { return fail(Errno::Acces, "access denied"); }
             if let Err(e) = con.s.fs.stat(&cred, &path) { return fs_fail(e); }
             // A process that ended let go of its locks, even before the next housekeeping pass.
             for pid in con.locks.pids() { if !proc::alive(pid) { con.locks.release(pid); } }
@@ -507,6 +512,7 @@ pub(crate) fn file_service(con: &mut Console, req: &proc::CallReq, id: u8, args:
             match con.locks.try_lock_checked(&path, req.pid, exclusive, &mut |p| fs.writable_mapping_lock_domain(p)) {
                 Ok(()) => ok,
                 Err(fslock::Refused::Limit) => fail(Errno::Again, "too many locks"),
+                Err(fslock::Refused::TimedOut) => fail(Errno::Again, "the lock request timed out"),
                 Err(fslock::Refused::Busy(p)) if timeout == 0 => fail(Errno::Again, &format!("held by process {}", p)),
                 Err(fslock::Refused::Mapped) if timeout == 0 => fail(Errno::Again, "a writable mapping or pending writeback is active"),
                 Err(fslock::Refused::Busy(_) | fslock::Refused::Mapped) => {
@@ -542,8 +548,16 @@ pub(crate) fn file_service(con: &mut Console, req: &proc::CallReq, id: u8, args:
 
 /// Whether a program that waited for a lock on `path` may still read the file, as when it asked.
 fn lock_allowed(s: &mut Sess, once: &[(u32, u16)], req: &proc::CallReq, path: &str) -> bool {
+    // Async callers can narrow their veil or change effective uid while the
+    // request waits. Recheck both, then current account DAC and MAC before
+    // granting a lock on a pathname whose permissions may also have changed.
+    if !proc::ids_of(req.pid).is_some_and(|(_, uid, _)| uid == req.uid) { return false; }
+    if proc::veil_of(req.pid).is_some_and(|v| !v.allows(path, apppkg::VEIL_READ)) { return false; }
+    let Some(account) = s.accounts.iter().find(|a| a.uid == req.uid) else { return false };
+    let cred = Cred { uid: account.uid, admin: account.admin };
+    let home = account.home.clone();
+    if s.label_of(path) > s.clearance(&cred) || s.fs.stat(&cred, path).is_err() { return false; }
     let (app, declared) = proc::app_of(req.pid).unwrap_or_default();
-    let Some(home) = s.accounts.iter().find(|a| a.uid == req.uid).map(|a| a.home.clone()) else { return false };
     let (mut effective, blocked) = s.app_access(req.uid, &app, declared);
     for (p, m) in once { if *p == req.pid { effective = effective.or(apppkg::Perms(*m)); } }
     let caller = apppkg::Caller { app: &app, home: &home, declared: apppkg::Perms(declared), effective, blocked };
@@ -620,21 +634,22 @@ impl Console {
         let (s, once, mut lost) = (&mut self.s, &self.once, Vec::new());
         // The two callbacks are called serially by service_checked. A
         // mapping conflict keeps a request queued without beginning it.
-        let s = core::cell::RefCell::new(s);
-        let (granted, expired) = self.locks.service_checked(now_ms,
-            &mut |path| s.borrow().fs.writable_mapping_lock_domain(path),
-            &mut |r, path| {
-                if !proc::begin(r) { return false; }
-                // Recheck permission just before granting a waiting request.
-                let ok = lock_allowed(&mut **s.borrow_mut(), once, r, path);
-                if !ok { lost.push(r.clone()); }
-                ok
-            });
-        drop(s);
+        let (granted, expired) = {
+            let s = core::cell::RefCell::new(s);
+            self.locks.service_checked(now_ms,
+                &mut |path| s.borrow().fs.writable_mapping_lock_domain(path),
+                &mut |r, path| {
+                    if !proc::begin(r) { return false; }
+                    // Recheck permission just before granting a waiting request.
+                    let ok = lock_allowed(&mut **s.borrow_mut(), once, r, path);
+                    if !ok { lost.push(r.clone()); }
+                    ok
+                })
+        };
         for r in granted { self.answer_later(&r, "ok"); }
         for r in lost { self.answer_later(&r, &format!("{}{} the permission to read this file was taken away", aurora_gfx::provider::style::ERR, proc::sysabi::Errno::Acces as i32)); }
         for (r, e) in expired {
-            let why = match e { fslock::Refused::Busy(p) => format!("still held by process {} when the timeout passed", p), fslock::Refused::Limit => String::from("too many locks"), fslock::Refused::Mapped => String::from("a writable mapping or pending writeback was still active when the timeout passed") };
+            let why = match e { fslock::Refused::Busy(p) => format!("still held by process {} when the timeout passed", p), fslock::Refused::Limit => String::from("too many locks"), fslock::Refused::TimedOut => String::from("the lock request timed out"), fslock::Refused::Mapped => String::from("a writable mapping or pending writeback was still active when the timeout passed") };
             self.answer_later(&r, &format!("{}{} {}", aurora_gfx::provider::style::ERR, proc::sysabi::Errno::Again as i32, why));
         }
         self.tell_changes();

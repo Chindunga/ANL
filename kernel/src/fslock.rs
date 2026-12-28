@@ -36,7 +36,7 @@ struct Held { path: String, pid: u32, exclusive: bool }
 pub struct Waiter<T> { pub req: T, pub path: String, pub pid: u32, pub exclusive: bool, pub deadline: u64 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Refused { Busy(u32), Mapped, Limit }
+pub enum Refused { Busy(u32), Mapped, TimedOut, Limit }
 
 pub struct Locks<T> { held: Vec<Held>, waiting: VecDeque<Waiter<T>> }
 
@@ -120,15 +120,17 @@ impl<T> Locks<T> {
             let queued_before = still.iter().any(|e: &Waiter<T>| same_lock_domain(&e.path, &w.path) && e.pid != w.pid && (w.exclusive || e.exclusive));
             let blocker = self.conflict(&w.path, w.pid, w.exclusive);
             let mapped = w.exclusive && mapping_conflict(&w.path);
-            if !queued_before && blocker.is_none() && !mapped {
+            // The first pass after the deadline must not grant a timed-out
+            // request, even if it also sees that its blocker has disappeared.
+            if w.deadline != u64::MAX && now >= w.deadline {
+                let why = match blocker { Some(pid) => Refused::Busy(pid), None if queued_before => Refused::Busy(0), None if mapped => Refused::Mapped, None => Refused::TimedOut };
+                expired.push((w.req, why));
+            } else if !queued_before && blocker.is_none() && !mapped {
                 if !begin(&w.req, &w.path) { continue; }
                 match self.take(&w.path, w.pid, w.exclusive) {
                     Ok(()) => granted.push(w.req),
                     Err(e) => expired.push((w.req, e)),
                 }
-            } else if now >= w.deadline {
-                let why = match blocker { Some(pid) => Refused::Busy(pid), None if queued_before => Refused::Busy(0), None if mapped => Refused::Mapped, None => Refused::Busy(0) };
-                expired.push((w.req, why));
             } else {
                 still.push_back(w);
             }
@@ -386,6 +388,20 @@ mod tests {
         assert!(l.blocks_mapping("/f"));
         l.drop_waiters(&|_| false);
         assert!(!l.blocks_mapping("/f"), "withdrawn waiter must not block mappings");
+    }
+
+    #[test]
+    fn drained_mapping_does_not_grant_after_deadline() {
+        let mut l = Locks::<u32>::default();
+        l.wait(Waiter { req: 10, path: "/f".into(), pid: 1, exclusive: true, deadline: 20 });
+        l.wait(Waiter { req: 20, path: "/f".into(), pid: 2, exclusive: false, deadline: 100 });
+        assert_eq!(l.service_checked(19, &mut |_| true, &mut |_, _| panic!("cannot grant")), (vec![], vec![]));
+        // No mapping remains when housekeeping next runs, but the writer
+        // has already reached its deadline. Only the reader may be granted.
+        assert_eq!(l.service_checked(21, &mut |_| false, &mut |r, _| { assert_eq!(*r, 20); true }),
+            (vec![20], vec![(10, Refused::TimedOut)]));
+        assert!(!l.has_exclusive("/f"));
+        assert!(!l.blocks_mapping("/f"));
     }
 
     #[test]

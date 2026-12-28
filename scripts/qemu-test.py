@@ -2482,10 +2482,12 @@ def process_smoke():
                     "exclusive lock before mmap", "exclusive owner cannot map shared writable", "exclusive owner cannot map writeback",
                     "exclusive owner can map shared read only", "exclusive owner can map private copy",
                     "shared writable mmap blocks exclusive lock", "shared writable mmap allows shared lock",
+                    "exclusive request waits for shared writable mapping", "exclusive waiter stops read only reattach to dirty mapping",
                     "exclusive lock waits for implicit writeback", "implicit writeback retained bytes",
                     "explicit writeback mmap blocks exclusive lock", "exclusive request waits for explicit mapping",
                     "exclusive waiter stops new writable mmap", "existing mapping can sync before exclusive grant",
-                    "exclusive waiter granted after last mapping"]:
+                    "exclusive waiter granted after last mapping", "waiting caller narrowed its veil", "veiled waiter was denied at grant",
+                    "denied waiter did not retain a lock", "owner may unlock after tightening veil"]:
             if not re.search(r"locktest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"locktest: {pat}")
         n = q.mark(); q.run("run sigtest", r"sigtest: done")
         for pat in [r"sigtest: USR1 handler ran once", r"sigtest: USR2 ignored, still running", r"sigkid\[\d+\]: group \d+, session \d+, parent \d+",

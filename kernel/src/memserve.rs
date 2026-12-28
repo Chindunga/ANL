@@ -137,6 +137,13 @@ fn file(s: &mut Sess, files: &mut aush::files::Files, locks: &fslock::Locks<proc
     let lock_path = aurafs::normalize("/", path);
     if (matches!(op, FileOp::MapWrite | FileOp::MapWriteback) && locks.blocks_mapping(&lock_path))
         || (matches!(op, FileOp::Write(_, _)) && locks.has_exclusive(&lock_path)) { return Err(Errno::Again); }
+    // A read-only shared map may prolong the lifetime of an object that had
+    // a writable mapping, or move a dirty pending entry back into the live
+    // cache. Do not let readers prolong that blocker for an exclusive waiter.
+    // Ordinary read-only maps remain admissible with an exclusive lock when
+    // no writable mapping or pending writeback is outstanding.
+    if matches!(op, FileOp::MapShared) && locks.blocks_mapping(&lock_path)
+        && s.fs.writable_mapping_lock_domain(&lock_path) { return Err(Errno::Again); }
     if s.fs.stat(&cred, path).is_ok() {
         // What the program has read may not go where fewer people may read it, and this is a way in and out like open files.
         let (saved, at) = (core::mem::replace(&mut s.me, acc.clone()), aurafs::normalize("/", path));

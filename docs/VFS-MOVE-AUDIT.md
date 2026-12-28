@@ -95,3 +95,17 @@ and writable cache state. The locktest QEMU program now exercises both admission
 and private maps, dirty implicit writeback, explicit sync ahead of a waiting lock and final grant.
 The changes require fresh host and QEMU verification; the baseline's successful runs do not prove
 the new code. Direct internal kernel and backup writers remain a separate mutation-policy gap.
+
+
+### Lock admission follow-up
+
+The hardened kernel compiled at `adcc3f7`, but Clippy rejected an explicit drop of a non-Drop
+reference wrapper; the session borrows now end at a lexical scope. Independent of that lint,
+read-only shared mappings could prolong a writer-sticky cache object or reattach a pending dirty
+object while an exclusive waiter was queued. New read-only admissions now refuse that combination
+with Again; read-only mapping under an otherwise uncontested exclusive lock is still permitted.
+Housekeeping expires finite waits at their deadline, even if it first observes the mapping drained
+after that deadline. Initial locks check MAC clearance and queued grants check effective identity,
+path limits, current DAC, clearance and app permissions. Unlocking one's own exact-path lock remains
+available after read permission is narrowed. Added host and QEMU regressions for the additional
+conditions. Fresh verification is required.

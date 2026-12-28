@@ -121,7 +121,12 @@ request at a time, so no two operations interleave inside a file system. Between
   lock is granted. Pending shared writeback blocks exclusive admission until durable persistence or valid
   invalidation. A shared mapping that once had a writer is conservatively considered writable until its last
   reference disappears. Read-only shared mappings and ordinary private copies do not by themselves block
-  exclusive admission. Foreign mount-name domains are case-insensitive. If an unexpected exclusive conflict
+  exclusive admission. A new read-only shared mapping cannot reattach to writable or pending state when
+  an exclusive request is waiting, to prevent readers from indefinitely delaying the writeback. Waiting
+  lock requests expire before granting when their deadline is reached; the caller's current effective UID,
+  path restrictions, account clearance and DAC and app permissions are rechecked at grant. Releasing an
+  existing process-owned lock does not require continued file read access. Foreign mount-name domains
+  are case-insensitive. If an unexpected exclusive conflict
   is detected during implicit writeback, the dirty copy is retained and shutdown/suspend may be refused.
   Direct internal kernel/backup operations are not yet governed by this lock table.
 - The shell, the file service and Find use the same `Vfs` object: there is no second copy of a file system that
