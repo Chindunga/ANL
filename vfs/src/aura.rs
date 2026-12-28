@@ -104,6 +104,12 @@ impl<S: Sectors + Clone + 'static> Volume for AuraVol<S> {
         let s = self.fs.stat(&Cred::KERNEL, path)?;
         Ok(entry(path.rsplit('/').next().unwrap_or(""), s.kind, s.size, s.mtime))
     }
+    fn native_mapping(&self) -> bool { true }
+    fn mapping_identity(&mut self, path: &str) -> Result<(u32, u64)> {
+        let s = self.fs.stat(&Cred::KERNEL, path)?;
+        if s.kind == NodeKind::Dir { return Err(FsError::IsDir); }
+        Ok((s.ino, s.ctime))
+    }
     fn read(&mut self, path: &str) -> Result<Vec<u8>> { self.fs.read_file(&Cred::KERNEL, path) }
     fn hold(&mut self, path: &str) -> Result<(u32, u64)> { self.fs.hold(&Cred::KERNEL, path) }
     fn held_read(&mut self, id: u32, off: u64, len: usize) -> Result<Vec<u8>> { self.fs.held_read(id, off, len) }

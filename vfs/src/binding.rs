@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, Ordering::{Acquire, Release}};
 use aurafs::{FsError, Result};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Origin { Root(u32, u64), Mount(u32) }
+pub(crate) enum Origin { Root(u32, u64), Mount(u32, u32, u64) }
 
 struct Entry { path: String, origin: Origin, live: AtomicBool }
 
@@ -18,6 +18,7 @@ pub struct MappingBinding(Arc<Entry>);
 impl MappingBinding {
     pub fn path(&self) -> &str { &self.0.path }
     pub fn live(&self) -> bool { self.0.live.load(Acquire) }
+    pub(crate) fn revoke(&self) { self.0.live.store(false, Release); }
     pub(crate) fn agrees(&self, origin: Origin) -> bool { self.live() && self.0.origin == origin }
 }
 
@@ -86,11 +87,13 @@ mod tests {
     #[test]
     fn changed_origin_invalidates_existing_bindings() {
         let mut r = Bindings::new();
-        let a = r.get("/media/stick/file", Origin::Mount(1)).unwrap();
-        let b = r.get("/media/stick/file", Origin::Mount(2)).unwrap();
-        assert!(!a.live() && b.agrees(Origin::Mount(2)));
-        assert!(!b.agrees(Origin::Mount(1)));
+        let a = r.get("/media/stick/file", Origin::Mount(1, 4, 50)).unwrap();
+        let b = r.get("/media/stick/file", Origin::Mount(2, 4, 50)).unwrap();
+        assert!(!a.live() && b.agrees(Origin::Mount(2, 4, 50)));
+        assert!(!b.agrees(Origin::Mount(1, 4, 50)));
+        let c = r.get("/media/stick/file", Origin::Mount(2, 4, 51)).unwrap();
+        assert!(!b.live() && c.agrees(Origin::Mount(2, 4, 51)));
         r.invalidate("/media/stick");
-        assert!(!b.live());
+        assert!(!c.live());
     }
 }

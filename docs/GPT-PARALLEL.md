@@ -86,3 +86,7 @@ Speech protocol 2 validates fixed disjoint buffers and page-aligned PCM cursors;
 
 - Shared cache snapshots propagate a fallible copy error instead of substituting stale disk bytes. Pending dirty entries remain in the retry queue if snapshot or mapping-view allocation fails. A file mapping reserves its eventual pending slot at creation, before taking ownership of frames, so the last detach does not need to allocate the queue. Object IDs cannot wrap and alias earlier objects. Host VFS tests distinguish cache OOM from a legitimate cache miss and preserve the underlying permission check.
 - These changes do not enable shared mappings of foreign filesystem layouts: their aliases and incarnation identities still require a separate design.
+
+### Native mount incarnation binding
+
+Explicit mapped writeback on native mounted AuraFS now binds the mount generation, inode and creation timestamp (rather than the mount generation alone). A mismatch or missing path revokes the existing binding. Native mapping support is a capability implemented by the native backend, not a filesystem-name string. Encrypted-native regression coverage exercises replacement inside a mount without relying on the VFS invalidation hook; foreign shared/explicit mappings remain deliberately unsupported.

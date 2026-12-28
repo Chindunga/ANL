@@ -557,6 +557,15 @@ fn held_files_on_mounted_volumes() {
     assert_eq!(v.held_read(&h, 0, 1), Err(FsError::NotFound));
     v.release(h);
     assert_eq!(v.held_read(&other, 0, 100).unwrap(), b"another");
+    // Exercise the identity check independently of VFS's normal path
+    // invalidation hook, as if the native backend replaced the inode.
+    let stale = v.bind_writeback(&ALICE, "/media/vault-disk/film").unwrap();
+    let idx = v.find_mount("vault-disk").unwrap();
+    v.mounts[idx].vol.set_clock(2_000_000_000, 0);
+    v.mounts[idx].vol.remove("/film").unwrap();
+    v.mounts[idx].vol.write("/film", b"another", false).unwrap();
+    assert_eq!(v.verify_writeback(&ALICE, "/media/vault-disk/film", &stale), Err(FsError::NotFound));
+    assert!(!stale.live());
     let mapping = v.bind_writeback(&ALICE, "/media/vault-disk/film").unwrap();
     assert_eq!(v.eject(&ALICE, "vault-disk").err(), Some(FsError::Busy));
     assert_eq!(v.unplug("usb1"), ["vault-disk"]);

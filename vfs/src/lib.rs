@@ -266,6 +266,10 @@ pub trait Volume {
     fn set_clock(&mut self, _epoch: u64, _zone: i32) {}
     fn list(&mut self, path: &str) -> Result<Vec<Entry>>;
     fn stat(&mut self, path: &str) -> Result<Entry>;
+    /// Native pathname semantics and a stable inode incarnation. Foreign
+    /// formats must not opt in just by naming themselves AuraFS.
+    fn native_mapping(&self) -> bool { false }
+    fn mapping_identity(&mut self, _path: &str) -> Result<(u32, u64)> { Err(FsError::Unsupported) }
     fn read(&mut self, path: &str) -> Result<Vec<u8>>;
     /// Holds a file as it is now, to be read in parts: its number and size. `Unsupported`: read it whole.
     fn hold(&mut self, _path: &str) -> Result<(u32, u64)> { Err(FsError::Unsupported) }
@@ -503,7 +507,7 @@ impl<D: BlockDevice> Vfs<D> {
     pub fn mapping_supported(&self, path: &str) -> bool {
         match self.at(&normalize("/", path)) {
             At::Root => true,
-            At::Vol(i, _) => matches!(self.mounts[i].vol.fs_name(), "AuraFS" | "AuraFS encrypted"),
+            At::Vol(i, _) => self.mounts[i].vol.native_mapping(),
             At::Media => false,
         }
     }
@@ -514,7 +518,11 @@ impl<D: BlockDevice> Vfs<D> {
         if stat.kind == NodeKind::Dir { return Err(FsError::IsDir); }
         Ok(match self.at(path) {
             At::Root => binding::Origin::Root(stat.ino, stat.ctime),
-            At::Vol(i, _) => binding::Origin::Mount(self.mounts[i].nr),
+            At::Vol(i, rel) => {
+                let m = self.vol_for(c, i, false)?;
+                let (ino, ctime) = m.vol.mapping_identity(&rel)?;
+                binding::Origin::Mount(m.nr, ino, ctime)
+            },
             At::Media => return Err(FsError::IsDir),
         })
     }
@@ -529,8 +537,15 @@ impl<D: BlockDevice> Vfs<D> {
     pub fn verify_writeback(&mut self, c: &Cred, path: &str, binding: &MappingBinding) -> Result<()> {
         let path = normalize("/", path);
         if !binding.live() || binding.path() != path { return Err(FsError::NotFound); }
-        let origin = self.mapping_origin(c, &path)?;
-        if !binding.agrees(origin) { return Err(FsError::NotFound); }
+        let origin = match self.mapping_origin(c, &path) {
+            Ok(o) => o,
+            Err(e @ (FsError::NotFound | FsError::NotDir | FsError::IsDir | FsError::Unsupported)) => {
+                binding.revoke();
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        if !binding.agrees(origin) { binding.revoke(); return Err(FsError::NotFound); }
         self.check_write(c, &path)
     }
 
