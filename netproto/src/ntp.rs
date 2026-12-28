@@ -15,7 +15,9 @@ pub type Nonce = [u8; 8];
 /// Seconds from 1900, where NTP counts from, to 1970.
 const TO_1970: u64 = 2_208_988_800;
 /// The clock of a server is not used when it may be further from the right time than this (RFC 5905, MAXDIST).
-const DISTANCE_MAX_MS: u64 = 1_500;
+pub const DISTANCE_MAX_MS: u64 = 1_500;
+/// The client uptime clock is quantized to 10 ms; allow one tick of rounding.
+const TICK_SLOP_MS: u64 = 10;
 /// Two answers of one server agree when they are this much apart besides what each may be wrong by.
 const AGREE_MS: u64 = 50;
 
@@ -33,7 +35,7 @@ pub fn question(nonce: &Nonce) -> [u8; PACKET] {
 pub struct Sample { pub start_ms: u64, pub error_ms: u64 }
 
 impl Sample {
-    fn agrees(&self, o: &Sample) -> bool { self.start_ms.abs_diff(o.start_ms) <= self.error_ms + o.error_ms + AGREE_MS }
+    fn agrees(&self, o: &Sample) -> bool { self.start_ms.abs_diff(o.start_ms) <= self.error_ms.saturating_add(o.error_ms).saturating_add(AGREE_MS) }
 }
 
 /// Why an answer is not used.
@@ -88,14 +90,22 @@ pub fn answer(p: &[u8], nonce: &Nonce, sent: u64, got: u64) -> Result<Sample, Ba
     }
     let (came, left) = (stamp(p, 32), stamp(p, 40));
     if leap == 3 || stratum > 15 || came == 0 || left < came { return Err(Bad::NoTime); }
-    let far = span(p, 4) / 2 + span(p, 8);
+    // Root delay is signed, unlike root dispersion. A negative delay can
+    // result from measurement noise; never let it reduce uncertainty.
+    let delay = ((be32(p, 4) as i32).max(0) as u64 * 1000) >> 16;
+    let far = delay / 2 + span(p, 8);
     if far > DISTANCE_MAX_MS { return Err(Bad::TooFar); }
     // The way there and back, without the time the server had it. How long each way took is not known, so the answer
     // may be wrong by half of it, and by one step of either clock.
-    let way = (got - sent).saturating_sub(left - came);
+    let elapsed = got - sent;
+    let service = left - came;
+    if service > elapsed.saturating_add(TICK_SLOP_MS) { return Err(Bad::NoTime); }
+    let way = elapsed.saturating_sub(service);
+    let error_ms = way / 2 + far + 1;
+    if error_ms > DISTANCE_MAX_MS { return Err(Bad::TooFar); }
     let (server, ours) = ((came + left) / 2, sent + (got - sent) / 2);
     let start_ms = server.checked_sub(ours).ok_or(Bad::NoTime)?;
-    Ok(Sample { start_ms, error_ms: way / 2 + far + 1 })
+    Ok(Sample { start_ms, error_ms })
 }
 
 /// Questions of one round.
@@ -103,8 +113,8 @@ pub const ASKED: usize = 4;
 /// Of several answers of one server, the one that is likely nearest to the right time: the one that was quickest on its way.
 /// None unless another one agrees with it.
 pub fn best(v: &[Sample]) -> Option<Sample> {
-    let b = v.iter().min_by_key(|s| s.error_ms)?;
-    (v.iter().filter(|s| s.agrees(b)).count() >= 2).then_some(*b)
+    let b = v.iter().filter(|s| s.error_ms <= DISTANCE_MAX_MS).min_by_key(|s| s.error_ms)?;
+    (v.iter().filter(|s| s.error_ms <= DISTANCE_MAX_MS && s.agrees(b)).count() >= 2).then_some(*b)
 }
 
 /// How long until the server is asked again.
@@ -218,6 +228,18 @@ mod tests {
         assert_eq!(answer(&far, &N, 5_000, 5_110).unwrap().error_ms, 51 + 99 + 99);
         far[8..12].copy_from_slice(&(2 * 65_536u32).to_be_bytes());
         assert_eq!(answer(&far, &N, 5_000, 5_110), Err(Bad::TooFar));
+    }
+
+    #[test]
+    fn impossible_service_time_and_total_distance_are_rejected() {
+        assert_eq!(answer(&reply(NOW, NOW + 10_000), &N, 10, 20), Err(Bad::NoTime));
+        assert!(answer(&reply(NOW, NOW + 5), &N, 10, 10).is_ok());
+        let mut p = reply(NOW, NOW);
+        p[4..8].copy_from_slice(&(-65536i32).to_be_bytes());
+        assert_eq!(answer(&p, &N, 10, 20).unwrap().error_ms, 6);
+        p[8..12].copy_from_slice(&65536u32.to_be_bytes());
+        assert_eq!(answer(&p, &N, 10, 1210), Err(Bad::TooFar));
+        assert_eq!(best(&[Sample { start_ms: 1, error_ms: u64::MAX }; 2]), None);
     }
 
     #[test]

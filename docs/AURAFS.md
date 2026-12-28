@@ -460,7 +460,7 @@ A second disk (or partition) can hold a whole encrypted AuraFS volume.
   blocks in between. Header: magic `AURAFDE1`, generation, rotation progress,
   serial, inner size, 8 passphrase slots (Argon2id salt and cost, wrapped
   master key), the current and the next data key wrapped by the master key,
-  64 batch checksums and a CRC.
+  rotation phase, 64 batch checksums and a CRC.
 - Each 4 KiB block is encrypted with a length-preserving wide-block cipher
   (`aurora_crypto::wide`, BEAR built from keyed SHA-256 and XChaCha20) with
   the block number as tweak, so one changed bit changes the whole block and
@@ -469,9 +469,11 @@ A second disk (or partition) can hold a whole encrypted AuraFS volume.
   AuraFS checksums then catch where they cover it.
 - Key rotation re-encrypts the disk in batches of 64 blocks while it stays
   mounted (256 blocks per main-loop pass). Before a batch is written, the
-  checksums of its old contents go into the header; after a crash, `unlock`
-  finds the blocks of the interrupted batch that are still under the old key
-  and finishes them.
+  checksums of its old contents go into the prepared header; after a crash, `unlock`
+  finds the blocks of the interrupted batch that are still under the old key and finishes them.
+  A clean boundary is recorded after data is flushed, before ordinary writes resume. A failed
+  write or flush during rotation requires reopening the volume. Use only updated kernels/tools
+  for an active rotation; see [STORAGE-CRYPTO.md](STORAGE-CRYPTO.md) for upgrade limitations.
 - `erase` writes random bytes over both headers, so no passphrase opens the
   disk again.
 

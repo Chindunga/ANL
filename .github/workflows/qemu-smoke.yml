@@ -8,7 +8,8 @@ on:
   push:
     branches:
       - main
-      - "claude/**"
+      - claude
+      - GPT
   pull_request:
   workflow_dispatch:
     inputs:
@@ -21,8 +22,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: qemu-smoke-${{ github.ref }}
-  cancel-in-progress: true
+  # Ordinary smoke pushes may replace older pending smoke runs, but a manual
+  # full run belongs to its exact commit and cannot be replaced by development pushes.
+  group: qemu-smoke-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.full && format('full-{0}', github.sha) || 'smoke' }}
+  cancel-in-progress: false
 
 # Pinned: nightly 2026-12-21 fails to build compiler_builtins with -Zsanitizer=kcfi
 # ("symbol '__cfi_' is already defined"). Move the pin forward once a newer nightly builds.
@@ -40,9 +43,15 @@ jobs:
 
       - name: Install image tools and QEMU build dependencies
         run: |
-          bash scripts/ci-packages.sh dosfstools mtools fdisk ovmf swtpm sbsigntool python3-pil python3-cryptography imagemagick \
+          bash scripts/ci-packages.sh dosfstools mtools fdisk e2fsprogs ntfs-3g exfatprogs xorriso ffmpeg ovmf swtpm sbsigntool python3-pil python3-cryptography imagemagick \
             ninja-build libglib2.0-dev libpixman-1-dev libslirp-dev libfdt-dev zlib1g-dev flex bison python3-venv pkg-config \
             libvirglrenderer-dev libepoxy-dev libgbm-dev libegl-dev libdrm-dev libgl1-mesa-dri libegl-mesa0
+
+      - name: Check host fixture tools
+        run: python3 scripts/qemu-test.py --check-host-tools
+
+      - name: Test host fixture validation
+        run: python3 scripts/test-qemu-host-fixtures.py
 
       # Ubuntu 24.04's QEMU 8.2 cannot resume from S3 with its firmware; the suites run on QEMU 11.2.0, built once
       # and cached (scripts/build-qemu.sh).
@@ -168,10 +177,13 @@ jobs:
           retention-days: 14
 
       - name: Result
-        if: always()
+        if: ${{ !cancelled() }}
+        env:
+          FULL_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.full }}
         run: |
           echo "process: ${{ steps.process.outcome }}, services: ${{ steps.services.outcome }}, gpu: ${{ steps.gpu.outcome }}, wifi: ${{ steps.wifi.outcome }}, ec: ${{ steps.ec.outcome }}, usb: ${{ steps.usb.outcome }}, ipv6: ${{ steps.ipv6.outcome }}, clock: ${{ steps.clock.outcome }}, volume: ${{ steps.volume.outcome }}, updates: ${{ steps.updates.outcome }}, apps: ${{ steps.apps.outcome }}, system-update: ${{ steps.system.outcome }}, main: ${{ steps.main.outcome }}"
-          test "${{ steps.process.outcome }}" = success && test "${{ steps.services.outcome }}" = success && test "${{ steps.gpu.outcome }}" = success && test "${{ steps.wifi.outcome }}" = success && test "${{ steps.ec.outcome }}" = success && test "${{ steps.usb.outcome }}" = success && test "${{ steps.ipv6.outcome }}" = success && test "${{ steps.clock.outcome }}" = success && test "${{ steps.volume.outcome }}" = success && test "${{ steps.updates.outcome }}" = success && test "${{ steps.apps.outcome }}" = success && test "${{ steps.system.outcome }}" = success && test "${{ steps.main.outcome }}" != failure
+          test "${{ steps.process.outcome }}" = success && test "${{ steps.services.outcome }}" = success && test "${{ steps.gpu.outcome }}" = success && test "${{ steps.wifi.outcome }}" = success && test "${{ steps.ec.outcome }}" = success && test "${{ steps.usb.outcome }}" = success && test "${{ steps.ipv6.outcome }}" = success && test "${{ steps.clock.outcome }}" = success && test "${{ steps.volume.outcome }}" = success && test "${{ steps.updates.outcome }}" = success && test "${{ steps.apps.outcome }}" = success && test "${{ steps.system.outcome }}" = success || exit 1
+          if [ "$FULL_REQUESTED" = true ]; then test "${{ steps.main.outcome }}" = success; else test "${{ steps.main.outcome }}" != failure; fi
 
   # The same tests on a kernel and programs built with overflow checks: an arithmetic wrap, silent in a release
   # build, panics here (risk R-13). A job of its own, so it runs beside the other.
