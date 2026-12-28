@@ -22,7 +22,7 @@ uses it, and what tests it. Status as of commit `675281b` plus the main merge, 1
 | ELF loading (static and static-PIE) | `abi/elf.rs` | none (format fixed by ELF) | Public | kernel loader; host fuzzer | `fuzz` target `elf` |
 | Process trace records (`SYS_TRACE`) | `abi/syscall.rs` (`TraceRecord`) | ABI 1.14 | Public | `trace` program | QEMU `process` |
 | Clock page (vDSO-like data page) | `abi/syscall.rs` | ABI 1.7 | Public | runtime `clock_page()` | QEMU `prism` |
-| App surfaces (`CALL_SURFACE`: create, commit with changed rectangles, destroy; input as `SURF_MSG` messages from pid 0; since 1.31 sizes the person chooses, and titles; since 1.33 the other mouse button and the Menu key; since 1.34 dragged text; since 1.35 menus on the bar; since 1.36 the print sheet; since 1.37 Ctrl with digits and signs) | `abi/syscall.rs`, `kernel/src/surface.rs`, runtime `surface_*` | ABI 1.15 | Public | `surfdemo` | QEMU `display` (`app_surfaces`); `aurora-preview damage` |
+| App surfaces (`CALL_SURFACE`: create, commit with changed rectangles, destroy; input as `SURF_MSG` messages from pid 0; since 1.31 sizes the person chooses, and titles; since 1.33 the other mouse button and the Menu key; since 1.34 dragged text; since 1.35 menus on the bar; since 1.36 the print sheet; since 1.37 Ctrl with digits and signs; since 1.39 notifications with buttons) | `abi/syscall.rs`, `kernel/src/surface.rs`, runtime `surface_*` | ABI 1.15 | Public | `surfdemo` | QEMU `display` (`app_surfaces`); `aurora-preview damage` |
 
 **Gaps:** the 1.0 to 1.15 history is recorded in `since()`, but no test runs an old binary against a new
 kernel (roadmap 6.3). Extensible structures (trace records, crash reports) carry no per-structure version.
@@ -34,7 +34,7 @@ are untrusted, and the kernel clips and checks them.
 
 | Interface | Defined in | Version | Peer | Tests |
 |---|---|---|---|---|
-| Desktop control block, commands and outcomes | `abi/deskipc.rs`, `gfx/src/remote.rs` | 23 (what each one added is in the file) | `desktopd` | `aurora-gfx` round-trip test; QEMU main, sessions, task-manager, accessibility |
+| Desktop control block, commands and outcomes | `abi/deskipc.rs`, `gfx/src/remote.rs` | 24 (what each one added is in the file) | `desktopd` | `aurora-gfx` round-trip test; QEMU main, sessions, task-manager, accessibility |
 | Desktop session calls (`Provider`, 74 methods) | `gfx/src/provider.rs`, `gfx/src/wire.rs` | with deskipc | kernel answers for `desktopd` | `aurora-gfx` wire tests (mock provider) |
 | File-system service | `abi/fsipc.rs` | 2 | `fsd` (one per foreign volume) | `aurora-vfs` (46); QEMU storage, hotswap, boot 8 |
 | Network service | `abi/netipc.rs` | 4 | `netd` | `netproto` (host; fuzz targets `net`, `dns`, `certs`, `tls`), `wgproto` (18), `wifiproto` (14); QEMU firewall, vpn, wifi, ipv6 (also multicast DNS), main (DHCP/DNS/HTTP) |

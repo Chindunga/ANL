@@ -92,23 +92,35 @@ impl LockState {
     }
 }
 
-/// `since`: when it was first shown (0 until the desktop's next tick), `until`: when it goes.
-pub struct Toast { pub title: String, pub body: String, pub warn: bool, pub since: u64, pub until: u64 }
+/// `since`: when it was first shown (0 until the desktop's next tick), `until`: when it goes. `key`: which one it is in the
+/// notification centre; `acts`: the words of its buttons.
+#[derive(Clone, Default)]
+pub struct Toast { pub title: String, pub body: String, pub warn: bool, pub since: u64, pub until: u64, pub key: u64, pub acts: alloc::vec::Vec<String> }
+impl Toast {
+    /// How high it is: buttons are below what it says.
+    pub fn height(&self) -> f32 { TOAST_H + if self.acts.is_empty() { 0.0 } else { BUTTONS_H } }
+    /// How long it stays. With something to do about it there is more to read and to decide.
+    pub fn stays(&self) -> u64 { if self.acts.is_empty() { TOAST_MS } else { 2 * TOAST_MS } }
+    pub fn labels(&self) -> alloc::vec::Vec<&str> { self.acts.iter().map(String::as_str).collect() }
+}
 
 pub const TOAST_W: f32 = 340.0;
 pub const TOAST_H: f32 = 72.0;
+/// What its buttons need below that.
+const BUTTONS_H: f32 = 30.0;
 pub const TOAST_MS: u64 = 6_000;
 
-pub fn toast_rect(w: f32) -> (f32, f32, f32, f32) {
-    (w - WINDOW_MARGIN - TOAST_W, BAR_H + 10.0, TOAST_W, TOAST_H)
+pub fn toast_rect(w: f32, t: &Toast) -> crate::desktop::Rect {
+    crate::desktop::Rect::new(w - WINDOW_MARGIN - TOAST_W, BAR_H + 10.0, TOAST_W, t.height())
 }
 
 /// The toast's shadow: how far below it, and how soft.
 const TOAST_SHADOW: (f32, f32) = (4.0, 14.0);
 /// What a toast covers, its shadow included (for damage).
+/// (As if it had buttons: which one was there a moment ago does not matter then.)
 pub fn toast_extent(w: f32) -> crate::desktop::Rect {
-    let (x, y, tw, th) = toast_rect(w);
-    crate::desktop::Rect::new(x, y, tw, th).with_shadow(TOAST_SHADOW.0, TOAST_SHADOW.1)
+    let r = crate::desktop::Rect::new(w - WINDOW_MARGIN - TOAST_W, BAR_H + 10.0, TOAST_W, TOAST_H + BUTTONS_H);
+    r.with_shadow(TOAST_SHADOW.0, TOAST_SHADOW.1)
 }
 
 /// Blurred, darkened wallpaper for the sign-in screen.
@@ -261,23 +273,24 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
 /// Glass toast card under the bar on the right of a screen `sw` pixels wide, drawn `dx` pixels right of its place while
 /// it slides. Nothing of it shows on a screen beside that one.
 pub fn toast(cv: &mut Canvas, f: &mut Fonts, t: &Toast, accent: Color, dx: f32, sw: usize) {
-    let (x, y, w, h) = toast_rect(sw as f32);
-    let x = x + dx;
-    if x >= sw as f32 { return; }
+    let mut r = toast_rect(sw as f32, t);
+    r.x += dx;
+    if r.x >= sw as f32 { return; }
     let was = cv.clip();
     cv.set_clip(Some((0, 0, sw, cv.h)));
-    toast_at(cv, f, t, accent, (x, y, w, h));
+    toast_at(cv, f, t, accent, r);
     cv.set_clip(Some(was));
 }
 
-fn toast_at(cv: &mut Canvas, f: &mut Fonts, t: &Toast, accent: Color, (x, y, w, h): (f32, f32, f32, f32)) {
+fn toast_at(cv: &mut Canvas, f: &mut Fonts, t: &Toast, accent: Color, r: crate::desktop::Rect) {
+    let (x, y, w, h) = (r.x, r.y, r.w, r.h);
     cv.shadow(x, y + TOAST_SHADOW.0, w, h, 16.0, TOAST_SHADOW.1, BLACK, 0.40);
     // As it slides in, it blurs what is under it on its own screen, and nothing of a screen beside it.
     let (x0, y0, x1, y1) = (x.max(0.0) as usize, y as usize, (libm::ceilf(x + w) as usize).min(cv.clip().2), libm::ceilf(y + h) as usize);
     let under = cv.blur_region(x0, y0, x1, y1, 14);
     cv.glass_pre(x, y, w, h, 16.0, &under, x0, y0, x1.saturating_sub(x0), GLASS_TINT, 0.62);
     cv.stroke_rrect(x, y, w, h, 16.0, 1.0, WHITE, 0.12);
-    let (ix, iy) = (x + 34.0, y + h * 0.5);
+    let (ix, iy) = (x + 34.0, y + TOAST_H * 0.5);
     let c = if t.warn { ROSE } else { accent };
     cv.fill_circle_grad(ix, iy, 19.0, mix(c, WHITE, 0.25), mix(c, BLACK, 0.25), 1.0);
     icons::shield(cv, ix, iy, 20.0, WHITE, 0.95);
@@ -292,5 +305,6 @@ fn toast_at(cv: &mut Canvas, f: &mut Fonts, t: &Toast, accent: Color, (x, y, w, 
     while f.measure(Face::Regular, T_SMALL, &body, 0.0) > w - 84.0 && body.len() > 4 { body.pop(); }
     if body != t.body { body.pop(); body.push('…'); }
     f.draw(cv, Face::Regular, T_SMALL, x + 64.0, y + 48.0, &body, ON_GLASS_DIM, 1.0, 0.0);
-    f.draw_right(cv, Face::Regular, 10.5, x + w - 14.0, y + 22.0, "now", ON_GLASS_DIM, 1.0);
+    f.draw_right(cv, Face::Regular, 10.5, x + w - 14.0, y + 22.0, tr("now"), ON_GLASS_DIM, 1.0);
+    crate::centre::buttons(cv, f, r, &t.labels(), accent);
 }

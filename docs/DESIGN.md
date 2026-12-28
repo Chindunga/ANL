@@ -45,7 +45,7 @@ app in light and dark) were used as inspiration, not copied:
 | Sign-in over the wallpaper | Blurred wallpaper with a large clock and date, rounded account tiles with initials and an administrator shield, with a focus outline on the selected tile; the PIN and labelled power controls keep their existing positions |
 | Folder cards and search results | `folder_rich`: a tabbed back plate and tinted front pocket. Files adds paper cues when it knows a folder's contents; Find uses the same family without inferring contents or permissions |
 | Quick Access / Favorites | Files has a rail with a search pill (Ctrl Space keycap), places with counts or a lock, then a hero breadcrumb, folder cards in a grid (about 118 px wide, 128 px tall) and a file table with Name / Kind / Access / Size and access chips. Files and Find share the same file-type icons; those icons describe a suffix and are not a compatibility or playback guarantee |
-| Corner notifications | 340 x 72 toasts under the bar on the right, 6 s, rose accent for warnings |
+| Corner notifications | 340 x 72 toasts under the bar on the right, 6 s, rose accent for warnings; 30 taller with one or two buttons, then 12 s. They stay while the pointer is on them. Two soft notes, once for several that come together |
 | Light and dark | One `Pal` struct (ink, ink2, ink3, surface, surface2, rail, card, hairline, hover) with LIGHT and DARK values; Files, Notes and Settings draw from it |
 
 QEMU captures: [diagnostic sign-in](screenshots/qemu-icons-signin.png),

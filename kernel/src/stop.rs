@@ -62,11 +62,11 @@ pub(crate) fn write_report(s: &mut Sess) {
     let Some(text) = FOUND.lock().take() else { return };
     if let Some(path) = write_kernel_report(s, &text) { *TELL.lock() = Some(path); }
 }
-/// Title and text of the notice about it, once, for whoever is signed in.
-pub(crate) fn notice() -> Option<(String, String)> {
+/// Title and text of the notice about it, and where the report is, once, for whoever is signed in.
+pub(crate) fn notice() -> Option<(String, String, String)> {
     let path = TELL.lock().take()?;
     let w = aurora_gfx::intl::stopped::words(&rtc::locale());
-    Some((String::from(w.notice), w.notice_text.replace("{}", &path)))
+    Some((String::from(w.notice), w.notice_text.replace("{}", &path), path))
 }
 pub(crate) fn notice_waits() -> bool { TELL.lock().is_some() }
 

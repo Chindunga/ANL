@@ -1215,7 +1215,8 @@ Status of each work item:
 - **Networking:** `aurora_sdk::net`.
 - **Permissions:** `permissions()` and `denied()`. App permissions are still enforced call by call.
 - **Sound and notifications:** `play` (the system player) and `notify`; since 2026-12-26 sound of the app's own
-  (`cx.sound`, `sound::Stream`, SDK 1.15), mixed with what else plays.
+  (`cx.sound`, `sound::Stream`, SDK 1.15), mixed with what else plays; since 2026-12-28 notifications with up to two
+  buttons the app hears of, that replace each other and can be taken back (`cx.notify_with`, SDK 1.16, ABI 1.39).
 - **Clipboard:** `copy` and `paste`.
 - **Appearance:** dark, accent, animations and scale, followed on every focus gain.
 - **Screen reader (2026-12-25, SDK 1.3, ABI 1.30):** the runner describes the controls to the desktop, whose tree has them

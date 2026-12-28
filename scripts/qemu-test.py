@@ -8067,14 +8067,26 @@ def apps_smoke():
             n = q.mark(); q.type("auckland"); require(r"proc: clocks: 4 places", n); time.sleep(0.5); q.shot("app-clocks")
             q.mon("sendkey ctrl-2", 0.5); n = q.mark(); q.type("4 s"); require(r"proc: clocks: timer set to 4 s", n); time.sleep(1); q.shot("app-clocks-timer")
             require(r"proc: clocks: timer over, told", n, 20); require(r"toast: Clock .{1,3} Timer: 0:04 is over", n, 10)
-            require(r"proc: clocks: rings", n, 10); require(r"sound: start\n", n, 10); require(r"sound: stop after \d+ frames", n, 30)
+            require(r"toast: 2 button\(s\)", n, 10); require(r"proc: clocks: rings", n, 10); require(r"sound: start\n", n, 10); time.sleep(4.6); q.shot("app-clocks-over")
+            # From its notification: once more, then stopped, with the keyboard in the notification centre. (It rings by itself until then.)
+            n = q.mark(); q.click(1205, 126); require(r"notification: button 2", n); require(r"proc: clocks: 1 more minute", n); require(r"sound: stop after \d+ frames", n, 30)
+            n = q.mark(); q.click(x + 250, y + 197); q.click(x + 100, y + 170); q.type("2 s"); require(r"proc: clocks: timer set to 2 s", n); require(r"proc: clocks: rings", n, 20)
+            n = q.mark(); q.mon("sendkey meta_l-n", 0.6); require(r"centre: open", n); q.shot("app-clocks-centre"); q.mon("sendkey ret", 0.3); require(r"proc: clocks: stopped from the notification", n)
+            q.mon("sendkey esc", 0.4); time.sleep(0.5); q.click(x + 100, y - 20)
             q.mon("sendkey ctrl-3", 0.5); n = q.mark(); q.click(x + 90, y + 197); require(r"proc: clocks: stopwatch runs", n); time.sleep(1.2)
             for _ in range(2): q.click(x + 250, y + 197); time.sleep(0.5)
             n = q.mark(); q.click(x + 90, y + 197); require(r"proc: clocks: stopwatch stopped", n); q.shot("app-clocks-stopwatch")
             n = q.mark(); q.mon("sendkey ctrl-w", 0.3); require(r'wm: app window "Clock" gone', n)
             terminal(); n = q.mark(); q.run("run clocks", r"started clocks as pid \d+"); require(r"proc: clocks: ready, 4 places", n, 30)
+        def notices():
+            # A notification of the system: its sound, unless the person wants none, and its button that shows what it is about.
+            terminal(); time.sleep(5); n = q.mark(); q.mon("sendkey print", 0.3); require(r"toast: Screenshot: ", n, 60); require(r"notifications: sounds", n); require(r"sound: stop after \d+ frames", n, 30)
+            q.run("notifications sound off", r"desk: a sound with notifications: off"); q.run("read ~/.aura-prefs", r"out: bell off")
+            n = q.mark(); q.mon("sendkey print", 0.3); require(r"toast: Screenshot: ", n, 60); time.sleep(1.0); q.shot("notice-buttons")
+            if "notifications: sounds" in log()[n:]: failures.append("notices: a sound though there is to be none")
+            n = q.mark(); q.click(1200, 126); require(r"notification: button 2", n); require(r"files: /home/alice/Pictures \(2 items", n); time.sleep(0.5); q.shot("notice-shown")
         # Each on its own, so that all that is wrong shows in one run.
-        for app in (calculator, archive, clocks):
+        for app in (calculator, archive, clocks, notices):
             try: app()
             except RuntimeError as e: failures.append(f"{app.__name__}: {e}"); q.shot(f"app-{app.__name__}-stuck"); print("FAILED", failures[-1])
         if re.search(r"(?:auckland|Letters/|outside)", "\n".join(l for l in log().splitlines() if l.startswith("proc: "))): failures.append("apps: a name or what was typed is in an app's log lines")
@@ -8092,6 +8104,15 @@ def apps_smoke():
         plain, gap = sound_errors(ring, heard, at // 2 - top, 0, len(ring))
         print(f"host: Clock's ring is in the recording at {at / 192000:.2f} s, {len(ring) / 96000:.2f} s long, " + ("bit for bit" if plain == 0 else f"off by {plain}, {gap} with one lost codec buffer of the emulator allowed for"))
         if gap: failures.append("apps: Clock's ring was not played as it was made")
+    bell = array("h", subprocess.run(["cargo", "run", "-q", "--release", "-p", "appkit", "--example", "bells", "--", "0:784", "110:1175"], check=True, capture_output=True).stdout)
+    bell = array("h", [int(v / 2) for v in bell])
+    top = max(range(0, 48000, 2), key=lambda i: abs(bell[i])) + 2000
+    at = heard.tobytes().find(bell[top:top + 128].tobytes())
+    if at < 0 or at % 4: failures.append("apps: the sound of a notification is not in what the card played")
+    else:
+        plain, gap = sound_errors(bell, heard, at // 2 - top, 0, len(bell))
+        print(f"host: the sound of a notification is in the recording at {at / 192000:.2f} s, " + ("bit for bit" if plain == 0 else f"off by {plain}, {gap} with one lost codec buffer of the emulator allowed for"))
+        if gap: failures.append("apps: the sound of a notification was not played as it was made")
     if len(failures) == failures_before:
         subprocess.run(["mcopy", "-o", "-i", fat, "::/made.zip", "target/apps-made.zip"], check=True, env=env)
         with zipfile.ZipFile("target/apps-made.zip") as z:

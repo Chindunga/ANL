@@ -48,6 +48,8 @@ pub enum Cmd {
     /// ABI 1.22 application services for surface `id` (the kernel checked it is the caller's); the outcome's
     /// `answer` is the reply (`ok ...`, or `err <errno> <why>`).
     SurfaceNotify { id: u32, text: String },
+    /// With a number and buttons (ABI 1.39).
+    SurfaceNotifyAct { id: u32, number: u32, quiet: bool, text: String },
     ClipSet { id: u32, text: String },
     ClipGet(u32),
     Appearance(u32),
@@ -252,6 +254,7 @@ impl Wire for Cmd {
             Cmd::Backdrop { size, why } => { w.u8(36); size.put(w); why.put(w); }
             Cmd::GpuLayers(on) => { w.u8(30); on.put(w); }
             Cmd::NetState(s) => { w.u8(31); w.u8(*s); }
+            Cmd::SurfaceNotifyAct { id, number, quiet, text } => { w.u8(41); id.put(w); number.put(w); quiet.put(w); text.put(w); }
             Cmd::Machine(m) => { w.u8(40); m.volume.put(w); m.battery.put(w); }
             Cmd::FilesChanged => { w.u8(39); }
             Cmd::SurfaceAccess { id, text } => { w.u8(32); id.put(w); text.put(w); }
@@ -274,6 +277,7 @@ impl Wire for Cmd {
             17 => Cmd::SurfaceCommit(r.get()?), 18 => Cmd::SurfaceGone(r.get()?),
             19 => Cmd::SurfaceResize { id: r.get()?, w: r.get()?, h: r.get()? },
             20 => Cmd::SurfaceNotify { id: r.get()?, text: r.get()? },
+            41 => Cmd::SurfaceNotifyAct { id: r.get()?, number: r.get()?, quiet: r.get()?, text: r.get()? },
             21 => Cmd::ClipSet { id: r.get()?, text: r.get()? },
             22 => Cmd::ClipGet(r.get()?), 23 => Cmd::Appearance(r.get()?),
             24 => Cmd::OpenFile { id: r.get()?, path: r.get()? },
@@ -352,6 +356,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::SurfaceGone(id) => { d.surface_gone(id); Redraw::Full }
         Cmd::SurfaceResize { id, w, h } => { o.surface_addr = d.surface_resize(id, w as usize, h as usize).unwrap_or(0); Redraw::Full }
         Cmd::SurfaceNotify { id, text } => { o.answer = d.surface_notify(id, &text); Redraw::None }
+        Cmd::SurfaceNotifyAct { id, number, quiet, text } => { o.answer = d.surface_notify_act(id, number, quiet, &text); Redraw::Full }
         Cmd::ClipSet { id, text } => { o.answer = d.clip_set(id, text); Redraw::None }
         Cmd::ClipGet(id) => { o.answer = d.clip_get(id); Redraw::None }
         Cmd::Appearance(id) => { o.answer = d.appearance(id); Redraw::None }
@@ -428,7 +433,7 @@ mod tests {
             Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3, chosen: (false, true) }, Cmd::Render,
             Cmd::Media { frame: Some((2, 2)), pos_ms: 9, dur_ms: 90, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },
             Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 }, Cmd::Outputs(alloc::vec![(1024, 768, 1, 0, 1, 0), (800, 600, 2, 1, 2, -200)]), Cmd::Outputs(Vec::new()), Cmd::MediaInfo(crate::provider::MediaInfo { title: "song.mp3".into(), video: String::new(), audio: "MP3".into(), output: "HD Audio, line out".into(), dur_ms: 5000 }), Cmd::GpuLayers(true), Cmd::GpuLayers(false), Cmd::NetState(0), Cmd::NetState(3),
-            Cmd::SurfaceNotify { id: 3, text: "Saved\nnotes.txt".into() }, Cmd::ClipSet { id: 3, text: "a\nb".into() }, Cmd::ClipGet(3),
+            Cmd::SurfaceNotify { id: 3, text: "Saved\nnotes.txt".into() }, Cmd::SurfaceNotifyAct { id: 3, number: 7, quiet: true, text: "Timer\n0:10 is over\nStop".into() }, Cmd::ClipSet { id: 3, text: "a\nb".into() }, Cmd::ClipGet(3),
             Cmd::Appearance(3), Cmd::OpenFile { id: 3, path: "/public/chime.wav".into() }, Cmd::SurfacePrint { id: 3, path: "/home/alice/letter.txt".into() },
             Cmd::Backdrop { size: Some((2, 2)), why: String::new() }, Cmd::Backdrop { size: None, why: "the file is gone".into() },
             Cmd::AppCrashed { id: 3, prog: "demo".into(), why: "a page fault".into() }, Cmd::DropTake { id: 3, token: 2, text: false }, Cmd::DropTake { id: 3, token: 3, text: true }, Cmd::TextDrag { id: 3, text: "a\nb".into() },

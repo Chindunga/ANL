@@ -24,7 +24,7 @@ holds that role yet.
             mediad (per clip)
             drivers (per device): ahci nvme hda xhci/ehci/uhci ps2 e1000 rtl8139
             virtio-net virtio-gpu radeon-rv100 uart lpt intel-hsw-probe
- ─────────────── syscalls (ABI 1.38, 79 calls) / channels / shared memory ───
+ ─────────────── syscalls (ABI 1.39, 79 calls) / channels / shared memory ───
  ring 0   scheduler + processes (proc, smp)   memory (paging, heap, swap, shm)
           IPC (chan, fslock)   driver brokers (udrv, uirq, ublk, uchr, uusb,
           usnd, ups2, nic, udesk, ufs, pwrport)   security (measure, entropy,

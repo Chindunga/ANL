@@ -16,13 +16,13 @@ use crate::wifimenu::{self, Menu as WifiMenu};
 use crate::filesheet::Ask;
 use crate::printsheet::{self, At, Sheet as PrintSheet};
 use crate::provider::SignInMode;
-use crate::provider::{PermGroup, PromptReq, Answer, Effect, Found, MediaCtl, Provider, TRASH};
+use crate::provider::{Act, PermGroup, PromptReq, Answer, Effect, Found, MediaCtl, Provider, TRASH};
 use crate::task_manager::{self, Layout as TaskLayout, View as TaskView};
 use crate::text::Fonts;
 use crate::icons;
 /// Cycles for the render breakdown (`Desktop::render_cycles`).
 fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
-use crate::centre::{self, Centre, Note};
+use crate::centre::{self, Centre};
 use crate::theme::*;
 use crate::sysabi::{Errno, SURF_CLIP_MAX, SURF_EV_CLICK, SURF_EV_CLOSED, SURF_EV_FOCUS, SURF_EV_KEY, SURF_EV_POINTER, SURF_EV_SCROLL, SURF_EV_SPECIAL, SURF_PTR_DOWN, SURF_PTR_MOVE, SURF_PTR_OVER, SURF_PTR_UP, SURF_KEY_BACKSPACE, SURF_KEY_DOWN, SURF_KEY_ENTER,
     SURF_KEY_ESCAPE, SURF_KEY_LEFT, SURF_KEY_RIGHT, SURF_KEY_TAB, SURF_KEY_UP, SURF_KEY_BACKTAB, SURF_KEY_HOME, SURF_KEY_END, SURF_KEY_DELETE, SURF_KEY_CTRL, SURF_KEY_PAGE_UP, SURF_KEY_PAGE_DOWN, SURF_MOD_SHIFT, SURF_EV_DROP, SURF_EV_SIZE, SURF_SIZE_WAIT_MS, SURF_DROPS_MAX, SURF_MAX, SURF_MAX_SIDE, SURF_TITLE_MAX};
@@ -39,6 +39,7 @@ mod dragged;
 mod filework;
 pub mod look;
 mod menus;
+mod notices;
 pub mod ownkeys;
 mod printers;
 pub mod place;
@@ -537,6 +538,8 @@ pub struct Desktop {
     pub toast: Option<Toast>,
     /// How far right of its place it was drawn last.
     toast_at: f32,
+    /// How many notifications there were: each has its own number.
+    noted: u64,
     /// What the shelf marked when it was drawn last.
     shelf_drawn: [bool; 6],
     /// The window that had the keyboard's outline around it then.
@@ -652,7 +655,7 @@ impl Desktop {
             user: p.user_name(), admin: p.is_admin(), home,
             cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, zoom_unsaved: false, keys_lead: false, view_at: None, sprite, saved, saved_at: None, drag: None, layers_ok: false, lift: None, lift_seq: 0, resize: None, button: false,
             backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
-            locked: None, lock_bg: None, toast: None, toast_at: 0.0, shelf_drawn: [false; 6], outline_drawn: None, asked_quietly: Vec::new(), own_asked: None, own_shown: String::new(), dark: false, now: 0, input_ms: 0, pressed: (0, 0, 0, 0), term_drag: None, last_input: 0, shift: false, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
+            locked: None, lock_bg: None, toast: None, toast_at: 0.0, noted: 0, shelf_drawn: [false; 6], outline_drawn: None, asked_quietly: Vec::new(), own_asked: None, own_shown: String::new(), dark: false, now: 0, input_ms: 0, pressed: (0, 0, 0, 0), term_drag: None, last_input: 0, shift: false, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
             access: Access::default(), locale: intl::find("en-GB").unwrap_or(intl::DEFAULT), layout: String::from("us"), announced: String::new(), announced_way: Vec::new(), announced_said: Vec::new(), ring: None, caption: String::new(), announced_note: String::new(), ime: None, ime_caption: String::new(),
         };
         d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
@@ -822,71 +825,6 @@ impl Desktop {
     /// The pixels of the primary output that `r` touches.
     fn on_screen(&self, r: Rect) -> Region {
         Region::from_i32(r.x.max(0.0) as i32, r.y.max(0.0) as i32, (libm::ceilf(r.x + r.w) as i32).min(self.w as i32), (libm::ceilf(r.y + r.h) as i32).min(self.h as i32))
-    }
-
-    /// Opens or closes the notification centre.
-    fn set_centre(&mut self, open: bool) {
-        if open == self.centre.open { return; }
-        self.centre.open = open;
-        self.centre.at = None;
-        // The panel shows every notification: a toast over it would hide its header.
-        if open { self.centre.top = 0; self.centre.unread = 0; if self.toast.take().is_some() { self.toast_damage(); } }
-        self.present_rect(centre::panel_extent(self.w as f32));
-        self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
-        self.trace.push(format!("centre: {} ({} notification(s), do not disturb {})", if open { "open" } else { "closed" }, self.centre.notes.len(), if self.centre.dnd { "on" } else { "off" }));
-    }
-
-    /// Super+N, or the menu: opens the notification centre with the keyboard in it, or closes it when it is there.
-    fn centre_keys(&mut self) {
-        if self.centre.at.is_some() { self.set_centre(false); return; }
-        self.set_centre(true);
-        self.centre.go(if self.centre.notes.is_empty() { 0 } else { centre::CONTROLS });
-    }
-
-    /// A key while the keyboard is in the notification centre. None: it is for what is under it.
-    fn centre_key(&mut self, k: Key, p: &mut dyn Provider) -> Option<Redraw> {
-        let at = self.centre.at.filter(|_| self.centre.open)?;
-        let to = match k {
-            Key::Escape | Key::Notifications => { self.set_centre(false); return Some(Redraw::Full); }
-            // Tab goes around, as in every window; the arrows stop at the ends.
-            Key::Tab if at + 1 == self.centre.stops() => 0,
-            Key::BackTab if at == 0 => usize::MAX,
-            Key::Down | Key::Right | Key::Tab => at + 1,
-            Key::Up | Key::Left | Key::BackTab => at.saturating_sub(1),
-            Key::PageDown => at + centre::PANEL_ROWS,
-            Key::PageUp => at.saturating_sub(centre::PANEL_ROWS),
-            Key::Home => 0,
-            Key::End => usize::MAX,
-            Key::Enter | Key::Char(' ') => {
-                match at {
-                    0 => { let on = !self.centre.dnd; self.set_dnd(on); }
-                    1 => self.centre_clear(),
-                    n => self.centre_reopen(n - centre::CONTROLS, p),
-                }
-                return Some(Redraw::Full);
-            }
-            // Something else is asked for: the panel goes, and it is done.
-            Key::ToggleFind | Key::FocusShelf | Key::FocusMenus | Key::ContextMenu | Key::TaskManager | Key::CycleWindow(_) | Key::Lock | Key::Place(_) | Key::Display(_) | Key::Desk(_) | Key::MoveWindow | Key::SizeWindow => { self.set_centre(false); return None; }
-            _ => return Some(Redraw::None),
-        };
-        self.centre.go(to);
-        self.present_rect(centre::panel_extent(self.w as f32));
-        Some(Redraw::Full)
-    }
-
-    fn centre_clear(&mut self) {
-        self.centre.clear();
-        if self.centre.at.is_some() { self.centre.go(0); }
-        self.present_rect(centre::panel_extent(self.w as f32));
-        self.trace.push(String::from("centre: cleared"));
-    }
-
-    /// Starts the program of notification `i` again, when it is about one that stopped.
-    fn centre_reopen(&mut self, i: usize, p: &mut dyn Provider) {
-        if let Some(prog) = self.centre.take_reopen(i) {
-            self.set_centre(false);
-            self.reopen(&prog, p);
-        }
     }
 
     /// Opens (with a fresh scan) or closes the Wi-Fi menu.
@@ -1088,35 +1026,6 @@ impl Desktop {
         Redraw::Full
     }
 
-    fn set_dnd(&mut self, on: bool) {
-        self.centre.dnd = on;
-        if self.centre.open { self.present_rect(centre::panel_extent(self.w as f32)); }
-        self.trace.push(format!("centre: do not disturb {}", if on { "on" } else { "off" }));
-    }
-
-    /// Starts a program again from its notification (it stopped): as `run` would from the Terminal.
-    fn reopen(&mut self, prog: &str, p: &mut dyn Provider) {
-        self.trace.push(format!("centre: reopen {}", prog));
-        let r = p.run(&format!("run {}", prog));
-        for l in r.lines { self.term.push(l); }
-        for e in r.effects { self.apply(e, p); }
-        self.mark(App::Terminal);
-    }
-
-    /// A press inside the open notification centre.
-    fn centre_click(&mut self, x: f32, y: f32, p: &mut dyn Provider) {
-        let w = self.w as f32;
-        if centre::dnd_rect(w).contains(x, y) { let on = !self.centre.dnd; self.set_dnd(on); return; }
-        if centre::clear_rect(w).contains(x, y) { self.centre_clear(); return; }
-        for slot in 0..centre::PANEL_ROWS {
-            let i = self.centre.top + slot;
-            if self.centre.notes.get(i).is_some_and(|n| n.reopen.is_some()) && centre::reopen_rect(w, slot).contains(x, y) {
-                self.centre_reopen(i, p);
-                return;
-            }
-        }
-    }
-
     /// The switcher's area for its current windows (nothing when it is hidden).
     fn switcher_extent(&self) -> Option<Rect> {
         self.switcher.as_ref().map(|(o, _, _)| centre::switcher_extent(self.w as f32, self.h as f32, o.len()))
@@ -1135,11 +1044,14 @@ impl Desktop {
             ["notifications", "clear"] => { self.centre.clear(); if self.centre.open { self.present_rect(centre::panel_extent(self.w as f32)); } Some(vec![String::from("notifications cleared")]) }
             ["notifications", "dnd", v @ ("on" | "off")] => { self.set_dnd(*v == "on"); Some(vec![format!("do not disturb {} (warnings still show)", v)]) }
             ["notifications", "open"] => { self.set_centre(true); Some(Vec::new()) }
-            ["notifications", "reopen"] => match self.centre.latest_reopen().and_then(|i| self.centre.take_reopen(i)) {
-                Some(prog) => { self.reopen(&prog, p); Some(Vec::new()) }
+            ["notifications", "sound", v @ ("on" | "off")] => { self.set_bell(*v == "on", p); Some(vec![format!("a sound with notifications: {}", v)]) }
+            ["notifications", "press", n] => Some(self.notices_press(n, "1", p).err().map(String::from).into_iter().collect()),
+            ["notifications", "press", n, b] => Some(self.notices_press(n, b, p).err().map(String::from).into_iter().collect()),
+            ["notifications", "reopen"] => match self.centre.latest_reopen().map(|i| self.centre.notes[i].key) {
+                Some(key) => { self.do_about(key, Some(0), p); Some(Vec::new()) }
                 None => Some(vec![format!("{}nothing to reopen", dim)]),
             },
-            ["notifications", ..] => Some(vec![String::from("usage: notifications [clear | dnd on|off | open | reopen]")]),
+            ["notifications", ..] => Some(vec![String::from("usage: notifications [clear | dnd on|off | sound on|off | open | press <n> [<button>] | reopen]")]),
             ["clipboard"] => Some(vec![if self.clipboard.is_empty() { format!("clipboard: empty  {}(emptied on lock and after {} min)", dim, CLIP_TTL_MS / 60_000) } else {
                 // How much and from where, never what: it is the person's.
                 let age = self.now.saturating_sub(self.clip_at) / 1000;
@@ -1478,18 +1390,6 @@ impl Desktop {
     }
     fn client_title(&self, id: u32) -> Option<String> { self.clients.iter().find(|c| c.id == id).map(|c| c.title.clone()) }
 
-    /// A notification from the program of surface `id` (ABI 1.22): `title\nbody`, shown with its window's
-    /// title. Not while the screen is locked (what it says would show on the lock screen).
-    pub fn surface_notify(&mut self, id: u32, text: &str) -> String {
-        let Some(win) = self.client_title(id) else { return err(Errno::NoEnt, "no such surface") };
-        if self.locked.is_some() { return err(Errno::Again, "the screen is locked"); }
-        let (title, body) = text.split_once('\n').unwrap_or((text, ""));
-        let title = if title.is_empty() { win.clone() } else { format!("{} \u{b7} {}", win, title) };
-        self.notify(&title, body, false);
-        self.trace.push(format!("notify: from app window \"{}\" ({} bytes)", win, text.len()));
-        String::from("ok")
-    }
-
     /// Puts text on the clipboard for the focused program window `id` (ABI 1.22).
     pub fn clip_set(&mut self, id: u32, text: String) -> String {
         if self.focused_client() != Some(id) { return err(Errno::Acces, "only the window with the keyboard focus may use the clipboard"); }
@@ -1552,6 +1452,7 @@ impl Desktop {
         let Some(k) = self.clients.iter().position(|c| c.id == id) else { return };
         let c = self.clients.remove(k);
         self.drops_of_gone(id);
+        self.notices_of_gone(id);
         self.notes_may_change();
         self.trace.push(format!("wm: app window \"{}\" gone (surface {}, {} commits)", c.title, c.id, c.commits));
         if let Some(i) = self.idx(App::Client(c.slot)) { self.remove_window(i); }
@@ -1562,7 +1463,7 @@ impl Desktop {
     pub fn app_crashed(&mut self, id: u32, prog: &str, why: &str) {
         let title = self.client_title(id).unwrap_or_else(|| String::from(prog));
         self.trace.push(format!("crash: {} ({}); reopen offered", prog, why));
-        self.notify_with(&format!("{} quit unexpectedly", title), &format!("{} \u{b7} Reopen it from the notifications (click the clock)", why), true, Some(String::from(prog)));
+        self.notify_with(&format!("{} quit unexpectedly", title), why, true, vec![Act::Reopen(String::from(prog))]);
     }
 
     /// Brings window `i` to the top. What changes: that window and its shadow (now the focused one), the
@@ -2000,7 +1901,7 @@ impl Desktop {
             // `become` in the Terminal: what was typed after the command is the same person's, so it stays.
             Effect::UserChanged => { let typed = self.term.take_input(); self.user_changed(p); self.term.set_input(typed); self.hide_secret(p); }
             Effect::Lock => self.lock("away", p),
-            Effect::Notify(t, b, warn) => self.notify(&t, &b, warn),
+            Effect::Notify(t, b, warn, acts) => self.notify_with(&t, &b, warn, acts),
             Effect::Look(k, v) => for l in self.look_command(&k, &v, p) { self.term.push(l); },
             Effect::Visual(n, on) => { self.set_effect(&n, on); }
             Effect::Access(k, v) => {
@@ -2022,7 +1923,7 @@ impl Desktop {
         self.trace.push(format!("lock: signed in as {}", p.user_name()));
         self.trace.push(format!("session: {} {}", if fresh { "started" } else { "resumed" }, p.user_name()));
         self.user_changed(p);
-        self.notify(&format!("Welcome back, {}", p.user_name()), if fresh { "Signed in  ·  your private files are unlocked" } else { "Your session kept running while you were away" }, false);
+        self.hint(&format!("Welcome back, {}", p.user_name()), if fresh { "Signed in  ·  your private files are unlocked" } else { "Your session kept running while you were away" });
         self.last_input = now_ms;
         self.now = now_ms;
     }
@@ -2077,42 +1978,6 @@ impl Desktop {
         self.trace.push(format!("session: user {}", self.user));
     }
 
-    /// The screen area a toast covers: its rectangle with its shadow and the edge of its glass.
-    fn toast_extent(&self) -> Region { self.on_screen(lock::toast_extent(self.w as f32)) }
-    /// Draws the toast, if there is one: on the primary output, also while it slides in from the edge.
-    fn draw_toast(&mut self) {
-        let dx = self.toast_dx();
-        self.toast_at = dx;
-        if let Some(t) = &self.toast { lock::toast(&mut self.comp.back, &mut self.fonts, t, self.accent, dx, self.w); }
-    }
-    /// A toast appeared or went away: only its area is presented again (it is drawn over `under`, which stays).
-    fn toast_damage(&mut self) {
-        let r = self.toast_extent();
-        self.comp.present(r);
-    }
-
-    /// Shows a toast for a few seconds (and keeps it in the notification centre).
-    pub fn notify(&mut self, title: &str, body: &str, warn: bool) { self.notify_with(title, body, warn, None) }
-
-    /// `notify` with a recovery action: `reopen` names a program the notification centre can start again.
-    pub fn notify_with(&mut self, title: &str, body: &str, warn: bool, reopen: Option<String>) {
-        let at = self.clock.rsplit(' ').next().unwrap_or("").to_string();
-        let show = self.centre.push(Note { title: title.to_string(), body: body.to_string(), warn, at, reopen });
-        if self.centre.open { self.present_rect(centre::panel_extent(self.w as f32)); }
-        self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
-        // Behind the sign-in screen only warnings are shown (anything else would be read by whoever is at the
-        // screen); the rest waits in the notification centre.
-        if !show || (self.locked.is_some() && !warn) {
-            self.trace.push(format!("toast: kept quiet ({}): {}", if show { "screen locked" } else { "do not disturb" }, title));
-            return;
-        }
-        self.toast_damage();
-        // The clock starts at the next tick (`since` 0), which the desktop asks for at once (`next_wake`): the
-        // desktop's own time is only as fresh as its last tick.
-        self.toast = Some(Toast { title: title.to_string(), body: body.to_string(), warn, since: 0, until: NEVER });
-        self.trace.push(format!("toast: {}: {}", title, body));
-    }
-
     pub fn pal(&self) -> Pal { if self.access.contrast { crate::theme::CONTRAST } else if self.dark { DARK } else { LIGHT } }
 
     /// Turns one effect (`shadows`, `blur`, `animations`, or `all`) on or off. Everything is drawn again.
@@ -2138,22 +2003,6 @@ impl Desktop {
         let (flat, plain) = (!self.fx.blur || self.access.contrast, !self.fx.shadows || self.access.contrast);
         for cv in [&mut self.comp.under, &mut self.comp.back, &mut self.wall] { cv.flat = flat; cv.no_shadows = plain; }
         if let Some(cv) = self.wall_full.as_mut() { cv.flat = flat; cv.no_shadows = plain; }
-    }
-
-    /// How far right of its place the toast is drawn: it slides in when it appears and out before it goes.
-    fn toast_dx(&self) -> f32 { self.toast.as_ref().map_or(0.0, |t| self.toast_offset(t)) }
-    fn toast_offset(&self, t: &Toast) -> f32 {
-        let away = lock::TOAST_W + 2.0 * WINDOW_MARGIN;
-        if !self.fx.animations { return 0.0; }
-        if t.since == 0 { return away; }
-        let phase = self.now.saturating_sub(t.since).min(t.until.saturating_sub(self.now));
-        if phase >= ANIM_MS { return 0.0; }
-        let k = 1.0 - phase as f32 / ANIM_MS as f32;
-        // Ease out: fast at first, settling into place.
-        libm::roundf(away * k * k * k)
-    }
-    fn toast_animating(&self) -> bool {
-        self.fx.animations && self.toast.as_ref().is_some_and(|t| t.since == 0 || self.now < t.since + ANIM_MS || self.now + ANIM_MS > t.until)
     }
 
     /// When the desktop next needs a tick (ms since boot; [`NEVER`] when nothing is scheduled): an animation
@@ -2234,6 +2083,8 @@ impl Desktop {
         (self.text_drag, self.label) = (None, None);
         // As `notify_with` has it: whoever is at the screen now reads warnings only.
         self.toast.take_if(|t| !t.warn);
+        // (Nor can they do anything about one from there.)
+        if let Some(t) = self.toast.as_mut() { t.acts.clear(); }
     }
 
     /// Time passes: runs a pending sign-in, expires toasts, locks when idle.
@@ -2321,7 +2172,7 @@ impl Desktop {
                     self.locked = None;
                     self.trace.push(format!("lock: signed in as {}", name));
                     self.user_changed(p);
-                    self.notify(&format!("Welcome back, {}", name), "Signed in  ·  your private files are unlocked", false);
+                    self.hint(&format!("Welcome back, {}", name), "Signed in  ·  your private files are unlocked");
                     self.last_input = now_ms;
                 }
                 Err(e) => {
@@ -2352,7 +2203,7 @@ impl Desktop {
                 r = Redraw::Full;
             }
         }
-        if self.toast.as_ref().map_or(false, |t| t.since != 0 && now_ms >= t.until) { self.toast = None; self.toast_damage(); r = Redraw::Full; }
+        if self.toast_tick() { r = Redraw::Full; }
         if self.unanswered_sizes() { r = Redraw::Full; }
         if self.switcher.as_ref().is_some_and(|s| now_ms >= s.2) { self.hide_switcher(); r = Redraw::Full; }
         if self.desk_tick() | self.sound_tick(p) { r = Redraw::Full; }
@@ -2382,7 +2233,7 @@ impl Desktop {
         if let Some(t) = self.toast.as_mut().filter(|t| t.since == 0) {
             // A toast shown since the last tick starts its time now (and slides in from here).
             t.since = now_ms.max(1);
-            t.until = t.since + lock::TOAST_MS;
+            t.until = t.since + t.stays();
             self.toast_damage();
             r = Redraw::Full;
         }
@@ -2857,7 +2708,7 @@ impl Desktop {
             if let Some(r) = self.sound_press(x, y, p) { return r; }
             if !inside(chrome::bar_speaker(wf, batt)) { self.set_sound(false); return Redraw::Full; }
         }
-        if self.toast.is_some() && inside(lock::toast_rect(wf)) { self.toast = None; self.toast_damage(); return Redraw::Full; }
+        if self.toast_press(x, y, p) { return Redraw::Full; }
         // Bar (on the primary output; an extended output above it has none).
         if y >= 0.0 && y < BAR_H && x >= 0.0 && x < wf {
             if centre::clock_rect(wf).contains(x, y) { let o = !self.centre.open; self.set_centre(o); return Redraw::Full; }
@@ -3920,7 +3771,7 @@ impl Desktop {
         }
         let mut want: Vec<(&str, String)> = alloc::vec![("reader", String::from("off")), ("text", String::from("100")), ("contrast", String::from("off")),
             ("motion", String::from("full")), ("zoom", String::from("1")), ("repeat", String::from("normal")), ("locale", String::from("en-GB")), ("keyboard", String::from("us")),
-            ("volume", String::from("100")),
+            ("volume", String::from("100")), ("bell", String::from("on")),
             // (`picture` is where the person's own wallpaper is: before `wallpaper`, which may ask for it.)
             ("picture", String::new()), ("wallpaper", crate::theme::WALLPAPERS[0].to_lowercase()), ("accent", String::from("auto")), ("mode", String::from("light")), ("keys", String::new())];
         let mut saved = 0;
@@ -3954,7 +3805,7 @@ impl Desktop {
             match k {
                 "locale" | "keyboard" => self.run_quiet(&format!("{} {}", k, v), p),
                 "keys" => self.set_own_keys(&v),
-                "picture" | "wallpaper" | "accent" | "mode" | "volume" => { let _ = self.look_command(k, &v, p); }
+                "picture" | "wallpaper" | "accent" | "mode" | "volume" | "bell" => { let _ = self.look_command(k, &v, p); }
                 _ => { let _ = self.access_command(k, &v); }
             }
         }
@@ -4086,12 +3937,20 @@ impl Desktop {
         if self.centre.open {
             let c = &self.centre;
             let st = |i: usize| if c.at == Some(i) { FOCUSED } else { 0 };
-            let mut d = Node::new(Role::Dialog, "Notifications", centre::panel_rect(wf))
-                .child(Node::new(Role::CheckBox, "Do Not Disturb", centre::dnd_rect(wf)).states(st(0) | if c.dnd { CHECKED } else { UNCHECKED }))
-                .child(Node::new(Role::Button, "Clear", centre::clear_rect(wf)).states(st(1)));
+            let mut d = Node::new(Role::Dialog, tr("Notifications"), centre::panel_rect(wf))
+                .child(Node::new(Role::CheckBox, tr("Do Not Disturb"), centre::dnd_rect(wf)).states(st(0) | if c.dnd { CHECKED } else { UNCHECKED }))
+                .child(Node::new(Role::Button, tr("Clear"), centre::clear_rect(wf)).states(st(1)));
             for (i, n) in c.notes.iter().enumerate() {
-                let value = [n.body.as_str(), n.at.as_str(), if n.reopen.is_some() { "Enter reopens it" } else { "" }].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
-                d = d.child(Node::new(Role::ListItem, n.title.clone(), centre::control_rect(wf, c, i + centre::CONTROLS)).value(value).pos(i, c.notes.len()).states(st(i + centre::CONTROLS)));
+                let at = i + centre::CONTROLS;
+                // What Enter does, of what can be done.
+                let enter = n.acts.get(if c.at == Some(at) { c.pick } else { 0 }).map_or(String::new(), |a| tr("Enter: {}").replace("{}", a.label()));
+                let other = if n.acts.len() > 1 && c.at == Some(at) { tr("Left and right: the other button") } else { "" };
+                let value = [n.body.as_str(), n.at.as_str(), &enter, other].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
+                let r = centre::control_rect(wf, c, at);
+                let mut row = Node::new(Role::ListItem, n.title.clone(), r).value(value).pos(i, c.notes.len()).states(st(at));
+                let labels = n.labels();
+                for (k, l) in labels.iter().enumerate() { row = row.child(Node::new(Role::Button, *l, centre::button_rect(r, &labels, k))); }
+                d = d.child(row);
             }
             root = root.child(d);
         }
@@ -4126,7 +3985,11 @@ impl Desktop {
             if !e.msg.is_empty() { d = d.child(Node::new(Role::Status, e.msg.clone(), g.card).live(Live::Said)); }
             root = root.child(d);
         }
-        if let Some(t) = &self.toast { root = root.child(Node::new(Role::Status, t.title.clone(), full).value(t.body.clone())); }
+        if let Some(t) = &self.toast {
+            let (r, labels) = (lock::toast_rect(wf, t), t.labels());
+            let shown = Node::new(Role::Status, t.title.clone(), full).value(t.body.clone());
+            root = root.child(labels.iter().enumerate().fold(shown, |n, (k, l)| n.child(Node::new(Role::Button, *l, centre::button_rect(r, &labels, k)))));
+        }
         self.placing_nodes().into_iter().chain(self.desk_node()).chain(self.sound_told()).chain(self.pick_nodes()).fold(root, |r, n| r.child(n))
     }
 

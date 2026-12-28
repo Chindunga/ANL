@@ -166,7 +166,8 @@ These parts work without a pointer:
 - **Magnifier:** Super+= zooms in, Super+- zooms out, Super+0 turns it off. See [Magnifier](#magnifier).
 - **Software:** typing searches from anywhere in the window. Up and Down choose an app, Enter opens its page, Escape goes
   back.
-- **Notifications:** Super+N opens them; the arrow keys go through them, Tab to Clear and Do Not Disturb, Escape closes.
+- **Notifications:** Super+N opens them; Up and Down go through them, Left and Right along the buttons of one, Enter presses the
+  button, Tab goes to Clear and Do Not Disturb, Escape closes. The reader names the button Enter would press.
 - **Wi-Fi:** Go > Wi-Fi Networks opens the list of networks; Disconnect is below it.
 - **The sign-in screen:** Left and Right choose the person. Tab and Down go to the buttons for sleep, restart and shut
   down; typing goes to the field again.

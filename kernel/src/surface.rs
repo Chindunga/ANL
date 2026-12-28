@@ -275,6 +275,22 @@ impl Surfaces {
                 service_answer(&req, reply, &DROPS);
                 Redraw::None
             }
+            sysabi::SURF_NOTIFY_ACT => {
+                let (Some(id), Some(number), Some(flags)) = (u32_at(d, 2), u32_at(d, 6), d.get(10).copied()) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
+                let Some(k) = self.list.iter().position(|s| s.id == id && s.pid == req.pid) else { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None };
+                let Ok(text) = core::str::from_utf8(&d[11..]) else { answer(&req, Err((Errno::Inval, "text is not UTF-8"))); return Redraw::None };
+                if text.len() > sysabi::SURF_NOTE_ACT_MAX || flags & !sysabi::SURF_NOTE_QUIET != 0 { bump(&REFUSED); answer(&req, Err((Errno::Inval, "at most 320 bytes, and no flags but 1"))); return Redraw::None; }
+                let now = crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10;
+                // Taking one back is not one more.
+                if !text.is_empty() {
+                    if self.list[k].noted.is_some_and(|t| now < t + sysabi::SURF_NOTE_GAP_MS) { bump(&REFUSED); answer(&req, Err((Errno::Again, "one notification a second"))); return Redraw::None; }
+                    self.list[k].noted = Some(now);
+                }
+                let cmd = aurora_gfx::remote::Cmd::SurfaceNotifyAct { id, number, quiet: flags & sysabi::SURF_NOTE_QUIET != 0, text: String::from(text) };
+                let reply = desk.surface_service(cmd, p);
+                service_answer(&req, reply, &NOTES);
+                Redraw::Full
+            }
             sysabi::SURF_NOTIFY | sysabi::SURF_CLIP_SET | sysabi::SURF_CLIP_GET | sysabi::SURF_APPEARANCE | sysabi::SURF_PLAY | sysabi::SURF_PRINT => {
                 let Some(id) = u32_at(d, 2) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
                 let Some(k) = self.list.iter().position(|s| s.id == id && s.pid == req.pid) else { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None };

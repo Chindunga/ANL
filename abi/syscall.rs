@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 38;
+pub const ABI_MINOR: u32 = 39;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -461,6 +461,13 @@ pub const CALL_STAT: u8 = 0xF9;
 /// the printer there and what is asked of it, or closes it; the program is not told which. The window must have the
 /// keyboard focus, and the caller must be able to read the file itself, as for `SURF_PLAY` (`Acces` otherwise). `Again` while
 /// something else asks the person.
+///
+/// Notifications with buttons (ABI 1.39): `SURF_NOTIFY_ACT` id u32, number u32, flags u8, text (UTF-8, at most `SURF_NOTE_ACT_MAX`
+/// bytes). The lines of the text are the title, the body (it may be empty) and up to two buttons, 1 to `SURF_NOTE_BUTTON` characters
+/// each. The number is the program's own: a notification with the same one is replaced, and no text at all takes it back (`ok`, or
+/// `ok gone` when there was none any more). 0 is no number; buttons need one. Flags: `SURF_NOTE_QUIET`. A button that was pressed
+/// sends `SURF_EV_NOTICE` (a = the number, b = the button from 0) and the window stays where it is; a press on the notification
+/// itself brings the window to the front and sends b = -1. The notification is gone then. `Again` as for `SURF_NOTIFY`.
 pub const CALL_SURFACE: u8 = 0xFA;
 pub const SURF_CREATE: u8 = 1;
 pub const SURF_COMMIT: u8 = 2;
@@ -490,6 +497,8 @@ pub const SURF_EV_SCROLL: u8 = 9;
 pub const SURF_EV_SIZE: u8 = 10;
 /// ABI 1.34.
 pub const SURF_EV_DROP_TEXT: u8 = 11;
+/// ABI 1.39.
+pub const SURF_EV_NOTICE: u8 = 13;
 /// ABI 1.35.
 pub const SURF_EV_MENU: u8 = 12;
 pub const SURF_PTR_DOWN: i32 = 1;
@@ -516,6 +525,13 @@ pub const SURF_TAKE_TEXT: u8 = 17;
 pub const SURF_MENUS: u8 = 18;
 /// ABI 1.36.
 pub const SURF_PRINT: u8 = 19;
+/// ABI 1.39.
+pub const SURF_NOTIFY_ACT: u8 = 20;
+/// In the flags of `SURF_NOTIFY_ACT`: without the notification sound, as the program makes one of its own.
+pub const SURF_NOTE_QUIET: u8 = 1;
+/// Characters of a button's word, and the bytes of all of a notification with buttons.
+pub const SURF_NOTE_BUTTON: usize = 16;
+pub const SURF_NOTE_ACT_MAX: usize = 320;
 pub const SURF_MENUS_MAX: usize = 4096;
 pub const SURF_MENUS_N: usize = 8;
 pub const SURF_MENUS_ITEMS: usize = 32;

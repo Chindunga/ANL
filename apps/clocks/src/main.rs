@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use aurora_sdk::appkit::menu::Menu;
 use aurora_sdk::appkit::theme::Theme;
 use aurora_sdk::appkit::ui::{Action, Rect, Ui};
-use aurora_sdk::{fs, log::Line, sound, time, App, Cx};
+use aurora_sdk::{fs, log::Line, sound, time, App, Cx, Notice};
 use clocks_logic::{apart, digits, left_written, read, written, Stopwatch, Timer};
 aurora_sdk::app_heap!();
 aurora_sdk::entry!(main);
@@ -27,6 +27,12 @@ enum Page { World, Timer, Stopwatch }
 const PAGES: [(Page, &str); 3] = [(Page::World, "World clocks"), (Page::Timer, "Timer"), (Page::Stopwatch, "Stopwatch")];
 
 const DIGITS: usize = 54;
+/// The number of the notification that the timer is over, and its buttons.
+const OVER: u32 = 1;
+const OVER_BUTTONS: [&str; 2] = ["Stop", "1 more minute"];
+/// How long it rings if nobody stops it, and how often it begins again.
+const RINGS_MS: u64 = 60_000;
+const AGAIN_MS: u64 = 5_000;
 /// Places kept.
 const MOST: usize = 24;
 const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
@@ -43,6 +49,8 @@ struct Clocks {
     rows: Vec<String>,
     theme: Option<Theme>,
     top: i32,
+    /// The timer is over, and rings: until when, and when it begins again.
+    rings: Option<(u64, u64)>,
 }
 
 fn say(what: &str) { Line::new().s("clocks: ").s(what).say(); }
@@ -153,6 +161,12 @@ impl Clocks {
     }
     fn keep(&self) { if fs::write(&kept(), self.places.join("\n").as_bytes()).is_err() { say("places not kept"); } }
 
+    /// It rings no more, and the notification about it goes.
+    fn hush(&mut self, cx: &mut Cx) {
+        let _ = (cx.sound(Vec::new()), cx.take_back(OVER));
+        self.rings = None;
+    }
+
     fn press(&mut self, ui: &mut Ui, left: bool) {
         match (self.page, left) {
             (Page::World, true) => self.add(ui),
@@ -211,8 +225,8 @@ impl App for Clocks {
         match a {
             Action::Selected(PAGE, n) => if let Some(p) = PAGES.get(n) { self.turn_to(cx.ui, p.0); },
             // (Any button also ends the ringing.)
-            Action::Pressed(LEFT) | Action::Submitted(TYPED) => { let _ = cx.sound(Vec::new()); self.press(cx.ui, true) }
-            Action::Pressed(RIGHT) => { let _ = cx.sound(Vec::new()); self.press(cx.ui, false) }
+            Action::Pressed(LEFT) | Action::Submitted(TYPED) => { self.hush(cx); self.press(cx.ui, true) }
+            Action::Pressed(RIGHT) => { self.hush(cx); self.press(cx.ui, false) }
             Action::Selected(LIST, _) => self.refresh(cx.ui),
             Action::Menu(MENUS, 0, n @ 0..=2) => self.turn_to(cx.ui, PAGES[n].0),
             Action::Menu(MENUS, 0, 4) => cx.quit(),
@@ -220,15 +234,31 @@ impl App for Clocks {
         }
     }
 
+    fn notice(&mut self, cx: &mut Cx, _number: u32, button: Option<usize>) {
+        self.hush(cx);
+        match button {
+            Some(0) => say("stopped from the notification"),
+            Some(_) => { self.timer.start(self.now, 60_000); say("1 more minute"); }
+            None => say("shown from the notification"),
+        }
+        if button.is_none() && self.page != Page::Timer { self.turn_to(cx.ui, Page::Timer); }
+        if self.page == Page::Timer { cx.ui.set_text(NOTE, if self.timer.runs() { "1 more minute" } else { "" }); }
+        self.refresh(cx.ui);
+    }
+
     fn tick(&mut self, cx: &mut Cx, now_ms: u64) {
         self.now = now_ms;
         if self.timer.over(now_ms) {
             let t = format!("{} is over", written(self.timer.set_to(), false));
-            let told = cx.notify("Timer", &t).is_ok();
+            let told = cx.notify_with(&Notice { number: OVER, title: "Timer", body: &t, buttons: &OVER_BUTTONS, quiet: true }).is_ok();
             say(if told { "timer over, told" } else { "timer over, not told" });
             if self.page == Page::Timer { cx.ui.set_text(NOTE, &t); }
             // (Without a sound card, or on an older system, the note has to do.)
-            if cx.sound(sound::bells(&ring())).is_ok() { say("rings"); }
+            if cx.sound(sound::bells(&ring())).is_ok() { say("rings"); self.rings = Some((now_ms + RINGS_MS, now_ms + AGAIN_MS)); }
+        }
+        if let Some((until, again)) = self.rings.as_mut() {
+            if now_ms >= *until { self.rings = None; }
+            else if now_ms >= *again { *again = now_ms + AGAIN_MS; let _ = cx.sound(sound::bells(&ring())); }
         }
         self.refresh(cx.ui);
     }
@@ -237,5 +267,5 @@ impl App for Clocks {
 fn main() -> i32 {
     let places = fs::read(&kept(), 4096).ok().and_then(|b| String::from_utf8(b).ok()).unwrap_or_else(|| String::from("Europe/London\nAmerica/New_York\nAsia/Tokyo"));
     let places = places.lines().filter(|z| time::zones::find(z).is_some()).take(MOST).map(String::from).collect();
-    aurora_sdk::run(&mut Clocks { page: Page::World, places, watch: Stopwatch::default(), timer: Timer::default(), now: 0, face: String::new(), rows: Vec::new(), theme: None, top: 0 })
+    aurora_sdk::run(&mut Clocks { page: Page::World, places, watch: Stopwatch::default(), timer: Timer::default(), now: 0, face: String::new(), rows: Vec::new(), theme: None, top: 0, rings: None })
 }

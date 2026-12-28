@@ -101,7 +101,7 @@ impl Desktop {
         }
     }
     /// Panels and menus go, as something opens.
-    fn make_way(&mut self, p: &mut dyn Provider) {
+    pub(super) fn make_way(&mut self, p: &mut dyn Provider) {
         if self.key_list.take().is_some() { self.keys_changed(); }
         if self.menu.is_some() { self.close_menu(); }
         if self.find_open { self.set_find(false, p); }
@@ -111,12 +111,12 @@ impl Desktop {
         if self.shelf_focus.is_some() { self.set_shelf_focus(None); }
     }
     /// An app, a folder or a file, by its path.
-    fn open_path(&mut self, path: &str, p: &mut dyn Provider) {
+    pub(super) fn open_path(&mut self, path: &str, p: &mut dyn Provider) {
         if path.ends_with(".app") { return self.launch_bundle(path, p); }
         match p.is_dir(path) {
             Some(true) => { self.navigate(path, p); self.ensure_open(App::Files, p); }
             Some(false) => self.open_file(path, p),
-            None => self.notify(tr("It is not there any more"), path.rsplit('/').next().unwrap_or(path), true),
+            None => self.gone_meanwhile(path),
         }
     }
 

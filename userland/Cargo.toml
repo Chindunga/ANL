@@ -42,6 +42,8 @@ apppkg = { path = "../apppkg" }
 printproto = { path = "../printproto" }
 # Several sounds at once, for soundd.
 mixer = { package = "aurora-mixer", path = "../mixer" }
+# The sound of a notification, for desktopd.
+appkit = { path = "../appkit" }
 # Text to speech for speechd (the screen reader's voice).
 speech = { package = "aurora-speech", path = "../speech" }
 # Battery, AC adapter, lid, fan and thermal readings from the firmware's AML, for acpid.

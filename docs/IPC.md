@@ -143,7 +143,7 @@ memory plus a doorbell message. Each such protocol has a version:
 
 | Protocol | Defined in | How the version is carried | Version |
 |---|---|---|---|
-| Desktop (`desktopd`) | `abi/deskipc.rs` | `VERSION` in the control block | 23 |
+| Desktop (`desktopd`) | `abi/deskipc.rs` | `VERSION` in the control block | 24 |
 | File systems (`fsd`) | `abi/fsipc.rs` | `VERSION` in the control block | 2 |
 | Network (`netd`) | `abi/netipc.rs` | `VERSION` in the control block | 4 |
 | Media decoder (`mediad`) | `abi/mediaipc.rs` | `VERSION` in the control block | 5 |

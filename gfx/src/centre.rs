@@ -2,8 +2,8 @@
 //!
 //! Every toast the desktop shows is kept here, newest first, up to [`HISTORY_MAX`]. Do Not Disturb keeps
 //! notifications out of sight (they still land in the history); warnings, such as a program that stopped,
-//! are shown anyway. A notification can carry one recovery action: reopening the program that stopped.
-//! The panel opens from the clock on the bar.
+//! are shown anyway. A notification can have up to two buttons that do something about it ([`Act`]). The panel opens from the
+//! clock on the bar.
 //!
 //! The switcher is the overlay Alt+Tab shows: one tile per open window, each with a live preview, the window
 //! that will come forward highlighted. It goes by itself a moment after the last Alt+Tab.
@@ -11,6 +11,7 @@
 use crate::canvas::{mix, Canvas, Color};
 use crate::desktop::Rect;
 use crate::icons::{self, AppIcon};
+use crate::provider::Act;
 use crate::text::{Face, Fonts};
 use crate::theme::*;
 use alloc::collections::VecDeque;
@@ -25,9 +26,15 @@ pub const PANEL_ROWS: usize = 7;
 /// How long the switcher stays after the last Alt+Tab.
 pub const SWITCHER_MS: u64 = 1200;
 
-/// One remembered notification. `reopen`: the program a "Reopen" button starts again.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Note { pub title: String, pub body: String, pub warn: bool, pub at: String, pub reopen: Option<String> }
+/// How many of them one program can have there: the oldest of its own go, not other programs'.
+pub const PER_PROGRAM: usize = 10;
+/// Buttons of one notification.
+pub const ACTS_MAX: usize = 2;
+
+/// One remembered notification. `key`: its own number, which none before it had. `from`: the window (surface) of the program it
+/// is from, and the number the program gave it (0: none).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Note { pub key: u64, pub title: String, pub body: String, pub warn: bool, pub at: String, pub acts: Vec<Act>, pub from: Option<(u32, u32)> }
 
 #[derive(Default)]
 pub struct Centre {
@@ -42,6 +49,8 @@ pub struct Centre {
     pub quieted: u64,
     /// The keyboard is in the panel: at Do Not Disturb (0), Clear (1), or a notification (2 and on).
     pub at: Option<usize>,
+    /// Which button of that notification Enter presses.
+    pub pick: usize,
 }
 
 /// Before the notifications in the panel.
@@ -52,8 +61,15 @@ impl Centre {
     pub fn push(&mut self, n: Note) -> bool {
         let show = !self.dnd || n.warn;
         if !show { self.quieted += 1; }
+        if let Some((id, _)) = n.from {
+            let mine = |k: &Note| k.from.is_some_and(|f| f.0 == id);
+            if self.notes.iter().filter(|k| mine(k)).count() >= PER_PROGRAM { if let Some(i) = self.notes.iter().rposition(mine) { self.remove(i); } }
+        }
+        // The keyboard stays with the notification it is at.
+        if let Some(at) = self.at.as_mut().filter(|at| **at >= CONTROLS) { *at += 1; self.top += 1; }
         self.notes.push_front(n);
         self.notes.truncate(HISTORY_MAX);
+        if let Some(at) = self.at { let pick = self.pick; self.go(at); self.pick = pick; }
         if !self.open { self.unread += 1; }
         show
     }
@@ -69,27 +85,37 @@ impl Centre {
     pub fn go(&mut self, to: usize) {
         let to = to.min(self.stops() - 1);
         self.at = Some(to);
+        self.pick = 0;
         if let Some(i) = to.checked_sub(CONTROLS) {
             if i < self.top { self.top = i; }
             if i >= self.top + PANEL_ROWS { self.top = i + 1 - PANEL_ROWS; }
         }
     }
-    /// The program to start again for row `i` (the row goes: its action is done).
-    pub fn take_reopen(&mut self, i: usize) -> Option<String> {
-        let prog = self.notes.get(i)?.reopen.clone()?;
-        self.notes.remove(i);
-        self.scroll(0);
-        Some(prog)
+    /// Moves the keyboard to another button of the same notification. Whether there is one that way.
+    pub fn go_beside(&mut self, by: isize) -> bool {
+        let Some(n) = self.at.and_then(|at| at.checked_sub(CONTROLS)).and_then(|i| self.notes.get(i)) else { return false };
+        let to = self.pick.checked_add_signed(by).filter(|&t| t < n.acts.len());
+        if let Some(t) = to { self.pick = t; }
+        to.is_some()
     }
-    /// The newest row with a reopen action.
-    pub fn latest_reopen(&self) -> Option<usize> { self.notes.iter().position(|n| n.reopen.is_some()) }
+    /// Notification `i` is over: something was done about it, or its program took it back.
+    pub fn remove(&mut self, i: usize) -> Option<Note> {
+        let n = self.notes.remove(i)?;
+        self.unread = self.unread.min(self.notes.len());
+        self.scroll(0);
+        if let Some(at) = self.at { self.go(if at > CONTROLS + i { at - 1 } else { at }); }
+        Some(n)
+    }
+    pub fn find(&self, key: u64) -> Option<usize> { self.notes.iter().position(|n| n.key == key) }
+    /// The newest one about a program that stopped.
+    pub fn latest_reopen(&self) -> Option<usize> { self.notes.iter().position(|n| matches!(n.acts.first(), Some(Act::Reopen(_)))) }
     /// For `notifications` in the Terminal.
     pub fn lines(&self) -> Vec<String> {
         let mut v = alloc::vec![format!("notifications: {} kept, do not disturb {}{}", self.notes.len(), if self.dnd { "on" } else { "off" },
             if self.quieted > 0 { format!(", {} kept quiet", self.quieted) } else { String::new() })];
         for (i, n) in self.notes.iter().enumerate() {
             let body = if n.body.is_empty() { String::new() } else { format!(" \u{2014} {}", n.body) };
-            let act = n.reopen.as_ref().map(|p| format!("  [reopen {}]", p)).unwrap_or_default();
+            let act = n.acts.iter().map(|a| format!("  [{}]", a.label())).collect::<String>();
             v.push(format!("  {:>2}. {}  {}{}{}{}", i + 1, n.at, if n.warn { "! " } else { "" }, n.title, body, act));
         }
         v
@@ -102,7 +128,25 @@ pub fn panel_rect(w: f32) -> Rect { Rect::new(w - PANEL_W - WINDOW_MARGIN - 4.0,
 pub fn clear_rect(w: f32) -> Rect { let p = panel_rect(w); Rect::new(p.x + p.w - 72.0, p.y + 16.0, 58.0, 26.0) }
 pub fn dnd_rect(w: f32) -> Rect { let p = panel_rect(w); Rect::new(p.x + p.w - 72.0 - 142.0, p.y + 16.0, 134.0, 26.0) }
 pub fn row_rect(w: f32, i: usize) -> Rect { let p = panel_rect(w); Rect::new(p.x + 12.0, p.y + 58.0 + i as f32 * ROW_H, p.w - 24.0, ROW_H - 6.0) }
-pub fn reopen_rect(w: f32, i: usize) -> Rect { let r = row_rect(w, i); Rect::new(r.x + r.w - 84.0, r.y + r.h - 30.0, 74.0, 24.0) }
+/// How wide the button with this word is. (It is known without the fonts; a word that needs more room is cut short.)
+fn button_w(label: &str) -> f32 { (label.chars().count() as f32 * 7.0 + 24.0).clamp(66.0, 128.0) }
+/// Button `k` of the ones with these words, at the bottom right of `r`: the last is at the edge.
+pub fn button_rect(r: Rect, labels: &[&str], k: usize) -> Rect {
+    let after: f32 = labels.iter().skip(k + 1).map(|l| button_w(l) + 6.0).sum();
+    let w = labels.get(k).map_or(0.0, |l| button_w(l));
+    Rect::new(r.x + r.w - 10.0 - after - w, r.y + r.h - 30.0, w, 24.0)
+}
+pub fn button_at(r: Rect, labels: &[&str], x: f32, y: f32) -> Option<usize> { (0..labels.len()).find(|&k| button_rect(r, labels, k).contains(x, y)) }
+/// The buttons of a notification: the first is what is mostly wanted.
+pub fn buttons(cv: &mut Canvas, f: &mut Fonts, r: Rect, labels: &[&str], accent: Color) {
+    for (k, l) in labels.iter().enumerate() {
+        let b = button_rect(r, labels, k);
+        cv.fill_rrect(b.x, b.y, b.w, b.h, 12.0, if k == 0 { accent } else { WHITE }, if k == 0 { 0.9 } else { 0.16 });
+        let t = f.fit(Face::Semibold, T_SMALL, l, b.w - 14.0, "\u{2026}");
+        f.draw_centered(cv, Face::Semibold, T_SMALL, b.x + b.w * 0.5, b.y + 16.5, &t, if k == 0 { BLACK } else { ON_GLASS }, 1.0);
+    }
+}
+impl Note { pub fn labels(&self) -> Vec<&str> { self.acts.iter().map(|a| a.label()).collect() } }
 /// The clock on the bar: a click opens or closes the panel.
 pub fn clock_rect(w: f32) -> Rect { Rect::new(w * 0.5 - 70.0, 0.0, 140.0, BAR_H) }
 /// What the panel covers, its shadow included (for damage).
@@ -123,6 +167,11 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, c: &Centre, accent: Color, w: f32) 
     rows(cv, f, c, accent, w);
     if let Some(at) = c.at {
         let r = control_rect(w, c, at);
+        // Of two buttons, the one that Enter presses.
+        if let Some(n) = at.checked_sub(CONTROLS).and_then(|i| c.notes.get(i)).filter(|n| n.acts.len() > 1) {
+            let b = button_rect(r, &n.labels(), c.pick);
+            cv.stroke_rrect(b.x - 2.0, b.y - 2.0, b.w + 4.0, b.h + 4.0, 14.0, 2.0, WHITE, 1.0);
+        }
         cv.stroke_rrect(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, 14.0, 2.0, WHITE, 1.0);
     }
 }
@@ -132,17 +181,19 @@ fn rows(cv: &mut Canvas, f: &mut Fonts, c: &Centre, accent: Color, w: f32) {
     cv.shadow(p.x, p.y + SHADOW.0, p.w, p.h, 20.0, SHADOW.1, BLACK, 0.50);
     cv.fill_rrect(p.x, p.y, p.w, p.h, 20.0, GLASS_TINT, 0.95);
     cv.stroke_rrect(p.x, p.y, p.w, p.h, 20.0, 1.0, WHITE, 0.14);
-    f.draw(cv, Face::Semibold, T_TITLE, p.x + 18.0, p.y + 35.0, "Notifications", ON_GLASS, 1.0, 0.0);
+    f.draw(cv, Face::Semibold, T_TITLE, p.x + 18.0, p.y + 35.0, tr("Notifications"), ON_GLASS, 1.0, 0.0);
     let d = dnd_rect(w);
     cv.fill_rrect(d.x, d.y, d.w, d.h, 13.0, if c.dnd { accent } else { WHITE }, if c.dnd { 0.85 } else { 0.10 });
     icons::moon(cv, d.x + 16.0, d.y + 13.0, 11.0, if c.dnd { BLACK } else { ON_GLASS }, 0.9);
-    f.draw(cv, Face::Semibold, T_SMALL, d.x + 28.0, d.y + 17.5, "Do Not Disturb", if c.dnd { BLACK } else { ON_GLASS }, 1.0, 0.0);
+    let quiet = f.fit(Face::Semibold, T_SMALL, tr("Do Not Disturb"), d.w - 36.0, "\u{2026}");
+    f.draw(cv, Face::Semibold, T_SMALL, d.x + 28.0, d.y + 17.5, &quiet, if c.dnd { BLACK } else { ON_GLASS }, 1.0, 0.0);
     let k = clear_rect(w);
     cv.fill_rrect(k.x, k.y, k.w, k.h, 13.0, WHITE, 0.10);
-    f.draw_centered(cv, Face::Semibold, T_SMALL, k.x + k.w * 0.5, k.y + 17.5, "Clear", ON_GLASS, 1.0);
+    let clear = f.fit(Face::Semibold, T_SMALL, tr("Clear"), k.w - 8.0, "\u{2026}");
+    f.draw_centered(cv, Face::Semibold, T_SMALL, k.x + k.w * 0.5, k.y + 17.5, &clear, ON_GLASS, 1.0);
     if c.notes.is_empty() {
-        f.draw_centered(cv, Face::Regular, T_BODY, p.x + p.w * 0.5, p.y + 58.0 + 2.0 * ROW_H, "No notifications", ON_GLASS_DIM, 1.0);
-        if c.dnd { f.draw_centered(cv, Face::Regular, T_SMALL, p.x + p.w * 0.5, p.y + 80.0 + 2.0 * ROW_H, "Do Not Disturb keeps new ones quiet; warnings still show", ON_GLASS_DIM, 0.9); }
+        f.draw_centered(cv, Face::Regular, T_BODY, p.x + p.w * 0.5, p.y + 58.0 + 2.0 * ROW_H, tr("No notifications"), ON_GLASS_DIM, 1.0);
+        if c.dnd { f.draw_centered(cv, Face::Regular, T_SMALL, p.x + p.w * 0.5, p.y + 80.0 + 2.0 * ROW_H, tr("Do Not Disturb keeps new ones quiet; warnings still show"), ON_GLASS_DIM, 0.9); }
         return;
     }
     for (i, n) in c.notes.iter().skip(c.top).take(PANEL_ROWS).enumerate() {
@@ -154,14 +205,11 @@ fn rows(cv: &mut Canvas, f: &mut Fonts, c: &Centre, accent: Color, w: f32) {
         let title = f.fit(Face::Semibold, T_BODY, &n.title, room, "\u{2026}");
         f.draw(cv, Face::Semibold, T_BODY, r.x + 30.0, r.y + 24.0, &title, ON_GLASS, 1.0, 0.0);
         f.draw_right(cv, Face::Regular, T_LABEL, r.x + r.w - 12.0, r.y + 22.0, &n.at, ON_GLASS_DIM, 1.0);
-        let body_room = if n.reopen.is_some() { r.w - 40.0 - 92.0 } else { r.w - 44.0 };
+        let labels = n.labels();
+        let body_room = if labels.is_empty() { r.w - 44.0 } else { button_rect(r, &labels, 0).x - r.x - 38.0 };
         let body = f.fit(Face::Regular, T_SMALL, &n.body, body_room, "\u{2026}");
         f.draw(cv, Face::Regular, T_SMALL, r.x + 30.0, r.y + 44.0, &body, ON_GLASS_DIM, 1.0, 0.0);
-        if n.reopen.is_some() {
-            let b = reopen_rect(w, i);
-            cv.fill_rrect(b.x, b.y, b.w, b.h, 12.0, accent, 0.9);
-            f.draw_centered(cv, Face::Semibold, T_SMALL, b.x + b.w * 0.5, b.y + 16.5, "Reopen", BLACK, 1.0);
-        }
+        buttons(cv, f, r, &labels, accent);
     }
     if c.notes.len() > PANEL_ROWS {
         let below = c.notes.len().saturating_sub(c.top + PANEL_ROWS);
@@ -236,7 +284,7 @@ mod tests {
     use super::*;
 
     fn note(t: &str, warn: bool, reopen: Option<&str>) -> Note {
-        Note { title: t.into(), body: String::new(), warn, at: "12:00".into(), reopen: reopen.map(String::from) }
+        Note { title: t.into(), warn, at: "12:00".into(), acts: reopen.map(|p| Act::Reopen(p.into())).into_iter().collect(), ..Note::default() }
     }
 
     #[test]
@@ -260,16 +308,16 @@ mod tests {
     }
 
     #[test]
-    fn reopen_actions_are_taken_once() {
+    fn what_can_be_done_goes_with_its_notification() {
         let mut c = Centre::default();
         c.push(note("a", false, None));
         c.push(note("demo quit", true, Some("demo")));
         c.push(note("b", false, None));
         assert_eq!(c.latest_reopen(), Some(1));
-        assert_eq!(c.take_reopen(0), None);
-        assert_eq!(c.take_reopen(1).as_deref(), Some("demo"));
-        assert_eq!(c.latest_reopen(), None);
-        assert!(c.lines().iter().all(|l| !l.contains("[reopen")));
+        assert!(c.lines()[2].ends_with("[Reopen]"));
+        assert_eq!(c.remove(1).unwrap().acts, [Act::Reopen("demo".into())]);
+        assert_eq!((c.latest_reopen(), c.remove(5)), (None, None));
+        assert!(c.lines().iter().all(|l| !l.contains("[Reopen")));
     }
 
     #[test]
@@ -278,8 +326,11 @@ mod tests {
             let p = panel_rect(w);
             assert!(p.x > 0.0 && p.x + p.w < w && p.y > BAR_H);
             assert!(row_rect(w, PANEL_ROWS - 1).y + ROW_H <= p.y + p.h);
-            let r = reopen_rect(w, 0);
-            assert!(row_rect(w, 0).contains(r.x + 1.0, r.y + 1.0));
+            // Two buttons with the longest words there are fit, side by side, with some room for the text.
+            let (row, long) = (row_rect(w, 0), ["1234567890123456"; ACTS_MAX]);
+            let (a, b) = (button_rect(row, &long, 0), button_rect(row, &long, 1));
+            assert!(a.x > row.x + 60.0 && a.x + a.w < b.x && b.x + b.w < row.x + row.w && b.y + b.h < row.y + row.h);
+            assert_eq!([a.x + 1.0, b.x + 1.0, row.x + 1.0].map(|x| button_at(row, &long, x, a.y + 1.0)), [Some(0), Some(1), None]);
             assert!(!dnd_rect(w).contains(clear_rect(w).x + 1.0, clear_rect(w).y + 1.0));
             for n in [1, 3, 9, 20] {
                 let s = switcher_rect(w, 800.0, n);

@@ -203,7 +203,7 @@ fn a_window_that_comes_back_takes_the_focus() {
 #[test]
 fn a_toast_blurs_only_its_own_screen() {
     use aurora_gfx::{canvas::Canvas, lock};
-    let t = lock::Toast { title: "Note".into(), body: "some words".into(), warn: false, since: 1, until: 9 };
+    let t = lock::Toast { title: "Note".into(), body: "some words".into(), warn: false, since: 1, until: 9, ..Default::default() };
     let drawn = |beside: u32| {
         let mut cv = Canvas::new(800, 200, 0x204060);
         cv.fill_rect(400, 0, 400, 200, beside, 1.0);

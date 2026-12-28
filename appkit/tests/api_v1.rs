@@ -194,3 +194,12 @@ fn the_guide_example() {
     }
     assert_eq!(ui.text(3), "Hello, Ada");
 }
+
+/// 1.16: which button of a notification was pressed, or None for the notification itself.
+#[test]
+fn notices_1_16() {
+    assert!(appkit::SDK_VERSION >= (1, 16));
+    let e = appkit::event::Event::Notice { number: 3, button: Some(1) };
+    assert!(matches!(e, appkit::event::Event::Notice { number: 3, button: Some(b) } if b == 1usize));
+    assert!(appkit::compat::Features::for_abi(39).notices && !appkit::compat::Features::for_abi(38).notices);
+}

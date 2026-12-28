@@ -12,7 +12,7 @@ use aurora_sdk::appkit::dialog::Mode;
 use aurora_sdk::appkit::event::{Event, Phase};
 use aurora_sdk::appkit::lifecycle::State;
 use aurora_sdk::appkit::ui::{Action, Column, Rect, Ui, ROW_H};
-use aurora_sdk::{fs, App, Cx};
+use aurora_sdk::{fs, App, Cx, Notice};
 use aurora_userland::sysabi::Errno;
 use aurora_userland::*;
 aurora_sdk::app_heap!();
@@ -45,6 +45,8 @@ impl Demo {
         check("paste gives the same text", cx.paste().as_deref() == Ok("sdk clipboard ✓\nline 2"));
         check("a notification", cx.notify("SDK demo", "checks running").is_ok());
         check("a second notification within a second is refused", cx.notify("SDK demo", "again") == Err(Errno::Again));
+        check("taking back one that is not there is no error", cx.take_back(9).is_ok());
+        check("a button of 17 characters is refused, whenever", matches!(cx.notify_with(&Notice { number: 9, title: "x", buttons: &["12345678901234567"], ..Notice::default() }), Err(Errno::Inval | Errno::Again)));
         let t = cx.refresh_theme();
         check("appearance", t.scale >= 100);
         // Without a manifest the app holds no file permissions: its own data folder is open to it, the rest is not.
@@ -133,6 +135,8 @@ impl App for Demo {
         }
     }
 
+    fn notice(&mut self, _cx: &mut Cx, number: u32, button: Option<usize>) { log(&format!("notice {}: {:?}", number, button)); }
+
     fn tick(&mut self, cx: &mut Cx, _now: u64) {
         // The checks need the keyboard focus (the clipboard is only the focused window's).
         if self.focused && !self.checked_once { self.checked_once = true; self.checks(cx); }
@@ -146,7 +150,8 @@ impl App for Demo {
             Action::Pressed(NOTIFY) => {
                 let body = String::from(cx.ui.text(FIELD));
                 let body = if self.checked { body.to_uppercase() } else { body };
-                log(&format!("notify: {}", match cx.notify("From the SDK demo", &body) { Ok(()) => "shown", Err(e) => e.text() }));
+                let n = Notice { number: 5, title: "From the SDK demo", body: &body, buttons: &["Yes", "No"], quiet: false };
+                log(&format!("notify: {}", match cx.notify_with(&n) { Ok(()) => "shown", Err(e) => e.text() }));
             }
             Action::Pressed(SAVE) => { let h = self.data.clone(); cx.open_dialog(SAVE_AS, Mode::Save, &h); log("save dialog"); }
             Action::Pressed(OPEN) => { let h = self.data.clone(); cx.open_dialog(OPENED, Mode::Open, &h); log("open dialog"); }

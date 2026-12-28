@@ -1,25 +1,32 @@
 //! The volume: with the keyboard's own keys (also on the sign-in screen), the speaker on the bar, and the shell's `volume`. The
 //! kernel sets the sound card and says how it is (`Cmd::Machine`); each person's is kept with how their desktop looks.
 use super::*;
-use crate::volume::{self, Volume, STEP};
+use crate::volume::{self, Spot, Volume, STEP};
 
 /// How long the note of a key stays.
 const TOLD_MS: u64 = 1200;
 /// The file is written once the volume was let alone for so long.
 const KEEP_MS: u64 = 1000;
+/// Between two sounds of notifications.
+const RING_GAP_MS: u64 = 2000;
 
 #[derive(Default)]
 pub(super) struct Sound {
     pub(super) now: Volume,
-    /// Its panel under the bar, and whether the keyboard is on the mute button there (else on the slider).
+    /// Its panel under the bar, and what the keyboard is on there.
     pub(super) open: bool,
-    on_mute: bool,
+    at: Spot,
     /// The slider is held.
     pub(super) held: bool,
     /// Until when the note shows.
     told: Option<u64>,
     /// Chosen, but not kept for the person yet: from when it can be.
     unkept: Option<u64>,
+    /// The person wants no sound with notifications.
+    no_bell: bool,
+    /// One is to sound now, and when the last one did.
+    ring: bool,
+    rang: Option<u64>,
 }
 
 impl Desktop {
@@ -86,7 +93,7 @@ impl Desktop {
 
     pub(super) fn set_sound(&mut self, open: bool) {
         if open == self.sound.open { return; }
-        (self.sound.open, self.sound.on_mute, self.sound.held) = (open, false, false);
+        (self.sound.open, self.sound.at, self.sound.held) = (open, if self.sound.now.is_some() { Spot::Slider } else { Spot::Bell }, false);
         if open && self.centre.open { self.set_centre(false); }
         if core::mem::take(&mut self.sound.told).is_some() { self.present_rect(self.sound_note()); }
         self.trace.push(format!("volume panel: {}", if open { "open" } else { "closed" }));
@@ -97,9 +104,10 @@ impl Desktop {
     pub(super) fn sound_press(&mut self, x: f32, y: f32, p: &mut dyn Provider) -> Option<Redraw> {
         let w = self.w as f32;
         if !volume::panel_rect(w).contains(x, y) { return None; }
-        if self.sound.now.is_none() { return Some(Redraw::None); }
-        if volume::mute_rect(w).contains(x, y) { self.sound.on_mute = true; self.volume_mute(p); }
-        else if volume::slider_rect(w).contains(x, y) { (self.sound.on_mute, self.sound.held) = (false, true); self.sound_moved(p); }
+        if volume::bell_rect(w).contains(x, y) { self.sound.at = Spot::Bell; self.set_bell(self.sound.no_bell, p); }
+        else if self.sound.now.is_none() { return Some(Redraw::None); }
+        else if volume::mute_rect(w).contains(x, y) { self.sound.at = Spot::Mute; self.volume_mute(p); }
+        else if volume::slider_rect(w).contains(x, y) { (self.sound.at, self.sound.held) = (Spot::Slider, true); self.sound_moved(p); }
         self.present_rect(volume::panel_rect(w));
         Some(Redraw::Full)
     }
@@ -122,6 +130,7 @@ impl Desktop {
         if !self.sound.open { return None; }
         match k {
             Key::Escape => self.set_sound(false),
+            Key::Char(' ') | Key::Enter if self.sound.at == Spot::Bell => self.set_bell(self.sound.no_bell, p),
             _ if self.sound.now.is_none() => return None,
             Key::Right | Key::Up => self.volume_by(1, p),
             Key::Left | Key::Down => self.volume_by(-1, p),
@@ -129,8 +138,9 @@ impl Desktop {
             Key::PageDown => self.volume_by(-4, p),
             Key::Home => { let muted = self.sound.now.is_some_and(|v| v.1); self.choose_volume((0, muted), p); }
             Key::End => self.choose_volume((100, false), p),
-            Key::Tab | Key::BackTab => self.sound.on_mute = !self.sound.on_mute,
-            Key::Char(' ') | Key::Enter if self.sound.on_mute => self.volume_mute(p),
+            Key::Tab => self.sound.at = match self.sound.at { Spot::Slider => Spot::Mute, Spot::Mute => Spot::Bell, Spot::Bell => Spot::Slider },
+            Key::BackTab => self.sound.at = match self.sound.at { Spot::Slider => Spot::Bell, Spot::Mute => Spot::Slider, Spot::Bell => Spot::Mute },
+            Key::Char(' ') | Key::Enter if self.sound.at == Spot::Mute => self.volume_mute(p),
             Key::Char('m') => self.volume_mute(p),
             _ => return None,
         }
@@ -174,11 +184,32 @@ impl Desktop {
             self.show_sound();
         }
     }
+    /// Whether notifications make a sound, for the person who is signed in. Turned on, it is heard at once.
+    pub(super) fn set_bell(&mut self, on: bool, p: &mut dyn Provider) {
+        self.bell_kept(on);
+        self.keep("bell", if on { "on" } else { "off" }, p);
+        if on { self.sound.rang = None; self.ring_once(); }
+    }
+    pub(super) fn bell_kept(&mut self, on: bool) {
+        if on == self.bell_on() { return; }
+        self.sound.no_bell = !on;
+        self.trace.push(format!("notifications: sound {}", if on { "on" } else { "off" }));
+        self.show_sound();
+    }
+    pub(super) fn bell_on(&self) -> bool { !self.sound.no_bell }
+    /// The sound of a notification: not with Do Not Disturb, and not again for several in a row.
+    pub(super) fn ring_once(&mut self) {
+        if self.sound.no_bell || self.centre.dnd || self.sound.rang.is_some_and(|t| self.now < t + RING_GAP_MS) { return; }
+        (self.sound.ring, self.sound.rang) = (true, Some(self.now));
+        self.trace.push(String::from("notifications: sounds"));
+    }
+    /// Whether it is to sound now, once.
+    pub fn take_ring(&mut self) -> bool { core::mem::take(&mut self.sound.ring) }
     pub(super) fn volume_now(&self) -> String { self.sound.now.map_or(String::new(), volume::kept) }
 
     pub(super) fn draw_sound(&mut self) {
-        let w = self.w as f32;
-        if self.sound.open { volume::panel(&mut self.comp.back, &mut self.fonts, self.sound.now, self.sound.on_mute, self.accent, w); }
+        let (w, bell) = (self.w as f32, self.bell_on());
+        if self.sound.open { volume::panel(&mut self.comp.back, &mut self.fonts, self.sound.now, self.sound.at, bell, self.accent, w); }
         let r = self.sound_note();
         if self.sound.told.is_some() { volume::note(&mut self.comp.back, &mut self.fonts, self.sound.now, self.accent, r); }
     }
@@ -199,10 +230,11 @@ impl Desktop {
         if !self.sound.open { return None; }
         let w = self.w as f32;
         let d = Node::new(Role::Dialog, tr("Volume"), volume::panel_rect(w));
-        let Some((n, muted)) = self.sound.now else { return Some(d.value(volume::text(None)).states(FOCUSED)) };
-        let st = |on: bool| if on { FOCUSED } else { 0 };
-        Some(d.child(Node::new(Role::CheckBox, tr("Mute"), volume::mute_rect(w)).states(st(self.sound.on_mute) | if muted { CHECKED } else { UNCHECKED }))
-            .child(Node::new(Role::Slider, tr("Volume"), volume::slider_rect(w)).value(format!("{}%", n)).states(st(!self.sound.on_mute))))
+        let st = |at: Spot| if self.sound.at == at { FOCUSED } else { 0 };
+        let bell = Node::new(Role::CheckBox, tr("Sound with notifications"), volume::bell_rect(w)).states(st(Spot::Bell) | if self.bell_on() { CHECKED } else { UNCHECKED });
+        let Some((n, muted)) = self.sound.now else { return Some(d.value(volume::text(None)).child(bell)) };
+        Some(d.child(Node::new(Role::CheckBox, tr("Mute"), volume::mute_rect(w)).states(st(Spot::Mute) | if muted { CHECKED } else { UNCHECKED }))
+            .child(Node::new(Role::Slider, tr("Volume"), volume::slider_rect(w)).value(format!("{}%", n)).states(st(Spot::Slider))).child(bell))
     }
     /// The note, which is said as it changes.
     pub(super) fn sound_told(&self) -> Option<crate::a11y::Node> {

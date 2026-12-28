@@ -82,11 +82,28 @@ pub trait App {
     fn lifecycle(&mut self, _cx: &mut Cx, _s: State) {}
     /// The file dialog opened with [`Cx::open_dialog`] closed: the path chosen, or None.
     fn file_chosen(&mut self, _cx: &mut Cx, _tag: u32, _path: Option<String>) {}
+    /// Something was done about a notification that has buttons ([`Cx::notify_with`]): `button` (from 0) was pressed, or for
+    /// None the notification itself, which brought the window to the front. The notification is gone (1.16).
+    fn notice(&mut self, _cx: &mut Cx, _number: u32, _button: Option<usize>) {}
     /// Called about ten times a second while the app runs.
     fn tick(&mut self, _cx: &mut Cx, _now_ms: u64) {}
     /// Work that takes longer, a piece at a time (1.10): called while nothing else is to be done, and at once again as long
     /// as it says that there is more. Keys and clicks count between the pieces, so one should take less than 50 ms.
     fn work(&mut self, _cx: &mut Cx) -> bool { false }
+}
+
+/// A notification with buttons (1.16, ABI 1.39), for [`Cx::notify_with`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Notice<'a> {
+    /// The app's own number for it, at least 1: another one with the same number takes its place, and [`Cx::take_back`] and
+    /// [`App::notice`] name it by it.
+    pub number: u32,
+    pub title: &'a str,
+    pub body: &'a str,
+    /// Up to two, of at most 16 characters each. What is mostly wanted comes first.
+    pub buttons: &'a [&'a str],
+    /// Without the system's sound, for an app that makes one of its own.
+    pub quiet: bool,
 }
 
 /// The app's view of its window and the system.
@@ -120,6 +137,25 @@ impl Cx<'_> {
         let mut t = String::from(title);
         if !body.is_empty() { t.push('\n'); t.push_str(body); }
         service(sysabi::SURF_NOTIFY, self.surface, t.as_bytes()).map(|_| ())
+    }
+    /// A notification that something can be done about: [`App::notice`] hears of it. A system before ABI 1.39 shows it without
+    /// the buttons (1.16). At most one a second.
+    pub fn notify_with(&mut self, n: &Notice) -> Result<(), Errno> {
+        if !self.features.notices { return self.notify(n.title, n.body); }
+        let one = |t: &str| t.replace('\n', " ");
+        let mut t = Vec::with_capacity(160);
+        t.extend_from_slice(&n.number.to_le_bytes());
+        t.push(if n.quiet { sysabi::SURF_NOTE_QUIET } else { 0 });
+        t.extend_from_slice(alloc::format!("{}\n{}", one(n.title), one(n.body)).as_bytes());
+        for b in n.buttons { t.push(b'\n'); t.extend_from_slice(one(b).as_bytes()); }
+        service(sysabi::SURF_NOTIFY_ACT, self.surface, &t).map(|_| ())
+    }
+    /// Takes the notification with this number back, if it is still there (1.16).
+    pub fn take_back(&mut self, number: u32) -> Result<(), Errno> {
+        if !self.features.notices { return Err(Errno::NoSys); }
+        let mut t = Vec::from(number.to_le_bytes());
+        t.push(0);
+        service(sysabi::SURF_NOTIFY_ACT, self.surface, &t).map(|_| ())
     }
     /// Puts text on the clipboard (only while the window has the keyboard focus).
     pub fn copy(&mut self, text: &str) -> Result<(), Errno> {
@@ -644,6 +680,7 @@ pub fn run<A: App>(app: &mut A) -> i32 {
                     app.resized(own, w, h);
                     continue;
                 }
+                Event::Notice { number, button } => { let mut c = cx!(); app.notice(&mut c, number, button); after!(c); continue; }
                 // Chosen in menus that have changed since, or behind a file dialog.
                 Event::BarMenu { of, .. } if of != bar.1 || parked.is_some() => continue,
                 _ => {}

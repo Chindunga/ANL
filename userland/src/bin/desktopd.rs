@@ -105,6 +105,27 @@ fn main() -> i32 {
     unsafe { core::arch::asm!("mov rsp, {0}", "call {1}", "ud2", in(reg) top, in(reg) run as extern "C" fn() -> !, options(noreturn)) }
 }
 
+/// The sound of a notification, while it is played: the stream, and when it is given up at the latest.
+struct Bell(Option<(sound::Stream, u64)>);
+impl Bell {
+    /// Two notes, low before high.
+    const NOTES: [appkit::sound::Note; 2] = [appkit::sound::Note { at_ms: 0, hz: 784 }, appkit::sound::Note { at_ms: 110, hz: 1175 }];
+    /// (Made at the first one; a machine without a sound card needs no memory for it.)
+    fn ring(&mut self) {
+        self.0 = None;
+        let Ok(mut s) = sound::Stream::open(soundipc::PLAIN) else { return };
+        // It fits in the stream as a whole. Half as loud as an app's own.
+        let frames: Vec<i16> = appkit::sound::bells(&Self::NOTES).into_iter().map(|v| v / 2).collect();
+        s.write(&frames);
+        s.play(true);
+        self.0 = Some((s, uptime_ms() + 4000));
+    }
+    fn go_on(&mut self) {
+        if self.0.as_ref().is_some_and(|(s, t)| s.here() == Some(false) || s.clock().0 >= s.written() || uptime_ms() >= *t) { self.0 = None; }
+    }
+    fn wait_ms(&self) -> u64 { if self.0.is_some() { 200 } else { 1000 } }
+}
+
 extern "C" fn run() -> ! {
     while wait_kernel(1000) != ipc::MSG_HELLO {}
     let ctl_bytes = (core::mem::size_of::<Ctl>() + 4095) & !4095;
@@ -128,9 +149,10 @@ extern "C" fn run() -> ! {
     let mut desk: Option<Desktop> = None;
     let mut pic: Vec<u32> = Vec::new();
     let mut seen = 0u32;
+    let mut bell = Bell(None);
     loop {
         let seq = get!(cmd_seq);
-        if seq == seen { wait_kernel(1000); continue; }
+        if seq == seen { wait_kernel(bell.wait_ms()); bell.go_on(); continue; }
         fence(Ordering::SeqCst);
         let n = (get!(cmd_len) as usize).min(ipc::CMD_MAX);
         let bytes = unsafe { core::slice::from_raw_parts(cmd as *const u8, n) }.to_vec();
@@ -189,5 +211,8 @@ extern "C" fn run() -> ! {
         seen = seq;
         put!(done_seq, seq);
         ring_kernel();
+        // (After the answer: what is on the screen does not wait for it.)
+        if desk.as_mut().is_some_and(|d| d.take_ring()) { bell.ring(); }
+        bell.go_on();
     }
 }

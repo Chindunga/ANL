@@ -37,8 +37,9 @@ pub const MAGIC: u32 = 0x4B53_4544; // "DESK"
 /// `Key::Stroke`: what a key with Super or Alt does is the desktop's to say, not the kernel's. 20: the
 /// provider's `opener` (the app that opens a kind of file). 21: `FilesChanged`, and the provider's `watch_files` (what
 /// Files shows, so that it is told of changes). 22: `MediaCtl::Seek`, and the length of what plays in `Media`. 23: `Machine` (the
-/// volume and the battery), `Key::Volume` and `Key::Play`, and the provider's `set_volume`.
-pub const VERSION: u32 = 23;
+/// volume and the battery), `Key::Volume` and `Key::Play`, and the provider's `set_volume`. 24: buttons on
+/// notifications (`Effect::Notify`), and `SurfaceNotifyAct` (ABI 1.39).
+pub const VERSION: u32 = 24;
 /// Messages from the kernel (the first byte; sender pid 0).
 pub const MSG_HELLO: u8 = 1;
 pub const MSG_WAKE: u8 = 2;

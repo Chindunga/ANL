@@ -2,6 +2,7 @@
 //! services have for the screen arrives as [`Word`]s (`passes`).
 use super::*;
 use crate::proc::sysabi::usb::Motion;
+use aurora_gfx::provider::{Act, Effect};
 
 pub(crate) struct UsbInput { keys: Vec<aurora_gfx::Key>, motion: Vec<Motion> }
 
@@ -339,16 +340,18 @@ impl Desk {
             soundport::poll(con.s.host.hw.hda.as_mut(), con.s.me.uid);
             printport::poll();
             if stop::notice_waits() && !self.screen.locked() {
-                if let Some((title, text)) = stop::notice() {
+                if let Some((title, text, report)) = stop::notice() {
                     klog!("[info] stop: {} was told of the restart", con.s.me.name);
-                    let r = self.screen.shell_effects(alloc::vec![aurora_gfx::provider::Effect::Notify(title, text, true)], con);
+                    // (Only an administrator can read the report.)
+                    let acts = if con.s.me.admin { alloc::vec![Act::Open(report)] } else { Vec::new() };
+                    let r = self.screen.shell_effects(alloc::vec![Effect::Notify(title, text, true, acts)], con);
                     self.bump(r);
                 }
             }
             if rootfs::news_waits() && !self.screen.locked() && con.s.me.admin {
                 for (title, text) in rootfs::news(&mut con.s) {
                     klog!("[info] aurafs: the administrator was told of damage on the system disk");
-                    let r = self.screen.shell_effects(alloc::vec![aurora_gfx::provider::Effect::Notify(title, text, true)], con);
+                    let r = self.screen.shell_effects(alloc::vec![Effect::Notify(title, text, true, alloc::vec![Act::Open(String::from(aush::mended::LOG))])], con);
                     self.bump(r);
                 }
             }
@@ -362,13 +365,13 @@ impl Desk {
                     _ if e.ok => e.name,
                     _ => format!("{}: {}", e.name, e.how),
                 };
-                let note = aurora_gfx::provider::Effect::Notify(String::from(if e.ok { "Printed" } else { "Not printed" }), text, warn);
+                let note = Effect::Notify(String::from(if e.ok { "Printed" } else { "Not printed" }), text, warn, if e.ok { Vec::new() } else { alloc::vec![Act::Printers] });
                 let r = self.screen.shell_effects(alloc::vec![note], con);
                 self.bump(r);
             }
             // They wait until somebody has signed in, so that they are seen.
             for (title, text, warn) in if self.screen.locked() { Vec::new() } else { updateport::take_notes() } {
-                let note = aurora_gfx::provider::Effect::Notify(title, text, warn);
+                let note = Effect::Notify(title, text, warn, alloc::vec![Act::Software]);
                 let r = self.screen.shell_effects(alloc::vec![note], con);
                 self.bump(r);
             }

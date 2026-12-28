@@ -55,25 +55,39 @@ pub fn speaker(cv: &mut Canvas, cx: f32, cy: f32, s: f32, v: Volume, c: Color, a
     }
 }
 
-const PANEL: (f32, f32) = (280.0, 94.0);
+const PANEL: (f32, f32) = (280.0, 130.0);
 /// Its shadow: how far below it, and how soft.
 const SHADOW: (f32, f32) = (12.0, 28.0);
 pub fn panel_rect(w: f32) -> Rect { Rect::new(w - PANEL.0 - 8.0, BAR_H + 6.0, PANEL.0, PANEL.1) }
 /// What the panel covers, shadow included (for damage).
 pub fn panel_extent(w: f32) -> Rect { panel_rect(w).with_shadow(SHADOW.0, SHADOW.1) }
 pub fn mute_rect(w: f32) -> Rect { let p = panel_rect(w); Rect::new(p.x + 12.0, p.y + 44.0, 36.0, 36.0) }
+/// Whether notifications make a sound: the last line of the panel.
+pub fn bell_rect(w: f32) -> Rect { let p = panel_rect(w); Rect::new(p.x + 12.0, p.y + 92.0, p.w - 24.0, 28.0) }
 /// The slider's line; presses count a little above and below it.
 fn line(w: f32) -> Rect { let p = panel_rect(w); Rect::new(p.x + 64.0, p.y + 60.0, p.w - 64.0 - 24.0, 4.0) }
 pub fn slider_rect(w: f32) -> Rect { let l = line(w); Rect::new(l.x - 10.0, l.y - 12.0, l.w + 20.0, l.h + 24.0) }
 /// The volume the pointer is at.
 pub fn at(w: f32, x: f32) -> u8 { let l = line(w); (((x - l.x) / l.w).clamp(0.0, 1.0) * 100.0 + 0.5) as u8 }
 
-pub fn panel(cv: &mut Canvas, f: &mut Fonts, v: Volume, on_mute: bool, accent: Color, w: f32) {
+/// What the keyboard is on in the panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Spot { #[default] Slider, Mute, Bell }
+
+pub fn panel(cv: &mut Canvas, f: &mut Fonts, v: Volume, at: Spot, bell: bool, accent: Color, w: f32) {
+    let on_mute = at == Spot::Mute;
     let p = panel_rect(w);
     cv.shadow(p.x, p.y + SHADOW.0, p.w, p.h, 16.0, SHADOW.1, BLACK, 0.45);
     cv.fill_rrect(p.x, p.y, p.w, p.h, 16.0, GLASS_TINT, 0.95);
     cv.stroke_rrect(p.x, p.y, p.w, p.h, 16.0, 1.0, WHITE, 0.14);
     f.draw(cv, Face::Semibold, T_TITLE, p.x + 16.0, p.y + 30.0, tr("Volume"), ON_GLASS, 1.0, 0.0);
+    let b = bell_rect(w);
+    let words = f.fit(Face::Regular, T_BODY, tr("Sound with notifications"), b.w - 56.0, "\u{2026}");
+    f.draw(cv, Face::Regular, T_BODY, b.x + 4.0, b.y + 19.0, &words, ON_GLASS, 0.9, 0.0);
+    let (sx, sy) = (b.x + b.w - 38.0, b.y + 5.0);
+    cv.fill_rrect(sx, sy, 34.0, 18.0, 9.0, if bell { accent } else { WHITE }, if bell { 0.95 } else { 0.22 });
+    cv.fill_circle(if bell { sx + 25.0 } else { sx + 9.0 }, sy + 9.0, 7.0, WHITE, 1.0);
+    if at == Spot::Bell { cv.stroke_rrect(b.x, b.y, b.w, b.h, 10.0, 1.5, accent, 0.9); }
     let m = mute_rect(w);
     let Some((n, muted)) = v else {
         speaker(cv, m.x + m.w * 0.5, m.y + m.h * 0.5, 18.0, v, ON_GLASS, 1.0);
@@ -91,7 +105,7 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, v: Volume, on_mute: bool, accent: C
     cv.fill_rrect(l.x, l.y, l.w, l.h, 2.0, WHITE, 0.22);
     if to > 0.0 { cv.fill_rrect(l.x, l.y, to, l.h, 2.0, accent, if muted { 0.35 } else { 1.0 }); }
     cv.fill_circle(l.x + to, l.y + 2.0, 8.0, WHITE, if muted { 0.55 } else { 1.0 });
-    if !on_mute { cv.stroke_circle(l.x + to, l.y + 2.0, 10.0, 1.5, accent, 0.9); }
+    if at == Spot::Slider { cv.stroke_circle(l.x + to, l.y + 2.0, 10.0, 1.5, accent, 0.9); }
 }
 
 /// The note when a key changed it: in the middle of the screen, and above everything on the sign-in screen (`locked`), where the

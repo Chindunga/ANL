@@ -14,6 +14,7 @@ pub fn known(key: &str, value: &str) -> bool {
         "accent" => value == "auto" || accent(value).is_some(),
         "keys" => crate::keys::Own::parse(value).is_some(),
         "volume" => crate::volume::parse(value).is_some(),
+        "bell" => matches!(value, "on" | "off"),
         "picture" => value.starts_with('/') && !value.contains(char::is_control),
         _ => false,
     }
@@ -157,7 +158,7 @@ impl Desktop {
             let folder = if p.list(&folder).is_ok() { folder } else { self.home.clone() };
             self.navigate(&folder, p);
             self.ensure_open(App::Files, p);
-            self.notify("Choose a picture", "Right-click it and choose Use as Wallpaper.", false);
+            self.hint("Choose a picture", "Right-click it and choose Use as Wallpaper.");
         } else if self.wall_kind != OWN_WALL {
             let path = self.settings.look.own.clone();
             self.own_wall(&path, p);
@@ -222,6 +223,7 @@ impl Desktop {
             "picture" => self.settings.look.own.clone(),
             "keys" => self.own_keys.text(),
             "volume" => self.volume_now(),
+            "bell" => String::from(if self.bell_on() { "on" } else { "off" }),
             _ if self.wall_kind == OWN_WALL && self.own_shown != self.settings.look.own => String::new(),
             _ => wallpaper_name(self.wall_kind),
         }
@@ -233,6 +235,7 @@ impl Desktop {
         match key {
             "keys" => self.set_own_keys(value),
             "volume" => self.volume_kept(value, p),
+            "bell" => self.bell_kept(value == "on"),
             "mode" => { self.set_theme(value == "dark"); self.mark(App::Settings); out.push(format!("{}appearance: {}", ok, value)); }
             "accent" => { self.set_look(self.settings.look.wall, accent(value)); out.push(format!("{}accent: {}", ok, value)); }
             // The next line says whether it is shown.

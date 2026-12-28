@@ -441,6 +441,8 @@ impl Desktop {
     /// All of it is over: how many failed.
     fn files_done(&mut self, p: &mut dyn Provider) -> usize {
         let Some(mut k) = self.files.work.take() else { return 0 };
+        // Where the first of them is now, wherever that was.
+        let now_at = k.done.first().map(|d| d.1.clone());
         self.files_did(k.what, core::mem::take(&mut k.done), k.turn);
         // What is in the folder that is open has changed, or how much is in one of those in it, or there is no such any more.
         let here = self.files.path.clone();
@@ -462,7 +464,9 @@ impl Desktop {
             self.notify(tr(words(k.what).2), &text, self.locked.is_none());
         } else if !k.stopping && (k.say || k.long && (self.locked.is_some() || self.keyboard_app() != Some(App::Files))) {
             let text = if k.all > 1 { tr("{} items").replace("{}", &format!("{}", k.all)) } else { k.name };
-            self.notify(tr(words(k.what).3), &text, false);
+            let gone = matches!(k.what, FileDo::Remove | FileDo::Trash);
+            let acts = now_at.filter(|_| !gone).map(Act::Show).into_iter().collect();
+            self.notify_with(tr(words(k.what).3), &text, false, acts);
         }
         n
     }

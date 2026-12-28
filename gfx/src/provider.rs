@@ -50,14 +50,39 @@ pub enum Effect {
     UserChanged,
     /// Show the sign-in screen.
     Lock,
-    /// A toast: (title, body, warning?).
-    Notify(String, String, bool),
+    /// A notification: (title, body, warning?, what can be done about it).
+    Notify(String, String, bool, Vec<Act>),
     /// Appearance (`theme`): `mode`, `accent`, `wallpaper` or `picture`, and its value (`desktop::look`).
     Look(String, String),
     /// A visual effect (`shadows`, `blur`, `animations`, `all`) on or off.
     Visual(String, bool),
     /// An accessibility or language setting (`a11y`, `locale`, `keyboard`): key and value.
     Access(String, String),
+}
+
+/// A button of a notification, and what it does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// Starts the program again that stopped.
+    Reopen(String),
+    /// Opens a file, a folder or an app.
+    Open(String),
+    /// Shows a file or a folder in the one it is in.
+    Show(String),
+    /// A part of the system: the printers' settings, the programs there are, or what is new for them.
+    Printers,
+    Software,
+    /// Tells the program of window `id`, in its own word.
+    Tell { id: u32, number: u32, button: u8, label: String },
+}
+impl Act {
+    pub fn label(&self) -> &str {
+        use crate::theme::tr;
+        match self {
+            Act::Reopen(_) => tr("Reopen"), Act::Open(_) => tr("Open"), Act::Show(_) => tr("Show in Files"),
+            Act::Printers => tr("Printers"), Act::Software => tr("Software"), Act::Tell { label, .. } => label,
+        }
+    }
 }
 
 #[derive(Default)]

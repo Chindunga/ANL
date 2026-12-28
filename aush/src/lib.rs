@@ -2007,7 +2007,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         if e.contains("refused") {
                             // Say why: unsigned, altered, or revoked (a program, a package version or its developer).
                             let why = if e.contains("revoked") { "is revoked" } else if e.contains("invalid") { "was altered after signing" } else { "is not signed by the AuroraOS build key" };
-                            r.effects.push(Effect::Notify(String::from("Untrusted program blocked"), format!("{} {}", prog, why), true));
+                            r.effects.push(Effect::Notify(String::from("Untrusted program blocked"), format!("{} {}", prog, why), true, Vec::new()));
                         }
                         r.lines.push(err(name, e));
                     }
