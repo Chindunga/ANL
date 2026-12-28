@@ -50,6 +50,9 @@ jobs:
       - name: Check host fixture tools
         run: python3 scripts/qemu-test.py --check-host-tools
 
+      - name: Test host fixture validation
+        run: python3 scripts/test-qemu-host-fixtures.py
+
       # Ubuntu 24.04's QEMU 8.2 cannot resume from S3 with its firmware; the suites run on QEMU 11.2.0, built once
       # and cached (scripts/build-qemu.sh).
       - name: Cache QEMU build
