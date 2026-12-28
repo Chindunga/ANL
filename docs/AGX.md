@@ -276,3 +276,32 @@ tests written/run, verification result, assumptions and remaining defects.
 - Local verification: `cargo +nightly-2026-12-20 test -p aurora-gfx -p appkit`
   passed, including both new blit tests. QEMU and hardware results for
   this change are not yet established.
+
+### QEMU workflow continuity — b6a89dd
+
+- Changed QEMU per-ref concurrency to cancel-in-progress: false so newer
+  pushes do not interrupt active runs. Pending runs can still be superseded.
+- Skip the aggregate Result step on cancellation; genuine suite failures
+  remain failures. No test coverage was removed.
+- Workflow 52231598339 was observed in progress before texture development.
+  Confirmation of completion and cancellation-policy effectiveness is pending.
+
+### Scaled software texture sampling — f23a16a
+
+- Added SoftwareQueue::sample_image, reusing ImagePool::blit_views to
+  validate live same-pool non-aliasing handles and ShaderRead/ColorAttachment
+  states. Both source and destination areas must fit before reserving a serial.
+- Nearest-neighbor pixel-center mapping supports scaling in both directions,
+  with u128 arithmetic to avoid intermediate overflow. RGBA8/BGRA8 conversion
+  preserves straight alpha. TextureBlend supports replacement and source-over
+  with global opacity.
+- Consolidated solid-fill and texture source-over arithmetic in blend_pixel.
+  Retained the fast existing one-to-one blit path and its exact-copy semantics.
+- Regression test covers upscaling, channel order, alpha composition,
+  out-of-bounds rejection, unchanged surrounding pixels and completion serials.
+  Test written; compilation and execution of this revision are unconfirmed.
+- Limitations: CPU-only, nearest-neighbor filtering, no programmable shader,
+  no GPU synchronization, no live compositor integration. Blending occurs
+  in encoded byte space, not linear-light color space.
+- Next: bilinear filtering with premultiplied-alpha interpolation, explicit
+  color-space contracts, and integration with layer composition after tests.
