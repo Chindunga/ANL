@@ -804,3 +804,40 @@ fn tree_traversal_bounds_depth_and_never_normalizes_child() {
     let long = format!("/{}", "x".repeat(TREE_PATH_MAX));
     assert_eq!(tree_child(&long, "x"), Err(FsError::TooLarge));
 }
+
+/// Foreign file lengths are u64 values read from disk metadata (e.g. exFAT and NTFS).
+/// Merely statting a file must not panic or silently wrap when rounding to blocks.
+struct ForeignSize(u64);
+impl Volume for ForeignSize {
+    fn fs_name(&self) -> &'static str { "exFAT" }
+    fn label(&self) -> String { "Huge".into() }
+    fn serial(&self) -> u32 { 0xb10c }
+    fn capacity(&self) -> (u64, u64) { (1 << 20, 0) }
+    fn list(&mut self, _: &str) -> Result<Vec<Entry>> { Ok(Vec::new()) }
+    fn stat(&mut self, _: &str) -> Result<Entry> {
+        Ok(Entry { name: "file".into(), dir: false, size: self.0, mtime: 0 })
+    }
+    fn read(&mut self, _: &str) -> Result<Vec<u8>> { Err(FsError::TooLarge) }
+    fn write(&mut self, _: &str, _: &[u8], _: bool) -> Result<()> { Err(FsError::Denied) }
+    fn make_dir(&mut self, _: &str) -> Result<()> { Err(FsError::Denied) }
+    fn remove(&mut self, _: &str) -> Result<()> { Err(FsError::Denied) }
+    fn rename(&mut self, _: &str, _: &str) -> Result<()> { Err(FsError::Denied) }
+    fn sync(&mut self) -> Result<()> { Ok(()) }
+}
+
+#[test]
+fn foreign_stat_block_rounding_does_not_overflow() {
+    let mut v = vfs_with_stick();
+    for (size, blocks) in [
+        (0, 0), (1, 1), (4095, 1), (4096, 1), (4097, 2),
+        (u64::MAX - 4095, (1u64 << 52) - 1),
+        (u64::MAX - 4094, 1u64 << 52),
+        (u64::MAX, 1u64 << 52),
+    ] {
+        let mount = v.mount(Box::new(ForeignSize(size)), "huge0", true, Access::Everyone);
+        let path = format!("/media/{mount}/file");
+        let st = v.stat(&ALICE, &path).unwrap();
+        assert_eq!((st.size, st.blocks), (size, blocks), "{size}");
+        v.eject(&ADMIN, &mount).unwrap();
+    }
+}
