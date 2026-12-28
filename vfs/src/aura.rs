@@ -126,7 +126,10 @@ impl<S: Sectors + Clone + 'static> Volume for AuraVol<S> {
     fn sync(&mut self) -> Result<()> { self.fs.sync() }
     fn check(&mut self) -> Result<Vec<String>> { Ok(self.fs.check()?.errors) }
     fn trim(&mut self) -> Result<(u64, u64)> { self.fs.trim_free(&Cred::KERNEL) }
-    fn repair(&mut self) -> Result<Vec<String>> { self.fs.repair(&Cred::KERNEL) }
+    fn repair(&mut self) -> Result<Vec<String>> {
+        if self.fs.held().0 != 0 { return Err(FsError::Busy); }
+        self.fs.repair(&Cred::KERNEL)
+    }
     fn maintain(&mut self) -> bool {
         match self.fde() { Some(f) if f.info().rekey.is_some() => { let _ = f.rekey_step(REKEY_STEP); true } _ => false }
     }

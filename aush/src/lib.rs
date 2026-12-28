@@ -2220,7 +2220,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     Err(FsError::Unsupported) => out.push(format!("{}{}: this format has a check but no repair", style::DIM, what)),
                     Err(e) => out.push(err(name, &format!("{}: {}", what, e.as_str()))),
                 };
-                let mut res = self.fs.root.repair(&c);
+                let mut res = self.fs.repair_root(&c);
                 // What was done names other people's files: all of it is kept where only the administrator reads it.
                 if let Ok(lines) = &mut res {
                     let when = format!("{}  check repair", self.host.clock_text());
@@ -2239,10 +2239,14 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 report(out, String::from("/"), res);
                 if full { out.push(format!("  all of it is in {}", mended::LOG)); }
                 if restart { out.push(String::from("  files of the system are among them: restart the computer, which writes those anew")); }
-                for m in self.fs.mounts.iter_mut() {
+                for i in 0..self.fs.mounts.len() {
                     // One that is only read because it is damaged is what this is for.
-                    let (read, what) = (m.read_only(), format!("{} ({})", m.point(), m.vol.fs_name()));
-                    let res = if m.ro { continue } else { m.vol.repair() };
+                    let (read, what, mount) = {
+                        let m = &self.fs.mounts[i];
+                        if m.ro { continue; }
+                        (m.read_only(), format!("{} ({})", m.point(), m.vol.fs_name()), m.name.clone())
+                    };
+                    let res = self.fs.repair_mount(&c, &mount);
                     if read && matches!(res, Err(FsError::ReadOnly | FsError::Unsupported)) { continue; }
                     report(out, what, res);
                 }

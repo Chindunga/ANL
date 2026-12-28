@@ -251,7 +251,7 @@ impl PageCache for TestCache {
     fn holds(&self, path: &str) -> bool { self.0.lock().unwrap().contains_key(path) }
     fn holds_tree(&self, path: &str) -> bool {
         let under = format!("{}/", path);
-        self.0.lock().unwrap().keys().any(|k| k == path || k.starts_with(&under))
+        self.0.lock().unwrap().keys().any(|k| k == path || (path == "/" && k.starts_with('/')) || k.starts_with(&under))
     }
     fn read(&self, path: &str) -> Result<Option<Vec<u8>>> { Ok(self.0.lock().unwrap().get(path).cloned()) }
     fn wrote(&self, path: &str, data: &[u8], append: bool) {
@@ -283,6 +283,24 @@ fn page_cache_hook_sees_reads_and_writes() {
     assert!(pc.read("/home/alice/diary.txt").unwrap().is_none());
     v.remove(&ALICE, "/home/alice/old.txt").unwrap();
     assert_eq!(*pc.1.lock().unwrap(), ["/home/alice/diary.txt", "/home/alice/old.txt", "/home/alice/old.txt"]);
+}
+
+#[test]
+fn online_repair_refuses_live_or_pending_file_state() {
+    let mut v = vfs_with_stick();
+    let root_path = "/home/alice/diary.txt";
+    let root_mapping = v.bind_writeback(&ALICE, root_path).unwrap();
+    assert_eq!(v.repair_root(&ADMIN), Err(FsError::Busy));
+    drop(root_mapping);
+    let held = v.hold(&ALICE, root_path).unwrap();
+    assert_eq!(v.repair_root(&ADMIN), Err(FsError::Busy));
+    v.release(held);
+    let pc: &'static TestCache = Box::leak(Box::new(TestCache(Default::default(), Default::default())));
+    v.cache = Some(pc);
+    pc.0.lock().unwrap().insert(String::from("/media/stick/dirty.txt"), b"not yet persistent".to_vec());
+    assert_eq!(v.repair_mount(&ADMIN, "stick"), Err(FsError::Busy));
+    assert_eq!(v.repair_root(&ADMIN), Err(FsError::Busy));
+    assert_eq!(v.repair_mount(&ALICE, "stick"), Err(FsError::Denied));
 }
 
 #[test]

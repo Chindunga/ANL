@@ -90,3 +90,7 @@ Speech protocol 2 validates fixed disjoint buffers and page-aligned PCM cursors;
 ### Native mount incarnation binding
 
 Explicit mapped writeback on native mounted AuraFS now binds the mount generation, inode and creation timestamp (rather than the mount generation alone). A mismatch or missing path revokes the existing binding. Native mapping support is a capability implemented by the native backend, not a filesystem-name string. Encrypted-native regression coverage exercises replacement inside a mount without relying on the VFS invalidation hook; foreign shared/explicit mappings remain deliberately unsupported.
+
+### Online repair barrier
+
+`check repair` now enters the VFS repair barrier instead of reaching directly into filesystem backends. A live binding, shared cache/pending entry, or a native held file blocks repair; the root conservatively checks the whole visible tree. Damaged read-only volumes can still be repaired, except mounts explicitly marked read-only by policy. Host tests cover explicit bindings, held files and pending cache state. Offline repair remains available for an unmounted system image.

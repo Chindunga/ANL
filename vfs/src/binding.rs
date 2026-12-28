@@ -25,7 +25,7 @@ impl MappingBinding {
 pub(crate) struct Bindings(Vec<Weak<Entry>>);
 
 fn under(name: &str, path: &str) -> bool {
-    name == path || name.strip_prefix(path).is_some_and(|tail| tail.starts_with('/'))
+    name == path || (path == "/" && name.starts_with('/')) || name.strip_prefix(path).is_some_and(|tail| tail.starts_with('/'))
 }
 
 impl Bindings {
@@ -74,6 +74,7 @@ mod tests {
         let a = r.get("/home/a/file", Origin::Root(2, 100)).unwrap();
         let b = r.get("/home/a/file", Origin::Root(2, 100)).unwrap();
         let other = r.get("/home/ab/file", Origin::Root(3, 100)).unwrap();
+        assert!(r.holds_tree("/"));
         r.invalidate("/home/a");
         assert!(!a.live() && !b.live());
         assert!(other.live());

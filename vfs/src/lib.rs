@@ -558,6 +558,28 @@ impl<D: BlockDevice> Vfs<D> {
         self.bindings.holds_tree(path) || self.cache.is_some_and(|pc| pc.holds_tree(path))
     }
 
+    /// Online repair can replace inodes and rebuild allocators. Do not run it
+    /// while mapped, dirty or held file data might refer to the old metadata.
+    /// A root repair conservatively requires no outstanding mapping anywhere
+    /// in the visible tree, including mounted volumes.
+    pub fn repair_root(&mut self, c: &Cred) -> Result<Vec<String>> {
+        if !c.admin { return Err(FsError::Denied); }
+        if self.mapped_tree("/") || self.root.held().0 != 0 { return Err(FsError::Busy); }
+        self.root.repair(c)
+    }
+
+    /// Repair of a single mounted volume does not affect unrelated mounts.
+    /// A volume read-only because of damage may be repaired; an explicitly
+    /// read-only mount remains read-only.
+    pub fn repair_mount(&mut self, c: &Cred, name: &str) -> Result<Vec<String>> {
+        if !c.admin { return Err(FsError::Denied); }
+        let i = self.find_mount(name).ok_or(FsError::NotFound)?;
+        if self.mounts[i].ro { return Err(FsError::ReadOnly); }
+        let point = self.mounts[i].point();
+        if self.mapped_tree(&point) { return Err(FsError::Busy); }
+        self.mounts[i].vol.repair()
+    }
+
     /// Runs background work of mounted volumes (key rotations). True while some is left.
     pub fn maintain(&mut self) -> bool {
         let mut more = false;
