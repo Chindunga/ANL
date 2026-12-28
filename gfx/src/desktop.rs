@@ -268,6 +268,9 @@ struct Client { slot: u8, id: u32, title: String, w: usize, h: usize, px: Vec<u3
     asked: Option<(usize, usize, u64)>,
     /// Sizes it was asked for before that, while the person went on making the window larger or smaller: it may still answer them.
     overdue: Vec<(usize, usize)>,
+    /// The last of them if the window did not wait any longer: what it was to be, and where it is since then. A slow program's
+    /// answer still puts it there.
+    late: Option<((usize, usize), Rect, Option<(Rect, place::Spot)>, Rect)>,
     /// Its own menus for the bar (`SURF_MENUS`), and how often they changed.
     menus: Vec<crate::progmenu::ProgMenu>,
     menus_n: u32 }
@@ -1292,7 +1295,7 @@ impl Desktop {
         let title = clean_title(title);
         let px = alloc::vec![0x00F4_F4F4u32; w * h];
         let addr = px.as_ptr() as u64;
-        self.clients.push(Client { slot, id, title: title.clone(), w, h, px, commits: 0, access: Vec::new(), limits: None, asked: None, overdue: Vec::new(), menus: Vec::new(), menus_n: 0 });
+        self.clients.push(Client { slot, id, title: title.clone(), w, h, px, commits: 0, access: Vec::new(), limits: None, asked: None, overdue: Vec::new(), late: None, menus: Vec::new(), menus_n: 0 });
         let app = App::Client(slot);
         let r = self.default_rect(app);
         let before = self.wins.iter().rposition(|w| !w.min);
@@ -1331,6 +1334,7 @@ impl Desktop {
         let old = c.overdue.iter().position(|&s| s == (w, h));
         if let Some(k) = old { c.overdue.drain(..=k); if let Some(a) = &mut c.asked { a.2 = self.now; } }
         let asked = old.is_some() || c.asked.take().is_some_and(|(aw, ah, _)| (aw, ah) == (w, h));
+        let late = c.late.take().filter(|l| l.0 == (w, h));
         c.w = w; c.h = h;
         c.px = px;
         let (addr, slot, title) = (c.px.as_ptr() as u64, c.slot, c.title.clone());
@@ -1344,8 +1348,11 @@ impl Desktop {
         if let Some(i) = self.idx(app) {
             let before = self.win_extent(i);
             let r = self.wins[i].r;
-            self.wins[i].r = Rect::new(r.x, r.y, w as f32, h as f32 + TITLE_H).snap();
-            self.wins[i].placed = None;
+            (self.wins[i].r, self.wins[i].placed) = match late {
+                // The answer to what the person wanted, after all. If they moved it since, it stays where it is.
+                Some((_, there, placed, back)) if back == r => (there, placed),
+                _ => (Rect::new(r.x, r.y, w as f32, h as f32 + TITLE_H).snap(), None),
+            };
             // The old and the new extent are damaged; the body is drawn again at its new size.
             self.dirty_region(before);
             self.dirty_region(self.win_extent(i));
@@ -1397,7 +1404,7 @@ impl Desktop {
         let now = self.now;
         let Some(c) = self.clients.iter_mut().find(|c| c.slot == slot) else { return };
         if c.asked.is_some() || (w, h) == (c.w, c.h) { return; }
-        c.asked = Some((w, h, now));
+        (c.asked, c.late) = (Some((w, h, now)), None);
         self.surface_events.push((c.id, SURF_EV_SIZE, (w | h << 16) as i32, 0));
     }
 
@@ -1422,8 +1429,10 @@ impl Desktop {
             self.trace.push(format!("wm: app window {} stays {}x{} (its program took no other size)", slot, w, h));
             let before = self.win_extent(i);
             let r = self.wins[i].r;
-            self.wins[i].r = Rect::new(r.x, r.y, w as f32, h as f32 + TITLE_H).snap();
-            self.wins[i].placed = None;
+            let back = Rect::new(r.x, r.y, w as f32, h as f32 + TITLE_H).snap();
+            self.wins[i].r = back;
+            let placed = self.wins[i].placed.take();
+            if let Some(c) = self.clients.iter_mut().find(|c| c.slot == slot) { c.late = Some((a, r, placed, back)); }
             self.wins[i].dirty = true;
             self.dirty_region(before);
             self.dirty_region(self.win_extent(i));

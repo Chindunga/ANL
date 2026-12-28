@@ -104,6 +104,41 @@ fn a_slow_programs_late_answers_do_not_move_its_window() {
 }
 
 #[test]
+fn an_answer_after_the_window_gave_up_still_puts_it_there() {
+    let p = &mut System;
+    let mut d = desktop();
+    d.surface_new(7, 300, 200, "Letter").expect("a window");
+    d.surface_limits(7, (200, 100), (1000, 500));
+    d.tick(1_000, p);
+    let was = d.wins.last().unwrap().r;
+    // It fills the desktop; its program is busy for longer than the window waits.
+    d.handle(Event::Key(Key::MaximizeWindow), p);
+    let there = d.wins.last().unwrap().r;
+    assert_eq!(asked(&mut d), [(1000, 500)]);
+    d.tick(2_000, p);
+    assert_eq!(inside(&d), (300, 200));
+    d.surface_resize(7, 1000, 500);
+    assert_eq!((d.wins.last().unwrap().r, asked(&mut d)), (there, vec![]));
+    // So it can go back to where it was.
+    d.handle(Event::Key(Key::MaximizeWindow), p);
+    assert_eq!((d.wins.last().unwrap().r, asked(&mut d)), (was, vec![(300, 200)]));
+    d.surface_resize(7, 300, 200);
+    // Moved meanwhile, it stays where the person put it, and is as large as its program made it.
+    d.handle(Event::Key(Key::MaximizeWindow), p);
+    d.tick(3_000, p);
+    let r = d.wins.last().unwrap().r;
+    point(&mut d, r.x + 120.0, r.y + 12.0);
+    d.handle(Event::Button(true), p);
+    point(&mut d, r.x + 90.0, r.y + 42.0);
+    d.handle(Event::Button(false), p);
+    let r = d.wins.last().unwrap().r;
+    d.surface_resize(7, 1000, 500);
+    let now = d.wins.last().unwrap().r;
+    assert_eq!(((now.x, now.y), inside(&d)), ((r.x, r.y), (1000, 500)));
+    assert!(d.wins.last().unwrap().placed.is_none());
+}
+
+#[test]
 fn a_programs_window_takes_other_titles() {
     let mut d = desktop();
     d.surface_new(7, 300, 200, "Letter").expect("a window");
