@@ -167,11 +167,15 @@ pub mod commands {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Error { Limit, InvalidRect, Allocation }
     pub const MAX_COMMANDS: usize = 16384;
-    pub struct Encoder { commands: Vec<Command> }
-    pub struct CommandBuffer { commands: Vec<Command> }
+    struct Recorded { command: Command, opacity: u8 }
+    pub struct Encoder { commands: Vec<Recorded> }
+    pub struct CommandBuffer { commands: Vec<Recorded> }
     impl Encoder {
         pub fn new() -> Self { Self { commands: Vec::new() } }
         pub fn record(&mut self, c: Command) -> Result<(), Error> {
+            self.record_with_opacity(c, u8::MAX)
+        }
+        pub(super) fn record_with_opacity(&mut self, c: Command, opacity: u8) -> Result<(), Error> {
             if self.commands.len() >= MAX_COMMANDS { return Err(Error::Limit); }
             if let Command::Rect { x, y, w, h, .. } = c {
                 if w <= 0 || h <= 0 || x.checked_add(w).is_none() || y.checked_add(h).is_none() {
@@ -179,7 +183,7 @@ pub mod commands {
                 }
             }
             self.commands.try_reserve(1).map_err(|_| Error::Allocation)?;
-            self.commands.push(c);
+            self.commands.push(Recorded { command: c, opacity });
             Ok(())
         }
         pub fn finish(self) -> CommandBuffer { CommandBuffer { commands: self.commands } }
@@ -192,14 +196,16 @@ pub mod commands {
             let width = target.w.min(i32::MAX as usize) as i32;
             let height = target.h.min(i32::MAX as usize) as i32;
             for c in &self.commands {
-                match *c {
+                match c.command {
                     Command::Clear(color) => target.fill_rect(0, 0, width, height, color, 1.0),
                     Command::Rect { x, y, w, h, color } => {
                         let l = x.max(0).min(width);
                         let t = y.max(0).min(height);
                         let r = (x + w).max(0).min(width);
                         let b = (y + h).max(0).min(height);
-                        if r > l && b > t { target.fill_rect(l, t, r-l, b-t, color, 1.0); }
+                        if r > l && b > t {
+                            target.fill_rect(l, t, r-l, b-t, color, f32::from(c.opacity) / 255.0);
+                        }
                     }
                 }
             }
@@ -248,6 +254,17 @@ pub mod render {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Load { Preserve, Clear(Color) }
 
+    /// Immutable blend state for a solid fill onto an opaque CPU Canvas.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SolidPipeline { opacity: u8 }
+
+    impl SolidPipeline {
+        pub const OPAQUE: Self = Self { opacity: u8::MAX };
+
+        /// Alpha ranges from fully transparent (0) to opaque (255).
+        pub const fn source_over(alpha: u8) -> Self { Self { opacity: alpha } }
+    }
+
     pub struct PassEncoder { area: Area, encoder: Encoder }
     pub struct Pass { area: Area, buffer: CommandBuffer }
 
@@ -262,7 +279,14 @@ pub mod render {
 
         /// Record a solid rectangle in target coordinates.
         pub fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) -> Result<(), commands::Error> {
-            self.encoder.record(Command::Rect { x, y, w, h, color })
+            self.draw_rect(SolidPipeline::OPAQUE, (x, y, w, h), color)
+        }
+
+        /// Draw with a snapshot of the pipeline's blend state. Rectangle coordinates
+        /// are (x, y, width, height) in the target.
+        pub fn draw_rect(&mut self, pipeline: SolidPipeline, rect: (i32, i32, i32, i32), color: Color) -> Result<(), commands::Error> {
+            let (x, y, w, h) = rect;
+            self.encoder.record_with_opacity(Command::Rect { x, y, w, h, color }, pipeline.opacity)
         }
 
         pub fn finish(self) -> Pass { Pass { area: self.area, buffer: self.encoder.finish() } }
@@ -299,6 +323,20 @@ pub mod render {
             }
             assert_eq!(canvas.clip(), original_clip);
             assert_eq!(queue.completed(), 1);
+        }
+
+        #[test]
+        fn solid_pipelines_blend_in_order_and_keep_legacy_fills_opaque() {
+            let mut canvas = Canvas::new(4, 1, 0x143250);
+            let mut queue = SoftwareQueue::default();
+            let mut pass = PassEncoder::begin(Area::new(0, 0, 3, 1).unwrap(), Load::Preserve).unwrap();
+            // Same pass with opaque, translucent and zero-opacity state.
+            pass.rect(0, 0, 1, 1, 0x001400).unwrap();
+            pass.draw_rect(SolidPipeline::source_over(128), (0, 0, 4, 1), 0x641400).unwrap();
+            pass.draw_rect(SolidPipeline::source_over(0), (0, 0, 2, 1), 0xffffff).unwrap();
+            pass.rect(2, 0, 2, 1, 0x112233).unwrap();
+            assert_eq!(queue.submit_pass(&pass.finish(), &mut canvas), Ok(1));
+            assert_eq!(canvas.px, [0x321400, 0x3c2328, 0x112233, 0x143250]);
         }
 
         #[test]

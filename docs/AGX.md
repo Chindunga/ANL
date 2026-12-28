@@ -213,3 +213,22 @@ tests written/run, verification result, assumptions and remaining defects.
   passed, including all three new pass tests. The existing AGX header also
   passed C11 and C++11 syntax checks with warnings treated as errors.
   The new pass has not yet been verified in QEMU or on physical hardware.
+
+### Solid-fill software pipeline state
+
+- On GPT checkpoint 45a3cff, [host and UEFI compilation checks](https://github.com/Chindunga/ANL/actions/runs/52204824331)
+  and [QEMU smoke](https://github.com/Chindunga/ANL/actions/runs/52204824339)
+  passed. The full Main suite was skipped. This is integration evidence,
+  not a hardware test or evidence of exercising every render-pass path.
+- The CPU Canvas pass now accepts immutable `render::SolidPipeline` state.
+  `OPAQUE` replaces covered RGB pixels and `source_over(alpha)` blends
+  solid RGB into the existing opaque target. The command buffer snapshots
+  opacity per draw, preserving order and sharing the existing rectangle
+  validation, command limit and damage clipping. Legacy fills and clears
+  remain opaque; no C ABI or hardware capability changes.
+- A regression checks overlapping and clipped draws, intermediate alpha,
+  zero alpha and legacy opaque fills. Image attachments and shader state are
+  still out of scope; the next step is validated image-pool color attachments.
+- Local verification: `cargo +nightly-2026-12-20 test -p aurora-gfx -p appkit`
+  passed, including the new solid-fill conformance test. The new pipeline
+  has not yet been verified in QEMU or on physical hardware.
