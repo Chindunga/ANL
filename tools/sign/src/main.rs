@@ -7,6 +7,7 @@
 //! `<key-dir>/signing.pub` for the kernel to embed. Each program is written
 //! to `<out-dir>/<name>` with the `AURASIG1` trailer appended.
 use aurora_crypto::sign;
+mod starts;
 use std::{fs, io::{self, Read, Write}, path::Path, process::exit};
 
 fn load_or_create_key(path: &Path) -> io::Result<[u8; 32]> {
@@ -66,6 +67,7 @@ fn main() {
             let manifest = fs::read_to_string(m).unwrap_or_else(|e| { eprintln!("aurora-sign: {}: {}", m, e); exit(1) });
             let elf = fs::read(e).unwrap_or_else(|x| { eprintln!("aurora-sign: {}: {}", e, x); exit(1) });
             let parsed = apppkg::parse_manifest(manifest.as_bytes()).unwrap_or_else(|e| { eprintln!("aurora-sign: {}: {}", m, e); exit(1) });
+            if let Err(why) = starts::check(&elf, apppkg::size::PAGES) { eprintln!("aurora-sign: {}: the kernel would not start it: {}", e, why); exit(1) }
             let body = apppkg::build(&manifest, &elf).unwrap_or_else(|e| { eprintln!("aurora-sign: {}", e); exit(1) });
             let signed = sign::sign_program(&seed, &parsed.name, &body);
             assert!(apppkg::open(&pk, &signed).is_ok());
@@ -80,6 +82,7 @@ fn main() {
         if let Some(n) = apppkg::size::pages(&body).filter(|n| *n > most) { eprintln!("aurora-sign: {}: too large: it takes {} pages of memory to start, and may take {}", p, n, most); exit(1) }
         // (A driver's package has a few lines before the program.)
         let start = body.windows(5).position(|w| w == b"\x7fELF\x02").unwrap_or(body.len());
+        if start < body.len() { if let Err(why) = starts::check(&body[start..], most) { eprintln!("aurora-sign: {}: the kernel would not start it: {}", p, why); exit(1) } }
         let body = [&body[..start], &apppkg::size::trimmed(&body[start..])[..]].concat();
         let signed = sign::sign_program(&seed, &name, &body);
         assert!(matches!(sign::verify_program(&pk, &name, &signed).0, sign::Check::Valid));

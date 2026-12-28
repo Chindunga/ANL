@@ -23,6 +23,10 @@ pub struct Layout {
     pub max_bytes: u64,
 }
 
+/// The most relocations a program may have. (Each takes 24 bytes of its file. Tables of texts and of functions are what they are
+/// for: `pdfd`, which knows the characters of the world's fonts, has 20,000.)
+pub const RELOCATIONS_MAX: u64 = 48 * 1024;
+
 fn rd<T: Copy>(b: &[u8], o: usize) -> Option<T> {
     if o.checked_add(core::mem::size_of::<T>())? > b.len() { return None; }
     // SAFETY: inside `b` (just checked); `T` is an integer or a header of integers, for which any bytes are valid.
@@ -85,7 +89,8 @@ pub fn load(elf: &[u8], t: &mut dyn Target, l: &Layout) -> Result<u64, &'static 
             o += 16;
         }
         if rela != 0 {
-            if relasz % 24 != 0 || relasz > 24 * 8192 { return Err("invalid relocation table size"); }
+            if relasz % 24 != 0 { return Err("invalid relocation table size"); }
+            if relasz > 24 * RELOCATIONS_MAX { return Err("too many relocations"); }
             let end = rela.checked_add(relasz).ok_or("relocation address overflow")?;
             let file_off = segs[..nsegs].iter().find(|s| rela >= s.0 && end <= s.0 + s.2).map(|s| s.1 + (rela - s.0)).ok_or("relocations not in file")?;
             for k in 0..relasz / 24 {
