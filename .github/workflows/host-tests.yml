@@ -4,8 +4,8 @@ on:
   push:
     branches:
       - main
-      - "claude/**"
-      - "security/dma-*"
+      - claude
+      - GPT
   pull_request:
   workflow_dispatch:
 
@@ -14,7 +14,7 @@ permissions:
 
 concurrency:
   group: security-validation-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 # Pinned: nightly 2026-12-21 fails to build compiler_builtins with -Zsanitizer=kcfi
 # ("symbol '__cfi_' is already defined"). Move the pin forward once a newer nightly builds.
@@ -40,7 +40,7 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
       - name: Run host test suite
-        run: cargo test
+        run: cargo test --locked
       # The apps built with the SDK alone: what they work out, tested here (Python's zipfile judges the archives).
       - name: Run the tests of the apps
         run: cargo test --locked --manifest-path apps/Cargo.toml
@@ -74,7 +74,7 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
       - name: Clippy (correctness and suspicious lints are errors)
-        run: cargo clippy --workspace --exclude aurora-kernel -- -A clippy::all -D clippy::correctness -D clippy::suspicious
+        run: cargo clippy --locked --workspace --exclude aurora-kernel -- -A clippy::all -D clippy::correctness -D clippy::suspicious
       # The ring-3 programs (drivers, daemons, apps) build for their own target; mediad and desktopd for the SSE one.
       - name: Clippy on the ring-3 programs
         working-directory: userland
