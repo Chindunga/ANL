@@ -14,7 +14,7 @@ permissions:
 
 concurrency:
   group: security-validation-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 # Pinned: nightly 2026-12-21 fails to build compiler_builtins with -Zsanitizer=kcfi
 # ("symbol '__cfi_' is already defined"). Move the pin forward once a newer nightly builds.

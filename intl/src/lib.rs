@@ -112,11 +112,15 @@ impl Locale {
     }
 
     /// A fixed-point number: `value / 10^places` with `places` decimals.
+    /// Precision is capped at 19, the maximum decimal width of an i64 magnitude.
     pub fn fixed(&self, value: i64, places: u32) -> String {
+        let places = places.min(19);
         if places == 0 { return self.int(value); }
-        let p = 10i64.pow(places.min(9));
-        let whole = self.int((value / p).abs());
-        let frac = self.digits(&format!("{:0w$}", (value % p).unsigned_abs(), w = places as usize));
+        let p = 10u64.pow(places);
+        let magnitude = value.unsigned_abs();
+        // At least one decimal place ensures the whole part fits in i64.
+        let whole = self.int((magnitude / p) as i64);
+        let frac = self.digits(&format!("{:0w$}", magnitude % p, w = places as usize));
         format!("{}{}{}{}", if value < 0 { "-" } else { "" }, whole, self.decimal, frac)
     }
 
