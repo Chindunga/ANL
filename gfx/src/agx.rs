@@ -172,6 +172,14 @@ impl SoftwareQueue {
     /// Sample with explicit filtering. Bilinear interpolation is alpha-weighted
     /// to prevent hidden RGB in transparent pixels from producing color fringes.
     pub fn sample_image_filtered(&mut self, pool: &mut resources::ImagePool, source: resources::ImageHandle, target: resources::ImageHandle, src: render::Area, dst: render::Area, blend: render::TextureBlend, filter: render::Filter) -> Result<u64, SubmitError> {
+        self.sample_image_with_options(pool, source, target, src, dst, render::SamplingOptions { blend, filter, color_space: render::ColorSpace::Encoded })
+    }
+
+    /// Explicit color-space policy for software texture operations.
+    /// Srgb assumes both source and destination RGB bytes use the sRGB transfer
+    /// function; alpha remains linear. No profile conversion is performed.
+    pub fn sample_image_with_options(&mut self, pool: &mut resources::ImagePool, source: resources::ImageHandle, target: resources::ImageHandle, src: render::Area, dst: render::Area, options: render::SamplingOptions) -> Result<u64, SubmitError> {
+        let render::SamplingOptions { blend, filter, color_space } = options;
         let views = pool.blit_views(source, target).map_err(SubmitError::ImageTarget)?;
         let (sl, st, sr, sb) = src.bounds();
         let (dl, dt, dr, db) = dst.bounds();
@@ -194,7 +202,7 @@ impl SoftwareQueue {
                 let to = y * dst_stride + x * 4;
                 let mut pixel = match filter {
                     render::Filter::Nearest => [views.source[from], views.source[from+1], views.source[from+2], views.source[from+3]],
-                    render::Filter::Linear => render::linear_sample(views.source, src_stride, (sl, st, sr, sb), (x-dl, y-dt), (dw, dh)),
+                    render::Filter::Linear => render::filtered_sample(views.source, src_stride, (sl, st, sr, sb), (x-dl, y-dt), (dw, dh), color_space),
                 };
                 if swizzle { pixel.swap(0, 2); }
                 let out = &mut views.target[to..to+4];
@@ -202,7 +210,7 @@ impl SoftwareQueue {
                     render::TextureBlend::Replace => out.copy_from_slice(&pixel),
                     render::TextureBlend::SourceOver(opacity) => {
                         let alpha = ((u32::from(pixel[3]) * u32::from(opacity) + 127) / 255) as u8;
-                        render::blend_pixel(out, [pixel[0], pixel[1], pixel[2]], alpha);
+                        render::blend_pixel_space(out, [pixel[0], pixel[1], pixel[2]], alpha, color_space);
                     }
                 }
             }
@@ -363,6 +371,46 @@ pub mod render {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Filter { Nearest, Linear }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ColorSpace { Encoded, Srgb }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SamplingOptions {
+        pub blend: TextureBlend,
+        pub filter: Filter,
+        pub color_space: ColorSpace,
+    }
+
+    // sRGB transfer curve, quantized once to 16-bit linear light.
+    const SRGB_TO_LINEAR: [u16; 256] = [
+        0, 20, 40, 60, 80, 99, 119, 139, 159, 179, 199, 219, 241, 264, 288, 313, 340, 367, 396, 427, 458, 491, 526, 562, 599, 637, 677, 718, 761, 805, 851, 898, 947, 997, 1048, 1101, 1156, 1212, 1270, 1330, 1391, 1453, 1517, 1583, 1651, 1720, 1790, 1863, 1937, 2013, 2090, 2170, 2250, 2333, 2418, 2504, 2592, 2681, 2773, 2866, 2961, 3058, 3157, 3258, 3360, 3464, 3570, 3678, 3788, 3900, 4014, 4129, 4247, 4366, 4488, 4611, 4736, 4864, 4993, 5124, 5257, 5392, 5530, 5669, 5810, 5953, 6099, 6246, 6395, 6547, 6700, 6856, 7014, 7174, 7335, 7500, 7666, 7834, 8004, 8177, 8352, 8528, 8708, 8889, 9072, 9258, 9445, 9635, 9828, 10022, 10219, 10417, 10619, 10822, 11028, 11235, 11446, 11658, 11873, 12090, 12309, 12530, 12754, 12980, 13209, 13440, 13673, 13909, 14146, 14387, 14629, 14874, 15122, 15371, 15623, 15878, 16135, 16394, 16656, 16920, 17187, 17456, 17727, 18001, 18277, 18556, 18837, 19121, 19407, 19696, 19987, 20281, 20577, 20876, 21177, 21481, 21787, 22096, 22407, 22721, 23038, 23357, 23678, 24002, 24329, 24658, 24990, 25325, 25662, 26001, 26344, 26688, 27036, 27386, 27739, 28094, 28452, 28813, 29176, 29542, 29911, 30282, 30656, 31033, 31412, 31794, 32179, 32567, 32957, 33350, 33745, 34143, 34544, 34948, 35355, 35764, 36176, 36591, 37008, 37429, 37852, 38278, 38706, 39138, 39572, 40009, 40449, 40891, 41337, 41785, 42236, 42690, 43147, 43606, 44069, 44534, 45002, 45473, 45947, 46423, 46903, 47385, 47871, 48359, 48850, 49344, 49841, 50341, 50844, 51349, 51858, 52369, 52884, 53401, 53921, 54445, 54971, 55500, 56032, 56567, 57105, 57646, 58190, 58737, 59287, 59840, 60396, 60955, 61517, 62082, 62650, 63221, 63795, 64372, 64952, 65535
+    ];
+
+    fn decode_channel(value: u8, space: ColorSpace) -> u64 {
+        match space {
+            ColorSpace::Encoded => u64::from(value),
+            ColorSpace::Srgb => u64::from(SRGB_TO_LINEAR[value as usize]),
+        }
+    }
+
+    fn encode_channel(value: u64, space: ColorSpace) -> u8 {
+        match space {
+            ColorSpace::Encoded => value as u8,
+            ColorSpace::Srgb => {
+                let value = value.min(65535) as u16;
+                match SRGB_TO_LINEAR.binary_search(&value) {
+                    Ok(i) => i as u8,
+                    Err(i) => {
+                        if i == 0 { return 0; }
+                        if i == 256 { return 255; }
+                        if value - SRGB_TO_LINEAR[i-1] <= SRGB_TO_LINEAR[i] - value { (i-1) as u8 } else { i as u8 }
+                    }
+                }
+            }
+        }
+    }
+
+
     // Fixed-point texel-center mapping with clamp-to-source-area edges.
     // The 16-bit fraction and u64 weights make interpolation deterministic.
     fn axis_sample(index: usize, output: u64, input: usize) -> (usize, usize, u64) {
@@ -372,7 +420,12 @@ pub mod render {
         (first, (first + 1).min(input - 1), (clamped % 65536) as u64)
     }
 
+    #[cfg(test)]
     pub(super) fn linear_sample(bytes: &[u8], stride: usize, bounds: (usize, usize, usize, usize), pos: (usize, usize), size: (u64, u64)) -> [u8; 4] {
+        filtered_sample(bytes, stride, bounds, pos, size, ColorSpace::Encoded)
+    }
+
+    pub(super) fn filtered_sample(bytes: &[u8], stride: usize, bounds: (usize, usize, usize, usize), pos: (usize, usize), size: (u64, u64), space: ColorSpace) -> [u8; 4] {
         let (l,t,r,b) = bounds;
         let (x0,x1,fx) = axis_sample(pos.0, size.0, r-l);
         let (y0,y1,fy) = axis_sample(pos.1, size.1, b-t);
@@ -385,16 +438,20 @@ pub mod render {
             let offset = (t+y)*stride+(l+x)*4;
             let aw = u64::from(bytes[offset+3])*weights[i];
             alpha += aw;
-            for c in 0..3 { colors[c] += u64::from(bytes[offset+c])*aw; }
+            for c in 0..3 { colors[c] += decode_channel(bytes[offset+c], space)*aw; }
         }
         let a = ((alpha + (1u64<<31)) >> 32) as u8;
         if a == 0 { return [0;4]; }
-        [((colors[0]+alpha/2)/alpha) as u8, ((colors[1]+alpha/2)/alpha) as u8, ((colors[2]+alpha/2)/alpha) as u8, a]
+        [encode_channel((colors[0]+alpha/2)/alpha, space), encode_channel((colors[1]+alpha/2)/alpha, space), encode_channel((colors[2]+alpha/2)/alpha, space), a]
     }
 
 
     /// Straight-alpha source-over for both solid and sampled pixels.
     pub(super) fn blend_pixel(pixel: &mut [u8], rgb: [u8; 3], alpha: u8) {
+        blend_pixel_space(pixel, rgb, alpha, ColorSpace::Encoded);
+    }
+
+    pub(super) fn blend_pixel_space(pixel: &mut [u8], rgb: [u8; 3], alpha: u8, space: ColorSpace) {
         if alpha == 0 { return; }
         if alpha == u8::MAX {
             pixel.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
@@ -404,7 +461,7 @@ pub mod render {
         let dst = u32::from(pixel[3]) * (255 - u32::from(alpha));
         let weight = src + dst;
         for c in 0..3 {
-            pixel[c] = ((u32::from(rgb[c]) * src + u32::from(pixel[c]) * dst + weight / 2) / weight) as u8;
+            pixel[c] = encode_channel((decode_channel(rgb[c], space) * u64::from(src) + decode_channel(pixel[c], space) * u64::from(dst) + u64::from(weight / 2)) / u64::from(weight), space);
         }
         pixel[3] = ((weight + 127) / 255) as u8;
     }
@@ -561,6 +618,21 @@ pub mod render {
                 pool.barrier(source, ImageBarrier { before: ImageState::ShaderRead, after: ImageState::TransferSrc }).unwrap();
                 assert_eq!(pool.bytes(source).unwrap(), input);
             }
+        }
+
+        #[test]
+        fn srgb_linear_light_roundtrip_and_midpoint() {
+            for value in 0..=255u8 {
+                assert_eq!(encode_channel(decode_channel(value, ColorSpace::Srgb), ColorSpace::Srgb), value);
+            }
+            let pixels = [0,0,0,255,255,255,255,255];
+            assert_eq!(filtered_sample(&pixels,8,(0,0,2,1),(0,0),(1,1),ColorSpace::Srgb), [188,188,188,255]);
+            let mut black = [0,0,0,255];
+            blend_pixel_space(&mut black, [255;3], 128, ColorSpace::Srgb);
+            assert_eq!(black, [188,188,188,255]);
+            let mut transparent = [0,0,255,0];
+            blend_pixel_space(&mut transparent,[255,0,0],128,ColorSpace::Srgb);
+            assert_eq!(transparent,[255,0,0,128]);
         }
 
         #[test]
