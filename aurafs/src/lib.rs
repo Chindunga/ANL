@@ -1799,6 +1799,12 @@ impl<D: BlockDevice> AuraFs<D> {
         });
         Ok((name, pino, sphere))
     }
+    /// Check the exact destination directory/ACL/name rules for creating a
+    /// new entry without reserving an inode or changing filesystem state.
+    pub fn may_create(&mut self, c: &Cred, path: &str) -> Result<()> {
+        self.place_for(c, path, None).map(|_| ())
+    }
+
     /// `ino`: the number it gets, a free one.
     fn create_as(&mut self, c: &Cred, path: &str, kind: NodeKind, owner: u32, sphere: Option<Sphere>, ino: Option<u32>) -> Result<u32> {
         let (name, pino, sphere) = self.place_for(c, path, sphere)?;

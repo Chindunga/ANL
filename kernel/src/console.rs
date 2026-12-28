@@ -160,7 +160,21 @@ impl Provider for Console {
     fn pkg_history(&mut self) -> Vec<String> { self.s.software_history() }
     fn update_note(&mut self) -> Option<aurora_gfx::provider::UpdateNote> { self.s.update_note() }
     fn updates_check(&mut self) -> Result<(), String> { updateport::check() }
-    fn backup(&mut self, args: &str) -> Vec<String> { self.s.backup_view(args) }
+    fn backup(&mut self, args: &str) -> Vec<String> {
+        let words: Vec<&str> = args.split_whitespace().collect();
+        if let Some(path) = self.s.restore_lock_scope(&words) {
+            if self.locks.write_tree_blocked(&path, 0).is_some() {
+                return alloc::vec![format!("{}backup: a file in the restore destination is locked by another program", aurora_gfx::provider::style::ERR)];
+            }
+        }
+        // GUI backups have no user PID whose exclusive lock to exempt.
+        if words.as_slice() == ["now"] && self.s.cred().admin {
+            if let Some(why) = self.s.backup_write_blocked(&words, &mut |p| self.locks.write_blocked(p, 0).map(|h| format!("{} is locked by process {}", p, h))) {
+                return alloc::vec![format!("{}backup: {}", aurora_gfx::provider::style::ERR, why)];
+            }
+        }
+        self.s.backup_view(args)
+    }
     fn file_do(&mut self, what: aurora_gfx::provider::FileDo, path: &str, to: &str) -> Result<bool, String> {
         // Desktop actions have the session's DAC/MAC rights, but do not
         // own any user process's locks (including the shell's locks).

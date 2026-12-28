@@ -109,3 +109,21 @@ after that deadline. Initial locks check MAC clearance and queued grants check e
 path limits, current DAC, clearance and app permissions. Unlocking one's own exact-path lock remains
 available after read permission is narrowed. Added host and QEMU regressions for the additional
 conditions. Fresh verification is required.
+
+### Backup, restore and maintenance boundaries
+
+The backup setup/configuration, manual and scheduled backup, restore, online repair, salvage and
+checksum-upgrade write paths now respect exclusive locks at first entry and, where sliced, before
+each later mutation. Desktop/scheduled work uses no user lock ownership. Backup jobs use the whole
+named destination mount and configuration record for checks, postponing scheduled starts on
+conflict. Restore checks the intended native subtree; a new lock or an intervening native
+volume revision discards unpublished work without deleting an unproved partial pathname.
+Salvage and checksum upgrade also validate the non-reused native revision before publishing
+a staged inode. Recursive ownership, label and inherited access changes check affected trees. Native restore now validates
+the requesting user’s destination creation permissions, rejects protected /System and mounted /media
+paths, and refuses existing directories instead of changing their attributes.
+The coarse revision checks may stop work on unrelated filesystem edits; retry after inspecting
+retained files. Added host regressions for backup postponement, mid-job locks, restore replacement
+and cancel, salvage ABA, and checksum upgrade concurrent mutation. Direct kernel/system writers,
+hardware aliases and out-of-band modifications still need separate policy work. These changes
+require a new verification run.

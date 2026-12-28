@@ -10,15 +10,26 @@ pub struct Salvage {
     fill: u8,
     /// The least that can be told apart: what one block holds.
     unit: u64,
+    // Inode number and timestamps are not unique across unlink/reuse or
+    // same-second changes. Only this mounted volume revision proves continuity.
+    revision: (u64, u64),
     pub size: u64,
     /// How many bytes were lost, so far.
     pub lost: u64,
+}
+
+impl Salvage {
+    /// Whether the mounted volume has not changed since the preceding slice.
+    pub fn revision_matches<D: BlockDevice>(&self, fs: &AuraFs<D>) -> bool {
+        fs.move_revision() == Some(self.revision)
+    }
 }
 
 impl<D: BlockDevice> AuraFs<D> {
     /// Begins with the file at `path`: whoever may write to it. Its date stays, as nobody changed it. `Unsupported`: a
     /// file sealed as one, which is lost as one.
     pub fn salvage(&mut self, c: &Cred, path: &str, fill: u8) -> Result<Salvage> {
+        if self.move_revision().is_none() { return Err(FsError::Busy); }
         let ino = self.resolve(c, path)?;
         let n = self.inode(ino)?;
         if n.kind == NodeKind::Dir { return Err(FsError::IsDir); }
@@ -29,15 +40,32 @@ impl<D: BlockDevice> AuraFs<D> {
             Ok(f) => {
                 let to = self.next_id();
                 self.fresh.insert(to, f);
+                let Some(revision) = self.move_revision() else {
+                    self.release(from);
+                    self.abandon(to);
+                    return Err(FsError::Busy);
+                };
                 let unit = if n.flags & F_COMPRESSED != 0 { BLOCK } else if n.flags & F_ENCRYPTED != 0 { sealed::BODY } else if n.flags & F_CHECKED != 0 { checked::BODY } else { BLOCK };
-                Ok(Salvage { from, to, at: 0, fill, unit: unit as u64, size, lost: 0 })
+                Ok(Salvage { from, to, at: 0, fill, unit: unit as u64, revision, size, lost: 0 })
             }
             Err(e) => { self.release(from); Err(e) }
         }
     }
     /// Goes on with it; true when it is done. A file that is not damaged stays as it is.
     pub fn salvage_step(&mut self, s: &mut Salvage) -> Result<bool> {
-        let r = self.salvage_part(s);
+        if !s.revision_matches(self) {
+            self.salvage_stop(s);
+            return Err(FsError::Busy);
+        }
+        let mut r = self.salvage_part(s);
+        // The staged blocks written by this own slice advance the revision.
+        // Never accept a missing or wrapped/unavailable revision as a proof.
+        if r == Ok(false) {
+            match self.move_revision() {
+                Some(revision) => s.revision = revision,
+                None => r = Err(FsError::Busy),
+            }
+        }
         if !matches!(r, Ok(false)) { self.salvage_stop(s); }
         r
     }

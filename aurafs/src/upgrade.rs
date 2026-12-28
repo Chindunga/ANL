@@ -12,6 +12,8 @@ use crate::*;
 pub struct Summing {
     next: u32,
     pub(crate) now: Option<(u32, u32, u64)>,
+    // Non-reused native volume revision after our preceding staging step.
+    revision: Option<(u64, u64)>,
     /// How many have them now, and how many could not: no room for a second version, or damaged.
     pub done: u32,
     pub left: u32,
@@ -43,10 +45,24 @@ impl<D: BlockDevice> AuraFs<D> {
 
     /// Gives files their sums, up to so much at a time; true when there are no more. What is in them now is taken for right.
     pub fn sum_step(&mut self, s: &mut Summing) -> Result<bool> {
-        if !self.sums_files() || self.io_failed { return Err(if self.io_failed { FsError::Io } else { FsError::Unsupported }); }
+        if !self.sums_files() || self.io_failed || self.move_revision().is_none() {
+            self.sum_stop(s);
+            return Err(if self.io_failed { FsError::Io } else if !self.sums_files() { FsError::Unsupported } else { FsError::Busy });
+        }
         if let Some((from, to, at)) = s.now.take() {
+            // An existing snapshot is not authority to overwrite that inode
+            // after a rename, removal, replacement or other intervening edit.
+            let expected = s.revision.take();
+            if expected.is_none() || self.move_revision() != expected {
+                self.release(from); self.abandon(to);
+                return Err(FsError::Busy);
+            }
             match self.sum_part(from, to, at) {
-                Ok(Some(at)) => s.now = Some((from, to, at)),
+                Ok(Some(at)) => {
+                    s.now = Some((from, to, at));
+                    s.revision = self.move_revision();
+                    if s.revision.is_none() { self.sum_stop(s); return Err(FsError::Busy); }
+                }
                 Ok(None) => { self.release(from); s.done += 1; }
                 Err(e) => { self.release(from); self.abandon(to); if e == FsError::Io { return Err(e); } s.left += 1; }
             }
@@ -61,13 +77,23 @@ impl<D: BlockDevice> AuraFs<D> {
                 match self.edit(|fs| fs.rewrite_all(ino, &n, &mut n.clone())) { Ok(()) => s.done += 1, Err(FsError::Io) if self.io_failed => return Err(FsError::Io), Err(_) => s.left += 1 }
                 return Ok(false);
             }
-            match self.sum_begin(ino, n) { Ok(x) => s.now = Some(x), Err(_) => s.left += 1 }
+            match self.sum_begin(ino, n) {
+                Ok(x) => {
+                    s.now = Some(x);
+                    s.revision = self.move_revision();
+                    if s.revision.is_none() { self.sum_stop(s); return Err(FsError::Busy); }
+                }
+                Err(_) => s.left += 1,
+            }
             return Ok(false);
         }
         Ok(true)
     }
     /// Lets go of the file it is at.
-    pub fn sum_stop(&mut self, s: &mut Summing) { if let Some((from, to, _)) = s.now.take() { self.release(from); self.abandon(to); } }
+    pub fn sum_stop(&mut self, s: &mut Summing) {
+        s.revision = None;
+        if let Some((from, to, _)) = s.now.take() { self.release(from); self.abandon(to); }
+    }
 
     fn sum_begin(&mut self, ino: u32, n: Inode) -> Result<(u32, u32, u64)> {
         let f = self.again(ino, &n)?;
@@ -85,5 +111,26 @@ impl<D: BlockDevice> AuraFs<D> {
         let r = self.take_over(f, &old);
         self.keep_again();
         r.map(|()| None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksum_upgrade_does_not_overwrite_intervening_changes() {
+        let mut fs = AuraFs::format_plain(RamDisk::new(4096), "old", 1, 1, Compression::None).unwrap();
+        fs.provision_file("/long", 0, Sphere::Public, NodeKind::File, &alloc::vec![7u8; PART * 4]).unwrap();
+        fs.upgrade(&Cred::KERNEL).unwrap();
+        let mut s = Summing::default();
+        assert_eq!(fs.sum_step(&mut s), Ok(false));
+        assert!(s.now.is_some());
+        assert_eq!(fs.sum_step(&mut s), Ok(false));
+        fs.write_file(&Cred::KERNEL, "/long", b"new contents", false).unwrap();
+        assert_eq!(fs.sum_step(&mut s), Err(FsError::Busy));
+        assert_eq!(fs.read_file(&Cred::KERNEL, "/long").unwrap(), b"new contents");
+        assert_eq!(fs.held(), (0, 0));
+        assert_eq!(fs.being_written(), 0);
     }
 }

@@ -128,7 +128,21 @@ request at a time, so no two operations interleave inside a file system. Between
   existing process-owned lock does not require continued file read access. Foreign mount-name domains
   are case-insensitive. If an unexpected exclusive conflict
   is detected during implicit writeback, the dirty copy is retained and shutdown/suspend may be refused.
-  Direct internal kernel/backup operations are not yet governed by this lock table.
+  Restore and salvage check exclusive locks before their first slice and again before later writes.
+  Restore without an explicit destination conservatively checks the source's parent, where the dated
+  destination is created. Restore and salvage also require continuity of AuraFS's non-reused
+  volume revision across each slice, including their own writes: an unrelated native edit can conservatively
+  interrupt the job. If a restore target becomes locked or the revision changes, unpublished staging is
+  discarded but a visible partial or replacement pathname is retained for inspection instead of being
+  removed or overwritten. Restore destinations must be on the system volume (not under /media), outside the sealed /System
+  tree and writable under the restoring caller’s current directory-creation permissions.
+  Manual, scheduled and desktop backups preflight the backup configuration and whole named destination mount,
+  including thinning, and recheck both during each slice. Scheduled work postpones while locked. A backup that
+  encounters a new lock after publishing a snapshot reports the retained snapshot. Recursive ownership and
+  inherited label/access changes check the affected subtree. Online repair and disk format upgrade check the
+  entire visible tree for conflicting locks, while checksum upgrade also checks mapped state and requires
+  non-reused revision continuity for each partially staged file. Unrelated edits may require retrying.
+  Other direct internal kernel writers are not yet governed by this lock table.
 - The shell, the file service and Find use the same `Vfs` object: there is no second copy of a file system that
   could go stale. Foreign volumes are opened by the one `fsd` process, which keeps their caches (the FAT, the exFAT
   bitmap) and writes them back on `sync`, eject and shutdown.

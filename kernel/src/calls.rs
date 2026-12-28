@@ -327,19 +327,41 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     if deny.is_none() {
         use aush::calls as k;
         let targets: &[&str] = match id {
-            k::PUT | k::ADD | k::DROP | k::NEW | k::SHARE | k::SEAL | k::TAG | k::ALLOW | k::SHRED => &args[..args.len().min(1)],
+            k::PUT | k::ADD | k::DROP | k::NEW | k::SHARE | k::SEAL | k::ALLOW | k::SHRED => &args[..args.len().min(1)],
+            k::OWNER | k::LABEL if args.len() >= 2 => &args[..1],
+            k::TAG if args.len() >= 3 => &args[..1],
             sysabi::CALL_OPEN if open_as(&args) == k::PUT => &args[..args.len().min(1)],
             k::MOVE => &args[..args.len().min(2)],
             k::DUP => args.get(1..2).unwrap_or(&[]),
             _ => &[],
         };
+        // These administrative operations can change many inodes or
+        // metadata across a volume, not just a named file.
+        if con.s.me.admin && ((id == k::CHECK && args.first() == Some(&"repair"))
+            || (id == k::DISK && args.first() == Some(&"upgrade"))) {
+            if let Some(holder) = con.locks.write_tree_blocked("/", req.pid) {
+                deny = Some(format!("a file is locked by process {}", holder));
+            }
+        }
+        // Salvage changes one native file; restore can create and modify
+        // an entire native tree, even during the synchronous first slice.
+        if id == k::CHECK && args.first() == Some(&"salvage") {
+            if let Some(p) = args.get(1).map(|p| con.s.abs(p)) {
+                if let Some(holder) = con.locks.write_blocked(&p, req.pid) { deny = Some(format!("{} is locked by process {}", p, holder)); }
+            }
+        }
+        if id == k::BACKUP {
+            if let Some(p) = con.s.restore_lock_scope(&args) {
+                if let Some(holder) = con.locks.write_tree_blocked(&p, req.pid) { deny = Some(format!("{} is locked by process {}", p, holder)); }
+            }
+        }
         for (i, a) in targets.iter().enumerate() {
             let p = con.s.abs(a);
             // The first slice runs synchronously, and a same-volume move may
             // rename a whole tree immediately. Check the named path and the
             // subtree at the effective destination if it is inside a folder.
             let mut holder = con.locks.write_blocked(&p, req.pid);
-            if holder.is_none() && matches!(id, k::MOVE | k::DUP | k::DROP) {
+            if holder.is_none() && matches!(id, k::MOVE | k::DUP | k::DROP | k::OWNER | k::LABEL | k::SHARE | k::SEAL | k::ALLOW) {
                 let mut tree = p.clone();
                 let destination = id == k::DUP || (id == k::MOVE && i == 1);
                 let c = con.s.cred();
@@ -349,6 +371,9 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
                 holder = con.locks.write_tree_blocked(&tree, req.pid);
             }
             if let Some(holder) = holder { deny = Some(format!("{} is locked by process {}", p, holder)); }
+        }
+        if deny.is_none() && id == k::BACKUP && con.s.cred().admin {
+            deny = con.s.backup_write_blocked(&args, &mut |p| con.locks.write_blocked(p, req.pid).map(|h| format!("{} is locked by process {}", p, h)));
         }
     }
     // A program's own log (`applog <text>`): the kernel names the log after the calling app, so an app cannot
@@ -590,7 +615,9 @@ impl Console {
         // cancellation cleanup must respect any retained destination locks.
         let done = s.jobs_pass_checked(&mut |job, path| {
             let pid = waits.iter().find(|w| w.job == job).map_or(0, |w| w.req.pid);
-            locks.write_blocked(path, pid).map(|p| format!("{} is locked by process {}; inspect any retained copies", path, p))
+            // A whole-volume maintenance job denotes its scope by "/".
+            let holder = if path == "/" { locks.write_tree_blocked(path, pid) } else { locks.write_blocked(path, pid) };
+            holder.map(|p| format!("{} is locked by process {}; inspect any retained copies", path, p))
         });
         for d in done {
             match self.job_waits.iter().position(|w| w.job == d.job) {

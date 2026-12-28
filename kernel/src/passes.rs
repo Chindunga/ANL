@@ -266,7 +266,10 @@ pub(crate) fn storage(con: &mut Console, w: &mut Watch, out: &mut Outbox) {
     // Scheduled backups: checked every ten seconds, begun when due and the disk is there.
     if t >= w.backup_at {
         w.backup_at = t + 1000;
-        if let Some(l) = con.s.backup_tick() { klog!("[ ok ] backup: {}", l); }
+        let locks = &con.locks;
+        if let Some(l) = con.s.backup_tick_checked(&mut |p| locks.write_blocked(p, 0).map(|h| format!("{} is locked by process {}", p, h))) {
+            klog!("[ ok ] backup: {}", l);
+        }
     }
 }
 
