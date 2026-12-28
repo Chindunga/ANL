@@ -75,3 +75,8 @@ The exact post framing and explicit terminal-state parser are covered by host un
 ### Accessibility transport follow-up
 
 Speech protocol 2 validates fixed disjoint buffers and page-aligned PCM cursors; the announcement metadata has a sequence counter. Failed sends do not replace the expected announcement. Invalid mappings end the daemon and audio underruns stop the card rather than looping the prior audio. The kernel and speech daemon are shipped together at this protocol version. Test coverage is transport arithmetic plus existing QEMU voice integration; physical audio codec tests are still required.
+
+### Clock transport follow-up
+
+- Time-service configuration generations reject stale network samples and wait reports; exact, daemon-bound manual requests expire after 30 seconds and are invalid when network time is enabled. Failed sends do not create manual authority. NTP validates turnaround and aggregate uncertainty and bounds consensus input. Matching kernel/daemon builds are required for the revised line protocol.
+- This is not NTS or a trusted-clock implementation. A hostile on-path server can still make internally consistent unsigned NTP replies. Physical RTC and clock rollback policies need separate validation.

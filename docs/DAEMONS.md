@@ -16,7 +16,15 @@ shared, duplicated, or held by the kernel. [ARCHITECTURE-MAP.md](ARCHITECTURE-MA
 Some daemons serve a domain the kernel exposes through a port: a control block in the daemon's memory that
 the kernel reads and writes (`pwrport.rs` for powerd, `drivers/stack.rs` for netd, `acpisvc.rs` for acpid, `speechport.rs` for speechd,
 `printport.rs` for printd). updaterd's (`updateport.rs`) also has a place for the file it hands over.
-timed has a port of messages and lines instead (`timeport.rs`): a time is all it says.
+timed has a port of messages and lines instead (`timeport.rs`): a time is all it says. A fresh configuration generation is
+included in the server request and in every sample or wait report, so a retry, disabled server, or
+superseded configuration cannot commit an old sample. Manual time is a one-shot exact boot-epoch
+request for that daemon, authorizing a result only for 30 seconds; network time must be off.
+The NTP parser rejects impossible server turnaround and samples whose full uncertainty exceeds
+1500 ms. This is **not authenticated time**: nonce matching and agreement of two samples from one
+server do not protect against an on-path adversary or malicious configured server. Large
+permitted clock steps are still audited; authenticated time and a trusted clock rollback policy
+remain open.
 They run under their own account and sandbox, which only the kernel can give. Under initd they start like
 this:
 

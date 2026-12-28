@@ -79,6 +79,7 @@ fn main() -> i32 {
     heap_init();
     let mut b = [0u8; 4 + s::MSG_MAX];
     let mut server = String::new();
+    let mut generation = 0u64;
     // When the server is asked next, when it was asked last, and what it said of the machine's start.
     let (mut due, mut last, mut start) = (0u64, None::<u64>, None::<u64>);
     let mut pace = Pace::new();
@@ -90,17 +91,21 @@ fn main() -> i32 {
             let Ok((0, n)) = msg_recv_wait(&mut b, wait) else { continue };
             let soon = last.map_or(0, |t| t + REST_MS);
             match &b[4..4 + n] {
-                [MSG_SERVER, name @ ..] => {
-                    let name = core::str::from_utf8(name).unwrap_or("");
-                    if name != server { server = String::from(name); pace = Pace::new(); start = None; due = 0; }
-                    else { due = soon; }
+                [MSG_SERVER, rest @ ..] if rest.len() >= 8 => {
+                    let gen = u64::from_le_bytes(rest[..8].try_into().unwrap());
+                    let name = core::str::from_utf8(&rest[8..]).unwrap_or("");
+                    if gen == 0 { continue; }
+                    if gen != generation || name != server {
+                        generation = gen;
+                        server = String::from(name); pace = Pace::new(); start = None; due = soon;
+                    } else { due = soon; }
                 }
                 // The machine's count stood still if it slept: nothing to judge the clock's pace by.
                 [MSG_ASK] => { due = due.min(soon); start = None; }
                 [MSG_SET, t @ ..] if t.len() == 16 => {
                     let n = |i: usize| t[i..i + 8].iter().rev().fold(0u64, |v, b| v << 8 | u64::from(*b));
                     // A person sets the clock to the second.
-                    if let Some(at) = n(0).checked_mul(1000).and_then(|ms| ms.checked_sub(n(8))) { Line::new().s(LINE_SET).u(at).s(" 1000 ").s(BY_HAND).say(); }
+                    if let Some(at) = n(0).checked_mul(1000).and_then(|ms| ms.checked_sub(n(8))) { Line::new().s(LINE_SET).u(0).s(" ").u(at).s(" 1000 ").s(BY_HAND).say(); }
                 }
                 _ => {}
             }
@@ -113,13 +118,13 @@ fn main() -> i32 {
         last = Some(now);
         let (wait, why) = match found {
             Ok(f) => {
-                Line::new().s(LINE_SET).u(f.start_ms).s(" ").u(f.error_ms).s(" ").s(&server).say();
+                Line::new().s(LINE_SET).u(generation).s(" ").u(f.start_ms).s(" ").u(f.error_ms).s(" ").s(&server).say();
                 let off = start.replace(f.start_ms).map(|was| was.abs_diff(f.start_ms));
                 (pace.found(off, any[0]), "")
             }
             Err(w) => (pace.failed(if let Why::Said(b) = &w { Some(*b) } else { None }, any[0]), w.text()),
         };
         due = now + wait;
-        Line::new().s(LINE_WAIT).u(wait).s(if why.is_empty() { "" } else { " " }).s(why).say();
+        Line::new().s(LINE_WAIT).u(generation).s(" ").u(wait).s(if why.is_empty() { "" } else { " " }).s(why).say();
     }
 }
