@@ -1,0 +1,30 @@
+[package]
+name = "aurora-pdf-interpret"
+version = "0.10.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+description = "hayro-interpret for AuroraOS: without the standard library, colour profiles by its own code (see UPSTREAM.md)"
+repository = "https://github.com/LaurenzV/hayro"
+
+[lib]
+name = "hayro_interpret"
+test = false
+doctest = false
+
+[features]
+embed-cmaps = ["hayro-cmap/embed-cmaps"]
+embed-fonts = ["hayro-font/embed-fonts"]
+
+[dependencies]
+bitflags = "2.10"
+hashbrown = { version = "0.17", default-features = false }
+hayro-cmap = { package = "aurora-pdf-cmap", path = "../hayro-cmap" }
+hayro-font = { package = "aurora-pdf-font", path = "../hayro-font" }
+hayro-postscript = { version = "=0.2.0", default-features = false }
+hayro-syntax = { version = "=0.10.0", default-features = false, features = ["images"] }
+kurbo = { version = "0.13", default-features = false, features = ["libm"] }
+libm = "0.2"
+rustc-hash = { version = "2", default-features = false }
+siphasher = { version = "1", default-features = false }
+smallvec = "1"
+spin = { version = "0.9", default-features = false, features = ["lazy"] }

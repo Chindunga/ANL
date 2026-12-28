@@ -4,7 +4,7 @@
 # shell lines from the tests. Run from the repository root after `scripts/build-media.sh`.
 set -euo pipefail
 C=fuzz/corpus; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/mixer $C/net $C/print $C/wifi $C/aml $C/stack $C/updates $C/certs $C/tls $C/picture $C/paper $C/zip
+mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/mixer $C/net $C/print $C/wifi $C/aml $C/stack $C/updates $C/certs $C/tls $C/picture $C/paper $C/pdf $C/zip
 sel() { { printf "\\x$(printf %02x "$1")"; cat "$2"; } > "$3"; }
 # File systems (first byte: 0 scan, 1 FAT12, 2 FAT16, 3 FAT32, 4 exFAT, 5 ext, 6 NTFS, 7 ISO, 8 AuraFS, 9 APFS).
 truncate -s 1M $T/f12; mkfs.fat -F 12 $T/f12 >/dev/null; MTOOLS_SKIP_CHECK=1 mmd -i $T/f12 ::/d; echo hi > $T/hi; MTOOLS_SKIP_CHECK=1 mcopy -i $T/f12 $T/hi ::/d/hi.txt
@@ -97,6 +97,16 @@ $F -f lavfi -i testsrc=s=32x32:r=5:d=0.6 -c:v libx264 -bsf:v h264_mp4toannexb -f
 $F -f lavfi -i testsrc=s=32x32:r=5:d=0.6 -c:v libx264 $T/a.mp4 2>/dev/null && { printf '\x00'; cat $T/a.mp4; } > $C/media/mp4 || true
 $F -f lavfi -i testsrc=s=64x64:r=5:d=0.6 -c:v libx265 -x265-params log-level=0 -f hevc $T/a.hevc 2>/dev/null && { printf '\x03'; cat $T/a.hevc; } > $C/media/hevc || true
 $F -f lavfi -i sine=d=0.3 -c:a aac $T/a.m4a 2>/dev/null && { printf '\x00'; cat $T/a.m4a; } > $C/media/m4a || true
+# PDF documents, whole; and what a page is made of: instructions, a colour profile, fonts, packed pictures.
+python3 scripts/testpdf.py $T
+{ printf '\x00\x02\x40\x00'; cat $T/test.pdf; } > $C/pdf/test; { printf '\x08\x00\x40\x00'; cat $T/locked.pdf; } > $C/pdf/locked; { printf '\x10\x00\x40\x00'; cat $T/torn.pdf; } > $C/pdf/torn
+printf '\x01\x00\x40\x00q .5 0 0 .5 20 20 cm 1 0 0 rg 0 0 100 50 re f 0 0 1 RG 4 w [9 3] 1 d 10 10 m 90 90 l 60 10 30 80 5 5 c S Q /G1 gs /S1 sh /X1 Do /P1 scn BT /F1 20 Tf 10 100 Td (Hello) Tj /F2 9 Tf 7 Tr (abc) Tj ET' > $C/pdf/ink
+printf '\x02\x00\x40\x00/Pattern cs /P1 scn 5 5 150 200 re f* q 30 0 0 40 50 60 cm /X2 Do Q BI /W 4 /H 2 /BPC 1 /CS /G ID \xa5\x5a EI 0 .2 .4 0 k 9 9 m 80 9 l 9 80 l h W n /G2 gs 0 0 200 300 re B' > $C/pdf/more
+{ printf '\x03\x00\x40\x02'; cat pdf/vendor/hayro-interpret/assets/CGATS001Compat-v2-micro.icc; } > $C/pdf/profile
+{ printf '\x04\x00\x40\x00'; head -c 60000 assets/fonts/Inter-Regular-sub.ttf; } > $C/pdf/truetype
+{ printf '\x04\x00\x40\x01'; cat pdf/vendor/hayro-font/assets/FoxitSymbol.pfb; } > $C/pdf/type1
+for f in pictures/tests/data/*.jpg; do { printf '\x05\x14\x0e\x10'; cat "$f"; } > $C/pdf/$(basename "$f"); done
+printf '\x05\x05\x05\x0b\x00\x10\x01\x80\x08\x00\x20\x01' > $C/pdf/fax
 # HEVC with as many of the coding tools as the encoder has, each in a few small pictures.
 h() { n=$1; pix=$2; shift 2; $F -f lavfi -i "testsrc2=s=$SIZE:r=10:d=0.8,noise=alls=12:allf=t" -pix_fmt "$pix" -c:v libx265 -preset "${PRE:-medium}" -x265-params "log-level=0:pools=none:frame-threads=1:$1" -f hevc $C/hevc/$n 2>/dev/null || true; }
 SIZE=64x64 h plain yuv420p crf=32

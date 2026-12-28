@@ -33,6 +33,7 @@ aurora-aac = { path = "../media/vendor/rusty_aac" }
 aurora-hevc = { path = "../media/vendor/rust_h265" }
 powercore = { package = "powerd", path = "../powerd" }
 pictures = { path = "../pictures" }
+pdf = { package = "aurora-pdf", path = "../pdf" }
 aurora-mixer = { path = "../mixer" }
 archive-logic = { path = "../apps/archive/logic" }
 # The version and features netd is built with (userland/Cargo.toml).
@@ -241,6 +242,13 @@ bench = false
 [[bin]]
 name = "tls"
 path = "fuzz_targets/tls.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pdf"
+path = "fuzz_targets/pdf.rs"
 test = false
 doc = false
 bench = false

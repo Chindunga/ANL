@@ -1,0 +1,9 @@
+[package]
+name = "aurora-pdf-view"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+description = "How a program shows a PDF document: pages one below the other, sizes, what is missing on the screen, selected text"
+
+[lib]
+name = "pdfview"

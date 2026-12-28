@@ -1,0 +1,18 @@
+[package]
+name = "aurora-pdf-cmap"
+version = "0.1.2"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+description = "hayro-cmap for AuroraOS: its tables without the standard library (see UPSTREAM.md)"
+repository = "https://github.com/LaurenzV/hayro"
+
+[lib]
+name = "hayro_cmap"
+doctest = false
+
+[features]
+default = []
+embed-cmaps = []
+
+[dependencies]
+hayro-postscript = { version = "0.2.0", default-features = false }

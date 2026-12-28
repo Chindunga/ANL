@@ -1,0 +1,27 @@
+[package]
+name = "aurora-pdf-font"
+version = "0.6.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+description = "hayro-font for AuroraOS: without the standard library (see UPSTREAM.md)"
+repository = "https://github.com/LaurenzV/hayro"
+
+[lib]
+name = "hayro_font"
+test = false
+doctest = false
+
+[features]
+embed-fonts = []
+
+[dependencies]
+bitflags = "2.10"
+hashbrown = { version = "0.17", default-features = false }
+hayro-cmap = { package = "aurora-pdf-cmap", path = "../hayro-cmap" }
+hayro-syntax = { version = "=0.10.0", default-features = false }
+kurbo = { version = "0.13", default-features = false, features = ["libm"] }
+libm = "0.2"
+phf = { version = "0.13.1", default-features = false, features = ["macros"] }
+rustc-hash = { version = "2", default-features = false }
+siphasher = { version = "1", default-features = false }
+skrifa = { version = "0.50", default-features = false, features = ["libm", "type1"] }

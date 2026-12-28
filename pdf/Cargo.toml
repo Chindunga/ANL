@@ -1,0 +1,22 @@
+[package]
+name = "aurora-pdf"
+version = "1.0.0"
+edition = "2021"
+description = "PDF documents: pages as pictures, their words and where they are (docs/adr/0014-pdf-documents.md)"
+
+[lib]
+name = "pdf"
+
+[features]
+# The 14 fonts every reader must have (240 KB), and the tables for documents in Chinese, Japanese and Korean (250 KB).
+default = ["fonts", "cmaps"]
+fonts = ["hayro-interpret/embed-fonts"]
+cmaps = ["hayro-interpret/embed-cmaps"]
+
+[dependencies]
+hashbrown = { version = "0.17", default-features = false }
+hayro-interpret = { package = "aurora-pdf-interpret", path = "vendor/hayro-interpret" }
+hayro-syntax = { version = "=0.10.0", default-features = false, features = ["images"] }
+kurbo = { version = "0.13", default-features = false, features = ["libm"] }
+libm = "0.2"
+rustc-hash = { version = "2", default-features = false }
