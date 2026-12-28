@@ -43,9 +43,12 @@ jobs:
 
       - name: Install image tools and QEMU build dependencies
         run: |
-          bash scripts/ci-packages.sh dosfstools mtools fdisk ovmf swtpm sbsigntool python3-pil python3-cryptography imagemagick \
+          bash scripts/ci-packages.sh dosfstools mtools fdisk e2fsprogs ntfs-3g exfatprogs xorriso ffmpeg ovmf swtpm sbsigntool python3-pil python3-cryptography imagemagick \
             ninja-build libglib2.0-dev libpixman-1-dev libslirp-dev libfdt-dev zlib1g-dev flex bison python3-venv pkg-config \
             libvirglrenderer-dev libepoxy-dev libgbm-dev libegl-dev libdrm-dev libgl1-mesa-dri libegl-mesa0
+
+      - name: Check host fixture tools
+        run: python3 scripts/qemu-test.py --check-host-tools
 
       # Ubuntu 24.04's QEMU 8.2 cannot resume from S3 with its firmware; the suites run on QEMU 11.2.0, built once
       # and cached (scripts/build-qemu.sh).
