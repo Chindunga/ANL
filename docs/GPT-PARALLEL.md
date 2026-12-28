@@ -9,10 +9,22 @@ Do not rewrite, force-push, or reset this branch: each development stream must p
 - **Cross-cutting interfaces:** read the current branch head and reconcile any overlapping edits before publishing.
   Use an expected-head lease and a non-force fast-forward. If the head has moved, inspect the diff and rebuild the
   commit on the new head; never revert another stream to recover the lease.
-- **Verification snapshots:** rapid integration pushes can cancel shared-branch Actions jobs. The
-  `GPT-verify/security` branch is a CI snapshot of an actual integrated GPT commit, not an alternate
-  development history. Advance it only after its previous run finishes; do not modify or merge from this ref.
-  The shared GPT branch still runs normal CI on each push.
+- **Branch policy:** the repository keeps only `main`, `claude` and `GPT`. All GPT development streams
+  (including graphics and security) integrate directly into `GPT`. Do not create or recreate temporary
+  development or verification branches.
+- **Verification:** identify each integrated checkpoint by its immutable commit SHA and Actions run ID.
+  Allow active verification jobs to finish; a newer pending run may replace an older pending run.
+  If a checkpoint is skipped, verify the latest integrated descendant and record the result.
+
+## Branch consolidation
+
+The six former `GPT-verify/*` snapshots were identical to or ancestors of
+`2e6257fe221c13341ea711636751b6a88aaa5482`; they contain no unique commits.
+The historical `fix/aurafs-fde-kdf-ci` tip `9ae14e017ed7d359b278bb4ec737f383c927d399`
+is joined as a merge parent, retaining its two unique commits. Its KDF regression
+and FFmpeg dependency fixes are already in the integrated GPT source; the current
+source tree is retained rather than replaying obsolete implementations.
+The original Claude development tip is `e82311b50a5f61f18e6d1727a0f4f62ee013a1f0`.
 
 ## Checkpoints
 

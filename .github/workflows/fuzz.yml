@@ -14,9 +14,8 @@ on:
         default: "480"
   push:
     branches:
-      - "claude/**"
+      - claude
       - GPT
-      - "GPT-verify/**"
     paths:
       - "fuzz/**"
       - "aurafs/**"
@@ -30,7 +29,7 @@ permissions:
 
 concurrency:
   group: fuzz-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 # Pinned: see qemu-smoke.yml.
 env:
