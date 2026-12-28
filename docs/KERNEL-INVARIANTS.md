@@ -453,8 +453,7 @@ early return cannot leak one, and nothing can give one back twice.
 Per-user quota (added 2026-12-16): a channel counts against the user who made
 it (for a socket connection, the connector). An account (uid ≥ 1000) may hold
 at most `USER_CHANNELS` = 128, half the system-wide limit; the admin and the
-system services are held only by that limit. Risk R-17 is reduced; a QEMU test
-at the quota is still missing.
+system services are held only by that limit. The `chantest` quota regression now spawns four workers under one ordinary UID; they hold up to 128 channels together, the parent (whose own handle table is empty) cannot create another, and freeing a worker restores capacity. This exercises account-wide accounting rather than only the per-process handle limit. Runtime evidence is tracked in GPT-PARALLEL.md.
 
 ## 9. Crash records
 

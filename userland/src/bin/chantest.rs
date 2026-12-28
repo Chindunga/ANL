@@ -15,6 +15,62 @@ fn wait_for_moved_handle(h: u64) {
     futex_wake(&WAIT_RESULT, 1);
 }
 fn ok(what: &str, good: bool) { Line::new().s("chantest: ").s(what).s(if good { " ok" } else { " BAD" }).say(); }
+
+fn report(child: u32) -> Option<u8> {
+    let mut buf = [0u8; 16];
+    let deadline = uptime_ms() + 10_000;
+    loop {
+        let left = deadline.saturating_sub(uptime_ms());
+        if left == 0 { return None; }
+        let (from, n) = msg_recv_wait(&mut buf, left).ok()?;
+        if from == child && n == 2 && buf[4] == b'Q' && buf[5] <= 32 { return Some(buf[5]); }
+    }
+}
+
+fn release_worker(pid: u32) -> bool {
+    if pid == 0 { return false; }
+    if msg_send(pid, b"R").is_err() { let _ = kill(pid); }
+    wait(pid).is_ok_and(|(_, code)| code == 0)
+}
+
+fn account_quota() {
+    if uid() < 1000 {
+        say("chantest: account quota not applicable to system uid\n");
+        return;
+    }
+    // Four children can hold up to 128 channels. The parent has no open
+    // ends; a NoMem here is an account-wide limit, not its own handle limit.
+    let mut children = [0u32; 4];
+    let mut held = 0u32;
+    let mut complete = true;
+    for slot in &mut children {
+        match spawn("chankid") {
+            Ok(pid) => {
+                *slot = pid;
+                if msg_send(pid, b"Q").is_err() { complete = false; break; }
+                match report(pid) { Some(n) => held += u32::from(n), None => { complete = false; break; } }
+            }
+            Err(_) => { complete = false; break; }
+        }
+    }
+    let denied = match chan_create() {
+        Err(Errno::NoMem) => true,
+        Ok((a, b)) => { let _ = handle_close(a); let _ = handle_close(b); false }
+        Err(_) => false,
+    };
+    Line::new().s("chantest: children held ").u(u64::from(held)).s(" channels together").say();
+    ok("account-wide quota across children", complete && held > 32 && held <= 128 && denied);
+    let freed = release_worker(children[0]);
+    children[0] = 0;
+    let available = match chan_create() {
+        Ok((a, b)) => { let _ = handle_close(a); let _ = handle_close(b); true }
+        Err(_) => false,
+    };
+    let mut cleaned = freed;
+    for pid in children.into_iter().filter(|p| *p != 0) { cleaned &= release_worker(pid); }
+    ok("releasing a child restores channel capacity", complete && cleaned && available);
+}
+
 fn main() -> i32 {
     let Ok((a, b)) = chan_create() else { say("chantest: create BAD\n"); return 1 };
     // Large messages arrive whole.
@@ -115,6 +171,7 @@ fn main() -> i32 {
     }
     Line::new().s("chantest: ").u(kept).s(" of 300 self-carrying channels made").say();
     ok("unreachable channels are collected", kept == 300);
+    account_quota();
     say("chantest: done\n");
     0
 }
