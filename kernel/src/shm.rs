@@ -273,11 +273,28 @@ fn with_entry<R>(path: &str, f: impl FnOnce(&mut Obj) -> R) -> Option<R> {
         pend.iter_mut().find(|o| live(o, path)).map(f)
     })
 }
+fn writable_file_matches(matches: impl Fn(&str) -> bool) -> bool {
+    let hit = |o: &Obj| !o.cut && o.file.as_deref().is_some_and(|f| matches(f));
+    // Last detach moves an object to PENDING while holding OBJECTS.
+    // Use that same lock order and retain both guards for this snapshot
+    // so the writable admission check cannot miss an in-flight transfer.
+    without_interrupts(|| {
+        let all = OBJECTS.lock();
+        let pend = PENDING.lock();
+        all.iter().any(|o| o.writer.is_some() && hit(o)) || pend.iter().any(hit)
+    })
+}
 impl vfs::PageCache for Cache {
     fn holds(&self, path: &str) -> bool { file_shared(path) }
     fn holds_tree(&self, path: &str) -> bool {
         let hit = |o: &Obj| !o.cut && o.file.as_deref().is_some_and(|f| under(f, path));
         without_interrupts(|| OBJECTS.lock().iter().any(hit) || PENDING.lock().iter().any(hit))
+    }
+    fn writable_holds_tree(&self, path: &str) -> bool {
+        writable_file_matches(|f| under(f, path))
+    }
+    fn writable_holds_media(&self, name: &str) -> bool {
+        writable_file_matches(|f| vfs::media_lock_domain(f).is_some_and(|n| n.eq_ignore_ascii_case(name)))
     }
     fn read(&self, path: &str) -> aurafs::Result<Option<Vec<u8>>> {
         with_entry(path, |o| bytes(o)).transpose()

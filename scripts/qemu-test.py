@@ -2478,7 +2478,14 @@ def process_smoke():
                     "its shared lock went with it", "a timed lock gives up with Again", "shared locks go together",
                     "another reader takes a shared lock", "the other process holds the lock", "two lock requests wait",
                     "a waiting request is withdrawn", "withdrawing it again finds nothing", "an unknown tag finds nothing",
-                    "only the other one is answered", "an answered request cannot be withdrawn", "an exclusive lock elsewhere refuses ours", "a process's locks go when it ends"]:
+                    "only the other one is answered", "an answered request cannot be withdrawn", "an exclusive lock elsewhere refuses ours", "a process's locks go when it ends",
+                    "exclusive lock before mmap", "exclusive owner cannot map shared writable", "exclusive owner cannot map writeback",
+                    "exclusive owner can map shared read only", "exclusive owner can map private copy",
+                    "shared writable mmap blocks exclusive lock", "shared writable mmap allows shared lock",
+                    "exclusive lock waits for implicit writeback", "implicit writeback retained bytes",
+                    "explicit writeback mmap blocks exclusive lock", "exclusive request waits for explicit mapping",
+                    "exclusive waiter stops new writable mmap", "existing mapping can sync before exclusive grant",
+                    "exclusive waiter granted after last mapping"]:
             if not re.search(r"locktest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"locktest: {pat}")
         n = q.mark(); q.run("run sigtest", r"sigtest: done")
         for pat in [r"sigtest: USR1 handler ran once", r"sigtest: USR2 ignored, still running", r"sigkid\[\d+\]: group \d+, session \d+, parent \d+",

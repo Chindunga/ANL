@@ -500,11 +500,16 @@ pub(crate) fn file_service(con: &mut Console, req: &proc::CallReq, id: u8, args:
             for pid in con.locks.pids() { if !proc::alive(pid) { con.locks.release(pid); } }
             con.locks.drop_waiters(&proc::still_wanted);
             let Some(timeout) = args.get(2).map_or(Some(0), |t| t.parse::<i64>().ok()) else { return fail(Errno::Inval, "timeout is a number of ms") };
-            match con.locks.try_lock(&path, req.pid, exclusive) {
+            // Both lock admission directions run on the BSP: an exclusive
+            // holder cannot coexist with a live writable mapping or pending
+            // writeback, including a mapping owned by the same process.
+            let fs = &con.s.fs;
+            match con.locks.try_lock_checked(&path, req.pid, exclusive, &mut |p| fs.writable_mapping_lock_domain(p)) {
                 Ok(()) => ok,
                 Err(fslock::Refused::Limit) => fail(Errno::Again, "too many locks"),
                 Err(fslock::Refused::Busy(p)) if timeout == 0 => fail(Errno::Again, &format!("held by process {}", p)),
-                Err(fslock::Refused::Busy(_)) => {
+                Err(fslock::Refused::Mapped) if timeout == 0 => fail(Errno::Again, "a writable mapping or pending writeback is active"),
+                Err(fslock::Refused::Busy(_) | fslock::Refused::Mapped) => {
                     let now = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
                     let deadline = if timeout < 0 { u64::MAX } else { now.saturating_add(timeout as u64) };
                     con.locks.wait(fslock::Waiter { req: req.clone(), path, pid: req.pid, exclusive, deadline });
@@ -613,17 +618,23 @@ impl Console {
         self.net_waits_step(now_ms);
         self.locks.drop_waiters(&proc::still_wanted);
         let (s, once, mut lost) = (&mut self.s, &self.once, Vec::new());
-        let (granted, expired) = self.locks.service(now_ms, &mut |r, path| {
-            if !proc::begin(r) { return false; }
-            // Its permission was checked when it asked; it may have been taken away while it waited.
-            let ok = lock_allowed(s, once, r, path);
-            if !ok { lost.push(r.clone()); }
-            ok
-        });
+        // The two callbacks are called serially by service_checked. A
+        // mapping conflict keeps a request queued without beginning it.
+        let s = core::cell::RefCell::new(s);
+        let (granted, expired) = self.locks.service_checked(now_ms,
+            &mut |path| s.borrow().fs.writable_mapping_lock_domain(path),
+            &mut |r, path| {
+                if !proc::begin(r) { return false; }
+                // Recheck permission just before granting a waiting request.
+                let ok = lock_allowed(&mut **s.borrow_mut(), once, r, path);
+                if !ok { lost.push(r.clone()); }
+                ok
+            });
+        drop(s);
         for r in granted { self.answer_later(&r, "ok"); }
         for r in lost { self.answer_later(&r, &format!("{}{} the permission to read this file was taken away", aurora_gfx::provider::style::ERR, proc::sysabi::Errno::Acces as i32)); }
         for (r, e) in expired {
-            let why = match e { fslock::Refused::Busy(p) => format!("still held by process {} when the timeout passed", p), fslock::Refused::Limit => String::from("too many locks") };
+            let why = match e { fslock::Refused::Busy(p) => format!("still held by process {} when the timeout passed", p), fslock::Refused::Limit => String::from("too many locks"), fslock::Refused::Mapped => String::from("a writable mapping or pending writeback was still active when the timeout passed") };
             self.answer_later(&r, &format!("{}{} {}", aurora_gfx::provider::style::ERR, proc::sysabi::Errno::Again as i32, why));
         }
         self.tell_changes();
@@ -724,7 +735,7 @@ pub(crate) fn between_draws(con: &mut Console) {
     use aush::calls as k;
     net_between(con);
     memserve::pageins(&mut con.s);
-    memserve::programs(&mut con.s, &mut con.files);
+    memserve::programs(&mut con.s, &mut con.files, &con.locks);
     proc::settle_exits();
     let plain = |c: u8| is_read(c) || matches!(c, sysabi::CALL_FWRITE | k::PUT | k::ADD);
     for req in proc::take_calls_of(&plain, con.shell, 1) {

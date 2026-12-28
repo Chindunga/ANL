@@ -251,7 +251,7 @@ pub static LAST_WAKE: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 
 /// Puts the machine to sleep and brings everything back after the wake.
 /// Returns the lines for the screen, and whether the machine slept (the screen is locked then).
-pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (Vec<String>, bool) {
+pub fn sleep_now(s: &mut Sess, locks: &crate::fslock::Locks<crate::proc::CallReq>, plan: Plan, fb: &crate::video::Framebuffer) -> (Vec<String>, bool) {
     let say = |l: String| { serial::write_line(&l); (alloc::vec![l], false) };
     let (cnt, typ, facs, evt, evt_len) = match &s.host.hw.acpi {
         Some(a) => match a.slp_typ_s3 { Some(t) if a.facs != 0 => (a.pm1a_cnt, t, a.facs, a.pm1a_evt, a.pm1_evt_len), _ => (0, 0, 0, 0, 0) },
@@ -261,7 +261,7 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     // Without powerd the kernel prepares on its own (there are no clients to tell).
     if phase() == Phase::Running { enter(Phase::Preparing); }
     // Finish the durability preflight before requesting any driver's suspension.
-    let synced = if crate::faultinj::fail(crate::faultinj::Point::SleepFlush) || !crate::memserve::flush_writebacks(s) { Err(aurafs::FsError::Io) }
+    let synced = if crate::faultinj::fail(crate::faultinj::Point::SleepFlush) || !crate::memserve::flush_writebacks(s, locks) { Err(aurafs::FsError::Io) }
         else { s.fs.sync_all().and_then(|_| aurafs::BlockDevice::flush(s.fs.device())) };
     if let Err(e) = synced {
         enter(Phase::Running);

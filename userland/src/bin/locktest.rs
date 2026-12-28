@@ -200,6 +200,51 @@ fn main() -> i32 {
     let _ = wait(k4);
     ok("a process's locks go when it ends", flock(fp, "sh", Some(2000)).is_ok());
     let _ = flock(fp, "un", None);
+    // Exclusive locks and writable mappings must not coexist, even for the same PID.
+    let mp = dir.with(b"/map-lock.txt");
+    let mp = mp.s();
+    let _ = request(0x16, &[mp.as_bytes(), b"mapped"]);
+    ok("exclusive lock before mmap", flock(mp, "ex", Some(0)).is_ok());
+    let blocked = mmap_file_shared(mp, 4096, true, false);
+    ok("exclusive owner cannot map shared writable", blocked == Err(Errno::Again));
+    if let Ok(p) = blocked { let _ = munmap(p, 4096); }
+    let blocked = mmap_file_writeback(mp, 4096);
+    ok("exclusive owner cannot map writeback", blocked == Err(Errno::Again));
+    if let Ok(p) = blocked { let _ = munmap(p, 4096); }
+    let ro = mmap_file_shared(mp, 4096, false, false);
+    ok("exclusive owner can map shared read only", ro.is_ok_and(|p| munmap(p, 4096).is_ok()));
+    let private = mmap_file(mp, 4096, true);
+    ok("exclusive owner can map private copy", private.is_ok_and(|p| munmap(p, 4096).is_ok()));
+    let _ = flock(mp, "un", None);
+    let Ok(p) = mmap_file_shared(mp, 4096, true, false) else { return 7 };
+    ok("shared writable mmap blocks exclusive lock", flock(mp, "ex", Some(0)) == Err(Errno::Again));
+    ok("shared writable mmap allows shared lock", flock(mp, "sh", Some(0)).is_ok());
+    let _ = flock(mp, "un", None);
+    unsafe { p.write_volatile(b'M'); }
+    let detached = munmap(p, 4096).is_ok();
+    ok("exclusive lock waits for implicit writeback", detached && flock(mp, "ex", Some(5000)).is_ok());
+    let _ = flock(mp, "un", None);
+    let Ok(p) = mmap_file_writeback(mp, 4096) else { return 8 };
+    ok("implicit writeback retained bytes", unsafe { p.read_volatile() } == b'M');
+    ok("explicit writeback mmap blocks exclusive lock", flock(mp, "ex", Some(0)) == Err(Errno::Again));
+    // The waiter stops new writable mmap calls but does not stop this mapping's msync.
+    let Ok((qa, qb)) = chan_create() else { return 9 };
+    let mut rq = [0u8; 300];
+    let mut k = 0;
+    rq[k] = CALL_FLOCK; k += 1;
+    for a in [mp.as_bytes(), b"ex", b"5000"] { rq[k] = 0; k += 1; rq[k..k + a.len()].copy_from_slice(a); k += a.len(); }
+    ok("exclusive request waits for explicit mapping", call_async(&rq[..k], qa, 1).is_ok() && chan_wait(&[qb], 250) == Err(Errno::Again));
+    let blocked = mmap_file_shared(mp, 4096, true, false);
+    ok("exclusive waiter stops new writable mmap", blocked == Err(Errno::Again));
+    if let Ok(p) = blocked { let _ = munmap(p, 4096); }
+    unsafe { p.write_volatile(b'E'); }
+    ok("existing mapping can sync before exclusive grant", msync(p).is_ok());
+    let detached = munmap(p, 4096).is_ok();
+    let mut ans = [0u8; 600];
+    let granted = chan_wait(&[qb], 5000).is_ok() && chan_read(qb, &mut ans, &mut []).is_ok_and(|(n, _)| ans[0] == 1 && ans[..n].ends_with(b"ok\n"));
+    ok("exclusive waiter granted after last mapping", detached && granted);
+    let _ = flock(mp, "un", None);
+    let _ = request(0x18, &[mp.as_bytes()]);
     say("locktest: done\n");
     0
 }

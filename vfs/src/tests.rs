@@ -314,6 +314,102 @@ fn online_repair_refuses_live_or_pending_file_state() {
 }
 
 #[test]
+fn writable_mapping_tree_tracks_binding_lifetime_and_invalidation() {
+    let mut v = vfs_with_stick();
+    let path = "/home/alice/diary.txt";
+    assert!(!v.writable_mapping_tree("/home/alice"));
+    let binding = v.bind_writeback(&ALICE, "/home//alice/./diary.txt").unwrap();
+    let retained = binding.clone();
+    assert!(v.writable_mapping_tree(path));
+    assert!(v.writable_mapping_tree("/home/alice/../alice/"));
+    assert!(v.writable_mapping_tree("/"));
+    assert!(!v.writable_mapping_tree("/home/ali"));
+    assert!(!v.writable_mapping_tree("/home/alice/diary.txt.bak"));
+    drop(binding);
+    assert!(v.writable_mapping_tree(path));
+    drop(retained);
+    assert!(!v.writable_mapping_tree(path));
+
+    let old = v.bind_writeback(&ALICE, path).unwrap();
+    v.rename(&ALICE, path, "/home/alice/renamed.txt").unwrap();
+    assert!(!old.live());
+    assert!(!v.writable_mapping_tree("/home/alice"));
+    v.write_file(&ALICE, path, b"new incarnation", false).unwrap();
+    let new = v.bind_writeback(&ALICE, path).unwrap();
+    assert!(v.writable_mapping_tree(path));
+    v.remove(&ALICE, path).unwrap();
+    assert!(!new.live());
+    assert!(!v.writable_mapping_tree(path));
+}
+
+#[test]
+fn writable_mapping_tree_uses_cache_policy_or_conservative_default() {
+    // A cache without a writable-specific query must fail closed.
+    let mut v = vfs_with_stick();
+    let pc: &'static TestCache = Box::leak(Box::new(TestCache(Default::default(), Default::default())));
+    v.cache = Some(pc);
+    pc.0.lock().unwrap().insert(String::from("/home/alice/diary.txt"), b"cached".to_vec());
+    assert!(v.writable_mapping_tree("/home//alice/./"));
+    assert!(!v.writable_mapping_tree("/home/bob"));
+    pc.gone("/home/alice/diary.txt");
+    assert!(!v.writable_mapping_tree("/home/alice"));
+    pc.0.lock().unwrap().insert(String::from("/media/stick/dirty.txt"), b"pending".to_vec());
+    assert!(v.writable_mapping_lock_domain("/media/STICK/other.txt"));
+    assert!(v.writable_mapping_lock_domain("/media/unrelated/other.txt")); // default fails closed
+
+    // A cache with a precise query may count only writable and pending entries.
+    struct PreciseCache;
+    impl PageCache for PreciseCache {
+        fn holds(&self, path: &str) -> bool { self.holds_tree(path) }
+        fn holds_tree(&self, path: &str) -> bool {
+            ["/home/alice/diary.txt", "/media/stick/dirty.txt"].iter().any(|p| {
+                *p == path || path == "/" || p.strip_prefix(path).is_some_and(|r| r.starts_with('/'))
+            })
+        }
+        fn writable_holds_tree(&self, path: &str) -> bool {
+            let dirty = "/media/stick/dirty.txt";
+            dirty == path || path == "/" || dirty.strip_prefix(path).is_some_and(|r| r.starts_with('/'))
+        }
+        fn writable_holds_media(&self, name: &str) -> bool {
+            media_lock_domain("/media/stick/dirty.txt").is_some_and(|n| n.eq_ignore_ascii_case(name))
+        }
+        fn read(&self, _path: &str) -> Result<Option<Vec<u8>>> { Ok(None) }
+        fn wrote(&self, _path: &str, _data: &[u8], _append: bool) {}
+        fn gone(&self, _path: &str) {}
+    }
+    static PRECISE: PreciseCache = PreciseCache;
+    v.cache = Some(&PRECISE);
+    assert!(v.mapped_tree("/home/alice"));
+    assert!(!v.writable_mapping_tree("/home/alice"));
+    assert!(v.writable_mapping_tree("/media/stick"));
+    assert!(!v.writable_mapping_tree("/media/stick/other.txt"));
+    assert!(v.writable_mapping_lock_domain("/media/STICK/./other.txt"));
+    assert!(v.writable_mapping_lock_domain("/media/stick"));
+    assert!(!v.writable_mapping_lock_domain("/media/stick2/other.txt"));
+    assert!(!v.writable_mapping_lock_domain("/home/alice/diary.txt"));
+    let explicit = v.bind_writeback(&ALICE, "/home/alice/diary.txt").unwrap();
+    assert!(v.writable_mapping_tree("/home/alice"));
+    drop(explicit);
+    assert!(!v.writable_mapping_tree("/home/alice"));
+}
+
+#[test]
+fn writable_binding_lock_domains_cover_case_variants_and_siblings() {
+    let mut v = vfs_with_stick();
+    // Native fallback pathname below /media must share the same conservative
+    // mount-name lock domain, even when the paths differ in case.
+    v.root.provision_dir("/media/Archive", ADMIN_UID, Sphere::Private).unwrap();
+    v.root.provision_file("/media/Archive/one.txt", ADMIN_UID, Sphere::Private, NodeKind::File, b"one").unwrap();
+    let binding = v.bind_writeback(&ADMIN, "/media/Archive/one.txt").unwrap();
+    assert!(v.writable_mapping_lock_domain("/media/archive/other.txt"));
+    assert!(v.writable_mapping_lock_domain("/media/ARCHIVE"));
+    assert!(!v.writable_mapping_lock_domain("/media/archives/one.txt"));
+    assert!(!v.writable_mapping_lock_domain("/home/alice/diary.txt"));
+    drop(binding);
+    assert!(!v.writable_mapping_lock_domain("/media/ARCHIVE/other.txt"));
+}
+
+#[test]
 fn cache_copy_failure_is_not_a_disk_fallback() {
     struct NoMemoryCache;
     impl PageCache for NoMemoryCache {

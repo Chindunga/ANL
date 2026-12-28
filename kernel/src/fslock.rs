@@ -11,6 +11,10 @@
 //! waiting exclusive lock is not starved by later shared ones. An exclusive
 //! lock is also mandatory for writes through the file service: other
 //! processes cannot change, remove or move the file while it is held.
+//! Writable file mappings and exclusive locks are mutually exclusive in the
+//! same lock domain, including for the owner: an outstanding writable mapping
+//! must drain before an exclusive lock can be granted. A queued exclusive lock
+//! also prevents new writable mappings from postponing its grant indefinitely.
 //! A process's locks go when it ends.
 
 extern crate alloc;
@@ -32,7 +36,7 @@ struct Held { path: String, pid: u32, exclusive: bool }
 pub struct Waiter<T> { pub req: T, pub path: String, pub pid: u32, pub exclusive: bool, pub deadline: u64 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Refused { Busy(u32), Limit }
+pub enum Refused { Busy(u32), Mapped, Limit }
 
 pub struct Locks<T> { held: Vec<Held>, waiting: VecDeque<Waiter<T>> }
 
@@ -52,9 +56,19 @@ impl<T> Locks<T> {
     }
 
     /// Takes or converts a lock now, if nothing held or queued earlier is in the way.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn try_lock(&mut self, path: &str, pid: u32, exclusive: bool) -> Result<(), Refused> {
+        self.try_lock_checked(path, pid, exclusive, &mut |_| false)
+    }
+
+    /// Also check whether the lock domain has a live or pending writable
+    /// mapping. Only exclusive locks conflict; even their owner cannot have a
+    /// shared writable mapping (which could outlive the owning process).
+    /// Both checks and granting must run serialized with mapping admission.
+    pub fn try_lock_checked(&mut self, path: &str, pid: u32, exclusive: bool, mapping_conflict: &mut dyn FnMut(&str) -> bool) -> Result<(), Refused> {
         if let Some(other) = self.conflict(path, pid, exclusive) { return Err(Refused::Busy(other)); }
         if let Some(w) = self.waiting.iter().find(|w| same_lock_domain(&w.path, path) && w.pid != pid && (exclusive || w.exclusive)) { return Err(Refused::Busy(w.pid)); }
+        if exclusive && mapping_conflict(path) { return Err(Refused::Mapped); }
         self.take(path, pid, exclusive)
     }
 
@@ -90,27 +104,50 @@ impl<T> Locks<T> {
     /// and gives up on those past their deadline. Returns (granted, timed out).
     /// `begin` is asked just before a lock is taken for a waiter: false means it is not to have it: the request was
     /// withdrawn, or its program may no longer use the file.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn service(&mut self, now: u64, begin: &mut dyn FnMut(&T, &str) -> bool) -> (Vec<T>, Vec<(T, Refused)>) {
+        self.service_checked(now, &mut |_| false, begin)
+    }
+
+    /// As in service(), also retain an exclusive waiter while its lock domain
+    /// contains a live or pending writable mapping. Don't invoke begin until
+    /// the mapping has drained: begin may claim the waiting call for answering.
+    pub fn service_checked(&mut self, now: u64, mapping_conflict: &mut dyn FnMut(&str) -> bool, begin: &mut dyn FnMut(&T, &str) -> bool) -> (Vec<T>, Vec<(T, Refused)>) {
         let mut granted = Vec::new();
         let mut expired = Vec::new();
         let mut still: VecDeque<Waiter<T>> = VecDeque::new();
         for w in core::mem::take(&mut self.waiting) {
             let queued_before = still.iter().any(|e: &Waiter<T>| same_lock_domain(&e.path, &w.path) && e.pid != w.pid && (w.exclusive || e.exclusive));
             let blocker = self.conflict(&w.path, w.pid, w.exclusive);
-            if !queued_before && blocker.is_none() {
+            let mapped = w.exclusive && mapping_conflict(&w.path);
+            if !queued_before && blocker.is_none() && !mapped {
                 if !begin(&w.req, &w.path) { continue; }
                 match self.take(&w.path, w.pid, w.exclusive) {
                     Ok(()) => granted.push(w.req),
                     Err(e) => expired.push((w.req, e)),
                 }
             } else if now >= w.deadline {
-                expired.push((w.req, Refused::Busy(blocker.unwrap_or(0))));
+                let why = match blocker { Some(pid) => Refused::Busy(pid), None if queued_before => Refused::Busy(0), None if mapped => Refused::Mapped, None => Refused::Busy(0) };
+                expired.push((w.req, why));
             } else {
                 still.push_back(w);
             }
         }
         self.waiting = still;
         (granted, expired)
+    }
+
+    /// A held exclusive lock forbids a writable mapping in its lock domain,
+    /// even for the lock's owner. Existing writebacks must consult only this
+    /// check, not queued requests, so that they can drain before a grant.
+    pub fn has_exclusive(&self, path: &str) -> bool {
+        self.held.iter().any(|h| h.exclusive && same_lock_domain(&h.path, path))
+    }
+
+    /// New writable mappings must also respect queued exclusive requests so
+    /// a stream of admissions cannot keep an otherwise grantable lock waiting.
+    pub fn blocks_mapping(&self, path: &str) -> bool {
+        self.has_exclusive(path) || self.waiting.iter().any(|w| w.exclusive && same_lock_domain(&w.path, path))
     }
 
     /// Another process's exclusive lock refuses writes to this path.
@@ -291,6 +328,80 @@ mod tests {
         assert!(l.unlock(x, 3));
         assert_eq!(l.service(3, &mut |_, _| true).0, vec![40]);
         assert!(l.try_lock("/media/OTHER/Y", 5, true).is_ok());
+    }
+
+    #[test]
+    fn checked_exclusive_admission_rejects_live_mappings_without_converting_shared_locks() {
+        let mut l: Locks<()> = Locks::default();
+        let mut mapped = |path: &str| path == "/f";
+        assert_eq!(l.try_lock_checked("/f", 1, true, &mut mapped), Err(Refused::Mapped));
+        assert!(!l.has_exclusive("/f") && !l.blocks_mapping("/f"));
+        // Mapping and shared locks can coexist.
+        l.try_lock_checked("/f", 1, false, &mut |_| panic!("shared lock queried mappings")).unwrap();
+        assert_eq!(l.try_lock_checked("/f", 1, true, &mut mapped), Err(Refused::Mapped));
+        l.try_lock_checked("/f", 2, false, &mut mapped).unwrap();
+        assert_eq!(l.try_lock_checked("/f", 3, true, &mut mapped), Err(Refused::Busy(1)));
+        assert!(!l.has_exclusive("/f"));
+        assert!(l.unlock("/f", 1) && l.unlock("/f", 2));
+        l.try_lock_checked("/f", 1, true, &mut |_| false).unwrap();
+        assert!(l.has_exclusive("/f") && l.blocks_mapping("/f"));
+        // Ordinary writes by the holder are allowed; new writable mappings
+        // have no owner exemption and must still be refused.
+        assert_eq!(l.write_blocked("/f", 1), None);
+        assert!(l.unlock("/f", 1));
+        assert!(!l.blocks_mapping("/f"));
+    }
+
+    #[test]
+    fn queued_exclusive_waits_for_mappings_to_drain_and_blocks_new_admissions() {
+        let mut l: Locks<u32> = Locks::default();
+        l.wait(Waiter { req: 10, path: "/f".into(), pid: 1, exclusive: true, deadline: 100 });
+        assert!(l.blocks_mapping("/f"));
+        assert!(!l.has_exclusive("/f"), "existing writeback must be allowed to drain");
+        assert!(!l.blocks_mapping("/foo"));
+        assert_eq!(l.try_lock("/f", 2, false), Err(Refused::Busy(1)));
+        l.wait(Waiter { req: 20, path: "/f".into(), pid: 2, exclusive: false, deadline: 100 });
+        let denied = l.service_checked(10, &mut |p| p == "/f", &mut |_, _| panic!("mapping blocker or earlier exclusive waiter remains"));
+        assert_eq!(denied, (vec![], vec![]));
+        assert_eq!(l.waiting(), 2);
+        assert_eq!(l.service_checked(11, &mut |_| false, &mut |_, _| true), (vec![10], vec![]));
+        assert!(l.has_exclusive("/f") && l.blocks_mapping("/f"));
+        assert!(l.unlock("/f", 1));
+        // The shared waiter doesn't need to query mapping state.
+        assert_eq!(l.service_checked(12, &mut |_| panic!("shared waiter queried mappings"), &mut |_, _| true), (vec![20], vec![]));
+        assert!(!l.blocks_mapping("/f"));
+    }
+
+    #[test]
+    fn mapping_blocked_waiter_times_out_without_claiming_call_or_starving_followers() {
+        let mut l: Locks<u32> = Locks::default();
+        l.wait(Waiter { req: 10, path: "/f".into(), pid: 1, exclusive: true, deadline: 20 });
+        l.wait(Waiter { req: 20, path: "/f".into(), pid: 2, exclusive: false, deadline: 100 });
+        assert_eq!(l.service_checked(19, &mut |_| true, &mut |_, _| panic!("cannot grant")), (vec![], vec![]));
+        assert_eq!(l.service_checked(20, &mut |_| true, &mut |r, _| *r == 20), (vec![20], vec![(10, Refused::Mapped)]));
+        assert!(!l.blocks_mapping("/f"), "expired exclusive waiter must not block mappings");
+        assert_eq!(l.waiting(), 0);
+        assert!(l.unlock("/f", 2));
+        l.wait(Waiter { req: 30, path: "/f".into(), pid: 3, exclusive: true, deadline: 100 });
+        assert!(l.blocks_mapping("/f"));
+        l.drop_waiters(&|_| false);
+        assert!(!l.blocks_mapping("/f"), "withdrawn waiter must not block mappings");
+    }
+
+    #[test]
+    fn mapping_checks_use_the_foreign_alias_domain() {
+        let mut l: Locks<u32> = Locks::default();
+        let a = "/media/USB/Long file.txt";
+        let b = "/media/usb/LONGFI~1.TXT";
+        l.wait(Waiter { req: 10, path: a.into(), pid: 1, exclusive: true, deadline: 100 });
+        assert!(l.blocks_mapping(b));
+        assert!(!l.has_exclusive(b));
+        assert!(!l.blocks_mapping("/media/USB2/a"));
+        assert_eq!(l.service_checked(10, &mut |p| same_lock_domain(p, b), &mut |_, _| panic!("alias is mapped")), (vec![], vec![]));
+        assert_eq!(l.service_checked(11, &mut |_| false, &mut |_, _| true), (vec![10], vec![]));
+        assert!(l.has_exclusive(b) && l.blocks_mapping(b));
+        assert!(l.unlock(a, 1));
+        assert!(!l.blocks_mapping(b));
     }
 
     #[test]

@@ -51,8 +51,12 @@ impl Bindings {
         Ok(MappingBinding(e))
     }
 
+    pub fn holds_where(&self, matches: impl Fn(&str) -> bool) -> bool {
+        self.0.iter().filter_map(Weak::upgrade).any(|e| e.live.load(Acquire) && matches(&e.path))
+    }
+
     pub fn holds_tree(&self, path: &str) -> bool {
-        self.0.iter().filter_map(Weak::upgrade).any(|e| e.live.load(Acquire) && under(&e.path, path))
+        self.holds_where(|name| under(name, path))
     }
 
     pub fn invalidate(&mut self, path: &str) {

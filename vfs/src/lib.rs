@@ -54,6 +54,14 @@ pub use aurafs::{normalize, AuraFs, BlockDevice, Cred, FsError, Listing, NodeKin
 
 /// Where foreign volumes appear.
 pub const MEDIA: &str = "/media";
+
+/// The first component under /media, from a normalized absolute path.
+/// A lock on a path below /media conservatively covers that entire mount
+/// name, compared ASCII-case-insensitively, even for native fallback paths.
+pub fn media_lock_domain(path: &str) -> Option<&str> {
+    path.strip_prefix("/media/")?.split('/').next().filter(|n| !n.is_empty())
+}
+
 /// The only files the system writes on a boot partition (mounted read-only): the screen-mode setting the kernel
 /// reads before it chooses the mode.
 pub const BOOT_SETTINGS: &[&str] = &["/aurora/display.conf"];
@@ -492,6 +500,14 @@ pub trait PageCache {
     fn holds(&self, path: &str) -> bool;
     /// Whether a mapped or pending cache entry exists under `path`, including the path itself.
     fn holds_tree(&self, path: &str) -> bool;
+    /// Whether writable mappings or pending writeback data exist under `path`,
+    /// including the exact path. Caches that cannot distinguish read-only
+    /// from writable state must conservatively report any mapped entry.
+    fn writable_holds_tree(&self, path: &str) -> bool { self.holds_tree(path) }
+    /// Whether writable mapping state exists anywhere in the case-insensitive
+    /// /media mount-name domain. Without a mount-aware query, conservatively
+    /// block while any writable mapping state under /media exists.
+    fn writable_holds_media(&self, _name: &str) -> bool { self.writable_holds_tree(MEDIA) }
     /// The cached contents of `path`, if the cache holds it.
     /// Failure to copy cached data must not fall back to older disk contents.
     fn read(&self, path: &str) -> Result<Option<Vec<u8>>>;
@@ -567,6 +583,29 @@ impl<D: BlockDevice> Vfs<D> {
 
     fn mapped_tree(&self, path: &str) -> bool {
         self.bindings.holds_tree(path) || self.cache.is_some_and(|pc| pc.holds_tree(path))
+    }
+
+    /// Whether `path` or any descendant has an active explicit-writeback
+    /// binding, writable shared mapping, or unpersisted shared writeback.
+    /// Lock admission must use this check in the same serialized VFS service
+    /// turn as granting an exclusive lock; mapping admission must likewise
+    /// respect the lock domain. This is a state query, not a reservation.
+    pub fn writable_mapping_tree(&self, path: &str) -> bool {
+        let path = normalize("/", path);
+        self.bindings.holds_tree(&path) || self.cache.is_some_and(|pc| pc.writable_holds_tree(&path))
+    }
+
+    /// Whether an exclusive-file-lock domain overlaps writable mapping state.
+    /// /media mount-name domains are case-insensitive and cover the whole
+    /// mount; on native files, descendants are conservatively included.
+    pub fn writable_mapping_lock_domain(&self, path: &str) -> bool {
+        let path = normalize("/", path);
+        if let Some(name) = media_lock_domain(&path) {
+            self.bindings.holds_where(|p| media_lock_domain(p).is_some_and(|n| n.eq_ignore_ascii_case(name)))
+                || self.cache.is_some_and(|pc| pc.writable_holds_media(name))
+        } else {
+            self.writable_mapping_tree(&path)
+        }
     }
 
     /// Online repair can replace inodes and rebuild allocators. Do not run it

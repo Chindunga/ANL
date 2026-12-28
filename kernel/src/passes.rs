@@ -245,7 +245,7 @@ pub(crate) fn shutdown(con: &mut Console) {
         for (_, uid, l) in proc::collect() { if uid == proc::SERVICE_UID { svclog!("{}", l.chars().filter(|c| *c as u32 >= 0x20).collect::<String>()); } }
         flush_service_log(&mut con.s, true);
         con.s.round_pause();
-        if !memserve::flush_writebacks(&mut con.s) { serial::write_line("[warn] shutdown: mapped file writebacks remain unsynced"); }
+        if !memserve::flush_writebacks(&mut con.s, &con.locks) { serial::write_line("[warn] shutdown: mapped file writebacks remain unsynced"); }
         if let Err(e) = con.s.fs.sync_all() { serial::write_line(&format!("[warn] shutdown: storage sync failed: {}", e.as_str())); }
         if shutting == 1 { con.s.host.power_off_now(); } else { con.s.host.reboot_now(); }
     }
@@ -321,7 +321,7 @@ pub(crate) fn power(con: &mut Console, fb: &video::Framebuffer, last_input: u64,
         out.print(keep);
     }
     if let Some(pw) = plan {
-        let (lines, slept) = power::sleep_now(&mut con.s, pw, fb);
+        let (lines, slept) = power::sleep_now(&mut con.s, &con.locks, pw, fb);
         out.print(lines);
         if slept { trial::reset_health(); out.lock("wake"); }
         pwrport::resumed(slept);

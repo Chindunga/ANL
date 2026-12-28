@@ -4,19 +4,19 @@ use super::*;
 use proc::{sysabi::Errno, FileOp, Filed, SwapOp};
 
 /// The kernel task's part of memory: files mapped by programs, programs started by programs, and the swap area.
-pub(crate) fn pass(s: &mut Sess, files: &mut aush::files::Files) {
+pub(crate) fn pass(s: &mut Sess, files: &mut aush::files::Files, locks: &fslock::Locks<proc::CallReq>) {
     let now = arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed);
-    if now >= WRITEBACK_RETRY.load(core::sync::atomic::Ordering::Relaxed) { let _ = flush_writebacks(s); }
+    if now >= WRITEBACK_RETRY.load(core::sync::atomic::Ordering::Relaxed) { let _ = flush_writebacks(s, locks); }
     for h in filemap::take_let_go() {
         s.fs.release(h);
         if TEST_SERIAL { serial::write_line(&format!("mmap: a file is let go of; {} still held", s.fs.root.held().0)); }
     }
-    programs(s, files);
+    programs(s, files, locks);
     proc::serve_swap(&mut |op| swap_area(s, op));
 }
 
 /// Programs starting programs, and what else takes the file system or time (`proc::serve_memory`).
-pub(crate) fn programs(s: &mut Sess, files: &mut aush::files::Files) { proc::serve_memory(&mut start, &mut |pid, path, uid, _user, op| file(s, files, pid, path, uid, op)); }
+pub(crate) fn programs(s: &mut Sess, files: &mut aush::files::Files, locks: &fslock::Locks<proc::CallReq>) { proc::serve_memory(&mut start, &mut |pid, path, uid, _user, op| file(s, files, locks, pid, path, uid, op)); }
 
 /// Between the kernel loop's slow phases: the pages on disk that programs began to wait for meanwhile.
 pub(crate) fn pageins(s: &mut Sess) { proc::serve_pageins(false, &mut |op| swap_area(s, op)); }
@@ -28,11 +28,18 @@ static WRITEBACK_RETRY: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 /// Only the BSP mutates files and takes these snapshots. Keep every pending entry visible until
 /// its write AND storage sync succeeds. Recheck the current account and write permission; never
 /// recreate a file that was removed or write to it after access was revoked.
-pub(crate) fn flush_writebacks(s: &mut Sess) -> bool {
+pub(crate) fn flush_writebacks(s: &mut Sess, locks: &fslock::Locks<proc::CallReq>) -> bool {
     use aurafs::FsError;
     use core::sync::atomic::Ordering::Relaxed;
     for id in shm::pending_writebacks() {
         let Some((path, uid, data)) = shm::writeback(id) else { continue };
+        // The admission rules exclude this overlap. Keep the dirty copy if
+        // an unexpected conflict nevertheless exists, including on shutdown
+        // or suspend. No pending writeback has a live user PID to exempt.
+        if locks.has_exclusive(&path) {
+            serial::write_line(&format!("[warn] pcache: deferred {}: exclusive lock", path));
+            continue;
+        }
         let Some(acc) = s.accounts.iter().find(|a| a.uid == uid).cloned() else {
             serial::write_line(&format!("[warn] pcache: discarded {}: writer account is gone", path));
             shm::finish_writeback(id);
@@ -101,7 +108,7 @@ fn start(name: &str, file: Option<&[u8]>, uid: u32, user: &str) -> Result<u32, E
 /// mmap of a file: the same rules as `read` for an app (its own data folders always), then the file
 /// system's own access check for the user. msync: the rules of `put`, then the file system's write check.
 /// spawn of a file: built-in programs may start any file the user can read; an app still needs the right to read it.
-fn file(s: &mut Sess, files: &mut aush::files::Files, pid: u32, path: &str, uid: u32, op: FileOp) -> Result<Filed, Errno> {
+fn file(s: &mut Sess, files: &mut aush::files::Files, locks: &fslock::Locks<proc::CallReq>, pid: u32, path: &str, uid: u32, op: FileOp) -> Result<Filed, Errno> {
     let Some(acc) = s.accounts.iter().find(|a| a.uid == uid).cloned() else { return Err(Errno::Acces) };
     if !path.starts_with('/') || path.contains("..") { return Err(Errno::Inval); }
     if let Some(v) = proc::veil_of(pid) {
@@ -122,6 +129,14 @@ fn file(s: &mut Sess, files: &mut aush::files::Files, pid: u32, path: &str, uid:
         s.me = saved;
         return Err(Errno::Acces);
     }
+    // Shared writable pages can change without a file-service call, and
+    // explicit writebacks can outlive a caller's original admission.
+    // Reject new writable mappings even for the lock owner and while an
+    // exclusive waiter is queued; let already admitted writebacks drain
+    // ahead of waiting (not held) exclusive locks.
+    let lock_path = aurafs::normalize("/", path);
+    if (matches!(op, FileOp::MapWrite | FileOp::MapWriteback) && locks.blocks_mapping(&lock_path))
+        || (matches!(op, FileOp::Write(_, _)) && locks.has_exclusive(&lock_path)) { return Err(Errno::Again); }
     if s.fs.stat(&cred, path).is_ok() {
         // What the program has read may not go where fewer people may read it, and this is a way in and out like open files.
         let (saved, at) = (core::mem::replace(&mut s.me, acc.clone()), aurafs::normalize("/", path));

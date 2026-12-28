@@ -115,8 +115,15 @@ request at a time, so no two operations interleave inside a file system. Between
   lock admission, waiting order and mandatory writes use the entire named mount as a conservative lock domain
   (unrelated files can conflict). Unlock still names the exact path and owning process.
   The Files desktop provider also checks its effective source/destination trees, including Trash and Put Back,
-  without borrowing a user process's ownership of locks. Direct kernel/backup operations and mapped-memory
-  writeback are not yet governed by this lock table.
+  without borrowing a user process's ownership of locks. Exclusive locks and writable shared or explicit
+  writeback mappings cannot overlap in the same lock domain, even for the lock owner. New writable mappings
+  return Again while an exclusive lock is held or waiting; existing mappings can sync and drain before the
+  lock is granted. Pending shared writeback blocks exclusive admission until durable persistence or valid
+  invalidation. A shared mapping that once had a writer is conservatively considered writable until its last
+  reference disappears. Read-only shared mappings and ordinary private copies do not by themselves block
+  exclusive admission. Foreign mount-name domains are case-insensitive. If an unexpected exclusive conflict
+  is detected during implicit writeback, the dirty copy is retained and shutdown/suspend may be refused.
+  Direct internal kernel/backup operations are not yet governed by this lock table.
 - The shell, the file service and Find use the same `Vfs` object: there is no second copy of a file system that
   could go stale. Foreign volumes are opened by the one `fsd` process, which keeps their caches (the FAT, the exFAT
   bitmap) and writes them back on `sync`, eject and shutdown.

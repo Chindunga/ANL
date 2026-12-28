@@ -77,3 +77,21 @@ Added synthetic MBR/GPT overlap, adjacency, geometry and missing-protective-entr
 ### Desktop file operations
 
 The Files provider now preflights source and destination mutation subtrees for its synchronous operations and first job slice, with no inherited process lock ownership. Trash and Put Back check the actual collision-suffixed path and any directories to create before tagging or moving an object. Modified trash-origin metadata cannot start an untracked cross-volume restore job. The resumed job policy also applies to desktop work. Added four regressions; mapped memory and internal maintenance/backup writers still require separate integration.
+
+
+### Writable mappings and lock admission
+
+On the GPT branch, host tests, fuzzing and QEMU smoke passed at `81f0c65` before this follow-up.
+The lock table now rejects exclusive admission or conversion while a live writable shared mapping,
+explicit writeback binding or pending shared writeback overlaps its domain. An exclusive waiter bars
+new writable mapping admission, but existing writeback can drain; the grant rechecks mapping state
+and access. Held exclusive locks block writable mapping admission even for the same PID. A defensive
+check in periodic, suspend and shutdown writeback retains dirty data if a conflict nevertheless exists.
+The same named foreign mount is one case-insensitive lock domain. A native lock query conservatively
+includes descendants; shared objects retain their writer marker until the last reference disappears.
+
+Added host regressions for lock conversion, waiting/withdrawal/timeout, alias domains, binding lifetime
+and writable cache state. The locktest QEMU program now exercises both admission directions, read-only
+and private maps, dirty implicit writeback, explicit sync ahead of a waiting lock and final grant.
+The changes require fresh host and QEMU verification; the baseline's successful runs do not prove
+the new code. Direct internal kernel and backup writers remain a separate mutation-policy gap.
