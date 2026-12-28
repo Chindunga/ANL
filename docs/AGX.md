@@ -320,3 +320,19 @@ tests written/run, verification result, assumptions and remaining defects.
   results for this commit not yet established.
 - Encoded-byte color interpolation is retained; no linear-light conversion,
   GPU execution, or new external dependency is introduced.
+
+### Explicit sRGB sampling and composition — 5371441
+
+- Added SamplingOptions and ColorSpace::{Encoded, Srgb}. Existing sampling
+  entry points preserve their encoded-byte behavior.
+- Opt-in Srgb decodes RGB through a 256-entry 16-bit linear-light lookup
+  table, performs alpha-weighted interpolation and source-over in linear
+  light, then encodes by nearest table entry. Alpha remains linear.
+- The caller must supply sRGB-encoded source and destination; no image
+  metadata, ICC conversion, wide-gamut or HDR support is implied.
+  The intermediate sampled texture is still quantized to eight-bit RGBA
+  before composition. Solid passes retain their original encoded policy.
+- Added exhaustive 256-value transfer roundtrip and midpoint/transparent
+  alpha regression tests. No external dependency. CI execution unconfirmed.
+- At inspection, previous checkpoint 1b5e984 host run 52232268176 was queued
+  and QEMU run 52232268197 pending; neither was reported as passed.
