@@ -93,7 +93,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         if r == Ok(false) { return None; }
         self.index_dirty = true;
         Some(match r {
-            Err(e) => Err(alloc::vec![match stop.take() { Some(why) => why, None if k.many() => format!("{}: {}", self.pretty(&k.at), e.as_str()), None => String::from(e.as_str()) }]),
+            Err(e) => Err(alloc::vec![match stop.take() { Some(why) => why, None if k.conflicted() => String::from("source or destination changed; retry after inspecting retained copies"), None if k.many() => format!("{}: {}", self.pretty(&k.at), e.as_str()), None => String::from(e.as_str()) }]),
             _ => Ok(None),
         })
     }
@@ -234,12 +234,16 @@ pub(crate) mod tests {
         let r = s.call(DUP, &["/home/alice/Trip", "/media/vault"]);
         let n = r.later.expect("it goes on");
         assert!(r.lines.is_empty() && s.jobs_running() == 1);
-        // Another call in between, and a second copy; both are done, each with its own answer.
+        // Reads remain available while a copy runs. A later copy also succeeds;
+        // overlapping writers on the same underlying volume can require retry.
         assert_eq!(text(&s.call(READ, &["/home/alice/Trip/a.txt"]).lines), "one");
-        let m = s.call(DUP, &["/home/alice/Trip/in", "/home/alice/other"]).later.unwrap();
         let mut done = Vec::new();
         while s.jobs_running() > 0 { done.extend(s.jobs_pass()); }
-        assert!(done.len() == 2 && done.iter().all(|d| d.lines.is_empty() && (d.job == n || d.job == m)));
+        assert!(done.len() == 1 && done[0].lines.is_empty() && done[0].job == n);
+        let m = s.call(DUP, &["/home/alice/Trip/in", "/home/alice/other"]).later.unwrap();
+        done.clear();
+        while s.jobs_running() > 0 { done.extend(s.jobs_pass()); }
+        assert!(done.len() == 1 && done[0].lines.is_empty() && done[0].job == m);
         assert_eq!((text(&s.exec("read /media/vault/Trip/in/b.txt").lines), text(&s.exec("read ~/other/b.txt").lines)), ("two".into(), "two".into()));
         // Stopped: nothing of it stays, and it says so.
         let n = s.call(MOVE, &["/home/alice/Trip", "/media/vault/again"]).later.unwrap();

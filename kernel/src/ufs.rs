@@ -95,6 +95,7 @@ pub struct RemoteVolume<S: Sectors> {
     /// What it was told last: the time, and how far the local clocks are ahead of UTC.
     clock: (u64, i32),
     restarts: u32,
+    transfer_fenced: bool,
     /// How long the request that is being made may take.
     patience: u64,
 }
@@ -106,7 +107,7 @@ impl<S: Sectors> RemoteVolume<S> {
         // override that policy by claiming a writable metadata flag.
         let ro = ro || matches!(kind, "NTFS" | "ISO 9660" | "APFS");
         let mut v = RemoteVolume { dev, kind, ro, index: index as u8, count: 1, pid: 0, ctl: 0, io_ack: 0, req_seq: 0, name: kind, label: String::new(),
-            serial: 0, read_only: ro, total: 0, free: 0, clock: (0, 0), restarts: 0, patience: REQUEST_MS };
+            serial: 0, read_only: ro, total: 0, free: 0, clock: (0, 0), restarts: 0, transfer_fenced: false, patience: REQUEST_MS };
         v.spawn(notes)?;
         Ok(v)
     }
@@ -266,6 +267,7 @@ impl<S: Sectors> RemoteVolume<S> {
     /// `fsd` for this volume, started again if the last one ended.
     fn alive(&mut self) -> vfs::Result<()> {
         if self.pid != 0 && proc::alive(self.pid) { return Ok(()); }
+        if self.transfer_fenced { return Err(FsError::Io); }
         self.pid = 0;
         if self.restarts >= RESTARTS { return Err(FsError::Io); }
         self.restarts += 1;
@@ -360,6 +362,10 @@ impl<S: Sectors> Drop for RemoteVolume<S> {
 }
 
 impl<S: Sectors> Volume for RemoteVolume<S> {
+    fn move_backend_epoch(&self) -> Option<u64> {
+        (self.pid != 0 && proc::alive(self.pid)).then_some(self.restarts as u64)
+    }
+    fn transfer_fence(&mut self, on: bool) { self.transfer_fenced = on; }
     fn fs_name(&self) -> &'static str { self.name }
     fn label(&self) -> String { self.label.clone() }
     fn serial(&self) -> u32 { self.serial }

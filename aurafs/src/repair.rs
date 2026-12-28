@@ -290,7 +290,10 @@ impl<D: BlockDevice> AuraFs<D> {
         let Some((i, d)) = one_byte(b, BLOCK - 4) else { return false };
         b[i] ^= d;
         if !holds(b) { return false; }
-        if !self.dry() { let _ = self.dev.write_block(u64::from(at), b); }
+        if !self.dry() {
+            self.mark_move_mutation();
+            if self.dev.write_block(u64::from(at), b).is_err() { self.move_epoch = None; }
+        }
         true
     }
 
@@ -424,7 +427,13 @@ impl<D: BlockDevice> AuraFs<D> {
         (self.hurt, self.sb, self.move_cookie, self.committed_bitmap, self.mending) = (hurt, sb, cookie, map, None);
         if changed && self.discard_edit().is_err() { self.io_failed = true; }
         self.given.clear();
-        let m = r?;
+        // A check may have reloaded damaged/unreadable metadata into RAM even
+        // though no disk write was intended. Do not trust an earlier proof.
+        let m = match r {
+            Ok(m) => m,
+            Err(e) => { self.mark_move_mutation(); return self.move_io_result(Err(e)); }
+        };
+        if !m.said.is_empty() || m.more > 0 { self.mark_move_mutation(); }
         let mut errors: Vec<String> = m.said.into_iter().map(|(what, _)| what).collect();
         if m.more > 0 { errors.push(format!("and {} more", m.more)); }
         Ok(CheckReport { dirs: m.dirs, files: m.files, blocks_used: m.held.iter().map(|b| u64::from(b.count_ones())).sum::<u64>() - (self.bitmap.len() as u64 * 8 - self.sb.total), errors })
@@ -654,7 +663,11 @@ impl<D: BlockDevice> AuraFs<D> {
                     // What the disk does not give is zero in the copy.
                     if self.fetch(u64::from(from), &mut buf).is_err() { buf.fill(0); }
                     // It is free until the record is written that names it.
-                    if m.fix { self.dev.write_block(u64::from(new), &buf)?; } else if n.kind == NodeKind::Dir { self.stage(u64::from(new), buf); }
+                    if m.fix {
+                        self.mark_move_mutation();
+                        let result = self.dev.write_block(u64::from(new), &buf);
+                        self.move_io_result(result)?;
+                    } else if n.kind == NodeKind::Dir { self.stage(u64::from(new), buf); }
                     (b, copies) = (new, copies + 1);
                 }
                 m.hold(Extent { start: b, len: 1 }, true);

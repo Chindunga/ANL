@@ -1,8 +1,8 @@
 # Cross-volume asynchronous move/cleanup data-loss audit
 
 Base: Chindunga/ANL GPT @ 3f2f0ca4423b5d091c3f6180d0d8c62fcdd64fbd.
-Status: confirmed by source trace; regression demonstrations not executed locally (Rust toolchain absent).
-The [regression patch](vfs-move-regression.patch) is an opt-in reproduction against the audited source; it is not applied to production code or the passing CI suite. Until ownership and version validation is implemented, avoid concurrent modification during asynchronous cross-volume moves; copy and verify before separately deleting source data.
+Status (2026-12-28): guarded transfer implementation staged, with regression tests integrated into the normal suites. Runtime verification is pending CI (Rust toolchain absent locally). Original evidence is retained below.
+The [regression patch](vfs-move-regression.patch) is an opt-in reproduction against the audited source; it is not applied to production code or the passing CI suite. The historical patch is for the original audited base only; do not apply it to the new implementation.
 
 ## Evidence
 
@@ -22,7 +22,7 @@ The subsequent narrow patch exposes pending source traversal/deletion from a com
 
 ## Reproduction cases
 
-On a scratch checkout of the recorded base, use `git apply docs/vfs-move-regression.patch` (or apply the four tests manually if the audit document is not present on that snapshot) and run the vfs host tests. The patch is intentionally not applied to regular CI. Existing behavior can delete a newly added source child, a source version written after copying, the only original after a destination is independently removed, or an unrelated destination child during cancellation cleanup. These tests express desired safe behavior and should currently fail; no production change is being proposed.
+On a scratch checkout of the recorded base, use `git apply docs/vfs-move-regression.patch` (or apply the four tests manually if the audit document is not present on that snapshot) and run the vfs host tests. The patch is intentionally not applied to regular CI. Existing behavior can delete a newly added source child, a source version written after copying, the only original after a destination is independently removed, or an unrelated destination child during cancellation cleanup. These tests expressed desired safe behavior on the old base; equivalent regressions are now part of the normal VFS suite.
 
 1. Start a move of a native tree to FAT, step until `j.copied` is true, create another source child, finish. The old code enumerates/deletes it although destination never received a copy.
 2. Move a file, step until copied, overwrite source at the same path, finish. The second traversal removes the new source version.
@@ -43,3 +43,17 @@ Re-run using both native and FAT/exFAT directions, long held files, mount eject/
 8. Preserve sliced execution. Synchronously re-hashing a potentially enormous file under the BSP/VFS lock would stall other requests for an unbounded time. Use immutable snapshot/guard identity for long files, or bounded streaming comparisons plus a mandatory generation check at final removal. Merely matching size/mtime, inode or a digest from an earlier step is insufficient.
 
 A removal manifest by path alone could mitigate the first repro but still deletes a same-path replacement or source whose destination is gone; it would create a misleadingly incomplete fix. Existing watch logs cannot safely replace the version/ownership layer. Implementing the architecture requires coordinated VFS, AuraFS, foreign volume/FSD, page-cache/locks, and job changes with integration tests. Avoid landing a partial mitigation that is described as a full data-loss fix, or globally disabling long working moves pending this design.
+
+
+## Guarded-transfer implementation (GPT, 2026-12-28)
+
+- Every transfer captures native/mounted storage incarnations and checked mutation revisions, plus a mapping-binding revision; every slice revalidates them before touching paths. Native revisions originate inside AuraFS, including direct root edits, fresh writes, repair and key changes. Foreign mounts are wrapped at mount time, so direct users of Mount.vol are covered too.
+- The manifest records only successfully created destination objects. It is bounded to 65,536 entries and 16 MiB of path bytes with fallible vector reservation. Destination absence is checked at creation and again before publishing streamed writes. Missing listed source children are errors, not silently skipped.
+- Cross-volume move flushes the target before source deletion. Removal is in reverse publication order, checks both objects and storage continuity, and never enumerates the live source anew. Error and cancellation cleanup can remove only recorded destination entries; uncertainty preserves the destination and returns Busy. Once deletion begins the complete destination is never rolled back.
+- The remote filesystem daemon exposes its restart epoch and cannot silently reconnect during a guarded slice. Backend replacement changes the wrapper incarnation. Failed synchronization or uncertain I/O poisons ownership proofs until remount.
+- Existing page-cache/writeback bindings on either tree cause refusal. New bindings, even if transient between slices, advance the mapping revision. MAC/DAC checks remain in place; shell reports a distinct conflict rather than the self-move message.
+- Normal unit suites include source additions/removals and same-path replacement, destination replacement/insertion/removal, competing copies, mount replacement, long-file races, partial deletion and cancellation, transient mappings, and direct native/foreign mutation tests.
+
+### Residual constraints
+
+This is a conservative storage-wide guard, not a transaction across two devices. Unrelated edits on either participating storage can cause a retryable Busy; partial or complete destination data may remain intentionally. The caller should inspect retained copies before retrying. There is no automatic merge or overwrite policy. A successful destination flush relies on the device/backend honoring its durability contract. Independently writable hardware/device aliases (including malformed overlapping partitions), malicious media and physical removal after deletion are outside that contract. Mandatory file-lock integration across shell jobs and kernel callers, case/alias-specific identity checks for more permissive concurrency, and destructive power-loss and real-device tests remain additional work. Do not equate the new in-tree tests with verified hardware or runtime results.

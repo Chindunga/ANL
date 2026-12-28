@@ -83,6 +83,7 @@ impl<D: BlockDevice> AuraFs<D> {
         if self.io_failed { return Err(FsError::Io); }
         if self.sharing.is_some() { return Err(FsError::Unsupported); }
         let p = self.plan(c, path)?;
+        self.mark_move_mutation();
         let (ino, made) = match p.ino { Some(i) => (i, false), None => (self.alloc_inode()?, true) };
         let id = self.next_id();
         let mut f = self.blank(ino, made, &p);
@@ -103,24 +104,26 @@ impl<D: BlockDevice> AuraFs<D> {
     /// The next bytes of it. After an error it is gone.
     pub fn put(&mut self, id: u32, data: &[u8]) -> Result<()> {
         let mut f = self.fresh.remove(&id).ok_or(FsError::NotFound)?;
+        self.mark_move_mutation();
         let r = self.grow(&mut f, data);
         if r.is_ok() { self.fresh.insert(id, f); } else { self.keep_again(); }
-        r
+        self.move_io_result(r)
     }
 
     /// It is complete, and becomes the file at `path`. (If that is another file by now, or somebody else's, it is
     /// encrypted again for that one.)
     pub fn finish(&mut self, c: &Cred, id: u32, path: &str) -> Result<()> {
         let mut f = self.fresh.remove(&id).ok_or(FsError::NotFound)?;
+        self.mark_move_mutation();
         let r = self.end(&mut f).and_then(|_| loop {
             if self.edit(|fs| fs.publish(c, &f, path))? { return Ok(()); }
             f = self.for_another(c, &f, path)?;
         });
         self.keep_again();
-        r
+        self.move_io_result(r)
     }
 
-    pub fn abandon(&mut self, id: u32) { if self.fresh.remove(&id).is_some() { self.keep_again(); } }
+    pub fn abandon(&mut self, id: u32) { if self.fresh.remove(&id).is_some() { self.mark_move_mutation(); self.keep_again(); } }
 
     /// Contents up to this length are better written as a whole: they may be packed, or it takes no longer.
     pub fn whole_up_to(&self) -> usize { if self.sb.compression == Compression::None { PART } else { compression::MAX_LOGICAL } }

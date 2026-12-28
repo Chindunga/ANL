@@ -25,6 +25,7 @@ impl<D: BlockDevice> AuraFs<D> {
         if self.sums_files() { return Ok(()); }
         if self.sb.version != PLAIN_VERSION { return Err(FsError::Unsupported); }
         if self.io_failed { return Err(FsError::Io); }
+        self.mark_move_mutation();
         let new = Super { version: VERSION, chunked: true, ..self.sb.clone() };
         // The second copy first: what it says is true of the volume as it is too, and with the first one gone it has to
         // know the new files.

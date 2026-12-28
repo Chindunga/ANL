@@ -58,6 +58,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const BLOCK: usize = 4096;
 pub const MAGIC: [u8; 8] = *b"AURAFS\0\x01";
@@ -707,6 +708,13 @@ fn new_name(n: &str) -> bool { valid_name(n) && !n.chars().any(char::is_control)
 
 // ------------------------------------------------------------------ volume
 
+// Mount incarnations are unique even for the same on-disk image. The counter
+// never wraps back to an identity that may belong to a live move.
+static NEXT_MOVE_INCARNATION: AtomicU64 = AtomicU64::new(1);
+fn new_move_incarnation() -> Option<u64> {
+    NEXT_MOVE_INCARNATION.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()
+}
+
 pub struct AuraFs<D: BlockDevice> {
     dev: D,
     sb: Super,
@@ -735,6 +743,9 @@ pub struct AuraFs<D: BlockDevice> {
     /// A failed write or barrier may leave a live journal. Never reuse it
     /// until a fresh mount has recovered the on-disk state.
     io_failed: bool,
+    /// Process-local mutation proof, not an on-disk timestamp or journal number.
+    move_incarnation: Option<u64>,
+    move_epoch: Option<u64>,
     stats: JournalStats,
     /// Unlocked file keys, by owner uid (cleared on sign-out).
     keys: BTreeMap<u32, Keys>,
@@ -836,7 +847,7 @@ impl<D: BlockDevice> AuraFs<D> {
         let mut fs = Self {
             dev, bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], committed_bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], committed_sb: None, bitmap_dirty: BTreeSet::new(),
             itable: vec![0u8; itable_blocks as usize * BLOCK], ovf: BTreeMap::new(), attr_map: BTreeMap::new(), sb, clock: now, sharing, holds: BTreeMap::new(), fresh: BTreeMap::new(), kept: held::Marks::default(), last_hold: 0,
-            pending: BTreeMap::new(), io_failed: false, stats: JournalStats::default(), keys: BTreeMap::new(), sealed: Default::default(),
+            pending: BTreeMap::new(), io_failed: false, move_incarnation: new_move_incarnation(), move_epoch: Some(0), stats: JournalStats::default(), keys: BTreeMap::new(), sealed: Default::default(),
             changes: None, edit_changes: Vec::new(), changes_lost: false, move_cookie: 0,
             hurt: BTreeMap::new(), unread: BTreeSet::new(), found: Vec::new(), mending: None, given: Vec::new(), dead: 0, stamps: 0, healed: 0,
         };
@@ -878,7 +889,7 @@ impl<D: BlockDevice> AuraFs<D> {
         } else { None };
         sb.mounts += 1;
         let mut fs = Self { dev, committed_sb: None, sb, committed_bitmap: bitmap.clone(), bitmap, bitmap_dirty: BTreeSet::new(), itable, ovf: BTreeMap::new(), attr_map: BTreeMap::new(), clock: now, sharing, holds: BTreeMap::new(), fresh: BTreeMap::new(), kept: held::Marks::default(), last_hold: 0,
-                            pending: BTreeMap::new(), io_failed: false, stats: JournalStats { replayed: replayed as u32, ..Default::default() },
+                            pending: BTreeMap::new(), io_failed: false, move_incarnation: new_move_incarnation(), move_epoch: Some(0), stats: JournalStats { replayed: replayed as u32, ..Default::default() },
                             keys: BTreeMap::new(), sealed: Default::default(),
                             changes: None, edit_changes: Vec::new(), changes_lost: false, move_cookie: 0,
                             hurt: BTreeMap::new(), unread: BTreeSet::new(), found: Vec::new(), mending: None, given: Vec::new(), dead: 0, stamps: 0, healed: 0 };
@@ -897,7 +908,28 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     pub fn into_device(self) -> D { self.dev }
-    pub fn device(&mut self) -> &mut D { &mut self.dev }
+    /// A raw mutable device borrow may write outside the journal. Invalidate
+    /// earlier move proofs before exposing it. As with the filesystem itself,
+    /// the caller must not retain independently writable aliases to the device.
+    pub fn device(&mut self) -> &mut D { self.mark_move_mutation(); &mut self.dev }
+
+    /// Identifies the mounted volume and its mutation revision for guarded
+    /// copy/move operations. None means a journal/device failure or exhausted
+    /// counter prevents us from proving continuity. Ordinary reads and a clean
+    /// successful sync do not advance this token. Unrelated edits may advance it.
+    pub fn move_revision(&self) -> Option<(u64, u64)> {
+        if self.io_failed { return None; }
+        Some((self.move_incarnation?, self.move_epoch?))
+    }
+
+    fn mark_move_mutation(&mut self) {
+        if self.mending != Some(false) { self.move_epoch = self.move_epoch.and_then(|n| n.checked_add(1)); }
+    }
+
+    fn move_io_result<T>(&mut self, result: Result<T>) -> Result<T> {
+        if matches!(&result, Err(FsError::Io)) { self.move_epoch = None; }
+        result
+    }
     pub fn device_ref(&self) -> &D { &self.dev }
     pub fn set_clock(&mut self, now: u64) { self.clock = now; }
     pub fn mounts(&self) -> u32 { self.sb.mounts }
@@ -917,6 +949,7 @@ impl<D: BlockDevice> AuraFs<D> {
     fn available(&self, b: u32) -> bool { !self.bit(b) && !self.committed_bit(b) && !self.is_kept(b) }
     fn set_bit(&mut self, b: u32, v: bool) {
         if self.bit(b) == v { return; }
+        self.mark_move_mutation();
         if self.sharing.is_some() && b >= self.sb.data_start && u64::from(b) < self.sb.total {
             if v { self.sb.free_blocks -= 1; } else { self.sb.free_blocks += 1; }
         }
@@ -986,6 +1019,7 @@ impl<D: BlockDevice> AuraFs<D> {
     /// commit are different: the outcome may be uncertain, so require remount.
     fn edit<T>(&mut self, op: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         if self.io_failed { return Err(FsError::Io); }
+        self.mark_move_mutation();
         self.edit_changes.clear();
         match op(self).and_then(|v| {
             if !self.pending.is_empty() || self.sharing.as_ref().is_some_and(|s| !s.dirty_inodes.is_empty()) { self.commit()?; }
@@ -999,7 +1033,7 @@ impl<D: BlockDevice> AuraFs<D> {
                     let restored = self.discard_edit();
                     if restored.is_err() { self.io_failed = true; return Err(FsError::Io); }
                 }
-                Err(e)
+                self.move_io_result(Err(e))
             }
         }
     }
@@ -1034,9 +1068,17 @@ impl<D: BlockDevice> AuraFs<D> {
     /// Persists dirty bitmap blocks and the superblock.
     pub fn commit(&mut self) -> Result<()> {
         if self.io_failed { return Err(FsError::Io); }
-        if self.sharing.is_some() { self.publish_inode_pages()?; }
+        if self.sharing.is_some() {
+            let result = self.publish_inode_pages();
+            self.move_io_result(result)?;
+        }
         // Nothing has changed since the last one, which was safe when it ended.
-        if self.pending.is_empty() && self.bitmap_dirty.is_empty() && self.committed_sb.as_ref() == Some(&self.sb) { return self.dev.flush(); }
+        if self.pending.is_empty() && self.bitmap_dirty.is_empty() && self.committed_sb.as_ref() == Some(&self.sb) {
+            let result = self.dev.flush();
+            if result.is_err() { self.move_epoch = None; }
+            return result;
+        }
+        self.mark_move_mutation();
         let cap = (self.sb.journal_blocks as usize).saturating_sub(1).min(JOURNAL_TX_MAX);
         let metadata = self.pending.range(1..u64::from(self.sb.data_start)).count()
             + self.bitmap_dirty.len() + 1;
@@ -1066,7 +1108,7 @@ impl<D: BlockDevice> AuraFs<D> {
         result
     }
 
-    fn stage(&mut self, blk: u64, data: Vec<u8>) { self.pending.insert(blk, data); }
+    fn stage(&mut self, blk: u64, data: Vec<u8>) { self.mark_move_mutation(); self.pending.insert(blk, data); }
 
     fn fetch(&mut self, blk: u64, buf: &mut [u8]) -> Result<()> {
         if let Some(d) = self.pending.get(&blk) { buf[..BLOCK].copy_from_slice(d); return Ok(()); }
@@ -1239,6 +1281,7 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     fn dirty_inode_page(&mut self, ino: u32) {
+        self.mark_move_mutation();
         let blk = ino as usize / INODES_PER_BLOCK;
         if let Some(s) = &mut self.sharing {
             s.dirty_inodes.insert(blk);
@@ -1306,7 +1349,8 @@ impl<D: BlockDevice> AuraFs<D> {
         let Some(at) = n.block_at(number) else { return };
         let mut whole = vec![0u8; BLOCK];
         whole[..b.len()].copy_from_slice(b);
-        let _ = self.dev.write_block(u64::from(at), &whole);
+        self.mark_move_mutation();
+        if self.dev.write_block(u64::from(at), &whole).is_err() { self.move_epoch = None; }
     }
     /// How many wrong bits in files were put right since the mount.
     pub fn healed(&self) -> u32 { self.healed }
@@ -1547,11 +1591,16 @@ impl<D: BlockDevice> AuraFs<D> {
 
     // ---- encryption at rest
     /// Registers that `uid`'s Private files are stored encrypted.
-    pub fn require_encryption(&mut self, uid: u32) { self.sealed.insert(uid); }
-    pub fn unlock(&mut self, uid: u32, key: impl Into<Keys>) { self.sealed.insert(uid); self.keys.insert(uid, key.into()); }
+    pub fn require_encryption(&mut self, uid: u32) { if self.sealed.insert(uid) { self.mark_move_mutation(); } }
+    pub fn unlock(&mut self, uid: u32, key: impl Into<Keys>) {
+        let key = key.into();
+        if self.sealed.insert(uid) || self.keys.get(&uid) != Some(&key) { self.mark_move_mutation(); }
+        self.keys.insert(uid, key);
+    }
     pub fn lock(&mut self, uid: u32) {
         self.unhold_sealed(uid);
         if let Some(mut k) = self.keys.remove(&uid) {
+            self.mark_move_mutation();
             for b in k.now.iter_mut().chain(k.before.iter_mut().flatten()) { *b = 0; }
             core::hint::black_box(&k);
         }
@@ -1990,8 +2039,14 @@ impl<D: BlockDevice> AuraFs<D> {
         // The journal header says no transaction is open after a commit, so its data blocks are spare.
         let zero = vec![0u8; BLOCK];
         let js = u64::from(self.sb.journal_start);
-        for b in js + 1..js + u64::from(self.sb.journal_blocks) { self.dev.write_block(b, &zero)?; done += 1; }
-        self.dev.flush()?;
+        self.mark_move_mutation();
+        for b in js + 1..js + u64::from(self.sb.journal_blocks) {
+            let result = self.dev.write_block(b, &zero);
+            self.move_io_result(result)?;
+            done += 1;
+        }
+        let result = self.dev.flush();
+        self.move_io_result(result)?;
         Ok(done)
     }
 
@@ -2014,8 +2069,14 @@ impl<D: BlockDevice> AuraFs<D> {
         let js = u64::from(self.sb.journal_start);
         if self.sb.journal_blocks > 1 { runs.push((js + 1, u64::from(self.sb.journal_blocks) - 1)); }
         let mut blocks = 0;
-        for &(s, n) in &runs { self.dev.discard(s, n)?; blocks += n; }
-        self.dev.flush()?;
+        if !runs.is_empty() { self.mark_move_mutation(); }
+        for &(s, n) in &runs {
+            let result = self.dev.discard(s, n);
+            self.move_io_result(result)?;
+            blocks += n;
+        }
+        let result = self.dev.flush();
+        self.move_io_result(result)?;
         Ok((blocks, runs.len() as u64))
     }
 
@@ -2025,14 +2086,17 @@ impl<D: BlockDevice> AuraFs<D> {
         // (What is being written is no remains of anything.)
         let coming: BTreeSet<u32> = self.fresh.values().flat_map(|f| f.runs().flat_map(|e| e.start..e.start + e.len)).collect();
         let blocks: Vec<u32> = blocks.iter().copied().filter(|&b| b >= self.sb.data_start && u64::from(b) < self.sb.total && !self.bit(b) && !self.committed_bit(b) && !coming.contains(&b)).collect();
+        if !blocks.is_empty() { self.mark_move_mutation(); }
         self.unhold(&blocks);
         let zero = vec![0u8; BLOCK];
         let mut n = 0;
         for b in blocks {
-            self.dev.write_block(u64::from(b), &zero)?;
+            let result = self.dev.write_block(u64::from(b), &zero);
+            self.move_io_result(result)?;
             n += 1;
         }
-        self.dev.flush()?;
+        let result = self.dev.flush();
+        self.move_io_result(result)?;
         Ok(n)
     }
 
@@ -2058,6 +2122,7 @@ impl<D: BlockDevice> AuraFs<D> {
         let mut most = 0;
         for &ino in &files { let n = self.inode(ino)?; most = most.max(n.size.div_ceil(BLOCK as u64)); self.opens(ino, &n)?; }
         if self.count_available(most + APPEND_LEAVES) < most + APPEND_LEAVES && most > 0 { return Err(FsError::NoSpace); }
+        self.mark_move_mutation();
         self.hold_key(uid, &old.now);
         self.keys.insert(uid, Keys { now: new_key, before: Some(old.now) });
         Ok(files.len() as u32)
@@ -2083,6 +2148,7 @@ impl<D: BlockDevice> AuraFs<D> {
     }
     /// No file has the key from before any more: it is forgotten.
     pub fn rekey_end(&mut self, uid: u32) {
+        if self.keys.get(&uid).is_some_and(|k| k.before.is_some()) { self.mark_move_mutation(); }
         if let Some(k) = self.keys.get_mut(&uid) { if let Some(b) = &mut k.before { b.fill(0); core::hint::black_box(&b); } k.before = None; }
     }
     /// The one of its owner's keys that a sealed file has. None: neither opens it.
@@ -2326,6 +2392,81 @@ mod tests {
         fs.provision_file("/home/alice/notes.md", 1000, Sphere::Private, NodeKind::File, b"hello").unwrap();
         fs.commit().unwrap();
         fs
+    }
+
+    #[test]
+    fn move_revision_tracks_native_edits_not_observation() {
+        let mut fs = vol();
+        let path = "/home/alice/notes.md";
+        let initial = fs.move_revision().unwrap();
+        fs.set_clock(19);
+        assert_eq!(fs.read_file(&ALICE, path).unwrap(), b"hello");
+        fs.stat(&ALICE, path).unwrap();
+        fs.list(&ALICE, "/home/alice").unwrap();
+        let (held, size) = fs.hold(&ALICE, path).unwrap();
+        assert_eq!(size, 5);
+        assert_eq!(fs.held_read(held, 0, 5).unwrap(), b"hello");
+        fs.release(held);
+        fs.sync().unwrap();
+        assert_eq!(fs.move_revision(), Some(initial));
+
+        fs.write_file(&ALICE, path, b"world", false).unwrap();
+        fs.write_file(&ALICE, path, b"hello", false).unwrap();
+        let after_aba = fs.move_revision().unwrap();
+        assert_eq!(after_aba.0, initial.0);
+        assert!(after_aba.1 > initial.1);
+
+        let fresh = fs.begin(&ALICE, path, 3).unwrap();
+        let began = fs.move_revision().unwrap();
+        assert_ne!(began, after_aba);
+        fs.put(fresh, b"new").unwrap();
+        let wrote = fs.move_revision().unwrap();
+        assert_ne!(wrote, began);
+        fs.finish(&ALICE, fresh, path).unwrap();
+        let finished = fs.move_revision().unwrap();
+        assert_ne!(finished, wrote);
+        let fresh = fs.begin(&ALICE, path, 0).unwrap();
+        let began = fs.move_revision();
+        fs.abandon(fresh);
+        assert_ne!(fs.move_revision(), began);
+        assert_eq!(fs.read_file(&ALICE, path).unwrap(), b"new");
+
+        let before_raw = fs.move_revision();
+        let _ = fs.device();
+        assert_ne!(fs.move_revision(), before_raw);
+        let before_key = fs.move_revision();
+        fs.unlock(ALICE.uid, [7; 32]);
+        assert_ne!(fs.move_revision(), before_key);
+        let unlocked = fs.move_revision();
+        fs.lock(ALICE.uid);
+        assert_ne!(fs.move_revision(), unlocked);
+
+        let still_mounted = fs.move_revision().unwrap();
+        let mut remounted = AuraFs::mount(fs.into_device(), 19).unwrap();
+        assert_ne!(remounted.move_revision().unwrap().0, still_mounted.0);
+        remounted.move_epoch = Some(u64::MAX);
+        remounted.mark_move_mutation();
+        assert_eq!(remounted.move_revision(), None);
+        remounted.mark_move_mutation();
+        assert_eq!(remounted.move_revision(), None);
+
+        let mut other = vol();
+        other.io_failed = true;
+        assert_eq!(other.move_revision(), None);
+    }
+
+    #[test]
+    fn move_revision_is_unavailable_after_failed_clean_sync() {
+        let device = WriteBack { stable: vol().into_device(), cached: BTreeMap::new(),
+            flushes: 0, fail_on: None, writes: 0 };
+        let mut fs = AuraFs::mount(device, 5).unwrap();
+        fs.dev.fail_on = Some(fs.dev.flushes + 1);
+        assert!(fs.move_revision().is_some());
+        assert_eq!(fs.sync(), Err(FsError::Io));
+        assert_eq!(fs.move_revision(), None);
+        fs.dev.fail_on = None;
+        fs.sync().unwrap();
+        assert_eq!(fs.move_revision(), None);
     }
 
     /// Roadmap §12.2, compatibility across a system update: a newer kernel never rewrites the on-disk format of
