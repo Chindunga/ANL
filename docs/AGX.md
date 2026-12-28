@@ -232,3 +232,25 @@ tests written/run, verification result, assumptions and remaining defects.
 - Local verification: `cargo +nightly-2026-12-20 test -p aurora-gfx -p appkit`
   passed, including the new solid-fill conformance test. The new pipeline
   has not yet been verified in QEMU or on physical hardware.
+
+### Software image-pool color attachments
+
+- Integrated GPT checkpoint 2d84a1c passed [host/UEFI checks](https://github.com/Chindunga/ANL/actions/runs/52212216210)
+  and [QEMU smoke](https://github.com/Chindunga/ANL/actions/runs/52212216203).
+  The QEMU Main suite was skipped. These results are not hardware validation.
+- `SoftwareQueue::submit_image_pass` renders directly into already allocated
+  pool image bytes, using the existing guarded handle lookup and requiring
+  `ColorAttachment` state. It validates bounds before reserving a timeline
+  serial and keeps state transitions explicit. A caller must transition to
+  `TransferSrc` to read the result.
+- The render area clips draws, clears are opaque, and source-over uses
+  straight-alpha math in the image's declared RGBA8 or BGRA8 channel order.
+  Newly allocated CPU image bytes are zero-filled, so preserving an untouched
+  region retains transparent black. Canvas rendering and the C ABI are
+  unchanged. This implements neither texture sampling nor a GPU backend.
+- Regression coverage: both byte orders, clipped writes, mixed translucent
+  colors, opaque clear, transfer restriction, foreign handles, and atomic
+  rejection of invalid image state or bounds.
+- Local verification: `cargo +nightly-2026-12-20 test -p aurora-gfx -p appkit`
+  passed, including both new attachment tests. QEMU and physical results
+  for this revision are not yet established.

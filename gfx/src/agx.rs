@@ -76,7 +76,7 @@ impl Capabilities {
 #[derive(Debug, Default)]
 pub struct SoftwareQueue { timeline: sync::Timeline }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubmitError { SerialExhausted, InvalidTarget, InvalidRenderArea, Timeline(sync::Error) }
+pub enum SubmitError { SerialExhausted, InvalidTarget, InvalidRenderArea, ImageTarget(resources::Error), Timeline(sync::Error) }
 
 fn validate_target(target: &crate::Canvas) -> Result<(), SubmitError> {
     let (l,t,r,b) = target.clip();
@@ -113,6 +113,20 @@ impl SoftwareQueue {
         let result = self.submit(pass.commands(), target);
         target.set_clip(Some((cl, ct, cr, cb)));
         result
+    }
+
+    /// Execute one software pass into a tightly packed RGBA8 or BGRA8 image.
+    /// The caller must transition the image to ColorAttachment before submission.
+    pub fn submit_image_pass(&mut self, pass: &render::Pass, pool: &mut resources::ImagePool, handle: resources::ImageHandle) -> Result<u64, SubmitError> {
+        let (desc, pixels) = pool.color_attachment_mut(handle).map_err(SubmitError::ImageTarget)?;
+        let (_, _, right, bottom) = pass.bounds();
+        if right > desc.width as usize || bottom > desc.height as usize {
+            return Err(SubmitError::InvalidRenderArea);
+        }
+        let serial = self.timeline.reserve().map_err(|_| SubmitError::SerialExhausted)?;
+        pass.draw_image(desc, pixels);
+        self.timeline.complete_through(serial).map_err(SubmitError::Timeline)?;
+        Ok(serial)
     }
 }
 
@@ -191,6 +205,10 @@ pub mod commands {
     impl CommandBuffer {
         pub fn len(&self) -> usize { self.commands.len() }
         pub fn is_empty(&self) -> bool { self.commands.is_empty() }
+        pub(super) fn draws(&self) -> impl Iterator<Item = (Command, u8)> + '_ {
+            self.commands.iter().map(|draw| (draw.command, draw.opacity))
+        }
+
         pub fn execute_software(&self, target: &mut Canvas) -> Result<(), super::SubmitError> {
             super::validate_target(target)?;
             let width = target.w.min(i32::MAX as usize) as i32;
@@ -226,8 +244,8 @@ pub mod commands {
 }
 
  
-/// Typed recording for a single CPU Canvas color pass. No image-pool,
-/// presentation, shader, or hardware capabilities are implied.
+/// Typed recording for a single software color pass on a Canvas or pool image.
+/// No presentation, shader, or hardware capabilities are implied.
 pub mod render {
     use super::commands::{self, Command, CommandBuffer, Encoder};
     use crate::canvas::Color;
@@ -254,7 +272,7 @@ pub mod render {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Load { Preserve, Clear(Color) }
 
-    /// Immutable blend state for a solid fill onto an opaque CPU Canvas.
+    /// Immutable blend state for a software solid fill.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct SolidPipeline { opacity: u8 }
 
@@ -295,12 +313,98 @@ pub mod render {
     impl Pass {
         pub(super) fn bounds(&self) -> (usize, usize, usize, usize) { self.area.bounds }
         pub(super) fn commands(&self) -> &CommandBuffer { &self.buffer }
+
+        // The queue has validated the area against the image descriptor. The
+        // pool allocates the complete tightly packed byte buffer at creation.
+        pub(super) fn draw_image(&self, desc: super::ImageDesc, bytes: &mut [u8]) {
+            let (left, top, right, bottom) = self.bounds();
+            let stride = desc.width as usize * 4;
+            for (command, alpha) in self.buffer.draws() {
+                if alpha == 0 { continue; }
+                let (l, t, r, b, color) = match command {
+                    Command::Clear(color) => (left, top, right, bottom, color),
+                    Command::Rect { x, y, w, h, color } => (
+                        left.max(x.max(0) as usize), top.max(y.max(0) as usize),
+                        right.min((x + w).max(0) as usize), bottom.min((y + h).max(0) as usize), color,
+                    ),
+                };
+                if l >= r || t >= b { continue; }
+                let mut rgb = [(color >> 16) as u8, (color >> 8) as u8, color as u8];
+                if desc.format == super::Format::Bgra8 { rgb.swap(0, 2); }
+                for row in t..b {
+                    let offset = row * stride;
+                    for pixel in bytes[offset + l * 4..offset + r * 4].chunks_exact_mut(4) {
+                        if alpha == u8::MAX {
+                            pixel.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                        } else {
+                            // Straight-alpha source-over; weight is nonzero because
+                            // zero opacity is skipped. Intermediate sums fit u32.
+                            let src = u32::from(alpha) * 255;
+                            let dst = u32::from(pixel[3]) * (255 - u32::from(alpha));
+                            let weight = src + dst;
+                            for c in 0..3 {
+                                pixel[c] = ((u32::from(rgb[c]) * src + u32::from(pixel[c]) * dst + weight / 2) / weight) as u8;
+                            }
+                            pixel[3] = ((weight + 127) / 255) as u8;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::{agx::{SoftwareQueue, SubmitError}, Canvas};
+        use crate::{agx::{resources, state::{self, ImageBarrier, ImageState}, Capabilities, Format, ImageDesc, SoftwareQueue, SubmitError}, Canvas};
+
+        #[test]
+        fn image_pass_writes_straight_alpha_in_declared_byte_order() {
+            for (format, expected) in [
+                (Format::Rgba8, [0, 0, 0, 0, 6, 11, 187, 192, 0x11, 0x22, 0x33, 255]),
+                (Format::Bgra8, [0, 0, 0, 0, 187, 11, 6, 192, 0x33, 0x22, 0x11, 255]),
+            ] {
+                let mut pool = resources::ImagePool::new(Capabilities::software(12), 12);
+                let image = pool.create(ImageDesc { width: 3, height: 1, format }).unwrap();
+                pool.barrier(image, ImageBarrier { before: ImageState::Undefined, after: ImageState::ColorAttachment }).unwrap();
+                let area = Area::new(1, 0, 2, 1).unwrap();
+                let mut p = PassEncoder::begin(area, Load::Preserve).unwrap();
+                let half = SolidPipeline::source_over(128);
+                p.draw_rect(half, (-2, 0, 5, 1), 0x112233).unwrap();
+                p.draw_rect(half, (1, 0, 1, 1), 0x0000ff).unwrap();
+                p.rect(2, 0, 1, 1, 0x112233).unwrap();
+                let mut queue = SoftwareQueue::default();
+                assert_eq!(queue.submit_image_pass(&p.finish(), &mut pool, image), Ok(1));
+                assert_eq!(queue.completed(), 1);
+                assert_eq!(pool.state(image), Ok(ImageState::ColorAttachment));
+                assert!(pool.bytes(image).is_err());
+                pool.barrier(image, ImageBarrier { before: ImageState::ColorAttachment, after: ImageState::TransferSrc }).unwrap();
+                assert_eq!(pool.bytes(image).unwrap(), expected);
+            }
+        }
+
+        #[test]
+        fn rejected_image_pass_does_not_draw_or_reserve_a_serial() {
+            let mut pool = resources::ImagePool::new(Capabilities::software(16), 16);
+            let mut foreign = resources::ImagePool::new(Capabilities::software(16), 16);
+            let desc = ImageDesc { width: 2, height: 2, format: Format::Rgba8 };
+            let image = pool.create(desc).unwrap();
+            let other = foreign.create(desc).unwrap();
+            let full = PassEncoder::begin(Area::new(0, 0, 2, 2).unwrap(), Load::Clear(0x112233)).unwrap().finish();
+            let too_large = PassEncoder::begin(Area::new(1, 1, 2, 2).unwrap(), Load::Clear(0xffffff)).unwrap().finish();
+            let mut queue = SoftwareQueue::default();
+            assert_eq!(queue.submit_image_pass(&full, &mut pool, other), Err(SubmitError::ImageTarget(resources::Error::InvalidHandle)));
+            assert_eq!(queue.submit_image_pass(&full, &mut pool, image), Err(SubmitError::ImageTarget(resources::Error::State(state::Error::StateMismatch))));
+            pool.barrier(image, ImageBarrier { before: ImageState::Undefined, after: ImageState::ColorAttachment }).unwrap();
+            assert_eq!(queue.submit_image_pass(&too_large, &mut pool, image), Err(SubmitError::InvalidRenderArea));
+            assert_eq!((queue.submitted(), queue.completed()), (0, 0));
+            pool.barrier(image, ImageBarrier { before: ImageState::ColorAttachment, after: ImageState::TransferSrc }).unwrap();
+            assert_eq!(pool.bytes(image).unwrap(), [0; 16]);
+            pool.barrier(image, ImageBarrier { before: ImageState::TransferSrc, after: ImageState::ColorAttachment }).unwrap();
+            assert_eq!(queue.submit_image_pass(&full, &mut pool, image), Ok(1));
+            pool.barrier(image, ImageBarrier { before: ImageState::ColorAttachment, after: ImageState::TransferSrc }).unwrap();
+            assert_eq!(pool.bytes(image).unwrap(), [0x11, 0x22, 0x33, 255].repeat(4));
+        }
 
         #[test]
         fn clear_then_draw_is_limited_to_pass_and_damage() {
@@ -622,6 +726,11 @@ pub mod resources {
             let slot = self.slots.get_mut(h.slot).ok_or(Error::InvalidHandle)?;
             if slot.generation != h.generation { return Err(Error::InvalidHandle); }
             slot.image.as_mut().ok_or(Error::InvalidHandle)
+        }
+        pub(super) fn color_attachment_mut(&mut self, h: ImageHandle) -> Result<(ImageDesc, &mut [u8]), Error> {
+            let image = self.image_mut(h)?;
+            if image.state != ImageState::ColorAttachment { return Err(Error::State(state::Error::StateMismatch)); }
+            Ok((image.desc, &mut image.bytes))
         }
         /// Software pool images cannot be presented or used for compute.
         pub fn barrier(&mut self, h: ImageHandle, barrier: ImageBarrier) -> Result<(), Error> {
