@@ -166,6 +166,12 @@ impl SoftwareQueue {
     /// Source and destination rectangles must fit their respective images.
     /// Uses the same checked, non-aliasing resource views as one-to-one blits.
     pub fn sample_image(&mut self, pool: &mut resources::ImagePool, source: resources::ImageHandle, target: resources::ImageHandle, src: render::Area, dst: render::Area, blend: render::TextureBlend) -> Result<u64, SubmitError> {
+        self.sample_image_filtered(pool, source, target, src, dst, blend, render::Filter::Nearest)
+    }
+
+    /// Sample with explicit filtering. Bilinear interpolation is alpha-weighted
+    /// to prevent hidden RGB in transparent pixels from producing color fringes.
+    pub fn sample_image_filtered(&mut self, pool: &mut resources::ImagePool, source: resources::ImageHandle, target: resources::ImageHandle, src: render::Area, dst: render::Area, blend: render::TextureBlend, filter: render::Filter) -> Result<u64, SubmitError> {
         let views = pool.blit_views(source, target).map_err(SubmitError::ImageTarget)?;
         let (sl, st, sr, sb) = src.bounds();
         let (dl, dt, dr, db) = dst.bounds();
@@ -186,7 +192,10 @@ impl SoftwareQueue {
                 let sx = sl + (((2 * (x - dl) as u128 + 1) * sw as u128) / (2 * dw as u128)) as usize;
                 let from = sy * src_stride + sx * 4;
                 let to = y * dst_stride + x * 4;
-                let mut pixel = [views.source[from], views.source[from+1], views.source[from+2], views.source[from+3]];
+                let mut pixel = match filter {
+                    render::Filter::Nearest => [views.source[from], views.source[from+1], views.source[from+2], views.source[from+3]],
+                    render::Filter::Linear => render::linear_sample(views.source, src_stride, (sl, st, sr, sb), (x-dl, y-dt), (dw, dh)),
+                };
                 if swizzle { pixel.swap(0, 2); }
                 let out = &mut views.target[to..to+4];
                 match blend {
@@ -350,6 +359,39 @@ pub mod render {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum TextureBlend { Replace, SourceOver(u8) }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Filter { Nearest, Linear }
+
+    // Fixed-point texel-center mapping with clamp-to-source-area edges.
+    // The 16-bit fraction and u64 weights make interpolation deterministic.
+    fn axis_sample(index: usize, output: u64, input: usize) -> (usize, usize, u64) {
+        let center = (((2 * index as u128 + 1) * input as u128 * 32768) / output as u128) as i128 - 32768;
+        let clamped = center.clamp(0, (input as i128 - 1) * 65536);
+        let first = (clamped / 65536) as usize;
+        (first, (first + 1).min(input - 1), (clamped % 65536) as u64)
+    }
+
+    pub(super) fn linear_sample(bytes: &[u8], stride: usize, bounds: (usize, usize, usize, usize), pos: (usize, usize), size: (u64, u64)) -> [u8; 4] {
+        let (l,t,r,b) = bounds;
+        let (x0,x1,fx) = axis_sample(pos.0, size.0, r-l);
+        let (y0,y1,fy) = axis_sample(pos.1, size.1, b-t);
+        let one = 65536u64;
+        let weights = [(one-fx)*(one-fy), fx*(one-fy), (one-fx)*fy, fx*fy];
+        let points = [(x0,y0),(x1,y0),(x0,y1),(x1,y1)];
+        let mut alpha = 0u64;
+        let mut colors = [0u64;3];
+        for (i,(x,y)) in points.into_iter().enumerate() {
+            let offset = (t+y)*stride+(l+x)*4;
+            let aw = u64::from(bytes[offset+3])*weights[i];
+            alpha += aw;
+            for c in 0..3 { colors[c] += u64::from(bytes[offset+c])*aw; }
+        }
+        let a = ((alpha + (1u64<<31)) >> 32) as u8;
+        if a == 0 { return [0;4]; }
+        [((colors[0]+alpha/2)/alpha) as u8, ((colors[1]+alpha/2)/alpha) as u8, ((colors[2]+alpha/2)/alpha) as u8, a]
+    }
+
 
     /// Straight-alpha source-over for both solid and sampled pixels.
     pub(super) fn blend_pixel(pixel: &mut [u8], rgb: [u8; 3], alpha: u8) {
@@ -519,6 +561,16 @@ pub mod render {
                 pool.barrier(source, ImageBarrier { before: ImageState::ShaderRead, after: ImageState::TransferSrc }).unwrap();
                 assert_eq!(pool.bytes(source).unwrap(), input);
             }
+        }
+
+        #[test]
+        fn linear_filter_clamps_edges_and_ignores_hidden_transparent_rgb() {
+            let pixels = [255,0,0,255, 0,0,255,0];
+            assert_eq!(linear_sample(&pixels,8,(0,0,2,1),(0,0),(3,1)), [255,0,0,255]);
+            assert_eq!(linear_sample(&pixels,8,(0,0,2,1),(1,0),(3,1)), [255,0,0,128]);
+            assert_eq!(linear_sample(&pixels,8,(0,0,2,1),(2,0),(3,1)), [0,0,0,0]);
+            assert_eq!(linear_sample(&pixels,8,(1,0,2,1),(0,0),(1,1)), [0,0,0,0]);
+            assert_eq!(linear_sample(&[0,0,0,255,255,255,255,255],8,(0,0,2,1),(0,0),(1,1)), [128,128,128,255]);
         }
 
         #[test]
