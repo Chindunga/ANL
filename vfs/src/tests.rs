@@ -295,6 +295,16 @@ fn online_repair_refuses_live_or_pending_file_state() {
     let held = v.hold(&ALICE, root_path).unwrap();
     assert_eq!(v.repair_root(&ADMIN), Err(FsError::Busy));
     v.release(held);
+    let incoming = v.begin(&ALICE, "/home/alice/incoming.txt", 10).unwrap();
+    assert_eq!(v.repair_root(&ADMIN), Err(FsError::Busy));
+    v.abandon(incoming);
+    v.write_file(&ADMIN, "/media/stick/held.txt", b"held", false).unwrap();
+    let held = v.hold(&ADMIN, "/media/stick/held.txt").unwrap();
+    assert_eq!(v.repair_mount(&ADMIN, "stick"), Err(FsError::Busy));
+    v.release(held);
+    let incoming = v.begin(&ADMIN, "/media/stick/incoming.txt", 10).unwrap();
+    assert_eq!(v.repair_mount(&ADMIN, "stick"), Err(FsError::Busy));
+    v.abandon(incoming);
     let pc: &'static TestCache = Box::leak(Box::new(TestCache(Default::default(), Default::default())));
     v.cache = Some(pc);
     pc.0.lock().unwrap().insert(String::from("/media/stick/dirty.txt"), b"not yet persistent".to_vec());

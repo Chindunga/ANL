@@ -762,6 +762,7 @@ impl<S: Sectors> Fat<S> {
     /// whose chain is shorter is shortened to what it has; clusters no file owns are freed; the free count is
     /// recounted. Returns what was changed (empty: nothing needed fixing).
     pub fn repair(&mut self) -> Result<Vec<String>> {
+        if self.parts.busy() { return Err(FsError::Busy); }
         if self.ro && !self.hurt { return Err(FsError::ReadOnly); }
         let mut fixed = Vec::new();
         // The mount put it right (`join_root`), and it is written with the rest.

@@ -87,6 +87,8 @@ pub(crate) struct Parts {
     own: Vec<(u64, u64)>,
 }
 impl Parts {
+    /// Repairs must not reclaim units that are pinned only in memory.
+    pub fn busy(&self) -> bool { !self.held.is_empty() || !self.fresh.is_empty() }
     fn next(&mut self) -> u32 {
         loop {
             self.last = self.last.wrapping_add(1).max(1);

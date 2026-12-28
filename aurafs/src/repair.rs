@@ -435,6 +435,9 @@ impl<D: BlockDevice> AuraFs<D> {
     /// done. A large repair is written in several steps, each of which leaves a volume that is better than before.
     pub fn repair(&mut self, c: &Cred) -> Result<Vec<String>> {
         if !c.admin { return Err(FsError::Denied); }
+        // Repair rebuilds the allocation map; held or incoming file blocks
+        // may be absent from that map while still owned by a live handle.
+        if !self.holds.is_empty() || !self.fresh.is_empty() { return Err(FsError::Busy); }
         if self.sharing.is_some() { return Err(FsError::Unsupported); }
         self.mending = Some(true);
         let r = self.edit(|fs| fs.mend(true));

@@ -37,7 +37,7 @@ Y = yes, R = read only, – = not supported (the operation fails cleanly, see be
 | Largest file through the file service | As the disk | Read as the disk, written 32 MiB | 4 GiB | As the disk | 16 TiB with 4 KiB blocks | As the format | As the disk | As the disk | As the disk |
 | Most that is added to a file at one time | 32 MiB | 32 MiB | 24 MiB | 24 MiB | 24 MiB | – | – | – | – |
 
-Online `check repair` refuses a target with live mappings, queued mapped-file writebacks or native held files.
+Online `check repair` refuses a target with live mappings, queued mapped-file writebacks, held files or in-progress streaming writes.
 Root repair conservatively waits for all mappings in the visible tree, including mounted volumes. Close the relevant
 applications and let pending writes sync; repairs of individual mounted volumes do not disturb unrelated mounts.
 A damaged read-only filesystem may be repaired, but an explicitly read-only mount remains read-only.

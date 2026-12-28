@@ -94,3 +94,5 @@ Explicit mapped writeback on native mounted AuraFS now binds the mount generatio
 ### Online repair barrier
 
 `check repair` now enters the VFS repair barrier instead of reaching directly into filesystem backends. A live binding, shared cache/pending entry, or a native held file blocks repair; the root conservatively checks the whole visible tree. Damaged read-only volumes can still be repaired, except mounts explicitly marked read-only by policy. Host tests cover explicit bindings, held files and pending cache state. Offline repair remains available for an unmounted system image.
+
+The repair barrier is also enforced by AuraFS, FAT, exFAT and ext repair backends. Both open held-file snapshots and incoming streaming files pin units unknown to the on-disk allocation map, including a just-started zero-length upload; repair cannot reclaim them. This also protects direct backend use and fsd-managed foreign volumes. Tests cover the root and FAT-held/incoming paths.
