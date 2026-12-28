@@ -6023,7 +6023,7 @@ def desktops(q, require):
     k = q.mark(); keys("meta_l-ctrl-right"); require(r"wm: desktop 2 \(0 window", k, 15); q.shot("desktop-two")
     k = q.mark(); q.click(363, 721); require(r"wm: desktop 1 \([1-9]", k, 15); require(r"focus=Files", k, 15)
     k = q.mark(); keys("meta_l-ctrl-shift-right"); require(r"wm: desktop 2 \(1 window\(s\)\), with Files", k, 15); time.sleep(1.2); q.shot("desktop-files")
-    k = q.mark(); q.click(757, 16); require(r"wm: desktop 1 \([1-9]", k, 15); q.click(100, 300); q.run("echo on the first", r"out: on the first")
+    k = q.mark(); q.click(721, 16); require(r"wm: desktop 1 \([1-9]", k, 15); q.click(100, 300); q.run("echo on the first", r"out: on the first")
     k = q.mark(); keys("meta_l-2"); require(r"wm: desktop 2 \(1 window", k, 15)
     k = q.mark(); keys("meta_l-ctrl-shift-left"); require(r"wm: desktop 1 \([2-9]\d* window\(s\)\), with Files", k, 15)
     q.click(100, 300)
@@ -7023,7 +7023,7 @@ def wifi_smoke():
         q.run("net wifi", r"1 remembered \(not joined by itself until the next join\)")
         # The desktop's Wi-Fi menu (signal icon on the bar): a remembered network joins with a click, no passphrase.
         # Rows: AuroraNet, AuroraNet6, AuroraCafe, then Disconnect while connected.
-        WIFI_ICON, ROW0, ROW_DISCONNECT = (1177, 16), (1100, 107), (1100, 221)
+        WIFI_ICON, ROW0, ROW_DISCONNECT = (1141, 16), (1100, 107), (1100, 221)
         n = q.mark(); q.click(*WIFI_ICON); require(r"wifi menu: open, 3 network\(s\)", n, 15)
         n = q.mark(); q.click(*ROW0); require(r"wifi menu: joined 'AuroraNet'", n, 20)
         require(r"wifi: joined 'AuroraNet' \(WPA2-Personal: 4-way handshake done", n, 10)
@@ -9017,7 +9017,7 @@ if os.environ.get("ONLY") == "icons":
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
         q.run("open ~", r"files: /home/alice")
         q.shot("icons-files-light")
-        n = q.mark(); q.click(1120, 16); require(r"find: open", n)
+        n = q.mark(); q.click(1083, 16); require(r"find: open", n)
         q.type("report", enter=False); require(r'query="report"', n)
         q.shot("icons-find")
         n = q.mark(); q.mon("sendkey esc"); require(r"find: closed", n)
