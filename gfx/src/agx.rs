@@ -128,6 +128,40 @@ impl SoftwareQueue {
         self.timeline.complete_through(serial).map_err(SubmitError::Timeline)?;
         Ok(serial)
     }
+
+    /// Copy a rectangular image region one-to-one, replacing the destination
+    /// pixels while preserving straight alpha. No scaling or filtering.
+    pub fn blit_image(&mut self, pool: &mut resources::ImagePool, source: resources::ImageHandle, target: resources::ImageHandle, area: render::Area, dst: (usize, usize)) -> Result<u64, SubmitError> {
+        let views = pool.blit_views(source, target).map_err(SubmitError::ImageTarget)?;
+        let (l, t, r, b) = area.bounds();
+        let (width, height) = (r - l, b - t);
+        let (dx, dy) = dst;
+        let dx_end = dx.checked_add(width).ok_or(SubmitError::InvalidRenderArea)?;
+        let dy_end = dy.checked_add(height).ok_or(SubmitError::InvalidRenderArea)?;
+        if r > views.source_desc.width as usize || b > views.source_desc.height as usize
+            || dx_end > views.target_desc.width as usize || dy_end > views.target_desc.height as usize
+        {
+            return Err(SubmitError::InvalidRenderArea);
+        }
+        let serial = self.timeline.reserve().map_err(|_| SubmitError::SerialExhausted)?;
+        let src_stride = views.source_desc.width as usize * 4;
+        let dst_stride = views.target_desc.width as usize * 4;
+        let row_bytes = width * 4;
+        let swizzle = views.source_desc.format != views.target_desc.format;
+        for row in 0..height {
+            let from = (t + row) * src_stride + l * 4;
+            let to = (dy + row) * dst_stride + dx * 4;
+            let out = &mut views.target[to..to + row_bytes];
+            out.copy_from_slice(&views.source[from..from + row_bytes]);
+            if swizzle {
+                for pixel in out.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+            }
+        }
+        self.timeline.complete_through(serial).map_err(SubmitError::Timeline)?;
+        Ok(serial)
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +301,8 @@ pub mod render {
             let bottom = y.checked_add(height).ok_or(InvalidArea)?;
             Ok(Self { bounds: (x, y, right, bottom) })
         }
+
+        pub(super) fn bounds(self) -> (usize, usize, usize, usize) { self.bounds }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -404,6 +440,62 @@ pub mod render {
             assert_eq!(queue.submit_image_pass(&full, &mut pool, image), Ok(1));
             pool.barrier(image, ImageBarrier { before: ImageState::ColorAttachment, after: ImageState::TransferSrc }).unwrap();
             assert_eq!(pool.bytes(image).unwrap(), [0x11, 0x22, 0x33, 255].repeat(4));
+        }
+
+        #[test]
+        fn blit_copies_rows_and_swizzles_without_touching_other_pixels() {
+            for reverse_slots in [false, true] {
+                let mut pool = resources::ImagePool::new(Capabilities::software(96), 96);
+                let source_desc = ImageDesc { width: 3, height: 2, format: Format::Rgba8 };
+                let target_desc = ImageDesc { width: 4, height: 2, format: Format::Bgra8 };
+                let (source, target) = if reverse_slots {
+                    let target = pool.create(target_desc).unwrap();
+                    (pool.create(source_desc).unwrap(), target)
+                } else {
+                    (pool.create(source_desc).unwrap(), pool.create(target_desc).unwrap())
+                };
+                pool.barrier(source, ImageBarrier { before: ImageState::Undefined, after: ImageState::TransferDst }).unwrap();
+                let input = [1, 2, 3, 0, 11, 12, 13, 14, 21, 22, 23, 24, 31, 32, 33, 34, 41, 42, 43, 44, 51, 52, 53, 54];
+                pool.upload(source, 0, &input).unwrap();
+                pool.barrier(source, ImageBarrier { before: ImageState::TransferDst, after: ImageState::ShaderRead }).unwrap();
+                pool.barrier(target, ImageBarrier { before: ImageState::Undefined, after: ImageState::ColorAttachment }).unwrap();
+                let mut q = SoftwareQueue::default();
+                assert_eq!(q.blit_image(&mut pool, source, target, Area::new(1, 0, 2, 2).unwrap(), (1, 0)), Ok(1));
+                assert_eq!(q.completed(), 1);
+                assert_eq!(pool.state(target), Ok(ImageState::ColorAttachment));
+                pool.barrier(target, ImageBarrier { before: ImageState::ColorAttachment, after: ImageState::TransferSrc }).unwrap();
+                assert_eq!(pool.bytes(target).unwrap(), [
+                    0,0,0,0, 13,12,11,14, 23,22,21,24, 0,0,0,0,
+                    0,0,0,0, 43,42,41,44, 53,52,51,54, 0,0,0,0
+                ]);
+                pool.barrier(source, ImageBarrier { before: ImageState::ShaderRead, after: ImageState::TransferSrc }).unwrap();
+                assert_eq!(pool.bytes(source).unwrap(), input);
+            }
+        }
+
+        #[test]
+        fn invalid_blits_are_atomic_and_leave_the_timeline_untouched() {
+            let mut pool = resources::ImagePool::new(Capabilities::software(32), 32);
+            let desc = ImageDesc { width: 2, height: 2, format: Format::Rgba8 };
+            let src = pool.create(desc).unwrap();
+            let dst = pool.create(desc).unwrap();
+            let area = Area::new(0, 0, 2, 2).unwrap();
+            let mut q = SoftwareQueue::default();
+            assert_eq!(q.blit_image(&mut pool, src, src, area, (0, 0)), Err(SubmitError::ImageTarget(resources::Error::AliasedImages)));
+            assert_eq!(q.blit_image(&mut pool, src, dst, area, (0, 0)), Err(SubmitError::ImageTarget(resources::Error::State(state::Error::StateMismatch))));
+            pool.barrier(src, ImageBarrier { before: ImageState::Undefined, after: ImageState::TransferDst }).unwrap();
+            pool.upload(src, 0, &[123; 16]).unwrap();
+            pool.barrier(src, ImageBarrier { before: ImageState::TransferDst, after: ImageState::ShaderRead }).unwrap();
+            pool.barrier(dst, ImageBarrier { before: ImageState::Undefined, after: ImageState::ColorAttachment }).unwrap();
+            assert_eq!(q.blit_image(&mut pool, src, dst, area, (usize::MAX, 0)), Err(SubmitError::InvalidRenderArea));
+            assert_eq!(q.blit_image(&mut pool, src, dst, Area::new(1, 0, 2, 1).unwrap(), (0, 0)), Err(SubmitError::InvalidRenderArea));
+            assert_eq!((q.submitted(), q.completed()), (0, 0));
+            pool.barrier(dst, ImageBarrier { before: ImageState::ColorAttachment, after: ImageState::TransferSrc }).unwrap();
+            assert_eq!(pool.bytes(dst).unwrap(), [0; 16]);
+            pool.barrier(dst, ImageBarrier { before: ImageState::TransferSrc, after: ImageState::ColorAttachment }).unwrap();
+            assert_eq!(q.blit_image(&mut pool, src, dst, area, (0, 0)), Ok(1));
+            pool.barrier(dst, ImageBarrier { before: ImageState::ColorAttachment, after: ImageState::TransferSrc }).unwrap();
+            assert_eq!(pool.bytes(dst).unwrap(), [123; 16]);
         }
 
         #[test]
@@ -668,9 +760,15 @@ pub mod resources {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct ImageHandle { pool: u64, slot: usize, generation: u64 }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Error { Descriptor(DescriptorError), Budget, Limit, Allocation, InvalidHandle, Range, State(state::Error) }
+    pub enum Error { Descriptor(DescriptorError), Budget, Limit, Allocation, InvalidHandle, AliasedImages, Range, State(state::Error) }
     struct Image { desc: ImageDesc, bytes: Vec<u8>, state: ImageState }
     struct Slot { generation: u64, image: Option<Image> }
+    pub(super) struct BlitViews<'a> {
+        pub(super) source_desc: ImageDesc,
+        pub(super) source: &'a [u8],
+        pub(super) target_desc: ImageDesc,
+        pub(super) target: &'a mut [u8],
+    }
     pub struct ImagePool {
         id: u64,
         caps: Capabilities,
@@ -732,6 +830,28 @@ pub mod resources {
             if image.state != ImageState::ColorAttachment { return Err(Error::State(state::Error::StateMismatch)); }
             Ok((image.desc, &mut image.bytes))
         }
+        pub(super) fn blit_views(&mut self, source: ImageHandle, target: ImageHandle) -> Result<BlitViews<'_>, Error> {
+            let from_state = self.image(source)?.state;
+            let to_state = self.image(target)?.state;
+            if source.slot == target.slot { return Err(Error::AliasedImages); }
+            if from_state != ImageState::ShaderRead || to_state != ImageState::ColorAttachment {
+                return Err(Error::State(state::Error::StateMismatch));
+            }
+            let (from, to) = if source.slot < target.slot {
+                let (left, right) = self.slots.split_at_mut(target.slot);
+                (&left[source.slot], &mut right[0])
+            } else {
+                let (left, right) = self.slots.split_at_mut(source.slot);
+                (&right[0], &mut left[target.slot])
+            };
+            let input = from.image.as_ref().ok_or(Error::InvalidHandle)?;
+            let output = to.image.as_mut().ok_or(Error::InvalidHandle)?;
+            Ok(BlitViews {
+                source_desc: input.desc, source: &input.bytes,
+                target_desc: output.desc, target: &mut output.bytes,
+            })
+        }
+
         /// Software pool images cannot be presented or used for compute.
         pub fn barrier(&mut self, h: ImageHandle, barrier: ImageBarrier) -> Result<(), Error> {
             let image = self.image_mut(h)?;

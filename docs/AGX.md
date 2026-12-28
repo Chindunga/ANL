@@ -254,3 +254,25 @@ tests written/run, verification result, assumptions and remaining defects.
 - Local verification: `cargo +nightly-2026-12-20 test -p aurora-gfx -p appkit`
   passed, including both new attachment tests. QEMU and physical results
   for this revision are not yet established.
+
+### Validated one-to-one software image blits
+
+- GPT checkpoint 8ebc322 passed [Host tests](https://github.com/Chindunga/ANL/actions/runs/52219537834)
+  and [QEMU smoke](https://github.com/Chindunga/ANL/actions/runs/52219537812).
+  The full Main suite was skipped; these runs are not hardware validation.
+- `SoftwareQueue::blit_image` copies an unscaled rectangular region between
+  distinct live images in the same pool. Source and target must be in
+  `ShaderRead` and `ColorAttachment`, respectively. The checked rectangles
+  must fit entirely in both images. An invalid submission leaves pixels,
+  resource states and queue serials unchanged.
+- Blits replace destination pixels, preserve straight alpha, and swap
+  red and blue only when converting between RGBA8 and BGRA8. The queue
+  copies directly between disjoint image buffers without allocating a
+  staging image. There is no blending, filtering, shader execution, GPU
+  support, or new C ABI.
+- Tests cover differing row strides, both allocation orders, channel
+  conversion, alpha retention, unchanged surrounding pixels, same-format
+  copy, aliased handles, wrong state and out-of-bounds requests.
+- Local verification: `cargo +nightly-2026-12-20 test -p aurora-gfx -p appkit`
+  passed, including both new blit tests. QEMU and hardware results for
+  this change are not yet established.
