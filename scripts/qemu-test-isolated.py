@@ -1690,6 +1690,7 @@ def task_manager_smoke():
         signin(q, "2222", "bob")
         if re.search(r"wm: open Task Manager", log()[n:]):
             raise RuntimeError("Task Manager opened while locked")
+        require(r"proc: spawned agentd pid \d+ uid 1001", n)
         n = q.mark(); q.mon("sendkey ctrl-shift-esc"); require(r"wm: open Task Manager", n)
         n = q.mark(); q.mon("sendkey ctrl-tab"); require(r"tasks: processes \(3 visible\)", n)  # kernel, bob's shell and agentd
         n = q.mark(); q.mon("sendkey meta_l-l"); require(r"frame: [^\n]*locked=true", n)
@@ -6183,7 +6184,7 @@ def mend_smoke():
         q.run("read /public/shared-letter.txt", r"out: for everyone")
         time.sleep(1)
         if "the administrator was told of damage" in log(): failures.append("mend: the administrator was told twice")
-        q.run("dup /bin/hello /public/long.bin"); q.run("sum /public/long.bin", r"out: [0-9a-f]{64}")
+        q.run("dup /bin/sdkdemo /public/long.bin"); q.run("sum /public/long.bin", r"out: [0-9a-f]{64}")
         q.run("sync")
     finally:
         q.quit()
