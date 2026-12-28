@@ -305,3 +305,18 @@ tests written/run, verification result, assumptions and remaining defects.
   in encoded byte space, not linear-light color space.
 - Next: bilinear filtering with premultiplied-alpha interpolation, explicit
   color-space contracts, and integration with layer composition after tests.
+
+### Deterministic bilinear texture sampling — 87f8a17
+
+- Added render::Filter::{Nearest, Linear} and SoftwareQueue::sample_image_filtered.
+  Existing sample_image retains its nearest-neighbor behavior.
+- Linear sampling uses clamped texel-center coordinates and 16-bit fixed-point
+  fractions; four samples are interpolated in premultiplied-alpha form and
+  returned to straight alpha. Fully transparent output is canonical transparent
+  black, avoiding color fringes from hidden RGB. Existing resource, state, bounds,
+  channel-order, blend and timeline checks are reused.
+- Regression coverage checks source-region edge clamping, 1-pixel dimensions,
+  transparent RGB rejection, and midpoint interpolation. Tests written; CI
+  results for this commit not yet established.
+- Encoded-byte color interpolation is retained; no linear-light conversion,
+  GPU execution, or new external dependency is introduced.
