@@ -23,8 +23,10 @@ permissions:
   contents: read
 
 concurrency:
+  # Keep an active verification run alive when development pushes arrive.
+  # A newer pending run may replace an older pending run; active runs finish.
   group: qemu-smoke-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 # Pinned: nightly 2026-12-21 fails to build compiler_builtins with -Zsanitizer=kcfi
 # ("symbol '__cfi_' is already defined"). Move the pin forward once a newer nightly builds.
@@ -165,7 +167,7 @@ jobs:
           retention-days: 14
 
       - name: Result
-        if: always()
+        if: ${{ !cancelled() }}
         run: |
           echo "process: ${{ steps.process.outcome }}, services: ${{ steps.services.outcome }}, gpu: ${{ steps.gpu.outcome }}, wifi: ${{ steps.wifi.outcome }}, ec: ${{ steps.ec.outcome }}, usb: ${{ steps.usb.outcome }}, ipv6: ${{ steps.ipv6.outcome }}, clock: ${{ steps.clock.outcome }}, updates: ${{ steps.updates.outcome }}, apps: ${{ steps.apps.outcome }}, system-update: ${{ steps.system.outcome }}, main: ${{ steps.main.outcome }}"
           test "${{ steps.process.outcome }}" = success && test "${{ steps.services.outcome }}" = success && test "${{ steps.gpu.outcome }}" = success && test "${{ steps.wifi.outcome }}" = success && test "${{ steps.ec.outcome }}" = success && test "${{ steps.usb.outcome }}" = success && test "${{ steps.ipv6.outcome }}" = success && test "${{ steps.clock.outcome }}" = success && test "${{ steps.updates.outcome }}" = success && test "${{ steps.apps.outcome }}" = success && test "${{ steps.system.outcome }}" = success && test "${{ steps.main.outcome }}" != failure
