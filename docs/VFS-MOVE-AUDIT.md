@@ -65,3 +65,10 @@ The host suite at 94fd333 passed all new guarded-copy/move regressions, but fail
 ### Mandatory file-service locks and additional fault injection
 
 Sliced copy/move/removal now exposes the actual mutation to the file service's exclusive-lock policy before each write, publication, deletion and cleanup. The first synchronous slice and same-volume directory renames are checked against the effective mutation subtree; resumed jobs use their calling process identity (or no user lock ownership for abandoned jobs). Because foreign path aliases cannot yet be proved, lock admission, waiting fairness and mandatory writes conservatively use the named mount as one lock domain. Explicit recursive removal is terminal on error. New tests cover locks acquired during copy/deletion/cleanup, alias fairness, stale backend epochs and failed destination flushes. Direct/non-file-service writers and mapped writeback still require further policy integration; see FILESYSTEMS.md.
+
+
+### Partition alias boundary
+
+Partition discovery now rejects an entire MBR or GPT table if any occupied extents overlap, are empty, wrap or exceed valid device/metadata bounds. Adjacent extents and original partition numbering remain valid. Unknown and extended-container regions participate in validation, and kernel swap allocation and mounting share a single checked partition table. The image-inspection tool also refuses malformed tables instead of trying a whole-disk fallback. Damaged GPT signatures cannot designate blank media, and automatic root selection additionally samples the tail block. The latter is a conservative sample, not proof that every sector is blank.
+
+Added synthetic MBR/GPT overlap, adjacency, geometry and missing-protective-entry regressions. This closes table-defined overlapping views, not hardware multipath aliases, external disk writers or GPT CRC/backup-table consistency. Full validation of the new code is pending CI.

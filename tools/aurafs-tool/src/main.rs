@@ -31,13 +31,12 @@ fn die(m: impl std::fmt::Display) -> ! { eprintln!("aurafs: {m}"); exit(1) }
 
 /// Every volume on a disk image, read-only: each partition, or the whole disk when it has no table.
 fn volumes(img: &str) -> Vec<Box<dyn vfs::Volume>> {
-    use vfs::{part, MemDisk, Partition, Sectors, Shared};
+    use vfs::{part, MemDisk, Partition, Shared};
     let d = Shared::new(MemDisk(std::fs::read(img).unwrap_or_else(|e| die(format!("{img}: {e}")))));
-    let mut parts: Vec<(u64, u64)> = part::scan(&mut d.clone()).iter().map(|p| (p.start, p.count)).collect();
-    if parts.is_empty() { parts.push((0, d.sector_count())); }
+    let parts = part::scan_checked(&mut d.clone()).unwrap_or_else(|e| die(format!("{img}: unusable partition table: {}", e.as_str())));
     let mut out = Vec::new();
-    for (start, count) in parts {
-        let mut dev = Partition { disk: d.clone(), start, count };
+    for p in parts {
+        let mut dev = Partition { disk: d.clone(), start: p.start, count: p.count };
         let kind = part::identify(&mut dev, 0);
         let mut notes = Vec::new();
         if let Ok(v) = vfs::open_volumes(dev, kind, true, &mut notes) { out.extend(v); }

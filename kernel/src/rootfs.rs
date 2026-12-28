@@ -277,10 +277,14 @@ pub(crate) fn mount_root(now: u64, probes: Vec<hw::Probe>, drives: &mut Vec<Stri
         }
     }
     // Don't format if the header is zero but early metadata, a recovery
-    // block, an ISO descriptor or a Btrfs superblock still exists.
+    // block, an ISO descriptor or a Btrfs superblock still exists. A lost
+    // primary GPT can also leave its backup at the end of the disk.
     let blank = |d: &mut Disk, b0: &[u8]| b0.iter().all(|&x| x == 0) && (1..=16u64).all(|n| {
         let mut b = alloc::vec![0u8; aurafs::BLOCK];
         n >= d.block_count() || (d.read_block(n, &mut b).is_ok() && b.iter().all(|&x| x == 0))
+    }) && d.block_count().checked_sub(1).is_some_and(|last| {
+        let mut b = alloc::vec![0u8; aurafs::BLOCK];
+        d.read_block(last, &mut b).is_ok() && b.iter().all(|&x| x == 0)
     });
     let existing = cands.iter_mut().position(|(disk, b0, _)| {
         if aurafs::probe(b0) { return true; }
@@ -339,12 +343,12 @@ impl SwapPart {
     /// Claims a partition only if it is blank, set up by mkswap, or already an AuroraOS swap partition.
     fn claim(mut dev: vfs::Shared<Raw>, start: u64, count: u64, src: &str) -> Result<SwapPart, &'static str> {
         use vfs::Sectors;
+        let slots = (count.saturating_sub(8) / SWAP_SLOT_SECTORS).min(4096) as u32;
+        if slots == 0 { return Err("too small"); }
         let mut b = alloc::vec![0u8; 4096];
         dev.read_sectors(start, &mut b).map_err(|_| "unreadable")?;
         let ours = &b[0..8] == b"AURASWAP";
         if !(ours || &b[4086..4096] == b"SWAPSPACE2" || b.iter().all(|&x| x == 0)) { return Err("it holds data (only blank, mkswap or AuroraOS swap partitions are used)"); }
-        let slots = (count.saturating_sub(8) / SWAP_SLOT_SECTORS).min(4096) as u32;
-        if slots == 0 { return Err("too small"); }
         let mut h = alloc::vec![0u8; 512];
         h[0..8].copy_from_slice(b"AURASWAP");
         let note = format!("
@@ -394,9 +398,12 @@ pub(crate) fn mount_others(v: &mut vfs::Vfs<Disk>, others: Vec<(Disk, String)>, 
     for (d, desc) in others {
         let dev = String::from(desc.split_whitespace().next().unwrap_or("disk"));
         let sh = Shared::new(Raw(vfs::Blocks::new(d)));
+        // Scan once before claiming swap or exposing any writable volume view.
+        // The same validated, non-overlapping ranges must be used for both.
+        let parts = vfs::part::scan_checked(&mut sh.clone());
         // The first swap partition that holds nothing else becomes the disk swap area.
         if swap.is_none() {
-            for p in vfs::part::scan(&mut sh.clone()) {
+            for p in parts.as_ref().into_iter().flatten() {
                 if p.kind != "Linux swap" { continue; }
                 let src = format!("{}p{}", dev, p.index);
                 match SwapPart::claim(sh.clone(), p.start, p.count, &src) {
@@ -411,7 +418,10 @@ pub(crate) fn mount_others(v: &mut vfs::Vfs<Disk>, others: Vec<(Disk, String)>, 
             }
         }
         v.disks.push((dev.clone(), alloc::boxed::Box::new(sh.clone())));
-        let notes = mount_disk(v, sh, &dev, epoch);
+        let notes = match parts {
+            Ok(parts) => mount_parts(v, sh, &dev, epoch, parts),
+            Err(e) => bad_partition_table(&dev, e),
+        };
         if !notes.is_empty() {
             for l in drives.iter_mut() { if l.starts_with(&desc) { *l = format!("{}  {}", l, notes.join(", ")); } }
         }
@@ -422,12 +432,26 @@ pub(crate) fn mount_others(v: &mut vfs::Vfs<Disk>, others: Vec<(Disk, String)>, 
 /// (FAT, exFAT, ext2/3/4, NTFS, APFS, ISO 9660). New disks are admin-only
 /// until the admin shares them. Returns one note per partition.
 pub(crate) fn mount_disk<S: vfs::Sectors + Clone + 'static>(v: &mut vfs::Vfs<Disk>, mut sh: S, dev: &str, epoch: u64) -> Vec<String> {
+    match vfs::part::scan_checked(&mut sh) {
+        Ok(parts) => mount_parts(v, sh, dev, epoch, parts),
+        Err(e) => bad_partition_table(dev, e),
+    }
+}
+
+fn bad_partition_table(dev: &str, e: vfs::FsError) -> Vec<String> {
+    klog!("[warn] vfs: {} partition table not usable: {:?}", dev, e);
+    alloc::vec![format!("{} partition table not usable", dev)]
+}
+
+fn mount_parts<S: vfs::Sectors + Clone + 'static>(v: &mut vfs::Vfs<Disk>, sh: S, dev: &str, epoch: u64, parts: Vec<vfs::part::Part>) -> Vec<String> {
     use vfs::{part, Access, Partition};
     let mut notes: Vec<String> = Vec::new();
-    for p in part::scan(&mut sh) {
-        let kind = part::identify(&mut sh, p.start);
+    for p in parts {
         let src = if p.index == 0 { String::from(dev) } else { format!("{}p{}", dev, p.index) };
         let pd = Partition { disk: sh.clone(), start: p.start, count: p.count };
+        // Identification must also stay within the validated partition range
+        // (a short partition must not be classified using its neighbour).
+        let kind = part::identify(&mut pd.clone(), 0);
         // An encrypted AuraFS disk waits locked for its passphrase; a blank one may become one.
         if kind == "AuraFS encrypted" {
             klog!("[ ok ] vfs: {} is an encrypted AuraFS disk, locked (`volumes unlock {} <passphrase>`)", src, src);
