@@ -14,6 +14,16 @@ fn l(tag: &str) -> Locale { find(tag).unwrap() }
     assert_eq!(l("ar-EG").int(1234), "١٬٢٣٤");
 }
 
+#[test] fn fixed_precision_keeps_scale_and_output_width_in_sync() {
+    let en = l("en-US");
+    assert_eq!(en.fixed(12_345_678_901, 10), "1.2345678901");
+    assert_eq!(en.fixed(i64::MIN, 18), "-9.223372036854775808");
+    assert_eq!(en.fixed(i64::MIN, 19), "-0.9223372036854775808");
+    assert_eq!(en.fixed(1, u32::MAX), "0.0000000000000000001");
+    assert_eq!(en.fixed(i64::MIN, 0), "-9,223,372,036,854,775,808");
+    assert_eq!(l("ar-EG").fixed(-1, 10), "-٠٫٠٠٠٠٠٠٠٠٠١");
+}
+
 #[test] fn dates_and_times_follow_the_locale() {
     assert_eq!(l("en-US").date(2026, 12, 3), "12/03/2026");
     assert_eq!(l("en-GB").date(2026, 12, 3), "03/12/2026");

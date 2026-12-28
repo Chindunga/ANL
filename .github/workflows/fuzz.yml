@@ -21,6 +21,7 @@ on:
       - "aurafs/**"
       - "crypto/**"
       - "kernel/src/**"
+      - "netproto/**"
       - "scripts/fuzz.sh"
       - ".github/workflows/fuzz.yml"
 
