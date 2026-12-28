@@ -61,8 +61,9 @@ impl Copying {
 
     /// The file or folder that the next step begins with, and where it goes.
     pub fn next(&self) -> Option<(&str, &str)> { if self.long.is_none() && self.failed.is_none() { self.left.last().map(|(f, t)| (f.as_str(), t.as_str())) } else { None } }
-    /// What the next step looks into or removes, when nothing is copied.
-    pub fn removes(&self) -> Option<&str> { if self.only && self.failed.is_none() { self.remove.last().map(|(p, _)| p.as_str()) } else { None } }
+    /// What the next step looks into or deletes from the source, including post-copy move deletion.
+    /// Failure cleanup of the destination is not a source deletion.
+    pub fn removes(&self) -> Option<&str> { if self.copied && self.failed.is_none() { self.remove.last().map(|(p, _)| p.as_str()) } else { None } }
     /// Whether it is a folder with more than one thing to name.
     pub fn many(&self) -> bool { self.at != self.from }
 
@@ -88,10 +89,17 @@ impl Copying {
         Ok(false)
     }
 
-    /// Ends it with this error; the steps that are left remove what is there of it. Once all is copied it goes on.
+    /// Ends it with this error. Before a copy completes, its partial destination is cleaned up.
+    /// After a move has copied everything, stop source deletion and preserve the complete destination.
     pub fn fail<D: BlockDevice>(&mut self, fs: &mut Vfs<D>, e: FsError) {
-        if self.only { self.remove.clear(); self.failed.get_or_insert(e); }
-        if self.copied || self.failed.is_some() { return; }
+        if self.failed.is_some() { return; }
+        if self.copied {
+            if self.only || (self.moves && !self.remove.is_empty()) {
+                self.remove.clear();
+                self.failed = Some(e);
+            }
+            return;
+        }
         if let Some((h, w, _)) = self.long.take() { fs.abandon(w); fs.release(h); }
         self.left.clear();
         self.visited = 0;
@@ -331,5 +339,46 @@ mod tests {
         v.remove(&ALICE, "/home/alice/K/2").unwrap();
         let r = loop { match j.step(&mut v) { Ok(false) => {} r => break r } };
         assert_eq!((r, j.at.as_str()), (Err(FsError::Denied), "/home/alice/K/3x"));
+    }
+
+    #[test]
+    fn completed_move_exposes_source_deletion_and_stops_without_losing_copy() {
+        for error in [FsError::Busy, FsError::Denied] {
+            let mut v = with_folder(100_000);
+            let source = "/home/alice/Trip/a.txt";
+            let target = "/media/stick/a.txt";
+            let mut j = v.moving(&ALICE, source, target).unwrap().unwrap();
+            assert_eq!(j.removes(), None);
+            while !j.copied { assert_eq!(j.step(&mut v), Ok(false)); }
+            assert_eq!(j.removes(), Some(source));
+            j.fail(&mut v, error);
+            assert_eq!(j.removes(), None);
+            assert_eq!(j.step(&mut v), Err(error));
+            assert_eq!(v.read_file(&ALICE, source).unwrap(), vec![5; 5]);
+            assert_eq!(v.read_file(&ALICE, target).unwrap(), vec![5; 5]);
+        }
+    }
+
+    #[test]
+    fn stopped_move_preserves_complete_destination_after_partial_source_deletion() {
+        let mut v = with_folder(100_000);
+        let source = "/home/alice/Trip";
+        let target = "/media/stick/Trip";
+        let was = all(&mut v, source);
+        let mut j = v.moving(&ALICE, source, target).unwrap().unwrap();
+        while !j.copied { assert_eq!(j.step(&mut v), Ok(false)); }
+        assert_eq!(j.removes(), Some(source));
+        let removed = loop {
+            let path = j.removes().unwrap().to_string();
+            let file = v.stat(&ALICE, &path).unwrap().kind != NodeKind::Dir;
+            assert_eq!(j.step(&mut v), Ok(false));
+            if file { break path; }
+        };
+        assert!(!v.exists(&ALICE, &removed));
+        assert!(j.removes().is_some());
+        j.fail(&mut v, FsError::Busy);
+        assert_eq!(j.step(&mut v), Err(FsError::Busy));
+        assert_eq!(all(&mut v, target), was);
+        assert!(["a.txt", "more/long", "z.txt"].iter().any(|name| v.exists(&ALICE, &format!("{source}/{name}"))));
     }
 }

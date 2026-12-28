@@ -16,6 +16,10 @@ The [regression patch](vfs-move-regression.patch) is an opt-in reproduction agai
 - `vfs/src/lib.rs` exposes `pub root`, `pub mounts`, `pub Mount::vol`, and direct volume writes (`write_boot_setting`, `write_slot`). `aush/src/backup.rs` passes mutable volume references directly into backup making, restoring, and other operations. A counter added only to VFS write/remove/rename or note() therefore misses relevant changes. Direct volume repair, fsd restart, and failures after partial metadata publication need fail-closed invalidation too.
 - Current mount numbers differentiate a mount from an earlier volume under the same path, but do not distinguish mutations within a mount. The counter is not a content-generation token. Holding a file provides a read-only snapshot, not assurance that the live path is still that version.
 
+## Implemented authorization safeguard
+
+The subsequent narrow patch exposes pending source traversal/deletion from a completed move to the existing aush MAC check. Permission denial or cancellation stops further source removal while preserving the completed destination copy, including when an earlier source entry has already been removed. It does **not** establish file-version or destination ownership, so the four race regressions below remain outstanding. Rust execution of the three new safeguard tests is still awaiting CI.
+
 ## Reproduction cases
 
 On a scratch checkout of the recorded base, use `git apply docs/vfs-move-regression.patch` (or apply the four tests manually if the audit document is not present on that snapshot) and run the vfs host tests. The patch is intentionally not applied to regular CI. Existing behavior can delete a newly added source child, a source version written after copying, the only original after a destination is independently removed, or an unrelated destination child during cancellation cleanup. These tests express desired safe behavior and should currently fail; no production change is being proposed.
