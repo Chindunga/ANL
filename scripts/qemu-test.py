@@ -808,16 +808,17 @@ def make_boot8_disks():
     for f in (EXT4, NTFS, EXFAT, ISO):
         if os.path.exists(f): os.remove(f)
     t = "target/b8src"; subprocess.run(["rm", "-rf", t]); os.makedirs(t + "/Documents/Recipes")
-    open(t + "/Read me.txt", "w").write("Made on Linux by mkfs.ext4. AuroraOS reads and writes this ext4 volume.\n")
-    open(t + "/Documents/Recipes/sadza.md", "w").write("# Sadza\nWhite maize meal, water, patience.\n")
-    for i in range(300): open(f"{t}/Documents/note {i:03}.txt", "w").write(f"note {i}\n")   # indexed (htree) folder
+    with open(t + "/Read me.txt", "w") as f: f.write("Made on Linux by mkfs.ext4. AuroraOS reads and writes this ext4 volume.\n")
+    with open(t + "/Documents/Recipes/sadza.md", "w") as f: f.write("# Sadza\nWhite maize meal, water, patience.\n")
+    for i in range(300):  # indexed (htree) folder
+        with open(f"{t}/Documents/note {i:03}.txt", "w") as f: f.write(f"note {i}\n")
     fixture_sh(f"truncate -s 64M {EXT4} && mkfs.ext4 -q -F -L 'Linux Home' -d {t} {EXT4}")
     fixture_sh(f"truncate -s 16M {NTFS} && mkntfs -q -F -Q -L 'Windows Data' {NTFS}")
-    open("target/b8-win.txt", "w").write("Written on the host by ntfs-3g. AuroraOS reads NTFS.\n")
+    with open("target/b8-win.txt", "w") as f: f.write("Written on the host by ntfs-3g. AuroraOS reads NTFS.\n")
     fixture_sh(f"ntfscp -q {NTFS} target/b8-win.txt 'From Windows.txt'")
     fixture_sh(f"truncate -s 32M {EXFAT} && mkfs.exfat -L Camera {EXFAT}")
     i = "target/b8iso"; subprocess.run(["rm", "-rf", i]); os.makedirs(i + "/Music")
-    open(i + "/Music/Track list.txt", "w").write("1. Chimurenga\n2. Mbira dreams\n")
+    with open(i + "/Music/Track list.txt", "w") as f: f.write("1. Chimurenga\n2. Mbira dreams\n")
     fixture_sh(f"xorriso -as mkisofs -J -R -V AURORA_DISC -o {ISO} {i}")
 
 def exfat_names(img):
@@ -853,6 +854,15 @@ def exfat_names(img):
             i += 32
     walk(chain(root))
     return names
+
+def exfat_listing(img):
+    help_result = sh("dump.exfat --help")
+    # Match the short option itself, not a different option or prose with
+    # "-s" inside it. Older exfatprogs has no directory listing.
+    if re.search(r"(?<![\w-])-s(?![\w-])", help_result.stdout + help_result.stderr):
+        return fixture_sh(f"dump.exfat -r -s / {img}").stdout
+    return "\n".join(exfat_names(img))
+
 
 def boot8():
     make_boot8_disks()
@@ -912,6 +922,10 @@ def boot8():
     q.run('read "/media/aurora-disc/Music/Track list.txt"', r"out: [^\n]*no such file")
     if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("[fail] in boot8 serial log")
     q.quit()
+    check_boot8_disks()
+
+
+def check_boot8_disks():
     # Independent checks on the host.
     r = sh(f"e2fsck -fn {EXT4}"); print("host e2fsck -fn:", r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr.strip())
     if r.returncode != 0: failures.append("e2fsck after AuroraOS edits: " + r.stdout + r.stderr)
@@ -919,11 +933,10 @@ def boot8():
     if "Written by AuroraOS on ext4" not in c: failures.append("debugfs: From Aurora.txt")
     if "Recipes" in sh(f"debugfs -R 'ls /Documents' {EXT4}").stdout: failures.append("debugfs: Recipes still on ext4 after the move")
     if "first note.txt" not in sh(f"debugfs -R 'ls /' {EXT4}").stdout: failures.append("debugfs: renamed note missing")
-    r = sh(f"fsck.exfat -n {EXFAT}"); print("host fsck.exfat -n:", (r.stdout + r.stderr).strip().splitlines()[-1])
-    if r.returncode != 0: failures.append("fsck.exfat after AuroraOS edits: " + r.stdout + r.stderr)
-    d = sh(f"dump.exfat -r -s / {EXFAT}").stdout
-    if "-s" not in sh("dump.exfat --help").stdout + sh("dump.exfat --help").stderr:
-        d = "\n".join(exfat_names(EXFAT))   # exfatprogs before 1.2.3 has no directory listing
+    r = sh(f"fsck.exfat -n {EXFAT}"); lines = (r.stdout + r.stderr).strip().splitlines()
+    print("host fsck.exfat -n:", lines[-1] if lines else f"(exit {r.returncode}, no output)")
+    if r.returncode != 0: failures.append(f"fsck.exfat after AuroraOS edits ({r.returncode}): " + r.stdout + r.stderr)
+    d = exfat_listing(EXFAT)
     for want in ("Hello from Aurora.txt", "Recipes", "sadza.md"):
         if want not in d: failures.append(f"dump.exfat: {want} missing")
 
@@ -948,17 +961,44 @@ def make_boot9_disk():
     if os.path.exists(MEDIA): os.remove(MEDIA)
     fixture_sh(f"truncate -s 32M {MEDIA} && mkfs.fat -F 32 -n MEDIA {MEDIA} && MTOOLS_SKIP_CHECK=1 mcopy -i {MEDIA} {t}/* ::/")
 
-def wav_samples(path):
+def wav_samples(path, channels, allow_open_size=False):
+    """Read the host's PCM16 WAV oracle, rejecting invalid or truncated captures."""
     import struct
-    b = open(path, "rb").read(); i = 12; fmt = None
+    with open(path, "rb") as f: b = f.read()
+    def invalid(why): raise RuntimeError(f"host WAV {path}: {why}")
+    if len(b) < 12 or b[:4] != b"RIFF" or b[8:12] != b"WAVE":
+        invalid("not a RIFF/WAVE file")
+    i = 12; fmt = None
     while i + 8 <= len(b):
-        cid, n = b[i:i+4], struct.unpack("<I", b[i+4:i+8])[0]
-        if cid == b"fmt ": fmt = struct.unpack("<HHII", b[i+8:i+20])
-        # QEMU 11.2's wav backend leaves the sizes at 0 when QEMU quits: then the data runs to the end of the file.
-        if cid == b"data" and n in (0, 0xFFFFFFFF): n = len(b) - i - 8
-        if cid == b"data": return fmt, struct.unpack(f"<{min(n, len(b)-i-8)//2}h", b[i+8:i+8+min(n, len(b)-i-8)//2*2])
-        i += 8 + n + (n & 1)
-    return fmt, ()
+        cid, n = b[i:i+4], struct.unpack_from("<I", b, i+4)[0]
+        start = i + 8
+        # QEMU 11.2's wav backend can leave sizes at 0 when QEMU quits.
+        # Only the QEMU capture may use that convention, not the host oracle.
+        if cid == b"data" and allow_open_size and n in (0, 0xFFFFFFFF):
+            n = len(b) - start
+        if n > len(b) - start: invalid(f"truncated {cid!r} chunk")
+        if cid == b"fmt ":
+            if n < 16: invalid("short format chunk")
+            fmt = struct.unpack_from("<HHIIHH", b, start)
+            if fmt != (1, channels, 48000, 48000 * channels * 2, channels * 2, 16):
+                invalid(f"expected 48 kHz PCM16 with {channels} channel(s), got {fmt}")
+        if cid == b"data":
+            if fmt is None: invalid("data before format")
+            if n == 0 or n % (channels * 2): invalid("empty or incomplete PCM frame")
+            return fmt[:4], struct.unpack_from(f"<{n//2}h", b, start)
+        i = start + n + (n & 1)
+    invalid("no data chunk")
+
+
+def decoded_audio_reference(path):
+    """The reference decoder must finish successfully and provide stereo PCM."""
+    r = subprocess.run(["cargo", "run", "-q", "-p", "aurora-media", "--example", "decode", "--", path], capture_output=True)
+    if r.returncode:
+        raise RuntimeError(f"host reference decode failed ({r.returncode}): {path}\n" +
+                           r.stderr.decode(errors="replace")[-4000:])
+    if not r.stdout or len(r.stdout) % 4:
+        raise RuntimeError(f"host reference decode: empty or incomplete stereo PCM for {path}")
+    return r.stdout
 
 def boot9():
     make_boot9_disk()
@@ -1092,11 +1132,11 @@ def boot9():
     if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("[fail] in boot9 serial log")
     q.quit()
     # Host check: what the emulated sound card played, against the decoder's own output.
-    fmt, pcm = wav_samples(WAVOUT)
+    fmt, pcm = wav_samples(WAVOUT, 2, allow_open_size=True)
     print("host: wav", fmt, len(pcm) // 2, "frames")
-    exp = subprocess.run(["cargo", "run", "-q", "-p", "aurora-media", "--example", "decode", "--", "target/b9src/clip.avi"], capture_output=True).stdout
+    exp = decoded_audio_reference("target/b9src/clip.avi")
     import struct
-    e = struct.unpack(f"<{len(exp)//2}h", exp[:len(exp)//2*2])
+    e = struct.unpack(f"<{len(exp)//2}h", exp)
     # The first beep marks where the clip started on the card.
     def first_loud(x):
         for i in range(0, len(x), 2):
