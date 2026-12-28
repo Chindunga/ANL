@@ -3,7 +3,7 @@ name: Physical test installer image
 on:
   push:
     branches:
-      - "claude/hopeful-davinci-68plwu"
+      - claude
   workflow_dispatch:
 
 permissions:
