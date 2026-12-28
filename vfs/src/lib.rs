@@ -588,7 +588,7 @@ impl<D: BlockDevice> Vfs<D> {
                 let m = self.vol_for(c, i, false)?;
                 let e = m.vol.stat(&rel)?;
                 Ok(Stat { ino: 0, kind: if e.dir { NodeKind::Dir } else { NodeKind::File }, sphere: m.access.sphere(), owner: m.access.owner(),
-                    size: e.size, blocks: (e.size + 4095) / 4096, extents: 0, ctime: e.mtime, mtime: e.mtime })
+                    size: e.size, blocks: e.size.div_ceil(4096), extents: 0, ctime: e.mtime, mtime: e.mtime })
             }
         }
     }
