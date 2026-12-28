@@ -22,7 +22,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: qemu-smoke-${{ github.ref }}
+  # Ordinary smoke pushes may replace older pending smoke runs, but a manual
+  # full run belongs to its exact commit and cannot be replaced by development pushes.
+  group: qemu-smoke-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.full && format('full-{0}', github.sha) || 'smoke' }}
   cancel-in-progress: false
 
 # Pinned: nightly 2026-12-21 fails to build compiler_builtins with -Zsanitizer=kcfi
