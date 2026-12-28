@@ -255,6 +255,32 @@ pub(crate) mod tests {
         assert!(passes > 5 && t.contains("b2.txt: access denied") && s.fs.exists(&Cred::KERNEL, "/media/vault/again/in/b.txt"), "{t}");
     }
 
+
+    #[test]
+    fn move_rechecks_source_clearance_after_copy_before_removing() {
+        let mut s = quick("admin", Access::User(1000));
+        done_well(&s.exec("become alice 1111").lines);
+        let c = s.cred();
+        let source = "/home/alice/move-clearance.txt";
+        let target = "/media/vault/move-clearance.txt";
+        s.fs.write_file(&c, source, b"original", false).unwrap();
+        assert_eq!(s.clearance(&c), 0);
+        let n = s.call(MOVE, &[source, target]).later.expect("move proceeds in steps");
+        for _ in 0..8 {
+            if s.job_copying(n).and_then(|j| j.removes()) == Some(source) { break; }
+            assert!(s.jobs_pass().is_empty(), "move ended before checking its source removal");
+        }
+        assert_eq!(s.job_copying(n).and_then(|j| j.removes()), Some(source));
+        assert_eq!(s.fs.read_file(&c, target).unwrap(), b"original");
+        // An administrative change between copying and source deletion.
+        s.fs.root.xattr_set(&Cred::KERNEL, source, crate::mac::LABEL, Some(b"secret")).unwrap();
+        assert_eq!(s.label_of(source), 3);
+        let done = s.jobs_pass().into_iter().find(|d| d.job == n).expect("move stops at denial");
+        assert!(text(&done.lines).contains("your clearance is public"), "{}", text(&done.lines));
+        assert_eq!(s.fs.read_file(&Cred::KERNEL, source).unwrap(), b"original");
+        assert_eq!(s.fs.read_file(&c, target).unwrap(), b"original");
+    }
+
     /// Every file is read, those that are damaged are named, and only to people who may read them.
     #[test]
     fn damaged_files_are_found_and_named() {
