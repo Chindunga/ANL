@@ -42,8 +42,11 @@ jobs:
       - name: Install image tools and QEMU build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y dosfstools mtools fdisk ovmf python3-pil imagemagick \
+          sudo apt-get install --no-install-recommends -y dosfstools mtools fdisk e2fsprogs ntfs-3g exfatprogs xorriso ffmpeg ovmf python3-pil imagemagick \
             ninja-build libglib2.0-dev libpixman-1-dev libslirp-dev libfdt-dev zlib1g-dev flex bison python3-venv pkg-config
+
+      - name: Check host fixture tools
+        run: python3 scripts/qemu-test.py --check-host-tools
 
       # Ubuntu 24.04's QEMU 8.2 cannot resume from S3 with its firmware; the suites run on QEMU 11.2.0, built once
       # and cached (scripts/build-qemu.sh).
@@ -114,7 +117,10 @@ jobs:
           retention-days: 14
 
       - name: Result
-        if: always()
+        if: ${{ !cancelled() }}
+        env:
+          FULL_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.full }}
         run: |
           echo "process: ${{ steps.process.outcome }}, services: ${{ steps.services.outcome }}, main: ${{ steps.main.outcome }}"
-          test "${{ steps.process.outcome }}" = success && test "${{ steps.services.outcome }}" = success && test "${{ steps.main.outcome }}" != failure
+          test "${{ steps.process.outcome }}" = success && test "${{ steps.services.outcome }}" = success || exit 1
+          if [ "$FULL_REQUESTED" = true ]; then test "${{ steps.main.outcome }}" = success; else test "${{ steps.main.outcome }}" != failure; fi

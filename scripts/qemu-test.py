@@ -14,6 +14,35 @@ KEYS = {' ': 'spc', '/': 'slash', '-': 'minus', '.': 'dot', '~': 'shift-grave_ac
         '"': 'shift-apostrophe', '>': 'shift-dot', ':': 'shift-semicolon', ',': 'comma', '=': 'equal',
         '[': 'bracket_left', ']': 'bracket_right', "'": 'apostrophe', '+': 'shift-equal'}
 failures = []
+
+# Boot 8/9 construct and check host fixtures before QEMU sees them. Check tools
+# up front; otherwise a failed image creation looks like a guest mount timeout.
+FILESYSTEM_HOST_TOOLS = {
+    "e2fsprogs": ("mkfs.ext4", "e2fsck", "debugfs", "dumpe2fs"),
+    "ntfs-3g": ("mkntfs", "ntfscp"),
+    "exfatprogs": ("mkfs.exfat", "fsck.exfat", "dump.exfat"),
+    "xorriso": ("xorriso",),
+}
+MEDIA_HOST_TOOLS = {
+    "ffmpeg": ("ffmpeg",),
+    "dosfstools": ("mkfs.fat", "fsck.fat"),
+    "mtools": ("mcopy", "mdir", "mtype"),
+}
+
+def require_fixture_tools(packages):
+    missing = [(package, tool) for package, tools in packages.items()
+               for tool in tools if not shutil.which(tool)]
+    if missing:
+        raise SystemExit("Missing host fixture tools: " +
+                         ", ".join(f"{tool} ({package})" for package, tool in missing))
+
+if sys.argv[1:] == ["--check-host-tools"]:
+    require_fixture_tools({**FILESYSTEM_HOST_TOOLS, **MEDIA_HOST_TOOLS})
+    print("QEMU host fixture tools available")
+    sys.exit(0)
+if not os.environ.get("ONLY"):
+    require_fixture_tools({**FILESYSTEM_HOST_TOOLS, **MEDIA_HOST_TOOLS})
+
 LOCAL_DNS = os.environ.get("LOCAL_DNS") == "1"
 LOCAL_DNS_NAME = "qemu-test.aurora.invalid"
 
@@ -766,25 +795,30 @@ def boot7():
 EXT4, NTFS, EXFAT, ISO = "target/linux-ext4.img", "target/windows-ntfs.img", "target/usb-exfat.img", "target/hotplug.iso"
 def sh(cmd): return subprocess.run(cmd, shell=True, capture_output=True, text=True)
 
+def fixture_sh(cmd):
+    """A host setup failure must stop before the guest tests use an invalid image."""
+    result = sh(cmd)
+    if result.returncode:
+        raise RuntimeError(f"host fixture command failed ({result.returncode}): {cmd}\n"
+                           + (result.stdout + result.stderr)[-4000:])
+    return result
+
 def make_boot8_disks():
-    missing = [t for t in ("mkfs.ext4", "mkntfs", "ntfscp", "mkfs.exfat", "fsck.exfat", "dump.exfat", "xorriso") if not shutil.which(t)]
-    if missing:
-        failures.append("boot8 needs host tools: " + ", ".join(missing) + " (packages e2fsprogs, ntfs-3g, exfatprogs, xorriso)")
-        print("MISSING host tools for boot8:", missing)
+    require_fixture_tools(FILESYSTEM_HOST_TOOLS)
     for f in (EXT4, NTFS, EXFAT, ISO):
         if os.path.exists(f): os.remove(f)
     t = "target/b8src"; subprocess.run(["rm", "-rf", t]); os.makedirs(t + "/Documents/Recipes")
     open(t + "/Read me.txt", "w").write("Made on Linux by mkfs.ext4. AuroraOS reads and writes this ext4 volume.\n")
     open(t + "/Documents/Recipes/sadza.md", "w").write("# Sadza\nWhite maize meal, water, patience.\n")
     for i in range(300): open(f"{t}/Documents/note {i:03}.txt", "w").write(f"note {i}\n")   # indexed (htree) folder
-    sh(f"truncate -s 64M {EXT4} && mkfs.ext4 -q -F -L 'Linux Home' -d {t} {EXT4}")
-    sh(f"truncate -s 16M {NTFS} && mkntfs -q -F -Q -L 'Windows Data' {NTFS}")
+    fixture_sh(f"truncate -s 64M {EXT4} && mkfs.ext4 -q -F -L 'Linux Home' -d {t} {EXT4}")
+    fixture_sh(f"truncate -s 16M {NTFS} && mkntfs -q -F -Q -L 'Windows Data' {NTFS}")
     open("target/b8-win.txt", "w").write("Written on the host by ntfs-3g. AuroraOS reads NTFS.\n")
-    sh(f"ntfscp -q {NTFS} target/b8-win.txt 'From Windows.txt'")
-    sh(f"truncate -s 32M {EXFAT} && mkfs.exfat -L Camera {EXFAT}")
+    fixture_sh(f"ntfscp -q {NTFS} target/b8-win.txt 'From Windows.txt'")
+    fixture_sh(f"truncate -s 32M {EXFAT} && mkfs.exfat -L Camera {EXFAT}")
     i = "target/b8iso"; subprocess.run(["rm", "-rf", i]); os.makedirs(i + "/Music")
     open(i + "/Music/Track list.txt", "w").write("1. Chimurenga\n2. Mbira dreams\n")
-    sh(f"xorriso -as mkisofs -J -R -V AURORA_DISC -o {ISO} {i}")
+    fixture_sh(f"xorriso -as mkisofs -J -R -V AURORA_DISC -o {ISO} {i}")
 
 def exfat_names(img):
     """Every name in an exFAT volume, read straight from the on-disk structures (independent of AuroraOS)."""
@@ -896,22 +930,23 @@ def boot8():
 MEDIA, WAVOUT = "target/media-fat.img", "target/hda-out.wav"
 
 def make_boot9_disk():
+    require_fixture_tools(MEDIA_HOST_TOOLS)
     t = "target/b9src"; subprocess.run(["rm", "-rf", t]); os.makedirs(t)
     # Video: test pattern with a frame counter, a white flash and a 1 kHz beep
     # at the start of every second, so picture and sound can be lined up.
-    sh(f"ffmpeg -v error -y -f lavfi -i testsrc=size=320x240:rate=25:duration=4 "
+    fixture_sh(f"ffmpeg -v error -y -f lavfi -i testsrc=size=320x240:rate=25:duration=4 "
        f"-f lavfi -i \"aevalsrc='if(lt(mod(t,1),0.1),0.6*sin(2*PI*1000*t),0)':s=44100:d=4\" "
        f"-vf \"drawbox=w=iw:h=ih:color=white:t=fill:enable='lt(mod(t,1),0.1)'\" "
        f"-c:v mjpeg -q:v 4 -c:a pcm_s16le -ac 2 {t}/clip.avi")
     # Song: two voices with a decaying beat every half second (so the level meter moves).
-    sh(f"ffmpeg -v error -y -f lavfi -i \"aevalsrc='0.7*exp(-5*mod(t,0.5))*sin(2*PI*220*t)+0.2*sin(2*PI*330*t)|"
+    fixture_sh(f"ffmpeg -v error -y -f lavfi -i \"aevalsrc='0.7*exp(-5*mod(t,0.5))*sin(2*PI*220*t)+0.2*sin(2*PI*330*t)|"
        f"0.7*exp(-5*mod(t+0.25,0.5))*sin(2*PI*277*t)+0.2*sin(2*PI*440*t)':s=44100:d=5\" "
        f"-c:a libmp3lame -b:a 160k {t}/song.mp3")
     for ext in ("jpg", "bmp"):
-        sh(f"ffmpeg -v error -y -f lavfi -i color=blue:size=160x120 -frames:v 1 -threads 1 {t}/still.{ext}")
+        fixture_sh(f"ffmpeg -v error -y -f lavfi -i color=blue:size=160x120 -frames:v 1 -threads 1 {t}/still.{ext}")
     subprocess.run(["bash", "scripts/native-video-fixtures.sh", t], check=True)
     if os.path.exists(MEDIA): os.remove(MEDIA)
-    sh(f"truncate -s 32M {MEDIA} && mkfs.fat -F 32 -n MEDIA {MEDIA} && MTOOLS_SKIP_CHECK=1 mcopy -i {MEDIA} {t}/* ::/")
+    fixture_sh(f"truncate -s 32M {MEDIA} && mkfs.fat -F 32 -n MEDIA {MEDIA} && MTOOLS_SKIP_CHECK=1 mcopy -i {MEDIA} {t}/* ::/")
 
 def wav_samples(path):
     import struct
