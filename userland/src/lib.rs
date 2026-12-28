@@ -27,6 +27,7 @@ pub mod speechipc;
 /// Programs that play sound, and the sound daemon.
 #[path = "../../abi/soundipc.rs"]
 pub mod soundipc;
+pub mod pdf;
 pub mod sound;
 #[path = "../../abi/printipc.rs"]
 pub mod printipc;
@@ -34,6 +35,8 @@ pub mod printipc;
 pub mod timeipc;
 #[path = "../../abi/updateipc.rs"]
 pub mod updateipc;
+#[path = "../../abi/pdfipc.rs"]
+pub mod pdfipc;
 use sysabi::Errno;
 
 fn checked(r: u64) -> Result<u64, Errno> {

@@ -2183,9 +2183,12 @@ def app_permissions_smoke():
         # Settings > Permissions.
         n = q.mark(); q.click(20, 16); require(r"wm: open Settings", n)
         n = q.mark(); q.click(380 + 16 + 1 * 83 + 40, 148); require(r"settings: page Permissions", n)
-        # After the built-in apps, the Text Editor and Pictures, which come with the system too, then what was installed.
+        # After the built-in apps, the Text Editor, Pictures and the PDF Viewer, which come with the system too, then what was installed.
         n = q.mark(); q.click(500, 515); require(r"settings: permissions of edit", n)
         n = q.mark(); q.click(500, 555); require(r"settings: permissions of pictures", n)
+        n = q.mark(); q.click(500, 595); require(r"settings: permissions of pdfview", n)
+        # One more than show at once: the wheel moves the list to its end.
+        q.move(500, 555); q.wheel(3); time.sleep(0.4)
         n = q.mark(); q.click(500, 595); require(r"settings: permissions of appdemo", n)
         time.sleep(0.5); q.shot("settings-permissions")
         n = q.mark(); q.click(1103, 342); require(r"permission: appdemo files\.read off", n)
@@ -5206,7 +5209,7 @@ def display_smoke():
                 q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
-                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); text_drag(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); taken = screenshots(q, require); pictures(q, require); own_look(q, require); desktops(q, require); own_keys(q, require); wheel_desktop(q, require); advanced_output(q, require)
+                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); text_drag(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); taken = screenshots(q, require); pictures(q, require); pdf_viewer(q, require); own_look(q, require); desktops(q, require); own_keys(q, require); wheel_desktop(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
@@ -5675,11 +5678,13 @@ def pictures_volume(path):
     for name, src in (("C.JPG", "progressive"), ("D.JPG", "turned")): files[name] = open(f"pictures/tests/data/{src}.jpg", "rb").read()
     files["E.JPG"] = files["C.JPG"][:len(files["C.JPG"]) * 2 // 3]
     files["F.PNG"] = b"this is no picture\n"
+    sys.path.insert(0, "scripts"); import testpdf
+    for name, body in testpdf.files().items(): files["DOCS/" + name.upper()] = body
     env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
-    subprocess.run(["mmd", "-i", path + "@@1M", "::/SHOW"], check=True, env=env)
+    for folder in ("SHOW", "DOCS"): subprocess.run(["mmd", "-i", path + "@@1M", "::/" + folder], check=True, env=env)
     for name, data in files.items():
         with open("target/picture.part", "wb") as f: f.write(data)
-        subprocess.run(["mcopy", "-i", path + "@@1M", "target/picture.part", "::/SHOW/" + name], check=True, env=env)
+        subprocess.run(["mcopy", "-i", path + "@@1M", "target/picture.part", "::/" + ("" if "/" in name else "SHOW/") + name], check=True, env=env)
 
 
 def pictures(q, require):
@@ -5753,6 +5758,67 @@ def pictures(q, require):
     # Closed while it reads.
     q.click(x0 + 30, y0 + 470)
     k = q.mark(); keys("ctrl-w"); require(r'wm: app window "BIG\.PNG" gone', k, 15); q.click(100, 300)
+
+
+def pdf_viewer(q, require):
+    """PDF Viewer, sealed with the system: pages, sizes, links, the table of contents, finding and copying text, a document with a
+    password, one that is no document, and one that changes meanwhile. scripts/testpdf.py says what is on the pages."""
+    def keys(*ks):
+        for k in ks: q.mon(f"sendkey {k}", 0.3)
+    def seen(name, *want):
+        """What stands at these places of the window: (x, y, colour)."""
+        time.sleep(0.8); q.shot(name)
+        with open(f"target/shots/{name}.ppm", "rb") as f:
+            f.readline(); w, h = map(int, f.readline().split()); f.readline(); px = f.read()
+        for x, y, colour in want:
+            got = px[((y0 + y) * w + x0 + x) * 3:][:3]
+            if any(abs(a - b) > 3 for a, b in zip(got, bytes.fromhex(colour))): failures.append(f"pdfview: {name}: at {x},{y} is {got.hex()}, not {colour}")
+    show = "/media/aurora-data/DOCS"
+    q.click(100, 300); q.run("permit pdfview files.read", r"out: [^\n]*pdfview may now use: files\.read")
+    # As a person opens it from Files. The window is 760 x 640, and the widest page fits: 724 pixels, 12 from the edge.
+    k = q.mark(); q.run(f"open {show}/TEST.PDF")
+    m = require(r'wm: open app window "TEST\.PDF" 760x640 at (-?\d+),(-?\d+)', k, 60); x0, y0 = int(m.group(1)), int(m.group(2))
+    require(r"\[ ok \] pdf: a document of pid \d+ is read in pdfd \(pid \d+, uid 913, console/memory/messages only, \d+ MiB heap\)", k, 30)
+    m = require(r"pdfd: opened a document of \d+ bytes, 12 page\(s\), in (\d+) ms", k, 60); print(f"  pdfview: opened in {m.group(1)} ms")
+    require(r"proc: pdfview: opened, 12 page\(s\)", k, 30); require(r"proc: pdfview: page 1 of 12, 91%", k, 30); require(r"proc: pdfview: 4 line\(s\) of contents", k, 30)
+    m = require(r"pdfd: drew a page of 724 by 1025 pixels in (\d+) ms", k, 60); print(f"  pdfview: a page in {m.group(1)} ms")
+    seen("pdf-page", (255, 316, "ff0000"), (140, 262, "ff0000"), (500, 316, "ffffff"), (14, 14, "ffffff"))
+    k = q.mark(); keys("right"); require(r"proc: pdfview: page 2 of 12", k, 30); seen("pdf-lying", (100, 200, "0000ff"), (600, 200, "008000"))
+    # Links: to a page, back again, and to the web (it is only shown, and can be copied).
+    k = q.mark(); keys("home"); require(r"proc: pdfview: page 1 of 12", k, 15); time.sleep(0.8)
+    k = q.mark(); q.click(x0 + 255, y0 + 517); require(r"proc: pdfview: link to page 3", k, 15); require(r"proc: pdfview: page 3 of 12", k, 15)
+    k = q.mark(); keys("backspace"); require(r"proc: pdfview: page 1 of 12", k, 15); time.sleep(0.8)
+    k = q.mark(); q.click(x0 + 255, y0 + 578); require(r"proc: pdfview: web link", k, 15); time.sleep(0.4); q.shot("pdf-web"); keys("ctrl-c"); require(r"proc: pdfview: copied 26 letter\(s\)", k, 15)
+    # Finding, large and small letters alike, from the page that is seen and round the end.
+    k = q.mark(); keys("ctrl-f"); time.sleep(0.4); q.type("needle"); require(r"proc: pdfview: found 3 time\(s\) on 12 page\(s\)", k, 60); require(r"proc: pdfview: page 3 of 12", k, 15)
+    seen("pdf-found"); k = q.mark(); keys("ret", "ret"); require(r"proc: pdfview: page 9 of 12", k, 15); k = q.mark(); keys("ret"); require(r"proc: pdfview: page 3 of 12", k, 15)
+    k = q.mark(); keys("esc"); time.sleep(0.4)
+    # Selecting: a word with two clicks, lines by dragging; copied into the Terminal's line by hand of the person.
+    keys("home", "right", "right"); time.sleep(1.0); seen("pdf-table")
+    k = q.mark(); q.drag(x0 + 90, y0 + 135, x0 + 300, y0 + 224); require(r"proc: pdfview: selected \d+ letter\(s\)", k, 15); seen("pdf-chosen")
+    n = int(re.search(r"proc: pdfview: selected (\d+) letter", log()[k:]).group(1)); keys("ctrl-c"); m = require(r"proc: pdfview: copied (\d+) letter\(s\)", k, 15)
+    if not 40 <= n <= 80: failures.append(f"pdfview: {n} letters were selected")
+    k = q.mark(); keys("ctrl-a"); require(r"proc: pdfview: selected \d{3} letter\(s\)", k, 15); keys("esc")
+    # Sizes, by the keys and the buttons: 100 percent, whole page, the width again.
+    k = q.mark(); keys("equal"); require(r"proc: pdfview: page 3 of 12, 100%", k, 15); keys("equal"); require(r"proc: pdfview: page 3 of 12, 125%", k, 15); require(r"pdfd: drew a page of 992 by 1404 pixels", k, 60); seen("pdf-large")
+    k = q.mark(); keys("2"); require(r"proc: pdfview: page 3 of 12, \d\d%", k, 15); seen("pdf-whole"); k = q.mark(); keys("0"); require(r"proc: pdfview: page 3 of 12, 91%", k, 15)
+    # The table of contents, at the left; and the page as text.
+    k = q.mark(); keys("home", "c"); time.sleep(0.8); keys("down", "down"); require(r"proc: pdfview: page 3 of 12", k, 15); seen("pdf-contents"); k = q.mark(); keys("end"); require(r"proc: pdfview: page 12 of 12", k, 15)
+    k = q.mark(); keys("esc", "c"); time.sleep(0.4); keys("t"); require(r"proc: pdfview: as text", k, 15); seen("pdf-text"); keys("esc"); require(r"proc: pdfview: as pages", k, 15)
+    # Larger window; and the document is another one meanwhile: it is read again and stays where it was.
+    k = q.mark(); keys("home", "right", "right", "right"); require(r"proc: pdfview: page 4 of 12", k, 15); k = q.mark(); keys("meta_l-up"); require(r"proc: pdfview: window (?:8|9|10)\d\dx\d+", k, 15); seen("pdf-window")
+    k = q.mark(); keys("meta_l-down"); require(r"proc: pdfview: window 760x640", k, 15)
+    k = q.mark(); q.click(100, 300); q.run(f"dup {show}/TEST.PDF {show}/NEW.PDF"); q.run(f"drop {show}/TEST.PDF"); q.run(f"dup {show}/NEW.PDF {show}/TEST.PDF")
+    require(r"proc: pdfview: the file changed", k, 30); require(r"proc: pdfview: opened, 12 page\(s\)", k, 30); require(r"proc: pdfview: page 4 of 12, 91%", k, 15)
+    k = q.mark(); q.click(x0 + 700, y0 + 300); keys("ctrl-w"); require(r'wm: app window "TEST\.PDF" gone', k, 15)
+    k = q.mark(); q.click(100, 300); q.run(f"open {show}/LOCKED.PDF"); m = require(r'wm: open app window "LOCKED\.PDF" 760x640 at (-?\d+),(-?\d+)', k, 60); x0, y0 = int(m.group(1)), int(m.group(2))
+    require(r"proc: pdfview: locked(?=\s)", k, 60); time.sleep(0.6); q.type("wrong"); require(r"proc: pdfview: locked, another password", k, 30); q.type("sesame", enter=False); seen("pdf-locked"); keys("ret")
+    require(r"proc: pdfview: opened, 12 page\(s\)", k, 60); seen("pdf-opened", (255, 316, "ff0000"))
+    if re.search(r"sesame", "\n".join(l for l in log()[k:].splitlines() if not l.startswith("cmd:"))): failures.append("pdfview: the password is in the log")
+    k = q.mark(); keys("ctrl-w"); require(r'wm: app window "LOCKED\.PDF" gone', k, 15)
+    k = q.mark(); q.click(100, 300); q.run(f"open {show}/TORN.PDF"); require(r"proc: pdfview: no document: it is not a PDF document, or it is damaged", k, 60); time.sleep(0.6); q.shot("pdf-none")
+    k = q.mark(); keys("ctrl-w"); require(r'wm: app window "TORN\.PDF" gone', k, 15); q.click(100, 300)
+    if re.search(r"pdfd \(pid \d+\) went on without its program", log()): failures.append("pdfview: a pdfd did not end with its program")
 
 
 def own_look(q, require):

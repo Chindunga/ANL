@@ -731,10 +731,13 @@ fn apps_that_come_with_the_system() {
     fs.write_file(&Cred::KERNEL, "/System/Applications/Text Editor.app/Contents/manifest", b"x", false).unwrap();
     assert!(seed::seal_app(&mut fs, "Text Editor", &editor("1.0.0")).unwrap());
     assert!(seed::seal_app(&mut fs, "Text Editor", &editor("1.1.0")).unwrap());
+    assert!(seed::seal_app(&mut fs, "PDF Viewer", &package_named("pdfview", "1.0.0", "files.read", "title=PDF Viewer\nopens=pdf\n")).unwrap());
     let ran = std::rc::Rc::new(core::cell::RefCell::new(Vec::new()));
     let mut s = Session::new(fs, RunHost(ran.clone()), "alice");
     s.exec("become alice 1111");
     s.strict_surface = false;
+    // What it says it opens, it opens.
+    assert_eq!((s.opener("pdf").as_deref(), s.opener("txt")), (Some("pdfview"), None));
     // It is started by its name, its title, its bundle, and by the desktop for a file, whatever the file is called.
     for line in ["run edit letter.txt", "run \"Text Editor\"", "open text editor", "open \"/System/Applications/Text Editor.app\""] { let t = text(&s.exec(line)); assert!(t.contains("started edit as pid 7"), "{line}: {t}"); }
     let odd = "/home/alice/a \"b\" ; c.txt";

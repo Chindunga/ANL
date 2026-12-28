@@ -1,0 +1,7 @@
+name=pdfview
+version=1.0.0
+abi=1
+title=PDF Viewer
+summary=Shows PDF documents
+permissions=files.read
+opens=pdf

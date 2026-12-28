@@ -168,6 +168,7 @@ selected `no_std` crates used with default features off:
 | [miniz_oxide](https://crates.io/crates/miniz_oxide) | 0.8 | MIT OR Zlib OR Apache-2.0 | DEFLATE for `pack` / `unpack` |
 | [crc32fast](https://crates.io/crates/crc32fast) | 1 | MIT OR Apache-2.0 | gzip CRC-32 |
 | [nanomp3](https://crates.io/crates/nanomp3) | 0.2 | MIT OR Apache-2.0 | MP3 decoding (pure Rust, based on minimp3) |
+| [hayro-syntax](https://crates.io/crates/hayro-syntax), and ports of hayro-interpret, hayro-font and hayro-cmap (`pdf/vendor/`) | 0.10 | Apache-2.0 OR MIT | reading PDF documents, in a process for each |
 | [zune-jpeg](https://crates.io/crates/zune-jpeg), [zune-core](https://crates.io/crates/zune-core) | 0.4 / 0.4 | MIT OR Apache-2.0 OR Zlib | JPEG decoding for Motion JPEG video |
 
 `scripts/run.sh` starts QEMU with `-cpu max` (override with `CPU=`), which
@@ -201,7 +202,7 @@ contact, with no details of the hole.
 | Packages | Signed by the build key or by a developer whose key the build key certified. A developer may only sign `<id>-...` packages within the permissions of their certificate, must declare a sandbox, and cannot hold a system id such as `aurora`. Revocation lists (generation-numbered, signed) can block a program, a package version or a developer. |
 | Labels and audit | Files take sensitivity labels and accounts a clearance; nothing is read above clearance or copied to a lower level. Sign-ins, account, permission, label, package, backup and volume changes go to an HMAC-chained, forward-secure audit log. |
 | Measured boot | With a TPM 2.0 the kernel measures itself, built-in programs, drivers, the revocation list and every program started; `attest <nonce>` returns a quote that `scripts/attest-verify.py` checks elsewhere. |
-| Isolation of risky code | Media files are parsed and decoded in a `mediad` process per file (ring 3, no files, sockets or devices). Display and Ethernet drivers run in ring 3; with an Intel VT-d IOMMU their devices reach only their own DMA buffers. |
+| Isolation of risky code | Media files are parsed and decoded in a `mediad` process per file, PDF documents in a `pdfd` process each (ring 3, no files, sockets or devices). Display and Ethernet drivers run in ring 3; with an Intel VT-d IOMMU their devices reach only their own DMA buffers. |
 | Credentials in logs | PINs, passwords and passphrases typed as command arguments are kept out of Terminal echo, history and the diagnostic serial trace, and the PIN fields of the sign-in screen and the admin rights prompt are wiped after use. |
 
 ## Layout
@@ -217,7 +218,7 @@ contact, with no details of the hole.
 | `media/` | `aurora-media`: freestanding WAV, MP3, AVI/MJPEG, H.264/AVC and H.265/HEVC decoding, plus stereo conversion and presentation timing |
 | `aush/` | Aura Shell: the call list, accounts (`/etc/aura/users`), the first-boot FHS seed, and the session that runs commands |
 | `gfx/` | `no_std` renderer and window manager: SDF shapes, blur/glass, shadows, text, icons, windows (drag, edge resize, focus, minimise, maximise, close), Terminal, Files, Notes, Settings, Player, Find |
-| `appkit/`, `userland/sdk/`, `textedit/`, `pictures/` | The application SDK: controls, input, lifecycle and file dialog (host-tested), and the system side (the app runner, files, clipboard, notifications); see `docs/SDK.md`. The Text Editor (`docs/TEXT-EDITOR.md`) and Pictures (`docs/PICTURES.md`) are built with it; `pictures/` reads PNG, JPEG and BMP in little memory |
+| `appkit/`, `userland/sdk/`, `textedit/`, `pictures/`, `pdf/` | The application SDK: controls, input, lifecycle and file dialog (host-tested), and the system side (the app runner, files, clipboard, notifications); see `docs/SDK.md`. The Text Editor (`docs/TEXT-EDITOR.md`) and Pictures (`docs/PICTURES.md`) are built with it; `pictures/` reads PNG, JPEG and BMP in little memory |
 | `udsp/` | Universal Directory Search Protocol: per-user index; authorisation happens before matching |
 | `tools/preview/` | Runs the real desktop + shell + AuraFS on the host (RAM disk) and writes `target/preview/*.ppm` |
 | `crypto/` | `aurora-crypto`: CSPRNG, AEAD, Argon2id/HKDF, sealed boxes, program signatures (thin wrappers over the crates above) |
@@ -344,6 +345,7 @@ For native console programs, see the [versioned console ABI](docs/NATIVE-CONSOLE
   toward the 0.8 lockout.
 - Ctrl+E (or Edit in the title bar) opens the document in Notes in the [Text Editor](docs/TEXT-EDITOR.md), which can
   also be started from Files, Find, or with `run edit <file>`.
+- A PDF document opens in [PDF Viewer](docs/PDF.md): pages, sizes, finding and copying text, links, contents.
 - A PNG, JPEG or BMP file opens in [Pictures](docs/PICTURES.md): Left and Right go through the folder, + and - make it larger
   and smaller, R and L turn it. Use as Wallpaper in its menu in Files puts it
   [behind the windows](docs/PICTURES.md#a-picture-as-the-wallpaper).

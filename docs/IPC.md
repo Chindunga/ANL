@@ -147,6 +147,7 @@ memory plus a doorbell message. Each such protocol has a version:
 | File systems (`fsd`) | `abi/fsipc.rs` | `VERSION` in the control block | 2 |
 | Network (`netd`) | `abi/netipc.rs` | `VERSION` in the control block | 4 |
 | Media decoder (`mediad`) | `abi/mediaipc.rs` | `VERSION` in the control block | 5 |
+| Documents (`pdfd`, and the program that has the document) | `abi/pdfipc.rs` | with the ABI (call `helper_open`, 1.40) | 1 |
 | Power port (`powerd`) | `abi/poweripc.rs` | `VERSION` in the control block | 3 |
 | Printing (`printd`) | `abi/printipc.rs` | `VERSION` in the control block | 4 |
 | Sound (`soundd`, and every program that plays) | `abi/soundipc.rs` | with the ABI (call `sound`) | 1.38 |

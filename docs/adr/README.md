@@ -22,6 +22,7 @@ documents and commits named in each record.
 | [0011](0011-long-work-in-steps.md) | Long work goes on in steps in the kernel's main loop, and backups keep long files in pieces | Accepted |
 | [0012](0012-aurafs-sums-in-files.md) | Every block of a plain file on AuraFS ends in checksums, in a volume format of its own | Accepted |
 | [0013](0013-sound-mixed-by-a-daemon.md) | Sound is mixed by a daemon of its own, in memory it shares with programs and the card | Accepted |
+| [0014](0014-pdf-documents.md) | PDF documents are read in a process of their own for each document, by adopted code that draws with ours | Accepted |
 
 ## Template
 

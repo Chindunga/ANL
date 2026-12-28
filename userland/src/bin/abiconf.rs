@@ -63,6 +63,23 @@ fn main() -> i32 {
     c.expect("sound: a third one", sound(s::SOUND_OPEN, soundipc::PLAIN as u64, 0), Errno::Again.ret());
     drop(two);
     c.expect("sound: another one after they ended", sound::Stream::open(soundipc::PLAIN).is_ok() as u64, 1);
+    // A worker for documents: two for one program, and its memory is nobody else's.
+    c.expect("helper_open of an unknown kind", syscall(s::SYS_HELPER, 99, 0), Errno::Inval.ret());
+    let mut two = [pdf::Worker::start(), pdf::Worker::start()];
+    c.expect("helper_open: two workers", two.iter().flatten().count() as u64, 2);
+    c.expect("helper_open: a third one", syscall(s::SYS_HELPER, s::HELPER_PDF, 0), Errno::Again.ret());
+    let mut text = [0u8; pdfipc::TEXT_MAX];
+    if let Ok(w) = &mut two[0] {
+        let state = |r: Result<(pdfipc::Answer, &str), Errno>| r.map_or(u64::MAX, |r| r.0.state as u64);
+        let few = pdfipc::Ask { op: pdfipc::NEW, a: 9, ..Default::default() };
+        c.expect("a worker: room for a document", state(w.wait(few, "", &mut text, 20_000)), pdfipc::DONE as u64);
+        w.put(0, b"%PDF-1.4\n");
+        c.expect("a worker: its bytes", state(w.wait(pdfipc::Ask { op: pdfipc::PART, c: 9, ..Default::default() }, "", &mut text, 20_000)), pdfipc::DONE as u64);
+        c.expect("a worker: bytes that were not said", state(w.wait(pdfipc::Ask { op: pdfipc::PART, a: 9, c: 9, ..Default::default() }, "", &mut text, 20_000)), pdfipc::WRONG as u64);
+        c.expect("a worker: a document that is none", state(w.wait(pdfipc::Ask { op: pdfipc::OPEN, ..Default::default() }, "", &mut text, 20_000)), pdfipc::DAMAGED as u64);
+        c.expect("a worker: an unknown request", state(w.wait(pdfipc::Ask { op: 99, ..Default::default() }, "", &mut text, 20_000)), pdfipc::WRONG as u64);
+    }
+    drop(two);
     Line::new().s("abiconf: ABI 1.").u(s::ABI_MINOR as u64).s(", ").u(s::TABLE.len() as u64).s(" calls, ").u(unknown)
         .s(" other numbers; ").u(c.passed as u64).s(" checks passed, ").u(c.failed as u64).s(" failed").say();
     if c.failed == 0 { say("abiconf: the kernel conforms to the system-call table\n"); 0 } else { 1 }

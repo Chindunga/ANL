@@ -21,10 +21,10 @@ holds that role yet.
           initd ── notifyd  logd  configd  devd; port daemons: powerd  netd  acpid  soundd
             speechd  printd  timed  updaterd
           workers bound to a resource: desktopd (per session)  fsd (per volume)
-            mediad (per clip)
+            mediad (per clip)   pdfd (per document)
             drivers (per device): ahci nvme hda xhci/ehci/uhci ps2 e1000 rtl8139
             virtio-net virtio-gpu radeon-rv100 uart lpt intel-hsw-probe
- ─────────────── syscalls (ABI 1.39, 79 calls) / channels / shared memory ───
+ ─────────────── syscalls (ABI 1.40, 80 calls) / channels / shared memory ───
  ring 0   scheduler + processes (proc, smp)   memory (paging, heap, swap, shm)
           IPC (chan, fslock)   driver brokers (udrv, uirq, ublk, uchr, uusb,
           usnd, ups2, nic, udesk, ufs, pwrport)   security (measure, entropy,
@@ -68,6 +68,7 @@ holds that role yet.
 | fsd | `userland/src/bin/fsd.rs`, crate `vfs/` | FAT, exFAT, ext, NTFS, ISO, APFS parsers; encrypted AuraFS volumes | `ufs.rs`, block drivers | Storage |
 | desktopd | `userland/src/bin/desktopd.rs`, crate `gfx/` | Desktop, window manager, renderer, damage | `udesk.rs` | Graphics |
 | mediad | `userland/src/bin/mediad.rs`, crate `media/` | Sandboxed audio and video decoding | `player.rs` | Graphics/media |
+| pdfd | `userland/src/bin/pdfd.rs`, crate `pdf/` | Reads and draws one PDF document for the program that has it ([ADR 0014](adr/0014-pdf-documents.md)) | `docport.rs` | Graphics/media |
 | aush | `userland/src/bin/aush.rs`, crate `aush/` | Shell, command list, app launch | kernel syscalls | Userland |
 | Ring-3 drivers | `ahci nvme hda xhci ehci uhci ps2 e1000 rtl8139 virtio-net virtio-gpu radeon-rv100 uart lpt intel-hsw-probe` in `userland/src/bin/` | Device programming under broker limits; IOMMU-confined DMA | driver brokers | Drivers |
 
@@ -79,6 +80,7 @@ holds that role yet.
 | `aurafs/` | kernel (root), fsd, aurafs-tool | Native file system: extents, checksummed inodes, spheres, encryption |
 | `crypto/` | kernel, netd, apppkg | CSPRNG, AEAD, Argon2id, HKDF, X25519, Ed25519 |
 | `tls/` | tlsget, updaterd, printd | TLS 1.3 and 1.2 for programs: `rustls` with RustCrypto and dalek, and the checks of who a server is |
+| `pdf/`, `pdf/view/` | pdfd, printd (`gfx::paper`); PDF Viewer | PDF documents: drawing, words, links; laying out pages and selecting. `pdf/vendor/` has the adopted reader |
 | `apppkg/` | kernel, aush | App packages, permissions, signing, restart policy |
 | `drvpack/` | kernel, build | Signed driver packages (`.adp`) |
 | `tpm2/` | kernel | TPM 2.0 command encoding, quotes, event log |

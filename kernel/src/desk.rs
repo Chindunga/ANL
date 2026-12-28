@@ -339,6 +339,7 @@ impl Desk {
             speechport::poll();
             soundport::poll(con.s.host.hw.hda.as_mut(), con.s.me.uid);
             printport::poll();
+            docport::poll(now_ms);
             if stop::notice_waits() && !self.screen.locked() {
                 if let Some((title, text, report)) = stop::notice() {
                     klog!("[info] stop: {} was told of the restart", con.s.me.name);

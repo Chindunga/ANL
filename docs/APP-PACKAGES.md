@@ -16,7 +16,7 @@ Name.app/Contents/Resources/   bundle resources
 
 | Location | What lives there | Who can change it |
 |---|---|---|
-| `/System/Applications` | Built-in apps: Files, Terminal, Find, Settings, Notes, Task Manager, Player, Software, [Text Editor](TEXT-EDITOR.md) and [Pictures](PICTURES.md) | Nobody while the system runs (System Integrity). The kernel puts the last two there, signed packages in bundles like any other; they ask for their permissions, and cannot be installed over or removed |
+| `/System/Applications` | Built-in apps: Files, Terminal, Find, Settings, Notes, Task Manager, Player, Software, [Text Editor](TEXT-EDITOR.md), [Pictures](PICTURES.md) and [PDF Viewer](PDF.md) | Nobody while the system runs (System Integrity). The kernel puts the last three there, signed packages in bundles like any other; they ask for their permissions, and cannot be installed over or removed |
 | `/System/Library/Packages` | Signed catalog shipped with the system (sample app and tool) | Nobody (sealed) |
 | `/Applications` | Apps installed for everyone | Admin |
 | `~/Applications` | Apps installed for one user | That user |
@@ -83,7 +83,8 @@ system refuses a package with a key it does not know, instead of ignoring a limi
 ### Kinds of file
 
 `opens = zip` says that the app opens files whose names end in `.zip`. Opening one in Files, or with `open <file>`, starts the app with the
-file's path as its first argument (`aurora_sdk::args()`). An app the person installed for themselves comes before one that is there for everybody. What
+file's path as its first argument (`aurora_sdk::args()`). An app the person installed for themselves comes before one that is there for everybody, and that before
+one that came with the system (PDF Viewer for `.pdf`). What
 the system opens itself stays with it: packages, pictures, sound and films, and `.txt`. Being started with a file gives no right to
 read it: the app needs `files.read`, and the person is asked as for any other file. Host tests `files_are_opened_by_the_app_that_says_so` and
 `a_file_is_opened_by_the_app_for_its_kind`; QEMU suite `apps`.

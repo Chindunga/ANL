@@ -78,6 +78,7 @@ impl Ui {
         let from = self.drags.from.take().filter(|_| own);
         let (i, at) = self.place_at(x, y)?;
         let id = self.widgets[i].id;
+        if self.secrets.iter().any(|s| s.0 == id) { return None; }
         let new = self.fitting(i, s).filter(|n| !n.is_empty())?;
         let text = text_of(&self.widgets[i].kind)?.0;
         // Only what is still there can move.

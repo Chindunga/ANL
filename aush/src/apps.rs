@@ -36,7 +36,7 @@ pub const BUILT_IN: [&str; 8] = ["Files", "Terminal", "Find", "Settings", "Notes
 
 /// Programs of their own that come sealed with the system: the name `run` knows, and what they are called. Each asks
 /// for its permissions like an installed app. They are renewed with the system, never installed, changed or removed.
-pub const SEALED: [(&str, &str); 2] = [("edit", "Text Editor"), ("pictures", "Pictures")];
+pub const SEALED: [(&str, &str); 3] = [("edit", "Text Editor"), ("pictures", "Pictures"), ("pdfview", "PDF Viewer")];
 
 fn lib_dirs(home: &str) -> [String; 3] {
     [format!("{}/Library", home), format!("{}/Library/Application Support", home), format!("{}/Library/Preferences", home)]
@@ -115,7 +115,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 
     /// The app that opens files with this ending, by its manifest's `opens`: one of yours first.
     pub fn opener(&mut self, ending: &str) -> Option<String> {
-        self.installed_bundles().into_iter().find(|b| b.scope != Scope::Tool && b.m.opens.iter().any(|e| e == ending)).map(|b| b.m.name)
+        // One that was installed for it comes before the system's own.
+        let own = self.sealed_bundles();
+        self.installed_bundles().into_iter().chain(own).find(|b| b.scope != Scope::Tool && b.m.opens.iter().any(|e| e == ending)).map(|b| b.m.name)
     }
 
     /// The bundle `run <app>` would start: one of the system's own, then yours, then those for everyone, then tools.

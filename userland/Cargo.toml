@@ -15,6 +15,8 @@ initcore = { package = "initd", path = "../initd" }
 # Decoders for mediad (media files are parsed outside the kernel).
 media = { package = "aurora-media", path = "../media" }
 pictures = { path = "../pictures" }
+# PDF documents, for pdfd (one process for each document).
+pdf = { package = "aurora-pdf", path = "../pdf" }
 # The window manager and built-in apps for desktopd (the desktop runs outside the kernel).
 gfx = { package = "aurora-gfx", path = "../gfx" }
 # The file-system parsers for fsd (disks the system did not make are read outside the kernel).

@@ -90,6 +90,9 @@ pub trait App {
     /// Work that takes longer, a piece at a time (1.10): called while nothing else is to be done, and at once again as long
     /// as it says that there is more. Keys and clicks count between the pieces, so one should take less than 50 ms.
     fn work(&mut self, _cx: &mut Cx) -> bool { false }
+    /// The handle of a channel that brings something for `work` (1.17): it is called as soon as there is something to read, not
+    /// only when nothing else happens for a while.
+    fn waits(&self) -> Option<u32> { None }
 }
 
 /// A notification with buttons (1.16, ABI 1.39), for [`Cx::notify_with`].
@@ -256,6 +259,8 @@ pub fn permissions() -> Permissions {
 /// Whether an error means "not allowed" (by the app's permissions, its path limits or the system).
 pub fn denied(e: Errno) -> bool { matches!(e, Errno::Acces | Errno::Perm) }
 
+/// PDF documents (1.17): opened by the app, read and drawn by the system in a process of its own.
+pub mod pdf;
 /// Files, through the file service: the app's permissions and path limits apply.
 pub mod fs {
     use super::*;
@@ -648,7 +653,9 @@ pub fn run<A: App>(app: &mut A) -> i32 {
         let more = { let mut c = cx!(); let more = app.work(&mut c); after!(c); more };
         // What it made is shown, and what it asked for done, before it waits.
         let ms = if more || ui.needs_draw() || cx_state.1 || cx_state.2 || cx_state.3.is_some() { 0 } else { 100 };
-        let Ok((from, n)) = msg_recv_wait(&mut msg, ms) else { continue };
+        let more = app.waits().filter(|_| ms > 0);
+        if let Some(h) = more { let _ = chan_wait(&[sysabi::WAIT_MAILBOX, h], ms); }
+        let Ok((from, n)) = msg_recv_wait(&mut msg, if more.is_some() { 0 } else { ms }) else { continue };
         let Some((sid, kind, a, b)) = surface_event(&msg[4..4 + n]).filter(|_| from == 0) else { continue };
         if sid != id { continue; }
         for e in decoder.decode(kind, a, b) {

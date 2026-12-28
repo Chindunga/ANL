@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 39;
+pub const ABI_MINOR: u32 = 40;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,6 +217,13 @@ pub const SOUND_CLOSE: u64 = 1;
 pub const SOUND_KICK: u64 = 2;
 pub const SOUND_STATE: u64 = 3;
 pub const SOUND_CARD: u64 = 4;
+/// `helper_open(kind)` (ABI 1.40): a process of the system's that works for the caller alone, locked in so far that it can do
+/// nothing but compute and answer. `HELPER_PDF`: reads and draws one PDF document (`abi/pdfipc.rs`). Returns the handle of a
+/// channel to it, and in the high 32 bits the number of the memory the two share, for `mmap` with `MAP_SHM`; no other process
+/// can map that. It ends when the channel is closed or its program ends. Errors: `Again` (as many as there can be: two for a
+/// program), `NoMem`, `Inval` (an unknown kind), `Perm` (not for the system's own processes), `NoSys` (it is not installed).
+pub const SYS_HELPER: u64 = 0xb7;
+pub const HELPER_PDF: u64 = 1;
 /// The `getid` selector for the address of the clock page (0 if the process has none).
 pub const ID_TIME_PAGE: u64 = 10;
 
@@ -683,6 +690,7 @@ pub const fn since(nr: u64) -> Option<u32> {
         SYS_DRV_PM => 20,
         SYS_CALL_CANCEL => 26,
         SYS_SOUND => 38,
+        SYS_HELPER => 40,
         _ => return None,
     })
 }
@@ -700,7 +708,7 @@ pub const fn needs(nr: u64, a3: u64, a4: u64) -> u32 {
         SYS_SPAWN | SYS_EXEC if a3 & SPAWN_PATH != 0 => ALLOW_PROC | ALLOW_FILES,
         SYS_SPAWN | SYS_EXEC | SYS_THREAD => ALLOW_PROC,
         SYS_KILL | SYS_SIGACTION | SYS_SIGMASK | SYS_SETPGID | SYS_SETSID | SYS_NICE | SYS_SETPRIO | SYS_AFFINITY | SYS_CPU_SHARES | SYS_TRACE => ALLOW_SIGNAL,
-        SYS_MSG_SEND | SYS_MSG_RECV | SYS_CHAN_CREATE | SYS_CHAN_WRITE | SYS_CHAN_READ | SYS_CHAN_WAIT | SYS_HANDLE_CLOSE | SYS_PIPE_CREATE | SYS_POWER | SYS_SOUND => ALLOW_IPC,
+        SYS_MSG_SEND | SYS_MSG_RECV | SYS_CHAN_CREATE | SYS_CHAN_WRITE | SYS_CHAN_READ | SYS_CHAN_WAIT | SYS_HANDLE_CLOSE | SYS_PIPE_CREATE | SYS_POWER | SYS_SOUND | SYS_HELPER => ALLOW_IPC,
         SYS_SOCK_LISTEN | SYS_SOCK_CONNECT | SYS_SOCK_ACCEPT => ALLOW_SOCKET,
         SYS_SVC_REPORT => ALLOW_SERVICE,
         SYS_DEV | SYS_CFG | SYS_MAP | SYS_DMA | SYS_PHYS | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK | SYS_SND | SYS_USB | SYS_PIO | SYS_DRV_PM => ALLOW_DRIVER,
@@ -1434,6 +1442,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_SETUID, name: "setuid", args: "mode, uid", class: Class::Process, who: Who::Any, about: "change user ids: SETUID_EFFECTIVE switches the effective id, SETUID_ALL sets real, effective and saved ids (gives up the rest); without admin rights only to an id already held; threads share them, children inherit them (ABI 1.9)" },
     Sys { nr: SYS_POWER, name: "power", args: "op, a, b, name", class: Class::Service, who: Who::Any, about: "ask the power daemon: hold or release a sleep assertion, register for sleep and wake notices and acknowledge them, change a setting or sleep now (admin), collect an answer by its ticket, read the power status (ABI 1.10)" },
     Sys { nr: SYS_SOUND, name: "sound", args: "op, a, b, c", class: Class::Service, who: Who::Any, about: "make a stream of sound, end it, or say there is something new in it; the sound daemon reads what streams there are and starts and stops the card (ABI 1.38)" },
+    Sys { nr: SYS_HELPER, name: "helper_open", args: "kind", class: Class::Service, who: Who::Any, about: "a locked-in process of the system's that works for the caller alone (a PDF document's reader): the handle of a channel to it, with the number of the memory they share in bits 32 and up (ABI 1.40)" },
     Sys { nr: SYS_MSYNC, name: "msync", args: "addr", class: Class::Memory, who: Who::Any, about: "write a file mapping made with MAP_WRITEBACK back to its file, with the caller's write rights; the file keeps its length (ABI 1.5)" },
     Sys { nr: SYS_SHM_OPEN, name: "shm_open", args: "name, len, pages, flags", class: Class::Memory, who: Who::Any, about: "create (SHM_CREATE, SHM_EXCL) or open a named shared object of the caller's user; returns its id" },
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
@@ -1506,6 +1515,7 @@ mod tests {
         assert_eq!(since(SYS_TRACE), Some(14));
         assert_eq!(since(SYS_CALL_CANCEL), Some(26));
         assert_eq!(since(SYS_SOUND), Some(38));
+        assert_eq!(since(SYS_HELPER), Some(40));
     }
     #[test]
     fn trace_records_round_trip() {

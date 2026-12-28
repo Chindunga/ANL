@@ -115,6 +115,8 @@ impl Column {
     }
 }
 
+/// What a field for a password shows for each letter.
+const DOT: char = '\u{2022}';
 pub const ROW_H: i32 = 24;
 pub(crate) const TEXT: f32 = 15.0;
 
@@ -140,6 +142,8 @@ pub struct Ui {
     pub(crate) about: Vec<(WidgetId, String)>,
     /// Text areas where Tab is typed.
     tabs: Vec<WidgetId>,
+    /// What was typed into fields that show dots.
+    pub(crate) secrets: Vec<(WidgetId, String)>,
     /// The scroll bar being dragged: its control, and where in the handle it was taken.
     pub(crate) drag: Option<(usize, i32)>,
     pub(crate) popup: Option<Popup>,
@@ -165,7 +169,7 @@ const AHEAD_MS: u64 = 1000;
 
 impl Ui {
     pub fn new(w: u32, h: u32, theme: Theme) -> Ui {
-        let mut u = Ui { widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), ahead: (String::new(), 0), taken: (0, 0), drags: Default::default(), bar: false };
+        let mut u = Ui { widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), secrets: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), ahead: (String::new(), 0), taken: (0, 0), drags: Default::default(), bar: false };
         u.invalidate_all();
         u
     }
@@ -179,6 +183,11 @@ impl Ui {
     pub fn label(&mut self, id: WidgetId, r: Rect, text: &str) -> WidgetId { self.add(id, Kind::Label, r, text) }
     pub fn button(&mut self, id: WidgetId, r: Rect, caption: &str) -> WidgetId { self.add(id, Kind::Button, r, caption) }
     pub fn text_field(&mut self, id: WidgetId, r: Rect, placeholder: &str) -> WidgetId { self.add(id, Kind::TextField { text: String::new(), caret: 0 }, r, placeholder) }
+    /// A field for a password (1.17): it shows a dot for each letter, and nothing that was typed can be copied, dragged or read
+    /// out of it. [`Ui::secret`] has it; [`Ui::set_text`] with an empty text forgets it.
+    pub fn secret_field(&mut self, id: WidgetId, r: Rect, placeholder: &str) -> WidgetId { self.secrets.push((id, String::new())); self.text_field(id, r, placeholder) }
+    /// What was typed into a [`Ui::secret_field`].
+    pub fn secret(&self, id: WidgetId) -> &str { self.secrets.iter().find(|s| s.0 == id).map_or("", |s| &s.1) }
     pub fn check_box(&mut self, id: WidgetId, r: Rect, caption: &str, checked: bool) -> WidgetId { self.add(id, Kind::CheckBox { checked }, r, caption) }
     pub fn list(&mut self, id: WidgetId, r: Rect, items: Vec<String>) -> WidgetId { self.add(id, Kind::List { items, selected: None, top: 0 }, r, "") }
     /// Several lines of text to edit (1.2); `placeholder` shows while it is empty.
@@ -187,7 +196,7 @@ impl Ui {
     pub fn text_view(&mut self, id: WidgetId, r: Rect, text: &str) -> WidgetId { self.add(id, Kind::TextArea { text: String::from(text), caret: 0, top: 0, editable: false }, r, "") }
 
     /// Removes every control (for a new screen in the same window).
-    pub fn clear(&mut self) { self.widgets.clear(); self.drags.forget(); self.history.clear(); self.hidden.clear(); self.found = None; self.about.clear(); self.tabs.clear(); self.focus = None; self.anchor = None; self.pressed = None; self.drag = None; self.popup = None; self.invalidate_all(); }
+    pub fn clear(&mut self) { self.widgets.clear(); self.drags.forget(); self.history.clear(); self.hidden.clear(); self.found = None; self.about.clear(); self.tabs.clear(); self.secrets.clear(); self.focus = None; self.anchor = None; self.pressed = None; self.drag = None; self.popup = None; self.invalidate_all(); }
 
     pub(crate) fn idx(&self, id: WidgetId) -> Option<usize> { self.widgets.iter().position(|w| w.id == id) }
     pub fn widget(&self, id: WidgetId) -> Option<&Widget> { self.idx(id).map(|i| &self.widgets[i]) }
@@ -226,6 +235,8 @@ impl Ui {
     /// A text field's caret goes to the end of its new text, a text area's to the start.
     pub fn set_text(&mut self, id: WidgetId, s: &str) {
         let Some(i) = self.idx(id) else { return };
+        let dots = self.secrets.iter_mut().find(|x| x.0 == id).map(|x| { x.1 = String::from(s); s.chars().map(|_| DOT).collect::<String>() });
+        let s = dots.as_deref().unwrap_or(s);
         match &mut self.widgets[i].kind {
             Kind::TextField { text, caret } => { *text = String::from(s); *caret = text.chars().count(); }
             Kind::TextArea { text, caret, top, .. } => { *text = String::from(s); (*caret, *top) = (0, 0); }
@@ -252,6 +263,11 @@ impl Ui {
     /// become spaces.
     pub fn insert(&mut self, id: WidgetId, s: &str) -> bool {
         let Some(i) = self.idx(id) else { return false };
+        if self.secrets.iter().any(|x| x.0 == id) {
+            let s: String = self.secret(id).chars().chain(s.chars().filter(|c| !c.is_control())).collect();
+            self.set_text(id, &s);
+            return true;
+        }
         let (at, s) = match &self.widgets[i].kind {
             Kind::TextField { text, caret } | Kind::TextArea { text, caret, .. } => (byte_at(text, *caret), self.fitting(i, s)),
             _ => return false,
@@ -1620,5 +1636,23 @@ pub(crate) mod tests {
         u.set_text(1, &text);
         assert_eq!(u.replace_all(1, "ab", "abc"), 300_000);
         assert!(u.undo(1) && u.text(1) == text);
+    }
+
+    #[test]
+    fn a_password_shows_dots_and_stays_in_its_field() {
+        let mut u = Ui::new(300, 100, Theme::default());
+        u.secret_field(1, Rect::new(0, 0, 200, 28), "Password");
+        assert!(u.focus(Some(1)));
+        for c in "pä1x".chars() { assert_eq!(u.event(&Event::Key(Key::Char(c))), vec![Action::Edited(1)]); }
+        assert_eq!(u.event(&Event::Key(Key::Backspace)), vec![Action::Edited(1)]);
+        assert_eq!((u.secret(1), u.text(1)), ("pä1", "\u{2022}\u{2022}\u{2022}"));
+        // Whatever is tried, only dots could be had, and not even those.
+        for k in [Key::Ctrl('a'), Key::Ctrl('c'), Key::Ctrl('x'), Key::Ctrl('z'), Key::Delete] { assert_eq!(u.event(&Event::Key(k)), vec![]); }
+        assert!(u.insert(1, "2\n3"));
+        assert_eq!(u.event(&Event::Key(Key::Enter)), vec![Action::Submitted(1)]);
+        assert_eq!(u.secret(1), "pä123");
+        u.set_text(1, "");
+        assert_eq!((u.secret(1), u.text(1)), ("", ""));
+        assert_eq!(u.event(&Event::Key(Key::Backspace)), vec![]);
     }
 }

@@ -13,6 +13,7 @@ aurora-userland = { path = ".." }
 appkit = { path = "../../appkit" }
 textedit = { path = "../../textedit" }
 pictures = { path = "../../pictures" }
+pdfview = { package = "aurora-pdf-view", path = "../../pdf/view" }
 gfx = { package = "aurora-gfx", path = "../../gfx" }
 
 # The new-app template (docs/SDK.md) is built with every image, so it never stops compiling.
@@ -35,3 +36,7 @@ path = "src/bin/edit.rs"
 [[bin]]
 name = "pictures"
 path = "src/bin/pictures.rs"
+
+[[bin]]
+name = "pdfview"
+path = "src/bin/pdfview.rs"

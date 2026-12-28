@@ -247,6 +247,23 @@ Several programs can be heard at once, and no permission is needed. How loud it 
 it. While the screen reader speaks, everything else is quieter. What an app plays while somebody else is at the screen stands still
 until its person is back.
 
+## PDF documents
+
+`aurora_sdk::pdf` (1.17, ABI 1.40) reads and draws PDF documents. A process of the system's own does it, one for each document, locked in so that it
+can only compute ([ADR 0014](adr/0014-pdf-documents.md)): a document that is broken, or made to do harm, can end that process, not the app.
+
+| Call | Does |
+|---|---|
+| `Document::open(path)` | Begins to read a document; it needs `files.read` for it. `Why::System(Errno::NoSys)` before ABI 1.40, `Errno::Again` if two are open. |
+| `.step()` | What there is now, as a `Said`: call it from `App::work` until it gives None, and return `.eager()` from there. It never waits. |
+| `.waits()` | Return it from `App::waits`, so that `work` is called as soon as there is an answer. |
+| `.ask(Question::…)`, `.ask_first(…)` | Asks for a part of a page's picture (at most `PIXELS_MAX` pixels), its letters, its links, the places of a text on it, or the table of contents. One after the other. |
+| `.forget(which)` | Takes questions back that no longer matter, also the one that is worked on. |
+| `.unlock(password)` | After `Said::Locked`. |
+
+`Said::Ready` has the title and the size of each page in points (1/72 inch). Pages count from 0. At `k` pixels for each point a page has `side(points, k)`
+pixels each way. [PDF Viewer](PDF.md) (`userland/sdk/src/bin/pdfview.rs`) uses all of it; how it lays out pages and selects text is in `pdf/view`.
+
 ## Drag and drop
 
 Text fields and areas give and take text by themselves (1.9). For its own things an app calls `cx.drag(text)` while the button is
@@ -280,9 +297,9 @@ Event::Drop { token, .. } => {
 
 | Version | Rule |
 |---|---|
-| SDK version | `appkit::SDK_VERSION` is 1.16 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader; 1.4 undo, finding, tabs, double presses, and windows that change their size and title; 1.5 files read in parts; 1.6 the date and time; 1.7 files written in parts; 1.8 the menu of a text; 1.9 dragging text; 1.10 long work in pieces; 1.11 the app's menus on the bar; 1.12 printing; 1.13 limiting oneself, new folders, choosing a folder, the time in other places, and what a project of its own needs; 1.14 watching files; 1.15 sound of its own; 1.16 notifications with buttons). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
+| SDK version | `appkit::SDK_VERSION` is 1.17 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader; 1.4 undo, finding, tabs, double presses, and windows that change their size and title; 1.5 files read in parts; 1.6 the date and time; 1.7 files written in parts; 1.8 the menu of a text; 1.9 dragging text; 1.10 long work in pieces; 1.11 the app's menus on the bar; 1.12 printing; 1.13 limiting oneself, new folders, choosing a folder, the time in other places, and what a project of its own needs; 1.14 watching files; 1.15 sound of its own; 1.16 notifications with buttons; 1.17 PDF documents and password fields). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
 | Supported systems | ABI 1.15 and later (`appkit::compat::MIN_ABI`). `Features::for_abi(aurora_sdk::abi_minor())` says what a system offers, and the runner checks it. |
-| Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop, before 1.29 no mouse wheel, and before 1.30 no Page Up and Page Down, while the arrow keys come without Shift and the screen reader knows only the window's title. Before 1.31 windows keep their size and title, before 1.33 there is no menu of a text, before 1.34 no text is dragged, before 1.35 an app's menus are in its window, before 1.36 an app cannot print, before 1.37 Ctrl with a digit or a sign does not reach it, so a shortcut like `Ctrl+1` does nothing there, and files on other disks (`/media`) cannot be watched, before 1.38 it has no sound of its own, and before 1.39 its notifications have no buttons. |
+| Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop, before 1.29 no mouse wheel, and before 1.30 no Page Up and Page Down, while the arrow keys come without Shift and the screen reader knows only the window's title. Before 1.31 windows keep their size and title, before 1.33 there is no menu of a text, before 1.34 no text is dragged, before 1.35 an app's menus are in its window, before 1.36 an app cannot print, before 1.37 Ctrl with a digit or a sign does not reach it, so a shortcut like `Ctrl+1` does nothing there, and files on other disks (`/media`) cannot be watched, before 1.38 it has no sound of its own, before 1.39 its notifications have no buttons, and before 1.40 there are no PDF documents. |
 | How it is tested | `appkit` has host tests (48, plus the API tests). The QEMU display suite (`sdk_app` in `scripts/qemu-test.py`) runs `sdkdemo`, which checks the services itself. The suite then drives it as a person would: typing, clicks, the clipboard keys, a notification, the save dialog, losing and regaining the focus, and closing it. It drives `sdkpad` as well (`sdk_pad`), and the accessibility suite does with the screen reader on (`accessible_app`). |
 
 ## The samples
@@ -298,7 +315,7 @@ The apps in [`apps/`](../apps) (Calculator, Archive and Clock) are built with th
 `userland/sdk/src/bin/sdkpad.rs` is a small notepad with what 1.2 and 1.3 added: menus with shortcuts, a text area
 with parts of it cut, copied and pasted, a choice and a picture. It keeps its text in its own folder.
 
-`userland/sdk/src/bin/edit.rs` is the system's [Text Editor](TEXT-EDITOR.md), a whole app with what 1.4 added. `pictures.rs` beside it is [Pictures](PICTURES.md), which shows how to do long work (1.10) and draw its result.
+`userland/sdk/src/bin/edit.rs` is the system's [Text Editor](TEXT-EDITOR.md), a whole app with what 1.4 added. `pictures.rs` beside it is [Pictures](PICTURES.md), which shows how to do long work (1.10) and draw its result, and `pdfview.rs` is [PDF Viewer](PDF.md).
 
 ## Not yet
 

@@ -287,10 +287,10 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
             let Some(t) = s.tasks[i].as_mut() else { continue };
             if t.state != State::Grow || t.taken || t.on != NONE { continue; }
             if only.is_some_and(|p| t.group != p) { continue; }
-            if quick && (matches!(t.svc, 2 | 3 | 11 | 20) || (t.svc == 4 && t.req.2 & sysabi::MAP_FILE != 0)) { continue; }
+            if quick && (matches!(t.svc, 2 | 3 | 11 | 20 | 22) || (t.svc == 4 && t.req.2 & sysabi::MAP_FILE != 0)) { continue; }
             t.taken = true;
             let (pid, uid, svc, req, req2) = (t.pid, t.uid, t.svc, t.req, t.req2);
-            let pages = req.0;
+            let (pages, group) = (req.0, t.group);
             let top = USER_BASE + sysabi::HEAP_OFFSET + t.hbase;
             match svc {
                 1 => {
@@ -314,7 +314,7 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                         }
                     }
                 }
-                2 | 3 | 20 => {
+                2 | 3 | 20 | 22 => {
                     let (mut name, mut data) = (Vec::new(), Vec::new());
                     if t.svc == 2 || t.svc == 20 { if let Some(sp) = t.sp(&s.spaces) { name = user_bytes(sp, t.req.0, t.req.1); if req2.1 > 0 { data = user_bytes(sp, req2.0, req2.1); } } }
                     jobs.push(Job { pid: t.pid, kind: t.svc, name: String::from_utf8_lossy(&name).into_owned(), uid: t.uid, user: text(&t.user), req: t.req,
@@ -343,7 +343,7 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                         let r = if huge {
                             match t.sp_mut(&mut s.spaces) { Some(sp) => sp.mmap_huge(pages / sysabi::HUGE_PAGES, write), None => Err(Errno::Fault) }
                         } else if flags & sysabi::MAP_SHM != 0 {
-                            match crate::shm::attach(obj as u32, uid, pages) {
+                            match crate::shm::attach(obj as u32, uid, group, pages) {
                                 Ok(frames) => match t.sp_mut(&mut s.spaces) { Some(sp) => sp.mmap_region(pages, write, paging::Kind::Shm(obj as u32), flags & sysabi::MAP_PRIVATE != 0, false, frames, req2.1), None => Err(Errno::Fault) },
                                 Err(e) => Err(e),
                             }
@@ -557,6 +557,8 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                     Err(e) => e.ret(),
                 }
             }
+        } else if j.kind == 22 {
+            match crate::docport::open(j.group, j.uid) { Ok((h, mem)) => h as u64 | (mem as u64) << 32, Err(e) => e.ret() }
         } else {
             match make_thread(&j.tname, j.uid, &j.user, j.req, j.group, j.space, j.cr3, j.prio) {
                 Ok(pid) => {

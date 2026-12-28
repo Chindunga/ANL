@@ -80,6 +80,7 @@ mod pwrport;
 mod pwrprov;
 mod acpisvc;
 mod soundport;
+mod docport;
 mod speechport;
 mod still;
 mod printport;

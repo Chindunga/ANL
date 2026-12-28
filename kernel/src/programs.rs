@@ -96,7 +96,8 @@ pub(crate) fn verified<'a>(name: &str, image: &'a [u8]) -> Result<&'a [u8], Stri
 
 /// Programs of their own that come sealed with the system, under `/System/Applications` (`aush::apps::SEALED`).
 pub(crate) static SEALED_APPS: &[(&str, &[u8])] = &[
-    ("Text Editor", include_bytes!("../../target/signed/edit.aap")), ("Pictures", include_bytes!("../../target/signed/pictures.aap"))];
+    ("Text Editor", include_bytes!("../../target/signed/edit.aap")), ("Pictures", include_bytes!("../../target/signed/pictures.aap")),
+    ("PDF Viewer", include_bytes!("../../target/signed/pdfview.aap"))];
 
 /// Sample packages (signed with the build key) in the system catalog,
 /// `/System/Library/Packages`. They are offered, not installed: `pkg install appdemo`
@@ -139,7 +140,7 @@ pub(crate) static TEST_CAS: [(&str, &[u8]); 3] = [
 ];
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-pub(crate) static PROGRAMS: [(&str, &[u8]); 107] = [
+pub(crate) static PROGRAMS: [(&str, &[u8]); 108] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -191,6 +192,7 @@ pub(crate) static PROGRAMS: [(&str, &[u8]); 107] = [
     ("elevkid", include_bytes!("../../target/signed/elevkid")),
     ("elevfiltkid", include_bytes!("../../target/signed/elevfiltkid")),
     ("mediad", include_bytes!("../../target/signed/mediad")),
+    ("pdfd", include_bytes!("../../target/signed/pdfd")),
     ("desktopd", include_bytes!("../../target/signed/desktopd")),
     ("netd", include_bytes!("../../target/signed/netd")),
     ("fsd", include_bytes!("../../target/signed/fsd")),

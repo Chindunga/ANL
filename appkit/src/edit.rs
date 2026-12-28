@@ -238,6 +238,19 @@ impl Ui {
 
     fn edit_key(&mut self, i: usize, k: Key, field: bool, editable: bool, out: &mut Vec<Action>) -> bool {
         let id = self.widgets[i].id;
+        if self.secrets.iter().any(|s| s.0 == id) {
+            let mut s = String::from(self.secret(id));
+            match k {
+                Key::Enter => { out.push(Action::Submitted(id)); return false; }
+                Key::Ctrl('v') => { out.push(Action::Paste(id)); return false; }
+                Key::Char(c) if !c.is_control() => s.push(c),
+                Key::Backspace if s.pop().is_some() => {}
+                _ => return false,
+            }
+            self.set_text(id, &s);
+            out.push(Action::Edited(id));
+            return true;
+        }
         let sel = self.selected_bytes(i);
         let Some((text, caret)) = text_of(&self.widgets[i].kind) else { return false };
         let (at, whole) = (byte_at(text, caret), sel.unwrap_or((0, text.len())));

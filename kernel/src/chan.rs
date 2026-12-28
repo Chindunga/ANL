@@ -416,6 +416,9 @@ pub fn accept(group: u32, h: u32) -> Result<(u32, u32, u32), Errno> {
 /// The channel a handle refers to (for the wait set).
 pub fn chan_of(group: u32, h: u32) -> Option<u32> { get(&ST.lock(), group, h).ok().map(|e| e.chan) }
 
+/// Whether the first end of a channel is still open somewhere.
+pub fn first_open(chan: u32) -> bool { ST.lock().chans.get(&chan).is_some_and(|c| c.open[0]) }
+
 /// Closes handle `h`; returns the channels touched, for waking their waiters.
 pub fn close(group: u32, h: u32) -> Result<Vec<u32>, Errno> {
     let mut st = ST.lock();
