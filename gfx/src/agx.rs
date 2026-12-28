@@ -162,6 +162,46 @@ impl SoftwareQueue {
         self.timeline.complete_through(serial).map_err(SubmitError::Timeline)?;
         Ok(serial)
     }
+    /// Nearest-neighbor texture sampling with optional straight-alpha blending.
+    /// Source and destination rectangles must fit their respective images.
+    /// Uses the same checked, non-aliasing resource views as one-to-one blits.
+    pub fn sample_image(&mut self, pool: &mut resources::ImagePool, source: resources::ImageHandle, target: resources::ImageHandle, src: render::Area, dst: render::Area, blend: render::TextureBlend) -> Result<u64, SubmitError> {
+        let views = pool.blit_views(source, target).map_err(SubmitError::ImageTarget)?;
+        let (sl, st, sr, sb) = src.bounds();
+        let (dl, dt, dr, db) = dst.bounds();
+        if sr > views.source_desc.width as usize || sb > views.source_desc.height as usize
+            || dr > views.target_desc.width as usize || db > views.target_desc.height as usize {
+            return Err(SubmitError::InvalidRenderArea);
+        }
+        let (sw, sh) = ((sr - sl) as u64, (sb - st) as u64);
+        let (dw, dh) = ((dr - dl) as u64, (db - dt) as u64);
+        let serial = self.timeline.reserve().map_err(|_| SubmitError::SerialExhausted)?;
+        let src_stride = views.source_desc.width as usize * 4;
+        let dst_stride = views.target_desc.width as usize * 4;
+        let swizzle = views.source_desc.format != views.target_desc.format;
+        for y in dt..db {
+            // Pixel-center mapping, calculated in u128 to cover all u32 extents.
+            let sy = st + (((2 * (y - dt) as u128 + 1) * sh as u128) / (2 * dh as u128)) as usize;
+            for x in dl..dr {
+                let sx = sl + (((2 * (x - dl) as u128 + 1) * sw as u128) / (2 * dw as u128)) as usize;
+                let from = sy * src_stride + sx * 4;
+                let to = y * dst_stride + x * 4;
+                let mut pixel = [views.source[from], views.source[from+1], views.source[from+2], views.source[from+3]];
+                if swizzle { pixel.swap(0, 2); }
+                let out = &mut views.target[to..to+4];
+                match blend {
+                    render::TextureBlend::Replace => out.copy_from_slice(&pixel),
+                    render::TextureBlend::SourceOver(opacity) => {
+                        let alpha = ((u32::from(pixel[3]) * u32::from(opacity) + 127) / 255) as u8;
+                        render::blend_pixel(out, [pixel[0], pixel[1], pixel[2]], alpha);
+                    }
+                }
+            }
+        }
+        self.timeline.complete_through(serial).map_err(SubmitError::Timeline)?;
+        Ok(serial)
+    }
+
 }
 
 #[cfg(test)]
@@ -308,6 +348,26 @@ pub mod render {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Load { Preserve, Clear(Color) }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum TextureBlend { Replace, SourceOver(u8) }
+
+    /// Straight-alpha source-over for both solid and sampled pixels.
+    pub(super) fn blend_pixel(pixel: &mut [u8], rgb: [u8; 3], alpha: u8) {
+        if alpha == 0 { return; }
+        if alpha == u8::MAX {
+            pixel.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            return;
+        }
+        let src = u32::from(alpha) * 255;
+        let dst = u32::from(pixel[3]) * (255 - u32::from(alpha));
+        let weight = src + dst;
+        for c in 0..3 {
+            pixel[c] = ((u32::from(rgb[c]) * src + u32::from(pixel[c]) * dst + weight / 2) / weight) as u8;
+        }
+        pixel[3] = ((weight + 127) / 255) as u8;
+    }
+
+
     /// Immutable blend state for a software solid fill.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct SolidPipeline { opacity: u8 }
@@ -370,19 +430,7 @@ pub mod render {
                 for row in t..b {
                     let offset = row * stride;
                     for pixel in bytes[offset + l * 4..offset + r * 4].chunks_exact_mut(4) {
-                        if alpha == u8::MAX {
-                            pixel.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-                        } else {
-                            // Straight-alpha source-over; weight is nonzero because
-                            // zero opacity is skipped. Intermediate sums fit u32.
-                            let src = u32::from(alpha) * 255;
-                            let dst = u32::from(pixel[3]) * (255 - u32::from(alpha));
-                            let weight = src + dst;
-                            for c in 0..3 {
-                                pixel[c] = ((u32::from(rgb[c]) * src + u32::from(pixel[c]) * dst + weight / 2) / weight) as u8;
-                            }
-                            pixel[3] = ((weight + 127) / 255) as u8;
-                        }
+                        blend_pixel(pixel, rgb, alpha);
                     }
                 }
             }
@@ -471,6 +519,28 @@ pub mod render {
                 pool.barrier(source, ImageBarrier { before: ImageState::ShaderRead, after: ImageState::TransferSrc }).unwrap();
                 assert_eq!(pool.bytes(source).unwrap(), input);
             }
+        }
+
+        #[test]
+        fn sampled_images_scale_blend_and_preserve_outside_pixels() {
+            let mut pool = resources::ImagePool::new(Capabilities::software(16), 24);
+            let src = pool.create(ImageDesc { width: 2, height: 1, format: Format::Rgba8 }).unwrap();
+            let dst = pool.create(ImageDesc { width: 4, height: 1, format: Format::Bgra8 }).unwrap();
+            pool.barrier(src, ImageBarrier { before: ImageState::Undefined, after: ImageState::TransferDst }).unwrap();
+            pool.upload(src, 0, &[255,0,0,128, 0,255,0,255]).unwrap();
+            pool.barrier(src, ImageBarrier { before: ImageState::TransferDst, after: ImageState::ShaderRead }).unwrap();
+            pool.barrier(dst, ImageBarrier { before: ImageState::Undefined, after: ImageState::ColorAttachment }).unwrap();
+            let mut q = SoftwareQueue::default();
+            let source = Area::new(0,0,2,1).unwrap();
+            let target = Area::new(0,0,4,1).unwrap();
+            assert_eq!(q.sample_image(&mut pool, src, dst, source, target, TextureBlend::Replace), Ok(1));
+            let middle = Area::new(1,0,1,1).unwrap();
+            let red = Area::new(0,0,1,1).unwrap();
+            assert_eq!(q.sample_image(&mut pool, src, dst, red, middle, TextureBlend::SourceOver(255)), Ok(2));
+            assert_eq!(q.sample_image(&mut pool, src, dst, source, Area::new(3,0,2,1).unwrap(), TextureBlend::Replace), Err(SubmitError::InvalidRenderArea));
+            assert_eq!(q.completed(), 2);
+            pool.barrier(dst, ImageBarrier { before: ImageState::ColorAttachment, after: ImageState::TransferSrc }).unwrap();
+            assert_eq!(pool.bytes(dst).unwrap(), &[0,0,255,128, 0,0,255,192, 0,255,0,255, 0,255,0,255]);
         }
 
         #[test]
