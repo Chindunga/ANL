@@ -330,9 +330,22 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             k::DUP => args.get(1..2).unwrap_or(&[]),
             _ => &[],
         };
-        for a in targets {
+        for (i, a) in targets.iter().enumerate() {
             let p = con.s.abs(a);
-            if let Some(holder) = con.locks.write_blocked(&p, req.pid) { deny = Some(format!("{} is locked by process {}", p, holder)); }
+            // The first slice runs synchronously, and a same-volume move may
+            // rename a whole tree immediately. Check the named path and the
+            // subtree at the effective destination if it is inside a folder.
+            let mut holder = con.locks.write_blocked(&p, req.pid);
+            if holder.is_none() && matches!(id, k::MOVE | k::DUP | k::DROP) {
+                let mut tree = p.clone();
+                let destination = id == k::DUP || (id == k::MOVE && i == 1);
+                let c = con.s.cred();
+                if destination && con.s.fs.stat(&c, &p).is_ok_and(|st| st.kind == aurafs::NodeKind::Dir) {
+                    tree = aurafs::normalize(&p, &aurafs::split(&con.s.abs(args[0])).1);
+                }
+                holder = con.locks.write_tree_blocked(&tree, req.pid);
+            }
+            if let Some(holder) = holder { deny = Some(format!("{} is locked by process {}", p, holder)); }
         }
     }
     // A program's own log (`applog <text>`): the kernel names the log after the calling app, so an app cannot
@@ -553,7 +566,14 @@ impl Console {
         let s = &mut self.s;
         self.job_waits.retain(|w| { let wanted = proc::alive(w.req.pid) && proc::still_wanted(&w.req); if !wanted { s.job_stop(w.job); } wanted });
         if s.jobs_running() == 0 { return; }
-        for d in s.jobs_pass() {
+        let (locks, waits) = (&self.locks, &self.job_waits);
+        // pid 0 owns no user file locks: if a caller vanished, even its
+        // cancellation cleanup must respect any retained destination locks.
+        let done = s.jobs_pass_checked(&mut |job, path| {
+            let pid = waits.iter().find(|w| w.job == job).map_or(0, |w| w.req.pid);
+            locks.write_blocked(path, pid).map(|p| format!("{} is locked by process {}; inspect any retained copies", path, p))
+        });
+        for d in done {
             match self.job_waits.iter().position(|w| w.job == d.job) {
                 Some(i) => { let w = self.job_waits.remove(i); if proc::begin(&w.req) { self.answer_from(&w.req, Some(&w.cwd), &d.lines); } }
                 None => for l in &d.lines { klog!("[{}] {}", if l.starts_with(aurora_gfx::provider::style::ERR) { "warn" } else { " ok " }, aurora_gfx::provider::style::strip(l)); },

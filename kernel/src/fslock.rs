@@ -5,7 +5,9 @@
 //!
 //! Locks are whole-file, by absolute path, held by a process: shared (many
 //! readers) or exclusive (one). A process may hold one lock per path and may
-//! convert it. Waiters are granted strictly in arrival order per path, so a
+//! convert it. On foreign mounts without stable identities, overlap is
+//! conservatively the whole named volume, not just matching path strings.
+//! Waiters are granted strictly in arrival order per lock domain, so a
 //! waiting exclusive lock is not starved by later shared ones. An exclusive
 //! lock is also mandatory for writes through the file service: other
 //! processes cannot change, remove or move the file while it is held.
@@ -39,7 +41,7 @@ impl<T> Default for Locks<T> { fn default() -> Self { Self { held: Vec::new(), w
 impl<T> Locks<T> {
     /// The process holding a lock that keeps `pid` from taking this one.
     fn conflict(&self, path: &str, pid: u32, exclusive: bool) -> Option<u32> {
-        self.held.iter().find(|h| h.path == path && h.pid != pid && (exclusive || h.exclusive)).map(|h| h.pid)
+        self.held.iter().find(|h| same_lock_domain(&h.path, path) && h.pid != pid && (exclusive || h.exclusive)).map(|h| h.pid)
     }
 
     fn take(&mut self, path: &str, pid: u32, exclusive: bool) -> Result<(), Refused> {
@@ -52,7 +54,7 @@ impl<T> Locks<T> {
     /// Takes or converts a lock now, if nothing held or queued earlier is in the way.
     pub fn try_lock(&mut self, path: &str, pid: u32, exclusive: bool) -> Result<(), Refused> {
         if let Some(other) = self.conflict(path, pid, exclusive) { return Err(Refused::Busy(other)); }
-        if let Some(w) = self.waiting.iter().find(|w| w.path == path && w.pid != pid && (exclusive || w.exclusive)) { return Err(Refused::Busy(w.pid)); }
+        if let Some(w) = self.waiting.iter().find(|w| same_lock_domain(&w.path, path) && w.pid != pid && (exclusive || w.exclusive)) { return Err(Refused::Busy(w.pid)); }
         self.take(path, pid, exclusive)
     }
 
@@ -84,7 +86,7 @@ impl<T> Locks<T> {
     }
 
     /// Grants waiters in arrival order (a waiter is passed over only while
-    /// an earlier one on the same path is still waiting and would conflict),
+    /// an earlier one in the same lock domain is still waiting and would conflict),
     /// and gives up on those past their deadline. Returns (granted, timed out).
     /// `begin` is asked just before a lock is taken for a waiter: false means it is not to have it: the request was
     /// withdrawn, or its program may no longer use the file.
@@ -93,7 +95,7 @@ impl<T> Locks<T> {
         let mut expired = Vec::new();
         let mut still: VecDeque<Waiter<T>> = VecDeque::new();
         for w in core::mem::take(&mut self.waiting) {
-            let queued_before = still.iter().any(|e: &Waiter<T>| e.path == w.path && e.pid != w.pid && (w.exclusive || e.exclusive));
+            let queued_before = still.iter().any(|e: &Waiter<T>| same_lock_domain(&e.path, &w.path) && e.pid != w.pid && (w.exclusive || e.exclusive));
             let blocker = self.conflict(&w.path, w.pid, w.exclusive);
             if !queued_before && blocker.is_none() {
                 if !begin(&w.req, &w.path) { continue; }
@@ -111,9 +113,18 @@ impl<T> Locks<T> {
         (granted, expired)
     }
 
-    /// Another process's exclusive lock on `path`, which refuses writes by `pid`.
+    /// Another process's exclusive lock refuses writes to this path.
+    /// Foreign filesystems can expose aliases not explained by case folding
+    /// (FAT short/long filenames and symlinks). Until VFS supplies resolved
+    /// identity, refuse writes throughout the named mount instead of guessing.
     pub fn write_blocked(&self, path: &str, pid: u32) -> Option<u32> {
-        self.held.iter().find(|h| h.exclusive && h.pid != pid && h.path == path).map(|h| h.pid)
+        self.held.iter().find(|h| h.exclusive && h.pid != pid && same_lock_domain(&h.path, path)).map(|h| h.pid)
+    }
+
+    /// Whole-tree mutation, including a same-volume rename. The supplied path
+    /// may be a containing directory for an implicit destination filename.
+    pub fn write_tree_blocked(&self, path: &str, pid: u32) -> Option<u32> {
+        self.held.iter().find(|h| h.exclusive && h.pid != pid && (matches(path, true, &h.path) || same_media(path, &h.path))).map(|h| h.pid)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -121,6 +132,16 @@ impl<T> Locks<T> {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn waiting(&self) -> usize { self.waiting.len() }
 }
+
+/// Names of volumes beneath the synthetic /media directory. Case-insensitive
+/// comparison is intentionally conservative: real mount routing is exact.
+fn media_name(path: &str) -> Option<&str> {
+    path.strip_prefix("/media/").and_then(|s| s.split('/').next()).filter(|s| !s.is_empty())
+}
+fn same_media(a: &str, b: &str) -> bool {
+    media_name(a).zip(media_name(b)).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+fn same_lock_domain(a: &str, b: &str) -> bool { a == b || same_media(a, b) }
 
 /// Does a watch on `dir` (its direct entries, or with `recursive` everything
 /// below) see a change to `path`? A watch also sees changes to `dir` itself.
@@ -220,6 +241,56 @@ mod tests {
         assert_eq!(l.release(4), vec![61]);
         assert_eq!(l.service(21, &mut |_, _| true).0, vec![60]);
         assert_eq!(l.pids(), vec![5, 6]);
+    }
+
+    #[test]
+    fn mandatory_tree_writes_cover_descendants_but_not_prefix_siblings() {
+        let mut l: Locks<()> = Locks::default();
+        l.try_lock("/a/dir/f", 1, true).unwrap();
+        assert_eq!(l.write_tree_blocked("/a", 2), Some(1));
+        assert_eq!(l.write_tree_blocked("/a/dir", 2), Some(1));
+        assert_eq!(l.write_tree_blocked("/a/dir", 1), None);
+        assert_eq!(l.write_tree_blocked("/a/d", 2), None);
+        assert_eq!(l.write_tree_blocked("/ab", 2), None);
+        assert_eq!(l.write_blocked("/a/dir/other", 2), None);
+        l.try_lock("/b/f", 3, false).unwrap();
+        assert_eq!(l.write_tree_blocked("/b", 2), None);
+    }
+
+    #[test]
+    fn foreign_aliases_fail_closed_for_mandatory_writes() {
+        let mut l: Locks<()> = Locks::default();
+        l.try_lock("/media/USB/Photos/Long file name.txt", 1, true).unwrap();
+        assert_eq!(l.write_blocked("/media/USB/PHOTOS/LONGFI~1.TXT", 2), Some(1));
+        assert_eq!(l.write_tree_blocked("/media/usb/OTHER", 2), Some(1));
+        assert_eq!(l.write_blocked("/media/USB/PHOTOS/LONGFI~1.TXT", 1), None);
+        assert_eq!(l.write_blocked("/media/USB2/a", 2), None);
+        assert_eq!(l.write_blocked("/home/USB/a", 2), None);
+    }
+
+    #[test]
+    fn foreign_alias_lock_acquisition_and_waiting_are_consistent() {
+        let mut l: Locks<u32> = Locks::default();
+        let a = "/media/USB/Photos/long filename.txt";
+        let b = "/media/USB/PHOTOS/LONGFI~1.TXT";
+        let x = "/media/usb/X";
+        let y = "/media/USB/Y";
+        l.try_lock(a, 1, false).unwrap();
+        l.try_lock(b, 2, false).unwrap();
+        assert_eq!(l.try_lock(x, 3, true), Err(Refused::Busy(1)));
+        l.wait(Waiter { req: 30, path: x.into(), pid: 3, exclusive: true, deadline: 100 });
+        assert_eq!(l.try_lock(y, 4, false), Err(Refused::Busy(3)));
+        l.wait(Waiter { req: 40, path: y.into(), pid: 4, exclusive: false, deadline: 100 });
+        assert_eq!(l.service(1, &mut |_, _| true).0, vec![]);
+        assert!(!l.unlock(b, 1)); // unlock remains per PID and exact path
+        assert!(l.unlock(a, 1) && l.unlock(b, 2));
+        assert_eq!(l.service(2, &mut |_, _| true).0, vec![30]);
+        assert_eq!(l.try_lock(a, 5, true), Err(Refused::Busy(3)));
+        assert_eq!(l.write_blocked(b, 3), None);
+        assert_eq!(l.write_blocked(b, 5), Some(3));
+        assert!(l.unlock(x, 3));
+        assert_eq!(l.service(3, &mut |_, _| true).0, vec![40]);
+        assert!(l.try_lock("/media/OTHER/Y", 5, true).is_ok());
     }
 
     #[test]

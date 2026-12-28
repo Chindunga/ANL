@@ -36,27 +36,32 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         self.jobs.push(Job { n, name: String::from(name), c: self.cred(), work, lines: core::mem::take(&mut r.lines), audit: None, stop: None });
         let until = self.host.uptime_ms() + SLICE_MS;
         loop {
-            if let Some(d) = self.job_once(self.jobs.len() - 1) { r.lines = d.lines; return; }
+            if let Some(d) = self.job_once(self.jobs.len() - 1, &mut |_, _| None) { r.lines = d.lines; return; }
             if self.host.uptime_ms() >= until { r.later = Some(n); return; }
         }
     }
     pub(crate) fn job_audit(&mut self, n: u32, who: String, what: String) { if let Some(j) = self.jobs.iter_mut().find(|j| j.n == n) { j.audit = Some((who, what)); } }
 
     /// Some of the work that is going on, all of it in turns. What ended.
-    pub fn jobs_pass(&mut self) -> Vec<Done> {
+    pub fn jobs_pass(&mut self) -> Vec<Done> { self.jobs_pass_checked(&mut |_, _| None) }
+
+    /// Kernel file-service jobs may have acquired new exclusive locks since
+    /// the preceding slice. Ask the host for the actual job/path before writes.
+    /// The first slice is covered by the kernel's synchronous preflight.
+    pub fn jobs_pass_checked(&mut self, blocked: &mut dyn FnMut(u32, &str) -> Option<String>) -> Vec<Done> {
         let mut done = Vec::new();
         let until = self.host.uptime_ms() + SLICE_MS;
         let mut i = 0;
         while !self.jobs.is_empty() {
             i %= self.jobs.len();
-            match self.job_once(i) { Some(d) => done.push(d), None => i += 1 }
+            match self.job_once(i, blocked) { Some(d) => done.push(d), None => i += 1 }
             if self.host.uptime_ms() >= until { break; }
         }
         done
     }
     /// All of work `n` that is left.
     pub(crate) fn job_through(&mut self, n: u32) -> Vec<String> {
-        while let Some(i) = self.jobs.iter().position(|j| j.n == n) { if let Some(d) = self.job_once(i) { return d.lines; } }
+        while let Some(i) = self.jobs.iter().position(|j| j.n == n) { if let Some(d) = self.job_once(i, &mut |_, _| None) { return d.lines; } }
         Vec::new()
     }
     /// Ends it as soon as what is there of it is removed.
@@ -67,10 +72,11 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     pub(crate) fn job_copying(&self, n: u32) -> Option<&vfs::Copying> { self.jobs.iter().find(|j| j.n == n).and_then(|j| match &j.work { Work::Copy(k) => Some(k), _ => None }) }
 
     /// One step of the job in place `i`.
-    fn job_once(&mut self, i: usize) -> Option<Done> {
+    fn job_once(&mut self, i: usize, blocked: &mut dyn FnMut(u32, &str) -> Option<String>) -> Option<Done> {
         let mut j = self.jobs.remove(i);
+        let n = j.n;
         let end = match &mut j.work {
-            Work::Copy(k) => self.copy_step(&j.c, k, &mut j.stop),
+            Work::Copy(k) => self.copy_step(&j.c, k, &mut j.stop, &mut |p| blocked(n, p)),
             Work::Backup(b) => self.backup_step(b, j.stop.as_deref()),
             Work::Restore(b) => self.restore_step(b, j.stop.as_deref()),
             Work::Verify(b) => self.verify_step(b, j.stop.as_deref()),
@@ -85,11 +91,14 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         Some(Done { job: j.n, name: j.name, lines: j.lines })
     }
 
-    fn copy_step(&mut self, c: &Cred, k: &mut vfs::Copying, stop: &mut Option<String>) -> Option<Result<Option<String>, Vec<String>>> {
+    fn copy_step(&mut self, c: &Cred, k: &mut vfs::Copying, stop: &mut Option<String>, blocked: &mut dyn FnMut(&str) -> Option<String>) -> Option<Result<Option<String>, Vec<String>>> {
         // Of a folder each file: it can have a label of its own. (Deleting one takes the clearance only.)
         if stop.is_none() { if let Some((f, t)) = k.next().or(k.removes().map(|p| (p, p))).map(|(f, t)| (String::from(f), String::from(t))) { *stop = self.mac_carry(c, &f, &t); } }
         if stop.is_some() { k.fail(&mut self.fs, FsError::Denied); }
-        let r = k.step(&mut self.fs);
+        let r = k.step_checked(&mut self.fs, &mut |path| match blocked(path) {
+            Some(why) => { stop.get_or_insert(why); Err(FsError::Busy) }
+            None => Ok(()),
+        });
         if r == Ok(false) { return None; }
         self.index_dirty = true;
         Some(match r {
@@ -282,6 +291,29 @@ pub(crate) mod tests {
         let done = s.jobs_pass().into_iter().find(|d| d.job == n).expect("move stops at denial");
         assert!(text(&done.lines).contains("your clearance is public"), "{}", text(&done.lines));
         assert_eq!(s.fs.read_file(&Cred::KERNEL, source).unwrap(), b"original");
+        assert_eq!(s.fs.read_file(&c, target).unwrap(), b"original");
+    }
+
+    #[test]
+    fn resumed_move_rechecks_job_owners_locks_before_source_deletion() {
+        let mut s = quick("admin", Access::User(1000));
+        done_well(&s.exec("become alice 1111").lines);
+        let c = s.cred();
+        let source = "/home/alice/move-locked.txt";
+        let target = "/media/vault/move-locked.txt";
+        s.fs.write_file(&c, source, b"original", false).unwrap();
+        let n = s.call(MOVE, &[source, target]).later.expect("move proceeds in steps");
+        for _ in 0..8 {
+            if s.job_copying(n).and_then(|j| j.removes()) == Some(source) { break; }
+            assert!(s.jobs_pass().is_empty());
+        }
+        assert_eq!(s.job_copying(n).and_then(|j| j.removes()), Some(source));
+        let done = s.jobs_pass_checked(&mut |job, path| {
+            assert_eq!(job, n);
+            (path == source).then(|| String::from("locked by process 99"))
+        }).into_iter().find(|d| d.job == n).expect("move stops at lock");
+        assert!(text(&done.lines).contains("locked by process 99"), "{}", text(&done.lines));
+        assert_eq!(s.fs.read_file(&c, source).unwrap(), b"original");
         assert_eq!(s.fs.read_file(&c, target).unwrap(), b"original");
     }
 

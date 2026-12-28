@@ -107,10 +107,16 @@ impl Copying {
     /// A slice runs exclusively through &mut Vfs. Check before touching paths and refresh only
     /// after our own operation, never accepting a replacement storage or a mapping transition.
     pub fn step<D: BlockDevice>(&mut self, fs: &mut Vfs<D>) -> Result<bool> {
+        self.step_checked(fs, &mut |_| Ok(()))
+    }
+    /// Like step, but ask the caller about its mandatory write policy for every
+    /// destination mutation (including cleanup) and source deletion. Callers
+    /// must serialize policy changes with the slice's VFS access.
+    pub fn step_checked<D: BlockDevice>(&mut self, fs: &mut Vfs<D>, check: &mut dyn FnMut(&str) -> Result<()>) -> Result<bool> {
         if self.conflict { return Err(FsError::Busy); }
         if !self.guard_matches(fs) { self.conflict(fs); return Err(FsError::Busy); }
         if let Some(g) = self.guard { fs.fence_transfer(g, true); }
-        let result = self.step_owned(fs);
+        let result = self.step_owned(fs, check);
         if let Some(g) = self.guard { fs.fence_transfer(g, false); }
         if self.conflict { return Err(FsError::Busy); }
         if let Some(old) = self.guard {
@@ -121,13 +127,13 @@ impl Copying {
         }
         result
     }
-    fn step_owned<D: BlockDevice>(&mut self, fs: &mut Vfs<D>) -> Result<bool> {
+    fn step_owned<D: BlockDevice>(&mut self, fs: &mut Vfs<D>, check: &mut dyn FnMut(&str) -> Result<()>) -> Result<bool> {
         if let Some(e) = self.failed {
             if let Some(entry) = self.manifest.pop() {
                 // Never recurse into a partially copied destination. Unrecorded objects stay.
                 if fs.transfer_storage(&entry.to) == self.guard.map(|g| g.target)
                     && Self::matches(fs, &self.c, &entry.to, &entry).is_ok()
-                    && self.guard_matches(fs) { let _ = fs.remove(&self.c, &entry.to); }
+                    && self.guard_matches(fs) && check(&entry.to).is_ok() { let _ = fs.remove(&self.c, &entry.to); }
                 return Ok(false);
             }
             return Err(e);
@@ -136,7 +142,11 @@ impl Copying {
             if self.only {
                 if self.remove.is_empty() { return Ok(true); }
                 let n = self.remove.len();
-                self.remove_one(fs)?;
+                if let Err(e) = self.remove_one(fs, check) {
+                    self.remove.clear();
+                    self.failed = Some(e);
+                    return Err(e);
+                }
                 if self.remove.len() < n { self.files += 1; }
                 return Ok(false);
             }
@@ -150,7 +160,7 @@ impl Copying {
             let checked = Self::matches(fs, &self.c, &entry.from, entry)
                 .and_then(|_| Self::matches(fs, &self.c, &entry.to, entry));
             if !self.guard_matches(fs) { self.conflict(fs); return Err(FsError::Busy); }
-            let deletion = checked.and_then(|_| fs.remove(&self.c, &entry.from));
+            let deletion = checked.and_then(|_| check(&entry.from)).and_then(|_| fs.remove(&self.c, &entry.from));
             if let Err(e) = deletion {
                 // All copies are complete. Never roll them back after deletion has started.
                 self.manifest.clear();
@@ -160,7 +170,7 @@ impl Copying {
             self.manifest.pop();
             return Ok(false);
         }
-        if let Err(e) = self.part(fs) { self.fail_owned(fs, e); }
+        if let Err(e) = self.part(fs, check) { self.fail_owned(fs, e); }
         Ok(false)
     }
 
@@ -214,8 +224,9 @@ impl Copying {
         self.manifest.push(e);
     }
 
-    fn part<D: BlockDevice>(&mut self, fs: &mut Vfs<D>) -> Result<()> {
+    fn part<D: BlockDevice>(&mut self, fs: &mut Vfs<D>, check: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
         if let Some(l) = &mut self.long {
+            check(&l.entry.to)?;
             if l.at < l.h.size {
                 let b = fs.held_read(&l.h, l.at, PART)?;
                 if b.is_empty() || b.len() as u64 > l.h.size - l.at { return Err(FsError::Corrupt); }
@@ -255,6 +266,7 @@ impl Copying {
         if fs.transfer_storage(&f) != Some(g.source) || fs.transfer_storage(&t) != Some(g.target) { return Err(FsError::Busy); }
         let st = fs.stat(&self.c, &f)?;
         Self::absent(fs, &self.c, &t)?;
+        check(&t)?;
         let entry = TransferEntry { from: f, to: t, dir: st.kind == NodeKind::Dir, size: st.size };
         self.reserve_entry(&entry)?;
         if entry.dir {
@@ -317,7 +329,7 @@ impl Copying {
         }
     }
 
-    fn remove_one<D: BlockDevice>(&mut self, fs: &mut Vfs<D>) -> Result<()> {
+    fn remove_one<D: BlockDevice>(&mut self, fs: &mut Vfs<D>, check: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
         let Some((p, seen)) = self.remove.pop() else { return Ok(()) };
         self.visited += 1;
         if self.visited > TREE_VISITS_MAX { return Err(FsError::TooLarge); }
@@ -333,6 +345,7 @@ impl Copying {
             }
         }
         // (Somebody else was faster.)
+        check(&p)?;
         match fs.remove(&self.c, &p) { Err(FsError::NotFound) => Ok(()), r => r }
     }
 }
@@ -440,6 +453,71 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    #[test]
+    fn checked_move_preserves_durable_copy_and_source_locked_after_copy() {
+        let mut v = with_folder(100_000);
+        let source = "/home/alice/Trip/a.txt";
+        let target = "/media/stick/locked.txt";
+        let mut j = v.moving(&ALICE, source, target).unwrap().unwrap();
+        while !j.copied { assert_eq!(j.step(&mut v), Ok(false)); }
+        assert_eq!(j.removes(), Some(source));
+        assert_eq!(j.step_checked(&mut v, &mut |p| if p == source { Err(FsError::Busy) } else { Ok(()) }), Err(FsError::Busy));
+        assert_eq!(v.read_file(&ALICE, source).unwrap(), vec![5; 5]);
+        assert_eq!(v.read_file(&ALICE, target).unwrap(), vec![5; 5]);
+    }
+
+    #[test]
+    fn checked_cleanup_never_removes_locked_destination_entry() {
+        let mut v = with_folder(100_000);
+        let mut j = Copying::copy(&mut v, &ALICE, "/home/alice/Trip", "/media/stick/partial").unwrap();
+        while j.files == 0 { assert_eq!(j.step(&mut v), Ok(false)); }
+        let retained = j.manifest.iter().find(|e| !e.dir).unwrap().to.clone();
+        let bytes = v.read_file(&ALICE, &retained).unwrap();
+        j.fail(&mut v, FsError::Denied);
+        let r = loop {
+            match j.step_checked(&mut v, &mut |p| if p == retained { Err(FsError::Busy) } else { Ok(()) }) {
+                Ok(false) => {}, r => break r,
+            }
+        };
+        assert_eq!(r, Err(FsError::Denied));
+        assert_eq!(v.read_file(&ALICE, &retained).unwrap(), bytes);
+    }
+
+    #[test]
+    fn checked_stream_does_not_publish_after_lock_acquired() {
+        let mut v = with_folder(1_200_000);
+        let source = "/home/alice/Trip/more/long";
+        let target = "/media/stick/long.bin";
+        let mut j = v.moving(&ALICE, source, target).unwrap().unwrap();
+        while !j.long.as_ref().is_some_and(|l| l.at == l.h.size) { assert_eq!(j.step(&mut v), Ok(false)); }
+        let r = loop {
+            match j.step_checked(&mut v, &mut |p| if p == target { Err(FsError::Busy) } else { Ok(()) }) {
+                Ok(false) => {}, r => break r,
+            }
+        };
+        assert_eq!(r, Err(FsError::Busy));
+        assert_eq!(v.read_file(&ALICE, source).unwrap(), vec![9; 1_200_000]);
+        assert_eq!(v.stat(&ALICE, target).err(), Some(FsError::NotFound));
+        assert_eq!(v.root.held(), (0, 0));
+    }
+
+    #[test]
+    fn checked_recursive_removal_stops_at_locked_child() {
+        let mut v = with_folder(100_000);
+        let locked = "/home/alice/Trip/a.txt";
+        let mut j = Copying::removing(&mut v, &ALICE, "/home/alice/Trip").unwrap();
+        let r = loop {
+            match j.step_checked(&mut v, &mut |p| if p == locked { Err(FsError::Busy) } else { Ok(()) }) {
+                Ok(false) => {}, r => break r,
+            }
+        };
+        assert_eq!(r, Err(FsError::Busy));
+        // A caller cannot resume the aborted deletion with a new policy.
+        assert_eq!(j.step(&mut v), Err(FsError::Busy));
+        assert_eq!(v.read_file(&ALICE, locked).unwrap(), vec![5; 5]);
+        assert_eq!(v.stat(&ALICE, "/home/alice/Trip").unwrap().kind, NodeKind::Dir);
     }
 
     #[test]
@@ -855,6 +933,85 @@ mod tests {
             assert!(!v.exists(&ALICE, move_dest));
             assert_eq!(v.root.being_written(), 0);
         }
+    }
+
+    // Model a backend whose successful keep does not substitute for a full
+    // durability barrier, and whose daemon incarnation is externally visible.
+    struct BarrierVolume {
+        file: Option<Vec<u8>>,
+        epoch: alloc::rc::Rc<core::cell::Cell<u64>>,
+        fenced: alloc::rc::Rc<core::cell::Cell<bool>>,
+        fail_sync: bool,
+    }
+    impl Volume for BarrierVolume {
+        fn fs_name(&self) -> &'static str { "barrierfs" }
+        fn label(&self) -> String { String::from("barrier") }
+        fn serial(&self) -> u32 { 36 }
+        fn capacity(&self) -> (u64, u64) { (2 << 20, 1 << 20) }
+        fn move_backend_epoch(&self) -> Option<u64> { Some(self.epoch.get()) }
+        fn transfer_fence(&mut self, on: bool) { self.fenced.set(on); }
+        fn list(&mut self, _: &str) -> Result<Vec<Entry>> { Ok(Vec::new()) }
+        fn stat(&mut self, path: &str) -> Result<Entry> {
+            match path {
+                "/" => Ok(Entry { name: String::from("/"), dir: true, size: 0, mtime: 0 }),
+                "/file" => self.file.as_ref().map(|d| Entry { name: String::from("file"), dir: false, size: d.len() as u64, mtime: 0 }).ok_or(FsError::NotFound),
+                _ => Err(FsError::NotFound),
+            }
+        }
+        fn read(&mut self, path: &str) -> Result<Vec<u8>> {
+            if path == "/file" { self.file.clone().ok_or(FsError::NotFound) } else { Err(FsError::NotFound) }
+        }
+        fn write(&mut self, path: &str, data: &[u8], _: bool) -> Result<()> {
+            assert!(self.fenced.get(), "checked slice must fence backend mutation");
+            if path != "/file" { return Err(FsError::NotFound); }
+            self.file = Some(data.to_vec());
+            Ok(())
+        }
+        fn make_dir(&mut self, _: &str) -> Result<()> { Err(FsError::Unsupported) }
+        fn remove(&mut self, _: &str) -> Result<()> { panic!("uncertain destination must not be removed") }
+        fn rename(&mut self, _: &str, _: &str) -> Result<()> { Err(FsError::Unsupported) }
+        fn sync(&mut self) -> Result<()> {
+            assert!(self.fenced.get(), "destination durability barrier must be fenced");
+            if self.fail_sync { Err(FsError::Io) } else { Ok(()) }
+        }
+        fn keep(&mut self) -> Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn move_never_deletes_source_after_destination_barrier_failure() {
+        let mut v = with_folder(100_000);
+        let epoch = alloc::rc::Rc::new(core::cell::Cell::new(1));
+        let fenced = alloc::rc::Rc::new(core::cell::Cell::new(false));
+        assert_eq!(v.mount(Box::new(BarrierVolume { file: None, epoch, fenced: fenced.clone(), fail_sync: true }), "barrierdev", false, Access::User(1000)), "barrier");
+        let source = "/home/alice/Trip/a.txt";
+        let dest = "/media/barrier/file";
+        let data = v.read_file(&ALICE, source).unwrap();
+        let mut j = v.moving(&ALICE, source, dest).unwrap().unwrap();
+        assert_eq!(finish_job(&mut v, &mut j), Err(FsError::Busy));
+        assert!(!fenced.get());
+        assert_eq!(v.read_file(&ALICE, source).unwrap(), data);
+        assert_eq!(v.read_file(&ALICE, dest).unwrap(), data);
+    }
+
+    #[test]
+    fn move_never_deletes_source_after_backend_incarnation_changes() {
+        let mut v = with_folder(100_000);
+        let epoch = alloc::rc::Rc::new(core::cell::Cell::new(1));
+        let fenced = alloc::rc::Rc::new(core::cell::Cell::new(false));
+        assert_eq!(v.mount(Box::new(BarrierVolume { file: None, epoch: epoch.clone(), fenced: fenced.clone(), fail_sync: false }), "barrierdev", false, Access::User(1000)), "barrier");
+        let source = "/home/alice/Trip/a.txt";
+        let dest = "/media/barrier/file";
+        let data = v.read_file(&ALICE, source).unwrap();
+        let mut j = v.moving(&ALICE, source, dest).unwrap().unwrap();
+        complete_copy(&mut v, &mut j);
+        let before = v.mounts[1].vol.move_revision().unwrap();
+        epoch.set(2);
+        let after = v.mounts[1].vol.move_revision().unwrap();
+        assert_ne!(before.0, after.0);
+        assert_eq!(finish_job(&mut v, &mut j), Err(FsError::Busy));
+        assert!(!fenced.get());
+        assert_eq!(v.read_file(&ALICE, source).unwrap(), data);
+        assert_eq!(v.read_file(&ALICE, dest).unwrap(), data);
     }
 
 }

@@ -107,7 +107,15 @@ request at a time, so no two operations interleave inside a file system. Between
 - Two appenders both keep their bytes, in the order they close.
 - A file removed while open: readers keep their snapshot; a writer's close creates the file again.
 - Whole-file locks (`CALL_FLOCK`, shared or exclusive) are the way to coordinate: another process's exclusive
-  lock refuses changes to the file through the file service.
+  lock refuses changes to the file through the file service. MOVE, DUP and recursive DROP check the effective
+  source/destination mutation subtree before the first slice; resumed jobs check the actual path again before
+  each publication, source deletion or partial-destination cleanup. A lock acquired during a move may stop deletion
+  and leave both copies; inspect retained files before retrying. A foreign volume can have aliases that cannot
+  be resolved to stable identities through the current VFS API. Until identity-aware locking is available there,
+  lock admission, waiting order and mandatory writes use the entire named mount as a conservative lock domain
+  (unrelated files can conflict). Unlock still names the exact path and owning process.
+  These checks concern the file service; direct kernel/backup operations, desktop-initiated synchronous mutations
+  and mapped-memory writeback are not yet governed by this lock table.
 - The shell, the file service and Find use the same `Vfs` object: there is no second copy of a file system that
   could go stale. Foreign volumes are opened by the one `fsd` process, which keeps their caches (the FAT, the exFAT
   bitmap) and writes them back on `sync`, eject and shutdown.
