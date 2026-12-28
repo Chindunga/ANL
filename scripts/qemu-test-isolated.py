@@ -1287,7 +1287,9 @@ def boot9():
     print(f"speech: the card ran {extra:.2f} s past the last word" if end else "speech: no stop line")
     if extra is None or not 0.5 < extra < 2: failures.append(f"speech: the card ran on after the last word ({extra} s)")
     if not SPOKEN or "Screen reader on" not in log()[n:].split("speech: done")[0]: failures.append(f"speech: speechd was not given the announcement ({SPOKEN})")
-    q.run("a11y reader off", r"a11y: screen reader off")
+    k = q.mark(); q.run("a11y reader off", r"a11y: screen reader off")
+    # It says that as well. Others stay quiet for half a second after its last word, and a song that begins then would too.
+    wait_for(r"speech: say Screen reader off(?:.|\n)*?speech: done", k, 20); time.sleep(1.0)
     # It speaks while the Player plays, which goes on, quieter meanwhile.
     n = q.mark(); q.type("open /media/media/side.wav")
     wait_for(r"player: open /media/media/side.wav [^\n]*48 kHz stereo", n, 60)
