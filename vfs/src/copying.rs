@@ -274,7 +274,7 @@ impl Copying {
             Err(FsError::TooLarge) => match self.in_parts(fs, entry)? { None => return Ok(()), Some(_) => return Err(FsError::TooLarge) },
             r => r?,
         };
-        if data.len() as u64 != entry.size { return Err(FsError::Corrupt); }
+        self.payload_size(&mut entry, data.len() as u64)?;
         let bytes = self.bytes.checked_add(data.len() as u64).ok_or(FsError::TooLarge)?;
         if !self.guard_matches(fs) { self.conflict(fs); return Err(FsError::Busy); }
         fs.write_file(&self.c, &entry.to, &data, false)?;
@@ -283,11 +283,25 @@ impl Copying {
         Ok(())
     }
 
+    /// Some foreign backends report the size of a symbolic link in stat,
+    /// but read/hold return the referenced file's payload. For a non-destructive
+    /// copy, record the published payload size (including for rollback). A
+    /// move must not delete an object when its reported size and payload differ:
+    /// the Volume API cannot distinguish a link from a short/corrupt read.
+    fn payload_size(&self, entry: &mut TransferEntry, size: u64) -> Result<()> {
+        if entry.size != size {
+            if !self.guard.is_some_and(|g| g.source.mount.is_some()) { return Err(FsError::Corrupt); }
+            if self.moves { return Err(FsError::Unsupported); }
+            entry.size = size;
+        }
+        Ok(())
+    }
+
     /// Some(entry) means the backend only supports whole-file copies.
-    fn in_parts<D: BlockDevice>(&mut self, fs: &mut Vfs<D>, entry: TransferEntry) -> Result<Option<TransferEntry>> {
+    fn in_parts<D: BlockDevice>(&mut self, fs: &mut Vfs<D>, mut entry: TransferEntry) -> Result<Option<TransferEntry>> {
         if !self.guard_matches(fs) { self.conflict(fs); return Err(FsError::Busy); }
         let h = match fs.hold(&self.c, &entry.from) { Err(FsError::Unsupported) => return Ok(Some(entry)), r => r? };
-        if h.size != entry.size { fs.release(h); return Err(FsError::Busy); }
+        if let Err(e) = self.payload_size(&mut entry, h.size) { fs.release(h); return Err(e); }
         match fs.begin(&self.c, &entry.to, h.size) {
             Ok(w) => { self.long = Some(LongCopy { h, w, at: 0, entry }); Ok(None) }
             Err(e) => {
@@ -791,6 +805,56 @@ mod tests {
         assert_eq!(finish_job(&mut v, &mut j), Err(FsError::Busy));
         assert_eq!(v.read_file(&ALICE, source).unwrap(), b"\x05\x05\x05\x05\x05");
         assert_eq!(v.read_file(&ALICE, dest).unwrap(), b"\x05\x05\x05\x05\x05");
+    }
+
+
+    // A foreign link-like object has distinct metadata and payload sizes.
+    // The Volume interface does not distinguish that from an inconsistent read.
+    struct LinkLike { payload: Vec<u8>, stream: bool }
+    impl Volume for LinkLike {
+        fn fs_name(&self) -> &'static str { "testfs" }
+        fn label(&self) -> String { String::from("links") }
+        fn serial(&self) -> u32 { 17 }
+        fn capacity(&self) -> (u64, u64) { (2 << 20, 1 << 20) }
+        fn list(&mut self, _: &str) -> Result<Vec<Entry>> { Err(FsError::Unsupported) }
+        fn stat(&mut self, path: &str) -> Result<Entry> {
+            if path != "/link" { return Err(FsError::NotFound); }
+            Ok(Entry { name: String::from("link"), dir: false, size: 4, mtime: 0 })
+        }
+        fn read(&mut self, _: &str) -> Result<Vec<u8>> {
+            if self.stream { Err(FsError::TooLarge) } else { Ok(self.payload.clone()) }
+        }
+        fn hold(&mut self, _: &str) -> Result<(u32, u64)> {
+            if self.stream { Ok((1, self.payload.len() as u64)) } else { Err(FsError::Unsupported) }
+        }
+        fn held_read(&mut self, _: u32, off: u64, len: usize) -> Result<Vec<u8>> {
+            let off = usize::try_from(off).map_err(|_| FsError::TooLarge)?;
+            Ok(self.payload[off..off.saturating_add(len).min(self.payload.len())].to_vec())
+        }
+        fn write(&mut self, _: &str, _: &[u8], _: bool) -> Result<()> { Err(FsError::Unsupported) }
+        fn make_dir(&mut self, _: &str) -> Result<()> { Err(FsError::Unsupported) }
+        fn remove(&mut self, _: &str) -> Result<()> { panic!("unproven source must not be removed") }
+        fn rename(&mut self, _: &str, _: &str) -> Result<()> { Err(FsError::Unsupported) }
+        fn sync(&mut self) -> Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn foreign_link_payload_can_be_copied_but_not_unproven_move_deleted() {
+        for stream in [false, true] {
+            let mut v = with_folder(100_000);
+            let payload = vec![0x5a; if stream { 600_000 } else { 20 }];
+            assert_eq!(v.mount(Box::new(LinkLike { payload: payload.clone(), stream }), "linkdev", false, Access::User(1000)), "links");
+            let source = "/media/links/link";
+            let dest = "/home/alice/link-copy";
+            v.copy(&ALICE, source, dest).unwrap();
+            assert_eq!(v.read_file(&ALICE, dest).unwrap(), payload);
+            let move_dest = "/home/alice/link-move";
+            let mut j = v.moving(&ALICE, source, move_dest).unwrap().unwrap();
+            assert_eq!(finish_job(&mut v, &mut j), Err(FsError::Unsupported));
+            assert!(v.exists(&ALICE, source));
+            assert!(!v.exists(&ALICE, move_dest));
+            assert_eq!(v.root.being_written(), 0);
+        }
     }
 
 }
