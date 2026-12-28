@@ -181,3 +181,35 @@ tests written/run, verification result, assumptions and remaining defects.
   CI policy. Avoid additional pushes while the new verification runs are active.
 - Next gate: obtain successful host compilation/tests and QEMU results for a
   known source revision, then implement render-pass and pipeline state.
+
+### Verified integration checkpoint — d12cc2e
+
+- The AGX atomic fix from 67f0e7c is an ancestor of d12cc2e. On that
+  exact GPT revision, [Host tests](https://github.com/Chindunga/ANL/actions/runs/52193254800)
+  passed, including the host workspace and hardened UEFI kernel compile.
+  [QEMU smoke](https://github.com/Chindunga/ANL/actions/runs/52193254763)
+  also passed. The opt-in Main suite was skipped; neither run establishes
+  physical Apple GPU support or proves that every AGX path ran in QEMU.
+- Both workflows group runs by ref with `cancel-in-progress: true`.
+  A newer run on the same ref can cancel its predecessor, consistent with
+  the observed cancellations. This does not identify the initiator of each
+  historical cancellation. No workflow policy was changed.
+
+### Typed software render pass
+
+- `render::PassEncoder` records one CPU Canvas color pass, with checked bounds
+  and an explicit preserve or clear load operation. The existing command
+  encoder remains available. Rectangle commands use target coordinates.
+- `SoftwareQueue::submit_pass` validates the target and area before reserving
+  a serial. It intersects the area with the caller's damage clip and restores
+  the clip afterward. Empty intersections are successful no-ops. Invalid
+  targets or out-of-bounds areas do not consume a serial or modify pixels.
+- Regression tests cover clear-then-draw ordering, preserve, disjoint damage,
+  clip restoration, overflowing extents and rejection before submission.
+  No C ABI, dependencies or advertised GPU capabilities changed.
+- This stage targets CPU Canvas only. Image-pool attachments, explicit
+  immutable pipeline state and shader integration remain next.
+- Local verification: `cargo +nightly-2026-12-20 test -p aurora-gfx -p appkit`
+  passed, including all three new pass tests. The existing AGX header also
+  passed C11 and C++11 syntax checks with warnings treated as errors.
+  The new pass has not yet been verified in QEMU or on physical hardware.

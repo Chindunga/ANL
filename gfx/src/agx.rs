@@ -76,7 +76,7 @@ impl Capabilities {
 #[derive(Debug, Default)]
 pub struct SoftwareQueue { timeline: sync::Timeline }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubmitError { SerialExhausted, InvalidTarget, Timeline(sync::Error) }
+pub enum SubmitError { SerialExhausted, InvalidTarget, InvalidRenderArea, Timeline(sync::Error) }
 
 fn validate_target(target: &crate::Canvas) -> Result<(), SubmitError> {
     let (l,t,r,b) = target.clip();
@@ -97,6 +97,22 @@ impl SoftwareQueue {
         buffer.execute_software(target)?;
         self.timeline.complete_through(serial).map_err(SubmitError::Timeline)?;
         Ok(serial)
+    }
+
+    /// Execute a software pass inside both its render area and the caller's damage clip.
+    pub fn submit_pass(&mut self, pass: &render::Pass, target: &mut crate::Canvas) -> Result<u64, SubmitError> {
+        validate_target(target)?;
+        let (l, t, r, b) = pass.bounds();
+        if r > target.w || b > target.h {
+            return Err(SubmitError::InvalidRenderArea);
+        }
+        let (cl, ct, cr, cb) = target.clip();
+        let right = r.min(cr);
+        let bottom = b.min(cb);
+        target.set_clip(Some((l.max(cl).min(right), t.max(ct).min(bottom), right, bottom)));
+        let result = self.submit(pass.commands(), target);
+        target.set_clip(Some((cl, ct, cr, cb)));
+        result
     }
 }
 
@@ -204,6 +220,120 @@ pub mod commands {
 }
 
  
+/// Typed recording for a single CPU Canvas color pass. No image-pool,
+/// presentation, shader, or hardware capabilities are implied.
+pub mod render {
+    use super::commands::{self, Command, CommandBuffer, Encoder};
+    use crate::canvas::Color;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Area {
+        bounds: (usize, usize, usize, usize),
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct InvalidArea;
+
+    impl Area {
+        pub fn new(x: usize, y: usize, width: usize, height: usize) -> Result<Self, InvalidArea> {
+            if width == 0 || height == 0 {
+                return Err(InvalidArea);
+            }
+            let right = x.checked_add(width).ok_or(InvalidArea)?;
+            let bottom = y.checked_add(height).ok_or(InvalidArea)?;
+            Ok(Self { bounds: (x, y, right, bottom) })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Load { Preserve, Clear(Color) }
+
+    pub struct PassEncoder { area: Area, encoder: Encoder }
+    pub struct Pass { area: Area, buffer: CommandBuffer }
+
+    impl PassEncoder {
+        pub fn begin(area: Area, load: Load) -> Result<Self, commands::Error> {
+            let mut encoder = Encoder::new();
+            if let Load::Clear(color) = load {
+                encoder.record(Command::Clear(color))?;
+            }
+            Ok(Self { area, encoder })
+        }
+
+        /// Record a solid rectangle in target coordinates.
+        pub fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) -> Result<(), commands::Error> {
+            self.encoder.record(Command::Rect { x, y, w, h, color })
+        }
+
+        pub fn finish(self) -> Pass { Pass { area: self.area, buffer: self.encoder.finish() } }
+    }
+
+    impl Pass {
+        pub(super) fn bounds(&self) -> (usize, usize, usize, usize) { self.area.bounds }
+        pub(super) fn commands(&self) -> &CommandBuffer { &self.buffer }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::{agx::{SoftwareQueue, SubmitError}, Canvas};
+
+        #[test]
+        fn clear_then_draw_is_limited_to_pass_and_damage() {
+            let mut canvas = Canvas::new(5, 5, 7);
+            let original_clip = (0, 2, 3, 5);
+            canvas.set_clip(Some(original_clip));
+            let mut p = PassEncoder::begin(Area::new(1, 1, 3, 3).unwrap(), Load::Clear(9)).unwrap();
+            p.rect(2, 3, 8, 8, 11).unwrap();
+            let mut queue = SoftwareQueue::default();
+            assert_eq!(queue.submit_pass(&p.finish(), &mut canvas), Ok(1));
+            for y in 0..5 {
+                for x in 0..5 {
+                    let expected = match (x, y) {
+                        (2, 3) => 11,
+                        (1 | 2, 2 | 3) => 9,
+                        _ => 7,
+                    };
+                    assert_eq!(canvas.px[y * 5 + x], expected);
+                }
+            }
+            assert_eq!(canvas.clip(), original_clip);
+            assert_eq!(queue.completed(), 1);
+        }
+
+        #[test]
+        fn invalid_pass_does_not_touch_pixels_clip_or_timeline() {
+            assert_eq!(Area::new(0, 0, 0, 1), Err(InvalidArea));
+            assert_eq!(Area::new(usize::MAX, 0, 1, 1), Err(InvalidArea));
+            let mut canvas = Canvas::new(4, 4, 7);
+            let mut queue = SoftwareQueue::default();
+            let p = PassEncoder::begin(Area::new(2, 2, 3, 2).unwrap(), Load::Clear(9)).unwrap().finish();
+            assert_eq!(queue.submit_pass(&p, &mut canvas), Err(SubmitError::InvalidRenderArea));
+            assert_eq!((queue.submitted(), queue.completed()), (0, 0));
+            assert_eq!(canvas.clip(), (0, 0, 4, 4));
+            assert!(canvas.px.iter().all(|&pixel| pixel == 7));
+        }
+
+        #[test]
+        fn preserve_load_and_disjoint_damage_do_not_clear() {
+            let mut canvas = Canvas::new(4, 4, 7);
+            let mut queue = SoftwareQueue::default();
+            let area = Area::new(2, 2, 2, 2).unwrap();
+            let mut preserve = PassEncoder::begin(area, Load::Preserve).unwrap();
+            assert_eq!(preserve.rect(i32::MAX, 0, 1, 1, 11), Err(commands::Error::InvalidRect));
+            preserve.rect(2, 2, 1, 1, 11).unwrap();
+            assert_eq!(queue.submit_pass(&preserve.finish(), &mut canvas), Ok(1));
+            assert_eq!(canvas.px[10], 11);
+            assert!(canvas.px.iter().enumerate().all(|(i, &pixel)| i == 10 || pixel == 7));
+            canvas.set_clip(Some((0, 0, 2, 2)));
+            let clear = PassEncoder::begin(area, Load::Clear(9)).unwrap().finish();
+            assert_eq!(queue.submit_pass(&clear, &mut canvas), Ok(2));
+            assert!(canvas.px.iter().enumerate().all(|(i, &pixel)| pixel == if i == 10 { 11 } else { 7 }));
+            assert_eq!(canvas.clip(), (0, 0, 2, 2));
+        }
+    }
+}
+
 /// Backend-independent submission completion accounting. A driver may only
 /// advance completion after all earlier submissions have finished.
 pub mod sync {
