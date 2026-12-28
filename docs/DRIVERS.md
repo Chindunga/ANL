@@ -685,12 +685,12 @@ understands.
   state, whether it accepts jobs and the formats it takes, shown in `print status`; `print check <name>` asks
   again. It also says what can be chosen for a job, which `print printers` shows in words.
 - **What is chosen for a job.** Copies, pages (`1-3,5`, `4-`), both sides (turned on the long or the short
-  edge), greyscale and the paper: in the print sheet of Files and Notes, which programs can open too (`SURF_PRINT`, ABI 1.36; Text Editor and Pictures do), or as words after the file, `print
+  edge), greyscale and the paper: in the print sheet of Files and Notes, which programs can open too (`SURF_PRINT`, ABI 1.36; Text Editor, Pictures and PDF Viewer do), or as words after the file, `print
   report.pdf copies 2 pages 1-3 two-sided grey paper a4`. They go to the printer as attributes of the job
   (`copies`, `page-ranges`, `sides`, `print-color-mode`, `media`), only those that were chosen. What the printer said
   it cannot do is refused before anything is sent; a printer that never said is asked for it. One that prints
   without something of it says so (RFC 8011, 4.1.7), and the notice of the finished job tells which. The printer
-  does the work: a file is sent as it is, whatever was chosen. A text drawn here is the exception.
+  does the work: a file is sent as it is, whatever was chosen. What is drawn here is the exception.
 - **Text and pictures.** Most printers of the last ten years take no text files and no PNG, only PDF, JPEG and pages as pictures. A printer
   that names no `text/plain` but PWG raster (PWG 5102.4) gets a text file as pages: `printd` lays it out
   (`gfx::paper`: 9.5 point JetBrains Mono with the other alphabets of the desktop, 15 mm margins, lines broken between
@@ -705,6 +705,13 @@ understands.
   or 72 of its pixels an inch, whichever is smaller; in colour if the printer takes that and greyscale was not chosen. Up
   to 3 million of its pixels are kept, about 200 an inch on A4. It is read 20 ms at a time, so `printd` answers meanwhile,
   and a damaged one is refused before anything is printed.
+- **PDF documents.** A printer that takes PDF gets the file. For one that takes only pages as pictures (PWG raster), `printd` has them drawn
+  by a `pdfd` of its own ([ADR 0014](adr/0014-pdf-documents.md)): it does not read the document itself. The pages come in strips of
+  at most 2 MiB and go out as they come, at the printer's resolution, so the first one is on its way before the last is drawn
+  (`gfx::paper::Leaves`). A page as large as the paper (2 mm more or less) is printed in full size, another one in the middle, made
+  smaller if it has to be, 5 mm from the edges, and turned if the paper stands the other way. Chosen pages, copies, both sides and grey
+  work as for text. A document with a password fails with that reason: only a printer that reads PDF can ask for it. One that is
+  damaged fails before anything is sent.
 - **Jobs.** `print <file>` sends to the default printer, `print <file> on <name>` to another, `on lpt` to the
   parallel port (the only printer when no network printer is listed). The file is read with the asker's rights
   and clearance, as for the parallel port, and its format comes from its extension (`text/plain`,

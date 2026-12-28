@@ -150,6 +150,8 @@ impl Options {
     }
 }
 
+/// A document that can be drawn here for a printer that does not take it.
+pub fn drawable(format: &str) -> bool { is_picture(format) || matches!(format, "text/plain" | "application/pdf") }
 /// A picture that can be drawn here.
 pub fn is_picture(format: &str) -> bool { matches!(format, "image/png" | "image/jpeg" | "image/bmp") }
 
@@ -195,8 +197,9 @@ pub struct Can {
     pub pages: bool,
     /// Papers it knows, the one it takes by itself first.
     pub papers: Vec<String>,
-    /// It takes text files, and pictures of these kinds.
+    /// It takes text files, PDF documents, and pictures of these kinds.
     pub text: bool,
+    pub pdf: bool,
     pub png: bool,
     pub jpeg: bool,
     /// It takes pages as PWG raster.
@@ -270,6 +273,7 @@ impl Can {
             pages: yes("page-ranges-supported"),
             papers,
             text: takes("text/plain"),
+            pdf: takes("application/pdf"),
             png: takes("image/png"),
             jpeg: takes("image/jpeg"),
             raster: if takes("image/pwg-raster") { Raster::of(r) } else { None },
@@ -278,7 +282,7 @@ impl Can {
 
     /// A document of this type is no use to the printer as it is, and is sent as pages that are drawn here.
     pub fn drawn(&self, format: &str) -> bool {
-        self.raster.is_some() && match format { "text/plain" => !self.text, "image/png" => !self.png, "image/jpeg" => !self.jpeg, "image/bmp" => true, _ => false }
+        self.raster.is_some() && match format { "text/plain" => !self.text, "application/pdf" => !self.pdf, "image/png" => !self.png, "image/jpeg" => !self.jpeg, "image/bmp" => true, _ => false }
     }
 
     /// What can be chosen for a document of this type: pages that are drawn here can be any of them, any number of times. A
@@ -294,7 +298,7 @@ impl Can {
         if self.grey { t.push_str(" grey"); }
         if self.pages { t.push_str(" pages"); }
         if !self.papers.is_empty() { t.push_str(&format!(" papers={}", self.papers.join(","))); }
-        for (has, word) in [(self.text, " text"), (self.png, " png"), (self.jpeg, " jpeg")] { if has { t.push_str(word); } }
+        for (has, word) in [(self.text, " text"), (self.pdf, " pdf"), (self.png, " png"), (self.jpeg, " jpeg")] { if has { t.push_str(word); } }
         if let Some(r) = &self.raster { t.push_str(&format!(" raster={}", r.text())); }
         t
     }
@@ -306,6 +310,7 @@ impl Can {
                 None if w == "grey" => c.grey = true,
                 None if w == "pages" => c.pages = true,
                 None if w == "text" => c.text = true,
+                None if w == "pdf" => c.pdf = true,
                 None if w == "png" => c.png = true,
                 None if w == "jpeg" => c.jpeg = true,
                 Some(("raster", r)) => c.raster = Some(Raster::parse(r)?),

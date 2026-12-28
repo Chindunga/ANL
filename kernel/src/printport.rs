@@ -20,7 +20,7 @@ pub mod ipc;
 
 pub const PRINT_UID: u32 = 909;
 /// The daemon's heap and document buffer, with room to spare.
-const MAP_LIMIT_PAGES: u64 = (ipc::HEAP_BYTES + ipc::BUF_BYTES + (1 << 20)) / 4096;
+const MAP_LIMIT_PAGES: u64 = (ipc::HEAP_BYTES + ipc::BUF_BYTES + crate::docport::ipc::BYTES as u64 + (1 << 20)) / 4096;
 const START_WAIT_MS: u64 = 3_000;
 /// Requests waiting here for `printd`, at most.
 const OUTBOX_MAX: usize = 8;

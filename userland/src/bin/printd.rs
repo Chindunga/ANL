@@ -6,24 +6,28 @@
 //! An `ipps://` printer is spoken to over TLS and must show the certificate an admin trusted for it (`pintls`).
 //! It finds printers on the network, and the address of a `.local` name each time it is needed, by multicast DNS.
 //! A text file for a printer that takes none goes to it as pages, drawn here while they are sent (`gfx::paper`), and so
-//! does a picture of a kind the printer does not take.
+//! does a picture of a kind the printer does not take. A PDF document for a printer that cannot read it is read and drawn by a
+//! process of its own (`pdfd`), strip by strip.
 //! The protocol with the kernel is in `abi/printipc.rs`; the IPP and HTTP in the `printproto` crate.
 #![no_std]
 #![no_main]
 extern crate alloc;
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use aurora_userland::pdf::Worker;
+use aurora_userland::pdfipc::{self, Ask};
 use aurora_userland::printipc::{self as ipc, Ctl};
 use aurora_userland::sysabi::{self as s};
 use aurora_userland::*;
 use core::ptr::{addr_of, addr_of_mut, read_volatile as rv, write_volatile as wv};
 use core::sync::atomic::{fence, Ordering};
-use gfx::{paper::{Photo, Sheets}, text::{Face, Fonts}};
+use gfx::{paper::{Leaves, Photo, Sheets}, text::{Face, Fonts}};
 use pictures::page::{Page as OnPage, Place};
-use printproto::{http, ipp, mdns, options::{is_picture, left_out, Can, Options, Sides}, uri::PrinterUri};
+use printproto::{http, ipp, mdns, options::{drawable, left_out, Can, Options, Sides}, uri::PrinterUri};
 entry!(main);
 #[path = "../pintls.rs"]
 mod pintls;
@@ -44,6 +48,8 @@ const CHECK_MS: u64 = 8_000;
 const JOB_MS: u64 = 60_000;
 /// How long a printer may take no more of the pages that are drawn for it: it prints meanwhile.
 const PAGES_MS: u64 = 180_000;
+/// How long the reader of a document may take for one answer.
+const DRAW_MS: u64 = 60_000;
 /// How long a search for printers listens, and how long a printer's name is looked for before the try fails.
 const FIND_MS: u64 = 3_000;
 const NAME_MS: u64 = 3_000;
@@ -111,34 +117,110 @@ fn fonts() -> Fonts {
 }
 
 /// What is drawn on them.
-enum Drawn { Text(Sheets, Fonts), Picture(Photo) }
+enum Drawn { Text(Sheets, Fonts), Picture(Photo), Document(Box<Document>) }
 
 /// A document on its way as pages.
 struct Pages { drawn: Drawn, /// Pieces that went out.
     pieces: u32, over: bool }
 
-/// A picture for paper that is being read, a little at a time: a large one takes seconds, and the kernel's requests go on.
-struct Reading { job: Job, pic: pictures::Job<Doc>, place: Place, can: Can }
+/// Something for paper that is being read, a little at a time: it can take seconds, and the kernel's requests go on.
+struct Reading { job: Job, can: Can, what: What }
+enum What { Picture(Box<(pictures::Job<Doc>, Place)>), Document(Opening) }
+
+/// The answer of a document's reader, if it is there: its two numbers and the text with it.
+fn heard(w: &Worker, asked: u64) -> Result<Option<(u32, u32)>, String> {
+    let mut text = [0u8; pdfipc::TEXT_MAX];
+    match w.answer(&mut text) {
+        Ok(Some((a, _))) => match a.state {
+            pdfipc::DONE => Ok(Some((a.a, a.b))),
+            pdfipc::LOCKED => Err("it is locked with a password".into()),
+            pdfipc::UNKNOWN_LOCK => Err("it is locked in a way that is not known here".into()),
+            _ => Err("it is not a PDF document, or it is damaged".into()),
+        },
+        Ok(None) if uptime_ms().saturating_sub(asked) > DRAW_MS => Err("reading it takes too long".into()),
+        Ok(None) => Ok(None),
+        Err(_) => Err("it broke the program that reads documents".into()),
+    }
+}
+
+/// A PDF document on its way into a process that reads it, until the sizes of its pages are known.
+struct Opening { w: Worker, op: u32, asked: u64, sent: usize, pages: usize, sizes: Vec<(f32, f32)> }
+impl Opening {
+    fn new(len: usize) -> Result<Opening, s::Errno> {
+        let mut o = Opening { w: Worker::start()?, op: 0, asked: 0, sent: 0, pages: 0, sizes: Vec::new() };
+        o.ask(Ask { op: pdfipc::NEW, a: len as u32, ..Ask::default() });
+        Ok(o)
+    }
+    /// (What does not go out is noticed when no answer comes: the reader is gone then.)
+    fn ask(&mut self, q: Ask) { self.op = q.op; self.asked = uptime_ms(); let _ = self.w.ask(q, ""); }
+    /// Goes on. True once everything is there.
+    fn step(&mut self, doc: &[u8]) -> Result<bool, String> {
+        let Some((n, _)) = heard(&self.w, self.asked)? else { return Ok(false) };
+        match self.op {
+            pdfipc::OPEN => { self.pages = n as usize; self.ask(Ask { op: pdfipc::SIZES, ..Ask::default() }); }
+            pdfipc::SIZES => {
+                let mut b = alloc::vec![0u8; n as usize * 8];
+                if !self.w.take(0, &mut b) { return Err("the program that reads documents does not answer as it should".into()); }
+                let f = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                self.sizes.extend(b.chunks_exact(8).map(|b| (f(b), f(&b[4..]))));
+                if n == 0 || self.sizes.len() >= self.pages { return Ok(true); }
+                self.ask(Ask { op: pdfipc::SIZES, a: self.sizes.len() as u32, ..Ask::default() });
+            }
+            _ if self.sent < doc.len() => {
+                let part = &doc[self.sent..doc.len().min(self.sent + pdfipc::DATA_BYTES)];
+                self.w.put(0, part);
+                self.ask(Ask { op: pdfipc::PART, a: self.sent as u32, c: part.len() as u32, ..Ask::default() });
+                self.sent += part.len();
+            }
+            _ => self.ask(Ask { op: pdfipc::OPEN, ..Ask::default() }),
+        }
+        Ok(false)
+    }
+}
+
+/// A PDF document on its way to a printer. `asked`: since when a strip is waited for.
+struct Document { leaves: Leaves, w: Worker, asked: Option<u64>, px: Vec<u8> }
+impl Document {
+    /// Goes on: what is new is added to `out`. None: a strip is still being drawn; false: that was all.
+    fn more(&mut self, out: &mut Vec<u8>) -> Result<Option<bool>, String> {
+        if let Some(asked) = self.asked {
+            let Some((w, h)) = heard(&self.w, asked)? else { return Ok(None) };
+            self.asked = None;
+            self.px.resize((w as usize * h as usize * 4).min(pdfipc::DATA_BYTES), 0);
+            if !self.w.take(0, &mut self.px) || !self.leaves.give(&self.px, out) { return Err("a page of it cannot be drawn".into()); }
+        }
+        let Some(s) = self.leaves.next(pdfipc::DATA_BYTES / 4, out) else { return Ok(Some(false)) };
+        let k = s.k.to_bits();
+        let _ = self.w.ask(Ask { op: pdfipc::DRAW, a: s.page as u32, b: k, c: k, x: s.x, y: s.y, w: s.w, h: s.h, ..Ask::default() }, "");
+        self.asked = Some(uptime_ms());
+        Ok(Some(true))
+    }
+}
+
 /// So long at a time.
 const READ_MS: u64 = 20;
 
 impl Pages {
     fn new(drawn: Drawn) -> Pages { Pages { drawn, pieces: 0, over: false } }
-    fn printed(&self) -> usize { match &self.drawn { Drawn::Text(s, _) => s.printed(), Drawn::Picture(p) => p.printed() } }
+    fn printed(&self) -> usize { match &self.drawn { Drawn::Text(s, _) => s.printed(), Drawn::Picture(p) => p.printed(), Drawn::Document(d) => d.leaves.printed() } }
     /// For the log: how many pages of how many, on what paper, how fine.
     fn about(&self) -> String {
-        let (n, all, paper, dpi) = match &self.drawn { Drawn::Text(s, _) => (s.printed(), s.pages(), s.paper(), s.dpi()), Drawn::Picture(p) => (p.printed(), 1, p.paper(), p.dpi()) };
+        let (n, all, paper, dpi) = match &self.drawn { Drawn::Text(s, _) => (s.printed(), s.pages(), s.paper(), s.dpi()), Drawn::Picture(p) => (p.printed(), 1, p.paper(), p.dpi()), Drawn::Document(d) => (d.leaves.printed(), d.leaves.pages(), d.leaves.paper(), d.leaves.dpi()) };
         format!("{} of {} on {}, {} dots per inch", n, all, paper, dpi)
     }
-    /// The next piece of the request, and after the last one its end; then nothing.
-    fn next(&mut self, text: &str) -> Option<Vec<u8>> {
-        if self.over { return None; }
-        self.pieces += 1;
+    /// The next piece of the request, and after the last one its end; then nothing. Nothing comes either while it is drawn.
+    fn next(&mut self, text: &str) -> Result<Option<Vec<u8>>, String> {
+        if self.over { return Ok(None); }
         let mut v = Vec::new();
-        self.over = !match &mut self.drawn { Drawn::Text(s, f) => s.more(f, text, &mut v), Drawn::Picture(p) => p.more(&mut v) };
+        self.over = !match &mut self.drawn {
+            Drawn::Text(s, f) => s.more(f, text, &mut v),
+            Drawn::Picture(p) => p.more(&mut v),
+            Drawn::Document(d) => match d.more(&mut v)? { Some(more) => more, None => return Ok(None) },
+        };
+        self.pieces += 1;
         let mut out = if v.is_empty() { Vec::new() } else { http::chunk(&v) };
         if self.over { out.extend_from_slice(&http::chunk(&[])); }
-        Some(out)
+        Ok(Some(out))
     }
     /// The printer has some of it, and may have begun to print: another try could print pages twice.
     fn begun(&self) -> bool { self.pieces > 1 }
@@ -185,8 +267,8 @@ struct Printd {
     certs: Vec<(String, String)>,
     xfer: Option<Xfer>,
     reading: Option<Reading>,
-    /// The picture that was read last, for the job with that number, and what is asked of the printer for it.
-    ready: Option<(u32, Photo, Options)>,
+    /// What was read last, for the job with that number, and what is asked of the printer for it.
+    ready: Option<(u32, Drawn, Options)>,
     /// A search was asked for and has not started.
     find: bool,
     search: Option<Search>,
@@ -311,14 +393,14 @@ impl Printd {
         if core::mem::take(&mut self.find) { return self.look(None, now); }
         let work = if let Some(i) = self.queue.iter().position(|j| j.at_ms <= now) {
                 let mut j = self.queue.remove(i).unwrap();
-                if (j.format == "text/plain" || is_picture(&j.format)) && !j.asked && self.can(&j.uri).is_none() {
+                if drawable(&j.format) && !j.asked && self.can(&j.uri).is_none() {
                     // Whether it takes such a document has to be known first.
                     j.asked = true;
                     let c = Check { uri: j.uri.clone(), pin: j.pin };
                     self.queue.push_front(j);
                     Work::Check(c)
                 } else {
-                    let can = self.can(&j.uri).filter(|c| is_picture(&j.format) && c.drawn(&j.format)).cloned();
+                    let can = self.can(&j.uri).filter(|c| j.format != "text/plain" && c.drawn(&j.format)).cloned();
                     match can {
                         Some(can) if self.ready.as_ref().is_none_or(|r| r.0 != j.no) => return self.read(j, can, now),
                         _ => Work::Print(j),
@@ -340,7 +422,7 @@ impl Printd {
             Work::Check(c) => (c.uri.clone(), http::post(&c.uri.host, c.uri.port, &c.uri.path, &ipp::get_printer_attributes(id, &c.uri.text(), "print")), CHECK_MS),
             Work::Print(j) => match self.can(&j.uri).filter(|c| c.drawn(&j.format)).cloned() {
                 None => (j.uri.clone(), http::post(&j.uri.host, j.uri.port, &j.uri.path, &ipp::print_job(id, &j.uri.text(), &j.user, &j.name, &j.format, &j.how, &j.doc)), JOB_MS),
-                Some(can) => match self.ready.take().filter(|r| r.0 == j.no).map_or_else(|| draw(j, &can), |r| Ok((Pages::new(Drawn::Picture(r.1)), r.2))) {
+                Some(can) => match self.ready.take().filter(|r| r.0 == j.no).map_or_else(|| draw(j, &can), |r| Ok((Pages::new(r.1), r.2))) {
                     Ok((p, how)) => {
                         log(&format!("[ ok ] print: job {} goes as pages that are drawn here: {}", j.no, p.about()));
                         let mut out = http::post_in_pieces(&j.uri.host, j.uri.port, &j.uri.path);
@@ -360,8 +442,15 @@ impl Printd {
         self.status();
     }
 
-    /// Begins to read a picture for a printer that does not take it.
+    /// Begins to read a picture or a document for a printer that does not take it.
     fn read(&mut self, j: Job, can: Can, now: u64) {
+        if j.format == "application/pdf" {
+            match Opening::new(j.doc.len()) {
+                Ok(o) => { self.reading = Some(Reading { job: j, can, what: What::Document(o) }); self.status(); }
+                Err(e) => self.fail(Work::Print(j), format!("the program that reads documents did not start ({})", e.text()), true, now),
+            }
+            return;
+        }
         let begun = (|| {
             let raster = can.raster.ok_or("it takes no pages")?;
             let i = pictures::look(j.doc.clone()).map_err(|e| e.text())?;
@@ -370,7 +459,7 @@ impl Printd {
             Ok::<_, String>((pictures::Job::new(j.doc.clone(), 0xFF_FFFF, |i| place.want(i)).map_err(|e| e.text())?, place))
         })();
         match begun {
-            Ok((pic, place)) => { self.reading = Some(Reading { job: j, pic, place, can }); self.status(); }
+            Ok((pic, place)) => { self.reading = Some(Reading { job: j, can, what: What::Picture(Box::new((pic, place))) }); self.status(); }
             Err(why) => self.fail(Work::Print(j), why, false, now),
         }
     }
@@ -378,24 +467,43 @@ impl Printd {
     /// Reads on; true while there is more to read.
     fn reading(&mut self, now: u64) -> bool {
         let Some(r) = self.reading.as_mut() else { return false };
-        let done = loop {
-            match r.pic.step() { Ok(false) if uptime_ms().saturating_sub(now) < READ_MS => {} e => break e }
+        let done = match &mut r.what {
+            What::Picture(p) => loop {
+                match p.0.step() { Ok(false) if uptime_ms().saturating_sub(now) < READ_MS => {} e => break e.map_err(|e| String::from(e.text())) }
+            },
+            What::Document(o) => o.step(&r.job.doc),
         };
         if done == Ok(false) { return true; }
-        let Some(Reading { job, pic, place, can }) = self.reading.take() else { return false };
-        // Half a picture is a wasted sheet.
-        let r = match done { Err(e) => Err(String::from(e.text())), Ok(_) if pic.damaged() => Err(String::from(pictures::Why::Damaged.text())), Ok(_) => Ok(()) };
-        let made = r.and_then(|_| {
+        let Some(Reading { job, can, what }) = self.reading.take() else { return false };
+        let made = done.and_then(|_| {
             let raster = can.raster.ok_or("it takes no pages")?;
-            let photo = Photo::new(OnPage::new(pic, place), &job.how, raster, can.papers.first().map(|p| p.as_str()))?;
+            let first = can.papers.first().map(|p| p.as_str());
             let mut how = job.how.clone();
-            if can.papers.iter().any(|p| p == photo.paper()) { how.paper = String::from(photo.paper()); }
-            // (Every copy is a sheet of its own.)
-            (how.copies, how.pages, how.sides) = (1, Vec::new(), can.two_sided.then_some(Sides::One));
-            Ok((photo, how))
+            let (drawn, paper) = match what {
+                What::Picture(p) => {
+                    let (pic, place) = *p;
+                    // Half a picture is a wasted sheet.
+                    if pic.damaged() { return Err(String::from(pictures::Why::Damaged.text())); }
+                    let photo = Photo::new(OnPage::new(pic, place), &job.how, raster, first)?;
+                    // (Every copy is a sheet of its own.)
+                    how.sides = can.two_sided.then_some(Sides::One);
+                    let paper = String::from(photo.paper());
+                    (Drawn::Picture(photo), paper)
+                }
+                What::Document(o) => {
+                    if how.sides.is_none() && can.two_sided { how.sides = Some(can.sides); }
+                    let leaves = Leaves::new(o.sizes, &how, raster, first, pdfipc::side)?;
+                    let paper = String::from(leaves.paper());
+                    (Drawn::Document(Box::new(Document { leaves, w: o.w, asked: None, px: Vec::new() })), paper)
+                }
+            };
+            if can.papers.contains(&paper) { how.paper = paper; }
+            // Which pages, and how often, is seen to here.
+            (how.copies, how.pages) = (1, Vec::new());
+            Ok((drawn, how))
         });
         match made {
-            Ok((photo, how)) => { self.ready = Some((job.no, photo, how)); self.queue.push_front(job); }
+            Ok((drawn, how)) => { self.ready = Some((job.no, drawn, how)); self.queue.push_front(job); }
             Err(why) => self.fail(Work::Print(job), why, false, now),
         }
         false
@@ -415,7 +523,17 @@ impl Printd {
         // (Many pages take longer than the time there is for one request.)
         let until = until + pages.as_ref().map_or(0, |p| p.printed() as u64 * 5_000);
         let mut first = Some(out);
-        let next = || first.take().or_else(|| pages.as_mut()?.next(text));
+        let next = || {
+            if let Some(f) = first.take() { return Ok(Some(f)); }
+            let Some(p) = pages.as_mut() else { return Ok(None) };
+            loop {
+                match p.next(text)? {
+                    // Still being drawn.
+                    None if !p.over => if let Drawn::Document(d) = &p.drawn { let _ = chan_wait(&[d.w.handle()], 1000); },
+                    r => return Ok(r),
+                }
+            }
+        };
         let r = pintls::exchange(conn, &uri.host, pin, next, until, &mut met, |got, closed| match http::answer(got, closed) {
             http::Answer::Partial => None,
             a => Some(a),
@@ -573,6 +691,12 @@ impl Printd {
         }
     }
 
+    /// The channel of the process that reads or draws a document now.
+    fn waits(&self) -> Option<u32> {
+        if let Some(Reading { what: What::Document(o), .. }) = &self.reading { return Some(o.w.handle()); }
+        match self.xfer.as_ref()?.pages.as_ref().map(|p| &p.drawn) { Some(Drawn::Document(d)) if d.asked.is_some() => Some(d.w.handle()), _ => None }
+    }
+
     /// Moves the request on its way along; true while one is.
     fn step(&mut self, now: u64) -> bool {
         let Some(x) = self.xfer.as_mut() else { return false };
@@ -586,7 +710,11 @@ impl Printd {
         // Its next pages, once it took the last ones. (One piece a time: the kernel's requests are not kept waiting.)
         if x.sent == x.out.len() {
             if let (Some(p), Work::Print(j)) = (x.pages.as_mut(), &x.work) {
-                if let Some(piece) = p.next(j.text()) { (x.out, x.sent, x.since) = (piece, 0, now); }
+                match p.next(j.text()) {
+                    Ok(Some(piece)) => (x.out, x.sent, x.since) = (piece, 0, now),
+                    Ok(None) => {}
+                    Err(why) => { let x = self.xfer.take().unwrap(); let _ = net_close(x.conn); self.fail(x.work, why, false, now); return false; }
+                }
             }
         }
         while x.sent < x.out.len() {
@@ -666,7 +794,12 @@ extern "C" fn serve() -> ! {
         d.start(now);
         let busy = d.step(now);
         // While a picture is read, or there are pages to draw, nothing is waited for.
-        if d.reading(now) || d.xfer.as_ref().is_some_and(|x| x.sent == x.out.len() && x.pages.as_ref().is_some_and(|p| !p.over)) { let _ = msg_recv(&mut b); continue; }
+        if d.reading(now) || d.xfer.as_ref().is_some_and(|x| x.sent == x.out.len() && x.pages.as_ref().is_some_and(|p| !p.over)) {
+            // But for the process that reads a document.
+            if let Some(h) = d.waits() { let _ = chan_wait(&[s::WAIT_MAILBOX, h], 50); }
+            let _ = msg_recv(&mut b);
+            continue;
+        }
         // A request on its way: wait for its connection (briefly, so posts are taken too); otherwise for the
         // kernel, or until the next retry is due.
         if d.listen(now) {

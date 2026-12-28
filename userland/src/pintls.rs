@@ -22,9 +22,9 @@ pub struct Failure {
 #[derive(Default)]
 pub struct Met { pub print: Option<[u8; 32]>, pub version: &'static str }
 
-/// Sends what `out` gives, piece by piece until it gives none, over TLS on `conn` and reads until `done` has made something of the answer (`done` gets all of it so
+/// Sends what `out` gives, piece by piece until it gives none (an error of its own ends it), over TLS on `conn` and reads until `done` has made something of the answer (`done` gets all of it so
 /// far, and whether the other side closed). Stops at `until` (uptime, ms). The caller closes `conn`.
-pub fn exchange<T>(conn: NetConn, name: &str, pin: Option<[u8; 32]>, mut out: impl FnMut() -> Option<Vec<u8>>, until: u64, met: &mut Met, mut done: impl FnMut(&[u8], bool) -> Option<T>) -> Result<T, Failure> {
+pub fn exchange<T>(conn: NetConn, name: &str, pin: Option<[u8; 32]>, mut out: impl FnMut() -> Result<Option<Vec<u8>>, String>, until: u64, met: &mut Met, mut done: impl FnMut(&[u8], bool) -> Option<T>) -> Result<T, Failure> {
     let late = |what: &str| Failure { why: if uptime_ms() >= until { String::from("no answer in time") } else { String::from(what) }, again: true };
     let mut seen = Seen::default();
     let opened = Client::open(Stream::new(conn, until), name, Who::Pinned(pin), SYS, &mut seen);
@@ -36,7 +36,7 @@ pub fn exchange<T>(conn: NetConn, name: &str, pin: Option<[u8; 32]>, mut out: im
         Err(Refused::Lost | Refused::Cut) => return Err(late("the connection ended during the TLS handshake")),
     };
     met.version = tls.terms().0;
-    while let Some(piece) = out() { if tls.write(&piece).is_err() { return Err(late("the connection ended while sending")); } }
+    while let Some(piece) = out().map_err(|why| Failure { why, again: false })? { if tls.write(&piece).is_err() { return Err(late("the connection ended while sending")); } }
     let mut got = Vec::new();
     let mut buf = alloc::vec![0u8; 4096];
     loop {

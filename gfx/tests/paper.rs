@@ -1,5 +1,5 @@
 //! Text files as pages for a printer: what comes out is read back as the standard describes it (PWG 5102.4), and looked at.
-use aurora_gfx::{paper::{Photo, Sheets, PAGES_MAX}, text::{Face, Fonts}};
+use aurora_gfx::{paper::{Leaves, Photo, Sheets, Strip, PAGES_MAX}, text::{Face, Fonts}};
 use printproto::{options::{Kinds, Options, Raster}, raster::{Back, HEAD}};
 
 fn fonts() -> Fonts {
@@ -248,4 +248,62 @@ fn colours(b: &[u8]) -> Vec<[u8; 3]> {
         for _ in 0..again { v.extend_from_slice(&row); }
     }
     v
+}
+
+/// A document whose pages (in points) are red to the right, green downwards, and as blue as their number says.
+fn document(pages: &[(f32, f32)], opts: &str, how: Raster, most: usize) -> Result<(Vec<u8>, Vec<Strip>), String> {
+    fn side(points: f32, k: f32) -> Option<i32> { let n = points * k; (n > 0.0).then_some((n + 0.999) as i32) }
+    let mut l = Leaves::new(pages.to_vec(), &Options::parse(opts).unwrap(), how, None, side)?;
+    let (mut out, mut strips) = (Vec::new(), Vec::new());
+    while let Some(s) = l.next(most, &mut out) {
+        let (w, h) = (side(pages[s.page].0, s.k).unwrap(), side(pages[s.page].1, s.k).unwrap());
+        assert!(s.w > 0 && s.h > 0 && s.x >= 0 && s.y >= 0 && s.x + s.w <= w && s.y + s.h <= h && (s.w * s.h) as usize <= most, "{s:?} of {w} x {h}");
+        let px: Vec<u8> = (s.y..s.y + s.h).flat_map(|y| (s.x..s.x + s.w).flat_map(move |x| [s.page as u8 * 50, (y * 255 / h) as u8, (x * 255 / w) as u8, 0])).collect();
+        assert!(l.give(&px, &mut out));
+        strips.push(s);
+    }
+    let n = out.len();
+    assert!(l.next(most, &mut out).is_none() && out.len() == n && !l.give(&[], &mut out), "the end is the end");
+    Ok((out, strips))
+}
+
+#[test]
+fn a_document_on_paper() {
+    const A4: (f32, f32) = (595.276, 841.89);
+    let both = Raster { kinds: Kinds::Both, ..HOW };
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) < 4);
+    // As large as the paper: up to its edges, at its own size, in strips.
+    let (b, strips) = document(&[A4], "", both, 100_000).unwrap();
+    let (px, w, h) = (colours(&b), 1240usize, 1753usize);
+    assert!(near(px[0], [0, 0, 0]) && near(px[w - 1], [255, 0, 0]) && near(px[(h - 1) * w], [0, 255, 0]) && near(px[h * w - 1], [255, 255, 0]));
+    assert_eq!((strips.len(), strips[0]), (22, Strip { page: 0, k: 150.0 / 72.0, x: 0, y: 0, w: 1240, h: 80 }));
+    // The same lying: its right edge is at the top, its top at the left.
+    let (b, _) = document(&[(A4.1, A4.0)], "", both, 100_000).unwrap();
+    let px = colours(&b);
+    assert!(near(px[0], [255, 0, 0]) && near(px[w - 1], [255, 255, 0]) && near(px[(h - 1) * w], [0, 0, 0]) && near(px[h * w - 1], [0, 255, 0]));
+    // A small page is in the middle as large as it is; a large one gets smaller, with a margin.
+    let (b, s) = document(&[(144.0, 72.0), (2000.0, 1000.0), (10.0, 3000.0)], "", both, 100_000).unwrap();
+    let px = colours(&b);
+    let (x0, y0) = ((w - 150) / 2, (h - 300) / 2);
+    let at = |x: usize, y: usize| px[y * w + x];
+    assert!(at(x0 - 1, y0 + 5) == [255; 3] && near(at(x0, y0), [255, 0, 0]) && near(at(x0 + 149, y0 + 299), [0, 255, 0]) && at(x0 + 5, y0 + 300) == [255; 3]);
+    let large = s.iter().find(|s| s.page == 1).unwrap();
+    assert!((large.k - (1753.0 - 58.0) / 2000.0).abs() < 0.01, "{large:?}");
+    // Backs are turned as the printer wants them, copies begin on a new sheet, and only the pages that were chosen come.
+    let how = Raster { back: Back::Rotated, ..HOW };
+    let one = read(&document(&[A4, A4, A4], "pages=2", HOW, 70_000).unwrap().0);
+    let two = read(&document(&[A4, A4, A4], "sides=two-sided-long-edge copies=2", how, 70_000).unwrap().0);
+    assert_eq!((one.len(), two.len(), two[0].int(272), two[0].int(452)), (1, 7, 1, 7));
+    assert!(two[1].px.iter().rev().eq(one[0].px.iter()) && two[3].white() && two[4].px == two[0].px && !two[6].white());
+    for (back, turned) in [(Back::Flipped, (false, true)), (Back::Normal, (false, false))] {
+        let v = read(&document(&[A4, A4], "sides=two-sided-long-edge", Raster { back, ..HOW }, 70_000).unwrap().0);
+        assert!((0..h).step_by(97).all(|y| v[1].row(y) == one[0].row(if turned.1 { h - 1 - y } else { y })));
+    }
+    let v = read(&document(&[A4, (A4.1, A4.0)], "sides=two-sided-short-edge", Raster { back: Back::Flipped, ..HOW }, 70_000).unwrap().0);
+    let lying = read(&document(&[A4, (A4.1, A4.0)], "pages=2", HOW, 1_000_000).unwrap().0);
+    assert!((0..h).step_by(97).all(|y| v[1].row(y).iter().rev().eq(lying[0].row(y).iter())));
+    // Grey was asked for of a printer that takes coloured pages only; a page without a size is an empty one.
+    let v = read(&document(&[A4, (0.0, 5.0)], "grey", Raster { kinds: Kinds::Colour, ..HOW }, 70_000).unwrap().0);
+    assert!(v[0].px == read(&document(&[A4], "", HOW, 3_000).unwrap().0)[0].px && v[1].white());
+    assert_eq!(document(&[A4; 3], "pages=4-", HOW, 1000).unwrap_err(), "it has 3 pages only");
 }

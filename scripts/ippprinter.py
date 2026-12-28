@@ -16,6 +16,7 @@ Printers, by path:
                both sides, with 600 or 300 dots per inch; its backs have to be turned round. The pages are read as PWG 5102.4
                says, and what is on them is printed: the size, how the page is turned, how many lines of ink it has, and of a
                coloured one what is in the middle a quarter and three quarters down.
+  /ipp/plain   "Pages Only Printer": the same, but takes nothing except image/pwg-raster.
 Each document printed is saved as <folder>/job-<n>.bin. One line is printed per request: the operation, the
 path, the attributes that matter, and for a print the size and SHA-256 of the document (never its text), then what was
 chosen for the job.
@@ -28,9 +29,11 @@ PRINTERS = {
     "/ipp/busy": ("Busy Printer", ["text/plain", "application/octet-stream"]),
     "/ipp/picky": ("PDF Only Printer", ["application/pdf"]),
     "/ipp/pages": ("Driverless Printer", ["application/pdf", "image/jpeg", "image/pwg-raster"]),
+    "/ipp/plain": ("Pages Only Printer", ["image/pwg-raster"]),
 }
 KNOWN = {"/ipp/print": ("copies", "sides", "print-color-mode", "media", "page-ranges"), "/ipp/pages": ("sides", "print-color-mode", "media")}
 SIDES = {"/ipp/pages": ["one-sided", "two-sided-long-edge", "two-sided-short-edge"]}
+for d in (KNOWN, SIDES): d["/ipp/plain"] = d["/ipp/pages"]
 CAN = {"sides": ["one-sided", "two-sided-long-edge"], "print-color-mode": ["auto", "color", "monochrome"], "media": ["iso_a4_210x297mm", "na_letter_8.5x11in"]}
 lock = threading.Lock()
 state = {"job": 100, "busy": 0}
@@ -151,7 +154,7 @@ class Handler(BaseHTTPRequestHandler):
                 g += attr(0x33, "copies-supported", (1, 99)) + attr(0x44, "sides-supported", *CAN["sides"]) + attr(0x44, "sides-default", "one-sided") \
                     + attr(0x44, "print-color-mode-supported", *CAN["print-color-mode"]) + attr(0x22, "page-ranges-supported", 1) \
                     + attr(0x44, "media-supported", "custom_max_216x356mm", *CAN["media"]) + attr(0x44, "media-default", "iso_a4_210x297mm") + attr(0x44, "media-ready", "iso_a4_210x297mm")
-            if self.path == "/ipp/pages":
+            if self.path in ("/ipp/pages", "/ipp/plain"):
                 g += attr(0x33, "copies-supported", (1, 1)) + attr(0x44, "sides-supported", *SIDES[self.path]) + attr(0x44, "sides-default", "one-sided") \
                     + attr(0x22, "page-ranges-supported", 0) + attr(0x44, "media-supported", *CAN["media"]) + attr(0x44, "media-default", "iso_a4_210x297mm") \
                     + attr(0x32, "pwg-raster-document-resolution-supported", (600, 600), (300, 300)) + attr(0x44, "pwg-raster-document-type-supported", "srgb_8", "sgray_8") \

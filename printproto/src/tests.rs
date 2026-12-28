@@ -127,8 +127,10 @@ fn what_a_printer_can_do() {
     attr(&mut b, 0x44, "pwg-raster-document-sheet-back", b"rotated");
     let odd = Can::of(&Response::parse(&[&b[..], &[3]].concat()).unwrap());
     assert_eq!(odd.raster, Some(Raster { dpi: 600, back: Back::Rotated, kinds: Kinds::Colour }));
-    assert!(odd.text().ends_with(" raster=600/rotated/srgb") && Can::parse(&odd.text()).as_ref() == Some(&odd));
-    assert!(odd.drawn("text/plain") && !odd.drawn("application/pdf"));
+    assert!(odd.text().ends_with(" pdf raster=600/rotated/srgb") && Can::parse(&odd.text()).as_ref() == Some(&odd));
+    assert!(odd.drawn("text/plain") && odd.pdf && !odd.drawn("application/pdf"));
+    let plain = Can { pdf: false, ..odd.clone() };
+    assert!(plain.drawn("application/pdf") && plain.with("application/pdf").pages && options::drawable("application/pdf") && !options::drawable("image/gif"));
     // Of those any pages can be printed, any number of times, whatever the printer can.
     let few = Can { copies: 1, pages: false, ..odd.clone() };
     assert_eq!((few.clone().with("text/plain").copies, few.clone().with("text/plain").pages, few.clone().with("application/pdf")), (99, true, few));
