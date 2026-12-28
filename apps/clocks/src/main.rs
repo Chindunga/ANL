@@ -180,7 +180,7 @@ impl Clocks {
             (Page::Timer, true) => if self.timer.runs() { self.timer.hold(self.now); say("timer held"); } else if self.timer.held() { self.timer.go_on(self.now); say("timer goes on"); } else {
                 match read(ui.text(TYPED)) {
                     Some(ms) => { self.timer.start(self.now, ms); ui.set_text(NOTE, &format!("Set to {}", written(ms, false))); say(&format!("timer set to {} s", ms / 1000)); }
-                    None => ui.set_text(NOTE, "Say how long: 5 for five minutes, 1:30, or 45 s"),
+                    None => ui.set_text(NOTE, "Say how long: 5 (minutes), 1:30 or 45 s"),
                 }
             },
             (Page::Timer, false) => { self.timer.clear(); ui.set_text(NOTE, ""); }

@@ -8070,7 +8070,7 @@ def apps_smoke():
             require(r"toast: 2 button\(s\)", n, 10); require(r"proc: clocks: rings", n, 10); require(r"sound: start\n", n, 10); time.sleep(4.6); q.shot("app-clocks-over")
             # From its notification: once more, then stopped, with the keyboard in the notification centre. (It rings by itself until then.)
             n = q.mark(); q.click(1205, 126); require(r"notification: button 2", n); require(r"proc: clocks: 1 more minute", n); require(r"sound: stop after \d+ frames", n, 30)
-            n = q.mark(); q.click(x + 250, y + 197); q.click(x + 100, y + 170); q.type("2 s"); require(r"proc: clocks: timer set to 2 s", n); require(r"proc: clocks: rings", n, 20)
+            n = q.mark(); q.click(x + 250, y + 197); q.click(x + 100, y + 170); q.mon("sendkey ctrl-a", 0.3); q.type("2 s"); require(r"proc: clocks: timer set to 2 s", n); require(r"proc: clocks: rings", n, 20)
             n = q.mark(); q.mon("sendkey meta_l-n", 0.6); require(r"centre: open", n); q.shot("app-clocks-centre"); q.mon("sendkey ret", 0.3); require(r"proc: clocks: stopped from the notification", n)
             q.mon("sendkey esc", 0.4); time.sleep(0.5); q.click(x + 100, y - 20)
             q.mon("sendkey ctrl-3", 0.5); n = q.mark(); q.click(x + 90, y + 197); require(r"proc: clocks: stopwatch runs", n); time.sleep(1.2)
