@@ -370,6 +370,16 @@ impl Desk {
                 let r = self.screen.shell_effects(alloc::vec![note], con);
                 self.bump(r);
             }
+            // Disks that were plugged in. What was there before anybody had signed in is no news.
+            static SIGNED_IN: AtomicBool = AtomicBool::new(false);
+            if !self.screen.locked() {
+                let since = SIGNED_IN.swap(true, Ordering::Relaxed);
+                for d in core::mem::take(&mut con.s.host.new_disks) {
+                    let Some((title, text, acts)) = con.s.disk_news(&d).filter(|_| since) else { continue };
+                    let r = self.screen.shell_effects(alloc::vec![Effect::Notify(title, text, false, acts)], con);
+                    self.bump(r);
+                }
+            }
             // They wait until somebody has signed in, so that they are seen.
             for (title, text, warn) in if self.screen.locked() { Vec::new() } else { updateport::take_notes() } {
                 let note = Effect::Notify(title, text, warn, alloc::vec![Act::Software]);

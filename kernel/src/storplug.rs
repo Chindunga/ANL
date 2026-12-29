@@ -92,10 +92,12 @@ pub(crate) fn hotplug_nvme(s: &mut Sess, slot: &mut hotplug::Slot, vendor: u16, 
     };
     let dev = n.name.clone();
     let desc = format!("{}  {}  {} MiB  NVMe, hot-plugged in slot {}", dev, n.model, n.mib(), slot.name());
+    let bytes = aurafs::BlockDevice::block_count(&n) * 4096;
     klog!("[ ok ] hotplug: {}", desc);
     let sh = vfs::Shared::new(Raw(vfs::Blocks::new(Disk::new(Dev::User(n)))));
     s.fs.disks.push((dev.clone(), alloc::boxed::Box::new(sh.clone())));
     let notes = mount_disk(&mut s.fs, sh, &dev, rtc::unix());
+    arrived(s, &dev, bytes, notes.clone());
     s.host.hw.drives.push(if notes.is_empty() { desc } else { format!("{}  {}", desc, notes.join(", ")) });
     slot.disk = Some(dev);
     true
@@ -208,13 +210,24 @@ pub(crate) fn storage_hotplug(s: &mut Sess, slots: &mut [hotplug::Slot]) -> bool
     changed
 }
 
+/// How many disks wait for somebody to sign in and be told of them; the oldest go first.
+const NEW_MAX: usize = 8;
+/// Notes a disk that was plugged in, for the person at the screen (`Desk::media`). `found`: what is on it.
+fn arrived(session: &mut Sess, src: &str, bytes: u64, found: Vec<String>) {
+    let new = &mut session.host.new_disks;
+    if new.len() >= NEW_MAX { new.remove(0); }
+    new.push(aush::newdisk::NewDisk { src: String::from(src), bytes, found });
+}
+
 /// Mounts one stick a ring-3 USB driver serves (through `ublk`, with the block cache like any other disk).
-pub(crate) fn mount_user_stick(session: &mut Sess, d: ublk::UserBlock, epoch: u64) {
-    let src = d.name.clone();
+/// `news`: it was plugged in just now, and people are to know.
+pub(crate) fn mount_user_stick(session: &mut Sess, d: ublk::UserBlock, epoch: u64, news: bool) {
+    let (src, bytes) = (d.name.clone(), aurafs::BlockDevice::block_count(&d) * 4096);
     let sh = vfs::Shared::new(Raw(vfs::Blocks::new(Disk::new(Dev::User(d)))));
     session.fs.disks.push((src.clone(), alloc::boxed::Box::new(sh.clone())));
     let notes = mount_disk(&mut session.fs, sh, &src, epoch);
     if notes.is_empty() { klog!("[info] vfs: {} holds no readable file system", src); }
+    if news { arrived(session, &src, bytes, notes); }
     session.mounts_changed();
 }
 
@@ -239,7 +252,7 @@ pub(crate) fn sync_usb_sticks(session: &mut Sess, epoch: u64, boot: bool) -> boo
             let bytes = aurafs::BlockDevice::block_count(&d) * 4096;
             let size = if bytes >= 1 << 20 { format!("{} MiB", bytes >> 20) } else { format!("{} KiB", bytes >> 10) };
             if !boot { klog!("[ ok ] usb: {} plugged in: {} ({})", d.name, d.model, size); }
-            mount_user_stick(session, d, epoch);
+            mount_user_stick(session, d, epoch, !boot);
         }
     }
     changed
@@ -268,7 +281,7 @@ pub(crate) fn sync_bays(session: &mut Sess, epoch: u64, devd: Option<u32>, now_m
                 session.host.hw.bays[bi].waiting.push((d, now_ms));
             } else {
                 klog!("[ ok ] storage: {} gets {} (chosen by the kernel; devd is not running)", d.name, session.host.hw.bays[bi].driver());
-                mount_user_stick(session, d, epoch);
+                mount_user_stick(session, d, epoch, true);
                 changed = true;
             }
         }
@@ -277,7 +290,7 @@ pub(crate) fn sync_bays(session: &mut Sess, epoch: u64, devd: Option<u32>, now_m
             match a {
                 ubay::Arrival::Mount(d, by) => {
                     klog!("[ ok ] storage: {} gets {} (chosen by {})", d.name, driver, by);
-                    mount_user_stick(session, d, epoch);
+                    mount_user_stick(session, d, epoch, true);
                     changed = true;
                 }
                 ubay::Arrival::Refused(d, n) => klog!("[deny] storage: devd named {} for {}, which is a {} disk; left unmounted", n, d.name, kind),

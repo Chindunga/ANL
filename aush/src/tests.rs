@@ -13,7 +13,7 @@ impl Host for MockHost {
     fn boot_log(&self) -> Vec<String> { std::vec!["[ ok ] boot".into()] }
 }
 
-fn session(user: &str) -> Session<RamDisk, MockHost> { session_with(user, 4096) }
+pub(crate) fn session(user: &str) -> Session<RamDisk, MockHost> { session_with(user, 4096) }
 fn session_with(user: &str, blocks: usize) -> Session<RamDisk, MockHost> {
     users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
     let mut fs = AuraFs::format(RamDisk::new(blocks), "Aurora Disk", 1, 1).unwrap();

@@ -20,6 +20,7 @@ pub mod look;
 pub mod filework;
 pub mod mac;
 pub mod mended;
+pub mod newdisk;
 pub mod pictures;
 pub mod printers;
 pub mod revoke;

@@ -1269,6 +1269,9 @@ Status of each work item:
     ("… quit unexpectedly").
   - The notification centre has a Reopen button for it, which runs the program again.
   - Counted in `display`.
+- **Disks plugged in:** whoever is signed in is told of a disk that arrives (a USB stick, a disk in a drive bay or a PCIe slot),
+  as far as they may see it, with a button that opens it (`aush/src/newdisk.rs`, host-tested; `storage` suite). One that comes
+  while the screen is locked is told of at the next sign-in, if it is still there.
 - **Settings > Status:** network, storage, updates and backups, each with its state and what to do about it
   (`aush/src/health.rs`, host-tested).
 - **Multi-user sessions:**

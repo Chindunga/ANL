@@ -427,7 +427,7 @@ pub struct Vfs<D: BlockDevice> {
 }
 
 /// Whether volume source `s` ("nvme1n1", "nvme1n1p2") lives on disk `disk`.
-fn on_disk(s: &str, disk: &str) -> bool {
+pub fn on_disk(s: &str, disk: &str) -> bool {
     s == disk || s.strip_prefix(disk).and_then(|r| r.strip_prefix('p')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 

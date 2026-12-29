@@ -3588,7 +3588,12 @@ def storage_smoke():
             require(rf'vfs: mounted {what} usb\d+ at /media/{at}', n, 60)
         def pull(at="camera"):
             q.run("sync"); n = q.mark(); q.mon("device_del exstick", 1.0); require(rf"vfs: usb\d+ unplugged, /media/{at} removed", n, 60)
-        stick(1)
+        # The person at the screen is told, as far as they may see the disk: the administrator can open it there and then.
+        k = q.mark(); stick(1); require(r"toast: Camera: Disk plugged in: \d+\.\d [KM]iB, exFAT\n", k, 20); require(r"toast: 1 button\(s\)", k, 5); time.sleep(0.6); q.shot("disk-plugged-in")
+        k = q.mark(); q.click(1205, 126); require(r"notification: button 1", k, 10); require(r"files: /media/camera \(\d+ items", k, 10)
+        q.click(300, 300); pull(); q.run("become alice 1111", r"signed in as alice")
+        k = q.mark(); stick("a"); require(r"toast: Disk plugged in: \d+\.\d [KM]iB\. Only an administrator can open it", k, 20)
+        pull(); q.run("become admin 0000", r"signed in as admin"); stick("b")
         q.run("put /media/camera/letter.txt dear reader", r"out: wrote")
         q.run("put \"/media/camera/A photo with a rather long name.txt\" a picture", r"out: wrote")
         q.run("mkdir /media/camera/Trip"); q.run("put /media/camera/Trip/day1.txt sunny", r"out: wrote")
