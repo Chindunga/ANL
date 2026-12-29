@@ -28,7 +28,45 @@ fn worker(i: u64) {
     DONE.fetch_add(1, SeqCst);
     futex_wake(&DONE, 1);
 }
+/// Memory given back in ways where the kernel may think that nobody uses it any more (`threadmem gone`): if the processor of the
+/// other thread still knew the page, that thread would write to whatever the frame is used for next.
+///
+/// First a page whose thread was ended while it ran, and has hardly left its processor. Then a page of the heap, while a
+/// thread writes to it: that thread must be stopped by a page fault.
+fn gone() -> i32 {
+    let (Ok(stack), Ok(p)) = (mem_grow(4), mem_grow(1)) else { return 1 };
+    let mut strange = 0u64;
+    for _ in 0..30 {
+        let Ok(q) = mmap_anon(4096, true, true) else { return 1 };
+        W.store(q as u64, SeqCst);
+        let Ok(t) = thread(worker, 0, stack, 4 * 4096) else { return 1 };
+        while unsafe { q.cast::<u64>().read_volatile() } == 0 { sleep(1); }
+        if kill(t).is_err() || munmap(q, 4096).is_err() { return 1; }
+        strange += others(20);
+    }
+    ok("a page whose thread was ended is nobody's any more", strange == 0);
+    W.store(p as u64, SeqCst);
+    if thread(worker, 0, stack, 4 * 4096).is_err() { return 1; }
+    sleep(100);
+    ok("a page of the heap given back", mem_shrink(1).is_ok());
+    ok("that page is nobody's any more", others(500) == 0);
+    say("threadmem: gone\n");
+    0
+}
+/// How often somebody else writes into fresh pages of ours within `ms`.
+fn others(ms: u64) -> u64 {
+    let mut n = 0;
+    let until = uptime_ms() + ms;
+    while uptime_ms() < until {
+        let Ok(c) = mmap_anon(64 * 4096, true, true) else { continue };
+        for _ in 0..5 { n += (0..64 * 512).filter(|i| unsafe { (c as *const u64).add(*i).read_volatile() } != 0).count() as u64; }
+        let _ = munmap(c, 64 * 4096);
+    }
+    n
+}
 fn main() -> i32 {
+    let mut b = [0u8; 16];
+    if args_into(&mut b).starts_with(b"gone") { return gone(); }
     let w = match mmap_anon(4 * 4096, true, false) { Ok(p) => p, Err(_) => return 1 };
     let a = match mmap_anon(64 * 4096, true, true) { Ok(p) => p, Err(_) => return 1 };
     let b = match mmap_anon(64 * 4096, true, true) { Ok(p) => p, Err(_) => return 1 };

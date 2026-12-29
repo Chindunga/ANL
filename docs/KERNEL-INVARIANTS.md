@@ -298,6 +298,19 @@ confirms every other CPU has flushed.
   shootdown, like private frames (`Space.later_shm`). If the shootdown is not
   answered, the reference is kept until the process ends, so the frames leak
   rather than being reused.
+- **Fixed 2026-12-29 (heap pages, threads that were ended):** `mem_shrink` gave
+  its frames back at once, also in a process with other threads. And a thread
+  that was ended (`kill` of its number) while it ran on another CPU no longer
+  counted, though it goes on until that CPU's next interrupt: `munmap`,
+  `mprotect` and `exec` then thought the caller was alone. Either way a program
+  could write to a frame that was free or somebody else's already. Now
+  `mem_shrink` goes the way of `munmap`, and `threads_in` counts who may still
+  use the space: threads that live, and those that are ended but still on a
+  CPU. Test: `threadmem gone` in the `memory` suite; before, it stopped the
+  kernel.
+- **Invariant S-4:** a frame leaves a space without a shootdown only while
+  `threads_in` of its process is 1 (the caller, which is not running or runs
+  here), or once the whole process is dead and off every CPU.
 - Callers: only the kernel task (`serve_memory_of`, `serve_swap`). Two
   shootdowns never overlap. The generation scheme would stay correct if they
   did.

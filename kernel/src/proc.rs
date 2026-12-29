@@ -409,6 +409,12 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
 
 // ---------------------------------------------------------------- entry stubs
 
+/// How many threads of process `group` may be using its address space: those that live, and those that were ended while they
+/// ran on another processor and have not left it yet. Memory given back while there is more than one goes after a shootdown.
+fn threads_in(s: &Sched, group: u32) -> usize {
+    s.tasks.iter().flatten().filter(|t| t.group == group && !t.idle && (t.state != State::Dead || t.on != NONE)).count()
+}
+
 /// Ends every thread of process `group`.
 fn end_group(s: &mut Sched, group: u32, code: i64) {
     let now = TICKS.load(Ordering::Relaxed);
@@ -584,6 +590,8 @@ pub fn user_fault_code(f: &mut x86_64::structures::idt::InterruptStackFrame, kin
         let mut lock = SCHED.lock(); let s = &mut *lock;
         let cur = s.cur[cpu];
         let t = s.tasks[cur].as_mut().unwrap();
+        // (One that was ended meanwhile only leaves: the pages it touched may be gone since, which is no fault of its program.)
+        let ended = t.state == State::Dead;
         let rip = f.instruction_pointer.as_u64();
         // A control-flow integrity check (KCFI) that failed: `je +2; ud2` before the indirect call.
         let cfi = kind == 6 && t.sp(&s.spaces).is_some_and(|sp| {
@@ -591,10 +599,12 @@ pub fn user_fault_code(f: &mut x86_64::structures::idt::InterruptStackFrame, kin
             at(rip.wrapping_sub(2)) == Some(0x74) && at(rip.wrapping_sub(1)) == Some(0x02) && at(rip) == Some(0x0F) && at(rip + 1) == Some(0x0B)
         });
         let (kind, exit) = if cfi { (FAULT_CFI, sysabi::EXIT_CFI) } else { (kind, exit) };
-        t.fault = (kind, addr, rip);
-        t.fault_ctx = (f.stack_pointer.as_u64(), f.cpu_flags.bits());
-        for (r, s) in t.fault_regs.iter_mut().zip(&FAULT_REGS[cpu.min(MAXCPU - 1)]) { *r = s.load(Ordering::Relaxed); }
-        t.code = exit;
+        if !ended {
+            t.fault = (kind, addr, rip);
+            t.fault_ctx = (f.stack_pointer.as_u64(), f.cpu_flags.bits());
+            for (r, s) in t.fault_regs.iter_mut().zip(&FAULT_REGS[cpu.min(MAXCPU - 1)]) { *r = s.load(Ordering::Relaxed); }
+            t.code = exit;
+        }
         t.kstack_top
     };
     let sel = gdt::selectors();

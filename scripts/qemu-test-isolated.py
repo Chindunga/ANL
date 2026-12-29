@@ -2984,6 +2984,7 @@ def memory_smoke():
         time.sleep(0.5); q.shot("swap-and-huge-pages")
         n = q.mark(); q.run("run swapdisk"); require(r"swapdisk: done", n, 240)
         n = q.mark(); q.run("run threadmem"); require(r"threadmem: done", n, 120)
+        n = q.mark(); q.run("run threadmem gone"); require(r"threadmem \(pid \d+\) was stopped: page fault", n, 60); require(r"threadmem: gone", n, 30)
         n = q.mark(); q.run("run blocktest"); require(r"blocktest: done", n, 300)
         n = q.mark(); q.run("memprobe 12"); require(r"memprobe: holding 3072 pages", n, 120)
         n = q.mark(); q.run("run readtest"); require(r"readtest: done", n, 300)

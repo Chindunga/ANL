@@ -883,7 +883,7 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
                 let t = s.tasks[cur].as_ref().unwrap();
                 if is_init(me) || t.service || t.thread { f.rax = Errno::Perm.ret(); return rsp; }
                 let g = t.group;
-                if s.tasks.iter().flatten().any(|o| o.group == g && o.thread && o.state != State::Dead) { f.rax = Errno::Again.ret(); return rsp; }
+                if s.tasks.iter().flatten().any(|o| o.group == g && o.thread && (o.state != State::Dead || o.on != NONE)) { f.rax = Errno::Again.ret(); return rsp; }
             } else {
                 let limit = if is_init(me) { sysabi::INIT_MAX_CHILDREN } else { sysabi::MAX_CHILDREN };
                 if s.tasks.iter().flatten().filter(|c| c.parent == me && !c.idle).count() >= limit { f.rax = Errno::Again.ret(); return rsp; }
@@ -1135,8 +1135,7 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
             // switch tasks (8 MiB took 8 ms here); larger ranges go to the kernel task.
             if (nr == sysabi::SYS_MUNMAP || nr == sysabi::SYS_MPROTECT) && req.1 <= 1 << 20 {
                 let g = s.tasks[cur].as_ref().unwrap().group;
-                let alone = s.tasks.iter().flatten().filter(|o| o.group == g && o.state != State::Dead && !o.idle).count() == 1;
-                if alone {
+                if threads_in(s, g) == 1 {
                     let r = match s.tasks[cur].as_mut().unwrap().sp_mut(&mut s.spaces) {
                         Some(sp) => { sp.defer = false; if nr == sysabi::SYS_MUNMAP { sp.munmap(req.0, req.1) } else { sp.protect(req.0, req.1, req.2 & sysabi::PROT_WRITE != 0, req.2 & sysabi::PROT_EXEC != 0) } }
                         None => Err(Errno::Fault),

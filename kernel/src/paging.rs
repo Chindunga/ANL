@@ -418,8 +418,8 @@ impl Space {
         self.image_pages += 1;
         Ok(())
     }
-    /// Unmaps an owned anonymous user page and frees its frame. Returns false if none was mapped.
-    /// The caller must make sure no CPU is running in this address space.
+    /// Unmaps a page of the image or the heap (`map_user`) and gives its frame back, with `defer` after the next shootdown.
+    /// Returns false if none was mapped.
     pub fn unmap_user(&mut self, va: u64) -> bool {
         if !(USER_BASE..USER_END).contains(&va) || va & 0xFFF != 0 { return false; }
         let mut t = table(self.root);
@@ -433,7 +433,7 @@ impl Space {
         let f = *slot & ADDR;
         let Some(owned) = self.pages.take(f) else { return false; };
         *slot = 0;
-        drop(owned);
+        self.release(owned);
         self.image_pages -= 1;
         true
     }

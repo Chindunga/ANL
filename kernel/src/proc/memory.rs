@@ -312,9 +312,9 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
         let mut lock = SCHED.lock(); let s = &mut *lock;
         let first = TURN.swap(0, Ordering::Relaxed);
         for i in (0..MAX).map(|k| (first + k) % MAX) {
-            // Does the process have other live threads (which may be running on other CPUs)?
+            // Does the process have other threads (which may be running on other CPUs)?
             let multi = match s.tasks[i].as_ref() {
-                Some(t) if t.state == State::Grow && !t.taken && t.on == NONE => { let g = t.group; s.tasks.iter().flatten().filter(|o| o.group == g && o.state != State::Dead && !o.idle).count() > 1 }
+                Some(t) if t.state == State::Grow && !t.taken && t.on == NONE => threads_in(s, t.group) > 1,
                 _ => false,
             };
             let Some(t) = s.tasks[i].as_mut() else { continue };
@@ -332,12 +332,17 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
             let top = USER_BASE + sysabi::HEAP_OFFSET + t.hbase;
             match svc {
                 1 => {
+                    // (Never more than a program's image and heap may have, `Space::image_limit`: less than a slice.)
                     let mut freed = 0;
                     if let Some(sp) = t.sp_mut(&mut s.spaces) {
+                        sp.defer = multi;
+                        if !multi { sp.flush_later(); }
                         while freed < pages && sp.unmap_user(top + (t.heap - 1 - freed) * 4096) { freed += 1; }
                     }
                     t.heap -= freed;
-                    complete(t, &s.spaces, 0, 0, &[], if freed == pages { 0 } else { Errno::Fault.ret() });
+                    let ret = if freed == pages { 0 } else { Errno::Fault.ret() };
+                    // As for `munmap`: other threads may still write to these pages until a shootdown.
+                    if multi { pending.push((pid, Some(ret))); } else { complete(t, &s.spaces, 0, 0, &[], ret); }
                 }
                 11 => {
                     // msync: copy the mapping now; the file is written after the lock is dropped.
