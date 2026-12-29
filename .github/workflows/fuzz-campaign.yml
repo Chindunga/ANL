@@ -1,0 +1,232 @@
+name: Reusable fuzz campaign
+
+on:
+  workflow_call:
+    inputs:
+      source_branch:
+        required: true
+        type: string
+      source_sha:
+        required: true
+        type: string
+      seconds:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Separate scheduled/manual campaigns from branch push validation. Never
+# cancel an active campaign when a development push or next run arrives.
+concurrency:
+  group: scheduled-fuzz-${{ inputs.source_branch }}
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: nightly-2026-12-20
+
+jobs:
+  plan:
+    name: Validate source and enumerate fuzz targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - name: Validate caller inputs
+        shell: bash
+        env:
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          FUZZ_SECONDS: ${{ inputs.seconds }}
+        run: |
+          set -euo pipefail
+          case "$SOURCE_BRANCH" in main|claude|GPT) ;; *) echo "invalid branch"; exit 1 ;; esac
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "source must be an immutable commit SHA"; exit 1; }
+          [[ "$FUZZ_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]] && (( FUZZ_SECONDS <= 1800 )) || { echo "seconds must be 1..1800"; exit 1; }
+
+      - name: Check out resolved source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+
+      - name: Verify checkout and partition every declared fuzz target
+        id: targets
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          FUZZ_SECONDS: ${{ inputs.seconds }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]] || { echo "unexpected checkout"; exit 1; }
+          for path in scripts/ci-packages.sh scripts/fuzz.sh scripts/build-media.sh fuzz/seeds.sh fuzz/Cargo.toml; do
+            test -f "$path" || { echo "missing required harness: $path"; exit 1; }
+          done
+          python3 <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          with open("fuzz/Cargo.toml", "rb") as f:
+              manifest = tomllib.load(f)
+          names = []
+          for entry in manifest.get("bin", []):
+              name = entry.get("name", "")
+              path = entry.get("path", "")
+              if not re.fullmatch(r"[a-z][a-z0-9_]*", name):
+                  raise SystemExit(f"invalid fuzz target name: {name!r}")
+              if path != f"fuzz_targets/{name}.rs" or not Path("fuzz", path).is_file():
+                  raise SystemExit(f"invalid/missing fuzz target path: {path!r}")
+              if name in names:
+                  raise SystemExit(f"duplicate fuzz target: {name}")
+              names.append(name)
+          if not names:
+              raise SystemExit("no fuzz targets declared")
+
+          # At most two hours of requested fuzz time per worker, leaving time
+          # within a six-hour runner for compilation, seeds and corpus reduction.
+          # Stable names and group hashes prevent mixing unrelated cache contents.
+          seconds = int(os.environ["FUZZ_SECONDS"])
+          per_group = min(14, max(1, 7200 // seconds))
+          names.sort()
+          matrix = []
+          for i in range(0, len(names), per_group):
+              targets = names[i:i + per_group]
+              group = hashlib.sha256("\0".join(targets).encode()).hexdigest()[:16]
+              matrix.append({
+                  "group": group,
+                  "targets": " ".join(targets),
+                  "cache_paths": "\n".join([*(f"fuzz/corpus/{t}" for t in targets), "fuzz/trend.tsv"]),
+              })
+          if len(matrix) > 256:
+              raise SystemExit("fuzz target matrix too large")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print("matrix=" + json.dumps({"include": matrix}, separators=(",", ":")), file=out)
+          print(f"{len(names)} targets, {len(matrix)} groups, {seconds}s each")
+          PY
+
+  fuzz:
+    name: Fuzz ${{ inputs.source_branch }} (${{ matrix.group }})
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      SOURCE_BRANCH: ${{ inputs.source_branch }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      FUZZ_SECONDS: ${{ inputs.seconds }}
+      FUZZ_TARGETS: ${{ matrix.targets }}
+    steps:
+      - name: Check out the exact planned source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+
+      - name: Verify source and target group
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]] || { echo "unexpected checkout"; exit 1; }
+          [[ "$FUZZ_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]] && (( FUZZ_SECONDS <= 1800 )) || { echo "seconds must be 1..1800"; exit 1; }
+          read -r -a targets <<< "$FUZZ_TARGETS"
+          (( ${#targets[@]} > 0 ))
+          for t in "${targets[@]}"; do
+            [[ "$t" =~ ^[a-z][a-z0-9_]*$ && -f "fuzz/fuzz_targets/$t.rs" ]] || { echo "invalid target"; exit 1; }
+          done
+          (( ${#targets[@]} * FUZZ_SECONDS <= 7200 ))
+
+      - name: Install tools
+        run: bash scripts/ci-packages.sh dosfstools mtools fdisk e2fsprogs ffmpeg ovmf qemu-system-x86
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-20
+          components: rust-src
+          targets: x86_64-unknown-none
+
+      - name: Cache Cargo by source branch
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: scheduled-fuzz-v1-${{ inputs.source_branch }}
+          workspaces: |
+            .
+            fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo fuzz --version || cargo install --locked cargo-fuzz
+
+      - name: Restore only this branch and group's corpora
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ matrix.cache_paths }}
+          key: scheduled-fuzz-v1-${{ inputs.source_branch }}-${{ matrix.group }}-${{ inputs.source_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            scheduled-fuzz-v1-${{ inputs.source_branch }}-${{ matrix.group }}-
+
+      - name: Seeds
+        run: |
+          TEST_SERIAL=1 bash scripts/build-media.sh
+          bash fuzz/seeds.sh
+
+      - name: Fuzz
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r -a targets <<< "$FUZZ_TARGETS"
+          bash scripts/fuzz.sh "$FUZZ_SECONDS" "${targets[@]}"
+
+      - name: Summary
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          {
+            echo "Source: $SOURCE_BRANCH@$SOURCE_SHA ($FUZZ_SECONDS seconds per target)"
+            echo
+            if test -f fuzz/trend.tsv; then
+              echo "| Day | Commit | Target | Result | Seconds | Runs | Edges | Inputs |"
+              echo "|---|---|---|---|---|---|---|---|"
+              read -r -a targets <<< "$FUZZ_TARGETS"
+              for t in "${targets[@]}"; do
+                awk -F'\t' -v t="$t" '$3 == t' fuzz/trend.tsv | tail -8 | sed 's/\t/ | /g; s/^/| /; s/$/ |/'
+              done
+            else
+              echo "No campaign data recorded on this run."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Reduce the corpora
+        if: success()
+        shell: bash
+        run: |
+          read -r -a targets <<< "$FUZZ_TARGETS"
+          for t in "${targets[@]}"; do
+            mkdir -p "fuzz/small/$t"
+            timeout 600 "fuzz/target/x86_64-unknown-linux-gnu/release/$t" -merge=1 -max_len=4300000 -rss_limit_mb=3000 "fuzz/small/$t" "fuzz/corpus/$t" > /dev/null 2>&1 \
+              && rm -rf "fuzz/corpus/$t" && mv "fuzz/small/$t" "fuzz/corpus/$t" && echo "$t: reduced" || echo "$t: kept as it is"
+          done
+
+      - name: Keep this branch and group's corpora
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ matrix.cache_paths }}
+          key: scheduled-fuzz-v1-${{ inputs.source_branch }}-${{ matrix.group }}-${{ inputs.source_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Keep the inputs of failures
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scheduled-fuzz-failures-${{ inputs.source_branch }}-${{ matrix.group }}-${{ github.run_attempt }}
+          path: |
+            fuzz/artifacts
+            fuzz/target/campaign/*.log
+          if-no-files-found: ignore
+          retention-days: 30
