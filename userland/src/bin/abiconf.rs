@@ -63,6 +63,7 @@ fn main() -> i32 {
     c.expect("sound: a third one", sound(s::SOUND_OPEN, soundipc::PLAIN as u64, 0), Errno::Again.ret());
     drop(two);
     c.expect("sound: another one after they ended", sound::Stream::open(soundipc::PLAIN).is_ok() as u64, 1);
+    c.expect("gpu_kick by a program that is no GPU worker", syscall(s::SYS_GPU_KICK, 0, 0), Errno::Perm.ret());
     // A worker for documents: two for one program, and its memory is nobody else's.
     c.expect("helper_open of an unknown kind", syscall(s::SYS_HELPER, 99, 0), Errno::Inval.ret());
     let mut two = [pdf::Worker::start(), pdf::Worker::start()];

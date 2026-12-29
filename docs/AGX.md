@@ -723,5 +723,32 @@ How it is checked:
   the script with `--keep`) and checks every byte sent; then the other side falls silent at each message, and answers are
   changed or cut short at each word: no panic, no memory beyond the limit, no window left open, and silence after the loss.
 
-Open: textures, images and drawing (the calls for them are not written yet); the way to the host from within AuroraOS (the
-display driver, then a service without privileges that holds the devices); pictures that go to the desktop.
+## Programs compute on the GPU · 2026-12-29
+
+The way from a program to the device ([ADR 0015](adr/0015-programs-and-the-gpu.md) has the reasons):
+
+```
+ program ── abi/gpuipc.rs ──> gpud (one for each program) ── abi/gpubox.rs ──> virtio-gpu (driver) ──> host: a process for each context
+            channel, 1 MiB      checks shaders, holds          box: one message      SUBMIT_3D, blobs,
+            shared memory       buffers, writes Vulkan calls   at a time             contexts; no data
+                                └───────────── window: 64 MiB of the device's memory ─────────────────> the GPU
+```
+
+| Part | What it does |
+| --- | --- |
+| `userland/src/gpu.rs` | `Gpu`: what a program uses. Buffers, a pipeline from SPIR-V, groups, runs; each call waits for its answer. `on_device()` says where the work is done. |
+| `userland/src/bin/gpud.rs` | The worker. `venus::device` on a `Host` that goes through box and window, or the interpreter, both behind `gfx/src/agx/compute.rs`. |
+| `kernel/src/helperport.rs` | Starts a worker, locked in, and ends one that outlives its program. The same code serves `pdfd`. |
+| `kernel/src/gpuport.rs` | Gives out the driver's four places; knows of no message. |
+| `userland/src/bin/virtio-gpu/vulkan.rs` | A context for each worker, its device memory in its window, its messages on descriptors apart from the display's. |
+
+Limits: 48 MiB of buffers in a program's worker (3/8 of its heap without a GPU, so 24 MiB on a small computer), 256 things, 256 KiB a message and so a
+shader, 5 s for one piece of work on a device and 2^30 steps on the processor. Two workers a program, four a person, six in all, four
+of them on the GPU; whoever comes later computes on the processor.
+
+`run gputest` compares the results with the interpreter in its own process, sends broken shaders and wrong numbers, goes beyond the
+limits, and runs a shader that never ends. It runs without a GPU in the `hardening` suite. `ONLY=gpu-vulkan` (QEMU with `venus=on`; the host needs virglrenderer with Venus, `virgl_render_server` and a Vulkan driver) runs it
+on the device, then ends the driver under a computing program, and then has the device reset.
+
+Open: textures, images and drawing (the calls for them are not written yet); pictures that go to the desktop; an interface in the
+SDK that does not wait.

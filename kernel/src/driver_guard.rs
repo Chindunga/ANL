@@ -17,6 +17,17 @@ pub fn user_bar((base, len, mem): Bar) -> bool {
     mem && mmio_range(base, len) && base % PAGE == 0 && len % PAGE == 0 && len <= BAR_WINDOW
 }
 
+/// Where a part of BAR `i` begins that is to be lent to another program as ordinary memory: whole pages, all inside the BAR, and
+/// that a prefetchable one (`low` is its register), so that reading has no side effects; and no BAR with an MSI-X table in it,
+/// as one that is mapped twice would let its programs send interrupts of their making.
+pub fn lent_bar(i: usize, low: u32, bars: &[Bar; 6], holes: &[Hole], offset: u64, bytes: u64) -> Option<u64> {
+    let &(base, len, mem) = bars.get(i)?;
+    let whole = base % PAGE == 0 && offset % PAGE == 0 && bytes % PAGE == 0 && bytes > 0;
+    let hole = holes.iter().any(|h| h.2 > 0 && h.0 as usize == i);
+    if !mem || low & 0b1001 != 0b1000 || !mmio_range(base, len) || !whole || hole || offset.checked_add(bytes)? > len { return None; }
+    Some(base + offset)
+}
+
 /// Interrupt controllers, HPET and what else a chipset has at fixed places: no page of these goes to a driver for a small BAR.
 const CHIPSET: core::ops::Range<u64> = 0xFEC0_0000..0xFF00_0000;
 
@@ -107,6 +118,21 @@ mod tests {
         assert!(!user_bar((u64::MAX - PAGE + 1, PAGE, true)));
         assert!(!user_bar((MMIO_LIMIT, PAGE, true)));
         assert!(!user_bar((0x1000, PAGE, false)));
+    }
+    #[test]
+    fn only_whole_pages_inside_a_prefetchable_bar_are_lent() {
+        let mut bars = [(0, 0, false); 6];
+        bars[4] = (0x38_0000_0000, 256 << 20, true);
+        bars[2] = (0xE000, 0x20, false);
+        let lent = |i, low, offset, bytes| lent_bar(i, low, &bars, &[(1, 0, 64), (0xFF, 0, 0)], offset, bytes);
+        assert_eq!(lent(4, 0xC, 0, 256 << 20), Some(0x38_0000_0000));
+        assert_eq!(lent(4, 0xC, 4096, 4096), Some(0x38_0000_1000));
+        // Not prefetchable; ports; not there; past the end; not whole pages; nothing.
+        for (i, low, offset, bytes) in [(4, 0x4, 0, 4096), (4, 0x9, 0, 4096), (2, 0xC, 0, 4096), (3, 0xC, 0, 4096), (6, 0xC, 0, 4096), (4, 0xC, 4096, 256 << 20), (4, 0xC, u64::MAX - 4095, 4096),
+            (4, 0xC, 16, 4096), (4, 0xC, 0, 100), (4, 0xC, 0, 0)] {
+            assert_eq!(lent(i, low, offset, bytes), None, "{i} {low:x} {offset:x} {bytes:x}");
+        }
+        assert_eq!(lent_bar(4, 0xC, &bars, &[(4, 0, 64)], 4096, 4096), None, "the device's interrupt table is in it");
     }
     #[test]
     fn a_small_bar_has_its_page_to_itself_or_is_not_mapped() {

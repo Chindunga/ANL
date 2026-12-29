@@ -1,0 +1,244 @@
+//! Test of GPU workers (`gpu::Gpu`, abi/gpuipc.rs), as any program would use them. The same with a GPU and without: what a shader
+//! leaves is compared with what the interpreter in this process makes of it.
+//! `gputest hold`: computes until the device is lost under it, which must not take longer than the driver's limit, then starts
+//! again with another worker.
+#![no_std]
+#![no_main]
+extern crate alloc;
+use alloc::vec::Vec;
+use aurora_userland::gpu::{Buffer, Error, Gpu, Group, Kind};
+use aurora_userland::*;
+use gfx::agx::compute::{Limits, Nowhere, Worker};
+use gfx::agx::venus::device::Use;
+entry!(main);
+
+#[global_allocator]
+static ALLOC: UserHeap = UserHeap::empty();
+const HEAP_BYTES: usize = 12 << 20;
+
+static FLOW: &[u8] = include_bytes!("../../../gfx/shaders/flow.comp.o.spv");
+static UNTIL: &[u8] = include_bytes!("../../../gfx/shaders/until.comp.o.spv");
+const NUMBERS: usize = 8 * 16 * 8;
+const GROUPS: [u32; 3] = [16, 8, 1];
+
+fn ok(what: &str, good: bool) { Line::new().s("gputest: ").s(what).s(if good { " ok" } else { " BAD" }).say(); }
+fn noise(seed: &mut u32) -> u32 { *seed ^= *seed << 13; *seed ^= *seed >> 17; *seed ^= *seed << 5; *seed }
+
+/// A pipeline of flow.comp with its buffers.
+struct Flow { from: Buffer, to: Buffer, group: Group }
+impl Flow {
+    fn new(g: &mut Gpu) -> Result<Flow, Error> {
+        let p = g.compute(FLOW, "main")?;
+        let (from, to) = (g.buffer(NUMBERS as u32 * 4, Kind::Storage)?, g.buffer(NUMBERS as u32 * 32, Kind::Storage)?);
+        let group = g.group(p, &[(0, 0, from), (0, 1, to)])?;
+        // The group keeps the pipeline.
+        g.drop_pipeline(p)?;
+        Ok(Flow { from, to, group })
+    }
+    /// One run with other numbers: they, and what came of them.
+    fn run(&self, g: &mut Gpu, seed: &mut u32, rounds: u32) -> Result<(Vec<u8>, Vec<u8>), Error> {
+        let numbers: Vec<u8> = (0..NUMBERS).flat_map(|_| noise(seed).to_le_bytes()).collect();
+        g.write(self.from, 0, &numbers)?;
+        g.write(self.to, 0, &alloc::vec![0; NUMBERS * 32])?;
+        g.run(self.group, &push(rounds), GROUPS)?;
+        let mut out = alloc::vec![0; NUMBERS * 32];
+        g.read(self.to, 0, &mut out)?;
+        Ok((numbers, out))
+    }
+}
+fn push(rounds: u32) -> [u8; 8] { let mut p = [0; 8]; p[..4].copy_from_slice(&rounds.to_le_bytes()); p[4..].copy_from_slice(&(-1000i32).to_le_bytes()); p }
+
+/// The same work done here.
+fn here(numbers: &[u8], rounds: u32) -> Option<Vec<u8>> {
+    let mut w = Worker::<Nowhere>::on_processor(Limits::default());
+    let p = w.pipeline(FLOW, "main").ok()?;
+    let (from, to) = (w.buffer(numbers.len() as u64, Use::Storage).ok()?, w.buffer(NUMBERS as u64 * 32, Use::Storage).ok()?);
+    let g = w.group(p, &[(0, 0, from), (0, 1, to)]).ok()?;
+    w.write(from, 0, numbers).ok()?;
+    w.run(g, &push(rounds), GROUPS).ok()?;
+    let mut out = alloc::vec![0; NUMBERS * 32];
+    w.read(to, 0, &mut out).ok()?;
+    Some(out)
+}
+
+fn computes(g: &mut Gpu) -> Result<bool, Error> {
+    let f = Flow::new(g)?;
+    let (mut seed, mut same, mut ms) = (0x9E37_79B9, true, 0);
+    for round in 0..8 {
+        let t0 = uptime_ms();
+        let (numbers, out) = f.run(g, &mut seed, 9 + round)?;
+        ms += uptime_ms() - t0;
+        same &= here(&numbers, 9 + round).is_some_and(|h| h == out);
+    }
+    Line::new().s("gputest: 8 runs of 1024 invocations in ").u(ms).s(" ms").say();
+    for b in [f.from, f.to] { g.drop_buffer(b)?; }
+    g.drop_group(f.group)?;
+    Ok(same)
+}
+
+/// More than fits the shared memory at once goes there and comes back.
+fn carries(g: &mut Gpu) -> Result<bool, Error> {
+    let mut seed = 7;
+    let there: Vec<u8> = (0..(5 << 19) / 4).flat_map(|_| noise(&mut seed).to_le_bytes()).collect();
+    let b = g.buffer(there.len() as u32 + 8, Kind::Storage)?;
+    g.write(b, 4, &there)?;
+    let mut back = alloc::vec![1; there.len() + 8];
+    g.read(b, 0, &mut back)?;
+    g.drop_buffer(b)?;
+    Ok(back[..4] == [0; 4] && back[4..there.len() + 4] == there[..] && back[there.len() + 4..] == [0; 4])
+}
+
+fn refuses(g: &mut Gpu) -> Result<bool, Error> {
+    let f = Flow::new(g)?;
+    let u = g.buffer(64, Kind::Uniform)?;
+    let p = g.compute(FLOW, "main")?;
+    let mut b = [0u8; 8];
+    let bytes = NUMBERS as u32 * 4;
+    let mut good = g.read(f.from, bytes - 4, &mut b) == Err(Error::Wrong) && g.write(f.from, 2, &b) == Err(Error::Wrong) && g.write(f.from, u32::MAX - 3, &b) == Err(Error::Wrong);
+    good &= g.group(p, &[(0, 0, f.from)]) == Err(Error::Binding { set: 0, binding: 1 });
+    good &= g.group(p, &[(0, 0, f.from), (0, 1, u)]) == Err(Error::Binding { set: 0, binding: 1 });
+    good &= g.run(f.group, &[0; 4], GROUPS) == Err(Error::Limit);
+    g.drop_buffer(u)?;
+    good &= g.read(u, 0, &mut b) == Err(Error::Wrong) && g.drop_buffer(u) == Err(Error::Wrong);
+    // The buffers of a group stay as long as it does.
+    for b in [f.from, f.to] { g.drop_buffer(b)?; }
+    good &= g.run(f.group, &push(9), GROUPS).is_ok();
+    g.drop_group(f.group)?;
+    g.drop_pipeline(p)?;
+    Ok(good)
+}
+
+fn checks(g: &mut Gpu) -> bool {
+    let mut good = matches!(g.compute(&FLOW[..FLOW.len() / 2], "main"), Err(Error::Shader(_)));
+    good &= matches!(g.compute(FLOW, "other"), Err(Error::Shader(_))) && matches!(g.compute(b"not a shader", "main"), Err(Error::Shader(_)));
+    // Single words changed: each is refused, or is a shader that still means something. Nothing breaks.
+    let mut seed = 1;
+    for _ in 0..200 {
+        let mut m = FLOW.to_vec();
+        let at = noise(&mut seed) as usize % (m.len() / 4) * 4;
+        m[at..at + 4].copy_from_slice(&(noise(&mut seed) % 400).to_le_bytes());
+        match g.compute(&m, "main") { Ok(p) => good &= g.drop_pipeline(p).is_ok(), Err(Error::Shader(_) | Error::Limit) => {} Err(_) => good = false }
+    }
+    good
+}
+
+fn limits(g: &mut Gpu) -> Result<bool, Error> {
+    let room = g.room();
+    let mut good = room >= 16 << 20 && g.buffer(room + 4, Kind::Storage) == Err(Error::Limit) && g.buffer(0, Kind::Storage) == Err(Error::Limit) && g.buffer(6, Kind::Storage) == Err(Error::Limit);
+    let half = g.buffer(room / 2, Kind::Storage)?;
+    good &= g.buffer(room / 2 + 4, Kind::Storage) == Err(Error::Limit);
+    g.drop_buffer(half)?;
+    let whole = g.buffer(room / 4 * 3, Kind::Storage)?;
+    g.drop_buffer(whole)?;
+    // In pieces, so that there may be no room left in one: that is refused, and nothing else is lost.
+    let part = room / 16;
+    let a = g.buffer(part * 5, Kind::Storage)?;
+    let b = g.buffer(part, Kind::Storage)?;
+    let c = g.buffer(part * 5, Kind::Storage)?;
+    let d = g.buffer(part, Kind::Storage)?;
+    g.write(d, part - 4, &[3; 4])?;
+    g.drop_buffer(a)?;
+    g.drop_buffer(c)?;
+    match g.buffer(part * 12, Kind::Storage) { Ok(e) => g.drop_buffer(e)?, Err(Error::Limit) => {} Err(e) => return Err(e) }
+    let mut x = [0; 4];
+    g.read(d, part - 4, &mut x)?;
+    good &= x == [3; 4];
+    for x in [b, d] { g.drop_buffer(x)?; }
+    Ok(good)
+}
+
+/// Two at once, each with its own things; a third is one too many for one program.
+fn apart(g: &mut Gpu) -> Result<bool, Error> {
+    let mut other = Gpu::start()?;
+    let (a, b) = (g.buffer(64, Kind::Storage)?, other.buffer(64, Kind::Storage)?);
+    g.write(a, 0, &[1; 64])?;
+    other.write(b, 0, &[2; 64])?;
+    let (mut x, mut y) = ([0; 64], [0; 64]);
+    g.read(a, 0, &mut x)?;
+    other.read(b, 0, &mut y)?;
+    let good = x == [1; 64] && y == [2; 64] && matches!(Gpu::start(), Err(Error::Busy)) && other.on_device() == g.on_device();
+    g.drop_buffer(a)?;
+    Ok(good)
+}
+
+/// Work without an end: given up, with the device if it is on one. Something else is computed afterwards.
+fn ends(mut g: Gpu) -> Result<bool, Error> {
+    let p = g.compute(UNTIL, "main")?;
+    let b = g.buffer(8, Kind::Storage)?;
+    let group = g.group(p, &[(0, 0, b)])?;
+    g.write(b, 0, &1000u32.to_le_bytes())?;
+    g.run(group, &[], [1, 1, 1])?;
+    let mut got = [0; 8];
+    g.read(b, 0, &mut got)?;
+    let mut good = got[4..] == 1000u32.to_le_bytes();
+    g.write(b, 0, &[0; 8])?;
+    let t0 = uptime_ms();
+    let r = g.run(group, &[], [1, 1, 1]);
+    Line::new().s("gputest: endless work given up after ").u(uptime_ms() - t0).s(" ms").say();
+    if g.on_device() {
+        good &= r == Err(Error::Lost) && g.buffer(4, Kind::Storage) == Err(Error::Lost);
+        drop(g);
+        // Its place on the GPU is free again soon.
+        sleep(500);
+        let mut g = Gpu::start()?;
+        good &= computes(&mut g)?;
+        Line::new().s("gputest: the next worker computes on ").s(if g.on_device() { "the GPU" } else { "the processor" }).say();
+    } else {
+        good &= r == Err(Error::Endless) && computes(&mut g)?;
+        g.read(b, 0, &mut got)?;
+        good &= got == [0; 8];
+    }
+    Ok(good)
+}
+
+fn hold() -> Result<(), Error> {
+    let mut g = Gpu::start()?;
+    let f = Flow::new(&mut g)?;
+    let (mut seed, mut runs) = (3, 0);
+    Line::new().s("gputest hold: computes on ").s(if g.on_device() { "the GPU" } else { "the processor" }).say();
+    let t0 = uptime_ms();
+    while uptime_ms() - t0 < 60_000 {
+        let t = uptime_ms();
+        match f.run(&mut g, &mut seed, 9) {
+            Ok((n, out)) => { runs += 1; if runs % 16 == 1 && here(&n, 9).is_none_or(|h| h != out) { say("gputest hold: a wrong result BAD\n"); } }
+            Err(e) => {
+                Line::new().s("gputest hold: lost after ").u(runs).s(" runs, heard of in ").u(uptime_ms() - t).s(" ms").s(if e == Error::Lost { " ok" } else { " BAD" }).say();
+                drop(g);
+                // (A driver that has ended is started again within that.)
+                sleep(5000);
+                let mut g = Gpu::start()?;
+                let same = computes(&mut g)?;
+                Line::new().s("gputest hold: goes on with ").s(if g.on_device() { "the GPU" } else { "the processor" }).s(if same { " ok" } else { " BAD" }).say();
+                return Ok(());
+            }
+        }
+        sleep(20);
+    }
+    Line::new().s("gputest hold: ").u(runs).s(" runs, nothing was lost").say();
+    Ok(())
+}
+
+fn main() -> i32 {
+    let Ok(m) = mmap_anon(HEAP_BYTES, true, false) else { say("gputest: no memory\n"); return 1 };
+    unsafe { ALLOC.init(m, HEAP_BYTES) };
+    let mut block = [0u8; 64];
+    let hold_on = arg_block(args_into(&mut block)).0.any(|a| a == "hold");
+    if hold_on { if let Err(e) = hold() { Line::new().s("gputest hold: ").s(name(e)).s(" BAD").say(); } say("gputest: done\n"); return 0; }
+    let t0 = uptime_ms();
+    let mut g = match Gpu::start() { Ok(g) => g, Err(e) => { Line::new().s("gputest: no worker: ").s(name(e)).s(" BAD").say(); return 1; } };
+    Line::new().s("gputest: computes on ").s(if g.on_device() { "the GPU" } else { "the processor" }).s(", ").u(g.room() as u64 >> 20).s(" MiB for buffers, started in ").u(uptime_ms() - t0).s(" ms").say();
+    let each = |what: &str, r: Result<bool, Error>| { if let Err(e) = r { Line::new().s("gputest: ").s(name(e)).say(); } ok(what, r == Ok(true)); };
+    each("a shader leaves what the interpreter makes of it", computes(&mut g));
+    each("large buffers go there and come back", carries(&mut g));
+    each("what is not there or does not fit is refused", refuses(&mut g));
+    each("broken shaders are refused", Ok(checks(&mut g)));
+    each("nobody gets more than the limits", limits(&mut g));
+    each("two workers do not see each other", apart(&mut g));
+    each("work without an end is given up", ends(g));
+    say("gputest: done\n");
+    0
+}
+
+fn name(e: Error) -> &'static str {
+    match e { Error::Busy => "busy", Error::Wrong => "wrong", Error::Limit => "limit", Error::Shader(_) => "shader", Error::Binding { .. } => "binding", Error::Endless => "endless", Error::Lost => "lost" }
+}

@@ -32,11 +32,11 @@ impl Host for Parrot {
         Ok(())
     }
     fn answers(&self) -> (u32, u64) { (1, 65536) }
-    fn share(&mut self, _: Memory, bytes: u64) -> Result<u32, Lost> {
+    fn share(&mut self, _: Memory, bytes: u64) -> Result<Option<u32>, Lost> {
         assert!(bytes <= self.most, "{bytes} bytes were shared");
         self.next += 1;
         self.windows.insert(self.next, vec![0xAA; bytes as usize]);
-        Ok(self.next)
+        Ok(Some(self.next))
     }
     fn unshare(&mut self, w: u32) { assert!(self.windows.remove(&w).is_some()); }
     fn write(&mut self, w: u32, at: u64, data: &[u8]) -> Result<(), Lost> { self.windows.get_mut(&w).unwrap()[at as usize..][..data.len()].copy_from_slice(data); Ok(()) }

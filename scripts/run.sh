@@ -25,6 +25,8 @@ case "${VGA:-std}" in
   virtio) VGA_ARGS=(-vga none -device "virtio-gpu-pci,max_outputs=${VGA_OUTPUTS:-1},id=gpu0${SCREEN:+,$SCREEN}") ;;
   # virtio-gpu with 3D (virgl): the host renders with OpenGL (Mesa's software renderer where there is no GPU).
   virtio-gl) VGA_ARGS=(-vga none -device virtio-gpu-gl-pci,max_outputs=${VGA_OUTPUTS:-1},id=gpu0) ;;
+  # The same with Vulkan (Venus): the host has a process for each context (virgl_render_server), and a window to its memory.
+  virtio-venus) VGA_ARGS=(-vga none -device virtio-gpu-gl-pci,max_outputs=${VGA_OUTPUTS:-1},blob=on,venus=on,hostmem=${HOSTMEM:-256M},id=gpu0) ;;
   rv100) VGA_ARGS=(-vga none -device ati-vga,model=rv100,romfile=) ;;
 esac
 OVMF_CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
@@ -85,7 +87,7 @@ EXTRA_DISK_ARGS=()
 DISPLAY_ARGS=()
 [[ "${HEADLESS:-0}" == "1" ]] && DISPLAY_ARGS=(-display none)
 # A GL device needs a GL display; egl-headless renders off screen (screendump still works).
-[[ "${VGA:-std}" == "virtio-gl" ]] && DISPLAY_ARGS=(-display egl-headless)
+[[ "${VGA:-std}" == virtio-gl || "${VGA:-std}" == virtio-venus ]] && DISPLAY_ARGS=(-display egl-headless)
 # Test runs (TEST_SERIAL=1): an extra SSDT declares a battery, AC adapter, lid, fan, power button and thermal
 # zone with fixed readings, so acpid's AML path is checked (q35 declares none). POWER_SSDT=0 leaves it out;
 # POWER_SSDT_HOT=1 adds a second zone above its passive point (the acpi suite's thermal policy check).

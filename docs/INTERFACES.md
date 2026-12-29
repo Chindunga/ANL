@@ -16,7 +16,7 @@ uses it, and what tests it. Status as of commit `675281b` plus the main merge, 1
 
 | Interface | Defined in | Version | Stability | Consumers | Tests |
 |---|---|---|---|---|---|
-| System-call table: 75 calls (29 process, 13 memory, 11 IPC, 13 driver, 4 service, 3 time, 2 console) | `abi/syscall.rs` (`SYSCALLS` table, `since()`, `filter_class()`) | ABI 1.15 (`ABI_MINOR`) | Public, except driver calls (driver grant only) | `userland/src/lib.rs`, aush, every program | `aush` host tests on the table; `aurora-abidoc` (10) generates [SYSCALLS.md](SYSCALLS.md); QEMU `sysfuzz` (`abiconf`: 449 checks, `abiold`: 27 checks of frozen ABI 1.0/1.1 behaviour) and `prism` |
+| System-call table: 81 calls (counted by class in [SYSCALLS.md](SYSCALLS.md)) | `abi/syscall.rs` (`SYSCALLS` table, `since()`, `filter_class()`) | ABI 1.15 (`ABI_MINOR`) | Public, except driver calls (driver grant only) | `userland/src/lib.rs`, aush, every program | `aush` host tests on the table; `aurora-abidoc` (10) generates [SYSCALLS.md](SYSCALLS.md); QEMU `sysfuzz` (`abiconf`: 449 checks, `abiold`: 27 checks of frozen ABI 1.0/1.1 behaviour) and `prism` |
 | Error codes (`Errno`) and the historic `u64::MAX` failure of pre-1.1 calls | `abi/syscall.rs` | with the ABI | Public | as above | as above |
 | Console ABI (`abi`, console read/write) | `abi/console.rs` | reports `ABI_MINOR` | Public | runtime, aush | QEMU `accessibility` (console ABI checks) |
 | ELF loading (static and static-PIE) | `abi/elf.rs` | none (format fixed by ELF) | Public | kernel loader; host fuzzer | `fuzz` target `elf` |
@@ -41,6 +41,8 @@ are untrusted, and the kernel clips and checks them.
 | Sound streams: a page of numbers and a ring, shared by the program that plays and `soundd`; the card's ring, lent to `soundd` | `abi/soundipc.rs`, call `sound` | ABI 1.38 | `soundd` | `aurora-mixer` (8); QEMU `player` (two sources at once, against the recording), `process` (`abiconf`) |
 | Media decoder | `abi/mediaipc.rs` | 5 | `mediad` | `aurora-media` (23), `pictures` (15); QEMU player, main, display |
 | Document worker: questions and answers in a channel, bytes and pixels in shared memory | `abi/pdfipc.rs`, call `helper_open` | 1 | `pdfd` (one per document) | `aurora-pdf` (16), `aurora-pdf-view` (7), `abiconf`, fuzz target `pdf`; QEMU `display` (`pdf_viewer`), `print` |
+| GPU worker: questions and answers in a channel, data in shared memory | `abi/gpuipc.rs`, call `helper_open` | 1 | `gpud` (one per program) | `aurora-gfx` (`compute`, `venus`), `gputest`; QEMU `hardening` (on the processor), `gpu-vulkan` |
+| The GPU workers' box and window: a message at a time to the display driver, and device memory | `abi/gpubox.rs`, calls `gpu_kick` and `screen` (ops 12, 13) | ABI 1.46 | `virtio-gpu`; the kernel gives out the places | `driver_guard` (what may be lent), `queue.rs`; QEMU `gpu-vulkan` |
 | Update port | `abi/updateipc.rs` | 2 | `updaterd` | `apppkg` (list and facts), fuzz target `updates`; QEMU `updates`, `system-update` |
 | What the boot selector tells the system: UEFI variable `AuroraBootInfo1` (volatile, boot services only, 72 bytes) | `crypto/src/update.rs` (`BootInfo`), `boot-selector/src/efi.rs`, `kernel/src/trial.rs` | 1 | the system that is started | `aurora-crypto` (`BootInfo` round trip); QEMU `system-update` |
 | Power port | `abi/poweripc.rs` | 3 | `powerd` | `powerd` scenarios (13); QEMU main (sleep/wake) |

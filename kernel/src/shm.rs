@@ -3,8 +3,8 @@
 //! seeing each other. Pages are zeroed 4 KiB frames; an object lives until it is unlinked and the
 //! last mapping of it is gone.
 //!
-//! Two kinds have no name and can be mapped by one more user, the guest: streams of sound (`stream`), and the part of a
-//! driver's DMA memory that is lent (`lend`). Both live until the kernel (`soundport`) and every mapping let go of them.
+//! Two kinds have no name and can be mapped by one more user, the guest: streams of sound (`stream`), and memory of a driver or
+//! its device that is lent (`lend`). Both live until the kernel (`soundport`, `gpuport`) and every mapping let go of them.
 use crate::owned::{Block, Frame};
 use crate::paging;
 use crate::proc::sysabi::{self, Errno};
@@ -20,8 +20,19 @@ use x86_64::instructions::interrupts::without_interrupts;
 /// whose file was removed, renamed or outgrew it: its mappings keep their pages, nothing else sees them.
 /// `dirty`: a mapping of a file entry wrote to it (the CPU's dirty bit, gathered when each mapping goes or at
 /// `msync`); a writable file mapping that never wrote is not written back.
-/// `guest`: who may map it besides its user. `only`: no one but these two processes may map it, whoever they run for. `lent`: its pages are these of a driver's block (and `frames` is empty).
-struct Obj { guest: Option<u32>, only: Option<(u32, u32)>, lent: Option<(Arc<Block>, usize, usize)>, id: u32, uid: u32, name: [u8; 24], len: u8, frames: Vec<Frame>, refs: u32, unlinked: bool, file: Option<String>, flen: u64, writer: Option<u32>, cut: bool, dirty: bool }
+/// `guest`: who may map it besides its user. `only`: no one but these two processes may map it, whoever they run for. `lent`: its pages are these (and `frames` is empty).
+struct Obj { guest: Option<u32>, only: Option<(u32, u32)>, lent: Option<Lent>, id: u32, uid: u32, name: [u8; 24], len: u8, frames: Vec<Frame>, refs: u32, unlinked: bool, file: Option<String>, flen: u64, writer: Option<u32>, cut: bool, dirty: bool }
+/// Pages that are not the object's own.
+#[derive(Clone)]
+pub enum Lent {
+    /// Of a driver's DMA block: from this byte on, so many pages.
+    Block(Arc<Block>, usize, usize),
+    /// Of a device's memory that is like any other to whoever maps it (a prefetchable BAR of a granted device, as the caller
+    /// has checked): from this address on, so many pages. The kernel itself never reads or writes there.
+    Device(u64, usize),
+}
+impl Lent { fn pages(&self) -> usize { match self { Lent::Block(_, _, n) | Lent::Device(_, n) => *n } } }
+
 static OBJECTS: Mutex<Vec<Obj>> = Mutex::new(Vec::new());
 /// Cache entries whose last mapping is gone, waiting for the kernel task to write them back.
 static PENDING: Mutex<Vec<Obj>> = Mutex::new(Vec::new());
@@ -87,11 +98,17 @@ pub fn stream(uid: u32, pages: u64, guest: u32) -> Result<u32, Errno> { nameless
 /// The same for two processes, and for no other of the same accounts.
 pub fn between(uid: u32, a: u32, b: u32, pages: u64) -> Result<u32, Errno> { nameless(uid, zeroed(pages)?, None, uid, Some((a, b))) }
 /// The same with `pages` pages of a driver's block, from the byte `from` on, which only `guest` may map.
-pub fn lend(block: Arc<Block>, from: usize, pages: usize, guest: u32) -> Option<u32> {
-    if from % 4096 != 0 || from.checked_add(pages.checked_mul(4096)?)? > block.size() { return None; }
-    nameless(guest, Vec::new(), Some((block, from, pages)), guest, None).ok()
+pub fn lend(block: Arc<Block>, from: usize, pages: usize, guest: u32) -> Option<u32> { lent(Lent::Block(block, from, pages), guest, None) }
+/// The same for one process of `guest`'s alone.
+pub fn lend_to(what: Lent, guest: u32, only: u32) -> Option<u32> { lent(what, guest, Some((only, only))) }
+fn lent(what: Lent, guest: u32, only: Option<(u32, u32)>) -> Option<u32> {
+    match &what {
+        Lent::Block(block, from, pages) => if from % 4096 != 0 || from.checked_add(pages.checked_mul(4096)?)? > block.size() { return None; },
+        Lent::Device(at, pages) => if at % 4096 != 0 || at.checked_add((*pages as u64).checked_mul(4096)?)? > paging::PHYS_END { return None; },
+    }
+    nameless(guest, Vec::new(), Some(what), guest, only).ok()
 }
-fn nameless(uid: u32, frames: Vec<Frame>, lent: Option<(Arc<Block>, usize, usize)>, guest: u32, only: Option<(u32, u32)>) -> Result<u32, Errno> {
+fn nameless(uid: u32, frames: Vec<Frame>, lent: Option<Lent>, guest: u32, only: Option<(u32, u32)>) -> Result<u32, Errno> {
     let id = next_id()?;
     let o = Obj { guest: Some(guest), only, lent, id, uid, name: [0; 24], len: 0, frames, refs: 1, unlinked: true, file: None, flen: 0, writer: None, cut: false, dirty: false };
     without_interrupts(|| OBJECTS.lock().push(o));
@@ -109,25 +126,30 @@ pub fn unlink(uid: u32, name: &[u8]) -> Result<(), Errno> {
 }
 
 /// The frames of object `id` if `uid` owns it (the admin may map any object by id, except what is between two processes), with a
-/// mapping reference taken. `group`: the process that maps it.
-pub fn attach(id: u32, uid: u32, group: u32, pages: u64) -> Result<Vec<u64>, Errno> {
+/// mapping reference taken. `group`: the process that maps it. `private`: with a copy of its own of what it changes, which a
+/// device's memory does not allow.
+pub fn attach(id: u32, uid: u32, group: u32, pages: u64, private: bool) -> Result<Vec<u64>, Errno> {
     without_interrupts(|| {
         let mut all = OBJECTS.lock();
         let Some(o) = all.iter_mut().find(|o| o.id == id && o.file.is_none()) else { return Err(Errno::NoEnt) };
         let may = match o.only { Some((a, b)) => group == a || group == b, None => uid == 0 || o.uid == uid || o.guest == Some(uid) };
         if !may { return Err(Errno::Acces); }
-        let there = o.lent.as_ref().map_or(o.frames.len(), |l| l.2);
-        if pages == 0 || pages > there as u64 { return Err(Errno::Inval); }
+        let there = o.lent.as_ref().map_or(o.frames.len(), Lent::pages);
+        if pages == 0 || pages > there as u64 || private && matches!(o.lent, Some(Lent::Device(..))) { return Err(Errno::Inval); }
         let mut v = Vec::new();
         v.try_reserve_exact(pages as usize).map_err(|_| Errno::NoMem)?;
         match &o.lent {
-            Some((b, from, _)) => v.extend((0..pages).map(|i| b.at() + *from as u64 + i * 4096)),
+            Some(Lent::Block(b, from, _)) => v.extend((0..pages).map(|i| b.at() + *from as u64 + i * 4096)),
+            Some(Lent::Device(at, _)) => v.extend((0..pages).map(|i| (at + i * 4096) | paging::DEVICE)),
             None => v.extend(o.frames[..pages as usize].iter().map(Frame::at)),
         }
         o.refs = o.refs.checked_add(1).ok_or(Errno::NoMem)?;
         Ok(v)
     })
 }
+
+/// Whether the object is still there: somebody has it mapped, or the kernel holds it.
+pub fn there(id: u32) -> bool { without_interrupts(|| OBJECTS.lock().iter().any(|o| o.id == id)) }
 
 /// Records that a mapping wrote to entry `id`.
 pub fn mark_dirty(id: u32) {

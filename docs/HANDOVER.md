@@ -26,7 +26,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 | `14b1ffc` | Media tests (GPT) | The clip with uneven frame times keeps all 18 samples and its 1.15 s with every FFmpeg |
 | `53bfb85` | AGX and Vulkan on the host (GPT) | Indexed draws, `agx::surface`, resize and import, the Vulkan reference renderer, its workflow and the CTS report reader |
 | (the commit with this line) | Icons (claude) | `gfx/src/icons.rs`, `icons/sign.rs`; `cargo run -p aurora-preview signs` writes a sheet of all of them |
-| (this commit and the one before) | Display driver, Vulkan (claude) | GRAPHICS.md, "stage 5": one wait for a frame, going on without 3D. AGX.md, "A Vulkan device behind messages (Venus)" |
+| `266a31d`, `48f27d8` | Display driver, Vulkan (claude) | GRAPHICS.md, "stage 5": one wait for a frame, going on without 3D. AGX.md, "A Vulkan device behind messages (Venus)" |
+| (the commit with this line) | Vulkan for programs (claude) | AGX.md, "Programs compute on the GPU"; ADR 0015: `gpud`, `gpuport.rs`, `virtio-gpu/vulkan.rs`, `gputest`, suite `gpu-vulkan` |
 | `655a981` | Shaders and pipelines (claude) | AGX.md, "Shaders and pipelines of a program's own" |
 | `4263c7d` | Terminal (claude) | Lines entered right before the screen is locked start behind the lock; this made `sessions` fail now and then |
 | `99e9bed`, `3fa54d3`, `7199fbc` | Sessions (claude) | See "Sessions at the screen" below |
@@ -58,8 +59,8 @@ How it works is in [KERNEL.md](KERNEL.md), "Sessions at the screen". The QEMU su
   blend operations, one submission and one wait for a frame. After a bad or
   missing reply it resets the device and goes on, at the second time without
   3D (`give_up`, `start`; drill: `kselftest gpu-stall`). Its queue helpers
-  are tested independently. It does not enable resource blobs, context
-  initialization or Vulkan yet. The Intel Haswell probe
+  are tested independently. Where the host takes Vulkan calls it passes on
+  those of programs' workers (`virtio-gpu/vulkan.rs`). The Intel Haswell probe
   is limited to supported diagnostics. No native AMD or Intel rendering was verified.
 - The Linux test in `tools/agx-vulkan/` uses an installed Vulkan ICD.
   GLSL is compiled and validated on the host. The compute shader generates
@@ -70,12 +71,12 @@ How it works is in [KERNEL.md](KERNEL.md), "Sessions at the screen". The QEMU su
 - Shaders of a program's own run on the processor: `gfx/src/agx/shader/check.rs` checks a module and turns it into steps,
   `shader/run.rs` does them, `gfx/src/agx/pipeline.rs` draws and computes with them. `scripts/test-agx-shaders.sh` compares
   that with the machine's Vulkan device. What is in the subset is in [AGX.md](AGX.md), "Profile 1". Whoever adds an operation
-  there adds it to a shader in `gfx/shaders`, so that it is compared, and runs the fuzz target `spirv`. No program can send
-  a shader yet; before one can, the submission needs that program's own limits of memory and steps.
+  there adds it to a shader in `gfx/shaders`, so that it is compared, and runs the fuzz target `spirv`. Programs send
+  shaders: `gpud` checks and runs them, with that program's limits of memory and steps (`gfx/src/agx/compute.rs`).
 - A real Vulkan device is spoken to in messages: `gfx/src/agx/venus.rs` writes the calls (Venus) and `venus/device.rs` runs
-  compute shaders with them. That works on a Linux host against virglrenderer (`scripts/test-agx-venus.sh`), not in AuroraOS
-  yet: the display driver has to carry the messages, and a service without privileges, `gpud`, is to hold the devices. See
-  [AGX.md](AGX.md), "A Vulkan device behind messages (Venus)".
+  compute shaders with them. That works on a Linux host against virglrenderer (`scripts/test-agx-venus.sh`) and in AuroraOS, where the
+  display driver carries the messages and a `gpud` for each program holds a device. See
+  [AGX.md](AGX.md), "Programs compute on the GPU".
 - The dock groups windows with known identities across desktops, including
   minimized windows. One to four dots become a numeric count above four.
   Anonymous surfaces remain separate. Inspect `desktop/shelf.rs`, `chrome.rs`,
@@ -158,12 +159,11 @@ Graphics, in the order in which one thing needs the other:
    Exercise low-memory rollback, full and
    partial redraw equivalence, stale frames, alpha and color conversion.
 2. The device boundary for virtual machines is chosen: an encoder of our own for
-   Venus (`gfx/src/agx/venus.rs`), no port of Mesa. Next: the display driver
-   carries the messages (blob resources, a context of its own, descriptors
-   apart from the display's, so that a stalled Vulkan device never holds up
-   the screen), `gpud` holds the devices with limits for each client, a QEMU
-   suite with `venus=on`; then textures, images and drawing calls. Device
-   loss is tested on the host already (`gfx/tests/venus.rs`).
+   Venus (`gfx/src/agx/venus.rs`), no port of Mesa. Programs compute through
+   it: `gpud`, one for each program, with the display driver as its way to
+   the host ([ADR 0015](adr/0015-programs-and-the-gpu.md), suite `gpu-vulkan`).
+   Next: an SDK interface that does not wait; then textures, images and
+   drawing calls, and with them the calls in `venus/call.rs`.
 3. Connect native surfaces to the desktop through a lifecycle-aware IPC
    protocol. Test resizing, rotation, hotplug, suspend and protected screens.
    Preserve fallback when the backend or device is unavailable.
@@ -218,7 +218,7 @@ These files are touched by nearly every change. Agree who has them, and keep cha
 - `intl/src/words.rs`, `system.rs`, `menus.rs`: a row holds all five languages.
 - Numbers of interfaces: whoever changes a protocol in `abi/*ipc.rs` raises its `VERSION`, and `docs/IPC.md` and
   `docs/INTERFACES.md` with it. Two people who both take the next number will not see a conflict from git. As they stand: ABI
-  1.45, SDK 1.23, `deskipc` 30, `printipc` 7, `mediaipc` 5, `poweripc` 3, `pdfipc` 1. `sign_out` (method 78) was added to
+  1.46, SDK 1.23, `deskipc` 30, `printipc` 7, `mediaipc` 5, `poweripc` 3, `pdfipc` 1, `gpuipc` 1. `sign_out` (method 78) was added to
   `deskipc` 30 without a new number, so the next change should make it 31.
 
 ## What to keep to

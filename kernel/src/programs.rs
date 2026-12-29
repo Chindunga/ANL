@@ -145,7 +145,7 @@ pub(crate) static TEST_CAS: [(&str, &[u8]); 3] = [
 ];
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed, packed), installed into /bin at boot.
-pub(crate) static PROGRAMS: [(&str, &[u8]); 109] = [
+pub(crate) static PROGRAMS: [(&str, &[u8]); 111] = [
     ("aush", include_bytes!("../../target/signed/aush.z")),
     ("hello", include_bytes!("../../target/signed/hello.z")),
     ("primes", include_bytes!("../../target/signed/primes.z")),
@@ -188,6 +188,7 @@ pub(crate) static PROGRAMS: [(&str, &[u8]); 109] = [
     ("veilkid", include_bytes!("../../target/signed/veilkid.z")),
     ("sysfuzz", include_bytes!("../../target/signed/sysfuzz.z")),
     ("sysfuzzkid", include_bytes!("../../target/signed/sysfuzzkid.z")),
+    ("gputest", include_bytes!("../../target/signed/gputest.z")),
     ("hardentest", include_bytes!("../../target/signed/hardentest.z")),
     ("smashkid", include_bytes!("../../target/signed/smashkid.z")),
     ("cfikid", include_bytes!("../../target/signed/cfikid.z")),
@@ -198,6 +199,7 @@ pub(crate) static PROGRAMS: [(&str, &[u8]); 109] = [
     ("elevfiltkid", include_bytes!("../../target/signed/elevfiltkid.z")),
     ("mediad", include_bytes!("../../target/signed/mediad.z")),
     ("pdfd", include_bytes!("../../target/signed/pdfd.z")),
+    ("gpud", include_bytes!("../../target/signed/gpud.z")),
     ("desktopd", include_bytes!("../../target/signed/desktopd.z")),
     ("netd", include_bytes!("../../target/signed/netd.z")),
     ("fsd", include_bytes!("../../target/signed/fsd.z")),

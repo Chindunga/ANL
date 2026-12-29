@@ -43,7 +43,7 @@ PICS (pic) – leaf, interrupts off
   **Do not take `LIST` from the syscall gate or an interrupt.**
 - **pwrport PORT → SCHED.** Power decisions call `proc` with the port held.
   Only the kernel task takes it; the syscall gate's side is `SHARED`, a leaf.
-  (`soundport`'s `PORT` is a leaf like any other. System calls take it with SCHED held, so everybody takes it with
+  (The `PORT`s of `soundport` and `gpuport` are leaves like any other. System calls take it with SCHED held, so everybody takes it with
   interrupts off, through `with`; whoever has to be woken is returned and woken after it.)
 - **ublk IO → SCHED.** A gate, not a data lock: one disk request at a time,
   held while the driver works. It is only ever tried, so nobody spins on it.

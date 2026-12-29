@@ -6,6 +6,9 @@
 mod jobs;
 #[path = "../tests/venus/run.rs"]
 mod run;
+#[path = "../tests/compute/run.rs"]
+mod work;
+use aurora_gfx::agx::compute::{self, Worker};
 use aurora_gfx::agx::venus::{call::Memory, device::{marked, Device, Error, Host, Limits, Lost, Until, Use, MARK}, proof};
 use std::{collections::HashMap, ffi::{c_char, c_int, c_void, CString}, process::ExitCode, sync::atomic::{AtomicU64, Ordering}, time::{Duration, Instant}};
 
@@ -34,7 +37,7 @@ struct Api {
     unmap: extern "C" fn(u32) -> c_int,
     unref: extern "C" fn(u32),
 }
-struct Renderer { api: Api, windows: HashMap<u32, (*mut u8, u64)>, next: u32, fences: u64, answers: *mut u8, sent: (u64, u64), record: Option<Vec<u8>> }
+struct Renderer { api: Api, windows: HashMap<u32, (*mut u8, u64)>, next: u32, fences: u64, answers: *mut u8, sent: (u64, u64), record: Option<Vec<u8>>, most: u64 }
 impl Renderer {
     fn new() -> Result<Self, String> {
         // SAFETY: the functions are used as virglrenderer.h declares them.
@@ -62,7 +65,7 @@ impl Renderer {
                 unmap: f!("resource_unmap", extern "C" fn(u32) -> c_int),
                 unref: f!("resource_unref", extern "C" fn(u32)),
             };
-            let mut r = Self { api, windows: HashMap::new(), next: ANSWERS + 1, fences: 0, answers: std::ptr::null_mut(), sent: (0, 0), record: None };
+            let mut r = Self { api, windows: HashMap::new(), most: u64::MAX, next: ANSWERS + 1, fences: 0, answers: std::ptr::null_mut(), sent: (0, 0), record: None };
             r.answers = r.window(ANSWERS, 0, ROOM).map_err(|_| "no memory for answers")?;
             Ok(r)
         }
@@ -104,12 +107,13 @@ impl Host for Renderer {
         Ok(())
     }
     fn answers(&self) -> (u32, u64) { (ANSWERS, ROOM) }
-    fn share(&mut self, memory: Memory, bytes: u64) -> Result<u32, Lost> {
+    fn share(&mut self, memory: Memory, bytes: u64) -> Result<Option<u32>, Lost> {
+        if bytes > self.most { return Ok(None); }
         let id = self.next;
         self.next += 1;
         let p = self.window(id, memory.raw(), bytes)?;
         self.windows.insert(id, (p, bytes));
-        Ok(id)
+        Ok(Some(id))
     }
     fn unshare(&mut self, window: u32) { if self.windows.remove(&window).is_some() { (self.api.unmap)(window); (self.api.unref)(window); } }
     // SAFETY: `at` has checked the part of the mapping.
@@ -134,11 +138,12 @@ fn main() -> ExitCode {
     let v = |n: u32| format!("{}.{}.{}", n >> 22 & 127, n >> 12 & 1023, n & 4095);
     println!("{} (Vulkan {}, used as {}): {} kinds of memory, {:?} workgroups", p.name, v(p.version), v(d.adapter.version), d.adapter.memories.kinds.len(), p.groups);
     let (mut same, mut wrong) = (0, 0);
+    // As `gpud` does it for a program.
+    let mut w = Worker::on_device(d, compute::Limits::default());
     for job in jobs::all() {
-        if !matches!(job.work, jobs::Work::Compute(..)) { continue; }
         for optimized in [false, true] {
             let t0 = Instant::now();
-            let got = match run::run(&mut d, &job, optimized) { Ok(g) => g, Err(Error::Unsupported) => { println!("{}: not yet (images)", job.name); break; } Err(e) => { println!("{}: {e:?}", job.name); wrong += 1; break; } };
+            let got = match work::run(&mut w, &job, optimized) { Some(Ok(g)) => g, None => break, Some(Err(e)) => { println!("{}: {e:?}", job.name); wrong += 1; break; } };
             let ms = t0.elapsed().as_secs_f32() * 1000.0;
             let want: HashMap<_, _> = job.run(optimized).unwrap().into_iter().collect();
             for (name, g) in &got {
@@ -146,11 +151,32 @@ fn main() -> ExitCode {
             }
         }
     }
+    // What is refused there is refused here, and the device lives on.
+    if w.pipeline(jobs::spirv("picture.comp.o"), "main") != Err(compute::Error::Unsupported) { println!("a shader that wants images was taken"); wrong += 1; }
+    // All buffers together, not each of them.
+    let most = w.limits().bytes;
+    let half = w.buffer(most / 2, Use::Storage).expect("half of what it may have");
+    if w.buffer(most / 2 + 4, Use::Storage) != Err(compute::Error::Limit) { println!("buffers beyond the limit were made"); wrong += 1; }
+    w.drop(half).expect("the buffer");
+    if w.used() != 0 { println!("{} bytes of the jobs' buffers were not given back", w.used()); wrong += 1; }
+    let mut d = w.into_device().expect("a device");
     match proof::compute(&mut d, 5) { Ok(()) => println!("the proof holds"), Err(e) => { println!("the proof fails: {e:?}"); wrong += 1; } }
     d.sweep();
     if d.used() != 0 { println!("{} bytes of device memory were not given back", d.used()); wrong += 1; }
     // More than it may have, and something that does not fit.
     if d.buffer(1 << 40, Use::Storage).err() != Some(Error::Limit) { println!("a buffer beyond every limit was made"); wrong += 1; }
+    // As much as a program may have at once, more than once.
+    for bytes in [24 << 20, 36 << 20, 48 << 20, 36 << 20] {
+        let t0 = Instant::now();
+        let mut back = [0xFF; 8];
+        let r = d.buffer(bytes, Use::Storage).and_then(|b| { d.write(&b, bytes - 4, &[7; 4])?; d.read(&b, bytes - 8, &mut back) });
+        if r.is_err() || back != [0, 0, 0, 0, 7, 7, 7, 7] { println!("a buffer of {bytes} bytes: {r:?}, {back:?}"); wrong += 1; } else { println!("a buffer of {} MiB in {:.1} ms", bytes >> 20, t0.elapsed().as_secs_f32() * 1000.0); }
+    }
+    // Where there is no room for its memory it is refused, and nothing else happens.
+    d.host().most = 4096;
+    if d.buffer(8192, Use::Storage).err() != Some(Error::Limit) { println!("a buffer was made that there was no room for"); wrong += 1; }
+    d.host().most = u64::MAX;
+    if d.used() != 0 || d.buffer(8192, Use::Storage).is_err() { println!("after a buffer that there was no room for nothing goes on"); wrong += 1; }
     if d.is_lost() { println!("the device was lost"); wrong += 1; }
     // Nonsense in the stream: the other side ends the context, and the device says it is lost instead of waiting for ever.
     let mut answer = [0; 16];

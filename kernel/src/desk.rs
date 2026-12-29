@@ -374,7 +374,7 @@ impl Desk {
             let plugged = hw.printers.poll(&mut hw.usb);
             con.s.host.new_printers.extend(plugged);
             con.feed_printer();
-            docport::poll(now_ms);
+            helperport::poll(now_ms);
             if stop::notice_waits() && !self.screen.locked() {
                 if let Some((title, text, report)) = stop::notice() {
                     klog!("[info] stop: {} was told of the restart", con.s.me.name);

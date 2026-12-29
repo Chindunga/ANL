@@ -24,7 +24,7 @@ pub mod ipc;
 
 pub const PRINT_UID: u32 = 909;
 /// The daemon's heap, document buffer and the parts of long documents, with room to spare.
-const MAP_LIMIT_PAGES: u64 = (ipc::HEAP_BYTES + ipc::BUF_BYTES + (ipc::PARTS * ipc::PART_BYTES) as u64 + crate::docport::ipc::BYTES as u64 + (1 << 20)) / 4096;
+const MAP_LIMIT_PAGES: u64 = (ipc::HEAP_BYTES + ipc::BUF_BYTES + (ipc::PARTS * ipc::PART_BYTES) as u64 + crate::helperport::pdfipc::BYTES as u64 + (1 << 20)) / 4096;
 const START_WAIT_MS: u64 = 3_000;
 /// Requests waiting here for `printd`, at most.
 const OUTBOX_MAX: usize = 8;

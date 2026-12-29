@@ -79,12 +79,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Clippy (correctness and suspicious lints are errors)
         run: cargo clippy --locked --workspace --exclude aurora-kernel -- -A clippy::all -D clippy::correctness -D clippy::suspicious
-      # The ring-3 programs (drivers, daemons, apps) build for their own target; mediad, desktopd and pdfd for the SSE one.
+      # The ring-3 programs (drivers, daemons, apps) build for their own target; mediad, desktopd, pdfd and gpud for the SSE one.
       - name: Clippy on the ring-3 programs
         working-directory: userland
         run: |
           cargo clippy --keep-going --release --locked --workspace -- -A clippy::all -D clippy::correctness -D clippy::suspicious
-          cargo clippy --keep-going --release --locked --bin mediad --bin desktopd --bin pdfd --target x86_64-aurora-user-sse.json -Zjson-target-spec -- -A clippy::all -D clippy::correctness -D clippy::suspicious
+          cargo clippy --keep-going --release --locked --bin mediad --bin desktopd --bin pdfd --bin gpud --target x86_64-aurora-user-sse.json -Zjson-target-spec -- -A clippy::all -D clippy::correctness -D clippy::suspicious
       - name: Clippy on the apps
         working-directory: apps
         run: |

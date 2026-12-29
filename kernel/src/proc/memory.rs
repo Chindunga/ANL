@@ -393,7 +393,7 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                         let r = if huge {
                             match t.sp_mut(&mut s.spaces) { Some(sp) => sp.mmap_huge(pages / sysabi::HUGE_PAGES, write), None => Err(Errno::Fault) }
                         } else if flags & sysabi::MAP_SHM != 0 {
-                            match crate::shm::attach(obj as u32, uid, group, pages) {
+                            match crate::shm::attach(obj as u32, uid, group, pages, flags & sysabi::MAP_PRIVATE != 0) {
                                 Ok(frames) => match t.sp_mut(&mut s.spaces) { Some(sp) => sp.mmap_region(pages, write, paging::Kind::Shm(obj as u32), flags & sysabi::MAP_PRIVATE != 0, false, frames, req2.1), None => { crate::shm::detach(obj as u32); Err(Errno::Fault) } },
                                 Err(e) => Err(e),
                             }
@@ -711,7 +711,7 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                 }
             }
         } else if j.kind == 22 {
-            match crate::docport::open(j.group, j.uid) { Ok((h, mem)) => h as u64 | (mem as u64) << 32, Err(e) => e.ret() }
+            match crate::helperport::open(j.req.0, j.group, j.uid) { Ok((h, mem)) => h as u64 | (mem as u64) << 32, Err(e) => e.ret() }
         } else {
             match make_thread(j.pid, &j.tname, j.uid, &j.user, j.req, j.group, j.space, j.cr3, j.prio) {
                 Ok(pid) => {

@@ -433,7 +433,7 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
             f.rax = 0;
             switch(s, cpu, rsp)
         }
-        SYS_DEV | SYS_MAP | SYS_DMA | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK | SYS_SND | SYS_USB if !(f.rax == SYS_SCREEN && f.rdi != 0 && f.rdi != 6 && f.rdi != 10) => {
+        SYS_DEV | SYS_MAP | SYS_DMA | SYS_SCREEN | SYS_PROBE_READ | SYS_VCS_PROBE | SYS_NIC | SYS_BLK | SYS_SND | SYS_USB if !(f.rax == SYS_SCREEN && f.rdi != 0 && f.rdi != 6 && f.rdi != 10 && f.rdi != 12) => {
             // Setup work allocates, so the kernel task does it (it owns the heap).
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || !crate::udrv::granted(t.pid) { f.rax = u64::MAX; return rsp; }
@@ -449,6 +449,8 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
                 SYS_CFG => crate::udrv::cfg(t.pid, f.rdi, f.rsi),
                 sysabi::SYS_DRV_PM => crate::udrv::pm_call(t.pid, f.rdi, f.rsi, f.rdx),
                 SYS_PIO => crate::udrv::pio(t.pid, f.rdi, f.rsi, f.rdx),
+                // Something is done for the GPU worker of this slot.
+                SYS_SCREEN if f.rdi == 13 => { if let Some(w) = crate::gpuport::worker_at(t.pid, f.rsi) { wake_sleeper(s, w); } 0 }
                 SYS_SCREEN => crate::udrv::screen(t.pid, f.rdi, f.rsi),
                 _ => if crate::udrv::dma_granted(t.pid) {
                     let va = f.rdi;
@@ -1207,14 +1209,23 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
         sysabi::SYS_HELPER => {
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
-            if f.rdi != sysabi::HELPER_PDF { f.rax = Errno::Inval.ret(); return rsp; }
-            t.req = (0, 0, 0, 0);
+            if !crate::helperport::known(f.rdi) { f.rax = Errno::Inval.ret(); return rsp; }
+            t.req = (f.rdi, 0, 0, 0);
             t.svc = 22;
             t.taken = false;
             t.state = State::Grow;
             ask_kernel();
             f.rax = 0;
             switch(s, cpu, rsp)
+        }
+        sysabi::SYS_GPU_KICK => {
+            let g = s.tasks[cur].as_ref().unwrap().group;
+            f.rax = match crate::gpuport::driver_of(g) {
+                Ok(d) if s.tasks.iter().flatten().any(|t| t.pid == d && t.state != State::Dead) => { wake_sleeper(s, d); 0 }
+                Ok(_) => Errno::Srch.ret(),
+                Err(e) => e.ret(),
+            };
+            rsp
         }
         sysabi::SYS_MEM_STAT => {
             let t = s.tasks[cur].as_ref().unwrap();

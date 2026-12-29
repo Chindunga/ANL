@@ -15,8 +15,8 @@ pub trait Host {
     fn send(&mut self, stream: &[u8], until: Until, answer: &mut [u8]) -> Result<(), Lost>;
     /// The resource answers go to, and its size: at least [`LEAST_ROOM`].
     fn answers(&self) -> (u32, u64);
-    /// Maps device memory of so many bytes (whole pages) here. It is named by the number returned.
-    fn share(&mut self, memory: call::Memory, bytes: u64) -> Result<u32, Lost>;
+    /// Maps device memory of so many bytes (whole pages) here. It is named by the number returned; None: there is no room for it.
+    fn share(&mut self, memory: call::Memory, bytes: u64) -> Result<Option<u32>, Lost>;
     fn unshare(&mut self, window: u32);
     fn write(&mut self, window: u32, at: u64, data: &[u8]) -> Result<(), Lost>;
     fn read(&mut self, window: u32, at: u64, out: &mut [u8]) -> Result<(), Lost>;
@@ -181,6 +181,8 @@ impl<H: Host> Device<H> {
     pub fn is_lost(&self) -> bool { self.lost }
     /// Bytes of device memory in use.
     pub fn used(&self) -> u64 { self.used }
+    /// Bytes of the buffers there are, as they were asked for.
+    pub fn asked(&self) -> u64 { self.buffers.iter().map(|b| b.bytes).sum() }
     pub fn host(&mut self) -> &mut H { &mut self.host }
 
     fn name(&mut self) -> u64 { self.next += 1; self.next }
@@ -251,7 +253,7 @@ impl<H: Host> Device<H> {
         let kind = fits(SHARED | call::MEMORY_CACHED).or_else(|| fits(SHARED)).ok_or(Error::NoDevice)?;
         self.done(Until::Called, |s| call::allocate(s, d, whole, kind as u32, memory), call::allocate_answer)?;
         let bound = self.done(Until::Called, |s| call::bind_buffer(s, d, buffer, memory, 0), call::bind_buffer_answer);
-        let shared = match bound { Ok(()) => { let r = self.host.share(memory, whole).map_err(Error::from); self.noted(r) } Err(e) => Err(e) };
+        let shared = match bound { Ok(()) => { let r = self.host.share(memory, whole).map_err(Error::from); self.noted(r).and_then(|w| w.ok_or(Error::Limit)) } Err(e) => Err(e) };
         match shared { Ok(window) => Ok((window, whole)), Err(e) => { self.tell(|s| call::free(s, d, memory)); Err(e) } }
     }
     fn clear(&mut self, window: u32, whole: u64) -> Result<(), Error> {

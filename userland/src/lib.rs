@@ -28,6 +28,9 @@ pub mod speechipc;
 #[path = "../../abi/soundipc.rs"]
 pub mod soundipc;
 pub mod pdf;
+#[path = "../../abi/gpuipc.rs"]
+pub mod gpuipc;
+pub mod gpu;
 pub mod sound;
 #[path = "../../abi/printipc.rs"]
 pub mod printipc;
@@ -64,6 +67,8 @@ pub fn mem_info() -> (u64, u64) { let r = syscall(sysabi::SYS_MEM_INFO, 0, 0); (
 pub fn msg_send(to: u32, data: &[u8]) -> Result<(), Errno> {
     checked(syscall4(sysabi::SYS_MSG_SEND, to as u64, data.as_ptr() as u64, data.len() as u64, 0)).map(|_| ())
 }
+/// For a GPU worker: wakes the display driver, which looks into the worker's box (`abi/gpubox.rs`).
+pub fn gpu_kick() -> Result<(), Errno> { checked(syscall(sysabi::SYS_GPU_KICK, 0, 0)).map(|_| ()) }
 /// Takes the oldest queued message into `buf`: (sender pid, payload length).
 pub fn msg_recv(buf: &mut [u8]) -> Result<(u32, usize), Errno> { msg_recv_wait(buf, 0) }
 /// Like [`msg_recv`] but waits up to `ms` milliseconds (`sysabi::MSG_FOREVER` for no limit); `Err(Again)` on timeout.
@@ -1365,6 +1370,13 @@ pub mod drv {
         if syscall(SYS_SCREEN, 10, b.as_mut_ptr() as u64) != 0 { return None; }
         Some((u64_at(&b, 0), u64_at(&b, 8)))
     }
+    /// GPU workers (op 12): `block` is DMA memory laid out as `abi/gpubox.rs` says, and their windows begin at byte `at` of the
+    /// device's memory in BAR `bar`. False: the kernel will not have it.
+    pub fn gpu_offer(block: u64, bar: u64, at: u64) -> bool { at % 4096 == 0 && syscall4(SYS_SCREEN, 12, block, at | bar, 0) == 0 }
+    /// There is no more room for workers.
+    pub fn gpu_withdraw() { syscall(SYS_SCREEN, 12, 0); }
+    /// Wakes the worker in slot `slot` (op 13).
+    pub fn gpu_done(slot: usize) { syscall(SYS_SCREEN, 13, slot as u64); }
     /// Display hot plug: reports that a monitor was connected to (with its size) or disconnected from `output`.
     /// For a connected one the kernel asks devd what it shows; `display_answer` gives the answer.
     pub fn display_changed(output: u32, connected: bool, w: u32, h: u32) {

@@ -23,6 +23,7 @@ documents and commits named in each record.
 | [0012](0012-aurafs-sums-in-files.md) | Every block of a plain file on AuraFS ends in checksums, in a volume format of its own | Accepted |
 | [0013](0013-sound-mixed-by-a-daemon.md) | Sound is mixed by a daemon of its own, in memory it shares with programs and the card | Accepted |
 | [0014](0014-pdf-documents.md) | PDF documents are read in a process of their own for each document, by adopted code that draws with ours | Accepted |
+| [0015](0015-programs-and-the-gpu.md) | A program reaches the GPU through a worker of its own, and the worker through the display driver's messages | Accepted |
 
 ## Template
 

@@ -15,6 +15,8 @@
 //! the GPU and reads the result back; if the device has no 3D or the test fails, the scanouts show resource 1
 //! as before. What the desktop drew in one go is one frame: one command stream, waited for once. A device whose 3D side
 //! stops answering is reset and goes on without it.
+//!
+//! Vulkan: where the device takes Vulkan calls (Venus), the driver passes on those of programs (`vulkan.rs`, docs/AGX.md).
 #![no_std]
 #![no_main]
 use aurora_userland::drv::{self, rd16, rd32, rd64, rd8, wr16, wr32, wr64, wr8, Damage};
@@ -22,6 +24,8 @@ use aurora_userland::*;
 entry!(main);
 #[path = "virtio-gpu/queue.rs"]
 mod queue;
+#[path = "virtio-gpu/vulkan.rs"]
+mod vulkan;
 
 // virtio PCI capability types and device status bits.
 /// How often the displays are looked at (hot plug), in ms.
@@ -29,6 +33,9 @@ const LOOK_MS: u64 = 250;
 const CAP_COMMON: u32 = 1;
 const CAP_NOTIFY: u32 = 2;
 const CAP_DEVICE: u32 = 4;
+const CAP_SHARED: u32 = 8;
+/// The number of the shared memory region that is the window to the host's memory.
+const SHM_WINDOW: u32 = 1;
 const ACK: u8 = 1;
 const DRIVER: u8 = 2;
 const DRIVER_OK: u8 = 4;
@@ -52,11 +59,12 @@ const B8G8R8X8_UNORM: u32 = 2;
 const RESOURCE: u32 = 1;
 // 3D (virgl): the context commands, the device feature and the resources the GPU composes.
 const F_VIRGL: u32 = 1;
-// Discovery only: do not negotiate these bits without a blob/context backend.
+// For Vulkan: memory of the host's that this machine sees, and contexts of other kinds than virgl's.
 const F_RESOURCE_BLOB: u32 = 1 << 3;
 const F_CONTEXT_INIT: u32 = 1 << 4;
 // Venus capset ID is from the virtio-gpu UAPI registry.
 const CAPSET_VENUS: u32 = 4;
+const VULKAN: u32 = F_RESOURCE_BLOB | F_CONTEXT_INIT;
 const CTX_CREATE: u32 = 0x0200;
 const CTX_ATTACH_RESOURCE: u32 = 0x0202;
 const RESOURCE_CREATE_3D: u32 = 0x0204;
@@ -132,6 +140,9 @@ const DRAW_FLIP_TEX: bool = true;
 const QSIZE: u16 = 64;
 /// How long the device may take over one command.
 const LIMIT_MS: u64 = 5000;
+/// An answer that takes longer is asked for again. QEMU forgets the first command after a reset if the driver before
+/// this one left memory of the GPU mapped: it puts the reset off, and does not look into the queue when it is done.
+const KNOCK_MS: u64 = 50;
 /// Looks at the used ring before a wait sleeps (about half a millisecond; most commands are done within it).
 const LOOKS: u32 = 16 * 1024;
 /// The most areas in one frame: their copies and blends fit one command stream.
@@ -148,7 +159,9 @@ fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 
 struct Gpu {
     common: u64, notify: u64,
-    desc: u64, avail: u64, used: u64, qphys: u64, size: u16, next: u16, seen: u16,
+    desc: u64, avail: u64, used: u64, qphys: u64, size: u16, next: u16, out: queue::Out,
+    /// Bytes of the answer to the display's command, once it is there.
+    back: Option<u32>,
     req: u64, req_phys: u64, resp: u64, resp_phys: u64,
     /// A fence ID is never reused until a complete virtio device reset.
     fence: u64,
@@ -174,7 +187,9 @@ struct Gpu {
     /// The device offers 3D, and the GPU composes the screen (the self-test passed).
     virgl: bool,
     edid: bool,
-    offered: u32,
+    /// Blob resources and contexts with a kind were agreed on, and the Vulkan calls that go through here.
+    blobs: bool,
+    vk: vulkan::Vulkan,
     gpu: bool,
     /// DMA memory for the self-test layers (9 pages), and frames the GPU composed.
     test: (u64, u64),
@@ -206,10 +221,12 @@ struct Gpu {
 
 fn fail(what: &str) -> i32 { Line::new().s("[fail] virtio-gpu: ").s(what).say(); 1 }
 
-/// Walks the PCI capability list for the virtio structures.
-fn find(bars: &mut [Option<u64>; 6]) -> Option<(u64, u64, u32, u64)> {
+/// Walks the PCI capability list for the virtio structures: the common ones, the queue's bell, its step, the device's own, and
+/// the window to the host's memory. (That is in a BAR of its own, which this driver has no need to map.)
+fn find(bars: &mut [Option<u64>; 6]) -> Option<(u64, u64, u32, u64, Option<vulkan::Window>)> {
     if (drv::cfg_read(0x04) >> 16) & 0x10 == 0 { return None; }
     let (mut common, mut notify, mut mul, mut device) = (0, 0, 0, 0);
+    let mut window = None;
     let mut p = (drv::cfg_read(0x34) & 0xFC) as u8;
     let mut guard = 0;
     while p != 0 && guard < 48 {
@@ -219,6 +236,10 @@ fn find(bars: &mut [Option<u64>; 6]) -> Option<(u64, u64, u32, u64)> {
             let ty = h >> 24;
             let bar = (drv::cfg_read(p + 4) & 0xFF) as usize;
             let off = drv::cfg_read(p + 8) as u64;
+            if bar < 6 && ty == CAP_SHARED && drv::cfg_read(p + 4) >> 8 & 0xFF == SHM_WINDOW {
+                let wide = |low: u8, high: u8| drv::cfg_read(p + low) as u64 | (drv::cfg_read(p + high) as u64) << 32;
+                window = Some(vulkan::Window { bar: bar as u64, at: wide(8, 16), bytes: wide(12, 20) });
+            }
             if bar < 6 && matches!(ty, CAP_COMMON | CAP_NOTIFY | CAP_DEVICE) {
                 if bars[bar].is_none() { bars[bar] = drv::map_bar(bar); }
                 if let Some(va) = bars[bar] {
@@ -232,7 +253,7 @@ fn find(bars: &mut [Option<u64>; 6]) -> Option<(u64, u64, u32, u64)> {
         }
         p = ((h >> 8) & 0xFC) as u8;
     }
-    if common == 0 || notify == 0 { None } else { Some((common, notify, mul, device)) }
+    if common == 0 || notify == 0 { None } else { Some((common, notify, mul, device, window)) }
 }
 
 impl Gpu {
@@ -249,11 +270,11 @@ impl Gpu {
         self.set_status(ACK | DRIVER);
         wr32(c, 0);
         let has = rd32(c + 4);
-        self.offered = has;
         (self.virgl, self.edid) = (has & F_VIRGL != 0 && !self.flat, has & F_EDID != 0);
+        self.blobs = self.virgl && has & VULKAN == VULKAN && self.vk.able();
         wr32(c, 1);
         if rd32(c + 4) & 1 == 0 { return Err("not a virtio 1.0 device (no VERSION_1)"); }
-        wr32(c + 8, 0); wr32(c + 0xC, has & if self.virgl { F_VIRGL | F_EDID } else { F_EDID });
+        wr32(c + 8, 0); wr32(c + 0xC, has & (F_EDID | if self.virgl { F_VIRGL } else { 0 } | if self.blobs { VULKAN } else { 0 }));
         wr32(c + 8, 1); wr32(c + 0xC, 1);
         self.set_status(ACK | DRIVER | FEATURES_OK);
         if self.status() & FEATURES_OK == 0 { return Err("device refused the features"); }
@@ -274,7 +295,8 @@ impl Gpu {
         self.notify += off * mul as u64;
         wr16(c + 0x1C, 1);
         wr16(self.avail, 1); // no interrupts, except while `wait` sleeps
-        self.next = 0; self.seen = 0; self.fence = 0;
+        self.next = 0; self.out = queue::Out::default(); self.back = None; self.fence = 0;
+        self.vk.lost();
         // The reset above gave the queue and the pages back.
         self.broken = false;
         self.mute = false;
@@ -289,11 +311,46 @@ impl Gpu {
         0
     }
 
-    /// Waits until the device has returned the command. False if it did not within `LIMIT_MS`.
+    /// Reads the answers the device has given: to the display's command (`back`), and to messages of workers.
+    fn answered(&mut self) {
+        let Some(n) = self.out.news(rd16(self.used + 2)) else { self.give_up("more completions than commands"); return };
+        // Observe the DMA writes after the used index.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        for _ in 0..n {
+            let at = self.used + 4 + 8 * (self.out.seen % self.size) as u64;
+            let written = rd32(at + 4);
+            match self.out.back(rd32(at), written) {
+                None => { self.give_up("malformed used-ring completion"); return; }
+                Some(queue::Whose::Display) => self.back = Some(written),
+                Some(queue::Whose::Chain(c)) => {
+                    let (at, expected) = self.vk.expected(c);
+                    let ty = rd32(at);
+                    if !queue::valid_response(ty, written, queue::HEADER, rd32(at + 4), rd64(at + 8), expected) { self.give_up("malformed response to a worker's message"); return; }
+                    self.vk.back(c, ty);
+                }
+            }
+        }
+    }
+
+    /// Sleeps, but no longer than until the next answer to a worker's message.
+    fn rest(&mut self, ms: u64) {
+        if self.out.count() == 0 { return sleep(ms); }
+        if !self.irq { return sleep(1); }
+        // (An interrupt that comes before the sleep ends it as soon as it begins.)
+        wr16(self.avail, 0);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        if self.out.news(rd16(self.used + 2)) == Some(0) { sleep(ms); }
+        wr16(self.avail, 1);
+    }
+
+    /// Waits until the device has returned the display's command, or something is wrong with the device. False if it did
+    /// not within `LIMIT_MS`.
     fn wait(&mut self) -> bool {
         let t0 = uptime_ms();
         let mut looks = 0u32;
-        while rd16(self.used + 2) == self.seen {
+        loop {
+            if rd16(self.used + 2) != self.out.seen { self.answered(); }
+            if self.back.is_some() || self.broken { return true; }
             looks = looks.saturating_add(1);
             if looks % 256 == 0 {
                 if uptime_ms().saturating_sub(t0) > LIMIT_MS { return false; }
@@ -302,14 +359,39 @@ impl Gpu {
                     // The GPU works on it: sleep until the interrupt, or the next tick if it came just before the sleep.
                     wr16(self.avail, 0);
                     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                    while rd16(self.used + 2) == self.seen && uptime_ms().saturating_sub(t0) <= LIMIT_MS { sleep(1); }
+                    let mut knock = uptime_ms() + KNOCK_MS;
+                    while rd16(self.used + 2) == self.out.seen && uptime_ms().saturating_sub(t0) <= LIMIT_MS {
+                        sleep(1);
+                        if uptime_ms() >= knock { self.knock(); knock = uptime_ms() + KNOCK_MS; }
+                    }
                     wr16(self.avail, 1);
                 }
             }
             core::hint::spin_loop();
         }
-        true
     }
+
+    /// A fence that was never used.
+    fn next_fence(&mut self) -> u64 {
+        self.fence = self.fence.checked_add(1).unwrap_or_else(|| exit(fail("GPU fence space exhausted")));
+        self.fence
+    }
+    /// Descriptor `i`: memory for the device to read, or to write its answer to.
+    fn describe(&self, i: u16, phys: u64, len: u32, next: Option<u16>, answer: bool) {
+        let d = self.desc + 16 * i as u64;
+        wr64(d, phys); wr32(d + 8, len); wr16(d + 12, next.is_some() as u16 | (answer as u16) << 1); wr16(d + 14, next.unwrap_or(0));
+    }
+    /// Gives the device what begins with descriptor `head`.
+    fn post(&mut self, head: u16) {
+        wr16(self.avail + 4 + 2 * (self.next % self.size) as u64, head);
+        self.next = self.next.wrapping_add(1);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        wr16(self.avail + 2, self.next);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.knock();
+    }
+    /// Tells the device that something is in the queue. It may be told more than once.
+    fn knock(&self) { if !self.mute { wr16(self.notify, 0); } }
 
     /// Sends the request in `req` and waits for the response in `resp`. 0 when the device is not to be used any more
     /// (`broken`).
@@ -323,42 +405,31 @@ impl Gpu {
         // sees the pixels without a fence of its own.
         let fenced = matches!(rd32(self.req), TRANSFER_TO_HOST_3D | TRANSFER_FROM_HOST_3D | SUBMIT_3D);
         let expected = if fenced {
-            self.fence = self.fence.checked_add(1).unwrap_or_else(|| exit(fail("GPU fence space exhausted")));
+            let id = self.next_fence();
             wr32(self.req + 4, queue::FENCE);
-            wr64(self.req + 8, self.fence);
-            Some(self.fence)
+            wr64(self.req + 8, id);
+            Some(id)
         } else { None };
-        let d = self.desc;
-        wr64(d, self.req_phys); wr32(d + 8, len); wr16(d + 12, 1); wr16(d + 14, 1);
-        wr64(d + 16, self.resp_phys); wr32(d + 24, resp_len); wr16(d + 28, 2); wr16(d + 30, 0);
+        self.describe(0, self.req_phys, len, Some(1), false);
+        self.describe(1, self.resp_phys, resp_len, None, true);
         // Clear the full response so an incomplete device reply cannot
         // inherit a successful header or fence from the previous command.
         unsafe { core::ptr::write_bytes(self.resp as *mut u8, 0, resp_len as usize); }
-        wr16(self.avail + 4 + 2 * (self.next % self.size) as u64, 0);
-        self.next = self.next.wrapping_add(1);
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        wr16(self.avail + 2, self.next);
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        if !self.mute { wr16(self.notify, 0); }
+        self.back = None;
+        self.out.display(resp_len);
+        self.post(0);
         let t0 = tsc();
         if !self.wait() { return self.give_up("the device did not answer in time"); }
+        // The chain, its length and the response are validated before any GPU payload is used.
+        let Some(written) = self.back.take() else { return 0 };
         if fenced {
             let t = tsc().wrapping_sub(t0);
             self.waited = (self.waited.0 + t, self.waited.1 + 1, self.waited.2.max(t));
-        }
-        // Observe the DMA writes after the used index, then validate the
-        // chain ID, length and response before consuming any GPU payload.
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        let at = self.used + 4 + 8 * (self.seen % self.size) as u64;
-        let written = rd32(at + 4);
-        if !queue::valid_used(self.seen, rd16(self.used + 2), rd32(at), written, resp_len) {
-            return self.give_up("malformed used-ring completion");
         }
         let ty = rd32(self.resp);
         if !queue::valid_response(ty, written, resp_len, rd32(self.resp + 4), rd64(self.resp + 8), expected) {
             return self.give_up("malformed response or incorrect completion fence");
         }
-        self.seen = self.seen.wrapping_add(1);
         ty
     }
 
@@ -370,13 +441,12 @@ impl Gpu {
 
     fn rect(&self, at: u64, x: u32, y: u32, w: u32, h: u32) { self.put(at, x); self.put(at + 4, y); self.put(at + 8, w); self.put(at + 12, h); }
 
-    /// Discover transport capabilities without creating a Vulkan context or
-    /// enabling any feature that is not yet implemented. The host controls
-    /// the number of capsets; cap the queries and never allocate from its size.
-    fn probe_capsets(&mut self) {
-        if !self.virgl || self.device == 0 { return; }
+    /// What kinds of contexts the device has. The version and length of the one for Vulkan calls, if there is one. The host
+    /// controls the number of capsets; cap the queries and never allocate from its size.
+    fn probe_capsets(&mut self) -> Option<(u32, u32)> {
+        if !self.virgl || self.device == 0 { return None; }
         let count = rd32(self.device + 12).min(64);
-        let mut venus = false;
+        let mut venus = None;
         for i in 0..count {
             self.hdr(GET_CAPSET_INFO);
             self.put(24, i);
@@ -385,15 +455,10 @@ impl Gpu {
             if id == 0 || bytes == 0 { continue; }
             let mut l = Line::new();
             l.s("[ ok ] virtio-gpu: capset ").u(id as u64).s(" max version ").u(version as u64).s(", bytes ").u(bytes as u64);
-            if id == CAPSET_VENUS { venus = true; l.s(" (Venus transport offered; not enabled)"); }
+            if id == CAPSET_VENUS { venus = Some((version, bytes)); l.s(" (Venus)"); }
             l.say();
         }
-        if venus {
-            Line::new().s("[ info ] virtio-gpu: Venus transport: resource blobs ")
-                .s(if self.offered & F_RESOURCE_BLOB != 0 { "offered" } else { "missing" })
-                .s(", context initialization ").s(if self.offered & F_CONTEXT_INIT != 0 { "offered" } else { "missing" })
-                .s("; Vulkan execution is not implemented").say();
-        }
+        venus
     }
 
     /// Display 0's preferred size, if the host reports one.
@@ -991,7 +1056,7 @@ fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, why: Why) -> Result<(), &'stati
     g.blend = false;
     g.layered = false;
     g.setup(mul)?;
-    g.probe_capsets();
+    let venus = g.probe_capsets();
     let shown = g.display_info();
     g.scanout()?;
     // GPU composition where the device has 3D; the scanouts then show the composed screen.
@@ -1017,6 +1082,8 @@ fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, why: Why) -> Result<(), &'stati
     // Which windows may float over the screen depends on what the device can do now.
     if !g.layered && why != Why::First { drv::layers_on(false); }
     drv::shown();
+    g.offer_vulkan(venus);
+    if g.broken { return Err("the device stopped answering"); }
     if mirrors > 0 {
         let mut l = Line::new();
         l.s("[ ok ] virtio-gpu: ").u(mirrors as u64 + 1).s(" scanouts; the desktop is mirrored on");
@@ -1073,7 +1140,7 @@ fn main() -> i32 {
     // Memory decoding and bus mastering; INTx off (polled).
     drv::cfg_write(0x04, (drv::cfg_read(0x04) & 0xFFFF) | 0x2 | 0x4 | 0x400);
     let mut bars = [None; 6];
-    let Some((common, notify, mul, device)) = find(&mut bars) else { return fail("no virtio 1.0 PCI capabilities") };
+    let Some((common, notify, mul, device, window)) = find(&mut bars) else { return fail("no virtio 1.0 PCI capabilities") };
     let Some((qva, qphys)) = drv::dma(3) else { return fail("no DMA memory for the queue") };
     let Some((rva, rphys)) = drv::dma(2) else { return fail("no DMA memory for commands") };
     let Some((screen, w, h, stride)) = drv::screen_strided() else { return fail("no screen buffer (the firmware framebuffer is in use)") };
@@ -1081,10 +1148,10 @@ fn main() -> i32 {
     for b in bars.iter() { if b.is_some() { nbars += 1; } }
     Line::new().s("[ ok ] virtio-gpu: pid ").u(pid()).s(", device bus ").u(dev.bus as u64).s(" slot ").u(dev.dev as u64).s(" fn ").u(dev.func as u64)
         .s(", virtio 1.0 capabilities in ").u(nbars).s(" BAR(s), control queue polled, cpu").u(cpu()).say();
-    let mut g = Gpu { common, notify, desc: qva, avail: qva + 4096, used: qva + 8192, qphys, size: QSIZE, next: 0, seen: 0,
+    let mut g = Gpu { common, notify, desc: qva, avail: qva + 4096, used: qva + 8192, qphys, size: QSIZE, next: 0, out: queue::Out::default(), back: None,
         req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, fence: 0, screen, w, h, stride, device, mirrors: 0,
         on: 0, pending: 0, modes: [(0, 0); 16], ext: 0, ext_x: [0; 16], dark: 0,
-        virgl: false, edid: false, offered: 0, gpu: false, test: drv::dma(9).unwrap_or((0, 0)), composed: 0, cs: 0, blend: false,
+        virgl: false, edid: false, blobs: false, vk: vulkan::Vulkan::new(window), gpu: false, test: drv::dma(9).unwrap_or((0, 0)), composed: 0, cs: 0, blend: false,
         glass: drv::dma(4).unwrap_or((0, 0)), layer: (0, 0), layered: false, layer_pix: 0, layer_blends: 0,
         irq: false, broken: false, flat: false, mute: false, waited: (0, 0, 0) };
     let clock = (uptime_ms(), tsc());
@@ -1114,10 +1181,13 @@ fn main() -> i32 {
             }
         }
         if !again && !g.broken {
-            // The kernel wakes the driver after each frame; otherwise it sleeps until the next look at the displays.
-            if n == 0 { sleep(next_look.saturating_sub(uptime_ms()).max(1)); continue; }
+            // What workers ask, and what the device has answered them.
+            g.answered();
+            let more = g.workers();
+            // The kernel wakes the driver after each frame, and so do workers; otherwise it sleeps until the next look at the displays.
+            if n == 0 && !g.broken { if !more { g.rest(next_look.saturating_sub(uptime_ms()).max(1)); } continue; }
             let t0 = tsc();
-            if g.frame(&mut areas[..n]) {
+            if !g.broken && g.frame(&mut areas[..n]) {
                 let t = tsc().wrapping_sub(t0);
                 frames += 1; busy += t; longest = longest.max(t);
                 updates += n as u64;

@@ -775,6 +775,22 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
                 let ptr = r.b;
                 proc::answer(r.pid, |sp| { sp.map_shared(LAYER_BASE, phys, len); (0, Some((ptr, b))) });
             }
+            // The device takes Vulkan calls (`gpuport`): the memory for messages (0: it takes none any more), and which BAR the
+            // window is in (bits 0-11) and where.
+            proc::SYS_SCREEN if r.a == 12 => {
+                use crate::gpuport::{self, gpubox};
+                if !display { proc::answer(r.pid, |_| (u64::MAX, None)); continue; }
+                if r.b == 0 { gpuport::withdraw(r.pid); proc::answer(r.pid, |_| (0, None)); continue; }
+                let bar = (r.c & 0xFFF) as usize;
+                let low = pci::read32(bus, dev, func, 0x10 + 4 * bar.min(5) as u8);
+                let window = crate::driver_guard::lent_bar(bar, low, &bars, &irqs.holes, r.c & !0xFFF, gpubox::WINDOW_BYTES * gpubox::SLOTS as u64).filter(|_| irqs.map_safe);
+                let share = core::cell::RefCell::new(None);
+                let ok = core::cell::Cell::new(false);
+                proc::answer(r.pid, |sp| { *share.borrow_mut() = sp.dma_share(r.b); ok.set(window.is_some() && share.borrow().is_some()); (if ok.get() { 0 } else { u64::MAX }, None) });
+                let taken = match (window, share.into_inner()) { (Some(w), Some(b)) => gpuport::offer(r.pid, b, w), _ => false };
+                if taken { log(format!("[ ok ] drivers: pid {} offers the GPU for Vulkan: {} places, {} KiB for messages and {} MiB of device memory each", r.pid, gpubox::SLOTS, gpubox::STREAM_BYTES >> 10, gpubox::WINDOW_BYTES >> 20)); }
+                else { log(format!("[deny] drivers: pid {} offered device memory that cannot be lent", r.pid)); }
+            }
             proc::SYS_SCREEN => {
                 let (phys, w, h, stride) = without_interrupts(|| { let s = SCREEN.lock(); (s.phys, s.w, s.h, s.stride.max(s.w)) });
                 if !display || phys == 0 { proc::answer(r.pid, |_| (u64::MAX, None)); continue; }

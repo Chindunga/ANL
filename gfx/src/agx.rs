@@ -6,6 +6,7 @@
 //! This module is not a Vulkan implementation or driver.
 pub mod buffers;
 pub mod colors;
+pub mod compute;
 pub mod pipeline;
 pub mod scene;
 pub mod shader;

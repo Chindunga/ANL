@@ -4708,6 +4708,8 @@ def hardening_smoke():
         for what in ["the stack canary is not the build-time value", "a smashed stack is caught before the function returns",
                      "an indirect call to a function of the wrong type is stopped", "relocated data is read-only after loading"]:
             if not re.search("hardentest: " + re.escape(what) + " ok", text): failures.append(f"hardening: {what}")
+        # Without a GPU: the work programs have for one is done by the processor, in a process of its own just the same.
+        n = q.mark(); q.run("run gputest"); gpu_worker_checks(q, n, "the processor", 300)
         if "stack smashing detected" not in text: failures.append("no stack smashing message")
         if not re.search(r"cfikid \(pid \d+\) was stopped: control-flow integrity violation", text): failures.append("CFI violation not reported by the kernel")
         rows = [{k: int(v, 16) for k, v in re.findall(r"(code|data|stack|heap|mmap|clock) (0x[0-9a-f]+)", l)}
@@ -7393,6 +7395,65 @@ if os.environ.get("ONLY") == "nic-vendors":
     nic_vendor_smoke("virtio-net-pci", r"virtio-net-10(?:00|41)")
     print("NIC VENDORS SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
     sys.exit(1 if failures else 0)
+GPUTEST = ["a shader leaves what the interpreter makes of it", "large buffers go there and come back", "what is not there or does not fit is refused", "broken shaders are refused",
+           "nobody gets more than the limits", "two workers do not see each other", "work without an end is given up"]
+
+def gpu_worker_checks(q, n, where, limit):
+    """What `run gputest`, begun at `n` in the log, has to say; `where` its work must be done."""
+    if not wait_for(r"gputest: (done|no worker)", n, limit): failures.append("gputest: it did not come to its end")
+    text = log()[n:]
+    if not re.search(rf"gputest: computes on {where}, \d+ MiB for buffers", text): failures.append(f"gputest: it did not compute on {where}")
+    for what in GPUTEST:
+        if not re.search("gputest: " + re.escape(what) + " ok", text): failures.append(f"gputest: {what}")
+    for m in re.finditer(r"gputest: (8 runs[^\n]*|endless[^\n]*)", text): print("host: gputest: " + m.group(1).strip())
+    if re.search(r"gpud \(pid \d+\) went on without its program", text): failures.append("gputest: a gpud did not end with its program")
+
+def gpu_vulkan_smoke():
+    """Vulkan for programs: a virtio-gpu whose host takes Vulkan calls (Venus; Mesa's software driver without a GPU). Programs
+    compute on it through workers of their own; a shader without an end, a driver that ends and a device that is reset
+    take the GPU away from the programs that use it, and from nobody else."""
+    root = "target/gpu-root.img"
+    if os.path.exists(root): os.remove(root)
+    q = Qemu("vulkan", BOOT="media", VGA="virtio-venus", DISK=root)
+    m = wait_for(r"drivers: started virtio-gpu for (\S+) Virtio GPU[^\n]* as pid (\d+) \(ring 3")
+    pid = m.group(2) if m else "0"
+    if not wait_for(r"virtio-gpu: Venus: the GPU takes Vulkan calls of programs"): failures.append("vulkan: the driver does not pass on Vulkan calls")
+    wait_for(r"\[ ok \] drivers: pid \d+ offers the GPU for Vulkan: 4 places, 256 KiB for messages and 64 MiB of device memory each")
+    wait_for(r"virtio-gpu: scanout 0 shows resource 2 \(1280x800 B8G8R8X8\), composed by the GPU from resource 1")
+    wait_for("First frame presented")
+    q.home(); time.sleep(1.0)
+    signin(q, "1111")
+    n = q.mark(); q.click(300, 300); wait_for(r"wm: focus Terminal", n)
+    n = q.mark(); q.run("run gputest"); gpu_worker_checks(q, n, "the GPU", 240)
+    text = log()[n:]
+    if not re.search(r"\[ ok \] gpu: the work of pid \d+ is done in gpud \(pid \d+, uid 914, console/memory/messages only, \d+ MiB heap, with a place on the GPU\)", text): failures.append("vulkan: no worker with a place on the GPU")
+    m = re.search(r"gpud: computes on ([^\n]*?) \(Vulkan 1\.\d+\), there in (\d+) ms", text)
+    if m: print(f"host: vulkan: {m.group(1)}, there in {m.group(2)} ms")
+    else: failures.append("vulkan: gpud found no Vulkan device")
+    if "gputest: the next worker computes on the GPU" not in text: failures.append("vulkan: after a shader without an end the GPU was not to be had again")
+    wait_for(r"gpu: slot \d is given back", n, 10)
+    # The desktop went on meanwhile, and still does.
+    q.run("wipe"); time.sleep(1.0); q.shot("vulkan-before"); check_lit("vulkan-before")
+    for i in range(6): q.run(f"echo vulkan-line-{i}", rf"vulkan-line-{i}")
+    time.sleep(1.0); q.shot("vulkan-after"); check_lit("vulkan-after")
+    if open("target/shots/vulkan-before.ppm", "rb").read() == open("target/shots/vulkan-after.ppm", "rb").read(): failures.append("vulkan: nothing typed after the test reached the screen")
+    # A driver that ends takes its workers' work with it. The one that is started in its place takes new workers.
+    q.run("become admin 0000", r"admin")
+    n = q.mark(); q.run("run gputest hold"); wait_for(r"gputest hold: computes on the GPU", n, 30); time.sleep(3)
+    q.run(f"end {pid}", r"ended pid " + pid)
+    if not wait_for(r"gputest hold: lost after [1-9]\d* runs, heard of in \d+ ms ok", n, 30): failures.append("vulkan: a program did not hear that the driver ended")
+    if not wait_for(r"gputest hold: goes on with the GPU ok", n, 60): failures.append("vulkan: the new driver gave no worker a place")
+    wait_for(r"gputest: done", n, 30)
+    # A device that is reset does, too. This one goes on without 3D, so without Vulkan: the next worker uses the processor.
+    n = q.mark(); q.run("run gputest hold"); wait_for(r"gputest hold: computes on the GPU", n, 30); time.sleep(3)
+    q.run("kselftest gpu-stall", r"kselftest: gpu-stall: told the display driver")
+    if not wait_for(r"gputest hold: lost after [1-9]\d* runs, heard of in \d+ ms ok", n, 40): failures.append("vulkan: a program did not hear that the device was reset")
+    if not wait_for(r"gputest hold: goes on with the processor ok", n, 60): failures.append("vulkan: no worker without a GPU after the reset")
+    text = re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log())
+    for bad in ["[fail]", "[deny]", " BAD"]:
+        if bad in text: failures.append(f"{bad.strip()} in the vulkan serial log")
+    q.quit()
+
 def gpu_compose_smoke():
     """GPU composition: virtio-gpu with 3D (virgl, the host's OpenGL; Mesa's software renderer without a GPU). The
     driver composes the screen on the GPU, checks it with a self-test read back pixel for pixel, and the scanouts
@@ -7498,6 +7559,10 @@ def gpu_compose_smoke():
     if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("[fail] in the gpu serial log")
     q.quit()
 
+if os.environ.get("ONLY") == "gpu-vulkan":
+    gpu_vulkan_smoke()
+    print("GPU VULKAN SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
+    sys.exit(1 if failures else 0)
 if os.environ.get("ONLY") == "gpu-compose":
     gpu_compose_smoke()
     print("GPU COMPOSE SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))

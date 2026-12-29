@@ -193,7 +193,8 @@ the saving, not input.
 `userland/src/bin/virtio-gpu.rs`, about 9 KiB once built:
 
 1. Walks the device's virtio PCI capabilities, maps the BAR that holds them,
-   resets the device and accepts `VIRTIO_F_VERSION_1`, plus `VIRTIO_GPU_F_VIRGL` (3D) when offered.
+   resets the device and accepts `VIRTIO_F_VERSION_1`, plus `VIRTIO_GPU_F_VIRGL` (3D) when offered, and with it blob
+   resources and kinds of contexts, for Vulkan.
 2. Sets up control queue 0 (64 entries) in DMA memory, polled.
 3. Reads the display size (`GET_DISPLAY_INFO`), creates a 2D resource in
    B8G8R8X8, attaches the kernel's screen buffer as its backing memory, and
@@ -209,6 +210,9 @@ the saving, not input.
    says so (op 7), and blends a dragged window's layer over each changed rectangle (GRAPHICS.md, stage 3).
 7. The areas of a frame go out together, with one wait for the GPU. A device that is silent for 5 s is reset and set up again,
    then without 3D (GRAPHICS.md, stage 5).
+8. Where the device takes Vulkan calls (capset 4, Venus) and has a window to the host's memory (`hostmem`), it offers four places
+   for programs' GPU workers (`screen` op 12; the kernel checks that the window is a prefetchable BAR of this device) and passes their messages on, with
+   descriptors apart from the display's. It wakes a worker with op 13. See [AGX.md](AGX.md), "Programs compute on the GPU".
 
 On QEMU with `-vga none -device virtio-gpu-pci`, OVMF offers only a "Blt only"
 graphics output with no framebuffer. The kernel then draws the desktop into a
@@ -331,7 +335,7 @@ Real captures: [sign-in](screenshots/qemu-36-virtio-signin.png),
   update service, Windows `.sys` loading, or WDDM/KMDF/UMDF ABI compatibility.
 - Device interrupts wake drivers but do not run driver code (see "Interrupts" below). The AHCI, NVMe and HD Audio
   drivers still poll inside a request; they do not turn their controllers' interrupts on.
-- 2D only: no 3D (virgl or Venus), no hardware cursor, one scanout, fixed
+- Except on virtio-gpu (GRAPHICS.md): 2D only, no 3D, no hardware cursor, one scanout, fixed
   1280x800 (the size the firmware set).
 - Without a VT-d IOMMU a driver's device could still be told to DMA anywhere.
   Signing limits which programs may be drivers, and the kernel limits what

@@ -1,0 +1,93 @@
+//! A program and its GPU worker (`gpud`).
+//!
+//! What a program wants computed by the GPU is done in `gpud`, a ring-3 process with a system-call filter (console, memory and
+//! messages only) under its own account, one for each program that asks. A program gets one with `helper_open` (`HELPER_GPU`):
+//! the handle of a channel to it, and memory that both have mapped, [`BYTES`] long. Where the host offers its GPU the worker
+//! has a Vulkan device of its own there; elsewhere it does the work on the processor. Both take the same shaders (SPIR-V, the
+//! subset in docs/AGX.md), check them in the same way and give the same results. It ends when the program closes the channel.
+//!
+//! The kernel tells the worker with [`MSG_START`] which handle and memory it has. After that the kernel has no part in it.
+//!
+//! One request at a time: the program writes [`Ask`] into the channel, with bytes behind it where that is needed, and gets one
+//! [`Answer`] with the same number. What is larger is in the shared memory. Things are named by the numbers the answers give;
+//! a number is never given twice. Neither side trusts the other: what is in the shared memory is copied before it is looked at.
+
+pub const VERSION: u32 = 1;
+pub const PAGES: u64 = DATA_BYTES as u64 / 4096;
+pub const BYTES: usize = DATA_BYTES;
+pub const DATA_BYTES: usize = 1 << 20;
+/// The longest that goes with a request in the message itself: an entry point's name, or push constants.
+pub const MORE_MAX: usize = 256;
+/// Bindings of a group.
+pub const BINDINGS: usize = 32;
+
+/// Message from the kernel (first byte; then u32 each, little-endian): the shared memory's number, the channel's handle, how much
+/// heap the worker may have (MiB), whether the steps are to be logged (a test image), and the numbers of the worker's box and
+/// window (`abi/gpubox.rs`; 0: there is no GPU, or others have it).
+pub const MSG_START: u8 = 1;
+
+/// Where the work is done: `a` = [`ON_PROCESSOR`] or [`ON_DEVICE`], `b` bytes of buffers are allowed. (The worker looks for a
+/// device when it is first asked something.)
+pub const ABOUT: u32 = 1;
+/// A buffer of `a` bytes, all zero, for `b` = [`UNIFORM`] or [`STORAGE`]. Answer: `a` is its number.
+pub const BUFFER: u32 = 2;
+/// Lets go of the thing `a`. What still needs it keeps it.
+pub const DROP: u32 = 3;
+/// `c` bytes from byte `b` of buffer `a` on: from the shared memory, or into it.
+pub const WRITE: u32 = 4;
+pub const READ: u32 = 5;
+/// A compute pipeline from the SPIR-V module of `a` bytes in the shared memory; behind the request: the entry point's name.
+/// Answer: `a` is its number.
+pub const COMPUTE: u32 = 6;
+/// The buffers for pipeline `a`: `b` times set, binding, buffer (u32 each) in the shared memory. Answer: `a` is its number.
+pub const GROUP: u32 = 7;
+/// Runs the pipeline of group `a` for `b` x `c` x `d` workgroups; behind the request: the push constants. Answered when it is done.
+pub const RUN: u32 = 8;
+
+pub const UNIFORM: u32 = 1;
+pub const STORAGE: u32 = 2;
+pub const ON_PROCESSOR: u32 = 0;
+pub const ON_DEVICE: u32 = 1;
+
+pub const DONE: u32 = 0;
+/// A request that makes no sense: nothing of this number, outside of a buffer.
+pub const WRONG: u32 = 1;
+/// More than a program may have, or the device can do.
+pub const LIMIT: u32 = 2;
+/// The shader is not valid, or uses what is not in the subset: `a` is the word it is about.
+pub const SHADER: u32 = 3;
+/// A buffer is missing or unsuitable at set `a`, binding `b`.
+pub const BINDING: u32 = 4;
+/// The work did not come to its end; it changed nothing.
+pub const ENDLESS: u32 = 5;
+/// The device is gone, with everything on it. Another worker has to be opened.
+pub const LOST: u32 = 6;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Ask { pub op: u32, pub nr: u32, pub a: u32, pub b: u32, pub c: u32, pub d: u32 }
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Answer { pub nr: u32, pub state: u32, pub a: u32, pub b: u32 }
+
+pub const ASK: usize = 24;
+pub const ANSWER: usize = 16;
+impl Ask {
+    pub fn bytes(&self) -> [u8; ASK] { pack([self.op, self.nr, self.a, self.b, self.c, self.d]) }
+    pub fn from(b: &[u8]) -> Option<Ask> { let w = words::<6>(b)?; Some(Ask { op: w[0], nr: w[1], a: w[2], b: w[3], c: w[4], d: w[5] }) }
+}
+impl Answer {
+    pub fn bytes(&self) -> [u8; ANSWER] { pack([self.nr, self.state, self.a, self.b]) }
+    pub fn from(b: &[u8]) -> Option<Answer> { let w = words::<4>(b)?; Some(Answer { nr: w[0], state: w[1], a: w[2], b: w[3] }) }
+}
+fn pack<const W: usize, const N: usize>(w: [u32; W]) -> [u8; N] {
+    let mut b = [0; N];
+    for (to, w) in b.chunks_exact_mut(4).zip(w) { to.copy_from_slice(&w.to_le_bytes()); }
+    b
+}
+pub fn words<const W: usize>(b: &[u8]) -> Option<[u32; W]> {
+    if b.len() < W * 4 { return None; }
+    let mut w = [0; W];
+    for (w, b) in w.iter_mut().zip(b.chunks_exact(4)) { *w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]); }
+    Some(w)
+}

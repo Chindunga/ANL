@@ -355,6 +355,11 @@ pub const MMAP_LIMIT: u64 = USER_BASE + 0x1F_0000_0000;
 const POOL_SIZE: usize = 256;
 const HUGE_BYTES: u64 = 2 << 20;
 const SWAPBIT: u64 = 0x200;
+/// Memory of a device, lent to this program (`shm::Lent::Device`): the kernel does not read or write there, so an address in it
+/// is refused as a buffer of a system call.
+pub const DEVICE: u64 = 0x400;
+/// Where physical addresses end.
+pub const PHYS_END: u64 = 1 << 52;
 /// Set by the CPU in a page-table entry when the page is written.
 const ACCESSED: u64 = 1 << 5;
 const DIRTY: u64 = 1 << 6;
@@ -575,7 +580,7 @@ impl Space {
         let mut t = table(self.root);
         for shift in [39u64, 30, 21, 12] {
             let e = t[((va >> shift) & 511) as usize];
-            if e & P == 0 || e & US == 0 || e & RW == 0 { return None; }
+            if e & P == 0 || e & US == 0 || e & RW == 0 || shift == 12 && e & DEVICE != 0 { return None; }
             if shift == 21 && e & PS != 0 { return Some((e & ADDR & !0x1F_FFFF) | (va & 0x1F_FFFF)); }
             if shift == 12 { return Some((e & ADDR) | (va & 0xFFF)); }
             t = table(e);
@@ -626,7 +631,7 @@ impl Space {
         let mut t = table(self.root);
         for shift in [39u64, 30, 21, 12] {
             let e = t[((va >> shift) & 511) as usize];
-            if e & P == 0 || e & US == 0 { return None; }
+            if e & P == 0 || e & US == 0 || shift == 12 && e & DEVICE != 0 { return None; }
             if shift == 21 && e & PS != 0 { return Some((e & ADDR & !0x1F_FFFF) | (va & 0x1F_FFFF)); }
             if shift == 12 { return Some((e & ADDR) | (va & 0xFFF)); }
             t = table(e);
