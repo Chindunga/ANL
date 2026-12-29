@@ -223,6 +223,19 @@ fn the_1_21_interface() {
     Ui::new(300, 120, Theme::default()).presses(d.presses());
 }
 
+/// What 1.22 added to this crate: windows laid out from the right.
+#[test]
+fn the_1_22_interface() {
+    assert!(appkit::SDK_VERSION >= (1, 22));
+    let mut ui = Ui::new(300, 120, Theme::default());
+    ui.button(1, Rect::new(10, 10, 50, 28), "One");
+    assert_eq!((ui.mirrored(), ui.place(1), ui.press_count()), (false, Some(Rect::new(10, 10, 50, 28)), 0));
+    ui.set_language(&gfx::intl::find("ar").unwrap(), appkit::words::Words::NONE);
+    assert_eq!((ui.mirrored(), ui.place(1), ui.place(2)), (true, Some(Rect::new(240, 10, 50, 28)), None));
+    ui.set_mirrored(1, false);
+    assert_eq!(ui.place(1), ui.widget(1).map(|w| w.rect));
+}
+
 /// What 1.20 added to this crate: an app's texts in other languages.
 #[test]
 fn the_1_20_interface() {

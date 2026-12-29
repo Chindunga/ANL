@@ -76,7 +76,7 @@ impl Ui {
     pub(crate) fn menu_at(&mut self, x: i32, y: i32, out: &mut Vec<Action>) {
         self.close_popup();
         if self.drag.is_some() || self.is_pressed() { return; }
-        let Some(i) = (0..self.widgets.len()).find(|&i| self.live(i) && self.widgets[i].rect.contains(x, y)) else { return };
+        let Some(i) = (0..self.widgets.len()).find(|&i| self.live(i) && self.at(i).contains(x, y)) else { return };
         let Some((_, _, at)) = self.text_under(i, x, y) else { return };
         let id = self.widgets[i].id;
         if self.focus(Some(id)) { out.push(Action::Focused(id)); }
@@ -86,7 +86,7 @@ impl Ui {
     /// The menu of text control `i` at a point, or at its caret with the first item marked.
     pub(crate) fn menu_of_text(&mut self, i: usize, at: Option<(i32, i32)>) {
         if !matches!(self.widgets[i].kind, Kind::TextField { .. } | Kind::TextArea { .. }) { return; }
-        let r = self.widgets[i].rect;
+        let r = self.at(i);
         let from = match at { Some((x, y)) => Rect::new(x, y, 0, 0), None => self.caret_rect(i).unwrap_or(Rect::new(r.x + FIELD_PAD as i32, r.y, 2, self.line_h().min(r.h))) };
         self.open_at(i, 0, from, at.is_none());
     }
@@ -160,10 +160,10 @@ impl Ui {
 
     /// Where menu `k`'s title stands in its bar.
     pub(crate) fn title_rect(&self, i: usize, k: usize) -> Rect {
-        let w = &self.widgets[i];
-        let Kind::MenuBar { menus, .. } = &w.kind else { return Rect::default() };
+        let (Kind::MenuBar { menus, .. }, r) = (&self.widgets[i].kind, self.at(i)) else { return Rect::default() };
         let wide = |t: &str| self.widths.sum(t) as i32 + 20;
-        Rect::new(w.rect.x + menus[..k].iter().map(|m| wide(&m.title)).sum::<i32>(), w.rect.y, wide(&menus[k].title), w.rect.h)
+        let (before, own) = (menus[..k].iter().map(|m| wide(&m.title)).sum::<i32>(), wide(&menus[k].title));
+        Rect::new(if self.flips(i) { r.x + r.w - before - own } else { r.x + before }, r.y, own, r.h)
     }
 
     /// The items that show of what is open, for the screen reader; the one marked has the keyboard.
@@ -192,7 +192,7 @@ impl Ui {
 
     /// Opens menu `menu` of control `i`, or its choices. With `keys` its first item, or the present choice, is marked.
     pub(crate) fn open_popup(&mut self, i: usize, menu: usize, keys: bool) {
-        let from = if matches!(self.widgets[i].kind, Kind::MenuBar { .. }) { self.title_rect(i, menu) } else { self.widgets[i].rect };
+        let from = if matches!(self.widgets[i].kind, Kind::MenuBar { .. }) { self.title_rect(i, menu) } else { self.at(i) };
         self.open_at(i, menu, from, keys);
     }
     fn open_at(&mut self, i: usize, menu: usize, from: Rect, keys: bool) {
@@ -212,7 +212,8 @@ impl Ui {
         let h = rows * row + 2 * EDGE;
         let y = if up { from.y - h } else { from.y + from.h };
         let y = if free { y.min(self.h - h).max(0) } else { y };
-        let rect = Rect::new(from.x.min(self.w - w).max(0), y, w, h);
+        let x = if self.flips(i) { from.x + from.w - w } else { from.x };
+        let rect = Rect::new(x.min(self.w - w).max(0), y, w, h);
         let hot = chosen.or_else(|| if keys { items.iter().position(MenuItem::can) } else { None });
         self.popup = Some(Popup { owner: i, menu, rect, top: 0, hot });
         self.show_hot();
@@ -273,7 +274,7 @@ impl Ui {
             Key::End => self.mark(items.iter().rposition(MenuItem::can)),
             Key::Left | Key::Right => if let Kind::MenuBar { menus, .. } = &self.widgets[owner].kind {
                 let n = menus.len();
-                self.open_popup(owner, if k == Key::Left { (menu + n - 1) % n } else { (menu + 1) % n }, true);
+                self.open_popup(owner, if (k == Key::Left) != self.flips(owner) { (menu + n - 1) % n } else { (menu + 1) % n }, true);
             },
             _ => {}
         }
@@ -340,14 +341,16 @@ impl Ui {
             let c = if hot { pal.on_accent } else if t.enabled { pal.fg } else { pal.dim };
             let (label, key) = t.parts();
             let base = mid + size * 0.36;
-            let left = x + SIDE as f32;
-            if chosen == Some(k) || self.ticked(p.owner, p.menu, k) { cv.line(x + FIELD_PAD + 1.0, mid, x + FIELD_PAD + 4.0, mid + 4.0, 1.8, c, 1.0); cv.line(x + FIELD_PAD + 4.0, mid + 4.0, x + FIELD_PAD + 11.0, mid - 4.0, 1.8, c, 1.0); }
+            let from_right = self.flips(p.owner);
+            let tick = if from_right { x + w - FIELD_PAD - 12.0 } else { x + FIELD_PAD + 1.0 };
+            if chosen == Some(k) || self.ticked(p.owner, p.menu, k) { cv.line(tick, mid, tick + 3.0, mid + 4.0, 1.8, c, 1.0); cv.line(tick + 3.0, mid + 4.0, tick + 10.0, mid - 4.0, 1.8, c, 1.0); }
             let label = fonts.fit(Face::Regular, size, label, w - 2.0 * SIDE as f32 + 14.0, "\u{2026}");
-            fonts.draw(cv, Face::Regular, size, left, base, &label, c, 1.0, 0.0);
-            if !key.is_empty() { fonts.draw_right(cv, Face::Regular, size, x + w - 14.0, base, key, if hot { pal.on_accent } else { pal.dim }, 1.0); }
+            let mut put = |right: bool, at: f32, t: &str, c: gfx::Color| if right { fonts.draw_right(cv, Face::Regular, size, x + w - at, base, t, c, 1.0); } else { fonts.draw(cv, Face::Regular, size, x + at, base, t, c, 1.0, 0.0); };
+            put(from_right, SIDE as f32, &label, c);
+            if !key.is_empty() { put(!from_right, 14.0, key, if hot { pal.on_accent } else { pal.dim }); }
         }
         // More above or below than shows.
-        let mark = |cv: &mut Canvas, my: f32, d: f32| { let mx = x + w - 10.0; cv.line(mx - 3.0, my, mx, my + d, 1.4, pal.dim, 1.0); cv.line(mx, my + d, mx + 3.0, my, 1.4, pal.dim, 1.0); };
+        let mark = |cv: &mut Canvas, my: f32, d: f32| { let mx = if self.flips(p.owner) { x + 10.0 } else { x + w - 10.0 }; cv.line(mx - 3.0, my, mx, my + d, 1.4, pal.dim, 1.0); cv.line(mx, my + d, mx + 3.0, my, 1.4, pal.dim, 1.0); };
         if p.top > 0 { mark(cv, y + 7.0, -3.0); }
         if p.top + rows < items.len() { mark(cv, y + h - 7.0, 3.0); }
     }

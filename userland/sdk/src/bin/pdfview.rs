@@ -504,7 +504,7 @@ impl Viewer {
     fn press_page(&self) -> usize { self.view.as_ref().and_then(|v| v.hit(self.press.1, self.press.2, true)).map_or(0, |h| h.0) }
 
     fn pointer(&mut self, cx: &mut Cx, x: i32, y: i32, phase: Phase, buttons: u8) {
-        let a = self.area(cx.ui);
+        let a = cx.ui.place(PAGE).unwrap_or(self.area(cx.ui));
         let (px, py) = (x - a.x, y - a.y);
         self.pointer = (px, py);
         match phase {
@@ -517,7 +517,8 @@ impl Viewer {
                     return;
                 }
                 let now = uptime_ms();
-                let twice = now.saturating_sub(self.press.0) < AGAIN_MS && (px - self.press.1).abs() < 5 && (py - self.press.2).abs() < 5;
+                // The system counts presses; before ABI 1.44 it did not.
+                let twice = match cx.ui.press_count() { 0 => now.saturating_sub(self.press.0) < AGAIN_MS && (px - self.press.1).abs() < 5 && (py - self.press.2).abs() < 5, n => n == 2 };
                 self.press = (now, px, py);
                 let Some((page, i)) = self.letter(px, py) else { self.held = Held::Nothing; return self.choose(cx.ui, None) };
                 self.anchor = i;
@@ -629,9 +630,10 @@ impl App for Viewer {
         ui.list(CONTENTS, none, Vec::new());
         ui.set_caption(CONTENTS, ui.tr("Contents"));
         ui.text_field(FIND, none, ui.tr("Find in this document"));
-        ui.button(FIND_BEFORE, none, "<");
+        let (back, on) = if ui.mirrored() { (">", "<") } else { ("<", ">") };
+        ui.button(FIND_BEFORE, none, back);
         ui.set_about(FIND_BEFORE, ui.tr("Previous place"));
-        ui.button(FIND_NEXT, none, ">");
+        ui.button(FIND_NEXT, none, on);
         ui.set_about(FIND_NEXT, ui.tr("Next place"));
         ui.button(FIND_DONE, none, ui.tr("Done"));
         ui.label(COUNT, none, "");

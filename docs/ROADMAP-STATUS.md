@@ -1356,7 +1356,7 @@ The QEMU suite locks and signs in again. It checks:
 - that Ctrl+U 2 0 A C Space types €.
 
 Not yet:
-- mirroring the window layout for right-to-left locales;
+- mirroring the desktop's own windows and menus for right-to-left locales (the windows of programs are mirrored);
 - speech or braille output (the reader writes captions and a `reader:` stream);
 - CJK and Indic fonts, and conversion input methods.
 

@@ -165,6 +165,8 @@ impl App for Calculator {
                 _ => {
                     let (sign, name) = PAD[(id - KEYS) as usize];
                     ui.button(id, r, &written(ui, sign));
+                    // Digits stand the same way round in every language.
+                    ui.set_mirrored(id, false);
                     ui.set_about(id, ui.tr(name));
                 }
             }

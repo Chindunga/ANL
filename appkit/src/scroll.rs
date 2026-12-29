@@ -20,7 +20,7 @@ impl Ui {
     pub(crate) fn wheel(&mut self, x: i32, y: i32, by: i32) {
         let by = by.clamp(-100, 100) as isize * 3;
         if self.popup.is_some() { return self.scroll_popup(by); }
-        let at = (0..self.widgets.len()).rev().find(|&i| self.live(i) && self.widgets[i].rect.contains(x, y));
+        let at = (0..self.widgets.len()).rev().find(|&i| self.live(i) && self.at(i).contains(x, y));
         if let Some(id) = at.map(|i| self.widgets[i].id) { self.scroll(id, by); }
     }
 
@@ -36,8 +36,8 @@ impl Ui {
     /// The bar's track and its handle, if there is anything to scroll.
     pub(crate) fn bar(&self, i: usize) -> Option<(Rect, Rect)> {
         let (total, rows, top) = self.extent(i).filter(|e| e.0 > e.1)?;
-        let r = self.widgets[i].rect;
-        let track = Rect::new(r.x + r.w - BAR_W + 3, r.y + 4, BAR_W - 6, (r.h - 8).max(1));
+        let r = self.at(i);
+        let track = Rect::new(if self.flips(i) { r.x + 3 } else { r.x + r.w - BAR_W + 3 }, r.y + 4, BAR_W - 6, (r.h - 8).max(1));
         let h = ((track.h as i64 * rows as i64 / total as i64) as i32).max(HANDLE_MIN).min(track.h);
         let free = (track.h - h) as i64;
         // The control may just have been given less to show: `top` counts no further than the end.
@@ -48,7 +48,7 @@ impl Ui {
     /// A press on control `i`: true if it was on the scroll bar. The handle is taken; beside it a page is moved.
     pub(crate) fn press_bar(&mut self, i: usize, x: i32, y: i32) -> bool {
         let Some((track, handle)) = self.bar(i) else { return false };
-        if x < track.x - 3 { return false; }
+        if x < track.x - 3 || x >= track.x + track.w + 3 { return false; }
         if y >= handle.y && y < handle.y + handle.h { self.drag = Some((i, y - handle.y)); self.touch(i); return true; }
         if let Some((_, rows, top)) = self.extent(i) { self.scroll_to(i, if y < handle.y { top.saturating_sub(rows) } else { top + rows }); }
         true

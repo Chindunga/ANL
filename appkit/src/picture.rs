@@ -1,6 +1,6 @@
 //! Pictures: pixels the app supplies, made smaller to fit.
 use crate::theme::Palette;
-use crate::ui::{Kind, Rect, Ui, Widget, WidgetId};
+use crate::ui::{Kind, Rect, Ui, WidgetId};
 use alloc::vec::Vec;
 use gfx::canvas::Canvas;
 use gfx::text::{Face, Fonts};
@@ -52,11 +52,10 @@ impl Ui {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw(cv: &mut Canvas, fonts: &mut Fonts, at: &Widget, px: &[u32], w: usize, h: usize, size: f32, pal: &Palette) {
-    let r = at.rect;
+pub(crate) fn draw(cv: &mut Canvas, fonts: &mut Fonts, r: Rect, about: &str, px: &[u32], w: usize, h: usize, size: f32, pal: &Palette) {
     if px.is_empty() {
         cv.stroke_rrect(r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0, 1.0, pal.border, 1.0);
-        let t = fonts.fit(Face::Regular, size, &at.text, r.w as f32 - 12.0, "\u{2026}");
+        let t = fonts.fit(Face::Regular, size, about, r.w as f32 - 12.0, "\u{2026}");
         fonts.draw_centered(cv, Face::Regular, size, r.x as f32 + r.w as f32 * 0.5, r.y as f32 + r.h as f32 * 0.5 + size * 0.36, &t, pal.dim, 1.0);
         return;
     }

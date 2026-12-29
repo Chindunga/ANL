@@ -2,7 +2,7 @@
 //! is selected is between the caret and [`Ui`]'s anchor, in the text control that has the keyboard: there is only one.
 use crate::area;
 use crate::event::{Key, Way};
-use crate::ui::{byte_at, Action, Kind, Ui, WidgetId, AREA_PAD, AREA_TOP, FIELD_PAD};
+use crate::ui::{byte_at, Action, Kind, Ui, WidgetId, AREA_TOP, FIELD_PAD};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -337,11 +337,11 @@ impl Ui {
 
     /// The line of a text control under (x, y), how far into it that is, and the byte nearest to it.
     pub(crate) fn text_under(&self, i: usize, x: i32, y: i32) -> Option<(usize, f32, usize)> {
-        let r = self.widgets[i].rect;
+        let r = self.at(i);
         let (text, _) = text_of(&self.widgets[i].kind)?;
         let ls = self.text_lines(i);
         let (l, x) = match &self.widgets[i].kind {
-            Kind::TextArea { top, .. } => (((*top as i32).saturating_add((y - r.y - AREA_TOP).div_euclid(self.line_h()))).clamp(0, ls.len() as i32 - 1) as usize, (x - r.x - AREA_PAD) as f32),
+            Kind::TextArea { top, .. } => (((*top as i32).saturating_add((y - r.y - AREA_TOP).div_euclid(self.line_h()))).clamp(0, ls.len() as i32 - 1) as usize, (x - self.area_left(i)) as f32),
             _ => (0, (x - r.x) as f32 - FIELD_PAD),
         };
         Some((l, x - self.row(i, ls[l]).1, self.nearest(i, text, &ls, l, x)))

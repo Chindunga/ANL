@@ -56,7 +56,7 @@ impl Ui {
 
     /// The text that can be typed in at (x, y), and the byte of it nearest to there.
     fn place_at(&self, x: i32, y: i32) -> Option<(usize, usize)> {
-        let i = (0..self.widgets.len()).find(|&i| self.live(i) && self.widgets[i].rect.contains(x, y))?;
+        let i = (0..self.widgets.len()).find(|&i| self.live(i) && self.at(i).contains(x, y))?;
         if self.popup.is_some() || !self.widgets[i].focusable() { return None; }
         self.fitting(i, "")?;
         Some((i, self.text_under(i, x, y)?.2))

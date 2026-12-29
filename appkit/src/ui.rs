@@ -168,6 +168,8 @@ pub struct Ui {
     pub(crate) bar: bool,
     /// The person's language, and what the app has in it.
     pub(crate) lang: (gfx::intl::Locale, crate::words::Words),
+    /// Controls that keep their side in languages written from the right.
+    fixed: Vec<WidgetId>,
 }
 
 /// Presses this close in time and place are a double or a triple click.
@@ -178,7 +180,7 @@ const AHEAD_MS: u64 = 1000;
 
 impl Ui {
     pub fn new(w: u32, h: u32, theme: Theme) -> Ui {
-        let mut u = Ui { lang: (gfx::intl::LOCALES[1], crate::words::Words::NONE), widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), rows: Default::default(), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), secrets: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), counted: 0, ahead: (String::new(), 0), taken: (0, 0), drags: Default::default(), bar: false };
+        let mut u = Ui { lang: (gfx::intl::LOCALES[1], crate::words::Words::NONE), fixed: Vec::new(), widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), rows: Default::default(), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), secrets: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), counted: 0, ahead: (String::new(), 0), taken: (0, 0), drags: Default::default(), bar: false };
         u.invalidate_all();
         u
     }
@@ -186,7 +188,7 @@ impl Ui {
     pub(crate) fn add(&mut self, id: WidgetId, kind: Kind, rect: Rect, text: &str) -> WidgetId {
         debug_assert!(self.idx(id).is_none(), "widget ids are unique");
         self.widgets.push(Widget { id, kind, rect, text: String::from(text), enabled: true });
-        self.damage.push(rect.grow(3));
+        self.touch(self.widgets.len() - 1);
         id
     }
     pub fn label(&mut self, id: WidgetId, r: Rect, text: &str) -> WidgetId { self.add(id, Kind::Label, r, text) }
@@ -205,12 +207,37 @@ impl Ui {
     pub fn text_view(&mut self, id: WidgetId, r: Rect, text: &str) -> WidgetId { self.add(id, Kind::TextArea { text: String::from(text), caret: 0, top: 0, editable: false }, r, "") }
 
     /// Removes every control (for a new screen in the same window).
-    pub fn clear(&mut self) { self.widgets.clear(); self.drags.forget(); self.history.clear(); self.hidden.clear(); self.found = None; self.about.clear(); self.tabs.clear(); self.secrets.clear(); self.focus = None; self.anchor = None; self.pressed = None; self.drag = None; self.popup = None; self.invalidate_all(); }
+    pub fn clear(&mut self) { self.widgets.clear(); self.drags.forget(); self.history.clear(); self.hidden.clear(); self.found = None; self.about.clear(); self.tabs.clear(); self.secrets.clear(); self.fixed.clear(); self.focus = None; self.anchor = None; self.pressed = None; self.drag = None; self.popup = None; self.invalidate_all(); }
 
     pub(crate) fn idx(&self, id: WidgetId) -> Option<usize> { self.widgets.iter().position(|w| w.id == id) }
     pub fn widget(&self, id: WidgetId) -> Option<&Widget> { self.idx(id).map(|i| &self.widgets[i]) }
     pub fn widgets(&self) -> &[Widget] { &self.widgets }
-    pub(crate) fn touch(&mut self, i: usize) { let r = self.widgets[i].rect.grow(3); self.damage.push(r); }
+    pub(crate) fn touch(&mut self, i: usize) { let r = self.at(i).grow(3); self.damage.push(r); }
+
+    /// Whether the window is laid out from the right, as for a person whose language is written that way (1.22). An app puts its
+    /// controls where they go in a window that is read from the left; each then stands as far from the right edge as it was put
+    /// from the left one, with what is in it turned round as well.
+    pub fn mirrored(&self) -> bool { self.lang.0.rtl }
+    /// Whether a control changes sides in a mirrored window (1.22); at the start every one does. The digits of a keypad and the
+    /// buttons of a player keep theirs in every language.
+    pub fn set_mirrored(&mut self, id: WidgetId, on: bool) {
+        let Some(i) = self.idx(id).filter(|_| self.fixed.contains(&id) == on) else { return };
+        self.touch(i);
+        if on { self.fixed.retain(|f| *f != id); } else { self.fixed.push(id); }
+        self.touch(i);
+        self.close_popup();
+    }
+    /// Where a control stands in the window (1.22), as pointer events count. Not what the app gave ([`Widget::rect`]) in a mirrored
+    /// window.
+    pub fn place(&self, id: WidgetId) -> Option<Rect> { self.idx(id).map(|i| self.at(i)) }
+    /// Whether what is in control `i` runs from the right.
+    pub(crate) fn flips(&self, i: usize) -> bool { self.lang.0.rtl && !self.fixed.contains(&self.widgets[i].id) }
+    pub(crate) fn at(&self, i: usize) -> Rect {
+        let r = self.widgets[i].rect;
+        if self.flips(i) { Rect::new(self.w - r.x - r.w, r.y, r.w, r.h) } else { r }
+    }
+    /// Where the text of an area begins: past its scroll bar where that is on the left.
+    pub(crate) fn area_left(&self, i: usize) -> i32 { self.at(i).x + if self.flips(i) { scroll::BAR_W + 2 } else { AREA_PAD } }
     pub fn invalidate_all(&mut self) { self.damage.clear(); self.damage.push(Rect::new(0, 0, self.w, self.h)); }
     pub fn size(&self) -> (u32, u32) { (self.w as u32, self.h as u32) }
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -410,6 +437,8 @@ impl Ui {
         let rows = (self.widgets[i].rect.h / self.row_h()).max(1) as usize;
         let mut changed = true;
         if matches!(self.widgets[i].kind, Kind::TextField { .. } | Kind::TextArea { .. }) { if self.text_key(i, k, out) { self.touch(i); } return; }
+        // Menus stand side by side, from the right in a mirrored window.
+        let k = match (&self.widgets[i].kind, k) { (Kind::MenuBar { .. }, Key::Left) if self.flips(i) => Key::Right, (Kind::MenuBar { .. }, Key::Right) if self.flips(i) => Key::Left, _ => k };
         match &mut self.widgets[i].kind {
             Kind::Button => match k {
                 Key::Enter | Key::Char(' ') => out.push(Action::Pressed(id)),
@@ -538,6 +567,9 @@ impl Ui {
     /// How often in a row the button was pressed where the next press is, as the system counted ([`Decoder::presses`](crate::event::Decoder::presses));
     /// 0: the `Ui` counts itself, by [`time`](Self::time). The SDK's runner says so before each event (1.21).
     pub fn presses(&mut self, n: u8) { self.counted = n.min(3); }
+    /// That number, for an app that counts presses on what it draws itself (1.22): valid while it handles the press; 0 if the
+    /// system does not say.
+    pub fn press_count(&self) -> u8 { self.counted }
 
     /// How often in a row the button is pressed here: 1, 2, 3, then from 1 again.
     fn count_press(&mut self, x: i32, y: i32) {
@@ -551,7 +583,7 @@ impl Ui {
         if phase == Phase::Down { self.count_press(x, y); }
         if self.popup.is_some() && self.popup_pointer(x, y, phase, out) { return; }
         if self.drag.is_some() { return self.drag_to(y, phase); }
-        let hit = (0..self.widgets.len()).find(|&i| self.live(i) && self.widgets[i].rect.contains(x, y));
+        let hit = (0..self.widgets.len()).find(|&i| self.live(i) && self.at(i).contains(x, y));
         match phase {
             Phase::Down => {
                 let Some(i) = hit else { return };
@@ -564,7 +596,7 @@ impl Ui {
                 if held || self.press_bar(i, x, y) { return; }
                 if matches!(self.widgets[i].kind, Kind::Choice { .. }) { return self.press_popup_owner(i, x); }
                 self.pressed = Some(i);
-                let r = self.widgets[i].rect;
+                let r = self.at(i);
                 let row_h = self.row_h();
                 match &mut self.widgets[i].kind {
                     Kind::List { items, selected, top } => {
@@ -616,7 +648,7 @@ impl Ui {
             cv.set_clip(Some((r.x as usize, r.y as usize, (r.x + r.w) as usize, (r.y + r.h) as usize)));
             cv.fill_rect(r.x, r.y, r.w, r.h, pal.bg, 1.0);
             for i in 0..self.widgets.len() {
-                if self.widgets[i].rect.grow(3).intersects(r) && self.visible(self.widgets[i].id) { self.draw_widget(i, cv, fonts); }
+                if self.at(i).grow(3).intersects(r) && self.visible(self.widgets[i].id) { self.draw_widget(i, cv, fonts); }
             }
             if self.popup.as_ref().is_some_and(|p| p.area().intersects(r)) { self.draw_popup(cv, fonts); }
         }
@@ -681,7 +713,12 @@ impl Ui {
         let w = &self.widgets[i];
         let pal = self.theme.palette();
         let size = self.theme.px(TEXT);
-        let (x, y, ww, hh) = (w.rect.x as f32, w.rect.y as f32, w.rect.w as f32, w.rect.h as f32);
+        let (at, flips) = (self.at(i), self.flips(i));
+        let (x, y, ww, hh) = (at.x as f32, at.y as f32, at.w as f32, at.h as f32);
+        // A line of text between `l` and `r`, from the side the window is read from.
+        let line = |cv: &mut Canvas, fonts: &mut Fonts, (l, r): (f32, f32), base: f32, s: &str, c: gfx::Color| {
+            if flips { fonts.draw_right(cv, Face::Regular, size, r, base, s, c, 1.0); } else { fonts.draw(cv, Face::Regular, size, l, base, s, c, 1.0, 0.0); }
+        };
         let focused = self.focus == Some(i);
         let pressed = self.pressed == Some(i);
         let fg = if w.enabled { pal.fg } else { pal.dim };
@@ -692,7 +729,7 @@ impl Ui {
             // No text runs out of its control: what is outside would stay when the text changes.
             Kind::Label => {
                 let t = fonts.fit(Face::Regular, size, &w.text, ww, "\u{2026}");
-                fonts.draw(cv, Face::Regular, size, x, mid, &t, fg, 1.0, 0.0);
+                line(cv, fonts, (x, x + ww), mid, &t, fg);
             }
             Kind::Button => {
                 let bg = if pressed { pal.accent } else { pal.field };
@@ -703,22 +740,22 @@ impl Ui {
             }
             Kind::CheckBox { checked } => {
                 let b = self.theme.px(18.0);
-                let by = y + (hh - b) * 0.5;
-                cv.fill_rrect(x, by, b, b, 4.0, if *checked { pal.accent } else { pal.field }, 1.0);
-                cv.stroke_rrect(x, by, b, b, 4.0, 1.0, pal.border, 1.0);
+                let (bx, by) = (if flips { x + ww - b } else { x }, y + (hh - b) * 0.5);
+                cv.fill_rrect(bx, by, b, b, 4.0, if *checked { pal.accent } else { pal.field }, 1.0);
+                cv.stroke_rrect(bx, by, b, b, 4.0, 1.0, pal.border, 1.0);
                 if *checked {
-                    cv.line(x + b * 0.22, by + b * 0.52, x + b * 0.42, by + b * 0.72, 2.0, pal.on_accent, 1.0);
-                    cv.line(x + b * 0.42, by + b * 0.72, x + b * 0.78, by + b * 0.3, 2.0, pal.on_accent, 1.0);
+                    cv.line(bx + b * 0.22, by + b * 0.52, bx + b * 0.42, by + b * 0.72, 2.0, pal.on_accent, 1.0);
+                    cv.line(bx + b * 0.42, by + b * 0.72, bx + b * 0.78, by + b * 0.3, 2.0, pal.on_accent, 1.0);
                 }
                 let t = fonts.fit(Face::Regular, size, &w.text, ww - b - 8.0, "\u{2026}");
-                fonts.draw(cv, Face::Regular, size, x + b + 8.0, mid, &t, fg, 1.0, 0.0);
+                line(cv, fonts, (x + b + 8.0, x + ww - b - 8.0), mid, &t, fg);
             }
             Kind::TextField { text, caret } => {
                 cv.fill_rrect(x, y, ww, hh, 6.0, pal.field, 1.0);
                 cv.stroke_rrect(x, y, ww, hh, 6.0, 1.0, if focused { pal.accent } else { pal.border }, 1.0);
                 let (cx0, cy0, cx1, cy1) = cv.clip();
-                let inner = (w.rect.x + 4).max(cx0 as i32) as usize;
-                let inner_r = ((w.rect.x + w.rect.w - 4) as usize).min(cx1);
+                let inner = (at.x + 4).max(cx0 as i32) as usize;
+                let inner_r = ((at.x + at.w - 4).max(0) as usize).min(cx1);
                 cv.set_clip(Some((inner, cy0, inner_r.max(inner), cy1)));
                 let tall = ((y + 5.0) as i32, (hh - 10.0) as i32);
                 // The text scrolls so that the caret stays in view.
@@ -735,14 +772,15 @@ impl Ui {
                 cv.fill_rrect(x, y, ww, hh, 6.0, pal.field, 1.0);
                 cv.stroke_rrect(x, y, ww, hh, 6.0, 1.0, pal.border, 1.0);
                 let row_h = self.row_h();
-                let rows = (w.rect.h / row_h).max(1) as usize;
-                let right = if items.len() > rows { scroll::BAR_W } else { 0 };
+                let rows = (at.h / row_h).max(1) as usize;
+                let bar = if items.len() > rows { scroll::BAR_W } else { 0 };
+                let (left, right) = if flips { (bar, 0) } else { (0, bar) };
                 for (k, item) in items.iter().enumerate().skip(*top).take(rows) {
                     let ry = y + ((k - top) as i32 * row_h) as f32;
                     let sel = *selected == Some(k);
-                    if sel { cv.fill_rect(w.rect.x + 2, ry as i32 + 1, w.rect.w - 4 - right, row_h - 2, pal.accent, if focused { 1.0 } else { 0.45 }); }
-                    let t = fonts.fit(Face::Regular, size, item, ww - 14.0 - right as f32, "\u{2026}");
-                    fonts.draw(cv, Face::Regular, size, x + 8.0, ry + row_h as f32 * 0.5 + size * 0.36, &t, if sel { pal.on_accent } else { fg }, 1.0, 0.0);
+                    if sel { cv.fill_rect(at.x + 2 + left, ry as i32 + 1, at.w - 4 - bar, row_h - 2, pal.accent, if focused { 1.0 } else { 0.45 }); }
+                    let t = fonts.fit(Face::Regular, size, item, ww - 14.0 - bar as f32, "\u{2026}");
+                    line(cv, fonts, (x + 8.0 + left as f32, x + ww - 8.0 - right as f32), ry + row_h as f32 * 0.5 + size * 0.36, &t, if sel { pal.on_accent } else { fg });
                 }
                 self.draw_bar(i, cv);
             }
@@ -752,11 +790,11 @@ impl Ui {
                 let (max, rows) = self.area_shape(i);
                 let line_h = self.line_h();
                 let ls = area::lines(text, max, &self.widths);
-                let clip = narrow(cv, w.rect.x + 4, w.rect.x + w.rect.w - scroll::BAR_W);
+                let clip = if flips { narrow(cv, at.x + scroll::BAR_W, at.x + at.w - 4) } else { narrow(cv, at.x + 4, at.x + at.w - scroll::BAR_W) };
                 let base = |k: usize| y + (AREA_TOP + (k - top) as i32 * line_h) as f32 + line_h as f32 * 0.5 + size * 0.36;
-                let left = x + AREA_PAD as f32;
+                let left = self.area_left(i) as f32;
                 if text.is_empty() && !focused { hint(cv, fonts, size, (left, left + max), base(*top), &w.text, pal.dim); }
-                let place = |k: usize| w.rect.y + AREA_TOP + (k - top) as i32 * line_h;
+                let place = |k: usize| at.y + AREA_TOP + (k - top) as i32 * line_h;
                 for (k, l) in ls.iter().enumerate().skip(*top).take(rows) { self.draw_row(i, *l, cv, fonts, left, base(k), (place(k), line_h), fg); }
                 let mut bar = |at: usize, c: gfx::Color| {
                     let l = area::line_of(&ls, at);
@@ -769,14 +807,14 @@ impl Ui {
                 cv.set_clip(Some(clip));
                 self.draw_bar(i, cv);
             }
-            Kind::Image { px, w: pw, h: ph } => crate::picture::draw(cv, fonts, w, px, *pw, *ph, size, &pal),
+            Kind::Image { px, w: pw, h: ph } => crate::picture::draw(cv, fonts, at, &w.text, px, *pw, *ph, size, &pal),
             Kind::MenuBar { outside: true, .. } => {}
-            Kind::MenuBar { menus, at, .. } => {
+            Kind::MenuBar { menus, at: now, .. } => {
                 let open = self.popup.as_ref().filter(|p| p.owner == i).map(|p| p.menu);
                 for (k, m) in menus.iter().enumerate() {
                     let r = self.title_rect(i, k);
                     let on = open == Some(k);
-                    if on || (focused && *at == k) { cv.fill_rrect(r.x as f32, r.y as f32, r.w as f32, r.h as f32, 5.0, if on { pal.accent } else { pal.border }, 1.0); }
+                    if on || (focused && *now == k) { cv.fill_rrect(r.x as f32, r.y as f32, r.w as f32, r.h as f32, 5.0, if on { pal.accent } else { pal.border }, 1.0); }
                     fonts.draw_centered(cv, Face::Regular, size, r.x as f32 + r.w as f32 * 0.5, mid, &m.title, if on { pal.on_accent } else { fg }, 1.0);
                 }
             }
@@ -785,8 +823,8 @@ impl Ui {
                 cv.stroke_rrect(x, y, ww, hh, 6.0, 1.0, if focused { pal.accent } else { pal.border }, 1.0);
                 let (t, c) = match selected.and_then(|s| items.get(s)) { Some(t) => (t, fg), None => (&w.text, pal.dim) };
                 let t = fonts.fit(Face::Regular, size, t, ww - 36.0, "\u{2026}");
-                fonts.draw(cv, Face::Regular, size, x + FIELD_PAD, mid, &t, c, 1.0, 0.0);
-                let (ax, ay) = (x + ww - 16.0, y + hh * 0.5);
+                line(cv, fonts, (x + FIELD_PAD, x + ww - FIELD_PAD), mid, &t, c);
+                let (ax, ay) = (if flips { x + 16.0 } else { x + ww - 16.0 }, y + hh * 0.5);
                 cv.line(ax - 4.0, ay - 2.0, ax, ay + 2.0, 1.6, fg, 1.0);
                 cv.line(ax, ay + 2.0, ax + 4.0, ay - 2.0, 1.6, fg, 1.0);
             }
@@ -901,7 +939,110 @@ pub(crate) mod tests {
         u.select_text(1, end, end);
         assert_eq!(at(&u).x, left);
         u.set_language(&gfx::intl::find("ar").unwrap(), crate::words::Words::NONE);
-        assert!((at(&u).x - right).abs() <= 1);
+        // The room for text ends as far from the right edge then as it began from the left one.
+        assert!((at(&u).x - (400 - left)).abs() <= 1, "{:?}", at(&u));
+    }
+
+    /// Every kind of control in one window, each in its own place, with no text in it that is drawn from one side.
+    fn one_of_each(lang: &str, texts: bool) -> Ui {
+        let t = |s: &'static str| if texts { s } else { "" };
+        let mut u = Ui::new(400, 300, Theme::default());
+        u.set_language(&gfx::intl::find(lang).unwrap(), crate::words::Words::NONE);
+        u.menu_bar(1, Rect::new(4, 2, 300, 26), vec![Menu::new(t("File"), &["Open\tCtrl+O", "Close"]), Menu::new(t("View"), &["Larger", "-", "Smaller"]), Menu::new(t("Help"), &["About"])]);
+        u.button(2, Rect::new(10, 34, 90, 28), t("Save"));
+        u.check_box(3, Rect::new(110, 34, 150, 28), t("Dark"), false);
+        u.list(4, Rect::new(10, 70, 160, 3 * ROW_H), (0..9).map(|k| if texts { alloc::format!("Row {k}") } else { String::new() }).collect());
+        u.text_area(5, Rect::new(180, 70, 210, 80), "");
+        u.set_text(5, &(0..12).map(|k| if texts { alloc::format!("line {k}\n") } else { String::from("\n") }).collect::<String>());
+        u.choice(6, Rect::new(10, 160, 160, 28), vec![String::from(t("One")), String::from(t("Two"))], Some(1), "");
+        u.label(7, Rect::new(10, 200, 160, 20), t("Ready"));
+        u.text_field(8, Rect::new(180, 160, 120, 28), "");
+        u.button(9, Rect::new(10, 230, 60, 28), t("7"));
+        u.button(10, Rect::new(74, 230, 60, 28), t("8"));
+        for id in [9, 10] { u.set_mirrored(id, false); }
+        u.select(4, Some(1));
+        u.set_enabled(5, true);
+        u
+    }
+
+    /// In a language written from the right the window is its own mirror image, but for the controls that keep their side.
+    #[test]
+    fn a_window_from_the_right() {
+        let (mut f, mut one, mut two) = (all_fonts(), Canvas::new(400, 300, 0), Canvas::new(400, 300, 0));
+        let (mut l, mut r) = (one_of_each("en-GB", false), one_of_each("he", false));
+        assert!(!l.mirrored() && r.mirrored());
+        l.draw(&mut one, &mut f, 8);
+        r.draw(&mut two, &mut f, 8);
+        let near = |a: u32, b: u32| (0..3).all(|k| ((a >> (8 * k)) & 255).abs_diff((b >> (8 * k)) & 255) <= 24);
+        for y in 0..300 {
+            for x in 0..400 {
+                // The two buttons that stay stand where they are put, and what would mirror them is empty.
+                let stays = (225..265).contains(&y);
+                let (a, b) = (one.px[y * 400 + x], two.px[y * 400 + if stays { x } else { 399 - x }]);
+                assert!(near(a, b), "{x},{y}: {a:06x} and {b:06x}");
+            }
+        }
+        for w in 0..10 {
+            let (a, b) = (l.place(w + 1).unwrap(), r.place(w + 1).unwrap());
+            assert_eq!((b.y, b.w, b.h, b.x), (a.y, a.w, a.h, if w + 1 >= 9 { a.x } else { 400 - a.x - a.w }), "{}", w + 1);
+            assert_eq!(r.widget(w + 1).unwrap().rect, a, "what the app gave");
+        }
+        // Moved, enlarged and hidden, a control is where it belongs and nothing is left of it where it was.
+        for u in [&mut l, &mut r] { u.set_rect(2, Rect::new(30, 34, 60, 28)); u.set_visible(6, false); u.scroll(4, 3); u.set_mirrored(8, false); u.set_mirrored(8, true); }
+        l.draw(&mut one, &mut f, 8);
+        r.draw(&mut two, &mut f, 8);
+        assert!((0..225).all(|y| (0..400).all(|x| near(one.px[y * 400 + x], two.px[y * 400 + 399 - x]))));
+        let whole = two.px.clone();
+        r.invalidate_all();
+        r.draw(&mut two, &mut f, 8);
+        assert!(whole == two.px, "drawn in parts");
+    }
+
+    #[test]
+    fn a_window_from_the_right_is_used_from_there() {
+        let (mut f, mut cv) = (all_fonts(), Canvas::new(400, 300, 0));
+        let mut u = one_of_each("ar", true);
+        u.draw(&mut cv, &mut f, 8);
+        // A button is pressed where it shows, and not where the app put it.
+        assert_eq!(click(&mut u, 400 - 55, 48).last(), Some(&Action::Pressed(2)));
+        assert!(!click(&mut u, 55, 48).contains(&Action::Pressed(2)));
+        assert_eq!(click(&mut u, 100, 244).last(), Some(&Action::Pressed(10)));
+        // The scroll bar of a list is on its left: a press at its end goes on a page, one on the other side takes a row.
+        assert!(click(&mut u, 230 + 6, 70 + 60).is_empty() || u.selected(4) == Some(1));
+        assert_eq!(u.extent(3).unwrap().2, 3);
+        assert_eq!(click(&mut u, 390 - 6, 70 + 5).last(), Some(&Action::Selected(4, 3)));
+        // A press in a text puts the caret there, right of its scroll bar.
+        click(&mut u, 13 + 60, 70 + 10);
+        let c = u.caret_rect(4).unwrap();
+        assert!(c.x > 10 + 12, "{c:?}");
+        for k in 0..u.text(5).chars().count().min(40) {
+            u.select_text(5, k, k);
+            let r = u.caret_rect(4).unwrap();
+            click(&mut u, r.x, r.y + 5);
+            assert_eq!(u.caret_rect(4), Some(r), "place {k}");
+        }
+        // What the screen reader is told has the same places.
+        let tree = u.access();
+        let of = |name: &str| tree.iter().find(|n| n.name == name).unwrap_or_else(|| panic!("{name}")).bounds;
+        assert_eq!((of("Save").x, of("Save").w), (300.0, 90.0));
+        assert_eq!(of("7").x, 10.0);
+        // The menus run from the right, open under the right end of their titles, and Left goes on to the next one.
+        let (file, view) = (u.title_rect(0, 0), u.title_rect(0, 1));
+        assert!(file.x + file.w == 396 && view.x + view.w == file.x);
+        click(&mut u, view.x + 5, 10);
+        let p = u.popup.as_ref().map(|p| p.area()).unwrap();
+        // (Its shadow goes a little further to both sides.)
+        assert_eq!(p.x + p.w - 10, view.x + view.w);
+        u.event(&Event::Key(Key::Left));
+        assert_eq!(u.popup.as_ref().unwrap().menu, 2);
+        for _ in 0..2 { u.event(&Event::Key(Key::Right)); }
+        assert_eq!(u.popup.as_ref().unwrap().menu, 0);
+        u.draw(&mut cv, &mut f, 8);
+        u.event(&Event::Key(Key::Down));
+        assert_eq!(u.event(&Event::Key(Key::Enter)), [Action::Menu(1, 0, 1)]);
+        // Shown larger, the window keeps its controls at the right.
+        u.resize(500, 300);
+        assert_eq!(u.place(2).unwrap().x, 400);
     }
 
     #[test]

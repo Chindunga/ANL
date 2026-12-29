@@ -328,7 +328,8 @@ begins at the right edge; Left goes on in it and Right goes back. A vowel sign g
 **Limitations:**
 - The Terminal shows every character in a column of its own, from the left.
 - Lines are broken as if the letters did not join, so an Arabic line may end a little early.
-- The window layout is not mirrored for right-to-left locales; only text runs are reordered.
+- The windows of programs are laid out from the right for Arabic and Hebrew ([SDK.md](SDK.md)); the desktop's own windows and menus are not
+  yet, only text runs in them are reordered.
 - There are no fonts for Indic or CJK scripts.
 
 ## Keyboard layouts and dead keys

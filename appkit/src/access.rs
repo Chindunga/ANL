@@ -4,7 +4,7 @@
 //! are said and not logged.
 use crate::area;
 use crate::edit::text_of;
-use crate::ui::{byte_at, Kind, Rect, Ui, AREA_PAD, AREA_TOP, FIELD_PAD};
+use crate::ui::{byte_at, Kind, Rect, Ui, AREA_TOP, FIELD_PAD};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -29,7 +29,7 @@ impl Ui {
     fn describe(&self, i: usize, focused: bool, open: bool) -> Node {
         let w = &self.widgets[i];
         let on = if focused { FOCUSED } else { 0 } | if w.enabled { 0 } else { DISABLED };
-        let node = |role, name: &str| Node::new(role, name, at(w.rect));
+        let node = |role, name: &str| Node::new(role, name, at(self.at(i)));
         match &w.kind {
             Kind::Label => node(Role::Label, &w.text).states(OWN_NAME),
             Kind::Button => node(Role::Button, &w.text).states(on),
@@ -54,7 +54,7 @@ impl Ui {
                 // The rows that show, and the one selected wherever it is.
                 for (k, t) in items.iter().enumerate().filter(|(k, _)| (top..top + rows).contains(k) || *selected == Some(*k)) {
                     let sel = *selected == Some(k);
-                    let r = Rect::new(w.rect.x, w.rect.y + (k as i32 - top as i32) * self.row_h(), w.rect.w, self.row_h());
+                    let r = Rect { y: self.at(i).y + (k as i32 - top as i32) * self.row_h(), h: self.row_h(), ..self.at(i) };
                     list = list.child(Node::new(Role::ListItem, t.as_str(), at(r)).pos(k, items.len()).states(OWN_NAME | if sel { SELECTED | on } else { 0 }));
                 }
                 list
@@ -89,7 +89,7 @@ impl Ui {
 
     /// Where the caret of a text control shows in the window; None when it is scrolled away.
     pub(crate) fn caret_rect(&self, i: usize) -> Option<Rect> {
-        let r = self.widgets[i].rect;
+        let r = self.at(i);
         match &self.widgets[i].kind {
             Kind::TextField { text, caret } => {
                 let (row, from) = self.row(i, (0, text.len()));
@@ -100,7 +100,7 @@ impl Ui {
                 let l = area::line_of(&ls, at);
                 let row = l.checked_sub(*top).filter(|&k| k < self.area_shape(i).1)?;
                 let (line, from) = self.row(i, ls[l]);
-                Some(Rect::new(r.x + AREA_PAD + (from + line.x(at - ls[l].0)) as i32, r.y + AREA_TOP + row as i32 * self.line_h(), 2, self.line_h()))
+                Some(Rect::new(self.area_left(i) + (from + line.x(at - ls[l].0)) as i32, r.y + AREA_TOP + row as i32 * self.line_h(), 2, self.line_h()))
             }
             _ => None,
         }

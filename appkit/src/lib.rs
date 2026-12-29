@@ -31,4 +31,4 @@ pub mod watch;
 pub mod words;
 
 /// The SDK's version (major, minor). Apps built against 1.x keep working with every later 1.y.
-pub const SDK_VERSION: (u32, u32) = (1, 21);
+pub const SDK_VERSION: (u32, u32) = (1, 22);
