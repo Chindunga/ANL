@@ -4211,6 +4211,13 @@ def backup_smoke():
         q.move(1193, 619); time.sleep(0.6); n = q.mark(); q.mon("sendkey ctrl-v", 0.15); q.mon("mouse_button 1", 0.1); q.mon("mouse_button 0", 0.1); require(r"files: copy FILM\.BIN: stopped", n, 30)
         n = q.mark(); q.mon("sendkey ctrl-v", 0.1); require(r"files: copying FILM\.BIN", n, 15); q.shot("files-copying"); require(r"files: copy FILM\.BIN: done", n, 60)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n, 10); q.run('sum "/public/FILM copy.BIN"', r"out: [^\n]*" + film_sum, 120)
+        # Two copies between the same two disks at once: neither stops the other.
+        n = q.mark(); q.type("dup /media/aurora-data/film.bin /public/beside.bin"); q.mon("sendkey alt-tab", 0.15); q.mon("sendkey ctrl-v", 0.1)
+        require(r"files: copying FILM\.BIN", n, 15); require(r"files: copy FILM\.BIN: done", n, 90)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n, 10)
+        q.run("sum /public/beside.bin", r"out: [^\n]*" + film_sum, 120); q.run('sum "/public/FILM copy 2.BIN"', r"out: [^\n]*" + film_sum, 120)
+        if re.search(r"changed; retry", log()[n:]): raise RuntimeError("one copy stopped the other")
+        q.run('drop /public/beside.bin "/public/FILM copy 2.BIN"')
         n = q.mark(); q.run("open files"); require(r"wm: focus Files", n, 10); q.mon("sendkey shift-delete", 0.3); q.mon("sendkey tab", 0.3); q.mon("sendkey ret", 0.3); require(r"files: delete FILM copy\.BIN: done", n, 20)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n, 10); q.run("shut files")
         q.run("drop /media/aurora-data/film.bin")
