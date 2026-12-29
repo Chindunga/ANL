@@ -23,6 +23,8 @@ impl Usage {
     pub const TRANSFER_DST: Self = Self(2);
     /// Holds [`RectInstance`]s for `PassEncoder::draw_rects`.
     pub const INSTANCES: Self = Self(4);
+    pub const VERTEX: Self = Self(8);
+    pub const INDEX: Self = Self(16);
     pub const fn with(self, other: Self) -> Self { Self(self.0 | other.0) }
     pub const fn has(self, other: Self) -> bool { self.0 & other.0 == other.0 }
 }
@@ -217,6 +219,37 @@ pub(super) fn to_buffer(images: &ImagePool, from: ImageHandle, area: render::Are
 }
 
 impl render::PassEncoder {
+    /// Snapshot a triangle list of little-endian (i32, i32) points and u32 indices.
+    /// Reject the entire draw if any reference or coordinate is invalid.
+    pub fn draw_indexed(&mut self, pipeline: render::SolidPipeline, buffers: &BufferPool, vertices: BufferHandle,
+        indices: BufferHandle, range: core::ops::Range<usize>, color: u32) -> Result<(), DrawError> {
+        let invalid = DrawError::Buffer(Error::Range);
+        let n = range.end.checked_sub(range.start).ok_or(invalid)?;
+        if n % 3 != 0 { return Err(invalid); }
+        if n / 3 > commands::MAX_COMMANDS { return Err(DrawError::Record(commands::Error::Limit)); }
+        let data = buffers.part(indices, Usage::INDEX, range.start.checked_mul(4).ok_or(invalid)?, n * 4).map_err(DrawError::Buffer)?;
+        let bytes = buffers.descriptor(vertices).map_err(DrawError::Buffer)?.bytes;
+        if bytes % 8 != 0 { return Err(invalid); }
+        let v = buffers.part(vertices, Usage::VERTEX, 0, bytes).map_err(DrawError::Buffer)?;
+        let before = self.len();
+        let result = (|| {
+            for face in data.chunks_exact(12) {
+                let mut points = [(0,0); 3];
+                for (p, i) in points.iter_mut().zip(face.chunks_exact(4)) {
+                    let id = u32::from_le_bytes(i.try_into().map_err(|_| invalid)?) as usize;
+                    if id >= bytes / 8 { return Err(invalid); }
+                    let point = &v[id * 8..][..8];
+                    *p = (i32::from_le_bytes(point[..4].try_into().map_err(|_| invalid)?),
+                        i32::from_le_bytes(point[4..].try_into().map_err(|_| invalid)?));
+                }
+                self.draw_triangle(pipeline, points, color).map_err(DrawError::Record)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() { self.truncate(before); }
+        result
+    }
+
     /// Records `count` rectangles from a buffer, from the `first` on. They are read now: what is written to the buffer later
     /// does not change the pass. All are recorded, or, if one is not valid or there is no room for all, none.
     pub fn draw_rects(&mut self, pipeline: render::SolidPipeline, buffers: &BufferPool, from: BufferHandle, first: usize, count: usize) -> Result<(), DrawError> {
@@ -352,4 +385,27 @@ mod tests {
         let mut pass = PassEncoder::begin(Area::new(0, 0, 3, 3).unwrap(), Load::Preserve).unwrap();
         assert_eq!(pass.draw_rects(SolidPipeline::OPAQUE, &buffers, plain, 0, 1), Err(DrawError::Buffer(Error::Usage)));
     }
+    #[test]
+    fn indexed_draw_is_atomic_and_owns_its_inputs() {
+        let mut p = BufferPool::new(64);
+        let v = p.create(desc(32, BOTH.with(Usage::VERTEX))).unwrap();
+        let i = p.create(desc(24, BOTH.with(Usage::INDEX))).unwrap();
+        for (n,x) in [0i32,0,2,0,2,2,0,2].iter().enumerate() { p.write(v,4*n,&x.to_le_bytes()).unwrap(); }
+        for (n,x) in [0u32,1,2,2,3,99].iter().enumerate() { p.write(i,4*n,&x.to_le_bytes()).unwrap(); }
+        let mut pass = PassEncoder::begin(Area::new(0,0,2,2).unwrap(),Load::Clear(0)).unwrap();
+        let solid = SolidPipeline::OPAQUE;
+        for range in [0..6,0..5,usize::MAX..usize::MAX] {
+            assert!(pass.draw_indexed(solid,&p,v,i,range,1).is_err());
+            assert_eq!(pass.len(),1);
+        }
+        assert!(pass.draw_indexed(solid,&p,i,v,0..3,1).is_err());
+        p.write(i,20,&0u32.to_le_bytes()).unwrap();
+        pass.draw_indexed(solid,&p,v,i,0..6,0x123456).unwrap();
+        p.destroy(v).unwrap();
+        p.destroy(i).unwrap();
+        let mut canvas = crate::Canvas::new(2,2,0);
+        SoftwareQueue::default().submit_pass(&pass.finish(), &mut canvas).unwrap();
+        assert_eq!(canvas.px, [0x123456;4]);
+    }
+
 }

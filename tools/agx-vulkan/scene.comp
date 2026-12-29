@@ -1,0 +1,10 @@
+#version 450
+layout(local_size_x=2,local_size_y=2) in;
+layout(push_constant) uniform Scene { uvec2 extent; uint rgb; } scene;
+layout(set=0,binding=0,rgba8) uniform writeonly image2D colors;
+void main() {
+    uvec2 p = gl_LocalInvocationID.xy;
+    uint rgb = scene.rgb ^ (p.x * 0xff0000u) ^ (p.y * 0x00ff00u);
+    uvec3 channels = (uvec3(rgb) >> uvec3(16,8,0)) & 255u;
+    imageStore(colors, ivec2(p), vec4(vec3(channels) / 255.0, 1.0));
+}

@@ -8,6 +8,7 @@ pub mod buffers;
 pub mod colors;
 pub mod scene;
 pub mod spirv;
+pub mod surface;
 pub mod triangles;
 pub mod work;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
