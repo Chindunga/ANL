@@ -731,3 +731,26 @@ fn a_folder_or_a_disk_goes_and_comes() {
     t.tick();
     assert!(t.d.files.path == BIN && t.d.files.error.is_none());
 }
+
+/// Every place of the sidebar has a sign of its own, at each size it is shown in, and an empty folder shows the one it has.
+#[test]
+fn places_have_signs_of_their_own() {
+    use aurora_gfx::canvas::Canvas;
+    let all: Vec<_> = apps::RAIL_ITEMS.iter().flat_map(|(_, rows)| rows.iter().map(|r| r.2)).chain([apps::PlaceIcon::Folder, apps::PlaceIcon::Disk, apps::PlaceIcon::Removable]).collect();
+    assert_eq!(all.len(), 11);
+    for (side, s) in [(24usize, 15.0f32), (48, 30.0), (64, 40.0)] {
+        let drawn: Vec<Vec<u32>> = all.iter().map(|&k| {
+            let mut cv = Canvas::new(side, side, 0xFFFFFF);
+            apps::place_icon(&mut cv, k, side as f32 * 0.5, side as f32 * 0.5, s, 0x223044);
+            // Within its room, and about as heavy as the others.
+            let ink = cv.px.iter().filter(|&&c| c != 0xFFFFFF).count() as f32 / (s * s);
+            assert!((0.25..1.0).contains(&ink), "{k:?} at {side}: {ink}");
+            for i in 0..side { for p in [i, side * (side - 1) + i, side * i, side * i + side - 1] { assert_eq!(cv.px[p], 0xFFFFFF, "{k:?} at {side}"); } }
+            cv.px
+        }).collect();
+        for i in 0..drawn.len() { for j in 0..i {
+            let other = drawn[i].iter().zip(&drawn[j]).filter(|(a, b)| a != b).count() as f32 / (s * s);
+            assert!(other > 0.15, "{:?} and {:?} at {side}: {other}", all[i], all[j]);
+        } }
+    }
+}

@@ -87,7 +87,7 @@ Home and End choose. Joining stays in the bar's menu. The page asks again each t
 action, through desktop calls 49 to 51 (`wifi_known`, `wifi_forget`, `wifi_status`); the screen reader says each
 row with its security. Trace lines start `wifi page:`.
 
-**The bar's signal icon** shows the state: faint bars while not connected, and one to three lit bars by signal
+**The bar's signal icon** shows the state: a faint fan, struck out, while not connected, and a fan with one to three lit parts by signal
 (-55 dBm and better three, -70 and better two) while connected. Every 3 s the kernel asks netd for the status,
 only when the radio can be in use (a network remembered, or a join since boot), and sends a change to the
 desktop (`NetState`, since deskipc version 9), which damages only the icon. The menu and Settings update it at once

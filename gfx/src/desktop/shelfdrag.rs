@@ -61,7 +61,7 @@ impl Desktop {
         let clip = self.comp.back.clip();
         for (c, (dx, dy)) in self.on_outputs((x - r) as i32, (y - r) as i32, (x + r) as i32 + 1, (y + r) as i32 + 1) {
             self.comp.back.set_clip(Some(c));
-            sign.draw(&mut self.comp.back, x + dx as f32, y + dy as f32, side);
+            sign.draw(&mut self.comp.back, &mut self.fonts, x + dx as f32, y + dy as f32, side);
         }
         self.comp.back.set_clip(Some(clip));
     }

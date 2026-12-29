@@ -469,11 +469,16 @@ pub enum Turn { #[default] New, Undo, Redo }
 /// The button that ends it, in the bottom bar.
 pub fn files_stop(w: f32, h: f32) -> Rect { Rect::new(w - 76.0, h - FOOT + 6.0, 58.0, 23.0) }
 
-/// Sidebar rows: (label, path, icon kind). Paths starting with `~` are home-relative.
+/// What stands before a row of the sidebar, and large where there is nothing to show of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaceIcon { Home, Folder, Documents, Downloads, Projects, Trash, Public, Team, Temporary, Disk, Removable }
+
+/// Sidebar rows: (label, path, icon). Paths starting with `~` are home-relative.
 /// The DEVICES section is built from [`Provider::volumes`] at run time.
-pub const RAIL_ITEMS: [(&str, &[(&str, &str, u8)]); 2] = [
-    ("PLACES", &[("Home", "~", 0), ("Documents", "~/Documents", 1), ("Downloads", "~/Downloads", 1), ("Projects", "~/Projects", 1), ("Trash", TRASH, 5)]),
-    ("SHARED", &[("Public", "/public", 2), ("Team", "/public/Team", 2), ("Temporary", "/tmp", 2)]),
+pub const RAIL_ITEMS: [(&str, &[(&str, &str, PlaceIcon)]); 2] = [
+    ("PLACES", &[("Home", "~", PlaceIcon::Home), ("Documents", "~/Documents", PlaceIcon::Documents), ("Downloads", "~/Downloads", PlaceIcon::Downloads),
+        ("Projects", "~/Projects", PlaceIcon::Projects), ("Trash", TRASH, PlaceIcon::Trash)]),
+    ("SHARED", &[("Public", "/public", PlaceIcon::Public), ("Team", "/public/Team", PlaceIcon::Team), ("Temporary", "/tmp", PlaceIcon::Temporary)]),
 ];
 
 pub const RAIL_TOP: f32 = 98.0;
@@ -484,7 +489,7 @@ pub const RAIL_SEARCH: (f32, f32, f32, f32) = (12.0, 54.0, RAIL_W - 24.0, 30.0);
 
 /// One sidebar row in window-local coordinates.
 #[derive(Clone, Debug, PartialEq)]
-pub struct RailRow { pub section: Option<&'static str>, pub name: String, pub path: String, pub icon: u8, pub y: f32, pub h: f32 }
+pub struct RailRow { pub section: Option<&'static str>, pub name: String, pub path: String, pub icon: PlaceIcon, pub y: f32, pub h: f32 }
 
 impl RailRow { pub fn rect(&self) -> Rect { Rect::new(10.0, self.y, RAIL_W - 20.0, self.h - 2.0) } }
 
@@ -509,7 +514,7 @@ pub fn rail_rows(devices: &[Vol], h: f32) -> Vec<RailRow> {
     let pitch = (room / n).clamp(24.0, 32.0);
     for (i, d) in devices.iter().enumerate() {
         if ry + pitch > h - 4.0 { break; }
-        out.push(RailRow { section: if i == 0 { Some(tr("DEVICES")) } else { None }, name: d.name.clone(), path: d.path.clone(), icon: if d.path == "/" { 3 } else { 4 }, y: ry, h: pitch });
+        out.push(RailRow { section: if i == 0 { Some(tr("DEVICES")) } else { None }, name: d.name.clone(), path: d.path.clone(), icon: device_icon(d), y: ry, h: pitch });
         ry += pitch;
     }
     out
@@ -712,23 +717,30 @@ pub(crate) fn size_text(n: u64) -> String {
     else { format!("{}.{} MB", n >> 20, ((n >> 10) & 1023) * 10 / 1024) }
 }
 
-fn rail_icon(cv: &mut Canvas, icon: u8, x: f32, y: f32, c: Color) {
+/// The sign of a place around a point, `s` points across.
+pub fn place_icon(cv: &mut Canvas, icon: PlaceIcon, x: f32, y: f32, s: f32, c: Color) {
     match icon {
-        0 => icons::home(cv, x, y, 14.0, c, 1.0),
-        1 => icons::folder(cv, x - 7.5, y - 8.5, 15.0, mix(c, WHITE, 0.15), c),
-        2 => icons::people(cv, x, y, 15.0, c),
-        3 => icons::disk(cv, x, y, 15.0, c, 1.0),
-        5 => icons::bin(cv, x, y, 15.0, c, 1.0),
-        _ => removable(cv, x, y, c),
+        PlaceIcon::Home => icons::home(cv, x, y, s * 0.94, c, 1.0),
+        PlaceIcon::Folder => icons::folder(cv, x - s * 0.5, y - s * 0.57, s, mix(c, WHITE, 0.15), c),
+        PlaceIcon::Documents => icons::documents(cv, x, y, s, c, 1.0),
+        PlaceIcon::Downloads => icons::downloads(cv, x, y, s, c, 1.0),
+        PlaceIcon::Projects => icons::projects(cv, x, y, s, c, 1.0),
+        PlaceIcon::Trash => icons::bin(cv, x, y, s, c, 1.0),
+        PlaceIcon::Public => icons::people(cv, x, y, s, c),
+        PlaceIcon::Team => icons::team(cv, x, y, s, c, 1.0),
+        PlaceIcon::Temporary => icons::temporary(cv, x, y, s, c, 1.0),
+        PlaceIcon::Disk => icons::disk(cv, x, y, s, c, 1.0),
+        PlaceIcon::Removable => icons::stick(cv, x, y, s, c, 1.0),
     }
 }
 
-/// A removable disk: a drive body with an eject mark.
-fn removable(cv: &mut Canvas, x: f32, y: f32, c: Color) {
-    icons::disk(cv, x, y + 2.1, 14.0, c, 1.0);
-    cv.line(x - 3.0, y - 4.4, x, y - 7.8, 1.4, c, 1.0);
-    cv.line(x, y - 7.8, x + 3.0, y - 4.4, 1.4, c, 1.0);
+/// What stands for the folder at `path`: the sign it has in the sidebar, or that of any folder.
+fn place_of(path: &str, home: &str, devs: &[Vol]) -> PlaceIcon {
+    RAIL_ITEMS.iter().flat_map(|(_, rows)| rows.iter()).find(|(_, p, _)| expand(p, home) == path).map(|r| r.2)
+        .or_else(|| devs.iter().find(|d| d.path == path).map(device_icon)).unwrap_or(PlaceIcon::Folder)
 }
+
+fn device_icon(d: &Vol) -> PlaceIcon { if d.path == "/" { PlaceIcon::Disk } else { PlaceIcon::Removable } }
 
 fn chevron(cv: &mut Canvas, x: f32, y: f32, c: Color, right: bool) {
     let d = if right { 1.0 } else { -1.0 };
@@ -769,7 +781,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         let sel = expand(&row.path, home) == s.path;
         if sel { cv.fill_rrect(10.0, ry, RAIL_W - 20.0, rh, 10.0, acc, if pal.dark { 0.20 } else { 0.18 }); }
         let ic = if sel { if pal.dark { mix(acc, WHITE, 0.2) } else { mix(acc, INK, 0.45) } } else { pal.ink2 };
-        rail_icon(cv, row.icon, 30.0, mid, ic);
+        place_icon(cv, row.icon, 30.0, mid, 15.0, ic);
         let maxw = RAIL_W - 46.0 - 40.0;
         let name = f.fit(Face::Regular, T_BODY, &row.name, maxw, "...");
         f.draw(cv, if sel { Face::Semibold } else { Face::Regular }, T_BODY, 46.0, mid + 4.5, &name, if sel { pal.ink } else { pal.ink2 }, 1.0, 0.0);
@@ -806,6 +818,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         f.draw_centered(cv, Face::Semibold, T_TITLE, mid, 200.0, tr("You can't open this folder"), pal.ink, 1.0);
         f.draw_centered(cv, Face::Regular, T_BODY, mid, 222.0, &told(e), pal.ink3, 1.0);
     } else if s.items.is_empty() {
+        place_icon(cv, place_of(&s.path, home, &s.devices), mid, 156.0, 40.0, mix(pal.ink3, pal.surface, 0.35));
         f.draw_centered(cv, Face::Regular, T_BODY, mid, 200.0, if s.path == expand(TRASH, home) { crate::theme::tr("The Trash is empty") } else { tr("This folder is empty") }, pal.ink3, 1.0);
     }
 
@@ -867,7 +880,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         } else {
             let cy = sl.y + sl.h * 0.5;
             if sel { cv.fill_rrect(sl.x, sl.y + 1.0, sl.w, sl.h - 2.0, 9.0, acc, if pal.dark { 0.22 } else { 0.14 }); }
-            else { cv.fill_rect(sl.x as i32 + 8, (sl.y + sl.h) as i32 - 1, sl.w as i32 - 16, 1, pal.hairline, 0.7); }
+            else { cv.fill_rect(sl.x as i32, (sl.y + sl.h) as i32 - 1, sl.w as i32, 1, pal.hairline, 0.7); }
             let (file_icon, label_kind) = icons::FileIcon::for_name(&it.name, s.path == "/bin");
             if let Some(icon) = icons::AppIcon::launcher(&it.name).filter(|_| s.path.ends_with("/Applications")) {
                 icons::app(cv, icon, sl.x + 21.0, cy, 19.0);
@@ -940,7 +953,7 @@ pub fn client(cv: &mut Canvas, f: &mut Fonts, sign: &icons::Sign, title: &str, p
     let (cw, ch) = (cv.w as f32, cv.h as f32);
     cv.fill_rrect(0.0, 0.0, cw, ch, WIN_R, pal.surface, 1.0);
     let hy = TITLE_H * 0.5;
-    sign.draw(cv, 30.0, hy, 26.0);
+    sign.draw(cv, f, 30.0, hy, 26.0);
     f.draw(cv, Face::Semibold, T_TITLE, 52.0, hy + 5.5, title, pal.ink, 1.0, 0.0);
     controls(cv, cw - 8.0, hy, pal.dark);
     let top = TITLE_H as usize;

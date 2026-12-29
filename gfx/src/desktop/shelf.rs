@@ -49,7 +49,7 @@ impl Drawn {
     /// `signs` as [`Desktop::shelf_signs`] has them, and the icons of what is gone; `w`: how wide the screen is.
     pub(super) fn draw(&self, cv: &mut Canvas, f: &mut Fonts, signs: &(Vec<(Sign, ShelfLook)>, Vec<Sign>), accent: Color, w: f32) {
         chrome::shelf(cv, f, &self.place, &signs.0, accent);
-        for (&(_, x, y, side), sign) in self.gone.iter().zip(&signs.1) { if side >= 1.0 { sign.draw(cv, x, y, side); } }
+        for (&(_, x, y, side), sign) in self.gone.iter().zip(&signs.1) { if side >= 1.0 { sign.draw(cv, f, x, y, side); } }
         let Some((x, keys, name)) = &self.name else { return };
         let (y, face) = (self.place.y, crate::text::Face::Semibold);
         if *keys {
@@ -92,7 +92,7 @@ impl Desktop {
             if let Some(f) = k.and_then(|k| self.shelf.faces.get_mut(k)).filter(|f| !f.gone) { f.gone = true; self.dirty_shelf(); }
             return None;
         };
-        let new = Face { sign: Sign::of(&face.icon, AppIcon::Program), title: clean_title(if face.title.is_empty() { &face.name } else { &face.title }), name: face.name, opens: face.opens, gone: false };
+        let new = Face { sign: Sign::of_app(&face.icon, &face.name, &face.title), title: clean_title(if face.title.is_empty() { &face.name } else { &face.title }), name: face.name, opens: face.opens, gone: false };
         match k {
             Some(k) => {
                 let f = &mut self.shelf.faces[k];

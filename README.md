@@ -223,7 +223,7 @@ contact, with no details of the hole.
 | `gfx/` | `no_std` renderer and window manager: SDF shapes, blur/glass, shadows, text, icons, windows (drag, edge resize, focus, minimise, maximise, close), Terminal, Files, Notes, Settings, Player, Find |
 | `appkit/`, `userland/sdk/`, `textedit/`, `pictures/`, `pdf/` | The application SDK: controls, input, lifecycle and file dialog (host-tested), and the system side (the app runner, files, clipboard, notifications); see `docs/SDK.md`. The Text Editor (`docs/TEXT-EDITOR.md`) and Pictures (`docs/PICTURES.md`) are built with it; `pictures/` reads PNG, JPEG and BMP in little memory |
 | `udsp/` | Universal Directory Search Protocol: per-user index; authorisation happens before matching |
-| `tools/preview/` | Runs the real desktop + shell + AuraFS on the host (RAM disk) and writes `target/preview/*.ppm` |
+| `tools/preview/` | Runs the real desktop + shell + AuraFS on the host (RAM disk) and writes `target/preview/*.ppm`; `signs` as its argument writes a sheet of all icons |
 | `crypto/` | `aurora-crypto`: CSPRNG, AEAD, Argon2id/HKDF, sealed boxes, program signatures (thin wrappers over the crates above) |
 | `tools/aurafs-tool/` | `aurafs` host CLI: `mkfs`, `ls`, `cat`, `get`, `raw` (stored bytes, ciphertext for encrypted files), `tree`, `df` on disk images |
 | `tools/sign/` | `aurora-sign` signs the user programs with the build key; `aurora-revoke` makes revocation lists, `aurora-delta` package deltas, `aurora-dev` developer keys, certificates and signed packages, `aurora-update` signs and checks EFI update manifests |

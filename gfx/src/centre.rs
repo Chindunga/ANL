@@ -256,8 +256,8 @@ pub fn switcher(cv: &mut Canvas, f: &mut Fonts, tiles: &[Tile], sel: usize, acce
         }
         let pane = Rect::new(x + 6.0, y + 6.0, TILE_W - 12.0, TILE_H - 40.0);
         cv.fill_rrect(pane.x, pane.y, pane.w, pane.h, 8.0, mix(GLASS_TINT, WHITE, 0.08), 1.0);
-        match t.pixels { Some(src) => cv.picture(src, (pane.x, pane.y, pane.w, pane.h)), None => t.icon.draw(cv, pane.x + pane.w * 0.5, pane.y + pane.h * 0.5, 40.0) }
-        t.icon.draw(cv, x + 16.0, y + TILE_H - 17.0, 18.0);
+        match t.pixels { Some(src) => cv.picture(src, (pane.x, pane.y, pane.w, pane.h)), None => t.icon.draw(cv, f, pane.x + pane.w * 0.5, pane.y + pane.h * 0.5, 40.0) }
+        t.icon.draw(cv, f, x + 16.0, y + TILE_H - 17.0, 18.0);
         let title = f.fit(if i == sel { Face::Semibold } else { Face::Regular }, T_SMALL, &t.title, TILE_W - 40.0, "\u{2026}");
         f.draw(cv, if i == sel { Face::Semibold } else { Face::Regular }, T_SMALL, x + 30.0, y + TILE_H - 13.0, &title, ON_GLASS, 1.0, 0.0);
     }

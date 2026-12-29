@@ -25,7 +25,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 | `e07acf3` | AGX and shell (GPT) | Checked SPIR-V framing, solid triangles, virtio fences and capset discovery, shelf counts, icons, motion |
 | `14b1ffc` | Media tests (GPT) | The clip with uneven frame times keeps all 18 samples and its 1.15 s with every FFmpeg |
 | `53bfb85` | AGX and Vulkan on the host (GPT) | Indexed draws, `agx::surface`, resize and import, the Vulkan reference renderer, its workflow and the CTS report reader |
-| (the commit with this line) | Shaders and pipelines (claude) | AGX.md, "Shaders and pipelines of a program's own" |
+| (the commit with this line) | Icons (claude) | `gfx/src/icons.rs`, `icons/sign.rs`; `cargo run -p aurora-preview signs` writes a sheet of all of them |
+| `655a981` | Shaders and pipelines (claude) | AGX.md, "Shaders and pipelines of a program's own" |
 | `4263c7d` | Terminal (claude) | Lines entered right before the screen is locked start behind the lock; this made `sessions` fail now and then |
 | `99e9bed`, `3fa54d3`, `7199fbc` | Sessions (claude) | See "Sessions at the screen" below |
 

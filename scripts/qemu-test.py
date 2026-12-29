@@ -4295,7 +4295,7 @@ def backup_smoke():
         q.run("rm ~/admin-note.txt")
         q.run("open settings")
         time.sleep(1.0)
-        n = q.mark(); q.click(380 + 16 + 5 * 83 + 40, 84 + 50 + 14); require(r"settings: page Backups", n, 10)
+        n = q.mark(); q.click(380 + 16 + 485, 84 + 50 + 14); require(r"settings: page Backups", n, 10)
         require(r"backups: 2 snapshot\(s\) shown", n, 20)
         time.sleep(0.5); q.shot("backup-settings")
         n = q.mark(); q.click(380 + 346 + 150, 84 + 218 + 17)

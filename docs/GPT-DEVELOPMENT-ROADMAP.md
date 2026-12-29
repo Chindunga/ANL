@@ -120,7 +120,9 @@ synchronization and isolation tests.
   (`gfx/src/agx/scene.rs`. Transforms are place and size; nothing turns or
   slants. Locking the screen ends a movement and its image.)
 - [ ] Add text/glyph caching, icons, masks, rounded corners and material/effect
-  rendering with bounded cost and accessibility fallback.
+  rendering with bounded cost and accessibility fallback. (Icons: every one there
+  is, at the sizes it is shown in and on both grounds, is on two sheets that
+  `aurora-preview signs` writes. Drawn by Canvas; not yet through AGX.)
 - [ ] Connect animation clock and spring profiles to dock, windows, menus,
   control centre, notifications and transitions; support retargeting and
   reduced motion. Avoid needless redraw on static content. (Done: notifications,

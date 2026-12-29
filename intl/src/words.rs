@@ -17,6 +17,7 @@ const WORDS: &[[&str; 5]] = &[
     ["Remembered networks", "Gemerkte Netzwerke", "Réseaux mémorisés", "الشبكات المحفوظة", "רשתות שנשמרו"],
     ["None yet: a network joined once is remembered.", "Noch keine: Ein einmal verbundenes Netzwerk wird gemerkt.", "Aucun : un réseau rejoint une fois est mémorisé.", "لا يوجد بعد: تُحفظ كل شبكة انضممت إليها مرة.", "אין עדיין: רשת שהתחברת אליה פעם אחת נשמרת."],
     ["No networks in range", "Keine Netzwerke in Reichweite", "Aucun réseau à portée", "لا توجد شبكات في النطاق", "אין רשתות בטווח"],
+    ["saved", "gespeichert", "enregistré", "محفوظة", "שמורה"],
     ["Passphrase for {}", "Passphrase für {}", "Phrase secrète pour {}", "عبارة المرور لشبكة {}", "ביטוי הסיסמה של {}"],
     ["Wi-Fi Networks", "WLAN-Netzwerke", "Réseaux Wi-Fi", "شبكات Wi-Fi", "רשתות Wi-Fi"],
     ["Networks", "Netzwerke", "Réseaux", "الشبكات", "רשתות"],

@@ -79,7 +79,7 @@ pub fn app(cv: &mut Canvas, which: AppIcon, cx: f32, cy: f32, d: f32) {
             play(cv, cx + s * 0.03, cy, s * 0.72, c);
         }
         AppIcon::Public => people(cv, cx, cy, s, c),
-        AppIcon::Program => mark(cv, FileIcon::Program, cx, cy, s, c),
+        AppIcon::Program => mark(cv, FileIcon::Program, cx, cy, s * 1.3, c),
         AppIcon::System => super::aurora_mark(cv, cx, cy, s * 0.56),
         AppIcon::Software => {
             // An open box with an arrow dropping in.
@@ -143,15 +143,16 @@ pub fn file(cv: &mut Canvas, which: FileIcon, cx: f32, cy: f32, s: f32) {
     let ink = which.ink();
     let fold = s * 0.23;
     // Cut the page corner, then inset a visibly folded flap.
-    cv.shape((x, y, x + w, y + h), |px, py| {
-        sd_rrect(px, py, x, y, w, h, s * 0.11)
-            .max((px - x - w + fold - (py - y)) * 0.707)
-    }, |_, py| mix(0xFEFFFF, mix(0xE2EDFB, ink, 0.28), (py - y) / h), 1.0);
+    let page = |px: f32, py: f32| sd_rrect(px, py, x, y, w, h, s * 0.11).max((px - x - w + fold - (py - y)) * 0.707);
+    cv.shape((x, y, x + w, y + h), page, |_, py| mix(0xFEFFFF, mix(0xE2EDFB, ink, 0.28), (py - y) / h), 1.0);
     cv.shape((x + w - fold, y, x + w, y + fold), |px, py| {
         let lx = px - (x + w - fold);
         let ly = py - y;
         (-lx).max(ly - fold).max((lx - ly) * 0.707)
     }, |_, _| mix(0xDDE8F8, ink, 0.54), 1.0);
+    // A fine edge: without it the upper half of the page is lost on a light window.
+    let edge = (s * 0.045).max(0.8);
+    cv.shape((x, y, x + w, y + h), |px, py| libm::fabsf(page(px, py) + edge * 0.5) - edge * 0.5, |_, _| mix(0x8FA3BF, ink, 0.45), 0.72);
     mark(cv, which, cx, cy + s * 0.11, s * 0.52, ink);
 }
 
@@ -251,6 +252,22 @@ mod tests {
                 assert!(hue(which) != 0x191A20);
                 assert!(!renders.contains(&cv.px));
                 renders.push(cv.px);
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_icon_has_an_edge_all_round_on_a_white_window() {
+        let part = |c: Color, k: u32| (c >> k & 255) as i32;
+        for (side, s) in [(32usize, 20.0f32), (64, 40.0)] {
+            for which in [FileIcon::Document, FileIcon::Text, FileIcon::Table, FileIcon::Image] {
+                let mut cv = Canvas::new(side, side, 0xFFFFFF);
+                file(&mut cv, which, side as f32 * 0.5, side as f32 * 0.5, s);
+                // From above and from the left the first that is seen of it is clearly darker than the window.
+                let dark = |x: usize, y: usize| 255 - part(cv.px[y * side + x], 8);
+                let top = (0..side / 2).map(|y| dark(side / 2 - side / 10, y)).take_while(|&d| d < 200).max().unwrap();
+                let left = (0..side / 2).map(|x| dark(x, side / 2 - side / 5)).max().unwrap();
+                assert!(top > 40 && left > 40, "{which:?} at {side}: {top} {left}");
             }
         }
     }

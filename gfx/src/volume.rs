@@ -28,18 +28,18 @@ pub fn parse(t: &str) -> Option<(u8, bool)> {
 pub fn speaker(cv: &mut Canvas, cx: f32, cy: f32, s: f32, v: Volume, c: Color, a: f32) {
     let off = v.is_none_or(|(n, muted)| muted || n == 0);
     let a = if v.is_none() { a * 0.45 } else { a };
-    // The box, and the cone that widens to the right.
+    // The box, and the cone that widens to the right: one shape, so that there is no seam where they meet.
     let x = cx - s * 0.52;
-    cv.fill_rrect(x, cy - s * 0.17, s * 0.24, s * 0.34, s * 0.09, c, a);
     let (x0, x1, h0, h1) = (x + s * 0.18, x + s * 0.46, s * 0.17, s * 0.42);
     let slope = (h1 - h0) / (x1 - x0);
     let flat = 1.0 / libm::sqrtf(1.0 + slope * slope);
-    cv.shape((x0 - 1.0, cy - h1 - 1.0, x1 + 1.0, cy + h1 + 1.0),
-        |px, py| ((libm::fabsf(py - cy) - h0 - (px - x0) * slope) * flat).max(px - x1).max(x0 - px), |_, _| c, a);
+    cv.shape((x - 1.0, cy - h1 - 1.0, x1 + 1.0, cy + h1 + 1.0), |px, py| {
+        let cone = ((libm::fabsf(py - cy) - h0 - (px - x0) * slope) * flat).max(px - x1).max(x0 - px);
+        cone.min(crate::canvas::sd_rrect(px, py, x, cy - s * 0.17, s * 0.28, s * 0.34, s * 0.09))
+    }, |_, _| c, a);
     if off {
         let (l, r, d) = (cx + s * 0.12, cx + s * 0.50, s * 0.19);
-        cv.line(l, cy - d, r, cy + d, s * 0.11, c, a);
-        cv.line(l, cy + d, r, cy - d, s * 0.11, c, a);
+        cv.lines(&[[l, cy - d, r, cy + d], [l, cy + d, r, cy - d]], s * 0.11, c, a);
         return;
     }
     let n = v.map_or(0, |v| v.0);

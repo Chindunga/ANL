@@ -700,7 +700,7 @@ pub fn shelf(cv: &mut Canvas, f: &mut Fonts, place: &ShelfPlace, signs: &[(icons
         let (d, y) = (place.icon * (1.0 - look.less), sy + SHELF_MID + look.dy);
         if look.away || d < 1.0 { continue; }
         if look.lit { cv.fill_rrect(ix - d * 0.5 - 5.0, y - d * 0.5 - 5.0, d + 10.0, d + 10.0, d * 0.28 + 5.0, WHITE, 0.55); }
-        sign.draw(cv, ix, y, d);
+        sign.draw(cv, f, ix, y, d);
         if look.pressed { cv.fill_rrect(ix - d * 0.5, y - d * 0.5, d, d, d * 0.28, BLACK, 0.32); }
         let count = look.instances;
         let light = if count > 0 { 1.0 } else if look.light > 0 { look.light as f32 / SHELF_LIGHTS as f32 } else { continue };
@@ -799,7 +799,7 @@ pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &Blurr
             Kind::Folder => icons::folder_rich(cv, icx - 15.0, icy - 11.0, 30.0, 22.0, &e.name, acc, 0),
             Kind::Document => icons::file(cv, icons::FileIcon::for_name(&e.name, e.path.strip_prefix("/bin/").is_some_and(|p| !p.contains('/'))).0, icx, icy, 29.0),
             Kind::App => match v.signs.get(i) {
-                Some(s) => s.draw(cv, icx, icy, 30.0),
+                Some(s) => s.draw(cv, f, icx, icy, 30.0),
                 None => icons::app(cv, AppIcon::builtin(&e.name).or_else(|| AppIcon::launcher(&e.name)).unwrap_or(AppIcon::Program), icx, icy, 30.0),
             },
             Kind::Setting => icons::app(cv, AppIcon::Settings, icx, icy, 30.0),

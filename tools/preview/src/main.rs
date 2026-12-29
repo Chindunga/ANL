@@ -2,7 +2,7 @@
 //! drives it with scripted input and writes frames to target/preview/.
 use aurafs::{AuraFs, RamDisk};
 use aurora_gfx::scale::Scale;
-use aurora_gfx::{Desktop, Event, Fonts, Key};
+use aurora_gfx::{Canvas, Desktop, Event, Fonts, Key};
 use aurora_gfx::compositor::Side;
 use aush::{seed, Host, MemInfo, Session};
 use std::io::Write;
@@ -36,7 +36,7 @@ impl Host for Sim {
     fn print_check(&mut self, _: &str, _: &str) -> Result<(), String> { Ok(()) }
 }
 
-fn save(cv: &aurora_gfx::Canvas, name: &str) {
+fn save(cv: &Canvas, name: &str) {
     let mut out = Vec::with_capacity(cv.pw * cv.ph * 3 + 32);
     write!(out, "P6\n{} {}\n255\n", cv.pw, cv.ph).unwrap();
     for p in &cv.px { out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]); }
@@ -123,6 +123,7 @@ fn item(d: &Desktop, name: &str) -> (i32, i32) {
     ((r.x + r.w * 0.5) as i32, (r.y + r.h * 0.5) as i32)
 }
 
+const PLAIN: [&str; 7] = ["paint", "mail", "chess", "radio", "weather", "maps", "ledger"];
 /// The apps of this repository, as if they were installed.
 struct Apps;
 impl aurora_gfx::provider::Provider for Apps {
@@ -131,6 +132,8 @@ impl aurora_gfx::provider::Provider for Apps {
             include_str!("../../../apps/calculator/app.manifest"), include_str!("../../../apps/archive/app.manifest"), include_str!("../../../apps/clocks/app.manifest")];
         let of = |m: &str, key: &str| m.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).unwrap_or("").to_string();
         all.iter().map(|m| aurora_gfx::provider::AppFace { name: of(m, "name"), title: of(m, "title"), icon: of(m, "icon"), opens: Vec::new() }).find(|f| f.name == app || f.title == app)
+            // Programs that bring no icon.
+            .or_else(|| PLAIN.contains(&app).then(|| aurora_gfx::provider::AppFace { name: app.into(), title: app.into(), ..Default::default() }))
     }
     fn opener(&mut self, _: &str) -> Option<String> { Some("archive".into()) }
     fn start_app(&mut self, _: &str, _: &str) -> Result<(), String> { Ok(()) }
@@ -147,6 +150,40 @@ impl aurora_gfx::provider::Provider for Apps {
     fn sphere_note(&mut self, _: &str) -> String { String::new() }
     fn about(&mut self) -> Vec<(String, String)> { Vec::new() }
     fn complete(&self, _: &str) -> Vec<String> { Vec::new() }
+}
+
+/// Every icon there is, in the sizes it is shown in, on a light and a dark ground.
+fn signs() {
+    use aurora_gfx::apps::{place_icon, PlaceIcon as P};
+    use aurora_gfx::icons::{self, AppIcon as A, FileIcon as F, Sign};
+    let apps = [A::Files, A::Terminal, A::Find, A::Settings, A::Notes, A::Player, A::Public, A::Program, A::TaskManager, A::Software, A::System];
+    let files = [F::Document, F::Text, F::Image, F::Audio, F::Video, F::Archive, F::Table, F::Code, F::Settings, F::Program, F::Disk];
+    let places = [P::Home, P::Folder, P::Documents, P::Downloads, P::Projects, P::Trash, P::Public, P::Team, P::Temporary, P::Disk, P::Removable];
+    let folders = ["Documents", "Downloads", "Pictures", "Music", "Videos", "Projects", "Public", "Temporary", "Letters"];
+    let mut fonts = fonts();
+    for (name, ground, ink) in [("light", 0xF7F9FC, 0x223044), ("dark", 0x10151F, 0xE8EDF5)] {
+        let mut cv = Canvas::new(1180, 900, ground);
+        let mut y = 8.0;
+        let row = |cv: &mut Canvas, y: &mut f32, size: f32, n: usize, draw: &mut dyn FnMut(&mut Canvas, usize, f32, f32)| {
+            for i in 0..n { draw(cv, i, 60.0 + i as f32 * (size + 14.0).max(34.0), *y + size * 0.5 + 6.0); }
+            *y += size + 14.0;
+        };
+        for d in [18.0, 30.0, 44.0, 88.0] { row(&mut cv, &mut y, d, apps.len(), &mut |cv, i, x, y| icons::app(cv, apps[i], x, y, d)); }
+        for d in [18.0, 44.0] { row(&mut cv, &mut y, d, PLAIN.len(), &mut |cv, i, x, y| Sign::of_app("", PLAIN[i], PLAIN[i]).draw(cv, &mut fonts, x, y, d)); }
+        for d in [20.0, 29.0, 58.0] { row(&mut cv, &mut y, d, files.len(), &mut |cv, i, x, y| icons::file(cv, files[i], x, y, d)); }
+        for d in [15.0, 30.0, 40.0] { row(&mut cv, &mut y, d, places.len(), &mut |cv, i, x, y| place_icon(cv, places[i], x, y, d, ink)); }
+        row(&mut cv, &mut y, 56.0, folders.len(), &mut |cv, i, x, y| icons::folder_rich(cv, x - 33.0, y - 26.0, 66.0, 52.0, folders[i], 0x4FD1C5, i % 3));
+        for d in [14.0, 28.0] {
+            row(&mut cv, &mut y, d, 13, &mut |cv, i, x, y| match i {
+                0..=4 => icons::wifi_expressive(cv, x - d * 0.5, y - d * 0.5, d, [0.0, 0.5, 1.0, 2.0, 3.0][i], ink, 0.95),
+                5..=9 => aurora_gfx::volume::speaker(cv, x, y, d * 1.14, [None, Some((60, true)), Some((20, false)), Some((60, false)), Some((90, false))][i - 5], ink, 0.95),
+                _ => icons::battery(cv, x - d * 0.8, y - d * 0.43, d * 1.57, d * 0.86, [(15, false), (60, false), (90, true)][i - 10], ink, 0.95),
+            });
+        }
+        let people = ["alice", "bob", "Émile", "dora", "eve", "admin"];
+        for r in [10.5, 21.0] { row(&mut cv, &mut y, r * 2.0, people.len(), &mut |cv, i, x, y| icons::avatar(cv, &mut fonts, x, y, r, people[i], people[i] == "admin")); }
+        save(&cv, &format!("signs-{name}"));
+    }
 }
 
 /// The shelf with programs that are open and kept, its menu, and where else their icons show.
@@ -194,7 +231,7 @@ fn shelf(d: &mut Desktop) {
     d.render(); save(d.back(), "shelf-switcher");
     d.tick(60_000, p);
     d.ensure_open(aurora_gfx::App::TaskManager, p);
-    for k in 0..7 { d.surface_from("", 50 + k, 300, 200, &format!("Window {k}")).expect("a window"); }
+    for (k, name) in PLAIN.iter().enumerate() { d.meet(name, p); d.surface_from(name, 50 + k as u32, 300, 200, name).expect("a window"); }
     d.ensure_open(aurora_gfx::App::TaskManager, p);
     d.render(); save(d.back(), "shelf-full");
 }
@@ -202,6 +239,7 @@ fn shelf(d: &mut Desktop) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "paper") && args.len() > 2 { return paper(&args[1..]); }
+    if args.first().is_some_and(|a| a == "signs") { std::fs::create_dir_all("target/preview").unwrap(); return signs(); }
     let fonts = fonts();
     let mut fs = AuraFs::format(RamDisk::new(8192), "Aurora Disk", 1, 0xA0A0).unwrap();
     seed::populate_fixture(&mut fs).unwrap();

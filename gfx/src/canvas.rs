@@ -408,6 +408,23 @@ impl Canvas {
             }, |_, _| c, a);
     }
 
+    /// Lines `[x0, y0, x1, y1]` drawn as one: where they meet or cross, a colour that lets the ground through is no denser.
+    pub fn lines(&mut self, all: &[[f32; 4]], sw: f32, c: Color, a: f32) {
+        let ends = |k: usize| all.iter().flat_map(move |l| [l[k], l[k + 2]]);
+        let far = |k: usize| ends(k).fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+        let ((x0, x1), (y0, y1)) = (far(0), far(1));
+        if all.is_empty() { return; }
+        self.shape((x0 - sw, y0 - sw, x1 + sw, y1 + sw), |px, py| {
+            let near = all.iter().map(|&[ax, ay, bx, by]| {
+                let (dx, dy) = (bx - ax, by - ay);
+                let t = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy).max(1e-6)).clamp(0.0, 1.0);
+                let (qx, qy) = (px - ax - dx * t, py - ay - dy * t);
+                qx * qx + qy * qy
+            }).fold(f32::MAX, f32::min);
+            sqrtf(near) - sw * 0.5
+        }, |_, _| c, a);
+    }
+
     /// Soft drop shadow for a rounded rectangle.
     pub fn shadow(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, blur: f32, c: Color, a: f32) {
         if self.no_shadows { return; }

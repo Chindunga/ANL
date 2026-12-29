@@ -86,13 +86,6 @@ pub fn hit(w: f32, m: &Menu, x: f32, y: f32) -> Option<Hit> {
     rows.into_iter().find(|(i, _)| row_rect(w, m, *i).contains(x, y)).map(|(_, h)| h)
 }
 
-fn bars(cv: &mut Canvas, x: f32, y: f32, n: u8, c: Color) {
-    for i in 0..3u8 {
-        let h = 5.0 + 4.0 * i as f32;
-        cv.fill_rrect(x + i as f32 * 5.0, y - h, 3.0, h, 1.5, c, if i < n { 0.95 } else { 0.25 });
-    }
-}
-
 fn lock(cv: &mut Canvas, x: f32, y: f32, c: Color) {
     cv.stroke_rrect(x + 1.5, y - 11.0, 6.0, 7.0, 3.0, 1.4, c, 0.8);
     cv.fill_rrect(x, y - 6.5, 9.0, 7.0, 1.5, c, 0.8);
@@ -113,12 +106,17 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, m: &Menu, accent: Color, w: f32) {
         if m.asking.is_none() && i == m.sel && !n.connected { cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, WHITE, 0.07); }
         if m.asking == Some(i) || n.connected { cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, if n.connected { accent } else { WHITE }, if n.connected { 0.30 } else { 0.10 }); }
         if n.connected { crate::icons::tick(cv, r.x + 16.0, r.y + r.h * 0.5, 12.0, ON_GLASS, 1.0); }
-        let mut name = n.ssid.clone();
-        while f.measure(Face::Regular, T_BODY, &name, 0.0) > r.w - 110.0 && !name.is_empty() { name.pop(); }
-        f.draw(cv, if n.connected { Face::Semibold } else { Face::Regular }, T_BODY, r.x + 30.0, r.y + 23.0, &name, ON_GLASS, 1.0, 0.0);
-        if n.known && !n.connected { f.draw(cv, Face::Regular, T_SMALL, r.x + r.w - 104.0, r.y + 22.0, "saved", ON_GLASS, 0.55, 0.0); }
+        // What stands on the right: the lock and the strength, and before them that it is a remembered one.
+        let mut end = r.x + r.w - 56.0;
+        if n.known && !n.connected {
+            f.draw_right(cv, Face::Regular, T_SMALL, end, r.y + 22.0, tr("saved"), ON_GLASS, 0.55);
+            end -= f.measure(Face::Regular, T_SMALL, tr("saved"), 0.0) + 10.0;
+        }
+        let face = if n.connected { Face::Semibold } else { Face::Regular };
+        let name = f.fit(face, T_BODY, &n.ssid, end - r.x - 30.0, "\u{2026}");
+        f.draw(cv, face, T_BODY, r.x + 30.0, r.y + 23.0, &name, ON_GLASS, 1.0, 0.0);
         if n.secure { lock(cv, r.x + r.w - 46.0, r.y + 25.0, ON_GLASS); }
-        bars(cv, r.x + r.w - 26.0, r.y + 26.0, n.bars(), ON_GLASS);
+        crate::icons::wifi_expressive(cv, r.x + r.w - 27.0, r.y + r.h * 0.5 - 8.0, 16.0, n.bars() as f32, ON_GLASS, 0.95);
     }
     let mut k = m.nets.len().max(1);
     if let Some(i) = m.asking {

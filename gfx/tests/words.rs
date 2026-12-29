@@ -4,6 +4,9 @@ use aurora_gfx::intl;
 use aurora_gfx::provider::{Act, Effect, Found, Item, Provider, Run};
 use aurora_gfx::{Event, Key};
 
+/// Held by a test that changes the language.
+static LANGUAGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Default)]
 struct Sys;
 impl Provider for Sys {
@@ -25,6 +28,7 @@ impl Provider for Sys {
 /// What the system tells comes in the language that was chosen; what a program or a person wrote stays as it is.
 #[test]
 fn notifications_in_the_chosen_language() {
+    let _only = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
     let (mut d, mut p) = (common::desktop(), Sys);
     d.tick(1_000, &mut p);
     let note = |t: &str, b: &str, acts| Effect::Notify(t.into(), b.into(), false, acts);
@@ -49,6 +53,29 @@ fn notifications_in_the_chosen_language() {
     d.handle(Event::Key(Key::Notifications), &mut p);
     d.render();
     aurora_gfx::theme::set_locale(&intl::DEFAULT);
+}
+
+/// The pages of Settings: each name has room in its tab in every language, in the chosen page's heavier letters too, and the tabs
+/// stand side by side within the window.
+#[test]
+fn names_of_the_settings_pages_fit_their_tabs() {
+    use aurora_gfx::{sysui, text::Face, theme};
+    let _only = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = common::fonts();
+    for tag in ["en-GB", "de-DE", "fr-FR", "ar-EG", "he-IL"] {
+        theme::set_locale(&intl::find(tag).expect(tag));
+        for w in [776.0, 1240.0] {
+            let tabs: Vec<_> = (0..sysui::SETTINGS_PAGES.len()).map(|i| sysui::settings_tab(w, i)).collect();
+            assert!(tabs[0].x >= 12.0 && tabs.last().map(|r| r.x + r.w).unwrap() <= w - 12.0, "{tag} at {w}");
+            for (i, r) in tabs.iter().enumerate() {
+                if i > 0 { assert!((r.x - tabs[i - 1].x - tabs[i - 1].w - 4.0).abs() < 0.01); }
+                let name = f.measure(Face::Semibold, theme::T_BODY, theme::page_name(i), 0.0);
+                // (It is written smaller when it does not fit: never by more than a twentieth.)
+                assert!(r.w - 8.0 >= name * 0.95, "{tag} at {w}: {} is {name} wide in {}", theme::page_name(i), r.w);
+            }
+        }
+    }
+    theme::set_locale(&intl::DEFAULT);
 }
 
 /// Whatever the desktop passes through its dictionary is in it, in every language.

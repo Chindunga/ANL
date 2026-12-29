@@ -16,20 +16,10 @@ pub fn magnifier(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
     cv.line(cx + s * 0.16, cy + s * 0.16, cx + s * 0.38, cy + s * 0.38, s * 0.13, c, a);
 }
 
-/// Signal bars (network): `lit` of the 3 bars full, the rest faint; 0 (not connected) shows them all faint.
-pub fn signal(cv: &mut Canvas, x: f32, y: f32, s: f32, lit: u8, c: Color, a: f32) {
-    let bw = s * 0.20;
-    cv.fill_rrect(x - s * 0.14, y - s * 0.07, s * 1.23, s * 1.14, s * 0.26, c, a * 0.10);
-    for i in 0..3u8 {
-        let h = s * (0.29 + 0.22 * i as f32);
-        let bx = x + s * 0.12 + i as f32 * s * 0.26;
-        cv.fill_rrect(bx, y + s * 0.85 - h, bw, h, bw * 0.5, c, if i < lit { a } else { a * 0.28 });
-    }
-}
-
 /// Compact Aurora status Wi-Fi glyph, inspired by filled mobile status symbols.
 /// A dim fan is always present; signal strength lights concentric sections
 /// continuously, so an interrupted animation never jumps between icons.
+/// With no strength at all it is struck out, so that "not connected" does not look like a weak network.
 pub fn wifi_expressive(cv: &mut Canvas, x: f32, y: f32, s: f32, strength: f32, c: Color, a: f32) {
     let (cx, cy) = (x + s * 0.5, y + s * 0.90);
     let bounds = (x - 1.0, y - 1.0, x + s + 1.0, y + s + 1.0);
@@ -41,7 +31,19 @@ pub fn wifi_expressive(cv: &mut Canvas, x: f32, y: f32, s: f32, strength: f32, c
         radial.max((libm::fabsf(dx) - dy * 0.84) * 0.765).max(-dy)
     };
     let r = s * 0.86;
-    cv.shape(bounds, |px, py| fan(px, py, r), |_, _| c, a * 0.20);
+    let off = (1.0 - strength).clamp(0.0, 1.0);
+    // The stroke across it, from the upper left to the lower right, with a gap at both sides.
+    let (ax, ay, bx, by, sw) = (x + s * 0.17, y + s * 0.10, x + s * 0.83, y + s * 0.90, (s * 0.10).max(1.1));
+    let across = |px: f32, py: f32| {
+        let (dx, dy) = (bx - ax, by - ay);
+        let t = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+        let (qx, qy) = (px - ax - dx * t, py - ay - dy * t);
+        libm::sqrtf(qx * qx + qy * qy)
+    };
+    // (It closes as the strength comes: no pixel jumps.)
+    let gap = sw * 1.15 * off - 0.5 * (1.0 - off);
+    cv.shape(bounds, |px, py| fan(px, py, r).max(gap - across(px, py)), |_, _| c, a * (0.20 + 0.20 * off));
+    if off > 0.0 { cv.shape(bounds, |px, py| across(px, py) - sw * 0.5, |_, _| c, a * 0.78 * off); }
     // Three non-overlapping radial sections: lower, middle and outer.
     for i in 0..3 {
         let opacity = a * 0.82 * (strength - i as f32).clamp(0.0, 1.0);
@@ -207,6 +209,58 @@ pub fn bin(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
     for x in [-0.1, 0.1] { cv.line(cx + s * x, cy - s * 0.02, cx + s * x, cy + s * 0.28, line * 0.8, c, a); }
 }
 
+/// A page with lines of writing: Documents.
+pub fn documents(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
+    let line = (s * 0.087).max(0.8);
+    let (x, y, w, h) = (cx - s * 0.36, cy - s * 0.46, s * 0.72, s * 0.92);
+    cv.fill_rrect(x, y, w, h, s * 0.15, c, a * 0.24);
+    cv.stroke_rrect(x, y, w, h, s * 0.15, line, c, a);
+    for (dy, k) in [(-0.17, 0.19), (0.03, 0.19), (0.23, 0.04)] { cv.line(cx - s * 0.19, cy + s * dy, cx + s * k, cy + s * dy, line, c, a); }
+}
+
+/// An arrow coming down into a tray: Downloads.
+pub fn downloads(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
+    let line = (s * 0.105).max(0.9);
+    let all = [[0.0, -0.44, 0.0, 0.14], [-0.22, -0.07, 0.0, 0.15], [0.22, -0.07, 0.0, 0.15], [-0.40, 0.16, -0.40, 0.40], [-0.40, 0.40, 0.40, 0.40], [0.40, 0.40, 0.40, 0.16]];
+    cv.lines(&all.map(|[x0, y0, x1, y1]| [cx + s * x0, cy + s * y0, cx + s * x1, cy + s * y1]), line, c, a);
+}
+
+/// A window with a prompt in it: Projects.
+pub fn projects(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
+    if cv.is_turned() { return cv.upright(cx, 0.0, |cv, cx| projects(cv, cx, cy, s, c, a)); }
+    let line = (s * 0.087).max(0.8);
+    cv.fill_rrect(cx - s * 0.48, cy - s * 0.40, s * 0.96, s * 0.80, s * 0.17, c, a * 0.24);
+    cv.stroke_rrect(cx - s * 0.48, cy - s * 0.40, s * 0.96, s * 0.80, s * 0.17, line, c, a);
+    cv.lines(&[[cx - s * 0.25, cy - s * 0.15, cx - s * 0.07, cy], [cx - s * 0.07, cy, cx - s * 0.25, cy + s * 0.15],
+        [cx + s * 0.05, cy + s * 0.17, cx + s * 0.25, cy + s * 0.17]], line, c, a);
+}
+
+/// One in front and one at each side: Team.
+pub fn team(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
+    for side in [-1.0, 1.0] {
+        cv.fill_circle(cx + side * s * 0.33, cy - s * 0.13, s * 0.12, c, a * 0.62);
+        cv.fill_rrect(cx + side * s * 0.36 - s * 0.14, cy + s * 0.06, s * 0.28, s * 0.27, s * 0.13, c, a * 0.62);
+    }
+    cv.fill_circle(cx, cy - s * 0.21, s * 0.165, c, a);
+    cv.fill_rrect(cx - s * 0.245, cy + s * 0.02, s * 0.49, s * 0.40, s * 0.19, c, a);
+}
+
+/// A clock: what is in Temporary goes again.
+pub fn temporary(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
+    if cv.is_turned() { return cv.upright(cx, 0.0, |cv, cx| temporary(cv, cx, cy, s, c, a)); }
+    let line = (s * 0.087).max(0.8);
+    cv.fill_circle(cx, cy, s * 0.44, c, a * 0.24);
+    cv.stroke_circle(cx, cy, s * 0.42, line, c, a);
+    cv.lines(&[[cx, cy - s * 0.22, cx, cy + s * 0.01], [cx, cy + s * 0.01, cx + s * 0.16, cy + s * 0.11]], line, c, a);
+}
+
+/// A USB stick: a disk that can be taken out.
+pub fn stick(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
+    let line = (s * 0.087).max(0.8);
+    cv.stroke_rrect(cx - s * 0.17, cy - s * 0.48, s * 0.34, s * 0.36, s * 0.05, line, c, a);
+    cv.fill_rrect(cx - s * 0.28, cy - s * 0.17, s * 0.56, s * 0.64, s * 0.14, c, a);
+}
+
 pub fn disk(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
     let (x, y) = (cx - s * 0.46, cy - s * 0.36);
     cv.fill_rrect(x, y, s * 0.92, s * 0.72, s * 0.17, c, a * 0.24);
@@ -268,9 +322,8 @@ pub fn folder_rich(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, name: &str, 
             identity::folder_mark(cv, name, gx, gy, gs);
         }
         "Downloads" => {
-            cv.line(gx, gy - gs * 0.35, gx, gy + gs * 0.18, gs * 0.095, WHITE, 0.93);
-            cv.line(gx, gy + gs * 0.18, gx + gs * 0.2, gy - gs * 0.02, gs * 0.095, WHITE, 0.93);
-            cv.line(gx, gy + gs * 0.18, gx - gs * 0.2, gy - gs * 0.02, gs * 0.095, WHITE, 0.93);
+            let tip = gy + gs * 0.18;
+            cv.lines(&[[gx, gy - gs * 0.35, gx, tip], [gx, tip, gx + gs * 0.2, gy - gs * 0.02], [gx, tip, gx - gs * 0.2, gy - gs * 0.02]], gs * 0.095, WHITE, 0.93);
         }
         _ if w > 40.0 => cv.fill_rrect(gx - gs * 0.30, gy, gs * 0.60, gs * 0.13, gs * 0.065, WHITE, 0.46),
         _ => {}
@@ -345,9 +398,8 @@ pub fn restart(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
 
 /// Right arrow in a circle (submit).
 pub fn arrow_right(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
-    cv.line(cx - s * 0.3, cy, cx + s * 0.28, cy, s * 0.12, c, a);
-    cv.line(cx + s * 0.28, cy, cx + s * 0.06, cy - s * 0.22, s * 0.12, c, a);
-    cv.line(cx + s * 0.28, cy, cx + s * 0.06, cy + s * 0.22, s * 0.12, c, a);
+    let tip = cx + s * 0.28;
+    cv.lines(&[[cx - s * 0.3, cy, tip, cy], [tip, cy, cx + s * 0.06, cy - s * 0.22], [tip, cy, cx + s * 0.06, cy + s * 0.22]], s * 0.12, c, a);
 }
 
 /// Shield with a tick (security toasts).
@@ -365,8 +417,7 @@ pub fn shield(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
 
 pub fn tick(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
     if cv.is_turned() { return cv.upright(cx, 0.0, |cv, cx| tick(cv, cx, cy, s, c, a)); }
-    cv.line(cx - s * 0.3, cy, cx - s * 0.08, cy + s * 0.22, s * 0.14, c, a);
-    cv.line(cx - s * 0.08, cy + s * 0.22, cx + s * 0.32, cy - s * 0.22, s * 0.14, c, a);
+    cv.lines(&[[cx - s * 0.3, cy, cx - s * 0.08, cy + s * 0.22], [cx - s * 0.08, cy + s * 0.22, cx + s * 0.32, cy - s * 0.22]], s * 0.14, c, a);
 }
 
 /// Half-filled circle (appearance).
@@ -423,6 +474,27 @@ mod motion_profile_tests {
 #[cfg(test)]
 mod status_refinement_tests {
     use super::*;
+    /// Not connected, a weak network and a good one look different at every size, and signs that let the ground through have no
+    /// denser spots where their parts meet.
+    #[test]
+    fn status_signs_differ_and_have_no_seams() {
+        let far = |a: &[u32], b: &[u32]| a.iter().zip(b).filter(|(a, b)| (**a & 255).abs_diff(**b & 255) > 24).count();
+        for s in [14usize, 19, 28] {
+            let side = s + 6;
+            let wifi = |k: f32| { let mut cv = Canvas::new(side, side, 0); wifi_expressive(&mut cv, 3.0, 3.0, s as f32, k, WHITE, 0.95); cv.px };
+            let all = [0.0, 1.0, 2.0, 3.0].map(wifi);
+            for i in 0..4 { for j in 0..i { let n = far(&all[i], &all[j]); assert!(n * 100 > s * s * 4, "{i} and {j} at {s}: {n}"); } }
+            // On its way from one to the other it never jumps.
+            for k in 0..60 { let n = far(&wifi(k as f32 * 0.05), &wifi(k as f32 * 0.05 + 0.05)); assert!(n * 100 < s * s * 6, "step {k} at {s}: {n}"); }
+            let densest = |draw: &dyn Fn(&mut Canvas)| { let mut cv = Canvas::new(side * 2, side * 2, 0); draw(&mut cv); cv.px.iter().map(|c| c & 255).max().unwrap() };
+            let mid = side as f32;
+            for draw in [&(|cv: &mut Canvas| crate::volume::speaker(cv, mid, mid, s as f32, Some((40, true)), WHITE, 0.5)) as &dyn Fn(&mut Canvas),
+                &|cv: &mut Canvas| arrow_right(cv, mid, mid, s as f32, WHITE, 0.5), &|cv: &mut Canvas| tick(cv, mid, mid, s as f32, WHITE, 0.5),
+                &|cv: &mut Canvas| downloads(cv, mid, mid, s as f32, WHITE, 0.5)] {
+                assert!((120..=129).contains(&densest(draw)), "{} at {s}", densest(draw));
+            }
+        }
+    }
     #[test]
     fn finite_motion_is_monotone_and_settles_exactly() {
         assert_eq!(settle_motion(-1.0), 0.0);
