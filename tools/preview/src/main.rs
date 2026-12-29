@@ -129,7 +129,7 @@ struct Apps;
 impl aurora_gfx::provider::Provider for Apps {
     fn app_face(&mut self, app: &str) -> Option<aurora_gfx::provider::AppFace> {
         let all = [include_str!("../../../userland/apps/edit.manifest"), include_str!("../../../userland/apps/pictures.manifest"), include_str!("../../../userland/apps/pdfview.manifest"),
-            include_str!("../../../apps/calculator/app.manifest"), include_str!("../../../apps/archive/app.manifest"), include_str!("../../../apps/clocks/app.manifest")];
+            include_str!("../../../apps/calculator/app.manifest"), include_str!("../../../apps/archive/app.manifest"), include_str!("../../../apps/clocks/app.manifest"), include_str!("../../../apps/fractals/app.manifest")];
         let of = |m: &str, key: &str| m.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).unwrap_or("").to_string();
         all.iter().map(|m| aurora_gfx::provider::AppFace { name: of(m, "name"), title: of(m, "title"), icon: of(m, "icon"), opens: Vec::new() }).find(|f| f.name == app || f.title == app)
             // Programs that bring no icon.

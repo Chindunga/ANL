@@ -6,6 +6,7 @@
 use super::{buffers::{BufferDesc, BufferHandle, BufferPool, Usage}, pipeline::{self, Bound, ComputePipeline, Dispatch, Kind, Layout, RunError}, resources::ImagePool, shader::{self, Fault, Shader},
     spirv::{Module, Stage}, venus::{call::Memory, device::{self, Device, Host, Use}}, Capabilities, SoftwareQueue};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+pub mod serve;
 
 /// How much a program may have, and the longest buffer.
 #[derive(Clone, Copy, Debug)]

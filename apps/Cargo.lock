@@ -838,6 +838,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fractals"
+version = "1.0.0"
+dependencies = [
+ "aurora-sdk",
+ "fractals-logic",
+]
+
+[[package]]
+name = "fractals-logic"
+version = "1.0.0"
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

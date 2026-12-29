@@ -6894,6 +6894,31 @@ def gpu_worker_checks(q, n, where, limit):
     for m in re.finditer(r"gputest: (8 runs[^\n]*|endless[^\n]*)", text): print("host: gputest: " + m.group(1).strip())
     if re.search(r"gpud \(pid \d+\) went on without its program", text): failures.append("gputest: a gpud did not end with its program")
 
+def fractals_app(q):
+    """The Fractals app on the GPU: whole pictures, looked into with keys, wheel and hand, and a Julia set."""
+    q.run("pkg install fractals", r"out: [^\n]*installed[^\n]*fractals", 30)
+    n = q.mark(); q.run("run fractals", r"started fractals as pid \d+")
+    m = wait_for(r'wm: open app window "Fractals" 640x460 at (\d+),(\d+)', n, 40)
+    if not m or not wait_for(r"proc: fractals: on the graphics card", n, 30): failures.append("fractals: it did not start on the graphics card"); return
+    x, y = int(m.group(1)), int(m.group(2))
+    whole = r"proc: fractals: a picture of 640x\d+ in (\d+) ms, (\d+) steps"
+    first = wait_for(whole, n, 60)
+    if not first: failures.append("fractals: no picture"); return
+    time.sleep(1.0); q.shot("fractals")
+    n = q.mark()
+    for _ in range(3): q.mon("sendkey equal", 0.3)
+    deeper = wait_for(whole.replace(r"(\d+) steps", r"(?!120 )(\d+) steps"), n, 60)
+    if not deeper: failures.append("fractals: it did not go deeper"); return
+    # Dragged to the right: the picture is computed again; then the Julia set of the place in the middle.
+    n = q.mark(); q.drag(x + 200, y + 150, x + 330, y + 190); time.sleep(0.5)
+    if not wait_for(whole, n, 60): failures.append("fractals: it does not follow the hand")
+    q.shot("fractals-deeper")
+    n = q.mark(); q.type("j", enter=False)
+    if not wait_for(r"proc: fractals: a Julia set", n, 20) or not wait_for(whole, n, 60): failures.append("fractals: no Julia set")
+    time.sleep(1.0); q.shot("fractals-julia")
+    print(f"host: fractals: the whole set in {first.group(1)} ms, deeper in {deeper.group(1)} ms")
+    n = q.mark(); q.mon("sendkey ctrl-w", 0.3); wait_for(r'wm: app window "Fractals" gone', n, 20)
+
 def gpu_vulkan_smoke():
     """Vulkan for programs: a virtio-gpu whose host takes Vulkan calls (Venus; Mesa's software driver without a GPU). Programs
     compute on it through workers of their own; a shader without an end, a driver that ends and a device that is reset
@@ -6923,6 +6948,7 @@ def gpu_vulkan_smoke():
     for i in range(6): q.run(f"echo vulkan-line-{i}", rf"vulkan-line-{i}")
     time.sleep(1.0); q.shot("vulkan-after"); check_lit("vulkan-after")
     if open("target/shots/vulkan-before.ppm", "rb").read() == open("target/shots/vulkan-after.ppm", "rb").read(): failures.append("vulkan: nothing typed after the test reached the screen")
+    fractals_app(q)
     # A driver that ends takes its workers' work with it. The one that is started in its place takes new workers.
     q.run("become admin 0000", r"admin")
     n = q.mark(); q.run("run gputest hold"); wait_for(r"gputest hold: computes on the GPU", n, 30); time.sleep(3)

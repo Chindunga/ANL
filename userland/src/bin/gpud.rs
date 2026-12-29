@@ -12,15 +12,15 @@
 #![no_main]
 extern crate alloc;
 use alloc::vec::Vec;
-use aurora_userland::gpuipc::{self as ipc, Answer, Ask};
 use aurora_userland::sysabi::{self as s, Errno};
 use aurora_userland::*;
 use core::mem::offset_of;
 use core::ptr::{addr_of_mut, read_volatile as rv, write_volatile as wv};
 use core::sync::atomic::{fence, Ordering};
-use gfx::agx::compute::{self, Error, Worker};
+use gfx::agx::compute::serve::{ipc::{self, Answer, Ask}, serve, Shared};
+use gfx::agx::compute::{self, Worker};
 use gfx::agx::venus::call::Memory;
-use gfx::agx::venus::device::{self, marked, Device, Host, Lost, Until, Use, LEAST_ROOM, MARK};
+use gfx::agx::venus::device::{self, marked, Device, Host, Lost, Until, LEAST_ROOM, MARK};
 #[path = "../../../abi/gpubox.rs"]
 #[allow(dead_code)]
 mod gpubox;
@@ -72,15 +72,18 @@ struct Start { p: Peer, line: (u32, u32), heap: usize }
 /// The channel to the program, and the memory shared with it.
 struct Peer { h: u32, mem: *mut u8, logs: bool }
 impl Peer {
-    /// Copies out of the shared memory: the program may change it at any time.
-    fn take(&self, n: usize) -> Option<Vec<u8>> {
-        if n > ipc::DATA_BYTES { return None; }
-        let mut v = alloc::vec![0; n];
-        unsafe { core::ptr::copy_nonoverlapping(self.mem, v.as_mut_ptr(), n) };
-        Some(v)
-    }
-    fn give(&self, b: &[u8]) { let n = b.len().min(ipc::DATA_BYTES); unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), self.mem, n) } }
     fn log(&self, l: impl FnOnce(&mut Line) -> &mut Line) { if self.logs { l(Line::new().s("gpud: ")).say(); } }
+}
+
+impl Shared for Peer {
+    fn take(&self, n: usize) -> Vec<u8> {
+        let mut v = alloc::vec![0; n.min(ipc::DATA_BYTES)];
+        // SAFETY: the shared memory is mapped as long as this process lives, and is so long.
+        unsafe { core::ptr::copy_nonoverlapping(self.mem, v.as_mut_ptr(), v.len()) };
+        v
+    }
+    // SAFETY: as above.
+    fn give(&mut self, b: &[u8]) { let n = b.len().min(ipc::DATA_BYTES); unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), self.mem, n) } }
 }
 
 /// Device memory in the window: the number the device knows it by, where it is, how long.
@@ -218,55 +221,26 @@ fn place(s: &Start) -> Worker<Gpu> {
     }
 }
 
-fn serve(p: &Peer, w: &mut Worker<Gpu>, q: &Ask, more: &[u8]) -> Answer {
-    let answer = |state, a, b| Answer { nr: q.nr, state, a, b };
-    let r = match q.op {
-        ipc::ABOUT => { let on = w.device().is_some(); return answer(ipc::DONE, if on { ipc::ON_DEVICE } else { ipc::ON_PROCESSOR }, w.limits().bytes as u32); }
-        ipc::BUFFER => match q.b { ipc::UNIFORM => w.buffer(q.a as u64, Use::Uniform), ipc::STORAGE => w.buffer(q.a as u64, Use::Storage), _ => Err(Error::Unknown) },
-        ipc::DROP => w.drop(q.a).map(|_| 0),
-        ipc::WRITE => p.take(q.c as usize).ok_or(Error::Range).and_then(|d| w.write(q.a, q.b as u64, &d)).map(|_| 0),
-        ipc::READ if q.c as usize <= ipc::DATA_BYTES => { let mut d = alloc::vec![0; q.c as usize]; w.read(q.a, q.b as u64, &mut d).map(|_| { p.give(&d); 0 }) }
-        ipc::COMPUTE => match (p.take(q.a as usize), core::str::from_utf8(more)) { (Some(m), Ok(entry)) => w.pipeline(&m, entry), _ => Err(Error::Range) },
-        ipc::GROUP if q.b as usize <= ipc::BINDINGS => {
-            let them = p.take(q.b as usize * 12).unwrap_or_default();
-            let them: Vec<_> = them.chunks_exact(12).filter_map(ipc::words::<3>).map(|w| (w[0], w[1], w[2])).collect();
-            w.group(q.a, &them)
-        }
-        ipc::RUN => {
-            let t0 = uptime_ms();
-            let r = w.run(q.a, more, [q.b, q.c, q.d]);
-            p.log(|l| l.s("ran ").u(q.b as u64).s(" x ").u(q.c as u64).s(" x ").u(q.d as u64).s(if r.is_ok() { " workgroups in " } else { " workgroups, not to the end, in " }).u(uptime_ms() - t0).s(" ms"));
-            r.map(|_| 0)
-        }
-        _ => Err(Error::Unknown),
-    };
-    match r {
-        Ok(id) => answer(ipc::DONE, id, 0),
-        Err(e) => {
-            use gfx::agx::shader::Error as S;
-            match e {
-                Error::Unknown | Error::Range => answer(ipc::WRONG, 0, 0),
-                Error::Limit => answer(ipc::LIMIT, 0, 0),
-                Error::Shader(S::Limit | S::Allocation) => answer(ipc::LIMIT, 0, 0),
-                Error::Shader(S::Unsupported { word, .. } | S::Invalid { word, .. }) => answer(ipc::SHADER, word as u32, 0),
-                Error::Shader(_) | Error::Unsupported => answer(ipc::SHADER, 0, 0),
-                Error::Binding { set, binding } => answer(ipc::BINDING, set, binding),
-                Error::Endless => answer(ipc::ENDLESS, 0, 0),
-                Error::Lost => answer(ipc::LOST, 0, 0),
-            }
-        }
+/// Does what the program asks for, and notes in the log of a test image how long work took.
+fn work(p: &mut Peer, w: &mut Worker<Gpu>, q: &Ask, more: &[u8]) -> Answer {
+    let t0 = uptime_ms();
+    let a = serve(w, q, more, p);
+    if q.op == ipc::RUN {
+        p.log(|l| l.s("ran ").u(q.b as u64).s(" x ").u(q.c as u64).s(" x ").u(q.d as u64).s(if a.state == ipc::DONE { " workgroups in " } else { " workgroups, not to the end, in " }).u(uptime_ms() - t0).s(" ms"));
     }
+    a
 }
 
 extern "C" fn run() -> ! {
-    let Some(s) = (unsafe { (*addr_of_mut!(START)).take() }) else { bail("no program") };
+    let Some(mut s) = (unsafe { (*addr_of_mut!(START)).take() }) else { bail("no program") };
     let mut w = None;
     let mut b = alloc::vec![0u8; ipc::ASK + ipc::MORE_MAX];
     loop {
         match chan_read(s.p.h, &mut b, &mut []) {
             Ok((n, _)) => {
                 let Some(q) = Ask::from(&b[..n]) else { bail("a request that is none") };
-                let a = serve(&s.p, w.get_or_insert_with(|| place(&s)), &q, &b[ipc::ASK..n]);
+                let w = w.get_or_insert_with(|| place(&s));
+                let a = work(&mut s.p, w, &q, &b[ipc::ASK..n]);
                 fence(Ordering::SeqCst);
                 // (One request at a time, so there is always room. If the program is gone, the next read says so.)
                 let _ = chan_write(s.p.h, &a.bytes(), &[]);

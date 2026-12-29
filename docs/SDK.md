@@ -272,6 +272,43 @@ can only compute ([ADR 0014](adr/0014-pdf-documents.md)): a document that is bro
 `Said::Ready` has the title and the size of each page in points (1/72 inch). Pages count from 0. At `k` pixels for each point a page has `side(points, k)`
 pixels each way. [PDF Viewer](PDF.md) (`userland/sdk/src/bin/pdfview.rs`) uses all of it; how it lays out pages and selects text is in `pdf/view`.
 
+## Computing with shaders
+
+`aurora_sdk::gpu` (1.24, ABI 1.46) runs compute shaders of the app's own: on the graphics card where the system can use one, elsewhere on the
+processor, with the same results. A process of the system's own does it, one for each time it is started, locked in so that it can only compute
+([ADR 0015](adr/0015-programs-and-the-gpu.md)): a shader that is broken or never ends can harm neither the app nor the screen. An app
+needs no permission for it.
+
+```rust
+let mut gpu = gpu::start()?;                              // in App::build, say
+let p = gpu.pipeline(include_bytes!("twice.spv"), "main");
+let b = gpu.buffer(4096, Kind::Storage);
+let g = gpu.group(p, &[(0, 0, b)]);                       // set 0, binding 0
+gpu.write(b, 0, numbers);
+gpu.run(g, &[], [16, 1, 1]);                              // workgroups
+let answer = gpu.read(b, 0, 4096);
+// in App::work:
+while let Some(said) = gpu.step() { if let Said::Data(r, bytes) = said { if r == answer { /* there it is */ } } }
+```
+
+None of these calls waits. Everything is done in the order it was asked for, and may name what was made just before.
+
+| Call | Does |
+|---|---|
+| `gpu::start()` | Starts a worker. `Errno::Again` if too many are at work (an app may have two); `Errno::NoSys` before ABI 1.46. |
+| `.pipeline(module, entry)` | A compute shader in SPIR-V, as `glslangValidator -V` makes it, up to 250 KiB. What it may use is in [AGX.md](AGX.md#profile-1): storage and uniform buffers, push constants, shared memory; no textures or images. |
+| `.buffer(bytes, kind)`, `.group(pipeline, …)` | A buffer of zeros, and which buffers go to which binding. |
+| `.write(…)`, `.run(group, push, count)`, `.read(…)` | Data into a buffer, work, data out of one; in whole words of 4 bytes. |
+| `.drop_buffer(…)`, `.drop_pipeline(…)`, `.drop_group(…)` | Lets go of something. What still needs it keeps it. |
+| `.step()` | What has come, as a `Said`; call it from `App::work` until it gives None. |
+| `gpu::waits(&gpu)` | Return it from `App::waits`, so that `work` is called as soon as there is an answer. |
+
+`Said::Ready` comes first and says whether it is the graphics card and how many bytes all buffers may have (48 MiB, less on a small computer).
+`Said::Refused` names what could not be done and why, with the word of the module for a shader; the rest goes on. After `Said::Lost` everything
+is gone, because the card's driver was started again or a piece of work took more than 5 seconds: start another worker. A long picture is
+therefore computed in pieces of some 50 ms, which also lets the app answer the hand in between. [Fractals](../apps/fractals)
+(`apps/fractals/src/main.rs`) does all of this. `aurora_sdk::time::uptime_ms()` measures how long something took.
+
 ## Drag and drop
 
 Text fields and areas give and take text by themselves (1.9). For its own things an app calls `cx.drag(text)` while the button is
@@ -364,14 +401,14 @@ memory the app may have (`memory_limit()`): a large one on a small computer has 
 
 | Version | Rule |
 |---|---|
-| SDK version | `appkit::SDK_VERSION` is 1.23 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader; 1.4 undo, finding, tabs, double presses, and windows that change their size and title; 1.5 files read in parts; 1.6 the date and time; 1.7 files written in parts; 1.8 the menu of a text; 1.9 dragging text; 1.10 long work in pieces; 1.11 the app's menus on the bar; 1.12 printing; 1.13 limiting oneself, new folders, choosing a folder, the time in other places, and what a project of its own needs; 1.14 watching files; 1.15 sound of its own; 1.16 notifications with buttons; 1.17 PDF documents and password fields; 1.18 as much memory as the computer has for one program; 1.19 the file that shows in a window; 1.20 the person's language; 1.21 double presses as the system counted them; 1.22 windows laid out from the right; 1.23 windows as sharp as the screen). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
+| SDK version | `appkit::SDK_VERSION` is 1.24 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader; 1.4 undo, finding, tabs, double presses, and windows that change their size and title; 1.5 files read in parts; 1.6 the date and time; 1.7 files written in parts; 1.8 the menu of a text; 1.9 dragging text; 1.10 long work in pieces; 1.11 the app's menus on the bar; 1.12 printing; 1.13 limiting oneself, new folders, choosing a folder, the time in other places, and what a project of its own needs; 1.14 watching files; 1.15 sound of its own; 1.16 notifications with buttons; 1.17 PDF documents and password fields; 1.18 as much memory as the computer has for one program; 1.19 the file that shows in a window; 1.20 the person's language; 1.21 double presses as the system counted them; 1.22 windows laid out from the right; 1.23 windows as sharp as the screen; 1.24 computing with shaders). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
 | Supported systems | ABI 1.15 and later (`appkit::compat::MIN_ABI`). `Features::for_abi(aurora_sdk::abi_minor())` says what a system offers, and the runner checks it. |
 | Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop, before 1.29 no mouse wheel, and before 1.30 no Page Up and Page Down, while the arrow keys come without Shift and the screen reader knows only the window's title. Before 1.31 windows keep their size and title, before 1.33 there is no menu of a text, before 1.34 no text is dragged, before 1.35 an app's menus are in its window, before 1.36 an app cannot print, before 1.37 Ctrl with a digit or a sign does not reach it, so a shortcut like `Ctrl+1` does nothing there, and files on other disks (`/media`) cannot be watched, before 1.38 it has no sound of its own, before 1.39 its notifications have no buttons, before 1.40 there are no PDF documents, before 1.41 an app has 16 MiB at most, before 1.42 it is started again without its file, before 1.43 it is in English, and before 1.45 its windows are enlarged on screens with small pixels. |
 | How it is tested | `appkit` has host tests (48, plus the API tests). The QEMU display suite (`sdk_app` in `scripts/qemu-test.py`) runs `sdkdemo`, which checks the services itself. The suite then drives it as a person would: typing, clicks, the clipboard keys, a notification, the save dialog, losing and regaining the focus, and closing it. It drives `sdkpad` as well (`sdk_pad`), and the accessibility suite does with the screen reader on (`accessible_app`). |
 
 ## The samples
 
-The apps in [`apps/`](../apps) (Calculator, Archive and Clock) are built with the SDK alone, as anybody's would be
+The apps in [`apps/`](../apps) (Calculator, Archive, Clock and Fractals) are built with the SDK alone, as anybody's would be
 ([what each shows](DEVELOPERS.md#2-write-the-app)). The QEMU suite `apps` installs and uses them. The others are part of the SDK's own crate:
 
 `userland/sdk/src/bin/sdkdemo.rs` uses every service of the SDK, and the QEMU display suite drives it:

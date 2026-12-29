@@ -736,7 +736,9 @@ The way from a program to the device ([ADR 0015](adr/0015-programs-and-the-gpu.m
 
 | Part | What it does |
 | --- | --- |
-| `userland/src/gpu.rs` | `Gpu`: what a program uses. Buffers, a pipeline from SPIR-V, groups, runs; each call waits for its answer. `on_device()` says where the work is done. |
+| `appkit/src/gpu.rs`, `userland/sdk/src/gpu.rs` | What an app uses ([SDK](SDK.md#computing-with-shaders)): a queue of requests that never waits. The first of the two is tested on the host. |
+| `userland/src/gpu.rs` | `Line`, the bare way to a worker, and `Gpu`, whose calls each wait for their answer, for tests and tools. |
+| `gfx/src/agx/compute/serve.rs` | What a request does. `gpud`, the host tests and the fuzz target `gpu` (a program that asks for anything, a worker that answers anything) use the same. |
 | `userland/src/bin/gpud.rs` | The worker. `venus::device` on a `Host` that goes through box and window, or the interpreter, both behind `gfx/src/agx/compute.rs`. |
 | `kernel/src/helperport.rs` | Starts a worker, locked in, and ends one that outlives its program. The same code serves `pdfd`. |
 | `kernel/src/gpuport.rs` | Gives out the driver's four places; knows of no message. |
@@ -748,7 +750,7 @@ of them on the GPU; whoever comes later computes on the processor.
 
 `run gputest` compares the results with the interpreter in its own process, sends broken shaders and wrong numbers, goes beyond the
 limits, and runs a shader that never ends. It runs without a GPU in the `hardening` suite. `ONLY=gpu-vulkan` (QEMU with `venus=on`; the host needs virglrenderer with Venus, `virgl_render_server` and a Vulkan driver) runs it
-on the device, then ends the driver under a computing program, and then has the device reset.
+on the device, looks at the app `apps/fractals` there, then ends the driver under a computing program, and then has the device reset.
 
-Open: textures, images and drawing (the calls for them are not written yet); pictures that go to the desktop; an interface in the
-SDK that does not wait.
+Open: textures, images and drawing (the calls for them are not written yet), and pictures that go to the desktop without passing
+through the program's memory.

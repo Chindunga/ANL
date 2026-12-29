@@ -128,7 +128,7 @@ Everything below runs in QEMU only; the full list is in [CHANGELOG.md](CHANGELOG
 - **Application SDK (ABI 1.23):** third-party graphical apps are built on `appkit` and `aurora-sdk`. These give a
   lifecycle, input, standard controls (menus and text areas among them), a file dialog, the clipboard, notifications, appearance, sound, the network,
   and drag and drop from Files with a one-time read ([SDK guide](docs/SDK.md)). `aurora-dev new` begins an app in a folder of
-  its own ([guide](docs/DEVELOPERS.md)); Calculator, Archive (zip files) and Clock in `apps/` are made that way and offered in Software. The 1.x
+  its own ([guide](docs/DEVELOPERS.md)); Calculator, Archive (zip files), Clock and Fractals (computed by the graphics card) in `apps/` are made that way and offered in Software. The 1.x
   interface is pinned by a compatibility test.
 - **Desktop fundamentals:**
   - A notification centre (click the clock): history, Do Not Disturb, and Reopen for apps that stopped.

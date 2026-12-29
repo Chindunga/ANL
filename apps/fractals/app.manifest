@@ -1,0 +1,7 @@
+name=fractals
+version=1.0.0
+abi=1
+title=Fractals
+summary=Mandelbrot and Julia sets, computed by the graphics card
+sandbox=app
+icon=#1B1147 #06122F; disc 42 52 24 #FFB454; disc 71 52 11 #FF7A59; disc 40 25 9 #FFD98A; disc 40 79 9 #FFD98A; disc 85 52 5 #FF5F8F; disc 42 52 14 #2A1A5E; disc 71 52 6 #2A1A5E

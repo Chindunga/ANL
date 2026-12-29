@@ -1,0 +1,5 @@
+[package]
+name = "fractals-logic"
+version = "1.0.0"
+edition = "2021"
+description = "Which part of a set the Fractals app shows, and in what order it is computed"

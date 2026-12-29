@@ -35,7 +35,7 @@ in this checkout by its path. The name must start with your developer id (next s
 [SDK](SDK.md#a-first-app) goes on from there. `scripts/new-app.sh` does all of this page's steps up to section 5 in an empty folder,
 and CI runs it.
 
-Three apps show the way. They are in [`apps/`](../apps), a workspace of its own that uses the SDK and nothing else of this
+Four apps show the way. They are in [`apps/`](../apps), a workspace of its own that uses the SDK and nothing else of this
 repository, and the image offers them in Software:
 
 | App | Shows |
@@ -43,6 +43,7 @@ repository, and the image offers them in Software:
 | `apps/calculator` | A field and buttons that work together, the clipboard, a menu on the bar. Asks for no permission |
 | `apps/archive` | Files that Files opens in the app (`opens=zip`), a list, long work in pieces with progress and Stop, files dropped on the window, limiting itself to the folders it needs (`keep_to`) |
 | `apps/clocks` | The time in other places, notifications, settings kept in the app's own folder, drawing an image |
+| `apps/fractals` | Computing with a shader of the app's own, on the graphics card where there is one; a picture that follows the hand while it is computed in pieces |
 
 What such an app works out is in a crate beside it (`logic/`) that needs no AuroraOS, so `cargo test` in `apps/` tests it
 on any computer. `userland/sdk/src/bin/sdkdemo.rs` uses every other part of the SDK.

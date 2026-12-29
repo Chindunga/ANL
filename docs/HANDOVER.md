@@ -72,7 +72,8 @@ How it works is in [KERNEL.md](KERNEL.md), "Sessions at the screen". The QEMU su
   `shader/run.rs` does them, `gfx/src/agx/pipeline.rs` draws and computes with them. `scripts/test-agx-shaders.sh` compares
   that with the machine's Vulkan device. What is in the subset is in [AGX.md](AGX.md), "Profile 1". Whoever adds an operation
   there adds it to a shader in `gfx/shaders`, so that it is compared, and runs the fuzz target `spirv`. Programs send
-  shaders: `gpud` checks and runs them, with that program's limits of memory and steps (`gfx/src/agx/compute.rs`).
+  shaders: `gpud` checks and runs them, with that program's limits of memory and steps (`gfx/src/agx/compute.rs`,
+  `compute/serve.rs`; fuzz target `gpu`). Apps do it with `aurora_sdk::gpu`; `apps/fractals` is the example.
 - A real Vulkan device is spoken to in messages: `gfx/src/agx/venus.rs` writes the calls (Venus) and `venus/device.rs` runs
   compute shaders with them. That works on a Linux host against virglrenderer (`scripts/test-agx-venus.sh`) and in AuroraOS, where the
   display driver carries the messages and a `gpud` for each program holds a device. See
@@ -162,8 +163,8 @@ Graphics, in the order in which one thing needs the other:
    Venus (`gfx/src/agx/venus.rs`), no port of Mesa. Programs compute through
    it: `gpud`, one for each program, with the display driver as its way to
    the host ([ADR 0015](adr/0015-programs-and-the-gpu.md), suite `gpu-vulkan`).
-   Next: an SDK interface that does not wait; then textures, images and
-   drawing calls, and with them the calls in `venus/call.rs`.
+   Next: textures, images and drawing calls in `gpud` and the SDK, and with
+   them the calls in `venus/call.rs`.
 3. Connect native surfaces to the desktop through a lifecycle-aware IPC
    protocol. Test resizing, rotation, hotplug, suspend and protected screens.
    Preserve fallback when the backend or device is unavailable.
@@ -218,7 +219,7 @@ These files are touched by nearly every change. Agree who has them, and keep cha
 - `intl/src/words.rs`, `system.rs`, `menus.rs`: a row holds all five languages.
 - Numbers of interfaces: whoever changes a protocol in `abi/*ipc.rs` raises its `VERSION`, and `docs/IPC.md` and
   `docs/INTERFACES.md` with it. Two people who both take the next number will not see a conflict from git. As they stand: ABI
-  1.46, SDK 1.23, `deskipc` 30, `printipc` 7, `mediaipc` 5, `poweripc` 3, `pdfipc` 1, `gpuipc` 1. `sign_out` (method 78) was added to
+  1.46, SDK 1.24, `deskipc` 30, `printipc` 7, `mediaipc` 5, `poweripc` 3, `pdfipc` 1, `gpuipc` 1. `sign_out` (method 78) was added to
   `deskipc` 30 without a new number, so the next change should make it 31.
 
 ## What to keep to

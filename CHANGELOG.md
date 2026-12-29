@@ -18,6 +18,7 @@
 - Files: Documents, Downloads, Projects, Team and Temporary have signs of their own in the sidebar, an empty folder shows its sign, and the icons of files have an edge, so that they no longer fade into a light window.
 - In virtual machines with a 3D graphics card the screen follows faster: a frame took 31 ms in our measurement and takes 20 ms now, the longest 38 ms instead of 64. When the graphics card stops answering, the screen goes on without its 3D side. It stood still before.
 - Programs can compute with shaders of their own (SPIR-V; ABI 1.46). In virtual machines whose host offers Vulkan the graphics card does the work, everywhere else the processor, with the same results. Each program has a locked-in process of its own for that, so that a broken or endless shader harms neither the screen nor other programs.
+- Fractals is a new app in Software: the Mandelbrot set and Julia sets, computed by the graphics card where there is one, to move and to look into. Apps can do the same with `aurora_sdk::gpu` (SDK 1.24).
 - Settings: each tab is as wide as its word needs, so that long names no longer touch the edge.
 - A program that brings no icon has the first letter of its name on a tile whose colour follows the name, on the shelf, in Find, Software and Settings. All of them had the same blue tile before.
 - "Not connected" is a struck-out Wi-Fi sign, the same on the bar, the sign-in screen, in the menu and in Settings, and "saved" in the Wi-Fi menu is in the chosen language.

@@ -27,6 +27,7 @@ p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 wgproto = { path = "../wgproto" }
 wifiproto = { path = "../wifiproto" }
 aurora-gfx = { path = "../gfx" }
+appkit = { path = "../appkit" }
 acpidev = { path = "../acpidev" }
 aurora_userland = { path = "host" }
 aurora-aac = { path = "../media/vendor/rusty_aac" }
@@ -256,6 +257,13 @@ bench = false
 [[bin]]
 name = "spirv"
 path = "fuzz_targets/spirv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gpu"
+path = "fuzz_targets/gpu.rs"
 test = false
 doc = false
 bench = false

@@ -1,0 +1,38 @@
+#version 450
+// Some rows of a picture of a Mandelbrot or Julia set: how soon each point leaves, as a colour.
+//   glslangValidator -V --target-env vulkan1.1 -g0 -o fractals.spv fractals.comp && spirv-opt -O --strip-debug fractals.spv -o fractals.spv
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, set = 0, binding = 0) writeonly buffer Picture { uint at[]; } picture;
+layout(push_constant) uniform What {
+    vec2 from;      // the point at the picture's upper left corner
+    float unit;     // from one pixel to the next
+    uint wide;      // pixels in a row
+    vec2 c;         // Julia: the constant
+    uint julia;
+    uint first;     // the first of the rows
+    uint rows;
+    uint most;      // steps for one point
+    uint fine;      // each way so many points are looked at for a pixel
+} what;
+
+vec3 colour(vec2 p) {
+    vec2 z = what.julia != 0u ? p : vec2(0.0), c = what.julia != 0u ? what.c : p;
+    uint n = 0u;
+    float far = dot(z, z);
+    while (far < 256.0 && n < what.most) { z = vec2(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + c; far = dot(z, z); n++; }
+    if (far < 256.0) return vec3(0.02, 0.02, 0.05);
+    // Between two steps, so that there are no bands.
+    float t = float(n) + 1.0 - log2(0.5 * log2(far));
+    return 0.5 - 0.5 * cos(0.1 * sqrt(max(t, 0.0)) * vec3(5.0, 5.5, 6.1) + vec3(0.0, 0.35, 1.0));
+}
+
+void main() {
+    uvec2 at = gl_GlobalInvocationID.xy;
+    if (at.x >= what.wide || at.y >= what.rows) return;
+    vec3 sum = vec3(0.0);
+    for (uint j = 0u; j < what.fine; j++)
+        for (uint i = 0u; i < what.fine; i++)
+            sum += colour(what.from + what.unit * (vec2(at.x, at.y + what.first) + (vec2(i, j) + 0.5) / float(what.fine)));
+    uvec3 b = uvec3(sum / float(what.fine * what.fine) * 255.0 + 0.5);
+    picture.at[at.y * what.wide + at.x] = b.r << 16 | b.g << 8 | b.b;
+}

@@ -32,18 +32,54 @@ pub struct Pipeline(u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Group(u32);
 
-/// A worker, and all that was made with it. It ends when this is dropped.
-pub struct Gpu { h: u32, mem: *mut u8, nr: u32, on_device: bool, bytes: u32 }
+/// The way to a worker: a channel, and memory that both have. It ends when this is dropped.
+pub struct Line { h: u32, mem: *mut u8 }
+impl Line {
+    pub fn open() -> Result<Line, Errno> {
+        let r = checked(syscall(sysabi::SYS_HELPER, sysabi::HELPER_GPU, 0))?;
+        let (h, id) = (r as u32, (r >> 32) as u32);
+        match mmap_shm(id, ipc::PAGES as usize, true, false) {
+            Ok(mem) => Ok(Line { h, mem }),
+            Err(e) => { let _ = handle_close(h); Err(e) }
+        }
+    }
+    /// The handle that has something to read when there is an answer.
+    pub fn handle(&self) -> u32 { self.h }
+    /// Sends a request, with what goes behind it. One at a time.
+    pub fn send(&self, message: &[u8]) -> Result<(), Errno> { fence(Ordering::SeqCst); chan_write(self.h, message, &[]).map(|_| ()) }
+    /// The answer, if it is there. An error: the worker is gone.
+    pub fn hear(&self) -> Result<Option<[u8; ipc::ANSWER]>, Errno> {
+        let mut b = [0; ipc::ANSWER];
+        match chan_read(self.h, &mut b, &mut []) { Ok((n, _)) if n == b.len() => {} Err(Errno::Again) => return Ok(None), Ok(_) => return Err(Errno::Inval), Err(e) => return Err(e) }
+        fence(Ordering::SeqCst);
+        Ok(Some(b))
+    }
+    /// Into the shared memory, and out of it; what is longer than that is cut off.
+    pub fn put(&mut self, b: &[u8]) {
+        // SAFETY: the memory is mapped as long as this is there, it is so long, and nobody here has a reference to it.
+        unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), self.mem, b.len().min(ipc::DATA_BYTES)) }
+    }
+    pub fn take(&self, to: &mut [u8]) {
+        // SAFETY: as above.
+        unsafe { core::ptr::copy_nonoverlapping(self.mem, to.as_mut_ptr(), to.len().min(ipc::DATA_BYTES)) }
+    }
+}
+impl Drop for Line {
+    fn drop(&mut self) {
+        let _ = handle_close(self.h);
+        let _ = munmap(self.mem, ipc::BYTES);
+    }
+}
+
+/// A worker, and all that was made with it. Everything here waits until it is done; apps use the SDK's `gpu`, which does not.
+pub struct Gpu { line: Line, nr: u32, on_device: bool, bytes: u32 }
 
 /// Longer than any work may take.
-const ANSWER_MS: u64 = 120_000;
+pub const ANSWER_MS: u64 = 120_000;
 
 impl Gpu {
     pub fn start() -> Result<Gpu, Error> {
-        let r = checked(syscall(sysabi::SYS_HELPER, sysabi::HELPER_GPU, 0)).map_err(|_| Error::Busy)?;
-        let (h, id) = (r as u32, (r >> 32) as u32);
-        let Ok(mem) = mmap_shm(id, ipc::PAGES as usize, true, false) else { let _ = handle_close(h); return Err(Error::Busy) };
-        let mut g = Gpu { h, mem, nr: 0, on_device: false, bytes: 0 };
+        let mut g = Gpu { line: Line::open().map_err(|_| Error::Busy)?, nr: 0, on_device: false, bytes: 0 };
         let a = g.ask(ipc::ABOUT, [0; 4], &[])?;
         (g.on_device, g.bytes) = (a.a == ipc::ON_DEVICE, a.b);
         Ok(g)
@@ -59,14 +95,11 @@ impl Gpu {
         let mut m = [0u8; ipc::ASK + ipc::MORE_MAX];
         m[..ipc::ASK].copy_from_slice(&Ask { op, nr: self.nr, a, b, c, d }.bytes());
         m[ipc::ASK..ipc::ASK + more.len()].copy_from_slice(more);
-        fence(Ordering::SeqCst);
         // A worker that is gone, or does not answer, is of no more use, whatever the reason.
-        chan_write(self.h, &m[..ipc::ASK + more.len()], &[]).map_err(|_| Error::Lost)?;
-        chan_wait(&[self.h], ANSWER_MS).map_err(|_| Error::Lost)?;
-        let mut m = [0u8; ipc::ANSWER];
-        let (n, _) = chan_read(self.h, &mut m, &mut []).map_err(|_: Errno| Error::Lost)?;
-        fence(Ordering::SeqCst);
-        let a = Answer::from(&m[..n]).filter(|a| a.nr == self.nr).ok_or(Error::Lost)?;
+        self.line.send(&m[..ipc::ASK + more.len()]).map_err(|_| Error::Lost)?;
+        chan_wait(&[self.line.handle()], ANSWER_MS).map_err(|_| Error::Lost)?;
+        let m = self.line.hear().ok().flatten().ok_or(Error::Lost)?;
+        let a = Answer::from(&m).filter(|a| a.nr == self.nr).ok_or(Error::Lost)?;
         match a.state {
             ipc::DONE => Ok(a),
             ipc::WRONG => Err(Error::Wrong),
@@ -77,12 +110,7 @@ impl Gpu {
             _ => Err(Error::Lost),
         }
     }
-    fn put(&mut self, b: &[u8]) -> Result<(), Error> {
-        if b.len() > ipc::DATA_BYTES { return Err(Error::Limit); }
-        // SAFETY: the shared memory is so long, and nobody here has a reference to it.
-        unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), self.mem, b.len()) };
-        Ok(())
-    }
+    fn put(&mut self, b: &[u8]) -> Result<(), Error> { if b.len() > ipc::DATA_BYTES { return Err(Error::Limit); } self.line.put(b); Ok(()) }
 
     /// A buffer of zeros. The length is in whole words.
     pub fn buffer(&mut self, bytes: u32, kind: Kind) -> Result<Buffer, Error> { Ok(Buffer(self.ask(ipc::BUFFER, [bytes, match kind { Kind::Uniform => ipc::UNIFORM, Kind::Storage => ipc::STORAGE }, 0, 0], &[])?.a)) }
@@ -99,8 +127,7 @@ impl Gpu {
         for (i, part) in out.chunks_mut(ipc::DATA_BYTES).enumerate() {
             let at = at.checked_add((i * ipc::DATA_BYTES) as u32).ok_or(Error::Wrong)?;
             self.ask(ipc::READ, [b.0, at, part.len() as u32, 0], &[])?;
-            // SAFETY: as `put`.
-            unsafe { core::ptr::copy_nonoverlapping(self.mem, part.as_mut_ptr(), part.len()) };
+            self.line.take(part);
         }
         Ok(())
     }
@@ -120,11 +147,4 @@ impl Gpu {
     pub fn drop_buffer(&mut self, b: Buffer) -> Result<(), Error> { self.ask(ipc::DROP, [b.0, 0, 0, 0], &[]).map(|_| ()) }
     pub fn drop_pipeline(&mut self, p: Pipeline) -> Result<(), Error> { self.ask(ipc::DROP, [p.0, 0, 0, 0], &[]).map(|_| ()) }
     pub fn drop_group(&mut self, g: Group) -> Result<(), Error> { self.ask(ipc::DROP, [g.0, 0, 0, 0], &[]).map(|_| ()) }
-}
-
-impl Drop for Gpu {
-    fn drop(&mut self) {
-        let _ = handle_close(self.h);
-        let _ = munmap(self.mem, ipc::BYTES);
-    }
 }

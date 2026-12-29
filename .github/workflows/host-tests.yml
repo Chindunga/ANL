@@ -89,7 +89,7 @@ jobs:
         working-directory: apps
         run: |
           cargo clippy --locked -- -A clippy::all -D clippy::correctness -D clippy::suspicious
-          cargo clippy --release --locked --config aurora.toml -p archive -p calculator -p clocks -- -A clippy::all -D clippy::correctness -D clippy::suspicious
+          cargo clippy --release --locked --config aurora.toml -p archive -p calculator -p clocks -p fractals -- -A clippy::all -D clippy::correctness -D clippy::suspicious
 
   # Roadmap §14.1: known vulnerabilities in dependencies (RustSec), for the host workspace and the ring-3
   # programs. Ignored advisories, each with its reason, are in .cargo/audit.toml and userland/.cargo/audit.toml.

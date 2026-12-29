@@ -283,6 +283,8 @@ pub fn permissions() -> Permissions {
 /// Whether an error means "not allowed" (by the app's permissions, its path limits or the system).
 pub fn denied(e: Errno) -> bool { matches!(e, Errno::Acces | Errno::Perm) }
 
+/// Computing with shaders of the app's own (1.24).
+pub mod gpu;
 /// PDF documents (1.17): opened by the app, read and drawn by the system in a process of its own.
 pub mod pdf;
 /// Files, through the file service: the app's permissions and path limits apply.
@@ -471,6 +473,8 @@ pub mod net { pub use aurora_userland::{net_accept, net_close, net_listen, net_o
 /// The clock (1.6), which needs no permission.
 pub mod time {
     pub use appkit::time::{days_in_month, DateTime};
+    /// Milliseconds since the computer was started, to measure how long something takes (1.24). Nobody can set this clock.
+    pub fn uptime_ms() -> u64 { aurora_userland::uptime_ms() }
     /// The time zones of the world: `zones::find("Asia/Tokyo")`, `zones::names()`, and how far one is ahead of UTC at a moment (1.13).
     pub use gfx::intl::zones;
     /// Seconds since 1970, UTC. None on a machine without a clock.
