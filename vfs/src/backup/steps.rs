@@ -354,7 +354,7 @@ impl Restoring {
         if !c.admin && left.iter().any(|(i, _)| i.owner != c.uid || i.sphere == Sphere::System) { return Err(FsError::Denied); }
         // Privileged provisioning preserves snapshot metadata but must never
         // let a caller create an entry in a directory where normal DAC denies it.
-        dst.may_create(c, to)?;
+        restore_target(dst, c, to)?;
         if base.is_empty() { dst.provision_dir(to, c.uid, Sphere::Private)?; }
         left.reverse();
         let revision = dst.move_revision().ok_or(FsError::Busy)?;
@@ -416,7 +416,7 @@ impl Restoring {
             return Ok(false);
         }
         let Some((i, to)) = self.left.pop() else { return Ok(true) };
-        dst.may_create(&self.caller, &to)?;
+        restore_target(dst, &self.caller, &to)?;
         if i.dir {
             // A snapshot must not change attributes on a directory that
             // already exists, including duplicated directory entries.
@@ -449,6 +449,17 @@ impl Restoring {
         let Some(f) = self.long.take() else { return false };
         if let Some(w) = f.fresh { dst.abandon(w); }
         dst.remove(KERNEL, &f.to).is_err()
+    }
+}
+
+// Preserve the no-overwrite contract for an existing name the caller is
+// allowed to see (even where its parent is not writable). Do not resolve with
+// kernel credentials: an unreadable target is not evidence of permission.
+fn restore_target<D: BlockDevice>(dst: &mut AuraFs<D>, c: &Cred, to: &str) -> Result<()> {
+    match dst.resolve(c, to) {
+        Ok(_) => Err(FsError::Exists),
+        Err(FsError::NotFound) => dst.may_create(c, to),
+        Err(e) => Err(e),
     }
 }
 

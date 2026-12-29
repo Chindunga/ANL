@@ -67,6 +67,12 @@ fn backups_are_incremental_encrypted_and_restorable() {
     let bob = Cred { uid: 1001, admin: false };
     assert_eq!(store.restore(&mut dst, &first, "/home/alice", &mut src, "/home/alice/restored", &bob), Err(FsError::Denied));
     assert_eq!(store.restore(&mut dst, &first, "/home/alice", &mut src, "/home/alice", &alice), Err(FsError::Exists));
+    // Existing readable name in a system directory is Exists, but neither an
+    // inaccessible existing destination nor a new sibling is authorized.
+    src.provision_dir("/home/bob", bob.uid, aurafs::Sphere::Private).unwrap();
+    assert_eq!(store.restore(&mut dst, &first, "/home/alice", &mut src, "/home/bob", &alice), Err(FsError::Denied));
+    assert_eq!(store.restore(&mut dst, &first, "/home/alice", &mut src, "/home/new-alice", &alice), Err(FsError::Denied));
+    assert!(matches!(src.stat(&Cred::KERNEL, "/home/new-alice"), Err(FsError::NotFound)));
     assert_eq!(store.restore(&mut dst, &first, "/home/alice", &mut src, "/home/alice/restored", &alice).unwrap(), 2);
     assert_eq!(src.read_file(&alice, "/home/alice/restored/diary.txt").unwrap(), b"day one");
     let st = src.stat(&Cred::KERNEL, "/home/alice/restored/photo.raw").unwrap();
