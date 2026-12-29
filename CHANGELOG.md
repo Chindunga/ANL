@@ -21,6 +21,9 @@
 - Fractals is a new app in Software: the Mandelbrot set and Julia sets, computed by the graphics card where there is one, to move and to look into. Apps can do the same with `aurora_sdk::gpu` (SDK 1.24).
 - Programs can draw on the graphics card, too (SDK 1.25): triangles with shaders of their own, depth, textures, one picture in another. Without a card that takes Vulkan the processor draws the same pictures.
 - Models is a new app in Software: it shows STL and OBJ files, turned, moved and enlarged with the mouse, the wheel or keys, with smooth edges, drawn by the graphics card where there is one. Such files have a sign of their own in Files.
+- High contrast can be read everywhere. Panels such as Find, menus and the print sheet let the background through before, and windows, buttons and fields had no visible edges. Words are now at least 7 to 1 against what they are on, also in programs, and every window, card and button has an outline.
+- In the light and dark looks, too, all words stand out better: small grey words, words on coloured signs, what is switched off in menus, the letter in a person's circle. A test measures every word of every window, in three looks, from both directions and at two sizes (at least 4.5 to 1).
+- The sign-in screen says "Wrong password" where it asks for a password, not "Wrong PIN".
 - Fixed: a program that began to watch a folder could be told of a change made just before, as if it had come after. Files then read the folder once more than needed.
 - Settings: each tab is as wide as its word needs, so that long names no longer touch the edge.
 - A program that brings no icon has the first letter of its name on a tile whose colour follows the name, on the shelf, in Find, Software and Settings. All of them had the same blue tile before.

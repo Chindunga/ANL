@@ -272,18 +272,18 @@ pub fn accent_from(wall: &Canvas) -> Color {
 /// Monochrome window controls on the right: minimise, maximise, close.
 /// Centres are at right-16, right-44, right-72.
 pub fn controls(cv: &mut Canvas, right: f32, cy: f32, dark: bool) {
-    let fg = if dark { ON_GLASS } else { INK_2 };
-    let bg = if dark { WHITE } else { INK };
+    let (fg, bg) = if cv.strong { (WHITE, WHITE) } else if dark { (ON_GLASS, WHITE) } else { (INK_2, INK) };
+    let disc = |cv: &mut Canvas, cx: f32, a: f32| if cv.strong { cv.stroke_circle(cx, cy, 10.0, 1.0, bg, a) } else { cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 10.5, bg, a) };
     let mut cx = right - 16.0;
     // close
-    cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 10.5, bg, if dark { 0.18 } else { 0.12 });
+    disc(cv, cx, if dark { 0.18 } else { 0.12 });
     cv.line(cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, 1.6, fg, 1.0);
     cv.line(cx - 3.5, cy + 3.5, cx + 3.5, cy - 3.5, 1.6, fg, 1.0);
     cx -= 28.0;
-    cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 10.5, bg, if dark { 0.12 } else { 0.08 });
+    disc(cv, cx, if dark { 0.12 } else { 0.08 });
     cv.stroke_rrect(cx - 4.0, cy - 4.0, 8.0, 8.0, 2.0, 1.5, fg, 1.0);
     cx -= 28.0;
-    cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 10.5, bg, if dark { 0.12 } else { 0.08 });
+    disc(cv, cx, if dark { 0.12 } else { 0.08 });
     cv.line(cx - 4.0, cy + 0.5, cx + 4.0, cy + 0.5, 1.6, fg, 1.0);
 }
 
@@ -347,8 +347,9 @@ fn bar_speaker_right(w: f32, battery: bool) -> f32 { bar_status_right(w) - 36.0 
 fn bar_status_right(w: f32) -> f32 { w - BAR_PAD_X - 14.0 }
 
 fn bar_surface(cv: &mut Canvas) {
-    cv.fill_rect(0, 0, cv.w as i32, BAR_H as i32, GLASS_TINT, 0.94);
-    cv.fill_rect(0, BAR_H as i32 - 1, cv.w as i32, 1, WHITE, 0.18);
+    let (tint, a, line) = if cv.strong { (BLACK, 1.0, 1.0) } else { (GLASS_TINT, 0.94, 0.18) };
+    cv.fill_rect(0, 0, cv.w as i32, BAR_H as i32, tint, a);
+    cv.fill_rect(0, BAR_H as i32 - 1, cv.w as i32, 1, WHITE, line);
 }
 
 pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
@@ -386,8 +387,7 @@ pub fn bar_animated(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32, net_vis
     }
     keys_signs(cv, f, bar_keys_right(w, batt, b.desks.is_some()), cy, b.keys);
     let (px, py, pw, ph) = bar_find_pill(w, batt);
-    let (pa, pc) = if b.find_open { (0.30, b.accent) } else { (0.10, WHITE) };
-    cv.fill_rrect(px, py, pw, ph, 11.0, pc, pa);
+    cv.raised_row(px, py, pw, ph, 11.0, b.find_open, b.accent, 0.30, 0.10);
     icons::magnifier(cv, px + pw * 0.5, cy, 16.0, ON_GLASS, 1.0);
 }
 
@@ -740,7 +740,7 @@ pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &Blurr
     let (px, py, pw, ph) = find_rect(w, v.hits.len());
     let acc = v.accent;
     cv.shadow(px, py + 18.0, pw, ph, 22.0, 40.0, BLACK, 0.55);
-    cv.glass_pre(px, py, pw, ph, 22.0, backdrop, GLASS_TINT, 0.80);
+    cv.glass_pre(px, py, pw, ph, 22.0, backdrop, GLASS_TINT, 0.88);
     cv.stroke_rrect(px, py, pw, ph, 22.0, 1.0, WHITE, 0.14);
 
     icons::magnifier(cv, px + 30.0, py + 30.0, 22.0, ON_GLASS, 1.0);
@@ -751,7 +751,7 @@ pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &Blurr
     let mut query = v.query;
     while f.measure(Face::Regular, T_FIND, query, 0.0) > room { query = query.char_indices().nth(1).map_or("", |c| &query[c.0..]); }
     let caret = if query.is_empty() {
-        f.draw(cv, Face::Regular, T_FIND, qx, py + 37.0, tr("Find files, apps and settings"), ON_GLASS_DIM, 0.8, 0.0);
+        f.draw(cv, Face::Regular, T_FIND, qx, py + 37.0, tr("Find files, apps and settings"), ON_GLASS_DIM, 1.0, 0.0);
         qx + 2.0
     } else {
         f.draw(cv, Face::Regular, T_FIND, qx, py + 37.0, query, WHITE, 1.0, 0.0);
@@ -791,7 +791,7 @@ pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &Blurr
     }
     for (i, e) in v.hits.iter().enumerate() {
         if i == v.sel {
-            cv.fill_rrect(px + 10.0, ry, pw - 20.0, 48.0, 14.0, WHITE, 0.09);
+            cv.raised(px + 10.0, ry, pw - 20.0, 48.0, 14.0, 0.09);
             cv.fill_rrect(px + 10.0, ry + 14.0, 3.0, 20.0, 1.5, acc, 1.0);
         }
         let (icx, icy) = (px + 42.0, ry + 24.0);
@@ -835,7 +835,7 @@ pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &Blurr
     let room = pw - 24.0 - f.measure(Face::Regular, T_SMALL, hint, 0.0) - 12.0 - 44.0;
     let scope = f.fit(Face::Regular, T_SMALL, &scope, room, "…");
     f.draw(cv, Face::Regular, T_SMALL, px + 44.0, fy + 11.5, &scope, ON_GLASS_DIM, 1.0, 0.0);
-    f.draw_right(cv, Face::Regular, T_SMALL, px + pw - 24.0, fy + 11.5, hint, ON_GLASS_DIM, 0.8);
+    f.draw_right(cv, Face::Regular, T_SMALL, px + pw - 24.0, fy + 11.5, hint, ON_GLASS_DIM, 1.0);
 }
 
 pub fn tilde(path: &str, user: &str) -> String {

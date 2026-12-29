@@ -141,7 +141,7 @@ pub fn button_at(r: Rect, labels: &[&str], x: f32, y: f32) -> Option<usize> { (0
 pub fn buttons(cv: &mut Canvas, f: &mut Fonts, r: Rect, labels: &[&str], accent: Color) {
     for (k, l) in labels.iter().enumerate() {
         let b = button_rect(r, labels, k);
-        cv.fill_rrect(b.x, b.y, b.w, b.h, 12.0, if k == 0 { accent } else { WHITE }, if k == 0 { 0.9 } else { 0.16 });
+        cv.raised_row(b.x, b.y, b.w, b.h, 12.0, k == 0, accent, 0.9, 0.16);
         let t = f.fit(Face::Semibold, T_SMALL, l, b.w - 14.0, "\u{2026}");
         f.draw_centered(cv, Face::Semibold, T_SMALL, b.x + b.w * 0.5, b.y + 16.5, &t, if k == 0 { BLACK } else { ON_GLASS }, 1.0);
     }
@@ -179,16 +179,15 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, c: &Centre, accent: Color, w: f32) 
 fn rows(cv: &mut Canvas, f: &mut Fonts, c: &Centre, accent: Color, w: f32) {
     let p = panel_rect(w);
     cv.shadow(p.x, p.y + SHADOW.0, p.w, p.h, 20.0, SHADOW.1, BLACK, 0.50);
-    cv.fill_rrect(p.x, p.y, p.w, p.h, 20.0, GLASS_TINT, 0.95);
-    cv.stroke_rrect(p.x, p.y, p.w, p.h, 20.0, 1.0, WHITE, 0.14);
+    cv.panel(p.x, p.y, p.w, p.h, 20.0, 0.95, 0.14);
     f.draw(cv, Face::Semibold, T_TITLE, p.x + 18.0, p.y + 35.0, tr("Notifications"), ON_GLASS, 1.0, 0.0);
     let d = dnd_rect(w);
-    cv.fill_rrect(d.x, d.y, d.w, d.h, 13.0, if c.dnd { accent } else { WHITE }, if c.dnd { 0.85 } else { 0.10 });
+    cv.raised_row(d.x, d.y, d.w, d.h, 13.0, c.dnd, accent, 0.85, 0.10);
     icons::moon(cv, d.x + 16.0, d.y + 13.0, 11.0, if c.dnd { BLACK } else { ON_GLASS }, 0.9);
     let quiet = f.fit(Face::Semibold, T_SMALL, tr("Do Not Disturb"), d.w - 36.0, "\u{2026}");
     f.draw(cv, Face::Semibold, T_SMALL, d.x + 28.0, d.y + 17.5, &quiet, if c.dnd { BLACK } else { ON_GLASS }, 1.0, 0.0);
     let k = clear_rect(w);
-    cv.fill_rrect(k.x, k.y, k.w, k.h, 13.0, WHITE, 0.10);
+    cv.raised(k.x, k.y, k.w, k.h, 13.0, 0.10);
     let clear = f.fit(Face::Semibold, T_SMALL, tr("Clear"), k.w - 8.0, "\u{2026}");
     f.draw_centered(cv, Face::Semibold, T_SMALL, k.x + k.w * 0.5, k.y + 17.5, &clear, ON_GLASS, 1.0);
     if c.notes.is_empty() {
@@ -198,7 +197,7 @@ fn rows(cv: &mut Canvas, f: &mut Fonts, c: &Centre, accent: Color, w: f32) {
     }
     for (i, n) in c.notes.iter().skip(c.top).take(PANEL_ROWS).enumerate() {
         let r = row_rect(w, i);
-        cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, WHITE, 0.07);
+        cv.raised(r.x, r.y, r.w, r.h, 12.0, 0.07);
         let dot = if n.warn { ROSE } else { accent };
         cv.fill_circle(r.x + 16.0, r.y + 20.0, 4.0, dot, 1.0);
         let room = r.w - 40.0 - 54.0;
@@ -243,8 +242,7 @@ pub fn switcher_extent(w: f32, h: f32, n: usize) -> Rect { switcher_rect(w, h, n
 pub fn switcher(cv: &mut Canvas, f: &mut Fonts, tiles: &[Tile], sel: usize, accent: Color, w: f32, h: f32) {
     let r = switcher_rect(w, h, tiles.len());
     cv.shadow(r.x, r.y + SHADOW.0, r.w, r.h, 22.0, SHADOW.1, BLACK, 0.5);
-    cv.fill_rrect(r.x, r.y, r.w, r.h, 22.0, GLASS_TINT, 0.94);
-    cv.stroke_rrect(r.x, r.y, r.w, r.h, 22.0, 1.0, WHITE, 0.14);
+    cv.panel(r.x, r.y, r.w, r.h, 22.0, 0.94, 0.14);
     let cols = per_row(w).min(tiles.len().max(1));
     for (i, t) in tiles.iter().enumerate() {
         let (cx, cy) = ((i % cols) as f32, (i / cols) as f32);

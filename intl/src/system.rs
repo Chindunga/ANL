@@ -109,6 +109,9 @@ const TEXTS: &[[&str; 5]] = &[
     ["Private to {}", "Nur für {}", "Réservé à {}", "خاص بـ {}", "פרטי: {}"],
     // Signing in and setting up.
     ["This closes what {} has open. Enter your PIN again to go on.", "Das schließt, was {} offen hat. PIN noch einmal eingeben, um fortzufahren.", "Cela ferme ce que {} a ouvert. Ressaisissez votre code PIN pour continuer.", "سيؤدي هذا إلى إغلاق ما فتحه {}. أدخل رمز PIN مرة أخرى للمتابعة.", "פעולה זו תסגור את מה שפתוח אצל {}. יש להזין שוב את ה־PIN כדי להמשיך."],
+    ["This closes what {} has open. Enter your password again to go on.", "Das schließt, was {} offen hat. Passwort noch einmal eingeben, um fortzufahren.", "Cela ferme ce que {} a ouvert. Ressaisissez votre mot de passe pour continuer.", "سيؤدي هذا إلى إغلاق ما فتحه {}. أدخل كلمة المرور مرة أخرى للمتابعة.", "הפעולה תסגור את מה ש-{} פתח. יש להזין שוב את הסיסמה כדי להמשיך."],
+    ["wrong password; paused for {} s", "falsches Passwort; Pause von {} s", "mot de passe incorrect ; pause de {} s", "كلمة المرور خاطئة؛ توقف لمدة {} ث", "סיסמה שגויה; השהיה של {} שניות"],
+    ["wrong password", "falsches Passwort", "mot de passe incorrect", "كلمة المرور خاطئة", "סיסמה שגויה"],
     ["wrong PIN; paused for {} s", "falsche PIN; Pause von {} s", "code PIN incorrect ; pause de {} s", "رمز PIN خاطئ؛ توقف لمدة {} ث", "‏PIN שגוי; השהיה של {} שניות"],
     ["wrong PIN", "falsche PIN", "code PIN incorrect", "رمز PIN خاطئ", "‏PIN שגוי"],
     ["Too many attempts; try again in {} s", "Zu viele Versuche; in {} s geht es weiter", "Trop d’essais ; réessayez dans {} s", "محاولات كثيرة؛ حاول مجددًا بعد {} ث", "יותר מדי ניסיונות; אפשר לנסות שוב בעוד {} שניות"],

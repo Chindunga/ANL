@@ -2270,8 +2270,7 @@ impl Desktop {
     /// Hands the effect switches to the canvases that draw glass and shadows.
     fn apply_fx(&mut self) {
         let (flat, plain) = (!self.fx.blur || self.access.contrast, !self.fx.shadows || self.access.contrast);
-        for cv in [&mut self.comp.under, &mut self.comp.back, &mut self.wall] { cv.flat = flat; cv.no_shadows = plain; }
-        if let Some(cv) = self.wall_full.as_mut() { cv.flat = flat; cv.no_shadows = plain; }
+        for cv in [&mut self.comp.under, &mut self.comp.back, &mut self.wall].into_iter().chain(self.wall_full.as_mut()) { (cv.flat, cv.no_shadows, cv.strong) = (flat, plain, self.access.contrast); }
     }
 
     /// When the desktop next needs a tick (ms since boot; [`NEVER`] when nothing is scheduled): an animation
@@ -2486,7 +2485,8 @@ impl Desktop {
                 }
                 Err(e) => {
                     let l = self.locked.as_mut().unwrap();
-                    l.msg = e.clone();
+                    // (The field asks for a password, so that is what was wrong. It may be a PIN.)
+                    l.msg = e.replace("PIN", "password");
                     l.err = true;
                     self.trace.push(format!("lock: sign-in failed: {}", e));
                 }
@@ -4269,7 +4269,7 @@ impl Desktop {
         if let Some(e) = &self.elevate {
             let g = sysui::elevation_layout(wf, hf);
             let mut d = Node::new(Role::Dialog, tf("{} needs administrator rights", &[&e.req.program]), g.card).value(e.req.reason.clone()).states(OWN_VALUE)
-                .child(Node::new(Role::TextField, "PIN", g.field).value(secret_value(e.pin.chars().count())).states(FOCUSED))
+                .child(Node::new(Role::TextField, tr("Admin PIN or password"), g.field).value(secret_value(e.pin.chars().count())).states(FOCUSED))
                 .child(Node::new(Role::Button, tr("Don't allow"), g.cancel)).child(Node::new(Role::Button, tr("Allow"), g.allow));
             if !e.msg.is_empty() { d = d.child(Node::new(Role::Status, crate::theme::told(&e.msg), g.card).live(Live::Said)); }
             root = root.child(self.over_node(d));
@@ -4763,7 +4763,7 @@ impl Desktop {
 
     fn render_body(&mut self, i: usize) {
         if self.wins[i].app == App::Settings && self.settings.page == 2 { self.ensure_thumbs(); }
-        let (turned, scale) = (self.locale.rtl, self.scale);
+        let (turned, scale, strong) = (self.locale.rtl, self.scale, self.access.contrast);
         let pal = self.pal();
         let ring = self.ring.filter(|r| r.0 == self.wins[i].app).map(|r| r.1);
         if self.wins[i].app == App::TaskManager {
@@ -4783,6 +4783,7 @@ impl Desktop {
                 Some(task_manager::Preview { sign, name, pixels: if input_hidden { None } else { w.body.as_ref() }, away: if w.desk != here { Some(desks::NAMES[w.desk as usize]) } else if w.min { Some(tr("Minimized")) } else { None }, input_hidden })
             }).collect();
             let cv = win.body.as_mut().unwrap();
+            cv.strong = strong;
             cv.px.fill(0);
             cv.turned(if turned { bw } else { 0 }, |cv| task_manager::render(cv, fonts, tasks, &previews, &pal, *accent));
             if let Some(r) = ring { Self::focus_outline(cv, r, 10.0); }
@@ -4802,6 +4803,7 @@ impl Desktop {
         // From a clear canvas: the frame's anti-aliased edges are blended, and over the previous drawing they
         // would come out a little different each time (and the whole edge would count as changed).
         cv.px.fill(0);
+        cv.strong = strong;
         cv.turn(if turned { bw } else { 0 });
         match win.app {
             App::Terminal => apps::terminal(cv, fonts, term, *accent),

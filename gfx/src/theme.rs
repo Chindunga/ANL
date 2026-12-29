@@ -16,7 +16,7 @@ pub const GREEN: Color = rgb(0x34, 0xD3, 0x99);
 // Neutrals (light surfaces)
 pub const INK: Color = rgb(0x0F, 0x17, 0x2A);
 pub const INK_2: Color = rgb(0x33, 0x41, 0x55);
-pub const INK_3: Color = rgb(0x8A, 0x96, 0xA8);
+pub const INK_3: Color = rgb(0x5B, 0x68, 0x7B);
 pub const SURFACE: Color = rgb(0xFB, 0xFC, 0xFD);
 pub const SURFACE_2: Color = rgb(0xF1, 0xF4, 0xF8);
 pub const RAIL: Color = rgb(0xEC, 0xF0, 0xF5);
@@ -65,15 +65,19 @@ pub struct Pal {
     pub ink: Color, pub ink2: Color, pub ink3: Color,
     pub surface: Color, pub surface2: Color, pub rail: Color, pub card: Color, pub hairline: Color,
     pub hover: Color,
+    /// For words that say how things are: in order, to be looked at, gone wrong.
+    pub good: Color, pub warn: Color, pub bad: Color,
 }
 pub const LIGHT: Pal = Pal {
     dark: false, ink: INK, ink2: INK_2, ink3: INK_3,
     surface: SURFACE, surface2: SURFACE_2, rail: RAIL, card: WHITE, hairline: HAIRLINE, hover: rgb(0xE6, 0xEB, 0xF2),
+    good: rgb(0x0F, 0x7A, 0x55), warn: rgb(0x8F, 0x5A, 0x00), bad: rgb(0xC8, 0x1E, 0x3F),
 };
 pub const DARK: Pal = Pal {
-    dark: true, ink: rgb(0xEE, 0xF2, 0xF8), ink2: rgb(0xC4, 0xCC, 0xD8), ink3: rgb(0x7D, 0x89, 0x9C),
+    dark: true, ink: rgb(0xEE, 0xF2, 0xF8), ink2: rgb(0xC4, 0xCC, 0xD8), ink3: rgb(0x93, 0xA0, 0xB4),
     surface: rgb(0x10, 0x14, 0x1E), surface2: rgb(0x0B, 0x0E, 0x16), rail: rgb(0x0C, 0x10, 0x18), card: rgb(0x17, 0x1C, 0x28),
     hairline: rgb(0x23, 0x2A, 0x38), hover: rgb(0x1E, 0x25, 0x33),
+    good: GREEN, warn: rgb(0xF5, 0xB1, 0x3D), bad: rgb(0xFB, 0x71, 0x85),
 };
 
 /// Prism accent swatches offered in Settings > Appearance.
@@ -122,6 +126,8 @@ pub fn page_name(i: usize) -> &'static str {
 pub const CONTRAST: Pal = Pal {
     dark: true, ink: WHITE, ink2: WHITE, ink3: rgb(0xD8, 0xD8, 0xD8),
     surface: BLACK, surface2: BLACK, rail: BLACK, card: BLACK, hairline: WHITE, hover: rgb(0x30, 0x30, 0x30),
+    good: rgb(0x4A, 0xDE, 0x9F), warn: rgb(0xFF, 0xC2, 0x4A), bad: rgb(0xFF, 0x8A, 0x9B),
 };
-/// The accent used with high contrast.
+/// The accent used with high contrast. Nobody chooses it otherwise: it is not one of [`PRISM`], and what comes of a picture
+/// (`chrome::accent_from`) is never this bright. Programs know high contrast by it.
 pub const CONTRAST_ACCENT: Color = rgb(0xFF, 0xD4, 0x00);

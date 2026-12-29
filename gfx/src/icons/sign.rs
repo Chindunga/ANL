@@ -1,6 +1,6 @@
 //! What stands for an app: an icon of the desktop's own, or the drawing in the app's manifest (`apppkg::icon`).
 use super::identity::{app, tile, AppIcon};
-use crate::canvas::{sd_rrect, Canvas, Color};
+use crate::canvas::{mix, sd_rrect, Canvas, Color};
 use crate::text::Fonts;
 use alloc::sync::Arc;
 use apppkg::icon::{self, At, Drawing, Ink, Shape};
@@ -10,9 +10,9 @@ use libm::{fabsf, sqrtf};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Sign { Own(AppIcon), Plain(u8, char), Drawn(Arc<Drawing>) }
 
-/// The colours such a tile can have.
-const TILES: [(Color, Color); 8] = [(0x91BEFB, 0x435DA7), (0xF7A8C4, 0xA83A6B), (0x8FE0C6, 0x1F7A6C), (0xFFC38A, 0xB65A2A),
-    (0xC9B2FA, 0x6A45B5), (0xBFDC86, 0x567D2C), (0x8ADCF0, 0x23708F), (0xF6A79A, 0xA5403C)];
+/// The colours such a tile can have. The letter is white: it can be read on each.
+const TILES: [(Color, Color); 8] = [(0x6B94CC, 0x36509A), (0xC57694, 0x9C2F60), (0x4E9C87, 0x156557), (0xAF7948, 0xA04A1C),
+    (0xA18AD6, 0x5C38A8), (0x748E43, 0x466B20), (0x4B97AE, 0x185E7B), (0xD37A6B, 0x983430)];
 
 impl Sign {
     /// `drawing` is what the app's manifest says; without one, or if it cannot be read here, it is `or`.
@@ -38,7 +38,8 @@ impl Sign {
             Sign::Own(which) => app(cv, *which, cx, cy, d),
             Sign::Plain(tint, letter) => cv.upright(cx, 0.0, |cv, cx| {
                 let (top, bottom) = TILES[*tint as usize % TILES.len()];
-                tile(cv, cx, cy, d, top, bottom);
+                let dark = if cv.strong { 0.4 } else { 0.0 };
+                tile(cv, cx, cy, d, mix(top, 0, dark), mix(bottom, 0, dark));
                 // (While it grows it has whole steps of size: each is drawn once and kept.)
                 let size = (libm::ceilf(d * 1.16) * 0.5).max(6.0);
                 f.draw_centered(cv, crate::text::Face::Semibold, size, cx, cy + size * 0.36, letter.encode_utf8(&mut [0; 4]), 0xFBFDFF, 1.0);

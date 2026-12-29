@@ -25,10 +25,11 @@ The history was merged, never rewritten: please merge too, and do not force-push
 | `e07acf3` | AGX and shell (GPT) | Checked SPIR-V framing, solid triangles, virtio fences and capset discovery, shelf counts, icons, motion |
 | `14b1ffc` | Media tests (GPT) | The clip with uneven frame times keeps all 18 samples and its 1.15 s with every FFmpeg |
 | `53bfb85` | AGX and Vulkan on the host (GPT) | Indexed draws, `agx::surface`, resize and import, the Vulkan reference renderer, its workflow and the CTS report reader |
-| (the commit with this line) | Icons (claude) | `gfx/src/icons.rs`, `icons/sign.rs`; `cargo run -p aurora-preview signs` writes a sheet of all of them |
+| `a1cf569` | Icons (claude) | `gfx/src/icons.rs`, `icons/sign.rs`; `cargo run -p aurora-preview signs` writes a sheet of all of them |
 | `266a31d`, `48f27d8` | Display driver, Vulkan (claude) | GRAPHICS.md, "stage 5": one wait for a frame, going on without 3D. AGX.md, "A Vulkan device behind messages (Venus)" |
 | `3b902ff`, `9858c1a` | Vulkan for programs (claude) | AGX.md, "Programs compute and draw on the GPU"; ADR 0015: `gpud`, `gpuport.rs`, `virtio-gpu/vulkan.rs`, `gputest`, suite `gpu-vulkan`; `aurora_sdk::gpu`, `apps/fractals` |
-| (the commit with this line) | Models (claude) | `apps/models`: `logic/` reads STL and OBJ (fuzz target `models`), `src/scene.rs` draws; suites `apps` and `gpu-vulkan`. `Queue::images` in SDK 1.25 |
+| (the commit with this line) | High contrast, words that can be read (claude) | `gfx/src/surface.rs` draws panels, cards, buttons and rows for all looks: use it, not `fill_rrect` with a colour of your own. `gfx/tests/legible.rs` names every word that is too faint; `LOOK=contrast aurora-preview` draws the pictures |
+| `ac7ba6a` | Models (claude) | `apps/models`: `logic/` reads STL and OBJ (fuzz target `models`), `src/scene.rs` draws; suites `apps` and `gpu-vulkan`. `Queue::images` in SDK 1.25 |
 | `40215d1` | Programs draw (claude) | The same place: `venus/call/draw.rs`, `venus/device/draw.rs`, `compute/draw.rs`, `compute/wire.rs`, `gpuipc` 2, SDK 1.25 |
 | `655a981` | Shaders and pipelines (claude) | AGX.md, "Shaders and pipelines of a program's own" |
 | `4263c7d` | Terminal (claude) | Lines entered right before the screen is locked start behind the lock; this made `sessions` fail now and then |

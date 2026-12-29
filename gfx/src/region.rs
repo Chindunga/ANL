@@ -247,7 +247,7 @@ fn fit(f: &mut Fonts, face: Face, size: f32, t: &str, w: f32, end: bool) -> Stri
 
 /// A field with what was typed in it, or a word on what it is for.
 pub(crate) fn field(cv: &mut Canvas, f: &mut Fonts, r: Rect, text: &str, hint: &str, typing: bool, acc: Color, pal: &Pal) {
-    cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, pal.card, 1.0);
+    cv.card(r.x, r.y, r.w, r.h, 12.0, pal);
     cv.stroke_rrect(r.x, r.y, r.w, r.h, 12.0, 1.0, if typing { acc } else { pal.ink3 }, if typing { 0.8 } else { 0.25 });
     let y = r.y + r.h * 0.5 + 4.5;
     if text.is_empty() && !hint.is_empty() { f.draw(cv, Face::Regular, T_BODY, r.x + 14.0, y, hint, pal.ink3, 1.0, 0.0); return; }
@@ -262,7 +262,7 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, admin: bool, acc: C
     let one = s.keys.list().len() == 1;
     let keys = if one { String::from(s.keys.now().label()) } else { s.keyboards() };
     for (r, name, value) in [(language_rect(w), Msg::LanguageFormats, l.name), (keyboard_rect(w), Msg::KeyboardLayout, keys.as_str())] {
-        cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0);
+        cv.card(r.x, r.y, r.w, r.h, 14.0, pal);
         if s.boards && name == Msg::KeyboardLayout { cv.stroke_rrect(r.x, r.y, r.w, r.h, 14.0, 1.0, acc, 0.8); }
         f.draw(cv, Face::Regular, T_BODY, r.x + 16.0, r.y + 28.0, msg(&l, name), pal.ink, 1.0, 0.0);
         f.draw_right(cv, Face::Semibold, T_BODY, r.x + r.w - 40.0, r.y + 28.0, value, pal.ink2, 1.0);
@@ -276,14 +276,14 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, admin: bool, acc: C
     field(cv, f, r, s.name.as_deref().unwrap_or(&s.hostname), "", s.name.is_some(), acc, pal);
     let b = rename_rect(w);
     let on = admin && s.new_name().is_some();
-    cv.fill_rrect(b.x, b.y, b.w, b.h, 12.0, if on { mix(acc, BLACK, 0.30) } else { pal.card }, 1.0);
-    f.draw_centered(cv, Face::Semibold, T_BODY, b.x + b.w * 0.5, b.y + 23.5, tr("Rename"), if on { WHITE } else { pal.ink3 }, 1.0);
+    let ink = cv.choice(b.x, b.y, b.w, b.h, 12.0, on, acc, 0.30, pal.ink3, pal);
+    f.draw_centered(cv, Face::Semibold, T_BODY, b.x + b.w * 0.5, b.y + 23.5, tr("Rename"), ink, 1.0);
     let note = if admin { tr("Letters, digits and dashes. The Terminal shows it.") } else { tr("An administrator can change the name, the clock and the time zone.") };
     let mut y = r.y + r.h + 20.0;
     for t in f.wrap(Face::Regular, T_SMALL, note, half(w) - 16.0) { f.draw(cv, Face::Regular, T_SMALL, 24.0, y, &t, pal.ink3, 1.0, 0.0); y += 16.0; }
 
     for (r, name, about, on) in [(share_rect(w), Msg::OnTheNetwork, s.about_name(), s.shared), (clock_rect(w), Msg::NetworkClock, s.about_clock(), s.net_clock)] {
-        cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0);
+        cv.card(r.x, r.y, r.w, r.h, 14.0, pal);
         let name = fit(f, Face::Regular, T_BODY, msg(&l, name), r.w - 90.0, false);
         f.draw(cv, Face::Regular, T_BODY, r.x + 16.0, r.y + 26.0, &name, pal.ink, 1.0, 0.0);
         let about = fit(f, Face::Regular, T_SMALL, &about, r.w - 32.0, false);
@@ -294,7 +294,7 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, admin: bool, acc: C
     let r = when_rect(w);
     let (can, when) = (s.can_set(admin), s.shown_time());
     if s.now > 0 {
-        cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, pal.card, 1.0);
+        cv.card(r.x, r.y, r.w, r.h, 12.0, pal);
         cv.stroke_rrect(r.x, r.y, r.w, r.h, 12.0, 1.0, if s.when.is_some() { acc } else { pal.ink3 }, if s.when.is_some() { 0.8 } else { 0.25 });
         // Year, month, day, hour and minute go from the left in every language.
         cv.upright(r.x, r.w, |cv, left| for i in 0..5 {
@@ -308,12 +308,12 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, admin: bool, acc: C
         });
         let b = set_rect(w);
         let on = can && s.when.is_some();
-        cv.fill_rrect(b.x, b.y, b.w, b.h, 12.0, if on { mix(acc, BLACK, 0.30) } else { pal.card }, 1.0);
-        f.draw_centered(cv, Face::Semibold, T_BODY, b.x + b.w * 0.5, b.y + 22.5, tr("Set"), if on { WHITE } else { pal.ink3 }, 1.0);
+        let ink = cv.choice(b.x, b.y, b.w, b.h, 12.0, on, acc, 0.30, pal.ink3, pal);
+        f.draw_centered(cv, Face::Semibold, T_BODY, b.x + b.w * 0.5, b.y + 22.5, tr("Set"), ink, 1.0);
     }
 
     let r = zone_rect(w);
-    cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0);
+    cv.card(r.x, r.y, r.w, r.h, 14.0, pal);
     let head = msg(&l, if s.boards { Msg::KeyboardLayout } else { Msg::TimeZone });
     f.draw(cv, Face::Regular, T_BODY, r.x + 16.0, r.y + 26.0, head, pal.ink, 1.0, 0.0);
     let label = f.measure(Face::Regular, T_BODY, head, 0.0);
@@ -325,13 +325,13 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, admin: bool, acc: C
     for (slot, (i, (name, _))) in s.shown.iter().enumerate().skip(s.top).take(capacity(h)).enumerate() {
         let r = row_rect(w, slot);
         let (used, end) = s.line(i);
-        cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, if i == s.at { mix(acc, pal.card, 0.70) } else { pal.card }, 1.0);
+        cv.row(r.x, r.y, r.w, r.h, 9.0, i == s.at, acc, pal);
         if used { cv.fill_circle(r.x + 13.0, r.y + r.h * 0.5, 3.5, if i == s.at { pal.ink } else { acc }, 1.0); }
         let t = fit(f, Face::Regular, T_BODY, &name.replace('_', " "), r.w - 120.0, false);
         f.draw(cv, if used { Face::Semibold } else { Face::Regular }, T_BODY, r.x + 24.0, r.y + 18.5, &t, pal.ink, 1.0, 0.0);
         f.draw_right(cv, Face::Regular, T_SMALL, r.x + r.w - 14.0, r.y + 18.5, &end, pal.ink2, 1.0);
     }
-    if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 14.0, &told(&s.msg), if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
+    if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 14.0, &told(&s.msg), if s.ok { pal.ink2 } else { pal.bad }, 1.0, 0.0); }
 }
 
 #[cfg(test)]

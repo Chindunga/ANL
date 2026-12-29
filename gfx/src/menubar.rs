@@ -153,19 +153,18 @@ impl Menu {
         let (s, p) = (there(self.spot), by(self.panel));
         if self.title != HERE { cv.fill_rrect(s.x, s.y + 4.0, s.w, s.h - 8.0, 7.0, WHITE, 0.18); }
         cv.shadow(p.x, p.y + MENU_SHADOW.0, p.w, p.h, 12.0, MENU_SHADOW.1, BLACK, 0.42);
-        cv.fill_rrect(p.x, p.y, p.w, p.h, 12.0, GLASS_TINT, 0.97);
-        cv.stroke_rrect(p.x, p.y, p.w, p.h, 12.0, 1.0, WHITE, 0.16);
+        cv.panel(p.x, p.y, p.w, p.h, 12.0, 0.97, 0.16);
         for (i, it) in self.items.iter().enumerate() {
             let r = by(self.row(i));
             if it.part && i > 0 { cv.fill_rect((r.x + 8.0) as i32, (r.y - GAP * 0.5) as i32, (r.w - 16.0) as i32, 1, WHITE, 0.14); }
             if self.sel == Some(i) { cv.fill_rrect(r.x, r.y, r.w, r.h, 7.0, accent, 0.38); }
-            let a = if it.on { 1.0 } else { 0.38 };
+            let a = if it.on { 1.0 } else { 0.5 };
             if it.tick { crate::icons::tick(cv, r.x + 14.0, r.y + r.h * 0.5, 12.0, ON_GLASS, a); }
             let base = r.y + r.h * 0.5 + 4.5;
             f.draw(cv, Face::Regular, T_BODY, r.x + LEFT - PAD, base, &it.text, ON_GLASS, a, 0.0);
             if !it.keys.is_empty() {
                 let kw = f.measure(Face::Regular, T_SMALL, &it.keys, 0.0);
-                f.draw(cv, Face::Regular, T_SMALL, r.x + r.w - 10.0 - kw, base, &it.keys, ON_GLASS, a * 0.62, 0.0);
+                f.draw(cv, Face::Regular, T_SMALL, r.x + r.w - 10.0 - kw, base, &it.keys, ON_GLASS, if it.on { 0.66 } else { a }, 0.0);
             }
         }
     }
@@ -203,8 +202,7 @@ pub struct KeyRow { pub what: String, pub keys: String, pub sel: bool, pub own: 
 pub fn keys_panel(cv: &mut Canvas, f: &mut Fonts, rows: &[KeyRow], at: (usize, usize), foot: &str, warns: bool, accent: Color, w: f32, h: f32) {
     let p = keys_rect(w, h);
     cv.shadow(p.x, p.y + KEYS_SHADOW.0, p.w, p.h, 16.0, KEYS_SHADOW.1, BLACK, 0.45);
-    cv.fill_rrect(p.x, p.y, p.w, p.h, 16.0, GLASS_TINT, 0.97);
-    cv.stroke_rrect(p.x, p.y, p.w, p.h, 16.0, 1.0, WHITE, 0.16);
+    cv.panel(p.x, p.y, p.w, p.h, 16.0, 0.97, 0.16);
     f.draw(cv, Face::Semibold, T_TITLE, p.x + 22.0, p.y + 34.0, tr("Keyboard Shortcuts"), ON_GLASS, 1.0, 0.0);
     for (i, row) in rows.iter().enumerate() {
         let r = keys_row(w, h, i);

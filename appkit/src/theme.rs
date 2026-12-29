@@ -28,8 +28,10 @@ impl Theme {
         let scale = w.next().and_then(|z| z.parse().ok()).unwrap_or(100u32).clamp(50, 400);
         Some(Theme { dark, accent, animations, scale })
     }
+    /// The person chose high contrast: everything is black and white, with an accent that nothing else has.
+    pub fn contrast(&self) -> bool { self.dark && self.accent == gfx::theme::CONTRAST_ACCENT }
     pub fn palette(&self) -> Palette {
-        let p = if self.dark { gfx::theme::DARK } else { gfx::theme::LIGHT };
+        let p = if self.contrast() { gfx::theme::CONTRAST } else if self.dark { gfx::theme::DARK } else { gfx::theme::LIGHT };
         Palette {
             bg: p.surface, fg: p.ink, dim: p.ink2,
             field: p.card, border: p.hairline, accent: self.accent,
@@ -82,6 +84,11 @@ mod tests {
     }
     #[test]
     fn parses_the_system_answer() {
+        // High contrast: as the desktop's own windows, and words on the accent can be read.
+        let strong = Theme::parse("ok 1 0xffd400 1 100").unwrap();
+        let p = strong.palette();
+        assert!(strong.contrast() && !Theme { dark: false, ..strong }.contrast() && !Theme::parse("ok 1 0xffb020 1 100").unwrap().contrast());
+        assert_eq!((p.bg, p.fg, p.dim, p.field, p.border, p.on_accent), (0, 0xFF_FFFF, 0xFF_FFFF, 0, 0xFF_FFFF, 0));
         assert_eq!(Theme::parse("ok 1 0x8b5cf6 0 200"), Some(Theme { dark: true, accent: 0x8B5CF6, animations: false, scale: 200 }));
         assert_eq!(Theme::parse("0 0x2dd4bf 1 100").map(|t| t.dark), Some(false));
         assert_eq!(Theme::parse("ok 0 0x2dd4bf 1").map(|t| t.scale), Some(100), "an older answer without the zoom");

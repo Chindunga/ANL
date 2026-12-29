@@ -128,7 +128,8 @@ pub fn backdrop(wall: &Canvas) -> Canvas {
     (out.w, out.h, out.pw, out.ph) = (wall.w, wall.h, wall.pw, wall.ph);
     out.px = wall.blur_region(0, 0, wall.w, wall.h, 22).px;
     out.set_clip(None);
-    mix_all(&mut out.px, NIGHT, 0.38);
+    let (over, a) = if wall.strong { (BLACK, 0.8) } else { (NIGHT, 0.38) };
+    mix_all(&mut out.px, over, a);
     out
 }
 
@@ -227,7 +228,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
         cv.fill_rrect(cx - width * 0.5, py, width, ph, 12.0, NIGHT, 0.98);
         f.draw_centered(cv, Face::Mono, 24.0, cx, py + 29.0, code.as_str(), WHITE, 1.0);
     } else if l.mode != SignInMode::Blocked {
-    cv.fill_rrect(px, py, pw, ph, ph * 0.5, WHITE, 0.13);
+    if cv.strong { cv.fill_rrect(px, py, pw, ph, ph * 0.5, BLACK, 1.0); } else { cv.fill_rrect(px, py, pw, ph, ph * 0.5, WHITE, 0.13); }
     cv.stroke_rrect(px, py, pw, ph, ph * 0.5, 1.0, WHITE, if l.err { 0.0 } else { 0.24 });
     if l.err { cv.stroke_rrect(px, py, pw, ph, ph * 0.5, 1.4, ROSE, 0.85); }
     let midy = py + ph * 0.5;
@@ -236,7 +237,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
             else if l.mode == SignInMode::EnrollAdmin { tr("Creating administrator…") } else { tr("Checking password…") };
         f.draw(cv, Face::Regular, T_BODY, px + 20.0, midy + 4.5, label, ON_GLASS, 0.9, 0.0);
     } else if l.pin.is_empty() {
-        f.draw(cv, Face::Regular, T_BODY, px + 20.0, midy + 4.5, field, ON_GLASS_DIM, 1.0, 0.0);
+        f.draw(cv, Face::Regular, T_BODY, px + 20.0, midy + 4.5, field, mix(ON_GLASS_DIM, WHITE, 0.45), 1.0, 0.0);
     } else {
         for i in 0..l.pin.chars().count().min(14) {
             cv.fill_circle(px + 24.0 + i as f32 * 15.0, midy, 4.2, WHITE, 0.95);

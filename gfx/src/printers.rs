@@ -166,8 +166,9 @@ pub fn actions(s: &PrintersState, admin: bool) -> [(&'static str, bool); 3] {
 pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &PrintersState, admin: bool, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     let button = |cv: &mut Canvas, f: &mut Fonts, r: Rect, name: &str, on: bool| {
-        cv.fill_rrect(r.x, r.y, r.w, r.h, 10.0, if on { mix(acc, BLACK, 0.30) } else { pal.hover }, 1.0);
-        f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + r.h * 0.5 + 4.5, name, if on { WHITE } else { pal.ink3 }, 1.0);
+        let quiet = Pal { card: pal.hover, ..*pal };
+        let ink = cv.choice(r.x, r.y, r.w, r.h, 10.0, on, acc, 0.30, pal.ink3, if cv.strong { pal } else { &quiet });
+        f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + r.h * 0.5 + 4.5, name, ink, 1.0);
     };
     f.draw(cv, Face::Semibold, T_SECTION, 24.0, TOP + 12.0, page_name(PAGE), pal.ink, 1.0, 0.0);
     if s.rows.is_empty() {
@@ -177,7 +178,7 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &PrintersState, admin: bool, acc:
     let top = first(s, h);
     for (slot, (i, r)) in s.rows.iter().enumerate().skip(top).take(capacity(h)).enumerate() {
         let b = row_rect(w, slot);
-        cv.fill_rrect(b.x, b.y, b.w, b.h, 10.0, if i == s.sel { mix(acc, pal.card, 0.70) } else { pal.card }, 1.0);
+        cv.row(b.x, b.y, b.w, b.h, 10.0, i == s.sel, acc, pal);
         let label = if i == 0 { tr("default") } else { "" };
         let used = f.measure(Face::Regular, T_SMALL, label, 0.0);
         let name = f.fit(Face::Semibold, T_BODY, &r.name, b.w - 40.0 - used, "\u{2026}");
@@ -188,14 +189,14 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &PrintersState, admin: bool, acc:
     }
     if let Some(r) = s.chosen() {
         let c = card_rect(w, h);
-        cv.fill_rrect(c.x, c.y, c.w, c.h, 14.0, pal.card, 1.0);
+        cv.card(c.x, c.y, c.w, c.h, 14.0, pal);
         let t = f.fit(Face::Semibold, T_BODY, &r.uri, c.w - 28.0, "\u{2026}");
         f.draw(cv, Face::Semibold, T_BODY, c.x + 14.0, c.y + 24.0, &t, pal.ink, 1.0, 0.0);
         let t = f.fit(Face::Regular, T_BODY, &about(r), c.w - 28.0, "\u{2026}");
         f.draw(cv, Face::Regular, T_BODY, c.x + 14.0, c.y + 45.0, &t, pal.ink2, 1.0, 0.0);
         let (what, hex) = trust(r);
         let t = f.fit(Face::Regular, T_SMALL, what, c.w - 28.0, "\u{2026}");
-        f.draw(cv, Face::Regular, T_SMALL, c.x + 14.0, c.y + 68.0, &t, if r.encrypted && r.trusted && !hex.is_empty() { ROSE } else { pal.ink2 }, 1.0, 0.0);
+        f.draw(cv, Face::Regular, T_SMALL, c.x + 14.0, c.y + 68.0, &t, if r.encrypted && r.trusted && !hex.is_empty() { pal.bad } else { pal.ink2 }, 1.0, 0.0);
         // Eight groups in a line.
         for (k, line) in hex.as_bytes().chunks(40).enumerate() {
             f.draw(cv, Face::Mono, T_SMALL, c.x + 14.0, c.y + 88.0 + k as f32 * 17.0, core::str::from_utf8(line).unwrap_or("").trim_end(), pal.ink, 1.0, 0.0);
@@ -213,7 +214,7 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &PrintersState, admin: bool, acc:
     let top = near_first(s, h);
     for (slot, (name, model, uri)) in s.search.found.iter().skip(top).take(near_capacity(h)).enumerate() {
         let b = near_rect(w, slot);
-        cv.fill_rrect(b.x, b.y, b.w, b.h, 10.0, pal.card, 1.0);
+        cv.card(b.x, b.y, b.w, b.h, 10.0, pal);
         let word = if s.known(uri) { tr("added") } else if admin { tr("Add") } else { "" };
         let used = f.measure(Face::Semibold, T_BODY, word, 0.0);
         let t = f.fit(Face::Semibold, T_BODY, name, b.w - 48.0 - used, "\u{2026}");
@@ -231,7 +232,7 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &PrintersState, admin: bool, acc:
     }
     if !s.msg.is_empty() {
         let t = f.fit(Face::Regular, T_SMALL, &told(&s.msg), w - 48.0, "\u{2026}");
-        f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 13.0, &t, if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0);
+        f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 13.0, &t, if s.ok { pal.ink2 } else { pal.bad }, 1.0, 0.0);
     }
 }
 

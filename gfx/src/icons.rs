@@ -308,7 +308,7 @@ pub fn folder_rich(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, name: &str, 
         cv.fill_rrect_vgrad(sx, sy, sw, sh, w * 0.05, WHITE, mix(WHITE, bot, 0.16), 1.0);
         for k in 0..3 {
             let lw = if k == 2 { sw * 0.4 } else { sw * 0.68 };
-            cv.fill_rrect(sx + sw * 0.14, sy + sh * (0.18 + 0.13 * k as f32), lw, h * 0.035, h * 0.02, INK_3, 0.45);
+            cv.fill_rrect(sx + sw * 0.14, sy + sh * (0.18 + 0.13 * k as f32), lw, h * 0.035, h * 0.02, 0x8A96A8, 0.45);
         }
     }
     // Front pocket: frosted gradient with a highlight edge.
@@ -343,7 +343,7 @@ pub fn avatar(cv: &mut Canvas, f: &mut crate::text::Fonts, cx: f32, cy: f32, r: 
     let (c0, c1) = if admin { (0xFFE4A3, 0xBA713C) } else { pairs[((h >> 16) as usize) % pairs.len()] };
     cv.fill_circle_grad(cx, cy, r * 0.91, c0, c1, 1.0);
     cv.stroke_circle(cx, cy, r * 0.86, r * 0.065, WHITE, 0.32);
-    cv.fill_circle(cx, cy, r * 0.62, BLACK, 0.23);
+    cv.fill_circle(cx, cy, r * 0.62, BLACK, if cv.strong { 0.55 } else { 0.37 });
     let mut ini = [0; 4];
     let initial = name.chars().next().unwrap_or('?').to_ascii_uppercase().encode_utf8(&mut ini);
     f.draw_centered(cv, crate::text::Face::Semibold, r * 1.04, cx, cy + r * 0.35, initial, WHITE, 1.0);

@@ -78,8 +78,7 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, v: Volume, at: Spot, bell: bool, ac
     let on_mute = at == Spot::Mute;
     let p = panel_rect(w);
     cv.shadow(p.x, p.y + SHADOW.0, p.w, p.h, 16.0, SHADOW.1, BLACK, 0.45);
-    cv.fill_rrect(p.x, p.y, p.w, p.h, 16.0, GLASS_TINT, 0.95);
-    cv.stroke_rrect(p.x, p.y, p.w, p.h, 16.0, 1.0, WHITE, 0.14);
+    cv.panel(p.x, p.y, p.w, p.h, 16.0, 0.95, 0.14);
     f.draw(cv, Face::Semibold, T_TITLE, p.x + 16.0, p.y + 30.0, tr("Volume"), ON_GLASS, 1.0, 0.0);
     let b = bell_rect(w);
     let words = f.fit(Face::Regular, T_BODY, tr("Sound with notifications"), b.w - 56.0, "\u{2026}");

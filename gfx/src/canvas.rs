@@ -89,6 +89,8 @@ pub struct Canvas {
     /// blur), `no_shadows` skips soft shadows.
     pub flat: bool,
     pub no_shadows: bool,
+    /// High contrast: nothing shines through, lines and words are drawn at full strength (see [`crate::surface`]).
+    pub strong: bool,
 }
 
 impl Canvas {
@@ -102,7 +104,7 @@ impl Canvas {
     /// So many pixels large. (The last point may lie on its edge.)
     pub fn of_pixels(pw: usize, ph: usize, scale: Scale, c: Color) -> Self {
         let (w, h) = (scale.points(pw), scale.points(ph));
-        Self { w, h, pw, ph, scale, px: vec![c; pw * ph], clip: (0, 0, w, h), pclip: (0, 0, pw, ph), turned: 0, pturned: 0, flat: false, no_shadows: false }
+        Self { w, h, pw, ph, scale, px: vec![c; pw * ph], clip: (0, 0, w, h), pclip: (0, 0, pw, ph), turned: 0, pturned: 0, flat: false, no_shadows: false, strong: false }
     }
     pub fn scale(&self) -> Scale { self.scale }
     /// A plain picture of another size, a point for every pixel, whose `px` the caller made fit.
@@ -373,7 +375,7 @@ impl Canvas {
     /// Inner stroke of a rounded rectangle.
     pub fn stroke_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, sw: f32, c: Color, a: f32) {
         let (b, s) = self.dots((x, y, w, h, r));
-        let (sw, hw) = (sw * s, sw * s * 0.5);
+        let (sw, hw, a) = (sw * s, sw * s * 0.5, self.line_strength(a));
         self.rrect(b, 0.0, |_| c, |d| a * (0.5 - (fabsf(d + hw) - hw)).clamp(0.0, 1.0), sw.max(0.0) + 0.5, 0.0);
     }
 
@@ -388,8 +390,10 @@ impl Canvas {
             |px, py| mix(c0, c1, ((px - cx) + (py - cy)) / (4.0 * r) + 0.5), a);
     }
 
+    fn line_strength(&self, a: f32) -> f32 { if self.strong && a > 0.0 { 1.0 } else { a } }
+
     pub fn stroke_circle(&mut self, cx: f32, cy: f32, r: f32, sw: f32, c: Color, a: f32) {
-        let e = r + sw;
+        let (e, a) = (r + sw, self.line_strength(a));
         self.shape((cx - e, cy - e, cx + e, cy + e),
             |px, py| fabsf(sqrtf((px - cx) * (px - cx) + (py - cy) * (py - cy)) - r) - sw * 0.5,
             |_, _| c, a);
@@ -460,6 +464,8 @@ impl Canvas {
     /// Glass over what was blurred before.
     pub fn glass_pre(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, under: &Blurred, tint: Color, ta: f32) {
         let ((x, y, w, h, r), _) = self.dots((x, y, w, h, r));
+        // What is not blurred would be read together with what stands on the glass.
+        let (tint, ta) = if self.strong { (0, 1.0) } else if self.flat { (tint, ta.max(0.95)) } else { (tint, ta) };
         let Blurred { px: blurred, x0: bx0, y0: by0, w: bw } = under;
         let (bx0, by0, bw) = (*bx0, *by0, *bw);
         let (cx0, cy0, cx1, cy1) = self.inside();

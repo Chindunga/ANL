@@ -57,7 +57,13 @@ pub struct Fonts {
     cache: BTreeMap<(u8, u32, u32), (Metrics, Vec<u8>)>,
     /// Text size multiplier (1.0 = as designed).
     pub scale: f32,
+    /// For the tests: how all that was written since this was set stands out.
+    pub written: Option<Vec<Written>>,
 }
+
+/// Words as they were written: their colour, and that of what they are on (the average of it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Written { pub text: String, pub size: f32, pub ink: Color, pub ground: Color }
 
 /// One glyph placed on a line: its cache key and pen position (x from the start, y up from the baseline).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -160,7 +166,7 @@ fn mirror(ch: char) -> char {
 impl Fonts {
     pub fn new(regular: &[u8], semibold: &[u8], mono: &[u8]) -> Self {
         let load = |b: &[u8]| Font::from_bytes(b, FontSettings::default()).expect("font");
-        Self { faces: alloc::vec![load(regular), load(semibold), load(mono)], more: [const { More::No }; 3], fallbacks: Vec::new(), cache: BTreeMap::new(), scale: 1.0 }
+        Self { faces: alloc::vec![load(regular), load(semibold), load(mono)], more: [const { More::No }; 3], fallbacks: Vec::new(), cache: BTreeMap::new(), scale: 1.0, written: None }
     }
 
     /// Gives the font for a script the faces lack. It is not read before a character of it is asked for: that takes time and
@@ -445,6 +451,21 @@ impl Fonts {
         }
     }
 
+    /// Notes how the words that are about to be drawn stand out from what is there now.
+    fn note(&mut self, cv: &Canvas, s: &str, size: f32, (x, baseline, w): (f32, f32, f32), c: Color, a: f32) {
+        let k = cv.scale().times();
+        // (Only what is drawn: beside it there may still be an older picture.)
+        let (cx0, cy0, cx1, cy1) = cv.pixel_clip();
+        let along = |v: f32, least: usize, most: usize| ((v * k).max(0.0) as usize).clamp(least, most.max(least));
+        let (x0, x1, y0, y1) = (along(x, cx0, cx1), along(x + w, cx0, cx1), along(baseline - size * 0.72, cy0, cy1), along(baseline, cy0, cy1));
+        let (mut sum, mut n) = ([0u64; 3], 0);
+        for y in y0..y1 { for p in &cv.px[y * cv.pw + x0..y * cv.pw + x1.max(x0)] { for (k, v) in sum.iter_mut().enumerate() { *v += (p >> (16 - 8 * k) & 255) as u64; } n += 1; } }
+        if n == 0 || s.trim().is_empty() { return; }
+        let ground = sum.iter().fold(0, |c, v| c << 8 | (v / n) as u32);
+        let ink = crate::canvas::mix(ground, c, a.clamp(0.0, 1.0));
+        if let Some(v) = &mut self.written { v.push(Written { text: s.into(), size, ink, ground }); }
+    }
+
     /// Draws `s` with its baseline at `baseline`. Returns the advance.
     pub fn draw(&mut self, cv: &mut Canvas, f: Face, size: f32, x: f32, baseline: f32,
                 s: &str, c: Color, a: f32, tracking: f32) -> f32 {
@@ -455,6 +476,8 @@ impl Fonts {
             let w = self.measure(f, size, s, tracking);
             return cv.upright(x, w, |cv, x| self.draw(cv, f, size, x, baseline, s, c, a, tracking));
         }
+        let (c, a) = if cv.strong { (crate::surface::legible(c, a), 1.0) } else { (c, a) };
+        if self.written.is_some() { let w = self.measure(f, size, s, tracking); self.note(cv, s, size, (x, baseline, w), c, a); }
         self.room();
         if self.simple(f, s) {
             let size = self.sz(size);
@@ -475,8 +498,11 @@ impl Fonts {
     /// [`Fonts::draw`] for a line of a paragraph whose direction is known: what [`Fonts::cells`] says is where it is.
     pub fn draw_line(&mut self, cv: &mut Canvas, f: Face, size: f32, x: f32, baseline: f32, s: &str, right: bool, c: Color) {
         let (glyphs, w) = self.set(f, size, s, 0.0, Some(right), None);
-        let size = self.sz(size);
-        cv.upright(x, w, |cv, x| for g in glyphs { self.blit(cv, g.key, size, x + g.x, baseline - g.y, c, 1.0); });
+        let (points, size, c) = (size, self.sz(size), if cv.strong { crate::surface::legible(c, 1.0) } else { c });
+        cv.upright(x, w, |cv, x| {
+            if self.written.is_some() { self.note(cv, s, points, (x, baseline, w), c, 1.0); }
+            for g in glyphs { self.blit(cv, g.key, size, x + g.x, baseline - g.y, c, 1.0); }
+        });
     }
 
     pub fn draw_centered(&mut self, cv: &mut Canvas, f: Face, size: f32, cx: f32, baseline: f32,

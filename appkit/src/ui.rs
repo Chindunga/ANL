@@ -837,7 +837,8 @@ impl Ui {
                 for (k, m) in menus.iter().enumerate() {
                     let r = self.title_rect(i, k);
                     let on = open == Some(k);
-                    if on || (focused && *now == k) { cv.fill_rrect(r.x as f32, r.y as f32, r.w as f32, r.h as f32, 5.0, if on { pal.accent } else { pal.border }, 1.0); }
+                    if !on && focused && *now == k && pal.border == pal.fg { cv.stroke_rrect(r.x as f32, r.y as f32, r.w as f32, r.h as f32, 5.0, 1.5, pal.accent, 1.0); }
+                    else if on || (focused && *now == k) { cv.fill_rrect(r.x as f32, r.y as f32, r.w as f32, r.h as f32, 5.0, if on { pal.accent } else { pal.border }, 1.0); }
                     fonts.draw_centered(cv, Face::Regular, size, r.x as f32 + r.w as f32 * 0.5, mid, &m.title, if on { pal.on_accent } else { fg }, 1.0);
                 }
             }

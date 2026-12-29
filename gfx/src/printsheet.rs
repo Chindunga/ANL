@@ -226,8 +226,7 @@ pub fn hit(w: f32, h: f32, s: &Sheet, x: f32, y: f32) -> Option<Hit> {
 pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h: f32) {
     let p = panel_rect(w, h);
     cv.shadow(p.x, p.y + 12.0, p.w, p.h, 18.0, 36.0, BLACK, 0.5);
-    cv.fill_rrect(p.x, p.y, p.w, p.h, 18.0, GLASS_TINT, 0.97);
-    cv.stroke_rrect(p.x, p.y, p.w, p.h, 18.0, 1.0, WHITE, 0.14);
+    cv.panel(p.x, p.y, p.w, p.h, 18.0, 0.97, 0.14);
     f.draw(cv, Face::Semibold, T_TITLE, p.x + 22.0, p.y + 34.0, tr("Print"), ON_GLASS, 1.0, 0.0);
     let name = f.fit(Face::Regular, T_BODY, s.name(), p.w - 44.0, "\u{2026}");
     f.draw(cv, Face::Regular, T_BODY, p.x + 22.0, p.y + 56.0, &name, ON_GLASS_DIM, 1.0, 0.0);
@@ -242,17 +241,17 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h
     for (slot, (i, q)) in s.printers.iter().enumerate().skip(s.first()).take(ROWS).enumerate() {
         let r = row_rect(w, h, slot);
         let on = i == s.sel;
-        cv.fill_rrect(r.x, r.y, r.w, r.h, 10.0, if on { accent } else { WHITE }, if on { 0.32 } else { 0.05 });
+        cv.raised_row(r.x, r.y, r.w, r.h, 10.0, on, accent, 0.32, 0.05);
         if on { crate::icons::tick(cv, r.x + 18.0, r.y + r.h * 0.5, 12.0, ON_GLASS, 1.0); }
         let name = f.fit(Face::Semibold, T_BODY, &q.name, 150.0, "\u{2026}");
         f.draw(cv, Face::Semibold, T_BODY, r.x + 36.0, r.y + 25.0, &name, ON_GLASS, 1.0, 0.0);
         let at = f.fit(Face::Regular, T_SMALL, &q.uri, r.w - 210.0, "\u{2026}");
-        f.draw_right(cv, Face::Regular, T_SMALL, r.x + r.w - 12.0, r.y + 24.5, &at, ON_GLASS_DIM, 1.0);
+        f.draw_right(cv, Face::Regular, T_SMALL, r.x + r.w - 12.0, r.y + 24.5, &at, if on { ON_GLASS } else { ON_GLASS_DIM }, 1.0);
     }
     for (i, at) in CELLS.into_iter().enumerate() {
         let r = cell_rect(w, h, i);
         let (on, has) = (s.at == at, s.has(at));
-        cv.fill_rrect(r.x, r.y, r.w, r.h, 10.0, WHITE, if on { 0.14 } else if has { 0.08 } else { 0.03 });
+        cv.raised(r.x, r.y, r.w, r.h, 10.0, if on { 0.14 } else if has { 0.08 } else { 0.03 });
         if on { cv.stroke_rrect(r.x, r.y, r.w, r.h, 10.0, 1.5, accent, 0.9); }
         let ink = if has { ON_GLASS } else { ON_GLASS_DIM };
         let y = r.y + 23.0;
@@ -285,10 +284,10 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h
     }
     let (cancel, print) = buttons(w, h);
     let can = !s.printers.is_empty();
-    cv.fill_rrect(cancel.x, cancel.y, cancel.w, cancel.h, 10.0, WHITE, 0.10);
+    cv.raised(cancel.x, cancel.y, cancel.w, cancel.h, 10.0, 0.10);
     f.draw_centered(cv, Face::Semibold, T_BODY, cancel.x + cancel.w * 0.5, cancel.y + 23.0, tr("Cancel"), ON_GLASS, 1.0);
-    cv.fill_rrect(print.x, print.y, print.w, print.h, 10.0, if can { crate::canvas::mix(accent, BLACK, 0.38) } else { WHITE }, if can { 1.0 } else { 0.05 });
-    f.draw_centered(cv, Face::Semibold, T_BODY, print.x + print.w * 0.5, print.y + 23.0, tr("Print"), if can { WHITE } else { ON_GLASS_DIM }, 1.0);
+    let ink = if can { cv.accented(print.x, print.y, print.w, print.h, 10.0, accent, 0.38) } else { cv.raised(print.x, print.y, print.w, print.h, 10.0, 0.05); ON_GLASS_DIM };
+    f.draw_centered(cv, Face::Semibold, T_BODY, print.x + print.w * 0.5, print.y + 23.0, tr("Print"), ink, 1.0);
     for (at, r) in [(At::Cancel, cancel), (At::Print, print)] { if s.at == at { cv.stroke_rrect(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, 12.0, 1.5, ON_GLASS, 0.9); } }
 }
 
@@ -299,7 +298,7 @@ pub fn draw_title_button(cv: &mut Canvas, f: &mut Fonts, w: f32, pal: &Pal) { ti
 pub fn edit_button(w: f32) -> Rect { let r = title_button(w); Rect::new(r.x - r.w - 8.0, r.y, r.w, r.h) }
 pub fn draw_edit_button(cv: &mut Canvas, f: &mut Fonts, w: f32, pal: &Pal) { title_bar_button(cv, f, edit_button(w), tr("Edit"), pal) }
 fn title_bar_button(cv: &mut Canvas, f: &mut Fonts, r: Rect, name: &str, pal: &Pal) {
-    cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, pal.ink, 0.07);
+    if cv.strong { cv.raised(r.x, r.y, r.w, r.h, 9.0, 0.07); } else { cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, pal.ink, 0.07); }
     f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 17.5, name, pal.ink2, 1.0);
 }
 

@@ -106,8 +106,7 @@ pub fn hit(w: f32, h: f32, s: &Sheet, x: f32, y: f32) -> Option<Option<Stop>> {
 pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h: f32) {
     let p = panel_rect(w, h);
     cv.shadow(p.x, p.y + SHADOW.0, p.w, p.h, 18.0, SHADOW.1, BLACK, 0.5);
-    cv.fill_rrect(p.x, p.y, p.w, p.h, 18.0, GLASS_TINT, 0.97);
-    cv.stroke_rrect(p.x, p.y, p.w, p.h, 18.0, 1.0, WHITE, 0.14);
+    cv.panel(p.x, p.y, p.w, p.h, 18.0, 0.97, 0.14);
     f.draw(cv, Face::Semibold, T_TITLE, p.x + 22.0, p.y + 36.0, s.title(), ON_GLASS, 1.0, 0.0);
     if s.ask.deletes() {
         let q = f.fit(Face::Regular, T_BODY, &s.question(), p.w - 44.0, "\u{2026}");
@@ -116,7 +115,7 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h
     } else {
         let r = field(w, h);
         let on = s.at == Stop::Name;
-        cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, WHITE, 0.08);
+        cv.raised(r.x, r.y, r.w, r.h, 9.0, 0.08);
         cv.stroke_rrect(r.x, r.y, r.w, r.h, 9.0, if on { 1.6 } else { 1.0 }, if on { accent } else { WHITE }, if on { 0.9 } else { 0.16 });
         // A name stands as its own language has it, also in a sheet from the right.
         cv.upright(r.x, r.w, |cv, left| {
@@ -138,10 +137,10 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h
     }
     let (cancel, go) = buttons(w, h);
     let main = if s.ask.deletes() { ROSE } else { accent };
-    cv.fill_rrect(cancel.x, cancel.y, cancel.w, cancel.h, 10.0, WHITE, 0.10);
+    cv.raised(cancel.x, cancel.y, cancel.w, cancel.h, 10.0, 0.10);
     f.draw_centered(cv, Face::Semibold, T_BODY, cancel.x + cancel.w * 0.5, cancel.y + 23.0, tr("Cancel"), ON_GLASS, 1.0);
-    cv.fill_rrect(go.x, go.y, go.w, go.h, 10.0, crate::canvas::mix(main, BLACK, 0.38), 1.0);
-    f.draw_centered(cv, Face::Semibold, T_BODY, go.x + go.w * 0.5, go.y + 23.0, s.go(), WHITE, 1.0);
+    let ink = cv.accented(go.x, go.y, go.w, go.h, 10.0, main, 0.38);
+    f.draw_centered(cv, Face::Semibold, T_BODY, go.x + go.w * 0.5, go.y + 23.0, s.go(), ink, 1.0);
     for (r, stop) in [(cancel, Stop::Cancel), (go, Stop::Go)] { if s.at == stop { cv.stroke_rrect(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0, 12.0, 2.0, WHITE, 0.75); } }
 }
 

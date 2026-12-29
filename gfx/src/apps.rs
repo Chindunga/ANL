@@ -301,13 +301,14 @@ pub fn notes_track(w: f32, h: f32) -> Rect { bar_track(w, TITLE_H + NOTES_HEAD, 
 /// The title is the prompt's first word: who works on which computer.
 pub fn terminal(cv: &mut Canvas, f: &mut Fonts, t: &TermState, accent: Color) {
     let (w, h) = (cv.w as f32, cv.h as f32);
-    cv.fill_rrect(0.0, 0.0, w, h, WIN_R, TERM_BG, 1.0);
-    cv.fill_rect(0, 0, w as i32, TITLE_H as i32, TERM_BAR, 1.0);
-    cv.fill_rect(0, TITLE_H as i32, w as i32, 1, WHITE, 0.06);
-    cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, WHITE, 0.08);
+    let (ground, bar, line) = if cv.strong { (BLACK, BLACK, 1.0) } else { (TERM_BG, TERM_BAR, 0.06) };
+    cv.fill_rrect(0.0, 0.0, w, h, WIN_R, ground, 1.0);
+    cv.fill_rect(0, 0, w as i32, TITLE_H as i32, bar, 1.0);
+    cv.fill_rect(0, TITLE_H as i32, w as i32, 1, WHITE, line);
+    cv.window_edge(true);
     let title = t.prompt.split(' ').next().unwrap_or("");
     let tw = f.measure(Face::Semibold, T_BODY, title, 0.0);
-    cv.fill_rrect(14.0, 9.0, tw + 44.0, 28.0, 14.0, WHITE, 0.07);
+    cv.raised(14.0, 9.0, tw + 44.0, 28.0, 14.0, 0.07);
     icons::app(cv, icons::AppIcon::Terminal, 28.0, 23.0, 18.0);
     f.draw(cv, Face::Semibold, T_BODY, 42.0, 27.5, title, ON_GLASS, 1.0, 0.0);
     f.draw(cv, Face::Regular, T_SMALL, tw + 72.0, 27.0, "Aura Shell", ON_GLASS_DIM, 1.0, 0.0);
@@ -755,7 +756,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
     cv.fill_rrect(cx0, 0.0, w - RAIL_W, h, WIN_R, pal.surface, 1.0);
     cv.fill_rect(cx0 as i32, 0, 20, h as i32, pal.surface, 1.0);
     cv.fill_rect(cx0 as i32, 0, 1, h as i32, pal.hairline, 1.0);
-    cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, if pal.dark { 0.08 } else { 0.10 });
+    cv.window_edge(pal.dark);
 
     // Signed-in user chip.
     icons::avatar(cv, f, 30.0, 25.0, 13.0, user, admin);
@@ -764,7 +765,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
 
     // Search pill with its shortcut keycap.
     let (sx, sy, sw, sh) = RAIL_SEARCH;
-    cv.fill_rrect(sx, sy, sw, sh, 10.0, pal.card, 1.0);
+    cv.card(sx, sy, sw, sh, 10.0, pal);
     cv.stroke_rrect(sx, sy, sw, sh, 10.0, 1.0, pal.hairline, 1.0);
     icons::magnifier(cv, sx + 16.0, sy + sh * 0.5, 12.0, pal.ink3, 1.0);
     f.draw(cv, Face::Regular, T_BODY, sx + 30.0, sy + 19.5, tr("Search"), pal.ink3, 1.0, 0.0);
@@ -786,7 +787,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         let name = f.fit(Face::Regular, T_BODY, &row.name, maxw, "...");
         f.draw(cv, if sel { Face::Semibold } else { Face::Regular }, T_BODY, 46.0, mid + 4.5, &name, if sel { pal.ink } else { pal.ink2 }, 1.0, 0.0);
         match s.rail_counts.get(k).copied().flatten() {
-            Some(n) => { f.draw_right(cv, Face::Regular, T_SMALL, RAIL_W - 22.0, mid + 4.0, &format!("{}", n), pal.ink3, 1.0); }
+            Some(n) => { f.draw_right(cv, Face::Regular, T_SMALL, RAIL_W - 22.0, mid + 4.0, &format!("{}", n), if sel { pal.ink2 } else { pal.ink3 }, 1.0); }
             None => icons::lock(cv, RAIL_W - 32.0, mid - 6.0, 10.0, pal.ink3, 0.8),
         }
     }
@@ -850,7 +851,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         let sel = s.is_chosen(sl.item);
         if sl.card {
             if !pal.dark { cv.shadow(sl.x, sl.y + 2.0, sl.w, sl.h, 14.0, 6.0, BLACK, 0.06); }
-            cv.fill_rrect(sl.x, sl.y, sl.w, sl.h, 14.0, pal.card, 1.0);
+            cv.card(sl.x, sl.y, sl.w, sl.h, 14.0, pal);
             if sel {
                 cv.fill_rrect(sl.x, sl.y, sl.w, sl.h, 14.0, acc, 0.12);
                 cv.stroke_rrect(sl.x, sl.y, sl.w, sl.h, 14.0, 1.6, acc, 0.9);
@@ -863,8 +864,8 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
             let readable = s.sub.get(sl.item).copied().flatten().is_some();
             if it.public && !in_public {
                 let bw = f.measure(Face::Semibold, 10.0, tr("Public"), 0.0) + 14.0;
-                cv.fill_rrect(sl.x + sl.w - bw - 10.0, sl.y + 12.0, bw, 18.0, 9.0, AMBER, 0.18);
-                f.draw(cv, Face::Semibold, 10.0, sl.x + sl.w - bw - 3.0, sl.y + 24.5, tr("Public"), mix(AMBER, if pal.dark { WHITE } else { INK }, 0.45), 1.0, 0.0);
+                let ink = cv.tinted(sl.x + sl.w - bw - 10.0, sl.y + 12.0, bw, 18.0, 9.0, AMBER, 0.18, pal);
+                f.draw(cv, Face::Semibold, 10.0, sl.x + sl.w - bw - 3.0, sl.y + 24.5, tr("Public"), ink, 1.0, 0.0);
             } else if !readable {
                 cv.fill_circle(sl.x + sl.w - 20.0, sl.y + 21.0, 10.0, pal.surface2, 1.0);
                 icons::lock(cv, sl.x + sl.w - 25.0, sl.y + 15.5, 10.0, pal.ink3, 1.0);
@@ -895,8 +896,8 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
             let (chip, cc) = if it.system { (tr("System"), pal.ink3) } else if it.public { (tr("Public"), AMBER) } else { (tr("Private · encrypted"), acc) };
             let bw = f.measure(Face::Semibold, 10.0, chip, 0.0) + 14.0;
             let bx = x0 + cw * 0.64;
-            cv.fill_rrect(bx, cy - 9.0, bw, 18.0, 9.0, cc, if pal.dark { 0.22 } else { 0.15 });
-            f.draw(cv, Face::Semibold, 10.0, bx + 7.0, cy + 3.5, chip, mix(cc, if pal.dark { WHITE } else { INK }, 0.45), 1.0, 0.0);
+            let ink = cv.tinted(bx, cy - 9.0, bw, 18.0, 9.0, cc, if pal.dark { 0.22 } else { 0.15 }, pal);
+            f.draw(cv, Face::Semibold, 10.0, bx + 7.0, cy + 3.5, chip, ink, 1.0, 0.0);
             f.draw_right(cv, Face::Regular, T_SMALL, x0 + cw - 12.0, cy + 4.0, &size_text(it.size), pal.ink2, 1.0);
         }
         // Cut: it is on its way.
@@ -918,14 +919,14 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         let mut end = b.x - 16.0;
         if let Some(part) = k.part {
             let r = Rect::new(end - 120.0, fy + 14.5, 120.0, 6.0);
-            cv.fill_rrect(r.x, r.y, r.w, r.h, 3.0, pal.ink, 0.12);
+            cv.fill_rrect(r.x, r.y, r.w, r.h, 3.0, pal.ink, if cv.strong { 0.4 } else { 0.12 });
             cv.fill_rrect(r.x, r.y, (r.w * part).max(6.0), r.h, 3.0, acc, 1.0);
             end = r.x - 14.0;
         }
         if !k.how.is_empty() { end -= f.draw_right(cv, Face::Regular, T_SMALL, end, fy + 21.5, &k.how, pal.ink3, 1.0) + 14.0; }
         let t = f.fit(Face::Regular, T_SMALL, &k.text, end - cx0 - 22.0, "\u{2026}");
         f.draw(cv, Face::Regular, T_SMALL, cx0 + 22.0, fy + 21.5, &t, pal.ink2, 1.0, 0.0);
-        cv.fill_rrect(b.x, b.y, b.w, b.h, 8.0, pal.ink, if k.stopping { 0.03 } else { 0.08 });
+        if cv.strong { cv.raised(b.x, b.y, b.w, b.h, 8.0, 0.0); } else { cv.fill_rrect(b.x, b.y, b.w, b.h, 8.0, pal.ink, if k.stopping { 0.03 } else { 0.08 }); }
         f.draw_centered(cv, Face::Semibold, T_SMALL, b.x + b.w * 0.5, b.y + 15.5, crate::theme::tr("Stop"), if k.stopping { pal.ink3 } else { pal.ink }, 1.0);
         return;
     }
@@ -967,7 +968,7 @@ pub fn client(cv: &mut Canvas, f: &mut Fonts, sign: &icons::Sign, title: &str, p
             cv.px[d..d + cols].copy_from_slice(&px[y * pw..y * pw + cols]);
         }
     } else { cv.stretch(px, (pw, ph), (0, top, s.px(w), s.px(h)), None); }
-    cv.stroke_rrect(0.0, 0.0, cw, ch, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
+    cv.window_edge(pal.dark);
 }
 
 /// Above a document's text: its path, and who can read it.
@@ -991,7 +992,7 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
     let (w, h) = (cv.w as f32, cv.h as f32);
     cv.fill_rrect(0.0, 0.0, w, h, WIN_R, pal.surface, 1.0);
     cv.fill_rect(0, TITLE_H as i32, w as i32, 1, pal.hairline, 1.0);
-    cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
+    cv.window_edge(pal.dark);
     let hy = TITLE_H * 0.5;
     icons::app(cv, icons::AppIcon::Notes, 30.0, hy, 26.0);
     let name = if s.path.is_empty() { String::from(crate::theme::tr("Notes")) } else { s.path.rsplit('/').next().unwrap_or("").to_string() };
@@ -1006,8 +1007,8 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
         let bc = if s.note.starts_with("Public") { AMBER } else if s.note.starts_with("Private") { acc } else { pal.ink3 };
         let note = told(&s.note);
         let bw = f.measure(Face::Semibold, 11.0, &note, 0.0) + 18.0;
-        cv.fill_rrect(w - 24.0 - bw, y - 15.0, bw, 22.0, 11.0, bc, 0.16);
-        f.draw(cv, Face::Semibold, 11.0, w - 24.0 - bw + 9.0, y, &note, mix(bc, pal.ink, 0.45), 1.0, 0.0);
+        let ink = cv.tinted(w - 24.0 - bw, y - 15.0, bw, 22.0, 11.0, bc, 0.16, pal);
+        f.draw(cv, Face::Semibold, 11.0, w - 24.0 - bw + 9.0, y, &note, ink, 1.0, 0.0);
         y += 18.0;
         cv.fill_rect(24, y as i32, (w - 48.0) as i32, 1, pal.hairline, 1.0);
         y += 28.0;
@@ -1058,7 +1059,7 @@ pub fn about_row_rect(w: f32, i: usize) -> Rect { Rect::new(20.0, TITLE_H + 156.
 pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     cv.fill_rrect(0.0, 0.0, w, h, WIN_R, pal.surface2, 1.0);
-    cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
+    cv.window_edge(pal.dark);
     let hy = TITLE_H * 0.5;
     icons::app(cv, icons::AppIcon::Settings, 30.0, hy, 25.0);
     f.draw(cv, Face::Semibold, T_TITLE, 51.0, hy + 5.5, crate::theme::tr("Settings"), pal.ink, 1.0, 0.0);
@@ -1075,14 +1076,14 @@ pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, 
     let top = TITLE_H + 38.0;
 
     // Hero card.
-    cv.fill_rrect(16.0, top, w - 32.0, 96.0, 18.0, NIGHT, 1.0);
-    cv.fill_rrect_vgrad(16.0, top, w - 32.0, 96.0, 18.0, mix(NIGHT, acc, 0.10), mix(NIGHT, VIOLET, 0.18), 1.0);
+    if cv.strong { cv.card(16.0, top, w - 32.0, 96.0, 18.0, pal); } else { cv.fill_rrect(16.0, top, w - 32.0, 96.0, 18.0, NIGHT, 1.0); }
+    if !cv.strong { cv.fill_rrect_vgrad(16.0, top, w - 32.0, 96.0, 18.0, mix(NIGHT, acc, 0.10), mix(NIGHT, VIOLET, 0.18), 1.0); }
     icons::aurora_mark(cv, 62.0, top + 48.0, 22.0);
     f.draw(cv, Face::Semibold, 22.0, 100.0, top + 44.0, "AuroraOS", WHITE, 1.0, 0.0);
     f.draw(cv, Face::Regular, T_BODY, 100.0, top + 66.0, &tf("{}  ·  Rust microkernel", &[&RELEASE]), ON_GLASS_DIM, 1.0, 0.0);
 
     let mut y = top + 114.0;
-    cv.fill_rrect(16.0, y, w - 32.0, s.rows.len() as f32 * 34.0 + 8.0, 16.0, pal.card, 1.0);
+    cv.card(16.0, y, w - 32.0, s.rows.len() as f32 * 34.0 + 8.0, 16.0, pal);
     y += 4.0;
     for (i, (k, v)) in s.rows.iter().enumerate() {
         if y + 30.0 > h - 8.0 { break; }
@@ -1144,11 +1145,13 @@ pub fn player_bar(w: f32, h: f32) -> Rect { let (x, y, tw) = player_track(w, h);
 /// The seek track: (x, y, width).
 pub fn player_track(w: f32, h: f32) -> (f32, f32, f32) { (24.0, h - 86.0, w - 48.0) }
 
+fn player_ground(cv: &Canvas) -> Color { if cv.strong { BLACK } else { rgb(0x0C, 0x10, 0x1A) } }
+
 pub fn player(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Color) {
     let (w, h) = (cv.w as f32, cv.h as f32);
-    let bg = rgb(0x0C, 0x10, 0x1A);
+    let bg = player_ground(cv);
     cv.fill_rrect(0.0, 0.0, w, h, WIN_R, bg, 1.0);
-    cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, WHITE, 0.08);
+    cv.window_edge(true);
     let hy = TITLE_H * 0.5;
     icons::app(cv, icons::AppIcon::Player, 28.0, hy, 25.0);
     let title = if s.title.is_empty() { crate::theme::tr("Player") } else { s.title.as_str() };
@@ -1200,13 +1203,13 @@ pub fn player_controls_rows(h: f32) -> (f32, f32) { let (_, sy, _, sh) = player_
 /// Redraws only the controls under the stage (time, seek track, button, chips).
 pub fn player_controls(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Color) {
     let (w, h) = (cv.w as f32, cv.h as f32);
-    let bg = rgb(0x0C, 0x10, 0x1A);
+    let bg = player_ground(cv);
     let (r0, r1) = player_controls_rows(h);
     cv.fill_rect(1, r0 as i32, cv.w as i32 - 2, (r1 - r0) as i32, bg, 1.0);
     // Seek track.
     let (tx, ty, tw) = player_track(w, h);
     let frac = if s.dur_ms > 0 { (s.at() as f64 / s.dur_ms as f64).clamp(0.0, 1.0) as f32 } else { 0.0 };
-    cv.fill_rrect(tx, ty - 2.0, tw, 4.0, 2.0, WHITE, 0.14);
+    cv.fill_rrect(tx, ty - 2.0, tw, 4.0, 2.0, WHITE, if cv.strong { 0.5 } else { 0.14 });
     if frac > 0.0 { cv.fill_rrect(tx, ty - 2.0, (tw * frac).max(4.0), 4.0, 2.0, acc, 1.0); }
     cv.fill_circle(tx + tw * frac, ty, 6.0, WHITE, 1.0);
     f.draw(cv, Face::Regular, T_SMALL, tx, ty + 22.0, &fmt_time(s.at()), ON_GLASS_DIM, 1.0, 0.0);

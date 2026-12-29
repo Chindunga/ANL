@@ -32,6 +32,7 @@ pub mod filesheet;
 pub mod remote;
 pub mod scale;
 pub mod shot;
+pub mod surface;
 pub mod surfspec;
 /// The system-call table and constants (for the app-surface protocol, `CALL_SURFACE`).
 #[path = "../../abi/syscall.rs"]

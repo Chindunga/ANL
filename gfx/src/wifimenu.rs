@@ -94,8 +94,7 @@ fn lock(cv: &mut Canvas, x: f32, y: f32, c: Color) {
 pub fn panel(cv: &mut Canvas, f: &mut Fonts, m: &Menu, accent: Color, w: f32) {
     let p = panel_rect(w, m);
     cv.shadow(p.x, p.y + SHADOW.0, p.w, p.h, 16.0, SHADOW.1, BLACK, 0.45);
-    cv.fill_rrect(p.x, p.y, p.w, p.h, 16.0, GLASS_TINT, 0.95);
-    cv.stroke_rrect(p.x, p.y, p.w, p.h, 16.0, 1.0, WHITE, 0.14);
+    cv.panel(p.x, p.y, p.w, p.h, 16.0, 0.95, 0.14);
     f.draw(cv, Face::Semibold, T_TITLE, p.x + 16.0, p.y + 33.0, "Wi-Fi", ON_GLASS, 1.0, 0.0);
     if m.nets.is_empty() {
         let r = row_rect(w, m, 0);
@@ -103,7 +102,7 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, m: &Menu, accent: Color, w: f32) {
     }
     for (i, n) in m.nets.iter().enumerate() {
         let r = row_rect(w, m, i);
-        if m.asking.is_none() && i == m.sel && !n.connected { cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, WHITE, 0.07); }
+        if m.asking.is_none() && i == m.sel && !n.connected { cv.raised(r.x, r.y, r.w, r.h, 9.0, 0.07); }
         if m.asking == Some(i) || n.connected { cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, if n.connected { accent } else { WHITE }, if n.connected { 0.30 } else { 0.10 }); }
         if n.connected { crate::icons::tick(cv, r.x + 16.0, r.y + r.h * 0.5, 12.0, ON_GLASS, 1.0); }
         // What stands on the right: the lock and the strength, and before them that it is a remembered one.
@@ -121,7 +120,7 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, m: &Menu, accent: Color, w: f32) {
     let mut k = m.nets.len().max(1);
     if let Some(i) = m.asking {
         let r = row_rect(w, m, k);
-        cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, WHITE, 0.16);
+        cv.raised(r.x, r.y, r.w, r.h, 9.0, 0.16);
         cv.stroke_rrect(r.x, r.y, r.w, r.h, 9.0, 1.5, accent, 0.9);
         let shown = if m.pass.is_empty() { tf("Passphrase for {}", &[&(m.nets.get(i).map_or("", |n| n.ssid.as_str()))]) } else { "\u{2022}".repeat(m.pass.chars().count().min(40)) };
         f.draw(cv, Face::Regular, T_BODY, r.x + 12.0, r.y + 23.0, &shown, ON_GLASS, if m.pass.is_empty() { 0.55 } else { 1.0 }, 0.0);
@@ -129,7 +128,7 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, m: &Menu, accent: Color, w: f32) {
     }
     if m.connected().is_some() {
         let r = row_rect(w, m, k);
-        if m.asking.is_none() && m.sel == m.nets.len() { cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, WHITE, 0.10); }
+        if m.asking.is_none() && m.sel == m.nets.len() { cv.raised(r.x, r.y, r.w, r.h, 9.0, 0.10); }
         f.draw(cv, Face::Regular, T_BODY, r.x + 10.0, r.y + 23.0, tr("Disconnect"), ON_GLASS, 0.9, 0.0);
     }
     if !m.msg.is_empty() {

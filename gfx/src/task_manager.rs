@@ -242,7 +242,7 @@ fn activity(cv: &mut Canvas, f: &mut Fonts, layout: &Layout, s: &State, pal: &Pa
     let count = format!("{}", snap.processes.len());
     for (i, (label, value)) in [(tr("System CPU"), cpu), (tr("Kernel heap"), heap), (tr("Visible processes"), count)].into_iter().enumerate() {
         let x = PAD + i as f32 * (cw + GAP);
-        cv.fill_rrect(x, 53.0, cw, 46.0, 10.0, pal.card, 1.0);
+        cv.card(x, 53.0, cw, 46.0, 10.0, pal);
         cv.stroke_rrect(x, 53.0, cw, 46.0, 10.0, 1.0, pal.hairline, 1.0);
         text(f, cv, x + 10.0, 70.0, label, pal.ink2);
         f.draw(cv, Face::Semibold, T_BODY, x + 10.0, 89.0, &value, pal.ink, 1.0, 0.0);
@@ -329,7 +329,7 @@ fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal)
         (6, tr("Hardware"), String::new(), "", pal.ink2, snap.hardware.is_some()),
     ].into_iter().enumerate() {
         let (x, y) = (l.tile(cell).x, l.tile(cell).y);
-        cv.fill_rrect(x, y, cw, ch, 12.0, pal.card, 1.0);
+        cv.card(x, y, cw, ch, 12.0, pal);
         cv.stroke_rrect(x, y, cw, ch, 12.0, 1.0, pal.hairline, 1.0);
         cv.fill_circle(x + 14.0, y + 16.0, 3.2, ink, 1.0);
         f.draw(cv, Face::Semibold, T_BODY, x + 24.0, y + 20.0, label, pal.ink, 1.0, 0.0);
@@ -479,7 +479,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
         for (i, win) in windows.iter().skip(start).take(l.capacity).enumerate() {
             let r = l.card(i);
             let selected = s.window == start + i;
-            cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, pal.card, 1.0);
+            cv.card(r.x, r.y, r.w, r.h, 12.0, pal);
             cv.stroke_rrect(r.x, r.y, r.w, r.h, 12.0, if selected { 1.6 } else { 1.0 },
                 if selected { mix(accent, pal.ink, 0.35) } else { pal.hairline }, 1.0);
             let pane = Rect::new(r.x + 9.0, r.y + 8.0, r.w - 18.0, r.h - 43.0);

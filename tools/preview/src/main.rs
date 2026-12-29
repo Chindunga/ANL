@@ -253,6 +253,10 @@ fn main() {
     // `words de`: any other scene can be had in another language too, with it in LOCALE.
     let tag = args.get(1).filter(|_| only == "words").cloned().or_else(|| std::env::var("LOCALE").ok());
     if let Some(t) = tag { d.access_command("locale", &t); }
+    // `LOOK=contrast`, `LOOK=dark,150`: any scene as people see it who have chosen that (a number is the size of text).
+    for l in std::env::var("LOOK").unwrap_or_default().split(',').filter(|l| !l.is_empty()) {
+        match l { "dark" | "light" => { d.dark = l == "dark"; } "contrast" => { d.access_command("contrast", "on"); } size => { d.access_command("text", size); } }
+    }
     if only == "words" { words(&mut d, &mut s); return; }
     if only == "lumen" { lumen(&mut d, &mut s); return; }
     if only == "print" { print_sheet(&mut d, &mut s); return; }

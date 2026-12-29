@@ -88,20 +88,29 @@ synchronization, resize and presentation on a software ICD. Hardware modes
 require vendor-matched GPUs. The native path has a synchronous AGX surface
 and a tested virgl compositor. Full device-backend work remains open.
 
-- [ ] Audit existing GPU driver, virtio-gpu, kernel display, surface and DMA
+- [x] Audit existing GPU driver, virtio-gpu, kernel display, surface and DMA
   interfaces; map what is usable and identify missing transport or device work.
-- [ ] Select a real hardware path appropriate to AuroraOS; assess virtio-gpu
+  (GRAPHICS.md; AGX.md, "A Vulkan device behind messages (Venus)".)
+- [x] (virtio-gpu with the host's Vulkan (Venus), through an encoder of our own, ADR 0015. No physical GPU has a driver here.) Select a real hardware path appropriate to AuroraOS; assess virtio-gpu
   accelerated transport and reviewed Vulkan/driver components, including
   dependencies on host OS, kernel interfaces, licensing and C/C++ FFI.
   Do not assume a Linux Vulkan loader can run unmodified on AuroraOS.
 - [ ] Implement adapter enumeration, device feature negotiation, queue families,
   GPU buffer/image allocation, staging and resource lifetime management.
+  (Done for programs, one queue each: `gpud`, `gfx/src/venus`. Open: more than
+  one queue, optional features.)
 - [ ] Implement real pipeline creation, command submission, completion fences,
   asynchronous timelines, ordering, resource hazards and device-loss recovery.
+  (Pipelines, passes, compute, fences and the loss of the device: done, with the
+  processor going on. Open: work that overlaps, timelines.)
 - [ ] Implement presentation/swapchain or native surface handoff and scanout,
   resize, display hotplug and suspend/resume. Keep software fallback.
-- [ ] Enforce per-process resource ownership, quotas, checked DMA/IOMMU and
+  (The desktop composes on the 3D device and falls back. A program's picture is
+  still read back and shown through its window, not handed over.)
+- [x] Enforce per-process resource ownership, quotas, checked DMA/IOMMU and
   isolation across users/sessions. No arbitrary GPU address exposure.
+  (Each program has a context and a limit of its own in `gpud`, and names things
+  by numbers only; suite `gpu-vulkan`, program `gputest`, fuzz target `gpu`.)
 - [ ] Demonstrate GPU execution via trace/counters and output verification,
   not API name or software-only test. Benchmark latency, throughput, power
   and memory against comparable workloads, not unsubstantiated parity claims.
@@ -135,6 +144,8 @@ synchronization and isolation tests.
 - [ ] Verify screenshots at multiple sizes, light/dark/high contrast, input
   hit-testing, window resize, multi-display, damage/full redraw equivalence
   and accessibility. Test keyboard navigation and screen reader integration.
+  (Done on the host: `legible` measures every word in the three looks, from the
+  left and from the right, at 100 and 200 %; `turned`, `damage`, `controls`.)
 
 Gate: functional desktop using AGX where supported, without regression in
 session boundaries, input, accessibility or fallback rendering.
