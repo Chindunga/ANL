@@ -19,13 +19,13 @@ source/API compatibility with Metal, Vulkan or Direct3D.
   snapshot. Review host concurrency separately.
 - [ ] Run targeted aurora-gfx/appkit tests, workspace tests, Clippy correctness,
   hardened UEFI compilation, documentation checks and dependency audit.
-- [ ] Verify C11/C++11 descriptor layout against Rust, including malformed inputs.
+- [x] Verify C11/C++11 descriptor layout against Rust, including malformed inputs.
 - [ ] Run GPU composition QEMU suite, overflow-check suites, full Main suite,
   host fuzzing and independent security/driver recovery suites.
 - [ ] Diagnose and fix actual failures; record cancellation separately from failure.
   Save exact tested SHA and logs. Do not mistake earlier integration checkpoints
   for verification of the current head.
-- [ ] Package the required Vulkan-Headers Apache-2.0 license and notices;
+- [x] Package the required Vulkan-Headers Apache-2.0 license and notices;
   verify all new third-party import provenance.
 
 Gate: reproducible green results for a named integrated revision, with remaining
@@ -38,9 +38,9 @@ physical and independent security validation explicitly recorded.
 - [x] Render areas, preserve/clear, immutable solid fill and alpha blending.
 - [x] CPU color attachments, format-aware blits, scaling, nearest and bilinear
   sampling, opt-in sRGB linear-light texture composition.
-- [ ] Add explicit per-draw scissor, viewport and load/store semantics where
+- [ ] (Scissor and its empty regions done, see AGX.md; viewport waits for vertex input.) Add explicit per-draw scissor, viewport and load/store semantics where
   justified; keep damage clips intact and define empty-region behavior.
-- [ ] Add buffer resources with usage flags, checked ranges and alignment,
+- [ ] (Done but for vertex and index types, which wait for a pipeline that reads them.) Add buffer resources with usage flags, checked ranges and alignment,
   map/unmap lifetimes, budget enforcement, typed vertex/index descriptions.
 - [ ] Define render/compute/transfer usage, access and ownership model; no
   unsupported capability may be advertised. Avoid public bypasses.

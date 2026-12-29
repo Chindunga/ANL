@@ -2,7 +2,9 @@
 //! Version bit layout adapted from Khronos Vulkan-Headers v1.3.290, vulkan_core.h.
 //! Copyright 2015-2024 The Khronos Group Inc.
 //! SPDX-License-Identifier: Apache-2.0
+//! The licence's text: gfx/licenses/Apache-2.0.txt. Changed: the four parts are checked, not cut off.
 //! This module is not a Vulkan implementation or driver.
+pub mod buffers;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApiVersion(u32);
 impl ApiVersion {
@@ -76,7 +78,7 @@ impl Capabilities {
 #[derive(Debug, Default)]
 pub struct SoftwareQueue { timeline: sync::Timeline }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubmitError { SerialExhausted, InvalidTarget, InvalidRenderArea, ImageTarget(resources::Error), Timeline(sync::Error) }
+pub enum SubmitError { SerialExhausted, InvalidTarget, InvalidRenderArea, ImageTarget(resources::Error), Buffer(buffers::Error), Timeline(sync::Error) }
 
 fn validate_target(target: &crate::Canvas) -> Result<(), SubmitError> {
     let (l,t,r,b) = target.clip();
@@ -91,6 +93,13 @@ fn validate_target(target: &crate::Canvas) -> Result<(), SubmitError> {
 impl SoftwareQueue {
     pub fn completed(&self) -> u64 { self.timeline.completed() }
     pub fn submitted(&self) -> u64 { self.timeline.submitted() }
+    /// Runs `work`, which was checked already, as the next submission.
+    fn run(&mut self, work: impl FnOnce()) -> Result<u64, SubmitError> {
+        let serial = self.timeline.reserve().map_err(|_| SubmitError::SerialExhausted)?;
+        work();
+        self.timeline.complete_through(serial).map_err(SubmitError::Timeline)?;
+        Ok(serial)
+    }
     pub fn submit(&mut self, buffer: &commands::CommandBuffer, target: &mut crate::Canvas) -> Result<u64, SubmitError> {
         validate_target(target)?;
         let serial = self.timeline.reserve().map_err(|_| SubmitError::SerialExhausted)?;
@@ -272,15 +281,33 @@ pub mod commands {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Error { Limit, InvalidRect, Allocation }
     pub const MAX_COMMANDS: usize = 16384;
-    struct Recorded { command: Command, opacity: u8 }
+    /// A rectangle in the target: left, top, right, bottom.
+    type Clip = (i32, i32, i32, i32);
+    #[derive(Clone, Copy)]
+    pub(super) struct Recorded { command: Command, opacity: u8, scissor: Option<Clip> }
+    impl Recorded {
+        /// What of the target's `(l, t, r, b)` this command may colour, and with what; None if nothing.
+        pub(super) fn within(&self, (l, t, r, b): (usize, usize, usize, usize)) -> Option<((usize, usize, usize, usize), Color, u8)> {
+            let cut = |(l, t, r, b): (usize, usize, usize, usize), c: Clip| {
+                let at = |v: i32| v.max(0) as usize;
+                (l.max(at(c.0)), t.max(at(c.1)), r.min(at(c.2)), b.min(at(c.3)))
+            };
+            let (area, color) = match self.command {
+                Command::Clear(color) => ((l, t, r, b), color),
+                Command::Rect { x, y, w, h, color } => (cut((l, t, r, b), (x, y, x + w, y + h)), color),
+            };
+            let area = self.scissor.map_or(area, |s| cut(area, s));
+            (area.0 < area.2 && area.1 < area.3 && self.opacity > 0).then_some((area, color, self.opacity))
+        }
+    }
     pub struct Encoder { commands: Vec<Recorded> }
     pub struct CommandBuffer { commands: Vec<Recorded> }
     impl Encoder {
         pub fn new() -> Self { Self { commands: Vec::new() } }
         pub fn record(&mut self, c: Command) -> Result<(), Error> {
-            self.record_with_opacity(c, u8::MAX)
+            self.record_draw(c, u8::MAX, None)
         }
-        pub(super) fn record_with_opacity(&mut self, c: Command, opacity: u8) -> Result<(), Error> {
+        pub(super) fn record_draw(&mut self, c: Command, opacity: u8, scissor: Option<Clip>) -> Result<(), Error> {
             if self.commands.len() >= MAX_COMMANDS { return Err(Error::Limit); }
             if let Command::Rect { x, y, w, h, .. } = c {
                 if w <= 0 || h <= 0 || x.checked_add(w).is_none() || y.checked_add(h).is_none() {
@@ -288,35 +315,23 @@ pub mod commands {
                 }
             }
             self.commands.try_reserve(1).map_err(|_| Error::Allocation)?;
-            self.commands.push(Recorded { command: c, opacity });
+            self.commands.push(Recorded { command: c, opacity, scissor });
             Ok(())
         }
+        pub(super) fn len(&self) -> usize { self.commands.len() }
+        pub(super) fn truncate(&mut self, len: usize) { self.commands.truncate(len); }
         pub fn finish(self) -> CommandBuffer { CommandBuffer { commands: self.commands } }
     }
     impl CommandBuffer {
         pub fn len(&self) -> usize { self.commands.len() }
         pub fn is_empty(&self) -> bool { self.commands.is_empty() }
-        pub(super) fn draws(&self) -> impl Iterator<Item = (Command, u8)> + '_ {
-            self.commands.iter().map(|draw| (draw.command, draw.opacity))
-        }
+        pub(super) fn draws(&self) -> impl Iterator<Item = &Recorded> + '_ { self.commands.iter() }
 
         pub fn execute_software(&self, target: &mut Canvas) -> Result<(), super::SubmitError> {
             super::validate_target(target)?;
-            let width = target.w.min(i32::MAX as usize) as i32;
-            let height = target.h.min(i32::MAX as usize) as i32;
-            for c in &self.commands {
-                match c.command {
-                    Command::Clear(color) => target.fill_rect(0, 0, width, height, color, 1.0),
-                    Command::Rect { x, y, w, h, color } => {
-                        let l = x.max(0).min(width);
-                        let t = y.max(0).min(height);
-                        let r = (x + w).max(0).min(width);
-                        let b = (y + h).max(0).min(height);
-                        if r > l && b > t {
-                            target.fill_rect(l, t, r-l, b-t, color, f32::from(c.opacity) / 255.0);
-                        }
-                    }
-                }
+            let all = (0, 0, target.w, target.h);
+            for ((l, t, r, b), color, opacity) in self.commands.iter().filter_map(|c| c.within(all)) {
+                target.fill_rect(l as i32, t as i32, (r - l) as i32, (b - t) as i32, color, f32::from(opacity) / 255.0);
             }
             Ok(())
         }
@@ -478,7 +493,7 @@ pub mod render {
         pub const fn source_over(alpha: u8) -> Self { Self { opacity: alpha } }
     }
 
-    pub struct PassEncoder { area: Area, encoder: Encoder }
+    pub struct PassEncoder { area: Area, encoder: Encoder, scissor: Option<(i32, i32, i32, i32)> }
     pub struct Pass { area: Area, buffer: CommandBuffer }
 
     impl PassEncoder {
@@ -487,8 +502,27 @@ pub mod render {
             if let Load::Clear(color) = load {
                 encoder.record(Command::Clear(color))?;
             }
-            Ok(Self { area, encoder })
+            Ok(Self { area, encoder, scissor: None })
         }
+
+        /// Keeps what is drawn from here on inside `(x, y, width, height)` of the target, as well as inside the render area;
+        /// None: the render area alone. It may be empty or outside: then nothing is drawn, which is no error. What the pass
+        /// was cleared with at its start always covers the render area.
+        pub fn set_scissor(&mut self, scissor: Option<(i32, i32, i32, i32)>) -> Result<(), commands::Error> {
+            self.scissor = match scissor {
+                None => None,
+                Some((x, y, w, h)) if w >= 0 && h >= 0 => {
+                    let (r, b) = (x.checked_add(w), y.checked_add(h));
+                    Some((x, y, r.ok_or(commands::Error::InvalidRect)?, b.ok_or(commands::Error::InvalidRect)?))
+                }
+                _ => return Err(commands::Error::InvalidRect),
+            };
+            Ok(())
+        }
+
+        /// How many commands are recorded.
+        pub(super) fn len(&self) -> usize { self.encoder.len() }
+        pub(super) fn truncate(&mut self, len: usize) { self.encoder.truncate(len); }
 
         /// Record a solid rectangle in target coordinates.
         pub fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) -> Result<(), commands::Error> {
@@ -499,7 +533,7 @@ pub mod render {
         /// are (x, y, width, height) in the target.
         pub fn draw_rect(&mut self, pipeline: SolidPipeline, rect: (i32, i32, i32, i32), color: Color) -> Result<(), commands::Error> {
             let (x, y, w, h) = rect;
-            self.encoder.record_with_opacity(Command::Rect { x, y, w, h, color }, pipeline.opacity)
+            self.encoder.record_draw(Command::Rect { x, y, w, h, color }, pipeline.opacity, self.scissor)
         }
 
         pub fn finish(self) -> Pass { Pass { area: self.area, buffer: self.encoder.finish() } }
@@ -512,18 +546,8 @@ pub mod render {
         // The queue has validated the area against the image descriptor. The
         // pool allocates the complete tightly packed byte buffer at creation.
         pub(super) fn draw_image(&self, desc: super::ImageDesc, bytes: &mut [u8]) {
-            let (left, top, right, bottom) = self.bounds();
             let stride = desc.width as usize * 4;
-            for (command, alpha) in self.buffer.draws() {
-                if alpha == 0 { continue; }
-                let (l, t, r, b, color) = match command {
-                    Command::Clear(color) => (left, top, right, bottom, color),
-                    Command::Rect { x, y, w, h, color } => (
-                        left.max(x.max(0) as usize), top.max(y.max(0) as usize),
-                        right.min((x + w).max(0) as usize), bottom.min((y + h).max(0) as usize), color,
-                    ),
-                };
-                if l >= r || t >= b { continue; }
+            for ((l, t, r, b), color, alpha) in self.buffer.draws().filter_map(|d| d.within(self.bounds())) {
                 let mut rgb = [(color >> 16) as u8, (color >> 8) as u8, color as u8];
                 if desc.format == super::Format::Bgra8 { rgb.swap(0, 2); }
                 for row in t..b {
@@ -540,6 +564,49 @@ pub mod render {
     mod tests {
         use super::*;
         use crate::{agx::{resources, state::{self, ImageBarrier, ImageState}, Capabilities, Format, ImageDesc, SoftwareQueue, SubmitError}, Canvas};
+
+        #[test]
+        fn a_scissor_keeps_draws_inside_it() {
+            // Each draw's pixels are those of the same draw on the area both rectangles share, on a screen and an image alike.
+            let (w, h) = (8usize, 6usize);
+            for scissor in [Some((2, 1, 3, 4)), Some((-5, -5, 8, 7)), Some((6, 4, 100, 100)), Some((3, 3, 0, 5)), Some((20, 0, 4, 4)), Some((-9, 0, 4, 4)), None] {
+                let mut p = PassEncoder::begin(Area::new(1, 1, 6, 5).unwrap(), Load::Clear(0x010203)).unwrap();
+                p.set_scissor(scissor).unwrap();
+                p.rect(0, 0, 5, 4, 0xAA0000).unwrap();
+                p.draw_rect(SolidPipeline::source_over(128), (3, 2, 9, 9), 0x00BB00).unwrap();
+                p.set_scissor(None).unwrap();
+                p.rect(6, 5, 1, 1, 0xCC).unwrap();
+                let pass = p.finish();
+                let (l, t, sw, sh) = scissor.unwrap_or((0, 0, 100, 100));
+                let mut want = Canvas::new(w, h, 0x777777);
+                want.set_clip(Some((1, 1, 7, 6)));
+                want.fill_rect(0, 0, 8, 6, 0x010203, 1.0);
+                let cut = |v: i32, most: usize| v.clamp(0, most as i32) as usize;
+                let (r, b) = (cut(l + sw, 7).max(1), cut(t + sh, 6).max(1));
+                want.set_clip(Some((cut(l, 7).max(1).min(r), cut(t, 6).max(1).min(b), r, b)));
+                if sw > 0 && sh > 0 { want.fill_rect(0, 0, 5, 4, 0xAA0000, 1.0); want.fill_rect(3, 2, 9, 9, 0x00BB00, 128.0 / 255.0); }
+                want.set_clip(None);
+                want.fill_rect(6, 5, 1, 1, 0xCC, 1.0);
+
+                let mut screen = Canvas::new(w, h, 0x777777);
+                SoftwareQueue::default().submit_pass(&pass, &mut screen).unwrap();
+                assert_eq!(screen.px, want.px, "{scissor:?}");
+                let mut pool = resources::ImagePool::new(Capabilities::software(1024), 1024);
+                let i = pool.create(ImageDesc { width: w as u32, height: h as u32, format: Format::Bgra8 }).unwrap();
+                pool.barrier(i, ImageBarrier { before: ImageState::Undefined, after: ImageState::ColorAttachment }).unwrap();
+                SoftwareQueue::default().submit_image_pass(&pass, &mut pool, i).unwrap();
+                pool.barrier(i, ImageBarrier { before: ImageState::ColorAttachment, after: ImageState::TransferSrc }).unwrap();
+                for (n, (px, want)) in pool.bytes(i).unwrap().chunks_exact(4).zip(&want.px).enumerate() {
+                    let inside = (1..7).contains(&(n % w)) && (1..6).contains(&(n / w));
+                    let near = (0..3).all(|c| px[c].abs_diff((want >> (8 * c)) as u8) <= 1);
+                    assert!(if inside { px[3] == 255 && near } else { px == [0; 4] }, "{scissor:?} at {n}: {px:?} {want:x}");
+                }
+            }
+            let mut p = PassEncoder::begin(Area::new(0, 0, 1, 1).unwrap(), Load::Preserve).unwrap();
+            for bad in [(0, 0, -1, 1), (0, 0, 1, -1), (i32::MAX, 0, 1, 1), (0, i32::MAX, 1, 1)] {
+                assert_eq!(p.set_scissor(Some(bad)), Err(commands::Error::InvalidRect));
+            }
+        }
 
         #[test]
         fn image_pass_writes_straight_alpha_in_declared_byte_order() {
@@ -972,10 +1039,14 @@ pub mod resources {
     }
     pub const MAX_IMAGES: usize = 4096;
     static NEXT_POOL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    /// A number no other pool, of images or buffers, has; 0 when there are none left (such a pool makes nothing).
+    pub(super) fn next_pool() -> u64 {
+        use core::sync::atomic::Ordering::Relaxed;
+        NEXT_POOL.try_update(Relaxed, Relaxed, |n| n.checked_add(1)).unwrap_or(0)
+    }
     impl ImagePool {
         pub fn new(caps: Capabilities, budget: usize) -> Self {
-            let id = NEXT_POOL.try_update(core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1)).unwrap_or(0);
-            Self { id, caps, budget, used: 0, slots: Vec::new() }
+            Self { id: next_pool(), caps, budget, used: 0, slots: Vec::new() }
         }
         pub fn used_bytes(&self) -> usize { self.used }
         pub fn budget_bytes(&self) -> usize { self.budget }
@@ -1022,6 +1093,11 @@ pub mod resources {
         pub(super) fn color_attachment_mut(&mut self, h: ImageHandle) -> Result<(ImageDesc, &mut [u8]), Error> {
             let image = self.image_mut(h)?;
             if image.state != ImageState::ColorAttachment { return Err(Error::State(state::Error::StateMismatch)); }
+            Ok((image.desc, &mut image.bytes))
+        }
+        pub(super) fn transfer_target(&mut self, h: ImageHandle) -> Result<(ImageDesc, &mut [u8]), Error> {
+            let image = self.image_mut(h)?;
+            if image.state != ImageState::TransferDst { return Err(Error::State(state::Error::StateMismatch)); }
             Ok((image.desc, &mut image.bytes))
         }
         pub(super) fn blit_views(&mut self, source: ImageHandle, target: ImageHandle) -> Result<BlitViews<'_>, Error> {

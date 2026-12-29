@@ -74,8 +74,8 @@ certification.
 
 Version bit encoding is adapted from Khronos Vulkan-Headers v1.3.290,
 include/vulkan/vulkan_core.h (copyright 2015-2024 The Khronos Group Inc.,
-Apache-2.0). Preserve the upstream notice and package the Apache-2.0 license
-before distribution. No full Vulkan implementation, proprietary Apple or
+Apache-2.0). The upstream notice stands in `gfx/src/agx.rs`, the licence's text
+in `gfx/licenses/Apache-2.0.txt`, and README lists it. No full Vulkan implementation, proprietary Apple or
 Microsoft source, or Android source has been imported by these changes.
 Future third-party imports require a pinned revision, license, notices,
 modification record and security review.
@@ -98,8 +98,10 @@ From the repository root with its pinned Rust toolchain and README dependencies:
 1. Run cargo test -p aurora-gfx and cargo test -p appkit (verify package names
    against Cargo.toml; use cargo test for full workspace coverage).
 2. Run cargo test and the existing correctness lint and UEFI build workflows.
-3. Compile a C11 and C++11 translation unit including gfx/include/agx.h with
-   warnings treated as errors. Run the Rust descriptor layout tests.
+3. `cargo test -p aurora-gfx --test agx_header` builds a C11 and a C++11 program
+   that include gfx/include/agx.h, every warning an error, and compares sizes,
+   places and constants with Rust, right and wrong descriptors too. It needs
+   `cc` and `c++`; under CI their absence is a failure.
 4. Run cargo run --release -p aurora-preview and inspect actual rendered output.
 5. Run bash scripts/build-media.sh and ONLY=security-smoke ./scripts/qemu-test.sh,
    then ./scripts/qemu-test.sh for full headless runtime verification.
@@ -336,3 +338,26 @@ tests written/run, verification result, assumptions and remaining defects.
   alpha regression tests. No external dependency. CI execution unconfirmed.
 - At inspection, previous checkpoint 1b5e984 host run 52232268176 was queued
   and QEMU run 52232268197 pending; neither was reported as passed.
+
+## On the claude branch (from 2026-12-29)
+
+- **Per-draw scissor.** `PassEncoder::set_scissor(Some((x, y, w, h)))` keeps the
+  draws after it inside that rectangle of the target, as well as inside the
+  render area and the caller's damage clip; `None` ends it. An empty rectangle
+  or one outside the target draws nothing and is no error; a negative size or
+  one past `i32` is refused. `Load::Clear` always covers the whole render area.
+  A screen and a pool image go through the same clipping code. The test compares
+  seven scissors with the same draws on `Canvas` clipped by hand.
+- **Buffers** (`gfx/src/agx/buffers.rs`). `BufferPool` hands out zeroed buffers
+  with a limit for all together, 64 MiB for one and 4096 in number; offsets
+  and lengths are multiples of 4. A buffer is made for uses (`TRANSFER_SRC`,
+  `TRANSFER_DST`, `INSTANCES`) and refuses all others. `map` gives the bytes
+  as a borrow of the pool, so the compiler sees to it that nothing uses or ends
+  a mapped buffer. The queue copies rows between a buffer and an image
+  (`copy_buffer_to_image`, `copy_image_to_buffer`; the image in `TransferDst`
+  or `TransferSrc`), with bytes between the rows left alone.
+- **Rectangles from a buffer.** `PassEncoder::draw_rects` reads typed instances
+  (`RectInstance`: x, y, w, h, colour; 20 bytes, little-endian). They are read
+  when recorded, so the buffer may change or end afterwards. One that is not
+  valid refuses the whole draw and leaves the pass as it was.
+- A refused copy or draw changes no pixel and takes no serial (tested).
