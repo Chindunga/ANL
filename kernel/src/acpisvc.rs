@@ -218,8 +218,6 @@ pub fn inject(rec: Option<Rec>) {
 
 fn now_ms() -> u64 { crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed) * 10 }
 
-fn image() -> Option<&'static [u8]> { crate::PROGRAMS.iter().find(|(n, _)| *n == "acpid").map(|(_, i)| *i) }
-
 /// The table blob: count, lengths, tables.
 fn blob(tables: &[Vec<u8>]) -> Vec<u8> {
     let mut b = Vec::with_capacity(4 + tables.len() * 4 + tables.iter().map(|t| t.len()).sum::<usize>());
@@ -231,8 +229,8 @@ fn blob(tables: &[Vec<u8>]) -> Vec<u8> {
 
 /// Creates `acpid` held, under its own account (`acpi`) and sandbox, with its limits. Nothing of it runs yet.
 fn prepare() -> Result<u32, String> {
-    let image = image().ok_or_else(|| String::from("acpid is not installed"))?;
-    let pid = proc::spawn_held("acpid", image, ACPI_UID, "acpi")?;
+    let image = crate::program("acpid").ok_or_else(|| String::from("acpid is not installed"))?;
+    let pid = proc::spawn_held("acpid", &image, ACPI_UID, "acpi")?;
     // Driver calls: only `pio` on the embedded controller answers it (it has no device), and it gives them up
     // itself when there is none.
     proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC | sysabi::ALLOW_DRIVER, None);

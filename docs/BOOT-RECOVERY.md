@@ -280,7 +280,7 @@ cargo run --locked -p aurafs-tool --bin aurafs -- tm-rebuild backup-disk.img <st
 ```
 
 `backup-disk.img` is an image of the backup disk, or the disk device itself, read only. `tm-rebuild` takes a
-snapshot number from `tm-list` or `latest`, and a size in MiB (32 by default). It:
+snapshot number from `tm-list` or `latest`, and a size in MiB (64 by default). It:
 
 1. formats a new AuraFS volume and puts this build's system files on it (the folders backups skip, such as
    `/bin` and `/System`);

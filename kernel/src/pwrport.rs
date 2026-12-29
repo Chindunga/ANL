@@ -168,8 +168,6 @@ static PORT: crate::klock::Mutex<Port> = crate::klock::outer(Port {
     last: String::new(), version: 0, layout: [0; 3], failed: false, backlog: VecDeque::new(), rate: ipc::Rate::new(), policy_requests: 0, policy_refused: 0,
 });
 
-fn image() -> Option<&'static [u8]> { crate::PROGRAMS.iter().find(|(n, _)| *n == "powerd").map(|(_, i)| *i) }
-
 // SAFETY: `repr(C)`, only integers, floats and byte arrays.
 unsafe impl proc::Plain for Ctl {}
 // SAFETY: as `Ctl`.
@@ -405,8 +403,8 @@ impl Port {
 
 /// Creates `powerd` held, under its own account and sandbox, with its limits. Nothing of it runs yet.
 fn prepare() -> Result<u32, String> {
-    let image = image().ok_or_else(|| String::from("powerd is not installed"))?;
-    let pid = proc::spawn_held("powerd", image, POWER_UID, "power")?;
+    let image = crate::program("powerd").ok_or_else(|| String::from("powerd is not installed"))?;
+    let pid = proc::spawn_held("powerd", &image, POWER_UID, "power")?;
     proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
     proc::set_map_limit(pid, MAP_LIMIT_PAGES);
     proc::mark_port(pid);
@@ -523,7 +521,7 @@ pub fn poll(s: &mut Sess, last_input_ms: u64) -> Option<Plan> {
         if p.pid == 0 { return p.sleep.take().map(|sl| sl.plan); }
     }
     if p.pid == 0 {
-        if p.restarts < RESTARTS && p.ended_at != 0 && t.saturating_sub(p.ended_at) >= 1000 && image().is_some() {
+        if p.restarts < RESTARTS && p.ended_at != 0 && t.saturating_sub(p.ended_at) >= 1000 && crate::has_program("powerd") {
             p.restarts += 1;
             let n = p.restarts;
             // The start waits for powerd with CPU 0 lent: not under the lock.
@@ -772,7 +770,7 @@ pub fn report() -> Vec<String> {
     let p = PORT.lock();
     let mut v = Vec::new();
     if p.pid == 0 {
-        v.push(String::from(if image().is_none() { "  policy   in the kernel (powerd is not installed)" } else { "  policy   in the kernel (powerd is not running)" }));
+        v.push(String::from(if !crate::has_program("powerd") { "  policy   in the kernel (powerd is not installed)" } else { "  policy   in the kernel (powerd is not running)" }));
         return v;
     }
     v.push(format!("  policy   powerd (pid {}, uid {}, power protocol {}); {} sleep(s) through the port, {} past the kernel's {} s deadline{}",

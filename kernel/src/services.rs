@@ -267,8 +267,8 @@ pub(crate) fn flush_service_log(s: &mut Sess, last: bool) {
 
 /// Starts initd, the service manager, under the system account. At boot it is the first process (pid 1).
 pub(crate) fn start_init() -> Option<u32> {
-    let Some((_, img)) = PROGRAMS.iter().find(|(n, _)| *n == "initd") else { klog!("[fail] initd: not in /bin"); return None };
-    match verified("initd", img).and_then(|elf| proc::spawn("initd", elf, proc::SERVICE_UID, "system")) {
+    let Some(img) = program("initd") else { klog!("[fail] initd: not in /bin"); return None };
+    match verified("initd", &img).and_then(|elf| proc::spawn("initd", elf, proc::SERVICE_UID, "system")) {
         Ok(pid) => {
             proc::set_init(pid);
             svclog!("[ ok ] initd: service manager started as pid {} (user system, uid {})", pid, proc::SERVICE_UID);
@@ -280,9 +280,9 @@ pub(crate) fn start_init() -> Option<u32> {
 
 pub(crate) fn start_shell(con: &mut Console) -> Option<u32> {
     if con.s.me.uid == 65534 { return None; }
-    let img = PROGRAMS[0].1;
+    let img = program("aush")?;
     let (uid, name) = (con.s.me.uid, con.s.me.name.clone());
-    match verified("aush", img).and_then(|elf| proc::spawn("aush", elf, uid, &name)) {
+    match verified("aush", &img).and_then(|elf| proc::spawn("aush", elf, uid, &name)) {
         Ok(pid) => { serial::write_line(&format!("proc: spawned aush pid {} uid {} (user-mode shell)", pid, uid)); con.shell = pid; SHELL_PID.store(pid, Ordering::Relaxed); Some(pid) }
         Err(e) => { serial::write_line(&format!("[fail] aush: {}", e)); None }
     }

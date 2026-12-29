@@ -71,8 +71,8 @@ pub fn spawn_for_init() -> Result<u32, String> {
     }
     let pending = PENDING.load(Ordering::Relaxed);
     if pending != 0 && proc::alive(pending) { return Ok(pending); }
-    let image = crate::PROGRAMS.iter().find(|(n, _)| *n == "soundd").map(|(_, i)| *i).ok_or_else(|| String::from("soundd is not installed"))?;
-    let pid = proc::spawn_held("soundd", image, SOUND_UID, "sound")?;
+    let image = crate::program("soundd").ok_or_else(|| String::from("soundd is not installed"))?;
+    let pid = proc::spawn_held("soundd", &image, SOUND_UID, "sound")?;
     proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
     proc::set_map_limit(pid, MAP_LIMIT_PAGES);
     // Sound that is late is heard: ahead of ordinary programs, never real-time. It has little to do.

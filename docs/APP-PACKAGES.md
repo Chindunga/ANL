@@ -315,7 +315,8 @@ unless somebody asks.
 
 The folder holds signed packages, deltas and, as `revoked`, a revocation list. A version of the system itself is
 `<name>-<x.y.z>.efi`, the image signed for Secure Boot, with `<name>-<x.y.z>.man` beside it, its manifest from
-`aurora-update sign` (at most 32 MiB). Its key is the one built into the boot selector, neither the build key nor the
+`aurora-update sign` (at most 32 MiB; `build-media.sh` refuses to make a system of more than 30 MiB, and the programs in it are
+packed, see `apppkg/src/packed.rs`). Its key is the one built into the boot selector, neither the build key nor the
 list's. See [Boot recovery](BOOT-RECOVERY.md#new-versions-from-a-server).
 `--deltas` makes the missing deltas from every older version in the folder to the
 newest. The list has a number that counts up, the day it was made and the last day it counts

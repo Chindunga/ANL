@@ -72,8 +72,8 @@ pub fn spawn_for_init() -> Result<u32, String> {
     }
     let pending = PENDING.load(Ordering::Relaxed);
     if pending != 0 && proc::alive(pending) { return Ok(pending); }
-    let image = crate::PROGRAMS.iter().find(|(n, _)| *n == "updaterd").map(|(_, i)| *i).ok_or_else(|| String::from("updaterd is not installed"))?;
-    let pid = proc::spawn_held("updaterd", image, UPDATE_UID, "update")?;
+    let image = crate::program("updaterd").ok_or_else(|| String::from("updaterd is not installed"))?;
+    let pid = proc::spawn_held("updaterd", &image, UPDATE_UID, "update")?;
     // Files for the call itself only: the update account has none (see `calls::net_service`).
     proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC | sysabi::ALLOW_FILES | sysabi::ALLOW_NET, None);
     proc::set_map_limit(pid, MAP_LIMIT_PAGES);

@@ -80,11 +80,9 @@ static PORT: crate::klock::Mutex<Port> = crate::klock::Mutex::new(Port { pid: 0,
 /// A `printd` initd started that the main loop has not taken over yet (0: none).
 static PENDING: AtomicU32 = AtomicU32::new(0);
 
-fn image() -> Option<&'static [u8]> { crate::PROGRAMS.iter().find(|(n, _)| *n == "printd").map(|(_, i)| *i) }
-
 fn prepare() -> Result<u32, String> {
-    let image = image().ok_or_else(|| String::from("printd is not installed"))?;
-    let pid = proc::spawn_held("printd", image, PRINT_UID, "print")?;
+    let image = crate::program("printd").ok_or_else(|| String::from("printd is not installed"))?;
+    let pid = proc::spawn_held("printd", &image, PRINT_UID, "print")?;
     // Files for the call itself only: the print account has none, and its calls other than network ones are
     // refused (see `calls::net_service`).
     proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC | sysabi::ALLOW_FILES | sysabi::ALLOW_NET, None);

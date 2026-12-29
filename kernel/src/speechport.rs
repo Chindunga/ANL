@@ -21,11 +21,9 @@ const MAP_LIMIT_PAGES: u64 = 4096;
 static PID: AtomicU32 = AtomicU32::new(0);
 static PENDING: AtomicU32 = AtomicU32::new(0);
 
-fn image() -> Option<&'static [u8]> { crate::PROGRAMS.iter().find(|(n, _)| *n == "speechd").map(|(_, i)| *i) }
-
 fn prepare() -> Result<u32, String> {
-    let image = image().ok_or_else(|| String::from("speechd is not installed"))?;
-    let pid = proc::spawn_held("speechd", image, SPEECH_UID, "speech")?;
+    let image = crate::program("speechd").ok_or_else(|| String::from("speechd is not installed"))?;
+    let pid = proc::spawn_held("speechd", &image, SPEECH_UID, "speech")?;
     proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
     proc::set_map_limit(pid, MAP_LIMIT_PAGES);
     proc::mark_port(pid);

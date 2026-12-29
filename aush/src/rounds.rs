@@ -84,6 +84,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         if r.more > 0 { lines.push(format!("and {} more; `check files` names them", r.more)); }
         if damaged > 0 && self.backup.configured() { lines.push(String::from("a backup may have them as they were: `backup restore <file>`")); }
         if damaged > 0 { lines.push(String::from("`check salvage <file>` makes one readable, with zeros for what is lost")); }
+        if damaged > 0 { installed::forget(&mut self.fs.root); }
         if r.healed > 0 { lines.push(format!("{} block(s) had one wrong bit, which is right again", r.healed)); }
         if !lines.is_empty() {
             let when = format!("{}  all files were read, as they are now and then", backup::when(now, self.host.zone()));

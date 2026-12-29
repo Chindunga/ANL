@@ -6,3 +6,4 @@ description = "AuroraOS app packages, per-app permissions and the service restar
 
 [dependencies]
 aurora-crypto = { path = "../crypto" }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }

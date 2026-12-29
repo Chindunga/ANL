@@ -52,8 +52,6 @@ const NAMES: [&str; 11] = ["FAT12", "FAT16", "FAT32", "exFAT", "ext2", "ext3", "
 
 fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
 
-fn image() -> Option<&'static [u8]> { crate::PROGRAMS.iter().find(|(n, _)| *n == "fsd").map(|(_, i)| *i) }
-
 // SAFETY: `repr(C)`, only integers, floats and byte arrays.
 unsafe impl proc::Plain for Ctl {}
 fn read_ctl(pid: u32, at: u64) -> Option<Ctl> {
@@ -114,8 +112,8 @@ impl<S: Sectors> RemoteVolume<S> {
 
     /// Starts `fsd` for this volume and waits until it has mounted it.
     fn spawn(&mut self, notes: &mut Vec<String>) -> vfs::Result<()> {
-        let image = image().ok_or(FsError::Unsupported)?;
-        let pid = proc::spawn_held("fsd", image, FS_UID, "fs").map_err(|_| FsError::Io)?;
+        let image = crate::program("fsd").ok_or(FsError::Unsupported)?;
+        let pid = proc::spawn_held("fsd", &image, FS_UID, "fs").map_err(|_| FsError::Io)?;
         proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
         proc::set_map_limit(pid, map_limit(self.dev.sector_count()));
         proc::mark_service(pid);

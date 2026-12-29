@@ -15,6 +15,7 @@ pub mod calls;
 pub mod data;
 pub mod files;
 pub mod health;
+pub mod installed;
 pub mod jobs;
 pub mod look;
 pub mod filework;

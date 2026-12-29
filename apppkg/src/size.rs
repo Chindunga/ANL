@@ -3,9 +3,9 @@
 
 /// Pages of an app or tool, and of any program a person starts: 2 MiB.
 pub const PAGES: usize = 512;
-/// Pages of a program that runs under one of the system's own accounts: 4 MiB. The desktop has the window manager, the
+/// Pages of a program that runs under one of the system's own accounts: 6 MiB. The desktop has the window manager, the
 /// system's apps and their fonts in it.
-pub const SYSTEM_PAGES: usize = 1024;
+pub const SYSTEM_PAGES: usize = 1536;
 /// Pages of the first thread's stack.
 pub const STACK_PAGES: usize = 16;
 

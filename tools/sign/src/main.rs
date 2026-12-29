@@ -5,7 +5,8 @@
 //! The 32-byte Ed25519 seed lives in `<key-dir>/signing.key` (created from
 //! /dev/urandom the first time, mode 0600); the public key is written to
 //! `<key-dir>/signing.pub` for the kernel to embed. Each program is written
-//! to `<out-dir>/<name>` with the `AURASIG1` trailer appended.
+//! to `<out-dir>/<name>` with the `AURASIG1` trailer appended, and packed (`apppkg::packed`) to `<name>.z`, which is
+//! what the kernel's image has.
 use aurora_crypto::sign;
 mod starts;
 use std::{fs, io::{self, Read, Write}, path::Path, process::exit};
@@ -46,6 +47,15 @@ fn load_or_create_key(path: &Path) -> io::Result<[u8; 32]> {
     Ok(seed)
 }
 
+/// Writes a signed program, and the packed one.
+fn put(to: &Path, name: &str, signed: &[u8]) {
+    let packed = apppkg::packed::pack(signed);
+    assert!(apppkg::packed::unpack(&packed).is_some_and(|b| b == signed));
+    for (name, body) in [(name.to_string(), signed), (format!("{name}.z"), &packed[..])] {
+        fs::write(to.join(&name), body).unwrap_or_else(|e| { eprintln!("aurora-sign: {name}: {e}"); exit(1) });
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 4 { eprintln!("usage: aurora-sign <key-dir> <out-dir> <program>..."); exit(2); }
@@ -71,7 +81,7 @@ fn main() {
             let body = apppkg::build(&manifest, &elf).unwrap_or_else(|e| { eprintln!("aurora-sign: {}", e); exit(1) });
             let signed = sign::sign_program(&seed, &parsed.name, &body);
             assert!(apppkg::open(&pk, &signed).is_ok());
-            fs::write(od.join(format!("{}.aap", file.unwrap_or(&parsed.name))), &signed).expect("write signed package");
+            put(od, &format!("{}.aap", file.unwrap_or(&parsed.name)), &signed);
             continue;
         }
         let path = Path::new(p);
@@ -86,7 +96,7 @@ fn main() {
         let body = [&body[..start], &apppkg::size::trimmed(&body[start..])[..]].concat();
         let signed = sign::sign_program(&seed, &name, &body);
         assert!(matches!(sign::verify_program(&pk, &name, &signed).0, sign::Check::Valid));
-        fs::write(od.join(&name), &signed).expect("write signed program");
+        put(od, &name, &signed);
     }
     println!("aurora-sign: signed {} program(s) with key {}", a.len() - 3, sign::fingerprint(&pk));
 }

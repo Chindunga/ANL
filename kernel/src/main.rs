@@ -521,47 +521,53 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     let rec = format!("{} mount #{} {}\n", now.iso(), fs.mounts(), VERSION);
     let _ = fs.log("/var/log/boot.log", rec.as_bytes());
     let _ = fs.sync();
-    let mut installed = 0;
-    {
+    let written = {
         let _ = aush::seed::ensure_layout(&mut fs);
+        // What is there from the last start stays; the digest of the packed file says which version it is.
+        let mut own = aush::installed::Installed::read(&mut fs);
+        let unpacked = |img: &[u8]| apppkg::packed::unpack(img).ok_or(aurafs::FsError::NoMemory);
         let mut samples = alloc::vec![("appdemo", SAMPLE_APP), ("hello-tool", SAMPLE_TOOL), ("sandboxapp", SAMPLE_SANDBOX), ("hwcheck", SAMPLE_HWCHECK), ("nettest", SAMPLE_NETTEST), ("tlsget", SAMPLE_TLSGET)];
         #[cfg(feature = "test-serial")]
         samples.extend([("iowriter", SAMPLE_IOWRITER), ("netlimit", SAMPLE_NETLIMIT)]);
         samples.extend(APPS);
-        for (n, img) in samples {
-            let path = format!("/System/Library/Packages/{}.aap", n);
-            let _ = aush::seed::put_file(&mut fs, &path, img);
+        let mut files: Vec<(String, &[u8])> = samples.into_iter().map(|(n, img)| (format!("/System/Library/Packages/{}.aap", n), img)).collect();
+        #[cfg(feature = "test-serial")]
+        {
+            if fs.stat(&Cred::KERNEL, "/System/Library/Testing").is_err() { let _ = fs.provision_dir("/System/Library/Testing", 0, aurafs::Sphere::System); }
+            files.push((String::from("/System/Library/Testing/appdemo-1.1.0.aap"), SAMPLE_APPDEMO_NEXT));
+        }
+        for (path, img) in files {
+            if let Err(e) = own.put(&mut fs, &path, &aurora_crypto::sha256(&[img]), || unpacked(img)) { klog!("[warn] {} not written: {}", path, e.as_str()); }
         }
         for (title, img) in SEALED_APPS {
-            match aush::seed::seal_app(&mut fs, title, img) {
+            match own.seal_app(&mut fs, title, &aurora_crypto::sha256(&[img]), || unpacked(img)) {
                 Ok(true) => klog!("[ ok ] {} put in /System/Applications", title),
                 Ok(false) => {}
                 Err(e) => klog!("[warn] {} not put in /System/Applications: {}", title, e.as_str()),
             }
         }
         #[cfg(feature = "test-serial")]
-        {
-            if fs.stat(&Cred::KERNEL, "/System/Library/Testing").is_err() { let _ = fs.provision_dir("/System/Library/Testing", 0, aurafs::Sphere::System); }
-            let path = "/System/Library/Testing/appdemo-1.1.0.aap";
-            let _ = aush::seed::put_file(&mut fs, path, SAMPLE_APPDEMO_NEXT);
-        }
-        #[cfg(feature = "test-serial")]
         for (name, der) in TEST_CAS {
             let path = format!("/System/Library/Certificates/{}", name);
             if fs.stat(&Cred::KERNEL, &path).is_err() { let _ = fs.provision_file(&path, 0, aurafs::Sphere::System, aurafs::NodeKind::File, der); }
         }
-    }
-    {
         let mut all = Vec::new();
-        for (name, img) in PROGRAMS { all.extend_from_slice(name.as_bytes()); all.push(0); all.extend_from_slice(&aurora_crypto::sha256(&[img])); }
+        let mut installed = 0;
+        for (name, img) in PROGRAMS {
+            let of = aurora_crypto::sha256(&[img]);
+            all.extend_from_slice(name.as_bytes()); all.push(0); all.extend_from_slice(&of);
+            match own.put(&mut fs, &format!("/bin/{}", name), &of, || unpacked(img)) {
+                Ok(_) => installed += 1,
+                Err(e) => klog!("[warn] /bin/{} not written: {}", name, e.as_str()),
+            }
+        }
         measure::measure(measure::PCR_BOOT, &all, &format!("built-in programs: {} signed images", PROGRAMS.len()));
-    }
-    for (name, img) in PROGRAMS {
-        let path = format!("/bin/{}", name);
-        if aush::seed::put_file(&mut fs, &path, img).is_ok() { installed += 1; }
-    }
+        let wrote = own.wrote;
+        if let Err(e) = own.finish(&mut fs) { klog!("[warn] what is installed could not be recorded: {}", e.as_str()); }
+        (installed, wrote)
+    };
     let _ = fs.sync();
-    klog!("[ ok ] Installed {} user programs in /bin (ring 3, own address space each)", installed);
+    klog!("[ ok ] Installed {} user programs in /bin (ring 3, own address space each); {} file(s) of the system written anew", written.0, written.1);
     let u = fs.usage();
     klog!("[ ok ] AuraFS: {} of {} KiB free, {} inodes free", u.free_blocks * 4, u.blocks * 4, u.free_inodes);
 

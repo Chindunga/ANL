@@ -372,7 +372,7 @@ fn main() {
             let mut items = s.load(&mut *v, t).unwrap_or_else(|e| die(e.as_str()));
             items.sort_by(|x, y| x.path.cmp(&y.path));
             let need: u64 = items.iter().filter(|i| !i.dir).map(|i| i.size).sum();
-            let mib: usize = a.get(6).map(|m| m.parse().unwrap_or_else(|_| die("size must be a number of MiB"))).unwrap_or(32);
+            let mib: usize = a.get(6).map(|m| m.parse().unwrap_or_else(|_| die("size must be a number of MiB"))).unwrap_or(64);
             if (need as usize) > mib * 1024 * 1024 / 2 { die(format!("{mib} MiB is too small for {need} bytes of files; give a larger size")); }
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
             let disk = RamDisk::new(mib.checked_mul(1024 * 1024 / BLOCK).unwrap_or_else(|| die("image too large")));

@@ -95,4 +95,11 @@ if [[ "$SIGN" == 0 && "${NATIVE_PROBE:-0}" != 1 && "${PERFORMANCE_LIVE:-0}" != 1
   rm -f "$ESP"/aurora/drivers/{drivers.conf,virtio-gpu,*.adp}
   for p in "${PACKAGES[@]}"; do cp "target/signed/${p##*/}" "$ESP/aurora/drivers/"; done
 fi
+# The boot selector and an update take a system of at most 32 MiB (`MAX_IMAGE`, `updates::SYSTEM_MAX`), and the boot volume
+# holds two of them.
+SIZE=$(stat -c %s "$EFI")
+if (( SIZE > 30 << 20 )); then
+  echo "build-media: the system is $((SIZE >> 10)) KiB, and no computer would take more than $((30 << 10)) KiB as an update" >&2
+  exit 1
+fi
 AURORA_EFI="$EFI" ./scripts/make-media.sh "${1:-$OUT}"

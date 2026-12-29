@@ -94,42 +94,47 @@ pub(crate) fn verified<'a>(name: &str, image: &'a [u8]) -> Result<&'a [u8], Stri
     }
 }
 
+/// The programs below are packed (`apppkg::packed`); this has the one called `name` as it was signed. None: there is none, or
+/// no memory for it.
+pub(crate) fn program(name: &str) -> Option<Vec<u8>> { PROGRAMS.iter().find(|p| p.0 == name).and_then(|p| apppkg::packed::unpack(p.1)) }
+pub(crate) fn has_program(name: &str) -> bool { PROGRAMS.iter().any(|p| p.0 == name) }
+
 /// Programs of their own that come sealed with the system, under `/System/Applications` (`aush::apps::SEALED`).
 pub(crate) static SEALED_APPS: &[(&str, &[u8])] = &[
-    ("Text Editor", include_bytes!("../../target/signed/edit.aap")), ("Pictures", include_bytes!("../../target/signed/pictures.aap")),
-    ("PDF Viewer", include_bytes!("../../target/signed/pdfview.aap"))];
+    ("Text Editor", include_bytes!("../../target/signed/edit.aap.z")), ("Pictures", include_bytes!("../../target/signed/pictures.aap.z")),
+    ("PDF Viewer", include_bytes!("../../target/signed/pdfview.aap.z"))];
 
 /// Sample packages (signed with the build key) in the system catalog,
 /// `/System/Library/Packages`. They are offered, not installed: `pkg install appdemo`
 /// or the Software app installs them as bundles.
-pub(crate) static SAMPLE_APP: &[u8] = include_bytes!("../../target/signed/appdemo.aap");
+pub(crate) static SAMPLE_APP: &[u8] = include_bytes!("../../target/signed/appdemo.aap.z");
 
-pub(crate) static SAMPLE_TOOL: &[u8] = include_bytes!("../../target/signed/hello-tool.aap");
+pub(crate) static SAMPLE_TOOL: &[u8] = include_bytes!("../../target/signed/hello-tool.aap.z");
 
-pub(crate) static SAMPLE_SANDBOX: &[u8] = include_bytes!("../../target/signed/sandboxapp.aap");
+pub(crate) static SAMPLE_SANDBOX: &[u8] = include_bytes!("../../target/signed/sandboxapp.aap.z");
 
-pub(crate) static SAMPLE_HWCHECK: &[u8] = include_bytes!("../../target/signed/hwcheck.aap");
+pub(crate) static SAMPLE_HWCHECK: &[u8] = include_bytes!("../../target/signed/hwcheck.aap.z");
 
-pub(crate) static SAMPLE_NETTEST: &[u8] = include_bytes!("../../target/signed/nettest.aap");
+pub(crate) static SAMPLE_NETTEST: &[u8] = include_bytes!("../../target/signed/nettest.aap.z");
 
-pub(crate) static SAMPLE_TLSGET: &[u8] = include_bytes!("../../target/signed/tlsget.aap");
+pub(crate) static SAMPLE_TLSGET: &[u8] = include_bytes!("../../target/signed/tlsget.aap.z");
 
 /// Apps built with the SDK alone (`apps/`), offered in the same catalog.
-pub(crate) static APPS: [(&str, &[u8]); 3] = [("archive", include_bytes!("../../target/signed/archive.aap")),
-    ("calculator", include_bytes!("../../target/signed/calculator.aap")), ("clocks", include_bytes!("../../target/signed/clocks.aap"))];
+pub(crate) static APPS: [(&str, &[u8]); 3] = [("archive", include_bytes!("../../target/signed/archive.aap.z")),
+    ("calculator", include_bytes!("../../target/signed/calculator.aap.z")), ("clocks", include_bytes!("../../target/signed/clocks.aap.z"))];
 
 /// Test builds: nettest again, limited to a few hosts by its manifest.
 #[cfg(feature = "test-serial")]
-pub(crate) static SAMPLE_NETLIMIT: &[u8] = include_bytes!("../../target/signed/netlimit.aap");
+pub(crate) static SAMPLE_NETLIMIT: &[u8] = include_bytes!("../../target/signed/netlimit.aap.z");
 
 /// Test builds: a package that declares files.write (the perfbase binary), for the hot-swap suite's writer.
 #[cfg(feature = "test-serial")]
-pub(crate) static SAMPLE_IOWRITER: &[u8] = include_bytes!("../../target/signed/iowriter.aap");
+pub(crate) static SAMPLE_IOWRITER: &[u8] = include_bytes!("../../target/signed/iowriter.aap.z");
 
 /// appdemo 1.1.0, outside the catalogs: the app-permissions suite installs it from the file to have an update
 /// that Software can roll back.
 #[cfg(feature = "test-serial")]
-pub(crate) static SAMPLE_APPDEMO_NEXT: &[u8] = include_bytes!("../../target/signed/appdemo-next.aap");
+pub(crate) static SAMPLE_APPDEMO_NEXT: &[u8] = include_bytes!("../../target/signed/appdemo-next.aap.z");
 
 /// Test builds trust the test certificate authorities (scripts/testdata/tls), whose keys are gone, for the TLS checks.
 #[cfg(feature = "test-serial")]
@@ -139,117 +144,117 @@ pub(crate) static TEST_CAS: [(&str, &[u8]); 3] = [
     ("aurora-test-web-ca.crl", include_bytes!("../../scripts/testdata/tls/web-ca.crl")),
 ];
 
-/// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
+/// User-mode programs built from `userland/` (static PIE ELF64, signed, packed), installed into /bin at boot.
 pub(crate) static PROGRAMS: [(&str, &[u8]); 109] = [
-    ("aush", include_bytes!("../../target/signed/aush")),
-    ("hello", include_bytes!("../../target/signed/hello")),
-    ("primes", include_bytes!("../../target/signed/primes")),
-    ("ticker", include_bytes!("../../target/signed/ticker")),
-    ("trace", include_bytes!("../../target/signed/trace")),
-    ("spin", include_bytes!("../../target/signed/spin")),
-    ("crash", include_bytes!("../../target/signed/crash")),
-    ("sysprobe", include_bytes!("../../target/signed/sysprobe")),
-    ("msgwait", include_bytes!("../../target/signed/msgwait")),
-    ("msgsend", include_bytes!("../../target/signed/msgsend")),
-    ("threads", include_bytes!("../../target/signed/threads")),
-    ("memtest", include_bytes!("../../target/signed/memtest")),
-    ("shmtest", include_bytes!("../../target/signed/shmtest")),
-    ("shmkid", include_bytes!("../../target/signed/shmkid")),
-    ("guard", include_bytes!("../../target/signed/guard")),
-    ("hog", include_bytes!("../../target/signed/hog")),
-    ("filemap", include_bytes!("../../target/signed/filemap")),
-    ("stackbomb", include_bytes!("../../target/signed/stackbomb")),
-    ("oomtest", include_bytes!("../../target/signed/oomtest")),
-    ("hugetest", include_bytes!("../../target/signed/hugetest")),
-    ("swaptest", include_bytes!("../../target/signed/swaptest")),
-    ("hogrand", include_bytes!("../../target/signed/hogrand")),
-    ("swapdisk", include_bytes!("../../target/signed/swapdisk")),
-    ("spinhog", include_bytes!("../../target/signed/spinhog")),
-    ("spintest", include_bytes!("../../target/signed/spintest")),
-    ("synchog", include_bytes!("../../target/signed/synchog")),
-    ("synctest", include_bytes!("../../target/signed/synctest")),
-    ("chantest", include_bytes!("../../target/signed/chantest")),
-    ("chankid", include_bytes!("../../target/signed/chankid")),
-    ("socktest", include_bytes!("../../target/signed/socktest")),
-    ("sockkid", include_bytes!("../../target/signed/sockkid")),
-    ("ipctest", include_bytes!("../../target/signed/ipctest")),
-    ("ipckid", include_bytes!("../../target/signed/ipckid")),
-    ("svctest", include_bytes!("../../target/signed/svctest")),
-    ("agentd", include_bytes!("../../target/signed/agentd")),
-    ("agents", include_bytes!("../../target/signed/agents")),
-    ("filtertest", include_bytes!("../../target/signed/filtertest")),
-    ("filterkid", include_bytes!("../../target/signed/filterkid")),
-    ("veiltest", include_bytes!("../../target/signed/veiltest")),
-    ("veilkid", include_bytes!("../../target/signed/veilkid")),
-    ("sysfuzz", include_bytes!("../../target/signed/sysfuzz")),
-    ("sysfuzzkid", include_bytes!("../../target/signed/sysfuzzkid")),
-    ("hardentest", include_bytes!("../../target/signed/hardentest")),
-    ("smashkid", include_bytes!("../../target/signed/smashkid")),
-    ("cfikid", include_bytes!("../../target/signed/cfikid")),
-    ("relrokid", include_bytes!("../../target/signed/relrokid")),
-    ("aslrkid", include_bytes!("../../target/signed/aslrkid")),
-    ("elevtest", include_bytes!("../../target/signed/elevtest")),
-    ("elevkid", include_bytes!("../../target/signed/elevkid")),
-    ("elevfiltkid", include_bytes!("../../target/signed/elevfiltkid")),
-    ("mediad", include_bytes!("../../target/signed/mediad")),
-    ("pdfd", include_bytes!("../../target/signed/pdfd")),
-    ("desktopd", include_bytes!("../../target/signed/desktopd")),
-    ("netd", include_bytes!("../../target/signed/netd")),
-    ("fsd", include_bytes!("../../target/signed/fsd")),
-    ("powerd", include_bytes!("../../target/signed/powerd")),
-    ("acpid", include_bytes!("../../target/signed/acpid")),
-    ("soundd", include_bytes!("../../target/signed/soundd")),
-    ("speechd", include_bytes!("../../target/signed/speechd")),
-    ("printd", include_bytes!("../../target/signed/printd")),
-    ("timed", include_bytes!("../../target/signed/timed")),
-    ("updaterd", include_bytes!("../../target/signed/updaterd")),
-    ("pwrtest", include_bytes!("../../target/signed/pwrtest")),
-    ("pwrlate", include_bytes!("../../target/signed/pwrlate")),
-    ("abiconf", include_bytes!("../../target/signed/abiconf")),
-    ("abiold", include_bytes!("../../target/signed/abiold")),
-    ("surfdemo", include_bytes!("../../target/signed/surfdemo")),
-    ("sdkdemo", include_bytes!("../../target/signed/sdkdemo")),
-    ("sdkpad", include_bytes!("../../target/signed/sdkpad")),
-    ("schedbench", include_bytes!("../../target/signed/schedbench")),
-    ("perfbase", include_bytes!("../../target/signed/perfbase")),
-    ("exitstorm", include_bytes!("../../target/signed/exitstorm")),
-    ("escapekid", include_bytes!("../../target/signed/escapekid")),
-    ("timetest", include_bytes!("../../target/signed/timetest")),
-    ("timekid", include_bytes!("../../target/signed/timekid")),
-    ("randtest", include_bytes!("../../target/signed/randtest")),
-    ("iotest", include_bytes!("../../target/signed/iotest")),
-    ("fsrace", include_bytes!("../../target/signed/fsrace")),
-    ("aiotest", include_bytes!("../../target/signed/aiotest")),
-    ("locktest", include_bytes!("../../target/signed/locktest")),
-    ("threadmem", include_bytes!("../../target/signed/threadmem")),
-    ("blockhog", include_bytes!("../../target/signed/blockhog")),
-    ("blocktest", include_bytes!("../../target/signed/blocktest")),
-    ("readtest", include_bytes!("../../target/signed/readtest")),
-    ("spawner", include_bytes!("../../target/signed/spawner")),
-    ("burn", include_bytes!("../../target/signed/burn")),
-    ("initd", include_bytes!("../../target/signed/initd")),
-    ("echod", include_bytes!("../../target/signed/echod")),
-    ("notifyd", include_bytes!("../../target/signed/notifyd")),
-    ("logd", include_bytes!("../../target/signed/logd")),
-    ("configd", include_bytes!("../../target/signed/configd")),
-    ("devd", include_bytes!("../../target/signed/devd")),
-    ("daemonc", include_bytes!("../../target/signed/daemonc")),
-    ("echoc", include_bytes!("../../target/signed/echoc")),
-    ("sigtest", include_bytes!("../../target/signed/sigtest")),
-    ("sigkid", include_bytes!("../../target/signed/sigkid")),
-    ("stopkid", include_bytes!("../../target/signed/stopkid")),
-    ("argv", include_bytes!("../../target/signed/argv")),
-    ("pitest", include_bytes!("../../target/signed/pitest")),
-    ("uaccess", include_bytes!("../../target/signed/uaccess")),
-    ("sharetest", include_bytes!("../../target/signed/sharetest")),
-    ("vmpolicy", include_bytes!("../../target/signed/vmpolicy")),
-    ("rttest", include_bytes!("../../target/signed/rttest")),
-    ("rtspin", include_bytes!("../../target/signed/rtspin")),
-    ("execer", include_bytes!("../../target/signed/execer")),
-    ("jittest", include_bytes!("../../target/signed/jittest")),
-    ("jitkid", include_bytes!("../../target/signed/jitkid")),
-    ("lazymap", include_bytes!("../../target/signed/lazymap")),
-    ("memlarge", include_bytes!("../../target/signed/memlarge")),
+    ("aush", include_bytes!("../../target/signed/aush.z")),
+    ("hello", include_bytes!("../../target/signed/hello.z")),
+    ("primes", include_bytes!("../../target/signed/primes.z")),
+    ("ticker", include_bytes!("../../target/signed/ticker.z")),
+    ("trace", include_bytes!("../../target/signed/trace.z")),
+    ("spin", include_bytes!("../../target/signed/spin.z")),
+    ("crash", include_bytes!("../../target/signed/crash.z")),
+    ("sysprobe", include_bytes!("../../target/signed/sysprobe.z")),
+    ("msgwait", include_bytes!("../../target/signed/msgwait.z")),
+    ("msgsend", include_bytes!("../../target/signed/msgsend.z")),
+    ("threads", include_bytes!("../../target/signed/threads.z")),
+    ("memtest", include_bytes!("../../target/signed/memtest.z")),
+    ("shmtest", include_bytes!("../../target/signed/shmtest.z")),
+    ("shmkid", include_bytes!("../../target/signed/shmkid.z")),
+    ("guard", include_bytes!("../../target/signed/guard.z")),
+    ("hog", include_bytes!("../../target/signed/hog.z")),
+    ("filemap", include_bytes!("../../target/signed/filemap.z")),
+    ("stackbomb", include_bytes!("../../target/signed/stackbomb.z")),
+    ("oomtest", include_bytes!("../../target/signed/oomtest.z")),
+    ("hugetest", include_bytes!("../../target/signed/hugetest.z")),
+    ("swaptest", include_bytes!("../../target/signed/swaptest.z")),
+    ("hogrand", include_bytes!("../../target/signed/hogrand.z")),
+    ("swapdisk", include_bytes!("../../target/signed/swapdisk.z")),
+    ("spinhog", include_bytes!("../../target/signed/spinhog.z")),
+    ("spintest", include_bytes!("../../target/signed/spintest.z")),
+    ("synchog", include_bytes!("../../target/signed/synchog.z")),
+    ("synctest", include_bytes!("../../target/signed/synctest.z")),
+    ("chantest", include_bytes!("../../target/signed/chantest.z")),
+    ("chankid", include_bytes!("../../target/signed/chankid.z")),
+    ("socktest", include_bytes!("../../target/signed/socktest.z")),
+    ("sockkid", include_bytes!("../../target/signed/sockkid.z")),
+    ("ipctest", include_bytes!("../../target/signed/ipctest.z")),
+    ("ipckid", include_bytes!("../../target/signed/ipckid.z")),
+    ("svctest", include_bytes!("../../target/signed/svctest.z")),
+    ("agentd", include_bytes!("../../target/signed/agentd.z")),
+    ("agents", include_bytes!("../../target/signed/agents.z")),
+    ("filtertest", include_bytes!("../../target/signed/filtertest.z")),
+    ("filterkid", include_bytes!("../../target/signed/filterkid.z")),
+    ("veiltest", include_bytes!("../../target/signed/veiltest.z")),
+    ("veilkid", include_bytes!("../../target/signed/veilkid.z")),
+    ("sysfuzz", include_bytes!("../../target/signed/sysfuzz.z")),
+    ("sysfuzzkid", include_bytes!("../../target/signed/sysfuzzkid.z")),
+    ("hardentest", include_bytes!("../../target/signed/hardentest.z")),
+    ("smashkid", include_bytes!("../../target/signed/smashkid.z")),
+    ("cfikid", include_bytes!("../../target/signed/cfikid.z")),
+    ("relrokid", include_bytes!("../../target/signed/relrokid.z")),
+    ("aslrkid", include_bytes!("../../target/signed/aslrkid.z")),
+    ("elevtest", include_bytes!("../../target/signed/elevtest.z")),
+    ("elevkid", include_bytes!("../../target/signed/elevkid.z")),
+    ("elevfiltkid", include_bytes!("../../target/signed/elevfiltkid.z")),
+    ("mediad", include_bytes!("../../target/signed/mediad.z")),
+    ("pdfd", include_bytes!("../../target/signed/pdfd.z")),
+    ("desktopd", include_bytes!("../../target/signed/desktopd.z")),
+    ("netd", include_bytes!("../../target/signed/netd.z")),
+    ("fsd", include_bytes!("../../target/signed/fsd.z")),
+    ("powerd", include_bytes!("../../target/signed/powerd.z")),
+    ("acpid", include_bytes!("../../target/signed/acpid.z")),
+    ("soundd", include_bytes!("../../target/signed/soundd.z")),
+    ("speechd", include_bytes!("../../target/signed/speechd.z")),
+    ("printd", include_bytes!("../../target/signed/printd.z")),
+    ("timed", include_bytes!("../../target/signed/timed.z")),
+    ("updaterd", include_bytes!("../../target/signed/updaterd.z")),
+    ("pwrtest", include_bytes!("../../target/signed/pwrtest.z")),
+    ("pwrlate", include_bytes!("../../target/signed/pwrlate.z")),
+    ("abiconf", include_bytes!("../../target/signed/abiconf.z")),
+    ("abiold", include_bytes!("../../target/signed/abiold.z")),
+    ("surfdemo", include_bytes!("../../target/signed/surfdemo.z")),
+    ("sdkdemo", include_bytes!("../../target/signed/sdkdemo.z")),
+    ("sdkpad", include_bytes!("../../target/signed/sdkpad.z")),
+    ("schedbench", include_bytes!("../../target/signed/schedbench.z")),
+    ("perfbase", include_bytes!("../../target/signed/perfbase.z")),
+    ("exitstorm", include_bytes!("../../target/signed/exitstorm.z")),
+    ("escapekid", include_bytes!("../../target/signed/escapekid.z")),
+    ("timetest", include_bytes!("../../target/signed/timetest.z")),
+    ("timekid", include_bytes!("../../target/signed/timekid.z")),
+    ("randtest", include_bytes!("../../target/signed/randtest.z")),
+    ("iotest", include_bytes!("../../target/signed/iotest.z")),
+    ("fsrace", include_bytes!("../../target/signed/fsrace.z")),
+    ("aiotest", include_bytes!("../../target/signed/aiotest.z")),
+    ("locktest", include_bytes!("../../target/signed/locktest.z")),
+    ("threadmem", include_bytes!("../../target/signed/threadmem.z")),
+    ("blockhog", include_bytes!("../../target/signed/blockhog.z")),
+    ("blocktest", include_bytes!("../../target/signed/blocktest.z")),
+    ("readtest", include_bytes!("../../target/signed/readtest.z")),
+    ("spawner", include_bytes!("../../target/signed/spawner.z")),
+    ("burn", include_bytes!("../../target/signed/burn.z")),
+    ("initd", include_bytes!("../../target/signed/initd.z")),
+    ("echod", include_bytes!("../../target/signed/echod.z")),
+    ("notifyd", include_bytes!("../../target/signed/notifyd.z")),
+    ("logd", include_bytes!("../../target/signed/logd.z")),
+    ("configd", include_bytes!("../../target/signed/configd.z")),
+    ("devd", include_bytes!("../../target/signed/devd.z")),
+    ("daemonc", include_bytes!("../../target/signed/daemonc.z")),
+    ("echoc", include_bytes!("../../target/signed/echoc.z")),
+    ("sigtest", include_bytes!("../../target/signed/sigtest.z")),
+    ("sigkid", include_bytes!("../../target/signed/sigkid.z")),
+    ("stopkid", include_bytes!("../../target/signed/stopkid.z")),
+    ("argv", include_bytes!("../../target/signed/argv.z")),
+    ("pitest", include_bytes!("../../target/signed/pitest.z")),
+    ("uaccess", include_bytes!("../../target/signed/uaccess.z")),
+    ("sharetest", include_bytes!("../../target/signed/sharetest.z")),
+    ("vmpolicy", include_bytes!("../../target/signed/vmpolicy.z")),
+    ("rttest", include_bytes!("../../target/signed/rttest.z")),
+    ("rtspin", include_bytes!("../../target/signed/rtspin.z")),
+    ("execer", include_bytes!("../../target/signed/execer.z")),
+    ("jittest", include_bytes!("../../target/signed/jittest.z")),
+    ("jitkid", include_bytes!("../../target/signed/jitkid.z")),
+    ("lazymap", include_bytes!("../../target/signed/lazymap.z")),
+    ("memlarge", include_bytes!("../../target/signed/memlarge.z")),
 ];
 
 pub(crate) fn verify_owned(name: &str, image: &[u8]) -> Result<Vec<u8>, String> { verified(name, image).map(|b| b.to_vec()) }

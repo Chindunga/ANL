@@ -184,12 +184,10 @@ pub struct Net {
     pub impair_seen: [u64; 2],
 }
 
-fn image() -> Option<&'static [u8]> { crate::PROGRAMS.iter().find(|(n, _)| *n == "netd").map(|(_, i)| *i) }
-
 /// Creates `netd` held, under its own account (`net`) and sandbox, with its limits. Nothing of it runs yet.
 fn prepare() -> Result<u32, String> {
-    let image = image().ok_or_else(|| String::from("netd is not installed"))?;
-    let pid = proc::spawn_held("netd", image, NET_UID, "net")?;
+    let image = crate::program("netd").ok_or_else(|| String::from("netd is not installed"))?;
+    let pid = proc::spawn_held("netd", &image, NET_UID, "net")?;
     proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
     proc::set_map_limit(pid, MAP_LIMIT_PAGES);
     proc::mark_port(pid);
@@ -360,7 +358,7 @@ impl Net {
                 }
                 return;
             }
-            if self.restarts >= RESTARTS || now_ms().saturating_sub(self.ended_at) < 1000 || image().is_none() { return; }
+            if self.restarts >= RESTARTS || now_ms().saturating_sub(self.ended_at) < 1000 || !crate::has_program("netd") { return; }
             self.restarts += 1;
             let port = self.serve.as_ref().map(|s| s.port);
             match self.start() {

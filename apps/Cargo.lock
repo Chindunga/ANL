@@ -74,6 +74,7 @@ name = "apppkg"
 version = "0.9.0"
 dependencies = [
  "aurora-crypto",
+ "miniz_oxide",
 ]
 
 [[package]]

@@ -109,24 +109,6 @@ pub fn put_file<D: BlockDevice>(fs: &mut AuraFs<D>, path: &str, data: &[u8]) -> 
     fs.provision_file(path, 0, Sphere::System, NodeKind::File, data)
 }
 
-/// Puts a program that comes with the system in its bundle, `/System/Applications/<title>.app` (`apps::SEALED`), if it
-/// is not there as it should be. Answers whether anything was written.
-pub fn seal_app<D: BlockDevice>(fs: &mut AuraFs<D>, title: &str, package: &[u8]) -> Result<bool> {
-    let k = aurafs::Cred::KERNEL;
-    let mut dir = String::from("/System/Applications/"); dir.push_str(title); dir.push_str(".app");
-    for d in [dir.clone(), dir.clone() + "/Contents"] { if fs.stat(&k, &d).is_err() { fs.provision_dir(&d, 0, Sphere::System)?; } }
-    let n = if package.len() > 6 { u16::from_le_bytes([package[4], package[5]]) as usize } else { 0 };
-    let manifest = package.get(6..6 + n).unwrap_or_default();
-    let mut wrote = false;
-    for (name, data) in [("/Contents/package", package), ("/Contents/manifest", manifest)] {
-        let path = dir.clone() + name;
-        if fs.stat(&k, &path).is_ok_and(|n| n.sphere == Sphere::System) && fs.read_file(&k, &path).is_ok_and(|had| had == data) { continue; }
-        wrote = true;
-        put_file(fs, &path, data)?;
-    }
-    Ok(wrote)
-}
-
 /// The folders of a new disk, all the administrator's.
 const FOLDERS: &[(&str, Sphere)] = &[
     ("/bin", Sphere::System), ("/boot", Sphere::System), ("/dev", Sphere::System), ("/etc", Sphere::System), ("/etc/aura", Sphere::System),

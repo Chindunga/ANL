@@ -762,13 +762,19 @@ fn apps_that_come_with_the_system() {
     let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
     seed::populate_fixture(&mut fs).unwrap();
     let editor = |v: &str| package_named("edit", v, "files.read,files.write", "title=Text Editor\n");
-    assert!(seed::seal_app(&mut fs, "Text Editor", &editor("1.0.0")).unwrap());
+    fn seal(fs: &mut AuraFs<RamDisk>, title: &str, package: &[u8]) -> bool {
+        let mut i = installed::Installed::read(fs);
+        let wrote = i.seal_app(fs, title, &aurora_crypto::sha256(&[package]), || Ok(package.to_vec())).unwrap();
+        i.finish(fs).unwrap();
+        wrote
+    }
+    assert!(seal(&mut fs, "Text Editor", &editor("1.0.0")));
     // Written again only when it is another one, or was damaged.
-    assert!(!seed::seal_app(&mut fs, "Text Editor", &editor("1.0.0")).unwrap());
+    assert!(!seal(&mut fs, "Text Editor", &editor("1.0.0")));
     fs.write_file(&Cred::KERNEL, "/System/Applications/Text Editor.app/Contents/manifest", b"x", false).unwrap();
-    assert!(seed::seal_app(&mut fs, "Text Editor", &editor("1.0.0")).unwrap());
-    assert!(seed::seal_app(&mut fs, "Text Editor", &editor("1.1.0")).unwrap());
-    assert!(seed::seal_app(&mut fs, "PDF Viewer", &package_named("pdfview", "1.0.0", "files.read", "title=PDF Viewer\nopens=pdf\n")).unwrap());
+    assert!(seal(&mut fs, "Text Editor", &editor("1.0.0")));
+    assert!(seal(&mut fs, "Text Editor", &editor("1.1.0")));
+    assert!(seal(&mut fs, "PDF Viewer", &package_named("pdfview", "1.0.0", "files.read", "title=PDF Viewer\nopens=pdf\n")));
     let ran = std::rc::Rc::new(core::cell::RefCell::new(Vec::new()));
     let mut s = Session::new(fs, RunHost(ran.clone()), "alice");
     s.exec("become alice 1111");

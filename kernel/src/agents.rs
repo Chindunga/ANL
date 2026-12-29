@@ -40,8 +40,8 @@ pub(crate) fn start(uid: &str) -> Result<u32, proc::sysabi::Errno> {
     let (name, agent) = PEOPLE.lock().iter().find(|x| x.uid == uid && x.shell != 0).map(|x| (x.name.clone(), x.agent)).ok_or(Errno::Srch)?;
     if agent != 0 && proc::alive(agent) { return Err(Errno::Exist); }
     proc::end_children(agent);
-    let image = PROGRAMS.iter().find(|(n, _)| *n == "agentd").map(|(_, i)| *i).ok_or(Errno::Srch)?;
-    let pid = proc::spawn_held("agentd", verified("agentd", image).map_err(|_| Errno::Acces)?, uid, &name).map_err(|_| Errno::NoMem)?;
+    let image = program("agentd").ok_or(Errno::Srch)?;
+    let pid = proc::spawn_held("agentd", verified("agentd", &image).map_err(|_| Errno::Acces)?, uid, &name).map_err(|_| Errno::NoMem)?;
     if let Some(x) = PEOPLE.lock().iter_mut().find(|x| x.uid == uid) { x.agent = pid; }
     serial::write_line(&format!("proc: spawned agentd pid {} uid {} (by initd)", pid, uid));
     Ok(pid)

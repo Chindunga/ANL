@@ -715,7 +715,7 @@ fn new_name(n: &str) -> bool { valid_name(n) && !n.chars().any(char::is_control)
 // never wraps back to an identity that may belong to a live move.
 static NEXT_MOVE_INCARNATION: AtomicU64 = AtomicU64::new(1);
 fn new_move_incarnation() -> Option<u64> {
-    NEXT_MOVE_INCARNATION.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()
+    NEXT_MOVE_INCARNATION.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()
 }
 
 pub struct AuraFs<D: BlockDevice> {
@@ -1569,6 +1569,14 @@ impl<D: BlockDevice> AuraFs<D> {
         let n = self.inode(ino)?;
         Ok(Stat { ino, kind: n.kind, sphere: n.sphere, owner: n.owner, size: plain_size(&n), blocks: n.blocks(),
                   extents: n.extents.len(), ctime: n.ctime, mtime: n.mtime })
+    }
+
+    /// A sum over all that the entry of a file says of it: whose it is, its dates, its size and where its blocks are. Whatever
+    /// writes the file or changes something about it changes that.
+    pub fn entry_sum(&mut self, c: &Cred, path: &str) -> Result<u32> {
+        let ino = self.resolve(c, path)?;
+        self.inode_header(ino)?;
+        Ok(rd32(&self.itable[ino as usize * INODE_SIZE..], 124) ^ ino)
     }
 
     /// Directory listing, filtered to what `c` may see. Folders first.

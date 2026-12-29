@@ -52,8 +52,6 @@ pub static CALLS: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
 
-fn image() -> Option<&'static [u8]> { crate::PROGRAMS.iter().find(|(n, _)| *n == "desktopd").map(|(_, i)| *i) }
-
 // SAFETY: `repr(C)`, only integers, floats and byte arrays.
 unsafe impl proc::Plain for Ctl {}
 fn read_ctl(pid: u32, at: u64) -> Option<Ctl> {
@@ -100,8 +98,8 @@ pub struct Remote {
 impl Remote {
     /// Starts `desktopd` and has it make a desktop of `w` x `h`.
     fn start(w: usize, h: usize, p: &mut dyn Provider, boot_log: Vec<String>, clock: String) -> Result<Remote, String> {
-        let img = image().ok_or_else(|| String::from("desktopd is not installed"))?;
-        let elf = crate::verified("desktopd", img)?;
+        let img = crate::program("desktopd").ok_or_else(|| String::from("desktopd is not installed"))?;
+        let elf = crate::verified("desktopd", &img)?;
         let pid = proc::spawn_held("desktopd", elf, DESKTOP_UID, "desktop")?;
         proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
         proc::set_map_limit(pid, MAP_LIMIT_PAGES);

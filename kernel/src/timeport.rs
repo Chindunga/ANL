@@ -69,8 +69,8 @@ pub fn spawn_for_init() -> Result<u32, String> {
         crate::serial::write_line(&format!("[ ok ] clock: initd took over the running timed (pid {})", running));
         return Ok(running);
     }
-    let image = crate::PROGRAMS.iter().find(|(n, _)| *n == "timed").map(|(_, i)| *i).ok_or_else(|| String::from("timed is not installed"))?;
-    let pid = proc::spawn_held("timed", image, TIME_UID, "time")?;
+    let image = crate::program("timed").ok_or_else(|| String::from("timed is not installed"))?;
+    let pid = proc::spawn_held("timed", &image, TIME_UID, "time")?;
     // Files for the call itself only: the time account has none (see `calls::net_service`).
     proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC | sysabi::ALLOW_FILES | sysabi::ALLOW_NET, None);
     proc::set_map_limit(pid, MAP_LIMIT_PAGES);

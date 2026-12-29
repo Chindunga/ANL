@@ -128,6 +128,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         const SHOWN: usize = 20;
         for (p, e) in all.bad.iter().take(SHOWN) { lines.push(format!("{}: {}", self.pretty(p), e.as_str())); }
         if all.bad.len() > SHOWN { lines.push(format!("and {} more", all.bad.len() - SHOWN)); }
+        if !all.bad.is_empty() { installed::forget(&mut self.fs.root); }
         if !all.bad.is_empty() && self.backup.configured() { lines.push(String::from("a backup may have them as they were: `backup restore <file>`")); }
         if all.bad.iter().any(|(_, e)| *e == FsError::Corrupt) { lines.push(String::from("`check salvage <file>` makes one readable, with zeros for what is lost")); }
         let mut read = format!("{} file(s) read, {}", all.files, human(all.bytes));

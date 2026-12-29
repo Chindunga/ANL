@@ -444,11 +444,11 @@ impl Provider for Console {
     fn media_open(&mut self, path: &str) -> Result<aurora_gfx::provider::MediaInfo, String> {
         if let Some(mut old) = self.player.take() { old.stop(); }
         let abs = self.s.abs(path);
-        let Some((_, image)) = PROGRAMS.iter().find(|(n, _)| *n == "mediad") else { return Err(String::from("the media decoder is not installed")) };
+        let Some(image) = program("mediad") else { return Err(String::from("the media decoder is not installed")) };
         // (While the window is made, so that the sound does not wait for it.)
         if let Some(l) = self.s.host.hw.hda.as_mut().and_then(runtime_pm::hda_wake) { serial::write_line(&l); }
         let (size, data) = self.take_up(&abs)?;
-        let pb = match player::Playback::open(&abs, size, image) {
+        let pb = match player::Playback::open(&abs, size, &image) {
             Ok(pb) => pb,
             Err(e) => { self.let_go(data); return Err(e); }
         };
@@ -508,9 +508,9 @@ impl Console {
         self.drop_still();
         let abs = self.s.abs(path);
         self.s.wallpaper_file(&abs)?;
-        let Some((_, image)) = PROGRAMS.iter().find(|(n, _)| *n == "mediad") else { return Err(String::from("the media decoder is not installed")) };
+        let Some(image) = program("mediad") else { return Err(String::from("the media decoder is not installed")) };
         let (size, data) = self.take_up(&abs)?;
-        match still::Still::open(size, image, w, h) {
+        match still::Still::open(size, &image, w, h) {
             Ok(st) => {
                 serial::write_line(&format!("[ ok ] wallpaper: a picture of {} KiB is read in mediad (pid {}, uid {}, console/memory/messages only) for {}x{}", size / 1024, st.pid(), player::MEDIA_UID, w, h));
                 self.still = Some((st, data));

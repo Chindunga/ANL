@@ -43,8 +43,8 @@ pub fn open(of: u32, uid: u32) -> Result<(u32, u32), Errno> {
     let heap = (total / 8).clamp(HEAP_MIN, HEAP_MAX) >> 20 << 20;
     if all >= ALL || (all as u64 + 1) * heap > total / 2 || person >= PERSON || each >= EACH { return Err(Errno::Again); }
     if total.saturating_sub(used) < FREE_MIN { return Err(Errno::NoMem); }
-    let image = crate::PROGRAMS.iter().find(|(n, _)| *n == "pdfd").map(|(_, i)| *i).ok_or(Errno::NoSys)?;
-    let pid = proc::spawn_held("pdfd", image, PDF_UID, "document").map_err(|e| { serial::write_line(&format!("[fail] pdf: pdfd did not start: {}", e)); Errno::NoMem })?;
+    let image = crate::program("pdfd").ok_or(Errno::NoSys)?;
+    let pid = proc::spawn_held("pdfd", &image, PDF_UID, "document").map_err(|e| { serial::write_line(&format!("[fail] pdf: pdfd did not start: {}", e)); Errno::NoMem })?;
     proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
     proc::set_map_limit(pid, (heap + MORE) / 4096);
     proc::mark_service(pid);

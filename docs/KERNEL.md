@@ -666,6 +666,10 @@ Shell commands (repair, trim and the encrypted-disk commands need the admin):
     goes to the administrator and is private.
   - Folders that come with the system, homes and the list of accounts get their owners back (`aush/src/mended.rs`). The
     system's own files are written anew at the next start.
+  - What comes with the system (`/bin`, the packages in `/System/Library/Packages`, the apps in `/System/Applications`) is
+    written only if it is new, missing or not as it was written: `/System/Library/installed` has the version and the state
+    of the directory entry of each (`aush/src/installed.rs`). When a check finds damaged files the record goes, and the
+    next start writes all of them. On volumes without checksums every start does.
   - The administrator gives other files back with `owner <path> <user>`. An encrypted file needs the keys of both.
   - What was done is in `/var/log/repair.log`, which only the administrator reads. `check` says to others how many problems there are, not where.
 - **The list of accounts has a copy**, `/etc/aura/users.copy`, with a digest of its own; both are the system's, and only it and
