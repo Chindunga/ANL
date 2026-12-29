@@ -8312,7 +8312,7 @@ def apps_smoke():
         if not m: raise RuntimeError(f"apps workflow did not reach {pat!r}")
         return m
     disk, nvme = "target/apps-root.img", "target/apps-nvme.img"
-    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    with open(disk, "wb") as image: image.truncate(48 * 1024 * 1024)
     make_nvme_fixture(nvme)
     fat = nvme + "@@1M"
     env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
@@ -8408,9 +8408,9 @@ def apps_smoke():
             if "notifications: sounds" in log()[n:]: failures.append("notices: a sound though there is to be none")
             n = q.mark(); q.click(1200, 126); require(r"notification: button 2", n); require(r"files: /home/alice/Pictures \(2 items", n); time.sleep(0.5); q.shot("notice-shown")
         def languages():
-            # Programs in the person's language: their names, their texts (looked at in the pictures), and how numbers are written.
-            for tag, names, sums in (("de-DE", ("Rechner", "Uhr", "Texteditor"), "0,3"), ("fr-FR", ("Calculatrice", "Horloge", "Éditeur de texte"), "0,3"),
-                                     ("ar-EG", ("الآلة الحاسبة", "الساعة", "محرر النصوص"), None), ("he-IL", ("מחשבון", "שעון", "עורך טקסט"), "0.3")):
+            # Programs in the person's language: their names (an editor has that of its text), their texts (looked at in the pictures), and how numbers are written.
+            for tag, names, sums in (("de-DE", ("Rechner", "Uhr", "Ohne Titel"), "0,3"), ("fr-FR", ("Calculatrice", "Horloge", "Sans titre"), "0,3"),
+                                     ("ar-EG", ("الآلة الحاسبة", "الساعة", "بلا عنوان"), None), ("he-IL", ("מחשבון", "שעון", "ללא שם"), "0.3")):
                 terminal(); q.run(f"locale {tag}", rf"locale: {tag}")
                 for app, name in zip(("calculator", "clocks", "edit"), names):
                     terminal(); n = q.mark(); q.run(f"run {app}", rf"started {app} as pid \d+"); require(rf'surface: "{name}[^"]*" first commit', n, 40); time.sleep(0.8)
