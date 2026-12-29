@@ -255,6 +255,7 @@ fn printer_addresses() {
 #[test]
 fn http_post_and_answers() {
     let p = http::post("10.0.2.2", 47631, "/ipp/print", b"abc");
+    assert_eq!(p, [http::post_start("10.0.2.2", 47631, "/ipp/print", 3), b"abc".to_vec()].concat());
     let t = core::str::from_utf8(&p).unwrap();
     assert!(t.starts_with("POST /ipp/print HTTP/1.1\r\nHost: 10.0.2.2:47631\r\nContent-Type: application/ipp\r\nContent-Length: 3\r\n"));
     assert!(t.ends_with("\r\n\r\nabc"));

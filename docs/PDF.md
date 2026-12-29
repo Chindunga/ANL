@@ -56,7 +56,7 @@ Text in Chinese, Japanese or Korean shows if the document brings its fonts, as n
 Print opens the system's [print sheet](DRIVERS.md) for the file. A printer that takes PDF gets the file itself. For one that only takes pages
 as pictures, they are drawn on this computer, at the printer's own fineness: a page as large as the paper in full size, a larger
 one made to fit, a lying one turned. Pages, copies and both sides are chosen as for any document. One with a password can be printed only
-by a printer that reads PDF itself and asks for it. The longest document that can be printed has 4 MiB.
+by a printer that reads PDF itself and asks for it. A document may have 512 MiB if the printer reads PDF itself, and 64 MiB if its pages are drawn here.
 
 ## Where documents are read
 

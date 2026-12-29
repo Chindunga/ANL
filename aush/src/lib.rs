@@ -81,7 +81,7 @@ pub trait Host {
     fn printer_status(&mut self) -> Vec<String> { alloc::vec![String::from("no printer on this host")] }
     /// Network printing (the print service, `printd`): hands it a job for the printer at `uri`; answers the job
     /// number.
-    fn print_net(&mut self, _uri: &str, _job: &str, _user: &str, _format: &str, _pin: &str, _how: &str, _data: &[u8]) -> Result<u32, String> { Err(String::from("no print service on this host")) }
+    fn print_net(&mut self, _uri: &str, _job: &str, _user: &str, _format: &str, _pin: &str, _how: &str, _doc: Document) -> Result<u32, String> { Err(String::from("no print service on this host")) }
     /// Asks the printer at `uri` what it is (the answer shows in `print_queue`).
     fn print_check(&mut self, _uri: &str, _pin: &str) -> Result<(), String> { Err(String::from("no print service on this host")) }
     /// Looks for printers on the network (what it finds shows in `print_queue`).
@@ -185,8 +185,19 @@ pub const TEXT_MOST: usize = 1 << 20;
 pub const ANSWER_MOST: usize = 60 << 10;
 /// Why files may keep the file key from before when it is changed, and what then.
 const KEY_LEFT: &str = "there is no room to write them, or they are damaged; they follow when you next sign in";
-/// The longest document that can be printed (the print service takes no longer one, nor does the parallel port).
+/// The longest document that is read whole to be printed: the parallel port takes no longer one. The print service gets longer
+/// ones in parts, while the file is held ([`Document::Held`]).
 pub const PRINT_MOST: usize = 4 << 20;
+/// A document for the print service.
+pub enum Document {
+    Whole(Vec<u8>),
+    /// Whoever takes it gives it back (`Vfs::release`), also if nothing comes of it.
+    Held(vfs::Held),
+}
+impl Document {
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> u64 { match self { Document::Whole(d) => d.len() as u64, Document::Held(h) => h.size } }
+}
 /// Files of settings and of programs' logs are not longer than this.
 const SMALL_MOST: usize = 256 << 10;
 
@@ -701,26 +712,33 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let p = self.abs(f);
                 if !self.mac_allows(c, &p, false) { self.audit_denial(None, &format!("print refused: {} is above this account's clearance", p)); out.push(err(name, "above your clearance")); return; }
                 let data = match self.fs.read_small(c, &p, PRINT_MOST) {
-                    Ok(d) => d,
-                    Err(FsError::TooLarge) => { out.push(err(name, format!("the document is larger than {}", human(PRINT_MOST as u64)))); return; }
+                    Ok(d) => Document::Whole(d),
+                    Err(FsError::TooLarge) if target.is_none() => { out.push(err(name, format!("the document is larger than {}", human(PRINT_MOST as u64)))); return; }
+                    Err(FsError::TooLarge) => match self.fs.hold(c, &p) {
+                        Ok(h) => Document::Held(h),
+                        Err(FsError::Unsupported) => { out.push(err(name, format!("a program has it open, and it is larger than {}: close it there first", human(PRINT_MOST as u64)))); return; }
+                        Err(e) => { out.push(err(name, e.as_str())); return; }
+                    },
                     Err(e) => { out.push(err(name, e.as_str())); return; }
                 };
-                match target {
-                    None => match self.host.print(&data) {
+                match (target, data) {
+                    (None, Document::Held(h)) => self.fs.release(h),
+                    (None, Document::Whole(data)) => match self.host.print(&data) {
                         Ok(m) => { self.audit(None, &format!("printed {} ({} bytes)", p, data.len())); out.push(format!("{}{}: {}", style::OK, self.pretty(&p), m)); }
                         Err(e) => out.push(err(name, &e)),
                     },
-                    Some(printers::Printer { name: pn, uri: u, pin }) => {
-                        if u.starts_with("ipps://") && pin.is_empty() { out.push(err(name, format!("'{}' is not trusted yet (an admin: print trust {})", pn, pn))); return; }
+                    (Some(printers::Printer { name: pn, uri: u, pin }), data) => {
+                        if u.starts_with("ipps://") && pin.is_empty() { self.unheld(data); out.push(err(name, format!("'{}' is not trusted yet (an admin: print trust {})", pn, pn))); return; }
                         // What it said it can do; one that was not heard yet is asked with the job.
-                        if let Some(why) = printers::heard(&self.host.print_queue(), &u).1.and_then(|can| how.refused_by(&can.with(printers::format_of(&p)))) { out.push(err(name, format!("'{}' cannot do that: {}", pn, why))); return; }
-                        if data.is_empty() { out.push(err(name, "the file is empty")); return; }
+                        if let Some(why) = printers::heard(&self.host.print_queue(), &u).1.and_then(|can| how.refused_by(&can.with(printers::format_of(&p)))) { self.unheld(data); out.push(err(name, format!("'{}' cannot do that: {}", pn, why))); return; }
+                        let len = data.len();
+                        if len == 0 { out.push(err(name, "the file is empty")); return; }
                         let job = p.rsplit('/').next().unwrap_or("document");
                         let user = self.me.name.clone();
-                        match self.host.print_net(&u, job, &user, printers::format_of(job), &pin, &how.text(), &data) {
+                        match self.host.print_net(&u, job, &user, printers::format_of(job), &pin, &how.text(), data) {
                             Ok(no) => {
-                                self.audit(None, &format!("printed {} ({} bytes) on {} as job {}", p, data.len(), pn, no));
-                                out.push(format!("{}{}: job {} for '{}' ({} bytes, {}); see print status", style::OK, self.pretty(&p), no, pn, data.len(), printers::format_of(job)));
+                                self.audit(None, &format!("printed {} ({} bytes) on {} as job {}", p, len, pn, no));
+                                out.push(format!("{}{}: job {} for '{}' ({} bytes, {}); see print status", style::OK, self.pretty(&p), no, pn, len, printers::format_of(job)));
                             }
                             Err(e) => out.push(err(name, &e)),
                         }
@@ -729,6 +747,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             }
         }
     }
+
+    /// A document that is not printed after all.
+    fn unheld(&mut self, d: Document) { if let Document::Held(h) = d { self.fs.release(h); } }
 
     fn applog_call(&mut self, a: &[&str], out: &mut Vec<String>) {
         let name = "applog";

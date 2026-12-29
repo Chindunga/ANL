@@ -723,7 +723,12 @@ understands.
   HTTP 503) or does not answer is tried again, 3 s apart, four times in all; any other refusal (a format it
   does not take, a bad request) fails the job at once with the printer's reason in words. An admin cancels a
   job still waiting with `print cancel <job>`.
-- **Limits.** One document is at most 4 MiB, and at most 16 MiB wait in all. A restarted `printd` starts with
+- **Long documents** (over 4 MiB, up to 512) are neither read whole nor copied. The kernel holds the file open as it is at that moment
+  ([ADR 0008](adr/0008-aurafs-held-files.md)), so it may be changed or deleted while the job waits, and `printd` asks for the parts it sends or
+  draws next, 256 KiB each. It keeps the last eight. The file is given back when the job is over, or when `printd` ends. If the disk
+  is taken out before, the job fails and says that its file cannot be read any more. Pages are drawn here only of texts up to
+  4 MiB and PDF documents up to 64 MiB; the parallel port takes 4 MiB.
+- **Limits.** At most 16 long documents and 16 MiB of short ones wait. A restarted `printd` starts with
   an empty queue: jobs waiting in it are lost (the log names them only by number).
 - **Privacy.** The log names jobs by number, size, format and printer; never their content.
 - **Finding printers.** Find in Settings > Printers, or `print find`, asks by multicast DNS for `_ipp._tcp` and `_ipps._tcp` (plain and over
@@ -733,7 +738,7 @@ understands.
   2048 to 4096 bits. An admin confirms the certificate once, by its
   SHA-256: Settings shows all of it, and Trust takes the one that was shown and no other. Jobs go before checks, so
   a printer that is switched off does not keep a job for another one waiting.
-- **Not done.** Printers that know only TLS 1.1 or older ciphers (CBC), PDF for printers that take none, documents over 4 MiB, Apple raster (URF) for printers without PWG raster, and USB printers (USB printer
+- **Not done.** Printers that know only TLS 1.1 or older ciphers (CBC), Apple raster (URF) for printers without PWG raster, and USB printers (USB printer
   class). The `print` suite tests against `scripts/ippprinter.py`, an IPP printer written apart from
   `printproto`, which reads the pages it gets and checks how many lines are on them; the fuzz target `paper` lays out and draws any
   text and any picture. No physical printer has been tried.

@@ -8,6 +8,7 @@
 //! A text file for a printer that takes none goes to it as pages, drawn here while they are sent (`gfx::paper`), and so
 //! does a picture of a kind the printer does not take. A PDF document for a printer that cannot read it is read and drawn by a
 //! process of its own (`pdfd`), strip by strip.
+//! A long document is not kept here: the kernel holds its file and brings the parts that are sent or drawn next.
 //! The protocol with the kernel is in `abi/printipc.rs`; the IPP and HTTP in the `printproto` crate.
 #![no_std]
 #![no_main]
@@ -18,6 +19,7 @@ use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use aurora_userland::pdf::Worker;
 use aurora_userland::pdfipc::{self, Ask};
 use aurora_userland::printipc::{self as ipc, Ctl};
@@ -46,7 +48,7 @@ const RETRY_MS: u64 = 3_000;
 /// The longest a check or a job may take, from the connection to the last byte of the answer.
 const CHECK_MS: u64 = 8_000;
 const JOB_MS: u64 = 60_000;
-/// How long a printer may take no more of the pages that are drawn for it: it prints meanwhile.
+/// How long a printer may take no more of what comes in pieces: it prints meanwhile.
 const PAGES_MS: u64 = 180_000;
 /// How long the reader of a document may take for one answer.
 const DRAW_MS: u64 = 60_000;
@@ -96,14 +98,76 @@ struct Job {
     asked: bool,
 }
 
-/// A document. While it is read as a picture, two have it.
+/// A document: here, or in its file, for the job with that number. While it is read as a picture, two have it.
 #[derive(Clone)]
-struct Doc(Rc<Vec<u8>>);
-impl core::ops::Deref for Doc { type Target = [u8]; fn deref(&self) -> &[u8] { &self.0 } }
-impl pictures::Source for Doc { fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Option<usize> { (&self.0[..]).read_at(off, buf) } }
+enum Doc { Here(Rc<Vec<u8>>), Long { parts: Rc<RefCell<Parts>>, job: u32, len: u64 } }
+impl Doc {
+    fn len(&self) -> u64 { match self { Doc::Here(d) => d.len() as u64, Doc::Long { len, .. } => *len } }
+    /// All of one that is here.
+    fn here(&self) -> &[u8] { match self { Doc::Here(d) => d, Doc::Long { .. } => &[] } }
+    fn text(&self) -> &str { core::str::from_utf8(self.here()).unwrap_or("") }
+    /// Bytes from `at` on; fewer only at the end. None: they cannot be read any more.
+    fn read(&self, at: u64, buf: &mut [u8]) -> Option<usize> {
+        let n = self.len().saturating_sub(at).min(buf.len() as u64) as usize;
+        let mut done = 0;
+        while done < n {
+            let here = at + done as u64;
+            let k = match self {
+                Doc::Here(d) => { buf[..n].copy_from_slice(&d[here as usize..][..n]); n }
+                Doc::Long { parts, job, len } => {
+                    let mut p = parts.borrow_mut();
+                    let part = &p.get(*job, here / PART, *len)?[(here % PART) as usize..];
+                    let k = part.len().min(n - done);
+                    buf[done..done + k].copy_from_slice(&part[..k]);
+                    k
+                }
+            };
+            done += k;
+        }
+        Some(n)
+    }
+    /// The next piece to send of what is sent as it is.
+    fn piece(&self, at: u64) -> Result<Vec<u8>, String> {
+        let mut v = alloc::vec![0u8; self.len().saturating_sub(at).min(PART) as usize];
+        self.read(at, &mut v).map(|_| v).ok_or_else(|| GONE.into())
+    }
+}
+impl pictures::Source for Doc { fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Option<usize> { self.read(off, buf) } }
 
-impl Job {
-    fn text(&self) -> &str { core::str::from_utf8(&self.doc).unwrap_or("") }
+const PART: u64 = ipc::PART_BYTES as u64;
+/// The disk was taken out, or its owner's key is gone.
+const GONE: &str = "its file cannot be read any more";
+
+/// Parts of long documents: those that were wanted last, the newest at the end, each with its job and its place in memory.
+struct Parts { mem: *mut u8, kept: Vec<(u32, u64, usize)> }
+impl Parts {
+    /// Part `n` of a document of `len` bytes, once the kernel has brought it.
+    fn get(&mut self, job: u32, n: u64, len: u64) -> Option<&[u8]> {
+        // (The kernel writes there: the pages are there from the start.)
+        if self.mem.is_null() { self.mem = map(ipc::PARTS * ipc::PART_BYTES, true); }
+        let size = len.saturating_sub(n * PART).min(PART) as usize;
+        let slot = match self.kept.iter().position(|k| (k.0, k.1) == (job, n)) {
+            Some(i) => self.kept.remove(i).2,
+            None => {
+                let slot = if self.kept.len() < ipc::PARTS { self.kept.len() } else { self.kept.remove(0).2 };
+                put!(want_job, job);
+                put!(want_at, n * PART);
+                put!(want_len, size as u32);
+                put!(want_addr, self.mem as u64 + (slot * ipc::PART_BYTES) as u64);
+                fence(Ordering::SeqCst);
+                let seq = get!(want_seq).wrapping_add(1);
+                put!(want_seq, seq);
+                let mut b = [0u8; s::MSG_MAX + 4];
+                // (It always answers. What else it says meanwhile is found in the control block.)
+                while get!(got_seq) != seq { let _ = msg_recv_wait(&mut b, 20); }
+                fence(Ordering::SeqCst);
+                if get!(got_bad) != 0 { return None; }
+                slot
+            }
+        };
+        self.kept.push((job, n, slot));
+        Some(unsafe { core::slice::from_raw_parts(self.mem.add(slot * ipc::PART_BYTES), size) })
+    }
 }
 
 /// The font of text on paper: the Terminal's, with letters of other scripts. It is read when it is needed.
@@ -144,9 +208,9 @@ fn heard(w: &Worker, asked: u64) -> Result<Option<(u32, u32)>, String> {
 }
 
 /// A PDF document on its way into a process that reads it, until the sizes of its pages are known.
-struct Opening { w: Worker, op: u32, asked: u64, sent: usize, pages: usize, sizes: Vec<(f32, f32)> }
+struct Opening { w: Worker, op: u32, asked: u64, sent: u64, pages: usize, sizes: Vec<(f32, f32)> }
 impl Opening {
-    fn new(len: usize) -> Result<Opening, s::Errno> {
+    fn new(len: u64) -> Result<Opening, s::Errno> {
         let mut o = Opening { w: Worker::start()?, op: 0, asked: 0, sent: 0, pages: 0, sizes: Vec::new() };
         o.ask(Ask { op: pdfipc::NEW, a: len as u32, ..Ask::default() });
         Ok(o)
@@ -154,7 +218,7 @@ impl Opening {
     /// (What does not go out is noticed when no answer comes: the reader is gone then.)
     fn ask(&mut self, q: Ask) { self.op = q.op; self.asked = uptime_ms(); let _ = self.w.ask(q, ""); }
     /// Goes on. True once everything is there.
-    fn step(&mut self, doc: &[u8]) -> Result<bool, String> {
+    fn step(&mut self, doc: &Doc) -> Result<bool, String> {
         let Some((n, _)) = heard(&self.w, self.asked)? else { return Ok(false) };
         match self.op {
             pdfipc::OPEN => { self.pages = n as usize; self.ask(Ask { op: pdfipc::SIZES, ..Ask::default() }); }
@@ -167,10 +231,10 @@ impl Opening {
                 self.ask(Ask { op: pdfipc::SIZES, a: self.sizes.len() as u32, ..Ask::default() });
             }
             _ if self.sent < doc.len() => {
-                let part = &doc[self.sent..doc.len().min(self.sent + pdfipc::DATA_BYTES)];
-                self.w.put(0, part);
+                let part = doc.piece(self.sent)?;
+                self.w.put(0, &part);
                 self.ask(Ask { op: pdfipc::PART, a: self.sent as u32, c: part.len() as u32, ..Ask::default() });
-                self.sent += part.len();
+                self.sent += part.len() as u64;
             }
             _ => self.ask(Ask { op: pdfipc::OPEN, ..Ask::default() }),
         }
@@ -222,8 +286,26 @@ impl Pages {
         if self.over { out.extend_from_slice(&http::chunk(&[])); }
         Ok(Some(out))
     }
+}
+
+/// What of a request goes out after its start: pages as they are drawn, or a long document as it is, from there on.
+enum Rest { Pages(Pages), Itself(Doc, u64) }
+impl Rest {
+    /// The next piece, or nothing: all went out, or the next one is still being drawn.
+    fn next(&mut self, doc: &Doc) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            Rest::Pages(p) => p.next(doc.text()),
+            Rest::Itself(d, at) if *at < d.len() => { let v = d.piece(*at)?; *at += v.len() as u64; Ok(Some(v)) }
+            Rest::Itself(..) => Ok(None),
+        }
+    }
+    fn over(&self) -> bool { match self { Rest::Pages(p) => p.over, Rest::Itself(d, at) => *at >= d.len() } }
     /// The printer has some of it, and may have begun to print: another try could print pages twice.
-    fn begun(&self) -> bool { self.pieces > 1 }
+    fn begun(&self) -> bool { matches!(self, Rest::Pages(p) if p.pieces > 1) }
+    /// The time that is allowed for all of it, on top of that for one request: a slow printer prints meanwhile.
+    fn takes_ms(&self) -> u64 { match self { Rest::Pages(p) => p.printed() as u64 * 5_000, Rest::Itself(d, _) => d.len() / 64 } }
+    /// What draws or reads the next piece, if that is another process.
+    fn worker(&self) -> Option<&Document> { match self { Rest::Pages(Pages { drawn: Drawn::Document(d), .. }) => Some(d), _ => None } }
 }
 
 /// A job that is done, in the status.
@@ -247,11 +329,11 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
 }
 
 /// One request on its way: the connection, what is still to send, what came back.
-struct Xfer { conn: NetConn, out: Vec<u8>, sent: usize, got: Vec<u8>, since: u64, limit: u64, work: Work, pages: Option<Pages> }
+struct Xfer { conn: NetConn, out: Vec<u8>, sent: usize, got: Vec<u8>, since: u64, limit: u64, work: Work, rest: Option<Rest> }
 
 impl Xfer {
     /// Whether another try can do no harm: the printer has not begun with the pages.
-    fn again(&self) -> bool { !self.pages.as_ref().is_some_and(Pages::begun) }
+    fn again(&self) -> bool { !self.rest.as_ref().is_some_and(Rest::begun) }
 }
 
 /// A question to the network on its way: printers, or the address of the printer `work` is for.
@@ -277,6 +359,9 @@ struct Printd {
     /// Addresses of `.local` names, each until a time.
     names: Vec<(String, [u8; 4], u64)>,
     queued_bytes: usize,
+    /// Parts of long documents, and the jobs that have one: the kernel holds their files as long as they stand here.
+    parts: Rc<RefCell<Parts>>,
+    long: Vec<u32>,
     request_id: u32,
 }
 
@@ -321,15 +406,24 @@ impl Printd {
         if ok { put!(printed, get!(printed).wrapping_add(1)); } else { put!(failed, get!(failed).wrapping_add(1)); }
         self.queued_bytes = self.queued_bytes.saturating_sub(j.room);
         if self.ready.as_ref().is_some_and(|r| r.0 == j.no) { self.ready = None; }
+        self.long.retain(|&n| n != j.no);
+        self.tell_long();
         self.done.push_back(Done { no: j.no, name: j.name, user: j.user, uri: j.uri.text(), result });
         while self.done.len() > DONE_KEPT { self.done.pop_front(); }
+    }
+
+    fn tell_long(&self) {
+        let mut l = [0u32; ipc::LONG_JOBS];
+        for (l, n) in l.iter_mut().zip(&self.long) { *l = *n; }
+        put!(long_jobs, l);
     }
 
     /// A request from the kernel.
     fn post(&mut self) {
         let seq = get!(post_seq);
         if seq == get!(taken_seq) { return; }
-        let (kind, len) = (get!(post_kind), (get!(post_len) as usize).min(ipc::BUF_BYTES as usize));
+        let (kind, long, len) = (get!(post_kind), get!(post_long) != 0, get!(post_len));
+        let here = if long { 0 } else { (len as usize).min(ipc::BUF_BYTES as usize) };
         let tl = (get!(post_text_len) as usize).min(ipc::POST_TEXT);
         let mut raw = [0u8; ipc::POST_TEXT];
         unsafe { core::ptr::copy_nonoverlapping(addr_of!((*ctl()).post_text) as *const u8, raw.as_mut_ptr(), tl) };
@@ -345,18 +439,22 @@ impl Printd {
                 match PrinterUri::parse(first) {
                     None => { log(&format!("[fail] print: job {}: {:?} is not an ipp:// printer address", seq, first)); self.failed_now(seq, name, user, first, "not a printer address"); }
                     Some(_) if how.is_none() => { log(&format!("[fail] print: job {}: what was chosen for it does not read", seq)); self.failed_now(seq, name, user, first, "what was chosen for it does not read"); }
-                    Some(_) if self.queued_bytes + len > QUEUE_BYTES => {
+                    Some(_) if self.queued_bytes + here > QUEUE_BYTES || long && self.long.len() >= ipc::LONG_JOBS => {
                         log(&format!("[fail] print: job {}: the queue is full ({} bytes waiting)", seq, self.queued_bytes));
                         self.failed_now(seq, name, user, first, "refused: the queue is full");
                     }
                     Some(uri) => {
                         let buf = get!(buf_addr) as *const u8;
-                        let doc = Doc(Rc::new(unsafe { core::slice::from_raw_parts(buf, len) }.to_vec()));
-                        self.queued_bytes += doc.len();
+                        let doc = if long {
+                            self.long.push(seq);
+                            self.tell_long();
+                            Doc::Long { parts: self.parts.clone(), job: seq, len: len as u64 }
+                        } else { Doc::Here(Rc::new(unsafe { core::slice::from_raw_parts(buf, here) }.to_vec())) };
+                        self.queued_bytes += here;
                         let how = how.unwrap_or_default();
                         let chosen = how.text();
                         log(&format!("[ ok ] print: job {} ({} bytes, {}) queued for {}{}{}", seq, doc.len(), format, uri.text(), if chosen.is_empty() { "" } else { ": " }, chosen));
-                        self.queue.push_back(Job { no: seq, uri, name: name.into(), user: user.into(), format: format.into(), how, pin, room: doc.len(), doc, tries: 0, at_ms: 0, last: String::new(), asked: false });
+                        self.queue.push_back(Job { no: seq, uri, name: name.into(), user: user.into(), format: format.into(), how, pin, room: here, doc, tries: 0, at_ms: 0, last: String::new(), asked: false });
                     }
                 }
             }
@@ -417,17 +515,28 @@ impl Printd {
         self.request_id = self.request_id.wrapping_add(1).max(1);
         let id = self.request_id;
         let mut work = work;
-        let mut pages = None;
+        let mut rest = None;
         let (uri, out, limit) = match &mut work {
             Work::Check(c) => (c.uri.clone(), http::post(&c.uri.host, c.uri.port, &c.uri.path, &ipp::get_printer_attributes(id, &c.uri.text(), "print")), CHECK_MS),
             Work::Print(j) => match self.can(&j.uri).filter(|c| c.drawn(&j.format)).cloned() {
-                None => (j.uri.clone(), http::post(&j.uri.host, j.uri.port, &j.uri.path, &ipp::print_job(id, &j.uri.text(), &j.user, &j.name, &j.format, &j.how, &j.doc)), JOB_MS),
+                None => {
+                    let start = ipp::print_job(id, &j.uri.text(), &j.user, &j.name, &j.format, &j.how, j.doc.here());
+                    match &j.doc {
+                        Doc::Here(_) => (j.uri.clone(), http::post(&j.uri.host, j.uri.port, &j.uri.path, &start), JOB_MS),
+                        Doc::Long { len, .. } => {
+                            let mut out = http::post_start(&j.uri.host, j.uri.port, &j.uri.path, start.len() as u64 + len);
+                            out.extend_from_slice(&start);
+                            rest = Some(Rest::Itself(j.doc.clone(), 0));
+                            (j.uri.clone(), out, PAGES_MS)
+                        }
+                    }
+                }
                 Some(can) => match self.ready.take().filter(|r| r.0 == j.no).map_or_else(|| draw(j, &can), |r| Ok((Pages::new(r.1), r.2))) {
                     Ok((p, how)) => {
                         log(&format!("[ ok ] print: job {} goes as pages that are drawn here: {}", j.no, p.about()));
                         let mut out = http::post_in_pieces(&j.uri.host, j.uri.port, &j.uri.path);
                         out.extend_from_slice(&http::chunk(&ipp::print_job(id, &j.uri.text(), &j.user, &j.name, "image/pwg-raster", &how, &[])));
-                        pages = Some(p);
+                        rest = Some(Rest::Pages(p));
                         (j.uri.clone(), out, PAGES_MS)
                     }
                     Err(why) => return self.fail(work, why, false, now),
@@ -435,8 +544,8 @@ impl Printd {
             },
         };
         match net_open("tcp", &host, uri.port) {
-            Ok(conn) if uri.tls => return self.over_tls(conn, &uri, out, pages, now + limit, work),
-            Ok(conn) => self.xfer = Some(Xfer { conn, out, sent: 0, got: Vec::new(), since: now, limit, work, pages }),
+            Ok(conn) if uri.tls => return self.over_tls(conn, &uri, out, rest, now + limit, work),
+            Ok(conn) => self.xfer = Some(Xfer { conn, out, sent: 0, got: Vec::new(), since: now, limit, work, rest }),
             Err(e) => self.fail(work, format!("no connection to {}:{} ({})", uri.host, uri.port, e.text()), true, now),
         }
         self.status();
@@ -445,6 +554,7 @@ impl Printd {
     /// Begins to read a picture or a document for a printer that does not take it.
     fn read(&mut self, j: Job, can: Can, now: u64) {
         if j.format == "application/pdf" {
+            if j.doc.len() > pdfipc::FILE_MAX { return self.fail(Work::Print(j), format!("the printer cannot read PDF, and pages are drawn here only of documents up to {} MiB", pdfipc::FILE_MAX >> 20), false, now); }
             match Opening::new(j.doc.len()) {
                 Ok(o) => { self.reading = Some(Reading { job: j, can, what: What::Document(o) }); self.status(); }
                 Err(e) => self.fail(Work::Print(j), format!("the program that reads documents did not start ({})", e.text()), true, now),
@@ -511,7 +621,7 @@ impl Printd {
 
     /// A request to an `ipps://` printer, whole: the queue waits for it (for `until` at most). A document goes only
     /// to the certificate trusted for that printer.
-    fn over_tls(&mut self, conn: NetConn, uri: &PrinterUri, out: Vec<u8>, mut pages: Option<Pages>, until: u64, work: Work) {
+    fn over_tls(&mut self, conn: NetConn, uri: &PrinterUri, out: Vec<u8>, mut rest: Option<Rest>, until: u64, work: Work) {
         let pin = match &work { Work::Print(j) => j.pin, Work::Check(c) => c.pin };
         let now = uptime_ms();
         if pin.is_none() && matches!(work, Work::Print(_)) {
@@ -519,22 +629,21 @@ impl Printd {
             return self.fail(work, String::from("no certificate is trusted for this printer"), false, now);
         }
         let mut met = pintls::Met::default();
-        let text = match &work { Work::Print(j) => j.text(), Work::Check(_) => "" };
-        // (Many pages take longer than the time there is for one request.)
-        let until = until + pages.as_ref().map_or(0, |p| p.printed() as u64 * 5_000);
+        let doc = match &work { Work::Print(j) => j.doc.clone(), Work::Check(_) => Doc::Here(Rc::default()) };
+        let time = (until + rest.as_ref().map_or(0, Rest::takes_ms), PAGES_MS);
         let mut first = Some(out);
         let next = || {
             if let Some(f) = first.take() { return Ok(Some(f)); }
-            let Some(p) = pages.as_mut() else { return Ok(None) };
+            let Some(p) = rest.as_mut() else { return Ok(None) };
             loop {
-                match p.next(text)? {
+                match p.next(&doc)? {
                     // Still being drawn.
-                    None if !p.over => if let Drawn::Document(d) = &p.drawn { let _ = chan_wait(&[d.w.handle()], 1000); },
+                    None if !p.over() => if let Some(d) = p.worker() { let _ = chan_wait(&[d.w.handle()], 1000); },
                     r => return Ok(r),
                 }
             }
         };
-        let r = pintls::exchange(conn, &uri.host, pin, next, until, &mut met, |got, closed| match http::answer(got, closed) {
+        let r = pintls::exchange(conn, &uri.host, pin, next, time, &mut met, |got, closed| match http::answer(got, closed) {
             http::Answer::Partial => None,
             a => Some(a),
         });
@@ -552,7 +661,7 @@ impl Printd {
                 self.answered(work, code, body, now)
             }
             Ok(_) => self.fail(work, String::from("the printer's answer is not HTTP"), false, now),
-            Err(f) => self.fail(work, f.why, f.again && !pages.is_some_and(|p| p.begun()), now),
+            Err(f) => self.fail(work, f.why, f.again && !rest.is_some_and(|p| p.begun()), now),
         }
     }
 
@@ -694,7 +803,7 @@ impl Printd {
     /// The channel of the process that reads or draws a document now.
     fn waits(&self) -> Option<u32> {
         if let Some(Reading { what: What::Document(o), .. }) = &self.reading { return Some(o.w.handle()); }
-        match self.xfer.as_ref()?.pages.as_ref().map(|p| &p.drawn) { Some(Drawn::Document(d)) if d.asked.is_some() => Some(d.w.handle()), _ => None }
+        self.xfer.as_ref()?.rest.as_ref()?.worker().filter(|d| d.asked.is_some()).map(|d| d.w.handle())
     }
 
     /// Moves the request on its way along; true while one is.
@@ -707,10 +816,10 @@ impl Printd {
             self.fail(x.work, format!("no answer within {} s", x.limit / 1000), again, now);
             return false;
         }
-        // Its next pages, once it took the last ones. (One piece a time: the kernel's requests are not kept waiting.)
+        // Its next piece, once it took the last one. (One piece a time: the kernel's requests are not kept waiting.)
         if x.sent == x.out.len() {
-            if let (Some(p), Work::Print(j)) = (x.pages.as_mut(), &x.work) {
-                match p.next(j.text()) {
+            if let (Some(p), Work::Print(j)) = (x.rest.as_mut(), &x.work) {
+                match p.next(&j.doc) {
                     Ok(Some(piece)) => (x.out, x.sent, x.since) = (piece, 0, now),
                     Ok(None) => {}
                     Err(why) => { let x = self.xfer.take().unwrap(); let _ = net_close(x.conn); self.fail(x.work, why, false, now); return false; }
@@ -756,12 +865,13 @@ impl Printd {
 /// Lays a text file out for a printer that takes none, and says what is asked of the printer then: which pages, and how
 /// often, is seen to here.
 fn draw(j: &mut Job, can: &Can) -> Result<(Pages, Options), String> {
-    if core::str::from_utf8(&j.doc).is_err() { j.doc = Doc(Rc::new(String::from_utf8_lossy(&j.doc).into_owned().into_bytes())); }
+    if matches!(j.doc, Doc::Long { .. }) { return Err(format!("the printer takes no text, and pages are drawn here only of texts up to {} MiB", ipc::BUF_BYTES >> 20)); }
+    if core::str::from_utf8(j.doc.here()).is_err() { j.doc = Doc::Here(Rc::new(String::from_utf8_lossy(j.doc.here()).into_owned().into_bytes())); }
     let raster = can.raster.ok_or("it takes no pages")?;
     let mut how = j.how.clone();
     if how.sides.is_none() && can.two_sided { how.sides = Some(can.sides); }
     let mut fonts = fonts();
-    let sheets = Sheets::new(&mut fonts, j.text(), &j.name, &how, raster, can.papers.first().map(|p| p.as_str()))?;
+    let sheets = Sheets::new(&mut fonts, j.doc.text(), &j.name, &how, raster, can.papers.first().map(|p| p.as_str()))?;
     if can.papers.iter().any(|p| p == sheets.paper()) { how.paper = String::from(sheets.paper()); }
     (how.copies, how.pages) = (1, Vec::new());
     Ok((Pages::new(Drawn::Text(sheets, fonts)), how))
@@ -783,7 +893,7 @@ extern "C" fn serve() -> ! {
     unsafe { CTL = map(ctl_bytes, true) as *mut Ctl };
     put!(buf_addr, map(ipc::BUF_BYTES as usize, true) as u64);
     put!(version, ipc::VERSION);
-    let mut d = Printd { queue: VecDeque::new(), checks: VecDeque::new(), done: VecDeque::new(), printers: Vec::new(), certs: Vec::new(), xfer: None, reading: None, ready: None, find: false, search: None, found: None, names: Vec::new(), queued_bytes: 0, request_id: 0 };
+    let mut d = Printd { queue: VecDeque::new(), checks: VecDeque::new(), done: VecDeque::new(), printers: Vec::new(), certs: Vec::new(), xfer: None, reading: None, ready: None, find: false, search: None, found: None, names: Vec::new(), queued_bytes: 0, parts: Rc::new(RefCell::new(Parts { mem: core::ptr::null_mut(), kept: Vec::new() })), long: Vec::new(), request_id: 0 };
     d.status();
     fence(Ordering::SeqCst);
     put!(magic, ipc::MAGIC);
@@ -794,7 +904,7 @@ extern "C" fn serve() -> ! {
         d.start(now);
         let busy = d.step(now);
         // While a picture is read, or there are pages to draw, nothing is waited for.
-        if d.reading(now) || d.xfer.as_ref().is_some_and(|x| x.sent == x.out.len() && x.pages.as_ref().is_some_and(|p| !p.over)) {
+        if d.reading(now) || d.xfer.as_ref().is_some_and(|x| x.sent == x.out.len() && x.rest.as_ref().is_some_and(|p| !p.over())) {
             // But for the process that reads a document.
             if let Some(h) = d.waits() { let _ = chan_wait(&[s::WAIT_MAILBOX, h], 50); }
             let _ = msg_recv(&mut b);

@@ -11,7 +11,7 @@ The document has 12 pages, A4 but for the second one, which lies (A5). In points
   4-  "Page n" in large letters; "needle" once more on page 9
 Its table of contents: Opening (page 1), Tables (page 3) with Rows below it (page 3, 200 points down), The end (page 12).
 """
-import hashlib, sys, zlib
+import hashlib, random, sys, zlib
 
 A4, A5 = (595, 842), (595, 420)
 PAD = bytes.fromhex("28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A")
@@ -39,8 +39,8 @@ def pages():
     for n in range(4, 13): yield A4, text(h, 60, 150, 400, f"Page {n}") + (text(h, 12, 150, 500, "One more needle") if n == 9 else ""), []
 
 
-def document(password=None):
-    """The whole file; with a password, locked the old way (RC4, 40 bits)."""
+def document(password=None, ballast=0):
+    """The whole file; with a password, locked the old way (RC4, 40 bits). `ballast`: so many bytes more, which nothing shows."""
     obj, all_pages = {}, list(pages())
     n = len(all_pages)
     page = lambda i: 10 + 3 * i
@@ -70,6 +70,7 @@ def document(password=None):
         key = hashlib.md5(user + owner + (-4 & 0xFFFFFFFF).to_bytes(4, "little") + ident).digest()[:5]
         lock = b"/Encrypt %d 0 R" % more
         obj[more] = b"<</Filter/Standard/V 1/R 2/P -4/O<%s>/U<%s>>>" % (owner.hex().encode(), rc4(key, PAD).hex().encode())
+    if ballast: obj[more + 1] = ("stream", zlib.compress(random.Random(7).randbytes(ballast), 0))
     def hide(i, b): return b if key is None else rc4(hashlib.md5(key + i.to_bytes(3, "little") + b"\0\0").digest()[:10], b)
     out, places = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n"), {}
     for i, o in sorted(obj.items()):

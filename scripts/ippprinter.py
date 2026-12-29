@@ -175,6 +175,7 @@ class Handler(BaseHTTPRequestHandler):
             if fmt not in formats:
                 print(f"{head}: format not supported", flush=True)
                 return self.send(answer(0x040A, rid, [(0x01, attr(0x41, "status-message", "document format not supported"))]))
+            if self.path == "/ipp/busy": state["busy"] = 0
             state["job"] += 1
             job = state["job"]
         with open(os.path.join(sys.argv[2], f"job-{job}.bin"), "wb") as f: f.write(doc)

@@ -5,11 +5,16 @@ use alloc::vec::Vec;
 /// The POST that carries `body` (an encoded IPP request) to `path` on `host:port`. The connection is closed
 /// after the answer.
 pub fn post(host: &str, port: u16, path: &str, body: &[u8]) -> Vec<u8> {
-    let mut v = format!(
-        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: AuroraOS-printd/1\r\n\r\n",
-        path, host, port, body.len()).into_bytes();
+    let mut v = post_start(host, port, path, body.len() as u64);
     v.extend_from_slice(body);
     v
+}
+
+/// The start of a POST whose body has `len` bytes, which follow as they are.
+pub fn post_start(host: &str, port: u16, path: &str, len: u64) -> Vec<u8> {
+    format!(
+        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: AuroraOS-printd/1\r\n\r\n",
+        path, host, port, len).into_bytes()
 }
 
 /// The start of a POST whose body comes in pieces ([`chunk`]), as pages do that are drawn while they are sent.

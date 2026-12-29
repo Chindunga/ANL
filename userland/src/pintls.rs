@@ -23,11 +23,11 @@ pub struct Failure {
 pub struct Met { pub print: Option<[u8; 32]>, pub version: &'static str }
 
 /// Sends what `out` gives, piece by piece until it gives none (an error of its own ends it), over TLS on `conn` and reads until `done` has made something of the answer (`done` gets all of it so
-/// far, and whether the other side closed). Stops at `until` (uptime, ms). The caller closes `conn`.
-pub fn exchange<T>(conn: NetConn, name: &str, pin: Option<[u8; 32]>, mut out: impl FnMut() -> Result<Option<Vec<u8>>, String>, until: u64, met: &mut Met, mut done: impl FnMut(&[u8], bool) -> Option<T>) -> Result<T, Failure> {
+/// far, and whether the other side closed). Stops at `until` (uptime, ms), or when nothing goes or comes for `idle_ms`. The caller closes `conn`.
+pub fn exchange<T>(conn: NetConn, name: &str, pin: Option<[u8; 32]>, mut out: impl FnMut() -> Result<Option<Vec<u8>>, String>, (until, idle_ms): (u64, u64), met: &mut Met, mut done: impl FnMut(&[u8], bool) -> Option<T>) -> Result<T, Failure> {
     let late = |what: &str| Failure { why: if uptime_ms() >= until { String::from("no answer in time") } else { String::from(what) }, again: true };
     let mut seen = Seen::default();
-    let opened = Client::open(Stream::new(conn, until), name, Who::Pinned(pin), SYS, &mut seen);
+    let opened = Client::open(Stream::idle(conn, until, idle_ms), name, Who::Pinned(pin), SYS, &mut seen);
     met.print = seen.print;
     let mut tls = match opened {
         Ok(t) => t,

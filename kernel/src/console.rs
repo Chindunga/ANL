@@ -462,6 +462,14 @@ impl Console {
         self.feed = Some((pid, data));
     }
 
+    /// Brings the part of a long document that the print service wants now, and gives back the files it is done with.
+    pub(crate) fn feed_printer(&mut self) {
+        let loose = printport::take_loose();
+        if !loose.is_empty() { klog!("[ ok ] print: the files of {} long document(s) are not held any longer", loose.len()); }
+        for h in loose { self.s.fs.release(h); }
+        printport::supply(|h, at, n| self.s.fs.held_read(h, at, n).ok());
+    }
+
     /// At most `n` bytes of a file, from `at`.
     fn part(&mut self, data: &aush::files::Data, at: u64, n: usize) -> Result<Vec<u8>, String> {
         match data {

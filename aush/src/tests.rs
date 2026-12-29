@@ -24,15 +24,17 @@ fn session_with(user: &str, blocks: usize) -> Session<RamDisk, MockHost> {
 }
 
 /// A machine with a print service that takes everything but empty jobs.
-struct PrintHost { jobs: std::vec::Vec<(String, String, String, String)>, pins: std::vec::Vec<String>, how: std::vec::Vec<String>, checks: std::vec::Vec<(String, String)>, status: std::vec::Vec<String> }
+struct PrintHost { jobs: std::vec::Vec<(String, String, String, String)>, pins: std::vec::Vec<String>, how: std::vec::Vec<String>, checks: std::vec::Vec<(String, String)>, status: std::vec::Vec<String>, long: std::vec::Vec<Document>, no_long: bool }
 impl Host for PrintHost {
     fn uptime_ms(&self) -> u64 { 0 }
     fn clock_text(&self) -> String { String::new() }
     fn mem(&self) -> MemInfo { MemInfo { heap_used: 0, heap_total: 0, phys: 0 } }
     fn sys(&self) -> Vec<(String, String)> { Vec::new() }
     fn boot_log(&self) -> Vec<String> { Vec::new() }
-    fn print_net(&mut self, uri: &str, job: &str, user: &str, format: &str, pin: &str, how: &str, _: &[u8]) -> Result<u32, String> {
+    fn print_net(&mut self, uri: &str, job: &str, user: &str, format: &str, pin: &str, how: &str, doc: Document) -> Result<u32, String> {
+        if self.no_long && matches!(doc, Document::Held(_)) { self.long.push(doc); return Err("too many long documents".into()); }
         self.jobs.push((uri.into(), job.into(), user.into(), format.into()));
+        if matches!(doc, Document::Held(_)) { self.long.push(doc); }
         self.pins.push(pin.into());
         self.how.push(how.into());
         Ok(self.jobs.len() as u32)
@@ -46,7 +48,7 @@ fn the_print_sheet_lists_printers_and_prints_with_the_persons_rights() {
     users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
     let mut fs = AuraFs::format(RamDisk::new(4096), "Aurora Disk", 1, 1).unwrap();
     seed::populate_fixture(&mut fs).unwrap();
-    let mut s = Session::new(fs, PrintHost { jobs: Vec::new(), pins: Vec::new(), how: Vec::new(), checks: Vec::new(), status: Vec::new() }, "alice");
+    let mut s = Session::new(fs, PrintHost { jobs: Vec::new(), pins: Vec::new(), how: Vec::new(), checks: Vec::new(), status: Vec::new(), long: Vec::new(), no_long: false }, "alice");
     s.strict_surface = false;
     assert!(Provider::printers(&mut s).is_empty(), "no printers, and no parallel port on this host");
     s.fs.write_file(&Cred::KERNEL, printers::FILE, b"office\tipp://10.0.0.5/ipp/print\n", false).unwrap();
@@ -2487,4 +2489,39 @@ fn windows_open_again_if_the_person_wants_it() {
     assert!(s.fs.stat(&s.cred(), "/home/alice/.aura-windows").is_err());
     // Nothing there to forget.
     s.keep_windows("").unwrap();
+}
+
+/// A document over 4 MiB is held for the print service, and none stays held that is not printed.
+#[test]
+fn long_documents_are_held_until_they_are_printed() {
+    users::set_cost(aurora_crypto::kdf::Cost { m_kib: 64, t: 1, p: 1 });
+    let mut fs = AuraFs::format(RamDisk::new(8192), "Aurora Disk", 1, 1).unwrap();
+    seed::populate_fixture(&mut fs).unwrap();
+    let host = PrintHost { jobs: Vec::new(), pins: Vec::new(), how: Vec::new(), checks: Vec::new(), status: Vec::new(), long: Vec::new(), no_long: false };
+    let mut s = Session::new(fs, host, "alice");
+    s.fs.write_file(&Cred::KERNEL, printers::FILE, b"office\tipp://10.0.0.5/ipp/print\nsafe\tipps://10.0.0.6/ipp/print\n", false).unwrap();
+    let c = s.cred();
+    let photo: Vec<u8> = (0..5u32 << 20).map(|i| (i / 7) as u8).collect();
+    s.fs.write_file(&c, "/public/photo.jpg", &photo, false).unwrap();
+    // It is read as it was when it was printed, whatever becomes of the file.
+    assert!(text(&s.exec("print /public/photo.jpg")).contains("job 1 for 'office' (5242880 bytes, image/jpeg)"));
+    s.fs.write_file(&c, "/public/photo.jpg", b"another", false).unwrap();
+    let Some(Document::Held(h)) = s.host.long.pop() else { panic!("it was not held") };
+    assert_eq!(s.fs.held_read(&h, 3 << 20, 1000).unwrap(), photo[3 << 20..][..1000]);
+    s.fs.release(h);
+    // Refused for one reason or another: nothing stays held. (The parallel port takes no long ones; `safe` is not trusted.)
+    s.fs.write_file(&c, "/public/photo.jpg", &photo, false).unwrap();
+    for (on, why) in [("lpt", "larger than 4.0 MiB"), ("safe", "not trusted yet"), ("office copies 9", "cannot do that")] {
+        s.host.status = std::vec!["  can ipp://10.0.0.5/ipp/print copies=1 sides=one-sided papers=iso_a4_210x297mm".into()];
+        let r = text(&s.exec(&format!("print /public/photo.jpg on {on}")));
+        assert!(r.contains(why), "{on}: {r}");
+        assert_eq!(s.fs.held(), (0, 0), "{on}");
+    }
+    // What the service does not take comes back to the kernel.
+    s.host.status.clear();
+    s.host.no_long = true;
+    assert!(text(&s.exec("print /public/photo.jpg on office")).contains("too many long documents"));
+    let Some(Document::Held(h)) = s.host.long.pop() else { panic!("it was not held") };
+    s.fs.release(h);
+    assert_eq!(s.host.jobs.len(), 1);
 }

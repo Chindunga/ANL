@@ -7832,7 +7832,7 @@ def print_smoke():
         return None
     disk = "target/print-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(64 * 1024 * 1024)
     # A text of six pages on the data disk.
     nvme = "target/print-nvme.img"
     make_nvme_fixture(nvme)
@@ -7840,14 +7840,17 @@ def print_smoke():
     # A picture, red on the left and blue on the right, and one that ends in the middle.
     import struct, zlib
     part = lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
-    png = b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", 640, 400, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress((b"\0" + b"\xff\0\0" * 320 + b"\0\0\xff" * 320) * 400)) + part(b"IEND", b"")
-    for name, body in (("halves.png", png), ("torn.png", png[:len(png) * 2 // 3])):
+    def halves(w, h, packed):
+        return b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress((b"\0" + b"\xff\0\0" * (w // 2) + b"\0\0\xff" * (w // 2)) * h, packed)) + part(b"IEND", b"")
+    png = halves(640, 400, 6)
+    for name, body in (("halves.png", png), ("torn.png", png[:len(png) * 2 // 3]), ("large.png", halves(2400, 1500, 0))):
         with open("target/print-" + name, "wb") as f: f.write(body)
     # And PDF documents (scripts/testpdf.py says what is on their pages).
     sys.path.insert(0, "scripts"); import testpdf
-    for name, body in testpdf.files().items():
+    papers = {**testpdf.files(), "scan.pdf": testpdf.document(ballast=9_000_000)}
+    for name, body in papers.items():
         with open("target/print-" + name, "wb") as f: f.write(body)
-    for name in ("long.txt", "halves.png", "torn.png", *testpdf.files()):
+    for name in ("long.txt", "halves.png", "torn.png", "large.png", *papers):
         subprocess.run(["mcopy", "-i", nvme + "@@1M", "target/print-" + name, "::/" + name], check=True, env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
     q = Qemu("print", DISK=disk, NVME=nvme)
     P = "ipp://10.0.2.2:47631"
@@ -7951,6 +7954,23 @@ def print_smoke():
         if len(got) != 3 or not all(re.fullmatch(w, g) for w, g in zip(want, got)): failures.append(f"print: the pages of the PDF document became {got}")
         for name, why in (("locked", "it is locked with a password"), ("torn", "it is not a PDF document, or it is damaged")):
             n = q.mark(); q.run(f"print /media/aurora-data/{name}.pdf on plain", r"out: [^\n]*job \d+ for 'plain'"); require(rf"\[fail\] print: job \d+ to {re.escape(P)}/ipp/plain: {why}", n, 60)
+        # Long ones are read in parts, as they go out or are drawn.
+        import hashlib
+        scan = hashlib.sha256(papers["scan.pdf"]).hexdigest()
+        def same(n, uri, by="ippprinter"):
+            m = require(rf"\[ ok \] print: job \d+ \((\d+) bytes\) sent to {re.escape(uri)}: printer job (\d+), pending", n, 120)
+            if m.group(1) != str(len(papers["scan.pdf"])) or not printer_said(rf"job {m.group(2)}, {m.group(1)} bytes, sha256 {scan},", by=by): failures.append(f"print: the long document came to {uri} with other bytes")
+        q.run("print /media/aurora-data/scan.pdf on lpt", r"out: [^\n]*larger than 4\.0 MiB")
+        n = q.mark(); q.run("print /media/aurora-data/scan.pdf on office", r"out: [^\n]*job \d+ for 'office' \(9\d{6} bytes, application/pdf\)"); same(n, f"{P}/ipp/print")
+        # As it was when it was printed: here the file is replaced while the printer is busy.
+        q.run("dup /media/aurora-data/scan.pdf ~/scan.bin"); time.sleep(2)
+        n = q.mark(); q.run("print ~/scan.bin on busy", r"out: [^\n]*job \d+ for 'busy'"); require(r"busy: the printer is busy; trying again in 3 s \(try 2 of 4\)", n, 30)
+        q.run("put ~/scan.bin another", r"out: wrote [^\n]*scan\.bin"); same(n, f"{P}/ipp/busy")
+        n = q.mark(); q.run("print /media/aurora-data/scan.pdf on plain pages 1", r"out: [^\n]*job \d+ for 'plain'"); got = drawn(n, f"{P}/ipp/plain", timeout=120)
+        if len(got) != 1 or not got[0].endswith("colours ff0000 ffffff"): failures.append(f"print: the page of the long PDF document became {got}")
+        n = q.mark(); q.run("print /media/aurora-data/large.png on drawn", r"out: [^\n]*job \d+ for 'drawn'"); got = drawn(n, f"{P}/ipp/pages", timeout=180)
+        if len(got) != 1 or not got[0].endswith("colours ff0000 0000ff"): failures.append(f"print: the large picture became {got}")
+        if (k := len(re.findall(r"print: the files of 1 long document\(s\) are not held any longer", log()))) != 4: failures.append(f"print: {k} of 4 files of long documents were given back")
         q.run("print remove plain", r"out: [^\n]*printer 'plain' removed")
         # And from Pictures, by the system's sheet.
         q.run("print default drawn", r"out: [^\n]*drawn"); q.run("permit pictures files.read", r"out: [^\n]*pictures may now use")
@@ -8100,6 +8120,7 @@ def print_smoke():
         n = q.mark(); q.run("print /media/aurora-data/long.txt on sealed pages 1-3", r"out: [^\n]*job \d+ for 'sealed'")
         got = drawn(n, T, "ippsprinter", 180)
         if len(got) != 3 or any(" 0 line" in g for g in got): failures.append(f"print: the pages over TLS are {got}")
+        n = q.mark(); q.run("print /media/aurora-data/scan.pdf on sealed", r"out: [^\n]*job \d+ for 'sealed'"); same(n, T, "ippsprinter")
         T = T.replace("/ipp/pages", "/ipp/plain")
         n = q.mark(); q.run(f"print add bare {T}", r"out: [^\n]*printer 'bare' added"); require(rf"\[ ok \] print: {re.escape(T)} can: [^\n]*in raster=300/rotated", n, 30)
         q.run(f"print trust bare {cert[:16]}", r"out: [^\n]*printer 'bare' is trusted by its certificate")

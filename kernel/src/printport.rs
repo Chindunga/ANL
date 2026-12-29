@@ -5,12 +5,16 @@
 //! `name<TAB>ipp://...` per line; the first is the default) because `printd` sees no file system. Requests wait
 //! here until `printd` took the one before. initd starts `printd`; without it, network printers cannot be
 //! used and `print` says so (the parallel port still works).
+//!
+//! A long document is not read then: its file is held, as it is at that moment, and `printd` gets the parts it asks for
+//! (`supply`), until the job is over.
 use crate::proc::{self, sysabi};
 use crate::serial;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use aush::Document;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -19,8 +23,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub mod ipc;
 
 pub const PRINT_UID: u32 = 909;
-/// The daemon's heap and document buffer, with room to spare.
-const MAP_LIMIT_PAGES: u64 = (ipc::HEAP_BYTES + ipc::BUF_BYTES + crate::docport::ipc::BYTES as u64 + (1 << 20)) / 4096;
+/// The daemon's heap, document buffer and the parts of long documents, with room to spare.
+const MAP_LIMIT_PAGES: u64 = (ipc::HEAP_BYTES + ipc::BUF_BYTES + (ipc::PARTS * ipc::PART_BYTES) as u64 + crate::docport::ipc::BYTES as u64 + (1 << 20)) / 4096;
 const START_WAIT_MS: u64 = 3_000;
 /// Requests waiting here for `printd`, at most.
 const OUTBOX_MAX: usize = 8;
@@ -36,7 +40,8 @@ struct Watch { no: u32, user: String, name: String }
 /// How a job ended, for its owner.
 pub struct Ended { pub user: String, pub name: String, pub ok: bool, pub how: String }
 
-struct Post { seq: u32, kind: u32, text: String, doc: Vec<u8> }
+/// `long`: how long the document is that is held for it.
+struct Post { seq: u32, kind: u32, text: String, doc: Vec<u8>, long: Option<u32> }
 
 /// The lock rule: `PORT` is a leaf (docs/KERNEL-INVARIANTS.md §1). `poll` copies what it needs, lets go, calls
 /// `proc` (which takes the scheduler lock), and stores the result only if the same daemon is still there.
@@ -54,9 +59,14 @@ struct Port {
     status: String,
     watch: Vec<Watch>,
     ended: Vec<Ended>,
+    /// The files of long documents, with the numbers of their jobs, and those no longer needed (`take_loose`).
+    long: Vec<(u32, vfs::Held)>,
+    loose: Vec<vfs::Held>,
+    /// The last part brought.
+    got: u32,
 }
 
-static PORT: crate::klock::Mutex<Port> = crate::klock::Mutex::new(Port { pid: 0, life: 0, ctl: 0, buf: 0, next: 0, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new(), watch: Vec::new(), ended: Vec::new() });
+static PORT: crate::klock::Mutex<Port> = crate::klock::Mutex::new(Port { pid: 0, life: 0, ctl: 0, buf: 0, next: 0, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new(), watch: Vec::new(), ended: Vec::new(), long: Vec::new(), loose: Vec::new(), got: 0 });
 /// A `printd` initd started that the main loop has not taken over yet (0: none).
 static PENDING: AtomicU32 = AtomicU32::new(0);
 
@@ -120,12 +130,12 @@ fn handshake(pid: u32) -> Result<(u64, u64), String> {
 }
 
 /// Queues a request for `printd`; answers its number (for a print, the job number).
-pub fn post(kind: u32, text: String, doc: Vec<u8>) -> Result<u32, String> {
+pub fn post(kind: u32, text: String, doc: Document) -> Result<u32, String> {
     let mut p = PORT.lock();
-    if p.pid == 0 { return Err(String::from("the print service (printd) is not running")); }
-    if doc.len() as u64 > ipc::BUF_BYTES { return Err(format!("the document is larger than {} MiB", ipc::BUF_BYTES >> 20)); }
-    if text.len() > ipc::POST_TEXT { return Err(String::from("the printer address or name is too long")); }
-    if p.outbox.len() >= OUTBOX_MAX { return Err(String::from("the print service is busy; try again in a moment")); }
+    if let Some(why) = p.refuses(&text, &doc) {
+        if let Document::Held(h) = doc { p.loose.push(h); }
+        return Err(why);
+    }
     p.next = p.next.wrapping_add(1).max(1);
     let seq = p.next;
     if kind == ipc::POST_PRINT && p.watch.len() < WATCH_MAX {
@@ -133,11 +143,58 @@ pub fn post(kind: u32, text: String, doc: Vec<u8>) -> Result<u32, String> {
         let (name, user) = (l.next().unwrap_or("").into(), l.next().unwrap_or("").into());
         p.watch.push(Watch { no: seq, user, name });
     }
-    p.outbox.push_back(Post { seq, kind, text, doc });
+    let (doc, long) = match doc {
+        Document::Whole(d) => (d, None),
+        Document::Held(h) => { let n = h.size as u32; p.long.push((seq, h)); (Vec::new(), Some(n)) }
+    };
+    p.outbox.push_back(Post { seq, kind, text, doc, long });
     Ok(seq)
 }
 
+/// The files that are not needed any more: whoever has the disks gives them back.
+pub fn take_loose() -> Vec<vfs::Held> { core::mem::take(&mut PORT.lock().loose) }
+
+/// Brings the part of a long document that `printd` wants, if it wants one. `read`: so many bytes of a file, from a place on.
+pub fn supply(read: impl FnOnce(&vfs::Held, u64, usize) -> Option<Vec<u8>>) {
+    let (pid, life, ctl, got) = { let p = PORT.lock(); (p.pid, p.life, p.ctl, p.got) };
+    if pid == 0 { return; }
+    let Some(seq) = get32(pid, ctl, offset_of!(ipc::Ctl, want_seq)).filter(|&s| s != got) else { return };
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let part = (|| {
+        let (job, len) = (get32(pid, ctl, offset_of!(ipc::Ctl, want_job))?, get32(pid, ctl, offset_of!(ipc::Ctl, want_len))? as usize);
+        let (at, addr) = (get64(pid, ctl, offset_of!(ipc::Ctl, want_at))?, get64(pid, ctl, offset_of!(ipc::Ctl, want_addr))?);
+        // (Taken out while it is read, which takes other locks.)
+        let one = { let mut p = PORT.lock(); let i = p.long.iter().position(|l| l.0 == job)?; p.long.swap_remove(i) };
+        let r = read(&one.1, at, len.min(ipc::PART_BYTES));
+        PORT.lock().long.push(one);
+        r.filter(|d| d.len() == len && proc::poke(pid, addr, d))
+    })();
+    let _ = put32(pid, ctl, offset_of!(ipc::Ctl, got_bad), part.is_none() as u32);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let _ = put32(pid, ctl, offset_of!(ipc::Ctl, got_seq), seq);
+    if let Some(mut p) = Some(PORT.lock()).filter(|p| p.pid == pid && p.life == life) { p.got = seq; }
+    let _ = proc::kernel_send(pid, &[ipc::MSG_PART]);
+}
+
 impl Port {
+    /// Why a request cannot be taken.
+    fn refuses(&self, text: &str, doc: &Document) -> Option<String> {
+        if self.pid == 0 { return Some(String::from("the print service (printd) is not running")); }
+        let (len, most) = match doc { Document::Whole(d) => (d.len() as u64, ipc::BUF_BYTES), Document::Held(h) => (h.size, ipc::LONG_BYTES) };
+        if len > most { return Some(format!("the document is larger than {} MiB", most >> 20)); }
+        if text.len() > ipc::POST_TEXT { return Some(String::from("the printer address or name is too long")); }
+        if self.outbox.len() >= OUTBOX_MAX { return Some(String::from("the print service is busy; try again in a moment")); }
+        if matches!(doc, Document::Held(_)) && self.long.len() >= ipc::LONG_JOBS { return Some(String::from("too many long documents are waiting; try again when some have been printed")); }
+        None
+    }
+
+    /// The port without a daemon. What it held is given back.
+    fn empty(&mut self) -> Port {
+        let mut loose = core::mem::take(&mut self.loose);
+        loose.extend(core::mem::take(&mut self.long).into_iter().map(|l| l.1));
+        Port { pid: 0, life: self.life, ctl: 0, buf: 0, next: self.next, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new(), watch: Vec::new(), ended: core::mem::take(&mut self.ended), long: Vec::new(), loose, got: 0 }
+    }
+
     /// Moves the jobs the status shows as over from `watch` to `ended`.
     fn settle(&mut self) {
         let Port { watch, ended, status, .. } = self;
@@ -175,9 +232,7 @@ pub fn poll() {
             Ok((ctl, buf)) => {
                 {
                     let mut p = PORT.lock();
-                    let (next, life) = (p.next, p.life + 1);
-                    let ended = core::mem::take(&mut p.ended);
-                    *p = Port { pid: pending, life, ctl, buf, next, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new(), watch: Vec::new(), ended };
+                    *p = Port { pid: pending, life: p.life + 1, ctl, buf, ..p.empty() };
                 }
                 serial::write_line(&format!("[ ok ] print: printd (pid {}, uid {}, console/memory/messages/network only) started by initd; network printers can be used", pending, PRINT_UID));
             }
@@ -194,11 +249,10 @@ pub fn poll() {
     if !proc::alive(pid) {
         let Some(mut p) = same() else { return };
         let dropped = p.outbox.len();
-        let next = p.next;
         // The queue went with it: each job not finished did not print.
-        let mut ended = core::mem::take(&mut p.ended);
-        ended.extend(core::mem::take(&mut p.watch).into_iter().map(|w| Ended { user: w.user, name: w.name, ok: false, how: String::from("the print service stopped") }));
-        *p = Port { pid: 0, life, ctl: 0, buf: 0, next, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new(), watch: Vec::new(), ended };
+        let lost = core::mem::take(&mut p.watch).into_iter().map(|w| Ended { user: w.user, name: w.name, ok: false, how: String::from("the print service stopped") });
+        p.ended.extend(lost);
+        *p = p.empty();
         drop(p);
         serial::write_line(&format!("[warn] print: printd (pid {}) ended; its queue is lost, {} request(s) here dropped; initd decides whether it starts again", pid, dropped));
         return;
@@ -206,11 +260,19 @@ pub fn poll() {
     for l in proc::take_lines(pid) { serial::write_line(&l); }
     let taken = get32(pid, ctl, offset_of!(ipc::Ctl, taken_seq)).unwrap_or(u32::MAX);
     if taken == written {
+        // It has all requests that left here: the files of jobs that are not in its list are not needed any more.
+        let jobs = offset_of!(ipc::Ctl, long_jobs);
+        let has: [Option<u32>; ipc::LONG_JOBS] = core::array::from_fn(|i| get32(pid, ctl, jobs + 4 * i));
+        if let Some(mut p) = same().filter(|p| !p.long.is_empty() && has.iter().all(|j| j.is_some())) {
+            let Port { long, loose, outbox, .. } = &mut *p;
+            loose.extend(long.extract_if(.., |l| !has.contains(&Some(l.0)) && !outbox.iter().any(|o| o.seq == l.0)).map(|l| l.1));
+        }
         let post = same().and_then(|mut p| p.outbox.pop_front());
         if let Some(post) = post {
             let ok = (post.doc.is_empty() || proc::poke(pid, buf, &post.doc))
                 && put32(pid, ctl, offset_of!(ipc::Ctl, post_kind), post.kind)
-                && put32(pid, ctl, offset_of!(ipc::Ctl, post_len), post.doc.len() as u32)
+                && put32(pid, ctl, offset_of!(ipc::Ctl, post_len), post.long.unwrap_or(post.doc.len() as u32))
+                && put32(pid, ctl, offset_of!(ipc::Ctl, post_long), post.long.is_some() as u32)
                 && put32(pid, ctl, offset_of!(ipc::Ctl, post_text_len), post.text.len() as u32)
                 && proc::poke(pid, ctl + offset_of!(ipc::Ctl, post_text) as u64, post.text.as_bytes());
             core::sync::atomic::fence(Ordering::SeqCst);
