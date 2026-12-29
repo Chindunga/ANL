@@ -4851,6 +4851,7 @@ def usb_smoke():
             if re.search(r"wm: moved Files", log()[n:]): failures.append("usb: a second mouse's movement let go of the first one's button")
             q.mon(f"mouse_set {mice[0]}", 0.4)
             q.mon("mouse_button 0", 0.4); require(r"wm: moved Files to ", n)
+            n = q.mark(); q.mon("sendkey alt-tab", 0.4); require(r"wm: focus Terminal", n)
         for gone, seen in [("hp16-2", "16.2"), ("hp15", "15"), ("hp5", "5"), ("hp1-4", "1.4"), ("hp6", "6"), ("hp1-5", "1.5")]:
             n = q.mark(); q.mon(f"device_del {gone}", 0.5)
             require(rf"usb: hot plug: device removed from port {re.escape(seen)}\n", n, 30)
