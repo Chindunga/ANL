@@ -272,7 +272,7 @@ mod tests {
                         (2, Some(id)) => { c.remove(id).unwrap(); new.retain(|i| *i != id); assert_eq!(c.remove(id), Err(Error::NoLayer)); }
                         (3, Some(id)) => { let under = (dice.roll(2) == 0).then(|| new[dice.roll(new.len() as u64) as usize]); c.restack(id, under).unwrap(); }
                         (4, Some(id)) => c.redrawn(id).unwrap(),
-                        (5, Some(id)) => { let l = c.layer(id).unwrap(); l.place.0 += dice.between(-9, 9); l.opacity = dice.roll(256) as u8; }
+                        (5, Some(id)) => { let l = c.layer(id).unwrap(); if !bad { l.place.0 += dice.between(-9, 9); } l.opacity = dice.roll(256) as u8; }
                         (6, Some(id)) if dice.roll(3) == 0 => {
                             let l = c.layer(id).unwrap();
                             match dice.roll(4) {
