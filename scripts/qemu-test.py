@@ -9009,7 +9009,11 @@ def apps_smoke():
         first = ""
         for app in (calculator, archive, clocks, notices, languages, windows):
             try: app()
-            except RuntimeError as e: failures.append(f"{app.__name__}: {e}"); q.shot(f"app-{app.__name__}-stuck"); print("FAILED", failures[-1])
+            except RuntimeError as e:
+                failures.append(f"{app.__name__}: {e}"); q.shot(f"app-{app.__name__}-stuck"); print("FAILED", failures[-1])
+                # (What the guest said last, but for the frames: enough to see why without its whole log.)
+                said = [l for l in log().splitlines() if not re.match(r"frame: |damage: |compose: |desktopd: |\[ ok \] desktop: ", l)]
+                print("\n".join("  guest: " + l[:200] for l in said[-25:]))
         if re.search(r"(?:auckland|Letters/|outside)", "\n".join(l for l in (first + log()).splitlines() if l.startswith("proc: "))): failures.append("apps: a name or what was typed is in an app's log lines")
     finally:
         q.quit()
