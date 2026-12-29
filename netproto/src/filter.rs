@@ -152,10 +152,10 @@ fn in_net(a: &Addr, (n, len): (Addr, u8)) -> bool {
     as_v4(a).is_some() == as_v4(&n).is_some() && u128::from_be_bytes(*a) & mask == u128::from_be_bytes(n) & mask
 }
 
-fn be16(b: &[u8], at: usize) -> Option<u16> { Some(u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?])) }
+pub(crate) fn be16(b: &[u8], at: usize) -> Option<u16> { Some(u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?])) }
 
 /// Protocol, addresses and ports of an IPv4 header and what follows it, as far as `ip` holds them.
-fn ipv4(ip: &[u8]) -> Option<(Proto, Addr, Addr, usize, bool)> {
+pub(crate) fn ipv4(ip: &[u8]) -> Option<(Proto, Addr, Addr, usize, bool)> {
     if ip.len() < 20 || ip[0] >> 4 != 4 { return None; }
     let ihl = ((ip[0] & 0xF) as usize) * 4;
     if ihl < 20 || ip.len() < ihl { return None; }
@@ -167,7 +167,7 @@ fn ipv4(ip: &[u8]) -> Option<(Proto, Addr, Addr, usize, bool)> {
 /// The same for an IPv6 header: extension headers (hop-by-hop, routing, destination options, fragment; eight at
 /// most) are skipped. `first` is false for a fragment other than the first, and for a header chain the frame
 /// does not hold (no transport header to judge by).
-fn ipv6(ip: &[u8]) -> Option<(Proto, Addr, Addr, usize, bool)> {
+pub(crate) fn ipv6(ip: &[u8]) -> Option<(Proto, Addr, Addr, usize, bool)> {
     if ip.len() < 40 || ip[0] >> 4 != 6 { return None; }
     let mut src = [0u8; 16]; src.copy_from_slice(&ip[8..24]);
     let mut dst = [0u8; 16]; dst.copy_from_slice(&ip[24..40]);

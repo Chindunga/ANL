@@ -63,7 +63,8 @@ or ran out of memory.
 The `aml` target came a day later. Its first run stopped at once on finding 15; with the new interpreter, 395,000 runs
 in 2 minutes and 120,000 with overflow checks in 4 were clean.
 
-The `stack` target followed: 1,754,788 runs in 15 minutes, 3,147 edges, no finding in smoltcp 0.12.
+The `stack` target followed: 1,754,788 runs in 15 minutes, 3,147 edges, no finding in smoltcp 0.12. CI found the
+first on 2026-12-29 (34).
 
 The last five came on 2026-12-25, with the findings 16 to 19. After the fixes each ran for 7 minutes
 without a finding: `usbbus` 192,415 runs and 4,033 edges, `power` 4,585 and 4,175, `hevc` 63,510 and 15,597, `aac`
@@ -166,9 +167,9 @@ Checked by reading the code:
 | 29 | `kernel/src/udrv.rs` (`recover_blk`), `kernel/src/proc.rs` (`collect`) | A disk driver that hung was ended inside the disk request, and what became of its device was not passed on. | Its memory was free for other programs at once, also when the IOMMU had not confirmed that the disk controller was cut off. The controller could write into it | Fixed: the memory waits for the confirmation like any other driver's, and so does the next driver (QEMU `faults`) |
 | 30 | `kernel/src/main.rs`, `kernel/src/hw.rs` | Devices the firmware had started kept their access to memory until the drivers were set up, while the kernel used that memory already. | A disk or network card still at work for the firmware could write into the kernel's memory. Not seen in a test | Fixed: bus mastering is turned off and read back right after boot services end (all QEMU suites check that this comes first) |
 | 31 | `aush/src/jobs.rs`, `vfs/src/backup.rs` (labels) | A folder was checked for labels by its own label only when it went to a disk that keeps none, and backups did not hold labels. Found while copies were taken apart into steps. | A file with a label deeper in a folder lost it by a move to such a disk, and by a backup and its restoring. `backup show` gave names in folders above the asker's clearance | Fixed: every item is checked on the way and a move is refused before it begins; backups hold labels, and `backup show` and restoring go by them |
-
 | 32 | `vfs/src/lib.rs`, `vfs/src/copying.rs`, `kernel/src/ufs.rs` | Foreign directory entries were accepted as paths, including navigation components. Tree operations had no common depth or work bound. | A hostile parser could redirect a recursive operation outside its partition or exhaust the kernel on a fabricated directory chain. | Require exact safe leaf names; reject malformed enumerations; join children without path normalization; bound iterative traversal, copying and removal. Host regressions exercise hostile names and depth limits. |
 | 33 | `abi/fsipc.rs`, `kernel/src/ufs.rs` | A compromised filesystem daemon could ask for write I/O during a read, issue zero-length transfers or supply arbitrary multipart response extents. | Unnecessary disk mutation and kernel resource exhaustion were possible within the daemon's partition. | Authorize writes by operation, bound and validate sector ranges, charge discards by sector count, reject malformed sequences and require exact bounded response chunks. |
+| 34 | `netproto/src/tcp.rs`, `userland/src/bin/netd.rs` | smoltcp takes any segment size a peer asks for, down to one byte (as Linux did until CVE-2019-11479), and TCP headers put together from fragments. Found by the `stack` fuzzer: the stack was still sending after 200 rounds. | A peer could have what a server or a program sends go out as one packet for each byte. A SYN in fragments could get to the stack without the size being seen | Fixed: segments are at least 48 bytes, and TCP headers in fragments, or fragments that lie on a header, are dropped before the stack. Tested in `netproto` and by the fuzzer, which now knows how many rounds what waits may take |
 
 Since this review, more of these code paths left ring 0. A failure in the FAT, exFAT, ext, NTFS, ISO 9660 or
 APFS parsers (as in finding 2) now ends that volume's `fsd` process, smoltcp runs in `netd`, and JPEG decoding

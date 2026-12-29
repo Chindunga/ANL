@@ -170,6 +170,8 @@ impl Rings {
 }
 
 struct Phy<'a>(&'a mut Rings);
+/// A frame for the stack: False if it is not to have it (`netproto::tcp`).
+fn fit(f: &mut [u8]) -> bool { !matches!(f.get(12..14), Some([8, 0] | [0x86, 0xDD])) || netproto::tcp::fit(&mut f[14..]) }
 struct Rx(Vec<u8>);
 struct Tx<'a>(&'a mut Rings);
 impl phy::RxToken for Rx {
@@ -188,20 +190,20 @@ impl phy::Device for Phy<'_> {
     type TxToken<'b> = Tx<'b> where Self: 'b;
     fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> {
         loop {
-            let (p, flag) = self.0.recv()?;
+            let (mut p, flag) = self.0.recv()?;
             match flag {
                 // Off the radio, decrypted, and admitted by the firewall.
-                ipc::SLOT_ADMITTED => return Some((Rx(p), Tx(&mut *self.0))),
+                ipc::SLOT_ADMITTED => if fit(&mut p) { return Some((Rx(p), Tx(&mut *self.0))) },
                 // Let out by the firewall: encrypt and send over the radio.
                 ipc::SLOT_RELEASED => self.0.air_send(&p),
                 // Inside the VPN tunnel: taken from here by `vpn_step`.
                 ipc::SLOT_TUN_ADMITTED | ipc::SLOT_TUN_RELEASED if p.len() > 14 => {
                     let q = if flag == ipc::SLOT_TUN_ADMITTED { &mut self.0.tun_in } else { &mut self.0.tun_out };
-                    if q.len() < TUN_QUEUE { q.push_back(p[14..].to_vec()); }
+                    if q.len() < TUN_QUEUE && (flag == ipc::SLOT_TUN_RELEASED || netproto::tcp::fit(&mut p[14..])) { q.push_back(p[14..].to_vec()); }
                 }
                 ipc::SLOT_WIRE if p[12..14] == ipc::ETH_AIR.to_be_bytes() => self.0.air_in(&p),
                 // While joined to a network the interface follows the radio, not the wire.
-                ipc::SLOT_WIRE if !self.0.on_air() => return Some((Rx(p), Tx(&mut *self.0))),
+                ipc::SLOT_WIRE if !self.0.on_air() => if fit(&mut p) { return Some((Rx(p), Tx(&mut *self.0))) },
                 _ => {}
             }
         }

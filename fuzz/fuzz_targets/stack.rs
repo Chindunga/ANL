@@ -96,7 +96,11 @@ impl Stack {
         s
     }
 
-    fn arrive(&mut self, f: Vec<u8>) { self.wire.rx.push_back(f); self.poll(); }
+    /// A frame comes in, past what netd looks at first.
+    fn arrive(&mut self, mut f: Vec<u8>) {
+        if !matches!(f.get(12..14), Some([8, 0] | [0x86, 0xDD])) || netproto::tcp::fit(&mut f[14..]) { self.wire.rx.push_back(f); }
+        self.poll();
+    }
 
     /// Lets the stack work once; how many frames it sent.
     fn poll(&mut self) -> usize {
@@ -209,6 +213,8 @@ impl Stack {
 fuzz_target!(|data: &[u8]| {
     let (mut s, mut b) = (Stack::new(), data);
     for _ in 0..512 { if s.step(&mut b).is_none() { break; } }
-    // Whatever happened, the stack comes to rest: nothing arrives and no time passes, so it stops sending.
-    assert!((0..200).any(|_| s.poll() == 0), "it never stops sending");
+    // Whatever happened, the stack comes to rest: nothing arrives and no time passes, so it stops sending. It sends one packet
+    // of a connection at a time, with at least the smallest segment in it, until all that waits is sent.
+    let most = s.tcp.map(|t| s.set.get::<tcp::Socket>(t).send_queue().div_ceil(usize::from(netproto::tcp::MSS_MIN))).iter().sum::<usize>() + 100;
+    assert!((0..most).any(|_| s.poll() == 0), "it never stops sending");
 });

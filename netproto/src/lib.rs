@@ -10,6 +10,7 @@ pub mod mdns;
 pub mod http;
 pub mod ndp;
 pub mod ntp;
+pub mod tcp;
 #[cfg(any(test, feature = "chain"))]
 pub mod chain;
 #[cfg(any(test, feature = "rsa"))]

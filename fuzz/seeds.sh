@@ -323,6 +323,9 @@ serve = seg(0, 2) + seg(0, 0x10) + seg(0, 0x18, 33) + bytes([10, 1, 9, 8]) + seg
 call = seg(1, 0x12) + bytes([0x8C, 3, 0x89, 60]) + seg(1, 0x10) + seg(1, 0x18, 60, 40) + seg(1, 0x18, 60, 0x9C) + bytes([0x8A, 9]) + wait + seg(1, 0x11) + bytes([0x8B]) + wait
 open(os.path.join(st, "serve"), "wb").write(serve + wait * 3 + serve)
 open(os.path.join(st, "call"), "wb").write(call)
+# A peer that takes segments of 100 bytes and, as it says, of one.
+for size in (100, 1):
+    open(os.path.join(st, f"small-{size}"), "wb").write(bytes([2, 2, 0, 0, 0xFF, 1, 0, 2, 4]) + struct.pack(">H", size) + seg(0, 0x10) + bytes([9, 0xFF, 9, 0xFF]) + seg(0, 0x10))
 open(os.path.join(st, "frames"), "wb").write(bytes([13, 200]) + raw(sa) + raw(udp) + raw(icmp) + raw(ra6) + wait * 4 + b"\x0e" + struct.pack("<H", 4) + b"abcd")
 PY
 ls $C/* | wc -l
