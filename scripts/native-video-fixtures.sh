@@ -25,8 +25,17 @@ if [[ "${REFERENCES:-0}" == 1 ]]; then
     "${ff[@]}" -f lavfi -i "$source_video" -frames:v 18 -pix_fmt yuv420p \
         -c:v libx265 -x265-params 'pools=none:frame-threads=1:log-level=error:keyint=9:min-keyint=9:scenecut=0:open-gop=1:bframes=2:b-adapt=0' \
         -tag:v hvc1 "$out/open-gop.mp4"
-    "${ff[@]}" -f lavfi -i "$source_video" -frames:v 18 -pix_fmt yuv420p \
-        -vf 'setpts=PTS+floor(N/3)' -fps_mode vfr -c:v libx264 -threads:v 1 -bf 0 "$out/vfr.mp4"
+    # A lookahead frame gives the last wanted VFR packet an explicit 50 ms
+    # duration even on FFmpeg versions that mux the terminal packet with zero
+    # duration. Keep precisely the first 18 samples; the last lookahead
+    # timestamp is 1.15 s, not the next ordinary 1.20 s VFR timestamp.
+    vfr_source=$(mktemp "$out/.vfr-source.XXXXXX.mp4")
+    trap 'rm -f "$vfr_source"' EXIT
+    "${ff[@]}" -f lavfi -i "$source_video" -frames:v 19 -pix_fmt yuv420p \
+        -vf 'setpts=PTS+floor(N/3)-eq(N\,18)' -fps_mode vfr -c:v libx264 -threads:v 1 -bf 0 "$vfr_source"
+    "${ff[@]}" -i "$vfr_source" -map 0:v:0 -frames:v 18 -c copy "$out/vfr.mp4"
+    rm -f "$vfr_source"
+    trap - EXIT
     for clip in avc hevc main10 open-gop vfr; do
         pix=yuv420p
         [[ "$clip" != main10 ]] || pix=yuv420p10le

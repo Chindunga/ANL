@@ -478,6 +478,30 @@ fresh GPT/FAT32 test images via `make_nvme_fixture`.
   Window entry and dock relocation share a finite critically damped settling
   curve, with existing animation, reduced-motion and power gates intact.
 
+### Checkpoint verification
+
+- 443 graphics/AppKit host tests, two GPU queue protocol tests, targeted
+  Clippy, the ring-3 GPU release build and the compile-only hardened UEFI
+  kernel check passed on the pinned nightly. Host rendering previews were
+  inspected for the running-window indicators and circular profile.
+- A local AddressSanitizer SPIR-V campaign completed 2,050,706 inputs with
+  zero findings. LeakSanitizer could not run under this environment's
+  process-tracing restrictions, so leak detection was disabled on the
+  successful rerun; the GitHub campaign retains its normal sanitizer policy.
+- Full-workspace testing exposed a host fixture issue on FFmpeg 7.1:
+  the 18th VFR MP4 packet is assigned zero duration, which the checked MP4
+  sample table correctly rejects. The fixture now encodes a lookahead frame
+  50 ms after the last required frame, then remuxes exactly the first 18;
+  it preserves their intended timestamps, dimensions and tested duration.
+  No production media-validation checks were relaxed.
+- [Host checks for the graphics commit](https://github.com/Chindunga/ANL/actions/runs/52577348259),
+  [fuzzing](https://github.com/Chindunga/ANL/actions/runs/52577348165), and
+  [QEMU smoke](https://github.com/Chindunga/ANL/actions/runs/52577348122)
+  are independently tracked. QEMU uses the existing queued-run policy;
+  the newer code is not marked runtime-verified until it boots and passes.
+  Neither a virgl boot self-test nor successful SPIR-V framing certifies
+  Vulkan or physical-GPU acceleration.
+
 ### Vulkan compatibility programme (acceptance gates)
 
 Full Vulkan support is an explicit goal, not the current feature level.
