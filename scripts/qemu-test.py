@@ -2140,9 +2140,9 @@ def keyboards(q, tag, key, require):
     keys(("d", "ret")); require(r"cmd: [^\n]*say AB1cd", n)
     # The layouts are there before anybody has signed in, and the person's come back.
     n = q.mark(); q.run("away"); require(r"frame: [^\n]*locked=true", n)
-    key("meta_l-shift-spc", r"keyboard: he,us")
-    key("caps_lock", r"keyboard: caps lock on"); time.sleep(0.5); q.shot(tag + "-sign-in-keys")
-    key("caps_lock", r"keyboard: caps lock off")
+    for chord, says in (("meta_l-shift-spc", "he,us"), ("caps_lock", "caps lock on"), ("caps_lock", "caps lock off")):
+        k = q.mark(); q.mon(f"sendkey {chord} 160", 0.40); require("keyboard: " + says, k); require(r"frame: [^\n]*locked=true", k)
+        if says == "caps lock on": time.sleep(0.5); q.shot(tag + "-sign-in-keys")
     signin(q)
     require(r"keyboard: layout us,he", n)
     q.run("keyboard", r"out: [^\n]*\* us "); q.run("keyboard us", r"keyboard: layout us\b(?!,)")
@@ -4178,7 +4178,7 @@ def backup_smoke():
         return m
     disk = "target/backup-root.img"
     with open(disk, "wb") as image:
-        image.truncate(64 * 1024 * 1024)
+        image.truncate(96 * 1024 * 1024)
     dest = "target/backup-nvme.img"
     shutil.copy("target/nvme-fat.img", dest)
     # A film longer than what is read whole: it is copied and backed up in pieces.
