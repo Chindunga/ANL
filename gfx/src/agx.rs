@@ -5,6 +5,7 @@
 //! The licence's text: gfx/licenses/Apache-2.0.txt. Changed: the four parts are checked, not cut off.
 //! This module is not a Vulkan implementation or driver.
 pub mod buffers;
+pub mod work;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApiVersion(u32);
 impl ApiVersion {
@@ -78,7 +79,9 @@ impl Capabilities {
 #[derive(Debug, Default)]
 pub struct SoftwareQueue { timeline: sync::Timeline }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubmitError { SerialExhausted, InvalidTarget, InvalidRenderArea, ImageTarget(resources::Error), Buffer(buffers::Error), Timeline(sync::Error) }
+pub enum SubmitError { SerialExhausted, InvalidTarget, InvalidRenderArea, ImageTarget(resources::Error), Buffer(buffers::Error), Timeline(sync::Error),
+    /// The pass draws from images: only [`SoftwareQueue::submit_image_pass`] and [`work`] have them.
+    NoImages }
 
 fn validate_target(target: &crate::Canvas) -> Result<(), SubmitError> {
     let (l,t,r,b) = target.clip();
@@ -102,6 +105,7 @@ impl SoftwareQueue {
     }
     pub fn submit(&mut self, buffer: &commands::CommandBuffer, target: &mut crate::Canvas) -> Result<u64, SubmitError> {
         validate_target(target)?;
+        if buffer.textures().next().is_some() { return Err(SubmitError::NoImages); }
         let serial = self.timeline.reserve().map_err(|_| SubmitError::SerialExhausted)?;
         buffer.execute_software(target)?;
         self.timeline.complete_through(serial).map_err(SubmitError::Timeline)?;
@@ -127,49 +131,15 @@ impl SoftwareQueue {
     /// Execute one software pass into a tightly packed RGBA8 or BGRA8 image.
     /// The caller must transition the image to ColorAttachment before submission.
     pub fn submit_image_pass(&mut self, pass: &render::Pass, pool: &mut resources::ImagePool, handle: resources::ImageHandle) -> Result<u64, SubmitError> {
-        let (desc, pixels) = pool.color_attachment_mut(handle).map_err(SubmitError::ImageTarget)?;
-        let (_, _, right, bottom) = pass.bounds();
-        if right > desc.width as usize || bottom > desc.height as usize {
-            return Err(SubmitError::InvalidRenderArea);
-        }
-        let serial = self.timeline.reserve().map_err(|_| SubmitError::SerialExhausted)?;
-        pass.draw_image(desc, pixels);
-        self.timeline.complete_through(serial).map_err(SubmitError::Timeline)?;
-        Ok(serial)
+        check_pass(pass, pool, handle)?;
+        self.run(|| pass.draw_image(pool, handle))
     }
 
     /// Copy a rectangular image region one-to-one, replacing the destination
     /// pixels while preserving straight alpha. No scaling or filtering.
     pub fn blit_image(&mut self, pool: &mut resources::ImagePool, source: resources::ImageHandle, target: resources::ImageHandle, area: render::Area, dst: (usize, usize)) -> Result<u64, SubmitError> {
-        let views = pool.blit_views(source, target).map_err(SubmitError::ImageTarget)?;
-        let (l, t, r, b) = area.bounds();
-        let (width, height) = (r - l, b - t);
-        let (dx, dy) = dst;
-        let dx_end = dx.checked_add(width).ok_or(SubmitError::InvalidRenderArea)?;
-        let dy_end = dy.checked_add(height).ok_or(SubmitError::InvalidRenderArea)?;
-        if r > views.source_desc.width as usize || b > views.source_desc.height as usize
-            || dx_end > views.target_desc.width as usize || dy_end > views.target_desc.height as usize
-        {
-            return Err(SubmitError::InvalidRenderArea);
-        }
-        let serial = self.timeline.reserve().map_err(|_| SubmitError::SerialExhausted)?;
-        let src_stride = views.source_desc.width as usize * 4;
-        let dst_stride = views.target_desc.width as usize * 4;
-        let row_bytes = width * 4;
-        let swizzle = views.source_desc.format != views.target_desc.format;
-        for row in 0..height {
-            let from = (t + row) * src_stride + l * 4;
-            let to = (dy + row) * dst_stride + dx * 4;
-            let out = &mut views.target[to..to + row_bytes];
-            out.copy_from_slice(&views.source[from..from + row_bytes]);
-            if swizzle {
-                for pixel in out.chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
-                }
-            }
-        }
-        self.timeline.complete_through(serial).map_err(SubmitError::Timeline)?;
-        Ok(serial)
+        check_blit(pool, source, target, area, dst)?;
+        self.run(|| blit(pool, source, target, area, dst))
     }
     /// Nearest-neighbor texture sampling with optional straight-alpha blending.
     /// Source and destination rectangles must fit their respective images.
@@ -188,46 +158,51 @@ impl SoftwareQueue {
     /// Srgb assumes both source and destination RGB bytes use the sRGB transfer
     /// function; alpha remains linear. No profile conversion is performed.
     pub fn sample_image_with_options(&mut self, pool: &mut resources::ImagePool, source: resources::ImageHandle, target: resources::ImageHandle, src: render::Area, dst: render::Area, options: render::SamplingOptions) -> Result<u64, SubmitError> {
-        let render::SamplingOptions { blend, filter, color_space } = options;
-        let views = pool.blit_views(source, target).map_err(SubmitError::ImageTarget)?;
-        let (sl, st, sr, sb) = src.bounds();
-        let (dl, dt, dr, db) = dst.bounds();
-        if sr > views.source_desc.width as usize || sb > views.source_desc.height as usize
-            || dr > views.target_desc.width as usize || db > views.target_desc.height as usize {
-            return Err(SubmitError::InvalidRenderArea);
-        }
-        let (sw, sh) = ((sr - sl) as u64, (sb - st) as u64);
-        let (dw, dh) = ((dr - dl) as u64, (db - dt) as u64);
-        let serial = self.timeline.reserve().map_err(|_| SubmitError::SerialExhausted)?;
-        let src_stride = views.source_desc.width as usize * 4;
-        let dst_stride = views.target_desc.width as usize * 4;
-        let swizzle = views.source_desc.format != views.target_desc.format;
-        for y in dt..db {
-            // Pixel-center mapping, calculated in u128 to cover all u32 extents.
-            let sy = st + (((2 * (y - dt) as u128 + 1) * sh as u128) / (2 * dh as u128)) as usize;
-            for x in dl..dr {
-                let sx = sl + (((2 * (x - dl) as u128 + 1) * sw as u128) / (2 * dw as u128)) as usize;
-                let from = sy * src_stride + sx * 4;
-                let to = y * dst_stride + x * 4;
-                let mut pixel = match filter {
-                    render::Filter::Nearest => [views.source[from], views.source[from+1], views.source[from+2], views.source[from+3]],
-                    render::Filter::Linear => render::filtered_sample(views.source, src_stride, (sl, st, sr, sb), (x-dl, y-dt), (dw, dh), color_space),
-                };
-                if swizzle { pixel.swap(0, 2); }
-                let out = &mut views.target[to..to+4];
-                match blend {
-                    render::TextureBlend::Replace => out.copy_from_slice(&pixel),
-                    render::TextureBlend::SourceOver(opacity) => {
-                        let alpha = ((u32::from(pixel[3]) * u32::from(opacity) + 127) / 255) as u8;
-                        render::blend_pixel_space(out, [pixel[0], pixel[1], pixel[2]], alpha, color_space);
-                    }
-                }
-            }
-        }
-        self.timeline.complete_through(serial).map_err(SubmitError::Timeline)?;
-        Ok(serial)
+        check_sample(pool, source, target, src, dst)?;
+        self.run(|| sample(pool, source, target, src, dst, options))
     }
+}
 
+/// Whether `area` is inside an image.
+fn inside(area: render::Area, desc: ImageDesc) -> Result<(), SubmitError> {
+    let (_, _, r, b) = area.bounds();
+    if r > desc.width as usize || b > desc.height as usize { return Err(SubmitError::InvalidRenderArea); }
+    Ok(())
+}
+
+/// What [`SoftwareQueue::submit_image_pass`] asks of its images.
+fn check_pass(pass: &render::Pass, pool: &resources::ImagePool, target: resources::ImageHandle) -> Result<(), SubmitError> {
+    inside(pass.area(), pool.attachment(target).map_err(SubmitError::ImageTarget)?)?;
+    pass.commands().textures().try_for_each(|t| inside(t.src, pool.pair(t.image, target).map_err(SubmitError::ImageTarget)?.0))
+}
+
+fn check_blit(pool: &resources::ImagePool, source: resources::ImageHandle, target: resources::ImageHandle, area: render::Area, dst: (usize, usize)) -> Result<(), SubmitError> {
+    let (from, to) = pool.pair(source, target).map_err(SubmitError::ImageTarget)?;
+    let (l, t, r, b) = area.bounds();
+    inside(area, from)?;
+    inside(render::Area::new(dst.0, dst.1, r - l, b - t).map_err(|_| SubmitError::InvalidRenderArea)?, to)
+}
+
+fn check_sample(pool: &resources::ImagePool, source: resources::ImageHandle, target: resources::ImageHandle, src: render::Area, dst: render::Area) -> Result<(), SubmitError> {
+    let (from, to) = pool.pair(source, target).map_err(SubmitError::ImageTarget)?;
+    inside(src, from)?;
+    inside(dst, to)
+}
+
+/// After [`check_blit`]: one pixel for one, whatever its alpha.
+fn blit(pool: &mut resources::ImagePool, source: resources::ImageHandle, target: resources::ImageHandle, area: render::Area, dst: (usize, usize)) {
+    let ((l, t, r, b), (x, y)) = (area.bounds(), dst);
+    let Ok(views) = pool.blit_views(source, target) else { return };
+    let options = render::SamplingOptions { blend: render::TextureBlend::Replace, filter: render::Filter::Nearest, color_space: render::ColorSpace::Encoded };
+    let (w, h) = (r - l, b - t);
+    render::sample(views, area.bounds(), (x as i64, y as i64, w as u64, h as u64), (x, y, x + w, y + h), options);
+}
+
+/// After [`check_sample`].
+fn sample(pool: &mut resources::ImagePool, source: resources::ImageHandle, target: resources::ImageHandle, src: render::Area, dst: render::Area, options: render::SamplingOptions) {
+    let (l, t, r, b) = dst.bounds();
+    let Ok(views) = pool.blit_views(source, target) else { return };
+    render::sample(views, src.bounds(), (l as i64, t as i64, (r - l) as u64, (b - t) as u64), dst.bounds(), options);
 }
 
 #[cfg(test)]
@@ -275,6 +250,7 @@ mod queue_tests {
 /// Bounded, ordered software command recording. No hardware execution is implied.
 pub mod commands {
     use alloc::vec::Vec;
+    use super::{render::{Area, SamplingOptions}, resources::ImageHandle};
     use crate::canvas::{Canvas, Color};
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Command { Clear(Color), Rect { x: i32, y: i32, w: i32, h: i32, color: Color } }
@@ -284,20 +260,27 @@ pub mod commands {
     /// A rectangle in the target: left, top, right, bottom.
     type Clip = (i32, i32, i32, i32);
     #[derive(Clone, Copy)]
-    pub(super) struct Recorded { command: Command, opacity: u8, scissor: Option<Clip> }
+    pub(super) enum Draw { Solid(Command, u8), Texture(Texture) }
+    /// `src` of an image, over `dst` (x, y, width, height) of the target.
+    #[derive(Clone, Copy)]
+    pub(super) struct Texture { pub(super) image: ImageHandle, pub(super) src: Area, pub(super) dst: Clip, pub(super) options: SamplingOptions }
+    #[derive(Clone, Copy)]
+    pub(super) struct Recorded { pub(super) draw: Draw, scissor: Option<Clip> }
     impl Recorded {
-        /// What of the target's `(l, t, r, b)` this command may colour, and with what; None if nothing.
-        pub(super) fn within(&self, (l, t, r, b): (usize, usize, usize, usize)) -> Option<((usize, usize, usize, usize), Color, u8)> {
+        /// What of the target's `(l, t, r, b)` this draw may colour; None if nothing.
+        pub(super) fn within(&self, (l, t, r, b): (usize, usize, usize, usize)) -> Option<(usize, usize, usize, usize)> {
             let cut = |(l, t, r, b): (usize, usize, usize, usize), c: Clip| {
                 let at = |v: i32| v.max(0) as usize;
                 (l.max(at(c.0)), t.max(at(c.1)), r.min(at(c.2)), b.min(at(c.3)))
             };
-            let (area, color) = match self.command {
-                Command::Clear(color) => ((l, t, r, b), color),
-                Command::Rect { x, y, w, h, color } => (cut((l, t, r, b), (x, y, x + w, y + h)), color),
+            let all = (l, t, r, b);
+            let area = match self.draw {
+                Draw::Solid(_, 0) => return None,
+                Draw::Solid(Command::Clear(_), _) => all,
+                Draw::Solid(Command::Rect { x, y, w, h, .. }, _) | Draw::Texture(Texture { dst: (x, y, w, h), .. }) => cut(all, (x, y, x + w, y + h)),
             };
             let area = self.scissor.map_or(area, |s| cut(area, s));
-            (area.0 < area.2 && area.1 < area.3 && self.opacity > 0).then_some((area, color, self.opacity))
+            (area.0 < area.2 && area.1 < area.3).then_some(area)
         }
     }
     pub struct Encoder { commands: Vec<Recorded> }
@@ -305,17 +288,17 @@ pub mod commands {
     impl Encoder {
         pub fn new() -> Self { Self { commands: Vec::new() } }
         pub fn record(&mut self, c: Command) -> Result<(), Error> {
-            self.record_draw(c, u8::MAX, None)
+            self.record_draw(Draw::Solid(c, u8::MAX), None)
         }
-        pub(super) fn record_draw(&mut self, c: Command, opacity: u8, scissor: Option<Clip>) -> Result<(), Error> {
+        pub(super) fn record_draw(&mut self, draw: Draw, scissor: Option<Clip>) -> Result<(), Error> {
             if self.commands.len() >= MAX_COMMANDS { return Err(Error::Limit); }
-            if let Command::Rect { x, y, w, h, .. } = c {
+            if let Draw::Solid(Command::Rect { x, y, w, h, .. }, _) | Draw::Texture(Texture { dst: (x, y, w, h), .. }) = draw {
                 if w <= 0 || h <= 0 || x.checked_add(w).is_none() || y.checked_add(h).is_none() {
                     return Err(Error::InvalidRect);
                 }
             }
             self.commands.try_reserve(1).map_err(|_| Error::Allocation)?;
-            self.commands.push(Recorded { command: c, opacity, scissor });
+            self.commands.push(Recorded { draw, scissor });
             Ok(())
         }
         pub(super) fn len(&self) -> usize { self.commands.len() }
@@ -326,11 +309,17 @@ pub mod commands {
         pub fn len(&self) -> usize { self.commands.len() }
         pub fn is_empty(&self) -> bool { self.commands.is_empty() }
         pub(super) fn draws(&self) -> impl Iterator<Item = &Recorded> + '_ { self.commands.iter() }
+        pub(super) fn textures(&self) -> impl Iterator<Item = &Texture> + '_ {
+            self.commands.iter().filter_map(|c| if let Draw::Texture(t) = &c.draw { Some(t) } else { None })
+        }
 
+        /// Draws on a screen; one with texture draws is refused as a whole.
         pub fn execute_software(&self, target: &mut Canvas) -> Result<(), super::SubmitError> {
             super::validate_target(target)?;
+            if self.textures().next().is_some() { return Err(super::SubmitError::NoImages); }
             let all = (0, 0, target.w, target.h);
-            for ((l, t, r, b), color, opacity) in self.commands.iter().filter_map(|c| c.within(all)) {
+            for c in &self.commands {
+                let (Some((l, t, r, b)), Draw::Solid(Command::Clear(color) | Command::Rect { color, .. }, opacity)) = (c.within(all), c.draw) else { continue };
                 target.fill_rect(l as i32, t as i32, (r - l) as i32, (b - t) as i32, color, f32::from(opacity) / 255.0);
             }
             Ok(())
@@ -353,7 +342,7 @@ pub mod commands {
 /// Typed recording for a single software color pass on a Canvas or pool image.
 /// No presentation, shader, or hardware capabilities are implied.
 pub mod render {
-    use super::commands::{self, Command, CommandBuffer, Encoder};
+    use super::{commands::{self, Command, CommandBuffer, Draw, Encoder, Texture}, resources::{BlitViews, ImageHandle, ImagePool}, Format};
     use crate::canvas::Color;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -413,22 +402,35 @@ pub mod render {
             ColorSpace::Encoded => value as u8,
             ColorSpace::Srgb => {
                 let value = value.min(65535) as u16;
-                match SRGB_TO_LINEAR.binary_search(&value) {
-                    Ok(i) => i as u8,
-                    Err(i) => {
-                        if i == 0 { return 0; }
-                        if i == 256 { return 255; }
-                        if value - SRGB_TO_LINEAR[i-1] <= SRGB_TO_LINEAR[i] - value { (i-1) as u8 } else { i as u8 }
-                    }
-                }
+                let code = LINEAR_TO_SRGB[value as usize >> 4];
+                // The code whose light is nearer, the lower one when it lies in the middle.
+                if code < 255 && nearer_next(value, code as usize) { code + 1 } else { code }
             }
         }
     }
 
+    /// Whether the light is nearer to the next code's than to that of `code`; in the middle it is not.
+    const fn nearer_next(value: u16, code: usize) -> bool {
+        let (this, next) = (SRGB_TO_LINEAR[code], SRGB_TO_LINEAR[code + 1]);
+        value >= next || value > this && value - this > next - value
+    }
+
+    /// The sRGB code nearest to every sixteenth of linear light. Codes are 19 apart or more, so of the sixteen values from
+    /// there on some may be one code higher, none two.
+    const LINEAR_TO_SRGB: [u8; 4096] = {
+        let (mut table, mut i, mut code) = ([0u8; 4096], 0, 0usize);
+        while i < 4096 {
+            let value = (i as u16) << 4;
+            while code < 255 && nearer_next(value, code) { code += 1; }
+            table[i] = code as u8;
+            i += 1;
+        }
+        table
+    };
 
     // Fixed-point texel-center mapping with clamp-to-source-area edges.
     // The 16-bit fraction and u64 weights make interpolation deterministic.
-    fn axis_sample(index: usize, output: u64, input: usize) -> (usize, usize, u64) {
+    fn axis_sample(index: u64, output: u64, input: usize) -> (usize, usize, u64) {
         let center = (((2 * index as u128 + 1) * input as u128 * 32768) / output as u128) as i128 - 32768;
         let clamped = center.clamp(0, (input as i128 - 1) * 65536);
         let first = (clamped / 65536) as usize;
@@ -436,24 +438,33 @@ pub mod render {
     }
 
     #[cfg(test)]
-    pub(super) fn linear_sample(bytes: &[u8], stride: usize, bounds: (usize, usize, usize, usize), pos: (usize, usize), size: (u64, u64)) -> [u8; 4] {
+    pub(super) fn linear_sample(bytes: &[u8], stride: usize, bounds: (usize, usize, usize, usize), pos: (u64, u64), size: (u64, u64)) -> [u8; 4] {
         filtered_sample(bytes, stride, bounds, pos, size, ColorSpace::Encoded)
     }
 
-    pub(super) fn filtered_sample(bytes: &[u8], stride: usize, bounds: (usize, usize, usize, usize), pos: (usize, usize), size: (u64, u64), space: ColorSpace) -> [u8; 4] {
+    #[cfg(test)]
+    pub(super) fn filtered_sample(bytes: &[u8], stride: usize, bounds: (usize, usize, usize, usize), pos: (u64, u64), size: (u64, u64), space: ColorSpace) -> [u8; 4] {
         let (l,t,r,b) = bounds;
-        let (x0,x1,fx) = axis_sample(pos.0, size.0, r-l);
-        let (y0,y1,fy) = axis_sample(pos.1, size.1, b-t);
+        mixed(bytes, stride, (l, t), axis_sample(pos.0, size.0, r-l), axis_sample(pos.1, size.1, b-t), space)
+    }
+
+    /// Four pixels mixed: each axis has the first and the second one, and how much of the second, in 65536ths.
+    fn mixed(bytes: &[u8], stride: usize, (l, t): (usize, usize), (x0, x1, fx): (usize, usize, u64), (y0, y1, fy): (usize, usize, u64), space: ColorSpace) -> [u8; 4] {
         let one = 65536u64;
         let weights = [(one-fx)*(one-fy), fx*(one-fy), (one-fx)*fy, fx*fy];
         let points = [(x0,y0),(x1,y0),(x0,y1),(x1,y1)];
+        let four = points.map(|(x, y)| { let at = (t + y) * stride + (l + x) * 4; [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]] });
+        if four.iter().all(|p| p[3] == 255) {
+            // Nothing to divide by: the weights are 1 << 32 together.
+            let channel = |c: usize| encode_channel(((0..4).map(|i| decode_channel(four[i][c], space) * weights[i]).sum::<u64>() + (1 << 31)) >> 32, space);
+            return [channel(0), channel(1), channel(2), 255];
+        }
         let mut alpha = 0u64;
         let mut colors = [0u64;3];
-        for (i,(x,y)) in points.into_iter().enumerate() {
-            let offset = (t+y)*stride+(l+x)*4;
-            let aw = u64::from(bytes[offset+3])*weights[i];
+        for (p, weight) in four.iter().zip(weights) {
+            let aw = u64::from(p[3])*weight;
             alpha += aw;
-            for c in 0..3 { colors[c] += decode_channel(bytes[offset+c], space)*aw; }
+            for c in 0..3 { colors[c] += decode_channel(p[c], space)*aw; }
         }
         let a = ((alpha + (1u64<<31)) >> 32) as u8;
         if a == 0 { return [0;4]; }
@@ -470,6 +481,15 @@ pub mod render {
         if alpha == 0 { return; }
         if alpha == u8::MAX {
             pixel.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            return;
+        }
+        if pixel[3] == u8::MAX {
+            // On what is opaque the weights are 255 together, and it stays opaque.
+            let (src, dst) = (u32::from(alpha), 255 - u32::from(alpha));
+            match space {
+                ColorSpace::Encoded => for c in 0..3 { pixel[c] = ((u32::from(rgb[c]) * src + u32::from(pixel[c]) * dst + 127) / 255) as u8; },
+                ColorSpace::Srgb => for c in 0..3 { pixel[c] = encode_channel((decode_channel(rgb[c], space) * u64::from(src) + decode_channel(pixel[c], space) * u64::from(dst) + 127) / 255, space); },
+            }
             return;
         }
         let src = u32::from(alpha) * 255;
@@ -533,7 +553,14 @@ pub mod render {
         /// are (x, y, width, height) in the target.
         pub fn draw_rect(&mut self, pipeline: SolidPipeline, rect: (i32, i32, i32, i32), color: Color) -> Result<(), commands::Error> {
             let (x, y, w, h) = rect;
-            self.encoder.record_draw(Command::Rect { x, y, w, h, color }, pipeline.opacity, self.scissor)
+            self.encoder.record_draw(Draw::Solid(Command::Rect { x, y, w, h, color }, pipeline.opacity), self.scissor)
+        }
+
+        /// Draw `src` of an image over `dst` (x, y, width, height), which may reach out of the render area and the target:
+        /// what is seen of it is the same pixels as if it did not. The image must be in the pool of the pass's target when the
+        /// pass is submitted, in the state `ShaderRead`, and not be the target itself; else the whole pass is refused.
+        pub fn draw_texture(&mut self, image: ImageHandle, src: Area, dst: (i32, i32, i32, i32), options: SamplingOptions) -> Result<(), commands::Error> {
+            self.encoder.record_draw(Draw::Texture(Texture { image, src, dst, options }), self.scissor)
         }
 
         pub fn finish(self) -> Pass { Pass { area: self.area, buffer: self.encoder.finish() } }
@@ -541,19 +568,87 @@ pub mod render {
 
     impl Pass {
         pub(super) fn bounds(&self) -> (usize, usize, usize, usize) { self.area.bounds }
+        pub(super) fn area(&self) -> Area { self.area }
         pub(super) fn commands(&self) -> &CommandBuffer { &self.buffer }
 
-        // The queue has validated the area against the image descriptor. The
-        // pool allocates the complete tightly packed byte buffer at creation.
-        pub(super) fn draw_image(&self, desc: super::ImageDesc, bytes: &mut [u8]) {
-            let stride = desc.width as usize * 4;
-            for ((l, t, r, b), color, alpha) in self.buffer.draws().filter_map(|d| d.within(self.bounds())) {
+        /// Draws on an image of the pool, after `check_pass`.
+        pub(super) fn draw_image(&self, pool: &mut ImagePool, target: ImageHandle) {
+            for c in self.buffer.draws() {
+                let Some((l, t, r, b)) = c.within(self.bounds()) else { continue };
+                let (color, alpha) = match c.draw {
+                    Draw::Solid(Command::Clear(color) | Command::Rect { color, .. }, alpha) => (color, alpha),
+                    Draw::Texture(Texture { image, src, dst: (x, y, w, h), options }) => {
+                        let Ok(views) = pool.blit_views(image, target) else { continue };
+                        sample(views, src.bounds(), (x.into(), y.into(), w as u64, h as u64), (l, t, r, b), options);
+                        continue;
+                    }
+                };
+                let Ok((desc, bytes)) = pool.color_attachment_mut(target) else { return };
+                let stride = desc.width as usize * 4;
                 let mut rgb = [(color >> 16) as u8, (color >> 8) as u8, color as u8];
-                if desc.format == super::Format::Bgra8 { rgb.swap(0, 2); }
+                if desc.format == Format::Bgra8 { rgb.swap(0, 2); }
                 for row in t..b {
                     let offset = row * stride;
                     for pixel in bytes[offset + l * 4..offset + r * 4].chunks_exact_mut(4) {
                         blend_pixel(pixel, rgb, alpha);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draws `src` of one image over `dst` (x, y, width, height) of another, inside `clip`, which is inside `dst` and the
+    /// target. The checks are made before: this one has no errors.
+    pub(super) fn sample(views: BlitViews, src: (usize, usize, usize, usize), dst: (i64, i64, u64, u64), clip: (usize, usize, usize, usize), options: SamplingOptions) {
+        let SamplingOptions { blend, filter, color_space } = options;
+        let ((sl, st, sr, sb), (dl, dt, dw, dh), (l, t, r, b)) = (src, dst, clip);
+        let (sw, sh) = (sr - sl, sb - st);
+        let (from, to) = (views.source_desc.width as usize * 4, views.target_desc.width as usize * 4);
+        let swizzle = views.source_desc.format != views.target_desc.format;
+        // In the middle of a pixel of the target, in u128 for all sizes there are.
+        let near = |i: u64, size: usize, of: u64| (((2 * u128::from(i) + 1) * size as u128) / (2 * u128::from(of))) as usize;
+        let put = |out: &mut [u8], mut pixel: [u8; 4]| {
+            if swizzle { pixel.swap(0, 2); }
+            match blend {
+                TextureBlend::Replace => out.copy_from_slice(&pixel),
+                TextureBlend::SourceOver(opacity) => {
+                    let alpha = ((u32::from(pixel[3]) * u32::from(opacity) + 127) / 255) as u8;
+                    blend_pixel_space(out, [pixel[0], pixel[1], pixel[2]], alpha, color_space);
+                }
+            }
+        };
+        // Of the same size each pixel is one of the image, with either filter; but for the colours a wholly clear one hides,
+        // which `Linear` leaves out.
+        let same = sw as u64 == dw && sh as u64 == dh && (filter == Filter::Nearest || blend != TextureBlend::Replace);
+        if same {
+            for y in t..b {
+                let out = &mut views.target[y * to + l * 4..y * to + r * 4];
+                let at = (st + (y as i64 - dt) as usize) * from + (sl + (l as i64 - dl) as usize) * 4;
+                let line = &views.source[at..at + out.len()];
+                if blend == TextureBlend::Replace && !swizzle { out.copy_from_slice(line); continue; }
+                for (out, p) in out.chunks_exact_mut(4).zip(line.chunks_exact(4)) { put(out, [p[0], p[1], p[2], p[3]]); }
+            }
+            return;
+        }
+        // Which pixels a column mixes is found once for all rows, for as many columns at a time as there is room.
+        let mut columns = [(0, 0, 0); 64];
+        for l in (l..r).step_by(columns.len()) {
+            let n = columns.len().min(r - l);
+            for (i, c) in columns[..n].iter_mut().enumerate() {
+                let col = (l as i64 - dl) as u64 + i as u64;
+                *c = match filter { Filter::Nearest => (near(col, sw, dw), 0, 0), Filter::Linear => axis_sample(col, dw, sw) };
+            }
+            for y in t..b {
+                let row = (y as i64 - dt) as u64;
+                let out = views.target[y * to + l * 4..][..n * 4].chunks_exact_mut(4).zip(&columns);
+                match filter {
+                    Filter::Nearest => {
+                        let line = &views.source[(st + near(row, sh, dh)) * from + sl * 4..];
+                        for (out, c) in out { let at = c.0 * 4; put(out, [line[at], line[at + 1], line[at + 2], line[at + 3]]); }
+                    }
+                    Filter::Linear => {
+                        let rows = axis_sample(row, dh, sh);
+                        for (out, c) in out { put(out, mixed(views.source, from, (sl, st), *c, rows, color_space)); }
                     }
                 }
             }
@@ -684,6 +779,58 @@ pub mod render {
                 ]);
                 pool.barrier(source, ImageBarrier { before: ImageState::ShaderRead, after: ImageState::TransferSrc }).unwrap();
                 assert_eq!(pool.bytes(source).unwrap(), input);
+            }
+        }
+
+        /// The formulas as they are written down, for all cases: the shorter ways in the code must give the same.
+        mod plain {
+            use super::*;
+            pub fn encode(value: u64) -> u8 {
+                let value = value.min(65535) as u16;
+                match SRGB_TO_LINEAR.binary_search(&value) {
+                    Ok(i) => i as u8,
+                    Err(i) => if value - SRGB_TO_LINEAR[i - 1] <= SRGB_TO_LINEAR[i] - value { (i - 1) as u8 } else { i as u8 },
+                }
+            }
+            pub fn blend(pixel: [u8; 4], rgb: [u8; 3], alpha: u8, space: ColorSpace) -> [u8; 4] {
+                let (src, dst) = (u64::from(alpha) * 255, u64::from(pixel[3]) * (255 - u64::from(alpha)));
+                let weight = src + dst;
+                if alpha == 0 { return pixel; }
+                let c = |c: usize| encode_channel((decode_channel(rgb[c], space) * src + decode_channel(pixel[c], space) * dst + weight / 2) / weight, space);
+                [c(0), c(1), c(2), ((weight + 127) / 255) as u8]
+            }
+            pub fn mix(four: [[u8; 4]; 4], fx: u64, fy: u64, space: ColorSpace) -> [u8; 4] {
+                let one = 65536;
+                let part = [(one - fx) * (one - fy), fx * (one - fy), (one - fx) * fy, fx * fy];
+                let alpha: u64 = (0..4).map(|i| u64::from(four[i][3]) * part[i]).sum();
+                let a = ((alpha + (1 << 31)) >> 32) as u8;
+                if a == 0 { return [0; 4]; }
+                let c = |c: usize| encode_channel(((0..4).map(|i| decode_channel(four[i][c], space) * u64::from(four[i][3]) * part[i]).sum::<u64>() + alpha / 2) / alpha, space);
+                [c(0), c(1), c(2), a]
+            }
+        }
+
+        #[test]
+        fn the_shorter_formulas_give_the_same() {
+            for v in 0..=70_000 { assert_eq!(encode_channel(v, ColorSpace::Srgb), plain::encode(v), "{v}"); }
+            for space in [ColorSpace::Encoded, ColorSpace::Srgb] {
+                for alpha in 0..=255u8 { for s in 0..=255u8 { for d in (0..=255u8).step_by(3) {
+                    for a in [255, 254, 1, 0] {
+                        let mut p = [d, d.wrapping_mul(7), 255 - d, a];
+                        let (was, rgb) = (p, [s, 255 - s, s.wrapping_mul(5)]);
+                        blend_pixel_space(&mut p, rgb, alpha, space);
+                        if a != 0 || alpha != 0 { assert_eq!(p, plain::blend(was, rgb, alpha, space), "{was:?} {rgb:?} {alpha} {space:?}"); }
+                    }
+                } } }
+                let mut n = 0x2545_F491u32;
+                let mut next = || { n ^= n << 13; n ^= n >> 17; n ^= n << 5; n };
+                for k in 0..200_000 {
+                    let mut four = [[0; 4]; 4];
+                    for p in &mut four { *p = next().to_le_bytes(); if k % 2 == 0 || next() % 4 == 0 { p[3] = 255; } if next() % 9 == 0 { p[3] = 0; } }
+                    let at = |v: u32| match v % 5 { 0 => 0, 1 => 65535, _ => u64::from(v >> 16) };
+                    let (fx, fy) = (at(next()), at(next()));
+                    assert_eq!(mixed(four.as_flattened(), 8, (0, 0), (0, 1, fx), (0, 1, fy), space), plain::mix(four, fx, fy, space), "{four:?} {fx} {fy} {space:?}");
+                }
             }
         }
 
@@ -1090,6 +1237,32 @@ pub mod resources {
             if slot.generation != h.generation { return Err(Error::InvalidHandle); }
             slot.image.as_mut().ok_or(Error::InvalidHandle)
         }
+        /// An image to draw on.
+        pub(super) fn attachment(&self, h: ImageHandle) -> Result<ImageDesc, Error> { self.in_state(h, ImageState::ColorAttachment) }
+        pub(super) fn in_state(&self, h: ImageHandle, state: ImageState) -> Result<ImageDesc, Error> {
+            let image = self.image(h)?;
+            if image.state != state { return Err(Error::State(state::Error::StateMismatch)); }
+            Ok(image.desc)
+        }
+        /// An image to read from, and another one to draw on.
+        pub(super) fn pair(&self, source: ImageHandle, target: ImageHandle) -> Result<(ImageDesc, ImageDesc), Error> {
+            let states = (self.image(source)?.state, self.image(target)?.state);
+            if source.slot == target.slot { return Err(Error::AliasedImages); }
+            if states != (ImageState::ShaderRead, ImageState::ColorAttachment) { return Err(Error::State(state::Error::StateMismatch)); }
+            Ok((self.image(source)?.desc, self.image(target)?.desc))
+        }
+        /// The state of every image, by its slot, and back to those: for a trial of barriers. No image may be made or ended between.
+        pub(super) fn states(&self) -> Result<Vec<ImageState>, Error> {
+            let mut all = Vec::new();
+            all.try_reserve_exact(self.slots.len()).map_err(|_| Error::Allocation)?;
+            all.extend(self.slots.iter().map(|s| s.image.as_ref().map_or(ImageState::Undefined, |i| i.state)));
+            Ok(all)
+        }
+        pub(super) fn restore(&mut self, states: &[ImageState]) {
+            for (slot, &state) in self.slots.iter_mut().zip(states) { if let Some(i) = &mut slot.image { i.state = state; } }
+        }
+        #[cfg(test)]
+        pub(in crate::agx) fn all(&self) -> Vec<Option<(ImageState, Vec<u8>)>> { self.slots.iter().map(|s| s.image.as_ref().map(|i| (i.state, i.bytes.clone()))).collect() }
         pub(super) fn color_attachment_mut(&mut self, h: ImageHandle) -> Result<(ImageDesc, &mut [u8]), Error> {
             let image = self.image_mut(h)?;
             if image.state != ImageState::ColorAttachment { return Err(Error::State(state::Error::StateMismatch)); }
@@ -1101,12 +1274,7 @@ pub mod resources {
             Ok((image.desc, &mut image.bytes))
         }
         pub(super) fn blit_views(&mut self, source: ImageHandle, target: ImageHandle) -> Result<BlitViews<'_>, Error> {
-            let from_state = self.image(source)?.state;
-            let to_state = self.image(target)?.state;
-            if source.slot == target.slot { return Err(Error::AliasedImages); }
-            if from_state != ImageState::ShaderRead || to_state != ImageState::ColorAttachment {
-                return Err(Error::State(state::Error::StateMismatch));
-            }
+            self.pair(source, target)?;
             let (from, to) = if source.slot < target.slot {
                 let (left, right) = self.slots.split_at_mut(target.slot);
                 (&left[source.slot], &mut right[0])

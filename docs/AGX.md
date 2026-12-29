@@ -361,3 +361,23 @@ tests written/run, verification result, assumptions and remaining defects.
   when recorded, so the buffer may change or end afterwards. One that is not
   valid refuses the whole draw and leaves the pass as it was.
 - A refused copy or draw changes no pixel and takes no serial (tested).
+- **Texture draws in a pass.** `PassEncoder::draw_texture` draws a part of an
+  image over a rectangle of the target, in order with the pass's rectangles and
+  under the same scissor and render area. The rectangle may reach out of the
+  target: the pixels seen are those of the whole draw (tested against it). The
+  image is named by its handle and looked at when the pass is submitted: it must
+  be in the target's pool, in `ShaderRead`, and not be the target. A screen
+  (`Canvas`) has no images and refuses such a pass (`SubmitError::NoImages`).
+- **Recorded work** (`gfx/src/agx/work.rs`). A `Recorder` takes barriers, passes,
+  blits, samples and copies between images and buffers, up to 4096 steps;
+  `SoftwareQueue::submit_work` runs them as one submission. Every step is checked
+  first, in the states the steps before it leave the images in. Refused work
+  changes no pixel, byte or state and takes no serial, and the error names the
+  step. Work holds handles, not images: what was destroyed meanwhile refuses it.
+  60,000 random pieces of work are compared with the same steps done one by one.
+- **Speed.** One frame of 1280 by 800 on the build machine: copy 0.3 ms, half
+  clear over opaque 3.2 ms (was 6.3), the same in linear light 6.2 (20.6),
+  scaled up twice with the linear filter 8.0 (25.4), in linear light 10.5 (40.2).
+  The gain is from shorter ways for opaque pixels and a table for the way back
+  to sRGB. The full formulas are kept in the tests, which hold both to be equal:
+  all 65,536 light values, and blending and mixing in both colour spaces.

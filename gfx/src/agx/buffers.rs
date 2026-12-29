@@ -3,7 +3,7 @@
 //! What a buffer may be used for is said when it is made and checked at every use. Handles belong to one pool and end with
 //! the buffer, as those of images do. A mapping is a borrow of the pool: while it lives nothing else can touch the pool,
 //! so there is no "still mapped" to check when a buffer is used or destroyed.
-use super::{commands, render, resources::{ImageHandle, ImagePool}, SoftwareQueue, SubmitError};
+use super::{commands, render, resources::{ImageHandle, ImagePool}, state::ImageState, SoftwareQueue, SubmitError};
 use alloc::vec::Vec;
 
 /// Offsets and lengths are multiples of this many bytes.
@@ -108,6 +108,9 @@ impl BufferPool {
         Ok(BufferDesc { bytes: bytes.len(), usage: *usage })
     }
 
+    #[cfg(test)]
+    pub(super) fn all(&self) -> Vec<Option<Vec<u8>>> { self.slots.iter().map(|s| s.buffer.as_ref().map(|b| b.1.clone())).collect() }
+
     /// The bytes `at..at + len` of a buffer made for `usage`.
     fn part(&self, h: BufferHandle, usage: Usage, at: usize, len: usize) -> Result<&[u8], Error> {
         let range = self.checked(h, usage, at, len)?;
@@ -159,33 +162,55 @@ impl Layout {
 impl SoftwareQueue {
     /// Copies rows of a buffer into `area` of an image (its state: `TransferDst`), in the image's own order of colours.
     pub fn copy_buffer_to_image(&mut self, buffers: &BufferPool, from: BufferHandle, layout: Layout, images: &mut ImagePool, to: ImageHandle, area: render::Area) -> Result<u64, SubmitError> {
-        let (l, t, r, b) = area.bounds();
-        let data = buffers.part(from, Usage::TRANSFER_SRC, layout.offset, layout.span(r - l, b - t)?).map_err(SubmitError::Buffer)?;
-        let (desc, pixels) = images.transfer_target(to).map_err(SubmitError::ImageTarget)?;
-        if r > desc.width as usize || b > desc.height as usize { return Err(SubmitError::InvalidRenderArea); }
-        self.run(|| {
-            let stride = desc.width as usize * 4;
-            for (row, src) in data.chunks(layout.bytes_per_row).enumerate() {
-                let at = (t + row) * stride;
-                pixels[at + l * 4..at + r * 4].copy_from_slice(&src[..(r - l) * 4]);
-            }
-        })
+        check_to_image(buffers, from, layout, images, to, area)?;
+        self.run(|| to_image(buffers, from, layout, images, to, area))
     }
 
     /// Copies `area` of an image (its state: `TransferSrc`) into rows of a buffer. The bytes between the rows stay.
     pub fn copy_image_to_buffer(&mut self, images: &ImagePool, from: ImageHandle, area: render::Area, buffers: &mut BufferPool, to: BufferHandle, layout: Layout) -> Result<u64, SubmitError> {
-        let (l, t, r, b) = area.bounds();
-        let desc = images.descriptor(from).map_err(SubmitError::ImageTarget)?;
-        let pixels = images.bytes(from).map_err(SubmitError::ImageTarget)?;
-        if r > desc.width as usize || b > desc.height as usize { return Err(SubmitError::InvalidRenderArea); }
-        let data = buffers.part_mut(to, Usage::TRANSFER_DST, layout.offset, layout.span(r - l, b - t)?).map_err(SubmitError::Buffer)?;
-        self.run(|| {
-            let stride = desc.width as usize * 4;
-            for (row, dst) in data.chunks_mut(layout.bytes_per_row).enumerate() {
-                let at = (t + row) * stride;
-                dst[..(r - l) * 4].copy_from_slice(&pixels[at + l * 4..at + r * 4]);
-            }
-        })
+        check_to_buffer(images, from, area, buffers, to, layout)?;
+        self.run(|| to_buffer(images, from, area, buffers, to, layout))
+    }
+}
+
+/// How long the rows of `area` are in a buffer.
+fn span(layout: Layout, area: render::Area) -> Result<usize, SubmitError> {
+    let (l, t, r, b) = area.bounds();
+    layout.span(r - l, b - t)
+}
+
+pub(super) fn check_to_image(buffers: &BufferPool, from: BufferHandle, layout: Layout, images: &ImagePool, to: ImageHandle, area: render::Area) -> Result<(), SubmitError> {
+    buffers.checked(from, Usage::TRANSFER_SRC, layout.offset, span(layout, area)?).map_err(SubmitError::Buffer)?;
+    super::inside(area, images.in_state(to, ImageState::TransferDst).map_err(SubmitError::ImageTarget)?)
+}
+
+pub(super) fn check_to_buffer(images: &ImagePool, from: ImageHandle, area: render::Area, buffers: &BufferPool, to: BufferHandle, layout: Layout) -> Result<(), SubmitError> {
+    super::inside(area, images.in_state(from, ImageState::TransferSrc).map_err(SubmitError::ImageTarget)?)?;
+    buffers.checked(to, Usage::TRANSFER_DST, layout.offset, span(layout, area)?).map_err(SubmitError::Buffer)?;
+    Ok(())
+}
+
+/// After [`check_to_image`].
+pub(super) fn to_image(buffers: &BufferPool, from: BufferHandle, layout: Layout, images: &mut ImagePool, to: ImageHandle, area: render::Area) {
+    let (l, t, r, _) = area.bounds();
+    let Ok(Ok(data)) = span(layout, area).map(|n| buffers.part(from, Usage::TRANSFER_SRC, layout.offset, n)) else { return };
+    let Ok((desc, pixels)) = images.transfer_target(to) else { return };
+    let stride = desc.width as usize * 4;
+    for (row, src) in data.chunks(layout.bytes_per_row).enumerate() {
+        let at = (t + row) * stride;
+        pixels[at + l * 4..at + r * 4].copy_from_slice(&src[..(r - l) * 4]);
+    }
+}
+
+/// After [`check_to_buffer`].
+pub(super) fn to_buffer(images: &ImagePool, from: ImageHandle, area: render::Area, buffers: &mut BufferPool, to: BufferHandle, layout: Layout) {
+    let (l, t, r, _) = area.bounds();
+    let (Ok(desc), Ok(pixels)) = (images.descriptor(from), images.bytes(from)) else { return };
+    let Ok(Ok(data)) = span(layout, area).map(|n| buffers.part_mut(to, Usage::TRANSFER_DST, layout.offset, n)) else { return };
+    let stride = desc.width as usize * 4;
+    for (row, dst) in data.chunks_mut(layout.bytes_per_row).enumerate() {
+        let at = (t + row) * stride;
+        dst[..(r - l) * 4].copy_from_slice(&pixels[at + l * 4..at + r * 4]);
     }
 }
 

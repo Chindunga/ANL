@@ -44,9 +44,9 @@ physical and independent security validation explicitly recorded.
   map/unmap lifetimes, budget enforcement, typed vertex/index descriptions.
 - [ ] Define render/compute/transfer usage, access and ownership model; no
   unsupported capability may be advertised. Avoid public bypasses.
-- [ ] Add command recording for resource barriers, copies and texture draws,
+- [x] (Done 2026-12-29, `gfx/src/agx/work.rs`, see AGX.md.) Add command recording for resource barriers, copies and texture draws,
   validated before mutation, with well-defined lifetime retention.
-- [ ] Test both sampling modes end-to-end, color precision and downsampling,
+- [ ] (Done but for running out of memory, which the host tests cannot bring about.) Test both sampling modes end-to-end, color precision and downsampling,
   clipping, wrong state, stale/foreign handles, out-of-bounds and aliased
   resources, OOM and sequence exhaustion. Measure overhead, avoid redundant
   copies, optimize only after profiling.
