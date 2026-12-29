@@ -4,7 +4,7 @@
 //!
 //! Lists and text keep the keys they have in their window; every other control is a button or a row of choices.
 use super::*;
-use crate::a11y::{Live, Node, Role, CHECKED, DISABLED, FOCUSED, OWN_VALUE, SELECTED, UNCHECKED};
+use crate::a11y::{Live, Node, Role, CHECKED, DISABLED, FOCUSED, OWN_NAME, OWN_VALUE, SELECTED, UNCHECKED};
 
 /// The tabs across the top of a window, and what a window is about: where the keyboard is until it is moved.
 const TABS: u8 = 0;
@@ -406,7 +406,7 @@ impl Desktop {
             _ => {
                 let chosen = s.window.max(start).min(start + l.capacity - 1);
                 apps.iter().enumerate().fold(Node::new(Role::List, tr("Open windows"), below), |t, (k, &a)|
-                    t.child(row(crate::theme::tr(a.name()), place(k), k, count, false).value(match self.idx(a) { Some(i) if self.wins[i].min => self.elsewhere(&self.wins[i]).unwrap_or("minimized"), _ => "" }).states(if k == chosen { FOCUSED } else { 0 })))
+                    t.child(row(&self.window_title(a), place(k), k, count, false).value(match self.idx(a) { Some(i) if self.wins[i].min => self.elsewhere(&self.wins[i]).unwrap_or("minimized"), _ => "" }).states(if k == chosen { FOCUSED } else { 0 } | if matches!(a, App::Client(_)) { OWN_NAME } else { 0 })))
             }
         };
         v.push(Control::new(MAIN, Kind::Own, main));

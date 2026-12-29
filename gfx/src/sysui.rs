@@ -5,7 +5,7 @@ use crate::scale::Scale;
 use crate::canvas::{mix, Canvas, Color};
 use crate::chrome::controls;
 use crate::desktop::Rect;
-use crate::icons::{self, AppIcon};
+use crate::icons::{self, AppIcon, Sign};
 use crate::provider::{ElevateReq, PermGroup, PermRow, PkgRow, PromptReq, UpdateNote};
 use crate::text::{Face, Fonts};
 use crate::theme::*;
@@ -322,8 +322,7 @@ pub fn permissions(cv: &mut Canvas, f: &mut Fonts, s: &PermsState, admin: bool, 
         if i == s.sel { cv.fill_rrect(rr.x, rr.y, rr.w, rr.h, 10.0, acc, 0.20); }
         let (cx, cy) = (rr.x + 20.0, rr.y + rr.h * 0.5);
         match r.group {
-            PermGroup::BuiltIn => icons::app(cv, AppIcon::builtin(&r.name).unwrap_or(AppIcon::Program), cx, cy, 24.0),
-            PermGroup::Installed => icons::app(cv, AppIcon::Program, cx, cy, 24.0),
+            PermGroup::BuiltIn | PermGroup::Installed => perm_sign(r).draw(cv, cx, cy, 24.0),
             PermGroup::Process => { cv.fill_circle(cx, cy, 11.0, pal.ink3, 0.28); cv.fill_circle(cx, cy, 3.5, pal.ink2, 0.9); }
         }
         let t = f.fit(Face::Semibold, T_BODY, said(&r.title), rr.w - 62.0, "\u{2026}");
@@ -341,8 +340,7 @@ pub fn permissions(cv: &mut Canvas, f: &mut Fonts, s: &PermsState, admin: bool, 
         return;
     };
     let x = det.x + 20.0;
-    let icon = match r.group { PermGroup::BuiltIn => AppIcon::builtin(&r.name).unwrap_or(AppIcon::Program), _ => AppIcon::Program };
-    icons::app(cv, icon, x + 20.0, det.y + 38.0, 40.0);
+    perm_sign(r).draw(cv, x + 20.0, det.y + 38.0, 40.0);
     f.draw(cv, Face::Semibold, T_SECTION, x + 52.0, det.y + 34.0, said(&r.title), pal.ink, 1.0, 0.0);
     let mut line = String::from(said(&r.note));
     if !r.version.is_empty() { line = tf("{}  ·  version {}", &[&line, &r.version]); }
@@ -639,7 +637,7 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
         let Some(r) = vis.get(s.top + slot) else { break };
         let rr = soft_row_rect(w, slot);
         cv.fill_rrect(rr.x, rr.y, rr.w, rr.h, 14.0, pal.card, 1.0);
-        icons::app(cv, icon_of(r), rr.x + 30.0, rr.y + rr.h * 0.5, 36.0);
+        sign_of(r).draw(cv, rr.x + 30.0, rr.y + rr.h * 0.5, 36.0);
         f.draw(cv, Face::Semibold, T_TITLE, rr.x + 60.0, rr.y + 24.0, crate::theme::said(&r.title), pal.ink, 1.0, 0.0);
         let mut sm = r.summary.clone();
         while f.measure(Face::Regular, T_SMALL, &sm, 0.0) > rr.w - 60.0 - 130.0 && sm.len() > 4 { sm.pop(); }
@@ -751,7 +749,9 @@ pub fn sheet_about(f: &mut Fonts, d: &PkgRow, w: f32) -> Vec<(String, Rect)> { s
 /// What the sheet's main button does; empty: it has none.
 pub fn sheet_action(d: &PkgRow) -> &'static str { match (&d.installed, d.update) { _ if d.waits => tr("Restart"), (_, false) if d.base => "", (None, _) if d.coming => tr("On its way"), (None, _) => tr("Install"), (Some(_), true) => tr("Update"), (Some(_), false) => tr("Remove") } }
 
-fn icon_of(r: &PkgRow) -> AppIcon { if r.base { AppIcon::System } else if r.tool { AppIcon::Terminal } else { AppIcon::Program } }
+/// The icon an app brings, or that of its kind.
+fn sign_of(r: &PkgRow) -> Sign { Sign::of(&r.icon, if r.base { AppIcon::System } else if r.tool { AppIcon::Terminal } else { AppIcon::Program }) }
+fn perm_sign(r: &PermRow) -> Sign { Sign::of(&r.icon, if r.group == PermGroup::BuiltIn { AppIcon::builtin(&r.name).unwrap_or(AppIcon::Program) } else { AppIcon::Program }) }
 
 /// Whether the sheet has "Open", and what the button that goes back to `previous` says.
 pub fn opens(d: &PkgRow) -> bool { d.installed.is_some() && !d.tool && !d.base }
@@ -762,7 +762,7 @@ fn sheet(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, d: &PkgRow, admin: bool,
     let b = soft_back(w);
     button(cv, f, b, tr("Back"), false, false, acc, pal);
     let y0 = SHEET_TOP;
-    icons::app(cv, icon_of(d), 52.0, y0 + 28.0, 56.0);
+    sign_of(d).draw(cv, 52.0, y0 + 28.0, 56.0);
     for l in sheet_text(f, d, w).0 {
         if l.dot { cv.fill_circle(l.x - 12.0, l.y - 4.5, 2.6, acc, 1.0); }
         f.draw(cv, l.face, l.size, l.x, l.y, &l.text, [pal.ink, pal.ink2, pal.ink3][l.tone], 1.0, 0.0);
@@ -807,7 +807,7 @@ const PROMPT_LINES: usize = 5;
 
 pub const PROMPT_BUTTONS: [&str; 3] = ["Don't allow", "Allow this time", "Always allow"];
 
-pub fn permission_prompt(cv: &mut Canvas, f: &mut Fonts, req: &PromptReq, focus: usize, acc: Color, pal: &Pal) {
+pub fn permission_prompt(cv: &mut Canvas, f: &mut Fonts, sign: &Sign, req: &PromptReq, focus: usize, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     cv.fill_rect(0, 0, w as i32, h as i32, BLACK, 0.42);
     let l = prompt_layout(w, h);
@@ -815,7 +815,7 @@ pub fn permission_prompt(cv: &mut Canvas, f: &mut Fonts, req: &PromptReq, focus:
     cv.shadow(c.x, c.y, c.w, c.h, 18.0, 40.0, BLACK, 0.5);
     cv.fill_rrect(c.x, c.y, c.w, c.h, 18.0, pal.surface, 1.0);
     cv.stroke_rrect(c.x, c.y, c.w, c.h, 18.0, 1.0, pal.ink3, 0.45);
-    icons::app(cv, AppIcon::Program, c.x + 52.0, c.y + 56.0, 56.0);
+    sign.draw(cv, c.x + 52.0, c.y + 56.0, 56.0);
     let head = tf("Allow {} to {}?", &[&crate::theme::said(&req.app), &said(&req.what)]);
     let mut y = c.y + 44.0;
     // The request names what exactly is asked (a file, a call, the program asking); it may take five lines,
@@ -848,7 +848,7 @@ pub fn elevation_layout(w: f32, h: f32) -> ElevLayout {
         cancel: Rect::new(card.x + cw - 300.0, y, 132.0, 38.0), allow: Rect::new(card.x + cw - 156.0, y, 136.0, 38.0) }
 }
 
-pub fn elevation_prompt(cv: &mut Canvas, f: &mut Fonts, e: &ElevState, acc: Color, pal: &Pal) {
+pub fn elevation_prompt(cv: &mut Canvas, f: &mut Fonts, sign: &Sign, e: &ElevState, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     cv.fill_rect(0, 0, w as i32, h as i32, BLACK, 0.5);
     let l = elevation_layout(w, h);
@@ -856,7 +856,7 @@ pub fn elevation_prompt(cv: &mut Canvas, f: &mut Fonts, e: &ElevState, acc: Colo
     cv.shadow(c.x, c.y, c.w, c.h, 18.0, 40.0, BLACK, 0.5);
     cv.fill_rrect(c.x, c.y, c.w, c.h, 18.0, pal.surface, 1.0);
     cv.stroke_rrect(c.x, c.y, c.w, c.h, 18.0, 1.0, ROSE, 0.7);
-    icons::app(cv, AppIcon::Program, c.x + 52.0, c.y + 56.0, 56.0);
+    sign.draw(cv, c.x + 52.0, c.y + 56.0, 56.0);
     let head = tf("Allow {} to use admin rights?", &[&e.req.program]);
     let mut y = c.y + 44.0;
     for ln in f.wrap(Face::Semibold, 18.0, &head, c.w - 128.0) { f.draw(cv, Face::Semibold, 18.0, c.x + 96.0, y, &ln, pal.ink, 1.0, 0.0); y += 24.0; }

@@ -14,6 +14,7 @@ pub fn known(key: &str, value: &str) -> bool {
         "accent" => value == "auto" || accent(value).is_some(),
         "keys" => crate::keys::Own::parse(value).is_some(),
         "volume" => crate::volume::parse(value).is_some(),
+        "shelf" => shelf::known(value),
         "bell" | "reopen" => matches!(value, "on" | "off"),
         "scale" => value == "auto" || value.parse().ok().and_then(Scale::from_percent).is_some(),
         "picture" => value.starts_with('/') && !value.contains(char::is_control),
@@ -245,6 +246,7 @@ impl Desktop {
             "picture" => self.settings.look.own.clone(),
             "keys" => self.own_keys.text(),
             "volume" => self.volume_now(),
+            "shelf" => self.shelf_kept(),
             "bell" => String::from(if self.bell_on() { "on" } else { "off" }),
             "reopen" => String::from(if self.settings.look.again { "on" } else { "off" }),
             "scale" => self.settings.look.scale.map_or(String::from("auto"), |s| format!("{}", s.percent())),
@@ -259,6 +261,7 @@ impl Desktop {
         match key {
             "keys" => self.set_own_keys(value),
             "volume" => self.volume_kept(value, p),
+            "shelf" => self.shelf_set(value, p),
             "bell" => self.bell_kept(value == "on"),
             "reopen" => { self.again_set(value == "on", p); out.push(format!("{}windows: {} at the next sign-in", ok, if value == "on" { "opened again" } else { "not opened again" })); }
             "mode" => { self.set_theme(value == "dark"); self.mark(App::Settings); out.push(format!("{}appearance: {}", ok, value)); }
@@ -290,6 +293,7 @@ impl Desktop {
     pub(super) fn look_forget(&mut self) {
         self.own_asked = None;
         self.own_keys = Default::default();
+        self.shelf_forget();
         self.settings.look.own.clear();
         self.settings.look.own_thumb = None;
         if self.wall_kind == OWN_WALL { self.set_look(0, self.settings.look.accent); }

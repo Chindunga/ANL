@@ -48,6 +48,8 @@ mod printers;
 pub mod place;
 mod region;
 mod select;
+mod shelf;
+pub use shelf::Do;
 mod shoot;
 mod sound;
 mod typing;
@@ -565,7 +567,12 @@ pub struct Desktop {
     /// (app, edges bitmask L=1 R=2 B=4, rect at press, press x, press y)
     resize: Option<(App, u8, Rect, f32, f32)>,
     button: bool,
-    shelf_focus: Option<usize>,
+    /// What has the keyboard on the shelf, and what the pointer is on there.
+    shelf_focus: Option<ShelfItem>,
+    shelf_over: Option<ShelfItem>,
+    shelf: shelf::Shelf,
+    /// The icons of the apps among Find's hits.
+    hit_signs: Vec<crate::icons::Sign>,
     keyboard_window: bool,
     backdrop: Option<Blurred>,
     /// Human-readable events for the kernel's serial log.
@@ -578,8 +585,8 @@ pub struct Desktop {
     toast_at: f32,
     /// How many notifications there were: each has its own number.
     noted: u64,
-    /// What the shelf marked when it was drawn last.
-    shelf_drawn: [bool; 6],
+    /// The shelf as it was drawn last.
+    shelf_drawn: Option<shelf::Drawn>,
     /// The window that had the keyboard's outline around it then.
     outline_drawn: Option<Rect>,
     /// What the reader's caption said when it was drawn last (empty: it did not show).
@@ -713,8 +720,8 @@ impl Desktop {
             find_open: false, query: String::new(), sel: 0, hits: Vec::new(),
             user: p.user_name(), admin: p.is_admin(), home,
             cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, zoom_unsaved: false, keys_lead: false, view_at: None, sprite, saved, saved_at: None, drag: None, layers_ok: false, lift: None, lift_seq: 0, resize: None, button: false,
-            backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
-            locked: None, lock_bg: None, toast: None, toast_at: 0.0, noted: 0, shelf_drawn: [false; 6], outline_drawn: None, caption_drawn: String::new(), asked_quietly: Vec::new(), own_asked: None, own_shown: String::new(), again: Default::default(), dark: false, now: 0, input_ms: 0, pressed: (0, 0, 0, 0), term_drag: None, last_input: 0, shift: false, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
+            backdrop: None, trace: Vec::new(), shelf_focus: None, shelf_over: None, shelf: Default::default(), hit_signs: Vec::new(), keyboard_window: false,
+            locked: None, lock_bg: None, toast: None, toast_at: 0.0, noted: 0, shelf_drawn: None, outline_drawn: None, caption_drawn: String::new(), asked_quietly: Vec::new(), own_asked: None, own_shown: String::new(), again: Default::default(), dark: false, now: 0, input_ms: 0, pressed: (0, 0, 0, 0), term_drag: None, last_input: 0, shift: false, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
             access: Access::default(), locale: intl::find("en-GB").unwrap_or(intl::DEFAULT), typing: typing::Typing::default(), announced: String::new(), announced_way: Vec::new(), announced_said: Vec::new(), ring: None, caption: String::new(), announced_note: String::new(), ime: None, ime_caption: String::new(),
         };
         d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
@@ -766,6 +773,7 @@ impl Desktop {
         let changed = !effects.is_empty() || self.term.prompt != p.prompt();
         let only_prompt = effects.is_empty();
         for e in effects { self.apply(e, p); }
+        self.meet_all(p);
         self.term.prompt = p.prompt();
         if self.announce() { self.dirty_all(); return Redraw::Full; }
         if !changed { return Redraw::None; }
@@ -1556,7 +1564,7 @@ impl Desktop {
     }
 
     /// The program window with the keyboard focus (none while the screen is locked).
-    fn focused_client(&self) -> Option<u32> {
+    pub fn focused_client(&self) -> Option<u32> {
         if self.locked.is_some() { return None; }
         let Some(App::Client(slot)) = self.focused() else { return None };
         self.clients.iter().find(|c| c.slot == slot).map(|c| c.id)
@@ -1712,7 +1720,7 @@ impl Desktop {
             }
             None => {
                 // What changes: the new window's place, the window that loses the focus (its shadow), the bar
-                // (the focused app's name) and the shelf (which apps run).
+                // (the focused app's name) and the shelf (what is open).
                 let before = self.wins.iter().rposition(|w| !w.min);
                 let r = self.default_rect(app);
                 self.wins.push(Win { desk: self.desk, ..Win::new(app, r) });
@@ -1727,20 +1735,14 @@ impl Desktop {
         }
     }
 
-    /// The shelf and the glass above it (running apps, minimised windows).
-    /// Which programs the shelf marks as running, in the order of `chrome::shelf`: also the public folder, while Files is in it.
-    fn shelf_marks(&self) -> [bool; 6] {
-        let has = |a: App| self.wins.iter().any(|w| w.app == a);
-        [has(App::Files), has(App::Terminal), self.find_open, has(App::Settings), has(App::Notes),
-            has(App::Files) && self.files.path.starts_with("/public")]
-    }
     /// The window with the outline of the keyboard around it: the one in front, after a key chose it.
     fn outline(&self) -> Option<Rect> {
         if !self.keyboard_window || self.shelf_focus.is_some() || self.find_open { return None; }
         self.wins.iter().rfind(|w| !w.min).filter(|w| self.motion.coming() != Some(w.app)).map(|w| w.r)
     }
+    /// The shelf, its shadow and the name over it, as wide as the screen: what is on it changes how wide it is.
     fn dirty_shelf(&mut self) {
-        let (_, sy, _, _) = chrome::shelf_layout(self.w as f32, self.h as f32);
+        let sy = chrome::shelf_top(self.h as f32);
         self.dirty_region(Region::from_i32(0, sy as i32 - 48, self.w as i32, self.h as i32));
     }
 
@@ -1788,8 +1790,7 @@ impl Desktop {
         if !was_min { self.dirty_region(gone); }
         if let Some(top) = self.wins.iter().rposition(|w| !w.min) { self.dirty_region(self.win_extent(top)); }
         self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
-        let (_, sy, _, _) = chrome::shelf_layout(self.w as f32, self.h as f32);
-        self.dirty_region(Region::from_i32(0, sy as i32 - 48, self.w as i32, self.h as i32));
+        self.dirty_shelf();
     }
 
     pub fn navigate(&mut self, path: &str, p: &mut dyn Provider) {
@@ -2064,8 +2065,7 @@ impl Desktop {
         self.find_open = open;
         self.find_damage();
         self.query.clear();
-        self.sel = 0;
-        self.hits = p.search("", chrome::FIND_ROWS);
+        self.refresh_hits(p);
         self.trace.push(format!("find: {}", if open { "open" } else { "closed" }));
     }
 
@@ -2075,14 +2075,14 @@ impl Desktop {
         let (px, py, pw, ph) = chrome::find_rect(self.w as f32, chrome::FIND_ROWS);
         self.present_rect(Rect::new(px - 64.0, py - 48.0, pw + 128.0, ph + 128.0));
         self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
-        let (_, sy, _, _) = chrome::shelf_layout(self.w as f32, self.h as f32);
-        self.dirty_region(Region::from_i32(0, sy as i32 - 48, self.w as i32, self.h as i32));
+        self.dirty_shelf();
         if let Some(top) = self.wins.iter().rposition(|w| !w.min) { self.dirty_region(self.win_extent(top)); }
     }
 
     fn refresh_hits(&mut self, p: &mut dyn Provider) {
         self.hits = p.search(&self.query, chrome::FIND_ROWS);
         self.sel = 0;
+        self.hit_signs(p);
     }
 
     fn activate_find(&mut self, p: &mut dyn Provider) {
@@ -2602,6 +2602,8 @@ impl Desktop {
         let r = p.run(&line);
         for l in r.lines { self.term.push(l); }
         for e in r.effects { self.apply(e, p); }
+        // (It may have installed something, or removed it.)
+        self.meet_all(p);
         self.term.prompt = p.prompt();
         self.term.scroll = 0;
         self.mark(App::Terminal);
@@ -2752,7 +2754,7 @@ impl Desktop {
                     // The pointer is drawn in the layer: it moved within it, so the layer is painted again.
                     if lifted { self.comp.layer_moved(); return Redraw::Full; }
                 }
-                Redraw::Cursor
+                if self.button { Redraw::Cursor } else { self.shelf_hover() }
             }
             Event::Button(down) => {
                 if down == self.button { return Redraw::None; }
@@ -2975,12 +2977,11 @@ impl Desktop {
             return Redraw::None;
         }
         // Shelf.
-        let (sx, sy, sw, items) = chrome::shelf_layout(wf, self.h as f32);
-        if y >= sy && y < sy + SHELF_H && x >= sx && x < sx + sw {
-            for (it, cx) in items {
-                if (x - cx).abs() <= SHELF_ICON * 0.5 + 5.0 { self.shelf_click(it, p); return Redraw::Full; }
-            }
-            return Redraw::None;
+        let place = self.shelf_place();
+        if place.contains(x, y) {
+            let Some(it) = place.at(x) else { return Redraw::None };
+            self.shelf_click(it, p);
+            return Redraw::Full;
         }
         // Windows, top-most first.
         let x = self.cursor.0 as f32;
@@ -3158,21 +3159,6 @@ impl Desktop {
         self.mark_content(App::Files);
     }
 
-    fn shelf_click(&mut self, it: ShelfItem, p: &mut dyn Provider) {
-        self.trace.push(format!("shelf: {:?}", it));
-        match it {
-            ShelfItem::Files => self.ensure_open(App::Files, p),
-            ShelfItem::Terminal => self.ensure_open(App::Terminal, p),
-            ShelfItem::Find => { let o = !self.find_open; self.set_find(o, p); }
-            ShelfItem::Settings => self.ensure_open(App::Settings, p),
-            ShelfItem::Notes => {
-                if self.notes.path.is_empty() { let path = Self::join(&self.home, "notes.md"); self.open_file(&path, p); }
-                else { self.ensure_open(App::Notes, p); }
-            }
-            ShelfItem::Public => { self.navigate("/public", p); self.ensure_open(App::Files, p); }
-        }
-    }
-
     fn key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
         if k == Key::Lock { self.lock("Super+L", p); return Redraw::Full; }
         if let Some(r) = self.placing_key(k) { return r; }
@@ -3184,8 +3170,8 @@ impl Desktop {
         let k = match self.ime_key(k, text_field) { Some(k) => k, None => return Redraw::Full };
         if k == Key::FocusShelf {
             if self.find_open { self.set_find(false, p); }
-            let slot = self.shelf_focus.is_none().then_some(0);
-            self.set_shelf_focus(slot);
+            let first = self.shelf_place().items().first().map(|i| i.0).filter(|_| self.shelf_focus.is_none());
+            self.set_shelf_focus(first);
             return Redraw::Full;
         }
         if k == Key::FocusMenus {
@@ -3241,25 +3227,7 @@ impl Desktop {
             } else { self.switcher = None; }
             return Redraw::Full;
         }
-        if let Some(slot) = self.shelf_focus {
-            let len = chrome::SHELF_ITEMS.len();
-            let next = match self.over_key(k) {
-                Key::Left | Key::BackTab => Some((slot + len - 1) % len),
-                Key::Right | Key::Tab => Some((slot + 1) % len),
-                Key::Home => Some(0),
-                Key::End => Some(len - 1),
-                Key::Escape => None,
-                Key::Enter | Key::Char(' ') => {
-                    self.set_shelf_focus(None);
-                    self.shelf_click(chrome::SHELF_ITEMS[slot], p);
-                    self.keyboard_window = !self.find_open;
-                    return Redraw::Full;
-                }
-                _ => return Redraw::None,
-            };
-            self.set_shelf_focus(next);
-            return Redraw::Full;
-        }
+        if let Some(on) = self.shelf_focus { return self.shelf_key(on, k, p); }
         if self.find_open {
             match k {
                 Key::Escape => { self.set_find(false, p); return Redraw::Full; }
@@ -4028,7 +3996,7 @@ impl Desktop {
         }
         let mut want: Vec<(&str, String)> = alloc::vec![("reader", String::from("off")), ("text", String::from("100")), ("contrast", String::from("off")),
             ("motion", String::from("full")), ("zoom", String::from("1")), ("smooth", String::from("on")), ("repeat", String::from("normal")), ("locale", String::from("en-GB")), ("keyboard", String::from("us")),
-            ("volume", String::from("100")), ("bell", String::from("on")), ("reopen", String::from("off")), ("scale", String::from("auto")),
+            ("shelf", String::from(shelf::FIRST)), ("volume", String::from("100")), ("bell", String::from("on")), ("reopen", String::from("off")), ("scale", String::from("auto")),
             // (`picture` is where the person's own wallpaper is: before `wallpaper`, which may ask for it.)
             ("picture", String::new()), ("wallpaper", crate::theme::WALLPAPERS[0].to_lowercase()), ("accent", String::from("auto")), ("mode", String::from("light")), ("keys", String::new())];
         let mut saved = 0;
@@ -4064,7 +4032,7 @@ impl Desktop {
             match k {
                 "locale" | "keyboard" => self.run_quiet(&format!("{} {}", k, v), p),
                 "keys" => self.set_own_keys(&v),
-                "picture" | "wallpaper" | "accent" | "mode" | "volume" | "bell" | "reopen" | "scale" => { let _ = self.look_command(k, &v, p); }
+                "picture" | "wallpaper" | "accent" | "mode" | "shelf" | "volume" | "bell" | "reopen" | "scale" => { let _ = self.look_command(k, &v, p); }
                 _ => { let _ = self.access_command(k, &v); }
             }
         }
@@ -4149,14 +4117,7 @@ impl Desktop {
         }
         let bar = self.bar_menus.iter().fold(Node::new(Role::MenuBar, tr("Bar"), Rect::new(0.0, 0.0, wf, BAR_H)), |b, (_, r, name)| b.child(Node::new(Role::Menu, name.as_str(), *r)));
         root = root.child(self.over_node(self.bar_nodes(bar.child(Node::new(Role::Status, tr("Clock"), Rect::new(0.0, 0.0, wf, BAR_H)).value(self.clock.clone())))));
-        let (_, _, _, items) = chrome::shelf_layout(wf, hf);
-        let mut shelf = Node::new(Role::Toolbar, tr("Shelf"), Rect::new(0.0, hf - SHELF_H - 12.0, wf, SHELF_H));
-        let n = chrome::SHELF_ITEMS.len();
-        for (i, (it, cx)) in items.iter().enumerate() {
-            let b = Rect::new(cx - SHELF_ICON * 0.5, hf - 12.0 - SHELF_H + 10.0, SHELF_ICON, SHELF_ICON);
-            shelf = shelf.child(Node::new(Role::Button, crate::theme::tr(it.label()), b).pos(i, n).states(if self.shelf_focus == Some(i) { FOCUSED } else { 0 }));
-        }
-        root = root.child(self.over_node(shelf));
+        root = root.child(self.over_node(self.shelf_node(Rect::new(0.0, hf - SHELF_H - 12.0, wf, SHELF_H))));
         let front = self.keyboard_app();
         for (i, w) in self.wins.iter().enumerate().rev() {
             let name = match w.app { App::Client(slot) => self.clients.iter().find(|c| c.slot == slot).map(|c| c.title.clone()).unwrap_or_default(), a => String::from(crate::theme::tr(a.name())) };
@@ -4480,6 +4441,7 @@ impl Desktop {
     /// Reads the lists, and what is known of the update server, afresh.
     fn soft_read(&mut self, p: &mut dyn Provider) {
         self.soft.rows = p.pkg_rows();
+        self.meet_all(p);
         self.soft.server = p.update_note();
         self.soft.look = self.now + SOFT_LOOK_MS;
     }
@@ -4493,6 +4455,7 @@ impl Desktop {
         if let Some(n) = &note { self.trace.push(format!("software: {}, {}, automatic {}", n.server, n.state, n.auto)); }
         self.soft.server = note;
         self.soft.rows = p.pkg_rows();
+        self.meet_all(p);
         self.soft.at = self.soft.at.min(self.soft.visible().len().saturating_sub(1));
         self.mark_content(App::Software);
         true
@@ -4532,20 +4495,10 @@ impl Desktop {
         Redraw::Full
     }
 
-    fn set_shelf_focus(&mut self, slot: Option<usize>) {
-        self.shelf_focus = slot;
-        self.dirty_all();
-        if let Some(i) = slot {
-            self.trace.push(format!("keyboard: shelf focus {}", chrome::SHELF_ITEMS[i].label()));
-        } else {
-            self.trace.push(String::from("keyboard: shelf focus cleared"));
-        }
-    }
-
-    // Keep ordering independent of focus so a periodic repaint cannot move a target under the pointer.
+    // Keep ordering independent of focus so a periodic repaint cannot move a target under the pointer: programs' windows as they opened.
     fn task_windows(&self) -> Vec<App> {
         [App::Files, App::Terminal, App::Notes, App::Settings, App::Player, App::Software].into_iter()
-            .filter(|&app| self.idx(app).is_some()).collect()
+            .filter(|&app| self.idx(app).is_some()).chain(self.clients.iter().map(|c| App::Client(c.slot))).collect()
     }
 
     fn task_page(&mut self, layout: &TaskLayout, count: usize, next: bool) {
@@ -4746,7 +4699,7 @@ impl Desktop {
         let pal = self.pal();
         let ring = self.ring.filter(|r| r.0 == self.wins[i].app).map(|r| r.1);
         if self.wins[i].app == App::TaskManager {
-            let apps = self.task_windows();
+            let apps: Vec<_> = self.task_windows().into_iter().map(|a| (a, self.sign_of(a), self.window_title(a))).collect();
             let Desktop { wins, fonts, term, tasks, accent, .. } = self;
             let (low, rest) = wins.split_at_mut(i);
             let (win, high) = rest.split_first_mut().unwrap();
@@ -4756,10 +4709,10 @@ impl Desktop {
                 win.mask = corner_mask(scale.px(bw), scale.px(bh), scale);
             }
             let here = self.desk;
-            let previews: Vec<_> = apps.into_iter().filter(|_| tasks.view == TaskView::Windows).filter_map(|app| {
+            let previews: Vec<_> = apps.into_iter().filter(|_| tasks.view == TaskView::Windows).filter_map(|(app, sign, name)| {
                 let w = low.iter().chain(high.iter()).find(|w| w.app == app)?;
                 let input_hidden = app == App::Terminal && !term.input.is_empty();
-                Some(task_manager::Preview { app, pixels: if input_hidden { None } else { w.body.as_ref() }, away: if w.desk != here { Some(desks::NAMES[w.desk as usize]) } else if w.min { Some(tr("Minimized")) } else { None }, input_hidden })
+                Some(task_manager::Preview { sign, name, pixels: if input_hidden { None } else { w.body.as_ref() }, away: if w.desk != here { Some(desks::NAMES[w.desk as usize]) } else if w.min { Some(tr("Minimized")) } else { None }, input_hidden })
             }).collect();
             let cv = win.body.as_mut().unwrap();
             cv.px.fill(0);
@@ -4769,6 +4722,7 @@ impl Desktop {
             win.gen = win.gen.wrapping_add(1);
             return;
         }
+        let sign = self.sign_of(self.wins[i].app);
         let Desktop { wins, fonts, term, files, notes, settings, soft, player, user, admin, home, accent, .. } = self;
         let win = &mut wins[i];
         let (bw, bh) = (win.r.w as usize, win.r.h as usize);
@@ -4790,7 +4744,7 @@ impl Desktop {
             App::Player => apps::player(cv, fonts, player, *accent),
             App::TaskManager => unreachable!("separate compositor pass"),
             App::Client(slot) => {
-                if let Some(c) = self.clients.iter().find(|c| c.slot == slot) { apps::client(cv, fonts, &c.title, &c.px, (c.w, c.h), c.scale, &pal); }
+                if let Some(c) = self.clients.iter().find(|c| c.slot == slot) { apps::client(cv, fonts, &sign, &c.title, &c.px, (c.w, c.h), c.scale, &pal); }
             }
         }
         cv.turn(0);
@@ -4821,22 +4775,15 @@ impl Desktop {
             self.fit_shadow(i, Some(i) == top);
         }
         let (wf, hf) = (self.w as f32, self.h as f32);
-        let (_, sy, _, items) = chrome::shelf_layout(wf, hf);
+        let sy = chrome::shelf_top(hf);
         let (lifted, coming) = (self.lift.as_ref().map(|l| l.app), self.motion.coming());
         let windows = self.wins.iter().filter(|w| !w.min && Some(w.app) != lifted && Some(w.app) != coming).filter_map(motion::layer_of).collect();
         let scene = Scene { wallpaper: self.wall_full.as_ref().unwrap_or(&self.wall), windows, glass_from_y: (sy as usize).saturating_sub(48) };
         // What the chrome shows, worked out before composing (the closure may run twice when checking).
         let outline = self.outline();
         self.outline_drawn = outline;
-        let on = self.shelf_marks();
-        self.shelf_drawn = on;
-        let running = move |it: ShelfItem| -> bool {
-            on[match it {
-                ShelfItem::Files => 0, ShelfItem::Terminal => 1, ShelfItem::Find => 2,
-                ShelfItem::Settings => 3, ShelfItem::Notes => 4, ShelfItem::Public => 5,
-            }]
-        };
-        let (shelf_focus, over) = (self.shelf_focus.map(|i| items[i]), self.over());
+        let (now, over) = (self.shelf_now(), self.over());
+        let signs = self.shelf_signs(&now);
         // A program's window goes by its title.
         let front = top.and_then(|i| match self.wins[i].app { App::Client(slot) => self.clients.iter().find(|c| c.slot == slot), _ => None }).map(|c| c.title.clone());
         let app = front.as_deref().unwrap_or_else(|| top.map_or("Aurora", |i| crate::theme::tr(self.wins[i].app.name())));
@@ -4853,20 +4800,12 @@ impl Desktop {
             if let Some(r) = outline { Self::focus_outline(cv, r, WIN_R); }
             motion.draw(cv);
             cv.turn(over);
-            chrome::shelf(cv, &running, accent, wf, hf);
-            if let Some((item, x)) = shelf_focus {
-                let side = SHELF_ICON + 8.0;
-                Self::focus_outline(cv, Rect::new(x - side / 2.0, sy + 29.0 - side / 2.0, side, side), 10.0);
-                let label = crate::theme::tr(item.label());
-                let face = crate::text::Face::Semibold;
-                let width = fonts.measure(face, 15.0, label, 0.0) + 20.0;
-                cv.fill_rrect(x - width / 2.0, sy - 31.0, width, 26.0, 6.0, BLACK, 1.0);
-                fonts.draw_centered(cv, face, 15.0, x, sy - 13.0, label, WHITE, 1.0);
-            }
+            now.draw(cv, fonts, &signs, accent, wf);
             let info = BarInfo { app: &app, clock, find_open, accent, user, admin, unread, net, battery, volume, menus, desks, keys };
             chrome::bar_animated(cv, fonts, &info, wf, net_visual);
             cv.turn(0);
         });
+        self.shelf_drawn = Some(now);
         self.trace.append(&mut self.comp.trace);
         self.backdrop = None;
     }
@@ -4892,10 +4831,10 @@ impl Desktop {
     }
     /// The bar, or the shelf (its shadow, or the name over what has the keyboard there), is drawn over a window at `r`.
     fn under_chrome(&self, r: Rect) -> bool {
-        let (sx, sy, sw, _) = chrome::shelf_layout(self.w as f32, self.h as f32);
+        let chrome::ShelfPlace { x: sx, y: sy, w: sw, .. } = self.shelf_place();
         // Of the window's last rows only the corners change, and never by themselves.
         let low = r.y + r.h - WIN_R - 1.0;
-        r.y + TITLE_H < BAR_H + 2.0 || (low > sy - if self.shelf_focus.is_some() { 32.0 } else { 24.0 } && r.x < sx + sw + 28.0 && sx - 28.0 < r.x + r.w)
+        r.y + TITLE_H < BAR_H + 2.0 || (self.shelf_named() && low > sy - 32.0) || (low > sy - 24.0 && r.x < sx + sw + 28.0 && sx - 28.0 < r.x + r.w)
     }
 
     /// The window that may go onto a GPU layer now: the one being dragged, on top, with nothing drawn over it
@@ -4913,8 +4852,7 @@ impl Desktop {
         // The chrome is drawn over the windows (the bar, and the shelf's glass, which blurs what is under it): a
         // window that reaches under it stays in the desktop layer, where the chrome covers it.
         let (sx0, sy0, sx1, sy1) = self.solid_extent(i);
-        let (wf, hf) = (self.w as f32, self.h as f32);
-        let (gx, gy, gw, _) = chrome::shelf_layout(wf, hf);
+        let chrome::ShelfPlace { x: gx, y: gy, w: gw, .. } = self.shelf_place();
         let glass = ((gx - 48.0) as i32, (gy - 48.0) as i32, (gx + gw + 48.0) as i32, self.h as i32);
         let under_glass = sx0 < glass.2 && glass.0 < sx1 && sy1 > glass.1;
         if sy0 < BAR_H as i32 + 2 || under_glass { return None; }
@@ -5069,7 +5007,7 @@ impl Desktop {
         if self.comp.is_still() && !self.comp.verify { return &self.comp.back; }
         let partial = self.comp.partial();
         // What follows from other things and is drawn with the windows: where it is not as it was drawn last.
-        if partial && self.shelf_marks() != self.shelf_drawn { self.dirty_shelf(); }
+        if partial && self.shelf_drawn != Some(self.shelf_now()) { self.dirty_shelf(); }
         let outline = self.outline();
         if partial && outline != self.outline_drawn {
             for r in [outline, self.outline_drawn].into_iter().flatten() { self.dirty_region(win_extent(self.comp.fold, r)); }
@@ -5077,7 +5015,7 @@ impl Desktop {
         // The switcher shows every window small: whatever changed in one changed there too.
         if let (true, Some(r)) = (partial, self.switcher_extent()) { let r = self.on_screen(r); self.comp.also(r); }
         // The glass of the shelf, of the Find panel and of a toast blurs what lies under it: a change there changes all of it.
-        if partial { let (x, y, w, _) = chrome::shelf_layout(self.w as f32, self.h as f32); self.under_glass(Rect::new(x, y, w, SHELF_H), false); }
+        if partial { let s = self.shelf_place(); self.under_glass(Rect::new(s.x, s.y, s.w, SHELF_H), false); }
         if partial && self.find_open { let (x, y, w, h) = chrome::find_rect(self.w as f32, chrome::FIND_ROWS); self.under_glass(Rect::new(x, y, w, h), false); }
         if partial && self.toast.is_some() { self.under_glass(lock::toast_extent(self.w as f32), self.toast_at != self.toast_dx()); }
         if partial && (self.ime.is_some() || !self.ime_caption.is_empty()) {
@@ -5108,7 +5046,7 @@ impl Desktop {
     /// Whether what is drawn with every frame, without being damage of its own, is as it was in the last one: the pointer, the
     /// shelf's marks, the reader's outline, a toast on its way and the captions; and nobody waits for a picture of the screen.
     fn nothing_moved(&mut self) -> bool {
-        self.lift.is_none() && self.saved_at == Some(self.sprite_origin()) && self.shelf_marks() == self.shelf_drawn && self.outline() == self.outline_drawn && self.caption_now() == self.caption_drawn
+        self.lift.is_none() && self.saved_at == Some(self.sprite_origin()) && self.shelf_drawn == Some(self.shelf_now()) && self.outline() == self.outline_drawn && self.caption_now() == self.caption_drawn
             && (self.toast.is_none() || self.toast_at == self.toast_dx()) && self.ime.is_none() && self.ime_caption.is_empty() && !self.shots.waits()
     }
 
@@ -5184,7 +5122,7 @@ impl Desktop {
                 let b = self.comp.under.turned(self.over(), |cv| cv.blur_region(x0, y0, x1, y1, 16));
                 self.backdrop = Some(b);
             }
-            let v = FindView { query: &self.query, sel: self.sel, hits: &self.hits, user: &self.user, admin: self.admin, accent: self.accent };
+            let v = FindView { query: &self.query, sel: self.sel, hits: &self.hits, signs: &self.hit_signs, user: &self.user, admin: self.admin, accent: self.accent };
             chrome::find_panel(&mut self.comp.back, &mut self.fonts, &v, self.backdrop.as_ref().unwrap(), wf);
         }
         if self.centre.open { centre::panel(&mut self.comp.back, &mut self.fonts, &self.centre, self.accent, self.w as f32); }
@@ -5204,17 +5142,18 @@ impl Desktop {
         if let Some(s) = &self.sheet { printsheet::panel(&mut self.comp.back, &mut self.fonts, s, self.accent, self.w as f32, self.h as f32); }
         if let Some(s) = &self.asking { crate::filesheet::panel(&mut self.comp.back, &mut self.fonts, s, self.accent, self.w as f32, self.h as f32); }
         if let Some((order, sel, _)) = &self.switcher {
+            let mut signs = order.iter().filter(|a| self.idx(**a).is_some()).map(|a| self.sign_of(*a)).collect::<Vec<_>>().into_iter();
             let Desktop { comp, fonts, wins, clients, accent, w, h, .. } = self;
             let tiles: Vec<centre::Tile> = order.iter().filter_map(|app| {
                 let win = wins.iter().find(|x| x.app == *app)?;
                 let title = match app { App::Client(slot) => clients.iter().find(|c| c.slot == *slot).map(|c| c.title.clone()).unwrap_or_default(), a => String::from(a.name()) };
-                Some(centre::Tile { icon: app.icon(), title, pixels: win.body.as_ref() })
+                Some(centre::Tile { icon: signs.next()?, title, pixels: win.body.as_ref() })
             }).collect();
             centre::switcher(&mut comp.back, fonts, &tiles, *sel, *accent, *w as f32, *h as f32);
         }
         let pal = self.pal();
-        if let Some((req, focus)) = &self.prompt { sysui::permission_prompt(&mut self.comp.back, &mut self.fonts, req, *focus, self.accent, &pal); }
-        if let Some(e) = &self.elevate { if self.locked.is_none() { sysui::elevation_prompt(&mut self.comp.back, &mut self.fonts, e, self.accent, &pal); } }
+        if let Some((req, focus)) = &self.prompt { let sign = self.sign_for(&req.app); sysui::permission_prompt(&mut self.comp.back, &mut self.fonts, &sign, req, *focus, self.accent, &pal); }
+        if let Some(e) = &self.elevate { if self.locked.is_none() { let sign = self.sign_for(&e.req.program); sysui::elevation_prompt(&mut self.comp.back, &mut self.fonts, &sign, e, self.accent, &pal); } }
         self.draw_placing();
         self.draw_desk();
         self.draw_typing();

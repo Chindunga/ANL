@@ -1,5 +1,5 @@
 //! A system for the tests of the desktop's windows.
-use aurora_gfx::provider::{Answer, ElevateReq, FileDo, FileWork, Found, HardwareSnapshot, Health, Item, MediaInfo, PermGroup, PermRow, PkgRow, Person, Power, PrinterRow, PrinterSearch, PromptReq, Provider, Run, ServiceRow, TaskRow, UpdateNote, TaskSnapshot, Vol};
+use aurora_gfx::provider::{Answer, AppFace, ElevateReq, FileDo, FileWork, Found, HardwareSnapshot, Health, Item, MediaInfo, PermGroup, PermRow, PkgRow, Person, Power, PrinterRow, PrinterSearch, PromptReq, Provider, Run, ServiceRow, TaskRow, UpdateNote, TaskSnapshot, Vol};
 
 /// A system with something of everything. What the desktop asks of it is in `asked`.
 #[derive(Default)]
@@ -30,9 +30,14 @@ impl Provider for Full {
     fn media_open(&mut self, _: &str) -> Result<MediaInfo, String> { Ok(MediaInfo { audio: "MP3".into(), output: "line out".into(), dur_ms: 5000, ..Default::default() }) }
     fn volumes(&mut self) -> Vec<Vol> { [("Aurora Disk", "/"), ("Stick", "/media/stick")].map(|(n, p)| Vol { name: n.into(), path: p.into(), fs: "AuraFS".into(), read_only: false, shared: false }).into() }
     fn perm_rows(&mut self) -> Vec<PermRow> {
-        let row = |name: &str, group, locked| PermRow { name: name.into(), title: name.into(), group, note: "Everyone".into(), version: "1.0".into(), declared: 7, user: 1, allow: 2, deny: 0, running: 1, locked };
+        let row = |name: &str, group, locked| PermRow { icon: String::new(), name: name.into(), title: name.into(), group, note: "Everyone".into(), version: "1.0".into(), declared: 7, user: 1, allow: 2, deny: 0, running: 1, locked };
         vec![row("paint", PermGroup::Installed, false), row("Files", PermGroup::BuiltIn, true), row("netd", PermGroup::Process, true)]
     }
+    fn app_face(&mut self, app: &str) -> Option<AppFace> {
+        let icon = match app { "paint" => "#C02020 #801010; disc 50 50 30 #FFFFFF", "sketch" => "#2040C0 #102080; box 20 20 60 60 8 #FFFFFF80", "tunes" => "", _ => return None };
+        Some(AppFace { name: app.into(), title: app.into(), icon: icon.into() })
+    }
+    fn start_app(&mut self, app: &str, _: &str) -> Result<(), String> { self.ask(format!("start {app}")).map(|_| ()) }
     fn set_user_perm(&mut self, a: &str, p: u16, on: bool) -> Result<(), String> { self.ask(format!("{a} {p} {on}")).map(|_| ()) }
     fn set_system_perm(&mut self, a: &str, p: u16, s: u8) -> Result<(), String> { self.ask(format!("everyone {a} {p} {s}")).map(|_| ()) }
     fn pkg_rows(&mut self) -> Vec<PkgRow> {

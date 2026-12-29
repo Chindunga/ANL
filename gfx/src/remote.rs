@@ -367,7 +367,12 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
             Redraw::None
         }
         Cmd::UpdateCursor => { o.rect = Some(rect32(d.update_cursor())); Redraw::None }
-        Cmd::SurfaceNew { id, w, h, title, prog } => { o.surface_addr = d.surface_from(&prog, id, w as usize, h as usize, &title).unwrap_or(0); Redraw::Full }
+        Cmd::SurfaceNew { id, w, h, title, prog } => {
+            // (Whose it is, before it shows.)
+            d.meet(&prog, p);
+            o.surface_addr = d.surface_from(&prog, id, w as usize, h as usize, &title).unwrap_or(0);
+            Redraw::Full
+        }
         Cmd::SurfaceCommit(id) => d.surface_commit(id),
         Cmd::SurfaceGone(id) => { d.surface_gone(id); Redraw::Full }
         Cmd::SurfaceResize { id, w, h } => { o.surface_addr = d.surface_resize(id, w as usize, h as usize).unwrap_or(0); Redraw::Full }

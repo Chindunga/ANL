@@ -116,6 +116,65 @@ fn motion(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     }
 }
 
+/// Where an icon of the shelf is.
+fn item(d: &Desktop, name: &str) -> (i32, i32) {
+    let shelf = d.a11y_tree().children.into_iter().find(|n| n.role == aurora_gfx::a11y::Role::Toolbar).expect("the shelf");
+    let r = shelf.children.iter().find(|n| n.name == name).unwrap_or_else(|| panic!("{name} is not on the shelf")).bounds;
+    ((r.x + r.w * 0.5) as i32, (r.y + r.h * 0.5) as i32)
+}
+
+/// The apps of this repository, as if they were installed.
+struct Apps;
+impl aurora_gfx::provider::Provider for Apps {
+    fn app_face(&mut self, app: &str) -> Option<aurora_gfx::provider::AppFace> {
+        let all = [include_str!("../../../userland/apps/edit.manifest"), include_str!("../../../userland/apps/pictures.manifest"), include_str!("../../../userland/apps/pdfview.manifest"),
+            include_str!("../../../apps/calculator/app.manifest"), include_str!("../../../apps/archive/app.manifest"), include_str!("../../../apps/clocks/app.manifest")];
+        let of = |m: &str, key: &str| m.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).unwrap_or("").to_string();
+        all.iter().map(|m| aurora_gfx::provider::AppFace { name: of(m, "name"), title: of(m, "title"), icon: of(m, "icon") }).find(|f| f.name == app || f.title == app)
+    }
+    fn user_name(&self) -> String { "alice".into() }
+    fn is_admin(&self) -> bool { false }
+    fn home(&self) -> String { "/home/alice".into() }
+    fn prompt(&self) -> String { "$".into() }
+    fn list(&mut self, _: &str) -> Result<Vec<aurora_gfx::provider::Item>, String> { Ok(Vec::new()) }
+    fn read_text(&mut self, _: &str) -> Result<String, String> { Err("none".into()) }
+    fn is_dir(&mut self, _: &str) -> Option<bool> { None }
+    fn search(&mut self, _: &str, _: usize) -> Vec<aurora_gfx::provider::Found> { Vec::new() }
+    fn run(&mut self, _: &str) -> aurora_gfx::provider::Run { Default::default() }
+    fn free_text(&mut self) -> String { String::new() }
+    fn sphere_note(&mut self, _: &str) -> String { String::new() }
+    fn about(&mut self) -> Vec<(String, String)> { Vec::new() }
+    fn complete(&self, _: &str) -> Vec<String> { Vec::new() }
+}
+
+/// The shelf with programs that are open and kept, its menu, and where else their icons show.
+fn shelf(d: &mut Desktop) {
+    let p = &mut Apps;
+    let progs = [("edit", "letter.txt"), ("pictures", "sea.jpg"), ("pdfview", "report.pdf"), ("calculator", "Calculator"), ("archive", "Archive"), ("clocks", "Clock"), ("", "Demo")];
+    for (i, (prog, title)) in progs.iter().enumerate() {
+        d.meet(prog, p);
+        d.surface_from(prog, 20 + i as u32, 420, 260, title).expect("a window");
+    }
+    d.surface_from("edit", 40, 420, 260, "notes.txt").expect("a window");
+    let (x, y) = item(d, aurora_gfx::theme::said("Text Editor"));
+    d.handle(Event::Pointer { x, y }, p);
+    d.render(); save(d.back(), "shelf");
+    d.handle(Event::Menu, p);
+    d.render(); save(d.back(), "shelf-menu");
+    d.handle(Event::Key(Key::Escape), p);
+    d.handle(Event::Key(Key::FocusShelf), p);
+    for _ in 0..2 { d.handle(Event::Key(Key::BackTab), p); }
+    d.render(); save(d.back(), "shelf-keyboard");
+    d.handle(Event::Key(Key::Escape), p);
+    d.handle(Event::Key(Key::CycleWindow(false)), p);
+    d.render(); save(d.back(), "shelf-switcher");
+    d.tick(60_000, p);
+    d.ensure_open(aurora_gfx::App::TaskManager, p);
+    for k in 0..7 { d.surface_from("", 50 + k, 300, 200, &format!("Window {k}")).expect("a window"); }
+    d.ensure_open(aurora_gfx::App::TaskManager, p);
+    d.render(); save(d.back(), "shelf-full");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "paper") && args.len() > 2 { return paper(&args[1..]); }
@@ -143,6 +202,7 @@ fn main() {
     if only == "motion" { motion(&mut d, &mut s); return; }
     if only == "damage" { std::process::exit(damage(&mut d, &mut s)); }
     if only == "scroll" { std::process::exit(scroll(&mut d, &mut s)); }
+    if only == "shelf" { return shelf(&mut d); }
     if only == "extend" { std::process::exit(extend(&mut d, &mut s)); }
     let t = Instant::now();
     d.render();
@@ -171,9 +231,8 @@ fn main() {
     for k in 1..=10 { d.handle(Event::Pointer { x: 900 - k * 12, y: 172 + k * 6 }, &mut s); }
     d.handle(Event::Button(false), &mut s);
     // Open Public from the shelf and Notes from Files.
-    let (_, sy, _, items) = aurora_gfx::chrome::shelf_layout(1280.0, 800.0);
-    let pub_x = items[5].1 as i32;
-    click(&mut d, &mut s, pub_x, (sy + 30.0) as i32);
+    let public = item(&d, "Public folder");
+    click(&mut d, &mut s, public.0, public.1);
     let t = Instant::now();
     d.render();
     println!("wm frame {:?}", t.elapsed());
@@ -343,7 +402,7 @@ fn perms(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
         d.handle(Event::Pointer { x, y }, s); d.handle(Event::Button(true), s); d.handle(Event::Button(false), s);
     };
     click(d, s, 380 + 190, 84 + 46 + 18);
-    d.settings.perms.rows.push(PermRow { name: "appdemo".into(), title: "App Demo".into(), group: PermGroup::Installed, note: "Only you".into(), version: "1.0".into(), declared: 0b1011, user: 1, allow: 8, deny: 2, running: 1, locked: false });
+    d.settings.perms.rows.push(PermRow { icon: String::new(), name: "appdemo".into(), title: "App Demo".into(), group: PermGroup::Installed, note: "Only you".into(), version: "1.0".into(), declared: 0b1011, user: 1, allow: 8, deny: 2, running: 1, locked: false });
     d.settings.perms.sel = d.settings.perms.rows.len() - 1;
     d.render(); save(d.back(), "perms-installed");
     d.settings.perms.sel = 0;

@@ -147,8 +147,7 @@ impl Desktop {
     fn under_pointer(&self) -> Option<usize> {
         let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
         let ox = self.over_x(x);
-        let (sx, sy, sw, _) = chrome::shelf_layout(self.w as f32, self.h as f32);
-        if (x >= 0.0 && x < self.w as f32 && y >= 0.0 && y < BAR_H) || (y >= sy && y < sy + SHELF_H && ox >= sx && ox < sx + sw) { return None; }
+        if (x >= 0.0 && x < self.w as f32 && y >= 0.0 && y < BAR_H) || self.shelf_place().contains(ox, y) { return None; }
         (0..self.wins.len()).rev().find(|&i| !self.wins[i].min && self.wins[i].r.contains(x, y))
     }
     /// The program of window `i` and the pointer's place in its content.

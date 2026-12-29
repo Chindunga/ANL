@@ -4,3 +4,4 @@ abi=1
 title=Text Editor
 summary=Opens, changes and saves plain text files
 permissions=files.read,files.write
+icon=#C5B8FF #5B4BC4; box 26 18 48 64 8 #FFFFFF; line 35 34 65 34 5 #8E83D6; line 35 46 65 46 5 #8E83D6; line 35 58 50 58 5 #8E83D6; poly 80 45 87 52 63 77 53 80 56 70 #FFB547; poly 80 45 87 52 83 56 76 49 #F0685C; poly 53 80 55 74 59 78 #43357F

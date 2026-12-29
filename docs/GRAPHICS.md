@@ -123,6 +123,20 @@ the text goes with the pointer, drawn like a menu over the windows, on every dis
 - **Its name** shows for a moment in the middle of the screen, and the screen reader says it.
 - **All displays change together.** The desktops are the session's: they are as they were when the person comes back.
 
+## The shelf
+
+- **What is on it:** the apps that the person keeps there, then the others that are open, in the order in which they were opened, and Public folder at the end. At first
+  Files, Terminal, Find, Settings and Notes are kept. A dot marks what is open.
+- **A click** starts what is not open, brings what is open to the front, and with an app in front goes on to its next window. Its windows on other desktops
+  and minimised ones come up too.
+- **A right click** (or Shift+F10 on the keyboard) opens the item's menu: its windows by their titles, Open or New Window, Keep on the Shelf, Move Left and
+  Move Right, and Close Window or Close All Windows. What is kept, and its order, is a choice of each person's (`shelf` in `~/.aura-prefs`; up to 20 apps).
+- **Its name** shows above the icon that the pointer or the keyboard is on.
+- **When it gets full** the icons shrink, down to two fifths. Whatever does not fit then is reached with Alt+Tab, the Window menu and the Task Manager.
+- Programs that belong to no package (developer programs started in the Terminal) have an icon for each window, with the general sign, and cannot be kept.
+- An app's name and icon come from its signed manifest ([the icon](APP-PACKAGES.md#the-icon)). The shell reads them, `gfx/src/icons/sign.rs` draws them.
+- Host tests `gfx/tests/shelf.rs`; `aurora-preview shelf` draws the pictures; QEMU suite `display` (`shelf_work`).
+
 ## Windows that open again
 
 Whoever wants it finds their windows again when they sign in after a restart (`wins reopen on`, Settings > Appearance; off until

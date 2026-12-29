@@ -124,8 +124,9 @@ record!(MediaInfo { title, video, audio, output, dur_ms });
 record!(HardwareSnapshot { cpu_model, pci_functions, usb_devices, audio_ready, ethernet });
 record!(TaskSnapshot { system_cpu, ram_used, ram_total, disk_busy, disk_rates, gpu_busy, hardware, worker_cpu, workers, heap_used, heap_total, processes });
 record!(ServiceRow { name, state, note, own });
-record!(PermRow { name, title, group, note, version, declared, user, allow, deny, running, locked });
-record!(PkgRow { name, title, summary, version, tool, perms, requires, installed, update, source, signer, previous, away, coming, base, waits });
+record!(PermRow { name, title, group, note, version, declared, user, allow, deny, running, locked, icon });
+record!(AppFace { name, title, icon });
+record!(PkgRow { name, title, summary, version, tool, perms, requires, installed, update, source, signer, previous, away, coming, base, waits, icon });
 record!(UpdateNote { server, state, trouble, auto });
 record!(PrinterRow { name, uri, heard, can, encrypted, trusted, shown });
 record!(PrinterSearch { looking, made, found });
@@ -374,6 +375,7 @@ calls! {
     74 mut set_volume(percent: u8 => u8, muted: bool => bool) -> ();
     75 mut keep_windows(list: &str => String) -> Result<(), String>;
     76 mut next_keyboard() -> ();
+    77 mut app_face(app: &str => String) -> Option<AppFace>;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

@@ -16,7 +16,7 @@
 //! the kernel's credentials after an explicit check, so an app can never edit them.
 use super::*;
 use apppkg::{Avail, Kind, Manifest, Perms};
-use aurora_gfx::provider::{PermGroup, PermRow, PkgRow};
+use aurora_gfx::provider::{AppFace, PermGroup, PermRow, PkgRow};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scope { User, System, Tool, /** Part of the system, under `/System/Applications`. */ Sealed }
@@ -37,6 +37,11 @@ pub const BUILT_IN: [&str; 8] = ["Files", "Terminal", "Find", "Settings", "Notes
 /// Programs of their own that come sealed with the system: the name `run` knows, and what they are called. Each asks
 /// for its permissions like an installed app. They are renewed with the system, never installed, changed or removed.
 pub const SEALED: [(&str, &str); 3] = [("edit", "Text Editor"), ("pictures", "Pictures"), ("pdfview", "PDF Viewer")];
+
+/// Packages of which the session remembers what they are called and look like.
+const FACES: usize = 64;
+/// One of them, as it was in this file (inode, size, and when it was made and changed).
+pub(crate) struct FaceKept { path: String, stamp: (u32, u64, u64, u64), face: AppFace }
 
 fn lib_dirs(home: &str) -> [String; 3] {
     [format!("{}/Library", home), format!("{}/Library/Application Support", home), format!("{}/Library/Preferences", home)]
@@ -111,6 +116,30 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             Some(l) => Err(style::strip(l).trim_start_matches("run: ").to_string()),
             None => Err(String::from("it did not start")),
         }
+    }
+
+    /// What the app `run` would start by this name (or one of the system's, by what it is called) is called, and its icon. A package
+    /// is read once: after that it is asked for only whether it is still the same file.
+    pub fn app_face(&mut self, app: &str) -> Option<AppFace> {
+        if app.is_empty() || app.contains('/') { return None; }
+        let sealed = SEALED.iter().find(|(n, t)| *n == app || t.eq_ignore_ascii_case(app)).map(|s| (String::from(apppkg::SYSTEM_APPS), s.1, Scope::Sealed));
+        let user = format!("{}/Applications", self.me.home);
+        let places = sealed.into_iter().chain([(user, app, Scope::User), (apppkg::APPS.to_string(), app, Scope::System), (apppkg::TOOLS.to_string(), app, Scope::Tool)]);
+        for (dir, name, scope) in places.collect::<Vec<_>>() {
+            let c = if scope == Scope::User { self.cred() } else { Cred::KERNEL };
+            let path = format!("{}/{}/Contents/package", dir, apppkg::bundle_name(name));
+            let Ok(st) = self.fs.stat(&c, &path) else { continue };
+            let stamp = (st.ino, st.size, st.ctime, st.mtime);
+            if let Some(k) = self.faces.iter().find(|k| k.path == path && k.stamp == stamp) { return Some(k.face.clone()); }
+            let b = if scope == Scope::Sealed { self.sealed_bundle(app) } else { self.read_bundle(&c, &dir, app, scope) };
+            let Some(Bundle { m, .. }) = b else { continue };
+            let face = AppFace { title: if m.title.is_empty() { m.name.clone() } else { m.title }, name: m.name, icon: m.icon };
+            self.faces.retain(|k| k.path != path);
+            if self.faces.len() >= FACES { self.faces.remove(0); }
+            self.faces.push(FaceKept { path, stamp, face: face.clone() });
+            return Some(face);
+        }
+        None
     }
 
     /// The app that opens files with this ending, by its manifest's `opens`: one of yours first.
@@ -546,7 +575,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             version: m.version_text(), tool: m.kind == Kind::Tool, perms: m.perms.0, requires: m.requires.clone(),
             installed: installed.map(|b| (b.m.version_text(), b.scope != Scope::User)),
             update: installed.is_some_and(|b| b.m.version < m.version), source: source.to_string(), signer: signer.to_string(),
-            previous, away: 0, coming: false,
+            previous, away: 0, coming: false, icon: m.icon.clone(),
         }
     }
 
@@ -866,7 +895,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let uid = self.me.uid;
         let mut rows: Vec<PermRow> = BUILT_IN.iter().map(|n| PermRow {
             name: n.to_string(), title: n.to_string(), group: PermGroup::BuiltIn, note: String::from("Built in, sealed"), version: String::new(),
-            declared: 0, user: 0, allow: 0, deny: 0, running: 0, locked: true,
+            declared: 0, user: 0, allow: 0, deny: 0, running: 0, locked: true, icon: String::new(),
         }).collect();
         let mut all = self.sealed_bundles();
         all.extend(self.installed_bundles());
@@ -876,7 +905,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             rows.push(PermRow {
                 name: b.m.name.clone(), title: if b.m.title.is_empty() { b.m.name.clone() } else { b.m.title.clone() }, group: PermGroup::Installed,
                 note: String::from(match b.scope { Scope::User => "Only you", Scope::System => "Everyone", Scope::Tool => "Tool, everyone", Scope::Sealed => "Part of the system" }),
-                version: b.m.version_text(), declared: b.m.perms.0, user: user.0, allow: allow.0, deny: deny.0, running: 0, locked: false,
+                version: b.m.version_text(), declared: b.m.perms.0, user: user.0, allow: allow.0, deny: deny.0, running: 0, locked: false, icon: b.m.icon.clone(),
             });
         }
         rows

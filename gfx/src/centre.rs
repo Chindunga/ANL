@@ -10,7 +10,7 @@
 
 use crate::canvas::{mix, Canvas, Color};
 use crate::desktop::Rect;
-use crate::icons::{self, AppIcon};
+use crate::icons::{self, Sign};
 use crate::provider::Act;
 use crate::text::{Face, Fonts};
 use crate::theme::*;
@@ -225,7 +225,7 @@ pub const TILE_H: f32 = 138.0;
 const TILE_GAP: f32 = 12.0;
 
 /// One window in the switcher: icon, title, and its picture (the window's last drawn body), if any.
-pub struct Tile<'a> { pub icon: AppIcon, pub title: String, pub pixels: Option<&'a Canvas> }
+pub struct Tile<'a> { pub icon: Sign, pub title: String, pub pixels: Option<&'a Canvas> }
 
 /// How many tiles fit on one row of a screen `w` wide.
 pub fn per_row(w: f32) -> usize { (((w - 80.0) + TILE_GAP) / (TILE_W + TILE_GAP)).max(1.0) as usize }
@@ -256,8 +256,8 @@ pub fn switcher(cv: &mut Canvas, f: &mut Fonts, tiles: &[Tile], sel: usize, acce
         }
         let pane = Rect::new(x + 6.0, y + 6.0, TILE_W - 12.0, TILE_H - 40.0);
         cv.fill_rrect(pane.x, pane.y, pane.w, pane.h, 8.0, mix(GLASS_TINT, WHITE, 0.08), 1.0);
-        match t.pixels { Some(src) => cv.picture(src, (pane.x, pane.y, pane.w, pane.h)), None => icons::app(cv, t.icon, pane.x + pane.w * 0.5, pane.y + pane.h * 0.5, 40.0) }
-        icons::app(cv, t.icon, x + 16.0, y + TILE_H - 17.0, 18.0);
+        match t.pixels { Some(src) => cv.picture(src, (pane.x, pane.y, pane.w, pane.h)), None => t.icon.draw(cv, pane.x + pane.w * 0.5, pane.y + pane.h * 0.5, 40.0) }
+        t.icon.draw(cv, x + 16.0, y + TILE_H - 17.0, 18.0);
         let title = f.fit(if i == sel { Face::Semibold } else { Face::Regular }, T_SMALL, &t.title, TILE_W - 40.0, "\u{2026}");
         f.draw(cv, if i == sel { Face::Semibold } else { Face::Regular }, T_SMALL, x + 30.0, y + TILE_H - 13.0, &title, ON_GLASS, 1.0, 0.0);
     }

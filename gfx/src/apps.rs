@@ -936,11 +936,11 @@ pub struct NotesState { pub path: String, pub text: String, pub note: String, pu
 
 /// Another program's window: a title bar, then its surface's pixels (`w` x `h`, row by row).
 /// `px`: the program's picture of `w` x `h` points, drawn with the scale `of`.
-pub fn client(cv: &mut Canvas, f: &mut Fonts, title: &str, px: &[u32], (w, h): (usize, usize), of: crate::scale::Scale, pal: &Pal) {
+pub fn client(cv: &mut Canvas, f: &mut Fonts, sign: &icons::Sign, title: &str, px: &[u32], (w, h): (usize, usize), of: crate::scale::Scale, pal: &Pal) {
     let (cw, ch) = (cv.w as f32, cv.h as f32);
     cv.fill_rrect(0.0, 0.0, cw, ch, WIN_R, pal.surface, 1.0);
     let hy = TITLE_H * 0.5;
-    icons::app(cv, icons::AppIcon::Program, 30.0, hy, 26.0);
+    sign.draw(cv, 30.0, hy, 26.0);
     f.draw(cv, Face::Semibold, T_TITLE, 52.0, hy + 5.5, title, pal.ink, 1.0, 0.0);
     controls(cv, cw - 8.0, hy, pal.dark);
     let top = TITLE_H as usize;

@@ -681,6 +681,35 @@ fn files_are_opened_by_the_app_that_says_so() {
 }
 
 #[test]
+fn what_an_app_is_called_and_looks_like() {
+    let mut s = fresh();
+    let icon = |c: &str| std::format!("title=Unzip\nicon=#{c} #101010; disc 50 50 30 #FFFFFF\n");
+    put(&mut s, "/tmp/a.aap", &package_named("unzip", "1.0.0", "files.read", &icon("202020")));
+    put(&mut s, "/tmp/b.aap", &package_named("unzip", "1.1.0", "files.read", &icon("303030")));
+    put(&mut s, "/tmp/c.aap", &package_named("plain", "1.0.0", "", ""));
+    s.exec("become alice 1111");
+    assert_eq!(s.app_face("unzip"), None);
+    s.exec("install /tmp/a.aap");
+    s.exec("install /tmp/c.aap");
+    let f = s.app_face("unzip").unwrap();
+    assert_eq!((f.name.as_str(), f.title.as_str(), f.icon.starts_with("#202020 ")), ("unzip", "Unzip", true));
+    assert_eq!(s.app_face("unzip"), Some(f), "and from memory the same");
+    assert_eq!(s.app_face("plain").map(|f| (f.title, f.icon)), Some(("plain".into(), "".into())));
+    for no in ["", "Unzip", "../unzip", "nobody"] { assert_eq!(s.app_face(no), None, "{no}"); }
+    // Renewed it looks as the new one says; others do not have it; and it goes when it is removed.
+    let t = text(&s.exec("install /tmp/b.aap"));
+    assert!(s.app_face("unzip").unwrap().icon.starts_with("#303030 "), "{t}");
+    let row = s.permission_rows().into_iter().find(|r| r.name == "unzip").unwrap();
+    assert!(row.icon.starts_with("#303030 "));
+    s.exec("become bob 2222");
+    assert_eq!(s.app_face("unzip"), None);
+    s.exec("become alice 1111");
+    assert!(s.app_face("unzip").is_some());
+    s.exec("uninstall unzip");
+    assert_eq!(s.app_face("unzip"), None);
+}
+
+#[test]
 fn bundles_scopes_and_upgrade_rules() {
     let mut s = fresh();
     put(&mut s, "/tmp/demo.aap", &package("1.0.0", "files.read,network"));

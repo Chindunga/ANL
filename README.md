@@ -321,6 +321,8 @@ real volumes when running serial-traced diagnostic media.
   ([how both work](docs/GRAPHICS.md#screenshots)).
 - Super+F6 focuses the shelf. Use Left/Right or Tab/Shift+Tab to move,
   Home/End to jump, Enter/Space to open, and Esc to return to the desktop.
+  Shift+F10 or a right click opens an item's menu: its windows, Keep on the
+  Shelf, and where it stands ([more](docs/GRAPHICS.md#the-shelf)).
   A high-contrast outline and label identify the focused item.
 - Alt+Tab and Alt+Shift+Tab cycle through visible windows in a fixed order.
   Super+Up maximizes or restores the focused window, and Alt+F4 closes it.

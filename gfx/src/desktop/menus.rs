@@ -210,7 +210,7 @@ impl Desktop {
         m.held = held;
         self.show_menu(m, menubar::TITLES.get(title).copied().unwrap_or("of the program"), keyboard);
     }
-    fn show_menu(&mut self, mut m: Menu, name: &str, keyboard: bool) {
+    pub(super) fn show_menu(&mut self, mut m: Menu, name: &str, keyboard: bool) {
         if keyboard { m.sel = m.step(false); }
         self.trace.push(format!("menu: {} ({} item(s))", name, m.items.len()));
         self.present_anywhere(m.extent());
@@ -264,8 +264,8 @@ impl Desktop {
         if self.shelf_focus.is_some() { self.set_shelf_focus(None); }
         let (wf, ox) = (self.w as f32, self.over_x(x));
         if x >= 0.0 && x < wf && y >= 0.0 && y < BAR_H { return Redraw::None; }
-        let (sx, sy, sw, _) = chrome::shelf_layout(wf, self.h as f32);
-        if y >= sy && y < sy + SHELF_H && ox >= sx && ox < sx + sw { return Redraw::None; }
+        let place = self.shelf_place();
+        if place.contains(ox, y) { return place.at(ox).map_or(Redraw::None, |it| self.shelf_menu(it, false)); }
         let Some(i) = (0..self.wins.len()).rev().find(|&i| !self.wins[i].min && self.wins[i].r.contains(x, y)) else { return self.menu_on(On::Desktop, (x, y), false) };
         if i + 1 != self.wins.len() { self.raise(i); }
         let Some((app, r)) = self.wins.last().map(|w| (w.app, w.r)) else { return Redraw::None };
@@ -295,8 +295,9 @@ impl Desktop {
 
     /// The Menu key: the same for what the keyboard is on.
     pub(super) fn menu_key(&mut self) -> Redraw {
-        if self.find_open || self.shelf_focus.is_some() { return Redraw::None; }
+        if self.find_open { return Redraw::None; }
         if self.switcher.is_some() { self.hide_switcher(); }
+        if let Some(it) = self.shelf_focus { return self.shelf_menu(it, true); }
         let Some((app, r)) = self.wins.last().filter(|w| !w.min).map(|w| (w.app, w.r)) else { return Redraw::None };
         let (on, x, y) = match app {
             App::Files if self.files.error.is_none() => {
@@ -457,7 +458,11 @@ impl Desktop {
             Cmd::Size => { self.start_placing(true); }
             Cmd::Close => if let Some(a) = front { self.close(a); },
             Cmd::Next => { self.key(Key::CycleWindow(false), p); }
-            Cmd::Window(a) => if self.idx(a).is_some() { self.ensure_open(a, p); },
+            Cmd::Window(a) => if self.idx(a).is_some() {
+                if self.shelf_focus.is_some() { self.set_shelf_focus(None); }
+                self.ensure_open(a, p);
+            },
+            Cmd::Shelf(it, what) => self.shelf_do(it, what, p),
             Cmd::Find => self.set_find(true, p),
             Cmd::Notifications => self.centre_keys(),
             Cmd::Wifi => self.set_wifi(true, p),

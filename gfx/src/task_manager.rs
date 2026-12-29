@@ -1,8 +1,8 @@
 //! Aurora's first-party activity view. Previews are downsampled compositor
 //! window surfaces, never screenshots of the screen or exported frame data.
 use crate::canvas::{mix, Canvas, Color};
-use crate::desktop::{App, Rect};
-use crate::icons::{self, AppIcon};
+use crate::desktop::Rect;
+use crate::icons::{self, AppIcon, Sign};
 use crate::provider::{ServiceRow, TaskSnapshot};
 use crate::text::{Face, Fonts};
 use crate::theme::*;
@@ -156,7 +156,9 @@ impl State {
 }
 
 pub struct Preview<'a> {
-    pub app: App,
+    pub sign: Sign,
+    /// The window's title.
+    pub name: String,
     pub pixels: Option<&'a Canvas>,
     /// Why it does not show.
     pub away: Option<&'static str>,
@@ -487,12 +489,12 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
                 f.draw_centered(cv, Face::Regular, T_SMALL, pane.x+pane.w*0.5, pane.y+pane.h*0.5+4.0, tr("Terminal input hidden"), pal.ink2, 1.0);
             }
             let cy = r.y + r.h - 17.0;
-            icons::app(cv, AppIcon::builtin(win.app.name()).unwrap_or(AppIcon::Program), r.x + 21.0, cy, 20.0);
-            f.draw(cv, Face::Semibold, T_BODY, r.x + 36.0, cy + 4.5, tr(win.app.name()), pal.ink, 1.0, 0.0);
-            if r.w >= 146.0 {
-                f.draw_right(cv, Face::Regular, T_SMALL, r.x + r.w - 11.0, cy + 4.0,
-                    win.away.unwrap_or(tr("Live")), pal.ink2, 1.0);
-            }
+            win.sign.draw(cv, r.x + 21.0, cy, 20.0);
+            let away = if r.w >= 146.0 { win.away.unwrap_or(tr("Live")) } else { "" };
+            f.draw_right(cv, Face::Regular, T_SMALL, r.x + r.w - 11.0, cy + 4.0, away, pal.ink2, 1.0);
+            let room = r.w - 50.0 - if away.is_empty() { 0.0 } else { f.measure(Face::Regular, T_SMALL, away, 0.0) + 8.0 };
+            let name = f.fit(Face::Semibold, T_BODY, &win.name, room, "\u{2026}");
+            f.draw(cv, Face::Semibold, T_BODY, r.x + 36.0, cy + 4.5, &name, pal.ink, 1.0, 0.0);
         }
     }
     if s.view == View::Services && s.detail.is_some() {

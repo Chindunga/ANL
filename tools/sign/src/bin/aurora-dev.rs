@@ -162,6 +162,7 @@ fn main() {
             if let Some(h) = &m.hosts { println!("connects to {}", apppkg::reach::text(h)); }
             println!("sandbox     {}", m.sandbox.name());
             if !m.opens.is_empty() { println!("opens       {}", m.opens.join(", ")); }
+            println!("icon        {}", if m.icon.is_empty() { "none of its own" } else { "its own" });
             println!("needs       {}", if m.requires.is_empty() { String::from("nothing") } else { m.requires.join(", ") });
             // The certificate can be read without the build key; whether it is genuine needs --root.
             let cert = match developer::split(&file) {

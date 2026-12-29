@@ -72,13 +72,36 @@ The manifest schema (version 1) is fixed by `apppkg::parse_manifest`:
 | `hosts` | no | the only hosts the app may connect to (below). Needs the `network` permission; without the key, `network` reaches any host |
 | `sandbox` | no | `none` (default), `app`, `compute`, `filter`, `server`. Required for developer packages |
 | `opens` | no | endings of the files it opens, such as `zip,jar`: 1 to 16, of `a-z` and `0-9`. Not for tools |
+| `icon` | no | the app's icon, a small drawing (below): up to 900 characters |
 
 The program's code, data and first stack may take 2 MiB of memory (`apppkg::size`); a larger one is refused when the package is
 built, as the kernel would not start it. What it asks for while it runs does not count.
 
-The manifest is at most 1 KiB of UTF-8, one `key=value` per line, with no duplicate or unknown keys. An older
+The manifest is at most 2 KiB of UTF-8, one `key=value` per line, with no duplicate or unknown keys. An older
 system refuses a package with a key it does not know, instead of ignoring a limit.
 `aurora-sign <key-dir> <out-dir> app:<manifest>:<elf>` builds a package.
+
+### The icon
+
+`icon = #91BEFB #435DA7; box 24 20 52 60 9 #FFFFFF; line 34 38 66 38 5 #435DA7` is a small drawing. It is signed with the app, needs no picture decoder, and is
+as sharp at every size as the screen is. It shows in the app's windows, on the shelf, in Find, the window switcher, the Task Manager, Software and the system's
+questions about the app. An app without one has the general icon.
+
+First come the two colours of the tile, at its top and its bottom; the desktop gives it its round corners, light and shadow, so that all icons belong together. Then
+come up to 24 shapes, each drawn over those before it. Places and sizes are whole hundredths of the tile (0 to 100), from its upper left corner. A colour
+is `#RRGGBB`, or `#RRGGBBAA` for one that lets through what is under it.
+
+| Shape | |
+|---|---|
+| `box x y w h r colour` | a box with round corners of radius `r` |
+| `frame x y w h r t colour` | only its edge, `t` thick, inside of it |
+| `disc x y r colour` | a disc around a point |
+| `ring x y r t colour` | only its edge, `t` thick, inside of it |
+| `line x y x y t colour` | a line `t` thick with round ends |
+| `poly x y x y x y ... colour` | what lies between 3 to 8 corners |
+
+A package whose icon cannot be read is refused, already when it is built. Systems before this version refuse any package with the key, as they do for each key
+that they do not know: an app that is meant for them too leaves it out. Host tests in `apppkg/src/icon.rs` and `gfx/tests/shelf.rs`.
 
 ### Kinds of file
 
@@ -395,7 +418,7 @@ installed from the Terminal shows. Tested by the host test `package_updates_use_
   every system-call group; one with it is filtered by group and path, not by
   each call's other arguments. Network access is limited only by the `hosts` key.
 - System Integrity is enforced by the running system's call layer only.
-- Software is not on the shelf; open it from Find or `open Software`.
+- Software is not on the shelf until somebody keeps it there; open it from Find or `open Software`.
 - Screen reader support is not claimed.
 - Updates are fetched on their own and installed when a person says so. There are no deltas of the system itself.
 - Not verified on physical hardware.

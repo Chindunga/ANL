@@ -4,3 +4,4 @@ abi=1
 title=Pictures
 summary=Shows PNG, JPEG and BMP pictures
 permissions=files.read
+icon=#FFC2D8 #C2467F; box 17 23 66 54 9 #FFFFFF; box 23 29 54 42 4 #8FD3F6; disc 65 40 6 #FFD75E; poly 23 67 40 45 54 62 54 71 23 71 #3E9C74; poly 42 71 59 52 77 70 77 71 #2C7A5B; box 23 66 54 5 0 #2C7A5B

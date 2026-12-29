@@ -603,53 +603,87 @@ mod bar_tests {
 
 // ---------------------------------------------------------------- shelf
 
+/// What stands on the shelf.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ShelfItem { Files, Terminal, Find, Settings, Notes, Public }
+pub enum ShelfItem {
+    Files, Terminal, Find, Settings, Notes, Player, TaskManager, Software,
+    /// The public folder, always the last.
+    Public,
+    /// A program, by the number the desktop has for it.
+    Program(u8),
+    /// A window (its slot) of one that is no app and cannot be started from here.
+    Window(u8),
+}
 
 impl ShelfItem {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Files => "Files", Self::Terminal => "Terminal", Self::Find => "Find",
-            Self::Settings => "Settings", Self::Notes => "Notes", Self::Public => "Public folder",
-        }
-    }
+    /// The desktop's own: the word each is kept by, what it is called, and its icon.
+    pub const OWN: [(ShelfItem, &'static str, &'static str, AppIcon); 9] = [
+        (Self::Files, "files", "Files", AppIcon::Files), (Self::Terminal, "terminal", "Terminal", AppIcon::Terminal), (Self::Find, "find", "Find", AppIcon::Find),
+        (Self::Settings, "settings", "Settings", AppIcon::Settings), (Self::Notes, "notes", "Notes", AppIcon::Notes), (Self::Player, "player", "Player", AppIcon::Player),
+        (Self::TaskManager, "tasks", "Task Manager", AppIcon::TaskManager), (Self::Software, "software", "Software", AppIcon::Software),
+        (Self::Public, "public", "Public folder", AppIcon::Public)];
+    pub fn own(self) -> Option<&'static (ShelfItem, &'static str, &'static str, AppIcon)> { Self::OWN.iter().find(|o| o.0 == self) }
 }
 
-pub const SHELF_ITEMS: [ShelfItem; 6] = [ShelfItem::Files, ShelfItem::Terminal, ShelfItem::Find, ShelfItem::Settings, ShelfItem::Notes, ShelfItem::Public];
+/// What is on the shelf unless somebody chose otherwise (the public folder follows).
+pub const SHELF_FIRST: [ShelfItem; 5] = [ShelfItem::Files, ShelfItem::Terminal, ShelfItem::Find, ShelfItem::Settings, ShelfItem::Notes];
+/// Items it has room for.
+pub const SHELF_MOST: usize = 32;
 
-/// (shelf x, y, width, [(item, icon centre x)])
-pub fn shelf_layout(w: f32, h: f32) -> (f32, f32, f32, [(ShelfItem, f32); 6]) {
-    let n = 6.0;
-    let sw = 2.0 * 14.0 + n * SHELF_ICON + (n - 1.0) * SHELF_GAP + 18.0;
-    let (sx, sy) = ((w - sw) * 0.5, h - 12.0 - SHELF_H);
-    let mut out = [(ShelfItem::Files, 0.0); 6];
-    let mut ix = sx + 14.0 + SHELF_ICON * 0.5;
-    for (i, it) in SHELF_ITEMS.iter().enumerate() {
-        if *it == ShelfItem::Public { ix += 18.0; }
-        out[i] = (*it, ix);
-        ix += SHELF_ICON + SHELF_GAP;
-    }
-    (sx, sy, sw, out)
+/// Where the shelf is, and where on it everything is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ShelfPlace {
+    pub x: f32, pub y: f32, pub w: f32,
+    /// How wide an icon is: a full shelf has smaller ones.
+    pub icon: f32,
+    items: [(ShelfItem, f32); SHELF_MOST],
+    n: usize,
+}
+impl ShelfPlace {
+    /// Each with the middle of its icon, from the left.
+    pub fn items(&self) -> &[(ShelfItem, f32)] { &self.items[..self.n] }
+    pub fn contains(&self, x: f32, y: f32) -> bool { y >= self.y && y < self.y + SHELF_H && x >= self.x && x < self.x + self.w }
+    /// What is at `x`. Between two icons it is neither.
+    pub fn at(&self, x: f32) -> Option<ShelfItem> { self.items().iter().find(|i| (x - i.1).abs() <= self.icon * 0.5 + 5.0).map(|i| i.0) }
+    pub fn middle_of(&self, it: ShelfItem) -> Option<f32> { self.items().iter().find(|i| i.0 == it).map(|i| i.1) }
 }
 
-pub fn shelf(cv: &mut Canvas, running: &dyn Fn(ShelfItem) -> bool, accent: Color, w: f32, h: f32) {
-    let (sx, sy, sw, items) = shelf_layout(w, h);
+pub fn shelf_top(h: f32) -> f32 { h - 12.0 - SHELF_H }
+
+/// The shelf with these on it, from the left; the public folder stands apart.
+pub fn shelf_layout(of: &[ShelfItem], w: f32, h: f32) -> ShelfPlace {
+    const ENDS: f32 = 28.0;
+    const APART: f32 = 18.0;
+    let of = &of[..of.len().min(SHELF_MOST)];
+    let n = of.len() as f32;
+    let k = ((w - 24.0 - ENDS - APART) / (n * (SHELF_ICON + SHELF_GAP) - SHELF_GAP)).clamp(0.4, 1.0);
+    let (icon, gap) = ((SHELF_ICON * k) as i32 as f32, SHELF_GAP * k);
+    let w0 = ENDS + n * icon + (n - 1.0).max(0.0) * gap + APART;
+    let (x, y) = ((w - w0) * 0.5, shelf_top(h));
+    let mut out = ShelfPlace { x, y, w: w0, icon, items: [(ShelfItem::Files, 0.0); SHELF_MOST], n: of.len() };
+    let mut at = x + ENDS * 0.5 + icon * 0.5;
+    for (i, it) in of.iter().enumerate() {
+        if *it == ShelfItem::Public { at += APART; }
+        out.items[i] = (*it, at);
+        at += icon + gap;
+    }
+    out
+}
+
+/// `signs`: the icon of each item, and whether it is open.
+pub fn shelf(cv: &mut Canvas, place: &ShelfPlace, signs: &[(icons::Sign, bool)], accent: Color) {
+    let (sx, sy, sw) = (place.x, place.y, place.w);
     cv.shadow(sx, sy + 6.0, sw, SHELF_H, SHELF_R, 18.0, BLACK, 0.45);
     cv.glass(sx, sy, sw, SHELF_H, SHELF_R, 12, GLASS_TINT, 0.64);
     cv.stroke_rrect(sx, sy, sw, SHELF_H, SHELF_R, 1.0, WHITE, 0.24);
-    let icy = sy + 29.0;
-    for (it, ix) in items.iter() {
-        let icon = match it {
-            ShelfItem::Files => AppIcon::Files, ShelfItem::Terminal => AppIcon::Terminal, ShelfItem::Find => AppIcon::Find,
-            ShelfItem::Settings => AppIcon::Settings, ShelfItem::Notes => AppIcon::Notes, ShelfItem::Public => AppIcon::Public,
-        };
-        if *it == ShelfItem::Public {
-            cv.fill_rect((ix - SHELF_ICON * 0.5 - 15.0) as i32, (sy + 14.0) as i32, 1, 36, WHITE, 0.18);
-        }
-        icons::app(cv, icon, *ix, icy, SHELF_ICON);
-        if running(*it) { cv.fill_circle(*ix, sy + SHELF_H - 6.5, 2.5, accent, 1.0); }
+    for ((it, ix), (sign, open)) in place.items().iter().zip(signs) {
+        if *it == ShelfItem::Public { cv.fill_rect((ix - place.icon * 0.5 - 15.0) as i32, (sy + 14.0) as i32, 1, 36, WHITE, 0.18); }
+        sign.draw(cv, *ix, sy + SHELF_MID, place.icon);
+        if *open { cv.fill_circle(*ix, sy + SHELF_H - 6.5, 2.5, accent, 1.0); }
     }
 }
+/// The middle of its icons, from its upper edge.
+pub const SHELF_MID: f32 = 29.0;
 
 // ---------------------------------------------------------------- Find
 
@@ -662,7 +696,7 @@ pub fn find_rect(w: f32, rows: usize) -> (f32, f32, f32, f32) {
 }
 pub fn find_row_y(w: f32, i: usize) -> f32 { find_rect(w, 1).1 + 130.0 + i as f32 * 52.0 }
 
-pub struct FindView<'a> { pub query: &'a str, pub sel: usize, pub hits: &'a [Found], pub user: &'a str, pub admin: bool, pub accent: Color }
+pub struct FindView<'a> { pub query: &'a str, pub sel: usize, pub hits: &'a [Found], /** The icons of the apps among them, each at the hit's number; none: what is known by name. */ pub signs: &'a [icons::Sign], pub user: &'a str, pub admin: bool, pub accent: Color }
 
 /// `backdrop` is the pre-blurred region covering the largest panel.
 pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &Blurred, w: f32) {
@@ -727,7 +761,10 @@ pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &Blurr
         match e.kind {
             Kind::Folder => icons::folder_rich(cv, icx - 15.0, icy - 11.0, 30.0, 22.0, &e.name, acc, 0),
             Kind::Document => icons::file(cv, icons::FileIcon::for_name(&e.name, e.path.strip_prefix("/bin/").is_some_and(|p| !p.contains('/'))).0, icx, icy, 29.0),
-            Kind::App => icons::app(cv, AppIcon::builtin(&e.name).or_else(|| AppIcon::launcher(&e.name)).unwrap_or(AppIcon::Program), icx, icy, 30.0),
+            Kind::App => match v.signs.get(i) {
+                Some(s) => s.draw(cv, icx, icy, 30.0),
+                None => icons::app(cv, AppIcon::builtin(&e.name).or_else(|| AppIcon::launcher(&e.name)).unwrap_or(AppIcon::Program), icx, icy, 30.0),
+            },
             Kind::Setting => icons::app(cv, AppIcon::Settings, icx, icy, 30.0),
         }
         let (badge, bc) = match &e.vis {

@@ -5,6 +5,9 @@ use crate::theme::*;
 #[path = "icons/identity.rs"]
 mod identity;
 pub use identity::{app, file, hue, play, AppIcon, FileIcon};
+#[path = "icons/sign.rs"]
+mod sign;
+pub use sign::Sign;
 
 pub fn magnifier(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
     if cv.is_turned() { return cv.upright(cx, 0.0, |cv, cx| magnifier(cv, cx, cy, s, c, a)); }

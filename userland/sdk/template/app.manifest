@@ -4,3 +4,4 @@ abi=1
 title=Starter
 summary=A first SDK app: a field and a button
 permissions=
+icon=#9BE8C8 #1F7F6B; box 24 30 52 16 6 #FFFFFF; line 32 38 48 38 4 #7FBFAE; box 34 54 32 16 6 #FFD166

@@ -15,6 +15,7 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+pub mod icon;
 pub mod reach;
 pub mod size;
 pub mod packed;
@@ -23,7 +24,7 @@ pub mod developer;
 pub mod updates;
 
 pub const MAGIC: &[u8; 4] = b"AAP1";
-pub const MAX_MANIFEST: usize = 1024;
+pub const MAX_MANIFEST: usize = 2048;
 pub const MAX_NAME: usize = 15;
 /// Every install is one self-contained bundle folder, `<name>.app`:
 /// `Contents/manifest`, `Contents/package` (the signed package) and `Contents/receipt`.
@@ -160,6 +161,8 @@ pub struct Manifest {
     pub hosts: Option<Vec<reach::Dest>>,
     /// `opens = zip,jar`: endings of the files it opens, given as its first argument.
     pub opens: Vec<String>,
+    /// `icon = ...`: the drawing that stands for it ([`icon`]), as it is written there; empty: none of its own.
+    pub icon: String,
 }
 
 /// A manifest's sandbox. `None` keeps the permission checks alone. `App` keeps every call group a desktop app
@@ -350,7 +353,7 @@ pub fn parse_manifest(text: &[u8]) -> Result<Manifest, &'static str> {
     let text = core::str::from_utf8(text).map_err(|_| "manifest is not UTF-8")?;
     let (mut name, mut version, mut abi, mut perms) = (None, None, None, None);
     let (mut kind, mut title, mut summary, mut requires) = (None, None, None, None);
-    let (mut sandbox, mut hosts, mut opens) = (None, None, None);
+    let (mut sandbox, mut hosts, mut opens, mut icon) = (None, None, None, None);
     let plain = |v: &str, max: usize| !v.is_empty() && v.chars().count() <= max && !v.chars().any(|c| c.is_control());
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let (k, v) = line.split_once('=').ok_or("manifest line without '='")?;
@@ -376,6 +379,7 @@ pub fn parse_manifest(text: &[u8]) -> Result<Manifest, &'static str> {
                 if list.len() > 16 || !list.iter().all(ending) { return Err("opens must be 1 to 16 endings of a-z and 0-9, such as zip"); }
                 opens.replace(list).is_some()
             }
+            "icon" => { icon::parse(v)?; icon.replace(v.to_string()).is_some() }
             _ => return Err("unknown manifest key"),
         };
         if dup { return Err("duplicate manifest key"); }
@@ -389,7 +393,7 @@ pub fn parse_manifest(text: &[u8]) -> Result<Manifest, &'static str> {
     if hosts.is_some() && !perms.unwrap_or(Perms::NONE).contains(Perms::NETWORK) { return Err("hosts needs the network permission"); }
     if opens.is_some() && kind == Some(Kind::Tool) { return Err("a tool has no window to open files in"); }
     Ok(Manifest { title: title.unwrap_or_else(|| name.clone()), name, version: version.ok_or("manifest has no version")?, abi, perms: perms.unwrap_or(Perms::NONE),
-        kind: kind.unwrap_or(Kind::App), summary: summary.unwrap_or_default(), requires, sandbox: sandbox.unwrap_or_default(), hosts, opens: opens.unwrap_or_default() })
+        kind: kind.unwrap_or(Kind::App), summary: summary.unwrap_or_default(), requires, sandbox: sandbox.unwrap_or_default(), hosts, opens: opens.unwrap_or_default(), icon: icon.unwrap_or_default() })
 }
 
 /// Builds the unsigned package body. A program too large to be started is refused here, where it is made.
@@ -680,6 +684,9 @@ mod tests {
         assert_eq!(parse_manifest(M.as_bytes()).unwrap().sandbox, Sandbox::None);
         assert_eq!(parse_manifest(M.as_bytes()).unwrap().hosts, None);
         assert_eq!(parse_manifest(alloc::format!("{}opens=zip, 7z\n", M).as_bytes()).unwrap().opens, ["zip", "7z"]);
+        assert_eq!(parse_manifest(alloc::format!("{}icon = #91BEFB #435DA7; disc 50 50 20 #FFFFFF \n", M).as_bytes()).unwrap().icon, "#91BEFB #435DA7; disc 50 50 20 #FFFFFF");
+        assert_eq!(parse_manifest(M.as_bytes()).unwrap().icon, "");
+        for bad in ["icon=\n", "icon=star.png\n", "icon=#91BEFB #435DA7\nicon=#91BEFB #435DA7\n"] { assert!(parse_manifest(alloc::format!("{}{}", M, bad).as_bytes()).is_err(), "{bad}"); }
         for bad in ["opens=\n", "opens=ZIP\n", "opens=.zip\n", "opens=tar.gz\n", "opens=zip\nopens=jar\n", "opens=zip\nkind=tool\n"] { assert!(parse_manifest(alloc::format!("{}{}", M, bad).as_bytes()).is_err(), "{bad}"); }
         let h = alloc::format!("{}hosts=example.com:443\n", M);
         assert_eq!(parse_manifest(h.as_bytes()).err(), Some("hosts needs the network permission"));

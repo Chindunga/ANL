@@ -5,3 +5,4 @@ title=Archive
 summary=Opens zip archives and makes new ones
 permissions=files.read,files.write
 opens=zip
+icon=#FFE09A #C98A2B; box 18 24 64 18 6 #FFF7E3; box 22 40 56 38 7 #FFFFFF; box 22 40 56 5 0 #E6C98D; box 45 24 10 26 0 #B9771D; line 50 28 50 46 3 #FFE8B8; box 42 50 16 14 5 #B9771D; box 47 55 6 5 2 #FFF7E3

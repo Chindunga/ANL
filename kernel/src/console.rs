@@ -143,7 +143,7 @@ impl Provider for Console {
                 continue;
             }
             let note = if t.name == "aush" || t.owner == "system" { String::from("System service, fixed rights") } else { format!("Program run by {}, signed by the build key", t.owner) };
-            rows.push(PermRow { name: t.name.clone(), title: t.name.clone(), group: PermGroup::Process, note, version: String::new(), declared: 0, user: 0, allow: 0, deny: 0, running: 1, locked: true });
+            rows.push(PermRow { icon: String::new(), name: t.name.clone(), title: t.name.clone(), group: PermGroup::Process, note, version: String::new(), declared: 0, user: 0, allow: 0, deny: 0, running: 1, locked: true });
         }
         rows
     }
@@ -248,6 +248,7 @@ impl Provider for Console {
     fn print_file(&mut self, path: &str, printer: &str, how: &str) -> Result<String, String> { Provider::print_file(&mut self.s, path, printer, how) }
     fn start_app(&mut self, app: &str, file: &str) -> Result<(), String> { Provider::start_app(&mut self.s, app, file) }
     fn opener(&mut self, ending: &str) -> Option<String> { self.s.opener(ending) }
+    fn app_face(&mut self, app: &str) -> Option<aurora_gfx::provider::AppFace> { self.s.app_face(app) }
     fn package_at(&mut self, path: &str) -> Result<aurora_gfx::provider::PkgRow, String> { self.s.package_info(path) }
     fn pending_prompt(&mut self) -> Option<aurora_gfx::provider::PromptReq> {
         // Only the person at the screen answers for their own programs; others wait for their person to return.

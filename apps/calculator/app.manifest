@@ -4,3 +4,4 @@ abi=1
 title=Calculator
 summary=Works out what you type, with exact decimals
 sandbox=app
+icon=#8C99B4 #333D55; box 24 17 52 66 9 #F4F7FC; box 31 24 38 14 4 #2B7A6B; line 54 31 63 31 4 #B9F5E2; disc 36 50 5 #9AA6BE; disc 50 50 5 #9AA6BE; disc 64 50 5 #FF9F43; disc 36 62 5 #9AA6BE; disc 50 62 5 #9AA6BE; disc 64 62 5 #FF9F43; disc 36 74 5 #9AA6BE; disc 50 74 5 #9AA6BE; disc 64 74 5 #FF9F43

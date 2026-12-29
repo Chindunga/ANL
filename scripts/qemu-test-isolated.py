@@ -5433,7 +5433,7 @@ def display_smoke():
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
                 if nxt: display_scale(q, require)
-                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); text_drag(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); taken = screenshots(q, require); pictures(q, require); pdf_viewer(q, require); own_look(q, require); desktops(q, require); own_keys(q, require); wheel_desktop(q, require); advanced_output(q, require)
+                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); shelf_work(q, require); text_drag(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); taken = screenshots(q, require); pictures(q, require); pdf_viewer(q, require); own_look(q, require); desktops(q, require); own_keys(q, require); wheel_desktop(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
@@ -5641,6 +5641,71 @@ def sdk_pad(q, require):
     q.click(100, 300)
 
 
+def shelf_items(q):
+    """The names of what is on the shelf, from the left, as the keyboard finds them."""
+    n = q.mark(); q.mon("sendkey meta_l-f6", 0.3)
+    if not wait_for(r"keyboard: shelf focus Files", n, 15): raise RuntimeError("the keyboard does not get to the shelf")
+    names = ["Files"]
+    while len(names) < 33:
+        n = q.mark(); q.mon("sendkey right", 0.2)
+        m = wait_for(r"keyboard: shelf focus ([^\n]+)", n, 15)
+        if not m: raise RuntimeError(f"nothing after {names[-1]} on the shelf")
+        if m.group(1).strip() == "Files": break
+        names.append(m.group(1).strip())
+    n = q.mark(); q.mon("sendkey esc", 0.3); wait_for(r"keyboard: shelf focus cleared", n, 15)
+    return names
+
+
+def on_shelf(q, name, items=None, w=1024, h=768):
+    """Where the icon of `name` is: the shelf grows with what is open (`chrome::shelf_layout`)."""
+    items = items or shelf_items(q); i, n = items.index(name), len(items)
+    left = (w - (28 + 44 * n + 12 * (n - 1) + 18)) / 2
+    return int(left + 14 + 22 + 56 * i + (18 if name == "Public folder" else 0)), h - 47
+
+
+def shelf_work(q, require):
+    """The shelf shows what is open; a program kept there stays when it is closed and when the person comes back, and a click starts it."""
+    def keys(*ks):
+        for k in ks: q.mon(f"sendkey {k}", 0.3)
+    def menu(at, items):
+        k = q.mark(); q.right(*at); require(rf"menu: of the shelf \({items} item", k, 15); time.sleep(0.5)
+    def dot(name, at):
+        """Whether the shelf says that it is open: the dot under the icon."""
+        time.sleep(1.0); q.shot(name)
+        with open(f"target/shots/{name}.ppm", "rb") as f:
+            f.readline(); w, h = map(int, f.readline().split()); f.readline(); px = f.read()
+        r, g, b = px[((h - 19) * w + at[0]) * 3:][:3]
+        return max(r, g, b) > 120
+    q.click(100, 300); q.run("permit edit all", r"out: [^\n]*edit may now use: files\.read,files\.write")
+    before = shelf_items(q)
+    if before != ["Files", "Terminal", "Find", "Settings", "Notes", *before[5:-1], "Public folder"] or "app/edit" in before: failures.append(f"shelf: it has {before}")
+    n = q.mark(); q.click(100, 300); q.run("run edit letter.txt", r"started edit as pid \d+"); require(r'wm: open app window "letter\.txt"', n, 30)
+    items = shelf_items(q)
+    if items != before[:-1] + ["app/edit", "Public folder"]: failures.append(f"shelf: with the Text Editor open it has {items}")
+    at = on_shelf(q, "app/edit", items)
+    q.move(*at)
+    if not dot("shelf-open", at): failures.append("shelf: no dot under a program that is open")
+    # Its menu: the window, another one, Keep on the Shelf, Close Window.
+    menu(at, 4); q.shot("shelf-menu"); k = q.mark(); keys("k", "ret"); require(r"shelf: keeps files terminal find settings notes app/edit\n", k, 15)
+    if shelf_items(q).index("app/edit") != 5: failures.append("shelf: what is kept does not stand after what was kept before")
+    at = on_shelf(q, "app/edit"); menu(at, 6); k = q.mark(); keys("m", "ret"); require(r"shelf: keeps files terminal find settings app/edit notes\n", k, 15)
+    items = shelf_items(q); at = on_shelf(q, "app/edit", items); menu(at, 6); k = q.mark(); keys("c", "ret"); require(r"wm: closed app window", k, 15)
+    if shelf_items(q) != items: failures.append("shelf: a program that is kept there went with its window")
+    q.move(100, 300)
+    if dot("shelf-kept", at): failures.append("shelf: a dot under a program that is closed")
+    # It is this person's: the other has the usual ones, and it is there again with them.
+    k = q.mark(); q.click(100, 300); q.run("become bob 2222", r"session: user bob"); require(r"a11y: \d+ saved preference\(s\) for bob", k, 60)
+    if "app/edit" in shelf_items(q): failures.append("shelf: another person has what alice keeps there")
+    k = q.mark(); q.click(100, 300); q.run("become alice 1111", r"session: user alice"); require(r"a11y: \d+ saved preference\(s\) for alice", k, 60)
+    items = shelf_items(q)
+    if items[:6] != ["Files", "Terminal", "Find", "Settings", "app/edit", "Notes"]: failures.append(f"shelf: after coming back it has {items}")
+    at = on_shelf(q, "app/edit", items); k = q.mark(); q.click(*at); require(r"shelf: app/edit\n", k, 15); require(r'wm: open app window "[^"\n]*" 640x440', k, 30)
+    k = q.mark(); keys("alt-f4"); require(r"wm: closed app window", k, 15)
+    menu(at, 4); k = q.mark(); keys("k", "ret"); require(r"shelf: keeps files terminal find settings notes\n", k, 15)
+    if "app/edit" in shelf_items(q): failures.append("shelf: a closed program that is no longer kept is still there")
+    q.click(100, 300)
+
+
 def text_editor(q, require):
     """The Text Editor, sealed with the system: a file made, changed, undone, saved, searched and resized; text that was not
     saved comes back after the program is killed; another program's change is asked about; Notes follows what is saved."""
@@ -5773,7 +5838,7 @@ def text_drag(q, require):
     require(r"drag: 5 character\(s\) from Terminal", k, 15); require(r'drop: 5 character\(s\) on app window "drag\.txt"', k, 15); require(r"proc: edit: edited", k, 15)
     k = q.mark(); keys("ctrl-s"); require(r"proc: edit: saved \(19 bytes\)", k, 15); keys("ctrl-w"); require(r'wm: app window "drag\.txt" gone', k, 15)
     # A folder out of Files.
-    k = q.mark(); q.click(363, 721); require(r"focus=Files", k, 15); q.click(510, 278); require(r"files: /home/alice \(", k, 15); time.sleep(0.5)
+    k = q.mark(); q.click(*on_shelf(q, "Files")); require(r"focus=Files", k, 15); q.click(510, 278); require(r"files: /home/alice \(", k, 15); time.sleep(0.5)
     k = q.mark(); hold(748, 306, (700, 320), (100, 300)); m = require(r"drag: (\S+) from Files", k, 15); let_go()
     require(rf"drop: {re.escape(m.group(1))} on Terminal \(1 path\(s\)\)", k, 15); keys("ret"); require(rf"cmd: [^\n]*/home/alice/{re.escape(m.group(1))}", k, 15)
     # Nothing of what was dragged is in the desktop's lines.
@@ -5785,7 +5850,7 @@ def menu_bar(q, require):
     """The menus on the bar: opened, changed and closed by the pointer and by the keyboard, and what they do."""
     def keys(*ks):
         for k in ks: q.mon(f"sendkey {k}", 0.3)
-    k = q.mark(); q.click(363, 721); require(r"focus=Files", k, 15); time.sleep(0.5)
+    k = q.mark(); q.click(*on_shelf(q, "Files")); require(r"focus=Files", k, 15); time.sleep(0.5)
     # Next to "Files" the menus start at the same places on every screen that is wide enough.
     k = q.mark(); q.click(232, 16); require(r"menu: Go \(\d+ item", k, 15)
     k = q.mark(); q.move(105, 16); require(r"menu: File \(\d+ item", k, 15)
@@ -5807,7 +5872,7 @@ def files_work(q, require):
     one deleted for good, that only after a question."""
     def keys(*ks):
         for k in ks: q.mon(f"sendkey {k}", 0.3)
-    k = q.mark(); q.click(363, 721); require(r"focus=Files", k, 15); time.sleep(0.5)
+    k = q.mark(); q.click(*on_shelf(q, "Files")); require(r"focus=Files", k, 15); time.sleep(0.5)
     k = q.mark(); q.click(232, 16); require(r"menu: Go", k, 15); q.click(280, 90); require(r"files: /home/alice \(", k, 15)
     k = q.mark(); keys("ctrl-n"); require(r"files: asks \(Folder\)", k, 15); q.type("Trip"); require(r"files: new folder Trip: done", k, 15)
     k = q.mark(); keys("f2"); require(r"files: asks \(Rename\)", k, 15); q.shot("files-rename"); q.type("Reise"); require(r"files: rename Trip: done", k, 15)
@@ -5844,7 +5909,7 @@ def context_menus(q, require):
     the Menu key too. And a box drawn around items chooses them. The screen is 1024x768 here."""
     def keys(*ks):
         for k in ks: q.mon(f"sendkey {k}", 0.3)
-    k = q.mark(); q.click(363, 721); require(r"focus=Files", k, 15); q.click(510, 278); require(r"files: /home/alice \(", k, 15); time.sleep(0.5)
+    k = q.mark(); q.click(*on_shelf(q, "Files")); require(r"focus=Files", k, 15); q.click(510, 278); require(r"files: /home/alice \(", k, 15); time.sleep(0.5)
     free = (900, 536)  # beside the heading "Files"
     k = q.mark(); q.right(*free); require(r"menu: of the folder \([3-8] item", k, 15); q.shot("menu-folder")
     k = q.mark(); q.right(748, 306); require(r"menu: closed", k, 15); require(r"files: select \w+", k, 15); require(r"menu: of what is chosen \([5-9] item", k, 15); time.sleep(0.4); q.shot("menu-item")
@@ -6089,7 +6154,7 @@ def desktops(q, require):
     def keys(*ks):
         for k in ks: q.mon(f"sendkey {k}", 0.3)
     k = q.mark(); keys("meta_l-ctrl-right"); require(r"wm: desktop 2 \(0 window", k, 15); q.shot("desktop-two")
-    k = q.mark(); q.click(363, 721); require(r"wm: desktop 1 \([1-9]", k, 15); require(r"focus=Files", k, 15)
+    k = q.mark(); q.click(*on_shelf(q, "Files")); require(r"wm: desktop 1 \([1-9]", k, 15); require(r"focus=Files", k, 15)
     k = q.mark(); keys("meta_l-ctrl-shift-right"); require(r"wm: desktop 2 \(1 window\(s\)\), with Files", k, 15); time.sleep(1.2); q.shot("desktop-files")
     k = q.mark(); q.click(721, 16); require(r"wm: desktop 1 \([1-9]", k, 15); q.click(100, 300); q.run("echo on the first", r"out: on the first")
     k = q.mark(); keys("meta_l-2"); require(r"wm: desktop 2 \(1 window", k, 15)
@@ -6204,8 +6269,8 @@ def wheel_desktop(q, require):
     """The mouse wheel in the Terminal, which scrolls though Files is in front of it."""
     q.click(100, 300)
     q.run("calls"); time.sleep(0.5)
-    # Files is behind other windows by now: its icon on the shelf (1024x768) brings it to the front.
-    n = q.mark(); q.click(363, 721); require(r"focus=Files", n, 15)
+    # Files is behind other windows by now: its icon on the shelf brings it to the front.
+    n = q.mark(); q.click(*on_shelf(q, "Files")); require(r"focus=Files", n, 15)
     wheel_files(q, require, "PS/2 mouse")
     at = (60, 125, 380, 200)
     before = q.region("wheel-terminal-end", *at)

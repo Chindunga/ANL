@@ -16,7 +16,7 @@ languages, scripts and keyboard layouts are handled. For each item it says where
 `Desktop::a11y_tree()` builds the tree from what is on screen:
 - **Lock screen:** a sign-in dialog with the people list, the field and the buttons for sleep, restart and shut down.
 - **Bar:** the menu bar, with the clock as a status.
-- **Shelf:** a toolbar of six buttons, each with its position.
+- **Shelf:** a toolbar with a button for each app that is kept there or open, each with its position; one that is open says `running`.
 - **Windows:** front window first. They contain:
   - Terminal: its command line;
   - the system's other windows (Files, Notes, Player, Software, Task Manager, Settings): every control and what the window
@@ -60,7 +60,7 @@ content: the reader says them and the caption shows them, while the tree and the
 desktop "AuroraOS"
   toolbar "Shelf"
     button "Files" (1/6)
-    button "Terminal" [focused] (2/6)
+    button "Terminal" = "running" [focused] (2/6)
   window "Terminal"
     textfield "Command line" = "0 characters"
 ```
@@ -134,7 +134,7 @@ These parts work without a pointer:
   tabs or choices. Ctrl+Tab and Ctrl+Shift+Tab go to the window's next and previous tab from anywhere in it. Clicking in
   the window takes the outline away.
 - **Shelf:** Super+F6 enters it. Then Tab, Shift+Tab, the arrow keys, Home and End move; Enter or Space opens;
-  Escape leaves.
+  Shift+F10 or the Menu key opens the item's menu (its windows, Keep on the Shelf, Move Left and Right, closing); Escape leaves.
 - **Windows:** Alt+Tab and Alt+Shift+Tab switch, Alt+F4 closes, Super+Up maximises or restores.
   - Super+Left and Super+Right fill a half of the display; again, its upper quarter, then its lower one. Super+Down puts
     the window back, and minimises one that was not placed. A window that cannot be that large or small stands in the

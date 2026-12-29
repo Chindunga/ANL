@@ -111,17 +111,13 @@ impl Desktop {
         self.settle_motion_now();
         if !self.moves_windows() || self.wins.iter().rposition(|w| !w.min) != Some(i) { return; }
         let (app, r, gen) = (self.wins[i].app, self.wins[i].r, self.wins[i].gen);
-        let (_, sy, sw, items) = chrome::shelf_layout(self.w as f32, self.h as f32);
-        let of = match app {
-            App::Files => Some(ShelfItem::Files), App::Terminal => Some(ShelfItem::Terminal), App::Settings => Some(ShelfItem::Settings), App::Notes => Some(ShelfItem::Notes),
-            _ => None,
-        };
-        let x = items.iter().find(|it| Some(it.0) == of).map_or((self.w as f32 - sw) * 0.5 + sw * 0.5, |it| it.1);
+        let place = self.shelf_place();
+        let x = place.middle_of(self.item_of(app)).unwrap_or(self.w as f32 * 0.5);
         let x = if self.locale.rtl { self.w as f32 - x } else { x };
         // (Its size may be another one than last time.)
         self.motion.scene = scene::Scene::new(self.screen.0 as u32, self.screen.1 as u32);
         let k = self.scale.times();
-        let mut run = Run { way, app, r, shelf: (x * k, (sy + SHELF_H * 0.5) * k, SHELF_ICON * k), shown: None, gen, since: 0, frames: 0 };
+        let mut run = Run { way, app, r, shelf: (x * k, (place.y + chrome::SHELF_MID) * k, place.icon * k), shown: None, gen, since: 0, frames: 0 };
         if !way.comes() {
             let Some(shown) = self.picture_of(i, None) else { return };
             run.shown = Some(shown);

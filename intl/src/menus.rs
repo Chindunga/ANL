@@ -144,6 +144,12 @@ const WORDS: &[[&str; 5]] = &[
     ["Next Desktop", "Nächster Schreibtisch", "Bureau suivant", "سطح المكتب التالي", "שולחן העבודה הבא"],
     ["Move to Previous Desktop", "Auf den vorigen Schreibtisch", "Déplacer vers le bureau précédent", "نقل إلى سطح المكتب السابق", "העברה לשולחן העבודה הקודם"],
     ["Move to Next Desktop", "Auf den nächsten Schreibtisch", "Déplacer vers le bureau suivant", "نقل إلى سطح المكتب التالي", "העברה לשולחן העבודה הבא"],
+    // An icon of the shelf.
+    ["New Window", "Neues Fenster", "Nouvelle fenêtre", "نافذة جديدة", "חלון חדש"],
+    ["Keep on the Shelf", "In der Ablage behalten", "Garder sur l’étagère", "إبقاء على الرف", "השארה במדף"],
+    ["Move Left", "Nach links", "Déplacer vers la gauche", "نقل إلى اليسار", "העברה שמאלה"],
+    ["Move Right", "Nach rechts", "Déplacer vers la droite", "نقل إلى اليمين", "העברה ימינה"],
+    ["Close All Windows", "Alle Fenster schließen", "Fermer toutes les fenêtres", "إغلاق كل النوافذ", "סגירת כל החלונות"],
     ["Go to a desktop", "Zu einem Schreibtisch gehen", "Aller à un bureau", "الانتقال إلى سطح مكتب", "מעבר לשולחן עבודה"],
     ["Take Screenshot", "Bildschirmfoto aufnehmen", "Faire une capture d’écran", "التقاط صورة للشاشة", "צילום המסך"],
     ["Screenshot of the Window", "Bildschirmfoto des Fensters", "Capture de la fenêtre", "صورة للنافذة", "צילום החלון"],

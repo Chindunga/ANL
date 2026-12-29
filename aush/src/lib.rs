@@ -37,7 +37,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use aurafs::{normalize, AuraFs, BlockDevice, Cred, FsError, NodeKind, Sphere};
 use vfs::{Access, Vfs};
-use aurora_gfx::provider::{style, Effect, FileDo, FileWork, Found, Item, Person, Power, PrinterRow, PrinterSearch, Provider, Run, SignInMode};
+use aurora_gfx::provider::{style, AppFace, Effect, FileDo, FileWork, Found, Item, Person, Power, PrinterRow, PrinterSearch, Provider, Run, SignInMode};
 use calls::*;
 
 /// The calls a diagnostic report (`diag`) is made of, in order (roadmap §14.2). Each only reads; none prints a
@@ -228,6 +228,8 @@ pub struct Session<D: BlockDevice, H: Host> {
     /// Accounts whose sessions keep running in the background (fast user switching): their file keys stay
     /// in memory when someone else signs in. Set by the host.
     pub keep_keys: Vec<u32>,
+    /// What the installed apps are called and look like, as far as somebody asked.
+    faces: Vec<apps::FaceKept>,
     index: Index,
     index_dirty: bool,
     fails: u32,
@@ -427,7 +429,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let me = Account { uid: 65534, name: "guest".into(), admin: false, pin: String::new(), home: "/public".into(), vault: None };
         let mut s = Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, keep_keys: Vec::new(), index: Index::new(), index_dirty: true,
             fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(), rounds: rounds::State::default(), filework: None, went: String::new(), picture: None, shown: 0,
-            audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new(), revocation: None, updates: updates::State::default(), system: sysupdate::State::default(), jobs: Vec::new(), job_no: 0 };
+            audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new(), revocation: None, updates: updates::State::default(), system: sysupdate::State::default(), jobs: Vec::new(), job_no: 0, faces: Vec::new() };
         s.backup_load();
         s.mac_load();
         s.revocation_load();
@@ -2407,6 +2409,7 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn pkg_rollback(&mut self, name: &str) -> Result<String, String> { self.rollback_package(name) }
     fn start_app(&mut self, app: &str, file: &str) -> Result<(), String> { Session::start_app(self, app, file) }
     fn opener(&mut self, ending: &str) -> Option<String> { Session::opener(self, ending) }
+    fn app_face(&mut self, app: &str) -> Option<AppFace> { Session::app_face(self, app) }
     fn package_at(&mut self, path: &str) -> Result<aurora_gfx::provider::PkgRow, String> { self.package_info(path) }
     fn user_name(&self) -> String { self.me.name.clone() }
     fn is_admin(&self) -> bool { self.me.admin }

@@ -74,7 +74,12 @@ fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String 
         35..=36 => {
             let id = 7 + dice.roll(3) as u32;
             match dice.roll(8) {
-                0..=1 => { d.surface_new(id, 200 + dice.roll(200), 120 + dice.roll(100), "Pad"); "program window".into() }
+                0..=1 => {
+                    let prog = ["", "", "paint", "sketch", "tunes"][dice.roll(5)];
+                    d.meet(prog, p);
+                    d.surface_from(prog, id, 200 + dice.roll(200), 120 + dice.roll(100), "Pad");
+                    format!("program window of {prog:?}")
+                }
                 2..=3 => { d.surface_commit(id); "program frame".into() }
                 4 => { d.surface_title(id, &format!("Pad {}", dice.roll(100))); "program title".into() }
                 5 => { d.surface_resize(id, 180 + dice.roll(200), 120 + dice.roll(100)); "program size".into() }
@@ -305,7 +310,7 @@ fn find_keeps_to_its_panel() {
             let (px, py, pw, ph) = chrome::find_rect(1280.0, chrome::FIND_ROWS);
             let (x0, y0, x1, y1) = (px as usize, py as usize, (px + pw) as usize + 1, (py + ph) as usize + 1);
             let b = cv.blur_region(x0, y0, x1, y1, 16);
-            let v = FindView { query: &query, sel: 0, hits: &hits(n), user: &long(9), admin: false, accent: 0x40_80_C0 };
+            let v = FindView { query: &query, sel: 0, hits: &hits(n), signs: &[], user: &long(9), admin: false, accent: 0x40_80_C0 };
             chrome::find_panel(cv, &mut fonts(), &v, &b, 1280.0);
         });
         let (px, py, pw, ph) = chrome::find_rect(1280.0, n);

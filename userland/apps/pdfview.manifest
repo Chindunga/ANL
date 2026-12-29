@@ -5,3 +5,4 @@ title=PDF Viewer
 summary=Shows PDF documents
 permissions=files.read
 opens=pdf
+icon=#FF9E8F #C2303F; poly 27 16 60 16 75 31 75 84 27 84 #FFFFFF; poly 60 16 75 31 60 31 #F2B8B4; line 36 43 65 43 4 #C98B8E; line 36 53 65 53 4 #C98B8E; box 36 62 30 13 4 #D43C4A; line 42 69 60 69 4 #FFFFFF

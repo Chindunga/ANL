@@ -207,6 +207,17 @@ pub struct PermRow {
     /// "Only you", "Everyone", "Tool", "Built in", "System service", "Running as <user>".
     pub note: String, pub version: String,
     pub declared: u16, pub user: u16, pub allow: u16, pub deny: u16, pub running: u32, pub locked: bool,
+    /// The drawing its manifest has (`apppkg::icon`), or "".
+    pub icon: String,
+}
+
+/// An app somebody can run, as it is shown.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppFace {
+    /// The name of its package, and what it is called.
+    pub name: String, pub title: String,
+    /// The drawing its manifest has (`apppkg::icon`), or "".
+    pub icon: String,
 }
 
 /// A package in the Software app: from a catalog, installed, or both.
@@ -227,6 +238,8 @@ pub struct PkgRow {
     /// It is the system itself; and whether another version of it starts at the next restart (`version`; `previous` is the
     /// one that runs, if this person may keep it).
     pub base: bool, pub waits: bool,
+    /// The drawing its manifest has (`apppkg::icon`), or "".
+    pub icon: String,
 }
 
 /// The update server, for the Software window: which one, what is known of it, and whether something is wrong.
@@ -333,6 +346,8 @@ pub trait Provider {
     fn start_app(&mut self, _app: &str, _file: &str) -> Result<(), String> { Err(String::from("not supported")) }
     /// The installed app that says it opens files with this ending.
     fn opener(&mut self, _ending: &str) -> Option<String> { None }
+    /// The app this person can run by the name of its package, or that is called that. (Asked often: it need not read it anew.)
+    fn app_face(&mut self, _app: &str) -> Option<AppFace> { None }
     /// Files shows `shown`, and says how much is in the folders `counted` and in each folder of `shown`. The desktop is told
     /// once ([`crate::remote::Cmd::FilesChanged`]) when something of that changed since this call.
     fn watch_files(&mut self, _shown: &str, _counted: &[String]) {}
