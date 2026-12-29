@@ -500,6 +500,29 @@ fn listing_carries_size_and_access() {
 }
 
 #[test]
+fn failed_recording_keeps_existing_native_and_foreign_files() {
+    let mut s = session("alice");
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    let c = s.cred();
+    let stick = vfs::fat::Fat::mount(vfs::MemDisk(vfs::fat::floppy_image("TRAVEL", 1)), false).unwrap();
+    s.fs.mount(std::boxed::Box::new(stick), "usb0", false, vfs::Access::Everyone);
+    for (old, new) in [("/home/alice/old.wav", "/home/alice/new.wav"), ("/media/travel/old.wav", "/media/travel/new.wav")] {
+        s.fs.write_file(&c, old, b"previous recording", false).unwrap();
+        let before = s.fs.stat(&c, old).unwrap();
+        assert!(text(&s.exec(&std::format!("record {old} 1"))).contains("no microphone"));
+        assert_eq!(s.fs.read_file(&c, old).unwrap(), b"previous recording");
+        let after = s.fs.stat(&c, old).unwrap();
+        assert_eq!((after.ino, after.size, after.mtime), (before.ino, before.size, before.mtime));
+        assert!(text(&s.exec(&std::format!("record {new} 1"))).contains("no microphone"));
+        assert_eq!(s.fs.stat(&c, new).unwrap_err(), FsError::NotFound);
+    }
+    s.exec("become admin 0000");
+    assert!(s.cred().admin);
+    assert!(text(&s.exec("record /System/test.wav 1")).contains("System Integrity"));
+    assert!(!s.fs.exists(&Cred::KERNEL, "/System/test.wav"));
+}
+
+#[test]
 fn foreign_disks_are_isolated_until_granted() {
     use vfs::{fat::Fat, Access, MemDisk};
     let mut s = session("admin");
@@ -1691,6 +1714,15 @@ fn a_programs_log_goes_on_after_damage() {
     let at = d.windows(40).rposition(|w| w == &raw[..40]).unwrap();
     d[at..at + 9].fill(0);
     assert_eq!(s.fs.read_file(&Cred { uid: 1000, admin: false }, p), Err(FsError::Corrupt));
+    let c = s.cred();
+    let old = std::format!("{p}.1");
+    s.fs.write_file(&c, &old, b"locked old log", false).unwrap();
+    let denied = s.applog_append_checked("clock", 7, "not yet", &mut |p| {
+        if p == old { Err(String::from("locked")) } else { Ok(()) }
+    });
+    assert_eq!(denied, Err(String::from("locked")));
+    assert_eq!(s.fs.read_file(&c, &old).unwrap(), b"locked old log");
+    assert_eq!(s.fs.read_file(&c, p), Err(FsError::Corrupt));
     s.applog_append("clock", 7, "and on").unwrap();
     assert!(text(&s.exec("applog show clock")).contains("and on") && s.fs.exists(&Cred::KERNEL, &std::format!("{p}.1")));
 }
@@ -1922,6 +1954,37 @@ fn programs_write_files_of_any_length() {
     s.file_close(&mut f, 5, &a, false).unwrap();
     assert_eq!(s.fs.stat(&me, "/public/log").unwrap().size as usize, n + 6);
     assert!(s.fs.check().unwrap().errors.is_empty());
+}
+
+#[test]
+fn applog_guard_protects_append_and_rotation_destinations() {
+    let mut s = session("alice");
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    let c = s.cred();
+    let log = s.applog_path("clock");
+    let old = std::format!("{log}.1");
+    let err = String::from("locked by process 42");
+    let deny_log = &mut |p: &str| if p == log { Err(err.clone()) } else { Ok(()) };
+    assert_eq!(s.applog_append_checked("clock", 7, "blocked creation", deny_log), Err(err.clone()));
+    assert!(!s.fs.exists(&c, &log));
+    s.applog_append("clock", 7, "before").unwrap();
+    let before = s.fs.read_file(&c, &log).unwrap();
+    assert_eq!(s.applog_append_checked("clock", 7, "blocked append", deny_log), Err(err.clone()));
+    assert_eq!(s.fs.read_file(&c, &log).unwrap(), before);
+
+    let full = std::vec![b'x'; Session::<RamDisk, MockHost>::APPLOG_FILE_MAX];
+    s.fs.write_file(&c, &log, &full, false).unwrap();
+    s.fs.write_file(&c, &old, b"keep rotated log", false).unwrap();
+    let deny_old = &mut |p: &str| if p == old { Err(err.clone()) } else { Ok(()) };
+    assert_eq!(s.applog_append_checked("clock", 7, "blocked rotation", deny_old), Err(err));
+    assert_eq!(s.fs.read_file(&c, &log).unwrap(), full);
+    assert_eq!(s.fs.read_file(&c, &old).unwrap(), b"keep rotated log");
+
+    let mut checked = Vec::new();
+    s.applog_append_checked("clock", 7, "rotation allowed", &mut |p| { checked.push(String::from(p)); Ok(()) }).unwrap();
+    assert_eq!(checked, [log.clone(), old.clone()]);
+    assert_eq!(s.fs.read_file(&c, &old).unwrap(), full);
+    assert!(String::from_utf8_lossy(&s.fs.read_file(&c, &log).unwrap()).contains("rotation allowed"));
 }
 
 #[test]

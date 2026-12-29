@@ -132,3 +132,29 @@ handle ownership. The existing power-cut fixture uses a read-only device referen
 writes, so observing that count no longer invalidates the native revision. Direct kernel/system writers,
 hardware aliases and out-of-band modifications still need separate policy work. These changes
 require a new verification run.
+
+### Delayed writes and event visibility
+
+Checksum conversion now safely releases and retries stale native staging, and uses a
+mount-local incarnation rather than the numeric handle alone. Backup reads, restore
+writes and salvage handles likewise belong to the mount that opened them; another
+mount must not consume or release colliding handles. Restore reports an existing
+destination only when it is visible to the caller; creation still requires ordinary DAC.
+
+File watches snapshot mutation-time inherited labels and traversal authorization,
+then recheck the live account, credential, channel group, path veil, app permissions,
+MAC clearance and DAC before notification. Removal and move-away notices for absent
+paths require a readable surviving ancestor and do not bypass unreadable replacements.
+Historical ACL reader snapshots are capped and fail closed if the cap is exceeded.
+The global overflow signal and move-cookie timing can still expose coarse activity;
+cross-core process permission changes are not yet atomically coupled to delivery.
+
+Background microphone recordings check exclusive locks and writable mappings before
+admission and final publication. The kernel writer never owns any process's lock. Existing recordings are not
+truncated on admission or deleted when microphone initialization fails; only a
+newly created placeholder may be removed on that immediate failure. A delayed
+recording does not yet hold a destination identity reservation across unrelated
+filesystem operations. Application logs check the generated active file and rotated destination, including
+when a damaged tail requires rotation; refusal leaves the protected output intact.
+Kernel-internal service fallback logs, crash retention, persistent network configuration
+and raw device or hardware aliases need explicit separate mutation policy.

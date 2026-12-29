@@ -2472,6 +2472,8 @@ def process_smoke():
         for pat in ["a watch on the folder", "a missing path is NoEnt", "an unknown handle is BadF", "another user's home is Acces",
                     "create is noticed", "append is noticed as modify", "a move is two notices with one cookie", "remove is noticed",
                     "changes below its entries are not sent", "ending the watch", "no notices after it ends",
+                    "watching caller narrowed its veil", "unchanged watch receives the edit",
+                    "veiled watch receives no notice", "revoked watch is removed",
                     "an exclusive lock", "taking it again converts it", "a missing file is NoEnt", "a bad mode is Inval",
                     "the holder still writes", "unlocking wakes the waiter", "the other process could not lock at once",
                     "its write was refused while the file was locked", "its waiting lock was granted after the unlock", "the waiter ended",
@@ -5454,6 +5456,24 @@ def nic_vendor_smoke(nic="rtl8139", drv=None, legacy=False):
         if not m: failures.append("record: no recording was written")
         elif not (1800 <= int(m.group(1)) <= 2000 and 0 <= int(m.group(2)) - 44 - int(m.group(1)) * 192 < 192): failures.append(f"record: {m.group(0)!r}")
         q.run("info ~/memo.wav", r"out: [^\n]*(?:KiB|MiB)")
+        # A delayed kernel recording does not own the caller's process locks.
+        # Refuse before truncating an already-locked target, then exercise a
+        # lock acquired by another process after capture began.
+        dest = '"~/Library/Application Support/locktest/record-guard.wav"'
+        def recording_holder():
+            n = q.mark()
+            q.run("run locktest recording-lock")
+            return require(r"locktest: recording holder (\d+) locked", n, 20).group(1)
+        holder = recording_holder()
+        q.run(f"record {dest} 1", r"out: [^\n]*locked by process " + holder, 15)
+        q.run(f"read {dest}", r"out: [^\n]*recording lock sentinel", 15)
+        q.run("end " + holder, r"out: [^\n]*ended pid " + holder)
+        n = q.mark()
+        q.run(f"record {dest} 15", r"out: [^\n]*recording 15 s from the ", 15)
+        holder = recording_holder()
+        require(r"\[deny\] audio: recording discarded, destination [^\n]* untouched: [^\n]*locked by process " + holder, n, 30)
+        q.run(f"read {dest}", r"out: [^\n]*recording lock sentinel", 15)
+        q.run("end " + holder, r"out: [^\n]*ended pid " + holder)
         if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append(f"{nic}: [fail] in the serial log")
     finally:
         import shutil; shutil.copy(SER, f"target/serial-{nic}.log")

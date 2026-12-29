@@ -1157,6 +1157,29 @@ impl<D: BlockDevice> Vfs<D> {
         Ok(())
     }
 
+    /// Prepares an output file for an operation whose work may fail before
+    /// it has anything to publish. Leave existing contents untouched and
+    /// validate write permission; create an empty file only if missing.
+    /// True means this call created it (and may remove it on immediate
+    /// failure). This is not a reservation across later VFS operations.
+    pub fn prepare_file_write(&mut self, c: &Cred, path: &str) -> Result<bool> {
+        let p = normalize("/", path);
+        let present = match self.at(&p) {
+            At::Root => self.root.check_file_write(c, &p),
+            At::Media => return Err(FsError::IsDir),
+            At::Vol(i, rel) => {
+                if rel == "/" { return Err(FsError::IsDir); }
+                let m = self.vol_for(c, i, true)?;
+                m.vol.stat(&rel).and_then(|st| if st.dir { Err(FsError::IsDir) } else { Ok(()) })
+            }
+        };
+        match present {
+            Ok(()) => Ok(false),
+            Err(FsError::NotFound) => { self.write_file(c, &p, b"", false)?; Ok(true) }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Whether `c` may write the existing file `path` (the check `write_file` would make), without writing.
     pub fn check_write(&mut self, c: &Cred, path: &str) -> Result<()> {
         let p = normalize("/", path);

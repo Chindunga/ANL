@@ -372,6 +372,11 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             }
             if let Some(holder) = holder { deny = Some(format!("{} is locked by process {}", p, holder)); }
         }
+        if deny.is_none() && id == k::RECORD {
+            if let Some(p) = args.first().map(|p| con.s.abs(p)) {
+                deny = recording_blocked(con, &p);
+            }
+        }
         if deny.is_none() && id == k::BACKUP && con.s.cred().admin {
             deny = con.s.backup_write_blocked(&args, &mut |p| con.locks.write_blocked(p, req.pid).map(|h| format!("{} is locked by process {}", p, h)));
         }
@@ -381,7 +386,12 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     if deny.is_none() && id == aush::calls::APPLOG && !args.is_empty() && !matches!(args[0], "show" | "list") {
         let app = proc::app_of(req.pid).map(|a| a.0).unwrap_or_default();
         let words = if args[0] == "line" { &args[1..] } else { &args[..] };
-        let done = if is_shell { Ok(()) } else { con.s.log_flow(&con.files, req.pid, &app) }.and_then(|_| con.s.applog_append(&app, req.pid, &words.join(" ")));
+        let done = if is_shell { Ok(()) } else { con.s.log_flow(&con.files, req.pid, &app) }.and_then(|_| {
+            let locks = &con.locks;
+            con.s.applog_append_checked(&app, req.pid, &words.join(" "), &mut |p| {
+                locks.write_tree_blocked(p, req.pid).map_or(Ok(()), |h| Err(format!("{} is locked by process {}", p, h)))
+            })
+        });
         let line = match done {
             Ok(()) if is_shell => String::from("applog: logged"),
             Ok(()) => String::from("ok"),
@@ -552,11 +562,13 @@ pub(crate) fn file_service(con: &mut Console, req: &proc::CallReq, id: u8, args:
         sysabi::CALL_WATCH => {
             let (Some(path), Some(h)) = (args.first(), args.get(1).and_then(|h| h.parse::<u32>().ok())) else { return fail(Errno::Inval, "usage: path handle [r]") };
             let path = con.s.abs(path);
+            if cred.uid != req.uid || !proc::ids_of(req.pid).is_some_and(|(_, uid, _)| uid == req.uid)
+                || con.s.fs.watch_label_at(&path) > con.s.clearance(&cred) { return fail(Errno::Acces, "access denied"); }
             if let Err(e) = con.s.fs.stat(&cred, &path) { return fs_fail(e); }
             let Some(group) = proc::group_of(req.pid) else { return fail(Errno::Srch, "no such process") };
             if !chan::is_message(group, h) { return fail(Errno::BadF, "not a message channel end of this process"); }
             let recursive = args.get(2).is_some_and(|f| f.contains('r'));
-            let w = fslock::Watch { pid: req.pid, group, handle: h, uid: cred.uid, admin: cred.admin, path, recursive, overflow: false };
+            let w = fslock::Watch { pid: req.pid, group, handle: h, uid: cred.uid, path, recursive, overflow: false };
             if con.watches.add(w).is_err() { return fail(Errno::Again, "too many watches"); }
             con.s.fs.track_changes(true);
             ok
@@ -694,29 +706,62 @@ impl Console {
         if self.shown.waits && (lost || changes.iter().any(|c| self.shown.shows(&c.path, !matches!(c.kind, aurafs::ChangeKind::Modify | aurafs::ChangeKind::Attrib)))) {
             (self.shown.waits, self.shown.changed) = (false, true);
         }
-        let mut dead: Vec<(u32, u32)> = Vec::new();
+        let mut dead: Vec<(u32, u32, Option<String>)> = Vec::new();
         for w in &mut self.watches.list {
-            if w.overflow {
+            // Revalidate before any delivery, but do not walk the file
+            // system on every housekeeping tick when nothing is queued.
+            if changes.is_empty() && !w.overflow { continue; }
+            // A watch belongs to its registration uid and group, but never
+            // retains the old admin bit, clearance, permission or path veil.
+            let (pid, registered_uid, group) = (w.pid, w.uid, w.group);
+            let owner_live = || proc::ids_of(pid).is_some_and(|(_, uid, _)| uid == registered_uid)
+                && proc::group_of(pid) == Some(group);
+            if !owner_live() { dead.push((w.pid, w.handle, None)); continue; }
+            let Some(account) = self.s.accounts.iter().find(|a| a.uid == w.uid) else {
+                dead.push((w.pid, w.handle, None)); continue;
+            };
+            let cred = Cred { uid: account.uid, admin: account.admin };
+            let clear = self.s.clearance(&cred);
+            let home = account.home.clone();
+            let (app, declared) = proc::app_of(w.pid).unwrap_or_default();
+            let (mut effective, blocked) = self.s.app_access(w.uid, &app, declared);
+            for (pid, m) in &self.once { if *pid == w.pid { effective = effective.or(apppkg::Perms(*m)); } }
+            let caller = apppkg::Caller { app: &app, home: &home, declared: apppkg::Perms(declared), effective, blocked };
+            let shell = w.pid == self.shell || self.parked_shells.iter().any(|p| p.1 == w.pid);
+            let veil = proc::veil_of(w.pid);
+            let permits = |path: &str| {
+                !veil.as_ref().is_some_and(|v| !v.allows(path, apppkg::VEIL_READ))
+                    && (shell || apppkg::check(&caller, aush::calls::READ, &[path], &|p| String::from(p)) == apppkg::Verdict::Allow)
+            };
+            if !permits(&w.path) || self.s.fs.watch_label_at(&w.path) > clear
+                || !self.s.fs.watch_readable(&cred, &w.path, true) {
+                dead.push((w.pid, w.handle, Some(w.path.clone())));
+                continue;
+            }
+            let live_path = self.s.fs.watch_readable(&cred, &w.path, false);
+            if w.overflow && live_path {
+                if !owner_live() { dead.push((w.pid, w.handle, None)); continue; }
                 match proc::notify(w.group, w.handle, &fslock::event(sysabi::FSW_OVERFLOW, 0, &w.path)) {
                     Ok(true) => w.overflow = false,
                     Ok(false) => continue,
-                    Err(_) => { dead.push((w.pid, w.handle)); continue; }
+                    Err(_) => { dead.push((w.pid, w.handle, None)); continue; }
                 }
             }
-            let cred = Cred { uid: w.uid, admin: w.admin };
             for c in &changes {
                 // A disk that went, or a folder that was moved, took it along.
                 let along = matches!(c.kind, aurafs::ChangeKind::Remove | aurafs::ChangeKind::MovedFrom) && fslock::matches(&c.path, true, &w.path);
-                if !along && !fslock::matches(&w.path, w.recursive, &c.path) { continue; }
-                if !self.s.fs.may_see(&cred, c, &w.path) { continue; }
+                if !along && (!live_path || !fslock::matches(&w.path, w.recursive, &c.path)) { continue; }
+                if !permits(&c.path) || !self.s.fs.may_see_mac(&cred, c, &w.path, clear) { continue; }
+                if !owner_live() { dead.push((w.pid, w.handle, None)); break; }
                 match proc::notify(w.group, w.handle, &fslock::event(c.kind as u8, c.cookie, if along { &w.path } else { &c.path })) {
                     Ok(true) => {}
                     Ok(false) => { w.overflow = true; break; }
-                    Err(_) => { dead.push((w.pid, w.handle)); break; }
+                    Err(_) => { dead.push((w.pid, w.handle, None)); break; }
                 }
             }
+            if !live_path { dead.push((w.pid, w.handle, Some(w.path.clone()))); }
         }
-        for (pid, h) in dead { self.watches.remove(pid, h, None); }
+        for (pid, h, path) in dead { self.watches.remove(pid, h, path.as_deref()); }
         self.track_as_needed();
     }
 }

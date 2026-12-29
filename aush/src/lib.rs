@@ -97,8 +97,8 @@ pub trait Host {
     fn print_queue_for(&mut self, _uid: u32, admin: bool) -> Vec<String> {
         self.print_queue().into_iter().filter(|l| admin || !l.starts_with("  job ")).collect()
     }
-    /// Starts recording `secs` seconds from the microphone into `path` (already created, empty, by the caller's
-    /// rights); the host writes the WAV file as `caller` when the time is up.
+    /// Starts recording `secs` seconds from the microphone into `path` (checked for write access, and created if
+    /// missing, by the caller's rights). The host writes the WAV file as `caller` when the time is up.
     fn record(&mut self, _caller: &Cred, _path: &str, _secs: u32) -> Result<String, String> { Err(String::from("no microphone on this host")) }
     /// `display`: the screen, the boot-time setting and the modes the firmware offers.
     fn display_status(&mut self) -> Vec<String> { alloc::vec![String::from("no display information on this host")] }
@@ -543,19 +543,28 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     /// clock, the uptime in ms, the pid, then the text (control characters dropped, at most `APPLOG_LINE_MAX`).
     /// Beyond `APPLOG_FILE_MAX` the log moves to `<app>.log.1`, replacing the older one.
     pub fn applog_append(&mut self, app: &str, pid: u32, text: &str) -> Result<(), String> {
+        self.applog_append_checked(app, pid, text, &mut |_| Ok(()))
+    }
+
+    /// Adds an app-log line subject to the caller's mutation guard. Check
+    /// the generated destination before creating anything, and the rotated
+    /// path before replacing it (including recovery from a corrupt tail).
+    pub fn applog_append_checked(&mut self, app: &str, pid: u32, text: &str, check: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<(), String> {
         let app = Self::applog_name(app).ok_or_else(|| String::from("that program name cannot name a log"))?;
         let text: String = text.chars().filter(|ch| !ch.is_control()).take(Self::APPLOG_LINE_MAX).collect();
         if text.trim().is_empty() { return Err(String::from("nothing to log")); }
         let c = self.cred();
+        let path = self.applog_path(&app);
+        check(&path)?;
         let lib = format!("{}/Library", self.me.home.trim_end_matches('/'));
         let dir = format!("{}/Logs", lib);
         for d in [&lib, &dir] {
             if !self.fs.exists(&c, d) { self.fs.make_dir(&c, d).map_err(|e| String::from(e.as_str()))?; }
         }
-        let path = self.applog_path(&app);
-        let aside = |fs: &mut vfs::Vfs<D>| {
+        let mut aside = |fs: &mut vfs::Vfs<D>| {
             let old = format!("{}.1", path);
-            if fs.exists(&c, &old) { let _ = fs.remove(&c, &old); }
+            check(&old)?;
+            if fs.exists(&c, &old) { fs.remove(&c, &old).map_err(|e| String::from(e.as_str()))?; }
             fs.rename(&c, &path, &old).map_err(|e| String::from(e.as_str()))
         };
         if self.fs.stat(&c, &path).map_or(0, |s| s.size) >= Self::APPLOG_FILE_MAX as u64 { aside(&mut self.fs)?; }
@@ -2055,12 +2064,21 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let secs = match a.get(1).map(|s| s.parse::<u32>()) { None => 5, Some(Ok(n)) if (1..=60).contains(&n) => n, _ => { out.push(err(name, "seconds are 1 to 60")); return; } };
                 let p = self.abs(a[0]);
                 if !p.ends_with(".wav") { out.push(err(name, "the file name must end in .wav")); return; }
+                if apppkg::system_integrity(&p) { out.push(err(name, "/System is sealed by System Integrity")); return; }
                 if !self.mac_allows(&c, &p, true) { out.push(err(name, "above your clearance")); return; }
-                // The file is made now, with the caller's rights, so a refusal comes at once and not after recording.
-                if let Err(e) = self.fs.write_file(&c, &p, b"", false) { out.push(err(name, e.as_str())); return; }
+                // Existing recordings must survive failure to start the
+                // microphone. Only a newly created placeholder is ours to
+                // remove if admission fails in this serialized call.
+                let created = match self.fs.prepare_file_write(&c, &p) { Ok(created) => created, Err(e) => { out.push(err(name, e.as_str())); return; } };
                 match self.host.record(&c, &p, secs) {
                     Ok(m) => { self.index_dirty = true; self.audit(None, &format!("microphone recording started into {} ({} s)", p, secs)); out.push(format!("{}{}", style::OK, m)); }
-                    Err(e) => { let _ = self.fs.remove(&c, &p); out.push(err(name, &e)); }
+                    Err(e) => {
+                        let cleanup = if created { self.fs.remove(&c, &p) } else { Ok(()) };
+                        match cleanup {
+                            Ok(()) => out.push(err(name, &e)),
+                            Err(cleanup) => out.push(err(name, format!("{}; the new empty file could not be removed: {}", e, cleanup.as_str()))),
+                        }
+                    }
                 }
             }
             DISPLAY => match a {

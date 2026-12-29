@@ -189,6 +189,64 @@ fn backups_keep_long_files_in_pieces() {
 }
 
 #[test]
+fn backup_and_restore_handles_belong_to_their_original_mounts() {
+    use aurafs::{AuraFs, Compression, Cred, RamDisk};
+    use backup::steps::{Making, Restoring};
+    let k = &Cred::KERNEL;
+    let mut a = AuraFs::format_with_compression(RamDisk::new(2048), "a", 1, 1, Compression::None).unwrap();
+    let mut b = AuraFs::format_with_compression(RamDisk::new(2048), "b", 1, 2, Compression::None).unwrap();
+    let data = vec![7; PIECE + 17];
+    a.write_file(k, "/data", &data, false).unwrap();
+    b.write_file(k, "/data", &vec![9; data.len()], false).unwrap();
+    let mut vol = Fat::mount(MemDisk(crate::fat::floppy_image("BACKUP", 6)), false).unwrap();
+    let cost = aurora_crypto::kdf::Cost { m_kib: 8, t: 1, p: 1 };
+    let (store, _) = backup::create(&mut vol, "mounts", b"correct horse", cost).unwrap();
+
+    // Both volumes have the same allocation history, including the first
+    // native hold number. Do not read or release B's hold through A's job.
+    let mut ma = Making::begin(&store, &mut a, &mut vol, 1_000_000, &[]).unwrap();
+    let mut mb = Making::begin(&store, &mut b, &mut vol, 1_000_100, &[]).unwrap();
+    for _ in 0..2 {
+        assert_eq!(ma.step(&store, &mut a, &mut vol), Ok(false));
+        assert_eq!(mb.step(&store, &mut b, &mut vol), Ok(false));
+    }
+    assert_eq!((a.held().0, b.held().0), (1, 1));
+    assert_eq!(ma.step(&store, &mut b, &mut vol), Err(FsError::Busy));
+    ma.stop(&mut b);
+    assert_eq!((a.held().0, b.held().0), (1, 1));
+    mb.stop(&mut b);
+    while !ma.step(&store, &mut a, &mut vol).unwrap() {}
+    assert_eq!((a.held().0, b.held().0), (0, 0));
+    let snap = store.load(&mut vol, 1_000_000).unwrap();
+    let item = snap.iter().find(|i| i.path == "/data").unwrap();
+    assert_eq!(store.read(&mut vol, item).unwrap(), data);
+
+    // Both destinations now start a fresh write with colliding handle
+    // numbers. Cover ordinary begin and the one-file restore entry point.
+    let mut ra = Restoring::one(item, "/back");
+    let mut rb = Restoring::begin(&snap, "/data", &mut b, "/back", k).unwrap();
+    assert_eq!(ra.step(&store, &mut vol, &mut a), Ok(false));
+    assert_eq!(rb.step(&store, &mut vol, &mut b), Ok(false));
+    assert_eq!((a.being_written(), b.being_written()), (1, 1));
+    assert_eq!(ra.step(&store, &mut vol, &mut b), Err(FsError::Busy));
+    assert!(ra.abandon_partial(&mut b));
+    assert!(ra.stop(&mut b));
+    assert_eq!((a.being_written(), b.being_written()), (1, 1));
+
+    // Even after losing its revision, a restore may clean up only the
+    // mount that originally owned its handles.
+    b.write_file(k, "/unrelated", b"changed", false).unwrap();
+    assert_eq!(rb.step(&store, &mut vol, &mut b), Err(FsError::Busy));
+    assert!(rb.stop(&mut a));
+    assert_eq!((a.being_written(), b.being_written()), (1, 1));
+    assert!(!ra.stop(&mut a));
+    assert!(rb.stop(&mut b));
+    assert_eq!((a.being_written(), b.being_written()), (0, 0));
+    assert!(!a.exists(k, "/back"));
+    assert!(b.exists(k, "/back"));
+}
+
+#[test]
 fn backups_keep_labels_tags_and_access_lists() {
     use aurafs::{Cred, Sphere};
     let cost = aurora_crypto::kdf::Cost { m_kib: 8, t: 1, p: 1 };

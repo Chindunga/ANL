@@ -224,7 +224,7 @@ pub fn event(kind: u8, cookie: u32, path: &str) -> Vec<u8> {
 
 /// One registered watch.
 #[derive(Clone, Debug)]
-pub struct Watch { pub pid: u32, pub group: u32, pub handle: u32, pub uid: u32, pub admin: bool, pub path: String, pub recursive: bool, pub overflow: bool }
+pub struct Watch { pub pid: u32, pub group: u32, pub handle: u32, pub uid: u32, pub path: String, pub recursive: bool, pub overflow: bool }
 
 #[derive(Default)]
 pub struct Watches { pub list: Vec<Watch> }
@@ -444,7 +444,7 @@ mod tests {
         l.try_lock("/f0", 1, false).unwrap();
         assert_eq!(l.held(), LOCKS_PER_PROCESS);
         let mut w = Watches::default();
-        let make = |pid, h| Watch { pid, group: pid, handle: h, uid: 1, admin: false, path: "/a".into(), recursive: false, overflow: false };
+        let make = |pid, h| Watch { pid, group: pid, handle: h, uid: 1, path: "/a".into(), recursive: false, overflow: false };
         for h in 0..WATCHES_PER_PROCESS as u32 { w.add(make(1, h)).unwrap(); }
         assert_eq!(w.add(make(1, 99)), Err(Refused::Limit));
         w.add(make(1, 0)).unwrap();

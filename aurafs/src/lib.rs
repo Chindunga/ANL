@@ -428,9 +428,12 @@ pub enum ChangeKind { Create = 1, Modify = 2, Remove = 3, MovedFrom = 4, MovedTo
 
 /// One published change. `node` is the node as it was (for a removal) or
 /// is now, without its extents, so a watcher's access can be checked even
-/// after the node is gone. `cookie` pairs the two halves of a move.
+/// after the node is gone. `label` snapshots its effective MAC level, including
+/// ancestors, while the pathname and attributes still exist. `readers` holds
+/// the non-admins permitted to walk and read the entire path then (None means
+/// everyone). `cookie` pairs the two halves of a move.
 #[derive(Clone, Debug)]
-pub struct Change { pub kind: ChangeKind, pub path: String, pub node: Inode, pub cookie: u32 }
+pub struct Change { pub kind: ChangeKind, pub path: String, pub node: Inode, pub cookie: u32, pub label: u8, pub readers: Option<Vec<u32>> }
 
 /// Most changes kept between two `take_changes` calls; older ones are
 /// dropped and `take_changes` reports the loss.
@@ -921,6 +924,11 @@ impl<D: BlockDevice> AuraFs<D> {
         if self.io_failed { return None; }
         Some((self.move_incarnation?, self.move_epoch?))
     }
+
+    /// Process-local identity of this mount, independent of the mutation
+    /// epoch and I/O health. Use only to identify the owner of in-memory
+    /// staging handles; publishing data still requires a valid revision.
+    pub fn move_incarnation(&self) -> Option<u64> { self.move_incarnation }
 
     fn mark_move_mutation(&mut self) {
         if self.mending != Some(false) { self.move_epoch = self.move_epoch.and_then(|n| n.checked_add(1)); }
@@ -1840,6 +1848,19 @@ impl<D: BlockDevice> AuraFs<D> {
         }
     }
 
+    /// Checks whether a caller may overwrite an existing file without
+    /// modifying its data, metadata or allocation. This uses the write
+    /// operation's ACL and encryption checks, not merely read permission.
+    pub fn check_file_write(&mut self, c: &Cred, path: &str) -> Result<()> {
+        if self.io_failed { return Err(FsError::Io); }
+        let ino = self.resolve(c, path)?;
+        let n = self.inode(ino)?;
+        if n.kind == NodeKind::Dir { return Err(FsError::IsDir); }
+        if !Self::can_write(c, &n) { return Err(FsError::Denied); }
+        if self.wants_encryption(&n) && !self.keys.contains_key(&n.owner) { return Err(FsError::Locked); }
+        Ok(())
+    }
+
     pub fn write_file(&mut self, c: &Cred, path: &str, data: &[u8], append: bool) -> Result<()> {
         self.edit(|fs| fs.write_file_inner(c, path, data, append))
     }
@@ -1899,6 +1920,9 @@ impl<D: BlockDevice> AuraFs<D> {
         let ino = self.lookup(pino, &name)?.ok_or(FsError::NotFound)?;
         let n = self.inode(ino)?;
         if n.kind == NodeKind::Dir && !self.read_dir(ino)?.is_empty() { return Err(FsError::NotEmpty); }
+        // Snapshot the name's label and its ancestors before freeing attrs or
+        // the directory entry. Failed edits never publish edit_changes.
+        self.note(ChangeKind::Remove, path, &n, 0);
         if self.sharing.is_none() {
             self.free_extents(&n.extents);
             if n.overflow != 0 {
@@ -1913,7 +1937,6 @@ impl<D: BlockDevice> AuraFs<D> {
         self.free_inode(ino)?;
         let ents: Vec<DirEntry> = self.read_dir(pino)?.into_iter().filter(|e| e.ino != ino).collect();
         self.write_dir(pino, &ents)?;
-        self.note(ChangeKind::Remove, path, &n, 0);
         Ok(())
     }
 
@@ -1955,6 +1978,10 @@ impl<D: BlockDevice> AuraFs<D> {
             }
             if !self.recode_possible(&n, &probe) { return Err(FsError::Locked); }
         }
+        self.move_cookie = self.move_cookie.wrapping_add(1).max(1);
+        let cookie = self.move_cookie;
+        // The old effective label is not recoverable after a rename.
+        self.note(ChangeKind::MovedFrom, &from, &before, cookie);
         let ents: Vec<DirEntry> = self.read_dir(fpi)?.into_iter().filter(|e| e.ino != ino).collect();
         self.write_dir(fpi, &ents)?;
         let mut tents = self.read_dir(tpi)?;
@@ -1967,9 +1994,6 @@ impl<D: BlockDevice> AuraFs<D> {
         }
         self.recode(ino, &before, &mut n)?;
         self.put_inode(ino, &n)?;
-        self.move_cookie = self.move_cookie.wrapping_add(1).max(1);
-        let cookie = self.move_cookie;
-        self.note(ChangeKind::MovedFrom, &from, &before, cookie);
         self.note(ChangeKind::MovedTo, &to, &n, cookie);
         Ok(())
     }
@@ -2186,11 +2210,83 @@ impl<D: BlockDevice> AuraFs<D> {
         let lost = core::mem::take(&mut self.changes_lost);
         (self.changes.as_mut().map(core::mem::take).unwrap_or_default(), lost)
     }
+    // Match the shell's four MAC levels. An unknown or damaged label is
+    // never evidence that an event is safe to disclose.
+    fn watch_label_value(value: &[u8]) -> u8 {
+        match value { b"public" => 0, b"internal" => 1, b"confidential" => 2, _ => 3 }
+    }
+
+    fn watch_node_label(&self, n: &Inode) -> u8 {
+        if n.attrs == 0 { return 0; }
+        let Some(a) = self.attr_map.get(&n.attrs) else { return 3; };
+        a.xattrs.iter().find(|(k, _)| k == LABEL).map_or(0, |(_, v)| Self::watch_label_value(v))
+    }
+
+    /// Effective label for watch visibility, including all extant ancestors.
+    /// An absent leaf can still inherit a label from its parent; a corrupt
+    /// lookup, node or attribute record is treated as secret.
+    pub fn watch_label_at(&mut self, path: &str) -> u8 {
+        let mut cur = ROOT;
+        let Ok(root) = self.inode_header(cur) else { return 3 };
+        let mut best = self.watch_node_label(&root);
+        for part in normalize("/", path).split('/').filter(|p| !p.is_empty()) {
+            cur = match self.lookup(cur, part) {
+                Ok(Some(ino)) => ino,
+                Ok(None) => break,
+                Err(_) => return 3,
+            };
+            let Ok(node) = self.inode_header(cur) else { return 3 };
+            best = best.max(self.watch_node_label(&node));
+        }
+        best
+    }
+
+    // Compact snapshot of AuraFS::resolve's blocked-walk state. An
+    // unreadable private directory blocks traversal until a readable node
+    // explicitly grants the caller access. Keep the finite allowed set once
+    // a private node is encountered; a public path needs no allocation.
+    fn watch_add_readers(readers: &mut Option<BTreeSet<u32>>, n: &Inode) -> bool {
+        if n.sphere == Sphere::Private {
+            let allowed = readers.get_or_insert_with(|| n.acl.iter()
+                .filter_map(|&(uid, r)| (r & ACL_READ != 0).then_some(uid)).chain(core::iter::once(n.owner)).collect());
+            allowed.retain(|&uid| uid == n.owner || n.granted(uid) & ACL_READ != 0);
+            allowed.extend(n.acl.iter().filter_map(|&(uid, r)| (r != 0 && (uid == n.owner || r & ACL_READ != 0)).then_some(uid)));
+        } else if let Some(allowed) = readers {
+            allowed.extend(n.acl.iter().filter_map(|&(uid, r)| (r != 0).then_some(uid)));
+        }
+        // A maliciously deep chain of ACLs must not grow each queued event
+        // without bound. Fail closed for non-admins if this cap is reached.
+        readers.as_ref().is_none_or(|allowed| allowed.len() <= 256)
+    }
+
+    fn watch_readers(&mut self, path: &str, leaf: &Inode) -> Option<Vec<u32>> {
+        let mut readers = None;
+        let mut cur = ROOT;
+        let mut parts = path.split('/').filter(|p| !p.is_empty()).peekable();
+        while let Some(part) = parts.next() {
+            let Ok(n) = self.inode_header(cur) else { return Some(Vec::new()) };
+            if n.kind != NodeKind::Dir || !Self::watch_add_readers(&mut readers, &n) { return Some(Vec::new()); }
+            if parts.peek().is_some() {
+                let Ok(Some(ino)) = self.lookup(cur, part) else { return Some(Vec::new()) };
+                cur = ino;
+            }
+        }
+        if !Self::watch_add_readers(&mut readers, leaf) { return Some(Vec::new()); }
+        readers.map(|ids| ids.into_iter().collect())
+    }
+
     fn note(&mut self, kind: ChangeKind, path: &str, n: &Inode, cookie: u32) {
+        self.note_at_least(kind, path, n, cookie, 0);
+    }
+
+    fn note_at_least(&mut self, kind: ChangeKind, path: &str, n: &Inode, cookie: u32, floor: u8) {
         if self.changes.is_none() { return; }
+        let path = normalize("/", path);
+        let label = floor.max(self.watch_node_label(n)).max(self.watch_label_at(&path));
+        let readers = self.watch_readers(&path, n);
         let mut node = n.clone();
         node.extents = Vec::new();
-        self.edit_changes.push(Change { kind, path: normalize("/", path), node, cookie });
+        self.edit_changes.push(Change { kind, path, node, cookie, label, readers });
     }
     fn publish_changes(&mut self) {
         let new = core::mem::take(&mut self.edit_changes);
@@ -2275,7 +2371,10 @@ impl<D: BlockDevice> AuraFs<D> {
             let ino = fs.resolve(c, path)?;
             let n = fs.inode_header(ino)?;
             if !Self::can_write(c, &n) || (name.starts_with(XATTR_SYSTEM) && !c.admin) { return Err(FsError::Denied); }
-            fs.note(ChangeKind::Attrib, path, &n, 0);
+            // Raising then lowering a class within one batch must not make
+            // the earlier classification event public. Keep max(old, new).
+            let floor = if name == LABEL { value.map_or(0, Self::watch_label_value) } else { 0 };
+            fs.note_at_least(ChangeKind::Attrib, path, &n, 0, floor);
             fs.modify_attrs(ino, |a| {
                 let had = a.xattrs.len();
                 a.xattrs.retain(|(k, _)| k != name);

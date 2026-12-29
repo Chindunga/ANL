@@ -143,6 +143,12 @@ request at a time, so no two operations interleave inside a file system. Between
   entire visible tree for conflicting locks, while checksum upgrade also checks mapped state and requires
   non-reused revision continuity for each partially staged file. Unrelated edits may require retrying.
   Other direct internal kernel writers are not yet governed by this lock table.
+- Watch registration and delivery enforce the current account, clearance, file read permission and path veil.
+  Change notices retain the effective mutation-time label and DAC path readers (including ancestors); delivery checks current MAC and
+  DAC as well. A vanished pathname is reported only as removal or move-away when its nearest surviving ancestor is readable.
+  Revoked access suppresses notices queued under the old rule; watch registration does not hold the old admin bit.
+  Native events with too many distinct historical ACL readers fail closed for non-admin watchers.
+  Foreign mount events inherit the native /media directory's label. Overflow remains a generic rescan signal.
 - The shell, the file service and Find use the same `Vfs` object: there is no second copy of a file system that
   could go stale. Foreign volumes are opened by the one `fsd` process, which keeps their caches (the FAT, the exFAT
   bitmap) and writes them back on `sync`, eject and shutdown.

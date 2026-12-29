@@ -1,6 +1,23 @@
 //! What a session asks of the machine it runs on (`aush::Host`): the kernel's answers.
 use super::*;
 
+/// Recordings are written by the kernel task, not the initiating process.
+/// Check before the initial empty file is made and again before publishing
+/// the WAV: the task never owns a process's exclusive lock, and cannot
+/// coordinate its delayed overwrite with a writable mapping.
+pub(crate) fn recording_blocked(con: &Console, path: &str) -> Option<String> {
+    if apppkg::system_integrity(path) {
+        return Some(String::from("/System is sealed by System Integrity"));
+    }
+    if let Some(holder) = con.locks.write_blocked(path, 0) {
+        return Some(format!("{} is locked by process {}", path, holder));
+    }
+    if con.s.fs.writable_mapping_lock_domain(path) {
+        return Some(format!("{} has a writable mapping or pending writeback", path));
+    }
+    None
+}
+
 /// Moves captured sound into the recording under way, and when its time is up writes the WAV file as the
 /// person who asked for it.
 pub(crate) fn recording_pump(con: &mut Console) {
@@ -11,6 +28,20 @@ pub(crate) fn recording_pump(con: &mut Console) {
     if !done { return; }
     if let Some(h) = con.s.host.hw.hda.as_mut() { h.capture_stop(); }
     let Some(mut rec) = con.s.host.rec.take() else { return };
+    let Some(cred) = con.s.accounts.iter().find(|a| a.uid == rec.cred.uid)
+        .map(|a| Cred { uid: a.uid, admin: a.admin && rec.cred.admin }) else {
+        serial::write_line("[deny] audio: recording discarded, the recording account no longer exists");
+        return;
+    };
+    let blocked = recording_blocked(con, &rec.path).or_else(|| {
+        (con.s.label_of(&rec.path) > con.s.clearance(&cred)).then(|| String::from("above the recording account's clearance"))
+    });
+    if let Some(why) = blocked {
+        // Do not remove or rewrite the destination on refusal: the lock's
+        // holder or a mapped writer may have changed it since capture began.
+        serial::write_line(&format!("[deny] audio: recording discarded, destination {} untouched: {}", rec.path, why));
+        return;
+    }
     rec.data.truncate(max);
     let n = rec.data.len() & !3;
     rec.data.truncate(n);
@@ -18,7 +49,7 @@ pub(crate) fn recording_pump(con: &mut Console) {
     let mut wav = Vec::with_capacity(44 + n);
     wav.extend_from_slice(&usnd::wav_header(n as u32));
     wav.extend_from_slice(&rec.data);
-    match con.s.fs.write_file(&rec.cred, &rec.path, &wav, false) {
+    match con.s.fs.write_file(&cred, &rec.path, &wav, false) {
         Ok(()) => serial::write_line(&format!("[ ok ] audio: recorded {} ms ({} bytes, peak {}) into {}{}", n as u64 * 1000 / 192_000, wav.len(), peak, rec.path,
             if live { "" } else { "; the capture stream stopped early" })),
         Err(e) => serial::write_line(&format!("[fail] audio: the recording could not be written to {}: {}", rec.path, e.as_str())),

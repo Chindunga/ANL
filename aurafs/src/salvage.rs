@@ -13,6 +13,7 @@ pub struct Salvage {
     // Inode number and timestamps are not unique across unlink/reuse or
     // same-second changes. Only this mounted volume revision proves continuity.
     revision: (u64, u64),
+    active: bool,
     pub size: u64,
     /// How many bytes were lost, so far.
     pub lost: u64,
@@ -21,7 +22,7 @@ pub struct Salvage {
 impl Salvage {
     /// Whether the mounted volume has not changed since the preceding slice.
     pub fn revision_matches<D: BlockDevice>(&self, fs: &AuraFs<D>) -> bool {
-        fs.move_revision() == Some(self.revision)
+        self.active && fs.move_revision() == Some(self.revision)
     }
 }
 
@@ -46,7 +47,7 @@ impl<D: BlockDevice> AuraFs<D> {
                     return Err(FsError::Busy);
                 };
                 let unit = if n.flags & F_COMPRESSED != 0 { BLOCK } else if n.flags & F_ENCRYPTED != 0 { sealed::BODY } else if n.flags & F_CHECKED != 0 { checked::BODY } else { BLOCK };
-                Ok(Salvage { from, to, at: 0, fill, unit: unit as u64, revision, size, lost: 0 })
+                Ok(Salvage { from, to, at: 0, fill, unit: unit as u64, revision, active: true, size, lost: 0 })
             }
             Err(e) => { self.release(from); Err(e) }
         }
@@ -69,7 +70,14 @@ impl<D: BlockDevice> AuraFs<D> {
         if !matches!(r, Ok(false)) { self.salvage_stop(s); }
         r
     }
-    pub fn salvage_stop(&mut self, s: &mut Salvage) { self.release(s.from); self.abandon(s.to); }
+    pub fn salvage_stop(&mut self, s: &mut Salvage) {
+        // A numeric handle is local to its mount. Neither a rejected step
+        // on another volume nor a repeated stop may free a different job.
+        if !s.active || self.move_incarnation() != Some(s.revision.0) { return; }
+        s.active = false;
+        self.release(s.from);
+        self.abandon(s.to);
+    }
 
     fn salvage_part(&mut self, s: &mut Salvage) -> Result<bool> {
         if s.at >= s.size {
@@ -107,5 +115,31 @@ impl<D: BlockDevice> AuraFs<D> {
         let done = self.salvage(k, path, b'.').and_then(|mut s| { while !self.salvage_step(&mut s)? {} Ok(s.lost) });
         if !matches!(done, Ok(1..)) { return self.write_file(k, path, text, false); }
         self.write_file(k, path, &[b"\n", text].concat(), true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn salvage_handles_belong_to_the_mount_that_opened_them() {
+        let k = &Cred::KERNEL;
+        let mut a = AuraFs::format(RamDisk::new(256), "a", 1, 1).unwrap();
+        let mut b = AuraFs::format(RamDisk::new(256), "b", 1, 2).unwrap();
+        a.write_file(k, "/file", b"original a", false).unwrap();
+        b.write_file(k, "/file", b"original b", false).unwrap();
+        let mut sa = a.salvage(k, "/file", 0).unwrap();
+        let mut sb = b.salvage(k, "/file", 0).unwrap();
+        assert_eq!((sa.from, sa.to), (sb.from, sb.to));
+        assert_eq!(b.salvage_step(&mut sa), Err(FsError::Busy));
+        b.salvage_stop(&mut sa);
+        assert_eq!((a.held().0, a.being_written(), b.held().0, b.being_written()), (1, 1, 1, 1));
+        a.salvage_stop(&mut sa);
+        assert_eq!((a.held().0, a.being_written(), b.held().0, b.being_written()), (0, 0, 1, 1));
+        while !b.salvage_step(&mut sb).unwrap() {}
+        assert_eq!((b.held().0, b.being_written()), (0, 0));
+        b.salvage_stop(&mut sb);
+        assert_eq!(b.read_file(k, "/file").unwrap(), b"original b");
     }
 }

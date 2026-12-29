@@ -10,6 +10,9 @@ const KERNEL: &Cred = &Cred::KERNEL;
 
 /// A backup being made, and the thinning after it.
 pub struct Making {
+    // Native read handles are local to the source mount, even when the
+    // source is allowed to change as a backup proceeds.
+    mount: u64,
     now: u64,
     skip: Vec<String>,
     prev: BTreeMap<String, Item>,
@@ -42,6 +45,7 @@ struct Trial { need: u64, room: u64, live: BTreeSet<[u8; 32]>, files: Vec<(Strin
 impl Making {
     /// A backup of everything on `src` except paths under `skip`, as snapshot `now` (or the next free second).
     pub fn begin<D: BlockDevice>(store: &Store, src: &mut AuraFs<D>, vol: &mut dyn Volume, now: u64, skip: &[&str]) -> Result<Making> {
+        let mount = src.move_incarnation().ok_or(FsError::Busy)?;
         let times = store.snapshots(vol)?;
         // The newest that opens: after a damaged one it goes on from the one before.
         let mut last = None;
@@ -54,7 +58,7 @@ impl Making {
         let st = src.stat(KERNEL, "/")?;
         let root = Listing { name: String::new(), ino: st.ino, kind: NodeKind::Dir, sphere: st.sphere, owner: st.owner, size: 0, mtime: st.mtime, attrs: true };
         Ok(Making {
-            now, settled, prev: prev.into_iter().map(|i| (i.path.clone(), i)).collect(), skip: skip.iter().map(|s| s.to_string()).collect(),
+            mount, now, settled, prev: prev.into_iter().map(|i| (i.path.clone(), i)).collect(), skip: skip.iter().map(|s| s.to_string()).collect(),
             folders: vec![(String::from("/"), root)], files: Vec::new(), sorted: false, been: BTreeSet::new(), items: Vec::new(), used: BTreeSet::new(),
             long: None, thin: None, room: Room::Untouched, trial: None, saved: false,
             report: Report { time: times.last().map_or(now, |&l| now.max(l + 1)), ..Report::default() },
@@ -68,6 +72,7 @@ impl Making {
 
     /// Does one step; true when all is done. After an error it is over, and needs `stop`.
     pub fn step<D: BlockDevice>(&mut self, store: &Store, src: &mut AuraFs<D>, vol: &mut dyn Volume) -> Result<bool> {
+        if src.move_incarnation() != Some(self.mount) { return Err(FsError::Busy); }
         if let Some(t) = &mut self.thin {
             let r = t.step(store, vol);
             if r == Ok(false) { return Ok(false); }
@@ -97,6 +102,7 @@ impl Making {
 
     /// Lets go of what it holds. The store keeps no snapshot of it; what it has already is used by the next one.
     pub fn stop<D: BlockDevice>(&mut self, src: &mut AuraFs<D>) {
+        if src.move_incarnation() != Some(self.mount) { return; }
         if let Some(Long { from: From::Held(h), .. }) = self.long.take() { src.release(h); }
     }
 
@@ -327,6 +333,9 @@ pub struct Restoring {
     /// What, and where to; the next one is at the end.
     left: Vec<(Item, String)>,
     long: Option<Filling>,
+    // Retain handle ownership even if a mutation invalidates the revision.
+    // A one-file restore binds when its first step is admitted.
+    mount: Option<u64>,
     revision: Revision,
     caller: Cred,
     pub files: u32,
@@ -358,10 +367,10 @@ impl Restoring {
         if base.is_empty() { dst.provision_dir(to, c.uid, Sphere::Private)?; }
         left.reverse();
         let revision = dst.move_revision().ok_or(FsError::Busy)?;
-        Ok(Restoring { left, long: None, revision: Revision::Known(revision), caller: *c, files: 0 })
+        Ok(Restoring { left, long: None, mount: Some(revision.0), revision: Revision::Known(revision), caller: *c, files: 0 })
     }
     pub fn one(item: &Item, to: &str) -> Restoring {
-        Restoring { left: vec![(item.clone(), to.to_string())], long: None, revision: Revision::Unstarted, caller: *KERNEL, files: 0 }
+        Restoring { left: vec![(item.clone(), to.to_string())], long: None, mount: None, revision: Revision::Unstarted, caller: *KERNEL, files: 0 }
     }
 
     /// Whether the destination volume was untouched between slices.
@@ -383,6 +392,8 @@ impl Restoring {
     /// file. This is the only safe cleanup when the destination became locked.
     /// Returns whether a partial pathname may remain.
     pub fn abandon_partial<D: BlockDevice>(&mut self, dst: &mut AuraFs<D>) -> bool {
+        // Leave the job's staging available for cleanup on its own mount.
+        if self.mount != dst.move_incarnation() { return self.long.is_some(); }
         let Some(f) = self.long.take() else { return false };
         if let Some(w) = f.fresh { dst.abandon(w); }
         true
@@ -390,10 +401,12 @@ impl Restoring {
 
     /// Does one step; true when all is back. After an error it is over, and needs `stop`; what is back stays.
     pub fn step<D: BlockDevice>(&mut self, store: &Store, vol: &mut dyn Volume, dst: &mut AuraFs<D>) -> Result<bool> {
+        if self.mount.is_some() && self.mount != dst.move_incarnation() { return Err(FsError::Busy); }
         if !self.revision_matches(dst) {
             self.revision = Revision::Lost;
             return Err(FsError::Busy);
         }
+        self.mount = dst.move_incarnation();
         let r = self.part(store, vol, dst);
         // This step can legitimately create a folder or change staged data.
         // Capture its own resulting revision even on error so cancellation
