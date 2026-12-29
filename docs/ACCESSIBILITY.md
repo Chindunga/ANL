@@ -267,8 +267,11 @@ The rest of what the desktop shows is found by its English text, in four tables:
 - `intl::system`: what the kernel and the session layer say of the system (Settings > About and Status, backups,
   update server, why something was refused).
 
-What is in none of them stays English, among them the Terminal's answers and the words of the SDK (menus and dialogs
-inside programs' windows). In Arabic and Hebrew, Latin names, sizes and commands within a line are marked so that
+Programs are told the language with the look (`SURF_APPEARANCE`, ABI 1.43) and bring their own texts
+([SDK.md](SDK.md#languages)). The apps that come with the system and those in `apps/` have them in the same five languages; a
+test (`appkit/tests/words.rs`) reads their source and fails if a text they ask for is missing.
+
+What is in none of them stays English, among them the Terminal's answers. In Arabic and Hebrew, Latin names, sizes and commands within a line are marked so that
 they stay in one piece (`intl::words::fill`). Other tests check that every text has its place for each name, and that
 the fonts have every letter. The translations were not checked by native speakers. `aurora-preview words <tag>`
 draws all these windows in a language, to see that the words fit.
@@ -294,7 +297,7 @@ with a sample number and clock.
 Inter and JetBrains Mono come in two parts each, made by `scripts/gen-fonts.py`. The first (`-sub.ttf`, 19 KB) has what
 Western European languages and the desktop's own texts need. The second (`-more.ttf`, 43 KB) has the letters of the rest of
 Europe, Vietnamese, Greek and Cyrillic, and the Terminal's frames; it is unpacked when one of them is first shown, which
-takes about 2 MiB for a face. Programs made with the SDK show the same characters, except Arabic and Hebrew. What no font
+takes about 2 MiB for a face. Programs made with the SDK show the same characters, Arabic and Hebrew among them. What no font
 has, such as Chinese, shows as a box.
 
 desktopd loads two fallback fonts, subset copies of Noto Sans Arabic and Noto Sans Hebrew

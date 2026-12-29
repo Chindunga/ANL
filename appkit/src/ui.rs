@@ -159,6 +159,8 @@ pub struct Ui {
     pub(crate) drags: crate::drag::Drags,
     /// The system shows an app's menus on the bar at the top of the screen.
     pub(crate) bar: bool,
+    /// The person's language, and what the app has in it.
+    pub(crate) lang: (gfx::intl::Locale, crate::words::Words),
 }
 
 /// Presses this close in time and place are a double or a triple click.
@@ -169,7 +171,7 @@ const AHEAD_MS: u64 = 1000;
 
 impl Ui {
     pub fn new(w: u32, h: u32, theme: Theme) -> Ui {
-        let mut u = Ui { widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), secrets: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), ahead: (String::new(), 0), taken: (0, 0), drags: Default::default(), bar: false };
+        let mut u = Ui { lang: (gfx::intl::LOCALES[1], crate::words::Words::NONE), widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), secrets: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), ahead: (String::new(), 0), taken: (0, 0), drags: Default::default(), bar: false };
         u.invalidate_all();
         u
     }

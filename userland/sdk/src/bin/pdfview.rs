@@ -16,8 +16,8 @@ use alloc::vec::Vec;
 use aurora_sdk::appkit::dialog::Mode;
 use aurora_sdk::appkit::event::{Event, Key, Phase};
 use aurora_sdk::appkit::lifecycle::State;
-use aurora_sdk::appkit::menu::Menu;
 use aurora_sdk::appkit::ui::{Action, Rect, Ui};
+use aurora_sdk::appkit::words::Words;
 use aurora_sdk::fs::What;
 use aurora_sdk::pdf::{Document, Entry, Link, Question, Said, Target};
 use aurora_sdk::{fs, App, Cx};
@@ -126,6 +126,50 @@ struct Viewer {
     said: (usize, u32),
 }
 
+static TEXTS: Words = Words { languages: &["de", "fr", "ar", "he"], rows: &[
+    &["PDF Viewer", "PDF-Betrachter", "Lecteur PDF", "عارض PDF", "מציג PDF"],
+    &["Select Page", "Seite auswählen", "Sélectionner la page", "تحديد الصفحة", "בחירת העמוד"],
+    &["Find Next", "Nächste Fundstelle", "Occurrence suivante", "البحث عن التالي", "חיפוש הבא"],
+    &["Find Previous", "Vorige Fundstelle", "Occurrence précédente", "البحث عن السابق", "חיפוש הקודם"],
+    &["Fit Width", "Seitenbreite", "Largeur de page", "ملاءمة العرض", "התאמה לרוחב"],
+    &["Full Size", "Volle Größe", "Taille réelle", "الحجم الكامل", "גודל מלא"],
+    &["Whole Page", "Ganze Seite", "Page entière", "الصفحة كاملة", "עמוד שלם"],
+    &["Contents", "Inhalt", "Sommaire", "المحتويات", "תוכן העניינים"],
+    &["As Text", "Als Text", "En texte", "كنص", "כטקסט"],
+    &["Next Page", "Nächste Seite", "Page suivante", "الصفحة التالية", "העמוד הבא"],
+    &["Previous Page", "Vorige Seite", "Page précédente", "الصفحة السابقة", "העמוד הקודם"],
+    &["First Page", "Erste Seite", "Première page", "الصفحة الأولى", "העמוד הראשון"],
+    &["Last Page", "Letzte Seite", "Dernière page", "الصفحة الأخيرة", "העמוד האחרון"],
+    &["To Page...", "Zur Seite...", "Aller à la page...", "إلى الصفحة...", "לעמוד..."],
+    &["Back", "Zurück", "Retour", "رجوع", "חזרה"],
+    &["Find in this document", "In diesem Dokument suchen", "Rechercher dans ce document", "البحث في هذا المستند", "חיפוש במסמך"],
+    &["Previous place", "Vorige Fundstelle", "Occurrence précédente", "الموضع السابق", "המופע הקודם"],
+    &["Next place", "Nächste Fundstelle", "Occurrence suivante", "الموضع التالي", "המופע הבא"],
+    &["Password", "Passwort", "Mot de passe", "كلمة المرور", "סיסמה"],
+    &["Page", "Seite", "Page", "الصفحة", "עמוד"],
+    &["Page {}", "Seite {}", "Page {}", "الصفحة {}", "עמוד {}"],
+    &["Page {} of {}", "Seite {} von {}", "Page {} sur {}", "الصفحة {} من {}", "עמוד {} מתוך {}"],
+    &["of {} \u{b7} {}%", "von {} \u{b7} {} %", "sur {} \u{b7} {} %", "من {} \u{b7} {}%", "מתוך {} \u{b7} {}%"],
+    &["{} of {}", "{} von {}", "{} sur {}", "{} من {}", "{} מתוך {}"],
+    &["Searching\u{2026}", "Wird gesucht\u{2026}", "Recherche\u{2026}", "جارٍ البحث\u{2026}", "מחפש\u{2026}"],
+    &["That is not the password. Its password:", "Das ist nicht das Passwort. Passwort:", "Ce n’est pas le bon mot de passe. Mot de passe :", "ليست هذه كلمة المرور. كلمة المرور:", "זו אינה הסיסמה. הסיסמה:"],
+    &["This document is locked. Its password:", "Das Dokument ist gesperrt. Passwort:", "Ce document est verrouillé. Mot de passe :", "هذا المستند مقفل. كلمة المرور:", "המסמך נעול. הסיסמה:"],
+    &["Open a PDF document with Ctrl+O, or drop one here", "Mit Strg+O ein PDF-Dokument öffnen oder eines hierher ziehen", "Ouvrez un document PDF avec Ctrl+O ou déposez-en un ici", "افتح مستند PDF بالضغط على Ctrl+O أو أفلت واحدًا هنا", "אפשר לפתוח מסמך PDF עם Ctrl+O או לגרור אחד לכאן"],
+    &["No document", "Kein Dokument", "Aucun document", "لا يوجد مستند", "אין מסמך"],
+    &["Locked", "Gesperrt", "Verrouillé", "مقفل", "נעול"],
+    &["{} (Ctrl+C copies it)", "{} (Strg+C kopiert es)", "{} (Ctrl+C pour copier)", "{} (Ctrl+C للنسخ)", "{} (Ctrl+C להעתקה)"],
+    &["There is no text on this page.", "Auf dieser Seite ist kein Text.", "Il n’y a pas de texte sur cette page.", "لا يوجد نص في هذه الصفحة.", "אין טקסט בעמוד הזה."],
+    &["Cannot copy: {}", "Kopieren nicht möglich: {}", "Copie impossible : {}", "تعذر النسخ: {}", "לא ניתן להעתיק: {}"],
+    // `aurora_sdk::pdf::Why`.
+    &["it is not a PDF document, or it is damaged", "sie ist kein PDF-Dokument oder beschädigt", "ce n’est pas un document PDF, ou il est endommagé", "ليس مستند PDF أو أنه تالف", "זה אינו מסמך PDF, או שהוא פגום"],
+    &["it is locked in a way that is not known here", "sie ist auf eine hier unbekannte Art gesperrt", "il est verrouillé d’une manière inconnue ici", "إنه مقفل بطريقة غير معروفة هنا", "הוא נעול בדרך שאינה מוכרת כאן"],
+    &["it is longer than 64 MiB", "sie ist länger als 64 MiB", "il dépasse 64 Mio", "حجمه أكبر من 64 MiB", "הוא גדול מ־64 MiB"],
+    &["its disk was taken out", "ihr Datenträger wurde entfernt", "son disque a été retiré", "أُزيل القرص الذي هو عليه", "הדיסק שלו הוצא"],
+    &["too many documents are open", "es sind zu viele Dokumente offen", "trop de documents sont ouverts", "المستندات المفتوحة كثيرة جدًا", "יותר מדי מסמכים פתוחים"],
+    &["it broke the program that reads documents", "das Programm, das Dokumente liest, ist daran gescheitert", "il a fait échouer le programme de lecture", "تعطل برنامج قراءة المستندات بسببه", "הוא הפיל את התוכנית שקוראת מסמכים"],
+    &["reading it takes too long", "das Lesen dauert zu lange", "la lecture est trop longue", "تستغرق قراءته وقتًا طويلًا", "הקריאה נמשכת זמן רב מדי"],
+] };
+
 fn log(s: &str) { Line::new().s("pdfview: ").s(s).say(); }
 fn split(path: &str) -> (&str, &str) { path.rsplit_once('/').map_or(("", path), |(d, n)| (if d.is_empty() { "/" } else { d }, n)) }
 fn rect(a: Area) -> [f32; 4] { [a.x0 as f32, a.y0 as f32, a.x1 as f32, a.y1 as f32] }
@@ -170,7 +214,7 @@ impl Viewer {
         (self.doc, self.view, self.look_at, self.locked, self.chosen, self.web, self.said) = (None, None, None, false, None, None, (usize::MAX, 0));
         self.words.clear(); self.links.clear(); self.back.clear(); self.contents.clear();
         (self.search, self.held) = (Search { text: core::mem::take(&mut self.search.text), ..Search::default() }, Held::Nothing);
-        self.why = String::from("Opening\u{2026}");
+        self.why = String::from(cx.ui.tr("Opening\u{2026}"));
         match Document::open(path) { Ok(d) => self.doc = Some(d), Err(e) => return self.fail(cx.ui, e.text()) }
         self.lay(cx.ui);
         self.show(cx.ui);
@@ -178,7 +222,7 @@ impl Viewer {
     fn fail(&mut self, ui: &mut Ui, why: &str) {
         log(&format!("no document: {}", why));
         (self.doc, self.view, self.locked, self.list, self.text) = (None, None, false, false, false);
-        self.why = format!("Cannot show this file: {}", why);
+        self.why = ui.tf("Cannot show this file: {}", &[&ui.tr(why)]);
         self.lay(ui);
         self.show(ui);
     }
@@ -189,7 +233,7 @@ impl Viewer {
             Said::Locked { wrong } => {
                 log(if wrong { "locked, another password" } else { "locked" });
                 self.locked = true;
-                cx.ui.set_text(ASK, if wrong { "That is not the password. Its password:" } else { "This document is locked. Its password:" });
+                cx.ui.set_text(ASK, cx.ui.tr(if wrong { "That is not the password. Its password:" } else { "This document is locked. Its password:" }));
                 cx.ui.set_text(PASSWORD, "");
                 self.lay(cx.ui);
                 cx.ui.focus(Some(PASSWORD));
@@ -280,8 +324,8 @@ impl Viewer {
         self.able(ui);
         let Some(v) = &self.view else {
             ui.set_image(PAGE, 0, 0, Vec::new());
-            ui.set_text(PAGE, if self.path.is_empty() { "Open a PDF document with Ctrl+O, or drop one here" } else { &self.why });
-            let s = if self.path.is_empty() { "No document" } else if self.locked { "Locked" } else { &self.why };
+            ui.set_text(PAGE, if self.path.is_empty() { ui.tr("Open a PDF document with Ctrl+O, or drop one here") } else { &self.why });
+            let s = if self.path.is_empty() { ui.tr("No document") } else if self.locked { ui.tr("Locked") } else { &self.why };
             if ui.text(STATUS) != s { ui.set_text(STATUS, s); }
             return;
         };
@@ -304,10 +348,10 @@ impl Viewer {
             for x in 0..BAR { all.push(if on && (3..BAR - 2).contains(&x) { p.dim } else { p.bg } & 0xFF_FFFF); }
         }
         ui.set_image(PAGE, w as usize, h as usize, all);
-        let status = format!("of {} \u{b7} {}%", v.pages(), v.percent());
-        let status = self.web.as_ref().map_or(status, |w| format!("{} (Ctrl+C copies it)", w));
+        let status = ui.tf("of {} \u{b7} {}%", &[&v.pages(), &v.percent()]);
+        let status = self.web.as_ref().map_or(status, |w| ui.tf("{} (Ctrl+C copies it)", &[w]));
         if ui.text(STATUS) != status { ui.set_text(STATUS, &status); }
-        let about = format!("Page {} of {}", page + 1, v.pages());
+        let about = ui.tf("Page {} of {}", &[&(page + 1), &v.pages()]);
         if ui.text(PAGE) != about { ui.set_text(PAGE, &about); }
         if self.said != (page, v.percent()) {
             if ui.focused() != Some(NUMBER) { ui.set_text(NUMBER, &format!("{}", page + 1)); }
@@ -326,9 +370,9 @@ impl Viewer {
     fn write_out(&mut self, ui: &mut Ui) {
         let Some(v) = &self.view else { return };
         let page = v.page();
-        let t = match self.words.get(&page) { Some(l) if l.iter().all(|l| l.c.is_whitespace()) => String::from("There is no text on this page."), Some(l) => words::text(l, 0, l.len()), None => return };
+        let t = match self.words.get(&page) { Some(l) if l.iter().all(|l| l.c.is_whitespace()) => String::from(ui.tr("There is no text on this page.")), Some(l) => words::text(l, 0, l.len()), None => return };
         if ui.text(WORDS) != t { ui.set_text(WORDS, &t); }
-        ui.set_caption(WORDS, &format!("Page {}", page + 1));
+        ui.set_caption(WORDS, &ui.tf("Page {}", &[&(page + 1)]));
     }
     fn able(&self, ui: &mut Ui) {
         let some = self.view.is_some();
@@ -404,7 +448,7 @@ impl Viewer {
     fn counted(&mut self, ui: &mut Ui) {
         let s = &self.search;
         let more = if s.left > 0 { "\u{2026}" } else { "" };
-        let t = match (s.at, s.hits.len()) { (Some(i), n) => format!("{} of {}{}", i + 1, n, more), _ if s.text.trim().is_empty() => String::new(), _ if s.left > 0 => String::from("Searching\u{2026}"), _ => String::from("Not found") };
+        let t = match (s.at, s.hits.len()) { (Some(i), n) => [ui.tf("{} of {}", &[&(i + 1), &n]).as_str(), more].concat(), _ if s.text.trim().is_empty() => String::new(), _ if s.left > 0 => String::from(ui.tr("Searching\u{2026}")), _ => String::from(ui.tr("Not found")) };
         if ui.text(COUNT) != t { ui.set_text(COUNT, &t); }
         for id in [FIND_BEFORE, FIND_NEXT] { ui.set_enabled(id, !s.hits.is_empty()); }
     }
@@ -512,7 +556,7 @@ impl Viewer {
             (None, Some((p, a, b))) => match self.words.get(&p) { Some(l) => words::text(l, a, b), None => return },
             _ => return,
         };
-        match cx.copy(&t) { Ok(()) => log(&format!("copied {} letter(s)", t.chars().count())), Err(e) => cx.ui.set_text(STATUS, &format!("Cannot copy: {}", e.text())) }
+        match cx.copy(&t) { Ok(()) => log(&format!("copied {} letter(s)", t.chars().count())), Err(e) => cx.ui.set_text(STATUS, &cx.ui.tf("Cannot copy: {}", &[&cx.ui.tr(e.text())])) }
     }
     fn choose_page(&mut self, ui: &mut Ui) { if let Some(p) = self.view.as_ref().map(|v| v.page()) { if let Some(n) = self.words.get(&p).map(|l| l.len()) { self.choose(ui, Some((p, 0, n))); log(&format!("selected {} letter(s)", n)); } } }
     fn set_text(&mut self, cx: &mut Cx, on: bool) {
@@ -570,40 +614,41 @@ impl Viewer {
 
 impl App for Viewer {
     fn title(&self) -> &str { if self.first.is_empty() { "PDF Viewer" } else { split(&self.first).1 } }
+    fn words(&self) -> Words { TEXTS }
     fn size(&self) -> (u32, u32) { (760, 640) }
     // No larger: the window, the pages in it and what comes of them have to fit into the memory an app has.
     fn size_limits(&self) -> Option<((u32, u32), (u32, u32))> { Some(((520, 320), (1024, 960))) }
 
     fn build(&mut self, ui: &mut Ui) {
         self.top = ui.app_menus(MENUS, alloc::vec![
-            Menu::new("File", &["Open...\tCtrl+O", "-", "Print...\tCtrl+P", "-", "Close\tCtrl+W"]),
-            Menu::new("Edit", &["Copy\tCtrl+C", "Select Page\tCtrl+A", "-", "Find...\tCtrl+F", "Find Next\tCtrl+G", "Find Previous\tCtrl+D"]),
-            Menu::new("View", &["Larger\t+", "Smaller\t-", "Fit Width\t0", "Full Size\t1", "Whole Page\t2", "-", "Contents\tC", "As Text\tT"]),
-            Menu::new("Go", &["Next Page\tRight", "Previous Page\tLeft", "-", "First Page\tHome", "Last Page\tEnd", "-", "To Page...\tCtrl+L", "Back\tBackspace"])]);
+            ui.menu("File", &["Open...\tCtrl+O", "-", "Print...\tCtrl+P", "-", "Close\tCtrl+W"]),
+            ui.menu("Edit", &["Copy\tCtrl+C", "Select Page\tCtrl+A", "-", "Find...\tCtrl+F", "Find Next\tCtrl+G", "Find Previous\tCtrl+D"]),
+            ui.menu("View", &["Larger\t+", "Smaller\t-", "Fit Width\t0", "Full Size\t1", "Whole Page\t2", "-", "Contents\tC", "As Text\tT"]),
+            ui.menu("Go", &["Next Page\tRight", "Previous Page\tLeft", "-", "First Page\tHome", "Last Page\tEnd", "-", "To Page...\tCtrl+L", "Back\tBackspace"])]);
         let none = Rect::new(0, 0, 0, 0);
         ui.list(CONTENTS, none, Vec::new());
-        ui.set_caption(CONTENTS, "Contents");
-        ui.text_field(FIND, none, "Find in this document");
+        ui.set_caption(CONTENTS, ui.tr("Contents"));
+        ui.text_field(FIND, none, ui.tr("Find in this document"));
         ui.button(FIND_BEFORE, none, "<");
-        ui.set_about(FIND_BEFORE, "Previous place");
+        ui.set_about(FIND_BEFORE, ui.tr("Previous place"));
         ui.button(FIND_NEXT, none, ">");
-        ui.set_about(FIND_NEXT, "Next place");
-        ui.button(FIND_DONE, none, "Done");
+        ui.set_about(FIND_NEXT, ui.tr("Next place"));
+        ui.button(FIND_DONE, none, ui.tr("Done"));
         ui.label(COUNT, none, "");
         ui.image(PAGE, none, 0, 0, Vec::new(), "");
         ui.text_view(WORDS, none, "");
         ui.label(ASK, none, "");
-        ui.secret_field(PASSWORD, none, "Password");
-        ui.button(UNLOCK, none, "Open");
-        ui.text_field(NUMBER, none, "Page");
+        ui.secret_field(PASSWORD, none, ui.tr("Password"));
+        ui.button(UNLOCK, none, ui.tr("Open"));
+        ui.text_field(NUMBER, none, ui.tr("Page"));
         ui.label(STATUS, none, "");
-        ui.button(BEFORE, none, "Previous");
-        ui.button(AFTER, none, "Next");
+        ui.button(BEFORE, none, ui.tr("Previous"));
+        ui.button(AFTER, none, ui.tr("Next"));
         ui.button(SMALLER, none, "\u{2212}");
-        ui.set_about(SMALLER, "Smaller");
+        ui.set_about(SMALLER, ui.tr("Smaller"));
         ui.button(LARGER, none, "+");
-        ui.set_about(LARGER, "Larger");
-        ui.button(FIT, none, "Fit");
+        ui.set_about(LARGER, ui.tr("Larger"));
+        ui.button(FIT, none, ui.tr("Fit"));
         self.screen.colours(desk(ui));
         self.lay(ui);
         self.show(ui);
@@ -677,7 +722,7 @@ impl App for Viewer {
                 if self.view.is_none() { return; }
                 match cx.print(&self.path) {
                     Ok(()) => log("print sheet"),
-                    Err(e) => { log(&format!("print: {}", e.text())); cx.ui.set_text(STATUS, &format!("Cannot print: {}", if e == Errno::NoSys { "this system has no print sheet" } else { e.text() })); }
+                    Err(e) => { log(&format!("print: {}", e.text())); cx.ui.set_text(STATUS, &cx.ui.tf("Cannot print: {}", &[&cx.ui.tr(if e == Errno::NoSys { "this system has no print sheet" } else { e.text() })])); }
                 }
             }
             Action::Menu(MENUS, FILE, QUIT) => { log("close"); cx.quit(); }

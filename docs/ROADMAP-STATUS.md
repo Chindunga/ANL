@@ -1009,7 +1009,7 @@ The manual is [SERVICES.md](SERVICES.md) ("Supervision" and "Per-user services")
   open a menu for the item, folder, text, window or desktop there (`desktop/menus.rs`; its items are those of the bar's menus), on
   whichever display that is. In Files a box can be drawn around items, and the folder scrolls on under it. Tests:
   `gfx/tests/{menus,files,damage}.rs`, QEMU `main` (`context_menus`). In programs' windows the desktop passes the button and the key on (ABI 1.33), and the
-  SDK's texts open a menu of their own (SDK 1.8; `appkit/src/menu.rs`, QEMU `text_editor`). It is in English, as all of the SDK's own words are.
+  SDK's texts open a menu of their own (SDK 1.8; `appkit/src/menu.rs`, QEMU `text_editor`). It is in the person's language since SDK 1.20.
 - **Dragging text (2026-12-26).** What is selected in a program's text or in the Terminal goes with the pointer to another program, to
   another place in the same text, or onto the Terminal's line (ABI 1.34, SDK 1.9; `desktop/dragged.rs`, `appkit/src/drag.rs`). A file dragged from
   Files onto the Terminal puts its path there. A label beside the pointer says what is dragged, on every display. A program can give text only while its
@@ -1222,6 +1222,8 @@ Status of each work item:
 - **PDF documents (2026-12-28, SDK 1.17, ABI 1.40):** `aurora_sdk::pdf`, read and drawn by a process for each document ([ADR 0014](adr/0014-pdf-documents.md)); and fields for passwords (`Ui::secret_field`).
 - **Memory (2026-12-29, SDK 1.18, ABI 1.41):** as much as the computer has for one program (`memory_limit`), 16 MiB at most before.
 - **The file that shows (2026-12-29, SDK 1.19, ABI 1.42):** `cx.set_document`, so that a window can be opened again with it.
+- **The person's language (2026-12-29, SDK 1.20, ABI 1.43):** `Ui::tr`, `tf`, `menu` and `language`, with an app's own tables; the SDK's
+  words, the system apps and those in `apps/` in German, French, Arabic and Hebrew; Arabic and Hebrew letters in programs' windows.
 - **Clipboard:** `copy` and `paste`.
 - **Appearance:** dark, accent, animations and scale, followed on every focus gain.
 - **Screen reader (2026-12-25, SDK 1.3, ABI 1.30):** the runner describes the controls to the desktop, whose tree has them
@@ -1322,7 +1324,7 @@ Status of each work item:
   - Each has number, date and clock formats, native digits and CLDR plural rules.
   - The catalogs hold 56 messages in five languages, with no missing entries. Four more tables have the menus, the
     desktop's words, the notifications and what the system says of itself (about 700 texts;
-    [ACCESSIBILITY.md](ACCESSIBILITY.md)). English still: the Terminal, and the SDK's own words.
+    [ACCESSIBILITY.md](ACCESSIBILITY.md)). English still: the Terminal.
   - The bar clock follows `locale`.
 - **Shaping, bidi, font fallback:** `rustybuzz` shapes the text and `unicode-bidi` orders the runs.
   - desktopd adds Noto Sans Arabic and Hebrew fallback fonts.

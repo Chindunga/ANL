@@ -305,6 +305,7 @@ fn title_bar_button(cv: &mut Canvas, f: &mut Fonts, r: Rect, name: &str, pal: &P
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
     fn row(i: usize, can: &str) -> PrinterRow { PrinterRow { name: format!("p{i}"), uri: format!("ipp://10.0.0.{i}/"), can: can.into(), ..Default::default() } }
 

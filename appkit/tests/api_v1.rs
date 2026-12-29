@@ -211,3 +211,19 @@ fn the_1_19_interface() {
     assert!(appkit::SDK_VERSION >= (1, 19));
     assert!(appkit::compat::Features::for_abi(42).document && !appkit::compat::Features::for_abi(41).document);
 }
+
+/// What 1.20 added to this crate: an app's texts in other languages.
+#[test]
+fn the_1_20_interface() {
+    use appkit::words::Words;
+    assert!(appkit::SDK_VERSION >= (1, 20));
+    static OWN: Words = Words { languages: &["de"], rows: &[&["Greet", "Grüßen"]] };
+    let mut ui = Ui::new(300, 120, Theme::default());
+    let _: fn(&Ui) -> &gfx::intl::Locale = Ui::language;
+    let _: fn(&Ui, &str, &[&str]) -> appkit::menu::Menu = Ui::menu;
+    ui.set_language(&gfx::intl::find("de-DE").unwrap(), OWN);
+    let greet: &'static str = ui.tr("Greet");
+    let hello: String = ui.tf("Hello, {}", &[&"Ada"]);
+    assert_eq!((greet, hello.as_str()), ("Grüßen", "Hello, Ada"));
+    let _ = Words::NONE;
+}

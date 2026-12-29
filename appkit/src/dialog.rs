@@ -79,7 +79,7 @@ impl FileDialog {
             Err(why) => { self.entries.clear(); self.error = Some(why); }
         }
         ui.set_items(LIST, self.rows());
-        ui.set_text(PATH, &match &self.error { Some(e) => format!("{}: {}", self.dir, e), None => self.dir.clone() });
+        ui.set_text(PATH, &match &self.error { Some(e) => ui.tf("{}: {}", &[&self.dir, &ui.tr(e)]), None => self.dir.clone() });
         if !self.entries.is_empty() { ui.select(LIST, Some(0)); }
     }
     pub fn entries(&self) -> &[Entry] { &self.entries }
@@ -91,13 +91,13 @@ impl FileDialog {
     pub fn build(&self, ui: &mut Ui, w: u32, h: u32) {
         ui.clear();
         let [up, path, list, name, cancel, ok] = self.places(w, h);
-        ui.button(UP, up, "Up");
+        ui.button(UP, up, ui.tr("Up"));
         ui.label(PATH, path, &self.dir);
         ui.list(LIST, list, self.rows());
         let save = self.mode == Mode::Save;
-        if save { ui.text_field(NAME, name, "File name"); }
-        ui.button(CANCEL, cancel, "Cancel");
-        ui.button(OK, ok, match self.mode { Mode::Open => "Open", Mode::Save => "Save", Mode::Any => "Choose" });
+        if save { ui.text_field(NAME, name, ui.tr("File name")); }
+        ui.button(CANCEL, cancel, ui.tr("Cancel"));
+        ui.button(OK, ok, ui.tr(match self.mode { Mode::Open => "Open", Mode::Save => "Save", Mode::Any => "Choose" }));
         ui.focus(Some(if save { NAME } else { LIST }));
     }
 

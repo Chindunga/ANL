@@ -12,8 +12,8 @@ use alloc::vec::Vec;
 use aurora_sdk::appkit::dialog::Mode;
 use aurora_sdk::appkit::event::{Event, Key, Phase};
 use aurora_sdk::appkit::lifecycle::State;
-use aurora_sdk::appkit::menu::Menu;
 use aurora_sdk::appkit::ui::{Action, Rect, Ui};
+use aurora_sdk::appkit::words::Words;
 use aurora_sdk::{fs, App, Cx};
 use aurora_userland::sysabi::Errno;
 use aurora_userland::*;
@@ -55,6 +55,23 @@ const TURN_MS: u64 = 25;
 const LOOK_MS: u64 = 400;
 /// What an arrow key and a step of the wheel move, in pixels of the window.
 const STEP: i32 = 60;
+
+static TEXTS: Words = Words { languages: &["de", "fr", "ar", "he"], rows: &[
+    &["Pictures", "Bilder", "Images", "الصور", "תמונות"],
+    &["Full size", "Volle Größe", "Taille réelle", "الحجم الكامل", "גודל מלא"],
+    &["Turn right", "Nach rechts drehen", "Tourner à droite", "تدوير لليمين", "סיבוב ימינה"],
+    &["Turn left", "Nach links drehen", "Tourner à gauche", "تدوير لليسار", "סיבוב שמאלה"],
+    &["No picture", "Kein Bild", "Aucune image", "لا توجد صورة", "אין תמונה"],
+    &["Open a picture with Ctrl+O, or drop one here", "Mit Strg+O ein Bild öffnen oder eines hierher ziehen", "Ouvrez une image avec Ctrl+O ou déposez-en une ici", "افتح صورة بالضغط على Ctrl+O أو أفلت واحدة هنا", "אפשר לפתוח תמונה עם Ctrl+O או לגרור אחת לכאן"],
+    &["{} of {}", "{} von {}", "{} sur {}", "{} من {}", "{} מתוך {}"],
+    &["damaged", "beschädigt", "endommagée", "تالفة", "פגומה"],
+    &["{}, {} by {} pixels", "{}, {} mal {} Pixel", "{}, {} sur {} pixels", "{}، {} في {} بكسل", "{}, {} על {} פיקסלים"],
+    // `pictures::Why`.
+    &["not a picture that can be shown", "kein Bild, das gezeigt werden kann", "ce n’est pas une image affichable", "ليست صورة يمكن عرضها", "זו אינה תמונה שאפשר להציג"],
+    &["the file is damaged", "die Datei ist beschädigt", "le fichier est endommagé", "الملف تالف", "הקובץ פגום"],
+    &["the picture is too large", "das Bild ist zu groß", "l’image est trop grande", "الصورة كبيرة جدًا", "התמונה גדולה מדי"],
+    &["the file can no longer be read", "die Datei ist nicht mehr lesbar", "le fichier n’est plus lisible", "لم تعد قراءة الملف ممكنة", "כבר לא ניתן לקרוא את הקובץ"],
+] };
 
 struct FromFile(fs::File);
 impl Source for FromFile { fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Option<usize> { self.0.read_at(off, buf).ok() } }
@@ -180,7 +197,7 @@ impl Viewer {
     fn begin(&mut self, cx: &mut Cx) {
         self.name(cx);
         (self.view, self.kept, self.job, self.damaged, self.held) = (None, None, None, false, None);
-        self.why = String::from("Opening\u{2026}");
+        self.why = String::from(cx.ui.tr("Opening\u{2026}"));
         self.show(cx.ui);
         self.read(cx.ui);
     }
@@ -214,7 +231,7 @@ impl Viewer {
     fn fail(&mut self, ui: &mut Ui, why: &str) {
         log(&format!("no picture: {}", why));
         (self.view, self.kept, self.job) = (None, None, None);
-        self.why = format!("Cannot show this file: {}", why);
+        self.why = ui.tf("Cannot show this file: {}", &[&ui.tr(why)]);
         self.show(ui);
     }
 
@@ -244,13 +261,13 @@ impl Viewer {
     /// The picture and what is said about it.
     fn show(&mut self, ui: &mut Ui) {
         let name = split(&self.path).1;
-        let place = if self.folder.len() > 1 { format!(" \u{b7} {} of {}", self.at + 1, self.folder.len()) } else { String::new() };
-        let (mut text, mut about) = (if self.path.is_empty() { String::from("No picture") } else { format!("{}{}", self.why, place) }, self.why.clone());
-        if self.path.is_empty() { about = String::from("Open a picture with Ctrl+O, or drop one here"); }
+        let place = if self.folder.len() > 1 { format!(" \u{b7} {}", ui.tf("{} of {}", &[&(self.at + 1), &self.folder.len()])) } else { String::new() };
+        let (mut text, mut about) = (if self.path.is_empty() { String::from(ui.tr("No picture")) } else { format!("{}{}", self.why, place) }, self.why.clone());
+        if self.path.is_empty() { about = String::from(ui.tr("Open a picture with Ctrl+O, or drop one here")); }
         if let Some(v) = &self.view {
             let (w, h) = v.size();
-            text = format!("{} x {} \u{b7} {} \u{b7} {}%{}{}", w, h, self.format, v.percent(self.room), place, if self.damaged { " \u{b7} damaged" } else { "" });
-            about = format!("{}, {} by {} pixels", name, w, h);
+            text = format!("{} x {} \u{b7} {} \u{b7} {}%{}{}{}", w, h, self.format, v.percent(self.room), place, if self.damaged { " \u{b7} " } else { "" }, if self.damaged { ui.tr("damaged") } else { "" });
+            about = ui.tf("{}, {} by {} pixels", &[&name, &w, &h]);
         }
         match (&self.view, &self.kept) {
             // While it is read, what was there before stays.
@@ -289,6 +306,7 @@ impl Viewer {
 
 impl App for Viewer {
     fn title(&self) -> &str { if self.first.is_empty() { "Pictures" } else { split(&self.first).1 } }
+    fn words(&self) -> Words { TEXTS }
     fn size(&self) -> (u32, u32) { (760, 520) }
     // No larger: the window, the picture in it and what is read have to fit into the memory an app has.
     fn size_limits(&self) -> Option<((u32, u32), (u32, u32))> { Some(((480, 260), (1024, 800))) }
@@ -296,19 +314,19 @@ impl App for Viewer {
     fn build(&mut self, ui: &mut Ui) {
         let (w, h) = ui.size();
         self.top = ui.app_menus(MENUS, alloc::vec![
-            Menu::new("File", &["Open...\tCtrl+O", "-", "Print...\tCtrl+P", "-", "Close\tCtrl+W"]),
-            Menu::new("View", &["Next\tRight", "Previous\tLeft", "-", "Larger\t+", "Smaller\t-", "Fit\t0", "Full size\t1", "-", "Turn right\tR", "Turn left\tL"])]);
+            ui.menu("File", &["Open...\tCtrl+O", "-", "Print...\tCtrl+P", "-", "Close\tCtrl+W"]),
+            ui.menu("View", &["Next\tRight", "Previous\tLeft", "-", "Larger\t+", "Smaller\t-", "Fit\t0", "Full size\t1", "-", "Turn right\tR", "Turn left\tL"])]);
         let at = places(w as i32, h as i32, self.top);
         let r = |id: u16| at.iter().find(|p| p.0 == id).map_or(Rect::new(0, 0, 0, 0), |p| p.1);
         ui.image(PICTURE, r(PICTURE), 0, 0, Vec::new(), "");
         ui.label(STATUS, r(STATUS), "");
-        ui.button(BEFORE, r(BEFORE), "Previous");
-        ui.button(AFTER, r(AFTER), "Next");
+        ui.button(BEFORE, r(BEFORE), ui.tr("Previous"));
+        ui.button(AFTER, r(AFTER), ui.tr("Next"));
         ui.button(SMALLER, r(SMALLER), "\u{2212}");
-        ui.set_about(SMALLER, "Smaller");
+        ui.set_about(SMALLER, ui.tr("Smaller"));
         ui.button(LARGER, r(LARGER), "+");
-        ui.set_about(LARGER, "Larger");
-        ui.button(FIT, r(FIT), "Fit");
+        ui.set_about(LARGER, ui.tr("Larger"));
+        ui.button(FIT, r(FIT), ui.tr("Fit"));
         self.room = (r(PICTURE).w.max(1) as u32, r(PICTURE).h.max(1) as u32);
         self.show(ui);
         log("ready");
@@ -384,7 +402,7 @@ impl App for Viewer {
                 if self.view.is_none() { return; }
                 match cx.print(&self.path) {
                     Ok(()) => log("print sheet"),
-                    Err(e) => { log(&format!("print: {}", e.text())); cx.ui.set_text(STATUS, &format!("Cannot print: {}", if e == Errno::NoSys { "this system has no print sheet" } else { e.text() })); }
+                    Err(e) => { log(&format!("print: {}", e.text())); cx.ui.set_text(STATUS, &cx.ui.tf("Cannot print: {}", &[&cx.ui.tr(if e == Errno::NoSys { "this system has no print sheet" } else { e.text() })])); }
                 }
                 return;
             }

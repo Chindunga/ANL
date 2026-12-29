@@ -405,6 +405,11 @@ const WORDS: &[[&str; 5]] = &[
     // The bar, the shelf, and the rest.
     ["Bar", "Leiste", "Barre", "الشريط", "סרגל"],
     ["Clock", "Uhr", "Horloge", "الساعة", "שעון"],
+    // The apps that come with the system (they say the same of themselves).
+    ["Text Editor", "Texteditor", "Éditeur de texte", "محرر النصوص", "עורך טקסט"],
+    ["Pictures", "Bilder", "Images", "الصور", "תמונות"],
+    ["PDF Viewer", "PDF-Betrachter", "Lecteur PDF", "عارض PDF", "מציג PDF"],
+    ["Calculator", "Rechner", "Calculatrice", "الآلة الحاسبة", "מחשבון"],
     ["Shelf", "Ablage", "Étagère", "الرف", "מדף"],
     ["Search or run a command", "Suchen oder Befehl ausführen", "Chercher ou lancer une commande", "ابحث أو شغّل أمرًا", "חיפוש או הפעלת פקודה"],
     ["Ctrl Space", "Strg Leertaste", "Ctrl Espace", "Ctrl مسافة", "Ctrl רווח"],

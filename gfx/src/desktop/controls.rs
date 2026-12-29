@@ -327,7 +327,7 @@ impl Desktop {
         if let Some(d) = s.detail() {
             v.push(Control::button(BACK, tr("Back"), sysui::soft_back(w), true));
             let n = s.about.len();
-            let lines = s.about.iter().enumerate().fold(Node::new(Role::List, tf("About {}", &[&d.title]), below), |l, (k, (text, r))| l.child(Node::new(Role::ListItem, text.clone(), *r).pos(k, n)));
+            let lines = s.about.iter().enumerate().fold(Node::new(Role::List, tf("About {}", &[&crate::theme::said(&d.title)]), below), |l, (k, (text, r))| l.child(Node::new(Role::ListItem, text.clone(), *r).pos(k, n)));
             if n > 0 { v.push(Control::new(ABOUT, Kind::Items(at), lines)); }
             let new = (d.installed.is_none() || d.update) && !d.base;
             if new && !d.tool && self.admin {
@@ -338,7 +338,7 @@ impl Desktop {
             if d.installed.is_some() && !d.previous.is_empty() { v.push(Control::button(SECOND, sysui::back_to(d), sysui::soft_rollback(h), true)); }
             v.push(Control::button(THIRD, tr("Cancel"), sysui::soft_cancel(w, h), true));
             let go = sysui::sheet_action(d);
-            if !go.is_empty() { v.push(Control::new(MAIN, Kind::Button, Node::new(Role::Button, go, sysui::soft_go(w, h)).value(format!("{} {}", d.title, d.version)))); }
+            if !go.is_empty() { v.push(Control::new(MAIN, Kind::Button, Node::new(Role::Button, go, sysui::soft_go(w, h)).value(format!("{} {}", crate::theme::said(&d.title), d.version)))); }
         } else {
             v.push(tabs(sysui::SOFT_TABS.into_iter().map(tr), sysui::SOFT_TABS.len(), s.tab, sysui::soft_tab));
             if s.tab == sysui::SOFT_HISTORY {
@@ -356,7 +356,7 @@ impl Desktop {
                 let (n, cap) = (shown.len(), s.capacity(h));
                 let list = shown.iter().enumerate().fold(Node::new(Role::List, tr(sysui::SOFT_TABS[s.tab]), below), |l, (k, r)| {
                     let place = if (s.top..s.top + cap).contains(&k) { sysui::soft_row_rect(w, k - s.top) } else { below };
-                    l.child(row(r.title.clone(), place, k, n, false).value(sysui::row_note(r)).states(if k == s.at { FOCUSED } else { 0 }))
+                    l.child(row(crate::theme::said(&r.title), place, k, n, false).value(sysui::row_note(r)).states(if k == s.at { FOCUSED } else { 0 }))
                 });
                 v.push(Control::new(MAIN, Kind::Own, if n == 0 { list.value(sysui::none_shown(s)) } else { list }));
                 if s.tab == 1 && s.updates() > 0 { v.push(Control::button(FIRST, tf("Update all ({})", &[&s.updates()]), sysui::soft_update_all(w, h), true)); }

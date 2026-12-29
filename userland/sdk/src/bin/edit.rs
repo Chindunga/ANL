@@ -13,8 +13,8 @@ use alloc::vec::Vec;
 use aurora_sdk::appkit::dialog::Mode;
 use aurora_sdk::appkit::event::{Event, Key};
 use aurora_sdk::appkit::lifecycle::State;
-use aurora_sdk::appkit::menu::Menu;
 use aurora_sdk::appkit::ui::{Action, Rect, Ui};
+use aurora_sdk::appkit::words::Words;
 use aurora_sdk::{fs, App, Cx};
 use aurora_userland::sysabi::Errno;
 use aurora_userland::*;
@@ -70,6 +70,48 @@ const BAR_H: i32 = 36;
 /// What a question is about; the answer Yes does it.
 enum Ask { Replace(String), Overwrite, Theirs(Doc), Revert, Forget, Print }
 
+static TEXTS: Words = Words { languages: &["de", "fr", "ar", "he"], rows: &[
+    &["Go back to saved", "Zum Gesicherten zurück", "Revenir à la version enregistrée", "العودة إلى المحفوظ", "חזרה לגרסה השמורה"],
+    &["Find again", "Weitersuchen", "Rechercher encore", "البحث مجددًا", "חיפוש נוסף"],
+    &["Replace...", "Ersetzen...", "Remplacer...", "استبدال...", "החלפה..."],
+    &["Text", "Text", "Texte", "النص", "טקסט"],
+    &["Replace with", "Ersetzen durch", "Remplacer par", "استبدال بـ", "החלפה ב"],
+    &["Replace", "Ersetzen", "Remplacer", "استبدال", "החלפה"],
+    &["Replace all", "Alle ersetzen", "Tout remplacer", "استبدال الكل", "החלפת הכול"],
+    &["{} (edited)", "{} (geändert)", "{} (modifié)", "{} (معدّل)", "{} (נערך)"],
+    // Questions, and the button for yes.
+    &["{} is there already. Replace it?", "{} gibt es schon. Ersetzen?", "{} existe déjà. Le remplacer ?", "{} موجود من قبل. هل تستبدله؟", "{} כבר קיים. להחליף?"],
+    &["Another program changed this file. Save over it?", "Ein anderes Programm hat die Datei geändert. Überschreiben?", "Un autre programme a modifié ce fichier. L’écraser ?", "غيّر برنامج آخر هذا الملف. هل تحفظ فوقه؟", "תוכנית אחרת שינתה את הקובץ. לשמור עליו?"],
+    &["Another program changed this file. Take its text? Undo brings yours", "Ein anderes Programm hat die Datei geändert. Dessen Text nehmen? Rückgängig holt Ihren", "Un autre programme a modifié ce fichier. Prendre son texte ? Annuler rend le vôtre", "غيّر برنامج آخر هذا الملف. هل تأخذ نصه؟ التراجع يعيد نصك", "תוכנית אחרת שינתה את הקובץ. לקחת את הטקסט שלה? ביטול פעולה יחזיר את שלך"],
+    &["Take it", "Nehmen", "Prendre", "أخذه", "לקחת"],
+    &["Go back to the saved text?", "Zum gesicherten Text zurück?", "Revenir au texte enregistré ?", "هل تعود إلى النص المحفوظ؟", "לחזור לטקסט השמור?"],
+    &["Go back", "Zurück", "Revenir", "عودة", "חזרה"],
+    &["This text has no file. Throw it away?", "Dieser Text hat keine Datei. Verwerfen?", "Ce texte n’a pas de fichier. Le jeter ?", "ليس لهذا النص ملف. هل تتخلص منه؟", "לטקסט הזה אין קובץ. להשליך אותו?"],
+    &["Throw away", "Verwerfen", "Jeter", "تخلّص", "השלכה"],
+    &["The file is printed. Save the changes first?", "Gedruckt wird die Datei. Änderungen erst sichern?", "C’est le fichier qui s’imprime. Enregistrer d’abord ?", "سيُطبع الملف. هل تحفظ التغييرات أولًا؟", "הקובץ הוא שיודפס. לשמור קודם את השינויים?"],
+    // The line at the bottom.
+    &["Line {} of {}, column {}", "Zeile {} von {}, Spalte {}", "Ligne {} sur {}, colonne {}", "السطر {} من {}، العمود {}", "שורה {} מתוך {}, עמודה {}"],
+    &["edited", "geändert", "modifié", "معدّل", "נערך"],
+    &["The saved text is back; Undo brings yours", "Der gesicherte Text ist zurück; Rückgängig holt Ihren", "Le texte enregistré est revenu ; Annuler rend le vôtre", "عاد النص المحفوظ؛ التراجع يعيد نصك", "הטקסט השמור חזר; ביטול פעולה יחזיר את שלך"],
+    &["The file is called {} now", "Die Datei heißt jetzt {}", "Le fichier s’appelle maintenant {}", "اسم الملف الآن {}", "שם הקובץ עכשיו {}"],
+    &["The file is there again", "Die Datei ist wieder da", "Le fichier est de retour", "عاد الملف", "הקובץ חזר"],
+    &["Another program changed the file. {}", "Ein anderes Programm hat die Datei geändert. {}", "Un autre programme a modifié le fichier. {}", "غيّر برنامج آخر الملف. {}", "תוכנית אחרת שינתה את הקובץ. {}"],
+    &["The file was deleted; Save makes it again", "Die Datei wurde gelöscht; Sichern legt sie neu an", "Le fichier a été supprimé ; Enregistrer le recrée", "حُذف الملف؛ الحفظ ينشئه من جديد", "הקובץ נמחק; שמירה תיצור אותו מחדש"],
+    &["Another program changed the file; this is its text now", "Ein anderes Programm hat die Datei geändert; das ist jetzt ihr Text", "Un autre programme a modifié le fichier ; voici son texte", "غيّر برنامج آخر الملف؛ هذا نصه الآن", "תוכנית אחרת שינתה את הקובץ; זה הטקסט שלו עכשיו"],
+    &["Unsaved changes are back; Undo takes them out", "Ungesicherte Änderungen sind zurück; Rückgängig nimmt sie heraus", "Les modifications non enregistrées sont revenues ; Annuler les retire", "عادت التغييرات غير المحفوظة؛ التراجع يزيلها", "השינויים שלא נשמרו חזרו; ביטול פעולה יסיר אותם"],
+    &["Save the text first, then print it", "Erst sichern, dann drucken", "Enregistrez d’abord le texte, puis imprimez-le", "احفظ النص أولًا ثم اطبعه", "יש לשמור את הטקסט ואז להדפיס"],
+    &["Saved", "Gesichert", "Enregistré", "تم الحفظ", "נשמר"],
+    &["Not saved: {}", "Nicht gesichert: {}", "Non enregistré : {}", "لم يُحفظ: {}", "לא נשמר: {}"],
+    &["Replaced; there are no more", "Ersetzt; mehr gibt es nicht", "Remplacé ; il n’y en a plus", "تم الاستبدال؛ لا يوجد المزيد", "הוחלף; אין עוד"],
+    &["Replaced one place", "Eine Stelle ersetzt", "Un remplacement", "استُبدل موضع واحد", "הוחלף מקום אחד"],
+    &["Replaced {} places", "{} Stellen ersetzt", "{} remplacements", "المواضع المستبدلة: {}", "הוחלפו {} מקומות"],
+    &["Nothing is selected", "Nichts ist ausgewählt", "Rien n’est sélectionné", "لم يُحدد شيء", "לא נבחר דבר"],
+    &["Too much to copy", "Zu viel zum Kopieren", "Trop long à copier", "أكثر مما يمكن نسخه", "יותר מדי להעתקה"],
+    // What is no text for it (`textedit::Unfit`).
+    &["This is not a text file", "Das ist keine Textdatei", "Ce n’est pas un fichier texte", "هذا ليس ملفًا نصيًا", "זה אינו קובץ טקסט"],
+    &["This file is too large (1 MiB at most)", "Diese Datei ist zu groß (höchstens 1 MiB)", "Ce fichier est trop volumineux (1 Mio au plus)", "هذا الملف كبير جدًا (1 MiB على الأكثر)", "הקובץ גדול מדי (1 MiB לכל היותר)"],
+] };
+
 struct Editor {
     /// What to open first.
     first: String,
@@ -117,6 +159,11 @@ fn places(w: i32, h: i32, top: i32, bars: i32) -> [(u16, Rect); 12] {
 
 impl Editor {
     fn say(&mut self, what: &str) { self.said = String::from(what); }
+    /// What the window is called: the file, and whether the text is another than its own.
+    fn title_in(&self, ui: &Ui, changed: bool) -> String {
+        let name = if self.doc.path.is_empty() { ui.tr(self.doc.name()) } else { self.doc.name() };
+        if changed { ui.tf("{} (edited)", &[&name]) } else { String::from(name) }
+    }
 
     /// Shows the bar for finding or a question, or neither.
     fn bars(&self, ui: &mut Ui) {
@@ -130,16 +177,17 @@ impl Editor {
 
     fn ask(&mut self, cx: &mut Cx, what: Ask) {
         let (q, yes) = match &what {
-            Ask::Replace(p) => (format!("{} is there already. Replace it?", textedit::name(p)), "Replace"),
+            Ask::Replace(p) => (cx.ui.tf("{} is there already. Replace it?", &[&textedit::name(p)]), "Replace"),
             Ask::Overwrite => (String::from("Another program changed this file. Save over it?"), "Save"),
             Ask::Theirs(_) => (String::from("Another program changed this file. Take its text? Undo brings yours"), "Take it"),
             Ask::Revert => (String::from("Go back to the saved text?"), "Go back"),
             Ask::Forget => (String::from("This text has no file. Throw it away?"), "Throw away"),
             Ask::Print => (String::from("The file is printed. Save the changes first?"), "Save"),
         };
-        cx.ui.set_text(QUESTION, &q);
+        let (q, yes) = (cx.ui.tr(&q), cx.ui.tr(yes));
+        cx.ui.set_text(QUESTION, q);
         cx.ui.set_text(YES, yes);
-        cx.ui.set_about(NO, &q);
+        cx.ui.set_about(NO, q);
         // A question that comes by itself does not take the keys: the person may be typing.
         let by_itself = matches!(what, Ask::Theirs(_));
         self.ask = Some(what);
@@ -181,7 +229,7 @@ impl Editor {
         let changed = cx.ui.text(TEXT) != self.doc.saved;
         if changed == self.changed { return; }
         self.changed = changed;
-        let _ = cx.set_title(&self.doc.title(changed));
+        let _ = cx.set_title(&self.title_in(cx.ui, changed));
         log(if changed { "edited" } else { "as saved" });
     }
 
@@ -231,9 +279,9 @@ impl Editor {
                 self.doc.path = to;
                 self.dirty_at = Some(uptime_ms());
                 self.gone = false;
-                let _ = cx.set_title(&self.doc.title(self.changed));
+                let _ = cx.set_title(&self.title_in(cx.ui, self.changed));
                 let _ = cx.set_document(&self.doc.path);
-                self.say(&format!("The file is called {} now", self.doc.name()));
+                self.say(&cx.ui.tf("The file is called {} now", &[&self.doc.name()]));
                 log("follows the file");
             }
         }
@@ -248,7 +296,7 @@ impl Editor {
             News::Agrees(d) => { self.doc = d; self.compare(cx); self.keep(cx.ui); }
             News::Take(d) => self.take(cx, d),
             News::Asks(d) => self.ask(cx, Ask::Theirs(d)),
-            News::Unfit(why) => { log("the file is no text now"); self.say(&format!("Another program changed the file. {}", why.text())); }
+            News::Unfit(why) => { log("the file is no text now"); self.say(&cx.ui.tf("Another program changed the file. {}", &[&cx.ui.tr(why.text())])); }
             News::Gone => if !was_gone { log("the file is gone"); self.say("The file was deleted; Save makes it again"); },
         }
     }
@@ -274,7 +322,7 @@ impl Editor {
         self.said.clear();
         cx.ui.set_text(TEXT, &self.doc.saved);
         self.changed = false;
-        let _ = cx.set_title(&self.doc.title(false));
+        let _ = cx.set_title(&self.title_in(cx.ui, false));
         let _ = cx.set_document(&self.doc.path);
         cx.ui.focus(Some(TEXT));
         let left = fs::read(&draft_path(&self.doc.path), 2 * textedit::MOST).ok().and_then(|d| textedit::drafted(&self.doc.path, &d));
@@ -304,7 +352,7 @@ impl Editor {
                 log(&format!("opened ({} bytes)", d.saved.len()));
                 self.show(cx, d);
             }
-            Err(why) => { let _ = cx.set_title(&self.doc.title(self.changed)); log(&format!("open: {}", why)); self.say(&format!("{}: {}", textedit::name(path), why)); }
+            Err(why) => { let _ = cx.set_title(&self.title_in(cx.ui, self.changed)); log(&format!("open: {}", why)); self.say(&cx.ui.tf("{}: {}", &[&textedit::name(path), &cx.ui.tr(why)])); }
         }
     }
 
@@ -324,7 +372,7 @@ impl Editor {
         if self.changed { return self.ask(cx, Ask::Print); }
         match cx.print(&self.doc.path) {
             Ok(()) => log("print sheet"),
-            Err(e) => { log(&format!("print: {}", e.text())); self.say(&format!("Cannot print: {}", if e == Errno::NoSys { "this system has no print sheet" } else { e.text() })); }
+            Err(e) => { log(&format!("print: {}", e.text())); self.say(&cx.ui.tf("Cannot print: {}", &[&cx.ui.tr(if e == Errno::NoSys { "this system has no print sheet" } else { e.text() })])); }
         }
     }
 
@@ -345,12 +393,12 @@ impl Editor {
                 self.follow();
                 self.changed = false;
                 self.keep(cx.ui);
-                let _ = cx.set_title(&self.doc.title(false));
+                let _ = cx.set_title(&self.title_in(cx.ui, false));
                 let _ = cx.set_document(&self.doc.path);
                 self.say("Saved");
                 log(&format!("saved ({} bytes)", self.doc.saved.len()));
             }
-            Err(e) => { log(&format!("save: {}", e.text())); self.say(&format!("Not saved: {}", e.text())); }
+            Err(e) => { log(&format!("save: {}", e.text())); self.say(&cx.ui.tf("Not saved: {}", &[&cx.ui.tr(e.text())])); }
         }
     }
 
@@ -378,7 +426,7 @@ impl Editor {
         if what.is_empty() { return self.show_find(cx, true); }
         let n = cx.ui.replace_all(TEXT, &what, &with);
         if n > 0 { self.edited(cx); }
-        self.say(&match n { 0 => String::from("Not found"), 1 => String::from("Replaced one place"), n => format!("Replaced {} places", n) });
+        self.say(&match n { 0 => String::from("Not found"), 1 => String::from("Replaced one place"), n => cx.ui.tf("Replaced {} places", &[&n]) });
         log(&format!("replaced all {}", n));
     }
     fn show_find(&mut self, cx: &mut Cx, replacing: bool) {
@@ -400,9 +448,9 @@ impl Editor {
     fn status(&mut self, cx: &mut Cx) {
         let (line, column, lines) = textedit::place(cx.ui.text(TEXT), cx.ui.caret(TEXT).unwrap_or(0));
         self.shown = (line, column, lines, self.changed);
-        let mut s = format!("Line {} of {}, column {}", line, lines, column);
-        if self.changed { s.push_str(" \u{b7} edited"); }
-        if !self.said.is_empty() { s.push_str(" \u{b7} "); s.push_str(&self.said); }
+        let mut s = cx.ui.tf("Line {} of {}, column {}", &[&line, &lines, &column]);
+        if self.changed { s.push_str(" \u{b7} "); s.push_str(cx.ui.tr("edited")); }
+        if !self.said.is_empty() { s.push_str(" \u{b7} "); s.push_str(cx.ui.tr(&self.said)); }
         if cx.ui.text(STATUS) != s { cx.ui.set_text(STATUS, &s); }
         let (undo, redo) = cx.ui.can_undo(TEXT);
         for (menu, item, on) in [(EDIT, UNDO, undo), (EDIT, REDO, redo), (FILE, SAVE, self.changed || self.gone || self.doc.path.is_empty()), (FILE, REVERT, self.changed)] {
@@ -413,28 +461,29 @@ impl Editor {
 
 impl App for Editor {
     fn title(&self) -> &str { textedit::name(&self.first) }
+    fn words(&self) -> Words { TEXTS }
     fn size(&self) -> (u32, u32) { (640, 440) }
     fn size_limits(&self) -> Option<((u32, u32), (u32, u32))> { Some(((520, 240), (1024, 1024))) }
 
     fn build(&mut self, ui: &mut Ui) {
         let (w, h) = ui.size();
         self.top = ui.app_menus(MENUS, alloc::vec![
-            Menu::new("File", &["New\tCtrl+N", "Open...\tCtrl+O", "Save\tCtrl+S", "Save as...", "Go back to saved", "-", "Print...\tCtrl+P", "-", "Close\tCtrl+W"]),
-            Menu::new("Edit", &["Undo\tCtrl+Z", "Redo\tCtrl+Y", "-", "Cut\tCtrl+X", "Copy\tCtrl+C", "Paste\tCtrl+V", "Select all\tCtrl+A", "-", "Find...\tCtrl+F", "Find again\tCtrl+G", "Replace...\tCtrl+H"])]);
+            ui.menu("File", &["New\tCtrl+N", "Open...\tCtrl+O", "Save\tCtrl+S", "Save as...", "Go back to saved", "-", "Print...\tCtrl+P", "-", "Close\tCtrl+W"]),
+            ui.menu("Edit", &["Undo\tCtrl+Z", "Redo\tCtrl+Y", "-", "Cut\tCtrl+X", "Copy\tCtrl+C", "Paste\tCtrl+V", "Select all\tCtrl+A", "-", "Find...\tCtrl+F", "Find again\tCtrl+G", "Replace...\tCtrl+H"])]);
         let at = places(w as i32, h as i32, self.top, 0);
         let r = |id: u16| at.iter().find(|p| p.0 == id).map_or(Rect::new(0, 0, 0, 0), |p| p.1);
-        ui.text_area(TEXT, r(TEXT), "Text");
+        ui.text_area(TEXT, r(TEXT), ui.tr("Text"));
         ui.set_tabs(TEXT, true);
-        ui.text_field(FIND, r(FIND), "Find");
-        ui.text_field(WITH, r(WITH), "Replace with");
-        ui.button(CHANGE, r(CHANGE), "Replace");
-        ui.button(CHANGE_ALL, r(CHANGE_ALL), "Replace all");
-        ui.button(PREVIOUS, r(PREVIOUS), "Previous");
-        ui.button(NEXT, r(NEXT), "Next");
-        ui.button(DONE, r(DONE), "Done");
+        ui.text_field(FIND, r(FIND), ui.tr("Find"));
+        ui.text_field(WITH, r(WITH), ui.tr("Replace with"));
+        ui.button(CHANGE, r(CHANGE), ui.tr("Replace"));
+        ui.button(CHANGE_ALL, r(CHANGE_ALL), ui.tr("Replace all"));
+        ui.button(PREVIOUS, r(PREVIOUS), ui.tr("Previous"));
+        ui.button(NEXT, r(NEXT), ui.tr("Next"));
+        ui.button(DONE, r(DONE), ui.tr("Done"));
         ui.label(QUESTION, r(QUESTION), "");
-        ui.button(NO, r(NO), "Cancel");
-        ui.button(YES, r(YES), "Yes");
+        ui.button(NO, r(NO), ui.tr("Cancel"));
+        ui.button(YES, r(YES), ui.tr("Yes"));
         ui.label(STATUS, r(STATUS), "");
         self.bars(ui);
         ui.focus(Some(TEXT));

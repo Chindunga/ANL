@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 42;
+pub const ABI_MINOR: u32 = 43;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -407,7 +407,8 @@ pub const CALL_STAT: u8 = 0xF9;
 ///   `SURF_CLIP_GET` id u32 answers `ok <text>`: everything after `ok ` up to the answer's final newline, the
 ///   text as it was put (newlines included). Only while that window has the keyboard focus (`Acces`
 ///   otherwise): a program in the background can neither read nor replace what the person copied.
-/// - `SURF_APPEARANCE` id u32: answers `ok <dark 0|1> <accent 0xRRGGBB> <animations 0|1> <zoom percent>`.
+/// - `SURF_APPEARANCE` id u32: answers `ok <dark 0|1> <accent 0xRRGGBB> <animations 0|1> <zoom percent> <language>`: the
+///   person's language and formats as a tag such as `de-DE` (since ABI 1.43; more words may follow).
 /// - `SURF_PLAY` id u32, path: plays a sound or video file in the system player. The caller must be able to
 ///   read the file itself (an app needs `files.read` there; path limits apply); `Acces` otherwise.
 ///

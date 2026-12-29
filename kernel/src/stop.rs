@@ -127,7 +127,7 @@ pub(crate) fn follow_locale() {
 fn draw_words(l: &aurora_gfx::intl::Locale) -> Panel {
     use aurora_gfx::text::Face;
     let mut f = fonts();
-    if l.rtl { f.add_fallback(FONT_ARABIC); f.add_fallback(FONT_HEBREW); }
+    if l.rtl { f.add_fallback(aurora_gfx::text::Script::Arabic, FONT_ARABIC); f.add_fallback(aurora_gfx::text::Script::Hebrew, FONT_HEBREW); }
     let w = aurora_gfx::intl::stopped::words(l);
     let light = |cv: &Canvas| cv.px.iter().map(|p| *p as u8).collect::<Vec<u8>>();
     let words = [w.again, w.stays].map(|body| {
@@ -138,7 +138,7 @@ fn draw_words(l: &aurora_gfx::intl::Locale) -> Panel {
         };
         line(Face::Semibold, 24.0, 28.0, w.title);
         let mut wf = fonts();
-        if l.rtl { wf.add_fallback(FONT_ARABIC); wf.add_fallback(FONT_HEBREW); }
+        if l.rtl { wf.add_fallback(aurora_gfx::text::Script::Arabic, FONT_ARABIC); wf.add_fallback(aurora_gfx::text::Script::Hebrew, FONT_HEBREW); }
         for (i, s) in wf.wrap(Face::Regular, 15.0, body, W as f32).iter().enumerate() { line(Face::Regular, 15.0, 66.0 + 22.0 * i as f32, s); }
         light(&cv)
     });

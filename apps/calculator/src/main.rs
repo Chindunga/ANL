@@ -8,8 +8,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use aurora_sdk::appkit::event::{Event, Key, Phase};
-use aurora_sdk::appkit::menu::Menu;
 use aurora_sdk::appkit::ui::{Action, Column, Rect, Ui};
+use aurora_sdk::appkit::words::Words;
 use aurora_sdk::{log::Line, App, Cx};
 use calculator_logic::{evaluate, pretty, starts_with_operator, Decimal, Why};
 aurora_sdk::app_heap!();
@@ -36,6 +36,40 @@ const PAD: [(&str, &str); 25] = [
 const SHOWN: u32 = 20;
 /// Results kept in the list.
 const KEPT: usize = 100;
+
+static TEXTS: Words = Words { languages: &["de", "fr", "ar", "he"], rows: &[
+    &["Calculator", "Rechner", "Calculatrice", "الآلة الحاسبة", "מחשבון"],
+    &["Copy the result", "Ergebnis kopieren", "Copier le résultat", "نسخ النتيجة", "העתקת התוצאה"],
+    &["Clear the list", "Liste leeren", "Effacer la liste", "مسح القائمة", "ניקוי הרשימה"],
+    &["Such as 12 \u{D7} (3 + 4)", "Etwa 12 \u{D7} (3 + 4)", "Par exemple 12 \u{D7} (3 + 4)", "مثل 12 \u{D7} (3 + 4)", "למשל 12 \u{D7} (3 + 4)"],
+    &["Results", "Ergebnisse", "Résultats", "النتائج", "תוצאות"],
+    // What the screen reader says of a key.
+    &["Divide by", "Geteilt durch", "Divisé par", "قسمة على", "חלקי"],
+    &["Delete the last sign", "Letztes Zeichen löschen", "Effacer le dernier signe", "حذف آخر رمز", "מחיקת הסימן האחרון"],
+    &["Times", "Mal", "Fois", "ضرب", "כפול"],
+    &["Minus", "Minus", "Moins", "ناقص", "פחות"],
+    &["Open bracket", "Klammer auf", "Ouvrir la parenthèse", "فتح قوس", "סוגר פותח"],
+    &["Point", "Komma", "Virgule", "الفاصلة العشرية", "נקודה עשרונית"],
+    &["Per cent", "Prozent", "Pour cent", "بالمئة", "אחוז"],
+    &["Plus", "Plus", "Plus", "زائد", "ועוד"],
+    &["Close bracket", "Klammer zu", "Fermer la parenthèse", "إغلاق القوس", "סוגר סוגר"],
+    &["Square root", "Quadratwurzel", "Racine carrée", "الجذر التربيعي", "שורש ריבועי"],
+    &["To the power of", "Hoch", "Puissance", "أس", "בחזקת"],
+    &["Pi", "Pi", "Pi", "باي", "פאי"],
+    &["The last result", "Das letzte Ergebnis", "Le dernier résultat", "آخر نتيجة", "התוצאה האחרונה"],
+    &["Work out", "Ausrechnen", "Calculer", "احسب", "חישוב"],
+    // `calculator_logic::Why`.
+    &["Something is missing", "Da fehlt etwas", "Il manque quelque chose", "هناك شيء ناقص", "משהו חסר"],
+    &["Cannot read \u{201C}{}\u{201D} here", "„{}“ passt hier nicht", "« {} » n’a pas sa place ici", "“{}” ليس في مكانه", "“{}” אינו במקומו"],
+    &["Too many brackets", "Zu viele Klammern", "Trop de parenthèses", "الأقواس كثيرة جدًا", "יותר מדי סוגריים"],
+    &["Division by zero", "Division durch null", "Division par zéro", "قسمة على صفر", "חלוקה באפס"],
+    &["There is no root of a negative number", "Negative Zahlen haben keine Wurzel", "Un nombre négatif n’a pas de racine", "لا جذر لعدد سالب", "אין שורש למספר שלילי"],
+    &["Only whole powers up to 9999", "Nur ganze Potenzen bis 9999", "Seulement des puissances entières jusqu’à 9999", "أسس صحيحة حتى 9999 فقط", "רק חזקות שלמות עד 9999"],
+    &["Too large", "Zu groß", "Trop grand", "كبير جدًا", "גדול מדי"],
+] };
+
+/// A number, or a line with some, with the sign people have between the whole and the rest where that is a comma.
+fn written(ui: &Ui, t: &str) -> String { if ui.language().decimal == "," { t.replace('.', ",") } else { String::from(t) } }
 
 struct Calculator {
     /// The results, the newest first: as they are shown, and the numbers.
@@ -72,7 +106,7 @@ impl Calculator {
         let mut t = String::from(ui.text(TYPED));
         // An operator first: it goes on with the last result.
         if !self.before.is_empty() && t.chars().count() == 1 && starts_with_operator(&t) { t.insert_str(0, "ans"); ui.set_text(TYPED, &t); }
-        let shown = match evaluate(&t, self.last()) { Ok(v) => format!("{} = {}", pretty(&t), v.text(SHOWN)), Err(_) => String::new() };
+        let shown = match evaluate(&t, self.last()) { Ok(v) => written(ui, &format!("{} = {}", pretty(&t), v.text(SHOWN))), Err(_) => String::new() };
         ui.set_text(RESULT, &shown);
     }
 
@@ -80,7 +114,7 @@ impl Calculator {
         let t = String::from(ui.text(TYPED));
         match evaluate(&t, self.last()) {
             Ok(v) => {
-                let line = format!("{} = {}", pretty(&t), v.text(SHOWN));
+                let line = written(ui, &format!("{} = {}", pretty(&t), v.text(SHOWN)));
                 ui.set_text(TYPED, "");
                 ui.set_text(RESULT, &line);
                 self.before.push_front((line, v));
@@ -89,7 +123,10 @@ impl Calculator {
                 say("a result");
             }
             Err(Why::Empty) => {}
-            Err(e) => { ui.set_text(RESULT, &e.text()); say("no result"); }
+            Err(e) => {
+                let t = match e { Why::Unknown(c) => ui.tf("Cannot read \u{201C}{}\u{201D} here", &[&c]), e => String::from(ui.tr(&e.text())) };
+                ui.set_text(RESULT, &t);
+                say("no result"); }
         }
     }
 
@@ -100,34 +137,35 @@ impl Calculator {
             Some("=") => self.work_out(ui),
             Some("C") => { ui.set_text(TYPED, ""); ui.set_text(RESULT, ""); }
             Some("Del") => { ui.focus(Some(TYPED)); let mut t = String::from(ui.text(TYPED)); t.pop(); ui.set_text(TYPED, &t); self.typed(ui); }
-            Some(sign) => { ui.insert(TYPED, sign); self.typed(ui); }
+            Some(sign) => { ui.insert(TYPED, &written(ui, sign)); self.typed(ui); }
             None => {}
         }
         if self.by_mouse { ui.focus(Some(TYPED)); }
     }
 
     fn copy(&self, cx: &mut Cx) {
-        if let Some(b) = self.before.front() { let done = cx.copy(&b.1.text(SHOWN)).is_ok(); say(if done { "copied" } else { "not copied" }); }
+        if let Some(b) = self.before.front() { let done = cx.copy(&written(cx.ui, &b.1.text(SHOWN))).is_ok(); say(if done { "copied" } else { "not copied" }); }
     }
 }
 
 impl App for Calculator {
     fn title(&self) -> &str { "Calculator" }
+    fn words(&self) -> Words { TEXTS }
     fn size(&self) -> (u32, u32) { (320, 440) }
     fn size_limits(&self) -> Option<((u32, u32), (u32, u32))> { Some(((260, 360), (640, 900))) }
 
     fn build(&mut self, ui: &mut Ui) {
-        self.top = ui.app_menus(MENUS, alloc::vec![Menu::new("Calculator", &["Copy the result", "Clear the list", "-", "Close\tCtrl+W"])]);
+        self.top = ui.app_menus(MENUS, alloc::vec![ui.menu("Calculator", &["Copy the result", "Clear the list", "-", "Close\tCtrl+W"])]);
         let (w, h) = ui.size();
         for (id, r) in places(w as i32, h as i32, self.top) {
             match id {
-                TYPED => { ui.text_field(id, r, "Such as 12 \u{D7} (3 + 4)"); }
+                TYPED => { ui.text_field(id, r, ui.tr("Such as 12 \u{D7} (3 + 4)")); }
                 RESULT => { ui.label(id, r, ""); }
-                BEFORE => { ui.list(id, r, Vec::new()); ui.set_caption(id, "Results"); }
+                BEFORE => { ui.list(id, r, Vec::new()); ui.set_caption(id, ui.tr("Results")); }
                 _ => {
                     let (sign, name) = PAD[(id - KEYS) as usize];
-                    ui.button(id, r, sign);
-                    ui.set_about(id, name);
+                    ui.button(id, r, &written(ui, sign));
+                    ui.set_about(id, ui.tr(name));
                 }
             }
         }
@@ -161,7 +199,7 @@ impl App for Calculator {
             Action::Pressed(id) if id >= KEYS => self.key(cx.ui, (id - KEYS) as usize),
             // A result from the list goes into the line.
             Action::Activated(BEFORE, n) => if let Some(b) = self.before.get(n) {
-                let v = b.1.text(SHOWN);
+                let v = written(cx.ui, &b.1.text(SHOWN));
                 cx.ui.insert(TYPED, &if b.1.is_negative() { format!("({})", v) } else { v });
                 self.typed(cx.ui);
                 cx.ui.focus(Some(TYPED));

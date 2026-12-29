@@ -35,8 +35,8 @@ fn fonts() -> Fonts {
     f.add_more(Face::Regular, include_bytes!("../../../assets/fonts/Inter-Regular-more.ttf"));
     f.add_more(Face::Semibold, include_bytes!("../../../assets/fonts/Inter-SemiBold-more.ttf"));
     f.add_more(Face::Mono, include_bytes!("../../../assets/fonts/JetBrainsMono-Regular-more.ttf"));
-    f.add_fallback(FONT_ARABIC);
-    f.add_fallback(FONT_HEBREW);
+    f.add_fallback(gfx::text::Script::Arabic, FONT_ARABIC);
+    f.add_fallback(gfx::text::Script::Hebrew, FONT_HEBREW);
     f
 }
 

@@ -86,8 +86,6 @@ impl Doc {
 
     /// What it is called: the file's name.
     pub fn name(&self) -> &str { name(&self.path) }
-    /// The window's title.
-    pub fn title(&self, changed: bool) -> String { format!("{}{}", self.name(), if changed { " (edited)" } else { "" }) }
 }
 
 pub fn name(path: &str) -> &str { if path.is_empty() { "Untitled" } else { path.rsplit('/').next().unwrap_or(path) } }
@@ -154,7 +152,7 @@ mod tests {
     fn names_and_places() {
         let d = Doc::new("/home/ada/letter.txt");
         assert_eq!((d.name(), folder(&d.path), folder("/a"), folder("")), ("letter.txt", "/home/ada", "/", "/"));
-        assert_eq!((d.title(false).as_str(), Doc::new("").title(true).as_str()), ("letter.txt", "Untitled (edited)"));
+        assert_eq!(Doc::new("").name(), "Untitled");
         let t = "één\n\ttwo\n";
         assert_eq!([0, 3, 4, 8, 9, 99].map(|c| place(t, c)), [(1, 1, 3), (1, 4, 3), (2, 1, 3), (2, 5, 3), (3, 1, 3), (3, 1, 3)]);
         assert_eq!(place("", 0), (1, 1, 1));

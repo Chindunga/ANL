@@ -182,8 +182,8 @@ fn fonts() -> Fonts {
     static MONO: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular-sub.ttf");
     let mut f = Fonts::new(MONO, MONO, MONO);
     f.add_more(Face::Mono, include_bytes!("../../../assets/fonts/JetBrainsMono-Regular-more.ttf"));
-    f.add_fallback(include_bytes!("../../../assets/fonts/NotoSansArabic-sub.ttf"));
-    f.add_fallback(include_bytes!("../../../assets/fonts/NotoSansHebrew-sub.ttf"));
+    f.add_fallback(gfx::text::Script::Arabic, include_bytes!("../../../assets/fonts/NotoSansArabic-sub.ttf"));
+    f.add_fallback(gfx::text::Script::Hebrew, include_bytes!("../../../assets/fonts/NotoSansHebrew-sub.ttf"));
     f
 }
 

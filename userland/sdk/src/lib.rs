@@ -21,8 +21,10 @@ use appkit::dialog::{FileDialog, Mode, Step, CANCEL};
 use appkit::event::{Decoder, Event, Key};
 use appkit::lifecycle::{Change, Lifecycle, State};
 use appkit::theme::Theme;
+use appkit::words::Words;
 use appkit::ui::{Action, Ui};
 use gfx::canvas::Canvas;
+use gfx::intl::Locale;
 use gfx::text::{Face, Fonts};
 
 pub use aurora_userland::GrowHeap;
@@ -70,7 +72,11 @@ static FONT_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBo
 
 /// An SDK app. Only `title`, `size` and `build` are required.
 pub trait App {
+    /// If the app has it in the person's language ([`App::words`]), that is what the window is called.
     fn title(&self) -> &str;
+    /// The app's texts in other languages, for `Ui::tr`, `Ui::tf` and `Ui::menu` (1.20). The language is the one the person has
+    /// when the app starts (ABI 1.43); in a running app it stays.
+    fn words(&self) -> Words { Words::NONE }
     /// The content's size in pixels (at most 1024 each way).
     fn size(&self) -> (u32, u32);
     /// The least and the most the person may make the window's content, (width, height) each, at most 1024 (1.4,
@@ -227,7 +233,7 @@ impl Cx<'_> {
     }
     /// Asks the system for the current appearance and applies it to the controls.
     pub fn refresh_theme(&mut self) -> Theme {
-        if let Some(t) = appearance(self.surface, self.features) { self.theme = t; self.ui.set_theme(t); }
+        if let Some((t, _)) = appearance(self.surface, self.features) { self.theme = t; self.ui.set_theme(t); }
         self.theme
     }
     /// Shows the file dialog in this window, starting in `dir`; the answer comes to `App::file_chosen` with
@@ -254,9 +260,11 @@ fn service(op: u8, id: u32, text: &[u8]) -> Result<String, Errno> {
     Err(Errno::from_ret(num.wrapping_neg()).unwrap_or(Errno::Inval))
 }
 
-fn appearance(id: u32, f: Features) -> Option<Theme> {
+/// How the person has their desktop: the look, and the language where the system tells it.
+fn appearance(id: u32, f: Features) -> Option<(Theme, Option<Locale>)> {
     if !f.services { return None; }
-    service(sysabi::SURF_APPEARANCE, id, &[]).ok().and_then(|s| Theme::parse(&s))
+    let s = service(sysabi::SURF_APPEARANCE, id, &[]).ok()?;
+    Some((Theme::parse(&s)?, s.trim().trim_start_matches("ok").split_whitespace().nth(4).and_then(gfx::intl::find)))
 }
 
 /// The ABI this system offers (minor version).
@@ -595,14 +603,21 @@ pub fn run<A: App>(app: &mut A) -> i32 {
         Err(e) => { Line::new().s("sdk: no window: ").s(e.text()).say(); return 1; }
     };
     let mut life = Lifecycle::new();
-    let theme = appearance(id, features).unwrap_or_default();
+    let (theme, language) = appearance(id, features).unwrap_or_default();
     let mut fonts = Fonts::new(FONT_REGULAR, FONT_SEMIBOLD, FONT_REGULAR);
     for f in [Face::Regular, Face::Mono] { fonts.add_more(f, include_bytes!("../../../assets/fonts/Inter-Regular-more.ttf")); }
     fonts.add_more(Face::Semibold, include_bytes!("../../../assets/fonts/Inter-SemiBold-more.ttf"));
+    fonts.add_fallback(gfx::text::Script::Arabic, include_bytes!("../../../assets/fonts/NotoSansArabic-sub.ttf"));
+    fonts.add_fallback(gfx::text::Script::Hebrew, include_bytes!("../../../assets/fonts/NotoSansHebrew-sub.ttf"));
     let mut win = Win { id, generation: 1, w, cv: Canvas::new(w as usize, h as usize, theme.palette().bg) };
     let mut ui = Ui::new(w, h, theme);
     ui.drag_texts(features.text_drag);
     ui.menus_on_bar(features.menus);
+    if let Some(l) = language {
+        ui.set_language(&l, app.words());
+        let own = ui.tr(app.title());
+        if own != app.title() && features.sizes { let _ = surface_retitle(id, own); }
+    }
     app.build(&mut ui);
     if let Some((least, most)) = app.size_limits().filter(|_| features.sizes) {
         if let Err(e) = surface_limits(id, least, most) { Line::new().s("sdk: size limits: ").s(e.text()).say(); }
@@ -631,6 +646,7 @@ pub fn run<A: App>(app: &mut A) -> i32 {
             if parked.is_none() {
                 let mut dui = Ui::new(w, h, ui.theme);
                 dui.drag_texts(features.text_drag);
+                dui.set_language(ui.language(), app.words());
                 let mut dlg = FileDialog::new(mode, &dir);
                 dlg.build(&mut dui, w, h);
                 dlg.show(&dir, fs::list(&dir).map_err(|e| String::from(e.text())), &mut dui);

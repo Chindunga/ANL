@@ -50,8 +50,8 @@ fn fonts() -> Fonts {
         include_bytes!("../../../assets/fonts/Inter-SemiBold-sub.ttf"),
         include_bytes!("../../../assets/fonts/JetBrainsMono-Regular-sub.ttf"),
     );
-    f.add_fallback(include_bytes!("../../../assets/fonts/NotoSansArabic-sub.ttf"));
-    f.add_fallback(include_bytes!("../../../assets/fonts/NotoSansHebrew-sub.ttf"));
+    f.add_fallback(gfx::text::Script::Arabic, include_bytes!("../../../assets/fonts/NotoSansArabic-sub.ttf"));
+    f.add_fallback(gfx::text::Script::Hebrew, include_bytes!("../../../assets/fonts/NotoSansHebrew-sub.ttf"));
     f
 }
 

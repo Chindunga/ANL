@@ -500,7 +500,7 @@ impl SoftState {
         let q = self.query.to_lowercase();
         let mut v: Vec<&PkgRow> = self.rows.iter()
             .filter(|r| self.tab == 0 || r.installed.is_some())
-            .filter(|r| q.is_empty() || [&r.name, &r.title, &r.summary].iter().any(|t| t.to_lowercase().contains(&q)))
+            .filter(|r| q.is_empty() || [&r.name, &r.title, &r.summary, crate::theme::said(&r.title)].iter().any(|t| t.to_lowercase().contains(&q)))
             .collect();
         let pending = |r: &PkgRow| !(r.installed.is_some() && r.update);
         v.sort_by(|a, b| {
@@ -640,7 +640,7 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
         let rr = soft_row_rect(w, slot);
         cv.fill_rrect(rr.x, rr.y, rr.w, rr.h, 14.0, pal.card, 1.0);
         icons::app(cv, icon_of(r), rr.x + 30.0, rr.y + rr.h * 0.5, 36.0);
-        f.draw(cv, Face::Semibold, T_TITLE, rr.x + 60.0, rr.y + 24.0, &r.title, pal.ink, 1.0, 0.0);
+        f.draw(cv, Face::Semibold, T_TITLE, rr.x + 60.0, rr.y + 24.0, crate::theme::said(&r.title), pal.ink, 1.0, 0.0);
         let mut sm = r.summary.clone();
         while f.measure(Face::Regular, T_SMALL, &sm, 0.0) > rr.w - 60.0 - 130.0 && sm.len() > 4 { sm.pop(); }
         f.draw(cv, Face::Regular, T_SMALL, rr.x + 60.0, rr.y + 42.0, &sm, pal.ink3, 1.0, 0.0);
@@ -697,10 +697,10 @@ fn sheet_text(f: &mut Fonts, d: &PkgRow, w: f32) -> (Vec<SheetLine>, Vec<(String
     let mut line = |text: String, x: f32, y: f32, face: Face, size: f32, tone: usize, dot: bool| lines.push(SheetLine { text, x, y, face, size, tone, dot });
     let place = |y: f32, h: f32| Rect::new(20.0, y, w - 40.0, h);
     let y0 = SHEET_TOP;
-    line(d.title.clone(), 94.0, y0 + 24.0, Face::Semibold, 20.0, 0, false);
+    line(String::from(crate::theme::said(&d.title)), 94.0, y0 + 24.0, Face::Semibold, 20.0, 0, false);
     let kind = if d.base { tr("System") } else if d.tool { tr("Command-line tool") } else { tr("App") };
     line(tf("{}  ·  version {}", &[&kind, &d.version]), 94.0, y0 + 44.0, Face::Regular, T_BODY, 2, false);
-    said.push((format!("{}, {}, {}", d.title, kind, tf("version {}", &[&d.version])), Rect::new(90.0, y0 + 4.0, w - 110.0, 48.0)));
+    said.push((format!("{}, {}, {}", crate::theme::said(&d.title), kind, tf("version {}", &[&d.version])), Rect::new(90.0, y0 + 4.0, w - 110.0, 48.0)));
     let mut y = y0 + 80.0;
     let from = y - 16.0;
     for l in f.wrap(Face::Regular, T_BODY, &d.summary, w - 48.0) { line(l, 24.0, y, Face::Regular, T_BODY, 1, false); y += 20.0; }
@@ -816,7 +816,7 @@ pub fn permission_prompt(cv: &mut Canvas, f: &mut Fonts, req: &PromptReq, focus:
     cv.fill_rrect(c.x, c.y, c.w, c.h, 18.0, pal.surface, 1.0);
     cv.stroke_rrect(c.x, c.y, c.w, c.h, 18.0, 1.0, pal.ink3, 0.45);
     icons::app(cv, AppIcon::Program, c.x + 52.0, c.y + 56.0, 56.0);
-    let head = tf("Allow {} to {}?", &[&req.app, &said(&req.what)]);
+    let head = tf("Allow {} to {}?", &[&crate::theme::said(&req.app), &said(&req.what)]);
     let mut y = c.y + 44.0;
     // The request names what exactly is asked (a file, a call, the program asking); it may take five lines,
     // and the explanation below gives way to it, so nothing runs into the buttons.
@@ -824,7 +824,7 @@ pub fn permission_prompt(cv: &mut Canvas, f: &mut Fonts, req: &PromptReq, focus:
     for ln in f.wrap(Face::Semibold, 18.0, &head, c.w - 128.0).into_iter().take(PROMPT_LINES) { f.draw(cv, Face::Semibold, 18.0, c.x + 96.0, y, &ln, pal.ink, 1.0, 0.0); y += 24.0; }
     y = y.max(c.y + 92.0);
     let name = tr(Perms(req.perm).title());
-    let body = tf("{} is an installed app asking for this permission ({}). Always allow remembers your choice for your account; you can change it later in Settings, Permissions.", &[&req.app, &name]);
+    let body = tf("{} is an installed app asking for this permission ({}). Always allow remembers your choice for your account; you can change it later in Settings, Permissions.", &[&crate::theme::said(&req.app), &name]);
     for ln in f.wrap(Face::Regular, T_BODY, &body, c.w - 128.0) { if y > bottom { break; } f.draw(cv, Face::Regular, T_BODY, c.x + 96.0, y, &ln, pal.ink2, 1.0, 0.0); y += 19.0; }
     button(cv, f, l.deny, tr(PROMPT_BUTTONS[0]), false, focus == 0, acc, pal);
     button(cv, f, l.once, tr(PROMPT_BUTTONS[1]), false, focus == 1, acc, pal);

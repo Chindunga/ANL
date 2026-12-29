@@ -8407,6 +8407,22 @@ def apps_smoke():
             n = q.mark(); q.mon("sendkey print", 0.3); require(r"toast: Screenshot: ", n, 60); time.sleep(1.0); q.shot("notice-buttons")
             if "notifications: sounds" in log()[n:]: failures.append("notices: a sound though there is to be none")
             n = q.mark(); q.click(1200, 126); require(r"notification: button 2", n); require(r"files: /home/alice/Pictures \(2 items", n); time.sleep(0.5); q.shot("notice-shown")
+        def languages():
+            # Programs in the person's language: their names, their texts (looked at in the pictures), and how numbers are written.
+            for tag, names, sums in (("de-DE", ("Rechner", "Uhr", "Texteditor"), "0,3"), ("fr-FR", ("Calculatrice", "Horloge", "Éditeur de texte"), "0,3"),
+                                     ("ar-EG", ("الآلة الحاسبة", "الساعة", "محرر النصوص"), None), ("he-IL", ("מחשבון", "שעון", "עורך טקסט"), "0.3")):
+                terminal(); q.run(f"locale {tag}", rf"locale: {tag}")
+                for app, name in zip(("calculator", "clocks", "edit"), names):
+                    terminal(); n = q.mark(); q.run(f"run {app}", rf"started {app} as pid \d+"); require(rf'surface: "{name}[^"]*" first commit', n, 40); time.sleep(0.8)
+                    if app == "calculator":
+                        q.type("0.1+0.2"); require(r"proc: calculator: a result", n); q.mon("sendkey ctrl-c", 0.3); require(r"proc: calculator: copied", n)
+                    if app == "edit": q.mon("sendkey ctrl-f", 0.6)
+                    q.shot(f"app-{app}-{tag}")
+                    n = q.mark()
+                    for key in ("esc", "ctrl-w"): q.mon(f"sendkey {key}", 0.3)
+                    require(rf'wm: app window "{name}[^"]*" gone', n)
+                    if app == "calculator" and sums: pasted(sums)
+            terminal(); q.run("locale en-GB", r"locale: en-GB")
         def windows():
             # A person who wants it finds their windows again after the machine was off: here Clock, an archive that was moved, a
             # text and the Terminal. What is kept is the same before and after.
@@ -8437,7 +8453,7 @@ def apps_smoke():
             if (t := log()).count("event: start archive: ok") != 1 or t.count("event: start clocks: ok") != 1: failures.append("windows: a program was started more than once")
         # Each on its own, so that all that is wrong shows in one run. (The last one turns the machine off and on.)
         first = ""
-        for app in (calculator, archive, clocks, notices, windows):
+        for app in (calculator, archive, clocks, notices, languages, windows):
             try: app()
             except RuntimeError as e: failures.append(f"{app.__name__}: {e}"); q.shot(f"app-{app.__name__}-stuck"); print("FAILED", failures[-1])
         if re.search(r"(?:auckland|Letters/|outside)", "\n".join(l for l in (first + log()).splitlines() if l.startswith("proc: "))): failures.append("apps: a name or what was typed is in an app's log lines")

@@ -1433,10 +1433,10 @@ impl Desktop {
         format!("ok {}", self.clipboard)
     }
 
-    /// The look a program window should follow (ABI 1.22): dark, accent, animations, magnifier zoom.
+    /// What a program window should follow (ABI 1.22): dark, accent, animations, magnifier zoom, and the language (ABI 1.43).
     pub fn appearance(&self, id: u32) -> String {
         if self.client_title(id).is_none() { return err(Errno::NoEnt, "no such surface"); }
-        format!("ok {} {:#08x} {} {}", (self.dark || self.access.contrast) as u8, self.accent & 0x00FF_FFFF, self.fx.animations as u8, self.zoom.max(1) * 100)
+        format!("ok {} {:#08x} {} {} {}", (self.dark || self.access.contrast) as u8, self.accent & 0x00FF_FFFF, self.fx.animations as u8, self.zoom.max(1) * 100, self.locale.tag)
     }
 
     /// What is in the window of surface `id`, as its program describes it for the screen reader (ABI 1.30).
@@ -4005,7 +4005,7 @@ impl Desktop {
         }
         if let Some((req, f)) = &self.prompt {
             let g = sysui::prompt_layout(wf, hf);
-            let mut d = Node::new(Role::Dialog, tf("{} asks for {}", &[&req.app, &tr(apppkg::Perms(req.perm).title())]), g.card).value(said(&req.what)).states(OWN_VALUE);
+            let mut d = Node::new(Role::Dialog, tf("{} asks for {}", &[&crate::theme::said(&req.app), &tr(apppkg::Perms(req.perm).title())]), g.card).value(said(&req.what)).states(OWN_VALUE);
             for (i, (name, r)) in sysui::PROMPT_BUTTONS.iter().zip([g.deny, g.once, g.always]).enumerate() { d = d.child(Node::new(Role::Button, tr(name), r).pos(i, 3).states(if i == *f { FOCUSED } else { 0 })); }
             root = root.child(d);
         }

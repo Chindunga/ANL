@@ -5,9 +5,9 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use aurora_sdk::appkit::menu::Menu;
 use aurora_sdk::appkit::theme::Theme;
 use aurora_sdk::appkit::ui::{Action, Rect, Ui};
+use aurora_sdk::appkit::words::Words;
 use aurora_sdk::{fs, log::Line, sound, time, App, Cx, Notice};
 use clocks_logic::{apart, digits, left_written, read, written, Stopwatch, Timer};
 aurora_sdk::app_heap!();
@@ -36,6 +36,39 @@ const AGAIN_MS: u64 = 5_000;
 /// Places kept.
 const MOST: usize = 24;
 const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+static TEXTS: Words = Words { languages: &["de", "fr", "ar", "he"], rows: &[
+    &["Clock", "Uhr", "Horloge", "الساعة", "שעון"],
+    &["World clocks", "Weltuhren", "Horloges mondiales", "ساعات العالم", "שעוני עולם"],
+    &["Timer", "Timer", "Minuteur", "المؤقت", "טיימר"],
+    &["Stopwatch", "Stoppuhr", "Chronomètre", "ساعة الإيقاف", "שעון עצר"],
+    &["Monday", "Montag", "Lundi", "الاثنين", "יום שני"],
+    &["Tuesday", "Dienstag", "Mardi", "الثلاثاء", "יום שלישי"],
+    &["Wednesday", "Mittwoch", "Mercredi", "الأربعاء", "יום רביעי"],
+    &["Thursday", "Donnerstag", "Jeudi", "الخميس", "יום חמישי"],
+    &["Friday", "Freitag", "Vendredi", "الجمعة", "יום שישי"],
+    &["Saturday", "Samstag", "Samedi", "السبت", "שבת"],
+    &["Sunday", "Sonntag", "Dimanche", "الأحد", "יום ראשון"],
+    &["A city, such as Tokyo", "Eine Stadt, etwa Tokyo", "Une ville, comme Tokyo", "مدينة، مثل Tokyo", "עיר, למשל Tokyo"],
+    &["Minutes, or 1:30, or 45 s", "Minuten, 1:30 oder 45 s", "Minutes, 1:30 ou 45 s", "دقائق، أو 1:30، أو 45 s", "דקות, 1:30 או 45 s"],
+    &["Places", "Orte", "Lieux", "الأماكن", "מקומות"],
+    &["Rounds", "Runden", "Tours", "الدورات", "הקפות"],
+    &["Hold", "Anhalten", "Pause", "إيقاف مؤقت", "השהיה"],
+    &["Go on", "Weiter", "Reprendre", "متابعة", "המשך"],
+    &["Round", "Runde", "Tour", "دورة", "הקפה"],
+    &["Clear", "Zurücksetzen", "Réinitialiser", "تصفير", "איפוס"],
+    &["the same time", "gleiche Zeit", "même heure", "الوقت نفسه", "אותה שעה"],
+    &["Type a city first", "Bitte zuerst eine Stadt eingeben", "Saisissez d’abord une ville", "اكتب مدينة أولًا", "יש להקליד עיר תחילה"],
+    &["No such place; try a larger city near it", "Nicht gefunden; bitte eine größere Stadt in der Nähe", "Lieu inconnu ; essayez une plus grande ville voisine", "لا يوجد مكان كهذا؛ جرّب مدينة أكبر قربه", "אין מקום כזה; כדאי לנסות עיר גדולה בסביבה"],
+    &["It is there already", "Der Ort ist schon da", "Il y est déjà", "موجود من قبل", "המקום כבר ברשימה"],
+    &["There are as many places as fit", "Mehr Orte passen nicht", "Il n’y a plus de place", "لا مكان للمزيد", "אין מקום לעוד"],
+    &["{} added", "{} hinzugefügt", "{} ajouté", "أُضيف {}", "{} נוסף"],
+    &["{} removed", "{} entfernt", "{} retiré", "أُزيل {}", "{} הוסר"],
+    &["Set to {}", "Gestellt auf {}", "Réglé sur {}", "ضُبط على {}", "כוון ל־{}"],
+    &["Say how long: 5 (minutes), 1:30 or 45 s", "Wie lange? 5 (Minuten), 1:30 oder 45 s", "Quelle durée ? 5 (minutes), 1:30 ou 45 s", "حدد المدة: 5 (دقائق) أو 1:30 أو 45 s", "כמה זמן? 5 (דקות), 1:30 או 45 s"],
+    &["1 more minute", "1 Minute mehr", "1 minute de plus", "دقيقة أخرى", "עוד דקה"],
+    &["{} is over", "{} sind um", "{} écoulées", "انتهت {}", "{} חלפו"],
+] };
 
 struct Clocks {
     page: Page,
@@ -85,9 +118,9 @@ impl Clocks {
         ui.set_text(TYPED, "");
         ui.set_text(NOTE, "");
         ui.set_visible(TYPED, page != Page::Stopwatch);
-        ui.set_caption(TYPED, if page == Page::World { "A city, such as Tokyo" } else { "Minutes, or 1:30, or 45 s" });
+        ui.set_caption(TYPED, ui.tr(if page == Page::World { "A city, such as Tokyo" } else { "Minutes, or 1:30, or 45 s" }));
         ui.set_visible(LIST, page != Page::Timer);
-        ui.set_caption(LIST, if page == Page::World { "Places" } else { "Rounds" });
+        ui.set_caption(LIST, ui.tr(if page == Page::World { "Places" } else { "Rounds" }));
         self.refresh(ui);
     }
 
@@ -98,8 +131,8 @@ impl Clocks {
             Page::Timer => (if self.timer.runs() { "Hold" } else if self.timer.held() { "Go on" } else { "Start" }, "Clear", (true, self.timer.runs() || self.timer.held())),
             Page::Stopwatch => (if self.watch.runs() { "Stop" } else { "Start" }, if self.watch.runs() { "Round" } else { "Clear" }, (true, self.watch.runs() || self.watch.shows(self.now) > 0)),
         };
-        ui.set_caption(LEFT, left);
-        ui.set_caption(RIGHT, right);
+        ui.set_caption(LEFT, ui.tr(left));
+        ui.set_caption(RIGHT, ui.tr(right));
         ui.set_enabled(LEFT, on.0);
         ui.set_enabled(RIGHT, on.1);
         let unix = time::unix();
@@ -123,8 +156,8 @@ impl Clocks {
                 self.places.iter().map(|z| {
                     let Some(zone) = time::zones::find(z) else { return city(z) };
                     let t = time::DateTime::new(unix, i64::from(zone.offset(unix)));
-                    let day = if t.day == here.day { String::new() } else { format!(", {}", DAYS[usize::from(t.weekday()) % 7]) };
-                    format!("{:02}:{:02}   {}{}   ({})", t.hour, t.minute, city(z), day, apart(i64::from(zone.offset(unix)) - time::zone()))
+                    let day = if t.day == here.day { String::new() } else { format!(", {}", ui.tr(DAYS[usize::from(t.weekday()) % 7])) };
+                    ui.tf("{}   {}{}   ({})", &[&ui.language().time(t.hour.into(), t.minute.into()), &city(z), &day, &ui.tr(&apart(i64::from(zone.offset(unix)) - time::zone()))])
                 }).collect()
             }
             (Page::World, None) => self.places.iter().map(|z| city(z)).collect(),
@@ -138,7 +171,7 @@ impl Clocks {
             self.rows = rows;
         }
         if self.page == Page::World {
-            if let Some(t) = time::now() { let d = format!("{}, {}-{:02}-{:02}", DAYS[usize::from(t.weekday()) % 7], t.year, t.month, t.day); if ui.text(NOTE).is_empty() { ui.set_text(NOTE, &d); } }
+            if let Some(t) = time::now() { let d = ui.tf("{}, {}", &[&ui.tr(DAYS[usize::from(t.weekday()) % 7]), &ui.language().date(t.year as i32, t.month.into(), t.day.into())]); if ui.text(NOTE).is_empty() { ui.set_text(NOTE, &d); } }
         }
     }
 
@@ -146,14 +179,14 @@ impl Clocks {
         let word = String::from(ui.text(TYPED));
         let f = found(&word);
         match f.first() {
-            None if word.trim().is_empty() => ui.set_text(NOTE, "Type a city first"),
-            None => ui.set_text(NOTE, "No such place; try a larger city near it"),
-            Some(z) if self.places.iter().any(|p| p == z) => ui.set_text(NOTE, "It is there already"),
-            Some(_) if self.places.len() >= MOST => ui.set_text(NOTE, "There are as many places as fit"),
+            None if word.trim().is_empty() => ui.set_text(NOTE, ui.tr("Type a city first")),
+            None => ui.set_text(NOTE, ui.tr("No such place; try a larger city near it")),
+            Some(z) if self.places.iter().any(|p| p == z) => ui.set_text(NOTE, ui.tr("It is there already")),
+            Some(_) if self.places.len() >= MOST => ui.set_text(NOTE, ui.tr("There are as many places as fit")),
             Some(z) => {
                 self.places.push(String::from(*z));
                 ui.set_text(TYPED, "");
-                ui.set_text(NOTE, &format!("{} added", city(z)));
+                ui.set_text(NOTE, &ui.tf("{} added", &[&city(z)]));
                 self.keep();
             }
         }
@@ -173,14 +206,14 @@ impl Clocks {
             (Page::World, false) => if let Some(i) = ui.selected(LIST).filter(|&i| i < self.places.len()) {
                 let z = self.places.remove(i);
                 ui.select(LIST, None);
-                ui.set_text(NOTE, &format!("{} removed", city(&z)));
+                ui.set_text(NOTE, &ui.tf("{} removed", &[&city(&z)]));
                 self.keep();
                 say(&format!("{} places", self.places.len()));
             },
             (Page::Timer, true) => if self.timer.runs() { self.timer.hold(self.now); say("timer held"); } else if self.timer.held() { self.timer.go_on(self.now); say("timer goes on"); } else {
                 match read(ui.text(TYPED)) {
-                    Some(ms) => { self.timer.start(self.now, ms); ui.set_text(NOTE, &format!("Set to {}", written(ms, false))); say(&format!("timer set to {} s", ms / 1000)); }
-                    None => ui.set_text(NOTE, "Say how long: 5 (minutes), 1:30 or 45 s"),
+                    Some(ms) => { self.timer.start(self.now, ms); ui.set_text(NOTE, &ui.tf("Set to {}", &[&written(ms, false)])); say(&format!("timer set to {} s", ms / 1000)); }
+                    None => ui.set_text(NOTE, ui.tr("Say how long: 5 (minutes), 1:30 or 45 s")),
                 }
             },
             (Page::Timer, false) => { self.timer.clear(); ui.set_text(NOTE, ""); }
@@ -199,15 +232,16 @@ fn mixed(a: u32, b: u32) -> u32 { [0, 8, 16].into_iter().fold(0, |c, s| c | (((a
 
 impl App for Clocks {
     fn title(&self) -> &str { "Clock" }
+    fn words(&self) -> Words { TEXTS }
     fn size(&self) -> (u32, u32) { (340, 420) }
     fn size_limits(&self) -> Option<((u32, u32), (u32, u32))> { Some(((320, 300), (640, 900))) }
 
     fn build(&mut self, ui: &mut Ui) {
-        self.top = ui.app_menus(MENUS, alloc::vec![Menu::new("Clock", &["World clocks\tCtrl+1", "Timer\tCtrl+2", "Stopwatch\tCtrl+3", "-", "Close\tCtrl+W"])]);
+        self.top = ui.app_menus(MENUS, alloc::vec![ui.menu("Clock", &["World clocks\tCtrl+1", "Timer\tCtrl+2", "Stopwatch\tCtrl+3", "-", "Close\tCtrl+W"])]);
         let (w, h) = ui.size();
         for (id, r) in places(w as i32, h as i32, self.top) {
             match id {
-                PAGE => ui.choice(id, r, PAGES.iter().map(|p| String::from(p.1)).collect(), Some(0), ""),
+                PAGE => ui.choice(id, r, PAGES.iter().map(|p| String::from(ui.tr(p.1))).collect(), Some(0), ""),
                 FACE => ui.image(id, r, 0, 0, Vec::new(), ""),
                 NOTE => ui.label(id, r, ""),
                 TYPED => ui.text_field(id, r, ""),
@@ -242,15 +276,17 @@ impl App for Clocks {
             None => say("shown from the notification"),
         }
         if button.is_none() && self.page != Page::Timer { self.turn_to(cx.ui, Page::Timer); }
-        if self.page == Page::Timer { cx.ui.set_text(NOTE, if self.timer.runs() { "1 more minute" } else { "" }); }
+        if self.page == Page::Timer { cx.ui.set_text(NOTE, if self.timer.runs() { cx.ui.tr("1 more minute") } else { "" }); }
         self.refresh(cx.ui);
     }
 
     fn tick(&mut self, cx: &mut Cx, now_ms: u64) {
         self.now = now_ms;
         if self.timer.over(now_ms) {
-            let t = format!("{} is over", written(self.timer.set_to(), false));
-            let told = cx.notify_with(&Notice { number: OVER, title: "Timer", body: &t, buttons: &OVER_BUTTONS, quiet: true }).is_ok();
+            let t = cx.ui.tf("{} is over", &[&written(self.timer.set_to(), false)]);
+            let buttons = OVER_BUTTONS.map(|b| cx.ui.tr(b));
+            let title = cx.ui.tr("Timer");
+            let told = cx.notify_with(&Notice { number: OVER, title, body: &t, buttons: &buttons, quiet: true }).is_ok();
             say(if told { "timer over, told" } else { "timer over, not told" });
             if self.page == Page::Timer { cx.ui.set_text(NOTE, &t); }
             // (Without a sound card, or on an older system, the note has to do.)

@@ -94,7 +94,7 @@ impl Ui {
         let (w, chosen) = (&self.widgets[i], self.selected_bytes(i));
         let (list, len): (&[&str], _) = match &w.kind { Kind::TextField { text, .. } | Kind::TextArea { text, editable: true, .. } => (&EDITS, text.len()), Kind::TextArea { text, .. } => (&READS, text.len()), _ => return Vec::new() };
         let (undo, redo) = self.can_undo(w.id);
-        list.iter().map(|t| MenuItem { text: String::from(*t), enabled: match shortcut_key(t.split_once('\t').map_or("", |p| p.1)) {
+        list.iter().map(|t| MenuItem { text: self.item(t), enabled: match shortcut_key(t.split_once('\t').map_or("", |p| p.1)) {
             Some('z') => undo, Some('y') => redo, Some('x' | 'c') => chosen.is_some(), Some('a') => len > 0 && chosen != Some((0, len)), _ => true,
         } }).collect()
     }

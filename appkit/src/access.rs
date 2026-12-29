@@ -85,7 +85,7 @@ impl Ui {
         for c in items { n = n.child(c); }
         n
     }
-    fn text_menu_node(&self) -> Node { self.with_open_items(Node::new(Role::Menu, "Edit", at(self.popup.as_ref().map_or(Rect::default(), |p| p.area())))) }
+    fn text_menu_node(&self) -> Node { self.with_open_items(Node::new(Role::Menu, self.tr("Edit"), at(self.popup.as_ref().map_or(Rect::default(), |p| p.area())))) }
 
     /// Where the caret of a text control shows in the window; None when it is scrolled away.
     pub(crate) fn caret_rect(&self, i: usize) -> Option<Rect> {

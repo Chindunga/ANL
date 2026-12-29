@@ -7,7 +7,7 @@
 //!   The controls that turn text around by force (embeddings, overrides, isolates) are drawn as boxes and do
 //!   nothing: with them a file could show under a name that is not its own.
 //! - **Font fallback.** A character the face lacks is taken from the first fallback font that has it
-//!   (Noto Sans Arabic and Hebrew in `desktopd`, added with [`Fonts::add_fallback`]).
+//!   (Noto Sans Arabic and Hebrew, given with [`Fonts::add_fallback`] and read when first needed).
 //! - **More characters of a face.** The main fonts hold what Western European languages need. Those of the rest of
 //!   Europe, Vietnamese, Greek, Cyrillic, and frames for the Terminal are in a second font for each face
 //!   ([`Fonts::add_more`]), which is unpacked when one of them is first needed: that takes a few MiB.
@@ -26,8 +26,21 @@ use fontdue::{Font, FontSettings, Metrics};
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Face { Regular = 0, Semibold = 1, Mono = 2 }
 
-/// A fallback font: the rasteriser and the bytes `rustybuzz` shapes with.
-struct Fallback { font: Font, data: &'static [u8] }
+/// A script the three faces lack, for which a fallback font can be given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Script { Arabic, Hebrew }
+
+impl Script {
+    fn has(self, ch: char) -> bool {
+        match self {
+            Script::Arabic => matches!(ch as u32, 0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFE),
+            Script::Hebrew => matches!(ch as u32, 0x0590..=0x05FF | 0xFB1D..=0xFB4F),
+        }
+    }
+}
+
+/// A fallback font: the bytes `rustybuzz` shapes with, and the rasteriser once a character of its script was asked for.
+struct Fallback { script: Script, data: &'static [u8], font: Option<Font> }
 
 /// Cache keys: (face, code, size in tenths). For the three faces `code` is a character; for fallback `i` the
 /// face is `FB + i` and `code` a glyph id.
@@ -96,11 +109,11 @@ impl Fonts {
         Self { faces: alloc::vec![load(regular), load(semibold), load(mono)], more: [const { More::No }; 3], fallbacks: Vec::new(), cache: BTreeMap::new(), scale: 1.0 }
     }
 
-    /// Adds a fallback font (tried in the order added). False if the bytes are not a font.
-    pub fn add_fallback(&mut self, data: &'static [u8]) -> bool {
+    /// Gives the font for a script the faces lack. It is not read before a character of it is asked for: that takes time and
+    /// a few MiB. False if the bytes are not a font.
+    pub fn add_fallback(&mut self, script: Script, data: &'static [u8]) -> bool {
         if rustybuzz::Face::from_slice(data, 0).is_none() { return false; }
-        let Ok(font) = Font::from_bytes(data, FontSettings::default()) else { return false };
-        self.fallbacks.push(Fallback { font, data });
+        self.fallbacks.push(Fallback { script, data, font: None });
         true
     }
 
@@ -151,8 +164,8 @@ impl Fonts {
 
     fn ensure_glyph(&mut self, fb: usize, gid: u16, size: f32) -> (u8, u32, u32) {
         let key = (FB + fb as u8, gid as u32, (size * 10.0) as u32);
-        let fbs = &self.fallbacks;
-        self.cache.entry(key).or_insert_with(|| fbs[fb].font.rasterize_indexed(gid, size));
+        let font = self.fallbacks[fb].font.as_ref();
+        self.cache.entry(key).or_insert_with(|| font.map_or_else(|| (Metrics::default(), Vec::new()), |f| f.rasterize_indexed(gid, size)));
         key
     }
 
@@ -167,7 +180,15 @@ impl Fonts {
         let primary = self.find(f, ch).is_some();
         if primary && !complex(ch) { return None; }
         // Spaces, digits and punctuation in a right-to-left run stay with the face (no fallback has them).
-        self.fallbacks.iter().position(|b| b.font.lookup_glyph_index(ch) != 0)
+        self.fallbacks.iter_mut().position(|b| {
+            if !b.script.has(ch) { return false; }
+            // (One that cannot be read is not tried again.)
+            if b.font.is_none() && !b.data.is_empty() {
+                b.font = Font::from_bytes(b.data, FontSettings::default()).ok();
+                if b.font.is_none() { b.data = &[]; }
+            }
+            b.font.as_ref().is_some_and(|f| f.lookup_glyph_index(ch) != 0)
+        })
     }
 
     /// Lays out one line: glyphs in display order with their positions, and the advance.
@@ -366,7 +387,7 @@ mod tests {
 
     fn fonts() -> Fonts {
         let mut f = Fonts::new(R, S, M);
-        assert!(f.add_fallback(AR) && f.add_fallback(HE));
+        assert!(f.add_fallback(Script::Arabic, AR) && f.add_fallback(Script::Hebrew, HE));
         for (face, d) in [(Face::Regular, RM), (Face::Semibold, SM), (Face::Mono, MM)] { f.add_more(face, d); }
         f
     }
@@ -381,7 +402,7 @@ mod tests {
     #[test] fn every_word_of_the_desktop_can_be_drawn() {
         // With the main fonts and the two for Arabic and Hebrew alone: none of it may need the second fonts.
         let mut f = Fonts::new(R, S, M);
-        assert!(f.add_fallback(AR) && f.add_fallback(HE));
+        assert!(f.add_fallback(Script::Arabic, AR) && f.add_fallback(Script::Hebrew, HE));
         for l in crate::intl::LOCALES.iter() {
             let w = crate::intl::stopped::words(l);
             let own = [l.name, l.decimal, l.group, l.am, l.pm, w.title, w.again, w.stays, w.notice, w.notice_text];
