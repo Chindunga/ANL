@@ -27,19 +27,33 @@ pub fn signal(cv: &mut Canvas, x: f32, y: f32, s: f32, lit: u8, c: Color, a: f32
     }
 }
 
-/// Expressive Wi-Fi glyph. Fractional strength supports animated segment transitions.
+/// Compact Aurora status Wi-Fi glyph, inspired by filled mobile status symbols.
+/// A dim fan is always present; signal strength lights concentric sections
+/// continuously, so an interrupted animation never jumps between icons.
 pub fn wifi_expressive(cv: &mut Canvas, x: f32, y: f32, s: f32, strength: f32, c: Color, a: f32) {
-    let cx = x + s * 0.5;
-    let cy = y + s * 0.86;
-    for (i, radius) in [0.0f32, 0.38, 0.70].iter().enumerate() {
-        let opacity = a * (0.22 + 0.78 * (strength - i as f32).clamp(0.0, 1.0));
-        if i == 0 { cv.fill_circle(cx, cy, s * 0.105, c, opacity); continue; }
-        let r = s * radius;
-        cv.shape((x, y, x + s, y + s), |px, py| {
+    let (cx, cy) = (x + s * 0.5, y + s * 0.90);
+    let bounds = (x - 1.0, y - 1.0, x + s + 1.0, y + s + 1.0);
+    let fan = |px: f32, py: f32, r: f32| {
+        let dx = px - cx;
+        let dy = cy - py;
+        let radial = libm::sqrtf(dx * dx + dy * dy) - r;
+        // Broad angular fan with slightly rounded, antialiased ends.
+        radial.max((libm::fabsf(dx) - dy * 0.84) * 0.765).max(-dy)
+    };
+    let r = s * 0.86;
+    cv.shape(bounds, |px, py| fan(px, py, r), |_, _| c, a * 0.20);
+    // Three non-overlapping radial sections: lower, middle and outer.
+    for i in 0..3 {
+        let opacity = a * 0.82 * (strength - i as f32).clamp(0.0, 1.0);
+        if opacity <= 0.0 { continue; }
+        let inner = r * i as f32 / 3.0;
+        let outer = r * (i + 1) as f32 / 3.0;
+        cv.shape(bounds, |px, py| {
             let dx = px - cx;
             let dy = cy - py;
-            let radial = libm::fabsf(libm::sqrtf(dx * dx + dy * dy) - r) - s * 0.085;
-            radial.max((libm::fabsf(dx) - dy * 0.65) * 0.8384)
+            let distance = libm::sqrtf(dx * dx + dy * dy);
+            let d = fan(px, py, outer);
+            if i == 0 { d } else { d.max(inner - distance) }
         }, |_, _| c, opacity);
     }
 }
@@ -100,6 +114,15 @@ impl StatusSpring {
     pub fn settled(&self, target: f32) -> bool { self.value == target && self.velocity == 0.0 }
 }
 
+/// Finite settling curve shared by shell motion. Critically damped,
+/// normalized to finish at the deadline; no overshoot or endless wake-ups.
+pub fn settle_motion(progress: f32) -> f32 {
+    let p = progress.clamp(0.0, 1.0);
+    if p == 0.0 || p == 1.0 { return p; }
+    let t = 7.0 * p;
+    (1.0 - (1.0 + t) * libm::expf(-t)) / (1.0 - 8.0 * libm::expf(-7.0))
+}
+
 /// Finite expressive transition; callers supply elapsed milliseconds and accessibility preference.
 pub fn status_motion(from: f32, to: f32, elapsed_ms: u32, animations: bool) -> f32 {
     if !animations || elapsed_ms >= 240 { return to; }
@@ -111,9 +134,11 @@ pub fn status_motion(from: f32, to: f32, elapsed_ms: u32, animations: bool) -> f
 /// A battery with so many percent; one that is being charged has a flash of lightning over it.
 pub fn battery(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, (percent, charging): (u8, bool), c: Color, a: f32) {
     let level = percent as f32 / 100.0;
-    cv.stroke_rrect(x, y, w, h, h * 0.35, 1.3, c, a * 0.9);
-    cv.fill_rrect(x + w + 1.0, y + h * 0.3, 2.0, h * 0.4, 1.0, c, a * 0.7);
-    cv.fill_rrect(x + 2.5, y + 2.5, (w - 5.0) * level.clamp(0.0, 1.0), h - 5.0, (h - 5.0) * 0.40, c, a * 0.90);
+    cv.fill_rrect(x, y, w, h, h * 0.38, c, a * 0.24);
+    cv.stroke_rrect(x, y, w, h, h * 0.38, 1.2, c, a * 0.85);
+    cv.fill_rrect(x + w + 1.0, y + h * 0.3, 2.0, h * 0.4, 1.0, c, a * 0.85);
+    let fill = (w - 3.6) * level.clamp(0.0, 1.0);
+    if fill > 0.0 { cv.fill_rrect(x + 1.8, y + 1.8, fill, h - 3.6, (h * 0.19).min(fill * 0.5), c, a); }
     if charging {
         let (cx, cy) = (x + w * 0.5, y + h * 0.5);
         for (sw, c, a) in [(3.4, BLACK, a * 0.75), (1.6, c, a)] {
@@ -252,7 +277,7 @@ pub fn folder_rich(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, name: &str, 
     }
 }
 
-/// Account tile with a stable name palette, initial and administrator shield.
+/// Circular account portrait with a stable name palette, initial and administrator shield.
 pub fn avatar(cv: &mut Canvas, f: &mut crate::text::Fonts, cx: f32, cy: f32, r: f32, name: &str, admin: bool) {
     if cv.is_turned() { return cv.upright(cx, 0.0, |cv, cx| avatar(cv, f, cx, cy, r, name, admin)); }
     use crate::canvas::rgb;
@@ -263,13 +288,14 @@ pub fn avatar(cv: &mut Canvas, f: &mut crate::text::Fonts, cx: f32, cy: f32, r: 
         (0xBFE78F, 0x4D8037), (0xFFA292, 0xA84A42), (0xA7CDFE, 0x3E58A4), (0xEFACE4, 0x903F87),
     ];
     let (c0, c1) = if admin { (0xFFE4A3, 0xBA713C) } else { pairs[((h >> 16) as usize) % pairs.len()] };
-    identity::tile(cv, cx, cy, r * 1.83, c0, c1);
-    cv.fill_circle(cx, cy, r * 0.61, BLACK, 0.16);
+    cv.fill_circle_grad(cx, cy, r * 0.91, c0, c1, 1.0);
+    cv.stroke_circle(cx, cy, r * 0.86, r * 0.065, WHITE, 0.32);
+    cv.fill_circle(cx, cy, r * 0.62, BLACK, 0.23);
     let mut ini = [0; 4];
     let initial = name.chars().next().unwrap_or('?').to_ascii_uppercase().encode_utf8(&mut ini);
     f.draw_centered(cv, crate::text::Face::Semibold, r * 1.04, cx, cy + r * 0.35, initial, WHITE, 1.0);
     if admin {
-        let (bx, by) = (cx + r * 0.68, cy + r * 0.65);
+        let (bx, by) = (cx + r * 0.58, cy + r * 0.59);
         cv.fill_circle(bx, by, r * 0.36, 0x472C33, 1.0);
         shield(cv, bx, by, r * 0.46, 0xFFE5A8, 1.0);
     }
@@ -391,5 +417,31 @@ mod motion_profile_tests {
             assert!(s.settled(1.0));
             if matches!(p, MotionProfile::Elastic) { assert!(peak > 1.05); }
         }
+    }
+}
+
+#[cfg(test)]
+mod status_refinement_tests {
+    use super::*;
+    #[test]
+    fn finite_motion_is_monotone_and_settles_exactly() {
+        assert_eq!(settle_motion(-1.0), 0.0);
+        assert_eq!(settle_motion(2.0), 1.0);
+        let mut previous = 0.0;
+        for i in 0..=1000 {
+            let next = settle_motion(i as f32 / 1000.0);
+            assert!(next >= previous && next <= 1.0);
+            previous = next;
+        }
+    }
+    #[test]
+    fn avatar_outer_corners_are_not_painted() {
+        let mut cv = Canvas::new(40, 40, 0x112233);
+        let r = include_bytes!("../../assets/fonts/Inter-Regular-sub.ttf");
+        let s = include_bytes!("../../assets/fonts/Inter-SemiBold-sub.ttf");
+        let mut fonts = crate::text::Fonts::new(r, s, r);
+        avatar(&mut cv, &mut fonts, 20.0, 20.0, 10.0, "Alice", false);
+        for (x,y) in [(12,12),(28,12),(12,28),(28,28)] { assert_eq!(cv.px[y*40+x], 0x112233); }
+        assert_ne!(cv.px[20*40+20], 0x112233);
     }
 }

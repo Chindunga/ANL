@@ -57,7 +57,7 @@ impl Motion {
 }
 
 /// Slower towards the end.
-fn eased(p: f32) -> f32 { let q = 1.0 - p.clamp(0.0, 1.0); 1.0 - q * q * q }
+fn eased(p: f32) -> f32 { crate::icons::settle_motion(p) }
 
 /// Where the picture of a window at `r` with `m` pixels around it is after the part `p` of its way, and how much it covers. All of
 /// it in pixels.

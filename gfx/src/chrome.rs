@@ -381,14 +381,14 @@ pub fn bar_animated(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32, net_vis
         for i in 0..crate::desktop::desks::DESKS {
             let (x, y, w, h) = bar_desk(w, batt, i);
             let (c, a) = if i == on { (b.accent, 1.0) } else { (WHITE, if used >> i & 1 != 0 { 0.62 } else { 0.22 }) };
-            cv.fill_rrect(x, y, w, h, 2.5, c, a);
+            cv.fill_rrect(x, y, w, h, 4.0, c, a);
         }
     }
     keys_signs(cv, f, bar_keys_right(w, batt, b.desks.is_some()), cy, b.keys);
     let (px, py, pw, ph) = bar_find_pill(w, batt);
     let (pa, pc) = if b.find_open { (0.30, b.accent) } else { (0.10, WHITE) };
     cv.fill_rrect(px, py, pw, ph, 11.0, pc, pa);
-    icons::magnifier(cv, px + pw * 0.5, cy, 15.0, ON_GLASS, 1.0);
+    icons::magnifier(cv, px + pw * 0.5, cy, 16.0, ON_GLASS, 1.0);
 }
 
 #[cfg(test)]
@@ -673,8 +673,8 @@ pub fn shelf_layout(of: &[ShelfItem], w: f32, h: f32) -> ShelfPlace {
 /// How an item of the shelf is drawn.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct ShelfLook {
-    /// It has a light under it.
-    pub open: bool,
+    /// Number of live windows represented by this item (minimized ones count too).
+    pub instances: usize,
     /// Its program is on its way: how bright the light is, of [`SHELF_LIGHTS`]. 0: it is not.
     pub light: u8,
     /// The button is down on it.
@@ -689,7 +689,7 @@ pub struct ShelfLook {
 pub const SHELF_LIGHTS: u8 = 8;
 
 /// `signs`: the icon of each item, and how it is drawn.
-pub fn shelf(cv: &mut Canvas, place: &ShelfPlace, signs: &[(icons::Sign, ShelfLook)], accent: Color) {
+pub fn shelf(cv: &mut Canvas, f: &mut Fonts, place: &ShelfPlace, signs: &[(icons::Sign, ShelfLook)], accent: Color) {
     let (sx, sy, sw) = (place.x, place.y, place.w);
     cv.shadow(sx, sy + 6.0, sw, SHELF_H, SHELF_R, 18.0, BLACK, 0.45);
     cv.glass(sx, sy, sw, SHELF_H, SHELF_R, 12, GLASS_TINT, 0.64);
@@ -702,8 +702,21 @@ pub fn shelf(cv: &mut Canvas, place: &ShelfPlace, signs: &[(icons::Sign, ShelfLo
         if look.lit { cv.fill_rrect(ix - d * 0.5 - 5.0, y - d * 0.5 - 5.0, d + 10.0, d + 10.0, d * 0.28 + 5.0, WHITE, 0.55); }
         sign.draw(cv, ix, y, d);
         if look.pressed { cv.fill_rrect(ix - d * 0.5, y - d * 0.5, d, d, d * 0.28, BLACK, 0.32); }
-        let light = if look.light > 0 { look.light as f32 / SHELF_LIGHTS as f32 } else if look.open { 1.0 } else { continue };
-        cv.fill_circle(ix, sy + SHELF_H - 6.5, 2.5, accent, light);
+        let count = look.instances;
+        let light = if count > 0 { 1.0 } else if look.light > 0 { look.light as f32 / SHELF_LIGHTS as f32 } else { continue };
+        let base = sy + SHELF_H - 7.0;
+        // One icon per app: up to four dots, then its exact count. Scale the
+        // dots with the slot so even a densely populated shelf remains readable.
+        if count > 4 {
+            f.draw_centered(cv, Face::Semibold, 10.0, ix, base + 3.6, &alloc::format!("{}", count), accent, light);
+        } else {
+            let n = count.max(1);
+            let step = (place.icon * 0.21).clamp(3.0, 6.0);
+            let radius = (step * 0.31).min(2.2);
+            for i in 0..n {
+                cv.fill_circle(ix + (i as f32 - (n - 1) as f32 * 0.5) * step, base, radius, accent, light);
+            }
+        }
     }
 }
 /// The middle of its icons, from its upper edge.

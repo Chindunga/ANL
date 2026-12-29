@@ -423,3 +423,197 @@ tests written/run, verification result, assumptions and remaining defects.
   floating point: alpha within 1.1 of 255, colours, weighted by what covers,
   within 2.6. The C descriptor's last field, which had to be 0, is `color` now;
   0 means the same as before.
+
+## GPT graphics and desktop integration — 2026-12-29
+
+Baseline: Claude commit `ae5f7922a59af8c2adf0d7f3cdcb851afe7036e8`
+(fast-forwarded into GPT, no history rewritten). Claude's [Host tests
+515](https://github.com/Chindunga/ANL/actions/runs/52567866047) and
+[installer build 221](https://github.com/Chindunga/ANL/actions/runs/52567866142)
+passed. [QEMU smoke 361](https://github.com/Chindunga/ANL/actions/runs/52570936186)
+had passed its image build, process, services, virgl GPU composition, Wi-Fi,
+EC and USB steps at inspection; the overall run was not finished.
+The independent backup jobs in both smoke runs failed before boot on missing
+`target/nvme-fat.img` (a clean RUN_BUILD=0 job does not run the script that
+creates that disk). The backup and picture suites now construct independent,
+fresh GPT/FAT32 test images via `make_nvme_fixture`.
+
+### Implemented and bounded
+
+- **Shader module ingestion:** `agx::spirv::Module` accepts aligned binaries
+  in either byte order, checks the SPIR-V 1.0–1.6 header, word-count framing,
+  ID-bound limits and entry-point names/interface IDs. At most 1 MiB of
+  code, 1,048,576 IDs, 128 entry points and 256 bytes per entry name.
+  It owns immutable normalized words. It is deliberately NOT a full
+  SPIR-V validator or execution environment. Unsupported execution models
+  are retained only for inspection; no Vulkan device or API is exposed.
+  A separate fuzz target exercises endian round trips and parser bounds.
+- **Rasterization:** native `PassEncoder::draw_triangle` adds solid,
+  single-sample triangle drawing for both Canvas and image targets. The
+  integer half-plane span rasterizer normalizes winding, uses pixel centres
+  and a top-left edge rule, clips to the pass, scissor and damage, and shares
+  encoded/linear-light solid pipeline blending. Coordinates are bounded and
+  degenerate geometry is a no-op. No vertex/fragment programs, depth,
+  clipping in homogeneous space, multisampling or GPU geometry path yet.
+- **GPU transport:** the existing ring-3 virtio-gpu virgl backend now requests
+  and verifies completion fences for 3D submits and transfers (also the 2D
+  upload feeding the 3D path). It checks used-ring advancement, descriptor
+  identity, response size and echoed fence before consuming replies. Invalid
+  or timed-out chains fail the driver instead of reusing in-flight DMA
+  memory; the kernel driver lifecycle handles recovery. Bounds protect the
+  one-page command stream. A QEMU assertion checks that actual completion
+  fences were verified. The driver probes at most 64 capset-info entries;
+  Venus, resource blobs and context-init are discovery only, not enabled.
+  Mirrored hotplug outputs select the composed resource when GPU composition
+  is active. Existing copy/blend boot self-tests and fallback stay in place.
+- **Desktop:** one dock item per known application package identity, with
+  one-to-four dots, then the exact number. Counts cover all live windows
+  including minimized windows and other desks; bare anonymous surfaces remain
+  separate because their titles are not safe app identities. Keyboard cycling,
+  per-window menu items, running/starting state and pinning remain available.
+  Screen-reader value includes the count when there are multiple windows.
+  Circular, name-coloured profile icons preserve the administrator badge.
+  Wi-Fi, battery, speaker, search and workspace marks use a compact original
+  rounded/filled visual language inspired by mobile status iconography.
+  Window entry and dock relocation share a finite critically damped settling
+  curve, with existing animation, reduced-motion and power gates intact.
+
+### Checkpoint verification
+
+- 443 graphics/AppKit host tests, two GPU queue protocol tests, targeted
+  Clippy, the ring-3 GPU release build and the compile-only hardened UEFI
+  kernel check passed on the pinned nightly. Host rendering previews were
+  inspected for the running-window indicators and circular profile.
+- A local AddressSanitizer SPIR-V campaign completed 2,050,706 inputs with
+  zero findings. LeakSanitizer could not run under this environment's
+  process-tracing restrictions, so leak detection was disabled on the
+  successful rerun; the GitHub campaign retains its normal sanitizer policy.
+- Full-workspace testing exposed a host fixture issue on FFmpeg 7.1:
+  the 18th VFR MP4 packet is assigned zero duration, which the checked MP4
+  sample table correctly rejects. The fixture now encodes a lookahead frame
+  50 ms after the last required frame, then remuxes exactly the first 18;
+  it preserves their intended timestamps, dimensions and tested duration.
+  No production media-validation checks were relaxed.
+- [Host checks for the graphics commit](https://github.com/Chindunga/ANL/actions/runs/52577348259),
+  [fuzzing](https://github.com/Chindunga/ANL/actions/runs/52577348165), and
+  [QEMU smoke](https://github.com/Chindunga/ANL/actions/runs/52577348122)
+  are independently tracked. QEMU uses the existing queued-run policy;
+  the newer code is not marked runtime-verified until it boots and passes.
+  Neither a virgl boot self-test nor successful SPIR-V framing certifies
+  Vulkan or physical-GPU acceleration.
+
+### Vulkan compatibility programme (acceptance gates)
+
+Full Vulkan support is an explicit goal, not the current feature level.
+Follow [the Vulkan specification](https://registry.khronos.org/vulkan/),
+[the SPIR-V specification](https://registry.khronos.org/SPIR-V/),
+[the Virtio GPU transport specification](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html),
+and [Mesa Venus requirements](https://docs.mesa3d.org/drivers/venus.html).
+No third-party code or graphics assets were imported for this checkpoint.
+Initial Vulkan target is core 1.3; then 1.4 and supported extensions, gated
+by the current version of the Khronos conformance suite, actual backend
+features, and platform-specific WSI support. Update the target after
+reviewing the current registry and toolchain, not by changing a version constant.
+
+| Stage | Deliverable | Exit evidence |
+| --- | --- | --- |
+| 1 | AGX command validation, resources, color, triangles, shader binary intake | Host tests, fuzzing, deterministic software reference |
+| 2 | Kernel-mediated GPU grants, device loss, bounded async queues, fenced transfers; virtio Venus blob/mapping and context transport | QEMU on a Venus-capable host, negative DMA tests, reset and completion tests |
+| 3 | Native Vulkan loader/ICD ABI and dispatch table; instance, physical devices, device, queues and capability enumeration | Khronos header/layout tests; no unsupported capability advertised |
+| 4 | Device memory, buffers, images, image views, samplers, descriptor sets, pipeline layouts, full SPIR-V validation/compilation | Allocation, lifetime, isolation and shader corpus tests |
+| 5 | Render/compute pipelines, command pools/buffers, indexed/instanced draw, depth/stencil, barriers, timestamps, semaphores/fences and timeline synchronization | Reference comparisons and Vulkan CTS on the implemented version |
+| 6 | Aurora WSI: surface/swapchain, images, acquire/present, resizing, multi-monitor, present timing and compositor integration | GPU screenshots, damage equivalence, resize and device-loss recovery |
+| 7 | Native hardware driver matrix (Intel/AMD first; other vendors only with supported drivers), power policy, performance and accessibility | Real hardware results and CTS; no QEMU host-software renderer counted as physical acceleration |
+| 8 | Vulkan 1.4 core and extensions supported by each backend | Version-specific CTS and documented extension coverage |
+
+Porting Venus or a Mesa backend requires a license/dependency review and an
+Aurora adaptation for memory sharing, device operations, threading and WSI.
+The existing virgl compositor cannot be relabelled as a Vulkan implementation.
+Keep software fallback stable, separate app GPU resources from privileged
+desktop resources, run shader validation in a bounded unprivileged service,
+and publish performance measurements before enabling more expensive effects.
+
+## Indexed presentation and Vulkan host integration · 2026-12-29
+
+### Native AGX
+
+The no_std library accepts indexed triangle lists. Use a buffer with
+`Usage::VERTEX` for little-endian signed 32-bit x/y pairs in target pixels,
+and one with `Usage::INDEX` for little-endian unsigned 32-bit indices.
+`PassEncoder::draw_indexed` takes a half-open range in index units, checks
+buffer identity, usage, offsets, length, triangle count and each vertex,
+then snapshots the geometry. A failed draw rolls back to the previously
+recorded commands. The existing scissor, damage and blend rules apply.
+
+`surface::Surface` owns two or three software images and an ordered queue.
+Acquisition borrows the surface exclusively. Dropping a frame cancels it.
+A successful present publishes a complete image for a read-only borrow.
+The next frame begins with cleared pixels, including outside the pass.
+The previous front survives a failed submission or resize. A resize needs
+space for both image sets until the new allocation succeeds. The surface
+uses a closed pool for solid draws. For compositing an external completed
+frame, `surface::import_frame` validates its exact byte length and uploads
+a copy to a caller-owned pool as a ShaderRead image. The caller destroys
+the image once the scene has released it.
+
+### Executable Vulkan reference
+
+The Linux host tool in `tools/agx-vulkan` uses the system loader and ICD.
+Build dependencies are C++17, Vulkan 1.4 headers, glslang, SPIRV-Tools,
+vulkaninfo, Khronos validation layers, Rust and a headless-capable ICD.
+Run from the repository root with the repository CI toolchain.
+
+```sh
+bash scripts/test-agx-vulkan.sh 1.3 cpu
+bash scripts/test-agx-vulkan.sh 1.4 cpu
+```
+
+To select hardware, use `intel` or `amd` in place of `cpu` with the relevant
+ICD visible to the loader. The selection requires the requested vendor and
+an integrated or discrete GPU, a graphics/compute/present queue, dynamic
+rendering, maintenance4 and headless swapchain support with readback.
+Version 1.4 also requires maintenance5 and binds the precise 24-byte index
+range with vkCmdBindIndexBuffer2. The 1.3 run uses vkCmdBindIndexBuffer.
+The explicit hardware modes fail when only a CPU device is present.
+
+The test compiles three local GLSL stages, validates their SPIR-V against
+the shared 1.3 environment, rejects a truncated module, and checks the entry
+points through AGX. A compute dispatch writes four colors to a device-local
+RGBA8 storage image. A barrier makes them visible to a fragment sampler.
+The graphics pipeline draws two indexed triangles on an acquired headless
+swapchain image. Semaphore waits, a submission fence and transfer-to-host
+visibility precede readback inspection. The tool presents at 64×64 and
+recreates the swapchain at 96×64. It compares every pixel with independent
+AGX scissored solid fills, then imports the result through the AGX scene
+compositor for a second comparison. Only trusted build artifacts are used.
+Logs and readbacks are under `target/agx-vulkan/`.
+
+Local verification used Mesa llvmpipe 25.0.7 on the CPU. Both profiles
+matched all 10,240 pixels each, with no reported validation errors.
+A changed reference pixel and a bad index were rejected. All 446 graphics
+and AppKit tests passed, including 51 AGX tests. The parent revision's
+[QEMU GPU suite](https://github.com/Chindunga/ANL/actions/runs/52579842888)
+passed with the virtio completion checks. That result covers virgl only.
+
+### CTS and remaining integration
+
+With a built [Khronos Vulkan CTS](https://github.com/KhronosGroup/VK-GL-CTS/tree/main/external/vulkancts)
+and its matching runtime data, run the following commands.
+
+```sh
+python3 tools/agx-vulkan/cts.py 1.3 /path/to/deqp-vk
+python3 tools/agx-vulkan/cts.py 1.4 /path/to/deqp-vk
+```
+
+These select six API smoke cases and two additional maintenance5 cases
+for the 1.4 selection. The flag selects cases only. The installed device
+determines the actual API level. Use `--device` for a one-based CTS index.
+The QPA reader rejects missing, duplicate, skipped or failed results.
+Only the selection names and report parser were checked locally because
+the CTS binary was unavailable. Full mustpass testing remains open.
+
+The software surface and indexed encoder run in the portable AGX library.
+The Linux loader, host shader tools, headless WSI and test file exchange
+are outside AuroraOS. Native driver dispatch, protected GPU memory sharing,
+asynchronous device recovery, live desktop presentation, Intel/AMD device
+drivers, physical measurements and full Vulkan conformance remain open.

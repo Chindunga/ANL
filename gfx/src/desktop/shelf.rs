@@ -48,7 +48,7 @@ pub(super) struct Drawn { pub place: ShelfPlace, pub look: [ShelfLook; SHELF_MOS
 impl Drawn {
     /// `signs` as [`Desktop::shelf_signs`] has them, and the icons of what is gone; `w`: how wide the screen is.
     pub(super) fn draw(&self, cv: &mut Canvas, f: &mut Fonts, signs: &(Vec<(Sign, ShelfLook)>, Vec<Sign>), accent: Color, w: f32) {
-        chrome::shelf(cv, &self.place, &signs.0, accent);
+        chrome::shelf(cv, f, &self.place, &signs.0, accent);
         for (&(_, x, y, side), sign) in self.gone.iter().zip(&signs.1) { if side >= 1.0 { sign.draw(cv, x, y, side); } }
         let Some((x, keys, name)) = &self.name else { return };
         let (y, face) = (self.place.y, crate::text::Face::Semibold);
@@ -154,13 +154,16 @@ impl Desktop {
     pub(super) fn windows_of(&self, it: ShelfItem) -> Vec<App> {
         App::ALL.into_iter().filter(|&a| self.idx(a).is_some()).chain(self.clients.iter().map(|c| App::Client(c.slot))).filter(|&a| self.item_of(a) == it).collect()
     }
-    fn is_open(&self, it: ShelfItem) -> bool {
+    /// Count live windows by app identity, including minimized and other-desktop windows.
+    /// A bare, unidentified surface is deliberately not grouped by its mutable title.
+    fn window_count(&self, it: ShelfItem) -> usize {
         match it {
-            ShelfItem::Find => self.find_open,
-            ShelfItem::Public => self.idx(App::Files).is_some() && self.files.path.starts_with(PUBLIC),
-            it => self.wins.iter().any(|w| self.item_of(w.app) == it),
+            ShelfItem::Find => usize::from(self.find_open),
+            ShelfItem::Public => usize::from(self.idx(App::Files).is_some() && self.files.path.starts_with(PUBLIC)),
+            it => self.wins.iter().filter(|w| self.item_of(w.app) == it).count(),
         }
     }
+    fn is_open(&self, it: ShelfItem) -> bool { self.window_count(it) != 0 }
     pub(super) fn shelf_place(&self) -> ShelfPlace {
         let (mut all, mut n) = ([ShelfItem::Public; SHELF_MOST], 0);
         let mut add = |it: ShelfItem| if n < SHELF_MOST - 1 && !all[..n].contains(&it) { all[n] = it; n += 1; };
@@ -181,7 +184,7 @@ impl Desktop {
         let mut look = [ShelfLook::default(); SHELF_MOST];
         let held = self.shelf.held.as_ref().map(|h| (h.it, h.moved));
         for ((o, off), &(it, _)) in look.iter_mut().zip(off).zip(to.items()) {
-            *o = ShelfLook { open: self.is_open(it), light: self.shelf_light(it), pressed: held == Some((it, false)), away: held == Some((it, true)), lit: self.shelf.lit == Some(it),
+            *o = ShelfLook { instances: self.window_count(it), light: self.shelf_light(it), pressed: held == Some((it, false)), away: held == Some((it, true)), lit: self.shelf.lit == Some(it),
                 dx: off.dx, dy: off.dy, less: 1.0 - off.size };
         }
         // (Under a pointer that rests there may be another one by now than when it came.)
@@ -412,7 +415,12 @@ impl Desktop {
         all.iter().enumerate().fold(Node::new(Role::Toolbar, crate::theme::tr("Shelf"), r), |shelf, (i, &(it, x))| {
             let b = Rect::new(x - side * 0.5, r.y + SHELF_MID - side * 0.5, side, side);
             let states = if self.shelf_focus == Some(it) { FOCUSED } else { 0 } | if matches!(it, ShelfItem::Window(_)) { OWN_NAME } else { 0 };
-            shelf.child(Node::new(Role::Button, self.shelf_name(it), b).pos(i, all.len()).states(states).value(if now.look[i].light > 0 { crate::theme::tr("starting") } else if now.look[i].open { crate::theme::tr("running") } else { "" }))
+            let count = now.look[i].instances;
+            let value = if count > 1 { format!("{}: {}", crate::theme::tr("running"), count) }
+                else if count == 1 { String::from(crate::theme::tr("running")) }
+                else if now.look[i].light > 0 { String::from(crate::theme::tr("starting")) }
+                else { String::new() };
+            shelf.child(Node::new(Role::Button, self.shelf_name(it), b).pos(i, all.len()).states(states).value(value))
         })
     }
 }

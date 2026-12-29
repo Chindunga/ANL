@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import struct
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -18,11 +19,11 @@ def load_helpers():
     tree = ast.parse(path.read_text(), filename=str(path))
     names = {
         "sh", "fixture_sh", "make_boot8_disks", "check_boot8_disks",
-        "exfat_listing", "wav_samples", "decoded_audio_reference",
+        "exfat_listing", "wav_samples", "decoded_audio_reference", "make_nvme_fixture",
     }
     defs = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
     assert {n.name for n in defs} == names
-    env = dict(os=os, re=re, subprocess=subprocess, failures=[],
+    env = dict(os=os, re=re, subprocess=subprocess, tempfile=tempfile, failures=[],
                require_fixture_tools=lambda _: None, FILESYSTEM_HOST_TOOLS={},
                EXT4="target/linux-ext4.img", NTFS="target/windows-ntfs.img",
                EXFAT="target/usb-exfat.img", ISO="target/hotplug.iso")
@@ -56,6 +57,23 @@ class HostFixtureTests(unittest.TestCase):
             path = Path(t) / "audio.wav"
             path.write_bytes(data)
             return self.env["wav_samples"](path, channels, allow_open_size=open_size)
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("sfdisk", "mkfs.fat", "mmd", "mcopy", "mdir")), "NVMe fixture tools are not installed")
+    def test_independent_nvme_fixture(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = str(Path(temp) / "fresh.img")
+            make = self.env["make_nvme_fixture"]
+            make(path)
+            self.assertEqual(Path(path).stat().st_size, 64 * 1024 * 1024)
+            out = subprocess.run(["mdir", "-i", path + "@@1M", "::/"], check=True, capture_output=True,
+                                 text=True, env=dict(os.environ, MTOOLS_SKIP_CHECK="1")).stdout
+            self.assertIn("AURORA-DATA", out)
+            self.assertIn("Projects", out)
+            # A replacement also starts from a fresh disk, even if an earlier
+            # suite left a truncated or otherwise damaged image.
+            Path(path).write_bytes(b"bad image")
+            make(path)
+            self.assertEqual(Path(path).stat().st_size, 64 * 1024 * 1024)
 
     def test_valid_pcm16_formats(self):
         self.assertEqual(self.read_wav(wave()), ((1, 2, 48000, 192000), (1, 2)))

@@ -1,7 +1,6 @@
-# Handover to the team
+# Handover notes
 
-Written 2026-12-29, when development by Claude on the branch `claude` paused. It says where the work stopped, where it was
-going and what to be careful with, so that work can go on in the same direction without two people changing the same thing.
+Kept up to date with the work, so that somebody else can take over at any time without two people changing the same thing.
 What the system is and how it is built is in [ARCHITECTURE-MAP.md](ARCHITECTURE-MAP.md) and
 [CONTRIBUTING.md](../CONTRIBUTING.md); this file does not repeat it.
 
@@ -9,8 +8,8 @@ What the system is and how it is built is in [ARCHITECTURE-MAP.md](ARCHITECTURE-
 
 | Branch | What it holds |
 |---|---|
-| `claude` | All current work. It contains `GPT` (merged at a58b099) and the backports that were made on `claude` by hand. Start here. |
-| `GPT` | Finished: everything in it is in `claude`. Do not develop on it any more, or it has to be merged again. |
+| `claude` | **All work goes on here** (decided by the owner of the project on 2026-12-29). It contains `GPT` up to 7015830. |
+| `GPT` | What was begun there (AGX, Vulkan, icons, the desktop's polish) goes on in `claude`. Commits that still land there have to be merged again, so please do not begin anything new on it. |
 | `main` | Older. Its commits are all merged into `claude`, so it can be moved to `claude` without conflicts. That is done only when the owner of the project says so. |
 
 Four old branches are neither merged nor in use: `security/dma-fortification-2026-12-20`, and those with `-clean`, `-review` and
@@ -19,9 +18,18 @@ Four old branches are neither merged nor in use: `security/dma-fortification-202
 
 The history was merged, never rewritten: please merge too, and do not force-push `claude`.
 
-## Where it stopped
+## The last pieces of work
 
-The last piece of work was item P5 of [GPT-DEVELOPMENT-ROADMAP.md](GPT-DEVELOPMENT-ROADMAP.md), "review sign-in paths and
+| Revision | Area | What to look at |
+| --- | --- | --- |
+| `e07acf3` | AGX and shell (GPT) | Checked SPIR-V framing, solid triangles, virtio fences and capset discovery, shelf counts, icons, motion |
+| `14b1ffc` | Media tests (GPT) | The clip with uneven frame times keeps all 18 samples and its 1.15 s with every FFmpeg |
+| `53bfb85` | AGX and Vulkan on the host (GPT) | Indexed draws, `agx::surface`, resize and import, the Vulkan reference renderer, its workflow and the CTS report reader |
+| `99e9bed`, `3fa54d3`, `7199fbc` | Sessions (claude) | See "Sessions at the screen" below |
+
+## Sessions at the screen (finished)
+
+This was item P5 of [GPT-DEVELOPMENT-ROADMAP.md](GPT-DEVELOPMENT-ROADMAP.md), "review sign-in paths and
 session handover": nothing of one person may reach the next one at the same computer. That review is finished:
 
 - Sign Out (`leave`, and in the Go menu), and a fifth session that ends the oldest one after a warning.
@@ -33,30 +41,132 @@ session handover": nothing of one person may reach the next one at the same comp
 
 How it works is in [KERNEL.md](KERNEL.md), "Sessions at the screen". The QEMU suite is `sessions`.
 
-### What was tested, and what was not
+## How the graphics code runs today
 
-| What | State |
-|---|---|
-| Host tests (debug, as CI runs them) of `aush`, `gfx`, `archive-logic`; Clippy for the kernel, `desktopd`, `aush`; `doc-check`, `lock-check` | pass |
-| QEMU `sessions` | the security fix and Sign Out pass; the last step (`become` there and back) was corrected after that run and has to be run again |
-| QEMU, all other suites | passed on earlier commits of 2026-12-29, not yet on this one. Run first: `backup uaccess process services volume apps task-manager accessibility display`, then `main` |
-| CI | ae5f792: host tests, installer and fuzzing pass; the QEMU overflow job `backup` failed because it had no data disk, which is corrected here |
+- Native software rendering lives in `gfx/src/agx.rs` and `gfx/src/agx/`.
+  `buffers.rs` validates pool-scoped handles, usage, byte ranges and triangle
+  lists. `triangles.rs` applies the top-left rule. `surface.rs` owns two or
+  three images, leaves the front intact on errors and charges old plus new
+  allocations on resize. A dropped frame cancels presentation. Keep frame
+  lifetimes per session and release imported images once no scene refers to them.
+- The desktop uses the existing compositor and software fallback. The
+  virtio driver in `userland/src/bin/virtio-gpu.rs` submits virgl copy and
+  blend operations, checks DMA completions and exits on bad replies. Its
+  queue helpers are tested independently. Venus discovery does not enable
+  resource blobs, context initialization or Vulkan. The Intel Haswell probe
+  is limited to supported diagnostics. No native AMD or Intel rendering was verified.
+- The Linux test in `tools/agx-vulkan/` uses an installed Vulkan ICD.
+  GLSL is compiled and validated on the host. The compute shader generates
+  an RGBA8 texture, the fragment shader samples it and the vertex shader
+  transforms the indexed quad. The renderer checks every pixel against
+  AGX at two sizes and sends a readback through the AGX scene compositor.
+  File exchange is for trusted test artifacts only. The shader parser in
+  `spirv.rs` checks framing and metadata only. Keep app-provided shaders
+  away from privileged execution until validation and isolation are complete.
+- The dock groups windows with known identities across desktops, including
+  minimized windows. One to four dots become a numeric count above four.
+  Anonymous surfaces remain separate. Inspect `desktop/shelf.rs`, `chrome.rs`,
+  `icons.rs` and `volume.rs` under `gfx/src/`. The account icon is circular.
+  The status artwork is original. Preserve reduced-motion and power gates.
+- Session changes are in `gfx/src/desktop/aside.rs`, `kernel/src/calls.rs`,
+  `kernel/src/console.rs` and `aush/src/filework.rs`. Regression tests must
+  check that parked windows, selection, counts, previews and user data
+  are absent from the next user's desktop. Run sessions in QEMU after
+  changes to focus or identity. Keep authorization dialogs immediate.
 
-## Where it was going
+## Reproduce and verify
 
-In this order. Each line is a piece that can be taken by one person.
+Use the pinned Rust nightly, rust-src and Clippy. A clean source checkout
+is sufficient. The compile-only kernel workflow uses empty payload files
+and a placeholder public key. Never ship an image made from these files.
+Build signed media with the actual build scripts in a separate clean tree.
 
-1. **CI for what CI does not run.** `display`, `accessibility`, `sessions` and the full `main` suite run only by hand. An image
-   with `OVERFLOW_CHECKS=1 TEST_SERIAL=1` should pass `backup screens accessibility display sessions` first; then add the last
-   three to the matrix in `.github/workflows/qemu-smoke.yml` (`backup` and `screens` are in it already).
-2. **Rest of P4 (desktop):** text and glyphs drawn through AGX, springs for the menus and the control centre, a set of
-   screenshots at several sizes, light, dark and high contrast. Files: `gfx/src/desktop/{motion,fade,shelfslide}.rs`,
-   `gfx/src/agx/`.
-3. **Rest of P5:** the design for files on foreign disks that are reached by two names, or replaced while open, before they are
-   written back from mapped memory; hostile drivers and running out of memory in more places; drawing less when idle.
-4. **P1, P2, P3 and P6** (vertex input, shaders, a real GPU, a C interface). P1 waits for a pipeline that reads vertices. None of
-   P2 or P3 is begun.
-5. Open items of [GAPS.md](GAPS.md) and [ROADMAP.md](ROADMAP.md). Those left in ROADMAP.md mostly need real hardware.
+```sh
+export RUSTUP_TOOLCHAIN=nightly-2026-12-20
+cargo test --locked -p aurora-gfx -p appkit -p aush
+cargo test --locked --no-fail-fast
+cargo check --release --locked -p aurora-gfx --target x86_64-unknown-none
+rustc --edition=2021 --test userland/src/bin/virtio-gpu/queue.rs -o /tmp/agx-queue-tests
+/tmp/agx-queue-tests
+python3 -B scripts/test-qemu-host-fixtures.py
+python3 scripts/doc-check.py
+python3 scripts/lock-check.py
+python3 -B tools/agx-vulkan/test_cts.py
+bash scripts/test-agx-vulkan.sh 1.3 cpu
+bash scripts/test-agx-vulkan.sh 1.4 cpu
+```
+
+See [AGX.md](AGX.md) for adapter selection, dependencies, byte layouts,
+test outputs, current scope and CTS commands. The host job uses Debian
+trixie, Mesa lavapipe, Vulkan 1.4 headers, glslang, SPIRV-Tools and validation
+layers. The runner needs headless WSI and a presentable UNORM format with
+readback. It records validation logs and pixels in `target/agx-vulkan/`.
+Do not treat CPU rendering, virgl or a passing parser test as physical GPU
+evidence. A hardware run must identify the actual device, driver, queue and
+ICD, reproduce the pixel checks and retain timing and recovery evidence.
+
+## Evidence
+
+Of the graphics work, on `GPT` before it was merged:
+
+- [GitHub Vulkan integration on 53bfb85](https://github.com/Chindunga/ANL/actions/runs/52585678676)
+  passed, including shader compilation, validation, compute, draw, presentation
+  and compositor comparison. Locally 446 graphics/AppKit tests passed, including
+  51 AGX tests. Bare-metal library compilation and targeted Clippy passed.
+  Three local repetitions per API profile matched all 12 frames. Deliberate
+  pixel and index corruption failed as expected. Intel and AMD selectors
+  refused the CPU device. No physical GPU was exposed here.
+- [QEMU on 14b1ffc](https://github.com/Chindunga/ANL/actions/runs/52579842888)
+  passed the GPU-composition step and the standalone backup job. Check the
+  full workflow and each newer SHA independently. A pending smoke run may
+  be replaced by a newer push. Preserve any running job and avoid empty
+  commits to trigger repeated verification.
+- The earlier local workspace run passed 1,365 tests. Four OpenSSL tests
+  could not create a Unix socket in the sandbox. The corresponding GitHub
+  host run passed. The local NVMe fixture test needs sfdisk, mkfs.fat and
+  mtools. The earlier SPIR-V sanitizer rerun processed 2,050,706 inputs
+  with leak detection disabled due to restricted process tracing.
+- No full Khronos CTS campaign has been run. The selector contains six
+  shared cases and two maintenance5 cases. Report tests only validate
+  handling of missing, failed or duplicated cases. A real deqp-vk build
+  with matching data is required to obtain a CTS result.
+
+Of `claude`: the QEMU suites `sessions backup uaccess process services volume apps task-manager accessibility` passed on 13818a6
+(before `GPT` was merged), and in CI the host tests, the installer image, the fuzzing and all eleven overflow-check jobs.
+[FLAKY-TESTS.md](FLAKY-TESTS.md) has what failed once and passed again. `display`, `accessibility`, `sessions` and `main` run only
+by hand, not in CI.
+
+## Where it is going
+
+Graphics, in the order in which one thing needs the other:
+
+1. Finish typed viewport, additional vertex formats, resource binding and
+   pipeline compatibility checks. Exercise low-memory rollback, full and
+   partial redraw equivalence, stale frames, alpha and color conversion.
+2. Define the native device boundary and reviewed API dispatch. Keep GPU
+   grants, quotas, mapping revocation and reset handling per client. Review
+   Mesa/Venus licenses, shared memory and threading requirements before
+   choosing a port. Implement device-loss and queue recovery tests first.
+3. Connect native surfaces to the desktop through a lifecycle-aware IPC
+   protocol. Test resizing, rotation, hotplug, suspend and protected screens.
+   Preserve fallback when the backend or device is unavailable.
+4. Validate actual Intel and AMD machines separately. Record PCI identity,
+   driver version, output comparison, frame times, memory and power. Run
+   version-specific Khronos mustpass suites before advertising conformance.
+5. Continue shell work on glyph rendering, panel motion and accessible
+   screenshot regressions. Track SDK compatibility and outstanding system
+   work in [GPT-DEVELOPMENT-ROADMAP.md](GPT-DEVELOPMENT-ROADMAP.md),
+   [GAPS.md](GAPS.md) and [ROADMAP.md](ROADMAP.md).
+
+Besides that:
+
+- **CI for what CI does not run.** An image with `OVERFLOW_CHECKS=1 TEST_SERIAL=1` should pass
+  `backup screens accessibility display sessions` first; then add the last three to the matrix in
+  `.github/workflows/qemu-smoke.yml` (`backup` and `screens` are in it already).
+- **Rest of P5** of the roadmap: the design for files on foreign disks that are reached by two names, or replaced while open,
+  before they are written back from mapped memory; hostile drivers and running out of memory in more places; drawing less when
+  idle.
+- Open items of [GAPS.md](GAPS.md) and [ROADMAP.md](ROADMAP.md). Those left in ROADMAP.md mostly need real hardware.
 
 Small things that are known and not done:
 

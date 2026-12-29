@@ -15,9 +15,11 @@
 //! as before.
 #![no_std]
 #![no_main]
-use aurora_userland::drv::{self, rd16, rd32, rd8, wr16, wr32, wr64, wr8, Damage};
+use aurora_userland::drv::{self, rd16, rd32, rd64, rd8, wr16, wr32, wr64, wr8, Damage};
 use aurora_userland::*;
 entry!(main);
+#[path = "virtio-gpu/queue.rs"]
+mod queue;
 
 // virtio PCI capability types and device status bits.
 /// How often the displays are looked at (hot plug), in ms.
@@ -36,9 +38,11 @@ const SET_SCANOUT: u32 = 0x0103;
 const RESOURCE_FLUSH: u32 = 0x0104;
 const TRANSFER_TO_HOST_2D: u32 = 0x0105;
 const RESOURCE_ATTACH_BACKING: u32 = 0x0106;
+const GET_CAPSET_INFO: u32 = 0x0108;
 const GET_EDID: u32 = 0x010A;
 const OK_NODATA: u32 = 0x1100;
 const OK_DISPLAY_INFO: u32 = 0x1101;
+const OK_CAPSET_INFO: u32 = 0x1102;
 const OK_EDID: u32 = 0x1104;
 /// The device says what the monitors say about themselves.
 const F_EDID: u32 = 2;
@@ -46,6 +50,11 @@ const B8G8R8X8_UNORM: u32 = 2;
 const RESOURCE: u32 = 1;
 // 3D (virgl): the context commands, the device feature and the resources the GPU composes.
 const F_VIRGL: u32 = 1;
+// Discovery only: do not negotiate these bits without a blob/context backend.
+const F_RESOURCE_BLOB: u32 = 1 << 3;
+const F_CONTEXT_INIT: u32 = 1 << 4;
+// Venus capset ID is from the virtio-gpu UAPI registry.
+const CAPSET_VENUS: u32 = 4;
 const CTX_CREATE: u32 = 0x0200;
 const CTX_ATTACH_RESOURCE: u32 = 0x0202;
 const RESOURCE_CREATE_3D: u32 = 0x0204;
@@ -124,6 +133,8 @@ struct Gpu {
     common: u64, notify: u64,
     desc: u64, avail: u64, used: u64, qphys: u64, size: u16, next: u16, seen: u16,
     req: u64, req_phys: u64, resp: u64, resp_phys: u64,
+    /// A fence ID is never reused until a complete virtio device reset.
+    fence: u64,
     screen: u64, w: u32, h: u32,
     /// Pixels from one screen-buffer row to the next; resource 1 is this wide, and scanout 0 shows its left
     /// `w` columns.
@@ -146,6 +157,7 @@ struct Gpu {
     /// The device offers 3D, and the GPU composes the screen (the self-test passed).
     virgl: bool,
     edid: bool,
+    offered: u32,
     gpu: bool,
     /// DMA memory for the self-test layers (9 pages), and frames the GPU composed.
     test: (u64, u64),
@@ -209,6 +221,7 @@ impl Gpu {
         self.set_status(ACK | DRIVER);
         wr32(c, 0);
         let has = rd32(c + 4);
+        self.offered = has;
         (self.virgl, self.edid) = (has & F_VIRGL != 0, has & F_EDID != 0);
         wr32(c, 1);
         if rd32(c + 4) & 1 == 0 { return Err("not a virtio 1.0 device (no VERSION_1)"); }
@@ -218,7 +231,7 @@ impl Gpu {
         if self.status() & FEATURES_OK == 0 { return Err("device refused the features"); }
         wr16(c + 0x16, 0);
         let max = rd16(c + 0x18);
-        if max == 0 { return Err("no control queue"); }
+        if max < 2 { return Err("control queue has fewer than two descriptors"); }
         self.size = max.min(QSIZE);
         wr16(c + 0x18, self.size);
         wr16(c + 0x1A, 0xFFFF);
@@ -231,17 +244,31 @@ impl Gpu {
         self.notify += off * mul as u64;
         wr16(c + 0x1C, 1);
         wr16(self.avail, 1); // no interrupts: we poll the used ring
-        self.next = 0; self.seen = 0;
+        self.next = 0; self.seen = 0; self.fence = 0;
         self.set_status(ACK | DRIVER | FEATURES_OK | DRIVER_OK);
         Ok(())
     }
 
     /// Sends the request in `req` and waits for the response in `resp`.
     fn cmd(&mut self, len: u32, resp_len: u32) -> u32 {
+        if !queue::valid_lengths(len, resp_len) { exit(fail("GPU request exceeds its DMA page")); }
+        // Device acceptance is not completion for 3D commands. Fence every
+        // transfer/draw before touching backing memory, reusing resources or
+        // presenting a result. A 2D transfer feeding 3D also needs completion.
+        let fenced = matches!(rd32(self.req), TRANSFER_TO_HOST_3D | TRANSFER_FROM_HOST_3D | SUBMIT_3D)
+            || self.gpu && rd32(self.req) == TRANSFER_TO_HOST_2D;
+        let expected = if fenced {
+            self.fence = self.fence.checked_add(1).unwrap_or_else(|| exit(fail("GPU fence space exhausted")));
+            wr32(self.req + 4, queue::FENCE);
+            wr64(self.req + 8, self.fence);
+            Some(self.fence)
+        } else { None };
         let d = self.desc;
         wr64(d, self.req_phys); wr32(d + 8, len); wr16(d + 12, 1); wr16(d + 14, 1);
         wr64(d + 16, self.resp_phys); wr32(d + 24, resp_len); wr16(d + 28, 2); wr16(d + 30, 0);
-        wr32(self.resp, 0);
+        // Clear the full response so an incomplete device reply cannot
+        // inherit a successful header or fence from the previous command.
+        unsafe { core::ptr::write_bytes(self.resp as *mut u8, 0, resp_len as usize); }
         wr16(self.avail + 4 + 2 * (self.next % self.size) as u64, 0);
         self.next = self.next.wrapping_add(1);
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -253,11 +280,27 @@ impl Gpu {
         while rd16(self.used + 2) == self.seen {
             spins += 1;
             if spins % 256 == 0 { yield_now(); }
-            if uptime_ms() > t0 + 2000 { return 0; }
+            if uptime_ms().saturating_sub(t0) > 2000 {
+                // Do not let any caller reuse a descriptor/page still owned
+                // by the device. Exit; the kernel's driver recovery owns reset.
+                exit(fail("GPU control queue timed out"));
+            }
             core::hint::spin_loop();
         }
+        // Observe the DMA writes after the used index, then validate the
+        // chain ID, length and response before consuming any GPU payload.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        let at = self.used + 4 + 8 * (self.seen % self.size) as u64;
+        let written = rd32(at + 4);
+        if !queue::valid_used(self.seen, rd16(self.used + 2), rd32(at), written, resp_len) {
+            exit(fail("malformed GPU used-ring completion"));
+        }
+        let ty = rd32(self.resp);
+        if !queue::valid_response(ty, written, resp_len, rd32(self.resp + 4), rd64(self.resp + 8), expected) {
+            exit(fail("malformed GPU response or incorrect completion fence"));
+        }
         self.seen = self.seen.wrapping_add(1);
-        rd32(self.resp)
+        ty
     }
 
     fn hdr(&self, ty: u32) {
@@ -267,6 +310,32 @@ impl Gpu {
     fn put(&self, at: u64, v: u32) { wr32(self.req + at, v) }
 
     fn rect(&self, at: u64, x: u32, y: u32, w: u32, h: u32) { self.put(at, x); self.put(at + 4, y); self.put(at + 8, w); self.put(at + 12, h); }
+
+    /// Discover transport capabilities without creating a Vulkan context or
+    /// enabling any feature that is not yet implemented. The host controls
+    /// the number of capsets; cap the queries and never allocate from its size.
+    fn probe_capsets(&mut self) {
+        if !self.virgl || self.device == 0 { return; }
+        let count = rd32(self.device + 12).min(64);
+        let mut venus = false;
+        for i in 0..count {
+            self.hdr(GET_CAPSET_INFO);
+            self.put(24, i);
+            if self.cmd(32, 40) != OK_CAPSET_INFO { continue; }
+            let (id, version, bytes) = (rd32(self.resp + 24), rd32(self.resp + 28), rd32(self.resp + 32));
+            if id == 0 || bytes == 0 { continue; }
+            let mut l = Line::new();
+            l.s("[ ok ] virtio-gpu: capset ").u(id as u64).s(" max version ").u(version as u64).s(", bytes ").u(bytes as u64);
+            if id == CAPSET_VENUS { venus = true; l.s(" (Venus transport offered; not enabled)"); }
+            l.say();
+        }
+        if venus {
+            Line::new().s("[ info ] virtio-gpu: Venus transport: resource blobs ")
+                .s(if self.offered & F_RESOURCE_BLOB != 0 { "offered" } else { "missing" })
+                .s(", context initialization ").s(if self.offered & F_CONTEXT_INIT != 0 { "offered" } else { "missing" })
+                .s("; Vulkan execution is not implemented").say();
+        }
+    }
 
     /// Display 0's preferred size, if the host reports one.
     fn display_info(&mut self) -> Option<(u32, u32, bool)> {
@@ -342,7 +411,7 @@ impl Gpu {
     fn set_output(&mut self, i: u32, show: bool, hw: u32, hh: u32) -> (u32, u32) {
         let (w, h) = if !show { (0, 0) } else if hw > 0 && hh > 0 { (hw.min(self.w), hh.min(self.h)) } else { (self.w, self.h) };
         self.hdr(SET_SCANOUT);
-        self.rect(24, 0, 0, w, h); self.put(40, i); self.put(44, if show { RESOURCE } else { 0 });
+        self.rect(24, 0, 0, w, h); self.put(40, i); self.put(44, if show { self.shown() } else { 0 });
         let _ = self.cmd(48, 24);
         (w, h)
     }
@@ -505,6 +574,7 @@ impl Gpu {
 
     /// Runs virgl commands in our context. The device reports no errors for them: the self-test is the check.
     fn submit(&mut self, cmds: &[[u32; 14]]) -> bool {
+        if cmds.len() > (queue::PAGE as usize - 32) / (14 * 4) { return false; }
         self.hdr3d(SUBMIT_3D);
         let mut at = 32u64;
         for c in cmds { for v in c { wr32(self.req + at, *v); at += 4; } }
@@ -514,7 +584,11 @@ impl Gpu {
 
     // A virgl command stream built in the request page, after the SUBMIT_3D header.
     fn cs_begin(&mut self) { self.hdr3d(SUBMIT_3D); self.cs = 32; }
-    fn w(&mut self, v: u32) { wr32(self.req + self.cs, v); self.cs += 4; }
+    fn w(&mut self, v: u32) {
+        if self.cs > queue::PAGE as u64 - 4 { exit(fail("GPU command stream exceeds its DMA page")); }
+        wr32(self.req + self.cs, v);
+        self.cs += 4;
+    }
     fn wf(&mut self, v: f32) { self.w(v.to_bits()) }
     fn cs_end(&mut self) -> bool {
         let n = self.cs;
@@ -808,9 +882,12 @@ fn copy_region(dst: u32, dst_h: u32, dx: u32, dy: u32, src: u32, src_h: u32, sx:
 fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'static str> {
     g.notify = notify0;
     let t0 = uptime_ms();
-    g.setup(mul)?;
-    let shown = g.display_info();
     g.gpu = false;
+    g.blend = false;
+    g.layered = false;
+    g.setup(mul)?;
+    g.probe_capsets();
+    let shown = g.display_info();
     g.scanout()?;
     // GPU composition where the device has 3D; the scanouts then show the composed screen.
     let composed = match g.compose_setup() {
@@ -852,6 +929,7 @@ fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'st
         if g.blend { l.s("; GPU blending (shaders, premultiplied alpha) passed its self-test against the software blend"); }
         if g.layered { l.s("; GPU layers: a dragged window is blended over the screen"); }
         l.s("; set up in ").u(ms).s(" ms").say();
+        Line::new().s("[ ok ] virtio-gpu: validated ").u(g.fence).s(" GPU completion fences").say();
     }
     if first {
         // Monitors connected at start-up: devd decides them as it does monitors plugged in later (they are
@@ -882,9 +960,9 @@ fn main() -> i32 {
     Line::new().s("[ ok ] virtio-gpu: pid ").u(pid()).s(", device bus ").u(dev.bus as u64).s(" slot ").u(dev.dev as u64).s(" fn ").u(dev.func as u64)
         .s(", virtio 1.0 capabilities in ").u(nbars).s(" BAR(s), control queue polled, cpu").u(cpu()).say();
     let mut g = Gpu { common, notify, desc: qva, avail: qva + 4096, used: qva + 8192, qphys, size: QSIZE, next: 0, seen: 0,
-        req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, screen, w, h, stride, device, mirrors: 0,
+        req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, fence: 0, screen, w, h, stride, device, mirrors: 0,
         on: 0, pending: 0, modes: [(0, 0); 16], ext: 0, ext_x: [0; 16], dark: 0,
-        virgl: false, edid: false, gpu: false, test: drv::dma(9).unwrap_or((0, 0)), composed: 0, cs: 0, blend: false,
+        virgl: false, edid: false, offered: 0, gpu: false, test: drv::dma(9).unwrap_or((0, 0)), composed: 0, cs: 0, blend: false,
         glass: drv::dma(4).unwrap_or((0, 0)), layer: (0, 0), layered: false, layer_pix: 0, layer_blends: 0 };
     if let Err(e) = bring_up(&mut g, notify, mul, true) { return fail(e); }
     let (mut updates, mut pixels) = (0u64, 0u64);

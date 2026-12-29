@@ -40,7 +40,7 @@ physical and independent security validation explicitly recorded.
   sampling, opt-in sRGB linear-light texture composition.
 - [ ] (Scissor and its empty regions done, see AGX.md; viewport waits for vertex input.) Add explicit per-draw scissor, viewport and load/store semantics where
   justified; keep damage clips intact and define empty-region behavior.
-- [ ] (Done but for vertex and index types, which wait for a pipeline that reads them.) Add buffer resources with usage flags, checked ranges and alignment,
+- [ ] (Indexed i32x2 vertices and u32 triangle lists now work. Other input formats remain open.) Add buffer resources with usage flags, checked ranges and alignment,
   map/unmap lifetimes, budget enforcement, typed vertex/index descriptions.
 - [ ] Define render/compute/transfer usage, access and ownership model; no
   unsupported capability may be advertised. Avoid public bypasses.
@@ -60,6 +60,10 @@ mutation on rejected submissions.
 
 ## P2 — Programmable pipeline and shader toolchain
 
+The Linux Vulkan reference now compiles and validates vertex, fragment and
+compute shaders. A compute-generated texture is sampled by an indexed quad.
+See [AGX.md](AGX.md) for the supported subset and native deployment limits.
+
 - [ ] Define immutable pipeline layouts, bind groups/descriptors, shader stages,
   push constants, vertex input, rasterization, depth/stencil and blend state.
 - [ ] Integrate pinned Slang compiler in host build tools, emitting SPIR-V;
@@ -78,6 +82,11 @@ Gate: validated real shader execution, known output tests and honest capability
 advertising. Do not build a fake shader API that returns success without execution.
 
 ## P3 — Real GPU backend and asynchronous device execution
+
+The host integration exercises loader and queue selection, allocations,
+synchronization, resize and presentation on a software ICD. Hardware modes
+require vendor-matched GPUs. The native path has a synchronous AGX surface
+and a tested virgl compositor. Full device-backend work remains open.
 
 - [ ] Audit existing GPU driver, virtio-gpu, kernel display, surface and DMA
   interfaces; map what is usable and identify missing transport or device work.

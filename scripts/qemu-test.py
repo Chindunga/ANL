@@ -4224,6 +4224,7 @@ def backup_smoke():
     with open(disk, "wb") as image:
         image.truncate(96 * 1024 * 1024)
     dest = "target/backup-nvme.img"
+    # Stand-alone RUN_BUILD=0 suites have no run.sh-created data disk.
     make_nvme_fixture(dest)
     # A film longer than what is read whole: it is copied and backed up in pieces.
     film = b"".join(((i * 0x9E3779B1) & 0xFFFFFFFF).to_bytes(4, "little") for i in range(9 * (1 << 18) + 25))
@@ -6481,7 +6482,7 @@ def screenshots(q, require):
 
 
 def pictures_volume(path):
-    """A copy of the NVMe disk's image with pictures on it: a large PNG whose colours say where they are, JPEGs as they come and turned,
+    """A freshly created NVMe disk with pictures on it: a large PNG whose colours say where they are, JPEGs as they come and turned,
     one that breaks off, and a text that says it is a PNG."""
     import struct, zlib
     make_nvme_fixture(path)
@@ -7405,6 +7406,8 @@ def gpu_compose_smoke():
     # Blending on the GPU (shaders, premultiplied alpha): its self-test against the software blend.
     if not re.search(r"GPU blending \(shaders, premultiplied alpha\) passed its self-test against the software blend", log()):
         failures.append("gpu: GPU blending did not pass its self-test")
+    if not wait_for(r"virtio-gpu: validated [1-9][0-9]* GPU completion fences"):
+        failures.append("gpu: no verified completion fences")
     wait_for(r"virtio-gpu: scanout 0 shows resource 2 \(1280x800 B8G8R8X8\), composed by the GPU from resource 1")
     wait_for(r"\[ ok \] virtio-gpu: 2 scanouts; the desktop is mirrored on scanout 1")
     wait_for("First frame presented")

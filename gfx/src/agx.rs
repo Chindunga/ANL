@@ -7,6 +7,9 @@
 pub mod buffers;
 pub mod colors;
 pub mod scene;
+pub mod spirv;
+pub mod surface;
+pub mod triangles;
 pub mod work;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApiVersion(u32);
@@ -178,6 +181,7 @@ fn screen_desc(target: &crate::Canvas) -> ImageDesc {
 
 fn check_screen(pass: &render::Pass, target: &crate::Canvas) -> Result<(), SubmitError> {
     validate_target(target)?;
+    if target.is_turned() && pass.commands().has_triangles() { return Err(SubmitError::InvalidTarget); }
     inside(pass.area(), screen_desc(target))
 }
 
@@ -305,7 +309,7 @@ pub mod commands {
     /// A rectangle in the target: left, top, right, bottom.
     type Clip = (i32, i32, i32, i32);
     #[derive(Clone, Copy)]
-    pub(super) enum Draw { Solid(Command, SolidPipeline), Texture(Texture) }
+    pub(super) enum Draw { Solid(Command, SolidPipeline), Triangle(super::triangles::Triangle, Color, SolidPipeline), Texture(Texture) }
     /// `src` of an image, over `dst` (x, y, width, height) of the target.
     #[derive(Clone, Copy)]
     pub(super) struct Texture { pub(super) image: ImageHandle, pub(super) src: Area, pub(super) dst: Clip, pub(super) options: SamplingOptions }
@@ -320,7 +324,8 @@ pub mod commands {
             };
             let all = (l, t, r, b);
             let area = match self.draw {
-                Draw::Solid(_, p) if p.opacity() == 0 => return None,
+                Draw::Solid(_, p) | Draw::Triangle(_, _, p) if p.opacity() == 0 => return None,
+                Draw::Triangle(geometry, _, _) => cut(all, geometry.bounds()),
                 Draw::Solid(Command::Clear(_), _) => all,
                 Draw::Solid(Command::Rect { x, y, w, h, .. }, _) | Draw::Texture(Texture { dst: (x, y, w, h), .. }) => cut(all, (x, y, x + w, y + h)),
             };
@@ -354,6 +359,7 @@ pub mod commands {
         pub fn len(&self) -> usize { self.commands.len() }
         pub fn is_empty(&self) -> bool { self.commands.is_empty() }
         pub(super) fn draws(&self) -> impl Iterator<Item = &Recorded> + '_ { self.commands.iter() }
+        pub(super) fn has_triangles(&self) -> bool { self.commands.iter().any(|c| matches!(c.draw, Draw::Triangle(..))) }
         pub(super) fn textures(&self) -> impl Iterator<Item = &Texture> + '_ {
             self.commands.iter().filter_map(|c| if let Draw::Texture(t) = &c.draw { Some(t) } else { None })
         }
@@ -373,6 +379,19 @@ pub mod commands {
                 let Some((l, t, r, b)) = c.within(all) else { continue };
                 let (color, how) = match c.draw {
                     Draw::Solid(Command::Clear(color) | Command::Rect { color, .. }, how) => (color, how),
+                    Draw::Triangle(geometry, color, how) => {
+                        let clip = target.pixel_clip();
+                        let (l,t,r,b) = (l.max(clip.0),t.max(clip.1),r.min(clip.2),b.min(clip.3));
+                        if l >= r || t >= b { continue; }
+                        for y in t..b {
+                            let Some((l,r)) = geometry.span(y,l,r) else { continue };
+                            if how.space() == ColorSpace::Srgb && how.opacity() < 255 {
+                                let stride = target.pw;
+                                for pixel in &mut target.px[y*stride+l..y*stride+r] { *pixel = render::over_in_light(*pixel,color,how.opacity()); }
+                            } else { target.fill_pixels(l as i32,y as i32,r as i32,y as i32+1,color,f32::from(how.opacity())/255.0); }
+                        }
+                        continue;
+                    }
                     Draw::Texture(Texture { image, src, dst: (x, y, w, h), options }) => {
                         let Some(Ok((source_desc, source))) = pool.map(|p| p.texture(image)) else { continue };
                         let clip = target.pixel_clip();
@@ -681,6 +700,14 @@ pub mod render {
             self.encoder.record_draw(Draw::Solid(Command::Rect { x, y, w, h, color }, pipeline), self.scissor)
         }
 
+        /// Record a single flat triangle in target pixel coordinates with
+        /// the same immutable solid pipeline as rectangle drawing. Both
+        /// windings are accepted; degenerate triangles are successful no-ops.
+        pub fn draw_triangle(&mut self, pipeline: SolidPipeline, vertices: [super::triangles::Point; 3], color: Color) -> Result<(), commands::Error> {
+            let Some(geometry) = super::triangles::Triangle::new(vertices)? else { return Ok(()); };
+            self.encoder.record_draw(Draw::Triangle(geometry, color, pipeline), self.scissor)
+        }
+
         /// Draw `src` of an image over `dst` (x, y, width, height), which may reach out of the render area and the target:
         /// what is seen of it is the same pixels as if it did not. The image must be in the pool of the pass's target when the
         /// pass is submitted, in the state `ShaderRead`, and not be the target itself; else the whole pass is refused.
@@ -700,8 +727,9 @@ pub mod render {
         pub(super) fn draw_image(&self, pool: &mut ImagePool, target: ImageHandle) {
             for c in self.buffer.draws() {
                 let Some((l, t, r, b)) = c.within(self.bounds()) else { continue };
-                let (color, how) = match c.draw {
-                    Draw::Solid(Command::Clear(color) | Command::Rect { color, .. }, how) => (color, how),
+                let (color, how, triangle) = match c.draw {
+                    Draw::Solid(Command::Clear(color) | Command::Rect { color, .. }, how) => (color, how, None),
+                    Draw::Triangle(geometry, color, how) => (color, how, Some(geometry)),
                     Draw::Texture(Texture { image, src, dst: (x, y, w, h), options }) => {
                         let Ok(views) = pool.blit_views(image, target) else { continue };
                         sample(views, src.bounds(), (x.into(), y.into(), w as u64, h as u64), (l, t, r, b), options);
@@ -715,6 +743,7 @@ pub mod render {
                 if let Some(turn) = ColorInfo::SRGB.turned(desc.color) { rgb = rgb.map(|c| turn[c as usize]); }
                 let space = desc.color.mixing(how.space);
                 for row in t..b {
+                    let (l,r) = match triangle { None => (l,r), Some(g) => match g.span(row,l,r) { None => continue, Some(span) => span } };
                     let offset = row * stride;
                     for pixel in bytes[offset + l * 4..offset + r * 4].as_chunks_mut().0 {
                         blend_pixel_space(pixel, rgb, how.opacity, space);
@@ -834,6 +863,51 @@ pub mod render {
             for bad in [(0, 0, -1, 1), (0, 0, 1, -1), (i32::MAX, 0, 1, 1), (0, i32::MAX, 1, 1)] {
                 assert_eq!(p.set_scissor(Some(bad)), Err(commands::Error::InvalidRect));
             }
+        }
+
+        #[test]
+        fn triangles_share_edges_and_respect_damage_scissors_and_image_color() {
+            let mut pass = PassEncoder::begin(Area::new(0,0,8,8).unwrap(), Load::Clear(0)).unwrap();
+            pass.set_scissor(Some((1,2,6,4))).unwrap();
+            let pipeline = SolidPipeline::source_over(128).in_light();
+            pass.draw_triangle(pipeline, [(0,0),(8,0),(8,8)], 0xff6633).unwrap();
+            pass.draw_triangle(pipeline, [(0,0),(8,8),(0,8)], 0xff6633).unwrap();
+            let old = pass.len();
+            assert_eq!(pass.draw_triangle(pipeline, [(i32::MIN,0),(0,0),(0,1)], 0), Err(commands::Error::InvalidRect));
+            pass.draw_triangle(pipeline, [(0,0),(1,1),(2,2)], 0).unwrap();
+            assert_eq!(pass.len(), old);
+            let pass = pass.finish();
+            let mut screen = Canvas::new(8,8,0x111111);
+            let mut queue = SoftwareQueue::default();
+            screen.set_pixel_clip((0,0,8,8));
+            let once = over_in_light(0,0xff6633,128);
+            assert_eq!(queue.submit_pass(&pass,&mut screen),Ok(1));
+            for y in 0..8 { for x in 0..8 {
+                assert_eq!(screen.px[y*8+x], if (1..7).contains(&x) && (2..6).contains(&y) { once } else { 0 });
+            }}
+            for format in [Format::Rgba8,Format::Bgra8] {
+                let mut pool=resources::ImagePool::new(Capabilities::software(256),256);
+                let image=pool.create(ImageDesc::new(8,8,format)).unwrap();
+                pool.barrier(image, ImageBarrier { before: ImageState::Undefined, after: ImageState::ColorAttachment }).unwrap();
+                queue.submit_image_pass(&pass,&mut pool,image).unwrap();
+                pool.barrier(image, ImageBarrier { before: ImageState::ColorAttachment, after: ImageState::TransferSrc }).unwrap();
+                for (px, &color) in pool.bytes(image).unwrap().chunks_exact(4).zip(&screen.px) {
+                    let [_,r,g,b]=color.to_be_bytes();
+                    let want=if format==Format::Bgra8 { [b,g,r,255] } else { [r,g,b,255] };
+                    assert_eq!(px,want);
+                }
+            }
+            screen.set_pixel_clip((2,3,5,5));
+            screen.px.fill(0x112233);
+            queue.submit_pass(&pass,&mut screen).unwrap();
+            assert_eq!(screen.pixel_clip(),(2,3,5,5));
+            for y in 0..8 { for x in 0..8 {
+                assert_eq!(screen.px[y*8+x], if (2..5).contains(&x) && (3..5).contains(&y) { once } else { 0x112233 });
+            }}
+            let completed=queue.completed();
+            screen.turn(8);
+            assert_eq!(queue.submit_pass(&pass,&mut screen), Err(SubmitError::InvalidTarget));
+            assert_eq!(queue.completed(), completed);
         }
 
         #[test]
