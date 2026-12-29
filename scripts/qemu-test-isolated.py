@@ -37,6 +37,8 @@ class Started(subprocess.Popen):
 subprocess.Popen = Started
 atexit.register(Started.stop_all)
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(124))
+# The display suite writes this file and takes it away again; one that was cut off left its screen size to every later suite.
+if os.path.exists("target/esp-test-serial/aurora/display.conf"): os.remove("target/esp-test-serial/aurora/display.conf")
 
 def wait_for(pat, after=0, timeout=240):
     t = time.time(); stopped = None

@@ -42,6 +42,8 @@ if sys.argv[1:] == ["--check-host-tools"]:
     sys.exit(0)
 if not os.environ.get("ONLY"):
     require_fixture_tools({**FILESYSTEM_HOST_TOOLS, **MEDIA_HOST_TOOLS})
+# The display suite writes this file and takes it away again; one that was cut off left its screen size to every later suite.
+if os.path.exists("target/esp-test-serial/aurora/display.conf"): os.remove("target/esp-test-serial/aurora/display.conf")
 
 LOCAL_DNS = os.environ.get("LOCAL_DNS") == "1"
 LOCAL_DNS_NAME = "qemu-test.aurora.invalid"
