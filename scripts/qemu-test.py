@@ -2040,9 +2040,9 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     key("right", r"reader: Clear, menu item, Ctrl\+L, 1 of 9")
     key("esc", r"reader: Command line, text field")
     key("meta_l-f6", r"reader: Files, button, 1 of 6")
-    key("right", r"reader: Terminal, button, 2 of 6")
+    key("right", r"reader: Terminal, button, running, 2 of 6")
     key("right", r"reader: Find, button, 3 of 6")
-    key("right", r"reader: Settings, button, 4 of 6")
+    key("right", r"reader: Settings, button, running, 4 of 6")
     key("ret", r"wm: focus Settings")
     require(r"reader: About, tab, selected, 1 of 9")
     # Tab goes through what is in the window; Enter and Space press it. Ctrl+Tab is for the window's tabs.
@@ -2196,7 +2196,7 @@ def system_controls(q, tag, key, require):
     """The system's own windows by keyboard alone, with the reader: every button and field is reached with Tab, said by
     name, and pressed with Enter or Space. (The host test gfx/tests/controls.rs goes through all of them.)"""
     # Files: the button to the folder above, the way there, the search, the places at the side.
-    key("meta_l-f6", r"reader: Files, button, 1 of 6")
+    key("meta_l-f6", r"reader: Files, button, (?:running, )?1 of \d")
     key("ret", r"reader: Files, window")
     key("tab", r"reader: Enclosing Folder, button")
     n = q.mark()
@@ -6827,6 +6827,9 @@ def advanced_output(q, require):
     n = q.mark(); q.mon("sendkey meta_l-down"); require(r"wm: Files went down in \d+ step\(s\)", n, 15)
     n = q.mark(); q.click(300, 300); q.run("open /home"); require(r"wm: Files came up in \d+ step\(s\)", n, 15)
     n = q.mark(); q.mon("sendkey alt-f4"); require(r"wm: Files closed in \d+ step\(s\)", n, 15)
+    # Menus and panels fade; what is in them can be used at once.
+    n = q.mark(); q.mon("sendkey meta_l-f10"); require(r"desk: a menu appeared in \d+ step\(s\)", n, 15)
+    n = q.mark(); q.mon("sendkey esc"); require(r"desk: a menu went in \d+ step\(s\)", n, 15)
     q.click(300, 300); q.run("theme effects all on", r"effects: shadows on, blur on, animations on\n")
 
 

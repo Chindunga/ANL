@@ -42,6 +42,7 @@ mod filework;
 pub mod look;
 mod menus;
 mod motion;
+mod fade;
 mod notices;
 pub mod ownkeys;
 mod printers;
@@ -480,6 +481,7 @@ pub struct Desktop {
     sound: sound::Sound,
     net_spring: icons::StatusSpring,
     motion: motion::Motion,
+    fades: fade::Fades,
     net_since: u64,
     /// The Wi-Fi menu, while open (from the signal icon on the bar).
     pub wifi: Option<WifiMenu>,
@@ -709,7 +711,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], net_spring: icons::StatusSpring::new(0.0), net_since: 0, motion: motion::Motion::new(w, h), redrawn: Vec::new(), w, h, scale, screen: (pw, ph), outs_px: Vec::new(), fine: (0, 0), fonts, comp: Compositor::of_pixels(pw, ph, scale), clients: Vec::new(), client_room: 48 << 20, surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, time_drag: false, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], net_spring: icons::StatusSpring::new(0.0), net_since: 0, motion: motion::Motion::new(w, h), fades: Default::default(), redrawn: Vec::new(), w, h, scale, screen: (pw, ph), outs_px: Vec::new(), fine: (0, 0), fonts, comp: Compositor::of_pixels(pw, ph, scale), clients: Vec::new(), client_room: 48 << 20, surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, time_drag: false, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, stale: None, read_at: 0, more: Vec::new(), from: None },
             notes: NotesState::default(),
@@ -887,10 +889,15 @@ impl Desktop {
         self.comp.present(self.on_screen(r));
     }
     /// The same for something that may be on any output, or on several.
-    fn present_anywhere(&mut self, r: Rect) {
+    fn present_anywhere(&mut self, r: Rect) { self.comp.present(self.anywhere(r)); }
+    fn anywhere(&self, r: Rect) -> Region {
         let (x0, y0, x1, y1) = (r.x as i32, r.y as i32, libm::ceilf(r.x + r.w) as i32, libm::ceilf(r.y + r.h) as i32);
-        let r = desk_region(self.comp.fold, x0.max(self.bounds().0), y0.max(self.bounds().1), x1, y1.max(0));
-        self.comp.present(r);
+        desk_region(self.comp.fold, x0.max(self.bounds().0), y0.max(self.bounds().1), x1, y1.max(0))
+    }
+    /// The Find panel with its shadow.
+    fn find_extent(w: f32) -> Rect {
+        let (px, py, pw, ph) = chrome::find_rect(w, chrome::FIND_ROWS);
+        Rect::new(px - 64.0, py - 48.0, pw + 128.0, ph + 128.0)
     }
     /// What lies over the windows (the bar, the shelf, panels, questions, the sign-in screen) is laid out from the left and,
     /// where the language runs from the right, drawn from there on the primary output: how wide that is, or 0.
@@ -1238,6 +1245,7 @@ impl Desktop {
     /// Everything that was drawn is drawn again, with other pixels.
     fn rescale(&mut self, s: Scale) {
         self.settle_motion_now();
+        self.fades.cut();
         let (pw, ph) = self.screen;
         (self.scale, self.w, self.h) = (s, s.points(pw), s.points(ph));
         let wall = core::mem::replace(&mut self.wall, Canvas::new(0, 0, 0));
@@ -1904,7 +1912,7 @@ impl Desktop {
         if !(pic || ctl) { return MediaDraw::None; }
         if self.wins[i].min { self.wins[i].dirty = true; return MediaDraw::None; }
         let top = i + 1 == self.wins.len();
-        if !top || self.covered() || self.under_chrome(self.wins[i].r) || self.outline() != self.outline_drawn || self.comp.needs_compose() || self.motion.on() || self.drag.is_some() || self.resize.is_some()
+        if !top || self.covered() || self.under_chrome(self.wins[i].r) || self.outline() != self.outline_drawn || self.comp.needs_compose() || self.motion.on() || self.fades.on() || self.drag.is_some() || self.resize.is_some()
             || self.comp.fold.is_some_and(|f| { let r = self.wins[i].r; f.reaches_ext(r.x as i32, r.y as i32, (r.x + r.w) as i32, (r.y + r.h) as i32) }) {
             // (A window on an extended output left of, above or below the primary one is composed whole: the
             // quick copy assumes the canvas point is the desktop point.)
@@ -2072,8 +2080,7 @@ impl Desktop {
     /// What opening or closing Find changes: the panel, the bar (its pill), the shelf (it hides the shelf's
     /// label) and the focused window (its outline goes while Find has the keys).
     fn find_damage(&mut self) {
-        let (px, py, pw, ph) = chrome::find_rect(self.w as f32, chrome::FIND_ROWS);
-        self.present_rect(Rect::new(px - 64.0, py - 48.0, pw + 128.0, ph + 128.0));
+        self.present_rect(Self::find_extent(self.w as f32));
         self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
         self.dirty_shelf();
         if let Some(top) = self.wins.iter().rposition(|w| !w.min) { self.dirty_region(self.win_extent(top)); }
@@ -2141,6 +2148,7 @@ impl Desktop {
     /// Shows this desktop again for its own person after they signed in on another desktop's lock screen.
     pub fn resume(&mut self, p: &mut dyn Provider, now_ms: u64, fresh: bool) {
         self.dirty_all();
+        self.fades.cut();
         self.locked = None;
         self.shelf_focus = None;
         self.trace.push(format!("lock: signed in as {}", p.user_name()));
@@ -2244,6 +2252,7 @@ impl Desktop {
             else { soon(t.until); }
         }
         if let Some(t) = self.motion_wake() { soon(t); }
+        if let Some(t) = self.fade_wake() { soon(t); }
         if let Some(s) = &self.switcher { soon(s.2); }
         if let Some(t) = self.desk_told { soon(t); }
         if let Some(t) = self.typing.told { soon(t); }
@@ -2285,6 +2294,7 @@ impl Desktop {
         let sel = people.iter().position(|x| x.name == me).unwrap_or(0);
         self.close(App::TaskManager);
         self.settle_motion_now();
+        self.fades.cut();
         self.find_open = false;
         self.drag = None;
         self.resize = None;
@@ -2353,6 +2363,7 @@ impl Desktop {
         if self.again_tick(p) { r = Redraw::Full; }
         if self.band_tick() { r = Redraw::Full; }
         if self.motion_tick() { r = Redraw::Full; }
+        if self.fade_tick() { r = Redraw::Full; }
         if let Some(l) = self.locked.as_mut() {
             if l.issued.is_some() && now_ms >= l.issued_until {
                 l.toggle_reset();
@@ -3240,8 +3251,7 @@ impl Desktop {
             }
             // Typing and moving the selection change only the panel (at its tallest, with its shadow: blur 40
             // reaches 60 px, offset 18 down).
-            let (px, py, pw, ph) = chrome::find_rect(self.w as f32, chrome::FIND_ROWS);
-            self.present_rect(Rect::new(px - 64.0, py - 48.0, pw + 128.0, ph + 128.0));
+            self.present_rect(Self::find_extent(self.w as f32));
             return Redraw::Full;
         }
         match k {
@@ -4997,6 +5007,7 @@ impl Desktop {
         if self.locked.is_some() { self.comp.present_full(); } else { self.settle_bodies(); }
         self.settle_motion();
         self.update_lift();
+        self.settle_fades();
         self.prof = [tsc() - t0, 0, 0, 0];
         // Programs drew what was there already. The screen stays as it is, unless what is drawn with every frame is elsewhere now.
         if self.comp.is_still() && !self.nothing_moved() {
@@ -5164,6 +5175,7 @@ impl Desktop {
         self.comp.back.turn(0);
         self.draw_label();
         self.draw_pick();
+        self.draw_fades();
     }
 
     /// Where the screen reader's caption strip goes: under the bar, centred.

@@ -64,6 +64,8 @@ impl Desktop {
         Rect::new(((w - 260.0) * 0.5) as i32 as f32, (middle - 26.0) as i32 as f32, 260.0, 52.0)
     }
 
+    /// Where the keyboard's name is told, while it is.
+    pub(super) fn typing_there(&self) -> Option<Rect> { self.typing.told.map(|_| self.typing_note()) }
     pub(super) fn draw_typing(&mut self) {
         if self.typing.told.is_none() { return; }
         let r = self.typing_note();

@@ -524,6 +524,12 @@ Next:
      measures how long it takes to put a million pixels together, and windows move at 8 ms or less.
      `theme effects windows on|off` decides that for good; `all on` goes back to measuring.
      On the build machine a step of a 760 by 486 window takes up to 7 ms, most of it the composition of the desktop itself.
+   - **Panels that fade** (`desktop/fade.rs`), on the same computers and with the same switch: menus, the panels of the bar, Find, the
+     sheets, the notes in the middle of the screen, another desktop, and light and dark. What is new is there at once
+     and takes keys and presses; for 70 to 180 ms its part of the screen still shows some of what was there in the frame
+     before, less and less. Each frame is compared with the one before it, so no panel needs to know of it. Questions that
+     give rights never fade and end whatever does, nothing fades when another person's screen comes or the screen
+     is locked, and the pictures from before take 12 MiB at most (larger ones change at once). Host tests `gfx/tests/motion.rs`.
    - **Frame pacing** (`video::pace`): the desktop's frames are presented at most once per refresh (60 Hz).
      A frame asked for sooner waits for the next one, and the changes made meanwhile go out with it (the
      compositor keeps adding to the damage until it renders). The pointer and video pictures are not held

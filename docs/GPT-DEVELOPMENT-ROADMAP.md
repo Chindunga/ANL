@@ -115,7 +115,8 @@ synchronization and isolation tests.
 - [ ] Connect animation clock and spring profiles to dock, windows, menus,
   control centre, notifications and transitions; support retargeting and
   reduced motion. Avoid needless redraw on static content. (Done: notifications,
-  the network sign, windows that open, close and go to the shelf.)
+  the network sign, windows that open, close and go to the shelf; menus, panels,
+  notes, desktops and light/dark fade.)
 - [ ] Refine native desktop with macOS-inspired global menu bar, dock, native
   window controls and Finder/Explorer fusion for Files; Android-inspired
   expressive icon motion; original visual assets only. Preserve Aurora identity.

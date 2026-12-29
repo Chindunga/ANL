@@ -209,6 +209,8 @@ impl Desktop {
     pub fn take_ring(&mut self) -> bool { core::mem::take(&mut self.sound.ring) }
     pub(super) fn volume_now(&self) -> String { self.sound.now.map_or(String::new(), volume::kept) }
 
+    /// Where the volume is told in the middle of the screen, while it is.
+    pub(super) fn sound_there(&self) -> Option<Rect> { self.sound.told.map(|_| self.sound_note()) }
     pub(super) fn draw_sound(&mut self) {
         let (w, bell) = (self.w as f32, self.bell_on());
         if self.sound.open { volume::panel(&mut self.comp.back, &mut self.fonts, self.sound.now, self.sound.at, bell, self.accent, w); }

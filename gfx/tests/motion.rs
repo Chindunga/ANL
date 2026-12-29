@@ -159,3 +159,137 @@ fn a_locked_screen_keeps_no_window_on_its_way() {
     d.render();
     assert!(d.back().px == locked);
 }
+
+/// What shows over the windows appears and goes in steps, from the picture before to the one after, and what it is is there at once.
+#[test]
+fn panels_come_and_go_softly() {
+    for rtl in [false, true] {
+        let (mut d, mut still) = (moving(), moving());
+        let (mut now, mut there) = (1000, 1000);
+        for (d, on, t) in [(&mut d, true, &mut now), (&mut still, false, &mut there)] {
+            d.locale.rtl = rtl;
+            d.set_effect("windows", on);
+            d.ensure_open(App::Files, &mut System);
+            frames(d, t);
+        }
+        let mut both = |what: &str, act: &dyn Fn(&mut Desktop), least: usize| {
+            let from = d.back().px.clone();
+            act(&mut d);
+            act(&mut still);
+            let (a, b) = (frames(&mut d, &mut now), frames(&mut still, &mut there));
+            assert!(a.last() == b.last(), "{what}: not the same in the end");
+            assert!(a.len() >= least && a.len() <= 16, "{what}: {} frames", a.len());
+            // Each frame is nearer to the last one than the one before it, wherever they differ.
+            let end = a.last().unwrap();
+            let far = |f: &[u32]| f.iter().zip(end).map(|(x, y)| [0, 8, 16].iter().map(|s| u64::from((x >> s & 255).abs_diff(y >> s & 255))).sum::<u64>()).sum::<u64>();
+            let mut last = far(&from);
+            assert!(last > 0, "{what}: nothing changed");
+            for f in &a { let n = far(f); assert!(n <= last, "{what}: a step back"); last = n; }
+        };
+        let key = |k: Key| move |d: &mut Desktop| { d.handle(Event::Key(k), &mut System); };
+        both("a menu", &key(Key::FocusMenus), 4);
+        both("no menu", &key(Key::Escape), 5);
+        both("find", &key(Key::ToggleFind), 5);
+        both("no find", &key(Key::Escape), 5);
+        both("the notifications", &key(Key::Notifications), 5);
+        both("no notifications", &key(Key::Notifications), 5);
+        both("dark", &|d: &mut Desktop| d.set_theme(true), 6);
+        both("light", &|d: &mut Desktop| d.set_theme(false), 6);
+        both("another desktop", &key(Key::Desk(aurora_gfx::desktop::desks::To::Next)), 6);
+        let said = |w: &str| d.trace.iter().any(|t| t.starts_with(w));
+        for w in ["desk: a menu appeared in ", "desk: a menu went in ", "desk: find appeared in ", "desk: light and dark appeared in "] { assert!(said(w), "{w}: {:?}", d.trace); }
+    }
+}
+
+/// One menu closes and another panel opens somewhere else before the first has faded: every pixel of both is handed over.
+#[test]
+fn one_panel_after_another_leaves_nothing() {
+    let mut d = moving();
+    let mut now = 1000;
+    d.ensure_open(App::Terminal, &mut System);
+    frames(&mut d, &mut now);
+    for round in 0..3 {
+        for k in [Key::FocusMenus, Key::Escape, Key::ContextMenu, Key::Escape, Key::FocusMenus, Key::Right, Key::Escape, Key::ToggleFind, Key::ToggleFind, Key::Notifications, Key::Notifications] {
+            let before = d.back().px.clone();
+            d.handle(Event::Key(k), &mut System);
+            d.render();
+            let told = d.take_damage();
+            let after = &d.back().px;
+            let missed = (0..after.len()).filter(|&i| before[i] != after[i] && !told.iter().any(|r| (r.x0..r.x1).contains(&((i % 1280) as u32)) && (r.y0..r.y1).contains(&((i / 1280) as u32)))).count();
+            assert_eq!(missed, 0, "{k:?} in round {round}");
+            // (Without a tick in between in the first round.)
+            now += 16 * round;
+            if round > 0 { d.tick(now, &mut System); }
+        }
+    }
+    let end = frames(&mut d, &mut now).pop().unwrap();
+    d.set_effect("windows", false);
+    assert!(end == frames(&mut d, &mut now).pop().unwrap());
+}
+
+/// Questions that give rights are there whole at once, and nothing of one person's screen shows in the first picture of the next one's.
+#[test]
+fn questions_and_people_do_not_fade() {
+    use aurora_gfx::provider::PromptReq;
+    let mut p = Someone { who: "alice", question: None };
+    let mut d = moving();
+    let mut now = 1000;
+    let mut show = |d: &mut Desktop, p: &mut Someone| {
+        now += 500;
+        d.tick(now, p);
+        d.render();
+        d.take_damage();
+        let first = d.back().px.clone();
+        for _ in 0..30 { now += 16; d.tick(now, p); d.render(); d.take_damage(); }
+        (first, d.back().px.clone())
+    };
+    // A menu is on its way when the question comes: both are there at once.
+    d.user = "alice".into();
+    show(&mut d, &mut p);
+    d.handle(Event::Key(Key::FocusMenus), &mut p);
+    d.render();
+    d.take_damage();
+    let menu = d.back().px.clone();
+    p.question = Some(PromptReq { app: "paint".into(), perm: 1, what: "/home/alice/x".into() });
+    let (first, last) = show(&mut d, &mut p);
+    assert!(d.a11y_tree().children.iter().any(|n| n.name.starts_with("paint asks")) && menu != last);
+    assert!(first == last, "the question fades");
+    p.question = None;
+    d.handle(Event::Key(Key::Escape), &mut p);
+    show(&mut d, &mut p);
+    // Another person's screen, after the sign-in screen and straight from the Terminal: nothing is left of the panel of the
+    // one before. (The greeting at the top comes down on its own.)
+    let below = 1280 * 200;
+    for locked in [true, false] {
+        d.handle(Event::Key(Key::ToggleFind), &mut p);
+        let (_, find) = show(&mut d, &mut p);
+        p.who = if p.who == "bob" { "carol" } else { "bob" };
+        if locked {
+            d.lock("away", &mut p);
+            let (first, last) = show(&mut d, &mut p);
+            assert!(first == last, "the sign-in screen shows what was there");
+        }
+        d.resume(&mut p, 60_000, true);
+        d.set_effect("windows", true);
+        let (first, last) = show(&mut d, &mut p);
+        assert!(find[below..] != last[below..] && first[below..] == last[below..], "what was there shows to the next person (locked: {locked})");
+    }
+}
+
+struct Someone { who: &'static str, question: Option<aurora_gfx::provider::PromptReq> }
+impl aurora_gfx::provider::Provider for Someone {
+    fn user_name(&self) -> String { self.who.into() }
+    fn is_admin(&self) -> bool { false }
+    fn home(&self) -> String { format!("/home/{}", self.who) }
+    fn prompt(&self) -> String { "$".into() }
+    fn list(&mut self, _: &str) -> Result<Vec<aurora_gfx::provider::Item>, String> { Ok(Vec::new()) }
+    fn read_text(&mut self, _: &str) -> Result<String, String> { Err("none".into()) }
+    fn is_dir(&mut self, _: &str) -> Option<bool> { None }
+    fn search(&mut self, _: &str, _: usize) -> Vec<aurora_gfx::provider::Found> { Vec::new() }
+    fn run(&mut self, _: &str) -> aurora_gfx::provider::Run { Default::default() }
+    fn pending_prompt(&mut self) -> Option<aurora_gfx::provider::PromptReq> { self.question.clone() }
+    fn free_text(&mut self) -> String { String::new() }
+    fn sphere_note(&mut self, _: &str) -> String { String::new() }
+    fn about(&mut self) -> Vec<(String, String)> { Vec::new() }
+    fn complete(&self, _: &str) -> Vec<String> { Vec::new() }
+}

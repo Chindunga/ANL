@@ -97,7 +97,7 @@ pub(super) fn layer_of(win: &Win) -> Option<WinLayer<'_>> {
 
 impl Desktop {
     /// Whether a window would move now.
-    fn moves_windows(&self) -> bool {
+    pub(super) fn moves_windows(&self) -> bool {
         self.fx.animations && !self.access.reduce_motion && self.fx.windows.unwrap_or(!self.motion.held && self.motion.pace.quick())
             && self.comp.fold.is_none() && self.zoom <= 1 && self.locked.is_none()
     }

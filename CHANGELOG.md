@@ -13,7 +13,7 @@
 - The shelf shows every app that is open, with its own icon, and its name under the pointer. A right click shows its windows; there an app can be kept on the shelf, moved and closed. Each person's choice is kept. Apps bring their icon in their manifest (`icon =`, [how](docs/APP-PACKAGES.md#the-icon)); earlier systems refuse packages that have one.
 - The Task Manager's Windows page shows programs' windows too, not only those of the system.
 - Ctrl+C pressed right after Enter is no longer lost. A long copy or a program went on before.
-- Windows open, close and go to the shelf with a short movement, on computers that draw fast enough. Reduce Motion turns it off, and so does `theme effects windows off`.
+- Windows open, close and go to the shelf with a short movement, on computers that draw fast enough. Menus, panels, notes, another desktop, and light and dark fade in and out. Reduce Motion turns it off, and so does `theme effects windows off`.
 - Find keeps long names, paths and searches inside its panel. They ran out over the desktop before.
 - In Arabic and Hebrew everything runs from the right: the bar, the shelf, menus, panels and the sign-in screen, the system's own windows, and the windows of programs with their controls, menus, lists, scroll bars and the file dialog (SDK 1.22).
 - The light of Caps Lock on the keyboard shows whether it is on, on every keyboard that is connected (USB and PS/2). It stayed dark before.
