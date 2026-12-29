@@ -96,6 +96,13 @@ impl<D: BlockDevice> AuraFs<D> {
         r
     }
 
+    /// Whether the file that `id` holds is still what it was then, in every part. (The blocks that are held are not given to
+    /// anything else: other contents would have other blocks.)
+    pub(crate) fn as_held(&mut self, id: u32) -> bool {
+        let Some((ino, node)) = self.holds.get(&id).map(|h| (h.ino, h.node.clone())) else { return false };
+        self.move_revision().is_some() && self.inode(ino).is_ok_and(|n| n == node)
+    }
+
     pub fn release(&mut self, id: u32) { if self.holds.remove(&id).is_some() { self.keep_again(); } }
     /// How many files are held, and the blocks kept for them that are free otherwise.
     pub fn held(&self) -> (usize, u64) { (self.holds.len(), self.kept_free(|_| true)) }

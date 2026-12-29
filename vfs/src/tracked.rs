@@ -3,14 +3,16 @@
 //!
 //! This tracks *attempts* to change a volume rather than relying on foreign
 //! timestamps, stable inode IDs, or a backend returning success after I/O.
-//! False conflicts after a failed or unrelated write are safe. Wrap every
-//! mounted volume and do not expose a mutable reference to the inner Volume.
+//! What the newest attempts were about is remembered (`aurafs::touched`), so
+//! that an unrelated write is no conflict where every file has one name.
+//! Other false conflicts are safe. Wrap every mounted volume and do not expose
+//! a mutable reference to the inner Volume.
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 use crate::{aura, Entry, FsError, Result, Volume};
-use aurafs::fde;
+use aurafs::{fde, touched::Touched};
 use aurora_crypto::kdf::Cost;
 
 static NEXT_MOUNT: AtomicU64 = AtomicU64::new(1);
@@ -20,7 +22,11 @@ pub(super) struct TrackedVolume {
     incarnation: Cell<Option<u64>>,
     revision: Cell<Option<u64>>,
     backend: Cell<Option<u64>>,
+    touched: Touched,
 }
+/// File systems where a file is reached by one name only (but for capital and small letters, and FAT's short names). Not
+/// ext, with its links.
+fn one_name(fs: &str) -> bool { matches!(fs, "FAT12" | "FAT16" | "FAT32" | "exFAT" | "AuraFS" | "AuraFS encrypted") }
 
 impl TrackedVolume {
     pub(super) fn wrap(inner: Box<dyn Volume>) -> Box<dyn Volume> {
@@ -32,6 +38,7 @@ impl TrackedVolume {
             incarnation: Cell::new(NEXT_MOUNT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()),
             revision: Cell::new(Some(0)),
             backend: Cell::new(backend),
+            touched: Touched::new(true),
         })
     }
 
@@ -42,6 +49,12 @@ impl TrackedVolume {
 
     fn invalidate(&self) {
         self.revision.set(self.revision.get().and_then(|r| r.checked_add(1)));
+    }
+    /// The attempt that follows is about `paths` only.
+    fn about(&mut self, paths: &[&str]) {
+        let before = self.revision.get();
+        self.invalidate();
+        if let (Some(a), Some(b)) = (before, self.revision.get()) { self.touched.note(a, b, paths); }
     }
 }
 
@@ -59,6 +72,9 @@ impl Volume for TrackedVolume {
         }
         Some((self.incarnation.get()?, self.revision.get()?))
     }
+    fn untouched_since(&self, revision: (u64, u64), path: &str) -> bool {
+        one_name(self.inner.fs_name()) && self.move_revision().is_some_and(|(mount, now)| mount == revision.0 && self.touched.untouched(revision.1, now, path))
+    }
     fn move_backend_epoch(&self) -> Option<u64> { self.inner.move_backend_epoch() }
     fn transfer_fence(&mut self, on: bool) { self.inner.transfer_fence(on); }
     fn set_clock(&mut self, epoch: u64, zone: i32) { self.inner.set_clock(epoch, zone); }
@@ -71,42 +87,42 @@ impl Volume for TrackedVolume {
     fn held_read(&mut self, id: u32, off: u64, len: usize) -> Result<Vec<u8>> { self.inner.held_read(id, off, len) }
     fn release(&mut self, id: u32) { self.inner.release(id); }
     fn begin(&mut self, path: &str, size: u64) -> Result<u32> {
-        self.invalidate();
+        self.about(&[]);
         let result = self.inner.begin(path, size);
         self.checked(result)
     }
     fn put(&mut self, id: u32, data: &[u8]) -> Result<()> {
-        self.invalidate();
+        self.about(&[]);
         let result = self.inner.put(id, data);
         self.checked(result)
     }
     fn finish(&mut self, id: u32, path: &str) -> Result<()> {
-        self.invalidate();
+        self.about(&[path]);
         let result = self.inner.finish(id, path);
         self.checked(result)
     }
     fn abandon(&mut self, id: u32) {
-        self.invalidate();
+        self.about(&[]);
         self.inner.abandon(id);
     }
     fn whole_up_to(&self) -> usize { self.inner.whole_up_to() }
     fn write(&mut self, path: &str, data: &[u8], append: bool) -> Result<()> {
-        self.invalidate();
+        self.about(&[path]);
         let result = self.inner.write(path, data, append);
         self.checked(result)
     }
     fn make_dir(&mut self, path: &str) -> Result<()> {
-        self.invalidate();
+        self.about(&[path]);
         let result = self.inner.make_dir(path);
         self.checked(result)
     }
     fn remove(&mut self, path: &str) -> Result<()> {
-        self.invalidate();
+        self.about(&[path]);
         let result = self.inner.remove(path);
         self.checked(result)
     }
     fn rename(&mut self, from: &str, to: &str) -> Result<()> {
-        self.invalidate();
+        self.about(&[from, to]);
         let result = self.inner.rename(from, to);
         self.checked(result)
     }
@@ -222,7 +238,7 @@ mod tests {
         let b = TrackedVolume::wrap(disk());
         assert_ne!(a.move_revision().unwrap().0, b.move_revision().unwrap().0);
 
-        let mut exhausted = TrackedVolume { inner: disk(), incarnation: Cell::new(Some(7)), revision: Cell::new(Some(u64::MAX)), backend: Cell::new(Some(0)) };
+        let exhausted = TrackedVolume { inner: disk(), incarnation: Cell::new(Some(7)), revision: Cell::new(Some(u64::MAX)), backend: Cell::new(Some(0)), touched: Touched::new(true) };
         exhausted.invalidate();
         assert_eq!(exhausted.move_revision(), None);
         exhausted.invalidate();

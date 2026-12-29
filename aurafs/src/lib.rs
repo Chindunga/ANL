@@ -46,6 +46,7 @@ mod sealed;
 mod sharing;
 mod round;
 mod salvage;
+pub mod touched;
 mod upgrade;
 #[cfg(test)]
 mod tests_checked;
@@ -303,7 +304,7 @@ impl Cred {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Extent { pub start: u32, pub len: u32 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Inode {
     pub kind: NodeKind,
     pub sphere: Sphere,
@@ -749,6 +750,10 @@ pub struct AuraFs<D: BlockDevice> {
     /// Process-local mutation proof, not an on-disk timestamp or journal number.
     move_incarnation: Option<u64>,
     move_epoch: Option<u64>,
+    /// What the newest changes were about.
+    touched: touched::Touched,
+    /// Inside `touching`: whether all that was changed so far is known.
+    known: Option<bool>,
     stats: JournalStats,
     /// Unlocked file keys, by owner uid (cleared on sign-out).
     keys: BTreeMap<u32, Keys>,
@@ -850,7 +855,7 @@ impl<D: BlockDevice> AuraFs<D> {
         let mut fs = Self {
             dev, bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], committed_bitmap: vec![0u8; bitmap_blocks as usize * BLOCK], committed_sb: None, bitmap_dirty: BTreeSet::new(),
             itable: vec![0u8; itable_blocks as usize * BLOCK], ovf: BTreeMap::new(), attr_map: BTreeMap::new(), sb, clock: now, sharing, holds: BTreeMap::new(), fresh: BTreeMap::new(), kept: held::Marks::default(), last_hold: 0,
-            pending: BTreeMap::new(), io_failed: false, move_incarnation: new_move_incarnation(), move_epoch: Some(0), stats: JournalStats::default(), keys: BTreeMap::new(), sealed: Default::default(),
+            pending: BTreeMap::new(), io_failed: false, move_incarnation: new_move_incarnation(), move_epoch: Some(0), touched: touched::Touched::new(false), known: None, stats: JournalStats::default(), keys: BTreeMap::new(), sealed: Default::default(),
             changes: None, edit_changes: Vec::new(), changes_lost: false, move_cookie: 0,
             hurt: BTreeMap::new(), unread: BTreeSet::new(), found: Vec::new(), mending: None, given: Vec::new(), dead: 0, stamps: 0, healed: 0,
         };
@@ -892,7 +897,7 @@ impl<D: BlockDevice> AuraFs<D> {
         } else { None };
         sb.mounts += 1;
         let mut fs = Self { dev, committed_sb: None, sb, committed_bitmap: bitmap.clone(), bitmap, bitmap_dirty: BTreeSet::new(), itable, ovf: BTreeMap::new(), attr_map: BTreeMap::new(), clock: now, sharing, holds: BTreeMap::new(), fresh: BTreeMap::new(), kept: held::Marks::default(), last_hold: 0,
-                            pending: BTreeMap::new(), io_failed: false, move_incarnation: new_move_incarnation(), move_epoch: Some(0), stats: JournalStats { replayed: replayed as u32, ..Default::default() },
+                            pending: BTreeMap::new(), io_failed: false, move_incarnation: new_move_incarnation(), move_epoch: Some(0), touched: touched::Touched::new(false), known: None, stats: JournalStats { replayed: replayed as u32, ..Default::default() },
                             keys: BTreeMap::new(), sealed: Default::default(),
                             changes: None, edit_changes: Vec::new(), changes_lost: false, move_cookie: 0,
                             hurt: BTreeMap::new(), unread: BTreeSet::new(), found: Vec::new(), mending: None, given: Vec::new(), dead: 0, stamps: 0, healed: 0 };
@@ -915,6 +920,9 @@ impl<D: BlockDevice> AuraFs<D> {
     /// earlier move proofs before exposing it. As with the filesystem itself,
     /// the caller must not retain independently writable aliases to the device.
     pub fn device(&mut self) -> &mut D { self.mark_move_mutation(); &mut self.dev }
+    /// The device, for what changes nothing that is stored on it: its health, its cache, writing out what it has, or
+    /// starting it again.
+    pub fn device_as_it_is(&mut self) -> &mut D { &mut self.dev }
 
     /// Identifies the mounted volume and its mutation revision for guarded
     /// copy/move operations. None means a journal/device failure or exhausted
@@ -929,6 +937,26 @@ impl<D: BlockDevice> AuraFs<D> {
     /// epoch and I/O health. Use only to identify the owner of in-memory
     /// staging handles; publishing data still requires a valid revision.
     pub fn move_incarnation(&self) -> Option<u64> { self.move_incarnation }
+
+    /// Whether nothing was changed since `revision` (of `move_revision`) at `path`, in it or above it. False too if that
+    /// cannot be told.
+    pub fn untouched_since(&self, revision: (u64, u64), path: &str) -> bool {
+        self.move_revision().is_some_and(|(mount, now)| mount == revision.0 && self.touched.untouched(revision.1, now, path))
+    }
+
+    /// Whatever `op` changes, it is about `paths` and what is in them, and nothing else.
+    fn touching<T>(&mut self, paths: &[&str], op: impl FnOnce(&mut Self) -> T) -> T {
+        if let Some(known) = self.known {
+            // Of the one around this one it is known what it is about.
+            self.known = Some(known && paths.is_empty());
+            return op(self);
+        }
+        let before = self.move_epoch;
+        self.known = Some(true);
+        let r = op(self);
+        if let (Some(true), Some(from), Some(to)) = (self.known.take(), before, self.move_epoch) { self.touched.note(from, to, paths); }
+        r
+    }
 
     fn mark_move_mutation(&mut self) {
         if self.mending != Some(false) { self.move_epoch = self.move_epoch.and_then(|n| n.checked_add(1)); }
@@ -1025,6 +1053,8 @@ impl<D: BlockDevice> AuraFs<D> {
     /// A pre-commit error must not leave unpublished directory/inode changes
     /// that a later sync could accidentally publish. Device failures during
     /// commit are different: the outcome may be uncertain, so require remount.
+    /// An edit of what is at `paths`, or in them.
+    fn edit_at<T>(&mut self, paths: &[&str], op: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> { self.touching(paths, |fs| fs.edit(op)) }
     fn edit<T>(&mut self, op: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         if self.io_failed { return Err(FsError::Io); }
         self.mark_move_mutation();
@@ -1183,7 +1213,8 @@ impl<D: BlockDevice> AuraFs<D> {
     pub fn journal_seq(&self) -> u64 { self.sb.journal_seq }
     pub fn replays(&self) -> u32 { self.sb.replays }
 
-    pub fn sync(&mut self) -> Result<()> { self.commit() }
+    // (Every edit ends with a commit of its own: there are only counts left to write.)
+    pub fn sync(&mut self) -> Result<()> { self.touching(&[], Self::commit) }
 
     // ---- inodes
     pub fn inode(&mut self, ino: u32) -> Result<Inode> {
@@ -1357,7 +1388,7 @@ impl<D: BlockDevice> AuraFs<D> {
         let Some(at) = n.block_at(number) else { return };
         let mut whole = vec![0u8; BLOCK];
         whole[..b.len()].copy_from_slice(b);
-        self.mark_move_mutation();
+        self.touching(&[], Self::mark_move_mutation);
         if self.dev.write_block(u64::from(at), &whole).is_err() { self.move_epoch = None; }
     }
     /// How many wrong bits in files were put right since the mount.
@@ -1607,16 +1638,17 @@ impl<D: BlockDevice> AuraFs<D> {
 
     // ---- encryption at rest
     /// Registers that `uid`'s Private files are stored encrypted.
-    pub fn require_encryption(&mut self, uid: u32) { if self.sealed.insert(uid) { self.mark_move_mutation(); } }
+    // (Keys are no part of what is in files. What is being written when one changes is written again for the new one: `publish`.)
+    pub fn require_encryption(&mut self, uid: u32) { if self.sealed.insert(uid) { self.touching(&[], Self::mark_move_mutation); } }
     pub fn unlock(&mut self, uid: u32, key: impl Into<Keys>) {
         let key = key.into();
-        if self.sealed.insert(uid) || self.keys.get(&uid) != Some(&key) { self.mark_move_mutation(); }
+        if self.sealed.insert(uid) || self.keys.get(&uid) != Some(&key) { self.touching(&[], Self::mark_move_mutation); }
         self.keys.insert(uid, key);
     }
     pub fn lock(&mut self, uid: u32) {
         self.unhold_sealed(uid);
         if let Some(mut k) = self.keys.remove(&uid) {
-            self.mark_move_mutation();
+            self.touching(&[], Self::mark_move_mutation);
             for b in k.now.iter_mut().chain(k.before.iter_mut().flatten()) { *b = 0; }
             core::hint::black_box(&k);
         }
@@ -1625,7 +1657,7 @@ impl<D: BlockDevice> AuraFs<D> {
     pub fn key_of(&self, uid: u32) -> Option<Keys> { self.keys.get(&uid).copied() }
     /// Changes a node's owner (admin only).
     pub fn chown(&mut self, c: &Cred, path: &str, owner: u32) -> Result<()> {
-        self.edit(|fs| fs.chown_inner(c, path, owner))
+        self.edit_at(&[path], |fs| fs.chown_inner(c, path, owner))
     }
     fn chown_inner(&mut self, c: &Cred, path: &str, owner: u32) -> Result<()> {
         if !c.admin { return Err(FsError::Denied); }
@@ -1640,7 +1672,7 @@ impl<D: BlockDevice> AuraFs<D> {
     /// and written with the new owner's, so both have to be unlocked; what is not encrypted yet is when `owner` next signs in.
     pub fn give(&mut self, c: &Cred, path: &str, owner: u32) -> Result<()> {
         if !c.admin { return Err(FsError::Denied); }
-        self.edit(|fs| {
+        self.edit_at(&[path], |fs| {
             let ino = fs.resolve(c, path)?;
             let old = fs.inode(ino)?;
             if ino == ROOT || old.owner == SYSTEM_UID || old.sphere == Sphere::System { return Err(FsError::Denied); }
@@ -1835,12 +1867,12 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     pub fn make_dir(&mut self, c: &Cred, path: &str) -> Result<()> {
-        self.edit(|fs| fs.create(c, path, NodeKind::Dir, c.uid, None).map(|_| ()))
+        self.edit_at(&[path], |fs| fs.create(c, path, NodeKind::Dir, c.uid, None).map(|_| ()))
     }
 
     /// Creates an empty file if missing; refreshes mtime otherwise.
     pub fn touch(&mut self, c: &Cred, path: &str) -> Result<()> {
-        self.edit(|fs| fs.touch_inner(c, path))
+        self.edit_at(&[path], |fs| fs.touch_inner(c, path))
     }
     fn touch_inner(&mut self, c: &Cred, path: &str) -> Result<()> {
         match self.resolve(c, path) {
@@ -1870,7 +1902,7 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     pub fn write_file(&mut self, c: &Cred, path: &str, data: &[u8], append: bool) -> Result<()> {
-        self.edit(|fs| fs.write_file_inner(c, path, data, append))
+        self.edit_at(&[path], |fs| fs.write_file_inner(c, path, data, append))
     }
     fn write_file_inner(&mut self, c: &Cred, path: &str, data: &[u8], append: bool) -> Result<()> {
         let (ino, made) = match self.resolve(c, path) {
@@ -1908,7 +1940,7 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     pub fn remove(&mut self, c: &Cred, path: &str) -> Result<()> {
-        self.edit(|fs| fs.remove_inner(c, path))
+        self.edit_at(&[path], |fs| fs.remove_inner(c, path))
     }
     /// Whether `c` could remove what is at `path`, were it empty.
     pub fn may_remove(&mut self, c: &Cred, path: &str) -> Result<()> {
@@ -1950,7 +1982,7 @@ impl<D: BlockDevice> AuraFs<D> {
 
     /// Moves or renames. If `to` is an existing folder, moves inside it.
     pub fn rename(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> {
-        self.edit(|fs| fs.rename_inner(c, from, to))
+        self.edit_at(&[from, to], |fs| fs.rename_inner(c, from, to))
     }
     fn rename_inner(&mut self, c: &Cred, from: &str, to: &str) -> Result<()> {
         let from = normalize("/", from);
@@ -2022,7 +2054,7 @@ impl<D: BlockDevice> AuraFs<D> {
     }
 
     pub fn set_sphere(&mut self, c: &Cred, path: &str, s: Sphere) -> Result<()> {
-        self.edit(|fs| fs.set_sphere_inner(c, path, s))
+        self.edit_at(&[path], |fs| fs.set_sphere_inner(c, path, s))
     }
     fn set_sphere_inner(&mut self, c: &Cred, path: &str, s: Sphere) -> Result<()> {
         let ino = self.resolve(c, path)?;
@@ -2041,10 +2073,10 @@ impl<D: BlockDevice> AuraFs<D> {
 
     /// Kernel-only helpers for provisioning (owner and sphere chosen explicitly).
     pub fn provision_dir(&mut self, path: &str, owner: u32, s: Sphere) -> Result<()> {
-        self.edit(|fs| fs.create(&Cred::KERNEL, path, NodeKind::Dir, owner, Some(s)).map(|_| ()))
+        self.edit_at(&[path], |fs| fs.create(&Cred::KERNEL, path, NodeKind::Dir, owner, Some(s)).map(|_| ()))
     }
     pub fn provision_file(&mut self, path: &str, owner: u32, s: Sphere, kind: NodeKind, data: &[u8]) -> Result<()> {
-        self.edit(|fs| {
+        self.edit_at(&[path], |fs| {
             let ino = fs.create(&Cred::KERNEL, path, kind, owner, Some(s))?;
             let mut n = fs.inode(ino)?;
             fs.write_plain(ino, &mut n, data)
@@ -2063,7 +2095,8 @@ impl<D: BlockDevice> AuraFs<D> {
         let mut blocks: Vec<u32> = n.extents.iter().flat_map(|e| e.start..e.start + e.len).collect();
         blocks.extend([n.overflow, n.attrs].into_iter().filter(|&b| b != 0));
         self.remove(c, path)?;
-        self.zero_free(&blocks)
+        // (They are free now, and no file's.)
+        self.touching(&[], |fs| fs.zero_free(&blocks))
     }
 
     /// Overwrites every free data block, and the journal's copies of old metadata, with zeros (admin only).
@@ -2347,7 +2380,7 @@ impl<D: BlockDevice> AuraFs<D> {
     /// Gives `uid` the rights `ACL_READ | ACL_WRITE` on a node (0 revokes).
     /// Only the owner or the admin may change a node's list.
     pub fn set_acl(&mut self, c: &Cred, path: &str, uid: u32, rights: u8) -> Result<()> {
-        self.edit(|fs| {
+        self.edit_at(&[path], |fs| {
             if rights & !(ACL_READ | ACL_WRITE) != 0 { return Err(FsError::InvalidName); }
             let ino = fs.resolve(c, path)?;
             let n = fs.inode_header(ino)?;
@@ -2373,7 +2406,7 @@ impl<D: BlockDevice> AuraFs<D> {
     /// Sets (or with `None` removes) an extended attribute. Needs write
     /// access to the node; names under `system.` are for the admin only.
     pub fn xattr_set(&mut self, c: &Cred, path: &str, name: &str, value: Option<&[u8]>) -> Result<()> {
-        self.edit(|fs| {
+        self.edit_at(&[path], |fs| {
             if !valid_xattr_name(name) { return Err(FsError::InvalidName); }
             if value.is_some_and(|v| v.len() > XATTR_VALUE_MAX) { return Err(FsError::TooLarge); }
             let ino = fs.resolve(c, path)?;

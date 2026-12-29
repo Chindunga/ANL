@@ -233,9 +233,13 @@ fn backup_and_restore_handles_belong_to_their_original_mounts() {
     assert!(ra.stop(&mut b));
     assert_eq!((a.being_written(), b.being_written()), (1, 1));
 
+    // What is changed elsewhere on the volume is no concern of it.
+    b.write_file(k, "/unrelated", b"changed", false).unwrap();
+    b.write_file(k, "/back too", b"changed", false).unwrap();
+    assert_eq!(rb.step(&store, &mut vol, &mut b), Ok(false));
     // Even after losing its revision, a restore may clean up only the
     // mount that originally owned its handles.
-    b.write_file(k, "/unrelated", b"changed", false).unwrap();
+    b.write_file(k, "/back", b"somebody else's", false).unwrap();
     assert_eq!(rb.step(&store, &mut vol, &mut b), Err(FsError::Busy));
     assert!(rb.stop(&mut a));
     assert_eq!((a.being_written(), b.being_written()), (1, 1));
@@ -243,7 +247,7 @@ fn backup_and_restore_handles_belong_to_their_original_mounts() {
     assert!(rb.stop(&mut b));
     assert_eq!((a.being_written(), b.being_written()), (0, 0));
     assert!(!a.exists(k, "/back"));
-    assert!(b.exists(k, "/back"));
+    assert_eq!(b.read_file(k, "/back").unwrap(), b"somebody else's");
 }
 
 #[test]

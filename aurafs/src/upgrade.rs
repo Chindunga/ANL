@@ -14,8 +14,6 @@ pub struct Summing {
     pub(crate) now: Option<(u32, u32, u64)>,
     // Bind all progress and transient handle ownership to one mounted volume.
     volume: Option<u64>,
-    // Non-reused native volume revision after our preceding staging step.
-    revision: Option<(u64, u64)>,
     /// How many have them now, and how many could not: no room for a second version, or damaged.
     pub done: u32,
     pub left: u32,
@@ -48,16 +46,16 @@ impl<D: BlockDevice> AuraFs<D> {
     /// Gives files their sums, up to so much at a time; true when there are no more. What is in them now is taken for right.
     pub fn sum_step(&mut self, s: &mut Summing) -> Result<bool> {
         if s.volume.is_some() && s.volume != self.move_incarnation { return Err(FsError::Busy); }
-        let Some(revision) = self.move_revision().filter(|_| self.sums_files()) else {
+        let Some((mount, _)) = self.move_revision().filter(|_| self.sums_files()) else {
             self.sum_stop(s);
             return Err(if self.io_failed { FsError::Io } else if !self.sums_files() { FsError::Unsupported } else { FsError::Busy });
         };
-        s.volume = Some(revision.0);
+        s.volume = Some(mount);
         if let Some((from, to, at)) = s.now.take() {
             // A stale snapshot is not authority to publish anything. Discard its
             // staging and re-examine the inode, never the old snapshot. If a
             // concurrent write has already given it sums, it needs no rewrite.
-            if s.revision.take() != Some(revision) {
+            if !self.as_held(from) {
                 self.release(from); self.abandon(to);
                 let ino = s.next - 1;
                 if let Ok(n) = self.inode(ino) {
@@ -67,11 +65,7 @@ impl<D: BlockDevice> AuraFs<D> {
                 return Ok(false);
             }
             match self.sum_part(from, to, at) {
-                Ok(Some(at)) => {
-                    s.now = Some((from, to, at));
-                    s.revision = self.move_revision();
-                    if s.revision.is_none() { self.sum_stop(s); return Err(FsError::Busy); }
-                }
+                Ok(Some(at)) => s.now = Some((from, to, at)),
                 Ok(None) => { self.release(from); s.done += 1; }
                 Err(e) => { self.release(from); self.abandon(to); if e == FsError::Io { return Err(e); } s.left += 1; }
             }
@@ -87,11 +81,7 @@ impl<D: BlockDevice> AuraFs<D> {
                 return Ok(false);
             }
             match self.sum_begin(ino, n) {
-                Ok(x) => {
-                    s.now = Some(x);
-                    s.revision = self.move_revision();
-                    if s.revision.is_none() { self.sum_stop(s); return Err(FsError::Busy); }
-                }
+                Ok(x) => s.now = Some(x),
                 Err(_) => s.left += 1,
             }
             return Ok(false);
@@ -103,7 +93,6 @@ impl<D: BlockDevice> AuraFs<D> {
         // Handle numbers are local to a mount. Never release another volume's
         // handles, and leave the original state available for its own cleanup.
         if s.volume.is_some() && s.volume != self.move_incarnation { return; }
-        s.revision = None;
         if let Some((from, to, _)) = s.now.take() {
             self.release(from); self.abandon(to);
             s.next -= 1;
@@ -152,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    fn checksum_upgrade_restarts_after_unrelated_edits() {
+    fn checksum_upgrade_goes_on_after_unrelated_edits() {
         let mut fs = AuraFs::format_plain(RamDisk::new(4096), "old", 1, 1, Compression::None).unwrap();
         let contents = alloc::vec![7u8; PART * 2];
         fs.provision_file("/long", 0, Sphere::Public, NodeKind::File, &contents).unwrap();
@@ -162,7 +151,7 @@ mod tests {
         assert_eq!(fs.sum_step(&mut s), Ok(false));
         fs.write_file(&Cred::KERNEL, "/other", b"new file", false).unwrap();
         assert_eq!(fs.sum_step(&mut s), Ok(false));
-        assert_eq!((fs.held(), fs.being_written()), ((0, 0), 0));
+        assert_eq!((s.now.map(|n| n.2), fs.being_written()), (Some(PART as u64 * 2), 1));
         let mut finished = false;
         for _ in 0..8 {
             if fs.sum_step(&mut s).unwrap() { finished = true; break; }

@@ -80,6 +80,10 @@ impl<D: BlockDevice> AuraFs<D> {
     /// `Unsupported` where only `write_file` can write: on volumes with snapshots, and what is
     /// encrypted on a volume that seals each file as one.
     pub fn begin(&mut self, c: &Cred, path: &str, size: u64) -> Result<u32> {
+        // (Until it is complete nothing is at `path` that was not.)
+        self.touching(&[], |fs| fs.begin_inner(c, path, size))
+    }
+    fn begin_inner(&mut self, c: &Cred, path: &str, size: u64) -> Result<u32> {
         if self.io_failed { return Err(FsError::Io); }
         if self.sharing.is_some() { return Err(FsError::Unsupported); }
         let p = self.plan(c, path)?;
@@ -104,8 +108,7 @@ impl<D: BlockDevice> AuraFs<D> {
     /// The next bytes of it. After an error it is gone.
     pub fn put(&mut self, id: u32, data: &[u8]) -> Result<()> {
         let mut f = self.fresh.remove(&id).ok_or(FsError::NotFound)?;
-        self.mark_move_mutation();
-        let r = self.grow(&mut f, data);
+        let r = self.touching(&[], |fs| { fs.mark_move_mutation(); fs.grow(&mut f, data) });
         if r.is_ok() { self.fresh.insert(id, f); } else { self.keep_again(); }
         self.move_io_result(r)
     }
@@ -114,16 +117,19 @@ impl<D: BlockDevice> AuraFs<D> {
     /// encrypted again for that one.)
     pub fn finish(&mut self, c: &Cred, id: u32, path: &str) -> Result<()> {
         let mut f = self.fresh.remove(&id).ok_or(FsError::NotFound)?;
-        self.mark_move_mutation();
-        let r = self.end(&mut f).and_then(|_| loop {
-            if self.edit(|fs| fs.publish(c, &f, path))? { return Ok(()); }
-            f = self.for_another(c, &f, path)?;
+        let r = self.touching(&[path], |fs| {
+            fs.mark_move_mutation();
+            fs.end(&mut f)?;
+            loop {
+                if fs.edit(|fs| fs.publish(c, &f, path))? { return Ok(()); }
+                f = fs.for_another(c, &f, path)?;
+            }
         });
         self.keep_again();
         self.move_io_result(r)
     }
 
-    pub fn abandon(&mut self, id: u32) { if self.fresh.remove(&id).is_some() { self.mark_move_mutation(); self.keep_again(); } }
+    pub fn abandon(&mut self, id: u32) { if self.fresh.remove(&id).is_some() { self.touching(&[], Self::mark_move_mutation); self.keep_again(); } }
 
     /// Contents up to this length are better written as a whole: they may be packed, or it takes no longer.
     pub fn whole_up_to(&self) -> usize { if self.sb.compression == Compression::None { PART } else { compression::MAX_LOGICAL } }

@@ -1,5 +1,6 @@
 //! Incremental copying, moving and removing. Copies record exactly the objects they created;
-//! cross-volume moves delete only that manifest, under unchanged storage revisions.
+//! cross-volume moves delete only that manifest, while nothing of what is copied, nor of the copy, was changed by anybody
+//! else. What is changed elsewhere on the two volumes is no concern of theirs.
 use super::*;
 
 const MANIFEST_ENTRIES: usize = 65_536;
@@ -93,6 +94,13 @@ impl Copying {
     fn guard_matches<D: BlockDevice>(&self, fs: &Vfs<D>) -> bool {
         self.guard.is_none_or(|g| fs.transfer_guard(&self.from, &self.to).ok() == Some(g))
     }
+    /// Between two slices anybody may have written. True if that was about something else.
+    fn unaffected<D: BlockDevice>(&mut self, fs: &Vfs<D>) -> bool {
+        let Some(old) = self.guard else { return true };
+        let Some(now) = fs.transfer_unaffected(old, &self.from, &self.to) else { return false };
+        self.guard = Some(now);
+        true
+    }
     fn conflict<D: BlockDevice>(&mut self, fs: &mut Vfs<D>) {
         // Handles are storage-local, not pathname-local. Never pass stale handles to a replacement.
         if let (Some(g), Some(l)) = (self.guard, self.long.take()) {
@@ -116,7 +124,7 @@ impl Copying {
     /// must serialize policy changes with the slice's VFS access.
     pub fn step_checked<D: BlockDevice>(&mut self, fs: &mut Vfs<D>, check: &mut dyn FnMut(&str) -> Result<()>) -> Result<bool> {
         if self.conflict { return Err(FsError::Busy); }
-        if !self.guard_matches(fs) { self.conflict(fs); return Err(FsError::Busy); }
+        if !self.unaffected(fs) { self.conflict(fs); return Err(FsError::Busy); }
         if let Some(g) = self.guard { fs.fence_transfer(g, true); }
         let result = self.step_owned(fs, check);
         if let Some(g) = self.guard { fs.fence_transfer(g, false); }
@@ -179,7 +187,7 @@ impl Copying {
     /// Ends it with this error. Before a copy completes, its partial destination is cleaned up.
     /// After a move has copied everything, stop source deletion and preserve the complete destination.
     pub fn fail<D: BlockDevice>(&mut self, fs: &mut Vfs<D>, e: FsError) {
-        if !self.guard_matches(fs) { self.conflict(fs); return; }
+        if !self.unaffected(fs) { self.conflict(fs); return; }
         if let Some(g) = self.guard { fs.fence_transfer(g, true); }
         self.fail_owned(fs, e);
         if let Some(g) = self.guard { fs.fence_transfer(g, false); }
@@ -386,6 +394,20 @@ impl<D: BlockDevice> Vfs<D> {
         let source = self.transfer_storage(from).ok_or(FsError::Busy)?;
         let target = self.transfer_storage(to).ok_or(FsError::Busy)?;
         Ok(TransferGuard { source, target, mapping })
+    }
+    /// The guard as it is now, if all that was changed since `old` has nothing to do with what is transferred.
+    fn transfer_unaffected(&self, old: TransferGuard, from: &str, to: &str) -> Option<TransferGuard> {
+        let now = self.transfer_guard(from, to).ok()?;
+        let still = |was: StorageRevision, is: StorageRevision, path: &str| was == is || was.same_storage(is) && {
+            let r = (was.incarnation, was.revision);
+            match self.at(path) {
+                At::Root => self.root.untouched_since(r, path),
+                At::Vol(i, a) => self.mounts[i].vol.untouched_since(r, &a),
+                At::Media => false,
+            }
+        };
+        let mapping = old.mapping == now.mapping || [from, to].iter().all(|p| self.mapped.untouched(old.mapping, now.mapping, p));
+        (mapping && still(old.source, now.source, from) && still(old.target, now.target, to)).then_some(now)
     }
 
     /// Copies a file, or a folder with all in it, at once.
@@ -875,6 +897,66 @@ mod tests {
         assert_eq!(all(&mut v, dest), copied);
         assert_eq!(v.read_file(&ALICE, late).unwrap(), b"not part of move");
     }
+
+    /// Logs are written all the time, and people work on other files: none of that has to do with what is copied.
+    #[test]
+    fn what_changes_elsewhere_does_not_stop_a_copy_or_a_move() {
+        for moves in [false, true] {
+            let mut v = with_folder(400_000);
+            let (source, dest) = ("/home/alice/Trip", "/media/stick/Trip");
+            let was = all(&mut v, source);
+            let mut j = if moves { v.moving(&ALICE, source, dest).unwrap().unwrap() } else { Copying::copy(&mut v, &ALICE, source, dest).unwrap() };
+            // Another copy beside it, the other way round.
+            v.write_file(&ALICE, "/media/stick/other.bin", &vec![9; 300_000], false).unwrap();
+            let mut k = Copying::copy(&mut v, &ALICE, "/media/stick/other.bin", "/home/alice/other.bin").unwrap();
+            let (mut n, mut also) = (0u32, false);
+            loop {
+                n += 1;
+                v.root.log("/log.txt", b"a line\n").unwrap();
+                v.write_file(&ALICE, "/media/stick/note.txt", format!("{n}").as_bytes(), false).unwrap();
+                v.write_file(&ALICE, "/home/alice/Trip.txt", b"beside it", false).unwrap();
+                let _ = v.make_dir(&ALICE, "/home/alice/new");
+                v.rename(&ALICE, "/home/alice/new", "/home/alice/newer").unwrap();
+                v.remove(&ALICE, "/home/alice/newer").unwrap();
+                let id = v.root.begin(&ALICE, "/home/alice/long", 0).unwrap();
+                v.root.put(id, &[1; 9000]).unwrap();
+                if n % 2 == 0 { v.root.finish(&ALICE, id, "/home/alice/long").unwrap(); } else { v.root.abandon(id); }
+                drop(v.bind_writeback(&ALICE, "/home/alice/Trip.txt").unwrap());
+                v.root.sync().unwrap();
+                if !also { also = k.step(&mut v).unwrap(); }
+                if j.step(&mut v).unwrap() { break; }
+            }
+            while !also { also = k.step(&mut v).unwrap(); }
+            assert!(n > 5, "{n}");
+            assert_eq!((all(&mut v, dest), v.exists(&ALICE, source)), (was, !moves));
+            assert_eq!(v.read_file(&ALICE, "/home/alice/other.bin").unwrap(), vec![9; 300_000]);
+            assert_eq!((v.root.held().0, v.root.being_written()), (0, 0));
+        }
+    }
+
+    /// What does have to do with it: the thing itself, a folder above it, other ways to write its name, and what nobody knows.
+    #[test]
+    fn what_changes_above_or_by_another_name_stops_it() {
+        type Change = fn(&mut Vfs<aurafs::RamDisk>);
+        let changes: [(&str, Change); 7] = [
+            ("above", |v| v.root.set_sphere(&ALICE, "/home/alice", Sphere::Private).unwrap()),
+            ("access", |v| v.root.set_acl(&ALICE, "/home/alice/Trip/a.txt", 1001, aurafs::ACL_READ).unwrap()),
+            ("a tag", |v| v.root.xattr_set(&ALICE, "/home/alice/Trip", "colour", Some(b"red")).unwrap()),
+            ("the disk", |v| { let _ = v.root.device(); }),
+            ("capitals", |v| v.write_file(&ALICE, "/media/stick/TRIP/late.txt", b"x", false).unwrap()),
+            ("a short name", |v| { let _ = v.mounts[0].vol.write("/TRIP~1/late.txt", b"x", false); }),
+            ("a repair", |v| { v.mounts[0].vol.check().unwrap(); }),
+        ];
+        for (what, change) in changes {
+            let mut v = with_folder(100_000);
+            let mut j = v.moving(&ALICE, "/home/alice/Trip", "/media/stick/Trip").unwrap().unwrap();
+            for _ in 0..3 { assert_eq!(j.step(&mut v), Ok(false), "{what}"); }
+            change(&mut v);
+            assert_eq!(finish_job(&mut v, &mut j), Err(FsError::Busy), "{what}");
+            assert!(v.exists(&ALICE, "/home/alice/Trip/a.txt"), "{what}");
+        }
+    }
+
     #[test]
     fn transient_writeback_binding_invalidates_copy_proof() {
         let mut v = with_folder(100_000);

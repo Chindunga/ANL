@@ -130,9 +130,12 @@ request at a time, so no two operations interleave inside a file system. Between
   is detected during implicit writeback, the dirty copy is retained and shutdown/suspend may be refused.
   Restore and salvage check exclusive locks before their first slice and again before later writes.
   Restore without an explicit destination conservatively checks the source's parent, where the dated
-  destination is created. Restore and salvage also require continuity of AuraFS's non-reused
-  volume revision across each slice, including their own writes: an unrelated native edit can conservatively
-  interrupt the job. If a restore target becomes locked or the revision changes, unpublished staging is
+  destination is created. Between two slices of a copy, a move or a restore others may write. The volume counts its
+  changes and remembers what the newest were about (`aurafs/src/touched.rs`): one at a path that the job reads or
+  writes, below it or above it ends the job, and so does one that nothing is known of (a repair, raw writes, too many
+  at once). Logs and other people's files do not. On ext volumes a file can have several names, so there any change
+  counts. Salvage and the disk upgrade compare the file itself, whose blocks they hold. If a restore target becomes
+  locked or is changed, unpublished staging is
   discarded but a visible partial or replacement pathname is retained for inspection instead of being
   removed or overwritten. Restore destinations must be on the system volume (not under /media), outside the sealed /System
   tree and writable under the restoring caller’s current directory-creation permissions.

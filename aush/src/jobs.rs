@@ -115,7 +115,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let (c, p) = (self.cred(), self.abs(path));
         let all = match vfs::Reading::below(&mut self.fs, &c, &p) { Ok(k) => k, Err(e) => { r.lines.push(err(name, e.as_str())); return; } };
         // From the disk, not from memory. (Everybody's next reads take longer for it.)
-        if c.admin && self.fs.sync_all().is_ok() { self.fs.root.device().drop_cache(); }
+        if c.admin && self.fs.sync_all().is_ok() { self.fs.root.device_as_it_is().drop_cache(); }
         let healed = self.fs.root.healed();
         self.job_start(name, Work::Read(Box::new(Reading { all, healed })), r);
     }
@@ -164,7 +164,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         // AuraFS publishes salvage to the original inode. Recheck that the
         // pathname still reaches that file rather than a renamed replacement.
         let conflict = blocked(path).or_else(|| {
-            (!k.revision_matches(&self.fs.root)).then(|| String::from("the salvage destination volume changed"))
+            (!k.still_there(&mut self.fs.root)).then(|| String::from("the file was changed meanwhile"))
         }).or_else(|| {
             (!self.fs.stat(c, path).is_ok_and(|st| (st.ino, st.ctime) == origin)
                 || self.fs.mount_of(path).is_some() || !self.mac_allows(c, path, true))
@@ -272,16 +272,12 @@ pub(crate) mod tests {
         let r = s.call(DUP, &["/home/alice/Trip", "/media/vault"]);
         let n = r.later.expect("it goes on");
         assert!(r.lines.is_empty() && s.jobs_running() == 1);
-        // Reads remain available while a copy runs. A later copy also succeeds;
-        // overlapping writers on the same underlying volume can require retry.
+        // Another call in between, a second copy, and a line in a log; all is done, each with its own answer.
         assert_eq!(text(&s.call(READ, &["/home/alice/Trip/a.txt"]).lines), "one");
-        let mut done = Vec::new();
-        while s.jobs_running() > 0 { done.extend(s.jobs_pass()); }
-        assert!(done.len() == 1 && done[0].lines.is_empty() && done[0].job == n);
         let m = s.call(DUP, &["/home/alice/Trip/in", "/home/alice/other"]).later.unwrap();
-        done.clear();
-        while s.jobs_running() > 0 { done.extend(s.jobs_pass()); }
-        assert!(done.len() == 1 && done[0].lines.is_empty() && done[0].job == m);
+        let mut done = Vec::new();
+        while s.jobs_running() > 0 { s.fs.root.log("/var/log/some.log", b"a line\n").unwrap(); done.extend(s.jobs_pass()); }
+        assert!(done.len() == 2 && done.iter().all(|d| d.lines.is_empty() && (d.job == n || d.job == m)), "{:?}", done.iter().map(|d| text(&d.lines)).collect::<Vec<_>>());
         assert_eq!((text(&s.exec("read /media/vault/Trip/in/b.txt").lines), text(&s.exec("read ~/other/b.txt").lines)), ("two".into(), "two".into()));
         // Stopped: nothing of it stays, and it says so.
         let n = s.call(MOVE, &["/home/alice/Trip", "/media/vault/again"]).later.unwrap();
@@ -396,16 +392,20 @@ pub(crate) mod tests {
         assert_eq!(s.fs.read_file(&Cred::KERNEL, "/public/long"), Err(FsError::Corrupt));
         assert_eq!(s.fs.root.held(), (0, 0));
 
-        // Renaming the same inode away and back can keep its creation time
-        // and number: the non-reused volume revision still invalidates it.
+        // Renamed away and back it is the file that it was, and it goes on.
         let n = s.call(CHECK, &["salvage", "/public/long"]).later.unwrap();
         let before = s.fs.stat(&Cred::KERNEL, "/public/long").unwrap();
         s.fs.rename(&Cred::KERNEL, "/public/long", "/public/long-away").unwrap();
         s.fs.rename(&Cred::KERNEL, "/public/long-away", "/public/long").unwrap();
         let after = s.fs.stat(&Cred::KERNEL, "/public/long").unwrap();
         assert_eq!((before.ino, before.ctime), (after.ino, after.ctime));
-        let d = s.jobs_pass().into_iter().find(|d| d.job == n).expect("salvage stops on ABA");
-        assert!(text(&d.lines).contains("salvage destination volume changed"));
+        s.fs.write_file(&Cred::KERNEL, "/public/unrelated", b"new", false).unwrap();
+        assert!(s.jobs_pass().is_empty());
+        // Under another name it is not what was asked for.
+        s.fs.rename(&Cred::KERNEL, "/public/long", "/public/long-away").unwrap();
+        let d = s.jobs_pass().into_iter().find(|d| d.job == n).expect("salvage stops when the file is moved");
+        assert!(text(&d.lines).contains("the target changed or is no longer accessible"));
+        s.fs.rename(&Cred::KERNEL, "/public/long-away", "/public/long").unwrap();
         assert_eq!(s.fs.read_file(&Cred::KERNEL, "/public/long"), Err(FsError::Corrupt));
         assert_eq!(s.fs.root.held(), (0, 0));
 
@@ -415,6 +415,17 @@ pub(crate) mod tests {
         assert!(text(&d.lines).contains("stopped; the file is as it was") && s.fs.read_file(&Cred::KERNEL, "/public/long") == Err(FsError::Corrupt));
         assert_eq!(call(&mut s, CHECK, &["salvage", "/public/long"]).1, "it can be read again; 4088 of 1500000 bytes were lost and are zeros now");
         assert_eq!(call(&mut s, CHECK, &["salvage", "/public/long"]).1, "nothing in it is damaged; it stays as it is");
+        // Written anew meanwhile, with as much and within the same second: that stays.
+        s.fs.write_file(&Cred::KERNEL, "/public/again", &long, false).unwrap();
+        let n = s.call(CHECK, &["salvage", "/public/again"]).later.unwrap();
+        let before = s.fs.stat(&Cred::KERNEL, "/public/again").unwrap();
+        let other: Vec<u8> = long.iter().map(|b| !b).collect();
+        s.fs.write_file(&Cred::KERNEL, "/public/again", &other, false).unwrap();
+        let after = s.fs.stat(&Cred::KERNEL, "/public/again").unwrap();
+        assert_eq!((before.ino, before.ctime, before.size), (after.ino, after.ctime, after.size));
+        let d = s.jobs_pass().into_iter().find(|d| d.job == n).expect("salvage stops when the file is written");
+        assert!(text(&d.lines).contains("the file was changed meanwhile") && s.fs.read_file(&Cred::KERNEL, "/public/again").unwrap() == other);
+        assert_eq!(s.fs.root.held(), (0, 0));
         let now = s.fs.read_file(&Cred::KERNEL, "/public/long").unwrap();
         assert!(now.len() == long.len() && now.chunks(4088).zip(long.chunks(4088)).filter(|(a, b)| a != b).count() == 1);
         assert!(call(&mut s, CHECK, &["salvage", "/media/vault/none"]).1.contains("only files on the system disk"));
@@ -556,7 +567,7 @@ pub(crate) mod tests {
             s.fs.write_file(&Cred::KERNEL, dst, b"replacement", false).unwrap();
             if cancel { s.job_stop(n); }
             let d = s.jobs_pass().into_iter().find(|d| d.job == n).expect("restore stops after replacement");
-            assert!(text(&d.lines).contains("restore destination volume changed") && text(&d.lines).contains("replacement file was retained"));
+            assert!(text(&d.lines).contains("restore destination changed") && text(&d.lines).contains("replacement file was retained"));
             assert_eq!(s.fs.read_file(&Cred::KERNEL, dst).unwrap(), b"replacement");
         }
     }

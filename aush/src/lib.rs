@@ -1701,7 +1701,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     }
                     None => out.push(format!("{}{}  no health report (the drive or its controller gives none)", style::DIM, what)),
                 };
-                let h = self.fs.root.device().health();
+                let h = self.fs.root.device_as_it_is().health();
                 show(out, "system disk", h);
                 for (dev, d) in self.fs.disks.iter_mut() { let h = d.health(); show(out, dev, h); }
             }
@@ -1910,7 +1910,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             SYNC if a.first() == Some(&"drop") => {
                 if !c.admin { out.push(err(name, "only the admin drops the cache")); }
                 else if let Err(e) = self.fs.sync_all() { out.push(err(name, e.as_str())); }
-                else { let n = self.fs.root.device().drop_cache(); out.push(format!("{}synced; {} cached block(s) dropped", style::OK, n)); }
+                else { let n = self.fs.root.device_as_it_is().drop_cache(); out.push(format!("{}synced; {} cached block(s) dropped", style::OK, n)); }
             }
             SYNC => match self.fs.sync_all() {
                 Ok(()) => out.push(format!("{}{} synced", style::OK, match self.fs.visible(&c).len() { 0 => String::from("volume"), n => format!("{} volumes", 1 + n) })),

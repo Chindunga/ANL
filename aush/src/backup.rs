@@ -254,7 +254,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         // Lock admission can happen between any two steps (including during
         // cancellation). Never unlink the partial pathname on a conflict.
         let conflict = if !b.restoring.revision_matches(&self.fs.root) {
-            Some(String::from("the restore destination volume changed; retry after inspecting retained files"))
+            Some(String::from("the restore destination changed; retry after inspecting retained files"))
         } else { b.restoring.next_path().and_then(|p| {
             let p = self.abs(p);
             blocked(&p).or_else(|| {

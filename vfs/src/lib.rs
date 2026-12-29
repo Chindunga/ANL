@@ -272,6 +272,8 @@ pub trait Volume {
     fn read_only(&self) -> bool { false }
     /// Runtime mount incarnation and conservative mutation generation. Untracked volumes fail closed.
     fn move_revision(&self) -> Option<(u64, u64)> { None }
+    /// Whether nothing was changed since `revision` at `path`, in it or above it. False too where that cannot be told.
+    fn untouched_since(&self, _revision: (u64, u64), _path: &str) -> bool { false }
     /// Backend incarnation, including independent daemon restarts. None means unavailable.
     fn move_backend_epoch(&self) -> Option<u64> { Some(0) }
     /// During a checked transfer slice, do not silently reconnect to a different backend.
@@ -485,6 +487,8 @@ pub struct Vfs<D: BlockDevice> {
     log: changes::Log,
     bindings: binding::Bindings,
     move_mapping_revision: Option<u64>,
+    /// What the newest of those were.
+    mapped: aurafs::touched::Touched,
     boot_slots: Option<(u32, [u8; 32])>,
 }
 
@@ -525,7 +529,7 @@ fn dir_listing(name: &str, a: Access) -> Listing {
 }
 
 impl<D: BlockDevice> Vfs<D> {
-    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new(), locked: Vec::new(), spare: Vec::new(), disks: Vec::new(), cache: None, mounted: 0, log: changes::Log::default(), bindings: binding::Bindings::new(), move_mapping_revision: Some(0), boot_slots: None } }
+    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new(), locked: Vec::new(), spare: Vec::new(), disks: Vec::new(), cache: None, mounted: 0, log: changes::Log::default(), bindings: binding::Bindings::new(), move_mapping_revision: Some(0), mapped: aurafs::touched::Touched::new(true), boot_slots: None } }
 
     /// Only native AuraFS uses the pathname/inode rules the mapping cache can currently enforce.
     /// Other volumes can still be read privately; shared/explicit writeback needs alias-aware identity.
@@ -557,7 +561,9 @@ impl<D: BlockDevice> Vfs<D> {
         let origin = self.mapping_origin(c, &path)?;
         self.check_write(c, &path)?;
         let binding = self.bindings.get(&path, origin)?;
-        self.move_mapping_revision = self.move_mapping_revision.and_then(|n| n.checked_add(1));
+        let before = self.move_mapping_revision;
+        self.move_mapping_revision = before.and_then(|n| n.checked_add(1));
+        if let (Some(a), Some(b)) = (before, self.move_mapping_revision) { self.mapped.note(a, b, &[&path]); }
         Ok(binding)
     }
 

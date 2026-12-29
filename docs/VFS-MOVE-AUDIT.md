@@ -56,7 +56,7 @@ A removal manifest by path alone could mitigate the first repro but still delete
 
 ### Residual constraints
 
-This is a conservative storage-wide guard, not a transaction across two devices. Unrelated edits on either participating storage can cause a retryable Busy; partial or complete destination data may remain intentionally. The caller should inspect retained copies before retrying. There is no automatic merge or overwrite policy. A successful destination flush relies on the device/backend honoring its durability contract. Independently writable hardware/device aliases (including malformed overlapping partitions), malicious media and physical removal after deletion are outside that contract. Mandatory file-lock integration across shell jobs and kernel callers, case/alias-specific identity checks for more permissive concurrency, and destructive power-loss and real-device tests remain additional work. Do not equate the new in-tree tests with verified hardware or runtime results.
+This is a guard, not a transaction across two devices. (Since the merge into `claude`, unrelated edits do not cause a Busy any more: see "What a change was about" below.) Partial or complete destination data may remain intentionally. The caller should inspect retained copies before retrying. There is no automatic merge or overwrite policy. A successful destination flush relies on the device/backend honoring its durability contract. Independently writable hardware/device aliases (including malformed overlapping partitions), malicious media and physical removal after deletion are outside that contract. Mandatory file-lock integration across shell jobs and kernel callers, case/alias-specific identity checks for more permissive concurrency, and destructive power-loss and real-device tests remain additional work. Do not equate the new in-tree tests with verified hardware or runtime results.
 
 ### CI follow-up: foreign link payload size
 
@@ -122,8 +122,7 @@ Salvage and checksum upgrade also validate the non-reused native revision before
 a staged inode. Recursive ownership, label and inherited access changes check affected trees. Native restore now validates
 the requesting user’s destination creation permissions, rejects protected /System and mounted /media
 paths, and refuses existing directories instead of changing their attributes.
-The coarse restore and salvage revision checks may stop work on unrelated filesystem edits; retry
-after inspecting retained files. Checksum upgrade instead discards stale staging, re-examines the
+(The coarse restore and salvage revision checks stopped work on unrelated filesystem edits; they no longer do.) Checksum upgrade instead discards stale staging, re-examines the
 current inode, and restarts it only if it still needs sums. A concurrent checksummed write is kept.
 Progress and transient handle numbers are bound to one mount; an unrelated mount cannot resume
 or cancel another mount's staging. Repeated edits may postpone conversion of an old file. Added host regressions for backup postponement, mid-job locks, restore replacement
@@ -158,3 +157,20 @@ filesystem operations. Application logs check the generated active file and rota
 when a damaged tail requires rotation; refusal leaves the protected output intact.
 Kernel-internal service fallback logs, crash retention, persistent network configuration
 and raw device or hardware aliases need explicit separate mutation policy.
+
+### What a change was about (merge into `claude`, 2026-12-29)
+
+The storage-wide guard ended nearly every long transfer on a computer in use: each line in a log on the system disk was
+a change between two slices. The revision stays as it was, and with it every place that counts one. New is a bounded
+record of what the newest changes were about (`aurafs/src/touched.rs`, 512 entries, 64 KiB of paths), kept by AuraFS
+itself, by the wrapper around each mounted volume and for mapping bindings.
+
+- When the revision is another one at the start of a slice, the transfer goes on only if every change since then is in the
+  record, without a gap, and none was at its source or destination, below them or above them.
+- Whatever does not say what it is about leaves a gap, and so ends the transfer as before: repairs, checks, raw device
+  access, key rotation, a restarted file server, quota changes, failed writes, a record that ran over.
+- Staging that is not published, unlocking a key and starting the disk again after sleep change no path.
+- On FAT and exFAT names are compared without regard to capitals, and a name with `~` counts as any name. Ext volumes
+  have links, so there every change still ends the transfer.
+- Salvage and the checksum upgrade compare the inode, with its list of blocks, with the one they hold. Held blocks are never
+  given to other contents, so an equal inode is the same file with the same contents.

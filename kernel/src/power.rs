@@ -262,7 +262,7 @@ pub fn sleep_now(s: &mut Sess, locks: &crate::fslock::Locks<crate::proc::CallReq
     if phase() == Phase::Running { enter(Phase::Preparing); }
     // Finish the durability preflight before requesting any driver's suspension.
     let synced = if crate::faultinj::fail(crate::faultinj::Point::SleepFlush) || !crate::memserve::flush_writebacks(s, locks) { Err(aurafs::FsError::Io) }
-        else { s.fs.sync_all().and_then(|_| aurafs::BlockDevice::flush(s.fs.device())) };
+        else { s.fs.sync_all().and_then(|_| aurafs::BlockDevice::flush(s.fs.device_as_it_is())) };
     if let Err(e) = synced {
         enter(Phase::Running);
         remember(format!("S3 refused: storage flush failed: {}", e.as_str()));
@@ -392,7 +392,7 @@ pub fn sleep_now(s: &mut Sess, locks: &crate::fslock::Locks<crate::proc::CallReq
     // Contract drivers set their devices up again before anything asks them for work.
     let (up, up_log) = crate::udrv::pm_round(Step::Resume, RESUME_MS);
     log.extend(up_log);
-    match s.fs.device().restart() { true => log.push(String::from("[ ok ] resume: root disk restarted")), false => log.push(String::from("[fail] resume: root disk did not come back")) }
+    match s.fs.device_as_it_is().restart() { true => log.push(String::from("[ ok ] resume: root disk restarted")), false => log.push(String::from("[fail] resume: root disk did not come back")) }
     for (name, ok) in s.fs.restart_mounts() {
         log.push(if ok { format!("[ ok ] resume: /media/{} disk restarted", name) } else { format!("[fail] resume: /media/{} disk did not come back", name) });
     }

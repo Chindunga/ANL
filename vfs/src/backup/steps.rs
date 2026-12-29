@@ -338,10 +338,12 @@ pub struct Restoring {
     mount: Option<u64>,
     revision: Revision,
     caller: Cred,
+    /// All it puts back is here or below.
+    top: String,
     pub files: u32,
 }
 /// A path or inode identity alone cannot exclude unlink/reuse, including
-/// same-second ABA. The native volume revision covers all earlier mutations.
+/// same-second ABA. The native volume counts its mutations, and knows what the newest were about.
 #[derive(Clone, Copy)]
 enum Revision { Unstarted, Known((u64, u64)), Lost }
 /// A long file being put back: the pieces to come, the next at the end. `fresh`: it shows when it is complete;
@@ -367,16 +369,16 @@ impl Restoring {
         if base.is_empty() { dst.provision_dir(to, c.uid, Sphere::Private)?; }
         left.reverse();
         let revision = dst.move_revision().ok_or(FsError::Busy)?;
-        Ok(Restoring { left, long: None, mount: Some(revision.0), revision: Revision::Known(revision), caller: *c, files: 0 })
+        Ok(Restoring { left, long: None, mount: Some(revision.0), revision: Revision::Known(revision), caller: *c, top: normalize("/", to), files: 0 })
     }
     pub fn one(item: &Item, to: &str) -> Restoring {
-        Restoring { left: vec![(item.clone(), to.to_string())], long: None, mount: None, revision: Revision::Unstarted, caller: *KERNEL, files: 0 }
+        Restoring { left: vec![(item.clone(), to.to_string())], long: None, mount: None, revision: Revision::Unstarted, caller: *KERNEL, top: normalize("/", to), files: 0 }
     }
 
-    /// Whether the destination volume was untouched between slices.
+    /// Whether nothing was changed between slices where this puts things, below it or above it.
     pub fn revision_matches<D: BlockDevice>(&self, dst: &AuraFs<D>) -> bool {
         match self.revision {
-            Revision::Known(revision) => dst.move_revision() == Some(revision),
+            Revision::Known(revision) => dst.untouched_since(revision, &self.top),
             Revision::Unstarted => dst.move_revision().is_some(),
             Revision::Lost => false,
         }

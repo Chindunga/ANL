@@ -10,9 +10,8 @@ pub struct Salvage {
     fill: u8,
     /// The least that can be told apart: what one block holds.
     unit: u64,
-    // Inode number and timestamps are not unique across unlink/reuse or
-    // same-second changes. Only this mounted volume revision proves continuity.
-    revision: (u64, u64),
+    // Handles are local to one mount.
+    mount: u64,
     active: bool,
     pub size: u64,
     /// How many bytes were lost, so far.
@@ -20,9 +19,9 @@ pub struct Salvage {
 }
 
 impl Salvage {
-    /// Whether the mounted volume has not changed since the preceding slice.
-    pub fn revision_matches<D: BlockDevice>(&self, fs: &AuraFs<D>) -> bool {
-        self.active && fs.move_revision() == Some(self.revision)
+    /// Whether the file is what it was when this began, and on the volume that it began on.
+    pub fn still_there<D: BlockDevice>(&self, fs: &mut AuraFs<D>) -> bool {
+        self.active && fs.move_incarnation() == Some(self.mount) && fs.as_held(self.from)
     }
 }
 
@@ -30,7 +29,7 @@ impl<D: BlockDevice> AuraFs<D> {
     /// Begins with the file at `path`: whoever may write to it. Its date stays, as nobody changed it. `Unsupported`: a
     /// file sealed as one, which is lost as one.
     pub fn salvage(&mut self, c: &Cred, path: &str, fill: u8) -> Result<Salvage> {
-        if self.move_revision().is_none() { return Err(FsError::Busy); }
+        let Some((mount, _)) = self.move_revision() else { return Err(FsError::Busy) };
         let ino = self.resolve(c, path)?;
         let n = self.inode(ino)?;
         if n.kind == NodeKind::Dir { return Err(FsError::IsDir); }
@@ -41,39 +40,26 @@ impl<D: BlockDevice> AuraFs<D> {
             Ok(f) => {
                 let to = self.next_id();
                 self.fresh.insert(to, f);
-                let Some(revision) = self.move_revision() else {
-                    self.release(from);
-                    self.abandon(to);
-                    return Err(FsError::Busy);
-                };
                 let unit = if n.flags & F_COMPRESSED != 0 { BLOCK } else if n.flags & F_ENCRYPTED != 0 { sealed::BODY } else if n.flags & F_CHECKED != 0 { checked::BODY } else { BLOCK };
-                Ok(Salvage { from, to, at: 0, fill, unit: unit as u64, revision, active: true, size, lost: 0 })
+                Ok(Salvage { from, to, at: 0, fill, unit: unit as u64, mount, active: true, size, lost: 0 })
             }
             Err(e) => { self.release(from); Err(e) }
         }
     }
     /// Goes on with it; true when it is done. A file that is not damaged stays as it is.
     pub fn salvage_step(&mut self, s: &mut Salvage) -> Result<bool> {
-        if !s.revision_matches(self) {
+        if !s.still_there(self) {
             self.salvage_stop(s);
             return Err(FsError::Busy);
         }
-        let mut r = self.salvage_part(s);
-        // The staged blocks written by this own slice advance the revision.
-        // Never accept a missing or wrapped/unavailable revision as a proof.
-        if r == Ok(false) {
-            match self.move_revision() {
-                Some(revision) => s.revision = revision,
-                None => r = Err(FsError::Busy),
-            }
-        }
+        let r = self.salvage_part(s);
         if !matches!(r, Ok(false)) { self.salvage_stop(s); }
         r
     }
     pub fn salvage_stop(&mut self, s: &mut Salvage) {
         // A numeric handle is local to its mount. Neither a rejected step
         // on another volume nor a repeated stop may free a different job.
-        if !s.active || self.move_incarnation() != Some(s.revision.0) { return; }
+        if !s.active || self.move_incarnation() != Some(s.mount) { return; }
         s.active = false;
         self.release(s.from);
         self.abandon(s.to);
