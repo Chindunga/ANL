@@ -173,6 +173,18 @@ fn shelf(d: &mut Desktop) {
         d.handle(Event::Pointer { x: to.0, y: to.1 }, p);
         d.render(); save(d.back(), name);
     }
+    // Let go there, it goes from the shelf, which closes up step by step.
+    d.handle(Event::Pointer { x: x - 190, y: y - 6 }, p);
+    d.render();
+    d.set_effect("windows", true);
+    d.render();
+    d.handle(Event::Pointer { x: x - 260, y: y - 6 }, p);
+    d.render();
+    for k in 0..4 { d.tick(50_316 + 48 * k, p); d.render(); save(d.back(), &format!("shelf-glide-{k}")); }
+    d.surface_from("", 41, 200, 120, "Another").expect("a window");
+    d.render();
+    for k in 0..4 { d.tick(50_616 + 48 * k, p); d.render(); save(d.back(), &format!("shelf-comes-{k}")); }
+    d.set_effect("windows", false);
     d.handle(Event::Key(Key::Escape), p); d.handle(Event::Button(false), p);
     d.handle(Event::Key(Key::FocusShelf), p);
     for _ in 0..2 { d.handle(Event::Key(Key::BackTab), p); }

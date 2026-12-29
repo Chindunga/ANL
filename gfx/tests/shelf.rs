@@ -375,6 +375,89 @@ fn an_icon_is_dragged_to_where_it_belongs() {
     }
 }
 
+/// How wide the red of Paint's icon is on the shelf now, and where its middle is.
+fn red(t: &T) -> (usize, usize) {
+    let is = |c: u32| c >> 16 & 255 > 180 && c >> 8 & 255 < 80 && c & 255 < 80;
+    let all: Vec<usize> = (0..1280).filter(|x| (732..776).any(|y| is(t.d.back().px[y * 1280 + x]))).collect();
+    if all.is_empty() { (0, 0) } else { (all[all.len() - 1] - all[0] + 1, (all[all.len() - 1] + all[0]) / 2) }
+}
+
+#[test]
+fn icons_glide_to_their_places() {
+    for rtl in [false, true] {
+        let mut t = T::new();
+        t.d.locale.rtl = rtl;
+        t.d.set_theme(false);
+        t.d.set_effect("windows", true);
+        t.draw();
+        let mut now = 5000;
+        // Frames until nothing is due any more.
+        let run = |t: &mut T, now: &mut u64| {
+            let mut all = 0;
+            loop {
+                *now += 16;
+                t.d.tick(*now, &mut t.p);
+                if t.d.next_wake() > *now + 16 || all > 60 { t.draw(); return all; }
+                t.draw();
+                all += 1;
+            }
+        };
+        run(&mut t, &mut now);
+        t.d.trace.clear();
+        // One is let go two places further. For the pointer and the reader it is there at once.
+        let (from, to) = (t.at("Files"), t.at("Find"));
+        t.take(from, to);
+        assert_eq!(t.on(), "Terminal, Find, Files, Settings, Notes, Public folder");
+        assert!(run(&mut t, &mut now) >= 8);
+        t.d.trace.clear();
+        t.ev(Event::Button(false));
+        assert_eq!(t.at("Files"), to);
+        run(&mut t, &mut now);
+        assert!(t.d.trace.iter().any(|l| l.starts_with("shelf: in place after ")), "{:?}", t.d.trace);
+        // One that comes grows, and the others make room.
+        t.window(7, "paint", "Paint");
+        t.draw();
+        let mut wide = vec![red(&t).0];
+        loop {
+            now += 16;
+            t.d.tick(now, &mut t.p);
+            t.draw();
+            wide.push(red(&t).0);
+            if t.d.next_wake() > now + 16 { break; }
+        }
+        let (full, place) = (red(&t).0, t.at("Paint").0 as usize);
+        assert!(wide.len() > 8 && wide[0] == 0 && wide[3] > 0 && wide.iter().any(|&w| w > full) && full > 20, "{wide:?}");
+        assert!(red(&t).1.abs_diff(place) <= 1, "{} {place}", red(&t).1);
+        // It goes to another place in steps as well, and is there at once for the pointer: a click there is one on it.
+        t.click("Settings");
+        run(&mut t, &mut now);
+        let was = red(&t).1;
+        t.take(t.at("Files"), (640, 300));
+        t.ev(Event::Button(false));
+        assert_eq!(t.on(), "Terminal, Find, Settings., Notes, Paint., Public folder");
+        let (on_the_way, to) = (red(&t).1, t.at("Paint").0 as usize);
+        assert!(was.abs_diff(to) > 20 && on_the_way.abs_diff(was) < 4, "{was} {on_the_way} {to}");
+        t.click("Paint");
+        assert_eq!(t.d.focused(), Some(App::Client(0)));
+        run(&mut t, &mut now);
+        assert!(red(&t).1.abs_diff(to) <= 1, "{} {to}", red(&t).1);
+        // One that goes shrinks.
+        t.d.surface_gone(7);
+        t.draw();
+        let first = red(&t).0;
+        now += 16; t.d.tick(now, &mut t.p); t.draw();
+        now += 48; t.d.tick(now, &mut t.p); t.draw();
+        let later = red(&t).0;
+        now += 600; t.d.tick(now, &mut t.p); t.draw();
+        assert!(first + 2 >= full && later < full && later > 0 && red(&t).0 == 0, "{full} {first} {later} {}", red(&t).0);
+        // Without movements it is there with the next frame.
+        t.d.set_effect("windows", false);
+        t.window(8, "paint", "Paint");
+        t.draw();
+        assert_eq!(red(&t).0, full);
+    }
+}
+
 #[test]
 fn what_is_open_is_kept_by_dragging_it() {
     let mut t = T::new();

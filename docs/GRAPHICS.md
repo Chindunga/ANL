@@ -558,6 +558,9 @@ Next:
      measures how long it takes to put a million pixels together, and windows move at 8 ms or less.
      `theme effects windows on|off` decides that for good; `all on` goes back to measuring.
      On the build machine a step of a 760 by 486 window takes up to 7 ms, most of it the composition of the desktop itself.
+   - **Icons that glide** (`desktop/shelfslide.rs`), likewise: when an app opens or goes, or an icon is dragged, the others make
+     room or close up in 180 ms, the new one grows, the one that goes shrinks, and one that is let go goes from the hand to its
+     place. Presses and the screen reader go by the places everything is on its way to. Another person's shelf is there at once.
    - **Panels that fade** (`desktop/fade.rs`), on the same computers and with the same switch: menus, the panels of the bar, Find, the
      sheets, the notes in the middle of the screen, another desktop, and light and dark. What is new is there at once
      and takes keys and presses; for 70 to 180 ms its part of the screen still shows some of what was there in the frame

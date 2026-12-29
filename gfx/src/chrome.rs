@@ -683,6 +683,8 @@ pub struct ShelfLook {
     pub away: bool,
     /// What is held would go there.
     pub lit: bool,
+    /// On its way to its place: how far from it, and how much of its size is still missing (less than 0: it is too large).
+    pub dx: f32, pub dy: f32, pub less: f32,
 }
 pub const SHELF_LIGHTS: u8 = 8;
 
@@ -692,15 +694,16 @@ pub fn shelf(cv: &mut Canvas, place: &ShelfPlace, signs: &[(icons::Sign, ShelfLo
     cv.shadow(sx, sy + 6.0, sw, SHELF_H, SHELF_R, 18.0, BLACK, 0.45);
     cv.glass(sx, sy, sw, SHELF_H, SHELF_R, 12, GLASS_TINT, 0.64);
     cv.stroke_rrect(sx, sy, sw, SHELF_H, SHELF_R, 1.0, WHITE, 0.24);
-    for ((it, ix), (sign, look)) in place.items().iter().zip(signs) {
-        if *it == ShelfItem::Public { cv.fill_rect((ix - place.icon * 0.5 - 15.0) as i32, (sy + 14.0) as i32, 1, 36, WHITE, 0.18); }
-        if look.away { continue; }
-        let (d, y) = (place.icon, sy + SHELF_MID);
+    for (&(it, ix), (sign, look)) in place.items().iter().zip(signs) {
+        let ix = ix + look.dx;
+        if it == ShelfItem::Public { cv.fill_rect((ix - place.icon * 0.5 - 15.0) as i32, (sy + 14.0) as i32, 1, 36, WHITE, 0.18); }
+        let (d, y) = (place.icon * (1.0 - look.less), sy + SHELF_MID + look.dy);
+        if look.away || d < 1.0 { continue; }
         if look.lit { cv.fill_rrect(ix - d * 0.5 - 5.0, y - d * 0.5 - 5.0, d + 10.0, d + 10.0, d * 0.28 + 5.0, WHITE, 0.55); }
-        sign.draw(cv, *ix, y, d);
+        sign.draw(cv, ix, y, d);
         if look.pressed { cv.fill_rrect(ix - d * 0.5, y - d * 0.5, d, d, d * 0.28, BLACK, 0.32); }
         let light = if look.light > 0 { look.light as f32 / SHELF_LIGHTS as f32 } else if look.open { 1.0 } else { continue };
-        cv.fill_circle(*ix, sy + SHELF_H - 6.5, 2.5, accent, light);
+        cv.fill_circle(ix, sy + SHELF_H - 6.5, 2.5, accent, light);
     }
 }
 /// The middle of its icons, from its upper edge.

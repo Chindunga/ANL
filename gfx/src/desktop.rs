@@ -51,6 +51,7 @@ mod region;
 mod select;
 mod shelf;
 mod shelfdrag;
+mod shelfslide;
 pub use shelf::Do;
 mod shoot;
 mod sound;
@@ -5043,6 +5044,7 @@ impl Desktop {
         // The sign-in screen is drawn whole.
         if self.locked.is_some() { self.comp.present_full(); } else { self.settle_bodies(); }
         self.settle_motion();
+        self.settle_shelf();
         self.update_lift();
         self.settle_fades();
         self.prof = [tsc() - t0, 0, 0, 0];
@@ -5063,7 +5065,7 @@ impl Desktop {
         // The switcher shows every window small: whatever changed in one changed there too.
         if let (true, Some(r)) = (partial, self.switcher_extent()) { let r = self.on_screen(r); self.comp.also(r); }
         // The glass of the shelf, of the Find panel and of a toast blurs what lies under it: a change there changes all of it.
-        if partial { let s = self.shelf_place(); self.under_glass(Rect::new(s.x, s.y, s.w, SHELF_H), false); }
+        if partial { let s = self.shelf_now().place; self.under_glass(Rect::new(s.x, s.y, s.w, SHELF_H), false); }
         if partial && self.find_open { let (x, y, w, h) = chrome::find_rect(self.w as f32, chrome::FIND_ROWS); self.under_glass(Rect::new(x, y, w, h), false); }
         if partial && self.toast.is_some() { self.under_glass(lock::toast_extent(self.w as f32), self.toast_at != self.toast_dx()); }
         if partial && (self.ime.is_some() || !self.ime_caption.is_empty()) {

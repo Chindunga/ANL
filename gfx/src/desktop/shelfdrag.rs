@@ -128,6 +128,8 @@ impl Desktop {
             return Some(Redraw::Full);
         }
         self.label_goes();
+        let (x, y) = Self::held_at(&h);
+        self.shelf_let_go(h.it, self.over_x(x), y, h.side);
         if self.shelf.kept != h.before { self.shelf_store(p); } else { self.trace.push(String::from("shelf: as it was")); }
         Some(Redraw::Full)
     }
@@ -230,7 +232,7 @@ impl Desktop {
         (1 + up * (chrome::SHELF_LIGHTS as u64 - 1) / STEPS) as u8
     }
     pub(super) fn shelf_tick(&mut self, p: &mut dyn Provider) -> bool {
-        let mut new = false;
+        let mut new = self.slide_tick();
         if let Some((it, _)) = self.shelf.rests.filter(|r| self.now >= r.1) {
             // Once, as long as the pointer stays there.
             self.shelf.rests = Some((it, NEVER));
@@ -251,7 +253,7 @@ impl Desktop {
     pub(super) fn shelf_wake(&self) -> Option<u64> {
         let rests = self.shelf.rests.map(|r| r.1).filter(|&t| t != NEVER);
         let first = self.shelf.starting.iter().map(|s| if self.lights_move() { self.now - self.now.saturating_sub(s.1) % STEP_MS + STEP_MS } else { s.1 + START_MS }).min();
-        rests.into_iter().chain(first).min()
+        rests.into_iter().chain(first).chain(self.slide_wake()).min()
     }
 
     fn item_sign(&self, it: ShelfItem) -> Sign {
@@ -260,9 +262,9 @@ impl Desktop {
             it => Sign::Own(it.own().map_or(icons::AppIcon::Program, |o| o.3)),
         }
     }
-    /// The icons that go with it.
-    pub(super) fn shelf_signs(&self, now: &shelf::Drawn) -> Vec<(Sign, chrome::ShelfLook)> {
-        now.place.items().iter().zip(now.look).map(|((it, _), look)| (self.item_sign(*it), look)).collect()
+    /// The icons that go with it, and those of what is gone.
+    pub(super) fn shelf_signs(&self, now: &shelf::Drawn) -> (Vec<(Sign, chrome::ShelfLook)>, Vec<Sign>) {
+        (now.place.items().iter().zip(now.look).map(|((it, _), look)| (self.item_sign(*it), look)).collect(), now.gone.iter().map(|g| self.item_sign(g.0)).collect())
     }
 }
 

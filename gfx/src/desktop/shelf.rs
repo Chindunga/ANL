@@ -35,19 +35,21 @@ pub(super) struct Shelf {
     pub rests: Option<(ShelfItem, u64)>,
     /// Programs (`faces`) that were started and have no window yet, and when that was.
     pub starting: Vec<(u8, u64)>,
+    pub slide: shelfslide::Slide,
 }
 impl Default for Shelf {
-    fn default() -> Self { Self { kept: SHELF_FIRST.to_vec(), faces: Vec::new(), held: None, lit: None, rests: None, starting: Vec::new() } }
+    fn default() -> Self { Self { kept: SHELF_FIRST.to_vec(), faces: Vec::new(), held: None, lit: None, rests: None, starting: Vec::new(), slide: Default::default() } }
 }
 
-/// What the shelf looks like: where everything is and how it is drawn, and the item whose name shows over it, with whether the
-/// keyboard is there.
+/// What the shelf looks like: where everything is and how it is drawn, the item whose name shows over it, with whether the
+/// keyboard is there, and what is still seen of icons that have gone.
 #[derive(Clone, PartialEq)]
-pub(super) struct Drawn { pub place: ShelfPlace, pub look: [ShelfLook; SHELF_MOST], name: Option<(f32, bool, String)> }
+pub(super) struct Drawn { pub place: ShelfPlace, pub look: [ShelfLook; SHELF_MOST], name: Option<(f32, bool, String)>, pub gone: Vec<(ShelfItem, f32, f32, f32)> }
 impl Drawn {
-    /// `signs` as [`Desktop::shelf_signs`] has them; `w`: how wide the screen is.
-    pub(super) fn draw(&self, cv: &mut Canvas, f: &mut Fonts, signs: &[(Sign, ShelfLook)], accent: Color, w: f32) {
-        chrome::shelf(cv, &self.place, signs, accent);
+    /// `signs` as [`Desktop::shelf_signs`] has them, and the icons of what is gone; `w`: how wide the screen is.
+    pub(super) fn draw(&self, cv: &mut Canvas, f: &mut Fonts, signs: &(Vec<(Sign, ShelfLook)>, Vec<Sign>), accent: Color, w: f32) {
+        chrome::shelf(cv, &self.place, &signs.0, accent);
+        for (&(_, x, y, side), sign) in self.gone.iter().zip(&signs.1) { if side >= 1.0 { sign.draw(cv, x, y, side); } }
         let Some((x, keys, name)) = &self.name else { return };
         let (y, face) = (self.place.y, crate::text::Face::Semibold);
         if *keys {
@@ -174,16 +176,21 @@ impl Desktop {
         chrome::shelf_layout(&all[..n + 1], self.w as f32, self.h as f32)
     }
     pub(super) fn shelf_now(&self) -> Drawn {
-        let place = self.shelf_place();
+        let to = self.shelf_place();
+        let (place, off, gone) = self.shelf_seen(&to);
         let mut look = [ShelfLook::default(); SHELF_MOST];
         let held = self.shelf.held.as_ref().map(|h| (h.it, h.moved));
-        for (o, &(it, _)) in look.iter_mut().zip(place.items()) {
-            *o = ShelfLook { open: self.is_open(it), light: self.shelf_light(it), pressed: held == Some((it, false)), away: held == Some((it, true)), lit: self.shelf.lit == Some(it) };
+        for ((o, off), &(it, _)) in look.iter_mut().zip(off).zip(to.items()) {
+            *o = ShelfLook { open: self.is_open(it), light: self.shelf_light(it), pressed: held == Some((it, false)), away: held == Some((it, true)), lit: self.shelf.lit == Some(it),
+                dx: off.dx, dy: off.dy, less: 1.0 - off.size };
         }
         // (Under a pointer that rests there may be another one by now than when it came.)
         let over = self.shelf_over.and_then(|_| place.at(self.over_at().0)).or(self.shelf.lit).map(|i| (i, false));
-        let name = self.shelf_focus.map(|i| (i, true)).or(over).and_then(|(it, keys)| place.middle_of(it).map(|x| (x, keys, self.shelf_name(it))));
-        Drawn { place, look, name }
+        let name = self.shelf_focus.map(|i| (i, true)).or(over).and_then(|(it, keys)| {
+            let k = to.items().iter().position(|i| i.0 == it)?;
+            Some((to.items()[k].1 + off[k].dx, keys, self.shelf_name(it)))
+        });
+        Drawn { place, look, name, gone }
     }
     /// Whether a name shows over it: of what the keyboard is on, or else the pointer.
     pub(super) fn shelf_named(&self) -> bool { self.shelf_focus.is_some() || self.shelf_over.is_some() }
@@ -233,6 +240,8 @@ impl Desktop {
     /// What the person kept (`known`; empty: what everybody starts with). What is not installed any more is left out.
     pub(super) fn shelf_set(&mut self, value: &str, p: &mut dyn Provider) {
         self.shelf_gives_up();
+        // (It is another shelf: nothing glides from the one to the other.)
+        self.shelf.slide = Default::default();
         self.shelf.kept = match value {
             "" => SHELF_FIRST.to_vec(),
             "-" => Vec::new(),
