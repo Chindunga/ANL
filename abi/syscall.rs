@@ -1336,6 +1336,10 @@ pub mod usb {
     pub const O_PRN_SLOT: usize = 116;
     pub const O_PRN_LINE: usize = 120;
     pub const O_PRN_TAKEN: usize = 124;
+    /// Kernel-written: which lights of the keyboards are on (`LIGHT_*`, the bits of a USB keyboard's report). The driver tells
+    /// every keyboard, also one that comes later; one without lights refuses, and is asked no more.
+    pub const O_LIGHTS: usize = 128;
+    pub const LIGHT_CAPS: u32 = 2;
     /// The printers on the bus, `PRN_SLOTS` entries of `PRN_BYTES`: how it is spoken to (`WAY_*`), vendor << 16 | product, a
     /// number made from its serial number (0: it has none), its name and the languages it reads (ASCII, NUL padded).
     pub const PRN_AT: usize = BYTES - PRN_SLOTS * PRN_BYTES;

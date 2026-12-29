@@ -329,6 +329,8 @@ impl Boxes {
         wr32(self.usb + sysabi::usb::O_READY as u64, 0);
         true
     }
+    /// The lights that keyboards are to show.
+    pub fn lights(&self) -> u32 { rd32(self.usb + sysabi::usb::O_LIGHTS as u64) }
     pub fn epochs(&self) -> (u32, u32) { (rd32(self.blk + sysabi::blk::O_EPOCH as u64), rd32(self.usb + sysabi::usb::O_EPOCH as u64)) }
     pub fn ready(&self, e: (u32, u32)) {
         wr32(self.blk + sysabi::blk::O_ACK as u64, e.0);

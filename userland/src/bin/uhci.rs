@@ -435,6 +435,7 @@ fn main() -> i32 {
         // Acknowledge USBINT and USBERRINT (write 1 to clear) before looking at the schedule.
         b.hc.w16(STS, 0x3);
         let mut work = false;
+        b.lights = boxes.lights();
         for r in b.poll() { boxes.report(&r); work = true; }
         if core::mem::take(&mut b.changed) {
             boxes.describe(&b.describe(), b.devices.len());

@@ -22,8 +22,9 @@ pub fn devices() -> usize {
 
 /// Moves what the driver passed on into the keyboard and mouse queues; returns how many bytes.
 pub fn poll() -> usize {
-    crate::udrv::ps2_with(|u, _| {
+    crate::udrv::ps2_with(|u, pid| {
         if rd32(u, O_MAGIC) != MAGIC { return 0; }
+        crate::keyboard::light(u, pid);
         let head = rd32(u, O_EV_HEAD);
         let mut tail = rd32(u, O_EV_TAIL);
         // A driver that claims more than a ring's worth is wrong; skip to what the ring can hold.

@@ -351,7 +351,8 @@ as the setting `keyboard`, so the sign-in screen has it after a restart.
 Ctrl+C is Ctrl and the C key while Hebrew is typed.
 
 **Caps Lock** makes letters capital, and Shift small ones again; digits and signs stay. The bar and the sign-in screen show
-CAPS, and the sign-in screen says "Caps Lock is on." under the field. The light on the keyboard is not switched yet.
+CAPS, and the sign-in screen says "Caps Lock is on." under the field. The light on the keyboard shows it too, on every
+keyboard that is connected, whichever the key was pressed on.
 
 On every layout with a third level the right Alt key is AltGr. A dead key composes with the next letter; before a space it
 types its own sign, and before a letter it does not compose with, both.

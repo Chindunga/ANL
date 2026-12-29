@@ -1883,7 +1883,7 @@ def accessibility_smoke():
         disk = f"target/{tag}-root.img"
         with open(disk, "wb") as image:
             image.truncate(48 * 1024 * 1024)
-        q = Qemu(tag, DISK=disk, USBSET=transport)
+        q = Qemu(tag, args=("-trace", "ps2_set_ledstate"), DISK=disk, USBSET=transport)
         q.key_delay = 0.17
         try:
             require(r"frame: [^\n]*locked=true")
@@ -2149,7 +2149,15 @@ def held_keys(q, tag, require):
 
 def keyboards(q, tag, key, require):
     """Two layouts: Super+Shift+Space goes from one to the other, also on the sign-in screen. Hebrew letters, Ctrl's keys while
-    the letters are Hebrew, and Caps Lock."""
+    the letters are Hebrew, and Caps Lock with its light on the keyboard (QEMU's PS/2 keyboard, which every machine here has; the
+    usb suite looks at a USB one's)."""
+    def light(on):
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            said = re.findall(r"ps2_set_ledstate .*ledstate (\d+)", open(f"target/qemu-{tag}.out", errors="replace").read())
+            if said and int(said[-1]) == (4 if on else 0): return
+            time.sleep(0.1)
+        failures.append(f"{tag}: the light of Caps Lock is not {'on' if on else 'off'}: {said}")
     def keys(names):
         for k in names: q.mon("sendkey " + k, q.key_delay)
     q.run("keyboard us he", r"keyboard: layout us,he")
@@ -2161,9 +2169,12 @@ def keyboards(q, tag, key, require):
     # (Ctrl+C is where C is on an English keyboard.)
     keys(("a", "ctrl-c")); key("meta_l-shift-spc", r"keyboard: us,he")
     n = q.mark(); q.type("say ", enter=False)
+    light(False)
     key("caps_lock", r"keyboard: caps lock on")
+    light(True)
     keys(("a", "b", "1", "shift-c")); time.sleep(0.5); q.shot(tag + "-caps")
     key("caps_lock", r"keyboard: caps lock off")
+    light(False)
     keys(("d", "ret")); require(r"cmd: [^\n]*say AB1cd", n)
     # The layouts are there before anybody has signed in, and the person's come back.
     n = q.mark(); q.run("away"); require(r"frame: [^\n]*locked=true", n)
@@ -5075,7 +5086,9 @@ def usb_smoke():
         for dev, bus, port, seen in [("usb-kbd", "xhci.0", "7", "15"), ("usb-mouse", "ehci.0", "5", "5"), ("usb-hub", "xhci.0", "8", "16"),
                                      ("usb-kbd", "xhci.0", "8.2", "16.2"), ("usb-mouse", "xhci.0", "8.3", "16.3"), ("usb-tablet", "uhci.0", "1.4", "1.4"),
                                      ("aurora-usb-receiver", "xhci.0", "8.4", "16.4"), ("aurora-usb-receiver", "uhci.0", "1.5", "1.5"), ("aurora-usb-receiver", "ehci.0", "6", "6")]:
-            n = q.mark(); q.mon(f"device_add {dev},bus={bus},port={port},id=hp{seen.replace('.', '-')}", 0.5)
+            # (What goes over the bus to this one is written down.)
+            q_dev = dev + (",pcap=target/usb-kbd.pcap" if seen == "15" else "")
+            n = q.mark(); q.mon(f"device_add {q_dev},bus={bus},port={port},id=hp{seen.replace('.', '-')}", 0.5)
             require(rf"usb: hot plug: device connected on port {re.escape(seen)}\n", n, 30)
             # QEMU gives its input to the pointer that came last. A tablet's clicks stay where its wheel turned.
             if dev == "aurora-usb-receiver":
@@ -5090,6 +5103,10 @@ def usb_smoke():
         for port in (r"16\.2 [^\n]*HID boot keyboard", r"16\.4 [^\n]*HID boot keyboard \+ HID \(keys for the sound\) \+ HID boot mouse with a wheel", r"1\.5 [^\n]*HID boot keyboard \+ HID \(keys for the sound\) \+ HID boot mouse with a wheel", r"6 [^\n]*HID boot keyboard \+ HID \(keys for the sound\) \+ HID boot mouse with a wheel"):
             q.run("usb", rf"out: [^\n]*port {port}")
         require(r"usb-\S+-16\.4:2 \(0627:0a01, class 030102\) gets hid-mouse \(chosen by devd\)", 0, 5)
+        # Caps Lock on one keyboard lights every keyboard's light: this one's was off when it came, then on, then off.
+        for says in ("on", "off"): n = q.mark(); q.mon("sendkey caps_lock", 0.4); require(rf"keyboard: caps lock {says}", n, 10); time.sleep(0.5)
+        lit = re.findall(rb"\x21\x09\x00\x02\x00\x00\x01\x00.{16}(.)", open("target/usb-kbd.pcap", "rb").read(), re.S)
+        if lit != [b"\0", b"\2", b"\0"]: failures.append(f"usb: the light of Caps Lock on a USB keyboard: {lit}")
         # Two mice at once: what one holds, the other's movements do not let go; and a mouse pulled out lets go of what it held.
         mice = [m.split() for m in re.findall(r"Mouse #(\d+: [^\r\n]*)", q.mon("info mice", 0.4))]
         mice = [m[0].rstrip(":") for m in mice if "HID" in m and "Mouse" in m and "(absolute)" not in m]

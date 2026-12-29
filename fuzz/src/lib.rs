@@ -99,6 +99,8 @@ pub mod ivrs;
 pub mod usbdesc;
 #[path = "../../userland/src/pointer.rs"]
 pub mod pointer;
+#[path = "../../userland/src/kbdlights.rs"]
+pub mod kbdlights;
 /// The volume steps of a sound codec's amplifiers.
 #[path = "../../userland/src/amp.rs"]
 pub mod amp;

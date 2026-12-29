@@ -27,6 +27,12 @@ pub fn choose_layouts(c: Chosen) { *CHOSEN.lock() = c; COMPOSER.lock().reset(); 
 /// The next of them is in use.
 pub fn next_layout() { let mut c = chosen_layouts(); c.turn(); choose_layouts(c); }
 pub fn caps_lock() -> bool { CAPS.load(Ordering::Relaxed) }
+/// The lights that keyboards are to show: their drivers find them in the mailbox and tell every keyboard.
+pub fn light(mailbox: u64, driver: u32) {
+    use crate::{drivers::mmio::{rd32, wr32}, proc::sysabi::usb::{LIGHT_CAPS, O_LIGHTS}};
+    let on = if caps_lock() { LIGHT_CAPS } else { 0 };
+    if rd32(mailbox, O_LIGHTS) != on { wr32(mailbox, O_LIGHTS, on); crate::proc::nudge(driver); }
+}
 /// Whether the desktop is to be told of the layouts or of Caps Lock.
 pub fn take_untold() -> bool { UNTOLD.swap(false, Ordering::Relaxed) }
 

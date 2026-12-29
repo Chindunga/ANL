@@ -74,7 +74,7 @@ device grant. A driver may not read the console (`0x67`) or run shell calls
 |---|---|---|
 | `0x80` | dev | Describe the granted device: bus/slot/function, IDs, IRQ line, BAR sizes, and (8 more bytes, when the buffer has room) how its interrupt is wired: 0 none, 1 MSI, 2 MSI-X, 3 legacy INTx, then the vector or line, then flags (bit 0: the IOMMU confines the device's DMA to this driver's buffers) |
 | `0x81` | cfg | Read or write one 32-bit register in the device's own PCI configuration space. Writes to the BARs (0x10 to 0x27), the expansion ROM (0x30) and the MSI and MSI-X capabilities are refused, so a driver can neither move the device over RAM nor aim its interrupt messages at another vector or CPU |
-| `0x82` | map | Map one of the device's memory BARs into the driver (uncached, not executable). Only the device's own BARs; the pages holding the MSI-X table and pending bits are left out |
+| `0x82` | map | Map one of the device's memory BARs into the driver (uncached, not executable). Only the device's own BARs, and one smaller than a page only if nothing else is in its page; the pages holding the MSI-X table and pending bits are left out |
 | `0x83` | dma | Allocate zeroed, physically contiguous memory for the device to read and write (up to 16 MiB per driver), freed when the driver ends |
 | `0x84` | phys | Physical address of the driver's own DMA memory, so it can give it to the device |
 | `0x85` | screen | Display drivers only: map the kernel's screen buffer, ask what changed since last time, and report a frame shown |
@@ -631,6 +631,8 @@ The kernel and the driver share two mailboxes:
 A driver that ends is restarted like the others; a disk request in flight is sent again to the
 replacement, and sticks that are still plugged in keep their mounts. After wake from sleep the kernel
 raises both mailbox epochs and the driver resets the controller and enumerates the bus again.
+The lights of keyboards (`O_LIGHTS`, set by the kernel) are sent to every keyboard when it is found and when they change
+(SET_REPORT); one that refuses is not asked again.
 
 Limits: one xHCI controller, polled (input is read every 5 ms when the bus is idle), 512-byte-sector sticks
 only, no isochronous transfers.
@@ -683,6 +685,10 @@ the mailbox it shares with the kernel (the controller does no DMA, so the IOMMU 
   byte cannot shift the rest. It never overwrites an entry the kernel has not taken: while the ring is full it leaves
   the bytes in the controller and the devices hold the rest. The kernel (`ups2::poll`, every main-loop pass) feeds
   them to `keyboard.rs`, which decodes scancodes, and `mouse.rs`, a queue.
+- **Lights.** The kernel writes what keyboards are to show (`O_LIGHTS`: Caps Lock) into the mailbox and wakes the driver when
+  that changes. `kbdlights.rs` tells the keyboard (0xED, then a byte), without the driver waiting: the keyboard's answers
+  come between the bytes of keys. One that asks for a byte again gets it three times; one that does not answer within half a
+  second is left alone.
 - **Crash and resume.** A driver that ends is restarted (up to three times; devd decides for drivers started after boot, see DAEMONS.md) and sets the controller up
   again. After S3 the kernel raises the mailbox epoch and wakes the driver, which does the same.
 

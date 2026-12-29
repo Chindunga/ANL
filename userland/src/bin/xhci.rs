@@ -560,6 +560,7 @@ fn main() -> i32 {
         }
         x.hc.ack();
         let mut work = false;
+        x.lights = boxes.lights();
         for r in x.poll() { boxes.report(&r); work = true; }
         if x.changed { publish(&mut x, &mut boxes); work = true; }
         let device = work;

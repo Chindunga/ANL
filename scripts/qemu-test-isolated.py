@@ -1787,7 +1787,7 @@ def accessibility_smoke():
         disk = f"target/{tag}-root.img"
         with open(disk, "wb") as image:
             image.truncate(48 * 1024 * 1024)
-        q = Qemu(tag, DISK=disk, USBSET=transport)
+        q = Qemu(tag, args=("-trace", "ps2_set_ledstate"), DISK=disk, USBSET=transport)
         q.key_delay = 0.17
         try:
             require(r"frame: [^\n]*locked=true")
@@ -2053,7 +2053,15 @@ def held_keys(q, tag, require):
 
 def keyboards(q, tag, key, require):
     """Two layouts: Super+Shift+Space goes from one to the other, also on the sign-in screen. Hebrew letters, Ctrl's keys while
-    the letters are Hebrew, and Caps Lock."""
+    the letters are Hebrew, and Caps Lock with its light on the keyboard (QEMU's PS/2 keyboard, which every machine here has; the
+    usb suite looks at a USB one's)."""
+    def light(on):
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            said = re.findall(r"ps2_set_ledstate .*ledstate (\d+)", open(f"target/qemu-{tag}.out", errors="replace").read())
+            if said and int(said[-1]) == (4 if on else 0): return
+            time.sleep(0.1)
+        failures.append(f"{tag}: the light of Caps Lock is not {'on' if on else 'off'}: {said}")
     def keys(names):
         for k in names: q.mon("sendkey " + k, q.key_delay)
     q.run("keyboard us he", r"keyboard: layout us,he")
@@ -2065,9 +2073,12 @@ def keyboards(q, tag, key, require):
     # (Ctrl+C is where C is on an English keyboard.)
     keys(("a", "ctrl-c")); key("meta_l-shift-spc", r"keyboard: us,he")
     n = q.mark(); q.type("say ", enter=False)
+    light(False)
     key("caps_lock", r"keyboard: caps lock on")
+    light(True)
     keys(("a", "b", "1", "shift-c")); time.sleep(0.5); q.shot(tag + "-caps")
     key("caps_lock", r"keyboard: caps lock off")
+    light(False)
     keys(("d", "ret")); require(r"cmd: [^\n]*say AB1cd", n)
     # The layouts are there before anybody has signed in, and the person's come back.
     n = q.mark(); q.run("away"); require(r"frame: [^\n]*locked=true", n)

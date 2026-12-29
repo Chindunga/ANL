@@ -72,6 +72,8 @@ pub struct Pipe {
     /// Its keys for the sound, and which of them are held.
     media: Option<Media>,
     held: u8,
+    /// Its interface, and the lights a keyboard was told last; None: not yet, or it is not told, as it refused.
+    iface: u8, lit: Option<u32>, dark: bool,
     /// It is polled; how often in a row it failed.
     on: bool, errors: u8,
 }
@@ -120,8 +122,8 @@ impl Dev {
 }
 
 impl Pipe {
-    fn new(ep: &Endpoint, speed: Speed, role: Role, (pointer, media): (Option<Layout>, Option<Media>)) -> Pipe {
-        Pipe { ep: ep.addr, mps: ep.packet(speed), iv: ep.interval, handle: 0, role, pointer, media, held: 0, on: false, errors: 0 }
+    fn new(ep: &Endpoint, speed: Speed, role: Role, iface: u8, (pointer, media): (Option<Layout>, Option<Media>)) -> Pipe {
+        Pipe { ep: ep.addr, mps: ep.packet(speed), iv: ep.interval, handle: 0, role, pointer, media, held: 0, iface, lit: None, dark: false, on: false, errors: 0 }
     }
 }
 
@@ -315,6 +317,17 @@ fn listen<H: Hc>(hc: &mut H, kind: &str, d: &mut Dev) {
     d.pipes = pipes;
 }
 
+/// Tells a keyboard which of its lights are on (HID 1.11, appendix C): a report of one byte, by SET_REPORT.
+fn light<H: Hc>(hc: &mut H, d: &Dev, p: &mut Pipe, lights: u32) {
+    let (va, pa) = page(hc);
+    if va == 0 { return; }
+    // SAFETY: `va` is a page of the driver's DMA memory that nothing else uses.
+    unsafe { core::ptr::write_volatile(va as *mut u8, lights as u8) };
+    p.dark = hc.control(d, setup(0x21, 9, 0x0200, p.iface as u16, 1), pa).is_none();
+    p.lit = Some(lights);
+    hc.dma().give_back(va);
+}
+
 // ------------------------------------------------------------ the bus
 /// A USB bus driven by one host controller.
 pub struct Bus<H: Hc> {
@@ -327,11 +340,13 @@ pub struct Bus<H: Hc> {
     let_go: Vec<(Role, [u8; 2])>,
     /// Keys for the sound that were held on a device that went.
     let_go_media: u8,
+    /// The lights that keyboards are to show (`sysabi::usb::LIGHT_*`).
+    pub lights: u32,
     tag: u32,
 }
 
 impl<H: Hc> Bus<H> {
-    pub fn new(hc: H, kind: &'static str) -> Self { Bus { hc, kind, devices: Vec::new(), changed: true, let_go: Vec::new(), let_go_media: 0, tag: 0 } }
+    pub fn new(hc: H, kind: &'static str) -> Self { Bus { hc, kind, devices: Vec::new(), changed: true, let_go: Vec::new(), let_go_media: 0, lights: 0, tag: 0 } }
 
     fn say(&self, l: String) { usbcore::log(&format!("[ ok ] usb: {}", l)); }
 
@@ -432,7 +447,7 @@ impl<H: Hc> Bus<H> {
             let main = texts.is_empty();
             // What says it is a hub is only that: its input pipe tells of its ports.
             if d.class == 9 {
-                if let Some(ep) = i.interrupt_in() { eps.push(ep); d.pipes.push(Pipe::new(&ep, d.speed, Role::Other, (None, None))); }
+                if let Some(ep) = i.interrupt_in() { eps.push(ep); d.pipes.push(Pipe::new(&ep, d.speed, Role::Other, i.number, (None, None))); }
                 texts.push(String::from(class_name(i.class, i.sub, i.proto)));
                 break;
             }
@@ -464,7 +479,7 @@ impl<H: Hc> Bus<H> {
                         if i.sub == 1 { hc.control(d, setup(0x21, 0x0B, mouse.is_some() as u16, i.number as u16, 0), 0); } // SET_PROTOCOL: 0 is boot
                         hc.control(d, setup(0x21, 0x0A, 0, i.number as u16, 0), 0); // SET_IDLE
                         eps.push(ep);
-                        d.pipes.push(Pipe::new(&ep, d.speed, role, (mouse, keys)));
+                        d.pipes.push(Pipe::new(&ep, d.speed, role, i.number, (mouse, keys)));
                     }
                 }
                 Role::Storage => if let (Some(bo), Some(bi), 0) = (i.bulk_out().filter(&fresh), i.bulk_in().filter(&fresh), d.bulk_out) {
@@ -628,6 +643,7 @@ impl<H: Hc> Bus<H> {
             let mut changed = 0;
             let mut pipes = core::mem::take(&mut d.pipes);
             for p in pipes.iter_mut().filter(|p| p.on) {
+                if p.role == Role::Keyboard && !p.dark && p.lit != Some(self.lights) { light(&mut self.hc, d, p, self.lights); }
                 let from = [d.addr, p.ep];
                 for _ in 0..8 {
                     match self.hc.int_poll(d, p) {

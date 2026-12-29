@@ -8,6 +8,7 @@
 - The system is a good third smaller: the programs in it are packed. It had grown past the 32 MiB that the boot selector and an update take, so a computer with the boot selector could not have been given this version. The image build stops now before that happens.
 - A plain USB printer that has taken a whole job is no longer reset when reading its answers fails, which could lose the end of what it was to print.
 - Double and triple clicks in programs are counted by the desktop, when they are made (ABI 1.44, SDK 1.21): a program that was busy took a double click for two single ones.
+- The light of Caps Lock on the keyboard shows whether it is on, on every keyboard that is connected (USB and PS/2). It stayed dark before.
 - The magnifier shows smooth edges instead of large squares. View > Smooth Edges When Enlarged turns that off (`a11y smooth on|off`); it is kept per person. While it shows the same part of the screen, only what changed is drawn again.
 - A program that draws its window again as it was costs the screen nothing. Until now the whole screen was copied and sent to the display each time, eight times a second with the Clock app's timer open.
 - Copying and moving between disks, restoring from a backup and reading out a damaged file go on while other files on the same disks are written. They stop only if what they copy, or its copy, is changed meanwhile.

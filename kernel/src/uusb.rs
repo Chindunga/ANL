@@ -130,6 +130,7 @@ impl Host {
         let epoch = &mut self.epoch;
         let pid = crate::udrv::usb_with(self.bdf, |u, _, pid| {
             if rd32(u, O_MAGIC) != MAGIC { return pid; }
+            crate::keyboard::light(u, pid);
             let now = rd32(u, O_EPOCH);
             if core::mem::replace(epoch, now) != now { out.push((Role::Gone, host, [0; 8])); }
             let head = rd32(u, O_EV_HEAD);

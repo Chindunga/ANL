@@ -416,6 +416,7 @@ fn main() -> i32 {
         }
         b.hc.ack();
         let mut work = false;
+        b.lights = boxes.lights();
         for r in b.poll() { boxes.report(&r); work = true; }
         if core::mem::take(&mut b.changed) {
             boxes.describe(&b.describe(), b.devices.len());

@@ -22,6 +22,9 @@ use core::sync::atomic::{fence, Ordering::SeqCst};
 #[allow(dead_code)]
 mod pointer;
 use pointer::Packets;
+#[path = "../kbdlights.rs"]
+mod kbdlights;
+use kbdlights::{Heard, Lights};
 entry!(main);
 heap!(64 * 1024);
 
@@ -117,6 +120,7 @@ fn main() -> i32 {
     let mut rest = drv::Rest::with(true, 20, 500);
     // When the mouse last sent a byte.
     let mut last = 0u64;
+    let mut lights = Lights::new();
     loop {
         // After wake from sleep the kernel moves the epoch: the controller lost its setup.
         let e = rd32(va + O_EPOCH as u64);
@@ -124,6 +128,7 @@ fn main() -> i32 {
             seen = e;
             let k;
             (k, mouse) = bring_up();
+            lights = Lights::new();
             ring.describe(k, mouse.as_ref());
             wr32(va + O_ACK as u64, seen);
             rest.reset();
@@ -149,14 +154,19 @@ fn main() -> i32 {
                 if let Some(m) = m.push(b as u8) { ring.push(ROLE_MOUSE, &m.record()); }
                 continue;
             }
+            match lights.heard(b as u8, uptime_ms()) {
+                Heard::Key => {}
+                Heard::Answer(next) => { if let Some(b) = next { data_out(b); } continue; }
+            }
             buf[n] = b as u8;
             n += 1;
             if n == buf.len() { ring.push(ROLE_KEYBOARD, &buf[..n]); n = 0; }
         }
         if n > 0 { ring.push(ROLE_KEYBOARD, &buf[..n]); }
+        if let Some(b) = lights.want(rd32(va + O_LIGHTS as u64), uptime_ms()) { data_out(b); }
         loops = loops.wrapping_add(1);
         if loops % 64 == 0 { wr32(va + O_HEARTBEAT as u64, loops); }
         // IRQ1 and IRQ12 cut this short. Until one was seen to do so, it looks 50 times a second.
-        if ring.full() { sleep(20); } else { rest.pass(news, false); }
+        if ring.full() { sleep(20); } else { rest.pass_within(news, false, if lights.busy() { 20 } else { u64::MAX }); }
     }
 }

@@ -40,6 +40,8 @@ struct Device {
     /// The setting of a printer that is chosen, the transfers it is at (endpoint, address, length), what it was given in one
     /// piece since it was last reset, and what it has to say.
     setting: u8, slow: Vec<(u8, u64, u32)>, given: Vec<u8>, answer: VecDeque<u8>,
+    /// The lights a keyboard was told, each time.
+    lit: Vec<u8>,
     /// Without paper: it takes nothing.
     empty: bool,
     /// It described itself otherwise than it is; the driver can only go by that.
@@ -61,7 +63,7 @@ pub struct Fake<'a, const X: bool> {
 impl<const X: bool> Fake<'_, X> {
     fn device(&mut self, speed: Speed) -> Device {
         let kind = [Kind::Stick, Kind::Keyboard, Kind::Hub, Kind::Odd, Kind::Mouse, Kind::Receiver, Kind::Printer, Kind::Plain, Kind::Talker][self.script.next() as usize % 9];
-        Device { born: BORN.replace(BORN.get() + 1), addr: 0, kind, speed, pipes: Vec::new(), open: Vec::new(), command: None, sectors: BTreeMap::new(), attention: true, listening: Vec::new(), failed: Vec::new(), setting: 0, slow: Vec::new(), given: Vec::new(), answer: VecDeque::new(), empty: false, lied: false, broken: false }
+        Device { born: BORN.replace(BORN.get() + 1), addr: 0, kind, speed, pipes: Vec::new(), open: Vec::new(), command: None, lit: Vec::new(), sectors: BTreeMap::new(), attention: true, listening: Vec::new(), failed: Vec::new(), setting: 0, slow: Vec::new(), given: Vec::new(), answer: VecDeque::new(), empty: false, lied: false, broken: false }
     }
     fn at(&self, addr: u8) -> usize { self.devices.iter().position(|d| d.addr == addr).unwrap_or_else(|| panic!("no device {addr}")) }
 }
@@ -216,6 +218,14 @@ impl<const X: bool> Hc for Fake<'_, X> {
         // Reset by its class: it forgets the job it was at.
         if s[..2] == [0x21, 2] { assert!(dev.slow.is_empty()); if how != 1 { dev.given.clear(); dev.answer.clear(); } }
         if len == 0 { return (how != 1).then_some(0); }
+        if s[0] & 0x80 == 0 {
+            // The one thing a device is told with data: the lights of its keyboard. How 1: it has none.
+            // (The kernel of these tests takes anything for a keyboard; the real one goes by the class.)
+            assert!(s == [0x21, 9, 0, 2, s[4], 0, 1, 0], "{:?} is told {s:?}", dev.kind);
+            if how == 1 { return None; }
+            dev.lit.push(get(buf, 1)[0]);
+            return Some(1);
+        }
         let honest = answer(dev, &s, 3 | (port & 0x30) << 5 | (port & 0xF) << 16 | 1 << 20);
         let mut b = honest.clone().unwrap_or_default();
         match how {
@@ -435,6 +445,7 @@ pub fn run<const X: bool>(data: &[u8]) -> (usize, usize) {
     let mut right = 0;
     let mut daemon: Option<Daemon> = None;
     for turn in 1..=24u32 {
+        bus.lights = if bus.hc.script.next() & 1 != 0 { usb::LIGHT_CAPS } else { 0 };
         for r in bus.poll() { boxes.report(&r); }
         boxes.describe(&bus.describe(), bus.devices.len());
         boxes.set_sticks(&bus.sticks());
@@ -669,7 +680,8 @@ mod tests {
         assert_eq!(bus.sticks().len(), 1);
         // Reports of each: no hot plug, the key `a`, nothing more; louder, then quieter instead, and the same again; then a
         // movement by 5 and -2 with one step down.
-        let said = [9, 3, 0, 0, 4, 0, 0, 0, 0, 0, 9, 3, 0xE9, 0, 0, 0, 0, 0, 0, 0, 3, 0xEA, 0, 0, 0, 0, 0, 0, 0, 3, 0xEA, 0, 0, 0, 0, 0, 0, 0, 9, 4, 1, 1, 5, 0xE0, 0xFF, 0xFF, 0x0F, 0, 9];
+        // The keyboard's lights go out first.
+        let said = [9, 9, 3, 0, 0, 4, 0, 0, 0, 0, 0, 9, 3, 0xE9, 0, 0, 0, 0, 0, 0, 0, 3, 0xEA, 0, 0, 0, 0, 0, 0, 0, 3, 0xEA, 0, 0, 0, 0, 0, 0, 0, 9, 4, 1, 1, 5, 0xE0, 0xFF, 0xFF, 0x0F, 0, 9];
         bus.hc.script = Script { data: &said, at: 0 };
         let got = bus.poll();
         assert_eq!(got.len(), 4, "{got:?}");
@@ -677,11 +689,39 @@ mod tests {
         assert_eq!(got[1..3], [(crate::usbcore::Role::Media, [bus.devices[0].addr, 0x83], [usb::MEDIA_LOUDER, 0, 0, 0, 0, 0, 0, 0]), (crate::usbcore::Role::Media, [bus.devices[0].addr, 0x83], [usb::MEDIA_QUIETER, usb::MEDIA_LOUDER, 0, 0, 0, 0, 0, 0])]);
         let m = usb::Motion::parse(&got[3].2);
         assert_eq!((m.buttons, m.x, m.y, m.wheel), (1, 5, -2, 1), "{m:?}");
+        // Its lights: told when they change, and when they did not, not again.
+        for (lights, told) in [(0, &[0][..]), (usb::LIGHT_CAPS, &[0, 2]), (usb::LIGHT_CAPS, &[0, 2]), (0, &[0, 2, 0])] {
+            bus.lights = lights;
+            bus.hc.script = Script { data: &[9; 16], at: 0 };
+            assert_eq!(bus.poll(), []);
+            assert_eq!(bus.hc.devices[0].lit, told);
+        }
         // Pulled out with keys and a button held: they are let go.
         let a = bus.devices[0].addr;
         assert!(bus.unplug("1"));
         bus.hc.script = Script { data: &[9], at: 0 };
         assert_eq!(bus.poll(), [(crate::usbcore::Role::Keyboard, [a, 0x81], [0; 8]), (crate::usbcore::Role::Mouse, [a, 0x82], [0; 8]), (crate::usbcore::Role::Media, [0; 2], [0, usb::MEDIA_QUIETER, 0, 0, 0, 0, 0, 0])]);
+        for d in std::mem::take(&mut bus.devices) { bus.hc.closed(&d); }
+        aurora_userland::stop();
+    }
+
+    /// A keyboard that refuses to be told of its lights is asked once, and goes on being read.
+    #[test]
+    fn a_keyboard_without_lights() {
+        aurora_userland::start(|| {});
+        let hc = Fake::<true> { script: Script { data: &[3, 1], at: 0 }, dma: Dma::new(PAGES).expect("memory"), devices: Vec::new(), fresh: None };
+        let mut bus = Bus::new(hc, "test");
+        bus.enumerate();
+        assert_eq!(bus.devices[0].iface, "HID boot keyboard");
+        bus.hc.script = Script { data: &[9, 1, 3, 0, 0, 4, 0, 0, 0, 0, 0, 9], at: 0 };
+        bus.lights = usb::LIGHT_CAPS;
+        assert_eq!(bus.poll().len(), 1);
+        for lights in [0, usb::LIGHT_CAPS] {
+            bus.lights = lights;
+            bus.hc.script = Script { data: &[9; 8], at: 0 };
+            assert_eq!(bus.poll(), []);
+        }
+        assert_eq!(bus.hc.devices[0].lit, []);
         for d in std::mem::take(&mut bus.devices) { bus.hc.closed(&d); }
         aurora_userland::stop();
     }
