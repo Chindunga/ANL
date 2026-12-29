@@ -318,3 +318,38 @@ fn find_keeps_to_its_panel() {
         assert_eq!(outside, 0, "{query} {n} {turned}");
     }
 }
+
+/// A film goes to the screen past the composition. At the edge of its window, where a pixel is half the window's outline, it leaves
+/// what the composition has there.
+#[test]
+fn a_film_stays_inside_its_window() {
+    for (scale, x) in [125, 150, 175, 200, 250].into_iter().flat_map(|s| (300..304).map(move |x| (s, x))) {
+        let p = &mut Full::default();
+        let s = Scale::from_percent(scale).unwrap();
+        let mut d = Desktop::on_screen_of(s.px(1280), s.px(800), Some(s), fonts(), p, Vec::new(), "08:30".into());
+        d.open_media("/public/film.avi", p);
+        d.render();
+        // With the outline of the keyboard around it.
+        d.handle(Event::Key(Key::Place(Way::Left)), p);
+        d.wins.last_mut().unwrap().r.x = x as f32;
+        d.set_theme(!d.dark);
+        d.render();
+        let pic = vec![0xFF_FF_FF; 64 * 36];
+        let film = |d: &mut Desktop, pos_ms| d.media_tick(MediaTick { frame: Some((&pic[..], 64, 36)), levels: None, pos_ms, dur_ms: 5000, playing: true, ended: false, presented: 1, dropped: 0, error: None, audio_failed: false });
+        film(&mut d, 0);
+        d.render();
+        let r = film(&mut d, 10);
+        assert!(matches!(r, MediaDraw::Rect(a, ..) if a as i32 == x + 5), "{r:?}");
+        let quick = d.back().px.clone();
+        // All of it anew. (The picture itself has light from the title on it then, so only the window's sides are looked at.)
+        let dark = d.dark;
+        d.set_theme(!dark);
+        d.set_theme(dark);
+        d.render();
+        let wide = d.back().pw;
+        let end = x + d.wins.last().unwrap().r.w as i32;
+        let sides = [s.first(x - 4)..s.after(x + 8), s.first(end - 8)..s.after(end + 4)];
+        let off = quick.iter().zip(&d.back().px).enumerate().filter(|(i, (a, b))| a != b && sides.iter().any(|s| s.contains(&((i % wide) as i32)))).count();
+        assert_eq!(off, 0, "at {scale} %, {x}");
+    }
+}

@@ -1957,8 +1957,10 @@ impl Desktop {
             let under = &mut self.comp.under;
             let (ox, oy) = (scale.first(wx), scale.first(wy));
             let p = under.touched((x0 as usize, y0 as usize, x1 as usize, y1 as usize));
-            let (px0, py0) = ((p.0 as i32).max(ox), (p.1 as i32).max(oy));
-            let (px1, py1) = ((p.2 as i32).min(ox + body.pw as i32), (p.3 as i32).min(oy + body.ph as i32));
+            // (A pixel that is half the window's edge has the outline drawn over it: that one stays.)
+            let (inner0, inner1) = (scale.after(x0), if x1 == cw as i32 { under.pw as i32 } else { scale.first(x1) });
+            let (px0, py0) = ((p.0 as i32).max(ox).max(inner0), (p.1 as i32).max(oy));
+            let (px1, py1) = ((p.2 as i32).min(ox + body.pw as i32).min(inner1), (p.3 as i32).min(oy + body.ph as i32));
             let n = (px1 - px0).max(0) as usize;
             for y in py0..py1 {
                 let src = (y - oy) as usize * body.pw + (px0 - ox) as usize;
