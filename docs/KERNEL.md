@@ -1112,8 +1112,9 @@ beyond the existing per-process ones.
 ## Screen magnifier
 
 `video::set_view` takes a zoom of 1 to 4 and the top left corner of what to show from the desktop, after each frame. When
-the zoom is above 1, `present` scales the whole frame (nearest neighbour) from there on; the kernel keeps the corner within
-the screen, whatever the desktop says. Where that is the desktop decides (`gfx/src/desktop/zoom.rs`): `p - p/z` on each axis
+the zoom is above 1, `present` enlarges the picture from there on (`gfx/src/enlarge.rs`, whole numbers only): each pixel mixed
+from the four nearest, or repeated if the person chose sharp edges. While it shows the same part, only what changed is
+enlarged again. The kernel keeps the corner within the screen, whatever the desktop says. Where that is the desktop decides (`gfx/src/desktop/zoom.rs`): `p - p/z` on each axis
 around the pointer, so that the point under it stays where it is and pointer input needs no translation, or the place that
 has the keyboard after a key press ([ACCESSIBILITY.md](ACCESSIBILITY.md#magnifier)). Super+= and Super+- step the level,
 Super+0 resets it (USB and PS/2), and these keys work on the sign-in screen too. Tested in QEMU (`ONLY=accessibility`),

@@ -230,6 +230,8 @@ sign-in screen and with a question in front, too.
 - **With the keyboard** it goes to what has the keyboard: the control, row or menu line, and in text the caret, also in
   the Terminal and in programs made with the SDK. It moves only as far as it must, with a margin. The next movement of
   the pointer takes it back to the pointer.
+- **Its edges are smooth:** each pixel is mixed from the four nearest to it (`gfx/src/enlarge.rs`), so letters and slanted
+  lines have no steps. View > Smooth Edges When Enlarged, or `a11y smooth off`, repeats each pixel instead.
 - **It is kept** for the person who chose it, like the other settings. A choice made on the sign-in screen is for
   whoever signs in next, and is kept for them.
 
@@ -237,7 +239,8 @@ The desktop chooses the place from its accessibility tree, so what the screen re
 The kernel enlarges the finished picture and checks that the place is on the screen. A program that does not say where
 its caret is (`SURF_ACCESS` in [SYSCALLS.md](SYSCALLS.md)) gets its field or window shown from the start.
 
-Not yet: smoothed edges (each pixel is repeated), a lens or docked view, and extended displays.
+Not yet: text drawn anew at the larger size (it is the finished picture that is enlarged), a lens or docked view, and
+extended displays.
 
 **Text size limits.** Built-in windows keep their fixed layouts, so at 150% and 200% long labels can be clipped. Only the glyphs grow, not the rows and buttons around them.
 

@@ -181,3 +181,31 @@ fn a_key_leaves_the_terminal_alone() {
         assert!(d.term.lines.last().unwrap().contains("magnifier 2x"), "later: {later}: {:?}", d.term.lines);
     }
 }
+
+/// Smooth edges unless the person says otherwise, in the menu or in the Terminal; the choice is theirs.
+#[test]
+fn its_edges_are_smooth_until_somebody_says_otherwise() {
+    let p = &mut shell("alice", "");
+    let mut d = desktop();
+    assert!(d.access.smooth);
+    let choose = |d: &mut Desktop, p: &mut Shell| {
+        // (The bar has its menus once it is drawn.)
+        d.render();
+        d.handle(Event::Key(Key::FocusMenus), p);
+        // Through every menu, twice around at most.
+        for step in 0..200 {
+            if d.a11y_tree().focused().is_some_and(|n| n.name == "Smooth Edges When Enlarged") { d.handle(Event::Key(Key::Enter), p); return; }
+            d.handle(Event::Key(if step % 20 == 19 { Key::Right } else { Key::Down }), p);
+        }
+        panic!("it is in no menu");
+    };
+    choose(&mut d, p);
+    assert_eq!((p.ran.last().unwrap().as_str(), d.access.smooth), ("a11y smooth off", false));
+    choose(&mut d, p);
+    assert_eq!((p.ran.last().unwrap().as_str(), d.access.smooth), ("a11y smooth on", true));
+    // Kept, and not for the next person.
+    d.resume(&mut shell("bob", "zoom 2\nsmooth off\n"), 1, true);
+    assert_eq!((d.zoom, d.access.smooth), (2, false));
+    d.resume(&mut shell("eve", "zoom 2\nsmooth maybe\n"), 1, true);
+    assert_eq!((d.zoom, d.access.smooth), (2, true));
+}

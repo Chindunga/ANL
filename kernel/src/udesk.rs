@@ -74,6 +74,7 @@ pub struct Remote {
     fresh: bool,
     pub cursor: (i32, i32),
     pub zoom: u32,
+    pub smooth: bool,
     /// The factor, and the volume, were chosen where they could not be kept yet.
     chosen: (bool, bool),
     pub view: (i32, i32),
@@ -111,7 +112,7 @@ impl Remote {
         // meanwhile, and the application processors stay free for programs (a video decoder above all).
         if smp::online() > 1 { proc::set_pin(pid, 0); }
         proc::release(pid);
-        let mut r = Remote { pid, ctl: 0, seq: 0, served: 0, pic_cap: 0, primary: (w, h), back: Canvas::new(1, 1, Default::default()), fresh: true, cursor: ((w / 2) as i32, (h / 2) as i32), zoom: 1, chosen: (false, false), view: (0, 0),
+        let mut r = Remote { pid, ctl: 0, seq: 0, served: 0, pic_cap: 0, primary: (w, h), back: Canvas::new(1, 1, Default::default()), fresh: true, cursor: ((w / 2) as i32, (h / 2) as i32), zoom: 1, smooth: true, chosen: (false, false), view: (0, 0),
             locked: false, last_input: 0, ticked: 0, slot: 0, wake: 0, ask: 0, status: String::new(), trace: Vec::new(), media_requests: Vec::new(), surface_events: Vec::new(),
             layer: None, layer_addr: 0 };
         proc::kernel_send(pid, &[ipc::MSG_HELLO]);
@@ -299,6 +300,7 @@ impl Remote {
         }
         self.cursor = o.cursor;
         self.zoom = o.zoom;
+        self.smooth = o.smooth;
         self.chosen = o.chosen;
         self.view = o.view;
         self.locked = o.locked;
@@ -640,7 +642,7 @@ impl Screen {
             _ => crate::video::layer::update(0, None, 0),
         }
     }
-    pub fn zoom(&self) -> u32 { match self { Screen::Local(d) => d.zoom, Screen::Remote(r, _) => r.zoom } }
+    pub fn zoom(&self) -> (u32, bool) { match self { Screen::Local(d) => (d.zoom, d.access.smooth), Screen::Remote(r, _) => (r.zoom, r.smooth) } }
     /// The magnifier for the desktop after this one: the factor, and whether it was chosen on the sign-in screen.
     pub fn zoomed(&self) -> (u32, (bool, bool)) { match self { Screen::Local(d) => (d.zoom, (d.zoom_chosen(), d.volume_chosen())), Screen::Remote(r, _) => (r.zoom, r.chosen) } }
     /// Top left corner of the part of the screen the magnifier shows.

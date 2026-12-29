@@ -610,8 +610,10 @@ pub struct Access {
     pub reduce_motion: bool,
     /// How keys repeat while they are held: an index of `REPEATS`.
     pub repeat: usize,
+    /// The magnifier mixes pixels at the edges, instead of repeating each one.
+    pub smooth: bool,
 }
-impl Default for Access { fn default() -> Self { Access { reader: false, text: 100, contrast: false, reduce_motion: false, repeat: 2 } } }
+impl Default for Access { fn default() -> Self { Access { reader: false, text: 100, contrast: false, reduce_motion: false, repeat: 2, smooth: true } } }
 impl Access {
     pub fn describe(&self) -> String {
         let s = |on: bool| if on { "on" } else { "off" };
@@ -3744,7 +3746,7 @@ impl Desktop {
                 out.push(format!("{}accessibility: {}", ok, self.access.describe()));
                 out.push(format!("  language     {} ({})", self.locale.name, self.locale.tag));
                 out.push(format!("  keyboard     {}", self.typing.keys.text()));
-                out.push(format!("  magnifier    {}x", self.zoom));
+                out.push(format!("  magnifier    {}x, {} edges", self.zoom, if self.access.smooth { "smooth" } else { "sharp" }));
             }
             ("tree", _) => {
                 let t = self.a11y_tree();
@@ -3776,6 +3778,10 @@ impl Desktop {
                 }
                 _ => out.push(format!("a11y: the magnifier enlarges 1 (off) to {} times", ZOOM_MAX)),
             },
+            ("smooth", v @ ("on" | "off")) => {
+                self.access.smooth = v == "on";
+                out.push(format!("{}magnifier: {} edges", ok, if v == "on" { "smooth" } else { "sharp" }));
+            }
             ("contrast", v @ ("on" | "off")) => {
                 self.access.contrast = v == "on";
                 if self.access.contrast { self.accent = crate::theme::CONTRAST_ACCENT; self.restyle_sprite(); }
@@ -3805,7 +3811,7 @@ impl Desktop {
                 None => out.push(format!("locale: no locale {}", tag)),
             },
             ("keyboard", t) => if let Some(c) = intl::layout::Chosen::parse(t) { self.set_typing(c, self.typing.caps); },
-            _ => out.push(String::from("usage: a11y [status|tree] | a11y reader on|off | a11y text 100..200 | a11y zoom 1..4 | a11y contrast on|off | a11y motion reduce|full | a11y repeat off|slow|normal|fast")),
+            _ => out.push(String::from("usage: a11y [status|tree] | a11y reader on|off | a11y text 100..200 | a11y zoom 1..4 | a11y smooth on|off | a11y contrast on|off | a11y motion reduce|full | a11y repeat off|slow|normal|fast")),
         }
         if key != "status" && key != "tree" {
             self.trace.push(format!("a11y: {}", self.access.describe()));
@@ -3827,7 +3833,7 @@ impl Desktop {
             return;
         }
         let mut want: Vec<(&str, String)> = alloc::vec![("reader", String::from("off")), ("text", String::from("100")), ("contrast", String::from("off")),
-            ("motion", String::from("full")), ("zoom", String::from("1")), ("repeat", String::from("normal")), ("locale", String::from("en-GB")), ("keyboard", String::from("us")),
+            ("motion", String::from("full")), ("zoom", String::from("1")), ("smooth", String::from("on")), ("repeat", String::from("normal")), ("locale", String::from("en-GB")), ("keyboard", String::from("us")),
             ("volume", String::from("100")), ("bell", String::from("on")), ("reopen", String::from("off")),
             // (`picture` is where the person's own wallpaper is: before `wallpaper`, which may ask for it.)
             ("picture", String::new()), ("wallpaper", crate::theme::WALLPAPERS[0].to_lowercase()), ("accent", String::from("auto")), ("mode", String::from("light")), ("keys", String::new())];
@@ -3835,7 +3841,7 @@ impl Desktop {
         for l in text.lines().take(32) {
             let Some((k, v)) = l.split_once(' ') else { continue };
             let ok = match k {
-                "reader" | "contrast" => matches!(v, "on" | "off"),
+                "reader" | "contrast" | "smooth" => matches!(v, "on" | "off"),
                 "motion" => matches!(v, "reduce" | "full"),
                 "repeat" => REPEATS.contains(&v),
                 "text" => v.parse::<u16>().is_ok_and(|t| (100..=200).contains(&t)),
@@ -3854,7 +3860,7 @@ impl Desktop {
             let now = match k {
                 "zoom" => format!("{}", self.zoom),
                 "repeat" => String::from(REPEATS[a.repeat.min(3)]),
-                "reader" => String::from(on(a.reader)), "contrast" => String::from(on(a.contrast)),
+                "reader" => String::from(on(a.reader)), "contrast" => String::from(on(a.contrast)), "smooth" => String::from(on(a.smooth)),
                 "motion" => String::from(if a.reduce_motion { "reduce" } else { "full" }), "text" => format!("{}", a.text),
                 "locale" => String::from(self.locale.tag), "keyboard" => self.typing.keys.text(), k => self.look_now(k),
             };

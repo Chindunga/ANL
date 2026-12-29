@@ -127,6 +127,7 @@ impl Desktop {
                 v.push(Item::new("Zoom In", Cmd::Zoom(1)).keys(self.key_for("zoom-in")).on(self.zoom < ZOOM_MAX).part());
                 v.push(Item::new("Zoom Out", Cmd::Zoom(-1)).keys(self.key_for("zoom-out")).on(self.zoom > 1));
                 v.push(Item::new("Actual Size", Cmd::Zoom(0)).keys(self.key_for("zoom-off")).on(self.zoom > 1));
+                v.push(Item::new("Smooth Edges When Enlarged", Cmd::Smooth).tick(self.access.smooth));
                 v.push(Item::new("Take Screenshot", Cmd::Shot(Shot::Screen)).keys(self.key_for("screenshot")).part());
                 v.push(Item::new("Screenshot of the Window", Cmd::Shot(Shot::Window)).keys(self.key_for("screenshot-window")).on(front.is_some()));
                 v.push(Item::new("Screenshot of an Area\u{2026}", Cmd::Shot(Shot::Area)).keys(self.key_for("screenshot-area")));
@@ -442,6 +443,7 @@ impl Desktop {
             Cmd::Tasks(v) => { self.task_tab(v, p); self.mark(App::TaskManager); }
             Cmd::Dark => self.choose_mode(!self.dark, p),
             Cmd::Zoom(d) => { self.zoom_key(d, p); }
+            Cmd::Smooth => self.run_quiet(if self.access.smooth { "a11y smooth off" } else { "a11y smooth on" }, p),
             Cmd::Up => { let up = aurafs_parent(&self.files.path); self.navigate(&up, p); }
             Cmd::Folder(path) => { let path = apps::expand(path, &self.home); self.navigate(&path, p); self.ensure_open(App::Files, p); }
             Cmd::App(a) => self.ensure_open(a, p),

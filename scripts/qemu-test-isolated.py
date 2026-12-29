@@ -1859,6 +1859,18 @@ def accessibility_smoke():
                 pts = [(x, y) for y in range(5, h, 23) for x in range(7, w, 29)]
                 ok = sum(1 for x, y in pts if pb[(y * w + x) * 3:(y * w + x) * 3 + 3] == pa[(lambda u, v: (v * w + u) * 3)(*mapping(x, y)):(lambda u, v: (v * w + u) * 3 + 3)(*mapping(x, y))])
                 return ok / len(pts)
+            def smooth(a, b, ox, oy, z):
+                """How much of picture `b` is `a` enlarged from (ox, oy) on, each pixel mixed from the four nearest."""
+                w, h, pa = a; _, _, pb = b
+                def between(i, o, n):
+                    at = max(2 * (o * z + i) + 1 - z, 0)
+                    return min(at // (2 * z), n - 1), min(at // (2 * z) + 1, n - 1), at % (2 * z) / (2 * z)
+                pts = [(x, y) for y in range(5, h, 23) for x in range(7, w, 29)]; ok = 0
+                for x, y in pts:
+                    (l, r, fx), (t, u, fy) = between(x, ox, w), between(y, oy, h)
+                    at = lambda c, v, k: pa[(v * w + c) * 3 + k]
+                    ok += all(abs((at(l, t, k) * (1 - fx) + at(r, t, k) * fx) * (1 - fy) + (at(l, u, k) * (1 - fx) + at(r, u, k) * fx) * fy - pb[(y * w + x) * 3 + k]) <= 2 for k in range(3))
+                return ok / len(pts)
             # The window switcher from the last Alt+Tab hides on its own after 1.2 s (centre::SWITCHER_MS); the
             # reference shot must not include it.
             time.sleep(2); q.shot(tag + "-zoom-off")
@@ -1867,7 +1879,7 @@ def accessibility_smoke():
             m = require(r"frame: [^\n]*zoom=2 view=(\d+),(\d+)", n)
             ox, oy = int(m.group(1)), int(m.group(2))
             time.sleep(1); q.shot(tag + "-zoom-2x")
-            r = same(pixels(tag + "-zoom-off"), pixels(tag + "-zoom-2x"), lambda x, y: (ox + x // 2, oy + y // 2))
+            r = smooth(pixels(tag + "-zoom-off"), pixels(tag + "-zoom-2x"), ox, oy, 2)
             print(f"  magnifier 2x: {r:.1%} of sampled pixels match the scaled screen")
             if r < 0.9: failures.append(f"{tag}: magnified screen matches only {r:.1%}")
             # It goes where the keyboard is: down to the shelf, and back up to the command line.
@@ -1879,6 +1891,21 @@ def accessibility_smoke():
             time.sleep(1); q.shot(tag + "-zoom-back")
             r = same(pixels(tag + "-zoom-off"), pixels(tag + "-zoom-back"), lambda x, y: (x, y))
             if r < 0.97: failures.append(f"{tag}: screen after the magnifier is off matches only {r:.1%}")
+            # Each pixel repeated, for who prefers that; while the view stays, only what changed is drawn again, and it is right.
+            q.run("a11y smooth off", r"out: [^\n]*magnifier: sharp edges")
+            time.sleep(1); q.shot(tag + "-zoom-off")
+            n = q.mark(); key("meta_l-equal", r"magnifier: 2x"); m = require(r"frame: [^\n]*zoom=2 view=(\d+),(\d+)", n)
+            time.sleep(1); q.shot(tag + "-zoom-2x")
+            r = same(pixels(tag + "-zoom-off"), pixels(tag + "-zoom-2x"), lambda x, y: (int(m.group(1)) + x // 2, int(m.group(2)) + y // 2))
+            print(f"  magnifier 2x, sharp edges: {r:.1%} of sampled pixels match the scaled screen")
+            if r < 0.9: failures.append(f"{tag}: magnified screen with sharp edges matches only {r:.1%}")
+            q.run("a11y smooth on", r"out: [^\n]*magnifier: smooth edges")
+            n = q.mark(); q.type("echo what is new shows"); m = require(r"frame: [^\n]*zoom=2 view=(\d+),(\d+)", n)
+            time.sleep(2); q.shot(tag + "-zoom-2x"); v = re.findall(r"frame: [^\n]*zoom=2 view=(\d+),(\d+)", log()[n:])[-1]
+            key("meta_l-0", r"magnifier: off"); time.sleep(1); q.shot(tag + "-zoom-off")
+            r = smooth(pixels(tag + "-zoom-off"), pixels(tag + "-zoom-2x"), int(v[0]), int(v[1]), 2)
+            print(f"  magnifier 2x, drawn in parts: {r:.1%} of sampled pixels match the scaled screen")
+            if r < 0.9: failures.append(f"{tag}: magnified screen drawn in parts matches only {r:.1%}")
             n = q.mark()
             q.run("run hello", r"proc: hello from user mode: pid \d+, ring 3")
             require(r"proc: console ABI 1\.\d+", n)

@@ -1526,13 +1526,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let (k, v) = match (a.first().copied(), a.get(1).copied()) {
                     (None, _) | (Some("status"), _) => ("status", ""),
                     (Some("tree"), _) => ("tree", ""),
-                    (Some(k @ ("reader" | "contrast")), Some(v @ ("on" | "off"))) => (k, v),
+                    (Some(k @ ("reader" | "contrast" | "smooth")), Some(v @ ("on" | "off"))) => (k, v),
                     (Some("text"), Some(v)) => ("text", v),
                     (Some("motion"), Some(v @ ("reduce" | "full"))) => ("motion", v),
                     (Some("repeat"), Some(v)) if aurora_gfx::desktop::REPEATS.contains(&v) => ("repeat", v),
                     (Some("zoom"), Some("off")) => ("zoom", "1"),
                     (Some("zoom"), Some(v)) => ("zoom", v.trim_end_matches('x')),
-                    _ => { out.push(err(name, "usage: a11y [status|tree] | a11y reader on|off | a11y text 100..200 | a11y zoom 1..4 | a11y contrast on|off | a11y motion reduce|full | a11y repeat off|slow|normal|fast")); return; }
+                    _ => { out.push(err(name, "usage: a11y [status|tree] | a11y reader on|off | a11y text 100..200 | a11y zoom 1..4 | a11y smooth on|off | a11y contrast on|off | a11y motion reduce|full | a11y repeat off|slow|normal|fast")); return; }
                 };
                 if k == "text" && !v.trim_end_matches('%').parse::<u16>().is_ok_and(|t| (100..=200).contains(&t)) {
                     out.push(err(name, "text size is 100 to 200 (percent)")); return;

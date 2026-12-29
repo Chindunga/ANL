@@ -90,6 +90,7 @@ const WORDS: &[[&str; 5]] = &[
     ["Dark Appearance", "Dunkle Darstellung", "Apparence sombre", "المظهر الداكن", "מראה כהה"],
     ["Zoom In", "Vergrößern", "Zoom avant", "تكبير", "הגדלה"],
     ["Zoom Out", "Verkleinern", "Zoom arrière", "تصغير", "הקטנה"],
+    ["Smooth Edges When Enlarged", "Beim Vergrößern glätten", "Lisser les bords agrandis", "تنعيم الحواف عند التكبير", "החלקת קצוות בהגדלה"],
     ["Actual Size", "Originalgröße", "Taille réelle", "الحجم الفعلي", "גודל מקורי"],
     ["Enclosing Folder", "Übergeordneter Ordner", "Dossier parent", "المجلد الأعلى", "תיקיית האב"],
     ["Home", "Benutzerordner", "Dossier personnel", "المجلد الرئيسي", "תיקיית הבית"],

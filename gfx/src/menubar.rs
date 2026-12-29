@@ -28,7 +28,7 @@ const KEYS_MAX: f32 = 130.0;
 pub enum Cmd {
     /// Of a program's own: which menu, and which item.
     Own(usize, usize),
-    NewText, File(crate::filesheet::Ask), Open, EditFile, EditNotes, Wallpaper, Print, Trash, PutBack, Undo, Redo, Cut, Copy, Paste, SelectAll, CopyPath, CopyAll, Clear, Tasks(crate::task_manager::View), Dark, Zoom(i8),
+    NewText, File(crate::filesheet::Ask), Open, EditFile, EditNotes, Wallpaper, Print, Trash, PutBack, Undo, Redo, Cut, Copy, Paste, SelectAll, CopyPath, CopyAll, Clear, Tasks(crate::task_manager::View), Dark, Zoom(i8), Smooth,
     Up, Folder(&'static str), App(App), Page(usize), Minimise, Maximise, Half(bool), Move, Size, Close, Next, Window(App), Find, Keys, Notifications, Wifi, Volume, Lock, Shot(crate::desktop::Shot), Desk(crate::desktop::desks::To),
 }
 

@@ -186,7 +186,7 @@ Rules in the desktop:
 - **Confined changes say where.** The clock damages only the bar. Process output and a new prompt damage only
   Terminal's window. Typing and editing in Terminal, moving the selection in Files and scrolling Notes damage
   only that window (`mark_content`). The pointer's old and new spots join any partial damage.
-- **Some states are always drawn whole:** the sign-in screen, the magnifier and a theme change.
+- **Some states are always drawn whole:** the sign-in screen, a change of the magnifier's level and a theme change.
 
 The render outcome carries the rectangles to the kernel (deskipc version 2). The kernel copies only those
 rows from `desktopd` and presents only them (`Framebuffer::present_rects`). It copies the whole picture when
@@ -417,7 +417,8 @@ Next:
    ```
    - **desktopd → kernel**: only the reported rectangles (whole screen only for a new copy: first frame,
      new size, or a restarted `desktopd`).
-   - **kernel → screen**: the same rectangles (whole screen while the magnifier is on).
+   - **kernel → screen**: the same rectangles. With the magnifier: where they can be seen in the enlarged picture, and the
+     whole screen only when it shows another part (`Part::seen` in `gfx/src/enlarge.rs`).
    - **screen → device**: a RAM screen's driver is told the same rectangles (`screen` op 3).
    - **Player pictures**: they used to go from `mediad`'s slot into a kernel buffer and then into
      `desktopd`, two full copies through ring 0 per picture. Now `proc::transfer` copies them once,

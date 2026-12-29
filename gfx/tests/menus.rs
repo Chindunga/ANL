@@ -121,7 +121,7 @@ fn the_keyboard_in_menus() {
     t.key(Key::Right);
     assert_eq!((t.open(), t.chosen().as_str()), (Some("View"), "Dark Appearance"));
     // What cannot be used is passed over, around the ends too; a letter goes to the next that begins with it.
-    for next in ["Zoom In", "Take Screenshot", "Screenshot of an Area\u{2026}", "Dark Appearance"] {
+    for next in ["Zoom In", "Smooth Edges When Enlarged", "Take Screenshot", "Screenshot of an Area\u{2026}", "Dark Appearance"] {
         t.key(Key::Down);
         assert_eq!(t.chosen(), next);
     }

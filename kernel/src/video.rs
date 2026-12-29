@@ -2,8 +2,9 @@
 //! the firmware only offers Blt (virtio-gpu), a RAM screen buffer that a
 //! user-mode display driver shows (see `udrv` and `userland/src/bin/virtio-gpu.rs`).
 use aurora_gfx::damage::{Damage, Region};
+use aurora_gfx::enlarge::{self, Area, Part};
 use aurora_gfx::Canvas;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 use x86_64::instructions::interrupts::without_interrupts;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -12,11 +13,18 @@ use alloc::vec::Vec;
 /// (`Desktop::view`); set by the desktop loop before it presents.
 static ZOOM: AtomicU32 = AtomicU32::new(1);
 static VIEW: AtomicU32 = AtomicU32::new(0);
+/// Pixels are mixed at the edges, not repeated.
+static SMOOTH: AtomicBool = AtomicBool::new(true);
+/// The enlarged part that is on the screen (0: something else is). While it stays, only what changed is enlarged again.
+static SHOWN: AtomicU64 = AtomicU64::new(0);
 
 /// Sets the magnifier. Returns true when the factor changed (the caller presents the whole screen).
-pub fn set_view(zoom: u32, (x, y): (i32, i32)) -> bool {
+pub fn set_view((zoom, smooth): (u32, bool), (x, y): (i32, i32)) -> bool {
+    SMOOTH.store(smooth, Ordering::Relaxed);
     VIEW.store(((x.clamp(0, 0xFFFF) as u32) << 16) | y.clamp(0, 0xFFFF) as u32, Ordering::Relaxed);
-    ZOOM.swap(zoom.max(1), Ordering::Relaxed) != zoom.max(1)
+    let other = ZOOM.swap(zoom.max(1), Ordering::Relaxed) != zoom.max(1);
+    if other { SHOWN.store(0, Ordering::Relaxed); }
+    other
 }
 
 pub struct Framebuffer { pub ptr: *mut u32, pub w: usize, pub h: usize, pub stride: usize, pub rgb: bool, pub shadow: bool }
@@ -80,7 +88,7 @@ pub mod stats {
     pub static DEVICE: AtomicU64 = AtomicU64::new(0);
     /// Whole-screen copies because the kernel's copy was new (first frame, new size, `desktopd` restarted).
     pub static FRESH: AtomicU64 = AtomicU64::new(0);
-    /// Whole-screen presents because the magnifier is on.
+    /// Whole-screen presents because the magnifier shows another part.
     pub static ZOOMED: AtomicU64 = AtomicU64::new(0);
     /// Timer steps sent to `desktopd`, and those not sent because it had asked for none yet.
     pub static TICKS_SENT: AtomicU64 = AtomicU64::new(0);
@@ -177,6 +185,7 @@ impl Framebuffer {
 
     /// Display blanking (the power provider): the whole screen buffer to black.
     pub fn fill_black(&self) {
+        SHOWN.store(0, Ordering::Relaxed);
         for y in 0..self.h {
             let row = self.row(0, y, self.w);
             row.fill(0);
@@ -191,16 +200,16 @@ impl Framebuffer {
         (0..n).step_by(97).all(|i| unsafe { core::ptr::read_volatile(self.ptr.add(i)) } & 0x00FF_FFFF == 0 || i % self.stride >= self.w)
     }
 
-    /// Copies the given rectangles (the damage of one frame). The magnifier redraws the whole screen once.
+    /// Copies the given rectangles (the damage of one frame).
     pub fn present_rects(&self, cv: &Canvas, rects: &[(usize, usize, usize, usize)]) {
-        if ZOOM.load(Ordering::Relaxed) > 1 { return self.present_zoomed(cv, ZOOM.load(Ordering::Relaxed) as usize); }
+        if ZOOM.load(Ordering::Relaxed) > 1 { return self.present_zoomed(cv, ZOOM.load(Ordering::Relaxed) as usize, rects); }
         for &(x0, y0, x1, y1) in rects { self.present_rect(cv, x0, y0, x1, y1); }
     }
 
     /// Copies only [x0,x1) x [y0,y1) - used for pointer moves.
     pub fn present_rect(&self, cv: &Canvas, x0: usize, y0: usize, x1: usize, y1: usize) {
         let z = ZOOM.load(Ordering::Relaxed) as usize;
-        if z > 1 { return self.present_zoomed(cv, z); }
+        if z > 1 { return self.present_zoomed(cv, z, &[(x0, y0, x1, y1)]); }
         let (x1, y1) = ((x1.min((self.w + ext_w()).min(self.stride))).min(cv.w), y1.min(self.h).min(cv.h));
         if x0 >= x1 || y0 >= y1 { return; }
         let w = x1 - x0;
@@ -219,25 +228,33 @@ impl Framebuffer {
         if self.shadow { damage(x0, y0, x1, y1); }
     }
 
-    /// The whole screen, enlarged `z` times (nearest neighbour), from the view's corner on. The view can move with
-    /// every frame, so each one redraws all of it.
-    fn present_zoomed(&self, cv: &Canvas, z: usize) {
+    /// The screen enlarged `z` times, from the view's corner on: all of it when the view is another than the one shown, else
+    /// where the given rectangles can be seen.
+    fn present_zoomed(&self, cv: &Canvas, z: usize, rects: &[(usize, usize, usize, usize)]) {
         let (w, h) = (self.w.min(cv.w), self.h.min(cv.h));
         if w == 0 || h == 0 { return; }
         // The corner comes from the desktop's process: never so far that the last row or column were past the screen.
         let v = VIEW.load(Ordering::Relaxed) as usize;
-        let (ox, oy) = ((v >> 16).min(w - w.div_ceil(z)), (v & 0xFFFF).min(h - h.div_ceil(z)));
-        for y in 0..h {
-            let src = &cv.px[(oy + y / z) * cv.w + ox..];
-            let dst = self.row(0, y, w);
-            for (x, d) in dst.iter_mut().enumerate() {
-                let s = src[x / z];
-                *d = if self.rgb { ((s & 0xFF) << 16) | (s & 0xFF00) | ((s >> 16) & 0xFF) } else { s };
-            }
+        let smooth = SMOOTH.load(Ordering::Relaxed);
+        let part = Part { w, h, stride: cv.w, x: (v >> 16).min(w - w.div_ceil(z)), y: (v & 0xFFFF).min(h - h.div_ceil(z)), times: z, smooth };
+        let now = (z as u64) << 33 | (smooth as u64) << 32 | (part.x as u64) << 16 | part.y as u64;
+        if SHOWN.swap(now, Ordering::Relaxed) != now {
+            stats::add(&stats::ZOOMED, 1);
+            return self.enlarge(cv, part, part.all());
         }
-        stats::add(&stats::PRESENTED, (w * h * 4) as u64);
-        stats::add(&stats::ZOOMED, 1);
-        if self.shadow { damage(0, 0, w, h); }
+        for &r in rects { if let Some(seen) = part.seen(r) { self.enlarge(cv, part, seen); } }
+    }
+
+    fn enlarge(&self, cv: &Canvas, part: Part, area: Area) {
+        let (x0, y0, x1, y1) = area;
+        let done = enlarge::rows(&cv.px, part, area, |y, row| {
+            let dst = self.row(x0, y, x1 - x0);
+            if self.rgb { for (d, s) in dst.iter_mut().zip(row) { *d = ((s & 0xFF) << 16) | (s & 0xFF00) | ((s >> 16) & 0xFF); } } else { dst.copy_from_slice(row); }
+        });
+        // No memory for a few rows: all of it with the next frame.
+        if !done { SHOWN.store(0, Ordering::Relaxed); return; }
+        stats::add(&stats::PRESENTED, ((x1 - x0) * (y1 - y0) * 4) as u64);
+        if self.shadow { damage(x0, y0, x1, y1); }
     }
 }
 

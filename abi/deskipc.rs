@@ -39,8 +39,9 @@ pub const MAGIC: u32 = 0x4B53_4544; // "DESK"
 /// Files shows, so that it is told of changes). 22: `MediaCtl::Seek`, and the length of what plays in `Media`. 23: `Machine` (the
 /// volume and the battery), `Key::Volume` and `Key::Play`, and the provider's `set_volume`. 24: buttons on
 /// notifications (`Effect::Notify`), and `SurfaceNotifyAct` (ABI 1.39). 25: `SurfaceNew` says which app package the window is
-/// from, `SurfaceDocument` (ABI 1.42) and `Leaving`, and the provider's `keep_windows` (windows that open again).
-pub const VERSION: u32 = 25;
+/// from, `SurfaceDocument` (ABI 1.42) and `Leaving`, and the provider's `keep_windows` (windows that open again). 26: the outcome's `smooth` (the
+/// magnifier's edges), and an outcome of `Render` without rectangles says that nothing changed.
+pub const VERSION: u32 = 26;
 /// Messages from the kernel (the first byte; sender pid 0).
 pub const MSG_HELLO: u8 = 1;
 pub const MSG_WAKE: u8 = 2;

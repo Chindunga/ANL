@@ -1694,6 +1694,9 @@ fn accessibility_and_language_calls() {
     assert!(text(&s.exec("a11y text 900")).contains("100 to 200"));
     let _ = s.exec("a11y zoom 3x");
     assert!(text(&s.exec("read /home/alice/.aura-prefs")).contains("zoom 3"));
+    let r = s.exec("a11y smooth off");
+    assert!(r.effects.iter().any(|e| matches!(e, Effect::Access(k, v) if k == "smooth" && v == "off")));
+    assert!(text(&s.exec("read /home/alice/.aura-prefs")).contains("smooth off"));
     let r = s.exec("a11y zoom off");
     assert!(r.effects.iter().any(|e| matches!(e, Effect::Access(k, v) if k == "zoom" && v == "1")));
     for bad in ["0", "5", "x", "-1"] { assert!(text(&s.exec(&std::format!("a11y zoom {bad}"))).contains("1 (off) to 4"), "{bad}"); }

@@ -106,6 +106,8 @@ pub struct Outcome {
     pub chosen: (bool, bool),
     /// Top left corner of the part of the screen the magnifier shows.
     pub view: (i32, i32),
+    /// It mixes pixels at the edges (else it repeats each one).
+    pub smooth: bool,
     pub locked: bool,
     pub last_input: u64,
     /// The status line the test log shows after `Render`.
@@ -113,7 +115,7 @@ pub struct Outcome {
     pub trace: Vec<String>,
     pub media_requests: Vec<MediaCtl>,
     /// After `Render`: the rectangles that changed (x0, y0, x1, y1), at most `damage::MAX_RECTS`; the whole
-    /// screen when everything did.
+    /// screen when everything did, or the desktop cannot say; none when it looks as it did.
     pub damage: Vec<(u32, u32, u32, u32)>,
     /// After `SurfaceNew`: the address of the surface's pixel buffer in `desktopd` (0: refused).
     pub surface_addr: u64,
@@ -311,12 +313,12 @@ impl Wire for Cmd {
 
 impl Wire for Outcome {
     fn put(&self, w: &mut W) {
-        self.redraw.put(w); self.rect.put(w); self.media.put(w); self.cursor.0.put(w); self.cursor.1.put(w); self.zoom.put(w); self.chosen.put(w); self.view.0.put(w); self.view.1.put(w);
+        self.redraw.put(w); self.rect.put(w); self.media.put(w); self.cursor.0.put(w); self.cursor.1.put(w); self.zoom.put(w); self.chosen.put(w); self.view.0.put(w); self.view.1.put(w); self.smooth.put(w);
         self.locked.put(w); self.last_input.put(w); self.status.put(w); self.trace.put(w); self.media_requests.put(w); self.damage.put(w);
         self.surface_addr.put(w); self.surface_events.put(w); self.wake.put(w); self.answer.put(w); self.layer.put(w); self.layer_addr.put(w);
     }
     fn get(r: &mut R) -> Option<Self> {
-        Some(Outcome { redraw: r.get()?, rect: r.get()?, media: r.get()?, cursor: (r.get()?, r.get()?), zoom: r.get()?, chosen: r.get()?, view: (r.get()?, r.get()?), locked: r.get()?,
+        Some(Outcome { redraw: r.get()?, rect: r.get()?, media: r.get()?, cursor: (r.get()?, r.get()?), zoom: r.get()?, chosen: r.get()?, view: (r.get()?, r.get()?), smooth: r.get()?, locked: r.get()?,
             last_input: r.get()?, status: r.get()?, trace: r.get()?, media_requests: r.get()?, damage: r.get()?,
             surface_addr: r.get()?, surface_events: r.get()?, wake: r.get()?, answer: r.get()?, layer: r.get()?, layer_addr: r.get()? })
     }
@@ -409,6 +411,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
     o.zoom = d.zoom;
     o.chosen = (d.zoom_chosen(), d.volume_chosen());
     o.view = d.view();
+    o.smooth = d.access.smooth;
     o.locked = d.locked.is_some();
     o.last_input = d.last_input();
     o.trace = core::mem::take(&mut d.trace);
@@ -458,7 +461,7 @@ mod tests {
             let mut w2 = W::new(); back.put(&mut w2);
             assert_eq!(w.0, w2.0);
         }
-        let o = Outcome { redraw: 2, rect: Some((1, 2, 3, 4)), media: 1, cursor: (5, -6), zoom: 2, chosen: (true, false), view: (40, -1), locked: true, last_input: 77,
+        let o = Outcome { redraw: 2, rect: Some((1, 2, 3, 4)), media: 1, cursor: (5, -6), zoom: 2, chosen: (true, false), view: (40, -1), smooth: true, locked: true, last_input: 77,
             status: "s".into(), trace: vec!["t".into()], media_requests: vec![MediaCtl::Stop, MediaCtl::Seek(7)], damage: vec![(0, 0, 8, 8), (9, 9, 10, 10)],
             surface_addr: 0x1000, surface_events: vec![(3, 1, 'q' as u32, 0), (3, 3, 5, (-1i32) as u32)], wake: 12345, answer: "ok 1".into(), layer: Some((3, -40, 70, 600, 480)), layer_addr: 0x2000 };
         let mut w = W::new(); o.put(&mut w);

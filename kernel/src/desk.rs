@@ -299,7 +299,7 @@ impl Desk {
 
     /// Draws what changed, unless the display is blanked or the frame comes too soon after the last (then it is held).
     pub(crate) fn draw(&mut self, con: &mut Console) {
-        // The magnifier: while it is on, every frame redraws the whole (enlarged) screen, a pointer move too.
+        // The magnifier: the whole screen anew when it shows another part, else what changed.
         if video::set_view(self.screen.zoom(), self.screen.view()) { self.repaint(); }
         // GPU layers: desktopd lifts a dragged window onto one only while the display driver composes them.
         let layers = video::layer::ok();
