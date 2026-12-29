@@ -593,7 +593,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let name = "print";
         let list = self.printers();
         match a {
-            [] => out.push(err(name, "usage: print <file> [on <printer>|lpt] [copies <n>] [pages 1-3,5] [two-sided] [grey] [paper <size>] | status | printers | find | found | add <name> <ipp[s]://...|number found> | default <name> | trust <name> [<fingerprint>] | remove <name> | check <name> | cancel <job>")),
+            [] => out.push(err(name, "usage: print <file> [on <printer>|lpt] [copies <n>] [pages 1-3,5] [two-sided] [grey] [paper <size>] | status | printers | find | found | add <name> <address|number found> | default <name> | trust <name> [<fingerprint>] | remove <name> | check <name> | cancel <job>")),
             ["status"] => {
                 out.extend(self.host.printer_status());
                 // What each printer can do is in `print printers`, in words.
@@ -602,7 +602,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             ["printers"] => {
                 out.push(format!("{}Printers", style::HEAD));
                 let q = self.host.print_queue();
-                if list.is_empty() { out.push(String::from("  none on the network; `print <file>` uses the parallel port (LPT1)")); }
+                if list.is_empty() { out.push(String::from("  none yet; `print <file>` uses the parallel port (LPT1)")); }
                 for (i, p) in list.iter().enumerate() {
                     out.push(format!("  {:<16} {}{}{}", p.name, p.uri, if i == 0 { "   (default)" } else { "" }, if !p.tls() { "" } else if p.pin.is_empty() { "   (not trusted yet)" } else { "   (encrypted)" }));
                     if let Some(about) = printers::heard(&q, &p.uri).1.map(|c| c.about()).filter(|a| !a.is_empty()) { out.push(format!("  {:<16} {}", "", about)); }
@@ -615,9 +615,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             ["found"] => {
                 let q = self.host.print_queue();
                 let mut lines: Vec<String> = q.iter().filter(|l| l.starts_with("  found ") || l.starts_with("  looking ")).cloned().collect();
-                if lines.is_empty() { lines.push(String::from("  nothing yet; `print find` looks for printers")); }
+                if lines.is_empty() { lines.push(String::from("  none on USB; `print find` looks for printers on the network")); }
                 else if c.admin && !printers::found(&q).is_empty() { lines.push(String::from("  `print add <name> <number>` adds one")); }
-                out.push(format!("{}Printers on the network", style::HEAD));
+                out.push(format!("{}Printers found", style::HEAD));
                 out.extend(lines);
             }
             ["add", n, u] => {

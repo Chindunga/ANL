@@ -1,0 +1,330 @@
+diff --git a/hw/usb/dev-aurora-printer.c b/hw/usb/dev-aurora-printer.c
+new file mode 100644
+index 0000000..3b549ff
+--- /dev/null
++++ b/hw/usb/dev-aurora-printer.c
+@@ -0,0 +1,312 @@
++/*
++ * A USB printer, for AuroraOS's tests: what is printed goes out to a
++ * character device, and what that says is read by the guest. With
++ * "ipp-usb=on" its interface can also be switched to IPP over USB, as with
++ * most printers of today: then the character device is a web server.
++ * "aurora-busy" (qom-set) makes it take nothing for a while, as a printer
++ * without paper does.
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License as
++ * published by the Free Software Foundation; either version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/usb/usb.h"
++#include "chardev/char-fe.h"
++#include "qapi/error.h"
++#include "qemu/module.h"
++#include "qom/object.h"
++#include "desc.h"
++
++#define TYPE_AURORA_PRINTER "aurora-usb-printer"
++OBJECT_DECLARE_SIMPLE_TYPE(AuroraPrinter, AURORA_PRINTER)
++
++#define SAID 65536
++
++struct AuroraPrinter {
++    USBDevice dev;
++    USBEndpoint *in, *out;
++    CharFrontend chr;
++    char *id;
++    bool ipp, busy;
++    /* What the character device said and the guest has not read. */
++    uint8_t said[SAID];
++    uint32_t from, len;
++    guint watch;
++};
++
++enum { STR_MAKER = 1, STR_NAME, STR_SERIAL };
++
++static const USBDescStrings strings = {
++    [STR_MAKER] = "Aurora",
++    [STR_NAME] = "Aurora Test Printer",
++    [STR_SERIAL] = "1",
++};
++
++#define PIPES(size)                                   \
++    (USBDescEndpoint[]) {                             \
++        {                                             \
++            .bEndpointAddress = USB_DIR_OUT | 1,      \
++            .bmAttributes = USB_ENDPOINT_XFER_BULK,   \
++            .wMaxPacketSize = size,                   \
++        }, {                                          \
++            .bEndpointAddress = USB_DIR_IN | 2,       \
++            .bmAttributes = USB_ENDPOINT_XFER_BULK,   \
++            .wMaxPacketSize = size,                   \
++        },                                            \
++    }
++
++#define IFACE(alt, proto, size)                       \
++    {                                                 \
++        .bInterfaceNumber = 0,                        \
++        .bAlternateSetting = alt,                     \
++        .bNumEndpoints = 2,                           \
++        .bInterfaceClass = USB_CLASS_PRINTER,         \
++        .bInterfaceSubClass = 1,                      \
++        .bInterfaceProtocol = proto,                  \
++        .eps = PIPES(size),                           \
++    }
++
++static const USBDescIface plain_full[] = { IFACE(0, 2, 64) };
++static const USBDescIface plain_high[] = { IFACE(0, 2, 512) };
++static const USBDescIface ipp_full[] = { IFACE(0, 2, 64), IFACE(1, 4, 64) };
++static const USBDescIface ipp_high[] = { IFACE(0, 2, 512), IFACE(1, 4, 512) };
++
++#define DEVICE(name, usb, table)                      \
++    static const USBDescDevice name = {               \
++        .bcdUSB = usb,                                \
++        .bMaxPacketSize0 = 64,                        \
++        .bNumConfigurations = 1,                      \
++        .confs = (USBDescConfig[]) {                  \
++            {                                         \
++                .bNumInterfaces = 1,                  \
++                .bConfigurationValue = 1,             \
++                .bmAttributes = USB_CFG_ATT_ONE       \
++                              | USB_CFG_ATT_SELFPOWER,\
++                .nif = ARRAY_SIZE(table),             \
++                .ifs = table,                         \
++            },                                        \
++        },                                            \
++    }
++
++DEVICE(device_plain_full, 0x0200, plain_full);
++DEVICE(device_plain_high, 0x0200, plain_high);
++DEVICE(device_ipp_full, 0x0200, ipp_full);
++DEVICE(device_ipp_high, 0x0200, ipp_high);
++
++#define DESC(name, product, f, h)                     \
++    static const USBDesc name = {                     \
++        .id = {                                       \
++            .idVendor = 0x0627,                       \
++            .idProduct = product,                     \
++            .bcdDevice = 0x0100,                      \
++            .iManufacturer = STR_MAKER,               \
++            .iProduct = STR_NAME,                     \
++            .iSerialNumber = STR_SERIAL,              \
++        },                                            \
++        .full = &f,                                   \
++        .high = &h,                                   \
++        .str = strings,                               \
++    }
++
++DESC(desc_plain, 0x0a02, device_plain_full, device_plain_high);
++DESC(desc_ipp, 0x0a03, device_ipp_full, device_ipp_high);
++
++static void printer_reset(USBDevice *dev)
++{
++    AuroraPrinter *s = AURORA_PRINTER(dev);
++
++    s->from = s->len = 0;
++    qemu_chr_fe_accept_input(&s->chr);
++}
++
++static void printer_control(USBDevice *dev, USBPacket *p, int request,
++                            int value, int index, int length, uint8_t *data)
++{
++    AuroraPrinter *s = AURORA_PRINTER(dev);
++
++    if (usb_desc_handle_control(dev, p, request, value, index, length,
++                                data) >= 0) {
++        return;
++    }
++    switch (request) {
++    case ClassInterfaceRequest | 0: { /* GET_DEVICE_ID */
++        int n = strlen(s->id) + 2;
++
++        if (length < 2) {
++            break;
++        }
++        data[0] = n >> 8;
++        data[1] = n;
++        n = MIN(n, length);
++        memcpy(data + 2, s->id, n - 2);
++        p->actual_length = n;
++        return;
++    }
++    case ClassInterfaceRequest | 1: /* GET_PORT_STATUS */
++        data[0] = s->busy ? 0x30 : 0x18;
++        p->actual_length = 1;
++        return;
++    case ClassInterfaceOutRequest | 2: /* SOFT_RESET */
++        printer_reset(dev);
++        return;
++    }
++    p->status = USB_RET_STALL;
++}
++
++static gboolean printer_room(void *do_not_use, GIOCondition cond, void *opaque)
++{
++    AuroraPrinter *s = opaque;
++
++    s->watch = 0;
++    usb_wakeup(s->out, 0);
++    return G_SOURCE_REMOVE;
++}
++
++static void printer_data(USBDevice *dev, USBPacket *p)
++{
++    AuroraPrinter *s = AURORA_PRINTER(dev);
++    g_autofree uint8_t *b = NULL;
++    int n;
++
++    if (p->pid == USB_TOKEN_OUT && p->ep->nr == 1) {
++        if (s->busy || s->watch) {
++            p->status = USB_RET_NAK;
++            return;
++        }
++        b = g_malloc(p->iov.size);
++        iov_to_buf(p->iov.iov, p->iov.niov, 0, b, p->iov.size);
++        /* A whole packet or none of it, so that a NAK loses nothing. */
++        n = qemu_chr_fe_write(&s->chr, b, p->iov.size);
++        if (n < 0 || (n == 0 && p->iov.size)) {
++            s->watch = qemu_chr_fe_add_watch(&s->chr, G_IO_OUT | G_IO_HUP,
++                                             printer_room, s);
++            p->status = USB_RET_NAK;
++            return;
++        }
++        if (n < p->iov.size) {
++            qemu_chr_fe_write_all(&s->chr, b + n, p->iov.size - n);
++        }
++        p->actual_length = p->iov.size;
++        return;
++    }
++    if (p->pid == USB_TOKEN_IN && p->ep->nr == 2) {
++        if (!s->len) {
++            p->status = USB_RET_NAK;
++            return;
++        }
++        n = MIN(MIN(p->iov.size, s->len), SAID - s->from);
++        usb_packet_copy(p, s->said + s->from, n);
++        s->from = (s->from + n) % SAID;
++        s->len -= n;
++        qemu_chr_fe_accept_input(&s->chr);
++        return;
++    }
++    p->status = USB_RET_STALL;
++}
++
++static int printer_can_read(void *opaque)
++{
++    AuroraPrinter *s = opaque;
++
++    return SAID - s->len;
++}
++
++static void printer_read(void *opaque, const uint8_t *buf, int size)
++{
++    AuroraPrinter *s = opaque;
++    int i;
++
++    for (i = 0; i < size && s->len < SAID; i++) {
++        s->said[(s->from + s->len++) % SAID] = buf[i];
++    }
++    if (s->dev.attached) {
++        usb_wakeup(s->in, 0);
++    }
++}
++
++static bool printer_get_busy(Object *obj, Error **errp)
++{
++    return AURORA_PRINTER(obj)->busy;
++}
++
++static void printer_set_busy(Object *obj, bool value, Error **errp)
++{
++    AuroraPrinter *s = AURORA_PRINTER(obj);
++
++    s->busy = value;
++    if (!value && s->out && s->dev.attached) {
++        usb_wakeup(s->out, 0);
++    }
++}
++
++static void printer_realize(USBDevice *dev, Error **errp)
++{
++    AuroraPrinter *s = AURORA_PRINTER(dev);
++
++    if (!qemu_chr_fe_backend_connected(&s->chr)) {
++        error_setg(errp, "a chardev is needed");
++        return;
++    }
++    if (!s->id) {
++        s->id = g_strdup("MFG:Aurora;MDL:Aurora Test Printer;CMD:PCL;CLS:PRINTER;");
++    }
++    dev->usb_desc = s->ipp ? &desc_ipp : &desc_plain;
++    usb_desc_create_serial(dev);
++    usb_desc_init(dev);
++    s->out = usb_ep_get(dev, USB_TOKEN_OUT, 1);
++    s->in = usb_ep_get(dev, USB_TOKEN_IN, 2);
++    qemu_chr_fe_set_handlers(&s->chr, printer_can_read, printer_read,
++                             NULL, NULL, s, NULL, true);
++}
++
++static void printer_unrealize(USBDevice *dev)
++{
++    AuroraPrinter *s = AURORA_PRINTER(dev);
++
++    g_clear_handle_id(&s->watch, g_source_remove);
++}
++
++static const Property printer_properties[] = {
++    DEFINE_PROP_CHR("chardev", AuroraPrinter, chr),
++    DEFINE_PROP_BOOL("ipp-usb", AuroraPrinter, ipp, false),
++    DEFINE_PROP_STRING("device-id", AuroraPrinter, id),
++};
++
++static void printer_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    USBDeviceClass *uc = USB_DEVICE_CLASS(klass);
++
++    uc->realize = printer_realize;
++    uc->unrealize = printer_unrealize;
++    uc->product_desc = "AuroraOS test printer";
++    uc->usb_desc = &desc_plain;
++    uc->handle_attach = usb_desc_attach;
++    uc->handle_reset = printer_reset;
++    uc->handle_control = printer_control;
++    uc->handle_data = printer_data;
++    dc->desc = "printer, plain or with IPP over USB";
++    device_class_set_props(dc, printer_properties);
++    object_class_property_add_bool(klass, "aurora-busy",
++                                   printer_get_busy, printer_set_busy);
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++}
++
++static const TypeInfo printer_info = {
++    .name = TYPE_AURORA_PRINTER,
++    .parent = TYPE_USB_DEVICE,
++    .instance_size = sizeof(AuroraPrinter),
++    .class_init = printer_class_init,
++};
++
++static void printer_register_types(void)
++{
++    type_register_static(&printer_info);
++}
++
++type_init(printer_register_types)
+diff --git a/hw/usb/meson.build b/hw/usb/meson.build
+index 4603e0c..0000001 100644
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -38,6 +38,7 @@ system_ss.add(when: 'CONFIG_XLNX_USB_SUBSYS', if_true: files('xlnx-usb-subsystem
+ system_ss.add(when: 'CONFIG_USB_HUB', if_true: files('dev-hub.c'))
+ system_ss.add(when: 'CONFIG_USB_HID', if_true: files('dev-hid.c'))
+ system_ss.add(when: 'CONFIG_USB_HID', if_true: files('dev-aurora-receiver.c'))
++system_ss.add(when: 'CONFIG_USB_HID', if_true: files('dev-aurora-printer.c'))
+ system_ss.add(when: 'CONFIG_USB_TABLET_WACOM', if_true: files('dev-wacom.c'))
+ system_ss.add(when: 'CONFIG_USB_STORAGE_CORE', if_true: files('dev-storage.c'))
+ system_ss.add(when: 'CONFIG_USB_STORAGE_BOT', if_true: files('dev-storage-bot.c'))

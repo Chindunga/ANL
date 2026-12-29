@@ -1,4 +1,4 @@
-//! The printers the machine knows: `/etc/aura/printers`, one `name<TAB>ipp://address` per line, the first the
+//! The printers the machine knows: `/etc/aura/printers`, one `name<TAB>address` per line (`printproto::uri`), the first the
 //! default. An `ipps://` printer has a third field once an admin trusts it: its certificate's SHA-256, in hex. The file is the system's (only an admin changes it); `printd` sends the jobs.
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -58,7 +58,7 @@ pub fn text(list: &[Printer]) -> String {
 
 /// The address written the way `printd` will use it (port 631 left out), or why it is not one.
 pub fn address(u: &str) -> Result<String, &'static str> {
-    printproto::uri::PrinterUri::parse(u).map(|p| p.text()).ok_or("not a printer address (ipp:// or ipps://host[:port]/path)")
+    printproto::uri::PrinterUri::parse(u).map(|p| p.text()).ok_or("not a printer address (ipp:// or ipps://host[:port]/path; one on USB is in the list of those found)")
 }
 
 /// One a search found, as people are shown it: (name, model, address).
@@ -159,6 +159,7 @@ mod tests {
     fn found_printers_are_read_from_the_status() {
         let s = ["Print service (printd)", "  found 1: Office 2: ipp://x/  (Laser)  ipp://p7.local/ipp/print", "  found no printers", "  found 2: Bad  http://x/", "  found 12: B  ipp://10.0.0.9:8631/"].map(String::from);
         assert_eq!(found(&s), [(1, String::from("ipp://p7.local/ipp/print")), (12, String::from("ipp://10.0.0.9:8631/"))]);
+        assert_eq!(found(&[String::from("  found 3: Laser 9  usb://04f9-0042-1a2b")]), [(3, String::from("usb://04f9-0042-1a2b"))]);
     }
     #[test]
     fn what_printers_said_is_read_from_the_status() {
@@ -184,6 +185,8 @@ mod tests {
         assert_eq!(format_of("photo"), "application/octet-stream");
         assert_eq!(address("ipp://h:631/x").as_deref(), Ok("ipp://h/x"));
         assert!(address("ipp://h x/").is_err());
+        assert_eq!((address("usb://04f9-0042-1a2b").as_deref(), address("ippusb://03f0-1234/ipp/print").as_deref()), (Ok("usb://04f9-0042-1a2b"), Ok("ippusb://03f0-1234/ipp/print")));
+        assert!(address("usb://04f9").is_err());
         assert!(!valid_name("status") && valid_name("office-2"));
     }
 }

@@ -14,8 +14,8 @@
 # scripts/qemu-patches/ is applied first: headless GL without a GPU (Mesa's surfaceless platform, for containers
 # and CI runners), screendumps of a GL scanout (the picture egl-headless reads back), an embedded controller
 # like a laptop's (`-device aurora-ec`, the `ec` suite), USB sticks that fail as real ones do
-# (`-device usb-storage,aurora-fault-every=3`, the `usb` suite), and a receiver with a keyboard and a mouse
-# (`-device aurora-usb-receiver`, the same suite).
+# (`-device usb-storage,aurora-fault-every=3`, the `usb` suite), a receiver with a keyboard and a mouse
+# (`-device aurora-usb-receiver`, the same suite), and a printer (`-device aurora-usb-printer`, the `usb-print` suite).
 set -euo pipefail
 QEMU_VERSION="${QEMU_VERSION:-11.2.0}"
 PREFIX="${PREFIX:-/opt/qemu-$QEMU_VERSION}"

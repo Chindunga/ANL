@@ -1,4 +1,4 @@
-//! Settings > Printers: the printers the machine knows with what each can do, those on the network, and an address for one
+//! Settings > Printers: the printers the machine knows with what each can do, those on USB and on the network, and an address for one
 //! that is not found. Who is signed in sees them; an administrator adds and removes them, chooses the one that is used
 //! when none is named, and says that the certificate of an encrypted one is the right one.
 use crate::canvas::{mix, Canvas, Color};
@@ -14,6 +14,8 @@ use printproto::{options::Can, uri::PrinterUri};
 /// The page's number among those of Settings.
 pub const PAGE: usize = 8;
 const ADDRESS_MAX: usize = 120;
+/// Those that were found: what the list is called.
+pub const NEAR: &str = "Nearby";
 
 #[derive(Default)]
 pub struct PrintersState {
@@ -42,7 +44,7 @@ impl PrintersState {
         let t = self.address.trim();
         if t.is_empty() { return None; }
         let t = if t.contains("://") { String::from(t) } else { format!("ipp://{}", t) };
-        let whole = if t.splitn(4, '/').count() < 4 { format!("{}/ipp/print", t) } else { t };
+        let whole = if t.splitn(4, '/').count() < 4 && !t.starts_with("usb:") { format!("{}/ipp/print", t) } else { t };
         PrinterUri::parse(&whole).map(|u| u.text())
     }
 
@@ -73,9 +75,12 @@ pub fn name_for(what: &str, have: &[PrinterRow]) -> String {
     (2..).map(|k| format!("{}-{}", n, k)).find(|n| free(n)).unwrap_or(n)
 }
 
+/// Whether an address is that of a printer on USB.
+fn on_usb(uri: &str) -> bool { PrinterUri::parse(uri).is_some_and(|u| u.way.usb()) }
+
 /// The same from an address: the machine's name in it.
 pub fn name_of_address(uri: &str, have: &[PrinterRow]) -> String {
-    let host = PrinterUri::parse(uri).map(|u| u.host).unwrap_or_default();
+    let host = PrinterUri::parse(uri).filter(|u| !u.way.usb()).map(|u| u.host).unwrap_or_default();
     name_for(host.strip_suffix(".local").unwrap_or(&host), have)
 }
 
@@ -108,6 +113,7 @@ pub fn about(r: &PrinterRow) -> String {
 pub fn trust(r: &PrinterRow) -> (&'static str, String) {
     let lines = |hex: &str| { let mut t = String::new(); for (i, c) in hex.chars().enumerate() { if i > 0 && i % 4 == 0 { t.push(' '); } t.push(c); } t };
     match (r.encrypted, r.trusted, r.shown.is_empty()) {
+        (false, ..) if on_usb(&r.uri) => ("It is on USB.", String::new()),
         (false, ..) => ("Documents go to it unencrypted.", String::new()),
         (true, true, true) => ("Documents go to it encrypted; its certificate is trusted.", String::new()),
         (true, false, true) => ("It is encrypted, and has not shown its certificate yet.", String::new()),
@@ -157,7 +163,7 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &PrintersState, admin: bool, acc:
     f.draw(cv, Face::Semibold, T_SECTION, 24.0, TOP + 12.0, page_name(PAGE), pal.ink, 1.0, 0.0);
     if s.rows.is_empty() {
         let mut y = TOP + 48.0;
-        for t in f.wrap(Face::Regular, T_BODY, if admin { "None yet. Find those on the network, or type the address of one." } else { "None yet. An administrator adds them here." }, half(w) - 16.0) { f.draw(cv, Face::Regular, T_BODY, 24.0, y, &t, pal.ink3, 1.0, 0.0); y += 20.0; }
+        for t in f.wrap(Face::Regular, T_BODY, if admin { "None yet. Add one that was found, or type its address." } else { "None yet. An administrator adds them here." }, half(w) - 16.0) { f.draw(cv, Face::Regular, T_BODY, 24.0, y, &t, pal.ink3, 1.0, 0.0); y += 20.0; }
     }
     let top = first(s, h);
     for (slot, (i, r)) in s.rows.iter().enumerate().skip(top).take(capacity(h)).enumerate() {
@@ -189,10 +195,10 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &PrintersState, admin: bool, acc:
     }
 
     let x = right(w);
-    f.draw(cv, Face::Semibold, T_SECTION, x + 8.0, TOP + 12.0, "On the network", pal.ink, 1.0, 0.0);
+    f.draw(cv, Face::Semibold, T_SECTION, x + 8.0, TOP + 12.0, NEAR, pal.ink, 1.0, 0.0);
     button(cv, f, find_rect(w), if s.search.looking { "Looking\u{2026}" } else { "Find" }, !s.search.looking);
     if s.search.found.is_empty() {
-        let t = if s.search.looking { "Looking for printers\u{2026}" } else if s.search.made { "No printers were found." } else { "Printers that are switched on can be found." };
+        let t = if s.search.looking { "Looking for printers\u{2026}" } else if s.search.made { "No printers were found." } else { "Find looks for those on the network." };
         f.draw(cv, Face::Regular, T_BODY, x + 8.0, TOP + 48.0, t, pal.ink3, 1.0, 0.0);
     }
     let top = near_first(s, h);
@@ -220,8 +226,9 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &PrintersState, admin: bool, acc:
     }
 }
 
-/// The model of a printer that was found, and that it is spoken to encrypted.
+/// The model of a printer that was found, and that it is spoken to encrypted, or that it is on USB.
 pub fn found_note(model: &str, uri: &str) -> String {
+    if on_usb(uri) { return String::from("on USB"); }
     let secure = if uri.starts_with("ipps://") { "encrypted" } else { "" };
     let what = if model.is_empty() { PrinterUri::parse(uri).map(|u| u.host).unwrap_or_default() } else { String::from(model) };
     if secure.is_empty() { what } else { format!("{}, {}", what, secure) }
@@ -240,6 +247,8 @@ mod tests {
         assert_eq!((name_for("\u{6253}\u{5370}", &[]), name_for("", &[row("printer")])), ("printer".into(), "printer-2".into()));
         assert_eq!(name_of_address("ipp://10.0.2.2:631/ipp/print", &[]), "printer-10.0.2.2");
         assert_eq!(name_of_address("ipps://lab.local/x", &[]), "lab");
+        assert_eq!(name_of_address("usb://04f9-0042", &[]), "printer");
+        assert_eq!((found_note("", "usb://04f9-0042-0001"), found_note("LX", "ipps://h/x")), ("on USB".into(), "LX, encrypted".into()));
         assert!(name_for(&"long name ".repeat(9), &[]).len() <= 32 && name_for(&"9".repeat(60), &[]).len() <= 32);
     }
 
@@ -250,6 +259,7 @@ mod tests {
         assert_eq!(typed(" lab.local:8631 ").as_deref(), Some("ipp://lab.local:8631/ipp/print"));
         assert_eq!(typed("ipps://lab.local/").as_deref(), Some("ipps://lab.local/"));
         assert_eq!(typed("10.0.0.9/ipp/port1").as_deref(), Some("ipp://10.0.0.9/ipp/port1"));
+        assert_eq!((typed("usb://04f9-0042").as_deref(), typed("ippusb://03f0-1234").as_deref()), (Some("usb://04f9-0042"), Some("ippusb://03f0-1234/ipp/print")));
         for bad in ["", "  ", "http://x/", "ipp://", "a b"] { assert_eq!(typed(bad), None, "{bad}"); }
     }
 

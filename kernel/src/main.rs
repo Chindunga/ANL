@@ -73,6 +73,7 @@ mod restart;
 mod ublk;
 mod usnd;
 mod uusb;
+mod usbprn;
 mod ups2;
 mod uchr;
 mod uirq;
@@ -565,7 +566,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
 
     // 6. Session + desktop.
     let display = if fb.shadow { format!("{}x{} RAM screen buffer (user-mode display driver)", fb.w, fb.h) } else { format!("{}x{} UEFI GOP", fb.w, fb.h) };
-    let host = Kernel { phys: usable, cpu: hw::cpu_brand(), display, disk, hw, drivers, swap: None, new_disks: Vec::new(), jobs: Vec::new(), rec: None };
+    let host = Kernel { phys: usable, cpu: hw::cpu_brand(), display, disk, hw, drivers, swap: None, new_disks: Vec::new(), new_printers: Vec::new(), jobs: Vec::new(), rec: None };
     let user = "alice";
     #[cfg(feature = "test-accounts")]
     let mut session = Session::new(fs, host, user);

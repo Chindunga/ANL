@@ -116,13 +116,15 @@ def pages(doc, save):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # Over USB (scripts/usbprinter.py) there is one connection, which stays.
+    STAYS = False
     def log_message(self, *a): pass
 
     def send(self, body, code=200):
         self.send_response(code)
         self.send_header("Content-Type", "application/ipp")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
+        if not self.STAYS: self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
@@ -136,6 +138,7 @@ class Handler(BaseHTTPRequestHandler):
                 if size == 0: break
             body = bytes(body)
         else: body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if self.STAYS and (self.headers.get("Host") != "localhost" or self.headers.get("Connection")): print(f"ipp: a head that is wrong over USB: {dict(self.headers)}", flush=True)
         printer = PRINTERS.get(self.path)
         if self.headers.get("Content-Type") != "application/ipp" or printer is None:
             print(f"ipp: refused {self.path}: content type {self.headers.get('Content-Type')!r}", flush=True)

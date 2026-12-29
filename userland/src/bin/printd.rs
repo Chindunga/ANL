@@ -1,9 +1,11 @@
-//! The print daemon: printing to network printers, outside the kernel.
+//! The print daemon: printing to printers on the network and on USB, outside the kernel.
 //!
 //! initd starts it; the kernel gives it its own account and leaves it the console, memory, messages and network
 //! connections. It keeps the queue of jobs, sends each to its printer with IPP (Print-Job, over HTTP), tries
 //! again while a printer is busy or does not answer, and asks printers what they are (Get-Printer-Attributes).
 //! An `ipps://` printer is spoken to over TLS and must show the certificate an admin trusted for it (`pintls`).
+//! A printer on USB is reached over a channel to the driver of its controller (`usbline`): one that speaks IPP as any other,
+//! and one that prints what it is sent in a language it reads (`printproto::plain`).
 //! It finds printers on the network, and the address of a `.local` name each time it is needed, by multicast DNS.
 //! A text file for a printer that takes none goes to it as pages, drawn here while they are sent (`gfx::paper`), and so
 //! does a picture of a kind the printer does not take. A PDF document for a printer that cannot read it is read and drawn by a
@@ -29,8 +31,11 @@ use core::ptr::{addr_of, addr_of_mut, read_volatile as rv, write_volatile as wv}
 use core::sync::atomic::{fence, Ordering};
 use gfx::{paper::{Leaves, Photo, Sheets}, text::{Face, Fonts}};
 use pictures::page::{Page as OnPage, Place};
-use printproto::{http, ipp, mdns, options::{drawable, left_out, Can, Options, Sides}, uri::PrinterUri};
+use printproto::{http, ipp, mdns, options::{drawable, left_out, Can, Options, Sides}, pcl::Pcl, plain::Plain, uri::{PrinterUri, Way}};
+use usbline::{Dev, Line as UsbLine};
 entry!(main);
+#[path = "../usbline.rs"]
+mod usbline;
 #[path = "../pintls.rs"]
 mod pintls;
 #[path = "../tls.rs"]
@@ -50,6 +55,8 @@ const CHECK_MS: u64 = 8_000;
 const JOB_MS: u64 = 60_000;
 /// How long a printer may take no more of what comes in pieces: it prints meanwhile.
 const PAGES_MS: u64 = 180_000;
+/// How long it may take when it says that it has no paper or is not ready: somebody has to go there.
+const HELP_MS: u64 = 900_000;
 /// How long the reader of a document may take for one answer.
 const DRAW_MS: u64 = 60_000;
 /// How long a search for printers listens, and how long a printer's name is looked for before the try fails.
@@ -183,8 +190,34 @@ fn fonts() -> Fonts {
 /// What is drawn on them.
 enum Drawn { Text(Sheets, Fonts), Picture(Photo), Document(Box<Document>) }
 
+/// How pages go out: as the chunks of a request, or as they are to a printer on USB, turned into PCL if it reads that; then
+/// what ends the job.
+enum Dress { Chunks, Plain { pcl: Option<Pcl>, end: Vec<u8> } }
+impl Dress {
+    fn put(&mut self, v: Vec<u8>, last: bool) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        match self {
+            Dress::Chunks => {
+                if !v.is_empty() { out = http::chunk(&v); }
+                if last { out.extend_from_slice(&http::chunk(&[])); }
+            }
+            Dress::Plain { pcl, end } => {
+                match pcl {
+                    None => out = v,
+                    Some(p) => {
+                        if !p.feed(&v, &mut out) { return Err("its pages cannot be put in the printer's language".into()); }
+                        if last { p.end(&mut out); }
+                    }
+                }
+                if last { out.append(end); }
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// A document on its way as pages.
-struct Pages { drawn: Drawn, /// Pieces that went out.
+struct Pages { drawn: Drawn, dress: Dress, /// Pieces that went out.
     pieces: u32, over: bool }
 
 /// Something for paper that is being read, a little at a time: it can take seconds, and the kernel's requests go on.
@@ -265,7 +298,7 @@ impl Document {
 const READ_MS: u64 = 20;
 
 impl Pages {
-    fn new(drawn: Drawn) -> Pages { Pages { drawn, pieces: 0, over: false } }
+    fn new(drawn: Drawn) -> Pages { Pages { drawn, dress: Dress::Chunks, pieces: 0, over: false } }
     fn printed(&self) -> usize { match &self.drawn { Drawn::Text(s, _) => s.printed(), Drawn::Picture(p) => p.printed(), Drawn::Document(d) => d.leaves.printed() } }
     /// For the log: how many pages of how many, on what paper, how fine.
     fn about(&self) -> String {
@@ -282,28 +315,32 @@ impl Pages {
             Drawn::Document(d) => match d.more(&mut v)? { Some(more) => more, None => return Ok(None) },
         };
         self.pieces += 1;
-        let mut out = if v.is_empty() { Vec::new() } else { http::chunk(&v) };
-        if self.over { out.extend_from_slice(&http::chunk(&[])); }
-        Ok(Some(out))
+        self.dress.put(v, self.over).map(Some)
     }
 }
 
-/// What of a request goes out after its start: pages as they are drawn, or a long document as it is, from there on.
-enum Rest { Pages(Pages), Itself(Doc, u64) }
+/// What of a request goes out after its start: pages as they are drawn, or a document as it is, from there on, and then these
+/// bytes.
+enum Rest { Pages(Pages), Itself(Doc, u64, Vec<u8>) }
 impl Rest {
     /// The next piece, or nothing: all went out, or the next one is still being drawn.
     fn next(&mut self, doc: &Doc) -> Result<Option<Vec<u8>>, String> {
         match self {
             Rest::Pages(p) => p.next(doc.text()),
-            Rest::Itself(d, at) if *at < d.len() => { let v = d.piece(*at)?; *at += v.len() as u64; Ok(Some(v)) }
+            Rest::Itself(d, at, end) if *at < d.len() => {
+                let mut v = d.piece(*at)?;
+                *at += v.len() as u64;
+                if *at >= d.len() { v.append(end); }
+                Ok(Some(v))
+            }
             Rest::Itself(..) => Ok(None),
         }
     }
-    fn over(&self) -> bool { match self { Rest::Pages(p) => p.over, Rest::Itself(d, at) => *at >= d.len() } }
+    fn over(&self) -> bool { match self { Rest::Pages(p) => p.over, Rest::Itself(d, at, _) => *at >= d.len() } }
     /// The printer has some of it, and may have begun to print: another try could print pages twice.
     fn begun(&self) -> bool { matches!(self, Rest::Pages(p) if p.pieces > 1) }
     /// The time that is allowed for all of it, on top of that for one request: a slow printer prints meanwhile.
-    fn takes_ms(&self) -> u64 { match self { Rest::Pages(p) => p.printed() as u64 * 5_000, Rest::Itself(d, _) => d.len() / 64 } }
+    fn takes_ms(&self) -> u64 { match self { Rest::Pages(p) => p.printed() as u64 * 5_000, Rest::Itself(d, ..) => d.len() / 64 } }
     /// What draws or reads the next piece, if that is another process.
     fn worker(&self) -> Option<&Document> { match self { Rest::Pages(Pages { drawn: Drawn::Document(d), .. }) => Some(d), _ => None } }
 }
@@ -328,12 +365,91 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
     Some(b)
 }
 
+/// The way to a printer: a connection, or a line to it on USB.
+enum Wire { Net(NetConn), Usb(UsbLine) }
+impl Wire {
+    /// Sends what it takes of `out` from `sent` on: so many bytes.
+    fn send(&mut self, out: &mut Vec<u8>, sent: usize) -> Result<usize, String> {
+        match self {
+            // Past the start, the room it needs is taken from what went out before.
+            Wire::Net(c) => if sent < NET_SEND_ROOM { net_send(*c, &out[sent..]) } else { net_send_placed(*c, out, sent) }.map_err(|e| format!("the connection failed ({})", e.text())),
+            Wire::Usb(l) => l.send(&out[sent..]),
+        }
+    }
+    /// What came since: so many bytes, and whether that was the last.
+    fn recv(&mut self, got: &mut Vec<u8>) -> Result<(usize, bool), String> {
+        match self {
+            Wire::Net(c) => {
+                let mut buf = [0u8; NET_PIECE];
+                let (k, st) = net_recv(*c, &mut buf).map_err(|e| format!("the connection failed ({})", e.text()))?;
+                got.extend_from_slice(&buf[..k]);
+                Ok((k, matches!(st, NetState::Eof | NetState::Closed)))
+            }
+            Wire::Usb(l) => Ok((l.recv(got)?, false)),
+        }
+    }
+    /// `done`: all was said and answered.
+    fn close(self, done: bool) { match self { Wire::Net(c) => { let _ = net_close(c); } Wire::Usb(l) => l.close(done) } }
+    /// Waits a little for it: for what comes, and if there is more to send for room.
+    fn wait(&self, more: bool) {
+        match self {
+            Wire::Net(c) => { let mut r = [NetReady { conn: *c, read: false, write: false, gone: false }; 1]; let _ = net_wait(&[*c], true, more, 50, &mut r); }
+            Wire::Usb(l) => { let _ = chan_wait(&[s::WAIT_MAILBOX, l.handle()], if more { 10 } else { 50 }); }
+        }
+    }
+}
+
 /// One request on its way: the connection, what is still to send, what came back.
-struct Xfer { conn: NetConn, out: Vec<u8>, sent: usize, got: Vec<u8>, since: u64, limit: u64, work: Work, rest: Option<Rest> }
+struct Xfer { wire: Wire, out: Vec<u8>, sent: usize, got: Vec<u8>, since: u64, limit: u64, /// The printer was in need of something.
+    waited: bool, work: Work, rest: Option<Rest> }
+
+/// How a request ended: with an answer (HTTP's number and the body), or a printer on USB took all of it.
+enum End { Answer(u16, Vec<u8>), Taken }
 
 impl Xfer {
-    /// Whether another try can do no harm: the printer has not begun with the pages.
-    fn again(&self) -> bool { !self.rest.as_ref().is_some_and(Rest::begun) }
+    /// Whether another try can do no harm: the printer has not begun with the pages. One that prints what it is sent begins at
+    /// once.
+    fn again(&self) -> bool { !self.rest.as_ref().is_some_and(Rest::begun) && !matches!(&self.wire, Wire::Usb(l) if l.plain && l.went) }
+
+    /// What the printer waits for, if it says so.
+    fn trouble(&self) -> &'static str { if let Wire::Usb(l) = &self.wire { l.trouble() } else { "" } }
+
+    /// Moves it along. An error comes with whether another try is worth it.
+    fn go(&mut self, now: u64) -> Result<Option<End>, (String, bool)> {
+        // (Somebody was there: it has its time from now on.)
+        let waits = !self.trouble().is_empty();
+        if core::mem::replace(&mut self.waited, waits) && !waits { self.since = now; }
+        let limit = if self.waited { HELP_MS } else { self.limit };
+        if now.saturating_sub(self.since) > limit { return Err(if self.trouble().is_empty() { (format!("no answer within {} s", limit / 1000), true) } else { (self.trouble().into(), false) }); }
+        // Its next piece, once it took the last one. (One piece a time: the kernel's requests are not kept waiting.)
+        if self.sent == self.out.len() {
+            if let (Some(p), Work::Print(j)) = (self.rest.as_mut(), &self.work) {
+                match p.next(&j.doc) {
+                    Ok(Some(piece)) => (self.out, self.sent, self.since) = (piece, 0, now),
+                    Ok(None) => {}
+                    Err(why) => return Err((why, false)),
+                }
+            }
+        }
+        while self.sent < self.out.len() {
+            match self.wire.send(&mut self.out, self.sent).map_err(|e| (e, true))? { 0 => break, k => self.sent += k }
+            // (A slow printer on USB takes it as it prints.)
+            if let Wire::Usb(_) = self.wire { self.since = now; }
+        }
+        if let Wire::Usb(l) = &mut self.wire {
+            if l.plain && self.sent == self.out.len() && self.rest.as_ref().is_none_or(Rest::over) && l.took_all().map_err(|e| (e, true))? { return Ok(Some(End::Taken)); }
+        }
+        loop {
+            let (k, closed) = self.wire.recv(&mut self.got).map_err(|e| (e, true))?;
+            if closed && self.sent < self.out.len() && self.got.is_empty() { return Err(("the printer did not take the connection".into(), true)); }
+            match http::answer(&self.got, closed) {
+                http::Answer::Done(code, body) => return Ok(Some(End::Answer(code, body))),
+                http::Answer::Bad => return Err(("the printer's answer is not HTTP".into(), false)),
+                http::Answer::Partial if closed => return Err(("the printer closed the connection early".into(), true)),
+                http::Answer::Partial => if k == 0 { return Ok(None) },
+            }
+        }
+    }
 }
 
 /// A question to the network on its way: printers, or the address of the printer `work` is for.
@@ -356,6 +472,11 @@ struct Printd {
     search: Option<Search>,
     /// What the last search found, once one was made.
     found: Option<Vec<mdns::Found>>,
+    /// The printers on USB, and the count of the kernel's table they are from.
+    usb: Vec<Dev>,
+    usb_gen: u32,
+    /// What the printer that prints now waits for, as the status has it.
+    trouble: &'static str,
     /// Addresses of `.local` names, each until a time.
     names: Vec<(String, [u8; 4], u64)>,
     queued_bytes: usize,
@@ -373,7 +494,7 @@ impl Printd {
         let mut t = String::from("Print service (printd)\n");
         if self.queue.is_empty() && self.done.is_empty() && self.reading.is_none() && self.xfer.as_ref().is_none_or(|x| matches!(x.work, Work::Check(_))) { t.push_str("  no jobs\n"); }
         if let Some(Xfer { work: Work::Print(j), .. }) = self.xfer.as_ref() {
-            t.push_str(&format!("  job {}  {}  {}  -> {}  sending ({} bytes, try {} of {})\n", j.no, short(&j.name), j.user, j.uri.text(), j.doc.len(), j.tries + 1, TRIES));
+            t.push_str(&format!("  job {}  {}  {}  -> {}  sending ({} bytes, try {} of {}){}{}\n", j.no, short(&j.name), j.user, j.uri.text(), j.doc.len(), j.tries + 1, TRIES, if self.trouble.is_empty() { "" } else { ": " }, self.trouble));
         }
         if let Some(Reading { job: j, .. }) = &self.reading { t.push_str(&format!("  job {}  {}  {}  -> {}  drawing its page\n", j.no, short(&j.name), j.user, j.uri.text())); }
         for j in &self.queue {
@@ -386,11 +507,12 @@ impl Printd {
             if let Some(c) = can { t.push_str(&format!("  can {} {}\n", u, c.text())); }
         }
         for (u, c) in &self.certs { t.push_str(&format!("  certificate {} {}\n", u, c)); }
-        if let Some(v) = &self.found {
-            if v.is_empty() { t.push_str("  found no printers on the network\n"); }
-            for (i, f) in v.iter().enumerate() {
-                t.push_str(&format!("  found {}: {}  {}{}\n", i + 1, f.name, if f.model.is_empty() { String::new() } else { format!("({})  ", f.model) }, f.uri.text()));
-            }
+        // Those on USB are there without a search.
+        let net = self.found.as_deref().unwrap_or(&[]);
+        if self.found.is_some() && net.is_empty() { t.push_str("  found no printers on the network\n"); }
+        let near = net.iter().map(|f| (f.name.as_str(), f.model.as_str(), &f.uri)).chain(self.usb.iter().map(|u| (u.name.as_str(), "", &u.uri)));
+        for (i, (name, model, uri)) in near.enumerate() {
+            t.push_str(&format!("  found {}: {}  {}{}\n", i + 1, name, if model.is_empty() { String::new() } else { format!("({})  ", model) }, uri.text()));
         }
         if self.find || self.search.as_ref().is_some_and(|s| s.work.is_none()) { t.push_str("  looking for printers on the network\n"); }
         // Whole lines: half an address is another one.
@@ -437,7 +559,7 @@ impl Printd {
                 let how = Options::parse(lines.next().unwrap_or(""));
                 put!(jobs, get!(jobs).wrapping_add(1));
                 match PrinterUri::parse(first) {
-                    None => { log(&format!("[fail] print: job {}: {:?} is not an ipp:// printer address", seq, first)); self.failed_now(seq, name, user, first, "not a printer address"); }
+                    None => { log(&format!("[fail] print: job {}: {:?} is not a printer address", seq, first)); self.failed_now(seq, name, user, first, "not a printer address"); }
                     Some(_) if how.is_none() => { log(&format!("[fail] print: job {}: what was chosen for it does not read", seq)); self.failed_now(seq, name, user, first, "what was chosen for it does not read"); }
                     Some(_) if self.queued_bytes + here > QUEUE_BYTES || long && self.long.len() >= ipc::LONG_JOBS => {
                         log(&format!("[fail] print: job {}: the queue is full ({} bytes waiting)", seq, self.queued_bytes));
@@ -460,15 +582,18 @@ impl Printd {
             }
             ipc::POST_CHECK => match PrinterUri::parse(first) {
                 Some(uri) => self.checks.push_back(Check { uri, pin: lines.next().and_then(unhex) }),
-                None => log(&format!("[fail] print: {:?} is not an ipp:// printer address", first)),
+                None => log(&format!("[fail] print: {:?} is not a printer address", first)),
             },
             ipc::POST_CANCEL => {
                 let no = first.trim().parse::<u32>().unwrap_or(0);
                 if self.reading.as_ref().is_some_and(|r| r.job.no == no) { if let Some(r) = self.reading.take() { self.queue.push_front(r.job); } }
-                match self.queue.iter().position(|j| j.no == no) {
+                if matches!(&self.xfer, Some(Xfer { work: Work::Print(j), .. }) if j.no == no) {
+                    // (The printer keeps what it has of it, or forgets it.)
+                    if let Some(Xfer { wire, work: Work::Print(j), .. }) = self.xfer.take() { wire.close(false); self.trouble = ""; log(&format!("[ ok ] print: job {} canceled while it was sent", no)); self.finish(j, String::from("canceled"), false); }
+                } else { match self.queue.iter().position(|j| j.no == no) {
                     Some(i) => { let j = self.queue.remove(i).unwrap(); log(&format!("[ ok ] print: job {} canceled before it was sent", no)); self.finish(j, String::from("canceled"), false); }
-                    None => log(&format!("[warn] print: job {} is not waiting (sent, done or unknown); nothing canceled", no)),
-                }
+                    None => log(&format!("[warn] print: job {} is not waiting (done or unknown); nothing canceled", no)),
+                } }
             }
             ipc::POST_FIND => self.find = true,
             _ => {}
@@ -508,6 +633,7 @@ impl Printd {
             else if let Some(u) = self.checks.pop_front() { Work::Check(u) }
             else { return };
         let uri = work.to();
+        if uri.way.usb() { return self.start_usb(work, now); }
         let host = if mdns::is_local(&uri.host) {
             self.names.retain(|n| n.2 > now);
             match self.names.iter().find(|n| n.0.eq_ignore_ascii_case(&uri.host)) { Some(n) => dotted(n.1), None => return self.look(Some(work), now) }
@@ -515,40 +641,111 @@ impl Printd {
         self.request_id = self.request_id.wrapping_add(1).max(1);
         let id = self.request_id;
         let mut work = work;
-        let mut rest = None;
-        let (uri, out, limit) = match &mut work {
-            Work::Check(c) => (c.uri.clone(), http::post(&c.uri.host, c.uri.port, &c.uri.path, &ipp::get_printer_attributes(id, &c.uri.text(), "print")), CHECK_MS),
-            Work::Print(j) => match self.can(&j.uri).filter(|c| c.drawn(&j.format)).cloned() {
-                None => {
-                    let start = ipp::print_job(id, &j.uri.text(), &j.user, &j.name, &j.format, &j.how, j.doc.here());
-                    match &j.doc {
-                        Doc::Here(_) => (j.uri.clone(), http::post(&j.uri.host, j.uri.port, &j.uri.path, &start), JOB_MS),
-                        Doc::Long { len, .. } => {
-                            let mut out = http::post_start(&j.uri.host, j.uri.port, &j.uri.path, start.len() as u64 + len);
-                            out.extend_from_slice(&start);
-                            rest = Some(Rest::Itself(j.doc.clone(), 0));
-                            (j.uri.clone(), out, PAGES_MS)
-                        }
-                    }
-                }
-                Some(can) => match self.ready.take().filter(|r| r.0 == j.no).map_or_else(|| draw(j, &can), |r| Ok((Pages::new(r.1), r.2))) {
-                    Ok((p, how)) => {
-                        log(&format!("[ ok ] print: job {} goes as pages that are drawn here: {}", j.no, p.about()));
-                        let mut out = http::post_in_pieces(&j.uri.host, j.uri.port, &j.uri.path);
-                        out.extend_from_slice(&http::chunk(&ipp::print_job(id, &j.uri.text(), &j.user, &j.name, "image/pwg-raster", &how, &[])));
-                        rest = Some(Rest::Pages(p));
-                        (j.uri.clone(), out, PAGES_MS)
-                    }
-                    Err(why) => return self.fail(work, why, false, now),
-                },
-            },
-        };
+        let (uri, (out, rest, limit)) = (work.to().clone(), match self.request(&mut work, id) { Ok(r) => r, Err(why) => return self.fail(work, why, false, now) });
         match net_open("tcp", &host, uri.port) {
-            Ok(conn) if uri.tls => return self.over_tls(conn, &uri, out, rest, now + limit, work),
-            Ok(conn) => self.xfer = Some(Xfer { conn, out, sent: 0, got: Vec::new(), since: now, limit, work, rest }),
+            Ok(conn) if uri.tls() => return self.over_tls(conn, &uri, out, rest, now + limit, work),
+            Ok(conn) => self.xfer = Some(Xfer { wire: Wire::Net(conn), out, sent: 0, got: Vec::new(), since: now, limit, waited: false, work, rest }),
             Err(e) => self.fail(work, format!("no connection to {}:{} ({})", uri.host, uri.port, e.text()), true, now),
         }
         self.status();
+    }
+
+    /// The request for `work`, in IPP: its start, what comes after it, and how long an answer may take.
+    fn request(&mut self, work: &mut Work, id: u32) -> Result<(Vec<u8>, Option<Rest>, u64), String> {
+        let uri = work.to().clone();
+        let ((host, port), path, asked) = (uri.site(), &uri.path, uri.asked());
+        let j = match work {
+            Work::Check(_) => return Ok((http::post(host, port, path, &ipp::get_printer_attributes(id, &asked, "print")), None, CHECK_MS)),
+            Work::Print(j) => j,
+        };
+        if let Some((p, how)) = self.pages(j)? {
+            let mut out = http::post_in_pieces(host, port, path);
+            out.extend_from_slice(&http::chunk(&ipp::print_job(id, &asked, &j.user, &j.name, "image/pwg-raster", &how, &[])));
+            return Ok((out, Some(Rest::Pages(p)), PAGES_MS));
+        }
+        let start = ipp::print_job(id, &asked, &j.user, &j.name, &j.format, &j.how, j.doc.here());
+        Ok(match &j.doc {
+            Doc::Here(_) => (http::post(host, port, path, &start), None, JOB_MS),
+            Doc::Long { len, .. } => {
+                let mut out = http::post_start(host, port, path, start.len() as u64 + len);
+                out.extend_from_slice(&start);
+                (out, Some(Rest::Itself(j.doc.clone(), 0, Vec::new())), PAGES_MS)
+            }
+        })
+    }
+
+    /// The document as pages that are drawn here, with what is asked of the printer then, if it does not read it.
+    fn pages(&mut self, j: &mut Job) -> Result<Option<(Pages, Options)>, String> {
+        let Some(can) = self.can(&j.uri).filter(|c| c.drawn(&j.format)).cloned() else { return Ok(None) };
+        let (p, how) = match self.ready.take().filter(|r| r.0 == j.no) { Some(r) => (Pages::new(r.1), r.2), None => draw(j, &can)? };
+        log(&format!("[ ok ] print: job {} goes as pages that are drawn here: {}", j.no, p.about()));
+        Ok(Some((p, how)))
+    }
+
+    /// The same as `start` for a printer on USB.
+    fn start_usb(&mut self, mut work: Work, now: u64) {
+        let uri = work.to().clone();
+        let Some((no, reads)) = self.usb.iter().find(|u| u.uri == uri).map(|u| (u.no, u.reads.clone())) else { return self.fail(work, String::from("it is not plugged in, or switched off"), true, now) };
+        let made = if uri.way == Way::Usb {
+            let p = Plain::of(&reads);
+            let Work::Print(j) = &mut work else { self.tell_usb(); return self.status() };
+            match self.pages(j) {
+                Ok(Some((mut pages, _))) => {
+                    let (out, end) = p.around_pages();
+                    pages.dress = Dress::Plain { pcl: p.pcl.then(Pcl::default), end };
+                    Ok((out, Some(Rest::Pages(pages)), PAGES_MS))
+                }
+                Ok(None) => match p.around(&j.format, &j.how) {
+                    Some((out, end)) => Ok((out, Some(Rest::Itself(j.doc.clone(), 0, end)), PAGES_MS)),
+                    None if reads.is_empty() => Err(String::from("the printer does not say what it reads")),
+                    None => Err(format!("the printer does not read that ({}), only {}", j.format, reads)),
+                },
+                Err(why) => Err(why),
+            }
+        } else {
+            self.request_id = self.request_id.wrapping_add(1).max(1);
+            let id = self.request_id;
+            self.request(&mut work, id)
+        };
+        let (out, rest, limit) = match made { Ok(m) => m, Err(why) => return self.fail(work, why, false, now) };
+        match UsbLine::open(no, uri.way == Way::Usb) {
+            Some(l) => self.xfer = Some(Xfer { wire: Wire::Usb(l), out, sent: 0, got: Vec::new(), since: now, limit, waited: false, work, rest }),
+            None => return self.fail(work, String::from("its USB driver does not answer"), true, now),
+        }
+        self.status();
+    }
+
+    /// Takes over which printers are on USB.
+    fn plugged(&mut self) {
+        let gen = get!(usb_gen);
+        if gen == self.usb_gen { return; }
+        self.usb_gen = gen;
+        fence(Ordering::SeqCst);
+        let now = usbline::devices();
+        for u in now.iter().filter(|u| !self.usb.iter().any(|v| v.no == u.no)) { log(&format!("[ ok ] print: {} is on USB: {}", u.name, u.uri.text())); }
+        for u in self.usb.iter().filter(|u| !now.iter().any(|v| v.uri == u.uri)) {
+            log(&format!("[ ok ] print: {} is gone from USB", u.uri.text()));
+            // (What it can do stays known.)
+            if let Some(p) = self.printers.iter_mut().find(|p| p.0 == u.uri.text()) { p.1 = String::from("not plugged in, or switched off"); }
+        }
+        // One that speaks IPP is asked what it is when it comes back; jobs that wait for one go on.
+        for u in now.iter().filter(|u| u.uri.way == Way::IppUsb && !self.usb.iter().any(|v| v.no == u.no)) {
+            if self.printers.iter().any(|p| p.0 == u.uri.text()) { self.checks.push_back(Check { uri: u.uri.clone(), pin: None }); }
+        }
+        for j in self.queue.iter_mut().filter(|j| now.iter().any(|u| u.uri == j.uri)) { j.at_ms = 0; }
+        self.usb = now;
+        self.tell_usb();
+        self.status();
+    }
+
+    /// What is known of the printers on USB that are not asked: they said it when they were plugged in.
+    fn tell_usb(&mut self) {
+        let all: Vec<_> = self.usb.iter().filter(|u| u.uri.way == Way::Usb).map(|u| {
+            let can = Plain::of(&u.reads).can;
+            let what = if u.reads.is_empty() { String::from("it does not say what it reads") } else if can.raster.is_none() && !can.pdf { format!("it reads nothing that is known here, only {}", u.reads) } else { format!("ready, reads {}", u.reads) };
+            (u.uri.text(), format!("{}, {}", short(&u.name), what), can)
+        }).collect();
+        for (u, what, can) in all { self.heard(u, what, Some(can)); }
     }
 
     /// Begins to read a picture or a document for a printer that does not take it.
@@ -727,6 +924,7 @@ impl Printd {
     /// A request that did not get through. `again`: worth another try (no answer, busy).
     fn fail(&mut self, work: Work, why: String, again: bool, now: u64) {
         // The printer may have another address by now: its name is looked up again for the next try.
+        self.trouble = "";
         let host = work.to().host.clone();
         self.names.retain(|n| !n.0.eq_ignore_ascii_case(&host));
         match work {
@@ -809,56 +1007,31 @@ impl Printd {
     /// Moves the request on its way along; true while one is.
     fn step(&mut self, now: u64) -> bool {
         let Some(x) = self.xfer.as_mut() else { return false };
-        if now.saturating_sub(x.since) > x.limit {
-            let x = self.xfer.take().unwrap();
-            let _ = net_close(x.conn);
-            let again = x.again();
-            self.fail(x.work, format!("no answer within {} s", x.limit / 1000), again, now);
-            return false;
+        let r = x.go(now);
+        let trouble = x.trouble();
+        if let Ok(None) = r {
+            if trouble != self.trouble {
+                self.trouble = trouble;
+                if let (Some(Xfer { work: Work::Print(j), .. }), false) = (&self.xfer, trouble.is_empty()) { log(&format!("[warn] print: job {} waits: {}", j.no, trouble)); }
+                self.status();
+            }
+            return true;
         }
-        // Its next piece, once it took the last one. (One piece a time: the kernel's requests are not kept waiting.)
-        if x.sent == x.out.len() {
-            if let (Some(p), Work::Print(j)) = (x.rest.as_mut(), &x.work) {
-                match p.next(&j.doc) {
-                    Ok(Some(piece)) => (x.out, x.sent, x.since) = (piece, 0, now),
-                    Ok(None) => {}
-                    Err(why) => { let x = self.xfer.take().unwrap(); let _ = net_close(x.conn); self.fail(x.work, why, false, now); return false; }
+        self.trouble = "";
+        let Some(x) = self.xfer.take() else { return false };
+        match r {
+            Ok(Some(End::Answer(code, body))) => { x.wire.close(true); self.answered(x.work, code, body, now); }
+            Ok(_) => {
+                x.wire.close(true);
+                if let Work::Print(j) = x.work {
+                    log(&format!("[ ok ] print: job {} ({} bytes) sent to {}", j.no, j.doc.len(), j.uri.text()));
+                    self.finish(j, String::from("printed (the printer has all of it)"), true);
+                    self.status();
                 }
             }
+            Err((why, again)) => { let again = again && x.again(); x.wire.close(false); self.fail(x.work, why, again, now); }
         }
-        while x.sent < x.out.len() {
-            // Past the start, the room it needs is taken from what went out before.
-            let r = if x.sent < NET_SEND_ROOM { net_send(x.conn, &x.out[x.sent..]) } else { net_send_placed(x.conn, &mut x.out, x.sent) };
-            match r {
-                Ok(0) => break,
-                Ok(k) => x.sent += k,
-                Err(e) => { let x = self.xfer.take().unwrap(); let _ = net_close(x.conn); let again = x.again(); self.fail(x.work, format!("the connection failed ({})", e.text()), again, now); return false; }
-            }
-        }
-        let mut buf = [0u8; NET_PIECE];
-        loop {
-            match net_recv(x.conn, &mut buf) {
-                Ok((k, st)) => {
-                    x.got.extend_from_slice(&buf[..k]);
-                    let closed = matches!(st, NetState::Eof | NetState::Closed);
-                    if closed && x.sent < x.out.len() && x.got.is_empty() {
-                        let x = self.xfer.take().unwrap();
-                        let _ = net_close(x.conn);
-                        let again = x.again();
-                        self.fail(x.work, String::from("the printer did not take the connection"), again, now);
-                        return false;
-                    }
-                    match http::answer(&x.got, closed) {
-                        http::Answer::Done(code, body) => { let x = self.xfer.take().unwrap(); let _ = net_close(x.conn); self.answered(x.work, code, body, now); return false; }
-                        http::Answer::Bad => { let x = self.xfer.take().unwrap(); let _ = net_close(x.conn); self.fail(x.work, String::from("the printer's answer is not HTTP"), false, now); return false; }
-                        http::Answer::Partial if closed => { let x = self.xfer.take().unwrap(); let _ = net_close(x.conn); let again = x.again(); self.fail(x.work, String::from("the printer closed the connection early"), again, now); return false; }
-                        http::Answer::Partial => if k == 0 { break },
-                    }
-                }
-                Err(e) => { let x = self.xfer.take().unwrap(); let _ = net_close(x.conn); let again = x.again(); self.fail(x.work, format!("the connection failed ({})", e.text()), again, now); return false; }
-            }
-        }
-        true
+        false
     }
 }
 
@@ -893,7 +1066,7 @@ extern "C" fn serve() -> ! {
     unsafe { CTL = map(ctl_bytes, true) as *mut Ctl };
     put!(buf_addr, map(ipc::BUF_BYTES as usize, true) as u64);
     put!(version, ipc::VERSION);
-    let mut d = Printd { queue: VecDeque::new(), checks: VecDeque::new(), done: VecDeque::new(), printers: Vec::new(), certs: Vec::new(), xfer: None, reading: None, ready: None, find: false, search: None, found: None, names: Vec::new(), queued_bytes: 0, parts: Rc::new(RefCell::new(Parts { mem: core::ptr::null_mut(), kept: Vec::new() })), long: Vec::new(), request_id: 0 };
+    let mut d = Printd { queue: VecDeque::new(), checks: VecDeque::new(), done: VecDeque::new(), printers: Vec::new(), certs: Vec::new(), xfer: None, reading: None, ready: None, find: false, search: None, found: None, usb: Vec::new(), usb_gen: 0, trouble: "", names: Vec::new(), queued_bytes: 0, parts: Rc::new(RefCell::new(Parts { mem: core::ptr::null_mut(), kept: Vec::new() })), long: Vec::new(), request_id: 0 };
     d.status();
     fence(Ordering::SeqCst);
     put!(magic, ipc::MAGIC);
@@ -901,6 +1074,7 @@ extern "C" fn serve() -> ! {
     loop {
         let now = uptime_ms();
         d.post();
+        d.plugged();
         d.start(now);
         let busy = d.step(now);
         // While a picture is read, or there are pages to draw, nothing is waited for.
@@ -919,10 +1093,7 @@ extern "C" fn serve() -> ! {
             }
             let _ = msg_recv(&mut b);
         } else if busy {
-            if let Some(x) = d.xfer.as_ref() {
-                let mut r = [NetReady { conn: x.conn, read: false, write: false, gone: false }; 1];
-                let _ = net_wait(&[x.conn], true, x.sent < x.out.len(), 50, &mut r);
-            }
+            if let Some(x) = d.xfer.as_ref() { x.wire.wait(x.sent < x.out.len()); }
             let _ = msg_recv(&mut b);
         } else {
             let next = d.queue.iter().map(|j| j.at_ms).min().map_or(1000, |t| t.saturating_sub(now).clamp(10, 1000));

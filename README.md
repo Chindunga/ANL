@@ -355,7 +355,7 @@ For native console programs, see the [versioned console ABI](docs/NATIVE-CONSOLE
   several. A long copy shows how far it is and has a Stop button.
 - Ctrl+P (or Print in the title bar) prints the file chosen in Files or open in
   Notes: pick a printer with Up and Down, then Enter. Tab goes on to the copies, paper, sides, colour and pages,
-  as far as the printer has them. An administrator finds and adds printers in Settings > Printers.
+  as far as the printer has them. An administrator finds and adds printers in Settings > Printers; one on USB is there as soon as it is plugged in.
 - Super+L, clicking your avatar in the bar, `away` (alias `xlock`), waking from
   sleep, and 5 minutes without input all return to the sign-in screen.
 - Fast user switching: signing in as someone else on the sign-in screen keeps

@@ -39,6 +39,8 @@ pub struct Host {
     changes_pid: u32,
     /// Sticks mounted from this controller: (disk-table index, source name).
     pub sticks: Vec<(u32, String)>,
+    /// The change count of the printer table last seen, and the driver pid it was seen from.
+    printers: (u32, u32),
     /// A device the driver asked about, and when devd was asked: (sequence, key, ms, class word).
     asked: Option<(u32, String, u64, u32)>,
 }
@@ -71,7 +73,7 @@ fn role_name(r: u8) -> &'static str {
 
 impl Host {
     pub fn new(bdf: (u8, u8, u8), kind: &'static str, prefix: String) -> Host {
-        Host { bdf, kind, prefix, pid: 0, epoch: 0, changes: 0, changes_pid: 0, sticks: Vec::new(), asked: None }
+        Host { bdf, kind, prefix, pid: 0, epoch: 0, changes: 0, changes_pid: 0, sticks: Vec::new(), printers: (0, 0), asked: None }
     }
 
     /// Matching (see `sysabi::usb::O_ASK_SEQ`): tells the driver whether devd runs, passes its question to devd,
@@ -179,6 +181,24 @@ impl Host {
         self.changes = c;
         self.changes_pid = pid;
         true
+    }
+
+    /// The driver's pid and its table of printers (place, entry), when it is another than at the last call. What is no printer
+    /// or no text is left out.
+    pub fn printers_changed(&mut self) -> Option<(u32, Vec<(u32, crate::usbprn::Entry)>)> {
+        let now = crate::udrv::usb_with(self.bdf, |u, _, pid| if rd32(u, O_MAGIC) == MAGIC { (rd32(u, O_PRN_CHANGES), pid) } else { (0, pid) }).unwrap_or((0, 0));
+        if now == core::mem::replace(&mut self.printers, now) { return None; }
+        fence(Ordering::SeqCst);
+        let mut v = Vec::new();
+        if now.0 == 0 { return Some((now.1, v)); }
+        crate::udrv::usb_with(self.bdf, |u, _, _| for slot in 0..PRN_SLOTS {
+            let mut e: crate::usbprn::Entry = core::array::from_fn(|i| rd8(u, PRN_AT + slot * PRN_BYTES + i));
+            if !matches!(e[P_WAY..P_WAY + 4], [1 | 2, 0, 0, 0]) { continue; }
+            e[P_TAG + 2..P_NAME].fill(0);
+            for b in &mut e[P_NAME..] { if *b != 0 && !(b' '..=b'~').contains(b) { *b = b'?'; } }
+            v.push((slot as u32, e));
+        });
+        Some((now.1, v))
     }
 
     /// The sticks the driver serves now, named prefix + the driver's id for the device (`usb3`, `usb-e0-2`).

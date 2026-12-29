@@ -126,7 +126,34 @@ pub fn log(l: &str) { aurora_userland::say(l); }
 #[derive(Clone)]
 pub struct Stick { pub id: u8, pub sectors: u64, pub model: String, pub serial: String }
 
-pub struct Boxes { pub usb: u64, pub blk: u64, pub blk_p: u64, sticks: [Option<u8>; sysabi::blk::MAX_DISKS], changes: u32 }
+/// The entries of the printer table: the device's address and what is written of it.
+type Printers = [Option<(u8, [u8; sysabi::usb::PRN_BYTES])>; sysabi::usb::PRN_SLOTS];
+
+pub struct Boxes { pub usb: u64, pub blk: u64, pub blk_p: u64, sticks: [Option<u8>; sysabi::blk::MAX_DISKS], changes: u32, printers: Printers }
+
+/// The driver's end of the print daemon's line to a printer; closed when it is dropped.
+pub struct Chan(u32);
+/// What came over it.
+pub enum Said { Words(Vec<u8>), Nothing, Gone }
+
+impl Chan {
+    pub fn take(&self) -> Said {
+        let mut b = [0u8; sysabi::CHAN_MSG_MAX];
+        match aurora_userland::chan_read(self.0, &mut b, &mut []) {
+            Ok((n, _)) => Said::Words(b[..n].to_vec()),
+            Err(sysabi::Errno::Again) => Said::Nothing,
+            Err(_) => Said::Gone,
+        }
+    }
+    /// False: there is no room. None: there is nobody at the other end.
+    pub fn say(&self, what: u8, b: &[u8]) -> Option<bool> {
+        let mut m = Vec::with_capacity(1 + b.len());
+        m.push(what);
+        m.extend_from_slice(b);
+        match aurora_userland::chan_write(self.0, &m, &[]) { Ok(()) => Some(true), Err(sysabi::Errno::Again) => Some(false), Err(_) => None }
+    }
+}
+impl Drop for Chan { fn drop(&mut self) { let _ = aurora_userland::handle_close(self.0); } }
 
 impl Boxes {
     /// Registers both mailboxes (the `blk` one first: the kernel serves disks only from a registered driver).
@@ -138,7 +165,7 @@ impl Boxes {
         if !drv::usb_register(usb) || rd32(usb + sysabi::usb::O_MAGIC as u64) != sysabi::usb::MAGIC { return None; }
         wr32(usb + sysabi::usb::O_KIND as u64, kind);
         USB_MB.store(usb, SeqCst);
-        Some(Boxes { usb, blk, blk_p, sticks: [None; sysabi::blk::MAX_DISKS], changes: 0 })
+        Some(Boxes { usb, blk, blk_p, sticks: [None; sysabi::blk::MAX_DISKS], changes: 0, printers: [None; sysabi::usb::PRN_SLOTS] })
     }
 
     /// One report (`Bus::poll`) into the input ring (the oldest is overwritten when the kernel is behind).
@@ -200,6 +227,49 @@ impl Boxes {
             self.changes = self.changes.wrapping_add(1);
             wr32(self.blk + O_CHANGES as u64, self.changes);
         }
+    }
+
+    /// Makes the printer table match what is on the bus (`Bus::printers`). The same
+    /// printer keeps its entry; more than there are entries for are left out.
+    pub fn set_printers<'a>(&mut self, now: impl Iterator<Item = (u8, u16, u16, &'a str, &'a str, u16, bool)>) {
+        use sysabi::usb::*;
+        let entry = |vendor: u16, product: u16, name: &str, reads: &str, tag: u16, ipp: bool| {
+            let mut e = [0u8; PRN_BYTES];
+            e[P_WAY..P_WAY + 4].copy_from_slice(&if ipp { WAY_IPP } else { WAY_PLAIN }.to_le_bytes());
+            e[P_IDS..P_IDS + 4].copy_from_slice(&((vendor as u32) << 16 | product as u32).to_le_bytes());
+            e[P_TAG..P_TAG + 4].copy_from_slice(&(tag as u32).to_le_bytes());
+            let ascii = |c: char| if (' '..='~').contains(&c) { c as u8 } else { b'?' };
+            for (x, c) in e[P_NAME..P_NAME + P_NAME_BYTES].iter_mut().zip(name.chars()) { *x = ascii(c); }
+            for (x, c) in e[P_READS..P_READS + P_READS_BYTES].iter_mut().zip(reads.chars()) { *x = ascii(c); }
+            e
+        };
+        let now: Vec<_> = now.map(|(a, v, p, n, r, t, ipp)| (a, entry(v, p, n, r, t, ipp))).collect();
+        let was = self.printers;
+        for e in self.printers.iter_mut() { if e.is_some_and(|e| !now.contains(&e)) { *e = None; } }
+        for n in now {
+            if self.printers.contains(&Some(n)) { continue; }
+            if let Some(e) = self.printers.iter_mut().find(|e| e.is_none()) { *e = Some(n); }
+        }
+        if self.printers == was { return; }
+        for (i, e) in self.printers.iter().enumerate() {
+            let at = self.usb + (PRN_AT + i * PRN_BYTES) as u64;
+            for (k, b) in e.map_or([0; PRN_BYTES], |e| e.1).iter().enumerate() { wr8(at + k as u64, *b); }
+        }
+        fence(SeqCst);
+        wr32(self.usb + O_PRN_CHANGES as u64, rd32(self.usb + O_PRN_CHANGES as u64).wrapping_add(1));
+    }
+
+    /// The print daemon wants to speak with a printer: its address, and the driver's end of the channel.
+    pub fn line(&self) -> Option<(u8, Chan)> {
+        use sysabi::usb::*;
+        let m = |o: usize| self.usb + o as u64;
+        let seq = rd32(m(O_PRN_SEQ));
+        if seq == rd32(m(O_PRN_TAKEN)) { return None; }
+        fence(SeqCst);
+        // (Dropped, and so closed, if the printer has gone meanwhile.)
+        let (slot, chan) = (rd32(m(O_PRN_SLOT)) as usize, Chan(rd32(m(O_PRN_LINE))));
+        wr32(m(O_PRN_TAKEN), seq);
+        Some((self.printers.get(slot).copied().flatten()?.0, chan))
     }
 
     fn clear(&self, i: usize) {

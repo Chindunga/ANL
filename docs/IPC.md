@@ -149,7 +149,7 @@ memory plus a doorbell message. Each such protocol has a version:
 | Media decoder (`mediad`) | `abi/mediaipc.rs` | `VERSION` in the control block | 5 |
 | Documents (`pdfd`, and the program that has the document) | `abi/pdfipc.rs` | with the ABI (call `helper_open`, 1.40) | 1 |
 | Power port (`powerd`) | `abi/poweripc.rs` | `VERSION` in the control block | 3 |
-| Printing (`printd`) | `abi/printipc.rs` | `VERSION` in the control block | 5 |
+| Printing (`printd`) | `abi/printipc.rs` | `VERSION` in the control block | 6 |
 | Sound (`soundd`, and every program that plays) | `abi/soundipc.rs` | with the ABI (call `sound`) | 1.38 |
 | Speech (`speechd`) | `abi/speechipc.rs` | messages only; the kernel and `speechd` are built together | - |
 | Updates (`updaterd`) | `abi/updateipc.rs` | `VERSION` in the control block | 2 |

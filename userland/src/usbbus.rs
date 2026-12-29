@@ -1,6 +1,6 @@
 //! Controller-independent USB core for the ring-3 xHCI, EHCI and UHCI drivers: enumeration (addressing,
 //! descriptors, configuration), hot plug on root ports and behind hubs, hubs (class 9, up to five deep), HID boot
-//! keyboards and mice, and mass storage (Bulk-Only Transport + SCSI). The host controller driver supplies root
+//! keyboards and mice, mass storage (Bulk-Only Transport + SCSI), and printers (`usbprn.rs`). The host controller driver supplies root
 //! port reset and the three transfer types through [`Hc`], plus its DMA arena: every buffer address handed to
 //! [`Hc`] is a device address. Included with `#[path]` after `usbcore`.
 //!
@@ -11,14 +11,18 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use crate::usbcore::{self, bytes, class_name, delay_ms, Dma, Role, Stick};
-use crate::usbdesc::{self, Config, Endpoint, Interface};
+use crate::usbcore::{self, bytes, class_name, delay_ms, Chan, Dma, Role, Stick};
+use crate::usbdesc::{self, Config, Endpoint, Interface, PrinterId};
 use crate::pointer::{self, Layout, Media};
 use crate::uvc;
 pub use crate::usbdesc::Speed;
 #[path = "usbmsc.rs"]
 pub mod usbmsc;
 use usbmsc::Status;
+#[path = "usbprn.rs"]
+pub mod usbprn;
+pub use usbprn::Stream;
+use usbprn::Printer;
 
 /// Hubs behind hubs that are followed (USB 2.0, 4.1.1).
 pub const HUB_DEPTH: u8 = 5;
@@ -27,6 +31,8 @@ const INPUT_TRIES: u8 = 16;
 /// Keyboards and mice read on one device, for example two of each in a receiver.
 const MAX_PIPES: usize = 4;
 
+/// How often the print daemon's line is looked at while it is open, when no interrupt comes.
+pub const LINE_MS: u64 = 10;
 /// The most bytes of an input report that are read.
 pub const REPORT: usize = 64;
 
@@ -84,12 +90,13 @@ pub struct Dev {
     pub vendor: u16, pub product: u16, pub class: u8,
     pub maker: String, pub name: String, pub iface: String, pub role: Role,
     pub hub_ports: u8,
-    /// The interface of the stick or printer, its endpoint addresses (bit 7 = IN) and packet sizes.
+    /// The interface of the stick, its endpoint addresses (bit 7 = IN) and packet sizes.
     pub ifnum: u8, pub bulk_in: u8, pub bulk_out: u8, pub bin_mps: u16, pub bout_mps: u16,
     pub pipes: Vec<Pipe>,
     /// Data toggle per endpoint number: bit n = IN ep n, bit 16+n = OUT ep n.
     pub toggles: u32,
     pub capacity: Option<(u64, u32)>, pub scsi: String, pub sector0: Option<[u8; 2]>,
+    pub printer: Option<Printer>,
 }
 
 fn toggle_bit(ep: u8) -> u8 { if ep & 0x80 != 0 { ep & 0xF } else { 16 + (ep & 0xF) } }
@@ -99,13 +106,15 @@ impl Dev {
         Dev { addr: 0, speed, mps0: speed.first_mps0(), path, root, route, parent, tt, vendor: 0, product: 0, class: 0,
             maker: String::new(), name: String::new(), iface: String::new(), role: Role::Other, hub_ports: 0, ifnum: 0,
             bulk_in: 0, bulk_out: 0, bin_mps: 64, bout_mps: 64, pipes: Vec::new(),
-            toggles: 0, capacity: None, scsi: String::new(), sector0: None }
+            toggles: 0, capacity: None, scsi: String::new(), sector0: None, printer: None }
     }
     /// How many hubs are between the device and the root port.
     fn depth(&self) -> u8 { self.path.bytes().filter(|&b| b == b'.').count().min(255) as u8 }
     pub fn toggle(&self, ep: u8) -> u32 { (self.toggles >> toggle_bit(ep)) & 1 }
     /// Advances the toggle of `ep` by `packets` packets.
     pub fn advance(&mut self, ep: u8, packets: u32) { if packets & 1 == 1 { self.toggles ^= 1 << toggle_bit(ep); } }
+    /// The toggle of `ep` as the controller left it.
+    pub fn set_toggle(&mut self, ep: u8, t: u32) { self.toggles = self.toggles & !(1 << toggle_bit(ep)) | (t & 1) << toggle_bit(ep); }
     /// The next packet of `ep` is DATA0 again.
     pub fn restart(&mut self, ep: u8) { self.toggles &= !(1 << toggle_bit(ep)); }
 }
@@ -153,6 +162,14 @@ pub trait Hc {
     /// Bulk transfer on endpoint `ep` (bit 7 = IN) to or from device address `buf`: the bytes moved. Keeps
     /// toggles in `d`. When it fails, nothing of it is left with the controller.
     fn bulk(&mut self, d: &mut Dev, ep: u8, buf: u64, len: u32) -> Result<u32, Fault>;
+    /// Begins a bulk transfer that may take as long as it likes, of at most `len` bytes, which lie in one page, to or from
+    /// device address `buf`: how many it is, or 0 when it could not begin. One at a time on each pipe, which `bulk` never
+    /// uses. (Nothing on the bus waits for it.)
+    fn begin(&mut self, d: &mut Dev, s: &mut Stream, buf: u64, len: u32) -> u32;
+    /// What became of it, once it is over: the bytes moved. After a fault the pipe is as after a failed `bulk`.
+    fn begun(&mut self, d: &mut Dev, s: &mut Stream) -> Option<Result<u32, Fault>>;
+    /// The pipe is not used any more: what was begun is taken back, and its memory is free.
+    fn give_up(&mut self, d: &mut Dev, s: &mut Stream);
     /// The device's side of `ep` was started again: the controller's side starts with DATA0 too.
     fn restart(&mut self, d: &mut Dev, ep: u8) { d.restart(ep); }
     /// Starts polling an interrupt-IN endpoint of `d`. While one is polled, `d.pipes` may not have it.
@@ -182,7 +199,7 @@ const PS_CHANGES: u32 = 0x1F << 16;
 fn page<H: Hc>(hc: &mut H) -> (u64, u64) { let d = hc.dma(); let v = d.page(); (v, d.pa(v)) }
 
 /// Ends the halt of `ep`, on both sides.
-fn unhalt<H: Hc>(hc: &mut H, d: &mut Dev, ep: u8) {
+pub fn unhalt<H: Hc>(hc: &mut H, d: &mut Dev, ep: u8) {
     if !hc.connected(d.root) { return; }
     hc.control(d, setup(0x02, 1, 0, ep as u16, 0), 0); // CLEAR_FEATURE ENDPOINT_HALT
     hc.restart(d, ep);
@@ -336,10 +353,11 @@ impl<H: Hc> Bus<H> {
         while i < self.devices.len() {
             let p = &self.devices[i].path;
             if p == path || p.strip_prefix(path).is_some_and(|r| r.starts_with('.')) {
-                let d = self.devices.remove(i);
+                let mut d = self.devices.remove(i);
                 // What was held on a keyboard or a mouse is let go: no report will say so.
                 self.let_go.extend(d.pipes.iter().filter(|p| p.role == Role::Keyboard || p.role == Role::Mouse && (p.pointer.is_some() || p.media.is_none())).map(|p| (p.role, [d.addr, p.ep])));
                 self.let_go_media |= d.pipes.iter().fold(0, |h, p| h | p.held);
+                if let Some(p) = d.printer.take() { p.gone(&mut self.hc, &mut d); }
                 self.hc.closed(&d);
                 any = true;
             } else { i += 1; }
@@ -407,6 +425,7 @@ impl<H: Hc> Bus<H> {
         hc.control(d, setup(0x00, 9, cfg.value as u16, 0, 0), 0).ok_or("SET_CONFIGURATION failed")?;
         let none = Interface::default();
         let first = cfg.interfaces.first().unwrap_or(&none);
+        let printer = cfg.printer();
         if d.class == 0 { d.class = first.class; }
         let (mut eps, mut texts): (Vec<Endpoint>, Vec<String>) = (Vec::new(), Vec::new());
         for i in core::iter::once(first).chain(cfg.interfaces.iter().skip(1)) {
@@ -448,17 +467,21 @@ impl<H: Hc> Bus<H> {
                         d.pipes.push(Pipe::new(&ep, d.speed, role, (mouse, keys)));
                     }
                 }
-                Role::Storage | Role::Printer => if let (Some(bo), None) = (i.bulk_out().filter(&fresh), Some(()).filter(|_| d.bulk_out != 0)) {
-                    let bi = i.bulk_in().filter(&fresh);
-                    if role == Role::Printer {
-                        // The bulk pipe a print job would use is set up; there is no print path behind it yet.
-                        text.push_str(" (usb-printer: bulk out ready; no print path yet)");
-                    } else if let Some(bi) = bi {
-                        eps.push(bi);
-                        (d.bulk_in, d.bin_mps) = (bi.addr, bi.packet(d.speed));
-                    } else { continue; }
-                    eps.push(bo);
+                Role::Storage => if let (Some(bo), Some(bi), 0) = (i.bulk_out().filter(&fresh), i.bulk_in().filter(&fresh), d.bulk_out) {
+                    (d.bulk_in, d.bin_mps) = (bi.addr, bi.packet(d.speed));
                     (d.role, d.ifnum, d.bulk_out, d.bout_mps) = (role, i.number, bo.addr, bo.packet(d.speed));
+                    eps.extend([bi, bo]);
+                },
+                // One of its interfaces, in the setting it is spoken to best.
+                Role::Printer => if let Some(w) = printer.filter(|w| w.number == i.number && w.bulk_out().is_some_and(|e| fresh(&e)) && w.bulk_in().is_none_or(|e| fresh(&e))) {
+                    let got = hc.control(d, setup(0xA1, 0, 0, (w.number as u16) << 8 | w.alt as u16, 1024), pa); // GET_DEVICE_ID
+                    let mut id = PrinterId::parse(&bytes(va, got.unwrap_or(0).min(1024) as usize));
+                    if id.name.is_empty() { id.name = String::from(format!("{} {}", d.maker, d.name).trim()); }
+                    let serial = string(hc, d, desc.serial, buf);
+                    let tag = if serial.is_empty() { 0 } else { usbdesc::tag(&serial) };
+                    eps.extend(w.bulk_out().into_iter().chain(w.bulk_in()));
+                    d.printer = Printer::new(w, d.speed, id, tag);
+                    if let Some(p) = &d.printer { text = format!("Printer{}", p.about()); }
                 },
                 Role::Other | Role::Media => {}
             }
@@ -466,6 +489,7 @@ impl<H: Hc> Bus<H> {
         }
         d.iface = texts.join(" + ");
         if !eps.is_empty() { hc.open(d, &eps)?; }
+        if d.printer.as_ref().is_some_and(|p| !p.choose(hc, d)) { return Err("the printer refused the setting it offers"); }
         // A hub is listened to once its ports were looked at.
         if d.class != 9 { listen(hc, self.kind, d); }
         if d.role == Role::Storage && d.bulk_in != 0 {
@@ -565,6 +589,30 @@ impl<H: Hc> Bus<H> {
             Some((_, bs)) => { self.say(format!("{} address {} has {}-byte blocks (only 512 is supported)", self.kind, d.addr, bs)); None }
             None => None,
         }).collect()
+    }
+
+    // ------------------------------------------------------------ printers
+    /// The printers: (address, vendor, product, name, languages, tag, speaks IPP).
+    pub fn printers(&self) -> impl Iterator<Item = (u8, u16, u16, &str, &str, u16, bool)> {
+        self.devices.iter().filter_map(|d| { let p = d.printer.as_ref()?; Some((d.addr, d.vendor, d.product, p.id.name.as_str(), p.id.reads.as_str(), p.tag, p.ipp)) })
+    }
+
+    /// The print daemon's line to the printer at `addr`.
+    pub fn connect(&mut self, addr: u8, chan: Chan) {
+        let Some(d) = self.devices.iter_mut().find(|d| d.addr == addr) else { return };
+        if let Some(mut p) = d.printer.take() { p.connect(&mut self.hc, d, chan); d.printer = Some(p); }
+    }
+
+    /// What goes to printers and comes from them. (Something moved, a line is open: then `LINE_MS` is the longest sleep.)
+    pub fn print(&mut self) -> (bool, bool) {
+        let (mut moved, mut open) = (false, false);
+        for d in self.devices.iter_mut().filter(|d| d.printer.as_ref().is_some_and(Printer::open)) {
+            let Some(mut p) = d.printer.take() else { continue };
+            moved |= p.serve(&mut self.hc, d, aurora_userland::uptime_ms());
+            open |= p.open();
+            d.printer = Some(p);
+        }
+        (moved, open)
     }
 
     // ------------------------------------------------------------ input

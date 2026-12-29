@@ -291,7 +291,7 @@ impl Desktop {
                 }
                 v.push(Control::button(FIND, "Find", printers::find_rect(w), !k.search.looking));
                 let (n, cap, top) = (k.search.found.len(), printers::near_capacity(h), printers::near_first(k, h));
-                let near = k.search.found.iter().enumerate().fold(list("On the network"), |l, (j, (name, model, uri))| {
+                let near = k.search.found.iter().enumerate().fold(list(printers::NEAR), |l, (j, (name, model, uri))| {
                     let place = if (top..top + cap).contains(&j) { printers::near_rect(w, j - top) } else { below };
                     l.child(row(name.clone(), place, j, n, false).value(format!("{}{}", printers::found_note(model, uri), if k.known(uri) { ", added" } else { "" })).states(if j == k.near { FOCUSED } else { 0 }))
                 });

@@ -6,7 +6,7 @@
 //!
 //! * 1024-entry frame list, queue heads and transfer descriptors (TDs) in DMA memory below 4 GiB.
 //! * Schedule: every frame points at the interrupt QH chain (one QH per HID device), which ends in the
-//!   control/bulk QH used for synchronous transfers.
+//!   control/bulk QH used for synchronous transfers; after it come the QHs of transfers nobody waits for (printers).
 //! * Low- and full-speed devices, directly or behind full-speed hubs.
 //!
 //! The bus logic (enumeration, hubs, HID, mass storage) is `usbbus.rs`; the mailboxes are `usbcore.rs`.
@@ -27,7 +27,7 @@ mod usbcore;
 mod uvc;
 #[path = "../usbbus.rs"]
 mod usbbus;
-use usbbus::{Bus, Dev, Fault, Hc, Pipe, Report, Speed};
+use usbbus::{Bus, Dev, Fault, Hc, Pipe, Report, Speed, Stream};
 use usbcore::{delay_ms, Boxes, Dma};
 entry!(main);
 heap!(256 * 1024);
@@ -98,7 +98,7 @@ impl Uhci {
         u.w32p(FLBASE, u.pa(u.fl));
         drv::pio_write(io + SOF, 1, 0x40);
         u.w16(STS, 0x3F);
-        u.w16(INTR, 0x0005); // interrupt on complete and on timeout/CRC errors: the kernel turns them into wake-ups
+        u.w16(INTR, 0x000D); // interrupt on complete, on short packets and on timeout/CRC errors: the kernel turns them into wake-ups
         u.w16(CMD, 0x00C1); // run, configured, 64-byte max packet
         // Ports answer with bit 7 set; the root hub has at least two.
         let mut p = 0;
@@ -116,22 +116,47 @@ impl Uhci {
         wr(a + 12, buf as u32);
     }
 
+    /// Fills TDs from CPU address `tds` on with one bulk transfer, at most `room` packets: how many, and the bytes.
+    fn packets(&self, d: &Dev, ep: u8, mps: u32, tds: u64, room: usize, buf: u64, len: u32) -> (usize, u32) {
+        let pp = self.dma.pa(tds);
+        let dir_in = ep & 0x80 != 0;
+        let mut tog = d.toggle(ep);
+        let (mut off, mut n) = (0u32, 0usize);
+        loop {
+            let l = (len - off).min(mps);
+            let o = n as u64 * 32;
+            Self::td(tds + o, (pp + o + 32) as u32 | VF, d.speed == Speed::Low, if dir_in { PID_IN } else { PID_OUT }, d.addr, ep, tog, l, buf + off as u64);
+            if dir_in { wr(tds + o + 4, rd(tds + o + 4) | SPD); }
+            n += 1; off += l; tog ^= 1;
+            if off >= len || n >= room { break; }
+        }
+        wr(tds + (n as u64 - 1) * 32, T);
+        (n, off)
+    }
+
+    /// How the chain of `n` TDs at `tds` ended, if it has: how many ran.
+    fn ended(tds: u64, n: usize) -> Option<Result<usize, Fault>> {
+        // It has when its last TD ran, one failed, or one with SPD came back short.
+        (0..n).find_map(|i| {
+            let td = tds + i as u64 * 32;
+            let (s, t) = (rd(td + 4), rd(td + 8));
+            if s & ACTIVE != 0 { return None; }
+            if s & ERRORS != 0 { return Some(Err(if s & STALLED != 0 { Fault::Stall } else { Fault::Silent })); }
+            (i == n - 1 || (s & SPD != 0 && (s + 1) & 0x7FF < ((t >> 21) + 1) & 0x7FF)).then_some(Ok(i + 1))
+        })
+    }
+
+    /// The bytes the first `ran` TDs at `tds` with this PID moved.
+    fn moved(tds: u64, ran: usize, pid: u32) -> u32 { (0..ran as u64).map(|i| tds + i * 32).filter(|td| rd(td + 8) & 0xFF == pid).map(|td| (rd(td + 4) + 1) & 0x7FF).sum() }
+
     /// Runs a TD chain (CPU address `page`) on the async QH and waits for it. Returns the bytes moved by the TDs
     /// whose PID is `count_pid`, and how many TDs ran.
     fn run(&mut self, page: u64, n: usize, count_pid: u32, ms: u64) -> Result<(u32, u32), Fault> {
         wr(self.qh_async + 4, self.pa(page));
         let end = uptime_ms() + ms;
-        let td = |i: usize| page + i as u64 * 32;
         let mut k = 0u32;
         let r = loop {
-            // The chain has ended when its last TD ran, one failed, or one with SPD came back short.
-            let done = (0..n).find_map(|i| {
-                let (s, t) = (rd(td(i) + 4), rd(td(i) + 8));
-                if s & ACTIVE != 0 { return None; }
-                if s & ERRORS != 0 { return Some(Err(if s & STALLED != 0 { Fault::Stall } else { Fault::Silent })); }
-                (i == n - 1 || (s & SPD != 0 && (s + 1) & 0x7FF < ((t >> 21) + 1) & 0x7FF)).then_some(Ok(i + 1))
-            });
-            if let Some(r) = done { break r; }
+            if let Some(r) = Self::ended(page, n) { break r; }
             k = k.wrapping_add(1);
             if k % 256 == 0 && uptime_ms() > end { break Err(Fault::Silent); }
             core::hint::spin_loop();
@@ -139,8 +164,7 @@ impl Uhci {
         wr(self.qh_async + 4, T);
         delay_ms(1);
         let ran = r?;
-        let total = (0..ran).filter(|&i| rd(td(i) + 8) & 0xFF == count_pid).map(|i| (rd(td(i) + 4) + 1) & 0x7FF).sum();
-        Ok((total, ran as u32))
+        Ok((Self::moved(page, ran, count_pid), ran as u32))
     }
 }
 
@@ -238,6 +262,48 @@ impl Hc for Uhci {
         }
     }
 
+    fn begin(&mut self, d: &mut Dev, s: &mut Stream, buf: u64, len: u32) -> u32 {
+        // Page layout: QH at 0, TDs after it. The QH stays in the schedule until the pipe is given up.
+        let fresh = s.handle == 0;
+        if fresh {
+            s.handle = self.dma.page();
+            if s.handle == 0 { return 0; }
+            wr(s.handle + 4, T);
+            wr(s.handle, rd(self.qh_async));
+            wr(self.qh_async, self.pa(s.handle) | Q);
+        }
+        let tds = s.handle + 32;
+        let (n, len) = self.packets(d, s.ep, s.mps as u32, tds, CHAIN - 1, buf, len);
+        let last = tds + (n as u64 - 1) * 32;
+        wr(last + 4, rd(last + 4) | IOC);
+        wr(s.handle + 4, self.pa(tds));
+        len
+    }
+
+    fn begun(&mut self, d: &mut Dev, s: &mut Stream) -> Option<Result<u32, Fault>> {
+        if s.handle == 0 { return None; }
+        let (tds, n) = (s.handle + 32, s.asked().div_ceil(s.mps as u32) as usize);
+        let ran = match Self::ended(tds, n)? { Ok(n) => n, Err(f) => return Some(Err(f)) };
+        d.advance(s.ep, ran as u32);
+        Some(Ok(Self::moved(tds, ran, if s.ep & 0x80 != 0 { PID_IN } else { PID_OUT })))
+    }
+
+    fn give_up(&mut self, d: &mut Dev, s: &mut Stream) {
+        let page = core::mem::take(&mut s.handle);
+        if page == 0 { return; }
+        // Out of the schedule, and a frame later the controller has let go of it.
+        let mut q = self.qh_async;
+        while let Some(next) = self.dma.va((rd(q) & !0xF) as u64).filter(|_| rd(q) & T == 0) {
+            if next == page { wr(q, rd(next)); break; }
+            q = next;
+        }
+        delay_ms(2);
+        // What went out of an unfinished transfer moved the toggle on.
+        let n = s.asked().div_ceil(s.mps as u32) as u64;
+        d.advance(s.ep, (0..n).take_while(|i| rd(page + 32 + i * 32 + 4) & (ACTIVE | ERRORS) == 0).count() as u32);
+        self.dma.give_back(page);
+    }
+
     fn int_start(&mut self, d: &mut Dev, p: &mut Pipe) -> bool {
         // Page layout: QH at 0, TD at 32, report buffer at 64.
         let page = self.dma.page();
@@ -277,20 +343,8 @@ impl Uhci {
     fn chain(&mut self, d: &mut Dev, ep: u8, buf: u64, len: u32, mps: u32) -> Result<u32, Fault> {
         let page = self.dma.page();
         if page == 0 { return Err(Fault::Silent); }
-        let pp = self.dma.pa(page);
-        let dir_in = ep & 0x80 != 0;
-        let mut tog = d.toggle(ep);
-        let (mut off, mut n) = (0u32, 0usize);
-        loop {
-            let l = (len - off).min(mps);
-            let o = n as u64 * 32;
-            Self::td(page + o, (pp + o + 32) as u32 | VF, d.speed == Speed::Low, if dir_in { PID_IN } else { PID_OUT }, d.addr, ep, tog, l, buf + off as u64);
-            if dir_in { wr(page + o + 4, rd(page + o + 4) | SPD); }
-            n += 1; off += l; tog ^= 1;
-            if off >= len || n >= CHAIN { break; }
-        }
-        wr(page + (n as u64 - 1) * 32, T);
-        let r = self.run(page, n, if dir_in { PID_IN } else { PID_OUT }, 2000);
+        let (n, _) = self.packets(d, ep, mps, page, CHAIN, buf, len);
+        let r = self.run(page, n, if ep & 0x80 != 0 { PID_IN } else { PID_OUT }, 2000);
         self.dma.give_back(page);
         let (moved, ran) = r?;
         d.advance(ep, ran);
@@ -332,6 +386,7 @@ fn main() -> i32 {
     let mut seen = boxes.epochs();
     boxes.describe(&b.describe(), b.devices.len());
     boxes.set_sticks(&b.sticks());
+    boxes.set_printers(b.printers());
     boxes.ready(seen);
     b.changed = false;
     let mut loops = 0u32;
@@ -346,6 +401,7 @@ fn main() -> i32 {
             };
             boxes.describe(&b.describe(), b.devices.len());
             boxes.set_sticks(&b.sticks());
+            boxes.set_printers(b.printers());
             boxes.ready(seen);
             b.changed = false;
             rest.reset();
@@ -357,12 +413,15 @@ fn main() -> i32 {
         if core::mem::take(&mut b.changed) {
             boxes.describe(&b.describe(), b.devices.len());
             boxes.set_sticks(&b.sticks());
+            boxes.set_printers(b.printers());
             work = true;
         }
         let device = work;
         work |= boxes.serve_blk(&mut |id, op| match op { Some((lba, n, bp, write)) => b.rw(id, lba, n, bp, write), None => b.sync(id) });
         loops = loops.wrapping_add(1);
         if loops % 256 == 0 { boxes.heartbeat(); }
-        rest.pass(device, work);
+        if let Some((addr, chan)) = boxes.line() { b.connect(addr, chan); }
+        let (moved, open) = b.print();
+        rest.pass_within(device, work | moved, if open { usbbus::LINE_MS } else { u64::MAX });
     }
 }

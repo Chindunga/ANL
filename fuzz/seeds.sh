@@ -297,6 +297,13 @@ open(os.path.join(pr, "plain"), "wb").write(b"\x80" + ok + b"Content-Length: %d\
 open(os.path.join(pr, "chunked"), "wb").write(b"\xf0" + b"HTTP/1.1 100 Continue\r\n\r\n" + ok + b"Transfer-Encoding: chunked\r\n\r\n%x\r\n" % len(ipp) + ipp + b"\r\n0\r\n\r\n")
 open(os.path.join(pr, "ipp"), "wb").write(b"\xff" + ipp)
 open(os.path.join(pr, "uri"), "wb").write(b"\xffipps://printer.local:631/ipp/print")
+open(os.path.join(pr, "usb"), "wb").write(b"\xffippusb://04f9-0042-1a2b/ipp/print")
+open(os.path.join(pr, "reads"), "wb").write(b"\xffPJL,PCL5e,PDF,PWGRaster")
+# A page of PWG raster as it is drawn here (grey, 300 dots per inch), 160 by 40: white rows, a line, dots that differ.
+h = bytearray(1796); h[:9] = b"PwgRaster"
+for at, v in ((272, 1), (276, 300), (280, 300), (372, 160), (376, 40), (384, 8), (388, 8), (392, 160), (396, 0), (400, 18), (420, 1), (452, 1), (456, 1), (460, 1)): h[at:at + 4] = v.to_bytes(4, "big")
+h[1732:1748] = b"iso_a4_210x297mm"
+open(os.path.join(pr, "raster"), "wb").write(b"\x40RaS2" + bytes(h) + b"\x13\x7f\xff\x1f\xff" + b"\x09\x7f\x00\x1f\x00" + b"\x09\x7f\x80\xe1" + bytes(range(0, 256, 8)))
 # Wi-Fi: (what, half the length, body) rows: open and WPA2 joins up to the handshake, an SAE commit.
 f = lambda what, body: bytes([what, (len(body) + 1) // 2]) + body + bytes(len(body) % 2)
 auth = f(2, struct.pack("<HHH", 0, 2, 0)); assoc = f(3, struct.pack("<HHH", 0x11, 0, 0xC001))

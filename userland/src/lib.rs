@@ -1257,14 +1257,17 @@ pub mod drv {
         }
         /// One pass of the main loop is over. `device`: the device itself had news this pass (input, frames,
         /// port changes), not the kernel. `busy`: there may be more work at once, so do not sleep.
-        pub fn pass(&mut self, device: bool, busy: bool) {
+        pub fn pass(&mut self, device: bool, busy: bool) { self.pass_within(device, busy, u64::MAX) }
+        /// The same, when something other than the device and the kernel may have news, which wakes nobody: a sleep of `most`
+        /// ms at most.
+        pub fn pass_within(&mut self, device: bool, busy: bool, most: u64) {
             if device && self.early && self.irq { self.proven = true; }
             self.early = false;
             let t0 = super::uptime_ms();
             if device || busy { self.news = t0; }
             if busy { return; }
             let quiet = self.irq && t0.saturating_sub(self.news) >= Self::QUIET_MS;
-            let want = if self.proven { self.long } else if quiet { Self::LOOK_MS.clamp(self.short, self.long) } else { self.short };
+            let want = if self.proven { self.long } else if quiet { Self::LOOK_MS.clamp(self.short, self.long) } else { self.short }.min(most);
             super::sleep(want);
             // `sleep` ends at a tick boundary `ceil(want / 10)` ticks on; anything sooner was a wake-up.
             self.early = super::uptime_ms().saturating_sub(t0) < want.div_ceil(10) * 10;

@@ -1,7 +1,7 @@
-//! The kernel and the print daemon (`printd`): printing to network printers.
+//! The kernel and the print daemon (`printd`): printing to printers on the network and on USB.
 //!
-//! `printd` is the sole authority for printing to the network: it keeps the queue, talks to the printers (IPP over
-//! HTTP, the `printproto` crate) and decides when a job is done, failed or tried again. initd starts it (its
+//! `printd` is the sole authority for printing: it keeps the queue, talks to the printers (IPP over
+//! HTTP, the `printproto` crate; to those on USB over a channel to their driver) and decides when a job is done, failed or tried again. initd starts it (its
 //! `printd` unit); the kernel creates it under its own account (print, uid 909) with the console, memory,
 //! messages and network connections only, and refuses to start it for anyone but initd. The kernel keeps the
 //! list of printers (`/etc/aura/printers`) and reads the files to print with the asker's rights; `printd` sees
@@ -15,14 +15,18 @@
 //! A request: the kernel writes the document (for a print) into the buffer, then `post_kind`, `post_len` and
 //! `post_text`, then `post_seq` (one more than before), and sends `[MSG_POST]`. `printd` copies what it needs
 //! and sets `taken_seq` to `post_seq`; the kernel posts nothing new before that. `post_text` is lines:
-//!   * [`POST_PRINT`]: the printer's `ipp://` address, the job's name, the user, the document format, the certificate
+//!   * [`POST_PRINT`]: the printer's address (`ipp://`, `ipps://`, `ippusb://` or `usb://`), the job's name, the user, the document format, the certificate
 //!     trusted for an `ipps://` printer (SHA-256, hex; empty for `ipp://`), what was chosen for the job (`printproto`'s
 //!     `Options` as text, such as `copies=2 grey pages=1-3`; empty when nothing was). A document longer than the buffer stays
 //!     where it is (`post_long` is 1): the kernel holds its file, as it was then, until the job's number is gone from
 //!     `long_jobs`, and brings the parts `printd` wants (`want_*`), one at a time, to addresses in `printd`;
 //!   * [`POST_CHECK`]: the printer's address, then the certificate trusted for it if there is one (asks it for its name, state and formats);
-//!   * [`POST_CANCEL`]: the job number (a job still waiting; one being sent is finished);
+//!   * [`POST_CANCEL`]: the job number;
 //!   * [`POST_FIND`]: nothing (looks for printers on the network; what it finds goes into `status`).
+//!
+//! Printers on USB: the kernel keeps `usb` as the USB drivers list them, moves `usb_gen` and sends `[MSG_USB]`. To speak with
+//! one, `printd` writes its number into `line_no` and moves `line_seq`; the kernel makes a message channel to the driver of its
+//! controller and answers with `printd`'s end in `line_handle`. What the two say is `sysabi::usb::LINE_*`.
 //!
 //! `printd` writes what it knows as text into `status` (jobs waiting and done, the printers it has heard from,
 //! what those can do (`can <address> <printproto's Can as text>`),
@@ -32,8 +36,10 @@ pub const MSG_START: u8 = 1;
 pub const MSG_POST: u8 = 2;
 /// The part that was wanted is there.
 pub const MSG_PART: u8 = 3;
+/// The printers on USB have changed, or the line that was wanted is there.
+pub const MSG_USB: u8 = 4;
 pub const MAGIC: u32 = 0x5052_4e31; // "PRN1"
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 pub const POST_PRINT: u32 = 1;
 pub const POST_CHECK: u32 = 2;
@@ -52,7 +58,23 @@ pub const LONG_JOBS: usize = 16;
 /// this, the document buffer and a little more.
 pub const HEAP_BYTES: u64 = 32 << 20;
 pub const POST_TEXT: usize = 1024;
+/// Printers on USB that are listed at most.
+pub const USB_PRINTERS: usize = 8;
+/// `line_handle` when there is no line: the printer is gone.
+pub const NO_LINE: u32 = u32::MAX;
 pub const STATUS_BYTES: usize = 16384;
+
+/// A printer on USB, laid out as `sysabi::usb::P_*`; `no` is 0 where there is none, and never used twice.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UsbPrinter {
+    pub way: u32,
+    pub ids: u32,
+    pub tag: u32,
+    pub no: u32,
+    pub name: [u8; 80],
+    pub reads: [u8; 160],
+}
 
 #[repr(C)]
 pub struct Ctl {
@@ -88,5 +110,13 @@ pub struct Ctl {
     pub got_bad: u32,
     /// The jobs whose files the kernel holds for `printd` (0: none).
     pub long_jobs: [u32; LONG_JOBS],
+    /// The printers on USB (written by the kernel); `usb_gen` moves last.
+    pub usb_gen: u32,
+    /// A line to printer `line_no` is wanted (written by `printd`, `line_seq` last), and the kernel's answer (`line_got` last).
+    pub line_seq: u32,
+    pub line_no: u32,
+    pub line_got: u32,
+    pub line_handle: u32,
+    pub usb: [UsbPrinter; USB_PRINTERS],
     pub status: [u8; STATUS_BYTES],
 }

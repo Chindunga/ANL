@@ -250,7 +250,7 @@ pub struct PrinterRow {
     pub shown: String,
 }
 
-/// What a search for printers on the network found.
+/// Printers that are on USB, and what a search for those on the network found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PrinterSearch {
     pub looking: bool,

@@ -349,6 +349,9 @@ impl Desk {
             speechport::poll();
             soundport::poll(con.s.host.hw.hda.as_mut(), con.s.me.uid);
             printport::poll();
+            let hw = &mut con.s.host.hw;
+            let plugged = hw.printers.poll(&mut hw.usb);
+            con.s.host.new_printers.extend(plugged);
             con.feed_printer();
             docport::poll(now_ms);
             if stop::notice_waits() && !self.screen.locked() {
@@ -377,16 +380,19 @@ impl Desk {
                     _ if e.ok => e.name,
                     _ => format!("{}: {}", e.name, e.how),
                 };
-                let note = Effect::Notify(String::from(if e.ok { "Printed" } else { "Not printed" }), text, warn, if e.ok { Vec::new() } else { alloc::vec![Act::Printers] });
+                let note = Effect::Notify(String::from(if e.ok { "Printed" } else if e.waits { "Printing waits" } else { "Not printed" }), text, warn, if e.ok { Vec::new() } else { alloc::vec![Act::Printers] });
                 let r = self.screen.shell_effects(alloc::vec![note], con);
                 self.bump(r);
             }
-            // Disks that were plugged in. What was there before anybody had signed in is no news.
+            // Disks and printers that were plugged in. What was there before anybody had signed in is no news.
             static SIGNED_IN: AtomicBool = AtomicBool::new(false);
             if !self.screen.locked() {
                 let since = SIGNED_IN.swap(true, Ordering::Relaxed);
-                for d in core::mem::take(&mut con.s.host.new_disks) {
-                    let Some((title, text, acts)) = con.s.disk_news(&d).filter(|_| since) else { continue };
+                let disks = core::mem::take(&mut con.s.host.new_disks);
+                let printers = core::mem::take(&mut con.s.host.new_printers);
+                let mut news: Vec<_> = disks.iter().filter_map(|d| con.s.disk_news(d)).collect();
+                news.extend(printers.iter().filter_map(|p| con.s.printer_news(p.ipp, p.ids, p.tag, &p.name)));
+                for (title, text, acts) in news.into_iter().filter(|_| since) {
                     let r = self.screen.shell_effects(alloc::vec![Effect::Notify(title, text, false, acts)], con);
                     self.bump(r);
                 }

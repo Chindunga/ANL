@@ -25,7 +25,7 @@ mod usbcore;
 mod uvc;
 #[path = "../usbbus.rs"]
 mod usbbus;
-use usbbus::{Bus, Dev, Fault, Hc, Pipe, Report, Speed};
+use usbbus::{Bus, Dev, Fault, Hc, Pipe, Report, Speed, Stream};
 use usbcore::{wait, Boxes, Dma};
 use usbdesc::Endpoint;
 entry!(main);
@@ -89,7 +89,12 @@ struct Slot {
     out: u64, input: u64,
     eps: Vec<Ep>,
     inputs: Vec<Input>,
+    slow: Vec<Slow>,
 }
+
+/// A bulk transfer nobody waits for: the context index of its endpoint, its TRB's device address, its length, and how it ended
+/// (completion code, bytes missing).
+struct Slow { dci: u8, at: u64, len: u32, done: Option<(u32, u32)> }
 
 /// An interrupt pipe: its context index, the page its reports go to, their size, the reports asked for (TRB device
 /// address, buffer) and those that came (completion code, bytes missing, buffer).
@@ -197,7 +202,9 @@ impl Xhci {
             if !self.moved.contains(&p) { self.moved.push(p); }
         }
         if e.kind != EV_TRANSFER { return; }
-        let Some(p) = self.devices.iter_mut().find(|d| d.id == e.slot).and_then(|d| d.inputs.iter_mut().find(|p| p.dci == e.ep)) else { return };
+        let Some(d) = self.devices.iter_mut().find(|d| d.id == e.slot) else { return };
+        if let Some(s) = d.slow.iter_mut().find(|s| s.dci == e.ep && s.at == e.param) { s.done = Some((e.code, e.len)); }
+        let Some(p) = d.inputs.iter_mut().find(|p| p.dci == e.ep) else { return };
         let Some(q) = p.asked.iter().position(|q| q.0 == e.param) else { return };
         let (_, buf) = p.asked.remove(q);
         p.done.push((e.code, e.len, buf));
@@ -348,7 +355,7 @@ impl Hc for Xhci {
         let (out, input, ring) = (self.dma.page(), self.dma.page(), Ring::new(&mut self.dma));
         d.addr = id;
         let eps = ring.map(|ring| Ep { dci: 1, ty: 4, mps: d.mps0, iv: 0, ring }).into_iter().collect();
-        self.devices.push(Slot { id, root: d.root, route: d.route, speed: d.speed, tt: d.tt, hub: (0, 0), out, input, eps, inputs: Vec::new() });
+        self.devices.push(Slot { id, root: d.root, route: d.route, speed: d.speed, tt: d.tt, hub: (0, 0), out, input, eps, inputs: Vec::new(), slow: Vec::new() });
         let i = self.devices.len() - 1;
         if out == 0 || input == 0 || self.devices[i].eps.is_empty() { return Err("out of DMA memory"); }
         w64(self.dcbaa + id as u64 * 8, self.dma.pa(out));
@@ -433,6 +440,38 @@ impl Hc for Xhci {
         }
     }
 
+    fn begin(&mut self, d: &mut Dev, s: &mut Stream, buf: u64, len: u32) -> u32 {
+        let n = dci(s.ep);
+        let Some(i) = self.at(d) else { return 0 };
+        let x = &mut self.devices[i];
+        let Some(e) = x.eps.iter_mut().find(|e| e.dci == n) else { return 0 };
+        let at = e.ring.push(buf, len, TRB_NORMAL << 10 | 1 << 5 | 1 << 2);
+        x.slow.retain(|x| x.dci != n);
+        x.slow.push(Slow { dci: n, at, len, done: None });
+        wr32(self.db + x.id as u64 * 4, n as u32);
+        len
+    }
+
+    fn begun(&mut self, d: &mut Dev, s: &mut Stream) -> Option<Result<u32, Fault>> {
+        self.pump();
+        let (i, n) = (self.at(d)?, dci(s.ep));
+        let slow = &mut self.devices[i].slow;
+        let k = slow.iter().position(|x| x.dci == n && x.done.is_some())?;
+        let x = slow.remove(k);
+        let (code, left) = x.done?;
+        if matches!(code, 1 | 13) { return Some(Ok(x.len.saturating_sub(left))); }
+        self.abandon(i, n);
+        Some(Err(if code == 6 { Fault::Stall } else { Fault::Silent }))
+    }
+
+    fn give_up(&mut self, d: &mut Dev, s: &mut Stream) {
+        let (Some(i), n) = (self.at(d), dci(s.ep)) else { return };
+        let slow = &mut self.devices[i].slow;
+        let Some(k) = slow.iter().position(|x| x.dci == n) else { return };
+        slow.remove(k);
+        self.abandon(i, n);
+    }
+
     /// The endpoint is dropped and added again, which is what starts its data toggle (or sequence number) over.
     fn restart(&mut self, d: &mut Dev, ep: u8) {
         let Some(i) = self.at(d) else { return };
@@ -497,6 +536,7 @@ fn main() -> i32 {
     let publish = |x: &mut Bus<Xhci>, boxes: &mut Boxes| {
         boxes.describe(&x.describe(), x.devices.len());
         boxes.set_sticks(&x.sticks());
+        boxes.set_printers(x.printers());
         x.changed = false;
     };
     publish(&mut x, &mut boxes);
@@ -527,6 +567,8 @@ fn main() -> i32 {
         loops = loops.wrapping_add(1);
         if loops % 256 == 0 { boxes.heartbeat(); }
         // Until the interrupt is seen to work, input is polled every tick; then the interrupt wakes the driver.
-        rest.pass(device, work);
+        if let Some((addr, chan)) = boxes.line() { x.connect(addr, chan); }
+        let (moved, open) = x.print();
+        rest.pass_within(device, work | moved, if open { usbbus::LINE_MS } else { u64::MAX });
     }
 }

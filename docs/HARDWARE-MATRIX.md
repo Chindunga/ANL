@@ -91,7 +91,9 @@ firmware quirks or power behaviour. The physical-hardware programme in
 |---|---|---|---|
 | 16550 UART (COM1) | `serial.rs` (0), `uart` (3) | Tested (emulated) | every suite (test serial) |
 | Parallel port (LPT1) | `lpt` (3) | Partially tested | probe only; no printer protocol |
-| Printers, cameras | — | Unsupported | |
+| USB printers, IPP over USB (protocol 4) or plain (1284 device ID: PDF, PostScript, PWG raster, PCL 5) | `xhci`, `ehci`, `uhci` (3), `printd` | Tested (emulated) | `usb-print`; no physical printer tried |
+| Network printers (IPP, IPPS) | `printd` | Tested (emulated) | `print`; no physical printer tried |
+| Cameras | — | Unsupported | |
 
 ## What would change a row
 

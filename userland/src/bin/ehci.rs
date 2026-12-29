@@ -31,7 +31,7 @@ mod usbcore;
 mod uvc;
 #[path = "../usbbus.rs"]
 mod usbbus;
-use usbbus::{Bus, Dev, Fault, Hc, Pipe, Report, Speed};
+use usbbus::{Bus, Dev, Fault, Hc, Pipe, Report, Speed, Stream};
 use usbcore::{delay_ms, Boxes, Dma};
 entry!(main);
 heap!(256 * 1024);
@@ -278,6 +278,56 @@ impl Hc for Ehci {
         Ok(moved)
     }
 
+    fn begin(&mut self, d: &mut Dev, s: &mut Stream, buf: u64, len: u32) -> u32 {
+        // Page layout: QH at 0, qTD at 128. The QH stays in the asynchronous schedule, behind the one for transfers that are
+        // waited for, until the pipe is given up.
+        let fresh = s.handle == 0;
+        if fresh {
+            s.handle = self.dma.page();
+            if s.handle == 0 { return 0; }
+            wr(s.handle + 4, Self::qh_chars(d, s.ep, s.mps, true));
+            wr(s.handle + 8, 1 << 30);
+            wr(s.handle + 20, T);
+        }
+        let (q, td) = (s.handle, s.handle + 128);
+        Self::qtd(td, T, if s.ep & 0x80 != 0 { PID_IN } else { PID_OUT }, d.toggle(s.ep), len, buf);
+        wr(td + 8, rd(td + 8) | IOC);
+        wr(q + 24, 0); // the overlay: inactive, and not halted by what came before
+        wr(q + 16, self.pa(td));
+        if fresh {
+            wr(q, rd(self.work));
+            wr(self.work, self.pa(q) | TYP_QH);
+        }
+        len
+    }
+
+    fn begun(&mut self, d: &mut Dev, s: &mut Stream) -> Option<Result<u32, Fault>> {
+        if s.handle == 0 { return None; }
+        let td = s.handle + 128;
+        let (tok, len) = (rd(td + 8), s.asked());
+        if tok & ACTIVE != 0 { return None; }
+        if tok & HALTED != 0 { return Some(Err(if tok & 0x3C == 0 { Fault::Stall } else { Fault::Silent })); }
+        let moved = len - (tok >> 16 & 0x7FFF).min(len);
+        d.advance(s.ep, moved.div_ceil(s.mps as u32).max(1));
+        Some(Ok(moved))
+    }
+
+    fn give_up(&mut self, d: &mut Dev, s: &mut Stream) {
+        let q = core::mem::take(&mut s.handle);
+        if q == 0 { return; }
+        // Out of the schedule, which stands still meanwhile, so the controller has nothing of it left.
+        self.async_enable(false);
+        let mut at = self.work;
+        while let Some(next) = self.dma.va((rd(at) & !0x1F) as u64).filter(|n| *n != self.head) {
+            if next == q { wr(at, rd(next)); break; }
+            at = next;
+        }
+        // What went out of an unfinished transfer moved the toggle on.
+        if s.asked() > 0 && rd(q + 12) & !0x1F == self.pa(q + 128) { d.set_toggle(s.ep, rd(q + 24) >> 31); }
+        self.async_enable(true);
+        self.dma.give_back(q);
+    }
+
     fn int_start(&mut self, d: &mut Dev, p: &mut Pipe) -> bool {
         // Page layout: QH at 0, qTD at 128, report buffer at 256.
         let page = self.dma.page();
@@ -344,6 +394,7 @@ fn main() -> i32 {
     let mut seen = boxes.epochs();
     boxes.describe(&b.describe(), b.devices.len());
     boxes.set_sticks(&b.sticks());
+    boxes.set_printers(b.printers());
     boxes.ready(seen);
     b.changed = false;
     let mut loops = 0u32;
@@ -358,6 +409,7 @@ fn main() -> i32 {
             };
             boxes.describe(&b.describe(), b.devices.len());
             boxes.set_sticks(&b.sticks());
+            boxes.set_printers(b.printers());
             boxes.ready(seen);
             b.changed = false;
             rest.reset();
@@ -368,6 +420,7 @@ fn main() -> i32 {
         if core::mem::take(&mut b.changed) {
             boxes.describe(&b.describe(), b.devices.len());
             boxes.set_sticks(&b.sticks());
+            boxes.set_printers(b.printers());
             work = true;
         }
         let device = work;
@@ -375,6 +428,8 @@ fn main() -> i32 {
         loops = loops.wrapping_add(1);
         if loops % 256 == 0 { boxes.heartbeat(); }
         // Until the interrupt is seen to work, input is polled every tick; then the interrupt wakes the driver.
-        rest.pass(device, work);
+        if let Some((addr, chan)) = boxes.line() { b.connect(addr, chan); }
+        let (moved, open) = b.print();
+        rest.pass_within(device, work | moved, if open { usbbus::LINE_MS } else { u64::MAX });
     }
 }

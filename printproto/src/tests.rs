@@ -258,7 +258,9 @@ fn http_post_and_answers() {
     assert_eq!(p, [http::post_start("10.0.2.2", 47631, "/ipp/print", 3), b"abc".to_vec()].concat());
     let t = core::str::from_utf8(&p).unwrap();
     assert!(t.starts_with("POST /ipp/print HTTP/1.1\r\nHost: 10.0.2.2:47631\r\nContent-Type: application/ipp\r\nContent-Length: 3\r\n"));
-    assert!(t.ends_with("\r\n\r\nabc"));
+    assert!(t.ends_with("\r\n\r\nabc") && t.contains("\r\nConnection: close\r\n"));
+    let t = String::from_utf8(http::post("localhost", 0, "/ipp/print", b"abc")).unwrap();
+    assert!(t.starts_with("POST /ipp/print HTTP/1.1\r\nHost: localhost\r\n") && !t.contains("Connection"));
 
     let a = b"HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\nContent-Length: 5\r\n\r\nhello";
     assert_eq!(http::answer(a, false), Answer::Done(200, b"hello".to_vec()));

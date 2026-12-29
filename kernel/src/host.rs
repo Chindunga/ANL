@@ -29,6 +29,7 @@ pub(crate) fn recording_pump(con: &mut Console) {
 pub(crate) struct Kernel { pub(crate) phys: u64, pub(crate) cpu: String, pub(crate) display: String, pub(crate) disk: String, pub(crate) hw: hw::Hw, pub(crate) drivers: udrv::Drivers, pub(crate) swap: Option<SwapPart>,
     /// Disks plugged in while the system runs that nobody has been told of yet.
     pub(crate) new_disks: Vec<aush::newdisk::NewDisk>,
+    pub(crate) new_printers: Vec<crate::usbprn::Plugged>,
     /// Programs started from the session (`run`), for Ctrl+C in the Terminal.
     pub(crate) jobs: Vec<u32>,
     /// A microphone recording under way (`record`).

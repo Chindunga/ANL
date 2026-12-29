@@ -7875,7 +7875,7 @@ def print_smoke():
         signin(q)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
         require(r"\[ ok \] print: printd \(pid \d+, uid 909, console/memory/messages/network only\) started by initd", 0, 60)
-        q.run("print printers", r"out:   none on the network")
+        q.run("print printers", r"out:   none yet; `print <file>` uses the parallel port")
         # Only an admin changes the printer list.
         q.run(f"print add office {P}/ipp/print", r"out: [^\n]*only an admin adds printers")
         q.run("become admin 0000", r"admin"); time.sleep(1)
@@ -8006,10 +8006,10 @@ def print_smoke():
         require(rf"\[ ok \] print: job \d+ \(\d+ bytes\) sent to {re.escape(P)}/ipp/print", n, 30)
         # Finding printers (DNS-SD over multicast DNS): one answers whole, one must be asked for the rest; a
         # forged answer and a name that loops show nowhere.
-        n = q.mark(); q.run("print found", r"out:   nothing yet; `print find` looks for printers")
+        n = q.mark(); q.run("print found", r"out:   none on USB; `print find` looks for printers on the network")
         n = q.mark(); q.run("print find", r"out: [^\n]*looking for printers on the network")
         require(r"\[ ok \] print: the search found 3 printer\(s\)", n, 20)
-        n = q.mark(); q.run("print found", r"out: [^\n]*Printers on the network")
+        n = q.mark(); q.run("print found", r"out: [^\n]*Printers found")
         require(r"out:   found 1: Attic \(2. floor\)  ipp://attic.local:47631/ipp/busy", n, 5)
         require(r"out:   found 2: Aurora Test Printer  \(AuroraOS test printer\)  ipp://aurora-printer.local:47631/ipp/print", n, 5)
         require(r"out:   found 3: Strongroom  \(AuroraOS test printer\)  ipps://strongroom.local:47632/ipp/print", n, 5)
@@ -8157,6 +8157,132 @@ def print_smoke():
         plog.close()
         mlog.close()
     print("".join(open("target/ippprinter.log").readlines()[:20]))
+
+def usb_printers():
+    """Printers on USB (scripts/qemu-patches/0006, scripts/usbprinter.py): one that speaks IPP, and two that print what they are
+    sent, in PCL and in PDF, one on each kind of controller. Without paper, unplugged in the middle, a job taken back."""
+    import hashlib, shutil, struct, zlib
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m: raise RuntimeError(f"usb-print workflow did not reach {pat!r}")
+        return m
+    folder, disk, nvme = "target/usb-print", "target/usb-print-root.img", "target/usb-print-nvme.img"
+    shutil.rmtree(folder, ignore_errors=True); os.makedirs(folder)
+    with open(disk, "wb") as image: image.truncate(64 * 1024 * 1024)
+    make_nvme_fixture(nvme)
+    sys.path.insert(0, "scripts"); import testpdf
+    part = lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+    png = b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", 640, 400, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress((b"\0" + b"\xff\0\0" * 320 + b"\0\0\xff" * 320) * 400)) + part(b"IEND", b"")
+    files = {"long.txt": "".join(f"Line {k} of a long text, which has {'a few more words ' * (k % 7)}in it.\n" for k in range(1, 301)).encode(),
+             "halves.png": png, "test.pdf": testpdf.files()["test.pdf"], "scan.pdf": testpdf.document(ballast=9_000_000), "data.bin": bytes(range(256)) * 40}
+    for name, body in files.items():
+        with open(f"{folder}/{name}", "wb") as f: f.write(body)
+        subprocess.run(["mcopy", "-i", nvme + "@@1M", f"{folder}/{name}", "::/" + name], check=True, env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+    # What each is called, how it is spoken to, where it is.
+    kinds = {"laser": ("plain", "xhci.0,port=7", "PJL,PCL,PCLXL"), "desk": ("ipp", "ehci.0,port=5", "PCL,PDF"), "old": ("plain", "uhci.0,port=2", "PJL,PDF")}
+    args, printers = [], []
+    def device(name):
+        kind, port, reads = kinds[name]
+        # (A comma in a value is written twice.)
+        return f"aurora-usb-printer,bus={port},chardev=c{name},id={name}" + (",ipp-usb=on" if kind == "ipp" else f",device-id=MFG:Aurora;MDL:{name.title()} 9;CMD:{reads.replace(',', ',,')};CLS:PRINTER;")
+    for name, (kind, _, _) in kinds.items():
+        sock = f"{folder}/{name}.sock"
+        args += ["-chardev", f"socket,id=c{name},path={sock},server=on,wait=off", "-device", device(name)]
+        out = open(f"{folder}/{name}.log", "w")
+        printers.append(subprocess.Popen([sys.executable, "-I", "scripts/usbprinter.py", sock, f"{folder}/{name}", kind], stdout=out, stderr=subprocess.STDOUT))
+    said = lambda name: open(f"{folder}/{name}.log").read()
+    def printer_said(name, pat, t=60):
+        end = time.time() + t
+        while time.time() < end:
+            m = re.search(pat, said(name))
+            if m: return m
+            time.sleep(0.3)
+        raise RuntimeError(f"usb-print: the printer {name} did not say {pat!r}, but {said(name)[-600:]!r}")
+    q = Qemu("usb-print", args=args, DISK=disk, NVME=nvme)
+    done = {name: 0 for name in kinds}
+    def job(name, file, more="", t=120):
+        """Prints a file; the printer's lines about it."""
+        n = q.mark(); q.run(f"print {file} on {name}{' ' if more else ''}{more}", rf"out: [^\n]*job \d+ for '{name}'", timeout=20)
+        require(rf"\[ ok \] print: job \d+ \(\d+ bytes\) sent to {re.escape(at[name])}", n, t)
+        done[name] += 1
+        if kinds[name][0] == "ipp": return printer_said(name, rf"(?s)(?:ipp: Print-Job.*?){{{done[name]}}}").group(0).split("ipp: Print-Job")[-1] + said(name).split("ipp: Print-Job")[-1]
+        printer_said(name, rf"usb: job {done[name]} (?:is read|in PDF|: the pages)")
+        return [l.split(": ", 2)[-1] if " page " in l else l for l in said(name).splitlines() if re.match(rf"usb: job {done[name]}\b", l) and "is read" not in l]
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        for name in ("Aurora Test Printer", "Aurora Laser 9", "Aurora Old 9"): require(rf"\[ ok \] print: {name} is on USB: ", 0, 60)
+        q.home(); signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("become admin 0000", r"admin"); time.sleep(1)
+        q.run("grant aurora-data everyone", r"out: ")
+        # They are there without a search, and are added like those on the network.
+        n = q.mark(); q.run("print found", r"out: [^\n]*Printers found"); time.sleep(1)
+        rows = {m.group(2): (m.group(1), m.group(3)) for m in re.finditer(r"out:   found (\d+): ([^\n]*?)  ((?:ipp)?usb://\S+)", log()[n:])}
+        at = {}
+        for name, called in (("laser", "Aurora Laser 9"), ("desk", "Aurora Test Printer"), ("old", "Aurora Old 9")):
+            if called not in rows: raise RuntimeError(f"usb-print: {called} is not among those found: {rows}")
+            no, at[name] = rows[called]
+            n = q.mark(); q.run(f"print add {name} {no}", rf"out: [^\n]*printer '{name}' added: {re.escape(at[name])}")
+            if name == "desk": require(rf"\[ ok \] print: {re.escape(at[name])} is Aurora Test Printer, idle, accepting jobs", n, 30)
+        if not (at["desk"].startswith("ippusb://0627-0a03-") and at["laser"].startswith("usb://0627-0a02-") and at["laser"] != at["old"]): failures.append(f"usb-print: the addresses are {at}")
+        n = q.mark(); q.run("print status", r"out: Print service"); require(rf"out:   printer {re.escape(at['laser'])}: Aurora Laser 9, ready, reads PJL,PCL,PCLXL", n, 10)
+        # IPP over USB: as over the network, one request after the other over the same line; also a document that is read in parts.
+        M = "/media/aurora-data"
+        for file in ("test.pdf", "scan.pdf"):
+            got = job("desk", f"{M}/{file}")
+            if hashlib.sha256(files[file]).hexdigest() not in got or "uri=ipp://localhost/ipp/print user=admin" not in got: failures.append(f"usb-print: {file} over IPP became {got[-400:]!r}")
+        q.run("put ~/page.txt Printed over USB", r"out: [^\n]*wrote")
+        got = job("desk", "~/page.txt", "copies 2 grey")
+        if "chosen copies=2 print-color-mode=monochrome" not in got or "a head that is wrong" in said("desk"): failures.append(f"usb-print: a text over IPP became {got[-400:]!r}")
+        # Pages that are drawn here, in PCL: a line of text; some pages of a long one on both sides; a picture; a PDF document.
+        got = job("laser", "~/page.txt")
+        if len(got) != 2 or not re.fullmatch(r"A4 at 300, 1 line\(s\), first at (1[89]\d|20\d), from 1\d\d to \d+, dark \d+ \d+", got[1]) or "RESOLUTION=300" not in got[0]: failures.append(f"usb-print: a line of text in PCL is {got}")
+        got = job("laser", f"{M}/long.txt", "copies 2 pages 2-3,5 two-sided paper letter")
+        ink = [" 0 line(s)" not in g for g in got[1:]]
+        if ink != [True, True, True, False, True, True, True] or not all(g.startswith("Letter at 300, both sides, ") for g in got[1:]): failures.append(f"usb-print: six pages on both sides are {got}")
+        got = job("laser", f"{M}/halves.png")
+        m = re.fullmatch(r"A4 at 300, 1 line\(s\), first at \d+, from \d+ to \d+, dark (\d+) (\d+)", got[-1])
+        # (Red is a fifth as light as white, and blue a fourteenth.)
+        if not m or abs(int(m.group(1)) - 79) > 3 or abs(int(m.group(2)) - 93) > 3: failures.append(f"usb-print: the picture in PCL is {got}")
+        got = job("laser", f"{M}/test.pdf", "pages 1-2")
+        if len(got) != 3 or any(" 0 line" in g for g in got[1:]): failures.append(f"usb-print: two pages of a PDF document in PCL are {got}")
+        # What it does not read is not printed as pages of signs.
+        n = q.mark(); q.run(f"print {M}/data.bin on laser", r"out: [^\n]*job \d+ for 'laser'"); require(r"\[fail\] print: job \d+ to usb://\S+: the printer does not read that \(application/octet-stream\), only PJL,PCL,PCLXL", n, 30)
+        # One that reads PDF gets it as it is, with the choices in PJL.
+        got = job("old", f"{M}/scan.pdf", "copies 3 two-sided")
+        if hashlib.sha256(files["scan.pdf"]).hexdigest() not in got[0] or "COPIES=3 DUPLEX=ON BINDING=LONGEDGE" not in got[0]: failures.append(f"usb-print: a document in PDF became {got}")
+        q.run("print ~/page.txt on old", r"out: [^\n]*job \d+ for 'old'"); require(r"\[fail\] print: job \d+ to usb://\S+: the printer does not read that \(text/plain\), only PJL,PDF", n, 30)
+        # Without paper: who printed is told, and it goes on where it was.
+        paper = lambda name, there: q.mon(f"qom-set /machine/peripheral/{name} aurora-busy {'false' if there else 'true'}", 0.3)
+        paper("laser", False); n = q.mark(); q.run(f"print {M}/long.txt on laser", r"out: [^\n]*job \d+ for 'laser'")
+        require(r"\[warn\] print: job \d+ waits: the printer is out of paper", n, 30); require(r"toast: Printing waits: long\.txt: the printer is out of paper", n, 10)
+        q.run("print status", r"out:   job \d+  long\.txt  admin  -> usb://\S+  sending \([^\n]*\): the printer is out of paper")
+        time.sleep(3); paper("laser", True); require(r"\[ ok \] print: job \d+ \(\d+ bytes\) sent to usb://", n, 60)
+        done["laser"] += 1; printer_said("laser", rf"usb: job {done['laser']} is read")
+        if len(re.findall(rf"usb: job {done['laser']} page \d+: ", said("laser"))) < 6 or "was cut" in said("laser") or "outside a job" in said("laser"): failures.append("usb-print: a job that waited for paper did not come out whole")
+        # A job that is taken back while it is sent; the printer forgets its beginning, and the next one is whole.
+        paper("old", False); n = q.mark(); q.run(f"print {M}/scan.pdf on old", r"out: [^\n]*job \d+ for 'old'")
+        no = re.search(r"job (\d+) for 'old'", log()[n:]).group(1); require(rf"print: job {no} waits", n, 30)
+        q.run(f"print cancel {no}", r"out: [^\n]*cancel"); require(rf"\[ ok \] print: job {no} canceled while it was sent", n, 20); time.sleep(2); paper("old", True)
+        got = job("old", f"{M}/test.pdf")
+        if hashlib.sha256(files["test.pdf"]).hexdigest() not in got[-1]: failures.append(f"usb-print: the job after one that was canceled became {got}")
+        # Unplugged in the middle: the job fails once, as pages may be out; plugged in again it prints.
+        paper("laser", False); n = q.mark(); q.run(f"print {M}/long.txt on laser", r"out: [^\n]*job \d+ for 'laser'"); require(r"print: job \d+ waits: ", n, 30)
+        q.mon("device_del laser", 0.5); require(r"\[fail\] print: job \d+ to usb://\S+: the printer was unplugged or switched off", n, 30); require(rf"\[ ok \] print: {re.escape(at['laser'])} is gone from USB", n, 30)
+        # (Whoever prints meanwhile hears why it does not work; the job waits a little for the printer to come back.)
+        n = q.mark(); q.run("print ~/page.txt on laser", r"out: [^\n]*job \d+ for 'laser'"); require(r"\[warn\] print: job \d+ to usb://\S+: it is not plugged in, or switched off; trying again", n, 30)
+        q.mon("device_add " + device("laser"), 0.5); require(r"\[ ok \] print: Aurora Laser 9 is on USB", n, 30); require(r"\[ ok \] print: job \d+ \(\d+ bytes\) sent to usb://", n, 60)
+        if "Printer plugged in" in log(): failures.append("usb-print: a printer that is known was announced")
+        # A new one is announced, with a button that leads to where it is added.
+        q.run("print remove laser", r"out: [^\n]*printer 'laser' removed")
+        q.mon("device_del laser", 0.5); require(r"is gone from USB", n, 30); q.mon(f"device_add {device('laser')},serial=other", 0.5)
+        require(r"toast: Aurora Laser 9: Printer plugged in\. Add it in Settings to print on it", n, 30); require(r"toast: 1 button\(s\)", n, 5)
+        k = q.mark(); q.run("notifications press 1", r"desk: "); require(r"printers: 2 known, 3 found", k, 15); time.sleep(1); q.shot("usb-printers")
+    finally:
+        q.quit()
+        for p in printers: p.terminate()
+    for name in kinds: print(f"  usb-print: {name}: " + said(name).replace("\n", "\n    ")[:1500])
+
 
 def apps_smoke():
     """The apps built with the SDK alone (apps/): installed from the catalog, then used. What Archive unpacks and packs is compared
@@ -8386,6 +8512,11 @@ if os.environ.get("ONLY") == "ipv6":
 if os.environ.get("ONLY") == "usb":
     usb_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("USB SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "usb-print":
+    usb_printers()
+    print_limits(); print("FAILURES:", failures) if failures else print("USB PRINT SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "ec":

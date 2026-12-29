@@ -168,6 +168,7 @@ pub fn format_of(name: &str) -> &'static str {
         "bmp" => "image/bmp",
         "pwg" => "image/pwg-raster",
         "urf" => "image/urf",
+        "pcl" => "application/vnd.hp-pcl",
         _ => "application/octet-stream",
     }
 }

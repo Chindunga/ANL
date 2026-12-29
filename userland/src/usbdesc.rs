@@ -40,12 +40,12 @@ pub fn descriptors(mut data: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// The fields of a device descriptor the drivers use. Bytes a short descriptor lacks read as zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Device { pub class: u8, pub mps0: u8, pub vendor: u16, pub product: u16, pub maker: u8, pub name: u8 }
+pub struct Device { pub class: u8, pub mps0: u8, pub vendor: u16, pub product: u16, pub maker: u8, pub name: u8, pub serial: u8 }
 
 impl Device {
     pub fn parse(d: &[u8]) -> Device {
         let b = |i: usize| d.get(i).copied().unwrap_or(0);
-        Device { class: b(4), mps0: b(7), vendor: u16::from_le_bytes([b(8), b(9)]), product: u16::from_le_bytes([b(10), b(11)]), maker: b(14), name: b(15) }
+        Device { class: b(4), mps0: b(7), vendor: u16::from_le_bytes([b(8), b(9)]), product: u16::from_le_bytes([b(10), b(11)]), maker: b(14), name: b(15), serial: b(16) }
     }
 }
 
@@ -76,6 +76,8 @@ impl Endpoint {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Interface {
     pub number: u8, pub class: u8, pub sub: u8, pub proto: u8, pub endpoints: Vec<Endpoint>,
+    /// Which of its settings this is.
+    pub alt: u8,
     /// How long its HID report descriptor is, 0 without one.
     pub hid_report: u16,
 }
@@ -83,7 +85,9 @@ pub struct Interface {
 /// A configuration descriptor: its value for SET_CONFIGURATION, its interfaces in the order they come, and whether it
 /// describes a CDC MBIM modem.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Config { pub value: u8, pub interfaces: Vec<Interface>, pub modem: bool }
+pub struct Config { pub value: u8, pub interfaces: Vec<Interface>, pub modem: bool,
+    /// Further settings of printers' interfaces: they speak different protocols in each.
+    pub settings: Vec<Interface> }
 
 /// The most endpoints kept for one interface (a USB interface has at most 30), and the most interfaces.
 pub const MAX_ENDPOINTS: usize = 30;
@@ -94,15 +98,21 @@ impl Config {
     pub fn parse(c: &[u8]) -> Option<Config> {
         if c.len() < 9 || c[0] != 9 || c[1] != 2 { return None; }
         let mut cfg = Config { value: c[5], modem: mbim(c), ..Config::default() };
-        // What follows belongs to the interface just added; not after another setting of one that is there.
-        let mut inside = false;
+        // What follows belongs to the interface or setting just added (true: a setting); none of it to one that is left out.
+        let mut inside = None;
         for d in descriptors(c) {
             if d[1] == 4 {
-                inside = d.len() >= 9 && cfg.interfaces.len() < MAX_INTERFACES && !cfg.interfaces.iter().any(|i| i.number == d[2]);
-                if inside { cfg.interfaces.push(Interface { number: d[2], class: d[5], sub: d[6], proto: d[7], ..Interface::default() }); }
+                inside = None;
+                if d.len() < 9 { continue; }
+                let more = cfg.interfaces.iter().any(|i| i.number == d[2]);
+                let to = if more { &mut cfg.settings } else { &mut cfg.interfaces };
+                if to.len() < MAX_INTERFACES && (!more || d[5..7] == PRINTER) {
+                    to.push(Interface { number: d[2], alt: d[3], class: d[5], sub: d[6], proto: d[7], ..Interface::default() });
+                    inside = Some(more);
+                }
                 continue;
             }
-            let Some(i) = cfg.interfaces.last_mut().filter(|_| inside) else { continue };
+            let Some(i) = inside.and_then(|more| if more { cfg.settings.last_mut() } else { cfg.interfaces.last_mut() }) else { continue };
             match d[1] {
                 0x21 if i.class == 3 && d.len() >= 9 && d[6] == 0x22 => i.hid_report = u16::from_le_bytes([d[7], d[8]]),
                 // Endpoint 0 is the control pipe; no descriptor may name it.
@@ -113,6 +123,47 @@ impl Config {
         }
         Some(cfg)
     }
+
+    /// The best way to a printer in this device: one that speaks IPP over USB, else one that answers, else one that only
+    /// listens. (The packets of IEEE 1284.4, protocol 3, are not spoken here.)
+    pub fn printer(&self) -> Option<&Interface> {
+        let rank = |i: &Interface| match i.proto { IPP_USB if i.bulk_in().is_some() => 3, 2 if i.bulk_in().is_some() => 2, 1 | 2 => 1, _ => 0 };
+        let ways = self.interfaces.iter().chain(&self.settings).filter(|i| [i.class, i.sub] == PRINTER && i.bulk_out().is_some() && rank(i) > 0);
+        // (The first of the best.)
+        ways.rev().max_by_key(|i| rank(i))
+    }
+}
+
+/// Class and subclass of printers, and the protocol of IPP over USB.
+const PRINTER: [u8; 2] = [7, 1];
+pub const IPP_USB: u8 = 4;
+
+/// What a printer says of itself (its IEEE 1284 device ID): its name, and the languages it reads (`PCL,PDF,PWGRaster`).
+/// The rest, its serial number too, is left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrinterId { pub name: String, pub reads: String }
+
+impl PrinterId {
+    /// `b`: the answer to GET_DEVICE_ID, two bytes of length (both together) and the text, `KEY:value;KEY:value;`.
+    pub fn parse(b: &[u8]) -> PrinterId {
+        let Some((head, text)) = b.split_at_checked(2) else { return PrinterId::default() };
+        // Some printers write the length the other way round, or one that is no length: then all there is.
+        let fits = |n: usize| (3..=b.len()).contains(&n).then(|| n - 2);
+        let n = fits(usize::from(u16::from_be_bytes([head[0], head[1]]))).or(fits(usize::from(u16::from_le_bytes([head[0], head[1]])))).unwrap_or(text.len());
+        let text: String = text[..n].iter().take_while(|&&c| c != 0).map(|&c| if (0x20..0x7F).contains(&c) { c as char } else { '?' }).collect();
+        let of = |keys: [&str; 2]| text.split(';').filter_map(|p| p.split_once(':')).find(|(k, _)| keys.iter().any(|n| k.trim().eq_ignore_ascii_case(n))).map_or("", |(_, v)| v.trim());
+        let (maker, model) = (of(["MFG", "MANUFACTURER"]), of(["MDL", "MODEL"]));
+        // (The model often begins with the maker's name.)
+        let first = |t: &str| t.split(' ').next().unwrap_or("").to_ascii_lowercase();
+        let name = if maker.is_empty() || first(model) == first(maker) || maker.eq_ignore_ascii_case("Hewlett-Packard") && first(model) == "hp" { String::from(model) } else { alloc::format!("{maker} {model}") };
+        PrinterId { name: String::from(name.trim()), reads: String::from(of(["CMD", "COMMAND SET"])) }
+    }
+}
+
+/// Tells two printers of one kind apart without telling their serial numbers: never 0.
+pub fn tag(serial: &str) -> u16 {
+    let h = serial.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    ((h >> 16 ^ h) as u16).max(1)
 }
 
 impl Interface {
@@ -194,6 +245,42 @@ mod tests {
         assert_eq!(i[1].interrupt_in().unwrap().addr, 0x82);
         for n in 2..=255 { c.extend_from_slice(&[9, 4, n, 0, 0, 3, 0, 0, 0]); }
         assert_eq!(Config::parse(&c).unwrap().interfaces.len(), MAX_INTERFACES);
+    }
+
+    /// A printer's interface with a plain way and IPP over USB as its second setting; a scanner's settings do not matter.
+    #[test]
+    fn printers() {
+        let bulk = |a: u8, b: u8| [[7, 5, a, 2, 0, 2, 0], [7, 5, b, 2, 0, 2, 0]].concat();
+        let mut c = alloc::vec![9, 2, 0, 0, 2, 1, 0, 0xC0, 1];
+        c.extend([9, 4, 0, 0, 2, 7, 1, 2, 0]); c.extend(bulk(0x01, 0x82));
+        let one = Config::parse(&c).unwrap();
+        assert_eq!(one.printer().map(|i| (i.number, i.alt, i.proto)), Some((0, 0, 2)));
+        c.extend([9, 4, 0, 1, 2, 7, 1, 3, 0]); c.extend(bulk(0x05, 0x86));
+        c.extend([9, 4, 0, 2, 2, 7, 1, 4, 0]); c.extend(bulk(0x03, 0x84));
+        c.extend([9, 4, 1, 0, 2, 7, 1, 2, 0]); c.extend(bulk(0x07, 0x88));
+        c.extend([9, 4, 1, 1, 2, 0xFF, 1, 4, 0]); c.extend(bulk(0x09, 0x8A));
+        let c = Config::parse(&c).unwrap();
+        assert_eq!((c.interfaces.len(), c.settings.len(), c.interfaces[0].endpoints.len(), c.interfaces[1].endpoints.len()), (2, 2, 2, 2));
+        let p = c.printer().unwrap();
+        assert_eq!((p.number, p.alt, p.bulk_out().unwrap().addr, p.bulk_in().unwrap().addr), (0, 2, 0x03, 0x84));
+        // One that only listens, one without a way in, and a protocol that is not known.
+        let way = |proto, ep: &[u8]| { let mut c = alloc::vec![9, 2, 0, 0, 1, 1, 0, 0xC0, 1, 9, 4, 0, 0, 1, 7, 1, proto, 0]; c.extend(ep); Config::parse(&c).unwrap().printer().map(|p| p.proto) };
+        assert_eq!((way(1, &[7, 5, 1, 2, 64, 0, 0]), way(2, &[7, 5, 0x81, 2, 64, 0, 0]), way(3, &bulk(1, 0x82)), way(4, &[7, 5, 1, 2, 64, 0, 0])), (Some(1), None, None, None));
+    }
+
+    #[test]
+    fn what_a_printer_says_of_itself() {
+        let id = |t: &str| { let mut b = ((t.len() + 2) as u16).to_be_bytes().to_vec(); b.extend(t.bytes()); PrinterId::parse(&b) };
+        let is = |name: &str, reads: &str| PrinterId { name: name.into(), reads: reads.into() };
+        assert_eq!(id("MFG:Brother;CMD:PJL,PCL,PCLXL;MDL:HL-2270DW series;CLS:PRINTER;SN:A1B2C3;"), is("Brother HL-2270DW series", "PJL,PCL,PCLXL"));
+        assert_eq!(id("MANUFACTURER:Hewlett-Packard; COMMAND SET: PJL,PDF ;MODEL:HP LaserJet 1020"), is("HP LaserJet 1020", "PJL,PDF"));
+        assert_eq!(id("MFG:EPSON;MDL:Epson X;"), is("Epson X", ""));
+        assert_eq!(id("mfg:A\n;mdl:;"), is("A?", ""));
+        // The length backwards, and one that is none.
+        assert_eq!(PrinterId::parse(b"\x0A\0MDL:Odd;rest"), is("Odd", ""));
+        assert_eq!(PrinterId::parse(b"\xFF\xFFMDL:Odd;"), is("Odd", ""));
+        for b in [&b""[..], b"\0", b"\0\0", b"\0\x02MDL:x"] { let _ = PrinterId::parse(b); }
+        assert!(tag("A1") != tag("A2") && tag("") > 0);
     }
 
     #[test]

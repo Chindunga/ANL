@@ -1315,7 +1315,52 @@ pub mod usb {
     pub const MEDIA_PLAY: u8 = 8;
     /// The device description: lines of ASCII, as `usb` prints them.
     pub const DESC_AT: usize = EV_AT + EV_SLOTS * EV_BYTES;
-    pub const DESC_BYTES: usize = BYTES - DESC_AT;
+    pub const DESC_BYTES: usize = PRN_AT - DESC_AT;
+
+    /// Printers, driver-written: how often the entries at `PRN_AT` have changed.
+    pub const O_PRN_CHANGES: usize = 108;
+    /// Kernel-written: the print daemon is to speak with the printer in entry `O_PRN_SLOT`, over the message channel whose
+    /// end `O_PRN_LINE` the kernel gave the driver (`LINE_*`). `O_PRN_SEQ` goes up last; the driver sets `O_PRN_TAKEN` to it.
+    pub const O_PRN_SEQ: usize = 112;
+    pub const O_PRN_SLOT: usize = 116;
+    pub const O_PRN_LINE: usize = 120;
+    pub const O_PRN_TAKEN: usize = 124;
+    /// The printers on the bus, `PRN_SLOTS` entries of `PRN_BYTES`: how it is spoken to (`WAY_*`), vendor << 16 | product, a
+    /// number made from its serial number (0: it has none), its name and the languages it reads (ASCII, NUL padded).
+    pub const PRN_AT: usize = BYTES - PRN_SLOTS * PRN_BYTES;
+    pub const PRN_SLOTS: usize = 4;
+    pub const PRN_BYTES: usize = 256;
+    pub const P_WAY: usize = 0;
+    pub const P_IDS: usize = 4;
+    pub const P_TAG: usize = 8;
+    /// Not the driver's: the number the kernel gives the printer for the print service (`printipc`).
+    pub const P_NO: usize = 12;
+    pub const P_NAME: usize = 16;
+    pub const P_NAME_BYTES: usize = 80;
+    pub const P_READS: usize = 96;
+    pub const P_READS_BYTES: usize = 160;
+    pub const WAY_NONE: u32 = 0;
+    /// What is sent is printed: in one of the languages it reads.
+    pub const WAY_PLAIN: u32 = 1;
+    /// It is a web server that speaks IPP, over the wire instead of a network (the USB printer class's protocol 4).
+    pub const WAY_IPP: u32 = 2;
+
+    /// Between the print daemon and the driver: the first byte of each message. Either end closes the channel when it is done.
+    /// Bytes for the printer, or from one that speaks IPP (from others nothing is passed on).
+    pub const LINE_DATA: u8 = 1;
+    /// The daemon asks to be told when the printer has taken everything sent so far; the driver says so with the same byte.
+    pub const LINE_FLUSH: u8 = 2;
+    /// From the driver, at the start and once a second while the printer takes nothing; of a plain printer with its port status
+    /// (the class's GET_PORT_STATUS: `PORT_*`).
+    pub const LINE_STATUS: u8 = 3;
+    /// The daemon is done and closes the channel. Without it the driver takes back what the printer did not take yet, and
+    /// resets the printer, which else would take the next job for the rest of this one.
+    pub const LINE_BYE: u8 = 4;
+    /// From the driver: a pipe failed. Nothing more comes.
+    pub const LINE_FAULT: u8 = 5;
+    pub const PORT_NO_ERROR: u8 = 1 << 3;
+    pub const PORT_SELECTED: u8 = 1 << 4;
+    pub const PORT_NO_PAPER: u8 = 1 << 5;
 
     /// What a mouse or tablet did, as the drivers write it: buttons held (bit 0 the main one), flags (bit 0:
     /// absolute), x and y (little-endian), wheel, pan.

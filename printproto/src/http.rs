@@ -1,9 +1,10 @@
 //! HTTP/1.1 as IPP uses it: one POST of `application/ipp` per connection, and its answer.
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The POST that carries `body` (an encoded IPP request) to `path` on `host:port`. The connection is closed
-/// after the answer.
+/// after the answer. Port 0 is for a printer on USB, whose connection there is no closing.
 pub fn post(host: &str, port: u16, path: &str, body: &[u8]) -> Vec<u8> {
     let mut v = post_start(host, port, path, body.len() as u64);
     v.extend_from_slice(body);
@@ -12,16 +13,17 @@ pub fn post(host: &str, port: u16, path: &str, body: &[u8]) -> Vec<u8> {
 
 /// The start of a POST whose body has `len` bytes, which follow as they are.
 pub fn post_start(host: &str, port: u16, path: &str, len: u64) -> Vec<u8> {
-    format!(
-        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: AuroraOS-printd/1\r\n\r\n",
-        path, host, port, len).into_bytes()
+    head(host, port, path, &format!("Content-Length: {}", len))
+}
+
+fn head(host: &str, port: u16, path: &str, body: &str) -> Vec<u8> {
+    let (port, close) = if port == 0 { (String::new(), "") } else { (format!(":{}", port), "Connection: close\r\n") };
+    format!("POST {path} HTTP/1.1\r\nHost: {host}{port}\r\nContent-Type: application/ipp\r\n{body}\r\n{close}User-Agent: AuroraOS-printd/1\r\n\r\n").into_bytes()
 }
 
 /// The start of a POST whose body comes in pieces ([`chunk`]), as pages do that are drawn while they are sent.
 pub fn post_in_pieces(host: &str, port: u16, path: &str) -> Vec<u8> {
-    format!(
-        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/ipp\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nUser-Agent: AuroraOS-printd/1\r\n\r\n",
-        path, host, port).into_bytes()
+    head(host, port, path, "Transfer-Encoding: chunked")
 }
 
 /// A piece of such a body. An empty one is its end.

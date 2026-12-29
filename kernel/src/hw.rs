@@ -11,6 +11,8 @@ pub struct Hw {
     pub acpi: Option<Acpi>,
     /// USB host controllers, each with a ring-3 driver (xHCI, EHCI, UHCI): input reports, device list, sticks.
     pub usb: Vec<crate::uusb::Host>,
+    /// The printers on them.
+    pub printers: crate::usbprn::Printers,
     /// Storage controllers whose disks can come and go (SATA ports, SAS targets).
     pub bays: Vec<crate::ubay::Bay>,
     /// The BMC behind an IPMI system interface, read by the ring-3 platform-management driver.
@@ -68,7 +70,7 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
     if !stuck.is_empty() && !crate::iommu::active() { log(format!("[warn] DMA: no IOMMU keeps {} from memory", stuck.join(", "))); }
     log(format!("[ ok ] PCI: {} functions on {} buses", devs.len(), {
         let mut b: Vec<u8> = devs.iter().map(|d| d.bus).collect(); b.dedup(); b.len() }));
-    let mut hw = Hw { pci: Vec::new(), acpi, usb: Vec::new(), bays: Vec::new(), bmc: None, nic: None, net_log: Vec::new(), drives: Vec::new(), audio: Vec::new(), hda: None, gpu: Vec::new() };
+    let mut hw = Hw { pci: Vec::new(), acpi, usb: Vec::new(), printers: Default::default(), bays: Vec::new(), bmc: None, nic: None, net_log: Vec::new(), drives: Vec::new(), audio: Vec::new(), hda: None, gpu: Vec::new() };
     let disks = Vec::new();
     let mut sound = false;
     let mut usb_pending = false;

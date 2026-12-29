@@ -671,7 +671,7 @@ the mailbox it shares with the kernel (the controller does no DMA, so the IOMMU 
 
 Limits: one controller, the fourth and fifth buttons of a mouse are not asked for, the US layout table is in the kernel.
 
-## Network printers (printd, IPP)
+## Printers (printd, IPP, USB)
 
 Printing to a printer on the network goes through `printd`, the print daemon (a port daemon under initd, see
 [DAEMONS.md](DAEMONS.md); protocol in `abi/printipc.rs`). It speaks IPP/1.1 over HTTP (RFC 8010, 8011; the
@@ -738,9 +738,28 @@ understands.
   2048 to 4096 bits. An admin confirms the certificate once, by its
   SHA-256: Settings shows all of it, and Trust takes the one that was shown and no other. Jobs go before checks, so
   a printer that is switched off does not keep a job for another one waiting.
-- **Not done.** Printers that know only TLS 1.1 or older ciphers (CBC), Apple raster (URF) for printers without PWG raster, and USB printers (USB printer
-  class). The `print` suite tests against `scripts/ippprinter.py`, an IPP printer written apart from
-  `printproto`, which reads the pages it gets and checks how many lines are on them; the fuzz target `paper` lays out and draws any
+- **On USB.** A printer that is plugged in is there without a search: a notification says so, and `print found` and Settings list it, with
+  an address made of its vendor, product and serial number (as a 16-bit number), so it is known again on another port:
+  `ippusb://03f0-1234-1a2b/ipp/print` or `usb://04f9-0042-1a2b`. Adding it is an administrator's, as with the others.
+  - *How it is reached.* The driver of its controller holds the pipes (`userland/src/usbprn.rs`, for xHCI, EHCI and UHCI), and `printd`
+    speaks with the printer over a channel to that driver. The kernel says which printers there are and makes the channel
+    (`kernel/src/usbprn.rs`), and then has no part in it: no document goes through the kernel. A driver may read, write
+    and close the channel it was given, and cannot make one.
+  - *IPP over USB* (interface protocol 4, which most printers since about 2012 have) is what is spoken over the network, over a pipe: the same
+    requests, options and pages. A pipe has no end, so answers need a length, and what an earlier request left in it is
+    thrown away first.
+  - *Others* print what they are sent. What languages one reads is in its IEEE 1284 device ID. PDF, PostScript and PWG
+    raster go to one that reads them; text, pictures and PDF go as pages that are drawn here, in PWG raster or in PCL 5
+    (`printproto::pcl`: grey as spots of dots, 300 dots per inch, the page sizes PCL has a number for). Copies, sides,
+    paper and grey are set in PJL (`printproto::plain`). A document it does not read is refused, as it would come out as
+    pages of signs. Printers whose driver does the work (GDI, host-based) or that read only PCL XL cannot be used.
+  - *When it stops.* Out of paper, off or not ready: the job waits up to 15 minutes, `print status` says for what, and whoever
+    printed gets a notification. If it is unplugged after something was sent, the job fails and is not tried again.
+    `print cancel` works while a job is sent; the printer is reset then, so that it forgets the first half.
+- **Not done.** Printers that know only TLS 1.1 or older ciphers (CBC), Apple raster (URF) for printers without PWG raster, PCL XL, the
+  ink and fault messages of printers on USB that speak no IPP. The `print` suite tests against `scripts/ippprinter.py`, an IPP printer written apart from
+  `printproto`, which reads the pages it gets and checks how many lines are on them. The `usb-print` suite has printers on all three kinds of USB controller
+  (`-device aurora-usb-printer`, a patch to QEMU, with `scripts/usbprinter.py`, which reads PCL, behind it). The fuzz target `paper` lays out and draws any
   text and any picture. No physical printer has been tried.
 
 ## Printer port and second serial port (LPT1, COM2, ring 3)

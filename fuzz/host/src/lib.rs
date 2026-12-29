@@ -25,6 +25,7 @@ pub fn stop() {
         // SAFETY: allocated in `drv::dma` with this layout, and dropped from the list here.
         unsafe { dealloc(p, l) }
     });
+    CHANS.with_borrow_mut(|v| v.clear());
     CLOCK.set(0);
 }
 
@@ -67,6 +68,36 @@ pub fn mmap_anon(len: usize, _write: bool, _populate: bool) -> Result<*mut u8, s
 pub fn restrict(_allow: u32, _kill: bool) -> Result<u32, sysabi::Errno> { Ok(0) }
 pub fn msg_recv_wait(_b: &mut [u8], _ms: u64) -> Result<(u32, usize), sysabi::Errno> { Err(sysabi::Errno::Again) }
 pub fn ring_kernel() {}
+
+// ------------------------------------------------------------ channels
+/// A channel: which ends are open, and the messages on their way to each.
+#[derive(Default)]
+struct Chan { shut: [bool; 2], q: [std::collections::VecDeque<Vec<u8>>; 2] }
+thread_local! { static CHANS: std::cell::RefCell<Vec<Chan>> = const { std::cell::RefCell::new(Vec::new()) }; }
+/// Runs `f` with the channel `h` is an end of, and which end that is.
+fn chan<R>(h: u32, f: impl FnOnce(&mut Chan, usize) -> Result<R, sysabi::Errno>) -> Result<R, sysabi::Errno> {
+    CHANS.with_borrow_mut(|v| { let c = v.get_mut(h as usize / 2).filter(|c| !c.shut[h as usize % 2]).ok_or(sysabi::Errno::BadF)?; f(c, h as usize % 2) })
+}
+pub fn chan_create() -> Result<(u32, u32), sysabi::Errno> { CHANS.with_borrow_mut(|v| { v.push(Chan::default()); let n = v.len() as u32 * 2; Ok((n - 2, n - 1)) }) }
+pub fn chan_write(h: u32, data: &[u8], _hs: &[u32]) -> Result<(), sysabi::Errno> {
+    assert!(data.len() <= sysabi::CHAN_MSG_MAX);
+    chan(h, |c, e| {
+        if c.shut[1 - e] { return Err(sysabi::Errno::Pipe); }
+        if c.q[1 - e].len() >= sysabi::CHAN_DEPTH { return Err(sysabi::Errno::Again); }
+        c.q[1 - e].push_back(data.to_vec());
+        Ok(())
+    })
+}
+pub fn chan_read(h: u32, buf: &mut [u8], _hs: &mut [u32]) -> Result<(usize, usize), sysabi::Errno> {
+    chan(h, |c, e| match c.q[e].front() {
+        Some(m) if m.len() > buf.len() => Err(sysabi::Errno::MsgSize),
+        Some(_) => { let m = c.q[e].pop_front().unwrap_or_default(); buf[..m.len()].copy_from_slice(&m); Ok((m.len(), 0)) }
+        None => Err(if c.shut[1 - e] { sysabi::Errno::Pipe } else { sysabi::Errno::Again }),
+    })
+}
+pub fn handle_close(h: u32) -> Result<(), sysabi::Errno> { chan(h, |c, e| { c.shut[e] = true; Ok(()) }) }
+/// Ends of channels that are still open.
+pub fn chans_open() -> usize { CHANS.with_borrow(|v| v.iter().map(|c| c.shut.iter().filter(|s| !**s).count()).sum()) }
 
 /// The library's fixed-size line.
 #[derive(Default)]

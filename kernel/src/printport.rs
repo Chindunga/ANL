@@ -1,6 +1,6 @@
 //! The print port: the kernel's side of the print daemon (`printd`, see `abi/printipc.rs`).
 //!
-//! `print <file>` to a network printer reads the file with the asker's rights, then hands it to `printd`, which
+//! `print <file>` to a printer in the list reads the file with the asker's rights, then hands it to `printd`, which
 //! keeps the queue and talks to the printer. The kernel keeps the list of printers (`/etc/aura/printers`, one
 //! `name<TAB>ipp://...` per line; the first is the default) because `printd` sees no file system. Requests wait
 //! here until `printd` took the one before. initd starts `printd`; without it, network printers cannot be
@@ -29,16 +29,19 @@ const START_WAIT_MS: u64 = 3_000;
 /// Requests waiting here for `printd`, at most.
 const OUTBOX_MAX: usize = 8;
 
+const _: () = assert!(core::mem::size_of::<ipc::UsbPrinter>() == sysabi::usb::PRN_BYTES && offset_of!(ipc::UsbPrinter, no) == sysabi::usb::P_NO && offset_of!(ipc::UsbPrinter, name) == sysabi::usb::P_NAME && offset_of!(ipc::UsbPrinter, reads) == sysabi::usb::P_READS);
+
 fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
 
 /// Jobs whose result is still to come, at most.
 const WATCH_MAX: usize = 32;
 
 /// A job handed over whose end the person who printed it is told about.
-struct Watch { no: u32, user: String, name: String }
+struct Watch { no: u32, user: String, name: String, /// They were told what the printer waits for.
+    told: bool }
 
-/// How a job ended, for its owner.
-pub struct Ended { pub user: String, pub name: String, pub ok: bool, pub how: String }
+/// How a job ended, for its owner; `waits`: it did not, and the printer needs somebody.
+pub struct Ended { pub user: String, pub name: String, pub ok: bool, pub waits: bool, pub how: String }
 
 /// `long`: how long the document is that is held for it.
 struct Post { seq: u32, kind: u32, text: String, doc: Vec<u8>, long: Option<u32> }
@@ -62,11 +65,12 @@ struct Port {
     /// The files of long documents, with the numbers of their jobs, and those no longer needed (`take_loose`).
     long: Vec<(u32, vfs::Held)>,
     loose: Vec<vfs::Held>,
-    /// The last part brought.
+    /// The last part brought, and the last line to a printer on USB.
     got: u32,
+    line: u32,
 }
 
-static PORT: crate::klock::Mutex<Port> = crate::klock::Mutex::new(Port { pid: 0, life: 0, ctl: 0, buf: 0, next: 0, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new(), watch: Vec::new(), ended: Vec::new(), long: Vec::new(), loose: Vec::new(), got: 0 });
+static PORT: crate::klock::Mutex<Port> = crate::klock::Mutex::new(Port { pid: 0, life: 0, ctl: 0, buf: 0, next: 0, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new(), watch: Vec::new(), ended: Vec::new(), long: Vec::new(), loose: Vec::new(), got: 0, line: 0 });
 /// A `printd` initd started that the main loop has not taken over yet (0: none).
 static PENDING: AtomicU32 = AtomicU32::new(0);
 
@@ -141,7 +145,7 @@ pub fn post(kind: u32, text: String, doc: Document) -> Result<u32, String> {
     if kind == ipc::POST_PRINT && p.watch.len() < WATCH_MAX {
         let mut l = text.lines().skip(1);
         let (name, user) = (l.next().unwrap_or("").into(), l.next().unwrap_or("").into());
-        p.watch.push(Watch { no: seq, user, name });
+        p.watch.push(Watch { no: seq, user, name, told: false });
     }
     let (doc, long) = match doc {
         Document::Whole(d) => (d, None),
@@ -176,6 +180,39 @@ pub fn supply(read: impl FnOnce(&vfs::Held, u64, usize) -> Option<Vec<u8>>) {
     let _ = proc::kernel_send(pid, &[ipc::MSG_PART]);
 }
 
+/// Tells `printd` which printers are on USB. False: it is not there.
+pub fn usb_printers(table: &[crate::usbprn::Entry; ipc::USB_PRINTERS]) -> bool {
+    let (pid, ctl) = { let p = PORT.lock(); (p.pid, p.ctl) };
+    let gen = offset_of!(ipc::Ctl, usb_gen);
+    let Some(g) = get32(pid, ctl, gen).filter(|_| pid != 0) else { return false };
+    // (What it reads meanwhile may be half of it: it reads again when the number has moved.)
+    if !proc::poke(pid, ctl + offset_of!(ipc::Ctl, usb) as u64, table.as_flattened()) { return false; }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let ok = put32(pid, ctl, gen, g.wrapping_add(1));
+    let _ = proc::kernel_send(pid, &[ipc::MSG_USB]);
+    ok
+}
+
+/// The printer on USB that `printd` wants to speak with, and the number of the question.
+pub fn line_wanted() -> Option<(u32, u32)> {
+    let (pid, ctl, line) = { let p = PORT.lock(); (p.pid, p.ctl, p.line) };
+    if pid == 0 { return None; }
+    let seq = get32(pid, ctl, offset_of!(ipc::Ctl, line_seq)).filter(|&s| s != line)?;
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let no = get32(pid, ctl, offset_of!(ipc::Ctl, line_no))?;
+    PORT.lock().line = seq;
+    Some((seq, no))
+}
+
+/// The answer: `printd`'s end of the channel.
+pub fn line_made(seq: u32, handle: Option<u32>) {
+    let (pid, ctl) = { let p = PORT.lock(); (p.pid, p.ctl) };
+    let _ = put32(pid, ctl, offset_of!(ipc::Ctl, line_handle), handle.unwrap_or(ipc::NO_LINE));
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let _ = put32(pid, ctl, offset_of!(ipc::Ctl, line_got), seq);
+    let _ = proc::kernel_send(pid, &[ipc::MSG_USB]);
+}
+
 impl Port {
     /// Why a request cannot be taken.
     fn refuses(&self, text: &str, doc: &Document) -> Option<String> {
@@ -192,24 +229,31 @@ impl Port {
     fn empty(&mut self) -> Port {
         let mut loose = core::mem::take(&mut self.loose);
         loose.extend(core::mem::take(&mut self.long).into_iter().map(|l| l.1));
-        Port { pid: 0, life: self.life, ctl: 0, buf: 0, next: self.next, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new(), watch: Vec::new(), ended: core::mem::take(&mut self.ended), long: Vec::new(), loose, got: 0 }
+        Port { pid: 0, life: self.life, ctl: 0, buf: 0, next: self.next, written: 0, outbox: VecDeque::new(), gen: 0, status: String::new(), watch: Vec::new(), ended: core::mem::take(&mut self.ended), long: Vec::new(), loose, got: 0, line: 0 }
     }
 
     /// Moves the jobs the status shows as over from `watch` to `ended`.
     fn settle(&mut self) {
         let Port { watch, ended, status, .. } = self;
-        watch.retain(|w| {
+        watch.retain_mut(|w| {
             let head = format!("  job {}  ", w.no);
             let Some(l) = status.lines().find(|l| l.starts_with(&head)) else { return true };
             let Some((_, how)) = l.split_once("  -> ").and_then(|(_, r)| r.split_once("  ")) else { return true };
-            if how.starts_with("sending") || how.starts_with("waiting") { return true; }
-            ended.push(Ended { user: w.user.clone(), name: w.name.clone(), ok: how.starts_with("printed"), how: String::from(how.strip_prefix("failed: ").unwrap_or(how)) });
+            if how.starts_with("sending") {
+                if let (Some((_, why)), false) = (how.split_once("): "), w.told) {
+                    w.told = true;
+                    ended.push(Ended { user: w.user.clone(), name: w.name.clone(), ok: false, waits: true, how: String::from(why) });
+                }
+                return true;
+            }
+            if how.starts_with("waiting") { return true; }
+            ended.push(Ended { user: w.user.clone(), name: w.name.clone(), waits: false, ok: how.starts_with("printed"), how: String::from(how.strip_prefix("failed: ").unwrap_or(how)) });
             false
         });
     }
 }
 
-/// The jobs that ended since the last call.
+/// The jobs that ended since the last call, and those whose printer needs somebody.
 pub fn take_ended() -> Vec<Ended> { core::mem::take(&mut PORT.lock().ended) }
 
 /// What `printd` last reported (its status text), and requests still waiting here.
@@ -250,7 +294,7 @@ pub fn poll() {
         let Some(mut p) = same() else { return };
         let dropped = p.outbox.len();
         // The queue went with it: each job not finished did not print.
-        let lost = core::mem::take(&mut p.watch).into_iter().map(|w| Ended { user: w.user, name: w.name, ok: false, how: String::from("the print service stopped") });
+        let lost = core::mem::take(&mut p.watch).into_iter().map(|w| Ended { user: w.user, name: w.name, ok: false, waits: false, how: String::from("the print service stopped") });
         p.ended.extend(lost);
         *p = p.empty();
         drop(p);

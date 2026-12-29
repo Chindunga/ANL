@@ -567,7 +567,8 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
         sysabi::SYS_CHAN_CREATE | sysabi::SYS_CHAN_WRITE | sysabi::SYS_CHAN_READ | sysabi::SYS_CHAN_WAIT | sysabi::SYS_HANDLE_CLOSE
         | sysabi::SYS_PIPE_CREATE | sysabi::SYS_SOCK_LISTEN | sysabi::SYS_SOCK_CONNECT | sysabi::SYS_SOCK_ACCEPT => {
             let nr = f.rax;
-            let (group, ok, pid, uid) = { let t = s.tasks[cur].as_ref().unwrap(); (t.group, t.pid != 0 && !t.idle && !crate::udrv::granted(t.pid), t.group, t.uid) };
+            let (group, ok, pid, uid) = { let t = s.tasks[cur].as_ref().unwrap(); (t.group, t.pid != 0 && !t.idle && (matches!(nr, sysabi::SYS_CHAN_WRITE | sysabi::SYS_CHAN_READ | sysabi::SYS_HANDLE_CLOSE) || !crate::udrv::granted(t.pid)), t.group, t.uid) };
+            // (A driver uses the channel the kernel gave it, see `usbprn`; it makes none itself.)
             if !ok { f.rax = Errno::Perm.ret(); return rsp; }
             let Some(sp) = s.tasks[cur].as_mut().unwrap().sp_mut(&mut s.spaces) else { f.rax = Errno::Fault.ret(); return rsp; };
             match nr {
