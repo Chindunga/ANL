@@ -556,7 +556,8 @@ Next:
      animations off, on the sign-in screen, with extended outputs or the magnifier, for a window behind another
      one, or for one whose picture is over 12 MiB. By itself it happens only where frames are quick: the desktop
      measures how long it takes to put a million pixels together, and windows move at 8 ms or less.
-     `theme effects windows on|off` decides that for good; `all on` goes back to measuring.
+     `theme effects windows on|off` decides that for good; `all on` goes back to measuring. While `powerd` has the machine save
+     power nothing moves either, unless it was turned on by hand.
      On the build machine a step of a 760 by 486 window takes up to 7 ms, most of it the composition of the desktop itself.
    - **Icons that glide** (`desktop/shelfslide.rs`), likewise: when an app opens or goes, or an icon is dragged, the others make
      room or close up in 180 ms, the new one grows, the one that goes shrinks, and one that is let go goes from the hand to its

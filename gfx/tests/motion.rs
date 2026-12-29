@@ -138,6 +138,15 @@ fn nothing_moves_when_it_must_not() {
     for _ in 0..4 { d.set_effect("all", true); d.render(); d.paced(3); }
     d.take_damage();
     assert!(steps(&mut d) > 12);
+    // To save power nothing moves, unless the person said that it should.
+    let power = |d: &mut Desktop, saver: bool| { d.set_machine(aurora_gfx::provider::Machine { saver, ..Default::default() }); d.render(); d.take_damage(); };
+    power(&mut d, true);
+    assert_eq!(steps(&mut d), 2);
+    d.set_effect("windows", true);
+    assert!(steps(&mut d) > 12);
+    d.set_effect("all", true);
+    power(&mut d, false);
+    assert!(steps(&mut d) > 12);
     d.hold_motion();
     assert_eq!(steps(&mut d), 2);
     d.set_effect("windows", true);

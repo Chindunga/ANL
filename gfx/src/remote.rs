@@ -267,7 +267,7 @@ impl Wire for Cmd {
             Cmd::GpuLayers(on) => { w.u8(30); on.put(w); }
             Cmd::NetState(s) => { w.u8(31); w.u8(*s); }
             Cmd::SurfaceNotifyAct { id, number, quiet, text } => { w.u8(41); id.put(w); number.put(w); quiet.put(w); text.put(w); }
-            Cmd::Machine(m) => { w.u8(40); m.volume.put(w); m.battery.put(w); m.keys.text().put(w); m.caps.put(w); }
+            Cmd::Machine(m) => { w.u8(40); m.volume.put(w); m.battery.put(w); m.keys.text().put(w); m.caps.put(w); m.saver.put(w); }
             Cmd::FilesChanged => { w.u8(39); }
             Cmd::SurfaceDocument { id, path } => { w.u8(42); id.put(w); path.put(w); }
             Cmd::Leaving => { w.u8(43); }
@@ -312,7 +312,7 @@ impl Wire for Cmd {
             36 => Cmd::Backdrop { size: r.get()?, why: r.get()? },
             30 => Cmd::GpuLayers(r.get()?),
             38 => Cmd::SurfacePrint { id: r.get()?, path: r.get()? },
-            31 => Cmd::NetState(r.u8()?), 40 => Cmd::Machine(crate::provider::Machine { volume: r.get()?, battery: r.get()?, keys: intl::layout::Chosen::parse(&r.get::<String>()?)?, caps: r.get()? }), 39 => Cmd::FilesChanged,
+            31 => Cmd::NetState(r.u8()?), 40 => Cmd::Machine(crate::provider::Machine { volume: r.get()?, battery: r.get()?, keys: intl::layout::Chosen::parse(&r.get::<String>()?)?, caps: r.get()?, saver: r.get()? }), 39 => Cmd::FilesChanged,
             42 => Cmd::SurfaceDocument { id: r.get()?, path: r.get()? }, 43 => Cmd::Leaving,
             _ => return None,
         })
@@ -469,7 +469,7 @@ mod tests {
         let cmds = vec![
             Cmd::ScreenSize(Some((597, 336))), Cmd::ScreenSize(None), Cmd::Init { w: 1280, h: 800, mm: Some((303, 190)), boot_log: vec!["[ ok ] boot".into()], clock: "Tue 10:00".into() },
             Cmd::Event(Event::Key(Key::Char('é'))), Cmd::Event(Event::Key(Key::Zoom(-1))), Cmd::Event(Event::Held(Key::Volume(-1))), Cmd::Event(Event::Key(Key::Play)),
-            Cmd::Machine(crate::provider::Machine { volume: Some((60, true)), battery: Some((9, false)), keys: intl::layout::Chosen::parse("he,us").unwrap(), caps: true }), Cmd::Machine(Default::default()), Cmd::Event(Event::Pointer { x: -3, y: 9 }),
+            Cmd::Machine(crate::provider::Machine { volume: Some((60, true)), battery: Some((9, false)), keys: intl::layout::Chosen::parse("he,us").unwrap(), caps: true, saver: true }), Cmd::Machine(Default::default()), Cmd::Event(Event::Pointer { x: -3, y: 9 }),
             Cmd::Event(Event::Button(true)), Cmd::Event(Event::With { ctrl: true, shift: false }), Cmd::Event(Event::Menu), Cmd::Event(Event::Key(Key::ContextMenu)), Cmd::Event(Event::Key(Key::Shot(crate::desktop::Shot::Window))), Cmd::Event(Event::Key(Key::Desk(crate::desktop::desks::To::Nr(3)))), Cmd::Event(Event::Key(Key::Desk(crate::desktop::desks::To::TakeNext))), Cmd::Event(Event::Key(Key::Erase)), Cmd::Event(Event::Held(Key::Stroke(crate::keys::Stroke { mods: 12, key: b'E' }))), Cmd::Event(Event::Wheel(-2)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),
             Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3, chosen: (false, true) }, Cmd::Render,
             Cmd::Media { frame: Some((2, 2)), pos_ms: 9, dur_ms: 90, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },

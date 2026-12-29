@@ -377,7 +377,8 @@ impl Port {
                     generation, cap, steps, crate::proc::THROTTLE_STEPS));
             }
             if let Some(ms) = ack.observed.display_idle_ms.filter(|_| ack.applied & ipc::MECH_DISPLAY != 0) {
-                serial::write_line(&format!("[ ok ] power: provider kernel-display applied generation {}: blank after {}", generation, if ms == 0 { String::from("never") } else { format!("{} s", ms / 1000) }));
+                serial::write_line(&format!("[ ok ] power: provider kernel-display applied generation {}: blank after {}{}", generation, if ms == 0 { String::from("never") } else { format!("{} s", ms / 1000) },
+                    if ack.observed.display_sparing == Some(true) { "; the desktop draws sparingly" } else { "" }));
             }
         } else if !quiet {
             serial::write_line(&format!("[warn] power: provider {} answered generation {}: result {}", provider, generation, ack.result));

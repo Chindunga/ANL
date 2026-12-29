@@ -308,7 +308,7 @@ impl Telemetry {
 pub const MECH_CPU_CAP: u64 = 1;
 /// Runtime power management of idle devices (on or off).
 pub const MECH_RUNTIME_PM: u64 = 2;
-/// The display's idle timeout (blanking).
+/// The display: its idle timeout (blanking), and whether the desktop draws sparingly.
 pub const MECH_DISPLAY: u64 = 4;
 /// Fan control.
 pub const MECH_FAN: u64 = 8;
@@ -354,6 +354,8 @@ pub struct Observed {
     pub shutdown_armed: Option<bool>,
     /// (observed only) the display is blanked right now.
     pub display_blanked: Option<bool>,
+    /// The desktop saves power: fewer frames in a second, and nothing moves by itself. (A side that does not know it says false.)
+    pub display_sparing: Option<bool>,
 }
 
 impl Observed {
@@ -365,6 +367,7 @@ impl Observed {
         b[6] = self.fan.unwrap_or(NONE_U8);
         b[7] = self.shutdown_armed.map_or(NONE_U8, |v| v as u8);
         b[8] = self.display_blanked.map_or(NONE_U8, |v| v as u8);
+        b[9] = self.display_sparing.map_or(NONE_U8, |v| v as u8);
         b
     }
     /// Refuses out-of-range values (a cap above 100, a flag other than 0, 1 or none).
@@ -376,7 +379,7 @@ impl Observed {
         if d != NONE_U32 && d > 86_400_000 { return None; }
         Some(Observed {
             cpu_cap: (b[0] != NONE_U8).then_some(b[0]), runtime_pm: flag(b[1])?, display_idle_ms: (d != NONE_U32).then_some(d),
-            fan: (b[6] != NONE_U8).then_some(b[6]), shutdown_armed: flag(b[7])?, display_blanked: flag(b[8])?,
+            fan: (b[6] != NONE_U8).then_some(b[6]), shutdown_armed: flag(b[7])?, display_blanked: flag(b[8])?, display_sparing: flag(b[9])?,
         })
     }
 }

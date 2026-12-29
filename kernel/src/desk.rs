@@ -208,7 +208,7 @@ impl Desk {
 
     /// Tells the screen how loud it is and what the battery has, when that is not what it knows.
     fn tell_machine(&mut self, con: &mut Console, anew: bool) {
-        let m = aurora_gfx::provider::Machine { volume: con.s.host.hw.hda.as_ref().and_then(|h| h.volume()), battery: acpisvc::battery(), keys: keyboard::chosen_layouts(), caps: keyboard::caps_lock() };
+        let m = aurora_gfx::provider::Machine { volume: con.s.host.hw.hda.as_ref().and_then(|h| h.volume()), battery: acpisvc::battery(), keys: keyboard::chosen_layouts(), caps: keyboard::caps_lock(), saver: pwrprov::sparing() };
         if anew || self.machine != m { self.machine = m; self.screen.set_machine(m, con); self.repaint(); }
     }
 

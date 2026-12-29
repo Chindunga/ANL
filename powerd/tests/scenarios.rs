@@ -208,7 +208,10 @@ fn central_policy_recomputes_on_source_and_telemetry_changes() {
     let mut c = core();
     assert_eq!(c.policy_decision().mode, powerd::policy::PowerMode::Balanced);
     c.on_event(1, PowerEvent::PowerSourceChanged(PowerSource::Battery));
+    let sparing = |c: &PowerCore, mech: u64| powerd::provider::values(&c.policy_decision(), mech).display_sparing;
     assert_eq!(c.policy_decision().mode, powerd::policy::PowerMode::PowerSaver);
+    // The desktop goes by the mode, and only the provider that has the display is told.
+    assert_eq!((sparing(&c, powerd::wire::MECH_DISPLAY), sparing(&c, powerd::wire::MECH_CPU_CAP)), (Some(true), None));
     assert!(c.take_actions().iter().any(|a| matches!(a, Action::PolicyUpdated(p) if p.mode == powerd::policy::PowerMode::PowerSaver)));
     c.update_policy_telemetry(Some(5), Some(92_000), Some(powerd::policy::PowerMode::Performance));
     let p = c.policy_decision();

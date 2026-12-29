@@ -72,6 +72,7 @@ pub fn values(d: &PolicyDecision, mechanisms: u64) -> Observed {
         fan: has(wire::MECH_FAN).then_some(d.fan.code()),
         shutdown_armed: has(wire::MECH_THERMAL_SHUTDOWN).then_some(true),
         display_blanked: None,
+        display_sparing: has(wire::MECH_DISPLAY).then_some(d.mode == crate::policy::PowerMode::PowerSaver),
     }
 }
 

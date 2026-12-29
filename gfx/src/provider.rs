@@ -113,9 +113,9 @@ pub struct MediaInfo {
 
 /// What the bar shows of the machine (`Cmd::Machine`): how loud it is, in percent, and whether the sound is off (`None`: nothing
 /// here has a volume); what its battery has, in percent, and whether that is being charged (`None`: there is none); the keyboard
-/// layouts, the one in use first, and whether Caps Lock is on.
+/// layouts, the one in use first, and whether Caps Lock is on; and whether it saves power, so that nothing should move by itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Machine { pub volume: Option<(u8, bool)>, pub battery: Option<(u8, bool)>, pub keys: intl::layout::Chosen, pub caps: bool }
+pub struct Machine { pub volume: Option<(u8, bool)>, pub battery: Option<(u8, bool)>, pub keys: intl::layout::Chosen, pub caps: bool, pub saver: bool }
 
 /// Player buttons and keys, handed to the kernel (see `Desktop::media_requests`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -142,6 +142,7 @@ session boundaries, input, accessibility or fallback rendering.
 - [ ] Keep powerd authoritative for OS-layer power policy. Feed graphics real
   telemetry and policy, not fabricated battery or thermal values.
 - [ ] (Refresh rate and real size of a screen: read from its EDID, see GRAPHICS.md, "What a screen says about itself".)
+  (Power-aware effects: `powerd` tells the desktop to draw sparingly, see POWER-POLICY.md.)
   Implement refresh/frame pacing, idle rendering, suspend/resume and
   power-aware effects using measured policy inputs. Preserve responsiveness
   and verify physical ACPI/thermal/battery/audio/RTC behaviour.

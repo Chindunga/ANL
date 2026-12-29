@@ -129,7 +129,7 @@ fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String 
             let some = |dice: &mut Dice| (dice.roll(4) > 0).then(|| (dice.roll(101) as u8, dice.roll(2) == 0));
             if dice.roll(2) == 0 {
                 let keys = aurora_gfx::intl::layout::Chosen::parse(["us", "he,us", "de,fr,ru"][dice.roll(3) as usize]).unwrap();
-                d.set_machine(aurora_gfx::provider::Machine { volume: some(dice), battery: some(dice), keys, caps: dice.roll(3) == 0 });
+                d.set_machine(aurora_gfx::provider::Machine { volume: some(dice), battery: some(dice), keys, caps: dice.roll(3) == 0, saver: dice.roll(4) == 0 });
                 return "machine".into();
             }
             if dice.roll(4) == 0 { d.handle(Event::Key(Key::NextKeyboard), p); return "next keyboard".into(); }

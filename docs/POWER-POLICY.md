@@ -14,7 +14,7 @@ physical hardware.
 | `acpid` (uid 907) | Runs the firmware's AML and reports batteries, AC adapters, lids, fans and thermal zones as telemetry records. It makes no decisions. | None. The AML interpreter refuses every port, memory and PCI access. |
 | Kernel (`acpisvc`) | Checks each telemetry set (record layout, value ranges, count) and passes it to `powerd`. | n/a |
 | `powerd` | Keeps telemetry with its age, resolves the policy, sends generation-tagged requests to the providers, tracks their answers, and runs the thermal and battery emergency steps. | None |
-| Kernel providers (`pwrprov`) | `kernel-cpu` (CPU cap, thermal shutdown net), `kernel-devices` (runtime PM), `kernel-display` (display timeout). They apply each request, read it back and acknowledge what they observed. | Kernel |
+| Kernel providers (`pwrprov`) | `kernel-cpu` (CPU cap, thermal shutdown net), `kernel-devices` (runtime PM), `kernel-display` (display timeout, sparing desktop). They apply each request, read it back and acknowledge what they observed. | Kernel |
 
 ## Policy model
 
@@ -48,6 +48,10 @@ CPU cap for applications (system servers, real-time tasks and the kernel are nev
 The kernel applies the cap in steps of 1/8 of the scheduler ticks (12.5%). It picks the nearest step that is
 not above the cap: a request for 63% runs at 62%, 3 of 8 ticks withheld. The acknowledgement carries the
 observed value, and `power status` shows both.
+
+In PowerSaver mode the desktop also draws sparingly: at most 75 frames a second on faster monitors, and windows, panels and the icons
+of the shelf don't move by themselves (`theme effects windows on` keeps the movements; see [GRAPHICS.md](GRAPHICS.md)). `pmset batterymode 1`
+keeps the balanced mode on battery.
 
 ## Precedence
 

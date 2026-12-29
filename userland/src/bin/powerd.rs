@@ -529,7 +529,8 @@ impl Daemon {
                     let v = match m {
                         ipc::MECH_CPU_CAP => o.cpu_cap.map_or(String::from("?"), |c| format!("{}%{}", c, if p.cap_step > 0 { format!(" ({}.{}% steps)", p.cap_step / 10, p.cap_step % 10) } else { String::new() })),
                         ipc::MECH_RUNTIME_PM => o.runtime_pm.map_or(String::from("?"), |b| String::from(if b { "on" } else { "off" })),
-                        ipc::MECH_DISPLAY => o.display_idle_ms.map_or(String::from("?"), |d| format!("{}{}", secs(d as u64), if o.display_blanked == Some(true) { ", blanked now" } else { "" })),
+                        ipc::MECH_DISPLAY => o.display_idle_ms.map_or(String::from("?"), |d| format!("{}{}", secs(d as u64), if o.display_blanked == Some(true) { ", blanked now" } else { "" })
+                            + if o.display_sparing == Some(true) { ", drawn sparingly" } else { "" }),
                         ipc::MECH_THERMAL_SHUTDOWN => String::from(if o.shutdown_armed == Some(true) { "armed" } else { "not armed" }),
                         _ => String::from("?"),
                     };

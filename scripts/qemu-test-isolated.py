@@ -4586,7 +4586,16 @@ def acpi_events_smoke():
         require(r"powerd: policy power-saver on battery, thermal hot, CPU cap 63%", 0, 10)
         require(r"\[ ok \] power: provider kernel-cpu applied generation \d+: applications may use 62% of the CPU \(3 of 8 ticks withheld\)", 0, 10)
         if re.search(r"acpid: action ", log()): failures.append("acpi: acpid still makes decisions (action lines)")
+        # On battery the desktop saves power as well, for as long as powerd says so (it is also hot, which comes before the mode).
+        require(r"mechanism  display +applied by kernel-display: 600 s, drawn sparingly", 0, 10)
+        require(r"power: to save it, nothing moves by itself", 0, 10)
         q.run("become admin 0000", r"admin")
+        n = q.mark(); q.run("pmset batterymode 1", r"out: [^\n]*batterymode = 1")
+        q.run("power inject thermal 1 30 85 100", r"out: [^\n]*injected Thermal")
+        require(r"\[ ok \] power: provider kernel-display applied generation \d+: blank after 600 s\n", n, 40)
+        require(r"power: things may move again", n, 10)
+        n = q.mark(); q.run("power inject clear", r"out: [^\n]*injected readings cleared"); q.run("pmset batterymode 2", r"out: [^\n]*batterymode = 2")
+        require(r"\[ ok \] power: provider kernel-display applied generation \d+: blank after 600 s; the desktop draws sparingly", n, 40)
         # powerd roadmap: telemetry drives the policy end to end. A low battery (injected, flagged as such) gives
         # one warning; a zone reaching its critical point arms the thermal emergency, and cooling calls it off.
         n = q.mark(); q.run("power inject battery 0 15", r"out: [^\n]*injected Battery")

@@ -221,7 +221,7 @@ impl Desktop {
         self.shelf.starting.retain(|s| faces.get(s.0 as usize).is_none_or(|f| f.name != prog));
         if self.shelf.starting.len() != n { self.dirty_shelf(); }
     }
-    fn lights_move(&self) -> bool { self.fx.animations && !self.access.reduce_motion }
+    fn lights_move(&self) -> bool { self.fx.animations && !self.access.reduce_motion && !self.motion.sparing }
     /// How bright the light under it is; 0: it does not start.
     pub(super) fn shelf_light(&self, it: ShelfItem) -> u8 {
         let ShelfItem::Program(k) = it else { return 0 };

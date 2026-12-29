@@ -4,7 +4,7 @@
 //! - provider 1 `kernel-cpu`: the CPU performance cap for applications (scheduler ticks withheld, in steps
 //!   of 12.5%; the step is rounded so the cap is never exceeded) and the thermal shutdown safety net;
 //! - provider 2 `kernel-devices`: runtime power management of idle devices (PCI D3hot);
-//! - provider 3 `kernel-display`: the display idle timeout (blanking).
+//! - provider 3 `kernel-display`: the display idle timeout (blanking), and whether the desktop draws sparingly.
 //! No provider controls fans: fan speed needs the embedded controller, which nothing here drives, so fan
 //! control is reported unsupported (firmware-managed) rather than pretended.
 //!
@@ -67,6 +67,13 @@ static STATE: crate::klock::Mutex<State> = crate::klock::Mutex::new(State {
 static DISPLAY_TIMEOUT_MS: AtomicU64 = AtomicU64::new(0);
 static BLANKED: AtomicBool = AtomicBool::new(false);
 static BLANKS: AtomicU64 = AtomicU64::new(0);
+static SPARING: AtomicBool = AtomicBool::new(false);
+/// The desktop saves power: it is told (`Machine::saver`), and gets fewer frames in a second.
+pub fn sparing() -> bool { SPARING.load(Ordering::Relaxed) }
+fn set_sparing(on: bool) {
+    SPARING.store(on, Ordering::Relaxed);
+    crate::video::pace::spare(on);
+}
 
 /// CPU cap to scheduler steps withheld (rounded up, so the cap is never exceeded), and back.
 pub fn cap_to_steps(cap: u8) -> u32 {
@@ -121,6 +128,7 @@ pub fn apply(provider: u32, generation: u64, mech: u64, req: &Observed) -> Ack {
                 let back = DISPLAY_TIMEOUT_MS.load(Ordering::Relaxed);
                 a.observed.display_idle_ms = Some(back as u32);
                 a.observed.display_blanked = Some(BLANKED.load(Ordering::Relaxed));
+                if let Some(on) = req.display_sparing { set_sparing(on); a.observed.display_sparing = Some(sparing()); }
                 if back == ms as u64 { a.applied |= wire::MECH_DISPLAY; } else { a.failed |= wire::MECH_DISPLAY; }
             }
             None => a.failed |= wire::MECH_DISPLAY,
@@ -168,6 +176,7 @@ fn fallback_apply(st: &mut State, sum: &Summary, now: u64) -> Option<String> {
         crate::proc::set_throttle(steps);
         crate::runtime_pm::set_enabled(d.runtime_device_pm);
         DISPLAY_TIMEOUT_MS.store(d.display_idle_ms, Ordering::Relaxed);
+        set_sparing(d.mode == policy::PowerMode::PowerSaver);
         crate::serial::write_line(&format!("[ ok ] power: fallback policy (no powerd): {} {}, applications capped at {}% ({} of {} ticks withheld)",
             d.mode.name(), d.thermal.name(), steps_to_cap(steps), steps, crate::proc::THROTTLE_STEPS));
     }
@@ -254,8 +263,9 @@ pub fn report() -> Vec<String> {
     v.push(format!("  cpu      applications may use {}% of the CPU ({} of {} ticks withheld; system servers, real-time tasks and the kernel are never limited)",
         steps_to_cap(steps), steps, crate::proc::THROTTLE_STEPS));
     let t = DISPLAY_TIMEOUT_MS.load(Ordering::Relaxed);
-    v.push(format!("  display  {}; idle timeout {}; blanked {} time(s) since boot",
-        if BLANKED.load(Ordering::Relaxed) { "blanked" } else { "on" }, if t == 0 { String::from("never") } else { format!("{} s", t / 1000) }, BLANKS.load(Ordering::Relaxed)));
+    v.push(format!("  display  {}; idle timeout {}; blanked {} time(s) since boot{}",
+        if BLANKED.load(Ordering::Relaxed) { "blanked" } else { "on" }, if t == 0 { String::from("never") } else { format!("{} s", t / 1000) }, BLANKS.load(Ordering::Relaxed),
+        if sparing() { "; the desktop draws sparingly" } else { "" }));
     v.push(format!("  devices  runtime power management {}", if crate::runtime_pm::enabled() { "on" } else { "off" }));
     v.push(String::from("  fans     firmware-managed: no fan control provider (it needs the embedded controller); speed reported where the firmware gives it"));
     v.push(format!("  safety   thermal shutdown net {}; {} provider request(s), {} refused{}", if st.armed { "armed by powerd" } else { "on (kernel default)" },

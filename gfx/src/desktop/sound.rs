@@ -38,6 +38,10 @@ impl Desktop {
             self.show_sound();
         }
         self.set_typing(m.keys, m.caps);
+        if m.saver != self.motion.sparing {
+            self.trace.push(String::from(if m.saver { "power: to save it, nothing moves by itself" } else { "power: things may move again" }));
+            self.motion.sparing = m.saver;
+        }
         if m.battery != self.battery {
             self.trace.push(match m.battery { Some((n, c)) => format!("bar: battery {}%{}", n, if c { ", charging" } else { "" }), None => String::from("bar: no battery") });
             self.battery = m.battery;

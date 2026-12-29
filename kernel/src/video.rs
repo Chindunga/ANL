@@ -101,7 +101,7 @@ pub mod stats {
 /// for sooner waits for the next one, and the changes made meanwhile go out together in it (the compositor
 /// keeps adding to the damage until it renders). The pointer and video pictures are not held back.
 pub mod pace {
-    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
     /// One refresh, in microseconds: 60 Hz unless the monitor says something else (`follow`).
     pub static PERIOD_US: AtomicU64 = AtomicU64::new(PERIOD);
     const PERIOD: u64 = 16_667;
@@ -110,6 +110,10 @@ pub mod pace {
     const SLACK_US: u64 = 4_000;
     /// More frames than this in a second are not worth drawing; a faster monitor gets one for every second or third picture it shows.
     const FASTEST_MHZ: u32 = 120_000;
+    /// And to save power.
+    const SPARING_MHZ: u32 = 75_000;
+    static MONITOR_MHZ: AtomicU32 = AtomicU32::new(0);
+    static MOST_MHZ: AtomicU32 = AtomicU32::new(FASTEST_MHZ);
     static LAST: AtomicU64 = AtomicU64::new(0);
     static HELD_SINCE: AtomicU64 = AtomicU64::new(0);
     /// Frames presented; requests that waited for the next refresh (and were merged into it); frames that
@@ -127,8 +131,12 @@ pub mod pace {
         }
     }
     /// The monitor shows so many pictures in a second, in thousandths (0: not known).
-    pub fn follow(mhz: u32) {
-        let each = if (10_000..=1_000_000).contains(&mhz) { mhz / mhz.div_ceil(FASTEST_MHZ) } else { 0 };
+    pub fn follow(mhz: u32) { MONITOR_MHZ.store(mhz, Relaxed); set(); }
+    /// To save power, or not any more.
+    pub fn spare(on: bool) { MOST_MHZ.store(if on { SPARING_MHZ } else { FASTEST_MHZ }, Relaxed); set(); }
+    fn set() {
+        let mhz = MONITOR_MHZ.load(Relaxed);
+        let each = if (10_000..=1_000_000).contains(&mhz) { mhz / mhz.div_ceil(MOST_MHZ.load(Relaxed)) } else { 0 };
         PERIOD_US.store(1_000_000_000u64.checked_div(each as u64).unwrap_or(PERIOD), Relaxed);
     }
     /// May a frame be presented now? If not, the request is counted as held.

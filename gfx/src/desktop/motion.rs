@@ -4,7 +4,7 @@
 //! presses at once.
 //!
 //! There is one at a time, and it goes by the clock, so a slow frame shortens the way and never the wait. It is for computers
-//! that draw the desktop fast enough (`Pace`); `theme effects windows on|off` says it for good.
+//! that draw the desktop fast enough (`Pace`) and need not save power; `theme effects windows on|off` says it for good.
 
 use super::*;
 use crate::agx::{resources::{ImageHandle, ImagePool}, scene::{self, Layer, LayerId}, Capabilities, SoftwareQueue};
@@ -41,11 +41,11 @@ struct Run {
     frames: u32,
 }
 
-pub(super) struct Motion { pool: ImagePool, queue: SoftwareQueue, scene: scene::Scene, run: Option<Run>, pace: Pace, pub(super) held: bool }
+pub(super) struct Motion { pool: ImagePool, queue: SoftwareQueue, scene: scene::Scene, run: Option<Run>, pace: Pace, pub(super) held: bool, /** The computer saves power. */ pub(super) sparing: bool }
 
 impl Motion {
     pub(super) fn new(w: usize, h: usize) -> Motion {
-        Motion { pool: ImagePool::new(Capabilities::software(ROOM), ROOM), queue: SoftwareQueue::default(), scene: scene::Scene::new(w as u32, h as u32), run: None, pace: Pace::default(), held: false }
+        Motion { pool: ImagePool::new(Capabilities::software(ROOM), ROOM), queue: SoftwareQueue::default(), scene: scene::Scene::new(w as u32, h as u32), run: None, pace: Pace::default(), held: false, sparing: false }
     }
     pub(super) fn on(&self) -> bool { self.run.is_some() }
     /// The window that is not among the others for now, though it is open.
@@ -98,7 +98,7 @@ pub(super) fn layer_of(win: &Win) -> Option<WinLayer<'_>> {
 impl Desktop {
     /// Whether a window would move now.
     pub(super) fn moves_windows(&self) -> bool {
-        self.fx.animations && !self.access.reduce_motion && self.fx.windows.unwrap_or(!self.motion.held && self.motion.pace.quick())
+        self.fx.animations && !self.access.reduce_motion && self.fx.windows.unwrap_or(!self.motion.held && !self.motion.sparing && self.motion.pace.quick())
             && self.comp.fold.is_none() && self.zoom <= 1 && self.locked.is_none()
     }
     /// Test images: windows move only when they are told to, however fast the computer is.
