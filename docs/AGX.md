@@ -458,10 +458,11 @@ fresh GPT/FAT32 test images via `make_nvme_fixture`.
 - **GPU transport:** the existing ring-3 virtio-gpu virgl backend now requests
   and verifies completion fences for 3D submits and transfers (also the 2D
   upload feeding the 3D path). It checks used-ring advancement, descriptor
-  identity, response size and echoed fence before consuming replies. Invalid
-  or timed-out chains fail the driver instead of reusing in-flight DMA
-  memory; the kernel driver lifecycle handles recovery. Bounds protect the
-  one-page command stream. A QEMU assertion checks that actual completion
+  identity, response size and echoed fence before consuming replies. After an
+  invalid or timed-out chain nothing more is sent until the device has been
+  reset, so in-flight DMA memory is never reused; the driver then goes on
+  without 3D (since 2026-12-29, [GRAPHICS.md](GRAPHICS.md), stage 5). Bounds
+  protect the one-page command stream. A QEMU assertion checks that actual completion
   fences were verified. The driver probes at most 64 capset-info entries;
   Venus, resource blobs and context-init are discovery only, not enabled.
   Mirrored hotplug outputs select the composed resource when GPU composition
@@ -685,3 +686,42 @@ and the fuzz target `spirv` change words of these shaders and run what still pas
   checks, and each program's own memory and time (see "Next implementation gates").
 - Mip levels and derivatives, multisampling, several colour targets, stencil, indirect draws.
 - Speed. The interpreter is for comparing and for small pictures; the desktop's own drawing does not go through it.
+
+## A Vulkan device behind messages (Venus) · 2026-12-29
+
+`gfx/src/agx/venus.rs` is the first part of AGX that makes a real Vulkan device work. It is meant for virtual machines, whose
+host offers its GPU through virtio-gpu, and it needs no Vulkan loader or driver in AuroraOS: each Vulkan call is written into
+a stream, and the host makes it. The format is Venus (the one Mesa's `venus` driver and virglrenderer share). AuroraOS has an
+encoder of its own; from virglrenderer's sources (MIT) only the layout of the words was learned.
+
+| File | What it does |
+| --- | --- |
+| `venus/wire.rs` | Words of a stream, with a limit; what does not fit is never sent in part. Reads answers, trusting none of them. |
+| `venus/call.rs` | The 41 calls AGX makes. Nothing else can be written, and objects have types. |
+| `venus/device.rs` | `Device`: chooses an adapter, shares buffers with it, builds compute pipelines, runs them and waits. How messages travel is a `Host`'s business. |
+| `venus/proof.rs` | A shader with loops, branches, switches and functions, done by the device and by the interpreter; both must leave the same bits. |
+
+What holds:
+
+- Only a shader that passed AGX's own checks (Profile 1) goes to a device, and `robustBufferAccess` is on: one that reads past
+  its buffer gets nothing of anybody else's.
+- Memory, objects and the length of a message are limited for each `Device`. New buffers are cleared before anybody sees them.
+- Everything a caller holds is counted; the device lets go of it when nobody holds it any more, never while work runs.
+- An answer that is missing, garbled or says `VK_ERROR_DEVICE_LOST` makes the device *lost*: every call after that returns
+  `Lost` at once and nothing more is sent. The caller opens a new one or goes on with the software queue.
+- The end of the calls is seen in shared memory (a last call whose answer is the mark), without a fence. Only finished GPU
+  work is waited for with a fence of the queue's own timeline.
+
+How it is checked:
+
+- `scripts/test-agx-venus.sh` talks to the real other side, virglrenderer with its render server and lavapipe behind it, with
+  Vulkan's validation and synchronization layers on. The compute jobs of `gfx/tests/shaders/jobs.rs`, plain and optimized,
+  leave what the interpreter leaves; nonsense in the stream loses the device within its time limit. The layers found two
+  faults the results had not shown: a command buffer begun again without a pool that allows it, and buffers that were not
+  declared shareable. The workflow `agx-vulkan.yml` runs it.
+- `gfx/tests/venus.rs` runs without another side. It repeats a recorded conversation (`gfx/tests/venus/talk.bin`, written by
+  the script with `--keep`) and checks every byte sent; then the other side falls silent at each message, and answers are
+  changed or cut short at each word: no panic, no memory beyond the limit, no window left open, and silence after the loss.
+
+Open: textures, images and drawing (the calls for them are not written yet); the way to the host from within AuroraOS (the
+display driver, then a service without privileges that holds the devices); pictures that go to the desktop.

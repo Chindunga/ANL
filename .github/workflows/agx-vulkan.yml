@@ -6,9 +6,10 @@ on:
     paths:
       - 'gfx/src/agx.rs'
       - 'gfx/src/agx/**'
-      - 'gfx/examples/agx_vk_*.rs'
+      - 'gfx/examples/agx_v*.rs'
       - 'gfx/shaders/**'
       - 'gfx/tests/shaders/**'
+      - 'gfx/tests/venus/**'
       - 'tools/agx-vulkan/**'
       - 'scripts/test-agx-*.sh'
       - '.github/workflows/agx-vulkan.yml'
@@ -27,7 +28,7 @@ jobs:
       - name: Install Vulkan and shader tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git build-essential python3 libvulkan-dev mesa-vulkan-drivers glslang-tools spirv-tools vulkan-tools vulkan-validationlayers
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential python3 libvulkan-dev mesa-vulkan-drivers glslang-tools spirv-tools vulkan-tools vulkan-validationlayers libvirglrenderer1 virgl-server
           mkdir -m 700 "$XDG_RUNTIME_DIR"
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -40,6 +41,7 @@ jobs:
           bash scripts/test-agx-vulkan.sh 1.3 cpu
           bash scripts/test-agx-vulkan.sh 1.4 cpu
           bash scripts/test-agx-shaders.sh
+          bash scripts/test-agx-venus.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:

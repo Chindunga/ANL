@@ -12,6 +12,7 @@ pub mod shader;
 pub mod spirv;
 pub mod surface;
 pub mod triangles;
+pub mod venus;
 pub mod work;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApiVersion(u32);

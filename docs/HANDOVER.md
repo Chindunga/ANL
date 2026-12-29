@@ -26,6 +26,7 @@ The history was merged, never rewritten: please merge too, and do not force-push
 | `14b1ffc` | Media tests (GPT) | The clip with uneven frame times keeps all 18 samples and its 1.15 s with every FFmpeg |
 | `53bfb85` | AGX and Vulkan on the host (GPT) | Indexed draws, `agx::surface`, resize and import, the Vulkan reference renderer, its workflow and the CTS report reader |
 | (the commit with this line) | Icons (claude) | `gfx/src/icons.rs`, `icons/sign.rs`; `cargo run -p aurora-preview signs` writes a sheet of all of them |
+| (this commit and the one before) | Display driver, Vulkan (claude) | GRAPHICS.md, "stage 5": one wait for a frame, going on without 3D. AGX.md, "A Vulkan device behind messages (Venus)" |
 | `655a981` | Shaders and pipelines (claude) | AGX.md, "Shaders and pipelines of a program's own" |
 | `4263c7d` | Terminal (claude) | Lines entered right before the screen is locked start behind the lock; this made `sessions` fail now and then |
 | `99e9bed`, `3fa54d3`, `7199fbc` | Sessions (claude) | See "Sessions at the screen" below |
@@ -54,9 +55,11 @@ How it works is in [KERNEL.md](KERNEL.md), "Sessions at the screen". The QEMU su
   lifetimes per session and release imported images once no scene refers to them.
 - The desktop uses the existing compositor and software fallback. The
   virtio driver in `userland/src/bin/virtio-gpu.rs` submits virgl copy and
-  blend operations, checks DMA completions and exits on bad replies. Its
-  queue helpers are tested independently. Venus discovery does not enable
-  resource blobs, context initialization or Vulkan. The Intel Haswell probe
+  blend operations, one submission and one wait for a frame. After a bad or
+  missing reply it resets the device and goes on, at the second time without
+  3D (`give_up`, `start`; drill: `kselftest gpu-stall`). Its queue helpers
+  are tested independently. It does not enable resource blobs, context
+  initialization or Vulkan yet. The Intel Haswell probe
   is limited to supported diagnostics. No native AMD or Intel rendering was verified.
 - The Linux test in `tools/agx-vulkan/` uses an installed Vulkan ICD.
   GLSL is compiled and validated on the host. The compute shader generates
@@ -69,6 +72,10 @@ How it works is in [KERNEL.md](KERNEL.md), "Sessions at the screen". The QEMU su
   that with the machine's Vulkan device. What is in the subset is in [AGX.md](AGX.md), "Profile 1". Whoever adds an operation
   there adds it to a shader in `gfx/shaders`, so that it is compared, and runs the fuzz target `spirv`. No program can send
   a shader yet; before one can, the submission needs that program's own limits of memory and steps.
+- A real Vulkan device is spoken to in messages: `gfx/src/agx/venus.rs` writes the calls (Venus) and `venus/device.rs` runs
+  compute shaders with them. That works on a Linux host against virglrenderer (`scripts/test-agx-venus.sh`), not in AuroraOS
+  yet: the display driver has to carry the messages, and a service without privileges, `gpud`, is to hold the devices. See
+  [AGX.md](AGX.md), "A Vulkan device behind messages (Venus)".
 - The dock groups windows with known identities across desktops, including
   minimized windows. One to four dots become a numeric count above four.
   Anonymous surfaces remain separate. Inspect `desktop/shelf.rs`, `chrome.rs`,
@@ -150,10 +157,13 @@ Graphics, in the order in which one thing needs the other:
 1. (Viewport, vertex formats, resource binding and pipeline checks are done.)
    Exercise low-memory rollback, full and
    partial redraw equivalence, stale frames, alpha and color conversion.
-2. Define the native device boundary and reviewed API dispatch. Keep GPU
-   grants, quotas, mapping revocation and reset handling per client. Review
-   Mesa/Venus licenses, shared memory and threading requirements before
-   choosing a port. Implement device-loss and queue recovery tests first.
+2. The device boundary for virtual machines is chosen: an encoder of our own for
+   Venus (`gfx/src/agx/venus.rs`), no port of Mesa. Next: the display driver
+   carries the messages (blob resources, a context of its own, descriptors
+   apart from the display's, so that a stalled Vulkan device never holds up
+   the screen), `gpud` holds the devices with limits for each client, a QEMU
+   suite with `venus=on`; then textures, images and drawing calls. Device
+   loss is tested on the host already (`gfx/tests/venus.rs`).
 3. Connect native surfaces to the desktop through a lifecycle-aware IPC
    protocol. Test resizing, rotation, hotplug, suspend and protected screens.
    Preserve fallback when the backend or device is unavailable.
