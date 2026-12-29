@@ -13,6 +13,8 @@ for order, name in [("<", "le"), (">", "be")]:
     with open(f"{sys.argv[1]}/{name}", "wb") as out:
         out.write(struct.pack(order + "I"*len(words), *words))
 PYSPIRV
+for f in gfx/shaders/*.spv; do cp "$f" "$C/spirv/$(basename "$f")"; done
+for i in $(seq 0 19); do { printf "\\x$(printf %02x "$i")"; head -c 60 /dev/urandom; } > "$C/spirv/change$i"; done
 sel() { { printf "\\x$(printf %02x "$1")"; cat "$2"; } > "$3"; }
 # File systems (first byte: 0 scan, 1 FAT12, 2 FAT16, 3 FAT32, 4 exFAT, 5 ext, 6 NTFS, 7 ISO, 8 AuraFS, 9 APFS).
 truncate -s 1M $T/f12; mkfs.fat -F 12 $T/f12 >/dev/null; MTOOLS_SKIP_CHECK=1 mmd -i $T/f12 ::/d; echo hi > $T/hi; MTOOLS_SKIP_CHECK=1 mcopy -i $T/f12 $T/hi ::/d/hi.txt

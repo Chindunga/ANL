@@ -25,6 +25,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 | `e07acf3` | AGX and shell (GPT) | Checked SPIR-V framing, solid triangles, virtio fences and capset discovery, shelf counts, icons, motion |
 | `14b1ffc` | Media tests (GPT) | The clip with uneven frame times keeps all 18 samples and its 1.15 s with every FFmpeg |
 | `53bfb85` | AGX and Vulkan on the host (GPT) | Indexed draws, `agx::surface`, resize and import, the Vulkan reference renderer, its workflow and the CTS report reader |
+| (the commit with this line) | Shaders and pipelines (claude) | AGX.md, "Shaders and pipelines of a program's own" |
+| `4263c7d` | Terminal (claude) | Lines entered right before the screen is locked start behind the lock; this made `sessions` fail now and then |
 | `99e9bed`, `3fa54d3`, `7199fbc` | Sessions (claude) | See "Sessions at the screen" below |
 
 ## Sessions at the screen (finished)
@@ -60,9 +62,12 @@ How it works is in [KERNEL.md](KERNEL.md), "Sessions at the screen". The QEMU su
   an RGBA8 texture, the fragment shader samples it and the vertex shader
   transforms the indexed quad. The renderer checks every pixel against
   AGX at two sizes and sends a readback through the AGX scene compositor.
-  File exchange is for trusted test artifacts only. The shader parser in
-  `spirv.rs` checks framing and metadata only. Keep app-provided shaders
-  away from privileged execution until validation and isolation are complete.
+  File exchange is for trusted test artifacts only.
+- Shaders of a program's own run on the processor: `gfx/src/agx/shader/check.rs` checks a module and turns it into steps,
+  `shader/run.rs` does them, `gfx/src/agx/pipeline.rs` draws and computes with them. `scripts/test-agx-shaders.sh` compares
+  that with the machine's Vulkan device. What is in the subset is in [AGX.md](AGX.md), "Profile 1". Whoever adds an operation
+  there adds it to a shader in `gfx/shaders`, so that it is compared, and runs the fuzz target `spirv`. No program can send
+  a shader yet; before one can, the submission needs that program's own limits of memory and steps.
 - The dock groups windows with known identities across desktops, including
   minimized windows. One to four dots become a numeric count above four.
   Anonymous surfaces remain separate. Inspect `desktop/shelf.rs`, `chrome.rs`,
@@ -94,6 +99,7 @@ python3 scripts/lock-check.py
 python3 -B tools/agx-vulkan/test_cts.py
 bash scripts/test-agx-vulkan.sh 1.3 cpu
 bash scripts/test-agx-vulkan.sh 1.4 cpu
+bash scripts/test-agx-shaders.sh
 ```
 
 See [AGX.md](AGX.md) for adapter selection, dependencies, byte layouts,
@@ -140,8 +146,8 @@ by hand, not in CI.
 
 Graphics, in the order in which one thing needs the other:
 
-1. Finish typed viewport, additional vertex formats, resource binding and
-   pipeline compatibility checks. Exercise low-memory rollback, full and
+1. (Viewport, vertex formats, resource binding and pipeline checks are done.)
+   Exercise low-memory rollback, full and
    partial redraw equivalence, stale frames, alpha and color conversion.
 2. Define the native device boundary and reviewed API dispatch. Keep GPU
    grants, quotas, mapping revocation and reset handling per client. Review

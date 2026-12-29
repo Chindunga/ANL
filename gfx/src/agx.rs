@@ -6,7 +6,9 @@
 //! This module is not a Vulkan implementation or driver.
 pub mod buffers;
 pub mod colors;
+pub mod pipeline;
 pub mod scene;
+pub mod shader;
 pub mod spirv;
 pub mod surface;
 pub mod triangles;
@@ -74,7 +76,7 @@ pub struct Capabilities {
 }
 impl Capabilities {
     pub const fn software(max_image_bytes: usize) -> Self {
-        Self { backend: Backend::Software, max_image_dimension: 16384, max_image_bytes, compute: false, color: colors::ColorCapabilities::SOFTWARE }
+        Self { backend: Backend::Software, max_image_dimension: 16384, max_image_bytes, compute: true, color: colors::ColorCapabilities::SOFTWARE }
     }
     pub fn validate_image(&self, desc: ImageDesc) -> Result<usize, Error> {
         if desc.width > self.max_image_dimension || desc.height > self.max_image_dimension {
@@ -86,7 +88,7 @@ impl Capabilities {
 
 /// A synchronous software queue using the common submission timeline.
 #[derive(Debug, Default)]
-pub struct SoftwareQueue { timeline: sync::Timeline }
+pub struct SoftwareQueue { timeline: sync::Timeline, steps: Option<u64> }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmitError { SerialExhausted, InvalidTarget, InvalidRenderArea, ImageTarget(resources::Error), Buffer(buffers::Error), Timeline(sync::Error),
     /// The pass draws from images: [`SoftwareQueue::submit_screen_pass`], [`SoftwareQueue::submit_image_pass`] and [`work`] have them.
@@ -107,6 +109,9 @@ fn validate_target(target: &crate::Canvas) -> Result<(), SubmitError> {
 impl SoftwareQueue {
     pub fn completed(&self) -> u64 { self.timeline.completed() }
     pub fn submitted(&self) -> u64 { self.timeline.submitted() }
+    /// How many steps the shaders of one submission may take together; [`pipeline::STEPS`] if nothing was said.
+    pub fn limit_steps(&mut self, steps: u64) { self.steps = Some(steps); }
+    fn steps_left(&self) -> u64 { self.steps.unwrap_or(pipeline::STEPS) }
     /// Runs `work`, which was checked already, as the next submission.
     fn run(&mut self, work: impl FnOnce()) -> Result<u64, SubmitError> {
         let serial = self.timeline.reserve().map_err(|_| SubmitError::SerialExhausted)?;
@@ -292,7 +297,7 @@ mod queue_tests {
     fn capabilities_reject_oversized_images() {
         let caps = Capabilities::software(usize::MAX);
         assert_eq!(caps.validate_image(ImageDesc::new(16385, 1, Format::Rgba8)), Err(Error::InvalidExtent));
-        assert!(!caps.compute);
+        assert!(caps.compute);
     }
 }
 
@@ -480,6 +485,13 @@ pub mod render {
     ];
 
     /// Linear light in eight bits for each number of sRGB, and back.
+    /// The light, from 0 to 1, that a number of an sRGB image stands for; and the number nearest to a light.
+    pub(super) fn light(v: u8) -> f32 { f32::from(SRGB_TO_LINEAR[v as usize]) / 65535.0 }
+    pub(super) fn encode(light: f32) -> u8 {
+        let l = light.max(0.0).min(1.0);
+        let v = if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * libm::powf(l, 1.0 / 2.4) - 0.055 };
+        (v * 255.0 + 0.5) as u8
+    }
     pub(super) const SRGB_TO_LINEAR8: [u8; 256] = {
         let (mut table, mut i) = ([0u8; 256], 0);
         while i < 256 { table[i] = ((SRGB_TO_LINEAR[i] as u32 * 255 + 32767) / 65535) as u8; i += 1; }
@@ -1033,7 +1045,11 @@ pub mod render {
                 let mut next = || { n ^= n << 13; n ^= n >> 17; n ^= n << 5; n };
                 for k in 0..200_000 {
                     let mut four = [[0; 4]; 4];
-                    for p in &mut four { *p = next().to_le_bytes(); if k % 2 == 0 || next() % 4 == 0 { p[3] = 255; } if next() % 9 == 0 { p[3] = 0; } }
+                    for p in &mut four {
+                        *p = next().to_le_bytes();
+                        if k % 2 == 0 || next() % 4 == 0 { p[3] = 255; }
+                        if next() % 9 == 0 { p[3] = 0; }
+                    }
                     let at = |v: u32| match v % 5 { 0 => 0, 1 => 65535, _ => u64::from(v >> 16) };
                     let (fx, fy) = (at(next()), at(next()));
                     assert_eq!(mixed((&four[..2], &four[2..], fy), (0, 1, fx), space), plain::mix(four, fx, fy, space), "{four:?} {fx} {fy} {space:?}");
@@ -1464,6 +1480,9 @@ pub mod resources {
             let image = self.image(h)?;
             Ok((image.desc, &image.bytes))
         }
+        /// The bytes of an image, whatever its state.
+        pub(super) fn raw(&self, h: ImageHandle) -> Option<&[u8]> { Some(&self.image(h).ok()?.bytes) }
+        pub(super) fn raw_mut(&mut self, h: ImageHandle) -> Option<&mut [u8]> { Some(&mut self.image_mut(h).ok()?.bytes) }
         /// An image to read from, and another one to draw on.
         pub(super) fn pair(&self, source: ImageHandle, target: ImageHandle) -> Result<(ImageDesc, ImageDesc), Error> {
             let states = (self.image(source)?.state, self.image(target)?.state);
@@ -1510,10 +1529,11 @@ pub mod resources {
             })
         }
 
-        /// Software pool images cannot be presented or used for compute.
+        /// Software pool images cannot be presented.
         pub fn barrier(&mut self, h: ImageHandle, barrier: ImageBarrier) -> Result<(), Error> {
+            let compute = self.caps.compute;
             let image = self.image_mut(h)?;
-            image.state = barrier.validate(image.state, false, false).map_err(Error::State)?;
+            image.state = barrier.validate(image.state, compute, false).map_err(Error::State)?;
             Ok(())
         }
         pub fn bytes(&self, h: ImageHandle) -> Result<&[u8], Error> {

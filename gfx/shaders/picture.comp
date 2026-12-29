@@ -1,0 +1,17 @@
+#version 450
+// Pictures: pixels by their place, a sampler, and an image that is written.
+layout(local_size_x = 4, local_size_y = 4) in;
+layout(set = 0, binding = 0) uniform sampler2D soft;
+layout(set = 0, binding = 1) uniform texture2D plain;
+layout(set = 0, binding = 2) uniform sampler near;
+layout(set = 0, binding = 3, rgba8) uniform image2D to;
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy), size = imageSize(to);
+    if (any(greaterThanEqual(at, size))) return;
+    vec2 uv = (vec2(at) + 0.5) / vec2(size);
+    vec4 c;
+    if (at.y < size.y / 3) c = textureLod(soft, uv * 3.0 - 1.0, 0.0);
+    else if (at.y < 2 * size.y / 3) c = texelFetch(sampler2D(plain, near), at % textureSize(sampler2D(plain, near), 0), 0).bgra;
+    else c = textureLod(sampler2D(plain, near), uv * 2.5 - 0.7, 0.0) * 0.5 + imageLoad(to, at) * 0.5;
+    imageStore(to, at, c);
+}

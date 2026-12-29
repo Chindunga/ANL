@@ -1,0 +1,23 @@
+#version 450
+// The same for whole numbers and bits.
+layout(local_size_x = 8) in;
+layout(std430, set = 0, binding = 0) readonly buffer In { uvec4 v[]; } i;
+layout(std430, set = 0, binding = 1) writeonly buffer Out { uvec4 v[]; } o;
+void main() {
+    uint n = gl_GlobalInvocationID.x;
+    uvec4 a = i.v[2 * n], b = i.v[2 * n + 1];
+    ivec4 s = ivec4(a), t = ivec4(b);
+    uvec4 d = (b >> 7) | 1u;
+    uint k = n * 32;
+    o.v[k++] = a + b; o.v[k++] = a - b; o.v[k++] = a * b; o.v[k++] = a / d;
+    o.v[k++] = a % d; o.v[k++] = uvec4(s / ivec4(d)); o.v[k++] = uvec4(-s); o.v[k++] = a & b;
+    o.v[k++] = a | b; o.v[k++] = a ^ b; o.v[k++] = ~a; o.v[k++] = a << (b & 31u);
+    o.v[k++] = a >> (b & 31u); o.v[k++] = uvec4(s >> (t & 31)); o.v[k++] = min(a, b); o.v[k++] = max(a, b);
+    o.v[k++] = uvec4(min(s, t)); o.v[k++] = uvec4(max(s, t)); o.v[k++] = uvec4(clamp(s, -1000, 1000)); o.v[k++] = uvec4(abs(s >> 1));
+    o.v[k++] = uvec4(sign(s)); o.v[k++] = uvec4(bitCount(a)); o.v[k++] = uvec4(findLSB(a)); o.v[k++] = uvec4(findMSB(a));
+    o.v[k++] = uvec4(findMSB(s)); o.v[k++] = bitfieldReverse(a); o.v[k++] = bitfieldExtract(a, 3, 11); o.v[k++] = uvec4(bitfieldExtract(s, 5, 9));
+    o.v[k++] = bitfieldInsert(a, b, 4, 13);
+    o.v[k++] = uvec4(lessThan(a, b)) + 2u * uvec4(lessThan(s, t)) + 4u * uvec4(equal(a, b)) + 8u * uvec4(greaterThanEqual(s, t));
+    o.v[k++] = uvec4(vec4(a) / 65536.0) ^ uvec4(ivec4(vec4(s) / 65536.0));
+    o.v[k++] = uvec4(packUnorm4x8(vec4(a) / 4294967295.0), floatBitsToUint(float(s.x)), any(greaterThan(a, b)) ? 1u : 0u, all(notEqual(a, b)) ? 1u : 0u);
+}

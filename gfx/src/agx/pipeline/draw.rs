@@ -1,0 +1,310 @@
+//! Triangles with shaders: corners through the vertex shader, what of a triangle is in sight, its pixels, and the fragment
+//! shader for each of them.
+use super::{super::{colors::{Alpha, Encoding}, render::{encode, light}, shader::{run::{Machine, Stop}, Blend}, Format, ImageDesc, SubmitError}, world::{byte, some, Eye, Resources}, *};
+
+/// Most words from corner to pixel.
+const WORDS: usize = 4 * super::super::shader::MAX_LOCATIONS as usize;
+/// How far outside the viewport, in its halves, triangles are cut off: beyond that a corner's place could not be told exactly.
+const GUARD: f32 = 16.0;
+/// A pixel has so many places for a corner in each direction.
+const PARTS: i64 = 256;
+/// Corners kept for the next triangle that has them, too.
+const KEPT: usize = 32;
+
+#[derive(Clone, Copy)]
+struct Corner { at: [f32; 4], words: [u32; WORDS] }
+/// A corner on the image: place in [`PARTS`] of a pixel, depth, and 1 / w.
+#[derive(Clone, Copy)]
+struct Point { x: i64, y: i64, z: f32, w: f32 }
+
+pub(super) struct Canvas { area: (usize, usize, usize, usize), desc: ImageDesc, pixels: Vec<u8>, depths: Option<Vec<f32>> }
+
+/// What stays the same for all triangles of a draw.
+struct Job<'d> { draw: &'d Draw, bounds: (usize, usize, usize, usize), n: usize, late: bool }
+
+impl Canvas {
+    pub fn new(pass: &Pass, images: &ImagePool, target: ImageHandle, depth: Option<&DepthImage>) -> Result<Self, RunError> {
+        let refused = |e| RunError::Submit { draw: 0, error: SubmitError::ImageTarget(e) };
+        let desc = images.attachment(target).map_err(refused)?;
+        let from = images.raw(target).ok_or(RunError::Allocation)?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(from.len()).map_err(|_| RunError::Allocation)?;
+        pixels.extend_from_slice(from);
+        let mut depths = None;
+        if let Some(d) = depth {
+            let mut v = Vec::new();
+            v.try_reserve_exact(d.values.len()).map_err(|_| RunError::Allocation)?;
+            v.extend_from_slice(&d.values);
+            depths = Some(v);
+        }
+        let mut c = Self { area: pass.area.bounds(), desc, pixels, depths };
+        let (l, t, r, b) = c.area;
+        let w = desc.width as usize;
+        if let Load::Clear(v) = pass.color {
+            let p = c.bytes(v, pass.space);
+            for y in t..b { c.pixels[(y * w + l) * 4..(y * w + r) * 4].as_chunks_mut().0.fill(p); }
+        }
+        if let (Load::Clear(z), Some(d)) = (pass.depth, &mut c.depths) { for y in t..b { d[y * w + l..y * w + r].fill(z); } }
+        Ok(c)
+    }
+    pub fn done(self) -> (Vec<u8>, Option<Vec<f32>>) { (self.pixels, self.depths) }
+
+    /// A colour as this image has it.
+    fn bytes(&self, v: [f32; 4], space: ColorSpace) -> [u8; 4] {
+        let as_light = space == ColorSpace::Srgb && self.desc.color.encoding == Encoding::Srgb;
+        let c = |v: f32| if as_light { encode(v) } else { byte(v) };
+        let (r, g, b) = (c(v[0]), c(v[1]), c(v[2]));
+        let a = if self.desc.color.alpha == Alpha::Opaque { 255 } else { byte(v[3]) };
+        if self.desc.format == Format::Bgra8 { [b, g, r, a] } else { [r, g, b, a] }
+    }
+
+    pub fn draw(&mut self, d: &Draw, n: usize, world: &mut Resources, images: &ImagePool, buffers: &BufferPool, left: &mut u64) -> Result<(), RunError> {
+        let p = &*d.pipeline;
+        let range = RunError::Range { draw: n };
+        let refused = |e| RunError::Submit { draw: n, error: SubmitError::Buffer(e) };
+        if d.range.is_empty() || d.copies.is_empty() { return Ok(()); }
+        if d.vertex_buffers.iter().map(|b| b.0).chain(d.indices.map(|i| i.0)).any(|b| world.writes(b)) { return Err(RunError::Aliased { draw: n }); }
+        // The indices, and the least and greatest vertex they name.
+        let indices = match d.indices {
+            None => None,
+            Some((h, at, format)) => {
+                let size = if format == IndexFormat::U16 { 2 } else { 4 };
+                let bytes = buffers.with(h, Usage::INDEX).map_err(refused)?;
+                let from = d.range.start as usize * size + at;
+                if !at.is_multiple_of(size) { return Err(range); }
+                Some((bytes.get(from..from + d.range.len() * size).ok_or(range)?, format))
+            }
+        };
+        let index = |k: usize| -> i64 {
+            i64::from(d.base_vertex) + match indices {
+                None => i64::from(d.range.start) + k as i64,
+                Some((b, IndexFormat::U16)) => i64::from(u16::from_le_bytes([b[2 * k], b[2 * k + 1]])),
+                Some((b, IndexFormat::U32)) => i64::from(u32::from_le_bytes([b[4 * k], b[4 * k + 1], b[4 * k + 2], b[4 * k + 3]])),
+            }
+        };
+        let many = d.range.len();
+        let (low, high) = if indices.is_some() { (0..many).map(index).fold((i64::MAX, i64::MIN), |(a, b), i| (a.min(i), b.max(i))) } else { (index(0), index(many - 1)) };
+        if low < 0 || high > i64::from(u32::MAX) { return Err(range); }
+        // Every vertex and copy is in its buffer, whole.
+        let mut sources = Vec::new();
+        for (b, &(h, at)) in p.how.buffers.iter().zip(&d.vertex_buffers) {
+            let bytes = buffers.with(h, Usage::VERTEX).map_err(refused)?.get(at..).filter(|_| at.is_multiple_of(4)).ok_or(range)?;
+            let last = if b.per_copy { u64::from(d.copies.end - 1) } else { high as u64 };
+            let need = b.attributes.iter().filter_map(|a| Some(a.offset + a.format.parts()?.0)).max().unwrap_or(0);
+            if last * u64::from(b.stride) + u64::from(need) > bytes.len() as u64 { return Err(range); }
+            sources.push((bytes, b.stride as usize, b.per_copy));
+        }
+        let (vs, fs) = (&*p.vertex, &*p.fragment);
+        let (mut m, mut pixel) = (Machine::new(vs).ok_or(RunError::Allocation)?, Machine::new(fs).ok_or(RunError::Allocation)?);
+        let mut view = world.view(n, &d.push, 0, images, buffers)?;
+        let mut bounds = self.area;
+        if let Some(s) = d.scissor { let s = s.bounds(); bounds = (bounds.0.max(s.0), bounds.1.max(s.1), bounds.2.min(s.2), bounds.3.min(s.3)); }
+        // What a shader does besides its colour it does for pixels that turn out to be hidden, too.
+        let writes = fs.bindings().iter().any(|b| matches!(b.resource, Resource::Storage { write: true, .. } | Resource::Image { write: true, .. }));
+        let job = Job { draw: d, bounds, n, late: writes || fs.discards || fs.gives(BuiltIn::FragDepth).is_some() };
+        let empty = Corner { at: [0.0; 4], words: [0; WORDS] };
+        for copy in d.copies.clone() {
+            let (mut kept, mut names, mut next) = ([empty; KEPT], [-1i64; KEPT], 0);
+            let mut corner = |k: usize, view: &mut world::View<'_>, left: &mut u64| -> Result<Corner, RunError> {
+                let i = index(k);
+                if let Some(at) = names.iter().position(|&n| n == i) { return Ok(kept[at]); }
+                m.again();
+                for f in &p.fetches {
+                    let (bytes, stride, per_copy) = sources[f.buffer];
+                    let at = if per_copy { copy as usize } else { i as usize } * stride + f.offset as usize;
+                    let v = fetch(&bytes[at..], f.format);
+                    for c in 0..f.port.count as usize { m.regs[f.port.at as usize + c] = v[c]; }
+                }
+                if let Some(r) = vs.takes(BuiltIn::VertexIndex) { m.put(r, [i as u32]); }
+                if let Some(r) = vs.takes(BuiltIn::InstanceIndex) { m.put(r, [copy]); }
+                *left = left.saturating_sub(32);
+                some(&mut m, vs, &mut Eye { view, map: &p.slots[0] }, left).map_err(|fault| RunError::Shader { draw: n, fault })?;
+                let mut c = empty;
+                c.at = m.get_f(p.position);
+                for (w, l) in c.words.iter_mut().zip(&p.links) { *w = m.regs[l.from as usize]; }
+                (kept[next], names[next]) = (c, i);
+                next = (next + 1) % KEPT;
+                Ok(c)
+            };
+            let triangles = if p.how.topology == Topology::Strip { many.saturating_sub(2) } else { many / 3 };
+            for t in 0..triangles {
+                // In a strip every other triangle goes round the other way; its first corner stays the first.
+                let k = if p.how.topology == Topology::Strip { [t, t + 1 + t % 2, t + 2 - t % 2] } else { [3 * t, 3 * t + 1, 3 * t + 2] };
+                let corners = [corner(k[0], &mut view, left)?, corner(k[1], &mut view, left)?, corner(k[2], &mut view, left)?];
+                self.triangle(&job, &corners, &mut view, &mut pixel, left)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Cuts off what is not in front of the viewer, and draws the rest.
+    fn triangle(&mut self, job: &Job<'_>, corners: &[Corner; 3], view: &mut world::View<'_>, m: &mut Machine, left: &mut u64) -> Result<(), RunError> {
+        *left = left.saturating_sub(32);
+        // (Triangles whose pixels are all hidden run no shader that would notice.)
+        if *left == 0 { return Err(RunError::Shader { draw: job.n, fault: Fault::Fuel }); }
+        if corners.iter().any(|c| c.at.iter().any(|v| !v.is_finite())) { return Ok(()); }
+        // How far inside of each side a corner is.
+        const SIDES: [fn([f32; 4]) -> f32; 6] = [|c| c[2], |c| c[3] - c[2], |c| GUARD * c[3] - c[0], |c| GUARD * c[3] + c[0], |c| GUARD * c[3] - c[1], |c| GUARD * c[3] + c[1]];
+        let (mut shape, mut many) = ([corners[0]; 9], 3);
+        shape[..3].copy_from_slice(corners);
+        for side in SIDES {
+            if shape[..many].iter().all(|c| side(c.at) >= 0.0) { continue; }
+            let (from, mut to) = (shape, 0);
+            for k in 0..many {
+                let (a, b) = (&from[k], &from[(k + 1) % many]);
+                let (da, db) = (side(a.at), side(b.at));
+                if da >= 0.0 && to < shape.len() { shape[to] = *a; to += 1; }
+                if (da >= 0.0) != (db >= 0.0) && to < shape.len() {
+                    // From inside to outside, whichever way the side is walked, so that neighbours are cut at the same place.
+                    let (i, o, t) = if da >= 0.0 { (a, b, da / (da - db)) } else { (b, a, db / (db - da)) };
+                    let c = &mut shape[to];
+                    c.at = core::array::from_fn(|v| i.at[v] + (o.at[v] - i.at[v]) * t);
+                    // What is even on the screen and not in space: as far as it is on the screen.
+                    let flat = t * o.at[3] / c.at[3];
+                    for (v, l) in job.draw.pipeline.links.iter().enumerate() {
+                        let (x, y) = (f32::from_bits(i.words[v]), f32::from_bits(o.words[v]));
+                        c.words[v] = (x + (y - x) * if l.blend == Blend::Linear { flat } else { t }).to_bits();
+                    }
+                    to += 1;
+                }
+            }
+            many = to;
+            if many < 3 { return Ok(()); }
+        }
+        let v = &job.draw.viewport;
+        let mut points = [Point { x: 0, y: 0, z: 0.0, w: 0.0 }; 9];
+        for (p, c) in points.iter_mut().zip(&shape[..many]) {
+            if c.at[3] <= 0.0 { return Ok(()); }
+            let w = 1.0 / c.at[3];
+            let place = |c: f32, from: f32, size: f32| libm::rintf((c * w * (size * 0.5) + (from + size * 0.5)) * PARTS as f32) as i64;
+            *p = Point { x: place(c.at[0], v.x, v.width), y: place(c.at[1], v.y, v.height), z: v.near + c.at[2] * w * (v.far - v.near), w };
+        }
+        for k in 1..many - 1 { self.fill(job, [&points[0], &points[k], &points[k + 1]], [&shape[0], &shape[k], &shape[k + 1]], &corners[0], view, m, left)?; }
+        Ok(())
+    }
+
+    /// `first`: the corner that gives what is flat.
+    #[allow(clippy::too_many_arguments)]
+    fn fill(&mut self, job: &Job<'_>, mut p: [&Point; 3], mut c: [&Corner; 3], first: &Corner, view: &mut world::View<'_>, m: &mut Machine, left: &mut u64) -> Result<(), RunError> {
+        let pipe = &*job.draw.pipeline;
+        let area = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[1].y - p[0].y) * (p[2].x - p[0].x);
+        if area == 0 { return Ok(()); }
+        // (y goes down: more than 0 is clockwise.)
+        let front = (area > 0) == (pipe.how.front == Front::Clockwise);
+        if pipe.how.cull == (if front { Cull::Front } else { Cull::Back }) { return Ok(()); }
+        if area < 0 { p.swap(1, 2); c.swap(1, 2); }
+        let whole = area.unsigned_abs() as f64;
+        let (l, t, r, b) = job.bounds;
+        let row = |y: i64| usize::try_from(y.div_euclid(PARTS)).unwrap_or(0);
+        let ys = p.map(|p| p.y);
+        let (top, bottom) = (ys[0].min(ys[1]).min(ys[2]), ys[0].max(ys[1]).max(ys[2]));
+        if bottom < 0 { return Ok(()); }
+        let fs = &*pipe.fragment;
+        let out = fs.outputs().first().copied();
+        for y in t.max(row(top))..b.min(row(bottom) + 1) {
+            let py = y as i64 * PARTS + PARTS / 2;
+            // Where the row is inside all three sides. A pixel's centre on a side is the triangle's if that is a top or left one.
+            let (mut lo, mut hi, mut e, mut step) = (0i64, r as i64 - l as i64, [0i64; 3], [0i64; 3]);
+            for i in 0..3 {
+                let (a, z) = (p[i], p[(i + 1) % 3]);
+                let (dx, dy) = (z.x - a.x, z.y - a.y);
+                e[i] = dx * (py - a.y) - dy * (l as i64 * PARTS + PARTS / 2 - a.x);
+                step[i] = -dy * PARTS;
+                let least = i64::from(!(dy < 0 || dy == 0 && dx > 0));
+                if step[i] > 0 { lo = lo.max(-(e[i] - least).div_euclid(step[i])); }
+                else if step[i] < 0 { hi = hi.min((e[i] - least).div_euclid(-step[i]) + 1); }
+                else if e[i] < least { hi = 0; }
+            }
+            if *left == 0 { return Err(RunError::Shader { draw: job.n, fault: Fault::Fuel }); }
+            for x in lo..hi {
+                *left = left.saturating_sub(8);
+                // How much of each corner: the side across from it says so.
+                let part = |i: usize| ((e[i] + x * step[i]) as f64 / whole) as f32;
+                let k = [part(1), part(2), part(0)];
+                let at = y * self.desc.width as usize + l + x as usize;
+                let mix = |v: [f32; 3]| k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+                let (near, far) = (job.draw.viewport.near.min(job.draw.viewport.far), job.draw.viewport.near.max(job.draw.viewport.far));
+                let mut z = mix(p.map(|p| p.z)).clamp(near, far);
+                if !job.late && !self.nearer(pipe, at, z, true) { continue; }
+                let w = mix(p.map(|p| p.w));
+                m.again();
+                for (v, link) in pipe.links.iter().enumerate() {
+                    let of = c.map(|c| f32::from_bits(c.words[v]));
+                    m.regs[link.to as usize] = match link.blend {
+                        Blend::Flat => first.words[v],
+                        Blend::Linear => mix(of).to_bits(),
+                        Blend::Smooth => (mix([of[0] * p[0].w, of[1] * p[1].w, of[2] * p[2].w]) / w).to_bits(),
+                    };
+                }
+                if let Some(r) = fs.takes(BuiltIn::FragCoord) { m.put_f(r, [(l + x as usize) as f32 + 0.5, y as f32 + 0.5, z, w]); }
+                if let Some(r) = fs.takes(BuiltIn::FrontFacing) { m.put(r, [u32::from(front)]); }
+                let stop = some(m, fs, &mut Eye { view, map: &pipe.slots[1] }, left).map_err(|fault| RunError::Shader { draw: job.n, fault })?;
+                if stop == Stop::Discard { continue; }
+                if let Some(r) = fs.gives(BuiltIn::FragDepth) { z = m.get_f::<1>(r)[0].clamp(near, far); }
+                if job.late && !self.nearer(pipe, at, z, true) { continue; }
+                if let Some(o) = out {
+                    let mut v = [0.0, 0.0, 0.0, 1.0];
+                    for n in 0..o.count as usize { v[o.component as usize + n] = f32::from_bits(m.regs[o.at as usize + n]); }
+                    self.put(pipe, at, v);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a pixel may be drawn at this depth, which stays if so.
+    fn nearer(&mut self, p: &RenderPipeline, at: usize, z: f32, keep: bool) -> bool {
+        let (Some(d), Some(depths)) = (p.how.depth, &mut self.depths) else { return true };
+        let there = depths[at];
+        let yes = match d.compare {
+            Compare::Never => false, Compare::Less => z < there, Compare::Equal => z == there, Compare::LessEqual => z <= there,
+            Compare::Greater => z > there, Compare::NotEqual => z != there, Compare::GreaterEqual => z >= there, Compare::Always => true,
+        };
+        if yes && d.write && keep { depths[at] = z; }
+        yes
+    }
+
+    fn put(&mut self, p: &RenderPipeline, at: usize, v: [f32; 4]) {
+        let (blend, space) = (p.how.blend, p.how.space);
+        // (`max` and `min` make a number of what is none.)
+        let s = v.map(|v| v.max(0.0).min(1.0));
+        let Some(to) = self.pixels.get(at * 4..at * 4 + 4) else { return };
+        let there = if self.desc.format == Format::Bgra8 { [to[2], to[1], to[0], to[3]] } else { [to[0], to[1], to[2], to[3]] };
+        let out = if blend == ColorBlend::Replace { s } else {
+            let as_light = space == ColorSpace::Srgb && self.desc.color.encoding == Encoding::Srgb;
+            let d: [f32; 4] = core::array::from_fn(|i| if as_light && i < 3 { light(there[i]) } else { f32::from(there[i]) / 255.0 });
+            let (mine, theirs) = match blend { ColorBlend::Over => (s[3], 1.0 - s[3]), ColorBlend::Premultiplied => (1.0, 1.0 - s[3]), _ => (1.0, 1.0) };
+            [s[0] * mine + d[0] * theirs, s[1] * mine + d[1] * theirs, s[2] * mine + d[2] * theirs, s[3] + d[3] * theirs]
+        };
+        let new = self.bytes(out, space);
+        if let Some(to) = self.pixels.get_mut(at * 4..at * 4 + 4) { to.copy_from_slice(&new); }
+    }
+}
+
+/// Four numbers of a vertex, as a shader's registers have them; those that are not there are 0, 0, 0, 1.
+fn fetch(b: &[u8], format: VertexFormat) -> [u32; 4] {
+    let word = |i: usize| b.get(4 * i..).and_then(|b| b.first_chunk()).map_or(0, |b| u32::from_le_bytes(*b));
+    let (w, one) = (word(0), 1.0f32.to_bits());
+    let half = |i: u32| (w >> (16 * i)) as u16;
+    let words = |n: u8, last: u32| core::array::from_fn(|i| if i < n as usize { word(i) } else if i == 3 { last } else { 0 });
+    let float = |v: [f32; 4]| v.map(f32::to_bits);
+    match format {
+        VertexFormat::Float(n) => words(n, one),
+        VertexFormat::Int(n) | VertexFormat::Uint(n) => words(n, 1),
+        VertexFormat::Unorm8x4 => float(w.to_le_bytes().map(|v| f32::from(v) / 255.0)),
+        VertexFormat::Snorm8x4 => float(w.to_le_bytes().map(|v| (f32::from(v as i8) / 127.0).max(-1.0))),
+        VertexFormat::Uint8x4 => w.to_le_bytes().map(u32::from),
+        VertexFormat::Unorm16x2 => float([f32::from(half(0)) / 65535.0, f32::from(half(1)) / 65535.0, 0.0, 1.0]),
+        VertexFormat::Snorm16x2 => float([(f32::from(half(0) as i16) / 32767.0).max(-1.0), (f32::from(half(1) as i16) / 32767.0).max(-1.0), 0.0, 1.0]),
+        VertexFormat::Float16x2 => float([half_float(half(0)), half_float(half(1)), 0.0, 1.0]),
+    }
+}
+
+fn half_float(v: u16) -> f32 {
+    let (sign, exp, part) = (u32::from(v >> 15) << 31, u32::from(v >> 10) & 31, u32::from(v) & 1023);
+    match exp {
+        0 => { let m = part as f32 / 16_777_216.0; if sign != 0 { -m } else { m } }
+        31 => f32::from_bits(sign | 0x7F80_0000 | part << 13),
+        _ => f32::from_bits(sign | (exp + 112) << 23 | part << 13),
+    }
+}

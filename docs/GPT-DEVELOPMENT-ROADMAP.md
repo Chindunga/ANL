@@ -38,9 +38,9 @@ physical and independent security validation explicitly recorded.
 - [x] Render areas, preserve/clear, immutable solid fill and alpha blending.
 - [x] CPU color attachments, format-aware blits, scaling, nearest and bilinear
   sampling, opt-in sRGB linear-light texture composition.
-- [ ] (Scissor and its empty regions done, see AGX.md; viewport waits for vertex input.) Add explicit per-draw scissor, viewport and load/store semantics where
+- [x] (Done 2026-12-29, `gfx/src/agx/pipeline.rs`, see AGX.md, "Pipelines, groups and passes".) Add explicit per-draw scissor, viewport and load/store semantics where
   justified; keep damage clips intact and define empty-region behavior.
-- [ ] (Indexed i32x2 vertices and u32 triangle lists now work. Other input formats remain open.) Add buffer resources with usage flags, checked ranges and alignment,
+- [ ] (Done but for mapping: buffers are read and written by copies. Vertex formats and 16 and 32-bit indices are in `gfx/src/agx/pipeline.rs`.) Add buffer resources with usage flags, checked ranges and alignment,
   map/unmap lifetimes, budget enforcement, typed vertex/index descriptions.
 - [ ] Define render/compute/transfer usage, access and ownership model; no
   unsupported capability may be advertised. Avoid public bypasses.
@@ -64,16 +64,16 @@ The Linux Vulkan reference now compiles and validates vertex, fragment and
 compute shaders. A compute-generated texture is sampled by an indexed quad.
 See [AGX.md](AGX.md) for the supported subset and native deployment limits.
 
-- [ ] Define immutable pipeline layouts, bind groups/descriptors, shader stages,
+- [ ] (Done on the software backend but for stencil, see AGX.md, "Pipelines, groups and passes".) Define immutable pipeline layouts, bind groups/descriptors, shader stages,
   push constants, vertex input, rasterization, depth/stencil and blend state.
 - [ ] Integrate pinned Slang compiler in host build tools, emitting SPIR-V;
   verify license, reproducibility, diagnostics and cache keys.
-- [ ] Use reviewed SPIR-V validation/toolchain components; enforce limits,
+- [x] (Done 2026-12-29 for profile 1: `gfx/src/agx/shader/check.rs` checks types, dominance, layouts and limits of all that an entry point reaches; the shaders of the repository also pass `spirv-val`.) Use reviewed SPIR-V validation/toolchain components; enforce limits,
   stage/resource compatibility and feature requirements. Structural checks
   alone do not constitute full shader validation.
-- [ ] Add minimal supported programmable triangle, textured quad and
+- [x] (Done on the software backend, which runs the shaders and agrees with lavapipe: `scripts/test-agx-shaders.sh`.) Add minimal supported programmable triangle, textured quad and
   compute dispatch only on a backend that actually executes them.
-- [ ] Test malformed shaders, invalid bindings, incompatible pipelines,
+- [x] (Host tests `shader_rules`, `pipelines`, `shaders`; fuzz target `spirv`.) Test malformed shaders, invalid bindings, incompatible pipelines,
   resource limits and determinism. Fuzz untrusted input boundaries.
 - [ ] Provide capability negotiation and versioned shader artifacts; keep
   optional features separate from the baseline.

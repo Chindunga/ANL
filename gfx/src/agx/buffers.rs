@@ -25,6 +25,10 @@ impl Usage {
     pub const INSTANCES: Self = Self(4);
     pub const VERTEX: Self = Self(8);
     pub const INDEX: Self = Self(16);
+    /// Read by shaders.
+    pub const UNIFORM: Self = Self(32);
+    /// Read and written by shaders.
+    pub const STORAGE: Self = Self(64);
     pub const fn with(self, other: Self) -> Self { Self(self.0 | other.0) }
     pub const fn has(self, other: Self) -> bool { self.0 & other.0 == other.0 }
 }
@@ -109,6 +113,14 @@ impl BufferPool {
             .and_then(|s| s.buffer.as_ref()).ok_or(Error::InvalidHandle)?;
         Ok(BufferDesc { bytes: bytes.len(), usage: *usage })
     }
+
+    /// All bytes of a buffer made for `usage`; and whatever it was made for.
+    pub(super) fn with(&self, h: BufferHandle, usage: Usage) -> Result<&[u8], Error> {
+        if !self.descriptor(h)?.usage.has(usage) { return Err(Error::Usage); }
+        self.raw(h).ok_or(Error::InvalidHandle)
+    }
+    pub(super) fn raw(&self, h: BufferHandle) -> Option<&[u8]> { self.descriptor(h).ok()?; Some(&self.slots[h.slot].buffer.as_ref()?.1) }
+    pub(super) fn raw_mut(&mut self, h: BufferHandle) -> Option<&mut [u8]> { self.descriptor(h).ok()?; Some(&mut self.slots[h.slot].buffer.as_mut()?.1) }
 
     #[cfg(test)]
     pub(super) fn all(&self) -> Vec<Option<Vec<u8>>> { self.slots.iter().map(|s| s.buffer.as_ref().map(|b| b.1.clone())).collect() }

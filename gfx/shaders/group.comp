@@ -1,0 +1,25 @@
+#version 450
+// A workgroup that works together: shared memory, barriers and atomics.
+layout(local_size_x = 16) in;
+layout(std430, set = 0, binding = 0) readonly buffer In { uint v[]; } i;
+layout(std430, set = 0, binding = 1) buffer Out { uint sum, low, high, bits, times, odd; uint v[]; } o;
+shared uint many[16];
+shared uint top;
+void main() {
+    uint l = gl_LocalInvocationID.x, n = gl_GlobalInvocationID.x;
+    many[l] = i.v[n] & 0xffffu;
+    if (l == 0u) top = 0u;
+    barrier();
+    // Sums up to each place, by doubling.
+    for (uint d = 1u; d < 16u; d <<= 1) {
+        uint add = l >= d ? many[l - d] : 0u;
+        barrier();
+        many[l] += add;
+        barrier();
+    }
+    atomicMax(top, many[l]);
+    barrier();
+    o.v[n] = many[l] + (top << 20);
+    atomicAdd(o.sum, i.v[n]); atomicMin(o.low, i.v[n]); atomicMax(o.high, i.v[n]); atomicXor(o.bits, i.v[n]); atomicAdd(o.times, 1u);
+    if ((i.v[n] & 1u) == 1u) atomicOr(o.odd, 1u << l);
+}

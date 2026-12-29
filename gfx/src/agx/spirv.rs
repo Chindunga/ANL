@@ -42,6 +42,8 @@ pub struct EntryPoint {
     pub stage: Stage,
     pub function_id: u32,
     pub name: String,
+    /// The variables it takes from outside and gives.
+    pub interface: Vec<u32>,
 }
 
 /// An owned framed binary. A caller cannot mutate the words after inspection.
@@ -123,7 +125,10 @@ fn entry_point(operands: &[u32], bound: u32, at: usize) -> Result<EntryPoint, Er
                     return Err(invalid);
                 }
                 let name = String::from_utf8(name).map_err(|_| invalid)?;
-                return Ok(EntryPoint { stage: Stage::from_model(operands[0]), function_id: operands[1], name });
+                let mut interface = Vec::new();
+                interface.try_reserve_exact(operands.len() - i - 3).map_err(|_| Error::Allocation)?;
+                interface.extend_from_slice(&operands[i + 3..]);
+                return Ok(EntryPoint { stage: Stage::from_model(operands[0]), function_id: operands[1], name, interface });
             }
             if name.len() == MAX_ENTRY_NAME { return Err(invalid); }
             name.push(b);
@@ -154,6 +159,7 @@ mod tests {
             assert_eq!(m.version(), (1, 6));
             assert_eq!(m.id_bound(), 9);
             assert_eq!(m.entry(Stage::Vertex, "main").unwrap().function_id, 1);
+            assert_eq!(m.entry(Stage::Vertex, "main").unwrap().interface, [2]);
             assert_eq!(m.entry(Stage::Fragment, "lum").unwrap().function_id, 3);
             assert!(m.entry(Stage::Compute, "main").is_none());
         }

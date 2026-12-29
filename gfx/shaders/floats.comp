@@ -1,0 +1,21 @@
+#version 450
+// One result after the other for four numbers of the input: arithmetic and the functions of GLSL.
+layout(local_size_x = 8) in;
+layout(std430, set = 0, binding = 0) readonly buffer In { vec4 v[]; } i;
+layout(std430, set = 0, binding = 1) writeonly buffer Out { vec4 v[]; } o;
+void main() {
+    uint n = gl_GlobalInvocationID.x;
+    vec4 a = i.v[2 * n], b = i.v[2 * n + 1];
+    vec4 p = abs(a) + 0.001;
+    uint k = n * 32;
+    o.v[k++] = a + b; o.v[k++] = a - b; o.v[k++] = a * b; o.v[k++] = a / (abs(b) + 0.5);
+    o.v[k++] = mod(a, abs(b) + 0.5); o.v[k++] = floor(a); o.v[k++] = ceil(a); o.v[k++] = fract(a);
+    o.v[k++] = trunc(a); o.v[k++] = roundEven(a); o.v[k++] = sign(a); o.v[k++] = min(a, b);
+    o.v[k++] = max(a, b); o.v[k++] = clamp(a, -1.0, 1.0); o.v[k++] = mix(a, b, 0.25); o.v[k++] = step(a, b);
+    o.v[k++] = smoothstep(-2.0, 3.0, a); o.v[k++] = sqrt(p); o.v[k++] = inversesqrt(p); o.v[k++] = exp2(clamp(a, -8.0, 8.0));
+    o.v[k++] = log2(p); o.v[k++] = pow(p, clamp(b, -2.0, 2.0)); o.v[k++] = sin(a); o.v[k++] = cos(a);
+    o.v[k++] = atan(a, p); o.v[k++] = vec4(dot(a, b), length(a), distance(a, b), dot(a.xy, b.zw));
+    o.v[k++] = normalize(a + 0.01); o.v[k++] = vec4(cross(a.xyz, b.xyz), 1.0); o.v[k++] = reflect(a, normalize(b + 0.01));
+    o.v[k++] = refract(normalize(a + 0.01), normalize(b + 0.01), 0.7); o.v[k++] = faceforward(a, b, a);
+    o.v[k++] = vec4(isnan(a.x) ? 1.0 : 0.0, isinf(a.y) ? 1.0 : 0.0, ldexp(a.z, 3), fma(a.w, b.w, a.x));
+}

@@ -1,0 +1,39 @@
+#version 450
+// Loops, branches, switches and functions, with what they leave to each other.
+layout(local_size_x = 4, local_size_y = 2) in;
+layout(std430, set = 0, binding = 0) readonly buffer In { uint v[]; } i;
+layout(std430, set = 0, binding = 1) buffer Out { uint v[]; } o;
+layout(push_constant) uniform Push { uint rounds; int bias; } push;
+uint hash(uint x) { x ^= x >> 16; x *= 0x45d9f3bu; x ^= x >> 16; return x; }
+void swap2(inout uint a, inout uint b) { uint t = a; a = b; b = t; }
+uint collatz(uint n) {
+    uint steps = 0;
+    while (n != 1u && steps < 200u) { if ((n & 1u) == 0u) n >>= 1; else n = 3u * n + 1u; steps++; }
+    return steps;
+}
+int pick(uint x) {
+    switch (x % 7u) {
+        case 0u: return 5;
+        case 1u: case 2u: x += 9u;
+        case 3u: x *= 2u; break;
+        case 5u: for (int k = 0; k < 5; k++) { if (k == int(x & 7u)) return -k; x += uint(k); } break;
+        default: x = 77u;
+    }
+    return int(x & 1023u) + push.bias;
+}
+void main() {
+    uint n = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x + gl_GlobalInvocationID.x;
+    uint a = i.v[n], b = hash(a), few[8];
+    for (int k = 0; k < 8; k++) few[k] = hash(a + uint(k) * 77u);
+    // A sort with numbers for places that are only known now.
+    for (int k = 1; k < 8; k++) for (int j = k; j > 0 && few[j - 1] > few[j]; j--) swap2(few[j - 1], few[j]);
+    for (uint r = 0u; r < push.rounds; r++) {
+        if ((b & 3u) == 0u) continue;
+        swap2(a, b);
+        a = hash(a + r);
+        if (a % 61u == 7u) break;
+    }
+    uint k = n * 8u;
+    o.v[k] = a; o.v[k + 1u] = b; o.v[k + 2u] = collatz((i.v[n] & 1023u) + 1u); o.v[k + 3u] = uint(pick(i.v[n]));
+    o.v[k + 4u] = few[0]; o.v[k + 5u] = few[7]; o.v[k + 6u] = few[i.v[n] & 7u]; o.v[k + 7u] = o.v[k + 7u] + gl_LocalInvocationIndex;
+}

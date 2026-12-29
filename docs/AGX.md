@@ -617,3 +617,71 @@ The Linux loader, host shader tools, headless WSI and test file exchange
 are outside AuroraOS. Native driver dispatch, protected GPU memory sharing,
 asynchronous device recovery, live desktop presentation, Intel/AMD device
 drivers, physical measurements and full Vulkan conformance remain open.
+
+## Shaders and pipelines of a program's own · 2026-12-29
+
+`agx::shader` runs a checked subset of SPIR-V on the processor, and `agx::pipeline` draws and computes with it. It is the
+same set of rules that a GPU is to follow later, so what a program draws can be compared pixel by pixel, and there is something
+to fall back on when a device is lost. Nothing in the desktop uses it yet, and no program can send a shader.
+
+### Profile 1
+
+`Shader::new(&Module, Stage, name)` takes a module that `spirv::Module` has framed and goes through everything the entry point
+can reach. It answers `Error::Unsupported { word, op }` for valid SPIR-V outside the profile and `Error::Invalid { word, op }`
+for what is no valid SPIR-V, with the place in both cases. Nothing is skipped.
+
+| | In profile 1 |
+| --- | --- |
+| Stages | vertex, fragment (origin at the upper left), compute; `Logical` addressing, `GLSL450` memory model |
+| Capabilities | `Matrix`, `Shader`, `ImageQuery`, `StorageImageReadWithoutFormat`, `StorageImageWriteWithoutFormat` |
+| Values | 32-bit floats and whole numbers, booleans, vectors, matrices, arrays, structures |
+| Resources | uniform buffers, storage buffers (with an open array at the end), push constants, 2D textures, samplers, both together, storage images, shared memory with atomics |
+| Flow | all structured control flow, functions (32 deep, none that calls itself), `discard`, barriers |
+| Functions | GLSL.std.450 but for the matrix functions and most of the packed ones |
+| Between stages | 32 locations, smooth, `flat` and `noperspective` |
+
+Not in it: derivatives (a texture has one level and is read at it), 8, 16 and 64-bit numbers, arrays of textures, geometry
+and tessellation, pointers kept in variables, subgroups.
+
+Limits, so that no module costs much more than its size: 65536 identifiers and registers, 131072 steps, 4096 words for one
+value, 32 resources, 256 bytes of push constants, 1024 invocations in a workgroup, 32 KiB shared, and a bound on the work of
+the checks themselves. A checked shader cannot leave its registers or its buffers: a place beyond a buffer reads as nothing and
+is not written. Loops may be endless, so every submission has a number of steps (2^32, or what `SoftwareQueue::limit_steps`
+says) and every invocation 2^22 of them.
+
+### Pipelines, groups and passes
+
+- `Layout` names the resources by set and binding; `Layout::of` makes just the one that some shaders want. A `Group` holds
+  the resources of one set.
+- `RenderPipeline::new` and `ComputePipeline::new` check everything that does not change from draw to draw: stages, resources
+  and their kinds and sizes, vertex formats, the values between the stages, push constants. A vertex shader may not write to
+  memory.
+- `Pass` holds draws with viewport, scissor, indices (16 or 32 bits), copies, depth and blending. `Dispatch` holds one compute
+  job. Both are checked again with the images and buffers of the moment, before anything is done.
+- **All or nothing:** shaders write to copies, which take the places of the images and buffers when the whole submission is
+  done. After a fault (`Fault::Fuel`, `Unreachable`, `Barrier`) or a refusal everything is as it was.
+- A buffer bound at two places of a submission is one and the same. Vertices and indices may not come from a buffer that the
+  pass writes to.
+- The conventions are those of Vulkan: depth from 0 to 1, y downwards, a height below 0 turns the picture over, 8 bits of
+  a pixel's fraction, the top-left rule, the first corner gives what is `flat`.
+
+### How it is checked
+
+`scripts/test-agx-shaders.sh` runs ten jobs, each with the shaders as `glslang` makes them and after `spirv-opt -O`, on the
+interpreter and on the machine's Vulkan 1.3 device through `tools/agx-vulkan/shade.cpp`, with the validation layers, and
+compares numbers, pixels and depths. `--keep` writes what the device made to `gfx/shaders/expected`, which the host test
+`shaders` compares with where there is no Vulkan. `--compile` makes the SPIR-V anew. With lavapipe (Mesa 25.2.8) all ten agree.
+
+Where a triangle reaches behind the viewer, lavapipe's values for `noperspective` inputs are off the screen, some of them
+infinite. AGX follows the formula of the specification; the host test `pipelines` checks that every pixel still has its own
+place. That term is left out of the one job where it matters.
+
+The host tests `pipelines` and `shader_rules` have the rules of drawing and of what is refused. `a_module_with_wrong_words_does_no_harm`
+and the fuzz target `spirv` change words of these shaders and run what still passes the checks.
+
+### What is open here
+
+- A device behind the same interface: the driver would have to take shaders from the system only, or from programs after these
+  checks, and each program's own memory and time (see "Next implementation gates").
+- Mip levels and derivatives, multisampling, several colour targets, stencil, indirect draws.
+- Speed. The interpreter is for comparing and for small pictures; the desktop's own drawing does not go through it.

@@ -1,0 +1,23 @@
+#version 450
+// How things lie in buffers: std140 and std430, matrices, arrays of structures, and copies between them.
+layout(local_size_x = 1) in;
+struct Light { vec3 at; float power; mat3 turn; float few[3]; };
+layout(std140, set = 0, binding = 0) uniform A { mat4 m; mat3 n; Light lights[2]; vec2 last; uint pick; } a;
+layout(std430, set = 1, binding = 3) buffer B { uint count; mat3x2 small; Light lights[2]; vec3 loose; float after; vec4 rest[]; } b;
+void main() {
+    b.count = a.pick + uint(b.rest.length()) * 256u;
+    b.small = mat3x2(a.n);
+    b.lights[1] = a.lights[0];
+    b.lights[0] = a.lights[a.pick];
+    b.lights[0].few[a.pick + 1u] = 9.5;
+    b.lights[1].turn[a.pick][2] += 100.0;
+    b.loose = a.n * a.lights[1].at;
+    b.after = a.last.y;
+    b.rest[0] = a.m * vec4(a.lights[0].at, 1.0);
+    b.rest[1] = vec4(1.0, 2.0, 3.0, 4.0) * a.m;
+    b.rest[2] = vec4(transpose(a.n)[1], a.n[2][a.pick]);
+    mat4 both = a.m * transpose(a.m);
+    b.rest[3] = both[a.pick];
+    b.rest[4] = vec4(outerProduct(a.last, vec2(2.0, 3.0)));
+    b.rest[4 + a.pick].z = -1.0;
+}

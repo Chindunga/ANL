@@ -1,0 +1,283 @@
+//! Work for shaders, described once: to be done by the interpreter here, and written down for tools/agx-vulkan/shade.cpp to do
+//! on a Vulkan device.
+use aurora_gfx::agx::{
+    buffers::{BufferDesc, BufferPool, Usage}, pipeline::*, render::{Area, ColorSpace, Filter}, resources::ImagePool, shader::Shader, spirv::{Module, Stage},
+    state::{ImageBarrier, ImageState}, Capabilities, Format, ImageDesc, SoftwareQueue,
+};
+use std::{fmt::Write, sync::Arc};
+
+pub enum Res {
+    Buffer { at: (u32, u32), uniform: bool, data: Vec<u8> },
+    Texture { at: (u32, u32), size: (u32, u32), data: Vec<u8>, space: ColorSpace, sampler: Option<Sampler> },
+    Sampler { at: (u32, u32), sampler: Sampler },
+    Image { at: (u32, u32), size: (u32, u32), data: Vec<u8> },
+}
+pub struct Vertices { pub stride: u32, pub per_copy: bool, pub attributes: Vec<(u32, u32, VertexFormat)>, pub data: Vec<u8> }
+pub struct Picture {
+    pub shaders: [&'static str; 2], pub size: (u32, u32), pub clear: [f32; 4], pub depth: Option<Depth>, pub vertices: Vec<Vertices>, pub indices: Option<(IndexFormat, Vec<u8>)>,
+    pub count: u32, pub copies: u32, pub first: u32, pub base: i32, pub topology: Topology, pub cull: Cull, pub front: Front, pub blend: ColorBlend, pub space: ColorSpace,
+    pub viewport: Option<Viewport>, pub scissor: Option<(u32, u32, u32, u32)>,
+}
+impl Default for Picture {
+    fn default() -> Self {
+        Self { shaders: ["world.vert", "world.frag"], size: (96, 72), clear: [0.0, 0.0, 0.0, 1.0], depth: None, vertices: Vec::new(), indices: None, count: 0, copies: 1, first: 0, base: 0, topology: Topology::Triangles,
+            cull: Cull::None, front: Front::CounterClockwise, blend: ColorBlend::Replace, space: ColorSpace::Encoded, viewport: None, scissor: None }
+    }
+}
+pub enum Work { Compute(&'static str, [u32; 3]), Draw(Box<Picture>) }
+/// How near an output must be to that of another device.
+#[derive(Clone, Copy, Debug)]
+pub enum Near { Exact, Float(f32), /** Bytes may differ by the first, but for so many pixels in a thousand. */ Pixels(u8, usize), /** The same for depths, by the first. */ Depths(f32, usize) }
+pub struct Job { pub name: &'static str, pub push: Vec<u8>, pub res: Vec<Res>, pub work: Work, pub near: Near }
+
+pub fn bytes<T: Copy, const N: usize>(v: impl IntoIterator<Item = T>, f: impl Fn(T) -> [u8; N]) -> Vec<u8> { v.into_iter().flat_map(f).collect() }
+pub fn floats(v: &[f32]) -> Vec<u8> { bytes(v.iter().copied(), f32::to_le_bytes) }
+pub fn words(v: &[u32]) -> Vec<u8> { bytes(v.iter().copied(), u32::to_le_bytes) }
+
+pub fn spirv(name: &str) -> &'static [u8] {
+    macro_rules! all { ($($n:literal)*) => { match name { $($n => include_bytes!(concat!("../../shaders/", $n, ".spv")), concat!($n, ".o") => include_bytes!(concat!("../../shaders/", $n, ".o.spv")),)* _ => panic!("no {name}") } } }
+    all!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "world.vert" "world.frag" "plain.vert" "plain.frag")
+}
+pub fn shader(name: &str, stage: Stage) -> Arc<Shader> {
+    let m = Module::parse(spirv(name)).unwrap();
+    Arc::new(Shader::new(&m, stage, "main").unwrap_or_else(|e| panic!("{name}: {e:?}")))
+}
+
+fn wrap(w: Wrap) -> u32 { match w { Wrap::Edge => 0, Wrap::Repeat => 1, Wrap::Mirror => 2, Wrap::Border => 3 } }
+fn sampling(s: &Sampler) -> String { format!("{} {} {}", u32::from(s.filter == Filter::Linear), wrap(s.wrap[0]), wrap(s.wrap[1])) }
+
+impl Job {
+    /// The job as shade.cpp reads it, and its files.
+    pub fn written(&self) -> (String, Vec<(String, Vec<u8>)>) {
+        let (mut t, mut files, n) = (String::new(), Vec::new(), self.name);
+        if !self.push.is_empty() { writeln!(t, "push {n}.push").unwrap(); files.push((format!("{n}.push"), self.push.clone())); }
+        for r in &self.res {
+            let ((s, b), data) = match r { Res::Buffer { at, data, .. } | Res::Texture { at, data, .. } | Res::Image { at, data, .. } => (*at, data.clone()), Res::Sampler { at, .. } => (*at, Vec::new()) };
+            let (file, out) = (format!("{n}.{s}.{b}.in"), format!("{n}.{s}.{b}.out"));
+            match r {
+                Res::Buffer { uniform, .. } => writeln!(t, "buffer {s} {b} {} {file} {}", u32::from(*uniform), if *uniform { "-" } else { &out }),
+                Res::Texture { size, space, sampler, .. } => writeln!(t, "texture {s} {b} {} {} {file} {} {}", size.0, size.1, u32::from(*space == ColorSpace::Srgb), sampler.as_ref().map_or("0".into(), |s| format!("1 {}", sampling(s)))),
+                Res::Sampler { sampler, .. } => writeln!(t, "sampler {s} {b} {}", sampling(sampler)),
+                Res::Image { size, .. } => writeln!(t, "image {s} {b} {} {} {file} {out}", size.0, size.1),
+            }.unwrap();
+            files.push((file, data));
+        }
+        match &self.work {
+            Work::Compute(s, g) => { writeln!(t, "compute {s}.spv {} {} {}", g[0], g[1], g[2]).unwrap(); files.push((format!("{s}.spv"), spirv(s).to_vec())); }
+            Work::Draw(p) => {
+                writeln!(t, "render {}.spv {}.spv {} {} {n}.color {n}.depth", p.shaders[0], p.shaders[1], p.size.0, p.size.1).unwrap();
+                for s in p.shaders { files.push((format!("{s}.spv"), spirv(s).to_vec())); }
+                writeln!(t, "clear {} {} {} {} 1", p.clear[0], p.clear[1], p.clear[2], p.clear[3]).unwrap();
+                for (k, v) in p.vertices.iter().enumerate() {
+                    writeln!(t, "vertices {} {} {n}.vertices{k}", v.stride, u32::from(v.per_copy)).unwrap();
+                    files.push((format!("{n}.vertices{k}"), v.data.clone()));
+                    for (location, offset, f) in &v.attributes { writeln!(t, "attribute {location} {k} {} {offset}", vulkan(*f)).unwrap(); }
+                }
+                if let Some((f, data)) = &p.indices { writeln!(t, "indices {} {n}.indices", if *f == IndexFormat::U16 { 16 } else { 32 }).unwrap(); files.push((format!("{n}.indices"), data.clone())); }
+                writeln!(t, "draw {} {} {} {}", p.count, p.copies, p.first, p.base).unwrap();
+                let compare = p.depth.map_or(-1, |d| match d.compare { Compare::Never => 0, Compare::Less => 1, Compare::Equal => 2, Compare::LessEqual => 3, Compare::Greater => 4, Compare::NotEqual => 5, Compare::GreaterEqual => 6, Compare::Always => 7 });
+                writeln!(t, "state {} {} {} {compare} {} {}", u32::from(p.topology == Topology::Strip), match p.cull { Cull::None => 0, Cull::Front => 1, Cull::Back => 2 }, u32::from(p.front == Front::Clockwise), u32::from(p.depth.is_some_and(|d| d.write)),
+                    match p.blend { ColorBlend::Replace => 0, ColorBlend::Over => 1, ColorBlend::Premultiplied => 2, ColorBlend::Add => 3 }).unwrap();
+                if p.space == ColorSpace::Srgb { writeln!(t, "srgb").unwrap(); }
+                if let Some(v) = p.viewport { writeln!(t, "viewport {} {} {} {} {} {}", v.x, v.y, v.width, v.height, v.near, v.far).unwrap(); }
+                if let Some(s) = p.scissor { writeln!(t, "scissor {} {} {} {}", s.0, s.1, s.2, s.3).unwrap(); }
+            }
+        }
+        (t, files)
+    }
+
+    /// What the job leaves, by the names of the files shade.cpp writes. `optimized`: by the same shaders after spirv-opt.
+    pub fn run(&self, optimized: bool) -> Result<Vec<(String, Vec<u8>)>, RunError> {
+        let (mut buffers, mut images) = (BufferPool::new(1 << 24), ImagePool::new(Capabilities::software(1 << 24), 1 << 24));
+        let mut buffer = |usage, data: &[u8]| { let b = buffers.create(BufferDesc { bytes: data.len(), usage: Usage::TRANSFER_DST.with(Usage::TRANSFER_SRC).with(usage) }).unwrap(); buffers.write(b, 0, data).unwrap(); b };
+        let mut image = |size: (u32, u32), data: &[u8], last| {
+            let i = images.create(ImageDesc::new(size.0, size.1, Format::Rgba8)).unwrap();
+            images.barrier(i, ImageBarrier { before: ImageState::Undefined, after: ImageState::TransferDst }).unwrap();
+            images.upload(i, 0, data).unwrap();
+            images.barrier(i, ImageBarrier { before: ImageState::TransferDst, after: last }).unwrap();
+            i
+        };
+        let bound: Vec<_> = self.res.iter().map(|r| match r {
+            Res::Buffer { at, uniform, data } => (*at, Bound::Buffer { buffer: buffer(if *uniform { Usage::UNIFORM } else { Usage::STORAGE }, data), offset: 0, bytes: None }),
+            Res::Texture { at, size, data, space, sampler } => { let i = image(*size, data, ImageState::ShaderRead); (*at, sampler.map_or(Bound::Texture(i, *space), |s| Bound::TextureAndSampler(i, *space, s))) }
+            Res::Sampler { at, sampler } => (*at, Bound::Sampler(*sampler)),
+            Res::Image { at, size, data } => (*at, Bound::Image(image(*size, data, ImageState::Storage))),
+        }).collect();
+        let named = |s: &str| if optimized { format!("{s}.o") } else { s.to_string() };
+        let mut out = Vec::new();
+        let mut queue = SoftwareQueue::default();
+        let groups = |layout: &Layout, buffers: &BufferPool| -> Vec<Arc<Group>> {
+            let mut sets: Vec<u32> = layout.slots().iter().map(|s| s.set).collect();
+            sets.dedup();
+            sets.into_iter().map(|set| { let of: Vec<_> = bound.iter().filter(|b| b.0.0 == set).map(|b| (b.0.1, b.1)).collect(); Arc::new(Group::new(layout, set, &of, buffers).unwrap()) }).collect()
+        };
+        match &self.work {
+            Work::Compute(s, count) => {
+                let shader = shader(&named(s), Stage::Compute);
+                let layout = Arc::new(Layout::of(&[&shader]).unwrap());
+                let d = Dispatch { groups: groups(&layout, &buffers), pipeline: Arc::new(ComputePipeline::new(layout, shader).unwrap()), push: self.push.clone(), count: *count };
+                queue.submit_dispatch(&d, &mut images, &mut buffers)?;
+            }
+            Work::Draw(p) => {
+                let (vs, fs) = (shader(&named(p.shaders[0]), Stage::Vertex), shader(&named(p.shaders[1]), Stage::Fragment));
+                let layout = Arc::new(Layout::of(&[&vs, &fs]).unwrap());
+                let how = Drawing {
+                    buffers: p.vertices.iter().map(|v| VertexBuffer { stride: v.stride, per_copy: v.per_copy, attributes: v.attributes.iter().map(|&(location, offset, format)| Attribute { location, offset, format }).collect() }).collect(),
+                    topology: p.topology, cull: p.cull, front: p.front, depth: p.depth, blend: p.blend, space: p.space, format: Format::Rgba8,
+                };
+                let vertex_buffers = p.vertices.iter().map(|v| (buffer(Usage::VERTEX, &v.data), 0)).collect();
+                let indices = p.indices.as_ref().map(|(f, data)| (buffer(Usage::INDEX, data), 0, *f));
+                let d = Draw {
+                    groups: groups(&layout, &buffers), pipeline: Arc::new(RenderPipeline::new(layout, vs, fs, how).unwrap()), push: self.push.clone(), vertex_buffers, indices, range: p.first..p.first + p.count, copies: 0..p.copies, base_vertex: p.base,
+                    viewport: p.viewport.unwrap_or(Viewport::whole(p.size.0, p.size.1)), scissor: p.scissor.map(|s| Area::new(s.0 as usize, s.1 as usize, s.2 as usize, s.3 as usize).unwrap()),
+                };
+                let target = images.create(ImageDesc::new(p.size.0, p.size.1, Format::Rgba8)).unwrap();
+                images.barrier(target, ImageBarrier { before: ImageState::Undefined, after: ImageState::ColorAttachment }).unwrap();
+                let mut depth = DepthImage::new(p.size.0, p.size.1).unwrap();
+                let pass = Pass { area: Area::new(0, 0, p.size.0 as usize, p.size.1 as usize).unwrap(), color: Load::Clear(p.clear), space: p.space, depth: Load::Clear(1.0), draws: vec![d] };
+                queue.submit_shaded_pass(&pass, &mut images, &mut buffers, target, Some(&mut depth))?;
+                images.barrier(target, ImageBarrier { before: ImageState::ColorAttachment, after: ImageState::TransferSrc }).unwrap();
+                out.push((format!("{}.color", self.name), images.bytes(target).unwrap().to_vec()));
+                out.push((format!("{}.depth", self.name), floats(depth.values())));
+            }
+        }
+        for (at, b) in &bound {
+            let name = format!("{}.{}.{}.out", self.name, at.0, at.1);
+            match *b {
+                Bound::Buffer { buffer, .. } if buffers.descriptor(buffer).unwrap().usage.has(Usage::STORAGE) => { let n = buffers.descriptor(buffer).unwrap().bytes; let mut to = vec![0; n]; buffers.read(buffer, 0, &mut to).unwrap(); out.push((name, to)); }
+                Bound::Image(i) => { images.barrier(i, ImageBarrier { before: ImageState::Storage, after: ImageState::TransferSrc }).unwrap(); out.push((name, images.bytes(i).unwrap().to_vec())); }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl Near {
+    /// What is wrong with `got`, if it is not near enough.
+    pub fn check(self, name: &str, got: &[u8], want: &[u8]) -> Result<(), String> {
+        if got.len() != want.len() { return Err(format!("{name}: {} bytes, not {}", got.len(), want.len())); }
+        let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+        let pairs = got.chunks_exact(4).zip(want.chunks_exact(4)).enumerate();
+        match if name.ends_with(".depth") { Near::Depths(2.0e-5, match self { Near::Pixels(_, n) => n, _ => 0 }) } else { self } {
+            Near::Exact => for (i, (g, w)) in pairs { if g != w { return Err(format!("{name}: word {i} is {:#x}, not {:#x}", word(g), word(w))); } },
+            Near::Float(most) => for (i, (g, w)) in pairs {
+                let (g, w) = (f32::from_bits(word(g)), f32::from_bits(word(w)));
+                if g.is_nan() && w.is_nan() || g == w { continue; }
+                if (g - w).abs() > most * w.abs().max(1.0) || g.is_nan() || w.is_nan() { return Err(format!("{name}: number {i} ({}.{}) is {g}, not {w}", i / 4 % 32, i % 4)); }
+            },
+            Near::Pixels(most, few) => {
+                let off: Vec<_> = pairs.filter(|(_, (g, w))| g.iter().zip(*w).any(|(a, b)| a.abs_diff(*b) > most)).collect();
+                if off.len() * 1000 > few * got.len() / 4 { return Err(format!("{name}: {} of {} pixels differ, first {} ({:?}, not {:?})", off.len(), got.len() / 4, off[0].0, off[0].1.0, off[0].1.1)); }
+            }
+            Near::Depths(most, few) => {
+                let off: Vec<_> = pairs.map(|(i, (g, w))| (i, f32::from_bits(word(g)), f32::from_bits(word(w)))).filter(|(_, g, w)| (g - w).abs() > most).collect();
+                if off.len() * 1000 > few * got.len() / 4 { return Err(format!("{name}: {} of {} depths differ, first {:?}", off.len(), got.len() / 4, off[0])); }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn vulkan(f: VertexFormat) -> u32 {
+    match f {
+        VertexFormat::Uint(n) => 98 + 3 * (u32::from(n) - 1), VertexFormat::Int(n) => 99 + 3 * (u32::from(n) - 1), VertexFormat::Float(n) => 100 + 3 * (u32::from(n) - 1),
+        VertexFormat::Unorm8x4 => 37, VertexFormat::Snorm8x4 => 38, VertexFormat::Uint8x4 => 41, VertexFormat::Unorm16x2 => 77, VertexFormat::Snorm16x2 => 78, VertexFormat::Float16x2 => 83,
+    }
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u32 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; (self.0 >> 16) as u32 }
+    fn float(&mut self, most: f32) -> f32 { (self.next() as f32 / u32::MAX as f32 * 2.0 - 1.0) * most }
+}
+fn texture(w: u32, h: u32, r: &mut Rng) -> Vec<u8> {
+    (0..w * h).flat_map(|i| { let (x, y) = (i % w, i / w); let c = if (x / 2 + y / 2) % 2 == 0 { 230 } else { 60 }; [c, (x * 255 / w) as u8, (y * 255 / h) as u8, 200 + (r.next() % 56) as u8] }).collect()
+}
+
+/// Column after column: what is seen from the front of a box from -1 to 1 that is turned.
+fn view(turn: f32, tilt: f32, near: f32, back: f32) -> [f32; 16] {
+    let (s, c, u, v) = (turn.sin(), turn.cos(), tilt.sin(), tilt.cos());
+    let (far, f) = (12.0, 1.6);
+    let (a, b) = (far / (far - near), -near * far / (far - near));
+    // Turned about y, then about x, then away from the viewer.
+    let m = [[c, u * s, -v * s], [0.0, v, u], [s, -u * c, v * c]];
+    let mut out = [0.0; 16];
+    for (k, col) in m.iter().enumerate() { out[4 * k..4 * k + 4].copy_from_slice(&[f * 0.75 * col[0], -f * col[1], a * col[2], col[2]]); }
+    out[12..].copy_from_slice(&[0.0, 0.0, a * back + b, back]);
+    out
+}
+
+fn cube() -> (Vec<u8>, Vec<u32>) {
+    let (mut v, mut i) = (Vec::new(), Vec::new());
+    for side in 0..6u32 {
+        let (axis, sign) = ((side / 2) as usize, if side % 2 == 0 { 1.0 } else { -1.0f32 });
+        for (k, (a, b)) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0f32)].into_iter().enumerate() {
+            let (mut p, mut n) = ([0.0; 3], [0.0; 3]);
+            (p[axis], p[(axis + 1) % 3], p[(axis + 2) % 3], n[axis]) = (sign, a * sign, b, sign);
+            v.extend(floats(&p)); v.extend(floats(&n));
+            v.extend([if k == 1 || k == 2 { 65535u16 } else { 0 }, if k > 1 { 65535 } else { 0 }].into_iter().flat_map(u16::to_le_bytes));
+        }
+        i.extend([0, 1, 2, 2, 3, 0].map(|k| 4 * side + k));
+    }
+    (v, i)
+}
+
+/// `screen`: how much of the colour is the place on the screen, which goes from corner to corner without regard to depth.
+fn world(name: &'static str, r: &mut Rng, push: [f32; 4], sight: [f32; 16], screen: f32, space: ColorSpace, change: impl FnOnce(&mut Picture)) -> Job {
+    let (v, i) = cube();
+    let offsets: Vec<f32> = [[0.0, 0.0, 0.0, 1.0], [1.4, -0.9, -1.2, 0.6], [-1.5, 1.0, 0.8, 0.5], [0.4, 1.3, -1.6, 0.4]].concat();
+    let mut p = Picture {
+        depth: Some(Depth { compare: Compare::Less, write: true }), cull: Cull::Back, front: Front::CounterClockwise, copies: 4, count: 36, space,
+        vertices: vec![Vertices { stride: 28, per_copy: false, attributes: vec![(0, 0, VertexFormat::Float(3)), (1, 12, VertexFormat::Float(3)), (2, 24, VertexFormat::Unorm16x2)], data: v }, Vertices { stride: 16, per_copy: true, attributes: vec![(3, 0, VertexFormat::Float(4))], data: floats(&offsets) }],
+        indices: Some((IndexFormat::U16, i.iter().flat_map(|&i| (i as u16).to_le_bytes()).collect())), ..Picture::default()
+    };
+    change(&mut p);
+    let mut uniform = sight.to_vec();
+    uniform.extend([0.48, 0.6, -0.64, screen]);
+    Job { name, push: floats(&push), near: Near::Pixels(3, 6), work: Work::Draw(Box::new(p)), res: vec![
+        Res::Buffer { at: (0, 0), uniform: true, data: floats(&uniform) },
+        Res::Texture { at: (1, 0), size: (16, 16), data: texture(16, 16, r), space, sampler: Some(Sampler::new(Filter::Linear, Wrap::Repeat)) },
+    ] }
+}
+
+pub fn all() -> Vec<Job> {
+    let mut r = Rng(0x9E37_79B9_7F4A_7C15);
+    let read = |data| Res::Buffer { at: (0, 0), uniform: false, data };
+    let write = |n: usize| Res::Buffer { at: (0, 1), uniform: false, data: vec![0; n] };
+    let numbers: Vec<f32> = (0..16 * 8).map(|i| match i { 5 => 0.0, 6 => -0.5, 7 => 2.5, 8 => 1.0, 9 => -1.0, _ => r.float(6.0) }).collect();
+    let whole: Vec<u32> = (0..16 * 8).map(|i| match i { 0 => 0, 1 => u32::MAX, 2 => 0x8000_0000, 3 => 0x7FFF_FFFF, 4 => 1, _ => r.next() >> (i % 5 * 5) }).collect();
+    let mut some = |n: usize| -> Vec<u32> { (0..n).map(|_| r.next()).collect() };
+    let (seeds, sums) = (some(96), some(48));
+    // The uniforms of memory.comp, by the rules of std140: 4 columns of 16 bytes, 3 of 16, two structures of 112, two numbers and one.
+    let block: Vec<f32> = (0..16 + 12 + 2 * 28 + 4).map(|_| (r.float(4.0) * 16.0).round() / 16.0).collect();
+    let mut block = words(&block.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    let n = block.len();
+    block[n - 8..n - 4].copy_from_slice(&1u32.to_le_bytes());
+    let mut jobs = vec![
+        Job { name: "floats", push: vec![], res: vec![read(floats(&numbers)), write(16 * 32 * 16)], work: Work::Compute("floats.comp", [2, 1, 1]), near: Near::Float(3.0e-4) },
+        Job { name: "ints", push: vec![], res: vec![read(words(&whole)), write(16 * 32 * 16)], work: Work::Compute("ints.comp", [2, 1, 1]), near: Near::Exact },
+        Job { name: "flow", push: [9u32.to_le_bytes(), (-1000i32).to_le_bytes()].concat(), res: vec![read(words(&seeds)), write(96 * 32)], work: Work::Compute("flow.comp", [4, 3, 1]), near: Near::Exact },
+        Job { name: "memory", push: vec![], res: vec![Res::Buffer { at: (0, 0), uniform: true, data: block }, Res::Buffer { at: (1, 3), uniform: false, data: vec![0; 32 + 2 * 80 + 16 + 6 * 16 + 48] }], work: Work::Compute("memory.comp", [1, 1, 1]), near: Near::Float(1.0e-5) },
+        Job { name: "group", push: vec![], res: vec![read(words(&sums)), Res::Buffer { at: (0, 1), uniform: false, data: words(&[&[0, u32::MAX, 0, 0, 0, 0][..], &[0; 48]].concat()) }], work: Work::Compute("group.comp", [3, 1, 1]), near: Near::Exact },
+    ];
+    jobs.push(Job { name: "picture", push: vec![], near: Near::Pixels(2, 10), work: Work::Compute("picture.comp", [8, 6, 1]), res: vec![
+        Res::Texture { at: (0, 0), size: (8, 8), data: texture(8, 8, &mut r), space: ColorSpace::Encoded, sampler: Some(Sampler { filter: Filter::Linear, wrap: [Wrap::Mirror, Wrap::Border] }) },
+        Res::Texture { at: (0, 1), size: (11, 7), data: texture(11, 7, &mut r), space: ColorSpace::Srgb, sampler: None },
+        Res::Sampler { at: (0, 2), sampler: Sampler { filter: Filter::Nearest, wrap: [Wrap::Repeat, Wrap::Edge] } },
+        Res::Image { at: (0, 3), size: (31, 23), data: texture(31, 23, &mut r) },
+    ] });
+    jobs.push(world("solid", &mut r, [1.0, 0.9, 0.8, 1.0], view(0.7, 0.5, 0.5, 5.0), 0.05, ColorSpace::Encoded, |_| {}));
+    // Through the middle of it: triangles behind the viewer and far outside the picture. (There devices do not agree about places
+    // on the screen; a test of pipelines has them.)
+    jobs.push(world("inside", &mut r, [0.7, 1.0, 0.9, 1.0], view(-0.4, 0.3, 0.1, 1.1), 0.0, ColorSpace::Srgb, |p| { p.cull = Cull::None; p.front = Front::Clockwise; }));
+    jobs.push(world("blended", &mut r, [1.0, 0.6, 0.4, 0.6], view(2.4, -0.6, 0.5, 5.0), 0.05, ColorSpace::Encoded, |p| {
+        (p.clear, p.depth, p.blend, p.cull) = ([0.1, 0.3, 0.5, 1.0], None, ColorBlend::Over, Cull::None);
+        (p.viewport, p.scissor) = (Some(Viewport { x: 10.5, y: 60.0, width: 70.0, height: -50.0, near: 0.25, far: 0.75 }), Some((20, 5, 60, 50)));
+    }));
+    jobs.push(world("strip", &mut r, [0.4, 0.8, 1.0, 1.0], view(1.0, 0.2, 0.5, 4.0), 0.05, ColorSpace::Srgb, |p| {
+        (p.blend, p.topology, p.first, p.count, p.base, p.copies, p.cull) = (ColorBlend::Add, Topology::Strip, 3, 21, 1, 1, Cull::Front);
+        p.indices = Some((IndexFormat::U32, words(&(0..24).map(|i| (i * 7 + 3) % 23).collect::<Vec<_>>())));
+    }));
+    jobs
+}
