@@ -22,11 +22,13 @@ impl Desktop {
         self.trace.push(format!("wm: {} program window(s) of {} back", a.wins.len(), a.who));
         if a.scale != self.scale { for c in a.clients.iter().filter(|c| c.scaled) { self.surface_events.push((c.id, SURF_EV_SCALE, self.scale.percent() as i32, 0)); } }
         self.clients = a.clients;
-        for mut w in a.wins {
+        let mut theirs = a.wins;
+        for w in &mut theirs {
             let min = if w.desk == a.desk { w.min } else { w.min_there };
             if w.desk == self.desk { w.min = min; } else { (w.min_there, w.min) = (min, true); }
-            self.wins.push(w);
         }
+        // Behind the Terminal that `become` was typed in: what is typed next goes there still.
+        self.wins.splice(0..0, theirs);
         self.wins.sort_by_key(|w| !w.min);
         self.windows_onto_screens();
     }

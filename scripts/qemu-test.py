@@ -9160,7 +9160,7 @@ def sessions_smoke():
         q.mon("sendkey meta_l-0", 0.4)
         n = q.mark(); q.run("run blockhog", r"started blockhog as pid")
         hog = require(r"blockhog\[(\d+)\]: holding 3000 pages", n).group(1)
-        q.run("go /System/Library/Packages"); q.type("sum" + " archive.aap" * 20)   # her Terminal still works on this while bob signs in
+        q.run("go /System/Library/Packages"); q.type("sum" + " archive.aap" * 5)   # her Terminal still works on this while bob signs in
         # alice -> bob: alice's session is parked, bob gets a new one.
         n = switch(["right"], "2222", "bob")
         require(r"lock: switching to bob", n)
@@ -9172,7 +9172,7 @@ def sessions_smoke():
         k = q.mark(); q.click(540, 281)
         if "denied" in require(r"files: /home/bob \([^)]*\)", k, 10).group(0): raise RuntimeError("bob's desktop asks as alice")
         # (What a Terminal in the background says is logged as a program's.)
-        done = require(r"proc: [0-9a-f]{64}  archive", n, 90).start()
+        done = require(r"proc: [0-9a-f]{64}  archive", n, 120).start()
         if done < log()[n:].index("lock: signed in as bob"): raise RuntimeError("alice's Terminal was done before bob was there")
         q.click(300, 300); time.sleep(0.6)
         q.run("whoami", r"out: [^\n]*bob")

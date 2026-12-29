@@ -134,6 +134,7 @@ fn somebody_else_takes_over() {
     t.d.surface_gone(8);
     become_(&mut t, "alice");
     assert_eq!(programs(&t), was[..1]);
+    assert!(!matches!(t.d.focused(), Some(App::Client(_))), "back, but not over the window that she types in");
     t.d.surface_events.clear();
     t.d.shell_effects(vec![Effect::SignOut], &mut t.h);
     let mut closed: Vec<u32> = t.d.surface_events.iter().filter(|e| e.1 == SURF_EV_CLOSED).map(|e| e.0).collect();
