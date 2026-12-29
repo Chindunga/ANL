@@ -4844,7 +4844,7 @@ def usb_smoke():
         if len(mice) < 2: failures.append(f"usb: QEMU has too few mice for the test: {mice}")
         else:
             n = q.mark(); q.mon("sendkey alt-tab", 0.4); require(r"wm: focus Files", n)
-            q.home(); q.move(800, 173); time.sleep(0.4); q.mon("mouse_button 1", 0.4)
+            q.mon(f"mouse_set {mice[0]}", 0.4); q.home(); q.move(800, 173); time.sleep(0.4); q.mon("mouse_button 1", 0.4)
             n = q.mark(); q.mon(f"mouse_set {mice[-1]}", 0.4)
             for _ in range(4): q.mon("mouse_move -10 10", 0.1)
             time.sleep(0.5)
