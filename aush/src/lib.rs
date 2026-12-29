@@ -255,7 +255,7 @@ pub struct Session<D: BlockDevice, H: Host> {
     jobs: Vec<jobs::Job>,
     job_no: u32,
     /// What Files is having done.
-    filework: Option<filework::Asked>,
+    filework: Vec<filework::Asked>,
     /// Where the last thing went that Files put into the trash can or back.
     went: String,
     /// A picture of the screen on its way into a file, and the highest label of anything there was to see.
@@ -436,7 +436,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         for a in &accounts { if a.vault.is_some() { fs.require_encryption(a.uid); } }
         let me = guest();
         let mut s = Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, keep_keys: Vec::new(), index: Index::new(), index_dirty: true,
-            fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(), rounds: rounds::State::default(), filework: None, went: String::new(), picture: None, shown: 0,
+            fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(), rounds: rounds::State::default(), filework: Vec::new(), went: String::new(), picture: None, shown: 0,
             audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new(), revocation: None, updates: updates::State::default(), system: sysupdate::State::default(), jobs: Vec::new(), job_no: 0, faces: Vec::new() };
         s.backup_load();
         s.mac_load();
@@ -993,6 +993,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         if self.keep_keys.is_empty() { self.shown = 0; }
         let _ = self.fs.sync();
         self.lock_keys_except(NOBODY);
+        self.went.clear();
         (self.cwd, self.index_dirty) = (self.me.home.clone(), true);
         who.name
     }
