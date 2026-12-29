@@ -216,8 +216,8 @@ the screen runs in the mode it is made for: a frame for every picture it shows u
 faster screens. `display` and Settings > About say what the screen is; the log has its size and rate, but not its name, and its serial
 number is not even read. Tested in `gfx/src/edid.rs` (every single wrong bit, and blocks full of noise), by the `acpi` fuzz target, and
 in the QEMU suite `screens`: a 13 inch panel through the adapter's registers and an 8 inch one through the driver, made with
-`scripts/qemu-patches/0007-edid-monitor.patch` (`SCREEN=… scripts/run.sh`). The way through the firmware is not tested by itself: the
-one that QEMU starts has no EDID to give. No real monitor has been tried.
+`scripts/qemu-patches/0007-edid-monitor.patch` (`SCREEN=… scripts/run.sh`), and a third one through a firmware that tells it: the
+one that QEMU starts does not, so `tools/edid-shim` stands in for it. No real monitor has been tried.
 
 ## Selecting in the Terminal
 

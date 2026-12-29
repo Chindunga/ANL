@@ -250,10 +250,10 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
             return Status::UNSUPPORTED;
         }
         // The modes the firmware offers, and the one set on the boot volume (`display mode`), if it is offered.
-        let wanted = read_display_conf();
+        let (wanted, keep) = read_display_conf().unwrap_or((None, false));
         {
             let mut d = DISPLAY_MODES.lock();
-            d.wanted = wanted;
+            (d.wanted, d.keep) = (wanted, keep);
             for m in gop.modes() {
                 let (w, h) = m.info().resolution();
                 let px = !matches!(m.info().pixel_format(), PixelFormat::BltOnly) || blt_only;
@@ -261,11 +261,16 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
                 if px && d.n < d.modes.len() && !d.modes[..d.n].contains(&r) { let n = d.n; d.modes[n] = r; d.n += 1; }
             }
         }
-        let pick = wanted.map(|(w, h)| (w as usize, h as usize)).or(if blt_only { Some((1280, 800)) } else { None });
+        // Else the mode the screen is made for, if it has more pixels than the one that is set: a firmware may start with a coarse
+        // picture, which the screen then enlarges.
+        let (fw, fh) = gop.current_mode_info().resolution();
+        let own = monitor::of(0).filter(|m| wanted.is_none() && !keep && !blt_only && !m.is_window()).map(|m| (m.px.0 as usize, m.px.1 as usize))
+            .filter(|&(w, h)| w >= fw && h >= fh && (w, h) != (fw, fh));
+        let pick = wanted.map(|(w, h)| (w as usize, h as usize)).or(if blt_only { Some((1280, 800)) } else { own });
         if let Some(res) = pick {
             if gop.current_mode_info().resolution() != res {
                 let want = gop.modes().find(|m| m.info().resolution() == res && (blt_only || !matches!(m.info().pixel_format(), PixelFormat::BltOnly)));
-                if let Some(m) = want { if gop.set_mode(&m).is_ok() && wanted.is_some() { DISPLAY_MODES.lock().applied = true; } }
+                if let Some(m) = want { if gop.set_mode(&m).is_ok() { let mut d = DISPLAY_MODES.lock(); (d.applied, d.own) = (wanted.is_some(), own.is_some()); } }
             } else if wanted.is_some() { DISPLAY_MODES.lock().applied = true; }
         }
         let mi = gop.current_mode_info();

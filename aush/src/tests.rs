@@ -1646,6 +1646,7 @@ fn display_mode_setting_parses_only_sane_sizes() {
     assert_eq!(p("# comment\nmode 1920x1080\n"), Some((1920, 1080)));
     assert_eq!(p("mode  1024 x 768"), Some((1024, 768)));
     assert_eq!(p("mode auto"), None);
+    assert_eq!((p("mode firmware"), crate::keeps_display_mode("# x\n mode  firmware \n"), crate::keeps_display_mode("mode 1920x1080"), crate::keeps_display_mode("")), (None, true, false, false));
     assert_eq!(p("mode 99999x1080"), None);
     assert_eq!(p("mode 100x100"), None);
     assert_eq!(p("size 800x600"), None);

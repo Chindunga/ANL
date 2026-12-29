@@ -4,12 +4,12 @@ use super::*;
 /// Read only from the volume that supplied this EFI executable. No storage
 /// controller is started by AuroraOS in this build, even if this read fails.
 /// What the firmware offered and what was chosen at boot, for the `display` call (no heap yet at that point).
-pub(crate) struct DisplayModes { pub(crate) modes: [(u16, u16); 48], pub(crate) n: usize, pub(crate) wanted: Option<(u16, u16)>, pub(crate) applied: bool, pub(crate) current: (u32, u32) }
+pub(crate) struct DisplayModes { pub(crate) modes: [(u16, u16); 48], pub(crate) n: usize, pub(crate) wanted: Option<(u16, u16)>, pub(crate) applied: bool, pub(crate) own: bool, pub(crate) keep: bool, pub(crate) current: (u32, u32) }
 
-pub(crate) static DISPLAY_MODES: crate::klock::Mutex<DisplayModes> = crate::klock::Mutex::new(DisplayModes { modes: [(0, 0); 48], n: 0, wanted: None, applied: false, current: (0, 0) });
+pub(crate) static DISPLAY_MODES: crate::klock::Mutex<DisplayModes> = crate::klock::Mutex::new(DisplayModes { modes: [(0, 0); 48], n: 0, wanted: None, applied: false, own: false, keep: false, current: (0, 0) });
 
-/// `mode WxH` from `\aurora\display.conf` on the boot volume, read before the kernel heap exists.
-pub(crate) fn read_display_conf() -> Option<(u16, u16)> {
+/// `mode WxH` from `\aurora\display.conf` on the boot volume, and whether it says `mode firmware`; read before the kernel heap exists.
+pub(crate) fn read_display_conf() -> Option<(Option<(u16, u16)>, bool)> {
     use uefi::proto::media::file::{File, FileAttribute, FileMode};
     let mut fs = boot::get_image_file_system(boot::image_handle()).ok()?;
     let mut file = fs.open_volume().ok()?
@@ -17,7 +17,8 @@ pub(crate) fn read_display_conf() -> Option<(u16, u16)> {
         .into_regular_file()?;
     let mut buf = [0u8; 128];
     let n = file.read(&mut buf).ok()?;
-    aush::parse_display_mode(core::str::from_utf8(&buf[..n.min(buf.len())]).ok()?)
+    let text = core::str::from_utf8(&buf[..n.min(buf.len())]).ok()?;
+    Some((aush::parse_display_mode(text), aush::keeps_display_mode(text)))
 }
 
 /// Display hot plug: tells devd about monitors connected and carries out its answers (and the user's choices,

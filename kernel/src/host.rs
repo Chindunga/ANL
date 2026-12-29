@@ -129,12 +129,14 @@ impl Host for Kernel {
         Ok(format!("recording {} s from the {} into {}; the file is written when it ends", secs, input, path))
     }
     fn display_status(&mut self) -> Vec<String> {
-        let (modes, wanted, applied, (cur_w, cur_h)) = { let d = DISPLAY_MODES.lock(); (d.modes[..d.n].to_vec(), d.wanted, d.applied, d.current) };
+        let (modes, wanted, applied, own, keep, (cur_w, cur_h)) = { let d = DISPLAY_MODES.lock(); (d.modes[..d.n].to_vec(), d.wanted, d.applied, d.own, d.keep, d.current) };
         let mut v = alloc::vec![format!("{}Display", aurora_gfx::provider::style::HEAD)];
         v.push(format!("  {}x{}, {}", cur_w, cur_h, self.display));
         v.push(match (wanted, applied) {
             (Some((w, h)), true) => format!("  set on the boot volume: {}x{} (applied)", w, h),
             (Some((w, h)), false) => format!("  set on the boot volume: {}x{}, which the firmware does not offer; kept its mode", w, h),
+            (None, _) if own => String::from("  the mode that the screen says it is made for (no setting on the boot volume)"),
+            (None, _) if keep => String::from("  mode chosen by the firmware, as set on the boot volume"),
             (None, _) => String::from("  mode chosen by the firmware (no setting on the boot volume)"),
         });
         let mut list = modes;

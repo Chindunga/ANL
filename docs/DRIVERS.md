@@ -271,12 +271,14 @@ Aurora does not have, so it is not tested on real hardware.
 
 ## Screen size
 
-The kernel lists the modes the firmware's graphics output offers and keeps the one it is in, unless the boot
-volume holds `\aurora\display.conf` with a line `mode <width>x<height>`; a mode the firmware offers is then
+The kernel lists the modes the firmware's graphics output offers. If the screen says which one it is made for (its EDID, read
+from the firmware) and that has more pixels than the one the firmware has set, the kernel sets it. A line `mode
+<width>x<height>` in `\aurora\display.conf` on the boot volume comes before that; a mode the firmware offers is then
 set before the desktop starts (read with the firmware's file protocol, before the kernel has a heap). The
 desktop lays itself out for the size it gets. `display` shows the current size, the setting and the modes
 offered; `display mode 1920x1080` (admin; alias `xrandr`) stores the setting for the next start and
-`display mode auto` removes it. The boot partition stays read-only: the one file the system may write on it
+`display mode auto` removes it. `display mode firmware` (`mode firmware` in the file, which can be written on another computer if the
+screen stays dark) leaves the firmware's mode as it is. The boot partition stays read-only: the one file the system may write on it
 is this setting (`vfs::BOOT_SETTINGS`). The `display` QEMU suite starts at 2560x1600 and at 1024x768 from
 the setting and stores one with `display mode`. How large things are drawn on it is another matter: see "The size of
 everything" in [GRAPHICS.md](GRAPHICS.md).

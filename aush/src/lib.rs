@@ -278,6 +278,10 @@ pub fn parse_display_mode(text: &str) -> Option<(u16, u16)> {
     let (w, h) = (w.trim().parse::<u16>().ok()?, h.trim().parse::<u16>().ok()?);
     ((320..=7680).contains(&w) && (200..=4320).contains(&h)).then_some((w, h))
 }
+/// `mode firmware`: the one that the firmware has set stays, whatever the screen says it is made for.
+pub fn keeps_display_mode(text: &str) -> bool {
+    text.lines().map(str::trim).find(|l| l.starts_with("mode")).and_then(|l| l.strip_prefix("mode")).is_some_and(|m| m.trim() == "firmware")
+}
 
 /// "HH:MM" -> minutes after midnight.
 /// An error line for the byte-stream file service: the errno number, then why.
@@ -2139,10 +2143,17 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     if *m == "auto" {
                         let _ = self.fs.write_boot_setting(&mount, DISPLAY_CONF, None);
                         self.audit(None, "screen mode setting removed");
-                        out.push(format!("{}the firmware chooses the screen mode from the next start", style::OK));
+                        out.push(format!("{}from the next start the screen has the mode it says it is made for, or else the firmware's", style::OK));
                         return;
                     }
-                    let Some((w, h)) = parse_display_mode(&format!("mode {}", m)) else { out.push(err(name, "usage: display mode <width>x<height> | auto")); return };
+                    if *m == "firmware" {
+                        match self.fs.write_boot_setting(&mount, DISPLAY_CONF, Some(b"# AuroraOS screen mode, read at start\nmode firmware\n")) {
+                            Ok(()) => { self.audit(None, "screen mode left to the firmware"); out.push(format!("{}the mode that the firmware sets stays from the next start (stored in {})", style::OK, path)); }
+                            Err(e) => out.push(err(name, e.as_str())),
+                        }
+                        return;
+                    }
+                    let Some((w, h)) = parse_display_mode(&format!("mode {}", m)) else { out.push(err(name, "usage: display mode <width>x<height> | auto | firmware")); return };
                     if !self.host.display_modes().contains(&(w, h)) { out.push(err(name, &format!("{}x{} is not offered by the firmware (see `display`)", w, h))); return; }
                     let body = format!("# AuroraOS screen mode, read at start\nmode {}x{}\n", w, h);
                     match self.fs.write_boot_setting(&mount, DISPLAY_CONF, Some(body.as_bytes())) {
@@ -2167,7 +2178,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         Err(e) => out.push(err(name, e)),
                     }
                 }
-                _ => out.push(err(name, "usage: display [status | scale [auto|100..300] | mode <width>x<height> | mode auto | <output> extend|left|right|above|below [of <output>] [by <pixels>]|mirror|dark]")),
+                _ => out.push(err(name, "usage: display [status | scale [auto|100..300] | mode <width>x<height> | mode auto|firmware | <output> extend|left|right|above|below [of <output>] [by <pixels>]|mirror|dark]")),
             },
             SERIAL if !matches!(a.first().copied(), None | Some("status")) && !c.admin => out.push(err(name, "only the admin can use the serial port")),
             SERIAL => out.extend(self.host.serial(a)),

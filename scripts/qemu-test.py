@@ -5925,6 +5925,37 @@ def screens_smoke():
         n = q.mark(); q.type("end " + pid); require(r"starting another \(screen locked\)", n, 30)
         require(r"display: scale 125% \(automatic\), 1024x640 points", n, 60)
     finally: q.quit()
+    # A firmware that says what the screen is, as those of real computers do (tools/edid-shim stands in for it), and starts it in a
+    # coarser mode than its own: the system sets that one, unless the boot volume says otherwise.
+    fixture_sh("cargo build -q --locked -p aurora-edid-shim --release --target kernel/x86_64-aurora-uefi.json --target-dir target/edid-shim "
+               "-Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec")
+    import shutil
+    media = "target/screens-firmware-boot.img"; shutil.copy(INSTALL, media)
+    b = bytearray(128); b[1:7] = b"\xff" * 6; b[8:10] = (2 << 10 | 15 << 5 | 5).to_bytes(2, "big"); b[18:23] = bytes([1, 4, 0, 29, 18])   # BOE, EDID 1.4
+    w, bw, h, bh, mmw, mmh = 1920, 160, 1200, 35, 286, 179
+    b[54:56] = ((w + bw) * (h + bh) * 60 // 10000).to_bytes(2, "little")
+    b[56:62] = bytes([w & 255, bw & 255, w >> 8 << 4 | bw >> 8, h & 255, bh & 255, h >> 8 << 4 | bh >> 8]); b[66:69] = bytes([mmw & 255, mmh & 255, mmw >> 8 << 4 | mmh >> 8])
+    b[72:90] = b"\0\0\0\xfc\0" + b"Notebook\n    "; b[127] = -sum(b) & 255
+    with open("target/screens-edid.bin", "wb") as f: f.write(b)
+    fixture_sh(f"export MTOOLS_SKIP_CHECK=1; I={media}@@1M; mren -i $I ::/EFI/BOOT/BOOTX64.EFI ::/EFI/BOOT/KERNEL.EFI && "
+               "mcopy -i $I target/edid-shim/x86_64-aurora-uefi/release/aurora-edid-shim.efi ::/EFI/BOOT/BOOTX64.EFI && mcopy -i $I target/screens-edid.bin ::/edid.bin")
+    q = boot("screens-firmware", "Notebook", (370, 370), BOOT="media", BOOTIMG=media)
+    try:
+        require(r"\[ ok \] UEFI GOP 1920x1200 ")
+        require(r"\[ ok \] display: the screen says what it is \(EDID\), 13\.3 inches, made for 1920x1200 at 60 Hz")
+        require(r"display: scale 125% \(automatic\), 1536x960 points on 1920x1200 pixels")
+        q.run("display", r"out: \s*the mode that the screen says it is made for \(no setting on the boot volume\)")
+        q.run("display", r"out: [^\n]*output 0  1920x1200  primary: [^\n]*, Notebook, 13\.3 inches")
+        q.shot("screens-firmware")
+        q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
+        q.run("display mode firmware", r"out: [^\n]*the mode that the firmware sets stays from the next start")
+    finally: q.quit()
+    q = boot("screens-kept", "Notebook", (300, 300), BOOT="media", BOOTIMG=media)
+    try:
+        if re.search(r"UEFI GOP 1920x1200 ", log()): failures.append("the firmware's mode was not kept")
+        q.run("display", r"out: \s*mode chosen by the firmware, as set on the boot volume")
+    finally: q.quit()
+    os.remove(media)
 
 
 def app_surfaces(q, require):
