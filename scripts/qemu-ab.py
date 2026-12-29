@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
     shutil.copyfile(vars_, work / "vars.fd")
     root = work / "root.img"
     with root.open("wb") as f:
-        f.truncate(32 * 1024 * 1024)
+        f.truncate(48 * 1024 * 1024)
 
     tpm_state = work / "tpm"
     tpm_state.mkdir()

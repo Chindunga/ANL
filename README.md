@@ -260,7 +260,7 @@ contact, with no details of the hole.
     cargo run -p aurafs-tool -- ls target/aurora-disk.img /home
 
 `run.sh` builds and signs the user programs, then creates `target/aurora-disk.img`
-(32 MiB SATA root), `target/nvme.img` (64 MiB) and `target/usb-stick.img`
+(48 MiB SATA root), `target/nvme.img` (64 MiB) and `target/usb-stick.img`
 (16 MiB FAT) once, and rebuilds the installation media
 `target/aurora-install.img` every time. QEMU forwards host loopback port 8081 to guest port 80, so after
 signing in as `admin` and running `net serve`, `curl http://127.0.0.1:8081/welcome.txt`

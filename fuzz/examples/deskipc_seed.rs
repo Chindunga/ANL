@@ -15,7 +15,7 @@ fn main() {
         damage: vec![(0, 0, 10, 10)], surface_events: vec![(1, 1, 97, 0)], wake: 1000, ..Outcome::default() };
     save("outcome", 0, &|w| o.put(w));
     save("cmd-tick", 2, &|w| Cmd::Tick(5).put(w));
-    save("cmd-surface", 2, &|w| Cmd::SurfaceNew { id: 3, w: 32, h: 32, title: "x".into() }.put(w));
+    save("cmd-surface", 2, &|w| Cmd::SurfaceNew { id: 3, w: 32, h: 32, title: "x".into(), prog: "p".into() }.put(w));
     save("cmd-print", 2, &|w| Cmd::Print(vec!["line".into()]).put(w));
     // A session call: its number, then its arguments (`wire.rs`); 0 is the first call.
     for n in 0..8u8 { std::fs::write(dir.join(format!("call-{n}")), [1, n, 0, 0, 0, 0]).expect("write"); }

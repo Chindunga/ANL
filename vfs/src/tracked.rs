@@ -29,7 +29,7 @@ impl TrackedVolume {
             inner,
             // No reuse, even across distinct VFS instances. On exhaustion
             // new mounts remain usable but cannot be moved from asynchronously.
-            incarnation: Cell::new(NEXT_MOUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()),
+            incarnation: Cell::new(NEXT_MOUNT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()),
             revision: Cell::new(Some(0)),
             backend: Cell::new(backend),
         })
@@ -54,7 +54,7 @@ impl Volume for TrackedVolume {
     fn move_revision(&self) -> Option<(u64, u64)> {
         let epoch = self.inner.move_backend_epoch()?;
         if self.backend.replace(Some(epoch)) != Some(epoch) {
-            self.incarnation.set(NEXT_MOUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok());
+            self.incarnation.set(NEXT_MOUNT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok());
             self.invalidate();
         }
         Some((self.incarnation.get()?, self.revision.get()?))

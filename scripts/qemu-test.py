@@ -267,7 +267,7 @@ def security_smoke():
     import hashlib
     root = "target/security-smoke-root.img"
     with open(root, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     def digest():
         with open(root, "rb") as image:
             return hashlib.file_digest(image, "sha256").digest()
@@ -321,7 +321,7 @@ def secure_boot_smoke():
     """Firmware must reject the unsigned build and start the signed one."""
     root = "target/secure-boot-root.img"
     with open(root, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     for signed in (False, True):
         media = "target/aurora-install" + ("-uefi-signed" if signed else "") + ".img"
         q = Qemu(f"secure-boot-{signed}", args=("-global", "driver=cfi.pflash01,property=secure,value=on"),
@@ -392,7 +392,7 @@ def account_smoke():
     password = "dummy aurora admin 67"
     root = "target/enrollment-root.img"
     with open(root, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     tool = ["cargo", "run", "-q", "-p", "aurafs-tool", "--"]
     shell = r"proc: spawned aush pid \d+ uid 0"
 
@@ -1684,7 +1684,7 @@ def native_probe_smoke():
     import hashlib
     disk = "target/native-probe-sentinel.img"
     with open(disk, "wb") as f:
-        f.truncate(32 * 1024 * 1024)  # Looks blank; normal boot would format it.
+        f.truncate(48 * 1024 * 1024)  # Looks blank; normal boot would format it.
     def digest():
         with open(disk, "rb") as f:
             return hashlib.file_digest(f, "sha256").digest()
@@ -1745,7 +1745,7 @@ def task_manager_smoke():
 
     disk = "target/task-manager-smoke-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("task-manager", DISK=disk)
     q.key_delay = 0.17  # Allow key release and redraw on slow TCG hosts.
     try:
@@ -1882,7 +1882,7 @@ def accessibility_smoke():
         tag = f"keyboard-{transport}"
         disk = f"target/{tag}-root.img"
         with open(disk, "wb") as image:
-            image.truncate(32 * 1024 * 1024)
+            image.truncate(48 * 1024 * 1024)
         q = Qemu(tag, DISK=disk, USBSET=transport)
         q.key_delay = 0.17
         try:
@@ -2246,7 +2246,7 @@ def app_permissions_smoke():
 
     disk = "target/apps-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("apps", DISK=disk)
     try:
         require(r"frame: [^\n]*locked=true")
@@ -2400,7 +2400,7 @@ def prism_smoke():
             raise RuntimeError(f"prism workflow did not reach {pat!r}")
     disk = "target/prism-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("prism", DISK=disk)
     try:
         require(r"frame: [^\n]*locked=true")
@@ -2470,7 +2470,7 @@ def process_smoke():
             raise RuntimeError(f"process workflow did not reach {pat!r}")
     disk = "target/process-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("process", DISK=disk)
     try:
         require(r"frame: [^\n]*locked=true")
@@ -2828,7 +2828,7 @@ def services_smoke():
         return m
     disk = "target/services-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     # The clock at the start, a Friday noon, for the calendar job.
     q = Qemu("services", DISK=disk, RTC="2026-12-25T12:00:00")
     powered_off = False
@@ -3043,7 +3043,12 @@ def services_smoke():
             time.sleep(1)
         else: raise RuntimeError(f"the job does not follow the time zone: {m and m.group(1)}")
         # Orderly power off: initd stops its units, dependents first, then the machine turns off.
-        n = q.mark(); q.run("keyboard us gr", r"keyboard: layout us,gr"); require(r"\[ ok \] config: keyboard us,gr \(from configd\)", n)
+        n = q.mark(); q.run("keyboard us gr", r"keyboard: layout us,gr")
+        for _ in range(20):
+            k = q.mark(); q.run("read /etc/aura/settings", r"out: [^\n]*timezone UTC-5|timezone UTC-5\n")
+            if re.search(r"keyboard us,gr\b", log()[k:]): break
+            time.sleep(0.5)
+        else: raise RuntimeError("configd did not keep the keyboard layouts")
         n = q.mark(); q.run("power off", r"asking initd \(pid " + new + r"\) to stop every service first")
         for pat in [r"initd: shutdown requested", r"initd: shutdown: stopping echod", r"initd: every unit stopped; exiting",
                     r"initd \(pid " + new + r"\) stopped every service and exited", r"power off requested \(ACPI S5\)"]:
@@ -3296,7 +3301,7 @@ def swap_partition_smoke():
         return m
     disk, swapimg = "target/swappart-root.img", "target/swappart-swap.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     with open(swapimg, "wb") as image:
         image.truncate(64 * 1024 * 1024)
     r = subprocess.run(["sfdisk", "--quiet", swapimg], input="label: gpt\nstart=2048, type=0657FD6D-A4AB-43C4-84E5-0933C84B4F4F\n",
@@ -3337,7 +3342,7 @@ def sync_reclaim_smoke():
         return m
     disk = "target/syncreclaim-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("sync-reclaim", DISK=disk, SMP="5")
     try:
         require(r"frame: [^\n]*locked=true")
@@ -3365,7 +3370,7 @@ def kaslr_smoke():
     """Two boots: the kernel moves itself to a random address each time, and the boot carries on to the sign-in screen."""
     disk = "target/kaslr-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     seen = []
     for k in range(2):
         q = Qemu(f"kaslr{k}", DISK=disk)
@@ -3395,7 +3400,7 @@ def flush_order_smoke():
     if os.path.exists(trace): os.remove(trace)
     disk = "target/flush-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("flush-order", ["-trace", "ide_bus_exec_cmd", "-trace", "pci_nvme_flush_ns", "-D", trace], DISK=disk)
     def events():
         try:
@@ -3591,7 +3596,7 @@ def hostile_driver_smoke():
         print(f"  hostile device ({unit}): writes to 0x100000, past its buffer and to the stale buffer {stale} were all blocked")
     disk = "target/hostile-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     # VT-d on, and edu's DMA engine not clamped to 28 bits, so the device itself can attack (roadmap 7.1).
     q = Qemu("hostile-driver", ["-device", "intel-iommu", "-device", "edu,dma_mask=0xffffffffffffffff"], DISK=disk)
     try:
@@ -3666,7 +3671,7 @@ def entropy_smoke():
         return m
     disk = "target/entropy-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("entropy", DISK=disk, CPU="max,rdrand=off,rdseed=off")
     runs = []
     try:
@@ -3699,7 +3704,7 @@ def acl_smoke():
         return m
     disk = "target/acl-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("acl", DISK=disk)
     try:
         require(r"frame: [^\n]*locked=true", 0, 240)
@@ -4084,7 +4089,7 @@ def hotswap_smoke():
     subprocess.run(["mcopy", "-i", hot, "target/hotswap-note.txt", "::/note.txt"], check=True, env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
     # Its own blank root disk: the shared one keeps PINs other suites changed.
     root = "target/hotswap-root.img"
-    with open(root, "wb") as image: image.truncate(32 * 1024 * 1024)
+    with open(root, "wb") as image: image.truncate(48 * 1024 * 1024)
     q = Qemu("hotswap", DISK=root, args=["-device", "pcie-root-port,id=rp1,chassis=1,slot=1",
                               "-global", "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off"])
     try:
@@ -4349,7 +4354,7 @@ def sandbox_smoke():
         return m
     disk = "target/sandbox-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("sandbox", DISK=disk)
     try:
         require(r"frame: [^\n]*locked=true", 0, 240)
@@ -4405,7 +4410,7 @@ def audit_smoke():
         return m
     disk = "target/audit-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("audit", DISK=disk)
     try:
         require(r"frame: [^\n]*locked=true", 0, 240)
@@ -4512,7 +4517,7 @@ def attest_smoke():
         if r.returncode: raise RuntimeError("mcopy: " + r.stderr)
     disk = "target/attest-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     sw = tpm()
     q = Qemu("attest", tpm_args, DISK=disk, NVME=nvme)
     try:
@@ -4587,7 +4592,7 @@ def sysfuzz_smoke():
         return m
     disk = "target/sysfuzz-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("sysfuzz", DISK=disk)
     try:
         require(r"frame: [^\n]*locked=true", 0, 240)
@@ -4635,7 +4640,7 @@ def hardening_smoke():
         return m
     disk = "target/hardening-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("hardening", DISK=disk)
     try:
         require(r"frame: [^\n]*locked=true", 0, 240)
@@ -4781,7 +4786,7 @@ def elevation_smoke():
         return m
     disk = "target/elevation-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("elevation", DISK=disk)
     try:
         require(r"frame: [^\n]*locked=true", 0, 240)
@@ -4836,7 +4841,7 @@ def acpi_events_smoke():
         return m
     disk = "target/acpi-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("acpi", args=["-device", "igb"], DISK=disk, POWER_SSDT_HOT="1")
     off = False
     try:
@@ -4982,7 +4987,7 @@ def usb_smoke():
         return m
     disk = "target/usb-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     sticks = {"fx": ("FLAKYX", "xhci.0,port=6"), "fe": ("FLAKYE", "ehci.0,port=4"), "fu": ("FLAKYU", "uhci.0,port=2")}
     args, blob = [], random.Random(7).randbytes(300_000)
     with open("target/usb-blob.bin", "wb") as f: f.write(blob)
@@ -5097,7 +5102,7 @@ def ec_smoke():
         return m
     disk = "target/ec-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("ec", args=["-device", "aurora-ec,id=ec", "-acpitable", "file=acpidev/testdata/ec.aml"], DISK=disk)
     off = False
     poke = lambda reg, v: q.mon(f"qom-set /machine/peripheral/ec poke {reg << 8 | v}", 0.2)
@@ -5159,7 +5164,7 @@ def iommu_smoke():
         return m
     disk = "target/iommu-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     # The same on both kinds of unit.
     for unit, name in (("amd-iommu", r"AMD-Vi, \d+ unit\(s\), the first at 0x[0-9a-f]+,"), ("intel-iommu", r"VT-d \d+\.\d+ at 0x[0-9a-f]+")):
         q = Qemu("iommu-" + unit, args=["-device", unit + (AMD_REMAP if unit == "amd-iommu" else "")], DISK=disk)
@@ -5233,7 +5238,7 @@ def ipv6_smoke():
         if not m: raise RuntimeError(f"ipv6 workflow did not reach {pat!r}")
         return m
     disk = "target/ipv6-root.img"
-    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    with open(disk, "wb") as image: image.truncate(48 * 1024 * 1024)
     link = v6link.Link(47112, 47111)
     # A hub joins the adapter, QEMU's IPv4 network (DHCP and a resolver) and the router.
     net = ["-netdev", "user,id=u0,ipv6=off", "-netdev", "hubport,id=h1,hubid=1,netdev=u0", "-netdev", "hubport,id=h2,hubid=1,netdev=d0"]
@@ -5385,7 +5390,7 @@ def firewall_smoke():
         except Exception: return 0
     disk = "target/firewall-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("firewall", DISK=disk)
     try:
         require(r"dhcp: lease 10\.0\.2\.15", 0, 240)
@@ -5628,7 +5633,7 @@ def nic_vendor_smoke(nic="rtl8139", drv=None, legacy=False):
         except Exception: return 0
     disk = f"target/{nic}-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     for f in ("target/lpt.out", "target/com2.out") if legacy else ():
         if os.path.exists(f): os.remove(f)
     # The same boot checks the legacy ports: LPT1 printing into a file, COM2 as the second serial port.
@@ -5717,7 +5722,7 @@ def display_smoke():
         for (w, h), nxt in (((1920, 1080), "1024x768"), ((1024, 768), None)):
             with open(conf, "w") as f: f.write(f"mode {w}x{h}\n")
             disk = "target/display-root.img"
-            with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+            with open(disk, "wb") as image: image.truncate(48 * 1024 * 1024)
             pictures_volume("target/display-nvme.img")
             q = Qemu(f"display-{w}", DISK=disk, NVME="target/display-nvme.img")
             try:
@@ -6627,7 +6632,7 @@ def aurafs_data_smoke():
         if not m: raise RuntimeError(f"aurafs-data workflow did not reach {pat!r}")
         return m
     disk, data = "target/aurafs-data-root.img", "target/aurafs-data.img"
-    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    with open(disk, "wb") as image: image.truncate(48 * 1024 * 1024)
     # The volume sits in a GPT partition, as on a real data disk (a whole-disk AuraFS would be taken for the root).
     vol = "target/aurafs-data-vol.img"
     for f in (data, vol):
@@ -6695,7 +6700,7 @@ def mend_smoke():
     disk, data, vol = "target/mend-root.img", "target/mend-data.img", "target/mend-vol.img"
     for f in (disk, data, vol):
         if os.path.exists(f): os.remove(f)
-    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    with open(disk, "wb") as image: image.truncate(48 * 1024 * 1024)
     tool("mkfs", vol, "32")
     with open(data, "wb") as f: f.truncate(40 * 1024 * 1024)
     subprocess.run(["sfdisk", "-q", data], input='label: gpt\nstart=2048, size=65536, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="Aurora Data"\n', text=True, check=True)
@@ -6885,7 +6890,7 @@ def faults_smoke():
         return m
     disk = "target/faults-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("faults", DISK=disk)
     try:
         require(r"frame: [^\n]*locked=true", 0, 240)
@@ -6993,7 +6998,7 @@ def power_cut_smoke():
         if not m: raise RuntimeError(f"power-cut workflow did not reach {pat!r}")
         return m
     disk = "target/power-cut-root.img"
-    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    with open(disk, "wb") as image: image.truncate(48 * 1024 * 1024)
     def content(r, i): return f"round {r} file {i} " + "x" * (24 + 7 * i)
     written = []          # (path, content) typed before a cut
     replays = 0
@@ -7194,7 +7199,7 @@ def vpn_smoke():
         return False
     disk = "target/vpn-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     up = r"vpn: handshake with [^\n]*:51820 complete \(WireGuard, wgproto in netd\)"
     q = Qemu("vpn", DISK=disk)
     try:
@@ -7326,7 +7331,7 @@ def wifi_smoke():
         return False
     disk = "target/wifi-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     netdev = "dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=47101,remote.type=inet,remote.host=127.0.0.1,remote.port=47102"
     q = Qemu("wifi", DISK=disk, NETDEV=netdev)
     try:
@@ -7529,7 +7534,7 @@ def check_uaccess(q):
 
 def uaccess_smoke():
     disk = "target/uaccess-root.img"
-    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    with open(disk, "wb") as image: image.truncate(48 * 1024 * 1024)
     q = Qemu("uaccess", DISK=disk)
     try:
         if not wait_for(r"frame: [^\n]*locked=true", 0, 240): raise RuntimeError("uaccess: no lock screen")
@@ -7569,7 +7574,7 @@ def updates_smoke():
     print(index("--deltas").strip())
     if not os.path.exists(folder + "/appdemo-1.0.0-1.2.0.aad"): raise RuntimeError("no delta was made")
     disk = "target/updates-root.img"
-    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    with open(disk, "wb") as image: image.truncate(48 * 1024 * 1024)
     server = updateserver.Server(folder); secure = updateserver.Server(folder, TLS + "server"); liar = updateserver.Server(folder, TLS + "untrusted")
     forged, web = updateserver.Server(folder, TLS + "forged"), updateserver.Server(folder, TLS + "web")
     at = f"10.0.2.2:{server.port}"
@@ -7741,7 +7746,7 @@ def system_update_smoke():
     if os.path.exists(media): os.remove(media)
     first = system("0.9.0", 1, made)
     run("bash", "scripts/make-ab-media.sh", "target/aurora-install-test-serial.img", media, made + "/selector.efi", pub, first + ".efi", first + ".man")
-    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    with open(disk, "wb") as image: image.truncate(48 * 1024 * 1024)
     shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd", nv)
     os.makedirs(made + "/tpm")
     if abtpm.counter(made + "/tpm", made, 1, make=True) != 1: raise RuntimeError("the TPM's counter does not start at 1")
@@ -7862,7 +7867,7 @@ def volume_smoke():
         if not m: raise RuntimeError(f"volume workflow did not reach {pat!r}")
         return m
     disk, img, wav, tone = "target/volume-root.img", "target/volume-tone.img", "target/volume-out.wav", "target/volume-tone.wav"
-    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    with open(disk, "wb") as image: image.truncate(48 * 1024 * 1024)
     for f in (img, wav):
         if os.path.exists(f): os.remove(f)
     r = sh(f"ffmpeg -v error -y -f lavfi -i \"aevalsrc='0.5*sin(2*PI*400*t)|0.5*sin(2*PI*400*t)':s=48000:d=300\" -c:a pcm_s16le {tone} && truncate -s 80M {img} && mkfs.fat -F 32 -n TONE {img} && mcopy -i {img} {tone} ::/tone.wav")
@@ -7953,7 +7958,7 @@ def clock_smoke():
         if not m: raise RuntimeError(f"clock workflow did not reach {pat!r}")
         return m
     disk = "target/clock-root.img"
-    with open(disk, "wb") as image: image.truncate(32 * 1024 * 1024)
+    with open(disk, "wb") as image: image.truncate(48 * 1024 * 1024)
     server = ntpserver.Server()
     at = f"10.0.2.2:{server.port}"
     q = Qemu("clock", DISK=disk, RTC="2026-03-01T10:00:00")
@@ -8825,7 +8830,7 @@ def sessions_smoke():
         return n
     disk = "target/sessions-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("sessions", DISK=disk)
     try:
         require(r"frame: [^\n]*locked=true", 0, 240)
@@ -8947,7 +8952,7 @@ def sasbay_smoke():
         subprocess.run(["mcopy", "-i", img, "target/sasbay-note.txt", "::/note.txt"], check=True, env=env)
         imgs[name] = img
     root = "target/sasbay-root.img"
-    with open(root, "wb") as image: image.truncate(32 * 1024 * 1024)
+    with open(root, "wb") as image: image.truncate(48 * 1024 * 1024)
     q = Qemu("sasbay", DISK=root, args=["-device", "megasas-gen2,id=sas0",
         "-device", "pcie-root-port,id=rp1,chassis=1,slot=1", "-global", "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
         "-drive", f"if=none,id=sasboot,format=raw,file={imgs['boot']}",
@@ -9447,7 +9452,7 @@ def bmc_smoke():
             raise RuntimeError(f"BMC workflow did not reach {pat!r}")
         return m
     root = "target/bmc-root.img"
-    with open(root, "wb") as image: image.truncate(32 * 1024 * 1024)
+    with open(root, "wb") as image: image.truncate(48 * 1024 * 1024)
     sock = os.path.abspath("target/bmc.sock")
     bmc = FakeBmc(sock)
     q = Qemu("bmc", DISK=root, args=["-chardev", f"socket,id=ipmi0,path={sock},reconnect-ms=1000",
@@ -9592,7 +9597,7 @@ if os.environ.get("ONLY") == "performance-live":
     import hashlib
     disk = "target/performance-live-unmounted.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     def digest():
         with open(disk, "rb") as image:
             return hashlib.file_digest(image, "sha256").digest()
@@ -9637,7 +9642,7 @@ if os.environ.get("ONLY") == "accounts":
 if os.environ.get("ONLY") == "icons":
     disk = "target/icons-smoke-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     q = Qemu("icons", DISK=disk)
     try:
         def require(pat, after=0):
@@ -9673,7 +9678,7 @@ if os.environ.get("ONLY") == "player":
     DISK = "target/player-smoke-root.img"
     os.environ["DISK"] = DISK
     with open(DISK, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     boot9()
     print_limits(); print("FAILURES:", failures) if failures else print("PLAYER SMOKE PASSED")
     sys.exit(1 if failures else 0)
@@ -9683,7 +9688,7 @@ if os.environ.get("ONLY") == "local-dns":
         sys.exit("local-dns requires LOCAL_DNS=1 in an isolated test namespace")
     root = "target/local-dns-root.img"
     with open(root, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(48 * 1024 * 1024)
     capture = "target/local-dns.pcap"
     resumed = False
     q = Qemu("local-dns", DISK=root, NETDUMP=capture)
@@ -9711,7 +9716,7 @@ if os.environ.get("ONLY") == "local-dns":
 if os.environ.get("ONLY") == "perfbase":
     # The process suite's `perfbase` numbers alone, three rounds, for comparing two builds of the disk or call path.
     root = "target/perfbase-root.img"
-    with open(root, "wb") as image: image.truncate(32 * 1024 * 1024)
+    with open(root, "wb") as image: image.truncate(48 * 1024 * 1024)
     q = Qemu("perfbase", DISK=root)
     got = {}
     try:
@@ -9735,7 +9740,7 @@ if os.environ.get("ONLY") == "perfbase":
 if os.environ.get("ONLY") == "netperf":
     # `nettest perf` alone, for work on the network path (the main suite runs it too, among everything else).
     root = "target/netperf-root.img"
-    with open(root, "wb") as image: image.truncate(32 * 1024 * 1024)
+    with open(root, "wb") as image: image.truncate(48 * 1024 * 1024)
     q = Qemu("netperf", DISK=root, NETDUMP="target/netperf.pcap")
     try:
         wait_for("First frame presented", timeout=90); q.home(); signin(q)

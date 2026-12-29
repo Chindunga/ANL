@@ -68,8 +68,9 @@ fn main() -> i32 {
     let probe = unsafe { cap.add((MMAP_MAX_REGIONS + 1) * 4096) };
     unsafe { probe.write_volatile(0xC5); }
     let mut split_ok = true;
-    for i in 0..MMAP_MAX_REGIONS - 1 {
-        split_ok &= mprotect(unsafe { cap.add(i * 4096) }, 4096, false).is_ok();
+    // Every other page: neighbours with the same rights are one region.
+    for i in 0..MMAP_MAX_REGIONS / 2 {
+        split_ok &= mprotect(unsafe { cap.add(2 * i * 4096) }, 4096, false).is_ok();
     }
     ok("region splits respect the quota", split_ok && mem_stat(STAT_REGIONS) == MMAP_MAX_REGIONS as u64 && mprotect(probe, 4096, false) == Err(Errno::NoMem));
     ok("refused split unmap preserves data", munmap(probe, 4096) == Err(Errno::NoMem) && unsafe { probe.read_volatile() } == 0xC5);

@@ -29,7 +29,7 @@ OVMF_CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
 cp "${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}" target/OVMF_VARS.fd
 # Persistent AuraFS disk: created blank once; the kernel formats it on first boot.
 DISK=${DISK:-target/aurora-disk.img}
-[[ -f "$DISK" ]] || { truncate -s 32M "$DISK"; echo "created blank $DISK (32 MiB)"; }
+[[ -f "$DISK" ]] || { truncate -s 48M "$DISK"; echo "created blank $DISK (48 MiB)"; }
 # Second drive on NVMe and a USB flash drive (FAT, made once) for the hardware tests.
 # The NVMe drive is a GPT disk with one FAT32 partition ("AURORA-DATA"),
 # filled by mtools, so the file system layer is tested against volumes made
