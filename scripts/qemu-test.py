@@ -8227,11 +8227,36 @@ def apps_smoke():
             n = q.mark(); q.mon("sendkey print", 0.3); require(r"toast: Screenshot: ", n, 60); time.sleep(1.0); q.shot("notice-buttons")
             if "notifications: sounds" in log()[n:]: failures.append("notices: a sound though there is to be none")
             n = q.mark(); q.click(1200, 126); require(r"notification: button 2", n); require(r"files: /home/alice/Pictures \(2 items", n); time.sleep(0.5); q.shot("notice-shown")
-        # Each on its own, so that all that is wrong shows in one run.
-        for app in (calculator, archive, clocks, notices):
+        def windows():
+            # A person who wants it finds their windows again after the machine was off: here Clock, an archive that was moved, a
+            # text and the Terminal. What is kept is the same before and after.
+            nonlocal q, first
+            terminal(); q.run("wins reopen on"); q.run("put ~/plan.txt milk", r"out: wrote [^\n]*plan\.txt")
+            n = q.mark(); q.run("open ~/letters.zip"); x, y = window("[^\"]*", 560, 420, n); require(r"proc: archive: opened, 5 entries", n, 30)
+            q.drag(x + 200, y - 20, x + 380, y + 60); terminal()
+            q.run("open ~/plan.txt"); require(r"wm: open Notes", n); terminal()
+            def kept():
+                n = q.mark(); q.run("read ~/.aura-windows", r"out: desk 0"); time.sleep(0.5)
+                return re.findall(r"out: (\d [-+] [^\n]*?)\r?\n", log()[n:])
+            require(r"windows: 5 kept for the next sign-in", n, 10); time.sleep(2.5); before = kept(); q.shot("windows-before")
+            if len(before) != 5 or "own Terminal" not in before[-1]: raise RuntimeError(f"what is kept: {before}")
+            q.run("power off", r"asking initd"); q.p.wait(90)
+            q.quit(); first = log()
+            q = Qemu("apps-2", DISK=disk, NVME=nvme)
+            require(r"frame: [^\n]*locked=true", 0, 240); q.home(); signin(q)
+            require(r"windows: 3 back, 2 program\(s\) to start", 0); require(r"proc: archive: opened, 5 entries", 0, 60); require(r"proc: clocks: ready, 4 places", 0, 60)
+            for app in ("archive", "clocks"): require(rf"windows: {app} is back at ", 0, 30)
+            time.sleep(1.5); q.shot("windows-after")
+            # The keyboard is in the Terminal, which was in front, and stayed there while the programs came.
+            after = kept()
+            if after != before: failures.append(f"windows: they are not as they were: {before} and then {after}")
+            if (t := log()).count("event: start archive: ok") != 1 or t.count("event: start clocks: ok") != 1: failures.append("windows: a program was started more than once")
+        # Each on its own, so that all that is wrong shows in one run. (The last one turns the machine off and on.)
+        first = ""
+        for app in (calculator, archive, clocks, notices, windows):
             try: app()
             except RuntimeError as e: failures.append(f"{app.__name__}: {e}"); q.shot(f"app-{app.__name__}-stuck"); print("FAILED", failures[-1])
-        if re.search(r"(?:auckland|Letters/|outside)", "\n".join(l for l in log().splitlines() if l.startswith("proc: "))): failures.append("apps: a name or what was typed is in an app's log lines")
+        if re.search(r"(?:auckland|Letters/|outside)", "\n".join(l for l in (first + log()).splitlines() if l.startswith("proc: "))): failures.append("apps: a name or what was typed is in an app's log lines")
     finally:
         q.quit()
     # What Clock rang, bit for bit in what the card played.

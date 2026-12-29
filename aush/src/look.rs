@@ -15,6 +15,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         Ok(())
     }
 
+    /// See `Provider::keep_windows`: a private file in the person's home, which goes when there is nothing to remember.
+    pub fn keep_windows(&mut self, list: &str) -> Result<(), String> {
+        let (c, path) = (self.cred(), format!("{}/{}", self.me.home.trim_end_matches('/'), aurora_gfx::desktop::again::FILE));
+        let done = if list.is_empty() { self.fs.remove(&c, &path) } else { self.fs.write_file(&c, &path, list.as_bytes(), false) };
+        match done { Err(e) if !(list.is_empty() && e == aurafs::FsError::NotFound) => Err(String::from(e.as_str())), _ => Ok(()) }
+    }
+
     /// Whether the signed-in person can have this file as their wallpaper, and how long it is. What has a level above public
     /// cannot be: it would show in every picture of the screen, and to whoever passes by.
     pub fn wallpaper_file(&mut self, path: &str) -> Result<u64, String> {

@@ -232,7 +232,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: VAULT,   name: "vault",   args: "[rotate <pin>]",  about: "encryption at rest, keys and escrow; rotate replaces your file key", alias: "fscrypt" },
     CallDef { id: VOLUME,  name: "volume",  args: "[0..100 | up | down | mute | unmute]", about: "how loud it is; what is chosen is kept for you", alias: "" },
     CallDef { id: VOLUMES, name: "volumes", args: "[unlock|lock|encrypt|keys|rekey|erase ...]", about: "every mounted file system: AuraFS, /media and encrypted disks", alias: "mount" },
-    CallDef { id: WINS,    name: "wins",    args: "",                about: "list open windows",                       alias: "wmctrl" },
+    CallDef { id: WINS,    name: "wins",    args: "[reopen on|off]", about: "list open windows; open them again at sign-in", alias: "wmctrl" },
     CallDef { id: WIPE,    name: "wipe",    args: "",                about: "clear the terminal",                      alias: "clear" },
 ];
 

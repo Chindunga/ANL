@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 41;
+pub const ABI_MINOR: u32 = 42;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -469,6 +469,10 @@ pub const CALL_STAT: u8 = 0xF9;
 /// keyboard focus, and the caller must be able to read the file itself, as for `SURF_PLAY` (`Acces` otherwise). `Again` while
 /// something else asks the person.
 ///
+/// The file that shows (ABI 1.42): `SURF_DOCUMENT` id u32, path (from the root, at most `SURF_DOCUMENT_MAX` bytes; none: no file).
+/// A person can have their windows opened again at the next sign-in: an installed app is started with that path then. The caller
+/// must be able to read the file itself, as for `SURF_PLAY`.
+///
 /// Notifications with buttons (ABI 1.39): `SURF_NOTIFY_ACT` id u32, number u32, flags u8, text (UTF-8, at most `SURF_NOTE_ACT_MAX`
 /// bytes). The lines of the text are the title, the body (it may be empty) and up to two buttons, 1 to `SURF_NOTE_BUTTON` characters
 /// each. The number is the program's own: a notification with the same one is replaced, and no text at all takes it back (`ok`, or
@@ -534,6 +538,9 @@ pub const SURF_MENUS: u8 = 18;
 pub const SURF_PRINT: u8 = 19;
 /// ABI 1.39.
 pub const SURF_NOTIFY_ACT: u8 = 20;
+/// ABI 1.42.
+pub const SURF_DOCUMENT: u8 = 21;
+pub const SURF_DOCUMENT_MAX: usize = 1024;
 /// In the flags of `SURF_NOTIFY_ACT`: without the notification sound, as the program makes one of its own.
 pub const SURF_NOTE_QUIET: u8 = 1;
 /// Characters of a button's word, and the bytes of all of a notification with buttons.

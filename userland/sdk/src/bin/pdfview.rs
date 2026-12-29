@@ -165,6 +165,7 @@ impl Viewer {
         self.path = String::from(path);
         let (dir, name) = split(path);
         let _ = cx.set_title(name);
+        let _ = cx.set_document(path);
         self.watch = fs::Watch::new(dir).ok();
         (self.doc, self.view, self.look_at, self.locked, self.chosen, self.web, self.said) = (None, None, None, false, None, None, (usize::MAX, 0));
         self.words.clear(); self.links.clear(); self.back.clear(); self.contents.clear();

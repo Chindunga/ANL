@@ -1338,6 +1338,11 @@ pub fn app_of(pid: u32) -> Option<(String, u16)> {
     without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; find(&mut s.tasks, pid).map(|t| (text(if t.app { &t.appname } else { &t.name }), t.declared)) })
 }
 
+/// The app package process `pid` runs, if it is one that person `uid` started.
+pub fn package_of(pid: u32, uid: u32) -> Option<String> {
+    without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; find(&mut s.tasks, pid).filter(|t| t.app && t.uid == uid).map(|t| text(&t.appname)) })
+}
+
 /// Takes the lines process `pid` has written so far (they do not reach the kernel log).
 pub fn take_lines(pid: u32) -> Vec<String> {
     without_interrupts(|| {

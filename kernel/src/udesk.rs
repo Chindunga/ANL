@@ -317,7 +317,7 @@ impl Screen {
             match Remote::start(w, h, p, Vec::new(), clock.clone()) { Ok(nr) => Screen::Remote(nr, n), Err(_) => Screen::Local(Box::new(Desktop::new(w, h, fonts(), p, Vec::new(), clock))) }
         } else { Screen::Local(Box::new(Desktop::new(w, h, fonts(), p, Vec::new(), clock))) };
         next.carry(cursor, zoom, p);
-        next.lock("desktop restarted", p);
+        next.lock(aurora_gfx::desktop::FAILED, p);
         *self = next;
         Some(Outcome { redraw: 2, media: 2, ..Outcome::default() })
     }
@@ -374,6 +374,10 @@ impl Screen {
     }
     pub fn resume(&mut self, p: &mut dyn Provider, now_ms: u64, fresh: bool) {
         match self { Screen::Local(d) => d.resume(p, now_ms, fresh), _ => { self.go(Cmd::Resume { now_ms, fresh }, p); } }
+    }
+    /// The machine goes off or starts again: what is open now is what the person had open.
+    pub fn leaving(&mut self, p: &mut dyn Provider) {
+        match self { Screen::Local(d) => d.leaving(p), _ => { self.go(Cmd::Leaving, p); } }
     }
     pub fn close(&mut self, app: App, p: &mut dyn Provider) {
         match self { Screen::Local(d) => d.close(app), _ => { self.go(Cmd::Close(app), p); } }
@@ -546,9 +550,9 @@ impl Screen {
     /// The `desktopd` process (None while the desktop runs in the kernel, which takes no program windows).
     pub fn desktop_pid(&self) -> Option<u32> { match self { Screen::Remote(r, _) => Some(r.pid), Screen::Local(_) => None } }
     /// A window for surface `id`: where its pixels go in `desktopd` (0 or None: refused).
-    pub fn surface_new(&mut self, id: u32, w: u32, h: u32, title: &str, p: &mut dyn Provider) -> Option<u64> {
+    pub fn surface_new(&mut self, id: u32, w: u32, h: u32, title: &str, prog: &str, p: &mut dyn Provider) -> Option<u64> {
         if matches!(self, Screen::Local(_)) { return None; }
-        self.go(Cmd::SurfaceNew { id, w, h, title: String::from(title) }, p).map(|o| o.surface_addr)
+        self.go(Cmd::SurfaceNew { id, w, h, title: String::from(title), prog: String::from(prog) }, p).map(|o| o.surface_addr)
     }
     pub fn surface_commit(&mut self, id: u32, p: &mut dyn Provider) -> Redraw {
         if matches!(self, Screen::Local(_)) { return Redraw::None; }

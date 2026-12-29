@@ -2468,3 +2468,23 @@ fn a_newer_system_goes_into_the_other_slot() {
     assert!(s.exec("pkg check").lines.join("\n").contains("starts without the boot selector"));
     assert!(s.system_row().is_none() && s.install_system().is_err());
 }
+
+/// Which windows are open is kept in a file of the person's own, and only while they want them opened again.
+#[test]
+fn windows_open_again_if_the_person_wants_it() {
+    let mut s = session("alice");
+    s.exec("unlock 1111");
+    let r = s.exec("wins reopen on");
+    assert!(r.effects.contains(&Effect::Look("reopen".into(), "on".into())), "{:?}", r.effects);
+    assert!(text(&s.exec("read ~/.aura-prefs")).contains("reopen on"));
+    for bad in ["wins reopen", "wins reopen maybe", "wins on"] { let r = s.exec(bad); assert!(r.effects.is_empty() && text(&r).contains("usage: wins [reopen on|off]"), "{bad}"); }
+    assert_eq!(s.exec("wins").effects, [Effect::Windows]);
+    s.keep_windows("desk 0\n0 + . 1 2 300 400 own Files\t/home/alice/Taxes\n").unwrap();
+    assert!(text(&s.exec("read ~/.aura-windows")).contains("Taxes"));
+    let st = s.fs.stat(&s.cred(), "/home/alice/.aura-windows").unwrap();
+    assert_eq!(st.sphere, Sphere::Private);
+    s.keep_windows("").unwrap();
+    assert!(s.fs.stat(&s.cred(), "/home/alice/.aura-windows").is_err());
+    // Nothing there to forget.
+    s.keep_windows("").unwrap();
+}

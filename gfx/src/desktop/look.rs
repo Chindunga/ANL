@@ -14,7 +14,7 @@ pub fn known(key: &str, value: &str) -> bool {
         "accent" => value == "auto" || accent(value).is_some(),
         "keys" => crate::keys::Own::parse(value).is_some(),
         "volume" => crate::volume::parse(value).is_some(),
-        "bell" => matches!(value, "on" | "off"),
+        "bell" | "reopen" => matches!(value, "on" | "off"),
         "picture" => value.starts_with('/') && !value.contains(char::is_control),
         _ => false,
     }
@@ -105,14 +105,15 @@ impl Desktop {
         if let Some(i) = (0..2).find(|&i| sysui::mode_rect(i).contains(lx, ly)) { self.choose_mode(i == 1, p); }
         else if let Some(i) = (0..=WALLPAPERS.len()).find(|&i| sysui::wall_rect(w, i).contains(lx, ly)) { self.choose_wall(i, p); }
         else if let Some(i) = (0..=PRISM.len()).find(|&i| sysui::swatch_rect(i).contains(lx, ly)) { self.choose_accent(i.checked_sub(1), p); }
+        else if sysui::again_rect(w).contains(lx, ly) { self.choose_again(p); }
     }
 
-    /// Appearance from the keyboard: Up and Down choose mode, wallpaper or accent; Left and Right change it.
+    /// Appearance from the keyboard: Up and Down choose mode, wallpaper, accent or the windows of last time; Left and Right change it.
     pub(super) fn look_key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
         let sel = self.settings.look.sel;
         let step: i32 = match k {
             Key::Up => { self.settings.look.sel = sel.saturating_sub(1); 0 }
-            Key::Down => { self.settings.look.sel = (sel + 1).min(2); 0 }
+            Key::Down => { self.settings.look.sel = (sel + 1).min(3); 0 }
             Key::Left => -1,
             Key::Right | Key::Enter | Key::Char(' ') => 1,
             _ => return Redraw::None,
@@ -126,13 +127,14 @@ impl Desktop {
                     let n = WALLPAPERS.len() as i32 + !look.own.is_empty() as i32;
                     self.choose_wall((look.wall as i32 + step).rem_euclid(n) as usize, p);
                 }
+                3 => self.choose_again(p),
                 _ => {
                     let cur = look.accent.map_or(0, |a| a as i32 + 1);
                     self.choose_accent(((cur + step).rem_euclid(PRISM.len() as i32 + 1) as usize).checked_sub(1), p);
                 }
             }
         } else {
-            self.trace.push(format!("settings: appearance row {}", ["mode", "wallpaper", "accent"][self.settings.look.sel]));
+            self.trace.push(format!("settings: appearance row {}", ["mode", "wallpaper", "accent", "windows"][self.settings.look.sel]));
         }
         self.mark(App::Settings);
         Redraw::Full
@@ -142,6 +144,12 @@ impl Desktop {
         self.set_theme(dark);
         self.mark(App::Settings);
         self.keep("mode", if dark { "dark" } else { "light" }, p);
+    }
+    fn choose_again(&mut self, p: &mut dyn Provider) {
+        let on = !self.settings.look.again;
+        self.keep("reopen", if on { "on" } else { "off" }, p);
+        self.again_set(on, p);
+        self.trace.push(format!("settings: windows {} at the next sign-in", if on { "opened again" } else { "not opened again" }));
     }
     fn choose_accent(&mut self, accent: Option<usize>, p: &mut dyn Provider) {
         self.set_look(self.settings.look.wall, accent);
@@ -224,6 +232,7 @@ impl Desktop {
             "keys" => self.own_keys.text(),
             "volume" => self.volume_now(),
             "bell" => String::from(if self.bell_on() { "on" } else { "off" }),
+            "reopen" => String::from(if self.settings.look.again { "on" } else { "off" }),
             _ if self.wall_kind == OWN_WALL && self.own_shown != self.settings.look.own => String::new(),
             _ => wallpaper_name(self.wall_kind),
         }
@@ -236,6 +245,7 @@ impl Desktop {
             "keys" => self.set_own_keys(value),
             "volume" => self.volume_kept(value, p),
             "bell" => self.bell_kept(value == "on"),
+            "reopen" => { self.again_set(value == "on", p); out.push(format!("{}windows: {} at the next sign-in", ok, if value == "on" { "opened again" } else { "not opened again" })); }
             "mode" => { self.set_theme(value == "dark"); self.mark(App::Settings); out.push(format!("{}appearance: {}", ok, value)); }
             "accent" => { self.set_look(self.settings.look.wall, accent(value)); out.push(format!("{}accent: {}", ok, value)); }
             // The next line says whether it is shown.

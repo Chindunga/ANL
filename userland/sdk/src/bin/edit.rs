@@ -232,6 +232,7 @@ impl Editor {
                 self.dirty_at = Some(uptime_ms());
                 self.gone = false;
                 let _ = cx.set_title(&self.doc.title(self.changed));
+                let _ = cx.set_document(&self.doc.path);
                 self.say(&format!("The file is called {} now", self.doc.name()));
                 log("follows the file");
             }
@@ -274,6 +275,7 @@ impl Editor {
         cx.ui.set_text(TEXT, &self.doc.saved);
         self.changed = false;
         let _ = cx.set_title(&self.doc.title(false));
+        let _ = cx.set_document(&self.doc.path);
         cx.ui.focus(Some(TEXT));
         let left = fs::read(&draft_path(&self.doc.path), 2 * textedit::MOST).ok().and_then(|d| textedit::drafted(&self.doc.path, &d));
         if let Some(t) = left {
@@ -344,6 +346,7 @@ impl Editor {
                 self.changed = false;
                 self.keep(cx.ui);
                 let _ = cx.set_title(&self.doc.title(false));
+                let _ = cx.set_document(&self.doc.path);
                 self.say("Saved");
                 log(&format!("saved ({} bytes)", self.doc.saved.len()));
             }

@@ -44,7 +44,7 @@ pub(super) struct Placing {
 
 impl Desktop {
     /// What windows may fill of the display that `r` is on (the middle of its title bar, or the nearest to that).
-    fn room(&self, r: Rect) -> (usize, Rect) {
+    pub(super) fn room(&self, r: Rect) -> (usize, Rect) {
         let (x, y) = self.onto_outputs((r.x + r.w * 0.5) as i32, (r.y + TITLE_H * 0.5) as i32);
         let on = |x0: i32, y0: i32, w: i32, h: i32| x >= x0 && x < x0 + w && y >= y0 && y < y0 + h;
         let k = if on(0, 0, self.w as i32, self.h as i32) { 0 } else { self.parts.iter().position(|p| on(p.ex, p.ey, p.w, p.h)).map_or(0, |k| k + 1) };
@@ -68,7 +68,7 @@ impl Desktop {
     }
 
     /// Puts window `i` at `r`; its body is drawn again if its size changed, and a program is asked for that size.
-    fn put(&mut self, i: usize, r: Rect) {
+    pub(super) fn put(&mut self, i: usize, r: Rect) {
         let r = r.snap();
         let cur = self.wins[i].r;
         if (r.x, r.y, r.w, r.h) == (cur.x, cur.y, cur.w, cur.h) { return; }
@@ -83,7 +83,7 @@ impl Desktop {
     }
 
     /// Window `i` fills `spot` of `area`, as far as its sizes allow, and stands in the middle of it otherwise.
-    fn fill(&mut self, i: usize, spot: Spot, area: Rect) {
+    pub(super) fn fill(&mut self, i: usize, spot: Spot, area: Rect) {
         let (app, own) = (self.wins[i].app, self.wins[i].r);
         let (least, most) = self.size_range(app).unwrap_or(((own.w, own.h), (own.w, own.h)));
         let c = spot.of(area);

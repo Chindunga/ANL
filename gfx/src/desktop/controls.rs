@@ -210,8 +210,9 @@ impl Desktop {
                 let vals = [String::from(if self.dark { "Dark" } else { "Light" }), String::from(*WALLPAPERS.get(lk.wall).unwrap_or(&"Your picture")), String::from(lk.accent.map_or("Auto", |a| PRISM[a].0))];
                 // Each is where its current choice is.
                 let place = [sysui::mode_rect(self.dark as usize), sysui::wall_rect(w, lk.wall), sysui::swatch_rect(lk.accent.map_or(0, |a| a + 1))];
-                let nodes = ["Mode", "Wallpaper", "Accent"].iter().zip(vals).enumerate()
-                    .map(|(k, (name, val))| Node::new(Role::Slider, *name, place[k]).value(val).pos(k, 3).states(if lk.sel == k { FOCUSED } else { 0 })).collect();
+                let mut nodes: Vec<Node> = ["Mode", "Wallpaper", "Accent"].iter().zip(vals).enumerate()
+                    .map(|(k, (name, val))| Node::new(Role::Slider, *name, place[k]).value(val).pos(k, 4).states(if lk.sel == k { FOCUSED } else { 0 })).collect();
+                nodes.push(Node::new(Role::CheckBox, sysui::AGAIN, sysui::again_rect(w)).pos(3, 4).states(if lk.again { CHECKED } else { UNCHECKED } | if lk.sel == 3 { FOCUSED } else { 0 }));
                 v.push(Control { id: MAIN, kind: Kind::Own, nodes });
             }
             3 => {

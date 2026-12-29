@@ -22,6 +22,8 @@ pub enum Cmd {
     Machine(crate::provider::Machine),
     /// Something in the folders Files last asked to be told of (`Provider::watch_files`) is not as it was.
     FilesChanged,
+    /// The machine goes off or starts again: programs end from now on, and that is not the person's doing.
+    Leaving,
     Lock(String),
     Resume { now_ms: u64, fresh: bool },
     Close(App),
@@ -37,8 +39,8 @@ pub enum Cmd {
     /// One playback step; a new picture (`frame` = width, height) is already at `pic_addr`.
     Media { frame: Option<(u32, u32)>, pos_ms: u64, dur_ms: u64, playing: bool, ended: bool, presented: u64, dropped: u64, levels: Option<Vec<f32>>, error: Option<String>, audio_failed: bool },
     /// A program's surface `id` (`CALL_SURFACE`): a window of `w` x `h` pixels. The outcome's `surface_addr`
-    /// says where its pixels go (0: refused).
-    SurfaceNew { id: u32, w: u32, h: u32, title: String },
+    /// says where its pixels go (0: refused). `prog`: the app package it comes from, or nothing.
+    SurfaceNew { id: u32, w: u32, h: u32, title: String, prog: String },
     /// The kernel copied new pixels of surface `id` into its buffer.
     SurfaceCommit(u32),
     /// Surface `id` is gone (destroyed, or its program ended).
@@ -68,6 +70,8 @@ pub enum Cmd {
     /// it is), and a new title for it.
     SurfaceLimits { id: u32, min: (u32, u32), max: (u32, u32) },
     SurfaceTitle { id: u32, title: String },
+    /// ABI 1.42: the file that shows in the window of surface `id` (the kernel checked that its program may read it), or none.
+    SurfaceDocument { id: u32, path: String },
     /// ABI 1.23: the program of surface `id` takes the file dropped with `token`; the answer is `ok <path>`. With `text` it is
     /// the text dropped with it (ABI 1.34), `ok <text>`.
     DropTake { id: u32, token: u32, text: bool },
@@ -236,7 +240,7 @@ impl Wire for Cmd {
                 w.u8(15); frame.put(w); pos_ms.put(w); dur_ms.put(w); playing.put(w); ended.put(w); presented.put(w); dropped.put(w);
                 levels.put(w); error.put(w); audio_failed.put(w);
             }
-            Cmd::SurfaceNew { id, w: sw, h, title } => { w.u8(16); id.put(w); sw.put(w); h.put(w); title.put(w); }
+            Cmd::SurfaceNew { id, w: sw, h, title, prog } => { w.u8(16); id.put(w); sw.put(w); h.put(w); title.put(w); prog.put(w); }
             Cmd::SurfaceCommit(id) => { w.u8(17); id.put(w); }
             Cmd::SurfaceGone(id) => { w.u8(18); id.put(w); }
             Cmd::SurfaceResize { id, w: sw, h } => { w.u8(19); id.put(w); sw.put(w); h.put(w); }
@@ -257,6 +261,8 @@ impl Wire for Cmd {
             Cmd::SurfaceNotifyAct { id, number, quiet, text } => { w.u8(41); id.put(w); number.put(w); quiet.put(w); text.put(w); }
             Cmd::Machine(m) => { w.u8(40); m.volume.put(w); m.battery.put(w); }
             Cmd::FilesChanged => { w.u8(39); }
+            Cmd::SurfaceDocument { id, path } => { w.u8(42); id.put(w); path.put(w); }
+            Cmd::Leaving => { w.u8(43); }
             Cmd::SurfaceAccess { id, text } => { w.u8(32); id.put(w); text.put(w); }
             Cmd::SurfaceMenus { id, text } => { w.u8(37); id.put(w); text.put(w); }
             Cmd::SurfacePrint { id, path } => { w.u8(38); id.put(w); path.put(w); }
@@ -273,7 +279,7 @@ impl Wire for Cmd {
             11 => Cmd::IdleReset, 12 => Cmd::Render, 13 => Cmd::UpdateCursor, 14 => Cmd::PicRoom(r.get()?),
             15 => Cmd::Media { frame: r.get()?, pos_ms: r.get()?, dur_ms: r.get()?, playing: r.get()?, ended: r.get()?, presented: r.get()?, dropped: r.get()?,
                 levels: r.get()?, error: r.get()?, audio_failed: r.get()? },
-            16 => Cmd::SurfaceNew { id: r.get()?, w: r.get()?, h: r.get()?, title: r.get()? },
+            16 => Cmd::SurfaceNew { id: r.get()?, w: r.get()?, h: r.get()?, title: r.get()?, prog: r.get()? },
             17 => Cmd::SurfaceCommit(r.get()?), 18 => Cmd::SurfaceGone(r.get()?),
             19 => Cmd::SurfaceResize { id: r.get()?, w: r.get()?, h: r.get()? },
             20 => Cmd::SurfaceNotify { id: r.get()?, text: r.get()? },
@@ -297,6 +303,7 @@ impl Wire for Cmd {
             30 => Cmd::GpuLayers(r.get()?),
             38 => Cmd::SurfacePrint { id: r.get()?, path: r.get()? },
             31 => Cmd::NetState(r.u8()?), 40 => Cmd::Machine(crate::provider::Machine { volume: r.get()?, battery: r.get()? }), 39 => Cmd::FilesChanged,
+            42 => Cmd::SurfaceDocument { id: r.get()?, path: r.get()? }, 43 => Cmd::Leaving,
             _ => return None,
         })
     }
@@ -351,7 +358,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
             Redraw::None
         }
         Cmd::UpdateCursor => { o.rect = Some(rect32(d.update_cursor())); Redraw::None }
-        Cmd::SurfaceNew { id, w, h, title } => { o.surface_addr = d.surface_new(id, w as usize, h as usize, &title).unwrap_or(0); Redraw::Full }
+        Cmd::SurfaceNew { id, w, h, title, prog } => { o.surface_addr = d.surface_from(&prog, id, w as usize, h as usize, &title).unwrap_or(0); Redraw::Full }
         Cmd::SurfaceCommit(id) => d.surface_commit(id),
         Cmd::SurfaceGone(id) => { d.surface_gone(id); Redraw::Full }
         Cmd::SurfaceResize { id, w, h } => { o.surface_addr = d.surface_resize(id, w as usize, h as usize).unwrap_or(0); Redraw::Full }
@@ -364,6 +371,8 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::SurfaceMenus { id, text } => { let (a, r) = d.surface_menus(id, &text); o.answer = a; r }
         Cmd::SurfaceLimits { id, min, max } => { o.answer = d.surface_limits(id, min, max); Redraw::None }
         Cmd::SurfaceTitle { id, title } => { let (a, r) = d.surface_title(id, &title); o.answer = a; r }
+        Cmd::SurfaceDocument { id, path } => { o.answer = d.surface_document(id, &path); Redraw::None }
+        Cmd::Leaving => { d.leaving(p); Redraw::None }
         Cmd::OpenFile { id, path } => { let (a, r) = d.surface_open(id, &path, p); o.answer = a; r }
         Cmd::SurfacePrint { id, path } => { let (a, r) = d.surface_print(id, &path, p); o.answer = a; r }
         Cmd::AppCrashed { id, prog, why } => { d.app_crashed(id, &prog, &why); Redraw::Full }
@@ -432,7 +441,7 @@ mod tests {
             Cmd::Event(Event::Button(true)), Cmd::Event(Event::With { ctrl: true, shift: false }), Cmd::Event(Event::Menu), Cmd::Event(Event::Key(Key::ContextMenu)), Cmd::Event(Event::Key(Key::Shot(crate::desktop::Shot::Window))), Cmd::Event(Event::Key(Key::Desk(crate::desktop::desks::To::Nr(3)))), Cmd::Event(Event::Key(Key::Desk(crate::desktop::desks::To::TakeNext))), Cmd::Event(Event::Key(Key::Erase)), Cmd::Event(Event::Held(Key::Stroke(crate::keys::Stroke { mods: 12, key: b'E' }))), Cmd::Event(Event::Wheel(-2)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),
             Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3, chosen: (false, true) }, Cmd::Render,
             Cmd::Media { frame: Some((2, 2)), pos_ms: 9, dur_ms: 90, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },
-            Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into() }, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 }, Cmd::Outputs(alloc::vec![(1024, 768, 1, 0, 1, 0), (800, 600, 2, 1, 2, -200)]), Cmd::Outputs(Vec::new()), Cmd::MediaInfo(crate::provider::MediaInfo { title: "song.mp3".into(), video: String::new(), audio: "MP3".into(), output: "HD Audio, line out".into(), dur_ms: 5000 }), Cmd::GpuLayers(true), Cmd::GpuLayers(false), Cmd::NetState(0), Cmd::NetState(3),
+            Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into(), prog: "text-editor".into() }, Cmd::SurfaceDocument { id: 3, path: "/home/alice/letter.txt".into() }, Cmd::Leaving, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 }, Cmd::Outputs(alloc::vec![(1024, 768, 1, 0, 1, 0), (800, 600, 2, 1, 2, -200)]), Cmd::Outputs(Vec::new()), Cmd::MediaInfo(crate::provider::MediaInfo { title: "song.mp3".into(), video: String::new(), audio: "MP3".into(), output: "HD Audio, line out".into(), dur_ms: 5000 }), Cmd::GpuLayers(true), Cmd::GpuLayers(false), Cmd::NetState(0), Cmd::NetState(3),
             Cmd::SurfaceNotify { id: 3, text: "Saved\nnotes.txt".into() }, Cmd::SurfaceNotifyAct { id: 3, number: 7, quiet: true, text: "Timer\n0:10 is over\nStop".into() }, Cmd::ClipSet { id: 3, text: "a\nb".into() }, Cmd::ClipGet(3),
             Cmd::Appearance(3), Cmd::OpenFile { id: 3, path: "/public/chime.wav".into() }, Cmd::SurfacePrint { id: 3, path: "/home/alice/letter.txt".into() },
             Cmd::Backdrop { size: Some((2, 2)), why: String::new() }, Cmd::Backdrop { size: None, why: "the file is gone".into() },

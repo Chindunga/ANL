@@ -331,7 +331,8 @@ impl Manifest {
     pub fn version_text(&self) -> String { alloc::format!("{}.{}.{}", self.version.0, self.version.1, self.version.2) }
 }
 
-fn valid_name(n: &str) -> bool {
+/// Whether a package may be called this: 1 to 15 of a-z, 0-9 and `-`, which it does not begin with.
+pub fn valid_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= MAX_NAME && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && !n.starts_with('-')
 }

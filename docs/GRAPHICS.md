@@ -123,6 +123,30 @@ the text goes with the pointer, drawn like a menu over the windows, on every dis
 - **Its name** shows for a moment in the middle of the screen, and the screen reader says it.
 - **All displays change together.** The desktops are the session's: they are as they were when the person comes back.
 
+## Windows that open again
+
+Whoever wants it finds their windows again when they sign in after a restart (`wins reopen on`, Settings > Appearance; off until
+then). `gfx/src/desktop/again.rs` does it.
+
+- **What is kept:** for each window its place and size, what it fills of the display, its desktop, whether it is minimised, and what
+  it shows: the folder in Files, the text in Notes, the page of Settings, and the file a program named with `SURF_DOCUMENT` (ABI
+  1.42). The order in the file is the order on the screen, from below.
+- **Where:** `~/.aura-windows`, private like the rest of the home folder. It is written two seconds after a change, when the screen is
+  locked and before the machine goes off, and only if something is different. Turned off, the file is deleted.
+- **When they come back:** at the first sign-in on a desktop, in place of the two windows a new one has. Not after a lock, not for
+  whoever somebody becomes in the Terminal, and not when `desktopd` failed: what is kept stays then, but one of the windows may
+  have been the reason.
+- **Programs** are started again if they are apps (from a package, started by the person): by name, with their file, without a file
+  that is gone. The next one starts when the window of the last is there, or after ten seconds. A window goes to its old place at
+  once and to its old size when the program has said which sizes it may have.
+- **The keyboard stays where the person uses it.** A window that comes back goes under those that were over it, and under every
+  window the person has opened or used since.
+- **Fewer or smaller displays:** each window is moved so that its title bar is in reach.
+- **Not the Player**, which would begin to play, and not programs that are no apps: their name says too little to start them again.
+- **The log** has how many windows were kept and came back, and the names of apps, never what was open in them.
+
+Tests: `gfx/tests/again.rs` on the host; in QEMU the `apps` suite turns the machine off and on and compares what is kept.
+
 ## Selecting in the Terminal
 
 `gfx/src/desktop/select.rs` turns presses and keys into a selection, and `TermState` in `gfx/src/apps.rs` keeps it.
@@ -232,7 +256,7 @@ The rules are in one pure module, `gfx/src/surfspec.rs`, which the kernel uses a
     goes out when the last is answered, so a slow program is never behind by more than one.
   - A new buffer begins with the old picture at the top left, so there is no blank window while the program draws.
   - A program that does not answer within a second gets its window back at the size it has.
-  - `SURF_RETITLE` changes the title.
+  - `SURF_RETITLE` changes the title, and `SURF_DOCUMENT` (ABI 1.42) says which file shows ([Windows that open again](#windows-that-open-again)).
 
 `SURF_COMMIT` (ABI 1.15) is the special case: current generation, packed stride. Tests:
 - host: `surfspec` (sizes, generations, stride and format refusals, clipping, row spans inside both buffers);

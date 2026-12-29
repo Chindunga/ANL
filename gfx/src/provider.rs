@@ -408,6 +408,8 @@ pub trait Provider {
     fn backdrop(&mut self, _path: &str, _w: u32, _h: u32) -> Result<(), String> { Err(String::from("pictures cannot be read here")) }
     /// Remembers how the person wants the desktop to look (the keys and values of `Effect::Look`).
     fn keep(&mut self, _key: &str, _value: &str) -> Result<(), String> { Err(String::from("not available here")) }
+    /// Remembers which windows the person has open (`desktop::again`); empty: it is forgotten.
+    fn keep_windows(&mut self, _list: &str) -> Result<(), String> { Err(String::from("not available here")) }
     /// Sets how loud the machine is: 0 to 100 percent, and whether the sound is off.
     fn set_volume(&mut self, _percent: u8, _muted: bool) {}
     /// Opens a WAV, MP3 or AVI file and starts playing it.

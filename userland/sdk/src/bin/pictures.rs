@@ -160,7 +160,7 @@ impl Viewer {
         self.folder = all;
         log(&format!("folder changed, {} of {}{}", at + 1, self.folder.len(), if !same { ", the next one" } else if self.path != was { ", another name" } else if changed { ", another picture" } else { "" }));
         if !same || changed { return self.begin(cx); }
-        if self.path != was { let _ = cx.set_title(split(&self.path).1); }
+        if self.path != was { self.name(cx); }
         self.show(cx.ui);
     }
 
@@ -173,9 +173,12 @@ impl Viewer {
         self.path = format!("{}/{}", dir, self.folder[self.at]);
         self.begin(cx);
     }
+    fn name(&self, cx: &mut Cx) {
+        let _ = cx.set_title(split(&self.path).1);
+        let _ = cx.set_document(&self.path);
+    }
     fn begin(&mut self, cx: &mut Cx) {
-        let name = split(&self.path).1;
-        let _ = cx.set_title(name);
+        self.name(cx);
         (self.view, self.kept, self.job, self.damaged, self.held) = (None, None, None, false, None);
         self.why = String::from("Opening\u{2026}");
         self.show(cx.ui);

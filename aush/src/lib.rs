@@ -1966,7 +1966,14 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     None => out.push(err(name, "no such app")),
                 }
             }
-            WINS => r.effects.push(Effect::Windows),
+            WINS => match *a {
+                [] => r.effects.push(Effect::Windows),
+                ["reopen", v @ ("on" | "off")] => match self.keep_look("reopen", v) {
+                    Ok(()) => r.effects.push(Effect::Look(String::from("reopen"), String::from(v))),
+                    Err(e) => r.lines.push(err(name, &e)),
+                },
+                _ => r.lines.push(err(name, "usage: wins [reopen on|off]")),
+            },
             INSTALL | UNINSTALL | PERMIT | REVOKE | POLICY_ if a.len() < match id { PERMIT | REVOKE => 2, POLICY_ => 3, _ => 1 } => { self.need(a, match id { PERMIT | REVOKE => 2, POLICY_ => 3, _ => 1 }, name, r); }
             PKG => self.pkg_call(name, a, r),
             POLICY_ => self.app_policy_call(name, a, r),
@@ -2309,6 +2316,7 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn file_went(&self) -> String { Session::file_went(self) }
     fn picture_part(&mut self, at: u32, data: &[u8], last: bool) -> Result<String, String> { Session::picture_part(self, at, data, last) }
     fn keep(&mut self, key: &str, value: &str) -> Result<(), String> { self.keep_look(key, value) }
+    fn keep_windows(&mut self, list: &str) -> Result<(), String> { Session::keep_windows(self, list) }
     fn config(&mut self) -> Vec<(String, String)> {
         let mut v = self.host.settings();
         if !v.is_empty() { v.push((String::from("now"), format!("{}", self.host.epoch()))); }

@@ -204,3 +204,10 @@ fn notices_1_16() {
     assert!(appkit::compat::Features::for_abi(40).pdf && !appkit::compat::Features::for_abi(39).pdf);
     assert!(appkit::compat::Features::for_abi(39).notices && !appkit::compat::Features::for_abi(38).notices);
 }
+
+/// 1.19: whether an app can say which file shows in its window.
+#[test]
+fn the_1_19_interface() {
+    assert!(appkit::SDK_VERSION >= (1, 19));
+    assert!(appkit::compat::Features::for_abi(42).document && !appkit::compat::Features::for_abi(41).document);
+}

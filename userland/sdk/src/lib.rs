@@ -142,6 +142,12 @@ impl Cx<'_> {
         if !self.features.sizes { return Err(Errno::NoSys); }
         surface_retitle(self.surface, title)
     }
+    /// The file that shows in the window, named from the root, or nothing (1.19, ABI 1.42). If the person has their windows opened
+    /// again when they sign in, an installed app is started with this path. The app must be able to read the file.
+    pub fn set_document(&mut self, path: &str) -> Result<(), Errno> {
+        if !self.features.document { return Err(Errno::NoSys); }
+        service(sysabi::SURF_DOCUMENT, self.surface, path.as_bytes()).map(|_| ())
+    }
     /// A notification: `title` and `body`, shown with the window's title. At most one a second.
     pub fn notify(&mut self, title: &str, body: &str) -> Result<(), Errno> {
         if !self.features.services { return Err(Errno::NoSys); }

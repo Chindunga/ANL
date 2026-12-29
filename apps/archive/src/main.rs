@@ -149,6 +149,7 @@ impl Archiver {
         match open(&mut from) {
             Ok(list) => {
                 let _ = cx.set_title(base(path));
+                let _ = cx.set_document(path);
                 let bytes: u64 = list.iter().fold(0, |n, e| n.saturating_add(e.size));
                 let files = list.iter().filter(|e| !e.dir).count();
                 say(&format!("opened, {} entries", list.len()));
@@ -229,6 +230,7 @@ impl Archiver {
     fn begin_new(&mut self, cx: &mut Cx) {
         (self.new, self.open) = (Some(Vec::new()), None);
         let _ = cx.set_title("New archive");
+        let _ = cx.set_document("");
         self.fill(cx.ui);
         self.tell(cx.ui, "Add files and folders, or drop them here from Files");
     }

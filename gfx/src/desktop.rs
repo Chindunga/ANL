@@ -33,6 +33,7 @@ use alloc::vec::Vec;
 use udsp::Kind;
 use dragged::{Dragged, DraggedText, DRAG_START};
 
+pub mod again;
 mod controls;
 pub mod desks;
 mod dragged;
@@ -272,6 +273,12 @@ struct Client { slot: u8, id: u32, title: String, w: usize, h: usize, px: Vec<u3
     /// The last of them if the window did not wait any longer: what it was to be, and where it is since then. A slow program's
     /// answer still puts it there.
     late: Option<((usize, usize), Rect, Option<(Rect, place::Spot)>, Rect)>,
+    /// The app package it comes from (none: a program that is started another way), and the file that shows in it
+    /// (`SURF_DOCUMENT`).
+    prog: String,
+    doc: String,
+    /// It was open when its person was here last: the size it had then, and what it filled (`again.rs`).
+    again: Option<(Rect, Option<place::Spot>)>,
     /// Its own menus for the bar (`SURF_MENUS`), and how often they changed.
     menus: Vec<crate::progmenu::ProgMenu>,
     menus_n: u32 }
@@ -411,6 +418,7 @@ pub struct Desktop {
     own_asked: Option<(String, bool)>,
     /// Which file `wall` shows when it is a picture of the person's.
     own_shown: String,
+    again: again::Again,
     /// Extended outputs (docs/GRAPHICS.md), as asked, and where they stand: their desktop rectangles and canvas
     /// columns. `w` and `h` stay the primary's, which the bar, the Dock and centred sheets use, while the
     /// compositor, the pointer and window moves span every output.
@@ -624,6 +632,8 @@ pub const ANIM_MS: u64 = 200;
 pub const FRAME_MS: u64 = 16;
 /// `next_wake` when nothing is scheduled.
 pub const NEVER: u64 = u64::MAX;
+/// Why the screen of a desktop is locked that takes the place of one that failed ([`Desktop::lock`]).
+pub const FAILED: &str = "desktop restarted";
 
 pub const IDLE_LOCK_MS: u64 = 5 * 60 * 1000;
 /// The clipboard is emptied this long after it was last set.
@@ -655,7 +665,7 @@ impl Desktop {
             user: p.user_name(), admin: p.is_admin(), home,
             cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, zoom_unsaved: false, keys_lead: false, view_at: None, sprite, saved, saved_at: None, drag: None, layers_ok: false, lift: None, lift_seq: 0, resize: None, button: false,
             backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
-            locked: None, lock_bg: None, toast: None, toast_at: 0.0, noted: 0, shelf_drawn: [false; 6], outline_drawn: None, asked_quietly: Vec::new(), own_asked: None, own_shown: String::new(), dark: false, now: 0, input_ms: 0, pressed: (0, 0, 0, 0), term_drag: None, last_input: 0, shift: false, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
+            locked: None, lock_bg: None, toast: None, toast_at: 0.0, noted: 0, shelf_drawn: [false; 6], outline_drawn: None, asked_quietly: Vec::new(), own_asked: None, own_shown: String::new(), again: Default::default(), dark: false, now: 0, input_ms: 0, pressed: (0, 0, 0, 0), term_drag: None, last_input: 0, shift: false, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
             access: Access::default(), locale: intl::find("en-GB").unwrap_or(intl::DEFAULT), layout: String::from("us"), announced: String::new(), announced_way: Vec::new(), announced_said: Vec::new(), ring: None, caption: String::new(), announced_note: String::new(), ime: None, ime_caption: String::new(),
         };
         d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
@@ -1200,14 +1210,17 @@ impl Desktop {
 
     /// A new window for another program's surface `id` of `w` x `h` pixels. Returns the address of its pixel
     /// buffer (which the kernel copies commits into), or None past the limits.
-    pub fn surface_new(&mut self, id: u32, w: usize, h: usize, title: &str) -> Option<u64> {
+    pub fn surface_new(&mut self, id: u32, w: usize, h: usize, title: &str) -> Option<u64> { self.surface_from("", id, w, h, title) }
+
+    /// The same for a program of the app package `prog`, which can be started again by that name.
+    pub fn surface_from(&mut self, prog: &str, id: u32, w: usize, h: usize, title: &str) -> Option<u64> {
         if self.clients.len() >= SURF_MAX || w == 0 || h == 0 || w > SURF_MAX_SIDE as usize || h > SURF_MAX_SIDE as usize { return None; }
         if self.clients.iter().any(|c| c.id == id) { return None; }
         let slot = (0..SURF_MAX as u8).find(|s| !self.clients.iter().any(|c| c.slot == *s))?;
         let title = clean_title(title);
         let px = alloc::vec![0x00F4_F4F4u32; w * h];
         let addr = px.as_ptr() as u64;
-        self.clients.push(Client { slot, id, title: title.clone(), w, h, px, commits: 0, access: Vec::new(), limits: None, asked: None, overdue: Vec::new(), late: None, menus: Vec::new(), menus_n: 0 });
+        self.clients.push(Client { slot, id, title: title.clone(), w, h, px, commits: 0, access: Vec::new(), limits: None, asked: None, overdue: Vec::new(), late: None, prog: String::from(prog), doc: String::new(), again: None, menus: Vec::new(), menus_n: 0 });
         let app = App::Client(slot);
         let r = self.default_rect(app);
         let before = self.wins.iter().rposition(|w| !w.min);
@@ -1217,6 +1230,7 @@ impl Desktop {
         self.dirty_region(self.win_extent(self.wins.len() - 1));
         if let Some(b) = before { self.dirty_region(self.win_extent(b)); }
         self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
+        self.again_opened(app, prog);
         Some(addr)
     }
 
@@ -1284,6 +1298,14 @@ impl Desktop {
             // Room for the title bar's buttons.
             Some((of((min.0.max(CLIENT_MIN.0).min(max.0), min.1.max(CLIENT_MIN.1).min(max.1))), of(max)))
         };
+        self.again_sized(id);
+        String::from("ok")
+    }
+
+    /// The file that shows in the window of surface `id`, or none (ABI 1.42).
+    pub fn surface_document(&mut self, id: u32, path: &str) -> String {
+        let Some(c) = self.clients.iter_mut().find(|c| c.id == id) else { return err(Errno::NoEnt, "no such surface") };
+        c.doc = String::from(path);
         String::from("ok")
     }
 
@@ -1623,6 +1645,10 @@ impl Desktop {
         if is_picture(path) { self.start_app(PICTURES, path, p); return; }
         if is_media(path) { self.open_media(path, p); return; }
         if let Some(app) = ending(path).and_then(|e| p.opener(&e)) { self.start_app(&app, path, p); return; }
+        self.open_notes(path, p);
+    }
+
+    fn open_notes(&mut self, path: &str, p: &mut dyn Provider) {
         self.notes.path = path.to_string();
         self.notes.text = match p.read_text(path) { Ok(t) => t, Err(e) => format!("Cannot open this document: {}", e) };
         self.notes.note = p.sphere_note(path);
@@ -1923,9 +1949,10 @@ impl Desktop {
         self.trace.push(format!("lock: signed in as {}", p.user_name()));
         self.trace.push(format!("session: {} {}", if fresh { "started" } else { "resumed" }, p.user_name()));
         self.user_changed(p);
+        self.now = now_ms;
+        self.again_start(p);
         self.hint(&format!("Welcome back, {}", p.user_name()), if fresh { "Signed in  ·  your private files are unlocked" } else { "Your session kept running while you were away" });
         self.last_input = now_ms;
-        self.now = now_ms;
     }
 
     fn user_changed(&mut self, p: &mut dyn Provider) {
@@ -2008,8 +2035,8 @@ impl Desktop {
     /// When the desktop next needs a tick (ms since boot; [`NEVER`] when nothing is scheduled): an animation
     /// frame, a toast going, the idle lock, a Task Manager sample, a sign-in to run. Input, programs and the
     /// session's prompts reach it without one (the kernel ticks when those change).
-    pub fn next_wake(&self) -> u64 {
-        let mut at = NEVER;
+    pub fn next_wake(&mut self) -> u64 {
+        let mut at = self.again_due().unwrap_or(NEVER);
         let mut soon = |t: u64| at = at.min(t);
         if let Some(t) = &self.toast {
             if t.since == 0 { soon(0); }
@@ -2047,6 +2074,8 @@ impl Desktop {
     /// PIN again (and re-derives the keys).
     pub fn lock(&mut self, why: &str, p: &mut dyn Provider) {
         self.keep_volume(p);
+        if why == FAILED { self.again_never(); }
+        self.again_keep(p);
         self.dirty_all();
         self.shelf_focus = None;
         self.keyboard_window = false;
@@ -2111,6 +2140,7 @@ impl Desktop {
         if self.files_tick(now_ms, p) { r = Redraw::Full; }
         if self.files_due().is_some_and(|at| now_ms >= at) && self.files_fresh(p) { r = Redraw::Full; }
         if self.shots_tick(p) { r = Redraw::Full; }
+        if self.again_tick(p) { r = Redraw::Full; }
         if self.band_tick() { r = Redraw::Full; }
         if let Some(l) = self.locked.as_mut() {
             if l.issued.is_some() && now_ms >= l.issued_until {
@@ -2172,6 +2202,7 @@ impl Desktop {
                     self.locked = None;
                     self.trace.push(format!("lock: signed in as {}", name));
                     self.user_changed(p);
+                    self.again_start(p);
                     self.hint(&format!("Welcome back, {}", name), "Signed in  ·  your private files are unlocked");
                     self.last_input = now_ms;
                 }
@@ -2378,6 +2409,7 @@ impl Desktop {
     pub fn handle(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
         let m = self.comp.marks();
         let r = self.handle_inner(ev, p);
+        if !matches!(ev, Event::Pointer { .. }) { self.again_used(); }
         let r = if self.announce() && r == Redraw::None { Redraw::Full } else { r };
         self.settle(m, r)
     }
@@ -3771,7 +3803,7 @@ impl Desktop {
         }
         let mut want: Vec<(&str, String)> = alloc::vec![("reader", String::from("off")), ("text", String::from("100")), ("contrast", String::from("off")),
             ("motion", String::from("full")), ("zoom", String::from("1")), ("repeat", String::from("normal")), ("locale", String::from("en-GB")), ("keyboard", String::from("us")),
-            ("volume", String::from("100")), ("bell", String::from("on")),
+            ("volume", String::from("100")), ("bell", String::from("on")), ("reopen", String::from("off")),
             // (`picture` is where the person's own wallpaper is: before `wallpaper`, which may ask for it.)
             ("picture", String::new()), ("wallpaper", crate::theme::WALLPAPERS[0].to_lowercase()), ("accent", String::from("auto")), ("mode", String::from("light")), ("keys", String::new())];
         let mut saved = 0;
@@ -3805,7 +3837,7 @@ impl Desktop {
             match k {
                 "locale" | "keyboard" => self.run_quiet(&format!("{} {}", k, v), p),
                 "keys" => self.set_own_keys(&v),
-                "picture" | "wallpaper" | "accent" | "mode" | "volume" | "bell" => { let _ = self.look_command(k, &v, p); }
+                "picture" | "wallpaper" | "accent" | "mode" | "volume" | "bell" | "reopen" => { let _ = self.look_command(k, &v, p); }
                 _ => { let _ = self.access_command(k, &v); }
             }
         }

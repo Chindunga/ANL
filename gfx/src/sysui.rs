@@ -882,8 +882,10 @@ pub fn elevation_prompt(cv: &mut Canvas, f: &mut Fonts, e: &ElevState, acc: Colo
 
 /// The desktop's look: wallpaper, accent (None follows the wallpaper) and cached thumbnails.
 #[derive(Default)]
-pub struct LookState { pub wall: usize, pub accent: Option<usize>, pub thumbs: Vec<Canvas>, /// The row the keyboard is on (0 mode, 1 wallpaper, 2 accent).
+pub struct LookState { pub wall: usize, pub accent: Option<usize>, pub thumbs: Vec<Canvas>, /// The row the keyboard is on (0 mode, 1 wallpaper, 2 accent, 3 the windows of last time).
     pub sel: usize,
+    /// The person's windows open again at their next sign-in (`desktop::again`).
+    pub again: bool,
     /// The picture the person chose last, and how it looks once it was read.
     pub own: String, pub own_thumb: Option<Canvas> }
 
@@ -898,6 +900,9 @@ pub fn wall_rect(w: f32, i: usize) -> Rect {
 }
 /// Index 0 is Auto (from the wallpaper); 1..=8 are the Prism swatches.
 pub fn swatch_rect(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 44.0, look_top() + 264.0, 34.0, 34.0) }
+
+/// Whether windows open again.
+pub fn again_rect(w: f32) -> Rect { Rect::new(16.0, look_top() + 404.0, w - 32.0, 46.0) }
 
 fn section(cv: &mut Canvas, f: &mut Fonts, y: f32, label: &str, pal: &Pal) {
     f.draw(cv, Face::Semibold, T_LABEL, 18.0, y, label, pal.ink3, 1.0, 1.2);
@@ -950,8 +955,9 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
         if sel { cv.stroke_circle(cx, cy, 19.0, 2.5, pal.ink, 1.0); }
     }
     // The keyboard's row: a ring round its current choice.
-    let ring = match look.sel { 0 => mode_rect(if dark { 1 } else { 0 }), 1 => wall_rect(cv.w as f32, look.wall), _ => swatch_rect(look.accent.map_or(0, |a| a + 1)) };
-    cv.stroke_rrect(ring.x - 6.0, ring.y - 6.0, ring.w + 12.0, ring.h + 12.0, 20.0, 2.0, pal.ink, 0.9);
+    let ring = match look.sel { 0 => mode_rect(if dark { 1 } else { 0 }), 1 => wall_rect(cv.w as f32, look.wall), 2 => swatch_rect(look.accent.map_or(0, |a| a + 1)), _ => again_rect(cv.w as f32) };
+    let gap = if look.sel < 3 { 6.0 } else { 2.0 };
+    cv.stroke_rrect(ring.x - gap, ring.y - gap, ring.w + 2.0 * gap, ring.h + 2.0 * gap, 14.0 + gap, 2.0, pal.ink, 0.9);
     let name = match look.accent { Some(a) => PRISM[a].0, None => "Auto (from wallpaper)" };
     f.draw(cv, Face::Regular, T_BODY, 16.0 + 9.0 * 44.0 + 6.0, swatch_rect(0).y + 22.0, name, pal.ink2, 1.0, 0.0);
 
@@ -964,7 +970,13 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
     pill(cv, f, 224.0, y + 25.0, "Selected", acc, pal);
     cv.fill_rrect(316.0, y + 31.0, cv.w as f32 - 316.0 - 40.0, 8.0, 4.0, pal.hairline, 1.0);
     cv.fill_rrect(316.0, y + 31.0, (cv.w as f32 - 316.0 - 40.0) * 0.62, 8.0, 4.0, acc, 1.0);
+
+    let r = again_rect(cv.w as f32);
+    cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0);
+    f.draw(cv, Face::Regular, T_BODY, r.x + 16.0, r.y + 28.0, AGAIN, pal.ink, 1.0, 0.0);
+    toggle(cv, Rect::new(r.x + r.w - 62.0, r.y + 11.0, 46.0, 24.0), look.again, false, acc, pal);
 }
+pub const AGAIN: &str = "Open my windows again when I sign in";
 
 fn sector_color(dx: f32, dy: f32) -> Color {
     let ang = { let v = libm::atan2f(dy, dx) / (2.0 * core::f32::consts::PI) + 0.5; v - libm::floorf(v) };

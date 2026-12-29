@@ -163,7 +163,9 @@ impl Surfaces {
                 let Some(dpid) = desk.desktop_pid() else { answer(&req, Err((Errno::NoSys, "the desktop runs in the kernel and takes no program windows"))); return Redraw::None };
                 self.next = self.next.wrapping_add(1).max(1);
                 let id = self.next;
-                match desk.surface_new(id, w, h, title, p) {
+                // (Only an app of the person at the screen can be started again by its name.)
+                let prog = proc::package_of(req.pid, screen_uid).unwrap_or_default();
+                match desk.surface_new(id, w, h, title, &prog, p) {
                     Some(addr) if addr != 0 => {
                         self.list.push(Surf { id, pid: req.pid, desc: Desc { id, ..desc }, seq: 0, shown: 0, title: String::from(title), prog: proc::name_of(req.pid).unwrap_or_default(), dpid, addr, commits: 0, bytes: 0, noted: None, sized: 0, pending: VecDeque::new() });
                         bump(&CREATED);
@@ -291,7 +293,7 @@ impl Surfaces {
                 service_answer(&req, reply, &NOTES);
                 Redraw::Full
             }
-            sysabi::SURF_NOTIFY | sysabi::SURF_CLIP_SET | sysabi::SURF_CLIP_GET | sysabi::SURF_APPEARANCE | sysabi::SURF_PLAY | sysabi::SURF_PRINT => {
+            sysabi::SURF_NOTIFY | sysabi::SURF_CLIP_SET | sysabi::SURF_CLIP_GET | sysabi::SURF_APPEARANCE | sysabi::SURF_PLAY | sysabi::SURF_PRINT | sysabi::SURF_DOCUMENT => {
                 let Some(id) = u32_at(d, 2) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
                 let Some(k) = self.list.iter().position(|s| s.id == id && s.pid == req.pid) else { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None };
                 let Ok(text) = core::str::from_utf8(&d[6.min(d.len())..]) else { answer(&req, Err((Errno::Inval, "text is not UTF-8"))); return Redraw::None };
@@ -315,6 +317,10 @@ impl Surfaces {
                     sysabi::SURF_PRINT => {
                         crate::serial::write_line(&format!("[ ok ] surface: pid {} asks for the print sheet", req.pid));
                         (Cmd::SurfacePrint { id, path: text }, &SHEETS)
+                    }
+                    sysabi::SURF_DOCUMENT => {
+                        if text.len() > sysabi::SURF_DOCUMENT_MAX || text.contains(char::is_control) { bump(&REFUSED); answer(&req, Err((Errno::Inval, "a path has at most 1024 bytes, none of them control characters"))); return Redraw::None; }
+                        (Cmd::SurfaceDocument { id, path: text }, &TOLD)
                     }
                     _ => {
                         crate::serial::write_line(&format!("[ ok ] surface: pid {} plays {}", req.pid, text));

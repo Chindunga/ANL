@@ -424,7 +424,7 @@ held in a sorted table and resolved by binary search; dispatch is a single
 | `0x49` | `say` | `echo` | `<text>` | print text |
 | `0x50` | `open` | `xdg-open` | `<app\|path>` | open an app, folder or document |
 | `0x51` | `shut` | `xkill` | `<app>` | close an app window |
-| `0x52` | `wins` | `wmctrl` | - | list open windows |
+| `0x52` | `wins` | `wmctrl` | `[reopen on\|off]` | list open windows; open them again at sign-in |
 | `0x53` | `theme [light\|dark]` | `appearance` | - | switch the light or dark appearance |
 | `0x60` | `run` | `exec` | `<program>` | start a user-mode program from /bin |
 | `0x61` | `tasks` | `ps` | - | running processes |

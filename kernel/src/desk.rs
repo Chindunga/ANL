@@ -27,13 +27,15 @@ pub(crate) struct Desk {
     surfaces: surface::Surfaces,
     /// Whether desktopd was last told the display driver composes GPU layers.
     layers_told: bool,
+    /// It was told that the machine goes off.
+    left: bool,
 }
 
 impl Desk {
     pub(crate) fn new(screen: udesk::Screen, fb: video::Framebuffer, minute: i64) -> Desk {
         let (px, py) = ((fb.w / 2) as i32, (fb.h / 2) as i32);
         Desk { screen, fb, redraw: Redraw::None, px, py, button: false, other: false, raw_input_at: 0, last_min: minute, last_s: 0, last_bars: 0, next_bars: 0, machine: Default::default(),
-            held_full: false, parked: Vec::new(), surfaces: surface::Surfaces::default(), layers_told: false }
+            held_full: false, parked: Vec::new(), surfaces: surface::Surfaces::default(), layers_told: false, left: false }
     }
     pub(crate) fn framebuffer(&self) -> &video::Framebuffer { &self.fb }
     pub(crate) fn last_input(&self) -> u64 { self.screen.last_input() }
@@ -212,10 +214,10 @@ impl Desk {
             // App windows: served here, where the desktop is.
             if req.data.first() == Some(&sysabi::CALL_SURFACE) && req.token == 0 {
                 let uid = con.s.me.uid;
-                if matches!(req.data.get(1), Some(&(sysabi::SURF_PLAY | sysabi::SURF_PRINT))) {
+                if matches!(req.data.get(1), Some(&(sysabi::SURF_PLAY | sysabi::SURF_PRINT | sysabi::SURF_DOCUMENT))) && !(req.data[1] == sysabi::SURF_DOCUMENT && req.data.len() <= 6) {
                     let path = String::from_utf8_lossy(req.data.get(6..).unwrap_or(&[])).into_owned();
-                    // (The sheet reads the file later, as the person: from another folder it would be another file.)
-                    if req.data[1] == sysabi::SURF_PRINT && !path.starts_with('/') { surface::refuse(&req, sysabi::Errno::Inval, "the path starts at the root"); continue; }
+                    // (The file is read later, as the person: from another folder it would be another one.)
+                    if req.data[1] != sysabi::SURF_PLAY && !path.starts_with('/') { surface::refuse(&req, sysabi::Errno::Inval, "the path starts at the root"); continue; }
                     if let Err(why) = play_allowed(con, &req, &path) { surface::refuse(&req, sysabi::Errno::Acces, &why); continue; }
                 }
                 let r = self.surfaces.serve(&mut self.screen, con, req, uid);
@@ -232,6 +234,8 @@ impl Desk {
 
     /// The desktop's own clockwork, and app windows whose program ended.
     pub(crate) fn tick(&mut self, con: &mut Console) {
+        // (Before initd ends what runs. Not when it is told in another person's name: their desktop has it from when it was locked.)
+        if !self.left && services::SHUTDOWN.load(Ordering::Relaxed) != 0 { self.left = true; self.screen.leaving(con); }
         let ask = con.ui_ask();
         let r = self.screen.tick(arch::idt::TICKS.load(Ordering::Relaxed) * 10, ask, con);
         self.bump(r);
