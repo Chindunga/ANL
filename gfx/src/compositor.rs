@@ -204,7 +204,7 @@ pub fn desk_region(fold: Option<Fold>, x0: i32, y0: i32, x1: i32, y1: i32) -> Re
     match fold { Some(f) => f.region(x0, y0, x1, y1), None => Region::from_i32(x0, y0, x1, y1) }
 }
 
-fn meet(a: Clip, b: Clip) -> Option<Clip> {
+pub(crate) fn meet(a: Clip, b: Clip) -> Option<Clip> {
     let c = (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3));
     (c.0 < c.2 && c.1 < c.3).then_some(c)
 }

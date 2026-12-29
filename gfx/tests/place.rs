@@ -88,6 +88,41 @@ fn displays() {
     assert!(win(&d, App::Files).y >= 40.0);
 }
 
+/// The outline of the window that has the keyboard is where the window is, on whichever display.
+#[test]
+fn the_outline_stays_with_its_window() {
+    for rtl in [false, true] {
+        let mut d = desktop();
+        while let Some(app) = d.wins.last().map(|w| w.app) { d.close(app); }
+        d.locale.rtl = rtl;
+        d.set_theme(false);
+        d.set_verify(true);
+        d.set_outputs(&[Out { w: 800, h: 600, side: Side::Above, of: 0, id: 3, along: 0 }]).expect("fits");
+        front(&mut d, App::Files);
+        // The other display's pixels are right of the first one's.
+        let other = |d: &Desktop| -> Vec<u32> { (0..600).flat_map(|y| (1280..2080).map(move |x| (x, y))).map(|(x, y)| d.back().px[y * d.back().pw + x] & 0x00FF_FFFF).collect() };
+        let empty = other(&d);
+        // Partly beyond the right edge, where no display is.
+        d.wins.last_mut().unwrap().r.x = 900.0;
+        d.set_theme(false);
+        key(&mut d, Key::CycleWindow(false));
+        // (The pictures of the windows go.)
+        d.tick(60_000, &mut System);
+        d.render();
+        let line = |d: &Desktop, x: usize, y: usize| { let c = d.back().px[y * d.back().pw + x]; (0..3).all(|k| c >> (8 * k) & 255 > 240) };
+        let r = win(&d, App::Files);
+        assert!((r.y as usize + 100..r.y as usize + 200).all(|y| line(&d, r.x as usize + 1, y)), "it has the outline");
+        assert!(other(&d) == empty, "nothing of it is on the other display");
+        // Over there it goes with it.
+        key(&mut d, Key::Display(Way::Up));
+        let r = win(&d, App::Files);
+        let (x, y) = (r.x as usize + 1280, (r.y + 600.0) as usize);
+        assert!(r.y < 0.0 && (y + 100..y + 200).all(|y| line(&d, x + 1, y)), "{:?}", at(r));
+        let bad: Vec<&String> = d.trace.iter().filter(|t| t.contains("changed outside") || t.contains("differ from a full composition")).collect();
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+}
+
 #[test]
 fn moved_and_sized_step_by_step() {
     let mut d = desktop();

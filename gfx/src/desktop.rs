@@ -4818,6 +4818,8 @@ impl Desktop {
         // What the chrome shows, worked out before composing (the closure may run twice when checking).
         let outline = self.outline();
         self.outline_drawn = outline;
+        // (On another output it is where the window is there.)
+        let around = outline.map(|r| self.on_outputs(r.x as i32 - 1, r.y as i32 - 1, (r.x + r.w) as i32 + 2, (r.y + r.h) as i32 + 2)).unwrap_or_default();
         let (now, over) = (self.shelf_now(), self.over());
         let signs = self.shelf_signs(&now);
         // A program's window goes by its title.
@@ -4833,7 +4835,16 @@ impl Desktop {
         let (clock, user, fonts, menus, motion) = (&self.clock, &self.user, &mut self.fonts, &self.bar_menus, &mut self.motion);
         self.comp.compose(&scene, &mut |cv: &mut Canvas| {
             // (A window that goes is still over the one that has the keyboard now; one that comes has no outline yet.)
-            if let Some(r) = outline { Self::focus_outline(cv, r, WIN_R); }
+            if let Some(r) = outline {
+                let (clip, px) = (cv.clip(), cv.pixel_clip());
+                for &(c, (dx, dy)) in &around {
+                    let Some(c) = crate::compositor::meet(px, cv.pixels(c)) else { continue };
+                    cv.set_pixel_clip(c);
+                    Self::focus_outline(cv, Rect::new(r.x + dx as f32, r.y + dy as f32, r.w, r.h), WIN_R);
+                }
+                cv.set_clip(Some(clip));
+                cv.set_pixel_clip(px);
+            }
             motion.draw(cv);
             cv.turn(over);
             now.draw(cv, fonts, &signs, accent, wf);

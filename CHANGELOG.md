@@ -15,6 +15,7 @@
 - Icons on the shelf are dragged to where they belong, or off it; files let go on an icon are opened with that app; and a light under the icon shows that an app is starting. A question that a program asks shows the program's own icon.
 - The Task Manager's Windows page shows programs' windows too, not only those of the system.
 - Rebuilding a whole system disk from a backup (`aurafs tm-rebuild`) works again. It stopped at the first folder, for as long as restores change nothing that exists.
+- With a second screen above, below or left of the first one, the keyboard's outline around a window is where the window is. Parts of it stood on the other screen before.
 - A film in the Player no longer draws over the edge of the window's outline on screens where things are drawn larger.
 - Ctrl+C pressed right after Enter is no longer lost. A long copy or a program went on before.
 - Windows open, close and go to the shelf with a short movement, on computers that draw fast enough. Menus, panels, notes, another desktop, and light and dark fade in and out. Reduce Motion turns it off, and so does `theme effects windows off`.
