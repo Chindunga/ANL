@@ -1510,13 +1510,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 r.effects.push(Effect::Lock);
             }
             THEME => match a.first().copied() {
-                None => out.push(String::from("usage: theme light|dark | theme wallpaper <name|file> | theme accent <name|auto> | theme effects shadows|blur|animations|all on|off")),
+                None => out.push(String::from("usage: theme light|dark | theme wallpaper <name|file> | theme accent <name|auto> | theme effects shadows|blur|animations|windows|all on|off")),
                 Some("effects") => match (a.get(1).copied(), a.get(2).copied()) {
-                    (Some(n @ ("shadows" | "blur" | "animations" | "all")), Some(v @ ("on" | "off"))) => {
+                    (Some(n @ ("shadows" | "blur" | "animations" | "windows" | "all")), Some(v @ ("on" | "off"))) => {
                         out.push(format!("{}effects: {} {}", style::OK, n, v));
                         r.effects.push(Effect::Visual(String::from(n), v == "on"));
                     }
-                    _ => out.push(err(name, "usage: theme effects shadows|blur|animations|all on|off")),
+                    _ => out.push(err(name, "usage: theme effects shadows|blur|animations|windows|all on|off")),
                 },
                 Some(_) => self.theme(a, r),
             },

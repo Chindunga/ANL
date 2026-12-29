@@ -462,7 +462,7 @@ Next:
    whole-screen frames fell from 60 of 161 to 40 of 152.
 6. **Advanced output**: extended displays, frame pacing, animation scheduling, optional GPU
    acceleration, and effects that can each be turned off. Done in part:
-   - **Effects that can each be turned off**: `theme effects shadows|blur|animations|all on|off` in the
+   - **Effects that can each be turned off**: `theme effects shadows|blur|animations|windows|all on|off` in the
      shell. Off, an effect costs nothing: no window shadow maps or soft shadows (`Canvas::no_shadows`), glass
      drawn as a plain tint with no blur passes (`Canvas::flat`: the shelf, the Find panel, toasts, the
      sign-in backdrop), no animation frames. The desktop's status line shows effects that are off
@@ -474,14 +474,29 @@ Next:
      once a second as a safety net. The first animation is the toast: it slides in over 200 ms and out before
      it goes, a frame every 16 ms, damaging only its own area. Its clock starts at the tick after it was
      shown, so a desktop that slept for seconds does not skip the slide.
+   - **Windows that move** (`gfx/src/desktop/motion.rs`): a window that opens or closes grows and fades a little
+     (160 and 120 ms), one that goes to the shelf or comes up travels between its place and its icon (200 ms).
+     Meanwhile it is a layer of an AGX scene (docs/AGX.md): one image of the window with its shadow, made once
+     and again when its content changes, drawn between the other windows and the shelf, so the shelf's glass
+     blurs it like any window. What the desktop knows of the window is already as it will be: keys and presses
+     go to it at once. There is one movement at a time, it goes by the clock (a slow frame shortens the way,
+     not the wait), and each frame damages only the old and the new place. Nothing moves with Reduce Motion or
+     animations off, on the sign-in screen, with extended outputs or the magnifier, for a window behind another
+     one, or for one whose picture is over 12 MiB. By itself it happens only where frames are quick: the desktop
+     measures how long it takes to put a million pixels together, and windows move at 8 ms or less.
+     `theme effects windows on|off` decides that for good; `all on` goes back to measuring.
+     On the build machine a step of a 760 by 486 window takes up to 7 ms, most of it the composition of the desktop itself.
    - **Frame pacing** (`video::pace`): the desktop's frames are presented at most once per refresh (60 Hz).
      A frame asked for sooner waits for the next one, and the changes made meanwhile go out with it (the
      compositor keeps adding to the damage until it renders). The pointer and video pictures are not held
      back. `display` reports frames, requests that waited, frames that waited longer than two refreshes, and
      the slowest frame, plus how many ticks `desktopd` got and how many were not needed.
    - **Tests**: `aurora-preview damage` slides a toast in and out (13 and 14 frames, each checked against a
-     full composition), checks the wake times, and turns each effect off and on again. QEMU `display`
-     (`advanced_output`) turns effects off and on from Terminal, checks the status line, the pacing period,
+     full composition), checks the wake times, and turns each effect off and on again. `gfx/tests/motion.rs`
+     moves windows from the left and from the right: each frame's changes are in its damage, and at the end the
+     screen is the one of a desktop whose windows do not move. `gfx/tests/damage.rs` does it among everything else;
+     `aurora-preview motion` draws the steps. QEMU `display`
+     (`advanced_output`) turns effects off and on from Terminal, moves a window all four ways, checks the status line, the pacing period,
      and that most 20 ms slots needed no tick.
 
    **Extended displays** (done). A monitor plugged into a second output extends the desktop to the right of

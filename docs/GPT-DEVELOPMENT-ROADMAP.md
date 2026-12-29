@@ -102,15 +102,20 @@ synchronization and isolation tests.
 
 ## P4 — Compositor and desktop integration
 
-- [ ] Integrate AGX with existing gfx compositor and desktop surfaces; start
+- [x] Integrate AGX with existing gfx compositor and desktop surfaces; start
   with controlled opt-in offscreen composition, then compare against Canvas.
-- [ ] Add scene/layer transactions, z-order, clipping, transforms, opacity,
+  (Windows on their way are AGX layers in the composed desktop; a whole desktop
+  from layers is compared with the compositor in a test.)
+- [x] Add scene/layer transactions, z-order, clipping, transforms, opacity,
   damage tracking and surface lifetime. Preserve foreground session isolation.
+  (`gfx/src/agx/scene.rs`. Transforms are place and size; nothing turns or
+  slants. Locking the screen ends a movement and its image.)
 - [ ] Add text/glyph caching, icons, masks, rounded corners and material/effect
   rendering with bounded cost and accessibility fallback.
 - [ ] Connect animation clock and spring profiles to dock, windows, menus,
   control centre, notifications and transitions; support retargeting and
-  reduced motion. Avoid needless redraw on static content.
+  reduced motion. Avoid needless redraw on static content. (Done: notifications,
+  the network sign, windows that open, close and go to the shelf.)
 - [ ] Refine native desktop with macOS-inspired global menu bar, dock, native
   window controls and Finder/Explorer fusion for Files; Android-inspired
   expressive icon motion; original visual assets only. Preserve Aurora identity.

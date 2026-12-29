@@ -40,6 +40,7 @@ mod dragged;
 mod filework;
 pub mod look;
 mod menus;
+mod motion;
 mod notices;
 pub mod ownkeys;
 mod printers;
@@ -330,7 +331,7 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
 }
 
 /// Two-layer soft shadow (ambient + contact) as an alpha map.
-fn shadow_map(w: usize, h: usize, focused: bool) -> Vec<u8> {
+pub(crate) fn shadow_map(w: usize, h: usize, focused: bool) -> Vec<u8> {
     let (aw, ah) = (w + 2 * SH_M, h + 2 * SH_M + SH_OFF);
     let mut out = vec![0u8; aw * ah];
     let (fw, fh) = (w as f32, h as f32);
@@ -351,7 +352,7 @@ fn shadow_map(w: usize, h: usize, focused: bool) -> Vec<u8> {
     out
 }
 
-fn corner_mask(w: usize, h: usize) -> Vec<u8> {
+pub(crate) fn corner_mask(w: usize, h: usize) -> Vec<u8> {
     let mut m = vec![255u8; w * h];
     let r = WIN_R as usize + 1;
     for y in 0..h {
@@ -455,6 +456,7 @@ pub struct Desktop {
     /// How loud it is, its panel and its note (`desktop/sound.rs`).
     sound: sound::Sound,
     net_spring: icons::StatusSpring,
+    motion: motion::Motion,
     net_since: u64,
     /// The Wi-Fi menu, while open (from the signal icon on the bar).
     pub wifi: Option<WifiMenu>,
@@ -627,12 +629,18 @@ pub const TEXT_SIZES: [u16; 5] = [100, 115, 130, 150, 200];
 /// The desktop's visual effects. Off, each one costs nothing: no shadow maps, no blur passes, no animation
 /// frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Fx { pub shadows: bool, pub blur: bool, pub animations: bool }
-impl Default for Fx { fn default() -> Self { Fx { shadows: true, blur: true, animations: true } } }
+pub struct Fx {
+    pub shadows: bool,
+    pub blur: bool,
+    pub animations: bool,
+    /// Windows that open, close and go to the shelf do it with a movement; None: where the computer is fast enough.
+    pub windows: Option<bool>,
+}
+impl Default for Fx { fn default() -> Self { Fx { shadows: true, blur: true, animations: true, windows: None } } }
 impl Fx {
     pub fn describe(&self) -> String {
         let s = |on: bool| if on { "on" } else { "off" };
-        format!("shadows {}, blur {}, animations {}", s(self.shadows), s(self.blur), s(self.animations))
+        format!("shadows {}, blur {}, animations {}{}", s(self.shadows), s(self.blur), s(self.animations), self.windows.map_or("", |on| if on { ", windows on" } else { ", windows off" }))
     }
 }
 
@@ -664,7 +672,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], net_spring: icons::StatusSpring::new(0.0), net_since: 0, redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, time_drag: false, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], net_spring: icons::StatusSpring::new(0.0), net_since: 0, motion: motion::Motion::new(w, h), redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, time_drag: false, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, stale: None, read_at: 0, more: Vec::new(), from: None },
             notes: NotesState::default(),
@@ -1265,6 +1273,7 @@ impl Desktop {
         self.dirty_region(self.win_extent(self.wins.len() - 1));
         if let Some(b) = before { self.dirty_region(self.win_extent(b)); }
         self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
+        self.move_window(motion::Way::Open, self.wins.len() - 1);
         self.again_opened(app, prog);
         Some(addr)
     }
@@ -1559,7 +1568,10 @@ impl Desktop {
                 if let (true, Some(b)) = (was_min, self.wins.iter().rposition(|w| !w.min)) { self.dirty_region(self.win_extent(b)); }
                 self.wins[i].min = false;
                 self.raise(i);
-                if was_min { self.dirty_shelf(); }
+                if was_min {
+                    self.dirty_shelf();
+                    self.move_window(motion::Way::Up, self.wins.len() - 1);
+                }
             }
             None => {
                 // What changes: the new window's place, the window that loses the focus (its shadow), the bar
@@ -1573,6 +1585,7 @@ impl Desktop {
                 if let Some(b) = before { self.dirty_region(self.win_extent(b)); }
                 self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
                 self.dirty_shelf();
+                self.move_window(motion::Way::Open, top);
             }
         }
     }
@@ -1587,7 +1600,7 @@ impl Desktop {
     /// The window with the outline of the keyboard around it: the one in front, after a key chose it.
     fn outline(&self) -> Option<Rect> {
         if !self.keyboard_window || self.shelf_focus.is_some() || self.find_open { return None; }
-        self.wins.iter().rfind(|w| !w.min).map(|w| w.r)
+        self.wins.iter().rfind(|w| !w.min).filter(|w| self.motion.coming() != Some(w.app)).map(|w| w.r)
     }
     fn dirty_shelf(&mut self) {
         let (_, sy, _, _) = chrome::shelf_layout(self.w as f32, self.h as f32);
@@ -1598,6 +1611,7 @@ impl Desktop {
     /// the shelf change.
     fn minimise(&mut self, i: usize) {
         let gone = self.win_extent(i);
+        self.move_window(motion::Way::Down, i);
         self.wins[i].min = true;
         self.trace.push(format!("wm: minimise {}", self.wins[i].app.name()));
         self.dirty_region(gone);
@@ -1632,6 +1646,7 @@ impl Desktop {
     fn remove_window(&mut self, i: usize) {
         let gone = self.win_extent(i);
         let was_min = self.wins[i].min;
+        self.move_window(motion::Way::Close, i);
         self.wins.remove(i);
         if !was_min { self.dirty_region(gone); }
         if let Some(top) = self.wins.iter().rposition(|w| !w.min) { self.dirty_region(self.win_extent(top)); }
@@ -1751,7 +1766,7 @@ impl Desktop {
         if !(pic || ctl) { return MediaDraw::None; }
         if self.wins[i].min { self.wins[i].dirty = true; return MediaDraw::None; }
         let top = i + 1 == self.wins.len();
-        if !top || self.covered() || self.under_chrome(self.wins[i].r) || self.outline() != self.outline_drawn || self.comp.needs_compose() || self.drag.is_some() || self.resize.is_some()
+        if !top || self.covered() || self.under_chrome(self.wins[i].r) || self.outline() != self.outline_drawn || self.comp.needs_compose() || self.motion.on() || self.drag.is_some() || self.resize.is_some()
             || self.comp.fold.is_some_and(|f| { let r = self.wins[i].r; f.reaches_ext(r.x as i32, r.y as i32, (r.x + r.w) as i32, (r.y + r.h) as i32) }) {
             // (A window on an extended output left of, above or below the primary one is composed whole: the
             // quick copy assumes the canvas point is the desktop point.)
@@ -2045,13 +2060,14 @@ impl Desktop {
 
     pub fn pal(&self) -> Pal { if self.access.contrast { crate::theme::CONTRAST } else if self.dark { DARK } else { LIGHT } }
 
-    /// Turns one effect (`shadows`, `blur`, `animations`, or `all`) on or off. Everything is drawn again.
+    /// Turns one effect (`shadows`, `blur`, `animations`, `windows`, or `all`) on or off. Everything is drawn again.
     pub fn set_effect(&mut self, name: &str, on: bool) -> bool {
         match name {
             "shadows" => self.fx.shadows = on,
             "blur" => self.fx.blur = on,
             "animations" => self.fx.animations = on,
-            "all" => self.fx = Fx { shadows: on, blur: on, animations: on },
+            "windows" => self.fx.windows = Some(on),
+            "all" => self.fx = Fx { shadows: on, blur: on, animations: on, windows: None },
             _ => return false,
         }
         self.apply_fx();
@@ -2083,6 +2099,7 @@ impl Desktop {
             else if self.fx.animations && !self.access.reduce_motion { soon(t.until.saturating_sub(TOAST_SPRING_MS)); }
             else { soon(t.until); }
         }
+        if let Some(t) = self.motion_wake() { soon(t); }
         if let Some(s) = &self.switcher { soon(s.2); }
         if let Some(t) = self.desk_told { soon(t); }
         if let Some(t) = self.typing.told { soon(t); }
@@ -2123,6 +2140,7 @@ impl Desktop {
         let me = p.user_name();
         let sel = people.iter().position(|x| x.name == me).unwrap_or(0);
         self.close(App::TaskManager);
+        self.settle_motion_now();
         self.find_open = false;
         self.drag = None;
         self.resize = None;
@@ -2190,6 +2208,7 @@ impl Desktop {
         if self.shots_tick(p) { r = Redraw::Full; }
         if self.again_tick(p) { r = Redraw::Full; }
         if self.band_tick() { r = Redraw::Full; }
+        if self.motion_tick() { r = Redraw::Full; }
         if let Some(l) = self.locked.as_mut() {
             if l.issued.is_some() && now_ms >= l.issued_until {
                 l.toggle_reset();
@@ -4653,31 +4672,14 @@ impl Desktop {
         if let Some(i) = tm {
             if self.wins[i].dirty || self.wins[i].body.is_none() { self.render_body(i); }
         }
-        let shadows = self.fx.shadows;
         for i in 0..self.wins.len() {
             if self.wins[i].min { continue; }
-            let focused = Some(i) == top;
-            let win = &mut self.wins[i];
-            let (bw, bh) = (win.r.w as usize, win.r.h as usize);
-            if !shadows {
-                // Effects off: no shadow map (the compositor shades nothing).
-                if !win.shadow.is_empty() { win.shadow = Vec::new(); win.shadow_key = (0, 0, false); }
-            } else if win.shadow_key != (bw, bh, focused) {
-                win.shadow = shadow_map(bw, bh, focused);
-                win.shadow_key = (bw, bh, focused);
-            }
+            self.fit_shadow(i, Some(i) == top);
         }
         let (wf, hf) = (self.w as f32, self.h as f32);
         let (_, sy, _, items) = chrome::shelf_layout(wf, hf);
-        let r = WIN_R as usize;
-        let lifted = self.lift.as_ref().map(|l| l.app);
-        let windows = self.wins.iter().filter(|w| !w.min && Some(w.app) != lifted).map(|win| {
-            let (bw, bh) = (win.r.w as usize, win.r.h as usize);
-            WinLayer {
-                body: win.body.as_ref().unwrap(), mask: &win.mask, shadow: &win.shadow, shadow_w: bw + 2 * SH_M,
-                margin: SH_M, hole: (SH_M + r, SH_M + r, SH_M + bw - r, SH_M + bh - r), x: win.r.x as i32, y: win.r.y as i32,
-            }
-        }).collect();
+        let (lifted, coming) = (self.lift.as_ref().map(|l| l.app), self.motion.coming());
+        let windows = self.wins.iter().filter(|w| !w.min && Some(w.app) != lifted && Some(w.app) != coming).filter_map(motion::layer_of).collect();
         let scene = Scene { wallpaper: self.wall_full.as_ref().unwrap_or(&self.wall), windows, glass_from_y: (sy as usize).saturating_sub(48) };
         // What the chrome shows, worked out before composing (the closure may run twice when checking).
         let outline = self.outline();
@@ -4701,9 +4703,11 @@ impl Desktop {
         let (battery, volume) = (self.battery, self.sound.now);
         let keys = (self.typing_sign().map(|_| self.typing.keys.now()), self.typing.caps);
         let net_visual = if self.fx.animations && !self.access.reduce_motion { self.net_spring.value } else { net as f32 };
-        let (clock, user, fonts, menus) = (&self.clock, &self.user, &mut self.fonts, &self.bar_menus);
+        let (clock, user, fonts, menus, motion) = (&self.clock, &self.user, &mut self.fonts, &self.bar_menus, &mut self.motion);
         self.comp.compose(&scene, &mut |cv: &mut Canvas| {
+            // (A window that goes is still over the one that has the keyboard now; one that comes has no outline yet.)
             if let Some(r) = outline { Self::focus_outline(cv, r, WIN_R); }
+            motion.draw(cv);
             cv.turn(over);
             chrome::shelf(cv, &running, accent, wf, hf);
             if let Some((item, x)) = shelf_focus {
@@ -4723,6 +4727,18 @@ impl Desktop {
         self.backdrop = None;
     }
 
+    /// Window `i` has the shadow map that goes with its size, or none while shadows are off (the compositor shades nothing).
+    fn fit_shadow(&mut self, i: usize, focused: bool) {
+        let win = &mut self.wins[i];
+        let (bw, bh) = (win.r.w as usize, win.r.h as usize);
+        if !self.fx.shadows {
+            if !win.shadow.is_empty() { win.shadow = Vec::new(); win.shadow_key = (0, 0, false); }
+        } else if win.shadow_key != (bw, bh, focused) {
+            win.shadow = shadow_map(bw, bh, focused);
+            win.shadow_key = (bw, bh, focused);
+        }
+    }
+
     /// Something is drawn over the windows (a panel, a menu, a question, a caption), besides a toast.
     fn covered(&self) -> bool {
         self.locked.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.menu.is_some() || self.label.is_some() || self.key_list.is_some() || self.placing.is_some() || self.shots.picking() || self.sheet.is_some() || self.asking.is_some()
@@ -4740,7 +4756,7 @@ impl Desktop {
     /// The window that may go onto a GPU layer now: the one being dragged, on top, with nothing drawn over it
     /// (no panel, prompt, toast, caption or focus outline), on one output, magnifier off.
     fn lift_wanted(&mut self) -> Option<usize> {
-        if !self.layers_ok || self.comp.fold.is_some() || self.zoom > 1 || self.covered() || self.toast.is_some() || self.keyboard_window || self.shelf_focus.is_some() {
+        if !self.layers_ok || self.motion.on() || self.comp.fold.is_some() || self.zoom > 1 || self.covered() || self.toast.is_some() || self.keyboard_window || self.shelf_focus.is_some() {
             return None;
         }
         let (app, _, _) = self.drag?;
@@ -4881,6 +4897,7 @@ impl Desktop {
         self.settle_ring();
         // The sign-in screen is drawn whole.
         if self.locked.is_some() { self.comp.present_full(); } else { self.settle_bodies(); }
+        self.settle_motion();
         self.update_lift();
         self.prof = [tsc() - t0, 0, 0, 0];
         // Programs drew what was there already. The screen stays as it is, unless what is drawn with every frame is elsewhere now.

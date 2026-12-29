@@ -302,7 +302,7 @@ mod tests {
                 let to = (y * 9 + x + 2) * 4;
                 match options.blend {
                     TextureBlend::Replace => want[to..to + 4].copy_from_slice(&p),
-                    TextureBlend::SourceOver(o) => render::blend_pixel_space(&mut want[to..to + 4], [p[0], p[1], p[2]], ((u32::from(p[3]) * u32::from(o) + 127) / 255) as u8, options.color_space),
+                    TextureBlend::SourceOver(o) => render::blend_pixel_space((&mut want[to..to + 4]).try_into().unwrap(), [p[0], p[1], p[2]], ((u32::from(p[3]) * u32::from(o) + 127) / 255) as u8, options.color_space),
                 }
             } }
             s.q.sample_image_with_options(&mut s.images, s.i[1], s.i[0], area(1, 2, 5, 6), area(2, 0, 5, 6), options).unwrap();

@@ -6,6 +6,7 @@
 //! This module is not a Vulkan implementation or driver.
 pub mod buffers;
 pub mod colors;
+pub mod scene;
 pub mod work;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApiVersion(u32);
@@ -85,7 +86,7 @@ impl Capabilities {
 pub struct SoftwareQueue { timeline: sync::Timeline }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmitError { SerialExhausted, InvalidTarget, InvalidRenderArea, ImageTarget(resources::Error), Buffer(buffers::Error), Timeline(sync::Error),
-    /// The pass draws from images: only [`SoftwareQueue::submit_image_pass`] and [`work`] have them.
+    /// The pass draws from images: [`SoftwareQueue::submit_screen_pass`], [`SoftwareQueue::submit_image_pass`] and [`work`] have them.
     NoImages,
     /// The colours of the two images are encoded differently, which only a draw in linear light converts.
     Colors }
@@ -121,18 +122,16 @@ impl SoftwareQueue {
 
     /// Execute a software pass inside both its render area and the caller's damage clip.
     pub fn submit_pass(&mut self, pass: &render::Pass, target: &mut crate::Canvas) -> Result<u64, SubmitError> {
-        validate_target(target)?;
-        let (l, t, r, b) = pass.bounds();
-        if r > target.w || b > target.h {
-            return Err(SubmitError::InvalidRenderArea);
-        }
-        let (cl, ct, cr, cb) = target.clip();
-        let right = r.min(cr);
-        let bottom = b.min(cb);
-        target.set_clip(Some((l.max(cl).min(right), t.max(ct).min(bottom), right, bottom)));
-        let result = self.submit(pass.commands(), target);
-        target.set_clip(Some((cl, ct, cr, cb)));
-        result
+        check_screen(pass, target)?;
+        if pass.commands().textures().next().is_some() { return Err(SubmitError::NoImages); }
+        self.run(|| draw_screen(pass, None, target))
+    }
+
+    /// The same for a pass that draws images of `pool`, which must be in `ShaderRead`. A canvas is an opaque sRGB image; one
+    /// that is turned round (for a language from the right) is refused, since images are not.
+    pub fn submit_screen_pass(&mut self, pass: &render::Pass, pool: &resources::ImagePool, target: &mut crate::Canvas) -> Result<u64, SubmitError> {
+        check_screen_pass(pass, pool, target)?;
+        self.run(|| draw_screen(pass, Some(pool), target))
     }
 
     /// Execute one software pass into a tightly packed RGBA8 or BGRA8 image.
@@ -170,6 +169,37 @@ impl SoftwareQueue {
         check_sample(pool, source, target, src, dst, options.color_space)?;
         self.run(|| sample(pool, source, target, src, dst, options))
     }
+}
+
+/// A canvas as an image is described.
+fn screen_desc(target: &crate::Canvas) -> ImageDesc {
+    ImageDesc::new(target.w as u32, target.h as u32, Format::Rgba8).with(colors::ColorInfo::SRGB_OPAQUE)
+}
+
+fn check_screen(pass: &render::Pass, target: &crate::Canvas) -> Result<(), SubmitError> {
+    validate_target(target)?;
+    inside(pass.area(), screen_desc(target))
+}
+
+/// What [`SoftwareQueue::submit_screen_pass`] asks of the canvas and the images.
+fn check_screen_pass(pass: &render::Pass, pool: &resources::ImagePool, target: &crate::Canvas) -> Result<(), SubmitError> {
+    check_screen(pass, target)?;
+    let on = screen_desc(target);
+    pass.commands().textures().try_for_each(|t| {
+        if target.is_turned() { return Err(SubmitError::InvalidTarget); }
+        let (from, _) = pool.texture(t.image).map_err(SubmitError::ImageTarget)?;
+        if !from.color.draws_on(on.color, t.options.color_space) { return Err(SubmitError::Colors); }
+        inside(t.src, from)
+    })
+}
+
+/// After those.
+fn draw_screen(pass: &render::Pass, pool: Option<&resources::ImagePool>, target: &mut crate::Canvas) {
+    let ((l, t, r, b), clip) = (pass.bounds(), target.clip());
+    let (right, bottom) = (r.min(clip.2), b.min(clip.3));
+    target.set_clip(Some((l.max(clip.0).min(right), t.max(clip.1).min(bottom), right, bottom)));
+    pass.commands().draw_screen(pool, target);
+    target.set_clip(Some(clip));
 }
 
 /// Whether `area` is inside an image.
@@ -265,7 +295,7 @@ mod queue_tests {
 /// Bounded, ordered software command recording. No hardware execution is implied.
 pub mod commands {
     use alloc::vec::Vec;
-    use super::{render::{self, Area, ColorSpace, SamplingOptions, SolidPipeline}, resources::ImageHandle};
+    use super::{render::{self, Area, ColorSpace, SamplingOptions, SolidPipeline}, resources::{BlitViews, ImageHandle, ImagePool}};
     use crate::canvas::{Canvas, Color};
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Command { Clear(Color), Rect { x: i32, y: i32, w: i32, h: i32, color: Color } }
@@ -332,9 +362,28 @@ pub mod commands {
         pub fn execute_software(&self, target: &mut Canvas) -> Result<(), super::SubmitError> {
             super::validate_target(target)?;
             if self.textures().next().is_some() { return Err(super::SubmitError::NoImages); }
+            self.draw_screen(None, target);
+            Ok(())
+        }
+
+        /// The same with the images of `pool`, once `check_screen_pass` has looked at them; without one there are no texture draws.
+        pub(super) fn draw_screen(&self, pool: Option<&ImagePool>, target: &mut Canvas) {
             let all = (0, 0, target.w, target.h);
             for c in &self.commands {
-                let (Some((l, t, r, b)), Draw::Solid(Command::Clear(color) | Command::Rect { color, .. }, how)) = (c.within(all), c.draw) else { continue };
+                let Some((l, t, r, b)) = c.within(all) else { continue };
+                let (color, how) = match c.draw {
+                    Draw::Solid(Command::Clear(color) | Command::Rect { color, .. }, how) => (color, how),
+                    Draw::Texture(Texture { image, src, dst: (x, y, w, h), options }) => {
+                        let Some(Ok((source_desc, source))) = pool.map(|p| p.texture(image)) else { continue };
+                        let clip = target.clip();
+                        let (l, t, r, b) = (l.max(clip.0), t.max(clip.1), r.min(clip.2), b.min(clip.3));
+                        if l >= r || t >= b { continue; }
+                        let target_desc = super::screen_desc(target);
+                        let views = BlitViews { source_desc, source, target_desc, target: &mut target.px[..] };
+                        render::sample(views, src.bounds(), (x.into(), y.into(), w as u64, h as u64), (l, t, r, b), options);
+                        continue;
+                    }
+                };
                 if how.space() == ColorSpace::Srgb && how.opacity() < 255 {
                     let (cl, ct, cr, cb) = target.clip();
                     let (l, r, w) = (l.max(cl), r.min(cr), target.w);
@@ -343,7 +392,6 @@ pub mod commands {
                 }
                 target.fill_rect(l as i32, t as i32, (r - l) as i32, (b - t) as i32, color, f32::from(how.opacity()) / 255.0);
             }
-            Ok(())
         }
     }
     #[cfg(test)]
@@ -483,15 +531,19 @@ pub mod render {
     #[cfg(test)]
     pub(super) fn filtered_sample(bytes: &[u8], stride: usize, bounds: (usize, usize, usize, usize), pos: (u64, u64), size: (u64, u64), space: ColorSpace) -> [u8; 4] {
         let (l,t,r,b) = bounds;
-        mixed(bytes, stride, (l, t), axis_sample(pos.0, size.0, r-l), axis_sample(pos.1, size.1, b-t), space)
+        let (y0, y1, fy) = axis_sample(pos.1, size.1, b-t);
+        let row = |y: usize| &bytes.as_chunks().0[(t + y) * (stride / 4) + l..][..r - l];
+        mixed((row(y0), row(y1), fy), axis_sample(pos.0, size.0, r-l), space)
     }
 
-    /// Four pixels mixed: each axis has the first and the second one, and how much of the second, in 65536ths.
-    fn mixed(bytes: &[u8], stride: usize, (l, t): (usize, usize), (x0, x1, fx): (usize, usize, u64), (y0, y1, fy): (usize, usize, u64), space: ColorSpace) -> [u8; 4] {
+    /// Four pixels mixed, of two rows and two columns: each pair with how much of the second, in 65536ths.
+    #[inline]
+    fn mixed((above, below, fy): (&[[u8; 4]], &[[u8; 4]], u64), (x0, x1, fx): (usize, usize, u64), space: ColorSpace) -> [u8; 4] {
+        let four = [above[x0], above[x1], below[x0], below[x1]];
+        // Of one colour, as most of a window is: however they are mixed, that is what comes out.
+        if four[0] == four[1] && four[0] == four[2] && four[0] == four[3] { return if four[0][3] == 0 { [0; 4] } else { four[0] }; }
         let one = 65536u64;
         let weights = [(one-fx)*(one-fy), fx*(one-fy), (one-fx)*fy, fx*fy];
-        let points = [(x0,y0),(x1,y0),(x0,y1),(x1,y1)];
-        let four = points.map(|(x, y)| { let at = (t + y) * stride + (l + x) * 4; [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]] });
         if four.iter().all(|p| p[3] == 255) {
             // Nothing to divide by: the weights are 1 << 32 together.
             let channel = |c: usize| encode_channel(((0..4).map(|i| decode_channel(four[i][c], space) * weights[i]).sum::<u64>() + (1 << 31)) >> 32, space);
@@ -510,22 +562,48 @@ pub mod render {
     }
 
 
+    /// A pixel to draw on: four bytes of an image, or one of a screen (0x00RRGGBB), which covers all.
+    pub(super) trait Pixel: Sized {
+        /// What an image of the format and colours that go with it has here.
+        fn set(&mut self, pixel: [u8; 4]);
+        fn over(&mut self, rgb: [u8; 3], alpha: u8, space: ColorSpace);
+        fn copy(line: &mut [Self], from: &[[u8; 4]]) { for (to, p) in line.iter_mut().zip(from) { to.set(*p); } }
+    }
+    impl Pixel for [u8; 4] {
+        fn set(&mut self, pixel: [u8; 4]) { *self = pixel; }
+        fn over(&mut self, rgb: [u8; 3], alpha: u8, space: ColorSpace) { blend_pixel_space(self, rgb, alpha, space) }
+        fn copy(line: &mut [Self], from: &[[u8; 4]]) { line.copy_from_slice(from); }
+    }
+    impl Pixel for Color {
+        fn set(&mut self, [r, g, b, _]: [u8; 4]) { *self = Self::from_be_bytes([0, r, g, b]); }
+        fn over(&mut self, rgb: [u8; 3], alpha: u8, space: ColorSpace) {
+            if alpha == 0 { return; }
+            let [_, r, g, b] = self.to_be_bytes();
+            let mut mixed = [r, g, b];
+            if alpha == u8::MAX { mixed = rgb } else { blend_on_opaque(&mut mixed, rgb, alpha, space) }
+            self.set([mixed[0], mixed[1], mixed[2], 255]);
+        }
+    }
+
+    /// On what is opaque the weights are 255 together, and it stays opaque.
+    #[inline]
+    fn blend_on_opaque(pixel: &mut [u8], rgb: [u8; 3], alpha: u8, space: ColorSpace) {
+        let (src, dst) = (u32::from(alpha), 255 - u32::from(alpha));
+        let three = pixel.iter_mut().zip(rgb).take(3);
+        match space {
+            ColorSpace::Encoded => for (p, c) in three { *p = ((u32::from(c) * src + u32::from(*p) * dst + 127) / 255) as u8; },
+            ColorSpace::Srgb => for (p, c) in three { *p = encode_channel((decode_channel(c, space) * u64::from(src) + decode_channel(*p, space) * u64::from(dst) + 127) / 255, space); },
+        }
+    }
+
     /// Straight-alpha source-over for both solid and sampled pixels.
-    pub(super) fn blend_pixel_space(pixel: &mut [u8], rgb: [u8; 3], alpha: u8, space: ColorSpace) {
+    pub(super) fn blend_pixel_space(pixel: &mut [u8; 4], rgb: [u8; 3], alpha: u8, space: ColorSpace) {
         if alpha == 0 { return; }
         if alpha == u8::MAX {
-            pixel.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            *pixel = [rgb[0], rgb[1], rgb[2], 255];
             return;
         }
-        if pixel[3] == u8::MAX {
-            // On what is opaque the weights are 255 together, and it stays opaque.
-            let (src, dst) = (u32::from(alpha), 255 - u32::from(alpha));
-            match space {
-                ColorSpace::Encoded => for c in 0..3 { pixel[c] = ((u32::from(rgb[c]) * src + u32::from(pixel[c]) * dst + 127) / 255) as u8; },
-                ColorSpace::Srgb => for c in 0..3 { pixel[c] = encode_channel((decode_channel(rgb[c], space) * u64::from(src) + decode_channel(pixel[c], space) * u64::from(dst) + 127) / 255, space); },
-            }
-            return;
-        }
+        if pixel[3] == u8::MAX { return blend_on_opaque(pixel, rgb, alpha, space); }
         let src = u32::from(alpha) * 255;
         let dst = u32::from(pixel[3]) * (255 - u32::from(alpha));
         let weight = src + dst;
@@ -538,11 +616,9 @@ pub mod render {
 
     /// A colour over an opaque one, both 0xRRGGBB in sRGB, mixed in linear light.
     pub(super) fn over_in_light(under: Color, color: Color, alpha: u8) -> Color {
-        let three = |c: Color| [(c >> 16) as u8, (c >> 8) as u8, c as u8];
-        let [r, g, b] = three(under);
-        let mut p = [r, g, b, 255];
-        blend_pixel_space(&mut p, three(color), alpha, ColorSpace::Srgb);
-        u32::from_be_bytes([0, p[0], p[1], p[2]])
+        let (mut p, [_, r, g, b]) = (under, color.to_be_bytes());
+        p.over([r, g, b], alpha, ColorSpace::Srgb);
+        p
     }
 
     /// Immutable blend state for a software solid fill. Its colours are given in sRGB, whatever the target's numbers mean.
@@ -640,7 +716,7 @@ pub mod render {
                 let space = desc.color.mixing(how.space);
                 for row in t..b {
                     let offset = row * stride;
-                    for pixel in bytes[offset + l * 4..offset + r * 4].chunks_exact_mut(4) {
+                    for pixel in bytes[offset + l * 4..offset + r * 4].as_chunks_mut().0 {
                         blend_pixel_space(pixel, rgb, how.opacity, space);
                     }
                 }
@@ -650,25 +726,25 @@ pub mod render {
 
     /// Draws `src` of one image over `dst` (x, y, width, height) of another, inside `clip`, which is inside `dst` and the
     /// target. The checks are made before: this one has no errors.
-    pub(super) fn sample(views: BlitViews, src: (usize, usize, usize, usize), dst: (i64, i64, u64, u64), clip: (usize, usize, usize, usize), options: SamplingOptions) {
+    pub(super) fn sample<P: Pixel>(views: BlitViews<P>, src: (usize, usize, usize, usize), dst: (i64, i64, u64, u64), clip: (usize, usize, usize, usize), options: SamplingOptions) {
         let SamplingOptions { blend, filter, color_space } = options;
         let ((sl, st, sr, sb), (dl, dt, dw, dh), (l, t, r, b)) = (src, dst, clip);
         let (sw, sh) = (sr - sl, sb - st);
-        let (from, to) = (views.source_desc.width as usize * 4, views.target_desc.width as usize * 4);
+        let (from, to) = (views.source_desc.width as usize * 4, views.target_desc.width as usize);
         let swizzle = views.source_desc.format != views.target_desc.format;
         let (source, target) = (views.source_desc.color, views.target_desc.color);
         let (turn, covers) = (source.turned(target), target.covers(source));
         let (mix_in, blend_in) = (source.mixing(color_space), target.mixing(color_space));
         // In the middle of a pixel of the target, in u128 for all sizes there are.
         let near = |i: u64, size: usize, of: u64| (((2 * u128::from(i) + 1) * size as u128) / (2 * u128::from(of))) as usize;
-        let put = |out: &mut [u8], mut pixel: [u8; 4]| {
+        let put = |out: &mut P, mut pixel: [u8; 4]| {
             if swizzle { pixel.swap(0, 2); }
             if let Some(turn) = turn { for c in &mut pixel[..3] { *c = turn[*c as usize]; } }
             match blend {
-                TextureBlend::Replace => { if covers { pixel[3] = 255; } out.copy_from_slice(&pixel) }
+                TextureBlend::Replace => { if covers { pixel[3] = 255; } out.set(pixel) }
                 TextureBlend::SourceOver(opacity) => {
                     let alpha = ((u32::from(pixel[3]) * u32::from(opacity) + 127) / 255) as u8;
-                    blend_pixel_space(out, [pixel[0], pixel[1], pixel[2]], alpha, blend_in);
+                    out.over([pixel[0], pixel[1], pixel[2]], alpha, blend_in);
                 }
             }
         };
@@ -677,11 +753,11 @@ pub mod render {
         let same = sw as u64 == dw && sh as u64 == dh && (filter == Filter::Nearest || blend != TextureBlend::Replace);
         if same {
             for y in t..b {
-                let out = &mut views.target[y * to + l * 4..y * to + r * 4];
+                let out = &mut views.target[y * to + l..y * to + r];
                 let at = (st + (y as i64 - dt) as usize) * from + (sl + (l as i64 - dl) as usize) * 4;
-                let line = &views.source[at..at + out.len()];
-                if blend == TextureBlend::Replace && !swizzle && !covers && turn.is_none() { out.copy_from_slice(line); continue; }
-                for (out, p) in out.chunks_exact_mut(4).zip(line.chunks_exact(4)) { put(out, [p[0], p[1], p[2], p[3]]); }
+                let line = views.source[at..at + out.len() * 4].as_chunks().0;
+                if blend == TextureBlend::Replace && !swizzle && !covers && turn.is_none() { P::copy(out, line); continue; }
+                for (out, p) in out.iter_mut().zip(line) { put(out, *p); }
             }
             return;
         }
@@ -695,15 +771,17 @@ pub mod render {
             }
             for y in t..b {
                 let row = (y as i64 - dt) as u64;
-                let out = views.target[y * to + l * 4..][..n * 4].chunks_exact_mut(4).zip(&columns);
+                let out = views.target[y * to + l..][..n].iter_mut().zip(&columns);
                 match filter {
                     Filter::Nearest => {
                         let line = &views.source[(st + near(row, sh, dh)) * from + sl * 4..];
                         for (out, c) in out { let at = c.0 * 4; put(out, [line[at], line[at + 1], line[at + 2], line[at + 3]]); }
                     }
                     Filter::Linear => {
-                        let rows = axis_sample(row, dh, sh);
-                        for (out, c) in out { put(out, mixed(views.source, from, (sl, st), *c, rows, mix_in)); }
+                        let (y0, y1, fy) = axis_sample(row, dh, sh);
+                        let line = |y: usize| &views.source[(st + y) * from + sl * 4..][..sw * 4].as_chunks().0[..];
+                        let rows = (line(y0), line(y1), fy);
+                        for (out, c) in out { put(out, mixed(rows, *c, mix_in)); }
                     }
                 }
             }
@@ -884,7 +962,7 @@ pub mod render {
                     for p in &mut four { *p = next().to_le_bytes(); if k % 2 == 0 || next() % 4 == 0 { p[3] = 255; } if next() % 9 == 0 { p[3] = 0; } }
                     let at = |v: u32| match v % 5 { 0 => 0, 1 => 65535, _ => u64::from(v >> 16) };
                     let (fx, fy) = (at(next()), at(next()));
-                    assert_eq!(mixed(four.as_flattened(), 8, (0, 0), (0, 1, fx), (0, 1, fy), space), plain::mix(four, fx, fy, space), "{four:?} {fx} {fy} {space:?}");
+                    assert_eq!(mixed((&four[..2], &four[2..], fy), (0, 1, fx), space), plain::mix(four, fx, fy, space), "{four:?} {fx} {fy} {space:?}");
                 }
             }
         }
@@ -1231,11 +1309,12 @@ pub mod resources {
     pub enum Error { Descriptor(DescriptorError), Budget, Limit, Allocation, InvalidHandle, AliasedImages, Range, State(state::Error) }
     struct Image { desc: ImageDesc, bytes: Vec<u8>, state: ImageState }
     struct Slot { generation: u64, image: Option<Image> }
-    pub(super) struct BlitViews<'a> {
+    /// An image to read, and the pixels of what is drawn on: another image's, or a screen's.
+    pub(super) struct BlitViews<'a, P = [u8; 4]> {
         pub(super) source_desc: ImageDesc,
         pub(super) source: &'a [u8],
         pub(super) target_desc: ImageDesc,
-        pub(super) target: &'a mut [u8],
+        pub(super) target: &'a mut [P],
     }
     pub struct ImagePool {
         id: u64,
@@ -1305,6 +1384,12 @@ pub mod resources {
             if image.state != state { return Err(Error::State(state::Error::StateMismatch)); }
             Ok(image.desc)
         }
+        /// An image to read from.
+        pub(super) fn texture(&self, h: ImageHandle) -> Result<(ImageDesc, &[u8]), Error> {
+            self.in_state(h, ImageState::ShaderRead)?;
+            let image = self.image(h)?;
+            Ok((image.desc, &image.bytes))
+        }
         /// An image to read from, and another one to draw on.
         pub(super) fn pair(&self, source: ImageHandle, target: ImageHandle) -> Result<(ImageDesc, ImageDesc), Error> {
             let states = (self.image(source)?.state, self.image(target)?.state);
@@ -1347,7 +1432,7 @@ pub mod resources {
             let output = to.image.as_mut().ok_or(Error::InvalidHandle)?;
             Ok(BlitViews {
                 source_desc: input.desc, source: &input.bytes,
-                target_desc: output.desc, target: &mut output.bytes,
+                target_desc: output.desc, target: output.bytes.as_chunks_mut().0,
             })
         }
 

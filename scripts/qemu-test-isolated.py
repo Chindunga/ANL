@@ -6247,6 +6247,18 @@ def advanced_output(q, require):
     # Idle seconds above (and most of the run): most 20 ms slots need no tick.
     if skipped <= sent:
         failures.append(f"scheduling: {sent} ticks sent, only {skipped} not needed")
+    # Windows that move while they open, go to the shelf, come up and close. A test image moves them only when told to. How many
+    # steps there are follows from how fast this machine draws, not how long it takes.
+    q.run("theme effects windows on", r"effects: shadows on, blur on, animations on, windows on")
+    n = q.mark(); q.run("open /home", r"wm: (?:open|focus) Files")
+    if "wm: open Files" not in log()[n:]:
+        n = q.mark(); q.mon("sendkey alt-f4"); require(r"wm: Files closed in \d+ step\(s\)", n, 15)
+        n = q.mark(); q.click(300, 300); q.run("open /home", r"wm: open Files")
+    require(r"wm: Files opened in \d+ step\(s\)", n, 15)
+    n = q.mark(); q.mon("sendkey meta_l-down"); require(r"wm: Files went down in \d+ step\(s\)", n, 15)
+    n = q.mark(); q.click(300, 300); q.run("open /home"); require(r"wm: Files came up in \d+ step\(s\)", n, 15)
+    n = q.mark(); q.mon("sendkey alt-f4"); require(r"wm: Files closed in \d+ step\(s\)", n, 15)
+    q.click(300, 300); q.run("theme effects all on", r"effects: shadows on, blur on, animations on\n")
 
 
 ADMIN_PIN, WRONG_ADMIN_PIN = "0000", "9999"

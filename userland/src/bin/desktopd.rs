@@ -163,6 +163,8 @@ extern "C" fn run() -> ! {
                 desk = remote::make(&c, fonts(), &mut p);
                 // Test images check every partial redraw against the previous picture (see `Desktop::render`).
                 if let Some(d) = desk.as_mut() { d.set_verify(cfg!(feature = "test-units")); }
+                // (There windows move only when told to, so that a fast computer shows the tests what a slow one does.)
+                if let (true, Some(d)) = (cfg!(feature = "test-units"), desk.as_mut()) { d.hold_motion(); }
                 desk.as_mut().map(|d| remote::apply(d, Cmd::IdleReset, &mut p, &pic))
             }
             Some(Cmd::PicRoom(px)) => {
@@ -190,6 +192,7 @@ extern "C" fn run() -> ! {
             put!(back_h, d.back().h as u32);
         }
         let took = uptime_ms() - t0;
+        if let (Some(&12), Some(d)) = (bytes.first(), desk.as_mut()) { d.paced(took); }
         // Slow commands are noted in the kernel log (the kind is the command's first byte).
         if took >= 40 {
             let mut l = Line::new();

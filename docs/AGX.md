@@ -366,8 +366,11 @@ tests written/run, verification result, assumptions and remaining defects.
   under the same scissor and render area. The rectangle may reach out of the
   target: the pixels seen are those of the whole draw (tested against it). The
   image is named by its handle and looked at when the pass is submitted: it must
-  be in the target's pool, in `ShaderRead`, and not be the target. A screen
-  (`Canvas`) has no images and refuses such a pass (`SubmitError::NoImages`).
+  be in the target's pool, in `ShaderRead`, and not be the target. On a screen
+  (`Canvas`) such a pass goes with the pool its images are from
+  (`submit_screen_pass`); `submit_pass` has none and refuses it
+  (`SubmitError::NoImages`). A canvas counts as an opaque sRGB image. One that is
+  turned round, for a language from the right, takes no textures.
 - **Recorded work** (`gfx/src/agx/work.rs`). A `Recorder` takes barriers, passes,
   blits, samples and copies between images and buffers, up to 4096 steps;
   `SoftwareQueue::submit_work` runs them as one submission. Every step is checked
@@ -375,6 +378,22 @@ tests written/run, verification result, assumptions and remaining defects.
   changes no pixel, byte or state and takes no serial, and the error names the
   step. Work holds handles, not images: what was destroyed meanwhile refuses it.
   60,000 random pieces of work are compared with the same steps done one by one.
+- **Layers** (`gfx/src/agx/scene.rs`). A `Scene` holds up to 256 layers from the
+  lowest to the uppermost: a part of an image, its place and size on the target, a
+  clip, an opacity, a filter and what it mixes in. They change in transactions:
+  `Scene::change` collects additions, removals, a new order and new properties,
+  and `commit` checks all of it and does all of it, or nothing. The scene knows
+  what must be drawn again (where a layer was and where it is) and leaves out what
+  an opaque layer hides. Images belong to their pool; one that is destroyed under a
+  layer is refused when the scene is drawn, and nothing is drawn. Some 3,500
+  changes of random scenes show that drawing again only what the scene names gives
+  the picture that all layers drawn one by one give.
+- **Compared with the compositor.** The desktop's windows, with shadows and round
+  corners, put together from layers are what `Compositor` draws, within 2 of 255
+  (`layers_look_as_the_compositor_draws_them`): a window and its shadow are one
+  image there and are mixed once more. The desktop itself is still put together by
+  the compositor, which needs no second copy of every window. Layers draw the
+  windows that open, close and go to the shelf (docs/GRAPHICS.md).
 - **Speed.** One frame of 1280 by 800 on the build machine: copy 0.3 ms, half
   clear over opaque 3.2 ms (was 6.3), the same in linear light 6.2 (20.6),
   scaled up twice with the linear filter 8.0 (25.4), in linear light 10.5 (40.2).

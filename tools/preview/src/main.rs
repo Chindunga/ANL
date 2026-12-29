@@ -89,6 +89,32 @@ fn paper(a: &[String]) {
     std::fs::write(&a[1], out).unwrap();
 }
 
+/// Windows on their way: every fourth step of opening, going down to the shelf and closing, and how long a step takes to draw.
+fn motion(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
+    d.close(aurora_gfx::App::Files);
+    d.set_effect("windows", true);
+    d.tick(1000, s);
+    d.render();
+    d.take_damage();
+    let mut now = 1000;
+    for (name, what) in [("open", 0), ("down", 1), ("up", 0), ("close", 2)] {
+        match what { 0 => d.ensure_open(aurora_gfx::App::Files, s), 1 => { d.handle(Event::Key(Key::Place(aurora_gfx::desktop::Way::Down)), s); } _ => d.close(aurora_gfx::App::Files) }
+        let (mut step, mut took) = (0, Vec::new());
+        loop {
+            let t = Instant::now();
+            d.render();
+            took.push(t.elapsed());
+            d.take_damage();
+            if step % 4 == 2 { save(d.back(), &format!("motion-{name}-{step}")); }
+            if d.next_wake() > now + 16 { break; }
+            now += 16;
+            d.tick(now, s);
+            step += 1;
+        }
+        println!("{name}: {} steps, the first {:?}, the longest after it {:?}", took.len(), took[0], took[1..].iter().max().unwrap());
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "paper") && args.len() > 2 { return paper(&args[1..]); }
@@ -111,6 +137,7 @@ fn main() {
     if only == "look" { look(&mut d, &mut s); return; }
     if only == "perms" { perms(&mut d, &mut s); return; }
     if only == "disks" { disks(&mut d, &mut s); return; }
+    if only == "motion" { motion(&mut d, &mut s); return; }
     if only == "damage" { std::process::exit(damage(&mut d, &mut s)); }
     if only == "scroll" { std::process::exit(scroll(&mut d, &mut s)); }
     if only == "extend" { std::process::exit(extend(&mut d, &mut s)); }

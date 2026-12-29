@@ -144,6 +144,8 @@ fn run(seed: u64) -> Vec<String> {
     // Every other run on a desktop that runs from the right. (The words are those of the last run otherwise.)
     d.access_command("locale", "en-GB");
     d.locale.rtl = seed % 2 == 0;
+    // In two of three runs windows move when they open and close.
+    d.set_effect("windows", seed % 3 != 0);
     d.render();
     d.take_damage();
     let mut last: Vec<String> = Vec::new();

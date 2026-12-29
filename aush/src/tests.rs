@@ -531,6 +531,7 @@ fn away_and_theme_emit_effects() {
     assert!(s.exec("appearance light").effects.contains(&look("mode", "light")));
     assert!(s.exec("theme effects shadows off").effects.contains(&Effect::Visual("shadows".into(), false)));
     assert!(s.exec("theme effects all on").effects.contains(&Effect::Visual("all".into(), true)));
+    assert!(s.exec("theme effects windows on").effects.contains(&Effect::Visual("windows".into(), true)));
     assert!(s.exec("theme effects wobble off").effects.is_empty());
     assert!(text(&s.exec("theme blue")).contains("light or dark"));
 }
