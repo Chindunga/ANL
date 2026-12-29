@@ -29,7 +29,9 @@ def blank(m): return re.sub(r"[^\n]", " ", m.group(0))
 
 def clean(s):
     """Comments and literals blanked, positions kept."""
-    return re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\\n])\'', blank, s, flags=re.S)
+    s = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\\n])\'', blank, s, flags=re.S)
+    # (`#[cfg(..)]` calls nothing.)
+    return re.sub(r"#!?\[(?:[^\[\]]|\[[^\]]*\])*\]", blank, s)
 
 def closing(s, i):
     """Index of the bracket that closes the one at or after `i`."""
