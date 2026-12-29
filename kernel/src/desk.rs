@@ -270,8 +270,7 @@ impl Desk {
         for uid in ended {
             for (_, d) in self.parked.iter_mut().filter(|(u, _)| *u == uid) { d.end(); }
             self.parked.retain(|(u, _)| *u != uid);
-            con.parked_shells.retain(|p| p.0 != uid);
-            con.s.keep_keys.retain(|u| *u != uid);
+            con.background_over(uid);
         }
         // Fast user switching: a sign-in parked the previous person's desktop; show the new person's. (Or it is over, and
         // nobody is there.)

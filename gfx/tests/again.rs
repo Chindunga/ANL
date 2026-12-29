@@ -107,6 +107,40 @@ impl T {
     fn restart(self) -> T { T::start(self.h) }
 }
 
+/// `become`: somebody else is at the desktop and has none of the program windows of the one before, nor do the programs hear of
+/// them. They are back with their person, where they were.
+#[test]
+fn somebody_else_takes_over() {
+    let become_ = |t: &mut T, who: &'static str| { t.h.who = who; t.d.shell_effects(vec![Effect::UserChanged], &mut t.h); t.show(); };
+    let programs = |t: &T| t.windows().into_iter().filter(|w| w.0 == "program").collect::<Vec<_>>();
+    use aurora_gfx::sysabi::{SURF_EV_CLOSED, SURF_EV_FOCUS, SURF_EV_KEY};
+    let mut t = T::start(Home::new());
+    t.opens(7, "text-editor", "/home/alice/plan.md");
+    t.opens(8, "clocks", "");
+    let was = programs(&t);
+    assert_eq!(was.len(), 2);
+    t.d.focus_events();
+    t.d.surface_events.clear();
+    become_(&mut t, "bob");
+    assert!(programs(&t).is_empty() && t.d.surface_events == [(8, SURF_EV_FOCUS, 0, 0)], "{:?}", t.d.surface_events);
+    t.d.surface_events.clear();
+    for k in ["secret", "words"] { for c in k.chars() { t.ev(Event::Key(Key::Char(c))); } }
+    assert!(!t.d.surface_events.iter().any(|e| e.1 == SURF_EV_KEY));
+    assert!(!t.d.a11y_tree().lines().iter().any(|l| l.contains("clocks")), "nor does the reader know of them");
+    // His own have numbers of their own.
+    t.opens(9, "calculator", "");
+    assert_eq!(programs(&t).len(), 1);
+    // One of hers ends meanwhile.
+    t.d.surface_gone(8);
+    become_(&mut t, "alice");
+    assert_eq!(programs(&t), was[..1]);
+    t.d.surface_events.clear();
+    t.d.shell_effects(vec![Effect::SignOut], &mut t.h);
+    let mut closed: Vec<u32> = t.d.surface_events.iter().filter(|e| e.1 == SURF_EV_CLOSED).map(|e| e.0).collect();
+    closed.sort();
+    assert_eq!(closed, [7, 9], "his too, which is set aside now");
+}
+
 /// Who signs out has the windows again next time, although the programs were told to close.
 #[test]
 fn after_signing_out() {

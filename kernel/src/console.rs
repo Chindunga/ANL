@@ -24,6 +24,9 @@ pub(crate) const SESSION_HEAP_RESERVE: usize = 40 << 20;
 /// How long the programs of somebody who signs out have to finish after their windows were closed.
 const LEAVE_MS: u64 = 3_000;
 
+/// The session of person `uid` in the background: its shell, with the lines typed for it, and who else it has been.
+pub(crate) struct Parked { pub(crate) uid: u32, pub(crate) shell: u32, queue: VecDeque<String>, pub(crate) been: Vec<u32> }
+
 /// The desktop at the screen is replaced: whose it was, and whether their session goes on in the background.
 pub(crate) struct Switch { pub(crate) from: u32, pub(crate) keep: bool }
 
@@ -51,7 +54,9 @@ pub(crate) struct Console { pub(crate) s: Sess, pub(crate) queue: VecDeque<Strin
     /// Requests for admin rights waiting for the person at the screen, and processes refused once.
     pub(crate) elev: VecDeque<Elevation>, pub(crate) elev_refused: Vec<u32>, pub(crate) account_ids: Vec<u32>,
     /// Shells of sessions running in the background, with the lines typed for them: (uid, pid, queue).
-    pub(crate) parked_shells: Vec<(u32, u32, VecDeque<String>)>,
+    pub(crate) parked_shells: Vec<Parked>,
+    /// Who else this session has been (`become`): what they started goes on in it, and ends with it.
+    pub(crate) been: Vec<u32>,
     /// Set when somebody else signed in or who was there signed out: the desktop loop swaps desktops.
     pub(crate) switch: Option<Switch>,
     /// Who is at the screen signs out: at this time at the latest (ms) their session ends.
@@ -406,7 +411,7 @@ impl Provider for Console {
         let real = before != aush::NOBODY;
         // A parked session whose shell has ended is gone (sign-in then locks its file key); its desktop is
         // reused if that person signs in again.
-        self.parked_shells.retain(|p| proc::alive(p.1));
+        self.parked_shells.retain(|p| proc::alive(p.shell));
         // Two statements: a guard taken inside one lives until its end, and `alive` takes SCHED.
         let pids: Vec<u32> = PARKED.lock().iter().map(|p| p.2).collect();
         let ended: Vec<u32> = pids.into_iter().filter(|&p| !proc::alive(p)).collect();
@@ -420,10 +425,10 @@ impl Provider for Console {
         let room = free >= SESSION_HEAP_RESERVE && self.parked_shells.len() + 1 < MAX_SESSIONS && !(real && crate::faultinj::fail(crate::faultinj::Point::SessionRoom));
         // Bringing back a parked session swaps one desktop for another: it needs no new room and adds no session.
         let to = self.s.accounts.iter().find(|a| a.name == user).map(|a| a.uid);
-        let returning = to.is_some_and(|u| self.parked_shells.iter().any(|p| p.0 == u));
+        let returning = to.is_some_and(|u| self.parked_shells.iter().any(|p| p.uid == u));
         // Without room the session ends that has been in the background longest (or the one at the screen), but not
         // before who signs in knows.
-        let over = to.filter(|&u| real && u != before && !returning && !room).map(|u| (u, self.parked_shells.first().map_or(before, |p| p.0)));
+        let over = to.filter(|&u| real && u != before && !returning && !room).map(|u| (u, self.parked_shells.first().map_or(before, |p| p.uid)));
         if let Some((_, whose)) = over.filter(|_| self.warned != over) {
             self.warned = over;
             let name = self.s.accounts.iter().find(|a| a.uid == whose).map_or("", |a| a.name.as_str());
@@ -431,9 +436,9 @@ impl Provider for Console {
             return Err(format!("This closes what {} has open. Enter your PIN again to go on.", name));
         }
         // The keys of background sessions and of the person signed in so far survive the sign-in.
-        self.s.keep_keys = self.parked_shells.iter().map(|p| p.0).chain(real.then_some(before)).collect();
+        self.s.keep_keys = self.parked_shells.iter().map(|p| p.uid).chain(real.then_some(before)).collect();
         let r = Provider::sign_in(&mut self.s, user, pin);
-        self.s.keep_keys = self.parked_shells.iter().map(|p| p.0).collect();
+        self.s.keep_keys = self.parked_shells.iter().map(|p| p.uid).collect();
         r?;
         self.warned = None;
         let (uid, name) = (self.s.me.uid, self.s.me.name.clone());
@@ -441,15 +446,16 @@ impl Provider for Console {
             self.end_recording();
             self.drop_still();
             let whose = over.map(|o| o.1);
-            if let Some(o) = whose.filter(|&o| o != before) { let _ = aush::Host::end_session(&mut self.s.host, o); self.s.end_work_of(o); self.s.fs.lock(o); self.parked_shells.retain(|p| p.0 != o); }
             let keep = real && whose != Some(before) && self.shell != u32::MAX && proc::alive(self.shell);
             let q = core::mem::take(&mut self.queue);
-            if keep { self.parked_shells.push((before, self.shell, q)); }
+            if keep { self.parked_shells.push(Parked { uid: before, shell: self.shell, queue: q, been: core::mem::take(&mut self.been) }); }
             else if real { self.end_programs(before); self.s.end_work_of(before); self.s.fs.lock(before); }
             self.shell = u32::MAX;
-            if let Some(i) = self.parked_shells.iter().position(|p| p.0 == uid) {
-                let (_, pid, q) = self.parked_shells.remove(i);
-                if proc::alive(pid) { self.shell = pid; self.queue = q; SHELL_PID.store(pid, Ordering::Relaxed); }
+            // (Only now, when it is settled who still has a session: nothing of theirs may end with it.)
+            if let Some(o) = whose.filter(|&o| o != before) { let _ = aush::Host::end_session(&mut self.s.host, o); self.background_over(o); }
+            if let Some(i) = self.parked_shells.iter().position(|p| p.uid == uid) {
+                let p = self.parked_shells.remove(i);
+                if proc::alive(p.shell) { (self.shell, self.queue, self.been) = (p.shell, p.queue, p.been); SHELL_PID.store(p.shell, Ordering::Relaxed); }
             }
             if self.shell == u32::MAX {
                 self.shell_restarts = apppkg::Restarts::new(SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS);
@@ -457,8 +463,8 @@ impl Provider for Console {
                 start_shell(self);
                 self.fresh_cwd = true;
             }
-            self.s.keep_keys = self.parked_shells.iter().map(|p| p.0).collect();
-            *PARKED.lock() = self.parked_shells.iter().map(|(u, pid, _)| (*u, self.s.accounts.iter().find(|a| a.uid == *u).map(|a| a.name.clone()).unwrap_or_default(), *pid)).collect();
+            self.s.keep_keys = self.parked_shells.iter().map(|p| p.uid).collect();
+            *PARKED.lock() = self.parked_shells.iter().map(|p| (p.uid, self.s.accounts.iter().find(|a| a.uid == p.uid).map(|a| a.name.clone()).unwrap_or_default(), p.shell)).collect();
             sync_parked();
             self.switch = Some(Switch { from: before, keep });
             agents::signed_in(uid, &name, self.shell);
@@ -657,7 +663,8 @@ impl Console {
         let Some(at) = self.leaving else { return };
         let me = self.s.me.uid;
         let stays = [self.shell, agents::of(me).unwrap_or(self.shell)];
-        if arch::idt::TICKS.load(Ordering::Relaxed) * 10 >= at || proc::of_uid(me).iter().all(|p| stays.contains(&p.0)) { self.end_session_here(); }
+        let done = core::iter::once(&me).chain(&self.been).all(|u| proc::of_uid(*u).iter().all(|p| stays.contains(&p.0)));
+        if done || arch::idt::TICKS.load(Ordering::Relaxed) * 10 >= at { self.end_session_here(); }
     }
 
     /// The session at the screen is over, and nobody is there.
@@ -680,6 +687,27 @@ impl Console {
         let n = proc::end_uid(uid);
         self.shell = u32::MAX;
         serial::write_line(&format!("session: ended uid {} ({} process(es))", uid, n));
+        let been = core::mem::take(&mut self.been);
+        self.end_guests(uid, &been);
+    }
+
+    /// The session of `uid` is over: what others have running in it ends, if they have no session of their own.
+    fn end_guests(&mut self, uid: u32, been: &[u32]) {
+        for &u in been.iter().filter(|&&u| u != uid) {
+            let here = self.shell != u32::MAX && (self.s.me.uid == u || self.been.contains(&u));
+            if here || self.parked_shells.iter().any(|p| p.uid == u || p.been.contains(&u)) { continue; }
+            let n = proc::end_uid(u);
+            self.s.end_work_of(u);
+            if n > 0 { serial::write_line(&format!("session: ended uid {} there too ({} process(es))", u, n)); }
+        }
+    }
+
+    /// The session of `uid` in the background was ended (`Host::end_session`).
+    pub(crate) fn background_over(&mut self, uid: u32) {
+        self.s.end_work_of(uid);
+        self.s.fs.lock(uid);
+        self.s.keep_keys.retain(|u| *u != uid);
+        if let Some(i) = self.parked_shells.iter().position(|p| p.uid == uid) { let p = self.parked_shells.remove(i); self.end_guests(uid, &p.been); }
     }
 
     /// The microphone records the person who asked for it, and not who comes after them.

@@ -21,6 +21,9 @@
 - Sign Out, in the Go menu and as `leave`: your programs close, your files are locked, and the computer is as it was before you signed in. Until now one could only lock the screen.
 - When a fifth person signs in, or memory is short, the session that has been in the background longest is closed for them, and the sign-in screen says so first. Before, the program windows of the person at the screen stayed on the next person's desktop, and would have got their keys.
 - A recording from the microphone ends when somebody else signs in. It went on before.
+- Security: a command that was still at work in the Terminal of somebody in the background (`sum`, `pack` or `unpack` of large files) could turn the session at the screen into theirs, with their rights and their open files. This was so in every version with fast user switching. Each session now stays with its person.
+- `become` in the Terminal: the program windows of the person before are put away until that person is back. They stayed on the desktop before and could be typed into. Signing out ends their programs too.
+- Security: Archive could be led out of the chosen folder by an archive made for that, with a no-break space beside the two dots in a name. Such names are refused.
 - Files: a copy that went on while somebody else signed in and copied something too was reported as done, whether it was or not.
 - Ctrl+C pressed right after Enter is no longer lost. A long copy or a program went on before.
 - Windows open, close and go to the shelf with a short movement, on computers that draw fast enough. Menus, panels, notes, another desktop, and light and dark fade in and out, and the icons of the shelf glide to their places. Reduce Motion turns it off, and so does `theme effects windows off`.

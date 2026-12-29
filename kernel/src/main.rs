@@ -624,7 +624,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         init_restarts: apppkg::Restarts::new(INIT_RESTART_LIMIT, INIT_RESTART_WINDOW_MS),
         pending: VecDeque::new(), once: Vec::new(), refused: Vec::new(),
         locks: fslock::Locks::default(), watches: fslock::Watches::default(), shown: fslock::Shown::default(), files: aush::files::Files::new(|p| proc::group_of(p).unwrap_or(p)), net_waits: Vec::new(), job_waits: Vec::new(), stop_line: 0, net_waits_ms: 0,
-        elev: VecDeque::new(), elev_refused: Vec::new(), account_ids: Vec::new(), parked_shells: Vec::new(), switch: None, leaving: None, warned: None };
+        elev: VecDeque::new(), elev_refused: Vec::new(), account_ids: Vec::new(), parked_shells: Vec::new(), been: Vec::new(), switch: None, leaving: None, warned: None };
     if cfg!(feature = "test-accounts") {
         match start_shell(&mut session) {
             Some(pid) => { agents::signed_in(session.s.me.uid, &session.s.me.name, pid); klog!("[ ok ] Aura Shell ready in user mode (/bin/aush pid {}, ring 3), session {}  -  type `calls` in Terminal", pid, user) }

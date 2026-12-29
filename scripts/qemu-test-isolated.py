@@ -3873,7 +3873,7 @@ def backup_smoke():
     with open(disk, "wb") as image:
         image.truncate(64 * 1024 * 1024)
     dest = "target/backup-nvme.img"
-    shutil.copy("target/nvme-fat.img", dest)
+    make_nvme_fixture(dest)
     # A film longer than what is read whole: it is copied and backed up in pieces.
     film = b"".join(((i * 0x9E3779B1) & 0xFFFFFFFF).to_bytes(4, "little") for i in range(9 * (1 << 18) + 25))
     film_sum = hashlib.sha256(film).hexdigest()
@@ -5975,7 +5975,7 @@ def pictures_volume(path):
     """A copy of the NVMe disk's image with pictures on it: a large PNG whose colours say where they are, JPEGs as they come and turned,
     one that breaks off, and a text that says it is a PNG."""
     import struct, zlib
-    shutil.copy("target/nvme-fat.img", path)
+    make_nvme_fixture(path)
     def chunk(name, data): return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
     w, h = 4000, 3000
     z = zlib.compressobj(1)
@@ -7135,12 +7135,20 @@ def sessions_smoke():
         q.mon("sendkey meta_l-0", 0.4)
         n = q.mark(); q.run("run blockhog", r"started blockhog as pid")
         hog = require(r"blockhog\[(\d+)\]: holding 3000 pages", n).group(1)
+        q.run("go /System/Library/Packages"); q.type("sum" + " archive.aap" * 20)   # her Terminal still works on this while bob signs in
         # alice -> bob: alice's session is parked, bob gets a new one.
         n = switch(["right"], "2222", "bob")
         require(r"lock: switching to bob", n)
         require(r"session: started bob", n)
         require(r"session: 1 session\(s\) in the background run at 1/4 of their CPU share", n)
         require(r"session: bob at the screen, 1 session\(s\) in the background", n)
+        # What her Terminal asks for is asked as her, and leaves bob's desktop his.
+        q.click(900, 173); time.sleep(0.3)
+        k = q.mark(); q.click(540, 281)
+        if "denied" in require(r"files: /home/bob \([^)]*\)", k, 10).group(0): raise RuntimeError("bob's desktop asks as alice")
+        # (What a Terminal in the background says is logged as a program's.)
+        done = require(r"proc: [0-9a-f]{64}  archive", n, 90).start()
+        if done < log()[n:].index("lock: signed in as bob"): raise RuntimeError("alice's Terminal was done before bob was there")
         q.click(300, 300); time.sleep(0.6)
         q.run("whoami", r"out: [^\n]*bob")
         q.run("sessions", r"out: [^\n]*alice\s+in the background, 4 process\(es\), 1[2-9]\.\d MiB mapped, \d+ s of CPU, 1/4 CPU share, files unlocked")
@@ -7159,7 +7167,7 @@ def sessions_smoke():
         require(r"session: resumed alice", n)
         require(r"session: alice at the screen, 1 session\(s\) in the background", n)
         q.click(300, 300); time.sleep(0.6)
-        q.run("whoami", r"out: [^\n]*alice")
+        q.run("whoami", r"out: [^\n]*alice"); q.run("go /home/alice")
         q.run("read /home/alice/switch.txt", r"out: written before the switch")
         q.run("tasks", r"out: [^\n]*\b" + spin + r"\b[^\n]*spin")
         q.run("sessions", r"out: [^\n]*bob\s+in the background, 2 process\(es\), [^,]+ mapped, \d+ s of CPU, 1/4 CPU share")
@@ -7273,6 +7281,23 @@ def sessions_smoke():
         require(r"session: alice at the screen, 0 session\(s\) in the background", n)
         q.run("tasks", r"out: [^\n]*desktopd")
         q.shot("sessions-alice-alone")
+        # `become`: the program windows of the person before are set aside, and are back with them.
+        sid = demo()
+        q.click(300, 300); time.sleep(0.6)
+        q.run("run spin", r"proc: spin\[(\d+)\]: running until ended")
+        def become(who, pin, wm, count):
+            n = q.mark(); q.type(f"become {who} {pin}")
+            require(rf"wm: 1 program window\(s\) of alice {wm}", n, 30)
+            q.run("whoami", r"out: [^\n]*" + who)
+            if windows() != count: raise RuntimeError(f"{windows()} windows after becoming {who}, not {count}")
+        become("bob", "2222", "set aside", 2)
+        q.shot("sessions-become-bob")
+        become("alice", ALICE_PIN, "back", 3)
+        become("bob", "2222", "set aside", 2)
+        # Signing out ends all that was started here, by whomever.
+        n = out("bob", 0)
+        require(rf"surface: {sid} of pid \d+ gone", n)
+        require(r"session: ended uid 1000 there too \(\d+ process\(es\)\)", n)
     finally:
         q.quit()
 

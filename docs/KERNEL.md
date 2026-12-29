@@ -1102,6 +1102,17 @@ the sign-in screen, the current session is parked rather than ended:
 A shell and a desktop belong to one person for as long as they run. Nobody takes over those of the person before, whose
 windows, clipboard, Terminal and waiting messages they hold.
 
+Every shell call names a process, and is made with the rights of its account. Only the shell at the screen
+(`con.shell`) also decides who and where the person at the screen is (`con.s.me`, `con.s.cwd`): `calls.rs` calls this
+`front` and puts both back after every other caller, the shells of parked sessions included, which go on with a long
+`sum` or `pack` in the background. Those shells cannot `become` anybody, and nobody but the person at the screen changes
+the loudness or the keyboard, or records.
+
+`become` in the Terminal makes somebody else the person of the session. What the one before left on the desktop is
+cleared, and their program windows are set aside (`gfx/src/desktop/aside.rs`): not shown, not read out, without keys, and
+back when that person is. The session remembers who it has been (`been`), and when it ends, their programs in it end too,
+unless they have a session of their own.
+
 At most 4 sessions run at once, and a session goes on in the background only while 40 MiB of kernel heap stay free.
 Without that room a sign-in ends one: the session that has been in the background longest, or the one at the screen if
 there is no other. The sign-in screen says so first ("This closes what alice has open. Enter your PIN again to go on.")

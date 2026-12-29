@@ -56,7 +56,7 @@ pub(crate) fn of(uid: u32) -> Option<u32> {
 /// Once a pass: tells initd of sessions it has not heard of, and ends what belongs to sessions that are over.
 pub(crate) fn pass(con: &Console) {
     if PEOPLE.lock().is_empty() { return; }
-    let shells: Vec<u32> = core::iter::once(con.shell).chain(con.parked_shells.iter().map(|p| p.1)).collect();
+    let shells: Vec<u32> = core::iter::once(con.shell).chain(con.parked_shells.iter().map(|p| p.shell)).collect();
     let over: Vec<Person> = { let mut p = PEOPLE.lock(); let (keep, over) = core::mem::take(&mut *p).into_iter().partition(|x| shells.contains(&x.shell)); *p = keep; over };
     let init = proc::init_pid();
     let up = init != 0 && proc::alive(init) && SHUTDOWN.load(Ordering::SeqCst) == 0;
