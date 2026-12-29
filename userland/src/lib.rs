@@ -1080,20 +1080,25 @@ unsafe impl core::alloc::GlobalAlloc for UserHeap {
     }
 }
 
-/// Allocator for single-threaded services that grows on demand: it starts with no memory and maps another
-/// region (`step` bytes, or more for a large block) whenever the ones it has are full, up to `limit` bytes in
-/// all. Pages are touched only when used, and a service promises (commits) only what it has grown to, so many
-/// small services can run without each reserving room for its largest request.
+/// Allocator for single-threaded programs that grows on demand: it starts with no memory and maps another
+/// region (`step` bytes, or half of what the regions for small blocks have once that is more) whenever the ones it has are full, up to `limit` bytes in
+/// all or what the kernel lets the program map (`STAT_MAP_LIMIT`). Pages are touched only when used, and a service promises
+/// (commits) little more than it has grown to, so many small services can run without each reserving room for its largest request.
 ///
-/// A block larger than a step has a region to itself, in which nothing small is put, so that the region is empty again
+/// A block larger than such a region has one to itself, in which nothing small is put, so that the region is empty again
 /// when the block is freed. Before the heap grows, the empty regions are given back: a program that needs large blocks of
 /// ever new sizes one after the other (pictures, windows) would otherwise fill its room with holes that fit nothing.
-pub struct GrowHeap { regions: core::cell::UnsafeCell<[(usize, usize, linked_list_allocator::Heap); 32]>, used: core::cell::Cell<usize>, step: usize, limit: usize }
+/// Once half of the places for regions are taken, a region is at least half as large as all there are, and holds several large
+/// blocks: so the places do not run out before the memory does.
+pub struct GrowHeap { regions: core::cell::UnsafeCell<[HeapRegion; HEAP_REGIONS]>, used: core::cell::Cell<usize>, step: usize, limit: usize }
+const HEAP_REGIONS: usize = 96;
+/// `len` 0: none. `own`: it is there for one block.
+struct HeapRegion { base: usize, len: usize, own: bool, heap: linked_list_allocator::Heap }
+impl HeapRegion { const NONE: HeapRegion = HeapRegion { base: 0, len: 0, own: false, heap: linked_list_allocator::Heap::empty() }; }
 unsafe impl Sync for GrowHeap {}
 impl GrowHeap {
     pub const fn new(step: usize, limit: usize) -> Self {
-        const E: (usize, usize, linked_list_allocator::Heap) = (0, 0, linked_list_allocator::Heap::empty());
-        Self { regions: core::cell::UnsafeCell::new([E; 32]), used: core::cell::Cell::new(0), step, limit }
+        Self { regions: core::cell::UnsafeCell::new([const { HeapRegion::NONE }; HEAP_REGIONS]), used: core::cell::Cell::new(0), step, limit }
     }
     /// Bytes mapped for the heap so far.
     pub fn mapped(&self) -> usize { self.used.get() }
@@ -1101,29 +1106,36 @@ impl GrowHeap {
 unsafe impl core::alloc::GlobalAlloc for GrowHeap {
     unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
         let regions = &mut *self.regions.get();
-        let large = l.size() + l.align() + 4096 > self.step;
-        for r in regions.iter_mut().filter(|r| r.1 != 0 && (r.1 > self.step) == large) {
-            if let Ok(p) = r.2.allocate_first_fit(l) { return p.as_ptr(); }
+        for r in regions.iter_mut().filter(|r| r.len != 0 && !r.own) {
+            if let Ok(p) = r.heap.allocate_first_fit(l) { return p.as_ptr(); }
         }
-        for r in regions.iter_mut().filter(|r| r.1 != 0 && r.2.used() == 0) {
-            if munmap(r.0 as *mut u8, r.1).is_err() { continue; }
-            self.used.set(self.used.get() - r.1);
-            *r = (0, 0, linked_list_allocator::Heap::empty());
+        for r in regions.iter_mut().filter(|r| r.len != 0 && r.heap.used() == 0) {
+            if munmap(r.base as *mut u8, r.len).is_err() { continue; }
+            self.used.set(self.used.get() - r.len);
+            *r = HeapRegion::NONE;
         }
         // A new region, big enough for this block and the heap's bookkeeping.
-        let want = (l.size() + l.align() + 4096).max(self.step).next_multiple_of(4096);
-        let Some(slot) = regions.iter_mut().find(|r| r.1 == 0) else { return core::ptr::null_mut() };
-        if self.used.get() + want > self.limit { return core::ptr::null_mut(); }
-        let Ok(base) = mmap_anon(want, true, false) else { return core::ptr::null_mut() };
-        self.used.set(self.used.get() + want);
-        *slot = (base as usize, want, linked_list_allocator::Heap::empty());
-        slot.2.init(base, want);
-        slot.2.allocate_first_fit(l).map(|p| p.as_ptr()).unwrap_or(core::ptr::null_mut())
+        let need = match l.size().checked_add(l.align() + 2 * 4096) { Some(n) => n & !4095, None => return core::ptr::null_mut() };
+        let common: usize = regions.iter().filter(|r| !r.own).map(|r| r.len).sum();
+        let many = regions.iter().filter(|r| r.len != 0).count() >= HEAP_REGIONS / 2;
+        let step = self.step.max(if many { self.used.get() } else { common } / 2).next_multiple_of(4096);
+        let own = need > step;
+        let Some(slot) = regions.iter_mut().find(|r| r.len == 0) else { return core::ptr::null_mut() };
+        // If there is no room for a whole step, a region for this block alone may still fit.
+        for want in [need.max(step), need] {
+            if self.used.get().saturating_add(want) > self.limit { continue; }
+            let Ok(base) = mmap_anon(want, true, false) else { continue };
+            self.used.set(self.used.get() + want);
+            *slot = HeapRegion { base: base as usize, len: want, own, heap: linked_list_allocator::Heap::empty() };
+            slot.heap.init(base, want);
+            return slot.heap.allocate_first_fit(l).map(|p| p.as_ptr()).unwrap_or(core::ptr::null_mut());
+        }
+        core::ptr::null_mut()
     }
     unsafe fn dealloc(&self, p: *mut u8, l: core::alloc::Layout) {
         let a = p as usize;
         let regions = &mut *self.regions.get();
-        if let (Some(r), Some(p)) = (regions.iter_mut().find(|r| r.1 != 0 && a >= r.0 && a < r.0 + r.1), core::ptr::NonNull::new(p)) { r.2.deallocate(p, l) }
+        if let (Some(r), Some(p)) = (regions.iter_mut().find(|r| r.len != 0 && a >= r.base && a < r.base + r.len), core::ptr::NonNull::new(p)) { r.heap.deallocate(p, l) }
     }
 }
 

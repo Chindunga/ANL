@@ -74,6 +74,7 @@ Most of this section was covered by the Sprint 2 audit ([KERNEL-INVARIANTS.md](K
 | Copy-on-write under concurrent faults and teardown | Not applicable: the kernel has no copy-on-write (`spawn` builds a fresh address space; no `fork`) |
 | TLB shootdown ordering on several CPUs | QEMU tested: race fixed; `spintest` takes pages from programs running on another CPU |
 | Demand paging, swap, reclaim, pressure | QEMU tested: `swaptest`, `swapdisk`, `oomtest`, `threadmem`, `spintest` (memory suite) |
+| Memory for programs by what is installed | Done 2026-12-29 (ABI 1.41): three quarters of the memory for people's programs together, a third of that for one, memory above 4 GiB used; `memlarge` with 1 GiB and 6 GiB ([KERNEL.md](KERNEL.md#memory-for-peoples-programs)) |
 | Allocation failure at important boundaries | QEMU tested: `kselftest fault` (frames, channels, processes, user page faults) |
 | Huge pages: split, promote, teardown | QEMU tested: `hugetest` |
 | Shared-memory mapping and revocation | QEMU tested: `shmtest`/`shmkid`, `sharetest` |
@@ -1219,6 +1220,7 @@ Status of each work item:
   (`cx.sound`, `sound::Stream`, SDK 1.15), mixed with what else plays; since 2026-12-28 notifications with up to two
   buttons the app hears of, that replace each other and can be taken back (`cx.notify_with`, SDK 1.16, ABI 1.39).
 - **PDF documents (2026-12-28, SDK 1.17, ABI 1.40):** `aurora_sdk::pdf`, read and drawn by a process for each document ([ADR 0014](adr/0014-pdf-documents.md)); and fields for passwords (`Ui::secret_field`).
+- **Memory (2026-12-29, SDK 1.18, ABI 1.41):** as much as the computer has for one program (`memory_limit`), 16 MiB at most before.
 - **Clipboard:** `copy` and `paste`.
 - **Appearance:** dark, accent, animations and scale, followed on every focus gain.
 - **Screen reader (2026-12-25, SDK 1.3, ABI 1.30):** the runner describes the controls to the desktop, whose tree has them

@@ -549,17 +549,19 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
             let Some(sp) = t.sp_mut(&mut s.spaces) else { f.rax = Errno::Fault.ret(); return rsp; };
-            if !sp.user_buffer(f.rdi, f.rsi.max(1), true) { f.rax = Errno::Fault.ret(); return rsp; }
+            // (Room for more than a message and its sender is not looked at: that could be hundreds of megabytes, with the lock held.)
+            let cap = f.rsi.min(sysabi::MSG_MAX as u64 + 4);
+            if !sp.user_buffer(f.rdi, cap.max(1), true) { f.rax = Errno::Fault.ret(); return rsp; }
             if t.mcount == 0 {
                 if f.rdx == 0 { f.rax = Errno::Again.ret(); return rsp; }
                 // Block until a message arrives or the timeout (milliseconds) passes.
                 let until = if f.rdx == sysabi::MSG_FOREVER { u64::MAX } else { TICKS.load(Ordering::Relaxed).saturating_add(f.rdx.div_ceil(10).max(1)) };
-                t.req = (f.rdi, f.rsi, 0, 0);
+                t.req = (f.rdi, cap, 0, 0);
                 t.state = State::MsgWait(until);
                 f.rax = Errno::Again.ret();
                 return switch(s, cpu, rsp);
             }
-            f.rax = pop_message(t, &s.spaces, f.rdi, f.rsi);
+            f.rax = pop_message(t, &s.spaces, f.rdi, cap);
             rsp
         }
         sysabi::SYS_CHAN_CREATE | sysabi::SYS_CHAN_WRITE | sysabi::SYS_CHAN_READ | sysabi::SYS_CHAN_WAIT | sysabi::SYS_HANDLE_CLOSE
@@ -1200,7 +1202,8 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
             let t = s.tasks[cur].as_ref().unwrap();
             f.rax = match f.rdi {
                 sysabi::STAT_USED => user_in_use(s),
-                sysabi::STAT_BUDGET => sysabi::USER_BUDGET_PAGES,
+                sysabi::STAT_BUDGET => program_memory(),
+                sysabi::STAT_MAP_LIMIT => t.sp(&s.spaces).map_or(0, |p| p.map_limit),
                 sysabi::STAT_MAPPED => t.sp(&s.spaces).map_or(0, |p| p.mapped_pages()),
                 sysabi::STAT_REGIONS => t.sp(&s.spaces).map_or(0, |p| p.regions() as u64),
                 sysabi::STAT_OOM_KILLS => OOM_KILLS.load(Ordering::Relaxed),

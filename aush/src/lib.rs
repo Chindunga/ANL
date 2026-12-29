@@ -1549,7 +1549,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         out.push(format!("  {:<30} {}{}", n, aurora_gfx::intl::tz_text(m), then));
                     }
                 }
-                _ => out.push(String::from("usage: config [set hostname|locale|timezone|discoverable|network-time|time-server|update-server|auto-update|file-check <value>] | zones [part of a name]")),
+                _ => out.push(String::from("usage: config [set hostname|locale|timezone|discoverable|network-time|time-server|update-server|auto-update|file-check|program-memory <value>] | zones [part of a name]")),
             },
             KEYBOARD => match a.first().copied() {
                 None => match self.host.keyboard(None) {

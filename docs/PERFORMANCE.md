@@ -252,7 +252,7 @@ left until it can be measured on hardware.
 ## Under memory pressure (2026-12-24)
 
 The `sync-reclaim` suite has three programs hold 12 MiB each and write flat out on their own CPUs, while a fourth
-asks for 16 MiB at once. The page budget is 48 MiB. One run in QEMU (5 emulated CPUs on a 4-CPU host that was
+asks for 16 MiB at once. The page budget is 48 MiB (as on the smallest machine; the test sets it). One run in QEMU (5 emulated CPUs on a 4-CPU host that was
 also fuzzing):
 
 | Step | Time |

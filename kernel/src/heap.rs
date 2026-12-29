@@ -172,15 +172,6 @@ unsafe impl GlobalAlloc for Hardened {
     }
 }
 
-/// A zeroed 4 KiB frame, or None at once if the heap is busy or full: for paths that must not wait for the heap
-/// lock (a page fault on the CPU whose kernel task may hold it).
-pub fn frame_nowait() -> Option<u64> {
-    let l = Layout::from_size_align(4096, 4096).unwrap();
-    let p = INNER.try_lock()?.allocate_first_fit(l).ok()?.as_ptr();
-    // SAFETY: the 4096 bytes just allocated.
-    unsafe { core::ptr::write_bytes(p, 0, 4096) };
-    Some(p as u64)
-}
 /// Sets up the heap; `seed` (from the CPU's random generator when it has one) makes the cookies unpredictable.
 /// # Safety
 /// Called once, before anything allocates, with memory only the heap uses from then on.

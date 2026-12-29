@@ -64,7 +64,7 @@ Limits: no exec of arbitrary files, no fork, no signals, threads cannot grow or 
 | 0x95 | shm_unlink | name | 0 or errno |
 | 0x96 | mem_stat | selector (0 used, 1 budget, 2 mapped, 3 regions, 4 OOM kills, 5 faults, 6 shared pages, 7 heap free) | value |
 
-Protection is read (1) and write (2); executable mappings are always refused. Flags: shared object 1, file 2, private copy-on-write 4, populate 8. Limits: 4096 pages per mapping and process, 24 regions, 64 pages and 16 objects of shared memory (8 per user), 1024 pages (4 MiB) for a file map (64 before ABI 1.13), 48 MiB per user. A guard page sits on each side of a mapping and below each stack. Out of memory ends the largest ordinary process with exit code -23. `munmap` and `mprotect` are refused in processes with more than one thread, and a shared region can only be unmapped whole. Randomised per process: see [User program hardening](#user-program-hardening).
+Protection is read (1) and write (2); executable mappings are always refused. Flags: shared object 1, file 2, private copy-on-write 4, populate 8. Limits: 4096 pages per process (more on most machines since ABI 1.41, see [Memory for people's programs](#memory-for-peoples-programs)), 256 regions (24 before ABI 1.41) and 24 mapped files among them, 64 pages and 16 objects of shared memory (8 per user), 1024 pages (4 MiB) for a file map (64 before ABI 1.13), 48 MiB for the programs of all people together (more since ABI 1.41). A guard page sits on each side of a mapping and below each stack. Out of memory ends the largest ordinary process with exit code -23. `munmap` and `mprotect` are refused in processes with more than one thread, and a shared region can only be unmapped whole. Randomised per process: see [User program hardening](#user-program-hardening).
 
 Additions in the same revision: `mmap` flag 16 (`MAP_HUGE`) maps whole 2 MiB pages (length a multiple of 2 MiB, 2 MiB aligned, backed at once; munmap and mprotect must cover the whole region). Call 0x97 `pageout(addr, len)` compresses the caller's idle anonymous pages into an in-memory store limited to 16 MiB and returns how many moved; pages shrinking by less than a quarter stay resident. A touched or system-call-used swapped page is unpacked on demand. `mem_stat` selectors 8 swapped pages of the caller, 9 swap bytes, 10 swap-ins, 11 caller huge pages. Munmap, mprotect and pageout work in multi-threaded processes: the kernel changes the tables, runs a TLB shootdown, then frees the frames and returns (a multi-threaded pageout also moves pages that do not compress).
 
@@ -237,7 +237,7 @@ A program's own data folders (`~/Library/Application Support/<name>` and `~/Libr
 
 Every ordinary kernel heap block (alignment up to 16 bytes, which is almost all of them) carries a header with its size and a cookie (address, size and a per-boot secret from the CPU's random generator) and an 8-byte red zone after it. On free the kernel checks both and stops with a report naming a double free, a damaged header or a write past the end, instead of corrupting the heap silently. Freed memory is filled with 0xDE, so a use after free reads the pattern instead of stale data. Blocks with a larger alignment (huge pages, DMA buffers, and page frames when the frame pool is empty) pass through unguarded, because a header would cost a whole page each.
 
-Page frames (page tables, programs' pages, shared memory) come from a frame pool over the RAM the firmware reported free at exit from boot services, from 1 MiB up to 4 GiB so 32-bit DMA engines reach every frame (`[ ok ] Frames: 820 MiB of free RAM ...` in the 1 GiB QEMU machine). Frames are zeroed when handed out; freed frames go on a list threaded through the frames themselves. The heap is the fallback when the pool is empty, and the page-fault path, which must not wait for a lock, tries the pool and then the heap without waiting. Before this, every frame came out of the 128 MiB heap, so programs and the kernel's own data competed for it. A boot self-test damages a block in each of these ways and checks that it is recognised: `[ ok ] Kernel heap: guarded headers, red zones and poisoning on`.
+Page frames (page tables, programs' pages, shared memory) come from a frame pool over all the RAM the firmware reported free at exit from boot services, from 1 MiB up (`[ ok ] Frames: 772 MiB of free RAM ...` in the 1 GiB QEMU machine), the highest first. (Until 2026-12-29 nothing above 4 GiB was used. Devices with 32-bit addresses reach none of these frames and need none: their buffers come from the kernel's heap, which is taken below 4 GiB.) Frames are zeroed when handed out; freed frames go on a list threaded through the frames themselves. The heap is the fallback for page tables and shared memory when the pool is empty, never for a program's pages; the page-fault path, which must not wait for a lock, takes from a small store that the kernel task keeps filled. Before this, every frame came out of the 128 MiB heap, so programs and the kernel's own data competed for it. A boot self-test damages a block in each of these ways and checks that it is recognised: `[ ok ] Kernel heap: guarded headers, red zones and poisoning on`.
 
 Blocks of up to 512 bytes (header and red zone included) come from slab caches: 11 size classes from 48 to 512 bytes, each a list of 4 KiB pages taken from the heap and cut into equal slots. A freed slot keeps its header, red zone and poison and goes to the front of its class's free list (linked through the slot's first 8 bytes), so the checks above still apply and the next allocation of that size reuses it at once. Pages stay with their class. Before, the linked-list allocator walked and split its free list on every small allocation and fragmented under spawn-heavy loads. Boot line: `[ ok ] Kernel heap: slab caches for blocks up to 512 bytes in 11 size classes`.
 
@@ -303,18 +303,50 @@ not started and the kernel's own desktop took its place, which looks the same; t
 
 A program's own heap (`GrowHeap`, `app_heap!` in the SDK) grows in regions of one step. A block larger than a step has a region of
 its own, and empty regions are given back before the heap grows, so a program that needs large blocks of ever new sizes (a picture
-turned, a window made larger) does not run out of the 16 MiB it may map while most of them are free.
+turned, a window made larger) does not run out of what it may map while most of them are free. A step grows to half of what the regions for small blocks
+have. Once half of the heap's 96 places for regions are taken it is half of all the heap has, and large blocks share regions: a heap
+of many blocks of a few megabytes does not run out of regions (a program may have 256, 24 before ABI 1.41) before the memory is used.
+
+### Memory for people's programs
+
+What the programs of all people may have together goes by the machine's memory (ABI 1.41, 2026-12-29). Before, it was 48 MiB on
+every machine, and 16 MiB for one program.
+
+| Free memory for frames | All programs together | One program may map |
+|---|---|---|
+| up to 304 MiB | 48 MiB | 16 MiB |
+| 772 MiB (1 GiB in QEMU) | 516 MiB | 172 MiB |
+| 3.8 GiB | 2.8 GiB | 970 MiB |
+| 15.6 GiB | 11.7 GiB | 3.9 GiB |
+
+- **How much** (`kernel/src/pressure.rs`, host-tested): all of it but a quarter, at least 256 MiB, which stays for the system's own
+  programs, page tables and shared memory; one program a third of that. `mem_stat` says both (`STAT_BUDGET` and
+  `STAT_MAP_LIMIT`, 40), and so does the line `Frames:` at the start. An administrator can set another amount,
+  `config set program-memory <MiB>`, or `auto`. A program's own limit is set when it starts.
+- **Which frames are whose** (`kernel/src/frameset.rs`, host-tested): each frame of the pool has a note of 12 bytes beside it, with
+  the program it belongs to and its neighbours in that program's list. A page is found, given and taken back at the same cost however
+  many there are. Before, each program had an array that was searched from the start, with room for all it had mapped set aside in the kernel's heap.
+- **In slices**: `munmap`, `mprotect`, `pageout` and `MAP_POPULATE` hold the scheduler's lock, which every processor needs, for
+  no more than 8 MiB of one request (`paging::SLICE`), and for no more than three slices in one pass over all requests. The rest follows in
+  the next pass, which begins with whoever had to wait. The range is checked whole before the first slice, so a call that is refused did nothing. When
+  there is no memory left for a mapping that is being filled, what is there is unmapped in the same way, with a TLB shootdown, as other
+  threads may have found it.
+- **Pieces**: `mprotect` and `munmap` in the middle of a region make two more of it. Pieces that are alike again become one, and
+  a program may have 1,024 at most (guard pages included).
+- **Not more than before**: huge pages come from the kernel's heap, so one program may have 16 MiB in them, and all together 48 MiB.
+- **Tests**: `memlarge` (a heap of three fifths of what it may map, in blocks of ever new sizes; a mapping of 64 MiB filled, protected, cut and
+  given back, with and without another thread) in the QEMU `memory` suite, on 1 GiB and on 6 GiB. Tests that use up all the memory set 48 MiB first.
 
 ### Global commit accounting
 
 The kernel counts the pages promised to all processes: every mapping, touched or not, grown heaps and shared objects. A new mapping that would take this past the commit limit is refused with `NoMem`, so untouched mappings cannot promise far more memory than exists. Below the limit the per-user budget, reclaim and the out-of-memory policy work as before. `mem_stat` selectors 20 and 21 return the committed pages and the limit. Program `lazymap` builds a chain of processes that each map 16 MiB without touching it, and reports where the kernel refused.
 
 The limit follows the commit policy and the swap space (ABI 1.13). `overcommit(mode, ratio)` (0xb2) reads it
-(mode 255) or, as the admin, sets it: heuristic (0, the default) allows the 48 MiB user budget times `ratio`
+(mode 255) or, as the admin, sets it: heuristic (0, the default) allows what people's programs may have (48 MiB at least) times `ratio`
 percent (100 to 1000, default 300) plus the swap space; strict (1) allows the budget plus the swap space, so every
 promised page can be backed by memory or disk; always (2) sets no system-wide limit (the per-process limits still
 apply). The swap space is the 12 MiB of `/var/swap` clusters, or the claimed swap partition's slots. Each change is
-logged; `vmpolicy` tests it. With the defaults and no swap partition the limit is 156 MiB.
+logged; `vmpolicy` tests it. With the defaults and no swap partition the limit is 156 MiB on the smallest machine, and about 1.5 GiB with 1 GiB of memory.
 
 ## ABI 1.6 additions (unreleased)
 

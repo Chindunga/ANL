@@ -3,6 +3,7 @@
 //! only a number: a page table or a device may still hold it when the owner lets go, so whoever drops one of these
 //! says at that place why no CPU (TLB shootdown) and no device (IOMMU, bus mastering) can reach it any more.
 use crate::paging;
+use crate::frameset::Set;
 
 /// One 4 KiB page frame from the frame pool (or the kernel heap), identity mapped.
 pub struct Frame(u64);
@@ -11,6 +12,8 @@ impl Frame {
     pub(crate) fn own(at: u64) -> Frame { Frame(at) }
     /// A zeroed frame, for callers that handle there being none (fault injection may refuse it).
     pub fn new() -> Option<Frame> { paging::try_frame() }
+    /// A zeroed frame for a page of a program: never out of the kernel's heap, which programs cannot use up so.
+    pub fn for_program() -> Option<Frame> { paging::program_frame() }
     pub fn at(&self) -> u64 { self.0 }
     /// Gives up the handle: the frame stays allocated for good (the kernel's own tables, the clock page).
     pub fn keep(self) -> u64 { core::mem::ManuallyDrop::new(self).0 }
@@ -28,7 +31,18 @@ impl Block {
 }
 impl Drop for Block { fn drop(&mut self) { paging::free_block(self.at, self.size, self.align); } }
 
-/// The frame at address `f` out of a list of owned ones, if the list owns it.
-pub fn take(list: &mut alloc::vec::Vec<Frame>, f: u64) -> Option<Frame> {
-    list.iter().position(|x| x.0 == f).map(|i| list.swap_remove(i))
+/// The frames a program's pages are in. Each is found and taken out at the same cost however many there are (`frameset`).
+pub struct Frames(Set);
+impl Frames {
+    pub fn new() -> Frames { Frames(Set::new()) }
+    pub fn len(&self) -> usize { self.0.len() }
+    fn number(at: u64) -> u32 { u32::try_from(at >> 12).unwrap_or(0) }
+    /// Whether the frame at `at` is one of them (rather than shared, or a device's).
+    pub fn has(&self, at: u64) -> bool { self.0.has(&paging::FrameNotes, Frames::number(at)) }
+    pub fn push(&mut self, f: Frame) {
+        assert!(self.0.put(&paging::FrameNotes, Frames::number(f.0)), "a program's frame comes from `Frame::for_program`");
+        f.keep();
+    }
+    pub fn take(&mut self, at: u64) -> Option<Frame> { self.0.take(&paging::FrameNotes, Frames::number(at)).then(|| Frame(at)) }
 }
+impl Drop for Frames { fn drop(&mut self) { while let Some(n) = self.0.pop(&paging::FrameNotes) { drop(Frame((n as u64) << 12)); } } }

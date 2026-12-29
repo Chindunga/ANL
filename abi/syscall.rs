@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 40;
+pub const ABI_MINOR: u32 = 41;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -816,6 +816,8 @@ pub const STAT_BELLS: u64 = 36;
 pub const STAT_DEV_WRITES: u64 = 37;
 pub const STAT_DEV_WRITTEN: u64 = 38;
 pub const STAT_DEV_FLUSHES: u64 = 39;
+/// Pages the caller may map in all (ABI 1.41; before, `MMAP_MAX_PAGES` for every program).
+pub const STAT_MAP_LIMIT: u64 = 40;
 /// `overcommit(mode, ratio)` (ABI 1.13): the policy for pages promised to all processes. `OVERCOMMIT_HEURISTIC`
 /// (the default) allows the user budget times `ratio` percent plus the swap space; `OVERCOMMIT_STRICT` allows the
 /// budget plus the swap space, so every promised page can be backed; `OVERCOMMIT_ALWAYS` sets no system-wide limit
@@ -881,17 +883,22 @@ pub const OVERCOMMIT_RATIO_DEFAULT: u64 = 300;
 pub const OVERCOMMIT_RATIO_MAX: u64 = 1000;
 /// `pageout` flag: also move pages that do not compress (they wait uncompressed for the disk).
 pub const PAGEOUT_FORCE: u64 = 1;
-/// Limits: pages and regions one process may map with `mmap`, pages in one shared object, objects in the system.
+/// Limits: pages every program may map with `mmap` at least, regions of one process (24 before ABI 1.41) and mapped files among
+/// them, pages in one shared object, objects in
+/// the system. Since ABI 1.41 a program may map a third of what all programs may have together, which goes by the machine's
+/// memory (`mem_stat` `STAT_MAP_LIMIT` and `STAT_BUDGET`); huge pages (`MAP_HUGE`) are no more than this many still.
 pub const MMAP_MAX_PAGES: u64 = 4096;
-pub const MMAP_MAX_REGIONS: usize = 24;
+pub const MMAP_MAX_REGIONS: usize = 256;
+pub const MMAP_MAX_FILES: usize = 24;
 pub const SHM_MAX_PAGES: u64 = 64;
 pub const SHM_MAX_OBJECTS: usize = 16;
 pub const SHM_NAME_MAX: u64 = 23;
 /// Largest file `mmap` will map, in pages (4 MiB; 64 before ABI 1.13). A private mapping whose pages are read as they
 /// are touched has no such limit since ABI 1.32: files of 256 KiB or more on an AuraFS volume, without
-/// `MAP_WRITEBACK` or `MAP_POPULATE`. The first `len` bytes are mapped, within `MMAP_MAX_PAGES`.
+/// `MAP_WRITEBACK` or `MAP_POPULATE`. The first `len` bytes are mapped, within what the program may map.
 pub const MAP_FILE_MAX_PAGES: u64 = 1024;
-/// System-wide budget of user memory pages (48 MiB); past it the kernel ends the biggest ordinary-user process.
+/// What people's programs may always have together, in pages (48 MiB). How many it is on this machine: `STAT_BUDGET` (since ABI
+/// 1.41; before, this for every machine). Past it the kernel swaps pages out, and then ends the biggest ordinary-user process.
 pub const USER_BUDGET_PAGES: u64 = 12288;
 /// Exit code of a process ended by the out-of-memory policy.
 pub const EXIT_OOM: i64 = -23;
@@ -1446,7 +1453,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_MSYNC, name: "msync", args: "addr", class: Class::Memory, who: Who::Any, about: "write a file mapping made with MAP_WRITEBACK back to its file, with the caller's write rights; the file keeps its length (ABI 1.5)" },
     Sys { nr: SYS_SHM_OPEN, name: "shm_open", args: "name, len, pages, flags", class: Class::Memory, who: Who::Any, about: "create (SHM_CREATE, SHM_EXCL) or open a named shared object of the caller's user; returns its id" },
     Sys { nr: SYS_SHM_UNLINK, name: "shm_unlink", args: "name, len", class: Class::Memory, who: Who::Any, about: "remove a shared object's name; its pages are freed when the last mapping goes" },
-    Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages, 8 caller pages in swap, 9 swap bytes, 10 swap-ins, 11 caller huge pages, 12 pages reclaimed under pressure, 13 pages on disk, 14 disk reads, 15 disk writes, 16 TLB shootdowns, 23-28 block cache hits, misses, blocks read ahead, read-ahead used, blocks held, device read requests, 29-31 service requests served, deferred to the next pass, asynchronous answers delivered, 32-34 server wake-ups measured, average and worst wake-to-run latency in microseconds, 35 busy CPUs preempted for a woken server, 36 kernel doorbell rings, 37-39 write requests to all disks, blocks written, flushes" },
+    Sys { nr: SYS_MEM_STAT, name: "mem_stat", args: "which", class: Class::Memory, who: Who::Any, about: "0 user pages in use, 1 system budget, 2 caller mapped pages, 3 caller regions, 4 out-of-memory kills, 5 demand faults, 6 shared pages, 7 free kernel heap in pages, 8 caller pages in swap, 9 swap bytes, 10 swap-ins, 11 caller huge pages, 12 pages reclaimed under pressure, 13 pages on disk, 14 disk reads, 15 disk writes, 16 TLB shootdowns, 23-28 block cache hits, misses, blocks read ahead, read-ahead used, blocks held, device read requests, 29-31 service requests served, deferred to the next pass, asynchronous answers delivered, 32-34 server wake-ups measured, average and worst wake-to-run latency in microseconds, 35 busy CPUs preempted for a woken server, 36 kernel doorbell rings, 37-39 write requests to all disks, blocks written, flushes, 40 pages the caller may map in all" },
     Sys { nr: SYS_PAGEOUT, name: "pageout", args: "addr, len, flags", class: Class::Memory, who: Who::Any, about: "compress idle anonymous pages of the caller into the in-memory swap, returns pages moved" },
     Sys { nr: SYS_SVC_REPORT, name: "svc_report", args: "ptr, len, kind", class: Class::Service, who: Who::Any, about: "service managers only: publish the unit table that `services` shows (kind 0, at most 2048 bytes, ABI 1.5) or the per-unit details of `services status` (kind 1, at most 16384 bytes, ABI 1.19); initd alone: keep bytes for the service manager that comes after it (kind 2, at most 32768 bytes) and read them back (kind 3; both ABI 1.27)" },
     Sys { nr: SYS_DEV, name: "dev", args: "buf, cap", class: Class::Driver, who: Who::Driver, about: "granted device ids, BARs and how its interrupt is wired" },

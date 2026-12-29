@@ -44,12 +44,13 @@ fn main() -> i32 {
     ok("executable mapping refused", checked_raw(syscall6(SYS_MMAP, 0, 4096, 5, 0, 0, 0)) == Some(Errno::Inval));
     ok("fixed address refused", checked_raw(syscall6(SYS_MMAP, 0x4000_0000_0000, 4096, 3, 0, 0, 0)) == Some(Errno::Inval));
     ok("zero length refused", checked_raw(syscall6(SYS_MMAP, 0, 0, 3, 0, 0, 0)) == Some(Errno::Inval));
-    ok("oversized mapping refused", mmap_anon(5000 * 4096, true, false) == Err(Errno::Inval));
-    // Quota: 4096 pages in all.
-    let first = mmap_anon(4000 * 4096, true, false);
-    let more = mmap_anon(4000 * 4096, true, false);
-    ok("quota refuses more than 4096 pages", first.is_ok() && more == Err(Errno::NoMem));
-    if let Ok(f) = first { let _ = munmap(f, 4000 * 4096); }
+    // As much as it may map in all (ABI 1.41), 4096 pages at least.
+    let most = mem_stat(STAT_MAP_LIMIT) as usize;
+    ok("oversized mapping refused", mmap_anon((most + 1) * 4096, true, false) == Err(Errno::Inval));
+    let first = mmap_anon(most / 40 * 39 * 4096, true, false);
+    let more = mmap_anon(most / 40 * 39 * 4096, true, false);
+    ok("quota refuses more than it may map", most >= MMAP_MAX_PAGES as usize && first.is_ok() && more == Err(Errno::NoMem));
+    if let Ok(f) = first { let _ = munmap(f, most / 40 * 39 * 4096); }
     // Eager mapping and the guard gap between regions.
     let (_, r0) = mem_info();
     let eager = mmap_anon(8 * 4096, true, true);

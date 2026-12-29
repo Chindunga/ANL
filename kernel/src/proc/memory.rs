@@ -19,17 +19,31 @@ pub(super) fn copy_out(sp: &Space, ptr: u64, data: &[u8]) -> bool { sp.write_all
 
 pub(super) static OOM_KILLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Free kernel heap below which the system counts as out of memory.
-pub(super) const HEAP_RESERVE: usize = 16 << 20;
+/// Free frames below which the system counts as out of memory. (Programs' pages come from the frame pool only: what the
+/// kernel needs for itself is in its heap, which they cannot use up.)
+const FRAMES_RESERVE: u64 = 8 << 20 >> 12;
+
+/// Pages the machine has for people's programs together (`pressure::share`), and what an administrator set instead (0: nothing).
+static SHARE: AtomicU64 = AtomicU64::new(sysabi::USER_BUDGET_PAGES);
+static SET_SHARE: AtomicU64 = AtomicU64::new(0);
+/// Says how much memory was found for page frames, once, at the start.
+pub fn memory_found(bytes: u64) { SHARE.store(crate::pressure::share(bytes / 4096), Ordering::Relaxed); }
+/// Pages the programs of all people may have together, shared memory included.
+pub fn program_memory() -> u64 { match SET_SHARE.load(Ordering::Relaxed) { 0 => SHARE.load(Ordering::Relaxed), n => n } }
+/// The setting `program-memory`: so many MiB, or 0 for what the machine has. True if that is a change.
+pub fn set_program_memory(mib: u64) -> bool { SET_SHARE.swap(mib * 256, Ordering::Relaxed) != mib * 256 }
+/// The setting, in MiB (0: what the machine has).
+pub fn set_memory() -> u64 { SET_SHARE.load(Ordering::Relaxed) / 256 }
+/// Pages a program that starts now may map.
+pub fn program_limit() -> u64 { crate::pressure::one_program(program_memory()) }
+/// Huge pages come from the kernel's heap, so all programs together may have no more than this many pages in them.
+const HUGE_ALL: u64 = 12_288;
 
 /// How long a program may wait for a page on disk, in ticks, before it is ended.
 pub(super) const PAGEIN_TICKS: u64 = 1500;
 
-/// Background reclaim starts when user memory passes three quarters of the budget.
 /// Pages taken from programs running on other CPUs while a request waited for room (`mem_stat` 22).
 pub static SYNC_RECLAIMED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-pub(super) const HIGH_WATER: u64 = sysabi::USER_BUDGET_PAGES / 4 * 3;
 
 /// User pages in use: resident pages of live address spaces plus shared objects.
 /// System servers (`mark_service`: drivers, file systems, media, network, power, desktop) are not counted: each
@@ -47,9 +61,9 @@ pub(super) fn commit_limit() -> u64 {
     let p = OVERCOMMIT.load(Ordering::Relaxed);
     let swap = crate::swap::DISK_CAPACITY.load(Ordering::Relaxed);
     match p & 0xff {
-        sysabi::OVERCOMMIT_STRICT => sysabi::USER_BUDGET_PAGES + swap,
+        sysabi::OVERCOMMIT_STRICT => program_memory() + swap,
         sysabi::OVERCOMMIT_ALWAYS => u64::MAX,
-        _ => sysabi::USER_BUDGET_PAGES * (p >> 8) / 100 + swap,
+        _ => program_memory() * (p >> 8) / 100 + swap,
     }
 }
 
@@ -58,11 +72,8 @@ pub(super) fn committed(s: &Sched) -> u64 {
 }
 
 pub(super) fn over_budget(s: &Sched, extra: u64) -> bool {
-    // Pages come from the RAM frame pool first and the heap after it: both count as room.
-    let (used, total) = crate::heap::stats();
-    let (rused, rtotal) = crate::paging::ram_frames();
-    let room = total.saturating_sub(used) + rtotal.saturating_sub(rused) as usize;
-    user_in_use(s) + extra > sysabi::USER_BUDGET_PAGES || room < HEAP_RESERVE + (extra as usize) * 4096
+    let (used, total) = crate::paging::ram_frames();
+    user_in_use(s) + extra > program_memory() || total.saturating_sub(used) / 4096 < FRAMES_RESERVE + extra
 }
 
 /// The ordinary-user process holding the most memory, where that of a session in the background counts for more
@@ -153,13 +164,13 @@ pub(super) fn make_room(s: &mut Sched, me: u32, extra: u64) -> Room { make_room_
 /// that fills the memory set aside for it is on its way to the disk.
 pub(super) fn make_room_wait(s: &mut Sched, me: u32, extra: u64, may_wait: bool) -> Room {
     if over_budget(s, extra) {
-        let over = (user_in_use(s) + extra).saturating_sub(sysabi::USER_BUDGET_PAGES);
+        let over = (user_in_use(s) + extra).saturating_sub(program_memory());
         reclaim(s, over.max(1) + 32, false);
     }
     if over_budget(s, extra) {
         // Synchronous reclaim from running programs: their pages go to limbo now (the entries are cleared
         // atomically, the frames are kept until every CPU has flushed), so nobody has to be ended for them.
-        let over = (user_in_use(s) + extra).saturating_sub(sysabi::USER_BUDGET_PAGES);
+        let over = (user_in_use(s) + extra).saturating_sub(program_memory());
         let got = reclaim(s, over.max(1) + 32, true);
         SYNC_RECLAIMED.fetch_add(got, Ordering::Relaxed);
         let coming = got > 0 || crate::swap::LIMBO.load(Ordering::Relaxed) > 0 || crate::swap::spill_due(TICKS.load(Ordering::Relaxed));
@@ -268,6 +279,22 @@ pub fn serve_memory_quick() {
     flush_kick();
 }
 
+/// Gives the next slice of a `MAP_POPULATE` mapping its memory: `t.req` says where it is, its pages and how many have
+/// theirs. The mapping's address once all have; `None` if there is more to do in the next pass, which `t` is made ready
+/// for (23, or, if there is no memory left, 5: what is there is unmapped as the program itself would, as other threads may
+/// have found it, and the answer is `NoMem`).
+fn fill_slice(t: &mut Task, spaces: &mut Spaces) -> Option<u64> {
+    let (va, pages, done, _) = t.req;
+    let n = paging::SLICE.min(pages - done);
+    if !t.sp_mut(spaces).is_some_and(|sp| sp.fill(va + done * 4096, n)) {
+        (t.svc, t.req, t.req2, t.taken) = (5, (va, pages * 4096, 0, 0), (Errno::NoMem.ret(), 0), false);
+        return None;
+    }
+    if done + n == pages { return Some(va); }
+    (t.svc, t.req.2, t.taken) = (23, done + n, false);
+    None
+}
+
 pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn FnMut(&str, Option<&[u8]>, u32, &str) -> Result<u32, Errno>, filer: &mut dyn FnMut(u32, &str, u32, &str, FileOp) -> Result<Filed, Errno>) {
     struct Job { pid: u32, kind: u8, name: String, uid: u32, user: String, req: (u64, u64, u64, u64), group: u32, space: Option<SpaceId>, cr3: u64, prio: u8, nice: i8, tname: [u8; 16], data: Vec<u8> }
     paging::pool_refill();
@@ -275,10 +302,16 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
     let user_bytes = |sp: &Space, ptr: u64, len: u64| -> Vec<u8> {
         sp.read_vec(ptr, len as usize).unwrap_or_default()
     };
-    let mut pending: Vec<(u32, u64)> = Vec::new();
+    // Calls that are done once every processor has flushed its translations, with the answer (`None`: there is more to do).
+    let mut pending: Vec<(u32, Option<u64>)> = Vec::new();
+    let mut more = false;
+    // Pages handled so far with the lock held: past two slices the rest has its turn in the next pass, which begins with it.
+    let mut work = 0;
+    static TURN: AtomicUsize = AtomicUsize::new(0);
     without_interrupts(|| {
         let mut lock = SCHED.lock(); let s = &mut *lock;
-        for i in 0..MAX {
+        let first = TURN.swap(0, Ordering::Relaxed);
+        for i in (0..MAX).map(|k| (first + k) % MAX) {
             // Does the process have other live threads (which may be running on other CPUs)?
             let multi = match s.tasks[i].as_ref() {
                 Some(t) if t.state == State::Grow && !t.taken && t.on == NONE => { let g = t.group; s.tasks.iter().flatten().filter(|o| o.group == g && o.state != State::Dead && !o.idle).count() > 1 }
@@ -288,6 +321,11 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
             if t.state != State::Grow || t.taken || t.on != NONE { continue; }
             if only.is_some_and(|p| t.group != p) { continue; }
             if quick && (matches!(t.svc, 2 | 3 | 11 | 20 | 22) || (t.svc == 4 && t.req.2 & sysabi::MAP_FILE != 0)) { continue; }
+            if work >= 2 * paging::SLICE && matches!(t.svc, 4 | 5 | 6 | 10 | 23) {
+                more = true;
+                if TURN.load(Ordering::Relaxed) == 0 { TURN.store(i, Ordering::Relaxed); }
+                continue;
+            }
             t.taken = true;
             let (pid, uid, svc, req, req2) = (t.pid, t.uid, t.svc, t.req, t.req2);
             let (pages, group) = (req.0, t.group);
@@ -330,9 +368,10 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                     let pages = len.div_ceil(4096);
                     let huge = flags & sysabi::MAP_HUGE != 0;
                     let eager = flags & sysabi::MAP_POPULATE != 0 || huge;
+                    let huge_now = if huge { s.tasks.iter().flatten().filter_map(|t| t.own(&s.spaces)).map(|sp| sp.huge_pages()).sum::<u64>() } else { 0 };
                     // Global commit accounting: lazy pages count too, so many untouched mappings cannot promise far more than exists.
                     let may_wait = mem_may_wait(s, i);
-                    let room = if committed(s).saturating_add(pages) > commit_limit() { Room::Refused } else if eager { make_room_wait(s, pid, pages, may_wait) } else { Room::Ok };
+                    let room = if committed(s).saturating_add(pages) > commit_limit() || huge_now + if huge { pages } else { 0 } > HUGE_ALL { Room::Refused } else if eager { make_room_wait(s, pid, pages, may_wait) } else { Room::Ok };
                     let Some(t) = s.tasks[i].as_mut() else { continue };
                     if t.state == State::Dead { continue; }
                     // Pages were taken from running programs: try again once the kernel task has freed them.
@@ -347,23 +386,45 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                                 Ok(frames) => match t.sp_mut(&mut s.spaces) { Some(sp) => sp.mmap_region(pages, write, paging::Kind::Shm(obj as u32), flags & sysabi::MAP_PRIVATE != 0, false, frames, req2.1), None => Err(Errno::Fault) },
                                 Err(e) => Err(e),
                             }
-                        } else { match t.sp_mut(&mut s.spaces) { Some(sp) => sp.mmap_region(pages, write, paging::Kind::Anon, false, eager, Vec::new(), req2.1), None => Err(Errno::Fault) } };
-                        match r { Ok(va) => va, Err(e) => e.ret() }
+                        } else { match t.sp_mut(&mut s.spaces) { Some(sp) => sp.mmap_region(pages, write, paging::Kind::Anon, false, false, Vec::new(), req2.1), None => Err(Errno::Fault) } };
+                        match r {
+                            Ok(va) if eager && !huge && flags & sysabi::MAP_SHM == 0 => {
+                                t.req = (va, pages, 0, 0);
+                                work += pages.min(paging::SLICE);
+                                match fill_slice(t, &mut s.spaces) { Some(va) => va, None => { more = true; continue; } }
+                            }
+                            Ok(va) => va,
+                            Err(e) => e.ret(),
+                        }
                     };
                     complete(t, &s.spaces, 0, 0, &[], ret);
                 }
-                10 => {
-                    if let Some(sp) = t.sp_mut(&mut s.spaces) { sp.defer = multi; }
-                    let r = match t.sp_mut(&mut s.spaces) { Some(sp) => if multi { sp.pageout_limbo(req.0, req.1) } else { sp.pageout(req.0, req.1, req.2 & sysabi::PAGEOUT_FORCE != 0) }, None => Err(Errno::Fault) };
-                    let ret = match r { Ok(n) => n, Err(e) => e.ret() };
-                    if multi { pending.push((pid, ret)); } else { complete(t, &s.spaces, 0, 0, &[], ret); }
+                23 => {
+                    work += paging::SLICE.min(req.1 - req.2);
+                    match fill_slice(t, &mut s.spaces) { Some(va) => complete(t, &s.spaces, 0, 0, &[], va), None => more = true }
                 }
-                5 | 6 => {
-                    if let Some(sp) = t.sp_mut(&mut s.spaces) { sp.defer = multi; }
-                    let r = match t.sp_mut(&mut s.spaces) { Some(sp) => if svc == 5 { sp.munmap(req.0, req.1) } else { sp.protect(req.0, req.1, req.2 & sysabi::PROT_WRITE != 0, req.2 & sysabi::PROT_EXEC != 0) }, None => Err(Errno::Fault) };
-                    let ret = match r { Ok(()) => 0, Err(e) => e.ret() };
+                5 | 6 | 10 => {
+                    // As much of it as one hold of the lock may take; `req2.0` counts the pages moved so far (or is what `fill_slice` says).
+                    work += req.1.div_ceil(4096).min(paging::SLICE);
+                    let step = |sp: &mut Space| -> Result<(u64, u64), Errno> {
+                        sp.defer = multi;
+                        if !multi { sp.flush_later(); }
+                        let n = sp.slice(req.0, req.1)?;
+                        let moved = match svc {
+                            5 => sp.munmap(req.0, n).map(|()| 0),
+                            6 => { let (w, x) = (req.2 & sysabi::PROT_WRITE != 0, req.2 & sysabi::PROT_EXEC != 0); sp.may_protect(req.0, req.1, w, x)?; sp.protect(req.0, n, w, x).map(|()| 0) }
+                            _ if multi => sp.pageout_limbo(req.0, n),
+                            _ => sp.pageout(req.0, n, req.2 & sysabi::PAGEOUT_FORCE != 0),
+                        }?;
+                        Ok((n, moved))
+                    };
+                    let ret = match t.sp_mut(&mut s.spaces).ok_or(Errno::Fault).and_then(step) {
+                        Ok((n, moved)) if n < req.1 => { (t.req.0, t.req.1, t.req2.0) = (req.0 + n, req.1 - n, req2.0 + moved); None }
+                        Ok((_, moved)) => Some(req2.0 + moved),
+                        Err(e) => Some(e.ret()),
+                    };
                     // Other threads may hold translations of the changed pages: finish after a TLB shootdown.
-                    if multi { pending.push((pid, ret)); } else { complete(t, &s.spaces, 0, 0, &[], ret); }
+                    if multi { pending.push((pid, ret)); } else if let Some(ret) = ret { complete(t, &s.spaces, 0, 0, &[], ret); } else { (t.taken, more) = (false, true); }
                 }
                 7 | 8 => {
                     let name = t.sp(&s.spaces).map(|sp| user_bytes(sp, req.0, req.1)).unwrap_or_default();
@@ -418,10 +479,13 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
             for (pid, ret) in pending {
                 let Some(t) = find(&mut s.tasks, pid) else { continue };
                 if let Some(sp) = t.sp_mut(&mut s.spaces) { if flushed { sp.flush_later(); sp.finish_limbo(); } sp.defer = false; }
-                if t.state == State::Grow { complete(t, &s.spaces, 0, 0, &[], ret); }
+                if t.state != State::Grow { continue; }
+                if let Some(ret) = ret { complete(t, &s.spaces, 0, 0, &[], ret); } else { (t.taken, more) = (false, true); }
             }
         });
     }
+    // The next slice in the next pass, which comes at once: others have their turn in between.
+    if more { ask_kernel(); }
     for mut j in jobs {
         if j.kind == 11 {
             let ret = match filer(j.pid, &j.name, j.uid, &j.user, FileOp::Write(&j.data)) { Ok(_) => j.data.len() as u64, Err(e) => e.ret() };
@@ -590,7 +654,7 @@ pub fn serve_swap(swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u8>, ()>) {
     use crate::swap;
     let now = TICKS.load(Ordering::Relaxed);
     // Reclaim in the background, so programs rarely have to do it themselves.
-    without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; if user_in_use(s) > HIGH_WATER { reclaim(s, 64, true); } });
+    without_interrupts(|| { let mut lock = SCHED.lock(); let s = &mut *lock; if user_in_use(s) > crate::pressure::high_water(program_memory()) { reclaim(s, 64, true); } });
     // Pages taken from running processes: wait until every CPU has dropped its translation, then free them.
     if swap::LIMBO.load(Ordering::Relaxed) > 0 {
         // If a CPU does not answer, the pages stay in limbo and the next round tries again.
@@ -671,7 +735,7 @@ fn pageins_once(swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u8>, ()>) -> bool 
         without_interrupts(|| {
             let mut lock = SCHED.lock(); let s = &mut *lock;
             // Room for pages nobody asked for yet, well below the point where a fault has to take pages itself.
-            let room = sysabi::USER_BUDGET_PAGES.saturating_sub(user_in_use(s) + 2 * READAHEAD as u64) as usize;
+            let room = program_memory().saturating_sub(user_in_use(s) + 2 * READAHEAD as u64) as usize;
             let Some(t) = s.tasks.iter_mut().flatten().find(|t| t.pid == pid && !t.idle) else { return };
             let r = match (data, t.sp_mut(&mut s.spaces)) {
                 (Some(d), Some(sp)) => {
@@ -710,7 +774,7 @@ fn file_pages(pid: u32, va: u64, swapper: &mut dyn FnMut(SwapOp) -> Result<Vec<u
         without_interrupts(|| {
             let mut lock = SCHED.lock(); let s = &mut *lock;
             // Pages nobody asked for yet only well below the point where a fault has to take pages itself.
-            let room = sysabi::USER_BUDGET_PAGES.saturating_sub(user_in_use(s) + 2 * READAHEAD as u64);
+            let room = program_memory().saturating_sub(user_in_use(s) + 2 * READAHEAD as u64);
             find(&mut s.tasks, pid).filter(|t| t.state != State::Dead).and_then(|t| t.sp_mut(&mut s.spaces)).map(|sp| f(sp, room))
         })
     }

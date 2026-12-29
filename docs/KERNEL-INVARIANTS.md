@@ -262,6 +262,16 @@ read through slices while a program or a driver could write them (now copies).
 - **Fixed on the way:** the crash report of a thread read its process's space
   after SCHED was let go, and a thread could be started in a process that had
   been ended since it asked.
+- **Invariant S-2:** a frame of the pool is in the set of one space at most
+  (`Space.pages`, `kernel/src/frameset.rs`). The set is a list through the notes
+  beside the frames, changed only through the space, so with SCHED held or by
+  whoever took the space out of the table. Putting in a frame that is in a set,
+  or that is not one of the pool, stops the kernel: such a frame would be given
+  back twice.
+- **Invariant S-3:** SCHED is held for no more than `paging::SLICE` pages of one
+  request. Between two slices of one the task stays in `Grow` with what is left
+  in `req`; its program's other threads may run and change the same range, so
+  every slice checks it again.
 - Physical memory reached through a translated address is still raw memory:
   the borrow covers the page tables and the books, not the bytes, which user
   threads on other CPUs may change at any time.

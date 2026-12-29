@@ -97,7 +97,7 @@ fi
 # q35: ICH9 AHCI (SATA) for the ESP and root disk, NVMe, xHCI USB 3 with a
 # keyboard, mouse and flash drive, Intel e1000 (or NIC=rtl8139) on QEMU user networking (DHCP),
 # and Intel HD Audio (detected only).
-exec "${QEMU:-qemu-system-x86_64}" -machine "${QEMU_MACHINE:-q35}" -cpu ${CPU:-max} -m 1G -smp "${SMP:-2}" \
+exec "${QEMU:-qemu-system-x86_64}" -machine "${QEMU_MACHINE:-q35}" -cpu ${CPU:-max} -m "${MEM:-1G}" -smp "${SMP:-2}" \
   -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
   -drive if=pflash,format=raw,file=target/OVMF_VARS.fd \
   "${BOOT_ARGS[@]}" "${VGA_ARGS[@]}" \

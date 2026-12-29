@@ -24,6 +24,8 @@ impl<F: Clone> Backing<F> {
     pub const fn new() -> Backing<F> { Backing(Vec::new()) }
     /// Makes room for one more part, so that the next `add` or `cut` needs no memory. False: there is none.
     pub fn reserve(&mut self) -> bool { self.0.try_reserve(1).is_ok() }
+    /// How many pieces of files there are.
+    pub fn parts(&self) -> usize { self.0.len() }
     /// `pages` pages from `start` on are the first ones of `file`.
     pub fn add(&mut self, start: u64, pages: u64, file: F, clean: bool) {
         self.0.push(Part { start, end: start + pages * PAGE, file, off: 0, clean, ahead: 0, next: 0 });

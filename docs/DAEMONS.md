@@ -105,8 +105,9 @@ the port daemons itself.
    - *Settings from configd* (done). configd checks `hostname` (letters, digits, dashes), `locale` (one the
      system has) and `timezone` (`UTC`, `UTC+H`, `UTC-H:MM`, from -12:00 to +14:00, or a name such as
      `Europe/Berlin`), `discoverable` and `network-time` (`on` or `off`), `time-server` (a name or address, with a
-     port if it is not 123), `update-server` (the web address of a list of updates, or `none`), `auto-update` (what of it installs itself: `off`, `programs`, `all`) and `file-check` (how often all files
-     of the system disk are read through: `off`, `weekly`, `monthly`), and after it starts and
+     port if it is not 123), `update-server` (the web address of a list of updates, or `none`), `auto-update` (what of it installs itself: `off`, `programs`, `all`), `file-check` (how often all files
+     of the system disk are read through: `off`, `weekly`, `monthly`) and `program-memory` (what the programs of all
+     people may have together: `auto`, or so many MiB, 48 at least), and after it starts and
      after every change it writes `configd: apply <key> <value>`. The kernel takes that line from initd's
      configd only and applies it: the clock's time zone (also powerd's schedule, the services log and the bar
      clock), the locale, the host name in the prompt, with `discoverable on` the name that netd gives the

@@ -2923,6 +2923,13 @@ def services_smoke():
         if not powered_off: q.quit()
 
 
+def small_memory(q):
+    """People's programs share 48 MiB from now on, as on the smallest machine: for tests that use it all up."""
+    n = q.mark(); q.run("become admin 0000", r"session: user admin"); q.run("config set program-memory 48", r"asked configd")
+    if not wait_for(r"\[ ok \] config: program-memory 48 \(from configd\)", n, 30): raise RuntimeError("the memory for programs was not set")
+    q.run("become alice 1111", r"session: user alice"); time.sleep(0.5)
+
+
 def memory_smoke():
     """ABI 1.4: mmap, demand paging, shared memory, copy-on-write, file mapping, guard pages, ASLR and the memory policy."""
     def require(pat, after=0, t=60):
@@ -2930,15 +2937,21 @@ def memory_smoke():
         if not m:
             raise RuntimeError(f"memory workflow did not reach {pat!r}")
         return m
+    # (The swap leaves 6 MiB of the disk free, and what is installed takes 26 already.)
     disk = "target/memory-root.img"
     with open(disk, "wb") as image:
-        image.truncate(32 * 1024 * 1024)
+        image.truncate(64 * 1024 * 1024)
     q = Qemu("memory", DISK=disk)
     try:
         require(r"frame: [^\n]*locked=true")
         q.home()
         signin(q)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        # ABI 1.41: programs share what the machine has, and one of them may have a third of it.
+        together = int(require(r"apart from the \d+ MiB kernel heap; people's programs may use (\d+) MiB together").group(1))
+        if not 400 < together < 700: failures.append(f"programs may use {together} MiB together on a machine with 1 GiB")
+        large_memory(q, require, "", together)
+        small_memory(q)
         layouts = []
         for _ in range(2):
             n = q.mark(); q.run("run memtest"); require(r"memtest: done", n, 90)
@@ -2986,9 +2999,7 @@ def memory_smoke():
     finally:
         q.quit()
     text = log()
-    for pat in [r"memtest: [^\n]*", ]:
-        pass
-    bad = re.findall(r"(?:memtest|shmtest|filemap|shmkid|hugetest|swaptest|swapdisk|oomtest|spintest|spinhog|threadmem|blocktest|blockhog|readtest|memprobe): [^\n]*\bBAD\b", text)
+    bad = re.findall(r"(?:memlarge|memtest|shmtest|filemap|shmkid|hugetest|swaptest|swapdisk|oomtest|spintest|spinhog|threadmem|blocktest|blockhog|readtest|memprobe): [^\n]*\bBAD\b", text)
     if bad:
         failures.append(f"checks failed: {bad[:5]}")
     for pat in [r"shmtest: copy-on-write keeps the edit private ok", r"shmtest: a second mapping sees the write ok", r"shmtest: the child's write is visible here ok",
@@ -2997,6 +3008,39 @@ def memory_smoke():
                 r"filemap: msync of anonymous memory refused ok", r"filemap: write-back needs write access ok", r"filemap: write-back outside the app's folder is refused ok", r"filemap: shared mapping starts with the file's contents ok", r"filemap: a second process sees the write through its own mapping ok", r"filemap: its write is seen here without msync ok", r"filemap: a read sees the shared pages before msync ok", r"filemap: a put is seen in the mapping at once ok", r"filemap: unmapping wrote the pages back ok", r"filemap: msync wrote the shared pages to the file ok", r"filemap: a new shared mapping reads the file again ok", r"filemap: a writable mapping that was only read ok", r"filemap: a 300 KiB private mapping ok", r"filemap: a 300 KiB shared mapping ok", r"pcache: [^\n]*filemap/data.txt unchanged, not written back", r"filemap: MAP_SHARED needs MAP_FILE ok", r"blockhog: message arrived intact in the pinned buffer ok", r"blockhog: contents identical after waiting ok", r"blocktest: the blocked program ended with code 0 ok", r"memprobe: [1-9]\d* of 3072 pages were taken", r"threadmem: munmap with running threads ok", r"threadmem: mprotect read-only with running threads ok", r"threadmem: pageout with running threads ok", r"threadmem: no increment lost ok", r"threadmem: reused frames intact ok", r"spintest: all programs intact ok", r"spintest: pages taken from running programs ok", r"swapdisk: pages written to disk ok", r"swapdisk: contents identical after page-in from disk ok", r"swapdisk: system call into a disk-swapped page ok", r"swapdisk: unmap releases the swap ok", r"oomtest: hogrand: [^\n]*disk writes [1-9]", r"oomtest: hog: reclaimed [1-9]", r"hugetest: whole unmap ok", r"hugetest: frames returned ok", r"swaptest: contents identical after swap-in ok", r"swaptest: unmap releases the swap ok"]:
         if not re.search(pat, text):
             failures.append(f"missing {pat!r}")
+    # A machine with memory above 4 GiB: that is used too (first), and the setting is kept over the restart.
+    q = Qemu("memory-6g", DISK=disk, MEM="6G")
+    try:
+        pool = int(require(r"\[ ok \] Frames: (\d+) MiB of free RAM", 0, 240).group(1))
+        if pool < 5000: failures.append(f"only {pool} MiB of 6 GiB are used")
+        require(r"frame: [^\n]*locked=true")
+        require(r"\[ ok \] config: program-memory 48 \(from configd\)", 0, 60)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        n = q.mark(); q.run("run memlarge"); require(r"memlarge: programs may have 48 MiB together, this one 16 MiB", n); require(r"memlarge: done", n, 60)
+        n = q.mark(); q.run("become admin 0000", r"session: user admin"); q.run("config set program-memory 47", r"program-memory not changed"); q.run("config set program-memory auto", r"asked configd")
+        require(r"\[ ok \] config: program-memory auto \(from configd\)", n, 30)
+        q.run("become alice 1111", r"session: user alice"); time.sleep(0.5)
+        large_memory(q, require, " 700", pool * 3 // 4)
+        n = q.mark(); q.run("run memtest"); require(r"memtest: done", n, 90)
+    finally:
+        q.quit()
+    bad = re.findall(r"(?:memlarge|memtest): [^\n]*\bBAD\b", log())
+    if bad: failures.append(f"with 6 GiB: {bad[:5]}")
+
+
+def large_memory(q, require, args, together):
+    """`memlarge`: a heap of hundreds of MiB, and a mapping of 64 MiB filled, protected and given back in slices."""
+    n = q.mark(); q.run("run memlarge" + args)
+    m = require(r"memlarge: programs may have (\d+) MiB together, this one (\d+) MiB", n)
+    if abs(int(m.group(1)) - together) > 2 or abs(int(m.group(2)) - together // 3) > 2: failures.append(f"memory for programs: {m.group(0)}, not {together}")
+    require(r"memlarge: done", n, 300)
+    for what in ("a heap of", "64 MiB filled", "the thread waited"): print("  " + require(rf"memlarge: {what}[^\n]*", n).group(0))
+    for what in ("the heap grew to what was asked", "blocks that were freed are given back", "300 blocks of one size", "a large mapping filled at once", "a range with a hole is refused", "three times more with a thread beside it"):
+        require(rf"memlarge: {what} ok", n)
+    # What it had is free again, and nothing was swapped out or ended for it.
+    require(r"memlarge \(pid \d+\) exited with code 0", n)
 
 
 def swap_partition_smoke():
@@ -3056,6 +3100,7 @@ def sync_reclaim_smoke():
         q.home()
         signin(q)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        small_memory(q)
         n = q.mark(); q.run("run synctest"); require(r"synctest: done", n, 300)
     finally:
         q.quit()
@@ -6799,6 +6844,7 @@ def sessions_smoke():
         q.home()
         signin(q)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        small_memory(q)
         q.run("put /home/alice/switch.txt written before the switch", r"out: wrote")
         n = q.mark(); q.run("run spin", r"proc: spin\[(\d+)\]: running until ended")
         spin = re.search(r"proc: spin\[(\d+)\]", log()[n:]).group(1)

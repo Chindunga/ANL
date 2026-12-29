@@ -56,6 +56,7 @@ mod chan;
 mod entropy;
 mod iosched;
 mod fslock;
+mod frameset;
 mod owned;
 mod swap;
 mod keyboard;
@@ -125,6 +126,13 @@ use passes::*;
 use desk::*;
 
 const HEAP_MIB: usize = 128;
+
+/// Pages for what devices and the start of other CPUs must reach: below 4 GiB (devices with 32-bit addresses take their
+/// buffers from the kernel's heap, and a CPU loads the page table's address in 32-bit mode). Above, if there is no room below.
+pub(crate) fn low_pages(pages: usize) -> Option<core::ptr::NonNull<u8>> {
+    [AllocateType::MaxAddress(0xFFFF_FFFF), AllocateType::AnyPages].into_iter()
+        .find_map(|t| boot::allocate_pages(t, MemoryType::LOADER_DATA, pages).ok())
+}
 
 const VERSION: &str = "AuroraOS 0.9.0 \"Lumen\"";
 
@@ -283,7 +291,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         drop(s);
         // The GPU layer buffer (`video::layer`): a header page and room for a layer as large as the screen.
         let pages = 1 + (fb.w * fb.h * 4).div_ceil(4096);
-        if let Ok(p) = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages) {
+        if let Some(p) = low_pages(pages) {
             // SAFETY: the pages just allocated.
             unsafe { core::ptr::write_bytes(p.as_ptr(), 0, pages * 4096) };
             video::layer::BUF.store(p.as_ptr() as u64, Ordering::Relaxed);
@@ -293,8 +301,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
 
     // 2. Kernel heap carved out of loader memory before we own the machine.
     let pages = HEAP_MIB * 1024 * 1024 / 4096;
-    let heap = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages)
-        .expect("heap pages");
+    let heap = low_pages(pages).expect("heap pages");
     // SAFETY: called once, with pages just allocated for the heap alone; nothing has allocated from it yet.
     unsafe { heap::init(heap.as_ptr(), pages * 4096, Some(boot_entropy())) };
 
@@ -366,7 +373,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     assert!(hard.nx && arch::supervisor_write_protected() && paging::image_permissions_match(&image));
     klog!("[ ok ] Paging: own PML4, {} GiB identity-mapped", gib);
     let pool = paging::add_ram(&free_ram);
-    klog!("[ ok ] Frames: {} MiB of free RAM for page tables and programs' memory, apart from the {} MiB kernel heap", pool >> 20, HEAP_MIB);
+    proc::memory_found(pool);
+    klog!("[ ok ] Frames: {} MiB of free RAM for page tables and programs' memory, apart from the {} MiB kernel heap; people's programs may use {} MiB together", pool >> 20, HEAP_MIB, proc::program_memory() >> 8);
     klog!("[ ok ] NX: EFER.NXE on; kernel image W^X, supervisor write protection; {} AP/S3 trampoline exceptions", low.len());
     let (k_old, k_new, k_size) = (KASLR[0].load(Ordering::Relaxed), KASLR[1].load(Ordering::Relaxed), KASLR[2].load(Ordering::Relaxed));
     if k_new != 0 {

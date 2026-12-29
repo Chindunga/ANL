@@ -47,14 +47,22 @@ pub fn keep_to(app: &str, more: &[&str], write: bool, net: bool) -> Result<(), E
     restrict(calls, false).map(|_| ())
 }
 
-/// The app's memory: a heap that grows on demand (mapped as it is used, up to 32 MiB), so the program image
-/// stays small. Put `aurora_sdk::app_heap!();` at the top level of the app.
+/// The app's memory: a heap that grows on demand (mapped as it is used, as far as the system lets one program: a third of
+/// what all programs may have together, 16 MiB at least; [`memory_limit`]), so the program image stays small. Put `aurora_sdk::app_heap!();` at the top level of the app.
 #[macro_export]
 macro_rules! app_heap {
     () => {
         #[global_allocator]
-        static SDK_HEAP: $crate::GrowHeap = $crate::GrowHeap::new(512 << 10, 32 << 20);
+        static SDK_HEAP: $crate::GrowHeap = $crate::GrowHeap::new(512 << 10, usize::MAX);
     };
+}
+
+/// Bytes this app may map in all (1.18), its heap included: a third of what all programs may have together, which goes by the
+/// computer's memory, and 16 MiB at least (always that before ABI 1.41). What is mapped counts, touched or not. It can become
+/// less while the app runs, if an administrator changes what programs may have; what the app has stays then.
+pub fn memory_limit() -> usize {
+    let pages = if abi_minor() >= 41 { aurora_userland::mem_stat(sysabi::STAT_MAP_LIMIT) } else { sysabi::MMAP_MAX_PAGES };
+    pages as usize * 4096
 }
 
 static FONT_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular-sub.ttf");

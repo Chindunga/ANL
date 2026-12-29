@@ -231,7 +231,7 @@ pub(crate) fn set_damage_width(w: usize) {
 /// extended display; docs/GRAPHICS.md).
 pub(crate) fn ram_framebuffer(w: usize, h: usize, stride: usize) -> video::Framebuffer {
     let pages = (stride * h * 4).div_ceil(4096);
-    let p = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages).expect("screen buffer");
+    let p = crate::low_pages(pages).expect("screen buffer");
     // SAFETY: the pages just allocated.
     unsafe { core::ptr::write_bytes(p.as_ptr(), 0, pages * 4096) };
     video::Framebuffer { ptr: p.as_ptr() as *mut u32, w, h, stride, rgb: false, shadow: true }

@@ -140,7 +140,7 @@ pub(crate) static TEST_CAS: [(&str, &[u8]); 3] = [
 ];
 
 /// User-mode programs built from `userland/` (static PIE ELF64, signed), installed into /bin at boot.
-pub(crate) static PROGRAMS: [(&str, &[u8]); 108] = [
+pub(crate) static PROGRAMS: [(&str, &[u8]); 109] = [
     ("aush", include_bytes!("../../target/signed/aush")),
     ("hello", include_bytes!("../../target/signed/hello")),
     ("primes", include_bytes!("../../target/signed/primes")),
@@ -249,6 +249,7 @@ pub(crate) static PROGRAMS: [(&str, &[u8]); 108] = [
     ("jittest", include_bytes!("../../target/signed/jittest")),
     ("jitkid", include_bytes!("../../target/signed/jitkid")),
     ("lazymap", include_bytes!("../../target/signed/lazymap")),
+    ("memlarge", include_bytes!("../../target/signed/memlarge")),
 ];
 
 pub(crate) fn verify_owned(name: &str, image: &[u8]) -> Result<Vec<u8>, String> { verified(name, image).map(|b| b.to_vec()) }

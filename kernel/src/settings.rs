@@ -78,9 +78,15 @@ const FILE_CHECKS: [(&str, u32); 3] = [("off", 0), ("weekly", 7), ("monthly", 30
 pub(crate) fn file_check() -> u32 { FILE_CHECK.load(Ordering::Relaxed) }
 pub(crate) fn file_check_name() -> &'static str { let d = file_check(); FILE_CHECKS.iter().find(|c| c.1 == d).map_or("off", |c| c.0) }
 
+/// What people's programs may have together, as the setting says it.
+pub(crate) fn program_memory() -> String { match crate::proc::set_memory() { 0 => String::from("auto"), n => format!("{n}") } }
+
 /// The settings configd keeps for the system, and the longest value.
-pub(crate) const SETTINGS: [&str; 9] = ["hostname", "locale", "timezone", "discoverable", "network-time", "time-server", "update-server", "auto-update", "file-check"];
+pub(crate) const SETTINGS: [&str; 10] = ["hostname", "locale", "timezone", "discoverable", "network-time", "time-server", "update-server", "auto-update", "file-check", "program-memory"];
 pub(crate) const VALUE_MAX: usize = 96;
+/// The least and the most MiB `program-memory` may say (as in configd).
+const PROGRAM_MEMORY_MIN: u64 = 48;
+const PROGRAM_MEMORY_MAX: u64 = 1 << 20;
 
 /// Takes a setting from configd's `configd: apply <key> <value>` line. configd checked it; it is checked again.
 pub(crate) fn apply_setting(r: &str) {
@@ -108,6 +114,11 @@ pub(crate) fn apply_setting(r: &str) {
             None => return,
         },
         "file-check" => match FILE_CHECKS.iter().find(|c| c.0 == v) { Some(&(_, days)) => FILE_CHECK.swap(days, Ordering::Relaxed) != days, None => return },
+        "program-memory" => match (v, v.parse::<u64>()) {
+            ("auto", _) => crate::proc::set_program_memory(0),
+            (_, Ok(n)) if (PROGRAM_MEMORY_MIN..=PROGRAM_MEMORY_MAX).contains(&n) => crate::proc::set_program_memory(n),
+            _ => return,
+        },
         "update-server" if v == "none" || (v.len() <= VALUE_MAX && netproto::http::Url::parse(v).is_some()) => {
             let new = String::from(if v == "none" { "" } else { v });
             let was = core::mem::replace(&mut *UPDATE_SERVER.lock(), new.clone());
