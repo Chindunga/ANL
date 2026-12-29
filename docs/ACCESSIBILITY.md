@@ -176,7 +176,8 @@ These parts work without a pointer:
   - Appearance: Up and Down choose a row (mode, wallpaper or accent); Left and Right change it.
   - Accessibility: Up and Down choose a row; Left, Right, Space or Enter change it.
 
-**Held keys (2026-12-25).** One repeater in the kernel (`kernel/src/keyrepeat.rs`) serves every keyboard: USB keyboards only
+**Held keys (2026-12-25).** One repeater in the kernel (`kernel/src/keyrepeat.rs`) serves every keyboard. After a moment in which the whole computer
+stood still it waits a little before a key types again, so that the keyboard's driver can first say that it was let go. How it works: USB keyboards only
 tell which keys are down, and what a PS/2 keyboard repeats by itself is left out. The last key pressed repeats until it is
 let go, another one is pressed, or its keyboard is pulled out. Several USB keyboards count as one (`kernel/src/together.rs`):
 a modifier held on one, a sticky one for instance, counts for a letter on another. The desktop is told that a key is held, and lets it go on
