@@ -692,13 +692,13 @@ understands.
   without something of it says so (RFC 8011, 4.1.7), and the notice of the finished job tells which. The printer
   does the work: a file is sent as it is, whatever was chosen. What is drawn here is the exception.
 - **Text and pictures.** Most printers of the last ten years take no text files and no PNG, only PDF, JPEG and pages as pictures. A printer
-  that names no `text/plain` but PWG raster (PWG 5102.4) gets a text file as pages: `printd` lays it out
+  that names no `text/plain` but PWG raster (PWG 5102.4), or only Apple raster (`image/urf`, what AirPrint asks for), gets a text file as pages: `printd` lays it out
   (`gfx::paper`: 9.5 point JetBrains Mono with the other alphabets of the desktop, 15 mm margins, lines broken between
   words, form feeds, name and page number at the foot if there is more than one) and draws it while it is sent, one
   line of text high at a time, so a long text needs no more memory than a short one. Chosen pages, copies and empty
   backs are made here, and backs are turned the way the printer says it needs (`pwg-raster-document-sheet-back`). At
   300 dots per inch if the printer has them, in grey if it takes grey; otherwise with what comes nearest. The
-  page headers are those CUPS writes, byte for byte. A printer nothing was heard from is asked first what it takes. If
+  page headers are those CUPS writes, byte for byte, in both kinds of raster. A printer nothing was heard from is asked first what it takes. If
   the connection ends after pages were sent, the job fails and is not tried again: some may be printed.
   A picture of a kind the printer does not take (PNG and BMP nearly always, JPEG rarely) goes the same way
   (`gfx::paper::Photo`, `pictures::page`): one page, in the middle, turned if it is larger that way, 10 mm from the edges
@@ -749,14 +749,14 @@ understands.
     requests, options and pages. A pipe has no end, so answers need a length, and what an earlier request left in it is
     thrown away first.
   - *Others* print what they are sent. What languages one reads is in its IEEE 1284 device ID. PDF, PostScript and PWG
-    raster go to one that reads them; text, pictures and PDF go as pages that are drawn here, in PWG raster or in PCL 5
+    raster go to one that reads them; text, pictures and PDF go as pages that are drawn here, in PWG raster, PCL 5 or Apple raster
     (`printproto::pcl`: grey as spots of dots, 300 dots per inch, the page sizes PCL has a number for). Copies, sides,
     paper and grey are set in PJL (`printproto::plain`). A document it does not read is refused, as it would come out as
     pages of signs. Printers whose driver does the work (GDI, host-based) or that read only PCL XL cannot be used.
   - *When it stops.* Out of paper, off or not ready: the job waits up to 15 minutes, `print status` says for what, and whoever
     printed gets a notification. If it is unplugged after something was sent, the job fails and is not tried again.
     `print cancel` works while a job is sent; the printer is reset then, so that it forgets the first half.
-- **Not done.** Printers that know only TLS 1.1 or older ciphers (CBC), Apple raster (URF) for printers without PWG raster, PCL XL, the
+- **Not done.** Printers that know only TLS 1.1 or older ciphers (CBC), PCL XL, the
   ink and fault messages of printers on USB that speak no IPP. The `print` suite tests against `scripts/ippprinter.py`, an IPP printer written apart from
   `printproto`, which reads the pages it gets and checks how many lines are on them. The `usb-print` suite has printers on all three kinds of USB controller
   (`-device aurora-usb-printer`, a patch to QEMU, with `scripts/usbprinter.py`, which reads PCL, behind it). The fuzz target `paper` lays out and draws any

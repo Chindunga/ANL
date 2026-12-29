@@ -1,4 +1,5 @@
-//! Pages as PWG raster (PWG 5102.4), which every IPP Everywhere printer takes: a header for each page, and its rows of
+//! Pages as PWG raster (PWG 5102.4), which every IPP Everywhere printer takes, or as Apple raster, which every AirPrint
+//! printer does and some take alone: a header for each page, and its rows of
 //! pixels, the same ones only once, with runs of the same pixel shortened. It is written row by row, so that no page has
 //! to be in memory.
 use alloc::vec::Vec;
@@ -7,6 +8,9 @@ use alloc::vec::Vec;
 pub const SYNC: &[u8; 4] = b"RaS2";
 /// Length of a page's header.
 pub const HEAD: usize = 1796;
+/// The same of Apple raster; the number of pages comes after it.
+pub const APPLE: &[u8; 8] = b"UNIRAST\0";
+pub const APPLE_HEAD: usize = 32;
 
 /// How the back of a sheet has to be turned for the printer (`pwg-raster-document-sheet-back`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,15 +52,35 @@ pub struct Page<'a> {
     pub turned: (bool, bool),
     /// Pages of the whole job.
     pub pages: u32,
+    /// As Apple raster.
+    pub apple: bool,
 }
 
 impl Page<'_> {
     pub fn pixel(&self) -> usize { if self.colour { 3 } else { 1 } }
     pub fn row_bytes(&self) -> usize { self.width as usize * self.pixel() }
 
-    /// The header. What is not named here is 0, as the standard has it for what is reserved or left to the printer. It is,
+    /// What the file starts with, before the header of the first page.
+    pub fn begin(&self, out: &mut Vec<u8>) {
+        if !self.apple { return out.extend_from_slice(SYNC); }
+        out.extend_from_slice(APPLE);
+        out.extend_from_slice(&self.pages.to_be_bytes());
+    }
+
+    /// The header.
+    pub fn head(&self, out: &mut Vec<u8>) { if self.apple { self.apple_head(out) } else { self.pwg_head(out) } }
+
+    /// Apple has published none of this; it is what CUPS writes and reads. The rows are the same as in PWG raster.
+    fn apple_head(&self, out: &mut Vec<u8>) {
+        // Bits of a pixel; sGray or sRGB; one side, or both, turned on the short or the long edge; normal quality; the paper's
+        // kind and tray are the printer's to choose.
+        out.extend([8 * self.pixel() as u8, self.colour as u8, if !self.duplex { 1 } else if self.short { 2 } else { 3 }, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+        for v in [self.width, self.height, self.dpi, 0, 0] { out.extend_from_slice(&v.to_be_bytes()); }
+    }
+
+    /// The header of PWG raster. What is not named here is 0, as the standard has it for what is reserved or left to the printer. It is,
     /// byte for byte, the one CUPS 2.4 writes for the same page: what printers were tried with.
-    pub fn head(&self, out: &mut Vec<u8>) {
+    fn pwg_head(&self, out: &mut Vec<u8>) {
         let at = out.len();
         out.resize(at + HEAD, 0);
         let h = &mut out[at..];

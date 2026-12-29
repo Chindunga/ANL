@@ -1,4 +1,4 @@
-//! Text on paper: a text file laid out in pages and drawn for a printer that takes no text files, as PWG raster
+//! Text on paper: a text file laid out in pages and drawn for a printer that takes no text files, as PWG raster or Apple raster
 //! (`printproto::raster`). `printd` sends what comes out of [`Sheets::more`] as it comes: only a strip of the page, one
 //! line of text high, is ever in memory. [`Photo`] does the same for a picture, and [`Leaves`] for a document whose pages are
 //! drawn elsewhere, a strip at a time.
@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use pictures::{page::{Page as OnPage, Place}, Info};
 use printproto::options::{paper_size, Kinds, Options, Raster, Sides};
-use printproto::raster::{Page, Rows, SYNC};
+use printproto::raster::{Page, Rows};
 
 /// The text's size and the distance of its lines, in points; what stands at the foot of a page is smaller.
 const TEXT_PT: f32 = 9.5;
@@ -75,7 +75,7 @@ impl Order {
     fn head<'a>(&self, back: bool, how: Raster, paper: &'a str, size: (u32, u32), (w, h): (u32, u32), colour: bool) -> Page<'a> {
         let short = self.sides == Sides::Short;
         let turned = if back { how.back.turned(short) } else { (false, false) };
-        Page { dpi: how.dpi as u32, width: w, height: h, paper, size, colour, duplex: self.duplex(), short, turned, pages: self.sides() as u32 * self.copies - (self.sides() - self.chosen.len()) as u32 }
+        Page { dpi: how.dpi as u32, width: w, height: h, paper, size, colour, duplex: self.duplex(), short, turned, pages: self.sides() as u32 * self.copies - (self.sides() - self.chosen.len()) as u32, apple: how.apple }
     }
 }
 
@@ -193,7 +193,6 @@ impl Sheets {
     /// Draws on; what is new is added to `out`. False once everything is there.
     pub fn more(&mut self, f: &mut Fonts, text: &str, out: &mut Vec<u8>) -> bool {
         let start = out.len();
-        if !self.begun { self.begun = true; out.extend_from_slice(SYNC); }
         while out.len() - start < PIECE {
             if self.now.is_none() && !self.turn(f, text, out) { return false; }
             let mut d = self.now.take().unwrap();
@@ -207,6 +206,7 @@ impl Sheets {
     fn turn(&mut self, f: &mut Fonts, text: &str, out: &mut Vec<u8>) -> bool {
         let Some((page, back)) = self.order.next() else { return false };
         let head = self.order.head(back, self.how, &self.paper, self.size, (self.w, self.h), self.how.kinds == Kinds::Colour);
+        if !core::mem::replace(&mut self.begun, true) { head.begin(out); }
         head.head(out);
         let (rows, turned) = (Rows::new(&head), head.turned);
         let mut lines = Vec::new();
@@ -337,8 +337,8 @@ impl Photo {
         while out.len() - start < PIECE {
             if self.rows.is_none() {
                 if self.copy == self.copies { return false; }
-                if self.copy == 0 { out.extend_from_slice(SYNC); }
-                let head = Page { dpi: self.how.dpi as u32, width: self.w, height: self.h, paper: &self.paper, size: self.size, colour, duplex: false, short: false, turned: (false, false), pages: self.copies };
+                let head = Page { dpi: self.how.dpi as u32, width: self.w, height: self.h, paper: &self.paper, size: self.size, colour, duplex: false, short: false, turned: (false, false), pages: self.copies, apple: self.how.apple };
+                if self.copy == 0 { head.begin(out); }
                 head.head(out);
                 (self.rows, self.row) = (Some(Rows::new(&head)), 0);
             }
@@ -438,11 +438,11 @@ impl Leaves {
     /// Goes on until a strip is needed (at most so many pixels) and says which; nothing once everything is there. What is new
     /// is added to `out`.
     pub fn next(&mut self, most: usize, out: &mut Vec<u8>) -> Option<Strip> {
-        if !self.begun { self.begun = true; out.extend_from_slice(SYNC); }
         loop {
             if self.now.is_none() {
                 let (page, back) = self.order.next()?;
                 let head = self.order.head(back, self.how, &self.paper, self.size, (self.w, self.h), self.colour);
+                if !core::mem::replace(&mut self.begun, true) { head.begin(out); }
                 head.head(out);
                 self.now = Some(Leaf { turned: head.turned, row: 0, rows: Rows::new(&head), lie: page.and_then(|p| self.lie(p as usize)) });
             }

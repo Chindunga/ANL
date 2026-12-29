@@ -171,7 +171,7 @@ mod tests {
     }
 
     fn page(pages: u32, duplex: bool) -> raster::Page<'static> {
-        raster::Page { dpi: 300, width: 2480, height: 3507, paper: "iso_a4_210x297mm", size: (21000, 29700), colour: false, duplex, short: false, turned: (false, false), pages }
+        raster::Page { dpi: 300, width: 2480, height: 3507, paper: "iso_a4_210x297mm", size: (21000, 29700), colour: false, duplex, short: false, turned: (false, false), pages, apple: false }
     }
 
     #[test]

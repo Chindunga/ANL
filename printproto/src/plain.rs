@@ -1,6 +1,6 @@
 //! Printers that print what they are sent, as those on USB do that speak no IPP. Such a printer names the languages it reads in
-//! its IEEE 1284 device ID. A PDF document or PWG raster goes to one that reads it as it is, and pages that are drawn here as
-//! PWG raster, or as PCL (`pcl`). What the languages have no words for is said in PJL, HP's language for what is around a job.
+//! its IEEE 1284 device ID. A PDF document or raster goes to one that reads it as it is, and pages that are drawn here as
+//! PWG raster, PCL (`pcl`) or Apple raster, whichever it reads, in this order. What the languages have no words for is said in PJL, HP's language for what is around a job.
 use crate::options::{Can, Kinds, Options, Raster, Sides, COPIES_MAX};
 use crate::pcl;
 use crate::raster::Back;
@@ -21,8 +21,10 @@ impl Plain {
         // (PCL XL, which is also called PCL 6, is another language, and so is that of printers whose driver does the work.)
         let pcl = has(|l| matches!(l, "pcl" | "pcl3" | "pcl5" | "pcl5e" | "pcl5c"));
         let raster = has(|l| l.starts_with("pwg"));
+        // (Its fineness it does not say: every one that takes it takes 300 or 600, and most both.)
+        let apple = !raster && !pcl && has(|l| l == "urf");
         let (pjl, pdf) = (has(|l| l == "pjl"), has(|l| l.starts_with("pdf")));
-        let drawn = (pcl || raster).then_some(Raster { dpi: pcl::DPI, back: Back::Normal, kinds: Kinds::Grey });
+        let drawn = (pcl || raster || apple).then_some(Raster { dpi: pcl::DPI, back: Back::Normal, kinds: Kinds::Grey, apple });
         // It does not say whether it can print on both sides, nor what paper it has: one that cannot prints on one side.
         let papers = if drawn.is_some() || pdf { pcl::PAPERS.iter().map(|p| String::from(p.0)).collect() } else { Vec::new() };
         Plain { can: Can { copies: if pjl { COPIES_MAX } else { 1 }, two_sided: pjl || pcl, papers, pdf, raster: drawn, ..Can::default() }, pcl: pcl && !raster, postscript: has(|l| l.starts_with("postscript") || l == "ps"), raster, pjl }
@@ -35,6 +37,7 @@ impl Plain {
             "application/pdf" if self.can.pdf => "PDF",
             "application/postscript" if self.postscript => "POSTSCRIPT",
             "image/pwg-raster" if self.raster => "",
+            "image/urf" if self.can.raster.is_some_and(|r| r.apple) => "",
             "application/vnd.hp-pcl" if self.pcl => "PCL",
             _ => return None,
         };

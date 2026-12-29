@@ -119,14 +119,14 @@ fn what_a_printer_can_do() {
     attr(&mut b, 0x49, "document-format-supported", b"application/pdf");
     attr(&mut b, 0x49, "", b"image/pwg-raster");
     let most = Can::of(&Response::parse(&[&b[..], &[3]].concat()).unwrap());
-    assert_eq!(most.raster, Some(Raster { dpi: 300, back: Back::Normal, kinds: Kinds::Grey }), "what the standard asks of every one");
+    assert_eq!(most.raster, Some(Raster { dpi: 300, back: Back::Normal, kinds: Kinds::Grey, apple: false }), "what the standard asks of every one");
     let dots = |x: i32, y: i32, unit: u8| [&x.to_be_bytes()[..], &y.to_be_bytes(), &[unit]].concat();
     attr(&mut b, 0x32, "pwg-raster-document-resolution-supported", &dots(120, 120, 4));
     for d in [dots(1200, 1200, 3), dots(600, 600, 3), dots(300, 600, 3), dots(200, 200, 3)] { attr(&mut b, 0x32, "", &d); }
     attr(&mut b, 0x44, "pwg-raster-document-type-supported", b"srgb_8");
     attr(&mut b, 0x44, "pwg-raster-document-sheet-back", b"rotated");
     let odd = Can::of(&Response::parse(&[&b[..], &[3]].concat()).unwrap());
-    assert_eq!(odd.raster, Some(Raster { dpi: 600, back: Back::Rotated, kinds: Kinds::Colour }));
+    assert_eq!(odd.raster, Some(Raster { dpi: 600, back: Back::Rotated, kinds: Kinds::Colour, apple: false }));
     assert!(odd.text().ends_with(" pdf raster=600/rotated/srgb") && Can::parse(&odd.text()).as_ref() == Some(&odd));
     assert!(odd.drawn("text/plain") && odd.pdf && !odd.drawn("application/pdf"));
     let plain = Can { pdf: false, ..odd.clone() };
@@ -134,6 +134,21 @@ fn what_a_printer_can_do() {
     // Of those any pages can be printed, any number of times, whatever the printer can.
     let few = Can { copies: 1, pages: false, ..odd.clone() };
     assert_eq!((few.clone().with("text/plain").copies, few.clone().with("text/plain").pages, few.clone().with("application/pdf")), (99, true, few));
+    // Apple raster if there is no other. What it takes it says in words of its own.
+    for (words, formats, want) in [
+        (&["V1.4", "CP99", "W8", "SRGB24", "ADOBERGB24-48", "DM3", "RS300-600", "PQ3-4-5"][..], &["image/urf"][..], Some("urf=300/rotated/both")),
+        (&["W8-16", "RS600", "DM1"], &["image/urf", "image/jpeg"], Some("urf=600/normal")),
+        (&["SRGB24", "RS203", "DM2"], &["image/urf"], Some("urf=203/flipped/srgb")),
+        (&["W8", "RS300"], &["image/pwg-raster", "image/urf"], Some("raster=300/normal")),
+        (&["CMYK32", "RS300"], &["image/urf"], None), (&["W8"], &["image/urf"], None), (&["W8", "RS300"], &["image/jpeg"], None),
+    ] {
+        let mut b = alloc::vec![0x01, 0x01, 0x00, 0x00, 0, 0, 0, 2, 0x04];
+        for (name, tag, all) in [("urf-supported", 0x44, words), ("document-format-supported", 0x49, formats)] { for (i, w) in all.iter().enumerate() { attr(&mut b, tag, if i == 0 { name } else { "" }, w.as_bytes()); } }
+        b.push(0x03);
+        let can = Can::of(&Response::parse(&b).unwrap());
+        assert_eq!(can.text().split(' ').find(|w| w.starts_with("urf") || w.starts_with("raster")), want, "{words:?}");
+        assert_eq!(Can::parse(&can.text()), Some(can));
+    }
     for (kinds, takes) in [(&b"black_1"[..], None), (b"sgray_8", Some(300))] {
         let mut b = alloc::vec![0x01, 0x01, 0x00, 0x00, 0, 0, 0, 2, 0x04];
         attr(&mut b, 0x49, "document-format-supported", b"Text/Plain; charset=utf-8");
@@ -186,7 +201,7 @@ fn get_printer_attributes_asks_for_several_values_of_one_attribute() {
     // Read back with the response reader (the layout of a request and a response is the same after the header).
     let r = Response::parse(&b).unwrap();
     let a = r.get("requested-attributes").unwrap();
-    assert_eq!(a.values.len(), 18);
+    assert_eq!(a.values.len(), 19);
     assert_eq!(a.values[1], Value::Text("printer-state".into()));
     assert_eq!(*b.last().unwrap(), ipp::TAG_END);
 }
@@ -332,7 +347,7 @@ fn rows_of_a_page_come_back() {
     let mut seed = 7u32;
     let mut next = |n: u32| { seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345); (seed >> 16) % n };
     for (width, colour) in [(1u32, false), (2, true), (127, false), (128, true), (129, false), (700, false), (700, true)] {
-        let page = raster::Page { dpi: 300, width, height: 0, paper: "iso_a4_210x297mm", size: (21000, 29700), colour, duplex: false, short: false, turned: (false, false), pages: 1 };
+        let page = raster::Page { dpi: 300, width, height: 0, paper: "iso_a4_210x297mm", size: (21000, 29700), colour, duplex: false, short: false, turned: (false, false), pages: 1, apple: false };
         let mut want: Vec<Vec<u8>> = Vec::new();
         let (mut w, mut out) = (raster::Rows::new(&page), Vec::new());
         for k in 0..60 {
@@ -352,7 +367,7 @@ fn rows_of_a_page_come_back() {
         assert!(out.len() < 60 * (page.row_bytes() + page.row_bytes() / 60 + 8) + 60 * 3 * 700, "{}", out.len());
     }
     // A white page takes next to nothing.
-    let page = raster::Page { dpi: 300, width: 2480, height: 3508, paper: "iso_a4_210x297mm", size: (21000, 29700), colour: false, duplex: true, short: false, turned: Back::Rotated.turned(false), pages: 2 };
+    let page = raster::Page { dpi: 300, width: 2480, height: 3508, paper: "iso_a4_210x297mm", size: (21000, 29700), colour: false, duplex: true, short: false, turned: Back::Rotated.turned(false), pages: 2, apple: false };
     let (mut w, mut out) = (raster::Rows::new(&page), Vec::new());
     page.head(&mut out);
     assert_eq!((out.len(), &out[..9], &out[456..464], &out[452..456]), (raster::HEAD, &b"PwgRaster"[..], &[255; 8][..], &[0, 0, 0, 2][..]));
@@ -374,11 +389,23 @@ fn a_document_in_pieces() {
     assert_eq!(http::answer(&all, false), Answer::Done(200, [&[7u8; 300][..], b"x"].concat()));
 }
 
+#[test]
+fn apple_raster() {
+    let page = raster::Page { dpi: 300, width: 2480, height: 3507, paper: "iso_a4_210x297mm", size: (21000, 29700), colour: true, duplex: true, short: false, turned: (true, true), pages: 258, apple: true };
+    let mut b = Vec::new();
+    page.begin(&mut b);
+    page.head(&mut b);
+    assert_eq!((&b[..12], b.len()), (&b"UNIRAST\0\0\0\x01\x02"[..], 12 + raster::APPLE_HEAD));
+    assert_eq!(b[12..], [24, 1, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0xB0, 0, 0, 0x0D, 0xB3, 0, 0, 1, 0x2C, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let kind = |p: raster::Page| { let mut b = Vec::new(); p.head(&mut b); [b[0], b[1], b[2]] };
+    assert_eq!([kind(raster::Page { colour: false, duplex: false, ..page.clone() }), kind(raster::Page { short: true, ..page })], [[8, 0, 1], [24, 1, 2]]);
+}
+
 /// The header CUPS 2.4.7 writes for this page (`cupsRasterInitPWGHeader`, written with `CUPS_RASTER_WRITE_PWG`), the words
 /// in it that are not 0.
 #[test]
 fn a_page_header_is_the_one_cups_writes() {
-    let page = raster::Page { dpi: 300, width: 2480, height: 3507, paper: "iso_a4_210x297mm", size: (21000, 29700), colour: false, duplex: true, short: true, turned: Back::Flipped.turned(true), pages: 2 };
+    let page = raster::Page { dpi: 300, width: 2480, height: 3507, paper: "iso_a4_210x297mm", size: (21000, 29700), colour: false, duplex: true, short: true, turned: Back::Flipped.turned(true), pages: 2, apple: false };
     let mut h = Vec::new();
     page.head(&mut h);
     let words: Vec<(usize, u32)> = (64..1732).step_by(4).map(|i| (i, u32::from_be_bytes(h[i..i + 4].try_into().unwrap()))).filter(|w| w.1 != 0).collect();

@@ -131,7 +131,7 @@ pub fn get_printer_attributes(id: u32, uri: &str, user: &str) -> Vec<u8> {
     r.attr(V_KEYWORD, "requested-attributes", b"printer-name");
     for a in ["printer-state", "printer-state-reasons", "printer-is-accepting-jobs", "document-format-supported", "printer-make-and-model",
         "copies-supported", "sides-supported", "sides-default", "print-color-mode-supported", "color-supported", "page-ranges-supported", "media-supported", "media-default", "media-ready",
-        "pwg-raster-document-resolution-supported", "pwg-raster-document-type-supported", "pwg-raster-document-sheet-back"] {
+        "pwg-raster-document-resolution-supported", "pwg-raster-document-type-supported", "pwg-raster-document-sheet-back", "urf-supported"] {
         r.more(V_KEYWORD, a.as_bytes());
     }
     r.finish(&[])

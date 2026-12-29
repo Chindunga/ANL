@@ -31,7 +31,7 @@ use core::ptr::{addr_of, addr_of_mut, read_volatile as rv, write_volatile as wv}
 use core::sync::atomic::{fence, Ordering};
 use gfx::{paper::{Leaves, Photo, Sheets}, text::{Face, Fonts}};
 use pictures::page::{Page as OnPage, Place};
-use printproto::{http, ipp, mdns, options::{drawable, left_out, Can, Options, Sides}, pcl::Pcl, plain::Plain, uri::{PrinterUri, Way}};
+use printproto::{http, ipp, mdns, options::{drawable, left_out, Can, Options, Raster, Sides}, pcl::Pcl, plain::Plain, uri::{PrinterUri, Way}};
 use usbline::{Dev, Line as UsbLine};
 entry!(main);
 #[path = "../usbline.rs"]
@@ -217,7 +217,8 @@ impl Dress {
 }
 
 /// A document on its way as pages.
-struct Pages { drawn: Drawn, dress: Dress, /// Pieces that went out.
+struct Pages { drawn: Drawn, /// What they are, for the printer.
+    format: &'static str, dress: Dress, /// Pieces that went out.
     pieces: u32, over: bool }
 
 /// Something for paper that is being read, a little at a time: it can take seconds, and the kernel's requests go on.
@@ -298,7 +299,7 @@ impl Document {
 const READ_MS: u64 = 20;
 
 impl Pages {
-    fn new(drawn: Drawn) -> Pages { Pages { drawn, dress: Dress::Chunks, pieces: 0, over: false } }
+    fn new(drawn: Drawn, how: Raster) -> Pages { Pages { drawn, format: how.format(), dress: Dress::Chunks, pieces: 0, over: false } }
     fn printed(&self) -> usize { match &self.drawn { Drawn::Text(s, _) => s.printed(), Drawn::Picture(p) => p.printed(), Drawn::Document(d) => d.leaves.printed() } }
     /// For the log: how many pages of how many, on what paper, how fine.
     fn about(&self) -> String {
@@ -660,7 +661,7 @@ impl Printd {
         };
         if let Some((p, how)) = self.pages(j)? {
             let mut out = http::post_in_pieces(host, port, path);
-            out.extend_from_slice(&http::chunk(&ipp::print_job(id, &asked, &j.user, &j.name, "image/pwg-raster", &how, &[])));
+            out.extend_from_slice(&http::chunk(&ipp::print_job(id, &asked, &j.user, &j.name, p.format, &how, &[])));
             return Ok((out, Some(Rest::Pages(p)), PAGES_MS));
         }
         let start = ipp::print_job(id, &asked, &j.user, &j.name, &j.format, &j.how, j.doc.here());
@@ -677,7 +678,7 @@ impl Printd {
     /// The document as pages that are drawn here, with what is asked of the printer then, if it does not read it.
     fn pages(&mut self, j: &mut Job) -> Result<Option<(Pages, Options)>, String> {
         let Some(can) = self.can(&j.uri).filter(|c| c.drawn(&j.format)).cloned() else { return Ok(None) };
-        let (p, how) = match self.ready.take().filter(|r| r.0 == j.no) { Some(r) => (Pages::new(r.1), r.2), None => draw(j, &can)? };
+        let (p, how) = match self.ready.take().filter(|r| r.0 == j.no) { Some(r) => (Pages::new(r.1, can.raster.ok_or("it takes no pages")?), r.2), None => draw(j, &can)? };
         log(&format!("[ ok ] print: job {} goes as pages that are drawn here: {}", j.no, p.about()));
         Ok(Some((p, how)))
     }
@@ -1047,7 +1048,7 @@ fn draw(j: &mut Job, can: &Can) -> Result<(Pages, Options), String> {
     let sheets = Sheets::new(&mut fonts, j.doc.text(), &j.name, &how, raster, can.papers.first().map(|p| p.as_str()))?;
     if can.papers.iter().any(|p| p == sheets.paper()) { how.paper = String::from(sheets.paper()); }
     (how.copies, how.pages) = (1, Vec::new());
-    Ok((Pages::new(Drawn::Text(sheets, fonts)), how))
+    Ok((Pages::new(Drawn::Text(sheets, fonts), raster), how))
 }
 
 /// The TLS handshake needs more stack than a program starts with.

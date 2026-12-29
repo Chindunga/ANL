@@ -7987,6 +7987,15 @@ def print_smoke():
         if len(got) != 1 or not got[0].endswith("colours ff0000 0000ff"): failures.append(f"print: the large picture became {got}")
         if (k := len(re.findall(r"print: the files of 1 long document\(s\) are not held any longer", log()))) != 4: failures.append(f"print: {k} of 4 files of long documents were given back")
         q.run("print remove plain", r"out: [^\n]*printer 'plain' removed")
+        # One that takes only Apple raster, as many that were made for phones: the same pages, written another way.
+        n = q.mark(); q.run(f"print add air {P}/ipp/air", r"out: [^\n]*printer 'air' added"); require(rf"\[ ok \] print: {re.escape(P)}/ipp/air can: [^\n]* urf=300/normal/both", n, 30)
+        n = q.mark(); q.run("print /media/aurora-data/long.txt on air pages 1-2 two-sided", r"out: [^\n]*job \d+ for 'air'")
+        got = drawn(n, f"{P}/ipp/air", timeout=120)
+        if len(got) != 2 or any(not g.startswith("2480x3507 at 300 on Apple raster, both sides, ") or " 0 line" in g for g in got): failures.append(f"print: the pages as Apple raster are {got}")
+        n = q.mark(); q.run("print /media/aurora-data/halves.png on air", r"out: [^\n]*job \d+ for 'air'")
+        got = drawn(n, f"{P}/ipp/air", timeout=120)
+        if len(got) != 1 or "colours ff0000 0000ff" not in got[0] or not printer_said(r"ipp: Print-Job /ipp/air [^\n]*job-name=halves.png format=image/urf "): failures.append(f"print: the picture as Apple raster is {got}")
+        q.run("print remove air", r"out: [^\n]*printer 'air' removed")
         # And from Pictures, by the system's sheet.
         q.run("print default drawn", r"out: [^\n]*drawn"); q.run("permit pictures files.read", r"out: [^\n]*pictures may now use")
         q.click(100, 300); n = q.mark(); q.run("run pictures /media/aurora-data/halves.png", r"started pictures as pid \d+"); require(r"proc: pictures: read \d+x\d+ in", n, 60); time.sleep(0.5)

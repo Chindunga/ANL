@@ -81,6 +81,7 @@ make("mixed", mixed); make("zip64", large); make("none", lambda z: None)
 open(os.path.join(out, "pack"), "wb").write(b"\x07" + b"\xa5".join([b"abc", b"", bytes(range(160)), b"hello hello hello"]))
 PY
 # Text and pictures for paper: how the printer takes pages, what is chosen, the file.
+printf '\x87sides=two-sided-short-edge\nHello\n\x0c next page\n' > $C/paper/apple
 printf '\x00copies=2 pages=1-2\nHello world\n\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d\n\ttab\n\x0c next page\n' > $C/paper/text
 { printf '\x17copies=2 sides=two-sided-long-edge paper=na_letter_8.5x11in\n'; head -c 3500 README.md; } > $C/paper/long
 for f in pictures/tests/data/*; do { printf '\x60copies=1 grey\n'; cat "$f"; } > $C/paper/$(basename "$f"); done

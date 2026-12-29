@@ -1,6 +1,6 @@
 //! Text files as pages for a printer: what comes out is read back as the standard describes it (PWG 5102.4), and looked at.
 use aurora_gfx::{paper::{Leaves, Photo, Sheets, Strip, PAGES_MAX}, text::{Face, Fonts}};
-use printproto::{options::{Kinds, Options, Raster}, raster::{Back, HEAD}};
+use printproto::{options::{Kinds, Options, Raster}, raster::{Back, APPLE_HEAD, HEAD}};
 
 fn fonts() -> Fonts {
     static MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular-sub.ttf");
@@ -11,7 +11,7 @@ fn fonts() -> Fonts {
     f
 }
 
-const HOW: Raster = Raster { dpi: 150, back: Back::Normal, kinds: Kinds::Grey };
+const HOW: Raster = Raster { dpi: 150, back: Back::Normal, kinds: Kinds::Grey, apple: false };
 
 struct Page { head: Vec<u8>, w: usize, h: usize, px: Vec<u8> }
 
@@ -61,6 +61,55 @@ fn read(b: &[u8]) -> Vec<Page> {
         v.push(p);
     }
     v
+}
+
+/// The pages of either kind of raster: width, height, bytes of a pixel, 1 for one side, 2 or 3 for both, and its rows as they are.
+fn split(b: &[u8]) -> Vec<([u32; 4], Vec<u8>)> {
+    let int = |at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+    let apple = b.starts_with(b"UNIRAST\0");
+    let (mut at, mut v) = (if apple { 12 } else { 4 }, Vec::new());
+    while at < b.len() {
+        let head = if apple { [int(at + 12), int(at + 16), b[at] as u32 / 8, b[at + 2] as u32] } else { [int(at + 372), int(at + 376), int(at + 388) / 8, if int(at + 272) == 0 { 1 } else { 3 - int(at + 368) }] };
+        at += if apple { APPLE_HEAD } else { HEAD };
+        let (from, mut y, px) = (at, 0, head[2] as usize);
+        while y < head[1] {
+            y += b[at] as u32 + 1;
+            at += 1;
+            let mut x = 0;
+            while x < head[0] as usize { let c = b[at] as usize; (x, at) = if c < 128 { (x + c + 1, at + 1 + px) } else { (x + 257 - c, at + 1 + (257 - c) * px) }; }
+        }
+        v.push((head, b[from..at].to_vec()));
+    }
+    assert!(!apple || int(8) as usize == v.len());
+    v
+}
+
+/// Apple raster has the same pages, whatever is printed; only what is written around them is another.
+#[test]
+fn apple_raster_has_the_same_pages() {
+    let text: String = (0..200).map(|k| format!("Line {k}\n")).collect();
+    for (sides, back) in [("one-sided", Back::Normal), ("two-sided-long-edge", Back::Rotated), ("two-sided-short-edge", Back::Flipped)] {
+        let of = |apple: bool| {
+            let how = Raster { apple, back, ..HOW };
+            let mut f = fonts();
+            let mut s = Sheets::new(&mut f, &text, "report.txt", &Options::parse(&format!("sides={sides} copies=2")).unwrap(), how, None).unwrap();
+            let (mut t, mut p) = (Vec::new(), Vec::new());
+            while s.more(&mut f, &text, &mut t) {}
+            let file = &include_bytes!("../../pictures/tests/data/rgb.png")[..];
+            let how = Raster { kinds: Kinds::Both, ..how };
+            let opts = Options::parse("copies=2").unwrap();
+            let place = Photo::place(&pictures::look(file).unwrap(), &opts, how, None).unwrap();
+            let mut job = pictures::Job::new(file, 0xFF_FFFF, |i| place.want(i)).unwrap();
+            while !job.step().unwrap() {}
+            let mut photo = Photo::new(pictures::page::Page::new(job, place), &opts, how, None).unwrap();
+            while photo.more(&mut p) {}
+            [t, p, document(&[(595.3, 841.9); 2], &format!("sides={sides}"), how, 70_000).unwrap().0]
+        };
+        for (a, b) in of(true).iter().zip(of(false)) {
+            assert!(a.starts_with(b"UNIRAST\0") && b.starts_with(b"RaS2"));
+            assert!(split(a) == split(&b) && !split(a).is_empty(), "{sides}");
+        }
+    }
 }
 
 fn print(text: &str, opts: &str, how: Raster) -> Vec<Page> {

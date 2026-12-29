@@ -1,9 +1,9 @@
 //! Any text on its way to paper (`gfx::paper`): laid out for any paper, chosen pages, copies and sides, drawn, and read back
-//! as a printer reads it (PWG 5102.4). And any picture, one page of it.
+//! as a printer reads it (PWG 5102.4, and Apple raster). And any picture, one page of it.
 #![no_main]
 use aurora_gfx::{paper::{Photo, Sheets}, text::{Face, Fonts}};
 use libfuzzer_sys::fuzz_target;
-use printproto::{options::{Kinds, Options, Raster, Sides}, raster::{Back, HEAD}};
+use printproto::{options::{Kinds, Options, Raster, Sides}, raster::{Back, APPLE, APPLE_HEAD, HEAD}};
 use std::cell::RefCell;
 
 thread_local!(static FONTS: RefCell<Fonts> = RefCell::new({
@@ -17,13 +17,14 @@ thread_local!(static FONTS: RefCell<Fonts> = RefCell::new({
 
 /// Reads the pages: their number is what each says, and every row is as long as it has to be.
 fn read(b: &[u8]) -> usize {
-    assert_eq!(&b[..4], b"RaS2");
-    let (mut at, mut n, mut said) = (4, 0, 0);
+    let apple = b.starts_with(APPLE);
+    assert!(apple || &b[..4] == b"RaS2");
+    let (mut at, mut n, mut said) = (if apple { 12 } else { 4 }, 0, 0);
     while at < b.len() {
         let int = |i: usize| u32::from_be_bytes(b[at + i..at + i + 4].try_into().unwrap()) as usize;
-        let (w, h, px, total) = (int(372), int(376), int(388) / 8, int(452));
-        assert!(w > 0 && h > 0 && int(392) == w * px && (n == 0 || said == total));
-        (said, n, at) = (total, n + 1, at + HEAD);
+        let (w, h, px, total) = if apple { (int(12), int(16), b[at] as usize / 8, u32::from_be_bytes(b[8..12].try_into().unwrap()) as usize) } else { (int(372), int(376), int(388) / 8, int(452)) };
+        assert!(w > 0 && h > 0 && (apple || int(392) == w * px) && (n == 0 || said == total));
+        (said, n, at) = (total, n + 1, at + if apple { APPLE_HEAD } else { HEAD });
         let mut y = 0;
         while y < h {
             y += b[at] as usize + 1;
@@ -62,7 +63,7 @@ fn picture(d: &[u8], how: Raster) {
 fuzz_target!(|data: &[u8]| {
     let Some((&first, d)) = data.split_first() else { return };
     let back = [Back::Normal, Back::Flipped, Back::Rotated, Back::Tumble][first as usize & 3];
-    let how = Raster { dpi: [50, 72, 100, 150][first as usize >> 2 & 3], back, kinds: [Kinds::Grey, Kinds::Colour, Kinds::Both][(first as usize >> 4 & 3) % 3] };
+    let how = Raster { dpi: [50, 72, 100, 150][first as usize >> 2 & 3], back, kinds: [Kinds::Grey, Kinds::Colour, Kinds::Both][(first as usize >> 4 & 3) % 3], apple: first >> 7 != 0 };
     if first & 64 != 0 { return picture(d, how); }
     let s = String::from_utf8_lossy(&d[..d.len().min(4096)]);
     let (opts, text) = s.split_once('\n').unwrap_or(("", &s));
