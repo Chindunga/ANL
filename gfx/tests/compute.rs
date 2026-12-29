@@ -32,6 +32,15 @@ fn pictures_come_out_as_they_should() {
     rules::beyond(worker(Limits { images: 1 << 20, ..Limits::default() }));
 }
 
+/// `gputest` draws with the interpreter on the 64 KiB of stack that every program starts with, and ran over its end once: what is kept of
+/// corners was on the stack, 57 KiB of it.
+#[test]
+fn a_programs_first_stack_is_enough() {
+    // (Without optimizing, functions take several times as much, and more in the test's own frames.)
+    let size = if cfg!(debug_assertions) { 512 } else { 48 } << 10;
+    std::thread::Builder::new().stack_size(size).spawn(pictures_come_out_as_they_should).unwrap().join().unwrap();
+}
+
 #[test]
 fn a_program_names_only_what_it_made_and_has() {
     let mut w = worker(Limits::default());

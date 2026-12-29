@@ -13,6 +13,20 @@ const KEPT: usize = 32;
 
 #[derive(Clone, Copy)]
 struct Corner { at: [f32; 4], words: [u32; WORDS] }
+impl Corner {
+    /// The same as `o`, of which the first `n` words count.
+    fn set(&mut self, o: &Corner, n: usize) { self.at = o.at; self.words[..n].copy_from_slice(&o.words[..n]); }
+}
+/// Room for `n` of them: on the heap, because they are too large for a program's stack.
+fn corners(n: usize) -> Result<Vec<Corner>, RunError> {
+    let mut all = Vec::new();
+    all.try_reserve_exact(n).map_err(|_| RunError::Allocation)?;
+    all.resize(n, Corner { at: [0.0; 4], words: [0; WORDS] });
+    Ok(all)
+}
+/// A triangle of which a part is cut off, and what it was before that: each side of what is in sight adds a corner at most.
+struct Cut { shape: Vec<Corner>, from: Vec<Corner> }
+const CUT: usize = 9;
 /// A corner on the image: place in [`PARTS`] of a pixel, depth, and 1 / w.
 #[derive(Clone, Copy)]
 struct Point { x: i64, y: i64, z: f32, w: f32 }
@@ -102,12 +116,13 @@ impl Canvas {
         // What a shader does besides its colour it does for pixels that turn out to be hidden, too.
         let writes = fs.bindings().iter().any(|b| matches!(b.resource, Resource::Storage { write: true, .. } | Resource::Image { write: true, .. }));
         let job = Job { draw: d, bounds, n, late: writes || fs.discards || fs.gives(BuiltIn::FragDepth).is_some() };
-        let empty = Corner { at: [0.0; 4], words: [0; WORDS] };
+        let words = p.links.len().min(WORDS);
+        let (mut kept, mut three, mut cut) = (corners(KEPT)?, corners(3)?, Cut { shape: corners(CUT)?, from: corners(CUT)? });
         for copy in d.copies.clone() {
-            let (mut kept, mut names, mut next) = ([empty; KEPT], [-1i64; KEPT], 0);
-            let mut corner = |k: usize, view: &mut world::View<'_>, left: &mut u64| -> Result<Corner, RunError> {
+            let (mut names, mut next) = ([-1i64; KEPT], 0);
+            let mut corner = |to: &mut Corner, k: usize, view: &mut world::View<'_>, left: &mut u64| -> Result<(), RunError> {
                 let i = index(k);
-                if let Some(at) = names.iter().position(|&n| n == i) { return Ok(kept[at]); }
+                if let Some(at) = names.iter().position(|&n| n == i) { to.set(&kept[at], words); return Ok(()); }
                 m.again();
                 for f in &p.fetches {
                     let (bytes, stride, per_copy) = sources[f.buffer];
@@ -119,41 +134,45 @@ impl Canvas {
                 if let Some(r) = vs.takes(BuiltIn::InstanceIndex) { m.put(r, [copy]); }
                 *left = left.saturating_sub(32);
                 some(&mut m, vs, &mut Eye { view, map: &p.slots[0] }, left).map_err(|fault| RunError::Shader { draw: n, fault })?;
-                let mut c = empty;
-                c.at = m.get_f(p.position);
-                for (w, l) in c.words.iter_mut().zip(&p.links) { *w = m.regs[l.from as usize]; }
-                (kept[next], names[next]) = (c, i);
+                to.at = m.get_f(p.position);
+                for (w, l) in to.words.iter_mut().zip(&p.links) { *w = m.regs[l.from as usize]; }
+                kept[next].set(to, words);
+                names[next] = i;
                 next = (next + 1) % KEPT;
-                Ok(c)
+                Ok(())
             };
             let triangles = if p.how.topology == Topology::Strip { many.saturating_sub(2) } else { many / 3 };
             for t in 0..triangles {
                 // In a strip every other triangle goes round the other way; its first corner stays the first.
                 let k = if p.how.topology == Topology::Strip { [t, t + 1 + t % 2, t + 2 - t % 2] } else { [3 * t, 3 * t + 1, 3 * t + 2] };
-                let corners = [corner(k[0], &mut view, left)?, corner(k[1], &mut view, left)?, corner(k[2], &mut view, left)?];
-                self.triangle(&job, &corners, &mut view, &mut pixel, left)?;
+                for (to, k) in three.iter_mut().zip(k) { corner(to, k, &mut view, left)?; }
+                self.triangle(&job, &three, &mut cut, &mut view, &mut pixel, left)?;
             }
         }
         Ok(())
     }
 
     /// Cuts off what is not in front of the viewer, and draws the rest.
-    fn triangle(&mut self, job: &Job<'_>, corners: &[Corner; 3], view: &mut world::View<'_>, m: &mut Machine, left: &mut u64) -> Result<(), RunError> {
+    fn triangle(&mut self, job: &Job<'_>, corners: &[Corner], cut: &mut Cut, view: &mut world::View<'_>, m: &mut Machine, left: &mut u64) -> Result<(), RunError> {
         *left = left.saturating_sub(32);
         // (Triangles whose pixels are all hidden run no shader that would notice.)
         if *left == 0 { return Err(RunError::Shader { draw: job.n, fault: Fault::Fuel }); }
         if corners.iter().any(|c| c.at.iter().any(|v| !v.is_finite())) { return Ok(()); }
         // How far inside of each side a corner is.
         const SIDES: [fn([f32; 4]) -> f32; 6] = [|c| c[2], |c| c[3] - c[2], |c| GUARD * c[3] - c[0], |c| GUARD * c[3] + c[0], |c| GUARD * c[3] - c[1], |c| GUARD * c[3] + c[1]];
-        let (mut shape, mut many) = ([corners[0]; 9], 3);
-        shape[..3].copy_from_slice(corners);
+        let links = &job.draw.pipeline.links;
+        let words = links.len().min(WORDS);
+        // Most triangles are whole, and stay where they are.
+        let (mut is_cut, mut many) = (false, 3);
         for side in SIDES {
-            if shape[..many].iter().all(|c| side(c.at) >= 0.0) { continue; }
-            let (from, mut to) = (shape, 0);
+            if (if is_cut { &cut.shape[..many] } else { corners }).iter().all(|c| side(c.at) >= 0.0) { continue; }
+            if is_cut { core::mem::swap(&mut cut.shape, &mut cut.from); } else { for (to, c) in cut.from.iter_mut().zip(corners) { to.set(c, words); } }
+            is_cut = true;
+            let (Cut { shape, from }, mut to) = (&mut *cut, 0);
             for k in 0..many {
                 let (a, b) = (&from[k], &from[(k + 1) % many]);
                 let (da, db) = (side(a.at), side(b.at));
-                if da >= 0.0 && to < shape.len() { shape[to] = *a; to += 1; }
+                if da >= 0.0 && to < shape.len() { shape[to].set(a, words); to += 1; }
                 if (da >= 0.0) != (db >= 0.0) && to < shape.len() {
                     // From inside to outside, whichever way the side is walked, so that neighbours are cut at the same place.
                     let (i, o, t) = if da >= 0.0 { (a, b, da / (da - db)) } else { (b, a, db / (db - da)) };
@@ -161,7 +180,7 @@ impl Canvas {
                     c.at = core::array::from_fn(|v| i.at[v] + (o.at[v] - i.at[v]) * t);
                     // What is even on the screen and not in space: as far as it is on the screen.
                     let flat = t * o.at[3] / c.at[3];
-                    for (v, l) in job.draw.pipeline.links.iter().enumerate() {
+                    for (v, l) in links.iter().enumerate() {
                         let (x, y) = (f32::from_bits(i.words[v]), f32::from_bits(o.words[v]));
                         c.words[v] = (x + (y - x) * if l.blend == Blend::Linear { flat } else { t }).to_bits();
                     }
@@ -171,9 +190,10 @@ impl Canvas {
             many = to;
             if many < 3 { return Ok(()); }
         }
+        let shape = if is_cut { &cut.shape[..many] } else { corners };
         let v = &job.draw.viewport;
-        let mut points = [Point { x: 0, y: 0, z: 0.0, w: 0.0 }; 9];
-        for (p, c) in points.iter_mut().zip(&shape[..many]) {
+        let mut points = [Point { x: 0, y: 0, z: 0.0, w: 0.0 }; CUT];
+        for (p, c) in points.iter_mut().zip(shape) {
             if c.at[3] <= 0.0 { return Ok(()); }
             let w = 1.0 / c.at[3];
             let place = |c: f32, from: f32, size: f32| libm::rintf((c * w * (size * 0.5) + (from + size * 0.5)) * PARTS as f32) as i64;
