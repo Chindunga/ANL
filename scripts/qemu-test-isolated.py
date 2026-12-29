@@ -2598,7 +2598,7 @@ def process_smoke():
             if not re.search(r"aiotest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"aiotest: {pat}")
         # File locks and change watches.
         n = q.mark(); q.run("run locktest"); wait_for(r"locktest: done", n, 120)
-        for pat in ["a watch on the folder", "a missing path is NoEnt", "an unknown handle is BadF", "another user's home is Acces",
+        for pat in ["a watch on the folder", "a missing path is NoEnt", "an unknown handle is BadF", "another user's home is Acces", "a change before a watch is not sent to it",
                     "create is noticed", "append is noticed as modify", "a move is two notices with one cookie", "remove is noticed",
                     "changes below its entries are not sent", "ending the watch", "no notices after it ends",
                     "watching caller narrowed its veil", "unchanged watch receives the edit",

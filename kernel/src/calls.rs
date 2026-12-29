@@ -589,6 +589,8 @@ pub(crate) fn file_service(con: &mut Console, req: &proc::CallReq, id: u8, args:
             let Some(group) = proc::group_of(req.pid) else { return fail(Errno::Srch, "no such process") };
             if !chan::is_message(group, h) { return fail(Errno::BadF, "not a message channel end of this process"); }
             let recursive = args.get(2).is_some_and(|f| f.contains('r'));
+            // What changed before this is for those who watched then.
+            con.tell_changes();
             let w = fslock::Watch { pid: req.pid, group, handle: h, uid: cred.uid, path, recursive, overflow: false };
             if con.watches.add(w).is_err() { return fail(Errno::Again, "too many watches"); }
             con.s.fs.track_changes(true);

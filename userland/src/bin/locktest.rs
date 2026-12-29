@@ -177,6 +177,11 @@ fn main() -> i32 {
     ok("a missing path is NoEnt", fs_watch(dir.with(b"/nothing").s(), wa, false) == Err(Errno::NoEnt));
     ok("an unknown handle is BadF", fs_watch(dir.s(), 4321, false) == Err(Errno::BadF));
     ok("another user's home is Acces", fs_watch("/home/bob", wa, false) == Err(Errno::Acces));
+    // Written down for the first watch, but older than the second one.
+    let Ok((la, lb)) = chan_create() else { return 1 };
+    let _ = request(0x17, &[file.s().as_bytes(), b"earlier"]);
+    let late = fs_watch(dir.s(), la, false).is_ok();
+    ok("a change before a watch is not sent to it", late && notice(wb, b"/shared.txt").is_some_and(|e| e.0 == FSW_MODIFY && e.2) && chan_wait(&[lb], 300) == Err(Errno::Again) && fs_unwatch(la).is_ok());
     let new = dir.with(b"/new.txt");
     let moved = dir.with(b"/moved.txt");
     // Consume each event before invalidating the name it describes. The

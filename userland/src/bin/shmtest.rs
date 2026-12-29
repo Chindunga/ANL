@@ -53,6 +53,8 @@ fn main() -> i32 {
     // A shared region can only be unmapped whole.
     ok("partial unmap of a shared region refused", munmap(shared, 4096) == Err(Errno::Inval));
     ok("whole unmap", munmap(shared, 2 * 4096).is_ok() && munmap(cow, 2 * 4096).is_ok());
+    // The other process's memory, and with it its mapping, is given back a moment after `wait` has told of its end.
+    for _ in 0..200 { if mem_stat(STAT_SHM_PAGES) == 0 { break; } sleep(10); }
     Line::new().s("shmtest: shared pages left in the system ").u(mem_stat(STAT_SHM_PAGES)).say();
     // Unlinking the name does not release a live object's charge against its owner's quota.
     let mut mapped = [core::ptr::null_mut(); 8];
