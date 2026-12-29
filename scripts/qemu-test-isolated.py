@@ -7136,6 +7136,12 @@ def sessions_smoke():
         n = q.mark(); q.run("run blockhog", r"started blockhog as pid")
         hog = require(r"blockhog\[(\d+)\]: holding 3000 pages", n).group(1)
         q.run("go /System/Library/Packages"); q.type("sum" + " archive.aap" * 5)   # her Terminal still works on this while bob signs in
+        # What she entered before she locked the screen starts all the same, also what still waited for the line before.
+        n = q.mark(); q.type("say begun behind the lock"); q.mon("sendkey meta_l-l", 0.4); locked = require(r"lock: screen locked", n)
+        said = require(r"out: begun behind the lock", n, 40)
+        print("  [info] the line ran", "after" if said.start() > locked.start() else "before", "the screen was locked")
+        n = q.mark(); q.type(ALICE_PIN); require(r"frame: [^\n]*locked=false", n, 60); q.click(300, 300)
+        q.type("sum" + " archive.aap" * 5)
         # alice -> bob: alice's session is parked, bob gets a new one.
         n = switch(["right"], "2222", "bob")
         require(r"lock: switching to bob", n)

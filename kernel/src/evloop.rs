@@ -46,7 +46,9 @@ pub(crate) fn run(mut desk: Desk, con: &mut Console, media: intel_media::Topolog
         agents::pass(con);
         passes::hardware_events(con);
         passes::shutdown(con);
-        if !desk.locked() && !con.queue.is_empty() && proc::waiting_input(con.shell) {
+        // What was entered before the screen was locked still starts (a long `sum`, and then away from the desk), but for what
+        // changes who is at the screen.
+        if con.queue.front().is_some_and(|l| !desk.locked() || !changes_person(l)) && proc::waiting_input(con.shell) {
             let l = con.queue.pop_front().unwrap();
             con.files.next_command(con.shell);
             if con.stop_line == con.shell { con.stop_line = 0; }
@@ -94,4 +96,9 @@ pub(crate) fn run(mut desk: Desk, con: &mut Console, media: intel_media::Topolog
         memserve::pageins(&mut con.s);
         desk.media(con);
     }
+}
+
+/// Whether a command line may put somebody else at the screen, or nobody.
+fn changes_person(line: &str) -> bool {
+    line.split([';', '&', '|']).filter_map(|c| aush::calls::resolve(c.split_whitespace().next()?)).any(|c| matches!(c, aush::calls::BECOME | aush::calls::LEAVE))
 }
