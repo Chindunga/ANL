@@ -207,6 +207,17 @@ fn to_device(x0: u32, y0: u32, x1: u32, y1: u32) {
     crate::video::stats::add(&crate::video::stats::DEVICE, x1.saturating_sub(x0) as u64 * y1.saturating_sub(y0) as u64 * 4);
 }
 
+/// Test images: the display driver is to act as if its device had stopped answering (`kselftest gpu-stall`).
+#[cfg(feature = "test-serial")]
+static DRILL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "test-serial")]
+pub fn drill_display() -> bool {
+    DRILL.store(true, core::sync::atomic::Ordering::Relaxed);
+    let owner = without_interrupts(|| SCREEN.lock().owner);
+    if owner != 0 { proc::nudge(owner); }
+    owner != 0
+}
+
 /// `screen` ops 1 and 2 (op 0 is served by the kernel task).
 /// Displays connected to and disconnected from the display driver's outputs (HDMI/DisplayPort hot-plug detect,
 /// virtio-gpu display events). The driver reports each change (screen op 4); the kernel loop tells devd and,
@@ -269,6 +280,8 @@ pub fn screen(pid: u32, op: u64, value: u64) -> u64 {
         // One damaged rectangle at a time (0: none left). The rectangles together cover what op 1 would report.
         3 => {
             if s.reset { s.reset = false; s.regions.clear(); return 1 << 63; }
+            #[cfg(feature = "test-serial")]
+            if DRILL.swap(false, core::sync::atomic::Ordering::Relaxed) { return 1 << 63 | 1; }
             // Whole: the tracker's width, which spans an extended display too (`regions.resize`).
             let next = if s.regions.is_full() { let (rw, rh) = s.regions.size(); Some(Region::new(0, 0, rw, rh)) } else { s.regions.rects().first().copied() };
             let Some(r) = next else {
@@ -285,8 +298,9 @@ pub fn screen(pid: u32, op: u64, value: u64) -> u64 {
             (r.x0 as u64) | (r.y0 as u64) << 16 | (r.x1 as u64) << 32 | (r.y1 as u64) << 48
         }
         2 => { s.owner = pid; 0 }
-        // The driver composes GPU layers (`video::layer`): desktopd may lift a dragged window onto one.
-        7 => { crate::video::layer::DRIVER.store(pid, core::sync::atomic::Ordering::Relaxed); 0 }
+        // The driver composes GPU layers (`video::layer`): desktopd may lift a dragged window onto one. Or, with 1, no
+        // longer does.
+        7 => { crate::video::layer::DRIVER.store(if value == 0 { pid } else { 0 }, core::sync::atomic::Ordering::Relaxed); 0 }
         _ => u64::MAX,
     }
 }

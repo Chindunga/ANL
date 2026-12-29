@@ -437,6 +437,27 @@ out: a change in a panel only presents its rectangle again, without composing an
 would copy the same pixels. Whole-screen frames remain for the lock screen, theme and effect changes, and
 sign-in, where everything does change.
 
+**One wait for each frame, and a GPU that stops answering (stage 5, 2026-12-29).** The driver used to send every changed
+rectangle by itself: upload, copy, blend and flush, each with a wait of its own, more than three for one frame. Now
+it collects the areas of a frame (up to 12), uploads them without waiting, has the GPU copy and blend all of them with one
+submission, and flushes once, with the rectangle around them. While it waits it looks for half a millisecond, then sleeps until
+the device's interrupt.
+
+| The same desktop run (`gpu-compose`, 1280x800, llvmpipe behind QEMU) | before | now |
+| --- | --- | --- |
+| a frame, on average | 31.4 ms | 20.2 ms |
+| the longest one | 64.3 ms | 38.1 ms |
+| waits for the GPU, for about 125 frames | 403 | 125 |
+
+What is left is mostly QEMU's: at each flush it reads the whole GL screen back.
+
+A device that does not answer within 5 s used to end the driver, and the screen stood still until it was started again; one that
+never answered would have ended every new one too. Now the driver resets the device and sets it up once more, and after a second
+silence it goes on *without* the 3D side: the kernel is told that nobody composes layers any more, so a window that is
+being dragged returns to the desktop layer. After the reset no memory is the device's any more, so nothing it still had in hand
+is written over. `kselftest gpu-stall` (test images) makes the device miss a command; `gpu-compose` runs it and then compares the
+screen.
+
 Next:
 
 1. **Every window on its own layer**, composed by the GPU in stacking order. That needs window bodies as

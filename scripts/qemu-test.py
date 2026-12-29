@@ -7463,10 +7463,14 @@ def gpu_compose_smoke():
         if same > 0.005: failures.append(f"gpu: the screen with the window on a GPU layer differs from the composed one in {same:.2%} of pixels")
     except Exception as e: failures.append(f"gpu: layer screendumps unreadable ({e})")
     for i in range(30):
-        if re.search(r"virtio-gpu: 200 screen updates sent \(\d+ kpixels\); [1-9]\d* composed by the GPU", log()): break
+        if re.search(r"virtio-gpu: \d+ screen updates sent", log()): break
         q.run(f"echo more-{i}", rf"more-{i}")
-    if not re.search(r"virtio-gpu: 200 screen updates sent \(\d+ kpixels\); [1-9]\d* composed by the GPU", log()):
-        failures.append("gpu: updates were not composed by the GPU")
+    m = re.search(r"virtio-gpu: \d+ screen updates sent \(\d+ kpixels\); [1-9]\d* composed by the GPU; (\d+) frame\(s\), (\d+) us each, longest (\d+) us; (\d+) wait\(s\) for the GPU, (\d+) us each", log())
+    if not m: failures.append("gpu: updates were not composed by the GPU")
+    else:
+        print(f"host: gpu: {m.group(1)} frame(s) of {m.group(2)} us, longest {m.group(3)} us; {m.group(4)} wait(s) of {m.group(5)} us")
+        # One wait for a frame, and one more when a layer got new pixels.
+        if int(m.group(4)) > 2 * int(m.group(1)): failures.append(f"gpu: {m.group(4)} waits for {m.group(1)} frames")
     # A driver that ends is started again and composes on the GPU again.
     n = q.mark(); q.run("become admin 0000", r"admin"); q.run(f"end {pid}", r"ended pid " + pid)
     wait_for(r"drivers: virtio-gpu \(pid " + pid + r"\) ended; restarted as pid \d+", n, 30)
@@ -7478,6 +7482,19 @@ def gpu_compose_smoke():
     if s3_resumed(q, n, 90):
         wait_for(r"virtio-gpu: set up again after wake: scanout 0 shows resource 2", n, 30)
         time.sleep(2.0); q.mon("sendkey shift", 0.5); q.shot("gpu-after-sleep"); check_lit("gpu-after-sleep")
+        signin(q, "0000", "admin"); q.click(300, 300)
+    # A device whose 3D side stops answering: the driver resets it and goes on without, in the same process. The layer
+    # of a window being dragged comes back onto the desktop, and what is typed afterwards is on the screen.
+    n = q.mark(); q.run("kselftest gpu-stall", r"kselftest: gpu-stall: told the display driver")
+    if not wait_for(r"virtio-gpu: the device did not answer in time \(command 0x", n, 30): failures.append("gpu: a device that does not answer was not noticed")
+    if not wait_for(r"virtio-gpu: the device is reset and goes on without its 3D side", n, 10): failures.append("gpu: no way on without the 3D side")
+    if not wait_for(r"virtio-gpu: set up again: scanout 0 shows resource 1", n, 20): failures.append("gpu: the screen buffer was not shown after the 3D side failed")
+    if not wait_for(r"layer: the display driver no longer composes GPU layers", n, 10): failures.append("gpu: the kernel still offers GPU layers without the 3D side")
+    if re.search(r"drivers: virtio-gpu \(pid \d+\) ended", log()[n:]): failures.append("gpu: the driver ended instead of going on")
+    q.run("wipe"); time.sleep(1.0); q.shot("gpu-flat-before")
+    for i in range(6): q.run(f"echo flat-line-{i}", rf"flat-line-{i}")
+    time.sleep(1.0); q.shot("gpu-flat-after"); check_lit("gpu-flat-after")
+    if open("target/shots/gpu-flat-before.ppm", "rb").read() == open("target/shots/gpu-flat-after.ppm", "rb").read(): failures.append("gpu: nothing typed after the 3D side failed reached the screen")
     if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append("[fail] in the gpu serial log")
     q.quit()
 

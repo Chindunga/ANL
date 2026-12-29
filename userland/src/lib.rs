@@ -1331,7 +1331,9 @@ pub mod drv {
         let rd = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
         Some((u64_at(&b, 0), rd(8), rd(12), rd(16).max(rd(8))))
     }
-    pub enum Damage { Nothing, Rect(u32, u32, u32, u32), Reset }
+    pub enum Damage { Nothing, Rect(u32, u32, u32, u32), Reset,
+        /// Test images: the driver is to act as if its device had stopped answering.
+        Drill }
     /// The area the desktop drew since the last call (or Reset after wake from sleep).
     pub fn damage() -> Damage {
         match syscall(SYS_SCREEN, 1, 0) {
@@ -1347,14 +1349,15 @@ pub mod drv {
         match syscall(SYS_SCREEN, 3, 0) {
             0 => Damage::Nothing,
             u64::MAX => Damage::Nothing,
+            r if r == 1 << 63 | 1 => Damage::Drill,
             r if r >> 63 == 1 => Damage::Reset,
             r => Damage::Rect(r as u32 & 0xFFFF, (r >> 16) as u32 & 0xFFFF, (r >> 32) as u32 & 0xFFFF, (r >> 48) as u32 & 0xFFFF),
         }
     }
     /// Tells the kernel the screen is now on the display.
     pub fn shown() { syscall(SYS_SCREEN, 2, 0); }
-    /// GPU layers: tells the kernel this driver blends the layer over the screen (op 7).
-    pub fn layers_on() -> bool { syscall(SYS_SCREEN, 7, 0) == 0 }
+    /// GPU layers: tells the kernel whether this driver blends the layer over the screen (op 7).
+    pub fn layers_on(on: bool) -> bool { syscall(SYS_SCREEN, 7, !on as u64) == 0 }
     /// Maps the GPU layer buffer (op 10): (address, room in pixels). A header page (`video::layer` in the kernel:
     /// generation, on, x, y, width, height, pixel generation), then the pixels.
     pub fn layer_buffer() -> Option<(u64, u64)> {

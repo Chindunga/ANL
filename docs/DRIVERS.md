@@ -181,7 +181,8 @@ Which drivers use them:
 | PS/2 | IRQ 1, 12 | yes | sleeps 500 ms once an interrupt was seen to wake it, else looks every 20 ms |
 | Second serial port | IRQ 3 | IER: received bytes | sleeps 500 ms once proven, else looks every tick (also in loopback, which cuts the interrupt off) |
 | Printer port | none | - | sleeps 500 ms; the kernel wakes it when there is something to print |
-| virtio-gpu, Radeon | - | - | the kernel wakes it after each frame; virtio-gpu looks for displays that came or went every 250 ms |
+| virtio-gpu | MSI-X | used ring of the control queue | the kernel wakes it after each frame; it looks for displays that came or went every 250 ms. While it waits for the GPU it looks for 0.5 ms, then sleeps until the interrupt |
+| Radeon | - | - | the kernel wakes it after each frame |
 
 "Seen to work" (`drv::Rest`): a sleep that ended before its last timer tick, followed by news from the device.
 Until then the driver keeps polling as before, so a machine whose interrupt routing does not work only loses
@@ -206,6 +207,8 @@ the saving, not input.
    [GRAPHICS.md](GRAPHICS.md#gpu-composition-stage-1-2026-12-23).
 6. With blending, the driver also composes GPU layers: it maps the kernel's layer buffer (`screen` op 10),
    says so (op 7), and blends a dragged window's layer over each changed rectangle (GRAPHICS.md, stage 3).
+7. The areas of a frame go out together, with one wait for the GPU. A device that is silent for 5 s is reset and set up again,
+   then without 3D (GRAPHICS.md, stage 5).
 
 On QEMU with `-vga none -device virtio-gpu-pci`, OVMF offers only a "Blt only"
 graphics output with no framebuffer. The kernel then draws the desktop into a

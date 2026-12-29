@@ -341,6 +341,7 @@ impl Provider for Console {
         #[cfg(feature = "test-serial")]
         if let Some(what) = line.trim().strip_prefix("kselftest ") {
             if what == "iommu" { iommu_selftest(self); }
+            else if what == "gpu-stall" { serial::write_line(&format!("kselftest: gpu-stall: {}", if crate::udrv::drill_display() { "told the display driver" } else { "no display driver" })); }
             else if let Some(a) = what.strip_prefix("fault ") {
                 serial::write_line(&format!("kselftest: {}", faultinj::command(a)));
                 if a.trim() == "status" { let (u, t) = paging::ram_frames(); serial::write_line(&format!("kselftest: fault: frames {} KiB used of {} KiB", u / 1024, t / 1024)); }

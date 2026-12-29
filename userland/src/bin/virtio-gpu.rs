@@ -5,14 +5,16 @@
 //! memory BARs, some DMA memory and the desktop's RAM screen buffer. It
 //! makes one 2D resource backed directly by the screen buffer, shows it on
 //! scanout 0, and from then on copies each drawn area to the host
-//! (TRANSFER_TO_HOST_2D) and flushes it (RESOURCE_FLUSH). The control queue
-//! is polled; no interrupts. After wake from sleep it sets the device up again.
+//! (TRANSFER_TO_HOST_2D) and flushes it (RESOURCE_FLUSH). Short waits for the
+//! control queue poll it; longer ones sleep until the device's interrupt. After
+//! wake from sleep it sets the device up again.
 //!
 //! GPU composition: on a device with 3D (VIRTIO_GPU_F_VIRGL) the screen is a resource only the GPU holds
 //! (resource 2). The GPU composes it from the layers (now the screen buffer, resource 1) with virgl copy
 //! commands in a context of its own, and the scanouts show it. A self-test at start composes two layers on
 //! the GPU and reads the result back; if the device has no 3D or the test fails, the scanouts show resource 1
-//! as before.
+//! as before. What the desktop drew in one go is one frame: one command stream, waited for once. A device whose 3D side
+//! stops answering is reset and goes on without it.
 #![no_std]
 #![no_main]
 use aurora_userland::drv::{self, rd16, rd32, rd64, rd8, wr16, wr32, wr64, wr8, Damage};
@@ -128,6 +130,21 @@ const FS_TEXT: &[u8] = b"FRAG\nPROPERTY FS_COLOR0_WRITES_ALL_CBUFS 1\nDCL IN[0],
 const DRAW_FLIP_POS: bool = true;
 const DRAW_FLIP_TEX: bool = true;
 const QSIZE: u16 = 64;
+/// How long the device may take over one command.
+const LIMIT_MS: u64 = 5000;
+/// Looks at the used ring before a wait sleeps (about half a millisecond; most commands are done within it).
+const LOOKS: u32 = 16 * 1024;
+/// The most areas in one frame: their copies and blends fit one command stream.
+const AREAS: usize = 12;
+const COPY_WORDS: usize = 14;
+const BLEND_STATE_WORDS: usize = 4 + 8 + 4;
+const BLEND_WORDS: usize = 12 + 32 + 13;
+const _: () = assert!(32 + 4 * (BLEND_STATE_WORDS + AREAS * (COPY_WORDS + BLEND_WORDS)) <= queue::PAGE as usize);
+/// An area of the screen: left, top, right, bottom.
+type Area = (u32, u32, u32, u32);
+/// A layer as it is on the GPU now: x, y, width, height.
+type Layer = (i32, i32, u32, u32);
+fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 
 struct Gpu {
     common: u64, notify: u64,
@@ -174,6 +191,17 @@ struct Gpu {
     layered: bool,
     layer_pix: u32,
     layer_blends: u64,
+    /// The device's interrupt wakes this driver: a long wait sleeps instead of polling.
+    irq: bool,
+    /// The device did not answer, or not sensibly. It may still own the queue and the pages, so nothing more is sent
+    /// until it has been reset.
+    broken: bool,
+    /// Its 3D side failed once: used without it from then on.
+    flat: bool,
+    /// Test images: the device is not told of the next command, so it does not answer.
+    mute: bool,
+    /// Processor cycles spent waiting for fences, how many, and the longest.
+    waited: (u64, u64, u64),
 }
 
 fn fail(what: &str) -> i32 { Line::new().s("[fail] virtio-gpu: ").s(what).say(); 1 }
@@ -222,10 +250,10 @@ impl Gpu {
         wr32(c, 0);
         let has = rd32(c + 4);
         self.offered = has;
-        (self.virgl, self.edid) = (has & F_VIRGL != 0, has & F_EDID != 0);
+        (self.virgl, self.edid) = (has & F_VIRGL != 0 && !self.flat, has & F_EDID != 0);
         wr32(c, 1);
         if rd32(c + 4) & 1 == 0 { return Err("not a virtio 1.0 device (no VERSION_1)"); }
-        wr32(c + 8, 0); wr32(c + 0xC, has & (F_VIRGL | F_EDID));
+        wr32(c + 8, 0); wr32(c + 0xC, has & if self.virgl { F_VIRGL | F_EDID } else { F_EDID });
         wr32(c + 8, 1); wr32(c + 0xC, 1);
         self.set_status(ACK | DRIVER | FEATURES_OK);
         if self.status() & FEATURES_OK == 0 { return Err("device refused the features"); }
@@ -234,7 +262,9 @@ impl Gpu {
         if max < 2 { return Err("control queue has fewer than two descriptors"); }
         self.size = max.min(QSIZE);
         wr16(c + 0x18, self.size);
-        wr16(c + 0x1A, 0xFFFF);
+        // The kernel wired MSI-X vector 0 to this driver. A device that does not take it is polled.
+        wr16(c + 0x1A, 0);
+        self.irq = rd16(c + 0x1A) == 0;
         // One page each: descriptors, available ring, used ring.
         unsafe { core::ptr::write_bytes(self.desc as *mut u8, 0, 3 * 4096) };
         wr64(c + 0x20, self.qphys);
@@ -243,20 +273,55 @@ impl Gpu {
         let off = rd16(c + 0x1E) as u64;
         self.notify += off * mul as u64;
         wr16(c + 0x1C, 1);
-        wr16(self.avail, 1); // no interrupts: we poll the used ring
+        wr16(self.avail, 1); // no interrupts, except while `wait` sleeps
         self.next = 0; self.seen = 0; self.fence = 0;
+        // The reset above gave the queue and the pages back.
+        self.broken = false;
+        self.mute = false;
         self.set_status(ACK | DRIVER | FEATURES_OK | DRIVER_OK);
         Ok(())
     }
 
-    /// Sends the request in `req` and waits for the response in `resp`.
+    /// The device did not answer, or not sensibly: nothing more is sent to it before the next `setup`.
+    fn give_up(&mut self, what: &'static str) -> u32 {
+        self.broken = true;
+        Line::new().s("[warn] virtio-gpu: ").s(what).s(" (command ").h(rd32(self.req) as u64).s(")").say();
+        0
+    }
+
+    /// Waits until the device has returned the command. False if it did not within `LIMIT_MS`.
+    fn wait(&mut self) -> bool {
+        let t0 = uptime_ms();
+        let mut looks = 0u32;
+        while rd16(self.used + 2) == self.seen {
+            looks = looks.saturating_add(1);
+            if looks % 256 == 0 {
+                if uptime_ms().saturating_sub(t0) > LIMIT_MS { return false; }
+                if looks < LOOKS || !self.irq { yield_now(); }
+                else {
+                    // The GPU works on it: sleep until the interrupt, or the next tick if it came just before the sleep.
+                    wr16(self.avail, 0);
+                    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                    while rd16(self.used + 2) == self.seen && uptime_ms().saturating_sub(t0) <= LIMIT_MS { sleep(1); }
+                    wr16(self.avail, 1);
+                }
+            }
+            core::hint::spin_loop();
+        }
+        true
+    }
+
+    /// Sends the request in `req` and waits for the response in `resp`. 0 when the device is not to be used any more
+    /// (`broken`).
     fn cmd(&mut self, len: u32, resp_len: u32) -> u32 {
+        if self.broken { return 0; }
         if !queue::valid_lengths(len, resp_len) { exit(fail("GPU request exceeds its DMA page")); }
         // Device acceptance is not completion for 3D commands. Fence every
         // transfer/draw before touching backing memory, reusing resources or
-        // presenting a result. A 2D transfer feeding 3D also needs completion.
-        let fenced = matches!(rd32(self.req), TRANSFER_TO_HOST_3D | TRANSFER_FROM_HOST_3D | SUBMIT_3D)
-            || self.gpu && rd32(self.req) == TRANSFER_TO_HOST_2D;
+        // presenting a result. A 2D transfer has read its memory when it is
+        // answered, and the device takes commands in order, so the draw after it
+        // sees the pixels without a fence of its own.
+        let fenced = matches!(rd32(self.req), TRANSFER_TO_HOST_3D | TRANSFER_FROM_HOST_3D | SUBMIT_3D);
         let expected = if fenced {
             self.fence = self.fence.checked_add(1).unwrap_or_else(|| exit(fail("GPU fence space exhausted")));
             wr32(self.req + 4, queue::FENCE);
@@ -274,18 +339,12 @@ impl Gpu {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         wr16(self.avail + 2, self.next);
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        wr16(self.notify, 0);
-        let t0 = uptime_ms();
-        let mut spins = 0u32;
-        while rd16(self.used + 2) == self.seen {
-            spins += 1;
-            if spins % 256 == 0 { yield_now(); }
-            if uptime_ms().saturating_sub(t0) > 2000 {
-                // Do not let any caller reuse a descriptor/page still owned
-                // by the device. Exit; the kernel's driver recovery owns reset.
-                exit(fail("GPU control queue timed out"));
-            }
-            core::hint::spin_loop();
+        if !self.mute { wr16(self.notify, 0); }
+        let t0 = tsc();
+        if !self.wait() { return self.give_up("the device did not answer in time"); }
+        if fenced {
+            let t = tsc().wrapping_sub(t0);
+            self.waited = (self.waited.0 + t, self.waited.1 + 1, self.waited.2.max(t));
         }
         // Observe the DMA writes after the used index, then validate the
         // chain ID, length and response before consuming any GPU payload.
@@ -293,11 +352,11 @@ impl Gpu {
         let at = self.used + 4 + 8 * (self.seen % self.size) as u64;
         let written = rd32(at + 4);
         if !queue::valid_used(self.seen, rd16(self.used + 2), rd32(at), written, resp_len) {
-            exit(fail("malformed GPU used-ring completion"));
+            return self.give_up("malformed used-ring completion");
         }
         let ty = rd32(self.resp);
         if !queue::valid_response(ty, written, resp_len, rd32(self.resp + 4), rd64(self.resp + 8), expected) {
-            exit(fail("malformed GPU response or incorrect completion fence"));
+            return self.give_up("malformed response or incorrect completion fence");
         }
         self.seen = self.seen.wrapping_add(1);
         ty
@@ -513,24 +572,50 @@ impl Gpu {
     }
 
     /// Copies one area of the screen buffer to the host and shows it.
-    fn update(&mut self, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
+    fn update(&mut self, x0: u32, y0: u32, x1: u32, y1: u32) -> bool { self.frame(&mut [(x0, y0, x1, y1)]) }
+
+    /// Copies areas of the screen buffer to the host and shows them, as one frame (at most `AREAS`): the GPU composes
+    /// all of them from one command stream, and is waited for once.
+    fn frame(&mut self, areas: &mut [Area]) -> bool {
         // Up to the stride: an extended output shows the part right of the primary one.
-        let (x1, y1) = (x1.min(self.stride), y1.min(self.h));
-        if x0 >= x1 || y0 >= y1 { return true; }
-        let (w, h) = (x1 - x0, y1 - y0);
-        self.hdr(TRANSFER_TO_HOST_2D);
-        self.rect(24, x0, y0, w, h);
-        wr64(self.req + 40, (y0 as u64 * self.stride as u64 + x0 as u64) * 4);
-        self.put(48, RESOURCE);
-        if self.cmd(56, 24) != OK_NODATA { return false; }
-        // The GPU composes the changed area of the screen from its layers.
-        if self.gpu {
-            if !self.submit(&[copy_region(COMPOSED, self.h, x0, y0, RESOURCE, self.h, x0, y0, w, h)]) { return false; }
-            self.composed += 1;
-            if self.layered && !self.compose_layer(x0, y0, x1, y1) { return false; }
+        for a in areas.iter_mut() { *a = (a.0, a.1, a.2.min(self.stride), a.3.min(self.h)); }
+        let shown = |a: &Area| a.0 < a.2 && a.1 < a.3;
+        let mut all: Option<Area> = None;
+        for &(x0, y0, x1, y1) in areas.iter().filter(|a| shown(a)) {
+            self.hdr(TRANSFER_TO_HOST_2D);
+            self.rect(24, x0, y0, x1 - x0, y1 - y0);
+            wr64(self.req + 40, (y0 as u64 * self.stride as u64 + x0 as u64) * 4);
+            self.put(48, RESOURCE);
+            if self.cmd(56, 24) != OK_NODATA { return false; }
+            all = Some(all.map_or((x0, y0, x1, y1), |b| (b.0.min(x0), b.1.min(y0), b.2.max(x1), b.3.max(y1))));
         }
+        let Some(all) = all else { return true };
+        // The GPU composes the changed areas of the screen from its layers.
+        if self.gpu {
+            let layer = if self.layered { match self.layer_there() { Ok(l) => l, Err(()) => return false } } else { None };
+            self.cs_begin();
+            for &(x0, y0, x1, y1) in areas.iter().filter(|a| shown(a)) {
+                for v in copy_region(COMPOSED, self.h, x0, y0, RESOURCE, self.h, x0, y0, x1 - x0, y1 - y0) { self.w(v); }
+                self.composed += 1;
+            }
+            let blended = layer.is_some_and(|l| self.compose_layer(l, areas));
+            if !self.cs_end() { return false; }
+            if blended {
+                self.layer_blends += 1;
+                if let (1, Some((lx, ly, lw, lh))) = (self.layer_blends, layer) {
+                    Line::new().s("[ ok ] virtio-gpu: first GPU layer blended: ").u(lw as u64).s("x").u(lh as u64).s(" at ").i(lx as i64).s(",").i(ly as i64).s(" over the composed screen").say();
+                }
+            }
+            // Its host shows the whole texture: once, whatever the number of areas.
+            return self.flush(all);
+        }
+        for &a in areas.iter().filter(|a| shown(a)) { if !self.flush(a) { return false; } }
+        true
+    }
+
+    fn flush(&mut self, (x0, y0, x1, y1): Area) -> bool {
         self.hdr(RESOURCE_FLUSH);
-        self.rect(24, x0, y0, w, h); self.put(40, self.shown());
+        self.rect(24, x0, y0, x1 - x0, y1 - y0); self.put(40, self.shown());
         self.cmd(48, 24) == OK_NODATA
     }
 
@@ -655,6 +740,21 @@ impl Gpu {
     /// `surf` (`dw`x`dh`) at (`dx`, `dy`): premultiplied alpha, "over". Screen coordinates, row 0 at the top.
     #[allow(clippy::too_many_arguments)]
     fn blend_layer(&mut self, surf: u32, dw: u32, dh: u32, dx: u32, dy: u32, view: u32, sw: u32, sh: u32, sx: u32, sy: u32, w: u32, h: u32) -> bool {
+        self.cs_begin();
+        self.blend_onto(surf, dw, dh, view);
+        self.blend_quad((dw, dh), (dx, dy), (sw, sh), (sx, sy), (w, h));
+        self.cs_end()
+    }
+    /// The blends that follow in this command stream: over `surf` (`dw`x`dh`), from sampler view `view`.
+    fn blend_onto(&mut self, surf: u32, dw: u32, dh: u32, view: u32) {
+        let (fdw, fdh) = (dw as f32, dh as f32);
+        self.op(CCMD_SET_FRAMEBUFFER_STATE, 0, 3); self.w(1); self.w(0); self.w(surf);
+        self.op(CCMD_SET_VIEWPORT_STATE, 0, 7); self.w(0);
+        self.wf(fdw / 2.0); self.wf(fdh / 2.0); self.wf(0.5); self.wf(fdw / 2.0); self.wf(fdh / 2.0); self.wf(0.5);
+        self.op(CCMD_SET_SAMPLER_VIEWS, 0, 3); self.w(SHADER_FRAGMENT); self.w(0); self.w(view);
+    }
+    /// One blend: `w`x`h` pixels of the layer (`sw`x`sh`) from (`sx`, `sy`) onto (`dx`, `dy`) of the target (`dw`x`dh`).
+    fn blend_quad(&mut self, (dw, dh): (u32, u32), (dx, dy): (u32, u32), (sw, sh): (u32, u32), (sx, sy): (u32, u32), (w, h): (u32, u32)) {
         let (fdw, fdh, fsw, fsh) = (dw as f32, dh as f32, sw as f32, sh as f32);
         let x = [2.0 * dx as f32 / fdw - 1.0, 2.0 * (dx + w) as f32 / fdw - 1.0];
         let mut y = [2.0 * dy as f32 / fdh - 1.0, 2.0 * (dy + h) as f32 / fdh - 1.0];
@@ -662,11 +762,6 @@ impl Gpu {
         let mut t = [sy as f32 / fsh, (sy + h) as f32 / fsh];
         if DRAW_FLIP_POS { y = [-y[0], -y[1]]; }
         if DRAW_FLIP_TEX { t = [1.0 - t[0], 1.0 - t[1]]; }
-        self.cs_begin();
-        self.op(CCMD_SET_FRAMEBUFFER_STATE, 0, 3); self.w(1); self.w(0); self.w(surf);
-        self.op(CCMD_SET_VIEWPORT_STATE, 0, 7); self.w(0);
-        self.wf(fdw / 2.0); self.wf(fdh / 2.0); self.wf(0.5); self.wf(fdw / 2.0); self.wf(fdh / 2.0); self.wf(0.5);
-        self.op(CCMD_SET_SAMPLER_VIEWS, 0, 3); self.w(SHADER_FRAGMENT); self.w(0); self.w(view);
         // The quad, as a triangle strip: top left, bottom left, top right, bottom right.
         self.op(CCMD_RESOURCE_INLINE_WRITE, 0, 11 + 32);
         self.w(VBUF); self.w(0); self.w(0); self.w(0); self.w(0); self.w(0); self.w(0); self.w(0); self.w(128); self.w(1); self.w(1);
@@ -677,7 +772,6 @@ impl Gpu {
         self.op(CCMD_DRAW_VBO, 0, 12);
         self.w(0); self.w(4); self.w(5); self.w(0); self.w(1); self.w(0); self.w(0); self.w(0); self.w(0); self.w(0); self.w(3);
         self.w(0);
-        self.cs_end()
     }
 
     /// Sets up GPU composition: our context, the composed screen (with the screen buffer attached as its
@@ -823,7 +917,7 @@ impl Gpu {
         self.view(V_LAYER, T_LAYER, B8G8R8A8_UNORM);
         if !self.cs_end() { return Err("the layer's surfaces were refused"); }
         self.layer_pix = 0;
-        if !drv::layers_on() { return Err("the kernel did not take GPU layers"); }
+        if !drv::layers_on(true) { return Err("the kernel did not take GPU layers"); }
         Ok(())
     }
 
@@ -842,30 +936,37 @@ impl Gpu {
         None
     }
 
-    /// Blends the layer over the part of the composed screen that was just copied from the screen buffer.
-    fn compose_layer(&mut self, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
+    /// The layer that is up now, its pixels on the GPU. `Err` if the device did not take them.
+    fn layer_there(&mut self) -> Result<Option<Layer>, ()> {
         for _ in 0..4 {
-            let Some((g, lx, ly, lw, lh, pix)) = self.layer_hdr() else { return true };
+            let Some((g, x, y, w, h, pix)) = self.layer_hdr() else { return Ok(None) };
+            if pix != self.layer_pix {
+                // New pixels: onto the GPU, then check the kernel did not write meanwhile.
+                if !self.transfer_at(TRANSFER_TO_HOST_3D, T_LAYER, w, h, 0) { return Err(()); }
+                if self.layer_hdr().map(|h| h.0) != Some(g) { continue; }
+                self.layer_pix = pix;
+            }
+            return Ok(Some((x, y, w, h)));
+        }
+        // The kernel keeps writing: what it wrote last comes with its damage.
+        Ok(None)
+    }
+
+    /// Blends the layer over the areas of the composed screen copied before in this command stream. False if it touches
+    /// none of them.
+    fn compose_layer(&mut self, (lx, ly, lw, lh): Layer, areas: &[Area]) -> bool {
+        let mut any = false;
+        for &(x0, y0, x1, y1) in areas {
             let ix0 = (x0 as i32).max(lx).max(0);
             let iy0 = (y0 as i32).max(ly).max(0);
             let ix1 = (x1 as i32).min(lx + lw as i32).min(self.w as i32);
             let iy1 = (y1 as i32).min(ly + lh as i32).min(self.h as i32);
-            if ix0 >= ix1 || iy0 >= iy1 { return true; }
-            if pix != self.layer_pix {
-                // New pixels: onto the GPU, then check the kernel did not write meanwhile.
-                if !self.transfer_at(TRANSFER_TO_HOST_3D, T_LAYER, lw, lh, 0) { return false; }
-                if self.layer_hdr().map(|h| h.0) != Some(g) { continue; }
-                self.layer_pix = pix;
-            }
-            let (ix0, iy0, iw, ih) = (ix0 as u32, iy0 as u32, (ix1 - ix0) as u32, (iy1 - iy0) as u32);
-            if !self.blend_layer(S_COMPOSED, self.stride, self.h, ix0, iy0, V_LAYER, self.w, self.h, (ix0 as i32 - lx) as u32, (iy0 as i32 - ly) as u32, iw, ih) { return false; }
-            self.layer_blends += 1;
-            if self.layer_blends == 1 {
-                Line::new().s("[ ok ] virtio-gpu: first GPU layer blended: ").u(lw as u64).s("x").u(lh as u64).s(" at ").i(lx as i64).s(",").i(ly as i64).s(" over the composed screen").say();
-            }
-            return true;
+            if ix0 >= ix1 || iy0 >= iy1 { continue; }
+            if !any { self.blend_onto(S_COMPOSED, self.stride, self.h, V_LAYER); }
+            any = true;
+            self.blend_quad((self.stride, self.h), (ix0 as u32, iy0 as u32), (self.w, self.h), ((ix0 - lx) as u32, (iy0 - ly) as u32), ((ix1 - ix0) as u32, (iy1 - iy0) as u32));
         }
-        true
+        any
     }
 }
 
@@ -879,7 +980,11 @@ fn copy_region(dst: u32, dst_h: u32, dx: u32, dy: u32, src: u32, src_h: u32, sx:
     [VIRGL_CCMD_RESOURCE_COPY_REGION | 13 << 16, dst, 0, dx, dy, 0, src, 0, sx, sy, 0, w, h, 1]
 }
 
-fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'static str> {
+/// Why the device is set up.
+#[derive(Clone, Copy, PartialEq)]
+enum Why { First, Wake, Failed }
+
+fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, why: Why) -> Result<(), &'static str> {
     g.notify = notify0;
     let t0 = uptime_ms();
     g.gpu = false;
@@ -892,6 +997,8 @@ fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'st
     // GPU composition where the device has 3D; the scanouts then show the composed screen.
     let composed = match g.compose_setup() {
         Ok(ms) => { g.scanout_again()?; Some(ms) }
+        // (A device that stopped answering is set up again without its 3D side.)
+        Err(_) if g.broken => return Err("the device stopped answering"),
         Err(e) => { if g.virgl { Line::new().s("[warn] virtio-gpu: no GPU composition (").s(e).s("); the screen buffer is shown directly").say(); } None }
     };
     let mut info = g.displays();
@@ -907,6 +1014,8 @@ fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'st
         if g.dark & (1 << i) != 0 { g.set_output(i, false, 0, 0); }
     }
     if !g.update(0, 0, g.stride, g.h) { return Err("first frame not accepted"); }
+    // Which windows may float over the screen depends on what the device can do now.
+    if !g.layered && why != Why::First { drv::layers_on(false); }
     drv::shown();
     if mirrors > 0 {
         let mut l = Line::new();
@@ -918,7 +1027,7 @@ fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'st
     }
     let mut l = Line::new();
     l.s("[ ok ] virtio-gpu: ");
-    if !first { l.s("set up again after wake: "); }
+    l.s(match why { Why::First => "", Why::Wake => "set up again after wake: ", Why::Failed => "set up again: " });
     if g.gpu { l.s("scanout 0 shows resource 2 (").u(g.w as u64).s("x").u(g.h as u64).s(" B8G8R8X8), composed by the GPU from resource 1, the kernel screen buffer"); }
     else { l.s("scanout 0 shows resource 1 (").u(g.w as u64).s("x").u(g.h as u64).s(" B8G8R8X8) backed by the kernel screen buffer"); }
     if let Some((w, h, on)) = shown { l.s("; host display 0 ").u(w as u64).s("x").u(h as u64).s(if on { " enabled" } else { " off" }); }
@@ -931,7 +1040,7 @@ fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'st
         l.s("; set up in ").u(ms).s(" ms").say();
         Line::new().s("[ ok ] virtio-gpu: validated ").u(g.fence).s(" GPU completion fences").say();
     }
-    if first {
+    if why == Why::First {
         // Monitors connected at start-up: devd decides them as it does monitors plugged in later (they are
         // mirrored until it answers).
         for (i, d) in info.iter().enumerate().skip(1) {
@@ -943,6 +1052,19 @@ fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'st
         }
     }
     Ok(())
+}
+
+/// `bring_up`; when the device's 3D side fails, once more without it. The reset takes back the memory the device was
+/// given, so nothing of the failed attempt is used by both.
+fn start(g: &mut Gpu, notify0: u64, mul: u32, why: Why) -> Result<(), &'static str> {
+    match bring_up(g, notify0, mul, why) {
+        Err(e) if g.virgl && !g.flat => {
+            g.flat = true;
+            Line::new().s("[warn] virtio-gpu: ").s(e).s("; the device is reset and goes on without its 3D side").say();
+            bring_up(g, notify0, mul, why)
+        }
+        r => r,
+    }
 }
 
 fn main() -> i32 {
@@ -963,9 +1085,13 @@ fn main() -> i32 {
         req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, fence: 0, screen, w, h, stride, device, mirrors: 0,
         on: 0, pending: 0, modes: [(0, 0); 16], ext: 0, ext_x: [0; 16], dark: 0,
         virgl: false, edid: false, offered: 0, gpu: false, test: drv::dma(9).unwrap_or((0, 0)), composed: 0, cs: 0, blend: false,
-        glass: drv::dma(4).unwrap_or((0, 0)), layer: (0, 0), layered: false, layer_pix: 0, layer_blends: 0 };
-    if let Err(e) = bring_up(&mut g, notify, mul, true) { return fail(e); }
+        glass: drv::dma(4).unwrap_or((0, 0)), layer: (0, 0), layered: false, layer_pix: 0, layer_blends: 0,
+        irq: false, broken: false, flat: false, mute: false, waited: (0, 0, 0) };
+    let clock = (uptime_ms(), tsc());
+    if let Err(e) = start(&mut g, notify, mul, Why::First) { return fail(e); }
+    g.waited = (0, 0, 0);
     let (mut updates, mut pixels) = (0u64, 0u64);
+    let (mut frames, mut busy, mut longest) = (0u64, 0u64, 0u64);
     let mut reported = false;
     let mut next_look = 0u64;
     loop {
@@ -976,24 +1102,45 @@ fn main() -> i32 {
             g.answers();
         }
         // Rectangle by rectangle: a frame that changed a corner and the clock sends two small updates.
-        match drv::damage_next() {
-            // The kernel wakes the driver after each frame; otherwise it sleeps until the next look at the displays.
-            Damage::Nothing => sleep(next_look.saturating_sub(uptime_ms()).max(1)),
-            Damage::Reset => {
-                if let Err(e) = bring_up(&mut g, notify, mul, false) { return fail(e); }
-            }
-            Damage::Rect(x0, y0, x1, y1) => {
-                if !g.update(x0, y0, x1, y1) { return fail("update not accepted (device stopped answering)"); }
-                updates += 1;
-                pixels += (x1.saturating_sub(x0) as u64) * (y1.saturating_sub(y0) as u64);
-                if updates == 200 && !reported {
-                    reported = true;
-                    let mut l = Line::new();
-                    l.s("[ ok ] virtio-gpu: 200 screen updates sent (").u(pixels / 1000).s(" kpixels)");
-                    if g.gpu { l.s("; ").u(g.composed).s(" composed by the GPU"); }
-                    l.say();
-                }
+        let mut areas = [(0, 0, 0, 0); AREAS];
+        let mut n = 0;
+        let mut again = false;
+        while n < AREAS && !again {
+            match drv::damage_next() {
+                Damage::Nothing => break,
+                Damage::Reset => again = true,
+                Damage::Drill => { g.mute = true; Line::new().s("[ ok ] virtio-gpu: drill: the device will not hear of the next command").say(); }
+                Damage::Rect(x0, y0, x1, y1) => { areas[n] = (x0, y0, x1, y1); n += 1; }
             }
         }
+        if !again && !g.broken {
+            // The kernel wakes the driver after each frame; otherwise it sleeps until the next look at the displays.
+            if n == 0 { sleep(next_look.saturating_sub(uptime_ms()).max(1)); continue; }
+            let t0 = tsc();
+            if g.frame(&mut areas[..n]) {
+                let t = tsc().wrapping_sub(t0);
+                frames += 1; busy += t; longest = longest.max(t);
+                updates += n as u64;
+                for a in &areas[..n] { pixels += (a.2.saturating_sub(a.0) as u64) * (a.3.saturating_sub(a.1) as u64); }
+                if updates >= 200 && !reported {
+                    reported = true;
+                    // Cycles in a microsecond, from the two clocks since the start.
+                    let us = |cycles: u64| cycles / (tsc().wrapping_sub(clock.1) / ((uptime_ms() - clock.0).max(1) * 1000)).max(1);
+                    let mut l = Line::new();
+                    l.s("[ ok ] virtio-gpu: ").u(updates).s(" screen updates sent (").u(pixels / 1000).s(" kpixels)");
+                    if g.gpu { l.s("; ").u(g.composed).s(" composed by the GPU"); }
+                    l.s("; ").u(frames).s(" frame(s), ").u(us(busy / frames)).s(" us each, longest ").u(us(longest)).s(" us");
+                    if g.waited.1 > 0 { l.s("; ").u(g.waited.1).s(" wait(s) for the GPU, ").u(us(g.waited.0 / g.waited.1)).s(" us each, longest ").u(us(g.waited.2)).s(" us"); }
+                    l.say();
+                }
+                continue;
+            }
+            // Without the 3D side there is nothing left to try: the kernel starts the driver anew.
+            if !g.gpu { return fail("update not accepted (device stopped answering)"); }
+        }
+        // After wake from sleep, or because the device stopped answering: set up again. In the second case without 3D.
+        if !again && g.virgl { g.flat = true; Line::new().s("[warn] virtio-gpu: the device is reset and goes on without its 3D side").say(); }
+        else if !again { return fail("the device stopped answering"); }
+        if let Err(e) = start(&mut g, notify, mul, if again { Why::Wake } else { Why::Failed }) { return fail(e); }
     }
 }

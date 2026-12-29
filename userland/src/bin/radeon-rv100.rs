@@ -71,6 +71,8 @@ fn main() -> i32 {
             // The kernel wakes the driver after each frame.
             Damage::Nothing => sleep(500),
             Damage::Rect(x0, y0, x1, y1) => copy_rect(screen, vram, (x0, y0, x1, y1)),
+            // Its device takes no commands, so there is nothing it could fail to answer.
+            Damage::Drill => {}
             Damage::Reset => {
                 mode(regs);
                 copy_rect(screen, vram, (0, 0, W, H));
