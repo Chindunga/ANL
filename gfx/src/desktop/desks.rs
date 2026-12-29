@@ -39,7 +39,7 @@ impl Desktop {
         // What shows is over what does not, and the one that came over all.
         self.wins.sort_by_key(|w| (!w.min, Some(w.app) == taken));
         (self.keyboard_window, self.shelf_focus) = (false, None);
-        self.desk_told = Some(self.now + TOLD_MS);
+        (self.desk_told, self.typing.told) = (Some(self.now + TOLD_MS), None);
         self.sound_away(true);
         self.trace.push(format!("wm: desktop {} ({} window(s)){}", to + 1, self.wins.iter().filter(|w| !w.min).count(), taken.map(|a| format!(", with {}", a.name())).unwrap_or_default()));
         self.dirty_all();

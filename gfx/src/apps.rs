@@ -1027,7 +1027,7 @@ pub struct SettingsState { pub rows: Vec<(String, String)>, pub page: usize, pub
 /// A row of Settings > About.
 pub fn about_row_rect(w: f32, i: usize) -> Rect { Rect::new(20.0, TITLE_H + 156.0 + i as f32 * 34.0, w - 40.0, 34.0) }
 
-pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, layout: &str, admin: bool, acc: Color, pal: &Pal) {
+pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     cv.fill_rrect(0.0, 0.0, w, h, WIN_R, pal.surface2, 1.0);
     cv.stroke_rrect(0.0, 0.0, w, h, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
@@ -1042,7 +1042,7 @@ pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, layout: &str,
     if s.page == 4 { crate::sysui::accessibility(cv, f, &s.access, s.access_sel, acc, pal); return; }
     if s.page == 5 { crate::sysui::backups(cv, f, &s.backups, admin, acc, pal); return; }
     if s.page == 6 { crate::sysui::wifi(cv, f, &s.wifi, s.wifi.status.starts_with("Connected"), acc, pal); return; }
-    if s.page == crate::region::PAGE { crate::region::draw(cv, f, &s.region, layout, admin, acc, pal); return; }
+    if s.page == crate::region::PAGE { crate::region::draw(cv, f, &s.region, admin, acc, pal); return; }
     if s.page == crate::printers::PAGE { crate::printers::draw(cv, f, &s.printers, admin, acc, pal); return; }
     let top = TITLE_H + 38.0;
 

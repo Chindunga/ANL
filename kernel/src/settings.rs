@@ -2,7 +2,7 @@
 use super::*;
 use apppkg::updates::Auto;
 
-use aurora_gfx::intl::zones::{self, Zone};
+use aurora_gfx::intl::{layout::Chosen, zones::{self, Zone}};
 
 /// Local time offset from UTC in minutes, now: UTC+2 until configd, the authority for the system's settings, applies its
 /// `timezone` (see `apply_setting`); then what the clocks of that zone say (`follow_zone`).
@@ -82,7 +82,7 @@ pub(crate) fn file_check_name() -> &'static str { let d = file_check(); FILE_CHE
 pub(crate) fn program_memory() -> String { match crate::proc::set_memory() { 0 => String::from("auto"), n => format!("{n}") } }
 
 /// The settings configd keeps for the system, and the longest value.
-pub(crate) const SETTINGS: [&str; 10] = ["hostname", "locale", "timezone", "discoverable", "network-time", "time-server", "update-server", "auto-update", "file-check", "program-memory"];
+pub(crate) const SETTINGS: [&str; 11] = ["hostname", "locale", "keyboard", "timezone", "discoverable", "network-time", "time-server", "update-server", "auto-update", "file-check", "program-memory"];
 pub(crate) const VALUE_MAX: usize = 96;
 /// The least and the most MiB `program-memory` may say (as in configd).
 const PROGRAM_MEMORY_MIN: u64 = 48;
@@ -127,6 +127,16 @@ pub(crate) fn apply_setting(r: &str) {
         "locale" => match aurora_gfx::intl::find(v) {
             Some(l) if l.tag == v => { let was = rtc::locale().tag != l.tag; if was { rtc::set_locale(&l); } was }
             _ => return,
+        },
+        // (The same ones in another order: the person went to the next meanwhile.)
+        "keyboard" => match Chosen::parse(v) {
+            Some(c) => {
+                let now = crate::keyboard::chosen_layouts();
+                let other = now.list().len() != c.list().len() || !c.list().iter().all(|l| now.has(*l));
+                if other { crate::keyboard::choose_layouts(c); }
+                other
+            }
+            None => return,
         },
         "timezone" => match zones::find(v) {
             Some(z) => {

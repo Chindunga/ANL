@@ -160,7 +160,11 @@ fn tracked_centered(cv: &mut Canvas, f: &mut Fonts, face: Face, size: f32, cx: f
     f.draw(cv, face, size, cx - w * 0.5, base, s, c, a, tr);
 }
 
-pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock: &str, accent: Color, net: u8, battery: Option<(u8, bool)>) {
+/// The middle of what stands in the corner on the right, and where the signs for the keyboard end there.
+pub const STATUS_Y: f32 = 30.0;
+pub fn keys_right(w: f32, battery: bool) -> f32 { w - if battery { 96.0 } else { 54.0 } }
+
+pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock: &str, accent: Color, net: u8, battery: Option<(u8, bool)>, keys: (Option<intl::layout::Layout>, bool)) {
     cv.blit_from(bg);
     let (w, h) = (cv.w as f32, cv.h as f32);
     let cx = w * 0.5;
@@ -170,6 +174,8 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
     f.draw(cv, Face::Semibold, T_BODY, 48.0, 34.5, "AuroraOS", ON_GLASS, 0.9, 0.0);
     if let Some(b) = battery { icons::battery(cv, w - 50.0, 24.0, 22.0, 12.0, b, ON_GLASS, 0.9); }
     icons::signal(cv, w - if battery.is_some() { 84.0 } else { 42.0 }, 23.0, 14.0, net, ON_GLASS, 0.9);
+
+    crate::chrome::keys_signs(cv, f, keys_right(w, battery.is_some()), STATUS_Y, keys);
 
     let (time, date) = split_clock(clock);
     let heading = match l.mode {
@@ -243,6 +249,8 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
     let said = told(&l.msg);
     let cap: String = said.chars().take(1).flat_map(|c| c.to_uppercase()).chain(said.chars().skip(1)).collect();
     let (msg, col) = if !l.msg.is_empty() { (cap.as_str(), if l.err { mix(ROSE, WHITE, 0.25) } else { ON_GLASS }) }
+        // Nothing else says why the right password is not taken.
+        else if keys.1 && l.mode != SignInMode::Blocked && l.issued.is_none() { (tr("Caps Lock is on."), WHITE) }
         else { (help, ON_GLASS_DIM) };
     f.draw_centered(cv, Face::Regular, T_SMALL + 0.5, cx, py + ph + 28.0, msg, col, 1.0);
 

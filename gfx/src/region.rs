@@ -8,7 +8,7 @@ use crate::theme::*;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use intl::{msg, zones, Msg};
+use intl::{layout::{Chosen, Layout}, msg, zones, Msg};
 
 /// The page's number among those of Settings.
 pub const PAGE: usize = 7;
@@ -96,7 +96,11 @@ pub struct RegionState {
     /// The computer's name as it is being typed.
     pub name: Option<String>,
     pub query: String,
-    /// The zones with `query` in their names, and how far each is from UTC now, in minutes.
+    /// The person's keyboard layouts, whether the list has all layouts instead of the zones, and the key that goes to the next.
+    pub keys: Chosen,
+    pub boards: bool,
+    pub turn: String,
+    /// The zones with `query` in their names, and how far each is from UTC now, in minutes; or the layouts, and their numbers.
     pub shown: Vec<(String, i32)>,
     /// The one of `shown` the keyboard is at, and the first one that is on the page.
     pub at: usize,
@@ -110,8 +114,20 @@ pub struct RegionState {
 }
 
 impl RegionState {
-    /// Finds the zones again. The one in use is where the keyboard starts, or the first.
+    /// Finds the zones, or the layouts, again. The one in use is where the keyboard starts, or the first.
     pub fn find(&mut self) {
+        self.top = 0;
+        if self.boards {
+            let want = self.query.trim().to_lowercase();
+            // The person's own first.
+            let own = |l: &Layout| self.keys.list().iter().position(|k| k == l).unwrap_or(Chosen::MOST);
+            let mut all: Vec<Layout> = Layout::all().collect();
+            all.sort_by_key(own);
+            self.shown = all.into_iter().filter(|l| l.name().starts_with(&want) || [l.label(), l.english()].iter().any(|n| n.to_lowercase().contains(&want)))
+                .map(|l| (String::from(l.label()), l.id() as i32)).collect();
+            self.at = 0;
+            return;
+        }
         let want = self.query.trim().to_lowercase().replace(' ', "_");
         let mut all: Vec<&str> = zones::names().filter(|n| n.to_lowercase().contains(&want)).collect();
         // A distance from UTC is a zone as well, one that is in no list: the one typed, and the one in use.
@@ -121,8 +137,21 @@ impl RegionState {
         }
         self.shown = all.into_iter().filter_map(|n| zones::find(n).map(|z| (String::from(n), z.offset(self.now)))).collect();
         self.at = self.shown.iter().position(|z| z.0 == self.zone).unwrap_or(0);
-        self.top = 0;
     }
+
+    /// Whether line `i` of the list is in use, and what stands at its end.
+    pub fn line(&self, i: usize) -> (bool, String) {
+        let Some((name, n)) = self.shown.get(i) else { return (false, String::new()) };
+        if !self.boards { return (*name == self.zone, intl::tz_text(*n)); }
+        let l = Layout::from_id(*n as u8);
+        (self.keys.has(l), String::from(l.sign()))
+    }
+    /// What the list has nothing of.
+    pub fn nothing(&self) -> &'static str { if self.boards { tr("No keyboard has that in its name.") } else { tr("No time zone has that in its name.") } }
+    /// The layouts in use, as the page shows them.
+    pub fn keyboards(&self) -> String { self.keys.list().iter().map(|l| l.sign()).collect::<Vec<_>>().join("  ") }
+    /// What the list of layouts is about.
+    pub fn about_keyboards(&self) -> String { if self.turn.is_empty() { String::from(tr("Choose up to four.")) } else { tf("Choose up to four; {} goes to the next.", &[&self.turn]) } }
 
     /// One more letter to search for; false if there is no room.
     pub fn search(&mut self, c: char) -> bool {
@@ -227,11 +256,14 @@ pub(crate) fn field(cv: &mut Canvas, f: &mut Fonts, r: Rect, text: &str, hint: &
     if typing { cv.fill_rect((r.x + 15.0 + f.measure(Face::Regular, T_BODY, &t, 0.0)) as i32, (r.y + r.h * 0.5 - 8.0) as i32, 1, 16, acc, 1.0); }
 }
 
-pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, layout: &str, admin: bool, acc: Color, pal: &Pal) {
+pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, admin: bool, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     let l = locale();
-    for (r, name, value) in [(language_rect(w), Msg::LanguageFormats, l.name), (keyboard_rect(w), Msg::KeyboardLayout, layout)] {
+    let one = s.keys.list().len() == 1;
+    let keys = if one { String::from(s.keys.now().label()) } else { s.keyboards() };
+    for (r, name, value) in [(language_rect(w), Msg::LanguageFormats, l.name), (keyboard_rect(w), Msg::KeyboardLayout, keys.as_str())] {
         cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0);
+        if s.boards && name == Msg::KeyboardLayout { cv.stroke_rrect(r.x, r.y, r.w, r.h, 14.0, 1.0, acc, 0.8); }
         f.draw(cv, Face::Regular, T_BODY, r.x + 16.0, r.y + 28.0, msg(&l, name), pal.ink, 1.0, 0.0);
         f.draw_right(cv, Face::Semibold, T_BODY, r.x + r.w - 40.0, r.y + 28.0, value, pal.ink2, 1.0);
         f.draw_right(cv, Face::Regular, T_BODY, r.x + r.w - 16.0, r.y + 28.0, "\u{2192}", pal.ink3, 1.0);
@@ -280,21 +312,22 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, layout: &str, admin
 
     let r = zone_rect(w);
     cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0);
-    f.draw(cv, Face::Regular, T_BODY, r.x + 16.0, r.y + 26.0, msg(&l, Msg::TimeZone), pal.ink, 1.0, 0.0);
-    let label = f.measure(Face::Regular, T_BODY, msg(&l, Msg::TimeZone), 0.0);
-    let name = fit(f, Face::Semibold, T_BODY, &s.zone, r.w - 48.0 - label, false);
+    let head = msg(&l, if s.boards { Msg::KeyboardLayout } else { Msg::TimeZone });
+    f.draw(cv, Face::Regular, T_BODY, r.x + 16.0, r.y + 26.0, head, pal.ink, 1.0, 0.0);
+    let label = f.measure(Face::Regular, T_BODY, head, 0.0);
+    let name = fit(f, Face::Semibold, T_BODY, if s.boards { &keys } else { &s.zone }, r.w - 48.0 - label, false);
     f.draw_right(cv, Face::Semibold, T_BODY, r.x + r.w - 16.0, r.y + 26.0, &name, pal.ink2, 1.0);
-    f.draw(cv, Face::Regular, T_SMALL, r.x + 16.0, r.y + 46.0, &s.about_zone(), pal.ink3, 1.0, 0.0);
-    field(cv, f, search_rect(w), &s.query, tr("Search for a city, or UTC+2"), !s.query.is_empty(), acc, pal);
-    if s.shown.is_empty() { f.draw(cv, Face::Regular, T_BODY, right(w) + 14.0, row_rect(w, 0).y + 19.0, tr("No time zone has that in its name."), pal.ink3, 1.0, 0.0); }
-    for (slot, (i, (name, m))) in s.shown.iter().enumerate().skip(s.top).take(capacity(h)).enumerate() {
+    f.draw(cv, Face::Regular, T_SMALL, r.x + 16.0, r.y + 46.0, &if s.boards { s.about_keyboards() } else { s.about_zone() }, pal.ink3, 1.0, 0.0);
+    field(cv, f, search_rect(w), &s.query, if s.boards { tr("Search for a keyboard") } else { tr("Search for a city, or UTC+2") }, !s.query.is_empty(), acc, pal);
+    if s.shown.is_empty() { f.draw(cv, Face::Regular, T_BODY, right(w) + 14.0, row_rect(w, 0).y + 19.0, s.nothing(), pal.ink3, 1.0, 0.0); }
+    for (slot, (i, (name, _))) in s.shown.iter().enumerate().skip(s.top).take(capacity(h)).enumerate() {
         let r = row_rect(w, slot);
-        let used = *name == s.zone;
+        let (used, end) = s.line(i);
         cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, if i == s.at { mix(acc, pal.card, 0.70) } else { pal.card }, 1.0);
         if used { cv.fill_circle(r.x + 13.0, r.y + r.h * 0.5, 3.5, if i == s.at { pal.ink } else { acc }, 1.0); }
         let t = fit(f, Face::Regular, T_BODY, &name.replace('_', " "), r.w - 120.0, false);
         f.draw(cv, if used { Face::Semibold } else { Face::Regular }, T_BODY, r.x + 24.0, r.y + 18.5, &t, pal.ink, 1.0, 0.0);
-        f.draw_right(cv, Face::Regular, T_SMALL, r.x + r.w - 14.0, r.y + 18.5, &intl::tz_text(*m), pal.ink2, 1.0);
+        f.draw_right(cv, Face::Regular, T_SMALL, r.x + r.w - 14.0, r.y + 18.5, &end, pal.ink2, 1.0);
     }
     if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 14.0, &told(&s.msg), if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
 }

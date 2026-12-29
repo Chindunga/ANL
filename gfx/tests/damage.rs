@@ -104,7 +104,12 @@ fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String 
         44 => {
             // What the kernel says of the machine, and the bar's speaker.
             let some = |dice: &mut Dice| (dice.roll(4) > 0).then(|| (dice.roll(101) as u8, dice.roll(2) == 0));
-            if dice.roll(2) == 0 { d.set_machine(aurora_gfx::provider::Machine { volume: some(dice), battery: some(dice) }); return "machine".into(); }
+            if dice.roll(2) == 0 {
+                let keys = aurora_gfx::intl::layout::Chosen::parse(["us", "he,us", "de,fr,ru"][dice.roll(3) as usize]).unwrap();
+                d.set_machine(aurora_gfx::provider::Machine { volume: some(dice), battery: some(dice), keys, caps: dice.roll(3) == 0 });
+                return "machine".into();
+            }
+            if dice.roll(4) == 0 { d.handle(Event::Key(Key::NextKeyboard), p); return "next keyboard".into(); }
             let (x, y) = (1280 - 14 - 14 - 36 - 12 - 36 * dice.roll(2) as i32, 12);
             d.handle(Event::Pointer { x, y }, p); d.handle(Event::Button(true), p); d.handle(Event::Button(false), p);
             if dice.roll(2) == 0 { d.handle(Event::Wheel(dice.roll(5) as i32 - 2), p); }

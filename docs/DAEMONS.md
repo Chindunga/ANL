@@ -103,7 +103,7 @@ the port daemons itself.
    initd.
 5. **Domains with one authority**:
    - *Settings from configd* (done). configd checks `hostname` (letters, digits, dashes), `locale` (one the
-     system has) and `timezone` (`UTC`, `UTC+H`, `UTC-H:MM`, from -12:00 to +14:00, or a name such as
+     system has), `keyboard` (one to four layouts, such as `he,us`) and `timezone` (`UTC`, `UTC+H`, `UTC-H:MM`, from -12:00 to +14:00, or a name such as
      `Europe/Berlin`), `discoverable` and `network-time` (`on` or `off`), `time-server` (a name or address, with a
      port if it is not 123), `update-server` (the web address of a list of updates, or `none`), `auto-update` (what of it installs itself: `off`, `programs`, `all`), `file-check` (how often all files
      of the system disk are read through: `off`, `weekly`, `monthly`) and `program-memory` (what the programs of all

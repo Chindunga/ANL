@@ -168,6 +168,7 @@ impl Provider for Console {
     fn picture_part(&mut self, at: u32, data: &[u8], last: bool) -> Result<String, String> { self.s.picture_part(at, data, last) }
     fn backdrop(&mut self, path: &str, w: u32, h: u32) -> Result<(), String> { self.open_still(path, w, h) }
     fn set_volume(&mut self, percent: u8, muted: bool) { aush::Host::set_volume(&mut self.s.host, percent, muted); }
+    fn next_keyboard(&mut self) { crate::keyboard::next_layout(); }
     fn keep(&mut self, key: &str, value: &str) -> Result<(), String> { self.s.keep_look(key, value) }
     fn keep_windows(&mut self, list: &str) -> Result<(), String> { self.s.keep_windows(list) }
     fn config(&mut self) -> Vec<(String, String)> { Provider::config(&mut self.s) }

@@ -40,7 +40,7 @@ impl T {
         t.d.tick(t.now, &mut t.p);
         t.d.render();
         t.d.set_verify(true);
-        t.d.set_machine(Machine { volume, battery: None });
+        t.d.set_machine(Machine { volume, ..Machine::default() });
         t.draw();
         t
     }
@@ -234,7 +234,7 @@ fn the_shell_and_the_kernel_say_how_it_is() {
     t.d.shell_effects(vec![Effect::Look("volume".into(), "20 muted".into())], &mut t.p);
     t.draw();
     assert_eq!((t.bar().as_str(), t.p.writes), ("Muted", 0));
-    t.d.set_machine(Machine { volume: Some((30, false)), battery: Some((80, true)) });
+    t.d.set_machine(Machine { volume: Some((30, false)), battery: Some((80, true)), ..Machine::default() });
     t.draw();
     assert_eq!(t.bar(), "30%");
     let b = |t: &T| find(&t.d.a11y_tree(), Role::Status, "Battery").map(|n| n.value.to_string());
@@ -243,7 +243,7 @@ fn the_shell_and_the_kernel_say_how_it_is() {
     let r = chrome::bar_speaker(W, true);
     t.click(r.0 + 12.0, 12.0);
     assert_eq!(t.slider().as_deref(), Some("30%"));
-    t.d.set_machine(Machine { volume: Some((30, false)), battery: None });
+    t.d.set_machine(Machine { volume: Some((30, false)), ..Machine::default() });
     t.draw();
     assert_eq!(b(&t), None);
 }

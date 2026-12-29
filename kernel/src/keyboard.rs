@@ -1,36 +1,53 @@
 //! PS/2 keyboard: the ring-3 `ps2` driver passes raw scancodes on (`ups2`); the main loop decodes set 1.
 //!
 //! What a key means is the desktop crate's to say, for these and USB keyboards alike (`aurora_gfx::keys`). Characters come
-//! from the keyboard layout (`keyboard <layout>` in the shell; `intl::layout`). With a layout other than US the right Alt key
-//! is AltGr, and dead keys compose with the next letter (one composer for every keyboard).
+//! from the keyboard layout (`keyboard <layout>…` in the shell; `intl::layout`): a person has up to four, and the desktop's key goes
+//! to the next. With a layout other than US the right Alt key is AltGr, and dead keys compose with the next letter (one composer
+//! for every keyboard). Caps Lock is one for every keyboard too; the bar shows it.
 use aurora_gfx::{keys::{self, Press}, Key};
-use aurora_gfx::intl::layout::{self, Composer, Layout, Out};
-use core::sync::atomic::{AtomicU8, Ordering};
+use aurora_gfx::intl::layout::{self, Chosen, Composer, Layout, Out};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use crate::keyrepeat::{pace, Held, Pace};
 use crate::klock::Mutex;
 use crate::together::Boards;
 
 const SPACE: u8 = 0x2C;
-static LAYOUT: AtomicU8 = AtomicU8::new(0);
+static CHOSEN: Mutex<Chosen> = Mutex::new(Chosen::new());
+static CAPS: AtomicBool = AtomicBool::new(false);
+/// The desktop does not know yet what is chosen, or that Caps Lock went on or off.
+static UNTOLD: AtomicBool = AtomicBool::new(false);
 static COMPOSER: Mutex<Composer> = Mutex::new(Composer::new_const());
 /// A second key from one keystroke (a dead key that did not compose), handed out next.
 static PENDING: Mutex<Option<Key>> = Mutex::new(None);
 
-pub fn layout() -> Layout { Layout::from_id(LAYOUT.load(Ordering::Relaxed)) }
-pub fn set_layout(l: Layout) { LAYOUT.store(l.id(), Ordering::Relaxed); COMPOSER.lock().reset(); }
-/// True when the right Alt key is AltGr (every layout but US).
-pub fn altgr_layout() -> bool { layout() != Layout::Us }
+/// The person's layouts, the one in use first.
+pub fn chosen_layouts() -> Chosen { *CHOSEN.lock() }
+fn layout() -> Layout { chosen_layouts().now() }
+pub fn choose_layouts(c: Chosen) { *CHOSEN.lock() = c; COMPOSER.lock().reset(); UNTOLD.store(true, Ordering::Relaxed); }
+/// The next of them is in use.
+pub fn next_layout() { let mut c = chosen_layouts(); c.turn(); choose_layouts(c); }
+pub fn caps_lock() -> bool { CAPS.load(Ordering::Relaxed) }
+/// Whether the desktop is to be told of the layouts or of Caps Lock.
+pub fn take_untold() -> bool { UNTOLD.swap(false, Ordering::Relaxed) }
+
+/// What a key means as it goes down: Caps Lock is turned over, and types nothing.
+fn pressed(usage: u8, held: u8) -> Option<Key> {
+    if usage != keys::CAPS { return meaning(usage, held); }
+    CAPS.fetch_xor(true, Ordering::Relaxed);
+    UNTOLD.store(true, Ordering::Relaxed);
+    None
+}
 
 /// The key a character position types, through the layout and the dead-key composer. None: nothing yet (a dead key) or no
 /// character there.
 fn typed(usage: u8, shift: bool, altgr: bool, ctrl: bool) -> Option<Key> {
     let (lay, code) = (layout(), layout::usage_to_set1(usage));
-    let c = if usage == SPACE { ' ' } else { layout::lookup(lay, code, shift, altgr)? };
     if ctrl && !altgr {
         COMPOSER.lock().reset();
         return keys::with_ctrl(lay, usage).map(|c| Key::Ctrl(c).with_shift(shift));
     }
-    let got = COMPOSER.lock().feed(lay, c);
+    let c = if usage == SPACE { ' ' } else { layout::lookup(lay, code, shift, altgr, caps_lock())? };
+    let got = COMPOSER.lock().feed(c);
     match got {
         Out::None => None,
         Out::One(x) => Some(Key::Char(x)),
@@ -65,7 +82,7 @@ pub fn usb_report(board: u32, report: &[u8; 8], out: &mut alloc::vec::Vec<Key>) 
     for k in change.up { held.up(USB_KEY | k as u16); }
     for usage in change.down {
         // A dead key types nothing yet, so it does not repeat; neither does the key before it any more.
-        let key = meaning(usage, mods);
+        let key = pressed(usage, mods);
         held.down(USB_KEY | usage as u16, now_ms(), if key.is_some() { chosen() } else { None });
         out.extend(key);
         out.extend(take_pending());
@@ -161,7 +178,7 @@ pub fn pop_key() -> Option<Key> {
         // The keyboard repeats a held key by itself; ours do that here (`repeated`).
         if release { HELD.lock().up(id); continue; }
         if HELD.lock().key() == Some(id) { continue; }
-        let key = meaning(keys::from_set1(ext, code), modifiers());
+        let key = pressed(keys::from_set1(ext, code), modifiers());
         HELD.lock().down(id, now_ms(), if key.is_some() { chosen() } else { None });
         if key.is_some() { return key; }
     }
@@ -175,7 +192,7 @@ fn meaning(usage: u8, held: u8) -> Option<Key> {
         Press::Desk(s) => { COMPOSER.lock().reset(); Some(Key::Stroke(s)) }
         // (A dead key waits for the next character.)
         Press::Edit(k) => { COMPOSER.lock().reset(); Some(k) }
-        Press::Types => typed(usage, held & 0x22 != 0, altgr_layout() && held & 0x40 != 0, held & 0x11 != 0),
+        Press::Types => typed(usage, held & 0x22 != 0, layout().altgr() && held & 0x40 != 0, held & 0x11 != 0),
         Press::Nothing => None,
     }
 }

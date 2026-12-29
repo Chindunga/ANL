@@ -76,7 +76,7 @@ pub enum Press { Desk(Stroke), Edit(Key), /// A character: the layout says which
 pub fn press(lay: Layout, usage: u8, held: u8) -> Press {
     let on = |bits: u8| held & bits != 0;
     // With any layout but US the right Alt key is AltGr, which types. Print has no other meaning with it.
-    let (ctrl, shift, alt) = (on(0x11), on(0x22), on(if lay == Layout::Us || usage == 0x46 { 0x44 } else { 0x04 }));
+    let (ctrl, shift, alt) = (on(0x11), on(0x22), on(if !lay.altgr() || usage == 0x46 { 0x44 } else { 0x04 }));
     let mods = if ctrl { CTRL } else { 0 } | if shift { SHIFT } else { 0 } | if alt { ALT } else { 0 } | if on(0x88) { SUPER } else { 0 };
     let named = NAMED.iter().find(|n| n.2 == usage || n.2 == 0x28 && usage == 0x58).map(|n| n.0);
     if let Some(key) = named.or_else(|| letter(lay, usage)) {
@@ -102,13 +102,16 @@ pub fn press(lay: Layout, usage: u8, held: u8) -> Press {
 fn letter(lay: Layout, usage: u8) -> Option<u8> {
     let code = layout::usage_to_set1(usage);
     if code == 0 { return None; }
-    let here = if (0x1E..=0x27).contains(&usage) || matches!(usage, 0x2D | 0x2E) { Layout::Us } else { lay };
-    layout::lookup(here, code, false, false).and_then(|c| u8::try_from(c).ok()).filter(u8::is_ascii_graphic).map(sign)
+    // Without the letters a to z a key is the one it is on an English keyboard: Ctrl+C is where it is there.
+    let here = if (0x1E..=0x27).contains(&usage) || matches!(usage, 0x2D | 0x2E) || !lay.latin() { Layout::Us } else { lay };
+    layout::lookup(here, code, false, false, false).and_then(|c| u8::try_from(c).ok()).filter(u8::is_ascii_graphic).map(sign)
 }
 
 /// What a key is with Ctrl held (`Key::Ctrl`): a small letter, a digit or a sign.
 pub fn with_ctrl(lay: Layout, usage: u8) -> Option<char> { letter(lay, usage).map(|c| c.to_ascii_lowercase() as char) }
 
+/// Caps Lock. It is no press for [`press`]: whoever makes characters of keys turns it over.
+pub const CAPS: u8 = 0x39;
 /// What `press` is asked for the play key: a usage the standard keeps free, and with which some keyboards mean just that.
 pub const PLAY: u8 = 0xE8;
 
@@ -122,7 +125,7 @@ pub fn from_set1(ext: bool, code: u8) -> u8 {
         0x01 => 0x29, 0x0E => 0x2A, 0x0F => 0x2B, 0x1C => 0x28, 0x39 => 0x2C,
         0x3B..=0x44 => 0x3A + (code - 0x3B), 0x57 => 0x44, 0x58 => 0x45,
         // Print has a code of its own with Alt.
-        0x54 => 0x46,
+        0x54 => 0x46, 0x3A => CAPS, 0x73 => 0x87,
         0x37 => 0x55, 0x4A => 0x56, 0x4E => 0x57,
         0x47..=0x53 => [0x5F, 0x60, 0x61, 0, 0x5C, 0x5D, 0x5E, 0, 0x59, 0x5A, 0x5B, 0x62, 0x63][code as usize - 0x47],
         0 => 0,
@@ -148,7 +151,7 @@ const fn a(id: &'static str, about: &'static str, key: Key, keys: &'static [&'st
 const fn fixed(about: &'static str, key: Key, keys: &'static [&'static str]) -> Action { Action { id: "", about, does: Does::Key(key), keys, free: false } }
 const fn app(id: &'static str, app: App) -> Action { Action { id, about: "", does: Does::App(app), keys: &[], free: true } }
 
-pub const ACTIONS: [Action; 50] = [
+pub const ACTIONS: [Action; 51] = [
     a("find", "Find apps, files and folders", Key::ToggleFind, &["Super+Space", "Ctrl+Space"]),
     a("bar", "The menus on the bar", Key::FocusMenus, &["Super+F10"]),
     a("menu", "The menu for what is chosen, as with the right button", Key::ContextMenu, &["Shift+F10", "Menu"]),
@@ -167,6 +170,7 @@ pub const ACTIONS: [Action; 50] = [
     a("take-before", "Move to Previous Desktop", Key::Desk(To::TakeBefore), &["Super+Ctrl+Shift+Left"]),
     a("take-next", "Move to Next Desktop", Key::Desk(To::TakeNext), &["Super+Ctrl+Shift+Right"]),
     a("tasks", "Task Manager", Key::TaskManager, &["Ctrl+Shift+Esc"]),
+    a("keyboard", "Next Keyboard Layout", Key::NextKeyboard, &["Super+Shift+Space"]),
     a("notifications", "Notifications", Key::Notifications, &["Super+N"]),
     a("screenshot", "Take a screenshot", Key::Shot(Shot::Screen), &["Print", "Super+Shift+3"]),
     a("screenshot-window", "Screenshot of the Window", Key::Shot(Shot::Window), &["Alt+Print", "Super+Shift+5"]),
@@ -317,6 +321,10 @@ mod tests {
         assert_eq!(all(Layout::Fr), [Some('1'), Some('0'), Some('='), Some('q'), Some('m'), None]);
         assert_eq!(all(Layout::De), [Some('1'), Some('0'), Some('='), Some('a'), None, None]);
         assert_eq!(all(Layout::Dvorak), [Some('1'), Some('0'), Some('='), Some('a'), Some('s'), None]);
+        // Where the letters are others, the keys are those of an English keyboard.
+        for l in [Layout::He, Layout::Ar, Layout::Ru, Layout::Gr] {
+            assert_eq!((all(l), with_ctrl(l, 0x06), press(l, 0x0F, 0x08)), (all(Layout::Us), Some('c'), Press::Desk(s("Super+L"))));
+        }
     }
 
     #[test]

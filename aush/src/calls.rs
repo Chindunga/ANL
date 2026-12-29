@@ -171,7 +171,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: INFO,    name: "info",    args: "<path>",          about: "sphere, owner, size, extents, times",     alias: "stat" },
     CallDef { id: INSTALL, name: "install", args: "<package.aap> [--system]", about: "install a signed app package as a bundle (for you, or --system as admin)", alias: "" },
     CallDef { id: IPC,     name: "ipc",     args: "[trace <pid>|off]", about: "IPC: channels, queued bytes against the budget, handles moved; trace one process's IPC to the log (admin)", alias: "" },
-    CallDef { id: KEYBOARD, name: "keyboard", args: "[us|gb|de|fr|dvorak]", about: "keyboard layout (dead keys and AltGr where the layout has them)", alias: "setxkbmap" },
+    CallDef { id: KEYBOARD, name: "keyboard", args: "[<layout>...|next]", about: "keyboard layouts: up to four, and the next of them (without: the list)", alias: "setxkbmap" },
     CallDef { id: KEYS,    name: "keys",    args: "[<action|app|path> <keys|default> | default]", about: "the desktop's shortcuts, and others of your own (Super+E files)", alias: "" },
     CallDef { id: LABEL,   name: "label",   args: "<path> [<level>|-]", about: "a file's sensitivity level: public, internal, confidential, secret (admin sets)", alias: "" },
     CallDef { id: LOCALE,  name: "locale",  args: "[en-US|en-GB|de-DE|fr-FR|ar-EG|he-IL]", about: "language, number, date and time formats", alias: "" },

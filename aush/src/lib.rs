@@ -1571,28 +1571,32 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         out.push(format!("  {:<30} {}{}", n, aurora_gfx::intl::tz_text(m), then));
                     }
                 }
-                _ => out.push(String::from("usage: config [set hostname|locale|timezone|discoverable|network-time|time-server|update-server|auto-update|file-check|program-memory <value>] | zones [part of a name]")),
+                _ => out.push(String::from("usage: config [set hostname|locale|keyboard|timezone|discoverable|network-time|time-server|update-server|auto-update|file-check|program-memory <value>] | zones [part of a name]")),
             },
             KEYBOARD => match a.first().copied() {
                 None => match self.host.keyboard(None) {
                     Ok(cur) => {
+                        use aurora_gfx::intl::layout::{Chosen, Layout};
                         out.push(format!("{}keyboard: {}", style::OK, cur));
-                        for (_, id, label) in aurora_gfx::intl::layout::LAYOUTS.iter() { out.push(format!("  {} {:<7} {}", if *id == cur { "*" } else { " " }, id, label)); }
+                        let now = Chosen::parse(&cur).unwrap_or_default();
+                        for l in Layout::all() { out.push(format!("  {} {:<7} {}", if l == now.now() { "*" } else if now.has(l) { "+" } else { " " }, l.name(), l.english())); }
                     }
                     Err(e) => out.push(err(name, e)),
                 },
-                Some(n) => match aurora_gfx::intl::layout::Layout::from_name(n) {
-                    None => out.push(err(name, format!("no layout {}; `keyboard` lists them", n))),
-                    Some(_) => match self.host.keyboard(Some(n)) {
+                Some(first) => {
+                    let chosen = aurora_gfx::intl::layout::Chosen::parse(&a.join(","));
+                    let next = first == "next" && a.len() == 1;
+                    if !next && chosen.is_none() { out.push(err(name, format!("not one to four layouts: {}; `keyboard` lists them", a.join(" ")))); return; }
+                    match self.host.keyboard(Some(&chosen.map_or(String::from("next"), |c| c.text()))) {
                         Ok(now) => {
-                            self.save_pref("keyboard", &now);
+                            if !next { self.save_pref("keyboard", &now); }
                             let out = &mut r.lines;
                             out.push(format!("{}keyboard: {}", style::OK, now));
                             r.effects.push(Effect::Access(String::from("keyboard"), now));
                         }
                         Err(e) => out.push(err(name, e)),
-                    },
-                },
+                    }
+                }
             },
             VAULT if a.first() == Some(&"rotate") => {
                 if !self.need(a, 2, name, r) { return; }

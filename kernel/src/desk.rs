@@ -90,6 +90,7 @@ impl Desk {
             let r = self.screen.handle(Event::Key(k), con);
             self.bump(r);
         }
+        if keyboard::take_untold() { self.tell_machine(con, false); }
     }
 
     /// USB HID reports: keyboards' become keys, mice's join the PS/2 stream.
@@ -126,6 +127,7 @@ impl Desk {
             let r = self.screen.handle(Event::Key(k), con);
             self.bump(r);
         }
+        if keyboard::take_untold() { self.tell_machine(con, false); }
         // A key that is held types again.
         if let Some(k) = keyboard::repeated() { let r = self.screen.handle(Event::Held(k), con); self.bump(r); }
         // Coalesce motion and wheel steps; deliver button edges and the wheel at the position they happened.
@@ -198,7 +200,7 @@ impl Desk {
 
     /// Tells the screen how loud it is and what the battery has, when that is not what it knows.
     fn tell_machine(&mut self, con: &mut Console, anew: bool) {
-        let m = aurora_gfx::provider::Machine { volume: con.s.host.hw.hda.as_ref().and_then(|h| h.volume()), battery: acpisvc::battery() };
+        let m = aurora_gfx::provider::Machine { volume: con.s.host.hw.hda.as_ref().and_then(|h| h.volume()), battery: acpisvc::battery(), keys: keyboard::chosen_layouts(), caps: keyboard::caps_lock() };
         if anew || self.machine != m { self.machine = m; self.screen.set_machine(m, con); self.repaint(); }
     }
 

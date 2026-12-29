@@ -17,7 +17,7 @@ import collections, glob, os, re, sys
 # A leaf lock, and the locks that may be waited for while it is held: each for a reason, and none leads back.
 UNDER = {
     "acpisvc::SVC": ["acpi_events::SEEN"],        # an event is noted while what acpid said is taken over
-    "keyboard::HELD": ["keyboard::COMPOSER", "keyboard::PENDING"],  # a report's keys are composed one by one
+    "keyboard::HELD": ["keyboard::CHOSEN", "keyboard::COMPOSER", "keyboard::PENDING"],  # a report's keys are composed one by one
     "log::LOG": ["log::LOG_AT"],                  # the lines and their times, line for line
     "proc::AIO_INFLIGHT": ["proc::AIO"],          # a request moves back, and `call_cancel` must find it in one of them
     "runtime_pm::STATE": ["devlife::TABLE", "pci::CFG"],

@@ -15,6 +15,7 @@ pub mod system;
 pub mod stopped;
 pub mod words;
 pub mod layout;
+mod keytables;
 pub mod zones;
 
 use alloc::format;

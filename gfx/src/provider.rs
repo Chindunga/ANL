@@ -112,9 +112,10 @@ pub struct MediaInfo {
 }
 
 /// What the bar shows of the machine (`Cmd::Machine`): how loud it is, in percent, and whether the sound is off (`None`: nothing
-/// here has a volume); what its battery has, in percent, and whether that is being charged (`None`: there is none).
+/// here has a volume); what its battery has, in percent, and whether that is being charged (`None`: there is none); the keyboard
+/// layouts, the one in use first, and whether Caps Lock is on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Machine { pub volume: Option<(u8, bool)>, pub battery: Option<(u8, bool)> }
+pub struct Machine { pub volume: Option<(u8, bool)>, pub battery: Option<(u8, bool)>, pub keys: intl::layout::Chosen, pub caps: bool }
 
 /// Player buttons and keys, handed to the kernel (see `Desktop::media_requests`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,6 +413,8 @@ pub trait Provider {
     fn keep_windows(&mut self, _list: &str) -> Result<(), String> { Err(String::from("not available here")) }
     /// Sets how loud the machine is: 0 to 100 percent, and whether the sound is off.
     fn set_volume(&mut self, _percent: u8, _muted: bool) {}
+    /// The next of the keyboard layouts is in use from now on.
+    fn next_keyboard(&mut self) {}
     /// Opens a WAV, MP3 or AVI file and starts playing it.
     fn media_open(&mut self, _path: &str) -> Result<MediaInfo, String> { Err(String::from("media playback is not available here")) }
     /// Uses the current session's credentials, never an identity supplied by the UI.

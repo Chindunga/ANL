@@ -50,8 +50,11 @@ fn fonts() -> Fonts {
         include_bytes!("../../../assets/fonts/Inter-SemiBold-sub.ttf"),
         include_bytes!("../../../assets/fonts/JetBrainsMono-Regular-sub.ttf"),
     );
-    f.add_fallback(gfx::text::Script::Arabic, include_bytes!("../../../assets/fonts/NotoSansArabic-sub.ttf"));
-    f.add_fallback(gfx::text::Script::Hebrew, include_bytes!("../../../assets/fonts/NotoSansHebrew-sub.ttf"));
+    f.add_more(aurora_gfx::text::Face::Regular, include_bytes!("../../../assets/fonts/Inter-Regular-more.ttf"));
+    f.add_more(aurora_gfx::text::Face::Semibold, include_bytes!("../../../assets/fonts/Inter-SemiBold-more.ttf"));
+    f.add_more(aurora_gfx::text::Face::Mono, include_bytes!("../../../assets/fonts/JetBrainsMono-Regular-more.ttf"));
+    f.add_fallback(aurora_gfx::text::Script::Arabic, include_bytes!("../../../assets/fonts/NotoSansArabic-sub.ttf"));
+    f.add_fallback(aurora_gfx::text::Script::Hebrew, include_bytes!("../../../assets/fonts/NotoSansHebrew-sub.ttf"));
     f
 }
 
@@ -213,12 +216,20 @@ fn region(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     show(d, None, "new y", "region-search");
     show(d, Some(at(page::name_rect(r.w))), "-desk", "region-name");
     show(d, Some(at(page::part_rect(r.w, 1))), "3", "region-clock");
+    d.set_machine(aurora_gfx::provider::Machine { volume: Some((60, false)), keys: aurora_gfx::intl::layout::Chosen::parse("he,us,ch-fr").unwrap(), caps: true, ..Default::default() });
+    show(d, Some(at(page::keyboard_rect(r.w))), "", "region-keyboards");
+    show(d, Some(at(page::keyboard_rect(r.w))), "", "region-zones");
     for tag in ["ar", "de"] {
         let l = aurora_gfx::intl::find(tag).unwrap();
         d.locale = l;
         aurora_gfx::theme::set_locale(&l);
         show(d, Some(at(aurora_gfx::sysui::settings_tab(r.w, page::PAGE))), "", &format!("region-{tag}"));
+        show(d, Some(at(page::keyboard_rect(r.w))), "", &format!("region-keyboards-{tag}"));
     }
+    d.handle(Event::Key(Key::NextKeyboard), s);
+    d.render(); save(d.back(), "region-note");
+    d.lock("boot", s);
+    d.render(); save(d.back(), "region-lock");
 }
 
 /// The bar's menus, in English and in German, and the list of keys.

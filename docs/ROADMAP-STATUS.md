@@ -1330,8 +1330,8 @@ Status of each work item:
 - **Shaping, bidi, font fallback:** `rustybuzz` shapes the text and `unicode-bidi` orders the runs.
   - desktopd adds Noto Sans Arabic and Hebrew fallback fonts.
   - Host tests cover Hebrew right-to-left order, Arabic joining, mixed lines, mirrored brackets and a fuzz.
-- **Input methods and layouts:** us, gb, de, fr and dvorak, with AltGr and dead keys. PS/2 and USB share one
-  composer. There are no input methods for CJK.
+- **Input methods and layouts:** 27 layouts, Arabic, Hebrew, Greek and Cyrillic among them, with AltGr, dead keys and Caps Lock;
+  up to four per person, with a key and a sign that go to the next (2026-12-29). PS/2 and USB share one composer. There are no input methods for CJK.
 
 Verification: host tests (`intl`, `gfx::text`, `gfx::a11y`, `aush`). The QEMU `accessibility` suite, keys only,
 over USB and over PS/2, covers:

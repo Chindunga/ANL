@@ -171,6 +171,8 @@ selected `no_std` crates used with default features off:
 | [hayro-syntax](https://crates.io/crates/hayro-syntax), and ports of hayro-interpret, hayro-font and hayro-cmap (`pdf/vendor/`) | 0.10 | Apache-2.0 OR MIT | reading PDF documents, in a process for each |
 | [zune-jpeg](https://crates.io/crates/zune-jpeg), [zune-core](https://crates.io/crates/zune-core) | 0.4 / 0.4 | MIT OR Apache-2.0 OR Zlib | JPEG decoding for Motion JPEG video |
 
+The tables of the keyboard layouts are made from the X11 keyboard data ([licences](intl/XKB-LICENSE.txt)).
+
 `scripts/run.sh` starts QEMU with `-cpu max` (override with `CPU=`), which
 gives hardware randomness, NX, SMEP, SMAP and UMIP under TCG. PINs saved by 0.6 (FNV-1a) or
 0.7 (PBKDF2) are accepted once and upgraded to Argon2id with a new file key at

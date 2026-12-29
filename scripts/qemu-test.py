@@ -2015,11 +2015,11 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     require(r"reader: About, tab, selected, 1 of 9")
     # Tab goes through what is in the window; Enter and Space press it. Ctrl+Tab is for the window's tabs.
     key("ctrl-tab", r"reader: Permissions, tab, selected, 2 of 9")
-    key("ctrl-tab", r"reader: Mode, slider, (Light|Dark), 1 of 3")
+    key("ctrl-tab", r"reader: Mode, slider, (Light|Dark), 1 of 4")
     key("right", r"theme: (dark|light)")
     key("left", r"theme: (dark|light)")
-    key("down", r"reader: Wallpaper, slider, [^\n]*2 of 3")
-    key("down", r"reader: Accent, slider, [^\n]*3 of 3")
+    key("down", r"reader: Wallpaper, slider, [^\n]*2 of 4")
+    key("down", r"reader: Accent, slider, [^\n]*3 of 4")
     key("right", r"look: [^\n]*accent (?!auto)")
     key("left", r"look: [^\n]*accent auto")
     key("ctrl-tab", r"settings: page Status")
@@ -2046,9 +2046,7 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     key("spc", r"a11y: [^\n]*reduce motion on")
     key("spc", r"a11y: [^\n]*reduce motion off")
     key("down", r"reader: Language and formats, slider, English \(UK\), 6 of 8")
-    key("down", r"reader: Keyboard layout, slider, us, 7 of 8")
-    key("right", r"keyboard: layout gb")
-    key("left", r"keyboard: layout us")
+    key("down", r"reader: Keyboard layout, slider, English \(US\), 7 of 8")
     key("down", r"reader: Key repeat, slider, normal, 8 of 8")
     key("right", r"a11y: [^\n]*key repeat fast")
     key("left", r"a11y: [^\n]*key repeat normal")
@@ -2065,6 +2063,7 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     for k in ("k", "e", "z", "b", "o", "a", "r", "d", "spc", "u", "s", "ret"):
         q.mon("sendkey " + k, q.key_delay)
     require(r"keyboard: layout us", n)
+    keyboards(q, tag, key, require)
     # Arabic: shaped, right to left, Arabic-Indic digits; the reader speaks Arabic.
     time.sleep(1); q.shot(tag + "-latin")
     q.run("locale ar-EG", r"locale: ar-EG")
@@ -2119,6 +2118,34 @@ def held_keys(q, tag, require):
     typed = hold(1200)
     if typed != 1: failures.append(f"{tag}: with repeating off a held key typed {typed} times")
     q.run("a11y repeat normal", r"a11y: [^\n]*key repeat normal")
+
+
+def keyboards(q, tag, key, require):
+    """Two layouts: Super+Shift+Space goes from one to the other, also on the sign-in screen. Hebrew letters, Ctrl's keys while
+    the letters are Hebrew, and Caps Lock."""
+    def keys(names):
+        for k in names: q.mon("sendkey " + k, q.key_delay)
+    q.run("keyboard us he", r"keyboard: layout us,he")
+    n = q.mark(); q.type("say ", enter=False)
+    key("meta_l-shift-spc", r"keyboard: he,us")
+    keys(("a", "k", "u", "o", "spc", "1", "shift-f")); time.sleep(0.5); q.shot(tag + "-hebrew-keys")
+    keys(("ret",))
+    require("cmd: [^\\n]*say \u05e9\u05dc\u05d5\u05dd 1", n)
+    # (Ctrl+C is where C is on an English keyboard.)
+    keys(("a", "ctrl-c")); key("meta_l-shift-spc", r"keyboard: us,he")
+    n = q.mark(); q.type("say ", enter=False)
+    key("caps_lock", r"keyboard: caps lock on")
+    keys(("a", "b", "1", "shift-c")); time.sleep(0.5); q.shot(tag + "-caps")
+    key("caps_lock", r"keyboard: caps lock off")
+    keys(("d", "ret")); require(r"cmd: [^\n]*say AB1cd", n)
+    # The layouts are there before anybody has signed in, and the person's come back.
+    n = q.mark(); q.run("away"); require(r"frame: [^\n]*locked=true", n)
+    key("meta_l-shift-spc", r"keyboard: he,us")
+    key("caps_lock", r"keyboard: caps lock on"); time.sleep(0.5); q.shot(tag + "-sign-in-keys")
+    key("caps_lock", r"keyboard: caps lock off")
+    signin(q)
+    require(r"keyboard: layout us,he", n)
+    q.run("keyboard", r"out: [^\n]*\* us "); q.run("keyboard us", r"keyboard: layout us\b(?!,)")
 
 
 def system_controls(q, tag, key, require):
@@ -3003,6 +3030,7 @@ def services_smoke():
             time.sleep(1)
         else: raise RuntimeError(f"the job does not follow the time zone: {m and m.group(1)}")
         # Orderly power off: initd stops its units, dependents first, then the machine turns off.
+        n = q.mark(); q.run("keyboard us gr", r"keyboard: layout us,gr"); require(r"\[ ok \] config: keyboard us,gr \(from configd\)", n)
         n = q.mark(); q.run("power off", r"asking initd \(pid " + new + r"\) to stop every service first")
         for pat in [r"initd: shutdown requested", r"initd: shutdown: stopping echod", r"initd: every unit stopped; exiting",
                     r"initd \(pid " + new + r"\) stopped every service and exited", r"power off requested \(ACPI S5\)"]:
@@ -3015,6 +3043,8 @@ def services_smoke():
         # The settings are kept across restarts of the machine too.
         require(r"configd: [1-9]\d* setting\(s\) from /etc/aura/settings", 0, 240)
         require(r"\[ ok \] config: timezone UTC-5 \(from configd\)", 0, 30)
+        # (So the sign-in screen has the keyboard that was used last.)
+        require(r"\[ ok \] config: keyboard us,gr \(from configd\)", 0, 30)
         # It waits until the time zone is known: only then is it clear what was missed.
         m = require(r"initd: weekly: missed its run of 2026-12-27 03:30; it runs soon", 0, 240)
         t = require(r"initd: \[(\d+) ms\] weekly: [^\n]*-> waiting \(next run at (\d+) ms\)", m.end(), 10)

@@ -48,6 +48,7 @@ mod region;
 mod select;
 mod shoot;
 mod sound;
+mod typing;
 mod zoom;
 
 /// Most the screen magnifier enlarges.
@@ -77,6 +78,8 @@ pub enum Key {
     Erase,
     /// Super+N: the notification centre.
     Notifications,
+    /// Super+Shift+Space: the next of the person's keyboard layouts.
+    NextKeyboard,
     /// Super+= (1), Super+- (-1), Super+0 (0): screen magnifier in, out, off.
     Zoom(i8),
     /// Shift with a key that moves: programs select text with it, everything else takes it as the key alone.
@@ -576,8 +579,7 @@ pub struct Desktop {
     pub access: Access,
     /// The language and formats the desktop uses (`locale` in the shell).
     pub locale: intl::Locale,
-    /// The keyboard layout the kernel uses, as last reported (`keyboard` in the shell).
-    pub layout: String,
+    typing: typing::Typing,
     /// What the screen reader said last (it speaks again only when this changes).
     announced: String,
     /// The windows, dialogs and the tab it said the keyboard is in, and the messages there.
@@ -668,7 +670,7 @@ impl Desktop {
             cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, zoom_unsaved: false, keys_lead: false, view_at: None, sprite, saved, saved_at: None, drag: None, layers_ok: false, lift: None, lift_seq: 0, resize: None, button: false,
             backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
             locked: None, lock_bg: None, toast: None, toast_at: 0.0, noted: 0, shelf_drawn: [false; 6], outline_drawn: None, asked_quietly: Vec::new(), own_asked: None, own_shown: String::new(), again: Default::default(), dark: false, now: 0, input_ms: 0, pressed: (0, 0, 0, 0), term_drag: None, last_input: 0, shift: false, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
-            access: Access::default(), locale: intl::find("en-GB").unwrap_or(intl::DEFAULT), layout: String::from("us"), announced: String::new(), announced_way: Vec::new(), announced_said: Vec::new(), ring: None, caption: String::new(), announced_note: String::new(), ime: None, ime_caption: String::new(),
+            access: Access::default(), locale: intl::find("en-GB").unwrap_or(intl::DEFAULT), typing: typing::Typing::default(), announced: String::new(), announced_way: Vec::new(), announced_said: Vec::new(), ring: None, caption: String::new(), announced_note: String::new(), ime: None, ime_caption: String::new(),
         };
         d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
         let home = d.home.clone();
@@ -2048,6 +2050,7 @@ impl Desktop {
         }
         if let Some(s) = &self.switcher { soon(s.2); }
         if let Some(t) = self.desk_told { soon(t); }
+        if let Some(t) = self.typing.told { soon(t); }
         if let Some(t) = self.sound_due() { soon(t); }
         for a in self.clients.iter().filter_map(|c| c.asked) { soon(a.2 + SURF_SIZE_WAIT_MS); }
         if let Some(at) = self.notes_edited { soon(at); }
@@ -2105,7 +2108,7 @@ impl Desktop {
         self.menu = None;
         self.key_list = None;
         self.placing = None;
-        self.desk_told = None;
+        (self.desk_told, self.typing.told) = (None, None);
         self.shots_forget(true, p);
         self.sheet = None;
         self.asking = None;
@@ -2239,7 +2242,7 @@ impl Desktop {
         if self.toast_tick() { r = Redraw::Full; }
         if self.unanswered_sizes() { r = Redraw::Full; }
         if self.switcher.as_ref().is_some_and(|s| now_ms >= s.2) { self.hide_switcher(); r = Redraw::Full; }
-        if self.desk_tick() | self.sound_tick(p) { r = Redraw::Full; }
+        if self.desk_tick() | self.typing_tick() | self.sound_tick(p) { r = Redraw::Full; }
         if !self.clipboard.is_empty() && now_ms >= self.clip_at.saturating_add(CLIP_TTL_MS) {
             self.clipboard.clear();
             self.trace.push(format!("clipboard: emptied ({} min old)", CLIP_TTL_MS / 60_000));
@@ -2275,6 +2278,7 @@ impl Desktop {
 
     fn lock_press(&mut self, p: &mut dyn Provider) -> Redraw {
         let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+        let sign = self.typing_sign();
         let Some(l) = self.locked.as_mut() else { return Redraw::None };
         if l.pending { return Redraw::None; }
         if l.reset_link().is_some() && (x - self.w as f32 * 0.5).abs() <= 125.0
@@ -2284,6 +2288,7 @@ impl Desktop {
         }
         let g = lock::layout(self.w as f32, self.h as f32, l.people.len(), l.sel);
         let near = |cx: f32, cy: f32, r: f32| (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r;
+        if sign.is_some_and(|r| r.contains(x, y)) { return self.turn_keyboard(p); }
         for (i, (ax, ay, r)) in g.avatars.iter().enumerate() {
             if near(*ax, *ay, r + 6.0) {
                 if i != l.sel { l.sel = i; l.reset_fields(); l.msg.clear(); l.err = false; self.trace.push(format!("lock: user {}", l.people[i].name)); }
@@ -2455,6 +2460,7 @@ impl Desktop {
         // So do the keys for the sound.
         if let Event::Key(Key::Volume(by)) = ev { return self.volume_key(by, p); }
         if ev == Event::Key(Key::Play) { return self.play_key(); }
+        if ev == Event::Key(Key::NextKeyboard) { return self.turn_keyboard(p); }
         self.led_by(matches!(ev, Event::Key(_)));
         self.keep_zoom(p);
         if self.locked.is_some() {
@@ -2751,6 +2757,7 @@ impl Desktop {
             if wifimenu::icon_rect(wf, batt).contains(x, y) { let o = self.wifi.is_none(); self.set_wifi(o, p); return Redraw::Full; }
             if inside(chrome::bar_find_pill(wf, batt)) { let o = !self.find_open; self.set_find(o, p); return Redraw::Full; }
             if self.desks_used().is_some() { if let Some(n) = chrome::bar_desk_at(wf, batt, x) { self.go_desk(n, false); return Redraw::Full; } }
+            if self.typing_sign().is_some_and(|r| r.contains(x, y)) { return self.turn_keyboard(p); }
             if let Some(t) = self.menu_under(x, y) {
                 self.open_menu(t, false, p);
                 if let Some(m) = &mut self.menu { m.held = true; }
@@ -3650,7 +3657,7 @@ impl Desktop {
             (m(HighContrast), String::new(), Some(a.contrast)),
             (m(ReduceMotion), String::new(), Some(a.reduce_motion)),
             (m(LanguageFormats), String::from(self.locale.name), None),
-            (m(KeyboardLayout), self.layout.clone(), None),
+            (m(KeyboardLayout), String::from(self.typing.keys.now().label()), None),
             (m(KeyRepeat), m([Off, Slow, Normal, Fast][a.repeat.min(3)]), None),
         ];
     }
@@ -3672,7 +3679,13 @@ impl Desktop {
             4 => { self.run_quiet(if a.reduce_motion { "a11y motion full" } else { "a11y motion reduce" }, p); Vec::new() }
             7 => { let n = a.repeat.saturating_add_signed(dir as isize).min(REPEATS.len() - 1); if n != a.repeat { self.run_quiet(&format!("a11y repeat {}", REPEATS[n]), p); } Vec::new() }
             5 => { self.next_locale(dir, p); Vec::new() }
-            _ => { self.next_layout(dir, p); Vec::new() }
+            _ => {
+                // There are many: they are chosen from the list in Region.
+                self.settings_page(crate::region::PAGE, p);
+                self.region_keyboards(true);
+                self.region_focus(controls::SEARCH, true);
+                Vec::new()
+            }
         };
         for l in lines { self.trace.push(l); }
         self.mark(App::Settings);
@@ -3683,12 +3696,6 @@ impl Desktop {
         let n = intl::LOCALES.len() as i32;
         let next = intl::LOCALES[(self.locale.index() as i32 + dir).rem_euclid(n) as usize].tag;
         self.run_quiet(&format!("locale {}", next), p);
-    }
-    fn next_layout(&mut self, dir: i32, p: &mut dyn Provider) {
-        let n = intl::layout::LAYOUTS.len() as i32;
-        let at = intl::layout::LAYOUTS.iter().position(|l| l.1 == self.layout).unwrap_or(0) as i32;
-        let next = intl::layout::LAYOUTS[(at + dir).rem_euclid(n) as usize].1;
-        self.run_quiet(&format!("keyboard {}", next), p);
     }
 
     /// Runs a shell command for a Settings control and applies its effects (its output is not shown).
@@ -3720,7 +3727,7 @@ impl Desktop {
             ("status", _) => {
                 out.push(format!("{}accessibility: {}", ok, self.access.describe()));
                 out.push(format!("  language     {} ({})", self.locale.name, self.locale.tag));
-                out.push(format!("  keyboard     {}", self.layout));
+                out.push(format!("  keyboard     {}", self.typing.keys.text()));
                 out.push(format!("  magnifier    {}x", self.zoom));
             }
             ("tree", _) => {
@@ -3781,7 +3788,7 @@ impl Desktop {
                 }
                 None => out.push(format!("locale: no locale {}", tag)),
             },
-            ("keyboard", name) => { self.layout = String::from(name); }
+            ("keyboard", t) => if let Some(c) = intl::layout::Chosen::parse(t) { self.set_typing(c, self.typing.caps); },
             _ => out.push(String::from("usage: a11y [status|tree] | a11y reader on|off | a11y text 100..200 | a11y zoom 1..4 | a11y contrast on|off | a11y motion reduce|full | a11y repeat off|slow|normal|fast")),
         }
         if key != "status" && key != "tree" {
@@ -3818,7 +3825,7 @@ impl Desktop {
                 "text" => v.parse::<u16>().is_ok_and(|t| (100..=200).contains(&t)),
                 "zoom" => v.parse::<u32>().is_ok_and(|z| (1..=ZOOM_MAX).contains(&z)),
                 "locale" => intl::find(v).is_some(),
-                "keyboard" => intl::layout::Layout::from_name(v).is_some(),
+                "keyboard" => intl::layout::Chosen::parse(v).is_some(),
                 k => look::known(k, v),
             };
             if let (true, Some(w)) = (ok, want.iter_mut().find(|w| w.0 == k)) { w.1 = String::from(v); saved += 1; }
@@ -3833,8 +3840,10 @@ impl Desktop {
                 "repeat" => String::from(REPEATS[a.repeat.min(3)]),
                 "reader" => String::from(on(a.reader)), "contrast" => String::from(on(a.contrast)),
                 "motion" => String::from(if a.reduce_motion { "reduce" } else { "full" }), "text" => format!("{}", a.text),
-                "locale" => String::from(self.locale.tag), "keyboard" => self.layout.clone(), k => self.look_now(k),
+                "locale" => String::from(self.locale.tag), "keyboard" => self.typing.keys.text(), k => self.look_now(k),
             };
+            // (Written by hand, it may leave out what goes with it.)
+            let v = if k == "keyboard" { intl::layout::Chosen::parse(&v).map_or(v, |c| c.text()) } else { v };
             if now == v { continue; }
             match k {
                 "locale" | "keyboard" => self.run_quiet(&format!("{} {}", k, v), p),
@@ -3889,7 +3898,8 @@ impl Desktop {
             }
             // The code to write down is for the eyes: it is not said, and not logged.
             if !ls.msg.is_empty() { d = d.child(Node::new(Role::Status, crate::theme::told(&ls.msg), full).live(Live::Said)); }
-            return self.sound_told().into_iter().fold(root.child(d), |r, n| r.child(n));
+            else if self.typing.caps { d = d.child(Node::new(Role::Status, tr("Caps Lock is on."), full).live(Live::Said)); }
+            return self.typing_node().into_iter().chain(self.sound_told()).chain(self.typing_told()).fold(root.child(d), |r, n| r.child(n));
         }
         if let Some(s) = self.sheet.as_ref().filter(|_| self.prompt.is_none() && self.elevate.is_none()) {
             return root.child(s.node(wf, hf));
@@ -4024,7 +4034,7 @@ impl Desktop {
             let shown = Node::new(Role::Status, t.title.clone(), full).value(t.body.clone());
             root = root.child(labels.iter().enumerate().fold(shown, |n, (k, l)| n.child(Node::new(Role::Button, *l, centre::button_rect(r, &labels, k)))));
         }
-        self.placing_nodes().into_iter().chain(self.desk_node()).chain(self.sound_told()).chain(self.pick_nodes()).fold(root, |r, n| r.child(n))
+        self.placing_nodes().into_iter().chain(self.desk_node()).chain(self.typing_told()).chain(self.sound_told()).chain(self.pick_nodes()).fold(root, |r, n| r.child(n))
     }
 
     /// The Unicode input method. Returns the key to handle (a composed character, or `k` untouched), or None
@@ -4521,7 +4531,7 @@ impl Desktop {
             win.gen = win.gen.wrapping_add(1);
             return;
         }
-        let Desktop { wins, fonts, term, files, notes, settings, soft, player, user, admin, home, accent, layout, .. } = self;
+        let Desktop { wins, fonts, term, files, notes, settings, soft, player, user, admin, home, accent, .. } = self;
         let win = &mut wins[i];
         let (bw, bh) = (win.r.w as usize, win.r.h as usize);
         if win.body.as_ref().map(|b| (b.w, b.h)) != Some((bw, bh)) {
@@ -4536,7 +4546,7 @@ impl Desktop {
             App::Terminal => apps::terminal(cv, fonts, term, *accent),
             App::Files => apps::files(cv, fonts, files, user, *admin, home, *accent, &pal),
             App::Notes => apps::notes(cv, fonts, notes, user, *accent, &pal),
-            App::Settings => apps::settings(cv, fonts, settings, layout, *admin, *accent, &pal),
+            App::Settings => apps::settings(cv, fonts, settings, *admin, *accent, &pal),
             App::Software => sysui::software(cv, fonts, soft, *admin, *accent, &pal),
             App::Player => apps::player(cv, fonts, player, *accent),
             App::TaskManager => unreachable!("separate compositor pass"),
@@ -4612,6 +4622,7 @@ impl Desktop {
         self.bar_menus = menus;
         let (accent, find_open, admin, unread, net) = (self.accent, self.find_open, self.admin, self.centre.unread > 0, self.net);
         let (battery, volume) = (self.battery, self.sound.now);
+        let keys = (self.typing_sign().map(|_| self.typing.keys.now()), self.typing.caps);
         let (clock, user, fonts, menus) = (&self.clock, &self.user, &mut self.fonts, &self.bar_menus);
         self.comp.compose(&scene, &mut |cv: &mut Canvas| {
             if let Some(r) = outline { Self::focus_outline(cv, r, WIN_R); }
@@ -4625,7 +4636,7 @@ impl Desktop {
                 cv.fill_rrect(x - width / 2.0, sy - 31.0, width, 26.0, 6.0, BLACK, 1.0);
                 fonts.draw_centered(cv, face, 15.0, x, sy - 13.0, label, WHITE, 1.0);
             }
-            let info = BarInfo { app: &app, clock, find_open, accent, user, admin, unread, net, battery, volume, menus, desks };
+            let info = BarInfo { app: &app, clock, find_open, accent, user, admin, unread, net, battery, volume, menus, desks, keys };
             chrome::bar(cv, fonts, &info, wf);
         });
         self.trace.append(&mut self.comp.trace);
@@ -4635,7 +4646,7 @@ impl Desktop {
     /// Something is drawn over the windows (a panel, a menu, a question, a caption), besides a toast.
     fn covered(&self) -> bool {
         self.locked.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.menu.is_some() || self.label.is_some() || self.key_list.is_some() || self.placing.is_some() || self.shots.picking() || self.sheet.is_some() || self.asking.is_some()
-            || self.switcher.is_some() || self.desk_told.is_some() || self.sound_covers() || self.prompt.is_some() || self.elevate.is_some() || self.ime.is_some() || !self.ime_caption.is_empty()
+            || self.switcher.is_some() || self.desk_told.is_some() || self.typing.told.is_some() || self.sound_covers() || self.prompt.is_some() || self.elevate.is_some() || self.ime.is_some() || !self.ime_caption.is_empty()
             || (self.access.reader && !self.caption.is_empty())
     }
     /// The bar, or the shelf (its shadow, or the name over what has the keyboard there), is drawn over a window at `r`.
@@ -4840,19 +4851,21 @@ impl Desktop {
         if let Some(l) = self.locked.as_mut() {
             if l.pending { l.shown = true; }
             if self.lock_bg.is_none() { self.lock_bg = Some(self.lock_backdrop()); }
+            let keys = (self.typing_sign().map(|_| self.typing.keys.now()), self.typing.caps);
             if self.parts.is_empty() {
-                lock::render(&mut self.comp.back, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent, self.net, self.battery);
+                lock::render(&mut self.comp.back, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent, self.net, self.battery, keys);
             } else {
                 // The sign-in screen is laid out on the primary output; the extended one goes dark, so no
                 // window shows there while the screen is locked.
                 let mut prim = Canvas::new(self.w, self.h, 0);
-                lock::render(&mut prim, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent, self.net, self.battery);
+                lock::render(&mut prim, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent, self.net, self.battery, keys);
                 let cw = self.comp.back.w;
                 for y in 0..self.h {
                     self.comp.back.px[y * cw..y * cw + self.w].copy_from_slice(&prim.px[y * self.w..(y + 1) * self.w]);
                     for p in self.comp.back.px[y * cw + self.w..(y + 1) * cw].iter_mut() { *p = 0x0010_1018; }
                 }
             }
+            self.draw_typing();
             self.draw_sound();
             self.draw_toast();
             self.draw_caption();
@@ -4922,6 +4935,7 @@ impl Desktop {
         if let Some(e) = &self.elevate { if self.locked.is_none() { sysui::elevation_prompt(&mut self.comp.back, &mut self.fonts, e, self.accent, &pal); } }
         self.draw_placing();
         self.draw_desk();
+        self.draw_typing();
         self.draw_sound();
         self.draw_toast();
         self.draw_label();

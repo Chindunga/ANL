@@ -40,12 +40,28 @@ impl Desktop {
     /// Settings goes to the page: as the system is now.
     pub(super) fn open_region(&mut self, p: &mut dyn Provider) {
         let now = self.now;
-        self.settings.region = region::RegionState { asked: self.settings.region.asked.take(), net: Some((now + NAMED_MS, now + LOOK_MS)), ..Default::default() };
+        self.settings.region = region::RegionState { asked: self.settings.region.asked.take(), net: Some((now + NAMED_MS, now + LOOK_MS)), keys: self.typing.keys, turn: self.key_for("keyboard"), ..Default::default() };
         self.refresh_region(p);
-        // The zone in use with some of its neighbours before it.
+        self.region_middle();
+    }
+
+    /// The one in use is shown with some of its neighbours before it.
+    fn region_middle(&mut self) {
         let cap = region::capacity(self.idx(App::Settings).map_or(560.0, |i| self.wins[i].r.h));
         let s = &mut self.settings.region;
         s.top = s.at.saturating_sub(cap / 2).min(s.shown.len().saturating_sub(cap));
+    }
+
+    /// The list has the keyboard layouts from now on, or the time zones again.
+    pub(super) fn region_keyboards(&mut self, on: bool) {
+        let s = &mut self.settings.region;
+        s.boards = on;
+        s.query.clear();
+        s.msg.clear();
+        s.find();
+        self.region_middle();
+        self.trace.push(format!("region: list of {}", if on { "keyboards" } else { "time zones" }));
+        self.mark_content(App::Settings);
     }
 
     /// The zone the keyboard is at comes into the list's view.
@@ -56,7 +72,7 @@ impl Desktop {
         if s.at >= s.top + cap { s.top = s.at + 1 - cap; }
     }
 
-    fn region_focus(&mut self, id: u8, ring: bool) { if let Some(i) = self.idx(App::Settings) { self.wins[i].at = At { id: Some(id), item: 0, ring }; } }
+    pub(super) fn region_focus(&mut self, id: u8, ring: bool) { if let Some(i) = self.idx(App::Settings) { self.wins[i].at = At { id: Some(id), item: 0, ring }; } }
 
     fn region_ask(&mut self, key: &'static str, value: String, p: &mut dyn Provider) {
         let result = p.config_set(key, &value);
@@ -125,11 +141,19 @@ impl Desktop {
         true
     }
 
-    /// Makes the `i`th of the zones shown the system's.
+    /// Makes the `i`th of the zones shown the system's; or that layout one of the person's, or none of them any more.
     fn region_take(&mut self, i: usize, p: &mut dyn Provider) {
         let s = &mut self.settings.region;
-        let Some((name, _)) = s.shown.get(i).cloned() else { return };
+        let Some((name, n)) = s.shown.get(i).cloned() else { return };
         s.at = i;
+        if s.boards {
+            let l = intl::layout::Layout::from_id(n as u8);
+            let want = s.keys.with(l, !s.keys.has(l));
+            (s.ok, s.msg) = match want { Some(_) => (true, String::new()), None => (false, String::from(tr("Up to four keyboards, and one of them with the letters a to z."))) };
+            if let Some(c) = want { self.run_quiet(&format!("keyboard {}", c.text()), p); }
+            self.mark_content(App::Settings);
+            return;
+        }
         if name == s.zone { s.msg.clear(); self.mark_content(App::Settings); return; }
         self.region_ask("timezone", name, p);
     }
@@ -163,7 +187,7 @@ impl Desktop {
 
     pub(super) fn region_click(&mut self, lx: f32, ly: f32, r: Rect, p: &mut dyn Provider) {
         if region::language_rect(r.w).contains(lx, ly) { self.next_locale(1, p); }
-        else if region::keyboard_rect(r.w).contains(lx, ly) { self.next_layout(1, p); }
+        else if region::keyboard_rect(r.w).contains(lx, ly) { self.region_keyboards(!self.settings.region.boards); self.region_focus(SEARCH, true); }
         else if region::name_rect(r.w).contains(lx, ly) { self.region_focus(NAME, true); self.mark_content(App::Settings); }
         else if region::rename_rect(r.w).contains(lx, ly) { self.region_rename(p); }
         else if region::share_rect(r.w).contains(lx, ly) { let to = if self.settings.region.shared { "off" } else { "on" }; self.region_ask("discoverable", String::from(to), p); }
@@ -187,7 +211,11 @@ impl Desktop {
         match (at, k) {
             (controls::FIRST, _) | (controls::SECOND, _) => {
                 let dir = match k { Key::Left => -1, Key::Right | Key::Enter | Key::Char(' ') => 1, _ => return Redraw::None };
-                if at == controls::FIRST { self.next_locale(dir, p); } else { self.next_layout(dir, p); }
+                if at == controls::FIRST { self.next_locale(dir, p); }
+                else {
+                    self.region_keyboards(dir > 0 && !self.settings.region.boards);
+                    if self.settings.region.boards { self.region_focus(SEARCH, true); }
+                }
             }
             (NAME, Key::Char(c)) => if !s.letter(c) { return Redraw::None; },
             (NAME, Key::Backspace) => { s.name.get_or_insert_with(|| s.hostname.clone()).pop(); }
@@ -209,6 +237,7 @@ impl Desktop {
             (WHEN, _) => return Redraw::None,
             (_, Key::Char(c)) => { if !s.search(c) { return Redraw::None; } self.region_show(); self.region_focus(SEARCH, true); }
             (_, Key::Backspace | Key::Escape) if !s.query.is_empty() => { if k == Key::Escape { s.query.clear(); } else { s.query.pop(); } s.find(); self.region_show(); self.region_focus(SEARCH, true); }
+            (_, Key::Escape) if s.boards => { self.region_keyboards(false); self.region_focus(controls::SECOND, true); }
             (_, Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End) => {
                 s.at = match k { Key::Up => s.at.saturating_sub(1), Key::Down => s.at + 1, Key::PageUp => s.at.saturating_sub(cap), Key::PageDown => s.at + cap, Key::Home => 0, _ => last }.min(last);
                 self.region_show();

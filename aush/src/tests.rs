@@ -11,7 +11,15 @@ impl Host for MockHost {
     fn mem(&self) -> MemInfo { MemInfo { heap_used: 1 << 20, heap_total: 64 << 20, phys: 900 << 20 } }
     fn sys(&self) -> Vec<(String, String)> { std::vec![("kernel".into(), "test".into())] }
     fn boot_log(&self) -> Vec<String> { std::vec!["[ ok ] boot".into()] }
+    fn keyboard(&mut self, which: Option<&str>) -> Result<String, String> {
+        KEYS.with_borrow_mut(|k| {
+            match which { Some("next") => k.turn(), Some(t) => *k = Chosen::parse(t).ok_or("no layouts")?, None => {} }
+            Ok(k.text())
+        })
+    }
 }
+use aurora_gfx::intl::layout::Chosen;
+std::thread_local!(static KEYS: std::cell::RefCell<Chosen> = const { std::cell::RefCell::new(Chosen::new()) });
 
 pub(crate) fn session(user: &str) -> Session<RamDisk, MockHost> { session_with(user, 4096) }
 fn session_with(user: &str, blocks: usize) -> Session<RamDisk, MockHost> {
@@ -1627,9 +1635,14 @@ fn accessibility_and_language_calls() {
     let r = s.exec("locale de-DE");
     assert!(r.effects.iter().any(|e| matches!(e, Effect::Access(k, v) if k == "locale" && v == "de-DE")));
     assert!(text(&s.exec("locale xx-YY")).contains("no locale"));
-    // The test host has no keyboard: the call says so instead of claiming a layout.
-    assert!(text(&s.exec("keyboard de")).contains("not supported"));
-    assert!(text(&s.exec("keyboard klingon")).contains("no layout"));
+    // Up to four keyboard layouts, and one with the letters a to z among them.
+    for (line, now) in [("keyboard de", "de"), ("keyboard he", "he,us"), ("keyboard ru,de us", "ru,de,us"), ("keyboard next", "de,us,ru")] {
+        let r = s.exec(line);
+        assert!(text(&r).ends_with(&std::format!("keyboard: {now}")) && r.effects.iter().any(|e| matches!(e, Effect::Access(k, v) if k == "keyboard" && v == now)), "{line}: {}", text(&r));
+    }
+    let t = text(&s.exec("keyboard"));
+    assert!(["* de ", "+ ru ", "  fr "].iter().all(|w| t.contains(w)), "{t}");
+    for bad in ["keyboard klingon", "keyboard de de", "keyboard us de fr es it", "keyboard next de"] { assert!(text(&s.exec(bad)).contains("not one to four layouts"), "{bad}"); }
     // Choices are kept in the person's home, one line per key, the last value winning. (Locked home: kept
     // for the session only, never an error.)
     assert!(s.exec("a11y text 130").lines.is_empty());
@@ -1637,11 +1650,14 @@ fn accessibility_and_language_calls() {
     let _ = s.exec("locale de-DE");
     let _ = s.exec("a11y text 130");
     let _ = s.exec("a11y text 115");
+    // Going to the next is for now: what is kept is what was chosen.
+    let _ = s.exec("keyboard he us");
+    let _ = s.exec("keyboard next");
     let _ = s.exec("a11y contrast on");
     let _ = s.exec("a11y repeat slow");
     assert!(text(&s.exec("a11y repeat often")).contains("usage"));
     let prefs = text(&s.exec("read /home/alice/.aura-prefs"));
-    assert!(prefs.contains("text 115") && !prefs.contains("text 130") && prefs.contains("contrast on") && prefs.contains("locale de-DE"), "{}", prefs);
+    assert!(prefs.contains("text 115") && !prefs.contains("text 130") && prefs.contains("contrast on") && prefs.contains("locale de-DE") && prefs.contains("keyboard he,us"), "{}", prefs);
     assert!(text(&s.exec("a11y text 900")).contains("100 to 200"));
     let _ = s.exec("a11y zoom 3x");
     assert!(text(&s.exec("read /home/alice/.aura-prefs")).contains("zoom 3"));

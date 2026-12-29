@@ -1,5 +1,6 @@
 //! What a session asks of the machine it runs on (`aush::Host`): the kernel's answers.
 use super::*;
+use aurora_gfx::intl::layout::Chosen;
 
 /// Moves captured sound into the recording under way, and when its time is up writes the WAV file as the
 /// person who asked for it.
@@ -339,14 +340,19 @@ impl Host for Kernel {
     }
     fn power_status(&self) -> Vec<String> { power::status(self.hw.acpi.as_ref()) }
     fn power_wakes(&self, uid: u32, admin: bool) -> Vec<String> { proc::wakes_report(uid, admin) }
-    fn keyboard(&mut self, name: Option<&str>) -> Result<String, String> {
-        use aurora_gfx::intl::layout::Layout;
-        if let Some(n) = name {
-            let l = Layout::from_name(n).ok_or_else(|| format!("no layout {}", n))?;
-            keyboard::set_layout(l);
-            klog!("[ ok ] keyboard: layout {}", l.name());
+    fn keyboard(&mut self, which: Option<&str>) -> Result<String, String> {
+        match which {
+            Some("next") => keyboard::next_layout(),
+            Some(t) => {
+                let c = Chosen::parse(t).ok_or_else(|| format!("no layouts {}", t))?;
+                keyboard::choose_layouts(c);
+                klog!("[ ok ] keyboard: layout {}", c.text());
+                // configd stores it, for the sign-in screen after a restart.
+                if let Some(cd) = proc::init_service("configd") { proc::kernel_send(cd, format!("set keyboard {}", c.text()).as_bytes()); }
+            }
+            None => {}
         }
-        Ok(String::from(keyboard::layout().name()))
+        Ok(keyboard::chosen_layouts().text())
     }
     fn volume(&self) -> Option<(u8, bool)> { self.hw.hda.as_ref().and_then(|h| h.volume()) }
     fn set_volume(&mut self, percent: u8, muted: bool) { if let Some(h) = self.hw.hda.as_mut() { h.set_volume(percent, muted); } }

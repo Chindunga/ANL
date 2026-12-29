@@ -139,6 +139,7 @@ const WORDS: &[[&str; 5]] = &[
     ["Desktop 3", "Schreibtisch 3", "Bureau 3", "سطح المكتب 3", "שולחן עבודה 3"],
     ["Desktop 4", "Schreibtisch 4", "Bureau 4", "سطح المكتب 4", "שולחן עבודה 4"],
     ["Previous Desktop", "Voriger Schreibtisch", "Bureau précédent", "سطح المكتب السابق", "שולחן העבודה הקודם"],
+    ["Next Keyboard Layout", "Nächste Tastaturbelegung", "Disposition de clavier suivante", "تخطيط لوحة المفاتيح التالي", "פריסת המקלדת הבאה"],
     ["Next Desktop", "Nächster Schreibtisch", "Bureau suivant", "سطح المكتب التالي", "שולחן העבודה הבא"],
     ["Move to Previous Desktop", "Auf den vorigen Schreibtisch", "Déplacer vers le bureau précédent", "نقل إلى سطح المكتب السابق", "העברה לשולחן העבודה הקודם"],
     ["Move to Next Desktop", "Auf den nächsten Schreibtisch", "Déplacer vers le bureau suivant", "نقل إلى سطح المكتب التالي", "העברה לשולחן העבודה הבא"],

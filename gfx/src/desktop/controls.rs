@@ -253,7 +253,7 @@ impl Desktop {
                 let (k, l) = (&s.region, &self.locale);
                 let m = |x: intl::Msg| intl::msg(l, x);
                 v.push(Control::new(FIRST, Kind::Own, Node::new(Role::Slider, m(intl::Msg::LanguageFormats), region::language_rect(w)).value(l.name)));
-                v.push(Control::new(SECOND, Kind::Own, Node::new(Role::Slider, m(intl::Msg::KeyboardLayout), region::keyboard_rect(w)).value(self.layout.clone())));
+                v.push(Control::new(SECOND, Kind::Own, Node::new(Role::Button, m(intl::Msg::KeyboardLayout), region::keyboard_rect(w)).value(k.keys.list().iter().map(|l| l.label()).collect::<Vec<_>>().join(", "))));
                 v.push(Control::new(NAME, Kind::Own, Node::new(Role::TextField, m(intl::Msg::ComputerName), region::name_rect(w)).value(k.name.clone().unwrap_or_else(|| k.hostname.clone()))));
                 v.push(Control::button(THIRD, tr("Rename"), region::rename_rect(w), self.admin && k.new_name().is_some()));
                 for (id, name, r, about, on) in [(SHARE, intl::Msg::OnTheNetwork, region::share_rect(w), k.about_name(), k.shared), (CLOCK, intl::Msg::NetworkClock, region::clock_rect(w), k.about_clock(), k.net_clock)] {
@@ -264,15 +264,17 @@ impl Desktop {
                     v.push(Control::new(WHEN, Kind::Own, Node::new(Role::TextField, m(intl::Msg::DateAndTime), region::when_rect(w)).value(k.shown_time().text()).states(if can { 0 } else { DISABLED })));
                     v.push(Control::button(SET, tr("Set"), region::set_rect(w), can && k.when.is_some()));
                 }
-                v.push(Control::new(0, Kind::Said, Node::new(Role::Status, m(intl::Msg::TimeZone), region::zone_rect(w)).value(format!("{}, {}", k.zone, k.about_zone()))));
+                let (head, about) = if k.boards { (intl::Msg::KeyboardLayout, k.about_keyboards()) } else { (intl::Msg::TimeZone, format!("{}, {}", k.zone, k.about_zone())) };
+                v.push(Control::new(0, Kind::Said, Node::new(Role::Status, m(head), region::zone_rect(w)).value(about)));
                 v.push(Control::new(SEARCH, Kind::Own, Node::new(Role::TextField, tr("Search"), region::search_rect(w)).value(k.query.clone())));
                 let (n, cap) = (k.shown.len(), region::capacity(h));
-                let rows = k.shown.iter().enumerate().fold(list(m(intl::Msg::TimeZone)), |t, (j, (name, min))| {
+                let rows = k.shown.iter().enumerate().fold(list(m(head)), |t, (j, (name, _))| {
                     let place = if (k.top..k.top + cap).contains(&j) { region::row_rect(w, j - k.top) } else { below };
-                    let used = if *name == k.zone { SELECTED } else { 0 };
-                    t.child(row(name.replace('_', " "), place, j, n, false).value(intl::tz_text(*min)).states(used | if j == k.at { FOCUSED } else { 0 }))
+                    let (used, end) = k.line(j);
+                    let used = if used { SELECTED } else { 0 };
+                    t.child(row(name.replace('_', " "), place, j, n, false).value(end).states(used | if j == k.at { FOCUSED } else { 0 }))
                 });
-                v.push(Control::new(MAIN, Kind::Own, if n == 0 { rows.value(tr("No time zone has that in its name.")) } else { rows }));
+                v.push(Control::new(MAIN, Kind::Own, if n == 0 { rows.value(k.nothing()) } else { rows }));
                 if !k.msg.is_empty() { v.push(Control::message(&told(&k.msg), foot)); }
             }
             crate::printers::PAGE => {

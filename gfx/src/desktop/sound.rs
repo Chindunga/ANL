@@ -37,6 +37,7 @@ impl Desktop {
             self.sound.now = m.volume;
             self.show_sound();
         }
+        self.set_typing(m.keys, m.caps);
         if m.battery != self.battery {
             self.trace.push(match m.battery { Some((n, c)) => format!("bar: battery {}%{}", n, if c { ", charging" } else { "" }), None => String::from("bar: no battery") });
             self.battery = m.battery;
@@ -77,6 +78,7 @@ impl Desktop {
         // The panel shows it as well as a note would.
         if !self.sound.open {
             if core::mem::take(&mut self.desk_told).is_some() { self.present_rect(self.desk_panel()); }
+            if self.typing.told.is_some() { self.typing.told = Some(0); self.typing_tick(); }
             self.sound.told = Some(self.now + TOLD_MS);
             self.present_rect(self.sound_note());
         }
@@ -219,6 +221,7 @@ impl Desktop {
         let w = self.w as f32;
         let (x, y, bw, h) = chrome::bar_speaker(w, self.battery.is_some());
         let bar = bar.child(Node::new(Role::Button, tr("Volume"), Rect::new(x, y, bw, h)).value(volume::text(self.sound.now)).live(Live::Quiet));
+        let bar = self.typing_node().into_iter().fold(bar, |b, n| b.child(n));
         let Some((n, charging)) = self.battery else { return bar };
         let (x, y, bw, h) = chrome::bar_battery(w);
         let value = if charging { format!("{}%, {}", n, tr("charging")) } else { format!("{}%", n) };
@@ -244,5 +247,8 @@ impl Desktop {
     }
     pub(super) fn sound_covers(&self) -> bool { self.sound.open || self.sound.told.is_some() }
     /// The panel goes with the other panels; `all`: the note too.
-    pub(super) fn sound_away(&mut self, all: bool) { self.set_sound(false); if all { self.sound.told = None; } }
+    pub(super) fn sound_away(&mut self, all: bool) {
+        self.set_sound(false);
+        if all && self.sound.told.take().is_some() { self.present_rect(self.sound_note()); }
+    }
 }

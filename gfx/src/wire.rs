@@ -373,6 +373,7 @@ calls! {
     73 mut watch_files(shown: &str => String, counted: &[String] => Vec<String>) -> ();
     74 mut set_volume(percent: u8 => u8, muted: bool => bool) -> ();
     75 mut keep_windows(list: &str => String) -> Result<(), String>;
+    76 mut next_keyboard() -> ();
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

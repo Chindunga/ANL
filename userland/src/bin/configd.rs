@@ -35,13 +35,14 @@ entry!(main);
 fn key_ok(k: &str) -> bool { !k.is_empty() && k.len() <= 24 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') }
 
 /// The settings the system applies, with their defaults.
-const SYSTEM: [(&str, &str); 10] = [("hostname", "aurora"), ("locale", "en-GB"), ("timezone", "UTC+2"), ("discoverable", "off"), ("network-time", "off"), ("time-server", "time.cloudflare.com"), ("update-server", "none"), ("auto-update", "off"), ("file-check", "monthly"), ("program-memory", "auto")];
+const SYSTEM: [(&str, &str); 11] = [("hostname", "aurora"), ("locale", "en-GB"), ("keyboard", "us"), ("timezone", "UTC+2"), ("discoverable", "off"), ("network-time", "off"), ("time-server", "time.cloudflare.com"), ("update-server", "none"), ("auto-update", "off"), ("file-check", "monthly"), ("program-memory", "auto")];
 
 /// Is `v` a value the system can apply for `k`? Other keys take any value.
 fn value_ok(k: &str, v: &str) -> bool {
     match k {
         "hostname" => !v.is_empty() && v.len() <= 32 && !v.starts_with('-') && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
         "locale" => gfx::intl::find(v).is_some_and(|l| l.tag == v),
+        "keyboard" => gfx::intl::layout::Chosen::parse(v).is_some_and(|c| c.text() == v),
         "timezone" => gfx::intl::zones::find(v).is_some(),
         "discoverable" | "network-time" => matches!(v, "on" | "off"),
         "time-server" => netproto::ntp::server(v).is_some(),

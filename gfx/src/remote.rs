@@ -170,7 +170,7 @@ impl Wire for Key {
             FocusMenus => { w.u8(25); } ContextMenu => { w.u8(35); }
             Copy => { w.u8(26); }
             SwitchTab(b) => { w.u8(27); b.put(w); }
-            Notifications => { w.u8(28); }
+            Notifications => { w.u8(28); } NextKeyboard => { w.u8(41); }
             Place(d) => { w.u8(29); w.u8(*d as u8); }
             Display(d) => { w.u8(30); w.u8(*d as u8); }
             MoveWindow => { w.u8(31); } SizeWindow => { w.u8(32); }
@@ -192,7 +192,7 @@ impl Wire for Key {
                 let way = *[D::Up, D::Down, D::Left, D::Right, D::Home, D::End, D::PageUp, D::PageDown].get(r.u8()? as usize)?;
                 match t { 24 => Shift(way), 29 => Place(way), _ => Display(way) }
             }
-            25 => FocusMenus, 35 => ContextMenu, 26 => Copy, 27 => SwitchTab(r.get()?), 28 => Notifications, 31 => MoveWindow, 32 => SizeWindow, 33 => Rename, 34 => Erase,
+            25 => FocusMenus, 35 => ContextMenu, 26 => Copy, 27 => SwitchTab(r.get()?), 28 => Notifications, 41 => NextKeyboard, 31 => MoveWindow, 32 => SizeWindow, 33 => Rename, 34 => Erase,
             37 => { use crate::desktop::desks::To as T; Desk(match r.u8()? { 128 => T::Before, 129 => T::Next, 130 => T::TakeBefore, 131 => T::TakeNext, n if n < 128 => T::Nr(n), _ => return None }) }
             39 => Volume(r.get()?), 40 => Play,
             38 => Stroke(crate::keys::Stroke { mods: r.u8()?, key: r.u8()? }),
@@ -259,7 +259,7 @@ impl Wire for Cmd {
             Cmd::GpuLayers(on) => { w.u8(30); on.put(w); }
             Cmd::NetState(s) => { w.u8(31); w.u8(*s); }
             Cmd::SurfaceNotifyAct { id, number, quiet, text } => { w.u8(41); id.put(w); number.put(w); quiet.put(w); text.put(w); }
-            Cmd::Machine(m) => { w.u8(40); m.volume.put(w); m.battery.put(w); }
+            Cmd::Machine(m) => { w.u8(40); m.volume.put(w); m.battery.put(w); m.keys.text().put(w); m.caps.put(w); }
             Cmd::FilesChanged => { w.u8(39); }
             Cmd::SurfaceDocument { id, path } => { w.u8(42); id.put(w); path.put(w); }
             Cmd::Leaving => { w.u8(43); }
@@ -302,7 +302,7 @@ impl Wire for Cmd {
             36 => Cmd::Backdrop { size: r.get()?, why: r.get()? },
             30 => Cmd::GpuLayers(r.get()?),
             38 => Cmd::SurfacePrint { id: r.get()?, path: r.get()? },
-            31 => Cmd::NetState(r.u8()?), 40 => Cmd::Machine(crate::provider::Machine { volume: r.get()?, battery: r.get()? }), 39 => Cmd::FilesChanged,
+            31 => Cmd::NetState(r.u8()?), 40 => Cmd::Machine(crate::provider::Machine { volume: r.get()?, battery: r.get()?, keys: intl::layout::Chosen::parse(&r.get::<String>()?)?, caps: r.get()? }), 39 => Cmd::FilesChanged,
             42 => Cmd::SurfaceDocument { id: r.get()?, path: r.get()? }, 43 => Cmd::Leaving,
             _ => return None,
         })
@@ -437,7 +437,7 @@ mod tests {
         let cmds = vec![
             Cmd::Init { w: 1280, h: 800, boot_log: vec!["[ ok ] boot".into()], clock: "Tue 10:00".into() },
             Cmd::Event(Event::Key(Key::Char('é'))), Cmd::Event(Event::Key(Key::Zoom(-1))), Cmd::Event(Event::Held(Key::Volume(-1))), Cmd::Event(Event::Key(Key::Play)),
-            Cmd::Machine(crate::provider::Machine { volume: Some((60, true)), battery: Some((9, false)) }), Cmd::Machine(Default::default()), Cmd::Event(Event::Pointer { x: -3, y: 9 }),
+            Cmd::Machine(crate::provider::Machine { volume: Some((60, true)), battery: Some((9, false)), keys: intl::layout::Chosen::parse("he,us").unwrap(), caps: true }), Cmd::Machine(Default::default()), Cmd::Event(Event::Pointer { x: -3, y: 9 }),
             Cmd::Event(Event::Button(true)), Cmd::Event(Event::With { ctrl: true, shift: false }), Cmd::Event(Event::Menu), Cmd::Event(Event::Key(Key::ContextMenu)), Cmd::Event(Event::Key(Key::Shot(crate::desktop::Shot::Window))), Cmd::Event(Event::Key(Key::Desk(crate::desktop::desks::To::Nr(3)))), Cmd::Event(Event::Key(Key::Desk(crate::desktop::desks::To::TakeNext))), Cmd::Event(Event::Key(Key::Erase)), Cmd::Event(Event::Held(Key::Stroke(crate::keys::Stroke { mods: 12, key: b'E' }))), Cmd::Event(Event::Wheel(-2)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),
             Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3, chosen: (false, true) }, Cmd::Render,
             Cmd::Media { frame: Some((2, 2)), pos_ms: 9, dur_ms: 90, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },

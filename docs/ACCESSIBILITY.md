@@ -197,7 +197,7 @@ Settings > Accessibility, or `a11y` in the Terminal:
 | High contrast | on, off | White on black, a yellow accent, no blur and no shadows. Programs are told to use dark mode. |
 | Reduce motion | reduce, full | Turns animations off. |
 | Language and formats | the six locales below | The same as `locale <tag>`. |
-| Keyboard layout | us, gb, de, fr, dvorak | The same as `keyboard <layout>`. |
+| Keyboard layout | the layouts in use | Opens the list in Settings > Region. |
 | Key repeat | off, slow, normal, fast | How soon and how fast a held key types again: after 1 s, 0.5 s or 0.3 s, then every 120, 40 or 20 ms. |
 
 Each change goes through the shell, which saves it for the signed-in person in `~/.aura-prefs` (one
@@ -330,16 +330,33 @@ begins at the right edge; Left goes on in it and Right goes back. A vowel sign g
 
 ## Keyboard layouts and dead keys
 
-`intl::layout` maps set-1 scancode positions to characters for us, gb, de, fr (AZERTY) and dvorak, including
-Shift and AltGr levels. HID usages are mapped to set-1 positions, so USB and PS/2 keyboards share one table.
+There are 27 layouts: English (US, UK, Dvorak, International), German, French, Spanish (Spain, Latin America), Italian,
+Portuguese (Portugal, Brazil), Swiss (German, French), Belgian, Canadian, Swedish, Norwegian, Danish, Polish, Czech, Hungarian,
+Turkish, Greek, Russian, Ukrainian, Arabic and Hebrew. `intl::layout` maps set-1 scancode positions to characters, alone, with
+Shift and with AltGr. HID usages are mapped to set-1 positions, so USB and PS/2 keyboards share one table. The tables
+(`intl/src/keytables.rs`) are made by `scripts/gen-layouts.py` from the X11 keyboard data (`xkeyboard-config`, see `intl/XKB-LICENSE.txt`);
+with `--check` the script says whether they are what it makes.
 
-On every layout except us, the right Alt key is AltGr. Dead keys (acute, grave, circumflex, diaeresis and
-tilde) compose with the next letter. A dead key followed by a letter it does not compose with types both
-characters.
+**Several layouts.** A person can have up to four, with a layout that has the letters a to z among them, so that commands and
+passwords can be typed: `keyboard he` means `he,us`. They are chosen in Settings > Region > Keyboard layout, where typing
+finds one by its own or its English name, or with `keyboard <layout>...`. Super+Shift+Space (Help > Keyboard Shortcuts can
+change it), `keyboard next` or a click on the sign on the bar goes to the next; the desktop shows its name for a moment and
+the screen reader says it. The sign is on the sign-in screen too. The choice is kept per person. `configd` keeps the last one
+as the setting `keyboard`, so the sign-in screen has it after a restart.
 
-The kernel (`kernel/src/keyboard.rs`) runs a single composer for PS/2 and USB, and `keyboard <layout>` switches
-the layout. The QEMU suite switches to de and types `say` followed by the y, [, = and e keys. The command line
-must then read `say züé`, which checks the Y/Z swap, the ü key and the acute dead key.
+**Shortcuts** go by the letters of the layout in use. Where those are not a to z, they go by an English (US) keyboard:
+Ctrl+C is Ctrl and the C key while Hebrew is typed.
+
+**Caps Lock** makes letters capital, and Shift small ones again; digits and signs stay. The bar and the sign-in screen show
+CAPS, and the sign-in screen says "Caps Lock is on." under the field. The light on the keyboard is not switched yet.
+
+On every layout with a third level the right Alt key is AltGr. A dead key composes with the next letter; before a space it
+types its own sign, and before a letter it does not compose with, both.
+
+The kernel (`kernel/src/keyboard.rs`) runs a single composer for PS/2 and USB. Host tests: `intl` (every table, `compose`
+against Unicode's own compositions), `gfx/tests/keyboards.rs` (the signs, the list, what is kept). The QEMU suite types with
+de (`say züé`: the Y/Z swap, the ü key and the acute dead key) and he (`keyboards` in `scripts/qemu-test.py`), with Caps Lock,
+and goes to the next layout on the sign-in screen.
 
 ## Unicode input method
 

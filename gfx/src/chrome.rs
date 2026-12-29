@@ -10,6 +10,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use libm::{expf, sinf, sqrtf};
+use intl::layout::Layout;
 use udsp::{Kind, Visibility};
 
 // ---------------------------------------------------------------- wallpaper
@@ -286,7 +287,9 @@ pub struct BarInfo<'a> { pub app: &'a str, pub clock: &'a str, pub find_open: bo
     /// The menus (see `menubar::places`).
     pub menus: &'a [(usize, crate::desktop::Rect, String)],
     /// Which desktop shows, and which have windows (bits), if there is more than one.
-    pub desks: Option<(u8, u8)> }
+    pub desks: Option<(u8, u8)>,
+    /// The keyboard layout in use, if the person has more than one, and whether Caps Lock is on.
+    pub keys: (Option<Layout>, bool) }
 
 /// Hit regions on the bar (for the window manager). `battery`: whether it shows one, which moves what stands left of it.
 pub fn bar_find_pill(w: f32, battery: bool) -> (f32, f32, f32, f32) {
@@ -297,6 +300,24 @@ pub fn bar_find_pill(w: f32, battery: bool) -> (f32, f32, f32, f32) {
 fn bar_desk(w: f32, battery: bool, i: u8) -> (f32, f32, f32, f32) { (bar_find_pill(w, battery).0 - 74.0 + i as f32 * 15.0, BAR_H * 0.5 - 4.5, 11.0, 9.0) }
 /// The one at `x`.
 pub fn bar_desk_at(w: f32, battery: bool, x: f32) -> Option<u8> { (0..crate::desktop::desks::DESKS).find(|&i| { let b = bar_desk(w, battery, i); x >= b.0 - 2.0 && x < b.0 + b.2 + 2.0 }) }
+/// Where the signs for the keyboard end: left of the desktops' boxes, or of the Find button.
+pub fn bar_keys_right(w: f32, battery: bool, desks: bool) -> f32 { bar_find_pill(w, battery).0 - if desks { 84.0 } else { 10.0 } }
+/// The sign of the layout in use, which ends at `right`; that of Caps Lock is left of it, or in its place.
+pub fn keys_rect(right: f32, y: f32) -> crate::desktop::Rect { crate::desktop::Rect::new(right - 30.0, y - 8.0, 30.0, 16.0) }
+pub(crate) fn keys_signs(cv: &mut Canvas, f: &mut Fonts, right: f32, y: f32, (layout, caps): (Option<Layout>, bool)) {
+    let mut right = right;
+    if let Some(l) = layout {
+        let r = keys_rect(right, y);
+        cv.stroke_rrect(r.x, r.y, r.w, r.h, 4.5, 1.0, ON_GLASS, 0.6);
+        f.draw_centered(cv, Face::Semibold, 10.5, r.x + r.w * 0.5, y + 4.0, l.sign(), ON_GLASS, 1.0);
+        right = r.x - 6.0;
+    }
+    if caps {
+        let r = keys_rect(right, y);
+        cv.fill_rrect(r.x, r.y, r.w, r.h, 4.5, ON_GLASS, 0.92);
+        f.draw_centered(cv, Face::Semibold, 9.5, r.x + r.w * 0.5, y + 3.6, "CAPS", INK, 1.0);
+    }
+}
 /// The account avatar at the right end of the bar (click to lock the screen).
 pub fn bar_avatar(w: f32) -> (f32, f32, f32, f32) {
     (bar_status_right(w) - 22.0, 0.0, 24.0, BAR_H)
@@ -349,6 +370,7 @@ pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
             cv.fill_rrect(x, y, w, h, 2.5, c, a);
         }
     }
+    keys_signs(cv, f, bar_keys_right(w, batt, b.desks.is_some()), cy, b.keys);
     let (px, py, pw, ph) = bar_find_pill(w, batt);
     let (pa, pc) = if b.find_open { (0.30, b.accent) } else { (0.10, WHITE) };
     cv.fill_rrect(px, py, pw, ph, 11.0, pc, pa);
@@ -520,7 +542,7 @@ mod bar_tests {
         type Seen = (u8, Option<(u8, bool)>, crate::volume::Volume);
         let draw = |f: &mut Fonts, (net, battery, volume): Seen| {
             let mut cv = Canvas::new(w, BAR_H as usize, 0x506070);
-            let b = BarInfo { app: "Terminal", clock: "Thu 10:00", find_open: false, accent: WHITE, user: "alice", admin: false, desks: Some((1, 3)), unread: false, net, battery, volume, menus: &[] };
+            let b = BarInfo { app: "Terminal", clock: "Thu 10:00", find_open: false, accent: WHITE, user: "alice", admin: false, desks: Some((1, 3)), unread: false, net, battery, volume, menus: &[], keys: (None, false) };
             bar(&mut cv, f, &b, w as f32);
             cv.px
         };

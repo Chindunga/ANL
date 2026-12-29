@@ -51,6 +51,8 @@
 - In Arabic and Hebrew, names, sizes and commands within a line keep their order.
 - Programs are in the chosen language too: Text Editor, Pictures, PDF Viewer, Calculator, Archive, Clock, and the file dialog and text menus of every app made with the SDK. A running program changes when it is started again. Apps bring their texts in as many languages as they like (SDK 1.20, ABI 1.43).
 - Arabic and Hebrew show in the windows of programs, where they were boxes before. The caret, clicks and the selection are where the text is read, lines from the right begin at the right edge, and Left and Right follow them. The same in the field for a name in Files.
+- 27 keyboard layouts instead of five, Arabic, Hebrew, Greek, Russian and Ukrainian among them, which could not be typed before. Up to four can be in use: Super+Shift+Space, or a click on the sign on the bar, goes to the next, also on the sign-in screen. They are chosen in Settings > Region, or with `keyboard us he`, kept per person, and still there on the sign-in screen after a restart.
+- Caps Lock works. It did nothing in all earlier versions. The bar and the sign-in screen show when it is on.
 - Calculator writes numbers with a comma where people do, and takes both the comma and the point. Clock and Archive write times, dates and sizes as the chosen language does.
 - Clock: when a timer is over, its notification has Stop and 1 more minute. It rings for up to a minute now, until it is stopped.
 - Apps can put up to two buttons on their notifications, replace a notification and take it back (`cx.notify_with`, SDK 1.16, ABI 1.39). A press on an app's notification brings its window to the front.
