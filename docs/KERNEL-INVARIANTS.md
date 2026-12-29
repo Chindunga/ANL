@@ -560,8 +560,12 @@ stall meanwhile, because the kernel task waits for its disk by spinning.
   aperture prevents user BAR mapping. Resume must not program a relocated
   MSI-X table in a BAR already mapped to the driver.
 - Only page-aligned, page-sized memory BARs within the driver's bounded mapping
-  aperture are exposed. Rounding a sub-page BAR can grant registers owned by a
-  different device. Such BARs now need a mediated register path (not implemented).
+  aperture are exposed as they are. Rounding a sub-page BAR can grant registers
+  owned by a different device, so one is mapped with its page only when that page
+  holds nothing else: no BAR or enabled ROM of any other function, no MSI-X table
+  of the device itself, no chipset registers (`driver_guard::small_bar`). Common
+  devices need this: Intel's SATA (2 KiB) and EHCI (1 KiB) controllers, network
+  cards with 256 bytes. Otherwise the BAR is refused with a warning.
 - Startup readiness requires the driver's actual mailbox magic and ready bit (both
   mailboxes for USB), or the display owner. Known protocols have a 30 s watchdog
   during assignment. The existing restart policy still applies; synchronous USB

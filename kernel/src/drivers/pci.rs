@@ -94,6 +94,24 @@ impl Dev {
     pub fn name(&self) -> &'static str { device_name(self.vendor, self.device) }
 }
 
+/// Where the memory BARs of every function but this one begin, also those of bridges and of expansion ROMs that are on. (Their
+/// sizes would take a probe, which turns a device in use off for a moment.)
+pub fn other_bars(bdf: (u8, u8, u8)) -> Vec<u64> {
+    let mut out = Vec::new();
+    for d in scan().iter().filter(|d| (d.bus, d.dev, d.func) != bdf) {
+        let (count, rom) = match d.read(0x0C) >> 16 & 0x7F { 0 => (6, 0x30), 1 => (2, 0x38), _ => continue };
+        let mut i = 0;
+        while i < count {
+            let lo = d.read(0x10 + i * 4);
+            if lo & 1 == 0 && lo & !0xF != 0 { out.push(d.bar(i)); }
+            i += if lo & 7 == 4 { 2 } else { 1 };
+        }
+        let rom = d.read(rom);
+        if rom & 1 != 0 { out.push(u64::from(rom & !0x7FF)); }
+    }
+    out
+}
+
 pub fn scan() -> Vec<Dev> {
     let mut out = Vec::new();
     for bus in 0..=255u8 {

@@ -17,6 +17,21 @@ pub fn user_bar((base, len, mem): Bar) -> bool {
     mem && mmio_range(base, len) && base % PAGE == 0 && len % PAGE == 0 && len <= BAR_WINDOW
 }
 
+/// Interrupt controllers, HPET and what else a chipset has at fixed places: no page of these goes to a driver for a small BAR.
+const CHIPSET: core::ops::Range<u64> = 0xFEC0_0000..0xFF00_0000;
+
+/// The page with a BAR smaller than one (Intel's SATA controllers have 2 KiB, their EHCI 1 KiB, many network cards 256 bytes),
+/// if there is nothing else in it: no BAR of another function, of which `others` are the addresses, and no MSI-X table of the
+/// device itself. As BARs lie at multiples of their size, one that reaches into the page begins in it, or has all of it.
+pub fn small_bar(i: usize, bars: &[Bar; 6], holes: &[Hole], others: &[u64]) -> Option<u64> {
+    let &(base, len, mem) = bars.get(i)?;
+    if !mem || !mmio_range(base, len) || len >= PAGE || !len.is_power_of_two() || !base.is_multiple_of(len) { return None; }
+    let page = base / PAGE * PAGE;
+    let hole = |&(b, off, n): &Hole| n > 0 && bars.get(b as usize).is_some_and(|b| b.0 + off < page + PAGE && page < b.0 + off + n);
+    let free = !CHIPSET.contains(&page) && !holes.iter().any(hole) && !others.iter().any(|&b| b / PAGE * PAGE == page);
+    free.then_some(page)
+}
+
 /// Validate both MSI-X regions even when the kernel chooses MSI or polling instead.
 /// A malformed capability is not evidence that every BAR page is safe to map.
 pub fn msix_layout(bars: &[Bar; 6], table: u32, pending: u32, count: u64) -> Option<[Hole; 2]> {
@@ -92,6 +107,29 @@ mod tests {
         assert!(!user_bar((u64::MAX - PAGE + 1, PAGE, true)));
         assert!(!user_bar((MMIO_LIMIT, PAGE, true)));
         assert!(!user_bar((0x1000, PAGE, false)));
+    }
+    #[test]
+    fn a_small_bar_has_its_page_to_itself_or_is_not_mapped() {
+        let mut bars = [(0, 0, false); 6];
+        bars[5] = (0xF7E1_A800, 0x800, true);
+        bars[0] = (0xF7E1_A000, 0x100, true);
+        bars[2] = (0xE000, 0x20, false);
+        let page = Some(0xF7E1_A000);
+        // The device's own other BAR may be there, and neighbours in the next pages.
+        assert_eq!(small_bar(5, &bars, &[], &[0xF7E1_9000, 0xF7E1_B000, 0, 0xF7E1_9C00]), page);
+        assert_eq!(small_bar(0, &bars, &[], &[]), page);
+        for other in [0xF7E1_A000, 0xF7E1_A400, 0xF7E1_AFF0] { assert_eq!(small_bar(5, &bars, &[], &[other]), None, "{other:x}"); }
+        // The MSI-X table is kept from the driver: in this BAR, in the device's other one, or elsewhere.
+        assert_eq!(small_bar(5, &bars, &[(5, 0x400, 64)], &[]), None);
+        assert_eq!(small_bar(5, &bars, &[(0, 0, 64)], &[]), None);
+        bars[1] = (0xF7E1_0000, 0x4000, true);
+        assert_eq!(small_bar(5, &bars, &[(1, 0, 64), (0xFF, 0, 0)], &[]), page);
+        // Ports, whole pages (`user_bar` is for those), odd addresses and sizes, what is not there, and the chipset's own.
+        for (i, bar) in [(2, bars[2]), (1, bars[1]), (3, (0xF7E1_A100, 0x200, true)), (3, (0xF7E1_A000, 0x180, true)), (3, (0, 0x100, true)), (4, bars[4]), (3, (0xFEE0_0400, 0x100, true))] {
+            bars[i] = bar;
+            assert_eq!(small_bar(i, &bars, &[], &[]), None, "{bar:x?}");
+        }
+        assert_eq!(small_bar(6, &bars, &[], &[]), None);
     }
     #[test]
     fn both_msix_apertures_must_be_within_memory_bars() {

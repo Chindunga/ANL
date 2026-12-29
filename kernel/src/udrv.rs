@@ -701,6 +701,15 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
             proc::SYS_MAP => {
                 let i = r.a as usize;
                 let ok = i < 6 && crate::driver_guard::user_bar(bars[i]);
+                // One smaller than a page is mapped with its page, when that is the device's alone.
+                if i < 6 && !ok && bars[i].2 && (1..4096).contains(&bars[i].1) {
+                    let page = crate::driver_guard::small_bar(i, &bars, &irqs.holes, &pci::other_bars((bus, dev, func))).filter(|_| irqs.map_safe);
+                    if page.is_none() { log(format!("[warn] drivers: BAR {} of {:02x}:{:02x}.{} has {} bytes in a page with something else; not mapped", i, bus, dev, func, bars[i].1)); }
+                    let va = DEV_BASE + i as u64 * 0x1000_0000;
+                    if let Some(p) = page { paging::map_mmio(p, 4096); }
+                    proc::answer(r.pid, |sp| match page { Some(p) => { sp.map_device(va, p, 4096); (va + (bars[i].0 - p), None) } None => (0, None) });
+                    continue;
+                }
                 if !ok { log(format!("[deny] drivers: pid {} asked for BAR {} (not a memory BAR of its device)", r.pid, i)); proc::answer(r.pid, |_| (0, None)); continue; }
                 let (base, len) = (bars[i].0, bars[i].1);
                 let va = DEV_BASE + i as u64 * 0x1000_0000;
