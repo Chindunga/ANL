@@ -1988,14 +1988,14 @@ def accessibility_smoke():
             r = same(pixels(tag + "-zoom-off"), pixels(tag + "-zoom-back"), lambda x, y: (x, y))
             if r < 0.97: failures.append(f"{tag}: screen after the magnifier is off matches only {r:.1%}")
             # Each pixel repeated, for who prefers that; while the view stays, only what changed is drawn again, and it is right.
-            q.run("a11y smooth off", r"out: [^\n]*magnifier: sharp edges")
+            q.run("a11y smooth off", r"a11y: [^\n]*magnifier sharp edges")
             time.sleep(1); q.shot(tag + "-zoom-off")
             n = q.mark(); key("meta_l-equal", r"magnifier: 2x"); m = require(r"frame: [^\n]*zoom=2 view=(\d+),(\d+)", n)
             time.sleep(1); q.shot(tag + "-zoom-2x")
             r = same(pixels(tag + "-zoom-off"), pixels(tag + "-zoom-2x"), lambda x, y: (int(m.group(1)) + x // 2, int(m.group(2)) + y // 2))
             print(f"  magnifier 2x, sharp edges: {r:.1%} of sampled pixels match the scaled screen")
             if r < 0.9: failures.append(f"{tag}: magnified screen with sharp edges matches only {r:.1%}")
-            q.run("a11y smooth on", r"out: [^\n]*magnifier: smooth edges")
+            q.run("a11y smooth on", r"a11y: [^\n]*magnifier smooth edges")
             n = q.mark(); q.type("echo what is new shows"); m = require(r"frame: [^\n]*zoom=2 view=(\d+),(\d+)", n)
             time.sleep(2); q.shot(tag + "-zoom-2x"); v = re.findall(r"frame: [^\n]*zoom=2 view=(\d+),(\d+)", log()[n:])[-1]
             key("meta_l-0", r"magnifier: off"); time.sleep(1); q.shot(tag + "-zoom-off")
@@ -2032,7 +2032,7 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     # The bar's menus, each opened at the first line that can be chosen; Escape goes back to where the keyboard was.
     key("meta_l-f10", r"reader: New Text Document, menu item, 1 of 1")
     key("right", r"reader: Select All, menu item, 3 of 3")
-    key("right", r"reader: Clear, menu item, Ctrl\+L, 1 of 8")
+    key("right", r"reader: Clear, menu item, Ctrl\+L, 1 of 9")
     key("esc", r"reader: Command line, text field")
     key("meta_l-f6", r"reader: Files, button, 1 of 6")
     key("right", r"reader: Terminal, button, 2 of 6")
@@ -4237,8 +4237,8 @@ def backup_smoke():
         q.run("become admin 0000", r"signed in as admin")
         q.run("put /public/plan.txt version one", r"out: wrote")
         # A long copy goes on in the main loop: the desktop is drawn and answers meanwhile, and Ctrl-C ends it.
-        n = q.mark(); q.type("dup /media/aurora-data/film.bin /public/film.bin"); require(r"cmd: [^\n]*\$ dup ", n, 20); q.mon("sendkey ctrl-c 160", 0.3)
-        require(r"terminal: ctrl-c stops 1 call\(s\)", n, 30); require(r"out: [^\n]*dup: stopped", n, 30)
+        n = q.mark(); q.type("dup /media/aurora-data/film.bin /public/film.bin"); q.mon("sendkey ctrl-c", 0.3)
+        require(r"cmd: [^\n]*\$ dup ", n, 20); require(r"terminal: ctrl-c stops 1 call\(s\)", n, 30); require(r"out: [^\n]*dup: stopped", n, 30)
         q.run("read /public/film.bin", r"out: [^\n]*(?:no such|not found)")
         q.run("dup /media/aurora-data/film.bin /public/film.bin"); q.run("sum /public/film.bin", r"out: [^\n]*" + film_sum, 120)
         # The same in Files: it says how far it is, can be stopped there, and does not write over what has the name.

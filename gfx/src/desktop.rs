@@ -617,7 +617,7 @@ impl Default for Access { fn default() -> Self { Access { reader: false, text: 1
 impl Access {
     pub fn describe(&self) -> String {
         let s = |on: bool| if on { "on" } else { "off" };
-        format!("screen reader {}, text {}%, high contrast {}, reduce motion {}, key repeat {}", s(self.reader), self.text, s(self.contrast), s(self.reduce_motion), REPEATS[self.repeat.min(3)])
+        format!("screen reader {}, text {}%, high contrast {}, reduce motion {}, magnifier {} edges, key repeat {}", s(self.reader), self.text, s(self.contrast), s(self.reduce_motion), if self.smooth { "smooth" } else { "sharp" }, REPEATS[self.repeat.min(3)])
     }
 }
 
