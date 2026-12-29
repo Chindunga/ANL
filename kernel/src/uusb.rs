@@ -13,9 +13,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
 
-/// What a HID report is from.
+/// What a HID report is from; `Gone`: see `Host::poll`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Role { Keyboard, Mouse, Media }
+pub enum Role { Keyboard, Mouse, Media, Gone }
 
 use crate::drivers::mmio::{rd32, wr32, rd8};
 
@@ -30,10 +30,10 @@ pub struct Host {
     /// Controller type ("xhci", "ehci") and the prefix of its sticks' names ("usb", "usb-e0-").
     pub kind: &'static str,
     prefix: String,
-    /// Last keyboard report (keys held), to turn reports into key presses.
-    prev: [u8; 8],
-    /// Driver pid the reports and sticks below belong to (a restarted driver starts its ring at 0).
+    /// Driver pid the reports and sticks below belong to (a restarted driver starts its ring at 0), and the epoch it was
+    /// last told: after a sleep it finds its devices anew.
     pid: u32,
+    epoch: u32,
     /// Disk-table change count last seen, and the driver pid it was seen from.
     changes: u32,
     changes_pid: u32,
@@ -71,7 +71,7 @@ fn role_name(r: u8) -> &'static str {
 
 impl Host {
     pub fn new(bdf: (u8, u8, u8), kind: &'static str, prefix: String) -> Host {
-        Host { bdf, kind, prefix, prev: [0; 8], pid: 0, changes: 0, changes_pid: 0, sticks: Vec::new(), asked: None }
+        Host { bdf, kind, prefix, pid: 0, epoch: 0, changes: 0, changes_pid: 0, sticks: Vec::new(), asked: None }
     }
 
     /// Matching (see `sysabi::usb::O_ASK_SEQ`): tells the driver whether devd runs, passes its question to devd,
@@ -120,11 +120,16 @@ impl Host {
         log
     }
 
-    /// HID reports written since the last call (at most one ring's worth; older ones were overwritten).
-    pub fn poll(&mut self) -> Vec<(Role, [u8; 8])> {
+    /// HID reports written since the last call (at most one ring's worth; older ones were overwritten), each with a number for
+    /// the device, unlike any on another controller. `Role::Gone`: whatever was held on this controller's devices is not any more.
+    pub fn poll(&mut self) -> Vec<(Role, u32, [u8; 8])> {
         let mut out = Vec::new();
+        let host = self.number();
+        let epoch = &mut self.epoch;
         let pid = crate::udrv::usb_with(self.bdf, |u, _, pid| {
             if rd32(u, O_MAGIC) != MAGIC { return pid; }
+            let now = rd32(u, O_EPOCH);
+            if core::mem::replace(epoch, now) != now { out.push((Role::Gone, host, [0; 8])); }
             let head = rd32(u, O_EV_HEAD);
             let mut tail = rd32(u, O_EV_TAIL);
             if head.wrapping_sub(tail) > EV_SLOTS as u32 {
@@ -140,22 +145,18 @@ impl Host {
                 let role = match rd8(u, e) { ROLE_KEYBOARD => Some(Role::Keyboard), ROLE_MOUSE => Some(Role::Mouse), ROLE_MEDIA => Some(Role::Media), _ => None };
                 let mut r = [0u8; 8];
                 for (i, b) in r.iter_mut().enumerate() { *b = rd8(u, e + 4 + i); }
-                if let Some(role) = role { out.push((role, r)); }
+                if let Some(role) = role { out.push((role, host | u32::from(rd8(u, e + 2)) << 8 | u32::from(rd8(u, e + 3)), r)); }
                 tail = tail.wrapping_add(1);
             }
             wr32(u, O_EV_TAIL, tail);
             pid
         });
-        if let Some(pid) = pid { if pid != self.pid { self.pid = pid; self.prev = [0; 8]; crate::keyboard::let_go(); } }
+        if let Some(pid) = pid { if pid != self.pid { self.pid = pid; out.insert(0, (Role::Gone, host, [0; 8])); } }
         out
     }
 
-    /// Keyboard report -> newly pressed (usage, modifiers).
-    pub fn new_keys(&mut self, r: &[u8; 8]) -> Vec<(u8, u8)> {
-        let v = r[2..8].iter().filter(|&&k| k > 3 && !self.prev[2..8].contains(&k)).map(|&k| (k, r[0])).collect();
-        self.prev = *r;
-        v
-    }
+    /// What the numbers of this controller's devices begin with (the upper half; 0 is the PS/2 mouse's).
+    fn number(&self) -> u32 { (u32::from(self.bdf.0) << 8 | u32::from(self.bdf.1) << 3 | u32::from(self.bdf.2)) << 16 }
 
     /// The device list as the driver describes it (printable ASCII only).
     pub fn describe(&self) -> Vec<String> {

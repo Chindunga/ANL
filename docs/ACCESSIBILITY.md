@@ -178,7 +178,8 @@ These parts work without a pointer:
 
 **Held keys (2026-12-25).** One repeater in the kernel (`kernel/src/keyrepeat.rs`) serves every keyboard: USB keyboards only
 tell which keys are down, and what a PS/2 keyboard repeats by itself is left out. The last key pressed repeats until it is
-let go, another one is pressed, or its keyboard is pulled out. The desktop is told that a key is held, and lets it go on
+let go, another one is pressed, or its keyboard is pulled out. Several USB keyboards count as one (`kernel/src/together.rs`):
+a modifier held on one, a sticky one for instance, counts for a letter on another. The desktop is told that a key is held, and lets it go on
 only where that is meant: moving, and typing or deleting in text. A held Enter does not run a command twice, and a held
 Enter, Space or letter does not confirm the question its first press raised. The same goes for the buttons of a program.
 

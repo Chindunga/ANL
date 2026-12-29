@@ -142,12 +142,12 @@ impl Boxes {
     }
 
     /// One report (`Bus::poll`) into the input ring (the oldest is overwritten when the kernel is behind).
-    pub fn report(&self, role: Role, r: &[u8; 8]) {
+    pub fn report(&self, (role, from, r): &(Role, [u8; 2], [u8; 8])) {
         use sysabi::usb::*;
         let role = match role { Role::Keyboard => ROLE_KEYBOARD, Role::Mouse => ROLE_MOUSE, Role::Media => ROLE_MEDIA, _ => return };
         let head = rd32(self.usb + O_EV_HEAD as u64);
         let e = self.usb + (EV_AT + (head as usize % EV_SLOTS) * EV_BYTES) as u64;
-        wr8(e, role); wr8(e + 1, 8);
+        wr8(e, role); wr8(e + 1, 8); wr8(e + 2, from[0]); wr8(e + 3, from[1]);
         for (i, &b) in r.iter().enumerate() { wr8(e + 4 + i as u64, b); }
         fence(SeqCst);
         wr32(self.usb + O_EV_HEAD as u64, head.wrapping_add(1));

@@ -4,10 +4,12 @@ use super::*;
 use crate::proc::sysabi::usb::Motion;
 use aurora_gfx::provider::{Act, Effect};
 
-pub(crate) struct UsbInput { keys: Vec<aurora_gfx::Key>, motion: Vec<Motion> }
+pub(crate) struct UsbInput { keys: Vec<aurora_gfx::Key>, motion: Vec<(u32, Motion)> }
 
 pub(crate) struct Desk {
     screen: udesk::Screen,
+    /// The buttons held on each mouse.
+    mice: together::Buttons,
     fb: video::Framebuffer,
     /// What this pass has to draw.
     redraw: Redraw,
@@ -34,7 +36,7 @@ pub(crate) struct Desk {
 impl Desk {
     pub(crate) fn new(screen: udesk::Screen, fb: video::Framebuffer, minute: i64) -> Desk {
         let (px, py) = ((fb.w / 2) as i32, (fb.h / 2) as i32);
-        Desk { screen, fb, redraw: Redraw::None, px, py, button: false, other: false, raw_input_at: 0, last_min: minute, last_s: 0, last_bars: 0, next_bars: 0, machine: Default::default(),
+        Desk { screen, mice: together::Buttons::new(), fb, redraw: Redraw::None, px, py, button: false, other: false, raw_input_at: 0, last_min: minute, last_s: 0, last_bars: 0, next_bars: 0, machine: Default::default(),
             held_full: false, parked: Vec::new(), surfaces: surface::Surfaces::default(), layers_told: false, left: false }
     }
     pub(crate) fn framebuffer(&self) -> &video::Framebuffer { &self.fb }
@@ -92,20 +94,23 @@ impl Desk {
 
     /// USB HID reports: keyboards' become keys, mice's join the PS/2 stream.
     pub(crate) fn usb_reports(&mut self, con: &mut Console) -> UsbInput {
-        let (mut usb_motion, mut usb_keys): (Vec<Motion>, Vec<aurora_gfx::Key>) = (Vec::new(), Vec::new());
+        let (mut usb_motion, mut usb_keys): (Vec<(u32, Motion)>, Vec<aurora_gfx::Key>) = (Vec::new(), Vec::new());
         let mut usb_report = false;
         for x in con.s.host.hw.usb.iter_mut() {
-            for (role, rep) in x.poll() {
+            for (role, from, rep) in x.poll() {
+                if role == uusb::Role::Gone {
+                    keyboard::gone(from);
+                    self.mice.gone(|m| m >> 16 == from >> 16);
+                    continue;
+                }
                 usb_report = true;
                 // The legacy-USB test looks for the first report per role on EHCI and UHCI.
                 if x.kind != "xhci" { first_report(x.kind, role); }
                 match role {
-                    uusb::Role::Keyboard => {
-                        let new = x.new_keys(&rep);
-                        keyboard::usb_report(&new, &rep, &mut usb_keys);
-                    }
+                    uusb::Role::Keyboard => keyboard::usb_report(from, &rep, &mut usb_keys),
                     uusb::Role::Media => keyboard::media_report(rep[0], rep[1], &mut usb_keys),
-                    uusb::Role::Mouse => usb_motion.push(Motion::parse(&rep)),
+                    uusb::Role::Mouse => usb_motion.push((from, Motion::parse(&rep))),
+                    uusb::Role::Gone => {}
                 }
             }
         }
@@ -126,7 +131,8 @@ impl Desk {
         // Coalesce motion and wheel steps; deliver button edges and the wheel at the position they happened.
         let (mut moved, mut wheel) = (false, 0i32);
         let mut packets = usb.motion.into_iter();
-        while let Some(m) = mouse::pop().or_else(|| packets.next()) {
+        while let Some((from, mut m)) = mouse::pop().map(|m| (0, m)).or_else(|| packets.next()) {
+            m.buttons = self.mice.report(from, m.buttons);
             // A tablet gives a place on the primary screen, a mouse how far it went.
             let part = |v: i16, side: usize| (v.max(0) as i64 * side.saturating_sub(1) as i64 / i16::MAX as i64) as i32;
             let to = if m.absolute { (part(m.x, self.fb.w), part(m.y, self.fb.h)) } else { (self.px + m.x as i32, self.py + m.y as i32) };

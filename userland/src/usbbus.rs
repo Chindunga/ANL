@@ -306,15 +306,15 @@ pub struct Bus<H: Hc> {
     pub devices: Vec<Dev>,
     /// Devices came or went since the list was last published.
     pub changed: bool,
-    /// A keyboard went: whatever was held on it is not any more.
-    let_go: bool,
+    /// Keyboards and mice that went: whatever was held on them is not any more.
+    let_go: Vec<(Role, [u8; 2])>,
     /// Keys for the sound that were held on a device that went.
     let_go_media: u8,
     tag: u32,
 }
 
 impl<H: Hc> Bus<H> {
-    pub fn new(hc: H, kind: &'static str) -> Self { Bus { hc, kind, devices: Vec::new(), changed: true, let_go: false, let_go_media: 0, tag: 0 } }
+    pub fn new(hc: H, kind: &'static str) -> Self { Bus { hc, kind, devices: Vec::new(), changed: true, let_go: Vec::new(), let_go_media: 0, tag: 0 } }
 
     fn say(&self, l: String) { usbcore::log(&format!("[ ok ] usb: {}", l)); }
 
@@ -337,8 +337,8 @@ impl<H: Hc> Bus<H> {
             let p = &self.devices[i].path;
             if p == path || p.strip_prefix(path).is_some_and(|r| r.starts_with('.')) {
                 let d = self.devices.remove(i);
-                // What was held on a keyboard is let go: no report will say so.
-                if d.role == Role::Keyboard || d.pipes.iter().any(|p| p.role == Role::Keyboard) { self.let_go = true; }
+                // What was held on a keyboard or a mouse is let go: no report will say so.
+                self.let_go.extend(d.pipes.iter().filter(|p| p.role == Role::Keyboard || p.role == Role::Mouse && (p.pointer.is_some() || p.media.is_none())).map(|p| (p.role, [d.addr, p.ep])));
                 self.let_go_media |= d.pipes.iter().fold(0, |h, p| h | p.held);
                 self.hc.closed(&d);
                 any = true;
@@ -568,31 +568,32 @@ impl<H: Hc> Bus<H> {
     }
 
     // ------------------------------------------------------------ input
-    /// Completed HID reports as (role, report): a keyboard's boot report, a mouse's movement (`sysabi::usb::Motion`).
+    /// Completed HID reports as (role, which one, report): a keyboard's boot report, a mouse's movement (`sysabi::usb::Motion`).
     /// Hubs' reports are followed up here.
-    pub fn poll(&mut self) -> Vec<(Role, [u8; 8])> {
+    pub fn poll(&mut self) -> Vec<(Role, [u8; 2], [u8; 8])> {
         self.hot_plug();
         let mut out = Vec::new();
-        if core::mem::take(&mut self.let_go) { out.push((Role::Keyboard, [0; 8])); }
-        if self.let_go_media != 0 { out.push((Role::Media, [0, core::mem::take(&mut self.let_go_media), 0, 0, 0, 0, 0, 0])); }
+        for (role, from) in self.let_go.drain(..) { out.push((role, from, [0; 8])); }
+        if self.let_go_media != 0 { out.push((Role::Media, [0; 2], [0, core::mem::take(&mut self.let_go_media), 0, 0, 0, 0, 0, 0])); }
         let mut hubs = Vec::new();
         for d in self.devices.iter_mut() {
             let mut changed = 0;
             let mut pipes = core::mem::take(&mut d.pipes);
             for p in pipes.iter_mut().filter(|p| p.on) {
+                let from = [d.addr, p.ep];
                 for _ in 0..8 {
                     match self.hc.int_poll(d, p) {
                         None => break,
                         Some(Ok(r)) => {
                             p.errors = 0;
                             match p.role {
-                                Role::Keyboard => out.push((p.role, r.first())),
+                                Role::Keyboard => out.push((p.role, from, r.first())),
                                 Role::Mouse => {
                                     let m = match (&p.pointer, &p.media) { (Some(l), _) => l.read(r.bytes()), (None, None) => pointer::boot(r.bytes()), _ => None };
-                                    if let Some(m) = m { out.push((p.role, m.record())); }
+                                    if let Some(m) = m { out.push((p.role, from, m.record())); }
                                     if let Some(k) = &p.media {
                                         let now = k.read(r.bytes(), p.held);
-                                        if now != p.held { out.push((Role::Media, [now & !p.held, p.held & !now, 0, 0, 0, 0, 0, 0])); p.held = now; }
+                                        if now != p.held { out.push((Role::Media, from, [now & !p.held, p.held & !now, 0, 0, 0, 0, 0, 0])); p.held = now; }
                                     }
                                 }
                                 _ => changed |= u16::from_le_bytes([r.b[0], r.b[1]]),

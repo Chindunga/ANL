@@ -4836,6 +4836,19 @@ def usb_smoke():
         for port in (r"16\.2 [^\n]*HID boot keyboard", r"16\.4 [^\n]*HID boot keyboard \+ HID \(keys for the sound\) \+ HID boot mouse with a wheel", r"1\.5 [^\n]*HID boot keyboard \+ HID \(keys for the sound\) \+ HID boot mouse with a wheel", r"6 [^\n]*HID boot keyboard \+ HID \(keys for the sound\) \+ HID boot mouse with a wheel"):
             q.run("usb", rf"out: [^\n]*port {port}")
         require(r"usb-\S+-16\.4:2 \(0627:0a01, class 030102\) gets hid-mouse \(chosen by devd\)", 0, 5)
+        # Two mice at once: what one holds, the other's movements do not let go; and a mouse pulled out lets go of what it held.
+        mice = [m.split() for m in re.findall(r"Mouse #(\d+: [^\r\n]*)", q.mon("info mice", 0.4))]
+        mice = [m[0].rstrip(":") for m in mice if "HID" in m and "Mouse" in m and "(absolute)" not in m]
+        if len(mice) < 2: failures.append(f"usb: QEMU has too few mice for the test: {mice}")
+        else:
+            n = q.mark(); q.mon("sendkey alt-tab", 0.4); require(r"wm: focus Files", n)
+            q.home(); q.move(800, 173); time.sleep(0.4); q.mon("mouse_button 1", 0.4)
+            n = q.mark(); q.mon(f"mouse_set {mice[-1]}", 0.4)
+            for _ in range(4): q.mon("mouse_move -10 10", 0.1)
+            time.sleep(0.5)
+            if re.search(r"wm: moved Files", log()[n:]): failures.append("usb: a second mouse's movement let go of the first one's button")
+            q.mon(f"mouse_set {mice[0]}", 0.4)
+            q.mon("mouse_button 0", 0.4); require(r"wm: moved Files to ", n)
         for gone, seen in [("hp16-2", "16.2"), ("hp15", "15"), ("hp5", "5"), ("hp1-4", "1.4"), ("hp6", "6"), ("hp1-5", "1.5")]:
             n = q.mark(); q.mon(f"device_del {gone}", 0.5)
             require(rf"usb: hot plug: device removed from port {re.escape(seen)}\n", n, 30)

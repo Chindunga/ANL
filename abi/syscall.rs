@@ -1297,7 +1297,8 @@ pub mod usb {
     pub const ROLE_NONE: u8 = 0;
     pub const ROLE_STORAGE: u8 = 3;
     pub const ROLE_PRINTER: u8 = 4;
-    /// Input reports: `EV_SLOTS` entries of `EV_BYTES`: role (ROLE_*), length, two zero bytes, a keyboard's boot
+    /// Input reports: `EV_SLOTS` entries of `EV_BYTES`: role (ROLE_*), length, which device it came from (its address
+    /// and the endpoint; two bytes, a number that is the same as long as the device stays; zeros from PS/2), a keyboard's boot
     /// protocol report, a mouse's [`Motion`] or the keys for the sound (`MEDIA_*`: those that went down, those that were let
     /// go; 8 bytes), four zero bytes.
     /// The kernel's loop can stand still for 10 s (a disk driver that hangs); the ring holds what a person types

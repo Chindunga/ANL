@@ -86,6 +86,7 @@ mod speechport;
 mod still;
 mod printport;
 mod timeport;
+mod together;
 mod updateport;
 mod intel_media;
 mod telemetry;

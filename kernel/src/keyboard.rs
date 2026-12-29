@@ -8,6 +8,7 @@ use aurora_gfx::intl::layout::{self, Composer, Layout, Out};
 use core::sync::atomic::{AtomicU8, Ordering};
 use crate::keyrepeat::{pace, Held, Pace};
 use crate::klock::Mutex;
+use crate::together::Boards;
 
 const SPACE: u8 = 0x2C;
 static LAYOUT: AtomicU8 = AtomicU8::new(0);
@@ -42,7 +43,9 @@ const USB_KEY: u16 = 0x100;
 /// A key for the sound on a USB device that need not be a keyboard: what one reports says nothing of the other.
 const MEDIA_KEY: u16 = 0x200;
 static HELD: Mutex<Held> = Mutex::new(Held::new());
-/// The pace keys repeat at (`keyrepeat::pace`), and the modifiers in the last report of a USB keyboard.
+/// What is held on each USB keyboard. The modifiers among it are also in `USB_MODIFIERS`.
+static BOARDS: Mutex<Boards> = Mutex::new(Boards::new());
+/// The pace keys repeat at (`keyrepeat::pace`), and the modifiers held on the USB keyboards.
 static PACE: AtomicU8 = AtomicU8::new(2);
 static USB_MODIFIERS: AtomicU8 = AtomicU8::new(0);
 fn now_ms() -> u64 { crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 }
@@ -50,12 +53,17 @@ fn chosen() -> Option<Pace> { pace(PACE.load(Ordering::Relaxed)) }
 
 pub fn set_repeat(n: u8) { PACE.store(n, Ordering::Relaxed); }
 
-/// A report of a USB keyboard: what went down (`new`, in order) becomes keys, and what is no longer down stops repeating.
-pub fn usb_report(new: &[(u8, u8)], report: &[u8; 8], out: &mut alloc::vec::Vec<Key>) {
-    USB_MODIFIERS.store(report[0], Ordering::Relaxed);
+/// The modifiers held on any keyboard.
+fn modifiers() -> u8 { STATE.lock().bits | USB_MODIFIERS.load(Ordering::Relaxed) }
+
+/// A report of the USB keyboard `board`: what went down (in order) becomes keys, and what is no longer down stops repeating.
+pub fn usb_report(board: u32, report: &[u8; 8], out: &mut alloc::vec::Vec<Key>) {
+    let (change, usb) = { let mut b = BOARDS.lock(); (b.report(board, report), b.modifiers()) };
+    USB_MODIFIERS.store(usb, Ordering::Relaxed);
+    let mods = modifiers();
     let mut held = HELD.lock();
-    if let Some(k) = held.key().filter(|k| (USB_KEY..MEDIA_KEY).contains(k) && !report[2..8].contains(&(*k as u8))) { held.up(k); }
-    for &(usage, mods) in new {
+    for k in change.up { held.up(USB_KEY | k as u16); }
+    for usage in change.down {
         // A dead key types nothing yet, so it does not repeat; neither does the key before it any more.
         let key = meaning(usage, mods);
         held.down(USB_KEY | usage as u16, now_ms(), if key.is_some() { chosen() } else { None });
@@ -64,32 +72,41 @@ pub fn usb_report(new: &[(u8, u8)], report: &[u8; 8], out: &mut alloc::vec::Vec<
     }
 }
 
+/// The USB keyboards of the controller `host` are gone, or found anew: nothing is held on them.
+pub fn gone(host: u32) {
+    let usb = { let mut b = BOARDS.lock(); b.gone(|b| b >> 16 == host >> 16); b.modifiers() };
+    USB_MODIFIERS.store(usb, Ordering::Relaxed);
+    let_go();
+}
+
 /// Keys for the sound (`sysabi::usb::MEDIA_*`) of a USB keyboard, headset or remote control: those that went down, and those that
 /// were let go. They mean what a keyboard's own with the same names do.
 pub fn media_report(down: u8, up: u8, out: &mut alloc::vec::Vec<Key>) {
     use crate::proc::sysabi::usb::*;
+    let mods = modifiers();
     let mut held = HELD.lock();
     for (bit, usage) in [(MEDIA_LOUDER, 0x80), (MEDIA_QUIETER, 0x81), (MEDIA_MUTE, 0x7F), (MEDIA_PLAY, keys::PLAY)] {
         if up & bit != 0 { held.up(MEDIA_KEY | usage as u16); }
-        if down & bit != 0 { held.down(MEDIA_KEY | usage as u16, now_ms(), chosen()); out.extend(meaning(usage, USB_MODIFIERS.load(Ordering::Relaxed))); }
+        if down & bit != 0 { held.down(MEDIA_KEY | usage as u16, now_ms(), chosen()); out.extend(meaning(usage, mods)); }
     }
 }
 
 /// Whether Ctrl and Shift are held, on either kind of keyboard (for a press of the pointer's button).
 pub fn ctrl_shift() -> (bool, bool) {
-    let bits = STATE.lock().bits | USB_MODIFIERS.load(Ordering::Relaxed);
+    let bits = modifiers();
     (bits & 0x11 != 0, bits & 0x22 != 0)
 }
 
 /// The key that is still held and types again now.
 pub fn repeated() -> Option<Key> {
     let k = HELD.lock().due(now_ms(), chosen())?;
-    if k >= USB_KEY { meaning(k as u8, USB_MODIFIERS.load(Ordering::Relaxed)) }
-    else { let bits = STATE.lock().bits; meaning(keys::from_set1(k & 0x80 != 0, k as u8 & 0x7F), bits) }
+    meaning(if k >= USB_KEY { k as u8 } else { keys::from_set1(k & 0x80 != 0, k as u8 & 0x7F) }, modifiers())
 }
 
-/// Forgets what is held: the machine slept, and may not hear of the release.
+/// Forgets which key repeats: the machine may not hear of the release.
 pub fn let_go() { HELD.lock().clear(); }
+/// The machine slept: nothing is held on a PS/2 keyboard either (the USB drivers find theirs anew: `gone`).
+pub fn slept() { *STATE.lock() = Modifiers { e0: false, bits: 0 }; let_go(); }
 
 /// The second key of the last keystroke, if it gave two.
 pub fn take_pending() -> Option<Key> { PENDING.lock().take() }
@@ -140,12 +157,11 @@ pub fn pop_key() -> Option<Key> {
             continue;
         }
         let id = (ext as u16) << 7 | code as u16;
-        let bits = s.bits;
         drop(s);
         // The keyboard repeats a held key by itself; ours do that here (`repeated`).
         if release { HELD.lock().up(id); continue; }
         if HELD.lock().key() == Some(id) { continue; }
-        let key = meaning(keys::from_set1(ext, code), bits);
+        let key = meaning(keys::from_set1(ext, code), modifiers());
         HELD.lock().down(id, now_ms(), if key.is_some() { chosen() } else { None });
         if key.is_some() { return key; }
     }

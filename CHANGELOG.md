@@ -63,6 +63,7 @@
 - Printing: text files print on printers that take no text, which are most of the newer ones. They were refused there. The pages are drawn on this computer, in the letters of the Terminal, with name and page number at the foot. PNG and BMP pictures, screenshots for example, print there too: as large as the paper lets them be.
 - Text Editor and Pictures print: Print in the File menu, or Ctrl+P, opens the system's print sheet. Any app can ask for it for a file it may read (SDK 1.12, ABI 1.36); the printer is chosen by you, and the app is not told which.
 - Memory: the print service takes memory as it needs it, not 24 MiB from the start.
+- Several USB keyboards or mice at once: one no longer lets go of the keys and buttons held on another, Shift on one counts for the other, and a mouse that is pulled out with a button held lets go of it. Pressing more than six keys at once no longer types them again.
 - Printing: documents over 4 MiB print, as photos from a phone and scanned papers often are: up to 512 MiB. They were refused before. Such a file is printed as it was at that moment, also if it is changed or deleted while the job waits; only its disk has to stay.
 - Printing: a printer that is switched off no longer keeps jobs for other printers waiting.
 - Files: Ctrl+Z takes back what was moved, renamed, copied, made or put into the Trash, and Ctrl+Y does it again. Edit in Text Editor is in the menus, or Ctrl+E.

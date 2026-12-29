@@ -520,7 +520,7 @@ fn main() -> i32 {
         }
         x.hc.ack();
         let mut work = false;
-        for (role, r) in x.poll() { boxes.report(role, &r); work = true; }
+        for r in x.poll() { boxes.report(&r); work = true; }
         if x.changed { publish(&mut x, &mut boxes); work = true; }
         let device = work;
         work |= boxes.serve_blk(&mut |id, op| match op { Some((lba, n, bp, write)) => x.rw(id, lba, n, bp, write), None => x.sync(id) });

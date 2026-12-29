@@ -326,7 +326,7 @@ pub fn run<const X: bool>(data: &[u8]) -> (usize, usize) {
     let most = bus.devices.len();
     let mut right = 0;
     for turn in 1..=24u32 {
-        for (role, r) in bus.poll() { boxes.report(role, &r); }
+        for r in bus.poll() { boxes.report(&r); }
         boxes.describe(&bus.describe(), bus.devices.len());
         boxes.set_sticks(&bus.sticks());
         let mut on: Vec<u8> = bus.devices.iter().map(|d| d.addr).collect();
@@ -406,14 +406,15 @@ mod tests {
         bus.hc.script = Script { data: &said, at: 0 };
         let got = bus.poll();
         assert_eq!(got.len(), 4, "{got:?}");
-        assert_eq!(got[0], (crate::usbcore::Role::Keyboard, [0, 0, 4, 0, 0, 0, 0, 0]));
-        assert_eq!(got[1..3], [(crate::usbcore::Role::Media, [usb::MEDIA_LOUDER, 0, 0, 0, 0, 0, 0, 0]), (crate::usbcore::Role::Media, [usb::MEDIA_QUIETER, usb::MEDIA_LOUDER, 0, 0, 0, 0, 0, 0])]);
-        let m = usb::Motion::parse(&got[3].1);
+        assert_eq!(got[0], (crate::usbcore::Role::Keyboard, [bus.devices[0].addr, 0x81], [0, 0, 4, 0, 0, 0, 0, 0]));
+        assert_eq!(got[1..3], [(crate::usbcore::Role::Media, [bus.devices[0].addr, 0x83], [usb::MEDIA_LOUDER, 0, 0, 0, 0, 0, 0, 0]), (crate::usbcore::Role::Media, [bus.devices[0].addr, 0x83], [usb::MEDIA_QUIETER, usb::MEDIA_LOUDER, 0, 0, 0, 0, 0, 0])]);
+        let m = usb::Motion::parse(&got[3].2);
         assert_eq!((m.buttons, m.x, m.y, m.wheel), (1, 5, -2, 1), "{m:?}");
-        // Pulled out with keys held: they are let go.
+        // Pulled out with keys and a button held: they are let go.
+        let a = bus.devices[0].addr;
         assert!(bus.unplug("1"));
         bus.hc.script = Script { data: &[9], at: 0 };
-        assert_eq!(bus.poll(), [(crate::usbcore::Role::Keyboard, [0; 8]), (crate::usbcore::Role::Media, [0, usb::MEDIA_QUIETER, 0, 0, 0, 0, 0, 0])]);
+        assert_eq!(bus.poll(), [(crate::usbcore::Role::Keyboard, [a, 0x81], [0; 8]), (crate::usbcore::Role::Mouse, [a, 0x82], [0; 8]), (crate::usbcore::Role::Media, [0; 2], [0, usb::MEDIA_QUIETER, 0, 0, 0, 0, 0, 0])]);
         for d in std::mem::take(&mut bus.devices) { bus.hc.closed(&d); }
         aurora_userland::stop();
     }
