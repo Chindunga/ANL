@@ -48,6 +48,7 @@ pub(crate) fn run(mut desk: Desk, con: &mut Console, media: intel_media::Topolog
         if !desk.locked() && !con.queue.is_empty() && proc::waiting_input(con.shell) {
             let l = con.queue.pop_front().unwrap();
             con.files.next_command(con.shell);
+            if con.stop_line == con.shell { con.stop_line = 0; }
             proc::deliver_line(con.shell, &l);
         }
         watchdog::phase(watchdog::CALLS);

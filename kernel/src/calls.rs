@@ -486,7 +486,19 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         else if let Err(why) = con.s.call_flow(&mut con.files, req.pid, id, &args, is_shell) {
             Run { lines: alloc::vec![format!("{}call: {}", aurora_gfx::provider::style::ERR, why)], ..Run::default() }
         }
-        else { con.s.call(id, &args) };
+        else {
+            let before = con.s.host.jobs.last().copied();
+            let r = con.s.call(id, &args);
+            // Ctrl+C came before the line was here: what it starts ends at once.
+            if is_shell && con.stop_line == req.pid {
+                if let Some(job) = r.later { con.s.job_stop(job); serial::write_line("[ ok ] terminal: ctrl-c stops 1 call(s)"); }
+                if let Some(p) = con.s.host.jobs.last().copied().filter(|p| Some(*p) != before) {
+                    let n = proc::interrupt(&[p], con.s.me.uid);
+                    serial::write_line(&format!("[ ok ] terminal: ctrl-c sent SIGINT to {} program(s)", n));
+                }
+            }
+            r
+        };
     // Long work goes on in the main loop, and the caller waits for the end of it (`jobs_step`).
     if let Some(job) = r.later {
         let cwd = con.s.cwd.clone();

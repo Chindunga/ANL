@@ -3891,8 +3891,10 @@ def backup_smoke():
         q.run("become admin 0000", r"signed in as admin")
         q.run("put /public/plan.txt version one", r"out: wrote")
         # A long copy goes on in the main loop: the desktop is drawn and answers meanwhile, and Ctrl-C ends it.
-        n = q.mark(); q.type("dup /media/aurora-data/film.bin /public/film.bin"); require(r"cmd: [^\n]*\$ dup ", n, 20); q.mon("sendkey ctrl-c 160", 0.3)
-        require(r"terminal: ctrl-c stops 1 call\(s\)", n, 30); require(r"out: [^\n]*dup: stopped", n, 30)
+        n = q.mark(); q.type("dup /media/aurora-data/film.bin /public/film.bin"); q.mon("sendkey ctrl-c", 0.3)
+        # (However early the keys come: before the shell has the line, before it asks for the copy, or while it is made.)
+        require(r"cmd: [^\n]*\$ dup ", n, 20); require(r"terminal: ctrl-c (?:stops 1 call|left out 1 line)\(s\)", n, 30)
+        if not re.search(r"ctrl-c left out", log()[n:]): require(r"out: [^\n]*dup: stopped", n, 30)
         q.run("read /public/film.bin", r"out: [^\n]*(?:no such|not found)")
         q.run("dup /media/aurora-data/film.bin /public/film.bin"); q.run("sum /public/film.bin", r"out: [^\n]*" + film_sum, 120)
         # The same in Files: it says how far it is, can be stopped there, and does not write over what has the name.

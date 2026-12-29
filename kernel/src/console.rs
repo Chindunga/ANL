@@ -52,7 +52,9 @@ pub(crate) struct Console { pub(crate) s: Sess, pub(crate) queue: VecDeque<Strin
     /// looked at.
     pub(crate) net_waits: Vec<NetWait>, pub(crate) net_waits_ms: u64,
     /// Calls whose work goes on in steps (`aush::jobs`).
-    pub(crate) job_waits: Vec<JobWait> }
+    pub(crate) job_waits: Vec<JobWait>,
+    /// The shell (0: none) whose line was interrupted before it came to what takes long: that ends as soon as it starts.
+    pub(crate) stop_line: u32 }
 
 /// A held call waiting for the person's answer. `detail` says exactly what it would do (the file or call, and the
 /// program, when a child runs on an app's behalf), so the prompt names the request, not only the permission.
@@ -355,6 +357,12 @@ impl Provider for Console {
         let mut calls = 0;
         for w in self.job_waits.iter().filter(|w| w.req.pid == self.shell) { self.s.job_stop(w.job); calls += 1; }
         if calls > 0 { serial::write_line(&format!("[ ok ] terminal: ctrl-c stops {} call(s)", calls)); }
+        // It may still be on its way to one, and lines typed ahead are not run any more. (What Settings asked for is.)
+        else if !proc::waiting_input(self.shell) { self.stop_line = self.shell; }
+        let typed = self.queue.len();
+        self.queue.retain(|l| ["a11y ", "locale ", "keyboard "].iter().any(|s| l.starts_with(s)));
+        let left_out = typed - self.queue.len();
+        if left_out > 0 { serial::write_line(&format!("[ ok ] terminal: ctrl-c left out {} line(s) not started", left_out)); }
         n + calls
     }
     fn job_control(&mut self, stop: bool) -> usize {
