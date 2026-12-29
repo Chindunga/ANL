@@ -122,8 +122,13 @@ Salvage and checksum upgrade also validate the non-reused native revision before
 a staged inode. Recursive ownership, label and inherited access changes check affected trees. Native restore now validates
 the requesting user’s destination creation permissions, rejects protected /System and mounted /media
 paths, and refuses existing directories instead of changing their attributes.
-The coarse revision checks may stop work on unrelated filesystem edits; retry after inspecting
-retained files. Added host regressions for backup postponement, mid-job locks, restore replacement
-and cancel, salvage ABA, and checksum upgrade concurrent mutation. Direct kernel/system writers,
+The coarse restore and salvage revision checks may stop work on unrelated filesystem edits; retry
+after inspecting retained files. Checksum upgrade instead discards stale staging, re-examines the
+current inode, and restarts it only if it still needs sums. A concurrent checksummed write is kept.
+Progress and transient handle numbers are bound to one mount; an unrelated mount cannot resume
+or cancel another mount's staging. Repeated edits may postpone conversion of an old file. Added host regressions for backup postponement, mid-job locks, restore replacement
+and cancel, salvage ABA, checksum upgrade concurrent target and unrelated mutations, and cross-mount
+handle ownership. The existing power-cut fixture uses a read-only device reference to count remaining
+writes, so observing that count no longer invalidates the native revision. Direct kernel/system writers,
 hardware aliases and out-of-band modifications still need separate policy work. These changes
 require a new verification run.
