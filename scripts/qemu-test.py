@@ -8274,7 +8274,11 @@ def apps_smoke():
                 return re.findall(r"out: (\d [-+] [^\n]*?)\r?\n", log()[n:])
             require(r"windows: 5 kept for the next sign-in", n, 10); time.sleep(2.5); before = kept(); q.shot("windows-before")
             if len(before) != 5 or "own Terminal" not in before[-1]: raise RuntimeError(f"what is kept: {before}")
-            q.run("power off", r"asking initd"); q.p.wait(90)
+            # Locked and turned off, as people do it.
+            n = q.mark(); q.run("away"); require(r"lock: screen locked \(away\)", n); time.sleep(1.0); n = q.mark()
+            try: q.click(750, 708)
+            except (BrokenPipeError, ConnectionResetError): pass  # QEMU may be gone before it answers.
+            require(r"power off requested", n); q.p.wait(120)
             q.quit(); first = log()
             q = Qemu("apps-2", DISK=disk, NVME=nvme)
             require(r"frame: [^\n]*locked=true", 0, 240); q.home(); signin(q)
