@@ -185,8 +185,7 @@ pub fn wifi(cv: &mut Canvas, f: &mut Fonts, s: &WifiPage, connected: bool, acc: 
     let top = TITLE_H + 44.0;
     cv.fill_rrect(16.0, top, w - 32.0, 60.0, 14.0, pal.card, 1.0);
     crate::icons::signal(cv, 30.0, top + 22.0, 16.0, if connected { 3 } else { 0 }, pal.ink, 1.0);
-    let mut t = s.status.clone();
-    while f.measure(Face::Semibold, T_BODY, &t, 0.0) > w - 100.0 && t.chars().count() > 4 { t.pop(); }
+    let t = f.fit(Face::Semibold, T_BODY, &crate::theme::told(&s.status), w - 100.0, "\u{2026}");
     f.draw(cv, Face::Semibold, T_BODY, 60.0, top + 26.0, &t, pal.ink, 1.0, 0.0);
     f.draw(cv, Face::Regular, T_SMALL, 60.0, top + 45.0, tr("Join a network from the signal icon on the bar."), pal.ink3, 1.0, 0.0);
     let (disc, forget) = wifi_buttons(w);
@@ -602,7 +601,7 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
             let mut t = s.query.clone();
             while f.measure(Face::Regular, T_SMALL, &t, 0.0) > q.w - 44.0 && !t.is_empty() { t.remove(0); }
             f.draw(cv, Face::Regular, T_SMALL, q.x + 30.0, q.y + 18.5, &t, pal.ink, 1.0, 0.0);
-            let cx = q.x + 30.0 + f.measure(Face::Regular, T_SMALL, &t, 0.0) + 1.0;
+            let cx = f.caret_after(cv, Face::Regular, T_SMALL, q.x + 30.0, &t);
             cv.fill_rect(cx as i32, (q.y + 7.0) as i32, 1, 15, acc, 1.0);
         }
         let o = soft_sort(w);

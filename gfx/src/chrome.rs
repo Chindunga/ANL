@@ -664,13 +664,14 @@ pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &(Vec<
 
     icons::magnifier(cv, px + 30.0, py + 30.0, 22.0, ON_GLASS, 1.0);
     let qx = px + 56.0;
-    let qa = if v.query.is_empty() {
+    let caret = if v.query.is_empty() {
         f.draw(cv, Face::Regular, T_FIND, qx, py + 37.0, tr("Find files, apps and settings"), ON_GLASS_DIM, 0.8, 0.0);
-        0.0
+        qx + 2.0
     } else {
-        f.draw(cv, Face::Regular, T_FIND, qx, py + 37.0, v.query, WHITE, 1.0, 0.0)
+        f.draw(cv, Face::Regular, T_FIND, qx, py + 37.0, v.query, WHITE, 1.0, 0.0);
+        f.caret_after(cv, Face::Regular, T_FIND, qx, v.query)
     };
-    cv.fill_rrect(qx + qa + 2.0, py + 18.0, 2.0, 24.0, 1.0, acc, 1.0);
+    cv.fill_rrect(caret, py + 18.0, 2.0, 24.0, 1.0, acc, 1.0);
     let mut kx = px + pw - 20.0;
     for k in ["Space", "Super"] {
         let kw = f.measure(Face::Semibold, 11.0, k, 0.0) + 16.0;

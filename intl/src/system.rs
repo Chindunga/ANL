@@ -142,6 +142,9 @@ const TEXTS: &[[&str; 5]] = &[
     ["above your clearance", "über Ihrer Vertraulichkeitsstufe", "au-dessus de votre habilitation", "أعلى من مستوى تصريحك", "מעל רמת ההרשאה שלך"],
     // Apps, settings, the network.
     ["Wi-Fi is not available", "WLAN ist nicht verfügbar", "Le Wi-Fi n’est pas disponible", "واي فاي غير متاح", "‏Wi-Fi אינו זמין"],
+    ["Connected to '{}' ({}), channel {}, {} dBm", "Verbunden mit „{}“ ({}), Kanal {}, {} dBm", "Connecté à « {} » ({}), canal {}, {} dBm", "متصل بـ «{}» ({})، القناة {}، {} dBm", "מחובר אל „{}” ({}), ערוץ {}, {} dBm"],
+    ["Not connected", "Nicht verbunden", "Non connecté", "غير متصل", "לא מחובר"],
+    ["No network adapter", "Kein Netzwerkadapter", "Aucune carte réseau", "لا يوجد محول شبكة", "אין מתאם רשת"],
     ["installed {}", "installiert: {}", "installé : {}", "تم تثبيت {}", "הותקן {}"],
     ["{} is already installed", "{} ist schon installiert", "{} est déjà installé", "‏{} مثبّت بالفعل", "{} כבר מותקן"],
     ["{} is not available", "{} ist nicht verfügbar", "{} n’est pas disponible", "‏{} غير متاح", "{} אינו זמין"],
@@ -195,6 +198,7 @@ mod tests {
         assert_eq!(de("30.6 MiB free of 32.0 MiB"), "30.6 MiB von 32.0 MiB frei");
         assert_eq!(de("30.6 MiB free of 32.0 MiB (95%)"), "30.6 MiB von 32.0 MiB frei (95 %)");
         assert_eq!(de("Private to alice  ·  FAT32 disk, read-only"), "Nur für alice  ·  FAT32-Laufwerk, nur lesbar");
+        assert_eq!(de("Connected to 'Home' (WPA2-Personal, CCMP), channel 6, -42 dBm"), "Verbunden mit „Home“ (WPA2-Personal, CCMP), Kanal 6, -42 dBm");
         assert_eq!(de("every 60 min; last ran 2026-12-29 03:14"), "alle 60 min; zuletzt 2026-12-29 03:14");
         // Of the desktop's words, and of the news.
         assert_eq!(told(&l("he"), "30.6 MiB free of 32.0 MiB"), "\u{200F}\u{200E}30.6 MiB\u{200E} פנויים מתוך \u{200E}32.0 MiB\u{200E}");

@@ -111,6 +111,7 @@ fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String 
             }
             if dice.roll(4) == 0 { d.handle(Event::Key(Key::NextKeyboard), p); return "next keyboard".into(); }
             let (x, y) = (1280 - 14 - 14 - 36 - 12 - 36 * dice.roll(2) as i32, 12);
+            let x = if d.locale.rtl { 1279 - x } else { x };
             d.handle(Event::Pointer { x, y }, p); d.handle(Event::Button(true), p); d.handle(Event::Button(false), p);
             if dice.roll(2) == 0 { d.handle(Event::Wheel(dice.roll(5) as i32 - 2), p); }
             format!("speaker {x}")
@@ -122,6 +123,12 @@ fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String 
         },
         _ => match dice.roll(4) {
             0 => { let side = [Side::Right, Side::Right, Side::Left, Side::Above, Side::Below][dice.roll(5)]; let o = [Out { w: 640, h: 480, side, of: 0, id: 2, along: 0 }]; let n = dice.roll(2); d.set_outputs(&o[..n]).expect("fits"); format!("{n} more screens") }
+            1 if dice.roll(2) == 0 => {
+                // Another language, and with it perhaps the other side.
+                let tag = ["ar-EG", "he-IL", "de-DE", "en-GB"][dice.roll(4)];
+                d.access_command("locale", tag);
+                format!("locale {tag}")
+            }
             1 => { d.set_theme(dice.roll(2) == 0); "theme".into() }
             _ => { d.print(&["a line".into(), "another".into()]); "print".into() }
         },
@@ -134,7 +141,8 @@ fn run(seed: u64) -> Vec<String> {
     let (mut dice, p, mut now) = (Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), &mut Full::default(), 1000u64);
     let mut d = Desktop::new(1280, 800, fonts(), p, Vec::new(), "08:30".into());
     d.set_verify(true);
-    // Every other run on a desktop that runs from the right.
+    // Every other run on a desktop that runs from the right. (The words are those of the last run otherwise.)
+    d.access_command("locale", "en-GB");
     d.locale.rtl = seed % 2 == 0;
     d.render();
     d.take_damage();

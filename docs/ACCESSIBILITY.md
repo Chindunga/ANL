@@ -325,11 +325,17 @@ The QEMU suite also takes an Arabic screenshot: with ar-EG, the shelf tooltip an
 (`appkit/src/area.rs`, `Row`) and the name field in Files put the caret, clicks and marks there. A paragraph written from the right
 begins at the right edge; Left goes on in it and Right goes back. A vowel sign goes with its letter, except that Backspace takes it alone.
 
+**From the right.** In Arabic and Hebrew the whole desktop runs from the right: the bar, the shelf, menus, panels, questions, the sign-in
+screen, the system's own windows and those of programs ([SDK.md](SDK.md)). It is one mirror (`Canvas::turn`, gfx/src/canvas.rs) for what
+is drawn, and one for where the pointer is, what is drawn again and what the screen reader is told, so the layout code knows of one
+direction only. Left and Right go the way they are seen to go. Not mirrored are letters and digits, app and file symbols, pictures and
+the logo, the parts of a date and a time, the Terminal's text and the Player's picture and bar; and windows stay where they are on the
+screen. `gfx/tests/turned.rs` presses everything over the windows on two desktops, one from each side, and compares what comes of it;
+`gfx/tests/controls.rs` does it with every control of the system's windows.
+
 **Limitations:**
 - The Terminal shows every character in a column of its own, from the left.
 - Lines are broken as if the letters did not join, so an Arabic line may end a little early.
-- The windows of programs are laid out from the right for Arabic and Hebrew ([SDK.md](SDK.md)); the desktop's own windows and menus are not
-  yet, only text runs in them are reordered.
 - There are no fonts for Indic or CJK scripts.
 
 ## Keyboard layouts and dead keys

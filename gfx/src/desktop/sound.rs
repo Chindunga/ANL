@@ -115,7 +115,7 @@ impl Desktop {
     }
     /// The pointer moved with the slider.
     pub(super) fn sound_moved(&mut self, p: &mut dyn Provider) -> Redraw {
-        let n = volume::at(self.w as f32, self.cursor.0 as f32);
+        let n = volume::at(self.w as f32, self.over_at().0);
         if self.sound.now == Some((n, false)) { return Redraw::Cursor; }
         self.choose_volume((n, false), p);
         Redraw::Full
@@ -130,7 +130,7 @@ impl Desktop {
     /// A key while the panel is open; `None`: not for it.
     pub(super) fn sound_panel_key(&mut self, k: Key, p: &mut dyn Provider) -> Option<Redraw> {
         if !self.sound.open { return None; }
-        match k {
+        match self.over_key(k) {
             Key::Escape => self.set_sound(false),
             Key::Char(' ') | Key::Enter if self.sound.at == Spot::Bell => self.set_bell(self.sound.no_bell, p),
             _ if self.sound.now.is_none() => return None,

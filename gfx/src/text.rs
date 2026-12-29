@@ -247,6 +247,15 @@ impl Fonts {
     /// Lays out one line: glyphs in display order with their positions, and the advance.
     pub fn layout(&mut self, f: Face, size: f32, s: &str, tracking: f32) -> (Vec<Placed>, f32) { self.set(f, size, s, tracking, None, None) }
 
+    /// Where a caret (two pixels at most) goes behind what is typed: `text`, drawn with `draw` at `x`. That is where its last character
+    /// ends as it is read, so on the left of Hebrew and on the right of a number, whichever way the canvas goes.
+    pub fn caret_after(&mut self, cv: &Canvas, face: Face, size: f32, x: f32, text: &str) -> f32 {
+        let (cells, wide) = self.cells(face, size, text, from_right(text));
+        let (at, left) = (caret_x(&cells, text.len()), cells.last().is_some_and(|c| c.rtl));
+        let at = if cv.is_turned() { wide - at } else { at };
+        x + at + if left == cv.is_turned() { 1.0 } else { -2.0 }
+    }
+
     /// Where each character of a line stands, in the order they are written, and how wide the line is. `right` says that the paragraph
     /// it belongs to is written from right to left ([`from_right`]); its first letter need not be such a one.
     pub fn cells(&mut self, f: Face, size: f32, s: &str, right: bool) -> (Vec<Cell>, f32) {
@@ -495,6 +504,28 @@ mod tests {
             two.px.fill(0);
             f.draw_line(&mut two, Face::Regular, 15.0, 10.0, 30.0, s, from_right(s), 0xFFFFFF);
             assert!(one.px == two.px, "{s}, as a line");
+        }
+    }
+
+    /// Behind Hebrew the caret is on its left, behind Latin letters and numbers on their right, on either canvas.
+    #[test]
+    fn the_caret_is_behind_what_was_typed() {
+        let mut f = Fonts::new(R, S, M);
+        f.add_fallback(Script::Hebrew, HE);
+        let mut cv = Canvas::new(200, 40, 0);
+        for (s, left) in [("report", false), ("2-4", false), ("\u{5E9}\u{5DC}\u{5D5}\u{5DD}", true), ("\u{5E9} 12", true), ("a \u{5E9}\u{5DC}", false)] {
+            let w = f.measure(Face::Regular, 15.0, s, 0.0);
+            cv.turn(0);
+            let a = f.caret_after(&cv, Face::Regular, 15.0, 10.0, s);
+            cv.turn(200);
+            // (Two pixels wide, so that its other side is what the turned canvas counts from.)
+            let b = 200.0 - f.caret_after(&cv, Face::Regular, 15.0, 10.0, s) - 2.0;
+            assert!((a - 10.0 - (b - (200.0 - 10.0 - w))).abs() < 1.01, "{s}: {a} and {b}");
+            match s.contains(' ') {
+                // Where a number stands in Hebrew, or Hebrew in English, the caret is behind the last sign, inside the line.
+                true => assert!(a > 10.0 && a < 10.0 + w, "{s}: {a}"),
+                false => assert!(if left { a < 10.0 } else { a > 10.0 + w - 0.01 }, "{s}: {a}"),
+            }
         }
     }
 

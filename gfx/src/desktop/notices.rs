@@ -32,6 +32,7 @@ impl Desktop {
     /// A key while the keyboard is in the notification centre. None: it is for what is under it.
     pub(super) fn centre_key(&mut self, k: Key, p: &mut dyn Provider) -> Option<Redraw> {
         let at = self.centre.at.filter(|_| self.centre.open)?;
+        let k = self.over_key(k);
         let to = match k {
             Key::Escape | Key::Notifications => { self.set_centre(false); return Some(Redraw::Full); }
             // Tab goes around, as in every window; the arrows stop at the ends.
@@ -270,9 +271,9 @@ impl Desktop {
 
     /// The toast stays while the pointer is on it, and goes when its time is over. True if it went.
     pub(super) fn toast_tick(&mut self) -> bool {
-        let (now, (x, y), w) = (self.now, self.cursor, self.w as f32);
+        let (now, (x, y), w) = (self.now, self.over_at(), self.w as f32);
         let Some(t) = self.toast.as_mut().filter(|t| t.since != 0) else { return false };
-        if now + TOAST_SPRING_MS >= t.until && self.locked.is_none() && lock::toast_rect(w, t).contains(x as f32, y as f32) { t.until = now + 2 * TOAST_SPRING_MS + 500; }
+        if now + TOAST_SPRING_MS >= t.until && self.locked.is_none() && lock::toast_rect(w, t).contains(x, y) { t.until = now + 2 * TOAST_SPRING_MS + 500; }
         if now < t.until { return false; }
         self.toast_gone();
         true

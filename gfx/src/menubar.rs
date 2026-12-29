@@ -72,18 +72,19 @@ pub struct Menu {
 }
 
 impl Menu {
-    /// `items` under the title `name` at `spot`, on a screen of `w` x `h`. Items there is no room for are left out.
-    pub fn new(f: &mut Fonts, title: usize, name: String, spot: Rect, mut items: Vec<Item>, front: Option<App>, w: f32, h: f32) -> Menu {
+    /// `items` under the title `name` at `spot`, on a screen of `w` x `h`. Items there is no room for are left out. In a
+    /// language from the `right` its right edge is the title's.
+    pub fn new(f: &mut Fonts, title: usize, name: String, spot: Rect, mut items: Vec<Item>, front: Option<App>, w: f32, h: f32, right: bool) -> Menu {
         let top = BAR_H + 4.0;
         let (pw, high) = Menu::fit(f, &mut items, h - 8.0 - top);
-        Menu { title, name, spot, on: 0, items, sel: None, front, panel: Rect::new(spot.x.min(w - pw - 8.0).max(0.0), top, pw, high), held: false }
+        Menu { title, name, spot, on: 0, items, sel: None, front, panel: Rect::new(if right { (spot.x + spot.w - pw).max(8.0).min(w - pw) } else { spot.x.min(w - pw - 8.0).max(0.0) }, top, pw, high), held: false }
     }
 
     /// `items` for what is called `name` and is at (`x`, `y`): beside that point, inside `room`, which is on display `on`.
-    pub fn here(f: &mut Fonts, name: String, (x, y): (f32, f32), mut items: Vec<Item>, front: Option<App>, on: usize, room: Rect) -> Menu {
+    pub fn here(f: &mut Fonts, name: String, (x, y): (f32, f32), mut items: Vec<Item>, front: Option<App>, on: usize, room: Rect, from_right: bool) -> Menu {
         let (pw, high) = Menu::fit(f, &mut items, room.h);
         let (right, low) = (room.x + room.w, room.y + room.h);
-        let px = if x + pw <= right { x } else { x - pw };
+        let px = if from_right { if x - pw >= room.x { x - pw } else { x } } else if x + pw <= right { x } else { x - pw };
         let panel = Rect::new(px.min(right - pw).max(room.x), y.min(low - high).max(room.y), pw, high).snap();
         Menu { title: HERE, name, spot: Rect::new(panel.x, panel.y, 0.0, 0.0), on, items, sel: None, front, panel, held: false }
     }
@@ -140,10 +141,16 @@ impl Menu {
         Rect::new(x0, 0.0, x1 - x0, p.y + p.h)
     }
 
-    /// `by`: how far its display is on the canvas from where it is on the desktop.
-    pub fn draw(&self, cv: &mut Canvas, f: &mut Fonts, accent: Color, by: (i32, i32)) {
-        let by = |r: Rect| Rect::new(r.x + by.0 as f32, r.y + by.1 as f32, r.w, r.h);
-        let (s, p) = (self.spot, by(self.panel));
+    /// `by`: how far its display is on the canvas from where it is on the desktop. From the `right`: turned round in its place.
+    pub fn draw(&self, cv: &mut Canvas, f: &mut Fonts, accent: Color, by: (i32, i32), right: bool) {
+        let w = cv.w;
+        cv.turned(if right { w } else { 0 }, |cv| self.draw_from(cv, f, accent, by));
+    }
+    fn draw_from(&self, cv: &mut Canvas, f: &mut Fonts, accent: Color, by: (i32, i32)) {
+        let (w, turned) = (cv.w as f32, cv.is_turned());
+        let there = |r: Rect| if turned { Rect::new(w - r.x - r.w, r.y, r.w, r.h) } else { r };
+        let by = |r: Rect| there(Rect::new(r.x + by.0 as f32, r.y + by.1 as f32, r.w, r.h));
+        let (s, p) = (there(self.spot), by(self.panel));
         if self.title != HERE { cv.fill_rrect(s.x, s.y + 4.0, s.w, s.h - 8.0, 7.0, WHITE, 0.18); }
         cv.shadow(p.x, p.y + MENU_SHADOW.0, p.w, p.h, 12.0, MENU_SHADOW.1, BLACK, 0.42);
         cv.fill_rrect(p.x, p.y, p.w, p.h, 12.0, GLASS_TINT, 0.97);

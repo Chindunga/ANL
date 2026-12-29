@@ -146,6 +146,8 @@ impl Desktop {
     /// While the sheet is up it takes every event.
     pub(super) fn asking_event(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
         let (w, h) = (self.w as f32, self.h as f32);
+        let (px, py) = self.over_at();
+        let right = self.locale.rtl;
         let Some(s) = self.asking.as_mut() else { return Redraw::None };
         match ev {
             Event::Pointer { x, y } => { self.cursor = self.onto_outputs(x, y); return Redraw::Cursor; }
@@ -153,7 +155,7 @@ impl Desktop {
                 if down == self.button { return Redraw::None; }
                 self.button = down;
                 if !down { return Redraw::None; }
-                match filesheet::hit(w, h, s, self.cursor.0 as f32, self.cursor.1 as f32) {
+                match filesheet::hit(w, h, s, px, py) {
                     Some(Some(Stop::Name)) => { s.at = Stop::Name; s.marked = 0; s.caret = s.name.len(); }
                     Some(Some(Stop::Go)) => return self.asking_go(p),
                     Some(None) => return Redraw::None,
@@ -164,7 +166,8 @@ impl Desktop {
             }
             Event::Held(_) | Event::With { .. } | Event::Wheel(_) | Event::Menu => return Redraw::None,
             Event::Key(Key::Lock) => { self.lock("Super+L", p); return Redraw::Full; }
-            Event::Key(k) => match (k, s.at) {
+            // (In the name it is the name's own language that says where Left is.)
+            Event::Key(k) => match (if s.at == Stop::Name { k } else { k.read(right) }, s.at) {
                 (Key::Escape, _) | (Key::Enter | Key::Char(' '), Stop::Cancel) => return self.asking_close(),
                 (Key::Enter, _) | (Key::Char(' '), Stop::Go) => return self.asking_go(p),
                 (Key::Tab, _) | (Key::Down | Key::Right, Stop::Cancel | Stop::Go) => s.step(false),

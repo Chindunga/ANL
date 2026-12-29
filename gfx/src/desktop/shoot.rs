@@ -192,7 +192,7 @@ impl Desktop {
                 _ => return Some(Redraw::None),
             },
         }
-        for r in [old, self.pick_damage()] { self.present_rect(r); }
+        for r in [old, self.pick_damage()] { let r = self.pixels(r); self.comp.present(r); }
         Some(Redraw::Full)
     }
 

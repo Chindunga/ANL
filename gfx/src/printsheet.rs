@@ -266,7 +266,8 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h
             let t = s.value(at);
             let t = f.fit(Face::Semibold, T_BODY, &t, r.w - 90.0, "\u{2026}");
             f.draw_right(cv, Face::Semibold, T_BODY, r.x + r.w - 14.0, y, &t, ink, 1.0);
-            if on { cv.fill_rect((r.x + r.w - 12.0) as i32, (r.y + r.h * 0.5 - 8.0) as i32, 1, 16, ON_GLASS, 1.0); }
+            let x = r.x + r.w - 14.0 - f.measure(Face::Semibold, T_BODY, &t, 0.0);
+            if on { cv.fill_rect(f.caret_after(cv, Face::Semibold, T_BODY, x, &t) as i32, (r.y + r.h * 0.5 - 8.0) as i32, 1, 16, ON_GLASS, 1.0); }
             continue;
         }
         // The two ends say that there is more both ways.

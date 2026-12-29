@@ -118,16 +118,19 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h
         let on = s.at == Stop::Name;
         cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, WHITE, 0.08);
         cv.stroke_rrect(r.x, r.y, r.w, r.h, 9.0, if on { 1.6 } else { 1.0 }, if on { accent } else { WHITE }, if on { 0.9 } else { 0.16 });
+        // A name stands as its own language has it, also in a sheet from the right.
+        cv.upright(r.x, r.w, |cv, left| {
         // Of a long name that part is shown where the caret is. (Names may be written from the right.)
         let (right, was) = (from_right(&s.name), cv.clip());
         let (cells, wide) = f.cells(Face::Regular, T_BODY, &s.name, right);
         let at = caret_x(&cells, s.caret);
-        let x = r.x + 12.0 + line_start(wide, right, r.w - 26.0, Some(at));
-        cv.set_clip(Some((was.0.max(r.x as usize + 8), was.1, was.2.min((r.x + r.w) as usize - 8), was.3)));
+        let x = left + 12.0 + line_start(wide, right, r.w - 26.0, Some(at));
+        cv.set_clip(Some((was.0.max(left as usize + 8), was.1, was.2.min((left + r.w) as usize - 8), was.3)));
         for (a, b) in stretches(&cells, 0, s.marked) { cv.fill_rrect(x + a - 2.0, r.y + 9.0, b - a + 4.0, 20.0, 4.0, accent, if on { 0.45 } else { 0.2 }); }
         f.draw_line(cv, Face::Regular, T_BODY, x, r.y + 23.5, &s.name, right, ON_GLASS);
         if on { cv.fill_rect((x + at) as i32, r.y as i32 + 10, 2, 18, ON_GLASS, 0.95); }
         cv.set_clip(Some(was));
+        });
     }
     if !s.msg.is_empty() {
         let t = f.fit(Face::Regular, T_SMALL, &told(&s.msg), p.w - 44.0, "\u{2026}");

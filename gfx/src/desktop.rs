@@ -845,8 +845,28 @@ impl Desktop {
         let r = desk_region(self.comp.fold, x0.max(self.bounds().0), y0.max(self.bounds().1), x1, y1.max(0));
         self.comp.present(r);
     }
-    /// The pixels of the primary output that `r` touches.
-    fn on_screen(&self, r: Rect) -> Region {
+    /// What lies over the windows (the bar, the shelf, panels, questions, the sign-in screen) is laid out from the left and,
+    /// where the language runs from the right, drawn from there on the primary output: how wide that is, or 0.
+    fn over(&self) -> usize { if self.locale.rtl { self.w } else { 0 } }
+    /// Where a point of the screen is for what lies over the windows.
+    fn over_x(&self, x: f32) -> f32 { if self.locale.rtl { other_side(self.w as f32, x) } else { x } }
+    fn over_at(&self) -> (f32, f32) { (self.over_x(self.cursor.0 as f32), self.cursor.1 as f32) }
+    /// And the other way: where on the screen something of it is.
+    fn over_place(&self, r: Rect) -> Rect { if self.locale.rtl { Rect::new(self.w as f32 - r.x - r.w, r.y, r.w, r.h) } else { r } }
+    /// The same for what it tells the screen reader.
+    fn over_node(&self, mut n: crate::a11y::Node) -> crate::a11y::Node {
+        if self.locale.rtl {
+            n.bounds = self.over_place(n.bounds);
+            n.children = core::mem::take(&mut n.children).into_iter().map(|c| self.over_node(c)).collect();
+        }
+        n
+    }
+    /// An arrow key in it: Left goes on where it runs from the right.
+    fn over_key(&self, k: Key) -> Key { k.read(self.locale.rtl) }
+    /// The pixels of the primary output that `r`, a part of what lies over the windows, touches.
+    fn on_screen(&self, r: Rect) -> Region { self.pixels(self.over_place(r)) }
+    /// The pixels of the primary output in `r`.
+    fn pixels(&self, r: Rect) -> Region {
         Region::from_i32(r.x.max(0.0) as i32, r.y.max(0.0) as i32, (libm::ceilf(r.x + r.w) as i32).min(self.w as i32), (libm::ceilf(r.y + r.h) as i32).min(self.h as i32))
     }
 
@@ -1004,8 +1024,9 @@ impl Desktop {
                 if down == self.button { return Redraw::None; }
                 self.button = down;
                 if !down { return Redraw::None; }
+                let (x, y) = self.over_at();
                 let Some(s) = self.sheet.as_mut() else { return Redraw::None };
-                match printsheet::hit(w, h, s, self.cursor.0 as f32, self.cursor.1 as f32) {
+                match printsheet::hit(w, h, s, x, y) {
                     Some(printsheet::Hit::Row(i)) => { s.choose(i); s.at = printsheet::At::Printers; }
                     Some(printsheet::Hit::Cell(at, by)) => {
                         if !s.has(at) { return Redraw::None; }
@@ -1021,6 +1042,7 @@ impl Desktop {
             Event::Wheel(n) => { let Some(s) = self.sheet.as_mut() else { return Redraw::None }; s.step(n.clamp(-100, 100) as isize); }
             Event::Key(Key::Lock) => { self.lock("Super+L", p); return Redraw::Full; }
             Event::Key(k) => {
+                let k = self.over_key(k);
                 let Some(s) = self.sheet.as_mut() else { return Redraw::None };
                 match k {
                     Key::Escape => return self.close_sheet(),
@@ -1786,7 +1808,10 @@ impl Desktop {
             let (ax0, ay0, ax1, ay1) = (e.x0 as usize, e.y0 as usize, e.x1 as usize, e.y1 as usize);
             if ax0 < x1 && x0 < ax1 && ay0 < y1 && y0 < ay1 {
                 self.comp.back.copy_rect_from(&self.comp.under, ax0, ay0, ax1, ay1);
+                let over = self.over();
+                self.comp.back.turn(over);
                 self.draw_toast();
+                self.comp.back.turn(0);
                 x0 = x0.min(ax0); y0 = y0.min(ay0); x1 = x1.max(ax1); y1 = y1.max(ay1);
             }
         }
@@ -1889,7 +1914,7 @@ impl Desktop {
     /// label) and the focused window (its outline goes while Find has the keys).
     fn find_damage(&mut self) {
         let (px, py, pw, ph) = chrome::find_rect(self.w as f32, chrome::FIND_ROWS);
-        self.comp.present(Region::from_i32(px as i32 - 64, py as i32 - 48, (px + pw) as i32 + 64, (py + ph) as i32 + 80));
+        self.present_rect(Rect::new(px - 64.0, py - 48.0, pw + 128.0, ph + 128.0));
         self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
         let (_, sy, _, _) = chrome::shelf_layout(self.w as f32, self.h as f32);
         self.dirty_region(Region::from_i32(0, sy as i32 - 48, self.w as i32, self.h as i32));
@@ -2295,7 +2320,7 @@ impl Desktop {
     }
 
     fn lock_press(&mut self, p: &mut dyn Provider) -> Redraw {
-        let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+        let (x, y) = self.over_at();
         let sign = self.typing_sign();
         let Some(l) = self.locked.as_mut() else { return Redraw::None };
         if l.pending { return Redraw::None; }
@@ -2330,6 +2355,7 @@ impl Desktop {
     }
 
     fn lock_key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
+        let k = self.over_key(k);
         let power = lock::layout(self.w as f32, self.h as f32, 1, 0).power;
         let Some(l) = self.locked.as_mut() else { return Redraw::None };
         if l.pending { return Redraw::None; }
@@ -2679,7 +2705,7 @@ impl Desktop {
     /// The wheel turned by `n` steps, down for more than 0: what is under the pointer scrolls, in front or not.
     fn wheel(&mut self, n: i32, p: &mut dyn Provider) -> Redraw {
         let n = n.clamp(-100, 100);
-        let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+        let (x, y) = self.over_at();
         let w = self.w as f32;
         if self.centre.open && centre::panel_rect(w).contains(x, y) {
             if !self.centre.scroll(n as isize) { return Redraw::None; }
@@ -2688,6 +2714,7 @@ impl Desktop {
         }
         if let Some(r) = self.sound_wheel(n, x, y, p) { return r; }
         if self.find_open || self.switcher.is_some() || self.wifi.as_ref().is_some_and(|m| wifimenu::panel_rect(w, m).contains(x, y)) { return Redraw::None; }
+        let x = self.cursor.0 as f32;
         let Some(i) = (0..self.wins.len()).rev().find(|&i| !self.wins[i].min && self.wins[i].r.contains(x, y)) else { return Redraw::None };
         if let App::Client(slot) = self.wins[i].app {
             let (Some(c), Some((cx, cy))) = (self.clients.iter().find(|c| c.slot == slot), self.client_point(slot)) else { return Redraw::None };
@@ -2731,7 +2758,7 @@ impl Desktop {
     }
 
     fn press(&mut self, p: &mut dyn Provider) -> Redraw {
-        let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+        let (x, y) = self.over_at();
         let wf = self.w as f32;
         let batt = self.battery.is_some();
         let inside = |r: (f32, f32, f32, f32)| x >= r.0 && y >= r.1 && x < r.0 + r.2 && y < r.1 + r.3;
@@ -2793,6 +2820,7 @@ impl Desktop {
             return Redraw::None;
         }
         // Windows, top-most first.
+        let x = self.cursor.0 as f32;
         for i in (0..self.wins.len()).rev() {
             if self.wins[i].min || !self.wins[i].r.contains(x, y) { continue; }
             let top = self.wins.len() - 1;
@@ -3052,7 +3080,7 @@ impl Desktop {
         }
         if let Some(slot) = self.shelf_focus {
             let len = chrome::SHELF_ITEMS.len();
-            let next = match k {
+            let next = match self.over_key(k) {
                 Key::Left | Key::BackTab => Some((slot + len - 1) % len),
                 Key::Right | Key::Tab => Some((slot + 1) % len),
                 Key::Home => Some(0),
@@ -3082,7 +3110,7 @@ impl Desktop {
             // Typing and moving the selection change only the panel (at its tallest, with its shadow: blur 40
             // reaches 60 px, offset 18 down).
             let (px, py, pw, ph) = chrome::find_rect(self.w as f32, chrome::FIND_ROWS);
-            self.comp.present(Region::from_i32(px as i32 - 64, py as i32 - 48, (px + pw) as i32 + 64, (py + ph) as i32 + 80));
+            self.present_rect(Rect::new(px - 64.0, py - 48.0, pw + 128.0, ph + 128.0));
             return Redraw::Full;
         }
         match k {
@@ -3310,7 +3338,7 @@ impl Desktop {
                 self.button = down;
                 if !down { return Redraw::None; }
                 let l = sysui::elevation_layout(self.w as f32, self.h as f32);
-                let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+                let (x, y) = self.over_at();
                 if l.cancel.contains(x, y) { self.elevate_answer(false, p) }
                 else if l.allow.contains(x, y) { self.elevate_answer(true, p) }
                 else { Redraw::None }
@@ -3339,7 +3367,7 @@ impl Desktop {
                 self.button = down;
                 if !down { return Redraw::None; }
                 let l = sysui::prompt_layout(self.w as f32, self.h as f32);
-                let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+                let (x, y) = self.over_at();
                 if l.deny.contains(x, y) { self.prompt_answer(Answer::Deny, p) }
                 else if l.once.contains(x, y) { self.prompt_answer(Answer::Once, p) }
                 else if l.always.contains(x, y) { self.prompt_answer(Answer::Always, p) }
@@ -3347,6 +3375,7 @@ impl Desktop {
             }
             Event::Wheel(_) | Event::Held(_) | Event::With { .. } | Event::Menu => Redraw::None,
             Event::Key(k) => {
+                let k = self.over_key(k);
                 let Some((_, f)) = self.prompt.as_mut() else { return Redraw::None };
                 match k {
                     Key::Escape => return self.prompt_answer(Answer::Deny, p),
@@ -3924,14 +3953,14 @@ impl Desktop {
             // The code to write down is for the eyes: it is not said, and not logged.
             if !ls.msg.is_empty() { d = d.child(Node::new(Role::Status, crate::theme::told(&ls.msg), full).live(Live::Said)); }
             else if self.typing.caps { d = d.child(Node::new(Role::Status, tr("Caps Lock is on."), full).live(Live::Said)); }
-            return self.typing_node().into_iter().chain(self.sound_told()).chain(self.typing_told()).fold(root.child(d), |r, n| r.child(n));
+            return self.typing_node().into_iter().chain(self.sound_told()).chain(self.typing_told()).fold(root.child(self.over_node(d)), |r, n| r.child(self.over_node(n)));
         }
         if let Some(s) = self.sheet.as_ref().filter(|_| self.prompt.is_none() && self.elevate.is_none()) {
-            return root.child(s.node(wf, hf));
+            return root.child(self.over_node(s.node(wf, hf)));
         }
-        if let Some(d) = self.asking_node().filter(|_| self.prompt.is_none() && self.elevate.is_none()) { return root.child(d); }
+        if let Some(d) = self.asking_node().filter(|_| self.prompt.is_none() && self.elevate.is_none()) { return root.child(self.over_node(d)); }
         if let Some(m) = self.menu_node().filter(|_| self.prompt.is_none() && self.elevate.is_none()) { return root.child(m); }
-        if let Some(n) = self.sound_node().filter(|_| self.prompt.is_none() && self.elevate.is_none()) { return root.child(n); }
+        if let Some(n) = self.sound_node().filter(|_| self.prompt.is_none() && self.elevate.is_none()) { return root.child(self.over_node(n)); }
         // The Wi-Fi menu has the keys while open: its rows, or its passphrase field (how many characters, never which).
         if let Some(m) = &self.wifi {
             let panel = crate::wifimenu::panel_rect(wf, m);
@@ -3954,10 +3983,10 @@ impl Desktop {
                 d = d.child(Node::new(Role::TextField, name, crate::wifimenu::row_rect(wf, m, k.max(1))).value(secret_value(m.pass.chars().count())).states(FOCUSED));
             }
             if !m.msg.is_empty() { d = d.child(Node::new(Role::Status, crate::theme::told(&m.msg), panel).live(Live::Said)); }
-            return root.child(d);
+            return root.child(self.over_node(d));
         }
         let bar = self.bar_menus.iter().fold(Node::new(Role::MenuBar, tr("Bar"), Rect::new(0.0, 0.0, wf, BAR_H)), |b, (_, r, name)| b.child(Node::new(Role::Menu, name.as_str(), *r)));
-        root = root.child(self.bar_nodes(bar.child(Node::new(Role::Status, tr("Clock"), Rect::new(0.0, 0.0, wf, BAR_H)).value(self.clock.clone()))));
+        root = root.child(self.over_node(self.bar_nodes(bar.child(Node::new(Role::Status, tr("Clock"), Rect::new(0.0, 0.0, wf, BAR_H)).value(self.clock.clone())))));
         let (_, _, _, items) = chrome::shelf_layout(wf, hf);
         let mut shelf = Node::new(Role::Toolbar, tr("Shelf"), Rect::new(0.0, hf - SHELF_H - 12.0, wf, SHELF_H));
         let n = chrome::SHELF_ITEMS.len();
@@ -3965,7 +3994,7 @@ impl Desktop {
             let b = Rect::new(cx - SHELF_ICON * 0.5, hf - 12.0 - SHELF_H + 10.0, SHELF_ICON, SHELF_ICON);
             shelf = shelf.child(Node::new(Role::Button, crate::theme::tr(it.label()), b).pos(i, n).states(if self.shelf_focus == Some(i) { FOCUSED } else { 0 }));
         }
-        root = root.child(shelf);
+        root = root.child(self.over_node(shelf));
         let front = self.keyboard_app();
         for (i, w) in self.wins.iter().enumerate().rev() {
             let name = match w.app { App::Client(slot) => self.clients.iter().find(|c| c.slot == slot).map(|c| c.title.clone()).unwrap_or_default(), a => String::from(crate::theme::tr(a.name())) };
@@ -4021,7 +4050,7 @@ impl Desktop {
                 for (k, l) in labels.iter().enumerate() { row = row.child(Node::new(Role::Button, *l, centre::button_rect(r, &labels, k))); }
                 d = d.child(row);
             }
-            root = root.child(d);
+            root = root.child(self.over_node(d));
         }
         if let Some((open, sel, _)) = &self.switcher {
             let r = centre::switcher_rect(wf, hf, open.len());
@@ -4029,7 +4058,7 @@ impl Desktop {
                 let (name, own) = match a { App::Client(slot) => (self.clients.iter().find(|c| c.slot == *slot).map(|c| c.title.clone()).unwrap_or_default(), OWN_NAME), a => (String::from(crate::theme::tr(a.name())), 0) };
                 l.child(Node::new(Role::ListItem, name, r).pos(i, open.len()).states(own | if i == *sel { SELECTED | FOCUSED } else { 0 }))
             });
-            root = root.child(list);
+            root = root.child(self.over_node(list));
         }
         if self.find_open {
             let (x, y, pw, _) = chrome::find_rect(wf, self.hits.len());
@@ -4038,13 +4067,13 @@ impl Desktop {
             for (i, h) in self.hits.iter().enumerate() {
                 f = f.child(Node::new(Role::ListItem, h.name.clone(), Rect::new(x, chrome::find_row_y(wf, i), pw, 48.0)).pos(i, k).states(if i == self.sel { SELECTED | FOCUSED } else { 0 }));
             }
-            root = root.child(f);
+            root = root.child(self.over_node(f));
         }
         if let Some((req, f)) = &self.prompt {
             let g = sysui::prompt_layout(wf, hf);
             let mut d = Node::new(Role::Dialog, tf("{} asks for {}", &[&crate::theme::said(&req.app), &tr(apppkg::Perms(req.perm).title())]), g.card).value(said(&req.what)).states(OWN_VALUE);
             for (i, (name, r)) in sysui::PROMPT_BUTTONS.iter().zip([g.deny, g.once, g.always]).enumerate() { d = d.child(Node::new(Role::Button, tr(name), r).pos(i, 3).states(if i == *f { FOCUSED } else { 0 })); }
-            root = root.child(d);
+            root = root.child(self.over_node(d));
         }
         if let Some(e) = &self.elevate {
             let g = sysui::elevation_layout(wf, hf);
@@ -4052,14 +4081,15 @@ impl Desktop {
                 .child(Node::new(Role::TextField, "PIN", g.field).value(secret_value(e.pin.chars().count())).states(FOCUSED))
                 .child(Node::new(Role::Button, tr("Don't allow"), g.cancel)).child(Node::new(Role::Button, tr("Allow"), g.allow));
             if !e.msg.is_empty() { d = d.child(Node::new(Role::Status, crate::theme::told(&e.msg), g.card).live(Live::Said)); }
-            root = root.child(d);
+            root = root.child(self.over_node(d));
         }
         if let Some(t) = &self.toast {
             let (r, labels) = (lock::toast_rect(wf, t), t.labels());
             let shown = Node::new(Role::Status, t.title.clone(), full).value(t.body.clone());
-            root = root.child(labels.iter().enumerate().fold(shown, |n, (k, l)| n.child(Node::new(Role::Button, *l, centre::button_rect(r, &labels, k)))));
+            root = root.child(self.over_node(labels.iter().enumerate().fold(shown, |n, (k, l)| n.child(Node::new(Role::Button, *l, centre::button_rect(r, &labels, k))))));
         }
-        self.placing_nodes().into_iter().chain(self.desk_node()).chain(self.typing_told()).chain(self.sound_told()).chain(self.pick_nodes()).fold(root, |r, n| r.child(n))
+        let root = self.placing_nodes().into_iter().chain(self.desk_node()).chain(self.typing_told()).chain(self.sound_told()).fold(root, |r, n| r.child(self.over_node(n)));
+        self.pick_nodes().into_iter().fold(root, |r, n| r.child(n))
     }
 
     /// The Unicode input method. Returns the key to handle (a composed character, or `k` untouched), or None
@@ -4660,7 +4690,7 @@ impl Desktop {
                 ShelfItem::Settings => 3, ShelfItem::Notes => 4, ShelfItem::Public => 5,
             }]
         };
-        let shelf_focus = self.shelf_focus.map(|i| items[i]);
+        let (shelf_focus, over) = (self.shelf_focus.map(|i| items[i]), self.over());
         // A program's window goes by its title.
         let front = top.and_then(|i| match self.wins[i].app { App::Client(slot) => self.clients.iter().find(|c| c.slot == slot), _ => None }).map(|c| c.title.clone());
         let app = front.as_deref().unwrap_or_else(|| top.map_or("Aurora", |i| crate::theme::tr(self.wins[i].app.name())));
@@ -4674,6 +4704,7 @@ impl Desktop {
         let (clock, user, fonts, menus) = (&self.clock, &self.user, &mut self.fonts, &self.bar_menus);
         self.comp.compose(&scene, &mut |cv: &mut Canvas| {
             if let Some(r) = outline { Self::focus_outline(cv, r, WIN_R); }
+            cv.turn(over);
             chrome::shelf(cv, &running, accent, wf, hf);
             if let Some((item, x)) = shelf_focus {
                 let side = SHELF_ICON + 8.0;
@@ -4686,6 +4717,7 @@ impl Desktop {
             }
             let info = BarInfo { app: &app, clock, find_open, accent, user, admin, unread, net, battery, volume, menus, desks, keys };
             chrome::bar_animated(cv, fonts, &info, wf, net_visual);
+            cv.turn(0);
         });
         self.trace.append(&mut self.comp.trace);
         self.backdrop = None;
@@ -4873,13 +4905,14 @@ impl Desktop {
         if partial && self.find_open { let (x, y, w, h) = chrome::find_rect(self.w as f32, chrome::FIND_ROWS); self.under_glass(Rect::new(x, y, w, h), false); }
         if partial && self.toast.is_some() { self.under_glass(lock::toast_extent(self.w as f32), self.toast_at != self.toast_dx()); }
         if partial && (self.ime.is_some() || !self.ime_caption.is_empty()) {
-            let (x, y) = (self.w as i32 - 222, self.h as i32 - 142);
-            self.comp.also(Region::from_i32(x, y, x + 184, y + 44));
+            let r = self.on_screen(Rect::new(self.w as f32 - 222.0, self.h as f32 - 142.0, 184.0, 44.0));
+            self.comp.also(r);
             if self.ime.is_none() { self.ime_caption.clear(); }
         }
         if partial && !(self.caption_now().is_empty() && self.caption_drawn.is_empty()) {
             let r = self.caption_rect();
-            self.comp.also(Region::from_i32(r.x as i32 - 2, r.y as i32 - 2, (r.x + r.w) as i32 + 2, (r.y + r.h) as i32 + 2));
+            let r = self.on_screen(Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0));
+            self.comp.also(r);
         }
         if partial {
             // The pointer is drawn again: where it was and where it is now.
@@ -4913,6 +4946,8 @@ impl Desktop {
         if let Some(l) = self.locked.as_mut() {
             if l.pending { l.shown = true; }
             if self.lock_bg.is_none() { self.lock_bg = Some(self.lock_backdrop()); }
+            let over = self.over();
+            self.comp.back.turn(over);
             let keys = (self.typing_sign().map(|_| self.typing.keys.now()), self.typing.caps);
             if self.parts.is_empty() {
                 lock::render(&mut self.comp.back, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent, self.net, self.battery, keys);
@@ -4920,6 +4955,7 @@ impl Desktop {
                 // The sign-in screen is laid out on the primary output; the extended one goes dark, so no
                 // window shows there while the screen is locked.
                 let mut prim = Canvas::new(self.w, self.h, 0);
+                prim.turn(over);
                 lock::render(&mut prim, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent, self.net, self.battery, keys);
                 let cw = self.comp.back.w;
                 for y in 0..self.h {
@@ -4931,6 +4967,7 @@ impl Desktop {
             self.draw_sound();
             self.draw_toast();
             self.draw_caption();
+            self.comp.back.turn(0);
             self.saved_at = None;
             self.draw_cursor();
             return;
@@ -4949,7 +4986,10 @@ impl Desktop {
     /// on the other output that is next in memory, which may stand somewhere else.
     fn render_overlays(&mut self) {
         self.comp.back.set_clip(Some((0, 0, self.w, self.h)));
+        let over = self.over();
+        self.comp.back.turn(over);
         self.draw_overlays();
+        self.comp.back.turn(0);
         self.comp.back.set_clip(None);
         self.keep_shot();
         self.saved_at = None;
@@ -4964,7 +5004,7 @@ impl Desktop {
                 let (px, py, pw, ph) = chrome::find_rect(wf, chrome::FIND_ROWS);
                 let (x0, y0) = (px as usize, py as usize);
                 let (x1, y1) = ((px + pw) as usize + 1, (py + ph) as usize + 1);
-                let b = self.comp.under.blur_region(x0, y0, x1, y1, 16);
+                let b = self.comp.under.turned(self.over(), |cv| cv.blur_region(x0, y0, x1, y1, 16));
                 self.backdrop = Some((b, x0, y0, x1.min(self.w) - x0));
             }
             let v = FindView { query: &self.query, sel: self.sel, hits: &self.hits, user: &self.user, admin: self.admin, accent: self.accent };
@@ -4973,12 +5013,15 @@ impl Desktop {
         if self.centre.open { centre::panel(&mut self.comp.back, &mut self.fonts, &self.centre, self.accent, self.w as f32); }
         if let Some(m) = &self.wifi { wifimenu::panel(&mut self.comp.back, &mut self.fonts, m, self.accent, self.w as f32); }
         if let Some(m) = &self.menu {
-            // One for something on an extended output shows there.
+            // One for something on an extended output shows there: it is where it is on the screen, not turned with the rest.
+            self.comp.back.turn(0);
             let clip = self.comp.back.clip();
             let part = m.on.checked_sub(1).and_then(|k| self.parts.get(k));
             if let Some(p) = part { self.comp.back.set_clip(Some((p.cx as usize, 0, (p.cx + p.w) as usize, p.h as usize))); }
-            m.draw(&mut self.comp.back, &mut self.fonts, self.accent, part.map_or((0, 0), |p| p.shift()));
+            m.draw(&mut self.comp.back, &mut self.fonts, self.accent, part.map_or((0, 0), |p| p.shift()), self.locale.rtl);
             self.comp.back.set_clip(Some(clip));
+            let over = self.over();
+            self.comp.back.turn(over);
         }
         self.draw_keys();
         if let Some(s) = &self.sheet { printsheet::panel(&mut self.comp.back, &mut self.fonts, s, self.accent, self.w as f32, self.h as f32); }
@@ -5000,9 +5043,11 @@ impl Desktop {
         self.draw_typing();
         self.draw_sound();
         self.draw_toast();
+        self.draw_caption();
+        // Beside the pointer, and round a part of the screen.
+        self.comp.back.turn(0);
         self.draw_label();
         self.draw_pick();
-        self.draw_caption();
     }
 
     /// Where the screen reader's caption strip goes: under the bar, centred.

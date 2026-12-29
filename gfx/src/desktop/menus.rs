@@ -188,11 +188,12 @@ impl Desktop {
     }
 
     /// The bar's menu under this point.
+    /// (`x` counts as for what lies over the windows: `over_x`.)
     pub(super) fn menu_under(&self, x: f32, y: f32) -> Option<usize> { self.bar_menus.iter().find(|m| m.1.contains(x, y)).map(|m| m.0) }
 
     /// Opens a menu; from the keyboard its first item is chosen already.
     pub(super) fn open_menu(&mut self, title: usize, keyboard: bool, p: &mut dyn Provider) {
-        let Some((spot, name)) = self.bar_menus.iter().find(|m| m.0 == title).map(|m| (m.1, m.2.clone())) else { return };
+        let Some((spot, name)) = self.bar_menus.iter().find(|m| m.0 == title).map(|m| (self.over_place(m.1), m.2.clone())) else { return };
         if self.menu.is_none() {
             if self.centre.open { self.set_centre(false); }
             if self.wifi.is_some() { self.set_wifi(false, p); }
@@ -205,7 +206,7 @@ impl Desktop {
         self.drop_menu();
         let items = self.menu_items(title);
         let front = self.focused();
-        let mut m = Menu::new(&mut self.fonts, title, name, spot, items, front, self.w as f32, self.h as f32);
+        let mut m = Menu::new(&mut self.fonts, title, name, spot, items, front, self.w as f32, self.h as f32, self.locale.rtl);
         m.held = held;
         self.show_menu(m, menubar::TITLES.get(title).copied().unwrap_or("of the program"), keyboard);
     }
@@ -248,7 +249,7 @@ impl Desktop {
         };
         if items.is_empty() { return Redraw::Full; }
         let (k, room) = self.display_at(at.0, at.1);
-        let m = Menu::here(&mut self.fonts, name, at, items, front, k, room);
+        let m = Menu::here(&mut self.fonts, name, at, items, front, k, room, self.locale.rtl);
         self.show_menu(m, log, keyboard);
         Redraw::Full
     }
@@ -261,10 +262,10 @@ impl Desktop {
         if self.switcher.is_some() { self.hide_switcher(); }
         self.stop_placing(true);
         if self.shelf_focus.is_some() { self.set_shelf_focus(None); }
-        let wf = self.w as f32;
+        let (wf, ox) = (self.w as f32, self.over_x(x));
         if x >= 0.0 && x < wf && y >= 0.0 && y < BAR_H { return Redraw::None; }
         let (sx, sy, sw, _) = chrome::shelf_layout(wf, self.h as f32);
-        if y >= sy && y < sy + SHELF_H && x >= sx && x < sx + sw { return Redraw::None; }
+        if y >= sy && y < sy + SHELF_H && ox >= sx && ox < sx + sw { return Redraw::None; }
         let Some(i) = (0..self.wins.len()).rev().find(|&i| !self.wins[i].min && self.wins[i].r.contains(x, y)) else { return self.menu_on(On::Desktop, (x, y), false) };
         if i + 1 != self.wins.len() { self.raise(i); }
         let Some((app, r)) = self.wins.last().map(|w| (w.app, w.r)) else { return Redraw::None };
@@ -352,7 +353,7 @@ impl Desktop {
             Event::Pointer { x, y } => {
                 self.cursor = self.onto_outputs(x, y);
                 let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
-                match self.menu_under(x, y) {
+                match self.menu_under(self.over_x(x), y) {
                     Some(t) if t != title && title != HERE => { self.open_menu(t, false, p); return Some(Redraw::Full); }
                     Some(_) => return Some(Redraw::Cursor),
                     None => {}
@@ -372,7 +373,7 @@ impl Desktop {
                     return Some(match on { Some(i) if held => self.menu_pick(i, p), _ => Redraw::None });
                 }
                 if m.panel.contains(x, y) { return Some(on.map_or(Redraw::None, |i| self.menu_pick(i, p))); }
-                match self.menu_under(x, y) { Some(t) if t != title => self.open_menu(t, false, p), _ => self.close_menu() }
+                match self.menu_under(self.over_x(x), y) { Some(t) if t != title => self.open_menu(t, false, p), _ => self.close_menu() }
                 Redraw::Full
             }
             // Another menu, or none.
@@ -385,7 +386,7 @@ impl Desktop {
                 Key::Left | Key::Right | Key::Tab | Key::BackTab => {
                     let n = self.bar_menus.len();
                     let i = self.bar_menus.iter().position(|m| m.0 == title).unwrap_or(0);
-                    let to = if matches!(k, Key::Left | Key::BackTab) { (i + n - 1) % n } else { (i + 1) % n };
+                    let to = if matches!(self.over_key(k), Key::Left | Key::BackTab) { (i + n - 1) % n } else { (i + 1) % n };
                     self.open_menu(self.bar_menus[to].0, true, p);
                     Redraw::Full
                 }

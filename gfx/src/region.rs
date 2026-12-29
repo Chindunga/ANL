@@ -253,7 +253,7 @@ pub(crate) fn field(cv: &mut Canvas, f: &mut Fonts, r: Rect, text: &str, hint: &
     if text.is_empty() && !hint.is_empty() { f.draw(cv, Face::Regular, T_BODY, r.x + 14.0, y, hint, pal.ink3, 1.0, 0.0); return; }
     let t = fit(f, Face::Regular, T_BODY, text, r.w - 30.0, true);
     f.draw(cv, Face::Regular, T_BODY, r.x + 14.0, y, &t, pal.ink, 1.0, 0.0);
-    if typing { cv.fill_rect((r.x + 15.0 + f.measure(Face::Regular, T_BODY, &t, 0.0)) as i32, (r.y + r.h * 0.5 - 8.0) as i32, 1, 16, acc, 1.0); }
+    if typing { cv.fill_rect(f.caret_after(cv, Face::Regular, T_BODY, r.x + 14.0, &t) as i32, (r.y + r.h * 0.5 - 8.0) as i32, 1, 16, acc, 1.0); }
 }
 
 pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, admin: bool, acc: Color, pal: &Pal) {

@@ -153,7 +153,7 @@ impl Desktop {
             Event::Button(down) => {
                 if down == self.button || !down { self.button = down; self.key_list = Some(l); return Some(Redraw::None); }
                 self.button = down;
-                let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
+                let (x, y) = self.over_at();
                 stay = menubar::keys_rect(w, h).contains(x, y);
                 if let Some(i) = (0..page).find(|&i| menubar::keys_row(w, h, i).contains(x, y)) {
                     l.sel = (l.top + i).min(last);
