@@ -664,17 +664,21 @@ pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &(Vec<
 
     icons::magnifier(cv, px + 30.0, py + 30.0, 22.0, ON_GLASS, 1.0);
     let qx = px + 56.0;
-    let caret = if v.query.is_empty() {
+    let keys = ["Space", "Super"].map(|k| (k, f.measure(Face::Semibold, 11.0, k, 0.0) + 16.0));
+    // (Of a long one its end shows, where the caret is.)
+    let room = pw - 56.0 - 28.0 - keys.iter().map(|k| k.1 + 6.0).sum::<f32>();
+    let mut query = v.query;
+    while f.measure(Face::Regular, T_FIND, query, 0.0) > room { query = query.char_indices().nth(1).map_or("", |c| &query[c.0..]); }
+    let caret = if query.is_empty() {
         f.draw(cv, Face::Regular, T_FIND, qx, py + 37.0, tr("Find files, apps and settings"), ON_GLASS_DIM, 0.8, 0.0);
         qx + 2.0
     } else {
-        f.draw(cv, Face::Regular, T_FIND, qx, py + 37.0, v.query, WHITE, 1.0, 0.0);
-        f.caret_after(cv, Face::Regular, T_FIND, qx, v.query)
+        f.draw(cv, Face::Regular, T_FIND, qx, py + 37.0, query, WHITE, 1.0, 0.0);
+        f.caret_after(cv, Face::Regular, T_FIND, qx, query)
     };
     cv.fill_rrect(caret, py + 18.0, 2.0, 24.0, 1.0, acc, 1.0);
     let mut kx = px + pw - 20.0;
-    for k in ["Space", "Super"] {
-        let kw = f.measure(Face::Semibold, 11.0, k, 0.0) + 16.0;
+    for (k, kw) in keys {
         kx -= kw;
         cv.stroke_rrect(kx, py + 19.0, kw, 22.0, 7.0, 1.0, WHITE, 0.22);
         f.draw(cv, Face::Semibold, 11.0, kx + 8.0, py + 34.0, k, ON_GLASS_DIM, 1.0, 0.0);
@@ -701,6 +705,7 @@ pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &(Vec<
     if v.hits.is_empty() {
         let msg = if v.query.is_empty() { String::from(tr("Type to search your Home, Public folders, apps and settings")) }
                   else { tf("No results for \"{}\" in places you can access", &[&v.query]) };
+        let msg = f.fit(Face::Regular, T_BODY, &msg, pw - 48.0, "…");
         f.draw(cv, Face::Regular, T_BODY, px + 24.0, ry + 30.0, &msg, ON_GLASS_DIM, 1.0, 0.0);
     }
     for (i, e) in v.hits.iter().enumerate() {
@@ -715,13 +720,6 @@ pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &(Vec<
             Kind::App => icons::app(cv, AppIcon::builtin(&e.name).or_else(|| AppIcon::launcher(&e.name)).unwrap_or(AppIcon::Program), icx, icy, 30.0),
             Kind::Setting => icons::app(cv, AppIcon::Settings, icx, icy, 30.0),
         }
-        f.draw(cv, Face::Semibold, 14.0, px + 68.0, ry + 21.0, &e.name, WHITE, 1.0, 0.0);
-        let sub = match e.kind {
-            Kind::App => String::from(tr("Application")),
-            Kind::Setting => String::from(tr("Settings")),
-            _ => tilde(&e.path, v.user),
-        };
-        f.draw(cv, Face::Regular, 12.0, px + 68.0, ry + 38.0, &sub, ON_GLASS_DIM, 1.0, 0.0);
         let (badge, bc) = match &e.vis {
             Visibility::Private(_) => (tr("Private"), acc),
             Visibility::Public => (tr("Public"), AMBER),
@@ -729,6 +727,17 @@ pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &(Vec<
         };
         let bw = f.measure(Face::Semibold, 11.0, badge, 0.0) + 18.0;
         let bx = px + pw - 24.0 - bw;
+        // Names and paths of any length end before that.
+        let room = bx - 12.0 - (px + 68.0);
+        let name = f.fit(Face::Semibold, 14.0, &e.name, room, "…");
+        f.draw(cv, Face::Semibold, 14.0, px + 68.0, ry + 21.0, &name, WHITE, 1.0, 0.0);
+        let sub = match e.kind {
+            Kind::App => String::from(tr("Application")),
+            Kind::Setting => String::from(tr("Settings")),
+            _ => tilde(&e.path, v.user),
+        };
+        let sub = f.fit(Face::Regular, 12.0, &sub, room, "…");
+        f.draw(cv, Face::Regular, 12.0, px + 68.0, ry + 38.0, &sub, ON_GLASS_DIM, 1.0, 0.0);
         cv.fill_rrect(bx, ry + 13.0, bw, 22.0, 11.0, bc, 0.20);
         f.draw(cv, Face::Semibold, 11.0, bx + 9.0, ry + 28.0, badge, mix(bc, WHITE, 0.45), 1.0, 0.0);
         ry += 52.0;
@@ -738,8 +747,11 @@ pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &(Vec<
     icons::lock(cv, px + 24.0, fy + 1.0, 12.0, ON_GLASS_DIM, 1.0);
     let scope = if v.admin { String::from(tr("Admin: searching every account and public folder")) }
                 else { tf("Searching {}'s files and public folders only", &[&v.user]) };
+    let hint = tr("↑↓ select   Enter open   Esc close");
+    let room = pw - 24.0 - f.measure(Face::Regular, T_SMALL, hint, 0.0) - 12.0 - 44.0;
+    let scope = f.fit(Face::Regular, T_SMALL, &scope, room, "…");
     f.draw(cv, Face::Regular, T_SMALL, px + 44.0, fy + 11.5, &scope, ON_GLASS_DIM, 1.0, 0.0);
-    f.draw_right(cv, Face::Regular, T_SMALL, px + pw - 24.0, fy + 11.5, tr("↑↓ select   Enter open   Esc close"), ON_GLASS_DIM, 0.8);
+    f.draw_right(cv, Face::Regular, T_SMALL, px + pw - 24.0, fy + 11.5, hint, ON_GLASS_DIM, 0.8);
 }
 
 pub fn tilde(path: &str, user: &str) -> String {

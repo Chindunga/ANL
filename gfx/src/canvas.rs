@@ -114,6 +114,15 @@ impl Canvas {
         (self.turned, self.clip) = was;
         r
     }
+    /// Draws inside `r`, and after that inside what it was before. (`clip` does not tell all of that while only a part of a wider
+    /// canvas is turned: what lies beside the part has no place counted from its right side.)
+    pub fn within<R>(&mut self, r: (usize, usize, usize, usize), draw: impl FnOnce(&mut Canvas) -> R) -> R {
+        let was = self.clip;
+        self.set_clip(Some(r));
+        let out = draw(self);
+        self.clip = was;
+        out
+    }
     /// Draws something `w` wide at `x` the right way round also when the canvas is turned; `draw` is given where that is.
     pub fn upright<R>(&mut self, x: f32, w: f32, draw: impl FnOnce(&mut Canvas, f32) -> R) -> R {
         let was = core::mem::take(&mut self.turned);

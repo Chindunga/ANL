@@ -274,10 +274,7 @@ pub fn toast(cv: &mut Canvas, f: &mut Fonts, t: &Toast, accent: Color, dx: f32, 
     let mut r = toast_rect(sw as f32, t);
     r.x += dx;
     if r.x >= sw as f32 { return; }
-    let was = cv.clip();
-    cv.set_clip(Some((0, 0, sw, cv.h)));
-    toast_at(cv, f, t, accent, r);
-    cv.set_clip(Some(was));
+    cv.within((0, 0, sw, cv.h), |cv| toast_at(cv, f, t, accent, r));
 }
 
 fn toast_at(cv: &mut Canvas, f: &mut Fonts, t: &Toast, accent: Color, r: crate::desktop::Rect) {

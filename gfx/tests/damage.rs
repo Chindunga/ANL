@@ -65,7 +65,7 @@ fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String 
         }
         23 => { let n = dice.roll(9) as i32 - 4; d.handle(Event::Wheel(n), p); format!("wheel {n}") }
         24..=25 => { let n = dice.roll(90); d.notify(&format!("Note {n}"), &"some words ".repeat(1 + n % 7), n % 3 == 0); "notify".into() }
-        26..=30 => { *now += [10, 100, 400, 1000, 5000][dice.roll(5)]; d.tick(*now, p); "tick".into() }
+        26..=30 => { *now += [10, 25, 25, 100, 400, 1000, 5000][dice.roll(7)]; d.tick(*now, p); "tick".into() }
         31 => { let a = APPS[dice.roll(APPS.len())]; d.ensure_open(a, p); format!("open {a:?}") }
         32 => { let a = APPS[dice.roll(APPS.len())]; d.close(a); format!("close {a:?}") }
         33 => { d.set_clock(format!("Fri 1 Jan  {:02}:{:02}", dice.roll(24), dice.roll(60))); "clock".into() }
@@ -227,6 +227,14 @@ fn a_toast_blurs_only_its_own_screen() {
         (0..200).flat_map(|y| cv.px[y * 800..y * 800 + 400].to_vec()).collect::<Vec<u32>>()
     };
     assert!(drawn(0) == drawn(0xFF_FFFF));
+    // From the right too; and the screen beside it can be drawn on afterwards as before.
+    let mut cv = Canvas::new(800, 200, 0);
+    cv.turned(400, |cv| {
+        lock::toast(cv, &mut fonts(), &t, 0x40_80_C0, 0.0, 400);
+        assert!((0..200).all(|y| cv.px[y * 800 + 400..(y + 1) * 800].iter().all(|p| *p == 0)) && cv.px.iter().any(|p| *p != 0));
+        cv.turn(0);
+        assert_eq!(cv.clip(), (0, 0, 800, 200));
+    });
 }
 
 /// A program that draws again what its window shows already costs the screen nothing; anything else that comes with such a
@@ -272,5 +280,28 @@ fn a_frame_that_changes_nothing_shows_nothing() {
         d.render();
         assert_eq!(d.take_damage().iter().map(|r| r.area()).sum::<u64>(), 1280 * 800);
         assert!(!d.trace.iter().any(|t| t.contains("changed outside")), "{:?}", d.trace);
+    }
+}
+
+/// Whatever is looked for and found, however long its name, stays in the panel.
+#[test]
+fn find_keeps_to_its_panel() {
+    use aurora_gfx::{canvas::Canvas, chrome::{self, FindView}, provider::Found};
+    use udsp::{Kind, Visibility};
+    let long = |n: usize| "WordWordWord ".repeat(n);
+    let hits = |n: usize| -> Vec<Found> { (0..n).map(|i| Found { name: long(30), path: format!("/home/{}/{}", if i == 0 { "alice" } else { "bob" }, long(60)), kind: Kind::Document, vis: Visibility::Public }).collect() };
+    for (query, n, turned) in [(String::new(), 0, false), (long(3), 0, false), (long(3), 0, true), ("W".repeat(36), 5, false), (long(2), 5, true)] {
+        let mut cv = Canvas::new(1280, 800, 0);
+        cv.no_shadows = true;
+        cv.turned(if turned { 1280 } else { 0 }, |cv| {
+            let (px, py, pw, ph) = chrome::find_rect(1280.0, chrome::FIND_ROWS);
+            let (x0, y0, x1, y1) = (px as usize, py as usize, (px + pw) as usize + 1, (py + ph) as usize + 1);
+            let b = cv.blur_region(x0, y0, x1, y1, 16);
+            let v = FindView { query: &query, sel: 0, hits: &hits(n), user: &long(9), admin: false, accent: 0x40_80_C0 };
+            chrome::find_panel(cv, &mut fonts(), &v, &(b, x0, y0, x1 - x0), 1280.0);
+        });
+        let (px, py, pw, ph) = chrome::find_rect(1280.0, n);
+        let outside = cv.px.iter().enumerate().filter(|(i, p)| { let (x, y) = ((i % 1280) as f32, (i / 1280) as f32); **p != 0 && !(x >= px - 2.0 && x < px + pw + 2.0 && y >= py - 2.0 && y < py + ph + 2.0) }).count();
+        assert_eq!(outside, 0, "{query} {n} {turned}");
     }
 }
