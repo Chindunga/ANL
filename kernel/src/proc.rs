@@ -1637,7 +1637,8 @@ pub fn end_init() -> bool {
 }
 
 /// Ends every process of `uid` (the services of a service manager that died), returns how many.
-pub fn end_uid(uid: u32) -> usize { end_where(&|t| t.uid == uid) }
+/// (By the real account: a program somebody gave admin rights is still theirs, and not the admin's.)
+pub fn end_uid(uid: u32) -> usize { end_where(&|t| t.ruid == uid) }
 /// Ends the processes `parent` started.
 pub fn end_children(parent: u32) -> usize { if parent == 0 { 0 } else { end_where(&|t| t.parent == parent) } }
 fn end_where(which: &dyn Fn(&Task) -> bool) -> usize {

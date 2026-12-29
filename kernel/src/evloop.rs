@@ -36,6 +36,7 @@ pub(crate) fn run(mut desk: Desk, con: &mut Console, media: intel_media::Topolog
         passes::network(con);
         watchdog::phase(watchdog::INPUT);
         desk.input(con, usb);
+        con.leave_pass();
         if con.switch.is_some() { desk.sessions(con); }
         desk.bar(con);
         watchdog::phase(watchdog::SERVICES);

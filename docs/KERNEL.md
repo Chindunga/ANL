@@ -1084,7 +1084,7 @@ get their own domains like the other user-mode drivers.
 `power status` shows the idle policy, the sound card's state and count of suspends, the
 suspended devices, and the IOMMU's domains.
 
-## Sessions at the screen: fast user switching
+## Sessions at the screen: signing out and fast user switching
 
 The kernel loop owns one desktop and one shell console for the person at the screen. When a different person signs in on
 the sign-in screen, the current session is parked rather than ended:
@@ -1099,12 +1099,30 @@ the sign-in screen, the current session is parked rather than ended:
 - when memory runs short, the pages of background sessions are swapped out first, and a background program counts four
   times its size when one has to be ended (`pressure.rs`).
 
-At most 4 sessions run at once, and a new session is parked only while 40 MiB of kernel heap stay free; otherwise the new
-person takes over the shell as before fast user switching, and the previous person's file key is locked (their programs
-keep running). Returning to a parked session is always possible, since it swaps one desktop for another. A parked session
-whose shell has ended is dropped at the next sign-in, and its file key is locked. `sessions` (alias `loginctl`) lists them; `sessions end <user>` (admin only, never your
+A shell and a desktop belong to one person for as long as they run. Nobody takes over those of the person before, whose
+windows, clipboard, Terminal and waiting messages they hold.
+
+At most 4 sessions run at once, and a session goes on in the background only while 40 MiB of kernel heap stay free.
+Without that room a sign-in ends one: the session that has been in the background longest, or the one at the screen if
+there is no other. The sign-in screen says so first ("This closes what alice has open. Enter your PIN again to go on.")
+and does it when the PIN is entered again and is right. Returning to a parked session is always possible, since it swaps
+one desktop for another. A session whose shell has ended is not kept.
+
+**Signing out** (Go > Sign Out, or `leave`, alias `logout`) ends a session. If programs or the Player are open, the menu
+asks first. The screen is locked and the programs hear that their windows are closed, as if the person had closed them
+(Text Editor keeps a draft of what was not saved). What still runs after 3 seconds is ended, also programs that had been
+given admin rights: processes are found by their real account. Then what the session was doing goes: copies and other
+long calls stop as after Ctrl+C (a backup goes on, it is everybody's), an open recording is written as far as it got,
+and the file key is erased, for an admin also everybody's that came with it. Until the next sign-in the machine is as it
+was after the start: account `guest` (65534), a desktop of its own that has never been anybody's. A document of more
+than 4 MiB that is still being sent to a printer is not printed to its end, as it is read while it prints.
+
+A recording from the microphone ends when somebody else comes to the screen, whether its owner's session goes on or not.
+
+`sessions` (alias `loginctl`) lists them; `sessions end <user>` (admin only, never your
 own) ends that person's processes, drops their desktop and erases their file key. The serial log shows
-`session: X at the screen, N session(s) in the background (K KiB heap in use)`. Tested in QEMU (`ONLY=sessions`).
+`session: X at the screen, N session(s) in the background (K KiB heap in use)`, and `session: X signed out, their files are
+locked`. Test images can refuse the room (`kselftest fault sessionroom 1 <n>`). Tested in QEMU (`ONLY=sessions`).
 
 Limits: background file keys stay in kernel memory until the session ends; there is no per-session memory or CPU limit
 beyond the existing per-process ones.

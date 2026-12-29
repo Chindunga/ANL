@@ -135,8 +135,11 @@ session boundaries, input, accessibility or fallback rendering.
   storage integrity, secure boot, authenticated updates and release gate.
 - [ ] Finish foreign filesystem alias/incarnation design before enabling
   shared/explicit writeback on those volumes.
-- [ ] Review privileged desktop broker and trusted sign-in paths, including
+- [x] Review privileged desktop broker and trusted sign-in paths, including
   no-park low-memory fallback. Verify session handover and surface revocation.
+  (The fallback gave the next person the desktop, and so the program windows, of the one before. A shell and a desktop
+  now belong to one person; without room a session ends, after a word. Sign Out is new. KERNEL.md, "Sessions at the
+  screen"; QEMU `sessions`.)
 - [ ] Complete hostile-driver, DMA/IOMMU, race and OOM fault coverage, plus
   physical storage/power-cut tests and independent audit.
 - [ ] Keep powerd authoritative for OS-layer power policy. Feed graphics real

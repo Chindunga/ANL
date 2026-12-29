@@ -66,6 +66,15 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
     /// Ends it as soon as what is there of it is removed.
     pub fn job_stop(&mut self, n: u32) { if let Some(j) = self.jobs.iter_mut().find(|j| j.n == n) { j.stop.get_or_insert(String::from("stopped")); } }
+    /// Ends all of person `uid`, and waits until what is there of it is removed. (Not a backup: it is everybody's.)
+    pub fn end_work_of(&mut self, uid: u32) {
+        while let Some(j) = self.jobs.iter_mut().find(|j| j.c.uid == uid && !matches!(j.work, Work::Backup(_))) {
+            j.stop.get_or_insert(String::from("signed out"));
+            let n = j.n;
+            self.job_through(n);
+        }
+        if self.filework.as_ref().is_some_and(|w| w.who == uid) { self.filework = None; }
+    }
     pub fn jobs_running(&self) -> usize { self.jobs.len() }
 
     /// How far copying, moving or deleting is.
@@ -287,6 +296,15 @@ pub(crate) mod tests {
         let d = loop { if let Some(d) = s.jobs_pass().pop() { break d; } };
         assert_eq!(text(&d.lines), "move: stopped");
         assert!(!s.fs.exists(&Cred::KERNEL, "/media/vault/again") && s.fs.exists(&Cred::KERNEL, "/home/alice/Trip/in/b.txt"));
+        // Who signs out: theirs ends at once, others' goes on.
+        let mine = s.call(DUP, &["/home/alice/Trip", "/media/vault/half"]).later.unwrap();
+        done_well(&s.exec("become admin 0000").lines);
+        let other = s.call(DUP, &["/home/alice/Trip", "/public/whole"]).later.unwrap();
+        s.end_work_of(1000);
+        assert!(s.jobs_running() == 1 && !s.fs.exists(&Cred::KERNEL, "/media/vault/half") && mine != other);
+        let d = loop { if let Some(d) = s.jobs_pass().pop() { break d; } };
+        assert_eq!((d.job, text(&d.lines), text(&s.exec("read /public/whole/in/b.txt").lines)), (other, String::new(), "two".into()));
+        done_well(&s.exec("become alice 1111").lines);
         // What fails deeper in a folder is named.
         s.fs.root.provision_file("/home/alice/Trip/in/b2.txt", 0, Sphere::System, NodeKind::File, b"").unwrap();
         let (passes, t) = call(&mut s, MOVE, &["/home/alice/Trip", "/media/vault/again"]);

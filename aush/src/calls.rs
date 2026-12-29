@@ -63,6 +63,7 @@ pub const UNLOCK: u8 = 0x35;
 pub const LOCK: u8 = 0x36;
 pub const VAULT: u8 = 0x37;
 pub const AWAY: u8 = 0x38;
+pub const LEAVE: u8 = 0x59;
 pub const SESSIONS: u8 = 0x39;
 pub const TRUST: u8 = 0x64;
 pub const RANDOM: u8 = 0x83;
@@ -174,6 +175,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: KEYBOARD, name: "keyboard", args: "[<layout>...|next]", about: "keyboard layouts: up to four, and the next of them (without: the list)", alias: "setxkbmap" },
     CallDef { id: KEYS,    name: "keys",    args: "[<action|app|path> <keys|default> | default]", about: "the desktop's shortcuts, and others of your own (Super+E files)", alias: "" },
     CallDef { id: LABEL,   name: "label",   args: "<path> [<level>|-]", about: "a file's sensitivity level: public, internal, confidential, secret (admin sets)", alias: "" },
+    CallDef { id: LEAVE,   name: "leave",   args: "",                about: "sign out: your programs end, your files are locked", alias: "logout" },
     CallDef { id: LOCALE,  name: "locale",  args: "[en-US|en-GB|de-DE|fr-FR|ar-EG|he-IL]", about: "language, number, date and time formats", alias: "" },
     CallDef { id: LOCK,    name: "lock",    args: "",                about: "lock encrypted files (keys erased from memory)", alias: "" },
     CallDef { id: LOG,     name: "log",     args: "",                about: "kernel boot log",                         alias: "dmesg" },
@@ -240,7 +242,7 @@ pub const CALLS: &[CallDef] = &[
 pub const ALIASES: &[(&str, u8)] = &[
     ("appearance", THEME), ("arecord", RECORD), ("cat", READ), ("cd", GO), ("chown", OWNER), ("clear", WIPE), ("codesign", TRUST), ("cp", DUP), ("date", TIME), ("df", DISK), ("dmesg", LOG),
     ("echo", SAY), ("edquota", QUOTA), ("exec", RUN), ("find", SEEK), ("free", MEM), ("fsck", CHECK), ("fscrypt", VAULT), ("gunzip", UNPACK), ("gzip", PACK),
-    ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("loginctl", SESSIONS), ("lp", PRINT), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lsmod", DRIVERS), ("lspci", DEVICES),
+    ("help", CALLS_), ("ip", NET), ("kill", END), ("login", UNLOCK), ("loginctl", SESSIONS), ("logout", LEAVE), ("lp", PRINT), ("ls", LOOK), ("lsblk", DRIVES), ("lscpu", CPU), ("lsmod", DRIVERS), ("lspci", DEVICES),
     ("lsusb", USB), ("mkdir", NEST), ("mount", VOLUMES), ("mv", MOVE), ("passwd", REPIN), ("poweroff", POWER), ("ps", TASKS), ("pwd", HERE), ("reboot", RESTART),
     ("rm", DROP), ("setfacl", ALLOW), ("setxkbmap", KEYBOARD), ("sha256sum", SUM), ("stat", INFO), ("su", BECOME), ("timedatectl", CLOCK), ("tm", BACKUP), ("touch", NEW), ("umount", EJECT), ("uname", SYS), ("updatedb", INDEX), ("uptime", UP),
     ("urandom", RANDOM), ("useradd", ENROL), ("users", PEOPLE), ("whoami", ME), ("wmctrl", WINS), ("xattr", TAG), ("xdg-open", OPEN), ("xkill", SHUT), ("xlock", AWAY), ("xrandr", DISPLAY),
@@ -248,7 +250,7 @@ pub const ALIASES: &[(&str, u8)] = &[
 
 /// Calls that drive the graphical desktop (windows, appearance, lock). The
 /// Terminal handles text commands; the desktop owns these.
-pub const fn graphical(id: u8) -> bool { matches!(id, OPEN | SHUT | THEME | KEYS | AWAY | A11Y) }
+pub const fn graphical(id: u8) -> bool { matches!(id, OPEN | SHUT | THEME | KEYS | AWAY | LEAVE | A11Y) }
 
 /// Where a graphical call is done on the desktop.
 pub fn desktop_hint(id: u8) -> &'static str {
@@ -257,6 +259,7 @@ pub fn desktop_hint(id: u8) -> &'static str {
         SHUT => "close windows with their controls, or end a task in Task Manager",
         THEME => "appearance is set in Settings, under Appearance",
         KEYS => "keys are listed and changed under Help, Keyboard Shortcuts",
+        LEAVE => "sign out from the Go menu on the bar",
         A11Y => "accessibility is set in Settings, under Accessibility",
         _ => "lock the screen from the bar menu or press Super+L",
     }

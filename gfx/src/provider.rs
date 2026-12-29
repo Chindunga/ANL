@@ -50,6 +50,8 @@ pub enum Effect {
     UserChanged,
     /// Show the sign-in screen.
     Lock,
+    /// End the session.
+    SignOut,
     /// A notification: (title, body, warning?, what can be done about it).
     Notify(String, String, bool, Vec<Act>),
     /// Appearance (`theme`): `mode`, `accent`, `wallpaper` or `picture`, and its value (`desktop::look`).
@@ -72,6 +74,8 @@ pub enum Act {
     /// A part of the system: the printers' settings, the programs there are, or what is new for them.
     Printers,
     Software,
+    /// Ends the session.
+    SignOut,
     /// Tells the program of window `id`, in its own word.
     Tell { id: u32, number: u32, button: u8, label: String },
 }
@@ -80,7 +84,7 @@ impl Act {
         use crate::theme::tr;
         match self {
             Act::Reopen(_) => tr("Reopen"), Act::Open(_) => tr("Open"), Act::Show(_) => tr("Show in Files"),
-            Act::Printers => crate::theme::msg(crate::intl::Msg::Printers), Act::Software => tr("Software"), Act::Tell { label, .. } => label,
+            Act::Printers => crate::theme::msg(crate::intl::Msg::Printers), Act::Software => tr("Software"), Act::SignOut => tr("Sign Out"), Act::Tell { label, .. } => label,
         }
     }
 }
@@ -422,6 +426,8 @@ pub trait Provider {
     fn switching(&self) -> bool { false }
     /// Sleep, restart or shut down from the sign-in screen.
     fn power(&mut self, _a: Power) -> Result<(), String> { Err(String::from("not available here")) }
+    /// Ends the session of who is at the (locked) screen: soon after, their programs have ended and their files are locked.
+    fn sign_out(&mut self) -> Result<(), String> { Err(String::from("not available here")) }
     /// Has a picture of the person's read for the wallpaper, covering `w` x `h` pixels: it comes with `Cmd::Backdrop`.
     fn backdrop(&mut self, _path: &str, _w: u32, _h: u32) -> Result<(), String> { Err(String::from("pictures cannot be read here")) }
     /// Remembers how the person wants the desktop to look (the keys and values of `Effect::Look`).

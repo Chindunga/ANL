@@ -2152,6 +2152,7 @@ impl Desktop {
             // `become` in the Terminal: what was typed after the command is the same person's, so it stays.
             Effect::UserChanged => { let typed = self.term.take_input(); self.user_changed(p); self.term.set_input(typed); self.hide_secret(p); }
             Effect::Lock => self.lock("away", p),
+            Effect::SignOut => self.sign_out(p),
             Effect::Notify(t, b, warn, acts) => self.news(&t, &b, warn, acts),
             Effect::Look(k, v) => for l in self.look_command(&k, &v, p) { self.term.push(l); },
             Effect::Visual(n, on) => { self.set_effect(&n, on); }
@@ -2304,6 +2305,21 @@ impl Desktop {
 
     /// Shows the sign-in screen. File keys are kept; signing in checks the
     /// PIN again (and re-derives the keys).
+    /// Sign Out in the menu: asks when that closes something.
+    fn sign_out_asked(&mut self, p: &mut dyn Provider) {
+        if self.clients.is_empty() && self.idx(App::Player).is_none() { return self.sign_out(p); }
+        self.notify_with(tr("Sign out?"), tr("The programs that you have open are closed."), false, vec![Act::SignOut]);
+    }
+    /// Ends the session: the screen is locked, the programs hear that their windows are closed, and the host does the rest. It
+    /// shows a new desktop then, so nothing of this one needs to be forgotten.
+    fn sign_out(&mut self, p: &mut dyn Provider) {
+        if self.locked.is_some() { return; }
+        self.lock("signing out", p);
+        for app in self.clients.iter().map(|c| App::Client(c.slot)).collect::<Vec<_>>() { self.close(app); }
+        self.close(App::Player);
+        if let (Err(e), Some(l)) = (p.sign_out(), self.locked.as_mut()) { (l.msg, l.err) = (e, true); }
+    }
+
     pub fn lock(&mut self, why: &str, p: &mut dyn Provider) {
         self.keep_volume(p);
         if why == FAILED { self.again_never(); }

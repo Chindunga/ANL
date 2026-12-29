@@ -6,7 +6,7 @@ use crate::*;
 /// Longer ones there are none: a screen of 8K that cannot be packed.
 const MOST: usize = 128 << 20;
 
-pub(crate) struct Coming { file: vfs::Coming, who: u32, path: String, len: usize }
+pub(crate) struct Coming { pub(crate) file: vfs::Coming, who: u32, path: String, len: usize }
 
 impl<D: BlockDevice, H: Host> Session<D, H> {
     /// See `Provider::picture_part`.

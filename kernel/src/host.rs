@@ -69,6 +69,7 @@ pub(crate) struct Kernel { pub(crate) phys: u64, pub(crate) cpu: String, pub(cra
 
 /// A recording from the HD Audio capture input: who asked, where it goes, until when, and the sound so far.
 pub(crate) struct Recording { cred: Cred, path: String, until: u64, secs: u32, data: Vec<u8> }
+impl Recording { /** It ends now. */ pub(crate) fn cut(&mut self) { self.until = 0; } }
 
 impl Host for Kernel {
     fn uptime_ms(&self) -> u64 { arch::idt::TICKS.load(Ordering::Relaxed) * 10 }

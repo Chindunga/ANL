@@ -15,14 +15,14 @@
 //! protection-stage result from a named caller after real TLB IPIs have completed; `sleeppark` withholds the
 //! commit of the AP parking rendezvous, exercising its cancellation and driver resume; `sleepdma` withholds
 //! the final DMA containment result after the actual retry check; `cachewrite` makes a deferred mapped-file
-//! writeback return a transient disk error before writing.
+//! writeback return a transient disk error before writing; `sessionroom` finds no room for one more person's session.
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[derive(Clone, Copy)]
-pub enum Point { Frame = 0, Chan = 1, Spawn = 2, PageIn = 3, BlkErr = 4, BlkHang = 5, PmLate = 6, DmaStop = 7, SndHang = 8, DrvStart = 9, SleepFlush = 10, ProtectRevoke = 11, ProtectPublish = 12, SleepPark = 13, SleepDma = 14, CacheWrite = 15 }
-const N: usize = 16;
+pub enum Point { Frame = 0, Chan = 1, Spawn = 2, PageIn = 3, BlkErr = 4, BlkHang = 5, PmLate = 6, DmaStop = 7, SndHang = 8, DrvStart = 9, SleepFlush = 10, ProtectRevoke = 11, ProtectPublish = 12, SleepPark = 13, SleepDma = 14, CacheWrite = 15, SessionRoom = 16 }
+const N: usize = 17;
 #[cfg_attr(not(feature = "test-serial"), allow(dead_code))]
-pub const NAMES: [&str; N] = ["frame", "chan", "spawn", "pagein", "blkerr", "blkhang", "pmlate", "dmastop", "sndhang", "drvstart", "sleepflush", "protectrevoke", "protectpublish", "sleeppark", "sleepdma", "cachewrite"];
+pub const NAMES: [&str; N] = ["frame", "chan", "spawn", "pagein", "blkerr", "blkhang", "pmlate", "dmastop", "sndhang", "drvstart", "sleepflush", "protectrevoke", "protectpublish", "sleeppark", "sleepdma", "cachewrite", "sessionroom"];
 
 static EVERY: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static LEFT: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];

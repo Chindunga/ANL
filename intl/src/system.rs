@@ -108,6 +108,7 @@ const TEXTS: &[[&str; 5]] = &[
     ["Empty", "Leer", "Vide", "فارغ", "ריקה"],
     ["Private to {}", "Nur für {}", "Réservé à {}", "خاص بـ {}", "פרטי: {}"],
     // Signing in and setting up.
+    ["This closes what {} has open. Enter your PIN again to go on.", "Das schließt, was {} offen hat. PIN noch einmal eingeben, um fortzufahren.", "Cela ferme ce que {} a ouvert. Ressaisissez votre code PIN pour continuer.", "سيؤدي هذا إلى إغلاق ما فتحه {}. أدخل رمز PIN مرة أخرى للمتابعة.", "פעולה זו תסגור את מה שפתוח אצל {}. יש להזין שוב את ה־PIN כדי להמשיך."],
     ["wrong PIN; paused for {} s", "falsche PIN; Pause von {} s", "code PIN incorrect ; pause de {} s", "رمز PIN خاطئ؛ توقف لمدة {} ث", "‏PIN שגוי; השהיה של {} שניות"],
     ["wrong PIN", "falsche PIN", "code PIN incorrect", "رمز PIN خاطئ", "‏PIN שגוי"],
     ["Too many attempts; try again in {} s", "Zu viele Versuche; in {} s geht es weiter", "Trop d’essais ; réessayez dans {} s", "محاولات كثيرة؛ حاول مجددًا بعد {} ث", "יותר מדי ניסיונות; אפשר לנסות שוב בעוד {} שניות"],

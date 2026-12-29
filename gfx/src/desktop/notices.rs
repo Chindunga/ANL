@@ -137,6 +137,7 @@ impl Desktop {
             Act::Show(path) => { self.make_way(p); self.show_path(&path, p); }
             Act::Printers => { self.make_way(p); self.ensure_open(App::Settings, p); self.settings_page(PRINTERS, p); }
             Act::Software => { self.make_way(p); self.ensure_open(App::Software, p); }
+            Act::SignOut => self.sign_out(p),
             // The program is told, and its window stays where it is.
             Act::Tell { id, number, button, .. } => self.surface_events.push((id, SURF_EV_NOTICE, number as i32, button as i32)),
         }

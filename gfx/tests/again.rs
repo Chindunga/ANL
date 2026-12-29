@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 /// A home with some files, and what was asked of it.
 #[derive(Default)]
-struct Home { who: &'static str, files: BTreeMap<String, String>, started: Vec<(String, String)>, writes: usize, absent: Vec<&'static str> }
+struct Home { who: &'static str, files: BTreeMap<String, String>, started: Vec<(String, String)>, writes: usize, absent: Vec<&'static str>, out: usize }
 impl Home {
     fn new() -> Home {
         let mut h = Home { who: "alice", ..Default::default() };
@@ -29,6 +29,7 @@ impl Provider for Home {
     fn is_dir(&mut self, p: &str) -> Option<bool> { self.files.contains_key(p).then_some(false) }
     fn search(&mut self, _: &str, _: usize) -> Vec<Found> { Vec::new() }
     fn run(&mut self, _: &str) -> Run { Run::default() }
+    fn sign_out(&mut self) -> Result<(), String> { self.out += 1; Ok(()) }
     fn free_text(&mut self) -> String { String::new() }
     fn sphere_note(&mut self, _: &str) -> String { String::new() }
     fn about(&mut self) -> Vec<(String, String)> { Vec::new() }
@@ -104,6 +105,24 @@ impl T {
     fn put(&mut self, a: App, x: f32, y: f32) { let w = self.d.wins.iter_mut().find(|w| w.app == a).unwrap(); (w.r.x, w.r.y) = (x, y); let dark = self.d.dark; self.d.set_theme(dark); }
     /// Off and on again.
     fn restart(self) -> T { T::start(self.h) }
+}
+
+/// Who signs out has the windows again next time, although the programs were told to close.
+#[test]
+fn after_signing_out() {
+    let mut t = T::start(Home::new());
+    t.reopen(true);
+    t.opens(7, "text-editor", "/home/alice/plan.md");
+    t.d.surface_events.clear();
+    for _ in 0..2 { t.d.shell_effects(vec![Effect::SignOut], &mut t.h); }
+    t.show();
+    assert!(t.h.out == 1 && t.d.locked.is_some());
+    assert!(t.d.surface_events.contains(&(7, aurora_gfx::sysabi::SURF_EV_CLOSED, 0, 0)));
+    assert!(!t.windows().iter().any(|w| w.0 == "program"));
+    t.wait(5_000);
+    let mut t = t.restart();
+    t.wait(10);
+    assert_eq!(t.h.started, [("text-editor".to_string(), "/home/alice/plan.md".to_string())]);
 }
 
 #[test]

@@ -9218,6 +9218,86 @@ def sessions_smoke():
         require(r"proc: surfdemo: key a, commit \d+", k, 15)
         q.mon("sendkey q", 0.3)
         require(r"proc: surfdemo: quit after", k, 15)
+        # Signing out: what she has open is closed, what does not end by itself is ended, her files are locked, nobody is there.
+        def choose(who):
+            for _ in range(8):
+                n = q.mark(); q.mon("sendkey right", 0.3)
+                if require(r"lock: user (\w+)", n, 15).group(1) == who: return
+            raise RuntimeError(f"{who} is not on the sign-in screen")
+        def enter(who, pin):
+            n = q.mark(); q.type(pin)
+            require(r"lock: signed in as " + who, n, 90)
+            require(r"frame: [^\n]*locked=false", n, 30)
+            q.click(300, 300); time.sleep(0.6)
+            q.run("whoami", r"out: [^\n]*" + who)
+            return n
+        def out(who, left):
+            n = q.mark(); q.type("leave")
+            require(r"lock: screen locked", n)
+            require(rf"session: {who} signed out, their files are locked", n, 20)
+            require(rf"session: nobody at the screen, {left} session\(s\) in the background", n)
+            require(r"frame: [^\n]*locked=true", n, 30)
+            return n
+        def demo():
+            n = q.mark(); q.run("run surfdemo", r"started surfdemo as pid")
+            return require(r'wm: open app window "Surface demo" 320x200 at \d+,\d+ \(surface (\d+)\)', n, 30).group(1)
+        def windows():
+            k = q.mark(); q.run("a11y tree", r'a11y: \s*toolbar "Shelf"'); time.sleep(0.5)
+            return len(re.findall(r"a11y: +window ", log()[k:]))
+        def nothing_left(n):
+            """The desktop at the screen has no window of whoever was there before, and the processes are the new person's."""
+            if windows() != 2: raise RuntimeError("a window of the previous person is on the next one's desktop")
+            if re.search(r"proc: surfdemo: key ", log()[n:]): raise RuntimeError("a program of the previous person got a key")
+        switch(["left"], ALICE_PIN, "alice")
+        q.click(300, 300); time.sleep(0.6)
+        q.mon("sendkey backspace", 0.3)   # the key that was typed here above
+        sid = demo()
+        q.click(300, 300); time.sleep(0.6)
+        if windows() != 3: raise RuntimeError("the program's window is not counted")
+        n = out("alice", 2)
+        require(rf"surface: {sid} of pid \d+ gone", n)
+        q.shot("sessions-nobody")
+        choose("alice")
+        n = enter("alice", ALICE_PIN)
+        require(r"proc: spawned aush pid \d+ uid 1000", n)
+        if re.search(r"session: resumed", log()[n:]): raise RuntimeError("a session was resumed after its end")
+        q.run("read /home/alice/switch.txt", r"out: written before the switch")
+        k = q.mark(); q.run("tasks", r"out: [^\n]*desktopd"); time.sleep(0.5)
+        if re.search(r"out: [^\n]*(\bspin\b|blockhog)", log()[k:]): raise RuntimeError("a program went on after its owner signed out")
+        nothing_left(n)
+        # Four people at a time: a fifth is told whose session ends for it, and signs in with the next try.
+        n = q.mark(); q.mon("sendkey meta_l-l", 0.4); require(r"lock: screen locked", n)
+        choose("admin"); enter("admin", "0000")
+        for who, pin in (("carol", "3333"), ("dave", "4444")): q.run(f"enrol {who} {pin}", rf"out: [^\n]*created {who}", 30)
+        def full(who, pin, whose):
+            n = q.mark(); q.mon("sendkey meta_l-l", 0.4); require(r"lock: screen locked", n)
+            choose(who)
+            n = q.mark(); q.type(pin)
+            require(r"session: \d+ KiB of heap free or cached, \d+ session\(s\) in the background; a sign-in now ends one", n)
+            require(r"frame: ", n, 10); q.shot("sessions-full-" + who)
+            if re.search(r"lock: signed in|session: ended", log()[n:]): raise RuntimeError("somebody's session ended without a word")
+            enter(who, pin)
+            require(rf"session: ended uid {whose} \(\d+ process\(es\)\)", n)
+            nothing_left(n)
+        n = q.mark(); q.mon("sendkey meta_l-l", 0.4); require(r"lock: screen locked", n)
+        choose("carol"); n = enter("carol", "3333")
+        require(r"session: carol at the screen, 3 session\(s\) in the background", n)
+        full("dave", "4444", 1001)
+        k = q.mark(); q.run("sessions", r"out: [^\n]*4 session\(s\) signed in")
+        # With nobody in the background it is the session at the screen that ends, and a recording with it.
+        out("dave", 3)
+        choose("admin"); enter("admin", "0000")
+        for who in ("alice", "carol"): q.run(f"sessions end {who}", rf"out: [^\n]*ended {who}'s session")
+        demo()
+        q.click(300, 300); time.sleep(0.6)
+        q.run("kselftest fault sessionroom 1 2", r"fault: ")
+        q.run("record /public/heard.wav 60", r"out: [^\n]*recording 60 s from the ", 20)
+        n = q.mark()
+        full("alice", ALICE_PIN, 0)
+        require(r"audio: recorded \d+ ms \(\d+ bytes, peak \d+\) into /public/heard\.wav", n)
+        require(r"session: alice at the screen, 0 session\(s\) in the background", n)
+        q.run("tasks", r"out: [^\n]*desktopd")
+        q.shot("sessions-alice-alone")
     finally:
         q.quit()
 

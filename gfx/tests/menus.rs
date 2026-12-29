@@ -6,7 +6,7 @@ mod common;
 
 /// A home with a folder and a document in it, and what was asked of the system.
 #[derive(Default)]
-struct Sys { started: Vec<(String, String)> }
+struct Sys { started: Vec<(String, String)>, out: usize }
 impl Provider for Sys {
     fn user_name(&self) -> String { "alice".into() }
     fn is_admin(&self) -> bool { false }
@@ -21,6 +21,7 @@ impl Provider for Sys {
     fn search(&mut self, _: &str, _: usize) -> Vec<Found> { Vec::new() }
     fn run(&mut self, _: &str) -> Run { Run::default() }
     fn start_app(&mut self, app: &str, file: &str) -> Result<(), String> { self.started.push((app.into(), file.into())); Ok(()) }
+    fn sign_out(&mut self) -> Result<(), String> { self.out += 1; Ok(()) }
     fn free_text(&mut self) -> String { String::new() }
     fn sphere_note(&mut self, _: &str) -> String { String::new() }
     fn about(&mut self) -> Vec<(String, String)> { Vec::new() }
@@ -190,6 +191,29 @@ fn what_menus_do() {
     assert!(t.d.trace.iter().any(|l| l.starts_with("tasks: services")));
     t.pick("View", "Zoom In");
     t.pick("View", "Actual Size");
+}
+
+/// With nothing open the session ends at once; otherwise it is asked first, and no is no answer.
+#[test]
+fn signing_out() {
+    let mut t = T::new();
+    t.pick("Go", "Sign Out");
+    assert!(t.p.out == 1 && t.d.locked.is_some() && t.d.toast.is_none());
+
+    let mut t = T::new();
+    t.d.surface_new(7, 300, 200, "Letter").unwrap();
+    t.d.render();
+    t.pick("Go", "Sign Out");
+    let note = t.d.toast.clone().expect("a question");
+    assert_eq!((note.title.as_str(), note.labels(), t.p.out), ("Sign out?", vec!["Sign Out"], 0));
+    assert!(t.d.locked.is_none() && t.d.surface_events.is_empty());
+    let b = aurora_gfx::centre::button_rect(aurora_gfx::lock::toast_rect(1280.0, &note), &note.labels(), 0);
+    t.d.tick(2_000, &mut t.p);
+    t.d.tick(3_000, &mut t.p);
+    t.d.render();
+    t.click(b.x + b.w / 2.0, b.y + b.h / 2.0);
+    assert!(t.p.out == 1 && t.d.locked.is_some());
+    assert_eq!(t.d.surface_events, [(7, aurora_gfx::sysabi::SURF_EV_CLOSED, 0, 0)]);
 }
 
 #[test]

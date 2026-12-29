@@ -18,6 +18,9 @@
 - Rebuilding a whole system disk from a backup (`aurafs tm-rebuild`) works again. It stopped at the first folder, for as long as restores change nothing that exists.
 - With a second screen above, below or left of the first one, the keyboard's outline around a window is where the window is. Parts of it stood on the other screen before.
 - A film in the Player no longer draws over the edge of the window's outline on screens where things are drawn larger.
+- Sign Out, in the Go menu and as `leave`: your programs close, your files are locked, and the computer is as it was before you signed in. Until now one could only lock the screen.
+- When a fifth person signs in, or memory is short, the session that has been in the background longest is closed for them, and the sign-in screen says so first. Before, the program windows of the person at the screen stayed on the next person's desktop, and would have got their keys.
+- A recording from the microphone ends when somebody else signs in. It went on before.
 - Ctrl+C pressed right after Enter is no longer lost. A long copy or a program went on before.
 - Windows open, close and go to the shelf with a short movement, on computers that draw fast enough. Menus, panels, notes, another desktop, and light and dark fade in and out, and the icons of the shelf glide to their places. Reduce Motion turns it off, and so does `theme effects windows off`.
 - Find keeps long names, paths and searches inside its panel. They ran out over the desktop before.

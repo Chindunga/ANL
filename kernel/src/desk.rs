@@ -265,11 +265,25 @@ impl Desk {
 
     /// Fast user switching, and background sessions the admin ended.
     pub(crate) fn sessions(&mut self, con: &mut Console) {
-        // Fast user switching: a sign-in parked the previous person's desktop; show the new person's.
-        if let Some(from) = con.switch.take() {
+        // Background sessions that were ended (by the admin, or for want of room). First, as a new desktop needs theirs.
+        let ended: Vec<u32> = core::mem::take(&mut *END_SESSIONS.lock());
+        for uid in ended {
+            for (_, d) in self.parked.iter_mut().filter(|(u, _)| *u == uid) { d.end(); }
+            self.parked.retain(|(u, _)| *u != uid);
+            con.parked_shells.retain(|p| p.0 != uid);
+            con.s.keep_keys.retain(|u| *u != uid);
+        }
+        // Fast user switching: a sign-in parked the previous person's desktop; show the new person's. (Or it is over, and
+        // nobody is there.)
+        if let Some(console::Switch { from, keep }) = con.switch.take() {
             self.surfaces.clear_sensitive();
             desk_trace(self.screen.take_trace());
             let to = con.s.me.uid;
+            let (cursor, zoomed) = (self.screen.cursor(), self.screen.zoomed());
+            // First, as the new one needs the room.
+            if !keep { self.screen.end(); }
+            // The next one does not know yet whether the display driver composes layers.
+            self.layers_told = false;
             let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
             // Sound and pictures belong to the screen: the previous person's playback stops.
             if let Some(mut pb) = con.player.take() { pb.stop(); serial::write_line(&format!("player: closed {} (session switch)", pb.path)); }
@@ -280,24 +294,15 @@ impl Desk {
                     (udesk::Screen::new(self.fb.w, self.fb.h, fonts, con, Vec::new(), clock), true)
                 }
             };
-            next.carry(self.screen.cursor(), self.screen.zoomed(), con);
+            next.carry(cursor, zoomed, con);
             let mut old = core::mem::replace(&mut self.screen, next);
-            old.park(con);
-            self.parked.push((from, old));
+            if keep { old.park(con); self.parked.push((from, old)); }
             // Before it applies what its person kept.
             self.tell_machine(con, true);
-            self.screen.resume(con, now_ms, fresh);
+            if to == aush::NOBODY { self.screen.lock("signed out", con); } else { self.screen.resume(con, now_ms, fresh); }
             serial::write_line(&format!("session: {} at the screen, {} session(s) in the background ({} KiB heap in use)",
-                con.s.me.name, self.parked.len(), heap::stats().0 / 1024));
+                if to == aush::NOBODY { "nobody" } else { &con.s.me.name }, self.parked.len(), heap::stats().0 / 1024));
             self.repaint();
-        }
-        // Background sessions the admin ended.
-        let ended: Vec<u32> = core::mem::take(&mut *END_SESSIONS.lock());
-        for uid in ended {
-            for (_, d) in self.parked.iter_mut().filter(|(u, _)| *u == uid) { d.end(); }
-            self.parked.retain(|(u, _)| *u != uid);
-            con.parked_shells.retain(|p| p.0 != uid);
-            con.s.keep_keys.retain(|u| *u != uid);
         }
         self.trace();
     }

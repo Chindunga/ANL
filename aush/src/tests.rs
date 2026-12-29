@@ -1551,6 +1551,27 @@ fn background_sessions_keep_their_file_keys() {
 }
 
 #[test]
+fn signing_out_locks_the_files_and_leaves_nobody() {
+    let mut s = fresh();
+    s.exec("become bob 2222");
+    s.keep_keys = std::vec![1001];
+    // The admin's sign-in opens everybody's files; they close with it, but not those of a session in the background.
+    s.exec("become admin 0000");
+    assert!((1000..=1001).all(|u| s.fs.is_unlocked(u)));
+    assert_eq!(s.sign_out(), "admin");
+    assert!(!s.fs.is_unlocked(0) && !s.fs.is_unlocked(1000) && s.fs.is_unlocked(1001));
+    assert_eq!((s.me.uid, s.cred().admin, s.cwd.as_str()), (NOBODY, false, "/public"));
+    s.keep_keys.clear();
+    s.exec("become alice 1111");
+    s.strict_surface = false;
+    assert_eq!(s.exec("leave").effects, [Effect::SignOut]);
+    assert_eq!(s.sign_out(), "alice");
+    assert!(!s.fs.is_unlocked(1000) && !s.fs.is_unlocked(1001));
+    s.exec("become admin 0000");
+    assert!(text(&s.exec("audit 6")).contains("signed out"));
+}
+
+#[test]
 fn byte_stream_files_snapshot_reads_store_writes_on_close_and_keep_labels() {
     let mut s = session("admin");
     let mut f = files::Files::default();

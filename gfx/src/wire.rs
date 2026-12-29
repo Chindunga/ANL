@@ -166,11 +166,12 @@ impl Wire for Act {
             Act::Show(s) => { w.u8(2); s.put(w); }
             Act::Printers => { w.u8(3); }
             Act::Software => { w.u8(4); }
+            Act::SignOut => { w.u8(5); }
             Act::Tell { .. } => { w.u8(255); }
         }
     }
     fn get(r: &mut R) -> Option<Act> {
-        Some(match r.u8()? { 0 => Act::Reopen(r.get()?), 1 => Act::Open(r.get()?), 2 => Act::Show(r.get()?), 3 => Act::Printers, 4 => Act::Software, _ => return None })
+        Some(match r.u8()? { 0 => Act::Reopen(r.get()?), 1 => Act::Open(r.get()?), 2 => Act::Show(r.get()?), 3 => Act::Printers, 4 => Act::Software, 5 => Act::SignOut, _ => return None })
     }
 }
 
@@ -185,6 +186,7 @@ impl Wire for Effect {
             Effect::Windows => { w.u8(5); }
             Effect::UserChanged => { w.u8(6); }
             Effect::Lock => { w.u8(7); }
+            Effect::SignOut => { w.u8(12); }
             Effect::Notify(a, b, c, d) => { w.u8(8); a.put(w); b.put(w); c.put(w); d.put(w); }
             Effect::Look(k, v) => { w.u8(9); k.put(w); v.put(w); }
             Effect::Visual(n, on) => { w.u8(10); n.put(w); on.put(w); }
@@ -194,7 +196,7 @@ impl Wire for Effect {
     fn get(r: &mut R) -> Option<Self> {
         Some(match r.u8()? {
             0 => Effect::OpenApp(r.get()?), 1 => Effect::OpenFolder(r.get()?), 2 => Effect::OpenFile(r.get()?), 3 => Effect::Close(r.get()?),
-            4 => Effect::Clear, 5 => Effect::Windows, 6 => Effect::UserChanged, 7 => Effect::Lock,
+            4 => Effect::Clear, 5 => Effect::Windows, 6 => Effect::UserChanged, 7 => Effect::Lock, 12 => Effect::SignOut,
             8 => Effect::Notify(r.get()?, r.get()?, r.get()?, r.get()?), 9 => Effect::Look(r.get()?, r.get()?), 10 => Effect::Visual(r.get()?, r.get()?), 11 => Effect::Access(r.get()?, r.get()?),
             _ => return None,
         })
@@ -376,6 +378,7 @@ calls! {
     75 mut keep_windows(list: &str => String) -> Result<(), String>;
     76 mut next_keyboard() -> ();
     77 mut app_face(app: &str => String) -> Option<AppFace>;
+    78 mut sign_out() -> Result<(), String>;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private
@@ -401,7 +404,7 @@ mod tests {
         fn read_text(&mut self, _: &str) -> Result<String, String> { Ok("hi".into()) }
         fn is_dir(&mut self, p: &str) -> Option<bool> { Some(p == "/") }
         fn search(&mut self, q: &str, n: usize) -> Vec<Found> { vec![Found { name: q.into(), path: "/x".into(), kind: Kind::Document, vis: Visibility::Private("alice".into()) }; n.min(2)] }
-        fn run(&mut self, line: &str) -> Run { Run { lines: vec![line.into()], effects: vec![Effect::Notify("t".into(), "b".into(), true, vec![Act::Show("/a".into()), Act::Software]), Effect::Look("mode".into(), "dark".into())], later: None } }
+        fn run(&mut self, line: &str) -> Run { Run { lines: vec![line.into()], effects: vec![Effect::Notify("t".into(), "b".into(), true, vec![Act::Show("/a".into()), Act::Software, Act::SignOut]), Effect::Look("mode".into(), "dark".into())], later: None } }
         fn free_text(&mut self) -> String { "27 MiB free".into() }
         fn sphere_note(&mut self, _: &str) -> String { "Private".into() }
         fn about(&mut self) -> Vec<(String, String)> { vec![("CPU".into(), "x86".into())] }
@@ -432,7 +435,7 @@ mod tests {
         assert_eq!(f[0].vis, Visibility::Private("alice".into()));
         let r = p.run("look");
         assert_eq!(r.lines, vec![String::from("look")]);
-        assert_eq!(r.effects[0], Effect::Notify("t".into(), "b".into(), true, vec![Act::Show("/a".into()), Act::Software]));
+        assert_eq!(r.effects[0], Effect::Notify("t".into(), "b".into(), true, vec![Act::Show("/a".into()), Act::Software, Act::SignOut]));
         assert_eq!(p.complete("loo"), vec![String::from("look")]);
         assert!(p.sign_in("alice", "1234").is_ok() && p.sign_in("alice", "0").is_err());
         assert!(p.answer_elevation(Some("0000")).is_ok() && p.answer_elevation(None).is_err());

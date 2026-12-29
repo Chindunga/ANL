@@ -148,6 +148,7 @@ impl Desktop {
                 v.push(Item::new("Wi-Fi Networks", Cmd::Wifi));
                 v.push(Item::new("Volume", Cmd::Volume));
                 v.push(Item::new("Lock Screen", Cmd::Lock).keys(self.key_for("lock")));
+                v.push(Item::new("Sign Out", Cmd::SignOut));
             }
             "Window" => {
                 let any = front.is_some();
@@ -468,6 +469,7 @@ impl Desktop {
             Cmd::Wifi => self.set_wifi(true, p),
             Cmd::Volume => self.set_sound(true),
             Cmd::Lock => self.lock("menu", p),
+            Cmd::SignOut => self.sign_out_asked(p),
             Cmd::Shot(what) => { self.shoot(what); }
             Cmd::Desk(to) => { self.desk_key(to, p); }
             Cmd::Keys => self.open_keys(p),

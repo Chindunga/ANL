@@ -6,7 +6,7 @@ use crate::*;
 pub const TRASHED: &str = "aurora.trashed";
 
 /// Work that goes on for Files, or how it ended until Files has asked.
-pub(crate) struct Asked { job: u32, who: u32, of: u64, ended: Option<Result<(), String>> }
+pub(crate) struct Asked { job: u32, pub(crate) who: u32, of: u64, ended: Option<Result<(), String>> }
 
 impl<D: BlockDevice, H: Host> Session<D, H> {
     /// True: it goes on (`file_work`).

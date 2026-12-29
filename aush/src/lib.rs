@@ -263,6 +263,10 @@ pub struct Session<D: BlockDevice, H: Host> {
     shown: u8,
 }
 
+/// Who is at the sign-in screen before anybody has signed in.
+pub const NOBODY: u32 = 65534;
+fn guest() -> Account { Account { uid: NOBODY, name: "guest".into(), admin: false, pin: String::new(), home: "/public".into(), vault: None } }
+
 /// Daily sleep/wake schedule (`sleep=HH:MM`, `wake=HH:MM`).
 pub const POWER_FILE: &str = "/etc/aura/power";
 /// Power daemon settings (`pmset`): `key=value` lines.
@@ -430,7 +434,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             }
         }
         for a in &accounts { if a.vault.is_some() { fs.require_encryption(a.uid); } }
-        let me = Account { uid: 65534, name: "guest".into(), admin: false, pin: String::new(), home: "/public".into(), vault: None };
+        let me = guest();
         let mut s = Self { fs: Vfs::new(fs), host, accounts, cwd: me.home.clone(), me, keep_keys: Vec::new(), index: Index::new(), index_dirty: true,
             fails: 0, hold_until: 0, enrollment, fixtures: false, strict_surface: true, backup: backup::State::default(), rounds: rounds::State::default(), filework: None, went: String::new(), picture: None, shown: 0,
             audit: audit::State::default(), clearances: alloc::collections::BTreeMap::new(), revocation: None, updates: updates::State::default(), system: sysupdate::State::default(), jobs: Vec::new(), job_no: 0, faces: Vec::new() };
@@ -978,6 +982,21 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         Ok((acc.uid, acc.name))
     }
 
+    /// Nobody is signed in at the screen any more: what was going on for them ends, and their file key (for the admin also
+    /// everybody's that came with it) leaves the memory. Who it was.
+    pub fn sign_out(&mut self) -> String {
+        let who = core::mem::replace(&mut self.me, guest());
+        self.audit(Some(&who.name), "signed out");
+        self.end_work_of(who.uid);
+        if let Some(p) = self.picture.take() { self.fs.abandon(p.file); }
+        // What a background session has on its screen comes back with it.
+        if self.keep_keys.is_empty() { self.shown = 0; }
+        let _ = self.fs.sync();
+        self.lock_keys_except(NOBODY);
+        (self.cwd, self.index_dirty) = (self.me.home.clone(), true);
+        who.name
+    }
+
     /// Erases every file key in memory except `uid`'s and those of sessions kept in the background.
     pub fn lock_keys_except(&mut self, uid: u32) {
         let keep: Vec<(u32, aurafs::Keys)> = self.keep_keys.iter().chain(core::iter::once(&uid)).filter_map(|u| self.fs.key_of(*u).map(|k| (*u, k))).collect();
@@ -1512,8 +1531,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 _ => out.push(err(name, "usage: sessions [end <user>]")),
             },
             AWAY => {
-                out.push(format!("{}screen locked; your files stay unlocked until you sign out or `lock`", style::OK));
+                out.push(format!("{}screen locked; your files stay unlocked until you sign out (`leave`) or `lock`", style::OK));
                 r.effects.push(Effect::Lock);
+            }
+            LEAVE => {
+                out.push(format!("{}signing out", style::OK));
+                r.effects.push(Effect::SignOut);
             }
             THEME => match a.first().copied() {
                 None => out.push(String::from("usage: theme light|dark | theme wallpaper <name|file> | theme accent <name|auto> | theme effects shadows|blur|animations|windows|all on|off")),
