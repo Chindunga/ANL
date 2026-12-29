@@ -7,7 +7,7 @@ apart from the guest's `printproto` so the two check each other.
   ipp     speaks IPP over what is a connection that is never closed: scripts/ippprinter.py's printers.
   plain   prints what it is sent. Each job is between two "universal exits" and begins with PJL, HP's words around a job.
           PCL is read as the PCL 5 Technical Reference has it, and what is on the pages is printed: the paper, the fineness,
-          how many lines of ink there are, where the first is, how dark the left and the right half are; of other languages
+          how many lines of ink there are, where the first is, how dark its two halves are (left and right, or top and bottom of what is taller); of other languages
           the size and SHA-256. A job that breaks off is said to have been cut.
 Each job is saved as <folder>/job-<n>.bin, a page as job-<n>-<page>.pgm. One line is printed per job and per page.
 """
@@ -47,8 +47,10 @@ def pages(d, save):
             # Of the rows between the first and the last with ink, and the columns the same way.
             some = [r for r in rows if 0 in r]
             left = min((r.index(0) for r in some), default=0); right = max((r.rindex(0) for r in some), default=0) + 1
-            half = (left + right) // 2
-            dark = [round(100 * sum(r.count(0, a, b) for r in some) / max(1, len(some) * (b - a))) for a, b in ((left, half), (half, right))]
+            # (A wide picture is turned to fill the paper: then it is the upper and the lower half.)
+            half, down = (left + right) // 2, len(some) // 2
+            parts = ((some[:down], left, right), (some[down:], left, right)) if len(some) > right - left else ((some, left, half), (some, half, right))
+            dark = [round(100 * sum(r.count(0, a, b) for r in rs) / max(1, len(rs) * (b - a))) for rs, a, b in parts]
             sides = ["", ", both sides", ", both sides, short edge"][on["sides"]]
             out.append(f"{name} at {on['dpi']}{sides}, {lines} line(s), first at {first}, from {left} to {right}, dark {dark[0]} {dark[1]}")
             with open(f"{save}-{len(out)}.pgm", "wb") as f: f.write(b"P5\n%d %d\n255\n" % (w, h) + b"".join(rows))

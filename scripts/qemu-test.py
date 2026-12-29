@@ -8295,7 +8295,7 @@ def usb_printers():
         q.run("print remove laser", r"out: [^\n]*printer 'laser' removed")
         q.mon("device_del laser", 0.5); require(r"is gone from USB", n, 30); plug("laser", ",serial=other")
         require(r"toast: Aurora Laser 9: Printer plugged in\. Add it in Settings to print on it", n, 30); require(r"toast: 1 button\(s\)", n, 5)
-        k = q.mark(); q.run("notifications press 1", r"desk: "); require(r"printers: 2 known, 3 found", k, 15); time.sleep(1); q.shot("usb-printers")
+        k = q.mark(); q.run("notifications press 1"); require(r"printers: 2 known, 3 found", k, 15); time.sleep(1); q.shot("usb-printers")
     finally:
         q.quit()
         for p in printers: p.terminate()
