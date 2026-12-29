@@ -70,6 +70,8 @@ pub struct Canvas {
     /// Every drawing operation below honours it, pixel for pixel: a clipped draw leaves the same pixels inside
     /// the clip as an unclipped one, and touches none outside it. Reads (`blur_region`) are not clipped.
     clip: (usize, usize, usize, usize),
+    /// Turned round (see [`Canvas::turn`]): the columns that are, from the left; 0: none.
+    turned: usize,
     /// Effects turned off for what is drawn here: `flat` draws glass as a plain tint over what is beneath (no
     /// blur), `no_shadows` skips soft shadows.
     pub flat: bool,
@@ -78,31 +80,65 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new(w: usize, h: usize, c: Color) -> Self {
-        Self { w, h, px: vec![c; w * h], clip: (0, 0, w, h), flat: false, no_shadows: false }
+        Self { w, h, px: vec![c; w * h], clip: (0, 0, w, h), turned: 0, flat: false, no_shadows: false }
     }
 
     /// Limits drawing to the rectangle `(x0, y0, x1, y1)` (clamped to the canvas), or lifts the limit.
     pub fn set_clip(&mut self, r: Option<(usize, usize, usize, usize)>) {
         self.clip = match r {
-            Some((x0, y0, x1, y1)) => { let (x1, y1) = (x1.min(self.w), y1.min(self.h)); (x0.min(x1), y0.min(y1), x1, y1) }
+            Some((x0, y0, x1, y1)) => {
+                let (x1, y1) = (x1.min(self.wide()), y1.min(self.h));
+                let (x0, y0) = (x0.min(x1), y0.min(y1));
+                if self.turned == 0 { (x0, y0, x1, y1) } else { (self.turned - x1, y0, self.turned - x0, y1) }
+            }
             None => (0, 0, self.w, self.h),
         };
     }
-    pub fn clip(&self) -> (usize, usize, usize, usize) { self.clip }
+    pub fn clip(&self) -> (usize, usize, usize, usize) {
+        let ((x0, y0, x1, y1), t) = (self.clip, self.turned);
+        if t == 0 { self.clip } else { (t.saturating_sub(x1), y0, t.saturating_sub(x0), y1) }
+    }
     fn clipped(&self) -> bool { self.clip != (0, 0, self.w, self.h) }
+
+    /// Turns what is drawn from here on round, for a language written from the right: over the first `w` columns what is said to
+    /// go at x goes as far from the right end as x is from the left one. Shapes come out as their mirror images; text and sprites stay
+    /// the right way round, in the place that is turned ([`Canvas::upright`] does the same for other things). Clips count the same
+    /// way as what is drawn. 0 for a canvas that is not turned.
+    pub fn turn(&mut self, w: usize) { self.turned = w.min(self.w); }
+    pub fn is_turned(&self) -> bool { self.turned != 0 }
+    /// Draws with the first `w` columns turned round, and after that as before.
+    pub fn turned<R>(&mut self, w: usize, draw: impl FnOnce(&mut Canvas) -> R) -> R {
+        let was = (self.turned, self.clip);
+        self.turn(w);
+        let r = draw(self);
+        (self.turned, self.clip) = was;
+        r
+    }
+    /// Draws something `w` wide at `x` the right way round also when the canvas is turned; `draw` is given where that is.
+    pub fn upright<R>(&mut self, x: f32, w: f32, draw: impl FnOnce(&mut Canvas, f32) -> R) -> R {
+        let was = core::mem::take(&mut self.turned);
+        let r = draw(self, if was == 0 { x } else { was as f32 - x - w });
+        self.turned = was;
+        r
+    }
+    /// The columns that can be drawn to.
+    fn wide(&self) -> usize { if self.turned == 0 { self.w } else { self.turned } }
+    /// Where in a row what is drawn at `x` goes.
+    #[inline]
+    fn col(&self, x: usize) -> usize { if self.turned == 0 { x } else { self.turned - 1 - x } }
 
     #[inline]
     pub fn blend(&mut self, x: i32, y: i32, c: Color, a: f32) {
-        let (cx0, cy0, cx1, cy1) = self.clip;
+        let (cx0, cy0, cx1, cy1) = self.clip();
         if x < cx0 as i32 || y < cy0 as i32 || x >= cx1 as i32 || y >= cy1 as i32 || a <= 0.0 {
             return;
         }
-        let i = y as usize * self.w + x as usize;
+        let i = y as usize * self.w + self.col(x as usize);
         self.px[i] = if a >= 1.0 { c } else { mix(self.px[i], c, a) };
     }
 
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Color, a: f32) {
-        let (cx0, cy0, cx1, cy1) = self.clip;
+        let (cx0, cy0, cx1, cy1) = self.clip();
         for yy in y.max(cy0 as i32)..(y + h).min(cy1 as i32) {
             self.span(yy, x.max(cx0 as i32), (x + w).min(cx1 as i32), c, a);
         }
@@ -116,7 +152,7 @@ impl Canvas {
         color: impl Fn(f32, f32) -> Color,
         a: f32,
     ) {
-        let (cx0, cy0, cx1, cy1) = self.clip;
+        let (cx0, cy0, cx1, cy1) = self.clip();
         let y0 = floorf(bx.1).max(cy0 as f32) as i32;
         let y1 = ceilf(bx.3).min(cy1 as f32) as i32;
         let x0 = floorf(bx.0).max(cx0 as f32) as i32;
@@ -135,6 +171,7 @@ impl Canvas {
     /// Pixels `x0..x1` of row `y`, which are inside the clip, all with one colour and alpha.
     fn span(&mut self, y: i32, x0: i32, x1: i32, c: Color, a: f32) {
         if x1 <= x0 || a <= 0.0 { return; }
+        let (x0, x1) = if self.turned == 0 { (x0, x1) } else { (self.turned as i32 - x1, self.turned as i32 - x0) };
         let at = y as usize * self.w;
         let row = &mut self.px[at + x0 as usize..at + x1 as usize];
         if a >= 1.0 { return row.fill(c); }
@@ -152,7 +189,7 @@ impl Canvas {
     /// what a distance for every pixel gives. (Under emulation every float operation costs, and windows and cards are
     /// filled, outlined and shaded on every redraw.)
     fn rrect(&mut self, (x, y, w, h, r): (f32, f32, f32, f32, f32), out: f32, color: impl Fn(f32) -> Color, alpha: impl Fn(f32) -> f32, deep: f32, within: f32) {
-        let (cx0, cy0, cx1, cy1) = self.clip;
+        let (cx0, cy0, cx1, cy1) = self.clip();
         let y0 = floorf(y - out).max(cy0 as f32) as i32;
         let y1 = ceilf(y + h + out).min(cy1 as f32) as i32;
         let x0 = floorf(x - out).max(cx0 as f32) as i32;
@@ -237,9 +274,9 @@ impl Canvas {
 
     /// Frosted glass: blur what is underneath, clip to a rounded rect, tint.
     pub fn glass(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, radius: usize, tint: Color, ta: f32) {
-        let x0 = (floorf(x).max(0.0) as usize).min(self.w);
+        let x0 = (floorf(x).max(0.0) as usize).min(self.wide());
         let y0 = (floorf(y).max(0.0) as usize).min(self.h);
-        let x1 = (ceilf(x + w) as usize).min(self.w);
+        let x1 = (ceilf(x + w) as usize).min(self.wide());
         let y1 = (ceilf(y + h) as usize).min(self.h);
         if x1 <= x0 || y1 <= y0 { return; }
         let tmp = self.blur_region(x0, y0, x1, y1, radius);
@@ -248,10 +285,13 @@ impl Canvas {
 
     /// Copy of a region, box-blurred three times (approximately Gaussian).
     pub fn blur_region(&self, x0: usize, y0: usize, x1: usize, y1: usize, radius: usize) -> Vec<u32> {
-        let (x1, y1) = (x1.min(self.w), y1.min(self.h));
+        let (x1, y1) = (x1.min(self.wide()), y1.min(self.h));
         let (rw, rh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
         let mut tmp = Vec::with_capacity(rw * rh);
-        for yy in y0..y1 { tmp.extend_from_slice(&self.px[yy * self.w + x0..yy * self.w + x1]); }
+        for yy in y0..y1 {
+            let row = &self.px[yy * self.w..(yy + 1) * self.w];
+            if self.turned == 0 { tmp.extend_from_slice(&row[x0..x1.max(x0)]); } else { tmp.extend((x0..x1).map(|x| row[self.col(x)])); }
+        }
         if !self.flat { for _ in 0..3 { box_blur(&mut tmp, rw, rh, radius); } }
         tmp
     }
@@ -260,7 +300,7 @@ impl Canvas {
     /// starting at bx0,by0 with row width bw).
     pub fn glass_pre(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, blurred: &[u32], bx0: usize, by0: usize, bw: usize,
                      tint: Color, ta: f32) {
-        let (cx0, cy0, cx1, cy1) = self.clip;
+        let (cx0, cy0, cx1, cy1) = self.clip();
         let x0 = (floorf(x).max(bx0 as f32) as usize).max(cx0).min(cx1);
         let y0 = (floorf(y).max(by0 as f32) as usize).max(cy0).min(cy1);
         let x1 = (ceilf(x + w) as usize).min(cx1).min(bx0 + bw);
@@ -278,7 +318,7 @@ impl Canvas {
                 if cov > 0.0 {
                     let b = blurred[(yy - by0) * bw + (xx - bx0)];
                     let g = blend_u8(b, tint, ia);
-                    let i = yy * self.w + xx;
+                    let i = yy * self.w + self.col(xx);
                     self.px[i] = if cov >= 1.0 { g } else { blend_u8(self.px[i], g, (cov * 255.0) as u32) };
                 }
             }
@@ -288,6 +328,7 @@ impl Canvas {
     /// Copies `src` onto this canvas at (dx, dy), using `mask` (0..255) as
     /// coverage. Used to composite cached window bodies with rounded corners.
     pub fn blit_masked(&mut self, src: &Canvas, mask: &[u8], dx: i32, dy: i32) {
+        debug_assert!(self.turned == 0, "layers are put together as they are");
         let (cx0, cy0, cx1, cy1) = self.clip;
         for sy in 0..src.h {
             let ty = dy + sy as i32;
@@ -335,6 +376,7 @@ impl Canvas {
     /// Composites a premultiplied sprite.
     pub fn draw_sprite(&mut self, premul: &[u32], alpha: &[u8], sw: usize, dx: i32, dy: i32) {
         let sh = if sw == 0 { 0 } else { alpha.len() / sw };
+        let dx = if self.turned == 0 { dx } else { self.turned as i32 - dx - sw as i32 };
         for sy in 0..sh {
             let ty = dy + sy as i32;
             if ty < self.clip.1 as i32 || ty >= self.clip.3 as i32 { continue; }
@@ -353,6 +395,7 @@ impl Canvas {
     }
 
     pub fn copy_rect_from(&mut self, src: &Canvas, x0: usize, y0: usize, x1: usize, y1: usize) {
+        debug_assert!(self.turned == 0, "a copy is as it is");
         let (x0, y0) = (x0.max(self.clip.0), y0.max(self.clip.1));
         let (x1, y1) = (x1.min(self.clip.2).min(src.w), y1.min(self.clip.3).min(src.h));
         if x0 >= x1 { return; }
@@ -433,6 +476,52 @@ pub fn mix_all(px: &mut [u32], b: Color, t: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Turned round, every shape is the mirror image of what it is otherwise, in parts and next to columns that are not turned.
+    #[test]
+    fn a_turned_canvas_is_a_mirror() {
+        let draw = |cv: &mut Canvas| {
+            cv.fill_rect(3, 2, 20, 9, 0x123456, 1.0);
+            cv.fill_rect(-4, 30, 9, 5, 0x654321, 0.5);
+            cv.fill_rrect(10.5, 8.0, 40.0, 22.0, 6.0, 0x20A0F0, 0.8);
+            cv.fill_rrect_vgrad(60.0, 4.0, 30.0, 30.0, 8.0, 0xFF0000, 0x0000FF, 1.0);
+            cv.stroke_rrect(8.0, 40.0, 60.0, 14.0, 5.0, 2.0, 0x00FF00, 1.0);
+            cv.fill_circle(80.0, 44.0, 9.0, 0x777777, 1.0);
+            cv.stroke_circle(20.0, 44.0, 7.0, 2.0, 0xABCDEF, 0.9);
+            cv.line(5.0, 50.0, 90.0, 12.0, 3.0, 0xFFFF00, 1.0);
+            cv.shadow(30.0, 20.0, 20.0, 10.0, 4.0, 6.0, 0, 0.6);
+            cv.glass(12.0, 12.0, 50.0, 30.0, 8.0, 4, 0x808080, 0.3);
+            let was = cv.clip();
+            cv.set_clip(Some((40, 10, 70, 90)));
+            assert_eq!(cv.clip(), (40, 10, 70, 60));
+            cv.fill_rrect(30.0, 0.0, 30.0, 40.0, 3.0, 0xDDDDDD, 0.4);
+            cv.set_clip(Some(was));
+            cv.blend(97, 58, 0x010203, 1.0);
+        };
+        let (mut one, mut two) = (Canvas::new(100, 60, 0x303030), Canvas::new(130, 60, 0x303030));
+        draw(&mut one);
+        two.turned(100, draw);
+        assert!(!two.is_turned() && two.clip() == (0, 0, 130, 60));
+        for y in 0..60 { for x in 0..130 {
+            let (a, b) = (if x < 100 { one.px[y * 100 + 99 - x] } else { 0x303030 }, two.px[y * 130 + x]);
+            // (Half a pixel is rounded to the other side in places.)
+            assert!((0..3).all(|k| ((a >> (8 * k)) & 255).abs_diff((b >> (8 * k)) & 255) <= 2), "{x},{y}: {a:06x} {b:06x}");
+        } }
+    }
+
+    #[test]
+    fn sprites_and_what_is_upright_keep_their_sides() {
+        let mut cv = Canvas::new(20, 1, 0);
+        cv.turn(20);
+        // Three pixels from the third column on, so that they end before the third from the right.
+        cv.draw_sprite(&[1, 2, 3], &[255; 3], 3, 2, 0);
+        assert_eq!(cv.px[15..18], [1, 2, 3]);
+        let at = cv.upright(2.0, 3.0, |cv, x| { assert!(!cv.is_turned()); cv.fill_rect(x as i32, 0, 1, 1, 9, 1.0); x });
+        assert!(cv.is_turned() && at == 15.0 && cv.px[15] == 9);
+        cv.set_clip(Some((0, 0, 4, 1)));
+        assert_eq!(cv.clip(), (0, 0, 4, 1));
+        cv.upright(0.0, 20.0, |cv, _| assert_eq!(cv.clip(), (16, 0, 20, 1)));
+    }
 
     /// The blur as first written, a pixel at a time.
     fn plain_blur(buf: &mut [u32], w: usize, h: usize, r: usize) {

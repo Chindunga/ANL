@@ -134,6 +134,8 @@ fn run(seed: u64) -> Vec<String> {
     let (mut dice, p, mut now) = (Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), &mut Full::default(), 1000u64);
     let mut d = Desktop::new(1280, 800, fonts(), p, Vec::new(), "08:30".into());
     d.set_verify(true);
+    // Every other run on a desktop that runs from the right.
+    d.locale.rtl = seed % 2 == 0;
     d.render();
     d.take_damage();
     let mut last: Vec<String> = Vec::new();

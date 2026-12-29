@@ -296,14 +296,16 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, admin: bool, acc: C
     if s.now > 0 {
         cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, pal.card, 1.0);
         cv.stroke_rrect(r.x, r.y, r.w, r.h, 12.0, 1.0, if s.when.is_some() { acc } else { pal.ink3 }, if s.when.is_some() { 0.8 } else { 0.25 });
-        for i in 0..5 {
-            let c = part_rect(w, i);
+        // Year, month, day, hour and minute go from the left in every language.
+        cv.upright(r.x, r.w, |cv, left| for i in 0..5 {
+            let mut c = part_rect(w, i);
+            c.x += left - r.x;
             let on = s.when.is_some() && i == when.at;
             if on { cv.fill_rrect(c.x, c.y, c.w, c.h, 6.0, mix(acc, pal.card, 0.70), 1.0); }
             let ink = if can { pal.ink } else { pal.ink3 };
             f.draw_centered(cv, Face::Regular, T_BODY, c.x + c.w * 0.5, r.y + 22.5, &when.part(i), ink, 1.0);
             if let Some(t) = ["-", "-", "", ":"].get(i) { f.draw_centered(cv, Face::Regular, T_BODY, c.x + c.w + 4.0, r.y + 22.0, t, pal.ink3, 1.0); }
-        }
+        });
         let b = set_rect(w);
         let on = can && s.when.is_some();
         cv.fill_rrect(b.x, b.y, b.w, b.h, 12.0, if on { mix(acc, BLACK, 0.30) } else { pal.card }, 1.0);

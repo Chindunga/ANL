@@ -1,4 +1,5 @@
-//! Aurora's own icon set, drawn as vectors.
+//! Aurora's own icon set, drawn as vectors. What shows a thing or a sign (an app, a file, a tick) looks the same in every
+//! language; what points somewhere is turned with the window it is in.
 use crate::canvas::{mix, Canvas, Color};
 use crate::theme::*;
 #[path = "icons/identity.rs"]
@@ -6,6 +7,7 @@ mod identity;
 pub use identity::{app, file, hue, play, AppIcon, FileIcon};
 
 pub fn magnifier(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
+    if cv.is_turned() { return cv.upright(cx, 0.0, |cv, cx| magnifier(cv, cx, cy, s, c, a)); }
     let r = s * 0.32;
     cv.stroke_circle(cx - s * 0.08, cy - s * 0.08, r, s * 0.12, c, a);
     cv.line(cx + s * 0.16, cy + s * 0.16, cx + s * 0.38, cy + s * 0.38, s * 0.13, c, a);
@@ -121,6 +123,7 @@ pub fn battery(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, (percent, chargi
 
 /// Aurora mark: a split ring, teal to violet.
 pub fn aurora_mark(cv: &mut Canvas, cx: f32, cy: f32, r: f32) {
+    if cv.is_turned() { return cv.upright(cx, 0.0, |cv, cx| aurora_mark(cv, cx, cy, r)); }
     cv.shape((cx - r - 2.0, cy - r - 2.0, cx + r + 2.0, cy + r + 2.0),
         |px, py| {
             let d = libm::sqrtf((px - cx) * (px - cx) + (py - cy) * (py - cy));
@@ -206,6 +209,7 @@ pub fn folder_hue(name: &str, accent: Color) -> (Color, Color) {
 /// Layered folder: back plate with a tab, two paper sheets peeking out, and
 /// a frosted front pocket. `w` x `h` is the art box (about 4:3).
 pub fn folder_rich(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, name: &str, accent: Color, papers: usize) {
+    if cv.is_turned() { return cv.upright(x, w, |cv, x| folder_rich(cv, x, y, w, h, name, accent, papers)); }
     let (top, bot) = folder_hue(name, accent);
     let back = mix(bot, BLACK, 0.22);
     let r = w * 0.135;
@@ -247,6 +251,7 @@ pub fn folder_rich(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, name: &str, 
 
 /// Account tile with a stable name palette, initial and administrator shield.
 pub fn avatar(cv: &mut Canvas, f: &mut crate::text::Fonts, cx: f32, cy: f32, r: f32, name: &str, admin: bool) {
+    if cv.is_turned() { return cv.upright(cx, 0.0, |cv, cx| avatar(cv, f, cx, cy, r, name, admin)); }
     use crate::canvas::rgb;
     let h = name.bytes().fold(0x811c9dc5u32, |a, b| (a ^ u32::from(b)).wrapping_mul(0x01000193));
     let pairs = [
@@ -269,6 +274,7 @@ pub fn avatar(cv: &mut Canvas, f: &mut crate::text::Fonts, cx: f32, cy: f32, r: 
 
 /// Crescent moon (sleep).
 pub fn moon(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
+    if cv.is_turned() { return cv.upright(cx, 0.0, |cv, cx| moon(cv, cx, cy, s, c, a)); }
     let r = s * 0.42;
     let (ox, oy) = (cx + r * 0.55, cy - r * 0.45);
     cv.shape((cx - r - 1.0, cy - r - 1.0, cx + r + 1.0, cy + r + 1.0), |px, py| {
@@ -299,6 +305,7 @@ pub fn power(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
 
 /// Circular arrow (restart).
 pub fn restart(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
+    if cv.is_turned() { return cv.upright(cx, 0.0, |cv, cx| restart(cv, cx, cy, s, c, a)); }
     let r = s * 0.36;
     arc(cv, cx, cy, r, s * 0.1, -core::f32::consts::FRAC_PI_2 + 0.5, 1.0, c, a);
     // Arrow head at the end of the arc (just right of the top).
@@ -328,6 +335,7 @@ pub fn shield(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
 }
 
 pub fn tick(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
+    if cv.is_turned() { return cv.upright(cx, 0.0, |cv, cx| tick(cv, cx, cy, s, c, a)); }
     cv.line(cx - s * 0.3, cy, cx - s * 0.08, cy + s * 0.22, s * 0.14, c, a);
     cv.line(cx - s * 0.08, cy + s * 0.22, cx + s * 0.32, cy - s * 0.22, s * 0.14, c, a);
 }

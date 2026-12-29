@@ -194,6 +194,9 @@ impl Desktop {
         else if region::clock_rect(r.w).contains(lx, ly) { let to = if self.settings.region.net_clock { "off" } else { "on" }; self.region_ask("network-time", String::from(to), p); }
         else if region::when_rect(r.w).contains(lx, ly) {
             if !self.settings.region.can_set(self.admin) { return; }
+            // Its parts stand from the left also where the window runs from the right.
+            let f = region::when_rect(r.w);
+            let lx = if self.turns(App::Settings) { 2.0 * f.x + f.w - lx } else { lx };
             self.region_when(Some((0..5).rev().find(|&i| lx >= region::part_rect(r.w, i).x - 4.0).unwrap_or(0)));
             self.region_focus(WHEN, true);
             self.mark_content(App::Settings);
@@ -202,6 +205,9 @@ impl Desktop {
         else if region::search_rect(r.w).contains(lx, ly) { self.region_focus(SEARCH, true); self.mark_content(App::Settings); }
         else if let Some(slot) = (0..region::capacity(r.h)).find(|&k| region::row_rect(r.w, k).contains(lx, ly)) { self.region_take(self.settings.region.top + slot, p); }
     }
+
+    /// Whether the keyboard is on the date and time, which go from the left in every language.
+    pub(super) fn region_dates(&self) -> bool { self.settings.page == PAGE && self.wins.last().is_some_and(|w| w.at.id == Some(WHEN)) }
 
     /// A key on the page; `at` is the control the keyboard is on.
     pub(super) fn region_key(&mut self, at: u8, k: Key, p: &mut dyn Provider) -> Redraw {

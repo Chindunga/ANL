@@ -931,8 +931,8 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
         }
         if let Some(th) = if own { look.own_thumb.as_ref() } else { look.thumbs.get(i) } {
             cv.shadow(r.x, r.y + 2.0, r.w, r.h, 14.0, 8.0, 0x101426, 0.18);
-            cv.shape((r.x, r.y, r.x + r.w, r.y + r.h), |px, py| crate::canvas::sd_rrect(px, py, r.x, r.y, r.w, r.h, 14.0),
-                |px, py| { let (x, y) = (((px - r.x) * THUMB_W / r.w) as usize, ((py - r.y) * THUMB_H / r.h) as usize); th.px[y.min(th.h - 1) * th.w + x.min(th.w - 1)] }, 1.0);
+            cv.upright(r.x, r.w, |cv, left| cv.shape((left, r.y, left + r.w, r.y + r.h), |px, py| crate::canvas::sd_rrect(px, py, left, r.y, r.w, r.h, 14.0),
+                |px, py| { let (x, y) = (((px - left) * THUMB_W / r.w) as usize, ((py - r.y) * THUMB_H / r.h) as usize); th.px[y.min(th.h - 1) * th.w + x.min(th.w - 1)] }, 1.0));
         }
         if look.wall == i { cv.stroke_rrect(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0, 17.0, 3.0, acc, 1.0); }
         f.draw(cv, if look.wall == i { Face::Semibold } else { Face::Regular }, T_BODY, r.x + 4.0, r.y + r.h + 22.0, name, if look.wall == i { pal.ink } else { pal.ink2 }, 1.0, 0.0);

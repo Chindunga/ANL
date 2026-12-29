@@ -2801,14 +2801,15 @@ impl Desktop {
             // Starting a drag or a resize changes nothing on screen by itself.
             let held = if raised { Redraw::Full } else { Redraw::None };
             let (app, r) = (self.wins[top].app, self.wins[top].r);
-            let (lx, ly) = (x - r.x, y - r.y);
+            let (dx, dy) = (x - r.x, y - r.y);
+            let (lx, ly) = self.point_in(app, r, x, y);
             // Resize grips: left/right/bottom edges and the bottom corners.
             let mut edges = 0u8;
-            if lx < EDGE { edges |= 1; }
-            if lx >= r.w - EDGE { edges |= 2; }
+            if dx < EDGE { edges |= 1; }
+            if dx >= r.w - EDGE { edges |= 2; }
             if ly >= r.h - EDGE { edges |= 4; }
-            if ly >= r.h - CORNER && lx < CORNER { edges |= 1 | 4; }
-            if ly >= r.h - CORNER && lx >= r.w - CORNER { edges |= 2 | 4; }
+            if ly >= r.h - CORNER && dx < CORNER { edges |= 1 | 4; }
+            if ly >= r.h - CORNER && dx >= r.w - CORNER { edges |= 2 | 4; }
             if self.size_range(app).is_none() { edges = 0; }
             if edges != 0 && ly >= TITLE_H {
                 self.resize = Some((app, edges, r, x, y));
@@ -2822,7 +2823,7 @@ impl Desktop {
                 if hit(right - 44.0) { self.toggle_max(top); return Redraw::Full; }
                 if hit(right - 72.0) { self.minimise(top); return Redraw::Full; }
                 if let Some(r) = self.title_press(top, lx, ly, p) { return r; }
-                self.drag = Some((app, lx, ly));
+                self.drag = Some((app, dx, dy));
                 self.trace.push(format!("wm: drag {}", app.name()));
                 return held;
             }
@@ -3123,6 +3124,8 @@ impl Desktop {
             return Redraw::Full;
         }
         self.lay_out();
+        // Where the window runs from the right, Left goes on and Right goes back (but not between the numbers of a date).
+        let k = if self.focused().is_some_and(|a| self.turns(a)) && !(self.focused() == Some(App::Settings) && self.region_dates()) { k.read(true) } else { k };
         if let Some(r) = self.control_key(k, p) { return r; }
         match self.focused() {
             Some(App::TaskManager) => self.task_key(k, p),
@@ -4526,7 +4529,27 @@ impl Desktop {
             + &if self.fx != Fx::default() { format!(" fx={}", self.fx.describe().replace(", ", ",").replace(' ', ":")) } else { String::new() }
     }
 
+    /// Whether what is in `app`'s window runs from the right, as the language does. A terminal is written from the left in every
+    /// language, a film and its place go the same way everywhere, and a program lays out its own window: of theirs the title bar turns.
+    fn turns(&self, app: App) -> bool { self.locale.rtl && matches!(app, App::Files | App::Notes | App::Settings | App::Software | App::TaskManager) }
+    /// A point of the screen in the window of `app` at `r`, as what is drawn there counts.
+    fn point_in(&self, app: App, r: Rect, x: f32, y: f32) -> (f32, f32) {
+        let (lx, ly) = (x - r.x, y - r.y);
+        (if self.locale.rtl && (ly < TITLE_H || self.turns(app)) { other_side(r.w, lx) } else { lx }, ly)
+    }
+    /// Where on the screen the control of `app`'s window is that its drawing has at `b`.
+    pub fn control_place(&self, app: App, b: Rect) -> Option<Rect> {
+        let r = self.wins[self.idx(app)?].r;
+        let b = self.place_in(app, r, b);
+        Some(Rect::new(r.x + b.x, r.y + b.y, b.w, b.h))
+    }
+    /// Where on the window's own picture something at `b` is, as what is drawn there counts.
+    fn place_in(&self, app: App, r: Rect, b: Rect) -> Rect {
+        if self.locale.rtl && (b.y < TITLE_H || self.turns(app)) { Rect::new(r.w - b.x - b.w, b.y, b.w, b.h) } else { b }
+    }
+
     fn render_body(&mut self, i: usize) {
+        let turned = self.locale.rtl;
         let pal = self.pal();
         let ring = self.ring.filter(|r| r.0 == self.wins[i].app).map(|r| r.1);
         if self.wins[i].app == App::TaskManager {
@@ -4547,7 +4570,7 @@ impl Desktop {
             }).collect();
             let cv = win.body.as_mut().unwrap();
             cv.px.fill(0);
-            task_manager::render(cv, fonts, tasks, &previews, &pal, *accent);
+            cv.turned(if turned { bw } else { 0 }, |cv| task_manager::render(cv, fonts, tasks, &previews, &pal, *accent));
             if let Some(r) = ring { Self::focus_outline(cv, r, 10.0); }
             win.dirty = false;
             win.gen = win.gen.wrapping_add(1);
@@ -4564,6 +4587,7 @@ impl Desktop {
         // From a clear canvas: the frame's anti-aliased edges are blended, and over the previous drawing they
         // would come out a little different each time (and the whole edge would count as changed).
         cv.px.fill(0);
+        cv.turn(if turned { bw } else { 0 });
         match win.app {
             App::Terminal => apps::terminal(cv, fonts, term, *accent),
             App::Files => apps::files(cv, fonts, files, user, *admin, home, *accent, &pal),
@@ -4576,6 +4600,7 @@ impl Desktop {
                 if let Some(c) = self.clients.iter().find(|c| c.slot == slot) { apps::client(cv, fonts, &c.title, &c.px, c.w, c.h, &pal); }
             }
         }
+        cv.turn(0);
         // A program's pixels are shown as it drew them.
         if !matches!(win.app, App::Client(_)) { chrome::wash(cv, icons::hue(win.app.icon()), pal.dark); }
         if let Some(r) = ring { Self::focus_outline(cv, r, 10.0); }
@@ -5082,6 +5107,10 @@ impl Desktop {
         (r.x0 as usize, r.y0 as usize, (r.x1 as usize).min(self.comp.back.w), (r.y1 as usize).min(self.h))
     }
 }
+
+/// Where the pointer at `x` is, counted from the right side of what is `w` wide: in [a, b) there exactly when `x` is in
+/// [w - b, w - a), also where these are no whole numbers.
+fn other_side(w: f32, x: f32) -> f32 { w - x - 1.0 / 64.0 }
 
 /// A lifted window's layer: its body and shadow (x0, y0, x1, y1, desktop coordinates; may reach off the screen).
 fn lift_extent(r: Rect) -> (i32, i32, i32, i32) {

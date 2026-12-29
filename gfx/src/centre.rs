@@ -242,6 +242,7 @@ pub fn switcher_extent(w: f32, h: f32, n: usize) -> Rect { switcher_rect(w, h, n
 
 /// Fits `src` into `r`, letterboxed (nearest sample).
 fn picture(cv: &mut Canvas, src: &Canvas, r: Rect) {
+    if cv.is_turned() { return cv.upright(r.x, r.w, |cv, x| picture(cv, src, Rect { x, ..r })); }
     if src.w == 0 || src.h == 0 { return; }
     let scale = (r.w / src.w as f32).min(r.h / src.h as f32);
     let (w, h) = ((src.w as f32 * scale) as usize, (src.h as f32 * scale) as usize);

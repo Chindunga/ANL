@@ -268,7 +268,7 @@ impl Desktop {
         let Some(i) = (0..self.wins.len()).rev().find(|&i| !self.wins[i].min && self.wins[i].r.contains(x, y)) else { return self.menu_on(On::Desktop, (x, y), false) };
         if i + 1 != self.wins.len() { self.raise(i); }
         let Some((app, r)) = self.wins.last().map(|w| (w.app, w.r)) else { return Redraw::None };
-        let (lx, ly) = (x - r.x, y - r.y);
+        let (lx, ly) = self.point_in(app, r, x, y);
         if ly < TITLE_H { return self.menu_on(On::Window, (x, y), false); }
         let on = match app {
             App::Files if lx >= RAIL_W && self.files.error.is_none() => {
@@ -318,7 +318,8 @@ impl Desktop {
             }
             _ => (On::Window, 30.0, TITLE_H),
         };
-        self.menu_on(on, (r.x + x, r.y + y), true)
+        let at = self.place_in(app, r, Rect::new(x, y, 0.0, 0.0));
+        self.menu_on(on, (r.x + at.x, r.y + at.y), true)
     }
 
     fn drop_menu(&mut self) { if let Some(m) = self.menu.take() { self.present_anywhere(m.extent()); } }

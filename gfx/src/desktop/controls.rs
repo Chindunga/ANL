@@ -432,15 +432,16 @@ impl Desktop {
 
     /// What is in window `i` for the accessibility tree, where the window is; one is marked when the keyboard is there.
     pub(super) fn control_nodes(&self, i: usize, focused: bool) -> Vec<Node> {
-        fn place(n: &mut Node, x: f32, y: f32) {
-            (n.bounds.x, n.bounds.y) = (n.bounds.x + x, n.bounds.y + y);
-            for c in &mut n.children { place(c, x, y); }
+        fn place(n: &mut Node, at: &dyn Fn(Rect) -> Rect) {
+            n.bounds = at(n.bounds);
+            for c in &mut n.children { place(c, at); }
         }
         let mut all = self.controls(i);
         let at = self.control_at(i, &all);
         for (k, c) in all.iter_mut().enumerate() { if focused && k == at { c.focus(); } else { c.blur(); } }
-        let r = self.wins[i].r;
-        all.into_iter().flat_map(|c| c.nodes).map(|mut n| { place(&mut n, r.x, r.y); n }).collect()
+        let (app, r) = (self.wins[i].app, self.wins[i].r);
+        let at = |b: Rect| { let b = self.place_in(app, r, b); Rect::new(b.x + r.x, b.y + r.y, b.w, b.h) };
+        all.into_iter().flat_map(|c| c.nodes).map(|mut n| { place(&mut n, &at); n }).collect()
     }
 
     /// A key in one of the system's windows, for the controls. None: it is for what the window itself does with keys.

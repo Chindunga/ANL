@@ -77,8 +77,9 @@ impl Desktop {
     pub(super) fn band_moved(&mut self) -> Redraw {
         let Some(r) = self.wins.iter().find(|w| w.app == App::Files).map(|w| w.r) else { self.files.band = None; return Redraw::Full };
         let g = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll);
+        let (lx, ly) = self.point_in(App::Files, r, self.cursor.0 as f32, self.cursor.1 as f32);
         let Some(b) = self.files.band.as_mut() else { return Redraw::None };
-        let (x, y) = ((self.cursor.0 as f32 - r.x).clamp(RAIL_W + 1.0, r.w - 1.0), (self.cursor.1 as f32 - r.y).clamp(TITLE_H + 1.0, TITLE_H + g.view - 1.0));
+        let (x, y) = (lx.clamp(RAIL_W + 1.0, r.w - 1.0), ly.clamp(TITLE_H + 1.0, TITLE_H + g.view - 1.0));
         let to = (x, y + g.scroll);
         if to == b.to || !b.moved && (to.0 - b.from.0).abs() <= DRAG_START as f32 && (to.1 - b.from.1).abs() <= DRAG_START as f32 { return Redraw::Cursor; }
         (b.to, b.moved) = (to, true);
@@ -332,7 +333,7 @@ impl Desktop {
     pub(super) fn files_over(&self) -> Option<(String, Rect)> {
         let (x, y) = (self.cursor.0 as f32, self.cursor.1 as f32);
         let w = self.wins.iter().rev().find(|w| !w.min && w.r.contains(x, y)).filter(|w| w.app == App::Files)?;
-        let (lx, ly) = (x - w.r.x, y - w.r.y);
+        let (lx, ly) = self.point_in(w.app, w.r, x, y);
         if lx < RAIL_W { return apps::rail_rows(&self.files.devices, w.r.h).iter().find(|r| r.rect().contains(lx, ly)).map(|r| (apps::expand(&r.path, &self.home), r.rect())); }
         let g = apps::files_layout(&self.files.items, w.r.w, w.r.h, self.files.scroll);
         let i = g.at(lx, ly).filter(|&i| self.files.items[i].folder)?;

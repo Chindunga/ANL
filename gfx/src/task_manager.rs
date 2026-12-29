@@ -395,6 +395,7 @@ fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal)
 
 /// Fit the entire live surface into the card with letterboxing, no allocation.
 fn preview(cv: &mut Canvas, src: &Canvas, r: Rect) {
+    if cv.is_turned() { return cv.upright(r.x, r.w, |cv, x| preview(cv, src, Rect { x, ..r })); }
     if src.w == 0 || src.h == 0 { return; }
     let scale = (r.w / src.w as f32).min(r.h / src.h as f32);
     let (w, h) = ((src.w as f32 * scale) as usize, (src.h as f32 * scale) as usize);

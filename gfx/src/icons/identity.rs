@@ -51,6 +51,7 @@ fn tile_colors(which: AppIcon) -> (Color, Color) {
 }
 
 pub fn app(cv: &mut Canvas, which: AppIcon, cx: f32, cy: f32, d: f32) {
+    if cv.is_turned() { return cv.upright(cx, 0.0, |cv, cx| app(cv, which, cx, cy, d)); }
     let (top, bot) = tile_colors(which);
     tile(cv, cx, cy, d, top, bot);
     let s = d * 0.58;
@@ -136,6 +137,7 @@ impl FileIcon {
 }
 
 pub fn file(cv: &mut Canvas, which: FileIcon, cx: f32, cy: f32, s: f32) {
+    if cv.is_turned() { return cv.upright(cx, 0.0, |cv, cx| file(cv, which, cx, cy, s)); }
     let (w, h) = (s * 0.74, s * 0.94);
     let (x, y) = (cx - w * 0.5, cy - h * 0.5);
     let ink = which.ink();
@@ -154,6 +156,7 @@ pub fn file(cv: &mut Canvas, which: FileIcon, cx: f32, cy: f32, s: f32) {
 }
 
 pub fn play(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color) {
+    if cv.is_turned() { return cv.upright(cx, 0.0, |cv, cx| play(cv, cx, cy, s, c)); }
     let (l, r, dy) = (cx - s * 0.30, cx + s * 0.40, s * 0.40);
     cv.shape((l - 1.0, cy - dy - 1.0, r + 1.0, cy + dy + 1.0),
         |x, y| (l - x).max((x - r) * 0.5 + libm::fabsf(y - cy) * 0.87), |_, _| c, 1.0);

@@ -421,6 +421,13 @@ impl Fonts {
     /// Draws `s` with its baseline at `baseline`. Returns the advance.
     pub fn draw(&mut self, cv: &mut Canvas, f: Face, size: f32, x: f32, baseline: f32,
                 s: &str, c: Color, a: f32, tracking: f32) -> f32 {
+        // Letters are never mirrored: the line goes where the canvas is turned to.
+        if cv.is_turned() {
+            // But an arrow by itself points where the window goes.
+            let s = match s { "\u{2192}" => "\u{2190}", "\u{2190}" => "\u{2192}", s => s };
+            let w = self.measure(f, size, s, tracking);
+            return cv.upright(x, w, |cv, x| self.draw(cv, f, size, x, baseline, s, c, a, tracking));
+        }
         self.room();
         if self.simple(f, s) {
             let size = self.sz(size);
@@ -439,8 +446,8 @@ impl Fonts {
 
     /// [`Fonts::draw`] for a line of a paragraph whose direction is known: what [`Fonts::cells`] says is where it is.
     pub fn draw_line(&mut self, cv: &mut Canvas, f: Face, size: f32, x: f32, baseline: f32, s: &str, right: bool, c: Color) {
-        let (glyphs, _) = self.set(f, size, s, 0.0, Some(right), None);
-        for g in glyphs { self.blit(cv, g.key, x + g.x, baseline - g.y, c, 1.0); }
+        let (glyphs, w) = self.set(f, size, s, 0.0, Some(right), None);
+        cv.upright(x, w, |cv, x| for g in glyphs { self.blit(cv, g.key, x + g.x, baseline - g.y, c, 1.0); });
     }
 
     pub fn draw_centered(&mut self, cv: &mut Canvas, f: Face, size: f32, cx: f32, baseline: f32,
@@ -468,6 +475,28 @@ mod tests {
     static RM: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular-more.ttf");
     static SM: &[u8] = include_bytes!("../../assets/fonts/Inter-SemiBold-more.ttf");
     static MM: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular-more.ttf");
+
+    /// On a canvas that is turned round a line of text is not mirrored; it stands where it is turned to.
+    #[test]
+    fn text_on_a_turned_canvas() {
+        let mut f = Fonts::new(R, S, M);
+        f.add_fallback(Script::Hebrew, HE);
+        for s in ["Files (3)", "\u{5E9}\u{5DC}\u{5D5}\u{5DD} 12"] {
+            let (mut one, mut two) = (Canvas::new(200, 40, 0), Canvas::new(200, 40, 0));
+            let w = f.measure(Face::Regular, 15.0, s, 0.0);
+            two.turn(200);
+            // The same way in from the other side, by each of the calls.
+            f.draw(&mut one, Face::Regular, 15.0, 200.0 - 10.0 - w, 30.0, s, 0xFFFFFF, 1.0, 0.0);
+            assert_eq!(f.draw(&mut two, Face::Regular, 15.0, 10.0, 30.0, s, 0xFFFFFF, 1.0, 0.0), w);
+            assert!(one.px == two.px && one.px.iter().any(|p| *p != 0), "{s}");
+            two.px.fill(0);
+            f.draw_right(&mut two, Face::Regular, 15.0, 10.0 + w, 30.0, s, 0xFFFFFF, 1.0);
+            assert!(one.px == two.px, "{s}, at the right");
+            two.px.fill(0);
+            f.draw_line(&mut two, Face::Regular, 15.0, 10.0, 30.0, s, from_right(s), 0xFFFFFF);
+            assert!(one.px == two.px, "{s}, as a line");
+        }
+    }
 
     fn fonts() -> Fonts {
         let mut f = Fonts::new(R, S, M);

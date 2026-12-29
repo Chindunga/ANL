@@ -66,7 +66,8 @@ fn check(d: &mut Desktop, p: &mut Full, what: &str) {
         let mut x = r.x + 8.0;
         while x < r.x + r.w - 8.0 {
             let title = y < r.y + TITLE_H;
-            if !(title && x > r.x + r.w - 100.0) && !all.iter().any(|n| n.bounds.contains(x, y)) {
+            let buttons = if d.locale.rtl { x < r.x + 100.0 } else { x > r.x + r.w - 100.0 };
+            if !(title && buttons) && !all.iter().any(|n| n.bounds.contains(x, y)) {
                 click(d, p, x, y);
                 tried += 1;
                 d.trace.retain(|t| !t.starts_with("wm: "));
@@ -80,9 +81,16 @@ fn check(d: &mut Desktop, p: &mut Full, what: &str) {
 }
 
 #[test]
-fn every_control_of_every_window() {
+fn every_control_of_every_window() { every_control(false) }
+
+/// The same where the language runs from the right (the words stay English, so the names are those above).
+#[test]
+fn every_control_of_every_window_from_the_right() { every_control(true) }
+
+fn every_control(right: bool) {
     let p = &mut Full::default();
     let mut d = start(p);
+    d.locale.rtl = right;
     d.navigate("/home/alice/Documents", p);
     d.ensure_open(App::Files, p);
     check(&mut d, p, "Files");

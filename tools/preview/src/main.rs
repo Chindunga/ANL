@@ -183,8 +183,8 @@ fn main() {
 fn words(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     use aurora_gfx::{sysui, task_manager::{Layout, View}, App};
     let click = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, b: aurora_gfx::desktop::Rect, app: App| {
-        let r = d.wins.iter().find(|w| w.app == app).unwrap().r;
-        let (x, y) = ((r.x + b.x + b.w * 0.5) as i32, (r.y + b.y + b.h * 0.5) as i32);
+        let b = d.control_place(app, b).unwrap();
+        let (x, y) = ((b.x + b.w * 0.5) as i32, (b.y + b.h * 0.5) as i32);
         for e in [Event::Pointer { x, y }, Event::Button(true), Event::Button(false)] { d.handle(e, s); }
         d.render();
     };
@@ -205,8 +205,9 @@ fn region(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     use aurora_gfx::region as page;
     d.ensure_open(aurora_gfx::App::Settings, s);
     let r = d.wins.iter().find(|w| w.app == aurora_gfx::App::Settings).unwrap().r;
-    let at = |b: aurora_gfx::desktop::Rect| ((r.x + b.x + b.w * 0.5) as i32, (r.y + b.y + b.h * 0.5) as i32);
-    let mut show = |d: &mut Desktop, click_at: Option<(i32, i32)>, keys: &str, name: &str| {
+    let at = |b: aurora_gfx::desktop::Rect| b;
+    let mut show = |d: &mut Desktop, click_at: Option<aurora_gfx::desktop::Rect>, keys: &str, name: &str| {
+        let click_at = click_at.map(|b| d.control_place(aurora_gfx::App::Settings, b).unwrap()).map(|b| ((b.x + b.w * 0.5) as i32, (b.y + b.h * 0.5) as i32));
         if let Some((x, y)) = click_at { for e in [Event::Pointer { x, y }, Event::Button(true), Event::Button(false)] { d.handle(e, s); } }
         for c in keys.chars() { d.handle(Event::Key(Key::Char(c)), s); }
         d.render();

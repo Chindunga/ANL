@@ -5,7 +5,7 @@ use crate::chrome::controls;
 use crate::desktop::Rect;
 use crate::icons;
 use crate::provider::{style, Item, Vol, TRASH};
-use crate::text::{Face, Fonts};
+use crate::text::{direction, Face, Fonts};
 use crate::theme::*;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -312,7 +312,12 @@ pub fn terminal(cv: &mut Canvas, f: &mut Fonts, t: &TermState, accent: Color) {
     f.draw(cv, Face::Semibold, T_BODY, 42.0, 27.5, title, ON_GLASS, 1.0, 0.0);
     f.draw(cv, Face::Regular, T_SMALL, tw + 72.0, 27.0, "Aura Shell", ON_GLASS_DIM, 1.0, 0.0);
     controls(cv, w - 8.0, TITLE_H * 0.5, true);
+    cv.upright(0.0, w, |cv, _| term_text(cv, f, t, accent));
+}
 
+/// What stands in the Terminal: from the left in every language.
+fn term_text(cv: &mut Canvas, f: &mut Fonts, t: &TermState, accent: Color) {
+    let (w, h) = (cv.w as f32, cv.h as f32);
     let v = term_view(f, t, w, h);
     let lh = TERM_LINE;
     // The bar shows while something older is looked at; at the prompt it would only be in the way.
@@ -992,21 +997,25 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
     let (total, last) = (lines.len(), last_screen(&lines, s, h));
     let first = s.scroll.min(last);
     draw_handle(cv, bar_handle(notes_track(w, h), total as f32, (total - last) as f32, first as f32), pal.ink3);
-    for l in lines.iter().skip(first) {
+    // Each line is on the side its own language begins, one without letters where the lines before it are.
+    let mut right = lines.iter().take(first + 1).rev().find_map(|l| direction(l)).unwrap_or(cv.is_turned());
+    cv.upright(0.0, w, |cv, _| for l in lines.iter().skip(first) {
         if y > h - 20.0 { break; }
+        right = direction(l).unwrap_or(right);
+        let line = |cv: &mut Canvas, f: &mut Fonts, face, size, x: f32, base, s: &str, c| { if right { f.draw_right(cv, face, size, w - x, base, s, c, 1.0); } else { f.draw(cv, face, size, x, base, s, c, 1.0, 0.0); } };
         if let Some(hd) = l.strip_prefix("# ") {
             y += 6.0;
-            f.draw(cv, Face::Semibold, 19.0, 24.0, y + 4.0, hd, pal.ink, 1.0, 0.0);
+            line(cv, f, Face::Semibold, 19.0, 24.0, y + 4.0, hd, pal.ink);
             y += 30.0;
         } else if let Some(item) = l.strip_prefix("- ") {
-            cv.fill_circle(30.0, y - 4.5, 2.6, acc, 1.0);
-            f.draw(cv, Face::Regular, 14.0, 42.0, y, item, pal.ink2, 1.0, 0.0);
+            cv.fill_circle(if right { w - 30.0 } else { 30.0 }, y - 4.5, 2.6, acc, 1.0);
+            line(cv, f, Face::Regular, 14.0, 42.0, y, item, pal.ink2);
             y += 22.0;
         } else {
-            f.draw(cv, Face::Regular, 14.0, 24.0, y, l, pal.ink2, 1.0, 0.0);
+            line(cv, f, Face::Regular, 14.0, 24.0, y, l, pal.ink2);
             y += 22.0;
         }
-    }
+    });
 }
 
 // ---------------------------------------------------------------- Settings
@@ -1127,8 +1136,7 @@ pub fn player(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Color) {
     f.draw(cv, Face::Semibold, T_TITLE, 50.0, hy + 5.5, title, ON_GLASS, 1.0, 0.0);
     controls(cv, w - 8.0, hy, true);
 
-    player_picture(cv, f, s, acc);
-    player_controls(cv, f, s, acc);
+    cv.upright(0.0, w, |cv, _| { player_picture(cv, f, s, acc); player_controls(cv, f, s, acc); });
 }
 
 /// Redraws only the stage (the picture, or the level meter).
