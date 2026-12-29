@@ -240,23 +240,6 @@ pub fn switcher_rect(w: f32, h: f32, n: usize) -> Rect {
 }
 pub fn switcher_extent(w: f32, h: f32, n: usize) -> Rect { switcher_rect(w, h, n).with_shadow(SHADOW.0, SHADOW.1) }
 
-/// Fits `src` into `r`, letterboxed (nearest sample).
-fn picture(cv: &mut Canvas, src: &Canvas, r: Rect) {
-    if cv.is_turned() { return cv.upright(r.x, r.w, |cv, x| picture(cv, src, Rect { x, ..r })); }
-    if src.w == 0 || src.h == 0 { return; }
-    let scale = (r.w / src.w as f32).min(r.h / src.h as f32);
-    let (w, h) = ((src.w as f32 * scale) as usize, (src.h as f32 * scale) as usize);
-    if w == 0 || h == 0 { return; }
-    let (x, y) = ((r.x + (r.w - w as f32) * 0.5) as i32, (r.y + (r.h - h as f32) * 0.5) as i32);
-    for dy in 0..h {
-        let sy = (dy * src.h + src.h / 2) / h;
-        for dx in 0..w {
-            let sx = (dx * src.w + src.w / 2) / w;
-            cv.blend(x + dx as i32, y + dy as i32, src.px[sy * src.w + sx], 1.0);
-        }
-    }
-}
-
 pub fn switcher(cv: &mut Canvas, f: &mut Fonts, tiles: &[Tile], sel: usize, accent: Color, w: f32, h: f32) {
     let r = switcher_rect(w, h, tiles.len());
     cv.shadow(r.x, r.y + SHADOW.0, r.w, r.h, 22.0, SHADOW.1, BLACK, 0.5);
@@ -273,7 +256,7 @@ pub fn switcher(cv: &mut Canvas, f: &mut Fonts, tiles: &[Tile], sel: usize, acce
         }
         let pane = Rect::new(x + 6.0, y + 6.0, TILE_W - 12.0, TILE_H - 40.0);
         cv.fill_rrect(pane.x, pane.y, pane.w, pane.h, 8.0, mix(GLASS_TINT, WHITE, 0.08), 1.0);
-        match t.pixels { Some(src) => picture(cv, src, pane), None => icons::app(cv, t.icon, pane.x + pane.w * 0.5, pane.y + pane.h * 0.5, 40.0) }
+        match t.pixels { Some(src) => cv.picture(src, (pane.x, pane.y, pane.w, pane.h)), None => icons::app(cv, t.icon, pane.x + pane.w * 0.5, pane.y + pane.h * 0.5, 40.0) }
         icons::app(cv, t.icon, x + 16.0, y + TILE_H - 17.0, 18.0);
         let title = f.fit(if i == sel { Face::Semibold } else { Face::Regular }, T_SMALL, &t.title, TILE_W - 40.0, "\u{2026}");
         f.draw(cv, if i == sel { Face::Semibold } else { Face::Regular }, T_SMALL, x + 30.0, y + TILE_H - 13.0, &title, ON_GLASS, 1.0, 0.0);

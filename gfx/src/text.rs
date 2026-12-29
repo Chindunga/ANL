@@ -17,6 +17,7 @@
 //!
 //! `scale` (Settings, `a11y text`) enlarges every size drawn or measured.
 use crate::canvas::{Canvas, Color};
+use crate::scale::Scale;
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -410,7 +411,24 @@ impl Fonts {
         out
     }
 
-    fn blit(&self, cv: &mut Canvas, k: (u8, u32, u32), x: f32, baseline: f32, c: Color, a: f32) {
+    /// The same letter as large as it is on a canvas with this many pixels to a point (`size`: as it was laid out).
+    fn enlarged(&mut self, k: (u8, u32, u32), size: f32) -> (u8, u32, u32) {
+        if k.0 >= FB { return self.ensure_glyph((k.0 - FB) as usize, k.1 as u16, size); }
+        let face = [Face::Regular, Face::Semibold, Face::Mono][k.0 as usize];
+        match char::from_u32(k.1) {
+            Some(ch) => self.ensure_char(face, ch, size),
+            None => {
+                let key = (k.0, MISSING, (size * 10.0) as u32);
+                if !self.cache.contains_key(&key) { let box_ = self.faces[k.0 as usize].rasterize_indexed(0, size); self.cache.insert(key, box_); }
+                key
+            }
+        }
+    }
+
+    /// Draws a letter that was laid out with `size`.
+    fn blit(&mut self, cv: &mut Canvas, k: (u8, u32, u32), size: f32, x: f32, baseline: f32, c: Color, a: f32) {
+        let s = cv.scale();
+        let (k, x, baseline) = if s == Scale::ONE { (k, x, baseline) } else { (self.enlarged(k, size * s.times()), x * s.times(), baseline * s.times()) };
         let (m, bmp) = &self.cache[&k];
         let gx = (x + m.xmin as f32 + 0.5) as i32;
         let gy = (baseline - m.height as f32 - m.ymin as f32 + 0.5) as i32;
@@ -421,7 +439,7 @@ impl Fonts {
                     let t = cov as f32 / 255.0;
                     // Slight coverage lift keeps small UI text crisp.
                     let t = (t * 1.15).min(1.0);
-                    cv.blend(gx + xx as i32, gy + yy as i32, c, a * t);
+                    cv.dot(gx + xx as i32, gy + yy as i32, c, a * t);
                 }
             }
         }
@@ -443,20 +461,22 @@ impl Fonts {
             let mut pen = x;
             for ch in s.chars() {
                 let k = self.ensure_char(f, ch, size);
-                self.blit(cv, k, pen, baseline, c, a);
+                self.blit(cv, k, size, pen, baseline, c, a);
                 pen += self.cache[&k].0.advance_width + tracking;
             }
             return pen - x;
         }
         let (glyphs, adv) = self.layout(f, size, s, tracking);
-        for g in glyphs { self.blit(cv, g.key, x + g.x, baseline - g.y, c, a); }
+        let size = self.sz(size);
+        for g in glyphs { self.blit(cv, g.key, size, x + g.x, baseline - g.y, c, a); }
         adv
     }
 
     /// [`Fonts::draw`] for a line of a paragraph whose direction is known: what [`Fonts::cells`] says is where it is.
     pub fn draw_line(&mut self, cv: &mut Canvas, f: Face, size: f32, x: f32, baseline: f32, s: &str, right: bool, c: Color) {
         let (glyphs, w) = self.set(f, size, s, 0.0, Some(right), None);
-        cv.upright(x, w, |cv, x| for g in glyphs { self.blit(cv, g.key, x + g.x, baseline - g.y, c, 1.0); });
+        let size = self.sz(size);
+        cv.upright(x, w, |cv, x| for g in glyphs { self.blit(cv, g.key, size, x + g.x, baseline - g.y, c, 1.0); });
     }
 
     pub fn draw_centered(&mut self, cv: &mut Canvas, f: Face, size: f32, cx: f32, baseline: f32,

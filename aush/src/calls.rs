@@ -156,7 +156,7 @@ pub const CALLS: &[CallDef] = &[
     CallDef { id: DEVICES, name: "devices", args: "[links|<slot>]",  about: "PCI devices, drivers and link inventory",  alias: "lspci" },
     CallDef { id: DIAG,    name: "diag",    args: "[to <file>]",     about: "diagnostic report: system, processes, devices, drivers, disks, services, recent crashes", alias: "" },
     CallDef { id: DISK,    name: "disk",    args: "[scrub|trim|upgrade]", about: "volume usage and AuraFS details; scrub overwrites free space, trim discards it, upgrade gives a disk from before the newest format, with checksums in every file (admin)", alias: "df" },
-    CallDef { id: DISPLAY, name: "display", args: "[mode <width>x<height> | mode auto | <output> extend|left|right|above|below [of <output>]|mirror|dark]", about: "screen size, outputs and modes; what each further monitor shows and where; the mode for the next start (admin)", alias: "xrandr" },
+    CallDef { id: DISPLAY, name: "display", args: "[scale [auto|100..300] | mode <width>x<height> | mode auto | <output> extend|left|right|above|below [of <output>]|mirror|dark]", about: "screen size, outputs and modes; how large everything is drawn (yours alone); what each further monitor shows and where; the mode for the next start (admin)", alias: "xrandr" },
     CallDef { id: DRIVERS, name: "drivers", args: "",                about: "user-mode drivers, their devices and media", alias: "lsmod" },
     CallDef { id: DRIVES,  name: "drives",  args: "[health]",        about: "every disk: SATA, NVMe, IDE, USB; health shows SMART", alias: "lsblk" },
     CallDef { id: DROP,    name: "drop",    args: "<path> [all]",    about: "delete a file or an empty folder, or all in it", alias: "rm" },

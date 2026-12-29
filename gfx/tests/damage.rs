@@ -1,6 +1,7 @@
 //! What changes on the screen is reported: whatever a person and programs do, in any order, every changed pixel is in a
 //! region the desktop hands over, and what it composes in parts is what it would compose whole. Otherwise a screen
 //! would keep pieces of what was there before.
+use aurora_gfx::scale::Scale;
 use aurora_gfx::compositor::Side;
 use aurora_gfx::desktop::{MediaDraw, MediaTick, Out, Way};
 use aurora_gfx::provider::{ElevateReq, PromptReq};
@@ -97,7 +98,8 @@ fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String 
             let before = d.back().px.clone();
             let r = d.media_tick(t);
             // It goes to the display at once, if nothing else is to be drawn first.
-            let out = |i: usize| match r { MediaDraw::Rect(x0, y0, x1, y1) => !(x0..x1).contains(&(i % d.back().w)) || !(y0..y1).contains(&(i / d.back().w)), _ => true };
+            let (wide, shown) = (d.back().pw, match r { MediaDraw::Rect(x0, y0, x1, y1) => d.back().touched((x0, y0, x1, y1)), _ => (0, 0, 0, 0) });
+            let out = |i: usize| !(shown.0..shown.2).contains(&(i % wide)) || !(shown.1..shown.3).contains(&(i / wide));
             assert!(before.iter().zip(&d.back().px).enumerate().all(|(i, (a, b))| a == b || !out(i)), "{r:?}");
             format!("playback {kind}")
         }
@@ -121,7 +123,8 @@ fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String 
             1 => { p.rights = Some(ElevateReq { program: "tool".into(), pid: 9, user: "alice".into(), reason: "to help".into() }); "asks for rights".into() }
             _ => { p.question = None; p.rights = None; "asks no more".into() }
         },
-        _ => match dice.roll(4) {
+        _ => match dice.roll(5) {
+            4 => { let s = [None, Some(100), Some(125), Some(150), Some(200)][dice.roll(5)]; d.set_scale(s); format!("scale {s:?}") }
             0 => { let side = [Side::Right, Side::Right, Side::Left, Side::Above, Side::Below][dice.roll(5)]; let o = [Out { w: 640, h: 480, side, of: 0, id: 2, along: 0 }]; let n = dice.roll(2); d.set_outputs(&o[..n]).expect("fits"); format!("{n} more screens") }
             1 if dice.roll(2) == 0 => {
                 // Another language, and with it perhaps the other side.
@@ -139,11 +142,13 @@ fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String 
 fn run(seed: u64) -> Vec<String> {
     let mut wrong = Vec::new();
     let (mut dice, p, mut now) = (Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1), &mut Full::default(), 1000u64);
-    let mut d = Desktop::new(1280, 800, fonts(), p, Vec::new(), "08:30".into());
+    // Every other one on a screen with smaller pixels.
+    let scale = Scale::from_percent([100, 200, 100, 125, 100, 150, 100, 250, 100, 175][(seed % 10) as usize]).unwrap();
+    let mut d = Desktop::on_screen_of(scale.px(1280), scale.px(800), Some(scale), fonts(), p, Vec::new(), "08:30".into());
     d.set_verify(true);
     // Every other run on a desktop that runs from the right. (The words are those of the last run otherwise.)
     d.access_command("locale", "en-GB");
-    d.locale.rtl = seed % 2 == 0;
+    d.locale.rtl = seed / 2 % 2 == 0;
     // In two of three runs windows move when they open and close.
     d.set_effect("windows", seed % 3 != 0);
     d.render();
@@ -300,7 +305,7 @@ fn find_keeps_to_its_panel() {
             let (x0, y0, x1, y1) = (px as usize, py as usize, (px + pw) as usize + 1, (py + ph) as usize + 1);
             let b = cv.blur_region(x0, y0, x1, y1, 16);
             let v = FindView { query: &query, sel: 0, hits: &hits(n), user: &long(9), admin: false, accent: 0x40_80_C0 };
-            chrome::find_panel(cv, &mut fonts(), &v, &(b, x0, y0, x1 - x0), 1280.0);
+            chrome::find_panel(cv, &mut fonts(), &v, &b, 1280.0);
         });
         let (px, py, pw, ph) = chrome::find_rect(1280.0, n);
         let outside = cv.px.iter().enumerate().filter(|(i, p)| { let (x, y) = ((i % 1280) as f32, (i / 1280) as f32); **p != 0 && !(x >= px - 2.0 && x < px + pw + 2.0 && y >= py - 2.0 && y < py + ph + 2.0) }).count();

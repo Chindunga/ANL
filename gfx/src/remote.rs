@@ -341,6 +341,8 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
     let mut o = Outcome::default();
     let redraw = match cmd {
         Cmd::Init { .. } | Cmd::PicRoom(_) => Redraw::None,
+        // (The kernel counts in pixels.)
+        Cmd::Event(Event::Pointer { x, y }) => d.pointer_at_px(x, y, p),
         Cmd::Event(e) => d.handle(e, p),
         Cmd::Tick(t) => d.tick(t, p),
         Cmd::Print(l) => d.print(&l),
@@ -354,7 +356,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::IdleReset => { d.idle_ms = 0; Redraw::None }
         Cmd::Render => {
             d.render();
-            o.damage = d.take_damage().iter().map(|r| r.tuple()).collect();
+            o.damage = d.take_damage_px().into_iter().map(rect32).collect();
             o.status = d.status();
             if let Some((g, px)) = d.layer() { o.layer = Some(g); o.layer_addr = px.as_ptr() as u64; }
             Redraw::None
@@ -398,7 +400,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::Media { frame, pos_ms, dur_ms, playing, ended, presented, dropped, levels, error, audio_failed } => {
             let px = frame.and_then(|(w, h)| { let n = w as usize * h as usize; (n <= pic.len()).then(|| (&pic[..n], w as usize, h as usize)) });
             let t = MediaTick { frame: px, pos_ms, dur_ms, playing, ended, presented, dropped, levels: levels.as_deref(), error: error.as_deref(), audio_failed };
-            match d.media_tick(t) {
+            match d.media_tick_px(t) {
                 MediaDraw::None => {}
                 MediaDraw::Rect(x0, y0, x1, y1) => { o.media = 1; o.rect = Some(rect32((x0, y0, x1, y1))); }
                 MediaDraw::Full => o.media = 2,
@@ -407,7 +409,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         }
     };
     o.redraw = redraw_code(redraw);
-    o.cursor = d.cursor;
+    o.cursor = d.cursor_px();
     o.zoom = d.zoom;
     o.chosen = (d.zoom_chosen(), d.volume_chosen());
     o.view = d.view();
@@ -426,7 +428,11 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
 /// Makes the desktop for an `Init` command.
 pub fn make(cmd: &Cmd, fonts: Fonts, p: &mut dyn Provider) -> Option<Desktop> {
     match cmd {
-        Cmd::Init { w, h, boot_log, clock } => Some(Desktop::new(*w as usize, *h as usize, fonts, p, boot_log.clone(), clock.clone())),
+        Cmd::Init { w, h, boot_log, clock } => {
+            let (w, h) = (*w as usize, *h as usize);
+            // The size that suits the screen, until a person signs in who chose another.
+            Some(Desktop::on_screen_of(w, h, None, fonts, p, boot_log.clone(), clock.clone()))
+        }
         _ => None,
     }
 }

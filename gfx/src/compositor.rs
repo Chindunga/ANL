@@ -11,6 +11,7 @@
 //! Test images turn on `verify`: every 4th clipped composition is compared with a full one, and every frame
 //! with partial damage is checked for changed pixels outside the damage. Both report through `trace`.
 use crate::canvas::Canvas;
+use crate::scale::Scale;
 use crate::damage::{Damage, Region};
 use alloc::format;
 use alloc::string::String;
@@ -242,8 +243,11 @@ pub struct Compositor {
 }
 
 impl Compositor {
-    pub fn new(w: usize, h: usize) -> Self {
-        Self { fold: None, w, h, under: Canvas::new(w, h, 0), back: Canvas::new(w, h, 0), damage: Damage::new(w as u32, h as u32), marks: 0,
+    pub fn new(w: usize, h: usize) -> Self { Self::of_pixels(w, h, Scale::ONE) }
+    /// For a picture of so many pixels. (`w`, `h` and all places are in points.)
+    pub fn of_pixels(pw: usize, ph: usize, s: Scale) -> Self {
+        let (w, h) = (s.points(pw), s.points(ph));
+        Self { fold: None, w, h, under: Canvas::of_pixels(pw, ph, s, 0), back: Canvas::of_pixels(pw, ph, s, 0), damage: Damage::new(w as u32, h as u32), marks: 0,
                needs_compose: true, verify: false, checks_held: false, ever_held: false, misses: 0, clipped: 0, checks: 0, body_diffs: 0, composed_px: 0, multi: false, whole_from: None, whole_seen: Vec::new(), trace: Vec::new(), layer_frame: false, still: false }
     }
 
@@ -306,9 +310,11 @@ impl Compositor {
     fn clips(&self, glass_from_y: usize) -> Option<Vec<Clip>> {
         if self.damage.is_full() || self.damage.is_empty() { return None; }
         let mut v: Vec<Clip> = Vec::new();
+        let near = usize::from(!self.under.scale().is_whole());
         for r in self.damage.rects() {
             let (mut x0, mut y0, mut x1, mut y1) = (r.x0 as usize, r.y0 as usize, (r.x1 as usize).min(self.w), (r.y1 as usize).min(self.h));
-            if y1 > glass_from_y { x0 = 0; x1 = self.w; y0 = y0.min(glass_from_y); y1 = self.h; }
+            // (With a scale between two whole ones a pixel more on every side is drawn: see `Canvas::touched`.)
+            if y1 + near > glass_from_y { x0 = 0; x1 = self.w; y0 = y0.min(glass_from_y); y1 = self.h; }
             if x0 < x1 && y0 < y1 { v.push((x0, y0, x1, y1)); }
         }
         // Merge until no two overlap.
@@ -361,7 +367,7 @@ impl Compositor {
                     let n = clipped.iter().zip(self.under.px.iter()).filter(|(a, b)| a != b).count();
                     let (x0, y0, x1, y1) = v[0];
                     self.trace.push(format!("compose: {} pixels differ from a full composition, first at {},{} ({} clip(s), first {},{} {}x{})",
-                        n, i % self.w, i / self.w, v.len(), x0, y0, x1 - x0, y1 - y0));
+                        n, i % self.under.pw, i / self.under.pw, v.len(), x0, y0, x1 - x0, y1 - y0));
                 }
             }
         } else {
@@ -371,37 +377,46 @@ impl Compositor {
     }
 
     fn layers(&mut self, clip: Option<(usize, usize, usize, usize)>, scene: &Scene, chrome: &mut dyn FnMut(&mut Canvas)) {
-        self.under.set_clip(clip);
+        let s = self.under.scale();
+        self.limit(clip);
         self.under.blit_from(scene.wallpaper);
         match self.fold {
             None => for l in &scene.windows {
-                self.under.shade(l.shadow, l.shadow_w, l.x - l.margin as i32, l.y - l.margin as i32, l.hole);
-                self.under.blit_masked(l.body, l.mask, l.x, l.y);
+                let (x, y, m) = (s.first(l.x), s.first(l.y), l.margin as i32);
+                self.under.shade(l.shadow, l.shadow_w, x - m, y - m, l.hole);
+                self.under.blit_masked(l.body, l.mask, x, y);
             },
             Some(f) => {
                 // The primary output's part of each window, then the part on each extended output.
-                let all = clip.unwrap_or((0, 0, self.w, self.h));
+                let all = self.under.pixel_clip();
                 let mut pieces: [(Option<Clip>, (i32, i32), Option<Part>); MAX_EXT + 1] = [(None, (0, 0), None); MAX_EXT + 1];
-                pieces[0] = (meet(all, (0, 0, f.w as usize, (f.h as usize).min(self.h))), (0, 0), None);
+                pieces[0] = (meet(all, self.under.pixels((0, 0, f.w as usize, (f.h as usize).min(self.h)))), (0, 0), None);
                 for (k, p) in f.parts().iter().enumerate() {
                     let c = p.canvas();
-                    pieces[k + 1] = (meet(all, (c.0.max(0) as usize, 0, (c.2.max(0) as usize).min(self.w), (c.3.max(0) as usize).min(self.h))), p.shift(), Some(*p));
+                    pieces[k + 1] = (meet(all, self.under.pixels((c.0.max(0) as usize, 0, (c.2.max(0) as usize).min(self.w), (c.3.max(0) as usize).min(self.h)))), p.shift(), Some(*p));
                 }
                 for (c, (dx, dy), part) in pieces {
                     let Some(c) = c else { continue };
-                    self.under.set_clip(Some(c));
+                    self.under.set_pixel_clip(c);
                     for l in &scene.windows {
-                        let m = l.margin as i32;
+                        let m = s.point_after(l.margin as i32);
                         if part.is_some_and(|p| !p.reaches(l.x - m, l.y - m, l.x + l.body.w as i32 + m, l.y + l.body.h as i32 + m + 32)) { continue; }
-                        self.under.shade(l.shadow, l.shadow_w, l.x + dx - m, l.y + dy - m, l.hole);
-                        self.under.blit_masked(l.body, l.mask, l.x + dx, l.y + dy);
+                        let (x, y, m) = (s.first(l.x + dx), s.first(l.y + dy), l.margin as i32);
+                        self.under.shade(l.shadow, l.shadow_w, x - m, y - m, l.hole);
+                        self.under.blit_masked(l.body, l.mask, x, y);
                     }
                 }
-                self.under.set_clip(clip);
+                self.limit(clip);
             }
         }
         chrome(&mut self.under);
         self.under.set_clip(None);
+    }
+
+    /// Composes only what can differ when something in `clip` does.
+    fn limit(&mut self, clip: Option<Clip>) {
+        self.under.set_clip(clip);
+        if let Some(c) = clip { let c = self.under.touched(c); self.under.set_pixel_clip(c); }
     }
 
     // ------------------------------------------------------------ frames
@@ -413,15 +428,15 @@ impl Compositor {
     /// the whole screen.
     pub fn check_frame(&mut self, before: Vec<u32>) {
         if self.damage.is_full() { return; }
-        let w = self.w;
-        let rects = self.damage.rects().to_vec();
+        let w = self.back.pw;
+        let rects: Vec<Clip> = self.damage.rects().iter().map(|r| self.back.touched((r.x0 as usize, r.y0 as usize, r.x1 as usize, r.y1 as usize))).collect();
         let mut missed = 0u64;
         let mut first = None;
-        let (mut start, mut end) = ((u32::MAX, u32::MAX), (0, 0));
+        let (mut start, mut end) = ((usize::MAX, usize::MAX), (0, 0));
         for (i, (a, b)) in before.iter().zip(self.back.px.iter()).enumerate() {
             if a == b { continue; }
-            let (x, y) = ((i % w) as u32, (i / w) as u32);
-            if !rects.iter().any(|r| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1) {
+            let (x, y) = (i % w, i / w);
+            if !rects.iter().any(|r| x >= r.0 && x < r.2 && y >= r.1 && y < r.3) {
                 missed += 1;
                 if first.is_none() { first = Some((x, y)); }
                 start = (start.0.min(x), start.1.min(y));
@@ -444,7 +459,9 @@ impl Compositor {
             self.damage.add(desk_region(self.fold, x, y, x + bw as i32 + 1, y + bh as i32 + 1));
             return Some((bw, bh));
         };
-        let (x0, y0, x1, y1) = diff_bounds(old, &new.px, bw, bh)?;
+        let (x0, y0, x1, y1) = diff_bounds(old, &new.px, new.pw, new.ph)?;
+        let s = new.scale();
+        let (x0, y0, x1, y1) = (s.point(x0 as i32) as usize, s.point(y0 as i32) as usize, s.point_after(x1 as i32) as usize, s.point_after(y1 as i32) as usize);
         self.body_diffs += 1;
         self.damage.add(desk_region(self.fold, x + x0 as i32, y + y0 as i32, x + x1 as i32, y + y1 as i32));
         Some((x1 - x0, y1 - y0))

@@ -7,7 +7,8 @@
 //! the pixels under the sprite, so the kernel can present a tiny dirty rectangle.
 use crate::sysui::{self, SoftState};
 use crate::apps::{self, FilesState, NotesState, PlayerState, SettingsState, TermState, PROMPT};
-use crate::canvas::{sd_rrect, Canvas, Color};
+use crate::canvas::{sd_rrect, Blurred, Canvas, Color};
+use crate::scale::Scale;
 use crate::compositor::{clamp_to_parts, desk_region, Compositor, Fold, Part, Scene, Side, WinLayer, MAX_EXT};
 use crate::damage::Region;
 use crate::chrome::{self, BarInfo, FindView, ShelfItem, Sprite};
@@ -330,17 +331,21 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Two-layer soft shadow (ambient + contact) as an alpha map.
-pub(crate) fn shadow_map(w: usize, h: usize, focused: bool) -> Vec<u8> {
-    let (aw, ah) = (w + 2 * SH_M, h + 2 * SH_M + SH_OFF);
+/// The shadow's margin in pixels.
+pub(crate) fn shadow_margin(s: Scale) -> usize { s.near(SH_M as i32) as usize }
+/// Two-layer soft shadow (ambient + contact) as an alpha map, of a body `w` x `h` pixels large.
+pub(crate) fn shadow_map(w: usize, h: usize, focused: bool, s: Scale) -> Vec<u8> {
+    let k = s.times();
+    let m = shadow_margin(s);
+    let (aw, ah) = (w + 2 * m, h + 2 * m + s.near(SH_OFF as i32) as usize);
     let mut out = vec![0u8; aw * ah];
-    let (fw, fh) = (w as f32, h as f32);
+    let (fw, fh) = (w as f32 / k, h as f32 / k);
     let big = if focused { 0.55 } else { 0.36 };
-    let r = WIN_R as usize;
+    let r = s.after(WIN_R as i32) as usize;
     for y in 0..ah {
         for x in 0..aw {
-            if x >= SH_M + r && x < SH_M + w - r && y >= SH_M + r && y < SH_M + h - r { continue; }
-            let (px, py) = (x as f32 - SH_M as f32 + 0.5, y as f32 - SH_M as f32 + 0.5);
+            if x >= m + r && x < m + w - r && y >= m + r && y < m + h - r { continue; }
+            let (px, py) = ((x as f32 - m as f32 + 0.5) / k, (y as f32 - m as f32 + 0.5) / k);
             let d1 = sd_rrect(px, py, 0.0, SH_OFF as f32, fw, fh, WIN_R);
             let t1 = 1.0 - smooth(-34.0 * 0.4, 34.0 * 1.5, d1);
             let d2 = sd_rrect(px, py, 0.0, 2.0, fw, fh, WIN_R);
@@ -352,14 +357,16 @@ pub(crate) fn shadow_map(w: usize, h: usize, focused: bool) -> Vec<u8> {
     out
 }
 
-pub(crate) fn corner_mask(w: usize, h: usize) -> Vec<u8> {
+/// The round corners of a body `w` x `h` pixels large.
+pub(crate) fn corner_mask(w: usize, h: usize, s: Scale) -> Vec<u8> {
     let mut m = vec![255u8; w * h];
-    let r = WIN_R as usize + 1;
+    let radius = WIN_R * s.times();
+    let r = libm::ceilf(radius) as usize + 1;
     for y in 0..h {
         if y >= r && y + r < h { continue; }
         for x in 0..w {
             if x >= r && x + r < w { continue; }
-            let cov = (0.5 - sd_rrect(x as f32 + 0.5, y as f32 + 0.5, 0.0, 0.0, w as f32, h as f32, WIN_R)).clamp(0.0, 1.0);
+            let cov = (0.5 - sd_rrect(x as f32 + 0.5, y as f32 + 0.5, 0.0, 0.0, w as f32, h as f32, radius)).clamp(0.0, 1.0);
             m[y * w + x] = (cov * 255.0) as u8;
         }
     }
@@ -415,8 +422,16 @@ pub struct Desktop {
     prof: [u64; 4],
     /// The window bodies the last `render` drew again, for the same note.
     redrawn: Vec<String>,
+    /// The primary output in points: everything here counts in them.
     pub w: usize,
     pub h: usize,
+    /// How many pixels make a point, and the primary output in pixels.
+    scale: Scale,
+    screen: (usize, usize),
+    /// The extended outputs as they were set, in pixels.
+    outs_px: Vec<Out>,
+    /// How many pixels the pointer is from the corner of its point.
+    fine: (i32, i32),
     pub fonts: Fonts,
     wall: Canvas,
     wall_kind: usize,
@@ -546,7 +561,7 @@ pub struct Desktop {
     button: bool,
     shelf_focus: Option<usize>,
     keyboard_window: bool,
-    backdrop: Option<(Vec<u32>, usize, usize, usize)>,
+    backdrop: Option<Blurred>,
     /// Human-readable events for the kernel's serial log.
     pub trace: Vec<String>,
     /// Sign-in screen (Some while the screen is locked).
@@ -665,19 +680,28 @@ const OVERDUE_MAX: usize = 8;
 const BACKUP_LOOK_MS: u64 = 400;
 
 impl Desktop {
+    /// With a pixel for every point.
     pub fn new(w: usize, h: usize, fonts: Fonts, p: &mut dyn Provider, boot_log: Vec<String>, clock: String) -> Self {
-        let wall = chrome::wallpaper(w, h);
+        Self::on_screen_of(w, h, Some(Scale::ONE), fonts, p, boot_log, clock)
+    }
+
+    /// For a screen of `pw` x `ph` pixels, `scale` of them to a point (none: what suits the screen).
+    pub fn on_screen_of(pw: usize, ph: usize, scale: Option<Scale>, fonts: Fonts, p: &mut dyn Provider, boot_log: Vec<String>, clock: String) -> Self {
+        let wish = scale;
+        let scale = scale.unwrap_or(Scale::for_screen(pw, ph)).fitting(pw, ph, &[]);
+        let (w, h) = (scale.points(pw), scale.points(ph));
+        let wall = chrome::wallpaper(pw, ph, scale);
         let accent = chrome::accent_from(&wall);
-        let sprite = chrome::cursor_sprite(accent);
+        let sprite = chrome::cursor_sprite(accent, scale);
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], net_spring: icons::StatusSpring::new(0.0), net_since: 0, motion: motion::Motion::new(w, h), redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, time_drag: false, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], net_spring: icons::StatusSpring::new(0.0), net_since: 0, motion: motion::Motion::new(w, h), redrawn: Vec::new(), w, h, scale, screen: (pw, ph), outs_px: Vec::new(), fine: (0, 0), fonts, comp: Compositor::of_pixels(pw, ph, scale), clients: Vec::new(), surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, time_drag: false, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, stale: None, read_at: 0, more: Vec::new(), from: None },
             notes: NotesState::default(),
             notes_edited: None,
-            settings: SettingsState::default(), soft: SoftState::default(), prompt: None, elevate: None,
+            settings: SettingsState { look: sysui::LookState { scale: wish, ..Default::default() }, ..SettingsState::default() }, soft: SoftState::default(), prompt: None, elevate: None,
             battery: None, sound: Default::default(),
             player: PlayerState::default(), tasks: task_manager::State::default(), media_requests: Vec::new(),
             find_open: false, query: String::new(), sel: 0, hits: Vec::new(),
@@ -694,6 +718,7 @@ impl Desktop {
         d.wins.push(Win::new(App::Files, Rect::new(470.0, 150.0, 770.0, 486.0)));
         crate::theme::set_locale(&d.locale);
         d.refresh_access_rows();
+        if scale != Scale::ONE { let said = d.scale_said(); d.trace.push(format!("display: {}", said)); }
         d
     }
 
@@ -1160,15 +1185,75 @@ impl Desktop {
         let _ = self.set_outputs(outs);
     }
 
-    /// Sets the extended outputs (at most `MAX_EXT`), each on a side of the primary or of an earlier one. The
+    /// The scale with these extended outputs (in pixels): the one that was chosen, or what suits the screen, or the largest below
+    /// it with which each of them begins and ends where a point does.
+    fn scale_for(&self, outs: &[Out]) -> Scale {
+        let (pw, ph) = self.screen;
+        self.settings.look.scale.unwrap_or(Scale::for_screen(pw, ph)).fitting(pw, ph, &Self::edges(self.screen, outs))
+    }
+    /// The pixels where an output ends and another begins.
+    fn edges((pw, ph): (usize, usize), outs: &[Out]) -> Vec<usize> {
+        let mut edges = Vec::new();
+        if !outs.is_empty() { edges.extend([pw, ph]); }
+        for o in outs { edges.extend([o.w, o.h, usize::from(o.along.unsigned_abs())]); }
+        edges
+    }
+    /// The scales the screen has room for.
+    pub fn scales(&self) -> Vec<Scale> {
+        let (pw, ph) = self.screen;
+        let edges = Self::edges(self.screen, &self.outs_px);
+        Scale::PERCENT.iter().filter_map(|&p| Scale::from_percent(p)).filter(|s| s.fitting(pw, ph, &edges) == *s).collect()
+    }
+    /// How large everything is, for the log and the Terminal.
+    pub(crate) fn scale_said(&self) -> String {
+        format!("scale {}%{}, {}x{} points on {}x{} pixels", self.scale.percent(), if self.settings.look.scale.is_none() { " (automatic)" } else { "" }, self.w, self.h, self.screen.0, self.screen.1)
+    }
+    pub fn scale(&self) -> Scale { self.scale }
+    /// Another scale, in percent, or (none) the one that suits the screen. The windows keep their sizes in points, as far as the
+    /// screen has room for them.
+    pub fn set_scale(&mut self, percent: Option<u32>) -> Redraw {
+        let was = self.scale;
+        self.settings.look.scale = percent.and_then(Scale::from_percent);
+        let outs = self.outs_px.clone();
+        // (These outputs were placed before; in other points they still are.)
+        let _ = self.set_outputs(&outs);
+        self.trace.push(format!("display: {}", self.scale_said()));
+        if self.scale == was { Redraw::None } else { Redraw::Full }
+    }
+    /// Everything that was drawn is drawn again, with other pixels.
+    fn rescale(&mut self, s: Scale) {
+        self.settle_motion_now();
+        let (pw, ph) = self.screen;
+        (self.scale, self.w, self.h) = (s, s.points(pw), s.points(ph));
+        let wall = core::mem::replace(&mut self.wall, Canvas::new(0, 0, 0));
+        self.wall = if self.wall_kind == OWN_WALL { wall.with_scale(s) } else { drop(wall); chrome::wallpaper_kind(self.wall_kind, pw, ph, s) };
+        self.sprite = chrome::cursor_sprite(self.accent, s);
+        self.saved = vec![0; self.sprite.w * self.sprite.h];
+        (self.lock_bg, self.backdrop, self.lift, self.drag, self.resize, self.view_at) = (None, None, None, None, None, None);
+        self.shots.no_pick();
+        let (w, h) = (self.w as f32, self.h as f32);
+        for win in self.wins.iter_mut() {
+            (win.body, win.mask, win.shadow, win.shadow_key, win.dirty) = (None, Vec::new(), Vec::new(), (0, 0, false), true);
+            // (A program says itself how large its window is.)
+            if !matches!(win.app, App::Client(_)) { (win.r.w, win.r.h) = (win.r.w.min(w - 16.0), win.r.h.min(h - BAR_H - 16.0)); }
+        }
+    }
+
+    /// Sets the extended outputs (at most `MAX_EXT`; their sizes are in pixels), each on a side of the primary or of an earlier one. The
     /// compositor and the wallpaper grow to hold them; windows on an output that moves move with it, windows
     /// left where no output is any more come back onto one, and so does the pointer. A layout in which an
     /// output would overlap another, or stand beside one that comes later, is refused (nothing changes).
     pub fn set_outputs(&mut self, outs: &[Out]) -> Result<(), String> {
-        let outs: Vec<Out> = outs.iter().filter(|o| o.w > 0 && o.h > 0).map(|o| Out { h: o.h.min(self.h), ..*o }).collect();
-        if outs.len() > MAX_EXT { return Err(format!("at most {} extended outputs", MAX_EXT)); }
-        let parts = place_outputs(self.w, self.h, &outs)?;
-        if outs == self.outs { return Ok(()); }
+        let px: Vec<Out> = outs.iter().filter(|o| o.w > 0 && o.h > 0).map(|o| Out { h: o.h.min(self.screen.1), ..*o }).collect();
+        if px.len() > MAX_EXT { return Err(format!("at most {} extended outputs", MAX_EXT)); }
+        let s = self.scale_for(&px);
+        let outs: Vec<Out> = px.iter().map(|o| Out { w: s.points(o.w), h: s.points(o.h), along: s.point(i32::from(o.along)) as i16, ..*o }).collect();
+        let parts = place_outputs(s.points(self.screen.0), s.points(self.screen.1), &outs)?;
+        let (other, had) = (s != self.scale, !self.parts.is_empty());
+        if outs == self.outs && !other { return Ok(()); }
+        self.outs_px = px;
+        let pointer = self.cursor_px();
+        if other { self.rescale(s); }
         // Windows on an extended output stay on it when it moves: they keep their place relative to its origin.
         let before: Vec<(f32, f32)> = self.wins.iter().map(|w| (w.r.x, w.r.y)).collect();
         let (w, h) = (self.w as i32, self.h as i32);
@@ -1189,7 +1274,8 @@ impl Desktop {
         // A menu may have been open there.
         self.menu = None;
         let verify = self.comp.verify;
-        self.comp = Compositor::new(self.total_w(), self.h);
+        let wide = self.screen.0 + self.outs_px.iter().map(|o| o.w).sum::<usize>();
+        self.comp = Compositor::of_pixels(wide, self.screen.1, s);
         self.comp.verify = verify;
         self.comp.fold = Fold::of(w, h, &self.parts).filter(|f| !f.flat());
         self.make_wall_full();
@@ -1202,7 +1288,7 @@ impl Desktop {
                 if win.r.y < BAR_H + 4.0 { win.r.y = BAR_H + 4.0; }
                 if win.r.y + 60.0 > hf { win.r.y = (hf - win.r.h).max(BAR_H + 4.0); }
             }
-            self.trace.push(format!("wm: extended display gone; desktop is {}x{}", self.w, self.h));
+            if had { self.trace.push(format!("wm: extended display gone; desktop is {}x{}", self.w, self.h)); }
         } else {
             let (x0, y0, x1, y1) = self.bounds();
             let top = self.top_limit();
@@ -1236,7 +1322,9 @@ impl Desktop {
                 self.trace.push(format!("wm: desktop extended to {}x{} ({} extended output{}: {})", bw, bh, self.outs.len(), if self.outs.len() == 1 { "" } else { "s" }, list.join("; ")));
             }
         }
-        self.cursor = self.onto_outputs(self.cursor.0, self.cursor.1);
+        if other { self.cursor = self.cursor_from_px(pointer.0, pointer.1); }
+        let at = self.onto_outputs(self.cursor.0, self.cursor.1);
+        if at != self.cursor { (self.cursor, self.fine) = (at, (0, 0)); }
         for win in self.wins.iter_mut() { win.placed = None; }
         // Windows moved to stay on an output (logged as a move by the user is).
         for (i, (x0, y0)) in before.into_iter().enumerate() {
@@ -1801,17 +1889,24 @@ impl Desktop {
         let (wx, wy) = (win.r.x as i32, win.r.y as i32);
         let bw = body.w as i32;
         let (r0, r1) = (r0 as i32, r1 as i32);
-        let cw = self.comp.w;
+        let (cw, scale) = (self.comp.w, self.scale);
         // Beside the outline of the keyboard, which is drawn over the window's edge: nothing changes there.
         let edge = if self.outline_drawn.is_some() && fresh { 5 } else { 1 };
         let x0 = (wx + edge).max(0); let x1 = (wx + bw - edge).min(cw as i32);
         let y0 = (wy + r0).max(0); let y1 = (wy + r1).min(self.h as i32);
         if x0 >= x1 || y0 >= y1 { return MediaDraw::None; }
-        for y in y0..y1 {
-            let src = ((y - wy) * bw + (x0 - wx)) as usize;
-            let dst = y as usize * cw + x0 as usize;
-            let n = (x1 - x0) as usize;
-            self.comp.under.px[dst..dst + n].copy_from_slice(&body.px[src..src + n]);
+        {
+            let under = &mut self.comp.under;
+            let (ox, oy) = (scale.first(wx), scale.first(wy));
+            let p = under.touched((x0 as usize, y0 as usize, x1 as usize, y1 as usize));
+            let (px0, py0) = ((p.0 as i32).max(ox), (p.1 as i32).max(oy));
+            let (px1, py1) = ((p.2 as i32).min(ox + body.pw as i32), (p.3 as i32).min(oy + body.ph as i32));
+            let n = (px1 - px0).max(0) as usize;
+            for y in py0..py1 {
+                let src = (y - oy) as usize * body.pw + (px0 - ox) as usize;
+                let dst = y as usize * under.pw + px0 as usize;
+                under.px[dst..dst + n].copy_from_slice(&body.px[src..src + n]);
+            }
         }
         let pointer = self.saved_at;
         self.restore_cursor();
@@ -1834,7 +1929,7 @@ impl Desktop {
         // The pointer moved, and no frame showed it yet: from where it was to where it is.
         if let (Some(a), Some(b)) = (pointer, self.saved_at) {
             if a != b {
-                let r = desk_region(self.comp.fold, a.0.min(b.0), a.1.min(b.1), a.0.max(b.0) + self.sprite.w as i32, a.1.max(b.1) + self.sprite.h as i32);
+                let r = self.sprite_from(a, b);
                 x0 = x0.min(r.x0 as usize); y0 = y0.min(r.y0 as usize); x1 = x1.max((r.x1 as usize).min(self.comp.back.w)); y1 = y1.max((r.y1 as usize).min(self.h));
             }
         }
@@ -3634,7 +3729,7 @@ impl Desktop {
     }
 
     fn restyle_sprite(&mut self) {
-        self.sprite = chrome::cursor_sprite(self.accent);
+        self.sprite = chrome::cursor_sprite(self.accent, self.scale);
     }
 
     fn settings_key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
@@ -3885,7 +3980,7 @@ impl Desktop {
         }
         let mut want: Vec<(&str, String)> = alloc::vec![("reader", String::from("off")), ("text", String::from("100")), ("contrast", String::from("off")),
             ("motion", String::from("full")), ("zoom", String::from("1")), ("smooth", String::from("on")), ("repeat", String::from("normal")), ("locale", String::from("en-GB")), ("keyboard", String::from("us")),
-            ("volume", String::from("100")), ("bell", String::from("on")), ("reopen", String::from("off")),
+            ("volume", String::from("100")), ("bell", String::from("on")), ("reopen", String::from("off")), ("scale", String::from("auto")),
             // (`picture` is where the person's own wallpaper is: before `wallpaper`, which may ask for it.)
             ("picture", String::new()), ("wallpaper", crate::theme::WALLPAPERS[0].to_lowercase()), ("accent", String::from("auto")), ("mode", String::from("light")), ("keys", String::new())];
         let mut saved = 0;
@@ -3921,7 +4016,7 @@ impl Desktop {
             match k {
                 "locale" | "keyboard" => self.run_quiet(&format!("{} {}", k, v), p),
                 "keys" => self.set_own_keys(&v),
-                "picture" | "wallpaper" | "accent" | "mode" | "volume" | "bell" | "reopen" => { let _ = self.look_command(k, &v, p); }
+                "picture" | "wallpaper" | "accent" | "mode" | "volume" | "bell" | "reopen" | "scale" => { let _ = self.look_command(k, &v, p); }
                 _ => { let _ = self.access_command(k, &v); }
             }
         }
@@ -4598,7 +4693,7 @@ impl Desktop {
     }
 
     fn render_body(&mut self, i: usize) {
-        let turned = self.locale.rtl;
+        let (turned, scale) = (self.locale.rtl, self.scale);
         let pal = self.pal();
         let ring = self.ring.filter(|r| r.0 == self.wins[i].app).map(|r| r.1);
         if self.wins[i].app == App::TaskManager {
@@ -4608,8 +4703,8 @@ impl Desktop {
             let (win, high) = rest.split_first_mut().unwrap();
             let (bw, bh) = (win.r.w as usize, win.r.h as usize);
             if win.body.as_ref().map(|b| (b.w, b.h)) != Some((bw, bh)) {
-                win.body = Some(Canvas::new(bw, bh, 0));
-                win.mask = corner_mask(bw, bh);
+                win.body = Some(Canvas::of_points(bw, bh, scale, 0));
+                win.mask = corner_mask(scale.px(bw), scale.px(bh), scale);
             }
             let here = self.desk;
             let previews: Vec<_> = apps.into_iter().filter(|_| tasks.view == TaskView::Windows).filter_map(|app| {
@@ -4629,8 +4724,8 @@ impl Desktop {
         let win = &mut wins[i];
         let (bw, bh) = (win.r.w as usize, win.r.h as usize);
         if win.body.as_ref().map(|b| (b.w, b.h)) != Some((bw, bh)) {
-            win.body = Some(Canvas::new(bw, bh, 0));
-            win.mask = corner_mask(bw, bh);
+            win.body = Some(Canvas::of_points(bw, bh, scale, 0));
+            win.mask = corner_mask(scale.px(bw), scale.px(bh), scale);
         }
         let cv = win.body.as_mut().unwrap();
         // From a clear canvas: the frame's anti-aliased edges are blended, and over the previous drawing they
@@ -4729,12 +4824,13 @@ impl Desktop {
 
     /// Window `i` has the shadow map that goes with its size, or none while shadows are off (the compositor shades nothing).
     fn fit_shadow(&mut self, i: usize, focused: bool) {
+        let scale = self.scale;
         let win = &mut self.wins[i];
         let (bw, bh) = (win.r.w as usize, win.r.h as usize);
         if !self.fx.shadows {
             if !win.shadow.is_empty() { win.shadow = Vec::new(); win.shadow_key = (0, 0, false); }
         } else if win.shadow_key != (bw, bh, focused) {
-            win.shadow = shadow_map(bw, bh, focused);
+            win.shadow = shadow_map(scale.px(bw), scale.px(bh), focused, scale);
             win.shadow_key = (bw, bh, focused);
         }
     }
@@ -4782,19 +4878,21 @@ impl Desktop {
         let r = self.wins[i].r;
         let body = (r.x as i32, r.y as i32, (r.x + r.w) as i32, (r.y + r.h) as i32);
         if !self.fx.shadows { return body; }
-        let (bw, bh) = (r.w as usize, r.h as usize);
+        let (bw, bh, s) = (r.w as usize, r.h as usize, self.scale);
         if self.wins[i].shadow_key != (bw, bh, true) {
-            self.wins[i].shadow = shadow_map(bw, bh, true);
+            self.wins[i].shadow = shadow_map(s.px(bw), s.px(bh), true, s);
             self.wins[i].shadow_key = (bw, bh, true);
         }
-        let aw = bw + 2 * SH_M;
+        let m = shadow_margin(s) as i32;
+        let aw = s.px(bw) + 2 * m as usize;
         let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
         for (k, &a) in self.wins[i].shadow.iter().enumerate() {
             if a > 4 { let (x, y) = (k % aw, k / aw); x0 = x0.min(x); y0 = y0.min(y); x1 = x1.max(x + 1); y1 = y1.max(y + 1); }
         }
         if x0 == usize::MAX { return body; }
-        let (ox, oy) = (body.0 - SH_M as i32, body.1 - SH_M as i32);
-        (body.0.min(ox + x0 as i32), body.1.min(oy + y0 as i32), body.2.max(ox + x1 as i32), body.3.max(oy + y1 as i32))
+        let from = |body: i32, k: usize| s.point(s.first(body) - m + k as i32);
+        let to = |body: i32, k: usize| s.point_after(s.first(body) - m + k as i32);
+        (body.0.min(from(body.0, x0)), body.1.min(from(body.1, y0)), body.2.max(to(body.0, x1)), body.3.max(to(body.1, y1)))
     }
 
     /// Lifts the dragged window onto a GPU layer, moves or paints the layer, or puts the window back.
@@ -4806,13 +4904,14 @@ impl Desktop {
                 self.trace.push(format!("wm: {} back from its GPU layer after {} move(s), painted {} time(s)", l.app.name(), l.moves, l.paints));
                 // The desktop layer gets the window again where it is now.
                 if let Some(i) = self.idx(l.app) { let e = win_extent(self.comp.fold, self.wins[i].r); self.dirty_region(e); }
-                self.comp.also(Region::from_i32(l.x, l.y, l.x + l.w as i32, l.y + l.h as i32));
+                let r = self.region_of((l.x, l.y, l.x + l.w as i32, l.y + l.h as i32));
+                self.comp.also(r);
             }
         }
         let Some(i) = want else { return };
         if self.wins[i].dirty || self.wins[i].body.is_none() { self.render_body(i); }
-        let (x0, y0, x1, y1) = lift_extent(self.wins[i].r);
-        let (so, _) = (self.sprite_origin(), ());
+        let (x0, y0, x1, y1) = self.lift_pixels(i);
+        let so = self.sprite_origin();
         let ptr = (so.0 - x0, so.1 - y0);
         let gen = self.wins[i].gen;
         let size = ((x1 - x0) as usize, (y1 - y0) as usize);
@@ -4821,10 +4920,7 @@ impl Desktop {
                 // The desktop layer is composed without the window, and the pointer goes into the layer.
                 let e = win_extent(self.comp.fold, self.wins[i].r);
                 self.dirty_region(e);
-                if let Some((ox, oy)) = self.saved_at {
-                    let (sw, sh) = (self.sprite.w as i32, self.sprite.h as i32);
-                    self.comp.also(Region::from_i32(ox, oy, ox + sw, oy + sh));
-                }
+                if let Some(at) = self.saved_at { let r = self.sprite_from(at, at); self.comp.also(r); }
                 self.lift = Some(Lift { app: self.wins[i].app, px: Vec::new(), w: 0, h: 0, x: x0, y: y0, seq: 0, ptr, gen, moves: 0, paints: 0 });
                 self.paint_lift(i);
                 self.trace.push(format!("wm: lifted {} onto a GPU layer ({}x{} at {},{})", self.wins[i].app.name(), size.0, size.1, x0, y0));
@@ -4839,29 +4935,44 @@ impl Desktop {
     /// Paints the lifted window (shadow, body, pointer) into its layer as premultiplied B8G8R8A8: drawn once over
     /// black and once over white, the two give each pixel's colour and coverage.
     fn paint_lift(&mut self, i: usize) {
-        let (x0, y0, x1, y1) = lift_extent(self.wins[i].r);
-        let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        let (x0, y0, x1, y1) = self.lift_pixels(i);
+        let (w, h, s) = ((x1 - x0) as usize, (y1 - y0) as usize, self.scale);
         let focused = true;
         let (bw, bh) = (self.wins[i].r.w as usize, self.wins[i].r.h as usize);
         if self.fx.shadows && self.wins[i].shadow_key != (bw, bh, focused) {
-            self.wins[i].shadow = shadow_map(bw, bh, focused);
+            self.wins[i].shadow = shadow_map(s.px(bw), s.px(bh), focused, s);
             self.wins[i].shadow_key = (bw, bh, focused);
         }
-        let (so, r) = (self.sprite_origin(), WIN_R as usize);
-        let mut over = [Canvas::new(w, h, 0), Canvas::new(w, h, 0x00FF_FFFF)];
+        let so = self.sprite_origin();
+        let mut over = [Canvas::of_pixels(w, h, s, 0), Canvas::of_pixels(w, h, s, 0x00FF_FFFF)];
         let win = &self.wins[i];
-        let (wx, wy) = (win.r.x as i32 - x0, win.r.y as i32 - y0);
         for cv in over.iter_mut() {
-            if !win.shadow.is_empty() {
-                cv.shade(&win.shadow, bw + 2 * SH_M, wx - SH_M as i32, wy - SH_M as i32, (SH_M + r, SH_M + r, SH_M + bw - r, SH_M + bh - r));
+            if let Some(l) = motion::layer_of(win) {
+                let (x, y, m) = (s.first(l.x) - x0, s.first(l.y) - y0, l.margin as i32);
+                if !l.shadow.is_empty() { cv.shade(l.shadow, l.shadow_w, x - m, y - m, l.hole); }
+                cv.blit_masked(l.body, l.mask, x, y);
             }
-            if let Some(b) = win.body.as_ref() { cv.blit_masked(b, &win.mask, wx, wy); }
             cv.draw_sprite(&self.sprite.px, &self.sprite.alpha, self.sprite.w, so.0 - x0, so.1 - y0);
         }
         let px: Vec<u32> = over[0].px.iter().zip(over[1].px.iter()).map(|(&b, &wh)| premul_from(b, wh)).collect();
         self.lift_seq = self.lift_seq.wrapping_add(1).max(1);
         let seq = self.lift_seq;
         if let Some(l) = self.lift.as_mut() { l.px = px; l.w = w; l.h = h; l.seq = seq; l.paints += 1; }
+    }
+
+    /// The pixels that the layer of window `i` takes, as [`lift_extent`] says.
+    fn lift_pixels(&self, i: usize) -> (i32, i32, i32, i32) {
+        let ((x0, y0, x1, y1), s) = (lift_extent(self.wins[i].r), self.scale);
+        (s.first(x0), s.first(y0), s.after(x1), s.after(y1))
+    }
+    /// The points that these pixels of the screen are in.
+    fn region_of(&self, (x0, y0, x1, y1): (i32, i32, i32, i32)) -> Region {
+        let s = self.scale;
+        desk_region(self.comp.fold, s.point(x0), s.point(y0), s.point_after(x1), s.point_after(y1))
+    }
+    /// The same for the pointer on its way from one place (in pixels) to another.
+    fn sprite_from(&self, a: (i32, i32), b: (i32, i32)) -> Region {
+        self.region_of((a.0.min(b.0), a.1.min(b.1), a.0.max(b.0) + self.sprite.w as i32, a.1.max(b.1) + self.sprite.h as i32))
     }
 
     /// The GPU layer, if a window is lifted: (seq, x, y, w, h) and its pixels.
@@ -4902,8 +5013,8 @@ impl Desktop {
         self.prof = [tsc() - t0, 0, 0, 0];
         // Programs drew what was there already. The screen stays as it is, unless what is drawn with every frame is elsewhere now.
         if self.comp.is_still() && !self.nothing_moved() {
-            let (ox, oy) = self.sprite_origin();
-            self.comp.also(desk_region(self.comp.fold, ox, oy, ox + self.sprite.w as i32, oy + self.sprite.h as i32));
+            let r = self.sprite_from(self.sprite_origin(), self.sprite_origin());
+            self.comp.also(r);
         }
         // (Test images draw it all the same, to see that this is so.)
         if self.comp.is_still() && !self.comp.verify { return &self.comp.back; }
@@ -4914,7 +5025,6 @@ impl Desktop {
         if partial && outline != self.outline_drawn {
             for r in [outline, self.outline_drawn].into_iter().flatten() { self.dirty_region(win_extent(self.comp.fold, r)); }
         }
-        let (sw, sh) = (self.sprite.w as i32, self.sprite.h as i32);
         // The switcher shows every window small: whatever changed in one changed there too.
         if let (true, Some(r)) = (partial, self.switcher_extent()) { let r = self.on_screen(r); self.comp.also(r); }
         // The glass of the shelf, of the Find panel and of a toast blurs what lies under it: a change there changes all of it.
@@ -4933,13 +5043,13 @@ impl Desktop {
         }
         if partial {
             // The pointer is drawn again: where it was and where it is now.
-            if let Some((ox, oy)) = self.saved_at { self.comp.also(desk_region(self.comp.fold, ox, oy, ox + sw, oy + sh)); }
+            if let Some(at) = self.saved_at { let r = self.sprite_from(at, at); self.comp.also(r); }
         }
         let before = self.comp.snapshot();
         self.render_frame();
         if partial && self.lift.is_none() {
-            let (ox, oy) = self.sprite_origin();
-            self.comp.also(desk_region(self.comp.fold, ox, oy, ox + sw, oy + sh));
+            let r = self.sprite_from(self.sprite_origin(), self.sprite_origin());
+            self.comp.also(r);
         }
         if let Some(before) = before { self.comp.check_frame(before); }
         self.trace.append(&mut self.comp.trace);
@@ -4971,13 +5081,14 @@ impl Desktop {
             } else {
                 // The sign-in screen is laid out on the primary output; the extended one goes dark, so no
                 // window shows there while the screen is locked.
-                let mut prim = Canvas::new(self.w, self.h, 0);
+                let (pw, ph) = self.screen;
+                let mut prim = Canvas::of_pixels(pw, ph, self.scale, 0);
                 prim.turn(over);
                 lock::render(&mut prim, &mut self.fonts, self.lock_bg.as_ref().unwrap(), self.locked.as_ref().unwrap(), &self.clock, self.accent, self.net, self.battery, keys);
-                let cw = self.comp.back.w;
-                for y in 0..self.h {
-                    self.comp.back.px[y * cw..y * cw + self.w].copy_from_slice(&prim.px[y * self.w..(y + 1) * self.w]);
-                    for p in self.comp.back.px[y * cw + self.w..(y + 1) * cw].iter_mut() { *p = 0x0010_1018; }
+                let cw = self.comp.back.pw;
+                for y in 0..ph {
+                    self.comp.back.px[y * cw..y * cw + pw].copy_from_slice(&prim.px[y * pw..(y + 1) * pw]);
+                    for p in self.comp.back.px[y * cw + pw..(y + 1) * cw].iter_mut() { *p = 0x0010_1018; }
                 }
             }
             self.draw_typing();
@@ -5022,7 +5133,7 @@ impl Desktop {
                 let (x0, y0) = (px as usize, py as usize);
                 let (x1, y1) = ((px + pw) as usize + 1, (py + ph) as usize + 1);
                 let b = self.comp.under.turned(self.over(), |cv| cv.blur_region(x0, y0, x1, y1, 16));
-                self.backdrop = Some((b, x0, y0, x1.min(self.w) - x0));
+                self.backdrop = Some(b);
             }
             let v = FindView { query: &self.query, sel: self.sel, hits: &self.hits, user: &self.user, admin: self.admin, accent: self.accent };
             chrome::find_panel(&mut self.comp.back, &mut self.fonts, &v, self.backdrop.as_ref().unwrap(), wf);
@@ -5090,14 +5201,32 @@ impl Desktop {
         self.fonts.draw_centered(&mut self.comp.back, crate::text::Face::Semibold, 17.0, r.x + r.w * 0.5, r.y + 26.0, &text, WHITE, 1.0);
     }
 
-    fn sprite_origin(&self) -> (i32, i32) { (self.cursor.0 - self.sprite.hot.0, self.cursor.1 - self.sprite.hot.1) }
+    /// Where the pointer is, in pixels. (It goes from pixel to pixel, also where a point has several.)
+    pub fn cursor_px(&self) -> (i32, i32) { (self.scale.first(self.cursor.0) + self.fine.0, self.scale.first(self.cursor.1) + self.fine.1) }
+    /// The point it is at there; what is left of the pixels is kept.
+    pub fn cursor_from_px(&mut self, x: i32, y: i32) -> (i32, i32) {
+        let s = self.scale;
+        let p = (s.point(x), s.point(y));
+        self.fine = (x - s.first(p.0), y - s.first(p.1));
+        p
+    }
+    /// The pixel its picture begins at.
+    fn sprite_origin(&self) -> (i32, i32) { let c = self.cursor_px(); (c.0 - self.sprite.hot.0, c.1 - self.sprite.hot.1) }
 
-    /// Canvas point of desktop point `(tx, ty)`, if a pixel of an output is there.
-    fn canvas_pt(&self, tx: i32, ty: i32) -> Option<(usize, usize)> {
-        match self.comp.fold {
-            None => (tx >= 0 && (tx as usize) < self.comp.back.w && ty >= 0 && (ty as usize) < self.h).then_some((tx as usize, ty as usize)),
-            Some(f) => f.point(tx, ty).filter(|p| (p.1 as usize) < self.h).map(|p| (p.0 as usize, p.1 as usize)),
-        }
+    /// The pixel of the canvas for pixel `(tx, ty)` of the desktop, if one of an output is there.
+    fn canvas_px(&self, tx: i32, ty: i32) -> Option<(usize, usize)> {
+        let (pw, ph) = (self.comp.back.pw as i32, self.comp.back.ph as i32);
+        let (x, y) = match self.comp.fold {
+            None => (tx, ty),
+            // (Outputs begin where a point does.)
+            Some(f) => {
+                let s = self.scale;
+                let (x, y) = (s.point(tx), s.point(ty));
+                let p = f.point(x, y)?;
+                (tx + s.first(p.0 as i32 - x), ty + s.first(p.1 as i32 - y))
+            }
+        };
+        (x >= 0 && x < pw && y >= 0 && y < ph).then_some((x as usize, y as usize))
     }
 
     /// The highest a window's top may go: below the menu bar, or onto an extended output above.
@@ -5109,11 +5238,11 @@ impl Desktop {
     fn draw_cursor(&mut self) {
         let (ox, oy) = self.sprite_origin();
         let (sw, sh) = (self.sprite.w, self.sprite.h);
-        let cw = self.comp.back.w;
+        let cw = self.comp.back.pw;
         for y in 0..sh {
             for x in 0..sw {
                 let (tx, ty) = (ox + x as i32, oy + y as i32);
-                if let Some((cx, cy)) = self.canvas_pt(tx, ty) {
+                if let Some((cx, cy)) = self.canvas_px(tx, ty) {
                     self.saved[y * sw + x] = self.comp.back.px[cy * cw + cx];
                 }
             }
@@ -5123,16 +5252,17 @@ impl Desktop {
             None => self.comp.back.draw_sprite(&self.sprite.px, &self.sprite.alpha, sw, ox, oy),
             Some(f) => {
                 // Each output's part of the sprite (it may sit across the edge between them).
-                let h = self.h;
-                let (sw_i, sh_i) = (sw as i32, sh as i32);
+                let (h, s) = (self.h, self.scale);
+                let (x0, y0, x1, y1) = (s.point(ox), s.point(oy), s.point_after(ox + sw as i32), s.point_after(oy + sh as i32));
                 for p in f.parts() {
-                    if !p.reaches(ox, oy, ox + sw_i, oy + sh_i) { continue; }
+                    if !p.reaches(x0, y0, x1, y1) { continue; }
                     let (dx, dy) = p.shift();
+                    let (dx, dy) = (s.first(dx), s.first(dy));
                     let c = p.canvas();
                     self.comp.back.set_clip(Some((c.0 as usize, 0, c.2 as usize, (c.3 as usize).min(h))));
                     self.comp.back.draw_sprite(&self.sprite.px, &self.sprite.alpha, sw, ox + dx, oy + dy);
                 }
-                if ox < f.w && ox + sw_i > 0 && oy < f.h && oy + sh_i > 0 {
+                if x0 < f.w && x1 > 0 && y0 < f.h && y1 > 0 {
                     self.comp.back.set_clip(Some((0, 0, f.w as usize, h)));
                     self.comp.back.draw_sprite(&self.sprite.px, &self.sprite.alpha, sw, ox, oy);
                 }
@@ -5144,18 +5274,35 @@ impl Desktop {
     fn restore_cursor(&mut self) {
         let Some((ox, oy)) = self.saved_at.take() else { return };
         let (sw, sh) = (self.sprite.w, self.sprite.h);
-        let cw = self.comp.back.w;
+        let cw = self.comp.back.pw;
         for y in 0..sh {
             for x in 0..sw {
                 let (tx, ty) = (ox + x as i32, oy + y as i32);
-                if let Some((cx, cy)) = self.canvas_pt(tx, ty) {
+                if let Some((cx, cy)) = self.canvas_px(tx, ty) {
                     self.comp.back.px[cy * cw + cx] = self.saved[y * sw + x];
                 }
             }
         }
     }
 
-    /// Moves the pointer without recompositing. Returns the dirty rectangle
+    /// What changed since it was asked last, in pixels of [`Desktop::back`].
+    pub fn take_damage_px(&mut self) -> Vec<(usize, usize, usize, usize)> {
+        self.take_damage().iter().map(|r| self.comp.back.touched((r.x0 as usize, r.y0 as usize, r.x1 as usize, r.y1 as usize))).collect()
+    }
+    /// The pointer at a pixel of the screen, where the kernel has it.
+    pub fn pointer_at_px(&mut self, x: i32, y: i32, p: &mut dyn Provider) -> Redraw {
+        let (x, y) = self.cursor_from_px(x, y);
+        self.handle(Event::Pointer { x, y }, p)
+    }
+    /// [`Desktop::media_tick`], saying in pixels what is to be presented.
+    pub fn media_tick_px(&mut self, t: MediaTick) -> MediaDraw {
+        match self.media_tick(t) {
+            MediaDraw::Rect(x0, y0, x1, y1) => { let a = self.comp.back.touched((x0, y0, x1, y1)); MediaDraw::Rect(a.0, a.1, a.2, a.3) }
+            other => other,
+        }
+    }
+
+    /// Moves the pointer without recompositing. Returns the pixels
     /// (x0, y0, x1, y1) that must be presented.
     pub fn update_cursor(&mut self) -> (usize, usize, usize, usize) {
         if self.lift.is_some() { return (0, 0, 0, 0); }
@@ -5163,10 +5310,8 @@ impl Desktop {
         self.restore_cursor();
         self.draw_cursor();
         let new = self.saved_at.unwrap();
-        let (sw, sh) = (self.sprite.w as i32, self.sprite.h as i32);
-        let (a, b) = (old.unwrap_or(new), new);
-        let r = desk_region(self.comp.fold, a.0.min(b.0), a.1.min(b.1), a.0.max(b.0) + sw, a.1.max(b.1) + sh);
-        (r.x0 as usize, r.y0 as usize, (r.x1 as usize).min(self.comp.back.w), (r.y1 as usize).min(self.h))
+        let r = self.sprite_from(old.unwrap_or(new), new);
+        self.comp.back.pixels((r.x0 as usize, r.y0 as usize, (r.x1 as usize).min(self.comp.back.w), (r.y1 as usize).min(self.h)))
     }
 }
 

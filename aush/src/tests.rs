@@ -537,6 +537,23 @@ fn away_and_theme_emit_effects() {
 }
 
 #[test]
+fn each_person_chooses_how_large_things_are_on_the_screen() {
+    let mut s = session("alice");
+    s.exec("unlock 1111");
+    let look = |v: &str| [Effect::Look("scale".into(), v.into())];
+    assert_eq!(s.exec("display scale").effects, look(""));   // only says how it is
+    assert_eq!(s.exec("display scale 150").effects, look("150"));
+    assert_eq!(s.exec("display scale 125%").effects, look("125"));
+    assert!(text(&s.exec("read ~/.aura-prefs")).contains("scale 125"));
+    assert_eq!(s.exec("xrandr scale AUTO").effects, look("auto"));
+    for line in ["display scale 130", "display scale 0", "display scale 400", "display scale big", "display scale 100 200"] {
+        let r = s.exec(line);
+        assert!(text(&r).contains("usage: display scale") && r.effects.is_empty(), "{line}");
+    }
+    assert!(text(&s.exec("read ~/.aura-prefs")).contains("scale auto"));
+}
+
+#[test]
 fn listing_carries_size_and_access() {
     let mut s = session("alice");
     let items = Provider::list(&mut s, "~").unwrap();

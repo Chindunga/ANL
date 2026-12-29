@@ -274,8 +274,9 @@ set before the desktop starts (read with the firmware's file protocol, before th
 desktop lays itself out for the size it gets. `display` shows the current size, the setting and the modes
 offered; `display mode 1920x1080` (admin; alias `xrandr`) stores the setting for the next start and
 `display mode auto` removes it. The boot partition stays read-only: the one file the system may write on it
-is this setting (`vfs::BOOT_SETTINGS`). The `display` QEMU suite starts at 1920x1080 and at 1024x768 from
-the setting and stores one with `display mode`.
+is this setting (`vfs::BOOT_SETTINGS`). The `display` QEMU suite starts at 2560x1600 and at 1024x768 from
+the setting and stores one with `display mode`. How large things are drawn on it is another matter: see "The size of
+everything" in [GRAPHICS.md](GRAPHICS.md).
 
 ## Radeon RV100
 

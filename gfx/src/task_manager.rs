@@ -393,22 +393,6 @@ fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal)
     } else { tr("Graphs cover the last 60 seconds.") }, pal.ink2);
 }
 
-/// Fit the entire live surface into the card with letterboxing, no allocation.
-fn preview(cv: &mut Canvas, src: &Canvas, r: Rect) {
-    if cv.is_turned() { return cv.upright(r.x, r.w, |cv, x| preview(cv, src, Rect { x, ..r })); }
-    if src.w == 0 || src.h == 0 { return; }
-    let scale = (r.w / src.w as f32).min(r.h / src.h as f32);
-    let (w, h) = ((src.w as f32 * scale) as usize, (src.h as f32 * scale) as usize);
-    let (x, y) = ((r.x + (r.w - w as f32) * 0.5) as i32, (r.y + (r.h - h as f32) * 0.5) as i32);
-    for dy in 0..h {
-        let sy = (dy * src.h + src.h / 2) / h;
-        for dx in 0..w {
-            let sx = (dx * src.w + src.w / 2) / w;
-            cv.blend(x + dx as i32, y + dy as i32, src.px[sy * src.w + sx], 1.0);
-        }
-    }
-}
-
 pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>], pal: &Pal, accent: Color) {
     let processes = s.view == View::Processes;
     let l = Layout::new(cv.w as f32, cv.h as f32, s.view.rows());
@@ -498,7 +482,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
                 if selected { mix(accent, pal.ink, 0.35) } else { pal.hairline }, 1.0);
             let pane = Rect::new(r.x + 9.0, r.y + 8.0, r.w - 18.0, r.h - 43.0);
             cv.fill_rrect(pane.x, pane.y, pane.w, pane.h, 7.0, if win.input_hidden { pal.surface2 } else { NIGHT }, 1.0);
-            if let Some(src) = win.pixels { preview(cv, src, pane); }
+            if let Some(src) = win.pixels { cv.picture(src, (pane.x, pane.y, pane.w, pane.h)); }
             else if win.input_hidden {
                 f.draw_centered(cv, Face::Regular, T_SMALL, pane.x+pane.w*0.5, pane.y+pane.h*0.5+4.0, tr("Terminal input hidden"), pal.ink2, 1.0);
             }
@@ -543,11 +527,11 @@ mod tests {
         let mut dst = Canvas::new(20, 20, 0x111111);
         let mut src = Canvas::new(8, 4, 0xAA1414);
         let box_ = Rect::new(2.0, 2.0, 16.0, 16.0);
-        preview(&mut dst, &src, box_);
+        dst.picture(&src, (box_.x, box_.y, box_.w, box_.h));
         assert_eq!(dst.px[10 * 20 + 10], 0xAA1414);
         assert_eq!(dst.px[3 * 20 + 10], 0x111111);
         src.px.fill(0x14AA14);
-        preview(&mut dst, &src, box_);
+        dst.picture(&src, (box_.x, box_.y, box_.w, box_.h));
         assert_eq!(dst.px[10 * 20 + 10], 0x14AA14);
     }
 

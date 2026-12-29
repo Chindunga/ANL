@@ -15,6 +15,7 @@ pub fn known(key: &str, value: &str) -> bool {
         "keys" => crate::keys::Own::parse(value).is_some(),
         "volume" => crate::volume::parse(value).is_some(),
         "bell" | "reopen" => matches!(value, "on" | "off"),
+        "scale" => value == "auto" || value.parse().ok().and_then(Scale::from_percent).is_some(),
         "picture" => value.starts_with('/') && !value.contains(char::is_control),
         _ => false,
     }
@@ -31,18 +32,17 @@ impl Desktop {
     /// output's size, in its canvas column (below an output's height, the canvas is never shown).
     pub(super) fn make_wall_full(&mut self) {
         if self.parts.is_empty() { self.wall_full = None; return; }
-        let mut full = Canvas::new(self.total_w(), self.h, 0);
-        for y in 0..self.h {
-            let row = y * full.w;
-            full.px[row..row + self.w].copy_from_slice(&self.wall.px[y * self.w..(y + 1) * self.w]);
-        }
-        for p in &self.parts {
-            let (pw, cx) = (p.w as usize, p.cx as usize);
-            let pic = if self.wall_kind == OWN_WALL { chrome::fit(&self.wall, pw, self.h) } else { chrome::wallpaper_kind(self.wall_kind, pw, self.h) };
-            for y in 0..self.h {
-                let row = y * full.w;
-                full.px[row + cx..row + cx + pw].copy_from_slice(&pic.px[y * pic.w..(y + 1) * pic.w]);
-            }
+        let ((w, h), s) = (self.screen, self.scale);
+        let mut full = Canvas::of_pixels(self.comp.back.pw, h, s, 0);
+        let mut put = |cx: usize, pic: &Canvas| for y in 0..h {
+            let row = y * full.pw + cx;
+            full.px[row..row + pic.pw].copy_from_slice(&pic.px[y * pic.pw..(y + 1) * pic.pw]);
+        };
+        put(0, &self.wall);
+        let mut cx = w;
+        for o in &self.outs_px {
+            put(cx, &if self.wall_kind == OWN_WALL { chrome::fit(&self.wall, o.w, h, s) } else { chrome::wallpaper_kind(self.wall_kind, o.w, h, s) });
+            cx += o.w;
         }
         self.wall_full = Some(full);
     }
@@ -50,7 +50,7 @@ impl Desktop {
     /// What is behind the sign-in screen: the wallpaper, out of focus, but never a picture of the person's.
     pub(super) fn lock_backdrop(&self) -> Canvas {
         if self.wall_kind != OWN_WALL { return lock::backdrop(&self.wall); }
-        let mut wall = chrome::wallpaper_kind(0, self.w, self.h);
+        let mut wall = chrome::wallpaper_kind(0, self.screen.0, self.screen.1, self.scale);
         (wall.flat, wall.no_shadows) = (self.wall.flat, self.wall.no_shadows);
         lock::backdrop(&wall)
     }
@@ -66,7 +66,7 @@ impl Desktop {
     /// where it is, if that is the wallpaper; otherwise it comes with `backdrop`.
     pub fn set_look(&mut self, wall: usize, accent: Option<usize>) {
         let wall = if wall < WALLPAPERS.len() { wall } else { self.wall_kind };
-        if self.wall_kind != wall { self.show_wall(chrome::wallpaper_kind(wall, self.w, self.h), wall); }
+        if self.wall_kind != wall { self.show_wall(chrome::wallpaper_kind(wall, self.screen.0, self.screen.1, self.scale), wall); }
         self.settings.look.wall = wall;
         self.settings.look.accent = accent.filter(|&a| a < PRISM.len());
         self.accent = match self.settings.look.accent { Some(a) => PRISM[a].1, None => chrome::accent_from(&self.wall) };
@@ -91,7 +91,7 @@ impl Desktop {
         if self.settings.look.thumbs.len() == WALLPAPERS.len() { return; }
         let mut v = Vec::new();
         for k in 0..WALLPAPERS.len() {
-            let full = if k == self.wall_kind { None } else { Some(chrome::wallpaper_kind(k, self.w, self.h)) };
+            let full = if k == self.wall_kind { None } else { Some(chrome::wallpaper_kind(k, self.screen.0, self.screen.1, self.scale)) };
             v.push(self.thumb(full.as_ref().unwrap_or(&self.wall)));
         }
         self.settings.look.thumbs = v;
@@ -103,17 +103,18 @@ impl Desktop {
     /// Mode, wallpaper and accent choices on the Appearance page.
     pub(super) fn look_click(&mut self, lx: f32, ly: f32, w: f32, p: &mut dyn Provider) {
         if let Some(i) = (0..2).find(|&i| sysui::mode_rect(i).contains(lx, ly)) { self.choose_mode(i == 1, p); }
+        else if sysui::scale_rect(w).contains(lx, ly) { self.settings.look.sel = 1; let r = sysui::scale_rect(w); self.choose_scale(if lx < r.x + r.w * 0.5 { -1 } else { 1 }, p); }
         else if let Some(i) = (0..=WALLPAPERS.len()).find(|&i| sysui::wall_rect(w, i).contains(lx, ly)) { self.choose_wall(i, p); }
         else if let Some(i) = (0..=PRISM.len()).find(|&i| sysui::swatch_rect(i).contains(lx, ly)) { self.choose_accent(i.checked_sub(1), p); }
         else if sysui::again_rect(w).contains(lx, ly) { self.choose_again(p); }
     }
 
-    /// Appearance from the keyboard: Up and Down choose mode, wallpaper, accent or the windows of last time; Left and Right change it.
+    /// Appearance from the keyboard: Up and Down choose mode, size, wallpaper, accent or the windows of last time; Left and Right change it.
     pub(super) fn look_key(&mut self, k: Key, p: &mut dyn Provider) -> Redraw {
         let sel = self.settings.look.sel;
         let step: i32 = match k {
             Key::Up => { self.settings.look.sel = sel.saturating_sub(1); 0 }
-            Key::Down => { self.settings.look.sel = (sel + 1).min(3); 0 }
+            Key::Down => { self.settings.look.sel = (sel + 1).min(4); 0 }
             Key::Left => -1,
             Key::Right | Key::Enter | Key::Char(' ') => 1,
             _ => return Redraw::None,
@@ -122,19 +123,20 @@ impl Desktop {
             let look = &self.settings.look;
             match sel {
                 0 => self.choose_mode(!self.dark, p),
-                1 => {
+                1 => self.choose_scale(step, p),
+                2 => {
                     // The person's own picture is one of them once there is one.
                     let n = WALLPAPERS.len() as i32 + !look.own.is_empty() as i32;
                     self.choose_wall((look.wall as i32 + step).rem_euclid(n) as usize, p);
                 }
-                3 => self.choose_again(p),
+                4 => self.choose_again(p),
                 _ => {
                     let cur = look.accent.map_or(0, |a| a as i32 + 1);
                     self.choose_accent(((cur + step).rem_euclid(PRISM.len() as i32 + 1) as usize).checked_sub(1), p);
                 }
             }
         } else {
-            self.trace.push(format!("settings: appearance row {}", ["mode", "wallpaper", "accent", "windows"][self.settings.look.sel]));
+            self.trace.push(format!("settings: appearance row {}", ["mode", "size", "wallpaper", "accent", "windows"][self.settings.look.sel]));
         }
         self.mark(App::Settings);
         Redraw::Full
@@ -144,6 +146,17 @@ impl Desktop {
         self.set_theme(dark);
         self.mark(App::Settings);
         self.keep("mode", if dark { "dark" } else { "light" }, p);
+    }
+    /// The next size of everything, or the one before: what suits the screen, and those it has room for.
+    fn choose_scale(&mut self, step: i32, p: &mut dyn Provider) {
+        let all: Vec<Option<Scale>> = core::iter::once(None).chain(self.scales().into_iter().map(Some)).collect();
+        // (One that was chosen on a larger screen may be more than this one has room for.)
+        let now = self.settings.look.scale.map(|_| self.scale);
+        let i = all.iter().position(|s| *s == now).unwrap_or(0) as i32;
+        let to = all[(i + step).rem_euclid(all.len() as i32) as usize].map(Scale::percent);
+        self.set_scale(to);
+        self.keep("scale", &to.map_or(String::from("auto"), |s| format!("{s}")), p);
+        self.mark(App::Settings);
     }
     fn choose_again(&mut self, p: &mut dyn Provider) {
         let on = !self.settings.look.again;
@@ -179,8 +192,9 @@ impl Desktop {
     }
     fn ask_picture(&mut self, path: &str, keep: bool, p: &mut dyn Provider) -> Result<(), String> {
         self.own_asked = None;
-        p.backdrop(path, self.w as u32, self.h as u32)?;
-        self.trace.push(format!("look: a picture is being read for {}x{}", self.w, self.h));
+        let (w, h) = self.screen;
+        p.backdrop(path, w as u32, h as u32)?;
+        self.trace.push(format!("look: a picture is being read for {}x{}", w, h));
         self.own_asked = Some((String::from(path), keep));
         Ok(())
     }
@@ -196,12 +210,12 @@ impl Desktop {
         };
         // Into the old wallpaper's place: two at once are much memory for a large screen.
         let mut wall = core::mem::replace(&mut self.wall, Canvas::new(0, 0, 0));
-        if (w, h) == (wall.w, wall.h) { wall.px.copy_from_slice(px); }
+        if (w, h) == (wall.pw, wall.ph) { wall.px.copy_from_slice(px); }
         else {
             // The screen changed its size meanwhile.
             let mut other = Canvas::new(w, h, 0);
             other.px.copy_from_slice(px);
-            wall = chrome::fit(&other, self.w, self.h);
+            wall = chrome::fit(&other, self.screen.0, self.screen.1, self.scale);
         }
         self.settings.look.own_thumb = Some(self.thumb(&wall));
         self.show_wall(wall, OWN_WALL);
@@ -233,6 +247,7 @@ impl Desktop {
             "volume" => self.volume_now(),
             "bell" => String::from(if self.bell_on() { "on" } else { "off" }),
             "reopen" => String::from(if self.settings.look.again { "on" } else { "off" }),
+            "scale" => self.settings.look.scale.map_or(String::from("auto"), |s| format!("{}", s.percent())),
             _ if self.wall_kind == OWN_WALL && self.own_shown != self.settings.look.own => String::new(),
             _ => wallpaper_name(self.wall_kind),
         }
@@ -247,6 +262,12 @@ impl Desktop {
             "bell" => self.bell_kept(value == "on"),
             "reopen" => { self.again_set(value == "on", p); out.push(format!("{}windows: {} at the next sign-in", ok, if value == "on" { "opened again" } else { "not opened again" })); }
             "mode" => { self.set_theme(value == "dark"); self.mark(App::Settings); out.push(format!("{}appearance: {}", ok, value)); }
+            "scale" => {
+                // (None: only how it is now.)
+                if !value.is_empty() { self.set_scale(value.parse().ok()); self.mark(App::Settings); }
+                out.push(format!("{}display: {}", ok, self.scale_said()));
+                if self.settings.look.scale.is_some_and(|s| s != self.scale) { out.push(format!("display: the screen has no room for {}%", value)); }
+            }
             "accent" => { self.set_look(self.settings.look.wall, accent(value)); out.push(format!("{}accent: {}", ok, value)); }
             // The next line says whether it is shown.
             "picture" => { self.settings.look.own = String::from(value); self.settings.look.own_thumb = None; self.own_shown.clear(); }

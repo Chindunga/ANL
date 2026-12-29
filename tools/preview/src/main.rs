@@ -1,6 +1,7 @@
 //! Host preview: runs the real desktop, shell and AuraFS against a RAM disk,
 //! drives it with scripted input and writes frames to target/preview/.
 use aurafs::{AuraFs, RamDisk};
+use aurora_gfx::scale::Scale;
 use aurora_gfx::{Desktop, Event, Fonts, Key};
 use aurora_gfx::compositor::Side;
 use aush::{seed, Host, MemInfo, Session};
@@ -36,8 +37,8 @@ impl Host for Sim {
 }
 
 fn save(cv: &aurora_gfx::Canvas, name: &str) {
-    let mut out = Vec::with_capacity(cv.w * cv.h * 3 + 32);
-    write!(out, "P6\n{} {}\n255\n", cv.w, cv.h).unwrap();
+    let mut out = Vec::with_capacity(cv.pw * cv.ph * 3 + 32);
+    write!(out, "P6\n{} {}\n255\n", cv.pw, cv.ph).unwrap();
     for p in &cv.px { out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]); }
     let path = format!("target/preview/{name}.ppm");
     std::fs::write(&path, out).unwrap();
@@ -123,7 +124,9 @@ fn main() {
     seed::populate_fixture(&mut fs).unwrap();
     let mut s = Session::new(fs, Sim(Instant::now()), "alice");
     let log = vec!["AuroraOS 0.9.0 \"Lumen\" (host preview)".to_string(), "[ ok ] AuraFS mounted".to_string()];
-    let mut d = Desktop::new(1280, 800, fonts, &mut s, log, "Sun 29 Nov  08:30".into());
+    // `SCALE=150`: a screen with so many percent of the pixels, which has the same place on it.
+    let scale = std::env::var("SCALE").ok().map_or(Scale::ONE, |v| v.parse().ok().and_then(Scale::from_percent).expect("SCALE: 100, 125, 150, 175, 200, 250 or 300"));
+    let mut d = Desktop::on_screen_of(scale.px(1280), scale.px(800), Some(scale), fonts, &mut s, log, "Sun 29 Nov  08:30".into());
     std::fs::create_dir_all("target/preview").unwrap();
     let only = std::env::args().nth(1).unwrap_or_default();
     // `words de`: any other scene can be had in another language too, with it in LOCALE.

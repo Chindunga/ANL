@@ -1946,11 +1946,12 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     require(r"reader: About, tab, selected, 1 of 9")
     # Tab goes through what is in the window; Enter and Space press it. Ctrl+Tab is for the window's tabs.
     key("ctrl-tab", r"reader: Permissions, tab, selected, 2 of 9")
-    key("ctrl-tab", r"reader: Mode, slider, (Light|Dark), 1 of 4")
+    key("ctrl-tab", r"reader: Mode, slider, (Light|Dark), 1 of 5")
     key("right", r"theme: (dark|light)")
     key("left", r"theme: (dark|light)")
-    key("down", r"reader: Wallpaper, slider, [^\n]*2 of 4")
-    key("down", r"reader: Accent, slider, [^\n]*3 of 4")
+    key("down", r"reader: Size of text and windows, slider, Auto \(100%\), 2 of 5")
+    key("down", r"reader: Wallpaper, slider, [^\n]*3 of 5")
+    key("down", r"reader: Accent, slider, [^\n]*4 of 5")
     key("right", r"look: [^\n]*accent (?!auto)")
     key("left", r"look: [^\n]*accent auto")
     key("ctrl-tab", r"settings: page Status")
@@ -5338,6 +5339,29 @@ def nic_vendor_smoke(nic="rtl8139", drv=None, legacy=False):
         q.quit()
 
 
+def display_scale(q, require):
+    """A screen with small pixels shows everything larger by itself; each person can choose how large, in Settings and in the Terminal."""
+    said = lambda percent, how, w, h: rf"display: scale {percent}%{how}, {w}x{h} points on 2560x1600 pixels"
+    require(said(150, r" \(automatic\)", 1707, 1067), 0)
+    n = q.mark(); q.run("open settings"); require(r"wm: focus Settings", n)
+    at = lambda x, y, k: q.click(int((380 + x) * k), int((84 + y) * k))
+    n = q.mark(); at(16 + 2 * 83 + 40, 64, 1.5); require(r"settings: page Appearance", n); time.sleep(0.8); q.shot("scale-150")
+    # The size after the one that suits the screen, and back: the button is elsewhere then, as large as its window.
+    n = q.mark(); at(545, 129, 1.5); require(said(100, "", 2560, 1600), n, 30); time.sleep(0.8); q.shot("scale-100")
+    n = q.mark(); at(329, 129, 1); require(said(150, r" \(automatic\)", 1707, 1067), n, 30)
+    n = q.mark(); q.click(200, 400); require(r"wm: focus Terminal", n)
+    n = q.mark(); q.run("display scale 200", r"out: display: " + said(200, "", 1280, 800)[9:]); time.sleep(0.8); q.shot("scale-200")
+    n = q.mark(); q.run("display scale 300", r"out: display: the screen has no room for 300%"); require(said(250, "", 1024, 640), n)
+    q.run("display scale 130", r"out: [^\n]*usage: display scale")
+    q.run("display scale 125%", r"out: display: scale 125%, 2048x1280 points")
+    # It is kept, and here again after the sign-in screen, where it stays as it is meanwhile.
+    q.run("read ~/.aura-prefs", r"out: scale 125")
+    q.run("display scale auto", r"out: display: scale 150% \(automatic\)")
+    for name in ("scale-150", "scale-100", "scale-200"):
+        with open(f"target/shots/{name}.ppm", "rb") as f: head = f.read(20).split()[1:3]
+        if head != [b"2560", b"1600"]: failures.append(f"display scale: {name} is {head}")
+
+
 def display_smoke():
     """Screen sizes: a mode set on the boot volume is applied at start, the desktop works at that size, and
     `display mode` stores another one for the next start."""
@@ -5347,7 +5371,7 @@ def display_smoke():
         if not m: raise RuntimeError(f"display workflow did not reach {pat!r}")
         return m
     try:
-        for (w, h), nxt in (((1920, 1080), "1024x768"), ((1024, 768), None)):
+        for (w, h), nxt in (((2560, 1600), "1024x768"), ((1024, 768), None)):
             with open(conf, "w") as f: f.write(f"mode {w}x{h}\n")
             disk = "target/display-root.img"
             with open(disk, "wb") as image: image.truncate(48 * 1024 * 1024)
@@ -5363,6 +5387,7 @@ def display_smoke():
                 q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
+                if nxt: display_scale(q, require)
                 if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); text_drag(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); taken = screenshots(q, require); pictures(q, require); pdf_viewer(q, require); own_look(q, require); desktops(q, require); own_keys(q, require); wheel_desktop(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")

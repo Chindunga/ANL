@@ -1,6 +1,7 @@
 //! Permission and software surfaces: Settings > Permissions, the Software app
 //! (package manager and installer) and the graphical permission prompt.
 //! Layout functions are public so tests can click exactly where the pixels are.
+use crate::scale::Scale;
 use crate::canvas::{mix, Canvas, Color};
 use crate::chrome::controls;
 use crate::desktop::Rect;
@@ -880,10 +881,12 @@ pub fn elevation_prompt(cv: &mut Canvas, f: &mut Fonts, e: &ElevState, acc: Colo
 
 /// The desktop's look: wallpaper, accent (None follows the wallpaper) and cached thumbnails.
 #[derive(Default)]
-pub struct LookState { pub wall: usize, pub accent: Option<usize>, pub thumbs: Vec<Canvas>, /// The row the keyboard is on (0 mode, 1 wallpaper, 2 accent, 3 the windows of last time).
+pub struct LookState { pub wall: usize, pub accent: Option<usize>, pub thumbs: Vec<Canvas>, /// The row the keyboard is on (0 mode, 1 size, 2 wallpaper, 3 accent, 4 the windows of last time).
     pub sel: usize,
     /// The person's windows open again at their next sign-in (`desktop::again`).
     pub again: bool,
+    /// How large everything is, if the person chose that (what suits the screen otherwise).
+    pub scale: Option<Scale>,
     /// The picture the person chose last, and how it looks once it was read.
     pub own: String, pub own_thumb: Option<Canvas> }
 
@@ -891,6 +894,8 @@ pub const THUMB_W: f32 = 170.0;
 pub const THUMB_H: f32 = 95.0;
 fn look_top() -> f32 { TITLE_H + 44.0 }
 pub fn mode_rect(i: usize) -> Rect { Rect::new(16.0 + i as f32 * 136.0, look_top() + 22.0, 128.0, 34.0) }
+/// How large everything is: a smaller one on the left, a larger one on the right.
+pub fn scale_rect(w: f32) -> Rect { let x = 16.0 + 2.0 * 136.0 + 24.0; Rect::new(x, look_top() + 22.0, (w - x - 16.0).clamp(0.0, 250.0), 34.0) }
 /// Smaller in a window that has no room for all of them (`w`: how wide it is).
 pub fn wall_rect(w: f32, i: usize) -> Rect {
     let k = (((w - 32.0 + 14.0) / (WALLPAPERS.len() + 1) as f32 - 14.0) / THUMB_W).clamp(0.2, 1.0);
@@ -920,6 +925,17 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
             f.draw_centered(cv, Face::Regular, T_BODY, r.x + r.w * 0.5, r.y + 22.0, name, pal.ink2, 1.0);
         }
     }
+    let r = scale_rect(cv.w as f32);
+    if r.w > 120.0 {
+        f.draw(cv, Face::Semibold, T_LABEL, r.x + 2.0, t + 12.0, tr("SIZE"), pal.ink3, 1.0, 1.2);
+        cv.fill_rrect(r.x, r.y, r.w, r.h, 17.0, pal.card, 1.0);
+        for (x, more) in [(r.x + 17.0, false), (r.x + r.w - 17.0, true)] {
+            cv.fill_circle(x, r.y + 17.0, 12.0, pal.hairline, 1.0);
+            cv.fill_rrect(x - 5.0, r.y + 16.0, 10.0, 2.0, 1.0, pal.ink2, 1.0);
+            if more { cv.fill_rrect(x - 1.0, r.y + 12.0, 2.0, 10.0, 1.0, pal.ink2, 1.0); }
+        }
+        f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 22.0, &scale_name(look, cv.scale()), pal.ink, 1.0);
+    }
     section(cv, f, t + 84.0, tr("WALLPAPER"), pal);
     for (i, name) in WALLPAPERS.iter().copied().chain([tr("Your picture")]).enumerate() {
         let r = wall_rect(cv.w as f32, i);
@@ -931,7 +947,7 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
         if let Some(th) = if own { look.own_thumb.as_ref() } else { look.thumbs.get(i) } {
             cv.shadow(r.x, r.y + 2.0, r.w, r.h, 14.0, 8.0, 0x101426, 0.18);
             cv.upright(r.x, r.w, |cv, left| cv.shape((left, r.y, left + r.w, r.y + r.h), |px, py| crate::canvas::sd_rrect(px, py, left, r.y, r.w, r.h, 14.0),
-                |px, py| { let (x, y) = (((px - left) * THUMB_W / r.w) as usize, ((py - r.y) * THUMB_H / r.h) as usize); th.px[y.min(th.h - 1) * th.w + x.min(th.w - 1)] }, 1.0));
+                |px, py| { let (x, y) = (((px - left) * th.pw as f32 / r.w) as usize, ((py - r.y) * th.ph as f32 / r.h) as usize); th.px[y.min(th.ph - 1) * th.pw + x.min(th.pw - 1)] }, 1.0));
         }
         if look.wall == i { cv.stroke_rrect(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0, 17.0, 3.0, acc, 1.0); }
         f.draw(cv, if look.wall == i { Face::Semibold } else { Face::Regular }, T_BODY, r.x + 4.0, r.y + r.h + 22.0, name, if look.wall == i { pal.ink } else { pal.ink2 }, 1.0, 0.0);
@@ -953,8 +969,8 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
         if sel { cv.stroke_circle(cx, cy, 19.0, 2.5, pal.ink, 1.0); }
     }
     // The keyboard's row: a ring round its current choice.
-    let ring = match look.sel { 0 => mode_rect(if dark { 1 } else { 0 }), 1 => wall_rect(cv.w as f32, look.wall), 2 => swatch_rect(look.accent.map_or(0, |a| a + 1)), _ => again_rect(cv.w as f32) };
-    let gap = if look.sel < 3 { 6.0 } else { 2.0 };
+    let ring = match look.sel { 0 => mode_rect(if dark { 1 } else { 0 }), 1 => scale_rect(cv.w as f32), 2 => wall_rect(cv.w as f32, look.wall), 3 => swatch_rect(look.accent.map_or(0, |a| a + 1)), _ => again_rect(cv.w as f32) };
+    let gap = if look.sel < 4 { 6.0 } else { 2.0 };
     cv.stroke_rrect(ring.x - gap, ring.y - gap, ring.w + 2.0 * gap, ring.h + 2.0 * gap, 14.0 + gap, 2.0, pal.ink, 0.9);
     let name = match look.accent { Some(a) => PRISM[a].0, None => tr("Auto (from wallpaper)") };
     f.draw(cv, Face::Regular, T_BODY, 16.0 + 9.0 * 44.0 + 6.0, swatch_rect(0).y + 22.0, name, pal.ink2, 1.0, 0.0);
@@ -974,6 +990,9 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
     f.draw(cv, Face::Regular, T_BODY, r.x + 16.0, r.y + 28.0, tr(AGAIN), pal.ink, 1.0, 0.0);
     toggle(cv, Rect::new(r.x + r.w - 62.0, r.y + 11.0, 46.0, 24.0), look.again, false, acc, pal);
 }
+pub const SIZE: &str = "Size of text and windows";
+/// The size that is chosen, and what comes of it on this screen.
+pub fn scale_name(look: &LookState, now: Scale) -> String { if look.scale.is_some() { format!("{}%", now.percent()) } else { format!("{} ({}%)", tr("Auto"), now.percent()) } }
 pub const AGAIN: &str = "Open my windows again when I sign in";
 
 fn sector_color(dx: f32, dy: f32) -> Color {

@@ -147,6 +147,28 @@ then). `gfx/src/desktop/again.rs` does it.
 
 Tests: `gfx/tests/again.rs` on the host; in QEMU the `apps` suite turns the machine off and on and compares what is kept.
 
+## The size of everything
+
+On a screen with small pixels, windows, text and controls drawn pixel for pixel would be too small to read and to hit. So the
+desktop is laid out in *points*, and each point is drawn with 1, 1.25, 1.5, 1.75, 2, 2.5 or 3 pixels a side (`gfx/src/scale.rs`).
+Nothing is enlarged afterwards: letters, round corners, shadows and lines are drawn with the pixels there are.
+
+- **By itself**: 100% up to 1599 pixels on the screen's shorter side, 150% up to 1999, 200% up to 2879, 300% beyond, and never so much
+  that less than 1024x640 points would be left. (The size in inches is not known to every firmware, so it is not used.)
+- **By choice**: Settings > Appearance, `display scale 100|125|150|175|200|250|300`, or `display scale auto`. It is kept for each
+  person with the other choices of the look; the sign-in screen has the size of who was last here, and after a start what suits the
+  screen. `display scale` alone says how it is.
+- **Where points and pixels meet**: `Canvas` alone knows pixels. All outside of it, layout, damage and the pointer's place, counts in
+  points; what the kernel hears and says (pointer, damage, outputs, the Player's picture) is in pixels, converted in
+  `gfx/src/remote.rs`. A damaged rectangle covers every pixel it touches; at sizes in between, one more on each side.
+- **A second screen** has the primary one's scale.
+- **Programs' windows** are laid out in points as before, and their picture is enlarged with smooth edges. That programs draw with
+  the small pixels themselves is still to come.
+
+`gfx/tests/look.rs` compares a desktop with twice the pixels with the ordinary one, `gfx/tests/damage.rs` runs its random sessions at
+every scale and changes the scale while they run, and the `display` QEMU suite starts on a screen of 2560x1600. To look at a scene at
+another size: `SCALE=150 aurora-preview look`.
+
 ## Selecting in the Terminal
 
 `gfx/src/desktop/select.rs` turns presses and keys into a selection, and `TermState` in `gfx/src/apps.rs` keeps it.

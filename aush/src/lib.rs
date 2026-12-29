@@ -2120,6 +2120,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     }
                 }
             }
+            // How large everything is on it: each person's own choice, unlike the rest here.
+            DISPLAY if a.first() == Some(&"scale") => {
+                let v = a.get(1).map_or(String::new(), |v| v.trim_end_matches('%').to_lowercase());
+                if a.len() > 2 || !v.is_empty() && !aurora_gfx::desktop::look::known("scale", &v) { r.lines.push(err(name, "usage: display scale [auto | 100 | 125 | 150 | 175 | 200 | 250 | 300]")); return; }
+                if !v.is_empty() { if let Err(e) = self.keep_look("scale", &v) { r.lines.push(err(name, &e)); return; } }
+                r.effects.push(Effect::Look(String::from("scale"), v));
+            }
             DISPLAY => match a {
                 [] | ["status"] => out.extend(self.host.display_status()),
                 ["mode", _] if !c.admin => out.push(err(name, "only the admin can change the screen mode")),
@@ -2158,7 +2165,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         Err(e) => out.push(err(name, e)),
                     }
                 }
-                _ => out.push(err(name, "usage: display [status | mode <width>x<height> | mode auto | <output> extend|left|right|above|below [of <output>] [by <pixels>]|mirror|dark]")),
+                _ => out.push(err(name, "usage: display [status | scale [auto|100..300] | mode <width>x<height> | mode auto | <output> extend|left|right|above|below [of <output>] [by <pixels>]|mirror|dark]")),
             },
             SERIAL if !matches!(a.first().copied(), None | Some("status")) && !c.admin => out.push(err(name, "only the admin can use the serial port")),
             SERIAL => out.extend(self.host.serial(a)),

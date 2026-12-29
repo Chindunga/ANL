@@ -34,6 +34,8 @@ pub(super) struct Shots {
 impl Shots {
     /// A picture was asked for, and the next frame takes it.
     pub(super) fn waits(&self) -> bool { self.asked.is_some() }
+    /// Nothing is being chosen any more.
+    pub(super) fn no_pick(&mut self) { self.pick = None; }
     pub(super) fn picking(&self) -> bool { self.pick.is_some() }
     /// Something is to be written.
     pub(super) fn busy(&self) -> bool { !self.out.is_empty() }
@@ -77,12 +79,12 @@ impl Desktop {
         let Some(what) = self.shots.asked.take() else { return };
         let front = self.wins.last().filter(|w| !w.min).and_then(|w| Some((w.body.as_ref()?, &w.mask)));
         let png = match (what, front) {
-            (Shot::Window, Some((b, mask))) => copied(&b.px, b.w, (0, 0, b.w, b.h)).and_then(|mut px| {
+            (Shot::Window, Some((b, mask))) => copied(&b.px, b.pw, (0, 0, b.pw, b.ph)).and_then(|mut px| {
                 for (p, m) in px.iter_mut().zip(mask) { *p = *p & 0xFF_FFFF | (*m as u32) << 24; }
-                Png::new(b.w, b.h, px, true)
+                Png::new(b.pw, b.ph, px, true)
             }),
             (Shot::Area, _) => {
-                let px = copied(&self.comp.back.px, self.comp.back.w, (0, 0, self.w, self.h));
+                let px = copied(&self.comp.back.px, self.comp.back.pw, (0, 0, self.screen.0, self.screen.1));
                 if let Some(px) = px {
                     self.shots.pick = Some(Pick { px, area: None, from: None });
                     self.trace.push(String::from("screenshot: choosing an area"));
@@ -95,11 +97,11 @@ impl Desktop {
             // All of the display the pointer is on.
             _ => {
                 let k = self.display_at(self.cursor.0 as f32, self.cursor.1 as f32).0;
-                let r = match k.checked_sub(1).and_then(|k| self.parts.get(k)) {
-                    Some(p) => (p.cx as usize, 0, (p.cx + p.w) as usize, p.h as usize),
-                    None => (0, 0, self.w, self.h),
+                let r = match k.checked_sub(1).and_then(|k| Some((self.parts.get(k)?, self.outs_px.get(k)?))) {
+                    Some((p, o)) => { let x = self.scale.px(p.cx as usize); (x, 0, x + o.w, o.h) }
+                    None => (0, 0, self.screen.0, self.screen.1),
                 };
-                copied(&self.comp.back.px, self.comp.back.w, r).and_then(|px| Png::new(r.2 - r.0, r.3 - r.1, px, false))
+                copied(&self.comp.back.px, self.comp.back.pw, r).and_then(|px| Png::new(r.2 - r.0, r.3 - r.1, px, false))
             }
         };
         self.shot_out(png);
@@ -206,7 +208,9 @@ impl Desktop {
         let Some(pick) = &self.shots.pick else { return Redraw::None };
         let png = pick.area.and_then(|r| {
             let r = (r.0.max(0) as usize, r.1.max(0) as usize, (r.2.max(0) as usize).min(self.w), (r.3.max(0) as usize).min(self.h));
-            Png::new(r.2.saturating_sub(r.0), r.3.saturating_sub(r.1), copied(&pick.px, self.w, r)?, false)
+            let (s, (pw, ph)) = (self.scale, self.screen);
+            let r = (s.px(r.0).min(pw), s.px(r.1).min(ph), s.px(r.2).min(pw), s.px(r.3).min(ph));
+            Png::new(r.2.saturating_sub(r.0), r.3.saturating_sub(r.1), copied(&pick.px, pw, r)?, false)
         });
         self.pick_over();
         self.shot_out(png);
@@ -234,11 +238,12 @@ impl Desktop {
     /// The still picture, darker but for the area.
     pub(super) fn draw_pick(&mut self) {
         let Some(pick) = &self.shots.pick else { return };
-        let (w, cw) = (self.w, self.comp.back.w);
-        for (y, row) in pick.px.chunks_exact(w).enumerate().take(self.h) {
+        let ((w, h), cw, s) = (self.screen, self.comp.back.pw, self.scale);
+        let area = pick.area.map(|(x0, y0, x1, y1)| (s.after(x0), s.after(y0), s.after(x1), s.after(y1)));
+        for (y, row) in pick.px.chunks_exact(w).enumerate().take(h) {
             let to = &mut self.comp.back.px[y * cw..y * cw + w];
             for (d, s) in to.iter_mut().zip(row) { *d = (s >> 1 & 0x7F_7F7F) + (s >> 3 & 0x1F_1F1F); }
-            if let Some((x0, _, x1, _)) = pick.area.filter(|r| r.1 <= y as i32 && (y as i32) < r.3) {
+            if let Some((x0, _, x1, _)) = area.filter(|r| r.1 <= y as i32 && (y as i32) < r.3) {
                 let (a, b) = ((x0.max(0) as usize).min(w), (x1.max(0) as usize).min(w));
                 to[a..b].copy_from_slice(&row[a..b]);
             }

@@ -39,8 +39,13 @@ impl Provider for Sys {
 
 struct T { d: Desktop, p: Sys }
 impl T {
-    fn new() -> T {
-        let mut t = T { d: common::desktop(), p: Sys { who: "alice", ..Sys::default() } };
+    fn new() -> T { T::with(common::desktop()) }
+    /// On a screen of so many pixels, as the system starts there.
+    fn on(w: usize, h: usize) -> T {
+        T::with(Desktop::on_screen_of(w, h, None, common::fonts(), &mut Sys { who: "alice", ..Sys::default() }, Vec::new(), "08:30".into()))
+    }
+    fn with(d: Desktop) -> T {
+        let mut t = T { d, p: Sys { who: "alice", ..Sys::default() } };
         while let Some(a) = t.d.focused() { t.d.close(a); }
         t.d.tick(1_000, &mut t.p);
         t.d.render();
@@ -97,9 +102,9 @@ fn choices_come_back_for_the_person_who_made_them() {
     // Another person starts as the system does; the first finds everything again.
     t.sign_in("bob");
     assert_eq!(t.look(), first);
-    // By keyboard: the rows are mode, wallpaper and accent.
+    // By keyboard: the rows are mode, size, wallpaper and accent.
     t.page();
-    t.key(Key::Down); t.key(Key::Right);
+    t.key(Key::Down); t.key(Key::Down); t.key(Key::Right);
     assert_eq!((t.kept("wallpaper"), t.kept("mode")), (Some("bloom"), None));
     t.key(Key::Left); t.key(Key::Left);
     assert_eq!(t.kept("wallpaper"), Some("dusk"), "no picture of one's own yet: round to the last");
@@ -187,7 +192,7 @@ fn a_picture_of_ones_own() {
     assert_eq!(t.look().0, OWN_WALL);
     assert!(t.d.a11y_tree().lines().iter().any(|l| l.contains("Your picture")));
     t.page();
-    t.key(Key::Down);
+    t.key(Key::Down); t.key(Key::Down);
     t.key(Key::Right);
     assert_eq!((t.look().0, t.kept("wallpaper"), t.kept("picture")), (0, Some("borealis"), Some("/home/alice/Pictures/sea.jpg")));
     t.key(Key::Left);
@@ -212,12 +217,105 @@ fn made_to_fit() {
     use aurora_gfx::{chrome::fit, Canvas};
     let mut c = Canvas::new(300, 200, 0);
     for y in 0..200 { for x in 0..300 { c.px[y * 300 + x] = ((x as u32 * 255 / 299) << 16) | (y as u32 * 255 / 199) << 8 | 7; } }
-    assert_eq!(fit(&c, 300, 200).px, c.px);
+    assert_eq!(fit(&c, 300, 200, aurora_gfx::scale::Scale::ONE).px, c.px);
     // Its middle stays in the middle, and what is cut off is the same on both sides.
     for (w, h) in [(100, 100), (600, 400), (200, 500), (1, 1), (333, 7)] {
-        let f = fit(&c, w, h);
+        let f = fit(&c, w, h, aurora_gfx::scale::Scale::ONE);
         let (a, z) = (f.px[0], f.px[w * h - 1]);
         for s in [16, 8] { assert!(((a >> s & 255) + (z >> s & 255)).abs_diff(255) <= 6, "{w}x{h} {a:06x} {z:06x}"); }
         assert!(f.px.iter().all(|p| p & 0xFF == 7));
+    }
+}
+
+#[test]
+fn how_large_everything_is() {
+    let mut t = T::on(2560, 1600);
+    let now = |t: &T| (t.d.scale().percent(), t.d.w, t.d.h);
+    assert_eq!(now(&t), (150, 1707, 1067), "small pixels: larger by itself");
+    // Larger and smaller in Settings; what is after the largest is what suits the screen again.
+    let size = |t: &mut T, larger: bool| { let r = sysui::scale_rect(776.0); let (x, y) = t.page(); t.click(x + if larger { r.x + r.w - 10.0 } else { r.x + 10.0 }, y + r.y + 10.0); };
+    size(&mut t, true);
+    assert_eq!((now(&t), t.kept("scale")), ((100, 2560, 1600), Some("100")));
+    size(&mut t, false);
+    assert_eq!((now(&t).0, t.kept("scale")), (150, Some("auto")));
+    size(&mut t, false);
+    assert_eq!((now(&t), t.kept("scale")), ((250, 1024, 640), Some("250")), "300 % would leave too little");
+    // By keyboard, on the row that was clicked.
+    t.page();
+    for (k, p) in [(Key::Right, "auto"), (Key::Right, "100"), (Key::Right, "125")] { t.key(k); assert_eq!(t.kept("scale"), Some(p)); }
+    assert!(t.d.a11y_tree().lines().iter().any(|l| l.contains("Size of text and windows") && l.contains("125%")));
+    // It is hers: another person has what suits the screen, and she finds it again.
+    t.sign_in("bob");
+    assert_eq!((now(&t).0, t.kept("scale")), (150, None));
+    t.sign_in("alice");
+    assert_eq!(now(&t), (125, 2048, 1280));
+    // From the shell, which keeps it: more than there is room for, nonsense, and only the question.
+    let say = |t: &mut T, v: &str| { t.d.shell_effects(vec![Effect::Look("scale".into(), v.into())], &mut t.p); t.draw(); };
+    say(&mut t, "300");
+    assert_eq!(now(&t).0, 250);
+    say(&mut t, "");
+    assert_eq!(now(&t).0, 250);
+    say(&mut t, "auto");
+    assert_eq!(now(&t).0, 150);
+    for (v, good) in [("auto", true), ("100", true), ("175", true), ("130", false), ("", false), ("big", false)] { assert_eq!(aurora_gfx::desktop::look::known("scale", v), good, "{v}"); }
+    // A screen with room for nothing else says what it has, whatever is asked.
+    let mut small = T::on(1024, 768);
+    size(&mut small, true);
+    assert_eq!((now(&small).0, small.kept("scale")), (100, Some("100")));
+    say(&mut small, "200");
+    assert_eq!(now(&small).0, 100);
+}
+
+/// Twice the pixels show the same desktop: with four of them made one again, hardly anything is different.
+#[test]
+fn twice_the_pixels_show_the_same() {
+    use aurora_gfx::scale::Scale;
+    let at = |k: usize| {
+        let mut p = Sys { who: "alice", ..Sys::default() };
+        let mut d = Desktop::on_screen_of(1280 * k, 800 * k, Scale::from_percent(100 * k as u32), common::fonts(), &mut p, vec!["a line".into(), "another".into()], "08:30".into());
+        d.ensure_open(App::Settings, &mut p);
+        d.set_look(1, None);
+        d.render();
+        d
+    };
+    let (one, two) = (at(1), at(2));
+    let (a, b) = (one.back(), two.back());
+    assert_eq!((a.w, a.h, b.w, b.h, b.pw, b.ph), (1280, 800, 1280, 800, 2560, 1600));
+    let (mut sum, mut far) = (0u64, 0);
+    for y in 0..800 { for x in 0..1280 {
+        let four = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| b.px[(2 * y + j) * 2560 + 2 * x + i]);
+        let off: i32 = [16, 8, 0].iter().map(|s| (four.iter().map(|c| (c >> s & 255) as i32).sum::<i32>() / 4 - (a.px[y * 1280 + x] >> s & 255) as i32).abs()).max().unwrap();
+        sum += off as u64;
+        far += u32::from(off > 48);
+    } }
+    println!("mean {:.2}, {} pixels far off", sum as f64 / 1_024_000.0, far);
+    assert!(sum < 2 * 1_024_000 && far < 10_000, "mean {:.2}, {} pixels far off", sum as f64 / 1_024_000.0, far);
+}
+
+/// Every output begins and ends where a point does, and the pointer reaches every pixel of the screen.
+#[test]
+fn outputs_and_the_pointer_with_other_scales() {
+    use aurora_gfx::{compositor::Side, desktop::Out};
+    let mut t = T::on(3840, 2160);
+    assert_eq!(t.d.scale().percent(), 200);
+    let out = |w, h| Out { w, h, side: Side::Right, of: 0, id: 2, along: 0 };
+    for (w, h, percent) in [(1920, 1080, 200), (1366, 768, 200), (1365, 768, 150), (1280, 720, 200), (1367, 769, 100)] {
+        t.d.set_outputs(&[out(w, h)]).unwrap();
+        t.draw();
+        assert_eq!((t.d.scale().percent(), t.d.back().pw, t.d.back().ph), (percent, 3840 + w, 2160), "{w}x{h}");
+    }
+    t.d.set_outputs(&[]).unwrap();
+    for percent in [100, 125, 150, 175, 200, 300] {
+        t.d.set_scale(Some(percent));
+        t.draw();
+        for i in 0..60 {
+            let (x, y) = (i * 65, i * 36 + i % 7);
+            let (px, py) = t.d.cursor_from_px(x, y);
+            t.d.handle(Event::Pointer { x: px, y: py }, &mut t.p);
+            assert_eq!(t.d.cursor_px(), (x, y), "{percent}%");
+        }
+        let at = t.d.cursor_from_px(3839, 2159);
+        t.d.handle(Event::Pointer { x: at.0, y: at.1 }, &mut t.p);
+        assert_eq!(t.d.cursor_px(), (3839, 2159), "{percent}%: the last pixel");
     }
 }

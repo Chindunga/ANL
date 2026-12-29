@@ -200,9 +200,12 @@ Settings > Accessibility, or `a11y` in the Terminal:
 | Keyboard layout | the layouts in use | Opens the list in Settings > Region. |
 | Key repeat | off, slow, normal, fast | How soon and how fast a held key types again: after 1 s, 0.5 s or 0.3 s, then every 120, 40 or 20 ms. |
 
+Text size enlarges letters alone. Settings > Appearance enlarges everything, windows, controls and letters alike (100 to 300%; see
+"The size of everything" in [GRAPHICS.md](GRAPHICS.md)).
+
 Each change goes through the shell, which saves it for the signed-in person in `~/.aura-prefs` (one
 `key value` per line). Light or dark, the wallpaper and the accent colour are kept there too (keys `mode`, `wallpaper`,
-`accent`, and `picture` for the file of one's own). The settings come back at sign-in. Another person starts from the defaults plus their
+`accent`, `scale`, and `picture` for the file of one's own). The settings come back at sign-in. Another person starts from the defaults plus their
 own saved choices. While a person's home is still locked (encrypted and not yet unlocked), a change applies
 for the session but cannot be saved.
 

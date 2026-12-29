@@ -130,6 +130,7 @@ const WORDS: &[[&str; 5]] = &[
     ["Auto", "Automatisch", "Auto", "تلقائي", "אוטומטי"],
     ["Preview", "Vorschau", "Aperçu", "معاينة", "תצוגה מקדימה"],
     ["Selected", "Ausgewählt", "Choisi", "محدد", "נבחר"],
+    ["Size of text and windows", "Größe von Text und Fenstern", "Taille du texte et des fenêtres", "حجم النصوص والنوافذ", "גודל הטקסט והחלונות"],
     ["Open my windows again when I sign in", "Meine Fenster beim Anmelden wieder öffnen", "Rouvrir mes fenêtres à la connexion", "إعادة فتح نوافذي عند تسجيل الدخول", "לפתוח שוב את החלונות שלי בכניסה"],
     ["Up and Down choose a row; Left, Right, Space or Enter change it; Tab moves between pages.", "Auf und Ab wählen eine Zeile, Links, Rechts, Leertaste oder Enter ändern sie, Tab wechselt die Seite.", "Haut et Bas choisissent une ligne ; Gauche, Droite, Espace ou Entrée la changent ; Tab change de page.", "السهمان لأعلى ولأسفل يختاران صفًا، واليسار واليمين والمسافة وEnter تغيّره، وTab ينقل بين الصفحات.", "החצים למעלה ולמטה בוחרים שורה; שמאלה, ימינה, רווח או Enter משנים אותה; Tab עובר בין הדפים."],
     ["Choose a picture", "Bild auswählen", "Choisissez une image", "اختر صورة", "בחירת תמונה"],

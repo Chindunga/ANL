@@ -181,7 +181,7 @@ impl Framebuffer {
         unsafe { core::slice::from_raw_parts_mut(self.ptr.add(y * self.stride + x), w) }
     }
 
-    pub fn present(&self, cv: &Canvas) { self.present_rect(cv, 0, 0, cv.w, cv.h) }
+    pub fn present(&self, cv: &Canvas) { self.present_rect(cv, 0, 0, cv.pw, cv.ph) }
 
     /// Display blanking (the power provider): the whole screen buffer to black.
     pub fn fill_black(&self) {
@@ -210,11 +210,11 @@ impl Framebuffer {
     pub fn present_rect(&self, cv: &Canvas, x0: usize, y0: usize, x1: usize, y1: usize) {
         let z = ZOOM.load(Ordering::Relaxed) as usize;
         if z > 1 { return self.present_zoomed(cv, z, &[(x0, y0, x1, y1)]); }
-        let (x1, y1) = ((x1.min((self.w + ext_w()).min(self.stride))).min(cv.w), y1.min(self.h).min(cv.h));
+        let (x1, y1) = ((x1.min((self.w + ext_w()).min(self.stride))).min(cv.pw), y1.min(self.h).min(cv.ph));
         if x0 >= x1 || y0 >= y1 { return; }
         let w = x1 - x0;
         for y in y0..y1 {
-            let src = &cv.px[y * cv.w + x0..y * cv.w + x1];
+            let src = &cv.px[y * cv.pw + x0..y * cv.pw + x1];
             let dst = self.row(x0, y, w);
             if self.rgb {
                 for (d, s) in dst.iter_mut().zip(src) {
@@ -231,12 +231,12 @@ impl Framebuffer {
     /// The screen enlarged `z` times, from the view's corner on: all of it when the view is another than the one shown, else
     /// where the given rectangles can be seen.
     fn present_zoomed(&self, cv: &Canvas, z: usize, rects: &[(usize, usize, usize, usize)]) {
-        let (w, h) = (self.w.min(cv.w), self.h.min(cv.h));
+        let (w, h) = (self.w.min(cv.pw), self.h.min(cv.ph));
         if w == 0 || h == 0 { return; }
         // The corner comes from the desktop's process: never so far that the last row or column were past the screen.
         let v = VIEW.load(Ordering::Relaxed) as usize;
         let smooth = SMOOTH.load(Ordering::Relaxed);
-        let part = Part { w, h, stride: cv.w, x: (v >> 16).min(w - w.div_ceil(z)), y: (v & 0xFFFF).min(h - h.div_ceil(z)), times: z, smooth };
+        let part = Part { w, h, stride: cv.pw, x: (v >> 16).min(w - w.div_ceil(z)), y: (v & 0xFFFF).min(h - h.div_ceil(z)), times: z, smooth };
         let now = (z as u64) << 33 | (smooth as u64) << 32 | (part.x as u64) << 16 | part.y as u64;
         if SHOWN.swap(now, Ordering::Relaxed) != now {
             stats::add(&stats::ZOOMED, 1);

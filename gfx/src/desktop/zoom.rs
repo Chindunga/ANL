@@ -39,11 +39,11 @@ impl Desktop {
     /// Whether the factor was chosen where it could not be kept yet.
     pub fn zoom_chosen(&self) -> bool { self.zoom_unsaved }
 
-    /// Takes the pointer and the magnifier over from the desktop shown before this one. `chosen`: the factor, and the volume, were
+    /// Takes the pointer (its pixel) and the magnifier over from the desktop shown before this one. `chosen`: the factor, and the volume, were
     /// chosen where they could not be kept yet.
     pub fn carry(&mut self, cursor: (i32, i32), zoom: u32, (chosen, volume): (bool, bool)) {
         self.carry_volume(volume);
-        self.cursor = cursor;
+        self.cursor = self.cursor_from_px(cursor.0, cursor.1);
         self.zoom = zoom.clamp(1, ZOOM_MAX);
         self.zoom_unsaved = chosen;
         self.view_at = None;
@@ -66,10 +66,10 @@ impl Desktop {
         if !keys { self.view_at = None; }
     }
 
-    /// Top left corner of the part of the primary output the magnifier shows.
+    /// Top left corner of the part of the primary output the magnifier shows, in pixels.
     pub fn view(&self) -> (i32, i32) {
-        let z = self.zoom.max(1) as i32;
-        self.view_at.unwrap_or_else(|| (around(self.cursor.0, self.w as i32, z), around(self.cursor.1, self.h as i32, z)))
+        let (z, at) = (self.zoom.max(1) as i32, self.cursor_px());
+        self.view_at.unwrap_or_else(|| (around(at.0, self.screen.0 as i32, z), around(at.1, self.screen.1 as i32, z)))
     }
 
     /// Moves the view to where the keyboard is, if a key was pressed last; run before each frame.
@@ -77,8 +77,9 @@ impl Desktop {
         if self.zoom <= 1 || !self.keys_lead { return; }
         let from = self.view();
         let to = self.keyboard_spot().map_or(from, |r| {
-            let (z, w, h) = (self.zoom as i32, self.w as i32, self.h as i32);
-            (reach(r.x as i32, r.w as i32, from.0, shown(w, z), w, self.locale.rtl), reach(r.y as i32, r.h as i32, from.1, shown(h, z), h, false))
+            let (z, w, h, s) = (self.zoom as i32, self.screen.0 as i32, self.screen.1 as i32, self.scale.times());
+            let px = |v: f32| (v * s) as i32;
+            (reach(px(r.x), px(r.w), from.0, shown(w, z), w, self.locale.rtl), reach(px(r.y), px(r.h), from.1, shown(h, z), h, false))
         });
         self.view_at = Some(to);
         if to != from { self.trace.push(format!("magnifier: moves to {},{} with the keyboard", to.0, to.1)); }

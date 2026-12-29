@@ -207,12 +207,12 @@ impl Desktop {
             }
             2 => {
                 let lk = &s.look;
-                let vals = [String::from(if self.dark { tr("Dark") } else { tr("Light") }), String::from(*WALLPAPERS.get(lk.wall).unwrap_or(&tr("Your picture"))), String::from(lk.accent.map_or(tr("Auto"), |a| PRISM[a].0))];
+                let vals = [String::from(if self.dark { tr("Dark") } else { tr("Light") }), sysui::scale_name(lk, self.scale), String::from(*WALLPAPERS.get(lk.wall).unwrap_or(&tr("Your picture"))), String::from(lk.accent.map_or(tr("Auto"), |a| PRISM[a].0))];
                 // Each is where its current choice is.
-                let place = [sysui::mode_rect(self.dark as usize), sysui::wall_rect(w, lk.wall), sysui::swatch_rect(lk.accent.map_or(0, |a| a + 1))];
-                let mut nodes: Vec<Node> = [tr("Mode"), tr("Wallpaper"), tr("Accent")].iter().zip(vals).enumerate()
-                    .map(|(k, (name, val))| Node::new(Role::Slider, *name, place[k]).value(val).pos(k, 4).states(if lk.sel == k { FOCUSED } else { 0 })).collect();
-                nodes.push(Node::new(Role::CheckBox, tr(sysui::AGAIN), sysui::again_rect(w)).pos(3, 4).states(if lk.again { CHECKED } else { UNCHECKED } | if lk.sel == 3 { FOCUSED } else { 0 }));
+                let place = [sysui::mode_rect(self.dark as usize), sysui::scale_rect(w), sysui::wall_rect(w, lk.wall), sysui::swatch_rect(lk.accent.map_or(0, |a| a + 1))];
+                let mut nodes: Vec<Node> = [tr("Mode"), tr(sysui::SIZE), tr("Wallpaper"), tr("Accent")].iter().zip(vals).enumerate()
+                    .map(|(k, (name, val))| Node::new(Role::Slider, *name, place[k]).value(val).pos(k, 5).states(if lk.sel == k { FOCUSED } else { 0 })).collect();
+                nodes.push(Node::new(Role::CheckBox, tr(sysui::AGAIN), sysui::again_rect(w)).pos(4, 5).states(if lk.again { CHECKED } else { UNCHECKED } | if lk.sel == 4 { FOCUSED } else { 0 }));
                 v.push(Control { id: MAIN, kind: Kind::Own, nodes });
             }
             3 => {

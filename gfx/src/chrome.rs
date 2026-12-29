@@ -1,6 +1,7 @@
 //! Desktop chrome in the Aurora design language: wallpaper, pinned bar,
 //! shelf, Find panel, window controls and the pointer.
-use crate::canvas::{mix, rgb, screen, Canvas, Color};
+use crate::canvas::{mix, rgb, screen, Blurred, Canvas, Color};
+use crate::scale::Scale;
 use crate::icons::{self, AppIcon};
 use crate::provider::Found;
 use crate::text::{Face, Fonts};
@@ -15,16 +16,18 @@ use udsp::{Kind, Visibility};
 
 // ---------------------------------------------------------------- wallpaper
 
-/// Wallpaper by index (`WALLPAPERS`): 0 Borealis, 1 Bloom, 2 Dusk.
-pub fn wallpaper_kind(kind: usize, w: usize, h: usize) -> Canvas {
-    match kind { 1 => bloom(w, h), 2 => dusk(w, h), _ => wallpaper(w, h) }
+/// Wallpaper by index (`WALLPAPERS`): 0 Borealis, 1 Bloom, 2 Dusk. `w` x `h` pixels large, `s` of them to a point.
+pub fn wallpaper_kind(kind: usize, w: usize, h: usize, s: Scale) -> Canvas {
+    match kind { 1 => bloom(w, h, s), 2 => dusk(w, h, s), _ => wallpaper(w, h, s) }
 }
 
 /// "Borealis": night sky, aurora curtains, stars, a mountain ridge.
-pub fn wallpaper(w: usize, h: usize) -> Canvas {
+pub fn wallpaper(w: usize, h: usize, s: Scale) -> Canvas {
     let (sw, sh) = (w / 2 + 1, h / 2 + 1);
+    // Every second pixel is worked out; that is so many points.
+    let step = 2.0 / s.times();
     let mut small = Canvas::new(sw, sh, 0);
-    let (wf, hf) = (w as f32, h as f32);
+    let (wf, hf) = (w as f32 / s.times(), h as f32 / s.times());
     // (base y, amplitude, frequency, phase, thickness, colour, strength, centre x)
     let ribbons: [(f32, f32, f32, f32, f32, Color, f32, f32); 3] = [
         (0.66, 34.0, 0.0046, 0.6, 26.0, rgb(0x3B, 0xF7, 0xB4), 1.00, 0.22),
@@ -33,7 +36,7 @@ pub fn wallpaper(w: usize, h: usize) -> Canvas {
     ];
     // What depends on the column alone: each ribbon's height, rays and fade, and the ridge.
     let cols: Vec<([(f32, f32, f32); 3], f32)> = (0..sw).map(|x| {
-        let fx = x as f32 * 2.0;
+        let fx = x as f32 * step;
         let mut i = 0.0;
         let each = ribbons.map(|r| {
             let yc = r.0 * hf + r.1 * sinf(fx * r.2 + r.3) + r.1 * 0.35 * sinf(fx * r.2 * 2.7 + r.3 * 1.9);
@@ -45,7 +48,7 @@ pub fn wallpaper(w: usize, h: usize) -> Canvas {
         (each, hf * 0.84 + 26.0 * sinf(fx * 0.0055 + 1.0) + 13.0 * sinf(fx * 0.017 + 0.3) + 5.0 * sinf(fx * 0.06))
     }).collect();
     for y in 0..sh {
-        let fy = y as f32 * 2.0;
+        let fy = y as f32 * step;
         let t = fy / hf;
         let sky = mix(rgb(0x04, 0x07, 0x13), rgb(0x12, 0x1A, 0x38), t * t);
         let rock = mix(rgb(0x05, 0x08, 0x12), rgb(0x02, 0x03, 0x08), t);
@@ -69,7 +72,7 @@ pub fn wallpaper(w: usize, h: usize) -> Canvas {
             small.px[y * sw + x] = c;
         }
     }
-    upscale2(&small, w, h)
+    upscale2(&small, w, h).with_scale(s)
 }
 
 /// Bilinear 2x upscale of a half-resolution render.
@@ -93,10 +96,12 @@ fn upscale2(small: &Canvas, w: usize, h: usize) -> Canvas {
 fn smooth(e0: f32, e1: f32, x: f32) -> f32 { let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) }
 
 /// "Bloom": a pale sky with layered silk ribbons in blue, violet and cyan.
-pub fn bloom(w: usize, h: usize) -> Canvas {
+pub fn bloom(w: usize, h: usize, s: Scale) -> Canvas {
     let (sw, sh) = (w / 2 + 1, h / 2 + 1);
+    // Every second pixel is worked out; that is so many points.
+    let step = 2.0 / s.times();
     let mut small = Canvas::new(sw, sh, 0);
-    let (wf, hf) = (w as f32, h as f32);
+    let (wf, hf) = (w as f32 / s.times(), h as f32 / s.times());
     // (centre y, amplitude, frequency, phase, half thickness, deep, light)
     let ribbons: [(f32, f32, f32, f32, f32, Color, Color); 4] = [
         (0.78, 0.10, 0.0036, 0.4, 0.150, rgb(0x1E, 0x3A, 0xBA), rgb(0x7D, 0xB4, 0xFF)),
@@ -106,13 +111,13 @@ pub fn bloom(w: usize, h: usize) -> Canvas {
     ];
     // What depends on the column alone: each ribbon's centre and half thickness.
     let cols: Vec<[(f32, f32); 4]> = (0..sw).map(|x| {
-        let fx = x as f32 * 2.0;
+        let fx = x as f32 * step;
         ribbons.map(|r| ((r.0 + r.1 * sinf(fx * r.2 + r.3) + r.1 * 0.4 * sinf(fx * r.2 * 2.3 + r.3 * 1.7)) * hf,
             r.4 * hf * (0.75 + 0.25 * sinf(fx * r.2 * 1.3 + r.3 * 2.0))))
     }).collect();
     for y in 0..sh {
         for (x, each) in cols.iter().enumerate() {
-            let (fx, fy) = (x as f32 * 2.0, y as f32 * 2.0);
+            let (fx, fy) = (x as f32 * step, y as f32 * step);
             let (u, v) = (fx / wf, fy / hf);
             let glow = expf(-(((u - 0.28) * (u - 0.28)) * 5.0 + ((v - 0.18) * (v - 0.18)) * 9.0));
             let mut c = mix(rgb(0xB9, 0xD6, 0xFF), rgb(0xEA, 0xF3, 0xFF), v * 0.4 + glow * 0.6);
@@ -130,31 +135,33 @@ pub fn bloom(w: usize, h: usize) -> Canvas {
             small.px[y * sw + x] = c;
         }
     }
-    upscale2(&small, w, h)
+    upscale2(&small, w, h).with_scale(s)
 }
 
 /// "Dusk": a warm gradient sky, a low sun and three ridges fading into haze.
-pub fn dusk(w: usize, h: usize) -> Canvas {
+pub fn dusk(w: usize, h: usize, s: Scale) -> Canvas {
     let (sw, sh) = (w / 2 + 1, h / 2 + 1);
+    // Every second pixel is worked out; that is so many points.
+    let step = 2.0 / s.times();
     let mut small = Canvas::new(sw, sh, 0);
-    let (wf, hf) = (w as f32, h as f32);
+    let (wf, hf) = (w as f32 / s.times(), h as f32 / s.times());
     let stops = [(0.00, rgb(0x1B, 0x14, 0x4F)), (0.32, rgb(0x6A, 0x2C, 0x91)), (0.52, rgb(0xD0, 0x3F, 0x84)),
                  (0.68, rgb(0xFF, 0x7A, 0x59)), (0.80, rgb(0xFF, 0xC2, 0x6B))];
     // The heights of the three ridges, column by column.
     let ridges = [(0.80f32, 0.030f32, 0.0042f32, 0.5f32), (0.87, 0.040, 0.0030, 2.4), (0.94, 0.030, 0.0050, 4.2)];
     let cols: Vec<[f32; 3]> = (0..sw).map(|x| {
-        let fx = x as f32 * 2.0;
+        let fx = x as f32 * step;
         ridges.map(|(base, amp, fq, ph)| (base + amp * sinf(fx * fq + ph) + amp * 0.5 * sinf(fx * fq * 2.7 + ph * 1.3)) * hf)
     }).collect();
     for y in 0..sh {
-        let fy = y as f32 * 2.0;
+        let fy = y as f32 * step;
         let v = fy / hf;
         let mut sky = stops[stops.len() - 1].1;
         for k in 1..stops.len() {
             if v <= stops[k].0 { sky = mix(stops[k - 1].1, stops[k].1, smooth(stops[k - 1].0, stops[k].0, v)); break; }
         }
         for (x, each) in cols.iter().enumerate() {
-            let u = x as f32 * 2.0 / wf;
+            let u = x as f32 * step / wf;
             let mut c = sky;
             let hash = (x as u32).wrapping_mul(73_856_093) ^ (y as u32).wrapping_mul(19_349_663);
             if hash % 1171 == 0 && v < 0.4 { c = screen(c, WHITE, 0.25 + (hash % 5) as f32 * 0.08); }
@@ -174,16 +181,17 @@ pub fn dusk(w: usize, h: usize) -> Canvas {
             small.px[y * sw + x] = c;
         }
     }
-    upscale2(&small, w, h)
+    upscale2(&small, w, h).with_scale(s)
 }
 
 /// `src` made to cover `w` x `h` pixels: its middle, in its own proportions.
-pub fn fit(src: &Canvas, w: usize, h: usize) -> Canvas {
-    let mut out = Canvas::new(w, h, 0);
-    if src.w == 0 || src.h == 0 || w == 0 || h == 0 { return out; }
+pub fn fit(src: &Canvas, w: usize, h: usize, s: Scale) -> Canvas {
+    let mut out = Canvas::of_pixels(w, h, s, 0);
+    let (sw, sh) = (src.pw, src.ph);
+    if sw == 0 || sh == 0 || w == 0 || h == 0 { return out; }
     // The part with the new shape, and where its pixels are in 256ths of one, from the middle of the first.
-    let (pw, ph) = if src.w * h > src.h * w { ((src.h * w / h).clamp(1, src.w), src.h) } else { (src.w, (src.w * h / w).clamp(1, src.h)) };
-    let (x0, y0) = ((src.w - pw) / 2, (src.h - ph) / 2);
+    let (pw, ph) = if sw * h > sh * w { ((sh * w / h).clamp(1, sw), sh) } else { (sw, (sw * h / w).clamp(1, sh)) };
+    let (x0, y0) = ((sw - pw) / 2, (sh - ph) / 2);
     let place = |i: usize, n: usize, of: usize| ((2 * i + 1) * of * 128 / n).saturating_sub(128).min((of - 1) * 256);
     for y in 0..h {
         let v = place(y, h, ph);
@@ -191,7 +199,7 @@ pub fn fit(src: &Canvas, w: usize, h: usize) -> Canvas {
         for x in 0..w {
             let u = place(x, w, pw);
             let (c0, c1, fx) = (x0 + (u >> 8), x0 + ((u >> 8) + 1).min(pw - 1), (u & 255) as u32);
-            let (a, b, c, d) = (src.px[r0 * src.w + c0], src.px[r0 * src.w + c1], src.px[r1 * src.w + c0], src.px[r1 * src.w + c1]);
+            let (a, b, c, d) = (src.px[r0 * sw + c0], src.px[r0 * sw + c1], src.px[r1 * sw + c0], src.px[r1 * sw + c1]);
             out.px[y * w + x] = [16u32, 8, 0].iter().fold(0, |p, &s| {
                 let k = |v: u32| v >> s & 255;
                 p | (((k(a) * (256 - fx) + k(b) * fx) * (256 - fy) + (k(c) * (256 - fx) + k(d) * fx) * fy + (1 << 15)) >> 16) << s
@@ -201,16 +209,17 @@ pub fn fit(src: &Canvas, w: usize, h: usize) -> Canvas {
     out
 }
 
-/// Area-averaged thumbnail of a wallpaper.
+/// Area-averaged thumbnail of a wallpaper, `tw` x `th` points large with the wallpaper's scale.
 pub fn thumbnail(src: &Canvas, tw: usize, th: usize) -> Canvas {
-    let mut out = Canvas::new(tw, th, 0);
+    let mut out = Canvas::of_points(tw, th, src.scale(), 0);
+    let (tw, th) = (out.pw, out.ph);
     for y in 0..th {
         for x in 0..tw {
-            let (x0, y0) = (x * src.w / tw, y * src.h / th);
-            let (x1, y1) = (((x + 1) * src.w / tw).max(x0 + 1).min(src.w), ((y + 1) * src.h / th).max(y0 + 1).min(src.h));
+            let (x0, y0) = (x * src.pw / tw, y * src.ph / th);
+            let (x1, y1) = (((x + 1) * src.pw / tw).max(x0 + 1).min(src.pw), ((y + 1) * src.ph / th).max(y0 + 1).min(src.ph));
             let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
             for sy in (y0..y1).step_by(2) { for sx in (x0..x1).step_by(2) {
-                let c = src.px[sy * src.w + sx];
+                let c = src.px[sy * src.pw + sx];
                 r += (c >> 16) & 255; g += (c >> 8) & 255; b += c & 255; n += 1;
             } }
             let n = n.max(1);
@@ -236,9 +245,10 @@ pub fn wash(cv: &mut Canvas, hue: Color, dark: bool) {
 /// Accent colour sampled from the wallpaper (saturation-weighted).
 pub fn accent_from(wall: &Canvas) -> Color {
     let (mut r, mut g, mut b, mut wsum) = (0f32, 0f32, 0f32, 0f32);
+    let at = |v: usize| wall.scale().first(v as i32) as usize;
     for y in (0..wall.h).step_by(6) {
         for x in (0..wall.w).step_by(6) {
-            let c = wall.px[y * wall.w + x];
+            let c = wall.px[at(y) * wall.pw + at(x)];
             let (cr, cg, cb) = (((c >> 16) & 255) as f32, ((c >> 8) & 255) as f32, (c & 255) as f32);
             let mx = cr.max(cg).max(cb);
             let mn = cr.min(cg).min(cb);
@@ -391,7 +401,7 @@ mod bar_tests {
         for (w, h) in [(1280, 800), (1024, 768), (801, 601), (64, 40)] {
             for kind in 0..3 {
                 let plain = match kind { 1 => plain::bloom(w, h), 2 => plain::dusk(w, h), _ => plain::wallpaper(w, h) };
-                assert!(wallpaper_kind(kind, w, h).px == plain.px, "wallpaper {} at {}x{}", kind, w, h);
+                assert!(wallpaper_kind(kind, w, h, Scale::ONE).px == plain.px, "wallpaper {} at {}x{}", kind, w, h);
             }
         }
     }
@@ -655,11 +665,11 @@ pub fn find_row_y(w: f32, i: usize) -> f32 { find_rect(w, 1).1 + 130.0 + i as f3
 pub struct FindView<'a> { pub query: &'a str, pub sel: usize, pub hits: &'a [Found], pub user: &'a str, pub admin: bool, pub accent: Color }
 
 /// `backdrop` is the pre-blurred region covering the largest panel.
-pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &(Vec<u32>, usize, usize, usize), w: f32) {
+pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &Blurred, w: f32) {
     let (px, py, pw, ph) = find_rect(w, v.hits.len());
     let acc = v.accent;
     cv.shadow(px, py + 18.0, pw, ph, 22.0, 40.0, BLACK, 0.55);
-    cv.glass_pre(px, py, pw, ph, 22.0, &backdrop.0, backdrop.1, backdrop.2, backdrop.3, GLASS_TINT, 0.80);
+    cv.glass_pre(px, py, pw, ph, 22.0, backdrop, GLASS_TINT, 0.80);
     cv.stroke_rrect(px, py, pw, ph, 22.0, 1.0, WHITE, 0.14);
 
     icons::magnifier(cv, px + 30.0, py + 30.0, 22.0, ON_GLASS, 1.0);
@@ -764,7 +774,7 @@ pub fn tilde(path: &str, user: &str) -> String {
 
 // ---------------------------------------------------------------- cursor
 
-/// Premultiplied sprite with an alpha map.
+/// Premultiplied sprite with an alpha map; all in pixels.
 pub struct Sprite { pub w: usize, pub h: usize, pub px: Vec<u32>, pub alpha: Vec<u8>, pub hot: (i32, i32) }
 
 fn sd_tri(px: f32, py: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
@@ -786,10 +796,10 @@ fn sd_tri(px: f32, py: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 
 
 /// Aurora's pointer: a soft, rounded dart with a teal core line. Rendered
 /// once against black and white to recover exact coverage (alpha matting).
-pub fn cursor_sprite(accent: Color) -> Sprite {
+pub fn cursor_sprite(accent: Color, s: Scale) -> Sprite {
     let (w, h) = (26usize, 28usize);
     let draw = |bg: Color| {
-        let mut cv = Canvas::new(w, h, bg);
+        let mut cv = Canvas::of_points(w, h, s, bg);
         let (a, b, c) = ((4.0, 3.0), (6.5, 22.5), (19.0, 15.0));
         // shadow
         cv.shape((0.0, 0.0, w as f32, h as f32), |x, y| sd_tri(x, y - 1.5, a, b, c) - 2.5, |_, _| BLACK, 0.28);
@@ -800,6 +810,7 @@ pub fn cursor_sprite(accent: Color) -> Sprite {
         cv
     };
     let (k, wt) = (draw(BLACK), draw(WHITE));
+    let (w, h) = (k.pw, k.ph);
     let mut px = vec![0u32; w * h];
     let mut alpha = vec![0u8; w * h];
     for i in 0..w * h {
@@ -808,5 +819,5 @@ pub fn cursor_sprite(accent: Color) -> Sprite {
         alpha[i] = (255 - (g1 - g0)).clamp(0, 255) as u8;
         px[i] = k.px[i];
     }
-    Sprite { w, h, px, alpha, hot: (4, 3) }
+    Sprite { w, h, px, alpha, hot: (s.near(4), s.near(3)) }
 }

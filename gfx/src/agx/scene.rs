@@ -105,7 +105,7 @@ impl Scene {
 
     /// Draws the layers on a screen, inside its clip.
     pub fn draw(&self, queue: &mut SoftwareQueue, pool: &ImagePool, target: &mut Canvas) -> Result<(), SubmitError> {
-        let (l, t, r, b) = target.clip();
+        let (l, t, r, b) = target.pixel_clip();
         match self.pass(pool, Region::new(l as u32, t as u32, r as u32, b as u32)) {
             Ok(Some(p)) => queue.submit_screen_pass(&p, pool, target).map(|_| ()),
             Ok(None) => Ok(()),
@@ -182,7 +182,7 @@ impl Change<'_> {
 /// One pixel for one and over the same things it looks as the compositor draws the two.
 pub fn image_of(pool: &mut ImagePool, win: &WinLayer) -> Result<ImageHandle, Error> {
     let m = margin(win);
-    let (w, h) = (win.body.w + 2 * m, win.body.h + 2 * m);
+    let (w, h) = (win.body.pw + 2 * m, win.body.ph + 2 * m);
     if m > 0 && (win.shadow_w != w || win.shadow.len() < w * h) || win.mask.len() != win.body.px.len() { return Err(Error::Place); }
     let mut row = Vec::new();
     row.try_reserve_exact(w * 4).map_err(|_| Error::Allocation)?;
@@ -193,7 +193,7 @@ pub fn image_of(pool: &mut ImagePool, win: &WinLayer) -> Result<ImageHandle, Err
             row.clear();
             row.extend((0..w).flat_map(|x| {
                 let s = if m > 0 { u32::from(win.shadow[y * w + x]) } else { 0 };
-                let at = (x >= m && x < m + win.body.w && y >= m && y < m + win.body.h).then(|| (y - m) * win.body.w + x - m);
+                let at = (x >= m && x < m + win.body.pw && y >= m && y < m + win.body.ph).then(|| (y - m) * win.body.pw + x - m);
                 let c = at.map_or(0, |i| u32::from(win.mask[i]));
                 let [_, r, g, b] = at.map_or(0, |i| win.body.px[i]).to_be_bytes();
                 if c == 255 { return [r, g, b, 255]; }
@@ -329,7 +329,7 @@ mod tests {
             for _ in 0..30 { let (x, y, c) = (dice.between(0, bw as i32), dice.between(0, bh as i32), dice.roll(1 << 24) as u32); b.fill_rect(x, y, 40, 12, c, 1.0); }
             b
         }).collect();
-        let kept: Vec<(Vec<u8>, Vec<u8>)> = bodies.iter().enumerate().map(|(i, b)| (corner_mask(b.w, b.h), if i == 1 { Vec::new() } else { shadow_map(b.w, b.h, i == 2) })).collect();
+        let kept: Vec<(Vec<u8>, Vec<u8>)> = bodies.iter().enumerate().map(|(i, b)| (corner_mask(b.w, b.h, crate::scale::Scale::ONE), if i == 1 { Vec::new() } else { shadow_map(b.w, b.h, i == 2, crate::scale::Scale::ONE) })).collect();
         let places = [(40, 60), (250, 30), (-60, 330)];
         let m = 52usize;
         let layer = |i: usize| WinLayer { body: &bodies[i], mask: &kept[i].0, shadow: &kept[i].1, shadow_w: bodies[i].w + 2 * m, margin: m, hole: (m + 14, m + 14, m + bodies[i].w - 14, m + bodies[i].h - 14), x: places[i].0, y: places[i].1 };

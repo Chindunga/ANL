@@ -92,11 +92,11 @@ pub enum SubmitError { SerialExhausted, InvalidTarget, InvalidRenderArea, ImageT
     Colors }
 
 fn validate_target(target: &crate::Canvas) -> Result<(), SubmitError> {
-    let (l,t,r,b) = target.clip();
-    if target.w == 0 || target.h == 0 ||
-        target.w > i32::MAX as usize || target.h > i32::MAX as usize ||
-        target.w.checked_mul(target.h) != Some(target.px.len()) ||
-        l > r || t > b || r > target.w || b > target.h {
+    let (l,t,r,b) = target.pixel_clip();
+    if target.pw == 0 || target.ph == 0 ||
+        target.pw > i32::MAX as usize || target.ph > i32::MAX as usize ||
+        target.pw.checked_mul(target.ph) != Some(target.px.len()) ||
+        l > r || t > b || r > target.pw || b > target.ph {
         return Err(SubmitError::InvalidTarget);
     }
     Ok(())
@@ -173,7 +173,7 @@ impl SoftwareQueue {
 
 /// A canvas as an image is described.
 fn screen_desc(target: &crate::Canvas) -> ImageDesc {
-    ImageDesc::new(target.w as u32, target.h as u32, Format::Rgba8).with(colors::ColorInfo::SRGB_OPAQUE)
+    ImageDesc::new(target.pw as u32, target.ph as u32, Format::Rgba8).with(colors::ColorInfo::SRGB_OPAQUE)
 }
 
 fn check_screen(pass: &render::Pass, target: &crate::Canvas) -> Result<(), SubmitError> {
@@ -195,11 +195,11 @@ fn check_screen_pass(pass: &render::Pass, pool: &resources::ImagePool, target: &
 
 /// After those.
 fn draw_screen(pass: &render::Pass, pool: Option<&resources::ImagePool>, target: &mut crate::Canvas) {
-    let ((l, t, r, b), clip) = (pass.bounds(), target.clip());
+    let ((l, t, r, b), clip) = (pass.bounds(), target.pixel_clip());
     let (right, bottom) = (r.min(clip.2), b.min(clip.3));
-    target.set_clip(Some((l.max(clip.0).min(right), t.max(clip.1).min(bottom), right, bottom)));
+    target.set_pixel_clip((l.max(clip.0).min(right), t.max(clip.1).min(bottom), right, bottom));
     pass.commands().draw_screen(pool, target);
-    target.set_clip(Some(clip));
+    target.set_pixel_clip(clip);
 }
 
 /// Whether `area` is inside an image.
@@ -368,14 +368,14 @@ pub mod commands {
 
         /// The same with the images of `pool`, once `check_screen_pass` has looked at them; without one there are no texture draws.
         pub(super) fn draw_screen(&self, pool: Option<&ImagePool>, target: &mut Canvas) {
-            let all = (0, 0, target.w, target.h);
+            let all = (0, 0, target.pw, target.ph);
             for c in &self.commands {
                 let Some((l, t, r, b)) = c.within(all) else { continue };
                 let (color, how) = match c.draw {
                     Draw::Solid(Command::Clear(color) | Command::Rect { color, .. }, how) => (color, how),
                     Draw::Texture(Texture { image, src, dst: (x, y, w, h), options }) => {
                         let Some(Ok((source_desc, source))) = pool.map(|p| p.texture(image)) else { continue };
-                        let clip = target.clip();
+                        let clip = target.pixel_clip();
                         let (l, t, r, b) = (l.max(clip.0), t.max(clip.1), r.min(clip.2), b.min(clip.3));
                         if l >= r || t >= b { continue; }
                         let target_desc = super::screen_desc(target);
@@ -385,12 +385,12 @@ pub mod commands {
                     }
                 };
                 if how.space() == ColorSpace::Srgb && how.opacity() < 255 {
-                    let (cl, ct, cr, cb) = target.clip();
-                    let (l, r, w) = (l.max(cl), r.min(cr), target.w);
+                    let (cl, ct, cr, cb) = target.pixel_clip();
+                    let (l, r, w) = (l.max(cl), r.min(cr), target.pw);
                     if l < r { for y in t.max(ct)..b.min(cb) { target.px[y * w + l..y * w + r].iter_mut().for_each(|p| *p = render::over_in_light(*p, color, how.opacity())); } }
                     continue;
                 }
-                target.fill_rect(l as i32, t as i32, (r - l) as i32, (b - t) as i32, color, f32::from(how.opacity()) / 255.0);
+                target.fill_pixels(l as i32, t as i32, r as i32, b as i32, color, f32::from(how.opacity()) / 255.0);
             }
         }
     }

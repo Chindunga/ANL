@@ -29,8 +29,9 @@ use ipc::Ctl;
 
 /// The desktop account: owns no files.
 pub const DESKTOP_UID: u32 = 906;
-/// Pages `desktopd` may map: its heap, stack and buffers.
-const MAP_LIMIT_PAGES: u64 = 32768;
+/// Pages `desktopd` may map, for its heap, stack and buffers: a quarter of the memory, as every window's picture is there and
+/// a large screen's has 33 MB, but no less than 128 MiB and no more than 1 GiB. It takes only what it needs of that.
+fn map_limit_pages() -> u64 { (crate::paging::ram_frames().1 / 4096 / 4).clamp(32 << 10, 256 << 10) }
 const START_WAIT_MS: u64 = 5_000;
 /// How long `desktopd` may go without answering or asking anything during one command.
 const STALL_MS: u64 = 15_000;
@@ -103,7 +104,7 @@ impl Remote {
         let elf = crate::verified("desktopd", &img)?;
         let pid = proc::spawn_held("desktopd", elf, DESKTOP_UID, "desktop")?;
         proc::sandbox(pid, sysabi::ALLOW_CONSOLE | sysabi::ALLOW_MEMORY | sysabi::ALLOW_IPC, None);
-        proc::set_map_limit(pid, MAP_LIMIT_PAGES);
+        proc::set_map_limit(pid, map_limit_pages());
         // Input is answered on time: ahead of ordinary programs, never real-time.
         proc::set_prio(pid, sysabi::PRIO_HIGH);
         proc::mark_service(pid);
@@ -273,11 +274,11 @@ impl Remote {
     /// Keeps what the event loop looks at, and where the desktop's picture is now.
     fn note(&mut self, o: &Outcome, c: &Ctl, proposed: Option<(usize, usize)>, init: bool) -> bool {
         let (w, h) = (c.back_w as usize, c.back_h as usize);
-        let before = (self.back.w, self.back.h);
-        let Some(n) = ipc::back_pixels(c.back_w, c.back_h, before, proposed, init, MAP_LIMIT_PAGES * 4096 / 4) else { return false; };
+        let before = (self.back.pw, self.back.ph);
+        let Some(n) = ipc::back_pixels(c.back_w, c.back_h, before, proposed, init, map_limit_pages() * 4096 / 4) else { return false; };
         if !ipc::screen_point(o.cursor.0, o.cursor.1) || !ipc::screen_point(o.view.0, o.view.1) { return false; }
         if let Some((_, x, y, lw, lh)) = o.layer {
-            let Some(pixels) = ipc::layer_pixels(x, y, lw, lh, MAP_LIMIT_PAGES * 4096 / 4) else { return false; };
+            let Some(pixels) = ipc::layer_pixels(x, y, lw, lh, map_limit_pages() * 4096 / 4) else { return false; };
             if o.layer_addr % 4 != 0 || proc::user_span(o.layer_addr, 0, pixels as u64 * 4).is_none() { return false; }
         }
         if c.back_addr % 4 != 0 || proc::user_span(c.back_addr, 0, n as u64 * 4).is_none()
@@ -293,9 +294,7 @@ impl Remote {
             if self.back.px.try_reserve_exact(more).is_err() { return false; }
             self.back.px.resize(n, 0);
             self.back.px.fill(0);
-            self.back.w = w;
-            self.back.h = h;
-            self.back.set_clip(None);
+            self.back.sized(w, h);
             self.fresh = true;
         }
         self.cursor = o.cursor;
@@ -322,7 +321,7 @@ impl Remote {
     /// Copies rows `y0..y1`, columns `x0..x1` of the desktop's picture into the kernel's copy.
     fn pull(&mut self, x0: usize, y0: usize, x1: usize, y1: usize) -> bool {
         let Some(c) = read_ctl(self.pid, self.ctl) else { return false };
-        let (w, h) = (self.back.w, self.back.h);
+        let (w, h) = (self.back.pw, self.back.ph);
         if c.back_w as usize != w || c.back_h as usize != h || c.back_addr == 0 { return false; }
         let (x1, y1) = (x1.min(w), y1.min(h));
         if x0 >= x1 || y0 >= y1 { return true; }
@@ -384,7 +383,7 @@ impl Screen {
             Ok(r) => Screen::Remote(r, 0),
             Err(e) => {
                 serial::write_line(&format!("[warn] desktop: {}; the desktop runs in the kernel", e));
-                Screen::Local(Box::new(Desktop::new(w, h, fonts(), p, boot_log, clock)))
+                Screen::Local(Box::new(Desktop::on_screen_of(w, h, None, fonts(), p, boot_log, clock)))
             }
         }
     }
@@ -408,8 +407,8 @@ impl Screen {
         let clock = String::new();
         ANEW.store(true, Ordering::Relaxed);
         let mut next = if n <= RESTARTS {
-            match Remote::start(w, h, p, Vec::new(), clock.clone()) { Ok(nr) => Screen::Remote(nr, n), Err(_) => Screen::Local(Box::new(Desktop::new(w, h, fonts(), p, Vec::new(), clock))) }
-        } else { Screen::Local(Box::new(Desktop::new(w, h, fonts(), p, Vec::new(), clock))) };
+            match Remote::start(w, h, p, Vec::new(), clock.clone()) { Ok(nr) => Screen::Remote(nr, n), Err(_) => Screen::Local(Box::new(Desktop::on_screen_of(w, h, None, fonts(), p, Vec::new(), clock))) }
+        } else { Screen::Local(Box::new(Desktop::on_screen_of(w, h, None, fonts(), p, Vec::new(), clock))) };
         next.carry(cursor, zoom, p);
         next.lock(aurora_gfx::desktop::FAILED, p);
         *self = next;
@@ -419,7 +418,7 @@ impl Screen {
     fn go(&mut self, cmd: Cmd, p: &mut dyn Provider) -> Option<Outcome> { self.remote(cmd, p, &crate::fonts) }
 
     pub fn handle(&mut self, ev: Event, p: &mut dyn Provider) -> Redraw {
-        match self { Screen::Local(d) => { d.input_ms = now_ms(); d.handle(ev, p) } _ => self.go(Cmd::Event(ev), p).map_or(Redraw::None, |o| redraw_of(o.redraw)) }
+        match self { Screen::Local(d) => { d.input_ms = now_ms(); if let Event::Pointer { x, y } = ev { d.pointer_at_px(x, y, p) } else { d.handle(ev, p) } } _ => self.go(Cmd::Event(ev), p).map_or(Redraw::None, |o| redraw_of(o.redraw)) }
     }
     /// Time passes. `desktopd` is woken only when it asked to be (an animation frame, a toast going, the idle
     /// lock, a Task Manager sample), when `ask` (the session's pending prompts) changed, or after `FLOOR_MS`.
@@ -534,7 +533,7 @@ impl Screen {
                     }
                     // (A desktop that cannot say what changed names the whole picture.)
                     same = damage.is_empty() && !r.fresh;
-                    let (w, h) = (r.back.w, r.back.h);
+                    let (w, h) = (r.back.pw, r.back.ph);
                     let partial = !same && !r.fresh && damage.len() <= aurora_gfx::damage::MAX_RECTS;
                     if partial {
                         for (x0, y0, x1, y1) in damage {
@@ -555,11 +554,11 @@ impl Screen {
         match self {
             Screen::Local(d) => {
                 d.render();
-                let rects = d.take_damage().iter().map(|r| (r.x0 as usize, r.y0 as usize, r.x1 as usize, r.y1 as usize)).collect();
+                let rects = d.take_damage_px();
                 (d.back(), rects)
             }
             Screen::Remote(r, _) => {
-                if rects.is_empty() && !same { rects.push((0, 0, r.back.w, r.back.h)); }
+                if rects.is_empty() && !same { rects.push((0, 0, r.back.pw, r.back.ph)); }
                 (&r.back, rects)
             }
         }
@@ -605,7 +604,7 @@ impl Screen {
             // The kernel's own desktop needs the pixels here.
             let buf = pic.and_then(|pc| pc.read().ok().map(|px| (px, pc.w, pc.h)));
             let t = MediaTick { frame: buf.as_ref().map(|(px, w, h)| (px.as_slice(), *w, *h)), ..t };
-            return d.media_tick(t);
+            return d.media_tick_px(t);
         }
         let frame = match (pic, &mut *self) {
             (Some(pc), Screen::Remote(r, _)) => r.give_picture(pc, p).then_some((pc.w as u32, pc.h as u32)),
@@ -629,7 +628,7 @@ impl Screen {
     pub fn status(&self) -> String { match self { Screen::Local(d) => d.status(), Screen::Remote(r, _) => r.status.clone() } }
     pub fn last_input(&self) -> u64 { match self { Screen::Local(d) => d.last_input(), Screen::Remote(r, _) => r.last_input } }
     pub fn locked(&self) -> bool { match self { Screen::Local(d) => d.locked.is_some(), Screen::Remote(r, _) => r.locked } }
-    pub fn cursor(&self) -> (i32, i32) { match self { Screen::Local(d) => d.cursor, Screen::Remote(r, _) => r.cursor } }
+    pub fn cursor(&self) -> (i32, i32) { match self { Screen::Local(d) => d.cursor_px(), Screen::Remote(r, _) => r.cursor } }
     /// Tells `desktopd` whether the display driver composes GPU layers (it lifts dragged windows onto one).
     pub fn set_layers(&mut self, on: bool, p: &mut dyn Provider) {
         if let Screen::Remote(..) = self { self.go(Cmd::GpuLayers(on), p); }

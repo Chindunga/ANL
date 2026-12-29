@@ -30,9 +30,9 @@ struct Pace { seen: u64, px: u64, ms: u64 }
 struct Run {
     way: Way,
     app: App,
-    /// The window's place, and the point of the shelf it goes to or comes from.
+    /// The window's place, and the point of the shelf it goes to or comes from with how large an icon is there (in pixels).
     r: Rect,
-    shelf: (f32, f32),
+    shelf: (f32, f32, f32),
     /// The picture with its layer, its edge around the window, and which drawing of the window it shows.
     shown: Option<(ImageHandle, LayerId, i32)>,
     gen: u32,
@@ -59,8 +59,9 @@ impl Motion {
 /// Slower towards the end.
 fn eased(p: f32) -> f32 { let q = 1.0 - p.clamp(0.0, 1.0); 1.0 - q * q * q }
 
-/// Where the picture of a window at `r` with `m` pixels around it is after the part `p` of its way, and how much it covers.
-fn at(way: Way, r: Rect, m: f32, shelf: (f32, f32), p: f32) -> ((i32, i32, i32, i32), u8) {
+/// Where the picture of a window at `r` with `m` pixels around it is after the part `p` of its way, and how much it covers. All of
+/// it in pixels.
+fn at(way: Way, r: Rect, m: f32, shelf: (f32, f32, f32), p: f32) -> ((i32, i32, i32, i32), u8) {
     let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
     // How far it is from its own place: 0 there, 1 at the other end.
     let far = if way.comes() { 1.0 - eased(p) } else { let p = p.clamp(0.0, 1.0); p * p };
@@ -68,7 +69,7 @@ fn at(way: Way, r: Rect, m: f32, shelf: (f32, f32), p: f32) -> ((i32, i32, i32, 
         Way::Open => (1.0 - 0.08 * far, cx, cy, 1.0 - far),
         Way::Close => (1.0 - 0.05 * far, cx, cy, 1.0 - far),
         Way::Down | Way::Up => {
-            let small = (SHELF_ICON / r.w.max(r.h).max(1.0)).min(1.0);
+            let small = (shelf.2 / r.w.max(r.h).max(1.0)).min(1.0);
             (1.0 - (1.0 - small) * far, cx + (shelf.0 - cx) * far, cy + (shelf.1 - cy) * far, ((1.0 - far) * 1.6).min(1.0))
         }
     };
@@ -77,12 +78,20 @@ fn at(way: Way, r: Rect, m: f32, shelf: (f32, f32), p: f32) -> ((i32, i32, i32, 
     ((px(x - w * 0.5), px(y - h * 0.5), px(w).max(1), px(h).max(1)), px(shows * 255.0).clamp(0, 255) as u8)
 }
 
+/// The points that these pixels are in.
+fn in_points(s: Scale, r: Region) -> Region {
+    let from = |v: u32| s.point(v as i32) as u32;
+    let to = |v: u32| s.point_after(v as i32) as u32;
+    Region::new(from(r.x0), from(r.y0), to(r.x1), to(r.y1))
+}
+
 /// A window as the compositor takes it, once it has been drawn.
 pub(super) fn layer_of(win: &Win) -> Option<WinLayer<'_>> {
-    let (bw, bh, r) = (win.r.w as usize, win.r.h as usize, WIN_R as usize);
+    let body = win.body.as_ref()?;
+    let (m, r) = (shadow_margin(body.scale()), body.scale().after(WIN_R as i32) as usize);
     Some(WinLayer {
-        body: win.body.as_ref()?, mask: &win.mask, shadow: &win.shadow, shadow_w: bw + 2 * SH_M,
-        margin: SH_M, hole: (SH_M + r, SH_M + r, SH_M + bw - r, SH_M + bh - r), x: win.r.x as i32, y: win.r.y as i32,
+        body, mask: &win.mask, shadow: &win.shadow, shadow_w: body.pw + 2 * m,
+        margin: m, hole: (m + r, m + r, m + body.pw - r, m + body.ph - r), x: win.r.x as i32, y: win.r.y as i32,
     })
 }
 
@@ -110,8 +119,9 @@ impl Desktop {
         let x = items.iter().find(|it| Some(it.0) == of).map_or((self.w as f32 - sw) * 0.5 + sw * 0.5, |it| it.1);
         let x = if self.locale.rtl { self.w as f32 - x } else { x };
         // (Its size may be another one than last time.)
-        self.motion.scene = scene::Scene::new(self.w as u32, self.h as u32);
-        let mut run = Run { way, app, r, shelf: (x, sy + SHELF_H * 0.5), shown: None, gen, since: 0, frames: 0 };
+        self.motion.scene = scene::Scene::new(self.screen.0 as u32, self.screen.1 as u32);
+        let k = self.scale.times();
+        let mut run = Run { way, app, r, shelf: (x * k, (sy + SHELF_H * 0.5) * k, SHELF_ICON * k), shown: None, gen, since: 0, frames: 0 };
         if !way.comes() {
             let Some(shown) = self.picture_of(i, None) else { return };
             run.shown = Some(shown);
@@ -128,10 +138,10 @@ impl Desktop {
             c.commit(pool).ok()?;
             let _ = pool.destroy(image);
         }
-        let win = layer_of(&self.wins[i])?;
+        let (win, s) = (layer_of(&self.wins[i])?, self.scale);
         let m = scene::margin(&win) as i32;
         let image = scene::image_of(pool, &win).ok()?;
-        let layer = Layer { opacity: 0, ..Layer::new(pool, image, win.x - m, win.y - m).ok()? };
+        let layer = Layer { opacity: 0, ..Layer::new(pool, image, s.first(win.x) - m, s.first(win.y) - m).ok()? };
         let mut c = scene.change().ok()?;
         let id = c.add(layer).ok()?;
         c.commit(pool).ok()?;
@@ -159,17 +169,18 @@ impl Desktop {
                 self.motion.run.as_mut().unwrap().shown = shown;
             }
         }
+        let s = self.scale;
         let Motion { pool, scene, run: Some(run), .. } = &mut self.motion else { return };
         let Some((_, id, m)) = run.shown else { return };
         run.frames += 1;
-        let (place, opacity) = at(way, r, m as f32, run.shelf, p);
+        let (place, opacity) = at(way, Rect::new(s.first(r.x as i32) as f32, s.first(r.y as i32) as f32, s.px(r.w as usize) as f32, s.px(r.h as usize) as f32), m as f32, run.shelf, p);
         let moved = scene.change().is_ok_and(|mut c| {
             let Ok(l) = c.layer(id) else { return false };
             (l.place, l.opacity) = (place, opacity);
             c.commit(pool).is_ok()
         });
         if !moved { return self.settle_motion_now(); }
-        for r in scene.take_damage() { self.comp.recompose(r); }
+        for r in scene.take_damage() { self.comp.recompose(in_points(s, r)); }
     }
 
     /// The end of a movement: the window is where it belongs, or gone.
@@ -180,7 +191,7 @@ impl Desktop {
             if let Ok(mut c) = scene.change() { if c.remove(id).is_ok() { let _ = c.commit(pool); } }
             let _ = pool.destroy(image);
         }
-        for r in scene.take_damage() { self.comp.recompose(r); }
+        for r in scene.take_damage() { self.comp.recompose(in_points(self.scale, r)); }
         if run.way.comes() { if let Some(i) = self.idx(run.app) { self.dirty_region(self.win_extent(i)); } }
         self.trace.push(format!("wm: {} {} in {} step(s)", run.app.name(), run.way.word(), run.frames));
     }
@@ -230,7 +241,7 @@ mod tests {
 
     #[test]
     fn ways_begin_and_end_where_they_should() {
-        let (r, m, shelf) = (Rect::new(100.0, 80.0, 600.0, 400.0), 52.0, (640.0, 760.0));
+        let (r, m, shelf) = (Rect::new(100.0, 80.0, 600.0, 400.0), 52.0, (640.0, 760.0, SHELF_ICON));
         let own = (48, 28, 704, 504);
         for way in [Way::Open, Way::Up] {
             assert_eq!(at(way, r, m, shelf, 1.0), (own, 255));

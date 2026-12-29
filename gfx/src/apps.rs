@@ -1,6 +1,6 @@
 //! Window bodies for the built-in apps. Each renders into its own cached
 //! surface at the origin; the window manager composites the surfaces.
-use crate::canvas::{mix, rgb, sd_rrect, Canvas, Color};
+use crate::canvas::{mix, rgb, Canvas, Color};
 use crate::chrome::controls;
 use crate::desktop::Rect;
 use crate::icons;
@@ -943,11 +943,15 @@ pub fn client(cv: &mut Canvas, f: &mut Fonts, title: &str, px: &[u32], w: usize,
     f.draw(cv, Face::Semibold, T_TITLE, 52.0, hy + 5.5, title, pal.ink, 1.0, 0.0);
     controls(cv, cw - 8.0, hy, pal.dark);
     let top = TITLE_H as usize;
-    let cols = w.min(cv.w);
-    for y in 0..h.min(cv.h.saturating_sub(top)) {
-        let d = (top + y) * cv.w;
-        cv.px[d..d + cols].copy_from_slice(&px[y * w..y * w + cols]);
-    }
+    let s = cv.scale();
+    let top = s.px(top);
+    if s == crate::scale::Scale::ONE {
+        let cols = w.min(cv.pw);
+        for y in 0..h.min(cv.ph.saturating_sub(top)) {
+            let d = (top + y) * cv.pw;
+            cv.px[d..d + cols].copy_from_slice(&px[y * w..y * w + cols]);
+        }
+    } else { cv.stretch(px, (w, h), (0, top, s.px(w), s.px(h)), None); }
     cv.stroke_rrect(0.0, 0.0, cw, ch, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
 }
 
@@ -1148,41 +1152,14 @@ pub fn player_picture(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Colo
         f.draw_centered(cv, Face::Semibold, T_SECTION, sx + sw * 0.5, sy + sh * 0.5 - 4.0, tr("Cannot play this file"), ON_GLASS, 1.0);
         f.draw_centered(cv, Face::Regular, T_BODY, sx + sw * 0.5, sy + sh * 0.5 + 20.0, &told(e), ON_GLASS_DIM, 1.0);
     } else if s.fw > 0 && s.fh > 0 && s.frame.len() >= s.fw * s.fh {
-        // Fit the picture inside the stage, keeping its shape. Bilinear in
-        // 8-bit fixed point with per-column tables: this runs every frame.
-        let scale = (sw / s.fw as f32).min(sh / s.fh as f32);
+        // Fit the picture inside the stage, keeping its shape.
+        let k = cv.scale().times();
+        let (px, py, pw, ph) = (sx * k, sy * k, sw * k, sh * k);
+        let scale = (pw / s.fw as f32).min(ph / s.fh as f32);
         let (dw, dh) = ((s.fw as f32 * scale) as usize, (s.fh as f32 * scale) as usize);
-        let (dx, dy) = ((sx + (sw - dw as f32) * 0.5) as usize, (sy + (sh - dh as f32) * 0.5) as usize);
-        if dw < sw as usize - 1 || dh < sh as usize - 1 { cv.fill_rrect(sx, sy, sw, sh, 12.0, BLACK, 1.0); }
-        let inv = 1.0 / scale;
-        let tab = |i: usize, n: usize| -> (usize, usize, u32) {
-            let v = ((i as f32 + 0.5) * inv - 0.5).clamp(0.0, (n - 1) as f32);
-            let i0 = v as usize;
-            (i0, (i0 + 1).min(n - 1), ((v - i0 as f32) * 256.0) as u32)
-        };
-        let cols: Vec<(usize, usize, u32)> = (0..dw).map(|x| tab(x, s.fw)).collect();
-        let lerp = |a: u32, b: u32, t: u32| -> u32 {
-            let rb = ((a & 0xFF00FF) * (256 - t) + (b & 0xFF00FF) * t) >> 8 & 0xFF00FF;
-            let g = ((a & 0x00FF00) * (256 - t) + (b & 0x00FF00) * t) >> 8 & 0x00FF00;
-            rb | g
-        };
-        let (cx0, cx1) = (sx + 12.0, sx + sw - 12.0);
-        let (cy0, cy1) = (sy + 12.0, sy + sh - 12.0);
-        for y in 0..dh {
-            let (y0, y1, ty) = tab(y, s.fh);
-            let (r0, r1) = (&s.frame[y0 * s.fw..y0 * s.fw + s.fw], &s.frame[y1 * s.fw..y1 * s.fw + s.fw]);
-            let py = (dy + y) as f32 + 0.5;
-            let edge = py < cy0 || py > cy1;
-            let row = (dy + y) * cv.w;
-            for (x, &(x0, x1, tx)) in cols.iter().enumerate() {
-                if dx + x >= cv.w { break; }
-                if edge {
-                    let px = (dx + x) as f32 + 0.5;
-                    if (px < cx0 || px > cx1) && sd_rrect(px, py, sx, sy, sw, sh, 12.0) > 0.0 { continue; }
-                }
-                cv.px[row + dx + x] = lerp(lerp(r0[x0], r0[x1], tx), lerp(r1[x0], r1[x1], tx), ty);
-            }
-        }
+        let (dx, dy) = ((px + (pw - dw as f32) * 0.5) as usize, (py + (ph - dh as f32) * 0.5) as usize);
+        if dw < pw as usize - 1 || dh < ph as usize - 1 { cv.fill_rrect(sx, sy, sw, sh, 12.0, BLACK, 1.0); }
+        cv.stretch(&s.frame, (s.fw, s.fh), (dx, dy, dw, dh), Some(((px, py, pw, ph), 12.0 * k)));
     } else {
         cv.fill_rrect(sx, sy, sw, sh, 12.0, BLACK, 1.0);
         // Audio only: a level meter that scrolls with the sound.

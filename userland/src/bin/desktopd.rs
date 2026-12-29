@@ -41,10 +41,9 @@ fn fonts() -> Fonts {
 }
 
 #[global_allocator]
-static ALLOC: UserHeap = UserHeap::empty();
-/// Heap and stack: mapped up front, filled in as they are touched. The desktop's pictures (screen, the layer
-/// under the pointer, each window's body and shadow) are the bulk of it.
-const HEAP_BYTES: usize = 104 << 20;
+/// It grows with what is on the screen, up to what the kernel lets the desktop map: the desktop's pictures (screen, the layer
+/// under the pointer, each window's body and shadow) are the bulk of it. What closed windows had is given back.
+static ALLOC: GrowHeap = GrowHeap::new(8 << 20, usize::MAX);
 const STACK_BYTES: usize = 1 << 20;
 /// How long a session call may wait for the kernel before the desktop gives up on it.
 const CALL_WAIT_MS: u64 = 120_000;
@@ -98,8 +97,6 @@ impl Link for Kernel {
 fn main() -> i32 {
     // Nothing but the console, memory and messages from here on; anything else ends the process.
     let _ = restrict(s::ALLOW_CONSOLE | s::ALLOW_MEMORY | s::ALLOW_IPC, true);
-    let heap = map(HEAP_BYTES, false);
-    unsafe { ALLOC.init(heap, HEAP_BYTES) };
     let stack = map(STACK_BYTES, false) as u64;
     let top = (stack + STACK_BYTES as u64) & !15;
     unsafe { core::arch::asm!("mov rsp, {0}", "call {1}", "ud2", in(reg) top, in(reg) run as extern "C" fn() -> !, options(noreturn)) }
@@ -188,8 +185,8 @@ extern "C" fn run() -> ! {
         // The picture to copy from moves when the desktop is made or the screen size changes.
         if let Some(d) = desk.as_ref() {
             put!(back_addr, d.back().px.as_ptr() as u64);
-            put!(back_w, d.back().w as u32);
-            put!(back_h, d.back().h as u32);
+            put!(back_w, d.back().pw as u32);
+            put!(back_h, d.back().ph as u32);
         }
         let took = uptime_ms() - t0;
         if let (Some(&12), Some(d)) = (bytes.first(), desk.as_mut()) { d.paced(took); }
