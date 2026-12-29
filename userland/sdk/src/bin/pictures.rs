@@ -204,6 +204,8 @@ impl Viewer {
 
     /// Reads what the view needs, unless it is there.
     fn read(&mut self, ui: &mut Ui) {
+        let dense = ui.scale();
+        if let Some(v) = &mut self.view { v.dense = dense; }
         if let (Some(v), Some(k)) = (&self.view, &self.kept) { if v.does(k, self.room) { self.job = None; return; } }
         // The one before goes first: there is not room for both.
         self.job = None;
@@ -213,7 +215,7 @@ impl Viewer {
         let (room, view) = (self.room, self.view);
         let mut now = None;
         let r = Job::new(FromFile(file), p.bg & 0xFF_FFFF, |i| {
-            let v = view.unwrap_or_else(|| View::new(i));
+            let v = view.unwrap_or_else(|| View::new(i).on(dense));
             let (part, want) = v.read(room);
             now = Some((v, part));
             want
@@ -271,7 +273,7 @@ impl Viewer {
         }
         match (&self.view, &self.kept) {
             // While it is read, what was there before stays.
-            (Some(v), Some(k)) if v.does(k, self.room) => { let (w, h, px) = v.draw(k, self.room); ui.set_image(PICTURE, w, h, px); }
+            (Some(v), Some(k)) if v.does(k, self.room) => { let (w, h, px) = v.draw(k, self.room); ui.fine_image(PICTURE, w, h, px); }
             (Some(_), _) => {}
             _ => ui.set_image(PICTURE, 0, 0, Vec::new()),
         }

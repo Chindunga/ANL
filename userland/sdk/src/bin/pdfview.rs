@@ -75,9 +75,9 @@ const BACK: usize = 7;
 
 const OPENED: u32 = 1;
 /// What an arrow key and a step of the wheel move, in pixels.
-const STEP: i64 = 60;
+const STEP: i32 = 60;
 /// What of the page before stays to be seen when a whole window is moved.
-const KEEP: i64 = 48;
+const KEEP: i32 = 48;
 /// How long a picture may take that the window waits for, instead of showing the empty page first.
 const WAIT_MS: u64 = 30;
 /// How long after the file changed it is read again: such changes seldom come alone.
@@ -200,8 +200,7 @@ impl Viewer {
         for (ids, on) in [(&[FIND, COUNT, FIND_BEFORE, FIND_NEXT, FIND_DONE][..], self.find), (&[ASK, PASSWORD, UNLOCK], self.locked), (&[CONTENTS], self.list), (&[WORDS], self.text), (&[PAGE], !self.text && !self.locked)] {
             for id in ids { ui.set_visible(*id, on); }
         }
-        let room = (a.w - BAR, a.h);
-        if let Some(v) = &mut self.view { if v.room() != room { v.resize(room); let parts = v.parts(); self.screen.renew(room, &parts, None); } }
+        if let Some(v) = &mut self.view { if v.on(room(ui, a), ui.scale()) { let parts = v.parts(); self.screen.renew(v.room(), &parts, None); } }
     }
 
     fn open(&mut self, cx: &mut Cx, path: &str) {
@@ -246,7 +245,8 @@ impl Viewer {
                 cx.ui.set_text(PASSWORD, "");
                 self.lay(cx.ui);
                 let a = self.area(cx.ui);
-                let mut v = View::new(pages, (a.w - BAR, a.h));
+                let mut v = View::new(pages, room(cx.ui, a));
+                v.on(room(cx.ui, a), cx.ui.scale());
                 if let Some((page, down, zoom)) = self.place.take() { v.set_zoom(zoom, 0); v.show(page.min(v.pages() - 1), down); }
                 self.screen.renew(v.room(), &v.parts(), None);
                 self.search.done = alloc::vec![false; v.pages()];
@@ -339,15 +339,16 @@ impl Viewer {
             if let Some((_, a, b)) = self.chosen.filter(|c| c.0 == part.page) { mark(a, b, CHOSEN); }
         }
         // The bar at the side: as long, and as far down, as what is seen.
-        let (w, h) = (room.0 + BAR, room.1);
+        let bar = v.fine(BAR);
+        let (w, h) = (room.0 + bar, room.1);
         let mut all = Vec::with_capacity((w * h) as usize);
         let handle = self.handle();
         for y in 0..h {
             all.extend_from_slice(&px[(y * room.0) as usize..((y + 1) * room.0) as usize]);
             let on = handle.is_some_and(|(a, b)| y >= a && y < b);
-            for x in 0..BAR { all.push(if on && (3..BAR - 2).contains(&x) { p.dim } else { p.bg } & 0xFF_FFFF); }
+            for x in 0..bar { all.push(if on && (bar / 4..bar - bar / 6).contains(&x) { p.dim } else { p.bg } & 0xFF_FFFF); }
         }
-        ui.set_image(PAGE, w as usize, h as usize, all);
+        ui.fine_image(PAGE, w as usize, h as usize, all);
         let status = ui.tf("of {} \u{b7} {}%", &[&v.pages(), &v.percent()]);
         let status = self.web.as_ref().map_or(status, |w| ui.tf("{} (Ctrl+C copies it)", &[w]));
         if ui.text(STATUS) != status { ui.set_text(STATUS, &status); }
@@ -389,7 +390,7 @@ impl Viewer {
         let v = self.view.as_ref()?;
         let ((at, all), h) = (v.down(), v.room().1);
         if all <= h as i64 { return None; }
-        let long = ((h as i64 * h as i64 / all) as i32).max(24).min(h);
+        let long = ((h as i64 * h as i64 / all) as i32).max(v.fine(24)).min(h);
         let from = ((h - long) as i64 * at / (all - h as i64)) as i32;
         Some((from, from + long))
     }
@@ -505,20 +506,23 @@ impl Viewer {
 
     fn pointer(&mut self, cx: &mut Cx, x: i32, y: i32, phase: Phase, buttons: u8) {
         let a = cx.ui.place(PAGE).unwrap_or(self.area(cx.ui));
-        let (px, py) = (x - a.x, y - a.y);
+        // The pages count in the screen's pixels.
+        let near = |v: i32| self.view.as_ref().map_or(v, |w| w.fine(v));
+        let (px, py, bar) = (near(x - a.x), near(y - a.y), near(a.w - BAR));
+        let (keep, few, more) = (i64::from(near(KEEP)), near(3), near(5));
         self.pointer = (px, py);
         match phase {
             Phase::Down if a.contains(x, y) && !self.text => {
                 cx.ui.focus(None);
-                if px >= a.w - BAR {
+                if px >= bar {
                     let Some((from, to)) = self.handle() else { return };
-                    if py < from || py >= to { let by = self.view.as_ref().map_or(0, |v| v.room().1 as i64 - KEEP); return self.scroll(cx, 0, if py < from { -by } else { by }); }
+                    if py < from || py >= to { let by = self.view.as_ref().map_or(0, |v| v.room().1 as i64 - keep); return self.scroll(cx, 0, if py < from { -by } else { by }); }
                     self.held = Held::Bar(py - from);
                     return;
                 }
                 let now = uptime_ms();
                 // The system counts presses; before ABI 1.44 it did not.
-                let twice = match cx.ui.press_count() { 0 => now.saturating_sub(self.press.0) < AGAIN_MS && (px - self.press.1).abs() < 5 && (py - self.press.2).abs() < 5, n => n == 2 };
+                let twice = match cx.ui.press_count() { 0 => now.saturating_sub(self.press.0) < AGAIN_MS && (px - self.press.1).abs() < more && (py - self.press.2).abs() < more, n => n == 2 };
                 self.press = (now, px, py);
                 let Some((page, i)) = self.letter(px, py) else { self.held = Held::Nothing; return self.choose(cx.ui, None) };
                 self.anchor = i;
@@ -533,7 +537,7 @@ impl Viewer {
                     let way = (self.view.as_ref().map_or(1, |v| v.room().1) - (to - from)).max(1);
                     self.change(cx, |v| v.down_to((py - at) as f32 / way as f32));
                 }
-                Held::Text if (px - self.press.1).abs() > 3 || (py - self.press.2).abs() > 3 => { self.held = Held::Drag; self.extend(cx.ui); }
+                Held::Text if (px - self.press.1).abs() > few || (py - self.press.2).abs() > few => { self.held = Held::Drag; self.extend(cx.ui); }
                 Held::Drag => self.extend(cx.ui),
                 _ => {}
             },
@@ -583,7 +587,7 @@ impl Viewer {
 
     fn key(&mut self, cx: &mut Cx, k: Key) {
         let Some(v) = &self.view else { return };
-        let (page, room) = (v.room().1 as i64 - KEEP, v.room());
+        let (page, room, step) = (v.room().1 as i64 - v.fine(KEEP) as i64, v.room(), v.fine(STEP) as i64);
         let wide = v.parts().first().is_some_and(|p| p.of.w() < v.size(p.page).0);
         match k {
             Key::Char('+' | '=') => self.step(cx, true),
@@ -597,9 +601,9 @@ impl Viewer {
             Key::Escape if self.text => self.set_text(cx, false),
             Key::Escape if self.find => self.show_find(cx, false),
             Key::Escape => self.choose(cx.ui, None),
-            Key::Backspace => if let Some((p, y)) = self.back.pop() { self.go(cx, p, y + GAP as f32 / self.view.as_ref().map_or(1.0, |v| v.k()), false); },
-            Key::Down => self.scroll(cx, 0, STEP),
-            Key::Up => self.scroll(cx, 0, -STEP),
+            Key::Backspace => if let Some((p, y)) = self.back.pop() { self.go(cx, p, y + self.view.as_ref().map_or(GAP, |v| v.fine(GAP)) as f32 / self.view.as_ref().map_or(1.0, |v| v.k()), false); },
+            Key::Down => self.scroll(cx, 0, step),
+            Key::Up => self.scroll(cx, 0, -step),
             Key::PageDown | Key::Char(' ') => self.scroll(cx, 0, page),
             Key::PageUp => self.scroll(cx, 0, -page),
             Key::Right if wide => self.scroll(cx, room.0 / 8, 0),
@@ -678,7 +682,7 @@ impl App for Viewer {
                 Some(MENUS | NUMBER | CONTENTS) => { cx.ui.focus(None); }
                 _ => self.key(cx, k),
             },
-            Event::Scroll { x, y, by } if self.area(cx.ui).contains(x, y) && !self.text => self.scroll(cx, 0, by as i64 * STEP),
+            Event::Scroll { x, y, by } if self.area(cx.ui).contains(x, y) && !self.text => { let step = self.view.as_ref().map_or(STEP, |v| v.fine(STEP)); self.scroll(cx, 0, by as i64 * step as i64) }
             Event::Pointer(p) => self.pointer(cx, p.x, p.y, p.phase, p.buttons),
             Event::Drop { token, .. } => if let Ok(p) = cx.take_drop(token) { log("file dropped"); self.open(cx, &p); },
             _ => {}
@@ -754,9 +758,9 @@ impl App for Viewer {
         if self.view.as_ref().is_some_and(|v| !self.screen.missing(&v.parts()).is_empty()) && self.doc.as_ref().is_some_and(|d| !d.busy()) { self.refresh(cx); }
         // The pointer is held above or below the pages: they move along.
         if self.held == Held::Drag {
-            let (y, h) = (self.pointer.1, self.view.as_ref().map_or(0, |v| v.room().1));
+            let (y, h, most) = (self.pointer.1, self.view.as_ref().map_or(0, |v| v.room().1), self.view.as_ref().map_or(80, |v| v.fine(80)));
             let by = if y < 0 { y } else if y > h { y - h } else { 0 };
-            if by != 0 { self.scroll(cx, 0, by.clamp(-80, 80) as i64); self.extend(cx.ui); }
+            if by != 0 { self.scroll(cx, 0, by.clamp(-most, most) as i64); self.extend(cx.ui); }
         }
         while let Some(c) = self.watch.as_mut().and_then(|w| w.next()) {
             if c.path == self.path && matches!(c.what, What::Changed | What::Made | What::Moved { .. }) { self.look_at = Some(now_ms + LOOK_MS); }
@@ -769,6 +773,8 @@ impl App for Viewer {
         }
     }
 }
+/// How many of the screen's pixels the pages have, beside the bar.
+fn room(ui: &Ui, a: Rect) -> (i32, i32) { (ui.pixels((a.w - BAR).max(1) as u32) as i32, ui.pixels(a.h.max(1) as u32) as i32) }
 /// What is beside the pages.
 fn desk(ui: &Ui) -> u32 { ui.theme.palette().bg & 0xFF_FFFF }
 

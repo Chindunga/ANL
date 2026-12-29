@@ -158,6 +158,8 @@ extern "C" fn run() -> ! {
         let o = match Cmd::get(&mut r) {
             Some(c @ Cmd::Init { .. }) => {
                 desk = remote::make(&c, fonts(), &mut p);
+                // Pictures of programs' windows are here twice, and there is more than those: a sixth of the memory for them.
+                if let Some(d) = desk.as_mut() { d.client_room = (mem_stat(sysabi::STAT_MAP_LIMIT) as usize) * 1024 / 6; }
                 // Test images check every partial redraw against the previous picture (see `Desktop::render`).
                 if let Some(d) = desk.as_mut() { d.set_verify(cfg!(feature = "test-units")); }
                 // (There windows move only when told to, so that a fast computer shows the tests what a slow one does.)

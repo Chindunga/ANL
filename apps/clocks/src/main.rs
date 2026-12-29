@@ -144,8 +144,8 @@ impl Clocks {
         if face != self.face || self.theme != Some(ui.theme) {
             let p = ui.theme.palette();
             let dim = mixed(p.bg, p.fg);
-            let (px, w, h) = digits(&face, DIGITS, p.fg & 0xFF_FFFF, dim, p.bg & 0xFF_FFFF);
-            ui.set_image(FACE, w, h, px);
+            let (px, w, h) = digits(&face, ui.pixels(DIGITS as u32) as usize, p.fg & 0xFF_FFFF, dim, p.bg & 0xFF_FFFF);
+            ui.fine_image(FACE, w, h, px);
             // The reader says it when it is asked, not each time it changes.
             ui.set_caption(FACE, &face);
             (self.face, self.theme) = (face, Some(ui.theme));
@@ -253,7 +253,12 @@ impl App for Clocks {
         ui.focus(Some(TYPED));
         say(&format!("ready, {} places", self.places.len()));
     }
-    fn resized(&mut self, ui: &mut Ui, w: u32, h: u32) { for (id, r) in places(w as i32, h as i32, self.top) { ui.set_rect(id, r); } }
+    fn resized(&mut self, ui: &mut Ui, w: u32, h: u32) {
+        for (id, r) in places(w as i32, h as i32, self.top) { ui.set_rect(id, r); }
+        // The screen may have other pixels than before.
+        self.face.clear();
+        self.refresh(ui);
+    }
 
     fn action(&mut self, cx: &mut Cx, a: Action) {
         match a {

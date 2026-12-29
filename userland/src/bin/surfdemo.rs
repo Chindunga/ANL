@@ -1,6 +1,6 @@
 //! An app window (ABI 1.15 `CALL_SURFACE`): checks what the kernel refuses, then opens a 320x200 window,
 //! fills it, and answers input. A key draws a square and commits only that square; a click draws a dot there;
-//! `q` destroys the window and exits; the person closing the window ends it too. Gives up after a minute
+//! `f` fills it with the smallest pixels the screen has; `q` destroys the window and exits; the person closing the window ends it too. Gives up after a minute
 //! without input.
 #![no_std]
 #![no_main]
@@ -63,6 +63,7 @@ fn main() -> i32 {
                     Line::new().s("surfdemo: quit after ").u(commits).s(" commit(s)").say();
                     return 0;
                 }
+                if a == 'f' as i32 { fine(id); continue; }
                 let (x, y) = (8 + (keys % 8) * 38, 8 + (keys / 8 % 5) * 38);
                 keys += 1;
                 fill(x, y, x + 32, y + 32, 0x00FF_FFFF);
@@ -84,12 +85,27 @@ fn main() -> i32 {
                 Line::new().s("surfdemo: closed by the person at the screen after ").u(commits).s(" commit(s)").say();
                 return 0;
             }
+            sysabi::SURF_EV_SCALE => { Line::new().s("surfdemo: the screen has ").i(a as i64).s("% now").say(); fine(id); }
             _ => {}
         }
     }
     let _ = surface_destroy(id);
     say("surfdemo: idle timeout; closing\n");
     0
+}
+
+/// Fills the window with the smallest pixels the screen has, white and black in turn.
+fn fine(id: u32) {
+    let Ok(s) = surface_scale(id, 0) else { return say("surfdemo: no scale\n") };
+    let n = (s.w * s.h) as usize;
+    let Ok(p) = mmap_anon(n * 4, true, false) else { return say("surfdemo: no memory\n") };
+    // SAFETY: mapped just now, for as many pixels, and nobody else knows of it.
+    let p = unsafe { core::slice::from_raw_parts_mut(p as *mut u32, n) };
+    for (i, c) in p.iter_mut().enumerate() { let i = i as u32; *c = if (i % s.w + i / s.w) % 2 == 0 { 0xFF_FFFF } else { 0 }; }
+    match surface_submit(id, s.generation, p, s.w, &[]) {
+        Ok(_) => Line::new().s("surfdemo: fine at ").u(s.percent as u64).s("%, ").u(s.w as u64).s("x").u(s.h as u64).s(" pixels").say(),
+        Err(e) => Line::new().s("surfdemo: not taken: errno ").i(e as i64).say(),
+    }
 }
 
 /// The surface contract (ABI 1.21): description, generations, strides, sequence numbers, presentation
@@ -127,5 +143,15 @@ fn contract(id: u32) {
     check("the new generation is taken", surface_submit(id, 2, px(), W as u32, &[]).is_ok());
     check("resized back: generation 3", surface_resize(id, W as u32, H as u32) == Ok(3));
     check("blue again", surface_submit(id, 3, px(), W as u32, &[]).is_ok());
+    // More pixels than points (ABI 1.45), as many as the screen has.
+    check("a scale there is not is refused", surface_scale(id, 130) == Err(Errno::Inval));
+    let s = surface_scale(id, 0).unwrap_or_default();
+    check("what suits the screen: generation 4", s.generation == 4 && (s.w, s.h) == (W as u32 * s.percent / 100, H as u32 * s.percent / 100));
+    check("never more than the screen has: generation 5", surface_scale(id, 300) == Ok(SurfaceScale { generation: 5, ..s }));
+    let d = surface_describe(id).unwrap_or_default();
+    check("as large as before, in more pixels", (d.generation, d.w, d.h, d.min_stride) == (5, W as u32, H as u32, s.w * 4));
+    if s.percent > 100 { check("rows of points are too short then", surface_submit(id, 5, px(), W as u32, &[]) == Err(Errno::Inval)); }
+    check("a pixel for a point again: generation 6", surface_scale(id, 100) == Ok(SurfaceScale { generation: 6, percent: 100, w: W as u32, h: H as u32 }));
+    check("blue once more", surface_submit(id, 6, px(), W as u32, &[]).is_ok());
     Line::new().s("surfdemo: contract checks ").u(ok).s(" passed, ").u(bad).s(" failed").say();
 }

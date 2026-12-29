@@ -24,6 +24,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use alloc::collections::VecDeque;
 use core::sync::atomic::{AtomicU64, Ordering};
+use aurora_gfx::scale::Scale;
 use aurora_gfx::surfspec::{Desc, Refusal};
 
 struct Surf {
@@ -55,7 +56,7 @@ const PENDING_MAX: usize = 64;
 const LATE_MAX: usize = 64;
 
 fn valid_buffer(addr: u64, desc: Desc) -> bool {
-    addr % 4 == 0 && proc::user_span(addr, 0, u64::from(desc.min_stride()) * u64::from(desc.h)).is_some()
+    addr % 4 == 0 && proc::user_span(addr, 0, desc.bytes(desc.min_stride())).is_some()
 }
 
 #[derive(Default)]
@@ -238,7 +239,7 @@ impl Surfaces {
                     }
                 };
                 // Check the original bases and the complete virtual ranges before copying any row.
-                if proc::user_span(buf, 0, u64::from(stride) * u64::from(desc.h)).is_none() || !valid_buffer(addr, desc) {
+                if proc::user_span(buf, 0, desc.bytes(stride)).is_none() || !valid_buffer(addr, desc) {
                     bump(&REFUSED);
                     answer(&req, Err((Errno::Fault, "invalid surface buffer range")));
                     return Redraw::None;
@@ -302,11 +303,32 @@ impl Surfaces {
                     _ => { bump(&REFUSED); answer(&req, Err((Errno::NoMem, "the desktop could not resize the window"))); Redraw::None }
                 }
             }
+            sysabi::SURF_SCALE => {
+                let (Some(id), Some(percent)) = (u32_at(d, 2), u16_at(d, 6)) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
+                let Some(k) = self.list.iter().position(|s| s.id == id && s.pid == req.pid) else { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None };
+                if percent != 0 && Scale::from_percent(percent).is_none() { bump(&REFUSED); answer(&req, Err((Errno::Inval, "a scale is 100, 125, 150, 175, 200, 250 or 300 percent, or 0"))); return Redraw::None; }
+                let (mut desc, dpid) = (self.list[k].desc, self.list[k].dpid);
+                let was = desc.scale;
+                let got = desk.surface_scale(id, percent, p).and_then(|(addr, percent)| { desc.rescale(Scale::from_percent(percent)?); Some(addr) });
+                let Some(addr) = got.filter(|&addr| desk.desktop_pid() == Some(dpid) && valid_buffer(addr, desc)) else {
+                    // The old buffer may already have been released; do not reuse it.
+                    self.drop_at(k);
+                    if desk.desktop_pid() == Some(dpid) { desk.surface_gone(id, p); }
+                    bump(&REFUSED);
+                    answer(&req, Err((Errno::Fault, "invalid replacement surface buffer")));
+                    return Redraw::None;
+                };
+                (self.list[k].desc, self.list[k].addr) = (desc, addr);
+                let (w, h) = desc.pixels();
+                if desc.scale != was { crate::serial::write_line(&format!("[ ok ] surface: {} of pid {} drawn at {}%, {}x{} pixels (generation {})", id, req.pid, desc.scale.percent(), w, h, desc.generation)); }
+                answer(&req, Ok(format!("ok {} {} {} {}", desc.generation, desc.scale.percent(), w, h)));
+                Redraw::Full
+            }
             sysabi::SURF_DESCRIBE => {
                 let Some(id) = u32_at(d, 2) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
                 let Some(s) = self.list.iter().find(|s| s.id == id && s.pid == req.pid) else { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None };
                 let x = s.desc;
-                answer(&req, Ok(format!("ok {} {} {} {} {} {} {} {}", x.id, x.generation, x.w, x.h, x.format, x.min_stride(), s.seq, s.shown)));
+                answer(&req, Ok(format!("ok {} {} {} {} {} {} {} {} {}", x.id, x.generation, x.w, x.h, x.format, x.min_stride(), s.seq, s.shown, x.scale.percent())));
                 Redraw::None
             }
             sysabi::SURF_DESTROY => {

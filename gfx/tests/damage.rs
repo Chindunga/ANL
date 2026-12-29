@@ -73,11 +73,12 @@ fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String 
         34 => { let n = dice.roll(5) as u8; d.set_net(n); format!("net {n}") }
         35..=36 => {
             let id = 7 + dice.roll(3) as u32;
-            match dice.roll(7) {
+            match dice.roll(8) {
                 0..=1 => { d.surface_new(id, 200 + dice.roll(200), 120 + dice.roll(100), "Pad"); "program window".into() }
                 2..=3 => { d.surface_commit(id); "program frame".into() }
                 4 => { d.surface_title(id, &format!("Pad {}", dice.roll(100))); "program title".into() }
                 5 => { d.surface_resize(id, 180 + dice.roll(200), 120 + dice.roll(100)); "program size".into() }
+                6 => { let want = [0, 0, 100, 125][dice.roll(4)]; format!("program scale {want}: {:?}", d.surface_scale(id, want).map(|s| s.1)) }
                 _ => { d.surface_gone(id); "program gone".into() }
             }
         }

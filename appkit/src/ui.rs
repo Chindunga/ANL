@@ -16,6 +16,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use gfx::canvas::Canvas;
+use gfx::scale::Scale;
 use gfx::text::{line_start, Face, Fonts};
 
 pub type WidgetId = u16;
@@ -51,7 +52,7 @@ pub enum Kind {
     /// Several lines of text, broken between words (1.2). `caret` counts characters, `top` is the first line shown.
     /// Without `editable` it only shows and scrolls the text.
     TextArea { text: String, caret: usize, top: usize, editable: bool },
-    /// A picture, `w` x `h` pixels (0x00RRGGBB) as it is shown (1.2).
+    /// A picture, the `w` x `h` pixels (0x00RRGGBB) that are kept of it (1.2).
     Image { px: Vec<u32>, w: usize, h: usize },
     /// A row of menus (1.2); `at` is the one the keyboard is on.
     /// `outside`: they are on the bar at the top of the screen, and not in the window.
@@ -170,6 +171,9 @@ pub struct Ui {
     pub(crate) lang: (gfx::intl::Locale, crate::words::Words),
     /// Controls that keep their side in languages written from the right.
     fixed: Vec<WidgetId>,
+    /// How many pixels the screen has for a point, and how large pictures are shown on it.
+    pub(crate) scale: Scale,
+    pub(crate) shown: Vec<(WidgetId, crate::picture::Shown)>,
 }
 
 /// Presses this close in time and place are a double or a triple click.
@@ -180,7 +184,7 @@ const AHEAD_MS: u64 = 1000;
 
 impl Ui {
     pub fn new(w: u32, h: u32, theme: Theme) -> Ui {
-        let mut u = Ui { lang: (gfx::intl::LOCALES[1], crate::words::Words::NONE), fixed: Vec::new(), widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), rows: Default::default(), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), secrets: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), counted: 0, ahead: (String::new(), 0), taken: (0, 0), drags: Default::default(), bar: false };
+        let mut u = Ui { lang: (gfx::intl::LOCALES[1], crate::words::Words::NONE), fixed: Vec::new(), scale: Scale::ONE, shown: Vec::new(), widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), rows: Default::default(), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), secrets: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), counted: 0, ahead: (String::new(), 0), taken: (0, 0), drags: Default::default(), bar: false };
         u.invalidate_all();
         u
     }
@@ -207,7 +211,7 @@ impl Ui {
     pub fn text_view(&mut self, id: WidgetId, r: Rect, text: &str) -> WidgetId { self.add(id, Kind::TextArea { text: String::from(text), caret: 0, top: 0, editable: false }, r, "") }
 
     /// Removes every control (for a new screen in the same window).
-    pub fn clear(&mut self) { self.widgets.clear(); self.drags.forget(); self.history.clear(); self.hidden.clear(); self.found = None; self.about.clear(); self.tabs.clear(); self.secrets.clear(); self.fixed.clear(); self.focus = None; self.anchor = None; self.pressed = None; self.drag = None; self.popup = None; self.invalidate_all(); }
+    pub fn clear(&mut self) { self.widgets.clear(); self.drags.forget(); self.history.clear(); self.hidden.clear(); self.found = None; self.about.clear(); self.tabs.clear(); self.secrets.clear(); self.fixed.clear(); self.shown.clear(); self.focus = None; self.anchor = None; self.pressed = None; self.drag = None; self.popup = None; self.invalidate_all(); }
 
     pub(crate) fn idx(&self, id: WidgetId) -> Option<usize> { self.widgets.iter().position(|w| w.id == id) }
     pub fn widget(&self, id: WidgetId) -> Option<&Widget> { self.idx(id).map(|i| &self.widgets[i]) }
@@ -631,8 +635,8 @@ impl Ui {
     /// Whether anything waits to be drawn.
     pub fn needs_draw(&self) -> bool { !self.damage.is_empty() }
 
-    /// Draws what changed into `cv` (the window's content, `w` x `h`). Returns the rectangles drawn as
-    /// (x0, y0, x1, y1), at most `max` of them (more are merged into their bounding box).
+    /// Draws what changed into `cv` (the window's content, `w` x `h` points). Returns the rectangles drawn as
+    /// (x0, y0, x1, y1) in its pixels, at most `max` of them (more are merged into their bounding box).
     pub fn draw(&mut self, cv: &mut Canvas, fonts: &mut Fonts, max: usize) -> Vec<(u16, u16, u16, u16)> {
         let mut rects: Vec<Rect> = Vec::new();
         for r in core::mem::take(&mut self.damage).into_iter().filter_map(|r| r.clamp(self.w, self.h)) {
@@ -644,16 +648,35 @@ impl Ui {
         }
         self.learn(fonts);
         let pal = self.theme.palette();
+        // A pixel at the edge can belong to two points: then what the next one shows is drawn there again, too.
+        let more = i32::from(!cv.scale().is_whole());
+        let mut drawn = Vec::with_capacity(rects.len());
         for r in &rects {
             cv.set_clip(Some((r.x as usize, r.y as usize, (r.x + r.w) as usize, (r.y + r.h) as usize)));
-            cv.fill_rect(r.x, r.y, r.w, r.h, pal.bg, 1.0);
+            let c = cv.pixel_clip();
+            cv.fill_pixels(c.0 as i32, c.1 as i32, c.2 as i32, c.3 as i32, pal.bg, 1.0);
             for i in 0..self.widgets.len() {
-                if self.at(i).grow(3).intersects(r) && self.visible(self.widgets[i].id) { self.draw_widget(i, cv, fonts); }
+                if self.at(i).grow(3 + more).intersects(r) && self.visible(self.widgets[i].id) { self.draw_widget(i, cv, fonts); }
             }
-            if self.popup.as_ref().is_some_and(|p| p.area().intersects(r)) { self.draw_popup(cv, fonts); }
+            if self.popup.as_ref().is_some_and(|p| p.area().grow(more).intersects(r)) { self.draw_popup(cv, fonts); }
+            drawn.push((c.0 as u16, c.1 as u16, c.2 as u16, c.3 as u16));
         }
         cv.set_clip(None);
-        rects.iter().map(|r| (r.x as u16, r.y as u16, (r.x + r.w) as u16, (r.y + r.h) as u16)).collect()
+        drawn
+    }
+
+    /// How many pixels the screen has for a point, in percent (1.23): 100 on ordinary screens, 125 to 300 on those with small
+    /// ones. Everything an app says and is told counts in points; the pictures it makes itself ([`Ui::fine_image`]) are sharp there
+    /// with as many pixels as [`Ui::pixels`] says. When it changes, `App::resized` is called.
+    pub fn scale(&self) -> u32 { self.scale.percent() }
+    /// How many whole pixels so many points have on the screen (1.23).
+    pub fn pixels(&self, points: u32) -> u32 { self.scale.first(points.min(1 << 20) as i32) as u32 }
+    /// The SDK's runner says what the screen has; false if there is no such scale.
+    #[doc(hidden)]
+    pub fn set_scale(&mut self, percent: u32) -> bool {
+        let Some(s) = Scale::from_percent(percent) else { return false };
+        if s != self.scale { self.scale = s; self.invalidate_all(); }
+        true
     }
 
     /// Measures the characters that keys and clicks will need the widths of.
@@ -807,7 +830,7 @@ impl Ui {
                 cv.set_clip(Some(clip));
                 self.draw_bar(i, cv);
             }
-            Kind::Image { px, w: pw, h: ph } => crate::picture::draw(cv, fonts, at, &w.text, px, *pw, *ph, size, &pal),
+            Kind::Image { px, w: pw, h: ph } => crate::picture::draw(cv, fonts, at, &w.text, (px, *pw, *ph), self.shown.iter().find(|s| s.0 == w.id).map(|s| s.1), size, &pal),
             Kind::MenuBar { outside: true, .. } => {}
             Kind::MenuBar { menus, at: now, .. } => {
                 let open = self.popup.as_ref().filter(|p| p.owner == i).map(|p| p.menu);
@@ -1714,6 +1737,48 @@ pub(crate) mod tests {
         u.set_items(3, vec![]);
         assert!(u.popup.is_none());
         assert!(click(&mut u, 20, 90).is_empty() && u.popup.is_none(), "nothing to choose from");
+    }
+
+    /// Whatever changes, drawing only that gives the picture that drawing everything gives, however many pixels a point has.
+    #[test]
+    fn piece_by_piece_or_at_once_at_every_scale() {
+        let mut fonts = fonts();
+        for (n, percent) in Scale::PERCENT.into_iter().enumerate() {
+            for rtl in [false, true] {
+                let mut u = menus();
+                if rtl { let l = gfx::intl::LOCALES.iter().find(|l| l.rtl).unwrap(); u.set_language(l, crate::words::Words::NONE); }
+                u.text_area(4, Rect::new(10, 115, 199, 71), "Notes");
+                u.set_text(4, "Some words\u{e9} that go on for more than one line of this area, so that it is broken.\n\n\nEnd");
+                u.image(5, Rect::new(221, 41, 89, 57), 180, 30, (0..5400).collect(), "A picture");
+                u.button(6, Rect::new(221, 101, 43, 21), "Go");
+                u.check_box(7, Rect::new(221, 125, 91, 23), "Often", true);
+                u.list(8, Rect::new(213, 151, 101, 47), (0..9).map(|n| alloc::format!("Row {n}")).collect());
+                assert!(u.set_scale(percent));
+                let on = Scale::from_percent(percent).unwrap();
+                let (mut cv, mut whole) = (Canvas::of_points(320, 200, on, 0), Canvas::of_points(320, 200, on, 0));
+                u.draw(&mut cv, &mut fonts, 16);
+                let mut dice = 77 + n as u32 * 2 + u32::from(rtl);
+                let mut roll = |n: u32| { dice = dice.wrapping_mul(1_103_515_245).wrapping_add(12_345); (dice >> 16) % n };
+                for step in 0..120 {
+                    let (x, y) = (roll(320) as i32, roll(200) as i32);
+                    let what = roll(9);
+                    match what {
+                        0..=2 => { click(&mut u, x, y); }
+                        3 => { point(&mut u, x, y, Phase::Down); }
+                        4 => { point(&mut u, x, y, Phase::Move); }
+                        5 => { point(&mut u, x, y, Phase::Up); }
+                        6 => { u.event(&Event::Scroll { x, y, by: roll(5) as i32 - 2 }); }
+                        7 => { key(&mut u, [Key::Tab, Key::Enter, Key::Down, Key::Up, Key::Left, Key::Escape, Key::Char('w'), Key::Backspace][roll(8) as usize]); }
+                        _ => { let side = 1 + roll(200) as usize; if roll(2) == 0 { u.set_image(5, side, 40, vec![roll(1 << 15); side * 40]); } else { u.fine_image(5, side, 40, vec![roll(1 << 15); side * 40]); } }
+                    }
+                    let drawn = u.draw(&mut cv, &mut fonts, 1 + roll(16) as usize);
+                    assert!(drawn.iter().all(|r| r.0 <= r.2 && r.1 <= r.3 && r.2 as usize <= cv.pw && r.3 as usize <= cv.ph), "{drawn:?}");
+                    u.invalidate_all();
+                    assert_eq!(u.draw(&mut whole, &mut fonts, 16), [(0, 0, on.px(320) as u16, on.px(200) as u16)]);
+                    if let Some(i) = (0..cv.px.len()).find(|&i| cv.px[i] != whole.px[i]) { panic!("{percent}% rtl {rtl} step {step} ({what} at {x},{y}): pixel {},{} of {drawn:?}", i % cv.pw, i / cv.pw); }
+                }
+            }
+        }
     }
 
     #[test]

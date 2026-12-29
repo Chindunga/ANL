@@ -668,6 +668,12 @@ impl Screen {
         if matches!(self, Screen::Local(_)) { return None; }
         self.go(Cmd::SurfaceResize { id, w, h }, p).map(|o| o.surface_addr)
     }
+    /// Surface `id` takes another scale: where its new buffer is in `desktopd`, and the percentage it has (None: refused).
+    pub fn surface_scale(&mut self, id: u32, percent: u32, p: &mut dyn Provider) -> Option<(u64, u32)> {
+        if matches!(self, Screen::Local(_)) { return None; }
+        let o = self.go(Cmd::SurfaceScale { id, percent }, p)?;
+        Some((o.surface_addr, o.answer.parse().ok()?))
+    }
     /// An application service command for surface `id` (ABI 1.22): `desktopd`'s reply (`ok ...` or `err <errno>
     /// <why>`), None if there is no `desktopd` to ask.
     pub fn surface_service(&mut self, cmd: Cmd, p: &mut dyn Provider) -> Option<String> {

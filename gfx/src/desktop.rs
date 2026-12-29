@@ -25,7 +25,7 @@ use crate::icons;
 fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 use crate::centre::{self, Centre};
 use crate::theme::*;
-use crate::sysabi::{Errno, SURF_CLIP_MAX, SURF_EV_CLICK, SURF_EV_CLOSED, SURF_EV_FOCUS, SURF_EV_KEY, SURF_EV_POINTER, SURF_EV_SCROLL, SURF_EV_SPECIAL, SURF_PTR_COUNT, SURF_PTR_DOWN, SURF_PTR_MOVE, SURF_PTR_OVER, SURF_PTR_UP, SURF_KEY_BACKSPACE, SURF_KEY_DOWN, SURF_KEY_ENTER,
+use crate::sysabi::{SURF_EV_SCALE, Errno, SURF_CLIP_MAX, SURF_EV_CLICK, SURF_EV_CLOSED, SURF_EV_FOCUS, SURF_EV_KEY, SURF_EV_POINTER, SURF_EV_SCROLL, SURF_EV_SPECIAL, SURF_PTR_COUNT, SURF_PTR_DOWN, SURF_PTR_MOVE, SURF_PTR_OVER, SURF_PTR_UP, SURF_KEY_BACKSPACE, SURF_KEY_DOWN, SURF_KEY_ENTER,
     SURF_KEY_ESCAPE, SURF_KEY_LEFT, SURF_KEY_RIGHT, SURF_KEY_TAB, SURF_KEY_UP, SURF_KEY_BACKTAB, SURF_KEY_HOME, SURF_KEY_END, SURF_KEY_DELETE, SURF_KEY_CTRL, SURF_KEY_PAGE_UP, SURF_KEY_PAGE_DOWN, SURF_MOD_SHIFT, SURF_EV_DROP, SURF_EV_SIZE, SURF_SIZE_WAIT_MS, SURF_DROPS_MAX, SURF_MAX, SURF_MAX_SIDE, SURF_TITLE_MAX};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -269,6 +269,10 @@ fn clean_title(t: &str) -> String {
 /// Another program's window: its title, and the pixels of its surface as last committed. `px` never moves
 /// (the kernel copies commits straight into it).
 struct Client { slot: u8, id: u32, title: String, w: usize, h: usize, px: Vec<u32>, commits: u64,
+    /// How many pixels of `px` make a point of `w` and `h`, and whether the program asked for that and so hears of another scale
+    /// (`SURF_SCALE`).
+    scale: Scale,
+    scaled: bool,
     /// What its program says is in it (`SURF_ACCESS`), in the window's content.
     access: Vec<crate::a11y::Node>,
     /// The least and the most the person may make it (`SURF_LIMITS`); none: its size is fixed.
@@ -452,6 +456,8 @@ pub struct Desktop {
     /// Windows of other programs (their surfaces), and input for them not yet handed out: (surface id, kind,
     /// a, b) as in `CALL_SURFACE`.
     clients: Vec<Client>,
+    /// How many pixels all of their pictures together may have: this process has only so much memory.
+    pub client_room: usize,
     pub surface_events: Vec<(u32, u8, i32, i32)>,
     /// The program window that last had the keyboard focus (told with `SURF_EV_FOCUS`), and the one a button
     /// press began in (it gets the moves and the release).
@@ -696,7 +702,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], net_spring: icons::StatusSpring::new(0.0), net_since: 0, motion: motion::Motion::new(w, h), redrawn: Vec::new(), w, h, scale, screen: (pw, ph), outs_px: Vec::new(), fine: (0, 0), fonts, comp: Compositor::of_pixels(pw, ph, scale), clients: Vec::new(), surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, time_drag: false, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], net_spring: icons::StatusSpring::new(0.0), net_since: 0, motion: motion::Motion::new(w, h), redrawn: Vec::new(), w, h, scale, screen: (pw, ph), outs_px: Vec::new(), fine: (0, 0), fonts, comp: Compositor::of_pixels(pw, ph, scale), clients: Vec::new(), client_room: 48 << 20, surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, time_drag: false, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, stale: None, read_at: 0, more: Vec::new(), from: None },
             notes: NotesState::default(),
@@ -1228,6 +1234,7 @@ impl Desktop {
         (self.scale, self.w, self.h) = (s, s.points(pw), s.points(ph));
         let wall = core::mem::replace(&mut self.wall, Canvas::new(0, 0, 0));
         self.wall = if self.wall_kind == OWN_WALL { wall.with_scale(s) } else { drop(wall); chrome::wallpaper_kind(self.wall_kind, pw, ph, s) };
+        for c in self.clients.iter().filter(|c| c.scaled) { self.surface_events.push((c.id, SURF_EV_SCALE, s.percent() as i32, 0)); }
         self.settings.look.thumbs.clear();
         if self.wall_kind == OWN_WALL { self.settings.look.own_thumb = Some(self.thumb(&self.wall)); }
         self.sprite = chrome::cursor_sprite(self.accent, s);
@@ -1352,9 +1359,9 @@ impl Desktop {
         if self.clients.iter().any(|c| c.id == id) { return None; }
         let slot = (0..SURF_MAX as u8).find(|s| !self.clients.iter().any(|c| c.slot == *s))?;
         let title = clean_title(title);
-        let px = alloc::vec![0x00F4_F4F4u32; w * h];
+        let px = self.client_pixels(None, w * h, 0x00F4_F4F4)?;
         let addr = px.as_ptr() as u64;
-        self.clients.push(Client { slot, id, title: title.clone(), w, h, px, commits: 0, access: Vec::new(), limits: None, asked: None, overdue: Vec::new(), late: None, prog: String::from(prog), doc: String::new(), again: None, menus: Vec::new(), menus_n: 0 });
+        self.clients.push(Client { slot, id, title: title.clone(), w, h, px, commits: 0, scale: Scale::ONE, scaled: false, access: Vec::new(), limits: None, asked: None, overdue: Vec::new(), late: None, prog: String::from(prog), doc: String::new(), again: None, menus: Vec::new(), menus_n: 0 });
         let app = App::Client(slot);
         let r = self.default_rect(app);
         let before = self.wins.iter().rposition(|w| !w.min);
@@ -1367,6 +1374,43 @@ impl Desktop {
         self.move_window(motion::Way::Open, self.wins.len() - 1);
         self.again_opened(app, prog);
         Some(addr)
+    }
+
+    /// A picture of `n` pixels for a program's window (in place of the one that `id` has), if there is room for it.
+    fn client_pixels(&self, id: Option<u32>, n: usize, c: Color) -> Option<Vec<u32>> {
+        let others: usize = self.clients.iter().filter(|c| Some(c.id) != id).map(|c| c.px.len()).sum();
+        if others + n > self.client_room { return None; }
+        let mut px = Vec::new();
+        px.try_reserve_exact(n).ok()?;
+        px.resize(n, c);
+        Some(px)
+    }
+
+    /// Surface `id` is drawn with so many percent of the pixels it has points across (0: as suits the screen) from now on, a new
+    /// generation: the address of its new buffer, and the percentage it has. That is less than what was asked for where the screen
+    /// has no such small pixels, or there is no memory for them. None: no such surface, or a scale there is not (nothing changes).
+    pub fn surface_scale(&mut self, id: u32, percent: u32) -> Option<(u64, u32)> {
+        let want = if percent == 0 { self.scale } else { Scale::from_percent(percent)?.min(self.scale) };
+        let k = self.clients.iter().position(|c| c.id == id)?;
+        self.clients[k].scaled = true;
+        let (w, h, was) = (self.clients[k].w, self.clients[k].h, self.clients[k].scale);
+        for s in Scale::PERCENT.iter().rev().filter_map(|&p| Scale::from_percent(p)).filter(|s| *s <= want) {
+            if s == was { break; }
+            let (pw, ph) = (s.px(w), s.px(h));
+            let Some(px) = self.client_pixels(Some(id), pw * ph, 0) else { continue };
+            let c = &mut self.clients[k];
+            // What the window shows until the program draws it again.
+            let mut cv = Canvas::new(0, 0, 0);
+            cv.px = px;
+            cv.sized(pw, ph);
+            cv.stretch(&c.px, (was.px(w), was.px(h)), (0, 0, pw, ph), None);
+            (c.px, c.scale) = (cv.px, s);
+            break;
+        }
+        let c = &self.clients[k];
+        let (addr, slot, percent) = (c.px.as_ptr() as u64, c.slot, c.scale.percent());
+        self.mark(App::Client(slot));
+        Some((addr, percent))
     }
 
     /// Surface `id` has new pixels in its buffer: its window is drawn again, and only what changed is damaged.
@@ -1386,11 +1430,13 @@ impl Desktop {
     pub fn surface_resize(&mut self, id: u32, w: usize, h: usize) -> Option<u64> {
         if !crate::surfspec::size_ok(w as u32, h as u32) { return None; }
         let blank = self.pal().surface & 0x00FF_FFFF;
+        let s = self.clients.iter().find(|c| c.id == id)?.scale;
+        let mut px = self.client_pixels(Some(id), s.px(w) * s.px(h), blank)?;
         let c = self.clients.iter_mut().find(|c| c.id == id)?;
-        let mut px = alloc::vec![blank; w * h];
         // What the window shows until the program draws it again.
-        let cols = w.min(c.w);
-        for y in 0..h.min(c.h) { px[y * w..y * w + cols].copy_from_slice(&c.px[y * c.w..y * c.w + cols]); }
+        let (pw, was) = (s.px(w), s.px(c.w));
+        let cols = pw.min(was);
+        for y in 0..s.px(h.min(c.h)) { px[y * pw..y * pw + cols].copy_from_slice(&c.px[y * was..y * was + cols]); }
         // An answer to an older question says nothing about the last one, which it gets to next: its time begins anew.
         let old = c.overdue.iter().position(|&s| s == (w, h));
         if let Some(k) = old { c.overdue.drain(..=k); if let Some(a) = &mut c.asked { a.2 = self.now; } }
@@ -4744,7 +4790,7 @@ impl Desktop {
             App::Player => apps::player(cv, fonts, player, *accent),
             App::TaskManager => unreachable!("separate compositor pass"),
             App::Client(slot) => {
-                if let Some(c) = self.clients.iter().find(|c| c.slot == slot) { apps::client(cv, fonts, &c.title, &c.px, c.w, c.h, &pal); }
+                if let Some(c) = self.clients.iter().find(|c| c.slot == slot) { apps::client(cv, fonts, &c.title, &c.px, (c.w, c.h), c.scale, &pal); }
             }
         }
         cv.turn(0);

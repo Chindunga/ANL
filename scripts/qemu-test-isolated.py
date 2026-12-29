@@ -5357,9 +5357,54 @@ def display_scale(q, require):
     # It is kept with the other choices of the look.
     q.run("read ~/.aura-prefs", r"out: scale 125")
     q.run("display scale auto", said(150, r" \(automatic\)", 1707, 1067))
+    # A program that asks for the small pixels has each of its own on the screen, and hears when there are others.
+    def grid(name, x, y):
+        """Forty pixels in a row and in a column from there on: white and black in turn."""
+        time.sleep(1.0); q.shot(name)
+        with open(f"target/shots/{name}.ppm", "rb") as f:
+            f.readline(); w, h = map(int, f.readline().split()); f.readline(); px = f.read()
+        for over, down in ((1, 0), (0, 1)):
+            row = [px[((y + i * down) * w + x + i * over) * 3:][:3] for i in range(40)]
+            if set(row) != {b"\0\0\0", b"\xff\xff\xff"} or any(a == b for a, b in zip(row, row[1:])): failures.append(f"display scale: {name}: the program's pixels are not those of the screen")
+    for percent in (150, 200):
+        n = q.mark(); q.run("run surfdemo", r"started surfdemo as pid")
+        pid = require(r"started surfdemo as pid (\d+)", n).group(1)
+        m = require(r'wm: open app window "Surface demo" 320x200 at (\d+),(\d+)', n, 30); x, y = int(m.group(1)), int(m.group(2))
+        m = require(r"proc: surfdemo: contract checks (\d+) passed, (\d+) failed", n, 30)
+        if m.group(2) != "0": failures.append(f"display scale: contract checks {m.group(1)} passed, {m.group(2)} failed")
+        require(r"proc: surfdemo: shown as surface", n, 30)
+        n = q.mark(); q.mon("sendkey f", 0.3); require(rf"proc: surfdemo: fine at {percent}%, {320 * percent // 100}x{2 * percent} pixels", n, 15)
+        grid(f"scale-fine-{percent}", (x + 100) * percent // 100, (y + 60) * percent // 100)
+        n = q.mark(); q.click(200, 400); require(r"wm: focus Terminal", n)
+        if percent == 150:
+            n = q.mark(); q.run("display scale 200", said(200, "", 1280, 800))
+            require(r"proc: surfdemo: the screen has 200% now", n, 15); require(r"proc: surfdemo: fine at 200%, 640x400 pixels", n, 15)
+        n = q.mark(); q.run(f"end {pid}"); require(r'wm: app window "Surface demo" gone', n, 15)
+    # Apps do so by themselves.
+    q.run("put ~/letter.txt Sharp letters on a screen with small pixels"); q.run("permit edit files.read", r"out: [^\n]*edit may now use")
+    n = q.mark(); q.run("run edit /home/alice/letter.txt", r"started edit as pid \d+"); require(r"\[ ok \] surface: \d+ of pid \d+ drawn at 200%, \d+x\d+ pixels", n, 30); time.sleep(1.5); q.shot("scale-editor-200")
+    n = q.mark(); q.mon("sendkey alt-f4", 0.3); require(r"wm: closed app window", n, 15)
+    n = q.mark(); q.click(200, 400); time.sleep(0.5); q.run("display scale auto", said(150, r" \(automatic\)", 1707, 1067))
     for name in ("scale-150", "scale-100", "scale-200"):
         with open(f"target/shots/{name}.ppm", "rb") as f: head = f.read(20).split()[1:3]
         if head != [b"2560", b"1600"]: failures.append(f"display scale: {name} is {head}")
+
+
+def fine_pages(q, require):
+    """On a screen with small pixels PDF Viewer has the pages drawn with as many of them, and shows them no larger (150 %)."""
+    q.run("permit pdfview files.read", r"out: [^\n]*pdfview may now use: files\.read")
+    k = q.mark(); q.run("open /media/aurora-data/DOCS/TEST.PDF")
+    m = require(r'wm: open app window "TEST\.PDF" 760x640 at (-?\d+),(-?\d+)', k, 60); x, y = int(m.group(1)), int(m.group(2))
+    require(r"\[ ok \] surface: \d+ of pid \d+ drawn at 150%, 1140x960 pixels", k, 30)
+    require(r"pdfd: drew a page of 1086 by \d+ pixels", k, 60); require(r"proc: pdfview: page 1 of 12, 91%", k, 30)
+    time.sleep(1.5); q.shot("scale-pdf-150")
+    with open("target/shots/scale-pdf-150.ppm", "rb") as f:
+        f.readline(); w, h = map(int, f.readline().split()); f.readline(); px = f.read()
+    for across, down, colour in ((255, 316, "ff0000"), (140, 262, "ff0000"), (500, 316, "ffffff"), (14, 14, "ffffff")):
+        got = px[((y + down) * 3 // 2 * w + (x + across) * 3 // 2) * 3:][:3].hex()
+        if got != colour: failures.append(f"display scale: PDF Viewer has {got} at {across},{down}, not {colour}")
+    n = q.mark(); q.mon("sendkey alt-f4", 0.3); require(r"wm: closed app window", n, 15)
+    n = q.mark(); q.click(200, 400); time.sleep(0.5)
 
 
 def display_smoke():
@@ -5393,6 +5438,7 @@ def display_smoke():
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
                     q.run("display mode 1234x567", r"out: [^\n]*not offered by the firmware")
+                    fine_pages(q, require)
                     q.run("display mode " + nxt, rf"out: [^\n]*{nxt} from the next start")
                 if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append(f"display {w}x{h}: [fail] in the serial log")
             finally:

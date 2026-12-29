@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 44;
+pub const ABI_MINOR: u32 = 45;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -389,8 +389,8 @@ pub const CALL_STAT: u8 = 0xF9;
 /// - `SURF_RESIZE` id u32, w u16, h u16: a new size (the window follows). The content is cleared, the
 ///   generation goes up, and submissions for the old one are refused. Answers `ok <generation>`.
 /// - `SURF_DESCRIBE` id u32: answers `ok <id> <generation> <w> <h> <format> <min stride> <submitted seq>
-///   <presented seq>`.
-/// - `SURF_COMMIT` is a submit for the current generation with a stride of `w * 4` in `SURF_FMT_XRGB8888`.
+///   <presented seq> <percent>` (`w` x `h` in points; the percentage since ABI 1.45, see `SURF_SCALE`).
+/// - `SURF_COMMIT` is a submit for the current generation with a stride of `w * 4` (the least there is) in `SURF_FMT_XRGB8888`.
 ///
 /// Input for a surface arrives as messages from pid 0 (`msg_recv`): `SURF_MSG`, id u32, kind u8, a i32,
 /// b i32 (14 bytes). Kinds: `SURF_EV_KEY` (a = the character), `SURF_EV_SPECIAL` (a = one of `SURF_KEY_*`),
@@ -482,6 +482,15 @@ pub const CALL_STAT: u8 = 0xF9;
 /// `ok gone` when there was none any more). 0 is no number; buttons need one. Flags: `SURF_NOTE_QUIET`. A button that was pressed
 /// sends `SURF_EV_NOTICE` (a = the number, b = the button from 0) and the window stays where it is; a press on the notification
 /// itself brings the window to the front and sends b = -1. The notification is gone then. `Again` as for `SURF_NOTIFY`.
+///
+/// Screens with small pixels (ABI 1.45): sizes and places of windows count in points, and on such a screen a point is more than one
+/// pixel. A program that knows nothing of it draws a pixel for each point, and the desktop enlarges its picture. `SURF_SCALE` id
+/// u32, percent u16 (one of 100, 125, 150, 175, 200, 250 and 300, or 0 for what suits the screen) makes the buffer of the surface
+/// so many percent larger each way, rounded up: a new generation, as after `SURF_RESIZE`, with what was shown before until
+/// the program draws. Answers `ok <generation> <percent> <pixels across> <rows>`; the percentage can be less than what was asked for
+/// (never more than the screen has, and less when the desktop has no memory for it). From then on the buffer, its stride
+/// and the rectangles of a submission count in pixels; all else (`SURF_RESIZE`, `SURF_LIMITS`, input, `SURF_ACCESS`) stays in
+/// points. When another scale suits the screen, a program that has asked is sent `SURF_EV_SCALE` (a = percent), and asks again.
 pub const CALL_SURFACE: u8 = 0xFA;
 pub const SURF_CREATE: u8 = 1;
 pub const SURF_COMMIT: u8 = 2;
@@ -513,13 +522,15 @@ pub const SURF_EV_SIZE: u8 = 10;
 pub const SURF_EV_DROP_TEXT: u8 = 11;
 /// ABI 1.39.
 pub const SURF_EV_NOTICE: u8 = 13;
+/// ABI 1.45.
+pub const SURF_EV_SCALE: u8 = 14;
 /// ABI 1.35.
 pub const SURF_EV_MENU: u8 = 12;
 /// Whether the desktop sends a program events of this kind. The kernel passes on no others: a new kind goes in here too.
 /// (`SURF_EV_PRESENTED` is the kernel's own.)
 pub const fn surf_ev_of_desktop(kind: u8) -> bool {
     matches!(kind, SURF_EV_KEY | SURF_EV_SPECIAL | SURF_EV_CLICK | SURF_EV_CLOSED | SURF_EV_POINTER | SURF_EV_FOCUS | SURF_EV_DROP
-        | SURF_EV_SCROLL | SURF_EV_SIZE | SURF_EV_DROP_TEXT | SURF_EV_MENU | SURF_EV_NOTICE)
+        | SURF_EV_SCROLL | SURF_EV_SIZE | SURF_EV_DROP_TEXT | SURF_EV_MENU | SURF_EV_NOTICE | SURF_EV_SCALE)
 }
 pub const SURF_PTR_DOWN: i32 = 1;
 /// Where the count of presses in a row begins in `b`.
@@ -552,6 +563,8 @@ pub const SURF_NOTIFY_ACT: u8 = 20;
 /// ABI 1.42.
 pub const SURF_DOCUMENT: u8 = 21;
 pub const SURF_DOCUMENT_MAX: usize = 1024;
+/// ABI 1.45.
+pub const SURF_SCALE: u8 = 22;
 /// In the flags of `SURF_NOTIFY_ACT`: without the notification sound, as the program makes one of its own.
 pub const SURF_NOTE_QUIET: u8 = 1;
 /// Characters of a button's word, and the bytes of all of a notification with buttons.

@@ -805,6 +805,20 @@ pub fn surface_resize(id: u32, w: u32, h: u32) -> Result<u32, Errno> {
     req[8..10].copy_from_slice(&(h.min(u16::MAX as u32) as u16).to_le_bytes());
     surface_request(&req)
 }
+/// What `SURF_SCALE` gave a surface: its generation, how many pixels its buffer has to a point, in percent, and in all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SurfaceScale { pub generation: u32, pub percent: u32, pub w: u32, pub h: u32 }
+/// From now on the buffer of surface `id` has so many percent of the pixels it has points across and down, or what suits the screen
+/// (0) (ABI 1.45, see `sysabi::SURF_SCALE`): fewer than asked for where the screen has no more. A new generation.
+pub fn surface_scale(id: u32, percent: u32) -> Result<SurfaceScale, Errno> {
+    let mut req = [0u8; 8];
+    req[0] = sysabi::CALL_SURFACE; req[1] = sysabi::SURF_SCALE;
+    req[2..6].copy_from_slice(&id.to_le_bytes());
+    req[6..8].copy_from_slice(&(percent.min(u16::MAX as u32) as u16).to_le_bytes());
+    let mut v = [0u32; 4];
+    if surface_request_n(&req, &mut v)? != 4 { return Err(Errno::Inval); }
+    Ok(SurfaceScale { generation: v[0], percent: v[1], w: v[2], h: v[3] })
+}
 /// The person may give the window of surface `id` a size from `min` to `max` (ABI 1.31, see `sysabi::SURF_LIMITS`);
 /// (0, 0) for both: no longer.
 pub fn surface_limits(id: u32, min: (u32, u32), max: (u32, u32)) -> Result<(), Errno> {

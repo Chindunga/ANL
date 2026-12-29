@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 #[allow(dead_code)]
 mod ipc;
 
-/// Between two pages, and around them, in pixels.
+/// Between two pages, and around them, in pixels of a screen that has one for each point of a window.
 pub const GAP: i32 = 12;
 /// Pixels for each point at 100 percent (96 to the inch).
 pub const FULL: f32 = 96.0 / 72.0;
@@ -45,12 +45,14 @@ pub enum Zoom { Width, Page, At(u16) }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Part { pub page: usize, pub of: Area, pub at: (i32, i32) }
 
-/// The pages, and what of them is to be seen through a window of `room` pixels.
+/// The pages, and what of them is to be seen through a window of `room` pixels. On a screen with small pixels, which has `dense`
+/// percent as many of them, everything here counts in those, and comes out as large as on others.
 pub struct View {
     sizes: Vec<(f32, f32)>,
     /// Where each page starts, from the top of the first; and where the last one ends.
     tops: Vec<i64>,
     room: (i32, i32),
+    dense: u32,
     pub zoom: Zoom,
     k: f32,
     wide: i32,
@@ -62,25 +64,29 @@ impl View {
     /// `sizes`: of the pages, in points.
     pub fn new(sizes: Vec<(f32, f32)>, room: (i32, i32)) -> View {
         let sizes = sizes.into_iter().map(|(w, h)| (sound(w), sound(h))).collect();
-        let mut v = View { sizes, tops: Vec::new(), room: (room.0.max(1), room.1.max(1)), zoom: Zoom::Width, k: 1.0, wide: 0, x: 0, y: 0 };
+        let mut v = View { sizes, tops: Vec::new(), room: (room.0.max(1), room.1.max(1)), dense: 100, zoom: Zoom::Width, k: 1.0, wide: 0, x: 0, y: 0 };
         v.lay();
         v
     }
     pub fn pages(&self) -> usize { self.sizes.len() }
     /// Pixels for each point, and the same in percent.
     pub fn k(&self) -> f32 { self.k }
-    pub fn percent(&self) -> u32 { (self.k / FULL * 100.0 + 0.5) as u32 }
+    pub fn percent(&self) -> u32 { (self.k / FULL * 100.0 / self.times() + 0.5) as u32 }
+    fn times(&self) -> f32 { self.dense as f32 / 100.0 }
+    /// How many of the screen's pixels something has that has `v` on an ordinary one.
+    pub fn fine(&self, v: i32) -> i32 { (v as i64 * self.dense as i64 / 100) as i32 }
     pub fn room(&self) -> (i32, i32) { self.room }
 
     /// The most pixels for each point that no page is too large with.
-    fn most(&self) -> f32 { let side = self.sizes.iter().map(|s| s.0.max(s.1)).fold(1.0, f32::max); (ipc::SIDE_MAX as f32 / 2.0 / side).min(STEPS[STEPS.len() - 1] as f32 / 100.0 * FULL) }
+    fn most(&self) -> f32 { let side = self.sizes.iter().map(|s| s.0.max(s.1)).fold(1.0, f32::max); (ipc::SIDE_MAX as f32 / 2.0 / side).min(STEPS[STEPS.len() - 1] as f32 / 100.0 * FULL * self.times()) }
     fn wanted(&self) -> f32 {
         let at = self.page();
         let (w, h) = self.sizes.get(at).copied().unwrap_or((612.0, 792.0));
-        let (rw, rh) = ((self.room.0 - 2 * GAP).max(16) as f32, (self.room.1 - 2 * GAP).max(16) as f32);
+        let gap = self.fine(GAP);
+        let (rw, rh) = ((self.room.0 - 2 * gap).max(16) as f32, (self.room.1 - 2 * gap).max(16) as f32);
         // The widest page fits, so that the size does not change from page to page.
         let widest = self.sizes.iter().map(|s| s.0).fold(1.0, f32::max);
-        let k = match self.zoom { Zoom::Width => rw / widest, Zoom::Page => (rw / w).min(rh / h), Zoom::At(p) => p as f32 / 100.0 * FULL };
+        let k = match self.zoom { Zoom::Width => rw / widest, Zoom::Page => (rw / w).min(rh / h), Zoom::At(p) => p as f32 / 100.0 * FULL * self.times() };
         k.clamp(0.02, self.most().max(0.02))
     }
     fn side(&self, points: f32) -> i32 { ipc::side(points, self.k).unwrap_or(1).max(1) }
@@ -90,15 +96,16 @@ impl View {
     fn lay(&mut self) {
         self.k = self.wanted();
         self.tops.clear();
-        let (mut y, mut wide) = (GAP as i64, 0);
+        let gap = self.fine(GAP);
+        let (mut y, mut wide) = (gap as i64, 0);
         for i in 0..self.sizes.len() {
             self.tops.push(y);
             let (w, h) = self.size(i);
             wide = wide.max(w);
-            y += h as i64 + GAP as i64;
+            y += h as i64 + gap as i64;
         }
         self.tops.push(y);
-        self.wide = wide + 2 * GAP;
+        self.wide = wide + 2 * gap;
     }
     /// How far it goes down, and to the right.
     fn ends(&self) -> (i32, i64) { ((self.wide - self.room.0).max(0), (self.tops[self.sizes.len()] - self.room.1 as i64).max(0)) }
@@ -108,10 +115,11 @@ impl View {
     fn again(&mut self, at: i32, change: impl FnOnce(&mut View)) {
         let (page, down) = self.over(at);
         let mid = (self.x + self.room.0 / 2) as f32 / self.wide.max(1) as f32;
+        let was = self.dense as i64;
         change(self);
         self.lay();
         // (Between two pages: so far above the next one.)
-        self.y = self.tops[page] + if down < 0.0 { down as i64 } else { (down * self.size(page).1 as f32) as i64 } - at as i64;
+        self.y = self.tops[page] + if down < 0.0 { down as i64 * self.dense as i64 / was } else { (down * self.size(page).1 as f32) as i64 } - at as i64;
         self.x = (mid * self.wide as f32) as i32 - self.room.0 / 2;
         self.keep();
     }
@@ -123,15 +131,19 @@ impl View {
         let h = self.size(i).1 as f32;
         if d > h && i + 1 < self.sizes.len() { (i + 1, (y - self.tops[i + 1]) as f32) } else if d < 0.0 { (i, d) } else { (i, d / h.max(1.0)) }
     }
-    pub fn resize(&mut self, room: (i32, i32)) {
-        let room = (room.0.max(1), room.1.max(1));
-        if room != self.room { self.again(0, |v| v.room = room); }
+    pub fn resize(&mut self, room: (i32, i32)) { self.on(room, self.dense); }
+    /// Another window, or a screen with other pixels. True if it is not the same as before.
+    pub fn on(&mut self, room: (i32, i32), dense: u32) -> bool {
+        let (room, dense) = ((room.0.max(1), room.1.max(1)), dense.clamp(25, 400));
+        if (room, dense) == (self.room, self.dense) { return false; }
+        self.again(0, |v| (v.room, v.dense) = (room, dense));
+        true
     }
     /// Another size; what is at the height `at` stays where it is.
     pub fn set_zoom(&mut self, z: Zoom, at: i32) { self.again(at, |v| v.zoom = z); if z == Zoom::Page { let p = self.page(); self.show(p, 0.0); } }
     /// The next larger or smaller one of the usual sizes.
     pub fn step(&mut self, larger: bool, at: i32) {
-        let now = self.k / FULL * 100.0;
+        let now = self.k / FULL * 100.0 / self.times();
         let to = if larger { STEPS.iter().find(|s| **s as f32 > now * 1.01) } else { STEPS.iter().rev().find(|s| (**s as f32) < now * 0.99) };
         if let Some(p) = to { self.set_zoom(Zoom::At(*p), at); }
     }
@@ -147,7 +159,7 @@ impl View {
     /// Shows a page from `down` points below its upper edge on.
     pub fn show(&mut self, page: usize, down: f32) {
         let Some(t) = self.tops.get(page).filter(|_| page < self.sizes.len()) else { return };
-        self.y = t + (down * self.k) as i64 - GAP as i64;
+        self.y = t + (down * self.k) as i64 - self.fine(GAP) as i64;
         self.keep();
     }
     /// Shows a place on a page, unless it is to be seen already: then nothing moves.
@@ -325,6 +337,29 @@ mod tests {
         v.set_zoom(Zoom::At(100), 0);
         assert_eq!(v.size(0), (800, 1067));
         assert_eq!(v.percent(), 100);
+    }
+    #[test] fn small_pixels_make_it_sharp_and_no_larger() {
+        for dense in [125u32, 150, 200, 300] {
+            let of = |v: i32| v * dense as i32 / 100;
+            let (mut one, mut fine) = (view(5, (624, 400)), view(5, (624, 400)));
+            assert!(fine.on((of(624), of(400)), dense) && !fine.on((of(624), of(400)), dense));
+            let same = |one: &View, fine: &View| {
+                assert!(one.percent().abs_diff(fine.percent()) <= 1 && one.page() == fine.page(), "{dense}: {} {}", one.percent(), fine.percent());
+                let ((p, x, y), (q, u, v)) = (one.hit(300, 150, true).unwrap(), fine.hit(of(300), of(150), true).unwrap());
+                assert!(p == q && (x - u).abs() < 2.5 && (y - v).abs() < 2.5, "{dense}: {p} {x} {y}, {q} {u} {v}");
+            };
+            same(&one, &fine);
+            for step in 0..4 {
+                for (v, by) in [(&mut one, 1.0), (&mut fine, dense as f32 / 100.0)] {
+                    match step { 0 => v.set_zoom(Zoom::At(150), 0), 1 => { v.scroll(0, (700.0 * by) as i64); } 2 => v.step(false, 0), _ => v.show(3, 100.0) }
+                }
+                same(&one, &fine);
+            }
+            // Moved to a screen like the other: the same place.
+            fine.on((624, 400), 100);
+            let ((p, _, y), (q, _, v)) = (one.hit(300, 150, true).unwrap(), fine.hit(300, 150, true).unwrap());
+            assert!(p == q && (y - v).abs() < 4.0, "{dense}: {p} {y}, {q} {v}");
+        }
     }
     #[test] fn a_new_size_keeps_the_place() {
         let mut v = view(20, (624, 400));

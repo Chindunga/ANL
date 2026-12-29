@@ -19,13 +19,18 @@ pub struct View {
     zoom: Option<u32>,
     /// What is in the middle of the window, in the picture as it is seen.
     at: (u32, u32),
+    /// How many pixels of the screen the window has for each of its own, in percent: with more of them a picture is
+    /// sharper, not larger.
+    pub dense: u32,
 }
 
 /// Pixels read of a file, turned as they are seen: `part` of the picture in `w` x `h`.
 pub struct Kept { pub part: Part, pub w: u32, pub h: u32, pub px: Vec<u8> }
 
 impl View {
-    pub fn new(i: &Info) -> View { let s = i.turn.size(i.w, i.h); View { w: i.w, h: i.h, turn: i.turn, zoom: None, at: (s.0 / 2, s.1 / 2) } }
+    pub fn new(i: &Info) -> View { let s = i.turn.size(i.w, i.h); View { w: i.w, h: i.h, turn: i.turn, zoom: None, at: (s.0 / 2, s.1 / 2), dense: 100 } }
+    /// For a screen with so many pixels.
+    pub fn on(self, dense: u32) -> View { View { dense, ..self } }
     /// The size it is seen in at full size.
     pub fn size(&self) -> (u32, u32) { self.turn.size(self.w, self.h) }
     pub fn fits(&self) -> bool { self.zoom.is_none() }
@@ -39,6 +44,8 @@ impl View {
             None => (room.1.max(1) as u64, h as u64),
         }
     }
+    /// The screen's pixels for so many of the picture.
+    fn fine(&self, room: (u32, u32)) -> (u64, u64) { let (n, d) = self.scale(room); (n * self.dense as u64, d * 100) }
     pub fn percent(&self, room: (u32, u32)) -> u32 { let (n, d) = self.scale(room); ((n * 100 + d / 2) / d).max(1) as u32 }
 
     /// The part that is seen in a window with this much room.
@@ -50,7 +57,7 @@ impl View {
     }
     /// What to read: that part and, of a picture that goes on, some around it, so that moving is quick.
     pub fn read(&self, room: (u32, u32)) -> (Part, Want) {
-        let ((w, h), (n, d), p) = (self.size(), self.scale(room), self.part(room));
+        let ((w, h), (n, d), p) = (self.size(), self.fine(room), self.part(room));
         let to = |v: u32| if n >= d { v } else { ((v as u64 * n / d) as u32).max(1) };
         let mut r = p;
         for share in [2, 4, 8] {
@@ -64,14 +71,14 @@ impl View {
     }
     /// Whether what is kept does for this window. (`read` gives the same sizes for the same scale.)
     pub fn does(&self, k: &Kept, room: (u32, u32)) -> bool {
-        let ((n, d), p, q) = (self.scale(room), self.part(room), k.part);
+        let ((n, d), p, q) = (self.fine(room), self.part(room), k.part);
         let to = |v: u32| if n >= d { v } else { ((v as u64 * n / d) as u32).max(1) };
         p.0 >= q.0 && p.1 >= q.1 && p.0 + p.2 <= q.0 + q.2 && p.1 + p.3 <= q.1 + q.3 && (k.w, k.h) == (to(q.2), to(q.3))
     }
-    /// The window's pixels, 0x00RRGGBB, and how many across and down.
+    /// The screen's pixels, 0x00RRGGBB, and how many across and down.
     pub fn draw(&self, k: &Kept, room: (u32, u32)) -> (usize, usize, Vec<u32>) {
-        let ((n, d), p) = (self.scale(room), self.part(room));
-        let out = |len: u32, room: u32| ((len as u64 * n / d).max(1) as u32).min(room);
+        let ((n, d), p) = (self.fine(room), self.part(room));
+        let out = |len: u32, room: u32| ((len as u64 * n / d).max(1) as u32).min(((room as u64 * self.dense as u64 / 100) as u32).max(1));
         let (w, h) = (out(p.2, room.0), out(p.3, room.1));
         let from = |at: u32, first: u32, kept: u32, i: u32| -> usize {
             let v = if n >= d { (at - first) as u64 + i as u64 * d / n } else { (at - first) as u64 * n / d + i as u64 };
@@ -79,6 +86,28 @@ impl View {
         };
         if k.px.len() != k.w as usize * k.h as usize * 3 || k.px.is_empty() || !self.does(k, room) { return (0, 0, Vec::new()); }
         let mut px = Vec::with_capacity(w as usize * h as usize);
+        // Larger ones show their pixels as squares. Those that are larger only as the screen's are small do not.
+        if n > d && self.zoom.is_none_or(|z| z <= 100) {
+            let table = |at: u32, first: u32, kept: u32, out: u32| -> Vec<(usize, usize, u32)> {
+                (0..out as u64).map(|i| {
+                    let v = ((2 * i + 1) * d * 128 / n + (at - first) as u64 * 256).saturating_sub(128).min((kept as u64 - 1) * 256);
+                    ((v / 256) as usize, ((v / 256 + 1).min(kept as u64 - 1)) as usize, (v % 256) as u32)
+                }).collect()
+            };
+            let (cols, rows) = (table(p.0, k.part.0, k.w, w), table(p.1, k.part.1, k.h, h));
+            let row = |y: usize| &k.px[y * k.w as usize * 3..][..k.w as usize * 3];
+            for (y0, y1, ty) in rows {
+                let (a, b) = (row(y0), row(y1));
+                px.extend(cols.iter().map(|&(x0, x1, tx)| {
+                    let one = |c: usize| {
+                        let along = |r: &[u8]| r[x0 * 3 + c] as u32 * (256 - tx) + r[x1 * 3 + c] as u32 * tx;
+                        (along(a) * (256 - ty) + along(b) * ty + (1 << 15)) >> 16
+                    };
+                    one(0) << 16 | one(1) << 8 | one(2)
+                }));
+            }
+            return (w as usize, h as usize, px);
+        }
         for y in 0..h {
             let row = &k.px[from(p.1, k.part.1, k.h, y) * k.w as usize * 3..][..k.w as usize * 3];
             px.extend((0..w).map(|x| { let c = &row[from(p.0, k.part.0, k.w, x) * 3..][..3]; (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32 }));
@@ -225,6 +254,35 @@ mod tests {
         let k = kept(&v, room, w, h);
         let (dw, _, px) = v.draw(&k, room);
         assert!(px[0] == px[1] && px[0] == px[dw] && px[2] != px[1]);
+    }
+
+    #[test]
+    fn small_pixels_show_more_of_it_as_large() {
+        let room = (200, 100);
+        for dense in [125, 150, 200, 300] {
+            let of = |v: u32| v * dense / 100;
+            // One that has to be made smaller is read with more pixels, as many as there are.
+            let mut v = View { dense, ..View::new(&info(250, 240)) };
+            assert_eq!(v.percent(room), 42);
+            let k = kept(&v, room, 250, 240);
+            let (w, h, px) = v.draw(&k, room);
+            assert_eq!((h, px.len(), k.h), (of(100) as usize, w * h, of(100).min(240)));
+            // At full size it is as large as elsewhere, and its pixels go over into each other.
+            v.full(room);
+            let k = kept(&v, room, 250, 240);
+            let (w, h, px) = v.draw(&k, room);
+            assert_eq!((w, h, v.part(room)), (of(200) as usize, of(100) as usize, (25, 70, 200, 100)));
+            for (i, p) in px.iter().enumerate() {
+                let (x, y) = ((i % w) as f32, (i / w) as f32);
+                let at = |v: f32, from: f32| (v + 0.5) * 100.0 / dense as f32 - 0.5 + from;
+                assert!(((p >> 16) as f32 - at(x, 25.0)).abs() < 1.01 && ((p >> 8 & 255) as f32 - at(y, 70.0)).abs() < 1.01, "{dense}: {x},{y} is {p:06X}");
+            }
+            // Larger: squares.
+            v.zoom(true, room);
+            let k = kept(&v, room, 250, 240);
+            let (_, _, px) = v.draw(&k, room);
+            assert_eq!(px[0], px[1]);
+        }
     }
 
     #[test]

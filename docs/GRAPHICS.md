@@ -162,8 +162,10 @@ Nothing is enlarged afterwards: letters, round corners, shadows and lines are dr
   points; what the kernel hears and says (pointer, damage, outputs, the Player's picture) is in pixels, converted in
   `gfx/src/remote.rs`. A damaged rectangle covers every pixel it touches; at sizes in between, one more on each side.
 - **A second screen** has the primary one's scale.
-- **Programs' windows** are laid out in points as before, and their picture is enlarged with smooth edges. That programs draw with
-  the small pixels themselves is still to come.
+- **Programs' windows** are laid out in points as before. A program that asks for it (`SURF_SCALE`, ABI 1.45) draws with the small
+  pixels itself, and its picture goes to the screen as it is; every app made with the SDK does so without knowing. The picture of one
+  that does not ask is enlarged with smooth edges. The desktop has a sixth of its memory for such pictures, and an app uses a
+  quarter of its own at most: where that is not enough, a window has fewer pixels, and is enlarged from those.
 
 `gfx/tests/look.rs` compares a desktop with twice the pixels with the ordinary one, `gfx/tests/damage.rs` runs its random sessions at
 every scale and changes the scale while they run, and the `display` QEMU suite starts on a screen of 2560x1600. To look at a scene at
@@ -252,12 +254,12 @@ up the device and redraws everything.
 
 The rules are in one pure module, `gfx/src/surfspec.rs`, which the kernel uses and the host tests check.
 - **Identity.** A surface id, unique while the surface lives, and a *generation*. The generation starts at 1
-  and goes up on every resize (`SURF_RESIZE`). A submission names its generation, and one for another
+  and goes up on every resize (`SURF_RESIZE`) and with every scale (`SURF_SCALE`). A submission names its generation, and one for another
   generation is refused with `Again`, so a picture drawn at the old size never lands in the new buffer.
 - **Dimensions, stride and format.**
-  - Size: 1 to 1024 pixels a side. Format: `SURF_FMT_XRGB8888`, the only one so far.
-  - The desktop's copy is packed, `w * 4` bytes a row.
-  - The program's buffer has its own stride: at least `w * 4`, a multiple of 4, at most 16384.
+  - Size: 1 to 1024 points a side, with a pixel for each, or up to 3 a side once the program has asked for a scale (ABI 1.45). Format: `SURF_FMT_XRGB8888`, the only one so far.
+  - The desktop's copy is packed, 4 bytes for each pixel of a row.
+  - The program's buffer has its own stride: at least that, a multiple of 4, at most 16384.
   - `SURF_DESCRIBE` reports all of these, plus the latest submitted and the latest presented sequence
     numbers.
 - **Buffer ownership.** Acquire, submit, release:

@@ -9,7 +9,7 @@
 - A plain USB printer that has taken a whole job is no longer reset when reading its answers fails, which could lose the end of what it was to print.
 - Double and triple clicks in programs are counted by the desktop, when they are made (ABI 1.44, SDK 1.21): a program that was busy took a double click for two single ones.
 - Network: a peer can no longer make the computer send its answers in packets of a single byte (the smallest segment is 48 bytes, as on Linux), and TCP headers in pieces are dropped.
-- Screens with small pixels: windows, text and controls are drawn larger there, and sharp. The size suits the screen by itself, or is chosen in Settings > Appearance or with `display scale` (100 to 300%), and is kept per person.
+- Screens with small pixels: windows, text and controls are drawn larger there, and sharp, in programs too (ABI 1.45, SDK 1.23): Pictures and PDF Viewer show more of a picture or page in the same space. The size suits the screen by itself, or is chosen in Settings > Appearance or with `display scale` (100 to 300%), and is kept per person.
 - Ctrl+C pressed right after Enter is no longer lost. A long copy or a program went on before.
 - Windows open, close and go to the shelf with a short movement, on computers that draw fast enough. Reduce Motion turns it off, and so does `theme effects windows off`.
 - Find keeps long names, paths and searches inside its panel. They ran out over the desktop before.

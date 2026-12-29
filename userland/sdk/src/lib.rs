@@ -25,6 +25,7 @@ use appkit::words::Words;
 use appkit::ui::{Action, Ui};
 use gfx::canvas::Canvas;
 use gfx::intl::Locale;
+use gfx::scale::Scale;
 use gfx::text::{Face, Fonts};
 
 pub use aurora_userland::GrowHeap;
@@ -83,7 +84,8 @@ pub trait App {
     /// ABI 1.31). None: its size is fixed.
     fn size_limits(&self) -> Option<((u32, u32), (u32, u32))> { None }
     /// The content has another size now: put the controls where they go (`Ui::set_rect`), or lay them out again with
-    /// `Ui::clear` and `build`. Everything is drawn again after it (1.4).
+    /// `Ui::clear` and `build`. Everything is drawn again after it (1.4). It is called too, with the size there was, when another
+    /// number of pixels suits the screen (`Ui::scale`, 1.23): pictures made for the screen are made anew then.
     fn resized(&mut self, _ui: &mut Ui, _w: u32, _h: u32) {}
     /// Adds the controls (called once the window exists, and again after a file dialog closes only if the
     /// app calls `cx.rebuild()`).
@@ -558,7 +560,33 @@ pub fn data_dir(app: &str) -> String { alloc::format!("{}/Library/Application Su
 /// The app's own settings folder (`~/Library/Preferences/<app>`), open to it in the same way.
 pub fn prefs_dir(app: &str) -> String { alloc::format!("{}/Library/Preferences/{}", home().trim_end_matches('/'), app) }
 
-struct Win { id: u32, generation: u32, w: u32, cv: Canvas }
+/// `least`: it has fewer pixels than suit the screen, as there was no memory for more.
+struct Win { id: u32, generation: u32, cv: Canvas, least: bool }
+
+impl Win {
+    /// The picture of a window of `w` x `h` points whose buffer is of this generation and has `was` percent; with as many pixels as
+    /// suit the screen, unless they take more than a quarter of the memory the app can have. `anew`: that may be another number now.
+    fn new(id: u32, (w, h): (u32, u32), generation: u32, was: Scale, anew: bool, f: Features, bg: u32) -> Win {
+        let mut win = Win { id, generation, cv: Canvas::new(0, 0, 0), least: false };
+        let mut scale = was;
+        let set = |win: &mut Win, scale: &mut Scale, percent: u32| {
+            let Ok(s) = surface_scale(id, percent) else { return false };
+            // (One that is not known here can't be drawn; there is none.)
+            let Some(is) = Scale::from_percent(s.percent) else { return false };
+            (win.generation, *scale) = (s.generation, is);
+            true
+        };
+        if f.fine && anew { set(&mut win, &mut scale, 0); }
+        let bytes = |s: Scale| s.px(w as usize) * s.px(h as usize) * 4;
+        while scale > Scale::ONE && bytes(scale) > memory_limit() / 4 {
+            let Some(less) = Scale::PERCENT.into_iter().rev().find(|p| *p < scale.percent()) else { break };
+            win.least = true;
+            if !set(&mut win, &mut scale, less) { break; }
+        }
+        win.cv = Canvas::of_points(w as usize, h as usize, scale, bg);
+        win
+    }
+}
 
 /// What the screen reader was told last, and whether something was drawn since `at` (ms since boot).
 struct Told { text: String, at: u64, stale: bool }
@@ -581,7 +609,7 @@ fn submit(win: &mut Win, rects: &[(u16, u16, u16, u16)], f: Features) -> bool {
     if rects.is_empty() { return true; }
     let rects = if rects.len() > sysabi::SURF_RECTS_MAX { &[][..] } else { rects };
     if f.surface_contract {
-        match surface_submit(win.id, win.generation, &win.cv.px, win.w, rects) {
+        match surface_submit(win.id, win.generation, &win.cv.px, win.cv.pw as u32, rects) {
             Ok(_) => true,
             Err(Errno::Again) => {
                 // The window was given another size elsewhere: draw it all at the size it has now.
@@ -609,8 +637,9 @@ pub fn run<A: App>(app: &mut A) -> i32 {
     fonts.add_more(Face::Semibold, include_bytes!("../../../assets/fonts/Inter-SemiBold-more.ttf"));
     fonts.add_fallback(gfx::text::Script::Arabic, include_bytes!("../../../assets/fonts/NotoSansArabic-sub.ttf"));
     fonts.add_fallback(gfx::text::Script::Hebrew, include_bytes!("../../../assets/fonts/NotoSansHebrew-sub.ttf"));
-    let mut win = Win { id, generation: 1, w, cv: Canvas::new(w as usize, h as usize, theme.palette().bg) };
+    let mut win = Win::new(id, (w, h), 1, Scale::ONE, true, features, theme.palette().bg);
     let mut ui = Ui::new(w, h, theme);
+    ui.set_scale(win.cv.scale().percent());
     ui.drag_texts(features.text_drag);
     ui.menus_on_bar(features.menus);
     if let Some(l) = language {
@@ -645,6 +674,7 @@ pub fn run<A: App>(app: &mut A) -> i32 {
         if let Some((tag, mode, dir)) = cx_state.3.take() {
             if parked.is_none() {
                 let mut dui = Ui::new(w, h, ui.theme);
+                dui.set_scale(ui.scale());
                 dui.drag_texts(features.text_drag);
                 dui.set_language(ui.language(), app.words());
                 let mut dlg = FileDialog::new(mode, &dir);
@@ -710,10 +740,24 @@ pub fn run<A: App>(app: &mut A) -> i32 {
                     let Ok(generation) = surface_resize(id, nw, nh) else { continue };
                     (w, h) = (nw, nh);
                     // Room for the new picture before it is asked for.
+                    let (scale, anew) = (win.cv.scale(), win.least);
                     win.cv = Canvas::new(0, 0, 0);
-                    win = Win { id, generation, w, cv: Canvas::new(w as usize, h as usize, ui.theme.palette().bg) };
+                    win = Win::new(id, (w, h), generation, scale, anew, features, ui.theme.palette().bg);
                     let own = match parked.as_mut() { Some((own, dlg, _)) => { dlg.fit(&mut ui, w, h); own } None => &mut ui };
                     own.resize(w, h);
+                    own.set_scale(win.cv.scale().percent());
+                    app.resized(own, w, h);
+                    if let Some(p) = parked.as_ref() { ui.set_scale(p.0.scale()); }
+                    continue;
+                }
+                Event::Fine(_) => {
+                    let (scale, generation) = (win.cv.scale(), win.generation);
+                    win.cv = Canvas::new(0, 0, 0);
+                    win = Win::new(id, (w, h), generation, scale, true, features, ui.theme.palette().bg);
+                    ui.invalidate_all();
+                    ui.set_scale(win.cv.scale().percent());
+                    let own = match parked.as_mut() { Some(p) => &mut p.0, None => &mut ui };
+                    own.set_scale(win.cv.scale().percent());
                     app.resized(own, w, h);
                     continue;
                 }

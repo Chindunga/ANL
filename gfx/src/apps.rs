@@ -935,7 +935,8 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
 pub struct NotesState { pub path: String, pub text: String, pub note: String, pub scroll: usize, pub line: usize }
 
 /// Another program's window: a title bar, then its surface's pixels (`w` x `h`, row by row).
-pub fn client(cv: &mut Canvas, f: &mut Fonts, title: &str, px: &[u32], w: usize, h: usize, pal: &Pal) {
+/// `px`: the program's picture of `w` x `h` points, drawn with the scale `of`.
+pub fn client(cv: &mut Canvas, f: &mut Fonts, title: &str, px: &[u32], (w, h): (usize, usize), of: crate::scale::Scale, pal: &Pal) {
     let (cw, ch) = (cv.w as f32, cv.h as f32);
     cv.fill_rrect(0.0, 0.0, cw, ch, WIN_R, pal.surface, 1.0);
     let hy = TITLE_H * 0.5;
@@ -945,13 +946,14 @@ pub fn client(cv: &mut Canvas, f: &mut Fonts, title: &str, px: &[u32], w: usize,
     let top = TITLE_H as usize;
     let s = cv.scale();
     let top = s.px(top);
-    if s == crate::scale::Scale::ONE {
-        let cols = w.min(cv.pw);
-        for y in 0..h.min(cv.ph.saturating_sub(top)) {
+    let (pw, ph) = (of.px(w), of.px(h));
+    if s == of {
+        let cols = pw.min(cv.pw);
+        for y in 0..ph.min(cv.ph.saturating_sub(top)) {
             let d = (top + y) * cv.pw;
-            cv.px[d..d + cols].copy_from_slice(&px[y * w..y * w + cols]);
+            cv.px[d..d + cols].copy_from_slice(&px[y * pw..y * pw + cols]);
         }
-    } else { cv.stretch(px, (w, h), (0, top, s.px(w), s.px(h)), None); }
+    } else { cv.stretch(px, (pw, ph), (0, top, s.px(w), s.px(h)), None); }
     cv.stroke_rrect(0.0, 0.0, cw, ch, WIN_R, 1.0, if pal.dark { WHITE } else { BLACK }, 0.10);
 }
 

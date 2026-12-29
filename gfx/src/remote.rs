@@ -47,6 +47,9 @@ pub enum Cmd {
     SurfaceGone(u32),
     /// Surface `id` is now `w` x `h` (a new generation); the outcome's `surface_addr` is its new buffer.
     SurfaceResize { id: u32, w: u32, h: u32 },
+    /// Surface `id` is drawn with more pixels than points (a new generation): so many percent of them, 0 for what suits the
+    /// screen. The outcome's `surface_addr` is its new buffer, and the `answer` the percentage it has.
+    SurfaceScale { id: u32, percent: u32 },
     /// ABI 1.22 application services for surface `id` (the kernel checked it is the caller's); the outcome's
     /// `answer` is the reply (`ok ...`, or `err <errno> <why>`).
     SurfaceNotify { id: u32, text: String },
@@ -246,6 +249,7 @@ impl Wire for Cmd {
             Cmd::SurfaceCommit(id) => { w.u8(17); id.put(w); }
             Cmd::SurfaceGone(id) => { w.u8(18); id.put(w); }
             Cmd::SurfaceResize { id, w: sw, h } => { w.u8(19); id.put(w); sw.put(w); h.put(w); }
+            Cmd::SurfaceScale { id, percent } => { w.u8(44); id.put(w); percent.put(w); }
             Cmd::SurfaceNotify { id, text } => { w.u8(20); id.put(w); text.put(w); }
             Cmd::ClipSet { id, text } => { w.u8(21); id.put(w); text.put(w); }
             Cmd::ClipGet(id) => { w.u8(22); id.put(w); }
@@ -284,6 +288,7 @@ impl Wire for Cmd {
             16 => Cmd::SurfaceNew { id: r.get()?, w: r.get()?, h: r.get()?, title: r.get()?, prog: r.get()? },
             17 => Cmd::SurfaceCommit(r.get()?), 18 => Cmd::SurfaceGone(r.get()?),
             19 => Cmd::SurfaceResize { id: r.get()?, w: r.get()?, h: r.get()? },
+            44 => Cmd::SurfaceScale { id: r.get()?, percent: r.get()? },
             20 => Cmd::SurfaceNotify { id: r.get()?, text: r.get()? },
             41 => Cmd::SurfaceNotifyAct { id: r.get()?, number: r.get()?, quiet: r.get()?, text: r.get()? },
             21 => Cmd::ClipSet { id: r.get()?, text: r.get()? },
@@ -366,6 +371,10 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::SurfaceCommit(id) => d.surface_commit(id),
         Cmd::SurfaceGone(id) => { d.surface_gone(id); Redraw::Full }
         Cmd::SurfaceResize { id, w, h } => { o.surface_addr = d.surface_resize(id, w as usize, h as usize).unwrap_or(0); Redraw::Full }
+        Cmd::SurfaceScale { id, percent } => {
+            if let Some((addr, percent)) = d.surface_scale(id, percent) { (o.surface_addr, o.answer) = (addr, alloc::format!("{percent}")); }
+            Redraw::Full
+        }
         Cmd::SurfaceNotify { id, text } => { o.answer = d.surface_notify(id, &text); Redraw::None }
         Cmd::SurfaceNotifyAct { id, number, quiet, text } => { o.answer = d.surface_notify_act(id, number, quiet, &text); Redraw::Full }
         Cmd::ClipSet { id, text } => { o.answer = d.clip_set(id, text); Redraw::None }
@@ -451,7 +460,7 @@ mod tests {
             Cmd::Event(Event::Button(true)), Cmd::Event(Event::With { ctrl: true, shift: false }), Cmd::Event(Event::Menu), Cmd::Event(Event::Key(Key::ContextMenu)), Cmd::Event(Event::Key(Key::Shot(crate::desktop::Shot::Window))), Cmd::Event(Event::Key(Key::Desk(crate::desktop::desks::To::Nr(3)))), Cmd::Event(Event::Key(Key::Desk(crate::desktop::desks::To::TakeNext))), Cmd::Event(Event::Key(Key::Erase)), Cmd::Event(Event::Held(Key::Stroke(crate::keys::Stroke { mods: 12, key: b'E' }))), Cmd::Event(Event::Wheel(-2)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),
             Cmd::Resume { now_ms: 7, fresh: true }, Cmd::Close(App::Player), Cmd::Carry { cursor: (1, 2), zoom: 3, chosen: (false, true) }, Cmd::Render,
             Cmd::Media { frame: Some((2, 2)), pos_ms: 9, dur_ms: 90, playing: true, ended: false, presented: 1, dropped: 0, levels: Some(vec![0.5]), error: None, audio_failed: false },
-            Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into(), prog: "text-editor".into() }, Cmd::SurfaceDocument { id: 3, path: "/home/alice/letter.txt".into() }, Cmd::Leaving, Cmd::SurfaceCommit(3), Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 }, Cmd::Outputs(alloc::vec![(1024, 768, 1, 0, 1, 0), (800, 600, 2, 1, 2, -200)]), Cmd::Outputs(Vec::new()), Cmd::MediaInfo(crate::provider::MediaInfo { title: "song.mp3".into(), video: String::new(), audio: "MP3".into(), output: "HD Audio, line out".into(), dur_ms: 5000 }), Cmd::GpuLayers(true), Cmd::GpuLayers(false), Cmd::NetState(0), Cmd::NetState(3),
+            Cmd::SurfaceNew { id: 3, w: 320, h: 200, title: "demo".into(), prog: "text-editor".into() }, Cmd::SurfaceDocument { id: 3, path: "/home/alice/letter.txt".into() }, Cmd::Leaving, Cmd::SurfaceCommit(3), Cmd::SurfaceScale { id: 3, percent: 150 }, Cmd::SurfaceResize { id: 3, w: 64, h: 48 }, Cmd::SurfaceGone(3), Cmd::Close(App::Client(2)), Cmd::Extend { w: 1024, h: 768, side: 0 }, Cmd::Extend { w: 800, h: 600, side: 1 }, Cmd::Extend { w: 640, h: 480, side: 3 }, Cmd::Extend { w: 0, h: 0, side: 0 }, Cmd::Outputs(alloc::vec![(1024, 768, 1, 0, 1, 0), (800, 600, 2, 1, 2, -200)]), Cmd::Outputs(Vec::new()), Cmd::MediaInfo(crate::provider::MediaInfo { title: "song.mp3".into(), video: String::new(), audio: "MP3".into(), output: "HD Audio, line out".into(), dur_ms: 5000 }), Cmd::GpuLayers(true), Cmd::GpuLayers(false), Cmd::NetState(0), Cmd::NetState(3),
             Cmd::SurfaceNotify { id: 3, text: "Saved\nnotes.txt".into() }, Cmd::SurfaceNotifyAct { id: 3, number: 7, quiet: true, text: "Timer\n0:10 is over\nStop".into() }, Cmd::ClipSet { id: 3, text: "a\nb".into() }, Cmd::ClipGet(3),
             Cmd::Appearance(3), Cmd::OpenFile { id: 3, path: "/public/chime.wav".into() }, Cmd::SurfacePrint { id: 3, path: "/home/alice/letter.txt".into() },
             Cmd::Backdrop { size: Some((2, 2)), why: String::new() }, Cmd::Backdrop { size: None, why: "the file is gone".into() },
