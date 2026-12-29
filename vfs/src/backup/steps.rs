@@ -332,6 +332,8 @@ impl Thinning {
 pub struct Restoring {
     /// What, and where to; the next one is at the end.
     left: Vec<(Item, String)>,
+    /// A folder that is there already becomes the one in the backup.
+    onto: bool,
     long: Option<Filling>,
     // Retain handle ownership even if a mutation invalidates the revision.
     // A one-file restore binds when its first step is admitted.
@@ -369,10 +371,12 @@ impl Restoring {
         if base.is_empty() { dst.provision_dir(to, c.uid, Sphere::Private)?; }
         left.reverse();
         let revision = dst.move_revision().ok_or(FsError::Busy)?;
-        Ok(Restoring { left, long: None, mount: Some(revision.0), revision: Revision::Known(revision), caller: *c, top: normalize("/", to), files: 0 })
+        Ok(Restoring { left, onto: false, long: None, mount: Some(revision.0), revision: Revision::Known(revision), caller: *c, top: normalize("/", to), files: 0 })
     }
+    /// One thing alone, onto a disk that is made anew from a backup: a folder the system has made there already becomes the
+    /// one in the backup. (A restore for a person never changes what is there.)
     pub fn one(item: &Item, to: &str) -> Restoring {
-        Restoring { left: vec![(item.clone(), to.to_string())], long: None, mount: None, revision: Revision::Unstarted, caller: *KERNEL, top: normalize("/", to), files: 0 }
+        Restoring { left: vec![(item.clone(), to.to_string())], onto: true, long: None, mount: None, revision: Revision::Unstarted, caller: *KERNEL, top: normalize("/", to), files: 0 }
     }
 
     /// Whether nothing was changed between slices where this puts things, below it or above it.
@@ -431,6 +435,11 @@ impl Restoring {
             return Ok(false);
         }
         let Some((i, to)) = self.left.pop() else { return Ok(true) };
+        if let Some(there) = dst.stat(KERNEL, &to).ok().filter(|s| self.onto && i.dir && s.kind == NodeKind::Dir) {
+            if to != "/" && there.owner != i.owner { dst.chown(KERNEL, &to, i.owner)?; }
+            if to != "/" && there.sphere != i.sphere { dst.set_sphere(KERNEL, &to, i.sphere)?; }
+            return give(dst, &to, &i.attrs).map(|()| false);
+        }
         restore_target(dst, &self.caller, &to)?;
         if i.dir {
             // A snapshot must not change attributes on a directory that

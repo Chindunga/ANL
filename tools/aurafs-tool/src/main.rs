@@ -369,8 +369,7 @@ fn main() {
                 "latest" => *times.last().unwrap_or_else(|| die("the store holds no snapshots")),
                 n => *n.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| times.get(i)).unwrap_or_else(|| die(format!("no snapshot {n} (see tm-list)"))),
             };
-            let mut items = s.load(&mut *v, t).unwrap_or_else(|e| die(e.as_str()));
-            items.sort_by(|x, y| x.path.cmp(&y.path));
+            let items = s.load(&mut *v, t).unwrap_or_else(|e| die(e.as_str()));
             let need: u64 = items.iter().filter(|i| !i.dir).map(|i| i.size).sum();
             let mib: usize = a.get(6).map(|m| m.parse().unwrap_or_else(|_| die("size must be a number of MiB"))).unwrap_or(64);
             if (need as usize) > mib * 1024 * 1024 / 2 { die(format!("{mib} MiB is too small for {need} bytes of files; give a larger size")); }
@@ -379,18 +378,7 @@ fn main() {
             let mut fs = AuraFs::format_with_compression(disk, "Aurora Disk", now, aurora_crypto::rng::u64(), Compression::None)
                 .unwrap_or_else(|e| die(format!("format: {e:?}")));
             aush::seed::populate(&mut fs, None).unwrap_or_else(|e| die(format!("seed: {e:?}")));
-            let (mut files, mut dirs, mut private) = (0u32, 0u32, 0u32);
-            for item in &items {
-                let rel = item.path.trim_start_matches('/');
-                if item.path != "/" && rel.split('/').any(|c| c.is_empty() || c == "." || c == "..") { die(format!("refusing unsafe path {:?} in the snapshot", item.path)); }
-                let new = fs.stat(k, &item.path).is_err();
-                // A file the system seeded (a default setting) gives way to the one in the backup.
-                if !item.dir && !new { fs.remove(k, &item.path).unwrap_or_else(|e| die(format!("{}: {}", item.path, e.as_str()))); }
-                s.put_back(&mut *v, item, &mut fs, &item.path).unwrap_or_else(|e| die(format!("{}: {}", item.path, e.as_str())));
-                if item.dir { dirs += new as u32; continue; }
-                files += 1;
-                if item.sphere == aurafs::Sphere::Private { private += 1; }
-            }
+            let (files, dirs, private) = rebuild(&s, &mut *v, items, &mut fs).unwrap_or_else(|e| die(e));
             fs.sync().unwrap_or_else(|e| die(format!("sync: {e:?}")));
             check(&mut fs, "rebuilt volume");
             save_new(&a[5], &fs.into_device().into_bytes());
@@ -406,9 +394,56 @@ fn main() {
     }
 }
 
+/// Everything a snapshot holds, onto a system that was just set up. Answers how many files, new folders and private files.
+fn rebuild(s: &vfs::backup::Store, v: &mut dyn vfs::Volume, mut items: Vec<vfs::backup::Item>, fs: &mut AuraFs<RamDisk>) -> Result<(u32, u32, u32), String> {
+    let k = &Cred::KERNEL;
+    items.sort_by(|x, y| x.path.cmp(&y.path));
+    let (mut files, mut dirs, mut private) = (0u32, 0u32, 0u32);
+    for item in &items {
+        let rel = item.path.trim_start_matches('/');
+        if item.path != "/" && rel.split('/').any(|c| c.is_empty() || c == "." || c == "..") { return Err(format!("refusing unsafe path {:?} in the snapshot", item.path)); }
+        let new = fs.stat(k, &item.path).is_err();
+        // A file the system seeded (a default setting) gives way to the one in the backup.
+        if !item.dir && !new { fs.remove(k, &item.path).map_err(|e| format!("{}: {}", item.path, e.as_str()))?; }
+        s.put_back(v, item, fs, &item.path).map_err(|e| format!("{}: {}", item.path, e.as_str()))?;
+        if item.dir { dirs += new as u32; continue; }
+        files += 1;
+        if item.sphere == aurafs::Sphere::Private { private += 1; }
+    }
+    Ok((files, dirs, private))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A system with somebody's files is backed up and comes back on a new disk, on which the system's own folders are already.
+    #[test]
+    fn a_system_is_rebuilt_from_its_backup() {
+        let k = &Cred::KERNEL;
+        let fresh = |serial| { let mut fs = AuraFs::format_with_compression(RamDisk::new(8192), "Aurora Disk", 1_000, serial, Compression::None).unwrap(); aush::seed::populate(&mut fs, None).unwrap(); fs };
+        let mut old = fresh(1);
+        old.provision_dir("/home", 0, Sphere::System).or_else(|e| if e == aurafs::FsError::Exists { Ok(()) } else { Err(e) }).unwrap();
+        old.provision_dir("/home/kim", 1007, Sphere::Private).unwrap();
+        old.provision_file("/home/kim/letter.txt", 1007, Sphere::Private, NodeKind::File, b"dear reader").unwrap();
+        old.write_file(k, "/Applications/note.txt", b"for everyone", false).unwrap();
+        old.xattr_set(k, "/Applications", "user.color", Some(b"green")).unwrap();
+        old.chown(k, "/tmp", 1007).unwrap();
+        let mut disk = vfs::fat::Fat::mount(vfs::MemDisk(vfs::fat::floppy_image("BACKUP", 1)), false).unwrap();
+        let (store, _) = vfs::backup::create(&mut disk, "testbox", b"correct horse", aurora_crypto::kdf::Cost { m_kib: 8, t: 1, p: 1 }).unwrap();
+        store.backup(&mut old, &mut disk, 2_000, &[]).unwrap();
+        let items = store.load(&mut disk, 2_000).unwrap();
+        let mut new = fresh(3);
+        let (files, _, private) = rebuild(&store, &mut disk, items, &mut new).unwrap();
+        assert!(files >= 2 && private >= 1, "{files} {private}");
+        assert_eq!(new.read_file(k, "/home/kim/letter.txt").unwrap(), b"dear reader");
+        assert_eq!(new.read_file(k, "/Applications/note.txt").unwrap(), b"for everyone");
+        assert_eq!(new.xattr_get(k, "/Applications", "user.color").unwrap(), b"green");
+        for p in ["/home/kim", "/home/kim/letter.txt", "/tmp", "/Applications"] {
+            let (a, b) = (old.stat(k, p).unwrap(), new.stat(k, p).unwrap());
+            assert_eq!((a.owner, a.sphere), (b.owner, b.sphere), "{p}");
+        }
+    }
 
     #[test]
     fn backup_rejects_tampering_truncation_trailing_data_and_wrong_key() {
