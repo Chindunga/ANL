@@ -8157,6 +8157,8 @@ def print_smoke():
         # The page is never logged by the print service.
         if re.search(r"print[^\n]*" + re.escape(text), "\n".join(l for l in log().splitlines() if not l.startswith("cmd:"))):
             failures.append("print: the page's text appears in a print log line")
+        # While a job's pages are drawn it is not over.
+        if "drawing its page" in "".join(re.findall(r"toast: [^\n]*", log())): failures.append("print: a job whose page was being drawn was told as one that failed")
         q.shot("print")
     finally:
         q.quit()
@@ -8275,16 +8277,22 @@ def usb_printers():
         q.run(f"print cancel {no}", r"out: [^\n]*cancel"); require(rf"\[ ok \] print: job {no} canceled while it was sent", n, 20); time.sleep(2); paper("old", True)
         got = job("old", f"{M}/test.pdf")
         if hashlib.sha256(files["test.pdf"]).hexdigest() not in got[-1]: failures.append(f"usb-print: the job after one that was canceled became {got}")
+        def plug(name, more=""):
+            # (In the monitor a word ends at a space, so it stands in quotes.)
+            said = q.mon(f'device_add "{device(name)}{more}"', 0.5)
+            if "Error" in said: raise RuntimeError(f"usb-print: {said!r}")
         # Unplugged in the middle: the job fails once, as pages may be out; plugged in again it prints.
         paper("laser", False); n = q.mark(); q.run(f"print {M}/long.txt on laser", r"out: [^\n]*job \d+ for 'laser'"); require(r"print: job \d+ waits: ", n, 30)
         q.mon("device_del laser", 0.5); require(r"\[fail\] print: job \d+ to usb://\S+: the printer was unplugged or switched off", n, 30); require(rf"\[ ok \] print: {re.escape(at['laser'])} is gone from USB", n, 30)
         # (Whoever prints meanwhile hears why it does not work; the job waits a little for the printer to come back.)
         n = q.mark(); q.run("print ~/page.txt on laser", r"out: [^\n]*job \d+ for 'laser'"); require(r"\[warn\] print: job \d+ to usb://\S+: it is not plugged in, or switched off; trying again", n, 30)
-        q.mon("device_add " + device("laser"), 0.5); require(r"\[ ok \] print: Aurora Laser 9 is on USB", n, 30); require(r"\[ ok \] print: job \d+ \(\d+ bytes\) sent to usb://", n, 60)
+        plug("laser"); require(r"\[ ok \] print: Aurora Laser 9 is on USB", n, 30); require(r"\[ ok \] print: job \d+ \(\d+ bytes\) sent to usb://", n, 60)
+        # While a job's pages are drawn it is not over.
+        if "drawing its page" in "".join(re.findall(r"toast: [^\n]*", log())): failures.append("usb-print: a job whose page was being drawn was told as one that failed")
         if "Printer plugged in" in log(): failures.append("usb-print: a printer that is known was announced")
         # A new one is announced, with a button that leads to where it is added.
         q.run("print remove laser", r"out: [^\n]*printer 'laser' removed")
-        q.mon("device_del laser", 0.5); require(r"is gone from USB", n, 30); q.mon(f"device_add {device('laser')},serial=other", 0.5)
+        q.mon("device_del laser", 0.5); require(r"is gone from USB", n, 30); plug("laser", ",serial=other")
         require(r"toast: Aurora Laser 9: Printer plugged in\. Add it in Settings to print on it", n, 30); require(r"toast: 1 button\(s\)", n, 5)
         k = q.mark(); q.run("notifications press 1", r"desk: "); require(r"printers: 2 known, 3 found", k, 15); time.sleep(1); q.shot("usb-printers")
     finally:

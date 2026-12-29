@@ -246,7 +246,8 @@ impl Port {
                 }
                 return true;
             }
-            if how.starts_with("waiting") { return true; }
+            // Whatever else it says (it waits, its pages are being drawn), it is not over.
+            if !["printed", "failed", "canceled"].iter().any(|end| how.starts_with(end)) { return true; }
             ended.push(Ended { user: w.user.clone(), name: w.name.clone(), waits: false, ok: how.starts_with("printed"), how: String::from(how.strip_prefix("failed: ").unwrap_or(how)) });
             false
         });

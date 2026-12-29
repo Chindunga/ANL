@@ -67,6 +67,7 @@
 - Printing: documents over 4 MiB print, as photos from a phone and scanned papers often are: up to 512 MiB. They were refused before. Such a file is printed as it was at that moment, also if it is changed or deleted while the job waits; only its disk has to stay.
 - Printers on USB: plugged in, one is announced and can be added in Settings > Printers. Those that speak IPP over USB print as they do over the network; others get PDF, PWG raster or PCL 5, whichever they read. A notification says when a printer waits for paper, and a job can be cancelled while it is sent (on the network too). Printers whose driver does the work, or that read only PCL XL, cannot be used. None has been tried on a real computer yet.
 - Printers made for AirPrint that take neither PDF nor text print now, too: pages drawn on this computer reach them in Apple's format.
+- Printing: a picture or PDF document whose pages took a moment to draw was announced as "Not printed: drawing its page", and nothing was said when it had been printed.
 - Printing: a printer that is switched off no longer keeps jobs for other printers waiting.
 - Files: Ctrl+Z takes back what was moved, renamed, copied, made or put into the Trash, and Ctrl+Y does it again. Edit in Text Editor is in the menus, or Ctrl+E.
 - Terminal: a PIN or passphrase shows as dots while it is typed (`become`, `unlock`, `backup to`, `net wifi join` and others). It was readable until Enter, and stayed on the screen when the line was given up with Ctrl+C.
