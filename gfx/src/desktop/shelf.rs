@@ -2,11 +2,11 @@
 //! what each is called, and the icon it brings (`Provider::app_face`).
 use super::*;
 use crate::menubar::{Cmd, Item, Menu};
-use crate::chrome::{ShelfPlace, SHELF_FIRST, SHELF_MID, SHELF_MOST};
+use crate::chrome::{ShelfLook, ShelfPlace, SHELF_FIRST, SHELF_MID, SHELF_MOST};
 use crate::icons::{AppIcon, Sign};
 
 /// Items a person can keep on the shelf.
-const KEPT_MOST: usize = 20;
+pub(super) const KEPT_MOST: usize = 20;
 /// Programs the desktop remembers. Beyond that they are shown as any program.
 const FACES: usize = 200;
 /// What a program is kept by, before its name.
@@ -17,26 +17,36 @@ pub(super) struct Face {
     pub name: String,
     pub title: String,
     pub sign: Sign,
+    /// How the files are called that it opens (its manifest's `opens`).
+    pub opens: Vec<String>,
     /// It is not installed any more, or not for who is here now.
     gone: bool,
 }
 
 pub(super) struct Shelf {
     /// What stays on it, in order.
-    kept: Vec<ShelfItem>,
-    faces: Vec<Face>,
+    pub kept: Vec<ShelfItem>,
+    pub faces: Vec<Face>,
+    /// The button is down on one of its icons.
+    pub held: Option<shelfdrag::Held>,
+    /// What would take the files that are held over it.
+    pub lit: Option<ShelfItem>,
+    /// The open app that what is held rests on, and when its window comes.
+    pub rests: Option<(ShelfItem, u64)>,
+    /// Programs (`faces`) that were started and have no window yet, and when that was.
+    pub starting: Vec<(u8, u64)>,
 }
 impl Default for Shelf {
-    fn default() -> Self { Self { kept: SHELF_FIRST.to_vec(), faces: Vec::new() } }
+    fn default() -> Self { Self { kept: SHELF_FIRST.to_vec(), faces: Vec::new(), held: None, lit: None, rests: None, starting: Vec::new() } }
 }
 
-/// What the shelf looks like: where everything is, what is open, and the item whose name shows over it, with whether the
+/// What the shelf looks like: where everything is and how it is drawn, and the item whose name shows over it, with whether the
 /// keyboard is there.
 #[derive(Clone, PartialEq)]
-pub(super) struct Drawn { place: ShelfPlace, on: [bool; SHELF_MOST], name: Option<(f32, bool, String)> }
+pub(super) struct Drawn { pub place: ShelfPlace, pub look: [ShelfLook; SHELF_MOST], name: Option<(f32, bool, String)> }
 impl Drawn {
     /// `signs` as [`Desktop::shelf_signs`] has them; `w`: how wide the screen is.
-    pub(super) fn draw(&self, cv: &mut Canvas, f: &mut Fonts, signs: &[(Sign, bool)], accent: Color, w: f32) {
+    pub(super) fn draw(&self, cv: &mut Canvas, f: &mut Fonts, signs: &[(Sign, ShelfLook)], accent: Color, w: f32) {
         chrome::shelf(cv, &self.place, signs, accent);
         let Some((x, keys, name)) = &self.name else { return };
         let (y, face) = (self.place.y, crate::text::Face::Semibold);
@@ -80,20 +90,27 @@ impl Desktop {
             if let Some(f) = k.and_then(|k| self.shelf.faces.get_mut(k)).filter(|f| !f.gone) { f.gone = true; self.dirty_shelf(); }
             return None;
         };
-        let new = Face { sign: Sign::of(&face.icon, AppIcon::Program), title: clean_title(if face.title.is_empty() { &face.name } else { &face.title }), name: face.name, gone: false };
+        let new = Face { sign: Sign::of(&face.icon, AppIcon::Program), title: clean_title(if face.title.is_empty() { &face.name } else { &face.title }), name: face.name, opens: face.opens, gone: false };
         match k {
             Some(k) => {
                 let f = &mut self.shelf.faces[k];
+                f.opens.clone_from(&new.opens);
                 if (&f.title, &f.sign, f.gone) != (&new.title, &new.sign, false) {
                     *f = new;
                     // Its windows have the icon, too.
                     let its: Vec<u8> = self.clients.iter().filter(|c| c.prog == self.shelf.faces[k].name).map(|c| c.slot).collect();
                     for slot in its { self.mark(App::Client(slot)); }
                     self.dirty_shelf();
+                    // (So has a question it asks.)
+                    if self.prompt.is_some() || self.elevate.is_some() { self.dirty_all(); }
                 }
                 Some(k as u8)
             }
-            None if self.shelf.faces.len() < FACES => { self.shelf.faces.push(new); Some(self.shelf.faces.len() as u8 - 1) }
+            None if self.shelf.faces.len() < FACES => {
+                self.shelf.faces.push(new);
+                if self.prompt.is_some() || self.elevate.is_some() { self.dirty_all(); }
+                Some(self.shelf.faces.len() as u8 - 1)
+            }
             None => None,
         }
     }
@@ -132,13 +149,13 @@ impl Desktop {
         }
     }
     /// Its windows, in an order that stays: the desktop's own, or a program's in the order they were opened.
-    fn windows_of(&self, it: ShelfItem) -> Vec<App> {
+    pub(super) fn windows_of(&self, it: ShelfItem) -> Vec<App> {
         App::ALL.into_iter().filter(|&a| self.idx(a).is_some()).chain(self.clients.iter().map(|c| App::Client(c.slot))).filter(|&a| self.item_of(a) == it).collect()
     }
     fn is_open(&self, it: ShelfItem) -> bool {
         match it {
             ShelfItem::Find => self.find_open,
-            ShelfItem::Public => self.idx(App::Files).is_some() && self.files.path.starts_with("/public"),
+            ShelfItem::Public => self.idx(App::Files).is_some() && self.files.path.starts_with(PUBLIC),
             it => self.wins.iter().any(|w| self.item_of(w.app) == it),
         }
     }
@@ -152,24 +169,21 @@ impl Desktop {
         }
         for a in App::ALL.into_iter().filter(|&a| self.idx(a).is_some()) { add(self.item_of(a)); }
         for c in &self.clients { add(self.item_of(App::Client(c.slot))); }
+        for s in &self.shelf.starting { add(ShelfItem::Program(s.0)); }
         // (The rest of `all` is the public folder.)
         chrome::shelf_layout(&all[..n + 1], self.w as f32, self.h as f32)
     }
     pub(super) fn shelf_now(&self) -> Drawn {
         let place = self.shelf_place();
-        let mut on = [false; SHELF_MOST];
-        for (o, i) in on.iter_mut().zip(place.items()) { *o = self.is_open(i.0); }
+        let mut look = [ShelfLook::default(); SHELF_MOST];
+        let held = self.shelf.held.as_ref().map(|h| (h.it, h.moved));
+        for (o, &(it, _)) in look.iter_mut().zip(place.items()) {
+            *o = ShelfLook { open: self.is_open(it), light: self.shelf_light(it), pressed: held == Some((it, false)), away: held == Some((it, true)), lit: self.shelf.lit == Some(it) };
+        }
         // (Under a pointer that rests there may be another one by now than when it came.)
-        let over = self.shelf_over.and_then(|_| place.at(self.over_at().0)).map(|i| (i, false));
+        let over = self.shelf_over.and_then(|_| place.at(self.over_at().0)).or(self.shelf.lit).map(|i| (i, false));
         let name = self.shelf_focus.map(|i| (i, true)).or(over).and_then(|(it, keys)| place.middle_of(it).map(|x| (x, keys, self.shelf_name(it))));
-        Drawn { place, on, name }
-    }
-    /// The icons that go with it.
-    pub(super) fn shelf_signs(&self, now: &Drawn) -> Vec<(Sign, bool)> {
-        now.place.items().iter().zip(now.on).map(|((it, _), on)| (match *it {
-            ShelfItem::Program(k) => self.shelf.faces.get(k as usize).map_or(Sign::Own(AppIcon::Program), |f| f.sign.clone()),
-            it => Sign::Own(it.own().map_or(AppIcon::Program, |o| o.3)),
-        }, on)).collect()
+        Drawn { place, look, name }
     }
     /// Whether a name shows over it: of what the keyboard is on, or else the pointer.
     pub(super) fn shelf_named(&self) -> bool { self.shelf_focus.is_some() || self.shelf_over.is_some() }
@@ -196,7 +210,7 @@ impl Desktop {
         }
     }
     /// The word it is kept by, also for the log.
-    fn shelf_word(&self, it: ShelfItem) -> String {
+    pub(super) fn shelf_word(&self, it: ShelfItem) -> String {
         match it {
             ShelfItem::Program(k) => self.shelf.faces.get(k as usize).map(|f| format!("{APP}{}", f.name)).unwrap_or_default(),
             ShelfItem::Window(_) => String::from("(a window)"),
@@ -218,6 +232,7 @@ impl Desktop {
     }
     /// What the person kept (`known`; empty: what everybody starts with). What is not installed any more is left out.
     pub(super) fn shelf_set(&mut self, value: &str, p: &mut dyn Provider) {
+        self.shelf_gives_up();
         self.shelf.kept = match value {
             "" => SHELF_FIRST.to_vec(),
             "-" => Vec::new(),
@@ -226,7 +241,11 @@ impl Desktop {
         self.dirty_shelf();
     }
     /// The programs that somebody else had are theirs.
-    pub(super) fn shelf_forget(&mut self) { self.shelf.kept = SHELF_FIRST.to_vec(); }
+    pub(super) fn shelf_forget(&mut self) {
+        self.shelf.held = None;
+        self.shelf.starting.clear();
+        self.shelf.kept = SHELF_FIRST.to_vec();
+    }
 
     pub(super) fn shelf_do(&mut self, it: ShelfItem, what: Do, p: &mut dyn Provider) {
         let at = self.shelf.kept.iter().position(|k| *k == it);
@@ -250,6 +269,10 @@ impl Desktop {
                 self.shelf.kept.swap(k, n);
             }
         }
+        self.shelf_store(p);
+    }
+    /// What is kept now is remembered.
+    pub(super) fn shelf_store(&mut self, p: &mut dyn Provider) {
         self.dirty_shelf();
         let kept = self.shelf_kept();
         self.trace.push(format!("shelf: keeps {}", kept));
@@ -284,7 +307,7 @@ impl Desktop {
             ShelfItem::Player => self.ensure_open(App::Player, p),
             ShelfItem::TaskManager => self.ensure_open(App::TaskManager, p),
             ShelfItem::Software => self.ensure_open(App::Software, p),
-            ShelfItem::Public => { self.navigate("/public", p); self.ensure_open(App::Files, p); }
+            ShelfItem::Public => { self.navigate(PUBLIC, p); self.ensure_open(App::Files, p); }
             ShelfItem::Program(_) | ShelfItem::Window(_) => {
                 let its = self.windows_of(it);
                 let front = self.focused().and_then(|f| its.iter().position(|&a| a == f));
@@ -380,7 +403,7 @@ impl Desktop {
         all.iter().enumerate().fold(Node::new(Role::Toolbar, crate::theme::tr("Shelf"), r), |shelf, (i, &(it, x))| {
             let b = Rect::new(x - side * 0.5, r.y + SHELF_MID - side * 0.5, side, side);
             let states = if self.shelf_focus == Some(it) { FOCUSED } else { 0 } | if matches!(it, ShelfItem::Window(_)) { OWN_NAME } else { 0 };
-            shelf.child(Node::new(Role::Button, self.shelf_name(it), b).pos(i, all.len()).states(states).value(if now.on[i] { crate::theme::tr("running") } else { "" }))
+            shelf.child(Node::new(Role::Button, self.shelf_name(it), b).pos(i, all.len()).states(states).value(if now.look[i].light > 0 { crate::theme::tr("starting") } else if now.look[i].open { crate::theme::tr("running") } else { "" }))
         })
     }
 }

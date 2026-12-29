@@ -146,6 +146,7 @@ const WORDS: &[[&str; 5]] = &[
     ["Move to Next Desktop", "Auf den nächsten Schreibtisch", "Déplacer vers le bureau suivant", "نقل إلى سطح المكتب التالي", "העברה לשולחן העבודה הבא"],
     // An icon of the shelf.
     ["New Window", "Neues Fenster", "Nouvelle fenêtre", "نافذة جديدة", "חלון חדש"],
+    ["Remove from the Shelf", "Aus der Ablage entfernen", "Retirer de l’étagère", "إزالة من الرف", "הסרה מהמדף"],
     ["Keep on the Shelf", "In der Ablage behalten", "Garder sur l’étagère", "إبقاء على الرف", "השארה במדף"],
     ["Move Left", "Nach links", "Déplacer vers la gauche", "نقل إلى اليسار", "העברה שמאלה"],
     ["Move Right", "Nach rechts", "Déplacer vers la droite", "نقل إلى اليمين", "העברה ימינה"],

@@ -68,7 +68,7 @@ impl Desktop {
     }
     /// The one chosen file, if it is text (what opens in Notes).
     pub(super) fn files_text(&self) -> Option<String> {
-        let it = self.files.printable().filter(|i| !i.name.ends_with(".aap") && !is_media(&i.name) && !is_picture(&i.name) && ending(&i.name).is_none_or(|e| e != "pdf"))?;
+        let it = self.files.printable().filter(|i| shelfdrag::is_words(&i.name))?;
         Some(Self::join(&self.files.path, &it.name))
     }
 

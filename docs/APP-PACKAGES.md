@@ -106,7 +106,7 @@ that they do not know: an app that is meant for them too leaves it out. Host tes
 ### Kinds of file
 
 `opens = zip` says that the app opens files whose names end in `.zip`. Opening one in Files, or with `open <file>`, starts the app with the
-file's path as its first argument (`aurora_sdk::args()`). An app the person installed for themselves comes before one that is there for everybody, and that before
+file's path as its first argument (`aurora_sdk::args()`), and so does letting one go on the app's icon on the shelf. An app the person installed for themselves comes before one that is there for everybody, and that before
 one that came with the system (PDF Viewer for `.pdf`). What
 the system opens itself stays with it: packages, pictures, sound and films, and `.txt`. Being started with a file gives no right to
 read it: the app needs `files.read`, and the person is asked as for any other file. Host tests `files_are_opened_by_the_app_that_says_so` and

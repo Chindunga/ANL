@@ -38,7 +38,7 @@ const KEYS: [Key; 64] = [
 /// Does one thing, and says what.
 fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String {
     let (w, h) = (d.total_w(), 800);
-    match dice.roll(45) {
+    match dice.roll(46) {
         0..=13 => { let k = KEYS[dice.roll(KEYS.len())]; d.handle(Event::Key(k), p); format!("{k:?}") }
         14..=17 => { let (x, y) = (dice.roll(w) as i32, dice.roll(h) as i32); d.handle(Event::Pointer { x, y }, p); format!("pointer {x},{y}") }
         18..=22 => {
@@ -108,6 +108,21 @@ fn act(d: &mut Desktop, p: &mut Full, dice: &mut Dice, now: &mut u64) -> String 
             let out = |i: usize| !(shown.0..shown.2).contains(&(i % wide)) || !(shown.1..shown.3).contains(&(i / wide));
             assert!(before.iter().zip(&d.back().px).enumerate().all(|(i, (a, b))| a == b || !out(i)), "{r:?}");
             format!("playback {kind}")
+        }
+        45 => {
+            // Something is dragged: an icon of the shelf, or what is under the pointer, over the shelf and beside it.
+            let shelf = |dice: &mut Dice| (420 + dice.roll(440) as i32, 742 + dice.roll(34) as i32);
+            let any = |dice: &mut Dice| (dice.roll(1280) as i32, dice.roll(800) as i32);
+            let (x, y) = if dice.roll(3) > 0 { shelf(dice) } else { any(dice) };
+            d.handle(Event::Pointer { x, y }, p);
+            d.handle(Event::Button(true), p);
+            for _ in 0..1 + dice.roll(4) {
+                let (x, y) = if dice.roll(3) > 0 { shelf(dice) } else { any(dice) };
+                d.handle(Event::Pointer { x, y }, p);
+                if dice.roll(2) == 0 { d.render(); }
+            }
+            match dice.roll(6) { 0 => {} 1 => { d.handle(Event::Key(Key::Escape), p); } 2 => { d.handle(Event::Menu, p); } _ => { d.handle(Event::Button(false), p); } }
+            format!("drag from {x},{y}")
         }
         44 => {
             // What the kernel says of the machine, and the bar's speaker.

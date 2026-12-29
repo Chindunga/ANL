@@ -133,7 +133,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             if let Some(k) = self.faces.iter().find(|k| k.path == path && k.stamp == stamp) { return Some(k.face.clone()); }
             let b = if scope == Scope::Sealed { self.sealed_bundle(app) } else { self.read_bundle(&c, &dir, app, scope) };
             let Some(Bundle { m, .. }) = b else { continue };
-            let face = AppFace { title: if m.title.is_empty() { m.name.clone() } else { m.title }, name: m.name, icon: m.icon };
+            let face = AppFace { title: if m.title.is_empty() { m.name.clone() } else { m.title }, name: m.name, icon: m.icon, opens: m.opens };
             self.faces.retain(|k| k.path != path);
             if self.faces.len() >= FACES { self.faces.remove(0); }
             self.faces.push(FaceKept { path, stamp, face: face.clone() });

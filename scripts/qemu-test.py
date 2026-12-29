@@ -6124,6 +6124,18 @@ def shelf_work(q, require):
     if shelf_items(q) != items: failures.append("shelf: a program that is kept there went with its window")
     q.move(100, 300)
     if dot("shelf-kept", at): failures.append("shelf: a dot under a program that is closed")
+    # Its icon is dragged to another place and back again; Escape leaves it where it was.
+    to = on_shelf(q, "Terminal", items); k = q.mark(); q.drag(*at, *to); require(r"shelf: keeps files app/edit terminal find settings notes\n", k, 15)
+    to = on_shelf(q, "Settings", items); k = q.mark(); q.drag(*on_shelf(q, "app/edit"), *to); require(r"shelf: keeps files terminal find settings app/edit notes\n", k, 15)
+    k = q.mark(); q.move(*at); time.sleep(0.5); q.mon("mouse_button 1", 0.4); q.move(at[0], 500); time.sleep(0.3); q.move(400, 400); require(r"drag: app/edit on the shelf", k, 15)
+    time.sleep(0.8); q.mon("screendump target/shots/shelf-off.ppm", 1.0); print("shot shelf-off")
+    keys("esc"); require(r"drag: given up", k, 15); q.mon("mouse_button 0", 0.3)
+    if "shelf: keeps" in log()[k:] or shelf_items(q) != items: failures.append("shelf: Escape did not leave the icon where it was")
+    # A file let go on it is opened with it.
+    q.click(100, 300); q.run("nest ~/ShelfTest"); q.run("put ~/ShelfTest/one.txt one", r"out: "); q.run("shut files"); k = q.mark(); q.run("open ~/ShelfTest"); require(r"wm: open Files", k, 15); time.sleep(1.0)
+    k = q.mark(); q.drag(470 + 300, 150 + 130, *at, steps=10); require(r"drag: one\.txt from Files", k, 15); require(r"drop: 1 file\(s\) on app/edit on the shelf", k, 15)
+    require(r'wm: open app window "one\.txt" 640x440', k, 30); require(r"proc: edit: opened \(3 bytes\)", k, 30); time.sleep(1.0); q.shot("shelf-file")
+    k = q.mark(); keys("alt-f4"); require(r"wm: closed app window", k, 15); q.click(100, 300); q.run("drop ~/ShelfTest all")
     # It is this person's: the other has the usual ones, and it is there again with them.
     k = q.mark(); q.click(100, 300); q.run("become bob 2222", r"session: user bob"); require(r"a11y: \d+ saved preference\(s\) for bob", k, 60)
     if "app/edit" in shelf_items(q): failures.append("shelf: another person has what alice keeps there")
@@ -6132,7 +6144,8 @@ def shelf_work(q, require):
     if items[:6] != ["Files", "Terminal", "Find", "Settings", "app/edit", "Notes"]: failures.append(f"shelf: after coming back it has {items}")
     at = on_shelf(q, "app/edit", items); k = q.mark(); q.click(*at); require(r"shelf: app/edit\n", k, 15); require(r'wm: open app window "[^"\n]*" 640x440', k, 30)
     k = q.mark(); keys("alt-f4"); require(r"wm: closed app window", k, 15)
-    menu(at, 4); k = q.mark(); keys("k", "ret"); require(r"shelf: keeps files terminal find settings notes\n", k, 15)
+    # Dragged off the shelf it is not kept there any more.
+    k = q.mark(); q.drag(*at, 400, 400); require(r"shelf: keeps files terminal find settings notes\n", k, 15)
     if "app/edit" in shelf_items(q): failures.append("shelf: a closed program that is no longer kept is still there")
     q.click(100, 300)
 

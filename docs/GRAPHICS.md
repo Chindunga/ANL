@@ -131,6 +131,15 @@ the text goes with the pointer, drawn like a menu over the windows, on every dis
   and minimised ones come up too.
 - **A right click** (or Shift+F10 on the keyboard) opens the item's menu: its windows by their titles, Open or New Window, Keep on the Shelf, Move Left and
   Move Right, and Close Window or Close All Windows. What is kept, and its order, is a choice of each person's (`shelf` in `~/.aura-prefs`; up to 20 apps).
+- **Dragging an icon** takes it to another place among what is kept. Off the shelf it is not kept there any more (`Remove from the Shelf` under the icon
+  says so before it is let go), and an open app that is dragged among them is kept from then on. Escape leaves all as it was. The public folder stays where it is.
+  A click counts when the button comes up, over the icon on which it went down.
+- **Files let go on an icon** are opened with it, up to eight at once: texts with Notes (one) and the Text Editor, pictures with Pictures, sound and films with the Player,
+  packages with Software, and other kinds with the app that [says it opens them](APP-PACKAGES.md#kinds-of-file). The Terminal gets their paths, the public folder
+  a copy of them, or the files themselves where Files would move them. What takes them lights up. Dropping gives an app no right to read: it is asked for as with any other file.
+- **Something held over the icon of what is open** for 0.7 s brings its window to the front, so that it can be let go there.
+- **While an app starts** the light under its icon grows and fades until its first window comes, 12 seconds at most. With Reduce Motion, or without animations,
+  it is half as bright as that of an open one and still. `gfx/src/desktop/shelfdrag.rs` has all of this.
 - **Its name** shows above the icon that the pointer or the keyboard is on.
 - **When it gets full** the icons shrink, down to two fifths. Whatever does not fit then is reached with Alt+Tab, the Window menu and the Task Manager.
 - Programs that belong to no package (developer programs started in the Terminal) have an icon for each window, with the general sign, and cannot be kept.

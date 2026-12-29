@@ -11,7 +11,10 @@
 - Network: a peer can no longer make the computer send its answers in packets of a single byte (the smallest segment is 48 bytes, as on Linux), and TCP headers in pieces are dropped.
 - Screens with small pixels: windows, text and controls are drawn larger there, and sharp, in programs too (ABI 1.45, SDK 1.23): Pictures and PDF Viewer show more of a picture or page in the same space. The size suits the screen by itself, or is chosen in Settings > Appearance or with `display scale` (100 to 300%), and is kept per person.
 - The shelf shows every app that is open, with its own icon, and its name under the pointer. A right click shows its windows; there an app can be kept on the shelf, moved and closed. Each person's choice is kept. Apps bring their icon in their manifest (`icon =`, [how](docs/APP-PACKAGES.md#the-icon)); earlier systems refuse packages that have one.
+- Icons on the shelf are dragged to where they belong, or off it; files let go on an icon are opened with that app; and a light under the icon shows that an app is starting. A question that a program asks shows the program's own icon.
 - The Task Manager's Windows page shows programs' windows too, not only those of the system.
+- Rebuilding a whole system disk from a backup (`aurafs tm-rebuild`) works again. It stopped at the first folder, for as long as restores change nothing that exists.
+- A film in the Player no longer draws over the edge of the window's outline on screens where things are drawn larger.
 - Ctrl+C pressed right after Enter is no longer lost. A long copy or a program went on before.
 - Windows open, close and go to the shelf with a short movement, on computers that draw fast enough. Menus, panels, notes, another desktop, and light and dark fade in and out. Reduce Motion turns it off, and so does `theme effects windows off`.
 - Find keeps long names, paths and searches inside its panel. They ran out over the desktop before.

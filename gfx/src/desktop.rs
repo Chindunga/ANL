@@ -50,6 +50,7 @@ pub mod place;
 mod region;
 mod select;
 mod shelf;
+mod shelfdrag;
 pub use shelf::Do;
 mod shoot;
 mod sound;
@@ -150,6 +151,8 @@ pub const REPEATS: [&str; 4] = ["off", "slow", "normal", "fast"];
 const EDITOR: &str = "edit";
 /// The app that shows them, by the name `run` knows.
 const PICTURES: &str = "pictures";
+/// The folder everybody shares.
+const PUBLIC: &str = "/public";
 
 /// Whether Files opens this in Pictures (`pictures::is_picture` is what that reads).
 pub fn is_picture(path: &str) -> bool { path.rsplit_once('.').is_some_and(|(_, e)| ["png", "jpg", "jpeg", "bmp"].iter().any(|p| e.eq_ignore_ascii_case(p))) }
@@ -1389,6 +1392,7 @@ impl Desktop {
         self.dirty_region(Region::new(0, 0, self.w as u32, BAR_H as u32));
         self.move_window(motion::Way::Open, self.wins.len() - 1);
         self.again_opened(app, prog);
+        self.shelf_started(prog);
         Some(addr)
     }
 
@@ -2024,7 +2028,10 @@ impl Desktop {
     fn start_app(&mut self, name: &str, file: &str, p: &mut dyn Provider) -> bool {
         let r = p.start_app(name, file);
         self.trace.push(format!("event: start {}: {}", name, r.as_ref().map_or_else(|e| e.as_str(), |_| "ok")));
-        if let Err(e) = &r { self.news(&format!("{} did not start", name), e, true, Vec::new()); }
+        match &r {
+            Ok(()) => self.shelf_starts(name, p),
+            Err(e) => self.news(&format!("{} did not start", name), e, true, Vec::new()),
+        }
         r.is_ok()
     }
 
@@ -2255,6 +2262,7 @@ impl Desktop {
         }
         if let Some(t) = self.motion_wake() { soon(t); }
         if let Some(t) = self.fade_wake() { soon(t); }
+        if let Some(t) = self.shelf_wake() { soon(t); }
         if let Some(s) = &self.switcher { soon(s.2); }
         if let Some(t) = self.desk_told { soon(t); }
         if let Some(t) = self.typing.told { soon(t); }
@@ -2323,6 +2331,8 @@ impl Desktop {
         self.asking = None;
         self.switcher = None;
         (self.file_drag, self.files.over, self.files.band) = (None, None, None);
+        self.shelf_gives_up();
+        self.shelf_passed_by();
         (self.text_drag, self.label) = (None, None);
         // As `notify_with` has it: whoever is at the screen now reads warnings only.
         self.toast.take_if(|t| !t.warn);
@@ -2366,6 +2376,7 @@ impl Desktop {
         if self.band_tick() { r = Redraw::Full; }
         if self.motion_tick() { r = Redraw::Full; }
         if self.fade_tick() { r = Redraw::Full; }
+        if self.shelf_tick(p) { r = Redraw::Full; }
         if let Some(l) = self.locked.as_mut() {
             if l.issued.is_some() && now_ms >= l.issued_until {
                 l.toggle_reset();
@@ -2443,7 +2454,7 @@ impl Desktop {
             let now = p.pending_elevation();
             if now.as_ref() != self.elevate.as_ref().map(|e| &e.req) {
                 match now {
-                    Some(req) => { self.trace.push(format!("elevate: show {} pid {}", req.program, req.pid)); self.elevate = Some(sysui::ElevState { req, pin: lock::secret_field(), msg: String::new() }); }
+                    Some(req) => { self.meet(&req.program, p); self.trace.push(format!("elevate: show {} pid {}", req.program, req.pid)); self.elevate = Some(sysui::ElevState { req, pin: lock::secret_field(), msg: String::new() }); }
                     None => { self.trace.push(String::from("elevate: closed")); self.elevate = None; }
                 }
                 self.dirty_all();
@@ -2452,6 +2463,7 @@ impl Desktop {
         }
         if self.locked.is_none() && self.prompt.is_none() && self.elevate.is_none() {
             if let Some(req) = p.pending_prompt() {
+                self.meet(&req.app, p);
                 self.trace.push(format!("prompt: show {} {}", req.app, Self::perm_name(req.perm)));
                 self.prompt = Some((req, 0));
                 self.dirty_all();
@@ -2699,9 +2711,9 @@ impl Desktop {
         }
         if let Event::Key(Key::Shot(what)) = ev { return self.shoot(what); }
         if let Some(r) = self.pick_event(ev) { return r; }
-        // Escape ends a drag, and so does a question on the screen.
+        // Escape ends a drag, and so do the other button and a question on the screen.
         let asked = self.asked();
-        if (asked || ev == Event::Key(Key::Escape)) && self.drag_ends() && !asked { self.trace.push(String::from("drag: given up")); return Redraw::Full; }
+        if (asked || matches!(ev, Event::Menu | Event::Key(Key::Escape))) && self.drag_ends() && !asked { self.trace.push(String::from("drag: given up")); return Redraw::Full; }
         if self.elevate.is_some() { return self.elevate_event(ev, p); }
         if self.prompt.is_some() { return self.prompt_event(ev, p); }
         if self.sheet.is_some() { return self.sheet_event(ev, p); }
@@ -2721,6 +2733,7 @@ impl Desktop {
                     if let Some(pt) = self.client_point(slot) { self.pointer_event(id, SURF_PTR_MOVE, pt); }
                     return Redraw::Cursor;
                 }
+                if self.shelf.held.is_some() && self.button { return self.shelf_carry(); }
                 if self.file_drag.is_some() && self.button { return self.file_moved(); }
                 if self.text_drag.is_some() && self.button { return self.text_moved(); }
                 if let Some((app, edges, r0, px, py)) = self.resize {
@@ -2795,6 +2808,7 @@ impl Desktop {
                     if had_keyboard_focus { self.dirty_all(); return Redraw::Full; }
                     return result;
                 }
+                if let Some(r) = self.shelf_release(p) { return r; }
                 if self.text_drag.is_some() { return self.drop_text(p); }
                 if let Some(d) = self.file_drag.take() {
                     if self.files.over.take().is_some() { self.mark_content(App::Files); }
@@ -2993,8 +3007,7 @@ impl Desktop {
         let place = self.shelf_place();
         if place.contains(x, y) {
             let Some(it) = place.at(x) else { return Redraw::None };
-            self.shelf_click(it, p);
-            return Redraw::Full;
+            return self.shelf_press(it);
         }
         // Windows, top-most first.
         let x = self.cursor.0 as f32;
@@ -5175,6 +5188,7 @@ impl Desktop {
         self.draw_caption();
         // Beside the pointer, and round a part of the screen.
         self.comp.back.turn(0);
+        self.draw_held();
         self.draw_label();
         self.draw_pick();
         self.draw_fades();

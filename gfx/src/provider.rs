@@ -218,6 +218,8 @@ pub struct AppFace {
     pub name: String, pub title: String,
     /// The drawing its manifest has (`apppkg::icon`), or "".
     pub icon: String,
+    /// What the names of the files it opens end in, in small letters (its manifest's `opens`).
+    pub opens: Vec<String>,
 }
 
 /// A package in the Software app: from a catalog, installed, or both.

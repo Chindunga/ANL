@@ -35,7 +35,7 @@ impl Provider for Full {
     }
     fn app_face(&mut self, app: &str) -> Option<AppFace> {
         let icon = match app { "paint" => "#C02020 #801010; disc 50 50 30 #FFFFFF", "sketch" => "#2040C0 #102080; box 20 20 60 60 8 #FFFFFF80", "tunes" => "", _ => return None };
-        Some(AppFace { name: app.into(), title: app.into(), icon: icon.into() })
+        Some(AppFace { name: app.into(), title: app.into(), icon: icon.into(), opens: Vec::new() })
     }
     fn start_app(&mut self, app: &str, _: &str) -> Result<(), String> { self.ask(format!("start {app}")).map(|_| ()) }
     fn set_user_perm(&mut self, a: &str, p: u16, on: bool) -> Result<(), String> { self.ask(format!("{a} {p} {on}")).map(|_| ()) }

@@ -670,16 +670,37 @@ pub fn shelf_layout(of: &[ShelfItem], w: f32, h: f32) -> ShelfPlace {
     out
 }
 
-/// `signs`: the icon of each item, and whether it is open.
-pub fn shelf(cv: &mut Canvas, place: &ShelfPlace, signs: &[(icons::Sign, bool)], accent: Color) {
+/// How an item of the shelf is drawn.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct ShelfLook {
+    /// It has a light under it.
+    pub open: bool,
+    /// Its program is on its way: how bright the light is, of [`SHELF_LIGHTS`]. 0: it is not.
+    pub light: u8,
+    /// The button is down on it.
+    pub pressed: bool,
+    /// It is in the pointer's hand: its place is empty.
+    pub away: bool,
+    /// What is held would go there.
+    pub lit: bool,
+}
+pub const SHELF_LIGHTS: u8 = 8;
+
+/// `signs`: the icon of each item, and how it is drawn.
+pub fn shelf(cv: &mut Canvas, place: &ShelfPlace, signs: &[(icons::Sign, ShelfLook)], accent: Color) {
     let (sx, sy, sw) = (place.x, place.y, place.w);
     cv.shadow(sx, sy + 6.0, sw, SHELF_H, SHELF_R, 18.0, BLACK, 0.45);
     cv.glass(sx, sy, sw, SHELF_H, SHELF_R, 12, GLASS_TINT, 0.64);
     cv.stroke_rrect(sx, sy, sw, SHELF_H, SHELF_R, 1.0, WHITE, 0.24);
-    for ((it, ix), (sign, open)) in place.items().iter().zip(signs) {
+    for ((it, ix), (sign, look)) in place.items().iter().zip(signs) {
         if *it == ShelfItem::Public { cv.fill_rect((ix - place.icon * 0.5 - 15.0) as i32, (sy + 14.0) as i32, 1, 36, WHITE, 0.18); }
-        sign.draw(cv, *ix, sy + SHELF_MID, place.icon);
-        if *open { cv.fill_circle(*ix, sy + SHELF_H - 6.5, 2.5, accent, 1.0); }
+        if look.away { continue; }
+        let (d, y) = (place.icon, sy + SHELF_MID);
+        if look.lit { cv.fill_rrect(ix - d * 0.5 - 5.0, y - d * 0.5 - 5.0, d + 10.0, d + 10.0, d * 0.28 + 5.0, WHITE, 0.55); }
+        sign.draw(cv, *ix, y, d);
+        if look.pressed { cv.fill_rrect(ix - d * 0.5, y - d * 0.5, d, d, d * 0.28, BLACK, 0.32); }
+        let light = if look.light > 0 { look.light as f32 / SHELF_LIGHTS as f32 } else if look.open { 1.0 } else { continue };
+        cv.fill_circle(*ix, sy + SHELF_H - 6.5, 2.5, accent, light);
     }
 }
 /// The middle of its icons, from its upper edge.

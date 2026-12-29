@@ -26,11 +26,12 @@ const LABEL_AT: (i32, i32) = (16, 18);
 
 impl Desktop {
     fn next_token(&mut self) -> u32 { self.next_drop = self.next_drop.wrapping_add(1).max(1); self.next_drop }
-    fn far(&self, x: i32, y: i32) -> bool { (self.cursor.0 - x).abs() > DRAG_START || (self.cursor.1 - y).abs() > DRAG_START }
+    pub(super) fn far(&self, x: i32, y: i32) -> bool { (self.cursor.0 - x).abs() > DRAG_START || (self.cursor.1 - y).abs() > DRAG_START }
 
     // ------------------------------------------------------------ the label
 
-    fn show_label(&mut self, text: &str) {
+    pub(super) fn show_label(&mut self, text: &str) {
+        self.label_shows();
         let line: String = text.trim().lines().next().unwrap_or("").chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect();
         let text = self.fonts.fit(crate::text::Face::Regular, 13.0, &line, LABEL_MAX, "\u{2026}");
         let w = libm::ceilf(self.fonts.measure(crate::text::Face::Regular, 13.0, &text, 0.0)) as i32 + 20;
@@ -49,18 +50,27 @@ impl Desktop {
         if let Some(l) = &mut self.label { (l.x, l.y) = to; }
         self.label_shows();
     }
-    fn label_goes(&mut self) { self.label_shows(); self.label = None; }
-
-    pub(super) fn draw_label(&mut self) {
-        let Some(l) = &self.label else { return };
-        let (x0, y0, x1, y1) = (l.x, l.y, l.x + l.w, l.y + LABEL_H);
-        // On every output it reaches.
+    pub(super) fn label_goes(&mut self) { self.label_shows(); self.label = None; }
+    /// It stands under a point, with its middle there.
+    pub(super) fn label_under(&mut self, x: f32, y: f32) {
+        self.label_shows();
+        if let Some(l) = &mut self.label { (l.x, l.y) = (x as i32 - l.w / 2, y as i32); }
+        self.label_shows();
+    }
+    /// Where something beside the pointer is drawn: on every output it reaches, the part of the picture and how far it is moved there.
+    pub(super) fn on_outputs(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<((usize, usize, usize, usize), (i32, i32))> {
         let mut on = vec![((0, 0, if self.comp.fold.is_some() { self.w } else { self.comp.back.w }, self.h), (0, 0))];
         if let Some(f) = self.comp.fold {
             for p in f.parts().iter().filter(|p| p.reaches(x0, y0, x1, y1)) { let c = p.canvas(); on.push(((c.0 as usize, 0, c.2 as usize, (c.3 as usize).min(self.h)), p.shift())); }
         }
+        on
+    }
+
+    pub(super) fn draw_label(&mut self) {
+        let Some(l) = &self.label else { return };
+        let (x0, y0, x1, y1) = (l.x, l.y, l.x + l.w, l.y + LABEL_H);
         let clip = self.comp.back.clip();
-        for (c, (dx, dy)) in on {
+        for (c, (dx, dy)) in self.on_outputs(x0, y0, x1, y1) {
             self.comp.back.set_clip(Some(c));
             let (x, y) = ((x0 + dx) as f32, (y0 + dy) as f32);
             self.comp.back.fill_rrect(x, y, l.w as f32, LABEL_H as f32, 7.0, self.accent, 0.94);
@@ -72,9 +82,11 @@ impl Desktop {
     /// What is dragged is let go of without going anywhere. False: nothing is.
     pub(super) fn drag_ends(&mut self) -> bool {
         self.file_drag = None;
+        self.shelf_passed_by();
+        let icon = self.shelf_gives_up();
         if self.files.over.take().is_some() { self.mark_content(App::Files); }
         if let Some(id) = self.text_drag.take().and_then(|d| d.over) { self.pointer_event(id, SURF_PTR_AWAY, (0, 0)); }
-        if self.label.is_none() { return false; }
+        if self.label.is_none() { return icon; }
         self.label_goes();
         true
     }
@@ -95,6 +107,7 @@ impl Desktop {
         self.label_moves();
         let over = self.files_over().map(|o| o.1);
         if over != self.files.over { self.files.over = over; self.mark_content(App::Files); }
+        self.shelf_passed(true);
         Redraw::Full
     }
 
@@ -122,6 +135,7 @@ impl Desktop {
         let before = core::mem::replace(&mut d.over, to.map(|t| t.0));
         if let Some(old) = before.filter(|o| Some(*o) != to.map(|t| t.0)) { self.pointer_event(old, SURF_PTR_AWAY, (0, 0)); }
         if let Some((id, at)) = to { self.pointer_event(id, SURF_PTR_OVER, at); }
+        self.shelf_passed(false);
         Redraw::Full
     }
 
@@ -178,28 +192,34 @@ impl Desktop {
         line.chars().count()
     }
 
-    /// Files dragged out of Files were let go: in a folder or place there, on the Terminal, whose line gets their paths, or on a
+    /// Types the paths of files into the Terminal.
+    pub(super) fn term_paths(&mut self, all: &[String], p: &dyn Provider) {
+        // A name with a quotation mark or a line break in it cannot be written on a line.
+        let mut line = String::new();
+        for f in all.iter().filter(|f| !f.contains(|c: char| c == '"' || c.is_control())) {
+            if f.contains(char::is_whitespace) { line.push_str(&format!("\"{}\" ", f)); } else { line.push_str(&format!("{} ", f)); }
+        }
+        if self.term.input.chars().last().is_some_and(|c| !c.is_whitespace()) { line.insert(0, ' '); }
+        self.term_type(&line, p);
+    }
+
+    /// Files dragged out of Files were let go: on the shelf, in a folder or place there, on the Terminal, whose line gets their paths, or on a
     /// program window's content.
     pub(super) fn drop_file(&mut self, path: String, p: &mut dyn Provider) {
         self.label_goes();
         let name = path.rsplit('/').next().unwrap_or("").to_string();
-        let Some(i) = self.under_pointer() else { self.trace.push(format!("drop: {} on the desktop (nothing takes it)", name)); return };
         // All that was chosen with it comes along.
         let all: Vec<String> = self.files.chosen().into_iter().map(|i| Self::join(&self.files.path, &self.files.items[i].name)).collect();
+        if self.shelf_dropped(&all, p) { return; }
+        let Some(i) = self.under_pointer() else { self.trace.push(format!("drop: {} on the desktop (nothing takes it)", name)); return };
         match self.wins[i].app {
             App::Files => {
                 match self.files_over() { Some((dir, _)) => self.files_dropped(all, &dir, p), None => self.trace.push(format!("drop: {} beside the folders of Files", name)) }
                 return;
             }
             App::Terminal => {
-                // A name with a quotation mark or a line break in it cannot be written on a line.
-                let mut line = String::new();
-                for f in all.iter().filter(|f| !f.contains(|c: char| c == '"' || c.is_control())) {
-                    if f.contains(char::is_whitespace) { line.push_str(&format!("\"{}\" ", f)); } else { line.push_str(&format!("{} ", f)); }
-                }
-                if self.term.input.chars().last().is_some_and(|c| !c.is_whitespace()) { line.insert(0, ' '); }
                 if i + 1 != self.wins.len() { self.raise(i); }
-                self.term_type(&line, p);
+                self.term_paths(&all, p);
                 self.trace.push(format!("drop: {} on Terminal ({} path(s))", name, all.len()));
                 return;
             }
@@ -224,6 +244,7 @@ impl Desktop {
             return Redraw::Full;
         }
         self.label_goes();
+        self.shelf_passed_by();
         let n = d.text.chars().count();
         let Some(i) = self.under_pointer() else { self.trace.push(format!("drop: {} character(s) on the desktop (nothing takes them)", n)); return Redraw::Full };
         let app = self.wins[i].app;

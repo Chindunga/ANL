@@ -1,7 +1,7 @@
 //! The shelf: what is kept on it, what is open beside that, its menus, and the icons programs bring.
 mod common;
 use aurora_gfx::a11y::{Node, Role};
-use aurora_gfx::provider::{AppFace, Effect, Found, Item, Provider, Run};
+use aurora_gfx::provider::{Answer, AppFace, Effect, Found, Item, PromptReq, Provider, Run};
 use aurora_gfx::{App, Desktop, Event, Key};
 use std::collections::BTreeMap;
 
@@ -9,13 +9,16 @@ const RED: &str = "#C02020 #801010; disc 50 50 30 #FFFFFF";
 const BLUE: &str = "#2040C0 #102080; box 20 20 60 60 8 #FFFFFF";
 
 /// Two people with what they keep, and the apps there are.
-struct Sys { who: &'static str, kept: BTreeMap<(&'static str, String), String>, apps: Vec<AppFace>, asked: Vec<String> }
+struct Sys { who: &'static str, kept: BTreeMap<(&'static str, String), String>, apps: Vec<AppFace>, asked: Vec<String>, files: Vec<&'static str>, question: Option<PromptReq> }
 impl Provider for Sys {
     fn user_name(&self) -> String { self.who.into() }
     fn is_admin(&self) -> bool { false }
     fn home(&self) -> String { format!("/home/{}", self.who) }
     fn prompt(&self) -> String { "$".into() }
-    fn list(&mut self, _: &str) -> Result<Vec<Item>, String> { Ok(Vec::new()) }
+    fn list(&mut self, dir: &str) -> Result<Vec<Item>, String> {
+        let of = |n: &&str| Item { name: n.trim_end_matches('/').into(), folder: n.ends_with('/'), public: false, size: 5, encrypted: false, system: false };
+        Ok(if dir == self.home() { self.files.iter().map(of).collect() } else { Vec::new() })
+    }
     fn read_text(&mut self, p: &str) -> Result<String, String> {
         if !p.ends_with("/.aura-prefs") { return Err("no".into()); }
         Ok(self.kept.iter().filter(|(k, _)| k.0 == self.who).map(|(k, v)| format!("{} {v}\n", k.1)).collect())
@@ -27,6 +30,9 @@ impl Provider for Sys {
         self.asked.push(format!("{app} {file}").trim().into());
         if self.app_face(app).is_some() { Ok(()) } else { Err("no such installed app".into()) }
     }
+    fn pending_prompt(&mut self) -> Option<PromptReq> { self.question.clone() }
+    fn answer_prompt(&mut self, _: Answer) { self.question = None; }
+    fn opener(&mut self, ending: &str) -> Option<String> { self.apps.iter().find(|a| a.opens.iter().any(|e| e == ending)).map(|a| a.name.clone()) }
     fn app_face(&mut self, app: &str) -> Option<AppFace> { self.apps.iter().find(|a| a.name == app || a.title == app).cloned() }
     fn keep(&mut self, key: &str, value: &str) -> Result<(), String> { self.kept.insert((self.who, key.into()), value.into()); Ok(()) }
     fn free_text(&mut self) -> String { String::new() }
@@ -35,12 +41,12 @@ impl Provider for Sys {
     fn complete(&self, _: &str) -> Vec<String> { Vec::new() }
 }
 
-fn face(name: &str, title: &str, icon: &str) -> AppFace { AppFace { name: name.into(), title: title.into(), icon: icon.into() } }
+fn face(name: &str, title: &str, icon: &str) -> AppFace { AppFace { name: name.into(), title: title.into(), icon: icon.into(), opens: Vec::new() } }
 
 struct T { d: Desktop, p: Sys }
 impl T {
     fn new() -> T {
-        let p = Sys { who: "alice", kept: BTreeMap::new(), apps: vec![face("paint", "Paint", RED), face("tunes", "Tunes", "")], asked: Vec::new() };
+        let p = Sys { who: "alice", kept: BTreeMap::new(), apps: vec![face("paint", "Paint", RED), face("tunes", "Tunes", "")], asked: Vec::new(), files: Vec::new(), question: None };
         let mut t = T { d: common::desktop(), p };
         while let Some(a) = t.d.focused() { t.d.close(a); }
         t.d.tick(1_000, &mut t.p);
@@ -298,4 +304,233 @@ fn what_is_kept_is_checked() {
     for ok in ["-", "files", "files app/paint terminal", "tasks software player"] { assert!(known("shelf", ok), "{ok}"); }
     let long = (0..21).map(|n| format!("app/a{n}")).collect::<Vec<_>>().join(" ");
     for no in ["", "files files", "public", "files  notes", "app/", "app/../x", "app/Pa int", "paint", "- files", &long] { assert!(!known("shelf", no), "{no}"); }
+}
+
+/// Where something is, for the pointer.
+fn middle(r: aurora_gfx::desktop::Rect) -> (i32, i32) { ((r.x + r.w * 0.5) as i32, (r.y + r.h * 0.5) as i32) }
+
+impl T {
+    fn at(&self, name: &str) -> (i32, i32) { middle(self.shelf().children.into_iter().find(|n| n.name == name).unwrap_or_else(|| panic!("{name}: {}", self.on())).bounds) }
+    fn go(&mut self, (x, y): (i32, i32)) { self.ev(Event::Pointer { x, y }); }
+    /// Takes hold of what is at `from` and brings it to `to`, on the way as a hand does.
+    fn take(&mut self, from: (i32, i32), to: (i32, i32)) {
+        self.go(from);
+        self.ev(Event::Button(true));
+        for i in 1..=8 { self.go((from.0 + (to.0 - from.0) * i / 8, from.1 + (to.1 - from.1) * i / 8)); }
+    }
+    fn said(&self, what: &str) -> bool { self.d.trace.iter().any(|t| t == what) }
+    /// A file in the window of Files.
+    fn file(&self, name: &str) -> (i32, i32) {
+        fn find(n: &Node, name: &str) -> Option<aurora_gfx::desktop::Rect> { if n.role == Role::ListItem && n.name.starts_with(name) { Some(n.bounds) } else { n.children.iter().find_map(|c| find(c, name)) } }
+        middle(find(&self.d.a11y_tree(), name).unwrap_or_else(|| panic!("{name} is not in Files")))
+    }
+}
+
+#[test]
+fn an_icon_is_dragged_to_where_it_belongs() {
+    for rtl in [false, true] {
+        let mut t = T::new();
+        t.d.locale.rtl = rtl;
+        t.d.set_theme(false);
+        t.draw();
+        let to = t.at("Settings");
+        t.take(t.at("Files"), to);
+        // It shows already what letting go makes of it, and nothing is kept yet.
+        assert_eq!((t.on(), t.kept()), ("Terminal, Find, Settings, Files, Notes, Public folder".into(), None));
+        t.ev(Event::Button(false));
+        assert_eq!((t.on(), t.kept()), ("Terminal, Find, Settings, Files, Notes, Public folder".into(), Some("terminal find settings files notes")));
+        assert!(t.said("shelf: keeps terminal find settings files notes") && !t.said("shelf: Files"), "{:?}", t.d.trace);
+        // Escape puts it back, and letting go then does nothing.
+        t.take(t.at("Notes"), t.at("Terminal"));
+        assert_eq!(t.on(), "Notes, Terminal, Find, Settings, Files, Public folder");
+        t.key(Key::Escape);
+        assert_eq!(t.on(), "Terminal, Find, Settings, Files, Notes, Public folder");
+        t.ev(Event::Button(false));
+        assert_eq!((t.kept(), t.d.focused()), (Some("terminal find settings files notes"), None));
+        // Beyond the last it is the last, and the public folder stays behind it.
+        let end = t.at("Public folder");
+        t.take(t.at("Terminal"), end);
+        t.ev(Event::Button(false));
+        assert_eq!(t.on(), "Find, Settings, Files, Notes, Terminal, Public folder");
+        t.take(end, t.at("Find"));
+        t.ev(Event::Button(false));
+        assert_eq!(t.on(), "Find, Settings, Files, Notes, Terminal, Public folder");
+        // Off the shelf it goes, and back on it comes back.
+        let (at, off) = (t.at("Files"), (640, 300));
+        t.take(at, off);
+        assert_eq!(t.on(), "Find, Settings, Notes, Terminal, Public folder");
+        t.go(at);
+        assert_eq!(t.on(), "Find, Settings, Files, Notes, Terminal, Public folder");
+        t.ev(Event::Button(false));
+        assert!(t.said("shelf: as it was"));
+        t.take(at, off);
+        t.ev(Event::Button(false));
+        assert_eq!((t.on(), t.kept()), ("Find, Settings, Notes, Terminal, Public folder".into(), Some("find settings notes terminal")));
+        // Without moving it is a click, when the button comes up.
+        t.to("Settings");
+        t.ev(Event::Button(true));
+        assert_eq!(t.d.focused(), None);
+        t.ev(Event::Button(false));
+        assert_eq!(t.d.focused(), Some(App::Settings));
+    }
+}
+
+#[test]
+fn what_is_open_is_kept_by_dragging_it() {
+    let mut t = T::new();
+    t.window(7, "paint", "sea.png");
+    t.window(9, "", "Demo");
+    assert_eq!(t.on(), "Files, Terminal, Find, Settings, Notes, Paint., Demo., Public folder");
+    // Among what is only open it goes nowhere.
+    t.take(t.at("Paint"), t.at("Demo"));
+    t.ev(Event::Button(false));
+    assert_eq!((t.on(), t.kept()), ("Files, Terminal, Find, Settings, Notes, Paint., Demo., Public folder".into(), None));
+    t.take(t.at("Paint"), t.at("Terminal"));
+    t.ev(Event::Button(false));
+    assert_eq!((t.on(), t.kept()), ("Files, Paint., Terminal, Find, Settings, Notes, Demo., Public folder".into(), Some("files app/paint terminal find settings notes")));
+    // A window of no app can't be kept.
+    t.take(t.at("Demo"), t.at("Files"));
+    t.ev(Event::Button(false));
+    assert_eq!(t.kept(), Some("files app/paint terminal find settings notes"));
+    // Taken off, it is there as long as it is open.
+    t.take(t.at("Paint"), (200, 200));
+    t.ev(Event::Button(false));
+    assert_eq!((t.on(), t.kept()), ("Files, Terminal, Find, Settings, Notes, Paint., Demo., Public folder".into(), Some("files terminal find settings notes")));
+    // Somebody else's turn while an icon is in the hand: nothing of it is theirs, and it is not kept.
+    t.take(t.at("Files"), (200, 200));
+    t.sign_in("bob");
+    assert_eq!((t.on().starts_with("Files, Terminal"), t.kept()), (true, None));
+    t.ev(Event::Button(false));
+    assert_eq!(t.kept(), None);
+    t.sign_in("alice");
+    assert_eq!(t.kept(), Some("files terminal find settings notes"));
+}
+
+#[test]
+fn files_are_let_go_on_what_opens_them() {
+    let mut t = T::new();
+    t.p.files = vec!["a letter.txt", "sea.pnt", "sky.pnt", "song.mp3", "Trip/"];
+    t.p.apps[0].opens = vec!["pnt".into()];
+    t.p.kept.insert(("alice", "shelf".into()), "files terminal notes app/paint app/tunes player settings".into());
+    t.sign_in("alice");
+    t.d.navigate("/home/alice", &mut t.p);
+    t.d.ensure_open(App::Files, &mut t.p);
+    t.draw();
+    t.p.asked.clear();
+    let drag = |t: &mut T, file: &str, to: &str| { let (from, to) = (t.file(file), t.at(to)); t.take(from, to); t.ev(Event::Button(false)); };
+    // Only what says that it opens such files gets one.
+    drag(&mut t, "sea.pnt", "Tunes");
+    drag(&mut t, "a letter.txt", "Paint");
+    drag(&mut t, "Trip", "Paint");
+    drag(&mut t, "song.mp3", "Settings");
+    assert!(t.p.asked.is_empty(), "{:?}", t.p.asked);
+    drag(&mut t, "sea.pnt", "Paint");
+    assert_eq!(t.p.asked, ["paint /home/alice/sea.pnt"]);
+    assert!(t.said("drop: 1 file(s) on app/paint on the shelf"));
+    // Several at once.
+    t.go(t.file("sky.pnt"));
+    t.ev(Event::With { ctrl: true, shift: false });
+    t.ev(Event::Button(true));
+    t.ev(Event::Button(false));
+    drag(&mut t, "sea.pnt", "Paint");
+    assert_eq!(t.p.asked[1..], ["paint /home/alice/sea.pnt", "paint /home/alice/sky.pnt"]);
+    // The desktop's own.
+    drag(&mut t, "a letter.txt", "Notes");
+    assert_eq!((t.d.focused(), t.d.notes.path.as_str()), (Some(App::Notes), "/home/alice/a letter.txt"));
+    t.d.close(App::Notes);
+    drag(&mut t, "song.mp3", "Player");
+    assert_eq!(t.d.focused(), Some(App::Player));
+    t.d.close(App::Player);
+    drag(&mut t, "a letter.txt", "Terminal");
+    assert_eq!((t.d.focused(), t.d.term.input.as_str()), (Some(App::Terminal), "\"/home/alice/a letter.txt\" "));
+}
+
+#[test]
+fn a_window_comes_to_what_rests_on_its_icon() {
+    let mut t = T::new();
+    t.p.files = vec!["sea.pnt"];
+    t.window(7, "paint", "sky.pnt");
+    t.d.navigate("/home/alice", &mut t.p);
+    t.d.ensure_open(App::Files, &mut t.p);
+    t.draw();
+    t.d.tick(5_000, &mut t.p);
+    t.take(t.file("sea.pnt"), t.at("Paint"));
+    assert_eq!((t.d.focused(), t.d.next_wake().min(5_700)), (Some(App::Files), 5_700));
+    t.d.tick(5_699, &mut t.p);
+    assert_eq!(t.d.focused(), Some(App::Files));
+    t.d.tick(5_700, &mut t.p);
+    t.draw();
+    assert!(matches!(t.d.focused(), Some(App::Client(_))) && t.said("shelf: app/paint comes to the front for what is held"), "{:?}", t.d.trace);
+    // Once, and what is held can be let go in the window.
+    assert!(t.d.next_wake() > 5_700);
+    let r = t.d.wins.last().unwrap().r;
+    t.go(middle(r));
+    t.ev(Event::Button(false));
+    assert!(t.d.trace.iter().any(|l| l.starts_with("drop: sea.pnt on app window \"sky.pnt\"")), "{:?}", t.d.trace);
+}
+
+#[test]
+fn a_program_that_starts_has_a_light() {
+    let mut t = T::new();
+    let value = |t: &T, n: &str| t.shelf().children.iter().find(|c| c.name == n).map(|c| c.value.clone());
+    t.p.kept.insert(("alice", "shelf".into()), "files app/paint".into());
+    t.sign_in("alice");
+    let now = 30_000;
+    t.d.tick(now, &mut t.p);
+    t.click("Paint");
+    assert_eq!(value(&t, "Paint").as_deref(), Some("starting"));
+    let still = t.d.back().px.clone();
+    let wake = t.d.next_wake();
+    assert!(wake > now && wake <= now + 100, "{wake}");
+    t.d.tick(wake, &mut t.p);
+    t.draw();
+    assert!(t.d.back().px != still, "the light does not move");
+    // Its window comes.
+    t.window(7, "paint", "sea.png");
+    assert_eq!(value(&t, "Paint").as_deref(), Some("running"));
+    assert!(t.d.next_wake() > wake + 100);
+    // One that is not kept is there while it starts, and goes when no window comes.
+    t.d.open_file("/home/alice/letter.zip", &mut t.p);
+    assert_eq!(value(&t, "Tunes"), None);
+    t.d.set_effect("animations", false);
+    t.p.apps[1].opens = vec!["zip".into()];
+    t.d.tick(40_000, &mut t.p);
+    t.d.open_file("/home/alice/letter.zip", &mut t.p);
+    t.draw();
+    assert_eq!(value(&t, "Tunes").as_deref(), Some("starting"));
+    // (Without movement nothing wakes for it before it is given up.)
+    let wake = t.d.next_wake();
+    assert!(wake > 40_100, "{wake}");
+    t.d.tick(52_000, &mut t.p);
+    t.draw();
+    assert_eq!(value(&t, "Tunes"), None);
+    // One that does not start has none.
+    t.p.apps.retain(|a| a.name != "paint");
+    t.d.surface_gone(7);
+    t.click("Paint");
+    assert_eq!(value(&t, "Paint"), None);
+}
+
+/// Who asks for something is seen by its icon, also when it has no window yet; and when that changes, the question shows it.
+#[test]
+fn a_question_has_the_icon_of_who_asks() {
+    let mut t = T::new();
+    t.p.question = Some(PromptReq { app: "paint".into(), perm: 1, what: "/home/alice/x".into() });
+    t.d.tick(2_000, &mut t.p);
+    t.draw();
+    let reds = |t: &T| t.d.back().px.iter().filter(|p| (*p >> 16 & 255) > 120 && (*p >> 8 & 255) < 60 && (*p & 255) < 60).count();
+    let red = reds(&t);
+    assert!(red > 100, "{red}");
+    t.p.apps[0].icon = BLUE.into();
+    t.window(7, "paint", "sea.png");
+    assert!(reds(&t) < red / 10, "{}", reds(&t));
+    // One nobody has met is met while the question is there.
+    t.p.question = Some(PromptReq { app: "sketch".into(), perm: 1, what: "/home/alice/x".into() });
+    t.key(Key::Escape);
+    t.p.question = Some(PromptReq { app: "sketch".into(), perm: 1, what: "/home/alice/x".into() });
+    t.d.tick(3_000, &mut t.p);
+    t.draw();
+    t.p.apps.push(face("sketch", "Sketch", RED));
+    t.window(8, "sketch", "Sketch");
+    assert!(reds(&t) > 100);
 }

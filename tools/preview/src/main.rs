@@ -130,8 +130,10 @@ impl aurora_gfx::provider::Provider for Apps {
         let all = [include_str!("../../../userland/apps/edit.manifest"), include_str!("../../../userland/apps/pictures.manifest"), include_str!("../../../userland/apps/pdfview.manifest"),
             include_str!("../../../apps/calculator/app.manifest"), include_str!("../../../apps/archive/app.manifest"), include_str!("../../../apps/clocks/app.manifest")];
         let of = |m: &str, key: &str| m.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).unwrap_or("").to_string();
-        all.iter().map(|m| aurora_gfx::provider::AppFace { name: of(m, "name"), title: of(m, "title"), icon: of(m, "icon") }).find(|f| f.name == app || f.title == app)
+        all.iter().map(|m| aurora_gfx::provider::AppFace { name: of(m, "name"), title: of(m, "title"), icon: of(m, "icon"), opens: Vec::new() }).find(|f| f.name == app || f.title == app)
     }
+    fn opener(&mut self, _: &str) -> Option<String> { Some("archive".into()) }
+    fn start_app(&mut self, _: &str, _: &str) -> Result<(), String> { Ok(()) }
     fn user_name(&self) -> String { "alice".into() }
     fn is_admin(&self) -> bool { false }
     fn home(&self) -> String { "/home/alice".into() }
@@ -162,6 +164,16 @@ fn shelf(d: &mut Desktop) {
     d.handle(Event::Menu, p);
     d.render(); save(d.back(), "shelf-menu");
     d.handle(Event::Key(Key::Escape), p);
+    // An icon on its way to another place, over it, and one on its way off.
+    d.tick(50_000, p);
+    d.open_file("/home/alice/letters.zip", p);
+    for t in [50_100, 50_300] { d.tick(t, p); }
+    d.handle(Event::Pointer { x, y }, p); d.handle(Event::Button(true), p);
+    for (to, name) in [((x - 190, y - 6), "shelf-carried"), ((x - 260, y - 190), "shelf-off")] {
+        d.handle(Event::Pointer { x: to.0, y: to.1 }, p);
+        d.render(); save(d.back(), name);
+    }
+    d.handle(Event::Key(Key::Escape), p); d.handle(Event::Button(false), p);
     d.handle(Event::Key(Key::FocusShelf), p);
     for _ in 0..2 { d.handle(Event::Key(Key::BackTab), p); }
     d.render(); save(d.back(), "shelf-keyboard");
