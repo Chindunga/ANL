@@ -7746,7 +7746,7 @@ def wifi_smoke():
         time.sleep(3.5)   # the kernel's state check (every 3 s) has shown it on the bar
         q.run("a11y reader on", r"reader: Screen reader on")
         n = q.mark(); q.run("open settings"); require(r"wm: (open|focus) Settings", n, 15); time.sleep(0.5)
-        n = q.mark(); q.click(380 + 16 + 6 * 83 + 40, 84 + 50 + 14); require(r"settings: page Wi-Fi", n, 10)
+        n = q.mark(); q.click(380 + 16 + 566, 84 + 50 + 14); require(r"settings: page Wi-Fi", n, 10)
         require(r"wifi page: connected; 2 remembered", n, 10)
         require(r"reader: AuroraNet6, list item, WPA3-Personal, selected, 1 of 2", n, 10)
         time.sleep(0.5); q.shot("wifi-settings")

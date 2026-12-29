@@ -49,7 +49,12 @@ fn pill(cv: &mut Canvas, f: &mut Fonts, x: f32, y: f32, text: &str, c: Color, pa
 pub const SETTINGS_PAGES: [&str; 9] = ["About", "Permissions", "Appearance", "Status", "Accessibility", "Backups", "Wi-Fi", "Region", "Printers"];
 /// As wide as its word is long, and all of them narrower when the window is.
 pub fn settings_tab(w: f32, i: usize) -> Rect {
-    let wide = |k: usize| crate::theme::page_name(k).chars().count().max(5) as f32 * 6.7 + 26.0;
+    // (About as wide as the letters are, so that where a press lands is known without the fonts.)
+    let letter = |c: char| match c {
+        'i' | 'j' | 'l' | 't' | 'f' | 'r' | 'I' | ' ' | '-' => 4.4, 'm' | 'w' | 'M' | 'W' => 11.5,
+        'A'..='Z' => 9.2, '\u{600}'..='\u{6FF}' => 8.3, _ => 7.6,
+    };
+    let wide = |k: usize| crate::theme::page_name(k).chars().map(letter).sum::<f32>() + 25.0;
     let (before, all) = (0..SETTINGS_PAGES.len()).fold((0.0, 0.0), |(b, a), k| (if k < i { b + wide(k) } else { b }, a + wide(k)));
     let part = ((w - 28.0) / all).min(1.15);
     Rect::new(16.0 + before * part, TITLE_H + 4.0, wide(i) * part - 4.0, 28.0)
