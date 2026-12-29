@@ -1,0 +1,64 @@
+--- a/vfs/src/copying.rs
++++ b/vfs/src/copying.rs
+@@ -332,4 +332,61 @@
+         let r = loop { match j.step(&mut v) { Ok(false) => {} r => break r } };
+         assert_eq!((r, j.at.as_str()), (Err(FsError::Denied), "/home/alice/K/3x"));
+     }
++
++    /// Regression expectation: a file added after copying finishes has never
++    /// been moved, so the removing phase must not delete or silently lose it.
++    #[test]
++    fn moving_does_not_delete_late_source_children() {
++        let mut v = with_folder(100_000);
++        let mut j = v.moving(&ALICE, "/home/alice/Trip", "/media/stick/Trip").unwrap().unwrap();
++        while !j.copied { assert_eq!(j.step(&mut v), Ok(false)); }
++        let late = "/home/alice/Trip/late.txt";
++        v.write_file(&ALICE, late, b"created after copying", false).unwrap();
++        let outcome = loop { match j.step(&mut v) { Ok(false) => {}, r => break r } };
++        assert!(outcome.is_err(), "the move must not report success while leaving a new source child");
++        assert_eq!(v.read_file(&ALICE, late).unwrap(), b"created after copying");
++        assert!(!v.exists(&ALICE, "/media/stick/Trip/late.txt"));
++    }
++
++    #[test]
++    fn moving_does_not_delete_a_replaced_source_file() {
++        let mut v = with_folder(100_000);
++        let source = "/home/alice/Trip/a.txt";
++        let dest = "/media/stick/a.txt";
++        let mut j = v.moving(&ALICE, source, dest).unwrap().unwrap();
++        while !j.copied { assert_eq!(j.step(&mut v), Ok(false)); }
++        v.write_file(&ALICE, source, b"new source version", false).unwrap();
++        let outcome = loop { match j.step(&mut v) { Ok(false) => {}, r => break r } };
++        assert!(outcome.is_err());
++        assert_eq!(v.read_file(&ALICE, source).unwrap(), b"new source version");
++        assert_eq!(v.read_file(&ALICE, dest).unwrap(), vec![5; 5]);
++    }
++
++    #[test]
++    fn moving_does_not_delete_source_after_destination_disappears() {
++        let mut v = with_folder(100_000);
++        let source = "/home/alice/Trip/a.txt";
++        let dest = "/media/stick/a.txt";
++        let mut j = v.moving(&ALICE, source, dest).unwrap().unwrap();
++        while !j.copied { assert_eq!(j.step(&mut v), Ok(false)); }
++        v.remove(&ALICE, dest).unwrap();
++        let outcome = loop { match j.step(&mut v) { Ok(false) => {}, r => break r } };
++        assert!(outcome.is_err());
++        assert_eq!(v.read_file(&ALICE, source).unwrap(), vec![5; 5]);
++    }
++
++    #[test]
++    fn failed_copy_cleanup_does_not_delete_unrelated_destination_children() {
++        let mut v = with_folder(100_000);
++        let dest = "/media/stick/Trip";
++        let mut j = Copying::copy(&mut v, &ALICE, "/home/alice/Trip", dest).unwrap();
++        assert_eq!(j.step(&mut v), Ok(false));
++        assert!(v.exists(&ALICE, dest));
++        let late = "/media/stick/Trip/late.txt";
++        v.write_file(&ALICE, late, b"not created by the copy", false).unwrap();
++        j.fail(&mut v, FsError::Busy);
++        let outcome = loop { match j.step(&mut v) { Ok(false) => {}, r => break r } };
++        assert_eq!(outcome, Err(FsError::Busy));
++        assert_eq!(v.read_file(&ALICE, late).unwrap(), b"not created by the copy");
++    }
+ }

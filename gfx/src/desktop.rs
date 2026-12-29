@@ -454,6 +454,8 @@ pub struct Desktop {
     battery: Option<(u8, bool)>,
     /// How loud it is, its panel and its note (`desktop/sound.rs`).
     sound: sound::Sound,
+    net_spring: icons::StatusSpring,
+    net_since: u64,
     /// The Wi-Fi menu, while open (from the signal icon on the bar).
     pub wifi: Option<WifiMenu>,
     /// The bar's menus: where each is now, the open one, and the line the list of keys is on while it shows.
@@ -632,6 +634,7 @@ impl Fx {
 
 /// How long a toast takes to slide in (and out).
 pub const ANIM_MS: u64 = 200;
+const TOAST_SPRING_MS: u64 = 520;
 /// Animation frames are asked for this often (the kernel paces presentation to the display).
 pub const FRAME_MS: u64 = 16;
 /// `next_wake` when nothing is scheduled.
@@ -657,7 +660,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, time_drag: false, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], net_spring: icons::StatusSpring::new(0.0), net_since: 0, redrawn: Vec::new(), w, h, fonts, comp: Compositor::new(w, h), clients: Vec::new(), surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, time_drag: false, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, stale: None, read_at: 0, more: Vec::new(), from: None },
             notes: NotesState::default(),
@@ -733,7 +736,9 @@ impl Desktop {
         let s = s.min(3);
         if s == self.net { return; }
         self.trace.push(format!("bar: wifi {}", if s == 0 { String::from("not connected") } else { format!("connected, {s} bar(s)") }));
+        self.net_since = self.now;
         self.net = s;
+        if !self.fx.animations || self.access.reduce_motion { self.net_spring = icons::StatusSpring::new(s as f32); }
         let (x, y, w, h) = chrome::bar_signal(self.w as f32, self.battery.is_some());
         self.dirty_region(self.on_screen(Rect::new(x, y, w, h)));
     }
@@ -2042,10 +2047,11 @@ impl Desktop {
     pub fn next_wake(&mut self) -> u64 {
         let mut at = self.again_due().unwrap_or(NEVER);
         let mut soon = |t: u64| at = at.min(t);
+        if !self.net_spring.settled(self.net as f32) { soon(self.now.saturating_add(FRAME_MS)); }
         if let Some(t) = &self.toast {
             if t.since == 0 { soon(0); }
             else if self.toast_animating() { soon(self.now + FRAME_MS); }
-            else if self.fx.animations { soon(t.until.saturating_sub(ANIM_MS)); }
+            else if self.fx.animations && !self.access.reduce_motion { soon(t.until.saturating_sub(TOAST_SPRING_MS)); }
             else { soon(t.until); }
         }
         if let Some(s) = &self.switcher { soon(s.2); }
@@ -2136,6 +2142,14 @@ impl Desktop {
     fn tick_inner(&mut self, now_ms: u64, p: &mut dyn Provider) -> Redraw {
         self.now = now_ms;
         let mut r = Redraw::None;
+        if !self.net_spring.settled(self.net as f32) {
+            let elapsed = now_ms.saturating_sub(self.net_since);
+            self.net_since = now_ms;
+            self.net_spring.advance(self.net as f32, elapsed, self.fx.animations && !self.access.reduce_motion);
+            let (x, y, w, h) = chrome::bar_signal(self.w as f32, self.battery.is_some());
+            self.dirty_region(self.on_screen(Rect::new(x, y, w, h)));
+            r = Redraw::Full;
+        }
         if self.notes_edited.is_some_and(|at| now_ms >= at) { r = self.reread_notes(p); }
         if self.region_tick(now_ms, p) { r = Redraw::Full; }
         if self.soft_tick(now_ms, p) { r = Redraw::Full; }
@@ -4623,6 +4637,7 @@ impl Desktop {
         let (accent, find_open, admin, unread, net) = (self.accent, self.find_open, self.admin, self.centre.unread > 0, self.net);
         let (battery, volume) = (self.battery, self.sound.now);
         let keys = (self.typing_sign().map(|_| self.typing.keys.now()), self.typing.caps);
+        let net_visual = if self.fx.animations && !self.access.reduce_motion { self.net_spring.value } else { net as f32 };
         let (clock, user, fonts, menus) = (&self.clock, &self.user, &mut self.fonts, &self.bar_menus);
         self.comp.compose(&scene, &mut |cv: &mut Canvas| {
             if let Some(r) = outline { Self::focus_outline(cv, r, WIN_R); }
@@ -4637,7 +4652,7 @@ impl Desktop {
                 fonts.draw_centered(cv, face, 15.0, x, sy - 13.0, label, WHITE, 1.0);
             }
             let info = BarInfo { app: &app, clock, find_open, accent, user, admin, unread, net, battery, volume, menus, desks, keys };
-            chrome::bar(cv, fonts, &info, wf);
+            chrome::bar_animated(cv, fonts, &info, wf, net_visual);
         });
         self.trace.append(&mut self.comp.trace);
         self.backdrop = None;

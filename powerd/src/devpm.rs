@@ -125,10 +125,20 @@ impl DevicePm {
         let asleep = d.observed & wire::DS_SUSPENDED != 0 || d.want == Some(DevAction::Suspend);
         let want = decide(d.flags & !wire::DS_SUSPENDED | if asleep { wire::DS_SUSPENDED } else { 0 }, runtime_pm, on_battery);
         if want == d.want { return None; }
+        let Some(a) = want else {
+            let d = &mut self.devs[i];
+            // A device can leave our policy while an older request is in flight.
+            // Retire it so a late ACK cannot override the new observation.
+            d.want = None;
+            d.token = 0;
+            d.due_at = 0;
+            d.tries = 0;
+            d.result = DevResult::Applied;
+            return None;
+        };
         let token = self.token();
         let d = &mut self.devs[i];
-        d.want = want;
-        let a = want?;
+        d.want = Some(a);
         d.token = token; d.due_at = now + wire::PROVIDER_DEADLINE_MS; d.tries = 1; d.result = DevResult::Pending;
         Some((d.id, token, a))
     }
@@ -268,6 +278,22 @@ mod tests {
         let flags_now = nic | wire::DS_SUSPENDED;
         assert_eq!(m.device(21_000, 0x20, flags_now, "00:04.0", false, true).map(|s| s.2), Some(DevAction::Resume));
         assert!(m.lines().iter().any(|l| l.contains("00:04.0") && l.contains("keep on")));
+    }
+
+    #[test]
+    fn claiming_a_device_retires_a_pending_suspend() {
+        let mut m = DevicePm::new(1);
+        let claimed = flags(0x02, 0x00, wire::DS_PM);
+        let unclaimed = claimed | wire::DS_UNCLAIMED;
+        let (_, old, action) = m.device(0, 0x20, unclaimed, "nic", true, false).unwrap();
+        assert_eq!(action, DevAction::Suspend);
+        assert!(m.device(1, 0x20, claimed, "nic", true, false).is_none());
+        assert_eq!(m.next_deadline(), None);
+        assert!(!m.ack(2, 0x20, old, wire::PROV_OK, unclaimed | wire::DS_SUSPENDED));
+        assert_eq!(m.devices()[0].observed, claimed);
+        let (_, fresh, action) = m.device(3, 0x20, unclaimed, "nic", true, false).unwrap();
+        assert_ne!(fresh, old);
+        assert_eq!(action, DevAction::Suspend);
     }
 
     #[test]

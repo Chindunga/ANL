@@ -1863,5 +1863,9 @@ impl<S: Sectors> Volume for Ext<S> {
     fn keep(&mut self) -> Result<()> { if self.log.is_some() { self.awake() } else { self.sync() } }
     fn restart(&mut self) -> bool { self.dev.restart() }
     fn check(&mut self) -> Result<Vec<String>> { self.awake()?; self.verify() }
-    fn repair(&mut self) -> Result<Vec<String>> { self.awake()?; self.mend_all() }
+    fn repair(&mut self) -> Result<Vec<String>> {
+        if self.parts.busy() { return Err(FsError::Busy); }
+        self.awake()?;
+        self.mend_all()
+    }
 }

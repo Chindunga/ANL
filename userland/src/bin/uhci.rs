@@ -98,6 +98,11 @@ impl Uhci {
         u.w32p(FLBASE, u.pa(u.fl));
         drv::pio_write(io + SOF, 1, 0x40);
         u.w16(STS, 0x3F);
+        // DMA may only start after the frame base and every queue head are valid.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        let cmd = drv::cfg_read(0x04);
+        if !drv::cfg_write(0x04, (cmd & 0xFFFF) | 0x01 | 0x04 | 0x400)
+            || drv::cfg_read(0x04) & 4 == 0 { return Err(u.dma); }
         u.w16(INTR, 0x000D); // interrupt on complete, on short packets and on timeout/CRC errors: the kernel turns them into wake-ups
         u.w16(CMD, 0x00C1); // run, configured, 64-byte max packet
         // Ports answer with bit 7 set; the root hub has at least two.
@@ -353,9 +358,11 @@ impl Uhci {
 }
 
 fn bring_up(io: u16, dma: Dma) -> Result<Bus<Uhci>, Dma> {
-    // I/O space and bus mastering on; BIOS legacy support (keyboard emulation, SMIs) off.
+    // I/O space on, bus mastering off until the new schedule is programmed.
+    // This also protects a controller whose frame base was reset to zero during S3.
     let c = drv::cfg_read(0x04);
-    drv::cfg_write(0x04, (c & 0xFFFF) | 0x01 | 0x04 | 0x400);
+    if !drv::cfg_write(0x04, (c & 0xFFFF & !4) | 0x01 | 0x400)
+        || drv::cfg_read(0x04) & 4 != 0 { return Err(dma); }
     let leg = drv::cfg_read(0xC0);
     drv::cfg_write(0xC0, (leg & 0xFFFF_0000) | 0x8F00);
     let u = Uhci::init(io, dma)?;
@@ -390,8 +397,26 @@ fn main() -> i32 {
     boxes.ready(seen);
     b.changed = false;
     let mut loops = 0u32;
+    drv::pm_take();
     loop {
-        if boxes.epoch_moved(&mut seen) {
+        let pm = match drv::pm_poll() {
+            Some((sysabi::DRV_PM_SUSPEND, seq)) => {
+                b.hc.w16(INTR, 0);
+                b.hc.w16(CMD, b.hc.r16(CMD) & !1);
+                let mut halted = false;
+                for _ in 0..50 {
+                    if b.hc.r16(STS) & (1 << 5) != 0 { halted = true; break; }
+                    delay_ms(1);
+                }
+                let cmd = drv::cfg_read(0x04);
+                let off = drv::cfg_write(0x04, cmd & 0xFFFF & !4) && drv::cfg_read(0x04) & 4 == 0;
+                drv::pm_answer(seq, halted && off);
+                Some(drv::pm_wait_resume())
+            }
+            Some((_, seq)) => Some(seq),
+            None => None,
+        };
+        if boxes.epoch_moved(&mut seen) || pm.is_some() {
             // After wake from sleep the controller lost its state: start over in the same memory.
             let mut dma = b.hc.dma;
             dma.reset();
@@ -405,6 +430,7 @@ fn main() -> i32 {
             boxes.ready(seen);
             b.changed = false;
             rest.reset();
+            if let Some(seq) = pm { drv::pm_answer(seq, true); }
         }
         // Acknowledge USBINT and USBERRINT (write 1 to clear) before looking at the schedule.
         b.hc.w16(STS, 0x3);

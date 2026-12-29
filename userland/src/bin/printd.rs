@@ -47,6 +47,8 @@ static ALLOC: UserHeap = UserHeap::empty();
 const HEAP_BYTES: usize = ipc::HEAP_BYTES as usize;
 /// Documents waiting, in all (a job beyond it is refused).
 const QUEUE_BYTES: usize = 16 << 20;
+const QUEUE_JOBS: usize = 32;
+const CHECKS_MAX: usize = 32;
 /// Tries for a printer that is busy or does not answer, and the wait between them.
 const TRIES: u32 = 4;
 const RETRY_MS: u64 = 3_000;
@@ -519,10 +521,12 @@ impl Printd {
         // Whole lines: half an address is another one.
         let b = t.as_bytes();
         let n = if b.len() <= ipc::STATUS_BYTES { b.len() } else { b[..ipc::STATUS_BYTES].iter().rposition(|&c| c == b'\n').map_or(0, |e| e + 1) };
+        put!(status_gen, get!(status_gen).wrapping_add(1) | 1);
+        fence(Ordering::SeqCst);
         unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), addr_of_mut!((*ctl()).status) as *mut u8, n) };
         put!(status_len, n as u32);
         fence(Ordering::SeqCst);
-        put!(status_gen, get!(status_gen).wrapping_add(1));
+        put!(status_gen, get!(status_gen).wrapping_add(1) & !1);
     }
 
     fn finish(&mut self, j: Job, result: String, ok: bool) {
@@ -546,11 +550,18 @@ impl Printd {
         let seq = get!(post_seq);
         if seq == get!(taken_seq) { return; }
         let (kind, long, len) = (get!(post_kind), get!(post_long) != 0, get!(post_len));
-        let here = if long { 0 } else { (len as usize).min(ipc::BUF_BYTES as usize) };
-        let tl = (get!(post_text_len) as usize).min(ipc::POST_TEXT);
+        let tl = get!(post_text_len) as usize;
+        if tl > ipc::POST_TEXT { log("[warn] print: oversized request refused"); put!(taken_seq, seq); return; }
         let mut raw = [0u8; ipc::POST_TEXT];
         unsafe { core::ptr::copy_nonoverlapping(addr_of!((*ctl()).post_text) as *const u8, raw.as_mut_ptr(), tl) };
-        let text = String::from_utf8_lossy(&raw[..tl]).into_owned();
+        let Ok(text) = core::str::from_utf8(&raw[..tl]) else { put!(taken_seq, seq); return; };
+        if !ipc::valid_post(kind, text, len as u64, long) {
+            log("[warn] print: malformed request refused");
+            put!(taken_seq, seq);
+            return;
+        }
+        // What of it is in the buffer.
+        let here = if long { 0 } else { len as usize };
         let mut lines = text.split('\n');
         let first = lines.next().unwrap_or("");
         match kind {
@@ -562,7 +573,8 @@ impl Printd {
                 match PrinterUri::parse(first) {
                     None => { log(&format!("[fail] print: job {}: {:?} is not a printer address", seq, first)); self.failed_now(seq, name, user, first, "not a printer address"); }
                     Some(_) if how.is_none() => { log(&format!("[fail] print: job {}: what was chosen for it does not read", seq)); self.failed_now(seq, name, user, first, "what was chosen for it does not read"); }
-                    Some(_) if self.queued_bytes + here > QUEUE_BYTES || long && self.long.len() >= ipc::LONG_JOBS => {
+                    Some(_) if self.queued_bytes.saturating_add(here) > QUEUE_BYTES || long && self.long.len() >= ipc::LONG_JOBS
+                        || self.queue.len() + usize::from(self.reading.is_some()) + usize::from(self.xfer.as_ref().is_some_and(|x| matches!(x.work, Work::Print(_)))) >= QUEUE_JOBS => {
                         log(&format!("[fail] print: job {}: the queue is full ({} bytes waiting)", seq, self.queued_bytes));
                         self.failed_now(seq, name, user, first, "refused: the queue is full");
                     }
@@ -582,7 +594,8 @@ impl Printd {
                 }
             }
             ipc::POST_CHECK => match PrinterUri::parse(first) {
-                Some(uri) => self.checks.push_back(Check { uri, pin: lines.next().and_then(unhex) }),
+                Some(uri) if self.checks.len() < CHECKS_MAX => self.checks.push_back(Check { uri, pin: lines.next().and_then(unhex) }),
+                Some(_) => log("[warn] print: the printer check queue is full"),
                 None => log(&format!("[fail] print: {:?} is not a printer address", first)),
             },
             ipc::POST_CANCEL => {

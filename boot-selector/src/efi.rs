@@ -29,6 +29,9 @@ const HISTORY_LINES: usize = 24;
 /// What the system that is started is told (`BootInfo`). It reads this before it leaves boot services; nothing else can
 /// read or write it, and it is gone when the machine is switched off.
 const INFO_NAME: &CStr16 = cstr16!("AuroraBootInfo1");
+/// A fresh per-boot marker ties kernel slot I/O to the selector's actual ESP.
+const VOLUME_NAME: &CStr16 = cstr16!("AuroraBootVolume1");
+const VOLUME_MARKER: &CStr16 = cstr16!("\\aurora\\slots\\boot.id");
 type EfiResult<T> = Result<T, Status>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,7 +62,7 @@ impl Identity {
 }
 
 #[derive(Clone, Copy)]
-struct State { active: Slot, confirmed: Identity, attempted: Option<Identity> }
+struct State { active: Slot, confirmed: Identity, attempted: Option<Identity>, confirming: bool }
 impl State {
     const LEN: usize = 96;
 
@@ -70,16 +73,18 @@ impl State {
             Err(e) if e.status() == Status::NOT_FOUND => return Ok(None),
             Err(e) => return Err(e.status()),
         };
-        if b.len() != Self::LEN || &b[..8] != MAGIC || b[9..16] != [0; 7]
+        if b.len() != Self::LEN || &b[..8] != MAGIC || b[9] > 1 || b[10..16] != [0; 6]
             || attributes != Self::attributes() { return Err(Status::COMPROMISED_DATA); }
         let active = match b[8] { 0 => Slot::A, 1 => Slot::B, _ => return Err(Status::COMPROMISED_DATA) };
         let confirmed = Identity::from_bytes(&b[16..56]);
         let attempted = Identity::from_bytes(&b[56..96]);
-        if confirmed.generation == 0 || (attempted.generation == 0 && attempted.digest != [0; 32])
-            || (attempted.generation != 0 && attempted.generation <= confirmed.generation) {
+        let confirming = b[9] == 1;
+        if confirmed.generation == 0 || (attempted.generation == 0 && (attempted.digest != [0; 32] || confirming))
+            || (attempted.generation != 0 && (attempted.generation <= confirmed.generation
+                || attempted.generation - confirmed.generation > SKIP_MAX)) {
             return Err(Status::COMPROMISED_DATA);
         }
-        Ok(Some(Self { active, confirmed, attempted: (attempted.generation != 0).then_some(attempted) }))
+        Ok(Some(Self { active, confirmed, attempted: (attempted.generation != 0).then_some(attempted), confirming }))
     }
 
     fn attributes() -> runtime::VariableAttributes {
@@ -90,12 +95,13 @@ impl State {
         let mut b = [0; Self::LEN];
         b[..8].copy_from_slice(MAGIC);
         b[8] = (self.active == Slot::B) as u8;
+        b[9] = u8::from(self.confirming);
         self.confirmed.write(&mut b[16..56]);
         if let Some(id) = self.attempted { id.write(&mut b[56..96]); }
         runtime::set_variable(NAME, &VENDOR, Self::attributes(), &b).map_err(|e| e.status())?;
         // Do not dispatch a trial unless its consumed state can be read back.
         if !Self::load()?.is_some_and(|s| s.active == self.active &&
-            s.confirmed == self.confirmed && s.attempted == self.attempted) {
+            s.confirmed == self.confirmed && s.attempted == self.attempted && s.confirming == self.confirming) {
             return Err(Status::DEVICE_ERROR);
         }
         Ok(())
@@ -167,9 +173,24 @@ fn start(child: Handle) -> EfiResult<()> {
 /// Tells the system about to start where it stands. Without it, it runs as well, but takes no system updates.
 fn tell(slot: Slot, generation: u64, floor: u64, trial: bool, other: Other, fell_back: bool, key: &[u8; 32]) {
     let info = BootInfo { slot: if slot == Slot::A { update::Slot::A } else { update::Slot::B }, trial, generation, floor, other, fell_back, key: *key };
-    if let Err(e) = runtime::set_variable(INFO_NAME, &VENDOR, runtime::VariableAttributes::BOOTSERVICE_ACCESS, &info.bytes()) {
+    let attr = runtime::VariableAttributes::BOOTSERVICE_ACCESS;
+    // Never leave a stale volatile marker for a child in this boot-services session.
+    let _ = runtime::set_variable(VOLUME_NAME, &VENDOR, attr, &[]);
+    if let Err(e) = runtime::set_variable(INFO_NAME, &VENDOR, attr, &info.bytes()) {
         say(format_args!("Aurora A/B: could not tell the system about its slots ({:?})", e.status()));
+        return;
     }
+    let bound = (|| {
+        let nonce = new_nonce(&mut Floor)?;
+        let token = aurora_crypto::sha256(&[b"aurora-boot-volume-v1", &nonce]);
+        let mut root = esp_root().ok()?;
+        if !write_whole(&mut root, VOLUME_MARKER, &token) || read(&mut root, VOLUME_MARKER, 32).ok()?.as_slice() != token {
+            return None;
+        }
+        runtime::set_variable(VOLUME_NAME, &VENDOR, attr, &token).ok()?;
+        Some(())
+    })();
+    if bound.is_none() { say(format_args!("Aurora A/B: boot volume marker unavailable; in-system updates are disabled for this boot")); }
 }
 
 /// A fresh trial secret from the TPM's generator, mixed with the firmware's RNG when it has one; none means the
@@ -319,9 +340,15 @@ fn select(key: &[u8; 32]) -> EfiResult<()> {
         say(format_args!("Aurora A/B: TPM floor unavailable: {e:?}"));
     })?;
     say(format_args!("Aurora A/B: TPM floor {floor}"));
-    let mut state = match State::load()? {
+    let saved = State::load()?;
+    if let Some(s) = saved {
+        if s.confirmed.generation > floor { return Err(Status::SECURITY_VIOLATION); }
+        if s.confirming || (floor > s.confirmed.generation && s.attempted.is_some() && healthy()) {
+            return recover_confirmation(s, floor, &mut tpm, key);
+        }
+    }
+    let mut state = match saved {
         Some(s) if s.confirmed.generation == floor => s,
-        Some(s) if s.confirmed.generation > floor => return Err(Status::SECURITY_VIOLATION),
         _ => return recover_at_floor(floor, &mut tpm, key),
     };
     let other = state.active.other();
@@ -335,8 +362,10 @@ fn select(key: &[u8; 32]) -> EfiResult<()> {
             if state.attempted == Some(id) && (auto || confirmation_requested()) {
                 // Firmware must authenticate the PE image before the floor moves.
                 let child = prepare(bytes)?;
-                let result = tpm.advance(floor, id.generation).and_then(|_| {
-                    State { active: other, confirmed: id, attempted: None }.save()
+                // Persist exact authorization before the first irreversible counter increment.
+                state.confirming = true;
+                let result = state.save().and_then(|_| tpm.advance(floor, id.generation)).and_then(|_| {
+                    State { active: other, confirmed: id, attempted: None, confirming: false }.save()
                 });
                 if let Err(e) = result {
                     let _ = boot::unload_image(child);
@@ -409,37 +438,59 @@ fn slot_generation(slot: Slot, key: &[u8; 32]) -> Option<u64> {
     verify_header(key, &manifest).ok().map(|h| h.0)
 }
 
-fn recover_at_floor(floor: u64, tpm: &mut Floor, key: &[u8; 32]) -> EfiResult<()> {
-    // Missing or stale variables may be the result of a power cut after NV
-    // increment. Recover only the exact TPM generation, never a lower one. If
-    // no image has it, the counter stopped on the way to a generation several
-    // steps up, which only happens while a tried image is confirmed: the
-    // nearest one above it is the one, and the counter goes the rest of the way.
-    let mut found: Option<(State, Vec<u8>)> = None;
-    for active in [Slot::A, Slot::B] {
-        let Ok((confirmed, bytes)) = verified(active, key) else { continue };
-        if confirmed.generation < floor || confirmed.generation - floor > SKIP_MAX { continue; }
-        if let Some((s, _)) = &found {
-            if s.confirmed.generation < confirmed.generation { continue; }
-            if s.confirmed.generation == confirmed.generation {
-                if s.confirmed != confirmed { return Err(Status::SECURITY_VIOLATION); }
-                continue;
-            }
-        }
-        found = Some((State { active, confirmed, attempted: None }, bytes));
+/// Continue only an explicitly authorized confirmation of the recorded digest.
+/// With old selectors a valid retained health proof plus a counter already
+/// advanced beyond the confirmed generation is evidence of that same trial.
+fn recover_confirmation(mut old: State, floor: u64, tpm: &mut Floor, key: &[u8; 32]) -> EfiResult<()> {
+    let id = old.attempted.ok_or(Status::SECURITY_VIOLATION)?;
+    if !update::may_resume_confirmation(old.confirmed.generation, id.generation, floor, old.confirming, healthy()) {
+        return Err(Status::SECURITY_VIOLATION);
     }
-    let (state, bytes) = found.ok_or(Status::SECURITY_VIOLATION)?;
-    let to = state.confirmed.generation;
-    if to == floor { tpm.lock(floor)?; }
+    let active = old.active.other();
+    let (found, bytes) = verified(active, key)?;
+    if found != id { return Err(Status::SECURITY_VIOLATION); }
     let child = prepare(bytes)?;
-    let up = if to == floor { Ok(()) } else { tpm.advance(floor, to) };
-    if let Err(e) = up.and_then(|_| state.save()) {
+    old.confirming = true;
+    let state = State { active, confirmed: id, attempted: None, confirming: false };
+    let result = old.save().and_then(|_| {
+        if floor == id.generation { tpm.lock(floor) } else { tpm.advance(floor, id.generation) }
+    }).and_then(|_| state.save());
+    if let Err(e) = result {
         let _ = boot::unload_image(child);
         return Err(e);
     }
-    say(format_args!("Aurora A/B: recovered confirmed {:?} at TPM floor {floor}{}", state.active, if to == floor { "" } else { ", raised to its generation" }));
-    note(format_args!("recovered generation {to} in slot {:?} (boot state missing or stale)", state.active));
-    tell(state.active, to, to, false, Other::Free, false, key);
+    forget_trial();
+    say(format_args!("Aurora A/B: recovered confirmed {active:?} at TPM floor {floor}{}", if floor == id.generation { "" } else { ", raised to its generation" }));
+    note(format_args!("recovered generation {} in slot {active:?} (interrupted confirmation)", id.generation));
+    tell(active, id.generation, id.generation, false, Other::Free, false, key);
+    launch_confirmed(state, child)
+}
+
+fn recover_at_floor(floor: u64, tpm: &mut Floor, key: &[u8; 32]) -> EfiResult<()> {
+    // Without exact prior authorization, a missing/stale UEFI record can be
+    // recovered only from a unique signed identity at the TPM floor itself.
+    // Never advance the TPM simply because a higher signed image is present.
+    let mut found: Option<(State, Vec<u8>)> = None;
+    for active in [Slot::A, Slot::B] {
+        let Ok((confirmed, bytes)) = verified(active, key) else { continue };
+        if confirmed.generation != floor { continue; }
+        if let Some((s, _)) = &found {
+            if s.confirmed != confirmed { return Err(Status::SECURITY_VIOLATION); }
+            continue;
+        }
+        found = Some((State { active, confirmed, attempted: None, confirming: false }, bytes));
+    }
+    let (state, bytes) = found.ok_or(Status::SECURITY_VIOLATION)?;
+    tpm.lock(floor)?;
+    let child = prepare(bytes)?;
+    if let Err(e) = state.save() {
+        let _ = boot::unload_image(child);
+        return Err(e);
+    }
+    forget_trial();
+    say(format_args!("Aurora A/B: recovered confirmed {:?} at TPM floor {floor}", state.active));
+    note(format_args!("recovered generation {floor} in slot {:?} (boot state missing or stale)", state.active));
+    tell(state.active, floor, floor, false, Other::Free, false, key);
     launch_confirmed(state, child)
 }
 

@@ -61,6 +61,19 @@ fn main() -> i32 {
         ok("munmap of a whole region", munmap(e, 8 * 4096).is_ok());
     }
     ok("rest released", munmap(big, 16 * 4096).is_ok() && munmap(unsafe { big.add(32 * 4096) }, 32 * 4096).is_ok() && mem_stat(STAT_REGIONS) == 0 && mem_stat(STAT_MAPPED) == 0);
+    // Splitting existing regions must not bypass the VMA quota. A refused unmap must
+    // leave both the mapping and its contents intact, not just its VMA bookkeeping.
+    let cap_pages = 2 * MMAP_MAX_REGIONS + 1;
+    let cap = match mmap_anon(cap_pages * 4096, true, false) { Ok(p) => p, Err(_) => return 1 };
+    let probe = unsafe { cap.add((MMAP_MAX_REGIONS + 1) * 4096) };
+    unsafe { probe.write_volatile(0xC5); }
+    let mut split_ok = true;
+    for i in 0..MMAP_MAX_REGIONS - 1 {
+        split_ok &= mprotect(unsafe { cap.add(i * 4096) }, 4096, false).is_ok();
+    }
+    ok("region splits respect the quota", split_ok && mem_stat(STAT_REGIONS) == MMAP_MAX_REGIONS as u64 && mprotect(probe, 4096, false) == Err(Errno::NoMem));
+    ok("refused split unmap preserves data", munmap(probe, 4096) == Err(Errno::NoMem) && unsafe { probe.read_volatile() } == 0xC5);
+    ok("split regions can still be released", munmap(cap, cap_pages * 4096).is_ok() && mem_stat(STAT_REGIONS) == 0);
     say("memtest: done\n");
     0
 }

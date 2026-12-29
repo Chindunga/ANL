@@ -153,18 +153,19 @@ the selector itself tried. A forged proof could at most confirm such an
 image, never boot an older one.
 
 On confirmation, firmware must first accept the verified EFI bytes. The
-selector then increments the TPM counter, locks it against writes until
-TPM restart, reads it back, and saves the confirmed slot to UEFI NVRAM.
-It also locks and verifies the counter before starting a trial or launching
-the confirmed slot. If power is interrupted after the TPM advances but
-before state is saved, the selector can reconstruct the confirmed state
-from the unique signed image at the TPM floor. The counter can only count
-one by one, so a cut on the way to a generation several steps up leaves it
-between two: then no image has that generation, and the selector takes the
-nearest signed image above, which is the one it was confirming, and counts
-the rest of the way. A missing or unprovisioned
-TPM, a malformed index, a newer UEFI record than the TPM, or missing images
-at the recovered floor do not trigger a legacy fallback. A slot change
+selector persists and reads back a confirmation-intent bit together with
+the tried image identity (generation and digest) before incrementing the
+TPM counter. It then locks the counter, reads it back, saves the confirmed
+slot and clears the intent. A cut before or between increments can continue
+only that exact signed image, never another higher generation. For a
+legacy selector's interrupted automatic confirmation, an exact recorded
+attempt plus its valid retained health proof can authorize completion
+when the TPM has already advanced. Without either authorization, a
+missing or stale UEFI record can be recovered only from a unique signed
+identity at the exact TPM floor. A missing or unprovisioned TPM, malformed
+index, newer UEFI record than the TPM, or no authorized image at or above
+an intermediate floor fails closed instead of choosing the nearest higher
+signed release. A slot change
 does not revert changes to user data.
 
 ### New versions from a server
@@ -187,7 +188,26 @@ kernel's service layer (`aush/src/sysupdate.rs`) writes it into the slot that is
 While a system is on trial nothing is written: the other slot is the way back. How things stand the selector says in
 `AuroraBootInfo1`, a volatile variable that only boot services can read or write (slot, trial, generation, counter, what
 became of the other slot, the update key). A system that was started without the selector says in `pkg check` that it is
-renewed from the install medium. The boot partition must have room for the image and 256 KiB more; otherwise the new
+renewed from the install medium. The current selector also writes a fresh random marker to `/aurora/slots/boot.id`
+on its own EFI volume, and passes the value in the boot-services-only volatile
+`AuroraBootVolume1` variable. The kernel binds slot reads and writes, health
+proofs, and update history to the unique matching boot-time read-only FAT
+mount, including its mount incarnation. A duplicate marker or a removed,
+replaced, or unbound volume disables these operations instead of selecting
+another disk. Older selectors without the marker still boot and can confirm
+a trial by hand, but must be upgraded from the installation medium before
+in-system A/B renewal is enabled. The marker is an incarnation check, not
+cryptographic proof of ownership of a physical disk.
+
+Automatic confirmation requires thirty seconds of continuously observed
+health after the desktop's first frame, with an installed root (not a RAM
+fallback), a successful root sync, and the same live logd, powerd, and devd
+process identities. A real suspend also restarts that interval. A missing or restarted daemon, backwards
+clock, or observation gap exceeding five seconds restarts that interval.
+A transient health-file write failure is retried while health remains
+valid; a successful proof is written only once.
+
+The boot partition must have room for the image and 256 KiB more; otherwise the new
 version is refused, and people are told why.
 
 Tested by the host test `a_newer_system_goes_into_the_other_slot`, the A/B smoke (generations skipped after a failed

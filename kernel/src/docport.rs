@@ -62,10 +62,8 @@ pub fn open(of: u32, uid: u32) -> Result<(u32, u32), Errno> {
 
 /// The channel and the memory between the two, and the message that tells the worker of them.
 fn connect(of: u32, uid: u32, pid: u32, heap: u64) -> Result<(u32, u32, u32), Errno> {
-    let (mine, other) = chan::create(of, uid)?;
+    let (mine, theirs, id) = chan::between(of, pid, uid)?;
     let close = |h| { let _ = chan::close(of, h); };
-    let id = chan::chan_of(of, mine).unwrap_or(0);
-    let theirs = match chan::give(of, other, pid) { Ok(h) => h, Err(e) => { close(mine); close(other); return Err(e); } };
     let mem = match shm::between(uid, of, pid, ipc::PAGES) { Ok(m) => m, Err(e) => { close(mine); return Err(e); } };
     let mut m = alloc::vec![ipc::MSG_START];
     for w in [mem, theirs, (heap >> 20) as u32, crate::TEST_SERIAL as u32] { m.extend_from_slice(&w.to_le_bytes()); }

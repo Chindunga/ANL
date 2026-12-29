@@ -1,7 +1,7 @@
 name: Fuzzing
 
 # Every fuzz target, each week (docs/SECURITY-REVIEW.md). The corpora and the coverage of each run are kept in the
-# cache, so a run goes on from the last one. A change to the fuzz crate gets a short run on its branch.
+# cache, so a run goes on from the last one. A non-documentation change gets a short run on its development branch.
 # GitHub starts the schedule, and "Run workflow", only for the copy of this file on the default branch.
 
 on:
@@ -16,14 +16,11 @@ on:
     branches:
       - claude
       - GPT
-    paths:
-      - "fuzz/**"
-      - "aurafs/**"
-      - "crypto/**"
-      - "kernel/src/**"
-      - "netproto/**"
-      - "scripts/fuzz.sh"
-      - ".github/workflows/fuzz.yml"
+    # Fuzz targets depend on parsers across the workspace, and seed creation builds the media.
+    # Do not silently skip a test because a new dependency lives outside a hand-maintained allowlist.
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
 
 permissions:
   contents: read

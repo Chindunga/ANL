@@ -99,3 +99,9 @@ Type stays Inter (17 px section heads, 76 px hero clock) and JetBrains Mono.
 - Wallpapers: Borealis (dark aurora), Bloom (light silk ribbons), Dusk (sunset ridges), or [a picture of your own](PICTURES.md#a-picture-as-the-wallpaper). Chosen in Settings > Appearance with light and dark modes, and kept for each person. Auto takes the default accent when a picture has no colours.
 - Each app has its own hue, used for its dock icon and a soft tint at the top of its window.
 - Inspiration came from the eight images uploaded by the project owner (activity monitor, folder cards, dashboards, sign-in, toast, Files on silk ribbons). The Pinterest boards themselves were not provided, and nothing was copied.
+
+## Native appearance consolidation (GPT development)
+
+AppKit derives its default accent and surface palette from `gfx::theme`, rather than maintaining a second palette. Secondary text uses the stronger ink2 role. Accent button text chooses black or white from the accent's relative luminance. The existing appearance protocol and public Theme and Palette fields are unchanged.
+
+The macOS-inspired integration retains Aurora's original assets, right-side window controls, global menus, Find, floating shelf, privacy labels and damage-based renderer. Future changes to chrome geometry must update painting, hit testing and damage regions together. Preserve high contrast and reduced motion; never require blur for legibility. Verify narrow screens, light/dark appearances, keyboard navigation and QEMU captures before declaring the visual integration complete.

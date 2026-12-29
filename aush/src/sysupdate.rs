@@ -41,7 +41,7 @@ enum Stage {
     Installed(Header),
 }
 
-struct Copying { head: Header, manifest: Vec<u8>, version: u::Version, at: u64, sum: Sha256 }
+struct Copying { name: String, head: Header, manifest: Vec<u8>, version: u::Version, at: u64, sum: Sha256 }
 
 fn files(s: Slot) -> (&'static str, &'static str) { match s { Slot::A => ("a.efi", "a.man"), Slot::B => ("b.efi", "b.man") } }
 
@@ -102,9 +102,11 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
 
     fn take_piece(&mut self, name: &str, at: u64, total: u64, piece: &[u8]) -> Result<Option<String>, String> {
+        self.require_update_revocations()?;
         let (info, stage) = self.stage().ok_or("new systems cannot be taken now")?;
         let (efi, man) = files(info.slot.other());
         let text = |e: FsError| if e == FsError::NoSpace { String::from("there is no room for it on the boot partition") } else { format!("the boot partition: {}", e.as_str()) };
+        if at > total || piece.is_empty() || piece.len() as u64 > total - at { return Err(String::from("its pieces do not come in order")); }
         if at == 0 {
             if matches!(stage, Stage::Installed(_)) { return Err(String::from("another one is installed and starts next")); }
             let item = self.update_list().and_then(|l| l.items.iter().find(|i| i.file() == name && i.size == total)).cloned().ok_or("the list does not name this system")?;
@@ -117,19 +119,29 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             self.system.stage = Some(Stage::Free);
             // A little is left for what the selector writes there.
             if self.fs.slots_free().map_err(text)? < total + (256 << 10) { return Err(text(FsError::NoSpace)); }
-            self.system.copy = Some(Copying { head, manifest: s.manifest, version: s.version, at: 0, sum: Sha256::new() });
+            self.system.copy = Some(Copying { name: name.into(), head, manifest: s.manifest, version: s.version, at: 0, sum: Sha256::new() });
         }
-        let c = self.system.copy.as_mut().filter(|c| c.at == at && c.head.size == total && !piece.is_empty() && piece.len() as u64 <= total - at).ok_or("its pieces do not come in order")?;
+        let c = self.system.copy.as_mut().filter(|c| c.name == name && c.at == at && c.head.size == total).ok_or("its pieces do not come in order")?;
         c.sum.update(piece);
         c.at += piece.len() as u64;
         self.fs.write_slot(efi, Some(piece), at > 0).map_err(text)?;
         let Some(c) = self.system.copy.take_if(|c| c.at == total) else { return Ok(None) };
         if <[u8; 32]>::from(c.sum.finalize()) != c.head.digest { self.system.copy = None; let _ = self.fs.write_slot(efi, None, false); return Err(String::from("it is not the one its manifest names")); }
+        if let Err(e) = self.check_slot_image(efi, &c.head) { let _ = self.fs.write_slot(efi, None, false); return Err(e); }
         self.keep_update(VERSION_FILE, format!("{} {}\n", c.head.generation, u::version_text(c.version)).as_bytes())?;
         self.fs.write_slot(vfs::SLOT_NEXT, Some(&c.manifest), false).map_err(text)?;
         self.system.stage = Some(Stage::Here(c.head));
         self.updates.changed = true;
         Ok(Some(format!("{} {} (generation {}) is here, in slot {:?}", u::SYSTEM_NAME, u::version_text(c.version), c.head.generation, info.slot.other())))
+    }
+
+    /// Hash bytes actually persisted on the bound boot partition, not just the received stream.
+    fn check_slot_image(&mut self, name: &str, head: &Header) -> Result<(), String> {
+        let mut sum = Sha256::new();
+        self.fs.visit_slot_image(name, head.size, |bytes| { sum.update(bytes); })
+            .map_err(|e| format!("the boot image could not be read back: {}", e.as_str()))?;
+        if <[u8; 32]>::from(sum.finalize()) != head.digest { return Err(String::from("the stored boot image does not match its signed manifest")); }
+        Ok(())
     }
 
     /// What people call the system of this generation: as it was called when it came, or as the list has it.
@@ -148,12 +160,14 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             Some((i, Stage::Here(h))) => (i, h),
         };
         if !self.may_renew() { return Err(String::from("only the admin can renew the system")); }
-        let (_, man) = files(info.slot.other());
+        self.require_update_revocations()?;
+        let (efi, man) = files(info.slot.other());
         let v = self.system_version(h.generation);
         // It may have been revoked, or damaged, since it came.
         let r = self.fs.slot(vfs::SLOT_NEXT).map_err(|e| e.as_str().to_string()).and_then(|(_, m)| if fits(&info, &m)? == h { Ok(m) } else { Err(String::from("its manifest was changed")) });
         let revoked = self.revocation.as_ref().is_some_and(|r| r.images.iter().any(|(d, _)| *d == h.digest));
         let m = match r { Ok(m) if !revoked => m, r => { self.drop_system(); return Err(r.err().unwrap_or(String::from("it was revoked"))); } };
+        if let Err(e) = self.check_slot_image(efi, &h) { self.drop_system(); return Err(e); }
         self.fs.write_slot(man, Some(&m), false).map_err(|e| format!("the boot partition: {}", e.as_str()))?;
         let _ = self.fs.write_slot(vfs::SLOT_NEXT, None, false);
         self.system.stage = Some(Stage::Installed(h));
@@ -169,11 +183,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let (_, man) = files(info.slot.other());
         let text = |e: FsError| format!("the boot partition: {}", e.as_str());
         let (_, m) = self.fs.slot(man).map_err(text)?;
+        if fits(&info, &m)? != h { return Err(String::from("its manifest was changed")); }
+        // Record the hold before removing the bootable manifest: a power cut must not undo it.
+        self.keep_update(HELD_FILE, format!("{}\n", h.generation).as_bytes())?;
         self.fs.write_slot(vfs::SLOT_NEXT, Some(&m), false).map_err(text)?;
         self.fs.write_slot(man, None, false).map_err(text)?;
         self.system.stage = Some(Stage::Here(h));
         self.updates.changed = true;
-        self.keep_update(HELD_FILE, format!("{}\n", h.generation).as_bytes())?;
         self.audit(None, &format!("system generation {} does not start next any more", h.generation));
         Ok(format!("{} {} stays", u::SYSTEM_NAME, self.host.version()))
     }
@@ -183,7 +199,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let (_, Stage::Here(h)) = self.stage()? else { return None };
         let held = self.fs.read_file(&Cred::KERNEL, &format!("{}/{}", updates::DIR, HELD_FILE)).ok();
         if held.is_some_and(|b| String::from_utf8_lossy(&b).trim().parse() == Ok(h.generation)) { return None; }
-        list.items.iter().find_map(|i| if let What::System(s) = &i.what { (s.generation == h.generation).then_some((h.generation, s.version)) } else { None })
+        list.items.iter().find_map(|i| if let What::System(s) = &i.what { (update::read_header(&s.manifest).ok() == Some(h)).then_some((h.generation, s.version)) } else { None })
     }
 
     fn drop_system(&mut self) {

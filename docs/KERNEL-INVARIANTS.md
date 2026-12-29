@@ -8,8 +8,8 @@ S1 bug (see [RISKS.md](RISKS.md)).
 Audit started 2026-12-16. It covers `proc.rs` (since split into
 `proc/`), `smp.rs`, `paging.rs`,
 `heap.rs`, `udrv.rs`, `uirq.rs`, `arch/idt.rs` and `arch/pic.rs`. Not yet
-audited: `chan.rs`, `shm.rs`, `swap.rs` internals, `video.rs`, the service
-ports.
+audited: `chan.rs`, `video.rs`, the service ports, and the remaining internals
+of `shm.rs` and `swap.rs` beyond the Phase 2 changes below.
 
 ## 1. Locks
 
@@ -276,6 +276,51 @@ read through slices while a program or a driver could write them (now copies).
   the borrow covers the page tables and the books, not the bytes, which user
   threads on other CPUs may change at any time.
 
+### Cancellable CPU parking for S3
+
+The BSP's park request and the set of acknowledging application CPUs share a
+single atomic word. An AP acknowledges only while on its idle stack with
+interrupts disabled. A busy AP can return to idle on the parking IPI even
+if its local timer has stopped. Only the exact online CPU mask can commit
+the park; duplicate acknowledgements never count as another CPU.
+
+Before commit, parked APs wait for a decision and can resume their original
+idle contexts if the deadline expires. The kernel cancels the request,
+resumes suspended drivers, and returns to Running without writing the ACPI
+sleep controls or resetting any scheduler slot. After commit, APs halt until
+INIT-SIPI (the existing S3 wake/refusal path). A reset-generation token prevents a delayed old AP from returning to its retired idle context even if it missed the committed state. The test-only `sleeppark`
+point withholds commit and exercises the rollback; the subsequent five-CPU
+W^X test requires global TLB acknowledgement from the resumed processors.
+
+### Mapped-file cache ownership and durability
+
+The VFS invalidates the entire mount subtree on physical removal, and again
+before reusing a mount point. An orderly eject or encrypted-volume relock
+refuses while an active or pending file-cache entry exists and propagates sync
+failure instead of discarding the mount. Physical hotplug cannot necessarily
+wait for mappings; it reports cached or unsynced mounts and cuts their entries
+so no old pages can become the contents of a newly mounted volume.
+
+The last dirty shared mapping transfers its frames to PENDING. Its entry
+continues to count against the page-cache limit. Only the kernel task snapshots
+the pending bytes, rechecks the writer's account and current access, writes the
+file, and confirms the sync before releasing the entry. Transient storage
+failures leave it available for retry after one second; access revocation or
+file removal invalidates it rather than recreating a file. S3 preflight tries
+pending writebacks before the disk barrier, and explicit msync reports a
+failed sync. Orderly shutdown makes a final attempt and logs unresolved errors.
+Explicit writeback mappings also hold a live VFS pathname-incarnation token.
+Removal, rename and mount replacement invalidate it even if a later file has
+the same name or reuses an inode. The syscall and the BSP both check the token,
+and shared writebacks also check that the original cache entry was not cut.
+Native AuraFS mappings retain the existing semantics. Foreign volumes remain
+available for private file mappings, but shared and explicit-writeback modes
+fail closed until alias-aware stable identities exist.
+
+The cachewrite fault point exercises a deferred writeback failure through the
+same recovery path. The SMP memory QEMU suite requires both the failed attempt
+and a later successful sync.
+
 ## 4. TLB shootdown
 
 Frames that leave a running address space wait in limbo until a shootdown
@@ -312,8 +357,54 @@ confirms every other CPU has flushed.
   `threads_in` of its process is 1 (the caller, which is not running or runs
   here), or once the whole process is dead and off every CPU.
 - Callers: only the kernel task (`serve_memory_of`, `serve_swap`). Two
-  shootdowns never overlap. The generation scheme would stay correct if they
-  did.
+  shootdowns never overlap. The hardware acknowledgement generation scheme would stay correct if they did.
+- **GPT hardening (2026-12-27):** an application CPU can reclaim pages during a
+  shootdown while the kernel task has dropped SCHED. Each limbo slot now carries
+  the retirement epoch assigned under SCHED; the kernel closes that epoch under
+  SCHED before issuing the IPI. Acknowledgements release only slots retired in
+  that or an older epoch. A timeout releases none; a later confirmed flush may
+  release them. The limbo counter follows frame ownership rather than being reset
+  after a flush. Host tests cover the epoch boundary and retry.
+- Heap shrink now defers owned frames when a peer can still use the address
+  space, then requests a shootdown. A peer marked Dead but still on a CPU counts
+  as such a user for unmap, protect, page-out and heap shrink. The same predicate
+  gates exec both at request and at commit; a queued thread creation also checks
+  that its requesting task still owns the live request. The old CR3 cannot be
+  discarded merely because a thread was marked dead.
+- **GPT hardening (2026-12-27):** shared-space `mprotect` first intersects
+  existing permissions with the requested permissions; it preserves existing
+  same-mode rights but grants no new PTE permissions. It waits for a confirmed
+  global flush before granting new rights, then flushes once more before the
+  caller can observe success. This closes the cross-CPU W^X transition window.
+  The kernel serializes pending requests for the same group during this protocol.
+  A timeout returns `Again`: on the first flush the mapping stays at the
+  entitlement intersection; on the second flush the new permissions are
+  published but a CPU may retain a restrictive translation. Callers must retry
+  and synchronize other threads before accessing code or data whose rights
+  change. The SMP test exercises a worker writing and executing the same page
+  through repeated W-to-X and X-to-W transitions.
+  In test images `protectrevoke` and `protectpublish` simulate a withheld
+  acknowledgement for a named caller after actual IPIs complete. The former
+  must withhold new execute permission (a child faults if it tries to execute);
+  both must return `Again` and permit a correctly synchronized retry. This tests
+  failure policy, not the timing or failure of physical interrupt delivery.
+- A failed disk or mapped-file page read invalidates only the slot/file mapping
+  identified by the original request, not a replacement at the same virtual address.
+- The `smp-memory` QEMU suite (five CPUs, overflow-check kernel) runs `memtest`,
+  `shmtest`, `threadmem` and the existing synchronous reclaim stress suite.
+  It checks heap-shrink shootdowns, the region limit, failed unmap state, object
+  quotas and preservation of data under concurrent memory pressure. This does not
+  prove correctness on physical CPUs or cover every possible interleaving.
+
+### Region and shared-object bounds
+
+Shared and huge mappings must still be unmapped/protected whole; the range check
+prevents reference-count splits. Anonymous VMA splits are planned and bounded by
+`MMAP_MAX_REGIONS` before page entries or shared references are changed. If a
+split would exceed the limit, it returns NoMem without changing the old mapping.
+Shared-object open validates the page count before entering the memory
+reclaimer; unlinked objects with live mappings remain charged to the owner's
+eight-object quota. These are exercised by the focused QEMU memory gate.
 
 ## 5. Driver memory after the driver ends
 
@@ -387,8 +478,7 @@ early return cannot leak one, and nothing can give one back twice.
 Per-user quota (added 2026-12-16): a channel counts against the user who made
 it (for a socket connection, the connector). An account (uid ≥ 1000) may hold
 at most `USER_CHANNELS` = 128, half the system-wide limit; the admin and the
-system services are held only by that limit. Risk R-17 is reduced; a QEMU test
-at the quota is still missing.
+system services are held only by that limit. The `chantest` quota regression now spawns four workers under one ordinary UID; they hold up to 128 channels together, the parent (whose own handle table is empty) cannot create another, and freeing a worker restores capacity. This exercises account-wide accounting rather than only the per-process handle limit. Runtime evidence is tracked in GPT-PARALLEL.md.
 
 ## 9. Crash records
 
@@ -457,3 +547,65 @@ freezes the root disk's AHCI driver. The block layer (`ublk.rs`) gives up on a r
 flush and trim), ends the driver and resends the request to its replacement. The watchdog reports the
 stall meanwhile, because the kernel task waits for its disk by spinning.
 
+
+## Driver-boundary and broker recovery (GPT Phase 3)
+
+- Synthetic legacy device addresses are never valid PCI BDFs. The PCI accessors
+  reject out-of-range device/function numbers as a second boundary, and legacy
+  port drivers may allocate local mailbox memory without a fictitious IOMMU domain.
+  PCI configuration ports cannot be exposed through a firmware I/O BAR.
+- The PCI header belongs to the kernel apart from its command register. An MSI-X
+  table and pending-bit array are validated and excluded from user mappings
+  whether the selected interrupt is MSI-X, MSI, INTx or polled. A malformed
+  aperture prevents user BAR mapping. Resume must not program a relocated
+  MSI-X table in a BAR already mapped to the driver.
+- Only page-aligned, page-sized memory BARs within the driver's bounded mapping
+  aperture are exposed. Rounding a sub-page BAR can grant registers owned by a
+  different device. Such BARs now need a mediated register path (not implemented).
+- Startup readiness requires the driver's actual mailbox magic and ready bit (both
+  mailboxes for USB), or the display owner. Known protocols have a 30 s watchdog
+  during assignment. The existing restart policy still applies; synchronous USB
+  storage restart uses the kernel's budget like other storage controllers.
+- Storage and audio command waits, storage recovery, and legacy serial mode
+  changes also use elapsed calibrated TSC time and a finite uncalibrated poll
+  budget. End a timed-out task outside GRANTS, never by clearing its request slot
+  while it can still execute. A replacement's acknowledgment is not the original
+  task's acknowledgment.
+- Check a mounted disk's table entry, port, block count, sector size and serial
+  before posting I/O or accepting a resume. This is a fail-closed mismatch
+  check, not authentication: a driver can lie, and serial-less identical media
+  or concurrent table changes are not fully distinguished by this ABI.
+- The driver-recovery QEMU gate injects a real audio-command timeout, holds a
+  replacement through its startup deadline, checks legacy serial with VT-d
+  enabled, and checks storage recovery and data preservation. Host predicates
+  test BDF, BAR, MSI-X, disk identity and deadline bounds.
+
+## IPC and process creation (GPT Phase 4)
+
+- A capability-bearing receive reserves all table slots and its return vector
+  before dequeuing or refunding the message. On allocation failure the message
+  remains readable, with every endpoint intact. A failed user copy-out closes
+  any newly installed handles rather than leaving hidden capabilities.
+- Stream writes of zero bytes do not allocate or charge a payer record.
+  Capability transfers and the last close of a potential capability cycle
+  collect newly unreachable ends. A transfer wakes channel waiters so a
+  sibling that waited on a now-moved handle can see BadF instead of hanging.
+- A delayed spawn request carries the exact channel ID, endpoint side and
+  handle slot that it requested. At commit time the still-held child receives
+  that endpoint only if the handle still refers to it. The scheduler lock
+  serializes the check, transfer, inherited policy and the transition to ready.
+  A missing/cancelled requester cannot cause spawning with fallback unrestricted
+  privileges. On a failed commit the held child is discarded. initd may still
+  adopt a live, already-running port daemon without changing its scheduler state.
+- Host tests check ticket identity; `chantest` exercises a full receiver table,
+  retry with intact capabilities and moving a handle while a peer thread waits.
+  The tests do not exhaust all possible scheduler interleavings.
+
+### Daemon-published IPC buffers
+Kernel brokers must use `proc::peek_at`/`poke_at` for daemon-published bases
+plus offsets. These check both the base and complete span against the private
+user address window before computing the effective address; individual pages
+are then checked under the scheduler lock. The bulk `peek`, `poke` and
+`transfer` helpers also reject an out-of-window whole span up front. This
+does not make a malicious daemon trustworthy: protocol length, content,
+sequence and authorization checks remain the broker's responsibility.

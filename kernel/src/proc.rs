@@ -409,12 +409,6 @@ fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
 
 // ---------------------------------------------------------------- entry stubs
 
-/// How many threads of process `group` may be using its address space: those that live, and those that were ended while they
-/// ran on another processor and have not left it yet. Memory given back while there is more than one goes after a shootdown.
-fn threads_in(s: &Sched, group: u32) -> usize {
-    s.tasks.iter().flatten().filter(|t| t.group == group && !t.idle && (t.state != State::Dead || t.on != NONE)).count()
-}
-
 /// Ends every thread of process `group`.
 fn end_group(s: &mut Sched, group: u32, code: i64) {
     let now = TICKS.load(Ordering::Relaxed);
@@ -459,6 +453,11 @@ fn wake_chan(s: &mut Sched, chan: u32) {
     for t in s.tasks.iter_mut().flatten() {
         if let State::ChanWait(_) = t.state { if t.cwait.contains(&chan) { restart_wait(t); } }
     }
+}
+
+/// Handle transfer can make several endpoints unreachable, including ones other tasks wait on.
+fn wake_chan_waiters(s: &mut Sched) {
+    for t in s.tasks.iter_mut().flatten() { if matches!(t.state, State::ChanWait(_)) { restart_wait(t); } }
 }
 
 /// A message from the kernel (sender pid 0, which no process can forge). False if `to` is gone or its queue is full.
@@ -645,26 +644,39 @@ pub fn spawn(name: &str, elf: &[u8], uid: u32, user: &str) -> Result<u32, String
 /// grant it a device before its first instruction).
 pub fn spawn_held(name: &str, elf: &[u8], uid: u32, user: &str) -> Result<u32, String> { spawn_as(name, elf, uid, user, true) }
 
+/// Whether another thread of process `group` than `pid` may be using its address space: one that lives, or one that was ended
+/// while it ran on another processor and has not left it yet. Memory given back meanwhile goes after a shootdown.
+fn space_has_peer(s: &Sched, group: u32, pid: u32) -> bool {
+    s.tasks.iter().flatten().any(|t| t.group == group && t.pid != pid && !t.idle && (t.state != State::Dead || t.on != NONE))
+}
+
 /// `exec`: moves the held, never-run process `new` (just made from the program to run) into `caller`, which waits
 /// in its setup request. The caller keeps its pid, parent, group, session, user, handles, messages, blocked
 /// signals and limits (its filter and path limits can only narrow); it gets the new program's address space,
 /// image, first instruction and stack, and `args`. Handled signals go back to their default. The old address
-/// space and the empty shell of `new` are freed after the lock. False (and `new` ended) if the caller is gone.
-fn exec_into(caller: u32, new: u32, args: Vec<u8>) -> bool {
+/// space and the empty shell of `new` are freed after the lock. An error ends the held replacement.
+fn exec_into(caller: u32, new: u32, args: Vec<u8>) -> Result<(), Errno> {
     let (old, shell, ok) = without_interrupts(|| {
         let mut lock = SCHED.lock(); let s = &mut *lock;
         let ci = s.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.pid == new && !t.idle));
         let ti = s.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.pid == caller && !t.idle && t.state == State::Grow));
         let (Some(ci), Some(ti)) = (ci, ti) else {
             if let Some(ci) = ci { let c = s.tasks[ci].as_mut().unwrap(); c.state = State::Dead; c.code = -9; c.died = TICKS.load(Ordering::Relaxed); }
-            return (None, None, false);
+            return (None, None, Err(Errno::Srch));
         };
+        // Recheck at the commit point: not even a Dead thread may still hold the old CR3.
+        let t = s.tasks[ti].as_ref().unwrap();
+        if t.on != NONE || space_has_peer(s, t.group, t.pid) {
+            let c = s.tasks[ci].as_mut().unwrap();
+            c.state = State::Dead; c.code = -9; c.died = TICKS.load(Ordering::Relaxed);
+            return (None, None, Err(Errno::Again));
+        }
         let mut c = s.tasks[ci].take().unwrap();
         let t = s.tasks[ti].as_mut().unwrap();
         // The saved user frame: the new program's first instruction, stack, flags and clean registers.
         // SAFETY: neither task runs (one never started, the other is stopped in `Grow`), so each `rsp` is a whole frame on its own kernel stack, and the lock is held.
         unsafe { core::ptr::copy_nonoverlapping(c.rsp as *const Frame, t.rsp as *mut Frame, 1); }
-        // Threads cannot share the old space here: `exec` is refused while any live.
+        // The scheduler lock and the recheck above exclude all CPUs from the old space.
         let old = core::mem::replace(&mut t.space, c.space.take()).and_then(|id| s.spaces.take(id));
         t.cr3 = c.cr3; t.hbase = c.hbase; t.heap = 0; t.tls = 0;
         t.name = c.name; t.image = c.image;
@@ -679,7 +691,7 @@ fn exec_into(caller: u32, new: u32, args: Vec<u8>) -> bool {
         t.args = args;
         t.state = State::Ready;
         woke();
-        (old, Some(c), true)
+        (old, Some(c), Ok(()))
     });
     drop(old);
     drop(shell);
@@ -740,13 +752,14 @@ fn user_kstack(rip: u64, rsp: u64, rdi: u64) -> Result<(Box<[u8]>, u64, u64), St
 }
 
 /// Starts a thread of process `group` in that process's address space `space`.
-fn make_thread(name: &[u8; 16], uid: u32, user: &str, req: (u64, u64, u64, u64), group: u32, space: Option<SpaceId>, cr3: u64, prio: u8) -> Result<u32, String> {
+fn make_thread(requester: u32, name: &[u8; 16], uid: u32, user: &str, req: (u64, u64, u64, u64), group: u32, space: Option<SpaceId>, cr3: u64, prio: u8) -> Result<u32, String> {
     let (kstack, top, fp) = user_kstack(req.0, req.1 - 8, req.2)?;
     without_interrupts(|| {
         let mut lock = SCHED.lock(); let s = &mut *lock;
         // The process may have ended, or been ended, since it asked.
         let live = s.tasks.iter().flatten().any(|l| l.pid == group && !l.thread && l.state != State::Dead && l.space == space);
-        if !live || !space.is_some_and(|id| s.spaces.get(id).is_some()) { return Err(String::from("the process has ended")); }
+        let waiting = s.tasks.iter().flatten().any(|t| t.pid == requester && t.group == group && t.space == space && t.state == State::Grow && t.svc == 3 && t.taken && t.on == NONE);
+        if !live || !waiting || !space.is_some_and(|id| s.spaces.get(id).is_some()) { return Err(String::from("the thread request is no longer live")); }
         let slot = s.tasks.iter().position(|t| t.is_none()).ok_or_else(|| format!("process table full ({})", MAX))?;
         let pid = s.next_pid;
         s.next_pid += 1;

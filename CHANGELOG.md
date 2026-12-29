@@ -505,6 +505,16 @@
 - The Player pauses when the computer sleeps, and is where it was after waking. It went to the end before.
 - A notification that is on the screen when it is locked goes with it. It could still be read for some seconds before; only warnings stay, as they show there anyway.
 - Clock rings when a timer is over; any of its buttons ends that. Apps can play sounds of their own, several at once (SDK 1.15, ABI 1.38).
+- Moving something to another disk could lose files: one that was added or changed in the folder while it was copied, or the only copy, if the new one had disappeared again. Now the move stops and says so, and the original stays. Cancelling a copy no longer deletes files that another program had put into the new folder.
+- A file that a program has locked for itself is left alone by everything: moving its folder, copies and restores, logs, recordings, and other programs' mapped files. Some of these wrote to it before.
+- Restoring a backup no longer creates files where the person may not write.
+- Printing: other people's jobs are no longer shown in `print status`; administrators still see all.
+- Recording: if it fails, a file with that name stays as it was. It was empty before.
+- Security: taking a program's memory rights back now takes effect on every processor before new ones are given; the desktop, the screen reader and the drivers can no longer give the kernel addresses that are not theirs; key presses after a change of users go to the new person's programs only.
+- Sleep: the computer stays awake, and says why, if a disk could not save its data, a driver did not stop, or a processor was still working. It went to sleep all the same before.
+- Drivers: one that never finishes starting is started again after half a minute, and a sound driver that hangs is too.
+- Disks whose partitions overlap are not opened, and the partition the computer starts from is recognised by what is on it, not by a folder's name.
+- A gentler look: softer colours and title bars, round window buttons, a new sign for the Wi-Fi, and notifications that glide. They stand still if Reduce Motion is on.
 
 ## 0.11.0 "Prism" (tagged release, 2026-12-01)
 

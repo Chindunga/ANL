@@ -52,11 +52,17 @@ struct Surf {
 }
 
 const PENDING_MAX: usize = 64;
+const LATE_MAX: usize = 64;
+
+fn valid_buffer(addr: u64, desc: Desc) -> bool {
+    addr % 4 == 0 && proc::user_span(addr, 0, u64::from(desc.min_stride()) * u64::from(desc.h)).is_some()
+}
 
 #[derive(Default)]
 pub struct Surfaces {
     list: Vec<Surf>,
     next: u32,
+    active: Option<u32>,
     /// Input of closed surfaces not delivered yet (the close notice last): (pid, messages).
     late: Vec<(u32, VecDeque<[u8; sysabi::SURF_MSG_LEN]>)>,
 }
@@ -82,20 +88,20 @@ static TOLD: AtomicU64 = AtomicU64::new(0);
 static GRANTS_USED: AtomicU64 = AtomicU64::new(0);
 static CRASHES: AtomicU64 = AtomicU64::new(0);
 
-/// One-time reads granted by drag and drop (ABI 1.23): (pid, absolute path, until, in ms since boot).
-static GRANTS: crate::klock::Mutex<Vec<(u32, String, u64)>> = crate::klock::Mutex::new(Vec::new());
+/// One-time reads granted by drag and drop: (app pid, desktop pid, absolute path, expiry ms).
+static GRANTS: crate::klock::Mutex<Vec<(u32, u32, String, u64)>> = crate::klock::Mutex::new(Vec::new());
 
 /// Whether process `pid` holds a drop grant for reading `path` (absolute); `take` uses it up. Grants that ran
 /// out go here.
 pub fn drop_grant(pid: u32, path: &str, take: bool) -> bool {
     let now = crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10;
     // GRANTS is a leaf lock, and `alive` takes SCHED: ask first.
-    let pids: Vec<u32> = x86_64::instructions::interrupts::without_interrupts(|| GRANTS.lock().iter().map(|x| x.0).collect());
+    let pids: Vec<u32> = x86_64::instructions::interrupts::without_interrupts(|| GRANTS.lock().iter().flat_map(|x| [x.0, x.1]).collect());
     let ended: Vec<u32> = pids.into_iter().filter(|&p| !proc::alive(p)).collect();
     x86_64::instructions::interrupts::without_interrupts(|| {
         let mut g = GRANTS.lock();
-        g.retain(|x| x.2 > now && !ended.contains(&x.0));
-        let Some(k) = g.iter().position(|x| x.0 == pid && x.1 == path) else { return false };
+        g.retain(|x| x.3 > now && !ended.contains(&x.0) && !ended.contains(&x.1));
+        let Some(k) = g.iter().position(|x| x.0 == pid && x.2 == path) else { return false };
         if take { g.remove(k); GRANTS_USED.fetch_add(1, Ordering::Relaxed); }
         true
     })
@@ -144,6 +150,20 @@ impl Surfaces {
             answer(&req, Err((Errno::Perm, "only programs of the person at the screen can open windows")));
             return Redraw::None;
         }
+        // A restarted desktop owns none of the previous instance's windows.
+        if op != sysabi::SURF_CREATE {
+            if let Some(id) = u32_at(d, 2) {
+                if self.list.iter().any(|s| s.id == id && s.pid == req.pid && Some(s.dpid) != desk.desktop_pid()) {
+                    // A still-live parked desktop retains its registry entry; tend reaps dead instances.
+                    answer(&req, Err((Errno::NoEnt, "the surface is not on the active desktop")));
+                    return Redraw::None;
+                }
+            }
+        }
+        if desk.locked() && matches!(op, sysabi::SURF_DROP | sysabi::SURF_TAKE_TEXT | sysabi::SURF_CLIP_GET | sysabi::SURF_CLIP_SET | sysabi::SURF_DRAG) {
+            answer(&req, Err((Errno::Perm, "the screen is locked")));
+            return Redraw::None;
+        }
         match op {
             sysabi::SURF_CREATE => {
                 let (Some(w), Some(h)) = (u16_at(d, 2), u16_at(d, 4)) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
@@ -155,24 +175,34 @@ impl Surfaces {
                 let raw = &d[6.min(d.len())..];
                 if raw.len() > sysabi::SURF_TITLE_MAX { answer(&req, Err((Errno::Inval, "title too long"))); return Redraw::None; }
                 let Ok(title) = core::str::from_utf8(raw) else { answer(&req, Err((Errno::Inval, "title is not UTF-8"))); return Redraw::None };
+                if title.chars().any(char::is_control) { answer(&req, Err((Errno::Inval, "title contains control characters"))); return Redraw::None; }
                 if self.list.iter().filter(|s| s.pid == req.pid).count() >= sysabi::SURF_PER_PROCESS || self.list.len() >= sysabi::SURF_MAX {
                     bump(&REFUSED);
                     answer(&req, Err((Errno::NoMem, "too many surfaces")));
                     return Redraw::None;
                 }
                 let Some(dpid) = desk.desktop_pid() else { answer(&req, Err((Errno::NoSys, "the desktop runs in the kernel and takes no program windows"))); return Redraw::None };
-                self.next = self.next.wrapping_add(1).max(1);
+                loop {
+                    self.next = self.next.wrapping_add(1).max(1);
+                    if !self.list.iter().any(|s| s.id == self.next) { break; }
+                }
                 let id = self.next;
                 // (Only an app of the person at the screen can be started again by its name.)
                 let prog = proc::package_of(req.pid, screen_uid).unwrap_or_default();
                 match desk.surface_new(id, w, h, title, &prog, p) {
-                    Some(addr) if addr != 0 => {
+                    Some(addr) if desk.desktop_pid() == Some(dpid) && valid_buffer(addr, desc) => {
                         self.list.push(Surf { id, pid: req.pid, desc: Desc { id, ..desc }, seq: 0, shown: 0, title: String::from(title), prog: proc::name_of(req.pid).unwrap_or_default(), dpid, addr, commits: 0, bytes: 0, noted: None, sized: 0, pending: VecDeque::new() });
                         bump(&CREATED);
                         OPEN.store(self.list.len() as u64, Ordering::Relaxed);
                         crate::serial::write_line(&format!("[ ok ] surface: {} for pid {} ({}x{} \"{}\")", id, req.pid, w, h, title));
                         answer(&req, Ok(format!("ok {}", id)));
                         Redraw::Full
+                    }
+                    Some(addr) if addr != 0 => {
+                        if desk.desktop_pid() == Some(dpid) { desk.surface_gone(id, p); }
+                        bump(&REFUSED);
+                        answer(&req, Err((Errno::Fault, "invalid desktop surface buffer")));
+                        Redraw::None
                     }
                     _ => { bump(&REFUSED); answer(&req, Err((Errno::NoMem, "the desktop has no room for another window"))); Redraw::None }
                 }
@@ -207,9 +237,19 @@ impl Surfaces {
                         return Redraw::None;
                     }
                 };
+                // Check the original bases and the complete virtual ranges before copying any row.
+                if proc::user_span(buf, 0, u64::from(stride) * u64::from(desc.h)).is_none() || !valid_buffer(addr, desc) {
+                    bump(&REFUSED);
+                    answer(&req, Err((Errno::Fault, "invalid surface buffer range")));
+                    return Redraw::None;
+                }
                 let mut bytes = 0u64;
                 for (src, dst, len) in desc.spans(stride, &rects) {
-                    if !proc::transfer(req.pid, buf.wrapping_add(src), dpid, addr + dst, len) {
+                    let (Some(src), Some(dst)) = (proc::user_span(buf, src, len as u64), proc::user_span(addr, dst, len as u64)) else {
+                        answer(&req, Err((Errno::Fault, "invalid surface row range")));
+                        return Redraw::None;
+                    };
+                    if !proc::transfer(req.pid, src, dpid, dst, len) {
                         bump(&REFUSED);
                         answer(&req, Err((Errno::Fault, "the buffer is not readable (h rows of the stride, 32-bit pixels)")));
                         return Redraw::None;
@@ -217,12 +257,17 @@ impl Surfaces {
                     bytes += len as u64;
                 }
                 let s = &mut self.list[k];
-                s.commits += 1;
-                s.bytes += bytes;
+                s.commits = s.commits.saturating_add(1);
+                s.bytes = s.bytes.saturating_add(bytes);
                 s.seq = s.seq.wrapping_add(1).max(1);
                 let seq = s.seq;
                 bump(&COMMITS);
                 let r = desk.surface_commit(id, p);
+                if desk.desktop_pid() != Some(dpid) {
+                    self.drop_at(k);
+                    answer(&req, Err((Errno::NoEnt, "the desktop was restarted")));
+                    return r;
+                }
                 answer(&req, Ok(if submit { format!("ok {}", seq) } else { String::from("ok") }));
                 r
             }
@@ -231,19 +276,28 @@ impl Surfaces {
                 let Some(k) = self.list.iter().position(|s| s.id == id && s.pid == req.pid) else { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None };
                 let mut desc = self.list[k].desc;
                 if desc.resize(w, h).is_err() { bump(&REFUSED); answer(&req, Err((Errno::Inval, Refusal::Size.why()))); return Redraw::None; }
+                let dpid = self.list[k].dpid;
                 match desk.surface_resize(id, w, h, p) {
-                    Some(addr) if addr != 0 => {
+                    Some(addr) if desk.desktop_pid() == Some(dpid) && valid_buffer(addr, desc) => {
                         let s = &mut self.list[k];
                         s.desc = desc;
                         s.addr = addr;
                         bump(&RESIZES);
                         // Dragging an edge makes many of them.
                         let now = crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10;
-                        let say = now >= s.sized + 500 || s.sized == 0;
+                        let say = now >= s.sized.saturating_add(500) || s.sized == 0;
                         if say { s.sized = now; }
                         if say { crate::serial::write_line(&format!("[ ok ] surface: {} of pid {} resized to {}x{} (generation {})", id, req.pid, w, h, desc.generation)); }
                         answer(&req, Ok(format!("ok {}", desc.generation)));
                         Redraw::Full
+                    }
+                    reply if desk.desktop_pid() != Some(dpid) || reply.is_some_and(|addr| addr != 0) => {
+                        // The old buffer may already have been released; do not reuse it.
+                        self.drop_at(k);
+                        if desk.desktop_pid() == Some(dpid) { desk.surface_gone(id, p); }
+                        bump(&REFUSED);
+                        answer(&req, Err((Errno::Fault, "invalid replacement surface buffer")));
+                        Redraw::None
                     }
                     _ => { bump(&REFUSED); answer(&req, Err((Errno::NoMem, "the desktop could not resize the window"))); Redraw::None }
                 }
@@ -266,13 +320,13 @@ impl Surfaces {
             sysabi::SURF_DROP | sysabi::SURF_TAKE_TEXT => {
                 let text = op == sysabi::SURF_TAKE_TEXT;
                 let Some(id) = u32_at(d, 2) else { answer(&req, Err((Errno::Inval, "short request"))); return Redraw::None };
-                if !self.list.iter().any(|s| s.id == id && s.pid == req.pid) { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None; }
+                let Some(dpid) = self.list.iter().find(|s| s.id == id && s.pid == req.pid).map(|s| s.dpid) else { answer(&req, Err((Errno::NoEnt, "no such surface"))); return Redraw::None; };
                 let Some(token) = core::str::from_utf8(&d[6.min(d.len())..]).ok().and_then(|t| t.trim().parse::<u32>().ok()) else { answer(&req, Err((Errno::Inval, "the token is a decimal number"))); return Redraw::None };
                 let reply = desk.surface_service(aurora_gfx::remote::Cmd::DropTake { id, token, text }, p);
-                if let Some(path) = reply.as_deref().and_then(|r| r.strip_prefix("ok ")).filter(|_| !text) {
-                    let until = crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10 + sysabi::SURF_DROP_GRANT_MS;
-                    x86_64::instructions::interrupts::without_interrupts(|| { let mut g = GRANTS.lock(); if g.len() >= 32 { g.remove(0); } g.push((req.pid, String::from(path), until)); });
-                    crate::serial::write_line(&format!("[ ok ] surface: pid {} may read {} once (dropped on its window)", req.pid, path));
+                if let Some(path) = reply.as_deref().and_then(|r| r.strip_prefix("ok ")).filter(|_| !text && desk.desktop_pid() == Some(dpid) && !desk.locked()) {
+                    let until = (crate::arch::idt::TICKS.load(Ordering::Relaxed) * 10).saturating_add(sysabi::SURF_DROP_GRANT_MS);
+                    x86_64::instructions::interrupts::without_interrupts(|| { let mut g = GRANTS.lock(); if g.len() >= 32 { g.remove(0); } g.push((req.pid, dpid, String::from(path), until)); });
+                    crate::serial::write_line(&format!("[ ok ] surface: pid {} may read {} once (dropped on its window)", req.pid, path.escape_debug()));
                 }
                 service_answer(&req, reply, &DROPS);
                 Redraw::None
@@ -303,7 +357,7 @@ impl Surfaces {
                 let (cmd, counter) = match op {
                     sysabi::SURF_NOTIFY => {
                         if text.is_empty() || text.len() > sysabi::SURF_NOTE_MAX { bump(&REFUSED); answer(&req, Err((Errno::Inval, "a notification is 1 to 160 bytes"))); return Redraw::None; }
-                        if self.list[k].noted.is_some_and(|t| now < t + sysabi::SURF_NOTE_GAP_MS) { bump(&REFUSED); answer(&req, Err((Errno::Again, "one notification a second"))); return Redraw::None; }
+                        if self.list[k].noted.is_some_and(|t| now < t.saturating_add(sysabi::SURF_NOTE_GAP_MS)) { bump(&REFUSED); answer(&req, Err((Errno::Again, "one notification a second"))); return Redraw::None; }
                         self.list[k].noted = Some(now);
                         (Cmd::SurfaceNotify { id, text }, &NOTES)
                     }
@@ -323,7 +377,7 @@ impl Surfaces {
                         (Cmd::SurfaceDocument { id, path: text }, &TOLD)
                     }
                     _ => {
-                        crate::serial::write_line(&format!("[ ok ] surface: pid {} plays {}", req.pid, text));
+                        crate::serial::write_line(&format!("[ ok ] surface: pid {} plays {}", req.pid, text.escape_debug()));
                         (Cmd::OpenFile { id, path: text }, &PLAYS)
                     }
                 };
@@ -363,6 +417,7 @@ impl Surfaces {
                     let raw = &d[6..];
                     if raw.len() > sysabi::SURF_TITLE_MAX { bump(&REFUSED); answer(&req, Err((Errno::Inval, "title too long"))); return Redraw::None; }
                     let Ok(title) = core::str::from_utf8(raw) else { answer(&req, Err((Errno::Inval, "title is not UTF-8"))); return Redraw::None };
+                    if title.chars().any(char::is_control) { answer(&req, Err((Errno::Inval, "title contains control characters"))); return Redraw::None; }
                     let (reply, r) = desk.surface_told(Cmd::SurfaceTitle { id, title: String::from(title) }, p);
                     service_answer(&req, reply, &TOLD);
                     return r;
@@ -393,8 +448,8 @@ impl Surfaces {
 
     /// After a frame went to the screen at `now_ms`: tells each program whose submissions are now shown
     /// (`SURF_EV_PRESENTED`, a = the latest seq, b = the time).
-    pub fn presented(&mut self, now_ms: u64) {
-        for s in self.list.iter_mut().filter(|s| s.seq != s.shown) {
+    pub fn presented(&mut self, now_ms: u64, dp: Option<u32>) {
+        for s in self.list.iter_mut().filter(|s| s.seq != s.shown && dp == Some(s.dpid)) {
             let mut m = [0u8; sysabi::SURF_MSG_LEN];
             m[0] = sysabi::SURF_MSG;
             m[1..5].copy_from_slice(&s.id.to_le_bytes());
@@ -406,16 +461,37 @@ impl Surfaces {
         }
     }
 
-    /// Each pass: hands input to the programs, and drops surfaces whose window was closed, whose program ended,
-    /// or whose `desktopd` was replaced. Returns whether the desktop must be drawn again.
-    pub fn tend(&mut self, desk: &mut Screen, p: &mut dyn Provider) -> bool {
+    /// Input and one-time read grants must never carry over a lock or user transition.
+    pub fn clear_sensitive(&mut self) {
+        x86_64::instructions::interrupts::without_interrupts(|| GRANTS.lock().clear());
+        for s in &mut self.list { s.pending.clear(); }
+        for (_, q) in &mut self.late { q.retain(|m| m[5] == sysabi::SURF_EV_CLOSED); }
+    }
+
+    /// Revoke grants immediately when the foreground desktop identity or lock state changes.
+    pub fn sync_screen(&mut self, desk: &Screen) {
+        let dp = desk.desktop_pid();
+        if self.active != dp || desk.locked() {
+            self.clear_sensitive();
+            self.active = dp;
+        }
+    }
+
+    /// Each pass: hands input to the foreground programs and reaps dead surfaces. A desktop kept
+    /// for fast user switching is still live, so its windows remain registered but receive no input.
+    pub fn tend(&mut self, desk: &mut Screen, parked: &[u32], p: &mut dyn Provider) -> bool {
         let mut redraw = false;
+        self.sync_screen(desk);
+        let dp = desk.desktop_pid();
+        let locked = desk.locked();
         for (id, kind, a, b) in desk.take_surface_events() {
-            let Some(k) = self.list.iter().position(|s| s.id == id) else { continue };
+            let Ok(kind) = u8::try_from(kind) else { continue };
+            if !matches!(kind, sysabi::SURF_EV_KEY | sysabi::SURF_EV_SPECIAL | sysabi::SURF_EV_CLICK | sysabi::SURF_EV_CLOSED | sysabi::SURF_EV_POINTER | sysabi::SURF_EV_FOCUS | sysabi::SURF_EV_DROP | sysabi::SURF_EV_SCROLL | sysabi::SURF_EV_SIZE | sysabi::SURF_EV_DROP_TEXT | sysabi::SURF_EV_MENU) || (locked && kind != sysabi::SURF_EV_CLOSED) { continue; }
+            let Some(k) = self.list.iter().position(|s| s.id == id && dp == Some(s.dpid)) else { continue };
             let mut m = [0u8; sysabi::SURF_MSG_LEN];
             m[0] = sysabi::SURF_MSG;
             m[1..5].copy_from_slice(&id.to_le_bytes());
-            m[5] = kind as u8;
+            m[5] = kind;
             m[6..10].copy_from_slice(&a.to_le_bytes());
             m[10..14].copy_from_slice(&b.to_le_bytes());
             let s = &mut self.list[k];
@@ -426,23 +502,28 @@ impl Surfaces {
             }
             s.pending.push_back(m);
             Self::flush(s);
-            if kind as u8 == sysabi::SURF_EV_CLOSED {
+            if kind == sysabi::SURF_EV_CLOSED {
                 let mut gone = self.drop_at(k);
-                if !gone.pending.is_empty() { self.late.push((gone.pid, core::mem::take(&mut gone.pending))); }
+                if !gone.pending.is_empty() {
+                    if self.late.len() >= LATE_MAX { self.late.remove(0); bump(&REFUSED); }
+                    self.late.push((gone.pid, core::mem::take(&mut gone.pending)));
+                }
             }
         }
-        for s in self.list.iter_mut().filter(|s| !s.pending.is_empty()) { Self::flush(s); }
+        for s in self.list.iter_mut().filter(|s| dp == Some(s.dpid) && !s.pending.is_empty()) { Self::flush(s); }
         self.late.retain_mut(|(pid, q)| {
             while let Some(m) = q.front() { if !proc::kernel_send(*pid, m) { break; } q.pop_front(); }
             !q.is_empty() && proc::alive(*pid)
         });
         if self.list.is_empty() { return false; }
-        let dp = desk.desktop_pid();
         let mut i = 0;
         while i < self.list.len() {
             let (id, pid, dpid) = (self.list[i].id, self.list[i].pid, self.list[i].dpid);
             if dp != Some(dpid) {
-                // desktopd was replaced: the window is gone with it.
+                // A parked desktop remains alive and its window will be usable again on resume.
+                // If its app dies, clean the window when the desktop returns (no background RPC).
+                if parked.contains(&dpid) && proc::alive(dpid) { i += 1; continue; }
+                // desktopd was replaced or the parked session ended: the window is gone with it.
                 proc::kernel_send(pid, &[sysabi::SURF_MSG, id as u8, (id >> 8) as u8, (id >> 16) as u8, (id >> 24) as u8, sysabi::SURF_EV_CLOSED, 0, 0, 0, 0, 0, 0, 0, 0]);
                 self.drop_at(i);
             } else if !proc::alive(pid) {

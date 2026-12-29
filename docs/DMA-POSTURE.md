@@ -103,6 +103,11 @@ covered by the quarantine above.
   and only then restores bus mastering and the devices' interrupts. If the unit does not come back, bus mastering
   stays off and drivers that need confinement are refused. (Before 2026-12-24 bus mastering came first, for a moment
   without a unit in between.)
+  GPT hardening: an empty unit is now a failure when remapping was advertised, even on later
+  resume attempts; DMA revocation and MSI-vector release require confirmation rather than assuming
+  a lost unit is harmless. PCI interrupts are not rearmed after that failure. A machine which never
+  advertised remapping retains its existing compatibility behavior. Physical failure injection is
+  still required; the QEMU IOMMU suite covers ordinary VT-d/AMD-Vi confinement and S3 recovery.
 - `kselftest iommu` (test images) reads the unit's own tables back and fails if a device without a driver is open,
   or masters the bus.
 
@@ -228,3 +233,15 @@ AuroraOS does **not** claim:
 
 
 DMA allocation addresses use a monotonic per-address-space cursor. Mailbox registration validates the requested span against one live allocation, not merely the aggregate byte count, so a failed grant or reclaimed hole cannot authorize an adjacent or stale buffer.
+
+### Driver BAR and interrupt aperture hardening
+
+The GPT branch rejects legacy synthetic BDFs at the PCI access boundary and
+does not expose partial-page memory BARs or BARs crossing the private user
+address-space aperture. This is intentionally fail-closed; hardware relying on
+small unaligned BARs needs mediated MMIO support. The kernel validates both
+MSI-X ranges and excludes their pages from driver mappings even when MSI or
+INTx is selected. A malformed MSI-X capability refuses BAR mappings; after
+resume a changed table layout is not programmed through the old grant. This
+does not establish DMA confinement without an IOMMU, and real device/firmware
+validation remains outstanding.

@@ -219,19 +219,20 @@ fn a_volume_from_before_gets_its_sums() {
 fn an_upgrade_survives_a_power_cut() {
     let base = older(Compression::None).into_device();
     let mut fs = AuraFs::mount(base.clone(), 6000).unwrap();
-    let start = fs.device().left;
+    let start = fs.device_ref().left;
     fs.upgrade(&K).unwrap();
-    let ups = start - fs.device().left;
+    let ups = start - fs.device_ref().left;
     let mut s = Summing::default();
     while !fs.sum_step(&mut s).unwrap() {}
-    let end = start - fs.device().left;
+    let end = start - fs.device_ref().left;
     let mut seen = BTreeSet::new();
     for most in (0..ups + 3).chain((ups + 3..end + 1).step_by(17)) {
         let mut fs = AuraFs::mount(base.clone(), 6000).unwrap();
         fs.device().left = most;
         fs.upgrade(&K).unwrap();
         let mut s = Summing::default();
-        while !fs.sum_step(&mut s).unwrap() && fs.device().left > 0 {}
+        // Inspect remaining writes without taking a raw mutable device borrow.
+        while !fs.sum_step(&mut s).unwrap() && fs.device_ref().left > 0 {}
         let mut disk = fs.into_device();
         disk.left = usize::MAX;
         let mut fs = AuraFs::mount(disk, 6001).unwrap_or_else(|e| panic!("cut after {most} of {end}: {e:?}"));

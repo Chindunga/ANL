@@ -110,6 +110,10 @@ fn the_print_sheet_lists_printers_and_prints_with_the_persons_rights() {
     assert_eq!((row.heard.as_str(), row.can.as_str()), ("Office, idle", "copies=9 pages papers=iso_a4_210x297mm"));
     let status = print(&mut s, false, &["status"]);
     assert!(status.contains("Office, idle") && !status.contains("copies=9"), "{status}");
+    // A generic host without a trusted owner table must not publish another user's job.
+    s.host.status.push("  job 91  bob-private.txt  bob  -> ipp://10.0.0.5/ipp/print  waiting".into());
+    assert!(!print(&mut s, false, &["status"]).contains("bob-private.txt"));
+    assert!(print(&mut s, true, &["status"]).contains("bob-private.txt"));
     let search = s.printers_found();
     assert!(search.looking && search.made && search.found == [("Lab".to_string(), "Laser".into(), "ipp://lab.local/x".into())]);
     for (words, says) in [(&["two-sided"][..], "'office' cannot do that: it prints on one side only"), (&["copies", "10"], "it prints 9 copies at most"), (&["paper", "a3"], "it has no A3"), (&["on", "lpt", "grey"], "nothing can be chosen"), (&["twice"], "twice is not known here")] {
@@ -539,6 +543,29 @@ fn listing_carries_size_and_access() {
     assert!(n.encrypted && !n.public && n.size > 0);
     let p = Provider::list(&mut s, "/public").unwrap();
     assert!(p.iter().all(|i| i.public && !i.encrypted));
+}
+
+#[test]
+fn failed_recording_keeps_existing_native_and_foreign_files() {
+    let mut s = session("alice");
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    let c = s.cred();
+    let stick = vfs::fat::Fat::mount(vfs::MemDisk(vfs::fat::floppy_image("TRAVEL", 1)), false).unwrap();
+    s.fs.mount(std::boxed::Box::new(stick), "usb0", false, vfs::Access::Everyone);
+    for (old, new) in [("/home/alice/old.wav", "/home/alice/new.wav"), ("/media/travel/old.wav", "/media/travel/new.wav")] {
+        s.fs.write_file(&c, old, b"previous recording", false).unwrap();
+        let before = s.fs.stat(&c, old).unwrap();
+        assert!(text(&s.exec(&std::format!("record {old} 1"))).contains("no microphone"));
+        assert_eq!(s.fs.read_file(&c, old).unwrap(), b"previous recording");
+        let after = s.fs.stat(&c, old).unwrap();
+        assert_eq!((after.ino, after.size, after.mtime), (before.ino, before.size, before.mtime));
+        assert!(text(&s.exec(&std::format!("record {new} 1"))).contains("no microphone"));
+        assert_eq!(s.fs.stat(&c, new).unwrap_err(), FsError::NotFound);
+    }
+    s.exec("become admin 0000");
+    assert!(s.cred().admin);
+    assert!(text(&s.exec("record /System/test.wav 1")).contains("System Integrity"));
+    assert!(!s.fs.exists(&Cred::KERNEL, "/System/test.wav"));
 }
 
 #[test]
@@ -1744,6 +1771,15 @@ fn a_programs_log_goes_on_after_damage() {
     let at = d.windows(40).rposition(|w| w == &raw[..40]).unwrap();
     d[at..at + 9].fill(0);
     assert_eq!(s.fs.read_file(&Cred { uid: 1000, admin: false }, p), Err(FsError::Corrupt));
+    let c = s.cred();
+    let old = std::format!("{p}.1");
+    s.fs.write_file(&c, &old, b"locked old log", false).unwrap();
+    let denied = s.applog_append_checked("clock", 7, "not yet", &mut |p| {
+        if p == old { Err(String::from("locked")) } else { Ok(()) }
+    });
+    assert_eq!(denied, Err(String::from("locked")));
+    assert_eq!(s.fs.read_file(&c, &old).unwrap(), b"locked old log");
+    assert_eq!(s.fs.read_file(&c, p), Err(FsError::Corrupt));
     s.applog_append("clock", 7, "and on").unwrap();
     assert!(text(&s.exec("applog show clock")).contains("and on") && s.fs.exists(&Cred::KERNEL, &std::format!("{p}.1")));
 }
@@ -1978,6 +2014,37 @@ fn programs_write_files_of_any_length() {
 }
 
 #[test]
+fn applog_guard_protects_append_and_rotation_destinations() {
+    let mut s = session("alice");
+    assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
+    let c = s.cred();
+    let log = s.applog_path("clock");
+    let old = std::format!("{log}.1");
+    let err = String::from("locked by process 42");
+    let deny_log = &mut |p: &str| if p == log { Err(err.clone()) } else { Ok(()) };
+    assert_eq!(s.applog_append_checked("clock", 7, "blocked creation", deny_log), Err(err.clone()));
+    assert!(!s.fs.exists(&c, &log));
+    s.applog_append("clock", 7, "before").unwrap();
+    let before = s.fs.read_file(&c, &log).unwrap();
+    assert_eq!(s.applog_append_checked("clock", 7, "blocked append", deny_log), Err(err.clone()));
+    assert_eq!(s.fs.read_file(&c, &log).unwrap(), before);
+
+    let full = std::vec![b'x'; Session::<RamDisk, MockHost>::APPLOG_FILE_MAX];
+    s.fs.write_file(&c, &log, &full, false).unwrap();
+    s.fs.write_file(&c, &old, b"keep rotated log", false).unwrap();
+    let deny_old = &mut |p: &str| if p == old { Err(err.clone()) } else { Ok(()) };
+    assert_eq!(s.applog_append_checked("clock", 7, "blocked rotation", deny_old), Err(err));
+    assert_eq!(s.fs.read_file(&c, &log).unwrap(), full);
+    assert_eq!(s.fs.read_file(&c, &old).unwrap(), b"keep rotated log");
+
+    let mut checked = Vec::new();
+    s.applog_append_checked("clock", 7, "rotation allowed", &mut |p| { checked.push(String::from(p)); Ok(()) }).unwrap();
+    assert_eq!(checked, [log.clone(), old.clone()]);
+    assert_eq!(s.fs.read_file(&c, &old).unwrap(), full);
+    assert!(String::from_utf8_lossy(&s.fs.read_file(&c, &log).unwrap()).contains("rotation allowed"));
+}
+
+#[test]
 fn applog_writes_shows_lists_and_rotates() {
     let mut s = session("alice");
     assert!(text(&s.exec("unlock 1111")).contains("unlocked"));
@@ -2173,13 +2240,50 @@ fn updates_from_a_server_are_kept_and_installed_by_a_person() {
     assert!(s.take_update("list", &there.list[..there.list.len() - 1]).is_err());
     s.host.day = 31;
     assert!(s.take_update("list", &there.list).unwrap_err().contains("counted until 2026-12-30"));
+    assert!(s.update_list().is_none(), "cached lists expire without a daemon poll");
     assert!(s.update_facts().seen == 5 && s.update_list().is_none());
     s.host.day = 25;
+    // A power cut after writing the state but before the new list must not expose old contents.
+    let new = shelf(6, &[&v1], &[], None);
+    s.keep_update("state", std::format!("server http://here/list\ngeneration 6\nchecked 0\ndigest {}\n", aurora_crypto::hex(&aurora_crypto::sha256(&[&new.list]))).as_bytes()).unwrap();
+    assert_eq!(s.update_facts().seen, 6);
+    assert!(s.update_list().is_none());
+    assert!(s.take_update("list", &there.list).unwrap_err().contains("number 6 was there before"));
+    assert!(s.take_update("list", &new.list).is_ok());
+    // A different signed list with the same generation is not the persisted offer.
+    let other = shelf(6, &[&v2], &[], None);
+    s.keep_update("list", &other.list).unwrap();
+    s.update_facts();
+    assert!(s.update_list().is_none());
+    assert!(s.take_update("list", &new.list).is_ok());
     // Another server has its own count.
     s.host.server = Some(String::from("http://there/list"));
+    assert!(s.update_list().is_none(), "old cache cannot survive a server change");
     assert_eq!((s.update_facts().seen, s.updates_checked()), (0, 0));
     assert!(s.update_list().is_none());
     assert!(s.take_update("list", &old.list).is_ok());
+}
+
+#[test]
+fn a_cached_version_must_match_the_current_signed_offer() {
+    let mut s = with_updates(Some("http://here/list"));
+    let old = package_named("viewer", "1.0.0", "files.read", "");
+    let first = package_named("viewer", "1.1.0", "files.read", "title=First\n");
+    let replacement = package_named("viewer", "1.1.0", "files.read", "title=Replacement\n");
+    s.fs.write_file(&Cred::KERNEL, "/tmp/viewer.aap", &old, false).unwrap();
+    s.exec("install /tmp/viewer.aap");
+    assert!(fetch(&mut s, &shelf(1, &[&first], &[], None)).is_empty());
+    let second = shelf(2, &[&replacement], &[], None);
+    s.take_update("list", &second.list).unwrap();
+    s.host.auto = apppkg::updates::Auto::Programs;
+    assert!(s.update_facts().kept.is_empty(), "a cache with the wrong digest must not suppress fetch");
+    assert_eq!(s.install_unasked(), crate::updates::Unasked::default());
+    assert!(text(&s.exec("pkg update viewer")).contains("cached file no longer matches"));
+    assert_eq!(s.app_manifest("viewer").unwrap().version, (1, 0, 0));
+    s.take_update("viewer-1.1.0.aap", second.get("viewer-1.1.0.aap")).unwrap();
+    assert!(s.update_facts().kept.contains(&String::from("viewer-1.1.0.aap")));
+    assert!(!s.install_unasked().notes.is_empty());
+    assert_eq!(s.app_manifest("viewer").unwrap().title, "Replacement");
 }
 
 #[test]
@@ -2309,21 +2413,33 @@ fn a_revocation_list_comes_with_the_updates() {
     s.fs.write_file(&Cred::KERNEL, "/tmp/viewer.aap", &v("1.0.0"), false).unwrap();
     s.exec("install /tmp/viewer.aap");
     let signed = |g: u64| aurora_crypto::sign::sign_program(&SEED, apppkg::REVOCATION_NAME, std::format!("aurora-revocation 1\ngeneration {g}\npackage viewer 1.1.0\n").as_bytes());
+    // The daemon cannot bypass an announced revocation by offering the package first.
+    let first = shelf(1, &[&v("1.1.0")], &[], Some((3, signed(3))));
+    s.take_update("list", &first.list).unwrap();
+    assert!(s.take_update("viewer-1.1.0.aap", first.get("viewer-1.1.0.aap")).unwrap_err().contains("revocation list 3 must be installed"));
     // The revoked version is not kept, though the server still has it.
-    let wrong = fetch(&mut s, &shelf(1, &[&v("1.1.0")], &[], Some((3, signed(3)))));
+    let wrong = fetch(&mut s, &first);
     assert!(wrong.len() == 1 && wrong[0].contains("viewer 1.1.0 is revoked"), "{wrong:?}");
     assert_eq!((s.revocation.as_ref().unwrap().generation, s.host.revoked, s.update_facts().revoked), (3, 1, 3));
     // An older one under a higher number in the list does not go in.
     let there = shelf(2, &[], &[], Some((9, signed(2))));
     s.take_update("list", &there.list).unwrap();
-    assert!(s.take_update("revoked", there.get("revoked")).unwrap_err().contains("only move forward"));
+    assert!(s.take_update("revoked", there.get("revoked")).unwrap_err().contains("generation does not match"));
+    let stale = shelf(3, &[], &[], Some((2, signed(2))));
+    s.take_update("list", &stale.list).unwrap();
+    assert!(s.take_update("revoked", stale.get("revoked")).unwrap_err().contains("only move forward"));
 }
 
 /// A boot partition of `room` bytes, with its files by path. Another handle on it is what the boot selector sees.
 #[derive(Clone, Default)]
 struct Part { files: std::rc::Rc<core::cell::RefCell<std::collections::BTreeMap<String, Vec<u8>>>>, room: u64 }
 impl Part {
-    fn names(&self) -> Vec<String> { self.files.borrow().keys().map(|k| k.rsplit('/').next().unwrap().to_string()).collect() }
+    fn names(&self) -> Vec<String> { self.files.borrow().keys().filter(|k| k.as_str() != vfs::BOOT_VOLUME_MARKER).map(|k| k.rsplit('/').next().unwrap().to_string()).collect() }
+    fn mount_bound(&self, s: &mut Session<RamDisk, UpdateHost>) {
+        self.files.borrow_mut().insert(vfs::BOOT_VOLUME_MARKER.into(), std::vec![42; 32]);
+        s.fs.mount(std::boxed::Box::new(self.clone()), "sata1p1", true, vfs::Access::Admin);
+        s.fs.bind_boot_slots([42; 32]).unwrap();
+    }
     fn get(&self, n: &str) -> Vec<u8> { self.files.borrow()[&format!("/aurora/slots/{n}")].clone() }
     fn put(&self, n: &str, d: &[u8]) { self.files.borrow_mut().insert(format!("/aurora/slots/{n}"), d.to_vec()); }
     fn used(&self) -> u64 { self.files.borrow().values().map(|f| f.len() as u64).sum() }
@@ -2339,6 +2455,18 @@ impl vfs::Volume for Part {
         self.files.borrow().get(p).map(|f| vfs::Entry { name: p.to_string(), dir: false, size: f.len() as u64, mtime: 0 }).ok_or(FsError::NotFound)
     }
     fn read(&mut self, p: &str) -> aurafs::Result<Vec<u8>> { self.files.borrow().get(p).cloned().ok_or(FsError::NotFound) }
+    fn hold(&mut self, p: &str) -> aurafs::Result<(u32, u64)> {
+        let id = match p { "/aurora/slots/a.efi" => 1, "/aurora/slots/b.efi" => 2, _ => return Err(FsError::Denied) };
+        Ok((id, self.stat(p)?.size))
+    }
+    fn held_read(&mut self, id: u32, off: u64, len: usize) -> aurafs::Result<Vec<u8>> {
+        let p = match id { 1 => "/aurora/slots/a.efi", 2 => "/aurora/slots/b.efi", _ => return Err(FsError::NotFound) };
+        let f = self.files.borrow();
+        let data = f.get(p).ok_or(FsError::NotFound)?;
+        let at = usize::try_from(off).map_err(|_| FsError::Corrupt)?;
+        let end = at.checked_add(len).ok_or(FsError::Corrupt)?;
+        data.get(at..end).map(|b| b.to_vec()).ok_or(FsError::Corrupt)
+    }
     fn write(&mut self, p: &str, d: &[u8], append: bool) -> aurafs::Result<()> {
         if self.used() + d.len() as u64 > self.room { return Err(FsError::NoSpace); }
         let mut f = self.files.borrow_mut();
@@ -2388,7 +2516,7 @@ fn a_newer_system_goes_into_the_other_slot() {
         s.take_update("list", &list).unwrap();
         s
     };
-    let mount = |s: &mut Session<RamDisk, UpdateHost>| s.fs.mount(std::boxed::Box::new(part.clone()), "sata1p1", true, vfs::Access::Admin);
+    let mount = |s: &mut Session<RamDisk, UpdateHost>| part.mount_bound(s);
     let mut s = start(info, "become admin 0000");
     assert_eq!(s.update_facts().system, None, "no boot partition yet");
     s.updates_changed();
@@ -2414,6 +2542,10 @@ fn a_newer_system_goes_into_the_other_slot() {
     assert!(s.system_row().unwrap().summary.contains("0.9.4 is on its way"));
     assert!(s.take_system("system-4", 9000, 40_500, &[0; PIECE]).unwrap_err().contains("in order"));
     assert_eq!(part.names(), ["a.efi", "a.man"]);
+    // A second stream of the same size cannot supply pieces to the first.
+    assert_eq!(bring_system(&mut s, 4, &image(4), 1), Ok(None));
+    assert!(s.take_system("system-8", PIECE as u64, 40_500, &[0; PIECE]).unwrap_err().contains("in order"));
+    assert_eq!(part.names(), ["a.efi", "a.man"]);
     let done = bring_system(&mut s, 4, &image(4), 99).unwrap().unwrap();
     assert_eq!(done, "AuroraOS 0.9.4 (generation 4) is here, in slot B");
     assert_eq!((part.names(), part.get("b.efi")), (std::vec!["a.efi".into(), "a.man".into(), "b.efi".into(), "next.man".into()], image(4)));
@@ -2426,6 +2558,12 @@ fn a_newer_system_goes_into_the_other_slot() {
     assert!(s.install_system().unwrap_err().contains("only the admin"));
     s.exec("become admin 0000");
     assert!(s.updates_waiting().contains(&(String::from("AuroraOS"), String::from("0.9.4"))));
+    let mut corrupt = image(4);
+    corrupt[0] ^= 1;
+    part.put("b.efi", &corrupt);
+    assert!(s.install_system().unwrap_err().contains("stored boot image"));
+    assert_eq!(part.names(), ["a.efi", "a.man"]);
+    bring_system(&mut s, 4, &image(4), 99).unwrap().unwrap();
     let r = s.exec("pkg update system").lines.join("\n");
     assert!(r.contains("AuroraOS 0.9.4 starts at the next restart, on trial first") && r.contains("goes back to 0.9.0"), "{r}");
     assert_eq!(part.names(), ["a.efi", "a.man", "b.efi", "b.man"]);
@@ -2441,7 +2579,7 @@ fn a_newer_system_goes_into_the_other_slot() {
     assert!(s.exec("pkg update").lines.join("\n").contains("0.9.8 starts at the next restart"));
     // By itself, if an administrator chose so for all, whoever is here; what one took back stays away until a newer one comes.
     let mut a = start(info, "become admin 0000");
-    a.fs.mount(std::boxed::Box::new(Part { room: 2 << 20, ..Part::default() }), "sata1p1", true, vfs::Access::Admin);
+    Part { room: 2 << 20, ..Part::default() }.mount_bound(&mut a);
     bring_system(&mut a, 4, &image(4), 99).unwrap().unwrap();
     a.exec("become alice 1111");
     a.host.auto = Auto::Programs;
@@ -2479,7 +2617,7 @@ fn a_newer_system_goes_into_the_other_slot() {
     // No room, and no selector.
     let mut s = start(info, "become admin 0000");
     let small = Part { room: 100_000, ..Part::default() };
-    s.fs.mount(std::boxed::Box::new(small.clone()), "sata1p1", true, vfs::Access::Admin);
+    small.mount_bound(&mut s);
     assert!(bring_system(&mut s, 4, &image(4), 99).unwrap_err().contains("no room"));
     assert!(small.names().is_empty());
     s.host.boot = None;

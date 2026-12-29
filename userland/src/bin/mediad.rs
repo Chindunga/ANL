@@ -242,8 +242,7 @@ fn failed(why: &str) -> ! {
 /// Makes a picture that covers `w` x `h` pixels, and waits for the kernel to take it (it ends this process then).
 fn picture(file: &File, w: u32, h: u32) -> ! {
     if file.len > ipc::STILL_FILE_MAX { failed("the file is too large"); }
-    if w == 0 || h == 0 || w > ipc::STILL_MAX_SIDE || h > ipc::STILL_MAX_SIDE { failed("the screen has no such size"); }
-    let n = w as usize * h as usize;
+    let Some(n) = ipc::frame_pixels(w, h, ipc::STILL_MAX_SIDE) else { failed("the screen is too large for a wallpaper picture"); };
     let px = map(n * 4, false) as *mut u32;
     let out = unsafe { core::slice::from_raw_parts_mut(px, n) };
     match pictures::cover::cover(file, w, h, out) {
@@ -342,13 +341,18 @@ extern "C" fn run() -> ! {
         if pending.is_some() && (next < 2 || get!(frame_taken).wrapping_add(2) >= next) {
             let (px, w, h) = pending.take().unwrap();
             let i = (next % 2) as usize;
-            let need = (w * h * 4) as u64;
+            let n = u32::try_from(w).ok().zip(u32::try_from(h).ok())
+                .and_then(|(w, h)| ipc::frame_pixels(w, h, ipc::PICTURE_MAX_SIDE))
+                .filter(|&n| n <= px.len()).unwrap_or_else(|| failed("invalid decoded picture size"));
+            let need = n * 4;
             // Slots come from the heap: it is mapped already, so no `mmap` waits on the kernel's desktop loop.
-            if (slots[i].len() as u64) < need {
-                slots[i] = alloc::vec![0u8; need as usize];
+            if slots[i].len() < need {
+                let more = need - slots[i].len();
+                if slots[i].try_reserve_exact(more).is_err() { failed("out of memory for the picture"); }
+                slots[i].resize(need, 0);
                 unsafe { wv(addr_of_mut!((*ctl()).slot_addr[i]), slots[i].as_ptr() as u64) };
             }
-            slots[i][..need as usize].copy_from_slice(unsafe { core::slice::from_raw_parts(px.as_ptr() as *const u8, need as usize) });
+            slots[i][..need].copy_from_slice(unsafe { core::slice::from_raw_parts(px.as_ptr() as *const u8, need) });
             put!(frame_w, w as u32);
             put!(frame_h, h as u32);
             fence(Ordering::SeqCst);

@@ -2,7 +2,7 @@
 //! it can do something else in between; what is needed for the next step stands in the `struct`.
 use super::*;
 use alloc::vec;
-use aurafs::{normalize, Listing, NodeKind, ADMIN_UID};
+use aurafs::{normalize, Listing, NodeKind};
 
 /// Files whose time lies within this many seconds of the last snapshot are read again.
 const SETTLE: u64 = 120;
@@ -10,6 +10,9 @@ const KERNEL: &Cred = &Cred::KERNEL;
 
 /// A backup being made, and the thinning after it.
 pub struct Making {
+    // Native read handles are local to the source mount, even when the
+    // source is allowed to change as a backup proceeds.
+    mount: u64,
     now: u64,
     skip: Vec<String>,
     prev: BTreeMap<String, Item>,
@@ -42,6 +45,7 @@ struct Trial { need: u64, room: u64, live: BTreeSet<[u8; 32]>, files: Vec<(Strin
 impl Making {
     /// A backup of everything on `src` except paths under `skip`, as snapshot `now` (or the next free second).
     pub fn begin<D: BlockDevice>(store: &Store, src: &mut AuraFs<D>, vol: &mut dyn Volume, now: u64, skip: &[&str]) -> Result<Making> {
+        let mount = src.move_incarnation().ok_or(FsError::Busy)?;
         let times = store.snapshots(vol)?;
         // The newest that opens: after a damaged one it goes on from the one before.
         let mut last = None;
@@ -54,7 +58,7 @@ impl Making {
         let st = src.stat(KERNEL, "/")?;
         let root = Listing { name: String::new(), ino: st.ino, kind: NodeKind::Dir, sphere: st.sphere, owner: st.owner, size: 0, mtime: st.mtime, attrs: true };
         Ok(Making {
-            now, settled, prev: prev.into_iter().map(|i| (i.path.clone(), i)).collect(), skip: skip.iter().map(|s| s.to_string()).collect(),
+            mount, now, settled, prev: prev.into_iter().map(|i| (i.path.clone(), i)).collect(), skip: skip.iter().map(|s| s.to_string()).collect(),
             folders: vec![(String::from("/"), root)], files: Vec::new(), sorted: false, been: BTreeSet::new(), items: Vec::new(), used: BTreeSet::new(),
             long: None, thin: None, room: Room::Untouched, trial: None, saved: false,
             report: Report { time: times.last().map_or(now, |&l| now.max(l + 1)), ..Report::default() },
@@ -68,6 +72,7 @@ impl Making {
 
     /// Does one step; true when all is done. After an error it is over, and needs `stop`.
     pub fn step<D: BlockDevice>(&mut self, store: &Store, src: &mut AuraFs<D>, vol: &mut dyn Volume) -> Result<bool> {
+        if src.move_incarnation() != Some(self.mount) { return Err(FsError::Busy); }
         if let Some(t) = &mut self.thin {
             let r = t.step(store, vol);
             if r == Ok(false) { return Ok(false); }
@@ -97,6 +102,7 @@ impl Making {
 
     /// Lets go of what it holds. The store keeps no snapshot of it; what it has already is used by the next one.
     pub fn stop<D: BlockDevice>(&mut self, src: &mut AuraFs<D>) {
+        if src.move_incarnation() != Some(self.mount) { return; }
         if let Some(Long { from: From::Held(h), .. }) = self.long.take() { src.release(h); }
     }
 
@@ -327,8 +333,17 @@ pub struct Restoring {
     /// What, and where to; the next one is at the end.
     left: Vec<(Item, String)>,
     long: Option<Filling>,
+    // Retain handle ownership even if a mutation invalidates the revision.
+    // A one-file restore binds when its first step is admitted.
+    mount: Option<u64>,
+    revision: Revision,
+    caller: Cred,
     pub files: u32,
 }
+/// A path or inode identity alone cannot exclude unlink/reuse, including
+/// same-second ABA. The native volume revision covers all earlier mutations.
+#[derive(Clone, Copy)]
+enum Revision { Unstarted, Known((u64, u64)), Lost }
 /// A long file being put back: the pieces to come, the next at the end. `fresh`: it shows when it is complete;
 /// a volume that cannot do that has it grow.
 struct Filling { to: String, pieces: Vec<[u8; 32]>, fresh: Option<u32> }
@@ -336,21 +351,72 @@ struct Filling { to: String, pieces: Vec<[u8; 32]>, fresh: Option<u32> }
 impl Restoring {
     /// `path` from `snap`, and all under it, to `to`; the rules are those of [`Store::restore`].
     pub fn begin<D: BlockDevice>(snap: &[Item], path: &str, dst: &mut AuraFs<D>, to: &str, c: &Cred) -> Result<Restoring> {
+        if dst.move_revision().is_none() { return Err(FsError::Busy); }
         let path = normalize("/", path);
         let base = path.trim_end_matches('/');
         let mut left: Vec<(Item, String)> = snap.iter().filter(|i| i.path != "/" && (i.path == path || i.path.strip_prefix(base).is_some_and(|r| r.starts_with('/'))))
             .map(|i| (i.clone(), format!("{}{}", to, &i.path[base.len()..]))).collect();
         if left.is_empty() { return Err(FsError::NotFound); }
-        if !c.admin && left.iter().any(|(i, _)| i.owner != c.uid) { return Err(FsError::Denied); }
-        if dst.stat(KERNEL, to).is_ok() { return Err(FsError::Exists); }
-        if base.is_empty() { dst.provision_dir(to, ADMIN_UID, Sphere::Private)?; }
+        // The effective destination subtree must be the one checked by the
+        // caller. A malformed snapshot path must not escape it via '..'.
+        if left.iter().any(|(i, _)| normalize("/", &i.path) != i.path) { return Err(FsError::Corrupt); }
+        if !c.admin && left.iter().any(|(i, _)| i.owner != c.uid || i.sphere == Sphere::System) { return Err(FsError::Denied); }
+        // Privileged provisioning preserves snapshot metadata but must never
+        // let a caller create an entry in a directory where normal DAC denies it.
+        restore_target(dst, c, to)?;
+        if base.is_empty() { dst.provision_dir(to, c.uid, Sphere::Private)?; }
         left.reverse();
-        Ok(Restoring { left, long: None, files: 0 })
+        let revision = dst.move_revision().ok_or(FsError::Busy)?;
+        Ok(Restoring { left, long: None, mount: Some(revision.0), revision: Revision::Known(revision), caller: *c, files: 0 })
     }
-    pub fn one(item: &Item, to: &str) -> Restoring { Restoring { left: vec![(item.clone(), to.to_string())], long: None, files: 0 } }
+    pub fn one(item: &Item, to: &str) -> Restoring {
+        Restoring { left: vec![(item.clone(), to.to_string())], long: None, mount: None, revision: Revision::Unstarted, caller: *KERNEL, files: 0 }
+    }
+
+    /// Whether the destination volume was untouched between slices.
+    pub fn revision_matches<D: BlockDevice>(&self, dst: &AuraFs<D>) -> bool {
+        match self.revision {
+            Revision::Known(revision) => dst.move_revision() == Some(revision),
+            Revision::Unstarted => dst.move_revision().is_some(),
+            Revision::Lost => false,
+        }
+    }
+
+    /// Path that the next step may change, including an unfinished file
+    /// which would be removed during ordinary cancellation.
+    pub fn next_path(&self) -> Option<&str> {
+        self.long.as_ref().map(|f| f.to.as_str()).or_else(|| self.left.last().map(|(_, p)| p.as_str()))
+    }
+
+    /// Releases unpublished staging without unlinking the visible partial
+    /// file. This is the only safe cleanup when the destination became locked.
+    /// Returns whether a partial pathname may remain.
+    pub fn abandon_partial<D: BlockDevice>(&mut self, dst: &mut AuraFs<D>) -> bool {
+        // Leave the job's staging available for cleanup on its own mount.
+        if self.mount != dst.move_incarnation() { return self.long.is_some(); }
+        let Some(f) = self.long.take() else { return false };
+        if let Some(w) = f.fresh { dst.abandon(w); }
+        true
+    }
 
     /// Does one step; true when all is back. After an error it is over, and needs `stop`; what is back stays.
     pub fn step<D: BlockDevice>(&mut self, store: &Store, vol: &mut dyn Volume, dst: &mut AuraFs<D>) -> Result<bool> {
+        if self.mount.is_some() && self.mount != dst.move_incarnation() { return Err(FsError::Busy); }
+        if !self.revision_matches(dst) {
+            self.revision = Revision::Lost;
+            return Err(FsError::Busy);
+        }
+        self.mount = dst.move_incarnation();
+        let r = self.part(store, vol, dst);
+        // This step can legitimately create a folder or change staged data.
+        // Capture its own resulting revision even on error so cancellation
+        // can only clean up a pathname that has not since changed.
+        self.revision = dst.move_revision().map_or(Revision::Lost, Revision::Known);
+        if r == Ok(false) && matches!(self.revision, Revision::Lost) { return Err(FsError::Busy); }
+        r
+    }
+
+    fn part<D: BlockDevice>(&mut self, store: &Store, vol: &mut dyn Volume, dst: &mut AuraFs<D>) -> Result<bool> {
         if let Some(f) = &mut self.long {
             if let Some(id) = f.pieces.pop() {
                 let d = store.object(vol, &id)?;
@@ -363,8 +429,11 @@ impl Restoring {
             return Ok(false);
         }
         let Some((i, to)) = self.left.pop() else { return Ok(true) };
+        restore_target(dst, &self.caller, &to)?;
         if i.dir {
-            match dst.provision_dir(&to, i.owner, i.sphere) { Ok(()) | Err(FsError::Exists) => {} Err(e) => return Err(e) }
+            // A snapshot must not change attributes on a directory that
+            // already exists, including duplicated directory entries.
+            dst.provision_dir(&to, i.owner, i.sphere)?;
             return give(dst, &to, &i.attrs).map(|()| false);
         }
         let data = store.object(vol, &i.id)?;
@@ -386,11 +455,24 @@ impl Restoring {
         Ok(false)
     }
 
-    /// Removes the file it is at, which is not complete.
-    pub fn stop<D: BlockDevice>(&mut self, dst: &mut AuraFs<D>) {
-        let Some(f) = self.long.take() else { return };
+    /// Removes the unfinished file only while its pathname can be proved
+    /// unchanged. Returns whether a partial or replacement pathname was left.
+    pub fn stop<D: BlockDevice>(&mut self, dst: &mut AuraFs<D>) -> bool {
+        if !self.revision_matches(dst) { return self.abandon_partial(dst); }
+        let Some(f) = self.long.take() else { return false };
         if let Some(w) = f.fresh { dst.abandon(w); }
-        let _ = dst.remove(KERNEL, &f.to);
+        dst.remove(KERNEL, &f.to).is_err()
+    }
+}
+
+// Preserve the no-overwrite contract for an existing name the caller is
+// allowed to see (even where its parent is not writable). Do not resolve with
+// kernel credentials: an unreadable target is not evidence of permission.
+fn restore_target<D: BlockDevice>(dst: &mut AuraFs<D>, c: &Cred, to: &str) -> Result<()> {
+    match dst.resolve(c, to) {
+        Ok(_) => Err(FsError::Exists),
+        Err(FsError::NotFound) => dst.may_create(c, to),
+        Err(e) => Err(e),
     }
 }
 

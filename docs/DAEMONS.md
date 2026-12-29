@@ -16,7 +16,13 @@ shared, duplicated, or held by the kernel. [ARCHITECTURE-MAP.md](ARCHITECTURE-MA
 Some daemons serve a domain the kernel exposes through a port: a control block in the daemon's memory that
 the kernel reads and writes (`pwrport.rs` for powerd, `drivers/stack.rs` for netd, `acpisvc.rs` for acpid, `printport.rs` for printd). updaterd's (`updateport.rs`) also has a place for the file it hands over.
 timed and speechd have a port of messages and lines instead (`timeport.rs`, `speechport.rs`): a time is all the one says, and
-text all the other is given. soundd asks for the state of its port by a system call (`soundport.rs`).
+text all the other is given. soundd asks for the state of its port by a system call (`soundport.rs`). A fresh number of the
+settings goes with every request to timed and comes back with every time or report, so that an answer to settings that no
+longer hold (another server, or none) sets no clock. A time set by hand is asked for once, for exactly that moment, and holds
+for 30 seconds; it needs the network time to be off. timed refuses answers in which the server's own times contradict each
+other, and those that may be more than 1.5 s off. The time from the network is **not authenticated**: neither the number in
+the request nor two answers of one server that agree protect against somebody on the way or a malicious server. Large steps
+of the clock are in the audit log.
 They run under their own account and sandbox, which only the kernel can give. Under initd they start like
 this:
 

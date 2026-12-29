@@ -130,23 +130,94 @@ pub fn err_code(e: FsError) -> u32 { ERRORS.iter().position(|x| *x == e).map_or(
 pub fn code_err(c: u32) -> FsError { ERRORS.get((c as usize).wrapping_sub(1)).copied().unwrap_or(FsError::Io) }
 
 /// One directory entry: dir (1 byte), size (8), modification time (8), name length (2), name (UTF-8).
-pub fn put_entry(out: &mut alloc::vec::Vec<u8>, name: &str, dir: bool, size: u64, mtime: u64) {
-    let n = &name.as_bytes()[..name.len().min(1024)];
+pub fn put_entry(out: &mut alloc::vec::Vec<u8>, name: &str, dir: bool, size: u64, mtime: u64) -> Result<(), FsError> {
+    // Never truncate a name into another valid pathname, or cut a UTF-8 character.
+    if name.len() > 1024 { return Err(FsError::InvalidName); }
+    let n = name.as_bytes();
+    out.try_reserve(19 + n.len()).map_err(|_| FsError::NoMemory)?;
     out.push(dir as u8);
     out.extend_from_slice(&size.to_le_bytes());
     out.extend_from_slice(&mtime.to_le_bytes());
     out.extend_from_slice(&(n.len() as u16).to_le_bytes());
     out.extend_from_slice(n);
+    Ok(())
 }
 
 /// The next entry at `*at`: (name bytes, dir, size, mtime). None at the end or if the bytes are cut short.
 pub fn take_entry<'a>(b: &'a [u8], at: &mut usize) -> Option<(&'a [u8], bool, u64, u64)> {
-    let h = b.get(*at..*at + 19)?;
+    let start = at.checked_add(19)?;
+    let h = b.get(*at..start)?;
     let len = u16::from_le_bytes([h[17], h[18]]) as usize;
-    let name = b.get(*at + 19..*at + 19 + len)?;
+    if len > 1024 || h[0] > 1 { return None; }
+    let end = start.checked_add(len)?;
+    let name = b.get(start..end)?;
     let e = (name, h[0] != 0, u64::from_le_bytes(h[1..9].try_into().ok()?), u64::from_le_bytes(h[9..17].try_into().ok()?));
-    *at += 19 + len;
+    *at = end;
     Some(e)
+}
+
+/// Sector bounds are independent of any metadata asserted by the filesystem daemon.
+pub fn valid_sector_span(lba: u64, count: u64, sectors: u64, discard: bool) -> bool {
+    count != 0 && (discard || count <= (IO_MAX / 512) as u64) &&
+        lba.checked_add(count).is_some_and(|end| end <= sectors)
+}
+
+/// No data-modifying sector operation is authorized by a read or listing request.
+pub fn may_write(op: u32) -> bool {
+    matches!(op, OP_WRITE | OP_MKDIR | OP_REMOVE | OP_RENAME | OP_SYNC | OP_REPAIR | OP_TRIM |
+        OP_BEGIN | OP_FILL | OP_FINISH | OP_ABANDON)
+}
+
+/// OP_MORE and OP_PUT only transfer data already in memory; even reads are unexpected.
+pub fn may_io(op: u32) -> bool { !matches!(op, OP_MORE | OP_PUT) }
+
+/// A successful answer has one canonical extent. Reject tiny chunks, overlong responses,
+/// inconsistent totals and arithmetic overflow instead of silently truncating them.
+pub fn valid_response(total: u64, offset: u64, len: u32, max: u64) -> bool {
+    total <= max && offset <= total && u64::from(len) == (total - offset).min(RESP_MAX as u64)
+}
+
+pub fn response_max(op: u32) -> u64 {
+    match op {
+        OP_STAT => 19 + 1024,
+        OP_READ => FILE_MAX as u64,
+        OP_HOLD => 12,
+        OP_BEGIN => 4,
+        OP_PART => RESP_MAX as u64,
+        OP_TRIM => 16,
+        OP_LIST | OP_CHECK | OP_REPAIR | OP_MORE => 2 * FILE_MAX as u64,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hostile_sector_and_response_extents_are_rejected() {
+        assert!(!valid_sector_span(0, 0, 100, false));
+        assert!(!valid_sector_span(u64::MAX, 2, u64::MAX, true));
+        assert!(!valid_sector_span(0, 1000, 1000, false));
+        assert!(valid_sector_span(0, 1000, 1000, true));
+        assert!(!may_write(OP_LIST) && !may_write(OP_READ) && !may_write(OP_RELEASE) && may_write(OP_REPAIR));
+        assert!(!may_io(OP_MORE) && !may_io(OP_PUT));
+        let max = 2 * FILE_MAX as u64;
+        assert!(valid_response(4, 0, 4, max));
+        assert!(valid_response(RESP_MAX as u64 + 1, 0, RESP_MAX as u32, max));
+        assert!(valid_response(RESP_MAX as u64 + 1, RESP_MAX as u64, 1, max));
+        assert!(!valid_response(RESP_MAX as u64 + 1, 0, 1, max));
+        assert!(!valid_response(1, u64::MAX, 1, max));
+        assert!(!valid_response(max + 1, 0, RESP_MAX as u32, max));
+        assert!(!valid_response(0, 0, 1, max));
+        let mut at = usize::MAX;
+        assert!(take_entry(&[], &mut at).is_none());
+        let mut bytes = alloc::vec::Vec::new();
+        put_entry(&mut bytes, "safe", true, 1, 2).unwrap();
+        at = 0;
+        assert_eq!(take_entry(&bytes, &mut at), Some((&b"safe"[..], true, 1, 2)));
+        bytes[0] = 2;
+        assert!(take_entry(&bytes, &mut 0).is_none());
+    }
 }
 
 /// A text field: the bytes up to the first zero.

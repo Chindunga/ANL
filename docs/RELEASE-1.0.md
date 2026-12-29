@@ -174,7 +174,7 @@ physical devices once validated. Treat accelerated/native GPUs, native USB4,
 Wi-Fi, heterogeneous storage repair, and unverified external filesystem write
 paths as experimental rather than claiming them as part of 1.0.
 
-In a disposable checkout with cached Rust dependencies, QEMU/OVMF (including
+In a clean, disposable Git checkout with cached Rust dependencies, QEMU/OVMF (including
 the lab signing fixture), OpenSSL, `sbsign`, `sbverify`, and the account
 smoke-test tools:
 
@@ -182,7 +182,10 @@ smoke-test tools:
 AURORA_GATE_DISPOSABLE=1 bash scripts/release-gate.sh
 ```
 
-Isolate the process from the host network. This command writes test media and
+The gate rejects tracked changes and non-ignored untracked files before running
+checks and prints the full Git revision at startup and on success. Record that
+revision with the gate output. Isolate the process from the host network. This
+command writes test media and
 dummy credentials under that checkout's `target/`; do not distribute them.
 It also signs the built EFI payload with a public test seed, verifies the
 manifest with a separate public key file, and checks rejection of a modified

@@ -272,7 +272,7 @@ impl Desktop {
     pub(super) fn toast_tick(&mut self) -> bool {
         let (now, (x, y), w) = (self.now, self.cursor, self.w as f32);
         let Some(t) = self.toast.as_mut().filter(|t| t.since != 0) else { return false };
-        if now + ANIM_MS >= t.until && self.locked.is_none() && lock::toast_rect(w, t).contains(x as f32, y as f32) { t.until = now + 2 * ANIM_MS + 500; }
+        if now + TOAST_SPRING_MS >= t.until && self.locked.is_none() && lock::toast_rect(w, t).contains(x as f32, y as f32) { t.until = now + 2 * TOAST_SPRING_MS + 500; }
         if now < t.until { return false; }
         self.toast_gone();
         true
@@ -293,16 +293,16 @@ impl Desktop {
 
     pub(super) fn toast_offset(&self, t: &Toast) -> f32 {
         let away = lock::TOAST_W + 2.0 * WINDOW_MARGIN;
-        if !self.fx.animations { return 0.0; }
+        if !self.fx.animations || self.access.reduce_motion { return 0.0; }
         if t.since == 0 { return away; }
         let phase = self.now.saturating_sub(t.since).min(t.until.saturating_sub(self.now));
-        if phase >= ANIM_MS { return 0.0; }
-        let k = 1.0 - phase as f32 / ANIM_MS as f32;
-        // Ease out: fast at first, settling into place.
-        libm::roundf(away * k * k * k)
+        if phase >= TOAST_SPRING_MS { return 0.0; }
+        let mut spring = icons::StatusSpring::new(1.0);
+        spring.advance_profile(0.0, phase, true, icons::MotionProfile::Gentle);
+        libm::roundf(away * spring.value.clamp(0.0, 1.0))
     }
 
     pub(super) fn toast_animating(&self) -> bool {
-        self.fx.animations && self.toast.as_ref().is_some_and(|t| t.since == 0 || self.now < t.since + ANIM_MS || self.now + ANIM_MS > t.until)
+        self.fx.animations && !self.access.reduce_motion && self.toast.as_ref().is_some_and(|t| t.since == 0 || self.now.saturating_sub(t.since) < TOAST_SPRING_MS || t.until.saturating_sub(self.now) <= TOAST_SPRING_MS)
     }
 }

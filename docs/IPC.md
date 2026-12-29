@@ -149,7 +149,7 @@ memory plus a doorbell message. Each such protocol has a version:
 | Media decoder (`mediad`) | `abi/mediaipc.rs` | `VERSION` in the control block | 5 |
 | Documents (`pdfd`, and the program that has the document) | `abi/pdfipc.rs` | with the ABI (call `helper_open`, 1.40) | 1 |
 | Power port (`powerd`) | `abi/poweripc.rs` | `VERSION` in the control block | 3 |
-| Printing (`printd`) | `abi/printipc.rs` | `VERSION` in the control block | 6 |
+| Printing (`printd`) | `abi/printipc.rs` | `VERSION` in the control block | 7 |
 | Sound (`soundd`, and every program that plays) | `abi/soundipc.rs` | with the ABI (call `sound`) | 1.38 |
 | Speech (`speechd`) | `abi/speechipc.rs` | messages only; the kernel and `speechd` are built together | - |
 | Updates (`updaterd`) | `abi/updateipc.rs` | `VERSION` in the control block | 2 |
@@ -168,6 +168,11 @@ The rules:
 4. **The system-call ABI is separate.** It follows [ABI-POLICY.md](ABI-POLICY.md) (`ABI_MINOR`, `since()`).
    ABI 1.18 added the IPC byte budgets: a write that used to succeed may now answer `Again`, which callers
    already had to handle for full queues.
+
+Printing protocol version 5 uses an odd/even `status_gen`: the daemon marks the generation odd before changing
+its status buffer, writes the length and bytes, then publishes the next even generation. The kernel copies only
+an even snapshot whose generation is unchanged after the copy. Job visibility is separately checked against the
+kernel's submitting-UID table; the textual username reported by the daemon does not authorize visibility.
 
 ### Service manager messages (`svc`, version 1)
 

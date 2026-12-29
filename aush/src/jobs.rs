@@ -9,7 +9,7 @@ use alloc::boxed::Box;
 /// How long one pass goes on. (The time comes in steps of 10 ms.)
 const SLICE_MS: u64 = 20;
 
-pub(crate) enum Work { Copy(vfs::Copying), Backup(Box<backup::Running>), Restore(Box<backup::Restore>), Verify(Box<backup::Verify>), Read(Box<Reading>), Upgrade(aurafs::Summing), Salvage(aurafs::Salvage) }
+pub(crate) enum Work { Copy(vfs::Copying), Backup(Box<backup::Running>), Restore(Box<backup::Restore>), Verify(Box<backup::Verify>), Read(Box<Reading>), Upgrade(aurafs::Summing), Salvage(aurafs::Salvage, String, (u32, u64)) }
 
 /// `check files`: what is read, and how many blocks had been put right before.
 pub(crate) struct Reading { all: vfs::Reading, healed: u32 }
@@ -36,27 +36,32 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         self.jobs.push(Job { n, name: String::from(name), c: self.cred(), work, lines: core::mem::take(&mut r.lines), audit: None, stop: None });
         let until = self.host.uptime_ms() + SLICE_MS;
         loop {
-            if let Some(d) = self.job_once(self.jobs.len() - 1) { r.lines = d.lines; return; }
+            if let Some(d) = self.job_once(self.jobs.len() - 1, &mut |_, _| None) { r.lines = d.lines; return; }
             if self.host.uptime_ms() >= until { r.later = Some(n); return; }
         }
     }
     pub(crate) fn job_audit(&mut self, n: u32, who: String, what: String) { if let Some(j) = self.jobs.iter_mut().find(|j| j.n == n) { j.audit = Some((who, what)); } }
 
     /// Some of the work that is going on, all of it in turns. What ended.
-    pub fn jobs_pass(&mut self) -> Vec<Done> {
+    pub fn jobs_pass(&mut self) -> Vec<Done> { self.jobs_pass_checked(&mut |_, _| None) }
+
+    /// Kernel file-service jobs may have acquired new exclusive locks since
+    /// the preceding slice. Ask the host for the actual job/path before writes.
+    /// The first slice is covered by the kernel's synchronous preflight.
+    pub fn jobs_pass_checked(&mut self, blocked: &mut dyn FnMut(u32, &str) -> Option<String>) -> Vec<Done> {
         let mut done = Vec::new();
         let until = self.host.uptime_ms() + SLICE_MS;
         let mut i = 0;
         while !self.jobs.is_empty() {
             i %= self.jobs.len();
-            match self.job_once(i) { Some(d) => done.push(d), None => i += 1 }
+            match self.job_once(i, blocked) { Some(d) => done.push(d), None => i += 1 }
             if self.host.uptime_ms() >= until { break; }
         }
         done
     }
     /// All of work `n` that is left.
     pub(crate) fn job_through(&mut self, n: u32) -> Vec<String> {
-        while let Some(i) = self.jobs.iter().position(|j| j.n == n) { if let Some(d) = self.job_once(i) { return d.lines; } }
+        while let Some(i) = self.jobs.iter().position(|j| j.n == n) { if let Some(d) = self.job_once(i, &mut |_, _| None) { return d.lines; } }
         Vec::new()
     }
     /// Ends it as soon as what is there of it is removed.
@@ -67,16 +72,20 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     pub(crate) fn job_copying(&self, n: u32) -> Option<&vfs::Copying> { self.jobs.iter().find(|j| j.n == n).and_then(|j| match &j.work { Work::Copy(k) => Some(k), _ => None }) }
 
     /// One step of the job in place `i`.
-    fn job_once(&mut self, i: usize) -> Option<Done> {
+    fn job_once(&mut self, i: usize, blocked: &mut dyn FnMut(u32, &str) -> Option<String>) -> Option<Done> {
         let mut j = self.jobs.remove(i);
+        let n = j.n;
         let end = match &mut j.work {
-            Work::Copy(k) => self.copy_step(&j.c, k, &mut j.stop),
-            Work::Backup(b) => self.backup_step(b, j.stop.as_deref()),
-            Work::Restore(b) => self.restore_step(b, j.stop.as_deref()),
+            Work::Copy(k) => self.copy_step(&j.c, k, &mut j.stop, &mut |p| blocked(n, p)),
+            Work::Backup(b) => self.backup_step(b, j.stop.as_deref(), &mut |p| blocked(n, p)),
+            Work::Restore(b) => self.restore_step(b, j.stop.as_deref(), &mut |p| blocked(n, p)),
             Work::Verify(b) => self.verify_step(b, j.stop.as_deref()),
             Work::Read(k) => self.read_step(&j.c, k, j.stop.as_deref()),
-            Work::Upgrade(k) => self.upgrade_step(k, j.stop.as_deref()),
-            Work::Salvage(k) => self.salvage_step(k, j.stop.as_deref()),
+            Work::Upgrade(k) => {
+                let conflict = blocked(n, "/");
+                self.upgrade_step(k, conflict.as_deref().or(j.stop.as_deref()))
+            }
+            Work::Salvage(k, path, origin) => self.salvage_step(k, path, *origin, &j.c, j.stop.as_deref(), &mut |p| blocked(n, p)),
         };
         let Some(end) = end else { self.jobs.insert(i, j); return None };
         match end { Ok(Some(l)) => j.lines.push(format!("{}{}", style::OK, l)), Ok(None) => {} Err(all) => for l in all { j.lines.push(err(&j.name, l)); } }
@@ -85,15 +94,18 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         Some(Done { job: j.n, name: j.name, lines: j.lines })
     }
 
-    fn copy_step(&mut self, c: &Cred, k: &mut vfs::Copying, stop: &mut Option<String>) -> Option<Result<Option<String>, Vec<String>>> {
+    fn copy_step(&mut self, c: &Cred, k: &mut vfs::Copying, stop: &mut Option<String>, blocked: &mut dyn FnMut(&str) -> Option<String>) -> Option<Result<Option<String>, Vec<String>>> {
         // Of a folder each file: it can have a label of its own. (Deleting one takes the clearance only.)
         if stop.is_none() { if let Some((f, t)) = k.next().or(k.removes().map(|p| (p, p))).map(|(f, t)| (String::from(f), String::from(t))) { *stop = self.mac_carry(c, &f, &t); } }
         if stop.is_some() { k.fail(&mut self.fs, FsError::Denied); }
-        let r = k.step(&mut self.fs);
+        let r = k.step_checked(&mut self.fs, &mut |path| match blocked(path) {
+            Some(why) => { stop.get_or_insert(why); Err(FsError::Busy) }
+            None => Ok(()),
+        });
         if r == Ok(false) { return None; }
         self.index_dirty = true;
         Some(match r {
-            Err(e) => Err(alloc::vec![match stop.take() { Some(why) => why, None if k.many() => format!("{}: {}", self.pretty(&k.at), e.as_str()), None => String::from(e.as_str()) }]),
+            Err(e) => Err(alloc::vec![match stop.take() { Some(why) => why, None if k.conflicted() => String::from("source or destination changed; retry after inspecting retained copies"), None if k.many() => format!("{}: {}", self.pretty(&k.at), e.as_str()), None => String::from(e.as_str()) }]),
             _ => Ok(None),
         })
     }
@@ -135,14 +147,32 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     pub(crate) fn check_salvage(&mut self, name: &str, path: &str, r: &mut Run) {
         let (c, p) = (self.cred(), self.abs(path));
         if !self.mac_allows(&c, &p, true) { r.lines.push(err(name, "above your clearance")); return; }
+        if self.fs.mount_of(&p).is_some() { r.lines.push(err(name, "only files on the system disk can be salvaged, and not those sealed as one before `disk upgrade`")); return; }
+        if self.fs.writable_mapping_tree(&p) { r.lines.push(err(name, "the file is mapped")); return; }
+        let origin = match self.fs.stat(&c, &p) {
+            Ok(st) => (st.ino, st.ctime),
+            Err(e) => { r.lines.push(err(name, e.as_str())); return; }
+        };
         match self.fs.salvage(&c, &p, 0) {
-            Ok(k) => self.job_start(name, Work::Salvage(k), r),
+            Ok(k) => self.job_start(name, Work::Salvage(k, p, origin), r),
             Err(FsError::Unsupported) => r.lines.push(err(name, "only files on the system disk can be salvaged, and not those sealed as one before `disk upgrade`")),
             Err(e) => r.lines.push(err(name, e.as_str())),
         }
     }
-    fn salvage_step(&mut self, k: &mut aurafs::Salvage, stop: Option<&str>) -> Option<Result<Option<String>, Vec<String>>> {
-        if let Some(why) = stop { self.fs.root.salvage_stop(k); return Some(Err(alloc::vec![format!("{why}; the file is as it was")])); }
+    fn salvage_step(&mut self, k: &mut aurafs::Salvage, path: &str, origin: (u32, u64), c: &Cred, stop: Option<&str>, blocked: &mut dyn FnMut(&str) -> Option<String>) -> Option<Result<Option<String>, Vec<String>>> {
+        // AuraFS publishes salvage to the original inode. Recheck that the
+        // pathname still reaches that file rather than a renamed replacement.
+        let conflict = blocked(path).or_else(|| {
+            (!k.revision_matches(&self.fs.root)).then(|| String::from("the salvage destination volume changed"))
+        }).or_else(|| {
+            (!self.fs.stat(c, path).is_ok_and(|st| (st.ino, st.ctime) == origin)
+                || self.fs.mount_of(path).is_some() || !self.mac_allows(c, path, true))
+                .then(|| String::from("the target changed or is no longer accessible"))
+        }).or_else(|| {
+            (self.fs.writable_mapping_tree(path) || self.fs.cache.is_some_and(|pc| pc.holds(path)))
+                .then(|| String::from("the target is mapped"))
+        });
+        if let Some(why) = conflict.as_deref().or(stop) { self.fs.root.salvage_stop(k); return Some(Err(alloc::vec![format!("{why}; the file is as it was")])); }
         match self.fs.root.salvage_step(k) {
             Ok(false) => None,
             Ok(true) if k.lost == 0 => Some(Ok(Some(String::from("nothing in it is damaged; it stays as it is")))),
@@ -156,6 +186,10 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let c = self.cred();
         if self.fs.root.sums_files() && self.fs.root.without_sums() == 0 { r.lines.push(format!("{}this disk has the newest format, and all files have their checksums", style::OK)); return; }
         if self.jobs.iter().any(|j| matches!(j.work, Work::Upgrade(_))) { r.lines.push(err(name, "the disk is being upgraded already")); return; }
+        if !c.admin { r.lines.push(err(name, "only the admin can upgrade the disk")); return; }
+        if self.fs.writable_mapping_tree("/") || self.fs.cache.is_some_and(|pc| pc.holds_tree("/")) || self.fs.root.held().0 != 0 || self.fs.root.being_written() != 0 {
+            r.lines.push(err(name, "the disk has mapped, held or staged files; retry when they are released")); return;
+        }
         let was = self.fs.root.version();
         match self.fs.root.upgrade(&c) {
             Ok(()) => {
@@ -171,7 +205,10 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         }
     }
     fn upgrade_step(&mut self, k: &mut aurafs::Summing, stop: Option<&str>) -> Option<Result<Option<String>, Vec<String>>> {
-        if let Some(why) = stop {
+        // Mapping admission may have occurred between checksum rewrite slices.
+        // The job's own held snapshot is not itself a reason to stop.
+        let mapped = self.fs.writable_mapping_tree("/") || self.fs.cache.is_some_and(|pc| pc.holds_tree("/"));
+        if let Some(why) = stop.or(mapped.then_some("the disk has mapped files")) {
             self.fs.root.sum_stop(k);
             return Some(Err(alloc::vec![format!("{} after {} file(s); `disk upgrade` goes on with the rest", why, k.done)]));
         }
@@ -234,12 +271,16 @@ pub(crate) mod tests {
         let r = s.call(DUP, &["/home/alice/Trip", "/media/vault"]);
         let n = r.later.expect("it goes on");
         assert!(r.lines.is_empty() && s.jobs_running() == 1);
-        // Another call in between, and a second copy; both are done, each with its own answer.
+        // Reads remain available while a copy runs. A later copy also succeeds;
+        // overlapping writers on the same underlying volume can require retry.
         assert_eq!(text(&s.call(READ, &["/home/alice/Trip/a.txt"]).lines), "one");
-        let m = s.call(DUP, &["/home/alice/Trip/in", "/home/alice/other"]).later.unwrap();
         let mut done = Vec::new();
         while s.jobs_running() > 0 { done.extend(s.jobs_pass()); }
-        assert!(done.len() == 2 && done.iter().all(|d| d.lines.is_empty() && (d.job == n || d.job == m)));
+        assert!(done.len() == 1 && done[0].lines.is_empty() && done[0].job == n);
+        let m = s.call(DUP, &["/home/alice/Trip/in", "/home/alice/other"]).later.unwrap();
+        done.clear();
+        while s.jobs_running() > 0 { done.extend(s.jobs_pass()); }
+        assert!(done.len() == 1 && done[0].lines.is_empty() && done[0].job == m);
         assert_eq!((text(&s.exec("read /media/vault/Trip/in/b.txt").lines), text(&s.exec("read ~/other/b.txt").lines)), ("two".into(), "two".into()));
         // Stopped: nothing of it stays, and it says so.
         let n = s.call(MOVE, &["/home/alice/Trip", "/media/vault/again"]).later.unwrap();
@@ -281,6 +322,29 @@ pub(crate) mod tests {
         assert_eq!(s.fs.read_file(&c, target).unwrap(), b"original");
     }
 
+    #[test]
+    fn resumed_move_rechecks_job_owners_locks_before_source_deletion() {
+        let mut s = quick("admin", Access::User(1000));
+        done_well(&s.exec("become alice 1111").lines);
+        let c = s.cred();
+        let source = "/home/alice/move-locked.txt";
+        let target = "/media/vault/move-locked.txt";
+        s.fs.write_file(&c, source, b"original", false).unwrap();
+        let n = s.call(MOVE, &[source, target]).later.expect("move proceeds in steps");
+        for _ in 0..8 {
+            if s.job_copying(n).and_then(|j| j.removes()) == Some(source) { break; }
+            assert!(s.jobs_pass().is_empty());
+        }
+        assert_eq!(s.job_copying(n).and_then(|j| j.removes()), Some(source));
+        let done = s.jobs_pass_checked(&mut |job, path| {
+            assert_eq!(job, n);
+            (path == source).then(|| String::from("locked by process 99"))
+        }).into_iter().find(|d| d.job == n).expect("move stops at lock");
+        assert!(text(&done.lines).contains("locked by process 99"), "{}", text(&done.lines));
+        assert_eq!(s.fs.read_file(&c, source).unwrap(), b"original");
+        assert_eq!(s.fs.read_file(&c, target).unwrap(), b"original");
+    }
+
     /// Every file is read, those that are damaged are named, and only to people who may read them.
     #[test]
     fn damaged_files_are_found_and_named() {
@@ -319,6 +383,31 @@ pub(crate) mod tests {
         // One of them made readable: by whom it belongs to, or the administrator.
         assert!(call(&mut s, CHECK, &["salvage", "/public/more"]).1.contains("access denied") && call(&mut s, CHECK, &["salvage", "/public/long"]).1.contains("clearance"));
         s.exec("become admin 0000");
+        // A lock acquired after the initial slice aborts salvage without
+        // publishing the new version or leaking the held/staged data.
+        let n = s.call(CHECK, &["salvage", "/public/long"]).later.unwrap();
+        let d = s.jobs_pass_checked(&mut |job, path| {
+            assert_eq!(job, n);
+            assert_eq!(path, "/public/long");
+            Some(String::from("locked by process 99"))
+        }).into_iter().find(|d| d.job == n).expect("salvage stops at lock");
+        assert!(text(&d.lines).contains("locked by process 99"));
+        assert_eq!(s.fs.read_file(&Cred::KERNEL, "/public/long"), Err(FsError::Corrupt));
+        assert_eq!(s.fs.root.held(), (0, 0));
+
+        // Renaming the same inode away and back can keep its creation time
+        // and number: the non-reused volume revision still invalidates it.
+        let n = s.call(CHECK, &["salvage", "/public/long"]).later.unwrap();
+        let before = s.fs.stat(&Cred::KERNEL, "/public/long").unwrap();
+        s.fs.rename(&Cred::KERNEL, "/public/long", "/public/long-away").unwrap();
+        s.fs.rename(&Cred::KERNEL, "/public/long-away", "/public/long").unwrap();
+        let after = s.fs.stat(&Cred::KERNEL, "/public/long").unwrap();
+        assert_eq!((before.ino, before.ctime), (after.ino, after.ctime));
+        let d = s.jobs_pass().into_iter().find(|d| d.job == n).expect("salvage stops on ABA");
+        assert!(text(&d.lines).contains("salvage destination volume changed"));
+        assert_eq!(s.fs.read_file(&Cred::KERNEL, "/public/long"), Err(FsError::Corrupt));
+        assert_eq!(s.fs.root.held(), (0, 0));
+
         let n = s.call(CHECK, &["salvage", "/public/long"]).later.unwrap();
         s.job_stop(n);
         let d = loop { if let Some(d) = s.jobs_pass().pop() { break d; } };
@@ -370,6 +459,27 @@ pub(crate) mod tests {
         assert!(text(&s.exec("audit").lines).contains("upgraded from format 3 to 5"));
     }
 
+    #[test]
+    fn disk_upgrade_stops_on_a_new_volume_lock() {
+        let mut fs = AuraFs::format_plain(RamDisk::new(4096), "Aurora Disk", 1, 1, aurafs::Compression::None).unwrap();
+        seed::populate_fixture(&mut fs).unwrap();
+        fs.provision_file("/public/long", 0, Sphere::Public, NodeKind::File, &alloc::vec![7u8; 3_000_000]).unwrap();
+        let mut s = Session::new(fs, Quick { ms: std::cell::Cell::new(0), epoch: 1_800_000_000 }, "admin");
+        s.strict_surface = false;
+        s.fixtures = true;
+        let n = s.call(DISK, &["upgrade"]).later.unwrap();
+        let done = s.jobs_pass_checked(&mut |job, path| {
+            assert_eq!(job, n);
+            assert_eq!(path, "/");
+            Some(String::from("a file is locked by process 99"))
+        });
+        let d = done.into_iter().find(|d| d.job == n).expect("upgrade stopped");
+        assert!(text(&d.lines).contains("a file is locked by process 99"));
+        assert_eq!(s.jobs_running(), 0);
+        assert_eq!(s.fs.root.held(), (0, 0));
+        assert_eq!(s.fs.read_file(&Cred::KERNEL, "/public/long").unwrap(), alloc::vec![7u8; 3_000_000]);
+    }
+
     /// A label deeper in a folder holds when the folder is copied, and what has one comes back from a backup with it.
     #[test]
     fn labels_in_a_folder_go_with_it_or_hold_it_back() {
@@ -406,6 +516,111 @@ pub(crate) mod tests {
         assert!(text(&s.exec("backup show 2 /public/kit").lines).contains("your clearance is public"));
         assert!(!text(&s.exec("backup show 2 /public").lines).contains("kit"));
         assert!(text(&s.exec("backup restore /public/kit/a.txt 2 to ~/a.txt").lines).contains("your clearance is public"));
+    }
+
+    #[test]
+    fn restore_respects_lock_after_first_slice_and_keeps_partial_file() {
+        let mut s = quick("admin", Access::Admin);
+        let src = "/public/restore-source";
+        let dst = "/public/restore-destination";
+        s.fs.root.provision_file(src, 0, Sphere::Public, NodeKind::File, b"backup data").unwrap();
+        done_well(&s.exec(&format!("label {} internal", src)).lines);
+        done_well(&s.exec("backup to vault correct-horse-battery").lines);
+        assert_eq!(s.restore_lock_scope(&["restore", src]), Some(String::from("/public")));
+        assert_eq!(s.restore_lock_scope(&["restore", src, "latest", "to", "/public//./restore-destination"]), Some(String::from(dst)));
+        assert_eq!(s.restore_lock_scope(&["list"]), None);
+
+        // Its label gives the restore a visible, not-yet-finalized path
+        // after one slice. Simulate a process locking that path and then
+        // cancellation: the job must not delete or rewrite the pathname.
+        let n = s.call(BACKUP, &["restore", src, "to", dst]).later.unwrap();
+        assert_eq!(s.fs.read_file(&Cred::KERNEL, dst).unwrap(), b"backup data");
+        s.job_stop(n);
+        let d = s.jobs_pass_checked(&mut |job, path| {
+            assert_eq!(job, n);
+            assert_eq!(path, dst);
+            Some(String::from("locked by process 99"))
+        }).into_iter().find(|d| d.job == n).expect("restore stops at lock");
+        assert!(text(&d.lines).contains("locked by process 99") && text(&d.lines).contains("partial or replacement file was retained"));
+        assert_eq!(s.fs.read_file(&Cred::KERNEL, dst).unwrap(), b"backup data");
+        assert_eq!(s.label_of(dst), 1);
+        assert_eq!(s.jobs_running(), 0);
+
+        // Replacing the incomplete pathname between slices (even in the
+        // same timestamp tick) must not let the job write or cancel-unlink
+        // the replacement. Cover resumed work and ordinary cancellation.
+        for (dst, cancel) in [("/public/restore-resumed", false), ("/public/restore-cancelled", true)] {
+            let n = s.call(BACKUP, &["restore", src, "to", dst]).later.unwrap();
+            s.fs.remove(&Cred::KERNEL, dst).unwrap();
+            s.fs.write_file(&Cred::KERNEL, dst, b"replacement", false).unwrap();
+            if cancel { s.job_stop(n); }
+            let d = s.jobs_pass().into_iter().find(|d| d.job == n).expect("restore stops after replacement");
+            assert!(text(&d.lines).contains("restore destination volume changed") && text(&d.lines).contains("replacement file was retained"));
+            assert_eq!(s.fs.read_file(&Cred::KERNEL, dst).unwrap(), b"replacement");
+        }
+    }
+
+    #[test]
+    fn restore_cannot_use_privileged_provisioning_to_bypass_destination_dac() {
+        let mut s = quick("admin", Access::Admin);
+        let src = "/home/alice/restore-owned";
+        s.fs.root.provision_file(src, 1000, Sphere::Public, NodeKind::File, b"owned").unwrap();
+        done_well(&s.exec("backup to vault correct-horse-battery").lines);
+        s.exec("become alice 1111");
+        let dst = "/etc/aura/restored-in-system";
+        let r = s.call(BACKUP, &["restore", src, "to", dst]);
+        assert!(r.later.is_none() && text(&r.lines).contains("you may restore only your own files"), "{:?}", r.lines);
+        assert!(!s.fs.root.exists(&Cred::KERNEL, dst));
+        let dst = "/home/bob/restored-in-private";
+        let r = s.call(BACKUP, &["restore", src, "to", dst]);
+        assert!(r.later.is_none() && text(&r.lines).contains("you may restore only your own files"), "{:?}", r.lines);
+        assert!(!s.fs.root.exists(&Cred::KERNEL, dst));
+        let dst = "/System/restored-in-system";
+        let r = s.call(BACKUP, &["restore", src, "to", dst]);
+        assert!(r.later.is_none() && text(&r.lines).contains("System Integrity"), "{:?}", r.lines);
+        assert!(!s.fs.root.exists(&Cred::KERNEL, dst));
+        let dst = "/home/alice/restored-own";
+        assert!(call(&mut s, BACKUP, &["restore", src, "to", dst]).1.contains("restored to"));
+        assert_eq!(s.fs.root.read_file(&Cred::KERNEL, dst).unwrap(), b"owned");
+    }
+
+    #[test]
+    fn backup_write_scope_and_resumed_steps_respect_locks() {
+        let mut s = quick("admin", Access::Admin);
+        let config = backup::CONFIG;
+        let volume = "/media/vault";
+        let mut deny_volume = |p: &str| (p == volume).then(|| String::from("destination locked"));
+        let mut deny_config = |p: &str| (p == config).then(|| String::from("configuration locked"));
+        assert_eq!(s.backup_write_blocked(&["to", "vault", "correct-horse-battery"], &mut deny_volume).as_deref(), Some("destination locked"));
+        assert_eq!(s.backup_write_blocked(&["to", "/media/vault", "correct-horse-battery"], &mut deny_config).as_deref(), Some("configuration locked"));
+        assert!(s.backup_write_blocked(&["to", "missing", "correct-horse-battery"], &mut deny_volume).is_none());
+        done_well(&s.exec("backup to vault correct-horse-battery").lines);
+        for args in [&["now"][..], &["every", "5"], &["off"]] {
+            assert_eq!(s.backup_write_blocked(args, &mut deny_config).as_deref(), Some("configuration locked"));
+        }
+        assert_eq!(s.backup_write_blocked(&["now"], &mut deny_volume).as_deref(), Some("destination locked"));
+        for args in [&["every", "5"][..], &["off"], &["list"], &["verify"], &["restore", "/public/a"]] {
+            assert!(s.backup_write_blocked(args, &mut deny_volume).is_none(), "{args:?}");
+        }
+
+        let last = s.backup.last;
+        s.host.epoch += 3601;
+        // A due scheduled backup must not perform even its first slice if
+        // either write scope is locked, and retries once the lock is gone.
+        assert!(s.backup_tick_checked(&mut deny_volume).is_none() && s.jobs_running() == 0);
+        assert!(s.backup.status.contains("destination locked") && s.backup.last == last);
+        assert!(s.backup_tick_checked(&mut deny_config).is_none() && s.jobs_running() == 0);
+        assert!(s.backup.status.contains("configuration locked") && s.backup.last == last);
+        assert!(s.backup_tick().is_none() && s.jobs_running() == 1);
+        // Locks acquired during a job's other slices stop it before further
+        // writes and retain the last successful backup timestamp.
+        let d = s.jobs_pass_checked(&mut |_, p| deny_volume(p)).pop().expect("backup stops at its destination lock");
+        assert_eq!(d.name, "backup");
+        assert!(text(&d.lines).contains("destination locked") && s.backup.last == last && s.jobs_running() == 0);
+        let job = s.call(BACKUP, &["now"]).later.unwrap();
+        let d = s.jobs_pass_checked(&mut |_, p| deny_config(p)).pop().expect("backup stops at its configuration lock");
+        assert_eq!(d.job, job);
+        assert!(text(&d.lines).contains("configuration locked") && s.backup.last == last && s.jobs_running() == 0);
     }
 
     #[test]

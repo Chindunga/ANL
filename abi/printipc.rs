@@ -31,7 +31,9 @@
 //! `printd` writes what it knows as text into `status` (jobs waiting and done, the printers it has heard from,
 //! what those can do (`can <address> <printproto's Can as text>`),
 //! and those the last search found: `found <n>: <name>  <model>  <address>`,
-//! and the certificates `ipps://` printers showed: `certificate <address> <SHA-256, hex>`), then moves `status_gen`. It logs one line per job (number, printer, result), never the document.
+//! and the certificates `ipps://` printers showed: `certificate <address> <SHA-256, hex>`). `status_gen` is odd while the
+//! text is being written and even (two more than before) when it is whole. `printd` logs one line per job (number, printer,
+//! result), never the document. A `printd` that takes no request for half a minute is ended.
 pub const MSG_START: u8 = 1;
 pub const MSG_POST: u8 = 2;
 /// The part that was wanted is there.
@@ -39,7 +41,7 @@ pub const MSG_PART: u8 = 3;
 /// The printers on USB have changed, or the line that was wanted is there.
 pub const MSG_USB: u8 = 4;
 pub const MAGIC: u32 = 0x5052_4e31; // "PRN1"
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 pub const POST_PRINT: u32 = 1;
 pub const POST_CHECK: u32 = 2;
@@ -92,7 +94,7 @@ pub struct Ctl {
     pub post_text: [u8; POST_TEXT],
     /// The last request `printd` took.
     pub taken_seq: u32,
-    /// Counts up each time `status` changes.
+    /// Odd while `status` is being written, even when it is whole.
     pub status_gen: u32,
     pub status_len: u32,
     /// Jobs taken, printed (the printer accepted them) and failed, since start.
@@ -119,4 +121,88 @@ pub struct Ctl {
     pub line_handle: u32,
     pub usb: [UsbPrinter; USB_PRINTERS],
     pub status: [u8; STATUS_BYTES],
+}
+
+/// Requests are framed as exact line counts. A filename containing a newline must never
+/// be able to replace the owner or the document format fields. `long`: the document stays with the kernel.
+pub fn valid_post(kind: u32, text: &str, len: u64, long: bool) -> bool {
+    if len > if long { LONG_BYTES } else { BUF_BYTES } || (long && kind != POST_PRINT) || text.len() > POST_TEXT || text.chars().any(|c| c.is_control() && c != '\n') { return false; }
+    let mut lines = text.split('\n');
+    match kind {
+        POST_PRINT => {
+            let (Some(uri), Some(name), Some(user), Some(format), Some(_pin), Some(_how)) =
+                (lines.next(), lines.next(), lines.next(), lines.next(), lines.next(), lines.next()) else { return false; };
+            len != 0 && !uri.is_empty() && !name.is_empty() && !user.is_empty() && !format.is_empty() && lines.next().is_none()
+        }
+        POST_CHECK => len == 0 && lines.next().is_some_and(|s| !s.is_empty()) && lines.next().is_some() && lines.next().is_none(),
+        POST_CANCEL => len == 0 && text.parse::<u32>().is_ok_and(|n| n != 0),
+        POST_FIND => len == 0 && text.is_empty(),
+        _ => false,
+    }
+}
+
+/// Parse just the numeric job identifier; trust the kernel's owner table, not the status's user name.
+pub fn status_job_no(line: &str) -> Option<u32> {
+    let (id, _) = line.strip_prefix("  job ")?.split_once("  ")?;
+    id.parse::<u32>().ok().filter(|&n| n != 0)
+}
+
+/// Job visibility comes from the trusted owner lookup. Unknown or malformed job rows are hidden.
+pub fn status_visible(line: &str, uid: u32, admin: bool, owner: Option<u32>) -> bool {
+    admin || !line.starts_with("  job ") || (status_job_no(line).is_some() && owner == Some(uid))
+}
+
+/// What a job's line says of it, behind the printer's address.
+fn how(line: &str) -> Option<&str> { Some(line.rsplit_once("  -> ")?.1.split_once("  ")?.1) }
+
+/// What the printer of a job that is being sent needs somebody for (paper, say), if it does.
+pub fn waiting_for(line: &str) -> Option<&str> { Some(how(line)?.strip_prefix("sending (")?.split_once("): ")?.1) }
+
+/// A job can be waiting, drawing its page or sending. Only explicit terminal states finish it.
+pub fn terminal_status(line: &str) -> Option<(bool, &str)> {
+    let how = how(line)?;
+    if how == "printed" || how.starts_with("printed (") { Some((true, how)) }
+    else if how == "canceled" { Some((false, how)) }
+    else { how.strip_prefix("failed: ").map(|why| (false, why)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn posts_have_exact_fields() {
+        assert!(valid_post(POST_PRINT, "ipp://office/x\nfile.txt\nalice\ntext/plain\n\n", 10, false));
+        assert!(!valid_post(POST_PRINT, "ipp://office/x\nfile\nforged-owner\nalice\ntext/plain\n\n", 10, false));
+        assert!(!valid_post(POST_PRINT, "ipp://office/x\nfile.txt\nalice\ntext/plain\n\n", 0, false));
+        assert!(!valid_post(POST_FIND, "", 1, false));
+        // A document that stays with the kernel may be longer, and only one to print can.
+        let post = "ipp://office/x\nfilm.pdf\nalice\napplication/pdf\n\n";
+        assert!(!valid_post(POST_PRINT, post, BUF_BYTES + 1, false) && valid_post(POST_PRINT, post, BUF_BYTES + 1, true));
+        assert!(!valid_post(POST_PRINT, post, LONG_BYTES + 1, true) && !valid_post(POST_CANCEL, "12", 0, true));
+        assert!(valid_post(POST_CHECK, "ipp://office/x\n", 0, false));
+        assert!(valid_post(POST_CANCEL, "12", 0, false));
+        assert!(!valid_post(POST_CANCEL, "0", 0, false));
+    }
+    #[test]
+    fn status_requires_a_trusted_owner() {
+        let row = "  job 17  private-file.txt  alice  -> ipp://office/x  waiting";
+        assert!(status_visible(row, 1000, false, Some(1000)));
+        assert!(!status_visible(row, 1001, false, Some(1000)));
+        assert!(!status_visible(row, 1000, false, None));
+        assert!(status_visible(row, 0, true, None));
+        assert!(!status_visible("  job bogus  private-file.txt", 1000, false, Some(1000)));
+        assert!(status_visible("  printer office: idle", 1000, false, None));
+    }
+    #[test]
+    fn only_terminal_states_finish_jobs() {
+        assert_eq!(status_job_no("  job 17  report  alice  -> ipp://office/x  waiting"), Some(17));
+        assert_eq!(terminal_status("  job 17  report  alice  -> ipp://office/x  drawing its page"), None);
+        assert_eq!(terminal_status("  job 17  report  alice  -> ipp://office/x  waiting (try 1 of 4)"), None);
+        assert_eq!(terminal_status("  job 17  report  alice  -> ipp://office/x  sending (20 bytes)"), None);
+        assert_eq!(waiting_for("  job 17  report  alice  -> ipp://office/x  sending (20 bytes, try 1 of 4)"), None);
+        assert_eq!(waiting_for("  job 17  report  alice  -> ipp://office/x  sending (20 bytes, try 1 of 4): it is out of paper"), Some("it is out of paper"));
+        assert_eq!(terminal_status("  job 17  report  -> draft  alice  -> ipp://office/x  printed (20 bytes)"), Some((true, "printed (20 bytes)")));
+        assert_eq!(terminal_status("  job 17  report  alice  -> ipp://office/x  failed: offline"), Some((false, "offline")));
+        assert_eq!(terminal_status("  job 17  report  alice  -> ipp://office/x  canceled"), Some((false, "canceled")));
+    }
 }

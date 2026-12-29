@@ -2528,7 +2528,9 @@ def process_smoke():
                     "a handle sent along with a message", "the sent handle left this process", "the child answered on its handle 0",
                     "the child answered through the handle it was sent", "one wait covers a channel and the message queue", "closing an end",
                     "the child read what was left, then saw the end closed", "an ended process's handles are closed", "the handle table is limited",
-                    "handles are reusable after closing", "unreachable channels are collected"]:
+                    "handles are reusable after closing", "a full receiver does not consume a capability message",
+                    "both capabilities arrive after slots are freed", "moving an endpoint wakes its blocked waiter", "unreachable channels are collected",
+                    "account-wide quota across children", "releasing a child restores channel capacity"]:
             if not re.search(r"chantest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"chantest: {pat}")
         # ABI 1.7 pipes and local sockets.
         n = q.mark(); q.run("run socktest"); wait_for(r"socktest: done", n, 120)
@@ -2623,13 +2625,24 @@ def process_smoke():
         for pat in ["a watch on the folder", "a missing path is NoEnt", "an unknown handle is BadF", "another user's home is Acces",
                     "create is noticed", "append is noticed as modify", "a move is two notices with one cookie", "remove is noticed",
                     "changes below its entries are not sent", "ending the watch", "no notices after it ends",
+                    "watching caller narrowed its veil", "unchanged watch receives the edit",
+                    "veiled watch receives no notice", "revoked watch is removed",
                     "an exclusive lock", "taking it again converts it", "a missing file is NoEnt", "a bad mode is Inval",
                     "the holder still writes", "unlocking wakes the waiter", "the other process could not lock at once",
                     "its write was refused while the file was locked", "its waiting lock was granted after the unlock", "the waiter ended",
                     "its shared lock went with it", "a timed lock gives up with Again", "shared locks go together",
                     "another reader takes a shared lock", "the other process holds the lock", "two lock requests wait",
                     "a waiting request is withdrawn", "withdrawing it again finds nothing", "an unknown tag finds nothing",
-                    "only the other one is answered", "an answered request cannot be withdrawn", "an exclusive lock elsewhere refuses ours", "a process's locks go when it ends"]:
+                    "only the other one is answered", "an answered request cannot be withdrawn", "an exclusive lock elsewhere refuses ours", "a process's locks go when it ends",
+                    "exclusive lock before mmap", "exclusive owner cannot map shared writable", "exclusive owner cannot map writeback",
+                    "exclusive owner can map shared read only", "exclusive owner can map private copy",
+                    "shared writable mmap blocks exclusive lock", "shared writable mmap allows shared lock",
+                    "exclusive request waits for shared writable mapping", "exclusive waiter stops read only reattach to dirty mapping",
+                    "exclusive lock waits for implicit writeback", "implicit writeback retained bytes",
+                    "explicit writeback mmap blocks exclusive lock", "exclusive request waits for explicit mapping",
+                    "exclusive waiter stops new writable mmap", "existing mapping can sync before exclusive grant",
+                    "exclusive waiter granted after last mapping", "waiting caller narrowed its veil", "veiled waiter was denied at grant",
+                    "denied waiter did not retain a lock", "owner may unlock after tightening veil"]:
             if not re.search(r"locktest: " + re.escape(pat) + r" ok", log()[n:]): failures.append(f"locktest: {pat}")
         n = q.mark(); q.run("run sigtest", r"sigtest: done")
         for pat in [r"sigtest: USR1 handler ran once", r"sigtest: USR2 ignored, still running", r"sigkid\[\d+\]: group \d+, session \d+, parent \d+",
@@ -3175,7 +3188,7 @@ def memory_smoke():
     for pat in [r"shmtest: copy-on-write keeps the edit private ok", r"shmtest: a second mapping sees the write ok", r"shmtest: the child's write is visible here ok",
                 r"filemap: a file outside the app's folder is refused ok", r"filemap: own file mapped with its contents ok", r"filemap: the file on disk is unchanged ok",
                 r"filemap: write-back mapping leaves the file alone until msync ok", r"filemap: msync wrote the change to the file ok", r"filemap: msync after unmap refused ok",
-                r"filemap: msync of anonymous memory refused ok", r"filemap: write-back needs write access ok", r"filemap: write-back outside the app's folder is refused ok", r"filemap: shared mapping starts with the file's contents ok", r"filemap: a second process sees the write through its own mapping ok", r"filemap: its write is seen here without msync ok", r"filemap: a read sees the shared pages before msync ok", r"filemap: a put is seen in the mapping at once ok", r"filemap: unmapping wrote the pages back ok", r"filemap: msync wrote the shared pages to the file ok", r"filemap: a new shared mapping reads the file again ok", r"filemap: a writable mapping that was only read ok", r"filemap: a 300 KiB private mapping ok", r"filemap: a 300 KiB shared mapping ok", r"pcache: [^\n]*filemap/data.txt unchanged, not written back", r"filemap: MAP_SHARED needs MAP_FILE ok", r"blockhog: message arrived intact in the pinned buffer ok", r"blockhog: contents identical after waiting ok", r"blocktest: the blocked program ended with code 0 ok", r"memprobe: [1-9]\d* of 3072 pages were taken", r"threadmem: munmap with running threads ok", r"threadmem: mprotect read-only with running threads ok", r"threadmem: pageout with running threads ok", r"threadmem: no increment lost ok", r"threadmem: reused frames intact ok", r"spintest: all programs intact ok", r"spintest: pages taken from running programs ok", r"swapdisk: pages written to disk ok", r"swapdisk: contents identical after page-in from disk ok", r"swapdisk: system call into a disk-swapped page ok", r"swapdisk: unmap releases the swap ok", r"oomtest: hogrand: [^\n]*disk writes [1-9]", r"oomtest: hog: reclaimed [1-9]", r"hugetest: whole unmap ok", r"hugetest: frames returned ok", r"swaptest: contents identical after swap-in ok", r"swaptest: unmap releases the swap ok"]:
+                r"filemap: msync of anonymous memory refused ok", r"filemap: write-back needs write access ok", r"filemap: write-back outside the app's folder is refused ok", r"filemap: shared mapping starts with the file's contents ok", r"filemap: a second process sees the write through its own mapping ok", r"filemap: its write is seen here without msync ok", r"filemap: a read sees the shared pages before msync ok", r"filemap: a put is seen in the mapping at once ok", r"filemap: unmapping wrote the pages back ok", r"filemap: msync wrote the shared pages to the file ok", r"filemap: a new shared mapping reads the file again ok", r"filemap: a writable mapping that was only read ok", r"filemap: a 300 KiB private mapping ok", r"filemap: a 300 KiB shared mapping ok", r"pcache: [^\n]*filemap/data.txt unchanged, not written back", r"filemap: MAP_SHARED needs MAP_FILE ok", r"blockhog: message arrived intact in the pinned buffer ok", r"blockhog: contents identical after waiting ok", r"blocktest: the blocked program ended with code 0 ok", r"memprobe: [1-9]\d* of 3072 pages were taken", r"threadmem: munmap with running threads ok", r"threadmem: mprotect read-only with running threads ok", r"threadmem: SMP W\^X transitions ok", r"threadmem: pageout with running threads ok", r"threadmem: no increment lost ok", r"threadmem: reused frames intact ok", r"spintest: all programs intact ok", r"spintest: pages taken from running programs ok", r"swapdisk: pages written to disk ok", r"swapdisk: contents identical after page-in from disk ok", r"swapdisk: system call into a disk-swapped page ok", r"swapdisk: unmap releases the swap ok", r"oomtest: hogrand: [^\n]*disk writes [1-9]", r"oomtest: hog: reclaimed [1-9]", r"hugetest: whole unmap ok", r"hugetest: frames returned ok", r"swaptest: contents identical after swap-in ok", r"swaptest: unmap releases the swap ok"]:
         if not re.search(pat, text):
             failures.append(f"missing {pat!r}")
     # A machine with memory above 4 GiB: that is used too (first), and the setting is kept over the restart.
@@ -3211,6 +3224,67 @@ def large_memory(q, require, args, together):
         require(rf"memlarge: {what} ok", n)
     # What it had is free again, and nothing was swapped out or ended for it.
     require(r"memlarge \(pid \d+\) exited with code 0", n)
+
+
+def smp_memory_smoke():
+    """Focused regression gate for VMA limits, shared-object accounting and SMP heap/TLB ownership."""
+    def require(pat, after=0, t=120):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"SMP memory workflow did not reach {pat!r}")
+        return m
+    disk = "target/smp-memory-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(48 * 1024 * 1024)
+    q = Qemu("smp-memory", DISK=disk, SMP="5")
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        for prog, checks in [
+            ("memtest", ["region splits respect the quota", "refused split unmap preserves data", "split regions can still be released"]),
+            ("shmtest", ["overflow-sized object refused before reclaim", "unlinked live objects still count against quota", "quota returned after unmap"]),
+            ("threadmem", ["heap shrink with running threads", "SMP W^X transitions", "reused frames intact", "no increment lost"]),
+        ]:
+            n = q.mark(); q.run("run " + prog)
+            require(rf"{prog}: done", n, 180)
+            for check in checks:
+                require(rf"{prog}: {re.escape(check)} ok", n)
+            if re.search(rf"{prog}: [^\n]*\bBAD\b", log()[n:]):
+                failures.append(f"smp-memory: {prog} reported a failed check")
+        # Acknowledgement loss, after actual IPIs: first check the no-grant guarantee with a child
+        # that must fault; then retry both the revocation and the publication failure paths.
+        q.run("become admin " + ADMIN_PIN, r"admin")
+        for point, mode, result in [
+            ("protectrevoke", "fault-revoke", r"threadmem: unconfirmed revocation withholds executable permission ok"),
+            ("protectrevoke", "fault-retry", r"threadmem: retry restores executable mapping on a peer ok"),
+            ("protectpublish", "fault-retry", r"threadmem: retry restores executable mapping on a peer ok"),
+        ]:
+            n = q.mark(); q.type(f"kselftest fault {point} 1 1 threadmem")
+            require(rf"kselftest: fault: {point} fails every 1", n, 20)
+            n = q.mark(); q.run("run threadmem " + mode)
+            require(r"threadmem: missing protection acknowledgement returns Again ok", n, 120)
+            if mode == "fault-revoke":
+                require(r"threadmem: attempting execution after refused revocation", n, 30)
+            require(result, n, 120)
+            if re.search(r"threadmem: [^\n]*\bBAD\b", log()[n:]):
+                failures.append(f"smp-memory: {point}/{mode} reported a failed check")
+            n = q.mark(); q.type("kselftest fault off")
+            require(r"kselftest: fault: all points off", n, 20)
+        # Deferred dirty pages must survive a failed persistence attempt and then be synced.
+        n = q.mark(); q.type("kselftest fault cachewrite 1 1")
+        require(r"kselftest: fault: cachewrite fails every 1", n, 20)
+        n = q.mark(); q.run("run filemap")
+        require(r"pcache: retrying [^\n]*filemap/data.txt after device error", n, 120)
+        require(r"pcache: wrote \d+ bytes back to [^\n]*filemap/data.txt as uid \d+: ok", n, 120)
+        require(r"filemap: done", n, 120)
+        if re.search(r"filemap: [^\n]*\bBAD\b", log()[n:]):
+            failures.append("smp-memory: filemap reported a failure during writeback retry")
+        n = q.mark(); q.type("kselftest fault off")
+        require(r"kselftest: fault: all points off", n, 20)
+    finally:
+        q.quit()
 
 
 def swap_partition_smoke():
@@ -3384,6 +3458,115 @@ def flush_order_smoke():
 
 # QEMU's AMD IOMMU accepts its tables but lets all DMA through untranslated unless told otherwise.
 AMD_REMAP = ",dma-remap=on"
+
+
+def driver_recovery_smoke():
+    """An unresponsive audio request and a replacement that never starts must be contained, with storage
+    still usable. Legacy character devices must also work with DMA confinement advertised."""
+    def require(pat, after=0, t=120):
+        m = wait_for(pat, after, t)
+        if not m:
+            raise RuntimeError(f"driver recovery workflow did not reach {pat!r}")
+        return m
+    disk = "target/driver-recovery-root.img"
+    with open(disk, "wb") as image:
+        image.truncate(48 * 1024 * 1024)
+    q = Qemu("driver-recovery", ["-device", "intel-iommu", "-parallel", "file:target/recovery-lpt.out",
+                                   "-serial", "file:target/recovery-com2.out"], DISK=disk, SMP="5", NIC="e1000")
+    try:
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home()
+        signin(q)
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+        q.run("become admin " + ADMIN_PIN, r"admin")
+        q.run("serial test", r"out: [^\n]*COM2 loopback passed", 30)
+        require(r"lifecycle: \S+ hda: assigned -> active", 0, 120)
+        nic = require(r"lifecycle: \S+ (e1000-[0-9a-f]{4}): assigned -> active", 0, 120).group(1)
+        q.run("put ~/before-recovery.txt preserved", r"out: [^\n]*wrote")
+        # A failed sync must cancel a sleep before asking drivers to suspend or parking CPUs.
+        n = q.mark(); q.type("kselftest fault sleepflush 1 1")
+        require(r"kselftest: fault: sleepflush fails every 1", n, 20)
+        n = q.mark(); q.run("power sleep 5")
+        require(r"power: sleep cancelled: storage flush failed", n, 60)
+        require(r"power: state preparing -> running", n, 20)
+        if re.search(r"power: state preparing -> quiescing|power: going to sleep", log()[n:]):
+            failures.append("driver-recovery: suspend proceeded despite a failed storage barrier")
+        n = q.mark(); q.type("kselftest fault off")
+        require(r"kselftest: fault: all points off", n, 20)
+        q.run("read ~/before-recovery.txt", r"out: [^\n]*preserved")
+        # A missing driver-side DMA containment result likewise prevents ACPI S3.
+        n = q.mark(); q.type("kselftest fault sleepdma 1 1")
+        require(r"kselftest: fault: sleepdma fails every 1", n, 20)
+        n = q.mark(); q.run("power sleep 5")
+        require(r"power: sleep cancelled: DMA containment unconfirmed", n, 60)
+        require(r"power: state quiescing -> resuming", n, 20)
+        require(r"power: state resuming -> running", n, 20)
+        if re.search(r"power: going to sleep|power: state quiescing -> suspended", log()[n:]):
+            failures.append("driver-recovery: unresolved DMA containment did not prevent sleep")
+        n = q.mark(); q.type("kselftest fault off")
+        require(r"kselftest: fault: all points off", n, 20)
+        # The network driver does not receive the suspend request. The round fails closed,
+        # then the device is recovered by the existing supervisor without spending HDA's restart budget.
+        n = q.mark(); q.type("kselftest fault pmlate 1 1 " + nic)
+        require(r"kselftest: fault: pmlate fails every 1", n, 20)
+        n = q.mark(); q.run("power sleep 5")
+        old_nic = require(r"power: suspend request to " + re.escape(nic) + r" \(pid (\d+)\) dropped on purpose", n, 60).group(1)
+        require(r"power: sleep cancelled: driver suspend handshake incomplete", n, 60)
+        require(r"power: state quiescing -> resuming", n, 20)
+        require(r"power: state resuming -> running", n, 20)
+        if re.search(r"power: going to sleep|power: state quiescing -> suspended", log()[n:]):
+            failures.append("driver-recovery: incomplete driver suspend handshake did not prevent sleep")
+        require(r"drivers: " + re.escape(nic) + r" \(pid " + old_nic + r"\) ended; restarted as pid \d+", n, 90)
+        require(r"lifecycle: \S+ " + re.escape(nic) + r": assigned -> active", n, 90)
+        n = q.mark(); q.type("kselftest fault off")
+        require(r"kselftest: fault: all points off", n, 20)
+        q.run("read ~/before-recovery.txt", r"out: [^\n]*preserved")
+        # Force cancellation after the drivers suspended, while APs are waiting for a park decision.
+        n = q.mark(); q.type("kselftest fault sleeppark 1 1")
+        require(r"kselftest: fault: sleeppark fails every 1", n, 20)
+        n = q.mark(); q.run("power sleep 5")
+        require(r"power: state quiescing -> resuming", n, 60)
+        require(r"power: state resuming -> running", n, 30)
+        require(r"power: sleep cancelled: not every CPU parked", n, 20)
+        if re.search(r"power: going to sleep|power: state quiescing -> suspended", log()[n:]):
+            failures.append("driver-recovery: incomplete AP parking did not prevent sleep")
+        n = q.mark(); q.type("kselftest fault off")
+        require(r"kselftest: fault: all points off", n, 20)
+        # A fresh SMP test exercises scheduling and global TLB flushes on every resumed AP.
+        n = q.mark(); q.run("run threadmem")
+        require(r"threadmem: SMP W\^X transitions ok", n, 120)
+        require(r"threadmem: no increment lost ok", n, 120)
+        require(r"threadmem: done", n, 120)
+        if re.search(r"threadmem: [^\n]*\bBAD\b", log()[n:]):
+            failures.append("driver-recovery: SMP memory after cancelled parking failed")
+        q.run("read ~/before-recovery.txt", r"out: [^\n]*preserved")
+        n = q.mark(); q.type("kselftest fault sndhang 1 1")
+        require(r"kselftest: fault: sndhang fails every 1", n, 20)
+        n = q.mark(); q.run("record ~/interrupted.wav 2")
+        old = require(r"audio: driver pid (\d+) did not answer command \d+ in \d+ ms; ending it", n).group(1)
+        current = require(r"drivers: hda \(pid " + old + r"\) ended; restarted as pid (\d+)", n).group(1)
+        require(r"lifecycle: \S+ hda: assigned -> active", n)
+        # Exercise a replacement that never gets past setup, rather than injecting the end itself.
+        n = q.mark(); q.type("kselftest fault drvstart 1 1 hda")
+        require(r"kselftest: fault: drvstart fails every 1", n, 20)
+        n = q.mark(); q.run("end " + current, r"ended pid " + current)
+        hung = require(r"drivers: hda \(pid (\d+)\) setup held on purpose", n).group(1)
+        require(r"drivers: hda \(pid " + hung + r"\) did not report ready within 30000 ms; ending it", n, 120)
+        require(r"drivers: hda \(pid " + hung + r"\) ended; restarted as pid \d+", n)
+        require(r"lifecycle: \S+ hda: assigned -> active", n)
+        n = q.mark(); q.type("kselftest fault off"); require(r"kselftest: fault: all points off", n, 20)
+        q.run("read ~/before-recovery.txt", r"out: [^\n]*preserved")
+        n = q.mark(); q.run("record ~/recovered.wav 2", r"out: [^\n]*recording 2 s from the ", 20)
+        require(r"\[ ok \] audio: recorded \d+ ms \(\d+ bytes", n, 40)
+        # Storage's own synchronous recovery path continues to work after a driver is contained.
+        n = q.mark(); q.type("kselftest fault blkhang 1 1")
+        require(r"kselftest: fault: blkhang fails every 1", n, 20)
+        q.run("put ~/after-recovery.txt still writable"); q.run("sync")
+        require(r"storage: driver pid \d+ did not answer a request to \S+ \(injected\); ending it", n, 60)
+        require(r"drivers: \S+ \(pid \d+\) ended; restarted as pid \d+", n, 60)
+        q.run("read ~/after-recovery.txt", r"out: [^\n]*still writable")
+    finally:
+        q.quit()
 
 
 def hostile_driver_smoke():
@@ -4766,12 +4949,12 @@ def acpi_events_smoke():
         n = q.mark(); q.type("kselftest fault pmlate 1 1 hda"); require(r"kselftest: fault: pmlate fails every 1 call\(s\), 1 time\(s\), for hda only", n, 20)
         n = q.mark(); q.run("power check", r"out: [^\n]*checking the drivers")
         require(r"\[warn\] power: suspend request to hda \(pid \d+\) dropped on purpose", n, 20)
-        require(r"\[fail\] power: hda \(pid \d+\) did not answer the suspend within 3000 ms; stopped; it starts again after the wake", n, 20)
+        require(r"\[fail\] power: hda \(pid \d+\) did not answer the suspend within 3000 ms; termination requested; restart by the driver supervisor", n, 20)
         require(r"\[warn\] power: drivers suspend: \d+ of \d+ answered in time \(slowest \d+ ms\), 0 failed, 1 late", n, 20)
         require(r"\[ ok \] power: drivers resume: (\d+) of \1 answered in time", n, 20)
         require(r"drivers: hda \(pid \d+\) ended; restarted as pid \d+", n, 30)
         n2 = q.mark(); q.type("kselftest fault off"); require(r"kselftest: fault: all points off", n2, 20)
-        n = q.mark(); q.run("power status", r"out: [^\n]*cycle    check: suspend \d+/\d+ in \d+ ms \(0 failed, 1 late: contained\)")
+        n = q.mark(); q.run("power status", r"out: [^\n]*cycle    check: suspend \d+/\d+ in \d+ ms \(0 failed, 1 late: restart requested\)")
         # The power button: QEMU raises PWRBTN_STS; the kernel asks initd to stop every unit, then powers off.
         n = q.mark(); q.mon("system_powerdown", 0.5)
         for pat in [r"acpi: power button pressed; shutting down in order", r"power off: asking initd \(pid \d+\) to stop every service first",
@@ -5498,6 +5681,24 @@ def nic_vendor_smoke(nic="rtl8139", drv=None, legacy=False):
         if not m: failures.append("record: no recording was written")
         elif not (1800 <= int(m.group(1)) <= 2000 and 0 <= int(m.group(2)) - 44 - int(m.group(1)) * 192 < 192): failures.append(f"record: {m.group(0)!r}")
         q.run("info ~/memo.wav", r"out: [^\n]*(?:KiB|MiB)")
+        # A delayed kernel recording does not own the caller's process locks.
+        # Refuse before truncating an already-locked target, then exercise a
+        # lock acquired by another process after capture began.
+        dest = '"~/Library/Application Support/locktest/record-guard.wav"'
+        def recording_holder():
+            n = q.mark()
+            q.run("run locktest recording-lock")
+            return require(r"locktest: recording holder (\d+) locked", n, 20).group(1)
+        holder = recording_holder()
+        q.run(f"record {dest} 1", r"out: [^\n]*locked by process " + holder, 15)
+        q.run(f"read {dest}", r"out: [^\n]*recording lock sentinel", 15)
+        q.run("end " + holder, r"out: [^\n]*ended pid " + holder)
+        n = q.mark()
+        q.run(f"record {dest} 15", r"out: [^\n]*recording 15 s from the ", 15)
+        holder = recording_holder()
+        require(r"\[deny\] audio: recording discarded, destination [^\n]* untouched: [^\n]*locked by process " + holder, n, 30)
+        q.run(f"read {dest}", r"out: [^\n]*recording lock sentinel", 15)
+        q.run("end " + holder, r"out: [^\n]*ended pid " + holder)
         if "[fail]" in re.sub(r"\x1b\[[0-9;=?]*[a-zA-Z]", "", log()): failures.append(f"{nic}: [fail] in the serial log")
     finally:
         import shutil; shutil.copy(SER, f"target/serial-{nic}.log")
@@ -7320,6 +7521,9 @@ def check_uaccess(q):
     if not wait_for(r"filemap: done", n, 90): failures.append("filemap: did not finish")
     text = log()[n:]
     if "filemap: a read-only shared mapping cannot be made writable ok" not in text: failures.append("filemap: a read-only shared mapping was made writable")
+    for mode in ["private", "shared"]:
+        if f"filemap: stale {mode} msync cannot replace a new file ok" not in text:
+            failures.append(f"filemap: stale {mode} writeback was not rejected")
     for bad in re.findall(r"filemap: [^\n]*\bBAD\b", text): failures.append(bad)
 
 
@@ -8676,6 +8880,24 @@ def sessions_smoke():
         # bob signs in again: a fresh session (the ended one is gone).
         n = switch(["left"], "2222", "bob")
         require(r"session: started bob", n)
+        # App windows must survive a fast switch without receiving another user's input.
+        q.click(300, 300); time.sleep(0.6)
+        n = q.mark()
+        q.run("run surfdemo", r"started surfdemo as pid")
+        app = require(r'wm: open app window "Surface demo" 320x200 at (\d+),(\d+) \(surface (\d+)\)', n, 30)
+        x, y, sid = map(int, app.groups())
+        require(r"proc: surfdemo: shown as surface", n, 30)
+        switch(["left"], ALICE_PIN, "alice")
+        q.mon("sendkey a", 0.3)
+        switch(["right"], "2222", "bob")
+        if re.search(rf"surface: {sid} of pid \d+ gone", log()[n:]):
+            raise RuntimeError("a parked desktop lost its app surface")
+        if re.search(r"proc: surfdemo: key a,", log()[n:]):
+            raise RuntimeError("a parked desktop received the foreground user's input")
+        k = q.mark(); q.click(x + 100, y + 120); q.mon("sendkey a", 0.3)
+        require(r"proc: surfdemo: key a, commit \d+", k, 15)
+        q.mon("sendkey q", 0.3)
+        require(r"proc: surfdemo: quit after", k, 15)
     finally:
         q.quit()
 
@@ -9325,6 +9547,12 @@ if os.environ.get("ONLY") == "swap-partition":
     print_limits(); print("FAILURES:", failures) if failures else print("SWAP PARTITION SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
+if os.environ.get("ONLY") == "smp-memory":
+    smp_memory_smoke()
+    sync_reclaim_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("SMP MEMORY SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
 if os.environ.get("ONLY") == "memory":
     memory_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("MEMORY MODEL SMOKE PASSED")
@@ -9333,6 +9561,11 @@ if os.environ.get("ONLY") == "memory":
 if os.environ.get("ONLY") == "flush-order":
     flush_order_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("FLUSH ORDER SMOKE PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "driver-recovery":
+    driver_recovery_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("DRIVER RECOVERY SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "hostile-driver":

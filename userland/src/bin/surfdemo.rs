@@ -27,12 +27,14 @@ fn main() -> i32 {
     let (mut ok, mut bad) = (0u64, 0u64);
     let mut check = |what: &str, good: bool| { if good { ok += 1 } else { bad += 1; Line::new().s("surfdemo: check failed: ").s(what).say(); } };
     check("a surface wider than 1024 is refused", surface_create(2000, 10, "too wide") == Err(Errno::Inval));
+    check("a title with a control character is refused", surface_create(8, 8, "bad\ntitle") == Err(Errno::Inval));
     let id = match surface_create(W as u32, H as u32, "Surface demo") {
         Ok(id) => id,
         Err(e) => { Line::new().s("surfdemo: no window: errno ").i(e as i64).say(); return 1; }
     };
     check("a commit to a surface that is not ours fails", surface_commit(id + 1000, px(), &[]) == Err(Errno::NoEnt));
     check("a commit from an unmapped buffer fails", surface_commit_raw(id, 0x1000, &[]) == Err(Errno::Fault));
+    check("a wrapped buffer range fails", surface_commit_raw(id, u64::MAX - 1, &[]) == Err(Errno::Fault));
     let extra: [Result<u32, Errno>; 3] = [surface_create(8, 8, "a"), surface_create(8, 8, "b"), surface_create(8, 8, "c")];
     check("four surfaces per program", extra.iter().all(|r| r.is_ok()));
     check("a fifth is refused", surface_create(8, 8, "d") == Err(Errno::NoMem));
@@ -47,7 +49,9 @@ fn main() -> i32 {
     let (mut keys, mut commits) = (0usize, 1u64);
     let mut idle = 0u64;
     let mut msg = [0u8; 64];
-    while idle < 60_000 {
+    // Test images also keep the window through the multi-session and pressure scenarios.
+    let idle_limit = if cfg!(feature = "test-units") { 180_000 } else { 60_000 };
+    while idle < idle_limit {
         let Ok((from, n)) = msg_recv_wait(&mut msg, 250) else { idle += 250; continue };
         let Some((sid, kind, a, b)) = surface_event(&msg[4..4 + n]).filter(|_| from == 0) else { continue };
         if sid != id { continue; }
@@ -84,7 +88,7 @@ fn main() -> i32 {
         }
     }
     let _ = surface_destroy(id);
-    say("surfdemo: no input for a minute; closing\n");
+    say("surfdemo: idle timeout; closing\n");
     0
 }
 

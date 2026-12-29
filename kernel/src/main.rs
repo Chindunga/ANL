@@ -69,6 +69,7 @@ mod power;
 mod video;
 mod player;
 mod udrv;
+mod driver_guard;
 mod restart;
 mod ublk;
 mod usnd;
@@ -590,6 +591,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         session.fs.cache = Some(&shm::CACHE);
         session.host.hw.drives = drives;
         mount_usb_sticks(&mut session, now.epoch());
+        if let Some(l) = trial::bind_volume(&mut session.fs) { klog!("{}", l); }
         session.mounts_changed();
     }
     // The service manager is the first process, before drivers and the shell.

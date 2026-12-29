@@ -76,24 +76,18 @@ impl Printers {
     /// Makes a channel between `printd` and the driver of a printer: `printd`'s end.
     fn introduce(&self, printd: u32, no: u32) -> Option<u32> {
         let p = self.there.iter().find(|p| p.no == no)?;
-        let (mine, other) = chan::create(printd, printport::PRINT_UID).ok()?;
-        let theirs = chan::give(printd, other, p.pid);
-        if theirs.is_err() { let _ = chan::close(printd, other); }
+        let (mine, theirs, _) = chan::between(printd, p.pid, printport::PRINT_UID).ok()?;
         // (One at a time, and only for the driver whose table this was.)
-        let told = theirs.ok().and_then(|theirs| {
-            let told = udrv::usb_with(p.bdf, |u, _, pid| {
-                let seq = crate::drivers::mmio::rd32(u, O_PRN_SEQ);
-                if pid != p.pid || crate::drivers::mmio::rd32(u, O_PRN_TAKEN) != seq { return false; }
-                crate::drivers::mmio::wr32(u, O_PRN_SLOT, p.slot);
-                crate::drivers::mmio::wr32(u, O_PRN_LINE, theirs);
-                fence(Ordering::SeqCst);
-                crate::drivers::mmio::wr32(u, O_PRN_SEQ, seq.wrapping_add(1));
-                true
-            });
-            if told != Some(true) { let _ = chan::close(p.pid, theirs); return None; }
-            Some(())
+        let told = udrv::usb_with(p.bdf, |u, _, pid| {
+            let seq = crate::drivers::mmio::rd32(u, O_PRN_SEQ);
+            if pid != p.pid || crate::drivers::mmio::rd32(u, O_PRN_TAKEN) != seq { return false; }
+            crate::drivers::mmio::wr32(u, O_PRN_SLOT, p.slot);
+            crate::drivers::mmio::wr32(u, O_PRN_LINE, theirs);
+            fence(Ordering::SeqCst);
+            crate::drivers::mmio::wr32(u, O_PRN_SEQ, seq.wrapping_add(1));
+            true
         });
-        if told.is_none() { let _ = chan::close(printd, mine); return None; }
+        if told != Some(true) { let _ = chan::close(p.pid, theirs); let _ = chan::close(printd, mine); return None; }
         proc::nudge(p.pid);
         Some(mine)
     }

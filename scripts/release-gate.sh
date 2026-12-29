@@ -7,6 +7,15 @@ if [[ "${AURORA_GATE_DISPOSABLE:-0}" != 1 ]]; then
   echo "Use a disposable checkout and set AURORA_GATE_DISPOSABLE=1. This writes test media under target/." >&2
   exit 2
 fi
+# Tie the result to a revision that another checkout can reproduce.
+revision=$(git rev-parse --verify HEAD)
+checkout_status=$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)
+if [[ -n "$checkout_status" ]]; then
+  echo "The release gate requires a clean Git checkout (including untracked files)." >&2
+  exit 2
+fi
+printf 'AuroraOS preview regression gate: Git revision %s\n' "$revision"
+
 unset UEFI_SIGN_KEY UEFI_SIGN_CERT TEST_SERIAL NATIVE_PROBE PERFORMANCE_LIVE BOOTIMG OVMF_CODE OVMF_VARS OVMF_SECURE_CODE OVMF_SECURE_VARS
 unset CPU DISK NVME USBIMG USBSET VGA QEMU_MACHINE NETDUMP AUDIODEV HDA_OPTS LOCAL_DNS
 export CARGO_NET_OFFLINE=true
@@ -70,4 +79,4 @@ UEFI_SIGN_CERT=/usr/share/ovmf/PkKek-1-snakeoil.pem \
 UEFI_SIGN_KEY="$work/ovmf-test.key" bash scripts/build-media.sh
 ONLY=secure-boot RUN_BUILD=0 bash scripts/qemu-test.sh
 
-echo "AuroraOS preview regression gate passed (host tests and QEMU only)."
+printf 'AuroraOS preview regression gate passed for %s (host tests and QEMU only).\n' "$revision"

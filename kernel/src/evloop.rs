@@ -36,6 +36,7 @@ pub(crate) fn run(mut desk: Desk, con: &mut Console, media: intel_media::Topolog
         passes::network(con);
         watchdog::phase(watchdog::INPUT);
         desk.input(con, usb);
+        if con.switch.is_some() { desk.sessions(con); }
         desk.bar(con);
         watchdog::phase(watchdog::SERVICES);
         passes::shell(con, &mut out);
@@ -71,7 +72,7 @@ pub(crate) fn run(mut desk: Desk, con: &mut Console, media: intel_media::Topolog
         udrv::serve(media, &mut |l| klog!("{}", l));
         udrv::police_irqs(&mut |l| klog!("{}", l));
         watchdog::phase(watchdog::MEMORY);
-        memserve::pass(&mut con.s, &mut con.files);
+        memserve::pass(&mut con.s, &mut con.files, &con.locks);
         // Programs woken by the requests served above start now on an idle CPU, not at its next tick.
         proc::flush_kick();
         watchdog::phase(watchdog::EXITS);

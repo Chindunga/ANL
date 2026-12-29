@@ -84,13 +84,13 @@ pub fn spawn_for_init() -> Result<u32, String> {
 
 fn get32(pid: u32, ctl: u64, off: usize) -> Option<u32> {
     let mut b = [0u8; 4];
-    proc::peek(pid, ctl + off as u64, &mut b).then(|| u32::from_le_bytes(b))
+    proc::peek_at(pid, ctl, off as u64, &mut b).then(|| u32::from_le_bytes(b))
 }
 fn get64(pid: u32, ctl: u64, off: usize) -> Option<u64> {
     let mut b = [0u8; 8];
-    proc::peek(pid, ctl + off as u64, &mut b).then(|| u64::from_le_bytes(b))
+    proc::peek_at(pid, ctl, off as u64, &mut b).then(|| u64::from_le_bytes(b))
 }
-fn put32(pid: u32, ctl: u64, off: usize, v: u32) -> bool { proc::poke(pid, ctl + off as u64, &v.to_le_bytes()) }
+fn put32(pid: u32, ctl: u64, off: usize, v: u32) -> bool { proc::poke_at(pid, ctl, off as u64, &v.to_le_bytes()) }
 
 /// Sends the start message and waits for the control block. Called without the `PORT` lock (the wait dozes).
 fn handshake(pid: u32) -> Result<(u64, u64), String> {
@@ -107,7 +107,8 @@ fn handshake(pid: u32) -> Result<(u64, u64), String> {
     if ctl == 0 { return Err(String::from("it did not answer")); }
     let ok = get32(pid, ctl, offset_of!(ipc::Ctl, magic)) == Some(ipc::MAGIC) && get32(pid, ctl, offset_of!(ipc::Ctl, version)) == Some(ipc::VERSION);
     let facts = get64(pid, ctl, offset_of!(ipc::Ctl, facts_addr)).unwrap_or(0);
-    if !ok || facts == 0 { return Err(String::from("its control block is not valid")); }
+    if !ok || proc::user_span(ctl, 0, core::mem::size_of::<ipc::Ctl>() as u64).is_none()
+        || proc::user_span(facts, 0, ipc::FACTS_BYTES as u64).is_none() { return Err(String::from("its control block or buffer is not valid")); }
     Ok((ctl, facts))
 }
 
@@ -242,28 +243,37 @@ pub fn install_unasked(s: &mut crate::Sess) -> u64 {
 
 /// Looks at the file the daemon fetched, keeps it if it is good, and says so.
 fn look(s: &mut crate::Sess, pid: u32, ctl: u64, offer: u32) {
-    let (at, len) = (get64(pid, ctl, offset_of!(ipc::Ctl, offer_addr)).unwrap_or(0), u64::from(get32(pid, ctl, offset_of!(ipc::Ctl, offer_len)).unwrap_or(0)));
-    let mut name = alloc::vec![0u8; (get32(pid, ctl, offset_of!(ipc::Ctl, offer_name_len)).unwrap_or(0) as usize).min(ipc::NAME_BYTES)];
-    let named = proc::peek(pid, ctl + offset_of!(ipc::Ctl, offer_name) as u64, &mut name);
-    let name = plain(core::str::from_utf8(&name).unwrap_or(""));
-    let (from, total) = (get64(pid, ctl, offset_of!(ipc::Ctl, offer_at)).unwrap_or(0), get64(pid, ctl, offset_of!(ipc::Ctl, offer_total)).unwrap_or(0));
-    let system = name.starts_with(SYSTEM_FILE);
-    let mut file = Vec::new();
-    let r = if !named || len > if system { ipc::PIECE_BYTES as u64 } else { FILE_MAX } { Err(String::from("it is too large")) }
-        else if file.try_reserve_exact(len as usize).is_err() { Err(String::from("there is not enough memory to check it")) }
-        else {
-            file.resize(len as usize, 0);
-            if !proc::peek(pid, at, &mut file) { Err(String::from("it cannot be read")) }
-                else if system { s.take_system(&name, from, total, &file) } else { s.take_update(&name, &file).map(Some) }
-        };
+    let mut name = String::new();
+    let r = (|| {
+        // A compromised daemon may modify or unmap the shared descriptor at any point.
+        // Copy every field once, reject incomplete reads, and validate before allocation.
+        let unreadable = || String::from("its offer descriptor cannot be read");
+        let addr = get64(pid, ctl, offset_of!(ipc::Ctl, offer_addr)).ok_or_else(unreadable)?;
+        let len = u64::from(get32(pid, ctl, offset_of!(ipc::Ctl, offer_len)).ok_or_else(unreadable)?);
+        let from = get64(pid, ctl, offset_of!(ipc::Ctl, offer_at)).ok_or_else(unreadable)?;
+        let total = get64(pid, ctl, offset_of!(ipc::Ctl, offer_total)).ok_or_else(unreadable)?;
+        let n = get32(pid, ctl, offset_of!(ipc::Ctl, offer_name_len)).ok_or_else(unreadable)? as usize;
+        if !(1..=ipc::NAME_BYTES).contains(&n) { return Err(String::from("its name is invalid")); }
+        let mut bytes = [0u8; ipc::NAME_BYTES];
+        if !proc::peek_at(pid, ctl, offset_of!(ipc::Ctl, offer_name) as u64, &mut bytes[..n]) { return Err(unreadable()); }
+        name = core::str::from_utf8(&bytes[..n]).ok().filter(|n| ipc::valid_offer_name(n)).ok_or("its name is invalid")?.into();
+        let system = name.starts_with(SYSTEM_FILE);
+        if !ipc::valid_offer_extent(system, from, total, len, FILE_MAX, apppkg::updates::SYSTEM_MAX) { return Err(String::from("its offer length or offset is invalid")); }
+        if proc::user_span(addr, 0, len).is_none() { return Err(String::from("its buffer is outside the user address space")); }
+        let mut file = Vec::new();
+        file.try_reserve_exact(len as usize).map_err(|_| String::from("there is not enough memory to check it"))?;
+        file.resize(len as usize, 0);
+        if !proc::peek(pid, addr, &mut file) { return Err(String::from("it cannot be read")); }
+        if system { s.take_system(&name, from, total, &file) } else { s.take_update(&name, &file).map(Some) }
+    })();
     match &r {
-        Ok(Some(what)) => { klog!("[ ok ] updates: {}", what); if system || name.contains(".aa") { PORT.lock().came = true; } }
+        Ok(Some(what)) => { klog!("[ ok ] updates: {}", what); if name.starts_with(SYSTEM_FILE) || name.contains(".aa") { PORT.lock().came = true; } }
         // More of it comes.
         Ok(None) => {}
         Err(e) => klog!("[warn] updates: {} not taken: {}", if name.is_empty() { "a file" } else { &name }, e),
     }
     let why = plain(&r.err().unwrap_or_default());
-    let _ = put32(pid, ctl, offset_of!(ipc::Ctl, answer_len), why.len() as u32) && proc::poke(pid, ctl + offset_of!(ipc::Ctl, answer) as u64, why.as_bytes());
+    let _ = put32(pid, ctl, offset_of!(ipc::Ctl, answer_len), why.len() as u32) && proc::poke_at(pid, ctl, offset_of!(ipc::Ctl, answer) as u64, why.as_bytes());
     core::sync::atomic::fence(Ordering::SeqCst);
     let _ = put32(pid, ctl, offset_of!(ipc::Ctl, answer_seq), offer);
     let _ = proc::kernel_send(pid, &[ipc::MSG_ANSWER]);
@@ -303,7 +313,7 @@ fn tell(s: &mut crate::Sess, pid: u32, ctl: u64, buf: u64, written: u32) {
     }
     if text.len() > ipc::FACTS_BYTES { return; }
     let next = written.wrapping_add(1).max(1);
-    let ok = proc::poke(pid, buf, text.as_bytes()) && (certs.is_empty() || proc::poke(pid, buf + text.len() as u64, &certs))
+    let ok = proc::poke(pid, buf, text.as_bytes()) && (certs.is_empty() || proc::poke_at(pid, buf, text.len() as u64, &certs))
         && put32(pid, ctl, offset_of!(ipc::Ctl, facts_len), text.len() as u32) && put32(pid, ctl, offset_of!(ipc::Ctl, certs_len), certs.len() as u32);
     core::sync::atomic::fence(Ordering::SeqCst);
     if !ok || !put32(pid, ctl, offset_of!(ipc::Ctl, facts_seq), next) { return; }

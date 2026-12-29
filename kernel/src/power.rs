@@ -119,7 +119,7 @@ fn remember(line: String) {
 fn round_text(h: &aurora_drvpack::sleep::Handshake) -> String {
     let (ok, failed, late, slowest) = h.summary();
     format!("{} {}/{} in {} ms{}", h.step.name(), ok, ok + failed + late, slowest,
-        if failed + late > 0 { format!(" ({} failed, {} late: contained)", failed, late) } else { String::new() })
+        if failed + late > 0 { format!(" ({} failed, {} late: restart requested)", failed, late) } else { String::new() })
 }
 
 /// `power check`: asks for a driver suspend and resume without sleeping (run by the main loop).
@@ -251,29 +251,51 @@ pub static LAST_WAKE: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 
 /// Puts the machine to sleep and brings everything back after the wake.
 /// Returns the lines for the screen, and whether the machine slept (the screen is locked then).
-pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (Vec<String>, bool) {
+pub fn sleep_now(s: &mut Sess, locks: &crate::fslock::Locks<crate::proc::CallReq>, plan: Plan, fb: &crate::video::Framebuffer) -> (Vec<String>, bool) {
     let say = |l: String| { serial::write_line(&l); (alloc::vec![l], false) };
     let (cnt, typ, facs, evt, evt_len) = match &s.host.hw.acpi {
         Some(a) => match a.slp_typ_s3 { Some(t) if a.facs != 0 => (a.pm1a_cnt, t, a.facs, a.pm1a_evt, a.pm1_evt_len), _ => (0, 0, 0, 0, 0) },
         None => (0, 0, 0, 0, 0),
     };
     let wake = smp::WAKE_PAGE.load(Ordering::SeqCst);
-    if cnt == 0 || wake == 0 || evt == 0 {
-        if phase() == Phase::Preparing { enter(Phase::Running); }
-        return say(String::from("[fail] power: ACPI S3 is not available on this machine"));
-    }
     // Without powerd the kernel prepares on its own (there are no clients to tell).
     if phase() == Phase::Running { enter(Phase::Preparing); }
-    let _ = s.fs.sync_all();
-    let _ = aurafs::BlockDevice::flush(s.fs.device());
+    // Finish the durability preflight before requesting any driver's suspension.
+    let synced = if crate::faultinj::fail(crate::faultinj::Point::SleepFlush) || !crate::memserve::flush_writebacks(s, locks) { Err(aurafs::FsError::Io) }
+        else { s.fs.sync_all().and_then(|_| aurafs::BlockDevice::flush(s.fs.device())) };
+    if let Err(e) = synced {
+        enter(Phase::Running);
+        remember(format!("S3 refused: storage flush failed: {}", e.as_str()));
+        return say(format!("[fail] power: sleep cancelled: storage flush failed: {}", e.as_str()));
+    }
+    if cnt == 0 || wake == 0 || evt == 0 {
+        enter(Phase::Running);
+        return say(String::from("[fail] power: ACPI S3 is not available on this machine"));
+    }
     // Devices after services: the drivers that took the power contract finish their work and stop DMA.
     enter(Phase::Quiescing);
     let (down, down_log) = crate::udrv::pm_round(Step::Suspend, SUSPEND_MS);
     for l in &down_log { serial::write_line(l); }
+    if let Err(why) = crate::udrv::suspend_barrier(&down) {
+        enter(Phase::Resuming);
+        let (up, up_log) = crate::udrv::pm_round(Step::Resume, RESUME_MS);
+        for l in &up_log { serial::write_line(l); }
+        remember(format!("S3 refused: {}; {}, {}", why, round_text(&down), round_text(&up)));
+        enter(Phase::Running);
+        return say(format!("[fail] power: sleep cancelled: {}", why));
+    }
+    if !crate::proc::park_aps() {
+        // The rendezvous was cancelled; all APs keep their original stacks and tasks.
+        // No ACPI registers were written and no controller lost power.
+        enter(Phase::Resuming);
+        let (up, up_log) = crate::udrv::pm_round(Step::Resume, RESUME_MS);
+        for l in &up_log { serial::write_line(l); }
+        remember(format!("S3 refused: CPU park timed out; {}, {}", round_text(&down), round_text(&up)));
+        enter(Phase::Running);
+        return say(String::from("[fail] power: sleep cancelled: not every CPU parked"));
+    }
     s.host.drivers.sleeping();
     serial::write_line(&format!("[ ok ] power: going to sleep (ACPI S3) for {} s, reason: {}", plan.secs, plan.why));
-    let parked = crate::proc::park_aps();
-    if !parked { serial::write_line("[warn] power: not every CPU parked; sleeping anyway"); }
 
     x86_64::instructions::interrupts::disable();
     // PCI config space (header type 0 registers) loses its values in S3.
@@ -327,7 +349,12 @@ pub fn sleep_now(s: &mut Sess, plan: Plan, fb: &crate::video::Framebuffer) -> (V
     }
     // Before the devices' own accesses and interrupts, which go through its tables.
     if crate::iommu::resume() {
-        for (d, regs) in s.host.hw.pci.iter().zip(saved.iter()) { d.write(0x04, regs[1] & 0xFFFF); }
+        for (d, regs) in s.host.hw.pci.iter().zip(saved.iter()) {
+            // UHCI and HDA drivers own bus-master enable once their DMA schedules
+            // and stream addresses are valid again after platform reset.
+            let hold = if matches!((d.class, d.subclass, d.prog_if), (0x0C, 0x03, 0x00) | (0x04, 0x03, _)) { 4 } else { 0 };
+            d.write(0x04, regs[1] & 0xFFFF & !hold);
+        }
     }
     let sts = in16(evt);
     out16(evt, 0xFFFF);

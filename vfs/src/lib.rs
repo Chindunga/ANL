@@ -22,6 +22,7 @@ extern crate alloc;
 pub mod apfs;
 pub mod aura;
 pub mod backup;
+mod binding;
 mod changes;
 mod copying;
 mod reading;
@@ -33,6 +34,7 @@ mod jbd2;
 pub mod ntfs;
 pub mod part;
 mod parts;
+mod tracked;
 pub mod util;
 
 use alloc::boxed::Box;
@@ -44,6 +46,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ops::{Deref, DerefMut};
 
+pub use binding::MappingBinding;
 pub use changes::{Change, ChangeKind};
 pub use copying::Copying;
 pub use reading::Reading;
@@ -51,11 +54,21 @@ pub use aurafs::{normalize, AuraFs, BlockDevice, Cred, FsError, Listing, NodeKin
 
 /// Where foreign volumes appear.
 pub const MEDIA: &str = "/media";
+
+/// The first component under /media, from a normalized absolute path.
+/// A lock on a path below /media conservatively covers that entire mount
+/// name, compared ASCII-case-insensitively, even for native fallback paths.
+pub fn media_lock_domain(path: &str) -> Option<&str> {
+    path.strip_prefix("/media/")?.split('/').next().filter(|n| !n.is_empty())
+}
+
 /// The only files the system writes on a boot partition (mounted read-only): the screen-mode setting the kernel
 /// reads before it chooses the mode.
 pub const BOOT_SETTINGS: &[&str] = &["/aurora/display.conf"];
 /// Where a trial boot proves it ran healthily to the A/B boot selector (see boot-selector, `healthy`).
 pub const BOOT_HEALTH: &str = "/aurora/slots/health";
+/// The selector writes a fresh boot marker; this is never a shell-writable slot file.
+pub const BOOT_VOLUME_MARKER: &str = "/aurora/slots/boot.id";
 /// The boot selector's update history on the boot partition (one line per decision, newest last).
 pub const BOOT_HISTORY: &str = "/aurora/slots/history";
 /// What lies in the A/B slots, and beside them the manifest of a system that is there and that nobody has installed yet:
@@ -109,10 +122,10 @@ const RUN_MAX: usize = 64;
 const PIECE: usize = 128 << 10;
 
 impl<B: BlockDevice> Sectors for Blocks<B> {
-    fn sector_count(&self) -> u64 { self.inner.block_count() * PER }
+    fn sector_count(&self) -> u64 { self.inner.block_count().saturating_mul(PER) }
     fn read_sectors(&mut self, lba: u64, out: &mut [u8]) -> Result<()> {
-        if out.len() % SECTOR != 0 || lba + (out.len() / SECTOR) as u64 > self.sector_count() { return Err(FsError::Io); }
-        let end = (lba + (out.len() / SECTOR) as u64).div_ceil(PER);
+        if out.len() % SECTOR != 0 { return Err(FsError::Io); }
+        let end = lba.checked_add((out.len() / SECTOR) as u64).filter(|&end| end <= self.sector_count()).ok_or(FsError::Io)?.div_ceil(PER);
         let (mut done, mut said) = (0, 0);
         while done < out.len() {
             let s = lba + (done / SECTOR) as u64;
@@ -128,7 +141,7 @@ impl<B: BlockDevice> Sectors for Blocks<B> {
         Ok(())
     }
     fn write_sectors(&mut self, lba: u64, data: &[u8]) -> Result<()> {
-        if data.len() % SECTOR != 0 || lba + (data.len() / SECTOR) as u64 > self.sector_count() { return Err(FsError::Io); }
+        if data.len() % SECTOR != 0 || lba.checked_add((data.len() / SECTOR) as u64).is_none_or(|end| end > self.sector_count()) { return Err(FsError::Io); }
         let mut done = 0;
         while done < data.len() {
             let s = lba + (done / SECTOR) as u64;
@@ -153,19 +166,21 @@ impl<B: BlockDevice> Sectors for Blocks<B> {
     fn flush(&mut self) -> Result<()> { self.inner.flush() }
     /// Only whole 4 KiB blocks inside the range are discarded.
     fn discard_sectors(&mut self, lba: u64, count: u64) -> Result<()> {
-        let (first, end) = (lba.div_ceil(PER), (lba + count) / PER);
-        if lba + count > self.sector_count() { return Err(FsError::Io); }
+        let limit = lba.checked_add(count).filter(|&end| end <= self.sector_count()).ok_or(FsError::Io)?;
+        let (first, end) = (lba.div_ceil(PER), limit / PER);
         if end <= first { return Ok(()); }
         if self.cached.is_some_and(|b| b >= first && b < end) { self.cached = None; }
         self.inner.discard(first, end - first)
     }
     fn health(&mut self) -> Option<Vec<String>> { self.inner.health() }
     fn will_read_sectors(&mut self, lba: u64, count: u64) -> u64 {
-        let (first, end) = (lba / PER, lba.saturating_add(count).div_ceil(PER));
-        let took = first + self.inner.will_read(first, end.saturating_sub(first));
-        (took * PER).saturating_sub(lba).max(1)
+        let limit = self.sector_count();
+        if lba >= limit || count == 0 { return 1; }
+        let (first, end) = (lba / PER, lba.saturating_add(count).min(limit).div_ceil(PER));
+        let took = first + self.inner.will_read(first, end - first).min(end - first);
+        took.saturating_mul(PER).saturating_sub(lba).max(1)
     }
-    fn max_sectors(&self) -> usize { self.inner.max_run().max(1) * PER as usize }
+    fn max_sectors(&self) -> usize { self.inner.max_run().max(1).saturating_mul(PER as usize) }
 }
 
 /// A disk shared by several partitions (each mount holds a clone).
@@ -191,17 +206,20 @@ impl<S: Sectors> Partition<S> {
     /// The disk address of `lba..lba + n` in the partition, if it lies inside it (a partition table on an
     /// untrusted disk can name any start and size, so every sum is checked).
     fn at(&self, lba: u64, n: u64) -> Result<u64> {
-        if lba.checked_add(n).is_none_or(|end| end > self.count) { return Err(FsError::Io); }
+        let end = lba.checked_add(n).filter(|&end| end <= self.count).ok_or(FsError::Io)?;
+        if self.start.checked_add(end).is_none_or(|end| end > self.disk.sector_count()) { return Err(FsError::Io); }
         self.start.checked_add(lba).ok_or(FsError::Io)
     }
 }
 impl<S: Sectors> Sectors for Partition<S> {
     fn sector_count(&self) -> u64 { self.count }
     fn read_sectors(&mut self, lba: u64, b: &mut [u8]) -> Result<()> {
+        if b.len() % SECTOR != 0 { return Err(FsError::Io); }
         let at = self.at(lba, (b.len() / SECTOR) as u64)?;
         self.disk.read_sectors(at, b)
     }
     fn write_sectors(&mut self, lba: u64, b: &[u8]) -> Result<()> {
+        if b.len() % SECTOR != 0 { return Err(FsError::Io); }
         let at = self.at(lba, (b.len() / SECTOR) as u64)?;
         self.disk.write_sectors(at, b)
     }
@@ -223,13 +241,13 @@ pub struct MemDisk(pub Vec<u8>);
 impl Sectors for MemDisk {
     fn sector_count(&self) -> u64 { (self.0.len() / SECTOR) as u64 }
     fn read_sectors(&mut self, lba: u64, b: &mut [u8]) -> Result<()> {
+        if b.len() % SECTOR != 0 || lba.checked_add((b.len() / SECTOR) as u64).is_none_or(|end| end > self.sector_count()) { return Err(FsError::Io); }
         let o = lba as usize * SECTOR;
-        if o + b.len() > self.0.len() { return Err(FsError::Io); }
         b.copy_from_slice(&self.0[o..o + b.len()]); Ok(())
     }
     fn write_sectors(&mut self, lba: u64, b: &[u8]) -> Result<()> {
+        if b.len() % SECTOR != 0 || lba.checked_add((b.len() / SECTOR) as u64).is_none_or(|end| end > self.sector_count()) { return Err(FsError::Io); }
         let o = lba as usize * SECTOR;
-        if o + b.len() > self.0.len() { return Err(FsError::Io); }
         self.0[o..o + b.len()].copy_from_slice(b); Ok(())
     }
 }
@@ -252,11 +270,22 @@ pub trait Volume {
     /// (total bytes, free bytes).
     fn capacity(&self) -> (u64, u64);
     fn read_only(&self) -> bool { false }
+    /// Runtime mount incarnation and conservative mutation generation. Untracked volumes fail closed.
+    fn move_revision(&self) -> Option<(u64, u64)> { None }
+    /// Backend incarnation, including independent daemon restarts. None means unavailable.
+    fn move_backend_epoch(&self) -> Option<u64> { Some(0) }
+    /// During a checked transfer slice, do not silently reconnect to a different backend.
+    fn transfer_fence(&mut self, _on: bool) {}
+
     /// The time, in seconds since 1970 (UTC), and how many minutes the clocks on the wall are ahead of UTC: some disks
     /// keep the time of files as those show it.
     fn set_clock(&mut self, _epoch: u64, _zone: i32) {}
     fn list(&mut self, path: &str) -> Result<Vec<Entry>>;
     fn stat(&mut self, path: &str) -> Result<Entry>;
+    /// Native pathname semantics and a stable inode incarnation. Foreign
+    /// formats must not opt in just by naming themselves AuraFS.
+    fn native_mapping(&self) -> bool { false }
+    fn mapping_identity(&mut self, _path: &str) -> Result<(u32, u64)> { Err(FsError::Unsupported) }
     fn read(&mut self, path: &str) -> Result<Vec<u8>>;
     /// Holds a file as it is now, to be read in parts: its number and size. `Unsupported`: read it whole.
     fn hold(&mut self, _path: &str) -> Result<(u32, u64)> { Err(FsError::Unsupported) }
@@ -341,6 +370,36 @@ pub struct Coming { mount: Option<u32>, id: u32, path: String }
 
 /// Long files are read and written in parts of this size.
 pub const PART: usize = 1 << 20;
+/// Bounds for untrusted directory enumeration and tree operations.
+pub const DIR_ENTRIES_MAX: usize = 65_536;
+const TREE_VISITS_MAX: usize = 1_000_000;
+const TREE_DEPTH_MAX: usize = 128;
+const TREE_PATH_MAX: usize = 4096;
+
+/// An entry returned by a foreign filesystem is a leaf, never a path or a navigation command.
+pub fn valid_leaf_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 1024 && !matches!(name, "." | "..") &&
+        !name.chars().any(|ch| ch == '/' || ch.is_control())
+}
+
+/// Joins a validated component without giving the volume another chance to interpret it as a path.
+fn tree_child(parent: &str, name: &str) -> Result<String> {
+    if !valid_leaf_name(name) { return Err(FsError::Corrupt); }
+    let parent = parent.trim_end_matches('/');
+    if parent.bytes().filter(|&b| b == b'/').count() >= TREE_DEPTH_MAX { return Err(FsError::TooLarge); }
+    let len = parent.len().checked_add(1).and_then(|n| n.checked_add(name.len())).filter(|&n| n <= TREE_PATH_MAX).ok_or(FsError::TooLarge)?;
+    let mut path = String::new();
+    path.try_reserve_exact(len).map_err(|_| FsError::NoMemory)?;
+    path.push_str(parent);
+    path.push('/');
+    path.push_str(name);
+    Ok(path)
+}
+
+fn tree_reserve<T>(todo: &mut Vec<T>, count: usize) -> Result<()> {
+    if count > DIR_ENTRIES_MAX.saturating_sub(todo.len()) { return Err(FsError::TooLarge); }
+    todo.try_reserve(count).map_err(|_| FsError::NoMemory)
+}
 
 impl Mount {
     /// A number that no other mount has had since the start.
@@ -424,6 +483,9 @@ pub struct Vfs<D: BlockDevice> {
     pub cache: Option<&'static dyn PageCache>,
     mounted: u32,
     log: changes::Log,
+    bindings: binding::Bindings,
+    move_mapping_revision: Option<u64>,
+    boot_slots: Option<(u32, [u8; 32])>,
 }
 
 /// Whether volume source `s` ("nvme1n1", "nvme1n1p2") lives on disk `disk`.
@@ -436,8 +498,19 @@ pub fn on_disk(s: &str, disk: &str) -> bool {
 pub trait PageCache {
     /// Whether the cache holds `path`.
     fn holds(&self, path: &str) -> bool;
+    /// Whether a mapped or pending cache entry exists under `path`, including the path itself.
+    fn holds_tree(&self, path: &str) -> bool;
+    /// Whether writable mappings or pending writeback data exist under `path`,
+    /// including the exact path. Caches that cannot distinguish read-only
+    /// from writable state must conservatively report any mapped entry.
+    fn writable_holds_tree(&self, path: &str) -> bool { self.holds_tree(path) }
+    /// Whether writable mapping state exists anywhere in the case-insensitive
+    /// /media mount-name domain. Without a mount-aware query, conservatively
+    /// block while any writable mapping state under /media exists.
+    fn writable_holds_media(&self, _name: &str) -> bool { self.writable_holds_tree(MEDIA) }
     /// The cached contents of `path`, if the cache holds it.
-    fn read(&self, path: &str) -> Option<Vec<u8>>;
+    /// Failure to copy cached data must not fall back to older disk contents.
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>>;
     /// `path` was written (replaced, or `append`ed to) with `data`.
     fn wrote(&self, path: &str, data: &[u8], append: bool);
     /// `path`, or everything under it, was removed or renamed: drop it from the cache.
@@ -452,7 +525,110 @@ fn dir_listing(name: &str, a: Access) -> Listing {
 }
 
 impl<D: BlockDevice> Vfs<D> {
-    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new(), locked: Vec::new(), spare: Vec::new(), disks: Vec::new(), cache: None, mounted: 0, log: changes::Log::default() } }
+    pub fn new(root: AuraFs<D>) -> Self { Self { root, mounts: Vec::new(), locked: Vec::new(), spare: Vec::new(), disks: Vec::new(), cache: None, mounted: 0, log: changes::Log::default(), bindings: binding::Bindings::new(), move_mapping_revision: Some(0), boot_slots: None } }
+
+    /// Only native AuraFS uses the pathname/inode rules the mapping cache can currently enforce.
+    /// Other volumes can still be read privately; shared/explicit writeback needs alias-aware identity.
+    pub fn mapping_supported(&self, path: &str) -> bool {
+        match self.at(&normalize("/", path)) {
+            At::Root => true,
+            At::Vol(i, _) => self.mounts[i].vol.native_mapping(),
+            At::Media => false,
+        }
+    }
+
+    fn mapping_origin(&mut self, c: &Cred, path: &str) -> Result<binding::Origin> {
+        if !self.mapping_supported(path) { return Err(FsError::Unsupported); }
+        let stat = self.stat(c, path)?;
+        if stat.kind == NodeKind::Dir { return Err(FsError::IsDir); }
+        Ok(match self.at(path) {
+            At::Root => binding::Origin::Root(stat.ino, stat.ctime),
+            At::Vol(i, rel) => {
+                let m = self.vol_for(c, i, false)?;
+                let (ino, ctime) = m.vol.mapping_identity(&rel)?;
+                binding::Origin::Mount(m.nr, ino, ctime)
+            },
+            At::Media => return Err(FsError::IsDir),
+        })
+    }
+
+    pub fn bind_writeback(&mut self, c: &Cred, path: &str) -> Result<MappingBinding> {
+        let path = normalize("/", path);
+        let origin = self.mapping_origin(c, &path)?;
+        self.check_write(c, &path)?;
+        let binding = self.bindings.get(&path, origin)?;
+        self.move_mapping_revision = self.move_mapping_revision.and_then(|n| n.checked_add(1));
+        Ok(binding)
+    }
+
+    pub fn verify_writeback(&mut self, c: &Cred, path: &str, binding: &MappingBinding) -> Result<()> {
+        let path = normalize("/", path);
+        if !binding.live() || binding.path() != path { return Err(FsError::NotFound); }
+        let origin = match self.mapping_origin(c, &path) {
+            Ok(o) => o,
+            Err(e @ (FsError::NotFound | FsError::NotDir | FsError::IsDir | FsError::Unsupported)) => {
+                binding.revoke();
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        if !binding.agrees(origin) { binding.revoke(); return Err(FsError::NotFound); }
+        self.check_write(c, &path)
+    }
+
+    fn retire_mappings(&mut self, path: &str) {
+        self.bindings.invalidate(path);
+        if let Some(pc) = self.cache { pc.gone(path); }
+    }
+
+    fn mapped_tree(&self, path: &str) -> bool {
+        self.bindings.holds_tree(path) || self.cache.is_some_and(|pc| pc.holds_tree(path))
+    }
+
+    /// Whether `path` or any descendant has an active explicit-writeback
+    /// binding, writable shared mapping, or unpersisted shared writeback.
+    /// Lock admission must use this check in the same serialized VFS service
+    /// turn as granting an exclusive lock; mapping admission must likewise
+    /// respect the lock domain. This is a state query, not a reservation.
+    pub fn writable_mapping_tree(&self, path: &str) -> bool {
+        let path = normalize("/", path);
+        self.bindings.holds_tree(&path) || self.cache.is_some_and(|pc| pc.writable_holds_tree(&path))
+    }
+
+    /// Whether an exclusive-file-lock domain overlaps writable mapping state.
+    /// /media mount-name domains are case-insensitive and cover the whole
+    /// mount; on native files, descendants are conservatively included.
+    pub fn writable_mapping_lock_domain(&self, path: &str) -> bool {
+        let path = normalize("/", path);
+        if let Some(name) = media_lock_domain(&path) {
+            self.bindings.holds_where(|p| media_lock_domain(p).is_some_and(|n| n.eq_ignore_ascii_case(name)))
+                || self.cache.is_some_and(|pc| pc.writable_holds_media(name))
+        } else {
+            self.writable_mapping_tree(&path)
+        }
+    }
+
+    /// Online repair can replace inodes and rebuild allocators. Do not run it
+    /// while mapped, dirty or held file data might refer to the old metadata.
+    /// A root repair conservatively requires no outstanding mapping anywhere
+    /// in the visible tree, including mounted volumes.
+    pub fn repair_root(&mut self, c: &Cred) -> Result<Vec<String>> {
+        if !c.admin { return Err(FsError::Denied); }
+        if self.mapped_tree("/") || self.root.held().0 != 0 { return Err(FsError::Busy); }
+        self.root.repair(c)
+    }
+
+    /// Repair of a single mounted volume does not affect unrelated mounts.
+    /// A volume read-only because of damage may be repaired; an explicitly
+    /// read-only mount remains read-only.
+    pub fn repair_mount(&mut self, c: &Cred, name: &str) -> Result<Vec<String>> {
+        if !c.admin { return Err(FsError::Denied); }
+        let i = self.find_mount(name).ok_or(FsError::NotFound)?;
+        if self.mounts[i].ro { return Err(FsError::ReadOnly); }
+        let point = self.mounts[i].point();
+        if self.mapped_tree(&point) { return Err(FsError::Busy); }
+        self.mounts[i].vol.repair()
+    }
 
     /// Runs background work of mounted volumes (key rotations). True while some is left.
     pub fn maintain(&mut self) -> bool {
@@ -475,7 +651,11 @@ impl<D: BlockDevice> Vfs<D> {
         if !c.admin { return Err(FsError::Denied); }
         let i = self.find_mount(name).ok_or(FsError::NotFound)?;
         if self.mounts[i].vol.crypto().is_none() { return Err(FsError::Unsupported); }
+        let point = self.mounts[i].point();
+        if self.mapped_tree(&point) { return Err(FsError::Busy); }
+        self.mounts[i].vol.sync()?;
         let m = self.mounts.remove(i);
+        self.retire_mappings(&point);
         self.note_mount(ChangeKind::Remove, &m.name, m.access);
         let src = m.source.clone();
         match m.vol.relock() {
@@ -542,8 +722,11 @@ impl<D: BlockDevice> Vfs<D> {
             name = format!("{}-{}", base, n); n += 1;
         }
         self.mounted += 1;
-        let mut m = Mount { name: name.clone(), source: source.to_string(), access, ro, vol, nr: self.mounted };
+        let mut m = Mount { name: name.clone(), source: source.to_string(), access, ro, vol: tracked::TrackedVolume::wrap(vol), nr: self.mounted };
         if let Some(a) = self.saved_access(&m.key()) { m.access = a; }
+        // A mount point can reuse a former disk's name. Retire any stale cached pages before
+        // a read of the new volume can consult the cache.
+        self.retire_mappings(&m.point());
         self.note_mount(ChangeKind::Create, &name, m.access);
         self.mounts.push(m);
         name
@@ -566,16 +749,42 @@ impl<D: BlockDevice> Vfs<D> {
     /// Writes the boot selector's trial health proof (`BOOT_HEALTH`) on the read-only boot partition that holds
     /// the A/B slots. Kernel only: no shell call reaches it. Returns the mount's name.
     pub fn write_boot_health(&mut self, data: &[u8]) -> Result<String> {
+        if data.len() != 32 { return Err(FsError::Denied); }
         let i = self.slots()?;
         let v = &mut self.mounts[i].vol;
         if v.read_only() { return Err(FsError::ReadOnly); }
         v.write(BOOT_HEALTH, data, false)?;
         v.sync()?;
+        if v.stat(BOOT_HEALTH)?.size != 32 || v.read(BOOT_HEALTH)?.as_slice() != data {
+            return Err(FsError::Io);
+        }
         Ok(self.mounts[i].name.clone())
     }
 
-    /// The read-only boot partition that holds the A/B slots.
-    fn slots(&mut self) -> Result<usize> { self.mounts.iter_mut().position(|m| m.ro && m.vol.stat("/aurora/slots").is_ok_and(|e| e.dir)).ok_or(FsError::NotFound) }
+    fn boot_marker(m: &mut Mount, token: &[u8; 32]) -> bool {
+        m.ro && m.vol.fs_name().starts_with("FAT")
+            && m.vol.stat(BOOT_VOLUME_MARKER).is_ok_and(|e| !e.dir && e.size == 32)
+            && m.vol.read(BOOT_VOLUME_MARKER).is_ok_and(|b| b.as_slice() == token)
+    }
+
+    /// Binds the selector's per-boot marker to exactly one boot-time mount, never to a
+    /// directory merely named /aurora/slots. Duplicate markers fail closed.
+    pub fn bind_boot_slots(&mut self, token: [u8; 32]) -> Result<String> {
+        if self.boot_slots.is_some() || token == [0; 32] { return Err(FsError::Denied); }
+        let mut found = None;
+        for (i, m) in self.mounts.iter_mut().enumerate() {
+            if Self::boot_marker(m, &token) && found.replace(i).is_some() { return Err(FsError::Busy); }
+        }
+        let i = found.ok_or(FsError::NotFound)?;
+        self.boot_slots = Some((self.mounts[i].nr, token));
+        Ok(self.mounts[i].name.clone())
+    }
+
+    /// Never rebind to a replacement or later hotplug mount, even if its label and marker match.
+    fn slots(&mut self) -> Result<usize> {
+        let (nr, token) = self.boot_slots.ok_or(FsError::Denied)?;
+        self.mounts.iter_mut().position(|m| m.nr == nr && Self::boot_marker(m, &token)).ok_or(FsError::NotFound)
+    }
 
     /// The size of one of `SLOT_FILES`, and what is in it if it is a manifest. Kernel only, as is `write_slot`.
     pub fn slot(&mut self, name: &str) -> Result<(u64, Vec<u8>)> {
@@ -584,6 +793,29 @@ impl<D: BlockDevice> Vfs<D> {
         let v = &mut self.mounts[i].vol;
         let size = v.stat(&path)?.size;
         Ok((size, if name.ends_with(".man") && size <= 4096 { v.read(&path)? } else { Vec::new() }))
+    }
+
+    /// Streams a bound boot image without loading it into memory. The caller supplies the signed
+    /// length and consumes only exact reads from the held file; always release on failure.
+    pub fn visit_slot_image(&mut self, name: &str, expected: u64, mut visit: impl FnMut(&[u8])) -> Result<()> {
+        if !matches!(name, "a.efi" | "b.efi") { return Err(FsError::Denied); }
+        let (i, path) = (self.slots()?, format!("/aurora/slots/{}", name));
+        let v = &mut self.mounts[i].vol;
+        let (id, size) = v.hold(&path)?;
+        let result = (|| {
+            if size != expected { return Err(FsError::Corrupt); }
+            let mut at = 0;
+            while at < size {
+                let n = (size - at).min(64 << 10) as usize;
+                let bytes = v.held_read(id, at, n)?;
+                if bytes.len() != n { return Err(FsError::Corrupt); }
+                visit(&bytes);
+                at += n as u64;
+            }
+            Ok(())
+        })();
+        v.release(id);
+        result
     }
 
     /// Writes one of `SLOT_FILES`, or adds to it, or (with None) removes it: it is on the disk once this returns. The
@@ -607,7 +839,10 @@ impl<D: BlockDevice> Vfs<D> {
     /// A/B slots: (mount name, text).
     pub fn boot_history(&mut self) -> Result<(String, Vec<u8>)> {
         let i = self.slots()?;
-        let data = self.mounts[i].vol.read(BOOT_HISTORY)?;
+        let v = &mut self.mounts[i].vol;
+        let e = v.stat(BOOT_HISTORY)?;
+        if e.dir || e.size > 8192 { return Err(FsError::Denied); }
+        let data = v.read(BOOT_HISTORY)?;
         Ok((self.mounts[i].name.clone(), data))
     }
 
@@ -616,8 +851,11 @@ impl<D: BlockDevice> Vfs<D> {
         let i = self.find_mount(name).ok_or(FsError::NotFound)?;
         if !self.mounts[i].access.allows(c) { return Err(FsError::NotFound); }
         if !c.admin && self.mounts[i].access == Access::Everyone { return Err(FsError::Denied); }
-        let _ = self.mounts[i].vol.sync();
+        let point = self.mounts[i].point();
+        if self.mapped_tree(&point) { return Err(FsError::Busy); }
+        self.mounts[i].vol.sync()?;
         let m = self.mounts.remove(i);
+        self.retire_mappings(&point);
         self.note_mount(ChangeKind::Remove, &m.name, m.access);
         Ok(m)
     }
@@ -634,15 +872,24 @@ impl<D: BlockDevice> Vfs<D> {
         self.locked.retain(|(s, _)| !on_disk(s, source));
         self.spare.retain(|(s, _)| !on_disk(s, source));
         self.disks.retain(|(s, _)| s != source);
-        gone.into_iter().map(|(name, who)| { self.note_mount(ChangeKind::Remove, &name, who); name }).collect()
+        gone.into_iter().map(|(name, who)| {
+            self.retire_mappings(&format!("{}/{}", MEDIA, name));
+            self.note_mount(ChangeKind::Remove, &name, who);
+            name
+        }).collect()
     }
 
     /// Orderly removal of disk `source`: every volume on it is synced, then unmounted as by [`Vfs::unplug`].
-    /// Returns the mounts removed and the ones whose sync failed (their last changes may be lost).
+    /// Returns the mounts removed and the ones whose sync failed or still had cached mappings
+    /// (physical eject cannot keep a volume mounted; their last changes may be lost).
     pub fn eject_disk(&mut self, source: &str) -> (Vec<String>, Vec<String>) {
         let mut failed = Vec::new();
+        let cache = self.cache;
+        let bindings = &self.bindings;
         for m in self.mounts.iter_mut().filter(|m| on_disk(&m.source, source)) {
-            if m.vol.sync().is_err() { failed.push(m.name.clone()); }
+            let point = m.point();
+            let cached = bindings.holds_tree(&point) || cache.is_some_and(|pc| pc.holds_tree(&point));
+            if m.vol.sync().is_err() || cached { failed.push(m.name.clone()); }
         }
         (self.unplug(source), failed)
     }
@@ -709,7 +956,14 @@ impl<D: BlockDevice> Vfs<D> {
             }
             At::Vol(i, rel) => {
                 let m = self.vol_for(c, i, false)?;
-                let mut v: Vec<Listing> = m.vol.list(&rel)?.into_iter().map(|e| Self::to_listing(e, m)).collect();
+                let entries = m.vol.list(&rel)?;
+                if entries.len() > DIR_ENTRIES_MAX { return Err(FsError::TooLarge); }
+                let mut v = Vec::new();
+                v.try_reserve_exact(entries.len()).map_err(|_| FsError::NoMemory)?;
+                for e in entries {
+                    if !valid_leaf_name(&e.name) { return Err(FsError::Corrupt); }
+                    v.push(Self::to_listing(e, m));
+                }
                 v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
                 Ok(v)
             }
@@ -739,7 +993,7 @@ impl<D: BlockDevice> Vfs<D> {
             At::Media => Err(FsError::IsDir),
             At::Vol(i, rel) => self.vol_for(c, i, false)?.vol.read(&rel),
         }?;
-        Ok(self.cache.and_then(|pc| pc.read(&p)).unwrap_or(disk))
+        match self.cache { Some(pc) => Ok(pc.read(&p)?.unwrap_or(disk)), None => Ok(disk) }
     }
 
     /// Holds the file at `path` as it is now, to be read in parts. `Unsupported`: only `read_file` reads it (a volume or
@@ -903,6 +1157,29 @@ impl<D: BlockDevice> Vfs<D> {
         Ok(())
     }
 
+    /// Prepares an output file for an operation whose work may fail before
+    /// it has anything to publish. Leave existing contents untouched and
+    /// validate write permission; create an empty file only if missing.
+    /// True means this call created it (and may remove it on immediate
+    /// failure). This is not a reservation across later VFS operations.
+    pub fn prepare_file_write(&mut self, c: &Cred, path: &str) -> Result<bool> {
+        let p = normalize("/", path);
+        let present = match self.at(&p) {
+            At::Root => self.root.check_file_write(c, &p),
+            At::Media => return Err(FsError::IsDir),
+            At::Vol(i, rel) => {
+                if rel == "/" { return Err(FsError::IsDir); }
+                let m = self.vol_for(c, i, true)?;
+                m.vol.stat(&rel).and_then(|st| if st.dir { Err(FsError::IsDir) } else { Ok(()) })
+            }
+        };
+        match present {
+            Ok(()) => Ok(false),
+            Err(FsError::NotFound) => { self.write_file(c, &p, b"", false)?; Ok(true) }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Whether `c` may write the existing file `path` (the check `write_file` would make), without writing.
     pub fn check_write(&mut self, c: &Cred, path: &str) -> Result<()> {
         let p = normalize("/", path);
@@ -951,19 +1228,36 @@ impl<D: BlockDevice> Vfs<D> {
         match self.at(&p) {
             At::Root => self.root.remove(c, &p),
             At::Media => Err(FsError::Denied),
-            At::Vol(i, rel) => { if rel == "/" { return Err(FsError::Busy); } self.vol_for(c, i, true)?.vol.remove(&rel)?; self.note(ChangeKind::Remove, i, &p); self.mounts[i].vol.keep() }
+            At::Vol(i, rel) => {
+                if rel == "/" { return Err(FsError::Busy); }
+                self.vol_for(c, i, true)?.vol.remove(&rel)?;
+                self.note(ChangeKind::Remove, i, &p);
+                // Invalidate even if the mutation's subsequent durability barrier fails.
+                self.retire_mappings(&p);
+                return self.mounts[i].vol.keep();
+            }
         }?;
-        if let Some(pc) = self.cache { pc.gone(&p); }
+        self.retire_mappings(&p);
         Ok(())
     }
 
     /// Removes a folder and everything in it.
     pub fn remove_tree(&mut self, c: &Cred, path: &str) -> Result<()> {
-        let p = normalize("/", path);
-        if self.stat(c, &p)?.kind == NodeKind::Dir {
-            for it in self.list(c, &p)? { self.remove_tree(c, &normalize(&p, &it.name))?; }
+        // Post-order, without kernel stack recursion or trusting a volume's returned names.
+        let mut todo = vec![(normalize("/", path), false)];
+        let mut visited = 0;
+        while let Some((p, seen)) = todo.pop() {
+            visited += 1;
+            if visited > TREE_VISITS_MAX { return Err(FsError::TooLarge); }
+            if !seen && self.stat(c, &p)?.kind == NodeKind::Dir {
+                let entries = self.list(c, &p)?;
+                tree_reserve(&mut todo, entries.len().checked_add(1).ok_or(FsError::TooLarge)?)?;
+                // The directory itself is removed after its children.
+                todo.push((p.clone(), true));
+                for it in entries.into_iter().rev() { todo.push((tree_child(&p, &it.name)?, false)); }
+            } else { self.remove(c, &p)?; }
         }
-        self.remove(c, &p)
+        Ok(())
     }
 
     pub fn set_sphere(&mut self, c: &Cred, path: &str, s: Sphere) -> Result<()> {
@@ -1009,10 +1303,24 @@ impl<D: BlockDevice> Vfs<D> {
     pub fn walk(&mut self, c: &Cred, path: &str, f: &mut dyn FnMut(&str, &Listing)) -> Result<()> {
         let base = normalize("/", path);
         // Not by calls of itself: how deep a disk's folders go is not ours to say. What comes next is at the end.
-        let mut todo: Vec<(String, Listing)> = self.list(c, &base)?.into_iter().rev().map(|it| (normalize(&base, &it.name), it)).collect();
+        let entries = self.list(c, &base)?;
+        let mut todo = Vec::new();
+        tree_reserve(&mut todo, entries.len())?;
+        for it in entries.into_iter().rev() { todo.push((tree_child(&base, &it.name)?, it)); }
+        let mut visited = 0;
         while let Some((p, it)) = todo.pop() {
+            visited += 1;
+            if visited > TREE_VISITS_MAX { return Err(FsError::TooLarge); }
             f(&p, &it);
-            if it.kind == NodeKind::Dir { todo.extend(self.list(c, &p).unwrap_or_default().into_iter().rev().map(|it| (normalize(&p, &it.name), it))); }
+            if it.kind == NodeKind::Dir {
+                let entries = match self.list(c, &p) {
+                    Ok(entries) => entries,
+                    Err(FsError::Denied | FsError::NotFound | FsError::Locked) => continue,
+                    Err(e) => return Err(e),
+                };
+                tree_reserve(&mut todo, entries.len())?;
+                for it in entries.into_iter().rev() { todo.push((tree_child(&p, &it.name)?, it)); }
+            }
         }
         Ok(())
     }
@@ -1032,3 +1340,9 @@ mod tests_cost;
 mod tests_parts;
 #[cfg(test)]
 mod tests_damage;
+
+// Exercise the same filesystem IPC parser used by the kernel, not a test-only replica.
+#[cfg(test)]
+#[path = "../../abi/fsipc.rs"]
+#[allow(dead_code)]
+mod fsipc_validation_tests;

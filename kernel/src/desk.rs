@@ -56,17 +56,20 @@ impl Desk {
 
     /// Shows what the services left for the screen, in order.
     pub(crate) fn deliver(&mut self, con: &mut Console, out: &mut Outbox) {
+        // Never send the new session's output to the departing desktop.
+        if con.switch.is_some() { self.sessions(con); }
         for w in core::mem::take(&mut out.0) {
+            if con.switch.is_some() { self.sessions(con); }
             match w {
                 Word::Print(lines) => { let r = self.screen.print(&lines, con); self.bump(r); }
                 Word::Repaint => self.repaint(),
-                Word::Lock(why) => self.screen.lock(why, con),
+                Word::Lock(why) => { self.screen.lock(why, con); self.surfaces.clear_sensitive(); }
                 Word::Output(all) => {
                     let c = con.s.cred();
                     // A background session's programs write to their own person's desktop, which shows it on return.
                     let mut lines: Vec<String> = Vec::new();
                     for (uid, l) in all {
-                        if let Some((_, d)) = self.parked.iter_mut().find(|(u, _)| *u == uid) { let _ = d.print(&[l], con); continue; }
+                        if let Some((_, d)) = self.parked.iter_mut().find(|(u, _)| *u == uid) { d.parked_print(&[l], con); continue; }
                         if c.admin || c.uid == uid { lines.push(l); }
                     }
                     let r = self.screen.print(&lines, con);
@@ -210,6 +213,7 @@ impl Desk {
     /// Calls programs made since the last pass. App windows are served here, where the desktop is; the rest by `calls`.
     pub(crate) fn calls(&mut self, con: &mut Console) {
         // The IO scheduler: requests best rank first, until this pass's time budget is used; the rest wait.
+        self.surfaces.sync_screen(&self.screen);
         proc::retry_async();
         let pass = arch::idt::TICKS.load(Ordering::Relaxed);
         let mut reqs = proc::take_calls().into_iter();
@@ -219,6 +223,7 @@ impl Desk {
                 for r in reqs.by_ref() { proc::untake(r); }
                 break;
             }
+            if con.switch.is_some() { self.sessions(con); }
             // App windows: served here, where the desktop is.
             if req.data.first() == Some(&sysabi::CALL_SURFACE) && req.token == 0 {
                 let uid = con.s.me.uid;
@@ -247,13 +252,17 @@ impl Desk {
         let ask = con.ui_ask();
         let r = self.screen.tick(arch::idt::TICKS.load(Ordering::Relaxed) * 10, ask, con);
         self.bump(r);
-        if self.surfaces.tend(&mut self.screen, con) { self.repaint(); }
+        // The desktop can authenticate a different user during Tick.
+        if con.switch.is_some() { self.sessions(con); }
+        let parked: Vec<u32> = self.parked.iter().filter_map(|(_, d)| d.desktop_pid()).collect();
+        if self.surfaces.tend(&mut self.screen, &parked, con) { self.repaint(); }
     }
 
     /// Fast user switching, and background sessions the admin ended.
     pub(crate) fn sessions(&mut self, con: &mut Console) {
         // Fast user switching: a sign-in parked the previous person's desktop; show the new person's.
         if let Some(from) = con.switch.take() {
+            self.surfaces.clear_sensitive();
             desk_trace(self.screen.take_trace());
             let to = con.s.me.uid;
             let now_ms = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
@@ -268,7 +277,7 @@ impl Desk {
             };
             next.carry(self.screen.cursor(), self.screen.zoomed(), con);
             let mut old = core::mem::replace(&mut self.screen, next);
-            old.close(aurora_gfx::App::Player, con);
+            old.park(con);
             self.parked.push((from, old));
             // Before it applies what its person kept.
             self.tell_machine(con, true);
@@ -333,7 +342,8 @@ impl Desk {
                 if let Some(l) = self.screen.sync_layer() { if TEST_SERIAL { serial::write_line(&l); } }
                 let us1 = video::pace::now_us();
                 video::pace::presented(us0, us1);
-                self.surfaces.presented(arch::idt::TICKS.load(Ordering::Relaxed) * 10);
+                let dp = if self.screen.locked() { None } else { self.screen.desktop_pid() };
+                self.surfaces.presented(arch::idt::TICKS.load(Ordering::Relaxed) * 10, dp);
                 let ms = (arch::idt::TICKS.load(Ordering::Relaxed) - t0) * 10;
                 let px: usize = rects.iter().map(|r| (r.2 - r.0) * (r.3 - r.1)).sum();
                 video::stats::add(&video::stats::FRAMES, 1);
@@ -374,7 +384,7 @@ impl Desk {
             }
             for e in printport::take_ended() {
                 // Told to its owner while they are the one signed in; `print status` keeps it for later.
-                if e.user != con.s.me.name { continue; }
+                if e.uid != con.s.me.uid { continue; }
                 // Behind the sign-in screen a warning would show the file's name: there it only waits in the centre.
                 let warn = !e.ok && !self.screen.locked();
                 let text = match e.how.split_once(", without: ") {

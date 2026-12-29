@@ -97,14 +97,47 @@ fn kid_main() -> i32 {
             send(&[flock(path, "ex", Some(0)).is_ok() as u64]);
             sleep(200);
         }
+        b'v' => {
+            let Ok((qa, qb)) = chan_create() else { return 13 };
+            let mut rq = [0u8; 300];
+            let mut k = 0;
+            rq[k] = CALL_FLOCK; k += 1;
+            for a in [path.as_bytes(), b"sh", b"5000"] { rq[k] = 0; k += 1; rq[k..k + a.len()].copy_from_slice(a); k += a.len(); }
+            let queued = call_async(&rq[..k], qa, 1).is_ok() && chan_wait(&[qb], 250) == Err(Errno::Again);
+            let veiled = unveil("/tmp/locktest-elsewhere", UNVEIL_READ).is_ok() && unveil_lock().is_ok();
+            send(&[queued as u64, veiled as u64]);
+            let mut ans = [0u8; 600];
+            let denied = chan_wait(&[qb], 5000).is_ok() && chan_read(qb, &mut ans, &mut []).is_ok_and(|(n, _)| {
+                ans[0] == 1 && ans[..n].windows(4).any(|w| w == b"\x0313 ")
+            });
+            send(&[denied as u64]);
+            let _ = chan_wait(&[0], 5000);
+        }
+        b'w' => {
+            let Ok((wa, wb)) = chan_create() else { return 16 };
+            let watched = fs_watch(path, wa, false).is_ok();
+            let veiled = unveil("/tmp/locktest-elsewhere", UNVEIL_READ).is_ok() && unveil_lock().is_ok();
+            send(&[watched as u64, veiled as u64]);
+            // The other process has observed the edit before it sends go.
+            if chan_wait(&[0], 5000).is_err() { return 17; }
+            let quiet = chan_wait(&[wb], 500) == Err(Errno::Again);
+            send(&[quiet as u64, (fs_unwatch(wa) == Err(Errno::NoEnt)) as u64]);
+        }
+        b'u' => {
+            let held = flock(path, "ex", Some(0)).is_ok();
+            let veiled = unveil("/tmp/locktest-elsewhere", UNVEIL_READ).is_ok() && unveil_lock().is_ok();
+            send(&[held as u64, veiled as u64, flock(path, "un", None).is_ok() as u64]);
+        }
         _ => return 12,
     }
     0
 }
 
 fn main() -> i32 {
+    let mut args_buf = [0u8; 64];
+    let recording_lock = arg_block(args_into(&mut args_buf)).0.next() == Some("recording-lock");
     // Started by another locktest: handle 0 is our end of its channel (the first one has no handle 0).
-    if chan_wait(&[0], 3000) == Ok(0) { return kid_main(); }
+    if !recording_lock && chan_wait(&[0], 3000) == Ok(0) { return kid_main(); }
     let mut r = [0u8; 512];
     let n = call(&[0x12], &mut r).min(r.len());
     let head = core::str::from_utf8(&r[..n]).unwrap_or("");
@@ -112,6 +145,27 @@ fn main() -> i32 {
     let mut dir = Path { b: [0; 200], n: 0 };
     dir.push(home.as_bytes());
     for part in [&b"/Library"[..], b"/Application Support", b"/locktest"] { dir.push(part); let _ = request(0x15, &[&dir.b[..dir.n]]); }
+    if recording_lock {
+        // For the legacy audio QEMU test: keep the same destination locked
+        // across a shell recording start or completion, and write a sentinel
+        // while owning the lock. Another process must not overwrite it.
+        let file = dir.with(b"/record-guard.wav");
+        let p = file.s();
+        let held = match flock(p, "ex", Some(0)) {
+            Ok(()) => true,
+            Err(Errno::NoEnt) => {
+                let _ = request(0x16, &[p.as_bytes(), b"recording lock sentinel"]);
+                flock(p, "ex", Some(0)).is_ok()
+            }
+            Err(_) => false,
+        };
+        if !held { say("locktest: recording holder BAD\n"); return 16; }
+        let _ = request(0x16, &[p.as_bytes(), b"recording lock sentinel"]);
+        Line::new().s("locktest: recording holder ").u(pid()).s(" locked").say();
+        sleep(30_000);
+        let _ = flock(p, "un", None);
+        return 0;
+    }
     let file = dir.with(b"/shared.txt");
     let sub = dir.with(b"/sub");
     let _ = request(0x15, &[sub.s().as_bytes()]);
@@ -125,17 +179,19 @@ fn main() -> i32 {
     ok("another user's home is Acces", fs_watch("/home/bob", wa, false) == Err(Errno::Acces));
     let new = dir.with(b"/new.txt");
     let moved = dir.with(b"/moved.txt");
+    // Consume each event before invalidating the name it describes. The
+    // kernel rejects stale create/modify notices for a vanished pathname.
     let _ = request(0x16, &[new.s().as_bytes(), b"hello"]);
-    let _ = request(0x17, &[new.s().as_bytes(), b"more"]);
-    let _ = request(0x19, &[new.s().as_bytes(), moved.s().as_bytes()]);
-    let _ = request(0x18, &[moved.s().as_bytes()]);
     let c = notice(wb, b"/new.txt");
     ok("create is noticed", c.is_some_and(|e| e.0 == FSW_CREATE && e.2));
+    let _ = request(0x17, &[new.s().as_bytes(), b"more"]);
     let m = notice(wb, b"/new.txt");
     ok("append is noticed as modify", m.is_some_and(|e| e.0 == FSW_MODIFY && e.2));
+    let _ = request(0x19, &[new.s().as_bytes(), moved.s().as_bytes()]);
     let f = notice(wb, b"/new.txt");
     let t = notice(wb, b"/moved.txt");
     ok("a move is two notices with one cookie", matches!((f, t), (Some((FSW_MOVED_FROM, x, true)), Some((FSW_MOVED_TO, y, true))) if x == y && x != 0));
+    let _ = request(0x18, &[moved.s().as_bytes()]);
     let d = notice(wb, b"/moved.txt");
     ok("remove is noticed", d.is_some_and(|e| e.0 == FSW_REMOVE && e.2));
     let outside = sub.with(b"/deeper.txt");
@@ -147,8 +203,24 @@ fn main() -> i32 {
     ok("no notices after it ends", chan_wait(&[wb], 300) == Err(Errno::Again));
     let _ = request(0x18, &[new.s().as_bytes()]);
 
-    // Locks.
+    // Verify the same confirmed edit reaches an unchanged watch, but not
+    // a watch which was registered before its owner narrowed the veil.
     let fp = file.s();
+    let parent_watch = fs_watch(fp, wa, false).is_ok();
+    let Some((kw, hw)) = kid(b'w', fp) else { return 18 };
+    let rep = report(hw);
+    ok("watching caller narrowed its veil", rep[0] == 1 && rep[1] == 1);
+    let _ = request(0x17, &[fp.as_bytes(), b"after veil"]);
+    let observed = parent_watch && notice(wb, b"/shared.txt").is_some_and(|e| e.0 == FSW_MODIFY && e.2);
+    ok("unchanged watch receives the edit", observed);
+    let _ = chan_write(hw, b"go", &[]);
+    let rep = report(hw);
+    ok("veiled watch receives no notice", observed && rep[0] == 1);
+    ok("revoked watch is removed", rep[1] == 1);
+    let _ = wait(kw);
+    let _ = fs_unwatch(wa);
+
+    // Locks.
     ok("an exclusive lock", flock(fp, "ex", Some(0)).is_ok());
     ok("taking it again converts it", flock(fp, "ex", Some(0)).is_ok());
     ok("a missing file is NoEnt", flock(dir.with(b"/nothing").s(), "ex", Some(0)) == Err(Errno::NoEnt));
@@ -200,6 +272,79 @@ fn main() -> i32 {
     let _ = wait(k4);
     ok("a process's locks go when it ends", flock(fp, "sh", Some(2000)).is_ok());
     let _ = flock(fp, "un", None);
+    // Exclusive locks and writable mappings must not coexist, even for the same PID.
+    let mp = dir.with(b"/map-lock.txt");
+    let mp = mp.s();
+    let _ = request(0x16, &[mp.as_bytes(), b"mapped"]);
+    ok("exclusive lock before mmap", flock(mp, "ex", Some(0)).is_ok());
+    let blocked = mmap_file_shared(mp, 4096, true, false);
+    ok("exclusive owner cannot map shared writable", blocked == Err(Errno::Again));
+    if let Ok(p) = blocked { let _ = munmap(p, 4096); }
+    let blocked = mmap_file_writeback(mp, 4096);
+    ok("exclusive owner cannot map writeback", blocked == Err(Errno::Again));
+    if let Ok(p) = blocked { let _ = munmap(p, 4096); }
+    let ro = mmap_file_shared(mp, 4096, false, false);
+    ok("exclusive owner can map shared read only", ro.is_ok_and(|p| munmap(p, 4096).is_ok()));
+    let private = mmap_file(mp, 4096, true);
+    ok("exclusive owner can map private copy", private.is_ok_and(|p| munmap(p, 4096).is_ok()));
+    let _ = flock(mp, "un", None);
+    let Ok(p) = mmap_file_shared(mp, 4096, true, false) else { return 7 };
+    ok("shared writable mmap blocks exclusive lock", flock(mp, "ex", Some(0)) == Err(Errno::Again));
+    ok("shared writable mmap allows shared lock", flock(mp, "sh", Some(0)).is_ok());
+    let _ = flock(mp, "un", None);
+    unsafe { p.write_volatile(b'M'); }
+    // Even a read-only shared map would keep this writer's cache object
+    // alive, delaying writeback and the exclusive request.
+    let Ok((qa, qb)) = chan_create() else { return 9 };
+    let mut rq = [0u8; 300];
+    let mut k = 0;
+    rq[k] = CALL_FLOCK; k += 1;
+    for a in [mp.as_bytes(), b"ex", b"5000"] { rq[k] = 0; k += 1; rq[k..k + a.len()].copy_from_slice(a); k += a.len(); }
+    ok("exclusive request waits for shared writable mapping", call_async(&rq[..k], qa, 1).is_ok() && chan_wait(&[qb], 250) == Err(Errno::Again));
+    let blocked = mmap_file_shared(mp, 4096, false, false);
+    ok("exclusive waiter stops read only reattach to dirty mapping", blocked == Err(Errno::Again));
+    if let Ok(p) = blocked { let _ = munmap(p, 4096); }
+    let detached = munmap(p, 4096).is_ok();
+    let mut ans = [0u8; 600];
+    let granted = chan_wait(&[qb], 5000).is_ok() && chan_read(qb, &mut ans, &mut []).is_ok_and(|(n, _)| ans[0] == 1 && ans[..n].ends_with(b"ok\n"));
+    ok("exclusive lock waits for implicit writeback", detached && granted);
+    let _ = flock(mp, "un", None);
+    let Ok(p) = mmap_file_writeback(mp, 4096) else { return 8 };
+    ok("implicit writeback retained bytes", unsafe { p.read_volatile() } == b'M');
+    ok("explicit writeback mmap blocks exclusive lock", flock(mp, "ex", Some(0)) == Err(Errno::Again));
+    // The waiter stops new writable mmap calls but does not stop this mapping's msync.
+    let Ok((qa, qb)) = chan_create() else { return 9 };
+    let mut rq = [0u8; 300];
+    let mut k = 0;
+    rq[k] = CALL_FLOCK; k += 1;
+    for a in [mp.as_bytes(), b"ex", b"5000"] { rq[k] = 0; k += 1; rq[k..k + a.len()].copy_from_slice(a); k += a.len(); }
+    ok("exclusive request waits for explicit mapping", call_async(&rq[..k], qa, 1).is_ok() && chan_wait(&[qb], 250) == Err(Errno::Again));
+    let blocked = mmap_file_shared(mp, 4096, true, false);
+    ok("exclusive waiter stops new writable mmap", blocked == Err(Errno::Again));
+    if let Ok(p) = blocked { let _ = munmap(p, 4096); }
+    unsafe { p.write_volatile(b'E'); }
+    ok("existing mapping can sync before exclusive grant", msync(p).is_ok());
+    let detached = munmap(p, 4096).is_ok();
+    let mut ans = [0u8; 600];
+    let granted = chan_wait(&[qb], 5000).is_ok() && chan_read(qb, &mut ans, &mut []).is_ok_and(|(n, _)| ans[0] == 1 && ans[..n].ends_with(b"ok\n"));
+    ok("exclusive waiter granted after last mapping", detached && granted);
+    let _ = flock(mp, "un", None);
+    let _ = request(0x18, &[mp.as_bytes()]);
+    // A queued call must not retain access after its caller tightens its path limits.
+    let held = flock(fp, "ex", Some(0)).is_ok();
+    let Some((kv, hv)) = kid(b'v', fp) else { return 14 };
+    let rep = report(hv);
+    ok("waiting caller narrowed its veil", held && rep[0] == 1 && rep[1] == 1);
+    let _ = flock(fp, "un", None);
+    ok("veiled waiter was denied at grant", report(hv)[0] == 1);
+    ok("denied waiter did not retain a lock", flock(fp, "ex", Some(0)).is_ok());
+    let _ = flock(fp, "un", None);
+    let _ = chan_write(hv, b"go", &[]);
+    let _ = wait(kv);
+    let Some((ku, hu)) = kid(b'u', fp) else { return 15 };
+    let rep = report(hu);
+    ok("owner may unlock after tightening veil", rep[0] == 1 && rep[1] == 1 && rep[2] == 1);
+    let _ = wait(ku);
     say("locktest: done\n");
     0
 }

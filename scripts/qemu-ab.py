@@ -280,6 +280,24 @@ with tempfile.TemporaryDirectory(prefix="aurora-ab-") as tmp:
     # still names the old one. The start after it finishes the way instead of refusing both.
     slot(12, "b")
     boot("trial B generation 12", serial_want="health proof written to /media/")
+    # A separate TPM snapshot stood between generations, but the selector
+    # did not authorize confirmation and the trial proof is missing. A valid
+    # signed higher slot alone must not allow the selector to raise the floor.
+    unauthorized = work / "unauthorized-tpm"
+    shutil.copytree(tpm_state, unauthorized)
+    saved_vars = work / "before-partial-vars.fd"
+    shutil.copyfile(work / "vars.fd", saved_vars)
+    saved_proof = work / "before-partial-proof"
+    subprocess.run(["mcopy", "-i", esp, "::/aurora/slots/health", saved_proof], check=True, env=env)
+    subprocess.run(["mdel", "-i", esp, "::/aurora/slots/health"], check=True, env=env)
+    assert abtpm.counter(unauthorized, work, 2) == 11
+    d, _ = boot("boot refused: SECURITY_VIOLATION", state=unauthorized, refuses=True)
+    assert "TPM floor 11" in d
+    assert abtpm.counter(unauthorized, work, 0) == 11
+    shutil.copyfile(saved_vars, work / "vars.fd")
+    subprocess.run(["mcopy", "-i", esp, saved_proof, "::/aurora/slots/health"], check=True, env=env)
+    # The same interrupted increment, now with the exact valid trial proof,
+    # remains recoverable (including an old selector without the intent bit).
     assert abtpm.counter(tpm_state, work, 2) == 11
     d, _ = boot("recovered confirmed B at TPM floor 11, raised to its generation")
     assert "booting confirmed B generation 12" in d, d

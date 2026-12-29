@@ -35,8 +35,12 @@ the port: the kernel finds the block from that process's first line, so another 
 
 Neither side trusts the ring. The kernel reads `powerd`'s orders in one place (`Order::read`), which checks every field.
 It carries out at most 16 changes to devices and processors a second and logs 2 notes; what is more is answered "busy",
-and `powerd` asks again a second later. `powerd` learns of a program's end after all its requests, and that notice is never
-dropped, so an assertion goes with the program that held it.
+and `powerd` asks again a second later. The control block and three buffers must have disjoint user-space
+ranges and fixed addresses. Kernel-owned cursors must agree with the kernel's copies; each ring is bounded
+to 64 entries. Client death notices stay ordered behind earlier requests. A full 512-event kernel backlog,
+invalid cursor, failed copy or unanswered ticket (60 seconds) is a transport failure: the kernel ends the
+daemon rather than silently losing state, completes outstanding tickets with `Srch`, and uses its fallback
+policy until supervision restarts powerd. Assertions and subscriptions must then be re-established by clients.
 The fuzz target `power` runs `powerd` itself against a model of the kernel's side.
 
 Sleep, from request to S3:
@@ -54,7 +58,7 @@ Sleep, from request to S3:
 
 Clients use the `power` system call (ABI 1.10, see [SYSCALLS.md](SYSCALLS.md)). The kernel stamps each request
 with the caller's pid, which the caller cannot choose, and returns a ticket; the answer is collected with
-`POWER_RESULT`. At most 16 requests per process are on their way at once. Assertions and hooks belong to the
+`POWER_RESULT`. At most 16 outstanding or uncollected tickets per process, 512 system-wide, and 256 queued requests (including those being drained) are retained. Acknowledgements do not consume reply slots; uncollected replies expire after 60 seconds. Assertions and hooks belong to the
 process and go when it ends (the kernel tells `powerd`). The user library wraps it: `power_assert`,
 `power_release`, `power_hook`, `power_ack`, `power_status`.
 
@@ -86,8 +90,11 @@ running -> preparing -> quiescing -> suspended -> resuming -> running
 
 - **preparing.** powerd tells its clients (`WillSleep`) and waits for them or for its hook deadline. Without
   powerd there are no clients, and the kernel moves on at once.
-- **quiescing.** The disks are synced. Every driver on the power contract is asked to suspend and has 3 s to
-  answer. The others are marked suspended and left to the kernel's own quiesce.
+- **quiescing.** A successful disk flush is required before entering this phase. Every driver on the power
+  contract must acknowledge suspension within 3 s. The kernel refuses S3 on a missed acknowledgement,
+  an untracked member, a pending DMA-driver exit or unconfirmed DMA containment. Then every online AP
+  must acknowledge an interrupt-disabled idle rendezvous. Failures roll back through resuming to running;
+  no S3 control register is written. Drivers without the contract still use the existing kernel quiesce path.
 - **suspended.** The machine is in S3, or tried to enter it.
 - **resuming.** The kernel restores CPU tables, interrupts, DMA remapping, PCI configuration and the
   processors. The contract drivers are then asked to resume, and have 3 s to answer, before the disks are
@@ -95,21 +102,24 @@ running -> preparing -> quiescing -> suspended -> resuming -> running
 
 So services go down first and come up last, and devices sit in between. Every move is logged
 (`power: state a -> b`); a move the table does not allow is made anyway and flagged. `power status` shows the
-state and the last 8 cycles, with each step's answers and how many drivers were contained.
+state and the last 8 cycles, with each step's answers and restart requests. A requested termination does not
+prove that hardware DMA stopped.
 
 ## The driver power contract
 
 The protocol is in [DRIVERS.md](DRIVERS.md) ("Suspend and resume") and `abi/syscall.rs` (`SYS_DRV_PM`). How
 failures are handled:
-- A driver that misses its suspend deadline, or reports that its device failed, is stopped before the sleep, so
-  it cannot run DMA while the machine is down. The driver supervisor starts it again after the wake.
+- A driver that misses its suspend deadline, or reports that its device failed, causes S3 to be cancelled.
+  The kernel requests termination, resumes the other drivers, and the supervisor restarts the failed driver
+  only after its old task and device have gone through the normal cleanup and containment path.
 - A driver that misses its resume deadline is stopped and started again at once. The normal restart budget
   (3) applies, so a driver that keeps failing ends up `failed`, and the rest of the system carries on.
 - Neither case holds up the machine for longer than the deadline.
 
 `power check` (admin) runs a suspend round and a resume round with the machine running, and reports and
 contains failures the same way. It tests the contract on real hardware without risking a resume. Test
-images can drop a request on purpose: `kselftest fault pmlate 1 1 <driver>`.
+images can drop a request on purpose: `kselftest fault pmlate 1 1 <driver>`. `sleepdma`, `sleeppark`
+and `sleepflush` inject failures of the three additional preflight barriers.
 
 ## Thermal policy
 

@@ -37,6 +37,11 @@ Y = yes, R = read only, – = not supported (the operation fails cleanly, see be
 | Largest file through the file service | As the disk | Read as the disk, written 32 MiB | 4 GiB | As the disk | 16 TiB with 4 KiB blocks | As the format | As the disk | As the disk | As the disk |
 | Most that is added to a file at one time | 32 MiB | 32 MiB | 24 MiB | 24 MiB | 24 MiB | – | – | – | – |
 
+Online `check repair` refuses a target with live mappings, queued mapped-file writebacks, held files or in-progress streaming writes.
+Root repair conservatively waits for all mappings in the visible tree, including mounted volumes. Close the relevant
+applications and let pending writes sync; repairs of individual mounted volumes do not disturb unrelated mounts.
+A damaged read-only filesystem may be repaired, but an explicitly read-only mount remains read-only.
+
 Notes:
 
 - ext4 is writable only with extents and without bigalloc, quotas, meta_bg, encryption, casefolding or inline
@@ -102,7 +107,48 @@ request at a time, so no two operations interleave inside a file system. Between
 - Two appenders both keep their bytes, in the order they close.
 - A file removed while open: readers keep their snapshot; a writer's close creates the file again.
 - Whole-file locks (`CALL_FLOCK`, shared or exclusive) are the way to coordinate: another process's exclusive
-  lock refuses changes to the file through the file service.
+  lock refuses changes to the file through the file service. MOVE, DUP and recursive DROP check the effective
+  source/destination mutation subtree before the first slice; resumed jobs check the actual path again before
+  each publication, source deletion or partial-destination cleanup. A lock acquired during a move may stop deletion
+  and leave both copies; inspect retained files before retrying. A foreign volume can have aliases that cannot
+  be resolved to stable identities through the current VFS API. Until identity-aware locking is available there,
+  lock admission, waiting order and mandatory writes use the entire named mount as a conservative lock domain
+  (unrelated files can conflict). Unlock still names the exact path and owning process.
+  The Files desktop provider also checks its effective source/destination trees, including Trash and Put Back,
+  without borrowing a user process's ownership of locks. Exclusive locks and writable shared or explicit
+  writeback mappings cannot overlap in the same lock domain, even for the lock owner. New writable mappings
+  return Again while an exclusive lock is held or waiting; existing mappings can sync and drain before the
+  lock is granted. Pending shared writeback blocks exclusive admission until durable persistence or valid
+  invalidation. A shared mapping that once had a writer is conservatively considered writable until its last
+  reference disappears. Read-only shared mappings and ordinary private copies do not by themselves block
+  exclusive admission. A new read-only shared mapping cannot reattach to writable or pending state when
+  an exclusive request is waiting, to prevent readers from indefinitely delaying the writeback. Waiting
+  lock requests expire before granting when their deadline is reached; the caller's current effective UID,
+  path restrictions, account clearance and DAC and app permissions are rechecked at grant. Releasing an
+  existing process-owned lock does not require continued file read access. Foreign mount-name domains
+  are case-insensitive. If an unexpected exclusive conflict
+  is detected during implicit writeback, the dirty copy is retained and shutdown/suspend may be refused.
+  Restore and salvage check exclusive locks before their first slice and again before later writes.
+  Restore without an explicit destination conservatively checks the source's parent, where the dated
+  destination is created. Restore and salvage also require continuity of AuraFS's non-reused
+  volume revision across each slice, including their own writes: an unrelated native edit can conservatively
+  interrupt the job. If a restore target becomes locked or the revision changes, unpublished staging is
+  discarded but a visible partial or replacement pathname is retained for inspection instead of being
+  removed or overwritten. Restore destinations must be on the system volume (not under /media), outside the sealed /System
+  tree and writable under the restoring caller’s current directory-creation permissions.
+  Manual, scheduled and desktop backups preflight the backup configuration and whole named destination mount,
+  including thinning, and recheck both during each slice. Scheduled work postpones while locked. A backup that
+  encounters a new lock after publishing a snapshot reports the retained snapshot. Recursive ownership and
+  inherited label/access changes check the affected subtree. Online repair and disk format upgrade check the
+  entire visible tree for conflicting locks, while checksum upgrade also checks mapped state and requires
+  non-reused revision continuity for each partially staged file. Unrelated edits may require retrying.
+  Other direct internal kernel writers are not yet governed by this lock table.
+- Watch registration and delivery enforce the current account, clearance, file read permission and path veil.
+  Change notices retain the effective mutation-time label and DAC path readers (including ancestors); delivery checks current MAC and
+  DAC as well. A vanished pathname is reported only as removal or move-away when its nearest surviving ancestor is readable.
+  Revoked access suppresses notices queued under the old rule; watch registration does not hold the old admin bit.
+  Native events with too many distinct historical ACL readers fail closed for non-admin watchers.
+  Foreign mount events inherit the native /media directory's label. Overflow remains a generic rescan signal.
 - The shell, the file service and Find use the same `Vfs` object: there is no second copy of a file system that
   could go stale. Foreign volumes are opened by the one `fsd` process, which keeps their caches (the FAT, the exFAT
   bitmap) and writes them back on `sync`, eject and shutdown.

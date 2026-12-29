@@ -245,7 +245,8 @@ pub(crate) fn shutdown(con: &mut Console) {
         for (_, uid, l) in proc::collect() { if uid == proc::SERVICE_UID { svclog!("{}", l.chars().filter(|c| *c as u32 >= 0x20).collect::<String>()); } }
         flush_service_log(&mut con.s, true);
         con.s.round_pause();
-        let _ = con.s.fs.sync_all();
+        if !memserve::flush_writebacks(&mut con.s, &con.locks) { serial::write_line("[warn] shutdown: mapped file writebacks remain unsynced"); }
+        if let Err(e) = con.s.fs.sync_all() { serial::write_line(&format!("[warn] shutdown: storage sync failed: {}", e.as_str())); }
         if shutting == 1 { con.s.host.power_off_now(); } else { con.s.host.reboot_now(); }
     }
 }
@@ -265,7 +266,10 @@ pub(crate) fn storage(con: &mut Console, w: &mut Watch, out: &mut Outbox) {
     // Scheduled backups: checked every ten seconds, begun when due and the disk is there.
     if t >= w.backup_at {
         w.backup_at = t + 1000;
-        if let Some(l) = con.s.backup_tick() { klog!("[ ok ] backup: {}", l); }
+        let locks = &con.locks;
+        if let Some(l) = con.s.backup_tick_checked(&mut |p| locks.write_blocked(p, 0).map(|h| format!("{} is locked by process {}", p, h))) {
+            klog!("[ ok ] backup: {}", l);
+        }
     }
 }
 
@@ -321,9 +325,9 @@ pub(crate) fn power(con: &mut Console, fb: &video::Framebuffer, last_input: u64,
     }
     if let Some(pw) = plan {
         if let Some(pb) = con.player.as_mut() { pb.rest(); }
-        let (lines, slept) = power::sleep_now(&mut con.s, pw, fb);
+        let (lines, slept) = power::sleep_now(&mut con.s, &con.locks, pw, fb);
         out.print(lines);
-        if slept { out.lock("wake"); }
+        if slept { trial::reset_health(); out.lock("wake"); }
         pwrport::resumed(slept);
         acpisvc::resumed();
         con.resource = telemetry::Recorder::default();

@@ -24,10 +24,15 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
 /// Integer blend, a in 0..=255.
 #[inline]
 pub fn blend_u8(d: u32, s: u32, a: u32) -> u32 {
+    let a = a.min(255);
     let ia = 255 - a;
-    let rb = (((d & 0xFF00FF) * ia + (s & 0xFF00FF) * a + 0x0080_0080) >> 8) & 0xFF00FF;
-    let g = (((d & 0x00FF00) * ia + (s & 0x00FF00) * a + 0x0000_8000) >> 8) & 0x00FF00;
-    rb | g
+    // Exact rounded division by 255, preserving both alpha endpoints.
+    let channel = |shift: u32| {
+        let n = ((d >> shift) & 255) * ia + ((s >> shift) & 255) * a;
+        let t = n + 128;
+        ((t + (t >> 8)) >> 8) << shift
+    };
+    channel(16) | channel(8) | channel(0)
 }
 
 /// Additive "screen" blend used for light (aurora glow).
@@ -613,5 +618,23 @@ mod tests {
         c.set_clip(None);
         c.fill_rect(0, 0, 10, 10, 1, 1.0);
         assert!(c.px.iter().all(|p| *p == 1));
+    }
+}
+
+#[cfg(test)]
+mod blend_accuracy_tests {
+    use super::blend_u8;
+    #[test]
+    fn blend_matches_rounded_reference() {
+        for d in 0..=255u32 {
+            for s in 0..=255u32 {
+                for a in [0, 1, 64, 127, 128, 192, 254, 255] {
+                    let expected = (d * (255 - a) + s * a + 127) / 255;
+                    assert_eq!(blend_u8(d * 0x010101, s * 0x010101, a), expected * 0x010101);
+                }
+            }
+        }
+        assert_eq!(blend_u8(0x123456, 0xABCDEF, 255), 0xABCDEF);
+        assert_eq!(blend_u8(0x123456, 0xABCDEF, 0), 0x123456);
     }
 }

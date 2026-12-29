@@ -1,0 +1,338 @@
+# Aurora Graphics (AGX) — Architecture and development record
+
+Status: experimental 0.1.0. Working branch: GPT. This record distinguishes
+committed source, verified behavior, and proposed work. It is not a release
+certification.
+
+## Architecture decisions
+
+- Rust and no_std remain the core implementation. Keep the current Canvas and
+  compositor operational as the software fallback.
+- C-compatible fixed-width ABI for future external consumers; no Rust pointers,
+  enum layouts or ownership are exposed as stable foreign interfaces.
+- Selectively integrate C/C++ hardware/compiler components only when dependencies,
+  licensing, memory ownership and error boundaries are reviewed.
+- Slang is the intended shader authoring language, SPIR-V the initial shader IR.
+  Neither compiler nor shader execution is integrated yet.
+- Adopt Vulkan explicit resource/queue concepts, Metal layer/pipeline concepts
+  and Direct3D 12 resource-state/heap concepts without claiming compatibility.
+- Retain Aurora's native theme, AppKit, accessibility and event-driven damage.
+  Motion is native spring physics inspired by Android, not copied Android code.
+- Powerd owns policy; the graphics subsystem should implement verified policy
+  inputs. Do not fabricate battery telemetry.
+
+## Commit ledger (2026-12-27)
+
+| Commit | Change |
+| --- | --- |
+| d867021 | Align AppKit theme colors |
+| 09d3a73 | Share theme palette and choose accent foreground by luminance |
+| f14fa14 | Record design integration principles |
+| 4244299 | Refine menu bar, search glyph and dock |
+| 47b7522 | Refine window chrome |
+| 7916f5f | Exact rounded 8-bit blending |
+| 9d6d907 | Expressive Wi-Fi glyph and motion helper |
+| 8c2c174 | Connect Wi-Fi glyph to menu bar |
+| 8930cc0 | Animated bar rendering entry point |
+| 1e7a129 | Schedule Wi-Fi animation frames |
+| db8b79f | Analytic critically damped status spring |
+| 1da82d4 | Integrate spring with Wi-Fi state |
+| 6a612c1 | Six motion profiles and underdamped solutions |
+| eda581c | Gentle spring notification transitions |
+| 88b1691 | Correct Wi-Fi icon bounds |
+| 56211b2 | AGX version encoding and image descriptors |
+| 9152be7 | Export AGX module |
+| f26a351 | Show unknown battery status rather than fixed 82% |
+| 22e840e | Bounded software command buffers |
+| b2e4d91 | Adapter limits and synchronous software queue |
+| e60c55e | Budgeted image allocation and generation-checked handles |
+| 21d5188 | Pool-scoped handles |
+| 315f033 | C-compatible descriptor validation |
+| f593178 | Matching C/C++ header |
+
+## Current interfaces and limitations
+
+- `gfx::agx::ApiVersion`: checked bit packing, AGX 0.1.0.
+- `ImageDesc`, `Capabilities`: checked 4 bytes/pixel resource sizing,
+  provisional maximum image dimension 16384.
+- `resources::ImagePool`: CPU-backed zeroed bytes, aggregate logical payload
+  budget (not allocator overhead), maximum 4096 slots, pool identity and
+  generation checks. Not a VRAM allocator or interprocess authorization layer.
+- `commands::Encoder`: at most 16384 clear/rectangle commands, checked
+  coordinates, allocation failure handling. Software execution respects Canvas
+  clipping. No programmable pipeline.
+- `SoftwareQueue`: synchronous completion serial, not asynchronous GPU fence.
+- `abi::ImageDescV1`: 20 bytes, alignment 4, fixed-width format identifiers.
+  Size, reserved field and format validated before conversion; converted
+  dimensions must still pass resource validation.
+- `gfx/include/agx.h`: experimental C/C++ layout contract, no exported functions.
+- `MotionProfile`: Precise, Responsive, Expressive, Elastic, Spatial, Gentle.
+  Wi-Fi and notifications are integrated; dock and window physics are pending.
+  Notification exits reverse the entrance curve.
+
+## Provenance and licensing
+
+Version bit encoding is adapted from Khronos Vulkan-Headers v1.3.290,
+include/vulkan/vulkan_core.h (copyright 2015-2024 The Khronos Group Inc.,
+Apache-2.0). Preserve the upstream notice and package the Apache-2.0 license
+before distribution. No full Vulkan implementation, proprietary Apple or
+Microsoft source, or Android source has been imported by these changes.
+Future third-party imports require a pinned revision, license, notices,
+modification record and security review.
+
+## Verification ledger
+
+- b2e4d91: GitHub Actions host run 52159244600 and QEMU run 52159244581 were
+  initially cancelled; reruns accepted. Kernel UEFI compile, Clippy correctness,
+  documentation references and dependency advisories were observed successful.
+  Host workspace tests and ten QEMU jobs were observed in progress.
+  No final pass result is recorded here.
+- 21d5188: host run 52161586560 and QEMU run 52161586493 observed queued.
+- Later changes: no passing build or runtime result recorded yet.
+- Do not use historical main-branch verification as evidence for GPT.
+
+## Repeatable verification steps
+
+From the repository root with its pinned Rust toolchain and README dependencies:
+
+1. Run cargo test -p aurora-gfx and cargo test -p appkit (verify package names
+   against Cargo.toml; use cargo test for full workspace coverage).
+2. Run cargo test and the existing correctness lint and UEFI build workflows.
+3. Compile a C11 and C++11 translation unit including gfx/include/agx.h with
+   warnings treated as errors. Run the Rust descriptor layout tests.
+4. Run cargo run --release -p aurora-preview and inspect actual rendered output.
+5. Run bash scripts/build-media.sh and ONLY=security-smoke ./scripts/qemu-test.sh,
+   then ./scripts/qemu-test.sh for full headless runtime verification.
+6. Verify narrow/wide displays, light/dark/high contrast, reduced motion,
+   Wi-Fi retargeting, notifications, dock, window controls, and damage vs full
+   redraw equivalence. Record screenshots and logs with the tested commit.
+7. Inspect test results and fix failures before calling a milestone complete.
+
+## Next implementation gates
+
+1. Resource upload/readback with checked ranges and explicit pixel formats.
+2. Backend/device abstraction, non-forgeable ownership across process boundaries,
+   resource states, validated transitions and asynchronous timeline semantics.
+3. Render pass and immutable pipeline descriptions; software conformance tests.
+4. SPIR-V validation using reviewed tooling; Slang build integration with
+   reproducible compiler versions and shader caching.
+5. Hardware backend using supported drivers; advertise only real capabilities.
+6. Surface presentation, GPU/CPU synchronization, compositor damage integration.
+7. Layer transactions, text, materials, window/dock/control-centre spring motion.
+8. Powerd telemetry and power-aware rendering; accessibility and performance.
+9. C ABI callable bindings with version negotiation, error codes and ownership.
+10. CI, QEMU and real-device performance/security gates before release.
+
+For every subsequent change, append the commit, rationale, affected interfaces,
+tests written/run, verification result, assumptions and remaining defects.
+
+## Incremental implementation record
+
+| Commit | Rationale and implementation | Verification |
+| --- | --- | --- |
+| 25cb111 | Add pixel-aligned CPU image upload/readback, checked bounds, overflow handling and atomic rejection of invalid ranges. | Tests written; execution unconfirmed. |
+| cccb1e2 | Define explicit image states and logical barrier validation; reject mismatches and unsupported compute/presentation. | Tests written; execution unconfirmed. |
+| ecfc68a | Enforce TransferDst for upload and TransferSrc for readback/byte access. New resources begin Undefined; pool validates handle and state. | Updated transfer, zeroing and stale-handle regression tests; execution unconfirmed. |
+| c0032f8 | Introduce CanvasBackend and SoftwareDevice plus bounded monotonic Timeline accounting. | Software device rendering and timeline regression tests written; execution unconfirmed. |
+
+### Implementation notes
+
+- CPU images are zero initialized. Undefined denotes the logical access state,
+  not uninitialized CPU memory. Transitioning to TransferDst permits uploads;
+  transitioning from there to TransferSrc permits reading zero-filled or
+  uploaded bytes.
+- The software image pool rejects Storage and Present transitions. ColorAttachment
+  and ShaderRead are logical states only: rendering and sampling integration
+  are not yet implemented.
+- CanvasBackend currently accepts CPU Canvas targets. This interface is not
+  sufficient for asynchronous GPU execution or device-local image ownership.
+- Timeline is an independent bookkeeping primitive; it is not yet wired into
+  SoftwareQueue or a driver. Drivers must not report completion before work
+  actually finishes.
+- No new third-party dependencies were introduced.
+- Next: unify software completion accounting with Timeline, validate target
+  invariants on every public execution path, introduce render-pass validation,
+  then add pipeline and shader interfaces. Do not advertise compute or Vulkan
+  capabilities without real backend support.
+
+### Execution core consolidation — 7c35530
+
+- SoftwareQueue now owns the shared Timeline; submitted and completed counters are no longer duplicated.
+- Both queue submission and direct command execution validate Canvas dimensions, pixel-buffer length and clip bounds before drawing.
+- Invalid targets must not consume submission serials or modify pixels. Regression test added.
+- API changes: execute_software returns Result; SoftwareQueue is no longer Copy. This is an experimental API.
+- CI: host run 52164685622 documentation references passed; kernel compile, Clippy, workspace tests and dependency checks cancelled. QEMU run 52164685596 cancelled all ten jobs. No successful compilation or runtime result for this commit is established.
+- Next: typed render-pass recording using existing Canvas clipping and blending; preserve the legacy command encoder and caller damage clip.
+
+### Atomic API maintenance and verification — 67f0e7c
+
+- Replaced deprecated AtomicU64::fetch_update with try_update, following the
+  diagnostic from the pinned nightly-2026-12-20 compiler. Retained relaxed
+  ordering, checked addition and exhaustion behavior.
+- 5289c25: host run 52165067672 passed kernel UEFI compilation, documentation
+  references and dependency advisories; workspace tests and Clippy cancelled.
+  QEMU run 52165067653 cancelled all ten jobs. The main QEMU log explicitly
+  reports cancellation during compilation, then skipped runtime suites and
+  a failed aggregate result step. No boot failure was demonstrated.
+- 67f0e7c: host run 52167103803 and QEMU run 52167103807 completed with
+  cancellation of all fifteen jobs. The atomic API fix remains unverified.
+- Repeated cancellations are confirmed, but their initiating cause remains
+  unconfirmed. Inspect workflow concurrency and branch activity before changing
+  CI policy. Avoid additional pushes while the new verification runs are active.
+- Next gate: obtain successful host compilation/tests and QEMU results for a
+  known source revision, then implement render-pass and pipeline state.
+
+### Verified integration checkpoint — d12cc2e
+
+- The AGX atomic fix from 67f0e7c is an ancestor of d12cc2e. On that
+  exact GPT revision, [Host tests](https://github.com/Chindunga/ANL/actions/runs/52193254800)
+  passed, including the host workspace and hardened UEFI kernel compile.
+  [QEMU smoke](https://github.com/Chindunga/ANL/actions/runs/52193254763)
+  also passed. The opt-in Main suite was skipped; neither run establishes
+  physical Apple GPU support or proves that every AGX path ran in QEMU.
+- Both workflows group runs by ref with `cancel-in-progress: true`.
+  A newer run on the same ref can cancel its predecessor, consistent with
+  the observed cancellations. This does not identify the initiator of each
+  historical cancellation. No workflow policy was changed.
+
+### Typed software render pass
+
+- `render::PassEncoder` records one CPU Canvas color pass, with checked bounds
+  and an explicit preserve or clear load operation. The existing command
+  encoder remains available. Rectangle commands use target coordinates.
+- `SoftwareQueue::submit_pass` validates the target and area before reserving
+  a serial. It intersects the area with the caller's damage clip and restores
+  the clip afterward. Empty intersections are successful no-ops. Invalid
+  targets or out-of-bounds areas do not consume a serial or modify pixels.
+- Regression tests cover clear-then-draw ordering, preserve, disjoint damage,
+  clip restoration, overflowing extents and rejection before submission.
+  No C ABI, dependencies or advertised GPU capabilities changed.
+- This stage targets CPU Canvas only. Image-pool attachments, explicit
+  immutable pipeline state and shader integration remain next.
+- Local verification: `cargo +nightly-2026-12-20 test -p aurora-gfx -p appkit`
+  passed, including all three new pass tests. The existing AGX header also
+  passed C11 and C++11 syntax checks with warnings treated as errors.
+  The new pass has not yet been verified in QEMU or on physical hardware.
+
+### Solid-fill software pipeline state
+
+- On GPT checkpoint 45a3cff, [host and UEFI compilation checks](https://github.com/Chindunga/ANL/actions/runs/52204824331)
+  and [QEMU smoke](https://github.com/Chindunga/ANL/actions/runs/52204824339)
+  passed. The full Main suite was skipped. This is integration evidence,
+  not a hardware test or evidence of exercising every render-pass path.
+- The CPU Canvas pass now accepts immutable `render::SolidPipeline` state.
+  `OPAQUE` replaces covered RGB pixels and `source_over(alpha)` blends
+  solid RGB into the existing opaque target. The command buffer snapshots
+  opacity per draw, preserving order and sharing the existing rectangle
+  validation, command limit and damage clipping. Legacy fills and clears
+  remain opaque; no C ABI or hardware capability changes.
+- A regression checks overlapping and clipped draws, intermediate alpha,
+  zero alpha and legacy opaque fills. Image attachments and shader state are
+  still out of scope; the next step is validated image-pool color attachments.
+- Local verification: `cargo +nightly-2026-12-20 test -p aurora-gfx -p appkit`
+  passed, including the new solid-fill conformance test. The new pipeline
+  has not yet been verified in QEMU or on physical hardware.
+
+### Software image-pool color attachments
+
+- Integrated GPT checkpoint 2d84a1c passed [host/UEFI checks](https://github.com/Chindunga/ANL/actions/runs/52212216210)
+  and [QEMU smoke](https://github.com/Chindunga/ANL/actions/runs/52212216203).
+  The QEMU Main suite was skipped. These results are not hardware validation.
+- `SoftwareQueue::submit_image_pass` renders directly into already allocated
+  pool image bytes, using the existing guarded handle lookup and requiring
+  `ColorAttachment` state. It validates bounds before reserving a timeline
+  serial and keeps state transitions explicit. A caller must transition to
+  `TransferSrc` to read the result.
+- The render area clips draws, clears are opaque, and source-over uses
+  straight-alpha math in the image's declared RGBA8 or BGRA8 channel order.
+  Newly allocated CPU image bytes are zero-filled, so preserving an untouched
+  region retains transparent black. Canvas rendering and the C ABI are
+  unchanged. This implements neither texture sampling nor a GPU backend.
+- Regression coverage: both byte orders, clipped writes, mixed translucent
+  colors, opaque clear, transfer restriction, foreign handles, and atomic
+  rejection of invalid image state or bounds.
+- Local verification: `cargo +nightly-2026-12-20 test -p aurora-gfx -p appkit`
+  passed, including both new attachment tests. QEMU and physical results
+  for this revision are not yet established.
+
+### Validated one-to-one software image blits
+
+- GPT checkpoint 8ebc322 passed [Host tests](https://github.com/Chindunga/ANL/actions/runs/52219537834)
+  and [QEMU smoke](https://github.com/Chindunga/ANL/actions/runs/52219537812).
+  The full Main suite was skipped; these runs are not hardware validation.
+- `SoftwareQueue::blit_image` copies an unscaled rectangular region between
+  distinct live images in the same pool. Source and target must be in
+  `ShaderRead` and `ColorAttachment`, respectively. The checked rectangles
+  must fit entirely in both images. An invalid submission leaves pixels,
+  resource states and queue serials unchanged.
+- Blits replace destination pixels, preserve straight alpha, and swap
+  red and blue only when converting between RGBA8 and BGRA8. The queue
+  copies directly between disjoint image buffers without allocating a
+  staging image. There is no blending, filtering, shader execution, GPU
+  support, or new C ABI.
+- Tests cover differing row strides, both allocation orders, channel
+  conversion, alpha retention, unchanged surrounding pixels, same-format
+  copy, aliased handles, wrong state and out-of-bounds requests.
+- Local verification: `cargo +nightly-2026-12-20 test -p aurora-gfx -p appkit`
+  passed, including both new blit tests. QEMU and hardware results for
+  this change are not yet established.
+
+### QEMU workflow continuity — b6a89dd
+
+- Changed QEMU per-ref concurrency to cancel-in-progress: false so newer
+  pushes do not interrupt active runs. Pending runs can still be superseded.
+- Skip the aggregate Result step on cancellation; genuine suite failures
+  remain failures. No test coverage was removed.
+- Workflow 52231598339 was observed in progress before texture development.
+  Confirmation of completion and cancellation-policy effectiveness is pending.
+
+### Scaled software texture sampling — f23a16a
+
+- Added SoftwareQueue::sample_image, reusing ImagePool::blit_views to
+  validate live same-pool non-aliasing handles and ShaderRead/ColorAttachment
+  states. Both source and destination areas must fit before reserving a serial.
+- Nearest-neighbor pixel-center mapping supports scaling in both directions,
+  with u128 arithmetic to avoid intermediate overflow. RGBA8/BGRA8 conversion
+  preserves straight alpha. TextureBlend supports replacement and source-over
+  with global opacity.
+- Consolidated solid-fill and texture source-over arithmetic in blend_pixel.
+  Retained the fast existing one-to-one blit path and its exact-copy semantics.
+- Regression test covers upscaling, channel order, alpha composition,
+  out-of-bounds rejection, unchanged surrounding pixels and completion serials.
+  Test written; compilation and execution of this revision are unconfirmed.
+- Limitations: CPU-only, nearest-neighbor filtering, no programmable shader,
+  no GPU synchronization, no live compositor integration. Blending occurs
+  in encoded byte space, not linear-light color space.
+- Next: bilinear filtering with premultiplied-alpha interpolation, explicit
+  color-space contracts, and integration with layer composition after tests.
+
+### Deterministic bilinear texture sampling — 87f8a17
+
+- Added render::Filter::{Nearest, Linear} and SoftwareQueue::sample_image_filtered.
+  Existing sample_image retains its nearest-neighbor behavior.
+- Linear sampling uses clamped texel-center coordinates and 16-bit fixed-point
+  fractions; four samples are interpolated in premultiplied-alpha form and
+  returned to straight alpha. Fully transparent output is canonical transparent
+  black, avoiding color fringes from hidden RGB. Existing resource, state, bounds,
+  channel-order, blend and timeline checks are reused.
+- Regression coverage checks source-region edge clamping, 1-pixel dimensions,
+  transparent RGB rejection, and midpoint interpolation. Tests written; CI
+  results for this commit not yet established.
+- Encoded-byte color interpolation is retained; no linear-light conversion,
+  GPU execution, or new external dependency is introduced.
+
+### Explicit sRGB sampling and composition — 5371441
+
+- Added SamplingOptions and ColorSpace::{Encoded, Srgb}. Existing sampling
+  entry points preserve their encoded-byte behavior.
+- Opt-in Srgb decodes RGB through a 256-entry 16-bit linear-light lookup
+  table, performs alpha-weighted interpolation and source-over in linear
+  light, then encodes by nearest table entry. Alpha remains linear.
+- The caller must supply sRGB-encoded source and destination; no image
+  metadata, ICC conversion, wide-gamut or HDR support is implied.
+  The intermediate sampled texture is still quantized to eight-bit RGBA
+  before composition. Solid passes retain their original encoded policy.
+- Added exhaustive 256-value transfer roundtrip and midpoint/transparent
+  alpha regression tests. No external dependency. CI execution unconfirmed.
+- At inspection, previous checkpoint 1b5e984 host run 52232268176 was queued
+  and QEMU run 52232268197 pending; neither was reported as passed.

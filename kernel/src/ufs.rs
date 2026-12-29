@@ -95,6 +95,7 @@ pub struct RemoteVolume<S: Sectors> {
     /// What it was told last: the time, and how far the local clocks are ahead of UTC.
     clock: (u64, i32),
     restarts: u32,
+    transfer_fenced: bool,
     /// How long the request that is being made may take.
     patience: u64,
 }
@@ -102,8 +103,11 @@ pub struct RemoteVolume<S: Sectors> {
 impl<S: Sectors> RemoteVolume<S> {
     fn start(dev: S, kind: &str, ro: bool, index: u32, notes: &mut Vec<String>) -> vfs::Result<RemoteVolume<S>> {
         let kind = NAMES.iter().copied().find(|n| *n == kind).ok_or(FsError::Unsupported)?;
+        // These parsers have no write implementation at all. The daemon may not
+        // override that policy by claiming a writable metadata flag.
+        let ro = ro || matches!(kind, "NTFS" | "ISO 9660" | "APFS");
         let mut v = RemoteVolume { dev, kind, ro, index: index as u8, count: 1, pid: 0, ctl: 0, io_ack: 0, req_seq: 0, name: kind, label: String::new(),
-            serial: 0, read_only: ro, total: 0, free: 0, clock: (0, 0), restarts: 0, patience: REQUEST_MS };
+            serial: 0, read_only: ro, total: 0, free: 0, clock: (0, 0), restarts: 0, transfer_fenced: false, patience: REQUEST_MS };
         v.spawn(notes)?;
         Ok(v)
     }
@@ -126,6 +130,7 @@ impl<S: Sectors> RemoteVolume<S> {
         self.pid = pid;
         self.io_ack = 0;
         self.req_seq = 0;
+        self.patience = REQUEST_MS;
         // fsd names its control block, then mounts, reading through us.
         let t0 = now_ms();
         let mut ctl = 0;
@@ -138,21 +143,32 @@ impl<S: Sectors> RemoteVolume<S> {
             if ctl == 0 { proc::doze(); }
         }
         self.ctl = ctl;
-        let c = self.wait(|c| c.state != ipc::STATE_STARTING).ok_or(FsError::Io)?;
+        let c = self.wait(None, |c| c.state != ipc::STATE_STARTING).ok_or(FsError::Io)?;
         for l in proc::take_lines(pid) { notes.push(String::from(l.strip_prefix("fsd: note ").unwrap_or(&l))); }
         if c.state != ipc::STATE_MOUNTED {
             let why = String::from(ipc::text(&c.error));
             self.kill();
             return Err(match why.as_str() { "BadMagic" => FsError::BadMagic, "Corrupt" => FsError::Corrupt, "Unsupported" => FsError::Unsupported, _ => FsError::Io });
         }
-        self.count = c.vol_count.max(1);
         let n = ipc::text(&c.fs_name);
-        self.name = NAMES.iter().copied().find(|x| *x == n).unwrap_or(self.kind);
+        let Some(name) = NAMES.iter().copied().find(|x| *x == n) else { self.kill(); return Err(FsError::Corrupt); };
+        // A parser may refine FAT and ext variants, but cannot claim an unrelated
+        // filesystem (in particular a false FAT identity for boot-slot discovery).
+        let same_family = name == self.kind || (name.starts_with("FAT") && self.kind.starts_with("FAT")) ||
+            (name.starts_with("ext") && self.kind.starts_with("ext"));
+        let count = if self.kind == "APFS" { c.vol_count.min(16) } else { c.vol_count };
+        if !same_family || count == 0 || u32::from(self.index) >= count ||
+            (self.kind != "APFS" && count != 1) ||
+            (self.restarts != 0 && (name != self.name || c.serial != self.serial || count != self.count)) {
+            self.kill(); return Err(FsError::Corrupt);
+        }
+        self.count = count;
+        self.name = name;
         self.label = ipc::text(&c.label).chars().filter(|ch| !ch.is_control()).collect();
         self.serial = c.serial;
         self.read_only = self.ro || c.read_only != 0;
-        self.total = c.total;
-        self.free = c.free.min(c.total);
+        self.total = c.total.min(self.dev.sector_count().saturating_mul(vfs::SECTOR as u64));
+        self.free = c.free.min(self.total);
         crate::serial::write_line(&format!("[ ok ] vfs: {} volume served by fsd (pid {}, uid {}, console/memory/messages only)", self.name, pid, FS_UID));
         Ok(())
     }
@@ -163,42 +179,52 @@ impl<S: Sectors> RemoteVolume<S> {
     }
 
     /// (Not `put`: a volume has a method of that name.)
-    fn set(&self, off: usize, bytes: &[u8]) -> bool { proc::poke(self.pid, self.ctl.wrapping_add(off as u64), bytes) }
+    fn set(&self, off: usize, bytes: &[u8]) -> bool { proc::poke_at(self.pid, self.ctl, off as u64, bytes) }
     fn wake(&self) { proc::kernel_send(self.pid, &[ipc::MSG_WAKE]); }
 
     /// One sector transfer `fsd` asked for, checked against the partition.
-    fn serve_io(&mut self, c: &Ctl) {
+    fn serve_io(&mut self, c: &Ctl, op: Option<u32>) -> bool {
         let count = c.io_count;
-        let bytes = count.saturating_mul(vfs::SECTOR as u64);
-        let inside = c.io_lba.checked_add(count).is_some_and(|end| end <= self.dev.sector_count());
+        let allowed = !self.ro && op.is_none_or(ipc::may_write);
+        let inside = ipc::valid_sector_span(c.io_lba, count, self.dev.sector_count(), c.io_op == ipc::IO_DISCARD);
         let r = match c.io_op {
-            // A discard moves no data, so only its range is checked; a transfer is also held to the buffer size.
-            _ if c.io_op != ipc::IO_FLUSH && (!inside || (c.io_op != ipc::IO_DISCARD && bytes > ipc::IO_MAX as u64)) => Err(FsError::Io),
-            ipc::IO_READ => {
-                let mut buf = vec![0u8; bytes as usize];
-                self.dev.read_sectors(c.io_lba, &mut buf).and_then(|_| if proc::poke(self.pid, c.io_addr, &buf) { Ok(()) } else { Err(FsError::Io) })
+            ipc::IO_FLUSH if c.io_lba == 0 && count == 0 => self.dev.flush(),
+            ipc::IO_READ | ipc::IO_WRITE if !inside => Err(FsError::Io),
+            ipc::IO_WRITE if !allowed => Err(FsError::ReadOnly),
+            ipc::IO_READ | ipc::IO_WRITE => {
+                // The transfer length is nonzero and bounded before this multiplication.
+                let bytes = count as usize * vfs::SECTOR;
+                if proc::user_span(c.io_addr, 0, bytes as u64).is_none() { Err(FsError::Io) }
+                else {
+                    let mut buf = Vec::new();
+                    if buf.try_reserve_exact(bytes).is_err() { Err(FsError::NoMemory) }
+                    else {
+                        buf.resize(bytes, 0);
+                        if c.io_op == ipc::IO_READ {
+                            self.dev.read_sectors(c.io_lba, &mut buf).and_then(|_| if proc::poke(self.pid, c.io_addr, &buf) { Ok(()) } else { Err(FsError::Io) })
+                        } else if proc::peek(self.pid, c.io_addr, &mut buf) {
+                            self.dev.write_sectors(c.io_lba, &buf)
+                        } else { Err(FsError::Io) }
+                    }
+                }
             }
-            ipc::IO_WRITE if self.ro => Err(FsError::ReadOnly),
-            ipc::IO_WRITE => {
-                let mut buf = vec![0u8; bytes as usize];
-                if proc::peek(self.pid, c.io_addr, &mut buf) { self.dev.write_sectors(c.io_lba, &buf) } else { Err(FsError::Io) }
-            }
-            ipc::IO_FLUSH => self.dev.flush(),
-            ipc::IO_DISCARD if self.ro => Err(FsError::ReadOnly),
+            ipc::IO_DISCARD if !inside => Err(FsError::Io),
+            ipc::IO_DISCARD if !allowed || op != Some(ipc::OP_TRIM) => Err(FsError::Denied),
             ipc::IO_DISCARD => self.dev.discard_sectors(c.io_lba, count),
             _ => Err(FsError::Io),
         };
         TRANSFERS.fetch_add(1, Ordering::Relaxed);
-        self.set(offset_of!(Ctl, io_status), &r.map_or_else(ipc::err_code, |_| 0).to_le_bytes());
+        if !self.set(offset_of!(Ctl, io_status), &r.map_or_else(ipc::err_code, |_| 0).to_le_bytes()) { return false; }
         fence(Ordering::SeqCst);
+        if !self.set(offset_of!(Ctl, io_ack), &c.io_seq.to_le_bytes()) { return false; }
         self.io_ack = c.io_seq;
-        self.set(offset_of!(Ctl, io_ack), &self.io_ack.to_le_bytes());
         self.wake();
+        true
     }
 
     /// Serves `fsd`'s sector transfers until `done` holds for its control block. None if it ended, broke its
     /// block or went `STALL_MS` without doing anything (it is ended then).
-    fn wait(&mut self, mut done: impl FnMut(&Ctl) -> bool) -> Option<Ctl> {
+    fn wait(&mut self, op: Option<u32>, mut done: impl FnMut(&Ctl) -> bool) -> Option<Ctl> {
         let pid = self.pid;
         let mut last = now_ms();
         let (began, limit) = (last, request_sectors(self.dev.sector_count()));
@@ -207,20 +233,27 @@ impl<S: Sectors> RemoteVolume<S> {
         loop {
             let Some(c) = read_ctl(pid, self.ctl) else { self.kill(); return None };
             if c.io_seq != self.io_ack {
-                moved = moved.saturating_add(if c.io_op == ipc::IO_DISCARD { 1 } else { c.io_count.max(1) });
+                if c.io_seq != self.io_ack.wrapping_add(1) || op.is_some_and(|o| !ipc::may_io(o) ||
+                    (c.io_op == ipc::IO_WRITE && !ipc::may_write(o)) || (c.io_op == ipc::IO_DISCARD && o != ipc::OP_TRIM)) {
+                    self.kill();
+                    return None;
+                }
+                // A discard is charged for the entire range, not merely one command.
+                moved = moved.saturating_add(c.io_count.max(1));
                 if moved > limit || now_ms().saturating_sub(began) > self.patience {
                     crate::serial::write_line(&format!("[warn] vfs: fsd (pid {}) for {} kept transferring ({} sectors in {} s) for one request; ended", pid, self.name, moved, now_ms().saturating_sub(began) / 1000));
                     self.kill();
                     return None;
                 }
-                self.serve_io(&c); last = now_ms(); idle = 0; continue;
+                if !self.serve_io(&c, op) { self.kill(); return None; }
+                last = now_ms(); idle = 0; continue;
             }
             if done(&c) { return Some(c); }
             idle += 1;
             if idle % 64 == 0 {
                 proc::serve_memory_only(pid);
                 if !proc::alive(pid) { self.pid = 0; return None; }
-                if now_ms() - last > STALL_MS {
+                if now_ms().saturating_sub(last) > STALL_MS || now_ms().saturating_sub(began) > self.patience {
                     crate::serial::write_line(&format!("[warn] vfs: fsd (pid {}) for {} did not answer in {} s; ended", pid, self.name, STALL_MS / 1000));
                     self.kill();
                     return None;
@@ -234,6 +267,7 @@ impl<S: Sectors> RemoteVolume<S> {
     /// `fsd` for this volume, started again if the last one ended.
     fn alive(&mut self) -> vfs::Result<()> {
         if self.pid != 0 && proc::alive(self.pid) { return Ok(()); }
+        if self.transfer_fenced { return Err(FsError::Io); }
         self.pid = 0;
         if self.restarts >= RESTARTS { return Err(FsError::Io); }
         self.restarts += 1;
@@ -248,39 +282,53 @@ impl<S: Sectors> RemoteVolume<S> {
     fn ask(&mut self, op: u32, a: u64, payload: &[u8]) -> vfs::Result<Vec<u8>> {
         self.alive()?;
         if payload.len() > ipc::REQ_MAX { return Err(FsError::TooLarge); }
-        let first = self.once(op, a, payload)?;
-        let (mut data, total) = first;
-        if total > ipc::FILE_MAX as u64 * 2 { self.kill(); return Err(FsError::Io); }
+        let began = now_ms();
+        let (mut data, total) = self.once(op, a, payload)?;
+        let patience = self.patience;
         data.try_reserve_exact((total as usize).saturating_sub(data.len())).map_err(|_| FsError::NoMemory)?;
         while (data.len() as u64) < total {
-            let (more, _) = self.once(ipc::OP_MORE, data.len() as u64, &[])?;
-            if more.is_empty() { return Err(FsError::Io); }
+            if now_ms().saturating_sub(began) > patience { self.kill(); return Err(FsError::Io); }
+            let (more, got_total) = self.once(ipc::OP_MORE, data.len() as u64, &[])?;
+            if got_total != total || more.is_empty() || more.len() as u64 > total - data.len() as u64 {
+                self.kill(); return Err(FsError::Io);
+            }
             data.extend_from_slice(&more);
         }
-        data.truncate(total as usize);
         Ok(data)
     }
 
     fn once(&mut self, op: u32, a: u64, payload: &[u8]) -> vfs::Result<(Vec<u8>, u64)> {
+        if payload.len() > ipc::REQ_MAX { return Err(FsError::TooLarge); }
         let c = read_ctl(self.pid, self.ctl).ok_or_else(|| { self.kill(); FsError::Io })?;
         if !payload.is_empty() && !proc::poke(self.pid, c.req_addr, payload) { self.kill(); return Err(FsError::Io); }
-        self.set(offset_of!(Ctl, req_op), &op.to_le_bytes());
-        self.set(offset_of!(Ctl, req_len), &(payload.len() as u32).to_le_bytes());
-        self.set(offset_of!(Ctl, req_a), &a.to_le_bytes());
+        if !self.set(offset_of!(Ctl, req_op), &op.to_le_bytes()) ||
+            !self.set(offset_of!(Ctl, req_len), &(payload.len() as u32).to_le_bytes()) ||
+            !self.set(offset_of!(Ctl, req_a), &a.to_le_bytes()) {
+            self.kill(); return Err(FsError::Io);
+        }
         fence(Ordering::SeqCst);
-        self.req_seq = c.req_seq.wrapping_add(1);
-        let seq = self.req_seq;
-        self.set(offset_of!(Ctl, req_seq), &seq.to_le_bytes());
+        let seq = self.req_seq.wrapping_add(1);
+        if !self.set(offset_of!(Ctl, req_seq), &seq.to_le_bytes()) { self.kill(); return Err(FsError::Io); }
+        self.req_seq = seq;
         self.wake();
         self.patience = if op == ipc::OP_REPAIR { REPAIR_MS } else { REQUEST_MS };
-        let c = self.wait(|c| c.resp_seq == seq).ok_or(FsError::Io)?;
-        self.total = c.total;
-        self.free = c.free.min(c.total);
+        let c = self.wait(Some(op), |c| c.resp_seq == seq).ok_or(FsError::Io)?;
+        self.total = c.total.min(self.dev.sector_count().saturating_mul(vfs::SECTOR as u64));
+        self.free = c.free.min(self.total);
         // A repair can make a volume writable, and a failed write read-only.
         self.read_only = self.ro || c.read_only != 0;
-        if c.resp_status != 0 { return Err(ipc::code_err(c.resp_status)); }
-        let n = (c.resp_len as usize).min(ipc::RESP_MAX);
-        let mut data = vec![0u8; n];
+        if c.resp_status != 0 {
+            if c.resp_len != 0 || c.resp_total != 0 { self.kill(); return Err(FsError::Io); }
+            return Err(ipc::code_err(c.resp_status));
+        }
+        let offset = if op == ipc::OP_MORE { a } else { 0 };
+        if !ipc::valid_response(c.resp_total, offset, c.resp_len, ipc::response_max(op)) {
+            self.kill(); return Err(FsError::Io);
+        }
+        let n = c.resp_len as usize;
+        let mut data = Vec::new();
+        data.try_reserve_exact(n).map_err(|_| FsError::NoMemory)?;
+        data.resize(n, 0);
         if n > 0 && !proc::peek(self.pid, c.resp_addr, &mut data) { self.kill(); return Err(FsError::Io); }
         Ok((data, c.resp_total))
     }
@@ -296,7 +344,11 @@ impl<S: Sectors> RemoteVolume<S> {
 
     fn entry(b: &[u8], at: &mut usize) -> Option<Entry> {
         let (name, dir, size, mtime) = ipc::take_entry(b, at)?;
-        let name: String = String::from_utf8_lossy(name).chars().filter(|ch| !ch.is_control() && *ch != '/').collect();
+        let name = core::str::from_utf8(name).ok()?;
+        let mut text = String::new();
+        text.try_reserve_exact(name.len()).ok()?;
+        text.push_str(name);
+        let name = text;
         Some(Entry { name, dir, size, mtime })
     }
 
@@ -310,6 +362,10 @@ impl<S: Sectors> Drop for RemoteVolume<S> {
 }
 
 impl<S: Sectors> Volume for RemoteVolume<S> {
+    fn move_backend_epoch(&self) -> Option<u64> {
+        (self.pid != 0 && proc::alive(self.pid)).then_some(self.restarts as u64)
+    }
+    fn transfer_fence(&mut self, on: bool) { self.transfer_fenced = on; }
     fn fs_name(&self) -> &'static str { self.name }
     fn label(&self) -> String { self.label.clone() }
     fn serial(&self) -> u32 { self.serial }
@@ -320,12 +376,21 @@ impl<S: Sectors> Volume for RemoteVolume<S> {
         let b = self.ask(ipc::OP_LIST, 0, path.as_bytes())?;
         let mut at = 0;
         let mut out = Vec::new();
-        while let Some(e) = Self::entry(&b, &mut at) { if !e.name.is_empty() { out.push(e); } }
+        while at < b.len() {
+            let e = Self::entry(&b, &mut at).ok_or(FsError::Corrupt)?;
+            if !vfs::valid_leaf_name(&e.name) { return Err(FsError::Corrupt); }
+            if out.len() >= vfs::DIR_ENTRIES_MAX { return Err(FsError::TooLarge); }
+            out.try_reserve(1).map_err(|_| FsError::NoMemory)?;
+            out.push(e);
+        }
         Ok(out)
     }
     fn stat(&mut self, path: &str) -> vfs::Result<Entry> {
         let b = self.ask(ipc::OP_STAT, 0, path.as_bytes())?;
-        Self::entry(&b, &mut 0).ok_or(FsError::Io)
+        let mut at = 0;
+        let e = Self::entry(&b, &mut at).ok_or(FsError::Corrupt)?;
+        if at != b.len() { return Err(FsError::Corrupt); }
+        Ok(e)
     }
     fn read(&mut self, path: &str) -> vfs::Result<Vec<u8>> { self.ask(ipc::OP_READ, 0, path.as_bytes()) }
     fn write(&mut self, path: &str, data: &[u8], append: bool) -> vfs::Result<()> {
@@ -338,6 +403,7 @@ impl<S: Sectors> Volume for RemoteVolume<S> {
     }
     fn hold(&mut self, path: &str) -> vfs::Result<(u32, u64)> {
         let b = self.ask(ipc::OP_HOLD, 0, path.as_bytes())?;
+        if b.len() != 12 { return Err(FsError::Corrupt); }
         let size = b.get(4..).and_then(|b| b.first_chunk()).map(|b| u64::from_le_bytes(*b)).ok_or(FsError::Io)?;
         Ok((self.number(&b)?, size))
     }
@@ -349,8 +415,10 @@ impl<S: Sectors> Volume for RemoteVolume<S> {
             let mut what = [0u8; 8];
             what[..4].copy_from_slice(&self.known(id).ok_or(FsError::NotFound)?.to_le_bytes());
             what[4..].copy_from_slice(&(n as u32).to_le_bytes());
-            let (part, _) = self.once(ipc::OP_PART, off.saturating_add(out.len() as u64), &what)?;
-            out.extend_from_slice(&part[..part.len().min(n)]);
+            let at = off.checked_add(out.len() as u64).ok_or(FsError::TooLarge)?;
+            let (part, _) = self.once(ipc::OP_PART, at, &what)?;
+            if part.len() > n { self.kill(); return Err(FsError::Corrupt); }
+            out.extend_from_slice(&part);
             if part.len() < n { break; }
         }
         Ok(out)
@@ -359,6 +427,7 @@ impl<S: Sectors> Volume for RemoteVolume<S> {
     fn begin(&mut self, path: &str, size: u64) -> vfs::Result<u32> {
         if self.read_only { return Err(FsError::ReadOnly); }
         let b = self.ask(ipc::OP_BEGIN, size, path.as_bytes())?;
+        if b.len() != 4 { return Err(FsError::Corrupt); }
         self.number(&b)
     }
     fn put(&mut self, id: u32, data: &[u8]) -> vfs::Result<()> {
@@ -388,6 +457,7 @@ impl<S: Sectors> Volume for RemoteVolume<S> {
     fn trim(&mut self) -> vfs::Result<(u64, u64)> {
         if self.read_only { return Err(FsError::ReadOnly); }
         let b = self.ask(ipc::OP_TRIM, 0, &[])?;
+        if b.len() != 16 { return Err(FsError::Corrupt); }
         let n = |i: usize| b.get(i..i + 8).and_then(|x| x.try_into().ok()).map(u64::from_le_bytes).ok_or(FsError::Io);
         Ok((n(0)?, n(8)?))
     }

@@ -82,6 +82,11 @@ pub trait Host {
     /// Network printing (the print service, `printd`): hands it a job for the printer at `uri`; answers the job
     /// number.
     fn print_net(&mut self, _uri: &str, _job: &str, _user: &str, _format: &str, _pin: &str, _how: &str, _doc: Document) -> Result<u32, String> { Err(String::from("no print service on this host")) }
+    /// The same for the account `uid`, who alone (and administrators) sees the job in the queue. A host whose queue knows no
+    /// owners has only `print_net`.
+    fn print_net_for(&mut self, _uid: u32, uri: &str, job: &str, user: &str, format: &str, pin: &str, how: &str, doc: Document) -> Result<u32, String> {
+        self.print_net(uri, job, user, format, pin, how, doc)
+    }
     /// Asks the printer at `uri` what it is (the answer shows in `print_queue`).
     fn print_check(&mut self, _uri: &str, _pin: &str) -> Result<(), String> { Err(String::from("no print service on this host")) }
     /// Looks for printers on the network (what it finds shows in `print_queue`).
@@ -90,8 +95,12 @@ pub trait Host {
     fn print_cancel(&mut self, _job: u32) -> Result<(), String> { Err(String::from("no print service on this host")) }
     /// The print service's jobs and the printers it heard from.
     fn print_queue(&mut self) -> Vec<String> { Vec::new() }
-    /// Starts recording `secs` seconds from the microphone into `path` (already created, empty, by the caller's
-    /// rights); the host writes the WAV file as `caller` when the time is up.
+    /// An ordinary caller may see only their own job rows; hosts lacking trusted ownership hide all job rows.
+    fn print_queue_for(&mut self, _uid: u32, admin: bool) -> Vec<String> {
+        self.print_queue().into_iter().filter(|l| admin || !l.starts_with("  job ")).collect()
+    }
+    /// Starts recording `secs` seconds from the microphone into `path` (checked for write access, and created if
+    /// missing, by the caller's rights). The host writes the WAV file as `caller` when the time is up.
     fn record(&mut self, _caller: &Cred, _path: &str, _secs: u32) -> Result<String, String> { Err(String::from("no microphone on this host")) }
     /// `display`: the screen, the boot-time setting and the modes the firmware offers.
     fn display_status(&mut self) -> Vec<String> { alloc::vec![String::from("no display information on this host")] }
@@ -550,19 +559,28 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     /// clock, the uptime in ms, the pid, then the text (control characters dropped, at most `APPLOG_LINE_MAX`).
     /// Beyond `APPLOG_FILE_MAX` the log moves to `<app>.log.1`, replacing the older one.
     pub fn applog_append(&mut self, app: &str, pid: u32, text: &str) -> Result<(), String> {
+        self.applog_append_checked(app, pid, text, &mut |_| Ok(()))
+    }
+
+    /// Adds an app-log line subject to the caller's mutation guard. Check
+    /// the generated destination before creating anything, and the rotated
+    /// path before replacing it (including recovery from a corrupt tail).
+    pub fn applog_append_checked(&mut self, app: &str, pid: u32, text: &str, check: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<(), String> {
         let app = Self::applog_name(app).ok_or_else(|| String::from("that program name cannot name a log"))?;
         let text: String = text.chars().filter(|ch| !ch.is_control()).take(Self::APPLOG_LINE_MAX).collect();
         if text.trim().is_empty() { return Err(String::from("nothing to log")); }
         let c = self.cred();
+        let path = self.applog_path(&app);
+        check(&path)?;
         let lib = format!("{}/Library", self.me.home.trim_end_matches('/'));
         let dir = format!("{}/Logs", lib);
         for d in [&lib, &dir] {
             if !self.fs.exists(&c, d) { self.fs.make_dir(&c, d).map_err(|e| String::from(e.as_str()))?; }
         }
-        let path = self.applog_path(&app);
-        let aside = |fs: &mut vfs::Vfs<D>| {
+        let mut aside = |fs: &mut vfs::Vfs<D>| {
             let old = format!("{}.1", path);
-            if fs.exists(&c, &old) { let _ = fs.remove(&c, &old); }
+            check(&old)?;
+            if fs.exists(&c, &old) { fs.remove(&c, &old).map_err(|e| String::from(e.as_str()))?; }
             fs.rename(&c, &path, &old).map_err(|e| String::from(e.as_str()))
         };
         if self.fs.stat(&c, &path).map_or(0, |s| s.size) >= Self::APPLOG_FILE_MAX as u64 { aside(&mut self.fs)?; }
@@ -597,7 +615,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             ["status"] => {
                 out.extend(self.host.printer_status());
                 // What each printer can do is in `print printers`, in words.
-                out.extend(self.host.print_queue().into_iter().filter(|l| !l.starts_with("  can ")));
+                out.extend(self.host.print_queue_for(c.uid, c.admin).into_iter().filter(|l| !l.starts_with("  can ")));
             }
             ["printers"] => {
                 out.push(format!("{}Printers", style::HEAD));
@@ -734,8 +752,8 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                         let len = data.len();
                         if len == 0 { out.push(err(name, "the file is empty")); return; }
                         let job = p.rsplit('/').next().unwrap_or("document");
-                        let user = self.me.name.clone();
-                        match self.host.print_net(&u, job, &user, printers::format_of(job), &pin, &how.text(), data) {
+                        let user = self.accounts.iter().find(|a| a.uid == c.uid).map(|a| a.name.clone()).unwrap_or_else(|| format!("uid-{}", c.uid));
+                        match self.host.print_net_for(c.uid, &u, job, &user, printers::format_of(job), &pin, &how.text(), data) {
                             Ok(no) => {
                                 self.audit(None, &format!("printed {} ({} bytes) on {} as job {}", p, len, pn, no));
                                 out.push(format!("{}{}: job {} for '{}' ({} bytes, {}); see print status", style::OK, self.pretty(&p), no, pn, len, printers::format_of(job)));
@@ -2084,12 +2102,21 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let secs = match a.get(1).map(|s| s.parse::<u32>()) { None => 5, Some(Ok(n)) if (1..=60).contains(&n) => n, _ => { out.push(err(name, "seconds are 1 to 60")); return; } };
                 let p = self.abs(a[0]);
                 if !p.ends_with(".wav") { out.push(err(name, "the file name must end in .wav")); return; }
+                if apppkg::system_integrity(&p) { out.push(err(name, "/System is sealed by System Integrity")); return; }
                 if !self.mac_allows(&c, &p, true) { out.push(err(name, "above your clearance")); return; }
-                // The file is made now, with the caller's rights, so a refusal comes at once and not after recording.
-                if let Err(e) = self.fs.write_file(&c, &p, b"", false) { out.push(err(name, e.as_str())); return; }
+                // Existing recordings must survive failure to start the
+                // microphone. Only a newly created placeholder is ours to
+                // remove if admission fails in this serialized call.
+                let created = match self.fs.prepare_file_write(&c, &p) { Ok(created) => created, Err(e) => { out.push(err(name, e.as_str())); return; } };
                 match self.host.record(&c, &p, secs) {
                     Ok(m) => { self.index_dirty = true; self.audit(None, &format!("microphone recording started into {} ({} s)", p, secs)); out.push(format!("{}{}", style::OK, m)); }
-                    Err(e) => { let _ = self.fs.remove(&c, &p); out.push(err(name, &e)); }
+                    Err(e) => {
+                        let cleanup = if created { self.fs.remove(&c, &p) } else { Ok(()) };
+                        match cleanup {
+                            Ok(()) => out.push(err(name, &e)),
+                            Err(cleanup) => out.push(err(name, format!("{}; the new empty file could not be removed: {}", e, cleanup.as_str()))),
+                        }
+                    }
                 }
             }
             DISPLAY => match a {
@@ -2249,7 +2276,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     Err(FsError::Unsupported) => out.push(format!("{}{}: this format has a check but no repair", style::DIM, what)),
                     Err(e) => out.push(err(name, &format!("{}: {}", what, e.as_str()))),
                 };
-                let mut res = self.fs.root.repair(&c);
+                let mut res = self.fs.repair_root(&c);
                 // What was done names other people's files: all of it is kept where only the administrator reads it.
                 if let Ok(lines) = &mut res {
                     let when = format!("{}  check repair", self.host.clock_text());
@@ -2268,10 +2295,14 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 report(out, String::from("/"), res);
                 if full { out.push(format!("  all of it is in {}", mended::LOG)); }
                 if restart { out.push(String::from("  files of the system are among them: restart the computer, which writes those anew")); }
-                for m in self.fs.mounts.iter_mut() {
+                for i in 0..self.fs.mounts.len() {
                     // One that is only read because it is damaged is what this is for.
-                    let (read, what) = (m.read_only(), format!("{} ({})", m.point(), m.vol.fs_name()));
-                    let res = if m.ro { continue } else { m.vol.repair() };
+                    let (read, what, mount) = {
+                        let m = &self.fs.mounts[i];
+                        if m.ro { continue; }
+                        (m.read_only(), format!("{} ({})", m.point(), m.vol.fs_name()), m.name.clone())
+                    };
+                    let res = self.fs.repair_mount(&c, &mount);
                     if read && matches!(res, Err(FsError::ReadOnly | FsError::Unsupported)) { continue; }
                     report(out, what, res);
                 }
@@ -2568,3 +2599,9 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
 
 #[cfg(test)]
 mod tests;
+
+// The updater IPC ABI is also compiled by the kernel and userland; run its pure validators on the host.
+#[cfg(test)]
+#[path = "../../abi/updateipc.rs"]
+#[allow(dead_code)]
+mod updateipc_validation_tests;

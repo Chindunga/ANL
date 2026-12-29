@@ -101,6 +101,7 @@ impl<S: Sectors> Ext<S> {
 
     /// Repairs what [`Ext::verify`] finds. Returns what was changed (empty: nothing needed it).
     pub fn mend_all(&mut self) -> Result<Vec<String>> {
+        if self.parts.busy() { return Err(FsError::Busy); }
         if self.want_ro { return Err(FsError::ReadOnly); }
         if !self.known() || self.incompat & I_EXTENTS == 0 { return Err(FsError::Unsupported); }
         if self.ro && self.hurt.is_empty() { return Err(FsError::ReadOnly); }

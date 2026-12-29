@@ -211,12 +211,14 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     if is_shell && con.fresh_cwd { con.fresh_cwd = false; con.s.cwd = con.s.me.home.clone(); }
     else if !cwd.is_empty() { con.s.cwd = cwd; }
     let mut deny = None;
+    let unlocking = id == sysabi::CALL_FLOCK && args.get(1) == Some(&"un");
     // Path limits (unveil, or an app's sandbox) come first: what lies outside them is not offered for a prompt.
     if deny.is_none() {
         if let Some(v) = proc::veil_of(req.pid) {
             let resolve = |p: &str| con.s.abs(p);
             let ok = match id {
                 sysabi::CALL_UNWATCH | sysabi::CALL_FREAD | sysabi::CALL_CLOSE => true,
+                sysabi::CALL_FLOCK if unlocking => true,
                 sysabi::CALL_FLOCK | sysabi::CALL_WATCH => v.allows(&resolve(args.first().copied().unwrap_or(".")), apppkg::VEIL_READ),
                 sysabi::CALL_OPEN | sysabi::CALL_LIST | sysabi::CALL_STAT => v.allows_call(checked_as(id, &args), &args[..args.len().min(1)], &resolve),
                 _ => v.allows_call(id, &args, &resolve),
@@ -263,6 +265,7 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         // Locks and watches need what reading the file needs; ending a watch needs nothing.
         let verdict = match id {
             sysabi::CALL_UNWATCH | sysabi::CALL_FREAD | sysabi::CALL_CLOSE => apppkg::Verdict::Allow,
+            sysabi::CALL_FLOCK if unlocking => apppkg::Verdict::Allow,
             sysabi::CALL_FLOCK | sysabi::CALL_WATCH => apppkg::check(&caller, aush::calls::READ, &args[..args.len().min(1)], &resolve),
             sysabi::CALL_OPEN | sysabi::CALL_LIST | sysabi::CALL_STAT => apppkg::check(&caller, checked_as(id, &args), &args[..args.len().min(1)], &resolve),
             _ => apppkg::check(&caller, id, &args, &resolve),
@@ -275,7 +278,7 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             serial::write_line(&format!("[ ok ] app {} pid {}: reads {} (dropped on its window, once)", app, req.pid, con.s.abs(args[0])));
             apppkg::Verdict::Allow
         } else { verdict };
-        if verdict == apppkg::Verdict::Allow && !app.is_empty() {
+        if verdict == apppkg::Verdict::Allow && !app.is_empty() && !unlocking {
             // A program's own data folders are made on first use, as the user (the folders above them included).
             let paths: Vec<String> = args.iter().map(|a| con.s.abs(a)).collect();
             for top in [apppkg::support_dir(&home, &app), apppkg::prefs_dir(&home, &app)] {
@@ -324,15 +327,58 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     if deny.is_none() {
         use aush::calls as k;
         let targets: &[&str] = match id {
-            k::PUT | k::ADD | k::DROP | k::NEW | k::SHARE | k::SEAL | k::TAG | k::ALLOW | k::SHRED => &args[..args.len().min(1)],
+            k::PUT | k::ADD | k::DROP | k::NEW | k::SHARE | k::SEAL | k::ALLOW | k::SHRED => &args[..args.len().min(1)],
+            k::OWNER | k::LABEL if args.len() >= 2 => &args[..1],
+            k::TAG if args.len() >= 3 => &args[..1],
             sysabi::CALL_OPEN if open_as(&args) == k::PUT => &args[..args.len().min(1)],
             k::MOVE => &args[..args.len().min(2)],
             k::DUP => args.get(1..2).unwrap_or(&[]),
             _ => &[],
         };
-        for a in targets {
+        // These administrative operations can change many inodes or
+        // metadata across a volume, not just a named file.
+        if con.s.me.admin && ((id == k::CHECK && args.first() == Some(&"repair"))
+            || (id == k::DISK && args.first() == Some(&"upgrade"))) {
+            if let Some(holder) = con.locks.write_tree_blocked("/", req.pid) {
+                deny = Some(format!("a file is locked by process {}", holder));
+            }
+        }
+        // Salvage changes one native file; restore can create and modify
+        // an entire native tree, even during the synchronous first slice.
+        if id == k::CHECK && args.first() == Some(&"salvage") {
+            if let Some(p) = args.get(1).map(|p| con.s.abs(p)) {
+                if let Some(holder) = con.locks.write_blocked(&p, req.pid) { deny = Some(format!("{} is locked by process {}", p, holder)); }
+            }
+        }
+        if id == k::BACKUP {
+            if let Some(p) = con.s.restore_lock_scope(&args) {
+                if let Some(holder) = con.locks.write_tree_blocked(&p, req.pid) { deny = Some(format!("{} is locked by process {}", p, holder)); }
+            }
+        }
+        for (i, a) in targets.iter().enumerate() {
             let p = con.s.abs(a);
-            if let Some(holder) = con.locks.write_blocked(&p, req.pid) { deny = Some(format!("{} is locked by process {}", p, holder)); }
+            // The first slice runs synchronously, and a same-volume move may
+            // rename a whole tree immediately. Check the named path and the
+            // subtree at the effective destination if it is inside a folder.
+            let mut holder = con.locks.write_blocked(&p, req.pid);
+            if holder.is_none() && matches!(id, k::MOVE | k::DUP | k::DROP | k::OWNER | k::LABEL | k::SHARE | k::SEAL | k::ALLOW) {
+                let mut tree = p.clone();
+                let destination = id == k::DUP || (id == k::MOVE && i == 1);
+                let c = con.s.cred();
+                if destination && con.s.fs.stat(&c, &p).is_ok_and(|st| st.kind == aurafs::NodeKind::Dir) {
+                    tree = aurafs::normalize(&p, &aurafs::split(&con.s.abs(args[0])).1);
+                }
+                holder = con.locks.write_tree_blocked(&tree, req.pid);
+            }
+            if let Some(holder) = holder { deny = Some(format!("{} is locked by process {}", p, holder)); }
+        }
+        if deny.is_none() && id == k::RECORD {
+            if let Some(p) = args.first().map(|p| con.s.abs(p)) {
+                deny = recording_blocked(con, &p);
+            }
+        }
+        if deny.is_none() && id == k::BACKUP && con.s.cred().admin {
+            deny = con.s.backup_write_blocked(&args, &mut |p| con.locks.write_blocked(p, req.pid).map(|h| format!("{} is locked by process {}", p, h)));
         }
     }
     // A program's own log (`applog <text>`): the kernel names the log after the calling app, so an app cannot
@@ -340,7 +386,12 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     if deny.is_none() && id == aush::calls::APPLOG && !args.is_empty() && !matches!(args[0], "show" | "list") {
         let app = proc::app_of(req.pid).map(|a| a.0).unwrap_or_default();
         let words = if args[0] == "line" { &args[1..] } else { &args[..] };
-        let done = if is_shell { Ok(()) } else { con.s.log_flow(&con.files, req.pid, &app) }.and_then(|_| con.s.applog_append(&app, req.pid, &words.join(" ")));
+        let done = if is_shell { Ok(()) } else { con.s.log_flow(&con.files, req.pid, &app) }.and_then(|_| {
+            let locks = &con.locks;
+            con.s.applog_append_checked(&app, req.pid, &words.join(" "), &mut |p| {
+                locks.write_tree_blocked(p, req.pid).map_or(Ok(()), |h| Err(format!("{} is locked by process {}", p, h)))
+            })
+        });
         let line = match done {
             Ok(()) if is_shell => String::from("applog: logged"),
             Ok(()) => String::from("ok"),
@@ -482,16 +533,24 @@ pub(crate) fn file_service(con: &mut Console, req: &proc::CallReq, id: u8, args:
             let path = con.s.abs(path);
             if *mode == "un" { return if con.locks.unlock(&path, req.pid) { ok } else { fail(Errno::Inval, "not locked by this process") }; }
             let exclusive = match *mode { "ex" => true, "sh" => false, _ => return fail(Errno::Inval, "mode is sh, ex or un") };
+            if !proc::ids_of(req.pid).is_some_and(|(_, uid, _)| uid == req.uid)
+                || con.s.label_of(&path) > con.s.clearance(&cred) { return fail(Errno::Acces, "access denied"); }
             if let Err(e) = con.s.fs.stat(&cred, &path) { return fs_fail(e); }
             // A process that ended let go of its locks, even before the next housekeeping pass.
             for pid in con.locks.pids() { if !proc::alive(pid) { con.locks.release(pid); } }
             con.locks.drop_waiters(&proc::still_wanted);
             let Some(timeout) = args.get(2).map_or(Some(0), |t| t.parse::<i64>().ok()) else { return fail(Errno::Inval, "timeout is a number of ms") };
-            match con.locks.try_lock(&path, req.pid, exclusive) {
+            // Both lock admission directions run on the BSP: an exclusive
+            // holder cannot coexist with a live writable mapping or pending
+            // writeback, including a mapping owned by the same process.
+            let fs = &con.s.fs;
+            match con.locks.try_lock_checked(&path, req.pid, exclusive, &mut |p| fs.writable_mapping_lock_domain(p)) {
                 Ok(()) => ok,
                 Err(fslock::Refused::Limit) => fail(Errno::Again, "too many locks"),
+                Err(fslock::Refused::TimedOut) => fail(Errno::Again, "the lock request timed out"),
                 Err(fslock::Refused::Busy(p)) if timeout == 0 => fail(Errno::Again, &format!("held by process {}", p)),
-                Err(fslock::Refused::Busy(_)) => {
+                Err(fslock::Refused::Mapped) if timeout == 0 => fail(Errno::Again, "a writable mapping or pending writeback is active"),
+                Err(fslock::Refused::Busy(_) | fslock::Refused::Mapped) => {
                     let now = arch::idt::TICKS.load(Ordering::Relaxed) * 10;
                     let deadline = if timeout < 0 { u64::MAX } else { now.saturating_add(timeout as u64) };
                     con.locks.wait(fslock::Waiter { req: req.clone(), path, pid: req.pid, exclusive, deadline });
@@ -503,11 +562,13 @@ pub(crate) fn file_service(con: &mut Console, req: &proc::CallReq, id: u8, args:
         sysabi::CALL_WATCH => {
             let (Some(path), Some(h)) = (args.first(), args.get(1).and_then(|h| h.parse::<u32>().ok())) else { return fail(Errno::Inval, "usage: path handle [r]") };
             let path = con.s.abs(path);
+            if cred.uid != req.uid || !proc::ids_of(req.pid).is_some_and(|(_, uid, _)| uid == req.uid)
+                || con.s.fs.watch_label_at(&path) > con.s.clearance(&cred) { return fail(Errno::Acces, "access denied"); }
             if let Err(e) = con.s.fs.stat(&cred, &path) { return fs_fail(e); }
             let Some(group) = proc::group_of(req.pid) else { return fail(Errno::Srch, "no such process") };
             if !chan::is_message(group, h) { return fail(Errno::BadF, "not a message channel end of this process"); }
             let recursive = args.get(2).is_some_and(|f| f.contains('r'));
-            let w = fslock::Watch { pid: req.pid, group, handle: h, uid: cred.uid, admin: cred.admin, path, recursive, overflow: false };
+            let w = fslock::Watch { pid: req.pid, group, handle: h, uid: cred.uid, path, recursive, overflow: false };
             if con.watches.add(w).is_err() { return fail(Errno::Again, "too many watches"); }
             con.s.fs.track_changes(true);
             ok
@@ -524,8 +585,16 @@ pub(crate) fn file_service(con: &mut Console, req: &proc::CallReq, id: u8, args:
 
 /// Whether a program that waited for a lock on `path` may still read the file, as when it asked.
 fn lock_allowed(s: &mut Sess, once: &[(u32, u16)], req: &proc::CallReq, path: &str) -> bool {
+    // Async callers can narrow their veil or change effective uid while the
+    // request waits. Recheck both, then current account DAC and MAC before
+    // granting a lock on a pathname whose permissions may also have changed.
+    if !proc::ids_of(req.pid).is_some_and(|(_, uid, _)| uid == req.uid) { return false; }
+    if proc::veil_of(req.pid).is_some_and(|v| !v.allows(path, apppkg::VEIL_READ)) { return false; }
+    let Some(account) = s.accounts.iter().find(|a| a.uid == req.uid) else { return false };
+    let cred = Cred { uid: account.uid, admin: account.admin };
+    let home = account.home.clone();
+    if s.label_of(path) > s.clearance(&cred) || s.fs.stat(&cred, path).is_err() { return false; }
     let (app, declared) = proc::app_of(req.pid).unwrap_or_default();
-    let Some(home) = s.accounts.iter().find(|a| a.uid == req.uid).map(|a| a.home.clone()) else { return false };
     let (mut effective, blocked) = s.app_access(req.uid, &app, declared);
     for (p, m) in once { if *p == req.pid { effective = effective.or(apppkg::Perms(*m)); } }
     let caller = apppkg::Caller { app: &app, home: &home, declared: apppkg::Perms(declared), effective, blocked };
@@ -553,7 +622,16 @@ impl Console {
         let s = &mut self.s;
         self.job_waits.retain(|w| { let wanted = proc::alive(w.req.pid) && proc::still_wanted(&w.req); if !wanted { s.job_stop(w.job); } wanted });
         if s.jobs_running() == 0 { return; }
-        for d in s.jobs_pass() {
+        let (locks, waits) = (&self.locks, &self.job_waits);
+        // pid 0 owns no user file locks: if a caller vanished, even its
+        // cancellation cleanup must respect any retained destination locks.
+        let done = s.jobs_pass_checked(&mut |job, path| {
+            let pid = waits.iter().find(|w| w.job == job).map_or(0, |w| w.req.pid);
+            // A whole-volume maintenance job denotes its scope by "/".
+            let holder = if path == "/" { locks.write_tree_blocked(path, pid) } else { locks.write_blocked(path, pid) };
+            holder.map(|p| format!("{} is locked by process {}; inspect any retained copies", path, p))
+        });
+        for d in done {
             match self.job_waits.iter().position(|w| w.job == d.job) {
                 Some(i) => { let w = self.job_waits.remove(i); if proc::begin(&w.req) { self.answer_from(&w.req, Some(&w.cwd), &d.lines); } }
                 None => for l in &d.lines { klog!("[{}] {}", if l.starts_with(aurora_gfx::provider::style::ERR) { "warn" } else { " ok " }, aurora_gfx::provider::style::strip(l)); },
@@ -593,17 +671,24 @@ impl Console {
         self.net_waits_step(now_ms);
         self.locks.drop_waiters(&proc::still_wanted);
         let (s, once, mut lost) = (&mut self.s, &self.once, Vec::new());
-        let (granted, expired) = self.locks.service(now_ms, &mut |r, path| {
-            if !proc::begin(r) { return false; }
-            // Its permission was checked when it asked; it may have been taken away while it waited.
-            let ok = lock_allowed(s, once, r, path);
-            if !ok { lost.push(r.clone()); }
-            ok
-        });
+        // The two callbacks are called serially by service_checked. A
+        // mapping conflict keeps a request queued without beginning it.
+        let (granted, expired) = {
+            let s = core::cell::RefCell::new(s);
+            self.locks.service_checked(now_ms,
+                &mut |path| s.borrow().fs.writable_mapping_lock_domain(path),
+                &mut |r, path| {
+                    if !proc::begin(r) { return false; }
+                    // Recheck permission just before granting a waiting request.
+                    let ok = lock_allowed(&mut **s.borrow_mut(), once, r, path);
+                    if !ok { lost.push(r.clone()); }
+                    ok
+                })
+        };
         for r in granted { self.answer_later(&r, "ok"); }
         for r in lost { self.answer_later(&r, &format!("{}{} the permission to read this file was taken away", aurora_gfx::provider::style::ERR, proc::sysabi::Errno::Acces as i32)); }
         for (r, e) in expired {
-            let why = match e { fslock::Refused::Busy(p) => format!("still held by process {} when the timeout passed", p), fslock::Refused::Limit => String::from("too many locks") };
+            let why = match e { fslock::Refused::Busy(p) => format!("still held by process {} when the timeout passed", p), fslock::Refused::Limit => String::from("too many locks"), fslock::Refused::TimedOut => String::from("the lock request timed out"), fslock::Refused::Mapped => String::from("a writable mapping or pending writeback was still active when the timeout passed") };
             self.answer_later(&r, &format!("{}{} {}", aurora_gfx::provider::style::ERR, proc::sysabi::Errno::Again as i32, why));
         }
         self.tell_changes();
@@ -621,29 +706,62 @@ impl Console {
         if self.shown.waits && (lost || changes.iter().any(|c| self.shown.shows(&c.path, !matches!(c.kind, aurafs::ChangeKind::Modify | aurafs::ChangeKind::Attrib)))) {
             (self.shown.waits, self.shown.changed) = (false, true);
         }
-        let mut dead: Vec<(u32, u32)> = Vec::new();
+        let mut dead: Vec<(u32, u32, Option<String>)> = Vec::new();
         for w in &mut self.watches.list {
-            if w.overflow {
+            // Revalidate before any delivery, but do not walk the file
+            // system on every housekeeping tick when nothing is queued.
+            if changes.is_empty() && !w.overflow { continue; }
+            // A watch belongs to its registration uid and group, but never
+            // retains the old admin bit, clearance, permission or path veil.
+            let (pid, registered_uid, group) = (w.pid, w.uid, w.group);
+            let owner_live = || proc::ids_of(pid).is_some_and(|(_, uid, _)| uid == registered_uid)
+                && proc::group_of(pid) == Some(group);
+            if !owner_live() { dead.push((w.pid, w.handle, None)); continue; }
+            let Some(account) = self.s.accounts.iter().find(|a| a.uid == w.uid) else {
+                dead.push((w.pid, w.handle, None)); continue;
+            };
+            let cred = Cred { uid: account.uid, admin: account.admin };
+            let clear = self.s.clearance(&cred);
+            let home = account.home.clone();
+            let (app, declared) = proc::app_of(w.pid).unwrap_or_default();
+            let (mut effective, blocked) = self.s.app_access(w.uid, &app, declared);
+            for (pid, m) in &self.once { if *pid == w.pid { effective = effective.or(apppkg::Perms(*m)); } }
+            let caller = apppkg::Caller { app: &app, home: &home, declared: apppkg::Perms(declared), effective, blocked };
+            let shell = w.pid == self.shell || self.parked_shells.iter().any(|p| p.1 == w.pid);
+            let veil = proc::veil_of(w.pid);
+            let permits = |path: &str| {
+                !veil.as_ref().is_some_and(|v| !v.allows(path, apppkg::VEIL_READ))
+                    && (shell || apppkg::check(&caller, aush::calls::READ, &[path], &|p| String::from(p)) == apppkg::Verdict::Allow)
+            };
+            if !permits(&w.path) || self.s.fs.watch_label_at(&w.path) > clear
+                || !self.s.fs.watch_readable(&cred, &w.path, true) {
+                dead.push((w.pid, w.handle, Some(w.path.clone())));
+                continue;
+            }
+            let live_path = self.s.fs.watch_readable(&cred, &w.path, false);
+            if w.overflow && live_path {
+                if !owner_live() { dead.push((w.pid, w.handle, None)); continue; }
                 match proc::notify(w.group, w.handle, &fslock::event(sysabi::FSW_OVERFLOW, 0, &w.path)) {
                     Ok(true) => w.overflow = false,
                     Ok(false) => continue,
-                    Err(_) => { dead.push((w.pid, w.handle)); continue; }
+                    Err(_) => { dead.push((w.pid, w.handle, None)); continue; }
                 }
             }
-            let cred = Cred { uid: w.uid, admin: w.admin };
             for c in &changes {
                 // A disk that went, or a folder that was moved, took it along.
                 let along = matches!(c.kind, aurafs::ChangeKind::Remove | aurafs::ChangeKind::MovedFrom) && fslock::matches(&c.path, true, &w.path);
-                if !along && !fslock::matches(&w.path, w.recursive, &c.path) { continue; }
-                if !self.s.fs.may_see(&cred, c, &w.path) { continue; }
+                if !along && (!live_path || !fslock::matches(&w.path, w.recursive, &c.path)) { continue; }
+                if !permits(&c.path) || !self.s.fs.may_see_mac(&cred, c, &w.path, clear) { continue; }
+                if !owner_live() { dead.push((w.pid, w.handle, None)); break; }
                 match proc::notify(w.group, w.handle, &fslock::event(c.kind as u8, c.cookie, if along { &w.path } else { &c.path })) {
                     Ok(true) => {}
                     Ok(false) => { w.overflow = true; break; }
-                    Err(_) => { dead.push((w.pid, w.handle)); break; }
+                    Err(_) => { dead.push((w.pid, w.handle, None)); break; }
                 }
             }
+            if !live_path { dead.push((w.pid, w.handle, Some(w.path.clone()))); }
         }
-        for (pid, h) in dead { self.watches.remove(pid, h, None); }
+        for (pid, h, path) in dead { self.watches.remove(pid, h, path.as_deref()); }
         self.track_as_needed();
     }
 }
@@ -704,7 +822,7 @@ pub(crate) fn between_draws(con: &mut Console) {
     use aush::calls as k;
     net_between(con);
     memserve::pageins(&mut con.s);
-    memserve::programs(&mut con.s, &mut con.files);
+    memserve::programs(&mut con.s, &mut con.files, &con.locks);
     proc::settle_exits();
     let plain = |c: u8| is_read(c) || matches!(c, sysabi::CALL_FWRITE | k::PUT | k::ADD);
     for req in proc::take_calls_of(&plain, con.shell, 1) {

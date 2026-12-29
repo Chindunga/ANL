@@ -830,13 +830,18 @@ impl Hw {
             match (d.class, d.subclass, d.prog_if) {
                 // Bus mastering back on; the ring-3 driver sets the controller up again when it sees the new epoch
                 // (and logs "resume: xHCI back" or the like).
-                (0x0C, 0x03, 0x30 | 0x20 | 0x00) if self.usb.iter().any(|x| x.bdf == (d.bus, d.dev, d.func)) => {
+                // UHCI owns bus-master enable: the controller has no valid frame base
+                // until the driver's resume handshake has reprogrammed its schedule.
+                (0x0C, 0x03, 0x00) if self.usb.iter().any(|x| x.bdf == (d.bus, d.dev, d.func)) => {
+                    d.write(0x04, (d.read(0x04) & 0xFFFF & !4) | 0x01 | 0x400);
+                    crate::uusb::resume((d.bus, d.dev, d.func));
+                }
+                (0x0C, 0x03, 0x30 | 0x20) if self.usb.iter().any(|x| x.bdf == (d.bus, d.dev, d.func)) => {
                     d.enable();
                     crate::uusb::resume((d.bus, d.dev, d.func));
                 }
-                // Bus mastering back on; the driver sets the controller up again in `resume_audio`, once the
-                // other CPUs run again.
-                (0x04, 0x03, _) if self.hda.is_some() => d.enable(),
+                // HDA restores its DMA registers before enabling bus mastering itself.
+                (0x04, 0x03, _) if self.hda.is_some() => d.write(0x04, (d.read(0x04) & 0xFFFF & !4) | 0x02 | 0x400),
                 // Bus mastering back on; the driver itself is reset by `resume_net` once the other CPUs run again.
                 (0x02, 0x00, _) if d.driver == "user-mode driver" => d.enable(),
                 _ => {}

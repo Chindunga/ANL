@@ -186,7 +186,8 @@ jobs:
           if [ "$FULL_REQUESTED" = true ]; then test "${{ steps.main.outcome }}" = success; else test "${{ steps.main.outcome }}" != failure; fi
 
   # The same tests on a kernel and programs built with overflow checks: an arithmetic wrap, silent in a release
-  # build, panics here (risk R-13). A job of its own, so it runs beside the other.
+  # build, panics here (risk R-13). Also gate DMA, encrypted storage and hostile-driver regression suites.
+  # Separate jobs run alongside the other suites.
   overflow-checks:
     name: Boot and run with overflow checks
     runs-on: ubuntu-24.04
@@ -194,7 +195,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [uaccess, process, services]
+        suite: [uaccess, process, services, iommu, fde, hostile-driver, smp-memory, driver-recovery, power-cut]
     steps:
       - name: Check out source
         uses: actions/checkout@v4

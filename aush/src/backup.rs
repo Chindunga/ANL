@@ -85,7 +85,7 @@ type End = Result<Option<String>, Vec<String>>;
 fn restore_error(e: FsError) -> &'static str {
     match e {
         FsError::NotFound => "that path is not in the snapshot",
-        FsError::Denied => "you may restore only your own files",
+        FsError::Denied => "you may restore only your own files to a location you may write",
         FsError::Locked => "the owner's files are locked; they must be signed in",
         e => e.as_str(),
     }
@@ -146,9 +146,18 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         }
     }
 
-    pub(crate) fn backup_step(&mut self, b: &mut Running, stop: Option<&str>) -> Option<End> {
+    pub(crate) fn backup_step(&mut self, b: &mut Running, stop: Option<&str>, blocked: &mut dyn FnMut(&str) -> Option<String>) -> Option<End> {
+        // Raw store writes (including thinning old snapshots) may touch
+        // anything on the named destination volume. Check its current mount
+        // number, and the configuration record written at completion, before
+        // each step. The host regards the entire mounted volume as one lock
+        // domain because foreign path aliases are not resolved.
+        let conflict = if stop.is_none() {
+            self.backup_scope_conflict(CONFIG, blocked).or_else(|| self.fs.mounts.iter().find(|m| m.number() == b.mount)
+                .and_then(|m| self.backup_scope_conflict(&m.point(), blocked)))
+        } else { None };
         let vfs::Vfs { root, mounts, .. } = &mut self.fs;
-        let r = match (stop, mounts.iter_mut().find(|m| m.number() == b.mount)) {
+        let r = match (stop.or(conflict.as_deref()), mounts.iter_mut().find(|m| m.number() == b.mount)) {
             (Some(why), _) => Err(String::from(why)),
             (_, None) => Err(String::from("the backup disk was taken out")),
             (_, Some(m)) => b.making.step(&b.store, root, &mut *m.vol).map_err(|e| match e {
@@ -163,7 +172,11 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let _ = self.backup_save();
                 Ok(self.backup_line(&b.making.report))
             }
-            Err(why) => { b.making.stop(root); Err(format!("backup failed: {}", why)) }
+            Err(why) => {
+                b.making.stop(root);
+                let retained = if conflict.is_some() && b.making.saved() { "; a snapshot was already saved; inspect the store before retrying" } else { "" };
+                Err(format!("backup failed: {}{}", why, retained))
+            }
         };
         self.backup.status = end.clone().unwrap_or_else(|e| e);
         Some(end.map(Some).map_err(|e| alloc::vec![e]))
@@ -178,13 +191,46 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         line
     }
 
+    /// Check the write scopes of setup, a backup now, a schedule change, or
+    /// turning backups off. Used by the host before the first synchronous step.
+    /// Browsing, verification, and restore have no backup-store write scope.
+    pub fn backup_write_blocked(&self, args: &[&str], blocked: &mut dyn FnMut(&str) -> Option<String>) -> Option<String> {
+        let mount = match args {
+            ["to", disk, pass] if pass.chars().count() >= 8 => {
+                let i = self.fs.find_mount(disk.trim_start_matches("/media/"))?;
+                if self.fs.mounts[i].read_only() { return None; }
+                Some(i)
+            }
+            ["now"] if self.backup.configured => Some(self.backup_mount()?),
+            ["every", m] if self.backup.configured && m.parse::<u64>().is_ok_and(|v| (5..=7 * 24 * 60).contains(&v)) => None,
+            ["off"] => None,
+            _ => return None,
+        };
+        self.backup_scope_conflict(CONFIG, blocked).or_else(|| mount.and_then(|i| self.backup_scope_conflict(&self.fs.mounts[i].point(), blocked)))
+    }
+
+    fn backup_scope_conflict(&self, path: &str, blocked: &mut dyn FnMut(&str) -> Option<String>) -> Option<String> {
+        blocked(path).or_else(|| {
+            (self.fs.writable_mapping_lock_domain(path) || self.fs.cache.is_some_and(|pc| pc.holds_tree(path)))
+                .then(|| format!("{} has mapped files", path))
+        })
+    }
+
     /// The main loop's hook: begins a backup when one is due. What to log, if it is done already (else `jobs_pass` has it).
-    pub fn backup_tick(&mut self) -> Option<String> {
+    pub fn backup_tick(&mut self) -> Option<String> { self.backup_tick_checked(&mut |_| None) }
+
+    pub fn backup_tick_checked(&mut self, blocked: &mut dyn FnMut(&str) -> Option<String>) -> Option<String> {
         if !self.backup.configured || self.backup.master.is_none() || self.backup.every == 0 { return None; }
         let now = self.host.epoch();
         // (A clock that was set back does not hold them up.)
         let since = |t: u64| t <= now && now < t + self.backup.every * 60;
         if since(self.backup.last) || since(self.backup.tried) || self.backup_mount().is_none() { return None; }
+        if let Some(why) = self.backup_write_blocked(&["now"], blocked) {
+            // Do not advance tried: retry the next scheduled check after the
+            // lock is released rather than skipping a whole backup interval.
+            self.backup.status = format!("backup postponed: {}", why);
+            return None;
+        }
         let mut r = Run::default();
         match self.backup_begin() { Ok(w) => self.job_start("backup", w, &mut r), Err(e) => r.lines.push(e) }
         r.lines.pop().map(|l| style::strip(&l))
@@ -204,9 +250,20 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
     fn backup_stop(&mut self) { for j in &mut self.jobs { if matches!(j.work, Work::Backup(_)) { j.stop = Some(String::from("backups were set up anew or turned off")); } } }
 
-    pub(crate) fn restore_step(&mut self, b: &mut Restore, stop: Option<&str>) -> Option<End> {
+    pub(crate) fn restore_step(&mut self, b: &mut Restore, stop: Option<&str>, blocked: &mut dyn FnMut(&str) -> Option<String>) -> Option<End> {
+        // Lock admission can happen between any two steps (including during
+        // cancellation). Never unlink the partial pathname on a conflict.
+        let conflict = if !b.restoring.revision_matches(&self.fs.root) {
+            Some(String::from("the restore destination volume changed; retry after inspecting retained files"))
+        } else { b.restoring.next_path().and_then(|p| {
+            let p = self.abs(p);
+            blocked(&p).or_else(|| {
+                (self.fs.writable_mapping_tree(&p) || self.fs.cache.is_some_and(|pc| pc.holds(&p)))
+                    .then(|| format!("{} is mapped", p))
+            })
+        }) };
         let vfs::Vfs { root, mounts, .. } = &mut self.fs;
-        let r = match (stop, mounts.iter_mut().find(|m| m.number() == b.mount)) {
+        let r = match (conflict.as_deref().or(stop), mounts.iter_mut().find(|m| m.number() == b.mount)) {
             (Some(why), _) => Err(String::from(why)),
             (_, None) => Err(String::from("the backup disk was taken out")),
             (_, Some(m)) => b.restoring.step(&b.store, &mut *m.vol, root).map_err(|e| String::from(restore_error(e))),
@@ -216,7 +273,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let n = b.restoring.files;
         let end = match r {
             Ok(_) => Ok(format!("{} file(s) from {} restored to {}", n, b.what, b.to)),
-            Err(why) => { b.restoring.stop(root); Err(if n > 0 { format!("{}; {} file(s) are at {}", why, n, b.to) } else { why }) }
+            Err(mut why) => {
+                let retained = if conflict.is_some() { b.restoring.abandon_partial(root) }
+                    else { b.restoring.stop(root) };
+                if retained { why.push_str("; a partial or replacement file was retained; inspect before retrying"); }
+                Err(if n > 0 { format!("{}; {} file(s) are at {}", why, n, b.to) } else { why })
+            }
         };
         self.backup.ended = (b.who, end.clone().unwrap_or_else(|e| e));
         Some(end.map(Some).map_err(|e| alloc::vec![e]))
@@ -248,6 +310,18 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         if times.is_empty() { return Err(String::from("no snapshots yet (`backup now`)")); }
         let n = match which { None | Some("latest") => times.len(), Some(x) => x.parse::<usize>().ok().filter(|n| (1..=times.len()).contains(n)).ok_or("no such snapshot (see `backup list`)")? };
         Ok((n, times[n - 1]))
+    }
+
+    /// Preflight scope for the synchronous first restore slice. The explicit
+    /// destination is a subtree; the default destination includes a snapshot
+    /// date not yet resolved here, so conservatively check its parent.
+    pub fn restore_lock_scope(&self, args: &[&str]) -> Option<String> {
+        let ["restore", path, rest @ ..] = args else { return None };
+        match rest {
+            [] | [_] => Some(aurafs::split(&self.abs(path)).0),
+            ["to", d] | [_, "to", d] => Some(self.abs(d)),
+            _ => None,
+        }
     }
 
     /// Settings > Backups: the state, the list, a backup now or a restore, for the signed-in person. Setting
@@ -375,6 +449,14 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let src = aurafs::normalize(&self.cwd, path);
                 let (n, t) = match Self::pick(&store, &mut *self.fs.mounts[i].vol, which) { Ok(x) => x, Err(e) => { out.push(err(name, e)); return; } };
                 let to = match to { Some(d) => aurafs::normalize(&self.cwd, d), None => format!("{} (restored {})", src, when(t, zone).replace(':', ".")) };
+                // The restore engine uses native AuraFS paths, not mounted
+                // volumes. Never write a hidden native fallback under /media.
+                if to == vfs::MEDIA || to.starts_with("/media/") {
+                    out.push(err(name, "restore destination must be on the system volume")); return;
+                }
+                if apppkg::system_integrity(&to) {
+                    out.push(err(name, "/System is sealed by System Integrity")); return;
+                }
                 let mut items = match store.load(&mut *self.fs.mounts[i].vol, t) { Ok(i) => i, Err(e) => { out.push(err(name, e.as_str())); return; } };
                 if let Some(m) = self.mac_restore(c, &mut items, &src, &to) { self.audit_denial(None, &format!("restore refused: {}", m)); out.push(err(name, m)); return; }
                 let mount = self.fs.mounts[i].number();

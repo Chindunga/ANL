@@ -249,7 +249,11 @@ fn dates_round_trip() {
 struct TestCache(std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>, std::sync::Mutex<Vec<String>>);
 impl PageCache for TestCache {
     fn holds(&self, path: &str) -> bool { self.0.lock().unwrap().contains_key(path) }
-    fn read(&self, path: &str) -> Option<Vec<u8>> { self.0.lock().unwrap().get(path).cloned() }
+    fn holds_tree(&self, path: &str) -> bool {
+        let under = format!("{}/", path);
+        self.0.lock().unwrap().keys().any(|k| k == path || (path == "/" && k.starts_with('/')) || k.starts_with(&under))
+    }
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>> { Ok(self.0.lock().unwrap().get(path).cloned()) }
     fn wrote(&self, path: &str, data: &[u8], append: bool) {
         if let Some(v) = self.0.lock().unwrap().get_mut(path) { if append { v.extend_from_slice(data); } else { *v = data.to_vec(); } }
     }
@@ -273,12 +277,213 @@ fn page_cache_hook_sees_reads_and_writes() {
     assert_eq!(v.read_file(&ALICE, "/home/alice/diary.txt").unwrap(), b"new+more");
     // A refused write changes nothing.
     assert!(v.write_file(&BOB, "/home/alice/diary.txt", b"bob", false).is_err());
-    assert_eq!(pc.read("/home/alice/diary.txt").unwrap(), b"new+more");
+    assert_eq!(pc.read("/home/alice/diary.txt").unwrap().unwrap(), b"new+more");
     // Rename and remove drop the names.
     v.rename(&ALICE, "/home/alice/diary.txt", "/home/alice/old.txt").unwrap();
-    assert!(pc.read("/home/alice/diary.txt").is_none());
+    assert!(pc.read("/home/alice/diary.txt").unwrap().is_none());
     v.remove(&ALICE, "/home/alice/old.txt").unwrap();
     assert_eq!(*pc.1.lock().unwrap(), ["/home/alice/diary.txt", "/home/alice/old.txt", "/home/alice/old.txt"]);
+}
+
+#[test]
+fn online_repair_refuses_live_or_pending_file_state() {
+    let mut v = vfs_with_stick();
+    let root_path = "/home/alice/diary.txt";
+    let root_mapping = v.bind_writeback(&ALICE, root_path).unwrap();
+    assert_eq!(v.repair_root(&ADMIN), Err(FsError::Busy));
+    drop(root_mapping);
+    let held = v.hold(&ALICE, root_path).unwrap();
+    assert_eq!(v.repair_root(&ADMIN), Err(FsError::Busy));
+    v.release(held);
+    let incoming = v.begin(&ALICE, "/home/alice/incoming.txt", 10).unwrap();
+    assert_eq!(v.repair_root(&ADMIN), Err(FsError::Busy));
+    v.abandon(incoming);
+    v.write_file(&ADMIN, "/media/stick/held.txt", b"held", false).unwrap();
+    let held = v.hold(&ADMIN, "/media/stick/held.txt").unwrap();
+    assert_eq!(v.repair_mount(&ADMIN, "stick"), Err(FsError::Busy));
+    v.release(held);
+    let incoming = v.begin(&ADMIN, "/media/stick/incoming.txt", 10).unwrap();
+    assert_eq!(v.repair_mount(&ADMIN, "stick"), Err(FsError::Busy));
+    v.abandon(incoming);
+    let pc: &'static TestCache = Box::leak(Box::new(TestCache(Default::default(), Default::default())));
+    v.cache = Some(pc);
+    pc.0.lock().unwrap().insert(String::from("/media/stick/dirty.txt"), b"not yet persistent".to_vec());
+    assert_eq!(v.repair_mount(&ADMIN, "stick"), Err(FsError::Busy));
+    assert_eq!(v.repair_root(&ADMIN), Err(FsError::Busy));
+    assert_eq!(v.repair_mount(&ALICE, "stick"), Err(FsError::Denied));
+}
+
+#[test]
+fn writable_mapping_tree_tracks_binding_lifetime_and_invalidation() {
+    let mut v = vfs_with_stick();
+    let path = "/home/alice/diary.txt";
+    assert!(!v.writable_mapping_tree("/home/alice"));
+    let binding = v.bind_writeback(&ALICE, "/home//alice/./diary.txt").unwrap();
+    let retained = binding.clone();
+    assert!(v.writable_mapping_tree(path));
+    assert!(v.writable_mapping_tree("/home/alice/../alice/"));
+    assert!(v.writable_mapping_tree("/"));
+    assert!(!v.writable_mapping_tree("/home/ali"));
+    assert!(!v.writable_mapping_tree("/home/alice/diary.txt.bak"));
+    drop(binding);
+    assert!(v.writable_mapping_tree(path));
+    drop(retained);
+    assert!(!v.writable_mapping_tree(path));
+
+    let old = v.bind_writeback(&ALICE, path).unwrap();
+    v.rename(&ALICE, path, "/home/alice/renamed.txt").unwrap();
+    assert!(!old.live());
+    assert!(!v.writable_mapping_tree("/home/alice"));
+    v.write_file(&ALICE, path, b"new incarnation", false).unwrap();
+    let new = v.bind_writeback(&ALICE, path).unwrap();
+    assert!(v.writable_mapping_tree(path));
+    v.remove(&ALICE, path).unwrap();
+    assert!(!new.live());
+    assert!(!v.writable_mapping_tree(path));
+}
+
+#[test]
+fn writable_mapping_tree_uses_cache_policy_or_conservative_default() {
+    // A cache without a writable-specific query must fail closed.
+    let mut v = vfs_with_stick();
+    let pc: &'static TestCache = Box::leak(Box::new(TestCache(Default::default(), Default::default())));
+    v.cache = Some(pc);
+    pc.0.lock().unwrap().insert(String::from("/home/alice/diary.txt"), b"cached".to_vec());
+    assert!(v.writable_mapping_tree("/home//alice/./"));
+    assert!(!v.writable_mapping_tree("/home/bob"));
+    pc.gone("/home/alice/diary.txt");
+    assert!(!v.writable_mapping_tree("/home/alice"));
+    pc.0.lock().unwrap().insert(String::from("/media/stick/dirty.txt"), b"pending".to_vec());
+    assert!(v.writable_mapping_lock_domain("/media/STICK/other.txt"));
+    assert!(v.writable_mapping_lock_domain("/media/unrelated/other.txt")); // default fails closed
+
+    // A cache with a precise query may count only writable and pending entries.
+    struct PreciseCache;
+    impl PageCache for PreciseCache {
+        fn holds(&self, path: &str) -> bool { self.holds_tree(path) }
+        fn holds_tree(&self, path: &str) -> bool {
+            ["/home/alice/diary.txt", "/media/stick/dirty.txt"].iter().any(|p| {
+                *p == path || path == "/" || p.strip_prefix(path).is_some_and(|r| r.starts_with('/'))
+            })
+        }
+        fn writable_holds_tree(&self, path: &str) -> bool {
+            let dirty = "/media/stick/dirty.txt";
+            dirty == path || path == "/" || dirty.strip_prefix(path).is_some_and(|r| r.starts_with('/'))
+        }
+        fn writable_holds_media(&self, name: &str) -> bool {
+            media_lock_domain("/media/stick/dirty.txt").is_some_and(|n| n.eq_ignore_ascii_case(name))
+        }
+        fn read(&self, _path: &str) -> Result<Option<Vec<u8>>> { Ok(None) }
+        fn wrote(&self, _path: &str, _data: &[u8], _append: bool) {}
+        fn gone(&self, _path: &str) {}
+    }
+    static PRECISE: PreciseCache = PreciseCache;
+    v.cache = Some(&PRECISE);
+    assert!(v.mapped_tree("/home/alice"));
+    assert!(!v.writable_mapping_tree("/home/alice"));
+    assert!(v.writable_mapping_tree("/media/stick"));
+    assert!(!v.writable_mapping_tree("/media/stick/other.txt"));
+    assert!(v.writable_mapping_lock_domain("/media/STICK/./other.txt"));
+    assert!(v.writable_mapping_lock_domain("/media/stick"));
+    assert!(!v.writable_mapping_lock_domain("/media/stick2/other.txt"));
+    assert!(!v.writable_mapping_lock_domain("/home/alice/diary.txt"));
+    let explicit = v.bind_writeback(&ALICE, "/home/alice/diary.txt").unwrap();
+    assert!(v.writable_mapping_tree("/home/alice"));
+    drop(explicit);
+    assert!(!v.writable_mapping_tree("/home/alice"));
+}
+
+#[test]
+fn writable_binding_lock_domains_cover_case_variants_and_siblings() {
+    let mut v = vfs_with_stick();
+    // Native fallback pathname below /media must share the same conservative
+    // mount-name lock domain, even when the paths differ in case.
+    v.root.provision_dir("/media/Archive", ADMIN_UID, Sphere::Private).unwrap();
+    v.root.provision_file("/media/Archive/one.txt", ADMIN_UID, Sphere::Private, NodeKind::File, b"one").unwrap();
+    let binding = v.bind_writeback(&ADMIN, "/media/Archive/one.txt").unwrap();
+    assert!(v.writable_mapping_lock_domain("/media/archive/other.txt"));
+    assert!(v.writable_mapping_lock_domain("/media/ARCHIVE"));
+    assert!(!v.writable_mapping_lock_domain("/media/archives/one.txt"));
+    assert!(!v.writable_mapping_lock_domain("/home/alice/diary.txt"));
+    drop(binding);
+    assert!(!v.writable_mapping_lock_domain("/media/ARCHIVE/other.txt"));
+}
+
+#[test]
+fn cache_copy_failure_is_not_a_disk_fallback() {
+    struct NoMemoryCache;
+    impl PageCache for NoMemoryCache {
+        fn holds(&self, _path: &str) -> bool { true }
+        fn holds_tree(&self, _path: &str) -> bool { true }
+        fn read(&self, _path: &str) -> Result<Option<Vec<u8>>> { Err(FsError::NoMemory) }
+        fn wrote(&self, _path: &str, _data: &[u8], _append: bool) {}
+        fn gone(&self, _path: &str) {}
+    }
+    static CACHE: NoMemoryCache = NoMemoryCache;
+    let mut v = vfs_with_stick();
+    v.cache = Some(&CACHE);
+    assert_eq!(v.read_file(&ALICE, "/home/alice/diary.txt"), Err(FsError::NoMemory));
+    assert_eq!(v.read_file(&BOB, "/home/alice/diary.txt"), Err(FsError::Denied));
+}
+
+#[test]
+fn detached_mount_cannot_supply_cached_bytes_to_its_replacement() {
+    let mut v = vfs_with_stick();
+    let pc: &'static TestCache = Box::leak(Box::new(TestCache(Default::default(), Default::default())));
+    v.cache = Some(pc);
+    let path = "/media/stick/record.txt";
+    v.write_file(&ADMIN, path, b"old disk", false).unwrap();
+    pc.0.lock().unwrap().insert(String::from(path), b"old private cached bytes".to_vec());
+    assert_eq!(v.read_file(&ADMIN, path).unwrap(), b"old private cached bytes");
+    // Manual eject is refused while the cache owns a mapping or pending writeback.
+    assert_eq!(v.eject(&ADMIN, "stick").err(), Some(FsError::Busy));
+    assert_eq!(v.read_file(&ADMIN, path).unwrap(), b"old private cached bytes");
+    // A physical removal cannot wait. It must invalidate the whole mount, including descendants.
+    assert_eq!(v.unplug("usb0"), ["stick"]);
+    assert!(!pc.holds_tree("/media/stick"));
+    pc.0.lock().unwrap().insert(String::from(path), b"stale entry".to_vec());
+    let mut disk = Fat::mount(MemDisk(fat_in_memory()), false).unwrap();
+    disk.write("/record.txt", b"new disk", false).unwrap();
+    assert_eq!(v.mount(Box::new(disk), "usb1", false, Access::Admin), "stick");
+    assert_eq!(v.read_file(&ADMIN, path).unwrap(), b"new disk");
+    assert!(!pc.holds_tree("/media/stick"));
+    assert!(v.eject(&ADMIN, "stick").is_ok());
+}
+
+#[test]
+fn physical_eject_reports_cached_mappings_as_unsynced() {
+    let mut v = vfs_with_stick();
+    let pc: &'static TestCache = Box::leak(Box::new(TestCache(Default::default(), Default::default())));
+    v.cache = Some(pc);
+    pc.0.lock().unwrap().insert(String::from("/media/stick/a/b"), b"dirty".to_vec());
+    let (gone, failed) = v.eject_disk("usb0");
+    assert_eq!(gone, ["stick"]);
+    assert_eq!(failed, ["stick"]);
+    assert!(!pc.holds_tree("/media/stick"));
+}
+
+#[test]
+fn private_writeback_binding_does_not_follow_a_reused_path() {
+    let mut v = vfs_with_stick();
+    let path = "/home/alice/diary.txt";
+    let previous = v.bind_writeback(&ALICE, path).unwrap();
+    assert_eq!(v.verify_writeback(&ALICE, path, &previous), Ok(()));
+    v.write_file(&ALICE, path, b"ordinary replacement of contents", false).unwrap();
+    assert_eq!(v.verify_writeback(&ALICE, path, &previous), Ok(()));
+    assert!(v.verify_writeback(&BOB, path, &previous).is_err());
+    v.rename(&ALICE, path, "/home/alice/old.txt").unwrap();
+    v.write_file(&ALICE, path, b"new file", false).unwrap();
+    let current = v.bind_writeback(&ALICE, path).unwrap();
+    assert!(!previous.live());
+    assert_eq!(v.verify_writeback(&ALICE, path, &previous), Err(FsError::NotFound));
+    assert_eq!(v.verify_writeback(&ALICE, path, &current), Ok(()));
+    v.remove(&ALICE, path).unwrap();
+    v.write_file(&ALICE, path, b"another incarnation", false).unwrap();
+    assert_eq!(v.verify_writeback(&ALICE, path, &current), Err(FsError::NotFound));
+    assert!(!v.mapping_supported("/media/stick/a.txt"));
+    v.write_file(&ADMIN, "/media/stick/a.txt", b"fat", false).unwrap();
+    assert!(matches!(v.bind_writeback(&ADMIN, "/media/stick/a.txt"), Err(FsError::Unsupported)));
+    assert_eq!(v.read_file(&ADMIN, "/media/stick/a.txt").unwrap(), b"fat");
 }
 
 #[test]
@@ -326,6 +531,15 @@ fn encrypted_volume_lifecycle() {
     while v.maintain() { passes += 1; assert!(passes < 100); }
     assert!(passes >= 3, "the rotation took several passes: {}", passes);
     assert_eq!(v.lock_volume(&alice, &name), Err(FsError::Denied));
+    let pc: &'static TestCache = Box::leak(Box::new(TestCache(Default::default(), Default::default())));
+    v.cache = Some(pc);
+    let cached = format!("/media/{}/secret.txt", name);
+    pc.0.lock().unwrap().insert(cached.clone(), b"mapped".to_vec());
+    assert_eq!(v.lock_volume(&admin, &name), Err(FsError::Busy));
+    pc.gone(&cached);
+    let mapping = v.bind_writeback(&admin, &cached).unwrap();
+    assert_eq!(v.lock_volume(&admin, &name), Err(FsError::Busy));
+    drop(mapping);
     assert_eq!(v.lock_volume(&admin, &name).unwrap(), "disk1");
     assert!(v.read_file(&admin, &format!("/media/{}/secret.txt", name)).is_err(), "gone while locked");
     assert_eq!(v.unlock_volume(&admin, "disk1", b"wrong", 6), Err(FsError::Denied));
@@ -467,6 +681,22 @@ fn held_files_on_mounted_volumes() {
     assert_eq!(v.held_read(&h, 0, 1), Err(FsError::NotFound));
     v.release(h);
     assert_eq!(v.held_read(&other, 0, 100).unwrap(), b"another");
+    // Exercise the identity check independently of VFS's normal path
+    // invalidation hook, as if the native backend replaced the inode.
+    let stale = v.bind_writeback(&ALICE, "/media/vault-disk/film").unwrap();
+    let idx = v.find_mount("vault-disk").unwrap();
+    v.mounts[idx].vol.set_clock(2_000_000_000, 0);
+    v.mounts[idx].vol.remove("/film").unwrap();
+    v.mounts[idx].vol.write("/film", b"another", false).unwrap();
+    assert_eq!(v.verify_writeback(&ALICE, "/media/vault-disk/film", &stale), Err(FsError::NotFound));
+    assert!(!stale.live());
+    let mapping = v.bind_writeback(&ALICE, "/media/vault-disk/film").unwrap();
+    assert_eq!(v.eject(&ALICE, "vault-disk").err(), Some(FsError::Busy));
+    assert_eq!(v.unplug("usb1"), ["vault-disk"]);
+    assert!(!mapping.live());
+    let vol = aura::lockbox(disk.clone()).unlock(b"long passphrase", 8).unwrap();
+    assert_eq!(v.mount(vol, "usb1", false, Access::User(1000)), "vault-disk");
+    assert_eq!(v.verify_writeback(&ALICE, "/media/vault-disk/film", &mapping), Err(FsError::NotFound));
     // The root's, and what cannot be held: what is in the page cache.
     let h = v.hold(&ALICE, "/home/alice/diary.txt").unwrap();
     assert_eq!(v.held_read(&h, 1, 3).unwrap(), b"ecr");
@@ -549,7 +779,126 @@ fn long_files_go_across_volumes_in_parts() {
     v.put(&w, b"written in parts").unwrap();
     pc.0.lock().unwrap().insert(String::from("/home/alice/a"), b"longer".to_vec());
     v.finish(&ALICE, w).unwrap();
-    assert_eq!((pc.read("/home/alice/a").unwrap(), v.begin(&ALICE, "/home/alice/a", 0).unwrap_err()), (b"written in parts".to_vec(), FsError::Unsupported));
+    assert_eq!((pc.read("/home/alice/a").unwrap().unwrap(), v.begin(&ALICE, "/home/alice/a", 0).unwrap_err()), (b"written in parts".to_vec(), FsError::Unsupported));
+}
+
+#[test]
+fn storage_adapters_refuse_overflow_and_invalid_partitions() {
+    use aurafs::{BlockDevice, RamDisk, BLOCK};
+    let data = [0x5a; BLOCK];
+    let mut sectors = Blocks::new(RamDisk::new(2));
+    let before = sectors.inner.data.clone();
+    assert_eq!(sectors.write_sectors(u64::MAX, &data), Err(FsError::Io));
+    assert_eq!(sectors.read_sectors(u64::MAX, &mut [0; BLOCK]), Err(FsError::Io));
+    assert_eq!(sectors.discard_sectors(1, u64::MAX), Err(FsError::Io));
+    assert_eq!(sectors.inner.data, before);
+
+    let mut p = Partition { disk: MemDisk(vec![0; BLOCK]), start: u64::MAX - 1, count: 8 };
+    assert_eq!(p.write_sectors(0, &data), Err(FsError::Io));
+    assert_eq!(p.read_sectors(0, &mut [0; SECTOR]), Err(FsError::Io));
+    let mut p = Partition { disk: MemDisk(vec![0; BLOCK]), start: 7, count: 2 };
+    assert_eq!(p.write_sectors(0, &[1; 2 * SECTOR]), Err(FsError::Io));
+    assert_eq!(p.write_sectors(0, &[1; 3]), Err(FsError::Io));
+    assert!(p.disk.0.iter().all(|&b| b == 0));
+
+    let mut mem = MemDisk(vec![0; BLOCK]);
+    let wrapped = 1u64 << (usize::BITS - 9);
+    assert_eq!(mem.write_sectors(wrapped, &[1; SECTOR]), Err(FsError::Io));
+    assert_eq!(mem.read_sectors(wrapped, &mut [0; SECTOR]), Err(FsError::Io));
+    assert_eq!(mem.write_sectors(0, &[1; 3]), Err(FsError::Io));
+    assert!(mem.0.iter().all(|&b| b == 0));
+
+    let mut b = crate::aura::SectorBlocks(MemDisk(vec![0; 2 * BLOCK]));
+    let wrapped_block = 1u64 << 61;
+    assert_eq!(b.write_block(wrapped_block, &data), Err(FsError::Io));
+    assert_eq!(b.read_block(wrapped_block, &mut [0; BLOCK]), Err(FsError::Io));
+    assert_eq!(b.write_run(1, &[&data, &data]), Err(FsError::Io));
+    assert_eq!(b.write_block(0, &[1; 7]), Err(FsError::Io));
+    assert_eq!(b.discard(1, u64::MAX), Err(FsError::Io));
+    assert!(b.0.0.iter().all(|&v| v == 0));
+    b.write_block(1, &data).unwrap();
+    assert_eq!(&b.0.0[BLOCK..], &data);
+}
+
+#[test]
+fn boot_slots_require_the_unique_boot_time_volume() {
+    fn boot_disk(token: [u8; 32]) -> Box<dyn Volume> {
+        let mut f = Fat::mount(MemDisk(fat_in_memory()), false).unwrap();
+        f.make_dir("/aurora").unwrap();
+        f.make_dir("/aurora/slots").unwrap();
+        f.write(BOOT_VOLUME_MARKER, &token, false).unwrap();
+        f.write("/aurora/slots/a.man", b"original", false).unwrap();
+        f.write("/aurora/slots/a.efi", b"boot bytes", false).unwrap();
+        Box::new(f)
+    }
+    let token = [17; 32];
+    let mut v = vfs_with_stick();
+    let fake = v.mount(boot_disk([99; 32]), "fake0", true, Access::Admin);
+    let real = v.mount(boot_disk(token), "boot0", true, Access::Admin);
+    let dup = v.mount(boot_disk(token), "dup0", true, Access::Admin);
+    assert_eq!(v.slot("a.man"), Err(FsError::Denied));
+    assert_eq!(v.bind_boot_slots(token), Err(FsError::Busy));
+    v.eject(&ADMIN, &dup).unwrap();
+    assert_eq!(v.bind_boot_slots(token), Ok(real.clone()));
+    assert_eq!(v.write_boot_health(&[8; 32]), Ok(real.clone()));
+    let mut image = Vec::new();
+    assert_eq!(v.visit_slot_image("a.efi", 10, |b| image.extend_from_slice(b)), Ok(()));
+    assert_eq!(image, b"boot bytes");
+    assert_eq!(v.visit_slot_image("a.efi", 9, |_| panic!("wrong length")), Err(FsError::Corrupt));
+    assert_eq!(v.visit_slot_image("a.man", 8, |_| ()), Err(FsError::Denied));
+    assert_eq!(v.write_slot("a.man", Some(b"updated"), false), Ok(()));
+    assert_eq!(v.read_file(&ADMIN, &format!("/media/{fake}/aurora/slots/a.man")).unwrap(), b"original");
+    assert_eq!(v.read_file(&ADMIN, &format!("/media/{real}/aurora/slots/a.man")).unwrap(), b"updated");
+    v.eject(&ADMIN, &real).unwrap();
+    let replacement = v.mount(boot_disk(token), "boot0", true, Access::Admin);
+    assert_eq!(replacement, real);
+    assert_eq!(v.write_slot("a.man", Some(b"bad"), false), Err(FsError::NotFound));
+    assert_eq!(v.bind_boot_slots(token), Err(FsError::Denied));
+    assert_eq!(v.read_file(&ADMIN, &format!("/media/{real}/aurora/slots/a.man")).unwrap(), b"original");
+}
+
+/// A compromised parser can describe arbitrary paths even when the disk itself is confined.
+struct HostileNames(&'static str);
+impl Volume for HostileNames {
+    fn fs_name(&self) -> &'static str { "FAT32" }
+    fn label(&self) -> String { "Hostile".into() }
+    fn serial(&self) -> u32 { 0xbad }
+    fn capacity(&self) -> (u64, u64) { (1 << 20, 1 << 19) }
+    fn list(&mut self, _: &str) -> Result<Vec<Entry>> {
+        Ok(vec![Entry { name: self.0.into(), dir: true, size: 0, mtime: 0 }])
+    }
+    fn stat(&mut self, _: &str) -> Result<Entry> { Ok(Entry { name: "folder".into(), dir: true, size: 0, mtime: 0 }) }
+    fn read(&mut self, _: &str) -> Result<Vec<u8>> { Err(FsError::IsDir) }
+    fn write(&mut self, _: &str, _: &[u8], _: bool) -> Result<()> { Err(FsError::Denied) }
+    fn make_dir(&mut self, _: &str) -> Result<()> { Err(FsError::Denied) }
+    fn remove(&mut self, _: &str) -> Result<()> { panic!("a malformed enumeration must not remove anything") }
+    fn rename(&mut self, _: &str, _: &str) -> Result<()> { Err(FsError::Denied) }
+    fn sync(&mut self) -> Result<()> { Ok(()) }
+}
+
+#[test]
+fn hostile_directory_entries_never_escape_the_mount() {
+    for name in ["..", ".", "/home/alice", "sub/../../home", "", "a\0b", "a\nb"] {
+        let mut v = vfs_with_stick();
+        let mount = v.mount(Box::new(HostileNames(name)), "bad0", false, Access::Everyone);
+        let path = format!("/media/{mount}/folder");
+        assert_eq!(v.list(&ADMIN, &path).err(), Some(FsError::Corrupt), "{name:?}");
+        assert_eq!(v.walk(&ADMIN, &path, &mut |_, _| panic!("escaped")), Err(FsError::Corrupt));
+        assert_eq!(v.remove_tree(&ADMIN, &path), Err(FsError::Corrupt));
+        assert_eq!(v.copy(&ALICE, &path, "/home/alice/copied"), Err(FsError::Corrupt));
+        assert!(!v.exists(&ALICE, "/home/alice/copied"));
+        assert_eq!(v.read_file(&ALICE, "/home/alice/diary.txt").unwrap(), b"secret");
+    }
+}
+
+#[test]
+fn tree_traversal_bounds_depth_and_never_normalizes_child() {
+    assert_eq!(tree_child("/", "ordinary.txt").unwrap(), "/ordinary.txt");
+    assert_eq!(tree_child("/media/stick", ".."), Err(FsError::Corrupt));
+    let deep = "/x".repeat(TREE_DEPTH_MAX);
+    assert_eq!(tree_child(&deep, "x"), Err(FsError::TooLarge));
+    let long = format!("/{}", "x".repeat(TREE_PATH_MAX));
+    assert_eq!(tree_child(&long, "x"), Err(FsError::TooLarge));
 }
 
 /// Foreign file lengths are u64 values read from disk metadata (e.g. exFAT and NTFS).

@@ -22,6 +22,87 @@ pub fn signal(cv: &mut Canvas, x: f32, y: f32, s: f32, lit: u8, c: Color, a: f32
     }
 }
 
+/// Expressive Wi-Fi glyph. Fractional strength supports animated segment transitions.
+pub fn wifi_expressive(cv: &mut Canvas, x: f32, y: f32, s: f32, strength: f32, c: Color, a: f32) {
+    let cx = x + s * 0.5;
+    let cy = y + s * 0.86;
+    for (i, radius) in [0.0f32, 0.38, 0.70].iter().enumerate() {
+        let opacity = a * (0.22 + 0.78 * (strength - i as f32).clamp(0.0, 1.0));
+        if i == 0 { cv.fill_circle(cx, cy, s * 0.105, c, opacity); continue; }
+        let r = s * radius;
+        cv.shape((x, y, x + s, y + s), |px, py| {
+            let dx = px - cx;
+            let dy = cy - py;
+            let radial = libm::fabsf(libm::sqrtf(dx * dx + dy * dy) - r) - s * 0.085;
+            radial.max((libm::fabsf(dx) - dy * 0.65) * 0.8384)
+        }, |_, _| c, opacity);
+    }
+}
+
+/// Named motion profiles, normalized to unit mass.
+#[derive(Clone, Copy, Debug)]
+pub enum MotionProfile { Precise, Responsive, Expressive, Elastic, Spatial, Gentle }
+impl MotionProfile {
+    pub fn parameters(self) -> (f32, f32) {
+        match self {
+            Self::Precise => (576.0, 1.0),
+            Self::Responsive => (800.0, 0.85),
+            Self::Expressive => (400.0, 0.75),
+            Self::Elastic => (300.0, 0.55),
+            Self::Spatial => (250.0, 0.85),
+            Self::Gentle => (150.0, 1.0),
+        }
+    }
+}
+
+/// Analytic spring solution, retaining velocity across target changes.
+#[derive(Clone, Copy, Debug)]
+pub struct StatusSpring { pub value: f32, pub velocity: f32 }
+impl StatusSpring {
+    pub const fn new(value: f32) -> Self { Self { value, velocity: 0.0 } }
+    pub fn advance(&mut self, target: f32, elapsed_ms: u64, animations: bool) {
+        self.advance_profile(target, elapsed_ms, animations, MotionProfile::Precise);
+    }
+    pub fn advance_profile(&mut self, target: f32, elapsed_ms: u64, animations: bool, profile: MotionProfile) {
+        if !animations || elapsed_ms >= 1000 {
+            *self = Self::new(target);
+            return;
+        }
+        let t = elapsed_ms as f32 * 0.001;
+        let (k, z) = profile.parameters();
+        let omega = libm::sqrtf(k);
+        let d = self.value - target;
+        let v = self.velocity;
+        let alpha = z * omega;
+        let decay = libm::expf(-alpha * t);
+        if z == 1.0 {
+            let b = v + omega * d;
+            self.value = target + (d + b * t) * decay;
+            self.velocity = (v - omega * b * t) * decay;
+        } else {
+            let beta = omega * libm::sqrtf(1.0 - z * z);
+            let b = (v + alpha * d) / beta;
+            let c = libm::cosf(beta * t);
+            let s = libm::sinf(beta * t);
+            let q = d * c + b * s;
+            self.value = target + decay * q;
+            self.velocity = decay * (beta * (-d * s + b * c) - alpha * q);
+        }
+        if (self.value - target).abs() < 0.005 && self.velocity.abs() < 0.05 {
+            *self = Self::new(target);
+        }
+    }
+    pub fn settled(&self, target: f32) -> bool { self.value == target && self.velocity == 0.0 }
+}
+
+/// Finite expressive transition; callers supply elapsed milliseconds and accessibility preference.
+pub fn status_motion(from: f32, to: f32, elapsed_ms: u32, animations: bool) -> f32 {
+    if !animations || elapsed_ms >= 240 { return to; }
+    let t = elapsed_ms as f32 / 240.0;
+    let k = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+    from + (to - from) * k
+}
+
 /// A battery with so many percent; one that is being charged has a flash of lightning over it.
 pub fn battery(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, (percent, charging): (u8, bool), c: Color, a: f32) {
     let level = percent as f32 / 100.0;
@@ -256,4 +337,48 @@ pub fn contrast(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
     cv.stroke_circle(cx, cy, s * 0.38, s * 0.1, c, a);
     let r = s * 0.38;
     cv.shape((cx, cy - r, cx + r, cy + r), |px, py| libm::sqrtf((px - cx) * (px - cx) + (py - cy) * (py - cy)) - r, |_, _| c, a);
+}
+
+#[cfg(test)]
+mod expressive_status_tests {
+    use super::status_motion;
+    #[test]
+    fn motion_is_bounded_and_respects_reduced_motion() {
+        assert_eq!(status_motion(0.0, 3.0, 0, true), 0.0);
+        assert_eq!(status_motion(0.0, 3.0, 240, true), 3.0);
+        assert_eq!(status_motion(0.0, 3.0, 0, false), 3.0);
+        for ms in 0..240 { assert!((0.0..=3.0).contains(&status_motion(3.0, 0.0, ms, true))); }
+    }
+}
+
+#[cfg(test)]
+mod status_spring_tests {
+    use super::StatusSpring;
+    #[test]
+    fn settles_and_preserves_velocity_on_retarget() {
+        let mut s = StatusSpring::new(0.0);
+        s.advance(3.0, 32, true);
+        assert!(s.value > 0.0 && s.value < 3.0 && s.velocity > 0.0);
+        s.advance(0.0, 0, true);
+        assert!(s.velocity > 0.0);
+        for _ in 0..100 { s.advance(0.0, 16, true); }
+        assert!(s.settled(0.0));
+        s.advance(3.0, 0, false);
+        assert!(s.settled(3.0));
+    }
+}
+
+#[cfg(test)]
+mod motion_profile_tests {
+    use super::{MotionProfile, StatusSpring};
+    #[test]
+    fn profiles_settle_and_elastic_overshoots() {
+        for p in [MotionProfile::Precise, MotionProfile::Responsive, MotionProfile::Expressive, MotionProfile::Elastic, MotionProfile::Spatial, MotionProfile::Gentle] {
+            let mut s = StatusSpring::new(0.0);
+            let mut peak = 0.0f32;
+            for _ in 0..250 { s.advance_profile(1.0, 16, true, p); peak = peak.max(s.value); }
+            assert!(s.settled(1.0));
+            if matches!(p, MotionProfile::Elastic) { assert!(peak > 1.05); }
+        }
+    }
 }

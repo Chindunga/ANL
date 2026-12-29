@@ -144,8 +144,9 @@ a request. Drivers take no messages, so the request comes through the same call.
 - **Suspend.** Finish the request in hand, start no new DMA, answer, then leave the device alone until the
   resume.
 - **Resume.** Set the device up from scratch, as if it had lost power, then answer with whether that worked.
-Each step has a 3 s deadline. A driver that misses it, or answers that its device failed, is stopped. The
-supervisor then starts it again: after the wake for a missed suspend, at once for a missed resume. The states,
+Each step has a 3 s deadline. A driver that misses it, or answers that its device failed, is marked for
+termination and supervisor-managed restart. A failed suspend round cancels S3 rather than assuming that
+marking a process dead immediately stops its DMA; a failed resume also requests termination. The states,
 the ordering against powerd's clients and `power check` are in [POWER.md](POWER.md). AHCI, NVMe, HD Audio,
 xHCI, e1000, RTL8139 and virtio-net take the contract. The others are quiesced and restarted by the kernel
 (the mailbox epoch) as before.
@@ -567,6 +568,22 @@ the controller and codec up again.
 Limits: one output and one capture stream of the card, fixed 48 kHz stereo, sound is up to 50 ms late, one volume for all that plays, no input gain control, no
 recording indicator on screen yet (the log and the audit trail only), polled.
 
+## Storage durability boundaries (GPT hardening)
+
+- USB mass-storage flushes now require a successful SCSI SYNCHRONIZE CACHE
+  status. One transient failure can be retried; a second failure is reported
+  as I/O error, including on devices that do not implement that command.
+  Such devices are not assumed to be write-through without evidence.
+- Legacy ATA PIO verifies the final status of reads, writes and flushes
+  (including ERR, DF and a disconnected bus), and rejects requests crossing
+  the LBA28 limit. USB READ/WRITE(10) checks the complete 32-bit sector span.
+- A failed filesystem sync or root-device flush cancels S3 before any driver
+  suspend request. The power-state machine returns to Running and reports
+  failure to the caller; persistent power-setting writes also report sync errors.
+- The power-cut QEMU workflow is included in the overflow-check CI matrix.
+  QEMU forced termination and host write-back fault models do not replace
+  power interruption tests on physical drives or controllers.
+
 ## xHCI (USB, ring 3)
 
 `userland/src/bin/xhci.rs` drives the xHCI controller (class 0C:03, interface 30). It is built into the
@@ -831,3 +848,20 @@ reported, not acted on (no throttling when it is lost).
 **SFP and SFP+ transceivers** are not supported. A transceiver's presence and identity (SFF-8472 EEPROM at
 I2C addresses A0h and A2h) are read by the network card it plugs into. None of Aurora's network drivers
 (e1000, RTL8139, virtio-net) drives a card with SFP cages, and QEMU emulates none.
+
+### HDA command-ring recovery and UHCI resume
+HDA halts stream DMA and both codec-command rings before acknowledging
+suspend, and PCI mastering stays disabled until reset and the new DMA
+addresses are programmed. The polled RIRB enables per-response status
+and acknowledges each reply; global controller interrupts remain off.
+This prevents response-credit exhaustion across repeated codec operations
+and lets a replacement driver initialise without using the previous
+instance's DMA addresses. Responses from other codecs or unsolicited
+events are not accepted as solicited command results.
+
+UHCI joins the driver power contract. It disables interrupts, halts the
+controller and turns off bus mastering before acknowledging suspend.
+The kernel does not set its PCI master bit during S3 restore: the driver
+sets it only after restoring the frame list and queue heads. A failure to
+halt or disable mastering is an incomplete handshake, not permission to
+sleep.

@@ -156,7 +156,7 @@ impl Decoder {
                 read(w.at + self.done as u64, len - self.done).and_then(|part| {
                     let part = &part[..part.len().min(len - self.done)];
                     if part.is_empty() { return Err(String::from("the file is shorter than it was")); }
-                    if !w.addr.checked_add(self.done as u64).is_some_and(|to| proc::poke(self.pid, to, part)) { return Err(String::from("the decoder has no room for it")); }
+                    if !proc::poke_at(self.pid, w.addr, self.done as u64, part) { return Err(String::from("the decoder has no room for it")); }
                     Ok(part.len())
                 })
             };
@@ -173,7 +173,7 @@ impl Decoder {
         }
         (sum, wrong)
     }
-    fn put(&self, off: usize, bytes: &[u8]) -> bool { !self.over && proc::poke(self.pid, self.ctl.wrapping_add(off as u64), bytes) }
+    fn put(&self, off: usize, bytes: &[u8]) -> bool { !self.over && proc::poke_at(self.pid, self.ctl, off as u64, bytes) }
     pub fn end(&mut self) {
         if !self.over && proc::alive(self.pid) { let _ = proc::end(self.pid, 0, true); }
         self.over = true;
@@ -235,6 +235,7 @@ impl Playback {
                 Ok(())
             }
             Some(c) if c.state == ipc::STATE_FAILED => Err(String::from(ipc::text(&c.error))),
+            Some(c) if !matches!(c.state, ipc::STATE_STARTING | ipc::STATE_READING) => Err(String::from("the decoder reported something impossible")),
             Some(_) if now_ms().saturating_sub(since) > PARSE_WAIT_MS => Err(String::from("the decoder took too long to read the file")),
             Some(_) => return None,
         };
@@ -317,6 +318,15 @@ impl Playback {
             self.end_decoder();
             return idle;
         };
+        // It says itself how it is: anything else than a file that plays ends it here.
+        if c.state != ipc::STATE_OPENED {
+            let why = if c.state == ipc::STATE_FAILED { ipc::text(&c.error) } else { "the decoder reported something impossible" };
+            self.log.push(format!("player: playback of {} stopped: {}", self.path, why));
+            self.error = Some(String::from(why));
+            self.playing = false;
+            self.end_decoder();
+            return idle;
+        }
         // After the file turned out readable, the desktop draws the Player's details, its window and whatever else
         // changed (two to four slow frames under emulation). The sound, and with it the clock, starts in the first
         // calm pass after them (one that came within `CALM_MS` of the one before), so no picture falls due while
@@ -332,9 +342,10 @@ impl Playback {
         let mut frame = None;
         if c.frame_seq != self.frame_seen {
             let (w, h) = (c.frame_w, c.frame_h);
-            let px = w as u64 * h as u64;
-            if w > 0 && h > 0 && w <= ipc::PICTURE_MAX_SIDE && h <= ipc::PICTURE_MAX_SIDE && px <= ipc::PICTURE_MAX_PIXELS {
-                frame = Some((c.slot_addr[(c.frame_seq % 2) as usize], w as usize, h as usize));
+            let addr = c.slot_addr[(c.frame_seq % 2) as usize];
+            if ipc::frame_pixels(w, h, ipc::PICTURE_MAX_SIDE)
+                .is_some_and(|n| proc::user_span(addr, 0, n as u64 * 4).is_some()) {
+                frame = Some((addr, w as usize, h as usize));
             }
             self.frame_seen = c.frame_seq;
             // Taken at once unless there is a picture to copy (then once it is copied: `release`).
@@ -343,11 +354,11 @@ impl Playback {
         // Log lines.
         if c.log_seq.wrapping_sub(self.log_seen) > ipc::LOGS as u32 { self.log_seen = c.log_seq.wrapping_sub(ipc::LOGS as u32); }
         while self.log_seen != c.log_seq {
-            self.log.push(String::from(ipc::text(&c.log[self.log_seen as usize % ipc::LOGS])));
+            self.log.push(ipc::text(&c.log[self.log_seen as usize % ipc::LOGS]).chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect());
             self.log_seen = self.log_seen.wrapping_add(1);
         }
         self.put(offset_of!(Ctl, log_taken), &self.log_seen.to_le_bytes());
-        let levels = (c.levels_seq != self.levels_seen).then(|| { self.levels_seen = c.levels_seq; c.levels });
+        let levels = (c.levels_seq != self.levels_seen).then(|| { self.levels_seen = c.levels_seq; ipc::clean_levels(c.levels) });
         // Commands: one at a time, each answered before the next goes.
         if self.asked && c.cmd_ack == self.cmd_seq { self.asked = false; }
         if let Some((cmd, arg)) = if self.asked || c.cmd_ack != self.cmd_seq { None } else { self.todo.pop_front() } {
@@ -358,10 +369,10 @@ impl Playback {
         self.presented = c.presented;
         self.dropped = c.dropped;
         self.audio_failed = c.audio_failed != 0;
-        self.pos_ms = self.aim.unwrap_or(c.pos_ms);
+        self.dur_ms = c.dur_ms;
+        self.pos_ms = self.aim.unwrap_or(if c.dur_ms != 0 { c.pos_ms.min(c.dur_ms) } else { c.pos_ms });
         // (In the pass that sees the answer the place may still have been read before it.)
         if !self.asked && self.todo.iter().all(|t| t.0 != ipc::CMD_SEEK) { self.aim = None; }
-        self.dur_ms = c.dur_ms;
         if c.has_error != 0 && self.error.is_none() { self.error = Some(String::from(ipc::text(&c.error))); }
         Step { frame, pos_ms: self.pos_ms, levels }
     }

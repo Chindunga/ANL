@@ -224,7 +224,7 @@ pub fn thumbnail(src: &Canvas, tw: usize, th: usize) -> Canvas {
 /// every app has its own colour at a glance. Corners follow the window radius.
 pub fn wash(cv: &mut Canvas, hue: Color, dark: bool) {
     let (w, rows) = (cv.w as i32, 78.min(cv.h as i32));
-    let peak = if dark { 0.26 } else { 0.20 };
+    let peak = if dark { 0.16 } else { 0.10 };
     let r = WIN_R;
     for y in 0..rows {
         let a = peak * { let t = 1.0 - y as f32 / rows as f32; t * t };
@@ -266,14 +266,14 @@ pub fn controls(cv: &mut Canvas, right: f32, cy: f32, dark: bool) {
     let bg = if dark { WHITE } else { INK };
     let mut cx = right - 16.0;
     // close
-    cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 7.0, bg, if dark { 0.15 } else { 0.09 });
+    cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 10.5, bg, if dark { 0.18 } else { 0.12 });
     cv.line(cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, 1.6, fg, 1.0);
     cv.line(cx - 3.5, cy + 3.5, cx + 3.5, cy - 3.5, 1.6, fg, 1.0);
     cx -= 28.0;
-    cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 7.0, bg, if dark { 0.08 } else { 0.05 });
+    cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 10.5, bg, if dark { 0.12 } else { 0.08 });
     cv.stroke_rrect(cx - 4.0, cy - 4.0, 8.0, 8.0, 2.0, 1.5, fg, 1.0);
     cx -= 28.0;
-    cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 7.0, bg, if dark { 0.08 } else { 0.05 });
+    cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 10.5, bg, if dark { 0.12 } else { 0.08 });
     cv.line(cx - 4.0, cy + 0.5, cx + 4.0, cy + 0.5, 1.6, fg, 1.0);
 }
 
@@ -338,10 +338,14 @@ fn bar_status_right(w: f32) -> f32 { w - BAR_PAD_X - 14.0 }
 
 fn bar_surface(cv: &mut Canvas) {
     cv.fill_rect(0, 0, cv.w as i32, BAR_H as i32, GLASS_TINT, 0.94);
-    cv.fill_rect(0, BAR_H as i32 - 1, cv.w as i32, 1, WHITE, 0.13);
+    cv.fill_rect(0, BAR_H as i32 - 1, cv.w as i32, 1, WHITE, 0.18);
 }
 
 pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
+    bar_animated(cv, f, b, w, b.net.min(3) as f32);
+}
+
+pub fn bar_animated(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32, net_visual: f32) {
     bar_surface(cv);
     let x = BAR_PAD_X;
     let cy = BAR_H * 0.5;
@@ -362,7 +366,7 @@ pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
     rx = bar_speaker_right(w, batt);
     crate::volume::speaker(cv, rx - 11.0, cy, 16.0, b.volume, ON_GLASS, 0.95);
     rx -= 36.0;
-    icons::signal(cv, rx - 16.0, cy - 7.0, 14.0, b.net, ON_GLASS, 0.95);
+    icons::wifi_expressive(cv, rx - 16.0, cy - 7.0, 14.0, net_visual.clamp(0.0, 3.0), ON_GLASS, 0.95);
     if let Some((on, used)) = b.desks {
         for i in 0..crate::desktop::desks::DESKS {
             let (x, y, w, h) = bar_desk(w, batt, i);
@@ -374,8 +378,7 @@ pub fn bar(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32) {
     let (px, py, pw, ph) = bar_find_pill(w, batt);
     let (pa, pc) = if b.find_open { (0.30, b.accent) } else { (0.10, WHITE) };
     cv.fill_rrect(px, py, pw, ph, 11.0, pc, pa);
-    icons::magnifier(cv, px + 15.0, cy, 12.0, ON_GLASS, 1.0);
-    f.draw(cv, Face::Semibold, 12.0, px + 27.0, cy + 4.2, tr("Find"), ON_GLASS, 1.0, 0.0);
+    icons::magnifier(cv, px + pw * 0.5, cy, 15.0, ON_GLASS, 1.0);
 }
 
 #[cfg(test)]
@@ -622,8 +625,8 @@ pub fn shelf_layout(w: f32, h: f32) -> (f32, f32, f32, [(ShelfItem, f32); 6]) {
 pub fn shelf(cv: &mut Canvas, running: &dyn Fn(ShelfItem) -> bool, accent: Color, w: f32, h: f32) {
     let (sx, sy, sw, items) = shelf_layout(w, h);
     cv.shadow(sx, sy + 6.0, sw, SHELF_H, SHELF_R, 18.0, BLACK, 0.45);
-    cv.glass(sx, sy, sw, SHELF_H, SHELF_R, 12, GLASS_TINT, 0.50);
-    cv.stroke_rrect(sx, sy, sw, SHELF_H, SHELF_R, 1.0, WHITE, 0.12);
+    cv.glass(sx, sy, sw, SHELF_H, SHELF_R, 12, GLASS_TINT, 0.64);
+    cv.stroke_rrect(sx, sy, sw, SHELF_H, SHELF_R, 1.0, WHITE, 0.24);
     let icy = sy + 29.0;
     for (it, ix) in items.iter() {
         let icon = match it {
@@ -634,7 +637,7 @@ pub fn shelf(cv: &mut Canvas, running: &dyn Fn(ShelfItem) -> bool, accent: Color
             cv.fill_rect((ix - SHELF_ICON * 0.5 - 15.0) as i32, (sy + 14.0) as i32, 1, 36, WHITE, 0.18);
         }
         icons::app(cv, icon, *ix, icy, SHELF_ICON);
-        if running(*it) { cv.fill_rrect(ix - 7.0, sy + SHELF_H - 8.0, 14.0, 3.0, 1.5, accent, 1.0); }
+        if running(*it) { cv.fill_circle(*ix, sy + SHELF_H - 6.5, 2.5, accent, 1.0); }
     }
 }
 

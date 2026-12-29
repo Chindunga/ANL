@@ -46,7 +46,10 @@ impl<S: Sectors> ExFat<S> {
     pub fn verify(&mut self) -> Result<Vec<String>> { self.mend(false) }
 
     /// Repairs what [`ExFat::verify`] finds. Returns what was changed (empty: nothing needed it).
-    pub fn repair(&mut self) -> Result<Vec<String>> { if self.ro { Err(FsError::ReadOnly) } else { self.mend(true) } }
+    pub fn repair(&mut self) -> Result<Vec<String>> {
+        if self.parts.busy() { return Err(FsError::Busy); }
+        if self.ro { Err(FsError::ReadOnly) } else { self.mend(true) }
+    }
 
     fn mend(&mut self, fix: bool) -> Result<Vec<String>> {
         let mut m = Mend { fix, had: vec![false; self.clusters as usize + 2], starts: BTreeMap::new(), folders: Vec::new(), doubtful: Vec::new(), own: 0, said: Vec::new() };
