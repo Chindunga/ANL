@@ -73,7 +73,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
             let n = j.n;
             self.job_through(n);
         }
-        if self.filework.as_ref().is_some_and(|w| w.who == uid) { self.filework = None; }
+        self.filework.retain(|w| w.who != uid);
     }
     pub fn jobs_running(&self) -> usize { self.jobs.len() }
 

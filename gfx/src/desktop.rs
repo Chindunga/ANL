@@ -35,6 +35,7 @@ use udsp::Kind;
 use dragged::{Dragged, DraggedText, DRAG_START};
 
 pub mod again;
+mod aside;
 mod controls;
 pub mod desks;
 mod dragged;
@@ -465,6 +466,8 @@ pub struct Desktop {
     /// Windows of other programs (their surfaces), and input for them not yet handed out: (surface id, kind,
     /// a, b) as in `CALL_SURFACE`.
     clients: Vec<Client>,
+    /// The program windows of people who were here before `become`.
+    aside: Vec<aside::Aside>,
     /// How many pixels all of their pictures together may have: this process has only so much memory.
     pub client_room: usize,
     pub surface_events: Vec<(u32, u8, i32, i32)>,
@@ -717,7 +720,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], net_spring: icons::StatusSpring::new(0.0), net_since: 0, motion: motion::Motion::new(w, h), fades: Default::default(), redrawn: Vec::new(), w, h, scale, screen: (pw, ph), screen_mm: None, outs_px: Vec::new(), fine: (0, 0), fonts, comp: Compositor::of_pixels(pw, ph, scale), clients: Vec::new(), client_room: 48 << 20, surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, time_drag: false, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], net_spring: icons::StatusSpring::new(0.0), net_since: 0, motion: motion::Motion::new(w, h), fades: Default::default(), redrawn: Vec::new(), w, h, scale, screen: (pw, ph), screen_mm: None, outs_px: Vec::new(), fine: (0, 0), fonts, comp: Compositor::of_pixels(pw, ph, scale), clients: Vec::new(), aside: Vec::new(), client_room: 48 << 20, surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, time_drag: false, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, stale: None, read_at: 0, more: Vec::new(), from: None },
             notes: NotesState::default(),
@@ -1321,32 +1324,11 @@ impl Desktop {
         self.comp.fold = Fold::of(w, h, &self.parts).filter(|f| !f.flat());
         self.make_wall_full();
         self.apply_fx();
+        self.windows_onto_screens();
         if self.parts.is_empty() {
-            let (wf, hf) = (self.w as f32, self.h as f32);
-            for win in self.wins.iter_mut() {
-                if win.r.x + 80.0 > wf { win.r.x = (wf - win.r.w).max(0.0); }
-                if win.r.x + win.r.w < 80.0 { win.r.x = 0.0; }
-                if win.r.y < BAR_H + 4.0 { win.r.y = BAR_H + 4.0; }
-                if win.r.y + 60.0 > hf { win.r.y = (hf - win.r.h).max(BAR_H + 4.0); }
-            }
             if had { self.trace.push(format!("wm: extended display gone; desktop is {}x{}", self.w, self.h)); }
         } else {
             let (x0, y0, x1, y1) = self.bounds();
-            let top = self.top_limit();
-            for win in self.wins.iter_mut() {
-                if win.r.x + 80.0 > x1 as f32 { win.r.x = (x1 as f32 - win.r.w).max(x0 as f32); }
-                if win.r.x + win.r.w < x0 as f32 + 80.0 { win.r.x = x0 as f32; }
-                if win.r.y < top { win.r.y = top; }
-                if win.r.y + 60.0 > y1 as f32 { win.r.y = (y1 as f32 - win.r.h).max(top); }
-            }
-            // A window whose title bar is on no output (the gaps of an L-shaped desktop) goes onto the nearest one.
-            let parts = self.parts.clone();
-            for win in self.wins.iter_mut() {
-                let (cx, cy) = ((win.r.x + win.r.w / 2.0) as i32, (win.r.y + 12.0) as i32);
-                let (nx, ny) = clamp_to_parts(cx, cy, w, h, &parts);
-                win.r.x += (nx - cx) as f32;
-                win.r.y += (ny - cy) as f32;
-            }
             let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
             let o = self.outs[0];
             let (w2, h2) = (o.w, o.h);
@@ -1377,6 +1359,37 @@ impl Desktop {
         Ok(())
     }
 
+    /// Windows that are nowhere to be seen, or cannot be reached with the pointer, come back onto a screen.
+    fn windows_onto_screens(&mut self) {
+        let (w, h) = (self.w as i32, self.h as i32);
+        if self.parts.is_empty() {
+            let (wf, hf) = (self.w as f32, self.h as f32);
+            for win in self.wins.iter_mut() {
+                if win.r.x + 80.0 > wf { win.r.x = (wf - win.r.w).max(0.0); }
+                if win.r.x + win.r.w < 80.0 { win.r.x = 0.0; }
+                if win.r.y < BAR_H + 4.0 { win.r.y = BAR_H + 4.0; }
+                if win.r.y + 60.0 > hf { win.r.y = (hf - win.r.h).max(BAR_H + 4.0); }
+            }
+        } else {
+            let (x0, _, x1, y1) = self.bounds();
+            let top = self.top_limit();
+            for win in self.wins.iter_mut() {
+                if win.r.x + 80.0 > x1 as f32 { win.r.x = (x1 as f32 - win.r.w).max(x0 as f32); }
+                if win.r.x + win.r.w < x0 as f32 + 80.0 { win.r.x = x0 as f32; }
+                if win.r.y < top { win.r.y = top; }
+                if win.r.y + 60.0 > y1 as f32 { win.r.y = (y1 as f32 - win.r.h).max(top); }
+            }
+            // A window whose title bar is on no output (the gaps of an L-shaped desktop) goes onto the nearest one.
+            let parts = self.parts.clone();
+            for win in self.wins.iter_mut() {
+                let (cx, cy) = ((win.r.x + win.r.w / 2.0) as i32, (win.r.y + 12.0) as i32);
+                let (nx, ny) = clamp_to_parts(cx, cy, w, h, &parts);
+                win.r.x += (nx - cx) as f32;
+                win.r.y += (ny - cy) as f32;
+            }
+        }
+    }
+
     /// Test images: check composition and damage (see `compositor.rs`).
     pub fn set_verify(&mut self, on: bool) { self.comp.verify = on; }
 
@@ -1386,9 +1399,9 @@ impl Desktop {
 
     /// The same for a program of the app package `prog`, which can be started again by that name.
     pub fn surface_from(&mut self, prog: &str, id: u32, w: usize, h: usize, title: &str) -> Option<u64> {
-        if self.clients.len() >= SURF_MAX || w == 0 || h == 0 || w > SURF_MAX_SIDE as usize || h > SURF_MAX_SIDE as usize { return None; }
-        if self.clients.iter().any(|c| c.id == id) { return None; }
-        let slot = (0..SURF_MAX as u8).find(|s| !self.clients.iter().any(|c| c.slot == *s))?;
+        if self.all_clients().count() >= SURF_MAX || w == 0 || h == 0 || w > SURF_MAX_SIDE as usize || h > SURF_MAX_SIDE as usize { return None; }
+        if self.all_clients().any(|c| c.id == id) { return None; }
+        let slot = (0..SURF_MAX as u8).find(|s| !self.all_clients().any(|c| c.slot == *s))?;
         let title = clean_title(title);
         let px = self.client_pixels(None, w * h, 0x00F4_F4F4)?;
         let addr = px.as_ptr() as u64;
@@ -1410,7 +1423,7 @@ impl Desktop {
 
     /// A picture of `n` pixels for a program's window (in place of the one that `id` has), if there is room for it.
     fn client_pixels(&self, id: Option<u32>, n: usize, c: Color) -> Option<Vec<u32>> {
-        let others: usize = self.clients.iter().filter(|c| Some(c.id) != id).map(|c| c.px.len()).sum();
+        let others: usize = self.all_clients().filter(|c| Some(c.id) != id).map(|c| c.px.len()).sum();
         if others + n > self.client_room { return None; }
         let mut px = Vec::new();
         px.try_reserve_exact(n).ok()?;
@@ -1684,7 +1697,7 @@ impl Desktop {
 
     /// Surface `id` is gone (its program destroyed it or ended): its window closes.
     pub fn surface_gone(&mut self, id: u32) {
-        let Some(k) = self.clients.iter().position(|c| c.id == id) else { return };
+        let Some(k) = self.clients.iter().position(|c| c.id == id) else { return self.aside_gone(id) };
         let c = self.clients.remove(k);
         self.drops_of_gone(id);
         self.notices_of_gone(id);
@@ -2185,8 +2198,8 @@ impl Desktop {
     fn user_changed(&mut self, p: &mut dyn Provider) {
         self.shelf_focus = None;
         self.keyboard_window = false;
-        let same = self.user == p.user_name();
-        self.user = p.user_name();
+        let was = core::mem::replace(&mut self.user, p.user_name());
+        let same = was == self.user;
         self.admin = p.is_admin();
         self.home = p.home();
         let home = self.home.clone();
@@ -2219,6 +2232,7 @@ impl Desktop {
             for win in &mut self.wins { win.body = None; }
             self.notes = NotesState::default();
             self.close(App::Notes);
+            self.swap_programs(&was);
         } else if !self.notes.path.is_empty() {
             let np = self.notes.path.clone();
             self.notes.text = match p.read_text(&np) { Ok(t) => t, Err(e) => tf("Cannot open this document: {}", &[&e]) };
@@ -2307,7 +2321,7 @@ impl Desktop {
     /// PIN again (and re-derives the keys).
     /// Sign Out in the menu: asks when that closes something.
     fn sign_out_asked(&mut self, p: &mut dyn Provider) {
-        if self.clients.is_empty() && self.idx(App::Player).is_none() { return self.sign_out(p); }
+        if self.all_clients().next().is_none() && self.idx(App::Player).is_none() { return self.sign_out(p); }
         self.notify_with(tr("Sign out?"), tr("The programs that you have open are closed."), false, vec![Act::SignOut]);
     }
     /// Ends the session: the screen is locked, the programs hear that their windows are closed, and the host does the rest. It
@@ -2316,6 +2330,7 @@ impl Desktop {
         if self.locked.is_some() { return; }
         self.lock("signing out", p);
         for app in self.clients.iter().map(|c| App::Client(c.slot)).collect::<Vec<_>>() { self.close(app); }
+        self.aside_closed();
         self.close(App::Player);
         if let (Err(e), Some(l)) = (p.sign_out(), self.locked.as_mut()) { (l.msg, l.err) = (e, true); }
     }

@@ -199,7 +199,10 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         if unit_read { proc::answer_call(&req, format!("\0\x03{} {}: no such folder\n", proc::sysabi::Errno::NoEnt as i32, UNIT_DIR).as_bytes()); return Vec::new(); }
         proc::answer_call(&req, b"\0\x03call: unknown account"); return Vec::new();
     };
-    let is_shell = (req.pid == con.shell || con.parked_shells.iter().any(|p| p.1 == req.pid)) && req.token == 0;
+    // Only the shell at the screen speaks for the person there, so that who and where they are stays as it leaves it
+    // (`become`, `go`). The shells of sessions in the background work on (a long `sum`), but as any other program.
+    let front = req.pid == con.shell && req.token == 0;
+    let is_shell = front || (con.parked_shells.iter().any(|p| p.shell == req.pid) && req.token == 0);
     if id == sysabi::CALL_ELEVATE {
         if req.token != 0 { proc::answer_call(&req, b"\0\x03call: elevation cannot be asked asynchronously"); return Vec::new(); }
         let reason = String::from(args.first().copied().unwrap_or(""));
@@ -208,10 +211,16 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     }
     let saved = (con.s.me.clone(), con.s.cwd.clone());
     con.s.me = acc;
-    if is_shell && con.fresh_cwd { con.fresh_cwd = false; con.s.cwd = con.s.me.home.clone(); }
+    if front && con.fresh_cwd { con.fresh_cwd = false; con.s.cwd = con.s.me.home.clone(); }
     else if !cwd.is_empty() { con.s.cwd = cwd; }
     let mut deny = None;
     let unlocking = id == sysabi::CALL_FLOCK && args.get(1) == Some(&"un");
+    // The microphone, the loudness and the keyboard are for who is at the screen.
+    if matches!(id, aush::calls::RECORD | aush::calls::VOLUME | aush::calls::KEYBOARD) && !args.is_empty() {
+        let real = proc::ids_of(req.pid).map_or(req.uid, |i| i.0);
+        if real != saved.0.uid && (real != 0 || id == aush::calls::RECORD) { deny = Some(String::from("only for who is at the screen")); }
+    }
+    if is_shell && !front && id == aush::calls::BECOME { deny = Some(String::from("only at the screen")); }
     // Path limits (unveil, or an app's sandbox) come first: what lies outside them is not offered for a prompt.
     if deny.is_none() {
         if let Some(v) = proc::veil_of(req.pid) {
@@ -399,7 +408,7 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
             Err(e) => net_err(proc::sysabi::Errno::Inval, &e),
         };
         con.answer_later(&req, &line);
-        if !is_shell { con.s.me = saved.0; con.s.cwd = saved.1; }
+        if !front { con.s.me = saved.0; con.s.cwd = saved.1; }
         return Vec::new();
     }
     // Waiting for connections (ABI 1.24): answered now when one is ready, else held (`net_waits_step`).
@@ -410,7 +419,7 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         let ids: Option<Vec<u32>> = args.get(2..).unwrap_or(&[]).iter().map(|t| t.parse::<u32>().ok()).collect();
         let (Some(ms), Some(want), Some(ids)) = (ms, want, ids.filter(|v| !v.is_empty() && v.len() <= sysabi::NET_OPEN_MAX)) else {
             con.answer_later(&req, &net_err(proc::sysabi::Errno::Inval, "usage: ms (at most 60000), r|w|rw, then 1 to 8 connection ids"));
-            if !is_shell { con.s.me = saved.0; con.s.cwd = saved.1; }
+            if !front { con.s.me = saved.0; con.s.cwd = saved.1; }
             return Vec::new();
         };
         let ready = if !net_allowed(req.pid) { Err((proc::sysabi::Errno::Perm, String::from("this program's filter has no network calls"))) }
@@ -427,7 +436,7 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
                 }
             },
         }
-        if !is_shell { con.s.me = saved.0; con.s.cwd = saved.1; }
+        if !front { con.s.me = saved.0; con.s.cwd = saved.1; }
         return Vec::new();
     }
     let file_call = matches!(id, sysabi::CALL_FLOCK | sysabi::CALL_WATCH | sysabi::CALL_UNWATCH | sysabi::CALL_OPEN | sysabi::CALL_FREAD | sysabi::CALL_CLOSE | sysabi::CALL_LIST | sysabi::CALL_STAT
@@ -440,7 +449,7 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         body.extend_from_slice(line.as_bytes()); body.push(b'\n');
         body.extend_from_slice(&bytes);
         proc::answer_call(&req, &body);
-        if !is_shell { con.s.me = saved.0; con.s.cwd = saved.1; }
+        if !front { con.s.me = saved.0; con.s.cwd = saved.1; }
         return Vec::new();
     }
     // Byte-stream files: the answer line, and for a read the raw bytes after it.
@@ -467,7 +476,7 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         let mut body = format!("{}\n{}\n{}\n{}\0{}\n", con.s.cwd, con.s.me.name, con.s.me.home, if con.s.me.admin { 1 } else { 0 }, line).into_bytes();
         body.extend_from_slice(&bytes);
         proc::answer_call(&req, &body);
-        if !is_shell { con.s.me = saved.0; con.s.cwd = saved.1; }
+        if !front { con.s.me = saved.0; con.s.cwd = saved.1; }
         return Vec::new();
     }
     let r = if let Some(m) = deny {
@@ -504,7 +513,7 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
         let cwd = con.s.cwd.clone();
         proc::now_waits(&req);
         con.job_waits.push(JobWait { req, job, cwd });
-        if is_shell { return r.effects; }
+        if front { return r.effects; }
         con.s.me = saved.0; con.s.cwd = saved.1;
         return Vec::new();
     }
@@ -512,11 +521,11 @@ pub(crate) fn serve(con: &mut Console, req: proc::CallReq) -> Vec<Effect> {
     for l in &r.lines { body.push_str(l); body.push('\n'); }
     // A changed account (`become`) moves the caller with it; initd's borrowed rights for the unit folder never do.
     if con.s.me.uid != req.uid && !unit_read {
-        if is_shell { con.queue.clear(); }
+        if front { con.queue.clear(); if !con.been.contains(&req.uid) { con.been.push(req.uid); } }
         proc::set_user(req.pid, con.s.me.uid, &con.s.me.name.clone());
     }
     proc::answer_call(&req, body.as_bytes());
-    if is_shell { r.effects } else { con.s.me = saved.0; con.s.cwd = saved.1; Vec::new() }
+    if front { r.effects } else { con.s.me = saved.0; con.s.cwd = saved.1; Vec::new() }
 }
 
 /// The call a byte-stream open is checked as: `read` for `r`, `put` for `w` and `a`.
@@ -739,7 +748,7 @@ impl Console {
             let (mut effective, blocked) = self.s.app_access(w.uid, &app, declared);
             for (pid, m) in &self.once { if *pid == w.pid { effective = effective.or(apppkg::Perms(*m)); } }
             let caller = apppkg::Caller { app: &app, home: &home, declared: apppkg::Perms(declared), effective, blocked };
-            let shell = w.pid == self.shell || self.parked_shells.iter().any(|p| p.1 == w.pid);
+            let shell = w.pid == self.shell || self.parked_shells.iter().any(|p| p.shell == w.pid);
             let veil = proc::veil_of(w.pid);
             let permits = |path: &str| {
                 !veil.as_ref().is_some_and(|v| !v.allows(path, apppkg::VEIL_READ))

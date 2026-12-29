@@ -25,7 +25,8 @@ pub fn place(name: &str) -> Option<String> {
         if p.is_empty() || p == "." { continue; }
         // (A name of dots and blanks, or with a sign that isn't seen, would only deceive.)
         let bad = |c: char| c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
-        if p.len() > LONGEST || p.contains(bad) || p.trim_matches(['.', ' ']).is_empty() { return None; }
+        if p.len() > LONGEST || p.contains(bad) || p.trim_matches(|c: char| c == '.' || c.is_whitespace()).is_empty() { return None; }
+        // (Every kind of blank goes here, so none of them may have hidden a `..` above.)
         parts.push(p.trim());
     }
     (!parts.is_empty() && parts.len() <= DEEPEST).then(|| parts.join("/"))
@@ -61,7 +62,7 @@ mod tests {
 
     #[test]
     fn nothing_leads_out() {
-        for bad in ["", "/", ".", "..", "../x", "a/../../x", "a/..", "a\\..\\..\\x", "...", "a/ /b", "a\0b", "a/b\nc", "gpj.\u{202E}exe", "\u{FEFF}a", &"x".repeat(201), &"a/".repeat(40)] {
+        for bad in ["", "/", ".", "..", "../x", "a/../../x", "a/..", "a\\..\\..\\x", "...", "a/ /b", "\u{A0}../\u{A0}../x", "a/..\u{2003}/x", "\u{3000}./x", ".\u{A0}.", "a\0b", "a/b\nc", "gpj.\u{202E}exe", "\u{FEFF}a", &"x".repeat(201), &"a/".repeat(40)] {
             assert_eq!(place(bad), None, "{bad:?}");
         }
         for (name, at) in [("a", "a"), ("a/b.txt", "a/b.txt"), ("/etc/passwd", "etc/passwd"), ("./a//b/", "a/b"), ("dir\\sub\\f.txt", "dir/sub/f.txt"), ("C:\\x", "C:/x"), (".hidden", ".hidden"), ("a..b", "a..b"), (" x ", "x")] {

@@ -5,7 +5,8 @@ use crate::*;
 /// The tag that says where something in the trash can was.
 pub const TRASHED: &str = "aurora.trashed";
 
-/// Work that goes on for Files, or how it ended until Files has asked.
+/// Work that goes on for a person's Files, or how it ended until Files has asked. There is one for each person: a session in
+/// the background has its own.
 pub(crate) struct Asked { job: u32, pub(crate) who: u32, of: u64, ended: Option<Result<(), String>> }
 
 impl<D: BlockDevice, H: Host> Session<D, H> {
@@ -21,7 +22,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     /// also check later job slices.
     pub fn file_do_checked(&mut self, what: FileDo, path: &str, to: &str, check: &mut dyn FnMut(&str, bool) -> Result<(), String>) -> Result<bool, String> {
         let (c, p, t) = (self.cred(), self.abs(path), self.abs(to));
-        if what != FileDo::Folder && self.filework.as_ref().is_some_and(|w| w.who == c.uid && w.ended.is_none()) { return Err(String::from("something else is being copied or deleted")); }
+        if what != FileDo::Folder && self.filework.iter().any(|w| w.who == c.uid && w.ended.is_none()) { return Err(String::from("something else is being copied or deleted")); }
         match what {
             FileDo::Trash => return self.trash_it(&c, &p, check).map(|()| false),
             FileDo::PutBack => return self.put_back(&c, &p, check).map(|()| false),
@@ -45,7 +46,8 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         let of = match self.fs.stat(&c, &p) { Ok(s) if s.kind != NodeKind::Dir && what != FileDo::Remove => s.size, _ => 0 };
         let r = self.call(id, if what == FileDo::Folder { &args[..1] } else { &args });
         if let Some(job) = r.later {
-            self.filework = Some(Asked { job, who: c.uid, of, ended: None });
+            self.filework.retain(|w| w.who != c.uid);
+            self.filework.push(Asked { job, who: c.uid, of, ended: None });
             return Ok(true);
         }
         if let Some(e) = why(&r.lines) { return Err(e); }
@@ -135,8 +137,9 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 
     pub fn file_work(&mut self) -> Result<Option<FileWork>, String> {
         let me = self.me.uid;
-        let Some(w) = self.filework.as_ref().filter(|w| w.who == me) else { return Ok(None) };
-        if w.ended.is_some() { return self.filework.take().and_then(|w| w.ended).unwrap_or(Ok(())).map(|()| None); }
+        let Some(i) = self.filework.iter().position(|w| w.who == me) else { return Ok(None) };
+        let w = &self.filework[i];
+        if w.ended.is_some() { return self.filework.remove(i).ended.unwrap_or(Ok(())).map(|()| None); }
         let Some(k) = self.job_copying(w.job) else { return Ok(None) };
         // The name on its own: where it is, the person knows.
         Ok(Some(FileWork { files: k.files, bytes: k.bytes, of: w.of, at: aurafs::split(&k.at).1 }))
@@ -144,12 +147,12 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
 
     pub fn file_stop(&mut self) {
         let me = self.me.uid;
-        if let Some(n) = self.filework.as_ref().filter(|w| w.who == me && w.ended.is_none()).map(|w| w.job) { self.job_stop(n); }
+        if let Some(n) = self.filework.iter().find(|w| w.who == me && w.ended.is_none()).map(|w| w.job) { self.job_stop(n); }
     }
 
     /// Work `job` has ended with these lines. If it was for Files, they are for it alone: they name a person's files.
     pub(crate) fn filework_ended(&mut self, job: u32, lines: &mut Vec<String>) {
-        let Some(w) = self.filework.as_mut().filter(|w| w.job == job) else { return };
+        let Some(w) = self.filework.iter_mut().find(|w| w.job == job) else { return };
         w.ended = Some(why(lines).map_or(Ok(()), Err));
         lines.clear();
     }
@@ -204,6 +207,18 @@ mod tests {
         s.fs.root.remove(&Cred::KERNEL, &at("Trip/in/z")).unwrap();
         s.file_do(FileDo::Remove, &at("Trip"), "").unwrap();
         assert_eq!((end(&mut s), there(&mut s, &at("Trip"))), (Ok(()), false));
+        // Hers goes on while somebody else has something copied; each learns how their own went.
+        for l in ["nest ~/Two", "put ~/Two/a.txt one", "put ~/Two/b.txt two"] { done_well(&s.exec(l).lines); }
+        assert_eq!(s.file_do(FileDo::Copy, &at("Two"), "/media/vault/Two"), Ok(true));
+        done_well(&s.exec("become admin 0000").lines);
+        assert_eq!(s.file_do(FileDo::Copy, "/public", "/media/vault/public"), Ok(true));
+        done_well(&s.exec("become alice 1111").lines);
+        assert!(s.file_work().unwrap().is_some(), "hers is not forgotten");
+        done_well(&s.exec("become admin 0000").lines);
+        s.file_stop();
+        assert_eq!(end(&mut s), Err("stopped".into()));
+        done_well(&s.exec("become alice 1111").lines);
+        assert_eq!((end(&mut s), there(&mut s, "/media/vault/Two/b.txt")), (Ok(()), true));
         // The home itself is not hers to delete, and stays whole.
         assert_eq!(s.file_do(FileDo::Remove, "/home/alice", ""), Err("access denied by sphere".into()));
         assert!(there(&mut s, &at("C.txt")));

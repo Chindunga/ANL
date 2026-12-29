@@ -82,7 +82,7 @@ def make(name, fill):
     with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z: fill(z)
     open(os.path.join(out, name), "wb").write(b"\0" + b.getvalue())
 def mixed(z):
-    z.writestr("stored", b"as it is", zipfile.ZIP_STORED); z.writestr("dir/", b""); z.writestr("dir/packed", b"again and again " * 40); z.writestr("../up", b"x"); z.comment = b"a note"
+    z.writestr("stored", b"as it is", zipfile.ZIP_STORED); z.writestr("dir/", b""); z.writestr("dir/packed", b"again and again " * 40); z.writestr("../up", b"x"); z.writestr("\u00a0../blank", b"x"); z.comment = b"a note"
 def large(z):
     with z.open(zipfile.ZipInfo("large"), "w", force_zip64=True) as f: f.write(b"x" * 5000)
 make("mixed", mixed); make("zip64", large); make("none", lambda z: None)

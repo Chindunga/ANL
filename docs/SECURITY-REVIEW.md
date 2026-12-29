@@ -95,6 +95,25 @@ changes. Each run adds runs and coverage per target to `fuzz/trend.tsv`, which i
 `vfs/testdata`, signed programs and packages from a media build, `ffmpeg` output and shell lines from
 the tests.
 
+### Scheduled and manual campaign
+
+The default-branch workflow [Scheduled and manual fuzzing](../.github/workflows/fuzz-schedule.yml)
+is configured for Sunday at 01:23 UTC. It resolves the current `main`, `claude` and `GPT` heads
+once, then plans and checks out those immutable commit SHAs. Manual runs may select one branch or
+all three and set `seconds` per target (default 480; accepted 1–1800):
+
+```sh
+gh workflow run fuzz-schedule.yml --ref main -f branch=all -f seconds=60
+```
+
+Each selected snapshot supplies its own fuzz manifest, seeds and campaign harness. At the time of
+this change, main declares 11 parser targets and Claude/GPT each declare 27; these are observed
+counts, not permanent guarantees or evidence that every campaign passed. The worker rejects
+invalid or missing target paths, partitions all declared targets into groups with at most 7200
+seconds of requested fuzz time, and retains isolated branch/group corpora and trend records.
+This is scheduled parser fuzzing, not continuous coverage or a substitute for QEMU system-call
+tests or independent review. Claude/GPT's short push-triggered fuzz workflows remain separate.
+
 ## Fuzzing the system calls
 
 `sysfuzz` starts 160 `sysfuzzkid` children, four at a time. Each child makes 3,000 system calls:
