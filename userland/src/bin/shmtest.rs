@@ -31,7 +31,7 @@ fn main() -> i32 {
     let (_, r1) = mem_info();
     let mut b2 = [0u8; 48];
     ok("copy-on-write keeps the edit private", get(cow, &mut b) == "private edit" && get(shared, &mut b2) == "written by the parent");
-    Line::new().s("shmtest: copy-on-write copied ").u(r1 - r0).s(" page").say();
+    Line::new().s("shmtest: copy-on-write copied ").u(r1.saturating_sub(r0)).s(" page").say();
     // A write through the shared mapping after the copy is not seen by the private one.
     put(shared, "second shared write");
     ok("private page no longer follows the object", get(cow, &mut b) == "private edit");
@@ -39,6 +39,7 @@ fn main() -> i32 {
     put(shared, "ask");
     match spawn("shmkid") {
         Ok(c) => {
+            Line::new().s("shmtest: child started, ").u(c as u64).say();
             let r = wait(c);
             Line::new().s("shmtest: child ").s(if matches!(r, Ok((_, 0))) { "finished" } else { "FAILED" }).say();
         }
