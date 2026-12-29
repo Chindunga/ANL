@@ -283,7 +283,7 @@ pub fn permissions() -> Permissions {
 /// Whether an error means "not allowed" (by the app's permissions, its path limits or the system).
 pub fn denied(e: Errno) -> bool { matches!(e, Errno::Acces | Errno::Perm) }
 
-/// Computing with shaders of the app's own (1.24).
+/// Computing and drawing with shaders of the app's own (1.24, 1.25).
 pub mod gpu;
 /// PDF documents (1.17): opened by the app, read and drawn by the system in a process of its own.
 pub mod pdf;

@@ -1,0 +1,281 @@
+//! Pictures of a [`Worker`]: images, pipelines that draw, and passes, on a device or on the processor.
+use super::*;
+use crate::agx::{pipeline::{Drawing, IndexFormat, Load, RenderPipeline, Sampler, Viewport, MAX_SIDE}, render::{Area, ColorSpace}, resources::ImageHandle, state::{ImageBarrier, ImageState}, venus::device::{Given, Holds}, Format, ImageDesc};
+use core::ops::Range;
+
+/// Something for a binding, by the numbers of buffers and images.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum With { Buffer(u32), Texture(u32, ColorSpace), Sampler(Sampler), TextureAndSampler(u32, ColorSpace, Sampler),
+    /// Of [`Format::Rgba8`] only.
+    Image(u32) }
+
+/// One draw of a pass. (See [`pipeline::Draw`].)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Draw {
+    pub pipeline: u32, pub group: Option<u32>, pub push: Vec<u8>,
+    /// A buffer and offset for every [`pipeline::VertexBuffer`] of the pipeline.
+    pub vertices: Vec<(u32, u32)>,
+    pub indices: Option<(u32, u32, IndexFormat)>,
+    /// Of the indices if there are any, else of the vertices.
+    pub range: Range<u32>, pub copies: Range<u32>, pub base_vertex: i32,
+    pub viewport: Viewport, pub scissor: Option<Area>,
+}
+/// Draws on an image, inside `area`. (See [`pipeline::Pass`].)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pass { pub target: u32, pub depth_image: Option<u32>, pub area: Area, pub color: Load<[f32; 4]>, pub space: ColorSpace, pub depth: Load<f32>, pub draws: Vec<Draw> }
+
+/// An image of the processor's.
+pub(super) struct Seen { pixels: Pixels, size: (u32, u32), holds: Holds }
+#[derive(Clone, Copy)]
+enum Pixels { Color(ImageHandle), Depth(u32) }
+#[derive(Clone)]
+pub(super) enum Image { There(device::Image), Here(Arc<Seen>) }
+impl Image {
+    fn size(&self) -> (u32, u32) { match self { Image::There(i) => i.size(), Image::Here(i) => i.size } }
+}
+/// Images that work needs, and the state they must be in.
+pub(super) type Needed = Vec<(Arc<Seen>, ImageState)>;
+fn need(all: &mut Needed, i: &Arc<Seen>, state: ImageState) -> Result<(), Error> {
+    match all.iter().find(|o| Arc::ptr_eq(&o.0, i)) { None => all.push((i.clone(), state)), Some(o) if o.1 == state => {} Some(_) => return Err(Error::Aliased) }
+    Ok(())
+}
+
+impl Processor {
+    pub(super) fn sweep_images(&mut self) {
+        while let Some(i) = self.seen.iter().position(|s| Arc::strong_count(s) == 1) {
+            match self.seen.swap_remove(i).pixels { Pixels::Color(h) => { let _ = self.images.destroy(h); } Pixels::Depth(n) => { self.depths.remove(&n); } }
+        }
+    }
+    pub(super) fn image_bytes(&self) -> u64 { self.seen.iter().map(|s| u64::from(s.size.0) * u64::from(s.size.1) * 4).sum() }
+    fn image(&mut self, width: u32, height: u32, holds: Holds) -> Result<Arc<Seen>, Error> {
+        let pixels = match holds {
+            Holds::Color(f) => {
+                let h = self.images.create(ImageDesc::new(width, height, f)).map_err(|_| Error::Limit)?;
+                let _ = self.images.barrier(h, ImageBarrier { before: ImageState::Undefined, after: ImageState::TransferDst });
+                Pixels::Color(h)
+            }
+            Holds::Depth => {
+                self.last_depth = self.last_depth.checked_add(1).ok_or(Error::Limit)?;
+                self.depths.insert(self.last_depth, pipeline::DepthImage::new(width, height).map_err(|_| Error::Limit)?);
+                Pixels::Depth(self.last_depth)
+            }
+        };
+        let s = Arc::new(Seen { pixels, size: (width, height), holds });
+        self.seen.push(s.clone());
+        Ok(s)
+    }
+    /// What is needed of images is so from now on.
+    pub(super) fn arrange(&mut self, all: &Needed) -> Result<(), Error> {
+        for (i, after) in all {
+            let Pixels::Color(h) = i.pixels else { continue };
+            let before = self.images.state(h).map_err(|_| Error::Unknown)?;
+            self.images.barrier(h, ImageBarrier { before, after: *after }).map_err(|_| Error::Unsupported)?;
+        }
+        Ok(())
+    }
+    /// For each row of the area its bytes in the image, and in `n` bytes of pixels alone.
+    fn rows(width: u32, area: Area) -> impl Iterator<Item = (Range<usize>, Range<usize>)> {
+        let ((l, t, r, b), w) = (area.bounds(), width as usize);
+        let row = (r - l) * 4;
+        (t..b).enumerate().map(move |(k, y)| ((y * w + l) * 4..(y * w + l) * 4 + row, k * row..(k + 1) * row))
+    }
+}
+
+impl<H: Host> Worker<H> {
+    fn an_image(&self, id: u32) -> Result<&Image, Error> { match self.things.get(&id) { Some(Thing::Image(i)) => Ok(i), _ => Err(Error::Unknown) } }
+
+    /// An image: clear, or as far as can be.
+    pub fn image(&mut self, width: u32, height: u32, holds: Holds) -> Result<u32, Error> {
+        self.room()?;
+        if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE { return Err(Error::Limit); }
+        let bytes = u64::from(width) * u64::from(height) * 4;
+        let i = match &mut self.place {
+            Place::Device(d) => {
+                d.sweep();
+                if bytes > self.limits.images.saturating_sub(d.asked_images()) { return Err(if d.is_lost() { Error::Lost } else { Error::Limit }); }
+                Image::There(d.image(width, height, holds)?)
+            }
+            Place::Processor(p) => {
+                p.sweep();
+                if bytes > self.limits.images.saturating_sub(p.image_bytes()) { return Err(Error::Limit); }
+                Image::Here(p.image(width, height, holds)?)
+            }
+        };
+        self.keep(Thing::Image(i))
+    }
+    fn part_of(&self, id: u32, area: Area, n: usize) -> Result<Image, Error> {
+        let i = self.an_image(id)?.clone();
+        let ((l, t, r, b), (w, h)) = (area.bounds(), i.size());
+        if r > w as usize || b > h as usize || n != (r - l) * (b - t) * 4 { return Err(Error::Range); }
+        Ok(i)
+    }
+    /// Pixels into a part of an image of colours, row after row.
+    pub fn upload(&mut self, id: u32, area: Area, data: &[u8]) -> Result<(), Error> {
+        match (self.part_of(id, area, data.len())?, &mut self.place) {
+            (Image::There(i), Place::Device(d)) => Ok(d.upload(&i, area, data)?),
+            (Image::Here(i), Place::Processor(p)) => {
+                let Pixels::Color(h) = i.pixels else { return Err(Error::Unsupported) };
+                let to = p.images.raw_mut(h).ok_or(Error::Unknown)?;
+                for (there, here) in Processor::rows(i.size.0, area) { to[there].copy_from_slice(&data[here]); }
+                Ok(())
+            }
+            _ => Err(Error::Unknown),
+        }
+    }
+    /// The pixels of a part of an image; those of a depth image are floats.
+    pub fn download(&mut self, id: u32, area: Area, out: &mut [u8]) -> Result<(), Error> {
+        match (self.part_of(id, area, out.len())?, &mut self.place) {
+            (Image::There(i), Place::Device(d)) => Ok(d.download(&i, area, out)?),
+            (Image::Here(i), Place::Processor(p)) => {
+                match i.pixels {
+                    Pixels::Color(h) => { let from = p.images.raw(h).ok_or(Error::Unknown)?; for (there, here) in Processor::rows(i.size.0, area) { out[here].copy_from_slice(&from[there]); } }
+                    Pixels::Depth(n) => {
+                        let from = p.depths.get(&n).ok_or(Error::Unknown)?.values();
+                        for (there, here) in Processor::rows(i.size.0, area) { for (to, z) in out[here].chunks_exact_mut(4).zip(&from[there.start / 4..there.end / 4]) { to.copy_from_slice(&z.to_le_bytes()); } }
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(Error::Unknown),
+        }
+    }
+
+    /// A pipeline that draws, from the entry points of two SPIR-V modules.
+    pub fn render(&mut self, vertex: (&[u8], &str), fragment: (&[u8], &str), how: Drawing) -> Result<u32, Error> {
+        self.room()?;
+        let module = |b| Module::parse(b).map_err(|e| Error::Shader(e.into()));
+        let (vm, fm) = (module(vertex.0)?, module(fragment.0)?);
+        let p = match &mut self.place {
+            Place::Device(d) => Pipeline::There(d.render((&vm, vertex.1), (&fm, fragment.1), how)?),
+            Place::Processor(_) => {
+                let shader = |m, stage, entry| Shader::new(m, stage, entry).map(Arc::new).map_err(Error::Shader);
+                let (vs, fs) = (shader(&vm, Stage::Vertex, vertex.1)?, shader(&fm, Stage::Fragment, fragment.1)?);
+                let layout = Arc::new(Layout::of(&[&vs, &fs]).map_err(Error::Pipeline)?);
+                Pipeline::Draws(Arc::new(RenderPipeline::new(layout, vs, fs, how).map_err(Error::Pipeline)?))
+            }
+        };
+        self.keep(Thing::Pipeline(p))
+    }
+
+    pub(super) fn group_there(&mut self, p: &device::Pipeline, with: &[(u32, u32, With)]) -> Result<Thing, Error> {
+        enum Own { Buffer(device::Buffer), Image(device::Image), Nothing }
+        let mut own = Vec::new();
+        for w in with {
+            own.push(match w.2 {
+                With::Buffer(id) => match self.a_buffer(id)? { Buffer::There(b) => Own::Buffer(b.clone()), Buffer::Here(_) => return Err(Error::Unknown) },
+                With::Texture(id, _) | With::TextureAndSampler(id, ..) | With::Image(id) => match self.an_image(id)? { Image::There(i) => Own::Image(i.clone()), Image::Here(_) => return Err(Error::Unknown) },
+                With::Sampler(_) => Own::Nothing,
+            });
+        }
+        let them: Vec<_> = with.iter().zip(&own).filter_map(|(&(set, binding, w), o)| Some((set, binding, match (w, o) {
+            (With::Buffer(_), Own::Buffer(b)) => Given::Buffer(b), (With::Texture(_, s), Own::Image(i)) => Given::Texture(i, s), (With::TextureAndSampler(_, s, x), Own::Image(i)) => Given::TextureAndSampler(i, s, x),
+            (With::Image(_), Own::Image(i)) => Given::Image(i), (With::Sampler(x), _) => Given::Sampler(x), _ => return None,
+        }))).collect();
+        let Place::Device(d) = &mut self.place else { return Err(Error::Unknown) };
+        Ok(Thing::There(d.group(p, &them)?))
+    }
+    pub(super) fn group_here(&mut self, p: Pipeline, with: &[(u32, u32, With)]) -> Result<Thing, Error> {
+        let layout = match &p { Pipeline::Here(p) => p.layout().clone(), Pipeline::Draws(p) => p.layout().clone(), Pipeline::There(_) => return Err(Error::Unknown) };
+        let (mut sets, mut held, mut images) = (BTreeMap::<u32, Vec<(u32, Bound)>>::new(), Vec::new(), Needed::new());
+        for slot in layout.slots() { sets.entry(slot.set).or_default(); }
+        for &(set, binding, w) in with {
+            let wrong = Error::Binding { set, binding };
+            let slot = layout.slots().iter().find(|s| (s.set, s.binding) == (set, binding));
+            // An image as it is needed, and its handle.
+            let mut seen = |id, state| -> Result<ImageHandle, Error> {
+                let Image::Here(i) = self.an_image(id)? else { return Err(Error::Unknown) };
+                let (Pixels::Color(h), true) = (i.pixels, state != ImageState::Storage || i.holds == Holds::Color(Format::Rgba8)) else { return Err(wrong) };
+                need(&mut images, i, state)?;
+                Ok(h)
+            };
+            let bound = match w {
+                With::Buffer(id) => {
+                    let Buffer::Here(b) = self.a_buffer(id)? else { return Err(Error::Unknown) };
+                    if slot.is_none_or(|s| b.what != if s.kind == Kind::Uniform { Use::Uniform } else { Use::Storage }) { return Err(wrong); }
+                    held.push(b.clone());
+                    Bound::Buffer { buffer: b.handle, offset: 0, bytes: None }
+                }
+                With::Texture(id, space) => Bound::Texture(seen(id, ImageState::ShaderRead)?, space),
+                With::TextureAndSampler(id, space, x) => Bound::TextureAndSampler(seen(id, ImageState::ShaderRead)?, space, x),
+                With::Image(id) => Bound::Image(seen(id, ImageState::Storage)?),
+                With::Sampler(x) => Bound::Sampler(x),
+            };
+            if slot.is_none() { return Err(wrong); }
+            sets.entry(set).or_default().push((binding, bound));
+        }
+        let Place::Processor(at) = &mut self.place else { return Err(Error::Unknown) };
+        let mut groups = Vec::new();
+        for (set, bound) in sets {
+            groups.push(Arc::new(pipeline::Group::new(&layout, set, &bound, &at.buffers).map_err(|e| match e { pipeline::Error::Group { set, binding } => Error::Binding { set, binding }, _ => Error::Limit })?));
+        }
+        Ok(Thing::Here { pipeline: p, groups, images, _buffers: held })
+    }
+
+    /// Draws a pass. When this returns it is done, all of it or nothing.
+    pub fn pass(&mut self, pass: &Pass) -> Result<(), Error> {
+        let (target, depth) = (self.an_image(pass.target)?.clone(), pass.depth_image.map(|d| self.an_image(d).cloned()).transpose()?);
+        match (target, depth) {
+            (Image::There(t), None) => self.pass_there(pass, &t, None),
+            (Image::There(t), Some(Image::There(d))) => self.pass_there(pass, &t, Some(&d)),
+            (Image::Here(t), None) => self.pass_here(pass, &t, None),
+            (Image::Here(t), Some(Image::Here(d))) => self.pass_here(pass, &t, Some(&d)),
+            _ => Err(Error::Unknown),
+        }
+    }
+    fn pass_there(&mut self, pass: &Pass, target: &device::Image, depth: Option<&device::Image>) -> Result<(), Error> {
+        let Place::Device(device) = &mut self.place else { return Err(Error::Unknown) };
+        let things = &self.things;
+        let buffer = |id: u32| match things.get(&id) { Some(Thing::Buffer(Buffer::There(b))) => Ok(b), _ => Err(Error::Unknown) };
+        let mut draws = Vec::new();
+        for d in &pass.draws {
+            let Some(Thing::Pipeline(Pipeline::There(pipeline))) = things.get(&d.pipeline) else { return Err(Error::Unknown) };
+            let group = match d.group { None => None, Some(g) => match things.get(&g) { Some(Thing::There(g)) => Some(g), _ => return Err(Error::Unknown) } };
+            let mut vertices = Vec::new();
+            for v in &d.vertices { vertices.push((buffer(v.0)?, u64::from(v.1))); }
+            let indices = match d.indices { None => None, Some((b, at, f)) => Some((buffer(b)?, u64::from(at), f)) };
+            draws.push(device::Draw { pipeline, group, push: &d.push, vertices, indices, range: d.range.clone(), copies: d.copies.clone(), base_vertex: d.base_vertex, viewport: d.viewport, scissor: d.scissor });
+        }
+        Ok(device.pass(&device::Pass { area: pass.area, color: pass.color, space: pass.space, depth: pass.depth, draws }, target, depth)?)
+    }
+    fn pass_here(&mut self, pass: &Pass, target: &Arc<Seen>, depth: Option<&Arc<Seen>>) -> Result<(), Error> {
+        let Place::Processor(p) = &mut self.place else { return Err(Error::Unknown) };
+        let things = &self.things;
+        let buffer = |id: u32, what| match things.get(&id) { Some(Thing::Buffer(Buffer::Here(b))) if b.what == what => Ok(b.handle), Some(Thing::Buffer(_)) => Err(Error::Range), _ => Err(Error::Unknown) };
+        let (Pixels::Color(to), mut needs) = (target.pixels, Needed::new()) else { return Err(Error::Target) };
+        need(&mut needs, target, ImageState::ColorAttachment)?;
+        let deep = match depth.map(|d| d.pixels) { None => None, Some(Pixels::Depth(n)) => Some(n), Some(Pixels::Color(_)) => return Err(Error::Target) };
+        let mut draws = Vec::new();
+        for d in &pass.draws {
+            let Some(Thing::Pipeline(pipeline)) = things.get(&d.pipeline) else { return Err(Error::Unknown) };
+            let Pipeline::Draws(pipeline) = pipeline else { return Err(Error::Unsupported) };
+            let groups = match d.group {
+                None => match pipeline.layout().slots().first() { Some(s) => return Err(Error::Binding { set: s.set, binding: s.binding }), None => Vec::new() },
+                Some(g) => {
+                    let Some(Thing::Here { groups, images, .. }) = things.get(&g) else { return Err(Error::Unknown) };
+                    for (i, state) in images { need(&mut needs, i, *state)?; }
+                    groups.clone()
+                }
+            };
+            let mut vertex_buffers = Vec::new();
+            for v in &d.vertices { vertex_buffers.push((buffer(v.0, Use::Vertex)?, v.1 as usize)); }
+            let indices = match d.indices { None => None, Some((b, at, f)) => Some((buffer(b, Use::Index)?, at as usize, f)) };
+            draws.push(pipeline::Draw { pipeline: pipeline.clone(), groups, push: d.push.clone(), vertex_buffers, indices, range: d.range.clone(), copies: d.copies.clone(), base_vertex: d.base_vertex, viewport: d.viewport, scissor: d.scissor });
+        }
+        p.arrange(&needs)?;
+        p.queue.limit_steps(self.steps);
+        let pass = pipeline::Pass { area: pass.area, color: pass.color, space: pass.space, depth: pass.depth, draws };
+        let deep = match deep { None => None, Some(n) => Some(p.depths.get_mut(&n).ok_or(Error::Unknown)?) };
+        p.queue.submit_shaded_pass(&pass, &mut p.images, &mut p.buffers, to, deep).map(|_| ()).map_err(run_error)
+    }
+}
+/// What the processor's queue says no to, in the words of a worker.
+pub(super) fn run_error(e: RunError) -> Error {
+    match e {
+        RunError::Shader { fault: Fault::Fuel | Fault::Unreachable | Fault::Barrier, .. } => Error::Endless,
+        RunError::Aliased { .. } => Error::Aliased,
+        RunError::Target { .. } => Error::Target,
+        RunError::Range { .. } | RunError::Submit { .. } => Error::Range,
+        RunError::NoGroup { .. } => Error::Unknown,
+        _ => Error::Limit,
+    }
+}

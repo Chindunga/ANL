@@ -3,9 +3,9 @@
 #[allow(dead_code)]
 #[path = "shaders/jobs.rs"]
 mod jobs;
-#[path = "venus/run.rs"]
+#[path = "compute/run.rs"]
 mod run;
-use aurora_gfx::agx::venus::{call::Memory, device::{Device, Error, Host, Limits, Lost, Until}};
+use aurora_gfx::agx::{compute::{self, Worker}, venus::{call::Memory, device::{Device, Error, Host, Limits, Lost, Until, Use}}};
 use std::collections::HashMap;
 
 static TALK: &[u8] = include_bytes!("venus/talk.bin");
@@ -42,16 +42,18 @@ impl Host for Parrot {
     fn write(&mut self, w: u32, at: u64, data: &[u8]) -> Result<(), Lost> { self.windows.get_mut(&w).unwrap()[at as usize..][..data.len()].copy_from_slice(data); Ok(()) }
     fn read(&mut self, w: u32, at: u64, out: &mut [u8]) -> Result<(), Lost> { out.copy_from_slice(&self.windows[&w][at as usize..][..out.len()]); Ok(()) }
 }
-fn job() -> jobs::Job { jobs::all().into_iter().find(|j| j.name == "flow").unwrap() }
 fn limits() -> Limits { Limits { bytes: 1 << 20, ..Limits::default() } }
-/// The whole of it: open, one job, close. What came of the job, and what is left of the other side.
-fn all_of_it(p: Parrot) -> (Result<Vec<(String, Vec<u8>)>, Error>, Option<Parrot>) {
-    let mut d = match Device::open(Parrot { most: limits().bytes, ..p }, limits()) { Ok(d) => d, Err(e) => return (Err(e), None) };
-    let r = run::run(&mut d, &job(), true);
+/// The whole of it: open, the jobs, close. What came of them, and what is left of the other side.
+fn all_of_it(p: Parrot) -> (Result<Vec<(String, Vec<u8>)>, compute::Error>, Option<Parrot>) {
+    let d = match Device::open(Parrot { most: limits().bytes, ..p }, limits()) { Ok(d) => d, Err(e) => return (Err(e.into()), None) };
+    let mut w = Worker::on_device(d, compute::Limits::default());
+    let r = run::kept().iter().map(|j| run::run(&mut w, j, true)).collect::<Result<Vec<_>, _>>().map(|r| r.concat());
+    let mut d = w.into_device().unwrap();
     d.sweep();
+    d.rest();
     assert_eq!(d.used(), 0);
-    if matches!(r, Err(Error::Lost)) { assert!(d.is_lost()); }
-    if d.is_lost() { let n = d.host().at; assert_eq!(d.buffer(64, aurora_gfx::agx::venus::device::Use::Storage).err(), Some(Error::Lost)); assert_eq!(d.host().at, n, "a lost device was spoken to"); }
+    if matches!(r, Err(compute::Error::Lost)) { assert!(d.is_lost()); }
+    if d.is_lost() { let n = d.host().at; assert_eq!(d.buffer(64, Use::Storage).err(), Some(Error::Lost)); assert_eq!(d.host().at, n, "a lost device was spoken to"); }
     (r, Some(d.close()))
 }
 
@@ -71,7 +73,7 @@ fn a_silent_device_is_lost() {
     for n in 0..talk().len() {
         let (r, p) = all_of_it(Parrot { silent_from: Some(n), ..Parrot::default() });
         if let Some(p) = &p { assert_eq!(p.at, n + 1, "after message {n}"); }
-        if p.is_none() { assert_eq!(r.err(), Some(Error::Lost)); }
+        if p.is_none() { assert_eq!(r.err(), Some(compute::Error::Lost)); }
     }
 }
 

@@ -1,4 +1,4 @@
-//! The GPU worker: computes with one program's shaders (docs/AGX.md).
+//! The GPU worker: computes and draws with one program's shaders (docs/AGX.md).
 //!
 //! The kernel starts one `gpud` for each program that asks, under the GPU account, with a system-call filter that leaves it the
 //! console, memory and messages: no files, processes, sockets or devices. Shaders are read and checked here, so a broken one can
@@ -6,7 +6,7 @@
 //!
 //! Where the host takes Vulkan calls the kernel gives the worker a box for messages to the display driver, and a part of the
 //! device's memory (`abi/gpubox.rs`). It writes the calls itself (`gfx/src/agx/venus.rs`), and the buffers are in memory that both it
-//! and the GPU see, so nothing is copied on the way. Everywhere else it computes on the processor, with the same results. When the
+//! and the GPU see, so nothing is copied on the way. Everywhere else it works on the processor, with the same results. When the
 //! device is lost it says so and ends; that also ends whatever the GPU still does for it.
 #![no_std]
 #![no_main]
@@ -31,7 +31,8 @@ entry!(main);
 static ALLOC: UserHeap = UserHeap::empty();
 /// Mapped up front and filled in as it is touched, like the heap, whose size the kernel says.
 const STACK_BYTES: usize = 2 << 20;
-/// Buffers may be this part of the heap where they are in it (3/8), and so much where they are in the device's memory.
+/// Buffers may be this part of the heap where they are in it (3/8), and so much where they are in the device's memory. For
+/// images it is a quarter: a pass draws on copies, and those need room, too.
 const BUFFERS: u64 = 48 << 20;
 /// How long the device may take over one thing, and how often the driver is asked whether it is still there.
 const LIMIT_MS: u64 = 5000;
@@ -206,7 +207,7 @@ fn place(s: &Start) -> Worker<Gpu> {
     let on = Gpu::open(s.line).ok_or("the driver did not make a context").and_then(|g| {
         // (Memory for buffers beyond what a program may have: the device rounds up.)
         Device::open(g, device::Limits { stream: STREAM_BYTES, ..device::Limits::default() }).map_err(|_| "no Vulkan device that fits")
-    });
+    }).and_then(|d| if d.adapter.draws { Ok(d) } else { Err("a device that cannot draw") });
     match on {
         Ok(d) => {
             let v = d.adapter.version;
@@ -216,7 +217,7 @@ fn place(s: &Start) -> Worker<Gpu> {
         Err(e) => {
             if s.line.0 != 0 { s.p.log(|l| l.s("not on the GPU: ").s(e)); }
             s.p.log(|l| l.s("computes on the processor"));
-            Worker::on_processor(compute::Limits { bytes: BUFFERS.min(s.heap as u64 / 8 * 3), steps: STEPS, ..limits })
+            Worker::on_processor(compute::Limits { bytes: BUFFERS.min(s.heap as u64 / 8 * 3), images: limits.images.min(s.heap as u64 / 4), steps: STEPS, ..limits })
         }
     }
 }
@@ -228,6 +229,7 @@ fn work(p: &mut Peer, w: &mut Worker<Gpu>, q: &Ask, more: &[u8]) -> Answer {
     if q.op == ipc::RUN {
         p.log(|l| l.s("ran ").u(q.b as u64).s(" x ").u(q.c as u64).s(" x ").u(q.d as u64).s(if a.state == ipc::DONE { " workgroups in " } else { " workgroups, not to the end, in " }).u(uptime_ms() - t0).s(" ms"));
     }
+    if q.op == ipc::PASS { p.log(|l| l.s(if a.state == ipc::DONE { "drew a pass in " } else { "drew no pass, in " }).u(uptime_ms() - t0).s(" ms")); }
     a
 }
 

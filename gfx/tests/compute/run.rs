@@ -1,25 +1,71 @@
 //! The jobs of shaders/jobs.rs as a program would have `gpud` do them.
 use crate::jobs;
-use aurora_gfx::agx::{compute::{Error, Worker}, venus::device::{Host, Use}};
+use aurora_gfx::agx::{compute::{Draw, Error, Pass, With, Worker}, pipeline::{Attribute, Drawing, Load, VertexBuffer, Viewport}, render::Area, venus::device::{Holds, Host, Use}, Format};
 
-/// What the job left in the storage buffers, by their names. None: it is not compute work with buffers alone.
-pub fn run<H: Host>(w: &mut Worker<H>, job: &jobs::Job, optimized: bool) -> Option<Result<Vec<(String, Vec<u8>)>, Error>> {
-    let jobs::Work::Compute(name, count) = &job.work else { return None };
-    if job.res.iter().any(|r| !matches!(r, jobs::Res::Buffer { .. })) { return None; }
-    Some((|| {
-        let p = w.pipeline(jobs::spirv(&if optimized { format!("{name}.o") } else { (*name).into() }), "main")?;
-        let (mut with, mut out) = (Vec::new(), Vec::new());
-        for r in &job.res {
-            let jobs::Res::Buffer { at, uniform, data } = r else { continue };
-            let b = w.buffer(data.len() as u64, if *uniform { Use::Uniform } else { Use::Storage })?;
-            w.write(b, 0, data)?;
-            with.push((at.0, at.1, b));
-            if !uniform { out.push((format!("{}.{}.{}.out", job.name, at.0, at.1), b, data.len())); }
+/// Those whose messages to a device are kept for the host tests (tests/venus/talk.bin): one that computes, one that draws.
+#[allow(dead_code)]
+pub fn kept() -> Vec<jobs::Job> { jobs::all().into_iter().filter(|j| ["flow", "solid"].contains(&j.name)).collect() }
+
+pub fn all(size: (u32, u32)) -> Area { Area::new(0, 0, size.0 as usize, size.1 as usize).unwrap() }
+fn area(s: (u32, u32, u32, u32)) -> Area { Area::new(s.0 as usize, s.1 as usize, s.2 as usize, s.3 as usize).unwrap() }
+pub fn module(name: &str, optimized: bool) -> &'static [u8] { jobs::spirv(&if optimized { format!("{name}.o") } else { name.into() }) }
+pub fn how(p: &jobs::Picture) -> Drawing {
+    let buffers = p.vertices.iter().map(|v| VertexBuffer { stride: v.stride, per_copy: v.per_copy, attributes: v.attributes.iter().map(|&(location, offset, format)| Attribute { location, offset, format }).collect() }).collect();
+    Drawing { buffers, topology: p.topology, cull: p.cull, front: p.front, depth: p.depth, blend: p.blend, space: p.space, format: Format::Rgba8 }
+}
+pub fn filled<H: Host>(w: &mut Worker<H>, data: &[u8], what: Use) -> Result<u32, Error> {
+    let b = w.buffer(data.len().next_multiple_of(4) as u64, what)?;
+    w.write(b, 0, data)?;
+    Ok(b)
+}
+pub fn pixels<H: Host>(w: &mut Worker<H>, image: u32, size: (u32, u32)) -> Result<Vec<u8>, Error> {
+    let mut v = vec![0; (size.0 * size.1 * 4) as usize];
+    w.download(image, all(size), &mut v)?;
+    Ok(v)
+}
+
+/// What the job left in the storage buffers and images, by their names. Lets go of all it made.
+pub fn run<H: Host>(w: &mut Worker<H>, job: &jobs::Job, optimized: bool) -> Result<Vec<(String, Vec<u8>)>, Error> {
+    let (mut with, mut made, mut out) = (Vec::new(), Vec::new(), Vec::new());
+    let mut image = |w: &mut Worker<H>, size: (u32, u32), data: &[u8]| { let i = w.image(size.0, size.1, Holds::Color(Format::Rgba8))?; made.push(i); w.upload(i, all(size), data)?; Ok::<_, Error>(i) };
+    let mut results = Vec::new();
+    for r in &job.res {
+        let (at, thing) = match r {
+            jobs::Res::Buffer { at, uniform, data } => {
+                let b = filled(w, data, if *uniform { Use::Uniform } else { Use::Storage })?;
+                results.push((*at, b, (!uniform).then_some(data.len()), None));
+                (at, With::Buffer(b))
+            }
+            jobs::Res::Texture { at, size, data, space, sampler } => { let i = image(w, *size, data)?; (at, sampler.map_or(With::Texture(i, *space), |s| With::TextureAndSampler(i, *space, s))) }
+            jobs::Res::Image { at, size, data } => { let i = image(w, *size, data)?; results.push((*at, i, None, Some(*size))); (at, With::Image(i)) }
+            jobs::Res::Sampler { at, sampler } => (at, With::Sampler(*sampler)),
+        };
+        with.push((at.0, at.1, thing));
+    }
+    match &job.work {
+        jobs::Work::Compute(name, count) => {
+            let p = w.pipeline(module(name, optimized), "main")?;
+            let g = w.group(p, &with)?;
+            w.run(g, &job.push, *count)?;
+            made.extend([p, g]);
         }
-        let g = w.group(p, &with)?;
-        w.run(g, &job.push, *count)?;
-        let got = out.into_iter().map(|(n, b, len)| { let mut v = vec![0; len]; w.read(b, 0, &mut v)?; Ok((n, v)) }).collect();
-        for id in with.iter().map(|b| b.2).chain([p, g]) { w.drop(id)?; }
-        got
-    })())
+        jobs::Work::Draw(p) => {
+            let pipeline = w.render((module(p.shaders[0], optimized), "main"), (module(p.shaders[1], optimized), "main"), how(p))?;
+            let group = w.group(pipeline, &with)?;
+            let vertices = p.vertices.iter().map(|v| Ok((filled(w, &v.data, Use::Vertex)?, 0))).collect::<Result<Vec<_>, Error>>()?;
+            let indices = p.indices.as_ref().map(|(f, data)| Ok::<_, Error>((filled(w, data, Use::Index)?, 0, *f))).transpose()?;
+            let (target, depth) = (w.image(p.size.0, p.size.1, Holds::Color(Format::Rgba8))?, w.image(p.size.0, p.size.1, Holds::Depth)?);
+            made.extend([pipeline, group, target, depth].into_iter().chain(vertices.iter().map(|v| v.0)).chain(indices.map(|i| i.0)));
+            let draw = Draw { pipeline, group: Some(group), push: job.push.clone(), vertices, indices, range: p.first..p.first + p.count, copies: 0..p.copies, base_vertex: p.base, viewport: p.viewport.unwrap_or(Viewport::whole(p.size.0, p.size.1)), scissor: p.scissor.map(area) };
+            w.pass(&Pass { target, depth_image: Some(depth), area: all(p.size), color: Load::Clear(p.clear), space: p.space, depth: Load::Clear(1.0), draws: vec![draw] })?;
+            for (i, name) in [(target, "color"), (depth, "depth")] { out.push((format!("{}.{name}", job.name), pixels(w, i, p.size)?)); }
+        }
+    }
+    for (at, id, bytes, size) in results {
+        let name = format!("{}.{}.{}.out", job.name, at.0, at.1);
+        if let Some(n) = bytes { let mut v = vec![0; n]; w.read(id, 0, &mut v)?; out.push((name, v)); } else if let Some(size) = size { out.push((name, pixels(w, id, size)?)); }
+        if size.is_none() { made.push(id); }
+    }
+    for id in made { w.drop(id)?; }
+    Ok(out)
 }

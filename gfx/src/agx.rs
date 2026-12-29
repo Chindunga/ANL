@@ -458,7 +458,8 @@ pub mod render {
             Ok(Self { bounds: (x, y, right, bottom) })
         }
 
-        pub(super) fn bounds(self) -> (usize, usize, usize, usize) { self.bounds }
+        /// Left, top, right, bottom.
+        pub fn bounds(self) -> (usize, usize, usize, usize) { self.bounds }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

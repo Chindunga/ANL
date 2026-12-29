@@ -1,7 +1,7 @@
-//! Computing with shaders of the app's own (1.24): what an app asks for, one after the other.
+//! Computing (1.24) and drawing (1.25) with shaders of the app's own: what an app asks for, one after the other.
 //!
-//! An app brings compute shaders (SPIR-V; what they may use is in docs/AGX.md) and data. A process of the system's own, locked in
-//! so that it can only compute, checks the shaders and runs them: on the GPU where the system can use one, elsewhere on the
+//! An app brings shaders (SPIR-V; what they may use is in docs/AGX.md) and data. A process of the system's own, locked in so
+//! that it can only compute, checks the shaders and runs them: on the GPU where the system can use one, elsewhere on the
 //! processor, with the same results. A shader that is broken, or never ends, can harm neither the app nor the screen.
 //!
 //! Nothing here waits. Everything that is asked for is done in that order, and may name what was made before it at once;
@@ -9,7 +9,10 @@
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
-use gfx::agx::compute::serve::ipc::{self, Answer, Ask};
+use gfx::agx::compute::{self, serve::ipc::{self, Answer, Ask}, wire};
+pub use gfx::agx::pipeline::{Attribute, ColorBlend, Compare, Cull, Depth, Drawing, Front, IndexFormat, Load, Sampler, Topology, VertexBuffer, VertexFormat, Viewport, Wrap};
+pub use gfx::agx::{render::{Area, ColorSpace, Filter}, Format};
+use core::ops::Range;
 
 /// The way to the worker: a channel, and memory that both have.
 pub trait Wire {
@@ -26,10 +29,15 @@ pub struct Gone;
 pub const PART: usize = ipc::DATA_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind { Uniform, Storage }
+pub enum Kind { Uniform, Storage,
+    /// Corners and their numbers, for passes (1.25).
+    Vertex, Index }
 /// Numbers given by a [`Queue`]. One means nothing to another queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Buffer(u32);
+/// Colours, or how near what was drawn is (1.25).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Image(u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pipeline(u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -40,21 +48,71 @@ pub struct Work(u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Reading(u32);
 
+/// What a pipeline finds at one of its bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bound {
+    Buffer(Buffer),
+    /// [`ColorSpace::Srgb`]: the shader sees light; `Encoded`: the numbers as they are.
+    Texture(Image, ColorSpace),
+    Sampler(Sampler),
+    TextureAndSampler(Image, ColorSpace, Sampler),
+    /// To read and write pixels by their place, as numbers. Only one of [`Format::Rgba8`].
+    Image(Image),
+}
+impl From<Buffer> for Bound { fn from(b: Buffer) -> Self { Bound::Buffer(b) } }
+
+/// Triangles, or as many as there are copies of them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Draw {
+    pub pipeline: Pipeline, pub group: Option<Group>, pub push: Vec<u8>,
+    /// A buffer and the byte it begins at, for every [`VertexBuffer`] of the pipeline.
+    pub vertices: Vec<(Buffer, u32)>,
+    /// Which corners, if not one after the other: a buffer, the byte it begins at, and how long a number is.
+    pub indices: Option<(Buffer, u32, IndexFormat)>,
+    /// Of the indices if there are any, else of the corners.
+    pub range: Range<u32>, pub copies: Range<u32>,
+    /// Added to every index.
+    pub base_vertex: i32,
+    /// Where -1 to 1 is on the image; the top is -1.
+    pub viewport: Viewport,
+    /// Nothing is drawn outside of it.
+    pub scissor: Option<Area>,
+}
+impl Draw {
+    pub fn new(pipeline: Pipeline, viewport: Viewport, range: Range<u32>) -> Self {
+        Draw { pipeline, group: None, push: Vec::new(), vertices: Vec::new(), indices: None, range, copies: 0..1, base_vertex: 0, viewport, scissor: None }
+    }
+}
+/// Draws on an image, inside `area`, one after the other: all of them, or nothing if one is refused.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pass {
+    pub target: Image,
+    /// Of the same size. Pipelines with a [`Depth`] need one.
+    pub depth_image: Option<Image>,
+    pub area: Area,
+    /// What the area is before the first draw. A colour to clear it to is light where `space` says so.
+    pub color: Load<[f32; 4]>, pub space: ColorSpace, pub depth: Load<f32>,
+    pub draws: Vec<Draw>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// Something that is not there (also because making it was refused), or outside of a buffer, or not in whole words.
+    /// Something that is not there (also because making it was refused), or outside of a buffer or image, or not in whole words, or
+    /// an image that a pipeline cannot draw on, or that is used in two ways at once.
     Wrong,
     /// More than an app may have, or than the GPU can do.
     Limit,
     /// The shader is not valid, or uses what is not in the subset; the word of the module this is about.
     Shader(u32),
-    /// A buffer is missing or unsuitable here.
+    /// What is to be here is missing or unsuitable.
     Binding { set: u32, binding: u32 },
+    /// The shaders of a pipeline and what it draws do not go together; at this location, if it is about one (1.25).
+    Parts(Option<u32>),
     /// The work did not come to its end. It changed nothing.
     Endless,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum What { Buffer(Buffer), Pipeline(Pipeline), Group(Group), Write(Buffer), Read(Reading), Run(Work) }
+pub enum What { Buffer(Buffer), Image(Image), Upload(Image), Pipeline(Pipeline), Group(Group), Write(Buffer), Read(Reading), Run(Work) }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Said {
     /// Once, first: whether a GPU does the work, and how many bytes all buffers together may have.
@@ -72,18 +130,44 @@ enum Job {
     Buffer { new: u32, bytes: u32, kind: Kind },
     Write { to: Buffer, at: u32, data: Vec<u8>, sent: usize },
     Read { r: Reading, from: Buffer, at: u32, data: Vec<u8>, got: usize },
+    Image { new: u32, size: (u32, u32), holds: u32 },
+    Upload { to: Image, part: Part, data: Vec<u8>, sent: usize },
+    Download { r: Reading, from: Image, part: Part, data: Vec<u8>, got: usize },
     Pipeline { new: u32, module: Vec<u8>, entry: String },
-    Group { new: u32, of: Pipeline, with: Vec<(u32, u32, Buffer)> },
+    Render { new: u32, modules: Vec<u8>, vertex: u32, names: String, how: Drawing },
+    Group { new: u32, of: Pipeline, with: Vec<(u32, u32, Bound)> },
+    Pass { w: Work, pass: Pass },
     Run { w: Work, g: Group, push: Vec<u8>, count: [u32; 3] },
     Drop(u32),
+    /// Refused before it is asked for.
+    Never(What),
 }
 impl Job {
     fn what(&self) -> Option<What> {
         Some(match self {
-            Job::About | Job::Drop(_) => return None,
-            Job::Buffer { new, .. } => What::Buffer(Buffer(*new)), Job::Pipeline { new, .. } => What::Pipeline(Pipeline(*new)), Job::Group { new, .. } => What::Group(Group(*new)),
-            Job::Write { to, .. } => What::Write(*to), Job::Read { r, .. } => What::Read(*r), Job::Run { w, .. } => What::Run(*w),
+            Job::About | Job::Drop(_) => return None, Job::Never(w) => *w,
+            Job::Buffer { new, .. } => What::Buffer(Buffer(*new)), Job::Pipeline { new, .. } | Job::Render { new, .. } => What::Pipeline(Pipeline(*new)), Job::Group { new, .. } => What::Group(Group(*new)),
+            Job::Write { to, .. } => What::Write(*to), Job::Read { r, .. } | Job::Download { r, .. } => What::Read(*r), Job::Run { w, .. } | Job::Pass { w, .. } => What::Run(*w),
+            Job::Image { new, .. } => What::Image(Image(*new)), Job::Upload { to, .. } => What::Upload(*to),
         })
+    }
+}
+/// A part of an image, and how it goes there or comes from there: as many rows at once as fit the shared memory.
+#[derive(Clone, Copy)]
+struct Part { x: u32, y: u32, width: u32, height: u32 }
+impl Part {
+    fn of(a: Area) -> Option<Part> {
+        let (l, t, r, b) = a.bounds();
+        let n = |v: usize| u16::try_from(v).ok().map(u32::from);
+        (n(r).is_some() && n(b).is_some()).then_some(Part { x: n(l)?, y: n(t)?, width: n(r - l)?, height: n(b - t)? })
+    }
+    fn bytes(self) -> usize { self.width as usize * self.height as usize * 4 }
+    /// The rows that come after `done` bytes, as a request says them, and their bytes.
+    fn next(self, done: usize) -> ([u32; 2], usize) {
+        let row = self.width as usize * 4;
+        let first = (done / row) as u32;
+        let rows = ((PART / row) as u32).min(self.height - first);
+        ([(self.y + first) << 16 | self.x, rows << 16 | self.width], rows as usize * row)
     }
 }
 /// What there is to send for a job.
@@ -117,12 +201,45 @@ impl<W: Wire> Queue<W> {
     pub fn read(&mut self, from: Buffer, at: u32, n: usize) -> Reading { let r = Reading(self.name()); self.add(Job::Read { r, from, at, data: alloc::vec![0; n], got: 0 }); r }
     /// A compute shader: a SPIR-V module, and the name of its entry point.
     pub fn pipeline(&mut self, module: &[u8], entry: &str) -> Pipeline { let new = self.name(); self.add(Job::Pipeline { new, module: module.into(), entry: entry.into() }); Pipeline(new) }
-    /// The buffers for a pipeline: (set, binding, buffer) for each of its bindings.
-    pub fn group(&mut self, of: Pipeline, with: &[(u32, u32, Buffer)]) -> Group { let new = self.name(); self.add(Job::Group { new, of, with: with.into() }); Group(new) }
+    /// What a pipeline works with: (set, binding, buffer) for each of its bindings, or (1.25) one of the things in [`Bound`].
+    pub fn group<T: Copy + Into<Bound>>(&mut self, of: Pipeline, with: &[(u32, u32, T)]) -> Group {
+        let new = self.name();
+        self.add(Job::Group { new, of, with: with.iter().map(|&(set, binding, t)| (set, binding, t.into())).collect() });
+        Group(new)
+    }
     /// Runs the pipeline of a group for so many workgroups, with these push constants.
     pub fn run(&mut self, g: Group, push: &[u8], count: [u32; 3]) -> Work { let w = Work(self.name()); self.add(Job::Run { w, g, push: push.into(), count }); w }
+
+    /// An image of colours, all clear (1.25).
+    pub fn image(&mut self, width: u32, height: u32, format: Format) -> Image { self.any_image(width, height, match format { Format::Rgba8 => ipc::RGBA, Format::Bgra8 => ipc::BGRA }) }
+    /// An image for how near things are, from 0 to 1: as far as can be (1.25).
+    pub fn depth_image(&mut self, width: u32, height: u32) -> Image { self.any_image(width, height, ipc::DEPTH) }
+    fn any_image(&mut self, width: u32, height: u32, holds: u32) -> Image { let new = self.name(); self.add(Job::Image { new, size: (width, height), holds }); Image(new) }
+    /// Puts pixels into a part of an image of colours, row after row, 4 bytes each in the order of its format (1.25).
+    pub fn upload(&mut self, to: Image, area: Area, data: Vec<u8>) {
+        match Part::of(area).filter(|p| p.bytes() == data.len()) { Some(part) => self.add(Job::Upload { to, part, data, sent: 0 }), None => self.no(What::Upload(to)) }
+    }
+    /// Asks for the pixels of a part of an image; those of a depth image are floats (1.25). They come as [`Said::Data`].
+    pub fn download(&mut self, from: Image, area: Area) -> Reading {
+        let r = Reading(self.name());
+        match Part::of(area) { Some(part) => self.add(Job::Download { r, from, part, data: alloc::vec![0; part.bytes()], got: 0 }), None => self.no(What::Read(r)) }
+        r
+    }
+    /// Says no to what cannot even be asked for.
+    fn no(&mut self, w: What) { self.add(Job::Never(w)); }
+    /// A pipeline that draws triangles, from a shader for corners and one for pixels: SPIR-V modules, and the names of their entry
+    /// points (1.25).
+    pub fn render(&mut self, vertex: (&[u8], &str), fragment: (&[u8], &str), how: Drawing) -> Pipeline {
+        let new = self.name();
+        self.add(Job::Render { new, modules: [vertex.0, fragment.0].concat(), vertex: vertex.0.len() as u32, names: [vertex.1, "\0", fragment.1].concat(), how });
+        Pipeline(new)
+    }
+    /// Draws (1.25). When that is done [`Said::Done`] comes.
+    pub fn pass(&mut self, pass: Pass) -> Work { let w = Work(self.name()); self.add(Job::Pass { w, pass }); w }
+
     /// Lets go of something, once what was asked for before is done. What still needs it keeps it.
     pub fn drop_buffer(&mut self, b: Buffer) { self.add(Job::Drop(b.0)); }
+    pub fn drop_image(&mut self, i: Image) { self.add(Job::Drop(i.0)); }
     pub fn drop_pipeline(&mut self, p: Pipeline) { self.add(Job::Drop(p.0)); }
     pub fn drop_group(&mut self, g: Group) { self.add(Job::Drop(g.0)); }
 
@@ -170,7 +287,8 @@ impl<W: Wire> Queue<W> {
         let ask = |op, a| Next::Ask(op, a, Vec::new());
         match &*j {
             Job::About => ask(ipc::ABOUT, [0; 4]),
-            Job::Buffer { bytes, kind, .. } => ask(ipc::BUFFER, [*bytes, match kind { Kind::Uniform => ipc::UNIFORM, Kind::Storage => ipc::STORAGE }, 0, 0]),
+            Job::Buffer { bytes, kind, .. } => ask(ipc::BUFFER, [*bytes, match kind { Kind::Uniform => ipc::UNIFORM, Kind::Storage => ipc::STORAGE, Kind::Vertex => ipc::VERTEX, Kind::Index => ipc::INDEX }, 0, 0]),
+            Job::Image { size, holds, .. } => ask(ipc::IMAGE, [size.0, size.1, *holds, 0]),
             Job::Write { to, at, data, sent } => {
                 let part = &data[*sent..data.len().min(sent + PART)];
                 let at = u32::try_from(*sent).ok().and_then(|s| at.checked_add(s));
@@ -196,15 +314,44 @@ impl<W: Wire> Queue<W> {
             }
             Job::Group { of, with, .. } => {
                 if with.len() > ipc::BINDINGS { return no(j, Error::Limit); }
-                let mut b = Vec::new();
-                for (set, binding, buffer) in with {
-                    let Some(buffer) = there(buffer.0) else { return no(j, Error::Binding { set: *set, binding: *binding }) };
-                    for w in [*set, *binding, buffer] { b.extend_from_slice(&w.to_le_bytes()); }
+                let mut all = Vec::new();
+                for &(set, binding, b) in with {
+                    let thing = match b {
+                        Bound::Buffer(b) => there(b.0).map(compute::With::Buffer), Bound::Sampler(s) => Some(compute::With::Sampler(s)), Bound::Image(i) => there(i.0).map(compute::With::Image),
+                        Bound::Texture(i, s) => there(i.0).map(|i| compute::With::Texture(i, s)), Bound::TextureAndSampler(i, s, x) => there(i.0).map(|i| compute::With::TextureAndSampler(i, s, x)),
+                    };
+                    let Some(thing) = thing else { return no(j, Error::Binding { set, binding }) };
+                    all.push((set, binding, thing));
                 }
                 let Some(p) = there(of.0) else { return no(j, Error::Wrong) };
+                let b = wire::group(&all);
                 w.put(&b);
-                ask(ipc::GROUP, [p, with.len() as u32, 0, 0])
+                ask(ipc::GROUP_OF, [p, b.len() as u32, 0, 0])
             }
+            Job::Upload { to, part, data, sent } => match there(to.0) {
+                Some(i) => { let ([at, size], n) = part.next(*sent); w.put(&data[*sent..sent + n]); ask(ipc::UPLOAD, [i, at, size, 0]) }
+                None => no(j, Error::Wrong),
+            },
+            Job::Download { from, part, got, .. } => match there(from.0) {
+                Some(i) => { let ([at, size], _) = part.next(*got); ask(ipc::DOWNLOAD, [i, at, size, 0]) }
+                None => no(j, Error::Wrong),
+            },
+            Job::Render { modules, vertex, names, how, .. } => {
+                let (of, mut b) = (modules.len(), wire::drawing(how));
+                if of + b.len() > PART || names.len() > ipc::MORE_MAX { return no(j, Error::Limit); }
+                let how = b.len() as u32;
+                b.splice(0..0, modules.iter().copied());
+                w.put(&b);
+                Next::Ask(ipc::RENDER, [*vertex, of as u32 - vertex, how, 0], names.as_bytes().into())
+            }
+            Job::Pass { pass, .. } => {
+                let Some(p) = known(pass, there) else { return no(j, Error::Wrong) };
+                let b = wire::pass(&p);
+                if b.len() > PART { return no(j, Error::Limit); }
+                w.put(&b);
+                ask(ipc::PASS, [b.len() as u32, 0, 0, 0])
+            }
+            Job::Never(_) => no(j, Error::Wrong),
             Job::Run { g, push, count, .. } => match there(g.0) {
                 _ if push.len() > ipc::MORE_MAX => no(j, Error::Limit),
                 Some(g) => Next::Ask(ipc::RUN, [g, count[0], count[1], count[2]], push.clone()),
@@ -219,7 +366,7 @@ impl<W: Wire> Queue<W> {
         let e = match a.state {
             ipc::DONE => None,
             ipc::WRONG => Some(Error::Wrong), ipc::LIMIT => Some(Error::Limit), ipc::SHADER => Some(Error::Shader(a.a)),
-            ipc::BINDING => Some(Error::Binding { set: a.a, binding: a.b }), ipc::ENDLESS => Some(Error::Endless),
+            ipc::BINDING => Some(Error::Binding { set: a.a, binding: a.b }), ipc::PARTS => Some(Error::Parts((a.a != ipc::NOWHERE).then_some(a.a))), ipc::ENDLESS => Some(Error::Endless),
             _ => return self.lost(),
         };
         if let Some(e) = e {
@@ -228,7 +375,7 @@ impl<W: Wire> Queue<W> {
         }
         match &mut j {
             Job::About => self.said.push_back(Said::Ready { on_gpu: a.a == ipc::ON_DEVICE, bytes: a.b }),
-            Job::Buffer { new, .. } | Job::Pipeline { new, .. } | Job::Group { new, .. } => { self.there.insert(*new, a.a); }
+            Job::Buffer { new, .. } | Job::Image { new, .. } | Job::Pipeline { new, .. } | Job::Render { new, .. } | Job::Group { new, .. } => { self.there.insert(*new, a.a); }
             Job::Write { data, sent, .. } => { *sent = data.len().min(*sent + PART); if *sent < data.len() { self.jobs.push_front(j); } }
             Job::Read { r, data, got, .. } => {
                 let n = (data.len() - *got).min(PART);
@@ -236,9 +383,27 @@ impl<W: Wire> Queue<W> {
                 *got += n;
                 if *got < data.len() { self.jobs.push_front(j); } else { self.said.push_back(Said::Data(*r, core::mem::take(data))); }
             }
-            Job::Run { w, .. } => self.said.push_back(Said::Done(*w)),
-            Job::Drop(_) => {}
+            Job::Upload { part, data, sent, .. } => { *sent += part.next(*sent).1; if *sent < data.len() { self.jobs.push_front(j); } }
+            Job::Download { r, part, data, got, .. } => {
+                let n = part.next(*got).1;
+                if let Some(w) = &mut self.w { w.take(&mut data[*got..*got + n]); }
+                *got += n;
+                if *got < data.len() { self.jobs.push_front(j); } else { self.said.push_back(Said::Data(*r, core::mem::take(data))); }
+            }
+            Job::Run { w, .. } | Job::Pass { w, .. } => self.said.push_back(Said::Done(*w)),
+            Job::Drop(_) | Job::Never(_) => {}
         }
         self.go();
     }
+}
+
+/// The pass by the worker's numbers, if there are all the things it names.
+fn known(p: &Pass, there: impl Fn(u32) -> Option<u32>) -> Option<compute::Pass> {
+    // (`None`: it names something that is not there.)
+    let maybe = |n: Option<u32>| match n { None => Some(None), Some(n) => there(n).map(Some) };
+    let draws = p.draws.iter().map(|d| Some(compute::Draw {
+        pipeline: there(d.pipeline.0)?, group: maybe(d.group.map(|g| g.0))?, push: d.push.clone(), vertices: d.vertices.iter().map(|v| Some((there(v.0.0)?, v.1))).collect::<Option<_>>()?,
+        indices: match d.indices { None => None, Some((b, at, f)) => Some((there(b.0)?, at, f)) }, range: d.range.clone(), copies: d.copies.clone(), base_vertex: d.base_vertex, viewport: d.viewport, scissor: d.scissor,
+    })).collect::<Option<_>>()?;
+    Some(compute::Pass { target: there(p.target.0)?, depth_image: maybe(p.depth_image.map(|i| i.0))?, area: p.area, color: p.color, space: p.space, depth: p.depth, draws })
 }

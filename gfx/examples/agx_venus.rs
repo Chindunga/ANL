@@ -1,13 +1,13 @@
 //! AGX's Vulkan device (`agx::venus`) against the real other side: virglrenderer, as a virtual machine's host has it, and a
 //! Vulkan driver behind it (Mesa's lavapipe will do). What the shaders of tools/agx-vulkan make there is compared with the
-//! interpreter's. With `--record <file>` one job's messages are kept, for the host tests (gfx/tests/venus.rs). Needs libvirglrenderer.so.1 (1.0 or newer) and its render server; nothing is linked, it is loaded.
+//! interpreter's. With `--record <file>` two jobs' messages are kept, for the host tests (gfx/tests/venus.rs). Needs libvirglrenderer.so.1 (1.0 or newer) and its render server; nothing is linked, it is loaded.
 #[allow(dead_code)]
 #[path = "../tests/shaders/jobs.rs"]
 mod jobs;
-#[path = "../tests/venus/run.rs"]
-mod run;
 #[path = "../tests/compute/run.rs"]
-mod work;
+mod run;
+#[path = "../tests/compute/rules.rs"]
+mod rules;
 use aurora_gfx::agx::compute::{self, Worker};
 use aurora_gfx::agx::venus::{call::Memory, device::{marked, Device, Error, Host, Limits, Lost, Until, Use, MARK}, proof};
 use std::{collections::HashMap, ffi::{c_char, c_int, c_void, CString}, process::ExitCode, sync::atomic::{AtomicU64, Ordering}, time::{Duration, Instant}};
@@ -126,14 +126,13 @@ fn main() -> ExitCode {
     let mut host = match Renderer::new() { Ok(h) => h, Err(e) => { eprintln!("{e}"); return ExitCode::from(2); } };
     if let Some(f) = record {
         host.record = Some(Vec::new());
-        let mut d = Device::open(host, Limits::default()).expect("a device");
-        let job = jobs::all().into_iter().find(|j| j.name == "flow").unwrap();
-        run::run(&mut d, &job, true).expect("the job");
-        d.sweep();
+        let mut w = Worker::on_device(Device::open(host, Limits::default()).expect("a device"), compute::Limits::default());
+        for job in run::kept() { run::run(&mut w, &job, true).expect("the job"); }
+        let d = w.into_device().unwrap();
         std::fs::write(f, d.close().record.unwrap()).expect("the file");
         return ExitCode::SUCCESS;
     }
-    let mut d = Device::open(host, Limits::default()).expect("a device");
+    let d = Device::open(host, Limits::default()).expect("a device");
     let p = &d.adapter.properties;
     let v = |n: u32| format!("{}.{}.{}", n >> 22 & 127, n >> 12 & 1023, n & 4095);
     println!("{} (Vulkan {}, used as {}): {} kinds of memory, {:?} workgroups", p.name, v(p.version), v(d.adapter.version), d.adapter.memories.kinds.len(), p.groups);
@@ -143,25 +142,29 @@ fn main() -> ExitCode {
     for job in jobs::all() {
         for optimized in [false, true] {
             let t0 = Instant::now();
-            let got = match work::run(&mut w, &job, optimized) { Some(Ok(g)) => g, None => break, Some(Err(e)) => { println!("{}: {e:?}", job.name); wrong += 1; break; } };
+            let got = match run::run(&mut w, &job, optimized) { Ok(g) => g, Err(e) => { println!("{}: {e:?}", job.name); wrong += 1; break; } };
             let ms = t0.elapsed().as_secs_f32() * 1000.0;
             let want: HashMap<_, _> = job.run(optimized).unwrap().into_iter().collect();
+            if got.len() != want.len() { println!("{}: {} results, not {}", job.name, got.len(), want.len()); wrong += 1; }
             for (name, g) in &got {
                 match job.near.check(name, g, &want[name]) { Ok(()) => { println!("{name}{}: the same as the interpreter's ({} bytes, {ms:.1} ms)", if optimized { " (optimized)" } else { "" }, g.len()); same += 1; } Err(e) => { println!("{e}"); wrong += 1; } }
             }
         }
     }
-    // What is refused there is refused here, and the device lives on.
-    if w.pipeline(jobs::spirv("picture.comp.o"), "main") != Err(compute::Error::Unsupported) { println!("a shader that wants images was taken"); wrong += 1; }
+    // And as the rules say, whoever does the work.
+    let broken = rules::broken(&mut w);
+    for b in &broken { println!("not as it should be: {b}"); }
+    wrong += broken.len();
     // All buffers together, not each of them.
     let most = w.limits().bytes;
     let half = w.buffer(most / 2, Use::Storage).expect("half of what it may have");
     if w.buffer(most / 2 + 4, Use::Storage) != Err(compute::Error::Limit) { println!("buffers beyond the limit were made"); wrong += 1; }
     w.drop(half).expect("the buffer");
-    if w.used() != 0 { println!("{} bytes of the jobs' buffers were not given back", w.used()); wrong += 1; }
+    if w.used() + w.used_images() != 0 { println!("{} bytes of the jobs' buffers and {} of images were not given back", w.used(), w.used_images()); wrong += 1; }
     let mut d = w.into_device().expect("a device");
     match proof::compute(&mut d, 5) { Ok(()) => println!("the proof holds"), Err(e) => { println!("the proof fails: {e:?}"); wrong += 1; } }
     d.sweep();
+    d.rest();
     if d.used() != 0 { println!("{} bytes of device memory were not given back", d.used()); wrong += 1; }
     // More than it may have, and something that does not fit.
     if d.buffer(1 << 40, Use::Storage).err() != Some(Error::Limit) { println!("a buffer beyond every limit was made"); wrong += 1; }

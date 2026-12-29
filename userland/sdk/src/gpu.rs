@@ -1,9 +1,11 @@
-//! Computing with shaders of the app's own (1.24), on the GPU where the system can use one and on the processor elsewhere. What
+//! Computing (1.24) and drawing (1.25) with shaders of the app's own, on the GPU where the system can use one and on the processor elsewhere. What
 //! an app can ask for is in [`appkit::gpu`].
 //!
 //! Start one with [`start`], ask for everything at once, and call [`Queue::step`](appkit::gpu::Queue::step) from `App::work` until
 //! there is nothing more. Return [`waits`] from `App::waits`, so that `work` is called as soon as something is there.
 pub use appkit::gpu::{Buffer, Error, Group, Kind, Pipeline, Reading, Said, What, Work};
+/// Images, and what a pipeline draws and how (1.25).
+pub use appkit::gpu::{Area, Attribute, Bound, ColorBlend, ColorSpace, Compare, Cull, Depth, Draw, Drawing, Filter, Format, Front, Image, IndexFormat, Load, Pass, Sampler, Topology, VertexBuffer, VertexFormat, Viewport, Wrap};
 use appkit::gpu::{Gone, Queue, Wire};
 use aurora_userland::gpu::{Line, ANSWER_MS};
 use aurora_userland::sysabi::Errno;

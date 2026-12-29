@@ -1,7 +1,7 @@
 //! What a program asks of its worker (`abi/gpuipc.rs`), done with a [`Worker`]. The same for `gpud`, for the tests and for the
 //! fuzzer: requests come from a program that may want harm, so nothing in them is believed.
-use super::{Error, Use, Worker};
-use crate::agx::{shader, venus::device::Host};
+use super::{wire, Error, Use, With, Worker};
+use crate::agx::{pipeline, render::Area, shader, venus::device::{Holds, Host}, Format};
 use alloc::vec::Vec;
 #[path = "../../../../abi/gpuipc.rs"]
 pub mod ipc;
@@ -21,10 +21,12 @@ pub fn serve<H: Host>(w: &mut Worker<H>, q: &Ask, more: &[u8], m: &mut impl Shar
     let answer = |state, a, b| Answer { nr: q.nr, state, a, b };
     match done(w, q, more, m) {
         Ok((a, b)) => answer(ipc::DONE, a, b),
-        Err(Error::Unknown | Error::Range) => answer(ipc::WRONG, 0, 0),
-        Err(Error::Limit | Error::Shader(shader::Error::Limit | shader::Error::Allocation)) => answer(ipc::LIMIT, 0, 0),
+        Err(Error::Unknown | Error::Range | Error::Target | Error::Aliased) => answer(ipc::WRONG, 0, 0),
+        Err(Error::Limit | Error::Pipeline(pipeline::Error::Limit | pipeline::Error::Allocation) | Error::Shader(shader::Error::Limit | shader::Error::Allocation)) => answer(ipc::LIMIT, 0, 0),
         Err(Error::Shader(shader::Error::Unsupported { word, .. } | shader::Error::Invalid { word, .. })) => answer(ipc::SHADER, u32::try_from(word).unwrap_or(u32::MAX), 0),
         Err(Error::Shader(_) | Error::Unsupported) => answer(ipc::SHADER, 0, 0),
+        Err(Error::Pipeline(pipeline::Error::Input { location } | pipeline::Error::Output { location })) => answer(ipc::PARTS, location, 0),
+        Err(Error::Pipeline(_)) => answer(ipc::PARTS, ipc::NOWHERE, 0),
         Err(Error::Binding { set, binding }) => answer(ipc::BINDING, set, binding),
         Err(Error::Endless) => answer(ipc::ENDLESS, 0, 0),
         Err(Error::Lost) => answer(ipc::LOST, 0, 0),
@@ -35,7 +37,7 @@ fn done<H: Host>(w: &mut Worker<H>, q: &Ask, more: &[u8], m: &mut impl Shared) -
     let id = |id| (id, 0);
     match q.op {
         ipc::ABOUT => Ok((if w.device().is_some() { ipc::ON_DEVICE } else { ipc::ON_PROCESSOR }, u32::try_from(w.limits().bytes).unwrap_or(u32::MAX))),
-        ipc::BUFFER => w.buffer(q.a.into(), match q.b { ipc::UNIFORM => Use::Uniform, ipc::STORAGE => Use::Storage, _ => return Err(Error::Unknown) }).map(id),
+        ipc::BUFFER => w.buffer(q.a.into(), match q.b { ipc::UNIFORM => Use::Uniform, ipc::STORAGE => Use::Storage, ipc::VERTEX => Use::Vertex, ipc::INDEX => Use::Index, _ => return Err(Error::Unknown) }).map(id),
         ipc::DROP => w.drop(q.a).map(|()| (0, 0)),
         ipc::WRITE => { let d = taken(m, q.c)?; w.write(q.a, q.b.into(), &d).map(|()| (0, 0)) }
         ipc::READ => {
@@ -49,10 +51,33 @@ fn done<H: Host>(w: &mut Worker<H>, q: &Ask, more: &[u8], m: &mut impl Shared) -
         ipc::GROUP => {
             if q.b as usize > ipc::BINDINGS { return Err(Error::Range); }
             let d = taken(m, q.b * 12)?;
-            let with: Vec<_> = d.chunks_exact(12).filter_map(ipc::words::<3>).map(|w| (w[0], w[1], w[2])).collect();
+            let with: Vec<_> = d.chunks_exact(12).filter_map(ipc::words::<3>).map(|w| (w[0], w[1], With::Buffer(w[2]))).collect();
             w.group(q.a, &with).map(id)
         }
         ipc::RUN => w.run(q.a, more, [q.b, q.c, q.d]).map(|()| (0, 0)),
+        ipc::IMAGE => w.image(q.a, q.b, match q.c { ipc::RGBA => Holds::Color(Format::Rgba8), ipc::BGRA => Holds::Color(Format::Bgra8), ipc::DEPTH => Holds::Depth, _ => return Err(Error::Unknown) }).map(id),
+        ipc::UPLOAD => { let (part, n) = part(q)?; let d = taken(m, n)?; w.upload(q.a, part, &d).map(|()| (0, 0)) }
+        ipc::DOWNLOAD => { let (part, n) = part(q)?; let mut d = alloc::vec![0; n as usize]; w.download(q.a, part, &mut d)?; m.give(&d); Ok((0, 0)) }
+        ipc::RENDER => {
+            let (vertex, both) = (q.a as usize, q.a.checked_add(q.b).ok_or(Error::Range)?);
+            let d = taken(m, both.checked_add(q.c).ok_or(Error::Range)?)?;
+            let (modules, how) = d.split_at(both as usize);
+            let (v, f) = modules.split_at(vertex);
+            let (of_v, of_f) = core::str::from_utf8(more).ok().and_then(|n| n.split_once('\0')).ok_or(Error::Range)?;
+            w.render((v, of_v), (f, of_f), wire::read_drawing(how).ok_or(Error::Range)?).map(id)
+        }
+        ipc::GROUP_OF => {
+            if q.b as usize > ipc::BINDINGS * wire::WITH { return Err(Error::Range); }
+            let with = wire::read_group(&taken(m, q.b)?).ok_or(Error::Range)?;
+            w.group(q.a, &with).map(id)
+        }
+        ipc::PASS => { let p = wire::read_pass(&taken(m, q.a)?).ok_or(Error::Range)?; w.pass(&p).map(|()| (0, 0)) }
         _ => Err(Error::Unknown),
     }
+}
+/// The part of an image a request is about, and its bytes: no more than the shared memory has.
+fn part(q: &Ask) -> Result<(Area, u32), Error> {
+    let (x, y, w, h) = (q.b & 0xFFFF, q.b >> 16, q.c & 0xFFFF, q.c >> 16);
+    let n = (w * h).checked_mul(4).filter(|n| *n as usize <= ipc::DATA_BYTES).ok_or(Error::Range)?;
+    Ok((Area::new(x as usize, y as usize, w as usize, h as usize).map_err(|_| Error::Range)?, n))
 }

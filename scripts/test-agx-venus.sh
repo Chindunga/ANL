@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # AGX's own Vulkan device (agx::venus) against virglrenderer and this machine's Vulkan driver (lavapipe will do), the way
 # a virtual machine's host has them. Needs libvirglrenderer.so.1 with Venus and virgl_render_server.
-# `--keep`: one job's messages are what the host tests hear from now on (gfx/tests/venus/talk.bin).
+# `--keep`: the messages of two jobs, one that computes and one that draws, are what the host tests hear from now on (gfx/tests/venus/talk.bin).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 keep=

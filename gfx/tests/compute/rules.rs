@@ -1,0 +1,261 @@
+//! What a program may count on when it draws, whether a device does the work or the processor: asked of a [`Worker`] of either
+//! kind, and answered by both in the same way.
+use crate::{jobs::{floats, spirv, words}, run::{all, filled, pixels}};
+use aurora_gfx::agx::{compute::{Draw, Error, Limits, Pass, With, Worker}, pipeline::*, render::{Area, ColorSpace, Filter}, venus::device::{Holds, Host, Use}, Format};
+use std::fmt::Debug;
+
+const RGBA: Holds = Holds::Color(Format::Rgba8);
+const BGRA: Holds = Holds::Color(Format::Bgra8);
+/// The size of every picture here, and less than all of one.
+const SIZE: (u32, u32) = (16, 12);
+const NEAREST: Sampler = Sampler::new(Filter::Nearest, Wrap::Edge);
+fn part(l: usize, t: usize, r: usize, b: usize) -> Area { Area::new(l, t, r - l, b - t).unwrap() }
+/// The colour at a place.
+fn at(p: &[u8], x: u32, y: u32) -> [u8; 4] { p[((y * SIZE.0 + x) * 4) as usize..][..4].try_into().unwrap() }
+
+struct Seen { wrong: Vec<String> }
+impl Seen {
+    fn is<T: PartialEq + Debug>(&mut self, what: &str, got: T, want: T) { if got != want { self.wrong.push(format!("{what}: {got:?}, not {want:?}")); } }
+}
+/// Corners of two triangles that cover this part of the picture at this depth, in one colour.
+fn block((l, t, r, b): (u32, u32, u32, u32), z: f32, color: [f32; 4]) -> Vec<u8> {
+    let place = |x: u32, y: u32| [x as f32 * 2.0 / SIZE.0 as f32 - 1.0, y as f32 * 2.0 / SIZE.1 as f32 - 1.0, z, 1.0];
+    [(l, t), (r, t), (l, b), (l, b), (r, t), (r, b)].iter().flat_map(|c| floats(&[place(c.0, c.1), color].concat())).collect()
+}
+fn drawing(depth: Option<Depth>, format: Format, space: ColorSpace) -> Drawing {
+    let corner = VertexBuffer { stride: 32, per_copy: false, attributes: [0, 1].map(|n| Attribute { location: n, offset: 16 * n, format: VertexFormat::Float(4) }).to_vec() };
+    Drawing { buffers: vec![corner], topology: Topology::Triangles, cull: Cull::None, front: Front::CounterClockwise, depth, blend: ColorBlend::Replace, space, format }
+}
+fn pipeline<H: Host>(w: &mut Worker<H>, fragment: &str, how: Drawing) -> Result<u32, Error> { w.render((spirv("plain.vert.o"), "main"), (spirv(fragment), "main"), how) }
+fn draw(pipeline: u32, group: Option<u32>, push: Vec<u8>, corners: u32) -> Draw {
+    Draw { pipeline, group, push, vertices: vec![(corners, 0)], indices: None, range: 0..6, copies: 0..1, base_vertex: 0, viewport: Viewport::whole(SIZE.0, SIZE.1), scissor: None }
+}
+fn pass(target: u32, depth_image: Option<u32>, color: Load<[f32; 4]>, draws: Vec<Draw>) -> Pass {
+    Pass { target, depth_image, area: all(SIZE), color, space: ColorSpace::Encoded, depth: if depth_image.is_some() { Load::Clear(1.0) } else { Load::Keep }, draws }
+}
+const BLACK: Load<[f32; 4]> = Load::Clear([0.0, 0.0, 0.0, 1.0]);
+
+/// What went otherwise than it should. Nothing of it is left behind.
+pub fn broken<H: Host>(w: &mut Worker<H>) -> Vec<String> {
+    let mut s = Seen { wrong: Vec::new() };
+    type Part<H> = fn(&mut Worker<H>, &mut Seen) -> Result<(), Error>;
+    let parts: [(&str, Part<H>); 6] = [("images", images), ("order", order), ("depths", depths), ("textures", textures), ("marks", marks), ("refusals", refusals)];
+    for (name, part) in parts {
+        let from = w.last();
+        part(w, &mut s).unwrap_or_else(|e| s.wrong.push(format!("{name}: {e:?}")));
+        for id in from + 1..=w.last() { let _ = w.drop(id); }
+    }
+    s.is("what is left", (w.used(), w.used_images()), (0, 0));
+    s.wrong
+}
+
+/// Images begin clear, and take and give what is put into any part of them.
+fn images<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
+    for holds in [RGBA, BGRA] {
+        let i = w.image(SIZE.0, SIZE.1, holds)?;
+        s.is("a new image", pixels(w, i, SIZE)? == vec![0; 768], true);
+        let data: Vec<u8> = (0..7 * 5 * 4).map(|n| n as u8 + 1).collect();
+        w.upload(i, part(9, 3, 16, 8), &data)?;
+        let mut back = vec![0; data.len()];
+        w.download(i, part(9, 3, 16, 8), &mut back)?;
+        s.is("a part of an image", &back, &data);
+        let p = pixels(w, i, SIZE)?;
+        s.is("beside that part", (at(&p, 8, 3), at(&p, 9, 2), at(&p, 0, 4), at(&p, 9, 3), at(&p, 15, 7), at(&p, 15, 8)), ([0; 4], [0; 4], [0; 4], [1, 2, 3, 4], [137, 138, 139, 140], [0; 4]));
+        for (area, n) in [(part(9, 3, 17, 8), 160), (part(0, 0, 1, 13), 52), (part(0, 0, 2, 2), 12)] {
+            s.is("beyond an image", (w.upload(i, area, &vec![1; n]), w.download(i, area, &mut vec![1; n])), (Err(Error::Range), Err(Error::Range)));
+        }
+    }
+    let z = w.image(SIZE.0, SIZE.1, Holds::Depth)?;
+    s.is("a new depth image", pixels(w, z, SIZE)? == floats(&[1.0; 192]), true);
+    s.is("depths put into an image", w.upload(z, part(0, 0, 1, 1), &[0; 4]), Err(Error::Unsupported));
+    let b = w.buffer(64, Use::Storage)?;
+    s.is("a buffer as an image", w.download(b, part(0, 0, 1, 1), &mut [0; 4]), Err(Error::Unknown));
+    s.is("an image as a buffer", w.read(z, 0, &mut [0; 4]), Err(Error::Unknown));
+    for (x, y) in [(0, 4), (4, 0), (MAX_SIDE + 1, 1), (1, MAX_SIDE + 1), (MAX_SIDE, MAX_SIDE)] { s.is("an image of no such size", w.image(x, y, RGBA), Err(Error::Limit)); }
+    Ok(())
+}
+
+/// Clearing and keeping, formats and encodings, the area and the scissor, and that the later draw is over the earlier.
+fn order<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
+    let red = filled(w, &block((2, 2, 10, 9), 0.5, [1.0, 0.0, 0.2, 1.0]), Use::Vertex)?;
+    let green = filled(w, &block((6, 4, 16, 12), 0.5, [0.0, 0.6, 0.0, 0.4]), Use::Vertex)?;
+    for (holds, format) in [(RGBA, Format::Rgba8), (BGRA, Format::Bgra8)] {
+        let turned = |c: [u8; 4]| if format == Format::Bgra8 { [c[2], c[1], c[0], c[3]] } else { c };
+        let t = w.image(SIZE.0, SIZE.1, holds)?;
+        let p = pipeline(w, "plain.frag.o", drawing(None, format, ColorSpace::Encoded))?;
+        let light = pipeline(w, "plain.frag.o", drawing(None, format, ColorSpace::Srgb))?;
+        let one = |p, v| draw(p, None, words(&[1]), v);
+        w.pass(&pass(t, None, Load::Clear([0.2, 0.4, 0.6, 0.8]), vec![one(p, red), one(p, green)]))?;
+        let got = pixels(w, t, SIZE)?;
+        s.is("two blocks", [(0, 0), (2, 2), (9, 3), (6, 4), (9, 8), (15, 11), (10, 3)].map(|(x, y)| at(&got, x, y)), [[51, 102, 153, 204], [255, 0, 51, 255], [255, 0, 51, 255], [0, 153, 0, 102], [0, 153, 0, 102], [0, 153, 0, 102], [51, 102, 153, 204]].map(turned));
+        // Colours as light, in a pass that begins in the other way, and only inside the scissor.
+        let mut d = one(light, red);
+        d.scissor = Some(part(0, 0, 4, 12));
+        w.pass(&pass(t, None, Load::Keep, vec![d, one(p, green)]))?;
+        let got = pixels(w, t, SIZE)?;
+        s.is("kept, and drawn on as light", [(0, 0), (3, 3), (4, 3), (7, 5)].map(|(x, y)| at(&got, x, y)), [[51, 102, 153, 204], [255, 0, 124, 255], [255, 0, 51, 255], [0, 153, 0, 102]].map(turned));
+        // Clearing is for the area only; nothing is drawn outside it.
+        w.pass(&Pass { area: part(1, 1, 7, 5), space: ColorSpace::Srgb, ..pass(t, None, Load::Clear([0.2, 0.0, 1.0, 1.0]), vec![one(p, green)]) })?;
+        let got = pixels(w, t, SIZE)?;
+        s.is("a part of it", [(0, 0), (1, 1), (6, 3), (6, 4), (7, 5), (7, 4)].map(|(x, y)| at(&got, x, y)), [[51, 102, 153, 204], [124, 0, 255, 255], [124, 0, 255, 255], [0, 153, 0, 102], [0, 153, 0, 102], [0, 153, 0, 102]].map(turned));
+    }
+    Ok(())
+}
+
+/// Depths are looked at and written as a pipeline says; one without them draws over everything and leaves them.
+fn depths<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
+    let (t, z) = (w.image(SIZE.0, SIZE.1, RGBA)?, w.image(SIZE.0, SIZE.1, Holds::Depth)?);
+    let mut all = Vec::new();
+    for (depth, block) in [
+        (Some(Depth { compare: Compare::Less, write: true }), block((0, 0, 8, 8), 0.5, [1.0, 0.0, 0.0, 1.0])),
+        (Some(Depth { compare: Compare::Less, write: true }), block((4, 0, 12, 8), 0.75, [0.0, 1.0, 0.0, 1.0])),
+        (None, block((0, 4, 16, 6), 0.25, [0.0, 0.0, 1.0, 1.0])),
+        (Some(Depth { compare: Compare::Greater, write: false }), block((0, 0, 16, 5), 0.6, [1.0, 1.0, 1.0, 1.0])),
+    ] {
+        let p = pipeline(w, "plain.frag", drawing(depth, Format::Rgba8, ColorSpace::Encoded))?;
+        all.push(draw(p, None, words(&[0]), filled(w, &block, Use::Vertex)?));
+    }
+    w.pass(&pass(t, Some(z), BLACK, all.clone()))?;
+    let (got, deep) = (pixels(w, t, SIZE)?, pixels(w, z, SIZE)?);
+    s.is("the nearest", [(1, 1), (6, 1), (10, 1), (14, 1), (1, 5), (10, 4), (10, 7), (6, 7)].map(|(x, y)| at(&got, x, y)),
+        [[255; 4], [255; 4], [0, 255, 0, 255], [0, 0, 0, 255], [0, 0, 255, 255], [0, 0, 255, 255], [0, 255, 0, 255], [255, 0, 0, 255]]);
+    s.is("their depths", [(1, 1), (6, 1), (10, 1), (14, 1), (1, 5), (14, 5)].map(|(x, y)| f32::from_le_bytes(at(&deep, x, y))), [0.5, 0.5, 0.75, 1.0, 0.5, 1.0]);
+    // Kept for the next pass.
+    w.pass(&Pass { depth: Load::Keep, ..pass(t, Some(z), Load::Keep, all[1..2].to_vec()) })?;
+    s.is("nothing new", pixels(w, t, SIZE)? == got && pixels(w, z, SIZE)? == deep, true);
+    let other = w.image(SIZE.0, SIZE.1 + 1, Holds::Depth)?;
+    s.is("depths of another size", w.pass(&pass(t, Some(other), BLACK, vec![])), Err(Error::Target));
+    s.is("colours for depths", w.pass(&pass(t, Some(t), BLACK, vec![])), Err(Error::Target));
+    s.is("depths for colours", w.pass(&pass(z, None, BLACK, vec![])), Err(Error::Target));
+    s.is("no depths", w.pass(&pass(t, None, BLACK, all[..1].to_vec())), Err(Error::Target));
+    s.is("depths to clear that are not there", w.pass(&Pass { depth: Load::Clear(1.0), ..pass(t, None, BLACK, vec![]) }), Err(Error::Target));
+    s.is("no such depth", w.pass(&Pass { depth: Load::Clear(1.5), ..pass(t, Some(z), BLACK, vec![]) }), Err(Error::Range));
+    s.is("after what was refused", pixels(w, t, SIZE)? == got, true);
+    Ok(())
+}
+
+/// What was drawn is a texture for the next picture, and what a shader computed, too.
+fn textures<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
+    let (a, b) = (w.image(SIZE.0, SIZE.1, RGBA)?, w.image(SIZE.0, SIZE.1, BGRA)?);
+    let whole = filled(w, &block((0, 0, 16, 12), 0.5, [0.0; 4]), Use::Vertex)?;
+    let left = filled(w, &block((0, 0, 8, 12), 0.5, [0.2, 0.4, 1.0, 0.6]), Use::Vertex)?;
+    let plain = pipeline(w, "plain.frag", drawing(None, Format::Rgba8, ColorSpace::Encoded))?;
+    w.pass(&pass(a, None, BLACK, vec![draw(plain, None, words(&[2]), left)]))?;
+    let show = pipeline(w, "show.frag.o", drawing(None, Format::Bgra8, ColorSpace::Encoded))?;
+    let group = w.group(show, &[(0, 0, With::TextureAndSampler(a, ColorSpace::Encoded, NEAREST))])?;
+    let by = |x: f32| floats(&[1.0 / SIZE.0 as f32, 1.0 / SIZE.1 as f32, x, 0.0]);
+    w.pass(&pass(b, None, BLACK, vec![draw(show, Some(group), by(4.0), whole)]))?;
+    let got = pixels(w, b, SIZE)?;
+    s.is("a picture in a picture", [(0, 0), (3, 11), (4, 0), (15, 11)].map(|(x, y)| at(&got, x, y)), [[255, 102, 51, 153], [255, 102, 51, 153], [0, 0, 0, 255], [0, 0, 0, 255]]);
+    // As light, and with nothing beyond the edge. What a group needs stays, though its numbers are gone.
+    let border = w.group(show, &[(0, 0, With::TextureAndSampler(a, ColorSpace::Srgb, Sampler::new(Filter::Nearest, Wrap::Border)))])?;
+    s.is("a picture on itself", { let back = pipeline(w, "show.frag", drawing(None, Format::Rgba8, ColorSpace::Encoded))?; let g = w.group(back, &[(0, 0, With::TextureAndSampler(a, ColorSpace::Encoded, NEAREST))])?; w.pass(&pass(a, None, BLACK, vec![draw(back, Some(g), by(0.0), whole)])) }, Err(Error::Aliased));
+    w.drop(a)?;
+    w.pass(&pass(b, None, BLACK, vec![draw(show, Some(border), by(-4.0), whole)]))?;
+    let got = pixels(w, b, SIZE)?;
+    s.is("from beyond the edge", [(0, 0), (4, 0), (11, 11), (12, 0)].map(|(x, y)| at(&got, x, y)), [[0; 4], [255, 34, 8, 153], [255, 34, 8, 153], [0, 0, 0, 255]]);
+    // The same as a shader that computes writes it.
+    let (made, turned) = (w.image(8, 8, RGBA)?, w.image(8, 8, BGRA)?);
+    let p = w.pipeline(spirv("picture.comp"), "main")?;
+    let soft = With::TextureAndSampler(b, ColorSpace::Encoded, NEAREST);
+    let all = |t, x| [(0, 0, soft), (0, 1, With::Texture(t, ColorSpace::Encoded)), (0, 2, With::Sampler(NEAREST)), (0, 3, With::Image(x))];
+    s.is("read and written at once", w.group(p, &all(made, made)), Err(Error::Aliased));
+    s.is("written in another order", w.group(p, &all(made, turned)), Err(Error::Binding { set: 0, binding: 3 }));
+    s.is("a texture that is none", w.group(p, &all(whole, made)), Err(Error::Unknown));
+    let z = w.image(8, 8, Holds::Depth)?;
+    s.is("depths as a texture", w.group(p, &all(z, made)), Err(Error::Binding { set: 0, binding: 1 }));
+    // Written by a shader that computes, and shown by one that draws.
+    let (from, small) = (w.image(8, 8, RGBA)?, filled(w, &block((0, 0, 8, 8), 0.5, [0.0; 4]), Use::Vertex)?);
+    w.upload(from, part(0, 0, 8, 8), &[200; 256])?;
+    let g = w.group(p, &all(from, made))?;
+    w.run(g, &[], [2, 2, 1])?;
+    let now = w.group(show, &[(0, 0, With::TextureAndSampler(made, ColorSpace::Encoded, NEAREST))])?;
+    let one = floats(&[0.125, 0.125, 0.0, 0.0]);
+    w.pass(&pass(b, None, BLACK, vec![draw(show, Some(now), one, small)]))?;
+    let (got, mut want) = (pixels(w, b, SIZE)?, vec![0; 256]);
+    w.download(made, part(0, 0, 8, 8), &mut want)?;
+    let same = (0..64).all(|n| { let (g, i) = (at(&got, n % 8, n / 8), n as usize * 4); [g[2], g[1], g[0], g[3]] == want[i..i + 4] });
+    s.is("what was computed, shown", (same, want.iter().any(|b| *b != 0)), (true, true));
+    s.is("a sampler for a texture", w.group(show, &[(0, 0, With::Sampler(NEAREST))]), Err(Error::Binding { set: 0, binding: 0 }));
+    Ok(())
+}
+
+/// A shader for pixels that writes to memory: draw after draw, each sees what those before it wrote.
+fn marks<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
+    let t = w.image(SIZE.0, SIZE.1, RGBA)?;
+    let p = match pipeline(w, "marks.frag.o", drawing(None, Format::Rgba8, ColorSpace::Encoded)) { Err(Error::Unsupported) => return Ok(()), p => p? };
+    let marks = w.buffer(192 * 4, Use::Storage)?;
+    let group = w.group(p, &[(0, 0, With::Buffer(marks))])?;
+    let (whole, some) = (filled(w, &block((0, 0, 16, 12), 0.5, [0.0; 4]), Use::Vertex)?, filled(w, &block((3, 3, 9, 9), 0.5, [0.0; 4]), Use::Vertex)?);
+    let mark = |step, v| draw(p, Some(group), words(&[SIZE.0, step]), v);
+    w.pass(&pass(t, None, BLACK, vec![mark(5, whole), mark(7, some), mark(1, some)]))?;
+    let (got, mut now) = (pixels(w, t, SIZE)?, vec![0; 192 * 4]);
+    w.read(marks, 0, &mut now)?;
+    let marked = |x: u32, y: u32| u32::from_le_bytes(at(&now, x, y));
+    s.is("marks", [(0, 0), (3, 3), (8, 8), (9, 9), (15, 11)].map(|(x, y)| (marked(x, y), at(&got, x, y))), [(5, [0, 5, 0, 255]), (67, [22, 1, 3, 255]), (67, [22, 1, 8, 255]), (5, [0, 5, 9, 255]), (5, [0, 5, 15, 255])]);
+    Ok(())
+}
+
+/// What does not go together, or is not there, is refused, and nothing is drawn.
+fn refusals<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
+    let (t, other) = (w.image(SIZE.0, SIZE.1, RGBA)?, w.image(SIZE.0, SIZE.1, BGRA)?);
+    let plain = pipeline(w, "plain.frag", drawing(None, Format::Rgba8, ColorSpace::Encoded))?;
+    let show = pipeline(w, "show.frag", drawing(None, Format::Rgba8, ColorSpace::Encoded))?;
+    let counts = w.pipeline(spirv("flow.comp"), "main")?;
+    let corners = filled(w, &block((0, 0, 16, 12), 0.5, [1.0; 4]), Use::Vertex)?;
+    let (stored, indices) = (w.buffer(192, Use::Storage)?, filled(w, &words(&[0, 1, 2, 3]), Use::Index)?);
+    let good = draw(plain, None, words(&[0]), corners);
+    let mut no = |what: &str, target, f: &dyn Fn(&mut Draw), want: Error| { let mut d = good.clone(); f(&mut d); let got = w.pass(&pass(target, None, BLACK, vec![good.clone(), d])); s.is(what, got, Err(want)); };
+    no("another format", other, &|_| {}, Error::Target);
+    no("a pipeline that is none", t, &|d| d.pipeline = corners, Error::Unknown);
+    no("a pipeline that computes", t, &|d| d.pipeline = counts, Error::Unsupported);
+    no("no group", t, &|d| { d.pipeline = show; d.push = vec![0; 16]; }, Error::Binding { set: 0, binding: 0 });
+    no("a group that is none", t, &|d| d.group = Some(t), Error::Unknown);
+    no("no push constants", t, &|d| d.push.clear(), Error::Range);
+    no("vertices that are not there", t, &|d| d.range = 3..9, Error::Range);
+    no("vertices before the first", t, &|d| d.base_vertex = -1, Error::Range);
+    no("vertices from the middle of a word", t, &|d| d.vertices[0].1 = 2, Error::Range);
+    no("vertices after the end", t, &|d| d.vertices[0].1 = 192, Error::Range);
+    no("no vertices", t, &|d| d.vertices.clear(), Error::Range);
+    no("a buffer for something else", t, &|d| d.vertices[0].0 = stored, Error::Range);
+    no("an image for vertices", t, &|d| d.vertices[0].0 = t, Error::Unknown);
+    no("indices that are not there", t, &|d| d.indices = Some((indices, 0, IndexFormat::U32)), Error::Range);
+    no("indices from the middle of one", t, &|d| { d.indices = Some((indices, 1, IndexFormat::U16)); d.range = 0..3; }, Error::Range);
+    no("too many", t, &|d| d.copies = 0..u32::MAX, Error::Range);
+    no("a range that goes back", t, &|d| d.copies = std::ops::Range { start: 2, end: 1 }, Error::Range);
+    no("a viewport without an end", t, &|d| d.viewport.width = f32::INFINITY, Error::Range);
+    s.is("a pass beyond the image", w.pass(&Pass { area: part(0, 0, 17, 12), ..pass(t, None, BLACK, vec![]) }), Err(Error::Range));
+    s.is("a target that is none", w.pass(&pass(corners, None, BLACK, vec![])), Err(Error::Unknown));
+    s.is("after what was refused", pixels(w, t, SIZE)? == vec![0; 768], true);
+    // Nothing to draw is no mistake.
+    let nothing = [Draw { range: 4..4, ..good.clone() }, Draw { copies: 1..1, ..good.clone() }, Draw { scissor: Some(part(16, 3, 40, 9)), ..good.clone() }];
+    w.pass(&pass(t, None, Load::Clear([0.0, 1.0, 0.0, 1.0]), nothing.to_vec()))?;
+    s.is("nothing drawn", pixels(w, t, SIZE)? == [0, 255, 0, 255].repeat(192), true);
+    // Indices that are there, by two ways.
+    w.pass(&pass(t, None, BLACK, vec![Draw { indices: Some((indices, 4, IndexFormat::U32)), range: 0..3, base_vertex: -1, ..good.clone() }]))?;
+    let got = pixels(w, t, SIZE)?;
+    s.is("one half", [(0, 0), (15, 11)].map(|(x, y)| at(&got, x, y)), [[255; 4], [0, 0, 0, 255]]);
+    // Shaders that do not go together.
+    let mut how = drawing(None, Format::Rgba8, ColorSpace::Encoded);
+    s.is("the wrong stage", w.render((spirv("plain.frag"), "main"), (spirv("plain.frag"), "main"), how.clone()).is_err(), true);
+    s.is("what nobody gives", w.render((spirv("plain.vert"), "main"), (spirv("world.frag"), "main"), how.clone()).map_err(|e| matches!(e, Error::Pipeline(_))), Err(true));
+    how.buffers[0].attributes.pop();
+    s.is("a corner without colour", w.render((spirv("plain.vert"), "main"), (spirv("plain.frag"), "main"), how), Err(Error::Pipeline(aurora_gfx::agx::pipeline::Error::Input { location: 1 })));
+    s.is("computing with a pipeline that draws", { let g = w.group(plain, &[])?; w.run(g, &words(&[0]), [1; 3]) }, Err(Error::Unsupported));
+    Ok(())
+}
+
+/// No more than the limits, for all images together; and there is room again when they are gone.
+#[allow(dead_code)]
+pub fn beyond<H: Host>(mut w: Worker<H>) {
+    let Limits { images, .. } = w.limits();
+    assert!(images < 4 * 4096 * 4096);
+    let a = w.image(1024, (images / 4096) as u32 - 1, RGBA).unwrap();
+    assert_eq!(w.image(1024, 2, RGBA), Err(Error::Limit));
+    assert_eq!(w.image(1024, 2, Holds::Depth), Err(Error::Limit));
+    let b = w.image(512, 2, Holds::Depth).unwrap();
+    w.drop(a).unwrap();
+    assert_eq!(w.used_images(), 4096);
+    w.image(1024, 2, BGRA).unwrap();
+    w.drop(b).unwrap();
+}

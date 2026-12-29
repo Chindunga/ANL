@@ -1,6 +1,6 @@
 //! Whether a device does what it should: a shader with loops, branches, switches and functions (gfx/shaders/flow.comp) runs
 //! there and on the interpreter, and what they leave must be the same to the bit.
-use super::device::{Device, Error, Host, Use};
+use super::device::{Device, Error, Given, Host, Use};
 use crate::agx::{buffers::{BufferDesc, BufferPool, Usage}, pipeline::{Bound, ComputePipeline, Dispatch, Group, Layout}, resources::ImagePool, shader::Shader, spirv::{Module, Stage}, Capabilities, SoftwareQueue};
 use alloc::{sync::Arc, vec, vec::Vec};
 
@@ -25,7 +25,7 @@ pub fn compute<H: Host>(d: &mut Device<H>, times: u32) -> Result<(), Failed> {
     let module = Module::parse(SHADER).map_err(|_| Failed::Here)?;
     let pipeline = d.compute(&module, "main")?;
     let (from, to) = (d.buffer(IN as u64, Use::Storage)?, d.buffer(OUT as u64, Use::Storage)?);
-    let group = d.group(&pipeline, &[(0, 0, &from), (0, 1, &to)])?;
+    let group = d.group(&pipeline, &[(0, 0, Given::Buffer(&from)), (0, 1, Given::Buffer(&to))])?;
     let mut seed = 0x9E37_79B9u32;
     for round in 0..times {
         let numbers: Vec<u8> = (0..NUMBERS).flat_map(|_| { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed.to_le_bytes() }).collect();

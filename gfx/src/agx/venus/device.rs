@@ -1,11 +1,14 @@
-//! A Vulkan device on the other side: its memory, compute pipelines from checked shaders, and work done and waited for.
+//! A Vulkan device on the other side: its memory, pipelines from checked shaders, and work done and waited for.
 //!
-//! What a caller holds ([`Buffer`], [`Compute`], [`Group`]) names things the device keeps until nobody holds them any more.
+//! What a caller holds ([`Buffer`], [`Image`], [`Pipeline`], [`Group`]) names things the device keeps until nobody holds them any more.
 //! One piece of work runs at a time, and a call returns when it is done, so nothing is ever freed under the GPU's hands.
 //! A device that stops answering, or answers nonsense, is lost: from then on every call says so, and nothing is sent.
-use super::{call::{self, Descriptor, Memories, Properties, Write}, wire::{Garbled, Reply, Stream, TooLong}};
-use crate::agx::{pipeline::{Kind, Layout}, shader::Shader, spirv::{Module, Stage}};
-use alloc::{sync::Arc, vec::Vec};
+use super::{call::{self, Arranged, Descriptor, Memories, Properties, Source, Write}, wire::{Garbled, Reply, Stream, TooLong}};
+use crate::agx::{pipeline::{Kind, Layout, Sampler}, render::ColorSpace, shader::{Port, Resource, Shader}, spirv::{Module, Stage}};
+use alloc::{string::String, sync::Arc, vec::Vec};
+
+mod draw;
+pub use draw::{Draw, Holds, Image, Pass};
 
 /// The way to the other side.
 pub trait Host {
@@ -43,16 +46,23 @@ pub enum Error {
     NoDevice,
     /// The calls or the shader are too long for one message.
     TooLong,
-    /// The shader is not one AGX takes, or wants what is not here yet (textures, images).
+    /// The shader is not one AGX takes.
     Shader(crate::agx::shader::Error),
+    /// The shaders and the rest of a pipeline that draws do not go together.
+    Pipeline(crate::agx::pipeline::Error),
+    /// The device cannot do it: draw at all, or what these shaders want.
     Unsupported,
     /// More than the device's limits, or than this device may have.
     Limit,
-    /// A buffer is missing, too small, or of the wrong kind for this binding.
+    /// What is to be at this binding is missing, too small, or of the wrong kind.
     Binding { set: u32, binding: u32 },
+    /// The pipeline draws on images of another format, or wants a depth image of the target's size.
+    Target,
+    /// The same image is used in two ways at once.
+    Aliased,
     /// Something of another device.
     Foreign,
-    /// Outside the buffer.
+    /// Outside the buffer or image.
     Range,
 }
 impl From<Lost> for Error { fn from(_: Lost) -> Self { Error::Lost } }
@@ -61,11 +71,19 @@ impl From<TooLong> for Error { fn from(_: TooLong) -> Self { Error::TooLong } }
 
 /// How much one device's holder may have.
 #[derive(Clone, Copy, Debug)]
-pub struct Limits { pub bytes: u64, pub objects: usize, pub stream: usize }
-impl Default for Limits { fn default() -> Self { Self { bytes: 64 << 20, objects: 256, stream: 1 << 20 } } }
+pub struct Limits {
+    /// Memory both sides see: buffers.
+    pub bytes: u64,
+    /// Memory of the device's own: images.
+    pub images: u64,
+    pub objects: usize, pub stream: usize,
+}
+impl Default for Limits { fn default() -> Self { Self { bytes: 64 << 20, images: 128 << 20, objects: 256, stream: 1 << 20 } } }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Use { Uniform, Storage }
+pub enum Use { Uniform, Storage, Vertex, Index,
+    /// On the way to an image or from one.
+    Copy }
 
 struct Kept { of: Arc<()>, buffer: call::Buffer, memory: call::Memory, window: u32, bytes: u64, whole: u64, what: Use }
 /// Memory the device and this side both see.
@@ -73,16 +91,22 @@ struct Kept { of: Arc<()>, buffer: call::Buffer, memory: call::Memory, window: u
 pub struct Buffer(Arc<Kept>);
 impl Buffer { pub fn bytes(&self) -> u64 { self.0.bytes } }
 
-struct Built { of: Arc<()>, module: call::Module, sets: Vec<call::SetLayout>, layout: call::PipelineLayout, pipeline: call::Pipeline, wants: Layout }
-/// A compute pipeline.
+struct Built { of: Arc<()>, modules: Vec<call::Module>, sets: Vec<call::SetLayout>, layout: call::PipelineLayout, pipeline: call::Pipeline, wants: Layout, draws: Option<draw::Draws> }
+/// A pipeline: one that computes, or one that draws.
 #[derive(Clone)]
-pub struct Compute(Arc<Built>);
-impl Compute { pub fn layout(&self) -> &Layout { &self.0.wants } }
+pub struct Pipeline(Arc<Built>);
+impl Pipeline { pub fn layout(&self) -> &Layout { &self.0.wants } }
 
-struct Bound { of: Arc<()>, pool: call::DescriptorPool, sets: Vec<call::Set>, with: Arc<Built>, _buffers: Vec<Arc<Kept>> }
-/// The buffers for a pipeline.
+/// `stored`: the names of the buffers and images shaders may write to, and whether these do.
+struct Bound { of: Arc<()>, pool: call::DescriptorPool, sets: Vec<call::Set>, with: Arc<Built>, images: draw::Needed, stored: Vec<(u64, bool)>, _buffers: Vec<Arc<Kept>> }
+/// The resources for a pipeline.
 #[derive(Clone)]
 pub struct Group(Arc<Bound>);
+/// One of them. (See [`crate::agx::pipeline::Bound`].)
+#[derive(Clone, Copy)]
+pub enum Given<'a> { Buffer(&'a Buffer), Texture(&'a Image, ColorSpace), Sampler(Sampler), TextureAndSampler(&'a Image, ColorSpace, Sampler),
+    /// Of [`crate::agx::Format::Rgba8`] only.
+    Image(&'a Image) }
 
 pub struct Device<H: Host> {
     host: H,
@@ -92,6 +116,7 @@ pub struct Device<H: Host> {
     of: Arc<()>,
     limits: Limits,
     used: u64,
+    used_images: u64,
     pub adapter: Adapter,
     device: call::Device,
     queue: call::Queue,
@@ -99,14 +124,22 @@ pub struct Device<H: Host> {
     pool: call::CommandPool,
     commands: call::Commands,
     buffers: Vec<Arc<Kept>>,
+    images: Vec<Arc<draw::Picture>>,
+    ready: draw::Ready,
     pipelines: Vec<Arc<Built>>,
     groups: Vec<Arc<Bound>>,
 }
 /// The device chosen, and its queue.
 #[derive(Clone, Debug)]
 pub struct Adapter { pub properties: Properties, pub memories: Memories, pub family: u32,
+    /// Whether it draws, too: its queue does, and it has depth images.
+    pub draws: bool,
+    /// What it can do that not every device can, of what AGX uses: a bit for each feature (call.rs has their numbers).
+    pub features: u64,
     /// How its memory is shared.
     way: u32,
+    /// The same for images, by [`draw::HOLDS`]; none where they need not be shared.
+    image_ways: [Option<u32>; 3],
     /// The newest version of Vulkan both sides speak.
     pub version: u32 }
 
@@ -119,6 +152,8 @@ const MOST_FAMILIES: usize = 16;
 /// The longest answer: that about a device.
 const ANSWER: usize = 2048;
 const PAGE: u64 = 4096;
+/// The features AGX uses where they are.
+const FEATURES: u64 = 1 << call::WIDE_INDICES | 1 << call::VERTEX_STORAGE | 1 << call::FRAGMENT_STORAGE | 1 << call::READ_ANY_FORMAT | 1 << call::WRITE_ANY_FORMAT;
 const DEVICE_LOST: i32 = -4;
 
 fn went(how: i32) -> Result<(), Error> { if how < 0 { Err(if how == DEVICE_LOST { Error::Lost } else { Error::Vulkan(how) }) } else { Ok(()) } }
@@ -154,11 +189,15 @@ impl<H: Host> Device<H> {
         went(how)?;
         let mut best: Option<(u32, call::PhysicalDevice, Adapter)> = None;
         for &d in &ids[..n] {
-            let (properties, families, memories) = ask(&mut host, &mut s, Until::Called,
-                |s| { call::properties(s, d); call::queue_families(s, d, MOST_FAMILIES); call::memories(s, d) },
-                |r| Ok((call::properties_answer(r)?, call::queue_families_answer(r, MOST_FAMILIES)?, call::memories_answer(r)?)))?;
+            let (properties, families, memories, features, depth) = ask(&mut host, &mut s, Until::Called,
+                |s| { call::properties(s, d); call::queue_families(s, d, MOST_FAMILIES); call::memories(s, d); call::features(s, d); call::format(s, d, draw::DEPTH_FORMAT) },
+                |r| Ok((call::properties_answer(r)?, call::queue_families_answer(r, MOST_FAMILIES)?, call::memories_answer(r)?, call::features_answer(r)?, call::format_answer(r)?)))?;
             let version = version.min(properties.version);
-            let family = families.iter().position(|f| f.0 & call::QUEUE_COMPUTE != 0 && f.1 > 0);
+            // One queue for everything, if there is one.
+            let can = |what: u32| families.iter().position(|f| f.0 & what == what && f.1 > 0);
+            let all = can(call::QUEUE_COMPUTE | call::QUEUE_GRAPHICS);
+            let draws = all.is_some() && depth & call::FORMAT_DEPTH == call::FORMAT_DEPTH;
+            let family = all.or_else(|| can(call::QUEUE_COMPUTE));
             let shared = memories.kinds.iter().any(|k| k.0 & SHARED == SHARED);
             let (Some(family), true) = (family, shared && version >= VERSION_1_1) else { continue };
             let mut way = None;
@@ -166,23 +205,31 @@ impl<H: Host> Device<H> {
                 if way.is_none() && ask(&mut host, &mut s, Until::Called, |s| call::shareable(s, d, call::BUFFER_STORAGE | call::BUFFER_UNIFORM, w), call::shareable_answer)? { way = Some(w); }
             }
             let Some(way) = way else { continue };
+            // The other side makes all memory that this side could see shareable. Where that is all there is, images must say so.
+            let mut ways = [None; 3];
+            if memories.kinds.iter().all(|k| k.0 & call::MEMORY_VISIBLE != 0) {
+                for (to, holds) in ways.iter_mut().zip(draw::HOLDS) {
+                    if ask(&mut host, &mut s, Until::Called, |s| call::image_shareable(s, d, draw::kind(holds), way), call::image_shareable_answer)? { *to = Some(way); }
+                }
+            }
             let rank = match properties.kind { 2 => 4, 1 => 3, 3 => 2, 4 => 1, _ => 0 };
-            if best.as_ref().is_none_or(|b| rank > b.0) { best = Some((rank, d, Adapter { properties, memories, family: family as u32, way, version })); }
+            if best.as_ref().is_none_or(|b| rank > b.0) { best = Some((rank, d, Adapter { properties, memories, family: family as u32, draws, features: features & FEATURES, way, image_ways: ways, version })); }
         }
         let Some((_, physical, adapter)) = best else { return Err(Error::NoDevice) };
         let (device, queue, pool, commands) = (call::Device(name()), call::Queue(name()), call::CommandPool(name()), call::Commands(name()));
-        went(ask(&mut host, &mut s, Until::Called, |s| call::create_device(s, physical, adapter.family, device), call::create_device_answer)?)?;
+        went(ask(&mut host, &mut s, Until::Called, |s| call::create_device(s, physical, adapter.family, adapter.features, adapter.version >= VERSION_1_3, device), call::create_device_answer)?)?;
         went(ask(&mut host, &mut s, Until::Called, |s| { call::queue(s, device, adapter.family, TIMELINE, queue); call::create_command_pool(s, device, adapter.family, pool) }, call::create_command_pool_answer)?)?;
         went(ask(&mut host, &mut s, Until::Called, |s| call::allocate_commands(s, device, pool, commands), call::allocate_commands_answer)?)?;
-        Ok(Self { host, stream: s, next, lost: false, of: Arc::new(()), limits, used: 0, adapter, device, queue, instance, pool, commands, buffers: Vec::new(), pipelines: Vec::new(), groups: Vec::new() })
+        Ok(Self { host, stream: s, next, lost: false, of: Arc::new(()), limits, used: 0, used_images: 0, adapter, device, queue, instance, pool, commands, buffers: Vec::new(), images: Vec::new(), ready: draw::Ready::default(), pipelines: Vec::new(), groups: Vec::new() })
     }
 
     /// The device did not answer, or not sensibly: every call from then on is refused.
     pub fn is_lost(&self) -> bool { self.lost }
     /// Bytes of device memory in use.
-    pub fn used(&self) -> u64 { self.used }
-    /// Bytes of the buffers there are, as they were asked for.
-    pub fn asked(&self) -> u64 { self.buffers.iter().map(|b| b.bytes).sum() }
+    pub fn used(&self) -> u64 { self.used + self.used_images }
+    /// Bytes of the buffers there are, as they were asked for. (Those for copying nobody asked for.)
+    pub fn asked(&self) -> u64 { self.buffers.iter().filter(|b| b.what != Use::Copy).map(|b| b.bytes).sum() }
+    pub fn asked_images(&self) -> u64 { self.images.iter().map(|i| i.asked()).sum() }
     pub fn host(&mut self) -> &mut H { &mut self.host }
 
     fn name(&mut self) -> u64 { self.next += 1; self.next }
@@ -210,8 +257,12 @@ impl<H: Host> Device<H> {
         }
         while let Some(i) = self.pipelines.iter().position(|p| Arc::strong_count(p) == 1) {
             let p = self.pipelines.swap_remove(i);
-            self.tell(|s| { call::destroy_pipeline(s, d, p.pipeline); call::destroy_pipeline_layout(s, d, p.layout); for l in &p.sets { call::destroy_set_layout(s, d, *l); } call::destroy_module(s, d, p.module) });
+            self.tell(|s| { 
+                for x in [Some(p.pipeline), p.beside_depth()].into_iter().flatten() { call::destroy_pipeline(s, d, x); }
+                self::gone(s, d, &p.modules, &p.sets, Some(p.layout));
+            });
         }
+        while let Some(i) = self.images.iter().position(|i| Arc::strong_count(i) == 1) { let i = self.images.swap_remove(i); self.forget(&i); }
         while let Some(i) = self.buffers.iter().position(|b| Arc::strong_count(b) == 1) {
             let b = self.buffers.swap_remove(i);
             if !self.lost { self.host.unshare(b.window); }
@@ -222,18 +273,18 @@ impl<H: Host> Device<H> {
     fn room(&mut self) -> Result<(), Error> {
         if self.lost { return Err(Error::Lost); }
         self.sweep();
-        if self.buffers.len() + self.pipelines.len() + self.groups.len() >= self.limits.objects { return Err(Error::Limit); }
+        if self.buffers.len() + self.images.len() + self.pipelines.len() + self.groups.len() >= self.limits.objects { return Err(Error::Limit); }
         Ok(())
     }
 
-    /// Memory both sides see, for a shader's uniform or storage block. What is in it at first is the device's business:
+    /// Memory both sides see: for a shader's uniform or storage block, for vertices or for indices. What is in it at first is the device's business:
     /// it is made zero here, so that nobody reads what others left.
     pub fn buffer(&mut self, bytes: u64, what: Use) -> Result<Buffer, Error> {
         self.room()?;
-        let most = match what { Use::Uniform => self.adapter.properties.uniform_range, Use::Storage => self.adapter.properties.storage_range };
+        let most = match what { Use::Uniform => self.adapter.properties.uniform_range, Use::Storage => self.adapter.properties.storage_range, _ => u32::MAX };
         if bytes == 0 || !bytes.is_multiple_of(4) || bytes > u64::from(most) || bytes > self.limits.bytes - self.used { return Err(Error::Limit); }
         let (d, buffer, memory) = (self.device, call::Buffer(self.name()), call::Memory(self.name()));
-        let usage = match what { Use::Uniform => call::BUFFER_UNIFORM, Use::Storage => call::BUFFER_STORAGE };
+        let usage = match what { Use::Uniform => call::BUFFER_UNIFORM, Use::Storage => call::BUFFER_STORAGE, Use::Vertex => call::BUFFER_VERTICES, Use::Index => call::BUFFER_INDICES, Use::Copy => call::BUFFER_COPY };
         let way = self.adapter.way;
         self.done(Until::Called, |s| call::create_buffer(s, d, bytes, usage, way, buffer), call::create_buffer_answer)?;
         let made = self.memory_for(buffer, memory, bytes);
@@ -249,12 +300,18 @@ impl<H: Host> Device<H> {
         let (needs, _, kinds) = self.ask(Until::Called, |s| call::requirements(s, d, buffer), call::requirements_answer)?;
         let whole = needs.max(bytes).checked_next_multiple_of(PAGE).filter(|w| *w <= self.limits.bytes - self.used).ok_or(Error::Limit)?;
         // Results are read back, so memory a processor reads from its cache is best.
-        let fits = |want: u32| self.adapter.memories.kinds.iter().enumerate().position(|(i, k)| kinds >> i & 1 != 0 && k.0 & want == want);
-        let kind = fits(SHARED | call::MEMORY_CACHED).or_else(|| fits(SHARED)).ok_or(Error::NoDevice)?;
-        self.done(Until::Called, |s| call::allocate(s, d, whole, kind as u32, memory), call::allocate_answer)?;
+        let kind = self.memory_kind(kinds, &[(SHARED | call::MEMORY_CACHED, 0), (SHARED, 0)])?;
+        self.done(Until::Called, |s| call::allocate(s, d, whole, kind, memory), call::allocate_answer)?;
         let bound = self.done(Until::Called, |s| call::bind_buffer(s, d, buffer, memory, 0), call::bind_buffer_answer);
         let shared = match bound { Ok(()) => { let r = self.host.share(memory, whole).map_err(Error::from); self.noted(r).and_then(|w| w.ok_or(Error::Limit)) } Err(e) => Err(e) };
         match shared { Ok(window) => Ok((window, whole)), Err(e) => { self.tell(|s| call::free(s, d, memory)); Err(e) } }
+    }
+    /// The first kind of memory that is one of `kinds` and like the first of `wants` that there is: (what it is, what it is not).
+    fn memory_kind(&self, kinds: u32, wants: &[(u32, u32)]) -> Result<u32, Error> {
+        // (Memory with other flags is there for special uses, which take features.)
+        let plain = |f: u32| f & !(call::MEMORY_DEVICE | SHARED | call::MEMORY_CACHED) == 0;
+        let fits = |(is, not): (u32, u32)| self.adapter.memories.kinds.iter().enumerate().position(|(i, k)| kinds >> i & 1 != 0 && k.0 & is == is && k.0 & not == 0 && plain(k.0));
+        wants.iter().find_map(|w| fits(*w)).map(|k| k as u32).ok_or(Error::NoDevice)
     }
     fn clear(&mut self, window: u32, whole: u64) -> Result<(), Error> {
         let mut at = 0;
@@ -270,114 +327,167 @@ impl<H: Host> Device<H> {
     pub fn write(&mut self, b: &Buffer, at: u64, data: &[u8]) -> Result<(), Error> { self.within(b, at, data.len())?; let r = self.host.write(b.0.window, at, data).map_err(Error::from); self.noted(r) }
     pub fn read(&mut self, b: &Buffer, at: u64, out: &mut [u8]) -> Result<(), Error> { self.within(b, at, out.len())?; let r = self.host.read(b.0.window, at, out).map_err(Error::from); self.noted(r) }
 
-    /// A compute pipeline from a module's entry point. Only a shader that AGX itself could run goes to the device: the
-    /// checks are the same.
-    pub fn compute(&mut self, module: &Module, entry: &str) -> Result<Compute, Error> {
+    /// A pipeline that computes, from a module's entry point. Only a shader that AGX itself could run goes to the device:
+    /// the checks are the same.
+    pub fn compute(&mut self, module: &Module, entry: &str) -> Result<Pipeline, Error> {
         self.room()?;
         let shader = Shader::new(module, Stage::Compute, entry).map_err(Error::Shader)?;
-        let p = &self.adapter.properties;
-        let g = shader.group();
+        let (p, g) = (&self.adapter.properties, shader.group());
         if (0..3).any(|i| g[i] > p.group_size[i]) || g.iter().map(|n| u64::from(*n)).product::<u64>() > u64::from(p.group_invocations) { return Err(Error::Limit); }
+        let wants = Layout::of(&[&shader]).map_err(|_| Error::Limit)?;
+        self.build(&[(module, &shader)], call::STAGE_COMPUTE, wants, None, |d, modules, layout, _| {
+            let (device, id, module) = (d.device, call::Pipeline(d.name()), *modules.first().ok_or(Error::Unsupported)?);
+            d.done(Until::Called, |s| call::create_compute(s, device, module, entry, layout, id), call::create_compute_answer)?;
+            Ok(id)
+        })
+    }
+    /// What the shaders want that only some devices have.
+    fn takes(&self, module: &Module, shader: &Shader) -> Result<(), Error> {
         // SPIR-V 1.3 came with Vulkan 1.1, 1.5 with 1.2 and 1.6 with 1.3.
         let newest = match self.adapter.version >> 12 & 0x3FF { 1 => 3, 2 => 5, _ => 6 };
         if module.version() > (1, newest) { return Err(Error::Unsupported); }
-        let wants = Layout::of(&[&shader]).map_err(|_| Error::Limit)?;
+        let has = |f: u32| self.adapter.features >> f & 1 != 0;
+        // Capabilities StorageImageReadWithoutFormat and StorageImageWriteWithoutFormat.
+        if module.needs(55) && !has(call::READ_ANY_FORMAT) || module.needs(56) && !has(call::WRITE_ANY_FORMAT) { return Err(Error::Unsupported); }
+        let stores = shader.bindings().iter().any(|b| matches!(b.resource, Resource::Storage { .. } | Resource::Image { .. }));
+        let may = match shader.stage() { Stage::Vertex => has(call::VERTEX_STORAGE), Stage::Fragment => has(call::FRAGMENT_STORAGE), _ => true };
+        if stores && !may { return Err(Error::Unsupported); }
+        Ok(())
+    }
+    /// What all pipelines are made of; `make` makes the pipeline itself.
+    fn build(&mut self, shaders: &[(&Module, &Shader)], stages: u32, wants: Layout, draws: Option<draw::Draws>,
+        make: impl FnOnce(&mut Self, &[call::Module], call::PipelineLayout, Option<&draw::Draws>) -> Result<call::Pipeline, Error>) -> Result<Pipeline, Error> {
+        for (m, s) in shaders { self.takes(m, s)?; }
+        let p = &self.adapter.properties;
         let sets = wants.slots().iter().map(|s| s.set + 1).max().unwrap_or(0);
         if sets > p.sets || wants.push_bytes() > p.push_bytes { return Err(Error::Limit); }
         let mut layouts: Vec<Vec<(u32, Descriptor)>> = (0..sets).map(|_| Vec::new()).collect();
         for s in wants.slots() {
-            layouts[s.set as usize].push((s.binding, match s.kind { Kind::Uniform => Descriptor::Uniform, Kind::Storage { .. } => Descriptor::Storage, _ => return Err(Error::Unsupported) }));
+            layouts[s.set as usize].push((s.binding, match s.kind {
+                Kind::Uniform => Descriptor::Uniform, Kind::Storage { .. } => Descriptor::Storage, Kind::Texture => Descriptor::Texture, Kind::Sampler => Descriptor::Sampler,
+                Kind::TextureAndSampler => Descriptor::TextureAndSampler, Kind::Image => Descriptor::Image,
+            }));
         }
-        let of = |what| layouts.iter().flatten().filter(|s| s.1 == what).count() as u32;
-        if of(Descriptor::Uniform) > p.stage_uniform || of(Descriptor::Storage) > p.stage_storage { return Err(Error::Limit); }
+        let of = |what: &[Descriptor]| layouts.iter().flatten().filter(|s| what.contains(&s.1)).count() as u32;
+        if of(&[Descriptor::Uniform]) > p.stage_uniform || of(&[Descriptor::Storage]) > p.stage_storage || of(&[Descriptor::Image]) > p.stage_images
+            || of(&[Descriptor::Texture, Descriptor::TextureAndSampler]) > p.stage_textures || of(&[Descriptor::Sampler, Descriptor::TextureAndSampler]) > p.stage_samplers { return Err(Error::Limit); }
 
         let d = self.device;
+        let (mut modules, mut sets, mut layout) = (Vec::new(), Vec::new(), None);
         // Every step is asked for by itself: a call that names something that could not be made ends the whole context.
-        let id = call::Module(self.name());
-        self.done(Until::Called, |s| call::create_module(s, d, module.words(), id), call::create_module_answer)?;
-        let mut sets = Vec::new();
-        let made = self.pipeline_of(id, entry, &layouts, &mut sets, wants.push_bytes());
+        let made = (|| {
+            for (m, _) in shaders {
+                let id = call::Module(self.name());
+                self.done(Until::Called, |s| call::create_module(s, d, m.words(), id), call::create_module_answer)?;
+                modules.push(id);
+            }
+            for slots in &layouts {
+                let id = call::SetLayout(self.name());
+                self.done(Until::Called, |s| call::create_set_layout(s, d, slots, stages, id), call::create_set_layout_answer)?;
+                sets.push(id);
+            }
+            let id = call::PipelineLayout(self.name());
+            self.done(Until::Called, |s| call::create_pipeline_layout(s, d, &sets, stages, wants.push_bytes(), id), call::create_pipeline_layout_answer)?;
+            layout = Some(id);
+            Ok((id, make(self, &modules, id, draws.as_ref())?))
+        })();
         match made {
             Ok((layout, pipeline)) => {
-                let built = Arc::new(Built { of: self.of.clone(), module: id, sets, layout, pipeline, wants });
+                let built = Arc::new(Built { of: self.of.clone(), modules, sets, layout, pipeline, wants, draws });
                 self.pipelines.push(built.clone());
-                Ok(Compute(built))
+                Ok(Pipeline(built))
             }
-            Err(e) => { self.tell(|s| { for l in &sets { call::destroy_set_layout(s, d, *l); } call::destroy_module(s, d, id) }); Err(e) }
+            Err(e) => { self.tell(|s| gone(s, d, &modules, &sets, layout)); Err(e) }
         }
-    }
-    fn pipeline_of(&mut self, module: call::Module, entry: &str, layouts: &[Vec<(u32, Descriptor)>], sets: &mut Vec<call::SetLayout>, push: u32) -> Result<(call::PipelineLayout, call::Pipeline), Error> {
-        let d = self.device;
-        for slots in layouts {
-            let id = call::SetLayout(self.name());
-            self.done(Until::Called, |s| call::create_set_layout(s, d, slots, call::STAGE_COMPUTE, id), call::create_set_layout_answer)?;
-            sets.push(id);
-        }
-        let (layout, pipeline) = (call::PipelineLayout(self.name()), call::Pipeline(self.name()));
-        self.done(Until::Called, |s| call::create_pipeline_layout(s, d, sets, call::STAGE_COMPUTE, push, layout), call::create_pipeline_layout_answer)?;
-        let made = self.done(Until::Called, |s| call::create_compute(s, d, module, entry, layout, pipeline), call::create_compute_answer);
-        if let Err(e) = made { self.tell(|s| call::destroy_pipeline_layout(s, d, layout)); return Err(e); }
-        Ok((layout, pipeline))
     }
 
-    /// The buffers a pipeline is to work with: one for each of its bindings, as (set, binding, buffer).
-    pub fn group(&mut self, p: &Compute, with: &[(u32, u32, &Buffer)]) -> Result<Group, Error> {
+    /// What a pipeline is to work with: one thing for each of its bindings, as (set, binding, thing).
+    pub fn group(&mut self, p: &Pipeline, with: &[(u32, u32, Given)]) -> Result<Group, Error> {
         self.room()?;
-        if !Arc::ptr_eq(&p.0.of, &self.of) || with.iter().any(|w| !Arc::ptr_eq(&w.2.0.of, &self.of)) { return Err(Error::Foreign); }
-        let mut chosen = Vec::new();
+        let mine = |g: &Given| match g { Given::Buffer(b) => Arc::ptr_eq(&b.0.of, &self.of), Given::Texture(i, _) | Given::TextureAndSampler(i, ..) | Given::Image(i) => i.is_of(&self.of), Given::Sampler(_) => true };
+        if !Arc::ptr_eq(&p.0.of, &self.of) || !with.iter().all(|w| mine(&w.2)) { return Err(Error::Foreign); }
+        let (mut chosen, mut buffers, mut images, mut stored) = (Vec::new(), Vec::new(), draw::Needed::new(), Vec::new());
         for slot in p.0.wants.slots() {
             let wrong = Error::Binding { set: slot.set, binding: slot.binding };
             let mut them = with.iter().filter(|w| (w.0, w.1) == (slot.set, slot.binding));
-            let (Some(b), None) = (them.next(), them.next()) else { return Err(wrong) };
-            let what = if slot.kind == Kind::Uniform { Use::Uniform } else { Use::Storage };
-            if b.2.0.what != what || b.2.0.bytes < u64::from(slot.bytes) { return Err(wrong); }
-            chosen.push((slot.set, slot.binding, b.2.0.clone()));
+            let (Some(g), None) = (them.next(), them.next()) else { return Err(wrong) };
+            let seen = |view, sampler, how| Source::Seen { view, sampler, how };
+            let (what, source) = match (slot.kind, g.2) {
+                (Kind::Uniform | Kind::Storage { .. }, Given::Buffer(b)) => {
+                    let (want, what) = if slot.kind == Kind::Uniform { (Use::Uniform, Descriptor::Uniform) } else { (Use::Storage, Descriptor::Storage) };
+                    if b.0.what != want || b.0.bytes < u64::from(slot.bytes) { return Err(wrong); }
+                    if want == Use::Storage { stored.push((b.0.buffer.raw(), slot.kind == Kind::Storage { write: true })); }
+                    buffers.push(b.0.clone());
+                    (what, Source::Buffer { buffer: b.0.buffer, at: 0, bytes: b.0.bytes })
+                }
+                (Kind::Sampler, Given::Sampler(x)) => (Descriptor::Sampler, seen(call::View(0), self.sampler(x)?, Arranged::Undefined)),
+                (Kind::Texture, Given::Texture(i, space)) if i.holds() != Holds::Depth => { draw::need(&mut images, &i.0, Arranged::Read)?; (Descriptor::Texture, seen(i.view(space), call::Sampler(0), Arranged::Read)) }
+                (Kind::TextureAndSampler, Given::TextureAndSampler(i, space, x)) if i.holds() != Holds::Depth => { draw::need(&mut images, &i.0, Arranged::Read)?; (Descriptor::TextureAndSampler, seen(i.view(space), self.sampler(x)?, Arranged::Read)) }
+                (Kind::Image, Given::Image(i)) if i.holds() == Holds::Color(crate::agx::Format::Rgba8) => {
+                    draw::need(&mut images, &i.0, Arranged::General)?;
+                    stored.push((i.id(), true));
+                    (Descriptor::Image, seen(i.view(ColorSpace::Encoded), call::Sampler(0), Arranged::General))
+                }
+                _ => return Err(wrong),
+            };
+            chosen.push((slot.set, slot.binding, what, source));
         }
         if let Some(w) = with.iter().find(|w| !chosen.iter().any(|c| (c.0, c.1) == (w.0, w.1))) { return Err(Error::Binding { set: w.0, binding: w.1 }); }
-        let count = |what| (what, chosen.iter().filter(|c| kind_of(c.2.what) == what).count() as u32);
-        let sizes: Vec<_> = [count(Descriptor::Uniform), count(Descriptor::Storage)].into_iter().filter(|s| s.1 > 0).collect();
         let (d, pool) = (self.device, call::DescriptorPool(self.name()));
         let sets: Vec<_> = p.0.sets.iter().map(|_| call::Set(self.name())).collect();
-        if sets.is_empty() || sizes.is_empty() {
-            // Only push constants, or nothing: an empty pool is not allowed.
-            return if sets.is_empty() { self.kept(Bound { of: self.of.clone(), pool: call::DescriptorPool(0), sets, with: p.0.clone(), _buffers: Vec::new() }) } else { Err(Error::Unsupported) };
-        }
+        // Only push constants, or nothing: an empty pool is not allowed.
+        if sets.is_empty() { return self.kept(Bound { of: self.of.clone(), pool: call::DescriptorPool(0), sets, with: p.0.clone(), images, stored, _buffers: buffers }); }
+        let mut sizes: Vec<(Descriptor, u32)> = Vec::new();
+        for c in &chosen { match sizes.iter_mut().find(|s| s.0 == c.2) { Some(s) => s.1 += 1, None => sizes.push((c.2, 1)) } }
         self.done(Until::Called, |s| call::create_descriptor_pool(s, d, sets.len() as u32, &sizes, pool), call::create_descriptor_pool_answer)?;
         let made = self.done(Until::Called, |s| call::allocate_sets(s, d, pool, &p.0.sets, &sets), |r| call::allocate_sets_answer(r, sets.len()));
         if let Err(e) = made { self.tell(|s| call::destroy_descriptor_pool(s, d, pool)); return Err(e); }
-        let writes: Vec<_> = chosen.iter().map(|(set, binding, b)| Write { set: sets[*set as usize], binding: *binding, what: kind_of(b.what), buffer: b.buffer, at: 0, bytes: b.bytes }).collect();
+        let writes: Vec<_> = chosen.iter().map(|&(set, binding, what, source)| Write { set: sets[set as usize], binding, what, source }).collect();
         self.ask(Until::Called, |s| call::update_sets(s, d, &writes), |_| Ok(()))?;
-        self.kept(Bound { of: self.of.clone(), pool, sets, with: p.0.clone(), _buffers: chosen.into_iter().map(|c| c.2).collect() })
+        self.kept(Bound { of: self.of.clone(), pool, sets, with: p.0.clone(), images, stored, _buffers: buffers })
     }
     fn kept(&mut self, b: Bound) -> Result<Group, Error> { let b = Arc::new(b); self.groups.push(b.clone()); Ok(Group(b)) }
+
+    /// Has the queue do what `what` writes, with the images as they are needed, and returns when it is done and buffers can
+    /// be read.
+    fn work(&mut self, images: &draw::Needed, what: impl FnOnce(&mut Stream, call::Commands)) -> Result<(), Error> {
+        let (c, q, moved) = (self.commands, self.queue, draw::rearranged(images));
+        // All in one message: waiting costs more than anything else here.
+        let (began, ended, sent) = self.ask(Until::Done(TIMELINE), |s| {
+            call::begin(s, c);
+            let all = (call::PIPELINE_HOST | call::PIPELINE_ALL, call::ACCESS_HOST | call::ACCESS_ANY);
+            call::arrange(s, c, all, all, &moved);
+            what(s, c);
+            call::barrier(s, c, (call::PIPELINE_ALL, call::ACCESS_ANY), (call::PIPELINE_HOST, call::ACCESS_HOST));
+            call::end(s, c);
+            call::submit(s, q, c);
+        }, |r| Ok((call::begin_answer(r)?, call::end_answer(r)?, call::submit_answer(r)?)))?;
+        // Commands that were not begun or ended were submitted all the same: what the device is now, nobody can say.
+        if began < 0 || ended < 0 { self.lost = true; }
+        self.noted(went(began).and(went(ended)).and(went(sent)))?;
+        draw::left(images);
+        Ok(())
+    }
 
     /// Runs the pipeline of `with` on so many workgroups, and returns when it is done and its results can be read.
     pub fn dispatch(&mut self, with: &Group, push: &[u8], count: [u32; 3]) -> Result<(), Error> {
         if self.lost { return Err(Error::Lost); }
         if !Arc::ptr_eq(&with.0.of, &self.of) { return Err(Error::Foreign); }
         let p = &with.0.with;
+        if p.draws.is_some() { return Err(Error::Unsupported); }
         if (0..3).any(|i| count[i] > self.adapter.properties.groups[i]) || push.len() != p.wants.push_bytes() as usize { return Err(Error::Limit); }
         if count.contains(&0) { return Ok(()); }
-        let (c, q) = (self.commands, self.queue);
-        // All in one message: waiting costs more than anything else here.
-        let (began, ended, sent) = self.ask(Until::Done(TIMELINE), |s| {
-            call::begin(s, c);
-            call::bind_compute(s, c, p.pipeline);
-            if !with.0.sets.is_empty() { call::bind_compute_sets(s, c, p.layout, &with.0.sets); }
+        self.work(&with.0.images, |s, c| {
+            call::bind(s, c, false, p.pipeline);
+            if !with.0.sets.is_empty() { call::bind_sets(s, c, false, p.layout, &with.0.sets); }
             if !push.is_empty() { call::push(s, c, p.layout, call::STAGE_COMPUTE, push); }
-            call::barrier(s, c, (call::PIPELINE_HOST, call::ACCESS_HOST), (call::PIPELINE_COMPUTE, call::ACCESS_SHADER | call::ACCESS_UNIFORM));
             call::dispatch(s, c, count);
-            call::barrier(s, c, (call::PIPELINE_COMPUTE, call::ACCESS_SHADER), (call::PIPELINE_HOST, call::ACCESS_HOST));
-            call::end(s, c);
-            call::submit(s, q, c);
-        }, |r| Ok((call::begin_answer(r)?, call::end_answer(r)?, call::submit_answer(r)?)))?;
-        // Commands that were not begun or ended were submitted all the same: what the device is now, nobody can say.
-        if began < 0 || ended < 0 { self.lost = true; }
-        self.noted(went(began).and(went(ended)).and(went(sent)))
+        })
     }
 
     /// Gives everything back and returns the way to the other side.
     pub fn close(mut self) -> H {
+        self.done_with_it();
         for b in core::mem::take(&mut self.buffers) { if !self.lost { self.host.unshare(b.window); } }
         // What was made with the device goes with the context: the other side keeps count of it. Nothing runs any more, as
         // every dispatch was waited for.
@@ -387,4 +497,9 @@ impl<H: Host> Device<H> {
     }
 }
 const SHARED: u32 = call::MEMORY_VISIBLE | call::MEMORY_COHERENT;
-fn kind_of(u: Use) -> Descriptor { match u { Use::Uniform => Descriptor::Uniform, Use::Storage => Descriptor::Storage } }
+/// What a pipeline was made of.
+fn gone(s: &mut Stream, d: call::Device, modules: &[call::Module], sets: &[call::SetLayout], layout: Option<call::PipelineLayout>) {
+    if let Some(l) = layout { call::destroy_pipeline_layout(s, d, l); }
+    for l in sets { call::destroy_set_layout(s, d, *l); }
+    for m in modules { call::destroy_module(s, d, *m); }
+}

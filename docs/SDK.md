@@ -272,9 +272,9 @@ can only compute ([ADR 0014](adr/0014-pdf-documents.md)): a document that is bro
 `Said::Ready` has the title and the size of each page in points (1/72 inch). Pages count from 0. At `k` pixels for each point a page has `side(points, k)`
 pixels each way. [PDF Viewer](PDF.md) (`userland/sdk/src/bin/pdfview.rs`) uses all of it; how it lays out pages and selects text is in `pdf/view`.
 
-## Computing with shaders
+## Computing and drawing with shaders
 
-`aurora_sdk::gpu` (1.24, ABI 1.46) runs compute shaders of the app's own: on the graphics card where the system can use one, elsewhere on the
+`aurora_sdk::gpu` (1.24, ABI 1.46) runs shaders of the app's own: on the graphics card where the system can use one, elsewhere on the
 processor, with the same results. A process of the system's own does it, one for each time it is started, locked in so that it can only compute
 ([ADR 0015](adr/0015-programs-and-the-gpu.md)): a shader that is broken or never ends can harm neither the app nor the screen. An app
 needs no permission for it.
@@ -296,8 +296,8 @@ None of these calls waits. Everything is done in the order it was asked for, and
 | Call | Does |
 |---|---|
 | `gpu::start()` | Starts a worker. `Errno::Again` if too many are at work (an app may have two); `Errno::NoSys` before ABI 1.46. |
-| `.pipeline(module, entry)` | A compute shader in SPIR-V, as `glslangValidator -V` makes it, up to 250 KiB. What it may use is in [AGX.md](AGX.md#profile-1): storage and uniform buffers, push constants, shared memory; no textures or images. |
-| `.buffer(bytes, kind)`, `.group(pipeline, …)` | A buffer of zeros, and which buffers go to which binding. |
+| `.pipeline(module, entry)` | A compute shader in SPIR-V, as `glslangValidator -V` makes it, up to 250 KiB. What it may use is in [AGX.md](AGX.md#profile-1). |
+| `.buffer(bytes, kind)`, `.group(pipeline, …)` | A buffer of zeros, and what goes to which binding: buffers, or images and samplers (`Bound`, 1.25). |
 | `.write(…)`, `.run(group, push, count)`, `.read(…)` | Data into a buffer, work, data out of one; in whole words of 4 bytes. |
 | `.drop_buffer(…)`, `.drop_pipeline(…)`, `.drop_group(…)` | Lets go of something. What still needs it keeps it. |
 | `.step()` | What has come, as a `Said`; call it from `App::work` until it gives None. |
@@ -308,6 +308,23 @@ None of these calls waits. Everything is done in the order it was asked for, and
 is gone, because the card's driver was started again or a piece of work took more than 5 seconds: start another worker. A long picture is
 therefore computed in pieces of some 50 ms, which also lets the app answer the hand in between. [Fractals](../apps/fractals)
 (`apps/fractals/src/main.rs`) does all of this. `aurora_sdk::time::uptime_ms()` measures how long something took.
+
+Drawing (1.25) has two shaders, one for the corners of triangles and one for the pixels in them:
+
+| Call | Does |
+|---|---|
+| `.image(width, height, format)`, `.depth_image(width, height)` | An image of colours, clear at first, and one that holds how near things are. All images of an app may have 96 MiB together (less on a small computer without a graphics card), 4 bytes a pixel, and up to 16384 pixels a side. |
+| `.upload(image, area, pixels)`, `.download(image, area)` | Pixels into a part of an image, and out of it as `Said::Data`. Those of a depth image are floats, and cannot be put in. |
+| `.render(vertex, fragment, drawing)` | A pipeline that draws. `Drawing` says what a corner has in which buffer, and how triangles are drawn: which side is shown, depth, blending, the format of the image. |
+| `.pass(Pass { … })` | Draws, one `Draw` after the other, on an image; all of them or, if one is refused, none. `Said::Done` comes when they are done. |
+
+What was drawn can be a texture (`Bound::TextureAndSampler`) for the next pass, and a shader that computes can write images of `Format::Rgba8`.
+An image cannot be used in two ways at once: not read by a pass that draws on it. The conventions are those of Vulkan: x and y from
+-1 to 1 with the top at -1, depth from 0 to 1. Where a colour is light and where it is numbers (`ColorSpace`) the app says itself.
+
+The results are the same on a graphics card and on the processor but for the last bit at edges and in mixed colours. An index beyond the
+corners of its buffer refuses the pass on the processor; a graphics card takes zeros for that corner instead. The processor needs
+milliseconds where a card needs microseconds, so an app that has none (`Said::Ready`) draws small while something moves.
 
 ## Drag and drop
 
@@ -401,7 +418,7 @@ memory the app may have (`memory_limit()`): a large one on a small computer has 
 
 | Version | Rule |
 |---|---|
-| SDK version | `appkit::SDK_VERSION` is 1.24 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader; 1.4 undo, finding, tabs, double presses, and windows that change their size and title; 1.5 files read in parts; 1.6 the date and time; 1.7 files written in parts; 1.8 the menu of a text; 1.9 dragging text; 1.10 long work in pieces; 1.11 the app's menus on the bar; 1.12 printing; 1.13 limiting oneself, new folders, choosing a folder, the time in other places, and what a project of its own needs; 1.14 watching files; 1.15 sound of its own; 1.16 notifications with buttons; 1.17 PDF documents and password fields; 1.18 as much memory as the computer has for one program; 1.19 the file that shows in a window; 1.20 the person's language; 1.21 double presses as the system counted them; 1.22 windows laid out from the right; 1.23 windows as sharp as the screen; 1.24 computing with shaders). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
+| SDK version | `appkit::SDK_VERSION` is 1.25 (1.1 added drag and drop; 1.2 text areas, menus, choices, images and scroll bars; 1.3 selecting text, Page Up and Page Down, and the screen reader; 1.4 undo, finding, tabs, double presses, and windows that change their size and title; 1.5 files read in parts; 1.6 the date and time; 1.7 files written in parts; 1.8 the menu of a text; 1.9 dragging text; 1.10 long work in pieces; 1.11 the app's menus on the bar; 1.12 printing; 1.13 limiting oneself, new folders, choosing a folder, the time in other places, and what a project of its own needs; 1.14 watching files; 1.15 sound of its own; 1.16 notifications with buttons; 1.17 PDF documents and password fields; 1.18 as much memory as the computer has for one program; 1.19 the file that shows in a window; 1.20 the person's language; 1.21 double presses as the system counted them; 1.22 windows laid out from the right; 1.23 windows as sharp as the screen; 1.24 computing with shaders; 1.25 drawing with them). Apps built against 1.x keep compiling and running with every later 1.y. `appkit/tests/api_v1.rs` pins the 1.0 interface, signature by signature, so a breaking change fails there. |
 | Supported systems | ABI 1.15 and later (`appkit::compat::MIN_ABI`). `Features::for_abi(aurora_sdk::abi_minor())` says what a system offers, and the runner checks it. |
 | Older systems | Before 1.21 there is no resize or presentation feedback; the runner falls back to plain commits. Before 1.22 there is no clipboard, notifications, appearance or sound: those calls answer `Errno::NoSys`. Before 1.23 there is no drag and drop, before 1.29 no mouse wheel, and before 1.30 no Page Up and Page Down, while the arrow keys come without Shift and the screen reader knows only the window's title. Before 1.31 windows keep their size and title, before 1.33 there is no menu of a text, before 1.34 no text is dragged, before 1.35 an app's menus are in its window, before 1.36 an app cannot print, before 1.37 Ctrl with a digit or a sign does not reach it, so a shortcut like `Ctrl+1` does nothing there, and files on other disks (`/media`) cannot be watched, before 1.38 it has no sound of its own, before 1.39 its notifications have no buttons, before 1.40 there are no PDF documents, before 1.41 an app has 16 MiB at most, before 1.42 it is started again without its file, before 1.43 it is in English, and before 1.45 its windows are enlarged on screens with small pixels. |
 | How it is tested | `appkit` has host tests (48, plus the API tests). The QEMU display suite (`sdk_app` in `scripts/qemu-test.py`) runs `sdkdemo`, which checks the services itself. The suite then drives it as a person would: typing, clicks, the clipboard keys, a notification, the save dialog, losing and regaining the focus, and closing it. It drives `sdkpad` as well (`sdk_pad`), and the accessibility suite does with the screen reader on (`accessible_app`). |

@@ -1,5 +1,5 @@
 //! A GPU worker (`abi/gpuipc.rs`): a program's side of one. The program brings shaders (SPIR-V) and data; `gpud`, a process of its
-//! own, has them computed on the GPU where there is one, and on the processor elsewhere.
+//! own, has them compute and draw on the GPU where there is one, and on the processor elsewhere.
 use crate::gpuipc::{self as ipc, Answer, Ask};
 use crate::sysabi::{self, Errno};
 use crate::{chan_read, chan_wait, chan_write, checked, handle_close, mmap_shm, munmap, syscall};
@@ -15,8 +15,10 @@ pub enum Error {
     Limit,
     /// The shader is not valid, or uses what is not in the subset (docs/AGX.md); the word of the module it is about.
     Shader(u32),
-    /// A buffer is missing or unsuitable here.
+    /// What is to be here is missing or unsuitable.
     Binding { set: u32, binding: u32 },
+    /// The shaders of a pipeline and what it draws do not go together.
+    Parts,
     /// The work did not come to its end; it changed nothing.
     Endless,
     /// The device is gone, and with it all that was made on it. Start another worker.
@@ -24,13 +26,15 @@ pub enum Error {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind { Uniform, Storage }
+pub enum Kind { Uniform, Storage, Vertex, Index }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Buffer(u32);
+pub struct Buffer(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Pipeline(u32);
+pub struct Pipeline(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Group(u32);
+pub struct Image(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Group(pub u32);
 
 /// The way to a worker: a channel, and memory that both have. It ends when this is dropped.
 pub struct Line { h: u32, mem: *mut u8 }
@@ -55,9 +59,11 @@ impl Line {
         Ok(Some(b))
     }
     /// Into the shared memory, and out of it; what is longer than that is cut off.
-    pub fn put(&mut self, b: &[u8]) {
+    pub fn put(&mut self, b: &[u8]) { self.put_at(0, b); }
+    fn put_at(&mut self, at: usize, b: &[u8]) {
+        let at = at.min(ipc::DATA_BYTES);
         // SAFETY: the memory is mapped as long as this is there, it is so long, and nobody here has a reference to it.
-        unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), self.mem, b.len().min(ipc::DATA_BYTES)) }
+        unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), self.mem.add(at), b.len().min(ipc::DATA_BYTES - at)) }
     }
     pub fn take(&self, to: &mut [u8]) {
         // SAFETY: as above.
@@ -107,13 +113,14 @@ impl Gpu {
             ipc::SHADER => Err(Error::Shader(a.a)),
             ipc::BINDING => Err(Error::Binding { set: a.a, binding: a.b }),
             ipc::ENDLESS => Err(Error::Endless),
+            ipc::PARTS => Err(Error::Parts),
             _ => Err(Error::Lost),
         }
     }
     fn put(&mut self, b: &[u8]) -> Result<(), Error> { if b.len() > ipc::DATA_BYTES { return Err(Error::Limit); } self.line.put(b); Ok(()) }
 
     /// A buffer of zeros. The length is in whole words.
-    pub fn buffer(&mut self, bytes: u32, kind: Kind) -> Result<Buffer, Error> { Ok(Buffer(self.ask(ipc::BUFFER, [bytes, match kind { Kind::Uniform => ipc::UNIFORM, Kind::Storage => ipc::STORAGE }, 0, 0], &[])?.a)) }
+    pub fn buffer(&mut self, bytes: u32, kind: Kind) -> Result<Buffer, Error> { Ok(Buffer(self.ask(ipc::BUFFER, [bytes, match kind { Kind::Uniform => ipc::UNIFORM, Kind::Storage => ipc::STORAGE, Kind::Vertex => ipc::VERTEX, Kind::Index => ipc::INDEX }, 0, 0], &[])?.a)) }
     /// Writes into a buffer, from byte `at` on, in whole words.
     pub fn write(&mut self, b: Buffer, at: u32, data: &[u8]) -> Result<(), Error> {
         for (i, part) in data.chunks(ipc::DATA_BYTES).enumerate() {
@@ -143,7 +150,24 @@ impl Gpu {
     }
     /// Runs the pipeline of a group for so many workgroups, and returns when that is done.
     pub fn run(&mut self, g: Group, push: &[u8], count: [u32; 3]) -> Result<(), Error> { self.ask(ipc::RUN, [g.0, count[0], count[1], count[2]], push).map(|_| ()) }
+
+    /// An image of `ipc::RGBA`, `BGRA` or `DEPTH`.
+    pub fn image(&mut self, width: u32, height: u32, holds: u32) -> Result<Image, Error> { Ok(Image(self.ask(ipc::IMAGE, [width, height, holds, 0], &[])?.a)) }
+    /// Pixels into a part of an image (`at` column and row, `size` width and height), and back: what the shared memory has room for.
+    pub fn upload(&mut self, i: Image, at: (u32, u32), size: (u32, u32), data: &[u8]) -> Result<(), Error> { self.put(data)?; self.ask(ipc::UPLOAD, [i.0, at.0 | at.1 << 16, size.0 | size.1 << 16, 0], &[]).map(|_| ()) }
+    pub fn download(&mut self, i: Image, at: (u32, u32), size: (u32, u32), out: &mut [u8]) -> Result<(), Error> { self.ask(ipc::DOWNLOAD, [i.0, at.0 | at.1 << 16, size.0 | size.1 << 16, 0], &[])?; self.line.take(out); Ok(()) }
+    /// A pipeline that draws, from two modules whose entry points are both "main"; `how`, and what the next two take, as
+    /// `gfx::agx::compute::wire` writes it.
+    pub fn render(&mut self, vertex: &[u8], fragment: &[u8], how: &[u8]) -> Result<Pipeline, Error> {
+        let (v, f, h) = (vertex.len(), fragment.len(), how.len());
+        if v + f + h > ipc::DATA_BYTES { return Err(Error::Limit); }
+        for (at, part) in [(0, vertex), (v, fragment), (v + f, how)] { self.line.put_at(at, part); }
+        Ok(Pipeline(self.ask(ipc::RENDER, [v as u32, f as u32, h as u32, 0], b"main\0main")?.a))
+    }
+    pub fn group_of(&mut self, p: Pipeline, with: &[u8]) -> Result<Group, Error> { self.put(with)?; Ok(Group(self.ask(ipc::GROUP_OF, [p.0, with.len() as u32, 0, 0], &[])?.a)) }
+    pub fn pass(&mut self, pass: &[u8]) -> Result<(), Error> { self.put(pass)?; self.ask(ipc::PASS, [pass.len() as u32, 0, 0, 0], &[]).map(|_| ()) }
     /// Lets go of something. What still needs it keeps it.
+    pub fn drop_image(&mut self, i: Image) -> Result<(), Error> { self.ask(ipc::DROP, [i.0, 0, 0, 0], &[]).map(|_| ()) }
     pub fn drop_buffer(&mut self, b: Buffer) -> Result<(), Error> { self.ask(ipc::DROP, [b.0, 0, 0, 0], &[]).map(|_| ()) }
     pub fn drop_pipeline(&mut self, p: Pipeline) -> Result<(), Error> { self.ask(ipc::DROP, [p.0, 0, 0, 0], &[]).map(|_| ()) }
     pub fn drop_group(&mut self, g: Group) -> Result<(), Error> { self.ask(ipc::DROP, [g.0, 0, 0, 0], &[]).map(|_| ()) }

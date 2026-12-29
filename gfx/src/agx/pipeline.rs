@@ -21,6 +21,8 @@ mod world;
 /// Most draws of a pass, most vertices or indices and most copies of one draw.
 pub const MAX_DRAWS: usize = 4096;
 pub const MAX_VERTICES: u32 = 1 << 24;
+/// Most pixels along a side of an image that is drawn on.
+pub const MAX_SIDE: u32 = 16384;
 /// Most workgroups in one direction.
 pub const MAX_GROUPS: u32 = 65535;
 /// Sets are numbered from 0 to 3.
@@ -41,7 +43,7 @@ pub enum Error {
     Group { set: u32, binding: u32 },
     /// An input at this location that nothing gives, or that is of another kind.
     Input { location: u32 },
-    /// An output at a location that is not there, or that is of another kind.
+    /// An output at a location that is not there, or that is not four floats.
     Output { location: u32 },
     /// The vertex shader gives no position.
     Position,
@@ -215,6 +217,8 @@ pub enum VertexFormat {
     Unorm16x2, Snorm16x2, Float16x2,
 }
 impl VertexFormat {
+    /// Bytes of it, if there is such a format.
+    pub fn bytes(self) -> Option<u32> { self.parts().map(|p| p.0) }
     /// Bytes, how many numbers, and what they are to a shader. `None` for a count that does not exist.
     fn parts(self) -> Option<(u32, u32, Number)> {
         let words = |n: u8, k| (1..=4).contains(&n).then_some((4 * u32::from(n), u32::from(n), k));
@@ -259,7 +263,7 @@ pub enum ColorBlend {
 }
 
 /// The fixed part of drawing.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Drawing {
     pub buffers: Vec<VertexBuffer>, pub topology: Topology, pub cull: Cull, pub front: Front, pub depth: Option<Depth>, pub blend: ColorBlend,
     /// [`ColorSpace::Srgb`]: the fragment shader gives light, which is mixed as light and encoded as the image has it.
@@ -313,10 +317,14 @@ impl RenderPipeline {
             let from = vertex.outputs().iter().find(|o| o.location == p.location && o.component <= p.component && o.component + o.count >= p.component + p.count && o.number == p.number).ok_or(Error::Input { location: p.location })?;
             links.extend((0..p.count).map(|k| Link { from: from.at + p.component - from.component + k, to: p.at + k, blend: p.blend }));
         }
-        if let Some(p) = fragment.outputs().iter().find(|p| p.location != 0 || p.number != Number::Float) { return Err(Error::Output { location: p.location }); }
+        // (All four numbers of the colour: what a GPU makes of those that are missing is its own business.)
+        if let Some(p) = fragment.outputs().iter().find(|p| p.location != 0 || p.number != Number::Float || p.count != 4) { return Err(Error::Output { location: p.location }); }
         Ok(Self { layout, vertex, fragment, slots, how, links, fetches, position })
     }
     pub fn layout(&self) -> &Arc<Layout> { &self.layout }
+    pub fn drawing(&self) -> &Drawing { &self.how }
+    pub fn vertex(&self) -> &Shader { &self.vertex }
+    pub fn fragment(&self) -> &Shader { &self.fragment }
 }
 
 pub struct ComputePipeline { layout: Arc<Layout>, shader: Arc<Shader>, slots: Vec<u16> }
@@ -336,7 +344,7 @@ impl ComputePipeline {
 pub struct Viewport { pub x: f32, pub y: f32, pub width: f32, pub height: f32, pub near: f32, pub far: f32 }
 impl Viewport {
     pub fn whole(width: u32, height: u32) -> Self { Self { x: 0.0, y: 0.0, width: width as f32, height: height as f32, near: 0.0, far: 1.0 } }
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         let edge = |v: f32| v.is_finite() && v.abs() <= 32768.0;
         // A height below 0 turns the picture over, as in Vulkan.
         [self.x, self.y, self.x + self.width, self.y + self.height].into_iter().all(edge) && self.width > 0.0 && self.height != 0.0 && self.width <= 16384.0 && self.height.abs() <= 16384.0
@@ -377,7 +385,7 @@ pub struct DepthImage { width: u32, height: u32, values: Vec<f32> }
 impl DepthImage {
     /// All as far as can be.
     pub fn new(width: u32, height: u32) -> Result<Self, Error> {
-        if width == 0 || height == 0 || width > 16384 || height > 16384 { return Err(Error::Range); }
+        if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE { return Err(Error::Range); }
         let n = width as usize * height as usize;
         let mut values = Vec::new();
         values.try_reserve_exact(n).map_err(|_| Error::Allocation)?;
@@ -413,7 +421,7 @@ impl SoftwareQueue {
         if depth.as_ref().is_some_and(|d| (d.width, d.height) != (desc.width, desc.height)) { return Err(RunError::Target { draw: 0 }); }
         if pass.draws.len() > MAX_DRAWS { return Err(RunError::Range { draw: MAX_DRAWS }); }
         if !matches!(pass.depth, Load::Keep) && depth.is_none() { return Err(RunError::Target { draw: 0 }); }
-        if let Load::Clear(z) = pass.depth { if !(0.0..=1.0).contains(&z) { return Err(RunError::Target { draw: 0 }); } }
+        if let Load::Clear(z) = pass.depth { if !(0.0..=1.0).contains(&z) { return Err(RunError::Range { draw: 0 }); } }
         for (n, d) in pass.draws.iter().enumerate() {
             check_groups(&d.pipeline.layout, &d.groups, &d.push, n)?;
             if d.pipeline.how.format != desc.format || d.pipeline.how.depth.is_some() && depth.is_none() { return Err(RunError::Target { draw: n }); }

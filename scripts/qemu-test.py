@@ -7395,7 +7395,7 @@ if os.environ.get("ONLY") == "nic-vendors":
     nic_vendor_smoke("virtio-net-pci", r"virtio-net-10(?:00|41)")
     print("NIC VENDORS SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
     sys.exit(1 if failures else 0)
-GPUTEST = ["a shader leaves what the interpreter makes of it", "large buffers go there and come back", "what is not there or does not fit is refused", "broken shaders are refused",
+GPUTEST = ["a shader leaves what the interpreter makes of it", "it draws what the interpreter draws", "large buffers go there and come back", "what is not there or does not fit is refused", "broken shaders are refused",
            "nobody gets more than the limits", "two workers do not see each other", "work without an end is given up"]
 
 def gpu_worker_checks(q, n, where, limit):

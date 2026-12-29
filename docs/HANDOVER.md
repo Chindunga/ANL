@@ -27,7 +27,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 | `53bfb85` | AGX and Vulkan on the host (GPT) | Indexed draws, `agx::surface`, resize and import, the Vulkan reference renderer, its workflow and the CTS report reader |
 | (the commit with this line) | Icons (claude) | `gfx/src/icons.rs`, `icons/sign.rs`; `cargo run -p aurora-preview signs` writes a sheet of all of them |
 | `266a31d`, `48f27d8` | Display driver, Vulkan (claude) | GRAPHICS.md, "stage 5": one wait for a frame, going on without 3D. AGX.md, "A Vulkan device behind messages (Venus)" |
-| (the commit with this line) | Vulkan for programs (claude) | AGX.md, "Programs compute on the GPU"; ADR 0015: `gpud`, `gpuport.rs`, `virtio-gpu/vulkan.rs`, `gputest`, suite `gpu-vulkan` |
+| `3b902ff`, `9858c1a` | Vulkan for programs (claude) | AGX.md, "Programs compute and draw on the GPU"; ADR 0015: `gpud`, `gpuport.rs`, `virtio-gpu/vulkan.rs`, `gputest`, suite `gpu-vulkan`; `aurora_sdk::gpu`, `apps/fractals` |
+| (the commit with this line) | Programs draw (claude) | The same place: `venus/call/draw.rs`, `venus/device/draw.rs`, `compute/draw.rs`, `compute/wire.rs`, `gpuipc` 2, SDK 1.25 |
 | `655a981` | Shaders and pipelines (claude) | AGX.md, "Shaders and pipelines of a program's own" |
 | `4263c7d` | Terminal (claude) | Lines entered right before the screen is locked start behind the lock; this made `sessions` fail now and then |
 | `99e9bed`, `3fa54d3`, `7199fbc` | Sessions (claude) | See "Sessions at the screen" below |
@@ -75,9 +76,9 @@ How it works is in [KERNEL.md](KERNEL.md), "Sessions at the screen". The QEMU su
   shaders: `gpud` checks and runs them, with that program's limits of memory and steps (`gfx/src/agx/compute.rs`,
   `compute/serve.rs`; fuzz target `gpu`). Apps do it with `aurora_sdk::gpu`; `apps/fractals` is the example.
 - A real Vulkan device is spoken to in messages: `gfx/src/agx/venus.rs` writes the calls (Venus) and `venus/device.rs` runs
-  compute shaders with them. That works on a Linux host against virglrenderer (`scripts/test-agx-venus.sh`) and in AuroraOS, where the
+  shaders with them, for numbers and for pictures (`venus/device/draw.rs`). That works on a Linux host against virglrenderer (`scripts/test-agx-venus.sh`) and in AuroraOS, where the
   display driver carries the messages and a `gpud` for each program holds a device. See
-  [AGX.md](AGX.md), "Programs compute on the GPU".
+  [AGX.md](AGX.md), "Programs compute and draw on the GPU".
 - The dock groups windows with known identities across desktops, including
   minimized windows. One to four dots become a numeric count above four.
   Anonymous surfaces remain separate. Inspect `desktop/shelf.rs`, `chrome.rs`,
@@ -160,11 +161,11 @@ Graphics, in the order in which one thing needs the other:
    Exercise low-memory rollback, full and
    partial redraw equivalence, stale frames, alpha and color conversion.
 2. The device boundary for virtual machines is chosen: an encoder of our own for
-   Venus (`gfx/src/agx/venus.rs`), no port of Mesa. Programs compute through
+   Venus (`gfx/src/agx/venus.rs`), no port of Mesa. Programs compute and draw through
    it: `gpud`, one for each program, with the display driver as its way to
    the host ([ADR 0015](adr/0015-programs-and-the-gpu.md), suite `gpu-vulkan`).
-   Next: textures, images and drawing calls in `gpud` and the SDK, and with
-   them the calls in `venus/call.rs`.
+   Next: an app that draws (a viewer for STL and OBJ models, with the SDK alone),
+   and pictures that reach the desktop without a copy through the program.
 3. Connect native surfaces to the desktop through a lifecycle-aware IPC
    protocol. Test resizing, rotation, hotplug, suspend and protected screens.
    Preserve fallback when the backend or device is unavailable.
@@ -219,7 +220,7 @@ These files are touched by nearly every change. Agree who has them, and keep cha
 - `intl/src/words.rs`, `system.rs`, `menus.rs`: a row holds all five languages.
 - Numbers of interfaces: whoever changes a protocol in `abi/*ipc.rs` raises its `VERSION`, and `docs/IPC.md` and
   `docs/INTERFACES.md` with it. Two people who both take the next number will not see a conflict from git. As they stand: ABI
-  1.46, SDK 1.24, `deskipc` 30, `printipc` 7, `mediaipc` 5, `poweripc` 3, `pdfipc` 1, `gpuipc` 1. `sign_out` (method 78) was added to
+  1.46, SDK 1.25, `deskipc` 30, `printipc` 7, `mediaipc` 5, `poweripc` 3, `pdfipc` 1, `gpuipc` 2. `sign_out` (method 78) was added to
   `deskipc` 30 without a new number, so the next change should make it 31.
 
 ## What to keep to

@@ -8,8 +8,11 @@ extern crate alloc;
 use alloc::vec::Vec;
 use aurora_userland::gpu::{Buffer, Error, Gpu, Group, Kind};
 use aurora_userland::*;
-use gfx::agx::compute::{Limits, Nowhere, Worker};
-use gfx::agx::venus::device::Use;
+use gfx::agx::compute::{self, wire, Limits, Nowhere, With, Worker};
+use gfx::agx::pipeline::*;
+use gfx::agx::render::{Area, ColorSpace, Filter};
+use gfx::agx::venus::device::{Holds, Use};
+use gfx::agx::Format;
 entry!(main);
 
 #[global_allocator]
@@ -18,6 +21,8 @@ const HEAP_BYTES: usize = 12 << 20;
 
 static FLOW: &[u8] = include_bytes!("../../../gfx/shaders/flow.comp.o.spv");
 static UNTIL: &[u8] = include_bytes!("../../../gfx/shaders/until.comp.o.spv");
+static PLAIN: [&[u8]; 2] = [include_bytes!("../../../gfx/shaders/plain.vert.o.spv"), include_bytes!("../../../gfx/shaders/plain.frag.o.spv")];
+static SHOW: &[u8] = include_bytes!("../../../gfx/shaders/show.frag.o.spv");
 const NUMBERS: usize = 8 * 16 * 8;
 const GROUPS: [u32; 3] = [16, 8, 1];
 
@@ -53,7 +58,7 @@ fn here(numbers: &[u8], rounds: u32) -> Option<Vec<u8>> {
     let mut w = Worker::<Nowhere>::on_processor(Limits::default());
     let p = w.pipeline(FLOW, "main").ok()?;
     let (from, to) = (w.buffer(numbers.len() as u64, Use::Storage).ok()?, w.buffer(NUMBERS as u64 * 32, Use::Storage).ok()?);
-    let g = w.group(p, &[(0, 0, from), (0, 1, to)]).ok()?;
+    let g = w.group(p, &[(0, 0, With::Buffer(from)), (0, 1, With::Buffer(to))]).ok()?;
     w.write(from, 0, numbers).ok()?;
     w.run(g, &push(rounds), GROUPS).ok()?;
     let mut out = alloc::vec![0; NUMBERS * 32];
@@ -74,6 +79,83 @@ fn computes(g: &mut Gpu) -> Result<bool, Error> {
     for b in [f.from, f.to] { g.drop_buffer(b)?; }
     g.drop_group(f.group)?;
     Ok(same)
+}
+
+const WIDE: u32 = 320;
+const HIGH: u32 = 200;
+/// What is drawn: 40 blocks, near and far, on one picture with depths, and that picture turned over on another, by the numbers
+/// that the things of it have: the pictures, the depths, the corners, the two pipelines, the group of the second.
+fn picture([first, second, depths, corners, blocks, show, group]: [u32; 7]) -> [compute::Pass; 2] {
+    let area = Area::new(0, 0, WIDE as usize, HIGH as usize).unwrap_or_else(|_| exit(1));
+    let draw = |pipeline, group, push: Vec<u8>, range| compute::Draw { pipeline, group, push, vertices: alloc::vec![(corners, 0)], indices: None, range, copies: 0..1, base_vertex: 0, viewport: Viewport::whole(WIDE, HIGH), scissor: None };
+    let by = [1.0 / WIDE as f32, -1.0 / HIGH as f32, 0.0, -(HIGH as f32)].iter().flat_map(|f| f.to_le_bytes()).collect();
+    let pass = |target, depth_image, depth, draw| compute::Pass { target, depth_image, area, color: Load::Clear([0.0, 0.2, 0.4, 1.0]), space: ColorSpace::Encoded, depth, draws: alloc::vec![draw] };
+    [pass(first, Some(depths), Load::Clear(1.0), draw(blocks, None, alloc::vec![0; 4], 6..246)), pass(second, None, Load::Keep, draw(show, Some(group), by, 0..6))]
+}
+fn drawing(depth: bool, format: Format) -> Drawing {
+    let corner = VertexBuffer { stride: 32, per_copy: false, attributes: [0, 1].map(|n| Attribute { location: n, offset: 16 * n, format: VertexFormat::Float(4) }).to_vec() };
+    Drawing { buffers: alloc::vec![corner], topology: Topology::Triangles, cull: Cull::None, front: Front::CounterClockwise, depth: depth.then_some(Depth { compare: Compare::Less, write: true }), blend: ColorBlend::Replace, space: ColorSpace::Encoded, format }
+}
+fn looks(first: u32) -> Vec<(u32, u32, With)> { alloc::vec![(0, 0, With::TextureAndSampler(first, ColorSpace::Encoded, Sampler::new(Filter::Nearest, Wrap::Edge)))] }
+/// The corners of a block that is all of the picture, then of the others; each in one colour.
+fn corners() -> Vec<u8> {
+    let mut seed = 0x1234_5678;
+    let mut all = Vec::new();
+    for n in 0..41 {
+        let mut some = |most: u32| noise(&mut seed) % most;
+        let (l, t) = (some(WIDE - 20), some(HIGH - 20));
+        let (r, b) = (l + 1 + some(WIDE - l), t + 1 + some(HIGH - t));
+        let (l, t, r, b) = if n == 0 { (0, 0, WIDE, HIGH) } else { (l, t, r.min(WIDE), b.min(HIGH)) };
+        let (z, color) = (some(256) as f32 / 256.0, [some(256), some(256), some(256), 255].map(|c| c as f32 / 255.0));
+        for (x, y) in [(l, t), (r, t), (l, b), (l, b), (r, t), (r, b)] {
+            for v in [x as f32 * 2.0 / WIDE as f32 - 1.0, y as f32 * 2.0 / HIGH as f32 - 1.0, z, 1.0].iter().chain(&color) { all.extend_from_slice(&v.to_le_bytes()); }
+        }
+    }
+    all
+}
+/// The second picture as the interpreter in this process draws it.
+fn drawn_here(corners: &[u8]) -> Result<Vec<u8>, compute::Error> {
+    let mut w = Worker::<Nowhere>::on_processor(Limits { images: 2 << 20, ..Limits::default() });
+    let (first, second, depths) = (w.image(WIDE, HIGH, Holds::Color(Format::Rgba8))?, w.image(WIDE, HIGH, Holds::Color(Format::Bgra8))?, w.image(WIDE, HIGH, Holds::Depth)?);
+    let b = w.buffer(corners.len() as u64, Use::Vertex)?;
+    w.write(b, 0, corners)?;
+    let blocks = w.render((PLAIN[0], "main"), (PLAIN[1], "main"), drawing(true, Format::Rgba8))?;
+    let show = w.render((PLAIN[0], "main"), (SHOW, "main"), drawing(false, Format::Bgra8))?;
+    let group = w.group(show, &looks(first))?;
+    for p in picture([first, second, depths, b, blocks, show, group]) { w.pass(&p)?; }
+    let mut out = alloc::vec![0; (WIDE * HIGH * 4) as usize];
+    w.download(second, Area::new(0, 0, WIDE as usize, HIGH as usize).map_err(|_| compute::Error::Range)?, &mut out)?;
+    Ok(out)
+}
+fn draws(g: &mut Gpu) -> Result<bool, Error> {
+    use aurora_userland::gpuipc::{BGRA, DEPTH, RGBA};
+    let data = corners();
+    let t0 = uptime_ms();
+    let (first, second, depths) = (g.image(WIDE, HIGH, RGBA)?, g.image(WIDE, HIGH, BGRA)?, g.image(WIDE, HIGH, DEPTH)?);
+    let b = g.buffer(data.len() as u32, Kind::Vertex)?;
+    g.write(b, 0, &data)?;
+    let blocks = g.render(PLAIN[0], PLAIN[1], &wire::drawing(&drawing(true, Format::Rgba8)))?;
+    let show = g.render(PLAIN[0], SHOW, &wire::drawing(&drawing(false, Format::Bgra8)))?;
+    let group = g.group_of(show, &wire::group(&looks(first.0)))?;
+    let passes = picture([first.0, second.0, depths.0, b.0, blocks.0, show.0, group.0]).map(|p| wire::pass(&p));
+    let t1 = uptime_ms();
+    for _ in 0..8 { for p in &passes { g.pass(p)?; } }
+    let mut out = alloc::vec![0; (WIDE * HIGH * 4) as usize];
+    g.download(second, (0, 0), (WIDE, HIGH), &mut out)?;
+    Line::new().s("gputest: 8 times two pictures of 320x200 in ").u(uptime_ms() - t1).s(" ms, made ready in ").u(t1 - t0).s(" ms").say();
+    let mut good = drawn_here(&data).is_ok_and(|h| h == out);
+    // A picture on itself, a pass that is cut off, corners that are not there: refused, and nothing else.
+    let mut wrong = wire::pass(&picture([second.0, first.0, depths.0, b.0, blocks.0, show.0, group.0])[1]);
+    good &= g.pass(&wrong) == Err(Error::Wrong);
+    wrong.truncate(wrong.len() - 4);
+    good &= g.pass(&wrong) == Err(Error::Wrong);
+    good &= g.pass(&wire::pass(&picture([first.0, second.0, depths.0, depths.0, blocks.0, show.0, group.0])[0])) == Err(Error::Wrong);
+    good &= g.render(PLAIN[1], PLAIN[0], &wire::drawing(&drawing(false, Format::Rgba8))).is_err() && g.image(20000, 1, RGBA) == Err(Error::Limit);
+    for i in [first, second, depths] { g.drop_image(i)?; }
+    for p in [blocks, show] { g.drop_pipeline(p)?; }
+    g.drop_buffer(b)?;
+    g.drop_group(group)?;
+    Ok(good)
 }
 
 /// More than fits the shared memory at once goes there and comes back.
@@ -229,6 +311,7 @@ fn main() -> i32 {
     Line::new().s("gputest: computes on ").s(if g.on_device() { "the GPU" } else { "the processor" }).s(", ").u(g.room() as u64 >> 20).s(" MiB for buffers, started in ").u(uptime_ms() - t0).s(" ms").say();
     let each = |what: &str, r: Result<bool, Error>| { if let Err(e) = r { Line::new().s("gputest: ").s(name(e)).say(); } ok(what, r == Ok(true)); };
     each("a shader leaves what the interpreter makes of it", computes(&mut g));
+    each("it draws what the interpreter draws", draws(&mut g));
     each("large buffers go there and come back", carries(&mut g));
     each("what is not there or does not fit is refused", refuses(&mut g));
     each("broken shaders are refused", Ok(checks(&mut g)));
@@ -240,5 +323,5 @@ fn main() -> i32 {
 }
 
 fn name(e: Error) -> &'static str {
-    match e { Error::Busy => "busy", Error::Wrong => "wrong", Error::Limit => "limit", Error::Shader(_) => "shader", Error::Binding { .. } => "binding", Error::Endless => "endless", Error::Lost => "lost" }
+    match e { Error::Busy => "busy", Error::Wrong => "wrong", Error::Limit => "limit", Error::Shader(_) => "shader", Error::Binding { .. } => "binding", Error::Endless => "endless", Error::Parts => "parts", Error::Lost => "lost" }
 }

@@ -4,10 +4,13 @@ use super::wire::{Garbled, Reply, Stream};
 use alloc::vec::Vec;
 
 macro_rules! objects { ($($(#[$m:meta])* $name:ident)*) => { $(
-    $(#[$m])* #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct $name(pub(super) u64);
+    $(#[$m])* #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct $name(pub(in crate::agx::venus) u64);
     impl $name { /** The name the other side knows it by. */ pub const fn raw(self) -> u64 { self.0 } }
 )* } }
 objects! { Instance PhysicalDevice Device Queue Memory Buffer Module SetLayout PipelineLayout Pipeline DescriptorPool Set CommandPool Commands }
+
+mod draw;
+pub use draw::*;
 
 /// Numbers of the calls.
 mod number {
@@ -76,6 +79,7 @@ mod kind {
     pub const COMMANDS: i32 = 40;
     pub const BEGIN: i32 = 42;
     pub const MEMORY_BARRIER: i32 = 46;
+    pub const VULKAN_1_3: i32 = 53;
     pub const EXTERNAL_BUFFER_INFO: i32 = 1_000_071_002;
     pub const EXTERNAL_BUFFER: i32 = 1_000_071_003;
     pub const SHAREABLE_BUFFER: i32 = 1_000_072_000;
@@ -104,12 +108,14 @@ const EXPORTABLE: u32 = 2;
 /// What a shader finds at a binding. (`VkDescriptorType`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-pub enum Descriptor { Uniform = 6, Storage = 7 }
+pub enum Descriptor { Sampler = 0, TextureAndSampler = 1, Texture = 2, Image = 3, Uniform = 6, Storage = 7 }
 
 const ANSWER: u32 = 1;
 const MAX_NAME: usize = 256;
 const MEMORY_TYPES: usize = 32;
 const MEMORY_HEAPS: usize = 16;
+/// So many features `VkPhysicalDeviceFeatures` has.
+const FEATURES: usize = 55;
 
 fn call(s: &mut Stream, number: u32, flags: u32) { s.u32(number); s.u32(flags) }
 /// "Create" and "allocate": what it is to be, no allocator, and the name it gets.
@@ -188,6 +194,13 @@ pub struct Properties {
     pub uniform_range: u32, pub storage_range: u32, pub push_bytes: u32, pub allocations: u32,
     pub sets: u32, pub stage_storage: u32, pub stage_uniform: u32,
     pub shared_bytes: u32, pub groups: [u32; 3], pub group_invocations: u32, pub group_size: [u32; 3],
+    /// Pixels of an image along a side.
+    pub image: u32,
+    pub stage_samplers: u32, pub stage_textures: u32, pub stage_images: u32,
+    /// Numbers a vertex shader takes and gives, and a fragment shader takes; and buffers of vertices.
+    pub attributes: u32, pub vertex_buffers: u32, pub vertex_gives: u32, pub fragment_takes: u32,
+    /// Pixels of a viewport and of what is drawn on.
+    pub viewport: [u32; 2], pub frame: [u32; 2],
 }
 pub fn properties(s: &mut Stream, d: PhysicalDevice) { call(s, PHYSICAL_DEVICE_PROPERTIES, ANSWER); s.u64(d.0); s.some() }
 pub fn properties_answer(r: &mut Reply) -> Result<Properties, Garbled> {
@@ -202,22 +215,37 @@ pub fn properties_answer(r: &mut Reply) -> Result<Properties, Garbled> {
     r.exactly(16)?;
     r.raw(16)?;
     // The limits, in their order. Images and texel buffers first.
-    r.skip(6)?;
+    r.skip(1)?;
+    let image = r.u32()?;
+    r.skip(4)?;
     let (uniform_range, storage_range, push_bytes, allocations) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
     r.skip(1 + 2 + 2)?;
     let sets = r.u32()?;
-    r.skip(1)?;
-    let (stage_uniform, stage_storage) = (r.u32()?, r.u32()?);
-    // The rest of the descriptors, vertices, tessellation, geometry and fragments.
-    r.skip(4 + 8 + 4 + 1 + 8 + 5 + 4)?;
+    let (stage_samplers, stage_uniform, stage_storage, stage_textures, stage_images) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+    // The rest of the descriptors.
+    r.skip(2 + 8)?;
+    let (attributes, vertex_buffers) = (r.u32()?, r.u32()?);
+    r.skip(2)?;
+    let vertex_gives = r.u32()?;
+    // Tessellation and geometry.
+    r.skip(8 + 5)?;
+    let fragment_takes = r.u32()?;
+    r.skip(3)?;
     let shared_bytes = r.u32()?;
     let three = |r: &mut Reply| -> Result<[u32; 3], Garbled> { r.exactly(3)?; Ok([r.u32()?, r.u32()?, r.u32()?]) };
     let groups = three(r)?;
     let group_invocations = r.u32()?;
     let group_size = three(r)?;
-    // Drawing, viewports, alignments, offsets, framebuffers, samples, clipping, points and lines, copies; sparse memory.
-    r.skip(8 + 8 + 1 + 8 + 7 + 7 + 7 + 2 + 4 + 8 + 4 + 6 + 5)?;
-    Ok(Properties { version, vendor, device, kind, name, uniform_range, storage_range, push_bytes, allocations, sets, stage_storage, stage_uniform, shared_bytes, groups, group_invocations, group_size })
+    r.skip(8)?;
+    r.exactly(2)?;
+    let viewport = [r.u32()?, r.u32()?];
+    // The bounds of viewports, alignments and offsets.
+    r.skip(4 + 1 + 8 + 7)?;
+    let frame = [r.u32()?, r.u32()?];
+    // Layers, samples, clipping, points and lines, copies; sparse memory.
+    r.skip(5 + 7 + 2 + 4 + 8 + 4 + 6 + 5)?;
+    Ok(Properties { version, vendor, device, kind, name, uniform_range, storage_range, push_bytes, allocations, sets, stage_storage, stage_uniform, shared_bytes, groups, group_invocations, group_size,
+        image, stage_samplers, stage_textures, stage_images, attributes, vertex_buffers, vertex_gives, fragment_takes, viewport, frame })
 }
 
 /// The families of queues: what each can do, and how many there are of it. Room for `most`.
@@ -270,17 +298,30 @@ pub fn shareable_answer(r: &mut Reply) -> Result<bool, Garbled> {
     Ok(how & EXPORTABLE != 0)
 }
 
-/// A device with one queue. Of the features only `robustBufferAccess`, which every device has: a shader that reads or
-/// writes past a buffer reaches nothing of anyone else's.
-pub fn create_device(s: &mut Stream, d: PhysicalDevice, family: u32, id: Device) {
-    const FEATURES: usize = 55;
+/// Features by their place: indices of all 32 bits, shaders of vertices and of pixels that have buffers and images to write
+/// to, and images read and written whatever their format.
+pub const WIDE_INDICES: u32 = 1;
+pub const VERTEX_STORAGE: u32 = 25;
+pub const FRAGMENT_STORAGE: u32 = 26;
+pub const READ_ANY_FORMAT: u32 = 31;
+pub const WRITE_ANY_FORMAT: u32 = 32;
+/// A device with one queue and these features (a bit for each). `robustBufferAccess`, which every device has, is always among
+/// them: a shader that reads or writes past a buffer reaches nothing of anyone else's. With Vulkan 1.3 (`newest`) the same
+/// holds for images, and a fragment shader may take less than the vertex shader gives.
+pub fn create_device(s: &mut Stream, d: PhysicalDevice, family: u32, features: u64, newest: bool, id: Device) {
     create(s, CREATE_DEVICE, d.0, id.0, |s| {
-        s.plain(kind::DEVICE);
+        s.i32(kind::DEVICE);
+        if newest {
+            s.some();
+            s.plain(kind::VULKAN_1_3);
+            // robustImageAccess is the first of fifteen, maintenance4 the last.
+            for f in 0..15 { s.u32((f == 0 || f == 14) as u32); }
+        } else { s.none(); }
         s.u32(0);
         s.list(&[()], |s, _| { s.plain(kind::DEVICE_QUEUE); s.u32(0); s.u32(family); s.list(&[1.0], |s, p| s.f32(*p)) });
         for _ in 0..2 { s.u32(0); s.none(); }
         s.some();
-        for f in 0..FEATURES { s.u32((f == 0) as u32); }
+        for f in 0..FEATURES { s.u32(((features | 1) >> f & 1) as u32); }
     });
 }
 pub fn create_device_answer(r: &mut Reply) -> Result<i32, Garbled> { made(r, CREATE_DEVICE, 1) }
@@ -315,8 +356,9 @@ pub fn destroy_buffer(s: &mut Stream, d: Device, b: Buffer) { destroy(s, DESTROY
 
 /// What memory a buffer wants: bytes, how they are aligned, and which kinds will do.
 pub fn requirements(s: &mut Stream, d: Device, b: Buffer) { call(s, BUFFER_REQUIREMENTS, ANSWER); s.u64(d.0); s.u64(b.0); s.some() }
-pub fn requirements_answer(r: &mut Reply) -> Result<(u64, u64, u32), Garbled> {
-    if r.u32()? != BUFFER_REQUIREMENTS { return Err(Garbled); }
+pub fn requirements_answer(r: &mut Reply) -> Result<(u64, u64, u32), Garbled> { wants(r, BUFFER_REQUIREMENTS) }
+fn wants(r: &mut Reply, number: u32) -> Result<(u64, u64, u32), Garbled> {
+    if r.u32()? != number { return Err(Garbled); }
     r.some()?;
     let (bytes, align, kinds) = (r.u64()?, r.u64()?, r.u32()?);
     if !align.is_power_of_two() { return Err(Garbled); }
@@ -390,18 +432,21 @@ pub fn allocate_sets(s: &mut Stream, d: Device, p: DescriptorPool, layouts: &[Se
     s.array(ids, |s, i| s.u64(i.0));
 }
 pub fn allocate_sets_answer(r: &mut Reply, n: usize) -> Result<i32, Garbled> { made(r, ALLOCATE_SETS, n) }
-/// A buffer, or a part of it, at a binding of a set.
+/// What is at a binding of a set: a buffer or a part of it; or an image as it will be arranged, a sampler, or both.
 #[derive(Clone, Copy, Debug)]
-pub struct Write { pub set: Set, pub binding: u32, pub what: Descriptor, pub buffer: Buffer, pub at: u64, pub bytes: u64 }
+pub enum Source { Buffer { buffer: Buffer, at: u64, bytes: u64 }, Seen { view: View, sampler: Sampler, how: Arranged } }
+#[derive(Clone, Copy, Debug)]
+pub struct Write { pub set: Set, pub binding: u32, pub what: Descriptor, pub source: Source }
 pub fn update_sets(s: &mut Stream, d: Device, all: &[Write]) {
     call(s, UPDATE_SETS, 0);
     s.u64(d.0);
     s.list(all, |s, w| {
         s.plain(kind::WRITE_SET);
         s.u64(w.set.0); s.u32(w.binding); s.u32(0); s.u32(1); s.u32(w.what as u32);
-        s.none();
-        s.count(1);
-        s.u64(w.buffer.0); s.u64(w.at); s.u64(w.bytes);
+        match w.source {
+            Source::Buffer { buffer, at, bytes } => { s.none(); s.count(1); s.u64(buffer.0); s.u64(at); s.u64(bytes); }
+            Source::Seen { view, sampler, how } => { s.count(1); s.u64(sampler.0); s.u64(view.0); s.i32(how as i32); s.none(); }
+        }
         s.none();
     });
     s.u32(0);
@@ -427,10 +472,11 @@ pub fn begin_answer(r: &mut Reply) -> Result<i32, Garbled> { result(r, BEGIN_COM
 pub fn end(s: &mut Stream, c: Commands) { call(s, END_COMMANDS, ANSWER); s.u64(c.0) }
 pub fn end_answer(r: &mut Reply) -> Result<i32, Garbled> { result(r, END_COMMANDS) }
 
-pub fn bind_compute(s: &mut Stream, c: Commands, p: Pipeline) { call(s, BIND_PIPELINE, 0); s.u64(c.0); s.u32(1); s.u64(p.0) }
-pub fn bind_compute_sets(s: &mut Stream, c: Commands, l: PipelineLayout, sets: &[Set]) {
+/// `draws`: for drawing, not for computing.
+pub fn bind(s: &mut Stream, c: Commands, draws: bool, p: Pipeline) { call(s, BIND_PIPELINE, 0); s.u64(c.0); s.u32(!draws as u32); s.u64(p.0) }
+pub fn bind_sets(s: &mut Stream, c: Commands, draws: bool, l: PipelineLayout, sets: &[Set]) {
     call(s, BIND_SETS, 0);
-    s.u64(c.0); s.u32(1); s.u64(l.0); s.u32(0);
+    s.u64(c.0); s.u32(!draws as u32); s.u64(l.0); s.u32(0);
     s.list(sets, |s, x| s.u64(x.0));
     s.u32(0);
     s.none();

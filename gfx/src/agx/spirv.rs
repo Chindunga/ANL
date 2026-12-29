@@ -103,6 +103,10 @@ impl Module {
     pub fn words(&self) -> &[u32] { &self.words }
     pub fn version(&self) -> (u8, u8) { ((self.words[1] >> 16) as u8, (self.words[1] >> 8) as u8) }
     pub fn id_bound(&self) -> u32 { self.words[3] }
+    /// Whether the module says that it needs this capability. (Those come first in a module.)
+    pub fn needs(&self, capability: u32) -> bool {
+        self.words[HEADER_WORDS..].as_chunks::<2>().0.iter().take_while(|w| w[0] == 2 << 16 | 17).any(|w| w[1] == capability)
+    }
     pub fn entry_points(&self) -> &[EntryPoint] { &self.entries }
     pub fn entry(&self, stage: Stage, name: &str) -> Option<&EntryPoint> {
         self.entries.iter().find(|entry| entry.stage == stage && entry.name == name)

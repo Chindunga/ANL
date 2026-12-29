@@ -621,9 +621,9 @@ drivers, physical measurements and full Vulkan conformance remain open.
 
 ## Shaders and pipelines of a program's own · 2026-12-29
 
-`agx::shader` runs a checked subset of SPIR-V on the processor, and `agx::pipeline` draws and computes with it. It is the
-same set of rules that a GPU is to follow later, so what a program draws can be compared pixel by pixel, and there is something
-to fall back on when a device is lost. Nothing in the desktop uses it yet, and no program can send a shader.
+`agx::shader` runs a checked subset of SPIR-V on the processor, and `agx::pipeline` draws and computes with it. A GPU follows
+the same rules (below), so what a program draws can be compared pixel by pixel, and there is something to fall back on where
+there is no device. Programs use it through `gpud`; the desktop does not draw with it yet.
 
 ### Profile 1
 
@@ -682,8 +682,6 @@ and the fuzz target `spirv` change words of these shaders and run what still pas
 
 ### What is open here
 
-- A device behind the same interface: the driver would have to take shaders from the system only, or from programs after these
-  checks, and each program's own memory and time (see "Next implementation gates").
 - Mip levels and derivatives, multisampling, several colour targets, stencil, indirect draws.
 - Speed. The interpreter is for comparing and for small pictures; the desktop's own drawing does not go through it.
 
@@ -697,8 +695,9 @@ encoder of its own; from virglrenderer's sources (MIT) only the layout of the wo
 | File | What it does |
 | --- | --- |
 | `venus/wire.rs` | Words of a stream, with a limit; what does not fit is never sent in part. Reads answers, trusting none of them. |
-| `venus/call.rs` | The 41 calls AGX makes. Nothing else can be written, and objects have types. |
+| `venus/call.rs`, `venus/call/draw.rs` | The 69 calls AGX makes, those for pictures in the second. Nothing else can be written, and objects have types. |
 | `venus/device.rs` | `Device`: chooses an adapter, shares buffers with it, builds compute pipelines, runs them and waits. How messages travel is a `Host`'s business. |
+| `venus/device/draw.rs` | Images, samplers, pipelines that draw, and passes. |
 | `venus/proof.rs` | A shader with loops, branches, switches and functions, done by the device and by the interpreter; both must leave the same bits. |
 
 What holds:
@@ -707,6 +706,10 @@ What holds:
   its buffer gets nothing of anybody else's.
 - Memory, objects and the length of a message are limited for each `Device`. New buffers are cleared before anybody sees them.
 - Everything a caller holds is counted; the device lets go of it when nobody holds it any more, never while work runs.
+- Images are in memory of the device's own where it has such, and are cleared before anybody sees them; pixels go through a kept
+  buffer of up to 4 MiB. Pipelines that draw pass the checks of `RenderPipeline::new` first, passes those of `Device::pass`: formats, sizes, ranges,
+  and that no image is used in two ways. The device then does a pass as one render pass, or as several with barriers between
+  them where a draw reads what one before it wrote, or where the encoding of colours changes.
 - An answer that is missing, garbled or says `VK_ERROR_DEVICE_LOST` makes the device *lost*: every call after that returns
   `Lost` at once and nothing more is sent. The caller opens a new one or goes on with the software queue.
 - The end of the calls is seen in shared memory (a last call whose answer is the mark), without a fence. Only finished GPU
@@ -715,15 +718,16 @@ What holds:
 How it is checked:
 
 - `scripts/test-agx-venus.sh` talks to the real other side, virglrenderer with its render server and lavapipe behind it, with
-  Vulkan's validation and synchronization layers on. The compute jobs of `gfx/tests/shaders/jobs.rs`, plain and optimized,
-  leave what the interpreter leaves; nonsense in the stream loses the device within its time limit. The layers found two
-  faults the results had not shown: a command buffer begun again without a pool that allows it, and buffers that were not
+  Vulkan's validation and synchronization layers on. All ten jobs of `gfx/tests/shaders/jobs.rs`, plain and optimized,
+  leave what the interpreter leaves, and the rules in `gfx/tests/compute/rules.rs` (clearing, depths, textures, shaders that write, some 50 refusals)
+  get the answers they get from the processor in the host test `compute`; nonsense in the stream loses the device within its time limit. The layers found three
+  faults the results had not shown: a command buffer begun again without a pool that allows it, and buffers, then images, that were not
   declared shareable. The workflow `agx-vulkan.yml` runs it.
 - `gfx/tests/venus.rs` runs without another side. It repeats a recorded conversation (`gfx/tests/venus/talk.bin`, written by
   the script with `--keep`) and checks every byte sent; then the other side falls silent at each message, and answers are
   changed or cut short at each word: no panic, no memory beyond the limit, no window left open, and silence after the loss.
 
-## Programs compute on the GPU · 2026-12-29
+## Programs compute and draw on the GPU · 2026-12-29
 
 The way from a program to the device ([ADR 0015](adr/0015-programs-and-the-gpu.md) has the reasons):
 
@@ -736,21 +740,25 @@ The way from a program to the device ([ADR 0015](adr/0015-programs-and-the-gpu.m
 
 | Part | What it does |
 | --- | --- |
-| `appkit/src/gpu.rs`, `userland/sdk/src/gpu.rs` | What an app uses ([SDK](SDK.md#computing-with-shaders)): a queue of requests that never waits. The first of the two is tested on the host. |
+| `appkit/src/gpu.rs`, `userland/sdk/src/gpu.rs` | What an app uses ([SDK](SDK.md#computing-and-drawing-with-shaders)): a queue of requests that never waits. The first of the two is tested on the host. |
 | `userland/src/gpu.rs` | `Line`, the bare way to a worker, and `Gpu`, whose calls each wait for their answer, for tests and tools. |
+| `gfx/src/agx/compute/wire.rs` | How pipelines, groups and passes are written in the shared memory, for both sides. Reading takes whatever comes. |
 | `gfx/src/agx/compute/serve.rs` | What a request does. `gpud`, the host tests and the fuzz target `gpu` (a program that asks for anything, a worker that answers anything) use the same. |
-| `userland/src/bin/gpud.rs` | The worker. `venus::device` on a `Host` that goes through box and window, or the interpreter, both behind `gfx/src/agx/compute.rs`. |
+| `userland/src/bin/gpud.rs` | The worker. `venus::device` on a `Host` that goes through box and window, or the interpreter, both behind `gfx/src/agx/compute.rs` (`Worker`; its images and passes are in `compute/draw.rs`). A device that can only compute is not used. |
 | `kernel/src/helperport.rs` | Starts a worker, locked in, and ends one that outlives its program. The same code serves `pdfd`. |
 | `kernel/src/gpuport.rs` | Gives out the driver's four places; knows of no message. |
 | `userland/src/bin/virtio-gpu/vulkan.rs` | A context for each worker, its device memory in its window, its messages on descriptors apart from the display's. |
 
-Limits: 48 MiB of buffers in a program's worker (3/8 of its heap without a GPU, so 24 MiB on a small computer), 256 things, 256 KiB a message and so a
+Limits: 48 MiB of buffers and 96 MiB of images in a program's worker (3/8 and 1/4 of its heap without a GPU, so 24 and 16 MiB on a small computer), 256 things, 256 KiB a message and so a
 shader, 5 s for one piece of work on a device and 2^30 steps on the processor. Two workers a program, four a person, six in all, four
 of them on the GPU; whoever comes later computes on the processor.
 
-`run gputest` compares the results with the interpreter in its own process, sends broken shaders and wrong numbers, goes beyond the
+`run gputest` compares results and pictures with the interpreter in its own process, sends broken shaders and wrong numbers, goes beyond the
 limits, and runs a shader that never ends. It runs without a GPU in the `hardening` suite. `ONLY=gpu-vulkan` (QEMU with `venus=on`; the host needs virglrenderer with Venus, `virgl_render_server` and a Vulkan driver) runs it
 on the device, looks at the app `apps/fractals` there, then ends the driver under a computing program, and then has the device reset.
 
-Open: textures, images and drawing (the calls for them are not written yet), and pictures that go to the desktop without passing
-through the program's memory.
+Where a device differs from the processor: an index beyond the vertices gives a corner of zeros instead of a refusal; a shader for pixels
+that never ends loses the device, not only the pass; edges and mixed colours may differ in the last bit; and shaders for corners or
+pixels that write need `fragmentStoresAndAtomics` (they are refused as unsupported without it).
+
+Open: pictures that go to the desktop without passing through the program's memory, and the desktop's own drawing through a pipeline.

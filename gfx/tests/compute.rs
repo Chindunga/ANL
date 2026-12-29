@@ -6,7 +6,9 @@
 mod jobs;
 #[path = "compute/run.rs"]
 mod run;
-use aurora_gfx::agx::{compute::{Error, Limits, Nowhere, Worker}, shader, venus::device::Use};
+#[path = "compute/rules.rs"]
+mod rules;
+use aurora_gfx::agx::{compute::{Error, Limits, Nowhere, With, Worker}, shader, venus::device::Use};
 
 fn worker(limits: Limits) -> Worker<Nowhere> { Worker::on_processor(limits) }
 
@@ -16,13 +18,18 @@ fn the_jobs_come_out_as_they_should() {
     let mut n = 0;
     for job in jobs::all() {
         for optimized in [false, true] {
-            let Some(got) = run::run(&mut w, &job, optimized) else { continue };
             let want = job.run(optimized).unwrap();
-            for (name, g) in got.unwrap() { assert_eq!(g, want.iter().find(|x| x.0 == name).unwrap().1, "{name}"); n += 1; }
+            for (name, g) in run::run(&mut w, &job, optimized).unwrap() { assert_eq!(g, want.iter().find(|x| x.0 == name).unwrap().1, "{name}"); n += 1; }
         }
     }
-    assert!(n >= 10, "{n}");
-    assert_eq!(w.used(), 0);
+    assert!(n >= 20, "{n}");
+    assert_eq!((w.used(), w.used_images()), (0, 0));
+}
+
+#[test]
+fn pictures_come_out_as_they_should() {
+    assert_eq!(rules::broken(&mut worker(Limits::default())), Vec::<String>::new());
+    rules::beyond(worker(Limits { images: 1 << 20, ..Limits::default() }));
 }
 
 #[test]
@@ -40,12 +47,12 @@ fn a_program_names_only_what_it_made_and_has() {
     assert_eq!(w.write(p, 0, &word), Err(Error::Unknown));
     assert_eq!(w.write(99, 0, &word), Err(Error::Unknown));
     assert_eq!(w.group(a, &[]), Err(Error::Unknown));
-    assert_eq!(w.group(p, &[(0, 0, a), (0, 1, p)]), Err(Error::Unknown));
-    assert_eq!(w.group(p, &[(0, 0, a)]), Err(Error::Binding { set: 0, binding: 1 }));
-    assert_eq!(w.group(p, &[(0, 0, u), (0, 1, b)]), Err(Error::Binding { set: 0, binding: 0 }));
-    assert_eq!(w.group(p, &[(0, 0, a), (0, 1, b), (0, 2, b)]), Err(Error::Binding { set: 0, binding: 2 }));
-    assert_eq!(w.group(p, &[(0, 0, a), (0, 1, b), (7, 0, b)]), Err(Error::Binding { set: 7, binding: 0 }));
-    let g = w.group(p, &[(0, 0, a), (0, 1, b)]).unwrap();
+    assert_eq!(w.group(p, &[(0, 0, With::Buffer(a)), (0, 1, With::Buffer(p))]), Err(Error::Unknown));
+    assert_eq!(w.group(p, &[(0, 0, With::Buffer(a))]), Err(Error::Binding { set: 0, binding: 1 }));
+    assert_eq!(w.group(p, &[(0, 0, With::Buffer(u)), (0, 1, With::Buffer(b))]), Err(Error::Binding { set: 0, binding: 0 }));
+    assert_eq!(w.group(p, &[(0, 0, With::Buffer(a)), (0, 1, With::Buffer(b)), (0, 2, With::Buffer(b))]), Err(Error::Binding { set: 0, binding: 2 }));
+    assert_eq!(w.group(p, &[(0, 0, With::Buffer(a)), (0, 1, With::Buffer(b)), (7, 0, With::Buffer(b))]), Err(Error::Binding { set: 7, binding: 0 }));
+    let g = w.group(p, &[(0, 0, With::Buffer(a)), (0, 1, With::Buffer(b))]).unwrap();
     assert_eq!(w.run(b, &[0; 8], [1, 1, 1]), Err(Error::Unknown));
     assert_eq!(w.run(g, &[0; 4], [1, 1, 1]), Err(Error::Limit), "push constants of another length");
     w.run(g, &[0; 8], [4, 3, 1]).unwrap();
@@ -62,7 +69,7 @@ fn a_program_names_only_what_it_made_and_has() {
 
 #[test]
 fn nobody_gets_more_than_the_limits() {
-    let mut w = worker(Limits { bytes: 4096, objects: 3, steps: 1 << 20 });
+    let mut w = worker(Limits { bytes: 4096, images: 4096, objects: 3, steps: 1 << 20 });
     assert_eq!(w.buffer(8192, Use::Storage), Err(Error::Limit));
     assert_eq!(w.buffer(0, Use::Storage), Err(Error::Limit));
     assert_eq!(w.buffer(6, Use::Storage), Err(Error::Limit));
@@ -80,10 +87,9 @@ fn a_shader_that_is_refused_or_never_ends_changes_nothing() {
     assert!(matches!(w.pipeline(&[1, 2, 3, 4], "main"), Err(Error::Shader(shader::Error::Module(_)))));
     assert!(matches!(w.pipeline(jobs::spirv("flow.comp.o"), "other"), Err(Error::Shader(_))));
     assert!(matches!(w.pipeline(jobs::spirv("plain.vert.o"), "main"), Err(Error::Shader(_))), "not a compute shader");
-    assert_eq!(w.pipeline(jobs::spirv("picture.comp.o"), "main"), Err(Error::Unsupported), "it wants images");
     let p = w.pipeline(jobs::spirv("flow.comp.o"), "main").unwrap();
     let (a, b) = (w.buffer(384, Use::Storage).unwrap(), w.buffer(3072, Use::Storage).unwrap());
-    let g = w.group(p, &[(0, 0, a), (0, 1, b)]).unwrap();
+    let g = w.group(p, &[(0, 0, With::Buffer(a)), (0, 1, With::Buffer(b))]).unwrap();
     w.write(b, 0, &[7; 3072]).unwrap();
     assert_eq!(w.run(g, &[0; 8], [4, 3, 1]), Err(Error::Endless));
     let mut got = [0; 3072];

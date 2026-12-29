@@ -1,5 +1,5 @@
 //! What an app asks of the GPU worker, against the worker's own side of it (`gfx::agx::compute::serve`) on the processor.
-use appkit::gpu::{Error, Gone, Kind, Queue, Said, What, Wire, PART};
+use appkit::gpu::{Area, Attribute, Bound, ColorBlend, ColorSpace, Compare, Cull, Depth, Draw, Drawing, Error, Filter, Format, Front, Gone, IndexFormat, Kind, Load, Pass, Queue, Said, Sampler, Topology, VertexBuffer, VertexFormat, Viewport, What, Wire, Wrap, PART};
 use gfx::agx::compute::{serve::{ipc, serve, Shared}, Limits, Nowhere, Worker};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -145,4 +145,84 @@ fn the_shader_of_the_fractals_app() {
     assert!(at(15, 14) == inside && at(0, 0) != inside && at(39, 15) != inside && at(0, 0) != at(39, 15));
     // The set is the same above and below its axis. (The colours next to it are not quite: there the last bit counts.)
     for y in 0..15 { for x in 0..wide { assert_eq!(at(x, y) == inside, at(x, 29 - y) == inside, "at {x}, {y}"); } }
+}
+
+macro_rules! shader { ($n:literal) => { include_bytes!(concat!("../../gfx/shaders/", $n, ".o.spv")) } }
+fn drawing(depth: Option<Depth>) -> Drawing {
+    let corner = VertexBuffer { stride: 32, per_copy: false, attributes: [0, 1].map(|n| Attribute { location: n, offset: 16 * n, format: VertexFormat::Float(4) }).to_vec() };
+    Drawing { buffers: vec![corner], topology: Topology::Triangles, cull: Cull::None, front: Front::CounterClockwise, depth, blend: ColorBlend::Replace, space: ColorSpace::Encoded, format: Format::Rgba8 }
+}
+fn area(x: usize, y: usize, w: usize, h: usize) -> Area { Area::new(x, y, w, h).unwrap() }
+
+#[test]
+fn a_picture_is_drawn_and_shown_in_another() {
+    let mut q = Queue::new(Line::new(Limits::default()));
+    let p = q.render((shader!("plain.vert"), "main"), (shader!("plain.frag"), "main"), drawing(Some(Depth { compare: Compare::Less, write: true })));
+    let (a, z) = (q.image(8, 8, Format::Rgba8), q.depth_image(8, 8));
+    // A square from corner to corner, by its four corners and six indices.
+    let corners = q.buffer(128, Kind::Vertex);
+    q.write(corners, 0, [[-1.0f32, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]].iter().flat_map(|c| [c[0], c[1], 0.25, 1.0, 0.2, 0.4, 0.6, 1.0]).flat_map(f32::to_le_bytes).collect());
+    let order = q.buffer(12, Kind::Index);
+    q.write(order, 0, [0u16, 1, 2, 2, 1, 3].iter().flat_map(|i| i.to_le_bytes()).collect());
+    let whole = Viewport::whole(8, 8);
+    let d = Draw { push: vec![0; 4], vertices: vec![(corners, 0)], indices: Some((order, 0, IndexFormat::U16)), scissor: Some(area(2, 0, 6, 8)), ..Draw::new(p, whole, 0..6) };
+    let pass = Pass { target: a, depth_image: Some(z), area: area(0, 0, 8, 8), color: Load::Clear([0.0, 0.0, 0.0, 1.0]), space: ColorSpace::Encoded, depth: Load::Clear(1.0), draws: vec![d] };
+    let drawn = q.pass(pass.clone());
+    let show = q.render((shader!("plain.vert"), "main"), (shader!("show.frag"), "main"), drawing(None));
+    let g = q.group(show, &[(0, 0, Bound::TextureAndSampler(a, ColorSpace::Encoded, Sampler::new(Filter::Nearest, Wrap::Repeat)))]);
+    let b = q.image(8, 8, Format::Rgba8);
+    let by = [0.125f32, 0.125, -4.0, 0.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+    let shown = q.pass(Pass { target: b, depth_image: None, depth: Load::Keep, draws: vec![Draw { pipeline: show, group: Some(g), push: by, scissor: None, ..pass.draws[0].clone() }], ..pass.clone() });
+    let on_itself = q.pass(Pass { target: a, depth_image: None, depth: Load::Keep, draws: vec![Draw { pipeline: show, group: Some(g), push: vec![0; 16], ..pass.draws[0].clone() }], ..pass.clone() });
+    let (one, two, deep) = (q.download(a, area(1, 7, 2, 1)), q.download(b, area(5, 0, 2, 1)), q.download(z, area(1, 3, 2, 1)));
+    let s = all(&mut q);
+    let (black, blue) = ([0, 0, 0, 255], [51, 102, 153, 255]);
+    let floats = |f: [f32; 2]| f.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+    assert_eq!(s[1..3], [Said::Done(drawn), Said::Done(shown)]);
+    assert_eq!(s[3..], [Said::Refused(What::Run(on_itself), Error::Wrong), Said::Data(one, [black, blue].concat()), Said::Data(two, [black, blue].concat()), Said::Data(deep, floats([1.0, 0.25]))]);
+}
+
+#[test]
+fn large_images_go_in_parts_and_only_whole() {
+    let line = Line::new(Limits { images: 8 << 20, ..Limits::default() });
+    let mut q = Queue::new(line.clone());
+    let i = q.image(700, 900, Format::Bgra8);
+    let data: Vec<u8> = (0..500 * 800u32).flat_map(|n| (n * 2_654_435_761).to_le_bytes()).collect();
+    q.upload(i, area(200, 50, 500, 800), data.clone());
+    let r = q.download(i, area(199, 50, 501, 800));
+    let s = all(&mut q);
+    let Said::Data(got, back) = &s[1] else { panic!("{:?}", s.len()) };
+    assert_eq!((*got, s.len()), (r, 2));
+    for (row, want) in back.chunks(501 * 4).zip(data.chunks(500 * 4)) { assert!(row[..4] == [0; 4] && row[4..] == *want); }
+    assert_eq!(line.0.borrow().asked[2..], [ipc::UPLOAD, ipc::UPLOAD, ipc::DOWNLOAD, ipc::DOWNLOAD]);
+    // Not as much as the part has pixels, beyond the image, on something that was never made.
+    q.upload(i, area(0, 0, 2, 2), vec![0; 12]);
+    q.upload(i, area(0, 0, 70_000, 1), vec![0; 280_000]);
+    let beyond = q.download(i, area(699, 0, 2, 1));
+    let far = q.download(i, area(1 << 20, 0, 2, 1));
+    let huge = q.image(1400, 1400, Format::Rgba8);
+    let none = q.download(huge, area(0, 0, 1, 1));
+    let on = q.pass(Pass { target: huge, depth_image: None, area: area(0, 0, 1, 1), color: Load::Keep, space: ColorSpace::Encoded, depth: Load::Keep, draws: vec![] });
+    q.drop_image(i);
+    let gone = q.download(i, area(0, 0, 1, 1));
+    let no = |w, e| Said::Refused(w, e);
+    assert_eq!(all(&mut q), [no(What::Upload(i), Error::Wrong), no(What::Upload(i), Error::Wrong), no(What::Read(beyond), Error::Wrong), no(What::Read(far), Error::Wrong), no(What::Image(huge), Error::Limit),
+        no(What::Read(none), Error::Wrong), no(What::Run(on), Error::Wrong), no(What::Read(gone), Error::Wrong)]);
+}
+
+#[test]
+fn shaders_that_do_not_go_together() {
+    let mut q = Queue::new(Line::new(Limits::default()));
+    let mut how = drawing(None);
+    let nobody = q.render((shader!("plain.vert"), "main"), (shader!("world.frag"), "main"), how.clone());
+    let turned = q.render((shader!("plain.frag"), "main"), (shader!("plain.vert"), "main"), how.clone());
+    let nameless = q.render((shader!("plain.vert"), "main"), (shader!("plain.frag"), "man"), how.clone());
+    how.buffers[0].attributes[1].location = 3;
+    let missing = q.render((shader!("plain.vert"), "main"), (shader!("plain.frag"), "main"), how);
+    let s = all(&mut q);
+    let of = |n: usize| match &s[n] { Said::Refused(What::Pipeline(p), e) => (*p, *e), s => panic!("{s:?}") };
+    assert!(of(1).0 == nobody && matches!(of(1).1, Error::Parts(Some(_))), "{:?}", s[1]);
+    assert!(of(2).0 == turned && matches!(of(2).1, Error::Shader(_)), "{:?}", s[2]);
+    assert!(of(3).0 == nameless && matches!(of(3).1, Error::Shader(_)), "{:?}", s[3]);
+    assert_eq!(of(4), (missing, Error::Parts(Some(1))));
 }
