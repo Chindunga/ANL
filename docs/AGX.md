@@ -1,6 +1,6 @@
 # Aurora Graphics (AGX) — Architecture and development record
 
-Status: experimental 0.1.0. Working branch: GPT. This record distinguishes
+Status: experimental 0.2.0. Working branch: GPT. This record distinguishes
 committed source, verified behavior, and proposed work. It is not a release
 certification.
 
@@ -52,7 +52,7 @@ certification.
 
 ## Current interfaces and limitations
 
-- `gfx::agx::ApiVersion`: checked bit packing, AGX 0.1.0.
+- `gfx::agx::ApiVersion`: checked bit packing, AGX 0.2.0 (the raw number stands in `agx.h` too).
 - `ImageDesc`, `Capabilities`: checked 4 bytes/pixel resource sizing,
   provisional maximum image dimension 16384.
 - `resources::ImagePool`: CPU-backed zeroed bytes, aggregate logical payload
@@ -63,7 +63,7 @@ certification.
   clipping. No programmable pipeline.
 - `SoftwareQueue`: synchronous completion serial, not asynchronous GPU fence.
 - `abi::ImageDescV1`: 20 bytes, alignment 4, fixed-width format identifiers.
-  Size, reserved field and format validated before conversion; converted
+  Size, colour bits and format validated before conversion; converted
   dimensions must still pass resource validation.
 - `gfx/include/agx.h`: experimental C/C++ layout contract, no exported functions.
 - `MotionProfile`: Precise, Responsive, Expressive, Elastic, Spatial, Gentle.
@@ -381,3 +381,26 @@ tests written/run, verification result, assumptions and remaining defects.
   The gain is from shorter ways for opaque pixels and a table for the way back
   to sRGB. The full formulas are kept in the tests, which hold both to be equal:
   all 65,536 light values, and blending and mixing in both colour spaces.
+- **What an image's numbers mean** (`gfx/src/agx/colors.rs`, AGX 0.2.0). Every
+  `ImageDesc` carries a `ColorInfo`: how the colours are encoded (`Srgb`, the
+  default, or `Linear`: the numbers are the light) and what the fourth byte is
+  (`Straight` alpha, or `Opaque`). An opaque image's fourth byte is 255 whatever
+  is drawn, copied or written to it. `ImageDesc::new(..).with(ColorInfo::..)`.
+- **One policy for all draws.** Each draw says in what it mixes: the numbers as
+  they are (`ColorSpace::Encoded`) or linear light (`ColorSpace::Srgb`); solid
+  fills have it too now (`SolidPipeline::source_over(a).in_light()`), on images
+  and on a `Canvas`. A draw in light converts between the encodings of the two
+  images. One of numbers, or a copy, between images encoded differently is
+  refused (`SubmitError::Colors`) before anything is drawn. The colour of a fill
+  is always given in sRGB. Until now sampling "in sRGB" believed the caller that
+  both images were.
+- **Precision.** Eight bits for each number; light is mixed with sixteen and
+  rounded to the nearest code. What a filter mixed is rounded to eight bits before
+  it is blended, and a linear image has few steps in dark shades: it is meant for
+  coverage and light that is added up. `Capabilities::color` says so, and that
+  there are neither primaries beyond sRGB nor HDR.
+- **Tests.** 4,000 random draws and 3,000 fills between all kinds of images,
+  orders of colours, filters and blends are compared with the same arithmetic in
+  floating point: alpha within 1.1 of 255, colours, weighted by what covers,
+  within 2.6. The C descriptor's last field, which had to be 0, is `color` now;
+  0 means the same as before.

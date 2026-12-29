@@ -5,6 +5,7 @@
 //! The licence's text: gfx/licenses/Apache-2.0.txt. Changed: the four parts are checked, not cut off.
 //! This module is not a Vulkan implementation or driver.
 pub mod buffers;
+pub mod colors;
 pub mod work;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApiVersion(u32);
@@ -18,14 +19,17 @@ impl ApiVersion {
         (self.0 >> 29, (self.0 >> 22) & 127, (self.0 >> 12) & 1023, self.0 & 4095)
     }
 }
-pub const API_VERSION: ApiVersion = ApiVersion(1 << 12);
+pub const API_VERSION: ApiVersion = ApiVersion(2 << 12);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format { Rgba8, Bgra8 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error { InvalidExtent, Overflow, BudgetExceeded }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ImageDesc { pub width: u32, pub height: u32, pub format: Format }
+pub struct ImageDesc { pub width: u32, pub height: u32, pub format: Format, pub color: colors::ColorInfo }
 impl ImageDesc {
+    /// An image in sRGB with straight alpha; [`Self::with`] says it is another kind.
+    pub const fn new(width: u32, height: u32, format: Format) -> Self { Self { width, height, format, color: colors::ColorInfo::SRGB } }
+    pub const fn with(self, color: colors::ColorInfo) -> Self { Self { color, ..self } }
     pub fn checked_bytes(self, budget: usize) -> Result<usize, Error> {
         if self.width == 0 || self.height == 0 { return Err(Error::InvalidExtent); }
         let bytes = (self.width as usize).checked_mul(self.height as usize)
@@ -43,7 +47,7 @@ mod tests {
         assert!(ApiVersion::new(0,128,0,0).is_none());
     }
     #[test] fn image_budget() {
-        let d = ImageDesc { width: 100, height: 100, format: Format::Bgra8 };
+        let d = ImageDesc::new(100, 100, Format::Bgra8);
         assert_eq!(d.checked_bytes(40000), Ok(40000));
         assert_eq!(d.checked_bytes(39999), Err(Error::BudgetExceeded));
         assert_eq!(ImageDesc { width: 0, ..d }.checked_bytes(0), Err(Error::InvalidExtent));
@@ -62,10 +66,11 @@ pub struct Capabilities {
     pub max_image_dimension: u32,
     pub max_image_bytes: usize,
     pub compute: bool,
+    pub color: colors::ColorCapabilities,
 }
 impl Capabilities {
     pub const fn software(max_image_bytes: usize) -> Self {
-        Self { backend: Backend::Software, max_image_dimension: 16384, max_image_bytes, compute: false }
+        Self { backend: Backend::Software, max_image_dimension: 16384, max_image_bytes, compute: false, color: colors::ColorCapabilities::SOFTWARE }
     }
     pub fn validate_image(&self, desc: ImageDesc) -> Result<usize, Error> {
         if desc.width > self.max_image_dimension || desc.height > self.max_image_dimension {
@@ -81,7 +86,9 @@ pub struct SoftwareQueue { timeline: sync::Timeline }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmitError { SerialExhausted, InvalidTarget, InvalidRenderArea, ImageTarget(resources::Error), Buffer(buffers::Error), Timeline(sync::Error),
     /// The pass draws from images: only [`SoftwareQueue::submit_image_pass`] and [`work`] have them.
-    NoImages }
+    NoImages,
+    /// The colours of the two images are encoded differently, which only a draw in linear light converts.
+    Colors }
 
 fn validate_target(target: &crate::Canvas) -> Result<(), SubmitError> {
     let (l,t,r,b) = target.clip();
@@ -136,7 +143,8 @@ impl SoftwareQueue {
     }
 
     /// Copy a rectangular image region one-to-one, replacing the destination
-    /// pixels while preserving straight alpha. No scaling or filtering.
+    /// pixels while preserving straight alpha. No scaling or filtering. Both
+    /// images must have their colours encoded alike.
     pub fn blit_image(&mut self, pool: &mut resources::ImagePool, source: resources::ImageHandle, target: resources::ImageHandle, area: render::Area, dst: (usize, usize)) -> Result<u64, SubmitError> {
         check_blit(pool, source, target, area, dst)?;
         self.run(|| blit(pool, source, target, area, dst))
@@ -155,10 +163,11 @@ impl SoftwareQueue {
     }
 
     /// Explicit color-space policy for software texture operations.
-    /// Srgb assumes both source and destination RGB bytes use the sRGB transfer
-    /// function; alpha remains linear. No profile conversion is performed.
+    /// Srgb filters and blends in linear light and converts between the images'
+    /// encodings; Encoded takes the numbers as they are and wants both images
+    /// encoded alike. Alpha is never encoded.
     pub fn sample_image_with_options(&mut self, pool: &mut resources::ImagePool, source: resources::ImageHandle, target: resources::ImageHandle, src: render::Area, dst: render::Area, options: render::SamplingOptions) -> Result<u64, SubmitError> {
-        check_sample(pool, source, target, src, dst)?;
+        check_sample(pool, source, target, src, dst, options.color_space)?;
         self.run(|| sample(pool, source, target, src, dst, options))
     }
 }
@@ -173,18 +182,24 @@ fn inside(area: render::Area, desc: ImageDesc) -> Result<(), SubmitError> {
 /// What [`SoftwareQueue::submit_image_pass`] asks of its images.
 fn check_pass(pass: &render::Pass, pool: &resources::ImagePool, target: resources::ImageHandle) -> Result<(), SubmitError> {
     inside(pass.area(), pool.attachment(target).map_err(SubmitError::ImageTarget)?)?;
-    pass.commands().textures().try_for_each(|t| inside(t.src, pool.pair(t.image, target).map_err(SubmitError::ImageTarget)?.0))
+    pass.commands().textures().try_for_each(|t| inside(t.src, pair(pool, t.image, target, t.options.color_space)?.0))
+}
+
+/// An image to draw from and one to draw on, whose colours a draw in `space` brings together.
+fn pair(pool: &resources::ImagePool, source: resources::ImageHandle, target: resources::ImageHandle, space: render::ColorSpace) -> Result<(ImageDesc, ImageDesc), SubmitError> {
+    let (from, to) = pool.pair(source, target).map_err(SubmitError::ImageTarget)?;
+    if from.color.draws_on(to.color, space) { Ok((from, to)) } else { Err(SubmitError::Colors) }
 }
 
 fn check_blit(pool: &resources::ImagePool, source: resources::ImageHandle, target: resources::ImageHandle, area: render::Area, dst: (usize, usize)) -> Result<(), SubmitError> {
-    let (from, to) = pool.pair(source, target).map_err(SubmitError::ImageTarget)?;
+    let (from, to) = pair(pool, source, target, render::ColorSpace::Encoded)?;
     let (l, t, r, b) = area.bounds();
     inside(area, from)?;
     inside(render::Area::new(dst.0, dst.1, r - l, b - t).map_err(|_| SubmitError::InvalidRenderArea)?, to)
 }
 
-fn check_sample(pool: &resources::ImagePool, source: resources::ImageHandle, target: resources::ImageHandle, src: render::Area, dst: render::Area) -> Result<(), SubmitError> {
-    let (from, to) = pool.pair(source, target).map_err(SubmitError::ImageTarget)?;
+fn check_sample(pool: &resources::ImagePool, source: resources::ImageHandle, target: resources::ImageHandle, src: render::Area, dst: render::Area, space: render::ColorSpace) -> Result<(), SubmitError> {
+    let (from, to) = pair(pool, source, target, space)?;
     inside(src, from)?;
     inside(dst, to)
 }
@@ -242,7 +257,7 @@ mod queue_tests {
     #[test]
     fn capabilities_reject_oversized_images() {
         let caps = Capabilities::software(usize::MAX);
-        assert_eq!(caps.validate_image(ImageDesc { width: 16385, height: 1, format: Format::Rgba8 }), Err(Error::InvalidExtent));
+        assert_eq!(caps.validate_image(ImageDesc::new(16385, 1, Format::Rgba8)), Err(Error::InvalidExtent));
         assert!(!caps.compute);
     }
 }
@@ -250,7 +265,7 @@ mod queue_tests {
 /// Bounded, ordered software command recording. No hardware execution is implied.
 pub mod commands {
     use alloc::vec::Vec;
-    use super::{render::{Area, SamplingOptions}, resources::ImageHandle};
+    use super::{render::{self, Area, ColorSpace, SamplingOptions, SolidPipeline}, resources::ImageHandle};
     use crate::canvas::{Canvas, Color};
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Command { Clear(Color), Rect { x: i32, y: i32, w: i32, h: i32, color: Color } }
@@ -260,7 +275,7 @@ pub mod commands {
     /// A rectangle in the target: left, top, right, bottom.
     type Clip = (i32, i32, i32, i32);
     #[derive(Clone, Copy)]
-    pub(super) enum Draw { Solid(Command, u8), Texture(Texture) }
+    pub(super) enum Draw { Solid(Command, SolidPipeline), Texture(Texture) }
     /// `src` of an image, over `dst` (x, y, width, height) of the target.
     #[derive(Clone, Copy)]
     pub(super) struct Texture { pub(super) image: ImageHandle, pub(super) src: Area, pub(super) dst: Clip, pub(super) options: SamplingOptions }
@@ -275,7 +290,7 @@ pub mod commands {
             };
             let all = (l, t, r, b);
             let area = match self.draw {
-                Draw::Solid(_, 0) => return None,
+                Draw::Solid(_, p) if p.opacity() == 0 => return None,
                 Draw::Solid(Command::Clear(_), _) => all,
                 Draw::Solid(Command::Rect { x, y, w, h, .. }, _) | Draw::Texture(Texture { dst: (x, y, w, h), .. }) => cut(all, (x, y, x + w, y + h)),
             };
@@ -288,7 +303,7 @@ pub mod commands {
     impl Encoder {
         pub fn new() -> Self { Self { commands: Vec::new() } }
         pub fn record(&mut self, c: Command) -> Result<(), Error> {
-            self.record_draw(Draw::Solid(c, u8::MAX), None)
+            self.record_draw(Draw::Solid(c, SolidPipeline::OPAQUE), None)
         }
         pub(super) fn record_draw(&mut self, draw: Draw, scissor: Option<Clip>) -> Result<(), Error> {
             if self.commands.len() >= MAX_COMMANDS { return Err(Error::Limit); }
@@ -319,8 +334,14 @@ pub mod commands {
             if self.textures().next().is_some() { return Err(super::SubmitError::NoImages); }
             let all = (0, 0, target.w, target.h);
             for c in &self.commands {
-                let (Some((l, t, r, b)), Draw::Solid(Command::Clear(color) | Command::Rect { color, .. }, opacity)) = (c.within(all), c.draw) else { continue };
-                target.fill_rect(l as i32, t as i32, (r - l) as i32, (b - t) as i32, color, f32::from(opacity) / 255.0);
+                let (Some((l, t, r, b)), Draw::Solid(Command::Clear(color) | Command::Rect { color, .. }, how)) = (c.within(all), c.draw) else { continue };
+                if how.space() == ColorSpace::Srgb && how.opacity() < 255 {
+                    let (cl, ct, cr, cb) = target.clip();
+                    let (l, r, w) = (l.max(cl), r.min(cr), target.w);
+                    if l < r { for y in t.max(ct)..b.min(cb) { target.px[y * w + l..y * w + r].iter_mut().for_each(|p| *p = render::over_in_light(*p, color, how.opacity())); } }
+                    continue;
+                }
+                target.fill_rect(l as i32, t as i32, (r - l) as i32, (b - t) as i32, color, f32::from(how.opacity()) / 255.0);
             }
             Ok(())
         }
@@ -342,7 +363,7 @@ pub mod commands {
 /// Typed recording for a single software color pass on a Canvas or pool image.
 /// No presentation, shader, or hardware capabilities are implied.
 pub mod render {
-    use super::{commands::{self, Command, CommandBuffer, Draw, Encoder, Texture}, resources::{BlitViews, ImageHandle, ImagePool}, Format};
+    use super::{commands::{self, Command, CommandBuffer, Draw, Encoder, Texture}, resources::{BlitViews, ImageHandle, ImagePool}, colors::ColorInfo, Format};
     use crate::canvas::Color;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -375,6 +396,7 @@ pub mod render {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Filter { Nearest, Linear }
 
+    /// In what a draw mixes colours: the numbers as they are, or the light they stand for.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ColorSpace { Encoded, Srgb }
 
@@ -389,6 +411,22 @@ pub mod render {
     const SRGB_TO_LINEAR: [u16; 256] = [
         0, 20, 40, 60, 80, 99, 119, 139, 159, 179, 199, 219, 241, 264, 288, 313, 340, 367, 396, 427, 458, 491, 526, 562, 599, 637, 677, 718, 761, 805, 851, 898, 947, 997, 1048, 1101, 1156, 1212, 1270, 1330, 1391, 1453, 1517, 1583, 1651, 1720, 1790, 1863, 1937, 2013, 2090, 2170, 2250, 2333, 2418, 2504, 2592, 2681, 2773, 2866, 2961, 3058, 3157, 3258, 3360, 3464, 3570, 3678, 3788, 3900, 4014, 4129, 4247, 4366, 4488, 4611, 4736, 4864, 4993, 5124, 5257, 5392, 5530, 5669, 5810, 5953, 6099, 6246, 6395, 6547, 6700, 6856, 7014, 7174, 7335, 7500, 7666, 7834, 8004, 8177, 8352, 8528, 8708, 8889, 9072, 9258, 9445, 9635, 9828, 10022, 10219, 10417, 10619, 10822, 11028, 11235, 11446, 11658, 11873, 12090, 12309, 12530, 12754, 12980, 13209, 13440, 13673, 13909, 14146, 14387, 14629, 14874, 15122, 15371, 15623, 15878, 16135, 16394, 16656, 16920, 17187, 17456, 17727, 18001, 18277, 18556, 18837, 19121, 19407, 19696, 19987, 20281, 20577, 20876, 21177, 21481, 21787, 22096, 22407, 22721, 23038, 23357, 23678, 24002, 24329, 24658, 24990, 25325, 25662, 26001, 26344, 26688, 27036, 27386, 27739, 28094, 28452, 28813, 29176, 29542, 29911, 30282, 30656, 31033, 31412, 31794, 32179, 32567, 32957, 33350, 33745, 34143, 34544, 34948, 35355, 35764, 36176, 36591, 37008, 37429, 37852, 38278, 38706, 39138, 39572, 40009, 40449, 40891, 41337, 41785, 42236, 42690, 43147, 43606, 44069, 44534, 45002, 45473, 45947, 46423, 46903, 47385, 47871, 48359, 48850, 49344, 49841, 50341, 50844, 51349, 51858, 52369, 52884, 53401, 53921, 54445, 54971, 55500, 56032, 56567, 57105, 57646, 58190, 58737, 59287, 59840, 60396, 60955, 61517, 62082, 62650, 63221, 63795, 64372, 64952, 65535
     ];
+
+    /// Linear light in eight bits for each number of sRGB, and back.
+    pub(super) const SRGB_TO_LINEAR8: [u8; 256] = {
+        let (mut table, mut i) = ([0u8; 256], 0);
+        while i < 256 { table[i] = ((SRGB_TO_LINEAR[i] as u32 * 255 + 32767) / 65535) as u8; i += 1; }
+        table
+    };
+    pub(super) const LINEAR8_TO_SRGB: [u8; 256] = {
+        let (mut table, mut i, mut code) = ([0u8; 256], 0, 0usize);
+        while i < 256 {
+            while code < 255 && nearer_next(i as u16 * 257, code) { code += 1; }
+            table[i] = code as u8;
+            i += 1;
+        }
+        table
+    };
 
     fn decode_channel(value: u8, space: ColorSpace) -> u64 {
         match space {
@@ -473,10 +511,6 @@ pub mod render {
 
 
     /// Straight-alpha source-over for both solid and sampled pixels.
-    pub(super) fn blend_pixel(pixel: &mut [u8], rgb: [u8; 3], alpha: u8) {
-        blend_pixel_space(pixel, rgb, alpha, ColorSpace::Encoded);
-    }
-
     pub(super) fn blend_pixel_space(pixel: &mut [u8], rgb: [u8; 3], alpha: u8, space: ColorSpace) {
         if alpha == 0 { return; }
         if alpha == u8::MAX {
@@ -502,15 +536,30 @@ pub mod render {
     }
 
 
-    /// Immutable blend state for a software solid fill.
+    /// A colour over an opaque one, both 0xRRGGBB in sRGB, mixed in linear light.
+    pub(super) fn over_in_light(under: Color, color: Color, alpha: u8) -> Color {
+        let three = |c: Color| [(c >> 16) as u8, (c >> 8) as u8, c as u8];
+        let [r, g, b] = three(under);
+        let mut p = [r, g, b, 255];
+        blend_pixel_space(&mut p, three(color), alpha, ColorSpace::Srgb);
+        u32::from_be_bytes([0, p[0], p[1], p[2]])
+    }
+
+    /// Immutable blend state for a software solid fill. Its colours are given in sRGB, whatever the target's numbers mean.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SolidPipeline { opacity: u8 }
+    pub struct SolidPipeline { opacity: u8, space: ColorSpace }
 
     impl SolidPipeline {
-        pub const OPAQUE: Self = Self { opacity: u8::MAX };
+        pub const OPAQUE: Self = Self::source_over(u8::MAX);
 
         /// Alpha ranges from fully transparent (0) to opaque (255).
-        pub const fn source_over(alpha: u8) -> Self { Self { opacity: alpha } }
+        pub const fn source_over(alpha: u8) -> Self { Self { opacity: alpha, space: ColorSpace::Encoded } }
+
+        /// The same, mixed in linear light, as texture draws with `ColorSpace::Srgb` are.
+        pub const fn in_light(self) -> Self { Self { space: ColorSpace::Srgb, ..self } }
+
+        pub(super) const fn opacity(self) -> u8 { self.opacity }
+        pub(super) const fn space(self) -> ColorSpace { self.space }
     }
 
     pub struct PassEncoder { area: Area, encoder: Encoder, scissor: Option<(i32, i32, i32, i32)> }
@@ -553,7 +602,7 @@ pub mod render {
         /// are (x, y, width, height) in the target.
         pub fn draw_rect(&mut self, pipeline: SolidPipeline, rect: (i32, i32, i32, i32), color: Color) -> Result<(), commands::Error> {
             let (x, y, w, h) = rect;
-            self.encoder.record_draw(Draw::Solid(Command::Rect { x, y, w, h, color }, pipeline.opacity), self.scissor)
+            self.encoder.record_draw(Draw::Solid(Command::Rect { x, y, w, h, color }, pipeline), self.scissor)
         }
 
         /// Draw `src` of an image over `dst` (x, y, width, height), which may reach out of the render area and the target:
@@ -575,8 +624,8 @@ pub mod render {
         pub(super) fn draw_image(&self, pool: &mut ImagePool, target: ImageHandle) {
             for c in self.buffer.draws() {
                 let Some((l, t, r, b)) = c.within(self.bounds()) else { continue };
-                let (color, alpha) = match c.draw {
-                    Draw::Solid(Command::Clear(color) | Command::Rect { color, .. }, alpha) => (color, alpha),
+                let (color, how) = match c.draw {
+                    Draw::Solid(Command::Clear(color) | Command::Rect { color, .. }, how) => (color, how),
                     Draw::Texture(Texture { image, src, dst: (x, y, w, h), options }) => {
                         let Ok(views) = pool.blit_views(image, target) else { continue };
                         sample(views, src.bounds(), (x.into(), y.into(), w as u64, h as u64), (l, t, r, b), options);
@@ -587,10 +636,12 @@ pub mod render {
                 let stride = desc.width as usize * 4;
                 let mut rgb = [(color >> 16) as u8, (color >> 8) as u8, color as u8];
                 if desc.format == Format::Bgra8 { rgb.swap(0, 2); }
+                if let Some(turn) = ColorInfo::SRGB.turned(desc.color) { rgb = rgb.map(|c| turn[c as usize]); }
+                let space = desc.color.mixing(how.space);
                 for row in t..b {
                     let offset = row * stride;
                     for pixel in bytes[offset + l * 4..offset + r * 4].chunks_exact_mut(4) {
-                        blend_pixel(pixel, rgb, alpha);
+                        blend_pixel_space(pixel, rgb, how.opacity, space);
                     }
                 }
             }
@@ -605,15 +656,19 @@ pub mod render {
         let (sw, sh) = (sr - sl, sb - st);
         let (from, to) = (views.source_desc.width as usize * 4, views.target_desc.width as usize * 4);
         let swizzle = views.source_desc.format != views.target_desc.format;
+        let (source, target) = (views.source_desc.color, views.target_desc.color);
+        let (turn, covers) = (source.turned(target), target.covers(source));
+        let (mix_in, blend_in) = (source.mixing(color_space), target.mixing(color_space));
         // In the middle of a pixel of the target, in u128 for all sizes there are.
         let near = |i: u64, size: usize, of: u64| (((2 * u128::from(i) + 1) * size as u128) / (2 * u128::from(of))) as usize;
         let put = |out: &mut [u8], mut pixel: [u8; 4]| {
             if swizzle { pixel.swap(0, 2); }
+            if let Some(turn) = turn { for c in &mut pixel[..3] { *c = turn[*c as usize]; } }
             match blend {
-                TextureBlend::Replace => out.copy_from_slice(&pixel),
+                TextureBlend::Replace => { if covers { pixel[3] = 255; } out.copy_from_slice(&pixel) }
                 TextureBlend::SourceOver(opacity) => {
                     let alpha = ((u32::from(pixel[3]) * u32::from(opacity) + 127) / 255) as u8;
-                    blend_pixel_space(out, [pixel[0], pixel[1], pixel[2]], alpha, color_space);
+                    blend_pixel_space(out, [pixel[0], pixel[1], pixel[2]], alpha, blend_in);
                 }
             }
         };
@@ -625,7 +680,7 @@ pub mod render {
                 let out = &mut views.target[y * to + l * 4..y * to + r * 4];
                 let at = (st + (y as i64 - dt) as usize) * from + (sl + (l as i64 - dl) as usize) * 4;
                 let line = &views.source[at..at + out.len()];
-                if blend == TextureBlend::Replace && !swizzle { out.copy_from_slice(line); continue; }
+                if blend == TextureBlend::Replace && !swizzle && !covers && turn.is_none() { out.copy_from_slice(line); continue; }
                 for (out, p) in out.chunks_exact_mut(4).zip(line.chunks_exact(4)) { put(out, [p[0], p[1], p[2], p[3]]); }
             }
             return;
@@ -648,7 +703,7 @@ pub mod render {
                     }
                     Filter::Linear => {
                         let rows = axis_sample(row, dh, sh);
-                        for (out, c) in out { put(out, mixed(views.source, from, (sl, st), *c, rows, color_space)); }
+                        for (out, c) in out { put(out, mixed(views.source, from, (sl, st), *c, rows, mix_in)); }
                     }
                 }
             }
@@ -687,7 +742,7 @@ pub mod render {
                 SoftwareQueue::default().submit_pass(&pass, &mut screen).unwrap();
                 assert_eq!(screen.px, want.px, "{scissor:?}");
                 let mut pool = resources::ImagePool::new(Capabilities::software(1024), 1024);
-                let i = pool.create(ImageDesc { width: w as u32, height: h as u32, format: Format::Bgra8 }).unwrap();
+                let i = pool.create(ImageDesc::new(w as u32, h as u32, Format::Bgra8)).unwrap();
                 pool.barrier(i, ImageBarrier { before: ImageState::Undefined, after: ImageState::ColorAttachment }).unwrap();
                 SoftwareQueue::default().submit_image_pass(&pass, &mut pool, i).unwrap();
                 pool.barrier(i, ImageBarrier { before: ImageState::ColorAttachment, after: ImageState::TransferSrc }).unwrap();
@@ -710,7 +765,7 @@ pub mod render {
                 (Format::Bgra8, [0, 0, 0, 0, 187, 11, 6, 192, 0x33, 0x22, 0x11, 255]),
             ] {
                 let mut pool = resources::ImagePool::new(Capabilities::software(12), 12);
-                let image = pool.create(ImageDesc { width: 3, height: 1, format }).unwrap();
+                let image = pool.create(ImageDesc::new(3, 1, format)).unwrap();
                 pool.barrier(image, ImageBarrier { before: ImageState::Undefined, after: ImageState::ColorAttachment }).unwrap();
                 let area = Area::new(1, 0, 2, 1).unwrap();
                 let mut p = PassEncoder::begin(area, Load::Preserve).unwrap();
@@ -732,7 +787,7 @@ pub mod render {
         fn rejected_image_pass_does_not_draw_or_reserve_a_serial() {
             let mut pool = resources::ImagePool::new(Capabilities::software(16), 16);
             let mut foreign = resources::ImagePool::new(Capabilities::software(16), 16);
-            let desc = ImageDesc { width: 2, height: 2, format: Format::Rgba8 };
+            let desc = ImageDesc::new(2, 2, Format::Rgba8);
             let image = pool.create(desc).unwrap();
             let other = foreign.create(desc).unwrap();
             let full = PassEncoder::begin(Area::new(0, 0, 2, 2).unwrap(), Load::Clear(0x112233)).unwrap().finish();
@@ -755,8 +810,8 @@ pub mod render {
         fn blit_copies_rows_and_swizzles_without_touching_other_pixels() {
             for reverse_slots in [false, true] {
                 let mut pool = resources::ImagePool::new(Capabilities::software(96), 96);
-                let source_desc = ImageDesc { width: 3, height: 2, format: Format::Rgba8 };
-                let target_desc = ImageDesc { width: 4, height: 2, format: Format::Bgra8 };
+                let source_desc = ImageDesc::new(3, 2, Format::Rgba8);
+                let target_desc = ImageDesc::new(4, 2, Format::Bgra8);
                 let (source, target) = if reverse_slots {
                     let target = pool.create(target_desc).unwrap();
                     (pool.create(source_desc).unwrap(), target)
@@ -862,8 +917,8 @@ pub mod render {
         #[test]
         fn sampled_images_scale_blend_and_preserve_outside_pixels() {
             let mut pool = resources::ImagePool::new(Capabilities::software(16), 24);
-            let src = pool.create(ImageDesc { width: 2, height: 1, format: Format::Rgba8 }).unwrap();
-            let dst = pool.create(ImageDesc { width: 4, height: 1, format: Format::Bgra8 }).unwrap();
+            let src = pool.create(ImageDesc::new(2, 1, Format::Rgba8)).unwrap();
+            let dst = pool.create(ImageDesc::new(4, 1, Format::Bgra8)).unwrap();
             pool.barrier(src, ImageBarrier { before: ImageState::Undefined, after: ImageState::TransferDst }).unwrap();
             pool.upload(src, 0, &[255,0,0,128, 0,255,0,255]).unwrap();
             pool.barrier(src, ImageBarrier { before: ImageState::TransferDst, after: ImageState::ShaderRead }).unwrap();
@@ -884,7 +939,7 @@ pub mod render {
         #[test]
         fn invalid_blits_are_atomic_and_leave_the_timeline_untouched() {
             let mut pool = resources::ImagePool::new(Capabilities::software(32), 32);
-            let desc = ImageDesc { width: 2, height: 2, format: Format::Rgba8 };
+            let desc = ImageDesc::new(2, 2, Format::Rgba8);
             let src = pool.create(desc).unwrap();
             let dst = pool.create(desc).unwrap();
             let area = Area::new(0, 0, 2, 2).unwrap();
@@ -1072,9 +1127,12 @@ pub mod hal {
 /// cross this boundary; the caller must validate all numeric values.
 /// These are layout contracts, not exported dynamic-library entry points.
 pub mod abi {
-    use super::{Format, ImageDesc, API_VERSION};
+    use super::{colors::{Alpha, ColorInfo, Encoding}, Format, ImageDesc, API_VERSION};
     pub const FORMAT_RGBA8: u32 = 1;
     pub const FORMAT_BGRA8: u32 = 2;
+    /// Bits of `color`; without any an image is in sRGB with straight alpha.
+    pub const COLOR_LINEAR: u32 = 1;
+    pub const COLOR_OPAQUE: u32 = 2;
     pub const VERSION: u32 = API_VERSION.raw();
 
     #[repr(C)]
@@ -1084,21 +1142,23 @@ pub mod abi {
         pub width: u32,
         pub height: u32,
         pub format: u32,
-        pub reserved: u32,
+        pub color: u32,
     }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Error { Size, Reserved, Format }
+    pub enum Error { Size, Color, Format }
     impl TryFrom<ImageDescV1> for ImageDesc {
         type Error = Error;
         fn try_from(d: ImageDescV1) -> Result<Self, Error> {
             if d.struct_size != core::mem::size_of::<ImageDescV1>() as u32 { return Err(Error::Size); }
-            if d.reserved != 0 { return Err(Error::Reserved); }
+            if d.color & !(COLOR_LINEAR | COLOR_OPAQUE) != 0 { return Err(Error::Color); }
             let format = match d.format {
                 FORMAT_RGBA8 => Format::Rgba8,
                 FORMAT_BGRA8 => Format::Bgra8,
                 _ => return Err(Error::Format),
             };
-            Ok(Self { width: d.width, height: d.height, format })
+            let encoding = if d.color & COLOR_LINEAR != 0 { Encoding::Linear } else { Encoding::Srgb };
+            let alpha = if d.color & COLOR_OPAQUE != 0 { Alpha::Opaque } else { Alpha::Straight };
+            Ok(Self::new(d.width, d.height, format).with(ColorInfo { encoding, alpha }))
         }
     }
     #[cfg(test)]
@@ -1108,10 +1168,10 @@ pub mod abi {
         fn fixed_layout_and_validation() {
             assert_eq!(core::mem::size_of::<ImageDescV1>(), 20);
             assert_eq!(core::mem::align_of::<ImageDescV1>(), 4);
-            let d = ImageDescV1 { struct_size: 20, width: 8, height: 8, format: FORMAT_RGBA8, reserved: 0 };
+            let d = ImageDescV1 { struct_size: 20, width: 8, height: 8, format: FORMAT_RGBA8, color: 0 };
             assert_eq!(ImageDesc::try_from(d).unwrap().width, 8);
             assert_eq!(ImageDesc::try_from(ImageDescV1 { format: 99, ..d }), Err(Error::Format));
-            assert_eq!(ImageDesc::try_from(ImageDescV1 { reserved: 1, ..d }), Err(Error::Reserved));
+            assert_eq!(ImageDesc::try_from(ImageDescV1 { color: 4, ..d }), Err(Error::Color));
             assert_eq!(ImageDesc::try_from(ImageDescV1 { struct_size: 0, ..d }), Err(Error::Size));
         }
     }
@@ -1214,6 +1274,7 @@ pub mod resources {
             let mut bytes = Vec::new();
             bytes.try_reserve_exact(size).map_err(|_| Error::Allocation)?;
             bytes.resize(size, 0);
+            desc.color.settle(&mut bytes);
             let image = Some(Image { desc, bytes, state: ImageState::Undefined });
             if slot == self.slots.len() {
                 self.slots.push(Slot { generation: 1, image });
@@ -1313,6 +1374,7 @@ pub mod resources {
             let end = offset.checked_add(data.len()).ok_or(Error::Range)?;
             let dst = image.bytes.get_mut(offset..end).ok_or(Error::Range)?;
             dst.copy_from_slice(data);
+            image.desc.color.settle(dst);
             Ok(())
         }
         pub fn readback(&self, h: ImageHandle, offset: usize, out: &mut [u8]) -> Result<(), Error> {
@@ -1343,7 +1405,7 @@ pub mod resources {
         #[test]
         fn transfers_are_bounded_and_atomic_on_error() {
             let mut p = ImagePool::new(Capabilities::software(16), 16);
-            let h = p.create(ImageDesc { width: 2, height: 2, format: Format::Bgra8 }).unwrap();
+            let h = p.create(ImageDesc::new(2, 2, Format::Bgra8)).unwrap();
             assert_eq!(p.upload(h, 12, &[1,2,3,4]), Err(Error::State(state::Error::StateMismatch)));
             p.barrier(h, ImageBarrier { before: ImageState::Undefined, after: ImageState::TransferDst }).unwrap();
             assert_eq!(p.upload(h, 12, &[1,2,3,4]), Ok(()));
@@ -1363,7 +1425,7 @@ pub mod resources {
         #[test]
         fn budget_zeroing_and_stale_handle_rejection() {
             let mut pool = ImagePool::new(Capabilities::software(64), 32);
-            let desc = ImageDesc { width: 2, height: 2, format: Format::Rgba8 };
+            let desc = ImageDesc::new(2, 2, Format::Rgba8);
             let a = pool.create(desc).unwrap();
             let b = pool.create(desc).unwrap();
             let mut other = ImagePool::new(Capabilities::software(64), 32);

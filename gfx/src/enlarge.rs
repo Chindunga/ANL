@@ -117,7 +117,7 @@ mod tests {
     /// The whole picture `times` larger, by the reference.
     fn sampled(src: &[u32], (w, h): (usize, usize), times: usize, filter: Filter) -> Vec<u32> {
         let mut pool = ImagePool::new(Capabilities::software(1 << 20), 1 << 20);
-        let mut image = |w: usize, h: usize| pool.create(ImageDesc { width: w as u32, height: h as u32, format: Format::Bgra8 }).unwrap();
+        let mut image = |w: usize, h: usize| pool.create(ImageDesc::new(w as u32, h as u32, Format::Bgra8)).unwrap();
         let (from, to) = (image(w, h), image(w * times, h * times));
         let mut turn = |i, states: &[(ImageState, ImageState)]| for &(before, after) in states { pool.barrier(i, ImageBarrier { before, after }).unwrap(); };
         turn(from, &[(ImageState::Undefined, ImageState::TransferDst)]);

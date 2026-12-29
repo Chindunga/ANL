@@ -198,7 +198,9 @@ pub(super) fn to_image(buffers: &BufferPool, from: BufferHandle, layout: Layout,
     let stride = desc.width as usize * 4;
     for (row, src) in data.chunks(layout.bytes_per_row).enumerate() {
         let at = (t + row) * stride;
-        pixels[at + l * 4..at + r * 4].copy_from_slice(&src[..(r - l) * 4]);
+        let line = &mut pixels[at + l * 4..at + r * 4];
+        line.copy_from_slice(&src[..(r - l) * 4]);
+        desc.color.settle(line);
     }
 }
 
@@ -245,7 +247,7 @@ mod tests {
     fn desc(bytes: usize, usage: Usage) -> BufferDesc { BufferDesc { bytes, usage } }
 
     fn image(pool: &mut ImagePool, w: u32, h: u32, states: &[ImageState]) -> ImageHandle {
-        let i = pool.create(ImageDesc { width: w, height: h, format: Format::Bgra8 }).unwrap();
+        let i = pool.create(ImageDesc::new(w, h, Format::Bgra8)).unwrap();
         to(pool, i, states);
         i
     }

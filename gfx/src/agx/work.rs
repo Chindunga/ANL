@@ -72,7 +72,7 @@ impl Work {
                 Step::Barrier(i, b) => images.barrier(*i, *b).map_err(SubmitError::ImageTarget),
                 Step::Pass(p, to) => check_pass(p, images, *to),
                 Step::Blit { from, to, area, at } => check_blit(images, *from, *to, *area, *at),
-                Step::Sample { from, to, src, dst, .. } => check_sample(images, *from, *to, *src, *dst),
+                Step::Sample { from, to, src, dst, options } => check_sample(images, *from, *to, *src, *dst, options.color_space),
                 Step::ToImage { from, layout, to, area } => buffers::check_to_image(buffers, *from, *layout, images, *to, *area),
                 Step::ToBuffer { from, area, to, layout } => buffers::check_to_buffer(images, *from, *area, buffers, *to, *layout),
             }.map_err(|error| WorkError { at, error })?;
@@ -110,7 +110,7 @@ impl SoftwareQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agx::{buffers::{self, BufferDesc, Usage}, render::{self, ColorSpace, Filter, Load, PassEncoder, SolidPipeline, TextureBlend}, resources, state::{self, ImageState}, Capabilities, Format, ImageDesc};
+    use crate::agx::{buffers::{self, BufferDesc, Usage}, colors::ColorInfo, render::{self, ColorSpace, Filter, Load, PassEncoder, SolidPipeline, TextureBlend}, resources, state::{self, ImageState}, Capabilities, Format, ImageDesc};
 
     fn area(x: usize, y: usize, w: usize, h: usize) -> Area { Area::new(x, y, w, h).unwrap() }
 
@@ -173,7 +173,7 @@ mod tests {
         fn new() -> Set {
             let (mut images, mut buffers) = (ImagePool::new(Capabilities::software(4096), 8192), BufferPool::new(4096));
             let i = [(9, 7, Format::Rgba8), (7, 8, Format::Bgra8), (8, 8, Format::Rgba8)].iter().zip([ImageState::ColorAttachment, ImageState::ShaderRead, ImageState::TransferSrc]).enumerate().map(|(n, (&(width, height, format), last))| {
-                let i = images.create(ImageDesc { width, height, format }).unwrap();
+                let i = images.create(ImageDesc::new(width, height, format).with([ColorInfo::SRGB, ColorInfo::SRGB_OPAQUE, ColorInfo::LINEAR][n])).unwrap();
                 images.barrier(i, ImageBarrier { before: ImageState::Undefined, after: ImageState::TransferDst }).unwrap();
                 images.upload(i, 0, &(0..width * height * 4).map(|k| if k % 20 == 3 { 0 } else { (k * 37 + n as u32 * 91) as u8 }).collect::<Vec<u8>>()).unwrap();
                 images.barrier(i, ImageBarrier { before: ImageState::TransferDst, after: last }).unwrap();
@@ -251,7 +251,7 @@ mod tests {
         for n in 0..3000 {
             let mut images = ImagePool::new(Capabilities::software(1 << 16), 1 << 18);
             let mut image = |width: u32, height: u32, format, last, seed: u32| {
-                let i = images.create(ImageDesc { width, height, format }).unwrap();
+                let i = images.create(ImageDesc::new(width, height, format)).unwrap();
                 images.barrier(i, ImageBarrier { before: ImageState::Undefined, after: ImageState::TransferDst }).unwrap();
                 images.upload(i, 0, &(0..width * height * 4).map(|k| (k * 41 + seed) as u8).collect::<Vec<u8>>()).unwrap();
                 images.barrier(i, ImageBarrier { before: ImageState::TransferDst, after: last }).unwrap();

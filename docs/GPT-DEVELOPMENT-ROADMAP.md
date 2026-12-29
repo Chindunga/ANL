@@ -50,7 +50,7 @@ physical and independent security validation explicitly recorded.
   clipping, wrong state, stale/foreign handles, out-of-bounds and aliased
   resources, OOM and sequence exhaustion. Measure overhead, avoid redundant
   copies, optimize only after profiling.
-- [ ] Define explicit color metadata, consistent linear-light solid/texture
+- [x] (Done 2026-12-29, `gfx/src/agx/colors.rs`, see AGX.md.) Define explicit color metadata, consistent linear-light solid/texture
   policy, precision, alpha representation and HDR/gamut capability reporting.
 - [ ] Separate software conformance/reference implementation from device API
   as complexity grows; preserve backward-compatible wrappers where useful.
