@@ -6103,7 +6103,7 @@ def own_keys(q, require):
     q.click(100, 300); q.run("wipe")
     k = q.mark(); keys("meta_l-f10", "left"); require(r"menu: Help", k, 15); keys("ret"); require(r"menu: chose Keyboard Shortcuts", k, 15)
     # The first of the apps that come with the system (a page is 22 lines on this screen).
-    keys("pgdn", *["down"] * 5, "ret"); time.sleep(0.6); q.shot("keys-waiting")
+    keys("pgdn", *["down"] * 9, "ret"); time.sleep(0.6); q.shot("keys-waiting")
     k = q.mark(); keys("meta_l-l"); require(r"keys: taken by lock", k, 15)
     k = q.mark(); keys("meta_l-e"); require(r"keys: others for files", k, 15); time.sleep(0.6); q.shot("keys-chosen"); keys("esc")
     q.run("read ~/.aura-prefs", r"out: [^\n]*keys Super\+E files")
