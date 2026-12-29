@@ -101,6 +101,8 @@ pub enum Shot { Screen, Area, Window }
 pub enum Way { Up, Down, Left, Right, Home, End, PageUp, PageDown }
 
 impl Key {
+    /// The key in a line of text: in one from the `right`, Left goes on and Right goes back.
+    pub fn read(self, right: bool) -> Key { match self { Key::Left if right => Key::Right, Key::Right if right => Key::Left, k => k } }
     /// The key when Shift is held with it: another for those that move and for Ctrl+C, any other as it is.
     pub fn with_shift(self, shift: bool) -> Key {
         if !shift { return self; }

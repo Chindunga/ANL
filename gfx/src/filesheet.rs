@@ -2,7 +2,7 @@
 //! something is to be deleted for good. The sheet only asks; `desktop::filework` does it.
 use crate::canvas::{Canvas, Color};
 use crate::desktop::{Key, Rect};
-use crate::text::{Face, Fonts};
+use crate::text::{caret_x, from_right, line_start, stretches, Face, Fonts};
 use crate::theme::*;
 use alloc::format;
 use alloc::string::String;
@@ -71,7 +71,7 @@ impl Sheet {
     }
     /// A key while the keyboard is on the name. False: it does nothing there.
     pub fn typed(&mut self, k: Key) -> bool {
-        let gone = core::mem::take(&mut self.marked);
+        let (gone, k) = (core::mem::take(&mut self.marked), k.read(from_right(&self.name)));
         if gone > 0 && matches!(k, Key::Char(_) | Key::Backspace | Key::Delete) {
             self.name.replace_range(..gone, "");
             self.caret = 0;
@@ -118,21 +118,16 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h
         let on = s.at == Stop::Name;
         cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, WHITE, 0.08);
         cv.stroke_rrect(r.x, r.y, r.w, r.h, 9.0, if on { 1.6 } else { 1.0 }, if on { accent } else { WHITE }, if on { 0.9 } else { 0.16 });
-        let room = r.w - 24.0;
-        // A long name is shown from where the caret still is in sight.
-        let mut from = 0;
-        while from < s.caret && f.measure(Face::Regular, T_BODY, &s.name[from..s.caret], 0.0) > room - 2.0 { from += s.name[from..].chars().next().map_or(1, char::len_utf8); }
-        let shown = f.fit(Face::Regular, T_BODY, &s.name[from..], room, "");
-        let x = r.x + 12.0;
-        if s.marked > from {
-            let wide = f.measure(Face::Regular, T_BODY, &s.name[from..s.marked], 0.0).min(room);
-            cv.fill_rrect(x - 2.0, r.y + 9.0, wide + 4.0, 20.0, 4.0, accent, if on { 0.45 } else { 0.2 });
-        }
-        f.draw(cv, Face::Regular, T_BODY, x, r.y + 23.5, &shown, ON_GLASS, 1.0, 0.0);
-        if on {
-            let cx = x + f.measure(Face::Regular, T_BODY, &s.name[from..s.caret], 0.0);
-            cv.fill_rect(cx as i32, r.y as i32 + 10, 2, 18, ON_GLASS, 0.95);
-        }
+        // Of a long name that part is shown where the caret is. (Names may be written from the right.)
+        let (right, was) = (from_right(&s.name), cv.clip());
+        let (cells, wide) = f.cells(Face::Regular, T_BODY, &s.name, right);
+        let at = caret_x(&cells, s.caret);
+        let x = r.x + 12.0 + line_start(wide, right, r.w - 26.0, Some(at));
+        cv.set_clip(Some((was.0.max(r.x as usize + 8), was.1, was.2.min((r.x + r.w) as usize - 8), was.3)));
+        for (a, b) in stretches(&cells, 0, s.marked) { cv.fill_rrect(x + a - 2.0, r.y + 9.0, b - a + 4.0, 20.0, 4.0, accent, if on { 0.45 } else { 0.2 }); }
+        f.draw_line(cv, Face::Regular, T_BODY, x, r.y + 23.5, &s.name, right, ON_GLASS);
+        if on { cv.fill_rect((x + at) as i32, r.y as i32 + 10, 2, 18, ON_GLASS, 0.95); }
+        cv.set_clip(Some(was));
     }
     if !s.msg.is_empty() {
         let t = f.fit(Face::Regular, T_SMALL, &told(&s.msg), p.w - 44.0, "\u{2026}");
@@ -200,5 +195,32 @@ mod tests {
         assert_eq!(at(&s, mid(field(w, h))), Some(Some(Stop::Name)));
         let p = panel_rect(w, h);
         assert!(g.x + g.w < p.x + p.w && c.x > p.x && field(w, h).y + 38.0 < c.y);
+    }
+
+    #[test]
+    fn a_name_from_the_right_is_edited_where_it_is_read() {
+        let mut s = Sheet::new(Ask::Rename, "/home/alice", "\u{5D0}\u{5D1}\u{5D2}.txt", false, "\u{5D0}\u{5D1}\u{5D2}.txt");
+        assert_eq!(s.caret, 6);
+        s.typed(Key::Right);
+        assert_eq!((s.caret, s.marked), (4, 0));
+        s.typed(Key::Left); s.typed(Key::Left);
+        assert_eq!(s.caret, 7);
+        // It is drawn at the right end of its field, with the caret in it, and nothing beside the field, however long it is.
+        let mut f = Fonts::new(include_bytes!("../../assets/fonts/Inter-Regular-sub.ttf"), include_bytes!("../../assets/fonts/Inter-SemiBold-sub.ttf"), include_bytes!("../../assets/fonts/JetBrainsMono-Regular-sub.ttf"));
+        f.add_fallback(crate::text::Script::Hebrew, include_bytes!("../../assets/fonts/NotoSansHebrew-sub.ttf"));
+        let (w, h) = (700usize, 400usize);
+        let r = field(w as f32, h as f32);
+        let lit = |s: &Sheet, f: &mut Fonts| -> (usize, usize) {
+            let mut cv = Canvas::new(w, h, 0);
+            panel(&mut cv, f, s, crate::rgb(80, 160, 240), w as f32, h as f32);
+            let bright = |x: usize| (r.y as usize + 12..r.y as usize + 27).any(|y| cv.px[y * w + x] & 0xFF > 0xC0 && cv.px[y * w + x] >> 8 & 0xFF > 0xC0);
+            let on: Vec<usize> = (r.x as usize + 4..(r.x + r.w) as usize - 4).filter(|&x| bright(x)).collect();
+            (on[0], on[on.len() - 1])
+        };
+        let (from, to) = lit(&s, &mut f);
+        assert!(to as f32 > r.x + r.w - 20.0 && from as f32 > r.x + r.w - 100.0, "{from} to {to} in {r:?}");
+        s.name = "\u{5D3}".repeat(120); s.caret = s.name.len();
+        let (from, to) = lit(&s, &mut f);
+        assert!(from as f32 >= r.x + 8.0 && to as f32 <= r.x + r.w - 8.0, "{from} to {to} in {r:?}");
     }
 }

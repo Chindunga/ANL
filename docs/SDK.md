@@ -328,9 +328,11 @@ The SDK has the words that most apps need (`appkit::words::COMMON`: File, Edit, 
 its own parts follow by themselves: the file dialog and the menu of a text. A language is named by its tag, `de` for every German or
 `pt-BR` for that one alone. The desktop has English, German, French, Arabic and Hebrew today.
 
-The language is the one the person has when the app starts. An app that runs keeps its own until it is started again. Arabic and Hebrew
-show in every program's window, also in files; typing them in a program's text works, but the caret does not stand exactly where the next
-letter goes. Windows are not mirrored.
+The language is the one the person has when the app starts. An app that runs keeps its own until it is started again.
+
+Arabic and Hebrew show in every program's window. In a text field or area each paragraph goes the way its first letter says: from the
+right it begins at the right edge, Left goes on in it and Right goes back, and what is selected is marked where it is read, in two
+places where the direction changes in between. An app has nothing to do for that. Windows are not mirrored.
 
 ## Compatibility
 

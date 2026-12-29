@@ -1,8 +1,9 @@
 //! The lines of a text area: where its text breaks, and which character is where. Plain arithmetic over the
 //! characters' widths, which [`Widths`] learns from the fonts when text is drawn, so that keys and clicks need no fonts.
+//! Arabic letters join and lines may go from right to left: where the characters of such a line are is in its [`Row`].
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use gfx::text::{Face, Fonts};
+use gfx::text::{rests, Cell, Face, Fonts};
 
 /// The width of each character seen, in pixels at one text size.
 pub(crate) struct Widths { ascii: [f32; 128], more: BTreeMap<char, f32>, size: f32 }
@@ -38,7 +39,7 @@ impl Widths {
         }
         for c in s.chars().filter(|c| *c as u32 >= 128) {
             if self.more.contains_key(&c) { continue; }
-            self.more.insert(c, fonts.measure(Face::Regular, size, c.encode_utf8(&mut one), 0.0));
+            self.more.insert(c, if rests(c) && gfx::text::complex(c) { 0.0 } else { fonts.measure(Face::Regular, size, c.encode_utf8(&mut one), 0.0) });
             new = true;
         }
         new
@@ -77,16 +78,74 @@ pub(crate) fn end_of(text: &str, lines: &[(usize, usize)], n: usize) -> usize {
     if lines.get(n + 1).is_some_and(|l| l.0 == e) { e - text[s..e].chars().next_back().map_or(0, char::len_utf8) } else { e }
 }
 
-/// The place in line `n` nearest to `x` pixels from its start.
-pub(crate) fn at_x(text: &str, lines: &[(usize, usize)], n: usize, x: f32, widths: &Widths) -> usize {
-    let (s, e) = (lines[n].0, end_of(text, lines, n));
-    let mut at = 0.0;
-    for (i, c) in text[s..e].char_indices() {
-        let w = widths.next(c, at);
-        if x < at + w * 0.5 { return s + i; }
-        at += w;
+/// Where the characters of one line are, from its left end: the places of a caret, what the pointer is on, and what a selection marks.
+pub(crate) struct Row {
+    /// In the order they are written.
+    cells: Vec<Cell>,
+    /// What stands between tabs (bytes), and where each begins.
+    pub parts: Vec<(usize, usize, f32)>,
+    pub width: f32,
+    /// Its paragraph is written from right to left.
+    pub right: bool,
+}
+
+impl Row {
+    /// By the widths alone, one after another. That is where they are in a line from the left without letters that join.
+    pub fn plain(line: &str, right: bool, widths: &Widths) -> Row {
+        let mut width = 0.0;
+        let mut cells: Vec<Cell> = line.char_indices().map(|(at, c)| { let x0 = width; width += widths.next(c, x0); Cell { at, end: at + c.len_utf8(), x0, x1: width, rtl: right } }).collect();
+        if right { for c in &mut cells { (c.x0, c.x1) = (width - c.x1, width - c.x0); } }
+        Row { cells, parts: Vec::new(), width, right }
     }
-    e
+
+    /// As the fonts draw it. Tabs go to their stops, from the side where the line begins.
+    pub fn drawn(line: &str, right: bool, widths: &Widths, fonts: &mut Fonts, size: f32) -> Row {
+        let mut row = Row { cells: Vec::with_capacity(line.len()), parts: Vec::new(), width: 0.0, right };
+        // Which cells and part belong together, and how far from the beginning of the line they are.
+        let mut pieces: Vec<(usize, Option<usize>, f32, f32)> = Vec::new();
+        let mut from = 0;
+        for (n, part) in line.split('\t').enumerate() {
+            if n > 0 {
+                let w = widths.next('\t', row.width);
+                row.cells.push(Cell { at: from - 1, end: from, x0: 0.0, x1: w, rtl: right });
+                pieces.push((row.cells.len(), None, row.width, w));
+                row.width += w;
+            }
+            let (cells, w) = fonts.cells(Face::Regular, size, part, right);
+            row.cells.extend(cells.into_iter().map(|c| Cell { at: from + c.at, end: from + c.end, ..c }));
+            row.parts.push((from, from + part.len(), 0.0));
+            pieces.push((row.cells.len(), Some(n), row.width, w));
+            row.width += w;
+            from += part.len() + 1;
+        }
+        let mut k = 0;
+        for (to, part, at, w) in pieces {
+            let x = if right { row.width - at - w } else { at };
+            for c in &mut row.cells[k..to] { c.x0 += x; c.x1 += x; }
+            if let Some(p) = part { row.parts[p].2 = x; }
+            k = to;
+        }
+        row
+    }
+
+    /// Where a caret at byte `at` stands.
+    pub fn x(&self, at: usize) -> f32 { gfx::text::caret_x(&self.cells, at) }
+
+    /// The character at `x`; None beside the line.
+    pub fn under(&self, x: f32) -> Option<(usize, usize)> { self.cell(x).map(|c| (c.at, c.end)) }
+    fn cell(&self, x: f32) -> Option<&Cell> { self.cells.iter().find(|c| (c.x0..c.x1).contains(&x)) }
+
+    /// The place of a caret nearest to `x`, not after `last`.
+    pub fn nearest(&self, x: f32, last: usize) -> usize {
+        let Some(c) = self.cell(x) else { return if (x < 0.0) != self.right || self.cells.is_empty() { 0 } else { last } };
+        if (x < (c.x0 + c.x1) * 0.5) != c.rtl { return c.at.min(last); }
+        // Past the signs that stand on it.
+        let next = self.cells.partition_point(|o| o.end <= c.end);
+        self.cells[next..].iter().take_while(|o| o.x0 == o.x1).last().map_or(c.end, |o| o.end).min(last)
+    }
+
+    /// What shows bytes `a` to `b` as selected.
+    pub fn marks(&self, a: usize, b: usize) -> Vec<(f32, f32)> { gfx::text::stretches(&self.cells, a, b) }
 }
 
 #[cfg(test)]
@@ -118,7 +177,9 @@ mod tests {
         assert_eq!(broken("a\tbc\td", 80.0), vec!["a\tbc\t", "d"]);
         assert_eq!(broken("a\tbcdef", 80.0), vec!["a\t", "bcdef"]);
         let l = lines("a\tb", 500.0, &w);
-        assert_eq!([0.0, 14.0, 24.0, 26.0, 44.0, 46.0].map(|x| at_x("a\tb", &l, 0, x, &w)), [0, 1, 1, 2, 2, 3]);
+        assert_eq!(l, [(0, 3)]);
+        let row = Row::plain("a\tb", false, &w);
+        assert_eq!([0.0, 14.0, 24.0, 26.0, 44.0, 46.0].map(|x| row.nearest(x, 3)), [0, 1, 1, 2, 2, 3]);
     }
 
     #[test]
@@ -128,10 +189,8 @@ mod tests {
         assert_eq!(l, vec![(0, 8), (8, 13), (14, 18)]);
         assert_eq!([0, 7, 8, 13, 14, 18].map(|a| line_of(&l, a)), [0, 0, 1, 1, 2, 2]);
         assert_eq!([0, 1, 2].map(|n| end_of(t, &l, n)), [7, 13, 18]);
-        assert_eq!(at_x(t, &l, 0, 24.0, &w), 2);
-        assert_eq!(at_x(t, &l, 0, 26.0, &w), 3);
-        assert_eq!(at_x(t, &l, 0, 500.0, &w), 7);
-        assert_eq!(at_x(t, &l, 1, -5.0, &w), 8);
+        let near = |n: usize, x: f32| l[n].0 + Row::plain(&t[l[n].0..l[n].1], false, &w).nearest(x, end_of(t, &l, n) - l[n].0);
+        assert_eq!([near(0, 24.0), near(0, 26.0), near(0, 500.0), near(1, -5.0)], [2, 3, 7, 8]);
     }
 
     #[test]

@@ -5,15 +5,18 @@
 //! moves the keyboard focus (Tab, Shift-Tab, a click), and draws only what changed: [`Ui::draw`] returns the
 //! rectangles it drew, ready for a surface submission. Everything here is plain computation: the
 //! clipboard, for example, is reached by the app through the [`Action::Copy`] and [`Action::Paste`] it gets.
-use crate::area::{self, Widths};
+use crate::area::{self, Row, Widths};
+use crate::edit::text_of;
 use crate::event::{Event, Key, Phase};
 use crate::menu::{Menu, Popup};
 use crate::scroll;
 use crate::theme::Theme;
+use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use gfx::canvas::Canvas;
-use gfx::text::{Face, Fonts};
+use gfx::text::{line_start, Face, Fonts};
 
 pub type WidgetId = u16;
 
@@ -129,6 +132,8 @@ pub struct Ui {
     pub(crate) w: i32,
     pub(crate) h: i32,
     pub(crate) widths: Widths,
+    /// Lines that are not simply one character after another, as they are drawn: of paragraphs from the left, and from the right.
+    rows: [BTreeMap<String, Rc<Row>>; 2],
     /// Where Up and Down in a text area keep to, in pixels from the start of a line.
     pub(crate) goal: Option<f32>,
     /// The other end of what is selected in the text control that has the keyboard, in characters; the caret is one end.
@@ -171,7 +176,7 @@ const AHEAD_MS: u64 = 1000;
 
 impl Ui {
     pub fn new(w: u32, h: u32, theme: Theme) -> Ui {
-        let mut u = Ui { lang: (gfx::intl::LOCALES[1], crate::words::Words::NONE), widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), secrets: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), ahead: (String::new(), 0), taken: (0, 0), drags: Default::default(), bar: false };
+        let mut u = Ui { lang: (gfx::intl::LOCALES[1], crate::words::Words::NONE), widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), rows: Default::default(), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), secrets: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), ahead: (String::new(), 0), taken: (0, 0), drags: Default::default(), bar: false };
         u.invalidate_all();
         u
     }
@@ -481,6 +486,24 @@ impl Ui {
         let Kind::TextArea { text, .. } = &self.widgets[i].kind else { return Vec::new() };
         area::lines(text, self.area_shape(i).0, &self.widths)
     }
+    /// Whether the paragraph of text control `i` that byte `at` is in is written from right to left. One without letters goes as the
+    /// person's language does; in a field, which may hold a number or a sum, from the left.
+    pub(crate) fn from_right(&self, i: usize, at: usize) -> bool {
+        let (Some((text, _)), field) = (text_of(&self.widgets[i].kind), matches!(self.widgets[i].kind, Kind::TextField { .. })) else { return false };
+        let from = text[..at].rfind('\n').map_or(0, |k| k + 1);
+        gfx::text::direction(text[from..].split('\n').next().unwrap_or("")).unwrap_or(!field && self.lang.0.rtl)
+    }
+    /// Where the characters of a line of text control `i` are, and where the line begins, from the left end of the room for text.
+    pub(crate) fn row(&self, i: usize, (a, b): (usize, usize)) -> (Rc<Row>, f32) {
+        let Some((text, caret)) = text_of(&self.widgets[i].kind) else { return (Rc::new(Row::plain("", false, &self.widths)), 0.0) };
+        let right = self.from_right(i, a);
+        let row = self.rows[right as usize].get(&text[a..b]).cloned().unwrap_or_else(|| Rc::new(Row::plain(&text[a..b], right, &self.widths)));
+        let x = match self.widgets[i].kind {
+            Kind::TextField { .. } => line_start(row.width, right, self.widgets[i].rect.w as f32 - 2.0 * FIELD_PAD, Some(row.x(byte_at(text, caret)))),
+            _ => line_start(row.width, right, self.area_shape(i).0, None),
+        };
+        (row, x)
+    }
     /// How many lines or rows a control that scrolls has, how many it shows, and the first of those.
     pub(crate) fn extent(&self, i: usize) -> Option<(usize, usize, usize)> {
         let w = &self.widgets[i];
@@ -608,16 +631,43 @@ impl Ui {
             }
         }
         if new { for i in 0..self.widgets.len() { self.reveal(i); } }
+        // The lines that show, and a page before and after them.
+        let mut old = core::mem::take(&mut self.rows);
+        if new { old = Default::default(); }
+        for i in 0..self.widgets.len() {
+            let Some((text, _)) = text_of(&self.widgets[i].kind) else { continue };
+            if !self.lang.0.rtl && !text.chars().any(gfx::text::complex) { continue; }
+            let (top, rows) = match self.widgets[i].kind { Kind::TextArea { top, .. } => (top, self.area_shape(i).1), _ => (0, 1) };
+            for (a, b) in self.text_lines(i).into_iter().skip(top.saturating_sub(rows)).take(3 * rows) {
+                let (line, right) = (&text[a..b], self.from_right(i, a));
+                if !right && !line.chars().any(gfx::text::complex) || self.rows[right as usize].contains_key(line) { continue; }
+                let row = old[right as usize].remove(line).unwrap_or_else(|| Rc::new(Row::drawn(line, right, &self.widths, fonts, size)));
+                self.rows[right as usize].insert(String::from(line), row);
+            }
+        }
     }
 
-    /// How far `s` reaches from the start of its line: measured as it is drawn, with its tabs at their stops.
-    fn span(&self, fonts: &mut Fonts, size: f32, s: &str) -> f32 {
-        let mut x = 0.0;
-        for (n, part) in s.split('\t').enumerate() {
-            if n > 0 { x += self.widths.next('\t', x); }
-            x += fonts.measure(Face::Regular, size, part, 0.0);
+    /// Draws a line of text control `i` at `left`, `base`, with what is marked under it: bytes `sel` of the line, and past its end if
+    /// the selection goes on. Returns where the line begins.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_row(&self, i: usize, (a, b): (usize, usize), cv: &mut Canvas, fonts: &mut Fonts, left: f32, base: f32, (y, h): (i32, i32), fg: gfx::Color) {
+        let (size, pal) = (self.theme.px(TEXT), self.theme.palette());
+        let Some((text, _)) = text_of(&self.widgets[i].kind) else { return };
+        let (row, x) = self.row(i, (a, b));
+        let left = left + x;
+        if let Some((from, to)) = self.selected_bytes(i).filter(|s| s.0 <= b && s.1 > a) {
+            let mut marks = row.marks(from.max(a) - a, to.min(b) - a);
+            // A line that ends within it is marked a little past its end, so that empty ones show too.
+            if to > b {
+                let end = if row.right { (-size * 0.4, 0.0) } else { (row.width, row.width + size * 0.4) };
+                match marks.iter_mut().find(|m| if row.right { m.0 <= 0.1 } else { m.1 >= row.width - 0.1 }) { Some(m) => *m = (m.0.min(end.0), m.1.max(end.1)), None => marks.push(end) }
+            }
+            for (x0, x1) in marks { cv.fill_rect((left + x0) as i32, y, (left + x1) as i32 - (left + x0) as i32, h, pal.accent, MARK); }
         }
-        x
+        // (A line that is one character after another has no parts kept.)
+        let line = &text[a..b];
+        let fresh; let row = if row.parts.is_empty() { fresh = Row::drawn(line, row.right, &self.widths, fonts, size); &fresh } else { &*row };
+        for &(p, q, x) in &row.parts { fonts.draw_line(cv, Face::Regular, size, left + x, base, &line[p..q], row.right, fg); }
     }
 
     fn draw_widget(&self, i: usize, cv: &mut Canvas, fonts: &mut Fonts) {
@@ -663,22 +713,15 @@ impl Ui {
                 let inner = (w.rect.x + 4).max(cx0 as i32) as usize;
                 let inner_r = ((w.rect.x + w.rect.w - 4) as usize).min(cx1);
                 cv.set_clip(Some((inner, cy0, inner_r.max(inner), cy1)));
+                let tall = ((y + 5.0) as i32, (hh - 10.0) as i32);
                 // The text scrolls so that the caret stays in view.
-                let at = fonts.measure(Face::Regular, size, &text[..byte_at(text, *caret)], 0.0);
-                let shift = field_shift(at, ww);
-                if let Some((a, b)) = self.selected_bytes(i) {
-                    let (a, b) = (fonts.measure(Face::Regular, size, &text[..a], 0.0), fonts.measure(Face::Regular, size, &text[..b], 0.0));
-                    let left = x + FIELD_PAD - shift;
-                    cv.fill_rect((left + a) as i32, (y + 5.0) as i32, (left + b) as i32 - (left + a) as i32, (hh - 10.0) as i32, pal.accent, MARK);
-                }
-                if text.is_empty() && !focused { fonts.draw(cv, Face::Regular, size, x + FIELD_PAD, mid, &w.text, pal.dim, 1.0, 0.0); }
-                else { fonts.draw(cv, Face::Regular, size, x + FIELD_PAD - shift, mid, text, fg, 1.0, 0.0); }
-                if focused { cv.fill_rect((x + FIELD_PAD + at - shift) as i32, (y + 5.0) as i32, 2, (hh - 10.0) as i32, pal.accent, 1.0); }
+                let (row, from) = self.row(i, (0, text.len()));
+                let left = x + FIELD_PAD + from;
+                if text.is_empty() && !focused { hint(cv, fonts, size, (x + FIELD_PAD, x + ww - FIELD_PAD), mid, &w.text, pal.dim); }
+                else { self.draw_row(i, (0, text.len()), cv, fonts, x + FIELD_PAD, mid, tall, fg); }
+                if focused { cv.fill_rect((left + row.x(byte_at(text, *caret))) as i32, tall.0, 2, tall.1, pal.accent, 1.0); }
                 // Where what is dragged over it would go.
-                if let Some(m) = self.mark_in(i) {
-                    let m = fonts.measure(Face::Regular, size, &text[..crate::drag::within(text, m)], 0.0);
-                    cv.fill_rect((x + FIELD_PAD + m - shift) as i32, (y + 5.0) as i32, 2, (hh - 10.0) as i32, fg, 1.0);
-                }
+                if let Some(m) = self.mark_in(i) { cv.fill_rect((left + row.x(crate::drag::within(text, m))) as i32, tall.0, 2, tall.1, fg, 1.0); }
                 cv.set_clip(Some((cx0, cy0, cx1, cy1)));
             }
             Kind::List { items, selected, top } => {
@@ -705,35 +748,17 @@ impl Ui {
                 let clip = narrow(cv, w.rect.x + 4, w.rect.x + w.rect.w - scroll::BAR_W);
                 let base = |k: usize| y + (AREA_TOP + (k - top) as i32 * line_h) as f32 + line_h as f32 * 0.5 + size * 0.36;
                 let left = x + AREA_PAD as f32;
-                if text.is_empty() && !focused { fonts.draw(cv, Face::Regular, size, left, base(*top), &w.text, pal.dim, 1.0, 0.0); }
-                let sel = self.selected_bytes(i);
-                for (k, l) in ls.iter().enumerate().skip(*top).take(rows) {
-                    if let Some((a, b)) = sel.filter(|s| s.0 <= l.1 && s.1 > l.0) {
-                        let x0 = left + self.span(fonts, size, &text[l.0..a.max(l.0)]);
-                        // A line that ends within it is marked a little past its end, so that empty ones show too.
-                        let x1 = left + self.span(fonts, size, &text[l.0..b.min(l.1)]) + if b > l.1 { size * 0.4 } else { 0.0 };
-                        cv.fill_rect(x0 as i32, w.rect.y + AREA_TOP + (k - top) as i32 * line_h, x1 as i32 - x0 as i32, line_h, pal.accent, MARK);
-                    }
-                    let mut at = 0;
-                    for part in text[l.0..l.1].split('\t') {
-                        let x = left + self.span(fonts, size, &text[l.0..l.0 + at]);
-                        fonts.draw(cv, Face::Regular, size, x, base(k), part, fg, 1.0, 0.0);
-                        at += part.len() + 1;
-                    }
-                }
-                let at = byte_at(text, *caret);
-                let l = area::line_of(&ls, at);
-                if focused && *editable && (*top..*top + rows).contains(&l) {
-                    let cx = left + self.span(fonts, size, &text[ls[l].0..at]);
-                    cv.fill_rect(cx as i32, w.rect.y + AREA_TOP + (l - top) as i32 * line_h + 1, 2, line_h - 2, pal.accent, 1.0);
-                }
-                if let Some(m) = self.mark_in(i).map(|m| crate::drag::within(text, m)) {
-                    let l = area::line_of(&ls, m);
-                    if (*top..*top + rows).contains(&l) {
-                        let cx = left + self.span(fonts, size, &text[ls[l].0..m]);
-                        cv.fill_rect(cx as i32, w.rect.y + AREA_TOP + (l - top) as i32 * line_h + 1, 2, line_h - 2, fg, 1.0);
-                    }
-                }
+                if text.is_empty() && !focused { hint(cv, fonts, size, (left, left + max), base(*top), &w.text, pal.dim); }
+                let place = |k: usize| w.rect.y + AREA_TOP + (k - top) as i32 * line_h;
+                for (k, l) in ls.iter().enumerate().skip(*top).take(rows) { self.draw_row(i, *l, cv, fonts, left, base(k), (place(k), line_h), fg); }
+                let mut bar = |at: usize, c: gfx::Color| {
+                    let l = area::line_of(&ls, at);
+                    if !(*top..*top + rows).contains(&l) { return; }
+                    let (row, from) = self.row(i, ls[l]);
+                    cv.fill_rect((left + from + row.x(at - ls[l].0)) as i32, place(l) + 1, 2, line_h - 2, c, 1.0);
+                };
+                if focused && *editable { bar(byte_at(text, *caret), pal.accent); }
+                if let Some(m) = self.mark_in(i) { bar(crate::drag::within(text, m), fg); }
                 cv.set_clip(Some(clip));
                 self.draw_bar(i, cv);
             }
@@ -771,8 +796,10 @@ const LINE: f32 = 20.0;
 pub(crate) const AREA_PAD: i32 = 8;
 pub(crate) const AREA_TOP: i32 = 6;
 
-/// How far a text field's text moves left so that a caret `at` pixels into it shows.
-pub(crate) fn field_shift(at: f32, w: f32) -> f32 { (at - (w - 2.0 * FIELD_PAD)).max(0.0) }
+/// What stands in an empty text control, on the side where its own language begins.
+fn hint(cv: &mut Canvas, fonts: &mut Fonts, size: f32, (left, right): (f32, f32), base: f32, s: &str, c: gfx::Color) {
+    if gfx::text::from_right(s) { fonts.draw_right(cv, Face::Regular, size, right, base, s, c, 1.0); } else { fonts.draw(cv, Face::Regular, size, left, base, s, c, 1.0, 0.0); }
+}
 
 /// Draws only between `x0` and `x1` from here on; returns what was drawn to before.
 fn narrow(cv: &mut Canvas, x0: i32, x1: i32) -> (usize, usize, usize, usize) {
@@ -807,6 +834,106 @@ pub(crate) mod tests {
         let mut a = u.event(&Event::Pointer(Pointer { x, y, phase: Phase::Down, buttons: 1 }));
         a.extend(u.event(&Event::Pointer(Pointer { x, y, phase: Phase::Up, buttons: 0 })));
         a
+    }
+
+    /// Hebrew and Arabic besides Latin.
+    fn all_fonts() -> Fonts {
+        use gfx::text::Script;
+        let mut f = fonts();
+        f.add_fallback(Script::Arabic, include_bytes!("../../assets/fonts/NotoSansArabic-sub.ttf"));
+        f.add_fallback(Script::Hebrew, include_bytes!("../../assets/fonts/NotoSansHebrew-sub.ttf"));
+        f
+    }
+    const LETTERS: &str = "\u{5D0}\u{5D1}\u{5D2}\u{5D3} \u{5D4}\u{5D5}";
+    const JOINED: &str = "\u{628}\u{64E}\u{62A}\u{62B} \u{644}\u{627} 12 ok (\u{633})";
+
+    #[test]
+    fn text_from_the_right() {
+        let mut f = all_fonts();
+        let (mut cv, all) = (Canvas::new(400, 160, 0), alloc::format!("{LETTERS}\nLatin \u{5D0}\u{5D1} words\n{JOINED}\n"));
+        let mut u = Ui::new(400, 160, Theme::default());
+        u.text_area(1, Rect::new(10, 10, 380, 140), "");
+        u.set_text(1, &all);
+        u.focus(Some(1));
+        u.draw(&mut cv, &mut f, 8);
+        let at = |u: &Ui| u.caret_rect(0).unwrap();
+        let key = |u: &mut Ui, k: Key| { u.event(&Event::Key(k)); };
+        let (left, right) = (10 + AREA_PAD, 10 + AREA_PAD + u.area_shape(0).0 as i32);
+        // The first line begins at the right edge, and Left goes on in it, letter for letter.
+        u.select_text(1, 0, 0);
+        assert!((at(&u).x - right).abs() <= 1, "{:?}", at(&u));
+        let mut x = at(&u).x;
+        for _ in 0..LETTERS.chars().count() { key(&mut u, Key::Left); assert!(at(&u).x < x, "{} after {x}", at(&u).x); x = at(&u).x; }
+        assert!(at(&u).y == u.widget(1).unwrap().rect.y + AREA_TOP && x > right - 120);
+        key(&mut u, Key::Right); assert!(at(&u).x > x);
+        key(&mut u, Key::Home); assert!((at(&u).x - right).abs() <= 1);
+        // The next one, which begins with a Latin word, is on the left, and Right goes on; a line down from the right edge is its end.
+        key(&mut u, Key::Down); key(&mut u, Key::Home);
+        assert_eq!(at(&u).x, left);
+        key(&mut u, Key::Right); assert!(at(&u).x > left);
+        // Every place of a caret is found again by a press there, in text of either direction and with letters that join.
+        let n = all.chars().count();
+        for k in 0..n {
+            u.select_text(1, k, k);
+            let r = at(&u);
+            click(&mut u, r.x, r.y + 5);
+            assert!((at(&u).x - r.x).abs() <= 1 && at(&u).y == r.y || all.chars().nth(k).is_some_and(gfx::text::rests), "place {k}: {r:?}, then {:?}", at(&u));
+        }
+        // The vowel sign belongs to its letter: one press of a key goes past both, and Backspace takes the sign alone.
+        let start = LETTERS.chars().count() + 1 + "Latin ab words".chars().count() + 1;
+        u.select_text(1, start, start);
+        key(&mut u, Key::Left); key(&mut u, Key::Backspace);
+        assert!(u.text(1).contains("\n\u{628}\u{62A}\u{62B}"), "{:?}", u.text(1));
+        // Two presses take a word that is read from the right.
+        u.select_text(1, 0, 0);
+        u.draw(&mut cv, &mut f, 8);
+        u.time(1000); click(&mut u, right - 6, 20); u.time(1100); click(&mut u, right - 6, 20);
+        assert_eq!(u.selected_text(1), "\u{5D0}\u{5D1}\u{5D2}\u{5D3}");
+        // An empty paragraph goes as the person's language does.
+        let end = u.text(1).chars().count();
+        u.select_text(1, end, end);
+        assert_eq!(at(&u).x, left);
+        u.set_language(&gfx::intl::find("ar").unwrap(), crate::words::Words::NONE);
+        assert!((at(&u).x - right).abs() <= 1);
+    }
+
+    #[test]
+    fn a_field_from_the_right_keeps_its_caret_in_view() {
+        let (mut f, mut cv) = (all_fonts(), Canvas::new(120, 40, 0));
+        let mut u = Ui::new(120, 40, Theme::default());
+        u.text_field(1, Rect::new(5, 5, 110, 28), "\u{5D0}");
+        u.focus(Some(1));
+        for k in 0..40 {
+            u.event(&Event::Key(Key::Char(if k % 5 == 4 { ' ' } else { '\u{5D3}' })));
+            u.draw(&mut cv, &mut f, 8);
+            let r = u.caret_rect(0).unwrap();
+            assert!((13..=107).contains(&r.x), "{k}: {r:?}");
+        }
+        assert_eq!(u.caret_rect(0).unwrap().x, 13);
+        u.event(&Event::Key(Key::Home));
+        assert_eq!(u.caret_rect(0).unwrap().x, 107);
+        // A sum has no letters and is read from the left, also where the language is not.
+        u.set_language(&gfx::intl::find("he").unwrap(), crate::words::Words::NONE);
+        u.set_text(1, "3+4");
+        u.event(&Event::Key(Key::Home));
+        assert_eq!(u.caret_rect(0).unwrap().x, 13);
+    }
+
+    #[test]
+    fn what_is_selected_is_marked_where_it_is_read() {
+        let mut f = all_fonts();
+        let u = ui();
+        let line = "ab \u{5D0}\u{5D1}\u{5D2}\tcd";
+        let row = Row::drawn(line, false, &u.widths, &mut f, 20.0);
+        // From the b to the first of the Hebrew letters, which is the last of them from the left: two stretches.
+        let m = row.marks(1, 5);
+        assert!(m.len() == 2 && m[0].0 == row.x(1) && m[1].1 > m[0].1 && m[1].0 > m[0].1, "{m:?}");
+        assert_eq!(row.marks(0, line.len()), [(0.0, row.width)]);
+        assert!(row.marks(4, 4).is_empty());
+        // The same line of a paragraph from the right begins at its right end, with the tab in its place.
+        let turned = Row::drawn(line, true, &u.widths, &mut f, 20.0);
+        assert!((turned.width - row.width).abs() < 0.01 && turned.marks(0, 2)[0].1 == turned.width && turned.marks(10, 12)[0].0 == 0.0, "{:?}", turned.marks(10, 12));
+        assert!((turned.marks(9, 10)[0].1 - turned.marks(9, 10)[0].0 - (row.marks(9, 10)[0].1 - row.marks(9, 10)[0].0)).abs() < 0.01);
     }
 
     #[test]

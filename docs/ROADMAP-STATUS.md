@@ -1223,7 +1223,8 @@ Status of each work item:
 - **Memory (2026-12-29, SDK 1.18, ABI 1.41):** as much as the computer has for one program (`memory_limit`), 16 MiB at most before.
 - **The file that shows (2026-12-29, SDK 1.19, ABI 1.42):** `cx.set_document`, so that a window can be opened again with it.
 - **The person's language (2026-12-29, SDK 1.20, ABI 1.43):** `Ui::tr`, `tf`, `menu` and `language`, with an app's own tables; the SDK's
-  words, the system apps and those in `apps/` in German, French, Arabic and Hebrew; Arabic and Hebrew letters in programs' windows.
+  words, the system apps and those in `apps/` in German, French, Arabic and Hebrew; Arabic and Hebrew letters in programs' windows,
+  with the caret, clicks and selection where the text is read (`text_from_the_right`).
 - **Clipboard:** `copy` and `paste`.
 - **Appearance:** dark, accent, animations and scale, followed on every focus gain.
 - **Screen reader (2026-12-25, SDK 1.3, ABI 1.30):** the runner describes the controls to the desktop, whose tree has them

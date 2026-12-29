@@ -62,6 +62,35 @@ pub struct Fonts {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placed { pub key: (u8, u32, u32), pub x: f32, pub y: f32 }
 
+/// Where one character of a line stands, as the line is drawn: `x0` to `x1` from the line's start. In a right-to-left part it is read
+/// from `x1` to `x0`. What has no width of its own (a vowel sign, a mark of direction) has none here either.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cell { pub at: usize, pub end: usize, pub x0: f32, pub x1: f32, pub rtl: bool }
+
+/// Where a caret at byte `at` of a line stands: after the character before it, as that is read.
+pub fn caret_x(cells: &[Cell], at: usize) -> f32 {
+    match cells.partition_point(|c| c.end <= at) {
+        0 => cells.first().map_or(0.0, |c| if c.rtl { c.x1 } else { c.x0 }),
+        n => { let c = &cells[n - 1]; if c.rtl { c.x0 } else { c.x1 } }
+    }
+}
+
+/// What shows bytes `a` to `b` of a line as selected: one stretch, or several where the direction changes.
+pub fn stretches(cells: &[Cell], a: usize, b: usize) -> Vec<(f32, f32)> {
+    let mut v: Vec<(f32, f32)> = cells.iter().filter(|c| c.at >= a && c.end <= b && c.x1 > c.x0).map(|c| (c.x0, c.x1)).collect();
+    v.sort_by(|p, q| p.0.total_cmp(&q.0));
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    for (x0, x1) in v { match out.last_mut() { Some(l) if x0 - l.1 < 0.1 => l.1 = l.1.max(x1), _ => out.push((x0, x1)) } }
+    out
+}
+
+/// Where a line `width` wide begins in the `room` there is for it: one from the right ends at the right edge. With a `caret`, at that
+/// place in it, the line moves so that the caret shows.
+pub fn line_start(width: f32, right: bool, room: f32, caret: Option<f32>) -> f32 {
+    let x = if right { room - width } else { 0.0 };
+    match caret { Some(c) if x + c < 0.0 => -c, Some(c) if x + c > room => room - c, _ => x }
+}
+
 /// Glyphs kept drawn. Text that programs and files bring could name every character there is, in every size used.
 pub const GLYPHS: usize = 4096;
 
@@ -89,12 +118,36 @@ pub fn plain(s: &str, max: usize) -> String {
 fn turns(ch: char) -> bool { matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') }
 
 /// True for characters that make a line need the full layout: right-to-left scripts and the bidi controls.
-fn complex(ch: char) -> bool {
+pub fn complex(ch: char) -> bool {
     matches!(ch as u32, 0x0590..=0x08FF | 0x200E..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)
 }
 
 /// Whether a line is written from right to left: its first letter says so.
-pub fn from_right(s: &str) -> bool { s.chars().find(|c| c.is_alphabetic() || matches!(c, '\u{200E}' | '\u{200F}')).is_some_and(|c| c != '\u{200E}' && complex(c)) }
+pub fn from_right(s: &str) -> bool { direction(s) == Some(true) }
+/// The same; None for a line without letters.
+pub fn direction(s: &str) -> Option<bool> { s.chars().find(|c| c.is_alphabetic() || matches!(c, '\u{200E}' | '\u{200F}')).map(|c| c != '\u{200E}' && complex(c)) }
+/// A sign that stands on the letter before it, such as a vowel sign or an accent that is a character of its own.
+pub fn rests(c: char) -> bool { c as u32 >= 0x300 && unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::NSM }
+
+/// The place of each character of `text` (which starts at byte `from` of its line) out of those of the groups that were drawn as one:
+/// the letters of a group share its width, and a sign above or below a letter stands where that letter ends.
+fn split(text: &str, from: usize, mut groups: Vec<(usize, f32, f32)>, rtl: bool, out: &mut Vec<Cell>) {
+    groups.sort_by_key(|g| g.0);
+    for (k, &(start, x0, x1)) in groups.iter().enumerate() {
+        let Some(part) = text.get(start..groups.get(k + 1).map_or(text.len(), |g| g.0)) else { continue };
+        let letter = |c: char| !rests(c) && !hidden(c);
+        let n = part.chars().filter(|&c| letter(c)).count();
+        // (Signs with no letter share it among them.)
+        let (n, all) = if n == 0 { (part.chars().count(), true) } else { (n, false) };
+        let (wide, mut gone) = ((x1 - x0) / n.max(1) as f32, 0.0);
+        for (i, c) in part.char_indices() {
+            let next = if all || letter(c) { gone + wide } else { gone };
+            let (a, b) = if rtl { (x1 - next, x1 - gone) } else { (x0 + gone, x0 + next) };
+            out.push(Cell { at: from + start + i, end: from + start + i + c.len_utf8(), x0: a, x1: b, rtl });
+            gone = next;
+        }
+    }
+}
 
 /// May the second font of a face have it (`scripts/gen-fonts.py`)?
 fn wide(ch: char) -> bool { matches!(ch as u32, 0x100..=0x58F | 0x1E00..=0x1EFF | 0x2000..=0x25FF) }
@@ -192,22 +245,37 @@ impl Fonts {
     }
 
     /// Lays out one line: glyphs in display order with their positions, and the advance.
-    pub fn layout(&mut self, f: Face, size: f32, s: &str, tracking: f32) -> (Vec<Placed>, f32) {
+    pub fn layout(&mut self, f: Face, size: f32, s: &str, tracking: f32) -> (Vec<Placed>, f32) { self.set(f, size, s, tracking, None, None) }
+
+    /// Where each character of a line stands, in the order they are written, and how wide the line is. `right` says that the paragraph
+    /// it belongs to is written from right to left ([`from_right`]); its first letter need not be such a one.
+    pub fn cells(&mut self, f: Face, size: f32, s: &str, right: bool) -> (Vec<Cell>, f32) {
+        let mut v = Vec::with_capacity(s.len());
+        let w = self.set(f, size, s, 0.0, Some(right), Some(&mut v)).1;
+        v.sort_by_key(|c| c.at);
+        (v, w)
+    }
+
+    /// [`Fonts::layout`], for a line of a paragraph in the direction `right` says, if it is known, and with a note of where what stands.
+    fn set(&mut self, f: Face, size: f32, s: &str, tracking: f32, right: Option<bool>, mut cells: Option<&mut Vec<Cell>>) -> (Vec<Placed>, f32) {
         self.room();
         let s: Cow<str> = if s.contains(turns) { s.replace(turns, "\u{fffd}").into() } else { s.into() };
         let s = &*s;
         let size = self.sz(size);
         let mut out = Vec::new();
         let mut pen = 0.0f32;
-        if self.simple(f, s) {
-            for ch in s.chars() {
+        // (In a right-to-left paragraph the full stop after a Latin sentence is on the left, too.)
+        if right != Some(true) && self.simple(f, s) {
+            for (at, ch) in s.char_indices() {
                 let k = self.ensure_char(f, ch, size);
                 out.push(Placed { key: k, x: pen, y: 0.0 });
+                let x0 = pen;
                 pen += self.cache[&k].0.advance_width + tracking;
+                if let Some(v) = &mut cells { v.push(Cell { at, end: at + ch.len_utf8(), x0, x1: pen, rtl: false }); }
             }
             return (out, pen);
         }
-        let info = unicode_bidi::BidiInfo::new(s, None);
+        let info = unicode_bidi::BidiInfo::new(s, right.map(|r| if r { unicode_bidi::Level::rtl() } else { unicode_bidi::Level::ltr() }));
         for para in &info.paragraphs {
             let line = para.range.clone();
             let (levels, runs) = info.visual_runs(para, line);
@@ -225,15 +293,20 @@ impl Fonts {
                 }
                 if rtl { segs.reverse(); }
                 for (font, r) in segs {
-                    let text = &s[r];
+                    let (text, from) = (&s[r.clone()], r.start);
                     match font {
                         None => {
-                            let chars: Vec<char> = if rtl { text.chars().rev().map(mirror).collect() } else { text.chars().collect() };
-                            // (Marks of direction and joiners the fallback fonts do not know have done their work.)
-                            for ch in chars.into_iter().filter(|&c| c.is_control() || !hidden(c)) {
-                                let k = self.ensure_char(f, ch, size);
-                                out.push(Placed { key: k, x: pen, y: 0.0 });
-                                pen += self.cache[&k].0.advance_width + tracking;
+                            let mut chars: Vec<(usize, char)> = text.char_indices().collect();
+                            if rtl { chars.reverse(); }
+                            for (at, ch) in chars {
+                                let (at, end, x0) = (from + at, from + at + ch.len_utf8(), pen);
+                                // (Marks of direction and joiners the fallback fonts do not know have done their work.)
+                                if ch.is_control() || !hidden(ch) {
+                                    let k = self.ensure_char(f, if rtl { mirror(ch) } else { ch }, size);
+                                    out.push(Placed { key: k, x: pen, y: 0.0 });
+                                    pen += self.cache[&k].0.advance_width + tracking;
+                                }
+                                if let Some(v) = &mut cells { v.push(Cell { at, end, x0, x1: pen, rtl }); }
                             }
                         }
                         Some(fb) => {
@@ -245,13 +318,18 @@ impl Fonts {
                             buf.guess_segment_properties();
                             let shaped = rustybuzz::shape(&face, &[], buf);
                             // rustybuzz gives right-to-left runs in display order already.
-                            let glyphs: Vec<(u16, i32, i32, i32)> = shaped.glyph_infos().iter().zip(shaped.glyph_positions())
-                                .map(|(g, p)| (g.glyph_id as u16, p.x_advance, p.x_offset, p.y_offset)).collect();
-                            for (gid, adv, xo, yo) in glyphs {
+                            let glyphs: Vec<(u16, i32, i32, i32, usize)> = shaped.glyph_infos().iter().zip(shaped.glyph_positions())
+                                .map(|(g, p)| (g.glyph_id as u16, p.x_advance, p.x_offset, p.y_offset, g.cluster as usize)).collect();
+                            // Letters that are drawn as one, and what stands above and below them: where each such group is.
+                            let mut groups: Vec<(usize, f32, f32)> = Vec::new();
+                            for (gid, adv, xo, yo, group) in glyphs {
                                 let k = self.ensure_glyph(fb, gid, size);
                                 out.push(Placed { key: k, x: pen + xo as f32 * per_unit, y: yo as f32 * per_unit });
+                                let x0 = pen;
                                 pen += adv as f32 * per_unit + if adv != 0 { tracking } else { 0.0 };
+                                match groups.last_mut() { Some(g) if g.0 == group => g.2 = pen, _ => groups.push((group, x0, pen)) }
                             }
+                            if let Some(v) = &mut cells { split(text, from, groups, rtl, v); }
                         }
                     }
                 }
@@ -357,6 +435,12 @@ impl Fonts {
         let (glyphs, adv) = self.layout(f, size, s, tracking);
         for g in glyphs { self.blit(cv, g.key, x + g.x, baseline - g.y, c, a); }
         adv
+    }
+
+    /// [`Fonts::draw`] for a line of a paragraph whose direction is known: what [`Fonts::cells`] says is where it is.
+    pub fn draw_line(&mut self, cv: &mut Canvas, f: Face, size: f32, x: f32, baseline: f32, s: &str, right: bool, c: Color) {
+        let (glyphs, _) = self.set(f, size, s, 0.0, Some(right), None);
+        for g in glyphs { self.blit(cv, g.key, x + g.x, baseline - g.y, c, 1.0); }
     }
 
     pub fn draw_centered(&mut self, cv: &mut Canvas, f: Face, size: f32, cx: f32, baseline: f32,
@@ -536,6 +620,34 @@ mod tests {
         assert_eq!(g[0].key.1, '4' as u32, "the number is at the left end of a right-to-left line");
     }
 
+    #[test] fn each_character_has_its_place() {
+        let mut f = fonts();
+        let at = |f: &mut Fonts, s: &str, right: bool| { let (v, w) = f.cells(Face::Regular, 20.0, s, right); assert_eq!(v.iter().map(|c| (c.at, c.end)).collect::<Vec<_>>(), s.char_indices().map(|(i, c)| (i, i + c.len_utf8())).collect::<Vec<_>>(), "{s}"); (v, w) };
+        // From the left: one after the other.
+        let (v, w) = at(&mut f, "abc", false);
+        assert!(v[0].x0 == 0.0 && v[0].x1 == v[1].x0 && v[2].x1 == w && !v[1].rtl);
+        // From the right: the first letter ends the line on the right, the last begins it.
+        let (v, w) = at(&mut f, "\u{5D0}\u{5D1}\u{5D2}", true);
+        assert!((v[0].x1 - w).abs() < 0.01 && v[2].x0.abs() < 0.01 && v[0].x0 == v[1].x1 && v.iter().all(|c| c.rtl), "{v:?}");
+        // A Latin word in a line from the right is read from the left; the stop after it is on its left.
+        let (v, w) = at(&mut f, "\u{5D0} ab.", true);
+        assert!(v[2].x0 < v[3].x0 && v[3].x1 < v[1].x1 && v[4].x0 == 0.0 && (v[0].x1 - w).abs() < 0.01, "{v:?}");
+        // The same line where the paragraph is from the left: the letter comes first.
+        let (v, _) = at(&mut f, "\u{5D0} ab.", false);
+        assert!(v[0].x0 == 0.0 && v[0].rtl && v[4].x0 > v[3].x0, "{v:?}");
+        // A line of a right-to-left paragraph that has only Latin words in it.
+        let (v, _) = at(&mut f, "ab.", true);
+        assert!(v[2].x0 == 0.0 && v[0].x0 == v[2].x1 && v[0].x0 < v[1].x0, "{v:?}");
+        // Two letters drawn as one have half of it each.
+        let mut v = Vec::new();
+        split("\u{644}\u{64E}\u{627}\u{628}", 5, alloc::vec![(6, 0.0, 9.0), (0, 9.0, 19.0)], true, &mut v);
+        assert_eq!(v.iter().map(|c| (c.at, c.end, c.x0, c.x1)).collect::<Vec<_>>(), [(5, 7, 14.0, 19.0), (7, 9, 14.0, 14.0), (9, 11, 9.0, 14.0), (11, 13, 0.0, 9.0)]);
+        // A vowel sign has no width, and stands where its letter ends.
+        let (v, _) = at(&mut f, "\u{628}\u{64E}\u{628}", true);
+        assert!(v[1].x0 == v[1].x1 && v[1].x0 == v[0].x0 && v[2].x1 == v[0].x0, "{v:?}");
+        assert_eq!(f.cells(Face::Regular, 20.0, "", true), (Vec::new(), 0.0));
+    }
+
     #[test] fn brackets_mirror_in_right_to_left_runs() {
         let mut f = fonts();
         let (g, _) = f.layout(Face::Regular, 13.0, "שלום (א)", 0.0);
@@ -569,6 +681,13 @@ mod tests {
             x = x.wrapping_mul(1103515245).wrapping_add(12345);
             let (_, w) = f.layout(Face::Regular, 13.0, &s, 0.0);
             assert!(w.is_finite());
+            // Each character is somewhere in the line, whichever way the paragraph goes, and together they fill it.
+            for right in [false, true] {
+                let (v, w) = f.cells(Face::Regular, 13.0, &s, right);
+                assert_eq!(v.iter().map(|c| c.at).collect::<Vec<_>>(), s.char_indices().map(|c| c.0).collect::<Vec<_>>(), "{s:?}");
+                assert!(v.iter().all(|c| c.x0 <= c.x1 && c.x0 >= -0.01 && c.x1 <= w + 0.01), "{s:?}: {v:?}");
+                assert!((v.iter().map(|c| c.x1 - c.x0).sum::<f32>() - w).abs() < 0.1, "{s:?}: {w}: {v:?}");
+            }
         }
     }
 }

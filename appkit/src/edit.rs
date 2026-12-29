@@ -49,7 +49,9 @@ impl History {
 }
 
 fn before(text: &str, at: usize) -> usize { at - text[..at].chars().next_back().map_or(0, char::len_utf8) }
-fn after(text: &str, at: usize) -> usize { at + text[at..].chars().next().map_or(0, char::len_utf8) }
+/// Past a letter with the signs that stand on it, for the arrow keys and Delete. (Backspace takes the last sign alone.)
+fn letter_before(text: &str, at: usize) -> usize { text[..at].char_indices().rev().find(|c| !gfx::text::rests(c.1)).map_or(0, |c| c.0) }
+fn letter_after(text: &str, at: usize) -> usize { text[at..].char_indices().skip(1).find(|c| !gfx::text::rests(c.1)).map_or(text.len(), |c| at + c.0) }
 
 /// Small letters, a character for each, so that places in a text stay the same.
 fn low_char(c: char) -> char { c.to_lowercase().next().unwrap_or(c) }
@@ -277,7 +279,7 @@ impl Ui {
             Key::Enter => (sel.unwrap_or((at, at)), "\n"),
             Key::Char(c) if !c.is_control() => (sel.unwrap_or((at, at)), &*c.encode_utf8(&mut one)),
             Key::Backspace => (sel.unwrap_or((before(text, at), at)), ""),
-            Key::Delete => (sel.unwrap_or((at, after(text, at))), ""),
+            Key::Delete => (sel.unwrap_or((at, letter_after(text, at))), ""),
             _ => return false,
         };
         if range.0 == range.1 && new.is_empty() { return false; }
@@ -292,12 +294,14 @@ impl Ui {
         let Some((text, caret)) = text_of(&self.widgets[i].kind) else { return false };
         let at = byte_at(text, caret);
         let mut keep = None;
+        // In a paragraph from the right, Left goes on and Right goes back.
+        let way = match way { Way::Left if self.from_right(i, at) => Way::Right, Way::Right if self.from_right(i, at) => Way::Left, w => w };
         let to = match (way, sel) {
             // Without Shift, Left and Right go to that end of what was selected.
             (Way::Left, Some((a, _))) if !extend => a,
             (Way::Right, Some((_, b))) if !extend => b,
-            (Way::Left, _) => before(text, at),
-            (Way::Right, _) => after(text, at),
+            (Way::Left, _) => letter_before(text, at),
+            (Way::Right, _) => letter_after(text, at),
             _ => {
                 let ls = self.text_lines(i);
                 let l = area::line_of(&ls, at);
@@ -308,9 +312,10 @@ impl Ui {
                     Way::Up | Way::PageUp if l == 0 => 0,
                     Way::Down | Way::PageDown if l + 1 == ls.len() => text.len(),
                     _ => {
-                        let x = goal.unwrap_or_else(|| self.widths.sum(&text[ls[l].0..at]));
+                        let x = goal.unwrap_or_else(|| { let (row, from) = self.row(i, ls[l]); from + row.x(at - ls[l].0) });
                         keep = Some(x);
-                        area::at_x(text, &ls, if matches!(way, Way::Up | Way::PageUp) { l.saturating_sub(by) } else { (l + by).min(ls.len() - 1) }, x, &self.widths)
+                        let to = if matches!(way, Way::Up | Way::PageUp) { l.saturating_sub(by) } else { (l + by).min(ls.len() - 1) };
+                        self.nearest(i, text, &ls, to, x)
                     }
                 }
             }
@@ -324,16 +329,22 @@ impl Ui {
         to != at || (sel.is_some() && !extend)
     }
 
+    /// The place of a caret in line `l` nearest to `x`, from the left end of the room for text.
+    fn nearest(&self, i: usize, text: &str, ls: &[(usize, usize)], l: usize, x: f32) -> usize {
+        let (row, from) = self.row(i, ls[l]);
+        ls[l].0 + row.nearest(x - from, area::end_of(text, ls, l) - ls[l].0)
+    }
+
     /// The line of a text control under (x, y), how far into it that is, and the byte nearest to it.
     pub(crate) fn text_under(&self, i: usize, x: i32, y: i32) -> Option<(usize, f32, usize)> {
         let r = self.widgets[i].rect;
-        let (text, caret) = text_of(&self.widgets[i].kind)?;
+        let (text, _) = text_of(&self.widgets[i].kind)?;
         let ls = self.text_lines(i);
         let (l, x) = match &self.widgets[i].kind {
             Kind::TextArea { top, .. } => (((*top as i32).saturating_add((y - r.y - AREA_TOP).div_euclid(self.line_h()))).clamp(0, ls.len() as i32 - 1) as usize, (x - r.x - AREA_PAD) as f32),
-            _ => (0, (x - r.x) as f32 - FIELD_PAD + crate::ui::field_shift(self.widths.sum(&text[..byte_at(text, caret)]), r.w as f32)),
+            _ => (0, (x - r.x) as f32 - FIELD_PAD),
         };
-        Some((l, x, area::at_x(text, &ls, l, x, &self.widths)))
+        Some((l, x - self.row(i, ls[l]).1, self.nearest(i, text, &ls, l, x)))
     }
 
     /// The pointer at (x, y) on a text control after `presses` presses: the caret goes there, or the word (2) or the
@@ -343,7 +354,7 @@ impl Ui {
         let ls = self.text_lines(i);
         let (from, to) = match presses {
             // The character under the pointer counts, not the gap nearest to it.
-            2 => word(text, if at > ls[l].0 && self.widths.sum(&text[ls[l].0..at]) > x { at - text[..at].chars().next_back().map_or(0, char::len_utf8) } else { at }),
+            2 => word(text, self.row(i, ls[l]).0.under(x).map_or(at, |c| ls[l].0 + c.0)),
             3 => (text[..at].rfind('\n').map_or(0, |k| k + 1), text[at..].find('\n').map_or(text.len(), |k| at + k)),
             _ => (at, at),
         };

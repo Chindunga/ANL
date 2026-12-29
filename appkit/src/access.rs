@@ -4,7 +4,7 @@
 //! are said and not logged.
 use crate::area;
 use crate::edit::text_of;
-use crate::ui::{byte_at, field_shift, Kind, Rect, Ui, AREA_PAD, AREA_TOP, FIELD_PAD};
+use crate::ui::{byte_at, Kind, Rect, Ui, AREA_PAD, AREA_TOP, FIELD_PAD};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -92,14 +92,15 @@ impl Ui {
         let r = self.widgets[i].rect;
         match &self.widgets[i].kind {
             Kind::TextField { text, caret } => {
-                let at = self.widths.sum(&text[..byte_at(text, *caret)]);
-                Some(Rect::new(r.x + (FIELD_PAD + at - field_shift(at, r.w as f32)) as i32, r.y, 2, r.h))
+                let (row, from) = self.row(i, (0, text.len()));
+                Some(Rect::new(r.x + (FIELD_PAD + from + row.x(byte_at(text, *caret))) as i32, r.y, 2, r.h))
             }
             Kind::TextArea { text, caret, top, .. } => {
                 let (ls, at) = (self.area_lines(i), byte_at(text, *caret));
                 let l = area::line_of(&ls, at);
                 let row = l.checked_sub(*top).filter(|&k| k < self.area_shape(i).1)?;
-                Some(Rect::new(r.x + AREA_PAD + self.widths.sum(&text[ls[l].0..at]) as i32, r.y + AREA_TOP + row as i32 * self.line_h(), 2, self.line_h()))
+                let (line, from) = self.row(i, ls[l]);
+                Some(Rect::new(r.x + AREA_PAD + (from + line.x(at - ls[l].0)) as i32, r.y + AREA_TOP + row as i32 * self.line_h(), 2, self.line_h()))
             }
             _ => None,
         }

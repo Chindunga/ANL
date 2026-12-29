@@ -14,7 +14,7 @@ static HE: &[u8] = include_bytes!("../../assets/fonts/NotoSansHebrew-sub.ttf");
 
 thread_local!(static SCREEN: RefCell<(Fonts, Canvas)> = RefCell::new({
     let mut f = Fonts::new(R, S, M);
-    assert!(f.add_fallback(gfx::text::Script::Arabic, AR) && f.add_fallback(gfx::text::Script::Hebrew, HE));
+    assert!(f.add_fallback(text::Script::Arabic, AR) && f.add_fallback(text::Script::Hebrew, HE));
     f.add_more(Face::Regular, include_bytes!("../../assets/fonts/Inter-Regular-more.ttf"));
     f.add_more(Face::Semibold, include_bytes!("../../assets/fonts/Inter-SemiBold-more.ttf"));
     f.add_more(Face::Mono, include_bytes!("../../assets/fonts/JetBrainsMono-Regular-more.ttf"));
@@ -36,6 +36,18 @@ fuzz_target!(|data: &[u8]| {
             let m = f.measure(face, 13.0, line, 0.0);
             assert!((m - wide).abs() < 0.01 * (1.0 + wide.abs()), "{m} {wide}");
             f.draw(cv, face, 13.0, 4.0, 20.0, line, 0xFFFFFF, 1.0, 0.5);
+            // Every character is somewhere in the line, whichever way its paragraph goes, and a caret stands in it everywhere.
+            for right in [false, true] {
+                let (cells, wide) = f.cells(face, 13.0, line, right);
+                assert!(cells.iter().map(|c| (c.at, c.end)).eq(line.char_indices().map(|(i, c)| (i, i + c.len_utf8()))), "{line:?}");
+                let near = 0.02 * (1.0 + wide.abs());
+                assert!(cells.iter().all(|c| c.x0 <= c.x1 + near && c.x0 >= -near && c.x1 <= wide + near), "{line:?} {wide} {cells:?}");
+                let at = text::caret_x(&cells, how as usize * line.len() / 256);
+                assert!(at >= -near && at <= wide + near, "{at} {wide}");
+                let marked: f32 = text::stretches(&cells, 0, line.len()).iter().map(|m| m.1 - m.0).sum();
+                assert!((marked - wide).abs() <= near + 0.1 * cells.len() as f32, "{marked} {wide}");
+                f.draw_line(cv, face, 13.0, 4.0, 20.0, line, right, 0xFFFFFF);
+            }
             let short = f.fit(face, 13.0, line, 90.0, "...");
             assert!(f.measure(face, 13.0, &short, 0.0) <= 90.0, "{short:?}");
         }

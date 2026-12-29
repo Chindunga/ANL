@@ -31,12 +31,11 @@ impl Ui {
     pub(crate) fn hold(&mut self, i: usize, x: i32, y: i32) -> bool {
         self.drags.held = None;
         if !self.drags.can || self.focus != Some(i) { return false; }
-        let (Some((a, b)), Some((l, dx, at)), Some((text, _))) = (self.selected_bytes(i), self.text_under(i, x, y), text_of(&self.widgets[i].kind)) else { return false };
+        let (Some((a, b)), Some((l, dx, _))) = (self.selected_bytes(i), self.text_under(i, x, y)) else { return false };
         if b - a > gfx::sysabi::SURF_CLIP_MAX { return false; }
         // The character under the pointer counts, and beside a line there is none.
-        let (from, to) = self.text_lines(i)[l];
-        let on = if at > from && self.widths.sum(&text[from..at]) > dx { at - text[..at].chars().next_back().map_or(0, char::len_utf8) } else { at };
-        if on < a || on >= b || dx < 0.0 || dx > self.widths.sum(&text[from..to]) { return false; }
+        let line = self.text_lines(i)[l];
+        if !self.row(i, line).0.under(dx).is_some_and(|(on, _)| (a..b).contains(&(line.0 + on))) { return false; }
         self.drags.held = Some((i, x, y));
         true
     }

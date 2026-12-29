@@ -318,7 +318,13 @@ The fuzz target `text` runs strings through the layout, wrapping and drawing.
 
 The QEMU suite also takes an Arabic screenshot: with ar-EG, the shelf tooltip and the bar are in Arabic.
 
+**Editing such text.** `Fonts::cells` says where each character of a line stands after all that. The text controls of the SDK
+(`appkit/src/area.rs`, `Row`) and the name field in Files put the caret, clicks and marks there. A paragraph written from the right
+begins at the right edge; Left goes on in it and Right goes back. A vowel sign goes with its letter, except that Backspace takes it alone.
+
 **Limitations:**
+- The Terminal shows every character in a column of its own, from the left.
+- Lines are broken as if the letters did not join, so an Arabic line may end a little early.
 - The window layout is not mirrored for right-to-left locales; only text runs are reordered.
 - There are no fonts for Indic or CJK scripts.
 
