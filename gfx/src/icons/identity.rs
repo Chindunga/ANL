@@ -99,7 +99,7 @@ pub fn app(cv: &mut Canvas, which: AppIcon, cx: f32, cy: f32, d: f32) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileIcon { Document, Text, Image, Audio, Video, Archive, Table, Code, Settings, Program, Disk }
+pub enum FileIcon { Document, Text, Image, Audio, Video, Archive, Table, Code, Settings, Program, Disk, Model }
 
 impl FileIcon {
     /// Presentation only. This does not select an application or validate content.
@@ -122,6 +122,7 @@ impl FileIcon {
         else if one(&["json"]) { (Code, "JSON") }
         else if one(&["rs", "c", "h", "cpp", "py", "sh", "js", "yaml", "yml", "xml", "html", "css"]) { (Code, "Code") }
         else if one(&["img", "iso", "vhd", "qcow2", "vmdk"]) { (Disk, "Disk image") }
+        else if one(&["stl", "obj", "3mf", "ply", "gltf", "glb", "step", "stp"]) { (Model, "3D model") }
         else if executable_dir && ext.is_empty() { (Program, "Program") }
         else { (Document, "Document") }
     }
@@ -131,7 +132,7 @@ impl FileIcon {
         match self {
             Document => 0x516E98, Text => 0x365DA9, Image => 0xB44F70, Audio => 0x8150A8,
             Video => 0xA44661, Archive => 0x9B6025, Table => 0x27735D, Code => 0x187979,
-            Settings => 0x506884, Program => 0x5555A1, Disk => 0x416784,
+            Settings => 0x506884, Program => 0x5555A1, Disk => 0x416784, Model => 0x6A7422,
         }
     }
 }
@@ -216,6 +217,12 @@ fn mark(cv: &mut Canvas, kind: FileIcon, x: f32, y: f32, s: f32, c: Color) {
             }
         }
         Disk => super::disk(cv, x, y, s * 0.87, c, 1.0),
+        Model => {
+            // A cube seen from a corner: its outline, and the three edges that meet in front.
+            let six = [(0.0, -0.42), (0.38, -0.20), (0.38, 0.22), (0.0, 0.44), (-0.38, 0.22), (-0.38, -0.20)];
+            for i in 0..6 { let (a, b) = (six[i], six[(i + 1) % 6]); line(cv, a.0, a.1, b.0, b.1); }
+            for i in [1, 3, 5] { line(cv, 0.0, 0.02, six[i].0, six[i].1); }
+        }
     }
 }
 
@@ -228,7 +235,7 @@ mod tests {
         assert_eq!(FileIcon::for_name("REPORT.PDF", false), (FileIcon::Document, "PDF"));
         for (name, expected) in [("tap.OPUS", FileIcon::Audio), ("clip.H265", FileIcon::Video),
             ("art.HEIC", FileIcon::Image), ("backup.tar.gz", FileIcon::Archive), ("cells.CSV", FileIcon::Table),
-            ("aurora.img", FileIcon::Disk), ("config.toml", FileIcon::Settings), ("main.rs", FileIcon::Code)] {
+            ("aurora.img", FileIcon::Disk), ("Gear.STL", FileIcon::Model), ("config.toml", FileIcon::Settings), ("main.rs", FileIcon::Code)] {
             assert_eq!(FileIcon::for_name(name, false).0, expected, "{name}");
         }
         assert_eq!(AppIcon::launcher("pLaYeR.APP"), Some(AppIcon::Player));
@@ -276,7 +283,7 @@ mod tests {
     fn small_file_icons_draw_inside_their_cells_on_either_theme() {
         for bg in [0xF8FAFC, 0x151D2B] {
             for which in [FileIcon::Document, FileIcon::Text, FileIcon::Image, FileIcon::Audio, FileIcon::Video,
-                FileIcon::Archive, FileIcon::Table, FileIcon::Code, FileIcon::Settings, FileIcon::Program, FileIcon::Disk] {
+                FileIcon::Archive, FileIcon::Table, FileIcon::Code, FileIcon::Settings, FileIcon::Program, FileIcon::Disk, FileIcon::Model] {
                 let mut cv = Canvas::new(32, 32, bg);
                 file(&mut cv, which, 16.0, 16.0, 20.0);
                 let mut count = 0;

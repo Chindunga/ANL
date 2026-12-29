@@ -3,8 +3,8 @@
 use appkit::words::COMMON;
 use std::collections::BTreeMap;
 
-const APPS: [&str; 7] = ["userland/sdk/src/bin/edit.rs", "userland/sdk/src/bin/pictures.rs", "userland/sdk/src/bin/pdfview.rs", "userland/sdk/template/app.rs",
-    "apps/calculator/src/main.rs", "apps/archive/src/main.rs", "apps/clocks/src/main.rs"];
+const APPS: [&str; 9] = ["userland/sdk/src/bin/edit.rs", "userland/sdk/src/bin/pictures.rs", "userland/sdk/src/bin/pdfview.rs", "userland/sdk/template/app.rs",
+    "apps/calculator/src/main.rs", "apps/archive/src/main.rs", "apps/clocks/src/main.rs", "apps/fractals/src/main.rs", "apps/models/src/main.rs"];
 /// Texts that come from elsewhere and are translated by the app that shows them.
 const FROM_ELSEWHERE: [(&str, &str, &str); 5] = [("userland/sdk/src/bin/edit.rs", "textedit/src/lib.rs", "impl Unfit"), ("userland/sdk/src/bin/pictures.rs", "pictures/src/lib.rs", "impl Why"),
     ("userland/sdk/src/bin/pdfview.rs", "userland/sdk/src/pdf.rs", "impl Why"), ("apps/calculator/src/main.rs", "apps/calculator/logic/src/expr.rs", "impl Why"), ("", "abi/syscall.rs", "pub const fn text(self) -> &'static str")];
@@ -78,7 +78,7 @@ fn the_system_apps_are_whole_in_every_language() {
         }
         // What the desktop calls an app is what the app calls itself.
         for l in &gfx::intl::LOCALES {
-            for name in ["Text Editor", "Pictures", "PDF Viewer", "Calculator", "Archive", "Clock"] {
+            for name in ["Text Editor", "Pictures", "PDF Viewer", "Calculator", "Archive", "Clock", "Fractals", "Models"] {
                 if let (Some(row), Some(k)) = (own.get(name), ["de", "fr", "ar", "he"].iter().position(|t| l.tag.starts_with(t))) { assert_eq!(gfx::intl::words::word(l, name), Some(row[k].as_str()), "{name} in {}", l.tag); }
             }
         }

@@ -20,6 +20,7 @@
 - Programs can compute with shaders of their own (SPIR-V; ABI 1.46). In virtual machines whose host offers Vulkan the graphics card does the work, everywhere else the processor, with the same results. Each program has a locked-in process of its own for that, so that a broken or endless shader harms neither the screen nor other programs.
 - Fractals is a new app in Software: the Mandelbrot set and Julia sets, computed by the graphics card where there is one, to move and to look into. Apps can do the same with `aurora_sdk::gpu` (SDK 1.24).
 - Programs can draw on the graphics card, too (SDK 1.25): triangles with shaders of their own, depth, textures, one picture in another. Without a card that takes Vulkan the processor draws the same pictures.
+- Models is a new app in Software: it shows STL and OBJ files, turned, moved and enlarged with the mouse, the wheel or keys, with smooth edges, drawn by the graphics card where there is one. Such files have a sign of their own in Files.
 - Fixed: a program that began to watch a folder could be told of a change made just before, as if it had come after. Files then read the folder once more than needed.
 - Settings: each tab is as wide as its word needs, so that long names no longer touch the edge.
 - A program that brings no icon has the first letter of its name on a tile whose colour follows the name, on the shelf, in Find, Software and Settings. All of them had the same blue tile before.

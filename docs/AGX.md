@@ -755,7 +755,7 @@ of them on the GPU; whoever comes later computes on the processor.
 
 `run gputest` compares results and pictures with the interpreter in its own process, sends broken shaders and wrong numbers, goes beyond the
 limits, and runs a shader that never ends. It runs without a GPU in the `hardening` suite. `ONLY=gpu-vulkan` (QEMU with `venus=on`; the host needs virglrenderer with Venus, `virgl_render_server` and a Vulkan driver) runs it
-on the device, looks at the app `apps/fractals` there, then ends the driver under a computing program, and then has the device reset.
+on the device, looks at the apps `apps/fractals` and `apps/models` there, then ends the driver under a computing program, and then has the device reset.
 
 Where a device differs from the processor: an index beyond the vertices gives a corner of zeros instead of a refusal; a shader for pixels
 that never ends loses the device, not only the pass; edges and mixed colours may differ in the last bit; and shaders for corners or

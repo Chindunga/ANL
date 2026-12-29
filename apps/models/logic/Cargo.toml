@@ -1,0 +1,8 @@
+[package]
+name = "models-logic"
+version = "1.0.0"
+edition = "2021"
+description = "Reading STL and OBJ files for the Models app, and where they are looked at from"
+
+[dependencies]
+libm = "0.2"

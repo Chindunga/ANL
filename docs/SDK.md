@@ -303,7 +303,8 @@ None of these calls waits. Everything is done in the order it was asked for, and
 | `.step()` | What has come, as a `Said`; call it from `App::work` until it gives None. |
 | `gpu::waits(&gpu)` | Return it from `App::waits`, so that `work` is called as soon as there is an answer. |
 
-`Said::Ready` comes first and says whether it is the graphics card and how many bytes all buffers may have (48 MiB, less on a small computer).
+`Said::Ready` comes first and says whether it is the graphics card and how many bytes all buffers may have (48 MiB, less on a small computer);
+`gpu.images()` says the same of images from then on (1.25).
 `Said::Refused` names what could not be done and why, with the word of the module for a shader; the rest goes on. After `Said::Lost` everything
 is gone, because the card's driver was started again or a piece of work took more than 5 seconds: start another worker. A long picture is
 therefore computed in pieces of some 50 ms, which also lets the app answer the hand in between. [Fractals](../apps/fractals)
@@ -325,6 +326,8 @@ An image cannot be used in two ways at once: not read by a pass that draws on it
 The results are the same on a graphics card and on the processor but for the last bit at edges and in mixed colours. An index beyond the
 corners of its buffer refuses the pass on the processor; a graphics card takes zeros for that corner instead. The processor needs
 milliseconds where a card needs microseconds, so an app that has none (`Said::Ready`) draws small while something moves.
+[Models](../apps/models) shows how: `scene.rs` has the shaders and images, and `logic/src/pace.rs` chooses how finely to draw by how
+long the last picture took.
 
 ## Drag and drop
 
@@ -425,7 +428,7 @@ memory the app may have (`memory_limit()`): a large one on a small computer has 
 
 ## The samples
 
-The apps in [`apps/`](../apps) (Calculator, Archive, Clock and Fractals) are built with the SDK alone, as anybody's would be
+The apps in [`apps/`](../apps) (Calculator, Archive, Clock, Fractals and Models) are built with the SDK alone, as anybody's would be
 ([what each shows](DEVELOPERS.md#2-write-the-app)). The QEMU suite `apps` installs and uses them. The others are part of the SDK's own crate:
 
 `userland/sdk/src/bin/sdkdemo.rs` uses every service of the SDK, and the QEMU display suite drives it:

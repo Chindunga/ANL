@@ -129,7 +129,7 @@ struct Apps;
 impl aurora_gfx::provider::Provider for Apps {
     fn app_face(&mut self, app: &str) -> Option<aurora_gfx::provider::AppFace> {
         let all = [include_str!("../../../userland/apps/edit.manifest"), include_str!("../../../userland/apps/pictures.manifest"), include_str!("../../../userland/apps/pdfview.manifest"),
-            include_str!("../../../apps/calculator/app.manifest"), include_str!("../../../apps/archive/app.manifest"), include_str!("../../../apps/clocks/app.manifest"), include_str!("../../../apps/fractals/app.manifest")];
+            include_str!("../../../apps/calculator/app.manifest"), include_str!("../../../apps/archive/app.manifest"), include_str!("../../../apps/clocks/app.manifest"), include_str!("../../../apps/fractals/app.manifest"), include_str!("../../../apps/models/app.manifest")];
         let of = |m: &str, key: &str| m.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).unwrap_or("").to_string();
         all.iter().map(|m| aurora_gfx::provider::AppFace { name: of(m, "name"), title: of(m, "title"), icon: of(m, "icon"), opens: Vec::new() }).find(|f| f.name == app || f.title == app)
             // Programs that bring no icon.
@@ -157,7 +157,7 @@ fn signs() {
     use aurora_gfx::apps::{place_icon, PlaceIcon as P};
     use aurora_gfx::icons::{self, AppIcon as A, FileIcon as F, Sign};
     let apps = [A::Files, A::Terminal, A::Find, A::Settings, A::Notes, A::Player, A::Public, A::Program, A::TaskManager, A::Software, A::System];
-    let files = [F::Document, F::Text, F::Image, F::Audio, F::Video, F::Archive, F::Table, F::Code, F::Settings, F::Program, F::Disk];
+    let files = [F::Document, F::Text, F::Image, F::Audio, F::Video, F::Archive, F::Table, F::Code, F::Settings, F::Program, F::Disk, F::Model];
     let places = [P::Home, P::Folder, P::Documents, P::Downloads, P::Projects, P::Trash, P::Public, P::Team, P::Temporary, P::Disk, P::Removable];
     let folders = ["Documents", "Downloads", "Pictures", "Music", "Videos", "Projects", "Public", "Temporary", "Letters"];
     let mut fonts = fonts();
@@ -189,7 +189,7 @@ fn signs() {
 /// The shelf with programs that are open and kept, its menu, and where else their icons show.
 fn shelf(d: &mut Desktop) {
     let p = &mut Apps;
-    let progs = [("edit", "letter.txt"), ("pictures", "sea.jpg"), ("pdfview", "report.pdf"), ("calculator", "Calculator"), ("archive", "Archive"), ("clocks", "Clock"), ("", "Demo")];
+    let progs = [("edit", "letter.txt"), ("pictures", "sea.jpg"), ("pdfview", "report.pdf"), ("calculator", "Calculator"), ("archive", "Archive"), ("clocks", "Clock"), ("fractals", "Fractals"), ("models", "gear.stl"), ("", "Demo")];
     for (i, (prog, title)) in progs.iter().enumerate() {
         d.meet(prog, p);
         d.surface_from(prog, 20 + i as u32, 420, 260, title).expect("a window");
@@ -231,7 +231,7 @@ fn shelf(d: &mut Desktop) {
     d.render(); save(d.back(), "shelf-switcher");
     d.tick(60_000, p);
     d.ensure_open(aurora_gfx::App::TaskManager, p);
-    for (k, name) in PLAIN.iter().enumerate() { d.meet(name, p); d.surface_from(name, 50 + k as u32, 300, 200, name).expect("a window"); }
+    for (k, name) in PLAIN.iter().enumerate().take(5) { d.meet(name, p); d.surface_from(name, 50 + k as u32, 300, 200, name).expect("a window"); }
     d.ensure_open(aurora_gfx::App::TaskManager, p);
     d.render(); save(d.back(), "shelf-full");
 }

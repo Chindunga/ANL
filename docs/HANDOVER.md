@@ -28,7 +28,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 | (the commit with this line) | Icons (claude) | `gfx/src/icons.rs`, `icons/sign.rs`; `cargo run -p aurora-preview signs` writes a sheet of all of them |
 | `266a31d`, `48f27d8` | Display driver, Vulkan (claude) | GRAPHICS.md, "stage 5": one wait for a frame, going on without 3D. AGX.md, "A Vulkan device behind messages (Venus)" |
 | `3b902ff`, `9858c1a` | Vulkan for programs (claude) | AGX.md, "Programs compute and draw on the GPU"; ADR 0015: `gpud`, `gpuport.rs`, `virtio-gpu/vulkan.rs`, `gputest`, suite `gpu-vulkan`; `aurora_sdk::gpu`, `apps/fractals` |
-| (the commit with this line) | Programs draw (claude) | The same place: `venus/call/draw.rs`, `venus/device/draw.rs`, `compute/draw.rs`, `compute/wire.rs`, `gpuipc` 2, SDK 1.25 |
+| (the commit with this line) | Models (claude) | `apps/models`: `logic/` reads STL and OBJ (fuzz target `models`), `src/scene.rs` draws; suites `apps` and `gpu-vulkan`. `Queue::images` in SDK 1.25 |
+| `40215d1` | Programs draw (claude) | The same place: `venus/call/draw.rs`, `venus/device/draw.rs`, `compute/draw.rs`, `compute/wire.rs`, `gpuipc` 2, SDK 1.25 |
 | `655a981` | Shaders and pipelines (claude) | AGX.md, "Shaders and pipelines of a program's own" |
 | `4263c7d` | Terminal (claude) | Lines entered right before the screen is locked start behind the lock; this made `sessions` fail now and then |
 | `99e9bed`, `3fa54d3`, `7199fbc` | Sessions (claude) | See "Sessions at the screen" below |
@@ -74,7 +75,8 @@ How it works is in [KERNEL.md](KERNEL.md), "Sessions at the screen". The QEMU su
   that with the machine's Vulkan device. What is in the subset is in [AGX.md](AGX.md), "Profile 1". Whoever adds an operation
   there adds it to a shader in `gfx/shaders`, so that it is compared, and runs the fuzz target `spirv`. Programs send
   shaders: `gpud` checks and runs them, with that program's limits of memory and steps (`gfx/src/agx/compute.rs`,
-  `compute/serve.rs`; fuzz target `gpu`). Apps do it with `aurora_sdk::gpu`; `apps/fractals` is the example.
+  `compute/serve.rs`; fuzz target `gpu`). Apps do it with `aurora_sdk::gpu`; `apps/fractals` (computing) and `apps/models` (drawing) are the
+  examples.
 - A real Vulkan device is spoken to in messages: `gfx/src/agx/venus.rs` writes the calls (Venus) and `venus/device.rs` runs
   shaders with them, for numbers and for pictures (`venus/device/draw.rs`). That works on a Linux host against virglrenderer (`scripts/test-agx-venus.sh`) and in AuroraOS, where the
   display driver carries the messages and a `gpud` for each program holds a device. See

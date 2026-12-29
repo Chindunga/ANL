@@ -4,7 +4,7 @@
 # shell lines from the tests. Run from the repository root after `scripts/build-media.sh`.
 set -euo pipefail
 C=fuzz/corpus; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/mixer $C/net $C/print $C/wifi $C/aml $C/stack $C/updates $C/certs $C/tls $C/picture $C/paper $C/pdf $C/zip $C/spirv $C/gpu
+mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/mixer $C/net $C/print $C/wifi $C/aml $C/stack $C/updates $C/certs $C/tls $C/picture $C/paper $C/pdf $C/zip $C/models $C/spirv $C/gpu
 # Shader framing corpus (synthetic, not executable SPIR-V).
 python3 - "$C/spirv" <<'PYSPIRV'
 import struct, sys
@@ -91,6 +91,17 @@ def large(z):
     with z.open(zipfile.ZipInfo("large"), "w", force_zip64=True) as f: f.write(b"x" * 5000)
 make("mixed", mixed); make("zip64", large); make("none", lambda z: None)
 open(os.path.join(out, "pack"), "wb").write(b"\x07" + b"\xa5".join([b"abc", b"", bytes(range(160)), b"hello hello hello"]))
+PY
+# Models: STL in both ways and OBJ, each with how it is read (the first byte: the name; the second: how large the pieces are).
+python3 -I - $C/models <<'PY'
+import os, struct, sys
+out = lambda name, kind, step, body: open(os.path.join(sys.argv[1], name), "wb").write(bytes([kind, step]) + body)
+sides = [((0, 0, 0), (1, 0, 0), (0, 1, 0)), ((0, 0, 0), (0, 0, 1), (1, 0, 0)), ((0, 0, 0), (0, 1, 0), (0, 0, 1)), ((1, 0, 0), (0, 0, 1), (0, 1, 0))]
+raw = b"solid but in bytes".ljust(80) + struct.pack("<I", 4) + b"".join(struct.pack("<12fH", 0, 0, 0, *(v for p in s for v in p), 0) for s in sides)
+out("bytes", 0, 255, raw); out("bytes-slow", 0, 3, raw)
+text = "solid t\n" + "".join("facet normal 0 0 1\n outer loop\n" + "".join("  vertex %g %g %g\n" % p for p in s) + " endloop\nendfacet\n" for s in sides) + "endsolid t\n"
+out("text", 0, 9, text.encode())
+out("obj", 1, 40, b"# a cube's side\nv 0 0 0\nv 1 0 0 1 0 0\nv 1 1 0\nv 0 1 0\nvn 0 0 1\nvt 0 0\ng side\nusemtl a\nf 1/1/1 2/1/1 \\\n3/1/1 4/1/1\nf -4 -3 -2\nf 1//1 2//1 3//1\nl 1 2\n")
 PY
 # Text and pictures for paper: how the printer takes pages, what is chosen, the file.
 printf '\x87sides=two-sided-short-edge\nHello\n\x0c next page\n' > $C/paper/apple

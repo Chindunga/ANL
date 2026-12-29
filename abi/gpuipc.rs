@@ -26,9 +26,10 @@ pub const BINDINGS: usize = 32;
 /// window (`abi/gpubox.rs`; 0: there is no GPU, or others have it).
 pub const MSG_START: u8 = 1;
 
-/// Where the work is done: `a` = [`ON_PROCESSOR`] or [`ON_DEVICE`], `b` bytes of buffers are allowed. (The worker looks for a
-/// device when it is first asked something.)
+/// Where the work is done: `a` = [`ON_PROCESSOR`] or [`ON_DEVICE`], `b` bytes of buffers are allowed, or of images, if it was asked with
+/// `a` = [`OF_IMAGES`]. (The worker looks for a device when it is first asked something.)
 pub const ABOUT: u32 = 1;
+pub const OF_IMAGES: u32 = 1;
 /// A buffer of `a` bytes, all zero, for `b` = [`UNIFORM`], [`STORAGE`], [`VERTEX`] or [`INDEX`]. Answer: `a` is its number.
 pub const BUFFER: u32 = 2;
 /// Lets go of the thing `a`. What still needs it keeps it.

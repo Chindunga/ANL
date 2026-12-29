@@ -1,0 +1,8 @@
+name=models
+version=1.0.0
+abi=1
+title=Models
+summary=Looks at STL and OBJ models from all sides
+permissions=files.read
+opens=stl,obj
+icon=#3E5C76 #1B2A3B; disc 50 84 30 #0000001E; poly 50 15 81 31 50 47 19 31 #E9F2FA; poly 19 31 50 47 50 84 19 67 #9DBAD4; poly 81 31 50 47 50 84 81 67 #5F86A8; line 19 31 50 47 1 #FFFFFF90; line 81 31 50 47 1 #FFFFFF90; line 50 47 50 84 1 #FFFFFF70

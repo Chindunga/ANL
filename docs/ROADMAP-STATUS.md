@@ -1414,7 +1414,7 @@ partition, which stays read-only for people and programs, and only to the slot t
 | Debugging and logging | Done: each app's own log, `~/Library/Logs/<app>.log`, written with `aurora_sdk::log::line` and read with `applog show` (host test; QEMU main, `sdkdemo`); `trace <pid>` / `trace run <app>` for system calls; crash reports and core files in `/var/log/crash/` with `symbolize.py`; `proc:` serial lines, `pkg history`. No interactive debugger (breakpoints, single-step) |
 | Enrollment and certificate lifecycle | Defined: issued by hand with an end date, renewed before it, revoked by id or key. No enrollment service |
 | Repository and distribution policy | Written ([Making and distributing an app](DEVELOPERS.md#repository-and-distribution-rules)) |
-| Third-party application set | Done as far as it can be without third parties: Calculator, Archive (zip) and Clock in `apps/`, a workspace that uses the SDK and nothing else of this repository. They are offered in Software, not installed. Host tests in `apps/`, fuzz target `zip`, QEMU suite `apps`. Nobody outside the project has written an app yet |
+| Third-party application set | Done as far as it can be without third parties: Calculator, Archive (zip), Clock, Fractals and Models (STL, OBJ) in `apps/`, a workspace that uses the SDK and nothing else of this repository. They are offered in Software, not installed. Host tests in `apps/`, fuzz targets `zip` and `models`, QEMU suites `apps` and `gpu-vulkan`. Nobody outside the project has written an app yet |
 
 ### Evidence
 

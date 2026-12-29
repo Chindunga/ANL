@@ -126,7 +126,8 @@ pub enum Said {
 }
 
 enum Job {
-    About,
+    /// First of buffers, then, once those are known, of images.
+    About { bytes: Option<u32> },
     Buffer { new: u32, bytes: u32, kind: Kind },
     Write { to: Buffer, at: u32, data: Vec<u8>, sent: usize },
     Read { r: Reading, from: Buffer, at: u32, data: Vec<u8>, got: usize },
@@ -145,7 +146,7 @@ enum Job {
 impl Job {
     fn what(&self) -> Option<What> {
         Some(match self {
-            Job::About | Job::Drop(_) => return None, Job::Never(w) => *w,
+            Job::About { .. } | Job::Drop(_) => return None, Job::Never(w) => *w,
             Job::Buffer { new, .. } => What::Buffer(Buffer(*new)), Job::Pipeline { new, .. } | Job::Render { new, .. } => What::Pipeline(Pipeline(*new)), Job::Group { new, .. } => What::Group(Group(*new)),
             Job::Write { to, .. } => What::Write(*to), Job::Read { r, .. } | Job::Download { r, .. } => What::Read(*r), Job::Run { w, .. } | Job::Pass { w, .. } => What::Run(*w),
             Job::Image { new, .. } => What::Image(Image(*new)), Job::Upload { to, .. } => What::Upload(*to),
@@ -177,18 +178,20 @@ pub struct Queue<W: Wire> {
     w: Option<W>, nr: u32, last: u32,
     /// The worker's numbers for ours.
     there: BTreeMap<u32, u32>,
-    jobs: VecDeque<Job>, on: Option<Job>, said: VecDeque<Said>,
+    jobs: VecDeque<Job>, on: Option<Job>, said: VecDeque<Said>, images: u32,
 }
 
 impl<W: Wire> Queue<W> {
     pub fn new(w: W) -> Self {
-        let mut q = Queue { w: Some(w), nr: 0, last: 0, there: BTreeMap::new(), jobs: VecDeque::new(), on: None, said: VecDeque::new() };
-        q.add(Job::About);
+        let mut q = Queue { w: Some(w), nr: 0, last: 0, there: BTreeMap::new(), jobs: VecDeque::new(), on: None, said: VecDeque::new(), images: 0 };
+        q.add(Job::About { bytes: None });
         q
     }
     pub fn wire(&self) -> Option<&W> { self.w.as_ref() }
     /// Whether something that was asked for is still to come.
     pub fn busy(&self) -> bool { self.on.is_some() || !self.said.is_empty() }
+    /// Bytes all images may have together, 4 for each pixel (1.25); 0 before [`Said::Ready`].
+    pub fn images(&self) -> u32 { self.images }
 
     fn name(&mut self) -> u32 { self.last = self.last.wrapping_add(1); self.last }
     fn add(&mut self, j: Job) { if self.w.is_some() { self.jobs.push_back(j); self.go(); } }
@@ -286,7 +289,7 @@ impl<W: Wire> Queue<W> {
         let Some(w) = self.w.as_mut() else { return Next::Nothing(None) };
         let ask = |op, a| Next::Ask(op, a, Vec::new());
         match &*j {
-            Job::About => ask(ipc::ABOUT, [0; 4]),
+            Job::About { bytes } => ask(ipc::ABOUT, [if bytes.is_some() { ipc::OF_IMAGES } else { 0 }, 0, 0, 0]),
             Job::Buffer { bytes, kind, .. } => ask(ipc::BUFFER, [*bytes, match kind { Kind::Uniform => ipc::UNIFORM, Kind::Storage => ipc::STORAGE, Kind::Vertex => ipc::VERTEX, Kind::Index => ipc::INDEX }, 0, 0]),
             Job::Image { size, holds, .. } => ask(ipc::IMAGE, [size.0, size.1, *holds, 0]),
             Job::Write { to, at, data, sent } => {
@@ -374,7 +377,8 @@ impl<W: Wire> Queue<W> {
             return self.go();
         }
         match &mut j {
-            Job::About => self.said.push_back(Said::Ready { on_gpu: a.a == ipc::ON_DEVICE, bytes: a.b }),
+            Job::About { bytes: None } => self.jobs.push_front(Job::About { bytes: Some(a.b) }),
+            Job::About { bytes: Some(bytes) } => { self.images = a.b; self.said.push_back(Said::Ready { on_gpu: a.a == ipc::ON_DEVICE, bytes: *bytes }); }
             Job::Buffer { new, .. } | Job::Image { new, .. } | Job::Pipeline { new, .. } | Job::Render { new, .. } | Job::Group { new, .. } => { self.there.insert(*new, a.a); }
             Job::Write { data, sent, .. } => { *sent = data.len().min(*sent + PART); if *sent < data.len() { self.jobs.push_front(j); } }
             Job::Read { r, data, got, .. } => {

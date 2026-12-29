@@ -2,8 +2,8 @@
 # runs the tests of what they work out, on this computer; `cargo build --release --config aurora.toml -p <app>` builds an app.
 [workspace]
 resolver = "2"
-members = ["archive", "archive/logic", "calculator", "calculator/logic", "clocks", "clocks/logic", "fractals", "fractals/logic"]
-default-members = ["archive/logic", "calculator/logic", "clocks/logic", "fractals/logic"]
+members = ["archive", "archive/logic", "calculator", "calculator/logic", "clocks", "clocks/logic", "fractals", "fractals/logic", "models", "models/logic"]
+default-members = ["archive/logic", "calculator/logic", "clocks/logic", "fractals/logic", "models/logic"]
 
 [profile.release]
 panic = "abort"

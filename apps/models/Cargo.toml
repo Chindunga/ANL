@@ -1,0 +1,9 @@
+[package]
+name = "models"
+version = "1.0.0"
+edition = "2021"
+description = "The Models app"
+
+[dependencies]
+aurora-sdk = { path = "../../userland/sdk" }
+models-logic = { path = "logic" }

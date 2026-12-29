@@ -43,9 +43,9 @@ fn what_was_asked_for_at_once_comes_in_its_order() {
     q.write(b, 0, count(1000));
     let w = q.run(g, &[], [1, 1, 1]);
     let r = q.read(b, 4, 4);
-    assert!(q.busy());
+    assert!(q.busy() && q.images() == 0);
     assert_eq!(all(&mut q), [Said::Ready { on_gpu: false, bytes: 48 << 20 }, Said::Done(w), Said::Data(r, 1000u32.to_le_bytes().to_vec())]);
-    assert!(!q.busy());
+    assert!(!q.busy() && q.images() == 96 << 20);
     // The group keeps what it needs.
     q.drop_buffer(b);
     q.drop_pipeline(p);
@@ -69,7 +69,7 @@ fn long_data_goes_in_parts() {
     let Said::Data(got, back) = &s[1] else { panic!("{:?}", s.len()) };
     assert!(*got == r && back[..4] == [0; 4] && back[4..n + 4] == data[..] && back[n + 4..] == [0; 4]);
     assert_eq!(s[2..], [Said::Data(none, Vec::new())]);
-    assert_eq!(line.0.borrow().asked[2..], [ipc::WRITE, ipc::WRITE, ipc::WRITE, ipc::READ, ipc::READ, ipc::READ]);
+    assert_eq!(line.0.borrow().asked[3..], [ipc::WRITE, ipc::WRITE, ipc::WRITE, ipc::READ, ipc::READ, ipc::READ]);
 }
 
 #[test]
@@ -194,7 +194,7 @@ fn large_images_go_in_parts_and_only_whole() {
     let Said::Data(got, back) = &s[1] else { panic!("{:?}", s.len()) };
     assert_eq!((*got, s.len()), (r, 2));
     for (row, want) in back.chunks(501 * 4).zip(data.chunks(500 * 4)) { assert!(row[..4] == [0; 4] && row[4..] == *want); }
-    assert_eq!(line.0.borrow().asked[2..], [ipc::UPLOAD, ipc::UPLOAD, ipc::DOWNLOAD, ipc::DOWNLOAD]);
+    assert_eq!(line.0.borrow().asked[3..], [ipc::UPLOAD, ipc::UPLOAD, ipc::DOWNLOAD, ipc::DOWNLOAD]);
     // Not as much as the part has pixels, beyond the image, on something that was never made.
     q.upload(i, area(0, 0, 2, 2), vec![0; 12]);
     q.upload(i, area(0, 0, 70_000, 1), vec![0; 280_000]);

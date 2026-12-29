@@ -1096,6 +1096,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "models"
+version = "1.0.0"
+dependencies = [
+ "aurora-sdk",
+ "models-logic",
+]
+
+[[package]]
+name = "models-logic"
+version = "1.0.0"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "nanomp3"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

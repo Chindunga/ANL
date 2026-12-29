@@ -120,9 +120,9 @@ pub(crate) static SAMPLE_NETTEST: &[u8] = include_bytes!("../../target/signed/ne
 pub(crate) static SAMPLE_TLSGET: &[u8] = include_bytes!("../../target/signed/tlsget.aap.z");
 
 /// Apps built with the SDK alone (`apps/`), offered in the same catalog.
-pub(crate) static APPS: [(&str, &[u8]); 4] = [("archive", include_bytes!("../../target/signed/archive.aap.z")),
+pub(crate) static APPS: [(&str, &[u8]); 5] = [("archive", include_bytes!("../../target/signed/archive.aap.z")),
     ("calculator", include_bytes!("../../target/signed/calculator.aap.z")), ("clocks", include_bytes!("../../target/signed/clocks.aap.z")),
-    ("fractals", include_bytes!("../../target/signed/fractals.aap.z"))];
+    ("fractals", include_bytes!("../../target/signed/fractals.aap.z")), ("models", include_bytes!("../../target/signed/models.aap.z"))];
 
 /// Test builds: nettest again, limited to a few hosts by its manifest.
 #[cfg(feature = "test-serial")]

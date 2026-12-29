@@ -7433,13 +7433,64 @@ def fractals_app(q):
     print(f"host: fractals: the whole set in {first.group(1)} ms, deeper in {deeper.group(1)} ms")
     n = q.mark(); q.mon("sendkey ctrl-w", 0.3); wait_for(r'wm: app window "Fractals" gone', n, 20)
 
+def models_fixtures(stl, obj):
+    """A torus knot as STL in bytes (21600 triangles), and a gear wheel as OBJ (640 of them, given as quads)."""
+    import math, struct
+    def unit(a): n = math.sqrt(sum(v * v for v in a)); return [v / n for v in a]
+    def cross(a, b): return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    def middle(t): r = 2 + math.cos(3 * t); return [r * math.cos(2 * t), r * math.sin(2 * t), -math.sin(3 * t)]
+    rings = []
+    for i in range(600):
+        t = 2 * math.pi * i / 600; a, b = middle(t), middle(t + 0.001)
+        along = unit([y - x for x, y in zip(a, b)]); up = unit(cross(along, [x + y for x, y in zip(a, b)])); out = cross(up, along)
+        rings.append([[10 * (a[d] + 0.42 * (math.cos(2 * math.pi * j / 18) * out[d] + math.sin(2 * math.pi * j / 18) * up[d])) for d in range(3)] for j in range(18)])
+    sides = []
+    for i in range(600):
+        for j in range(18):
+            a, b, c, d = rings[i][j], rings[(i + 1) % 600][j], rings[(i + 1) % 600][(j + 1) % 18], rings[i][(j + 1) % 18]
+            sides += [a + b + c, a + c + d]
+    with open(stl, "wb") as f: f.write(b"knot".ljust(80) + struct.pack("<I", len(sides)) + b"".join(struct.pack("<12fH", 0, 0, 0, *s, 0) for s in sides))
+    edge = [(r * math.cos(t), r * math.sin(t), 0.45 * math.cos(t), 0.45 * math.sin(t)) for i in range(16) for a, r in ((0, 1.0), (.22, 1.0), (.32, 1.28), (.68, 1.28), (.78, 1.0)) for t in (2 * math.pi * (i + a) / 16,)]
+    n = len(edge); lines = ["# a gear wheel"]
+    for h in (-.22, .22):
+        for x, z, a, b in edge: lines += [f"v {x:f} {h} {z:f}", f"v {a:f} {h} {b:f}"]
+    for i in range(n):
+        o, p = 2 * i + 1, 2 * ((i + 1) % n) + 1; q, r = o + 2 * n, p + 2 * n
+        lines += [f"f {q} {r} {r + 1} {q + 1}", f"f {o} {o + 1} {p + 1} {p}", f"f {o} {p} {r} {q}", f"f {o + 1} {q + 1} {r + 1} {p + 1}"]
+    open(obj, "w").write("\n".join(lines) + "\n")
+
+def models_app(q):
+    """The Models app on the GPU: a model of 21600 triangles, turned by hand and looked at from the sides."""
+    q.run("pkg install models", r"out: [^\n]*installed[^\n]*models", 30)
+    q.run("become admin 0000", r"admin"); q.run("grant aurora-data everyone", r"out: [^\n]*"); q.run("become alice 1111", r"alice")
+    q.run("permit models all", r"out: [^\n]*models may now use"); q.run("dup /media/aurora-data/knot.stl ~/knot.stl")
+    n = q.mark(); q.run("open ~/knot.stl")
+    m = wait_for(r'wm: open app window "[^"]*" 700x500 at (\d+),(\d+)', n, 40)
+    if not m or not wait_for(r"proc: models: on the graphics card", n, 30): failures.append("models: it did not start on the graphics card"); return
+    x, y = int(m.group(1)), int(m.group(2))
+    read = wait_for(r"proc: models: a model of 21600 triangles read in (\d+) ms", n, 40)
+    whole = wait_for(r"proc: models: a picture of 700x\d+ in (\d+) ms(?!, smooth)", n, 60)
+    smooth = wait_for(r"proc: models: a picture of 700x\d+ in (\d+) ms, smooth", n, 60)
+    if not read or not whole or not smooth: failures.append("models: no picture"); return
+    time.sleep(1.0); q.shot("models"); before = open("target/shots/models.ppm", "rb").read()
+    q.drag(x + 200, y + 150, x + 330, y + 190); time.sleep(1.5); q.shot("models-turned")
+    if open("target/shots/models-turned.ppm", "rb").read() == before: failures.append("models: it does not follow the hand")
+    for _ in range(3): q.mon("sendkey equal", 0.3)
+    time.sleep(1.5); q.shot("models-larger")
+    print(f"host: models: read in {read.group(1)} ms, all pixels in {whole.group(1)} ms, smooth in {smooth.group(1)} ms")
+    if re.search(r"proc: models: (?:refused|the graphics card is gone|cannot)", log()[n:]): failures.append("models: it lost its worker")
+    if re.search(r"proc: models: [^\n]*(?:knot|gear)", log()): failures.append("models: a file's name is in the log")
+    n = q.mark(); q.mon("sendkey ctrl-w", 0.3); wait_for(r'wm: app window "[^"]*" gone', n, 20)
+
 def gpu_vulkan_smoke():
     """Vulkan for programs: a virtio-gpu whose host takes Vulkan calls (Venus; Mesa's software driver without a GPU). Programs
     compute on it through workers of their own; a shader without an end, a driver that ends and a device that is reset
     take the GPU away from the programs that use it, and from nobody else."""
-    root = "target/gpu-root.img"
+    root, nvme = "target/gpu-root.img", "target/gpu-nvme.img"
     if os.path.exists(root): os.remove(root)
-    q = Qemu("vulkan", BOOT="media", VGA="virtio-venus", DISK=root)
+    make_nvme_fixture(nvme); models_fixtures("target/gpu-knot.stl", "target/gpu-gear.obj")
+    for f in ("knot.stl", "gear.obj"): subprocess.run(["mcopy", "-i", nvme + "@@1M", f"target/gpu-{f}", f"::/{f}"], check=True, env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
+    q = Qemu("vulkan", BOOT="media", VGA="virtio-venus", DISK=root, NVME=nvme)
     m = wait_for(r"drivers: started virtio-gpu for (\S+) Virtio GPU[^\n]* as pid (\d+) \(ring 3")
     pid = m.group(2) if m else "0"
     if not wait_for(r"virtio-gpu: Venus: the GPU takes Vulkan calls of programs"): failures.append("vulkan: the driver does not pass on Vulkan calls")
@@ -7463,6 +7514,7 @@ def gpu_vulkan_smoke():
     time.sleep(1.0); q.shot("vulkan-after"); check_lit("vulkan-after")
     if open("target/shots/vulkan-before.ppm", "rb").read() == open("target/shots/vulkan-after.ppm", "rb").read(): failures.append("vulkan: nothing typed after the test reached the screen")
     fractals_app(q)
+    models_app(q)
     # A driver that ends takes its workers' work with it. The one that is started in its place takes new workers.
     q.run("become admin 0000", r"admin")
     n = q.mark(); q.run("run gputest hold"); wait_for(r"gputest hold: computes on the GPU", n, 30); time.sleep(3)
@@ -8987,6 +9039,10 @@ def apps_smoke():
         z.writestr("Letters/broken.txt", b"0123456789" * 50, zipfile.ZIP_STORED)
     raw = bytearray(open(path, "rb").read()); raw[raw.index(b"0123456789" * 50) + 77] ^= 1; open(path, "wb").write(raw)
     subprocess.run(["mcopy", "-i", fat, path, "::/letters.zip"], check=True, env=env)
+    # Two models, and one that breaks off in the middle.
+    models_fixtures("target/apps-knot.stl", "target/apps-gear.obj")
+    raw = open("target/apps-knot.stl", "rb").read(); open("target/apps-half.stl", "wb").write(raw[:200_000])
+    for f in ("knot.stl", "gear.obj", "half.stl"): subprocess.run(["mcopy", "-i", fat, f"target/apps-{f}", f"::/{f}"], check=True, env=env)
     wav = "target/apps-out.wav"
     if os.path.exists(wav): os.remove(wav)
     q = Qemu("apps", DISK=disk, NVME=nvme, AUDIODEV=f"wav,id=snd0,path={wav},out.frequency=48000,out.channels=2,out.format=s16", HDA_OPTS=hda_untimed())
@@ -8994,8 +9050,8 @@ def apps_smoke():
         require(r"frame: [^\n]*locked=true", 0, 240); q.home(); signin(q)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
         q.run("become admin 0000", r"admin"); q.run("grant aurora-data everyone", r"out: [^\n]*"); q.run("become alice 1111", r"alice")
-        for app in ("calculator", "archive", "clocks", "fractals"): q.run(f"pkg install {app}", rf"out: [^\n]*installed[^\n]*{app}", 30)
-        q.run("permit archive all", r"out: [^\n]*archive may now use")
+        for app in ("calculator", "archive", "clocks", "fractals", "models"): q.run(f"pkg install {app}", rf"out: [^\n]*installed[^\n]*{app}", 30)
+        for app in ("archive", "models"): q.run(f"permit {app} all", rf"out: [^\n]*{app} may now use")
         terminal = lambda: (q.click(100, 80), time.sleep(0.4))
         def window(title, w, h, n):
             return tuple(int(v) for v in require(rf'wm: open app window "{title}" {w}x{h} at (\d+),(\d+)', n, 40).groups())
@@ -9073,6 +9129,22 @@ def apps_smoke():
             n = q.mark(); q.type("j", enter=False); require(r"proc: fractals: a Julia set", n); require(r"proc: fractals: squares in \d+ ms", n, 120); time.sleep(0.8); q.shot("app-fractals-julia")
             if "refused" in log()[n:] or re.search(r"fractals: the graphics card is gone", log()[n:]): raise RuntimeError("Fractals lost its worker")
             n = q.mark(); q.mon("sendkey ctrl-w", 0.3); require(r'wm: app window "Fractals" gone', n)
+        def models():
+            # Models, drawn by the interpreter here: something is there soon, all pixels later. It opens what Files and `open` give it, says
+            # what it cannot open, and writes no names into the log.
+            terminal()
+            for f in ("gear.obj", "half.stl"): q.run(f"dup /media/aurora-data/{f} ~/{f}")
+            n = q.mark(); q.run("open ~/gear.obj"); require(r"event: start models: ok", n, 20)
+            x, y = window("[^\"]*", 700, 500, n); require(r"proc: models: a model of 640 triangles read in \d+ ms", n, 30); require(r"proc: models: on the processor", n, 30)
+            coarse = require(r"proc: models: a picture, one for \d pixels each way, in (\d+) ms", n, 60); whole = require(r"proc: models: a picture of 700x\d+ in (\d+) ms", n, 120)
+            print(f"host: models: on the processor coarsely in {coarse.group(1)} ms, all pixels in {whole.group(1)} ms"); time.sleep(0.8); q.shot("app-models")
+            n = q.mark(); q.drag(x + 200, y + 150, x + 330, y + 190); require(r"proc: models: a picture, one for \d pixels each way", n, 60); time.sleep(4); q.shot("app-models-turned")
+            if "refused" in log()[n:] or re.search(r"models: the graphics card is gone", log()[n:]): raise RuntimeError("Models lost its worker")
+            # What breaks off in the middle is not shown as if it were whole. (Each file has a window of its own.)
+            terminal(); n = q.mark(); q.run("open ~/half.stl"); require(r"proc: models: cannot open it", n, 60); time.sleep(1.0); q.shot("app-models-cut")
+            if re.search(r"proc: models: [^\n]*(?:gear|half|knot)", log()): raise RuntimeError("Models wrote a file's name into the log")
+            n = q.mark(); q.mon("sendkey ctrl-w", 0.3); require(r'wm: app window "[^"]*" gone', n)
+            q.click(x + 480, y - 20); n = q.mark(); q.mon("sendkey ctrl-w", 0.3); require(r'wm: app window "[^"]*" gone', n)
         def notices():
             # A notification of the system: its sound, unless the person wants none, and its button that shows what it is about.
             terminal(); time.sleep(5); n = q.mark(); q.mon("sendkey print", 0.3); require(r"toast: Screenshot: ", n, 60); require(r"notifications: sounds", n); require(r"sound: stop after \d+ frames", n, 30)
@@ -9126,7 +9198,7 @@ def apps_smoke():
             if (t := log()).count("event: start archive: ok") != 1 or t.count("event: start clocks: ok") != 1: failures.append("windows: a program was started more than once")
         # Each on its own, so that all that is wrong shows in one run. (The last one turns the machine off and on.)
         first = ""
-        for app in (calculator, archive, clocks, fractals, notices, languages, windows):
+        for app in (calculator, archive, clocks, fractals, models, notices, languages, windows):
             try: app()
             except RuntimeError as e:
                 failures.append(f"{app.__name__}: {e}"); q.shot(f"app-{app.__name__}-stuck"); print("FAILED", failures[-1])
