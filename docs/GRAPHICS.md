@@ -178,6 +178,11 @@ Rules in the desktop:
   saying where (`dirty_all`) damages the whole screen. A full redraw from an entry point (`handle`, `tick`)
   that recorded no damage of its own also damages the whole screen (`settle`). So does a render with nothing
   recorded. A change that forgets to record its damage is still drawn in full, never lost.
+- **A frame that looks like the last one shows nothing.** A program may draw its window again as it was: a clock whose
+  tenths are the same, a list that was read again. The desktop compares the window, finds no difference, and if nothing else
+  asked for the frame either it reports no rectangles: nothing is drawn, copied or sent to the display
+  (`Compositor::is_still`). Test images draw such a frame all the same and compare it with the one before. The program still
+  hears that its picture was presented.
 - **Confined changes say where.** The clock damages only the bar. Process output and a new prompt damage only
   Terminal's window. Typing and editing in Terminal, moving the selection in Files and scrolling Notes damage
   only that window (`mark_content`). The pointer's old and new spots join any partial damage.
@@ -186,7 +191,7 @@ Rules in the desktop:
 The render outcome carries the rectangles to the kernel (deskipc version 2). The kernel copies only those
 rows from `desktopd` and presents only them (`Framebuffer::present_rects`). It copies the whole picture when
 its copy is new: the first frame, a new size, or a `desktopd` started after a failure. It also copies the
-whole picture when the outcome holds no rectangles or more than 16.
+whole picture when the outcome holds more than 16 rectangles. One that holds none leaves the picture as it is.
 
 For display drivers, the kernel keeps both interfaces:
 

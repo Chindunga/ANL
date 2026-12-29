@@ -32,6 +32,8 @@ pub(super) struct Shots {
 }
 
 impl Shots {
+    /// A picture was asked for, and the next frame takes it.
+    pub(super) fn waits(&self) -> bool { self.asked.is_some() }
     pub(super) fn picking(&self) -> bool { self.pick.is_some() }
     /// Something is to be written.
     pub(super) fn busy(&self) -> bool { !self.out.is_empty() }

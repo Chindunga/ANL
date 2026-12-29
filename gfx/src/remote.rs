@@ -414,6 +414,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
     o.trace = core::mem::take(&mut d.trace);
     o.media_requests = core::mem::take(&mut d.media_requests);
     d.focus_events();
+    debug_assert!(d.surface_events.iter().all(|e| crate::sysabi::surf_ev_of_desktop(e.1)), "a kind of event the kernel does not pass on");
     o.surface_events = core::mem::take(&mut d.surface_events).into_iter().map(|(id, k, a, b)| (id, k as u32, a as u32, b as u32)).collect();
     o.wake = d.next_wake();
     o

@@ -8632,7 +8632,11 @@ def apps_smoke():
             n = q.mark(); q.run("run clocks", r"started clocks as pid \d+"); x, y = window("Clock", 340, 420, n); require(r"proc: clocks: ready, 3 places", n, 30); time.sleep(0.8)
             n = q.mark(); q.type("auckland"); require(r"proc: clocks: 4 places", n); time.sleep(0.5); q.shot("app-clocks")
             q.mon("sendkey ctrl-2", 0.5); n = q.mark(); q.type("4 s"); require(r"proc: clocks: timer set to 4 s", n); time.sleep(1); q.shot("app-clocks-timer")
-            require(r"proc: clocks: timer over, told", n, 20); require(r"toast: Clock .{1,3} Timer: 0:04 is over", n, 10)
+            require(r"proc: clocks: timer over, told", n, 20)
+            # It drew itself some thirty times meanwhile, mostly as it was: that is not to send the whole screen each time.
+            whole = len(re.findall(r"frame: [^\n]* 1024 kpx", log()[n:]))
+            if whole > 4: raise RuntimeError(f"the whole screen was sent {whole} times while a timer ran")
+            require(r"toast: Clock .{1,3} Timer: 0:04 is over", n, 10)
             require(r"toast: 2 button\(s\)", n, 10); require(r"proc: clocks: rings", n, 10); require(r"sound: start\n", n, 10); time.sleep(4.6); q.shot("app-clocks-over")
             # From its notification: once more, then stopped, with the keyboard in the notification centre. (It rings by itself until then.)
             n = q.mark(); q.click(1205, 126); require(r"notification: button 2", n); require(r"proc: clocks: 1 more minute", n)

@@ -514,11 +514,11 @@ impl Screen {
     pub fn idle_reset(&mut self, p: &mut dyn Provider) {
         match self { Screen::Local(d) => d.idle_ms = 0, _ => { self.go(Cmd::IdleReset, p); } }
     }
-    /// Draws everything; returns the picture and the rectangles of it that changed (the whole picture when
-    /// the desktop could not say, or the kernel's copy of it is new).
+    /// Draws everything; returns the picture and the rectangles of it that changed: the whole picture when the kernel's copy of it is
+    /// new, none when it looks as it did (or only the GPU layer moved).
     pub fn render(&mut self, p: &mut dyn Provider) -> (&Canvas, Vec<(usize, usize, usize, usize)>) {
         let mut rects: Vec<(usize, usize, usize, usize)> = Vec::new();
-        let mut layer_only = false;
+        let mut same = false;
         if let Screen::Remote(r, _) = self {
             let before = r.pid;
             if let Some(o) = self.go(Cmd::Render, p) {
@@ -530,10 +530,10 @@ impl Screen {
                         (damage, r.layer) = r.cmd(Cmd::Render, p).map(|o| (o.damage, None)).unwrap_or_default();
                         r.fresh = true;
                     }
-                    // Only the GPU layer moved: nothing of the desktop is copied (no rectangles otherwise means all).
-                    layer_only = r.layer.is_some() && damage.is_empty() && !r.fresh;
+                    // (A desktop that cannot say what changed names the whole picture.)
+                    same = damage.is_empty() && !r.fresh;
                     let (w, h) = (r.back.w, r.back.h);
-                    let partial = !layer_only && !r.fresh && !damage.is_empty() && damage.len() <= aurora_gfx::damage::MAX_RECTS;
+                    let partial = !same && !r.fresh && damage.len() <= aurora_gfx::damage::MAX_RECTS;
                     if partial {
                         for (x0, y0, x1, y1) in damage {
                             let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, (x1 as usize).min(w), (y1 as usize).min(h));
@@ -542,7 +542,7 @@ impl Screen {
                             rects.push((x0, y0, x1, y1));
                         }
                     }
-                    if rects.is_empty() && !layer_only {
+                    if rects.is_empty() && !same {
                         if r.fresh { crate::video::stats::add(&crate::video::stats::FRESH, 1); }
                         if r.pull(0, 0, w, h) { r.fresh = false; }
                         rects.push((0, 0, w, h));
@@ -557,7 +557,7 @@ impl Screen {
                 (d.back(), rects)
             }
             Screen::Remote(r, _) => {
-                if rects.is_empty() && !layer_only { rects.push((0, 0, r.back.w, r.back.h)); }
+                if rects.is_empty() && !same { rects.push((0, 0, r.back.w, r.back.h)); }
                 (&r.back, rects)
             }
         }

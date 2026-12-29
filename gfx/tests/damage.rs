@@ -218,3 +218,49 @@ fn a_toast_blurs_only_its_own_screen() {
     };
     assert!(drawn(0) == drawn(0xFF_FFFF));
 }
+
+/// A program that draws again what its window shows already costs the screen nothing; anything else that comes with such a
+/// frame is still shown.
+#[test]
+fn a_frame_that_changes_nothing_shows_nothing() {
+    let p = &mut Full::default();
+    for verify in [false, true] {
+        let mut d = Desktop::new(1280, 800, fonts(), p, Vec::new(), "08:30".into());
+        d.set_verify(verify);
+        let addr = d.surface_new(7, 200, 100, "Pad").expect("room for it") as *mut u32;
+        for _ in 0..3 { d.surface_commit(7); d.render(); d.take_damage(); }
+        let shown = d.back().px.clone();
+        d.surface_commit(7);
+        d.render();
+        assert_eq!(d.take_damage(), [], "the same picture again");
+        assert!(d.back().px == shown);
+
+        // SAFETY: the window's pixels, 200 x 100, stay where they are until its size changes.
+        unsafe { addr.add(200 * 10 + 5).write(0x12_3456) };
+        d.surface_commit(7);
+        d.render();
+        let changed: Vec<usize> = d.back().px.iter().zip(&shown).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i).collect();
+        let [at] = changed[..] else { panic!("{} pixels changed", changed.len()) };
+        let (x, y) = ((at % 1280) as u32, (at / 1280) as u32);
+        let v = d.take_damage();
+        assert!(v.iter().any(|r| (r.x0..r.x1).contains(&x) && (r.y0..r.y1).contains(&y)) && v.iter().map(|r| r.area()).sum::<u64>() < 10_000, "{v:?}");
+
+        // The pointer moved meanwhile: where it was and where it is.
+        d.handle(Event::Pointer { x: 900, y: 600 }, p);
+        d.surface_commit(7);
+        let before = d.back().px.clone();
+        d.render();
+        let v = d.take_damage();
+        assert!(!v.is_empty() && v.iter().map(|r| r.area()).sum::<u64>() < 10_000, "{v:?}");
+        for (i, _) in d.back().px.iter().zip(&before).enumerate().filter(|(_, (a, b))| a != b) {
+            assert!(v.iter().any(|r| (r.x0..r.x1).contains(&((i % 1280) as u32)) && (r.y0..r.y1).contains(&((i / 1280) as u32))), "{i} changed, not in {v:?}");
+        }
+        d.surface_commit(7);
+        d.render();
+        assert_eq!(d.take_damage(), [], "the pointer rests");
+        // A frame nobody gave a reason for is shown whole, as before.
+        d.render();
+        assert_eq!(d.take_damage().iter().map(|r| r.area()).sum::<u64>(), 1280 * 800);
+        assert!(!d.trace.iter().any(|t| t.contains("changed outside")), "{:?}", d.trace);
+    }
+}

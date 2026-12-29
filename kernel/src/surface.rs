@@ -486,7 +486,9 @@ impl Surfaces {
         let locked = desk.locked();
         for (id, kind, a, b) in desk.take_surface_events() {
             let Ok(kind) = u8::try_from(kind) else { continue };
-            if !matches!(kind, sysabi::SURF_EV_KEY | sysabi::SURF_EV_SPECIAL | sysabi::SURF_EV_CLICK | sysabi::SURF_EV_CLOSED | sysabi::SURF_EV_POINTER | sysabi::SURF_EV_FOCUS | sysabi::SURF_EV_DROP | sysabi::SURF_EV_SCROLL | sysabi::SURF_EV_SIZE | sysabi::SURF_EV_DROP_TEXT | sysabi::SURF_EV_MENU) || (locked && kind != sysabi::SURF_EV_CLOSED) { continue; }
+            // While the screen is locked a program hears only that its window closed, takes another size or lost the keyboard.
+            let quiet = kind == sysabi::SURF_EV_CLOSED || kind == sysabi::SURF_EV_SIZE || (kind == sysabi::SURF_EV_FOCUS && a == 0);
+            if !sysabi::surf_ev_of_desktop(kind) || (locked && !quiet) { continue; }
             let Some(k) = self.list.iter().position(|s| s.id == id && dp == Some(s.dpid)) else { continue };
             let mut m = [0u8; sysabi::SURF_MSG_LEN];
             m[0] = sysabi::SURF_MSG;

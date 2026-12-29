@@ -559,6 +559,8 @@ pub struct Desktop {
     shelf_drawn: [bool; 6],
     /// The window that had the keyboard's outline around it then.
     outline_drawn: Option<Rect>,
+    /// What the reader's caption said when it was drawn last (empty: it did not show).
+    caption_drawn: String,
     /// Settings chosen in a window or with a key that the shell has yet to carry out: what they answer is not for the Terminal.
     asked_quietly: Vec<(String, String)>,
     pub dark: bool,
@@ -672,7 +674,7 @@ impl Desktop {
             user: p.user_name(), admin: p.is_admin(), home,
             cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, zoom_unsaved: false, keys_lead: false, view_at: None, sprite, saved, saved_at: None, drag: None, layers_ok: false, lift: None, lift_seq: 0, resize: None, button: false,
             backdrop: None, trace: Vec::new(), shelf_focus: None, keyboard_window: false,
-            locked: None, lock_bg: None, toast: None, toast_at: 0.0, noted: 0, shelf_drawn: [false; 6], outline_drawn: None, asked_quietly: Vec::new(), own_asked: None, own_shown: String::new(), again: Default::default(), dark: false, now: 0, input_ms: 0, pressed: (0, 0, 0, 0), term_drag: None, last_input: 0, shift: false, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
+            locked: None, lock_bg: None, toast: None, toast_at: 0.0, noted: 0, shelf_drawn: [false; 6], outline_drawn: None, caption_drawn: String::new(), asked_quietly: Vec::new(), own_asked: None, own_shown: String::new(), again: Default::default(), dark: false, now: 0, input_ms: 0, pressed: (0, 0, 0, 0), term_drag: None, last_input: 0, shift: false, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
             access: Access::default(), locale: intl::find("en-GB").unwrap_or(intl::DEFAULT), typing: typing::Typing::default(), announced: String::new(), announced_way: Vec::new(), announced_said: Vec::new(), ring: None, caption: String::new(), announced_note: String::new(), ime: None, ime_caption: String::new(),
         };
         d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
@@ -1089,7 +1091,7 @@ impl Desktop {
         r
     }
 
-    /// What changed since the last call: rectangles to present, or the whole screen.
+    /// What changed since the last call: rectangles to present, or the whole screen; none when the last frame looks like the one before.
     pub fn take_damage(&mut self) -> Vec<Region> { self.comp.take_damage() }
     /// The frame to present.
     pub fn back(&self) -> &Canvas { &self.comp.back }
@@ -4818,6 +4820,13 @@ impl Desktop {
         if self.locked.is_some() { self.comp.present_full(); } else { self.settle_bodies(); }
         self.update_lift();
         self.prof = [tsc() - t0, 0, 0, 0];
+        // Programs drew what was there already. The screen stays as it is, unless what is drawn with every frame is elsewhere now.
+        if self.comp.is_still() && !self.nothing_moved() {
+            let (ox, oy) = self.sprite_origin();
+            self.comp.also(desk_region(self.comp.fold, ox, oy, ox + self.sprite.w as i32, oy + self.sprite.h as i32));
+        }
+        // (Test images draw it all the same, to see that this is so.)
+        if self.comp.is_still() && !self.comp.verify { return &self.comp.back; }
         let partial = self.comp.partial();
         // What follows from other things and is drawn with the windows: where it is not as it was drawn last.
         if partial && self.shelf_marks() != self.shelf_drawn { self.dirty_shelf(); }
@@ -4837,7 +4846,7 @@ impl Desktop {
             self.comp.also(Region::from_i32(x, y, x + 184, y + 44));
             if self.ime.is_none() { self.ime_caption.clear(); }
         }
-        if partial && self.access.reader && !self.caption.is_empty() {
+        if partial && !(self.caption_now().is_empty() && self.caption_drawn.is_empty()) {
             let r = self.caption_rect();
             self.comp.also(Region::from_i32(r.x as i32 - 2, r.y as i32 - 2, (r.x + r.w) as i32 + 2, (r.y + r.h) as i32 + 2));
         }
@@ -4854,6 +4863,13 @@ impl Desktop {
         if let Some(before) = before { self.comp.check_frame(before); }
         self.trace.append(&mut self.comp.trace);
         &self.comp.back
+    }
+
+    /// Whether what is drawn with every frame, without being damage of its own, is as it was in the last one: the pointer, the
+    /// shelf's marks, the reader's outline, a toast on its way and the captions; and nobody waits for a picture of the screen.
+    fn nothing_moved(&mut self) -> bool {
+        self.lift.is_none() && self.saved_at == Some(self.sprite_origin()) && self.shelf_marks() == self.shelf_drawn && self.outline() == self.outline_drawn && self.caption_now() == self.caption_drawn
+            && (self.toast.is_none() || self.toast_at == self.toast_dx()) && self.ime.is_none() && self.ime_caption.is_empty() && !self.shots.waits()
     }
 
     /// Presents all of the glass at `r` again if something under it is, or if it is not where it was drawn.
@@ -4961,6 +4977,9 @@ impl Desktop {
     /// Where the screen reader's caption strip goes: under the bar, centred.
     fn caption_rect(&self) -> Rect { let w = (self.w as f32 - 160.0).min(900.0); Rect::new((self.w as f32 - w) * 0.5, BAR_H + 6.0, w, 40.0) }
 
+    /// What the reader's caption says; empty: it does not show.
+    fn caption_now(&self) -> &str { if self.access.reader { &self.caption } else { "" } }
+
     fn draw_caption(&mut self) {
         if self.ime.is_some() {
             let (x, y) = (self.w as f32 - 220.0, self.h as f32 - 140.0);
@@ -4968,7 +4987,8 @@ impl Desktop {
             let t = self.ime_caption.clone();
             self.fonts.draw_centered(&mut self.comp.back, crate::text::Face::Semibold, 17.0, x + 90.0, y + 26.0, &t, WHITE, 1.0);
         }
-        if !self.access.reader || self.caption.is_empty() { return; }
+        self.caption_drawn = String::from(self.caption_now());
+        if self.caption_drawn.is_empty() { return; }
         let r = self.caption_rect();
         self.comp.back.fill_rrect(r.x, r.y, r.w, r.h, 12.0, BLACK, 0.88);
         self.comp.back.stroke_rrect(r.x, r.y, r.w, r.h, 12.0, 1.5, if self.access.contrast { crate::theme::CONTRAST_ACCENT } else { WHITE }, 0.6);

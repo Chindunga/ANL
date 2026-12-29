@@ -513,6 +513,12 @@ pub const SURF_EV_DROP_TEXT: u8 = 11;
 pub const SURF_EV_NOTICE: u8 = 13;
 /// ABI 1.35.
 pub const SURF_EV_MENU: u8 = 12;
+/// Whether the desktop sends a program events of this kind. The kernel passes on no others: a new kind goes in here too.
+/// (`SURF_EV_PRESENTED` is the kernel's own.)
+pub const fn surf_ev_of_desktop(kind: u8) -> bool {
+    matches!(kind, SURF_EV_KEY | SURF_EV_SPECIAL | SURF_EV_CLICK | SURF_EV_CLOSED | SURF_EV_POINTER | SURF_EV_FOCUS | SURF_EV_DROP
+        | SURF_EV_SCROLL | SURF_EV_SIZE | SURF_EV_DROP_TEXT | SURF_EV_MENU | SURF_EV_NOTICE)
+}
 pub const SURF_PTR_DOWN: i32 = 1;
 pub const SURF_PTR_UP: i32 = 2;
 pub const SURF_PTR_MOVE: i32 = 3;

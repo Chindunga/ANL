@@ -237,12 +237,14 @@ pub struct Compositor {
     pub trace: Vec<String>,
     /// The next frame may damage nothing: only a GPU layer moved (`layer_moved`).
     layer_frame: bool,
+    /// The windows drawn for this frame look as they did, and nothing else asked for it: there is nothing to present.
+    still: bool,
 }
 
 impl Compositor {
     pub fn new(w: usize, h: usize) -> Self {
         Self { fold: None, w, h, under: Canvas::new(w, h, 0), back: Canvas::new(w, h, 0), damage: Damage::new(w as u32, h as u32), marks: 0,
-               needs_compose: true, verify: false, checks_held: false, ever_held: false, misses: 0, clipped: 0, checks: 0, body_diffs: 0, composed_px: 0, multi: false, whole_from: None, whole_seen: Vec::new(), trace: Vec::new(), layer_frame: false }
+               needs_compose: true, verify: false, checks_held: false, ever_held: false, misses: 0, clipped: 0, checks: 0, body_diffs: 0, composed_px: 0, multi: false, whole_from: None, whole_seen: Vec::new(), trace: Vec::new(), layer_frame: false, still: false }
     }
 
     // ------------------------------------------------------------ damage
@@ -273,11 +275,14 @@ impl Compositor {
     fn whole_at(&mut self) { if self.verify && self.whole_from.is_none() { self.whole_from = Some(core::panic::Location::caller()); } }
     pub fn needs_compose(&self) -> bool { self.needs_compose }
     /// Diffs found nothing and nothing else asked: no composition is needed after all.
-    pub fn drop_compose_if_undamaged(&mut self) { if self.damage.is_empty() { self.needs_compose = false; } }
+    pub fn drop_compose_if_undamaged(&mut self) { if self.damage.is_empty() { self.needs_compose = false; self.still = !self.layer_frame; } }
+    /// Whether nothing of this frame differs from the last (see `still`).
+    pub fn is_still(&self) -> bool { self.still && self.damage.is_empty() }
     pub fn damage(&self) -> &Damage { &self.damage }
     pub fn take_damage(&mut self) -> Vec<Region> {
-        // A frame where only a GPU layer moved: no rectangles at all (otherwise none means the whole screen).
-        if core::mem::take(&mut self.layer_frame) && self.damage.is_empty() { self.whole_from = None; return Vec::new(); }
+        // A frame where only a GPU layer moved, or nothing at all changed: no rectangles (a frame that did not say why has the whole screen).
+        let (layer, still) = (core::mem::take(&mut self.layer_frame), core::mem::take(&mut self.still));
+        if (layer || still) && self.damage.is_empty() { self.whole_from = None; return Vec::new(); }
         if self.verify && (self.damage.is_full() || self.damage.is_empty()) {
             // Test images: name each place that made a frame whole, the first time it does.
             let at = self.whole_from.map_or_else(|| String::from("nothing recorded"), |l| format!("{}:{}", l.file().rsplit('/').next().unwrap_or(""), l.line()));
@@ -402,7 +407,7 @@ impl Compositor {
     // ------------------------------------------------------------ frames
 
     /// Test images: the frame as the screen shows it now, to check the next one against.
-    pub fn snapshot(&self) -> Option<Vec<u32>> { (self.verify && !self.checks_held && self.partial()).then(|| self.back.px.clone()) }
+    pub fn snapshot(&self) -> Option<Vec<u32>> { (self.verify && !self.checks_held && (self.partial() || self.is_still())).then(|| self.back.px.clone()) }
 
     /// Every pixel that changed since `before` must lie in a reported region; if not, report it and present
     /// the whole screen.
