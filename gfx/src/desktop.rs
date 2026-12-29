@@ -1206,7 +1206,8 @@ impl Desktop {
     }
     /// How large everything is, for the log and the Terminal.
     pub(crate) fn scale_said(&self) -> String {
-        format!("scale {}%{}, {}x{} points on {}x{} pixels", self.scale.percent(), if self.settings.look.scale.is_none() { " (automatic)" } else { "" }, self.w, self.h, self.screen.0, self.screen.1)
+        let how = match self.settings.look.scale { None => String::from(" (automatic)"), Some(s) if s != self.scale => format!(" (no room for {}%)", s.percent()), _ => String::new() };
+        format!("scale {}%{}, {}x{} points on {}x{} pixels", self.scale.percent(), how, self.w, self.h, self.screen.0, self.screen.1)
     }
     pub fn scale(&self) -> Scale { self.scale }
     /// Another scale, in percent, or (none) the one that suits the screen. The windows keep their sizes in points, as far as the
@@ -1227,6 +1228,8 @@ impl Desktop {
         (self.scale, self.w, self.h) = (s, s.points(pw), s.points(ph));
         let wall = core::mem::replace(&mut self.wall, Canvas::new(0, 0, 0));
         self.wall = if self.wall_kind == OWN_WALL { wall.with_scale(s) } else { drop(wall); chrome::wallpaper_kind(self.wall_kind, pw, ph, s) };
+        self.settings.look.thumbs.clear();
+        if self.wall_kind == OWN_WALL { self.settings.look.own_thumb = Some(self.thumb(&self.wall)); }
         self.sprite = chrome::cursor_sprite(self.accent, s);
         self.saved = vec![0; self.sprite.w * self.sprite.h];
         (self.lock_bg, self.backdrop, self.lift, self.drag, self.resize, self.view_at) = (None, None, None, None, None, None);
@@ -3634,7 +3637,6 @@ impl Desktop {
         self.settings.page = i;
         match i {
             1 => self.refresh_perms(p, None),
-            2 => self.ensure_thumbs(),
             3 => self.refresh_health(p),
             5 => self.refresh_backups(p),
             6 => self.refresh_wifi_page(p),
@@ -4693,6 +4695,7 @@ impl Desktop {
     }
 
     fn render_body(&mut self, i: usize) {
+        if self.wins[i].app == App::Settings && self.settings.page == 2 { self.ensure_thumbs(); }
         let (turned, scale) = (self.locale.rtl, self.scale);
         let pal = self.pal();
         let ring = self.ring.filter(|r| r.0 == self.wins[i].app).map(|r| r.1);

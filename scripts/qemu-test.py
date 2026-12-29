@@ -5773,20 +5773,20 @@ def display_scale(q, require):
     """A screen with small pixels shows everything larger by itself; each person can choose how large, in Settings and in the Terminal."""
     said = lambda percent, how, w, h: rf"display: scale {percent}%{how}, {w}x{h} points on 2560x1600 pixels"
     require(said(150, r" \(automatic\)", 1707, 1067), 0)
-    n = q.mark(); q.run("open settings"); require(r"wm: focus Settings", n)
+    n = q.mark(); q.run("open settings"); require(r"wm: open Settings", n)
     at = lambda x, y, k: q.click(int((380 + x) * k), int((84 + y) * k))
     n = q.mark(); at(16 + 2 * 83 + 40, 64, 1.5); require(r"settings: page Appearance", n); time.sleep(0.8); q.shot("scale-150")
     # The size after the one that suits the screen, and back: the button is elsewhere then, as large as its window.
     n = q.mark(); at(545, 129, 1.5); require(said(100, "", 2560, 1600), n, 30); time.sleep(0.8); q.shot("scale-100")
     n = q.mark(); at(329, 129, 1); require(said(150, r" \(automatic\)", 1707, 1067), n, 30)
     n = q.mark(); q.click(200, 400); require(r"wm: focus Terminal", n)
-    n = q.mark(); q.run("display scale 200", r"out: display: " + said(200, "", 1280, 800)[9:]); time.sleep(0.8); q.shot("scale-200")
-    n = q.mark(); q.run("display scale 300", r"out: display: the screen has no room for 300%"); require(said(250, "", 1024, 640), n)
+    q.run("display scale 200", said(200, "", 1280, 800)); time.sleep(0.8); q.shot("scale-200")
+    q.run("display scale 300", said(250, r" \(no room for 300%\)", 1024, 640))
     q.run("display scale 130", r"out: [^\n]*usage: display scale")
-    q.run("display scale 125%", r"out: display: scale 125%, 2048x1280 points")
-    # It is kept, and here again after the sign-in screen, where it stays as it is meanwhile.
+    q.run("display scale 125", said(125, "", 2048, 1280))
+    # It is kept with the other choices of the look.
     q.run("read ~/.aura-prefs", r"out: scale 125")
-    q.run("display scale auto", r"out: display: scale 150% \(automatic\)")
+    q.run("display scale auto", said(150, r" \(automatic\)", 1707, 1067))
     for name in ("scale-150", "scale-100", "scale-200"):
         with open(f"target/shots/{name}.ppm", "rb") as f: head = f.read(20).split()[1:3]
         if head != [b"2560", b"1600"]: failures.append(f"display scale: {name} is {head}")

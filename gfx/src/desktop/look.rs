@@ -86,7 +86,7 @@ impl Desktop {
         self.lock_bg = None;
     }
 
-    /// Builds the wallpaper thumbnails the first time Appearance is shown.
+    /// Builds the wallpaper thumbnails when Appearance is shown the first time, or with another scale.
     pub(super) fn ensure_thumbs(&mut self) {
         if self.settings.look.thumbs.len() == WALLPAPERS.len() { return; }
         let mut v = Vec::new();
@@ -96,7 +96,7 @@ impl Desktop {
         }
         self.settings.look.thumbs = v;
     }
-    fn thumb(&self, wall: &Canvas) -> Canvas { chrome::thumbnail(wall, sysui::THUMB_W as usize, sysui::THUMB_H as usize) }
+    pub(super) fn thumb(&self, wall: &Canvas) -> Canvas { chrome::thumbnail(wall, sysui::THUMB_W as usize, sysui::THUMB_H as usize) }
 
     // ------------------------------------------------------------ choosing
 
@@ -266,7 +266,6 @@ impl Desktop {
                 // (None: only how it is now.)
                 if !value.is_empty() { self.set_scale(value.parse().ok()); self.mark(App::Settings); }
                 out.push(format!("{}display: {}", ok, self.scale_said()));
-                if self.settings.look.scale.is_some_and(|s| s != self.scale) { out.push(format!("display: the screen has no room for {}%", value)); }
             }
             "accent" => { self.set_look(self.settings.look.wall, accent(value)); out.push(format!("{}accent: {}", ok, value)); }
             // The next line says whether it is shown.

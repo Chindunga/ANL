@@ -253,6 +253,7 @@ fn how_large_everything_is() {
     let say = |t: &mut T, v: &str| { t.d.shell_effects(vec![Effect::Look("scale".into(), v.into())], &mut t.p); t.draw(); };
     say(&mut t, "300");
     assert_eq!(now(&t).0, 250);
+    assert!(t.d.trace.iter().any(|l| l == "display: scale 250% (no room for 300%), 1024x640 points on 2560x1600 pixels"));
     say(&mut t, "");
     assert_eq!(now(&t).0, 250);
     say(&mut t, "auto");
