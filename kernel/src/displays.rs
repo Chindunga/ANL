@@ -179,6 +179,8 @@ pub(crate) fn display_call(set: Option<(u32, &str)>) -> Result<Vec<String>, Stri
     match set {
         None => {
             let (pw, ph) = x86_64::instructions::interrupts::without_interrupts(|| { let s = video::SCREEN.lock(); (s.w, s.h) });
+            // Without a display driver the picture is the firmware's.
+            let (pw, ph) = if pw == 0 { let (w, h) = DISPLAY_MODES.lock().current; (w as _, h as _) } else { (pw, ph) };
             let x = video::exts();
             let d = udrv::DISPLAYS.lock();
             let mut out = alloc::vec![format!("output 0  {}x{}  primary: menu bar, Dock and dialogs{}", pw, ph, crate::monitor::said(0))];
