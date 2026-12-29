@@ -4263,7 +4263,7 @@ def backup_smoke():
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n, 10)
         q.run("sum /public/beside.bin", r"out: [^\n]*" + film_sum, 120); q.run('sum "/public/FILM copy 2.BIN"', r"out: [^\n]*" + film_sum, 120)
         if re.search(r"changed; retry", log()[n:]): raise RuntimeError("one copy stopped the other")
-        q.run('drop /public/beside.bin "/public/FILM copy 2.BIN"')
+        q.run("drop /public/beside.bin"); q.run('drop "/public/FILM copy 2.BIN"')
         n = q.mark(); q.run("open files"); require(r"wm: focus Files", n, 10); q.mon("sendkey shift-delete", 0.3); q.mon("sendkey tab", 0.3); q.mon("sendkey ret", 0.3); require(r"files: delete FILM copy\.BIN: done", n, 20)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n, 10); q.run("shut files")
         q.run("drop /media/aurora-data/film.bin")
