@@ -72,7 +72,7 @@ impl Desktop {
     fn printers_add(&mut self, uri: String, name: String, p: &mut dyn Provider) -> bool {
         if !self.admin || self.settings.printers.known(&uri) { return false; }
         let tls = uri.starts_with("ipps://");
-        let done = self.printers_do(&format!("add {} {}", name, uri), |_| if tls { format!("{} was added. Compare its certificate before it is used.", name) } else { format!("{} was added.", name) }, p);
+        let done = self.printers_do(&format!("add {} {}", name, uri), |_| if tls { tf("{} was added. Compare its certificate before it is used.", &[&name]) } else { tf("{} was added.", &[&name]) }, p);
         let s = &mut self.settings.printers;
         if done { if let Some(i) = s.rows.iter().position(|r| r.name == name) { s.sel = i; } s.asked.push(name); }
         done
@@ -89,13 +89,13 @@ impl Desktop {
     fn printers_add_typed(&mut self, p: &mut dyn Provider) {
         let s = &self.settings.printers;
         let Some(uri) = s.typed() else {
-            if !s.address.is_empty() { let s = &mut self.settings.printers; (s.ok, s.msg) = (false, String::from("That is no address of a printer: ipp:// or ipps://, its name, and where it is there.")); }
+            if !s.address.is_empty() { let s = &mut self.settings.printers; (s.ok, s.msg) = (false, String::from(tr("That is no address of a printer: ipp:// or ipps://, its name, and where it is there."))); }
             return;
         };
         if let Some(i) = s.rows.iter().position(|r| r.uri == uri) {
             // It is there already: that one is shown.
             let s = &mut self.settings.printers;
-            (s.sel, s.ok, s.msg) = (i, true, format!("{} has this address already.", s.rows[i].name));
+            (s.sel, s.ok, s.msg) = (i, true, tf("{} has this address already.", &[&s.rows[i].name]));
             s.address.clear();
             self.trace.push(String::from("printers: that address is known"));
             self.mark_content(App::Settings);
@@ -108,15 +108,15 @@ impl Desktop {
     /// One of the chosen printer's buttons.
     fn printers_action(&mut self, k: usize, p: &mut dyn Provider) {
         let s = &self.settings.printers;
-        let ((word, on), Some(r)) = (printers::actions(s, self.admin)[k], s.chosen().cloned()) else { return };
+        let ((_, on), Some(r)) = (printers::actions(s, self.admin)[k], s.chosen().cloned()) else { return };
         if !on { return; }
         let n = r.name;
-        match (k, word) {
-            (0, _) => { self.printers_do(&format!("default {}", n), |_| format!("Documents go to {} when no other is chosen.", n), p); }
-            (1, "Ask again") => { self.printers_do(&format!("check {}", n), |_| format!("Asking {} what it is.", n), p); }
+        match (k, printers::trusting(&self.settings.printers)) {
+            (0, _) => { self.printers_do(&format!("default {}", n), |_| tf("Documents go to {} when no other is chosen.", &[&n]), p); }
+            (1, false) => { self.printers_do(&format!("check {}", n), |_| tf("Asking {} what it is.", &[&n]), p); }
             // The one that is shown, whatever it shows by now.
-            (1, _) => { self.printers_do(&format!("trust {} {}", n, r.shown), |_| format!("{} is trusted by its certificate now.", n), p); }
-            _ => { self.printers_do(&format!("remove {}", n), |_| format!("{} was removed.", n), p); }
+            (1, _) => { self.printers_do(&format!("trust {} {}", n, r.shown), |_| tf("{} is trusted by its certificate now.", &[&n]), p); }
+            _ => { self.printers_do(&format!("remove {}", n), |_| tf("{} was removed.", &[&n]), p); }
         }
     }
 

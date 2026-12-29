@@ -1320,7 +1320,9 @@ Status of each work item:
   and are not saved.
 - **Locales and catalogs:** the `intl` crate provides six locales: en-US, en-GB, de-DE, fr-FR, ar-EG and he-IL.
   - Each has number, date and clock formats, native digits and CLDR plural rules.
-  - The catalogs hold 56 messages in five languages, with no missing entries.
+  - The catalogs hold 56 messages in five languages, with no missing entries. Four more tables have the menus, the
+    desktop's words, the notifications and what the system says of itself (about 700 texts;
+    [ACCESSIBILITY.md](ACCESSIBILITY.md)). English still: the Terminal, and the SDK's own words.
   - The bar clock follows `locale`.
 - **Shaping, bidi, font fallback:** `rustybuzz` shapes the text and `unicode-bidi` orders the runs.
   - desktopd adds Noto Sans Arabic and Hebrew fallback fonts.

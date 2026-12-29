@@ -80,15 +80,15 @@ impl Desktop {
         s.ok = has;
         let msg = match (has, key) {
             (true, "discoverable" | "network-time") => { s.net = Some((now + NAMED_MS, now)); String::new() }
-            (true, "timezone") => { s.query.clear(); format!("The time zone is {} now.", value.replace('_', " ")) }
+            (true, "timezone") => { s.query.clear(); tf("The time zone is {} now.", &[&(value.replace('_', " "))]) }
             (true, _) => {
                 s.name = None;
                 s.net = Some((now + NAMED_MS, now));
                 // The Terminal says on which computer it is.
                 self.term.prompt = p.prompt();
-                format!("The computer is called {} now.", value)
+                tf("The computer is called {} now.", &[&value])
             }
-            (false, _) => String::from("The settings service did not take the change. Try again."),
+            (false, _) => String::from(tr("The settings service did not take the change. Try again.")),
         };
         self.settings.region.msg = msg;
         self.mark_content(App::Terminal);
@@ -148,7 +148,7 @@ impl Desktop {
         let s = &mut self.settings.region;
         (s.ok, s.msg) = match result {
             // What the clock says now, it says when it has been set.
-            Ok(_) => { s.when = None; s.net = Some((self.now + NAMED_MS, self.now + LOOK_MS)); (true, format!("The clock is set to {}.", when)) }
+            Ok(_) => { s.when = None; s.net = Some((self.now + NAMED_MS, self.now + LOOK_MS)); (true, tf("The clock is set to {}.", &[&when])) }
             Err(e) => (false, e),
         };
         self.mark_content(App::Settings);

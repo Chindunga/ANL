@@ -135,7 +135,7 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h
         }
     }
     if !s.msg.is_empty() {
-        let t = f.fit(Face::Regular, T_SMALL, &s.msg, p.w - 44.0, "\u{2026}");
+        let t = f.fit(Face::Regular, T_SMALL, &told(&s.msg), p.w - 44.0, "\u{2026}");
         f.draw(cv, Face::Regular, T_SMALL, p.x + 22.0, p.y + 116.0, &t, ROSE, 1.0, 0.0);
     }
     let (cancel, go) = buttons(w, h);

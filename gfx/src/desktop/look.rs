@@ -166,7 +166,7 @@ impl Desktop {
             let folder = if p.list(&folder).is_ok() { folder } else { self.home.clone() };
             self.navigate(&folder, p);
             self.ensure_open(App::Files, p);
-            self.hint("Choose a picture", "Right-click it and choose Use as Wallpaper.");
+            self.hint(tr("Choose a picture"), tr("Right-click it and choose Use as Wallpaper."));
         } else if self.wall_kind != OWN_WALL {
             let path = self.settings.look.own.clone();
             self.own_wall(&path, p);
@@ -184,7 +184,7 @@ impl Desktop {
         self.own_asked = Some((String::from(path), keep));
         Ok(())
     }
-    fn no_picture(&mut self, path: &str, why: &str) { self.notify("The wallpaper cannot be shown", &format!("{}: {}", file_name(path), why), true); }
+    fn no_picture(&mut self, path: &str, why: &str) { self.news("The wallpaper cannot be shown", &format!("{}: {}", file_name(path), why), true, Vec::new()); }
 
     /// The picture that was asked for, `w` x `h` pixels, or why there is none.
     pub fn backdrop(&mut self, pic: Result<(&[u32], usize, usize), String>, p: &mut dyn Provider) -> Redraw {

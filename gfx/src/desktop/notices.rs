@@ -234,6 +234,12 @@ impl Desktop {
         self.tell(Note { title: String::from(title), body: String::from(body), warn, acts, ..Note::default() }, false);
     }
 
+    /// What the system itself has to say, told in English: shown in the language that was chosen, as far as it is known there.
+    pub(super) fn news(&mut self, title: &str, body: &str, warn: bool, acts: Vec<Act>) {
+        let l = crate::theme::locale();
+        self.notify_with(&intl::news::say(&l, title), &intl::news::under(&l, title, body), warn, acts);
+    }
+
     /// One without a sound: it answers what the person did just now.
     pub(super) fn hint(&mut self, title: &str, body: &str) { self.tell(Note { title: String::from(title), body: String::from(body), ..Note::default() }, true); }
 

@@ -257,6 +257,22 @@ he-IL. Each locale defines:
 names, the spoken role and state names, and the reader messages. A test checks that no catalog has a missing
 entry.
 
+The rest of what the desktop shows is found by its English text, in four tables:
+- `intl::menus`: menus and the questions of Files;
+- `intl::words`: the desktop's own words (Settings, Software, Task Manager, the print sheet, prompts, the sign-in
+  screen, Find). The desktop's code says `tr("…")`, or `tf("… {} …", …)` with names and numbers in it. A test reads
+  the desktop's source and fails if such a text is not in the tables;
+- `intl::news`: notifications. The programs that know the news say it in English; the desktop finds the text and
+  keeps the names, sizes and reasons in it. "Printed" never translates the name of the file;
+- `intl::system`: what the kernel and the session layer say of the system (Settings > About and Status, backups,
+  update server, why something was refused).
+
+What is in none of them stays English, among them the Terminal's answers and the words of the SDK (menus and dialogs
+inside programs' windows). In Arabic and Hebrew, Latin names, sizes and commands within a line are marked so that
+they stay in one piece (`intl::words::fill`). Other tests check that every text has its place for each name, and that
+the fonts have every letter. The translations were not checked by native speakers. `aurora-preview words <tag>`
+draws all these windows in a language, to see that the words fit.
+
 `locale <tag>` changes two things: the desktop language, and the system clock format. The kernel writes the bar
 clock with `Locale::bar_clock`; the default is en-GB, as before. `locale` with no argument lists each locale
 with a sample number and clock.

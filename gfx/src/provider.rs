@@ -80,7 +80,7 @@ impl Act {
         use crate::theme::tr;
         match self {
             Act::Reopen(_) => tr("Reopen"), Act::Open(_) => tr("Open"), Act::Show(_) => tr("Show in Files"),
-            Act::Printers => tr("Printers"), Act::Software => tr("Software"), Act::Tell { label, .. } => label,
+            Act::Printers => crate::theme::msg(crate::intl::Msg::Printers), Act::Software => tr("Software"), Act::Tell { label, .. } => label,
         }
     }
 }

@@ -9,7 +9,6 @@ use crate::icons;
 use crate::provider::{Person, Power, SetupCode, SignInMode};
 use crate::text::{Face, Fonts};
 use crate::theme::*;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use zeroize::{Zeroize, Zeroizing};
@@ -62,22 +61,22 @@ impl LockState {
     /// What the field is for, and the line under it.
     pub fn field(&self) -> (&'static str, &'static str) {
         if self.issued.is_some() {
-            ("", "Save this code privately. It will be hidden after 60 seconds.")
+            ("", tr("Save this code privately. It will be hidden after 60 seconds."))
         } else if self.resetting {
-            ("Enter recovery code", "Use the separate recovery-code file that came with your installer.")
+            (tr("Enter recovery code"), tr("Use the separate recovery-code file that came with your installer."))
         } else { match (self.mode, self.step) {
-            (SignInMode::EnrollAdmin, 0) => ("One-time setup code", "Type the 32-character code from the installer builder, then press Enter."),
-            (SignInMode::EnrollAdmin, 1) => ("New administrator password", "Use a unique password, 15 to 64 printable characters."),
-            (SignInMode::EnrollAdmin, _) => ("Confirm administrator password", "Retype the password and press Enter to create the administrator."),
-            (SignInMode::Blocked, _) => ("", "No usable account data or setup record. Check the disk and installation media."),
-            _ => ("Enter password", "Type your password and press Enter  ·  Left and Right switch account"),
+            (SignInMode::EnrollAdmin, 0) => (tr("One-time setup code"), tr("Type the 32-character code from the installer builder, then press Enter.")),
+            (SignInMode::EnrollAdmin, 1) => (tr("New administrator password"), tr("Use a unique password, 15 to 64 printable characters.")),
+            (SignInMode::EnrollAdmin, _) => (tr("Confirm administrator password"), tr("Retype the password and press Enter to create the administrator.")),
+            (SignInMode::Blocked, _) => ("", tr("No usable account data or setup record. Check the disk and installation media.")),
+            _ => (tr("Enter password"), tr("Type your password and press Enter  ·  Left and Right switch account")),
         } }
     }
 
     pub fn reset_link(&self) -> Option<&'static str> {
-        if self.issued.is_some() { Some("Hide code and return to setup  ·  Enter") }
-        else if self.resetting { Some("Return to setup  ·  Esc") }
-        else if self.may_reset && self.step == 0 { Some("Reset Setup Code  ·  Tab") }
+        if self.issued.is_some() { Some(tr("Hide code and return to setup  ·  Enter")) }
+        else if self.resetting { Some(tr("Return to setup  ·  Esc")) }
+        else if self.may_reset && self.step == 0 { Some(tr("Reset Setup Code  ·  Tab")) }
         else { None }
     }
 
@@ -151,20 +150,10 @@ pub fn layout(w: f32, h: f32, n: usize, sel: usize) -> LockGeo {
     LockGeo { avatars, pill, arrow, power }
 }
 
-const DAYS: [(&str, &str); 7] = [("Mon", "Monday"), ("Tue", "Tuesday"), ("Wed", "Wednesday"), ("Thu", "Thursday"), ("Fri", "Friday"), ("Sat", "Saturday"), ("Sun", "Sunday")];
-const MONTHS: [(&str, &str); 12] = [("Jan", "January"), ("Feb", "February"), ("Mar", "March"), ("Apr", "April"), ("May", "May"), ("Jun", "June"),
-    ("Jul", "July"), ("Aug", "August"), ("Sep", "September"), ("Oct", "October"), ("Nov", "November"), ("Dec", "December")];
-
-pub fn power_name(p: Power) -> &'static str { match p { Power::Sleep => "Sleep", Power::Restart => "Restart", Power::ShutDown => "Shut Down" } }
+pub fn power_name(p: Power) -> &'static str { match p { Power::Sleep => tr("Sleep"), Power::Restart => tr("Restart"), Power::ShutDown => tr("Shut Down") } }
 
 /// "Sun 29 Nov  12:50" -> ("12:50", "Sunday, 29 November").
-pub fn split_clock(bar: &str) -> (String, String) {
-    let parts: Vec<&str> = bar.split_whitespace().collect();
-    if parts.len() < 4 { return (String::from(bar), String::new()); }
-    let day = DAYS.iter().find(|d| d.0 == parts[0]).map(|d| d.1).unwrap_or(parts[0]);
-    let mon = MONTHS.iter().find(|m| m.0 == parts[2]).map(|m| m.1).unwrap_or(parts[2]);
-    (String::from(parts[3]), format!("{}, {} {}", day, parts[1], mon))
-}
+pub fn split_clock(bar: &str) -> (String, String) { intl::words::long_clock(&crate::theme::locale(), bar).unwrap_or_else(|| (String::from(bar), String::new())) }
 
 fn tracked_centered(cv: &mut Canvas, f: &mut Fonts, face: Face, size: f32, cx: f32, base: f32, s: &str, c: Color, a: f32, tr: f32) {
     let w = f.measure(face, size, s, tr);
@@ -184,9 +173,9 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
 
     let (time, date) = split_clock(clock);
     let heading = match l.mode {
-        SignInMode::EnrollAdmin => "FIRST-BOOT SETUP",
-        SignInMode::Blocked => "SIGN-IN UNAVAILABLE",
-        SignInMode::SignIn => "WELCOME BACK",
+        SignInMode::EnrollAdmin => tr("FIRST-BOOT SETUP"),
+        SignInMode::Blocked => tr("SIGN-IN UNAVAILABLE"),
+        SignInMode::SignIn => tr("WELCOME BACK"),
     };
     tracked_centered(cv, f, Face::Semibold, 11.5, cx, (h * 0.5 - 226.0).max(58.0), heading, ON_GLASS_DIM, 1.0, 3.2);
     f.draw_centered(cv, Face::Semibold, T_HERO, cx, h * 0.5 - 140.0, &time, WHITE, 0.96);
@@ -195,12 +184,12 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
     let g = layout(w, h, l.people.len(), l.sel);
     let (field, help) = l.field();
     if l.mode == SignInMode::EnrollAdmin {
-        let title = if l.issued.is_some() { "Your new setup code" } else if l.resetting { "Reset Setup Code" } else { "Create the administrator" };
+        let title = if l.issued.is_some() { tr("Your new setup code") } else if l.resetting { tr("Reset Setup Code") } else { tr("Create the administrator") };
         f.draw_centered(cv, Face::Semibold, 24.0, cx, h * 0.5 + 40.0, title, WHITE, 1.0);
         if let Some(link) = l.reset_link() {
             f.draw_centered(cv, Face::Semibold, T_SMALL + 1.0, cx, h * 0.5 + 74.0, link, mix(accent, WHITE, 0.28), 1.0);
         } else {
-            f.draw_centered(cv, Face::Regular, T_SMALL, cx, h * 0.5 + 74.0, &format!("Step {} of 3  ·  Esc starts over", l.step + 1), ON_GLASS_DIM, 1.0);
+            f.draw_centered(cv, Face::Regular, T_SMALL, cx, h * 0.5 + 74.0, &tf("Step {} of 3  ·  Esc starts over", &[&(l.step + 1)]), ON_GLASS_DIM, 1.0);
         }
     }
     for (i, (ax, ay, r)) in g.avatars.iter().enumerate() {
@@ -220,7 +209,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
         let mut name = String::from(&p.name[..1]).to_uppercase();
         name.push_str(&p.name[1..]);
         f.draw_centered(cv, Face::Semibold, 20.0, cx, ay + 82.0, &name, WHITE, 1.0);
-        f.draw_centered(cv, Face::Regular, T_SMALL, cx, ay + 101.0, if p.admin { "Administrator" } else { "Standard user" }, ON_GLASS_DIM, 1.0);
+        f.draw_centered(cv, Face::Regular, T_SMALL, cx, ay + 101.0, if p.admin { tr("Administrator") } else { tr("Standard user") }, ON_GLASS_DIM, 1.0);
     }
 
     // PIN pill.
@@ -235,8 +224,8 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
     if l.err { cv.stroke_rrect(px, py, pw, ph, ph * 0.5, 1.4, ROSE, 0.85); }
     let midy = py + ph * 0.5;
     if l.pending {
-        let label = if l.resetting { "Checking recovery code…" }
-            else if l.mode == SignInMode::EnrollAdmin { "Creating administrator…" } else { "Checking password…" };
+        let label = if l.resetting { tr("Checking recovery code…") }
+            else if l.mode == SignInMode::EnrollAdmin { tr("Creating administrator…") } else { tr("Checking password…") };
         f.draw(cv, Face::Regular, T_BODY, px + 20.0, midy + 4.5, label, ON_GLASS, 0.9, 0.0);
     } else if l.pin.is_empty() {
         f.draw(cv, Face::Regular, T_BODY, px + 20.0, midy + 4.5, field, ON_GLASS_DIM, 1.0, 0.0);
@@ -251,7 +240,8 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
     icons::arrow_right(cv, ax, ay, 16.0, if ready { INK } else { ON_GLASS }, if ready { 1.0 } else { 0.7 });
     }
 
-    let cap: String = l.msg.chars().take(1).flat_map(|c| c.to_uppercase()).chain(l.msg.chars().skip(1)).collect();
+    let said = told(&l.msg);
+    let cap: String = said.chars().take(1).flat_map(|c| c.to_uppercase()).chain(said.chars().skip(1)).collect();
     let (msg, col) = if !l.msg.is_empty() { (cap.as_str(), if l.err { mix(ROSE, WHITE, 0.25) } else { ON_GLASS }) }
         else { (help, ON_GLASS_DIM) };
     f.draw_centered(cv, Face::Regular, T_SMALL + 0.5, cx, py + ph + 28.0, msg, col, 1.0);

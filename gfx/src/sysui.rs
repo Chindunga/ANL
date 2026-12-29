@@ -71,7 +71,7 @@ pub fn status_row_rect(w: f32, i: usize) -> Rect { Rect::new(16.0, TITLE_H + 78.
 
 /// All of it in a sentence.
 pub fn status_summary(rows: &[crate::provider::Health]) -> &'static str {
-    match rows.iter().map(|r| r.level).max() { None => "No status from the system yet.", Some(0) => "Everything is working.", Some(1) => "Something needs a look.", _ => "Something needs attention." }
+    match rows.iter().map(|r| r.level).max() { None => tr("No status from the system yet."), Some(0) => tr("Everything is working."), Some(1) => tr("Something needs a look."), _ => tr("Something needs attention.") }
 }
 
 /// Settings > Status: network, storage, updates and backups, each with a coloured state and, when something
@@ -91,16 +91,16 @@ pub fn status(cv: &mut Canvas, f: &mut Fonts, rows: &[crate::provider::Health], 
         cv.fill_rrect(card.x, y, card.w, card.h, 14.0, pal.card, 1.0);
         let c = match r.level { 0 => GREEN, 1 => AMBER, _ => ROSE };
         cv.fill_circle(36.0, y + 22.0, 6.0, c, 1.0);
-        f.draw(cv, Face::Semibold, T_BODY, 52.0, y + 27.0, &r.area, pal.ink, 1.0, 0.0);
-        let mut state = r.state.clone();
+        f.draw(cv, Face::Semibold, T_BODY, 52.0, y + 27.0, &told(&r.area), pal.ink, 1.0, 0.0);
+        let mut state = told(&r.state);
         while f.measure(Face::Regular, T_BODY, &state, 0.0) > w - 190.0 && state.chars().count() > 4 { state.pop(); }
         f.draw(cv, Face::Regular, T_BODY, 150.0, y + 27.0, &state, pal.ink2, 1.0, 0.0);
         if !r.fix.is_empty() {
-            let mut fix = r.fix.clone();
+            let mut fix = told(&r.fix);
             while f.measure(Face::Regular, T_SMALL, &fix, 0.0) > w - 190.0 && fix.chars().count() > 4 { fix.pop(); }
             f.draw(cv, Face::Regular, T_SMALL, 150.0, y + 50.0, &fix, mix(c, pal.ink, 0.35), 1.0, 0.0);
         } else {
-            f.draw(cv, Face::Regular, T_SMALL, 150.0, y + 50.0, "Nothing to do", pal.ink3, 1.0, 0.0);
+            f.draw(cv, Face::Regular, T_SMALL, 150.0, y + 50.0, tr("Nothing to do"), pal.ink3, 1.0, 0.0);
         }
     }
     let _ = acc;
@@ -135,7 +135,7 @@ impl BackupsState {
         let mut v: Vec<Snap> = lines.iter().filter_map(|l| {
             let t: Vec<&str> = l.split_whitespace().collect();
             let n = t.first()?.parse::<u32>().ok()?;
-            if t.len() < 5 || t[3] == "damaged" { return Some(Snap { n, when: t[1..t.len().min(3)].join(" "), files: String::from("damaged"), size: String::new() }); }
+            if t.len() < 5 || t[3] == "damaged" { return Some(Snap { n, when: t[1..t.len().min(3)].join(" "), files: String::from(tr("damaged")), size: String::new() }); }
             Some(Snap { n, when: alloc::format!("{} {}", t[1], t[2]), files: String::from(t[3]), size: t[4..].join(" ") })
         }).collect();
         v.reverse();
@@ -188,17 +188,17 @@ pub fn wifi(cv: &mut Canvas, f: &mut Fonts, s: &WifiPage, connected: bool, acc: 
     let mut t = s.status.clone();
     while f.measure(Face::Semibold, T_BODY, &t, 0.0) > w - 100.0 && t.chars().count() > 4 { t.pop(); }
     f.draw(cv, Face::Semibold, T_BODY, 60.0, top + 26.0, &t, pal.ink, 1.0, 0.0);
-    f.draw(cv, Face::Regular, T_SMALL, 60.0, top + 45.0, "Join a network from the signal icon on the bar.", pal.ink3, 1.0, 0.0);
+    f.draw(cv, Face::Regular, T_SMALL, 60.0, top + 45.0, tr("Join a network from the signal icon on the bar."), pal.ink3, 1.0, 0.0);
     let (disc, forget) = wifi_buttons(w);
     let can_forget = !s.known.is_empty();
-    for (r, label, on) in [(disc, "Disconnect", connected), (forget, "Forget selected network", can_forget)] {
+    for (r, label, on) in [(disc, tr("Disconnect"), connected), (forget, tr("Forget selected network"), can_forget)] {
         cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, if on { mix(acc, BLACK, 0.30) } else { pal.card }, 1.0);
         f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 22.0, label, if on { WHITE } else { pal.ink3 }, 1.0);
     }
     let y = wifi_known_top();
-    f.draw(cv, Face::Semibold, T_SECTION, 24.0, y + 16.0, "Remembered networks", pal.ink, 1.0, 0.0);
+    f.draw(cv, Face::Semibold, T_SECTION, 24.0, y + 16.0, tr("Remembered networks"), pal.ink, 1.0, 0.0);
     if s.known.is_empty() {
-        f.draw(cv, Face::Regular, T_BODY, 24.0, y + 48.0, "None yet: a network joined once is remembered.", pal.ink3, 1.0, 0.0);
+        f.draw(cv, Face::Regular, T_BODY, 24.0, y + 48.0, tr("None yet: a network joined once is remembered."), pal.ink3, 1.0, 0.0);
     }
     let cap = wifi_capacity(h);
     let first = s.sel.saturating_sub(cap.saturating_sub(1));
@@ -207,10 +207,10 @@ pub fn wifi(cv: &mut Canvas, f: &mut Fonts, s: &WifiPage, connected: bool, acc: 
         let sel = i == s.sel;
         cv.fill_rrect(r.x, r.y, r.w, r.h, 10.0, if sel { mix(acc, pal.card, 0.70) } else { pal.card }, 1.0);
         f.draw(cv, Face::Semibold, T_BODY, r.x + 14.0, r.y + 21.0, name, pal.ink, 1.0, 0.0);
-        f.draw_right(cv, Face::Regular, T_BODY, r.x + r.w - 14.0, r.y + 21.0, kind, pal.ink2, 1.0);
+        f.draw_right(cv, Face::Regular, T_BODY, r.x + r.w - 14.0, r.y + 21.0, said(kind), pal.ink2, 1.0);
     }
     if !s.msg.is_empty() {
-        let mut t = s.msg.clone();
+        let mut t = told(&s.msg);
         while f.measure(Face::Regular, T_SMALL, &t, 0.0) > w - 48.0 && t.chars().count() > 4 { t.pop(); }
         f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 16.0, &t, if s.msg_ok { GREEN } else { ROSE }, 1.0, 0.0);
     }
@@ -222,24 +222,24 @@ pub fn backups(cv: &mut Canvas, f: &mut Fonts, s: &BackupsState, admin: bool, ac
     let top = TITLE_H + 44.0;
     cv.fill_rrect(16.0, top, w - 32.0, 116.0, 14.0, pal.card, 1.0);
     if s.status.is_empty() {
-        f.draw(cv, Face::Regular, T_BODY, 32.0, top + 28.0, "No answer from the backup service.", pal.ink3, 1.0, 0.0);
+        f.draw(cv, Face::Regular, T_BODY, 32.0, top + 28.0, tr("No answer from the backup service."), pal.ink3, 1.0, 0.0);
     }
     for (i, l) in s.status.iter().take(5).enumerate() {
-        let mut t = String::from(l.trim());
+        let mut t = told(l.trim());
         while f.measure(Face::Regular, T_BODY, &t, 0.0) > w - 64.0 && t.chars().count() > 4 { t.pop(); }
         let face = if i == 0 { Face::Semibold } else { Face::Regular };
         f.draw(cv, face, T_BODY, 32.0, top + 24.0 + i as f32 * 20.0, &t, if i == 0 { pal.ink } else { pal.ink2 }, 1.0, 0.0);
     }
     let (now, restore) = backup_buttons(w);
     let can_restore = !s.snaps.is_empty();
-    for (r, label, on) in [(now, "Back up now", admin), (restore, "Restore home folder", can_restore)] {
+    for (r, label, on) in [(now, tr("Back up now"), admin), (restore, tr("Restore home folder"), can_restore)] {
         cv.fill_rrect(r.x, r.y, r.w, r.h, 12.0, if on { mix(acc, BLACK, 0.30) } else { pal.card }, 1.0);
         f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 22.0, label, if on { WHITE } else { pal.ink3 }, 1.0);
     }
     let y = snap_top();
-    f.draw(cv, Face::Semibold, T_SECTION, 24.0, y + 16.0, "Snapshots", pal.ink, 1.0, 0.0);
+    f.draw(cv, Face::Semibold, T_SECTION, 24.0, y + 16.0, tr("Snapshots"), pal.ink, 1.0, 0.0);
     if s.snaps.is_empty() {
-        f.draw(cv, Face::Regular, T_BODY, 24.0, y + 48.0, if s.msg.is_empty() { "No snapshots to show." } else { "" }, pal.ink3, 1.0, 0.0);
+        f.draw(cv, Face::Regular, T_BODY, 24.0, y + 48.0, if s.msg.is_empty() { tr("No snapshots to show.") } else { "" }, pal.ink3, 1.0, 0.0);
     }
     let cap = snap_capacity(h);
     let first = s.sel.saturating_sub(cap.saturating_sub(1));
@@ -249,11 +249,11 @@ pub fn backups(cv: &mut Canvas, f: &mut Fonts, s: &BackupsState, admin: bool, ac
         cv.fill_rrect(r.x, r.y, r.w, r.h, 10.0, if sel { mix(acc, pal.card, 0.70) } else { pal.card }, 1.0);
         f.draw(cv, Face::Semibold, T_BODY, r.x + 14.0, r.y + 21.0, &alloc::format!("#{}", sn.n), pal.ink3, 1.0, 0.0);
         f.draw(cv, Face::Regular, T_BODY, r.x + 64.0, r.y + 21.0, &sn.when, pal.ink, 1.0, 0.0);
-        let right = if sn.size.is_empty() { sn.files.clone() } else { alloc::format!("{} files  ·  {}", sn.files, sn.size) };
+        let right = if sn.size.is_empty() { sn.files.clone() } else { alloc::format!("{}  ·  {}", tf("{} files", &[&sn.files]), sn.size) };
         f.draw_right(cv, Face::Regular, T_BODY, r.x + r.w - 14.0, r.y + 21.0, &right, pal.ink2, 1.0);
     }
     if !s.msg.is_empty() {
-        let mut t = s.msg.clone();
+        let mut t = told(&s.msg);
         while f.measure(Face::Regular, T_SMALL, &t, 0.0) > w - 48.0 && t.chars().count() > 4 { t.pop(); }
         f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 16.0, &t, if s.msg_ok { GREEN } else { ROSE }, 1.0, 0.0);
     }
@@ -294,8 +294,8 @@ pub fn perm_shown(h: f32) -> usize { let (_, d) = perm_areas(600.0, h); ((d.h - 
 pub fn perm_kind(r: &PermRow) -> String {
     match r.group {
         PermGroup::Installed => perm_summary(r),
-        PermGroup::BuiltIn => String::from("built in"),
-        PermGroup::Process => format!("process{}", if r.running > 1 { format!(" x{}", r.running) } else { String::new() }),
+        PermGroup::BuiltIn => String::from(tr("built in")),
+        PermGroup::Process => if r.running > 1 { tf("process x{}", &[&r.running]) } else { String::from(tr("process")) },
     }
 }
 
@@ -304,9 +304,9 @@ pub fn perm_summary(r: &PermRow) -> String {
         PermGroup::Installed => {
             let d = declared(r.declared);
             let on = d.iter().filter(|p| (r.user | r.allow) & p.0 != 0 && r.deny & p.0 == 0).count();
-            if d.is_empty() { String::from("no access asked") } else { format!("{} of {} allowed", on, d.len()) }
+            if d.is_empty() { String::from(tr("no access asked")) } else { tf("{} of {} allowed", &[&on, &d.len()]) }
         }
-        _ => String::from("fixed"),
+        _ => String::from(tr("fixed")),
     }
 }
 
@@ -326,68 +326,67 @@ pub fn permissions(cv: &mut Canvas, f: &mut Fonts, s: &PermsState, admin: bool, 
             PermGroup::Installed => icons::app(cv, AppIcon::Program, cx, cy, 24.0),
             PermGroup::Process => { cv.fill_circle(cx, cy, 11.0, pal.ink3, 0.28); cv.fill_circle(cx, cy, 3.5, pal.ink2, 0.9); }
         }
-        let mut t = r.title.clone();
-        while f.measure(Face::Semibold, T_BODY, &t, 0.0) > rr.w - 120.0 && t.len() > 3 { t.pop(); }
+        let t = f.fit(Face::Semibold, T_BODY, said(&r.title), rr.w - 62.0, "\u{2026}");
         f.draw(cv, Face::Semibold, T_BODY, rr.x + 40.0, cy - 2.0, &t, pal.ink, 1.0, 0.0);
         let sub = perm_kind(r);
         f.draw(cv, Face::Regular, T_LABEL, rr.x + 40.0, cy + 12.0, &sub, pal.ink3, 1.0, 0.0);
         if r.running > 0 && r.group != PermGroup::Process { cv.fill_circle(rr.x + rr.w - 12.0, cy, 4.0, GREEN, 1.0); }
     }
-    if s.top > 0 { f.draw_right(cv, Face::Regular, T_LABEL, list.x + list.w - 12.0, list.y + 3.0, "more above", pal.ink3, 1.0); }
-    if s.top + cap < s.rows.len() { f.draw_right(cv, Face::Regular, T_LABEL, list.x + list.w - 12.0, list.y + list.h - 4.0, "more below", pal.ink3, 1.0); }
+    if s.top > 0 { f.draw_right(cv, Face::Regular, T_LABEL, list.x + list.w - 12.0, list.y + 3.0, tr("more above"), pal.ink3, 1.0); }
+    if s.top + cap < s.rows.len() { f.draw_right(cv, Face::Regular, T_LABEL, list.x + list.w - 12.0, list.y + list.h - 4.0, tr("more below"), pal.ink3, 1.0); }
 
     cv.fill_rrect(det.x, det.y, det.w, det.h, 16.0, pal.card, 1.0);
     let Some(r) = s.rows.get(s.sel) else {
-        f.draw(cv, Face::Regular, T_BODY, det.x + 20.0, det.y + 36.0, "Nothing to show.", pal.ink3, 1.0, 0.0);
+        f.draw(cv, Face::Regular, T_BODY, det.x + 20.0, det.y + 36.0, tr("Nothing to show."), pal.ink3, 1.0, 0.0);
         return;
     };
     let x = det.x + 20.0;
     let icon = match r.group { PermGroup::BuiltIn => AppIcon::builtin(&r.name).unwrap_or(AppIcon::Program), _ => AppIcon::Program };
     icons::app(cv, icon, x + 20.0, det.y + 38.0, 40.0);
-    f.draw(cv, Face::Semibold, T_SECTION, x + 52.0, det.y + 34.0, &r.title, pal.ink, 1.0, 0.0);
-    let mut line = r.note.clone();
-    if !r.version.is_empty() { line = format!("{}  ·  version {}", line, r.version); }
+    f.draw(cv, Face::Semibold, T_SECTION, x + 52.0, det.y + 34.0, said(&r.title), pal.ink, 1.0, 0.0);
+    let mut line = String::from(said(&r.note));
+    if !r.version.is_empty() { line = tf("{}  ·  version {}", &[&line, &r.version]); }
     f.draw(cv, Face::Regular, T_SMALL, x + 52.0, det.y + 52.0, &line, pal.ink3, 1.0, 0.0);
-    let run = if r.running > 0 { format!("Running now: {}", r.running) } else { String::from("Not running") };
+    let run = if r.running > 0 { tf("Running now: {}", &[&r.running]) } else { String::from(tr("Not running")) };
     f.draw(cv, Face::Regular, T_SMALL, x, det.y + 84.0, &run, pal.ink2, 1.0, 0.0);
     cv.fill_rect(det.x as i32 + 16, det.y as i32 + 98, det.w as i32 - 32, 1, pal.hairline, 1.0);
     if r.locked {
         let text = match r.group {
-            PermGroup::BuiltIn => "Built-in apps ship sealed in /System/Applications. System Integrity keeps even the administrator from changing them, and they use fixed rights set by the system, so there is nothing to switch here.",
-            _ => "System services and running programs use fixed rights set by the system and the signed program. To stop one, use the Task Manager.",
+            PermGroup::BuiltIn => tr("Built-in apps ship sealed in /System/Applications. System Integrity keeps even the administrator from changing them, and they use fixed rights set by the system, so there is nothing to switch here."),
+            _ => tr("System services and running programs use fixed rights set by the system and the signed program. To stop one, use the Task Manager."),
         };
         let mut y = det.y + 128.0;
         for l in f.wrap(Face::Regular, T_BODY, text, det.w - 40.0) { f.draw(cv, Face::Regular, T_BODY, x, y, &l, pal.ink2, 1.0, 0.0); y += 20.0; }
     } else {
         let d = declared(r.declared);
         if d.is_empty() {
-            f.draw(cv, Face::Regular, T_BODY, x, det.y + 128.0, "This app asks for no access beyond its own folders.", pal.ink2, 1.0, 0.0);
+            f.draw(cv, Face::Regular, T_BODY, x, det.y + 128.0, tr("This app asks for no access beyond its own folders."), pal.ink2, 1.0, 0.0);
         } else {
-            f.draw(cv, Face::Semibold, T_SMALL, x, det.y + 122.0, "Allow this app to", pal.ink2, 1.0, 0.0);
-            if admin { let c = perm_chip_rect(det.w + 264.0, cv.h as f32, 0); f.draw_centered(cv, Face::Semibold, T_LABEL, c.x + c.w * 0.5, det.y + 122.0, "Everyone", pal.ink3, 1.0); }
+            f.draw(cv, Face::Semibold, T_SMALL, x, det.y + 122.0, tr("Allow this app to"), pal.ink2, 1.0, 0.0);
+            if admin { let c = perm_chip_rect(det.w + 264.0, cv.h as f32, 0); f.draw_centered(cv, Face::Semibold, T_LABEL, c.x + c.w * 0.5, det.y + 122.0, tr("Everyone"), pal.ink3, 1.0); }
             let t = perm_toggle_rect(w, h, 0);
-            f.draw_centered(cv, Face::Semibold, T_LABEL, t.x + t.w * 0.5, det.y + 122.0, "You", pal.ink3, 1.0);
+            f.draw_centered(cv, Face::Semibold, T_LABEL, t.x + t.w * 0.5, det.y + 122.0, tr("You"), pal.ink3, 1.0);
         }
         for (k, p) in d.iter().enumerate() {
             let ty = det.y + 150.0 + k as f32 * 44.0;
             if k >= perm_shown(h) { break; }
-            f.draw(cv, Face::Semibold, T_BODY, x, ty + 16.0, p.title(), pal.ink, 1.0, 0.0);
-            f.draw(cv, Face::Regular, T_SMALL, x, ty + 33.0, p.describe(), pal.ink3, 1.0, 0.0);
+            f.draw(cv, Face::Semibold, T_BODY, x, ty + 16.0, tr(p.title()), pal.ink, 1.0, 0.0);
+            f.draw(cv, Face::Regular, T_SMALL, x, ty + 33.0, tr(p.describe()), pal.ink3, 1.0, 0.0);
             let (blocked, forced) = (r.deny & p.0 != 0, r.allow & p.0 != 0);
             let on = !blocked && (forced || r.user & p.0 != 0);
             toggle(cv, perm_toggle_rect(w, h, k), on, blocked || forced, acc, pal);
-            let (label, c) = if blocked { ("Blocked", ROSE) } else if forced { ("Allowed", GREEN) } else { ("Ask", pal.ink3) };
+            let (label, c) = if blocked { (tr("Blocked"), ROSE) } else if forced { (tr("Allowed"), GREEN) } else { (tr("Ask"), pal.ink3) };
             let cr = perm_chip_rect(w, h, k);
             if admin {
                 cv.fill_rrect(cr.x, cr.y, cr.w, cr.h, 12.0, c, 0.16);
                 cv.stroke_rrect(cr.x, cr.y, cr.w, cr.h, 12.0, 1.0, c, 0.5);
                 f.draw_centered(cv, Face::Semibold, T_SMALL, cr.x + cr.w * 0.5, cr.y + 16.0, label, mix(c, pal.ink, 0.35), 1.0);
             } else if blocked || forced {
-                f.draw_right(cv, Face::Semibold, T_SMALL, cr.x + cr.w, cr.y + 16.0, if blocked { "Blocked by admin" } else { "Allowed by admin" }, c, 1.0);
+                f.draw_right(cv, Face::Semibold, T_SMALL, cr.x + cr.w, cr.y + 16.0, if blocked { tr("Blocked by admin") } else { tr("Allowed by admin") }, c, 1.0);
             }
         }
     }
-    if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, x, det.y + det.h - 12.0, &s.msg, pal.ink2, 1.0, 0.0); }
+    if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, x, det.y + det.h - 12.0, &told(&s.msg), pal.ink2, 1.0, 0.0); }
 }
 
 // ---------------------------------------------------------------- Software
@@ -518,10 +517,10 @@ impl SoftState {
     /// What the line under the list of installed programs says: updates that wait, then the server.
     pub fn under(&self) -> String {
         let n = self.updates();
-        let waiting = if n > 0 { format!("{} update{} waiting", n, if n == 1 { "" } else { "s" }) } else { String::new() };
+        let waiting = if n > 0 { tf(if n == 1 { "{} update waiting" } else { "{} updates waiting" }, &[&n]) } else { String::new() };
         match &self.server {
             None => waiting,
-            Some(s) if waiting.is_empty() => format!("{}  \u{b7}  {}", s.server, s.state),
+            Some(s) if waiting.is_empty() => format!("{}  \u{b7}  {}", s.server, told(&s.state)),
             Some(s) => format!("{}  \u{b7}  {}", waiting, s.state),
         }
     }
@@ -542,32 +541,32 @@ fn bytes(n: u64) -> String { if n < 1 << 20 { format!("{} KiB", n.div_ceil(1024)
 /// What a list says of a package besides its name.
 pub fn row_note(r: &PkgRow) -> String {
     let state = match &r.installed {
-        None if r.coming => String::from("on its way from the server"),
-        None if r.away > 0 => String::from("not installed, on the server"),
-        None => String::from("not installed"),
-        Some(_) if r.waits => format!("{} starts at the next restart", r.version),
-        Some((v, _)) if r.base && !r.update => format!("version {}", v),
-        Some((v, _)) if r.update => format!("update from {} to {}", v, r.version),
-        Some((_, everyone)) => String::from(if *everyone { "installed for everyone" } else { "installed for you" }),
+        None if r.coming => String::from(tr("on its way from the server")),
+        None if r.away > 0 => String::from(tr("not installed, on the server")),
+        None => String::from(tr("not installed")),
+        Some(_) if r.waits => tf("{} starts at the next restart", &[&r.version]),
+        Some((v, _)) if r.base && !r.update => tf("version {}", &[&v]),
+        Some((v, _)) if r.update => tf("update from {} to {}", &[&v, &r.version]),
+        Some((_, everyone)) => String::from(if *everyone { tr("installed for everyone") } else { tr("installed for you") }),
     };
     format!("{}, {}", state, r.summary)
 }
 
 /// Why a list is empty.
 pub fn none_shown(s: &SoftState) -> String {
-    if !s.query.is_empty() { format!("Nothing matches \u{201c}{}\u{201d}.", s.query) }
-    else if s.tab == 0 { String::from("No packages in the catalogs.") } else { String::from("Nothing installed yet. Open Browse to install an app.") }
+    if !s.query.is_empty() { tf("Nothing matches \u{201c}{}\u{201d}.", &[&s.query]) }
+    else if s.tab == 0 { String::from(tr("No packages in the catalogs.")) } else { String::from(tr("Nothing installed yet. Open Browse to install an app.")) }
 }
 
 /// A line of the history: what was done to what, and whether it was.
 pub fn history_line(e: &[String; 5]) -> (String, bool) {
     let ok = e[4] == "ok";
-    let verb = match e[2].as_str() { "install" => "Installed", "update" => "Updated", "rollback" => "Rolled back", "remove" => "Removed", "trial" => "Tried", "recover" => "Recovered", v => v };
-    (if ok { format!("{} {}", verb, e[3]) } else { format!("{} {}: failed", verb, e[3]) }, ok)
+    let done = match e[2].as_str() { "install" => tf("Installed {}", &[&e[3]]), "update" => tf("Updated {}", &[&e[3]]), "rollback" => tf("Rolled back {}", &[&e[3]]), "remove" => tf("Removed {}", &[&e[3]]), "trial" => tf("Tried {}", &[&e[3]]), "recover" => tf("Recovered {}", &[&e[3]]), v => format!("{} {}", v, e[3]) };
+        (if ok { done } else { tf("{}: failed", &[&done]) }, ok)
 }
 
 pub fn row_action(r: &PkgRow) -> &'static str {
-    match &r.installed { None if r.coming => "Details", None => "Install", Some(_) if r.waits => "Restart", Some(_) if r.update => "Update", Some(_) => "Details" }
+    match &r.installed { None if r.coming => tr("Details"), None => tr("Install"), Some(_) if r.waits => tr("Restart"), Some(_) if r.update => tr("Update"), Some(_) => tr("Details") }
 }
 
 pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc: Color, pal: &Pal) {
@@ -581,7 +580,7 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
     if let Some(d) = s.detail() { sheet(cv, f, s, d, admin, acc, pal); return; }
     let updates = s.updates();
     for (i, name) in SOFT_TABS.iter().enumerate() {
-        let r = soft_tab(i);
+        let (name, r) = (tr(name), soft_tab(i));
         if i == s.tab { cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, mix(acc, BLACK, 0.38), 1.0); f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 18.5, name, WHITE, 1.0); }
         else { cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0); f.draw_centered(cv, Face::Regular, T_BODY, r.x + r.w * 0.5, r.y + 18.5, name, pal.ink2, 1.0); }
         // Updates waiting: a count on the Installed tab.
@@ -598,7 +597,7 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
         cv.fill_rrect(q.x, q.y, q.w, q.h, 14.0, pal.card, 1.0);
         cv.stroke_rrect(q.x, q.y, q.w, q.h, 14.0, 1.0, if s.query.is_empty() { pal.ink3 } else { acc }, if s.query.is_empty() { 0.25 } else { 0.8 });
         icons::magnifier(cv, q.x + 16.0, q.y + q.h * 0.5, 12.0, pal.ink3, 1.0);
-        if s.query.is_empty() { f.draw(cv, Face::Regular, T_SMALL, q.x + 30.0, q.y + 18.5, "Search", pal.ink3, 1.0, 0.0); }
+        if s.query.is_empty() { f.draw(cv, Face::Regular, T_SMALL, q.x + 30.0, q.y + 18.5, tr("Search"), pal.ink3, 1.0, 0.0); }
         else {
             let mut t = s.query.clone();
             while f.measure(Face::Regular, T_SMALL, &t, 0.0) > q.w - 44.0 && !t.is_empty() { t.remove(0); }
@@ -608,12 +607,12 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
         }
         let o = soft_sort(w);
         cv.fill_rrect(o.x, o.y, o.w, o.h, 14.0, pal.card, 1.0);
-        f.draw_centered(cv, Face::Regular, T_SMALL, o.x + o.w * 0.5, o.y + 18.5, SORT_LABELS[(s.sort as usize).min(1)], pal.ink2, 1.0);
+        f.draw_centered(cv, Face::Regular, T_SMALL, o.x + o.w * 0.5, o.y + 18.5, tr(SORT_LABELS[(s.sort as usize).min(1)]), pal.ink2, 1.0);
     }
     if s.tab == SOFT_HISTORY {
         // Every install, update, rollback and removal, newest first, with why one failed.
         let cap = soft_history_capacity(h);
-        if s.history.is_empty() { f.draw(cv, Face::Regular, T_BODY, 24.0, TITLE_H + 80.0, "No installs, updates or removals yet.", pal.ink3, 1.0, 0.0); }
+        if s.history.is_empty() { f.draw(cv, Face::Regular, T_BODY, 24.0, TITLE_H + 80.0, tr("No installs, updates or removals yet."), pal.ink3, 1.0, 0.0); }
         for (slot, e) in s.history.iter().skip(s.top).take(cap).enumerate() {
             let card = soft_history_rect(w, slot);
             let y = card.y;
@@ -628,7 +627,7 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
                 f.draw(cv, Face::Regular, T_SMALL, 44.0, y + 33.0, &why, ROSE, 1.0, 0.0);
             }
         }
-        if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 14.0, &s.msg, if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
+        if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 14.0, &told(&s.msg), if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
         return;
     }
     let vis = s.visible();
@@ -647,43 +646,43 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
         f.draw(cv, Face::Regular, T_SMALL, rr.x + 60.0, rr.y + 42.0, &sm, pal.ink3, 1.0, 0.0);
         let b = soft_row_button(w, slot);
         match (&r.installed, r.update) {
-            (None, _) if r.coming => { f.draw_right(cv, Face::Semibold, T_SMALL, b.x + b.w, b.y + 18.0, "On its way", pal.ink2, 1.0); }
+            (None, _) if r.coming => { f.draw_right(cv, Face::Semibold, T_SMALL, b.x + b.w, b.y + 18.0, tr("On its way"), pal.ink2, 1.0); }
             (None, _) => {
-                button(cv, f, b, "Install", true, false, acc, pal);
+                button(cv, f, b, tr("Install"), true, false, acc, pal);
                 if r.away > 0 { f.draw_right(cv, Face::Regular, T_SMALL, b.x - 10.0, b.y + 18.0, &bytes(r.away), pal.ink3, 1.0); }
             }
             (Some((v, _)), true) => {
-                button(cv, f, b, "Update", true, false, acc, pal);
+                button(cv, f, b, tr("Update"), true, false, acc, pal);
                 // From which version to which.
                 f.draw_right(cv, Face::Regular, T_SMALL, b.x - 10.0, b.y + 18.0, &format!("{} \u{2192} {}", v, r.version), pal.ink3, 1.0);
             }
             (Some((v, _)), false) if r.waits => {
-                button(cv, f, b, "Restart", true, false, acc, pal);
+                button(cv, f, b, tr("Restart"), true, false, acc, pal);
                 f.draw_right(cv, Face::Regular, T_SMALL, b.x - 10.0, b.y + 18.0, &format!("{} \u{2192} {}", v, r.version), pal.ink3, 1.0);
             }
-            (Some((v, _)), false) if r.base => { f.draw_right(cv, Face::Semibold, T_SMALL, b.x + b.w, b.y + 18.0, &format!("Version {}", v), pal.ink2, 1.0); }
+            (Some((v, _)), false) if r.base => { f.draw_right(cv, Face::Semibold, T_SMALL, b.x + b.w, b.y + 18.0, &tf("Version {}", &[&v]), pal.ink2, 1.0); }
             (Some((_, sys)), false) => {
-                f.draw_right(cv, Face::Regular, T_SMALL, b.x + b.w, b.y + 10.0, if *sys { "Everyone" } else { "Only you" }, pal.ink3, 1.0);
-                f.draw_right(cv, Face::Semibold, T_SMALL, b.x + b.w, b.y + 26.0, "Installed", GREEN, 1.0);
+                f.draw_right(cv, Face::Regular, T_SMALL, b.x + b.w, b.y + 10.0, if *sys { tr("Everyone") } else { tr("Only you") }, pal.ink3, 1.0);
+                f.draw_right(cv, Face::Semibold, T_SMALL, b.x + b.w, b.y + 26.0, tr("Installed"), GREEN, 1.0);
             }
         }
     }
     if s.tab == 1 && (updates > 0 || s.server.is_some()) {
         let (all, check) = (soft_update_all(w, h), soft_check(h));
-        let auto = s.auto().filter(|_| admin).and_then(|k| Some((soft_auto(w, h)?, AUTO[k].1)));
+        let auto = s.auto().filter(|_| admin).and_then(|k| Some((soft_auto(w, h)?, tr(AUTO[k].1))));
         let left = auto.map_or(check, |a| a.0);
         let (x, end) = (if s.server.is_some() { left.x + left.w + 12.0 } else { 24.0 }, if updates > 0 { all.x - 10.0 } else { w - 20.0 });
-        if updates > 0 { button(cv, f, all, &format!("Update all ({})", updates), true, false, acc, pal); }
-        if s.server.is_some() { button(cv, f, check, "Check now", false, false, acc, pal); }
+        if updates > 0 { button(cv, f, all, &tf("Update all ({})", &[&updates]), true, false, acc, pal); }
+        if s.server.is_some() { button(cv, f, check, tr("Check now"), false, false, acc, pal); }
         if let Some((r, says)) = auto { button(cv, f, r, says, false, false, acc, pal); }
         // What an action did is said here too, in place of the server.
-        let (mut t, c) = if s.msg.is_empty() { (s.under(), if s.server.as_ref().is_some_and(|n| n.trouble) { ROSE } else { pal.ink3 }) } else { (s.msg.clone(), if s.ok { pal.ink2 } else { ROSE }) };
+        let (mut t, c) = if s.msg.is_empty() { (s.under(), if s.server.as_ref().is_some_and(|n| n.trouble) { ROSE } else { pal.ink3 }) } else { (told(&s.msg), if s.ok { pal.ink2 } else { ROSE }) };
         if f.measure(Face::Regular, T_SMALL, &t, 0.0) > end - x {
             while f.measure(Face::Regular, T_SMALL, &t, 0.0) > end - x - 10.0 && t.pop().is_some() {}
             t.push('\u{2026}');
         }
         f.draw(cv, Face::Regular, T_SMALL, x, all.y + 20.0, &t, c, 1.0, 0.0);
-    } else if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 14.0, &s.msg, if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
+    } else if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 14.0, &told(&s.msg), if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
 }
 
 const SHEET_TOP: f32 = TITLE_H + 52.0;
@@ -699,9 +698,9 @@ fn sheet_text(f: &mut Fonts, d: &PkgRow, w: f32) -> (Vec<SheetLine>, Vec<(String
     let place = |y: f32, h: f32| Rect::new(20.0, y, w - 40.0, h);
     let y0 = SHEET_TOP;
     line(d.title.clone(), 94.0, y0 + 24.0, Face::Semibold, 20.0, 0, false);
-    let kind = if d.base { "System" } else if d.tool { "Command-line tool" } else { "App" };
-    line(format!("{}  \u{b7}  version {}", kind, d.version), 94.0, y0 + 44.0, Face::Regular, T_BODY, 2, false);
-    said.push((format!("{}, {}, version {}", d.title, kind, d.version), Rect::new(90.0, y0 + 4.0, w - 110.0, 48.0)));
+    let kind = if d.base { tr("System") } else if d.tool { tr("Command-line tool") } else { tr("App") };
+    line(tf("{}  ·  version {}", &[&kind, &d.version]), 94.0, y0 + 44.0, Face::Regular, T_BODY, 2, false);
+    said.push((format!("{}, {}, {}", d.title, kind, tf("version {}", &[&d.version])), Rect::new(90.0, y0 + 4.0, w - 110.0, 48.0)));
     let mut y = y0 + 80.0;
     let from = y - 16.0;
     for l in f.wrap(Face::Regular, T_BODY, &d.summary, w - 48.0) { line(l, 24.0, y, Face::Regular, T_BODY, 1, false); y += 20.0; }
@@ -709,8 +708,8 @@ fn sheet_text(f: &mut Fonts, d: &PkgRow, w: f32) -> (Vec<SheetLine>, Vec<(String
     y += 10.0;
     if d.base {
         let more = [
-            (d.update || d.waits).then(|| String::from("A new version of the system starts when the computer does, on trial first. If it does not run well, the computer goes back to the version it has now, by itself. Your files and programs stay as they are.")),
-            (d.update || d.waits).then(|| format!("Signed with the AuroraOS system key. From {}", d.source)),
+            (d.update || d.waits).then(|| String::from(tr("A new version of the system starts when the computer does, on trial first. If it does not run well, the computer goes back to the version it has now, by itself. Your files and programs stay as they are."))),
+            (d.update || d.waits).then(|| tf("Signed with the AuroraOS system key. From {}", &[&d.source])),
         ];
         for (k, t) in more.into_iter().flatten().enumerate() {
             let from = y - 16.0;
@@ -720,29 +719,29 @@ fn sheet_text(f: &mut Fonts, d: &PkgRow, w: f32) -> (Vec<SheetLine>, Vec<(String
         }
         return (lines, said);
     }
-    let asks = "This software asks for access to";
+    let asks = tr("This software asks for access to");
     line(String::from(asks), 24.0, y, Face::Semibold, T_BODY, 0, false);
     y += 8.0;
     let ps = declared(d.perms);
     if ps.is_empty() {
         y += 20.0;
-        let nothing = String::from("Nothing beyond its own folders.");
-        said.push((format!("{}: nothing beyond its own folders", asks), place(y - 42.0, 48.0)));
+        let nothing = String::from(tr("Nothing beyond its own folders."));
+        said.push((tf("{}: nothing beyond its own folders", &[&asks]), place(y - 42.0, 48.0)));
         line(nothing, 24.0, y, Face::Regular, T_BODY, 1, false);
     }
     for (k, p) in ps.iter().enumerate() {
         y += 20.0;
-        let text = format!("{}: {}", p.title(), p.describe());
+        let text = format!("{}: {}", tr(p.title()), tr(p.describe()));
         said.push((if k == 0 { format!("{} {}", asks, text) } else { text.clone() }, place(y - 15.0, 20.0)));
         line(text, 42.0, y, Face::Regular, T_BODY, 1, true);
     }
     y += 12.0;
     let mut small = |text: String, y: f32, size: f32, tone: usize| { said.push((text.clone(), place(y - 14.0, 20.0))); line(text, 24.0, y, Face::Regular, size, tone, false); };
-    small(String::from("You are asked again when it first needs each one, and you can change this in Settings, Permissions."), y + 8.0, T_SMALL, 2);
+    small(String::from(tr("You are asked again when it first needs each one, and you can change this in Settings, Permissions.")), y + 8.0, T_SMALL, 2);
     y += 28.0;
-    if !d.requires.is_empty() { small(format!("Also installs what it needs: {}", d.requires.join(", ")), y + 8.0, T_BODY, 1); y += 24.0; }
-    if d.away > 0 { small(format!("{} are fetched from the server first; it is installed when it is here.", bytes(d.away)), y + 8.0, T_BODY, 1); y += 24.0; }
-    small(if d.away > 0 { format!("AuroraOS lists it; its own signature is checked when it is here. From {}", d.source) } else if d.signer.is_empty() || d.signer == "AuroraOS" { format!("Signed with the AuroraOS build key. From {}", d.source) } else { format!("Signed by {}, certified by AuroraOS. From {}", d.signer, d.source) }, y + 8.0, T_SMALL, 2);
+    if !d.requires.is_empty() { small(tf("Also installs what it needs: {}", &[&(d.requires.join(", "))]), y + 8.0, T_BODY, 1); y += 24.0; }
+    if d.away > 0 { small(tf("{} are fetched from the server first; it is installed when it is here.", &[&bytes(d.away)]), y + 8.0, T_BODY, 1); y += 24.0; }
+    small(if d.away > 0 { tf("AuroraOS lists it; its own signature is checked when it is here. From {}", &[&d.source]) } else if d.signer.is_empty() || d.signer == "AuroraOS" { tf("Signed with the AuroraOS build key. From {}", &[&d.source]) } else { tf("Signed by {}, certified by AuroraOS. From {}", &[&d.signer, &d.source]) }, y + 8.0, T_SMALL, 2);
     (lines, said)
 }
 
@@ -750,18 +749,18 @@ fn sheet_text(f: &mut Fonts, d: &PkgRow, w: f32) -> (Vec<SheetLine>, Vec<(String
 pub fn sheet_about(f: &mut Fonts, d: &PkgRow, w: f32) -> Vec<(String, Rect)> { sheet_text(f, d, w).1 }
 
 /// What the sheet's main button does; empty: it has none.
-pub fn sheet_action(d: &PkgRow) -> &'static str { match (&d.installed, d.update) { _ if d.waits => "Restart", (_, false) if d.base => "", (None, _) if d.coming => "On its way", (None, _) => "Install", (Some(_), true) => "Update", (Some(_), false) => "Remove" } }
+pub fn sheet_action(d: &PkgRow) -> &'static str { match (&d.installed, d.update) { _ if d.waits => tr("Restart"), (_, false) if d.base => "", (None, _) if d.coming => tr("On its way"), (None, _) => tr("Install"), (Some(_), true) => tr("Update"), (Some(_), false) => tr("Remove") } }
 
 fn icon_of(r: &PkgRow) -> AppIcon { if r.base { AppIcon::System } else if r.tool { AppIcon::Terminal } else { AppIcon::Program } }
 
 /// Whether the sheet has "Open", and what the button that goes back to `previous` says.
 pub fn opens(d: &PkgRow) -> bool { d.installed.is_some() && !d.tool && !d.base }
-pub fn back_to(d: &PkgRow) -> String { format!("{} {}", if d.base { "Keep" } else { "Roll back to" }, d.previous) }
+pub fn back_to(d: &PkgRow) -> String { tf(if d.base { "Keep {}" } else { "Roll back to {}" }, &[&d.previous]) }
 
 fn sheet(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, d: &PkgRow, admin: bool, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     let b = soft_back(w);
-    button(cv, f, b, "Back", false, false, acc, pal);
+    button(cv, f, b, tr("Back"), false, false, acc, pal);
     let y0 = SHEET_TOP;
     icons::app(cv, icon_of(d), 52.0, y0 + 28.0, 56.0);
     for l in sheet_text(f, d, w).0 {
@@ -770,26 +769,26 @@ fn sheet(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, d: &PkgRow, admin: bool,
     }
     let y = soft_scope_y(h);
     if d.base {
-        f.draw(cv, Face::Regular, T_BODY, 24.0, y + 14.0, &d.installed.as_ref().map_or(String::new(), |(v, _)| format!("This computer runs version {}", v)), pal.ink2, 1.0, 0.0);
+        f.draw(cv, Face::Regular, T_BODY, 24.0, y + 14.0, &d.installed.as_ref().map_or(String::new(), |(v, _)| tf("This computer runs version {}", &[&v])), pal.ink2, 1.0, 0.0);
     } else if d.installed.is_none() || d.update {
-        if d.tool { f.draw(cv, Face::Regular, T_BODY, 24.0, y + 14.0, "Tools install for everyone (administrator only).", pal.ink2, 1.0, 0.0); }
+        if d.tool { f.draw(cv, Face::Regular, T_BODY, 24.0, y + 14.0, tr("Tools install for everyone (administrator only)."), pal.ink2, 1.0, 0.0); }
         else if admin {
-            for (i, label) in ["Only for me", "For everyone"].iter().enumerate() {
+            for (i, label) in [tr("Only for me"), tr("For everyone")].iter().enumerate() {
                 let r = soft_scope(i, h);
                 let on = (i == 1) == s.system;
                 cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, if on { mix(acc, BLACK, 0.38) } else { pal.card }, 1.0);
                 f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 18.5, label, if on { WHITE } else { pal.ink2 }, 1.0);
             }
-        } else { f.draw(cv, Face::Regular, T_BODY, 24.0, y + 14.0, "Installs for you only, in ~/Applications.", pal.ink2, 1.0, 0.0); }
+        } else { f.draw(cv, Face::Regular, T_BODY, 24.0, y + 14.0, tr("Installs for you only, in ~/Applications."), pal.ink2, 1.0, 0.0); }
     } else if let Some((v, sys)) = &d.installed {
-        f.draw(cv, Face::Regular, T_BODY, 24.0, y + 14.0, &format!("Installed: version {} {}", v, if *sys { "for everyone" } else { "for you" }), pal.ink2, 1.0, 0.0);
+        f.draw(cv, Face::Regular, T_BODY, 24.0, y + 14.0, &tf(if *sys { "Installed: version {} for everyone" } else { "Installed: version {} for you" }, &[&v]), pal.ink2, 1.0, 0.0);
     }
-    if opens(d) { button(cv, f, soft_open(h), "Open", false, false, acc, pal); }
+    if opens(d) { button(cv, f, soft_open(h), tr("Open"), false, false, acc, pal); }
     if d.installed.is_some() && !d.previous.is_empty() { button(cv, f, soft_rollback(h), &back_to(d), false, false, acc, pal); }
-    button(cv, f, soft_cancel(w, h), "Cancel", false, false, acc, pal);
+    button(cv, f, soft_cancel(w, h), tr("Cancel"), false, false, acc, pal);
     let go = sheet_action(d);
-    if !go.is_empty() { button(cv, f, soft_go(w, h), go, go != "Remove", false, acc, pal); }
-    if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 60.0, &s.msg, if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
+    if !go.is_empty() { button(cv, f, soft_go(w, h), go, d.update || d.waits || d.installed.is_none(), false, acc, pal); }
+    if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 60.0, &told(&s.msg), if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
 }
 
 // ---------------------------------------------------------------- Permission prompt
@@ -817,19 +816,19 @@ pub fn permission_prompt(cv: &mut Canvas, f: &mut Fonts, req: &PromptReq, focus:
     cv.fill_rrect(c.x, c.y, c.w, c.h, 18.0, pal.surface, 1.0);
     cv.stroke_rrect(c.x, c.y, c.w, c.h, 18.0, 1.0, pal.ink3, 0.45);
     icons::app(cv, AppIcon::Program, c.x + 52.0, c.y + 56.0, 56.0);
-    let head = format!("Allow {} to {}?", req.app, req.what);
+    let head = tf("Allow {} to {}?", &[&req.app, &said(&req.what)]);
     let mut y = c.y + 44.0;
     // The request names what exactly is asked (a file, a call, the program asking); it may take five lines,
     // and the explanation below gives way to it, so nothing runs into the buttons.
     let bottom = l.deny.y - 10.0;
     for ln in f.wrap(Face::Semibold, 18.0, &head, c.w - 128.0).into_iter().take(PROMPT_LINES) { f.draw(cv, Face::Semibold, 18.0, c.x + 96.0, y, &ln, pal.ink, 1.0, 0.0); y += 24.0; }
     y = y.max(c.y + 92.0);
-    let name = Perms(req.perm).title();
-    let body = format!("{} is an installed app asking for this permission ({}). Always allow remembers your choice for your account; you can change it later in Settings, Permissions.", req.app, name);
+    let name = tr(Perms(req.perm).title());
+    let body = tf("{} is an installed app asking for this permission ({}). Always allow remembers your choice for your account; you can change it later in Settings, Permissions.", &[&req.app, &name]);
     for ln in f.wrap(Face::Regular, T_BODY, &body, c.w - 128.0) { if y > bottom { break; } f.draw(cv, Face::Regular, T_BODY, c.x + 96.0, y, &ln, pal.ink2, 1.0, 0.0); y += 19.0; }
-    button(cv, f, l.deny, PROMPT_BUTTONS[0], false, focus == 0, acc, pal);
-    button(cv, f, l.once, PROMPT_BUTTONS[1], false, focus == 1, acc, pal);
-    button(cv, f, l.always, PROMPT_BUTTONS[2], true, focus == 2, acc, pal);
+    button(cv, f, l.deny, tr(PROMPT_BUTTONS[0]), false, focus == 0, acc, pal);
+    button(cv, f, l.once, tr(PROMPT_BUTTONS[1]), false, focus == 1, acc, pal);
+    button(cv, f, l.always, tr(PROMPT_BUTTONS[2]), true, focus == 2, acc, pal);
     let _ = pill;
 }
 
@@ -858,24 +857,24 @@ pub fn elevation_prompt(cv: &mut Canvas, f: &mut Fonts, e: &ElevState, acc: Colo
     cv.fill_rrect(c.x, c.y, c.w, c.h, 18.0, pal.surface, 1.0);
     cv.stroke_rrect(c.x, c.y, c.w, c.h, 18.0, 1.0, ROSE, 0.7);
     icons::app(cv, AppIcon::Program, c.x + 52.0, c.y + 56.0, 56.0);
-    let head = format!("Allow {} to use admin rights?", e.req.program);
+    let head = tf("Allow {} to use admin rights?", &[&e.req.program]);
     let mut y = c.y + 44.0;
     for ln in f.wrap(Face::Semibold, 18.0, &head, c.w - 128.0) { f.draw(cv, Face::Semibold, 18.0, c.x + 96.0, y, &ln, pal.ink, 1.0, 0.0); y += 24.0; }
     y = y.max(c.y + 84.0);
     // The program's own words come last, within quotation marks they cannot close: they neither push the system's
     // off the card nor pass for them.
-    let why = if e.req.reason.is_empty() { String::from("It gave no reason.") } else { format!("It says: \"{}\"", e.req.reason.replace(['"', '\u{201c}', '\u{201d}'], "'")) };
-    let body = format!("Process {} run by {}. It keeps the rights until it gives them up or ends. Enter the admin's PIN or password to allow it.\n{}", e.req.pid, e.req.user, why);
+    let why = if e.req.reason.is_empty() { String::from(tr("It gave no reason.")) } else { tf("It says: \"{}\"", &[&(e.req.reason.replace(['"', '\u{201c}', '\u{201d}'], "'"))]) };
+    let body = format!("{}\n{}", tf("Process {} run by {}. It keeps the rights until it gives them up or ends. Enter the admin's PIN or password to allow it.", &[&e.req.pid, &e.req.user]), why);
     for ln in f.wrap(Face::Regular, T_BODY, &body, c.w - 128.0) { if y > l.field.y - 8.0 { break; } f.draw(cv, Face::Regular, T_BODY, c.x + 96.0, y, &ln, pal.ink2, 1.0, 0.0); y += 19.0; }
     let r = l.field;
     cv.fill_rrect(r.x, r.y, r.w, r.h, 10.0, pal.card, 1.0);
     cv.stroke_rrect(r.x, r.y, r.w, r.h, 10.0, 1.5, acc, 0.9);
     let dots: String = e.pin.chars().take(32).map(|_| '\u{2022}').collect();
-    let shown = if dots.is_empty() { String::from("Admin PIN or password") } else { dots };
+    let shown = if dots.is_empty() { String::from(tr("Admin PIN or password")) } else { dots };
     f.draw(cv, Face::Regular, T_BODY, r.x + 14.0, r.y + 25.0, &shown, if e.pin.is_empty() { pal.ink3 } else { pal.ink }, 1.0, 0.0);
-    if !e.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, r.x, r.y + r.h + 18.0, &e.msg, ROSE, 1.0, 0.0); }
-    button(cv, f, l.cancel, "Don't allow", false, false, acc, pal);
-    button(cv, f, l.allow, "Allow", true, true, acc, pal);
+    if !e.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, r.x, r.y + r.h + 18.0, &told(&e.msg), ROSE, 1.0, 0.0); }
+    button(cv, f, l.cancel, tr("Don't allow"), false, false, acc, pal);
+    button(cv, f, l.allow, tr("Allow"), true, true, acc, pal);
 }
 
 // ---------------------------------------------------------------- Settings > Appearance
@@ -910,8 +909,8 @@ fn section(cv: &mut Canvas, f: &mut Fonts, y: f32, label: &str, pal: &Pal) {
 
 pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, acc: Color, pal: &Pal) {
     let t = look_top();
-    section(cv, f, t + 12.0, "MODE", pal);
-    for (i, name) in ["Light", "Dark"].iter().enumerate() {
+    section(cv, f, t + 12.0, tr("MODE"), pal);
+    for (i, name) in [tr("Light"), tr("Dark")].iter().enumerate() {
         let r = mode_rect(i);
         let on = dark == (i == 1);
         if on {
@@ -922,13 +921,13 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
             f.draw_centered(cv, Face::Regular, T_BODY, r.x + r.w * 0.5, r.y + 22.0, name, pal.ink2, 1.0);
         }
     }
-    section(cv, f, t + 84.0, "WALLPAPER", pal);
-    for (i, name) in WALLPAPERS.iter().copied().chain(["Your picture"]).enumerate() {
+    section(cv, f, t + 84.0, tr("WALLPAPER"), pal);
+    for (i, name) in WALLPAPERS.iter().copied().chain([tr("Your picture")]).enumerate() {
         let r = wall_rect(cv.w as f32, i);
         let own = i == crate::theme::OWN_WALL;
         if own && look.own_thumb.is_none() {
             cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0);
-            f.draw_centered(cv, Face::Regular, T_BODY, r.x + r.w * 0.5, r.y + r.h * 0.5 + 5.0, if look.own.is_empty() { "Choose\u{2026}" } else { "Show again" }, pal.ink2, 1.0);
+            f.draw_centered(cv, Face::Regular, T_BODY, r.x + r.w * 0.5, r.y + r.h * 0.5 + 5.0, if look.own.is_empty() { tr("Choose\u{2026}") } else { tr("Show again") }, pal.ink2, 1.0);
         }
         if let Some(th) = if own { look.own_thumb.as_ref() } else { look.thumbs.get(i) } {
             cv.shadow(r.x, r.y + 2.0, r.w, r.h, 14.0, 8.0, 0x101426, 0.18);
@@ -938,7 +937,7 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
         if look.wall == i { cv.stroke_rrect(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0, 17.0, 3.0, acc, 1.0); }
         f.draw(cv, if look.wall == i { Face::Semibold } else { Face::Regular }, T_BODY, r.x + 4.0, r.y + r.h + 22.0, name, if look.wall == i { pal.ink } else { pal.ink2 }, 1.0, 0.0);
     }
-    section(cv, f, t + 252.0, "ACCENT", pal);
+    section(cv, f, t + 252.0, tr("ACCENT"), pal);
     for i in 0..=PRISM.len() {
         let r = swatch_rect(i);
         let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
@@ -958,22 +957,22 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
     let ring = match look.sel { 0 => mode_rect(if dark { 1 } else { 0 }), 1 => wall_rect(cv.w as f32, look.wall), 2 => swatch_rect(look.accent.map_or(0, |a| a + 1)), _ => again_rect(cv.w as f32) };
     let gap = if look.sel < 3 { 6.0 } else { 2.0 };
     cv.stroke_rrect(ring.x - gap, ring.y - gap, ring.w + 2.0 * gap, ring.h + 2.0 * gap, 14.0 + gap, 2.0, pal.ink, 0.9);
-    let name = match look.accent { Some(a) => PRISM[a].0, None => "Auto (from wallpaper)" };
+    let name = match look.accent { Some(a) => PRISM[a].0, None => tr("Auto (from wallpaper)") };
     f.draw(cv, Face::Regular, T_BODY, 16.0 + 9.0 * 44.0 + 6.0, swatch_rect(0).y + 22.0, name, pal.ink2, 1.0, 0.0);
 
     // Live preview in the chosen accent.
     let y = t + 322.0;
     cv.fill_rrect(16.0, y, cv.w as f32 - 32.0, 70.0, 16.0, pal.card, 1.0);
     cv.fill_rrect(32.0, y + 18.0, 108.0, 34.0, 11.0, mix(acc, BLACK, 0.38), 1.0);
-    f.draw_centered(cv, Face::Semibold, T_BODY, 86.0, y + 40.0, "Preview", WHITE, 1.0);
+    f.draw_centered(cv, Face::Semibold, T_BODY, 86.0, y + 40.0, tr("Preview"), WHITE, 1.0);
     toggle(cv, Rect::new(158.0, y + 23.0, 46.0, 24.0), true, false, acc, pal);
-    pill(cv, f, 224.0, y + 25.0, "Selected", acc, pal);
+    pill(cv, f, 224.0, y + 25.0, tr("Selected"), acc, pal);
     cv.fill_rrect(316.0, y + 31.0, cv.w as f32 - 316.0 - 40.0, 8.0, 4.0, pal.hairline, 1.0);
     cv.fill_rrect(316.0, y + 31.0, (cv.w as f32 - 316.0 - 40.0) * 0.62, 8.0, 4.0, acc, 1.0);
 
     let r = again_rect(cv.w as f32);
     cv.fill_rrect(r.x, r.y, r.w, r.h, 14.0, pal.card, 1.0);
-    f.draw(cv, Face::Regular, T_BODY, r.x + 16.0, r.y + 28.0, AGAIN, pal.ink, 1.0, 0.0);
+    f.draw(cv, Face::Regular, T_BODY, r.x + 16.0, r.y + 28.0, tr(AGAIN), pal.ink, 1.0, 0.0);
     toggle(cv, Rect::new(r.x + r.w - 62.0, r.y + 11.0, 46.0, 24.0), look.again, false, acc, pal);
 }
 pub const AGAIN: &str = "Open my windows again when I sign in";
@@ -1005,7 +1004,7 @@ pub fn accessibility(cv: &mut Canvas, f: &mut Fonts, rows: &[AccessRow], sel: us
         }
     }
     if crate::theme::locale().tag.starts_with("en") {
-        f.draw(cv, Face::Regular, T_SMALL, 16.0, cv.h as f32 - 18.0, "Up and Down choose a row; Left, Right, Space or Enter change it; Tab moves between pages.", pal.ink3, 1.0, 0.0);
+        f.draw(cv, Face::Regular, T_SMALL, 16.0, cv.h as f32 - 18.0, tr("Up and Down choose a row; Left, Right, Space or Enter change it; Tab moves between pages."), pal.ink3, 1.0, 0.0);
     }
 }
 

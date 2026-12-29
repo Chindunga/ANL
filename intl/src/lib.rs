@@ -10,7 +10,10 @@ extern crate alloc;
 pub mod catalog;
 pub mod menus;
 pub mod mended;
+pub mod news;
+pub mod system;
 pub mod stopped;
+pub mod words;
 pub mod layout;
 pub mod zones;
 

@@ -7,7 +7,6 @@ use crate::text::{Face, Fonts};
 use crate::theme::*;
 use alloc::string::String;
 use alloc::vec::Vec;
-use alloc::format;
 
 pub const PANEL_W: f32 = 320.0;
 pub const ROW_H: f32 = 38.0;
@@ -107,7 +106,7 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, m: &Menu, accent: Color, w: f32) {
     f.draw(cv, Face::Semibold, T_TITLE, p.x + 16.0, p.y + 33.0, "Wi-Fi", ON_GLASS, 1.0, 0.0);
     if m.nets.is_empty() {
         let r = row_rect(w, m, 0);
-        f.draw(cv, Face::Regular, T_BODY, r.x + 10.0, r.y + 23.0, "No networks in range", ON_GLASS, 0.7, 0.0);
+        f.draw(cv, Face::Regular, T_BODY, r.x + 10.0, r.y + 23.0, tr("No networks in range"), ON_GLASS, 0.7, 0.0);
     }
     for (i, n) in m.nets.iter().enumerate() {
         let r = row_rect(w, m, i);
@@ -126,18 +125,18 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, m: &Menu, accent: Color, w: f32) {
         let r = row_rect(w, m, k);
         cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, WHITE, 0.16);
         cv.stroke_rrect(r.x, r.y, r.w, r.h, 9.0, 1.5, accent, 0.9);
-        let shown = if m.pass.is_empty() { format!("Passphrase for {}", m.nets.get(i).map_or("", |n| n.ssid.as_str())) } else { "\u{2022}".repeat(m.pass.chars().count().min(40)) };
+        let shown = if m.pass.is_empty() { tf("Passphrase for {}", &[&(m.nets.get(i).map_or("", |n| n.ssid.as_str()))]) } else { "\u{2022}".repeat(m.pass.chars().count().min(40)) };
         f.draw(cv, Face::Regular, T_BODY, r.x + 12.0, r.y + 23.0, &shown, ON_GLASS, if m.pass.is_empty() { 0.55 } else { 1.0 }, 0.0);
         k += 1;
     }
     if m.connected().is_some() {
         let r = row_rect(w, m, k);
         if m.asking.is_none() && m.sel == m.nets.len() { cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, WHITE, 0.10); }
-        f.draw(cv, Face::Regular, T_BODY, r.x + 10.0, r.y + 23.0, "Disconnect", ON_GLASS, 0.9, 0.0);
+        f.draw(cv, Face::Regular, T_BODY, r.x + 10.0, r.y + 23.0, tr("Disconnect"), ON_GLASS, 0.9, 0.0);
     }
     if !m.msg.is_empty() {
         let y = p.y + p.h - 16.0;
-        let mut t = m.msg.clone();
+        let mut t = told(&m.msg);
         while f.measure(Face::Regular, T_SMALL, &t, 0.0) > p.w - 32.0 && !t.is_empty() { t.pop(); }
         f.draw(cv, Face::Regular, T_SMALL, p.x + 16.0, y, &t, ON_GLASS, 0.75, 0.0);
     }

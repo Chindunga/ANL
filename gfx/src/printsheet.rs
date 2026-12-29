@@ -7,7 +7,6 @@ use crate::desktop::Rect;
 use crate::provider::PrinterRow;
 use crate::text::{Face, Fonts};
 use crate::theme::*;
-use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use printproto::options::{self, format_of, Can, Options, Sides, COPIES_MAX};
@@ -101,16 +100,16 @@ impl Sheet {
         self.at = (1..=n).map(|d| ORDER[if back { i + n - d } else { i + d } % n]).find(|&a| self.has(a)).unwrap_or_default();
     }
 
-    pub fn label(at: At) -> &'static str { match at { At::Copies => "Copies", At::Paper => "Paper", At::Sides => "Sides", At::Colour => "Colour", At::Pages => "Pages", _ => "" } }
+    pub fn label(at: At) -> &'static str { match at { At::Copies => tr("Copies"), At::Paper => tr("Paper"), At::Sides => tr("Sides"), At::Colour => tr("Colour"), At::Pages => tr("Pages"), _ => "" } }
     /// What is chosen, in words.
     pub fn value(&self, at: At) -> String {
         let can = self.can().unwrap_or_default();
         match at {
             At::Copies => self.how.copies.to_string(),
-            At::Paper => if self.how.paper.is_empty() { String::from("As loaded") } else { options::paper_name(&self.how.paper) },
-            At::Sides => String::from(match self.how.sides.unwrap_or(can.sides) { Sides::One => "One side", Sides::Long => "Both sides", Sides::Short => "Short edge" }),
-            At::Colour => String::from(if self.how.grey { "Greyscale" } else if can.grey { "Colour" } else { "As it prints" }),
-            At::Pages => if self.pages.is_empty() { String::from("All") } else { self.pages.clone() },
+            At::Paper => if self.how.paper.is_empty() { String::from(tr("As loaded")) } else { options::paper_name(&self.how.paper) },
+            At::Sides => String::from(match self.how.sides.unwrap_or(can.sides) { Sides::One => tr("One side"), Sides::Long => tr("Both sides"), Sides::Short => tr("Short edge") }),
+            At::Colour => String::from(if self.how.grey { tr("Greyscale") } else if can.grey { tr("Colour") } else { tr("As it prints") }),
+            At::Pages => if self.pages.is_empty() { String::from(tr("All")) } else { self.pages.clone() },
             _ => String::new(),
         }
     }
@@ -149,8 +148,8 @@ impl Sheet {
     /// What is said below the choices.
     pub fn note(&self) -> &str {
         if !self.msg.is_empty() { &self.msg }
-        else if self.asks() && self.chosen().is_some_and(|p| p.heard.starts_with("not answering")) { "The printer does not answer now." }
-        else if self.asks() { "Asking the printer what it can do\u{2026}" }
+        else if self.asks() && self.chosen().is_some_and(|p| p.heard.starts_with("not answering")) { tr("The printer does not answer now.") }
+        else if self.asks() { tr("Asking the printer what it can do\u{2026}") }
         else { "" }
     }
 
@@ -170,15 +169,15 @@ impl Sheet {
         for (i, p) in self.printers.iter().enumerate() {
             list = list.child(Node::new(Role::ListItem, p.name.clone(), self.row_of(w, h, i)).value(p.uri.clone()).pos(i, k).states(if i == self.sel { SELECTED | on(At::Printers) } else { 0 }));
         }
-        if k == 0 { list = list.states(on(At::Printers)).value("no printers yet"); }
-        let mut d = Node::new(Role::Dialog, format!("Print {}", self.name()), panel).child(list);
+        if k == 0 { list = list.states(on(At::Printers)).value(tr("no printers yet")); }
+        let mut d = Node::new(Role::Dialog, tf("Print {}", &[&self.name()]), panel).child(list);
         for (i, at) in CELLS.into_iter().enumerate() {
             let role = if at == At::Pages { Role::TextField } else { Role::Slider };
             d = d.child(Node::new(role, Sheet::label(at), cell_rect(w, h, i)).value(self.value(at)).states(on(at) | if self.has(at) { 0 } else { DISABLED }));
         }
         let (cancel, print) = buttons(w, h);
-        d = d.child(Node::new(Role::Button, "Cancel", cancel).states(on(At::Cancel)))
-            .child(Node::new(Role::Button, "Print", print).states(on(At::Print) | if k > 0 { 0 } else { DISABLED }));
+        d = d.child(Node::new(Role::Button, tr("Cancel"), cancel).states(on(At::Cancel)))
+            .child(Node::new(Role::Button, tr("Print"), print).states(on(At::Print) | if k > 0 { 0 } else { DISABLED }));
         if !self.note().is_empty() { d = d.child(Node::new(Role::Status, self.note(), panel).live(crate::a11y::Live::Said)); }
         d
     }
@@ -229,16 +228,16 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h
     cv.shadow(p.x, p.y + 12.0, p.w, p.h, 18.0, 36.0, BLACK, 0.5);
     cv.fill_rrect(p.x, p.y, p.w, p.h, 18.0, GLASS_TINT, 0.97);
     cv.stroke_rrect(p.x, p.y, p.w, p.h, 18.0, 1.0, WHITE, 0.14);
-    f.draw(cv, Face::Semibold, T_TITLE, p.x + 22.0, p.y + 34.0, "Print", ON_GLASS, 1.0, 0.0);
+    f.draw(cv, Face::Semibold, T_TITLE, p.x + 22.0, p.y + 34.0, tr("Print"), ON_GLASS, 1.0, 0.0);
     let name = f.fit(Face::Regular, T_BODY, s.name(), p.w - 44.0, "\u{2026}");
     f.draw(cv, Face::Regular, T_BODY, p.x + 22.0, p.y + 56.0, &name, ON_GLASS_DIM, 1.0, 0.0);
     if s.printers.len() > ROWS {
-        f.draw_right(cv, Face::Regular, T_SMALL, p.x + p.w - 22.0, p.y + 34.0, &format!("{} of {}", s.sel + 1, s.printers.len()), ON_GLASS_DIM, 1.0);
+        f.draw_right(cv, Face::Regular, T_SMALL, p.x + p.w - 22.0, p.y + 34.0, &tf("{} of {}", &[&(s.sel + 1), &s.printers.len()]), ON_GLASS_DIM, 1.0);
     }
     if s.printers.is_empty() {
         let r = row_rect(w, h, 0);
-        f.draw(cv, Face::Semibold, T_BODY, r.x + 10.0, r.y + 24.0, "No printers yet", ON_GLASS, 1.0, 0.0);
-        f.draw(cv, Face::Regular, T_BODY, r.x + 10.0, r.y + 46.0, "An administrator adds them in Settings > Printers.", ON_GLASS_DIM, 1.0, 0.0);
+        f.draw(cv, Face::Semibold, T_BODY, r.x + 10.0, r.y + 24.0, tr("No printers yet"), ON_GLASS, 1.0, 0.0);
+        f.draw(cv, Face::Regular, T_BODY, r.x + 10.0, r.y + 46.0, tr("An administrator adds them in Settings > Printers."), ON_GLASS_DIM, 1.0, 0.0);
     }
     for (slot, (i, q)) in s.printers.iter().enumerate().skip(s.first()).take(ROWS).enumerate() {
         let r = row_rect(w, h, slot);
@@ -280,24 +279,24 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h
         f.draw_centered(cv, Face::Semibold, T_BODY, r.x + 38.0 + label + room * 0.5, y, &t, ink, 1.0);
     }
     if !s.note().is_empty() {
-        let t = f.fit(Face::Regular, T_SMALL, s.note(), p.w - 44.0, "\u{2026}");
+        let t = f.fit(Face::Regular, T_SMALL, &told(s.note()), p.w - 44.0, "\u{2026}");
         f.draw(cv, Face::Regular, T_SMALL, p.x + 22.0, p.y + p.h - 62.0, &t, if s.msg.is_empty() { ON_GLASS_DIM } else { ROSE }, 1.0, 0.0);
     }
     let (cancel, print) = buttons(w, h);
     let can = !s.printers.is_empty();
     cv.fill_rrect(cancel.x, cancel.y, cancel.w, cancel.h, 10.0, WHITE, 0.10);
-    f.draw_centered(cv, Face::Semibold, T_BODY, cancel.x + cancel.w * 0.5, cancel.y + 23.0, "Cancel", ON_GLASS, 1.0);
+    f.draw_centered(cv, Face::Semibold, T_BODY, cancel.x + cancel.w * 0.5, cancel.y + 23.0, tr("Cancel"), ON_GLASS, 1.0);
     cv.fill_rrect(print.x, print.y, print.w, print.h, 10.0, if can { crate::canvas::mix(accent, BLACK, 0.38) } else { WHITE }, if can { 1.0 } else { 0.05 });
-    f.draw_centered(cv, Face::Semibold, T_BODY, print.x + print.w * 0.5, print.y + 23.0, "Print", if can { WHITE } else { ON_GLASS_DIM }, 1.0);
+    f.draw_centered(cv, Face::Semibold, T_BODY, print.x + print.w * 0.5, print.y + 23.0, tr("Print"), if can { WHITE } else { ON_GLASS_DIM }, 1.0);
     for (at, r) in [(At::Cancel, cancel), (At::Print, print)] { if s.at == at { cv.stroke_rrect(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, 12.0, 1.5, ON_GLASS, 0.9); } }
 }
 
 /// The Print button in a window's title bar (Files with a file chosen, Notes with a file open).
 pub fn title_button(w: f32) -> Rect { Rect::new(w - 176.0, TITLE_H * 0.5 - 13.0, 58.0, 26.0) }
-pub fn draw_title_button(cv: &mut Canvas, f: &mut Fonts, w: f32, pal: &Pal) { title_bar_button(cv, f, title_button(w), "Print", pal) }
+pub fn draw_title_button(cv: &mut Canvas, f: &mut Fonts, w: f32, pal: &Pal) { title_bar_button(cv, f, title_button(w), tr("Print"), pal) }
 /// The Edit button beside it (Notes with a file open).
 pub fn edit_button(w: f32) -> Rect { let r = title_button(w); Rect::new(r.x - r.w - 8.0, r.y, r.w, r.h) }
-pub fn draw_edit_button(cv: &mut Canvas, f: &mut Fonts, w: f32, pal: &Pal) { title_bar_button(cv, f, edit_button(w), "Edit", pal) }
+pub fn draw_edit_button(cv: &mut Canvas, f: &mut Fonts, w: f32, pal: &Pal) { title_bar_button(cv, f, edit_button(w), tr("Edit"), pal) }
 fn title_bar_button(cv: &mut Canvas, f: &mut Fonts, r: Rect, name: &str, pal: &Pal) {
     cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, pal.ink, 0.07);
     f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 17.5, name, pal.ink2, 1.0);

@@ -97,6 +97,10 @@ fn main() {
     let mut d = Desktop::new(1280, 800, fonts, &mut s, log, "Sun 29 Nov  08:30".into());
     std::fs::create_dir_all("target/preview").unwrap();
     let only = std::env::args().nth(1).unwrap_or_default();
+    // `words de`: any other scene can be had in another language too, with it in LOCALE.
+    let tag = args.get(1).filter(|_| only == "words").cloned().or_else(|| std::env::var("LOCALE").ok());
+    if let Some(t) = tag { d.access_command("locale", &t); }
+    if only == "words" { words(&mut d, &mut s); return; }
     if only == "lumen" { lumen(&mut d, &mut s); return; }
     if only == "print" { print_sheet(&mut d, &mut s); return; }
     if only == "menus" { menus(&mut d, &mut s); return; }
@@ -170,6 +174,27 @@ fn main() {
     let t = Instant::now();
     for i in 0..20 { d.handle(Event::Pointer { x: 300 + i * 3, y: 300 }, &mut s); d.update_cursor(); }
     println!("20 cursor moves {:?}", t.elapsed());
+}
+
+/// The pages of Settings, the views of Task Manager and Software, in the language that was chosen.
+fn words(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
+    use aurora_gfx::{sysui, task_manager::{Layout, View}, App};
+    let click = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, b: aurora_gfx::desktop::Rect, app: App| {
+        let r = d.wins.iter().find(|w| w.app == app).unwrap().r;
+        let (x, y) = ((r.x + b.x + b.w * 0.5) as i32, (r.y + b.y + b.h * 0.5) as i32);
+        for e in [Event::Pointer { x, y }, Event::Button(true), Event::Button(false)] { d.handle(e, s); }
+        d.render();
+    };
+    d.ensure_open(App::Settings, s);
+    let w = d.wins.iter().find(|w| w.app == App::Settings).unwrap().r.w;
+    for k in 0..9 { click(d, s, sysui::settings_tab(w, k), App::Settings); save(d.back(), &format!("words-settings-{k}")); }
+    d.ensure_open(App::Software, s);
+    for k in 0..3 { click(d, s, sysui::soft_tab(k), App::Software); save(d.back(), &format!("words-software-{k}")); }
+    d.ensure_open(App::TaskManager, s);
+    let r = d.wins.iter().find(|w| w.app == App::TaskManager).unwrap().r;
+    for v in View::ALL { let l = Layout::new(r.w, r.h, v != View::Performance); click(d, s, l.tabs(v), App::TaskManager); save(d.back(), &format!("words-tasks-{}", v as usize)); }
+    d.lock("boot", s);
+    d.render(); save(d.back(), "words-lock");
 }
 
 /// Settings > Region, in English, while something is typed, and in Arabic.

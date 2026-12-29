@@ -492,7 +492,7 @@ pub fn rail_rows(devices: &[Vol], h: f32) -> Vec<RailRow> {
         let mut first = true;
         ry += 20.0;
         for (n, p, ic) in items.iter() {
-            out.push(RailRow { section: if first { Some(*title) } else { None }, name: String::from(*n), path: String::from(*p), icon: *ic, y: ry, h: RAIL_STEP });
+            out.push(RailRow { section: if first { Some(tr(title)) } else { None }, name: String::from(tr(n)), path: String::from(*p), icon: *ic, y: ry, h: RAIL_STEP });
             first = false;
             ry += RAIL_STEP;
         }
@@ -504,7 +504,7 @@ pub fn rail_rows(devices: &[Vol], h: f32) -> Vec<RailRow> {
     let pitch = (room / n).clamp(24.0, 32.0);
     for (i, d) in devices.iter().enumerate() {
         if ry + pitch > h - 4.0 { break; }
-        out.push(RailRow { section: if i == 0 { Some("DEVICES") } else { None }, name: d.name.clone(), path: d.path.clone(), icon: if d.path == "/" { 3 } else { 4 }, y: ry, h: pitch });
+        out.push(RailRow { section: if i == 0 { Some(tr("DEVICES")) } else { None }, name: d.name.clone(), path: d.path.clone(), icon: if d.path == "/" { 3 } else { 4 }, y: ry, h: pitch });
         ry += pitch;
     }
     out
@@ -640,9 +640,9 @@ impl FilesState {
 }
 
 pub fn files_title(path: &str, home: &str, devs: &[Vol]) -> String {
-    if path == home { return String::from("Home"); }
-    if path == expand(TRASH, home) { return String::from("Trash"); }
-    if path == "/" { return devs.first().map(|d| d.name.clone()).unwrap_or_else(|| String::from("Aurora Disk")); }
+    if path == home { return String::from(tr("Home")); }
+    if path == expand(TRASH, home) { return String::from(tr("Trash")); }
+    if path == "/" { return devs.first().map(|d| d.name.clone()).unwrap_or_else(|| String::from(tr("Aurora Disk"))); }
     if let Some(d) = device_of(path, devs) { if d.path == path { return d.name.clone(); } }
     cap(path.rsplit('/').next().unwrap_or(path))
 }
@@ -653,18 +653,18 @@ pub fn crumbs(path: &str, home: &str, devs: &[Vol]) -> Vec<(String, String)> {
     let bin = expand(TRASH, home);
     let (mut cur, rest) = if path == bin || path.starts_with(&format!("{}/", bin)) {
         // The trash can is a place of its own.
-        out.push((String::from("Trash"), bin.clone()));
+        out.push((String::from(tr("Trash")), bin.clone()));
         let rest = &path[bin.len()..];
         (bin, rest)
     } else if path == home || path.starts_with(&format!("{}/", home)) {
-        out.push((String::from("Home"), home.to_string()));
+        out.push((String::from(tr("Home")), home.to_string()));
         (home.to_string(), &path[home.len()..])
     } else if let Some(d) = device_of(path, devs) {
         // A disk under /media starts its own trail, named by its label.
         out.push((d.name.clone(), d.path.clone()));
         (d.path.clone(), &path[d.path.len()..])
     } else {
-        out.push((devs.first().map(|d| d.name.clone()).unwrap_or_else(|| String::from("Aurora Disk")), String::from("/")));
+        out.push((devs.first().map(|d| d.name.clone()).unwrap_or_else(|| String::from(tr("Aurora Disk"))), String::from("/")));
         (String::new(), path)
     };
     for seg in rest.split('/').filter(|s| !s.is_empty()) {
@@ -743,18 +743,18 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
     // Signed-in user chip.
     icons::avatar(cv, f, 30.0, 25.0, 13.0, user, admin);
     f.draw(cv, Face::Semibold, T_BODY, 52.0, 22.0, user, pal.ink, 1.0, 0.0);
-    f.draw(cv, Face::Regular, T_SMALL, 52.0, 37.0, if admin { "Administrator" } else { "Standard user" }, pal.ink3, 1.0, 0.0);
+    f.draw(cv, Face::Regular, T_SMALL, 52.0, 37.0, if admin { tr("Administrator") } else { tr("Standard user") }, pal.ink3, 1.0, 0.0);
 
     // Search pill with its shortcut keycap.
     let (sx, sy, sw, sh) = RAIL_SEARCH;
     cv.fill_rrect(sx, sy, sw, sh, 10.0, pal.card, 1.0);
     cv.stroke_rrect(sx, sy, sw, sh, 10.0, 1.0, pal.hairline, 1.0);
     icons::magnifier(cv, sx + 16.0, sy + sh * 0.5, 12.0, pal.ink3, 1.0);
-    f.draw(cv, Face::Regular, T_BODY, sx + 30.0, sy + 19.5, "Search", pal.ink3, 1.0, 0.0);
-    let kw = f.measure(Face::Semibold, 10.0, "Ctrl Space", 0.0) + 10.0;
+    f.draw(cv, Face::Regular, T_BODY, sx + 30.0, sy + 19.5, tr("Search"), pal.ink3, 1.0, 0.0);
+    let kw = f.measure(Face::Semibold, 10.0, tr("Ctrl Space"), 0.0) + 10.0;
     cv.fill_rrect(sx + sw - kw - 6.0, sy + 7.0, kw, 16.0, 5.0, pal.surface2, 1.0);
     cv.stroke_rrect(sx + sw - kw - 6.0, sy + 7.0, kw, 16.0, 5.0, 1.0, pal.hairline, 1.0);
-    f.draw(cv, Face::Semibold, 10.0, sx + sw - kw - 1.0, sy + 18.5, "Ctrl Space", pal.ink3, 1.0, 0.0);
+    f.draw(cv, Face::Semibold, 10.0, sx + sw - kw - 1.0, sy + 18.5, tr("Ctrl Space"), pal.ink3, 1.0, 0.0);
 
     for (k, row) in rail_rows(&s.devices, h).iter().enumerate() {
         let ry = row.y;
@@ -798,10 +798,10 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
     let mid = cx0 + (w - cx0) * 0.5;
     if let Some(e) = &s.error {
         icons::lock(cv, mid - 10.0, 150.0, 20.0, pal.ink3, 1.0);
-        f.draw_centered(cv, Face::Semibold, T_TITLE, mid, 200.0, "You can't open this folder", pal.ink, 1.0);
-        f.draw_centered(cv, Face::Regular, T_BODY, mid, 222.0, e, pal.ink3, 1.0);
+        f.draw_centered(cv, Face::Semibold, T_TITLE, mid, 200.0, tr("You can't open this folder"), pal.ink, 1.0);
+        f.draw_centered(cv, Face::Regular, T_BODY, mid, 222.0, &told(e), pal.ink3, 1.0);
     } else if s.items.is_empty() {
-        f.draw_centered(cv, Face::Regular, T_BODY, mid, 200.0, if s.path == expand(TRASH, home) { crate::theme::tr("The Trash is empty") } else { "This folder is empty" }, pal.ink3, 1.0);
+        f.draw_centered(cv, Face::Regular, T_BODY, mid, 200.0, if s.path == expand(TRASH, home) { crate::theme::tr("The Trash is empty") } else { tr("This folder is empty") }, pal.ink3, 1.0);
     }
 
     let g = files_layout(&s.items, w, h, s.scroll);
@@ -812,15 +812,14 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
     let x0 = RAIL_W + 20.0;
     let cw = w - RAIL_W - 40.0;
     if let Some(y) = g.folders_y {
-        f.draw(cv, Face::Semibold, T_SECTION, x0, y + 16.0, "Folders", pal.ink, 1.0, 0.0);
+        f.draw(cv, Face::Semibold, T_SECTION, x0, y + 16.0, tr("Folders"), pal.ink, 1.0, 0.0);
         let nf = s.items.iter().filter(|i| i.folder).count();
-        let noun = if nf == 1 { "folder" } else { "folders" };
-        f.draw_right(cv, Face::Regular, T_SMALL, x0 + cw, y + 15.0, &format!("{} {}", nf, noun), pal.ink3, 1.0);
+        f.draw_right(cv, Face::Regular, T_SMALL, x0 + cw, y + 15.0, &tf(if nf == 1 { "{} folder" } else { "{} folders" }, &[&nf]), pal.ink3, 1.0);
     }
     if let Some(y) = g.files_y {
         f.draw(cv, Face::Semibold, T_SECTION, x0, y + 16.0, crate::theme::tr("Files"), pal.ink, 1.0, 0.0);
         let hy2 = y + 44.0;
-        for (label, cx, right) in [("NAME", x0 + 36.0, false), ("KIND", x0 + cw * 0.46, false), ("ACCESS", x0 + cw * 0.64, false), ("SIZE", x0 + cw - 12.0, true)] {
+        for (label, cx, right) in [(tr("NAME"), x0 + 36.0, false), (tr("KIND"), x0 + cw * 0.46, false), (tr("ACCESS"), x0 + cw * 0.64, false), (tr("SIZE"), x0 + cw - 12.0, true)] {
             if right { f.draw_right(cv, Face::Semibold, T_LABEL, cx, hy2, label, pal.ink3, 1.0); }
             else { f.draw(cv, Face::Semibold, T_LABEL, cx, hy2, label, pal.ink3, 1.0, 0.8); }
         }
@@ -845,9 +844,9 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
             // Badge: Public pill, or a lock for folders you cannot open.
             let readable = s.sub.get(sl.item).copied().flatten().is_some();
             if it.public && !in_public {
-                let bw = f.measure(Face::Semibold, 10.0, "Public", 0.0) + 14.0;
+                let bw = f.measure(Face::Semibold, 10.0, tr("Public"), 0.0) + 14.0;
                 cv.fill_rrect(sl.x + sl.w - bw - 10.0, sl.y + 12.0, bw, 18.0, 9.0, AMBER, 0.18);
-                f.draw(cv, Face::Semibold, 10.0, sl.x + sl.w - bw - 3.0, sl.y + 24.5, "Public", mix(AMBER, if pal.dark { WHITE } else { INK }, 0.45), 1.0, 0.0);
+                f.draw(cv, Face::Semibold, 10.0, sl.x + sl.w - bw - 3.0, sl.y + 24.5, tr("Public"), mix(AMBER, if pal.dark { WHITE } else { INK }, 0.45), 1.0, 0.0);
             } else if !readable {
                 cv.fill_circle(sl.x + sl.w - 20.0, sl.y + 21.0, 10.0, pal.surface2, 1.0);
                 icons::lock(cv, sl.x + sl.w - 25.0, sl.y + 15.5, 10.0, pal.ink3, 1.0);
@@ -857,7 +856,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
             if label != it.name { label.pop(); label.push('…'); }
             f.draw(cv, Face::Semibold, T_BODY, sl.x + 14.0, sl.y + 92.0, &label, pal.ink, 1.0, 0.0);
             let sub = match s.sub.get(sl.item).copied().flatten() {
-                Some(0) => String::from("Empty"), Some(1) => String::from("1 item"), Some(n) => format!("{} items", n), None => String::from("Private"),
+                Some(0) => told("Empty"), Some(n) => crate::theme::items(n as u64), None => String::from(tr("Private")),
             };
             f.draw(cv, Face::Regular, T_SMALL, sl.x + 14.0, sl.y + 110.0, &sub, pal.ink3, 1.0, 0.0);
         } else {
@@ -874,8 +873,8 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
             while f.measure(Face::Regular, T_BODY, &label, 0.0) > cw * 0.44 - 40.0 && label.chars().count() > 3 { label.pop(); }
             if label != it.name { label.pop(); label.push('…'); }
             f.draw(cv, if sel { Face::Semibold } else { Face::Regular }, T_BODY, sl.x + 36.0, cy + 4.5, &label, pal.ink, 1.0, 0.0);
-            f.draw(cv, Face::Regular, T_SMALL, x0 + cw * 0.46, cy + 4.0, label_kind, pal.ink3, 1.0, 0.0);
-            let (chip, cc) = if it.system { ("System", pal.ink3) } else if it.public { ("Public", AMBER) } else { ("Private · encrypted", acc) };
+            f.draw(cv, Face::Regular, T_SMALL, x0 + cw * 0.46, cy + 4.0, tr(label_kind), pal.ink3, 1.0, 0.0);
+            let (chip, cc) = if it.system { (tr("System"), pal.ink3) } else if it.public { (tr("Public"), AMBER) } else { (tr("Private · encrypted"), acc) };
             let bw = f.measure(Face::Semibold, 10.0, chip, 0.0) + 14.0;
             let bx = x0 + cw * 0.64;
             cv.fill_rrect(bx, cy - 9.0, bw, 18.0, 9.0, cc, if pal.dark { 0.22 } else { 0.15 });
@@ -917,10 +916,10 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
             let bytes: u64 = s.chosen().iter().map(|&i| &s.items[i]).filter(|i| !i.folder).map(|i| i.size as u64).sum();
             if bytes > 0 { format!("{}  ·  {}", n, size_text(bytes)) } else { n }
         }
-        None => format!("{} items  ·  {}", s.items.len(), s.free),
+        None => format!("{}  ·  {}", crate::theme::items(s.items.len() as u64), told(&s.free)),
     };
     f.draw(cv, Face::Regular, T_SMALL, cx0 + 22.0, fy + 21.5, &status, pal.ink3, 1.0, 0.0);
-    let nw = f.draw_right(cv, Face::Regular, T_SMALL, w - 20.0, fy + 21.5, &s.note, pal.ink3, 1.0);
+    let nw = f.draw_right(cv, Face::Regular, T_SMALL, w - 20.0, fy + 21.5, &told(&s.note), pal.ink3, 1.0);
     icons::lock(cv, w - 38.0 - nw, fy + 11.0, 12.0, pal.ink3, 1.0);
 }
 
@@ -981,9 +980,10 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
         let sub = crate::chrome::tilde(&s.path, user);
         f.draw(cv, Face::Regular, T_SMALL, 24.0, y, &sub, pal.ink3, 1.0, 0.0);
         let bc = if s.note.starts_with("Public") { AMBER } else if s.note.starts_with("Private") { acc } else { pal.ink3 };
-        let bw = f.measure(Face::Semibold, 11.0, &s.note, 0.0) + 18.0;
+        let note = told(&s.note);
+        let bw = f.measure(Face::Semibold, 11.0, &note, 0.0) + 18.0;
         cv.fill_rrect(w - 24.0 - bw, y - 15.0, bw, 22.0, 11.0, bc, 0.16);
-        f.draw(cv, Face::Semibold, 11.0, w - 24.0 - bw + 9.0, y, &s.note, mix(bc, pal.ink, 0.45), 1.0, 0.0);
+        f.draw(cv, Face::Semibold, 11.0, w - 24.0 - bw + 9.0, y, &note, mix(bc, pal.ink, 0.45), 1.0, 0.0);
         y += 18.0;
         cv.fill_rect(24, y as i32, (w - 48.0) as i32, 1, pal.hairline, 1.0);
         y += 28.0;
@@ -1051,7 +1051,7 @@ pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, layout: &str,
     cv.fill_rrect_vgrad(16.0, top, w - 32.0, 96.0, 18.0, mix(NIGHT, acc, 0.10), mix(NIGHT, VIOLET, 0.18), 1.0);
     icons::aurora_mark(cv, 62.0, top + 48.0, 22.0);
     f.draw(cv, Face::Semibold, 22.0, 100.0, top + 44.0, "AuroraOS", WHITE, 1.0, 0.0);
-    f.draw(cv, Face::Regular, T_BODY, 100.0, top + 66.0, &format!("{}  ·  Rust microkernel", RELEASE), ON_GLASS_DIM, 1.0, 0.0);
+    f.draw(cv, Face::Regular, T_BODY, 100.0, top + 66.0, &tf("{}  ·  Rust microkernel", &[&RELEASE]), ON_GLASS_DIM, 1.0, 0.0);
 
     let mut y = top + 114.0;
     cv.fill_rrect(16.0, y, w - 32.0, s.rows.len() as f32 * 34.0 + 8.0, 16.0, pal.card, 1.0);
@@ -1059,8 +1059,8 @@ pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, layout: &str,
     for (i, (k, v)) in s.rows.iter().enumerate() {
         if y + 30.0 > h - 8.0 { break; }
         if i > 0 { cv.fill_rect(32, y as i32, (w - 64.0) as i32, 1, pal.hairline, 1.0); }
-        f.draw(cv, Face::Regular, T_BODY, 32.0, y + 21.5, k, pal.ink3, 1.0, 0.0);
-        let mut val = v.clone();
+        f.draw(cv, Face::Regular, T_BODY, 32.0, y + 21.5, &told(k), pal.ink3, 1.0, 0.0);
+        let mut val = told(v);
         while f.measure(Face::Semibold, T_BODY, &val, 0.0) > w - 190.0 && val.len() > 4 { val.pop(); }
         f.draw_right(cv, Face::Semibold, T_BODY, w - 32.0, y + 21.5, &val, pal.ink, 1.0);
         y += 34.0;
@@ -1137,8 +1137,8 @@ pub fn player_picture(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Colo
     let (sx, sy, sw, sh) = player_stage(w, h);
     if let Some(e) = &s.error {
         cv.fill_rrect(sx, sy, sw, sh, 12.0, BLACK, 1.0);
-        f.draw_centered(cv, Face::Semibold, T_SECTION, sx + sw * 0.5, sy + sh * 0.5 - 4.0, "Cannot play this file", ON_GLASS, 1.0);
-        f.draw_centered(cv, Face::Regular, T_BODY, sx + sw * 0.5, sy + sh * 0.5 + 20.0, e, ON_GLASS_DIM, 1.0);
+        f.draw_centered(cv, Face::Semibold, T_SECTION, sx + sw * 0.5, sy + sh * 0.5 - 4.0, tr("Cannot play this file"), ON_GLASS, 1.0);
+        f.draw_centered(cv, Face::Regular, T_BODY, sx + sw * 0.5, sy + sh * 0.5 + 20.0, &told(e), ON_GLASS_DIM, 1.0);
     } else if s.fw > 0 && s.fh > 0 && s.frame.len() >= s.fw * s.fh {
         // Fit the picture inside the stage, keeping its shape. Bilinear in
         // 8-bit fixed point with per-column tables: this runs every frame.
@@ -1189,7 +1189,7 @@ pub fn player_picture(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Colo
             cv.fill_rrect(x, base - bh * 0.5, bw, bh, bw.min(6.0) * 0.5, c, 0.9);
         }
         if s.levels.is_empty() {
-            f.draw_centered(cv, Face::Regular, T_BODY, sx + sw * 0.5, base + 5.0, "Audio", ON_GLASS_DIM, 1.0);
+            f.draw_centered(cv, Face::Regular, T_BODY, sx + sw * 0.5, base + 5.0, tr("Audio"), ON_GLASS_DIM, 1.0);
         }
     }
 }
@@ -1225,12 +1225,12 @@ pub fn player_controls(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Col
     // Format on the left, sync on the right.
     let fmt = if s.video_info.is_empty() { s.audio_info.clone() } else { s.video_info.clone() };
     f.draw(cv, Face::Regular, T_SMALL, 24.0, by - 4.0, &fmt, ON_GLASS, 1.0, 0.0);
-    let sub = if s.audio_failed { String::from("The sound failed; playing silently") }
+    let sub = if s.audio_failed { String::from(tr("The sound failed; playing silently")) }
         else if s.video_info.is_empty() { s.output.clone() } else { s.audio_info.clone() };
     f.draw(cv, Face::Regular, T_LABEL, 24.0, by + 12.0, &sub, ON_GLASS_DIM, 1.0, 0.0);
-    let chip = if s.ended { String::from("Finished") }
-        else if s.video_info.is_empty() { if s.playing { String::from("Playing") } else { String::from("Paused") } }
-        else { format!("In sync · {} dropped", s.dropped) };
+    let chip = if s.ended { String::from(tr("Finished")) }
+        else if s.video_info.is_empty() { if s.playing { String::from(tr("Playing")) } else { String::from(tr("Paused")) } }
+        else { tf("In sync · {} dropped", &[&s.dropped]) };
     let cw = f.measure(Face::Semibold, 11.0, &chip, 0.0) + 20.0;
     let cc = if s.ended { ON_GLASS_DIM } else { GREEN };
     cv.fill_rrect(w - 24.0 - cw, by - 15.0, cw, 22.0, 11.0, cc, 0.16);

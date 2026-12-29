@@ -256,7 +256,7 @@ pub struct Lift {
 /// The title a program gives its window, fit to show.
 fn clean_title(t: &str) -> String {
     let t: String = t.chars().filter(|c| !c.is_control()).take(SURF_TITLE_MAX).collect();
-    if t.trim().is_empty() { String::from("Untitled") } else { t }
+    if t.trim().is_empty() { String::from(tr("Untitled")) } else { t }
 }
 
 /// Another program's window: its title, and the pixels of its surface as last committed. `px` never moves
@@ -868,7 +868,7 @@ impl Desktop {
     fn wifi_disconnect(&mut self, p: &mut dyn Provider) {
         let was = p.wifi_leave();
         self.trace.push(format!("wifi menu: disconnect ({})", if was { "left the network" } else { "was not connected" }));
-        self.wifi_refresh(String::from("Disconnected"), p);
+        self.wifi_refresh(String::from(tr("Disconnected")), p);
     }
 
     /// A click on network `i`: joins it, or asks for its passphrase first (WPA2, not remembered).
@@ -879,7 +879,7 @@ impl Desktop {
         if n.secure && !n.known && m.asking != Some(i) {
             m.asking = Some(i);
             m.clear_pass();
-            m.msg = String::from("Type the passphrase, then press Enter");
+            m.msg = String::from(tr("Type the passphrase, then press Enter"));
             self.trace.push(format!("wifi menu: asking for the passphrase of '{}'", n.ssid));
             self.present_rect(wifimenu::panel_extent(self.w as f32));
             return;
@@ -971,7 +971,7 @@ impl Desktop {
                 let name = String::from(s.name());
                 self.trace.push(format!("print sheet: {} sent to '{}'{}{}", name, printer, if how.is_empty() { "" } else { ": " }, how));
                 self.close_sheet();
-                self.notify("Printing", &format!("{} on {}", name, printer), false);
+                self.news("Printing", &intl::news::on(&crate::theme::locale(), &name, &printer), false, Vec::new());
             }
             Err(e) => {
                 self.trace.push(format!("print sheet: refused: {}", e));
@@ -1485,7 +1485,7 @@ impl Desktop {
     pub fn app_crashed(&mut self, id: u32, prog: &str, why: &str) {
         let title = self.client_title(id).unwrap_or_else(|| String::from(prog));
         self.trace.push(format!("crash: {} ({}); reopen offered", prog, why));
-        self.notify_with(&format!("{} quit unexpectedly", title), why, true, vec![Act::Reopen(String::from(prog))]);
+        self.notify_with(&tf("{} quit unexpectedly", &[&title]), why, true, vec![Act::Reopen(String::from(prog))]);
     }
 
     /// Brings window `i` to the top. What changes: that window and its shadow (now the focused one), the
@@ -1650,7 +1650,7 @@ impl Desktop {
 
     fn open_notes(&mut self, path: &str, p: &mut dyn Provider) {
         self.notes.path = path.to_string();
-        self.notes.text = match p.read_text(path) { Ok(t) => t, Err(e) => format!("Cannot open this document: {}", e) };
+        self.notes.text = match p.read_text(path) { Ok(t) => t, Err(e) => tf("Cannot open this document: {}", &[&e]) };
         self.notes.note = p.sphere_note(path);
         (self.notes.scroll, self.notes.line) = (0, 0);
         self.trace.push(format!("event: open {}", path));
@@ -1816,7 +1816,7 @@ impl Desktop {
     fn start_app(&mut self, name: &str, file: &str, p: &mut dyn Provider) -> bool {
         let r = p.start_app(name, file);
         self.trace.push(format!("event: start {}: {}", name, r.as_ref().map_or_else(|e| e.as_str(), |_| "ok")));
-        if let Err(e) = &r { self.notify(&format!("{} did not start", name), e, true); }
+        if let Err(e) = &r { self.news(&format!("{} did not start", name), e, true, Vec::new()); }
         r.is_ok()
     }
 
@@ -1927,7 +1927,7 @@ impl Desktop {
             // `become` in the Terminal: what was typed after the command is the same person's, so it stays.
             Effect::UserChanged => { let typed = self.term.take_input(); self.user_changed(p); self.term.set_input(typed); self.hide_secret(p); }
             Effect::Lock => self.lock("away", p),
-            Effect::Notify(t, b, warn, acts) => self.notify_with(&t, &b, warn, acts),
+            Effect::Notify(t, b, warn, acts) => self.news(&t, &b, warn, acts),
             Effect::Look(k, v) => for l in self.look_command(&k, &v, p) { self.term.push(l); },
             Effect::Visual(n, on) => { self.set_effect(&n, on); }
             Effect::Access(k, v) => {
@@ -1951,7 +1951,7 @@ impl Desktop {
         self.user_changed(p);
         self.now = now_ms;
         self.again_start(p);
-        self.hint(&format!("Welcome back, {}", p.user_name()), if fresh { "Signed in  ·  your private files are unlocked" } else { "Your session kept running while you were away" });
+        self.hint(&tf("Welcome back, {}", &[&p.user_name()]), if fresh { tr("Signed in  ·  your private files are unlocked") } else { tr("Your session kept running while you were away") });
         self.last_input = now_ms;
     }
 
@@ -1994,7 +1994,7 @@ impl Desktop {
             self.close(App::Notes);
         } else if !self.notes.path.is_empty() {
             let np = self.notes.path.clone();
-            self.notes.text = match p.read_text(&np) { Ok(t) => t, Err(e) => format!("Cannot open this document: {}", e) };
+            self.notes.text = match p.read_text(&np) { Ok(t) => t, Err(e) => tf("Cannot open this document: {}", &[&e]) };
         }
         self.settings.rows = p.about();
         self.refresh_perms(p, None);
@@ -2180,7 +2180,7 @@ impl Desktop {
                     Ok(()) => {
                         l.people = p.accounts();
                         l.sel = 0;
-                        l.msg = String::from("Administrator created. Sign in with your new password.");
+                        l.msg = String::from(tr("Administrator created. Sign in with your new password."));
                         l.err = false;
                     }
                     Err(e) => { l.msg = e; l.err = true; }
@@ -2203,7 +2203,7 @@ impl Desktop {
                     self.trace.push(format!("lock: signed in as {}", name));
                     self.user_changed(p);
                     self.again_start(p);
-                    self.hint(&format!("Welcome back, {}", name), "Signed in  ·  your private files are unlocked");
+                    self.hint(&tf("Welcome back, {}", &[&name]), tr("Signed in  ·  your private files are unlocked"));
                     self.last_input = now_ms;
                 }
                 Err(e) => {
@@ -3343,14 +3343,14 @@ impl Desktop {
         b.snaps = sysui::BackupsState::parse_list(&list);
         b.sel = b.sel.min(b.snaps.len().saturating_sub(1));
         if b.work.is_some() { b.look = 0; }
-        else { b.msg = if b.snaps.is_empty() { list.iter().find(|l| l.contains("error") || l.contains("closed") || l.contains("not connected") || l.contains("off")).cloned().unwrap_or_default() } else { String::new() };
+        else { b.msg = if b.snaps.is_empty() { list.iter().find(|l| l.contains("error") || l.contains("closed") || l.contains("not connected") || l.contains("off")).map(|l| String::from(l.trim_start_matches("backup: "))).unwrap_or_default() } else { String::new() };
         b.msg_ok = false; }
         self.trace.push(format!("backups: {} snapshot(s) shown", b.snaps.len()));
         self.mark_content(App::Settings);
     }
 
     fn backup_now(&mut self, p: &mut dyn Provider) {
-        if !self.admin { self.settings.backups.msg = String::from("Only the admin runs backups."); self.settings.backups.msg_ok = false; self.mark_content(App::Settings); return; }
+        if !self.admin { self.settings.backups.msg = String::from(tr("Only the admin runs backups.")); self.settings.backups.msg_ok = false; self.mark_content(App::Settings); return; }
         self.backup_do("now", sysui::BackupWork::Backup, p);
     }
 
@@ -3360,7 +3360,7 @@ impl Desktop {
         let lines: Vec<String> = p.backup(ask).iter().map(|l| crate::provider::style::strip(l)).collect();
         if lines.last().is_some_and(|l| l == "started") {
             let b = &mut self.settings.backups;
-            (b.msg, b.msg_ok, b.look) = (String::from(if work == sysui::BackupWork::Backup { "Backing up…" } else { "Restoring…" }), true, self.now + BACKUP_LOOK_MS);
+            (b.msg, b.msg_ok, b.look) = (String::from(if work == sysui::BackupWork::Backup { tr("Backing up…") } else { tr("Restoring…") }), true, self.now + BACKUP_LOOK_MS);
             b.work = Some(work);
             self.mark_content(App::Settings);
         } else { self.backup_done(work, lines.join(" "), p); }
@@ -3373,8 +3373,8 @@ impl Desktop {
         let back = b.work == Some(sysui::BackupWork::Backup);
         let l = p.backup(if back { "work backup" } else { "work restore" });
         let msg = match l.first().and_then(|l| l.split_once(' ')) {
-            Some((n, of)) if back => format!("Backing up: {} of {} files so far", n, of),
-            Some((n, of)) => format!("Restoring: {} of {} files", n, of),
+            Some((n, of)) if back => tf("Backing up: {} of {} files so far", &[&n, &of]),
+            Some((n, of)) => tf("Restoring: {} of {} files", &[&n, &of]),
             None => {
                 let work = b.work.take().unwrap();
                 self.backup_done(work, l.get(1).cloned().unwrap_or_default(), p);
@@ -3432,7 +3432,7 @@ impl Desktop {
         self.trace.push(format!("wifi page: disconnect ({})", if left { "left the network" } else { "not connected" }));
         if left { self.set_net(0); }
         self.refresh_wifi_page(p);
-        self.settings.wifi.msg = String::from(if left { "Disconnected. Remembered networks are not joined again until the next join." } else { "Not connected." });
+        self.settings.wifi.msg = String::from(if left { tr("Disconnected. Remembered networks are not joined again until the next join.") } else { tr("Not connected.") });
         self.settings.wifi.msg_ok = left;
         self.mark_content(App::Settings);
     }
@@ -3874,7 +3874,7 @@ impl Desktop {
             let mut d = Node::new(Role::Dialog, intl::msg(&l, intl::Msg::SignIn), full);
             let geo = lock::layout(wf, hf, ls.people.len(), ls.sel);
             let pin = Rect::new(geo.pill.0, geo.pill.1, geo.pill.2, geo.pill.3);
-            let mut people = Node::new(Role::List, "People", full);
+            let mut people = Node::new(Role::List, tr("People"), full);
             let n = ls.people.len();
             for (i, person) in ls.people.iter().enumerate() {
                 people = people.child(Node::new(Role::ListItem, person.name.clone(), geo.avatars.get(i).map_or(full, |a| Rect::new(a.0 - a.2, a.1 - a.2, 2.0 * a.2, 2.0 * a.2))).pos(i, n).states(if i == ls.sel { SELECTED } else { 0 }));
@@ -3886,7 +3886,7 @@ impl Desktop {
                 d = d.child(Node::new(Role::Button, lock::power_name(*a), Rect::new(x - 24.0, y - 24.0, 48.0, 48.0)).pos(i, geo.power.len()).states(if ls.button == Some(i) { FOCUSED } else { 0 }));
             }
             // The code to write down is for the eyes: it is not said, and not logged.
-            if !ls.msg.is_empty() { d = d.child(Node::new(Role::Status, ls.msg.clone(), full).live(Live::Said)); }
+            if !ls.msg.is_empty() { d = d.child(Node::new(Role::Status, crate::theme::told(&ls.msg), full).live(Live::Said)); }
             return self.sound_told().into_iter().fold(root.child(d), |r, n| r.child(n));
         }
         if let Some(s) = self.sheet.as_ref().filter(|_| self.prompt.is_none() && self.elevate.is_none()) {
@@ -3899,7 +3899,7 @@ impl Desktop {
         if let Some(m) = &self.wifi {
             let panel = crate::wifimenu::panel_rect(wf, m);
             let mut d = Node::new(Role::Dialog, "Wi-Fi", panel);
-            let mut list = Node::new(Role::List, "Networks", panel);
+            let mut list = Node::new(Role::List, tr("Networks"), panel);
             let k = m.nets.len();
             for (i, n) in m.nets.iter().enumerate() {
                 let v = format!("{}{}", if n.secure { "secure" } else { "open" }, if n.connected { ", connected" } else if n.known { ", saved" } else { "" });
@@ -3909,20 +3909,20 @@ impl Desktop {
             d = d.child(list);
             if m.connected().is_some() {
                 let r = crate::wifimenu::row_rect(wf, m, k.max(1) + m.asking.is_some() as usize);
-                d = d.child(Node::new(Role::Button, "Disconnect", r).states(if m.asking.is_none() && m.sel == k { FOCUSED } else { 0 }));
+                d = d.child(Node::new(Role::Button, tr("Disconnect"), r).states(if m.asking.is_none() && m.sel == k { FOCUSED } else { 0 }));
             }
             if let Some(i) = m.asking {
-                let name = format!("Passphrase for {}", m.nets.get(i).map_or("", |n| n.ssid.as_str()));
+                let name = tf("Passphrase for {}", &[&(m.nets.get(i).map_or("", |n| n.ssid.as_str()))]);
                 // Its field is the row below the networks.
                 d = d.child(Node::new(Role::TextField, name, crate::wifimenu::row_rect(wf, m, k.max(1))).value(secret_value(m.pass.chars().count())).states(FOCUSED));
             }
-            if !m.msg.is_empty() { d = d.child(Node::new(Role::Status, m.msg.clone(), panel).live(Live::Said)); }
+            if !m.msg.is_empty() { d = d.child(Node::new(Role::Status, crate::theme::told(&m.msg), panel).live(Live::Said)); }
             return root.child(d);
         }
-        let bar = self.bar_menus.iter().fold(Node::new(Role::MenuBar, "Bar", Rect::new(0.0, 0.0, wf, BAR_H)), |b, (_, r, name)| b.child(Node::new(Role::Menu, name.as_str(), *r)));
-        root = root.child(self.bar_nodes(bar.child(Node::new(Role::Status, "Clock", Rect::new(0.0, 0.0, wf, BAR_H)).value(self.clock.clone()))));
+        let bar = self.bar_menus.iter().fold(Node::new(Role::MenuBar, tr("Bar"), Rect::new(0.0, 0.0, wf, BAR_H)), |b, (_, r, name)| b.child(Node::new(Role::Menu, name.as_str(), *r)));
+        root = root.child(self.bar_nodes(bar.child(Node::new(Role::Status, tr("Clock"), Rect::new(0.0, 0.0, wf, BAR_H)).value(self.clock.clone()))));
         let (_, _, _, items) = chrome::shelf_layout(wf, hf);
-        let mut shelf = Node::new(Role::Toolbar, "Shelf", Rect::new(0.0, hf - SHELF_H - 12.0, wf, SHELF_H));
+        let mut shelf = Node::new(Role::Toolbar, tr("Shelf"), Rect::new(0.0, hf - SHELF_H - 12.0, wf, SHELF_H));
         let n = chrome::SHELF_ITEMS.len();
         for (i, (it, cx)) in items.iter().enumerate() {
             let b = Rect::new(cx - SHELF_ICON * 0.5, hf - 12.0 - SHELF_H + 10.0, SHELF_ICON, SHELF_ICON);
@@ -3939,10 +3939,10 @@ impl Desktop {
                     // The command line can hold a PIN (`become alice 1111`): its length only.
                     // The caret is tracked as a position, never as the characters around it.
                     let (len, at) = (self.term.input_len(), self.term.caret());
-                    let v = if at < len { format!("{}, caret at {}", secret_value(len), at) } else { secret_value(len) };
+                    let v = if at < len { tf("{}, caret at {}", &[&secret_value(len), &at]) } else { secret_value(len) };
                     // While lines are selected with the keyboard, the one it came to is read; it is not logged.
                     let line = self.term_line().filter(|_| focused);
-                    win = win.child(Node::new(Role::TextField, "Command line", w.r).value(v).states(if focused && line.is_none() { FOCUSED } else { 0 }));
+                    win = win.child(Node::new(Role::TextField, tr("Command line"), w.r).value(v).states(if focused && line.is_none() { FOCUSED } else { 0 }));
                     if let Some(n) = line {
                         let text = self.term.line(n);
                         win = win.child(Node::new(Role::Label, if text.is_empty() { "\u{2026}" } else { text }, w.r).states(FOCUSED | SELECTED | crate::a11y::OWN_NAME));
@@ -3988,7 +3988,7 @@ impl Desktop {
         }
         if let Some((open, sel, _)) = &self.switcher {
             let r = centre::switcher_rect(wf, hf, open.len());
-            let list = open.iter().enumerate().fold(Node::new(Role::List, "Open windows", r), |l, (i, a)| {
+            let list = open.iter().enumerate().fold(Node::new(Role::List, tr("Open windows"), r), |l, (i, a)| {
                 let (name, own) = match a { App::Client(slot) => (self.clients.iter().find(|c| c.slot == *slot).map(|c| c.title.clone()).unwrap_or_default(), OWN_NAME), a => (String::from(crate::theme::tr(a.name())), 0) };
                 l.child(Node::new(Role::ListItem, name, r).pos(i, open.len()).states(own | if i == *sel { SELECTED | FOCUSED } else { 0 }))
             });
@@ -4005,16 +4005,16 @@ impl Desktop {
         }
         if let Some((req, f)) = &self.prompt {
             let g = sysui::prompt_layout(wf, hf);
-            let mut d = Node::new(Role::Dialog, format!("{} asks for {}", req.app, Self::perm_name(req.perm)), g.card).value(req.what.clone()).states(OWN_VALUE);
-            for (i, (name, r)) in sysui::PROMPT_BUTTONS.iter().zip([g.deny, g.once, g.always]).enumerate() { d = d.child(Node::new(Role::Button, *name, r).pos(i, 3).states(if i == *f { FOCUSED } else { 0 })); }
+            let mut d = Node::new(Role::Dialog, tf("{} asks for {}", &[&req.app, &tr(apppkg::Perms(req.perm).title())]), g.card).value(said(&req.what)).states(OWN_VALUE);
+            for (i, (name, r)) in sysui::PROMPT_BUTTONS.iter().zip([g.deny, g.once, g.always]).enumerate() { d = d.child(Node::new(Role::Button, tr(name), r).pos(i, 3).states(if i == *f { FOCUSED } else { 0 })); }
             root = root.child(d);
         }
         if let Some(e) = &self.elevate {
             let g = sysui::elevation_layout(wf, hf);
-            let mut d = Node::new(Role::Dialog, format!("{} needs administrator rights", e.req.program), g.card).value(e.req.reason.clone()).states(OWN_VALUE)
+            let mut d = Node::new(Role::Dialog, tf("{} needs administrator rights", &[&e.req.program]), g.card).value(e.req.reason.clone()).states(OWN_VALUE)
                 .child(Node::new(Role::TextField, "PIN", g.field).value(secret_value(e.pin.chars().count())).states(FOCUSED))
-                .child(Node::new(Role::Button, "Don't allow", g.cancel)).child(Node::new(Role::Button, "Allow", g.allow));
-            if !e.msg.is_empty() { d = d.child(Node::new(Role::Status, e.msg.clone(), g.card).live(Live::Said)); }
+                .child(Node::new(Role::Button, tr("Don't allow"), g.cancel)).child(Node::new(Role::Button, tr("Allow"), g.allow));
+            if !e.msg.is_empty() { d = d.child(Node::new(Role::Status, crate::theme::told(&e.msg), g.card).live(Live::Said)); }
             root = root.child(d);
         }
         if let Some(t) = &self.toast {
@@ -4340,14 +4340,14 @@ impl Desktop {
         let Some((name, own)) = self.tasks.chosen().filter(|c| c.1).map(|(r, _)| (r.name.clone(), r.own)) else { return; };
         if verb != "start" && self.tasks.asked != Some(verb) {
             self.tasks.asked = Some(verb);
-            self.tasks.message = format!("{} {}? Confirm to proceed.", if verb == "stop" { "Stop" } else { "Restart" }, name);
+            self.tasks.message = tf(if verb == "stop" { "Stop {}? Confirm to proceed." } else { "Restart {}? Confirm to proceed." }, &[&name]);
             self.trace.push(format!("tasks: confirm {} {}", verb, name));
             return;
         }
         self.tasks.asked = None;
         self.trace.push(format!("tasks: {} {}", verb, name));
-        let doing = match verb { "stop" => "Stopping", "start" => "Starting", _ => "Restarting" };
-        self.tasks.message = match p.service_control(verb, &name, own) { Ok(_) => format!("{} {}", doing, name), Err(e) => e };
+        let doing = match verb { "stop" => "Stopping {}", "start" => "Starting {}", _ => "Restarting {}" };
+        self.tasks.message = match p.service_control(verb, &name, own) { Ok(_) => tf(doing, &[&name]), Err(e) => e };
     }
 
     /// Shows what is known about the selected service in place of the list, or the list again.
@@ -4370,7 +4370,7 @@ impl Desktop {
         if !self.tasks.snapshot.processes.iter().any(|r| r.pid == pid && r.can_end) { return; }
         if self.tasks.confirm != Some(pid) {
             self.tasks.confirm = Some(pid);
-            self.tasks.message = format!("End PID {}? Confirm to proceed.", pid);
+            self.tasks.message = tf("End PID {}? Confirm to proceed.", &[&pid]);
             self.trace.push(format!("tasks: confirm pid {}", pid));
         } else {
             self.tasks.confirm = None;
@@ -4509,7 +4509,7 @@ impl Desktop {
             let previews: Vec<_> = apps.into_iter().filter(|_| tasks.view == TaskView::Windows).filter_map(|app| {
                 let w = low.iter().chain(high.iter()).find(|w| w.app == app)?;
                 let input_hidden = app == App::Terminal && !term.input.is_empty();
-                Some(task_manager::Preview { app, pixels: if input_hidden { None } else { w.body.as_ref() }, away: if w.desk != here { Some(desks::NAMES[w.desk as usize]) } else if w.min { Some("Minimized") } else { None }, input_hidden })
+                Some(task_manager::Preview { app, pixels: if input_hidden { None } else { w.body.as_ref() }, away: if w.desk != here { Some(desks::NAMES[w.desk as usize]) } else if w.min { Some(tr("Minimized")) } else { None }, input_hidden })
             }).collect();
             let cv = win.body.as_mut().unwrap();
             cv.px.fill(0);

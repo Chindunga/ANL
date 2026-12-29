@@ -81,7 +81,7 @@ fn complex(ch: char) -> bool {
 }
 
 /// Whether a line is written from right to left: its first letter says so.
-pub fn from_right(s: &str) -> bool { s.chars().find(|c| c.is_alphabetic()).is_some_and(complex) }
+pub fn from_right(s: &str) -> bool { s.chars().find(|c| c.is_alphabetic() || matches!(c, '\u{200E}' | '\u{200F}')).is_some_and(|c| c != '\u{200E}' && complex(c)) }
 
 /// May the second font of a face have it (`scripts/gen-fonts.py`)?
 fn wide(ch: char) -> bool { matches!(ch as u32, 0x100..=0x58F | 0x1E00..=0x1EFF | 0x2000..=0x25FF) }
@@ -385,7 +385,7 @@ mod tests {
         for l in crate::intl::LOCALES.iter() {
             let w = crate::intl::stopped::words(l);
             let own = [l.name, l.decimal, l.group, l.am, l.pm, w.title, w.again, w.stays, w.notice, w.notice_text];
-            for s in crate::intl::catalog::all(l).iter().copied().chain(crate::intl::menus::all(l)).chain(own).chain(l.months).chain(l.weekdays) {
+            for s in crate::intl::catalog::all(l).iter().copied().chain(crate::intl::menus::all(l)).chain(crate::intl::news::all(l)).chain(crate::intl::words::all(l)).chain(crate::intl::system::all(l)).chain(own).chain(l.months).chain(l.weekdays) {
                 for face in [Face::Regular, Face::Semibold] { assert!(all_drawn(&mut f, face, s), "{}: {s}", l.tag); }
             }
         }

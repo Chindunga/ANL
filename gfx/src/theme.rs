@@ -91,7 +91,24 @@ static LOCALE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize
 pub fn set_locale(l: &intl::Locale) { LOCALE.store(l.index(), core::sync::atomic::Ordering::Relaxed); }
 pub fn locale() -> intl::Locale { intl::LOCALES.get(LOCALE.load(core::sync::atomic::Ordering::Relaxed)).copied().unwrap_or(intl::DEFAULT) }
 /// A built-in app's or place's name, or a menu's word, in the current locale (the English one when no catalog has it).
-pub fn tr(english: &'static str) -> &'static str { let l = locale(); intl::catalog::app(&l, english).or_else(|| intl::menus::menu(&l, english)).unwrap_or(english) }
+pub fn tr(english: &'static str) -> &'static str { known(english).unwrap_or(english) }
+/// The same for a text that is not one of the desktop's own: what is not known stays as it is.
+pub fn said(english: &str) -> &str { known(english).unwrap_or(english) }
+fn known(english: &str) -> Option<&'static str> {
+    let l = locale();
+    if l.tag.starts_with("en") { return None; }
+    intl::catalog::app(&l, english).or_else(|| intl::words::word(&l, english))
+}
+/// A sentence in the current locale, with what stands at each `{}`.
+pub fn tf(english: &'static str, with: &[&dyn core::fmt::Display]) -> alloc::string::String {
+    let with: alloc::vec::Vec<_> = with.iter().map(|w| alloc::string::ToString::to_string(*w)).collect();
+    intl::words::fill(&locale(), tr(english), with.iter().map(|w| w.as_str()))
+}
+/// What the system says of itself (Settings > About and Status, Files), told in English: in the current locale, as far as it is
+/// known there.
+pub fn told(english: &str) -> alloc::string::String { intl::system::told(&locale(), english) }
+/// How many things there are, in words.
+pub fn items(n: u64) -> alloc::string::String { intl::msg_count(&locale(), intl::Counted::Items, n) }
 
 /// A catalog message in the current locale.
 pub fn msg(m: intl::Msg) -> &'static str { intl::msg(&locale(), m) }

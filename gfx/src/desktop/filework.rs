@@ -509,7 +509,7 @@ impl Desktop {
         let mut d = if !s.all.is_empty() { Node::new(Role::Dialog, format!("{} {}", s.question(), tr("This can’t be undone.")), panel).states(OWN_NAME) }
             else { Node::new(Role::Dialog, s.title(), panel).child(Node::new(Role::TextField, tr("Name"), filesheet::field(w, h)).value(s.name.clone()).states(OWN_VALUE | on(Stop::Name))) };
         d = d.child(Node::new(Role::Button, tr("Cancel"), cancel).states(on(Stop::Cancel))).child(Node::new(Role::Button, s.go(), go).states(on(Stop::Go)));
-        if !s.msg.is_empty() { d = d.child(Node::new(Role::Status, s.msg.clone(), panel).live(Live::Said)); }
+        if !s.msg.is_empty() { d = d.child(Node::new(Role::Status, crate::theme::told(&s.msg), panel).live(Live::Said)); }
         Some(d)
     }
 }

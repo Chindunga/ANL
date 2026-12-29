@@ -149,17 +149,17 @@ impl RegionState {
 
     /// What others on the network see of this computer.
     pub fn about_name(&self) -> String {
-        if !self.shared { String::from("Nobody on the network is told the name.") }
-        else if self.found_as.is_empty() { String::from("Others find it once the network is up and the name is free.") }
-        else { format!("Others find it as {}.", self.found_as) }
+        if !self.shared { String::from(tr("Nobody on the network is told the name.")) }
+        else if self.found_as.is_empty() { String::from(tr("Others find it once the network is up and the name is free.")) }
+        else { tf("Others find it as {}.", &[&self.found_as]) }
     }
 
     /// What sets the clock.
     pub fn about_clock(&self) -> String {
-        if self.net_clock && !self.clock_trouble.is_empty() { format!("{}: {}.", self.server, self.clock_trouble) }
-        else if !self.clock_set.is_empty() { format!("Set {}.", self.clock_set) }
-        else if self.net_clock { format!("{} is asked for the time.", self.server) }
-        else { String::from("The computer's own clock is not checked.") }
+        if self.net_clock && !self.clock_trouble.is_empty() { format!("{}: {}.", self.server, told(&self.clock_trouble)) }
+        else if !self.clock_set.is_empty() { tf("Set {}.", &[&self.clock_set]) }
+        else if self.net_clock { tf("{} is asked for the time.", &[&self.server]) }
+        else { String::from(tr("The computer's own clock is not checked.")) }
     }
 
     /// The zone in use for a person: how far it is from UTC, and when that changes.
@@ -170,9 +170,9 @@ impl RegionState {
             Some(t) => {
                 // The day by the clock before the change.
                 let c = zones::civil(t, m);
-                format!("{} now, {} from {}", intl::tz_text(m), intl::tz_text(z.offset(t)), locale().date(c.year, c.month, c.day))
+                tf("{} now, {} from {}", &[&intl::tz_text(m), &intl::tz_text(z.offset(t)), &locale().date(c.year, c.month, c.day)])
             }
-            None => format!("{} all year", intl::tz_text(m)),
+            None => tf("{} all year", &[&intl::tz_text(m)]),
         }
     }
 
@@ -245,8 +245,8 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, layout: &str, admin
     let b = rename_rect(w);
     let on = admin && s.new_name().is_some();
     cv.fill_rrect(b.x, b.y, b.w, b.h, 12.0, if on { mix(acc, BLACK, 0.30) } else { pal.card }, 1.0);
-    f.draw_centered(cv, Face::Semibold, T_BODY, b.x + b.w * 0.5, b.y + 23.5, "Rename", if on { WHITE } else { pal.ink3 }, 1.0);
-    let note = if admin { "Letters, digits and dashes. The Terminal shows it." } else { "An administrator can change the name, the clock and the time zone." };
+    f.draw_centered(cv, Face::Semibold, T_BODY, b.x + b.w * 0.5, b.y + 23.5, tr("Rename"), if on { WHITE } else { pal.ink3 }, 1.0);
+    let note = if admin { tr("Letters, digits and dashes. The Terminal shows it.") } else { tr("An administrator can change the name, the clock and the time zone.") };
     let mut y = r.y + r.h + 20.0;
     for t in f.wrap(Face::Regular, T_SMALL, note, half(w) - 16.0) { f.draw(cv, Face::Regular, T_SMALL, 24.0, y, &t, pal.ink3, 1.0, 0.0); y += 16.0; }
 
@@ -275,7 +275,7 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, layout: &str, admin
         let b = set_rect(w);
         let on = can && s.when.is_some();
         cv.fill_rrect(b.x, b.y, b.w, b.h, 12.0, if on { mix(acc, BLACK, 0.30) } else { pal.card }, 1.0);
-        f.draw_centered(cv, Face::Semibold, T_BODY, b.x + b.w * 0.5, b.y + 22.5, "Set", if on { WHITE } else { pal.ink3 }, 1.0);
+        f.draw_centered(cv, Face::Semibold, T_BODY, b.x + b.w * 0.5, b.y + 22.5, tr("Set"), if on { WHITE } else { pal.ink3 }, 1.0);
     }
 
     let r = zone_rect(w);
@@ -285,8 +285,8 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, layout: &str, admin
     let name = fit(f, Face::Semibold, T_BODY, &s.zone, r.w - 48.0 - label, false);
     f.draw_right(cv, Face::Semibold, T_BODY, r.x + r.w - 16.0, r.y + 26.0, &name, pal.ink2, 1.0);
     f.draw(cv, Face::Regular, T_SMALL, r.x + 16.0, r.y + 46.0, &s.about_zone(), pal.ink3, 1.0, 0.0);
-    field(cv, f, search_rect(w), &s.query, "Search for a city, or UTC+2", !s.query.is_empty(), acc, pal);
-    if s.shown.is_empty() { f.draw(cv, Face::Regular, T_BODY, right(w) + 14.0, row_rect(w, 0).y + 19.0, "No time zone has that in its name.", pal.ink3, 1.0, 0.0); }
+    field(cv, f, search_rect(w), &s.query, tr("Search for a city, or UTC+2"), !s.query.is_empty(), acc, pal);
+    if s.shown.is_empty() { f.draw(cv, Face::Regular, T_BODY, right(w) + 14.0, row_rect(w, 0).y + 19.0, tr("No time zone has that in its name."), pal.ink3, 1.0, 0.0); }
     for (slot, (i, (name, m))) in s.shown.iter().enumerate().skip(s.top).take(capacity(h)).enumerate() {
         let r = row_rect(w, slot);
         let used = *name == s.zone;
@@ -296,7 +296,7 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, layout: &str, admin
         f.draw(cv, if used { Face::Semibold } else { Face::Regular }, T_BODY, r.x + 24.0, r.y + 18.5, &t, pal.ink, 1.0, 0.0);
         f.draw_right(cv, Face::Regular, T_SMALL, r.x + r.w - 14.0, r.y + 18.5, &intl::tz_text(*m), pal.ink2, 1.0);
     }
-    if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 14.0, &s.msg, if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
+    if !s.msg.is_empty() { f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 14.0, &told(&s.msg), if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0); }
 }
 
 #[cfg(test)]

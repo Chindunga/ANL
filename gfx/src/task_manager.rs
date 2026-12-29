@@ -23,7 +23,7 @@ pub enum View { #[default] Windows, Processes, Performance, Services }
 impl View {
     pub const ALL: [Self; 4] = [Self::Windows, Self::Processes, Self::Performance, Self::Services];
     pub fn label(self) -> &'static str {
-        match self { Self::Windows => "Windows", Self::Processes => "Processes", Self::Performance => "Performance", Self::Services => "Services" }
+        match self { Self::Windows => tr("Windows"), Self::Processes => tr("Processes"), Self::Performance => tr("Performance"), Self::Services => tr("Services") }
     }
     /// Rows of text rather than cards.
     pub fn rows(self) -> bool { matches!(self, Self::Processes | Self::Services) }
@@ -127,24 +127,24 @@ impl State {
     /// What the tiles of the view of performance show now, in their order.
     pub fn readings(&self) -> [(&'static str, String); TILES] {
         let s = &self.snapshot;
-        [("CPU", percent(s.system_cpu)), ("RAM", format!("{}, {}", percent(used_percent(s.ram_used, s.ram_total)), ram_label(s))), ("Disk activity", percent(s.disk_busy)),
-            ("Disk throughput", s.disk_rates.map_or_else(|| String::from("No physical storage data"), |(r, w)| format!("read {}, write {}", rate_label(r), rate_label(w)))),
-            ("GPU", percent(s.gpu_busy)), ("Hardware", s.hardware.as_ref().map_or_else(|| String::from("No hardware telemetry"), |h| format!("{}, {}", h.cpu_model.trim(), hardware(h).join(", "))))]
+        [("CPU", percent(s.system_cpu)), ("RAM", format!("{}, {}", percent(used_percent(s.ram_used, s.ram_total)), ram_label(s))), (tr("Disk activity"), percent(s.disk_busy)),
+            (tr("Disk throughput"), s.disk_rates.map_or_else(|| String::from(tr("No physical storage data")), |(r, w)| format!("read {}, write {}", rate_label(r), rate_label(w)))),
+            ("GPU", percent(s.gpu_busy)), (tr("Hardware"), s.hardware.as_ref().map_or_else(|| String::from(tr("No hardware telemetry")), |h| format!("{}, {}", h.cpu_model.trim(), hardware(h).join(", "))))]
     }
 
     /// The button under the processes: what it says, whether it waits for a second yes, and whether it can be used.
     pub fn ending(&self) -> (&'static str, bool, bool) {
-        (if self.confirm.is_some() { "Confirm end" } else { "End process" }, self.confirm.is_some(), self.snapshot.processes.iter().any(|p| self.selected == Some(p.pid) && p.can_end))
+        (if self.confirm.is_some() { tr("Confirm end") } else { tr("End process") }, self.confirm.is_some(), self.snapshot.processes.iter().any(|p| self.selected == Some(p.pid) && p.can_end))
     }
 
     /// The buttons under the services, the same way, from the right ([`Layout::action`]); `narrow` ones have no room.
     pub fn actions(&self, narrow: bool) -> [(&'static str, bool, bool); 3] {
         let chosen = self.chosen();
         let (may, up) = (chosen.is_some_and(|c| c.1), chosen.is_some_and(|c| c.0.up()));
-        let sure = |verb: &str, word: &'static str, long: &'static str| if self.asked != Some(verb) { word } else if narrow { "Confirm" } else { long };
-        [(sure("restart", "Restart", "Confirm restart"), self.asked == Some("restart"), may),
-            (if up || self.asked == Some("stop") { sure("stop", "Stop", "Confirm stop") } else { "Start" }, self.asked == Some("stop"), may),
-            (if self.detail.is_some() { "Back" } else { "Details" }, false, chosen.is_some())]
+        let sure = |verb: &str, word: &'static str, long: &'static str| if self.asked != Some(verb) { word } else if narrow { tr("Confirm") } else { long };
+        [(sure("restart", tr("Restart"), tr("Confirm restart")), self.asked == Some("restart"), may),
+            (if up || self.asked == Some("stop") { sure("stop", tr("Stop"), tr("Confirm stop")) } else { tr("Start") }, self.asked == Some("stop"), may),
+            (if self.detail.is_some() { tr("Back") } else { tr("Details") }, false, chosen.is_some())]
     }
 
     pub fn tab(&mut self, view: View) {
@@ -225,27 +225,27 @@ fn chip(cv: &mut Canvas, f: &mut Fonts, r: Rect, label: &str, bg: Color, fg: Col
 fn activity(cv: &mut Canvas, f: &mut Fonts, layout: &Layout, s: &State, pal: &Pal) {
     let w = layout.w;
     if s.view == View::Performance {
-        f.draw(cv, Face::Semibold, 25.0, PAD, 88.0, "Resource utilization", pal.ink, 1.0, 0.0);
+        f.draw(cv, Face::Semibold, 25.0, PAD, 88.0, tr("Resource utilization"), pal.ink, 1.0, 0.0);
         if w >= 450.0 {
-            text(f, cv, PAD, 112.0, "Live kernel measurements for CPU, RAM, storage, and connected hardware", pal.ink2);
+            text(f, cv, PAD, 112.0, tr("Live kernel measurements for CPU, RAM, storage, and connected hardware"), pal.ink2);
         }
-        text(f, cv, PAD, 151.0, "LAST 60 SECONDS  ·  SYSTEM TOTALS", pal.ink2);
+        text(f, cv, PAD, 151.0, tr("LAST 60 SECONDS  ·  SYSTEM TOTALS"), pal.ink2);
         return;
     }
     let cw = (w - PAD * 2.0 - GAP * 2.0) / 3.0;
     let snap = &s.snapshot;
-    let cpu = snap.system_cpu.map_or_else(|| String::from("Waiting for sample"), |v| format!("{:.0}%", v));
-    let heap = if snap.heap_total == 0 { String::from("Unavailable") }
+    let cpu = snap.system_cpu.map_or_else(|| String::from(tr("Waiting for sample")), |v| format!("{:.0}%", v));
+    let heap = if snap.heap_total == 0 { String::from(tr("Unavailable")) }
         else { format!("{}/{} MiB", snap.heap_used / 1048576, snap.heap_total / 1048576) };
     let count = format!("{}", snap.processes.len());
-    for (i, (label, value)) in [("System CPU", cpu), ("Kernel heap", heap), ("Visible processes", count)].into_iter().enumerate() {
+    for (i, (label, value)) in [(tr("System CPU"), cpu), (tr("Kernel heap"), heap), (tr("Visible processes"), count)].into_iter().enumerate() {
         let x = PAD + i as f32 * (cw + GAP);
         cv.fill_rrect(x, 53.0, cw, 46.0, 10.0, pal.card, 1.0);
         cv.stroke_rrect(x, 53.0, cw, 46.0, 10.0, 1.0, pal.hairline, 1.0);
         text(f, cv, x + 10.0, 70.0, label, pal.ink2);
         f.draw(cv, Face::Semibold, T_BODY, x + 10.0, 89.0, &value, pal.ink, 1.0, 0.0);
     }
-    text(f, cv, PAD + 3.0, 118.0, "System CPU history · all online cores", pal.ink2);
+    text(f, cv, PAD + 3.0, 118.0, tr("System CPU history · all online cores"), pal.ink2);
     let (x0, x1, y0, y1) = (PAD + 3.0, w - PAD - 34.0, 127.0, 168.0);
     for (label, y) in [("100%", y0), ("50%", (y0+y1)*0.5), ("0%", y1)] {
         cv.line(x0, y, x1, y, 1.0, pal.hairline, 1.0);
@@ -292,20 +292,20 @@ fn rate_scale(history: &[Sample]) -> f32 {
     ceiling
 }
 
-fn percent(v: Option<f32>) -> String { v.map_or_else(|| String::from("Unavailable"), |v| if v > 0.0 && v < 0.05 { String::from("<0.1%") } else { format!("{:.1}%", v) }) }
+fn percent(v: Option<f32>) -> String { v.map_or_else(|| String::from(tr("Unavailable")), |v| if v > 0.0 && v < 0.05 { String::from("<0.1%") } else { format!("{:.1}%", v) }) }
 
 fn ram_label(snap: &TaskSnapshot) -> String {
-    if snap.ram_total == 0 { String::from("Memory telemetry unavailable") } else { format!("{} / {} MiB", snap.ram_used / 1048576, snap.ram_total / 1048576) }
+    if snap.ram_total == 0 { String::from(tr("Memory telemetry unavailable")) } else { format!("{} / {} MiB", snap.ram_used / 1048576, snap.ram_total / 1048576) }
 }
 
 /// What there is, the sound and the wired network.
 fn hardware(hw: &crate::provider::HardwareSnapshot) -> [String; 3] {
     [format!("{} PCI functions · {} USB devices", hw.pci_functions, hw.usb_devices),
-        String::from(if hw.audio_ready { "Audio output ready" } else { "No active audio output" }),
+        String::from(if hw.audio_ready { tr("Audio output ready") } else { tr("No active audio output") }),
         match hw.ethernet {
-            Some((Some(mbps), _, _)) => format!("Ethernet: {} Mb/s", mbps),
-            Some((None, _, _)) => String::from("Ethernet: link down"),
-            None => String::from("No Ethernet telemetry"),
+            Some((Some(mbps), _, _)) => tf("Ethernet: {} Mb/s", &[&mbps]),
+            Some((None, _, _)) => String::from(tr("Ethernet: link down")),
+            None => String::from(tr("No Ethernet telemetry")),
         }]
 }
 
@@ -315,16 +315,16 @@ fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal)
     let pct = percent;
     let (cw, ch) = (l.tile(0).w, l.tile(0).h);
     let tall = ch >= 115.0;
-    let (ram_label, cpu_label) = (ram_label(snap), format!("{} online cores · includes desktop", snap.workers + 1));
+    let (ram_label, cpu_label) = (ram_label(snap), tf("{} online cores · includes desktop", &[&(snap.workers + 1)]));
     let read_ink = if pal.dark { 0x83BFFF } else { 0x1E63C4 };
     let write_ink = if pal.dark { 0xF2A6C5 } else { 0xAB3466 };
     for (cell, (i, label, value, detail, ink, available)) in [
         (0, "CPU", pct(snap.system_cpu), cpu_label.as_str(), cpu_ink(pal), snap.system_cpu.is_some()),
         (1, "RAM", pct(ram), ram_label.as_str(), ram_ink(pal), ram.is_some()),
-        (2, "Disk activity", pct(snap.disk_busy), "Time servicing block I/O", disk_ink(pal), snap.disk_busy.is_some()),
-        (4, "Disk throughput", String::new(), "", read_ink, snap.disk_rates.is_some()),
-        (3, "GPU", pct(snap.gpu_busy), "No engine counters from driver", pal.ink2, snap.gpu_busy.is_some()),
-        (6, "Hardware", String::new(), "", pal.ink2, snap.hardware.is_some()),
+        (2, tr("Disk activity"), pct(snap.disk_busy), tr("Time servicing block I/O"), disk_ink(pal), snap.disk_busy.is_some()),
+        (4, tr("Disk throughput"), String::new(), "", read_ink, snap.disk_rates.is_some()),
+        (3, "GPU", pct(snap.gpu_busy), tr("No engine counters from driver"), pal.ink2, snap.gpu_busy.is_some()),
+        (6, tr("Hardware"), String::new(), "", pal.ink2, snap.hardware.is_some()),
     ].into_iter().enumerate() {
         let (x, y) = (l.tile(cell).x, l.tile(cell).y);
         cv.fill_rrect(x, y, cw, ch, 12.0, pal.card, 1.0);
@@ -344,20 +344,20 @@ fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal)
                 if let Some((_, rx, tx)) = hw.ethernet.filter(|_| ch >= 122.0) {
                     text(f, cv, x+12.0, y+103.0, &format!("RX {} / TX {} packets", rx, tx), pal.ink2);
                 }
-            } else { text(f, cv, x+12.0, y+39.0, "No hardware telemetry", pal.ink2); }
+            } else { text(f, cv, x+12.0, y+39.0, tr("No hardware telemetry"), pal.ink2); }
             continue;
         }
         let throughput = i == 4;
         if throughput {
             if let Some((read, write)) = snap.disk_rates {
-                text(f, cv, x+12.0, y+38.0, &format!("Read {}", rate_label(read)), read_ink);
-                f.draw_right(cv, Face::Regular, T_SMALL, x+cw-12.0, y+38.0, &format!("Write {}", rate_label(write)), write_ink, 1.0);
+                text(f, cv, x+12.0, y+38.0, &tf("Read {}", &[&rate_label(read)]), read_ink);
+                f.draw_right(cv, Face::Regular, T_SMALL, x+cw-12.0, y+38.0, &tf("Write {}", &[&rate_label(write)]), write_ink, 1.0);
             }
         } else if tall && cw >= 205.0 {
-            text(f, cv, x+12.0, y+39.0, if i == 3 && available { "GPU-engine busy time" } else { detail }, pal.ink2);
+            text(f, cv, x+12.0, y+39.0, if i == 3 && available { tr("GPU-engine busy time") } else { detail }, pal.ink2);
         }
         if !available && !s.history.iter().any(|p| p.values[i].is_some()) {
-            let reason = match i { 0 => "Waiting for sample", 3 => "No engine telemetry", 4 => "No physical storage data", _ => "No data" };
+            let reason = match i { 0 => tr("Waiting for sample"), 3 => tr("No engine telemetry"), 4 => tr("No physical storage data"), _ => tr("No data") };
             f.draw_centered(cv, Face::Regular, T_SMALL, x + cw * 0.5, y + ch * (if tall { 0.64 } else { 0.72 }),
                 reason, pal.ink2, 1.0);
             continue;
@@ -384,13 +384,13 @@ fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal)
         if throughput { plot(cv, &s.history, area, 5, scale, write_ink, true); }
         if tall {
             let axis = y + ch - 8.0;
-            text(f, cv, area.x, axis, "60s ago", pal.ink2);
-            f.draw_right(cv, Face::Regular, T_SMALL, area.x + area.w, axis, "Now", pal.ink2, 1.0);
+            text(f, cv, area.x, axis, tr("60s ago"), pal.ink2);
+            f.draw_right(cv, Face::Regular, T_SMALL, area.x + area.w, axis, tr("Now"), pal.ink2, 1.0);
         }
     }
     text(f, cv, PAD, l.h - 19.0, if l.w >= 640.0 {
-        "Throughput counts completed transfers. Unavailable counters are never plotted as zero."
-    } else { "Graphs cover the last 60 seconds." }, pal.ink2);
+        tr("Throughput counts completed transfers. Unavailable counters are never plotted as zero.")
+    } else { tr("Graphs cover the last 60 seconds.") }, pal.ink2);
 }
 
 /// Fit the entire live surface into the card with letterboxing, no allocation.
@@ -425,11 +425,11 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
     if l.w >= 780.0 {
         f.draw_right(cv, Face::Regular, T_SMALL, l.w - PAD, l.start - 24.0,
             match s.view {
-                View::Processes => "Scheduler data · refreshed once a second",
-                View::Windows => "Live previews · select to switch or restore",
-                View::Performance => "Live history · sampled about once a second",
-                View::Services if s.detail.is_some() => "Space or Esc goes back to the list",
-                View::Services => "Enter restarts · S starts or stops · Space shows details",
+                View::Processes => tr("Scheduler data · refreshed once a second"),
+                View::Windows => tr("Live previews · select to switch or restore"),
+                View::Performance => tr("Live history · sampled about once a second"),
+                View::Services if s.detail.is_some() => tr("Space or Esc goes back to the list"),
+                View::Services => tr("Enter restarts · S starts or stops · Space shows details"),
             },
             pal.ink2, 1.0);
     }
@@ -446,7 +446,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
             else { [Some(0.0), Some(0.37), None, Some(0.54), Some(0.77), None, None, None] };
         for (i, label) in ["PROCESS", "PID", "OWNER", "STATE", "CPU MS", "PAGES", "FILES", "NETWORK"].into_iter().enumerate() {
             let Some(at) = cols[i] else { continue };
-            text(f, cv, PAD + 9.0 + (l.w - PAD * 2.0 - 18.0) * at, l.start + 15.0, label, pal.ink2);
+            text(f, cv, PAD + 9.0 + (l.w - PAD * 2.0 - 18.0) * at, l.start + 15.0, tr(label), pal.ink2);
         }
         for (i, p) in s.snapshot.processes.iter().skip(start).take(l.capacity).enumerate() {
             let r = l.row(i);
@@ -454,7 +454,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
             cv.fill_rrect(r.x, r.y, r.w, r.h - 2.0, 7.0, if selected { tint } else { pal.surface2 }, 1.0);
             let name: String = p.name.chars().take(if wide { 16 } else { 13 }).collect();
             let owner: String = p.owner.chars().take(13).collect();
-            for (j, word) in [name, format!("{}", p.pid), owner, String::from(p.state), format!("{}", p.cpu_ms), format!("{}", p.pages), size_label(p.files), size_label(p.net)].into_iter().enumerate() {
+            for (j, word) in [name, format!("{}", p.pid), owner, String::from(tr(p.state)), format!("{}", p.cpu_ms), format!("{}", p.pages), size_label(p.files), size_label(p.net)].into_iter().enumerate() {
                 let Some(at) = cols[j] else { continue };
                 text(f, cv, r.x + 9.0 + (r.w - 18.0) * at, r.y + 17.0, &word, pal.ink);
             }
@@ -471,7 +471,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
         } else {
             let cols = if l.w >= 650.0 { [0.0, 0.22, 0.38] } else { [0.0, 0.32, 0.52] };
             for (label, at) in ["SERVICE", "STATE", "DETAILS"].into_iter().zip(cols) {
-                text(f, cv, PAD + 9.0 + (l.w - PAD * 2.0 - 18.0) * at, l.start + 15.0, label, pal.ink2);
+                text(f, cv, PAD + 9.0 + (l.w - PAD * 2.0 - 18.0) * at, l.start + 15.0, tr(label), pal.ink2);
             }
             let chosen = s.position();
             for (i, u) in s.services.iter().enumerate().skip(start).take(l.capacity) {
@@ -479,8 +479,8 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
                 let bg = if chosen == Some(i) { tint } else { pal.surface2 };
                 cv.fill_rrect(r.x, r.y, r.w, r.h - 2.0, 7.0, if u.troubled() { mix(bg, ROSE, 0.19) } else { bg }, 1.0);
                 let room = ((r.w - 18.0) * (1.0 - cols[2]) / 7.0) as usize;
-                let note = if u.own { format!("yours {}", u.note) } else { u.note.clone() };
-                for (word, at) in [u.name.chars().take(16).collect::<String>(), u.state.chars().take(12).collect(), note.chars().take(room).collect()].iter().zip(cols) {
+                let note = if u.own { tf("yours {}", &[&u.note]) } else { u.note.clone() };
+                for (word, at) in [u.name.chars().take(16).collect::<String>(), said(&u.state).chars().take(12).collect(), note.chars().take(room).collect()].iter().zip(cols) {
                     text(f, cv, r.x + 9.0 + (r.w - 18.0) * at, r.y + 17.0, word, pal.ink);
                 }
             }
@@ -499,14 +499,14 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
             cv.fill_rrect(pane.x, pane.y, pane.w, pane.h, 7.0, if win.input_hidden { pal.surface2 } else { NIGHT }, 1.0);
             if let Some(src) = win.pixels { preview(cv, src, pane); }
             else if win.input_hidden {
-                f.draw_centered(cv, Face::Regular, T_SMALL, pane.x+pane.w*0.5, pane.y+pane.h*0.5+4.0, "Terminal input hidden", pal.ink2, 1.0);
+                f.draw_centered(cv, Face::Regular, T_SMALL, pane.x+pane.w*0.5, pane.y+pane.h*0.5+4.0, tr("Terminal input hidden"), pal.ink2, 1.0);
             }
             let cy = r.y + r.h - 17.0;
             icons::app(cv, AppIcon::builtin(win.app.name()).unwrap_or(AppIcon::Program), r.x + 21.0, cy, 20.0);
-            f.draw(cv, Face::Semibold, T_BODY, r.x + 36.0, cy + 4.5, win.app.name(), pal.ink, 1.0, 0.0);
+            f.draw(cv, Face::Semibold, T_BODY, r.x + 36.0, cy + 4.5, tr(win.app.name()), pal.ink, 1.0, 0.0);
             if r.w >= 146.0 {
                 f.draw_right(cv, Face::Regular, T_SMALL, r.x + r.w - 11.0, cy + 4.0,
-                    win.away.unwrap_or("Live"), pal.ink2, 1.0);
+                    win.away.unwrap_or(tr("Live")), pal.ink2, 1.0);
             }
         }
     }
@@ -515,20 +515,20 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
         return;
     }
     if count == 0 {
-        text(f, cv, PAD + 5.0, l.start + 39.0, if processes { "No visible processes" } else if s.view == View::Services { "No report from the service manager" } else { "No other open windows" }, pal.ink2);
+        text(f, cv, PAD + 5.0, l.start + 39.0, if processes { tr("No visible processes") } else if s.view == View::Services { tr("No report from the service manager") } else { tr("No other open windows") }, pal.ink2);
     }
     let pages = count.div_ceil(l.capacity).max(1);
     if pages > 1 {
-        for (next, label) in [(false, "Previous"), (true, "Next")] {
+        for (next, label) in [(false, tr("Previous")), (true, tr("Next"))] {
             let enabled = if next { page + 1 < pages } else { page > 0 };
             chip(cv, f, l.page_button(next), label, pal.surface2, if enabled { pal.ink } else { pal.ink3 });
         }
     }
     let summary = if !s.message.is_empty() && l.w >= 620.0 { s.message.clone() }
-        else if s.confirm.is_some() { String::from("Confirm to end the process") }
-        else if let Some(verb) = s.asked { format!("Confirm to {} the service", verb) }
-        else if pages > 1 { format!("Page {} of {}", page + 1, pages) }
-        else { format!("{} {}", count, if processes { "visible" } else if s.view == View::Services { "services" } else { "open" }) };
+        else if s.confirm.is_some() { String::from(tr("Confirm to end the process")) }
+        else if let Some(verb) = s.asked { String::from(if verb == "stop" { tr("Confirm to stop the service") } else { tr("Confirm to restart the service") }) }
+        else if pages > 1 { tf("Page {} of {}", &[&(page + 1), &pages]) }
+        else { tf(if processes { "{} visible" } else if s.view == View::Services { "{} services" } else { "{} open" }, &[&count]) };
     text(f, cv, if pages > 1 { PAD + 163.0 } else { PAD }, l.h - 19.0, &summary, pal.ink2);
 }
 

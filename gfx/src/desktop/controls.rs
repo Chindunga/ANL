@@ -106,19 +106,19 @@ impl Desktop {
             App::Files => {
                 let s = &self.files;
                 let area = Rect::new(RAIL_W + 4.0, TITLE_H, w - RAIL_W - 12.0, h - TITLE_H - 8.0);
-                v.push(Control::button(UP, "Enclosing Folder", apps::up_button(), s.path != "/"));
+                v.push(Control::button(UP, tr("Enclosing Folder"), apps::up_button(), s.path != "/"));
                 // The folders on the way to this one.
                 let way = s.trail.len().saturating_sub(1);
                 if way > 0 {
-                    let path = s.trail.iter().take(way).enumerate().fold(Node::new(Role::List, "Path", area), |l, (k, (name, r))| l.child(Node::new(Role::ListItem, name.clone(), *r).pos(k, way)));
+                    let path = s.trail.iter().take(way).enumerate().fold(Node::new(Role::List, tr("Path"), area), |l, (k, (name, r))| l.child(Node::new(Role::ListItem, name.clone(), *r).pos(k, way)));
                     v.push(Control::new(PATH, Kind::Items(at), path));
                 }
-                if s.printable().is_some() { v.push(Control::button(PRINT, "Print", printsheet::title_button(w), true)); }
+                if s.printable().is_some() { v.push(Control::button(PRINT, tr("Print"), printsheet::title_button(w), true)); }
                 let (x, y, sw, sh) = apps::RAIL_SEARCH;
-                v.push(Control::button(SEARCH, "Search", Rect::new(x, y, sw, sh), true));
+                v.push(Control::button(SEARCH, tr("Search"), Rect::new(x, y, sw, sh), true));
                 let rows = apps::rail_rows(&s.devices, h);
                 let n = rows.len();
-                let places = rows.iter().enumerate().fold(Node::new(Role::List, "Places", Rect::new(8.0, apps::RAIL_TOP, RAIL_W - 16.0, h - apps::RAIL_TOP)), |l, (k, r)| {
+                let places = rows.iter().enumerate().fold(Node::new(Role::List, tr("Places"), Rect::new(8.0, apps::RAIL_TOP, RAIL_W - 16.0, h - apps::RAIL_TOP)), |l, (k, r)| {
                     let here = apps::expand(&r.path, &self.home) == s.path;
                     l.child(Node::new(Role::ListItem, r.name.clone(), r.rect()).pos(k, n).states(if here { SELECTED } else { 0 }))
                 });
@@ -135,7 +135,7 @@ impl Desktop {
                 if let Some(k) = &s.work {
                     v.push(Control::message(&k.text, Rect::new(RAIL_W, h - 34.0, w - RAIL_W, 34.0)));
                     // How far it is comes with the button: said when the keyboard gets there, not all the time.
-                    let mut stop = Control::button(STOP, "Stop", apps::files_stop(w, h), !k.stopping);
+                    let mut stop = Control::button(STOP, tr("Stop"), apps::files_stop(w, h), !k.stopping);
                     stop.nodes = stop.nodes.into_iter().map(|n| n.value(k.how.clone()).live(Live::Quiet)).collect();
                     v.push(stop);
                 }
@@ -143,8 +143,8 @@ impl Desktop {
             App::Notes => {
                 let s = &self.notes;
                 if !s.path.is_empty() {
-                    v.push(Control::button(EDIT, "Edit", printsheet::edit_button(w), true));
-                    v.push(Control::button(PRINT, "Print", printsheet::title_button(w), true));
+                    v.push(Control::button(EDIT, tr("Edit"), printsheet::edit_button(w), true));
+                    v.push(Control::button(PRINT, tr("Print"), printsheet::title_button(w), true));
                 }
                 // The line at the top is read; it is the person's.
                 let at = if self.access.reader { s.line } else { s.scroll };
@@ -164,12 +164,12 @@ impl Desktop {
     fn player_controls(&self, w: f32, h: f32, v: &mut Vec<Control>) {
         let s = &self.player;
         let (x, y) = apps::player_button(w, h);
-        let title = if s.title.is_empty() { "Nothing is open" } else { &s.title };
-        v.push(Control::new(MAIN, Kind::Button, Node::new(Role::Button, if s.playing { "Pause" } else { "Play" }, Rect::new(x - 24.0, y - 24.0, 48.0, 48.0)).value(title)));
+        let title = if s.title.is_empty() { tr("Nothing is open") } else { &s.title };
+        v.push(Control::new(MAIN, Kind::Button, Node::new(Role::Button, if s.playing { tr("Pause") } else { tr("Play") }, Rect::new(x - 24.0, y - 24.0, 48.0, 48.0)).value(title)));
         let (tx, ty, tw) = apps::player_track(w, h);
-        let time = Node::new(Role::Slider, "Position", apps::player_bar(w, h)).value(format!("{} of {}", apps::fmt_time(s.at()), apps::fmt_time(s.dur_ms)));
+        let time = Node::new(Role::Slider, tr("Position"), apps::player_bar(w, h)).value(tf("{} of {}", &[&apps::fmt_time(s.at()), &apps::fmt_time(s.dur_ms)]));
         v.push(if s.seekable() { Control::new(FIRST, Kind::Own, time) } else { Control::new(0, Kind::Said, time.states(DISABLED)) });
-        if let Some(e) = &s.error { v.push(Control::message(e, Rect::new(tx, ty - 8.0, tw, 24.0))); }
+        if let Some(e) = &s.error { v.push(Control::message(&told(e), Rect::new(tx, ty - 8.0, tw, 24.0))); }
     }
 
     fn settings_controls(&self, w: f32, h: f32, at: usize, v: &mut Vec<Control>) {
@@ -181,13 +181,13 @@ impl Desktop {
         match s.page {
             0 => {
                 let n = s.rows.len();
-                let rows = s.rows.iter().enumerate().fold(list("About this system"), |l, (k, (name, value))| l.child(Node::new(Role::ListItem, name.clone(), apps::about_row_rect(w, k)).value(value.clone()).live(Live::Quiet).pos(k, n)));
+                let rows = s.rows.iter().enumerate().fold(list(tr("About this system")), |l, (k, (name, value))| l.child(Node::new(Role::ListItem, told(name), apps::about_row_rect(w, k)).value(told(value)).live(Live::Quiet).pos(k, n)));
                 if n > 0 { v.push(Control::new(ABOUT, Kind::Items(at), rows)); }
             }
             1 => {
                 let p = &s.perms;
                 let (n, cap) = (p.rows.len(), sysui::perm_capacity(h));
-                let rows = p.rows.iter().enumerate().fold(list("Apps"), |l, (k, r)| {
+                let rows = p.rows.iter().enumerate().fold(list(tr("Apps")), |l, (k, r)| {
                     let place = if (p.top..p.top + cap).contains(&k) { sysui::perm_row_rect(w, h, k - p.top) } else { below };
                     l.child(row(r.title.clone(), place, k, n, k == p.sel).value(sysui::perm_kind(r)))
                 });
@@ -197,30 +197,30 @@ impl Desktop {
                     let (blocked, forced) = (r.deny & q.0 != 0, r.allow & q.0 != 0);
                     let on = !blocked && (forced || r.user & q.0 != 0);
                     if self.admin {
-                        let everyone = Node::new(Role::Choice, format!("{} for everyone", q.title()), sysui::perm_chip_rect(w, h, k)).value(if blocked { "Blocked" } else if forced { "Allowed" } else { "Ask" });
+                        let everyone = Node::new(Role::Choice, tf("{} for everyone", &[&tr(q.title())]), sysui::perm_chip_rect(w, h, k)).value(if blocked { tr("Blocked") } else if forced { tr("Allowed") } else { tr("Ask") });
                         v.push(Control::new(SWITCHES + 2 * k as u8, Kind::Button, everyone));
                     }
-                    let mine = Node::new(Role::CheckBox, q.title(), sysui::perm_toggle_rect(w, h, k)).value(if blocked { "blocked by the administrator" } else if forced { "allowed by the administrator" } else { "" });
+                    let mine = Node::new(Role::CheckBox, tr(q.title()), sysui::perm_toggle_rect(w, h, k)).value(if blocked { tr("blocked by the administrator") } else if forced { tr("allowed by the administrator") } else { "" });
                     v.push(Control::new(SWITCHES + 2 * k as u8 + 1, Kind::Button, mine.states(if on { CHECKED } else { UNCHECKED } | if blocked || forced { DISABLED } else { 0 })));
                 }
-                if !p.msg.is_empty() { v.push(Control::message(&p.msg, foot)); }
+                if !p.msg.is_empty() { v.push(Control::message(&told(&p.msg), foot)); }
             }
             2 => {
                 let lk = &s.look;
-                let vals = [String::from(if self.dark { "Dark" } else { "Light" }), String::from(*WALLPAPERS.get(lk.wall).unwrap_or(&"Your picture")), String::from(lk.accent.map_or("Auto", |a| PRISM[a].0))];
+                let vals = [String::from(if self.dark { tr("Dark") } else { tr("Light") }), String::from(*WALLPAPERS.get(lk.wall).unwrap_or(&tr("Your picture"))), String::from(lk.accent.map_or(tr("Auto"), |a| PRISM[a].0))];
                 // Each is where its current choice is.
                 let place = [sysui::mode_rect(self.dark as usize), sysui::wall_rect(w, lk.wall), sysui::swatch_rect(lk.accent.map_or(0, |a| a + 1))];
-                let mut nodes: Vec<Node> = ["Mode", "Wallpaper", "Accent"].iter().zip(vals).enumerate()
+                let mut nodes: Vec<Node> = [tr("Mode"), tr("Wallpaper"), tr("Accent")].iter().zip(vals).enumerate()
                     .map(|(k, (name, val))| Node::new(Role::Slider, *name, place[k]).value(val).pos(k, 4).states(if lk.sel == k { FOCUSED } else { 0 })).collect();
-                nodes.push(Node::new(Role::CheckBox, sysui::AGAIN, sysui::again_rect(w)).pos(3, 4).states(if lk.again { CHECKED } else { UNCHECKED } | if lk.sel == 3 { FOCUSED } else { 0 }));
+                nodes.push(Node::new(Role::CheckBox, tr(sysui::AGAIN), sysui::again_rect(w)).pos(3, 4).states(if lk.again { CHECKED } else { UNCHECKED } | if lk.sel == 3 { FOCUSED } else { 0 }));
                 v.push(Control { id: MAIN, kind: Kind::Own, nodes });
             }
             3 => {
                 v.push(Control::new(0, Kind::Said, Node::new(Role::Status, sysui::status_summary(&s.health), below)));
                 let n = s.health.len();
                 let rows = s.health.iter().enumerate().fold(list("Status"), |l, (k, r)| {
-                    let value = if r.fix.is_empty() { r.state.clone() } else { format!("{}. {}", r.state, r.fix) };
-                    l.child(Node::new(Role::ListItem, r.area.clone(), sysui::status_row_rect(w, k)).value(value).pos(k, n))
+                    let value = if r.fix.is_empty() { told(&r.state) } else { format!("{}. {}", told(&r.state), told(&r.fix)) };
+                    l.child(Node::new(Role::ListItem, told(&r.area), sysui::status_row_rect(w, k)).value(value).pos(k, n))
                 });
                 if n > 0 { v.push(Control::new(ABOUT, Kind::Items(at), rows)); }
             }
@@ -236,17 +236,17 @@ impl Desktop {
                 let b = &s.backups;
                 let (now, restore) = sysui::backup_buttons(w);
                 let status: Vec<&str> = b.status.iter().map(|l| l.trim()).collect();
-                v.push(Control::new(0, Kind::Said, Node::new(Role::Status, if status.is_empty() { String::from("No answer from the backup service.") } else { status.join(", ") }, below)));
-                v.push(Control::button(FIRST, "Back up now", now, self.admin));
-                v.push(Control::button(SECOND, "Restore home folder", restore, !b.snaps.is_empty()));
+                v.push(Control::new(0, Kind::Said, Node::new(Role::Status, if status.is_empty() { String::from(tr("No answer from the backup service.")) } else { status.join(", ") }, below)));
+                v.push(Control::button(FIRST, tr("Back up now"), now, self.admin));
+                v.push(Control::button(SECOND, tr("Restore home folder"), restore, !b.snaps.is_empty()));
                 let (n, cap) = (b.snaps.len(), sysui::snap_capacity(h));
                 let top = b.sel.saturating_sub(cap.saturating_sub(1));
-                let rows = b.snaps.iter().enumerate().fold(list("Snapshots"), |l, (k, sn)| {
+                let rows = b.snaps.iter().enumerate().fold(list(tr("Snapshots")), |l, (k, sn)| {
                     let place = if (top..top + cap).contains(&k) { sysui::snap_row_rect(w, k - top) } else { below };
-                    l.child(row(format!("Snapshot {}, {}", sn.n, sn.when), place, k, n, k == b.sel).value(format!("{} files", sn.files)))
+                    l.child(row(tf("Snapshot {}, {}", &[&sn.n, &sn.when]), place, k, n, k == b.sel).value(tf("{} files", &[&sn.files])))
                 });
                 if n > 0 { v.push(Control::new(MAIN, Kind::Own, rows)); }
-                if !b.msg.is_empty() { v.push(Control::message(&b.msg, foot)); }
+                if !b.msg.is_empty() { v.push(Control::message(&told(&b.msg), foot)); }
             }
             crate::region::PAGE => {
                 use crate::region;
@@ -255,25 +255,25 @@ impl Desktop {
                 v.push(Control::new(FIRST, Kind::Own, Node::new(Role::Slider, m(intl::Msg::LanguageFormats), region::language_rect(w)).value(l.name)));
                 v.push(Control::new(SECOND, Kind::Own, Node::new(Role::Slider, m(intl::Msg::KeyboardLayout), region::keyboard_rect(w)).value(self.layout.clone())));
                 v.push(Control::new(NAME, Kind::Own, Node::new(Role::TextField, m(intl::Msg::ComputerName), region::name_rect(w)).value(k.name.clone().unwrap_or_else(|| k.hostname.clone()))));
-                v.push(Control::button(THIRD, "Rename", region::rename_rect(w), self.admin && k.new_name().is_some()));
+                v.push(Control::button(THIRD, tr("Rename"), region::rename_rect(w), self.admin && k.new_name().is_some()));
                 for (id, name, r, about, on) in [(SHARE, intl::Msg::OnTheNetwork, region::share_rect(w), k.about_name(), k.shared), (CLOCK, intl::Msg::NetworkClock, region::clock_rect(w), k.about_clock(), k.net_clock)] {
                     v.push(Control::new(id, Kind::Button, Node::new(Role::CheckBox, m(name), r).value(about).states(if on { CHECKED } else { UNCHECKED } | if self.admin { 0 } else { DISABLED })));
                 }
                 if k.now > 0 {
                     let can = k.can_set(self.admin);
                     v.push(Control::new(WHEN, Kind::Own, Node::new(Role::TextField, m(intl::Msg::DateAndTime), region::when_rect(w)).value(k.shown_time().text()).states(if can { 0 } else { DISABLED })));
-                    v.push(Control::button(SET, "Set", region::set_rect(w), can && k.when.is_some()));
+                    v.push(Control::button(SET, tr("Set"), region::set_rect(w), can && k.when.is_some()));
                 }
                 v.push(Control::new(0, Kind::Said, Node::new(Role::Status, m(intl::Msg::TimeZone), region::zone_rect(w)).value(format!("{}, {}", k.zone, k.about_zone()))));
-                v.push(Control::new(SEARCH, Kind::Own, Node::new(Role::TextField, "Search", region::search_rect(w)).value(k.query.clone())));
+                v.push(Control::new(SEARCH, Kind::Own, Node::new(Role::TextField, tr("Search"), region::search_rect(w)).value(k.query.clone())));
                 let (n, cap) = (k.shown.len(), region::capacity(h));
                 let rows = k.shown.iter().enumerate().fold(list(m(intl::Msg::TimeZone)), |t, (j, (name, min))| {
                     let place = if (k.top..k.top + cap).contains(&j) { region::row_rect(w, j - k.top) } else { below };
                     let used = if *name == k.zone { SELECTED } else { 0 };
                     t.child(row(name.replace('_', " "), place, j, n, false).value(intl::tz_text(*min)).states(used | if j == k.at { FOCUSED } else { 0 }))
                 });
-                v.push(Control::new(MAIN, Kind::Own, if n == 0 { rows.value("No time zone has that in its name.") } else { rows }));
-                if !k.msg.is_empty() { v.push(Control::message(&k.msg, foot)); }
+                v.push(Control::new(MAIN, Kind::Own, if n == 0 { rows.value(tr("No time zone has that in its name.")) } else { rows }));
+                if !k.msg.is_empty() { v.push(Control::message(&told(&k.msg), foot)); }
             }
             crate::printers::PAGE => {
                 use crate::printers;
@@ -289,33 +289,33 @@ impl Desktop {
                     v.push(Control::new(0, Kind::Said, Node::new(Role::Status, r.uri.clone(), printers::card_rect(w, h)).value([&printers::about(r), what, &hex].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" "))));
                     for (j, (name, on)) in printers::actions(k, self.admin).into_iter().enumerate() { v.push(Control::button([FIRST, SECOND, THIRD][j], name, printers::buttons(w, h)[j], on)); }
                 }
-                v.push(Control::button(FIND, "Find", printers::find_rect(w), !k.search.looking));
+                v.push(Control::button(FIND, tr("Find"), printers::find_rect(w), !k.search.looking));
                 let (n, cap, top) = (k.search.found.len(), printers::near_capacity(h), printers::near_first(k, h));
-                let near = k.search.found.iter().enumerate().fold(list(printers::NEAR), |l, (j, (name, model, uri))| {
+                let near = k.search.found.iter().enumerate().fold(list(crate::theme::tr(printers::NEAR)), |l, (j, (name, model, uri))| {
                     let place = if (top..top + cap).contains(&j) { printers::near_rect(w, j - top) } else { below };
                     l.child(row(name.clone(), place, j, n, false).value(format!("{}{}", printers::found_note(model, uri), if k.known(uri) { ", added" } else { "" })).states(if j == k.near { FOCUSED } else { 0 }))
                 });
                 if n > 0 { v.push(Control::new(NEARBY, Kind::Own, near)); }
                 if self.admin {
-                    v.push(Control::new(NAME, Kind::Own, Node::new(Role::TextField, "Address of a printer", printers::address_rect(w, h)).value(k.address.clone())));
-                    v.push(Control::button(ADD, "Add", printers::add_rect(w, h), k.typed().is_some()));
+                    v.push(Control::new(NAME, Kind::Own, Node::new(Role::TextField, tr("Address of a printer"), printers::address_rect(w, h)).value(k.address.clone())));
+                    v.push(Control::button(ADD, tr("Add"), printers::add_rect(w, h), k.typed().is_some()));
                 }
-                if !k.msg.is_empty() { v.push(Control::message(&k.msg, foot)); }
+                if !k.msg.is_empty() { v.push(Control::message(&told(&k.msg), foot)); }
             }
             _ => {
                 let k = &s.wifi;
                 let (disc, forget) = sysui::wifi_buttons(w);
                 v.push(Control::new(0, Kind::Said, Node::new(Role::Status, k.status.clone(), below)));
-                v.push(Control::button(FIRST, "Disconnect", disc, k.status.starts_with("Connected")));
-                v.push(Control::button(SECOND, "Forget selected network", forget, !k.known.is_empty()));
+                v.push(Control::button(FIRST, tr("Disconnect"), disc, k.status.starts_with("Connected")));
+                v.push(Control::button(SECOND, tr("Forget selected network"), forget, !k.known.is_empty()));
                 let (n, cap) = (k.known.len(), sysui::wifi_capacity(h));
                 let top = k.sel.saturating_sub(cap.saturating_sub(1));
-                let rows = k.known.iter().enumerate().fold(list("Remembered networks"), |l, (j, (name, kind))| {
+                let rows = k.known.iter().enumerate().fold(list(tr("Remembered networks")), |l, (j, (name, kind))| {
                     let place = if (top..top + cap).contains(&j) { sysui::wifi_row_rect(w, j - top) } else { below };
                     l.child(row(name.clone(), place, j, n, j == k.sel).value(kind.clone()))
                 });
                 if n > 0 { v.push(Control::new(MAIN, Kind::Own, rows)); }
-                if !k.msg.is_empty() { v.push(Control::message(&k.msg, foot)); }
+                if !k.msg.is_empty() { v.push(Control::message(&told(&k.msg), foot)); }
             }
         }
     }
@@ -325,46 +325,46 @@ impl Desktop {
         let foot = Rect::new(16.0, h - 28.0, w - 32.0, 20.0);
         let below = Rect::new(12.0, TITLE_H + 40.0, w - 24.0, h - TITLE_H - 60.0);
         if let Some(d) = s.detail() {
-            v.push(Control::button(BACK, "Back", sysui::soft_back(w), true));
+            v.push(Control::button(BACK, tr("Back"), sysui::soft_back(w), true));
             let n = s.about.len();
-            let lines = s.about.iter().enumerate().fold(Node::new(Role::List, format!("About {}", d.title), below), |l, (k, (text, r))| l.child(Node::new(Role::ListItem, text.clone(), *r).pos(k, n)));
+            let lines = s.about.iter().enumerate().fold(Node::new(Role::List, tf("About {}", &[&d.title]), below), |l, (k, (text, r))| l.child(Node::new(Role::ListItem, text.clone(), *r).pos(k, n)));
             if n > 0 { v.push(Control::new(ABOUT, Kind::Items(at), lines)); }
             let new = (d.installed.is_none() || d.update) && !d.base;
             if new && !d.tool && self.admin {
-                let who = ["Only for me", "For everyone"].iter().enumerate().fold(Node::new(Role::List, "Install", below), |l, (k, name)| l.child(Node::new(Role::ListItem, *name, sysui::soft_scope(k, h)).pos(k, 2).states(if (k == 1) == s.system { SELECTED } else { 0 })));
+                let who = [tr("Only for me"), tr("For everyone")].iter().enumerate().fold(Node::new(Role::List, tr("Install"), below), |l, (k, name)| l.child(Node::new(Role::ListItem, *name, sysui::soft_scope(k, h)).pos(k, 2).states(if (k == 1) == s.system { SELECTED } else { 0 })));
                 v.push(Control::new(SCOPE, Kind::Pick(s.system as usize), who));
             }
-            if sysui::opens(d) { v.push(Control::button(FIRST, "Open", sysui::soft_open(h), true)); }
+            if sysui::opens(d) { v.push(Control::button(FIRST, tr("Open"), sysui::soft_open(h), true)); }
             if d.installed.is_some() && !d.previous.is_empty() { v.push(Control::button(SECOND, sysui::back_to(d), sysui::soft_rollback(h), true)); }
-            v.push(Control::button(THIRD, "Cancel", sysui::soft_cancel(w, h), true));
+            v.push(Control::button(THIRD, tr("Cancel"), sysui::soft_cancel(w, h), true));
             let go = sysui::sheet_action(d);
             if !go.is_empty() { v.push(Control::new(MAIN, Kind::Button, Node::new(Role::Button, go, sysui::soft_go(w, h)).value(format!("{} {}", d.title, d.version)))); }
         } else {
-            v.push(tabs(sysui::SOFT_TABS.into_iter(), sysui::SOFT_TABS.len(), s.tab, sysui::soft_tab));
+            v.push(tabs(sysui::SOFT_TABS.into_iter().map(tr), sysui::SOFT_TABS.len(), s.tab, sysui::soft_tab));
             if s.tab == sysui::SOFT_HISTORY {
                 let (n, cap) = (s.history.len(), sysui::soft_history_capacity(h));
-                let list = s.history.iter().enumerate().fold(Node::new(Role::List, "History", below), |l, (k, e)| {
+                let list = s.history.iter().enumerate().fold(Node::new(Role::List, tr("History"), below), |l, (k, e)| {
                     let place = if (s.top..s.top + cap).contains(&k) { sysui::soft_history_rect(w, k - s.top) } else { below };
                     let (what, ok) = sysui::history_line(e);
                     l.child(row(what, place, k, n, false).value(format!("{}, {}{}", e[0], e[1], if ok { String::new() } else { format!(", {}", e[4]) })).states(if k == s.at { FOCUSED } else { 0 }))
                 });
-                v.push(Control::new(MAIN, Kind::Own, if n == 0 { list.value("No installs, updates or removals yet.") } else { list }));
+                v.push(Control::new(MAIN, Kind::Own, if n == 0 { list.value(tr("No installs, updates or removals yet.")) } else { list }));
             } else {
-                v.push(Control::new(SEARCH, Kind::Own, Node::new(Role::TextField, "Search", sysui::soft_search(w)).value(s.query.clone())));
-                v.push(Control::new(SORT, Kind::Button, Node::new(Role::Button, "Sort", sysui::soft_sort(w)).value(sysui::SORT_LABELS[(s.sort as usize).min(1)])));
+                v.push(Control::new(SEARCH, Kind::Own, Node::new(Role::TextField, tr("Search"), sysui::soft_search(w)).value(s.query.clone())));
+                v.push(Control::new(SORT, Kind::Button, Node::new(Role::Button, tr("Sort"), sysui::soft_sort(w)).value(tr(sysui::SORT_LABELS[(s.sort as usize).min(1)]))));
                 let shown = s.visible();
                 let (n, cap) = (shown.len(), s.capacity(h));
-                let list = shown.iter().enumerate().fold(Node::new(Role::List, sysui::SOFT_TABS[s.tab], below), |l, (k, r)| {
+                let list = shown.iter().enumerate().fold(Node::new(Role::List, tr(sysui::SOFT_TABS[s.tab]), below), |l, (k, r)| {
                     let place = if (s.top..s.top + cap).contains(&k) { sysui::soft_row_rect(w, k - s.top) } else { below };
                     l.child(row(r.title.clone(), place, k, n, false).value(sysui::row_note(r)).states(if k == s.at { FOCUSED } else { 0 }))
                 });
                 v.push(Control::new(MAIN, Kind::Own, if n == 0 { list.value(sysui::none_shown(s)) } else { list }));
-                if s.tab == 1 && s.updates() > 0 { v.push(Control::button(FIRST, format!("Update all ({})", s.updates()), sysui::soft_update_all(w, h), true)); }
-                if s.tab == 1 { if let Some(n) = &s.server { v.push(Control::new(SECOND, Kind::Button, Node::new(Role::Button, "Check now", sysui::soft_check(h)).value(format!("{}, {}", n.server, n.state)))); } }
-                if let (1, true, Some(k), Some(r)) = (s.tab, self.admin, s.auto(), sysui::soft_auto(w, h)) { v.push(Control::button(THIRD, sysui::AUTO[k].1, r, true)); }
+                if s.tab == 1 && s.updates() > 0 { v.push(Control::button(FIRST, tf("Update all ({})", &[&s.updates()]), sysui::soft_update_all(w, h), true)); }
+                if s.tab == 1 { if let Some(n) = &s.server { v.push(Control::new(SECOND, Kind::Button, Node::new(Role::Button, tr("Check now"), sysui::soft_check(h)).value(format!("{}, {}", n.server, n.state)))); } }
+                if let (1, true, Some(k), Some(r)) = (s.tab, self.admin, s.auto(), sysui::soft_auto(w, h)) { v.push(Control::button(THIRD, tr(sysui::AUTO[k].1), r, true)); }
             }
         }
-        if !s.msg.is_empty() { v.push(Control::message(&s.msg, foot)); }
+        if !s.msg.is_empty() { v.push(Control::message(&told(&s.msg), foot)); }
     }
 
     fn task_controls(&self, w: f32, h: f32, at: usize, v: &mut Vec<Control>) {
@@ -376,7 +376,7 @@ impl Desktop {
         if s.view == TaskView::Performance {
             let all = s.readings();
             let n = all.len();
-            let list = all.into_iter().enumerate().fold(Node::new(Role::List, "Resources", below), |t, (k, (name, value))| t.child(Node::new(Role::ListItem, name, l.tile(k)).value(value).live(Live::Quiet).pos(k, n)));
+            let list = all.into_iter().enumerate().fold(Node::new(Role::List, tr("Resources"), below), |t, (k, (name, value))| t.child(Node::new(Role::ListItem, name, l.tile(k)).value(value).live(Live::Quiet).pos(k, n)));
             v.push(Control::new(ABOUT, Kind::Items(at), list));
             return;
         }
@@ -389,28 +389,28 @@ impl Desktop {
             TaskView::Services if s.detail.is_some() => {
                 let lines = s.detail.as_deref().unwrap_or_default();
                 let top = if self.access.reader { s.detail_line } else { s.detail_top.min(lines.len().saturating_sub(l.detail_lines())) };
-                Node::new(Role::TextField, format!("Details of {}", s.service.as_ref().map_or("", |c| c.0.as_str())), below).value(lines.get(top).map_or("", |t| t.as_str())).live(Live::Quiet).pos(top, lines.len())
+                Node::new(Role::TextField, tf("Details of {}", &[&(s.service.as_ref().map_or("", |c| c.0.as_str()))]), below).value(lines.get(top).map_or("", |t| t.as_str())).live(Live::Quiet).pos(top, lines.len())
             }
             TaskView::Services => {
                 let chosen = s.position();
-                s.services.iter().enumerate().fold(Node::new(Role::List, "Services", below), |t, (k, u)|
+                s.services.iter().enumerate().fold(Node::new(Role::List, tr("Services"), below), |t, (k, u)|
                     t.child(row(u.name.clone(), place(k), k, count, chosen == Some(k)).value([if u.own { "yours" } else { "" }, &u.state, &u.note].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ")).live(Live::Quiet)))
             }
             TaskView::Processes => {
                 let chosen = s.position();
-                s.snapshot.processes.iter().enumerate().fold(Node::new(Role::List, "Processes", below), |t, (k, p)|
-                    t.child(row(p.name.clone(), place(k), k, count, chosen == Some(k)).value(format!("PID {}, {}, {}, {} ms of CPU", p.pid, p.owner, p.state, p.cpu_ms)).live(Live::Quiet)))
+                s.snapshot.processes.iter().enumerate().fold(Node::new(Role::List, tr("Processes"), below), |t, (k, p)|
+                    t.child(row(p.name.clone(), place(k), k, count, chosen == Some(k)).value(tf("PID {}, {}, {}, {} ms of CPU", &[&p.pid, &p.owner, &p.state, &p.cpu_ms])).live(Live::Quiet)))
             }
             _ => {
                 let chosen = s.window.max(start).min(start + l.capacity - 1);
-                apps.iter().enumerate().fold(Node::new(Role::List, "Open windows", below), |t, (k, &a)|
+                apps.iter().enumerate().fold(Node::new(Role::List, tr("Open windows"), below), |t, (k, &a)|
                     t.child(row(crate::theme::tr(a.name()), place(k), k, count, false).value(match self.idx(a) { Some(i) if self.wins[i].min => self.elsewhere(&self.wins[i]).unwrap_or("minimized"), _ => "" }).states(if k == chosen { FOCUSED } else { 0 })))
             }
         };
         v.push(Control::new(MAIN, Kind::Own, main));
         if s.detail.is_none() && count > l.capacity {
-            v.push(Control::button(PREVIOUS, "Previous page", l.page_button(false), page > 0));
-            v.push(Control::button(NEXT, "Next page", l.page_button(true), start + l.capacity < count));
+            v.push(Control::button(PREVIOUS, tr("Previous page"), l.page_button(false), page > 0));
+            v.push(Control::button(NEXT, tr("Next page"), l.page_button(true), start + l.capacity < count));
         }
         if s.view == TaskView::Processes {
             let (name, _, on) = s.ending();

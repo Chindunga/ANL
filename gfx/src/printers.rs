@@ -86,10 +86,17 @@ pub fn name_of_address(uri: &str, have: &[PrinterRow]) -> String {
 
 /// How a printer is, in a line: what it said of itself without the formats, or what is in the way of using it.
 pub fn state(r: &PrinterRow) -> String {
-    if r.encrypted && !r.trusted { return String::from("Not trusted yet: nothing is printed on it"); }
-    if !r.shown.is_empty() { return String::from("It shows another certificate than the trusted one"); }
-    if r.heard.is_empty() { return String::from("Not asked yet"); }
-    capital(r.heard.split(", takes ").next().unwrap_or(""))
+    if r.encrypted && !r.trusted { return String::from(tr("Not trusted yet: nothing is printed on it")); }
+    if !r.shown.is_empty() { return String::from(tr("It shows another certificate than the trusted one")); }
+    if r.heard.is_empty() { return String::from(tr("Not asked yet")); }
+    capital(&parts(r.heard.split(", takes ").next().unwrap_or("")))
+}
+
+/// "Office Laser, idle, accepting jobs": each part that is known in the chosen language, names as they are.
+fn parts(t: &str) -> String {
+    let mut out = String::new();
+    for p in t.split(", ") { if !out.is_empty() { out.push_str(", "); } out.push_str(&told(p)); }
+    out
 }
 
 fn capital(t: &str) -> String {
@@ -101,10 +108,10 @@ fn capital(t: &str) -> String {
 /// What a printer can do, in a line.
 pub fn about(r: &PrinterRow) -> String {
     match Can::parse(&r.can).filter(|_| !r.can.is_empty()) {
-        None => String::from("It has not said what it can do."),
+        None => String::from(tr("It has not said what it can do.")),
         Some(c) => {
-            let t = capital(&c.about());
-            if t.is_empty() { String::from("It prints documents as they are.") } else { t }
+            let t = capital(&parts(&c.about()));
+            if t.is_empty() { String::from(tr("It prints documents as they are.")) } else { t }
         }
     }
 }
@@ -113,12 +120,12 @@ pub fn about(r: &PrinterRow) -> String {
 pub fn trust(r: &PrinterRow) -> (&'static str, String) {
     let lines = |hex: &str| { let mut t = String::new(); for (i, c) in hex.chars().enumerate() { if i > 0 && i % 4 == 0 { t.push(' '); } t.push(c); } t };
     match (r.encrypted, r.trusted, r.shown.is_empty()) {
-        (false, ..) if on_usb(&r.uri) => ("It is on USB.", String::new()),
-        (false, ..) => ("Documents go to it unencrypted.", String::new()),
-        (true, true, true) => ("Documents go to it encrypted; its certificate is trusted.", String::new()),
-        (true, false, true) => ("It is encrypted, and has not shown its certificate yet.", String::new()),
-        (true, false, false) => ("Compare its certificate with the printer's own:", lines(&r.shown)),
-        (true, true, false) => ("It was replaced, or something else answers for it:", lines(&r.shown)),
+        (false, ..) if on_usb(&r.uri) => (tr("It is on USB."), String::new()),
+        (false, ..) => (tr("Documents go to it unencrypted."), String::new()),
+        (true, true, true) => (tr("Documents go to it encrypted; its certificate is trusted."), String::new()),
+        (true, false, true) => (tr("It is encrypted, and has not shown its certificate yet."), String::new()),
+        (true, false, false) => (tr("Compare its certificate with the printer's own:"), lines(&r.shown)),
+        (true, true, false) => (tr("It was replaced, or something else answers for it:"), lines(&r.shown)),
     }
 }
 
@@ -147,11 +154,13 @@ pub fn near_first(s: &PrintersState, h: f32) -> usize { s.near.saturating_sub(ne
 pub fn address_rect(w: f32, h: f32) -> Rect { Rect::new(right(w), h - 70.0, half(w) - 80.0, 38.0) }
 pub fn add_rect(w: f32, h: f32) -> Rect { Rect::new(right(w) + half(w) - 72.0, h - 70.0, 72.0, 38.0) }
 
+/// The chosen printer shows a certificate that waits for somebody to trust it.
+pub fn trusting(s: &PrintersState) -> bool { s.chosen().is_some_and(|r| r.encrypted && !r.shown.is_empty()) }
+
 /// The buttons of the chosen printer: what each is called, and whether it does something now.
 pub fn actions(s: &PrintersState, admin: bool) -> [(&'static str, bool); 3] {
     let r = s.chosen();
-    let trusting = r.is_some_and(|r| r.encrypted && !r.shown.is_empty());
-    [("Make default", admin && s.sel > 0 && r.is_some()), if trusting { ("Trust it", admin) } else { ("Ask again", r.is_some()) }, ("Remove", admin && r.is_some())]
+    [(tr("Make default"), admin && s.sel > 0 && r.is_some()), if trusting(s) { (tr("Trust it"), admin) } else { (tr("Ask again"), r.is_some()) }, (tr("Remove"), admin && r.is_some())]
 }
 
 pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &PrintersState, admin: bool, acc: Color, pal: &Pal) {
@@ -163,13 +172,13 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &PrintersState, admin: bool, acc:
     f.draw(cv, Face::Semibold, T_SECTION, 24.0, TOP + 12.0, page_name(PAGE), pal.ink, 1.0, 0.0);
     if s.rows.is_empty() {
         let mut y = TOP + 48.0;
-        for t in f.wrap(Face::Regular, T_BODY, if admin { "None yet. Add one that was found, or type its address." } else { "None yet. An administrator adds them here." }, half(w) - 16.0) { f.draw(cv, Face::Regular, T_BODY, 24.0, y, &t, pal.ink3, 1.0, 0.0); y += 20.0; }
+        for t in f.wrap(Face::Regular, T_BODY, if admin { tr("None yet. Add one that was found, or type its address.") } else { tr("None yet. An administrator adds them here.") }, half(w) - 16.0) { f.draw(cv, Face::Regular, T_BODY, 24.0, y, &t, pal.ink3, 1.0, 0.0); y += 20.0; }
     }
     let top = first(s, h);
     for (slot, (i, r)) in s.rows.iter().enumerate().skip(top).take(capacity(h)).enumerate() {
         let b = row_rect(w, slot);
         cv.fill_rrect(b.x, b.y, b.w, b.h, 10.0, if i == s.sel { mix(acc, pal.card, 0.70) } else { pal.card }, 1.0);
-        let label = if i == 0 { "default" } else { "" };
+        let label = if i == 0 { tr("default") } else { "" };
         let used = f.measure(Face::Regular, T_SMALL, label, 0.0);
         let name = f.fit(Face::Semibold, T_BODY, &r.name, b.w - 40.0 - used, "\u{2026}");
         f.draw(cv, Face::Semibold, T_BODY, b.x + 14.0, b.y + 18.0, &name, pal.ink, 1.0, 0.0);
@@ -195,17 +204,17 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &PrintersState, admin: bool, acc:
     }
 
     let x = right(w);
-    f.draw(cv, Face::Semibold, T_SECTION, x + 8.0, TOP + 12.0, NEAR, pal.ink, 1.0, 0.0);
-    button(cv, f, find_rect(w), if s.search.looking { "Looking\u{2026}" } else { "Find" }, !s.search.looking);
+    f.draw(cv, Face::Semibold, T_SECTION, x + 8.0, TOP + 12.0, tr(NEAR), pal.ink, 1.0, 0.0);
+    button(cv, f, find_rect(w), if s.search.looking { tr("Looking\u{2026}") } else { tr("Find") }, !s.search.looking);
     if s.search.found.is_empty() {
-        let t = if s.search.looking { "Looking for printers\u{2026}" } else if s.search.made { "No printers were found." } else { "Find looks for those on the network." };
+        let t = if s.search.looking { tr("Looking for printers\u{2026}") } else if s.search.made { tr("No printers were found.") } else { tr("Find looks for those on the network.") };
         f.draw(cv, Face::Regular, T_BODY, x + 8.0, TOP + 48.0, t, pal.ink3, 1.0, 0.0);
     }
     let top = near_first(s, h);
     for (slot, (name, model, uri)) in s.search.found.iter().skip(top).take(near_capacity(h)).enumerate() {
         let b = near_rect(w, slot);
         cv.fill_rrect(b.x, b.y, b.w, b.h, 10.0, pal.card, 1.0);
-        let word = if s.known(uri) { "added" } else if admin { "Add" } else { "" };
+        let word = if s.known(uri) { tr("added") } else if admin { tr("Add") } else { "" };
         let used = f.measure(Face::Semibold, T_BODY, word, 0.0);
         let t = f.fit(Face::Semibold, T_BODY, name, b.w - 48.0 - used, "\u{2026}");
         f.draw(cv, Face::Semibold, T_BODY, b.x + 14.0, b.y + 18.0, &t, pal.ink, 1.0, 0.0);
@@ -215,23 +224,22 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &PrintersState, admin: bool, acc:
         f.draw_right(cv, face, T_BODY, b.x + b.w - 16.0, b.y + 26.0, word, ink, 1.0);
     }
     let r = address_rect(w, h);
-    f.draw(cv, Face::Regular, T_SMALL, x + 8.0, r.y - 9.0, if admin { "Or by its address:" } else { "An administrator adds and removes printers." }, pal.ink3, 1.0, 0.0);
+    f.draw(cv, Face::Regular, T_SMALL, x + 8.0, r.y - 9.0, if admin { tr("Or by its address:") } else { tr("An administrator adds and removes printers.") }, pal.ink3, 1.0, 0.0);
     if admin {
         crate::region::field(cv, f, r, &s.address, "ipp://printer.local/ipp/print", !s.address.is_empty(), acc, pal);
-        button(cv, f, add_rect(w, h), "Add", s.typed().is_some());
+        button(cv, f, add_rect(w, h), tr("Add"), s.typed().is_some());
     }
     if !s.msg.is_empty() {
-        let t = f.fit(Face::Regular, T_SMALL, &s.msg, w - 48.0, "\u{2026}");
+        let t = f.fit(Face::Regular, T_SMALL, &told(&s.msg), w - 48.0, "\u{2026}");
         f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 13.0, &t, if s.ok { pal.ink2 } else { ROSE }, 1.0, 0.0);
     }
 }
 
 /// The model of a printer that was found, and that it is spoken to encrypted, or that it is on USB.
 pub fn found_note(model: &str, uri: &str) -> String {
-    if on_usb(uri) { return String::from("on USB"); }
-    let secure = if uri.starts_with("ipps://") { "encrypted" } else { "" };
+    if on_usb(uri) { return String::from(tr("on USB")); }
     let what = if model.is_empty() { PrinterUri::parse(uri).map(|u| u.host).unwrap_or_default() } else { String::from(model) };
-    if secure.is_empty() { what } else { format!("{}, {}", what, secure) }
+    if uri.starts_with("ipps://") { tf("{}, encrypted", &[&what]) } else { what }
 }
 
 #[cfg(test)]
