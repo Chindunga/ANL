@@ -52,10 +52,15 @@ def log():
     try: return open(SER, errors="replace").read().replace("\r", "")
     except FileNotFoundError: return ""
 
+missed = []   # where the log stood when each step began that was not reached
 def tail_on_crash(kind, value, trace, ordinary=sys.excepthook):
     """A suite that stops shows the guest's last lines, so a log without the serial file still tells what hung."""
     ordinary(kind, value, trace)
-    try: print("--- the guest's last lines ---\n" + "\n".join(l[:300] for l in log().splitlines()[-60:]), flush=True)
+    try:
+        lines = log().splitlines(); since = lines[log().count("\n", 0, missed[-1]):] if missed else []
+        # What it did first after the step that was not reached: a service that runs every few seconds fills the last lines.
+        if len(since) > 60: print("--- the guest's lines after that step began ---\n" + "\n".join(l[:300] for l in since[:-60][:60]), flush=True)
+        print("--- the guest's last lines ---\n" + "\n".join(l[:300] for l in lines[-60:]), flush=True)
     except Exception: pass
 sys.excepthook = tail_on_crash
 
@@ -88,7 +93,7 @@ def wait_for(pat, after=0, timeout=240):
             why = re.search(r"KERNEL PANIC[\s\S]{0,900}", log()[after:]).group(0)
             raise RuntimeError("the kernel stopped while waiting for " + pat + "\n" + why)
         time.sleep(0.3)
-    failures.append("timeout: " + pat); print("TIMEOUT waiting for", pat); return None
+    failures.append("timeout: " + pat); missed.append(after); print("TIMEOUT waiting for", pat); return None
 
 def qemu_major():
     try: return int(re.search(r"version (\d+)", subprocess.run(["qemu-system-x86_64", "--version"], capture_output=True, text=True).stdout).group(1))
