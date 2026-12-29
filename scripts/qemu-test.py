@@ -7896,7 +7896,7 @@ def print_smoke():
         got = drawn(n, f"{P}/ipp/plain", timeout=120)
         print(f"  print: 3 pages of a PDF drawn, sent and read in {time.time() - t0:.1f} s")
         page = r"2480x3507 at 300 on iso_a4_210x297mm, both sides"
-        want = [page + r", \d+ line\(s\), first at (?:3[89]\d|4[0-3]\d), colours ff0000 ffffff", page + r", turned, 1 line\(s\), first at 5\d\d, colours 00(?:7f|80)00 0000ff", page + r", 30 line\(s\), first at (?:3[789]\d|4[0-3]\d), colours ffffff ffffff"]
+        want = [page + r", \d+ line\(s\), first at (?:3[89]\d|4[0-3]\d), colours ff0000 ffffff", page + r", turned, 1 line\(s\), first at 175\d, colours 0000ff 008000", page + r", 30 line\(s\), first at (?:3[789]\d|4[0-3]\d), colours ffffff ffffff"]
         if len(got) != 3 or not all(re.fullmatch(w, g) for w, g in zip(want, got)): failures.append(f"print: the pages of the PDF document became {got}")
         for name, why in (("locked", "it is locked with a password"), ("torn", "it is not a PDF document, or it is damaged")):
             n = q.mark(); q.run(f"print /media/aurora-data/{name}.pdf on plain", r"out: [^\n]*job \d+ for 'plain'"); require(rf"\[fail\] print: job \d+ to {re.escape(P)}/ipp/plain: {why}", n, 60)
