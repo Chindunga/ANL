@@ -158,6 +158,8 @@ pub struct Ui {
     now: u64,
     /// The last press: when, where, and how often in a row it was made there; and the characters it selected.
     presses: (u64, i32, i32, u8),
+    /// The count for the next press, from who knows it.
+    counted: u8,
     /// What was typed to find a row of a list, and when the last of it.
     ahead: (String, u64),
     pub(crate) taken: (usize, usize),
@@ -176,7 +178,7 @@ const AHEAD_MS: u64 = 1000;
 
 impl Ui {
     pub fn new(w: u32, h: u32, theme: Theme) -> Ui {
-        let mut u = Ui { lang: (gfx::intl::LOCALES[1], crate::words::Words::NONE), widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), rows: Default::default(), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), secrets: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), ahead: (String::new(), 0), taken: (0, 0), drags: Default::default(), bar: false };
+        let mut u = Ui { lang: (gfx::intl::LOCALES[1], crate::words::Words::NONE), widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), rows: Default::default(), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), secrets: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), counted: 0, ahead: (String::new(), 0), taken: (0, 0), drags: Default::default(), bar: false };
         u.invalidate_all();
         u
     }
@@ -533,8 +535,13 @@ impl Ui {
     /// without it no two presses are a double click (1.4).
     pub fn time(&mut self, ms: u64) { self.now = ms; }
 
+    /// How often in a row the button was pressed where the next press is, as the system counted ([`Decoder::presses`](crate::event::Decoder::presses));
+    /// 0: the `Ui` counts itself, by [`time`](Self::time). The SDK's runner says so before each event (1.21).
+    pub fn presses(&mut self, n: u8) { self.counted = n.min(3); }
+
     /// How often in a row the button is pressed here: 1, 2, 3, then from 1 again.
     fn count_press(&mut self, x: i32, y: i32) {
+        if self.counted > 0 { self.presses = (self.now, x, y, core::mem::take(&mut self.counted)); return; }
         let (at, px, py, n) = self.presses;
         let again = n > 0 && self.now > 0 && self.now.saturating_sub(at) <= AGAIN_MS && (x - px).abs() <= AGAIN_PX && (y - py).abs() <= AGAIN_PX;
         self.presses = (self.now, x, y, if again { n % 3 + 1 } else { 1 });
@@ -1708,6 +1715,11 @@ pub(crate) mod tests {
         assert_eq!(u.selected_text(2), "two");
         u.time(0);
         for _ in 0..2 { point(&mut u, 60, 165, Phase::Down); point(&mut u, 60, 165, Phase::Up); }
+        assert_eq!(u.selected_text(2), "");
+        // The system counted, and the program got to the second press late; the next one it did not count is a first one.
+        for n in 1..=2 { now += 3_000; u.time(now); u.presses(n); point(&mut u, 60, 165, Phase::Down); point(&mut u, 60, 165, Phase::Up); }
+        assert_eq!(u.selected_text(2), "two");
+        now += 3_000; u.time(now); point(&mut u, 60, 165, Phase::Down); point(&mut u, 60, 165, Phase::Up);
         assert_eq!(u.selected_text(2), "");
     }
 

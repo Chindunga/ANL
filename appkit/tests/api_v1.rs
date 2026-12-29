@@ -212,6 +212,17 @@ fn the_1_19_interface() {
     assert!(appkit::compat::Features::for_abi(42).document && !appkit::compat::Features::for_abi(41).document);
 }
 
+/// What 1.21 added: how often in a row the button was pressed, as the system counted.
+#[test]
+fn the_1_21_interface() {
+    assert!(appkit::SDK_VERSION >= (1, 21));
+    let mut d = appkit::event::Decoder::new();
+    assert_eq!(d.presses(), 0);
+    let _ = d.decode(gfx::sysabi::SURF_EV_POINTER, 7 | 8 << 16, gfx::sysabi::SURF_PTR_DOWN | 1 << 8 | 2 << gfx::sysabi::SURF_PTR_COUNT);
+    assert_eq!(d.presses(), 2);
+    Ui::new(300, 120, Theme::default()).presses(d.presses());
+}
+
 /// What 1.20 added to this crate: an app's texts in other languages.
 #[test]
 fn the_1_20_interface() {

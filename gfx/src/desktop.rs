@@ -24,7 +24,7 @@ use crate::icons;
 fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 use crate::centre::{self, Centre};
 use crate::theme::*;
-use crate::sysabi::{Errno, SURF_CLIP_MAX, SURF_EV_CLICK, SURF_EV_CLOSED, SURF_EV_FOCUS, SURF_EV_KEY, SURF_EV_POINTER, SURF_EV_SCROLL, SURF_EV_SPECIAL, SURF_PTR_DOWN, SURF_PTR_MOVE, SURF_PTR_OVER, SURF_PTR_UP, SURF_KEY_BACKSPACE, SURF_KEY_DOWN, SURF_KEY_ENTER,
+use crate::sysabi::{Errno, SURF_CLIP_MAX, SURF_EV_CLICK, SURF_EV_CLOSED, SURF_EV_FOCUS, SURF_EV_KEY, SURF_EV_POINTER, SURF_EV_SCROLL, SURF_EV_SPECIAL, SURF_PTR_COUNT, SURF_PTR_DOWN, SURF_PTR_MOVE, SURF_PTR_OVER, SURF_PTR_UP, SURF_KEY_BACKSPACE, SURF_KEY_DOWN, SURF_KEY_ENTER,
     SURF_KEY_ESCAPE, SURF_KEY_LEFT, SURF_KEY_RIGHT, SURF_KEY_TAB, SURF_KEY_UP, SURF_KEY_BACKTAB, SURF_KEY_HOME, SURF_KEY_END, SURF_KEY_DELETE, SURF_KEY_CTRL, SURF_KEY_PAGE_UP, SURF_KEY_PAGE_DOWN, SURF_MOD_SHIFT, SURF_EV_DROP, SURF_EV_SIZE, SURF_SIZE_WAIT_MS, SURF_DROPS_MAX, SURF_MAX, SURF_MAX_SIDE, SURF_TITLE_MAX};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -1411,7 +1411,7 @@ impl Desktop {
 
     fn pointer_event(&mut self, id: u32, phase: i32, (x, y): (i32, i32)) {
         let a = (x.clamp(0, u16::MAX as i32) as u32 | (y.clamp(0, u16::MAX as i32) as u32) << 16) as i32;
-        let b = phase | if self.button && phase <= SURF_PTR_MOVE { 1 << 8 } else { 0 };
+        let b = phase | if self.button && phase <= SURF_PTR_MOVE { 1 << 8 } else { 0 } | if phase == SURF_PTR_DOWN { i32::from(self.pressed.3) << SURF_PTR_COUNT } else { 0 };
         // Moves not yet handed out are merged: the program learns where the pointer is now.
         if phase == SURF_PTR_MOVE || phase == SURF_PTR_OVER {
             if let Some(last) = self.surface_events.last_mut().filter(|e| e.0 == id && e.1 == SURF_EV_POINTER && e.3 & 0xFF == phase) { last.2 = a; return; }

@@ -1,7 +1,7 @@
 //! Dragging over the desktop: text out of a program's window and out of the Terminal, onto programs and the Terminal's line
 //! (ABI 1.34), and files onto the Terminal.
 use aurora_gfx::provider::Item;
-use aurora_gfx::sysabi::{SURF_CLIP_MAX, SURF_EV_DROP, SURF_EV_DROP_TEXT, SURF_EV_POINTER, SURF_PTR_AWAY, SURF_PTR_MOVE, SURF_PTR_OVER, SURF_PTR_UP};
+use aurora_gfx::sysabi::{SURF_CLIP_MAX, SURF_EV_DROP, SURF_EV_DROP_TEXT, SURF_EV_POINTER, SURF_PTR_AWAY, SURF_PTR_COUNT, SURF_PTR_DOWN, SURF_PTR_MOVE, SURF_PTR_OVER, SURF_PTR_UP};
 use aurora_gfx::theme::TITLE_H;
 use aurora_gfx::{App, Desktop, Event, Key};
 mod common;
@@ -304,4 +304,21 @@ fn files_onto_the_terminal() {
     t.at(to);
     t.ev(Event::Button(false));
     assert_eq!(t.d.term.input, "/home/alice/a.txt \"/home/alice/my letter.txt\" ");
+}
+
+/// A program hears how often in a row the button was pressed, by when that was, not by when it gets to it.
+#[test]
+fn presses_in_a_row_are_counted_for_programs() {
+    let mut t = T::new();
+    let mut press = |ms: u64, x: f32| {
+        t.d.input_ms = ms;
+        let at = t.place(TWO, x, 30.0);
+        t.at(at);
+        t.ev(Event::Button(true)); t.ev(Event::Button(false));
+        let down: Vec<i32> = t.events().iter().filter(|e| e.3 & 0xFF == SURF_PTR_DOWN).map(|e| e.3).collect();
+        assert!(down.len() == 1 && down[0] >> 8 & 0xFF == 1, "{down:?}");
+        down[0] >> SURF_PTR_COUNT
+    };
+    assert_eq!([press(5_000, 50.0), press(5_400, 51.0), press(5_800, 50.0), press(6_000, 50.0)], [1, 2, 3, 1]);
+    assert_eq!([press(9_000, 50.0), press(9_600, 50.0), press(9_700, 90.0)], [1, 1, 1], "too late, or elsewhere");
 }

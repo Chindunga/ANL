@@ -98,11 +98,16 @@ pub struct Decoder {
     pub touch_from_pointer: bool,
     /// The system sends pointer press and release (ABI 1.22); clicks are then not turned into them.
     pointer_seen: bool,
+    presses: u8,
 }
 
 
 impl Decoder {
     pub fn new() -> Self { Self::default() }
+
+    /// How often in a row the button was pressed there, as the system counted, once a press was decoded: 1, 2, 3, then from 1
+    /// again. 0 if it does not say (before ABI 1.44). For [`Ui::presses`](crate::Ui::presses) (1.21).
+    pub fn presses(&self) -> u8 { self.presses }
 
     /// One surface message (kind, a, b) as events, in order.
     pub fn decode(&mut self, kind: u8, a: i32, b: i32) -> alloc::vec::Vec<Event> {
@@ -122,7 +127,7 @@ impl Decoder {
                 self.pointer_seen = true;
                 let (x, y) = ((a as u32 & 0xFFFF) as i32, (a as u32 >> 16) as i32);
                 let phase = match b & 0xFF {
-                    abi::SURF_PTR_DOWN => Phase::Down,
+                    abi::SURF_PTR_DOWN => { self.presses = (b >> abi::SURF_PTR_COUNT & 3) as u8; Phase::Down }
                     abi::SURF_PTR_UP => Phase::Up,
                     abi::SURF_PTR_MENU => { out.push(Event::Menu { x, y }); return out; }
                     abi::SURF_PTR_OVER => { out.push(Event::Over { x, y }); return out; }

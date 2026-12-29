@@ -10,7 +10,7 @@
 #![allow(clippy::duplicated_attributes)]
 
 /// Minor version of the console ABI that this table describes (ABI 1.x).
-pub const ABI_MINOR: u32 = 43;
+pub const ABI_MINOR: u32 = 44;
 
 /// Who may issue a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -415,7 +415,9 @@ pub const CALL_STAT: u8 = 0xF9;
 /// More input (ABI 1.22): `SURF_EV_POINTER` (a = x | y << 16 in the content, b = one of `SURF_PTR_*` | the
 /// buttons held << 8; a press in the content also sends `SURF_EV_CLICK` as before; moves are sent only while
 /// a button pressed in the content is held), `SURF_EV_FOCUS` (a = 1 when the window takes the keyboard
-/// focus, 0 when it loses it).
+/// focus, 0 when it loses it). With `SURF_PTR_DOWN`, `b >> SURF_PTR_COUNT & 3` says how often in a row the button was pressed
+/// there: 1, 2, 3, then from 1 again; 0 before ABI 1.44. The desktop counts when the presses are made, so a program that is
+/// slow to get to them still knows a double click.
 ///
 /// The mouse wheel (ABI 1.29): `SURF_EV_SCROLL` (a = x | y << 16 in the content, b = steps, down for more than 0),
 /// to the window under the pointer, whether or not it has the keyboard focus.
@@ -520,6 +522,8 @@ pub const fn surf_ev_of_desktop(kind: u8) -> bool {
         | SURF_EV_SCROLL | SURF_EV_SIZE | SURF_EV_DROP_TEXT | SURF_EV_MENU | SURF_EV_NOTICE)
 }
 pub const SURF_PTR_DOWN: i32 = 1;
+/// Where the count of presses in a row begins in `b`.
+pub const SURF_PTR_COUNT: i32 = 16;
 pub const SURF_PTR_UP: i32 = 2;
 pub const SURF_PTR_MOVE: i32 = 3;
 /// The other button was pressed (ABI 1.33).

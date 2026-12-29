@@ -725,6 +725,7 @@ pub fn run<A: App>(app: &mut A) -> i32 {
             // Keys and clicks in a file dialog are the dialog's.
             if parked.is_none() || matches!(e, Event::Drop { .. } | Event::Presented { .. }) { let mut c = cx!(); app.event(&mut c, &e); after!(c); }
             ui.time(uptime_ms());
+            ui.presses(decoder.presses());
             let mut acts = VecDeque::from(ui.event(&e));
             if let Event::DropText { token, x, y } = e {
                 // The app may have taken it.
