@@ -24,14 +24,15 @@ impl Script<'_> {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Kind { Keyboard, Mouse, Receiver, Stick, Hub, Odd, Printer, Plain }
+enum Kind { Keyboard, Mouse, Receiver, Stick, Hub, Odd, Printer, Plain, Talker }
 
 /// A pipe other than endpoint 0: whether the device halted it, and whether the driver's side was started since.
 #[derive(Clone, Copy, Default)]
 struct Pipe { ep: u8, mps: u16, halted: bool, stale: bool }
 
 struct Device {
-    addr: u8, kind: Kind, speed: Speed, pipes: Vec<Pipe>, open: Vec<u8>,
+    /// Its own for good: an address goes to another device when it is gone.
+    born: u32, addr: u8, kind: Kind, speed: Speed, pipes: Vec<Pipe>, open: Vec<u8>,
     /// What a stick has been asked: (tag, SCSI command, bytes, bytes moved), and the sectors written to it.
     command: Option<(u32, [u8; 16], u32, u32)>, sectors: BTreeMap<u32, [u8; 512]>, attention: bool,
     /// The interrupt pipes that are listened to, and those of them that failed and were not started again.
@@ -41,6 +42,10 @@ struct Device {
     setting: u8, slow: Vec<(u8, u64, u32)>, given: Vec<u8>, answer: VecDeque<u8>,
     /// Without paper: it takes nothing.
     empty: bool,
+    /// It described itself otherwise than it is; the driver can only go by that.
+    lied: bool,
+    /// Whatever it is asked for fails.
+    broken: bool,
 }
 
 /// What sector `lba` of a stick holds until it is written.
@@ -55,8 +60,8 @@ pub struct Fake<'a, const X: bool> {
 
 impl<const X: bool> Fake<'_, X> {
     fn device(&mut self, speed: Speed) -> Device {
-        let kind = [Kind::Stick, Kind::Keyboard, Kind::Hub, Kind::Odd, Kind::Mouse, Kind::Receiver, Kind::Printer, Kind::Plain][self.script.next() as usize % 8];
-        Device { addr: 0, kind, speed, pipes: Vec::new(), open: Vec::new(), command: None, sectors: BTreeMap::new(), attention: true, listening: Vec::new(), failed: Vec::new(), setting: 0, slow: Vec::new(), given: Vec::new(), answer: VecDeque::new(), empty: false }
+        let kind = [Kind::Stick, Kind::Keyboard, Kind::Hub, Kind::Odd, Kind::Mouse, Kind::Receiver, Kind::Printer, Kind::Plain, Kind::Talker][self.script.next() as usize % 9];
+        Device { born: BORN.replace(BORN.get() + 1), addr: 0, kind, speed, pipes: Vec::new(), open: Vec::new(), command: None, sectors: BTreeMap::new(), attention: true, listening: Vec::new(), failed: Vec::new(), setting: 0, slow: Vec::new(), given: Vec::new(), answer: VecDeque::new(), empty: false, lied: false, broken: false }
     }
     fn at(&self, addr: u8) -> usize { self.devices.iter().position(|d| d.addr == addr).unwrap_or_else(|| panic!("no device {addr}")) }
 }
@@ -94,7 +99,7 @@ fn configuration(kind: Kind, speed: Speed) -> Vec<u8> {
             c.extend([9, 4, 2, 0, 2, 8, 6, 0x50, 0]); c.extend([7, 5, 0x84, 2, bulk[0], bulk[1], 0]); c.extend([7, 5, 0x04, 2, bulk[0], bulk[1], 0]);
             c.extend([9, 4, 3, 0, 1, 3, 1, 2, 0]); c.extend([9, 0x21, 0x11, 1, 0, 1, 0x22, MOUSE.len() as u8, 0]); c.extend([7, 5, 0x82, 3, 8, 0, 10]);
         }
-        // One that speaks IPP in its second setting, and has a card reader; and one that only listens.
+        // One that speaks IPP in its second setting, and has a card reader; one that only listens; and one that talks back.
         Kind::Printer => {
             c[4] = 2;
             c.extend([9, 4, 0, 0, 2, 7, 1, 2, 0]); c.extend([7, 5, 0x01, 2, bulk[0], bulk[1], 0]); c.extend([7, 5, 0x81, 2, bulk[0], bulk[1], 0]);
@@ -102,6 +107,7 @@ fn configuration(kind: Kind, speed: Speed) -> Vec<u8> {
             c.extend([9, 4, 1, 0, 2, 8, 6, 0x50, 0]); c.extend([7, 5, 0x84, 2, bulk[0], bulk[1], 0]); c.extend([7, 5, 0x04, 2, bulk[0], bulk[1], 0]);
         }
         Kind::Plain => { c.extend([9, 4, 0, 0, 1, 7, 1, 1, 0]); c.extend([7, 5, 0x01, 2, bulk[0], bulk[1], 0]); }
+        Kind::Talker => { c.extend([9, 4, 0, 0, 2, 7, 1, 2, 0]); c.extend([7, 5, 0x01, 2, bulk[0], bulk[1], 0]); c.extend([7, 5, 0x81, 2, bulk[0], bulk[1], 0]); }
         Kind::Hub => { c.extend([9, 4, 0, 0, 1, 9, 0, 0, 0]); c.extend([7, 5, 0x81, 3, 2, 0, 12]); }
         _ => { c.extend([9, 4, 0, 0, 2, 8, 6, 0x50, 0]); c.extend([7, 5, 0x82, 2, bulk[0], bulk[1], 0]); c.extend([7, 5, 0x01, 2, bulk[0], bulk[1], 0]); }
     }
@@ -125,8 +131,8 @@ fn answer(d: &Device, s: &[u8; 8], port: u32) -> Option<Vec<u8>> {
         (0x80, 6, 3) => text(if s[2] == 1 { "Aurora" } else { "Test" }),
         (0x81, 6, 0x22) if d.kind == Kind::Mouse || d.kind == Kind::Receiver && s[4] == 3 => MOUSE.to_vec(),
         (0x81, 6, 0x22) if d.kind == Kind::Receiver && s[4] == 1 => KEYS.to_vec(),
-        (0xA1, 0, _) if matches!(d.kind, Kind::Printer | Kind::Plain) => [&[0, 41][..], b"MFG:Aurora;MDL:Test;CMD:PCL,PDF;SN:123;;"].concat(),
-        (0xA1, 1, _) if d.kind == Kind::Plain => vec![if d.empty { usb::PORT_NO_PAPER } else { usb::PORT_NO_ERROR | usb::PORT_SELECTED }],
+        (0xA1, 0, _) if matches!(d.kind, Kind::Printer | Kind::Plain | Kind::Talker) => [&[0, 41][..], b"MFG:Aurora;MDL:Test;CMD:PCL,PDF;SN:123;;"].concat(),
+        (0xA1, 1, _) if matches!(d.kind, Kind::Plain | Kind::Talker) => vec![if d.empty { usb::PORT_NO_PAPER } else { usb::PORT_NO_ERROR | usb::PORT_SELECTED }],
         (0xA0, 6, 0x29 | 0x2A) => vec![9, s[3], 4, 0, 0, 10, 0, 0],
         (0xA3, 0, _) => port.to_le_bytes().to_vec(),
         _ => return None,
@@ -206,12 +212,12 @@ impl<const X: bool> Hc for Fake<'_, X> {
             return Some(0);
         }
         if s[..2] == [0x21, 0xFF] { dev.command = None; }
-        if s[..2] == [0x01, 11] { if how == 1 { return None; } assert!(dev.kind == Kind::Printer && s[2..5] == [1, 0, 0], "a setting nobody offers"); dev.setting = 1; return Some(0); }
+        if s[..2] == [0x01, 11] { if how == 1 { return None; } assert!(dev.lied || dev.kind == Kind::Printer && s[2..5] == [1, 0, 0], "a setting nobody offers"); dev.setting = s[2]; return Some(0); }
         // Reset by its class: it forgets the job it was at.
         if s[..2] == [0x21, 2] { assert!(dev.slow.is_empty()); if how != 1 { dev.given.clear(); dev.answer.clear(); } }
         if len == 0 { return (how != 1).then_some(0); }
         let honest = answer(dev, &s, 3 | (port & 0x30) << 5 | (port & 0xF) << 16 | 1 << 20);
-        let mut b = honest.unwrap_or_default();
+        let mut b = honest.clone().unwrap_or_default();
         match how {
             1 => return None,
             // Other bytes than the right ones, or other words altogether.
@@ -221,6 +227,7 @@ impl<const X: bool> Hc for Fake<'_, X> {
             _ => {}
         }
         b.truncate(len);
+        if s[..2] == [0x80, 6] && s[3] == 2 { let mut h = honest.unwrap_or_default(); h.truncate(len); dev.lied = b != h; }
         put(buf, &b);
         Some(b.len() as u32)
     }
@@ -293,7 +300,7 @@ impl<const X: bool> Hc for Fake<'_, X> {
         let how = self.script.next();
         let dev = &mut self.devices[i];
         let p = dev.pipes.iter().find(|p| p.ep == s.ep).expect("a pipe that was never opened");
-        assert!(p.mps == s.mps && !p.stale && s.ep & 0xF == 1 + dev.setting, "a pipe that cannot be used");
+        assert!(p.mps == s.mps && !p.stale && (s.ep & 0xF == 1 + dev.setting || dev.lied), "a pipe that cannot be used: {:#x} in setting {} of {:?}, {} and {} bytes, stale {}", s.ep, dev.setting, dev.kind, p.mps, s.mps, p.stale);
         assert!(!dev.slow.iter().any(|x| x.0 == s.ep), "two transfers at once");
         if how == 1 { return 0; }
         if s.handle == 0 { s.handle = self.dma.page(); if s.handle == 0 { return 0; } }
@@ -312,6 +319,7 @@ impl<const X: bool> Hc for Fake<'_, X> {
         if how % 4 == 3 { return None; }
         let (ep, buf, len) = dev.slow[k];
         assert_eq!(len, s.asked());
+        let how = if ep & 0x80 != 0 && dev.broken { 1 } else { how };
         if ep & 0x80 != 0 && dev.answer.is_empty() && how > 2 || ep & 0x80 == 0 && dev.empty { return None; }
         dev.slow.remove(k);
         let halt = |dev: &mut Device| dev.pipes.iter_mut().filter(|p| p.ep == ep).for_each(|p| p.halted = true);
@@ -362,6 +370,8 @@ impl<const X: bool> Hc for Fake<'_, X> {
 }
 
 thread_local! {
+    /// How many devices there have been.
+    static BORN: Cell<u32> = const { Cell::new(1) };
     /// The `usb` mailbox, and what devd would answer: 0 when it does not run.
     static BOX: Cell<(u64, u8)> = const { Cell::new((0, 0)) };
 }
@@ -377,7 +387,7 @@ fn kernel() {
 /// The print daemon at the other end of a line: the job it is sending (all bytes, how many went into the channel), and what
 /// came back.
 #[derive(Default)]
-struct Daemon { line: u32, device: u8, job: Vec<u8>, sent: usize, asked: bool, bye: bool, back: Vec<u8>, said: Vec<u8> }
+struct Daemon { line: u32, device: u32, job: Vec<u8>, sent: usize, asked: bool, bye: bool, late: bool, back: Vec<u8>, said: Vec<u8> }
 
 impl Daemon {
     /// A turn. False: the line is over.
@@ -387,8 +397,9 @@ impl Daemon {
             match aurora_userland::chan_read(self.line, &mut b, &mut []) {
                 Ok((n, _)) => match b[0] {
                     usb::LINE_DATA => self.back.extend(&b[1..n]),
-                    usb::LINE_FLUSH => { self.bye = true; return false; }
-                    usb::LINE_FAULT => return false,
+                    usb::LINE_FLUSH => self.bye = true,
+                    // (After it has everything: only one that would have to answer.)
+                    usb::LINE_FAULT => { self.late = core::mem::take(&mut self.bye); return false; }
                     usb::LINE_STATUS => self.said.extend(&b[1..n]),
                     x => panic!("the driver said {x}"),
                 },
@@ -396,6 +407,7 @@ impl Daemon {
                 Err(_) => return false,
             }
         }
+        if self.bye { return false; }
         while self.sent < self.job.len() {
             let n = (self.job.len() - self.sent).min(3000);
             b[0] = usb::LINE_DATA;
@@ -446,16 +458,17 @@ pub fn run<const X: bool>(data: &[u8]) -> (usize, usize) {
             let i = bus.hc.at(addr);
             bus.hc.devices[i].given.clear();
             bus.hc.devices[i].answer = (0..how as usize * 11).map(|i| i as u8).collect();
-            if let Some(d) = &mut daemon { d.device = addr; }
+            if let Some(d) = &mut daemon { d.device = bus.hc.devices[i].born; }
         }
         for _ in 0..40 {
             let Some(d) = &mut daemon else { break };
             let on = d.turn();
             if on { bus.print(); continue; }
+            let printer = bus.hc.devices.iter().find(|x| x.born == d.device);
+            if d.late { assert!(printer.is_none_or(|x| x.setting == 1), "a printer that has everything, and is then given up"); }
             // Everything is there, once and in order, when the driver says so.
             if d.bye {
-                let i = bus.hc.at(d.device);
-                assert!(bus.hc.devices[i].given == d.job, "the printer has {} bytes of {}", bus.hc.devices[i].given.len(), d.job.len());
+                if let Some(x) = printer { assert!(x.given == d.job, "the printer has {} bytes of {} ({:?}, lied {})", x.given.len(), d.job.len(), x.kind, x.lied); }
                 let _ = aurora_userland::chan_write(d.line, &[usb::LINE_BYE], &[]);
                 right += 1;
             }
@@ -519,6 +532,37 @@ mod tests {
             right += ok;
         }
         assert!(most > 6 && right > 500, "{most} devices at most, {right} requests carried out");
+    }
+
+    /// A plain printer whose answers all fail prints what it is given, and does not forget it.
+    #[test]
+    fn a_printer_that_cannot_answer() {
+        aurora_userland::start(|| {});
+        let hc = Fake::<false> { script: Script { data: &[7, 8], at: 0 }, dma: Dma::new(PAGES).expect("memory"), devices: Vec::new(), fresh: None };
+        let mut bus = Bus::new(hc, "test");
+        bus.enumerate();
+        assert!(bus.printers().all(|p| (p.4, p.6) == ("PCL,PDF", false)) && bus.printers().count() == 1);
+        let mut dma = Dma::new(1).expect("memory");
+        let mut boxes = Boxes::register(&mut dma, usb::KIND_EHCI).expect("mailboxes");
+        boxes.set_printers(bus.printers());
+        bus.hc.devices[0].broken = true;
+        // The second one finds the pipe as the first one left it.
+        for seq in 1..3 {
+            let (mine, theirs) = aurora_userland::chan_create().expect("a channel");
+            wr32(boxes.usb + usb::O_PRN_LINE as u64, theirs);
+            wr32(boxes.usb + usb::O_PRN_SEQ as u64, seq);
+            let (addr, chan) = boxes.line().expect("a line");
+            bus.connect(addr, chan);
+            bus.hc.devices[0].given.clear();
+            let mut d = Daemon { line: mine, job: vec![seq as u8; 50_000], ..Daemon::default() };
+            while d.turn() { bus.print(); }
+            assert!(d.bye && !d.late, "job {seq} was given up");
+            for _ in 0..5 { aurora_userland::advance(1000); bus.print(); assert!(!d.turn() && !d.late); }
+            let _ = aurora_userland::chan_write(d.line, &[usb::LINE_BYE], &[]);
+            assert_eq!((bus.print(), bus.print()), ((true, false), (false, false)));
+            assert!(bus.hc.devices[0].given == d.job, "the printer has {} bytes of job {seq}", bus.hc.devices[0].given.len());
+        }
+        aurora_userland::stop();
     }
 
     /// A printer with a card reader, that speaks IPP in its second setting: a job and an answer longer than the channel holds, at

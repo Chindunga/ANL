@@ -63,7 +63,8 @@ struct Line {
     out: Vec<u8>, came: u64, went: u64,
     /// The daemon waits to hear that so many went.
     flush: Option<u64>,
-    /// What the printer said last, until the channel has room for it, and when it is listened to again.
+    /// What the printer said last, until the channel has room for it, and when it is listened to again
+    /// (`u64::MAX`: no more).
     back: Option<Vec<u8>>, listen: u64, faults: u8,
     /// When the daemon is next told how the printer is, and whether it was in need of something the last time.
     look: u64, needs: bool,
@@ -178,14 +179,19 @@ impl Printer {
             }
             Some(Err(_)) => {
                 l.faults += 1;
-                if l.faults >= TRIES { return fault(l); }
-                unhalt(hc, d, b.ep);
+                if l.faults < TRIES { unhalt(hc, d, b.ep); }
+                else if self.ipp { return fault(l); }
+                // What a plain printer says is not used: what it was given is not lost because of it.
+                else { l.listen = u64::MAX; }
             }
             None => {}
         }
         if let Some(v) = &l.back { if l.chan.say(LINE_DATA, v)? { l.back = None; } }
         // One packet at a time: a printer need not say that an answer ends where a packet does.
-        if b.asked == 0 && l.back.is_none() && now >= l.listen && !b.begin(hc, d, b.mps as usize) { return fault(l); }
+        if b.asked == 0 && l.back.is_none() && now >= l.listen && !b.begin(hc, d, b.mps as usize) {
+            if self.ipp { return fault(l); }
+            l.listen = u64::MAX;
+        }
         Some(moved)
     }
 

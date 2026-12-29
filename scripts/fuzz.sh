@@ -21,5 +21,11 @@ for t in ${*:-$all}; do
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%F)" "$(git rev-parse --short HEAD 2>/dev/null)" "$t" "$([ $rc = 0 ] && echo clean || echo FAILED)" \
     "$secs" "${runs:-?}" "${cov:-?}" "$(ls "fuzz/corpus/$t" | wc -l)" >> fuzz/trend.tsv
   echo "$t: $([ $rc = 0 ] && echo clean || echo "FAILED (rc $rc, see $logs/$t.log)"), ${runs:-?} runs, ${new:-?} new inputs, cov: ${cov:-?}"
+  # Why, and the input: a log of an automatic run is all there may be to look at.
+  if [ $rc != 0 ]; then
+    grep -aE "panicked at|SUMMARY:|ERROR:|assertion|^  (left|right):|of memory|Test unit written" -A1 "$logs/$t.log" | grep -av '^--$' | head -12 | cut -c1-400
+    f=$(sed -n 's/.*Test unit written to //p' "$logs/$t.log" | tail -1)
+    [ -f "$f" ] && [ "$(stat -c %s "$f")" -le 6000 ] && echo "  as base64: $(base64 -w0 "$f")"
+  fi
 done
 exit $bad
