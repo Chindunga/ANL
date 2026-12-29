@@ -36,8 +36,12 @@ const SET_SCANOUT: u32 = 0x0103;
 const RESOURCE_FLUSH: u32 = 0x0104;
 const TRANSFER_TO_HOST_2D: u32 = 0x0105;
 const RESOURCE_ATTACH_BACKING: u32 = 0x0106;
+const GET_EDID: u32 = 0x010A;
 const OK_NODATA: u32 = 0x1100;
 const OK_DISPLAY_INFO: u32 = 0x1101;
+const OK_EDID: u32 = 0x1104;
+/// The device says what the monitors say about themselves.
+const F_EDID: u32 = 2;
 const B8G8R8X8_UNORM: u32 = 2;
 const RESOURCE: u32 = 1;
 // 3D (virgl): the context commands, the device feature and the resources the GPU composes.
@@ -141,6 +145,7 @@ struct Gpu {
     dark: u16,
     /// The device offers 3D, and the GPU composes the screen (the self-test passed).
     virgl: bool,
+    edid: bool,
     gpu: bool,
     /// DMA memory for the self-test layers (9 pages), and frames the GPU composed.
     test: (u64, u64),
@@ -194,7 +199,7 @@ impl Gpu {
     fn status(&self) -> u8 { rd8(self.common + 0x14) }
     fn set_status(&self, v: u8) { wr8(self.common + 0x14, v) }
 
-    /// Reset, feature negotiation (VERSION_1 only) and the control queue.
+    /// Reset, feature negotiation (VERSION_1, and 3D and EDID where there are any) and the control queue.
     fn setup(&mut self, mul: u32) -> Result<(), &'static str> {
         let c = self.common;
         self.set_status(0);
@@ -203,10 +208,11 @@ impl Gpu {
         self.set_status(ACK);
         self.set_status(ACK | DRIVER);
         wr32(c, 0);
-        self.virgl = rd32(c + 4) & F_VIRGL != 0;
+        let has = rd32(c + 4);
+        (self.virgl, self.edid) = (has & F_VIRGL != 0, has & F_EDID != 0);
         wr32(c, 1);
         if rd32(c + 4) & 1 == 0 { return Err("not a virtio 1.0 device (no VERSION_1)"); }
-        wr32(c + 8, 0); wr32(c + 0xC, if self.virgl { F_VIRGL } else { 0 });
+        wr32(c + 8, 0); wr32(c + 0xC, has & (F_VIRGL | F_EDID));
         wr32(c + 8, 1); wr32(c + 0xC, 1);
         self.set_status(ACK | DRIVER | FEATURES_OK);
         if self.status() & FEATURES_OK == 0 { return Err("device refused the features"); }
@@ -322,6 +328,15 @@ impl Gpu {
         out
     }
 
+    /// What the monitor on output `i` says about itself goes to the kernel, which makes sense of it.
+    fn identify(&mut self, i: u32) {
+        if !self.edid { return; }
+        self.hdr(GET_EDID);
+        self.put(24, i);
+        if self.cmd(32, 32 + 1024) != OK_EDID || rd32(self.resp + 24) < 128 { return; }
+        drv::display_says(i, &core::array::from_fn(|k| rd32(self.resp + 32 + k as u64 * 8) as u64 | (rd32(self.resp + 36 + k as u64 * 8) as u64) << 32));
+    }
+
     /// Shows the desktop on output `i` at the monitor's size (or the desktop's, whichever is smaller), or
     /// turns the output off (`show` false: no resource).
     fn set_output(&mut self, i: u32, show: bool, hw: u32, hh: u32) -> (u32, u32) {
@@ -343,6 +358,8 @@ impl Gpu {
         let info = self.displays();
         let mut now = 0u16;
         for (i, d) in info.iter().enumerate().take(n as usize) { if d.2 { now |= 1 << i; } }
+        // (Also those that stay: a window on another computer says something else when it gets another size.)
+        for i in 0..n { if now >> i & 1 != 0 { self.identify(i); } }
         for i in 1..n {
             let bit = 1u16 << i;
             let (w, h, _) = info[i as usize];
@@ -803,6 +820,7 @@ fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'st
     let mut info = g.displays();
     g.on = 0;
     for (i, d) in info.iter().enumerate() { if d.2 { g.on |= 1 << i; } g.modes[i] = (d.0, d.1); }
+    for i in 0..16 { if g.on >> i & 1 != 0 { g.identify(i); } }
     g.pending = 0;
     if g.device != 0 { wr32(g.device + 4, rd32(g.device)); }
     let mirrors = g.mirror(&mut info);
@@ -866,7 +884,7 @@ fn main() -> i32 {
     let mut g = Gpu { common, notify, desc: qva, avail: qva + 4096, used: qva + 8192, qphys, size: QSIZE, next: 0, seen: 0,
         req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, screen, w, h, stride, device, mirrors: 0,
         on: 0, pending: 0, modes: [(0, 0); 16], ext: 0, ext_x: [0; 16], dark: 0,
-        virgl: false, gpu: false, test: drv::dma(9).unwrap_or((0, 0)), composed: 0, cs: 0, blend: false,
+        virgl: false, edid: false, gpu: false, test: drv::dma(9).unwrap_or((0, 0)), composed: 0, cs: 0, blend: false,
         glass: drv::dma(4).unwrap_or((0, 0)), layer: (0, 0), layered: false, layer_pix: 0, layer_blends: 0 };
     if let Err(e) = bring_up(&mut g, notify, mul, true) { return fail(e); }
     let (mut updates, mut pixels) = (0u64, 0u64);

@@ -10,6 +10,7 @@ pub mod chrome;
 pub mod compositor;
 pub mod damage;
 pub mod desktop;
+pub mod edid;
 pub mod enlarge;
 pub mod icons;
 pub mod keys;

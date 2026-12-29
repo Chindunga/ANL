@@ -84,7 +84,7 @@ impl Host for Kernel {
             ("Kernel".into(), String::from(VERSION) + " x86_64"),
             ("Firmware".into(), "UEFI (boot services exited)".into()),
             ("Processor".into(), self.cpu.clone()),
-            ("Display".into(), self.display.clone()),
+            ("Display".into(), format!("{}{}", self.display, crate::monitor::said(0))),
             ("Disk".into(), self.disk.clone()),
             ("Disk I/O".into(), { let (r, w, nr, nw) = telemetry::disk_totals(); format!("{} KiB read in {} requests, {} KiB written in {} requests since boot", r >> 10, nr, w >> 10, nw) }),
             ("Net I/O".into(), self.hw.nic.as_ref().map(|n| format!("{} packets received, {} sent", n.nic.rx_packets, n.nic.tx_packets)).unwrap_or_else(|| String::from("no network"))),

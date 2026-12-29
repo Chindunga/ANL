@@ -5880,6 +5880,53 @@ def display_smoke():
         if os.path.exists(conf): os.remove(conf)
 
 
+def screens_smoke():
+    """What a monitor says about itself (EDID): with its real size the desktop picks the size of things, with its refresh rate the
+    pace of frames; `display` tells its name, the log does not. Once from the adapter's registers, once from the display driver."""
+    conf = "target/esp-test-serial/aurora/display.conf"
+    def require(pat, after=0, t=60):
+        m = wait_for(pat, after, t)
+        if not m: raise RuntimeError(f"screens workflow did not reach {pat!r}")
+        return m
+    def boot(tag, name, terminal, **more):
+        disk = f"target/{tag}.img"
+        with open(disk, "wb") as image: image.truncate(48 * 1024 * 1024)
+        q = Qemu(tag, DISK=disk, **more)
+        require(r"frame: [^\n]*locked=true", 0, 240)
+        q.home(); signin(q)
+        n = q.mark(); q.click(*terminal); require(r"wm: focus Terminal", n)
+        if name in log(): failures.append(f"{tag}: the monitor's name is in the log")
+        return q
+    # A laptop's panel, 13.3 inches with 2560x1600 pixels: larger than the count of its rows says (that would be 150 %).
+    try:
+        with open(conf, "w") as f: f.write("mode 2560x1600\n")
+        q = boot("screens-panel", "Panel 13", (300, 300), SCREEN="xres=2560,yres=1600,refresh_rate=48000,edid_vendor=AUO,edid_name=Panel 13,edid_width_mm=286,edid_height_mm=179")
+        try:
+            require(r"\[ ok \] UEFI GOP 2560x1600 ")
+            require(r"\[ ok \] display: the screen says what it is \(EDID\), 13\.3 inches, made for 2560x1600 at 48 Hz; a frame every 20\d\d\d us at most")
+            require(r"display: scale 175% \(automatic\), 1463x915 points on 2560x1600 pixels")
+            q.run("display", r"out: [^\n]*output 0  2560x1600  primary: [^\n]*, Panel 13, 13\.3 inches, made for 2560x1600 at 48 Hz")
+            q.run("display", r"out: [^\n]*pacing: at most one frame every 21 ms")
+            q.shot("screens-panel")
+            n = q.mark(); q.run("display scale 100", r"display: scale 100%, 2560x1600 points"); q.run("display scale auto", r"display: scale 175% \(automatic\)")
+        finally: q.quit()
+    finally:
+        if os.path.exists(conf): os.remove(conf)
+    # The driver of a virtio-gpu asks each of its outputs. The first is a small tablet; the other, a window on another computer, has no size.
+    q = boot("screens-driver", "Tablet 8", (370, 370), BOOT="media", VGA="virtio", VGA_OUTPUTS="2", SCREEN="refresh_rate=60000,edid_vendor=TST,edid_name=Tablet 8,edid_width_mm=172,edid_height_mm=108")
+    try:
+        require(r"\[ ok \] display: the screen says what it is \(EDID\), 8\.0 inches, made for 1280x800 at 60 Hz; a frame every 16\d\d\d us at most")
+        require(r"display: scale 125% \(automatic\), 1024x640 points on 1280x800 pixels")
+        q.run("display", r"out: [^\n]*output 0  1280x800  primary: [^\n]*, Tablet 8, 8\.0 inches, made for 1280x800 at 60 Hz")
+        q.shot("screens-driver")
+        # The desktop's program ends: the next one has the size at once.
+        n = q.mark(); q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
+        pid = require(r"desktop: window manager and apps in desktopd \(pid (\d+)").group(1)
+        n = q.mark(); q.type("end " + pid); require(r"starting another \(screen locked\)", n, 30)
+        require(r"display: scale 125% \(automatic\), 1024x640 points", n, 60)
+    finally: q.quit()
+
+
 def app_surfaces(q, require):
     """App windows (ABI 1.15 CALL_SURFACE): a program opens a window, its pixels are shown, keys and clicks reach
     it, a commit damages only what changed, and the window goes when the person closes it, when the program
@@ -9865,6 +9912,11 @@ if os.environ.get("ONLY") == "secure-boot":
 if os.environ.get("ONLY") == "accounts":
     account_smoke()
     print_limits(); print("FAILURES:", failures) if failures else print("AUTHENTICATED FIRST-BOOT ENROLLMENT PASSED")
+    sys.exit(1 if failures else 0)
+
+if os.environ.get("ONLY") == "screens":
+    screens_smoke()
+    print_limits(); print("FAILURES:", failures) if failures else print("SCREENS SMOKE PASSED")
     sys.exit(1 if failures else 0)
 
 if os.environ.get("ONLY") == "icons":

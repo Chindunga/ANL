@@ -228,6 +228,9 @@ display list changes. The driver checks four times a second, clears the event, a
 
 - An output whose monitor went away is turned off at once (`SET_SCANOUT` with no resource), and the kernel
   is told.
+- What each monitor says about itself (its EDID) goes to the kernel as it is, at the start and with every change (`screen` op 11 with
+  the output in bits 8-15 and which eight bytes in bits 16-23; the bytes are the second argument). GRAPHICS.md, "What a screen says
+  about itself", tells what comes of it.
 - For an output that gained a monitor, the driver reports the monitor's size (`screen` op 4). The kernel
   sends devd `display display<N> <W>x<H>`, and devd answers `bind display<N> extend` (its default),
   `mirror` or `none` (DAEMONS.md). The driver polls for the answer (`screen` op 5: 1 mirror, 2 dark, 3

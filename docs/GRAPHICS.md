@@ -176,8 +176,11 @@ On a screen with small pixels, windows, text and controls drawn pixel for pixel 
 desktop is laid out in *points*, and each point is drawn with 1, 1.25, 1.5, 1.75, 2, 2.5 or 3 pixels a side (`gfx/src/scale.rs`).
 Nothing is enlarged afterwards: letters, round corners, shadows and lines are drawn with the pixels there are.
 
-- **By itself**: 100% up to 1599 pixels on the screen's shorter side, 150% up to 1999, 200% up to 2879, 300% beyond, and never so much
-  that less than 1024x640 points would be left. (The size in inches is not known to every firmware, so it is not used.)
+- **By itself**, from what the screen says about itself (below): as large as the true size of its pixels asks for, with 135 points to
+  the inch on screens up to 18 inches, which are laptops and nearer to the eyes, and 110 on larger ones; the nearest size of those
+  above is taken. A screen that does not say how large it is, or that is larger than 40 inches (a television or a projector, seen from
+  who knows where), gets 100% up to 1599 pixels on its shorter side, 150% up to 1999, 200% up to 2879 and 300% beyond. It is never so
+  much that less than 1024x640 points would be left.
 - **By choice**: Settings > Appearance, `display scale 100|125|150|175|200|250|300`, or `display scale auto`. It is kept for each
   person with the other choices of the look; the sign-in screen has the size of who was last here, and after a start what suits the
   screen. `display scale` alone says how it is.
@@ -193,6 +196,28 @@ Nothing is enlarged afterwards: letters, round corners, shadows and lines are dr
 `gfx/tests/look.rs` compares a desktop with twice the pixels with the ordinary one, `gfx/tests/damage.rs` runs its random sessions at
 every scale and changes the scale while they run, and the `display` QEMU suite starts on a screen of 2560x1600. To look at a scene at
 another size: `SCALE=150 aurora-preview look`.
+
+## What a screen says about itself
+
+Every monitor and laptop panel carries a block of 128 bytes, its EDID, that tells its maker and name, how large its picture is, the
+pixels it is made for and how often it shows them. The kernel keeps one for each output (`kernel/src/monitor.rs`) and gets it from
+
+- the firmware, which has read it to set the screen up (`EFI_EDID_ACTIVE_PROTOCOL`, else `EFI_EDID_DISCOVERED_PROTOCOL`), before the
+  kernel leaves it;
+- the display driver, for each output and again when something is plugged in: it hands the bytes on and does not look at them
+  (`screen` op 11, eight at a time). The virtio-gpu driver asks its device (`GET_EDID`);
+- the registers of the simple display adapter that QEMU and Bochs have.
+
+`gfx/src/edid.rs` reads the block. It comes from outside, so its sum has to be right, and what cannot be is not believed: projectors
+and televisions like to give the shape of their picture (16 by 9, 160 by 90 mm) as its size, or none, and the "monitor" of a virtual
+machine is a window whose size nobody knows. The desktop is told the size in millimetres when it starts and when it changes
+(deskipc 30), and draws everything at the scale that suits it unless a person chose one. The pace of frames follows the refresh rate if
+the screen runs in the mode it is made for: a frame for every picture it shows up to 120 a second, for every second or third one of
+faster screens. `display` and Settings > About say what the screen is; the log has its size and rate, but not its name, and its serial
+number is not even read. Tested in `gfx/src/edid.rs` (every single wrong bit, and blocks full of noise), by the `acpi` fuzz target, and
+in the QEMU suite `screens`: a 13 inch panel through the adapter's registers and an 8 inch one through the driver, made with
+`scripts/qemu-patches/0007-edid-monitor.patch` (`SCREEN=… scripts/run.sh`). The way through the firmware is not tested by itself: the
+one that QEMU starts has no EDID to give. No real monitor has been tried.
 
 ## Selecting in the Terminal
 
@@ -297,7 +322,7 @@ The rules are in one pure module, `gfx/src/surfspec.rs`, which the kernel uses a
 - **Sequence and presentation timing.** Each accepted submission gets the next number, returned by the
   call. After each frame is presented, every program whose submissions are now on the screen gets
   `SURF_EV_PRESENTED`, with the latest number and the time. A program can pace itself to the display (frame
-  pacing is 60 Hz, see stage 6) instead of drawing frames nobody sees. A full mailbox loses only a notice: the
+  pacing follows the screen, see stage 6) instead of drawing frames nobody sees. A full mailbox loses only a notice: the
   next frame reports the latest number again.
 - **Resize.** The desktop gives the surface a new, cleared buffer and the window keeps its place at the new
   size. The old and new extents are damaged; nothing else is.
@@ -539,8 +564,8 @@ Next:
      before, less and less. Each frame is compared with the one before it, so no panel needs to know of it. Questions that
      give rights never fade and end whatever does, nothing fades when another person's screen comes or the screen
      is locked, and the pictures from before take 12 MiB at most (larger ones change at once). Host tests `gfx/tests/motion.rs`.
-   - **Frame pacing** (`video::pace`): the desktop's frames are presented at most once per refresh (60 Hz).
-     A frame asked for sooner waits for the next one, and the changes made meanwhile go out with it (the
+   - **Frame pacing** (`video::pace`): the desktop's frames are presented at most once per refresh: 60 a second, or what the monitor
+     says ("What a screen says about itself"). A frame asked for sooner waits for the next one, and the changes made meanwhile go out with it (the
      compositor keeps adding to the damage until it renders). The pointer and video pictures are not held
      back. `display` reports frames, requests that waited, frames that waited longer than two refreshes, and
      the slowest frame, plus how many ticks `desktopd` got and how many were not needed.
@@ -643,5 +668,5 @@ Next:
       and in `monitors` (`display 1 above`, the Terminal moving with the output and dragged across the top
       edge, and the restart restoring the placement above).
 
-   Not yet: per-output scale. **GPU acceleration**: see "GPU composition" below. The
-   refresh rate is fixed at 60 Hz and is not read from EDID.
+   Not yet: per-output scale; frames follow the primary output's refresh rate alone. **GPU acceleration**: see "GPU
+   composition" below.

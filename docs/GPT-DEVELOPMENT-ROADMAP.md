@@ -140,7 +140,8 @@ session boundaries, input, accessibility or fallback rendering.
   physical storage/power-cut tests and independent audit.
 - [ ] Keep powerd authoritative for OS-layer power policy. Feed graphics real
   telemetry and policy, not fabricated battery or thermal values.
-- [ ] Implement refresh/frame pacing, idle rendering, suspend/resume and
+- [ ] (Refresh rate and real size of a screen: read from its EDID, see GRAPHICS.md, "What a screen says about itself".)
+  Implement refresh/frame pacing, idle rendering, suspend/resume and
   power-aware effects using measured policy inputs. Preserve responsiveness
   and verify physical ACPI/thermal/battery/audio/RTC behaviour.
 

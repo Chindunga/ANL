@@ -438,6 +438,8 @@ pub struct Desktop {
     /// How many pixels make a point, and the primary output in pixels.
     scale: Scale,
     screen: (usize, usize),
+    /// How large its picture is in millimetres, if the screen says.
+    screen_mm: Option<(u16, u16)>,
     /// The extended outputs as they were set, in pixels.
     outs_px: Vec<Out>,
     /// How many pixels the pointer is from the corner of its point.
@@ -706,7 +708,7 @@ impl Desktop {
     /// For a screen of `pw` x `ph` pixels, `scale` of them to a point (none: what suits the screen).
     pub fn on_screen_of(pw: usize, ph: usize, scale: Option<Scale>, fonts: Fonts, p: &mut dyn Provider, boot_log: Vec<String>, clock: String) -> Self {
         let wish = scale;
-        let scale = scale.unwrap_or(Scale::for_screen(pw, ph)).fitting(pw, ph, &[]);
+        let scale = scale.unwrap_or(Scale::for_screen(pw, ph, None)).fitting(pw, ph, &[]);
         let (w, h) = (scale.points(pw), scale.points(ph));
         let wall = chrome::wallpaper(pw, ph, scale);
         let accent = chrome::accent_from(&wall);
@@ -714,7 +716,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], net_spring: icons::StatusSpring::new(0.0), net_since: 0, motion: motion::Motion::new(w, h), fades: Default::default(), redrawn: Vec::new(), w, h, scale, screen: (pw, ph), outs_px: Vec::new(), fine: (0, 0), fonts, comp: Compositor::of_pixels(pw, ph, scale), clients: Vec::new(), client_room: 48 << 20, surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, time_drag: false, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], net_spring: icons::StatusSpring::new(0.0), net_since: 0, motion: motion::Motion::new(w, h), fades: Default::default(), redrawn: Vec::new(), w, h, scale, screen: (pw, ph), screen_mm: None, outs_px: Vec::new(), fine: (0, 0), fonts, comp: Compositor::of_pixels(pw, ph, scale), clients: Vec::new(), client_room: 48 << 20, surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, time_drag: false, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, stale: None, read_at: 0, more: Vec::new(), from: None },
             notes: NotesState::default(),
@@ -1213,7 +1215,13 @@ impl Desktop {
     /// it with which each of them begins and ends where a point does.
     fn scale_for(&self, outs: &[Out]) -> Scale {
         let (pw, ph) = self.screen;
-        self.settings.look.scale.unwrap_or(Scale::for_screen(pw, ph)).fitting(pw, ph, &Self::edges(self.screen, outs))
+        self.settings.look.scale.unwrap_or(Scale::for_screen(pw, ph, self.screen_mm)).fitting(pw, ph, &Self::edges(self.screen, outs))
+    }
+    /// How large the picture of the primary output is, in millimetres (none: it does not say). The scale that suits it may be another one.
+    pub fn set_screen_size(&mut self, mm: Option<(u16, u16)>) -> Redraw {
+        if self.screen_mm == mm { return Redraw::None; }
+        self.screen_mm = mm;
+        self.scale_again()
     }
     /// The pixels where an output ends and another begins.
     fn edges((pw, ph): (usize, usize), outs: &[Out]) -> Vec<usize> {
@@ -1237,8 +1245,11 @@ impl Desktop {
     /// Another scale, in percent, or (none) the one that suits the screen. The windows keep their sizes in points, as far as the
     /// screen has room for them.
     pub fn set_scale(&mut self, percent: Option<u32>) -> Redraw {
-        let was = self.scale;
         self.settings.look.scale = percent.and_then(Scale::from_percent);
+        self.scale_again()
+    }
+    fn scale_again(&mut self) -> Redraw {
+        let was = self.scale;
         let outs = self.outs_px.clone();
         // (These outputs were placed before; in other points they still are.)
         let _ = self.set_outputs(&outs);

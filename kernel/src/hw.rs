@@ -63,6 +63,7 @@ pub fn after_firmware() -> Vec<String> {
 /// the block devices that may hold the root volume.
 pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String)) -> (Hw, Vec<Probe>) {
     let mut devs = pci::scan();
+    crate::monitor::from_adapter(&devs);
     // No device has access to memory until its driver starts (`Dev::enable`). `after_firmware` saw to that; one that has it
     // again was plugged in since, or something else in the machine still works with it.
     let (again, stuck) = stop_dma(&devs);

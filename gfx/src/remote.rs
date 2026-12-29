@@ -9,8 +9,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub enum Cmd {
-    /// Makes the desktop: screen size, the boot log for the Terminal, the clock text.
-    Init { w: u32, h: u32, boot_log: Vec<String>, clock: String },
+    /// Makes the desktop: screen size in pixels and (if the screen says) in millimetres, the boot log for the Terminal, the clock text.
+    Init { w: u32, h: u32, mm: Option<(u32, u32)>, boot_log: Vec<String>, clock: String },
     Event(Event),
     Tick(u64),
     Print(Vec<String>),
@@ -24,6 +24,8 @@ pub enum Cmd {
     FilesChanged,
     /// The machine goes off or starts again: programs end from now on, and that is not the person's doing.
     Leaving,
+    /// How large the primary output's picture is, in millimetres: another monitor, or its driver knows now.
+    ScreenSize(Option<(u32, u32)>),
     Lock(String),
     Resume { now_ms: u64, fresh: bool },
     Close(App),
@@ -226,7 +228,7 @@ impl Wire for Event {
 impl Wire for Cmd {
     fn put(&self, w: &mut W) {
         match self {
-            Cmd::Init { w: sw, h, boot_log, clock } => { w.u8(0); sw.put(w); h.put(w); boot_log.put(w); clock.put(w); }
+            Cmd::Init { w: sw, h, mm, boot_log, clock } => { w.u8(0); sw.put(w); h.put(w); mm.put(w); boot_log.put(w); clock.put(w); }
             Cmd::Event(e) => { w.u8(1); e.put(w); }
             Cmd::Tick(t) => { w.u8(2); t.put(w); }
             Cmd::Print(l) => { w.u8(3); l.put(w); }
@@ -269,6 +271,7 @@ impl Wire for Cmd {
             Cmd::FilesChanged => { w.u8(39); }
             Cmd::SurfaceDocument { id, path } => { w.u8(42); id.put(w); path.put(w); }
             Cmd::Leaving => { w.u8(43); }
+            Cmd::ScreenSize(mm) => { w.u8(45); mm.put(w); }
             Cmd::SurfaceAccess { id, text } => { w.u8(32); id.put(w); text.put(w); }
             Cmd::SurfaceMenus { id, text } => { w.u8(37); id.put(w); text.put(w); }
             Cmd::SurfacePrint { id, path } => { w.u8(38); id.put(w); path.put(w); }
@@ -278,7 +281,7 @@ impl Wire for Cmd {
     }
     fn get(r: &mut R) -> Option<Self> {
         Some(match r.u8()? {
-            0 => Cmd::Init { w: r.get()?, h: r.get()?, boot_log: r.get()?, clock: r.get()? },
+            0 => Cmd::Init { w: r.get()?, h: r.get()?, mm: r.get()?, boot_log: r.get()?, clock: r.get()? },
             1 => Cmd::Event(r.get()?), 2 => Cmd::Tick(r.get()?), 3 => Cmd::Print(r.get()?), 4 => Cmd::ShellEffects(r.get()?),
             5 => Cmd::SetClock(r.get()?), 6 => Cmd::Lock(r.get()?), 7 => Cmd::Resume { now_ms: r.get()?, fresh: r.get()? },
             8 => Cmd::Close(r.get()?), 9 => Cmd::EnsureOpen(r.get()?), 10 => Cmd::Carry { cursor: (r.get()?, r.get()?), zoom: r.get()?, chosen: r.get()? },
@@ -288,7 +291,7 @@ impl Wire for Cmd {
             16 => Cmd::SurfaceNew { id: r.get()?, w: r.get()?, h: r.get()?, title: r.get()?, prog: r.get()? },
             17 => Cmd::SurfaceCommit(r.get()?), 18 => Cmd::SurfaceGone(r.get()?),
             19 => Cmd::SurfaceResize { id: r.get()?, w: r.get()?, h: r.get()? },
-            44 => Cmd::SurfaceScale { id: r.get()?, percent: r.get()? },
+            44 => Cmd::SurfaceScale { id: r.get()?, percent: r.get()? }, 45 => Cmd::ScreenSize(r.get()?),
             20 => Cmd::SurfaceNotify { id: r.get()?, text: r.get()? },
             41 => Cmd::SurfaceNotifyAct { id: r.get()?, number: r.get()?, quiet: r.get()?, text: r.get()? },
             21 => Cmd::ClipSet { id: r.get()?, text: r.get()? },
@@ -391,6 +394,7 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
         Cmd::SurfaceTitle { id, title } => { let (a, r) = d.surface_title(id, &title); o.answer = a; r }
         Cmd::SurfaceDocument { id, path } => { o.answer = d.surface_document(id, &path); Redraw::None }
         Cmd::Leaving => { d.leaving(p); Redraw::None }
+        Cmd::ScreenSize(mm) => d.set_screen_size(millimetres(mm)),
         Cmd::OpenFile { id, path } => { let (a, r) = d.surface_open(id, &path, p); o.answer = a; r }
         Cmd::SurfacePrint { id, path } => { let (a, r) = d.surface_print(id, &path, p); o.answer = a; r }
         Cmd::AppCrashed { id, prog, why } => { d.app_crashed(id, &prog, &why); Redraw::Full }
@@ -439,13 +443,17 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
     o
 }
 
+fn millimetres(mm: Option<(u32, u32)>) -> Option<(u16, u16)> { mm.and_then(|(w, h)| Some((w.try_into().ok()?, h.try_into().ok()?))) }
+
 /// Makes the desktop for an `Init` command.
 pub fn make(cmd: &Cmd, fonts: Fonts, p: &mut dyn Provider) -> Option<Desktop> {
     match cmd {
-        Cmd::Init { w, h, boot_log, clock } => {
+        Cmd::Init { w, h, mm, boot_log, clock } => {
             let (w, h) = (*w as usize, *h as usize);
             // The size that suits the screen, until a person signs in who chose another.
-            Some(Desktop::on_screen_of(w, h, None, fonts, p, boot_log.clone(), clock.clone()))
+            let mut d = Desktop::on_screen_of(w, h, None, fonts, p, boot_log.clone(), clock.clone());
+            d.set_screen_size(millimetres(*mm));
+            Some(d)
         }
         _ => None,
     }
@@ -459,7 +467,7 @@ mod tests {
     #[test]
     fn commands_and_outcomes_survive_the_trip() {
         let cmds = vec![
-            Cmd::Init { w: 1280, h: 800, boot_log: vec!["[ ok ] boot".into()], clock: "Tue 10:00".into() },
+            Cmd::ScreenSize(Some((597, 336))), Cmd::ScreenSize(None), Cmd::Init { w: 1280, h: 800, mm: Some((303, 190)), boot_log: vec!["[ ok ] boot".into()], clock: "Tue 10:00".into() },
             Cmd::Event(Event::Key(Key::Char('é'))), Cmd::Event(Event::Key(Key::Zoom(-1))), Cmd::Event(Event::Held(Key::Volume(-1))), Cmd::Event(Event::Key(Key::Play)),
             Cmd::Machine(crate::provider::Machine { volume: Some((60, true)), battery: Some((9, false)), keys: intl::layout::Chosen::parse("he,us").unwrap(), caps: true }), Cmd::Machine(Default::default()), Cmd::Event(Event::Pointer { x: -3, y: 9 }),
             Cmd::Event(Event::Button(true)), Cmd::Event(Event::With { ctrl: true, shift: false }), Cmd::Event(Event::Menu), Cmd::Event(Event::Key(Key::ContextMenu)), Cmd::Event(Event::Key(Key::Shot(crate::desktop::Shot::Window))), Cmd::Event(Event::Key(Key::Desk(crate::desktop::desks::To::Nr(3)))), Cmd::Event(Event::Key(Key::Desk(crate::desktop::desks::To::TakeNext))), Cmd::Event(Event::Key(Key::Erase)), Cmd::Event(Event::Held(Key::Stroke(crate::keys::Stroke { mods: 12, key: b'E' }))), Cmd::Event(Event::Wheel(-2)), Cmd::Tick(5), Cmd::Print(vec!["a".into()]), Cmd::ShellEffects(vec![Effect::Lock]),

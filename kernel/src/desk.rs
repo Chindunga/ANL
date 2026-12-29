@@ -81,6 +81,11 @@ impl Desk {
 
     /// Displays that came, went or changed place: the desktop is laid out over them again.
     pub(crate) fn displays(&mut self, con: &mut Console, devd: Option<u32>, now_ms: u64) {
+        if crate::monitor::news() {
+            klog!("{}", crate::monitor::adopt(self.fb.w, self.fb.h));
+            self.screen.screen_size(con);
+            self.repaint();
+        }
         if !sync_displays(devd, now_ms, (self.fb.w, self.fb.h), self.fb.stride) { return; }
         self.screen.set_outputs(&video::desk_list(), con);
         (self.px, self.py) = video::pointer_onto_outputs(self.px, self.py, self.fb.w, self.fb.h);

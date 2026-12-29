@@ -180,12 +180,12 @@ pub(crate) fn display_call(set: Option<(u32, &str)>) -> Result<Vec<String>, Stri
             let (pw, ph) = x86_64::instructions::interrupts::without_interrupts(|| { let s = video::SCREEN.lock(); (s.w, s.h) });
             let x = video::exts();
             let d = udrv::DISPLAYS.lock();
-            let mut out = alloc::vec![format!("output 0  {}x{}  primary: menu bar, Dock and dialogs", pw, ph)];
+            let mut out = alloc::vec![format!("output 0  {}x{}  primary: menu bar, Dock and dialogs{}", pw, ph, crate::monitor::said(0))];
             for i in 1..16 {
                 if d.role[i] == 0 { continue; }
                 let (w, h) = d.size[i];
                 let at = match x.iter().find(|e| e.out as usize == i) { Some(e) if d.role[i] == 3 => format!(", {}x{} {} output {}{}", e.w, e.h, Side::from_u8(e.side).words(), e.of, Side::from_u8(e.side).along_words(e.along)), _ => String::new() };
-                out.push(format!("output {}  {}x{}  {}{}", i, w, h, names[d.role[i] as usize], at));
+                out.push(format!("output {}  {}x{}  {}{}{}", i, w, h, names[d.role[i] as usize], at, crate::monitor::said(i)));
             }
             Ok(out)
         }

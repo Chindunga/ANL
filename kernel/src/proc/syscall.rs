@@ -449,7 +449,7 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
                 SYS_CFG => crate::udrv::cfg(t.pid, f.rdi, f.rsi),
                 sysabi::SYS_DRV_PM => crate::udrv::pm_call(t.pid, f.rdi, f.rsi, f.rdx),
                 SYS_PIO => crate::udrv::pio(t.pid, f.rdi, f.rsi, f.rdx),
-                SYS_SCREEN => crate::udrv::screen(t.pid, f.rdi),
+                SYS_SCREEN => crate::udrv::screen(t.pid, f.rdi, f.rsi),
                 _ => if crate::udrv::dma_granted(t.pid) {
                     let va = f.rdi;
                     if va >= DMA_BASE && va < USER_BASE + 0x40_0000_0000 { t.sp(&s.spaces).and_then(|sp| sp.dma_address(va)).unwrap_or(0) } else { 0 }

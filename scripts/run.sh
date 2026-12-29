@@ -17,10 +17,12 @@ DEFAULT_BOOT=media
 [[ -z "$SUFFIX" ]] || DEFAULT_BOOT=esp
 if [[ "${BOOT:-$DEFAULT_BOOT}" == "media" ]]; then BOOT_ARGS=(-drive if=ide,index=0,format=raw,file="${BOOTIMG:-target/aurora-install${SUFFIX}.img}")
 else BOOT_ARGS=(-drive if=ide,index=0,format=raw,file="fat:rw:target/esp${SUFFIX}"); fi
-# Select a display powered by a staged user-mode driver rather than linear GOP.
+# Select a display powered by a staged user-mode driver rather than linear GOP. SCREEN says what its monitor says about itself
+# (properties of the device; edid_* are from scripts/qemu-patches/0007-edid-monitor.patch).
 VGA_ARGS=()
 case "${VGA:-std}" in
-  virtio) VGA_ARGS=(-vga none -device virtio-gpu-pci,max_outputs=${VGA_OUTPUTS:-1},id=gpu0) ;;
+  std) [[ -z "${SCREEN:-}" ]] || VGA_ARGS=(-vga none -device "VGA,$SCREEN") ;;
+  virtio) VGA_ARGS=(-vga none -device "virtio-gpu-pci,max_outputs=${VGA_OUTPUTS:-1},id=gpu0${SCREEN:+,$SCREEN}") ;;
   # virtio-gpu with 3D (virgl): the host renders with OpenGL (Mesa's software renderer where there is no GPU).
   virtio-gl) VGA_ARGS=(-vga none -device virtio-gpu-gl-pci,max_outputs=${VGA_OUTPUTS:-1},id=gpu0) ;;
   rv100) VGA_ARGS=(-vga none -device ati-vga,model=rv100,romfile=) ;;

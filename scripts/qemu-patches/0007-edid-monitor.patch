@@ -1,0 +1,135 @@
+What a real monitor says about itself (EDID): the maker, name, size and refresh rate of the first output's monitor can be set, for
+VGA, bochs-display and virtio-gpu, so that a guest's handling of them can be tested. Without these properties nothing changes.
+
+--- a/hw/display/edid-generate.c
++++ b/hw/display/edid-generate.c
+@@ -388,16 +388,17 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+     uint8_t *did = NULL;
+     uint32_t width_mm, height_mm;
+     uint32_t refresh_rate = info->refresh_rate ? info->refresh_rate : 75000;
++    const char *vendor = info->vendor, *name = info->name;
+     uint32_t dpi = 100; /* if no width_mm/height_mm */
+     uint32_t large_screen = 0;
+ 
+     /* =============== set defaults  =============== */
+ 
+-    if (!info->vendor || strlen(info->vendor) != 3) {
+-        info->vendor = "RHT";
++    if (!vendor || strlen(vendor) != 3) {
++        vendor = "RHT";
+     }
+-    if (!info->name) {
+-        info->name = "QEMU Monitor";
++    if (!name) {
++        name = "QEMU Monitor";
+     }
+     if (!info->prefx) {
+         info->prefx = 1280;
+@@ -446,9 +447,9 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+     edid[7] = 0x00;
+ 
+     /* manufacturer id, product code, serial number */
+-    uint16_t vendor_id = ((((info->vendor[0] - '@') & 0x1f) << 10) |
+-                          (((info->vendor[1] - '@') & 0x1f) <<  5) |
+-                          (((info->vendor[2] - '@') & 0x1f) <<  0));
++    uint16_t vendor_id = ((((vendor[0] - '@') & 0x1f) << 10) |
++                          (((vendor[1] - '@') & 0x1f) <<  5) |
++                          (((vendor[2] - '@') & 0x1f) <<  0));
+     uint16_t model_nr = 0x1234;
+     uint32_t serial_nr = info->serial ? atoi(info->serial) : 0;
+     stw_be_p(edid +  8, vendor_id);
+@@ -516,8 +517,8 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+     edid_desc_ranges(desc);
+     desc = edid_desc_next(edid, dta, desc);
+ 
+-    if (desc && info->name) {
+-        edid_desc_text(desc, 0xfc, info->name);
++    if (desc && name) {
++        edid_desc_text(desc, 0xfc, name);
+         desc = edid_desc_next(edid, dta, desc);
+     }
+ 
+--- a/hw/display/virtio-gpu-base.c
++++ b/hw/display/virtio-gpu-base.c
+@@ -67,6 +67,18 @@ virtio_gpu_base_generate_edid(VirtIOGPUBase *g, int scanout,
+         .refresh_rate = g->req_state[scanout].refresh_rate,
+     };
+ 
++    if (scanout == 0) {
++        info.vendor = g->conf.monitor.vendor;
++        info.name = g->conf.monitor.name;
++        if (g->conf.monitor.width_mm && g->conf.monitor.height_mm) {
++            info.width_mm = g->conf.monitor.width_mm;
++            info.height_mm = g->conf.monitor.height_mm;
++        }
++        if (g->conf.monitor.refresh_rate) {
++            info.refresh_rate = g->conf.monitor.refresh_rate;
++        }
++    }
++
+     for (output_idx = 0, node = g->conf.outputs;
+          output_idx <= scanout && node; output_idx++, node = node->next) {
+         if (output_idx == scanout && node->value->name) {
+--- a/include/hw/display/edid.h
++++ b/include/hw/display/edid.h
+@@ -4,8 +4,8 @@
+ #define EDID_NAME_MAX_LENGTH 12
+ 
+ typedef struct qemu_edid_info {
+-    const char *vendor; /* http://www.uefi.org/pnp_id_list */
+-    const char *name;
++    char       *vendor; /* http://www.uefi.org/pnp_id_list */
++    char       *name;
+     const char *serial;
+     uint16_t    width_mm;
+     uint16_t    height_mm;
+@@ -24,11 +24,19 @@ void qemu_edid_region_io(MemoryRegion *region, Object *owner,
+ 
+ uint32_t qemu_edid_dpi_to_mm(uint32_t dpi, uint32_t res);
+ 
++/* A real monitor's maker (three letters), name and size, for guests that look at them. */
++#define DEFINE_EDID_MONITOR(_state, _edid_info)                            \
++    DEFINE_PROP_STRING("edid_vendor", _state, _edid_info.vendor),          \
++    DEFINE_PROP_STRING("edid_name", _state, _edid_info.name),              \
++    DEFINE_PROP_UINT16("edid_width_mm", _state, _edid_info.width_mm, 0),   \
++    DEFINE_PROP_UINT16("edid_height_mm", _state, _edid_info.height_mm, 0)
++
+ #define DEFINE_EDID_PROPERTIES(_state, _edid_info)                         \
+     DEFINE_PROP_UINT32("xres", _state, _edid_info.prefx, 0),               \
+     DEFINE_PROP_UINT32("yres", _state, _edid_info.prefy, 0),               \
+     DEFINE_PROP_UINT32("xmax", _state, _edid_info.maxx, 0),                \
+     DEFINE_PROP_UINT32("ymax", _state, _edid_info.maxy, 0),                \
+-    DEFINE_PROP_UINT32("refresh_rate", _state, _edid_info.refresh_rate, 0)
++    DEFINE_PROP_UINT32("refresh_rate", _state, _edid_info.refresh_rate, 0), \
++    DEFINE_EDID_MONITOR(_state, _edid_info)
+ 
+ #endif /* EDID_H */
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -14,6 +14,7 @@
+ #ifndef HW_VIRTIO_GPU_H
+ #define HW_VIRTIO_GPU_H
+ 
++#include "hw/display/edid.h"
+ #include "qemu/queue.h"
+ #include "qemu/units.h"
+ #include "ui/qemu-pixman.h"
+@@ -144,6 +145,7 @@ struct virtio_gpu_base_conf {
+     uint32_t yres;
+     uint64_t hostmem;
+     VirtIOGPUOutputList *outputs;
++    qemu_edid_info monitor; /* on the first output */
+ };
+ 
+ struct virtio_gpu_ctrl_command {
+@@ -187,7 +189,9 @@ struct VirtIOGPUBaseClass {
+     DEFINE_PROP_BIT("edid", _state, _conf.flags, \
+                     VIRTIO_GPU_FLAG_EDID_ENABLED, true), \
+     DEFINE_PROP_UINT32("xres", _state, _conf.xres, 1280), \
+-    DEFINE_PROP_UINT32("yres", _state, _conf.yres, 800)
++    DEFINE_PROP_UINT32("yres", _state, _conf.yres, 800), \
++    DEFINE_PROP_UINT32("refresh_rate", _state, _conf.monitor.refresh_rate, 0), \
++    DEFINE_EDID_MONITOR(_state, _conf.monitor)
+ 
+ struct VirtIOGPU {
+     VirtIOGPUBase parent_obj;

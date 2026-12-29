@@ -16,6 +16,7 @@ mod programs;
 mod services;
 mod bootdrv;
 mod displays;
+mod monitor;
 mod host;
 mod console;
 mod calls;
@@ -239,6 +240,7 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     // 1. Framebuffer from the firmware's Graphics Output Protocol.
     let gop_handle = boot::get_handle_for_protocol::<GraphicsOutput>().ok();
     let fb = if let Some(handle) = gop_handle {
+        monitor::from_firmware(handle);
         let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(handle).expect("open GOP");
         // virtio-gpu (and other Blt-only adapters) give no framebuffer: the
         // desktop draws into RAM and a user-mode driver shows it. Prefer 1280x800.
@@ -489,6 +491,8 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
     // 5. Devices, then the root volume.
     let acpi = acpi.map(|mut a| { if RAM_ONLY { a.t.slp_typ_s3 = None; } a });
     let (mut hw, mut probes) = hw::bring_up(acpi, RAM_ONLY, &mut |l| klog!("{}", l));
+    // (Where a driver shows the screen, that will say.)
+    if monitor::news() || !fb.shadow { klog!("{}", monitor::adopt(fb.w, fb.h)); }
     let mut drivers = udrv::Drivers::new(media_topology);
     if !RAM_ONLY {
         let mut all = Vec::new();

@@ -90,3 +90,27 @@ fn there_is_only_so_much_memory_for_pictures() {
     assert_eq!(d.surface_scale(8, 0).unwrap().1, 150, "now there is room");
     assert!(d.surface_new(9, 100, 80, "More").is_none() && d.surface_new(9, 20, 20, "Small").is_some());
 }
+
+#[test]
+fn a_screen_that_says_how_large_it_is_gets_another_scale() {
+    let mut d = desk();
+    told(&mut d);
+    let was = d.wins.iter().find(|w| w.app == App::Files).map(|w| w.r).unwrap();
+    // 13 inches: smaller pixels than their number says. The program hears of it, and windows keep their size in points.
+    d.set_screen_size(Some((286, 179)));
+    assert_eq!((d.scale().percent(), d.w, d.h), (175, 1463, 915));
+    d.render();
+    assert_eq!(d.wins.iter().find(|w| w.app == App::Files).map(|w| (w.r.w, w.r.h)), Some((was.w, was.h)));
+    // 30 inches, where the pixels are as large as ever.
+    d.set_screen_size(Some((641, 401)));
+    assert_eq!(d.scale().percent(), 100);
+    // What a person chose stays, whatever is plugged in; and what suits the screen comes back with it.
+    d.set_scale(Some(200));
+    d.set_screen_size(Some((286, 179)));
+    assert_eq!(d.scale().percent(), 200);
+    d.set_scale(None);
+    assert_eq!(d.scale().percent(), 175);
+    // It says nothing any more: the number of its rows has to do.
+    d.set_screen_size(None);
+    assert_eq!(d.scale().percent(), 150);
+}

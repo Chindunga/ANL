@@ -229,16 +229,19 @@ pub struct Displays {
 }
 pub static DISPLAYS: crate::klock::Mutex<Displays> = crate::klock::Mutex::new(Displays { events: Vec::new(), answer: [0; 16], size: [(0, 0); 16], role: [0; 16], asked: [0; 16], at: [0; 16] });
 
-pub fn screen(pid: u32, op: u64) -> u64 {
+pub fn screen(pid: u32, op: u64, value: u64) -> u64 {
     if !GRANTS.lock().iter().any(|g| g.pid == pid && g.display) { return u64::MAX; }
     // Display hot plug: op 4 reports a change on an output (bits 8-15 output, bit 16 connected, 24-39 width,
     // 40-55 height); op 5 asks for the answer about one output (bits 8-15): 0 pending, 1 show (mirror), 2 leave
     // dark, 3 extend the desktop (show the screen buffer from x = bits 8-31 of the answer: the output's column
     // right of the primary output).
+    // Op 11: eight bytes of what the monitor on an output says about itself (bits 8-15 output, 16-23 which eight of its EDID).
     match op & 0xFF {
+        11 => return if crate::monitor::word((op >> 8 & 0xFF) as usize, (op >> 16 & 0xFF) as usize, value) { 0 } else { u64::MAX },
         4 => {
             let scanout = (op >> 8) as u8;
             if scanout >= 16 { return u64::MAX; }
+            if op >> 16 & 1 == 0 { crate::monitor::gone(scanout as usize); }
             let ev = DisplayEvent { scanout, connected: op >> 16 & 1 == 1, w: (op >> 24) as u16, h: (op >> 40) as u16 };
             let mut d = DISPLAYS.lock();
             d.answer[scanout as usize] = if ev.connected { 1 } else { 0 };

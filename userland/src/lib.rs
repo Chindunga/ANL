@@ -1368,6 +1368,10 @@ pub mod drv {
         let op = 4 | (output as u64 & 0xFF) << 8 | (connected as u64) << 16 | (w as u64 & 0xFFFF) << 24 | (h as u64 & 0xFFFF) << 40;
         syscall(SYS_SCREEN, op, 0);
     }
+    /// What the monitor on `output` says about itself: the first block of its EDID, eight bytes at a time, in order.
+    pub fn display_says(output: u32, block: &[u64; 16]) {
+        for (at, v) in block.iter().enumerate() { syscall(SYS_SCREEN, 11 | (output as u64 & 0xFF) << 8 | (at as u64) << 16, *v); }
+    }
     /// What a newly connected monitor shows, as devd chose (`display_answer`).
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum Show { Mirror, Dark, Extend(u32) }

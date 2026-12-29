@@ -130,7 +130,7 @@ impl Remote {
             proc::unlend();
         }
         if read_ctl(pid, r.ctl).is_none_or(|c| c.state != ipc::STATE_READY) { r.kill(); return Err(String::from("desktopd did not answer")); }
-        let o = r.cmd(Cmd::Init { w: w as u32, h: h as u32, boot_log, clock }, p).ok_or_else(|| String::from("desktopd did not make the desktop"))?;
+        let o = r.cmd(Cmd::Init { w: w as u32, h: h as u32, mm: millimetres(), boot_log, clock }, p).ok_or_else(|| String::from("desktopd did not make the desktop"))?;
         let _ = o;
         serial::write_line(&format!("[ ok ] desktop: window manager and apps in desktopd (pid {}, uid {}, console/memory/messages only)", pid, DESKTOP_UID));
         Ok(r)
@@ -356,6 +356,9 @@ impl Remote {
 #[derive(Clone, Copy)]
 pub struct Picture { pub pid: u32, pub addr: u64, pub w: usize, pub h: usize }
 
+/// How large the picture of the primary output is, as the desktop's commands say it.
+fn millimetres() -> Option<(u32, u32)> { crate::monitor::size().map(|(w, h)| (w as u32, h as u32)) }
+
 /// A desktop was started since this was last asked: it knows nothing yet of what the kernel says only when it changes.
 pub fn started_anew() -> bool { ANEW.swap(false, Ordering::Relaxed) }
 static ANEW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -372,6 +375,12 @@ impl Picture {
     }
 }
 
+fn in_kernel(w: usize, h: usize, fonts: Fonts, p: &mut dyn Provider, boot_log: Vec<String>, clock: String) -> Desktop {
+    let mut d = Desktop::on_screen_of(w, h, None, fonts, p, boot_log, clock);
+    d.set_screen_size(crate::monitor::size());
+    d
+}
+
 /// The desktop the event loop draws through.
 pub enum Screen { Local(Box<Desktop>), Remote(Remote, u32) }
 
@@ -383,7 +392,7 @@ impl Screen {
             Ok(r) => Screen::Remote(r, 0),
             Err(e) => {
                 serial::write_line(&format!("[warn] desktop: {}; the desktop runs in the kernel", e));
-                Screen::Local(Box::new(Desktop::on_screen_of(w, h, None, fonts(), p, boot_log, clock)))
+                Screen::Local(Box::new(in_kernel(w, h, fonts(), p, boot_log, clock)))
             }
         }
     }
@@ -407,8 +416,8 @@ impl Screen {
         let clock = String::new();
         ANEW.store(true, Ordering::Relaxed);
         let mut next = if n <= RESTARTS {
-            match Remote::start(w, h, p, Vec::new(), clock.clone()) { Ok(nr) => Screen::Remote(nr, n), Err(_) => Screen::Local(Box::new(Desktop::on_screen_of(w, h, None, fonts(), p, Vec::new(), clock))) }
-        } else { Screen::Local(Box::new(Desktop::on_screen_of(w, h, None, fonts(), p, Vec::new(), clock))) };
+            match Remote::start(w, h, p, Vec::new(), clock.clone()) { Ok(nr) => Screen::Remote(nr, n), Err(_) => Screen::Local(Box::new(in_kernel(w, h, fonts(), p, Vec::new(), clock))) }
+        } else { Screen::Local(Box::new(in_kernel(w, h, fonts(), p, Vec::new(), clock))) };
         next.carry(cursor, zoom, p);
         next.lock(aurora_gfx::desktop::FAILED, p);
         *self = next;
@@ -506,6 +515,10 @@ impl Screen {
             }
             _ => { self.go(Cmd::Outputs(list.to_vec()), p); }
         }
+    }
+    /// Another monitor on the primary output: everything may have another size on it.
+    pub fn screen_size(&mut self, p: &mut dyn Provider) {
+        match self { Screen::Local(d) => { d.set_screen_size(crate::monitor::size()); } _ => { self.go(Cmd::ScreenSize(millimetres()), p); } }
     }
     /// Pointer and magnifier from the desktop this one replaces, and the extended display it showed on.
     pub fn carry(&mut self, cursor: (i32, i32), (zoom, chosen): (u32, (bool, bool)), p: &mut dyn Provider) {

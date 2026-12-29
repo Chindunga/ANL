@@ -102,11 +102,14 @@ pub mod stats {
 /// keeps adding to the damage until it renders). The pointer and video pictures are not held back.
 pub mod pace {
     use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    /// One refresh, in microseconds (60 Hz).
-    pub static PERIOD_US: AtomicU64 = AtomicU64::new(16_667);
-    /// A frame may go this much early: the event loop wakes on the 10 ms timer, so waiting for the exact
-    /// moment would cost a whole timer step.
+    /// One refresh, in microseconds: 60 Hz unless the monitor says something else (`follow`).
+    pub static PERIOD_US: AtomicU64 = AtomicU64::new(PERIOD);
+    const PERIOD: u64 = 16_667;
+    /// A frame may go this much early (or a quarter of a refresh, if that is less): the event loop wakes on the 10 ms timer, so
+    /// waiting for the exact moment would cost a whole timer step.
     const SLACK_US: u64 = 4_000;
+    /// More frames than this in a second are not worth drawing; a faster monitor gets one for every second or third picture it shows.
+    const FASTEST_MHZ: u32 = 120_000;
     static LAST: AtomicU64 = AtomicU64::new(0);
     static HELD_SINCE: AtomicU64 = AtomicU64::new(0);
     /// Frames presented; requests that waited for the next refresh (and were merged into it); frames that
@@ -123,11 +126,16 @@ pub mod pace {
             r => crate::arch::cpu::rdtsc() / r,
         }
     }
+    /// The monitor shows so many pictures in a second, in thousandths (0: not known).
+    pub fn follow(mhz: u32) {
+        let each = if (10_000..=1_000_000).contains(&mhz) { mhz / mhz.div_ceil(FASTEST_MHZ) } else { 0 };
+        PERIOD_US.store(1_000_000_000u64.checked_div(each as u64).unwrap_or(PERIOD), Relaxed);
+    }
     /// May a frame be presented now? If not, the request is counted as held.
     pub fn due(now: u64) -> bool {
         // A clock that went back (the TSC rate became known after boot) never holds a frame.
-        let last = LAST.load(Relaxed);
-        let ok = now < last || now - last + SLACK_US >= PERIOD_US.load(Relaxed);
+        let (last, period) = (LAST.load(Relaxed), PERIOD_US.load(Relaxed));
+        let ok = now < last || now - last + SLACK_US.min(period / 4) >= period;
         if !ok {
             HELD.fetch_add(1, Relaxed);
             if HELD_SINCE.load(Relaxed) == 0 { HELD_SINCE.store(now.max(1), Relaxed); }
