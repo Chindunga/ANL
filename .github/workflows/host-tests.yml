@@ -41,6 +41,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Run host test suite
         run: cargo test --locked
+      - name: Virtio GPU queue protocol tests
+        run: |
+          rustc --edition=2021 --test userland/src/bin/virtio-gpu/queue.rs -o /tmp/aurora-gpu-queue-tests
+          /tmp/aurora-gpu-queue-tests
       # The apps built with the SDK alone: what they work out, tested here (Python's zipfile judges the archives).
       - name: Run the tests of the apps
         run: cargo test --locked --manifest-path apps/Cargo.toml

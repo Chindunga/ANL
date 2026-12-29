@@ -252,3 +252,10 @@ path = "fuzz_targets/pdf.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "spirv"
+path = "fuzz_targets/spirv.rs"
+test = false
+doc = false
+bench = false

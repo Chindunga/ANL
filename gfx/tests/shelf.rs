@@ -65,7 +65,7 @@ impl T {
     fn key(&mut self, k: Key) { self.ev(Event::Key(k)); }
     fn shelf(&self) -> Node { self.d.a11y_tree().children.into_iter().find(|n| n.role == Role::Toolbar).expect("the shelf") }
     /// What is on it, with a dot after what is open.
-    fn on(&self) -> String { self.shelf().children.iter().map(|n| format!("{}{}", n.name, if n.value == "running" { "." } else { "" })).collect::<Vec<_>>().join(", ") }
+    fn on(&self) -> String { self.shelf().children.iter().map(|n| format!("{}{}", n.name, if n.value.starts_with("running") { "." } else { "" })).collect::<Vec<_>>().join(", ") }
     fn to(&mut self, name: &str) {
         let r = self.shelf().children.into_iter().find(|n| n.name == name).unwrap_or_else(|| panic!("{name} is not on the shelf: {}", self.on())).bounds;
         self.ev(Event::Pointer { x: (r.x + r.w * 0.5) as i32, y: (r.y + r.h * 0.5) as i32 });
@@ -616,4 +616,30 @@ fn a_question_has_the_icon_of_who_asks() {
     t.p.apps.push(face("sketch", "Sketch", RED));
     t.window(8, "sketch", "Sketch");
     assert!(reds(&t) > 100);
+}
+
+
+#[test]
+fn grouped_windows_have_an_accessible_count_and_one_shelf_icon() {
+    let mut t = T::new();
+    for id in 20..26 { t.window(id, "paint", "same title"); }
+    t.window(26, "tunes", "same title");
+    let count = |t: &T| {
+        let nodes = t.shelf().children;
+        let mut paint = nodes.iter().filter(|n| n.name == "Paint");
+        let value = paint.next().expect("Paint").value.clone();
+        assert!(paint.next().is_none());
+        assert_eq!(nodes.iter().filter(|n| n.name == "Tunes").count(), 1);
+        value
+    };
+    assert_eq!(count(&t), "running: 6");
+    t.click("Paint");
+    t.key(Key::Place(aurora_gfx::desktop::Way::Down));
+    assert_eq!(count(&t), "running: 6");
+    for id in 20..25 { t.d.surface_gone(id); }
+    t.draw();
+    assert_eq!(count(&t), "running");
+    t.d.surface_gone(25);
+    t.draw();
+    assert!(!t.shelf().children.iter().any(|n| n.name == "Paint"));
 }

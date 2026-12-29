@@ -30,7 +30,7 @@ pub fn speaker(cv: &mut Canvas, cx: f32, cy: f32, s: f32, v: Volume, c: Color, a
     let a = if v.is_none() { a * 0.45 } else { a };
     // The box, and the cone that widens to the right.
     let x = cx - s * 0.52;
-    cv.fill_rrect(x, cy - s * 0.17, s * 0.24, s * 0.34, s * 0.06, c, a);
+    cv.fill_rrect(x, cy - s * 0.17, s * 0.24, s * 0.34, s * 0.09, c, a);
     let (x0, x1, h0, h1) = (x + s * 0.18, x + s * 0.46, s * 0.17, s * 0.42);
     let slope = (h1 - h0) / (x1 - x0);
     let flat = 1.0 / libm::sqrtf(1.0 + slope * slope);
@@ -45,12 +45,12 @@ pub fn speaker(cv: &mut Canvas, cx: f32, cy: f32, s: f32, v: Volume, c: Color, a
     let n = v.map_or(0, |v| v.0);
     // Parts of circles around where the sound comes out.
     let from = cx - s * 0.12;
-    for (r, lit) in [(s * 0.26, true), (s * 0.44, n > 33), (s * 0.62, n > 66)] {
+    for (r, lit) in [(s * 0.27, true), (s * 0.45, n > 33), (s * 0.62, n > 66)] {
         let e = r + 1.5;
         cv.shape((from, cy - e, from + e, cy + e),
             |px, py| {
                 let (dx, dy) = (px - from, libm::fabsf(py - cy));
-                (libm::fabsf(libm::sqrtf(dx * dx + dy * dy) - r) - s * 0.045).max(dy * 0.8 - dx * 0.8)
+                (libm::fabsf(libm::sqrtf(dx * dx + dy * dy) - r) - s * 0.055).max(dy * 0.8 - dx * 0.8)
             }, |_, _| c, if lit { a } else { a * 0.28 });
     }
 }

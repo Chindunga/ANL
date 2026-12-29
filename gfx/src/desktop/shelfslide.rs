@@ -33,7 +33,7 @@ pub(super) struct Slide {
 }
 
 /// How much of the way is done after the part `p` of the time: slower towards the end.
-fn eased(p: f32) -> f32 { let q = 1.0 - p.clamp(0.0, 1.0); 1.0 - q * q * q }
+fn eased(p: f32) -> f32 { crate::icons::settle_motion(p) }
 /// The size of an icon that comes: a little too large before it is right.
 fn grown(p: f32) -> f32 { let q = p.clamp(0.0, 1.0) - 1.0; 1.0 + 2.7 * q * q * q + 1.7 * q * q }
 

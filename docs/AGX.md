@@ -423,3 +423,88 @@ tests written/run, verification result, assumptions and remaining defects.
   floating point: alpha within 1.1 of 255, colours, weighted by what covers,
   within 2.6. The C descriptor's last field, which had to be 0, is `color` now;
   0 means the same as before.
+
+## GPT graphics and desktop integration — 2026-12-29
+
+Baseline: Claude commit `ae5f7922a59af8c2adf0d7f3cdcb851afe7036e8`
+(fast-forwarded into GPT, no history rewritten). Claude's [Host tests
+515](https://github.com/Chindunga/ANL/actions/runs/52567866047) and
+[installer build 221](https://github.com/Chindunga/ANL/actions/runs/52567866142)
+passed. [QEMU smoke 361](https://github.com/Chindunga/ANL/actions/runs/52570936186)
+had passed its image build, process, services, virgl GPU composition, Wi-Fi,
+EC and USB steps at inspection; the overall run was not finished.
+The independent backup jobs in both smoke runs failed before boot on missing
+`target/nvme-fat.img` (a clean RUN_BUILD=0 job does not run the script that
+creates that disk). The backup and picture suites now construct independent,
+fresh GPT/FAT32 test images via `make_nvme_fixture`.
+
+### Implemented and bounded
+
+- **Shader module ingestion:** `agx::spirv::Module` accepts aligned binaries
+  in either byte order, checks the SPIR-V 1.0–1.6 header, word-count framing,
+  ID-bound limits and entry-point names/interface IDs. At most 1 MiB of
+  code, 1,048,576 IDs, 128 entry points and 256 bytes per entry name.
+  It owns immutable normalized words. It is deliberately NOT a full
+  SPIR-V validator or execution environment. Unsupported execution models
+  are retained only for inspection; no Vulkan device or API is exposed.
+  A separate fuzz target exercises endian round trips and parser bounds.
+- **Rasterization:** native `PassEncoder::draw_triangle` adds solid,
+  single-sample triangle drawing for both Canvas and image targets. The
+  integer half-plane span rasterizer normalizes winding, uses pixel centres
+  and a top-left edge rule, clips to the pass, scissor and damage, and shares
+  encoded/linear-light solid pipeline blending. Coordinates are bounded and
+  degenerate geometry is a no-op. No vertex/fragment programs, depth,
+  clipping in homogeneous space, multisampling or GPU geometry path yet.
+- **GPU transport:** the existing ring-3 virtio-gpu virgl backend now requests
+  and verifies completion fences for 3D submits and transfers (also the 2D
+  upload feeding the 3D path). It checks used-ring advancement, descriptor
+  identity, response size and echoed fence before consuming replies. Invalid
+  or timed-out chains fail the driver instead of reusing in-flight DMA
+  memory; the kernel driver lifecycle handles recovery. Bounds protect the
+  one-page command stream. A QEMU assertion checks that actual completion
+  fences were verified. The driver probes at most 64 capset-info entries;
+  Venus, resource blobs and context-init are discovery only, not enabled.
+  Mirrored hotplug outputs select the composed resource when GPU composition
+  is active. Existing copy/blend boot self-tests and fallback stay in place.
+- **Desktop:** one dock item per known application package identity, with
+  one-to-four dots, then the exact number. Counts cover all live windows
+  including minimized windows and other desks; bare anonymous surfaces remain
+  separate because their titles are not safe app identities. Keyboard cycling,
+  per-window menu items, running/starting state and pinning remain available.
+  Screen-reader value includes the count when there are multiple windows.
+  Circular, name-coloured profile icons preserve the administrator badge.
+  Wi-Fi, battery, speaker, search and workspace marks use a compact original
+  rounded/filled visual language inspired by mobile status iconography.
+  Window entry and dock relocation share a finite critically damped settling
+  curve, with existing animation, reduced-motion and power gates intact.
+
+### Vulkan compatibility programme (acceptance gates)
+
+Full Vulkan support is an explicit goal, not the current feature level.
+Follow [the Vulkan specification](https://registry.khronos.org/vulkan/),
+[the SPIR-V specification](https://registry.khronos.org/SPIR-V/),
+[the Virtio GPU transport specification](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html),
+and [Mesa Venus requirements](https://docs.mesa3d.org/drivers/venus.html).
+No third-party code or graphics assets were imported for this checkpoint.
+Initial Vulkan target is core 1.3; then 1.4 and supported extensions, gated
+by the current version of the Khronos conformance suite, actual backend
+features, and platform-specific WSI support. Update the target after
+reviewing the current registry and toolchain, not by changing a version constant.
+
+| Stage | Deliverable | Exit evidence |
+| --- | --- | --- |
+| 1 | AGX command validation, resources, color, triangles, shader binary intake | Host tests, fuzzing, deterministic software reference |
+| 2 | Kernel-mediated GPU grants, device loss, bounded async queues, fenced transfers; virtio Venus blob/mapping and context transport | QEMU on a Venus-capable host, negative DMA tests, reset and completion tests |
+| 3 | Native Vulkan loader/ICD ABI and dispatch table; instance, physical devices, device, queues and capability enumeration | Khronos header/layout tests; no unsupported capability advertised |
+| 4 | Device memory, buffers, images, image views, samplers, descriptor sets, pipeline layouts, full SPIR-V validation/compilation | Allocation, lifetime, isolation and shader corpus tests |
+| 5 | Render/compute pipelines, command pools/buffers, indexed/instanced draw, depth/stencil, barriers, timestamps, semaphores/fences and timeline synchronization | Reference comparisons and Vulkan CTS on the implemented version |
+| 6 | Aurora WSI: surface/swapchain, images, acquire/present, resizing, multi-monitor, present timing and compositor integration | GPU screenshots, damage equivalence, resize and device-loss recovery |
+| 7 | Native hardware driver matrix (Intel/AMD first; other vendors only with supported drivers), power policy, performance and accessibility | Real hardware results and CTS; no QEMU host-software renderer counted as physical acceleration |
+| 8 | Vulkan 1.4 core and extensions supported by each backend | Version-specific CTS and documented extension coverage |
+
+Porting Venus or a Mesa backend requires a license/dependency review and an
+Aurora adaptation for memory sharing, device operations, threading and WSI.
+The existing virgl compositor cannot be relabelled as a Vulkan implementation.
+Keep software fallback stable, separate app GPU resources from privileged
+desktop resources, run shader validation in a bounded unprivileged service,
+and publish performance measurements before enabling more expensive effects.
