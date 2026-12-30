@@ -399,12 +399,13 @@ fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal)
 pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>], pal: &Pal, accent: Color) {
     let processes = s.view == View::Processes;
     let l = Layout::new(cv.w as f32, cv.h as f32, s.view.rows());
-    let tint = mix(accent, pal.surface2, if pal.dark { 0.72 } else { 0.78 });
+    let tint = mix(cv.chosen(accent, pal), pal.surface2, if pal.dark { 0.72 } else { 0.78 });
     cv.fill_rect(0, 0, cv.w as i32, cv.h as i32, pal.surface, 1.0);
     cv.fill_rect(0, 0, cv.w as i32, TITLE_H as i32, pal.surface2, 1.0);
-    cv.stroke_rrect(0.0, 0.0, l.w, l.h, WIN_R, 1.0, pal.hairline, 1.0);
+    cv.window_edge(pal.dark);
     icons::app(cv, AppIcon::TaskManager, 31.0, 23.0, 25.0);
-    f.draw(cv, Face::Semibold, T_TITLE, 51.0, 28.0, crate::theme::tr("Task Manager"), pal.ink, 1.0, 0.0);
+    cv.title_sign(31.0, 23.0, 25.0, pal.surface2);
+    f.draw(cv, Face::Semibold, T_TITLE, 51.0, 28.0, crate::theme::tr("Task Manager"), cv.title_ink(pal.ink, pal.ink3), 1.0, 0.0);
     crate::chrome::controls(cv, l.w - 8.0, 23.0, pal.dark);
     if l.graph { activity(cv, f, &l, s, pal); }
     for tab in View::ALL {

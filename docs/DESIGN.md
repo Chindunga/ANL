@@ -29,6 +29,10 @@ Aurora takes cues from three desktops and combines them into something of its ow
 
 - Pointer: an original rounded dart in deep ink with a soft white rim and a teal spine; the hot spot is the tip. Only the cursor rectangle is redrawn when it moves.
 - Windows: 14 px radius, a soft two-layer shadow, a focused window raised and its shelf dot lit. Drag by the header; controls use monochrome rounded backplates on the right (minimise, maximise, close), so they never compete with the accent colour.
+- The window that has the keyboard is the one with colour: its title bar has the app's hue, a dark title and buttons on plates, and what is chosen in it has the accent. In the
+  windows behind it the title bar is plain, title, sign and buttons are fainter (words still 4.5 to 1), what is chosen is a grey shade, and the Terminal's caret is only a frame. What a window is
+  about keeps its colours: folders, tags, graphs, the text of the Terminal. High contrast makes nothing fainter and gives the window in front an edge of three points instead.
+  (`Canvas::away` in `gfx/src/surface.rs`, test `front`, `aurora-preview front`.)
 - Terminal: dark glass header with a pill showing `user@aurora`, mono text with colour roles (accent for folders and your private items, green for success, rose for errors, dim for hints).
 - Notes: a path line, a sphere badge ("Private to alice", "Public", "System"), a hairline divider, then the text.
 - Resizing (0.4.0): the left, right and bottom edges have 6 px grips and the bottom corners 16 px grips; the header stays reserved for dragging. Windows keep a 380 x 260 minimum and stay inside the screen. The pointer does not change shape yet.

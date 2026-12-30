@@ -319,7 +319,8 @@ pub fn terminal(cv: &mut Canvas, f: &mut Fonts, t: &TermState, accent: Color) {
     let tw = f.measure(Face::Semibold, T_BODY, title, 0.0);
     cv.raised(14.0, 9.0, tw + 44.0, 28.0, 14.0, 0.07);
     icons::app(cv, icons::AppIcon::Terminal, 28.0, 23.0, 18.0);
-    f.draw(cv, Face::Semibold, T_BODY, 42.0, 27.5, title, ON_GLASS, 1.0, 0.0);
+    cv.title_sign(28.0, 23.0, 18.0, bar);
+    f.draw(cv, Face::Semibold, T_BODY, 42.0, 27.5, title, cv.title_ink(ON_GLASS, ON_GLASS_DIM), 1.0, 0.0);
     f.draw(cv, Face::Regular, T_SMALL, tw + 72.0, 27.0, "Aura Shell", ON_GLASS_DIM, 1.0, 0.0);
     controls(cv, w - 8.0, TITLE_H * 0.5, true);
     f.reading(|f| cv.upright(0.0, w, |cv, _| term_text(cv, f, t, accent)));
@@ -354,7 +355,9 @@ fn term_text(cv: &mut Canvas, f: &mut Fonts, t: &TermState, accent: Color) {
             }
             if k == row {
                 let cx = lx + col as f32 * v.adv + 1.0;
-                cv.fill_rect(cx as i32, (by - 12.0 * s) as i32, (8.0 * s) as i32, (15.0 * s) as i32, accent, 0.85);
+                // (Only a frame while what is typed goes to another window.)
+                let (x, y, w, h) = (cx as i32, (by - 12.0 * s) as i32, (8.0 * s) as i32, (15.0 * s) as i32);
+                if cv.away.is_some() { cv.stroke_rrect(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0, accent, 0.85); } else { cv.fill_rect(x, y, w, h, accent, 0.85); }
             }
             by += lh;
             continue;
@@ -873,6 +876,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
     cv.fill_rect(cx0 as i32, 0, 1, h as i32, pal.hairline, 1.0);
     cv.window_edge(pal.dark);
 
+    let chosen = cv.chosen(acc, pal);
     // Signed-in user chip.
     icons::avatar(cv, f, 30.0, 25.0, 13.0, user, admin);
     let k = f.apart();
@@ -899,8 +903,8 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         let rh = row.h - 2.0;
         let mid = ry + rh * 0.5;
         let sel = expand(&row.path, home) == s.path;
-        if sel { cv.fill_rrect(10.0, ry, RAIL_W - 20.0, rh, 10.0, acc, if pal.dark { 0.20 } else { 0.18 }); }
-        let ic = if sel { if pal.dark { mix(acc, WHITE, 0.2) } else { mix(acc, INK, 0.45) } } else { pal.ink2 };
+        if sel { cv.fill_rrect(10.0, ry, RAIL_W - 20.0, rh, 10.0, chosen, if pal.dark { 0.20 } else { 0.18 }); }
+        let ic = if sel { if pal.dark { mix(chosen, WHITE, 0.2) } else { mix(chosen, INK, 0.45) } } else { pal.ink2 };
         place_icon(cv, row.icon, 30.0, mid, 15.0, ic);
         let maxw = RAIL_W - 46.0 - 40.0;
         let name = f.fit(Face::Regular, T_BODY, &row.name, maxw, "...");
@@ -919,14 +923,14 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
     chevron(cv, cx0 + 59.0, hy, pal.ink3, true);
     let trail = trail(f, &s.path, home, &s.devices, trail_end(w, s.printable().is_some()));
     for (i, c) in trail.iter().enumerate() {
-        if i + 1 == trail.len() { f.draw(cv, Face::Semibold, T_TITLE, c.x.0, hy + 5.5, &c.text, pal.ink, 1.0, 0.0); }
+        if i + 1 == trail.len() { f.draw(cv, Face::Semibold, T_TITLE, c.x.0, hy + 5.5, &c.text, cv.title_ink(pal.ink, pal.ink3), 1.0, 0.0); }
         else {
             f.draw(cv, Face::Regular, T_BODY + 0.5, c.x.0, hy + 5.0, &c.text, pal.ink3, 1.0, 0.0);
             chevron(cv, c.x.1 + CRUMB_GAP * 0.5, hy + 0.5, pal.ink3, true);
         }
     }
     if s.printable().is_some() { crate::printsheet::draw_title_button(cv, f, w - filelist::view_room(w), pal); }
-    if let Some(both) = filelist::view_buttons(w) { draw_view_buttons(cv, both, s.view.how, acc, pal); }
+    if let Some(both) = filelist::view_buttons(w) { draw_view_buttons(cv, both, s.view.how, chosen, pal); }
     controls(cv, w - 8.0, hy, pal.dark);
     cv.fill_rect(cx0 as i32, TITLE_H as i32, (w - RAIL_W) as i32, 1, pal.hairline, 1.0);
 
@@ -967,8 +971,8 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
             if !pal.dark { cv.shadow(sl.x, sl.y + 2.0, sl.w, sl.h, 14.0, 6.0, BLACK, 0.06); }
             cv.card(sl.x, sl.y, sl.w, sl.h, 14.0, pal);
             if sel {
-                cv.fill_rrect(sl.x, sl.y, sl.w, sl.h, 14.0, acc, 0.12);
-                cv.stroke_rrect(sl.x, sl.y, sl.w, sl.h, 14.0, 1.6, acc, 0.9);
+                cv.fill_rrect(sl.x, sl.y, sl.w, sl.h, 14.0, chosen, 0.12);
+                cv.stroke_rrect(sl.x, sl.y, sl.w, sl.h, 14.0, 1.6, chosen, 0.9);
             } else {
                 cv.stroke_rrect(sl.x, sl.y, sl.w, sl.h, 14.0, 1.0, pal.hairline, 1.0);
             }
@@ -1006,7 +1010,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
             f.draw(cv, Face::Regular, T_SMALL, sl.x + 14.0, sl.y + sl.h - 18.0 + f.apart() * 0.4, &sub, pal.ink3, 1.0, 0.0);
         } else {
             let cy = sl.y + sl.h * 0.5;
-            if sel { cv.fill_rrect(sl.x, sl.y + 1.0, sl.w, sl.h - 2.0, 9.0, acc, if pal.dark { 0.22 } else { 0.14 }); }
+            if sel { cv.fill_rrect(sl.x, sl.y + 1.0, sl.w, sl.h - 2.0, 9.0, chosen, if pal.dark { 0.22 } else { 0.14 }); }
             else { cv.fill_rect(sl.x as i32, (sl.y + sl.h) as i32 - 1, sl.w as i32, 1, pal.hairline, 0.7); }
             let inside = s.sub.get(sl.item).copied().flatten();
             let what = filelist::kind(&it.name, it.folder, s.path == "/bin");
@@ -1089,7 +1093,8 @@ pub fn client(cv: &mut Canvas, f: &mut Fonts, sign: &icons::Sign, title: &str, p
     cv.fill_rrect(0.0, 0.0, cw, ch, WIN_R, pal.surface, 1.0);
     let hy = TITLE_H * 0.5;
     sign.draw(cv, f, 30.0, hy, 26.0);
-    f.draw(cv, Face::Semibold, T_TITLE, 52.0, hy + 5.5, title, pal.ink, 1.0, 0.0);
+    cv.title_sign(30.0, hy, 26.0, pal.surface);
+    f.draw(cv, Face::Semibold, T_TITLE, 52.0, hy + 5.5, title, cv.title_ink(pal.ink, pal.ink3), 1.0, 0.0);
     controls(cv, cw - 8.0, hy, pal.dark);
     let top = TITLE_H as usize;
     let s = cv.scale();
@@ -1132,8 +1137,9 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
     cv.window_edge(pal.dark);
     let hy = TITLE_H * 0.5;
     icons::app(cv, icons::AppIcon::Notes, 30.0, hy, 26.0);
+    cv.title_sign(30.0, hy, 26.0, pal.surface);
     let name = if s.path.is_empty() { String::from(crate::theme::tr("Notes")) } else { s.path.rsplit('/').next().unwrap_or("").to_string() };
-    f.draw(cv, Face::Semibold, T_TITLE, 52.0, hy + 5.5, &name, pal.ink, 1.0, 0.0);
+    f.draw(cv, Face::Semibold, T_TITLE, 52.0, hy + 5.5, &name, cv.title_ink(pal.ink, pal.ink3), 1.0, 0.0);
     if !s.path.is_empty() { crate::printsheet::draw_title_button(cv, f, w, pal); crate::printsheet::draw_edit_button(cv, f, w, pal); }
     controls(cv, w - 8.0, hy, pal.dark);
 
@@ -1208,7 +1214,9 @@ pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, 
     cv.window_edge(pal.dark);
     let hy = TITLE_H * 0.5;
     icons::app(cv, icons::AppIcon::Settings, 30.0, hy, 25.0);
-    f.draw(cv, Face::Semibold, T_TITLE, 51.0, hy + 5.5, crate::theme::tr("Settings"), pal.ink, 1.0, 0.0);
+    cv.title_sign(30.0, hy, 25.0, pal.surface2);
+    f.draw(cv, Face::Semibold, T_TITLE, 51.0, hy + 5.5, crate::theme::tr("Settings"), cv.title_ink(pal.ink, pal.ink3), 1.0, 0.0);
+    let acc = cv.chosen(acc, pal);
     controls(cv, w - 8.0, hy, pal.dark);
     crate::sysui::settings_tabs(cv, f, s.page, acc, pal);
     if s.page == 1 { crate::sysui::permissions(cv, f, &s.perms, admin, acc, pal); return; }
@@ -1300,8 +1308,9 @@ pub fn player(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Color) {
     cv.window_edge(true);
     let hy = TITLE_H * 0.5;
     icons::app(cv, icons::AppIcon::Player, 28.0, hy, 25.0);
+    cv.title_sign(28.0, hy, 25.0, bg);
     let title = if s.title.is_empty() { crate::theme::tr("Player") } else { s.title.as_str() };
-    f.draw(cv, Face::Semibold, T_TITLE, 50.0, hy + 5.5, title, ON_GLASS, 1.0, 0.0);
+    f.draw(cv, Face::Semibold, T_TITLE, 50.0, hy + 5.5, title, cv.title_ink(ON_GLASS, ON_GLASS_DIM), 1.0, 0.0);
     controls(cv, w - 8.0, hy, true);
 
     cv.upright(0.0, w, |cv, _| { player_picture(cv, f, s, acc); player_controls(cv, f, s, acc); });

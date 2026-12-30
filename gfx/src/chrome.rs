@@ -270,10 +270,11 @@ pub fn accent_from(wall: &Canvas) -> Color {
 // ---------------------------------------------------------------- controls
 
 /// Monochrome window controls on the right: minimise, maximise, close.
-/// Centres are at right-16, right-44, right-72.
+/// Centres are at right-16, right-44, right-72. Quiet in a window behind another.
 pub fn controls(cv: &mut Canvas, right: f32, cy: f32, dark: bool) {
-    let (fg, bg) = if cv.strong { (WHITE, WHITE) } else if dark { (ON_GLASS, WHITE) } else { (INK_2, INK) };
-    let disc = |cv: &mut Canvas, cx: f32, a: f32| if cv.strong { cv.stroke_circle(cx, cy, 10.0, 1.0, bg, a) } else { cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 10.5, bg, a) };
+    let quiet = cv.quiet().is_some();
+    let (fg, bg) = if cv.strong { (WHITE, WHITE) } else if dark { (if quiet { ON_GLASS_DIM } else { ON_GLASS }, WHITE) } else { (if quiet { INK_3 } else { INK_2 }, INK) };
+    let disc = |cv: &mut Canvas, cx: f32, a: f32| if quiet { cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 10.5, bg, 0.04) } else if cv.strong { cv.stroke_circle(cx, cy, 10.0, 1.0, bg, a) } else { cv.fill_rrect(cx - 10.5, cy - 10.5, 21.0, 21.0, 10.5, bg, a) };
     let mut cx = right - 16.0;
     // close
     disc(cv, cx, if dark { 0.18 } else { 0.12 });

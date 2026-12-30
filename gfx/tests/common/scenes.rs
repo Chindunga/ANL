@@ -107,7 +107,7 @@ pub fn control(o: &mut One, app: App, b: aurora_gfx::desktop::Rect) {
 }
 
 /// The windows of the system, page by page.
-pub const WINDOWS: [(&str, Scene); 9] = [
+pub const WINDOWS: [(&str, Scene); 10] = [
     ("a list", |o| {
         let w = o.d.wins.iter().find(|w| w.app == App::Files).unwrap().r.w;
         control(o, App::Files, aurora_gfx::filelist::view_buttons(w).unwrap()[1]);
@@ -140,4 +140,11 @@ pub const WINDOWS: [(&str, Scene); 9] = [
     }),
     ("the keys", |o| { o.d.handle(Event::Key(Key::ToggleFind), &mut o.p); }),
     ("player", |o| { o.d.ensure_open(App::Player, &mut o.p); }),
+    // Each of them has the keyboard once, and is behind another then.
+    ("windows behind windows", |o| {
+        o.d.open_file("/home/alice/letter.txt", &mut o.p);
+        o.draw();
+        for app in ALL_WINDOWS { o.d.ensure_open(app, &mut o.p); o.draw(); }
+    }),
 ];
+pub const ALL_WINDOWS: [App; 7] = [App::Settings, App::Software, App::TaskManager, App::Player, App::Terminal, App::Files, App::Notes];

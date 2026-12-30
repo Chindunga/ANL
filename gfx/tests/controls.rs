@@ -321,6 +321,9 @@ fn the_outline_is_where_the_keyboard_is() {
     let mut d = start(p);
     d.ensure_open(App::Settings, p);
     let look = |d: &mut Desktop| { d.render(); d.wins.iter().find(|w| w.app == App::Settings).and_then(|w| w.body()).expect("drawn").px.clone() };
+    d.ensure_open(App::Terminal, p);
+    let behind = look(&mut d);
+    d.ensure_open(App::Settings, p);
     let plain = look(&mut d);
     key(&mut d, p, Key::Tab);
     let n = on(&d);
@@ -335,7 +338,7 @@ fn the_outline_is_where_the_keyboard_is() {
     }
     // Behind another window, and with the pointer, there is none.
     d.ensure_open(App::Terminal, p);
-    assert!(look(&mut d) == plain, "it stays when another window has the keyboard");
+    assert!(look(&mut d) == behind, "it stays when another window has the keyboard");
     d.ensure_open(App::Settings, p);
     assert!(look(&mut d) == body);
     click(&mut d, p, r.x + r.w * 0.5, r.y + r.h - 12.0);

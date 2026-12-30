@@ -270,6 +270,7 @@ fn main() {
     if only == "list" { return list(&mut d, &mut s); }
     if only == "glance" { return glance(&mut d, &mut s); }
     if only == "cards" { return cards(&mut d, &mut s); }
+    if only == "front" { return front(&mut d, &mut s); }
     if only == "scroll" { std::process::exit(scroll(&mut d, &mut s)); }
     if only == "shelf" { return shelf(&mut d); }
     if only == "extend" { std::process::exit(extend(&mut d, &mut s)); }
@@ -767,6 +768,22 @@ fn list(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
 }
 
 /// Everything in a folder as cards, with small pictures.
+/// Every window of the system, behind another; then the same screen with another one in front.
+fn front(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
+    use aurora_gfx::App;
+    for (app, x, y) in [(App::Settings, 20.0, 44.0), (App::Software, 330.0, 100.0), (App::TaskManager, 420.0, 240.0), (App::Player, 40.0, 420.0), (App::Files, 480.0, 330.0)] {
+        d.ensure_open(app, s);
+        if let Some(w) = d.wins.iter_mut().find(|w| w.app == app) { (w.r.x, w.r.y) = (x, y); }
+        d.render();
+    }
+    d.ensure_open(App::Terminal, s);
+    d.render();
+    save(d.back(), "front");
+    d.ensure_open(App::Software, s);
+    d.render();
+    save(d.back(), "front-software");
+}
+
 fn cards(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     use aurora_gfx::{desktop::previews, App};
     for l in ["become alice 1111", "nest Trip", "nest Photos", "put Trip/plan.txt we leave on friday"] { s.exec(l); }

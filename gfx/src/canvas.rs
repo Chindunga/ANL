@@ -91,6 +91,8 @@ pub struct Canvas {
     pub no_shadows: bool,
     /// High contrast: nothing shines through, lines and words are drawn at full strength (see [`crate::surface`]).
     pub strong: bool,
+    /// This is a window behind another: its title bar is quiet, and what is chosen in it is a shade of this colour, which its words have.
+    pub away: Option<Color>,
 }
 
 impl Canvas {
@@ -104,7 +106,7 @@ impl Canvas {
     /// So many pixels large. (The last point may lie on its edge.)
     pub fn of_pixels(pw: usize, ph: usize, scale: Scale, c: Color) -> Self {
         let (w, h) = (scale.points(pw), scale.points(ph));
-        Self { w, h, pw, ph, scale, px: vec![c; pw * ph], clip: (0, 0, w, h), pclip: (0, 0, pw, ph), turned: 0, pturned: 0, flat: false, no_shadows: false, strong: false }
+        Self { w, h, pw, ph, scale, px: vec![c; pw * ph], clip: (0, 0, w, h), pclip: (0, 0, pw, ph), turned: 0, pturned: 0, flat: false, no_shadows: false, strong: false, away: None }
     }
     pub fn scale(&self) -> Scale { self.scale }
     /// A plain picture of another size, a point for every pixel, whose `px` the caller made fit.

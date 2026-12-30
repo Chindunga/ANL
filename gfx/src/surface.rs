@@ -57,10 +57,11 @@ impl Canvas {
         self.fill_rrect(x, y, w, h, r, pal.card, 1.0);
         if self.strong { self.stroke_rrect(x, y, w, h, r, 1.0, WHITE, 1.0); }
     }
-    /// The main button, or what is chosen: in `acc`, `deep` darker or as much as white needs to be read on it. Returns the
-    /// colour for what is written there.
+    /// The main button, or what is chosen: in `acc`, `deep` darker or as much as white needs to be read on it; a shade in a window behind
+    /// another. Returns the colour for what is written there.
     #[must_use]
     pub fn accented(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, acc: Color, deep: f32) -> Color {
+        if let Some(ink) = self.quiet() { self.fill_rrect(x, y, w, h, r, ink, 0.14); return ink; }
         let (c, ink) = if self.strong { (readable(acc, BLACK, LEAST), BLACK) } else { (readable(mix(acc, BLACK, deep), WHITE, FAIR), WHITE) };
         self.fill_rrect(x, y, w, h, r, c, 1.0);
         ink
@@ -72,6 +73,16 @@ impl Canvas {
         if on { return self.accented(x, y, w, h, r, acc, deep); }
         self.card(x, y, w, h, r, pal);
         quiet
+    }
+    /// What is drawn quietly, because the window is behind another, is a shade of this. (Not in high contrast, whose words are all as clear as they can be.)
+    pub fn quiet(&self) -> Option<Color> { self.away.filter(|_| !self.strong) }
+    /// The accent for what is chosen in a window: grey if that is behind another.
+    pub fn chosen(&self, acc: Color, pal: &Pal) -> Color { if self.quiet().is_some() { mix(pal.ink3, pal.surface, 0.25) } else { acc } }
+    /// The colour of a window's title.
+    pub fn title_ink(&self, ink: Color, quiet: Color) -> Color { if self.quiet().is_some() { quiet } else { ink } }
+    /// Fades a sign of size `s` in the title bar, whose colour is `ground`, if the window is behind another.
+    pub fn title_sign(&mut self, x: f32, y: f32, s: f32, ground: Color) {
+        if self.quiet().is_some() { self.fill_rrect(x - s * 0.5 - 1.0, y - s * 0.5 - 1.0, s + 2.0, s + 2.0, 0.0, ground, 0.45); }
     }
     /// A small sign that says something in its colour `c`, of which it has `a` behind the words. Returns the colour for these.
     #[must_use]
@@ -98,10 +109,10 @@ impl Canvas {
         self.fill_rrect(x, y, w, h, r, acc, lit);
         if self.strong { self.stroke_rrect(x, y, w, h, r, 1.0, acc, 1.0); }
     }
-    /// The frame of a window: its ground, and the edge that is drawn over what is in it.
+    /// The frame of a window: its ground, and the edge that is drawn over what is in it. In high contrast a thick one says which window is in front.
     pub fn window_edge(&mut self, dark: bool) {
         let (w, h) = (self.w as f32, self.h as f32);
-        self.stroke_rrect(0.0, 0.0, w, h, WIN_R, if self.strong { 1.5 } else { 1.0 }, if dark { WHITE } else { BLACK }, if dark { 0.08 } else { 0.10 });
+        self.stroke_rrect(0.0, 0.0, w, h, WIN_R, if !self.strong { 1.0 } else if self.away.is_some() { 1.5 } else { 3.0 }, if dark { WHITE } else { BLACK }, if dark { 0.08 } else { 0.10 });
     }
 }
 

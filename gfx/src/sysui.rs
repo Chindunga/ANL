@@ -586,7 +586,9 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
     cv.window_edge(pal.dark);
     let hy = TITLE_H * 0.5;
     icons::app(cv, AppIcon::Software, 30.0, hy, 25.0);
-    f.draw(cv, Face::Semibold, T_TITLE, 51.0, hy + 5.5, crate::theme::tr("Software"), pal.ink, 1.0, 0.0);
+    cv.title_sign(30.0, hy, 25.0, pal.surface2);
+    f.draw(cv, Face::Semibold, T_TITLE, 51.0, hy + 5.5, crate::theme::tr("Software"), cv.title_ink(pal.ink, pal.ink3), 1.0, 0.0);
+    let acc = cv.chosen(acc, pal);
     controls(cv, w - 8.0, hy, pal.dark);
     if let Some(d) = s.detail() { sheet(cv, f, s, d, admin, acc, pal); return; }
     let updates = s.updates();

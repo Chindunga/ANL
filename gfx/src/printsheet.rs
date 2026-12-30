@@ -299,7 +299,7 @@ pub fn edit_button(w: f32) -> Rect { let r = title_button(w); Rect::new(r.x - r.
 pub fn draw_edit_button(cv: &mut Canvas, f: &mut Fonts, w: f32, pal: &Pal) { title_bar_button(cv, f, edit_button(w), tr("Edit"), pal) }
 fn title_bar_button(cv: &mut Canvas, f: &mut Fonts, r: Rect, name: &str, pal: &Pal) {
     if cv.strong { cv.raised(r.x, r.y, r.w, r.h, 9.0, 0.07); } else { cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, pal.ink, 0.07); }
-    f.draw_in(cv, Face::Semibold, T_BODY, (r.x, r.w), r.y + 17.5, name, pal.ink2, 1.0);
+    f.draw_in(cv, Face::Semibold, T_BODY, (r.x, r.w), r.y + 17.5, name, cv.title_ink(pal.ink2, pal.ink3), 1.0);
 }
 
 #[cfg(test)]

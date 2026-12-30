@@ -450,6 +450,7 @@ needed. These now damage only what changes:
   (it used to recompose the whole screen before every drag);
 - minimising: where the window was, the window that gets the focus, the bar and the shelf;
 - opening a window: its place, the window that loses the focus, the bar and the shelf;
+- another window coming to the front: both windows, whose title bars look different there (`Desktop::settle_front`);
 - a minimised window's content changing: nothing until it shows (a body of a new size on screen still damages
   the whole screen, since what resized it may not have said where the window was);
 - opening, closing or choosing in Find: see Damage tracking above.

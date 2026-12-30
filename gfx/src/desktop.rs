@@ -230,6 +230,8 @@ pub struct Win {
     /// Only the content changed: before the next frame the body is drawn again and compared with what it was, and
     /// only the pixels that differ are damaged (`settle_bodies`).
     diff: bool,
+    /// It was drawn as the window in front.
+    front: bool,
     /// Counts redraws of the body (a lifted window's layer is painted again when it changes).
     gen: u32,
     /// Which of its controls the keyboard is on.
@@ -243,7 +245,7 @@ impl Win {
 
 impl Win {
     fn new(app: App, r: Rect) -> Self {
-        Self { app, r, placed: None, min: false, desk: 0, min_there: false, body: None, mask: Vec::new(), shadow: Vec::new(), shadow_key: (0, 0, false), dirty: true, diff: false, gen: 0, at: controls::At::default() }
+        Self { app, r, placed: None, min: false, desk: 0, min_there: false, body: None, mask: Vec::new(), shadow: Vec::new(), shadow_key: (0, 0, false), dirty: true, diff: false, front: false, gen: 0, at: controls::At::default() }
     }
 }
 
@@ -860,6 +862,17 @@ impl Desktop {
                 self.comp.recompose_later();
             }
             _ => self.mark(app),
+        }
+    }
+
+    /// The window that has the keyboard, by its place.
+    fn front(&self) -> Option<usize> { self.wins.iter().rposition(|w| !w.min) }
+    /// A window that came to the front, or went behind another one, looks different there.
+    fn settle_front(&mut self) {
+        let front = self.front();
+        for i in 0..self.wins.len() {
+            let w = &self.wins[i];
+            if !w.min && w.body.is_some() && w.front != (front == Some(i)) { self.mark_content(w.app); }
         }
     }
 
@@ -4814,6 +4827,9 @@ impl Desktop {
         if self.wins[i].app == App::Settings && self.settings.page == 2 { self.ensure_thumbs(); }
         let (turned, scale, strong) = (self.locale.rtl, self.scale, self.access.contrast);
         let pal = self.pal();
+        let front = self.front() == Some(i);
+        // (These two are dark in every look.)
+        let away = (!front).then_some(if matches!(self.wins[i].app, App::Terminal | App::Player) { ON_GLASS } else { pal.ink });
         let ring = self.ring.filter(|r| r.0 == self.wins[i].app).map(|r| r.1);
         if self.wins[i].app == App::TaskManager {
             let apps: Vec<_> = self.task_windows().into_iter().map(|a| (a, self.sign_of(a), self.window_title(a))).collect();
@@ -4832,7 +4848,7 @@ impl Desktop {
                 Some(task_manager::Preview { sign, name, pixels: if input_hidden { None } else { w.body.as_ref() }, away: if w.desk != here { Some(desks::NAMES[w.desk as usize]) } else if w.min { Some(tr("Minimized")) } else { None }, input_hidden })
             }).collect();
             let cv = win.body.as_mut().unwrap();
-            cv.strong = strong;
+            (cv.strong, cv.away, win.front) = (strong, away, front);
             cv.px.fill(0);
             cv.turned(if turned { bw } else { 0 }, |cv| task_manager::render(cv, fonts, tasks, &previews, &pal, *accent));
             if let Some(r) = ring { Self::focus_outline(cv, r, 10.0); }
@@ -4852,7 +4868,7 @@ impl Desktop {
         // From a clear canvas: the frame's anti-aliased edges are blended, and over the previous drawing they
         // would come out a little different each time (and the whole edge would count as changed).
         cv.px.fill(0);
-        cv.strong = strong;
+        (cv.strong, cv.away, win.front) = (strong, away, front);
         cv.turn(if turned { bw } else { 0 });
         match win.app {
             App::Terminal => apps::terminal(cv, fonts, term, *accent),
@@ -4868,7 +4884,7 @@ impl Desktop {
         }
         cv.turn(0);
         // A program's pixels are shown as it drew them.
-        if !matches!(win.app, App::Client(_)) { chrome::wash(cv, icons::hue(win.app.icon()), pal.dark); }
+        if !matches!(win.app, App::Client(_)) && cv.quiet().is_none() { chrome::wash(cv, icons::hue(win.app.icon()), pal.dark); }
         if let Some(r) = ring { Self::focus_outline(cv, r, 10.0); }
         win.dirty = false;
         win.gen = win.gen.wrapping_add(1);
@@ -5124,7 +5140,7 @@ impl Desktop {
         self.follow_keyboard();
         self.settle_ring();
         // The sign-in screen is drawn whole.
-        if self.locked.is_some() { self.comp.present_full(); } else { self.settle_bodies(); }
+        if self.locked.is_some() { self.comp.present_full(); } else { self.settle_front(); self.settle_bodies(); }
         self.settle_motion();
         self.settle_shelf();
         self.update_lift();
