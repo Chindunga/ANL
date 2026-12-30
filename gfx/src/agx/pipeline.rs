@@ -79,7 +79,9 @@ pub enum RunError {
 
 /// What is at a set and binding of a layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind { Uniform, Storage { write: bool }, Texture, Sampler, TextureAndSampler, Image }
+pub enum Kind { Uniform, Storage { write: bool }, Texture, Sampler, TextureAndSampler,
+    /// Of this format, if the shader says one: [`Format::Rgba8`] or [`Format::Rgba16F`].
+    Image(Option<Format>) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot {
     pub set: u32, pub binding: u32, pub kind: Kind,
@@ -94,7 +96,7 @@ impl From<&Binding> for Slot {
             Resource::Texture => (Kind::Texture, 0),
             Resource::Sampler => (Kind::Sampler, 0),
             Resource::TextureAndSampler => (Kind::TextureAndSampler, 0),
-            Resource::Image { .. } => (Kind::Image, 0),
+            Resource::Image { format, .. } => (Kind::Image(format), 0),
         };
         Self { set: b.set, binding: b.binding, kind, bytes }
     }
@@ -190,7 +192,7 @@ impl Group {
             let (Some(&(_, b)), None) = (of.next(), of.next()) else { return Err(no) };
             match (s.kind, b) {
                 (Kind::Uniform | Kind::Storage { .. }, Bound::Buffer { .. }) => { part(buffers, b, *s).ok_or(no)?; }
-                (Kind::Texture, Bound::Texture(..)) | (Kind::Sampler, Bound::Sampler(_)) | (Kind::TextureAndSampler, Bound::TextureAndSampler(..)) | (Kind::Image, Bound::Image(_)) => {}
+                (Kind::Texture, Bound::Texture(..)) | (Kind::Sampler, Bound::Sampler(_)) | (Kind::TextureAndSampler, Bound::TextureAndSampler(..)) | (Kind::Image(_), Bound::Image(_)) => {}
                 _ => return Err(no),
             }
             bound.push(b);
@@ -307,7 +309,7 @@ impl Samples { pub const fn count(self) -> usize { match self { Samples::One => 
 pub struct Drawing {
     pub buffers: Vec<VertexBuffer>, pub topology: Topology, pub cull: Cull, pub front: Front, pub depth: Option<Depth>, pub stencil: Option<Stencil>, pub blend: ColorBlend,
     /// [`ColorSpace::Srgb`]: the fragment shader gives light, which is mixed as light and encoded as the image has it.
-    /// `Encoded`: it gives the image's numbers.
+    /// `Encoded`: it gives the image's numbers. (In an image of floats that is the same.)
     pub space: ColorSpace,
     pub format: Format,
     /// The images of colours beside the first, for what the fragment shader gives at location 1, 2 and 3: the format of each, and how it gives
@@ -486,14 +488,14 @@ impl SoftwareQueue {
     /// All of it, or nothing at all.
     pub fn submit_shaded_pass(&mut self, pass: &Pass, images: &mut ImagePool, buffers: &mut BufferPool, target: ImageHandle, depth: Option<&mut DepthImage>) -> Result<u64, RunError> {
         let refused = |error| RunError::Submit { draw: 0, error };
-        let desc = images.attachment(target).map_err(SubmitError::ImageTarget).map_err(refused)?;
+        let desc = images.for_shaders(target).map_err(SubmitError::ImageTarget).map_err(refused)?;
         super::inside(pass.area, desc).map_err(refused)?;
         let mut formats = [None; MAX_TARGETS - 1];
         if depth.as_ref().is_some_and(|d| (d.width, d.height) != (desc.width, desc.height)) { return Err(RunError::Target { draw: 0 }); }
         if pass.others.len() >= MAX_TARGETS { return Err(RunError::Target { draw: 0 }); }
         for (n, o) in pass.others.iter().enumerate() {
             if o.image == target || pass.others[..n].iter().any(|p| p.image == o.image) { return Err(RunError::Aliased { draw: 0 }); }
-            let d = images.attachment(o.image).map_err(SubmitError::ImageTarget).map_err(refused)?;
+            let d = images.for_shaders(o.image).map_err(SubmitError::ImageTarget).map_err(refused)?;
             if (d.width, d.height) != (desc.width, desc.height) { return Err(RunError::Target { draw: 0 }); }
             formats[n] = Some(d.format);
         }
@@ -535,4 +537,4 @@ impl SoftwareQueue {
 }
 
 /// The state an image must be in to be bound so.
-fn state(kind: Kind) -> ImageState { if kind == Kind::Image { ImageState::Storage } else { ImageState::ShaderRead } }
+fn state(kind: Kind) -> ImageState { if matches!(kind, Kind::Image(_)) { ImageState::Storage } else { ImageState::ShaderRead } }

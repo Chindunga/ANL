@@ -677,6 +677,12 @@ says) and every invocation 2^22 of them.
   what it is cleared to, and with four samples its own mean. Blending, the area and the depth image are the same for all of them. An image that the shader has no colour
   for stays as it was, and a colour for a place that the pipeline does not have is an error when the pipeline is made (`Output`). On a device that needs
   `independentBlend`, which every known one has; without it, only pipelines that leave some image alone are refused as unsupported.
+- **Images of floats** (`Format::Rgba16F`, half floats, 8 bytes for each pixel) are for what comes before a picture: light brighter than white and the
+  finest shades of what is dark, added up without loss. Shaders draw on them, sample them and, where they say `rgba16f`, write them; nothing is cut off, not when
+  a pass clears, blends or takes the mean of four samples, and all three are in the numbers as they are: such an image holds light, `Srgb` or not. A last pass
+  draws from it on one of 8 bits. `agx::halves` turns numbers into halves, to the nearest one; Vulkan lets a device cut the rest off instead, so results
+  may differ by a thousandth of what they are, and what is beyond 65504 may be the largest number or infinite. An image that a shader writes has to be of the format it
+  says (`Binding` when the group is made). The older ways to draw (rectangles, surfaces, layers) and the screen take images of bytes only, and say `Format` else.
 - **Slopes** say how a value changes from one pixel to the next: a line can be as wide far away as it is near. The pixels of such a shader
   are drawn four at a time, two next to two from an even place on, as Vulkan has it; those of the four that are not drawn run for the others to
   compare with, and neither write to memory nor count. All slopes are the finest there are: from the pixel beside, and from the one above or below.
@@ -700,9 +706,9 @@ says) and every invocation 2^22 of them.
 
 ### How it is checked
 
-`scripts/test-agx-shaders.sh` runs 22 jobs, each with the shaders as `glslang` makes them and after `spirv-opt -O`, on the
+`scripts/test-agx-shaders.sh` runs 25 jobs, each with the shaders as `glslang` makes them and after `spirv-opt -O`, on the
 interpreter and on the machine's Vulkan 1.3 device through `tools/agx-vulkan/shade.cpp`, with the validation layers, and
-compares numbers, pixels, depths and marks. `--keep` writes what the device made to `gfx/shaders/expected`, which the host test
+compares numbers, pixels, light, depths and marks. `--keep` writes what the device made to `gfx/shaders/expected`, which the host test
 `shaders` compares with where there is no Vulkan. `--compile` makes the SPIR-V anew. With lavapipe (Mesa 25.2.8) all agree.
 
 lavapipe takes shortcuts when it chooses a texture's size. The script turns off those that can be (`GALLIVM_PERF`); its logarithm stays a rough one, up to a
@@ -724,7 +730,7 @@ and the fuzz target `spirv` change words of these shaders and run what still pas
 
 ### What is open here
 
-- Indirect draws, sizes of a texture that are drawn on, images of more than 8 bits for each colour. (Samples that one would read in a shader, or keep between passes.)
+- Indirect draws, sizes of a texture that are drawn on. (Samples that one would read in a shader, or keep between passes.)
 - Speed. The interpreter is for comparing and for small pictures; the desktop's own drawing does not go through it.
 
 ## A Vulkan device behind messages (Venus) · 2026-12-29

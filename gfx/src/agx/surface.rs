@@ -153,7 +153,7 @@ impl Frame<'_> {
         )?;
         let (_, bytes) = s.pool.color_attachment_mut(image)?;
         bytes.fill(0);
-        s.desc.color.settle(bytes);
+        s.desc.settle(bytes);
         let serial = s
             .queue
             .submit_image_pass(pass, &mut s.pool, image)
@@ -210,6 +210,28 @@ mod tests {
         assert!(s.front().is_none());
         assert_eq!(s.acquire().present(&pass(4, 0x112233)), Ok(4));
         assert_eq!(&s.front().unwrap().pixels[..4], &[51, 34, 17, 255]);
+    }
+    #[test]
+    fn what_only_draws_bytes_refuses_halves() {
+        let halves = ImageDesc::new(2, 1, Format::Rgba16F);
+        let mut s = Surface::new(halves, 2, 64).unwrap();
+        assert!(s.acquire().present(&pass(2, 0xabcdef)).is_err());
+        assert!(s.front().is_none());
+        // As what is drawn on, and as what is drawn from, beside one of bytes.
+        let mut pool = ImagePool::new(Capabilities::software(64), 64);
+        let (h, b) = (import_frame(&mut pool, halves, &[0x3C; 16]).unwrap(), import_frame(&mut pool, ImageDesc::new(2, 1, Format::Rgba8), &[9; 8]).unwrap());
+        assert_eq!(pool.used_bytes(), 24);
+        let mut q = SoftwareQueue::default();
+        let go = |pool: &mut ImagePool, i, after| { let before = pool.state(i).unwrap(); pool.barrier(i, ImageBarrier { before, after }).unwrap(); };
+        for (from, to) in [(h, b), (b, h)] {
+            go(&mut pool, to, ImageState::ColorAttachment);
+            assert_eq!(pool.pair(from, to), Err(resources::Error::Format));
+            assert_eq!(pool.texture(from).err(), (from == h).then_some(resources::Error::Format));
+            assert_eq!(q.submit_image_pass(&pass(2, 1), &mut pool, to).is_err(), to == h);
+            go(&mut pool, to, ImageState::ShaderRead);
+        }
+        go(&mut pool, h, ImageState::TransferSrc);
+        assert_eq!(pool.bytes(h).unwrap(), [0x3C; 16]);
     }
     #[test]
     fn import_is_exact_and_preserves_budget_on_error() {

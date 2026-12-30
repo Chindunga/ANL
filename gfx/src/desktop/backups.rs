@@ -211,7 +211,8 @@ impl Desktop {
             Some(match k { Key::Up => at.saturating_sub(1), Key::Down => (at + 1).min(last), Key::Home => 0, Key::End => last, _ => return None })
         };
         match (at, k) {
-            (NAME | AGAIN, Key::Char(c)) => { b.letter(at == AGAIN, c); }
+            // (What was wrong with the last one has been read.)
+            (NAME | AGAIN, Key::Char(c)) => { b.letter(at == AGAIN, c); b.msg.clear(); }
             (NAME | AGAIN, Key::Backspace) => { if at == AGAIN { b.again.pop(); } else { b.pass.pop(); } }
             (NAME | AGAIN, Key::Escape) if !b.pass.is_empty() || !b.again.is_empty() => { b.forget(); self.backups_focus(NAME); }
             // From the first to the second, and then it is done.

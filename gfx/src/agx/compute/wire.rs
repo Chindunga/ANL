@@ -30,7 +30,7 @@ impl In<'_> {
 fn place<T: PartialEq, const N: usize>(all: [T; N], v: T) -> u32 { all.iter().position(|a| *a == v).unwrap_or(0) as u32 }
 fn at<T: Copy, const N: usize>(all: [T; N], n: u32) -> Option<T> { all.get(n as usize).copied() }
 
-const FORMATS: [Format; 2] = [Format::Rgba8, Format::Bgra8];
+const FORMATS: [Format; 3] = [Format::Rgba8, Format::Bgra8, Format::Rgba16F];
 const SPACES: [ColorSpace; 2] = [ColorSpace::Encoded, ColorSpace::Srgb];
 const TOPOLOGIES: [Topology; 2] = [Topology::Triangles, Topology::Strip];
 const CULLS: [Cull; 3] = [Cull::None, Cull::Front, Cull::Back];

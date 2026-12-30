@@ -105,7 +105,7 @@ pub struct Group(Arc<Bound>);
 /// One of them. (See [`crate::agx::pipeline::Bound`].)
 #[derive(Clone, Copy)]
 pub enum Given<'a> { Buffer(&'a Buffer), Texture(&'a Image, ColorSpace), Sampler(Sampler), TextureAndSampler(&'a Image, ColorSpace, Sampler),
-    /// Of [`crate::agx::Format::Rgba8`] only.
+    /// (See [`crate::agx::compute::With::Image`].)
     Image(&'a Image) }
 
 pub struct Device<H: Host> {
@@ -371,7 +371,7 @@ impl<H: Host> Device<H> {
         for s in wants.slots() {
             layouts[s.set as usize].push((s.binding, match s.kind {
                 Kind::Uniform => Descriptor::Uniform, Kind::Storage { .. } => Descriptor::Storage, Kind::Texture => Descriptor::Texture, Kind::Sampler => Descriptor::Sampler,
-                Kind::TextureAndSampler => Descriptor::TextureAndSampler, Kind::Image => Descriptor::Image,
+                Kind::TextureAndSampler => Descriptor::TextureAndSampler, Kind::Image(_) => Descriptor::Image,
             }));
         }
         let of = |what: &[Descriptor]| layouts.iter().flatten().filter(|s| what.contains(&s.1)).count() as u32;
@@ -429,7 +429,7 @@ impl<H: Host> Device<H> {
                 (Kind::Sampler, Given::Sampler(x)) => (Descriptor::Sampler, seen(call::View(0), self.sampler(x)?, Arranged::Undefined)),
                 (Kind::Texture, Given::Texture(i, space)) if matches!(i.holds(), Holds::Color(_)) => { draw::need(&mut images, &i.0, Arranged::Read)?; (Descriptor::Texture, seen(i.view(space), call::Sampler(0), Arranged::Read)) }
                 (Kind::TextureAndSampler, Given::TextureAndSampler(i, space, x)) if matches!(i.holds(), Holds::Color(_)) => { draw::need(&mut images, &i.0, Arranged::Read)?; (Descriptor::TextureAndSampler, seen(i.view(space), self.sampler(x)?, Arranged::Read)) }
-                (Kind::Image, Given::Image(i)) if i.holds() == Holds::Color(crate::agx::Format::Rgba8) && i.levels() == 1 => {
+                (Kind::Image(_), Given::Image(i)) if i.holds().fits(slot.kind) && i.levels() == 1 => {
                     draw::need(&mut images, &i.0, Arranged::General)?;
                     stored.push((i.id(), true));
                     (Descriptor::Image, seen(i.view(ColorSpace::Encoded), call::Sampler(0), Arranged::General))

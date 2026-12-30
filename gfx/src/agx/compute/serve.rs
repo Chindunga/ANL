@@ -55,10 +55,15 @@ fn done<H: Host>(w: &mut Worker<H>, q: &Ask, more: &[u8], m: &mut impl Shared) -
             w.group(q.a, &with).map(id)
         }
         ipc::RUN => w.run(q.a, more, [q.b, q.c, q.d]).map(|()| (0, 0)),
-        ipc::IMAGE if q.d > 1 => w.texture(q.a, q.b, match q.c { ipc::RGBA => Format::Rgba8, ipc::BGRA => Format::Bgra8, _ => return Err(Error::Unknown) }, q.d).map(id),
-        ipc::IMAGE => w.image(q.a, q.b, match q.c { ipc::RGBA => Holds::Color(Format::Rgba8), ipc::BGRA => Holds::Color(Format::Bgra8), ipc::DEPTH => Holds::Depth, ipc::DEPTH_MARKS => Holds::DepthStencil, _ => return Err(Error::Unknown) }).map(id),
-        ipc::UPLOAD => { let (part, n) = part(q)?; let d = taken(m, n)?; w.upload_level(q.a, q.d, part, &d).map(|()| (0, 0)) }
-        ipc::DOWNLOAD => { let (part, n) = part(q)?; let mut d = alloc::vec![0; n as usize]; w.download_level(q.a, q.d, part, &mut d)?; m.give(&d); Ok((0, 0)) }
+        ipc::IMAGE => {
+            let holds = match q.c {
+                ipc::RGBA => Holds::Color(Format::Rgba8), ipc::BGRA => Holds::Color(Format::Bgra8), ipc::HALVES => Holds::Color(Format::Rgba16F),
+                ipc::DEPTH => Holds::Depth, ipc::DEPTH_MARKS => Holds::DepthStencil, _ => return Err(Error::Unknown),
+            };
+            match holds { Holds::Color(f) if q.d > 1 => w.texture(q.a, q.b, f, q.d), _ if q.d > 1 => Err(Error::Unknown), _ => w.image(q.a, q.b, holds) }.map(id)
+        }
+        ipc::UPLOAD => { let (part, n) = part(q, w.pixel(q.a)?)?; let d = taken(m, n)?; w.upload_level(q.a, q.d, part, &d).map(|()| (0, 0)) }
+        ipc::DOWNLOAD => { let (part, n) = part(q, w.pixel(q.a)?)?; let mut d = alloc::vec![0; n as usize]; w.download_level(q.a, q.d, part, &mut d)?; m.give(&d); Ok((0, 0)) }
         ipc::RENDER => {
             let (vertex, both) = (q.a as usize, q.a.checked_add(q.b).ok_or(Error::Range)?);
             let d = taken(m, both.checked_add(q.c).ok_or(Error::Range)?)?;
@@ -76,9 +81,9 @@ fn done<H: Host>(w: &mut Worker<H>, q: &Ask, more: &[u8], m: &mut impl Shared) -
         _ => Err(Error::Unknown),
     }
 }
-/// The part of an image a request is about, and its bytes: no more than the shared memory has.
-fn part(q: &Ask) -> Result<(Area, u32), Error> {
+/// The part of an image a request is about, and its bytes, `pixel` for each: no more than the shared memory has.
+fn part(q: &Ask, pixel: usize) -> Result<(Area, u32), Error> {
     let (x, y, w, h) = (q.b & 0xFFFF, q.b >> 16, q.c & 0xFFFF, q.c >> 16);
-    let n = (w * h).checked_mul(4).filter(|n| *n as usize <= ipc::DATA_BYTES).ok_or(Error::Range)?;
+    let n = (w * h).checked_mul(pixel as u32).filter(|n| *n as usize <= ipc::DATA_BYTES).ok_or(Error::Range)?;
     Ok((Area::new(x as usize, y as usize, w as usize, h as usize).map_err(|_| Error::Range)?, n))
 }

@@ -6,7 +6,7 @@ use core::ops::Range;
 /// Something for a binding, by the numbers of buffers and images.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum With { Buffer(u32), Texture(u32, ColorSpace), Sampler(Sampler), TextureAndSampler(u32, ColorSpace, Sampler),
-    /// Of [`Format::Rgba8`] only.
+    /// Of the format the shader says, [`Format::Rgba8`] or [`Format::Rgba16F`]; of one of the two if it says none.
     Image(u32) }
 
 /// One draw of a pass. (See [`pipeline::Draw`].)
@@ -33,6 +33,7 @@ pub(super) enum Image { There(device::Image), Here(Arc<Seen>) }
 impl Image {
     fn size(&self) -> (u32, u32) { match self { Image::There(i) => i.size(), Image::Here(i) => i.size } }
     fn levels(&self) -> u32 { match self { Image::There(i) => i.levels(), Image::Here(i) => i.levels } }
+    fn holds(&self) -> Holds { match self { Image::There(i) => i.holds(), Image::Here(i) => i.holds } }
 }
 /// Images that work needs, and the state they must be in.
 pub(super) type Needed = Vec<(Arc<Seen>, ImageState)>;
@@ -75,11 +76,11 @@ impl Processor {
         }
         Ok(())
     }
-    /// For each row of the area its bytes in the image, and in `n` bytes of pixels alone.
-    fn rows(width: u32, area: Area) -> impl Iterator<Item = (Range<usize>, Range<usize>)> {
+    /// For each row of the area its bytes in the image, and in the bytes of its pixels alone, `pixel` for each.
+    fn rows(width: u32, area: Area, pixel: usize) -> impl Iterator<Item = (Range<usize>, Range<usize>)> {
         let ((l, t, r, b), w) = (area.bounds(), width as usize);
-        let row = (r - l) * 4;
-        (t..b).enumerate().map(move |(k, y)| ((y * w + l) * 4..(y * w + l) * 4 + row, k * row..(k + 1) * row))
+        let row = (r - l) * pixel;
+        (t..b).enumerate().map(move |(k, y)| ((y * w + l) * pixel..(y * w + l) * pixel + row, k * row..(k + 1) * row))
     }
 }
 
@@ -108,11 +109,13 @@ impl<H: Host> Worker<H> {
         };
         self.keep(Thing::Image(i))
     }
+    /// Bytes of a pixel of an image, as they are put there and read.
+    pub fn pixel(&self, id: u32) -> Result<usize, Error> { Ok(self.an_image(id)?.holds().copied_bytes()) }
     fn part_of(&self, id: u32, level: u32, area: Area, n: usize) -> Result<Image, Error> {
         let i = self.an_image(id)?.clone();
         if level >= i.levels() { return Err(Error::Range); }
         let ((l, t, r, b), (w, h)) = (area.bounds(), level_size(i.size(), level));
-        if r > w as usize || b > h as usize || n != (r - l) * (b - t) * 4 { return Err(Error::Range); }
+        if r > w as usize || b > h as usize || n != (r - l) * (b - t) * i.holds().copied_bytes() { return Err(Error::Range); }
         Ok(i)
     }
     /// Pixels into a part of an image of colours, row after row.
@@ -124,7 +127,7 @@ impl<H: Host> Worker<H> {
             (Image::Here(i), Place::Processor(p)) => {
                 let Pixels::Color(h) = i.pixels else { return Err(Error::Unsupported) };
                 let to = p.images.level_mut(h, level).ok_or(Error::Unknown)?;
-                for (there, here) in Processor::rows(level_size(i.size, level).0, area) { to[there].copy_from_slice(&data[here]); }
+                for (there, here) in Processor::rows(level_size(i.size, level).0, area, i.holds.copied_bytes()) { to[there].copy_from_slice(&data[here]); }
                 Ok(())
             }
             _ => Err(Error::Unknown),
@@ -137,10 +140,10 @@ impl<H: Host> Worker<H> {
             (Image::There(i), Place::Device(d)) => Ok(d.download(&i, level, area, out)?),
             (Image::Here(i), Place::Processor(p)) => {
                 match i.pixels {
-                    Pixels::Color(h) => { let from = p.images.level(h, level).ok_or(Error::Unknown)?; for (there, here) in Processor::rows(level_size(i.size, level).0, area) { out[here].copy_from_slice(&from[there]); } }
+                    Pixels::Color(h) => { let from = p.images.level(h, level).ok_or(Error::Unknown)?; for (there, here) in Processor::rows(level_size(i.size, level).0, area, i.holds.copied_bytes()) { out[here].copy_from_slice(&from[there]); } }
                     Pixels::Depth(n) => {
                         let from = p.depths.get(&n).ok_or(Error::Unknown)?.values();
-                        for (there, here) in Processor::rows(i.size.0, area) { for (to, z) in out[here].chunks_exact_mut(4).zip(&from[there.start / 4..there.end / 4]) { to.copy_from_slice(&z.to_le_bytes()); } }
+                        for (there, here) in Processor::rows(i.size.0, area, 4) { for (to, z) in out[here].chunks_exact_mut(4).zip(&from[there.start / 4..there.end / 4]) { to.copy_from_slice(&z.to_le_bytes()); } }
                     }
                 }
                 Ok(())
@@ -193,7 +196,7 @@ impl<H: Host> Worker<H> {
             // An image as it is needed, and its handle.
             let mut seen = |id, state| -> Result<ImageHandle, Error> {
                 let Image::Here(i) = self.an_image(id)? else { return Err(Error::Unknown) };
-                let (Pixels::Color(h), true) = (i.pixels, state != ImageState::Storage || i.holds == Holds::Color(Format::Rgba8) && i.levels == 1) else { return Err(wrong) };
+                let (Pixels::Color(h), true) = (i.pixels, state != ImageState::Storage || i.levels == 1 && slot.is_some_and(|s| i.holds.fits(s.kind))) else { return Err(wrong) };
                 need(&mut images, i, state)?;
                 Ok(h)
             };
@@ -226,7 +229,8 @@ impl<H: Host> Worker<H> {
         // What a pass with more than one sample has of its own is memory of images as well, while it lasts.
         let samples = pass.draws.first().map_or(Samples::One, |d| match self.things.get(&d.pipeline) { Some(Thing::Pipeline(Pipeline::There(p))) => p.drawing().map_or(Samples::One, |d| d.samples), Some(Thing::Pipeline(Pipeline::Draws(p))) => p.drawing().samples, _ => Samples::One });
         if samples != Samples::One {
-            let ((w, h), pixel) = (target.size(), 4 + 4 * pass.others.len() as u64 + if pass.stencil != Load::Keep { 8 } else if pass.depth != Load::Keep { 4 } else { 0 });
+            let colors = pass.others.iter().map(|o| Ok(self.an_image(o.image)?.holds().pixel())).sum::<Result<u64, Error>>()?;
+            let ((w, h), pixel) = (target.size(), target.holds().pixel() + colors + if pass.stencil != Load::Keep { 8 } else if pass.depth != Load::Keep { 4 } else { 0 });
             if u64::from(w) * u64::from(h) * pixel * samples.count() as u64 > self.limits.images.saturating_sub(self.used_images()) { return Err(Error::Limit); }
         }
         match (target, depth) {

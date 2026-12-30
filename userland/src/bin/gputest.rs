@@ -12,7 +12,7 @@ use gfx::agx::compute::{self, wire, Limits, Nowhere, With, Worker};
 use gfx::agx::pipeline::*;
 use gfx::agx::render::{Area, ColorSpace, Filter};
 use gfx::agx::venus::device::{Holds, Use};
-use gfx::agx::{level_size, levels, Format};
+use gfx::agx::{halves, level_size, levels, Format};
 entry!(main);
 
 #[global_allocator]
@@ -219,13 +219,46 @@ fn several(g: &mut Gpu) -> Result<bool, Error> {
     Ok(good)
 }
 
+/// A picture of floats: added up beyond what a byte can say, it is all there; and on one of bytes it ends at white and at black.
+fn bright(g: &mut Gpu) -> Result<bool, Error> {
+    use aurora_userland::gpuipc::{HALVES, RGBA};
+    let data = corners();
+    let b = g.buffer(data.len() as u32, Kind::Vertex)?;
+    g.write(b, 0, &data)?;
+    let (light, seen) = (g.image(WIDE, HIGH, HALVES)?, g.image(WIDE, HIGH, RGBA)?);
+    let adds = g.render(PLAIN[0], PLAIN[1], &wire::drawing(&Drawing { blend: ColorBlend::Add, ..drawing(Format::Rgba16F) }))?;
+    let show = g.render(PLAIN[0], SHOW, &wire::drawing(&drawing(Format::Rgba8)))?;
+    let group = g.group_of(show, &wire::group(&looks(light.0)))?;
+    let [mut first, second] = picture([light.0, seen.0, 0, b.0, adds.0, adds.0, show.0, group.0]);
+    // (The first block covers the picture.)
+    for d in &mut first.draws { d.range = 0..6; }
+    let begin = [2.0, -5.0, 1.0e-4, 0.5];
+    (first.depth_image, first.depth, first.stencil, first.color) = (None, Load::Keep, Load::Keep, Load::Clear(begin));
+    for p in [&first, &second] { g.pass(&wire::pass(p))?; }
+    let color: [f32; 4] = core::array::from_fn(|i| f32::from_le_bytes(core::array::from_fn(|k| data[16 + 4 * i + k])));
+    let want: [f32; 4] = core::array::from_fn(|i| begin[i] + 2.0 * color[i]);
+    let (mut all, mut shown) = (alloc::vec![0; (WIDE * HIGH * 8) as usize], alloc::vec![0; (WIDE * HIGH * 4) as usize]);
+    g.download(light, (0, 0), (WIDE, HIGH), &mut all)?;
+    g.download(seen, (0, 0), (WIDE, HIGH), &mut shown)?;
+    let mut good = all.as_chunks::<8>().0.iter().all(|p| halves::numbers(p).iter().zip(&want).all(|(a, b)| (a - b).abs() <= 0.004 * b.abs()));
+    good &= shown.chunks_exact(4).all(|p| p[0] == 255 && p[1] == 0 && p[2].abs_diff((want[2].min(1.0) * 255.0) as u8) <= 2 && p[3] == 255);
+    // Each kind of image has its own pipelines.
+    first.target = seen.0;
+    good &= g.pass(&wire::pass(&first)) == Err(Error::Wrong);
+    for p in [adds, show] { g.drop_pipeline(p)?; }
+    for i in [light, seen] { g.drop_image(i)?; }
+    g.drop_buffer(b)?;
+    g.drop_group(group)?;
+    Ok(good)
+}
+
 /// A texture of noise in seven sizes: seen from nearer and further away the right one is there, pixel for pixel.
 fn sizes(g: &mut Gpu) -> Result<bool, Error> {
     use aurora_userland::gpuipc::RGBA;
     const TEXTURE: (u32, u32) = (64, 32);
     let mut seed = 77;
     let first: Vec<u8> = (0..TEXTURE.0 * TEXTURE.1).flat_map(|_| noise(&mut seed).to_le_bytes()).collect();
-    let mut all = levels::all_smaller(TEXTURE, &first, ColorSpace::Srgb);
+    let mut all = levels::all_smaller(TEXTURE, Format::Rgba8, &first, ColorSpace::Srgb);
     all.insert(0, first);
     let t = g.texture(TEXTURE.0, TEXTURE.1, RGBA, all.len() as u32)?;
     for (n, data) in all.iter().enumerate() { g.upload_level(t, n as u32, level_size(TEXTURE, n as u32), data)?; }
@@ -415,6 +448,7 @@ fn main() -> i32 {
     each("a shader leaves what the interpreter makes of it", computes(&mut g));
     each("it draws what the interpreter draws", draws(&mut g));
     each("two pictures come of one pass", several(&mut g));
+    each("light brighter than white is kept", bright(&mut g));
     each("a texture is seen in the size that fits", sizes(&mut g));
     each("large buffers go there and come back", carries(&mut g));
     each("what is not there or does not fit is refused", refuses(&mut g));

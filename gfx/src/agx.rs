@@ -7,6 +7,7 @@
 pub mod buffers;
 pub mod colors;
 pub mod compute;
+pub mod halves;
 pub mod levels;
 pub mod pipeline;
 pub mod scene;
@@ -30,15 +31,32 @@ impl ApiVersion {
 }
 pub const API_VERSION: ApiVersion = ApiVersion(2 << 12);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format { Rgba8, Bgra8 }
+pub enum Format { Rgba8, Bgra8,
+    /// Four floats of 16 bits ([`halves`]), red first. Its numbers are light as it is, brighter than white or less than none, too; what
+    /// is drawn there is not cut off at 0 and 1. Only shaders draw on it and read from it ([`pipeline`]): it is for what comes before a
+    /// picture, not for one that is shown.
+    Rgba16F }
+impl Format {
+    /// Those of a pixel.
+    pub const fn bytes(self) -> usize { if matches!(self, Format::Rgba16F) { 8 } else { 4 } }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error { InvalidExtent, Overflow, BudgetExceeded }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageDesc { pub width: u32, pub height: u32, pub format: Format, pub color: colors::ColorInfo }
 impl ImageDesc {
-    /// An image in sRGB with straight alpha; [`Self::with`] says it is another kind.
-    pub const fn new(width: u32, height: u32, format: Format) -> Self { Self { width, height, format, color: colors::ColorInfo::SRGB } }
+    /// An image in sRGB with straight alpha; [`Self::with`] says it is another kind. One of floats is linear, whatever is said.
+    pub const fn new(width: u32, height: u32, format: Format) -> Self {
+        Self { width, height, format, color: if matches!(format, Format::Rgba16F) { colors::ColorInfo::LINEAR } else { colors::ColorInfo::SRGB } }
+    }
     pub const fn with(self, color: colors::ColorInfo) -> Self { Self { color, ..self } }
+    /// Whether shaders that work with light in `space` see and leave something else than the image's numbers.
+    pub(crate) fn curved(self, space: ColorSpace) -> bool { space == ColorSpace::Srgb && self.color.encoding == colors::Encoding::Srgb && self.format != Format::Rgba16F }
+    /// Makes bytes from outside, whole pixels, those of such an image.
+    pub(crate) fn settle(self, pixels: &mut [u8]) {
+        if self.format != Format::Rgba16F { return self.color.settle(pixels); }
+        if self.color.alpha == colors::Alpha::Opaque { for p in pixels.as_chunks_mut::<8>().0 { [p[6], p[7]] = halves::to_half(1.0).to_le_bytes(); } }
+    }
     /// The same image at half the size, so many times: a pixel in each direction at least.
     pub const fn level(self, n: u32) -> Self {
         let (width, height) = level_size((self.width, self.height), n);
@@ -49,7 +67,7 @@ impl ImageDesc {
     pub fn checked_bytes(self, budget: usize) -> Result<usize, Error> {
         if self.width == 0 || self.height == 0 { return Err(Error::InvalidExtent); }
         let bytes = (self.width as usize).checked_mul(self.height as usize)
-            .and_then(|n| n.checked_mul(4)).ok_or(Error::Overflow)?;
+            .and_then(|n| n.checked_mul(self.format.bytes())).ok_or(Error::Overflow)?;
         if bytes > budget { return Err(Error::BudgetExceeded); }
         Ok(bytes)
     }
@@ -1410,7 +1428,9 @@ pub mod resources {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct ImageHandle { pool: u64, slot: usize, generation: u64 }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Error { Descriptor(DescriptorError), Budget, Limit, Allocation, InvalidHandle, AliasedImages, Range, State(state::Error) }
+    pub enum Error { Descriptor(DescriptorError), Budget, Limit, Allocation, InvalidHandle, AliasedImages, Range, State(state::Error),
+        /// An image of floats where only shaders can use one, or of another format than a shader says.
+        Format }
     struct Image { desc: ImageDesc, bytes: Vec<u8>, state: ImageState,
         /// The smaller ones that go with it, each half as large as the one before.
         smaller: Vec<Vec<u8>> }
@@ -1429,6 +1449,8 @@ pub mod resources {
         used: usize,
         slots: Vec<Slot>,
     }
+    /// What is drawn without shaders is for images of 8 bits.
+    fn of_bytes(d: ImageDesc) -> Result<ImageDesc, Error> { if d.format.bytes() == 4 { Ok(d) } else { Err(Error::Format) } }
     pub const MAX_IMAGES: usize = 4096;
     static NEXT_POOL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
     /// A number no other pool, of images or buffers, has; 0 when there are none left (such a pool makes nothing).
@@ -1462,10 +1484,10 @@ pub mod resources {
                 }
             };
             let clear = |d: ImageDesc| {
-                let (n, mut bytes) = (d.width as usize * d.height as usize * 4, Vec::new());
+                let (n, mut bytes) = (d.width as usize * d.height as usize * d.format.bytes(), Vec::new());
                 bytes.try_reserve_exact(n).map_err(|_| Error::Allocation)?;
                 bytes.resize(n, 0);
-                d.color.settle(&mut bytes);
+                d.settle(&mut bytes);
                 Ok(bytes)
             };
             let (bytes, mut smaller) = (clear(desc)?, Vec::new());
@@ -1495,14 +1517,18 @@ pub mod resources {
             slot.image.as_mut().ok_or(Error::InvalidHandle)
         }
         /// An image to draw on.
-        pub(super) fn attachment(&self, h: ImageHandle) -> Result<ImageDesc, Error> { self.in_state(h, ImageState::ColorAttachment) }
+        pub(super) fn attachment(&self, h: ImageHandle) -> Result<ImageDesc, Error> { self.for_shaders(h).and_then(of_bytes) }
+        /// The same for shaders, which draw on those of floats, too.
+        pub(super) fn for_shaders(&self, h: ImageHandle) -> Result<ImageDesc, Error> { self.in_state(h, ImageState::ColorAttachment) }
         pub(super) fn in_state(&self, h: ImageHandle, state: ImageState) -> Result<ImageDesc, Error> {
             let image = self.image(h)?;
             if image.state != state { return Err(Error::State(state::Error::StateMismatch)); }
             Ok(image.desc)
         }
         /// An image to read from.
-        pub(super) fn texture(&self, h: ImageHandle) -> Result<(ImageDesc, &[u8]), Error> {
+        pub(super) fn texture(&self, h: ImageHandle) -> Result<(ImageDesc, &[u8]), Error> { let t = self.shader_texture(h)?; of_bytes(t.0)?; Ok(t) }
+        /// The same for shaders, which read those of floats, too.
+        pub(super) fn shader_texture(&self, h: ImageHandle) -> Result<(ImageDesc, &[u8]), Error> {
             self.in_state(h, ImageState::ShaderRead)?;
             let image = self.image(h)?;
             Ok((image.desc, &image.bytes))
@@ -1526,7 +1552,7 @@ pub mod resources {
             let states = (self.image(source)?.state, self.image(target)?.state);
             if source.slot == target.slot { return Err(Error::AliasedImages); }
             if states != (ImageState::ShaderRead, ImageState::ColorAttachment) { return Err(Error::State(state::Error::StateMismatch)); }
-            Ok((self.image(source)?.desc, self.image(target)?.desc))
+            Ok((of_bytes(self.image(source)?.desc)?, of_bytes(self.image(target)?.desc)?))
         }
         /// The state of every image, by its slot, and back to those: for a trial of barriers. No image may be made or ended between.
         pub(super) fn states(&self) -> Result<Vec<ImageState>, Error> {
@@ -1579,7 +1605,7 @@ pub mod resources {
             if image.state != ImageState::TransferSrc { return Err(Error::State(state::Error::StateMismatch)); }
             Ok(&image.bytes)
         }
-        /// Raw bytes in the declared RGBA8 or BGRA8 order. Transfers are
+        /// Raw bytes in the order of the declared format. Transfers are
         /// pixel-aligned and tightly packed; no implicit format conversion.
         pub fn upload(&mut self, h: ImageHandle, offset: usize, data: &[u8]) -> Result<(), Error> {
             if h.pool != self.id { return Err(Error::InvalidHandle); }
@@ -1587,27 +1613,29 @@ pub mod resources {
             if slot.generation != h.generation { return Err(Error::InvalidHandle); }
             let image = slot.image.as_mut().ok_or(Error::InvalidHandle)?;
             if image.state != ImageState::TransferDst { return Err(Error::State(state::Error::StateMismatch)); }
-            if offset % 4 != 0 || data.len() % 4 != 0 { return Err(Error::Range); }
+            let pixel = image.desc.format.bytes();
+            if offset % pixel != 0 || data.len() % pixel != 0 { return Err(Error::Range); }
             let end = offset.checked_add(data.len()).ok_or(Error::Range)?;
             let dst = image.bytes.get_mut(offset..end).ok_or(Error::Range)?;
             dst.copy_from_slice(data);
-            image.desc.color.settle(dst);
+            image.desc.settle(dst);
             Ok(())
         }
         /// The pixels of one of an image's levels, all of them.
         pub fn upload_level(&mut self, h: ImageHandle, level: u32, data: &[u8]) -> Result<(), Error> {
             let image = self.image(h)?;
             if image.state != ImageState::TransferDst { return Err(Error::State(state::Error::StateMismatch)); }
-            let color = image.desc.color;
+            let desc = image.desc;
             let to = self.level_mut(h, level).filter(|to| to.len() == data.len()).ok_or(Error::Range)?;
             to.copy_from_slice(data);
-            color.settle(to);
+            desc.settle(to);
             Ok(())
         }
         pub fn readback(&self, h: ImageHandle, offset: usize, out: &mut [u8]) -> Result<(), Error> {
             let image = self.image(h)?;
             if image.state != ImageState::TransferSrc { return Err(Error::State(state::Error::StateMismatch)); }
-            if offset % 4 != 0 || out.len() % 4 != 0 { return Err(Error::Range); }
+            let pixel = image.desc.format.bytes();
+            if offset % pixel != 0 || out.len() % pixel != 0 { return Err(Error::Range); }
             let end = offset.checked_add(out.len()).ok_or(Error::Range)?;
             let src = image.bytes.get(offset..end).ok_or(Error::Range)?;
             out.copy_from_slice(src);

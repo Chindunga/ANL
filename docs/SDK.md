@@ -321,7 +321,7 @@ Drawing (1.25) has two shaders, one for the corners of triangles and one for the
 | `.render(vertex, fragment, drawing)` | A pipeline that draws. `Drawing` says what a corner has in which buffer, and how triangles are drawn: which side is shown, depth, marks, blending, smooth edges, the format of the image. |
 | `.pass(Pass { … })` | Draws, one `Draw` after the other, on an image; all of them or, if one is refused, none. `Said::Done` comes when they are done. |
 
-What was drawn can be a texture (`Bound::TextureAndSampler`) for the next pass, and a shader that computes can write images of `Format::Rgba8`.
+What was drawn can be a texture (`Bound::TextureAndSampler`) for the next pass, and a shader that computes can write images of `Format::Rgba8` (`rgba8` in the shader) and `Format::Rgba16F` (`rgba16f`).
 An image cannot be used in two ways at once: not read by a pass that draws on it. The conventions are those of Vulkan: x and y from
 -1 to 1 with the top at -1, depth from 0 to 1. Where a colour is light and where it is numbers (`ColorSpace`) the app says itself.
 
@@ -341,6 +341,11 @@ On the processor it takes a fifth to a half longer than one with a sample for ea
 Several pictures at once: what a shader for pixels gives at `layout(location = 1)`, `2` and `3` goes to the images in `Pass::others`, which are as large
 as the first; the pipeline names the format of each in `Drawing::others`. A shape is drawn once then, and leaves its colour, which way it
 faces and anything else a later pass wants to know about each pixel. In all it is less work than a pass for each picture.
+
+Light brighter than white: an image of `Format::Rgba16F` keeps numbers of 16 bits, so highlights, glow and the sum of many lights are not cut off at 1, and dark
+shades do not show steps. It takes 8 bytes a pixel, holds light (its `space` makes no difference), and is no picture yet: a last pass draws from it on an image of
+8 bits, with a curve that brings the light into what a screen can show. `gpu::to_half` and `gpu::from_half` turn numbers for `.upload` and from `.download`.
+Two devices may differ by a thousandth in it.
 
 Write `Drawing`, `Draw` and `Pass` with what is different and the rest from `new`: `Pass { draws, ..Pass::new(image, area) }`. Later versions
 may add fields to these three, and an app written like that goes on compiling.

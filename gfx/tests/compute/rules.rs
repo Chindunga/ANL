@@ -1,11 +1,12 @@
 //! What a program may count on when it draws, whether a device does the work or the processor: asked of a [`Worker`] of either
 //! kind, and answered by both in the same way.
 use crate::{jobs::{floats, spirv, words}, run::{all, filled, pixels}};
-use aurora_gfx::agx::{level_size, compute::{Draw, Error, Limits, Pass, With, Worker}, pipeline::*, render::{Area, ColorSpace, Filter}, venus::device::{Holds, Host, Use}, Format};
+use aurora_gfx::agx::{halves, level_size, compute::{Draw, Error, Limits, Pass, With, Worker}, pipeline::*, render::{Area, ColorSpace, Filter}, venus::device::{Holds, Host, Use}, Format};
 use std::fmt::Debug;
 
 const RGBA: Holds = Holds::Color(Format::Rgba8);
 const BGRA: Holds = Holds::Color(Format::Bgra8);
+const HALVES: Holds = Holds::Color(Format::Rgba16F);
 /// The size of every picture here, and less than all of one.
 const SIZE: (u32, u32) = (16, 12);
 const NEAREST: Sampler = Sampler::new(Filter::Nearest, Wrap::Edge);
@@ -39,7 +40,7 @@ const BLACK: Load<[f32; 4]> = Load::Clear([0.0, 0.0, 0.0, 1.0]);
 pub fn broken<H: Host>(w: &mut Worker<H>) -> Vec<String> {
     let mut s = Seen { wrong: Vec::new() };
     type Part<H> = fn(&mut Worker<H>, &mut Seen) -> Result<(), Error>;
-    let parts: [(&str, Part<H>); 10] = [("images", images), ("order", order), ("depths", depths), ("stencils", stencils), ("samples", samples), ("targets", targets), ("textures", textures), ("levels", levels), ("marks", marks), ("refusals", refusals)];
+    let parts: [(&str, Part<H>); 11] = [("images", images), ("order", order), ("depths", depths), ("stencils", stencils), ("samples", samples), ("targets", targets), ("textures", textures), ("levels", levels), ("floating", floating), ("marks", marks), ("refusals", refusals)];
     for (name, part) in parts {
         let from = w.last();
         part(w, &mut s).unwrap_or_else(|e| s.wrong.push(format!("{name}: {e:?}")));
@@ -400,6 +401,47 @@ fn levels<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
             s.is(&format!("{x} x {y} pixels in one, {filter:?}"), pixels(w, target, SIZE)? == [n * 40, 255, 7, 255].repeat(192), true);
         }
     }
+    Ok(())
+}
+
+/// Images of floats keep what is brighter than white and darker than black, exactly, whoever writes and reads them.
+fn floating<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
+    let t = w.image(SIZE.0, SIZE.1, HALVES)?;
+    let told = |p: &[u8]| p.as_chunks::<8>().0.iter().map(halves::numbers).collect::<Vec<_>>();
+    let all_of = |c: [f32; 4]| vec![c; 192];
+    s.is("bytes of a pixel", (w.pixel(t)?, w.used_images() >= 192 * 8), (8, true));
+    // What is sent comes back, also a part of it, whatever it says; and it takes twice the bytes.
+    let any: Vec<u8> = (0..192 * 4u32).flat_map(|i| (if i % 7 == 0 { 0x7C00 } else { (i * 331 % 0x7C00) as u16 | (i as u16 & 1) << 15 }).to_le_bytes()).collect();
+    w.upload(t, all(SIZE), &any)?;
+    s.is("sent and back", pixels(w, t, SIZE)? == any, true);
+    w.upload(t, part(15, 11, 16, 12), &halves::pixel([-7.0, 1e-7, 65504.0, 0.1]))?;
+    let mut two = [0; 16];
+    w.download(t, part(14, 11, 16, 12), &mut two)?;
+    s.is("a part", (&two[..8] == &any[190 * 8..191 * 8], halves::numbers(two[8..].try_into().unwrap())), (true, [-7.0, 1.1920929e-7, 65504.0, 0.099975586]));
+    s.is("half of the bytes", (w.upload(t, all(SIZE), &vec![0; 192 * 4]), w.download(t, all(SIZE), &mut vec![0; 192 * 4])), (Err(Error::Range), Err(Error::Range)));
+    // Cleared to what no byte can say, drawn over, added to: nothing is cut off before the sum, nor after it.
+    let whole = filled(w, &block((0, 0, 16, 12), 0.5, [4.0, -2.0, 0.25, 0.5]), Use::Vertex)?;
+    for (space, blend, want) in [(ColorSpace::Encoded, ColorBlend::Replace, [4.0, -2.0, 0.25, 0.5]), (ColorSpace::Srgb, ColorBlend::Add, [104.0, -3.5, 0.75, 1.5]), (ColorSpace::Srgb, ColorBlend::Over, [52.0, -1.75, 0.375, 1.0])] {
+        let p = pipeline(w, "plain.frag", Drawing { blend, ..drawing(None, Format::Rgba16F, space) })?;
+        w.pass(&Pass { space, ..pass(t, None, Load::Clear([100.0, -1.5, 0.5, 1.0]), vec![draw(p, None, words(&[0]), whole)]) })?;
+        s.is(&format!("drawn, {blend:?}"), told(&pixels(w, t, SIZE)?), all_of(want));
+        w.pass(&Pass { space, ..pass(t, None, Load::Keep, vec![]) })?;
+        s.is(&format!("kept, {blend:?}"), told(&pixels(w, t, SIZE)?), all_of(want));
+    }
+    // Each format has its own pipelines.
+    let (bytes, for_bytes) = (w.image(SIZE.0, SIZE.1, RGBA)?, pipeline(w, "plain.frag", drawing(None, Format::Rgba8, ColorSpace::Encoded))?);
+    let for_halves = pipeline(w, "plain.frag", drawing(None, Format::Rgba16F, ColorSpace::Encoded))?;
+    for (on, by) in [(t, for_bytes), (bytes, for_halves)] { s.is("the other's pipeline", w.pass(&pass(on, None, BLACK, vec![draw(by, None, words(&[0]), whole)])), Err(Error::Target)); }
+    // A shader names the numbers it writes, and gets no others.
+    let p = w.pipeline(spirv("halves.comp"), "main")?;
+    let (from, out) = (w.texture(4, 4, Format::Rgba16F, 3)?, w.buffer(192 * 16, Use::Storage)?);
+    let mut with = |both, seen| w.group(p, &[(0, 0, With::TextureAndSampler(from, ColorSpace::Srgb, NEAREST)), (0, 1, With::Image(both)), (0, 2, With::Image(seen)), (0, 3, With::Buffer(out))]);
+    s.is("bytes for halves", with(bytes, bytes), Err(Error::Binding { set: 0, binding: 1 }));
+    s.is("halves for bytes", with(t, t), Err(Error::Binding { set: 0, binding: 2 }));
+    let g = with(t, bytes)?;
+    for n in 0..3 { let side = 4u32 >> n; w.upload_level(from, n, all((side, side)), &halves::pixel([0.5, 1.0, 1.5, 3.0]).repeat((side * side) as usize))?; }
+    w.run(g, &[], [4, 3, 1])?;
+    s.is("by a shader", told(&pixels(w, t, SIZE)?), all_of([78.5, -1.625, 2.0625, 2.0]));
     Ok(())
 }
 

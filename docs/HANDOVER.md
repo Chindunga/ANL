@@ -22,7 +22,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 
 | Revision | Area | What to look at |
 | --- | --- | --- |
-| (the commit with this line) | Backups in Settings (claude) | KERNEL.md, "Settings > Backups"; `gfx/src/backups.rs` (layout, words), `gfx/src/desktop/backups.rs` (what is done), `backup_state` and `backup_on` in `aush/src/backup.rs`; `wire::Secret`, `wire::wipe` |
+| (the commit with this line) | Images of floats (claude) | AGX.md, "Pipelines, groups and passes": `Format::Rgba16F`, `gfx/src/agx/halves.rs`, `Canvas::halves` in `gfx/src/agx/pipeline/draw.rs`, `HOLDS` in `gfx/src/agx/venus/device/draw.rs`, `HALVES` in `abi/gpuipc.rs`; jobs `bright*` and `halves`, rules `floating`, `gputest` |
+| `83ad92c` | Backups in Settings (claude) | KERNEL.md, "Settings > Backups"; `gfx/src/backups.rs` (layout, words), `gfx/src/desktop/backups.rs` (what is done), `backup_state` and `backup_on` in `aush/src/backup.rs`; `wire::Secret`, `wire::wipe` |
 | `81d0f06` | Several images of one pass (claude) | AGX.md, "Pipelines, groups and passes": `pipeline::Other`, `Canvas::give` in `gfx/src/agx/pipeline/draw.rs`, `Formats` in `gfx/src/agx/venus/device/draw.rs`; jobs `split*`, rules `targets`, `several` in `gputest` |
 | `c11c66c` | Settings with a sidebar (claude) | DESIGN.md, "Prism"; `gfx/src/sysui.rs` (`settings`, `settings_tab`, `settings_page`), `gfx/src/icons/page.rs`, `Canvas::beside`; what is on a page counts from the page, in tests by `settings_page` and in the QEMU scripts by `settings_at`; suites `accessibility`, `app-permissions`, `prism`, `services`, `display`, `backup`, `clock`, `print` and `wifi` click there |
 | `41984dd` | The grid in Models (claude) | `apps/models`: `logic/src/grid.rs`, `src/grid.vert`, `src/grid.frag`; test `the_grid_has_round_squares_and_lies_below_the_model`, suite `gpu-vulkan` |

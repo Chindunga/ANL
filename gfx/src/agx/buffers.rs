@@ -167,8 +167,8 @@ pub struct Layout {
 }
 impl Layout {
     /// The bytes from the first row's start to the last row's end.
-    fn span(self, width: usize, height: usize) -> Result<usize, SubmitError> {
-        let row = width.checked_mul(4).filter(|&r| r <= self.bytes_per_row && self.bytes_per_row.is_multiple_of(ALIGN));
+    fn span(self, width: usize, height: usize, pixel: usize) -> Result<usize, SubmitError> {
+        let row = width.checked_mul(pixel).filter(|&r| r <= self.bytes_per_row && self.bytes_per_row.is_multiple_of(ALIGN));
         row.and_then(|r| self.bytes_per_row.checked_mul(height - 1)?.checked_add(r)).ok_or(SubmitError::Buffer(Error::Range))
     }
 }
@@ -187,34 +187,37 @@ impl SoftwareQueue {
     }
 }
 
-/// How long the rows of `area` are in a buffer.
-fn span(layout: Layout, area: render::Area) -> Result<usize, SubmitError> {
+/// How long the rows of `area` are in a buffer, of pixels like those of an image.
+fn span(layout: Layout, area: render::Area, desc: super::ImageDesc) -> Result<usize, SubmitError> {
     let (l, t, r, b) = area.bounds();
-    layout.span(r - l, b - t)
+    layout.span(r - l, b - t, desc.format.bytes())
 }
 
 pub(super) fn check_to_image(buffers: &BufferPool, from: BufferHandle, layout: Layout, images: &ImagePool, to: ImageHandle, area: render::Area) -> Result<(), SubmitError> {
-    buffers.checked(from, Usage::TRANSFER_SRC, layout.offset, span(layout, area)?).map_err(SubmitError::Buffer)?;
-    super::inside(area, images.in_state(to, ImageState::TransferDst).map_err(SubmitError::ImageTarget)?)
+    let desc = images.in_state(to, ImageState::TransferDst).map_err(SubmitError::ImageTarget)?;
+    buffers.checked(from, Usage::TRANSFER_SRC, layout.offset, span(layout, area, desc)?).map_err(SubmitError::Buffer)?;
+    super::inside(area, desc)
 }
 
 pub(super) fn check_to_buffer(images: &ImagePool, from: ImageHandle, area: render::Area, buffers: &BufferPool, to: BufferHandle, layout: Layout) -> Result<(), SubmitError> {
-    super::inside(area, images.in_state(from, ImageState::TransferSrc).map_err(SubmitError::ImageTarget)?)?;
-    buffers.checked(to, Usage::TRANSFER_DST, layout.offset, span(layout, area)?).map_err(SubmitError::Buffer)?;
+    let desc = images.in_state(from, ImageState::TransferSrc).map_err(SubmitError::ImageTarget)?;
+    super::inside(area, desc)?;
+    buffers.checked(to, Usage::TRANSFER_DST, layout.offset, span(layout, area, desc)?).map_err(SubmitError::Buffer)?;
     Ok(())
 }
 
 /// After [`check_to_image`].
 pub(super) fn to_image(buffers: &BufferPool, from: BufferHandle, layout: Layout, images: &mut ImagePool, to: ImageHandle, area: render::Area) {
     let (l, t, r, _) = area.bounds();
-    let Ok(Ok(data)) = span(layout, area).map(|n| buffers.part(from, Usage::TRANSFER_SRC, layout.offset, n)) else { return };
     let Ok((desc, pixels)) = images.transfer_target(to) else { return };
-    let stride = desc.width as usize * 4;
+    let Ok(Ok(data)) = span(layout, area, desc).map(|n| buffers.part(from, Usage::TRANSFER_SRC, layout.offset, n)) else { return };
+    let pixel = desc.format.bytes();
+    let stride = desc.width as usize * pixel;
     for (row, src) in data.chunks(layout.bytes_per_row).enumerate() {
         let at = (t + row) * stride;
-        let line = &mut pixels[at + l * 4..at + r * 4];
-        line.copy_from_slice(&src[..(r - l) * 4]);
-        desc.color.settle(line);
+        let line = &mut pixels[at + l * pixel..at + r * pixel];
+        line.copy_from_slice(&src[..(r - l) * pixel]);
+        desc.settle(line);
     }
 }
 
@@ -222,11 +225,12 @@ pub(super) fn to_image(buffers: &BufferPool, from: BufferHandle, layout: Layout,
 pub(super) fn to_buffer(images: &ImagePool, from: ImageHandle, area: render::Area, buffers: &mut BufferPool, to: BufferHandle, layout: Layout) {
     let (l, t, r, _) = area.bounds();
     let (Ok(desc), Ok(pixels)) = (images.descriptor(from), images.bytes(from)) else { return };
-    let Ok(Ok(data)) = span(layout, area).map(|n| buffers.part_mut(to, Usage::TRANSFER_DST, layout.offset, n)) else { return };
-    let stride = desc.width as usize * 4;
+    let Ok(Ok(data)) = span(layout, area, desc).map(|n| buffers.part_mut(to, Usage::TRANSFER_DST, layout.offset, n)) else { return };
+    let pixel = desc.format.bytes();
+    let stride = desc.width as usize * pixel;
     for (row, dst) in data.chunks_mut(layout.bytes_per_row).enumerate() {
         let at = (t + row) * stride;
-        dst[..(r - l) * 4].copy_from_slice(&pixels[at + l * 4..at + r * 4]);
+        dst[..(r - l) * pixel].copy_from_slice(&pixels[at + l * pixel..at + r * pixel]);
     }
 }
 
@@ -347,6 +351,30 @@ mod tests {
         let mut out = [0; 40];
         buffers.read(c, 0, &mut out).unwrap();
         assert_eq!((&out[..4], &out[4..12], &out[12..20], &out[20..28], &out[28..]), (&[0xEE; 4][..], &bytes[8..16], &[0xEE; 8][..], &bytes[20..28], &[0xEE; 12][..]));
+    }
+
+    #[test]
+    fn pixels_of_halves_go_as_eight_bytes_each() {
+        let (mut images, mut buffers, mut q) = (ImagePool::new(Capabilities::software(1024), 1024), BufferPool::new(1024), SoftwareQueue::default());
+        let i = images.create(ImageDesc::new(3, 2, Format::Rgba16F)).unwrap();
+        assert_eq!(images.used_bytes(), 48);
+        to(&mut images, i, &[ImageState::TransferDst]);
+        let (b, bytes) = (buffers.create(desc(48, BOTH)).unwrap(), (1..=48).collect::<Vec<u8>>());
+        buffers.write(b, 0, &bytes).unwrap();
+        let area = Area::new(1, 0, 2, 2).unwrap();
+        // (A row of two is sixteen bytes.)
+        assert_eq!(q.copy_buffer_to_image(&buffers, b, Layout { offset: 0, bytes_per_row: 12 }, &mut images, i, area), Err(SubmitError::Buffer(Error::Range)));
+        assert_eq!(q.copy_buffer_to_image(&buffers, b, Layout { offset: 4, bytes_per_row: 20 }, &mut images, i, area), Ok(1));
+        to(&mut images, i, &[ImageState::TransferSrc]);
+        let mut want = vec![0u8; 48];
+        want[8..24].copy_from_slice(&bytes[4..20]);
+        want[32..48].copy_from_slice(&bytes[24..40]);
+        assert_eq!(images.bytes(i).unwrap(), want);
+        buffers.map(b, 0, 48).unwrap().fill(0xEE);
+        assert_eq!(q.copy_image_to_buffer(&images, i, area, &mut buffers, b, Layout { offset: 0, bytes_per_row: 24 }), Ok(2));
+        let mut out = [0; 48];
+        buffers.read(b, 0, &mut out).unwrap();
+        assert_eq!((&out[..16], &out[16..24], &out[24..40], &out[40..]), (&bytes[4..20], &[0xEE; 8][..], &bytes[24..40], &[0xEE; 8][..]));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Triangles with shaders: corners through the vertex shader, what of a triangle is in sight, its pixels, and the fragment
 //! shader for each of them.
 use core::ops::Range;
-use super::{super::{colors::{Alpha, Encoding}, render::{encode, light}, shader::{run::{Machine, Stop}, Blend}, Format, ImageDesc, SubmitError}, world::{byte, some, Eye, Resources}, *};
+use super::{super::{colors::Alpha, halves::{self, from_half}, render::{encode, light}, shader::{run::{Machine, Stop}, Blend}, Format, ImageDesc, SubmitError}, world::{byte, some, Eye, Resources}, *};
 
 /// Most words from corner to pixel.
 const WORDS: usize = 4 * super::super::shader::MAX_LOCATIONS as usize;
@@ -120,21 +120,21 @@ struct Job<'d> { draw: &'d Draw, bounds: (usize, usize, usize, usize), n: usize,
 impl Canvas {
     pub fn new(pass: &Pass, images: &ImagePool, target: ImageHandle, depth: Option<&DepthImage>) -> Result<Self, RunError> {
         let refused = |e| RunError::Submit { draw: 0, error: SubmitError::ImageTarget(e) };
-        let desc = images.attachment(target).map_err(refused)?;
+        let desc = images.for_shaders(target).map_err(refused)?;
         let (l, t, r, b) = pass.area.bounds();
         let (one, w) = (pass.samples() == Samples::One, desc.width as usize);
         // What a pass with more samples has is only its own: as many as its area needs.
         let n = (r - l) * (b - t) * pass.samples().count();
         let colors = |image, color, space| -> Result<Colors, RunError> {
-            let desc = images.attachment(image).map_err(refused)?;
+            let desc = images.for_shaders(image).map_err(refused)?;
+            let size = desc.format.bytes();
             let from = if one { images.raw(image).ok_or(RunError::Allocation)? } else { &[] };
             let mut c = Colors { desc, space, pixels: Vec::new() };
-            c.pixels.try_reserve_exact(if one { from.len() } else { n * 4 }).map_err(|_| RunError::Allocation)?;
+            c.pixels.try_reserve_exact(if one { from.len() } else { n * size }).map_err(|_| RunError::Allocation)?;
             c.pixels.extend_from_slice(from);
-            if !one { c.pixels.resize(n * 4, 0); }
+            if !one { c.pixels.resize(n * size, 0); }
             if let Load::Clear(v) = color {
-                let p = c.bytes(v, space);
-                if one { for y in t..b { c.pixels[(y * w + l) * 4..(y * w + r) * 4].as_chunks_mut().0.fill(p); } } else { c.pixels.as_chunks_mut().0.fill(p); }
+                if one { for y in t..b { c.fill(y * w + l..y * w + r, v); } } else { c.fill(0..n, v); }
             }
             Ok(c)
         };
@@ -172,9 +172,16 @@ impl Canvas {
         let Some(c) = (if n == 0 { Some(&self.colors) } else { self.others.get(n - 1) }) else { return };
         if self.samples == Samples::One { to.copy_from_slice(&c.pixels); return; }
         let ((l, t, r, b), w) = (self.area, c.desc.width as usize);
-        let as_light = c.as_light(c.space);
-        for (y, from) in (t..b).zip(c.pixels.chunks_exact((self.row * 16).max(1))) {
-            for (to, of) in to[(y * w + l) * 4..(y * w + r) * 4].as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0.as_chunks::<4>().0) {
+        let (as_light, size) = (c.desc.curved(c.space), c.desc.format.bytes());
+        for (y, from) in (t..b).zip(c.pixels.chunks_exact((self.row * 4 * size).max(1))) {
+            let to = &mut to[(y * w + l) * size..(y * w + r) * size];
+            if c.of_floats() {
+                for (to, of) in to.as_chunks_mut::<8>().0.iter_mut().zip(from.as_chunks::<8>().0.as_chunks::<4>().0) {
+                    *to = if of.iter().all(|p| *p == of[0]) { of[0] } else { let v = of.map(|p| halves::numbers(&p)); halves::pixel(core::array::from_fn(|i| v.iter().map(|p| p[i]).sum::<f32>() * 0.25)) };
+                }
+                continue;
+            }
+            for (to, of) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0.as_chunks::<4>().0) {
                 *to = if of.iter().all(|p| *p == of[0]) { of[0] } else {
                     core::array::from_fn(|i| if as_light && i < 3 { encode(of.iter().map(|p| light(p[i])).sum::<f32>() * 0.25) } else { (of.iter().map(|p| u32::from(p[i])).sum::<u32>() + 2 >> 2) as u8 })
                 };
@@ -475,12 +482,20 @@ impl Canvas {
 }
 
 impl Colors {
-    /// Whether shaders give light, which this image has as numbers.
-    fn as_light(&self, space: ColorSpace) -> bool { space == ColorSpace::Srgb && self.desc.color.encoding == Encoding::Srgb }
+    /// Whether its pixels are [`halves`], which take any number.
+    #[inline(always)]
+    fn of_floats(&self) -> bool { self.desc.format == Format::Rgba16F }
+    /// These pixels, all the same, in the pass's space.
+    fn fill(&mut self, at: Range<usize>, v: [f32; 4]) {
+        if self.of_floats() { let p = self.halves(v); return self.pixels[at.start * 8..at.end * 8].as_chunks_mut().0.fill(p); }
+        let p = self.bytes(v, self.space);
+        self.pixels[at.start * 4..at.end * 4].as_chunks_mut().0.fill(p);
+    }
+    fn halves(&self, v: [f32; 4]) -> [u8; 8] { halves::pixel(if self.desc.color.alpha == Alpha::Opaque { [v[0], v[1], v[2], 1.0] } else { v }) }
 
     /// A colour as this image has it.
     fn bytes(&self, v: [f32; 4], space: ColorSpace) -> [u8; 4] {
-        let as_light = self.as_light(space);
+        let as_light = self.desc.curved(space);
         let c = |v: f32| if as_light { encode(v) } else { byte(v) };
         let (r, g, b) = (c(v[0]), c(v[1]), c(v[2]));
         let a = if self.desc.color.alpha == Alpha::Opaque { 255 } else { byte(v[3]) };
@@ -488,6 +503,7 @@ impl Colors {
     }
 
     fn put<const N: usize>(&mut self, blend: ColorBlend, space: ColorSpace, at: usize, on: u8, v: [f32; 4]) {
+        if self.of_floats() { return self.put_floats::<N>(blend, at, on, v); }
         // (`max` and `min` make a number of what is none.)
         let s = v.map(|v| v.max(0.0).min(1.0));
         // (The places of a pixel mostly have the same colour, and get the same.)
@@ -499,18 +515,31 @@ impl Colors {
             self.pixels[i..i + 4].copy_from_slice(&new);
         }
     }
+    /// The same for an image that takes any number: nothing is cut off at 0 and 1, and light is light.
+    fn put_floats<const N: usize>(&mut self, blend: ColorBlend, at: usize, on: u8, v: [f32; 4]) {
+        let mut last: Option<([u8; 8], [u8; 8])> = None;
+        for i in (0..N).filter(|i| on >> i & 1 != 0).map(|i| (at + i) * 8) {
+            let Some(&to) = self.pixels.get(i..).and_then(|p| p.first_chunk::<8>()) else { return };
+            let new = match last { Some((was, new)) if blend == ColorBlend::Replace || was == to => new, _ => self.halves(over(blend, v, || halves::numbers(&to))) };
+            last = Some((to, new));
+            self.pixels[i..i + 8].copy_from_slice(&new);
+        }
+    }
     /// `s` on the colour `to`.
     #[inline(always)]
     fn mixed(&self, blend: ColorBlend, space: ColorSpace, s: [f32; 4], to: [u8; 4]) -> [u8; 4] {
         let there = if self.desc.format == Format::Bgra8 { [to[2], to[1], to[0], to[3]] } else { to };
-        let out = if blend == ColorBlend::Replace { s } else {
-            let as_light = self.as_light(space);
-            let d: [f32; 4] = core::array::from_fn(|i| if as_light && i < 3 { light(there[i]) } else { f32::from(there[i]) / 255.0 });
-            let (mine, theirs) = match blend { ColorBlend::Over => (s[3], 1.0 - s[3]), ColorBlend::Premultiplied => (1.0, 1.0 - s[3]), _ => (1.0, 1.0) };
-            [s[0] * mine + d[0] * theirs, s[1] * mine + d[1] * theirs, s[2] * mine + d[2] * theirs, s[3] + d[3] * theirs]
-        };
-        self.bytes(out, space)
+        let as_light = self.desc.curved(space);
+        self.bytes(over(blend, s, || core::array::from_fn(|i| if as_light && i < 3 { light(there[i]) } else { f32::from(there[i]) / 255.0 })), space)
     }
+}
+/// The colour `s` on one that is there.
+#[inline(always)]
+fn over(blend: ColorBlend, s: [f32; 4], there: impl FnOnce() -> [f32; 4]) -> [f32; 4] {
+    if blend == ColorBlend::Replace { return s; }
+    let d = there();
+    let (mine, theirs) = match blend { ColorBlend::Over => (s[3], 1.0 - s[3]), ColorBlend::Premultiplied => (1.0, 1.0 - s[3]), _ => (1.0, 1.0) };
+    [s[0] * mine + d[0] * theirs, s[1] * mine + d[1] * theirs, s[2] * mine + d[2] * theirs, s[3] + d[3] * theirs]
 }
 
 /// Whether `new` compares so with what is there.
@@ -543,15 +572,6 @@ fn fetch(b: &[u8], format: VertexFormat) -> [u32; 4] {
         VertexFormat::Uint8x4 => w.to_le_bytes().map(u32::from),
         VertexFormat::Unorm16x2 => float([f32::from(half(0)) / 65535.0, f32::from(half(1)) / 65535.0, 0.0, 1.0]),
         VertexFormat::Snorm16x2 => float([(f32::from(half(0) as i16) / 32767.0).max(-1.0), (f32::from(half(1) as i16) / 32767.0).max(-1.0), 0.0, 1.0]),
-        VertexFormat::Float16x2 => float([half_float(half(0)), half_float(half(1)), 0.0, 1.0]),
-    }
-}
-
-fn half_float(v: u16) -> f32 {
-    let (sign, exp, part) = (u32::from(v >> 15) << 31, u32::from(v >> 10) & 31, u32::from(v) & 1023);
-    match exp {
-        0 => { let m = part as f32 / 16_777_216.0; if sign != 0 { -m } else { m } }
-        31 => f32::from_bits(sign | 0x7F80_0000 | part << 13),
-        _ => f32::from_bits(sign | (exp + 112) << 23 | part << 13),
+        VertexFormat::Float16x2 => float([from_half(half(0)), from_half(half(1)), 0.0, 1.0]),
     }
 }

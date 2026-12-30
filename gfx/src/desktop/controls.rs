@@ -290,9 +290,9 @@ impl Desktop {
                     v.push(Control::new(NAME, Kind::Own, secret(tr("Passphrase"), one, &b.pass)));
                     if twice { v.push(Control::new(AGAIN, Kind::Own, secret(tr("The same again"), two, &b.again))); }
                     v.push(Control::button(SET, tr("Turn on"), go, b.ready()));
-                    v.push(Control::message(b.about_pass(), Rect::new(16.0, one.y + one.h + 4.0, w - 32.0, 20.0)));
+                    if b.msg.is_empty() { v.push(Control::message(b.about_pass(), backups::msg_rect(b, true, w, h))); }
                 }
-                if !b.msg.is_empty() { v.push(Control::message(&backups::said(&b.msg), foot)); }
+                if !b.msg.is_empty() { v.push(Control::message(&backups::said(&b.msg), backups::msg_rect(b, self.admin, w, h))); }
             }
             crate::region::PAGE => {
                 use crate::region;

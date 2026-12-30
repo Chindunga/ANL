@@ -1,5 +1,5 @@
 //! What an app asks of the GPU worker, against the worker's own side of it (`gfx::agx::compute::serve`) on the processor.
-use appkit::gpu::{Area, Attribute, Bound, ColorSpace, Compare, Depth, Draw, Drawing, Error, Filter, Format, Gone, IndexFormat, Kind, Load, Pass, Other, Queue, Said, Sampler, Samples, Stencil, StencilFace, StencilOp, VertexBuffer, VertexFormat, Viewport, What, Wire, Wrap, PART};
+use appkit::gpu::{from_half, to_half, Area, Attribute, Bound, ColorSpace, Compare, Depth, Draw, Drawing, Error, Filter, Format, Gone, IndexFormat, Kind, Load, Pass, Other, Queue, Said, Sampler, Samples, Stencil, StencilFace, StencilOp, VertexBuffer, VertexFormat, Viewport, What, Wire, Wrap, PART};
 use gfx::agx::compute::{serve::{ipc, serve, Shared}, Limits, Nowhere, Worker};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -339,4 +339,37 @@ fn a_texture_has_all_its_smaller_sizes() {
     assert_eq!(seen.len(), 3);
     assert_eq!((&seen[0][..8], &seen[1][..], &seen[2][..]), (&[255, 255, 255, 255, 0, 0, 0, 255][..], &[188, 188, 188, 255].repeat(16)[..], &[5; 4][..]));
     assert_eq!(line.0.borrow().asked.iter().filter(|a| **a == ipc::UPLOAD).count(), 7 + 1);
+}
+
+/// What is brighter than white stays so on its way: made here, added up there, and brought back; long ones in parts of whole pixels.
+#[test]
+fn light_brighter_than_white_comes_back() {
+    let line = Line::new(Limits::default());
+    let mut q = Queue::new(line.clone());
+    let halves = |c: [f32; 4]| c.iter().flat_map(|v| to_half(*v).to_le_bytes()).collect::<Vec<u8>>();
+    let of = |b: &[u8]| -> Vec<f32> { b.as_chunks().0.iter().map(|b| from_half(u16::from_le_bytes(*b))).collect() };
+    let mut how = drawing(None);
+    (how.format, how.blend) = (Format::Rgba16F, appkit::gpu::ColorBlend::Add);
+    let p = q.render((include_bytes!("../../gfx/shaders/plain.vert.spv"), "main"), (include_bytes!("../../gfx/shaders/plain.frag.spv"), "main"), how);
+    let v = q.buffer(3 * 32, Kind::Vertex);
+    let corners: Vec<f32> = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0f32]].iter().flat_map(|c| [c[0], c[1], 0.5, 1.0, 30.0, -4.0, 1.0e-4, 0.5]).collect();
+    q.write(v, 0, corners.iter().flat_map(|f| f.to_le_bytes()).collect());
+    let i = q.image(4, 4, Format::Rgba16F);
+    let d = Draw { push: vec![0; 4], vertices: vec![(v, 0)], ..Draw::new(p, appkit::gpu::Viewport::whole(4, 4), 0..3) };
+    q.pass(Pass { color: Load::Clear([5.0, 0.0, 0.0, 0.5]), draws: vec![d.clone(), d], ..Pass::new(i, area(0, 0, 4, 4)) });
+    q.download(i, area(3, 3, 1, 1));
+    // A picture of its own, with its smaller sizes: they are the mean of the light.
+    let t = q.texture_of(2, 1, Format::Rgba16F, [halves([100.0, 0.0, 0.0, 1.0]), halves([2.0, 0.0, 0.0, 1.0])].concat(), ColorSpace::Srgb);
+    q.download(t, area(1, 0, 1, 1));
+    // One of 300 x 300 has 720 000 bytes: more than go at once.
+    let (long, bytes) = (q.image(300, 300, Format::Rgba16F), (0..720_000u32).map(|i| (i * 7 % 120) as u8).collect::<Vec<_>>());
+    q.upload(long, area(0, 0, 300, 300), bytes.clone());
+    q.download(long, area(0, 0, 300, 300));
+    let short = q.upload(long, area(0, 0, 2, 1), vec![0; 8]);
+    let _ = short;
+    let mut seen = Vec::new();
+    for s in all(&mut q) { match s { Said::Data(_, d) => seen.push(d), Said::Refused(w, e) => assert_eq!((w, e), (What::Upload(long), Error::Wrong)), _ => {} } }
+    assert_eq!((of(&seen[0]), of(&seen[1])), (vec![65.0, -8.0, from_half(to_half(2.0e-4)), 1.5], vec![2.0, 0.0, 0.0, 1.0]));
+    assert!(seen[2] == bytes);
+    assert_eq!((seen.len(), line.0.borrow().w.used_images()), (3, 8 * (16 + 3 + 90_000)));
 }

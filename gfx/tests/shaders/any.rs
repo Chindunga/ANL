@@ -16,12 +16,13 @@ pub fn run(bytes: &[u8], vertex: &Arc<Shader>, fragment: &Arc<Shader>) -> Done {
     let ways = match shader.stage() { Stage::Vertex => vec![&shader, fragment], Stage::Fragment => vec![vertex, &shader], _ => vec![&shader] }.into_iter().map(|s| &**s).collect::<Vec<_>>();
     let Ok(layout) = Layout::of(&ways) else { return Done::NoPipeline };
     // (What is only read has three sizes: 5x3, 2x1 and 1x1.)
-    let mut image = |last| {
+    let mut image = |last, format: Format| {
         let levels = if last == ImageState::ShaderRead { 3 } else { 1 };
-        let i = images.create_with_levels(ImageDesc::new(5, 3, Format::Rgba8), levels).unwrap();
+        let i = images.create_with_levels(ImageDesc::new(5, 3, format), levels).unwrap();
         images.barrier(i, ImageBarrier { before: ImageState::Undefined, after: ImageState::TransferDst }).unwrap();
-        images.upload(i, 0, &core::array::from_fn::<u8, 60, _>(|k| (k as u8).wrapping_mul(37))).unwrap();
-        for n in 1..levels { images.upload_level(i, n, &[90 * n as u8; 8][..12 - 4 * n as usize]).unwrap(); }
+        let bytes = |k: usize| (0..k * format.bytes()).map(|k| (k as u8).wrapping_mul(37)).collect::<Vec<_>>();
+        images.upload(i, 0, &bytes(15)).unwrap();
+        for n in 1..levels { images.upload_level(i, n, &bytes(3 - n as usize)).unwrap(); }
         images.barrier(i, ImageBarrier { before: ImageState::TransferDst, after: last }).unwrap();
         i
     };
@@ -36,10 +37,10 @@ pub fn run(bytes: &[u8], vertex: &Arc<Shader>, fragment: &Arc<Shader>) -> Done {
                 buffers.write(buffer, 0, &(0..n).map(|k| (k * 29) as u8).collect::<Vec<_>>()).unwrap();
                 Bound::Buffer { buffer, offset: 0, bytes: None }
             }
-            Kind::Texture => Bound::Texture(image(ImageState::ShaderRead), ColorSpace::Srgb),
+            Kind::Texture => Bound::Texture(image(ImageState::ShaderRead, Format::Rgba8), ColorSpace::Srgb),
             Kind::Sampler => Bound::Sampler(sampler),
-            Kind::TextureAndSampler => Bound::TextureAndSampler(image(ImageState::ShaderRead), ColorSpace::Encoded, sampler),
-            Kind::Image => Bound::Image(image(ImageState::Storage)),
+            Kind::TextureAndSampler => Bound::TextureAndSampler(image(ImageState::ShaderRead, if s.binding % 2 == 0 { Format::Rgba8 } else { Format::Rgba16F }), ColorSpace::Encoded, sampler),
+            Kind::Image(f) => Bound::Image(image(ImageState::Storage, f.unwrap_or(Format::Rgba8))),
         })));
     }
     let layout = Arc::new(layout);

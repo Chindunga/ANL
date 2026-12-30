@@ -4,7 +4,7 @@
 //! has the type the instruction asks for, was made on every way to it (its block dominates the one that uses it), and an
 //! address points to something of its type. A value that is only a part of another, or the same bits under another type, is
 //! that one's registers; that is sound because a value is made once on every way to its uses.
-use super::{run::{Atomic, Slope, Space, Step, Whole, F1, F2, F3, NONE}, *};
+use super::{super::Format, run::{Atomic, Slope, Space, Step, Whole, F1, F2, F3, NONE}, *};
 use alloc::{collections::BTreeMap, vec};
 use core::cell::Cell;
 
@@ -53,7 +53,8 @@ enum Ty {
     Struct(Vec<u32>),
     Ptr { class: Class, to: u32 },
     Fn { gives: u32, takes: Vec<u32> },
-    Image { storage: bool }, Sampler, Both { image: u32 },
+    /// `format`: of the pixels of one that is a storage image, if that is said.
+    Image { storage: bool, format: Option<Format> }, Sampler, Both { image: u32 },
 }
 /// `words`: of a value of the type, 0 for what is no value.
 struct Type { ty: Ty, words: u32, deep: u32 }
@@ -253,13 +254,16 @@ impl<'a> Checker<'a> {
             }
             25 => {
                 i.wants(i.w.len() >= 8)?;
-                // 2D, not an array, one sample; what is read by a sampler, or pixel by pixel as rgba8 or as it comes.
-                let storage = match i.w[2..8] { [1, 0 | 2, 0, 0, 1, _] => false, [1, 0 | 2, 0, 0, 2, 0 | 4] => true, _ => return Err(i.no()) };
+                // 2D, not an array, one sample; what is read by a sampler, or pixel by pixel as rgba8, as rgba16f or as it comes.
+                let (storage, format) = match i.w[2..8] {
+                    [1, 0 | 2, 0, 0, 1, _] => (false, None), [1, 0 | 2, 0, 0, 2, 0] => (true, None), [1, 0 | 2, 0, 0, 2, 2] => (true, Some(Format::Rgba16F)), [1, 0 | 2, 0, 0, 2, 4] => (true, Some(Format::Rgba8)),
+                    _ => return Err(i.no()),
+                };
                 if !matches!(self.ty(i.w[1]), Some(Ty::Float)) { return Err(i.no()); }
-                (Ty::Image { storage }, 0)
+                (Ty::Image { storage, format }, 0)
             }
             26 => (Ty::Sampler, 0),
-            27 => { let image = i.at(1)?; i.wants(matches!(self.ty(image), Some(Ty::Image { storage: false })))?; (Ty::Both { image }, 0) }
+            27 => { let image = i.at(1)?; i.wants(matches!(self.ty(image), Some(Ty::Image { storage: false, .. })))?; (Ty::Both { image }, 0) }
             28 => {
                 let (of, n) = (i.at(1)?, self.integer(i.at(2)?).ok_or(i.bad())?);
                 let each = self.size(of);
@@ -563,7 +567,7 @@ impl<'a> Checker<'a> {
                 ptr(Place::Mem(Space::Buffer(n)), self.word(0)?, 0, read, write)
             }
             Class::Handle => {
-                let resource = match self.ty(v.to) { Some(Ty::Image { storage: false }) => Resource::Texture, Some(Ty::Image { storage: true }) => Resource::Image { read: false, write: false }, Some(Ty::Sampler) => Resource::Sampler, Some(Ty::Both { .. }) => Resource::TextureAndSampler, _ => return Err(own.no()) };
+                let resource = match self.ty(v.to) { Some(Ty::Image { storage: false, .. }) => Resource::Texture, Some(&Ty::Image { storage: true, format }) => Resource::Image { read: false, write: false, format }, Some(Ty::Sampler) => Resource::Sampler, Some(Ty::Both { .. }) => Resource::TextureAndSampler, _ => return Err(own.no()) };
                 let binding = self.binding(own, &d, resource)?;
                 self.defs[id as usize] = Def::Handle { ty: v.to, binding };
                 return Ok(());
@@ -1117,7 +1121,7 @@ impl<'a> Checker<'a> {
             }
             95 | 98 => {
                 let (ty, image, _) = self.loaded(i, i.at(2)?)?;
-                i.wants(self.shape(i.w[0]) == Some((F, 4)) && matches!(self.ty(ty), Some(Ty::Image { storage }) if *storage == (i.op == 98)))?;
+                i.wants(self.shape(i.w[0]) == Some((F, 4)) && matches!(self.ty(ty), Some(Ty::Image { storage, .. }) if *storage == (i.op == 98)))?;
                 let at = self.of(i, i.at(3)?, I, 2)?;
                 let level = match i.w.get(4) { None | Some(0) => NONE, Some(2) if i.op == 95 => self.of(i, i.at(5)?, I, 1)?, _ => return Err(i.no()) };
                 if let Resource::Image { read, .. } = &mut self.out.bindings[image as usize].resource { *read = true; }
@@ -1126,7 +1130,7 @@ impl<'a> Checker<'a> {
             }
             99 => {
                 let (ty, image, _) = self.loaded(i, i.at(0)?)?;
-                i.wants(matches!(self.ty(ty), Some(Ty::Image { storage: true })))?;
+                i.wants(matches!(self.ty(ty), Some(Ty::Image { storage: true, .. })))?;
                 let (at, from) = (self.of(i, i.at(1)?, I, 2)?, self.of(i, i.at(2)?, F, 4)?);
                 if !matches!(i.w.get(3), None | Some(0)) { return Err(i.no()); }
                 if let Resource::Image { write, .. } = &mut self.out.bindings[image as usize].resource { *write = true; }
@@ -1141,14 +1145,14 @@ impl<'a> Checker<'a> {
             }
             103 | 104 => {
                 let (ty, image, _) = self.loaded(i, i.at(2)?)?;
-                i.wants(self.shape(i.w[0]) == Some((I, 2)) && matches!(self.ty(ty), Some(Ty::Image { storage }) if *storage == (i.op == 104)))?;
+                i.wants(self.shape(i.w[0]) == Some((I, 2)) && matches!(self.ty(ty), Some(Ty::Image { storage, .. }) if *storage == (i.op == 104)))?;
                 let level = if i.op == 103 { self.of(i, i.at(3)?, I, 1)? } else { NONE };
                 let to = self.result(i)?;
                 self.emit(Step::ImageSize { to, image, level })
             }
             106 => {
                 let (ty, image, _) = self.loaded(i, i.at(2)?)?;
-                i.wants(self.shape(i.w[0]) == Some((I, 1)) && matches!(self.ty(ty), Some(Ty::Image { storage: false })))?;
+                i.wants(self.shape(i.w[0]) == Some((I, 1)) && matches!(self.ty(ty), Some(Ty::Image { storage: false, .. })))?;
                 let to = self.result(i)?;
                 self.emit(Step::ImageLevels { to, image })
             }

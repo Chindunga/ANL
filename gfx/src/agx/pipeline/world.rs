@@ -1,5 +1,5 @@
 //! What shaders see of images and buffers, and the copies they write to; and compute, which needs nothing else.
-use super::{super::{buffers::{BufferHandle, BufferPool}, colors::Alpha, render::light, resources::{ImageHandle, ImagePool}, shader::run::{Machine, Stop, World}, Format, ImageDesc, SubmitError}, *};
+use super::{super::{buffers::{BufferHandle, BufferPool}, colors::Alpha, halves, render::light, resources::{self, ImageHandle, ImagePool}, shader::run::{Machine, Stop, World}, Format, ImageDesc, SubmitError}, *};
 
 /// The resources of all draws of a submission, by draw and slot, and copies of all that is written.
 pub(super) struct Resources { tables: Vec<Vec<Seen>>, buffers: Vec<(BufferHandle, Vec<u8>)>, images: Vec<(ImageHandle, ImageDesc, Vec<u8>)> }
@@ -42,6 +42,8 @@ impl Resources {
                 Bound::Sampler(sampler) => Seen::Sampler(sampler),
                 Bound::Image(i) => {
                     let desc = image(i, s.kind)?;
+                    // (The order of 8-bit colours is the image's own business.)
+                    if matches!(s.kind, Kind::Image(Some(f)) if f.bytes() != desc.format.bytes()) { return Err(RunError::Submit { draw, error: SubmitError::ImageTarget(resources::Error::Format) }); }
                     Seen::Image(match self.images.iter().position(|o| o.0 == i) {
                         Some(k) => k,
                         None => {
@@ -72,8 +74,8 @@ impl Resources {
                     None => Open::Bytes(buffers.raw(buffer).and_then(|b| b.get(at..at + len)).unwrap_or_default()),
                 },
                 Seen::Texture { image, space, sampler } => {
-                    let (desc, bytes) = images.texture(image).map_err(|e| RunError::Submit { draw, error: SubmitError::ImageTarget(e) })?;
-                    Open::Texture(Texture { bytes, smaller: images.smaller(image), desc, light: space == ColorSpace::Srgb && desc.color.encoding == super::super::colors::Encoding::Srgb, sampler })
+                    let (desc, bytes) = images.shader_texture(image).map_err(|e| RunError::Submit { draw, error: SubmitError::ImageTarget(e) })?;
+                    Open::Texture(Texture { bytes, smaller: images.smaller(image), desc, light: desc.curved(space), sampler })
                 }
                 Seen::Sampler(s) => Open::Sampler(s),
                 Seen::Image(k) => Open::Image(k),
@@ -144,18 +146,18 @@ fn copy(of: &[u8]) -> Result<Vec<u8>, RunError> {
     Ok(out)
 }
 
-/// A pixel's numbers, or the light they stand for; red first.
-fn numbers(p: [u8; 4], format: Format, as_light: bool) -> [f32; 4] {
-    let [r, g, b, a] = if format == Format::Bgra8 { [p[2], p[1], p[0], p[3]] } else { p };
+/// A pixel's numbers, or the light they stand for; red first. Of one that is not there: zeros.
+#[inline]
+fn numbers(bytes: &[u8], desc: ImageDesc, x: usize, y: usize, as_light: bool) -> [f32; 4] {
+    let at = y * desc.width as usize + x;
+    if desc.format == Format::Rgba16F { return bytes.get(at * 8..).and_then(|b| b.first_chunk()).map_or([0.0; 4], halves::numbers); }
+    let p = bytes.get(at * 4..).and_then(|b| b.first_chunk::<4>()).copied().unwrap_or_default();
+    let [r, g, b, a] = if desc.format == Format::Bgra8 { [p[2], p[1], p[0], p[3]] } else { p };
     let n = |v: u8| if as_light { light(v) } else { f32::from(v) / 255.0 };
     [n(r), n(g), n(b), f32::from(a) / 255.0]
 }
 /// The byte nearest to a number; 0 for none.
 pub(super) fn byte(v: f32) -> u8 { (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8 }
-
-fn pixel_at(bytes: &[u8], desc: ImageDesc, x: usize, y: usize) -> [u8; 4] {
-    bytes.get((y * desc.width as usize + x) * 4..).and_then(|b| b.first_chunk()).copied().unwrap_or_default()
-}
 
 impl Texture<'_> {
     /// `n`: a level that there is.
@@ -193,7 +195,7 @@ impl Texture<'_> {
                 Wrap::Border => (0..n).contains(&i).then_some(i),
             };
             match (place(x, size[0], s.wrap[0]), place(y, size[1], s.wrap[1])) {
-                (Some(x), Some(y)) => numbers(pixel_at(bytes, desc, x as usize, y as usize), desc.format, self.light),
+                (Some(x), Some(y)) => numbers(bytes, desc, x as usize, y as usize, self.light),
                 _ => [0.0; 4],
             }
         };
@@ -252,16 +254,21 @@ impl World for Eye<'_, '_> {
     fn pixel(&self, image: u16, at: [i32; 2], level: u32) -> Option<[f32; 4]> {
         let (desc, bytes, as_light) = self.image(image, level)?;
         let (x, y) = inside(desc, at)?;
-        Some(numbers(pixel_at(bytes, desc, x, y), desc.format, as_light))
+        Some(numbers(bytes, desc, x, y, as_light))
     }
     fn set_pixel(&mut self, image: u16, at: [i32; 2], v: [f32; 4]) {
         let (&Open::Image(k), false) = (self.slot(image), self.looks) else { return };
         let Some((_, desc, bytes)) = self.view.images.get_mut(k) else { return };
         let Some((x, y)) = inside(*desc, at) else { return };
+        let at = y * desc.width as usize + x;
+        if desc.format == Format::Rgba16F {
+            if let Some(to) = bytes.get_mut(at * 8..).and_then(|b| b.first_chunk_mut()) { *to = halves::pixel(if desc.color.alpha == Alpha::Opaque { [v[0], v[1], v[2], 1.0] } else { v }); }
+            return;
+        }
         let mut p = v.map(byte);
         if desc.format == Format::Bgra8 { p.swap(0, 2); }
         if desc.color.alpha == Alpha::Opaque { p[3] = 255; }
-        if let Some(to) = bytes.get_mut((y * desc.width as usize + x) * 4..).and_then(|b| b.first_chunk_mut()) { *to = p; }
+        if let Some(to) = bytes.get_mut(at * 4..).and_then(|b| b.first_chunk_mut()) { *to = p; }
     }
     fn image_size(&self, image: u16, level: u32) -> [u32; 2] { self.image(image, level).map_or([0; 2], |(d, ..)| [d.width, d.height]) }
     fn image_levels(&self, image: u16) -> u32 { match self.slot(image) { Open::Texture(t) => t.smaller.len() as u32 + 1, _ => 1 } }

@@ -90,8 +90,8 @@ pub enum Resource {
     /// A buffer that is read, and written if `write`. `bytes`: without the array of open length at its end.
     Storage { bytes: u32, write: bool },
     Texture, Sampler, TextureAndSampler,
-    /// An image whose pixels are read and written one by one.
-    Image { read: bool, write: bool },
+    /// An image whose pixels are read and written one by one. `format`: the one it must have; `None`: as it comes.
+    Image { read: bool, write: bool, format: Option<super::Format> },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binding { pub set: u32, pub binding: u32, pub resource: Resource }

@@ -13,29 +13,35 @@ use core::{ops::Range, sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed}};
 pub enum Holds { Color(Format), Depth, DepthStencil }
 impl Holds {
     /// Bytes a pixel takes, as limits count them.
-    pub fn pixel(self) -> u64 { if self == Holds::DepthStencil { 8 } else { 4 } }
+    pub fn pixel(self) -> u64 { match self { Holds::Color(f) => f.bytes() as u64, Holds::Depth => 4, Holds::DepthStencil => 8 } }
+    /// Those of a pixel that is copied in or out: of depths only the depth.
+    pub fn copied_bytes(self) -> usize { if let Holds::Color(f) = self { f.bytes() } else { 4 } }
+    /// Whether an image of it can be what a shader reads and writes pixel by pixel.
+    pub fn fits(self, k: Kind) -> bool { matches!((self, k), (Holds::Color(f), Kind::Image(want)) if f != Format::Bgra8 && want.is_none_or(|w| w == f)) }
     fn parts(self) -> u32 { match self { Holds::Color(_) => call::COLORS, Holds::Depth => call::DEPTHS, Holds::DepthStencil => call::DEPTHS | call::MARKS } }
     /// What is copied out of it.
     fn copied(self) -> u32 { if matches!(self, Holds::Color(_)) { call::COLORS } else { call::DEPTHS } }
 }
 /// All there is.
-pub(super) const HOLDS: [Holds; 4] = [Holds::Color(Format::Rgba8), Holds::Color(Format::Bgra8), Holds::Depth, Holds::DepthStencil];
+pub(super) const HOLDS: [Holds; 5] = [Holds::Color(Format::Rgba8), Holds::Color(Format::Bgra8), Holds::Color(Format::Rgba16F), Holds::Depth, Holds::DepthStencil];
 pub(super) const DEPTH_FORMAT: u32 = 126;
 pub(super) const MARKS_FORMAT: u32 = 130;
 fn depth_format(holds: Holds) -> u32 { if holds == Holds::DepthStencil { MARKS_FORMAT } else { DEPTH_FORMAT } }
 /// (Images with more than one sample are only drawn on.)
 /// With several `levels` they are only textures.
 pub(super) fn kind(holds: Holds, samples: Samples, levels: u32) -> call::Kind {
-    if let (Holds::Color(f), 2..) = (holds, levels) { return call::Kind { format: formats(f)[0], usage: call::IMAGE_COPY | call::IMAGE_SAMPLED, flags: call::IMAGE_MUTABLE, samples: 1 }; }
-    let more = if samples != Samples::One { call::IMAGE_PASSING } else if holds == Holds::Color(Format::Rgba8) { call::IMAGE_COPY | call::IMAGE_SAMPLED | call::IMAGE_STORAGE } else if matches!(holds, Holds::Color(_)) { call::IMAGE_COPY | call::IMAGE_SAMPLED } else { call::IMAGE_COPY };
+    if let (Holds::Color(f), 2..) = (holds, levels) { return call::Kind { format: formats(f)[0], usage: call::IMAGE_COPY | call::IMAGE_SAMPLED, flags: twice(f), samples: 1 }; }
+    let more = if samples != Samples::One { call::IMAGE_PASSING } else if matches!(holds, Holds::Color(Format::Rgba8 | Format::Rgba16F)) { call::IMAGE_COPY | call::IMAGE_SAMPLED | call::IMAGE_STORAGE } else if matches!(holds, Holds::Color(_)) { call::IMAGE_COPY | call::IMAGE_SAMPLED } else { call::IMAGE_COPY };
     let samples = samples.count() as u32;
     match holds {
-        Holds::Color(f) => call::Kind { format: formats(f)[0], usage: call::IMAGE_COLOR | more, flags: call::IMAGE_MUTABLE, samples },
+        Holds::Color(f) => call::Kind { format: formats(f)[0], usage: call::IMAGE_COLOR | more, flags: twice(f), samples },
         Holds::Depth | Holds::DepthStencil => call::Kind { format: depth_format(holds), usage: call::IMAGE_DEPTH | more, flags: 0, samples },
     }
 }
 /// As its numbers are, and as the light they stand for.
-fn formats(f: Format) -> [u32; 2] { match f { Format::Rgba8 => [37, 43], Format::Bgra8 => [44, 50] } }
+fn formats(f: Format) -> [u32; 2] { match f { Format::Rgba8 => [37, 43], Format::Bgra8 => [44, 50], Format::Rgba16F => [97, 97] } }
+/// One that is seen in both ways says so when it is made.
+fn twice(f: Format) -> u32 { let [a, b] = formats(f); if a == b { 0 } else { call::IMAGE_MUTABLE } }
 fn format_of(f: Format, space: ColorSpace) -> u32 { formats(f)[(space == ColorSpace::Srgb) as usize] }
 
 pub(super) struct Picture { of: Arc<()>, image: call::Image, memory: call::Memory, views: [call::View; 2], size: (u32, u32), levels: u32, holds: Holds, samples: Samples, whole: u64,
@@ -191,7 +197,7 @@ impl<H: Host> Device<H> {
         if width == 0 || height == 0 || width > most || height > most || levels == 0 || levels > most_levels((width, height)) { return Err(Error::Limit); }
         if holds == Holds::Depth && !self.adapter.draws || holds == Holds::DepthStencil && !self.adapter.marks { return Err(Error::Unsupported); }
         // The least it can take, before the device says how much it is.
-        if level_pixels((width, height), levels) * 4 * samples.count() as u64 > self.limits.images - self.used_images { return Err(Error::Limit); }
+        if level_pixels((width, height), levels) * holds.copied_bytes() as u64 * samples.count() as u64 > self.limits.images - self.used_images { return Err(Error::Limit); }
         let (d, image, memory) = (self.device, call::Image(self.name()), call::Memory(self.name()));
         let k = kind(holds, samples, levels);
         let way = HOLDS.iter().position(|h| *h == holds).and_then(|i| self.adapter.image_ways[(samples != Samples::One) as usize][i]);
@@ -199,7 +205,7 @@ impl<H: Host> Device<H> {
         self.done(Until::Called, |s| call::create_image(s, d, (width, height), levels, k, way.map(|w| w.0), image), call::create_image_answer)?;
         let mut views = Vec::new();
         let made = self.image_memory(image, memory).and_then(|whole| {
-            let of = match holds { Holds::Color(f) => vec![(k.format, k.usage & !call::IMAGE_COPY), (formats(f)[1], k.usage & (call::IMAGE_SAMPLED | call::IMAGE_COLOR | call::IMAGE_PASSING))], Holds::Depth | Holds::DepthStencil => vec![(k.format, k.usage & !call::IMAGE_COPY)] };
+            let of = match holds { Holds::Color(f) if formats(f)[0] == formats(f)[1] => vec![(k.format, k.usage & !call::IMAGE_COPY)], Holds::Color(f) => vec![(k.format, k.usage & !call::IMAGE_COPY), (formats(f)[1], k.usage & (call::IMAGE_SAMPLED | call::IMAGE_COLOR | call::IMAGE_PASSING))], Holds::Depth | Holds::DepthStencil => vec![(k.format, k.usage & !call::IMAGE_COPY)] };
             for (format, usage) in of {
                 let v = call::View(self.name());
                 let r = self.done(Until::Called, |s| call::create_view(s, d, image, format, usage, holds.parts(), v), call::create_view_answer);
@@ -246,7 +252,7 @@ impl<H: Host> Device<H> {
         if !i.is_of(&self.of) { return Err(Error::Foreign); }
         let (l, t, r, b) = area.bounds();
         let size = level_size(i.0.size, level);
-        if level >= i.0.levels || r > size.0 as usize || b > size.1 as usize || n != (r - l) * (b - t) * 4 { return Err(Error::Range); }
+        if level >= i.0.levels || r > size.0 as usize || b > size.1 as usize || n != (r - l) * (b - t) * i.0.holds.copied_bytes() { return Err(Error::Range); }
         Ok(())
     }
     /// The buffer images are copied through, and how many rows of so many bytes it takes.
@@ -266,7 +272,7 @@ impl<H: Host> Device<H> {
         self.copies(i, level, area, data.len())?;
         if !matches!(i.0.holds, Holds::Color(_)) { return Err(Error::Unsupported); }
         let (l, t, w, h) = rect(area.bounds());
-        let row = u64::from(w) * 4;
+        let row = u64::from(w) * i.0.holds.copied_bytes() as u64;
         let (b, rows) = self.staging(row, h.into())?;
         let mut top = t;
         for part in data.chunks((rows * row) as usize) {
@@ -281,7 +287,7 @@ impl<H: Host> Device<H> {
     pub fn download(&mut self, i: &Image, level: u32, area: Area, out: &mut [u8]) -> Result<(), Error> {
         self.copies(i, level, area, out.len())?;
         let (l, t, w, h) = rect(area.bounds());
-        let row = u64::from(w) * 4;
+        let row = u64::from(w) * i.0.holds.copied_bytes() as u64;
         let (b, rows) = self.staging(row, h.into())?;
         let mut top = t;
         for part in out.chunks_mut((rows * row) as usize) {
@@ -425,7 +431,7 @@ impl<H: Host> Device<H> {
             let on = on.chain(depth.iter().map(|d| d.view(ColorSpace::Encoded))).chain(mean).collect();
             ways.push((p, self.frame(p, on, size)?));
         }
-        let colors: Vec<_> = targets.iter().map(|t| match t.1 { Load::Clear(v) => v.map(|v| v.max(0.0).min(1.0)), Load::Keep => [0.0; 4] }).collect();
+        let colors: Vec<_> = targets.iter().zip(&formats).map(|(t, f)| match t.1 { Load::Clear(v) if *f == Format::Rgba16F => v, Load::Clear(v) => v.map(|v| v.max(0.0).min(1.0)), Load::Keep => [0.0; 4] }).collect();
         let first = has.map(|_| (match pass.depth { Load::Clear(z) => z, Load::Keep => 1.0 }, match pass.stencil { Load::Clear(m) => m, Load::Keep => 0 }));
         self.work(&needs, |s, c| {
             let mut bound = (0, 0);

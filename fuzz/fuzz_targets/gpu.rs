@@ -11,9 +11,9 @@ use std::collections::BTreeSet;
 mod any;
 
 macro_rules! ours { ($($n:literal)*) => { [$(include_bytes!(concat!("../../gfx/shaders/", $n, ".spv")), include_bytes!(concat!("../../gfx/shaders/", $n, ".o.spv")),)*] } }
-static OURS: [&[u8]; 14] = ours!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "until.comp");
+static OURS: [&[u8]; 16] = ours!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "until.comp" "halves.comp");
 static VERTEX: [&[u8]; 4] = ours!("plain.vert" "world.vert");
-static FRAGMENT: [&[u8]; 20] = ours!("plain.frag" "world.frag" "marks.frag" "show.frag" "slopes.frag" "edges.frag" "levels.frag" "fitting.frag" "split.frag" "pair.frag");
+static FRAGMENT: [&[u8]; 22] = ours!("plain.frag" "world.frag" "marks.frag" "show.frag" "slopes.frag" "edges.frag" "levels.frag" "fitting.frag" "split.frag" "pair.frag" "bright.frag");
 const LIMITS: Limits = Limits { bytes: 1 << 20, images: 1 << 20, objects: 24, steps: 200_000 };
 
 /// The input, byte by byte; zeros after its end.
@@ -37,9 +37,9 @@ fn drawing(f: &mut From) -> Drawing {
         depth: (f.byte() > 128).then_some(Depth { compare: [Compare::Less, Compare::Always, Compare::GreaterEqual][f.byte() as usize % 3], write: true }),
         stencil: (f.byte() > 160).then(|| Stencil { read: f.byte(), write: f.byte(), ..Stencil::both(StencilFace { compare: [Compare::Less, Compare::Always, Compare::NotEqual][f.byte() as usize % 3],
             fail: [StencilOp::Zero, StencilOp::Replace, StencilOp::DecrementClamp][f.byte() as usize % 3], depth_fail: StencilOp::Invert, pass: [StencilOp::IncrementWrap, StencilOp::IncrementClamp, StencilOp::DecrementWrap][f.byte() as usize % 3] }) }),
-        blend: [ColorBlend::Replace, ColorBlend::Over, ColorBlend::Add][f.byte() as usize % 3], space, format: if f.byte() < 200 { Format::Rgba8 } else { Format::Bgra8 },
+        blend: [ColorBlend::Replace, ColorBlend::Over, ColorBlend::Add][f.byte() as usize % 3], space, format: match f.byte() { 0..150 => Format::Rgba8, 150..200 => Format::Rgba16F, _ => Format::Bgra8 },
         samples: if f.byte() < 170 { Samples::One } else { Samples::Four },
-        others: (0..f.byte() as usize % 9 / 2).map(|n| (if n == 1 { Format::Bgra8 } else { Format::Rgba8 }, space)).collect(),
+        others: (0..f.byte() as usize % 9 / 2).map(|n| ([Format::Rgba8, Format::Bgra8, Format::Rgba16F, Format::Rgba8][n], space)).collect(),
     }
 }
 fn viewport(f: &mut From) -> Viewport { let mut v = || f32::from(f.byte()) - 64.0; Viewport { x: v(), y: v(), width: v(), height: v(), near: 0.0, far: 1.0 } }
@@ -166,16 +166,16 @@ fn answered(mut f: From) {
             5 => if let Some(g) = groups.get(i % groups.len().max(1)) { q.run(*g, &vec![1; b as usize * 2], [a.into(), 1, 1]); },
             6 => if let Some(x) = buffers.get(i % buffers.len().max(1)) { q.drop_buffer(*x); },
             7 => if let Some(x) = groups.get(i % groups.len().max(1)) { q.drop_group(*x); },
-            8 => images.push(if a > 230 { q.depth_stencil_image(b.into(), 9) } else if a > 200 { q.depth_image(b.into(), 9) } else if a > 180 { q.texture_of(b.into(), 9, Format::Rgba8, vec![a; b as usize * 36 + usize::from(b == 7)], ColorSpace::Srgb) } else { q.image(a.into(), b.into(), Format::Bgra8) }),
-            9 => if let Some(to) = images.get(i % images.len().max(1)) { let (w, h) = (1 + b as usize % 7 * 100, 1 + i); q.upload(*to, Area::new(0, 3, w, h).unwrap(), vec![op; if b == 255 { 3 } else { w * h * 4 }]); },
-            10 => if let Some(of) = images.get(i % images.len().max(1)) { let (w, h) = (if b == 255 { 70_000 } else { 1 + b as usize % 7 * 100 }, 1 + i); reads.push((q.download(*of, Area::new(1, 0, w, h).unwrap()), w * h * 4)); },
+            8 => images.push(if a < 60 { (q.image(a.into(), b.into(), Format::Rgba16F), 8) } else { (if a > 230 { q.depth_stencil_image(b.into(), 9) } else if a > 200 { q.depth_image(b.into(), 9) } else if a > 180 { q.texture_of(b.into(), 9, Format::Rgba8, vec![a; b as usize * 36 + usize::from(b == 7)], ColorSpace::Srgb) } else { q.image(a.into(), b.into(), Format::Bgra8) }, 4) }),
+            9 => if let Some((to, pixel)) = images.get(i % images.len().max(1)) { let (w, h) = (1 + b as usize % 7 * 100, 1 + i); q.upload(*to, Area::new(0, 3, w, h).unwrap(), vec![op; if b == 255 { 3 } else { w * h * pixel }]); },
+            10 => if let Some((of, pixel)) = images.get(i % images.len().max(1)) { let (w, h) = (if b == 255 { 70_000 } else { 1 + b as usize % 7 * 100 }, 1 + i); reads.push((q.download(*of, Area::new(1, 0, w, h).unwrap()), w * h * pixel)); },
             11 => pipelines.push(q.render((&vec![op; i * 8], "main"), (&vec![op; if a > 250 { PART } else { b as usize }], "main"), drawing(&mut From(&[a, b, op, a, b])))),
-            12 => if let (Some(p), Some(x)) = (pipelines.get(i % pipelines.len().max(1)), images.get(b as usize % images.len().max(1))) { groups.push(q.group(*p, &[(0, 0, Bound::Image(*x)), (0, 1, Bound::Texture(*x, ColorSpace::Srgb))])); },
-            13 => if let (Some(p), Some(x)) = (pipelines.get(i % pipelines.len().max(1)), images.get(b as usize % images.len().max(1))) {
+            12 => if let (Some(p), Some((x, _))) = (pipelines.get(i % pipelines.len().max(1)), images.get(b as usize % images.len().max(1))) { groups.push(q.group(*p, &[(0, 0, Bound::Image(*x)), (0, 1, Bound::Texture(*x, ColorSpace::Srgb))])); },
+            13 => if let (Some(p), Some((x, _))) = (pipelines.get(i % pipelines.len().max(1)), images.get(b as usize % images.len().max(1))) {
                 let d = Draw { group: groups.last().copied(), vertices: buffers.iter().map(|b| (*b, 0)).collect(), push: vec![op; i], ..Draw::new(*p, Viewport::whole(9, 9), 0..3) };
                 let draws = vec![d; if a > 253 { 9000 } else { a as usize % 5 }];
-                let others = images.iter().take(b as usize % 6 / 2).map(|i| Other { image: *i, color: Load::Keep, space: ColorSpace::Srgb }).collect();
-                q.pass(Pass { others, depth_image: images.first().copied().filter(|_| b > 128), stencil: if b > 200 { Load::Clear(b) } else { Load::Keep }, draws, ..Pass::new(*x, Area::new(0, 0, 9, 9).unwrap()) });
+                let others = images.iter().take(b as usize % 6 / 2).map(|(i, _)| Other { image: *i, color: Load::Keep, space: ColorSpace::Srgb }).collect();
+                q.pass(Pass { others, depth_image: images.first().map(|i| i.0).filter(|_| b > 128), stencil: if b > 200 { Load::Clear(b) } else { Load::Keep }, draws, ..Pass::new(*x, Area::new(0, 0, 9, 9).unwrap()) });
             },
             _ => for _ in 0..a % 4 { if let Some(s) = q.step() { heard(s, &mut reads, &mut lost); } },
         }

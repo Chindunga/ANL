@@ -199,9 +199,17 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &State, admin: bool, typing: Opti
     }
     if s.now.on { draw_on(cv, f, s, admin, &button, acc, pal); } else if s.asks(admin) { draw_off(cv, f, s, typing, &button, acc, pal); }
     if !s.msg.is_empty() {
-        let t = f.fit(Face::Regular, T_SMALL, &said(&s.msg), w - 48.0, "\u{2026}");
-        f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 15.0, &t, if s.msg_ok { pal.good } else { pal.bad }, 1.0, 0.0);
+        let r = msg_rect(s, admin, w, h);
+        let t = f.fit(Face::Regular, T_SMALL, &said(&s.msg), r.w - 16.0, "\u{2026}");
+        f.draw(cv, Face::Regular, T_SMALL, r.x + 8.0, r.y + 14.0, &t, if s.msg_ok { pal.good } else { pal.bad }, 1.0, 0.0);
     }
+}
+
+/// Where what was done, or went wrong, is said: at the foot of the page, but below the passphrase where one is asked for, in place of
+/// what is said about it else.
+pub fn msg_rect(s: &State, admin: bool, w: f32, h: f32) -> Rect {
+    let y = if s.asks(admin) { let [one, ..] = s.form(w, h); one.y + one.h + 4.0 } else { h - 29.0 };
+    Rect::new(16.0, y, w - 32.0, 20.0)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -256,8 +264,10 @@ fn draw_off(cv: &mut Canvas, f: &mut Fonts, s: &State, typing: Option<bool>, but
     crate::region::field(cv, f, one, &dots(s.pass.chars().count()), tr("Passphrase"), typing == Some(false), acc, pal);
     if twice { crate::region::field(cv, f, two, &dots(s.again.chars().count()), tr("The same again"), typing == Some(true), acc, pal); }
     button(cv, f, go, tr("Turn on"), if s.ready() { Press::Loud } else { Press::Not });
-    let t = f.fit(Face::Regular, T_SMALL, s.about_pass(), w - 48.0, "\u{2026}");
-    f.draw(cv, Face::Regular, T_SMALL, 24.0, one.y + one.h + 18.0, &t, pal.ink2, 1.0, 0.0);
+    if s.msg.is_empty() {
+        let t = f.fit(Face::Regular, T_SMALL, s.about_pass(), w - 48.0, "\u{2026}");
+        f.draw(cv, Face::Regular, T_SMALL, 24.0, one.y + one.h + 18.0, &t, pal.ink2, 1.0, 0.0);
+    }
 }
 
 #[cfg(test)]

@@ -121,7 +121,7 @@ static VkShaderModule shader(const string &name) {
     return m;
 }
 
-struct Resource { uint32_t set, binding; VkDescriptorType type; Buffer buffer; Image image; VkSampler sampler; string out; bool storage; };
+struct Resource { uint32_t set, binding; VkDescriptorType type; Buffer buffer; Image image; VkSampler sampler; string out; bool storage; uint32_t pixel; };
 struct Out { Buffer buffer; string name; };
 
 int main(int argc, char **argv) try {
@@ -208,11 +208,18 @@ int main(int argc, char **argv) try {
         VK(vkCreateSampler(device, &s, nullptr, &out));
         return out;
     };
+    // How jobs name formats: 0 and 1 are bytes, red or blue first, as numbers or as light; 2 floats of 16 bits.
+    auto format_of = [](uint32_t f, uint32_t light) {
+        const VkFormat all[3][2] = {{VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB}, {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB}, {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT}};
+        require(f < 3 && light < 2, "Unknown format");
+        return all[f][light];
+    };
+    auto pixel = [](VkFormat f) { return f == VK_FORMAT_R16G16B16A16_SFLOAT ? 8u : 4u; };
     auto filled = [&](uint32_t w, uint32_t h, const string &name, VkImageUsageFlags usage, VkImageLayout to, VkFormat f) {
         // All sizes there are, one after the other.
         auto bytes = file(name);
         uint32_t levels = 0;
-        for (size_t at = 0; at < bytes.size(); levels++) at += size_t(max(w >> levels, 1u)) * max(h >> levels, 1u) * 4;
+        for (size_t at = 0; at < bytes.size(); levels++) at += size_t(max(w >> levels, 1u)) * max(h >> levels, 1u) * pixel(f);
         Image m = make_image(w, h, f, usage, 1, levels);
         Buffer from = make_buffer(bytes.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &bytes);
         to_layout(c, m, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -221,7 +228,7 @@ int main(int argc, char **argv) try {
             copy.imageSubresource.mipLevel = n;
             copy.imageExtent = {max(w >> n, 1u), max(h >> n, 1u), 1};
             vkCmdCopyBufferToImage(c, from.buffer, m.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-            copy.bufferOffset += VkDeviceSize(copy.imageExtent.width) * copy.imageExtent.height * 4;
+            copy.bufferOffset += VkDeviceSize(copy.imageExtent.width) * copy.imageExtent.height * pixel(f);
         }
         to_layout(c, m, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, to);
         return m;
@@ -246,9 +253,9 @@ int main(int argc, char **argv) try {
             if (out != "-") outs.push_back({r.buffer, out});
             resources.push_back(r);
         } else if (what == "texture") {
-            uint32_t w, h, srgb, combined;
-            in >> r.set >> r.binding >> w >> h >> name >> srgb >> combined;
-            r.image = filled(w, h, name, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM);
+            uint32_t w, h, f, srgb, combined;
+            in >> r.set >> r.binding >> w >> h >> name >> f >> srgb >> combined;
+            r.image = filled(w, h, name, VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, format_of(f, srgb));
             r.type = combined ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
             if (combined) r.sampler = make_sampler(in);
             resources.push_back(r);
@@ -258,9 +265,10 @@ int main(int argc, char **argv) try {
             r.sampler = make_sampler(in);
             resources.push_back(r);
         } else if (what == "image") {
-            uint32_t w, h;
-            in >> r.set >> r.binding >> w >> h >> name >> r.out;
-            r.image = filled(w, h, name, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_FORMAT_R8G8B8A8_UNORM);
+            uint32_t w, h, f;
+            in >> r.set >> r.binding >> w >> h >> name >> f >> r.out;
+            r.image = filled(w, h, name, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_LAYOUT_GENERAL, format_of(f, 0));
+            r.pixel = pixel(format_of(f, 0));
             r.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             r.storage = true;
             resources.push_back(r);
@@ -292,14 +300,14 @@ int main(int argc, char **argv) try {
             }
         }
         else if (what == "samples") in >> samples;
-        else if (what == "srgb") format = VK_FORMAT_R8G8B8A8_SRGB;
+        else if (what == "format") { uint32_t f, light; in >> f >> light; format = format_of(f, light); }
         else if (what == "other") {
-            uint32_t bgra, light;
+            uint32_t f, light;
             Other o{};
-            in >> bgra >> light;
+            in >> f >> light;
             for (auto &v : o.clear.float32) in >> v;
             in >> o.out;
-            o.format = bgra ? light ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM : light ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+            o.format = format_of(f, light);
             others.push_back(o);
         }
         else if (what == "viewport") in >> viewport.x >> viewport.y >> viewport.width >> viewport.height >> viewport.minDepth >> viewport.maxDepth;
@@ -486,17 +494,17 @@ int main(int argc, char **argv) try {
             vkCmdCopyImageToBuffer(c, from.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b.buffer, 1, &copy);
             outs.push_back({b, name});
         };
-        out(color, VK_IMAGE_ASPECT_COLOR_BIT, 4, color_out);
+        out(color, VK_IMAGE_ASPECT_COLOR_BIT, pixel(format), color_out);
         for (auto &o : others) {
             to_layout(c, o.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            out(o.image, VK_IMAGE_ASPECT_COLOR_BIT, 4, o.out);
+            out(o.image, VK_IMAGE_ASPECT_COLOR_BIT, pixel(o.format), o.out);
         }
         // (What is only there while it is drawn nobody reads.)
         if (samples == 1) out(depth, VK_IMAGE_ASPECT_DEPTH_BIT, 4, depth_out);
         if (marked && samples == 1) out(depth, VK_IMAGE_ASPECT_STENCIL_BIT, 1, stencil_out);
     }
     for (auto &r : resources) if (r.storage) {
-        Buffer b = make_buffer(size_t(r.image.w) * r.image.h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        Buffer b = make_buffer(size_t(r.image.w) * r.image.h * r.pixel, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         to_layout(c, r.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         auto copy = whole(r.image, VK_IMAGE_ASPECT_COLOR_BIT);
         vkCmdCopyImageToBuffer(c, r.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b.buffer, 1, &copy);

@@ -495,6 +495,10 @@ fn backups(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     d.settings.backups.disk = 0;
     d.handle(Event::Key(Key::BackTab), s);
     d.render(); save(d.back(), "backups-has");
+    (d.settings.backups.msg, d.settings.backups.msg_ok) = ("that disk already holds this machine's backups under another passphrase".into(), false);
+    d.settings.backups.now.disks.extend(["One", "Two", "Three"].map(|n| disk(n, "FAT32", "7.9 MiB", false)));
+    d.handle(Event::Key(Key::BackTab), s); d.handle(Event::Key(Key::Tab), s);
+    d.render(); save(d.back(), "backups-wrong");
     d.settings.backups.now = Backups { on: true, disk: "Vault".into(), open: true, every: 60, last: "2026-12-30 05:10".into(), ..Backups::default() };
     d.settings.backups.snaps = (1..15).rev().map(|n| Snap { n, when: format!("2026-12-{:02} 05:10", n + 16), files: format!("{}", 1200 + n), size: format!("{} MiB", 300 + n) }).collect();
     (d.settings.backups.msg, d.settings.backups.msg_ok) = ("backup 2026-12-30 05:10: 1214 files (2 new, 1212 unchanged), 14 KiB written; 3 unreadable".into(), true);

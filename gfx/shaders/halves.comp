@@ -1,0 +1,17 @@
+#version 450
+// Images whose numbers are floats of 16 bits: read by a sampler and one by one, and written, also from beyond their edges.
+layout(local_size_x = 4, local_size_y = 4) in;
+layout(set = 0, binding = 0) uniform sampler2D from;
+layout(set = 0, binding = 1, rgba16f) uniform image2D both;
+layout(set = 0, binding = 2, rgba8) uniform writeonly image2D seen;
+layout(set = 0, binding = 3, std430) buffer Out { vec4 were[]; } o;
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy), size = imageSize(both);
+    if (at.y >= size.y) return;
+    vec4 was = imageLoad(both, at);
+    vec4 near = textureLod(from, (vec2(at) + 0.3) / vec2(size) * 1.5 - 0.2, float(at.x % 5) * 0.5);
+    vec4 one = texelFetch(from, at % textureSize(from, 1), 1);
+    if (at.x < size.x) o.were[at.y * size.x + at.x] = was;
+    imageStore(both, at, vec4(was.rgb * 1.5 + near.rgb, one.a - was.a));
+    imageStore(seen, at, near / (abs(near) + 1.0));
+}

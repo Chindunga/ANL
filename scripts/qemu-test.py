@@ -6863,8 +6863,9 @@ def wheel_files(q, require, what, turn=None):
     folders at the end of the list than at its start. `turn(x, y, steps)` moves there and turns another device's wheel,
     which then has the clicks as well."""
     def by_hand(x, y, n): q.move(x, y); time.sleep(0.4); q.wheel(n)
-    if turn: turn(560, 567, 0); q.pos = (560, 567)
-    n = q.mark(); q.click(560, 567)
+    # (The first disk in the sidebar. With four disks or more the rows are 24 pixels apart, and it is the tenth.)
+    if turn: turn(560, 555, 0); q.pos = (560, 555)
+    n = q.mark(); q.click(560, 555)
     require(r"files: / \(", n, 15)
     seen = []
     for steps in (-15, 15, -15):
@@ -7472,7 +7473,7 @@ if os.environ.get("ONLY") == "nic-vendors":
     nic_vendor_smoke("virtio-net-pci", r"virtio-net-10(?:00|41)")
     print("NIC VENDORS SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
     sys.exit(1 if failures else 0)
-GPUTEST = ["a shader leaves what the interpreter makes of it", "it draws what the interpreter draws", "two pictures come of one pass", "a texture is seen in the size that fits", "large buffers go there and come back", "what is not there or does not fit is refused", "broken shaders are refused",
+GPUTEST = ["a shader leaves what the interpreter makes of it", "it draws what the interpreter draws", "two pictures come of one pass", "light brighter than white is kept", "a texture is seen in the size that fits", "large buffers go there and come back", "what is not there or does not fit is refused", "broken shaders are refused",
            "nobody gets more than the limits", "two workers do not see each other", "work without an end is given up"]
 
 def gpu_worker_checks(q, n, where, limit):

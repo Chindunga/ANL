@@ -46,10 +46,10 @@ pub const GROUP: u32 = 7;
 pub const RUN: u32 = 8;
 
 /// (From here on: version 2. How the longer descriptions are written is in `gfx/src/agx/compute/wire.rs`.)
-/// An image of `a` x `b` pixels, clear or as far as can be, that holds `c` = [`RGBA`], [`BGRA`], [`DEPTH`] or [`DEPTH_MARKS`]. Answer: `a` is its number.
+/// An image of `a` x `b` pixels, clear or as far as can be, that holds `c` = [`RGBA`], [`BGRA`], [`HALVES`], [`DEPTH`] or [`DEPTH_MARKS`]. Answer: `a` is its number.
 /// `d` above 1 (version 3): one of colours that is only a texture, in so many sizes, each half as large as the one before.
 pub const IMAGE: u32 = 9;
-/// The pixels of a part of image `a`, row after row, 4 bytes each: from the shared memory, or into it. The part begins at
+/// The pixels of a part of image `a`, row after row, 4 bytes each (of one with [`HALVES`] 8): from the shared memory, or into it. The part begins at
 /// column `b & 0xFFFF`, row `b >> 16`, and is `c & 0xFFFF` wide and `c >> 16` high. `d` (version 3): in which of its sizes; 0 is its own.
 pub const UPLOAD: u32 = 10;
 pub const DOWNLOAD: u32 = 11;
@@ -70,6 +70,8 @@ pub const BGRA: u32 = 2;
 pub const DEPTH: u32 = 3;
 /// The same with a mark of 8 bits for each pixel, all 0 at first (version 3; and in `RENDER` and `PASS` what is done with them).
 pub const DEPTH_MARKS: u32 = 4;
+/// Colours as four floats of 16 bits each, red first (version 3; and in `RENDER`).
+pub const HALVES: u32 = 5;
 pub const ON_PROCESSOR: u32 = 0;
 pub const ON_DEVICE: u32 = 1;
 

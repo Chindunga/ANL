@@ -5,7 +5,7 @@ use std::collections::HashMap;
 fn op(name: &str) -> u32 {
     let all = [
         ("Undef", 1), ("ExtInstImport", 11), ("MemoryModel", 14), ("EntryPoint", 15), ("ExecutionMode", 16), ("Capability", 17), ("TypeVoid", 19), ("TypeBool", 20), ("TypeInt", 21), ("TypeFloat", 22), ("TypeVector", 23),
-        ("TypeArray", 28), ("TypeRuntimeArray", 29), ("TypeStruct", 30), ("TypePointer", 32), ("TypeFunction", 33), ("Constant", 43), ("Function", 54), ("FunctionParameter", 55), ("FunctionEnd", 56), ("FunctionCall", 57),
+        ("TypeImage", 25), ("TypeArray", 28), ("TypeRuntimeArray", 29), ("TypeStruct", 30), ("TypePointer", 32), ("TypeFunction", 33), ("Constant", 43), ("Function", 54), ("FunctionParameter", 55), ("FunctionEnd", 56), ("FunctionCall", 57),
         ("Variable", 59), ("Load", 61), ("Store", 62), ("AccessChain", 65), ("Decorate", 71), ("MemberDecorate", 72), ("CompositeExtract", 81), ("IAdd", 128), ("FAdd", 129), ("IEqual", 170), ("ULessThan", 176), ("DPdx", 207), ("ControlBarrier", 224), ("Phi", 245),
         ("LoopMerge", 246), ("SelectionMerge", 247), ("Label", 248), ("Branch", 249), ("BranchConditional", 250), ("Unreachable", 255), ("Return", 253),
     ];

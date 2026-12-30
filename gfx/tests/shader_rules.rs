@@ -1,7 +1,7 @@
 //! What the shader checker refuses, and what a shader that goes wrong while it runs leaves behind: nothing.
 #[path = "shaders/asm.rs"]
 mod asm;
-use aurora_gfx::agx::{buffers::{BufferDesc, BufferHandle, BufferPool, Usage}, pipeline::*, resources::ImagePool, shader::{Error, Fault, Shader}, spirv::Stage, Capabilities, SoftwareQueue};
+use aurora_gfx::agx::{buffers::{BufferDesc, BufferHandle, BufferPool, Usage}, pipeline::*, resources::ImagePool, shader::{Error, Fault, Resource, Shader}, spirv::Stage, Capabilities, Format, SoftwareQueue};
 use std::sync::Arc;
 
 /// A compute shader over a buffer `{ uint n; uint v[]; }`, with `body` as what `main` does.
@@ -127,6 +127,16 @@ fn what_is_not_in_the_profile_is_refused_by_name() {
     for (group, ok) in [("16 8 8", true), ("16 8 9", false), ("65536 65536 1", false)] {
         assert_eq!(parse(&compute(group, "", "Return")).is_ok(), ok, "a group of {group}");
     }
+    // An image that is written holds bytes, halves, or what the program gives; one that is only sampled says nothing of it.
+    let image = |sampled, format| compute("1 1 1", &format!("TypeImage %image %float 1 0 0 0 {sampled} {format}\n TypePointer %to_image 0 %image\n Variable %to_image %both 0"), "Load %image %it %both\n Return")
+        .replace("Decorate %data 34 0\n", "Decorate %data 34 0\n Decorate %both 34 0\n Decorate %both 33 3\n");
+    for (format, held) in [(0, None), (2, Some(Format::Rgba16F)), (4, Some(Format::Rgba8))] {
+        let s = parse(&image(2, format)).unwrap();
+        let bound = s.bindings().iter().find(|b| b.binding == 3).map(|b| b.resource);
+        assert_eq!(bound, Some(Resource::Image { read: false, write: false, format: held }), "{format}");
+    }
+    for format in [1, 3, 5, 21, 39, u32::MAX] { refused(image(2, format), 25, "numbers of another kind"); }
+    assert!(parse(&image(1, 0)).is_ok());
     assert!(matches!(Shader::parse(&asm::module(&good), Stage::Compute, "other"), Err(Error::Entry)));
     assert!(matches!(Shader::parse(&asm::module(&good), Stage::Vertex, "main"), Err(Error::Entry)));
 }

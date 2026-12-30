@@ -161,9 +161,12 @@ fn a_disk_with_backups_asks_for_theirs_and_what_was_typed_does_not_stay() {
     keys(&mut d, &mut p, "correct horse");
     key(&mut d, &mut p, Key::Enter);
     assert!(count(&p, "on old") == 1 && !d.settings.backups.msg_ok && d.settings.backups.msg.starts_with("that disk already") && typed(&d) == 0, "{}", d.settings.backups.msg);
+    // That is said right below the field, until the next letter.
+    let below = |d: &Desktop| { let (f, m) = (d.settings.backups.form(r.w, r.h)[0], backups::msg_rect(&d.settings.backups, true, r.w, r.h)); m.y - f.y - f.h };
+    assert!((0.0..8.0).contains(&below(&d)));
     // It can be typed again at once. Escape empties the field first; the window stays.
     keys(&mut d, &mut p, "wrong one");
-    assert_eq!(typed(&d), 9);
+    assert!(typed(&d) == 9 && d.settings.backups.msg.is_empty());
     key(&mut d, &mut p, Key::Escape);
     assert!(typed(&d) == 0 && d.settings.page == backups::PAGE && d.focused() == Some(App::Settings));
     // Another page, another disk, the lock and closing the window: nothing is kept.

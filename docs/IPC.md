@@ -148,7 +148,7 @@ memory plus a doorbell message. Each such protocol has a version:
 | Network (`netd`) | `abi/netipc.rs` | `VERSION` in the control block | 4 |
 | Media decoder (`mediad`) | `abi/mediaipc.rs` | `VERSION` in the control block | 6 |
 | Documents (`pdfd`, and the program that has the document) | `abi/pdfipc.rs` | with the ABI (call `helper_open`, 1.40) | 1 |
-| GPU workers (`gpud`, and the program it computes for) | `abi/gpuipc.rs` | with the ABI (call `helper_open`, 1.46) | 3 (images and drawing; marks (stencil) and four samples as parts with a number at the end of a drawing; requests and words are only added) |
+| GPU workers (`gpud`, and the program it computes for) | `abi/gpuipc.rs` | with the ABI (call `helper_open`, 1.46) | 3 (images and drawing; marks (stencil) and four samples as parts with a number at the end of a drawing; images of halves; requests and words are only added) |
 | Messages to the GPU (`gpud`, `virtio-gpu` and the kernel) | `abi/gpubox.rs` | with the ABI (call `gpu_kick`, 1.46); the three are built together | - |
 | Power port (`powerd`) | `abi/poweripc.rs` | `VERSION` in the control block | 3 |
 | Printing (`printd`) | `abi/printipc.rs` | `VERSION` in the control block | 7 |
