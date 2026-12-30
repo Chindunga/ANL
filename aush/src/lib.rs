@@ -1801,6 +1801,8 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                     .filter(|v| *v < 65534) else { out.push(err(name, "no available user ID")); return; };
                 let home = format!("/home/{}", n);
                 if let Err(e) = self.fs.provision_dir(&home, uid, Sphere::Private) { out.push(err(name, e.as_str())); return; }
+                // (Without them Files makes each when somebody goes there.)
+                let _ = seed::own_folders(&mut self.fs, &home, uid);
                 let (acc, fk) = Account::create(uid, n, false, a[1], &home, self.admin_public());
                 self.accounts.push(acc);
                 self.fs.unlock(uid, fk);

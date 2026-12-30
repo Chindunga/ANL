@@ -6,7 +6,7 @@ use crate::users::{format_users, Account};
 #[cfg(any(test, feature = "test-accounts"))]
 use alloc::vec;
 use crate::apps;
-use aurafs::{AuraFs, BlockDevice, NodeKind, Result, Sphere};
+use aurafs::{AuraFs, BlockDevice, Cred, NodeKind, Result, Sphere};
 
 pub const USERS: &str = "/etc/aura/users";
 pub const PENDING: &str = "aurora-enrollment-v1 ";
@@ -127,6 +127,13 @@ pub fn folders() -> impl Iterator<Item = (String, Sphere)> {
         .chain([(String::from(crate::VPN_DIR), Sphere::Private)]).chain(own.map(|p| (p, Sphere::System)))
 }
 
+/// The folders for a person's own things in their home: what the sidebar of Files shows, and where programs begin to look.
+pub(crate) const OWN: [&str; 4] = ["Documents", "Downloads", "Pictures", "Projects"];
+pub(crate) fn own_folders<D: BlockDevice>(fs: &mut AuraFs<D>, home: &str, uid: u32) -> Result<()> {
+    for f in OWN { let p = alloc::format!("{home}/{f}"); if fs.stat(&Cred::KERNEL, &p).is_err() { fs.provision_dir(&p, uid, Sphere::Private)?; } }
+    Ok(())
+}
+
 fn populate_with<D: BlockDevice>(fs: &mut AuraFs<D>, fixtures: bool) -> Result<()> {
     use NodeKind::*;
     use Sphere::*;
@@ -140,6 +147,8 @@ fn populate_with<D: BlockDevice>(fs: &mut AuraFs<D>, fixtures: bool) -> Result<(
     ]) {
         if o == 0 || fixtures { fs.provision_dir(p, o, s)?; }
     }
+    // (The administrator's, on a new disk.)
+    own_folders(fs, "/root", 0)?;
     let files: &[(&str, u32, Sphere, &str)] = &[
         ("/etc/hostname", 0, System, "aurora\n"),
         ("/etc/os-release", 0, System, "NAME=AuroraOS\nVERSION=0.9.0 (Lumen)\nID=aurora\nFS=aurafs\n"),

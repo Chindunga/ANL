@@ -225,6 +225,17 @@ pub fn downloads(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
     cv.lines(&all.map(|[x0, y0, x1, y1]| [cx + s * x0, cy + s * y0, cx + s * x1, cy + s * y1]), line, c, a);
 }
 
+/// The sun over two hills, in a frame: Pictures.
+pub fn pictures(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
+    if cv.is_turned() { return cv.upright(cx, 0.0, |cv, cx| pictures(cv, cx, cy, s, c, a)); }
+    let line = (s * 0.087).max(0.8);
+    cv.fill_rrect(cx - s * 0.48, cy - s * 0.40, s * 0.96, s * 0.80, s * 0.17, c, a * 0.24);
+    cv.stroke_rrect(cx - s * 0.48, cy - s * 0.40, s * 0.96, s * 0.80, s * 0.17, line, c, a);
+    cv.fill_circle(cx - s * 0.20, cy - s * 0.13, s * 0.09, c, a);
+    cv.lines(&[[cx - s * 0.36, cy + s * 0.25, cx - s * 0.13, cy + s * 0.05], [cx - s * 0.13, cy + s * 0.05, cx + s * 0.01, cy + s * 0.17],
+        [cx + s * 0.01, cy + s * 0.17, cx + s * 0.18, cy - s * 0.06], [cx + s * 0.18, cy - s * 0.06, cx + s * 0.37, cy + s * 0.17]], line, c, a);
+}
+
 /// A window with a prompt in it: Projects.
 pub fn projects(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
     if cv.is_turned() { return cv.upright(cx, 0.0, |cv, cx| projects(cv, cx, cy, s, c, a)); }

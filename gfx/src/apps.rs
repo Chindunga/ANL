@@ -506,19 +506,22 @@ pub fn files_stop(w: f32, h: f32) -> Rect { Rect::new(w - 76.0, h - FOOT + 6.0, 
 
 /// What stands before a row of the sidebar, and large where there is nothing to show of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlaceIcon { Home, Folder, Documents, Downloads, Projects, Trash, Public, Team, Temporary, Disk, Removable }
+pub enum PlaceIcon { Home, Folder, Documents, Downloads, Pictures, Projects, Trash, Public, Team, Temporary, Disk, Removable }
 
 /// Sidebar rows: (label, path, icon). Paths starting with `~` are home-relative.
 /// The DEVICES section is built from [`Provider::volumes`] at run time.
 pub const RAIL_ITEMS: [(&str, &[(&str, &str, PlaceIcon)]); 2] = [
     ("PLACES", &[("Home", "~", PlaceIcon::Home), ("Documents", "~/Documents", PlaceIcon::Documents), ("Downloads", "~/Downloads", PlaceIcon::Downloads),
-        ("Projects", "~/Projects", PlaceIcon::Projects), ("Trash", TRASH, PlaceIcon::Trash)]),
+        ("Pictures", "~/Pictures", PlaceIcon::Pictures), ("Projects", "~/Projects", PlaceIcon::Projects), ("Trash", TRASH, PlaceIcon::Trash)]),
     ("SHARED", &[("Public", "/public", PlaceIcon::Public), ("Team", "/public/Team", PlaceIcon::Team), ("Temporary", "/tmp", PlaceIcon::Temporary)]),
 ];
 
 pub const RAIL_TOP: f32 = 98.0;
-/// How far apart the rows of the places are.
-const RAIL_STEP: f32 = 28.0;
+/// How far apart the rows of the places are, and how near they come to each other to leave room for disks.
+const RAIL_STEP: (f32, f32) = (28.0, 24.0);
+/// Whether this is one of the folders for a person's own things that the sidebar has. One that is missing (an account from before they were
+/// made with it, or somebody deleted it) is not a mistake: it is empty, and made when somebody goes there.
+pub fn own_place(path: &str, home: &str) -> bool { RAIL_ITEMS[0].1.iter().any(|(_, p, _)| p.starts_with("~/") && *p != TRASH && expand(p, home) == path) }
 /// Search pill in the sidebar (opens Find).
 pub const RAIL_SEARCH: (f32, f32, f32, f32) = (12.0, 54.0, RAIL_W - 24.0, 30.0);
 
@@ -529,17 +532,20 @@ pub struct RailRow { pub section: Option<&'static str>, pub name: String, pub pa
 impl RailRow { pub fn rect(&self) -> Rect { Rect::new(10.0, self.y, RAIL_W - 20.0, self.h - 2.0) } }
 
 /// Every rail row for a window `h` high. Devices share what room is left
-/// below SHARED (rows shrink to 24 px, then the rest are left out).
+/// below SHARED (all rows shrink to 24 px, then the rest are left out).
 pub fn rail_rows(devices: &[Vol], h: f32) -> Vec<RailRow> {
     let mut out = Vec::new();
     let mut ry = RAIL_TOP;
+    let places: usize = RAIL_ITEMS.iter().map(|(_, rows)| rows.len()).sum();
+    let left = h - 8.0 - RAIL_TOP - 30.0 * RAIL_ITEMS.len() as f32 - 20.0 - RAIL_STEP.1 * devices.len() as f32;
+    let step = (left / places as f32).clamp(RAIL_STEP.1, RAIL_STEP.0);
     for (title, items) in RAIL_ITEMS.iter() {
         let mut first = true;
         ry += 20.0;
         for (n, p, ic) in items.iter() {
-            out.push(RailRow { section: if first { Some(tr(title)) } else { None }, name: String::from(tr(n)), path: String::from(*p), icon: *ic, y: ry, h: RAIL_STEP });
+            out.push(RailRow { section: if first { Some(tr(title)) } else { None }, name: String::from(tr(n)), path: String::from(*p), icon: *ic, y: ry, h: step });
             first = false;
-            ry += RAIL_STEP;
+            ry += step;
         }
         ry += 10.0;
     }
@@ -782,6 +788,7 @@ pub fn place_icon(cv: &mut Canvas, icon: PlaceIcon, x: f32, y: f32, s: f32, c: C
         PlaceIcon::Folder => icons::folder(cv, x - s * 0.5, y - s * 0.57, s, mix(c, WHITE, 0.15), c),
         PlaceIcon::Documents => icons::documents(cv, x, y, s, c, 1.0),
         PlaceIcon::Downloads => icons::downloads(cv, x, y, s, c, 1.0),
+        PlaceIcon::Pictures => icons::pictures(cv, x, y, s, c, 1.0),
         PlaceIcon::Projects => icons::projects(cv, x, y, s, c, 1.0),
         PlaceIcon::Trash => icons::bin(cv, x, y, s, c, 1.0),
         PlaceIcon::Public => icons::people(cv, x, y, s, c),

@@ -737,12 +737,59 @@ fn a_folder_or_a_disk_goes_and_comes() {
     assert!(t.d.files.path == BIN && t.d.files.error.is_none());
 }
 
+/// The folders for a person's own things are never a mistake: one that is missing counts nothing, and is made when somebody goes there or
+/// lets something go on it. Other folders are not made, nor these on a disk that has no home.
+#[test]
+fn own_places_are_there_when_they_are_needed() {
+    let mut t = T::new();
+    for f in ["Documents", "Downloads", "Pictures", "Projects"] { t.p.all.retain(|p, _| !p.starts_with(&format!("/home/alice/{f}"))); }
+    t.p.all.insert("/home/alice/sun.png".into(), false);
+    t.d.navigate("/home/alice", &mut t.p);
+    let rows = apps::rail_rows(&t.d.files.devices, t.window().h);
+    let count = |t: &T, name: &str| t.d.files.rail_counts[rows.iter().position(|r| r.name == name).unwrap()];
+    for f in ["Documents", "Downloads", "Pictures", "Projects", "Trash"] { assert_eq!(count(&t, f), Some(0), "{f}"); }
+    assert_eq!(count(&t, "Team"), None);
+    t.d.navigate("/home/alice/Pictures", &mut t.p);
+    assert!(t.d.files.error.is_none() && t.d.files.items.is_empty() && t.p.has("/home/alice/Pictures") && !t.p.has("/home/alice/Documents"));
+    t.d.navigate("/home/alice/Letters", &mut t.p);
+    assert!(t.d.files.error.is_some() && !t.p.has("/home/alice/Letters"));
+    // One is deleted while it shows: it stays away until somebody goes there again.
+    t.d.navigate("/home/alice", &mut t.p);
+    t.choose("sun.png");
+    let (w, from) = (t.window(), t.d.files.sel.unwrap());
+    let g = apps::files_layout(&t.d.files, w.w, w.h, 0.0);
+    let s = g.slots.iter().find(|s| s.item == from).unwrap();
+    let to = rows.iter().find(|r| r.name == "Projects").unwrap().rect();
+    let (a, b) = ((w.x + s.x + 20.0, w.y + s.y + s.h * 0.5), (w.x + to.x + 40.0, w.y + to.y + to.h * 0.5));
+    t.at(a.0, a.1);
+    t.button(true);
+    for k in 1..=8 { let k = k as f32 / 8.0; t.at(a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k); }
+    t.button(false);
+    assert!(t.p.has("/home/alice/Projects/sun.png") && !t.p.has("/home/alice/sun.png"), "{:?}", t.p.all);
+    t.p.all.clear();
+    t.d.navigate("/home/alice/Documents", &mut t.p);
+    assert!(t.d.files.error.is_some() && t.p.all.is_empty());
+}
+
+/// The places come nearer to each other before a disk has no room.
+#[test]
+fn places_make_room_for_disks() {
+    let disks = |n: usize| (0..n).map(|i| Vol { name: format!("Disk {i}"), path: format!("/media/{i}"), fs: "FAT32".into(), read_only: false, shared: false }).collect::<Vec<_>>();
+    let places: usize = apps::RAIL_ITEMS.iter().map(|(_, r)| r.len()).sum();
+    for (n, h, shown) in [(0, 486.0, 0), (2, 486.0, 2), (3, 486.0, 3), (4, 486.0, 3), (9, 700.0, 9)] {
+        let all = apps::rail_rows(&disks(n), h);
+        assert_eq!(all.len(), places + shown, "{n} at {h}");
+        assert!(all.windows(2).all(|r| r[0].y + r[0].h <= r[1].y + 0.01) && all.iter().all(|r| r.h >= 23.9 && r.y + r.h <= h), "{n} at {h}");
+        if n < 3 { assert_eq!(all[1].h, 28.0); }
+    }
+}
+
 /// Every place of the sidebar has a sign of its own, at each size it is shown in, and an empty folder shows the one it has.
 #[test]
 fn places_have_signs_of_their_own() {
     use aurora_gfx::canvas::Canvas;
     let all: Vec<_> = apps::RAIL_ITEMS.iter().flat_map(|(_, rows)| rows.iter().map(|r| r.2)).chain([apps::PlaceIcon::Folder, apps::PlaceIcon::Disk, apps::PlaceIcon::Removable]).collect();
-    assert_eq!(all.len(), 11);
+    assert_eq!(all.len(), 12);
     for (side, s) in [(24usize, 15.0f32), (48, 30.0), (64, 40.0)] {
         let drawn: Vec<Vec<u32>> = all.iter().map(|&k| {
             let mut cv = Canvas::new(side, side, 0xFFFFFF);

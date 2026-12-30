@@ -1847,6 +1847,7 @@ impl Desktop {
     }
 
     pub fn navigate(&mut self, path: &str, p: &mut dyn Provider) {
+        self.make_place(path, p);
         self.files.path = path.to_string();
         self.files_read(p);
         self.files.choose(None);
@@ -1855,6 +1856,12 @@ impl Desktop {
         self.trace.push(format!("files: {} ({} items{})", path, self.files.items.len(),
             if self.files.error.is_some() { ", denied" } else { "" }));
         self.mark(App::Files);
+    }
+
+    /// Makes one of the folders for a person's own things, if it is missing.
+    fn make_place(&self, path: &str, p: &mut dyn Provider) {
+        // (A home that cannot be asked, on a disk that is gone, is left alone. What goes wrong is said by whoever goes there.)
+        if apps::own_place(path, &self.home) && p.is_dir(path).is_none() && p.is_dir(&self.home) == Some(true) { let _ = p.file_do(crate::provider::FileDo::Folder, path, ""); }
     }
 
     /// Reads the folder that shows, and how much is in those beside it.
@@ -1881,7 +1888,7 @@ impl Desktop {
         for (key, value) in p.config() {
             match key.as_str() { "now" => self.files.now = value.parse().unwrap_or(0), "timezone" => self.files.zone = value, _ => {} }
         }
-        self.files.rail_counts = counted.iter().map(|c| p.list(c).ok().map(|v| v.len()).or((*c == trash && p.is_dir(c).is_none()).then_some(0))).collect();
+        self.files.rail_counts = counted.iter().map(|c| p.list(c).ok().map(|v| v.len()).or(((*c == trash || apps::own_place(c, &home)) && p.is_dir(c).is_none()).then_some(0))).collect();
         self.files.free = p.free_text_at(&path);
         self.files.note = p.sphere_note(&path);
     }

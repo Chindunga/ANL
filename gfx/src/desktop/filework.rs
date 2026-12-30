@@ -335,6 +335,7 @@ impl Desktop {
         if self.in_trash(dir) { self.file_delete(false, p); return; }
         let what = if volume(first) == volume(dir) { FileDo::Move } else { FileDo::Copy };
         if all.iter().any(|i| within(dir, i)) { return self.file_failed(what, tr("A folder can’t go into itself.")); }
+        self.make_place(dir, p);
         let all = all.into_iter().map(|i| { let to = Self::join(dir, last(&i)); (i, to) }).collect();
         self.files_do(what, all, true, p);
     }

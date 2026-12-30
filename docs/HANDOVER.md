@@ -22,7 +22,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 
 | Revision | Area | What to look at |
 | --- | --- | --- |
-| (the commit with this line) | Stencil (claude) | AGX.md, "Pipelines, groups and passes": `pipeline::Stencil`, `Holds::DepthStencil`, `gpuipc` 3; jobs `counted` and `masked`, rules `stencils` |
+| (the commit with this line) | Places in Files (claude) | GRAPHICS.md, "Working with files in Files": `apps::own_place`, `aush::seed::own_folders`; tests `own_places_are_there_when_they_are_needed`, `places_make_room_for_disks` |
+| `06f2a1e` | Stencil (claude) | AGX.md, "Pipelines, groups and passes": `pipeline::Stencil`, `Holds::DepthStencil`, `gpuipc` 3; jobs `counted` and `masked`, rules `stencils` |
 | `ca50237` | AGX without memory (claude) | AGX.md, "How it is checked"; host test `short`; `Scene::clear`, `gfx/src/desktop/motion.rs` |
 | `8733e4f` | Small pictures in Files (claude) | GRAPHICS.md, "Working with files in Files". `gfx/src/desktop/previews.rs`, `filelist::How`, `kernel/src/still.rs`; test `previews`; `aurora-preview cards` draws it |
 | `b636c11` | Large text (claude) | ACCESSIBILITY.md, "Text size limits": `Fonts::reading`, `draw_in`, `alike`, `largest` in `gfx/src/text.rs`; test `apart` names what is over each other; `LOOK=150 aurora-preview` draws it |

@@ -381,6 +381,8 @@ fn enrol_is_admin_only_and_persists() {
     assert!(text(&s.exec("enrol carol 4444")).contains("only the admin"));
     s.exec("become admin 0000");
     assert!(text(&s.exec("enrol carol 4444")).contains("uid 1002"));
+    // With the folders for their own things, which are theirs.
+    for f in crate::seed::OWN { let n = s.fs.stat(&Cred::KERNEL, &format!("/home/carol/{f}")).unwrap(); assert_eq!((n.owner, n.sphere), (1002, Sphere::Private), "{f}"); }
     let mut s2 = Session::new(AuraFs::mount(s.fs.into_device(), 3).unwrap(), MockHost, "carol");
     assert_eq!(s2.me.uid, 1002);
     assert_eq!(text(&s2.exec("here")), "/home/carol");
@@ -1341,7 +1343,7 @@ fn a_quick_look_shows_how_a_text_begins_to_those_who_may_read_it() {
     let mut s = session("alice");
     s.exec("become alice 1111");
     let me = s.cred();
-    let mut look = |s: &mut Session<RamDisk, MockHost>, name: &str, data: &[u8]| {
+    let look = |s: &mut Session<RamDisk, MockHost>, name: &str, data: &[u8]| {
         let p = format!("/home/alice/{name}");
         s.fs.write_file(&me, &p, data, false).unwrap();
         s.glance(&p, 700, 400)

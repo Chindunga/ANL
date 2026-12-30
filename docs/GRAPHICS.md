@@ -51,6 +51,9 @@ draws the sheet that asks for a name or whether to delete, and three `Provider` 
 [ADR 0011](adr/0011-long-work-in-steps.md), so owners, access lists, labels and volumes count as they do for `dup`,
 `move` and `drop`.
 
+- **The places** in the sidebar and the Go menu: home and the folders in it for a person's own things (Documents, Downloads, Pictures, Projects), the trash, what is
+  shared, and the disks. A new account has these folders (`seed::own_folders`); one that is missing in an older account is empty, not an error, and is made
+  when somebody goes there or lets something go on it (`apps::own_place`). The rows come nearer to each other before a disk has no room.
 - **Nothing is written over.** A copy beside its original, or where the name is taken, gets the next free name ("letter
   copy.txt", "letter copy 2.txt"). A move or a new name that is taken is refused and says so.
 - **Folders are cards over the list of files, or rows in one list with them, or everything is a card.** Three buttons in the title bar change it, and
