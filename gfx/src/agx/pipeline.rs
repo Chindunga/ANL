@@ -291,6 +291,12 @@ pub enum ColorBlend {
     Add,
 }
 
+/// At how many places of each pixel a triangle is looked at. With four its edges are smooth, for little more work: the fragment shader still
+/// gives one colour for a pixel, which the places inside have. (They are Vulkan's: 6,2 14,6 2,10 10,14 of 16.)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Samples { #[default] One, Four }
+impl Samples { pub const fn count(self) -> usize { match self { Samples::One => 1, Samples::Four => 4 } } }
+
 /// The fixed part of drawing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Drawing {
@@ -299,11 +305,13 @@ pub struct Drawing {
     /// `Encoded`: it gives the image's numbers.
     pub space: ColorSpace,
     pub format: Format,
+    /// The same for all pipelines of a [`Pass`].
+    pub samples: Samples,
 }
 impl Drawing {
     /// Triangles that replace what is there, without vertex buffers and depth.
     pub fn new(format: Format) -> Self {
-        Self { buffers: Vec::new(), topology: Topology::Triangles, cull: Cull::None, front: Front::CounterClockwise, depth: None, stencil: None, blend: ColorBlend::Replace, space: ColorSpace::Encoded, format }
+        Self { buffers: Vec::new(), topology: Topology::Triangles, cull: Cull::None, front: Front::CounterClockwise, depth: None, stencil: None, blend: ColorBlend::Replace, space: ColorSpace::Encoded, format, samples: Samples::One }
     }
 }
 
@@ -408,8 +416,17 @@ impl Draw {
 pub enum Load<T> { Keep, Clear(T) }
 
 /// Draws on one image, inside `area`. `stencil`: the marks at first. `color`: what a clear leaves, given as the pipeline's shaders give colours, in `space`.
+///
+/// A pass of pipelines with [`Samples::Four`] has its own colours, depths and marks, four of each for a pixel, and only while it lasts: it has no
+/// depth image, begins with colours of its own (and with depths and marks if a pipeline looks at them), and leaves the mean of the
+/// four colours in the image: of their light if `space` is [`ColorSpace::Srgb`].
 #[derive(Clone)]
 pub struct Pass { pub area: Area, pub color: Load<[f32; 4]>, pub space: ColorSpace, pub depth: Load<f32>, pub stencil: Load<u8>, pub draws: Vec<Draw> }
+
+impl Pass {
+    /// Of its pipelines.
+    pub fn samples(&self) -> Samples { self.draws.first().map_or(Samples::One, |d| d.pipeline.how.samples) }
+}
 
 /// How near each pixel is, from 0 to 1, and its mark if there are such.
 pub struct DepthImage { width: u32, height: u32, values: Vec<f32>, marks: Option<Vec<u8>> }
@@ -461,12 +478,15 @@ impl SoftwareQueue {
         super::inside(pass.area, desc).map_err(refused)?;
         if depth.as_ref().is_some_and(|d| (d.width, d.height) != (desc.width, desc.height)) { return Err(RunError::Target { draw: 0 }); }
         if pass.draws.len() > MAX_DRAWS { return Err(RunError::Range { draw: MAX_DRAWS }); }
-        let marks = depth.as_ref().is_some_and(|d| d.marks.is_some());
-        if pass.depth != Load::Keep && depth.is_none() || pass.stencil != Load::Keep && !marks { return Err(RunError::Target { draw: 0 }); }
+        let samples = pass.samples();
+        // What the draws find: depths, and marks.
+        let (deep, marks) = if samples == Samples::One { (depth.is_some(), depth.as_ref().is_some_and(|d| d.marks.is_some())) } else { (pass.depth != Load::Keep, pass.stencil != Load::Keep) };
+        if samples != Samples::One && (depth.is_some() || pass.color == Load::Keep) || pass.depth != Load::Keep && !deep || pass.stencil != Load::Keep && !marks { return Err(RunError::Target { draw: 0 }); }
         if let Load::Clear(z) = pass.depth { if !(0.0..=1.0).contains(&z) { return Err(RunError::Range { draw: 0 }); } }
         for (n, d) in pass.draws.iter().enumerate() {
             check_groups(&d.pipeline.layout, &d.groups, &d.push, n)?;
-            if d.pipeline.how.format != desc.format || d.pipeline.how.depth.is_some() && depth.is_none() || d.pipeline.how.stencil.is_some() && !marks { return Err(RunError::Target { draw: n }); }
+            let how = &d.pipeline.how;
+            if how.format != desc.format || how.samples != samples || how.depth.is_some() && !deep || how.stencil.is_some() && !marks { return Err(RunError::Target { draw: n }); }
             if !d.viewport.valid() || d.vertex_buffers.len() != d.pipeline.how.buffers.len() { return Err(RunError::Range { draw: n }); }
             if d.range.start > d.range.end || d.copies.start > d.copies.end || d.range.len() as u64 * d.copies.len().max(1) as u64 > u64::from(MAX_VERTICES) { return Err(RunError::Range { draw: n }); }
         }
@@ -475,14 +495,9 @@ impl SoftwareQueue {
         let mut canvas = draw::Canvas::new(pass, images, target, depth.as_deref())?;
         let mut left = self.steps_left();
         for (n, d) in pass.draws.iter().enumerate() { canvas.draw(d, n, &mut world, images, buffers, &mut left)?; }
-        let (pixels, depths, marks) = canvas.done();
         self.run(|| {
             world.keep(images, buffers);
-            if let Ok((_, to)) = images.color_attachment_mut(target) { to.copy_from_slice(&pixels); }
-            if let Some(d) = depth {
-                if let Some(new) = depths { d.values = new; }
-                if marks.is_some() { d.marks = marks; }
-            }
+            if let Ok((_, to)) = images.color_attachment_mut(target) { canvas.leave(to, depth); }
         }).map_err(refused)
     }
 

@@ -1,5 +1,5 @@
 //! What an app asks of the GPU worker, against the worker's own side of it (`gfx::agx::compute::serve`) on the processor.
-use appkit::gpu::{Area, Attribute, Bound, ColorSpace, Compare, Depth, Draw, Drawing, Error, Filter, Format, Gone, IndexFormat, Kind, Load, Pass, Queue, Said, Sampler, Stencil, StencilFace, StencilOp, VertexBuffer, VertexFormat, Viewport, What, Wire, Wrap, PART};
+use appkit::gpu::{Area, Attribute, Bound, ColorSpace, Compare, Depth, Draw, Drawing, Error, Filter, Format, Gone, IndexFormat, Kind, Load, Pass, Queue, Said, Sampler, Samples, Stencil, StencilFace, StencilOp, VertexBuffer, VertexFormat, Viewport, What, Wire, Wrap, PART};
 use gfx::agx::compute::{serve::{ipc, serve, Shared}, Limits, Nowhere, Worker};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -208,6 +208,34 @@ fn marks_say_where_is_drawn() {
         let (x, y) = (i % 8, i / 8);
         let here = (2..6).contains(&x) && (2..6).contains(&y) && !(x < 4 && y < 4);
         assert_eq!(p, if here { [51, 102, 153, 255] } else { [0; 4] }, "at {x}, {y}");
+    }
+}
+
+/// A square that ends in the middle of pixels: they have half of its colour. The pass has depths of its own, and takes no others.
+#[test]
+fn four_samples_make_edges_smooth() {
+    let mut q = Queue::new(Line::new(Limits::default()));
+    let how = |samples| Drawing { samples, depth: Some(Depth { compare: Compare::Less, write: true }), ..drawing(None) };
+    let mut shaders = |how| q.render((shader!("plain.vert"), "main"), (shader!("plain.frag"), "main"), how);
+    let (four, one) = (shaders(how(Samples::Four)), shaders(how(Samples::One)));
+    let (a, z) = (q.image(8, 8, Format::Rgba8), q.depth_image(8, 8));
+    let corners = q.buffer(128, Kind::Vertex);
+    q.write(corners, 0, [[-1.0f32, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]].iter().flat_map(|c| [c[0], c[1], 0.25, 1.0, 1.0, 1.0, 1.0, 1.0]).flat_map(f32::to_le_bytes).collect());
+    let order = q.buffer(12, Kind::Index);
+    q.write(order, 0, [0u16, 1, 2, 2, 1, 3].iter().flat_map(|i| i.to_le_bytes()).collect());
+    let square = |p| Draw { push: vec![0; 4], vertices: vec![(corners, 0)], indices: Some((order, 0, IndexFormat::U16)), ..Draw::new(p, Viewport { x: 2.5, y: 1.0, width: 4.0, height: 4.0, near: 0.0, far: 1.0 }, 0..6) };
+    let pass = Pass { color: Load::Clear([0.0; 4]), depth: Load::Clear(1.0), draws: vec![square(four), square(four)], ..Pass::new(a, area(0, 0, 8, 8)) };
+    let good = q.pass(pass.clone());
+    let bad = [Pass { depth_image: Some(z), ..pass.clone() }, Pass { color: Load::Keep, ..pass.clone() }, Pass { depth: Load::Keep, ..pass.clone() }, Pass { draws: vec![square(four), square(one)], ..pass }].map(|p| q.pass(p));
+    let got = q.download(a, area(0, 0, 8, 8));
+    let s = all(&mut q);
+    assert_eq!(s[1], Said::Done(good));
+    for (s, b) in s[2..6].iter().zip(bad) { assert_eq!(*s, Said::Refused(What::Run(b), Error::Wrong)); }
+    let Said::Data(r, d) = &s[6] else { panic!("{:?}", s[6]) };
+    assert_eq!(*r, got);
+    for (i, p) in d.chunks(4).enumerate() {
+        let v = if !(1..5).contains(&(i / 8)) { 0 } else { match i % 8 { 2 | 6 => 128, 3..=5 => 255, _ => 0 } };
+        assert_eq!(p, [v; 4], "at {}, {}", i % 8, i / 8);
     }
 }
 

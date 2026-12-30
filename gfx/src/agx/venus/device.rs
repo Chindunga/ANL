@@ -4,7 +4,7 @@
 //! One piece of work runs at a time, and a call returns when it is done, so nothing is ever freed under the GPU's hands.
 //! A device that stops answering, or answers nonsense, is lost: from then on every call says so, and nothing is sent.
 use super::{call::{self, Arranged, Descriptor, Memories, Properties, Source, Write}, wire::{Garbled, Reply, Stream, TooLong}};
-use crate::agx::{pipeline::{Kind, Layout, Sampler}, render::ColorSpace, shader::{Port, Resource, Shader}, spirv::{Module, Stage}};
+use crate::agx::{pipeline::{Kind, Layout, Sampler, Samples}, render::ColorSpace, shader::{Port, Resource, Shader}, spirv::{Module, Stage}};
 use alloc::{string::String, sync::Arc, vec::Vec};
 
 mod draw;
@@ -140,8 +140,8 @@ pub struct Adapter { pub properties: Properties, pub memories: Memories, pub fam
     pub features: u64,
     /// How its memory is shared.
     way: u32,
-    /// The same for images, by [`draw::HOLDS`]; none where they need not be shared.
-    image_ways: [Option<u32>; draw::HOLDS.len()],
+    /// The same for images, by [`draw::HOLDS`], and for those with four samples; none where they need not be shared.
+    image_ways: [[Option<u32>; draw::HOLDS.len()]; 2],
     /// The newest version of Vulkan both sides speak.
     pub version: u32 }
 
@@ -209,10 +209,13 @@ impl<H: Host> Device<H> {
             }
             let Some(way) = way else { continue };
             // The other side makes all memory that this side could see shareable. Where that is all there is, images must say so.
-            let mut ways = [None; draw::HOLDS.len()];
+            let mut ways = [[None; draw::HOLDS.len()]; 2];
             if memories.kinds.iter().all(|k| k.0 & call::MEMORY_VISIBLE != 0) {
-                for (to, holds) in ways.iter_mut().zip(draw::HOLDS) {
-                    if ask(&mut host, &mut s, Until::Called, |s| call::image_shareable(s, d, draw::kind(holds), way), call::image_shareable_answer)? { *to = Some(way); }
+                for (ways, samples) in ways.iter_mut().zip([Samples::One, Samples::Four]) {
+                    for (to, holds) in ways.iter_mut().zip(draw::HOLDS) {
+                        let k = draw::kind(holds, samples);
+                        if ask(&mut host, &mut s, Until::Called, |s| call::image_shareable(s, d, k, way), |r| call::image_shareable_answer(r, k.samples))? { *to = Some(way); }
+                    }
                 }
             }
             let rank = match properties.kind { 2 => 4, 1 => 3, 3 => 2, 4 => 1, _ => 0 };
@@ -232,7 +235,7 @@ impl<H: Host> Device<H> {
     pub fn used(&self) -> u64 { self.used + self.used_images }
     /// Bytes of the buffers there are, as they were asked for. (Those for copying nobody asked for.)
     pub fn asked(&self) -> u64 { self.buffers.iter().filter(|b| b.what != Use::Copy).map(|b| b.bytes).sum() }
-    pub fn asked_images(&self) -> u64 { self.images.iter().map(|i| i.asked()).sum() }
+    pub fn asked_images(&self) -> u64 { self.images.iter().filter(|i| !self.passing(i)).map(|i| i.asked()).sum() }
     pub fn host(&mut self) -> &mut H { &mut self.host }
 
     fn name(&mut self) -> u64 { self.next += 1; self.next }

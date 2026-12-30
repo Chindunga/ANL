@@ -39,7 +39,7 @@ const BLACK: Load<[f32; 4]> = Load::Clear([0.0, 0.0, 0.0, 1.0]);
 pub fn broken<H: Host>(w: &mut Worker<H>) -> Vec<String> {
     let mut s = Seen { wrong: Vec::new() };
     type Part<H> = fn(&mut Worker<H>, &mut Seen) -> Result<(), Error>;
-    let parts: [(&str, Part<H>); 7] = [("images", images), ("order", order), ("depths", depths), ("stencils", stencils), ("textures", textures), ("marks", marks), ("refusals", refusals)];
+    let parts: [(&str, Part<H>); 8] = [("images", images), ("order", order), ("depths", depths), ("stencils", stencils), ("samples", samples), ("textures", textures), ("marks", marks), ("refusals", refusals)];
     for (name, part) in parts {
         let from = w.last();
         part(w, &mut s).unwrap_or_else(|e| s.wrong.push(format!("{name}: {e:?}")));
@@ -198,6 +198,65 @@ fn stencils<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
     Ok(())
 }
 
+/// Four samples for each pixel: what is covered in part has as much of the colour as of its places are inside, and depths and marks are asked at
+/// each of them.
+fn samples<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
+    let t = w.image(SIZE.0, SIZE.1, RGBA)?;
+    let mut shape = |b, z, c| filled(w, &block(b, z, c), Use::Vertex);
+    let (left, near, whole) = (shape((0, 0, 8, 12), 0.5, [1.0, 0.0, 0.0, 1.0])?, shape((0, 0, 16, 6), 0.25, [0.0, 0.0, 1.0, 1.0])?, shape((0, 0, 16, 12), 0.5, [0.0, 1.0, 0.0, 1.0])?);
+    let mut with = |f: &dyn Fn(&mut Drawing)| { let mut d = Drawing { samples: Samples::Four, ..drawing(None, Format::Rgba8, ColorSpace::Encoded) }; f(&mut d); pipeline(w, "plain.frag.o", d) };
+    let (plain, light) = (with(&|_| {})?, with(&|d| d.space = ColorSpace::Srgb)?);
+    let deep = with(&|d| d.depth = Some(Depth { compare: Compare::Less, write: true }))?;
+    let (sets, asks) = (with(&|d| d.stencil = Some(Stencil::both(StencilFace { pass: StencilOp::Replace, ..StencilFace::NONE })))?, with(&|d| d.stencil = Some(Stencil::both(StencilFace { compare: Compare::Equal, ..StencilFace::NONE })))?);
+    let mixed = with(&|d| d.blend = ColorBlend::Add)?;
+    let one = pipeline(w, "plain.frag.o", drawing(None, Format::Rgba8, ColorSpace::Encoded))?;
+    // Moved by a part of a pixel.
+    let moved = |p, v, x: f32, y: f32| { let mut d = draw(p, None, words(&[0]), v); (d.viewport.x, d.viewport.y) = (x, y); d };
+    let own = |draws| Pass { depth: Load::Clear(1.0), stencil: Load::Clear(0), ..pass(t, None, BLACK, draws) };
+    let mut like = |what: &str, got: Vec<[u8; 4]>, want: &[[u8; 4]]| {
+        let near = got.len() == want.len() && got.iter().flatten().zip(want.iter().flatten()).all(|(a, b)| a.abs_diff(*b) <= 1);
+        s.is(what, if near { Ok(()) } else { Err(got) }, Ok(()));
+    };
+    let see = |w: &mut Worker<H>, places: &[(u32, u32)]| pixels(w, t, SIZE).map(|p| places.iter().map(|&(x, y)| at(&p, x, y)).collect::<Vec<_>>());
+    let red = |v: u8| [v, 0, 0, 255];
+    // At 2, 6, 10 and 14 of 16 there is one place each, across and down.
+    for (by, first, last) in [(0.0, 4, 0), (0.1, 4, 0), (0.25, 3, 1), (0.5, 2, 2), (0.75, 1, 3), (0.9, 0, 4)] {
+        for (space, p, shades) in [(ColorSpace::Encoded, plain, [0, 64, 128, 191, 255]), (ColorSpace::Srgb, light, [0, 137, 188, 225, 255])] {
+            w.pass(&Pass { space, ..pass(t, None, BLACK, vec![moved(p, left, by, 0.0)]) })?;
+            like(&format!("{by} to the right, {space:?}"), see(w, &[(0, 5), (1, 5), (7, 5), (8, 5), (9, 5)])?, &[red(shades[first]), red(255), red(255), red(shades[last]), red(0)]);
+        }
+        w.pass(&pass(t, None, BLACK, vec![moved(plain, near, 0.0, by)]))?;
+        let blue = |n: usize| [0, 0, [0, 64, 128, 191, 255][n], 255];
+        like(&format!("{by} down"), see(w, &[(3, 0), (3, 1), (3, 6), (3, 7)])?, &[blue(first), blue(4), blue(last), blue(0)]);
+    }
+    // The mean is taken as the pass says, whoever drew last.
+    w.pass(&pass(t, None, BLACK, vec![moved(light, left, 0.5, 0.0)]))?;
+    like("the mean of numbers", see(w, &[(0, 3), (4, 3)])?, &[red(128), red(255)]);
+    w.pass(&Pass { space: ColorSpace::Srgb, ..pass(t, None, BLACK, vec![moved(light, near, 0.0, 0.5), moved(plain, left, 0.5, 0.0)]) })?;
+    like("the mean of light", see(w, &[(0, 9), (0, 0), (4, 3), (12, 0), (12, 6)])?, &[red(188), [188, 0, 137, 255], red(255), [0, 0, 188, 255], [0, 0, 188, 255]]);
+    // What is behind is seen where the front one leaves places free, and what is marked is there for the next draw; both are gone after the pass.
+    for again in 0..2 {
+        w.pass(&own(vec![moved(deep, near, 0.0, 0.5), moved(deep, whole, 0.0, 0.0)]))?;
+        like(&format!("depths, {again}"), see(w, &[(5, 0), (5, 3), (5, 6), (5, 7)])?, &[[0, 128, 128, 255], [0, 0, 255, 255], [0, 128, 128, 255], [0, 255, 0, 255]]);
+        w.pass(&own(vec![Draw { mark: 1, ..moved(sets, left, 0.5, 0.0) }, Draw { mark: 1, ..moved(asks, whole, 0.0, 0.0) }]))?;
+        like(&format!("marks, {again}"), see(w, &[(0, 2), (4, 2), (8, 2), (9, 2)])?, &[[0, 128, 0, 255], [0, 255, 0, 255], [0, 128, 0, 255], red(0)]);
+    }
+    // Mixed at each place, inside the area, in as many triangles as there are.
+    w.pass(&Pass { area: part(0, 0, 4, 12), ..pass(t, None, Load::Clear([0.0, 0.0, 0.2, 1.0]), vec![moved(mixed, left, 0.25, 0.0), moved(mixed, whole, 0.25, 0.0)]) })?;
+    like("added", see(w, &[(0, 8), (2, 8), (4, 2), (9, 2)])?, &[[191, 191, 51, 255], [255, 255, 51, 255], [0, 255, 0, 255], red(0)]);
+    // Refused, and nothing of it drawn.
+    let before = pixels(w, t, SIZE)?;
+    let (d, m) = (w.image(SIZE.0, SIZE.1, Holds::Depth)?, w.image(SIZE.0, SIZE.1, Holds::DepthStencil)?);
+    let good = moved(plain, whole, 0.0, 0.0);
+    for (what, p) in [
+        ("four and one", pass(t, None, BLACK, vec![good.clone(), moved(one, whole, 0.0, 0.0)])), ("one and four", pass(t, None, BLACK, vec![moved(one, whole, 0.0, 0.0), good.clone()])),
+        ("a depth image", pass(t, Some(d), BLACK, vec![good.clone()])), ("marks as well", Pass { stencil: Load::Clear(0), ..pass(t, Some(m), BLACK, vec![good.clone()]) }), ("colours from before", pass(t, None, Load::Keep, vec![good])),
+        ("no depths at first", Pass { depth: Load::Keep, ..own(vec![moved(deep, whole, 0.0, 0.0)]) }), ("no marks at first", Pass { stencil: Load::Keep, ..own(vec![moved(asks, whole, 0.0, 0.0)]) }),
+    ] { s.is(what, w.pass(&p), Err(Error::Target)); }
+    s.is("after what was refused", pixels(w, t, SIZE)? == before, true);
+    Ok(())
+}
+
 /// What was drawn is a texture for the next picture, and what a shader computed, too.
 fn textures<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
     let (a, b) = (w.image(SIZE.0, SIZE.1, RGBA)?, w.image(SIZE.0, SIZE.1, BGRA)?);
@@ -322,4 +381,22 @@ pub fn beyond<H: Host>(mut w: Worker<H>) {
     assert_eq!(w.used_images(), 4096);
     w.image(1024, 2, BGRA).unwrap();
     w.drop(b).unwrap();
+    // What a pass has of its own is within them as well, and makes room for the next image.
+    for id in 1..=w.last() { let _ = w.drop(id); }
+    let four = pipeline(&mut w, "plain.frag", Drawing { samples: Samples::Four, ..drawing(Some(Depth { compare: Compare::Less, write: true }), Format::Rgba8, ColorSpace::Encoded) }).unwrap();
+    let v = filled(&mut w, &block((0, 0, 16, 12), 0.5, [1.0; 4]), Use::Vertex).unwrap();
+    let rows = |of: u64| (images / 4096 / of) as u32;
+    let small = w.image(1024, rows(10), RGBA).unwrap();
+    let mut p = Pass { depth: Load::Clear(1.0), ..pass(small, None, BLACK, vec![draw(four, None, words(&[0]), v)]) };
+    w.pass(&p).unwrap();
+    assert_eq!(w.used_images(), u64::from(rows(10)) * 4096);
+    let more = w.image(1024, rows(2), BGRA).unwrap();
+    assert_eq!(w.pass(&p), Err(Error::Limit));
+    w.drop(more).unwrap();
+    w.pass(&p).unwrap();
+    w.drop(small).unwrap();
+    p.target = w.image(1024, rows(8), RGBA).unwrap();
+    assert_eq!(w.pass(&p), Err(Error::Limit));
+    p.depth = Load::Keep;
+    assert_eq!(w.pass(&p), Err(Error::Target));
 }

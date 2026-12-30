@@ -94,6 +94,15 @@ fn picture([first, second, depths, corners, blocks, odd, show, group]: [u32; 8])
     let two = alloc::vec![draw(blocks, None, alloc::vec![0; 4], 6..246), draw(odd, None, alloc::vec![0; 4], 0..6)];
     [pass(first, Some(depths), Load::Clear(1.0), Load::Clear(4), two), pass(second, None, Load::Keep, Load::Keep, alloc::vec![draw(show, Some(group), by, 0..6)])]
 }
+/// The blocks once more, half a pixel to the right and a quarter down, with four samples for each pixel and depths and marks of the pass's own.
+fn smooth([target, corners, blocks]: [u32; 3]) -> compute::Pass {
+    let [mut p, _] = picture([target, 0, 0, corners, blocks, blocks, 0, 0]);
+    p.depth_image = None;
+    for d in &mut p.draws { (d.viewport.x, d.viewport.y) = (0.5, 0.25); }
+    p
+}
+/// Whether two pictures are the same but for the last bit of a mean.
+fn alike(a: &[u8], b: &[u8]) -> bool { a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1) }
 /// How the pipelines of the first picture draw: every block one more, or the other way round where it is behind another.
 fn blocks() -> Drawing {
     let how = StencilFace { pass: StencilOp::IncrementWrap, depth_fail: StencilOp::Invert, ..StencilFace::NONE };
@@ -121,9 +130,9 @@ fn corners() -> Vec<u8> {
     }
     all
 }
-/// The second picture as the interpreter in this process draws it.
-fn drawn_here(corners: &[u8]) -> Result<Vec<u8>, compute::Error> {
-    let mut w = Worker::<Nowhere>::on_processor(Limits { images: 2 << 20, ..Limits::default() });
+/// The second picture and the smooth one as the interpreter in this process draws them.
+fn drawn_here(corners: &[u8]) -> Result<[Vec<u8>; 2], compute::Error> {
+    let mut w = Worker::<Nowhere>::on_processor(Limits { images: 5 << 20, ..Limits::default() });
     let (first, second, depths) = (w.image(WIDE, HIGH, Holds::Color(Format::Rgba8))?, w.image(WIDE, HIGH, Holds::Color(Format::Bgra8))?, w.image(WIDE, HIGH, Holds::DepthStencil)?);
     let b = w.buffer(corners.len() as u64, Use::Vertex)?;
     w.write(b, 0, corners)?;
@@ -131,8 +140,12 @@ fn drawn_here(corners: &[u8]) -> Result<Vec<u8>, compute::Error> {
     let show = w.render((PLAIN[0], "main"), (SHOW, "main"), drawing(Format::Bgra8))?;
     let group = w.group(show, &looks(first))?;
     for p in picture([first, second, depths, b, blocks?, odd?, show, group]) { w.pass(&p)?; }
-    let mut out = alloc::vec![0; (WIDE * HIGH * 4) as usize];
-    w.download(second, Area::new(0, 0, WIDE as usize, HIGH as usize).map_err(|_| compute::Error::Range)?, &mut out)?;
+    let mut out = [0; 2].map(|_: u8| alloc::vec![0; (WIDE * HIGH * 4) as usize]);
+    let area = Area::new(0, 0, WIDE as usize, HIGH as usize).map_err(|_| compute::Error::Range)?;
+    w.download(second, area, &mut out[0])?;
+    let four = w.render((PLAIN[0], "main"), (PLAIN[1], "main"), Drawing { samples: Samples::Four, ..self::blocks() })?;
+    w.pass(&smooth([first, b, four]))?;
+    w.download(first, area, &mut out[1])?;
     Ok(out)
 }
 fn draws(g: &mut Gpu) -> Result<bool, Error> {
@@ -151,7 +164,14 @@ fn draws(g: &mut Gpu) -> Result<bool, Error> {
     let mut out = alloc::vec![0; (WIDE * HIGH * 4) as usize];
     g.download(second, (0, 0), (WIDE, HIGH), &mut out)?;
     Line::new().s("gputest: 8 times two pictures of 320x200 in ").u(uptime_ms() - t1).s(" ms, made ready in ").u(t1 - t0).s(" ms").say();
-    let mut good = drawn_here(&data).is_ok_and(|h| h == out);
+    let four = g.render(PLAIN[0], PLAIN[1], &wire::drawing(&Drawing { samples: Samples::Four, ..self::blocks() }))?;
+    let t2 = uptime_ms();
+    for _ in 0..8 { g.pass(&wire::pass(&smooth([first.0, b.0, four.0])))?; }
+    let mut fine = alloc::vec![0; out.len()];
+    g.download(first, (0, 0), (WIDE, HIGH), &mut fine)?;
+    Line::new().s("gputest: 8 times one with four samples for each pixel in ").u(uptime_ms() - t2).s(" ms").say();
+    let mut good = drawn_here(&data).is_ok_and(|h| h[0] == out && alike(&h[1], &fine));
+    good &= g.pass(&wire::pass(&compute::Pass { depth_image: Some(depths.0), ..smooth([first.0, b.0, four.0]) })) == Err(Error::Wrong);
     // A picture on itself, a pass that is cut off, corners that are not there: refused, and nothing else.
     let mut wrong = wire::pass(&picture([second.0, first.0, depths.0, b.0, blocks.0, odd.0, show.0, group.0])[1]);
     good &= g.pass(&wrong) == Err(Error::Wrong);
@@ -160,7 +180,7 @@ fn draws(g: &mut Gpu) -> Result<bool, Error> {
     good &= g.pass(&wire::pass(&picture([first.0, second.0, depths.0, depths.0, blocks.0, odd.0, show.0, group.0])[0])) == Err(Error::Wrong);
     good &= g.render(PLAIN[1], PLAIN[0], &wire::drawing(&drawing(Format::Rgba8))).is_err() && g.image(20000, 1, RGBA) == Err(Error::Limit);
     for i in [first, second, depths] { g.drop_image(i)?; }
-    for p in [blocks, odd, show] { g.drop_pipeline(p)?; }
+    for p in [blocks, odd, show, four] { g.drop_pipeline(p)?; }
     g.drop_buffer(b)?;
     g.drop_group(group)?;
     Ok(good)

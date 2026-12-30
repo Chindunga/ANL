@@ -26,7 +26,7 @@ fn drawing(r: &mut Rng) -> Drawing {
         buffers: r.list(3, |r| VertexBuffer { stride: r.next(), per_copy: r.yes(), attributes: r.list(4, |r| Attribute { location: r.next(), offset: r.next(), format: r.of(&formats) }) }),
         topology: r.of(&[Topology::Triangles, Topology::Strip]), cull: r.of(&[Cull::None, Cull::Front, Cull::Back]), front: r.of(&[Front::CounterClockwise, Front::Clockwise]),
         depth: r.maybe(|r| Depth { compare: r.of(&COMPARES), write: r.yes() }), stencil: r.maybe(|r| Stencil { front: face(r), back: face(r), read: r.next() as u8, write: r.next() as u8 }), blend: r.of(&[ColorBlend::Replace, ColorBlend::Over, ColorBlend::Premultiplied, ColorBlend::Add]),
-        space: r.space(), format: r.of(&[Format::Rgba8, Format::Bgra8]),
+        space: r.space(), format: r.of(&[Format::Rgba8, Format::Bgra8]), samples: r.of(&[Samples::One, Samples::Four]),
     }
 }
 fn pass(r: &mut Rng) -> Pass {
@@ -55,16 +55,16 @@ fn what_is_written_is_read_as_it_was() {
     }
 }
 
-/// Programs built before there were marks (SDK 1.25) say nothing of them, and are heard; what says nothing of them is as it was then.
+/// Programs built before there were marks and samples (SDK 1.25) say nothing of them, and are heard; what says nothing of them is as it was then.
 #[test]
 fn without_marks_it_is_as_before_there_were_any() {
     let mut r = Rng(11);
     for _ in 0..500 {
         let (d, p) = (drawing(&mut r), pass(&mut r));
-        let (old, before) = (Drawing { stencil: None, ..d.clone() }, Pass { stencil: Load::Keep, draws: p.draws.iter().map(|d| Draw { mark: 0, ..d.clone() }).collect(), ..p.clone() });
+        let (old, before) = (Drawing { stencil: None, samples: Samples::One, ..d.clone() }, Pass { stencil: Load::Keep, draws: p.draws.iter().map(|d| Draw { mark: 0, ..d.clone() }).collect(), ..p.clone() });
         let (all, said) = (wire::drawing(&d), wire::drawing(&old));
         assert_eq!(all[..said.len()], said);
-        assert_eq!(all.len() - said.len(), if d.stencil.is_some() { 40 } else { 0 });
+        assert_eq!(all.len() - said.len(), if d.stencil.is_some() { 44 } else { 0 } + if d.samples == Samples::Four { 8 } else { 0 });
         assert_eq!(wire::read_drawing(&said), Some(old));
         let (all, said) = (wire::pass(&p), wire::pass(&before));
         assert_eq!(all[..said.len()], said);

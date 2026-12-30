@@ -63,7 +63,7 @@ static Buffer make_buffer(size_t bytes, VkBufferUsageFlags usage, const vector<c
     return b;
 }
 struct Image { VkImage image; VkImageView view; uint32_t w, h; };
-static Image make_image(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage) {
+static Image make_image(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage, uint32_t samples = 1) {
     Image m{};
     m.w = w;
     m.h = h;
@@ -73,7 +73,7 @@ static Image make_image(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFla
     i.format = format;
     i.extent = {w, h, 1};
     i.mipLevels = i.arrayLayers = 1;
-    i.samples = VK_SAMPLE_COUNT_1_BIT;
+    i.samples = VkSampleCountFlagBits(samples);
     i.usage = usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     VK(vkCreateImage(device, &i, nullptr, &m.image));
     VkMemoryRequirements r;
@@ -179,7 +179,7 @@ int main(int argc, char **argv) try {
     Buffer indices{};
     VkIndexType index_type = VK_INDEX_TYPE_UINT32;
     uint32_t count = 0, copies = 1, first = 0, topology = 0, cull = 0, front = 0, blend = 0;
-    uint32_t marks = 0;
+    uint32_t marks = 0, samples = 1;
     VkStencilOpState faces[2]{};
     int32_t base = 0, compare = -1, depth_write = 0;
     VkViewport viewport{};
@@ -275,6 +275,7 @@ int main(int argc, char **argv) try {
                 f = {VkStencilOp(v[0]), VkStencilOp(v[1]), VkStencilOp(v[2]), VkCompareOp(v[3]), read, write, mark};
             }
         }
+        else if (what == "samples") in >> samples;
         else if (what == "srgb") format = VK_FORMAT_R8G8B8A8_SRGB;
         else if (what == "viewport") in >> viewport.x >> viewport.y >> viewport.width >> viewport.height >> viewport.minDepth >> viewport.maxDepth;
         else if (what == "scissor") in >> scissor.offset.x >> scissor.offset.y >> scissor.extent.width >> scissor.extent.height;
@@ -361,7 +362,7 @@ int main(int argc, char **argv) try {
         rs.frontFace = front ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
         rs.lineWidth = 1;
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        ms.rasterizationSamples = VkSampleCountFlagBits(samples);
         VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         ds.depthTestEnable = compare >= 0;
         ds.depthWriteEnable = depth_write;
@@ -399,7 +400,12 @@ int main(int argc, char **argv) try {
         p.layout = layout;
         VK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &p, nullptr, &pipeline));
         color = make_image(w, h, format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
-        depth = make_image(w, h, deep, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+        depth = make_image(w, h, deep, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, samples);
+        Image many{};
+        if (samples > 1) {
+            many = make_image(w, h, format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, samples);
+            to_layout(c, many, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        }
         to_layout(c, color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         to_layout(c, depth, both, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -409,6 +415,13 @@ int main(int argc, char **argv) try {
         ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         memcpy(ca.clearValue.color.float32, clear, 16);
         da = ca;
+        if (samples > 1) {
+            ca.imageView = many.view;
+            ca.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            ca.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+            ca.resolveImageView = color.view;
+            ca.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        }
         da.imageView = depth.view;
         da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         da.clearValue.depthStencil = {clear[4], marks};
@@ -434,8 +447,9 @@ int main(int argc, char **argv) try {
             outs.push_back({b, name});
         };
         out(color, VK_IMAGE_ASPECT_COLOR_BIT, 4, color_out);
-        out(depth, VK_IMAGE_ASPECT_DEPTH_BIT, 4, depth_out);
-        if (marked) out(depth, VK_IMAGE_ASPECT_STENCIL_BIT, 1, stencil_out);
+        // (What is only there while it is drawn nobody reads.)
+        if (samples == 1) out(depth, VK_IMAGE_ASPECT_DEPTH_BIT, 4, depth_out);
+        if (marked && samples == 1) out(depth, VK_IMAGE_ASPECT_STENCIL_BIT, 1, stencil_out);
     }
     for (auto &r : resources) if (r.storage) {
         Buffer b = make_buffer(size_t(r.image.w) * r.image.h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);

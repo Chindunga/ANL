@@ -1,6 +1,6 @@
 //! Pictures of a [`Worker`]: images, pipelines that draw, and passes, on a device or on the processor.
 use super::*;
-use crate::agx::{pipeline::{Drawing, IndexFormat, Load, RenderPipeline, Sampler, Viewport, MAX_SIDE}, render::{Area, ColorSpace}, resources::ImageHandle, state::{ImageBarrier, ImageState}, venus::device::{Given, Holds}, Format, ImageDesc};
+use crate::agx::{pipeline::{Drawing, IndexFormat, Load, RenderPipeline, Sampler, Samples, Viewport, MAX_SIDE}, render::{Area, ColorSpace}, resources::ImageHandle, state::{ImageBarrier, ImageState}, venus::device::{Given, Holds}, Format, ImageDesc};
 use core::ops::Range;
 
 /// Something for a binding, by the numbers of buffers and images.
@@ -215,6 +215,12 @@ impl<H: Host> Worker<H> {
     /// Draws a pass. When this returns it is done, all of it or nothing.
     pub fn pass(&mut self, pass: &Pass) -> Result<(), Error> {
         let (target, depth) = (self.an_image(pass.target)?.clone(), pass.depth_image.map(|d| self.an_image(d).cloned()).transpose()?);
+        // What a pass with more than one sample has of its own is memory of images as well, while it lasts.
+        let samples = pass.draws.first().map_or(Samples::One, |d| match self.things.get(&d.pipeline) { Some(Thing::Pipeline(Pipeline::There(p))) => p.drawing().map_or(Samples::One, |d| d.samples), Some(Thing::Pipeline(Pipeline::Draws(p))) => p.drawing().samples, _ => Samples::One });
+        if samples != Samples::One {
+            let ((w, h), pixel) = (target.size(), 4 + if pass.stencil != Load::Keep { 8 } else if pass.depth != Load::Keep { 4 } else { 0 });
+            if u64::from(w) * u64::from(h) * pixel * samples.count() as u64 > self.limits.images.saturating_sub(self.used_images()) { return Err(Error::Limit); }
+        }
         match (target, depth) {
             (Image::There(t), None) => self.pass_there(pass, &t, None),
             (Image::There(t), Some(Image::There(d))) => self.pass_there(pass, &t, Some(&d)),

@@ -38,6 +38,7 @@ fn drawing(f: &mut From) -> Drawing {
         stencil: (f.byte() > 160).then(|| Stencil { read: f.byte(), write: f.byte(), ..Stencil::both(StencilFace { compare: [Compare::Less, Compare::Always, Compare::NotEqual][f.byte() as usize % 3],
             fail: [StencilOp::Zero, StencilOp::Replace, StencilOp::DecrementClamp][f.byte() as usize % 3], depth_fail: StencilOp::Invert, pass: [StencilOp::IncrementWrap, StencilOp::IncrementClamp, StencilOp::DecrementWrap][f.byte() as usize % 3] }) }),
         blend: [ColorBlend::Replace, ColorBlend::Over, ColorBlend::Add][f.byte() as usize % 3], space, format: if f.byte() < 200 { Format::Rgba8 } else { Format::Bgra8 },
+        samples: if f.byte() < 170 { Samples::One } else { Samples::Four },
     }
 }
 fn viewport(f: &mut From) -> Viewport { let mut v = || f32::from(f.byte()) - 64.0; Viewport { x: v(), y: v(), width: v(), height: v(), near: 0.0, far: 1.0 } }
@@ -104,7 +105,7 @@ fn asked(mut f: From) {
                 let (target, depth_image) = (of(f.byte()), Some(f.byte()).filter(|b| *b > 100).map(of));
                 let area = Area::new(0, 0, 1 + f.byte() as usize % 32, 1 + f.byte() as usize % 32).unwrap();
                 let draws = (0..f.byte() % 4).map(|_| draw(&mut f)).collect();
-                let mut b = wire::pass(&compute::Pass { target, depth_image, area, color: Load::Clear([0.5; 4]), space: ColorSpace::Encoded, depth: if depth_image.is_some() { Load::Clear(1.0) } else { Load::Keep }, stencil: if depth_image.is_some() && f.byte() > 128 { Load::Clear(3) } else { Load::Keep }, draws });
+                let mut b = wire::pass(&compute::Pass { target, depth_image, area, color: Load::Clear([0.5; 4]), space: ColorSpace::Encoded, depth: if depth_image.is_some() != (f.byte() > 200) { Load::Clear(1.0) } else { Load::Keep }, stencil: if depth_image.is_some() && f.byte() > 128 || f.byte() > 230 { Load::Clear(3) } else { Load::Keep }, draws });
                 if f.byte() % 4 == 0 { let at = f.word() as usize % b.len(); b[at] = f.byte(); }
                 m.0[..b.len()].copy_from_slice(&b);
                 q.a = b.len() as u32;

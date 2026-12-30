@@ -22,7 +22,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 
 | Revision | Area | What to look at |
 | --- | --- | --- |
-| (the commit with this line) | Places in Files (claude) | GRAPHICS.md, "Working with files in Files": `apps::own_place`, `aush::seed::own_folders`; tests `own_places_are_there_when_they_are_needed`, `places_make_room_for_disks` |
+| (the commit with this line) | Four samples for each pixel (claude) | AGX.md, "Pipelines, groups and passes": `pipeline::Samples`, `Canvas` in `gfx/src/agx/pipeline/draw.rs`, `Ready::own` in `gfx/src/agx/venus/device/draw.rs`; jobs `smoothed*`, rules `samples`; Models uses it |
+| `fc2f5d0` | Places in Files (claude) | GRAPHICS.md, "Working with files in Files": `apps::own_place`, `aush::seed::own_folders`; tests `own_places_are_there_when_they_are_needed`, `places_make_room_for_disks` |
 | `06f2a1e` | Stencil (claude) | AGX.md, "Pipelines, groups and passes": `pipeline::Stencil`, `Holds::DepthStencil`, `gpuipc` 3; jobs `counted` and `masked`, rules `stencils` |
 | `ca50237` | AGX without memory (claude) | AGX.md, "How it is checked"; host test `short`; `Scene::clear`, `gfx/src/desktop/motion.rs` |
 | `8733e4f` | Small pictures in Files (claude) | GRAPHICS.md, "Working with files in Files". `gfx/src/desktop/previews.rs`, `filelist::How`, `kernel/src/still.rs`; test `previews`; `aurora-preview cards` draws it |
@@ -170,7 +171,7 @@ Graphics, in the order in which one thing needs the other:
 
 1. Done: viewport, vertex formats, resource binding and pipeline checks; what happens without memory (test `short`); that parts drawn
    again give the whole picture (tests `shaders`, `what_is_drawn_again_is_enough`, `damage`); old frames, alpha and colours (`surface.rs`, `colors.rs`).
-   Open: mip levels, several colour targets, multisampling.
+   Open: mip levels, several colour targets.
 2. The device boundary for virtual machines is chosen: an encoder of our own for
    Venus (`gfx/src/agx/venus.rs`), no port of Mesa. Programs compute and draw through
    it: `gpud`, one for each program, with the display driver as its way to

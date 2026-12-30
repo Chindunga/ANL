@@ -75,6 +75,8 @@ pub const IMAGE_SAMPLED: u32 = 0x4;
 pub const IMAGE_STORAGE: u32 = 0x8;
 pub const IMAGE_COLOR: u32 = 0x10;
 pub const IMAGE_DEPTH: u32 = 0x20;
+/// It is only there while a pass draws.
+pub const IMAGE_PASSING: u32 = 0x40;
 /// Its views may be of another format of the same bits.
 pub const IMAGE_MUTABLE: u32 = 0x8;
 pub const QUEUE_GRAPHICS: u32 = 1;
@@ -110,9 +112,9 @@ pub fn format_answer(r: &mut Reply) -> Result<u32, Garbled> {
     Ok(optimal)
 }
 
-/// What an image is to be: its format, what it is for, and flags.
+/// What an image is to be: its format, what it is for, flags, and how many samples a pixel has.
 #[derive(Clone, Copy)]
-pub struct Kind { pub format: u32, pub usage: u32, pub flags: u32 }
+pub struct Kind { pub format: u32, pub usage: u32, pub flags: u32, pub samples: u32 }
 /// Whether the memory of such images can be shared this `way`.
 pub fn image_shareable(s: &mut Stream, d: PhysicalDevice, k: Kind, way: u32) {
     call(s, IMAGE_FORMAT_PROPERTIES, ANSWER);
@@ -128,8 +130,8 @@ pub fn image_shareable(s: &mut Stream, d: PhysicalDevice, k: Kind, way: u32) {
     s.some();
     s.plain(kind::EXTERNAL_IMAGE);
 }
-/// (Images that cannot be shared so are an error of the call.)
-pub fn image_shareable_answer(r: &mut Reply) -> Result<bool, Garbled> {
+/// (Images that cannot be shared so are an error of the call.) `samples`: so many must be possible.
+pub fn image_shareable_answer(r: &mut Reply, samples: u32) -> Result<bool, Garbled> {
     let how = result(r, IMAGE_FORMAT_PROPERTIES)?;
     r.some()?;
     if r.i32()? != kind::IMAGE_FORMAT { return Err(Garbled); }
@@ -137,8 +139,10 @@ pub fn image_shareable_answer(r: &mut Reply) -> Result<bool, Garbled> {
     if r.i32()? != kind::EXTERNAL_IMAGE { return Err(Garbled); }
     r.exactly(0)?;
     let what = r.u32()?;
-    r.skip(2 + 8)?;
-    Ok(how == 0 && what & EXPORTABLE != 0)
+    r.skip(2 + 5)?;
+    let can = r.u32()?;
+    r.skip(2)?;
+    Ok(how == 0 && what & EXPORTABLE != 0 && can & samples != 0)
 }
 
 /// An image, whose memory may be shared one `way` if there is one.
@@ -148,8 +152,8 @@ pub fn create_image(s: &mut Stream, d: Device, size: (u32, u32), k: Kind, way: O
         match way { None => s.none(), Some(w) => { s.some(); s.plain(kind::SHAREABLE_IMAGE); s.u32(w); } }
         s.u32(k.flags); s.i32(1); s.u32(k.format);
         for v in [size.0, size.1, 1] { s.u32(v); }
-        // One level, one layer, one sample; arranged as the device likes it.
-        for v in [1, 1, 1, 0] { s.u32(v); }
+        // One level, one layer; arranged as the device likes it.
+        for v in [1, 1, k.samples, 0] { s.u32(v); }
         s.u32(k.usage); s.u32(0); s.u32(0); s.none(); s.i32(Arranged::Undefined as i32);
     });
 }
@@ -191,26 +195,33 @@ pub fn create_sampler_answer(r: &mut Reply) -> Result<i32, Garbled> { made(r, CR
 pub fn destroy_sampler(s: &mut Stream, d: Device, x: Sampler) { destroy(s, DESTROY_SAMPLER, d.0, x.0) }
 
 /// Drawing on an image of `color`, and a depth image of `depth` if there is one; each (format, whether it is cleared first). For the
-/// marks of the depth image, if it has them, whether they are.
-pub fn create_render_pass(s: &mut Stream, d: Device, color: (u32, bool), depth: Option<(u32, bool, Option<bool>)>, id: RenderPass) {
+/// marks of the depth image, if it has them, whether they are. `samples`: if there are more than one for a pixel, a last image of `color` gets their
+/// mean, and they are kept only if `kept`.
+pub fn create_render_pass(s: &mut Stream, d: Device, color: (u32, bool), depth: Option<(u32, bool, Option<bool>)>, samples: u32, kept: bool, id: RenderPass) {
     let color = (color.0, color.1, None);
-    let both = [Some((color, Arranged::Color)), depth.map(|d| (d, Arranged::Depth))];
-    let all = if depth.is_some() { &both[..] } else { &both[..1] };
+    // (0: kept, 1: cleared or forgotten, 2: whatever is there; without marks nobody cares about them, before and after.)
+    let on = |((format, clear, marks), how): ((u32, bool, Option<bool>), Arranged)| {
+        let last = !kept as u32;
+        let (first_mark, last_mark) = marks.map_or((2, 1), |clear| (clear as u32, last));
+        ([format, samples, clear as u32, last, first_mark, last_mark], how)
+    };
+    let mut all = Vec::from([on((color, Arranged::Color))]);
+    all.extend(depth.map(|d| on((d, Arranged::Depth))));
+    let mean = all.len() as u32;
+    if samples > 1 { all.push(([color.0, 1, 2, 0, 2, 1], Arranged::Color)); }
     create(s, CREATE_RENDER_PASS, d.0, id.0, |s| {
         s.plain(kind::RENDER_PASS);
         s.u32(0);
-        s.list(all, |s, a| {
-            let ((format, clear, marks), how) = a.unwrap_or((color, Arranged::Color));
-            // (0: kept, 1: cleared; without marks nobody cares about them, before and after.)
-            let (first, last) = marks.map_or((2, 1), |clear| (clear as u32, 0));
-            for v in [0, format, 1, clear as u32, 0, first, last] { s.u32(v); }
-            s.i32(how as i32); s.i32(how as i32);
+        s.list(&all, |s, (numbers, how)| {
+            s.u32(0);
+            for v in numbers { s.u32(*v); }
+            s.i32(*how as i32); s.i32(*how as i32);
         });
         s.list(&[()], |s, _| {
             s.u32(0); s.u32(0);
             s.u32(0); s.none();
             s.list(&[()], |s, _| { s.u32(0); s.i32(Arranged::Color as i32) });
-            s.none();
+            if samples > 1 { s.array(&[()], |s, _| { s.u32(mean); s.i32(Arranged::Color as i32) }); } else { s.none(); }
             if depth.is_some() { s.some(); s.u32(1); s.i32(Arranged::Depth as i32); } else { s.none(); }
             s.u32(0); s.none();
         });
@@ -252,6 +263,7 @@ pub struct Fixed<'a> {
     pub blend: Option<[u32; 4]>,
     /// Whether the fragment shader gives a colour.
     pub color: bool,
+    pub samples: u32,
 }
 pub fn create_graphics(s: &mut Stream, d: Device, f: &Fixed, l: PipelineLayout, p: RenderPass, id: Pipeline) {
     call(s, CREATE_GRAPHICS_PIPELINES, ANSWER);
@@ -277,7 +289,7 @@ pub fn create_graphics(s: &mut Stream, d: Device, f: &Fixed, l: PipelineLayout, 
         for v in [0, 0, 0, f.cull, f.clockwise as u32, 0] { s.u32(v); }
         for v in [0.0, 0.0, 0.0, 1.0] { s.f32(v); }
         head(s, kind::SAMPLES);
-        s.u32(1); s.u32(0); s.f32(0.0); s.none(); s.u32(0); s.u32(0);
+        s.u32(f.samples); s.u32(0); s.f32(0.0); s.none(); s.u32(0); s.u32(0);
         if f.with_depth {
             head(s, kind::DEPTH);
             let (compare, write) = f.depth.unwrap_or((0, false));

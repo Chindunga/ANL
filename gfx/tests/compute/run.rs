@@ -1,6 +1,6 @@
 //! The jobs of shaders/jobs.rs as a program would have `gpud` do them.
 use crate::jobs;
-use aurora_gfx::agx::{compute::{Draw, Error, Pass, With, Worker}, pipeline::{Attribute, Drawing, Load, VertexBuffer, Viewport}, render::Area, venus::device::{Holds, Host, Use}, Format};
+use aurora_gfx::agx::{compute::{Draw, Error, Pass, With, Worker}, pipeline::{Attribute, Drawing, Load, Samples, VertexBuffer, Viewport}, render::Area, venus::device::{Holds, Host, Use}, Format};
 
 /// Those whose messages to a device are kept for the host tests (tests/venus/talk.bin): one that computes, one that draws.
 #[allow(dead_code)]
@@ -11,7 +11,7 @@ fn area(s: (u32, u32, u32, u32)) -> Area { Area::new(s.0 as usize, s.1 as usize,
 pub fn module(name: &str, optimized: bool) -> &'static [u8] { jobs::spirv(&if optimized { format!("{name}.o") } else { name.into() }) }
 pub fn how(p: &jobs::Picture) -> Drawing {
     let buffers = p.vertices.iter().map(|v| VertexBuffer { stride: v.stride, per_copy: v.per_copy, attributes: v.attributes.iter().map(|&(location, offset, format)| Attribute { location, offset, format }).collect() }).collect();
-    Drawing { buffers, topology: p.topology, cull: p.cull, front: p.front, depth: p.depth, stencil: p.stencil.map(|s| s.0), blend: p.blend, space: p.space, format: Format::Rgba8 }
+    Drawing { buffers, topology: p.topology, cull: p.cull, front: p.front, depth: p.depth, stencil: p.stencil.map(|s| s.0), blend: p.blend, space: p.space, format: Format::Rgba8, samples: p.samples }
 }
 pub fn filled<H: Host>(w: &mut Worker<H>, data: &[u8], what: Use) -> Result<u32, Error> {
     let b = w.buffer(data.len().next_multiple_of(4) as u64, what)?;
@@ -54,11 +54,14 @@ pub fn run<H: Host>(w: &mut Worker<H>, job: &jobs::Job, optimized: bool) -> Resu
             let group = w.group(pipeline, &with)?;
             let vertices = p.vertices.iter().map(|v| Ok((filled(w, &v.data, Use::Vertex)?, 0))).collect::<Result<Vec<_>, Error>>()?;
             let indices = p.indices.as_ref().map(|(f, data)| Ok::<_, Error>((filled(w, data, Use::Index)?, 0, *f))).transpose()?;
-            let (target, depth) = (w.image(p.size.0, p.size.1, Holds::Color(Format::Rgba8))?, w.image(p.size.0, p.size.1, if p.stencil.is_some() { Holds::DepthStencil } else { Holds::Depth })?);
-            made.extend([pipeline, group, target, depth].into_iter().chain(vertices.iter().map(|v| v.0)).chain(indices.map(|i| i.0)));
+            let target = w.image(p.size.0, p.size.1, Holds::Color(Format::Rgba8))?;
+            let depth = (p.samples == Samples::One).then(|| w.image(p.size.0, p.size.1, if p.stencil.is_some() { Holds::DepthStencil } else { Holds::Depth })).transpose()?;
+            made.extend([pipeline, group, target].into_iter().chain(depth).chain(vertices.iter().map(|v| v.0)).chain(indices.map(|i| i.0)));
             let draw = Draw { pipeline, group: Some(group), push: job.push.clone(), vertices, indices, range: p.first..p.first + p.count, copies: 0..p.copies, base_vertex: p.base, viewport: p.viewport.unwrap_or(Viewport::whole(p.size.0, p.size.1)), scissor: p.scissor.map(area), mark: p.stencil.map_or(0, |s| s.1) };
-            w.pass(&Pass { target, depth_image: Some(depth), area: all(p.size), color: Load::Clear(p.clear), space: p.space, depth: Load::Clear(1.0), stencil: p.stencil.map_or(Load::Keep, |s| Load::Clear(s.2)), draws: vec![draw] })?;
-            for (i, name) in [(target, "color"), (depth, "depth")] { out.push((format!("{}.{name}", job.name), pixels(w, i, p.size)?)); }
+            w.pass(&Pass { target, depth_image: depth, area: all(p.size), color: Load::Clear(p.clear), space: p.space, depth: Load::Clear(1.0), stencil: p.stencil.map_or(Load::Keep, |s| Load::Clear(s.2)), draws: vec![draw] })?;
+            for (i, name) in [(Some(target), "color"), (depth, "depth")] {
+                let Some(i) = i else { continue };
+                out.push((format!("{}.{name}", job.name), pixels(w, i, p.size)?)); }
         }
     }
     for (at, id, bytes, size) in results {

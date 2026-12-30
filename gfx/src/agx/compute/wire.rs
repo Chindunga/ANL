@@ -45,6 +45,9 @@ const NUMBERS: [VertexFormat; 18] = {
 const FILTERS: [Filter; 2] = [Filter::Nearest, Filter::Linear];
 const WRAPS: [Wrap; 4] = [Wrap::Edge, Wrap::Repeat, Wrap::Mirror, Wrap::Border];
 
+const STENCIL: u32 = 1;
+const SAMPLES: u32 = 2;
+
 /// What a pipeline draws. (A number of a vertex that there is not, like `Float(5)`, is not said as it is, but refused either way.)
 pub fn drawing(d: &Drawing) -> Vec<u8> {
     let mut o = Out(Vec::new());
@@ -55,11 +58,13 @@ pub fn drawing(d: &Drawing) -> Vec<u8> {
         o.u(b.stride); o.u(b.per_copy.into()); o.u(b.attributes.len() as u32);
         for a in &b.attributes { o.u(a.location); o.u(a.offset); o.u(NUMBERS.iter().position(|n| *n == a.format).map_or(u32::MAX, |n| n as u32)); }
     }
-    // (What there was not from the beginning comes at the end, and only if it is there.)
+    // (What there was not from the beginning comes at the end, and only if it is there: which it is, and then what.)
     if let Some(s) = d.stencil {
+        o.u(STENCIL);
         for m in [s.front, s.back] { o.u(place(COMPARES, m.compare)); for op in [m.fail, m.depth_fail, m.pass] { o.u(place(OPS, op)); } }
         o.u(s.read.into()); o.u(s.write.into());
     }
+    if d.samples != Samples::One { o.u(SAMPLES); o.u(d.samples.count() as u32); }
     o.0
 }
 pub fn read_drawing(b: &[u8]) -> Option<Drawing> {
@@ -68,8 +73,15 @@ pub fn read_drawing(b: &[u8]) -> Option<Drawing> {
     let depth = if i.yes()? { Some(Depth { compare: at(COMPARES, i.u()?)?, write: i.yes()? }) } else { None };
     let buffers = i.list(3, |i| Some(VertexBuffer { stride: i.u()?, per_copy: i.yes()?, attributes: i.list(3, |i| Some(Attribute { location: i.u()?, offset: i.u()?, format: at(NUMBERS, i.u()?)? }))? }))?;
     let marking = |i: &mut In| Some(StencilFace { compare: at(COMPARES, i.u()?)?, fail: at(OPS, i.u()?)?, depth_fail: at(OPS, i.u()?)?, pass: at(OPS, i.u()?)? });
-    let stencil = if i.0.is_empty() { None } else { Some(Stencil { front: marking(&mut i)?, back: marking(&mut i)?, read: i.byte()?, write: i.byte()? }) };
-    i.end(Drawing { buffers, topology, cull, front, depth, stencil, blend, space, format })
+    let (mut stencil, mut samples) = (None, Samples::One);
+    while !i.0.is_empty() {
+        match i.u()? {
+            STENCIL if stencil.is_none() => stencil = Some(Stencil { front: marking(&mut i)?, back: marking(&mut i)?, read: i.byte()?, write: i.byte()? }),
+            SAMPLES if samples == Samples::One && i.u()? == 4 => samples = Samples::Four,
+            _ => return None,
+        }
+    }
+    Some(Drawing { buffers, topology, cull, front, depth, stencil, blend, space, format, samples })
 }
 
 pub fn pass(p: &Pass) -> Vec<u8> {

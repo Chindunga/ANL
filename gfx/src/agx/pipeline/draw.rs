@@ -31,7 +31,24 @@ const CUT: usize = 9;
 #[derive(Clone, Copy)]
 struct Point { x: i64, y: i64, z: f32, w: f32 }
 
-pub(super) struct Canvas { area: (usize, usize, usize, usize), desc: ImageDesc, pixels: Vec<u8>, depths: Option<Vec<f32>>, /** None: nothing in the pass looks at them. */ marks: Option<Vec<u8>> }
+/// Where in a pixel triangles are looked at, in [`PARTS`].
+const MIDDLE: [(i64, i64); 1] = [(PARTS / 2, PARTS / 2)];
+const FOUR: [(i64, i64); 4] = [(96, 32), (224, 96), (32, 160), (160, 224)];
+
+/// Colours, depths and marks a pass draws on, `samples` for a pixel: those of all the image, or of the pass's area if they are only the pass's.
+pub(super) struct Canvas {
+    area: (usize, usize, usize, usize), desc: ImageDesc, space: ColorSpace, samples: Samples,
+    /// The first pixel there is, and how many are in a row.
+    from: (usize, usize), row: usize,
+    pixels: Vec<u8>, depths: Option<Vec<f32>>, /** None: nothing in the pass looks at them. */ marks: Option<Vec<u8>>,
+}
+/// `n` of them.
+fn filled<T: Copy>(n: usize, v: T) -> Result<Vec<T>, RunError> {
+    let mut all = Vec::new();
+    all.try_reserve_exact(n).map_err(|_| RunError::Allocation)?;
+    all.resize(n, v);
+    Ok(all)
+}
 
 /// What stays the same for all triangles of a draw.
 struct Job<'d> { draw: &'d Draw, bounds: (usize, usize, usize, usize), n: usize, late: bool }
@@ -40,6 +57,7 @@ impl Canvas {
     pub fn new(pass: &Pass, images: &ImagePool, target: ImageHandle, depth: Option<&DepthImage>) -> Result<Self, RunError> {
         let refused = |e| RunError::Submit { draw: 0, error: SubmitError::ImageTarget(e) };
         let desc = images.attachment(target).map_err(refused)?;
+        if pass.samples() != Samples::One { return Self::own(pass, desc); }
         let from = images.raw(target).ok_or(RunError::Allocation)?;
         let mut pixels = Vec::new();
         pixels.try_reserve_exact(from.len()).map_err(|_| RunError::Allocation)?;
@@ -58,7 +76,7 @@ impl Canvas {
             v.extend_from_slice(from);
             marks = Some(v);
         }
-        let mut c = Self { area: pass.area.bounds(), desc, pixels, depths, marks };
+        let mut c = Self { area: pass.area.bounds(), desc, space: pass.space, samples: Samples::One, from: (0, 0), row: desc.width as usize, pixels, depths, marks };
         let (l, t, r, b) = c.area;
         let w = desc.width as usize;
         if let Load::Clear(v) = pass.color {
@@ -69,11 +87,43 @@ impl Canvas {
         if let (Load::Clear(m), Some(d)) = (pass.stencil, &mut c.marks) { for y in t..b { d[y * w + l..y * w + r].fill(m); } }
         Ok(c)
     }
-    pub fn done(self) -> (Vec<u8>, Option<Vec<f32>>, Option<Vec<u8>>) { (self.pixels, self.depths, self.marks) }
+    /// What is only the pass's, as it begins.
+    fn own(pass: &Pass, desc: ImageDesc) -> Result<Self, RunError> {
+        let (samples, area) = (pass.samples(), pass.area.bounds());
+        let (l, t, r, b) = area;
+        let n = (r - l) * (b - t) * samples.count();
+        let mut c = Self { area, desc, space: pass.space, samples, from: (l, t), row: r - l, pixels: filled(n * 4, 0)?, depths: None, marks: None };
+        if let Load::Clear(v) = pass.color { let p = c.bytes(v, pass.space); c.pixels.as_chunks_mut().0.fill(p); }
+        if let Load::Clear(z) = pass.depth { c.depths = Some(filled(n, z)?); }
+        if let Load::Clear(m) = pass.stencil { c.marks = Some(filled(n, m)?); }
+        Ok(c)
+    }
+    /// The pass is over: what it drew goes where it belongs.
+    pub fn leave(self, to: &mut [u8], depth: Option<&mut DepthImage>) {
+        if self.samples == Samples::One {
+            to.copy_from_slice(&self.pixels);
+            if let Some(d) = depth {
+                if let Some(new) = self.depths { d.values = new; }
+                if self.marks.is_some() { d.marks = self.marks; }
+            }
+            return;
+        }
+        let ((l, t, r, b), w) = (self.area, self.desc.width as usize);
+        let as_light = self.as_light(self.space);
+        for (y, from) in (t..b).zip(self.pixels.chunks_exact((self.row * 16).max(1))) {
+            for (to, of) in to[(y * w + l) * 4..(y * w + r) * 4].as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0.as_chunks::<4>().0) {
+                *to = if of.iter().all(|p| *p == of[0]) { of[0] } else {
+                    core::array::from_fn(|i| if as_light && i < 3 { encode(of.iter().map(|p| light(p[i])).sum::<f32>() * 0.25) } else { (of.iter().map(|p| u32::from(p[i])).sum::<u32>() + 2 >> 2) as u8 })
+                };
+            }
+        }
+    }
+    /// Whether shaders give light, which this image has as numbers.
+    fn as_light(&self, space: ColorSpace) -> bool { space == ColorSpace::Srgb && self.desc.color.encoding == Encoding::Srgb }
 
     /// A colour as this image has it.
     fn bytes(&self, v: [f32; 4], space: ColorSpace) -> [u8; 4] {
-        let as_light = space == ColorSpace::Srgb && self.desc.color.encoding == Encoding::Srgb;
+        let as_light = self.as_light(space);
         let c = |v: f32| if as_light { encode(v) } else { byte(v) };
         let (r, g, b) = (c(v[0]), c(v[1]), c(v[2]));
         let a = if self.desc.color.alpha == Alpha::Opaque { 255 } else { byte(v[3]) };
@@ -208,13 +258,20 @@ impl Canvas {
             let place = |c: f32, from: f32, size: f32| libm::rintf((c * w * (size * 0.5) + (from + size * 0.5)) * PARTS as f32) as i64;
             *p = Point { x: place(c.at[0], v.x, v.width), y: place(c.at[1], v.y, v.height), z: v.near + c.at[2] * w * (v.far - v.near), w };
         }
-        for k in 1..many - 1 { self.fill(job, [&points[0], &points[k], &points[k + 1]], [&shape[0], &shape[k], &shape[k + 1]], &corners[0], view, m, left)?; }
+        for k in 1..many - 1 {
+            let (p, c) = ([0, k, k + 1].map(|i| &points[i]), [0, k, k + 1].map(|i| &shape[i]));
+            match self.samples {
+                Samples::One => self.fill(&MIDDLE, job, p, c, &corners[0], view, m, left)?,
+                Samples::Four => self.fill(&FOUR, job, p, c, &corners[0], view, m, left)?,
+            }
+        }
         Ok(())
     }
 
-    /// `first`: the corner that gives what is flat.
+    /// `first`: the corner that gives what is flat. `N` samples for a pixel, whose places are `places`: for the compiler, so that one sample costs
+    /// nothing of what four need.
     #[allow(clippy::too_many_arguments)]
-    fn fill(&mut self, job: &Job<'_>, mut p: [&Point; 3], mut c: [&Corner; 3], first: &Corner, view: &mut world::View<'_>, m: &mut Machine, left: &mut u64) -> Result<(), RunError> {
+    fn fill<const N: usize>(&mut self, places: &[(i64, i64); N], job: &Job<'_>, mut p: [&Point; 3], mut c: [&Corner; 3], first: &Corner, view: &mut world::View<'_>, m: &mut Machine, left: &mut u64) -> Result<(), RunError> {
         let pipe = &*job.draw.pipeline;
         let area = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[1].y - p[0].y) * (p[2].x - p[0].x);
         if area == 0 { return Ok(()); }
@@ -230,31 +287,50 @@ impl Canvas {
         if bottom < 0 { return Ok(()); }
         let fs = &*pipe.fragment;
         let out = fs.outputs().first().copied();
+        let (near, far) = (job.draw.viewport.near.min(job.draw.viewport.far), job.draw.viewport.near.max(job.draw.viewport.far));
+        let sides: [_; 3] = core::array::from_fn(|i| { let (a, z) = (p[i], p[(i + 1) % 3]); (a, z.x - a.x, z.y - a.y) });
+        let step = sides.map(|s| -s.2 * PARTS);
         for y in t.max(row(top))..b.min(row(bottom) + 1) {
-            let py = y as i64 * PARTS + PARTS / 2;
-            // Where the row is inside all three sides. A pixel's centre on a side is the triangle's if that is a top or left one.
-            let (mut lo, mut hi, mut e, mut step) = (0i64, r as i64 - l as i64, [0i64; 3], [0i64; 3]);
-            for i in 0..3 {
-                let (a, z) = (p[i], p[(i + 1) % 3]);
-                let (dx, dy) = (z.x - a.x, z.y - a.y);
-                e[i] = dx * (py - a.y) - dy * (l as i64 * PARTS + PARTS / 2 - a.x);
-                step[i] = -dy * PARTS;
-                let least = i64::from(!(dy < 0 || dy == 0 && dx > 0));
-                if step[i] > 0 { lo = lo.max(-(e[i] - least).div_euclid(step[i])); }
-                else if step[i] < 0 { hi = hi.min((e[i] - least).div_euclid(-step[i]) + 1); }
-                else if e[i] < least { hi = 0; }
+            // How far a place of the row's first pixel is inside of each side.
+            let inside = |(x, down): (i64, i64)| sides.map(|(a, dx, dy)| dx * (y as i64 * PARTS + down - a.y) - dy * (l as i64 * PARTS + x - a.x));
+            // Where the row is inside all three. What is right on a side is the triangle's if that is a top or left one.
+            let (mut spans, mut e) = ([(0i64, 0i64); N], [[0i64; 3]; N]);
+            for ((span, e), place) in spans.iter_mut().zip(&mut e).zip(places) {
+                *e = inside(*place);
+                let (mut lo, mut hi) = (0, r as i64 - l as i64);
+                for i in 0..3 {
+                    let (_, dx, dy) = sides[i];
+                    let least = i64::from(!(dy < 0 || dy == 0 && dx > 0));
+                    if step[i] > 0 { lo = lo.max(-(e[i] - least).div_euclid(step[i])); }
+                    else if step[i] < 0 { hi = hi.min((e[i] - least).div_euclid(-step[i]) + 1); }
+                    else if e[i] < least { hi = 0; }
+                }
+                *span = (lo, hi);
             }
+            let middle = if N == 1 { e[0] } else { inside(MIDDLE[0]) };
             if *left == 0 { return Err(RunError::Shader { draw: job.n, fault: Fault::Fuel }); }
+            let (lo, hi) = spans.iter().filter(|s| s.0 < s.1).fold((i64::MAX, 0), |(a, b), s| (a.min(s.0), b.max(s.1)));
             for x in lo..hi {
-                *left = left.saturating_sub(8);
-                // How much of each corner: the side across from it says so.
-                let part = |i: usize| ((e[i] + x * step[i]) as f64 / whole) as f32;
-                let k = [part(1), part(2), part(0)];
-                let at = y * self.desc.width as usize + l + x as usize;
-                let mix = |v: [f32; 3]| k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
-                let (near, far) = (job.draw.viewport.near.min(job.draw.viewport.far), job.draw.viewport.near.max(job.draw.viewport.far));
-                let mut z = mix(p.map(|p| p.z)).clamp(near, far);
-                if !job.late && !self.shows(job.draw, front, at, z) { continue; }
+                // A bit for each place that is inside.
+                let mut on = if N == 1 { 1 } else { spans.iter().enumerate().fold(0u8, |on, (i, s)| on | u8::from((s.0..s.1).contains(&x)) << i) };
+                if on == 0 { continue; }
+                *left = left.saturating_sub(8 * N as u64);
+                // How much of each corner is at a place: the side across from it says so.
+                let part = |e: &[i64; 3], i: usize| ((e[i] + x * step[i]) as f64 / whole) as f32;
+                let parts = |e: &[i64; 3]| [part(e, 1), part(e, 2), part(e, 0)];
+                let blend = |k: [f32; 3], v: [f32; 3]| k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+                let deep = |k| blend(k, p.map(|p| p.z)).clamp(near, far);
+                // The shader sees the middle, also where that is a little outside.
+                let k = parts(&middle);
+                let mix = |v| blend(k, v);
+                let at = ((y - self.from.1) * self.row + l + x as usize - self.from.0) * N;
+                let z = deep(k);
+                // Whether each place that is `on` may be drawn, at the depth the shader gave or its own.
+                let look = |c: &mut Self, on: u8, given: Option<f32>| (0..N).filter(|i| on >> i & 1 != 0).fold(on, |on, i| {
+                    let z = given.unwrap_or_else(|| if N == 1 { z } else { deep(parts(&e[i])) });
+                    if c.shows(job.draw, front, at + i, z) { on } else { on & !(1 << i) }
+                });
+                if !job.late { on = look(self, on, None); if on == 0 { continue; } }
                 let w = mix(p.map(|p| p.w));
                 m.again();
                 for (v, link) in pipe.links.iter().enumerate() {
@@ -269,12 +345,14 @@ impl Canvas {
                 if let Some(r) = fs.takes(BuiltIn::FrontFacing) { m.put(r, [u32::from(front)]); }
                 let stop = some(m, fs, &mut Eye { view, map: &pipe.slots[1] }, left).map_err(|fault| RunError::Shader { draw: job.n, fault })?;
                 if stop == Stop::Discard { continue; }
-                if let Some(r) = fs.gives(BuiltIn::FragDepth) { z = m.get_f::<1>(r)[0].clamp(near, far); }
-                if job.late && !self.shows(job.draw, front, at, z) { continue; }
+                if job.late {
+                    on = look(self, on, fs.gives(BuiltIn::FragDepth).map(|r| m.get_f::<1>(r)[0].clamp(near, far)));
+                    if on == 0 { continue; }
+                }
                 if let Some(o) = out {
                     let mut v = [0.0, 0.0, 0.0, 1.0];
                     for n in 0..o.count as usize { v[o.component as usize + n] = f32::from_bits(m.regs[o.at as usize + n]); }
-                    self.put(pipe, at, v);
+                    self.put::<N>(pipe, at, on, v);
                 }
             }
         }
@@ -297,20 +375,31 @@ impl Canvas {
         yes
     }
 
-    fn put(&mut self, p: &RenderPipeline, at: usize, v: [f32; 4]) {
+    /// `on`: a bit for each of the places from `at` on that gets it.
+    fn put<const N: usize>(&mut self, p: &RenderPipeline, at: usize, on: u8, v: [f32; 4]) {
         let (blend, space) = (p.how.blend, p.how.space);
         // (`max` and `min` make a number of what is none.)
         let s = v.map(|v| v.max(0.0).min(1.0));
-        let Some(to) = self.pixels.get(at * 4..at * 4 + 4) else { return };
-        let there = if self.desc.format == Format::Bgra8 { [to[2], to[1], to[0], to[3]] } else { [to[0], to[1], to[2], to[3]] };
+        // (The places of a pixel mostly have the same colour, and get the same.)
+        let mut last: Option<([u8; 4], [u8; 4])> = None;
+        for i in (0..N).filter(|i| on >> i & 1 != 0).map(|i| (at + i) * 4) {
+            let Some(&to) = self.pixels.get(i..).and_then(|p| p.first_chunk::<4>()) else { return };
+            let new = match last { Some((was, new)) if blend == ColorBlend::Replace || was == to => new, _ => self.mixed(blend, space, s, to) };
+            last = Some((to, new));
+            self.pixels[i..i + 4].copy_from_slice(&new);
+        }
+    }
+    /// `s` on the colour `to`.
+    #[inline(always)]
+    fn mixed(&self, blend: ColorBlend, space: ColorSpace, s: [f32; 4], to: [u8; 4]) -> [u8; 4] {
+        let there = if self.desc.format == Format::Bgra8 { [to[2], to[1], to[0], to[3]] } else { to };
         let out = if blend == ColorBlend::Replace { s } else {
-            let as_light = space == ColorSpace::Srgb && self.desc.color.encoding == Encoding::Srgb;
+            let as_light = self.as_light(space);
             let d: [f32; 4] = core::array::from_fn(|i| if as_light && i < 3 { light(there[i]) } else { f32::from(there[i]) / 255.0 });
             let (mine, theirs) = match blend { ColorBlend::Over => (s[3], 1.0 - s[3]), ColorBlend::Premultiplied => (1.0, 1.0 - s[3]), _ => (1.0, 1.0) };
             [s[0] * mine + d[0] * theirs, s[1] * mine + d[1] * theirs, s[2] * mine + d[2] * theirs, s[3] + d[3] * theirs]
         };
-        let new = self.bytes(out, space);
-        if let Some(to) = self.pixels.get_mut(at * 4..at * 4 + 4) { to.copy_from_slice(&new); }
+        self.bytes(out, space)
     }
 }
 

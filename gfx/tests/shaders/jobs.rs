@@ -16,12 +16,12 @@ pub struct Vertices { pub stride: u32, pub per_copy: bool, pub attributes: Vec<(
 pub struct Picture {
     pub shaders: [&'static str; 2], pub size: (u32, u32), pub clear: [f32; 4], pub depth: Option<Depth>, /** With the mark of the draw, and the marks at first. */ pub stencil: Option<(Stencil, u8, u8)>, pub vertices: Vec<Vertices>, pub indices: Option<(IndexFormat, Vec<u8>)>,
     pub count: u32, pub copies: u32, pub first: u32, pub base: i32, pub topology: Topology, pub cull: Cull, pub front: Front, pub blend: ColorBlend, pub space: ColorSpace,
-    pub viewport: Option<Viewport>, pub scissor: Option<(u32, u32, u32, u32)>,
+    pub viewport: Option<Viewport>, pub scissor: Option<(u32, u32, u32, u32)>, pub samples: Samples,
 }
 impl Default for Picture {
     fn default() -> Self {
         Self { shaders: ["world.vert", "world.frag"], size: (96, 72), clear: [0.0, 0.0, 0.0, 1.0], depth: None, stencil: None, vertices: Vec::new(), indices: None, count: 0, copies: 1, first: 0, base: 0, topology: Topology::Triangles,
-            cull: Cull::None, front: Front::CounterClockwise, blend: ColorBlend::Replace, space: ColorSpace::Encoded, viewport: None, scissor: None }
+            cull: Cull::None, front: Front::CounterClockwise, blend: ColorBlend::Replace, space: ColorSpace::Encoded, viewport: None, scissor: None, samples: Samples::One }
     }
 }
 pub enum Work { Compute(&'static str, [u32; 3]), Draw(Box<Picture>) }
@@ -48,12 +48,12 @@ fn sampling(s: &Sampler) -> String { format!("{} {} {}", u32::from(s.filter == F
 
 /// A job with all it needs, to be submitted once or more often.
 pub struct Ready { pub images: ImagePool, pub buffers: BufferPool, pub queue: SoftwareQueue, name: &'static str, bound: Vec<((u32, u32), Bound)>, what: What }
-enum What { Compute(Dispatch), Draw(Pass, ImageHandle, DepthImage) }
+enum What { Compute(Dispatch), Draw(Pass, ImageHandle, /** None: the pass has its own, and what is in it at the end nobody learns. */ Option<DepthImage>) }
 impl Ready {
     pub fn submit(&mut self) -> Result<u64, RunError> {
         match &mut self.what {
             What::Compute(d) => self.queue.submit_dispatch(d, &mut self.images, &mut self.buffers),
-            What::Draw(pass, target, depth) => self.queue.submit_shaded_pass(pass, &mut self.images, &mut self.buffers, *target, Some(depth)),
+            What::Draw(pass, target, depth) => self.queue.submit_shaded_pass(pass, &mut self.images, &mut self.buffers, *target, depth.as_mut()),
         }
     }
     /// The same as four passes, each on a part of the image that meets the others at `x`, `y`. False: it does not draw.
@@ -62,7 +62,7 @@ impl Ready {
         let (_, _, w, h) = pass.area.bounds();
         for (l, t, r, b) in [(x, 0, w, y), (0, y, x, h), (0, 0, x, y), (x, y, w, h)] {
             let part = Pass { area: Area::new(l, t, r - l, b - t).unwrap(), ..pass.clone() };
-            self.queue.submit_shaded_pass(&part, &mut self.images, &mut self.buffers, *target, Some(depth))?;
+            self.queue.submit_shaded_pass(&part, &mut self.images, &mut self.buffers, *target, depth.as_mut())?;
         }
         Ok(true)
     }
@@ -77,8 +77,8 @@ impl Ready {
         };
         if let What::Draw(_, target, depth) = &self.what {
             out.push((format!("{}.color", self.name), pixels(*target, ImageState::ColorAttachment)));
-            out.push((format!("{}.depth", self.name), floats(depth.values())));
-            if let Some(marks) = depth.marks() { out.push((format!("{}.stencil", self.name), marks.to_vec())); }
+            if let Some(depth) = depth { out.push((format!("{}.depth", self.name), floats(depth.values()))); }
+            if let Some(marks) = depth.as_ref().and_then(|d| d.marks()) { out.push((format!("{}.stencil", self.name), marks.to_vec())); }
         }
         for (at, b) in &self.bound {
             let name = format!("{}.{}.{}.out", self.name, at.0, at.1);
@@ -130,6 +130,7 @@ impl Job {
                 }
                 writeln!(t, "state {} {} {} {compare} {} {}", u32::from(p.topology == Topology::Strip), match p.cull { Cull::None => 0, Cull::Front => 1, Cull::Back => 2 }, u32::from(p.front == Front::Clockwise), u32::from(p.depth.is_some_and(|d| d.write)),
                     match p.blend { ColorBlend::Replace => 0, ColorBlend::Over => 1, ColorBlend::Premultiplied => 2, ColorBlend::Add => 3 }).unwrap();
+                if p.samples != Samples::One { writeln!(t, "samples {}", p.samples.count()).unwrap(); }
                 if p.space == ColorSpace::Srgb { writeln!(t, "srgb").unwrap(); }
                 if let Some(v) = p.viewport { writeln!(t, "viewport {} {} {} {} {} {}", v.x, v.y, v.width, v.height, v.near, v.far).unwrap(); }
                 if let Some(s) = p.scissor { writeln!(t, "scissor {} {} {} {}", s.0, s.1, s.2, s.3).unwrap(); }
@@ -173,7 +174,7 @@ impl Job {
                 let layout = Arc::new(Layout::of(&[&vs, &fs]).unwrap());
                 let how = Drawing {
                     buffers: p.vertices.iter().map(|v| VertexBuffer { stride: v.stride, per_copy: v.per_copy, attributes: v.attributes.iter().map(|&(location, offset, format)| Attribute { location, offset, format }).collect() }).collect(),
-                    topology: p.topology, cull: p.cull, front: p.front, depth: p.depth, stencil: p.stencil.map(|s| s.0), blend: p.blend, space: p.space, format: Format::Rgba8,
+                    topology: p.topology, cull: p.cull, front: p.front, depth: p.depth, stencil: p.stencil.map(|s| s.0), blend: p.blend, space: p.space, format: Format::Rgba8, samples: p.samples,
                 };
                 let vertex_buffers = p.vertices.iter().map(|v| (buffer(Usage::VERTEX, &v.data), 0)).collect();
                 let indices = p.indices.as_ref().map(|(f, data)| (buffer(Usage::INDEX, data), 0, *f));
@@ -183,7 +184,7 @@ impl Job {
                 };
                 let target = images.create(ImageDesc::new(p.size.0, p.size.1, Format::Rgba8)).unwrap();
                 images.barrier(target, ImageBarrier { before: ImageState::Undefined, after: ImageState::ColorAttachment }).unwrap();
-                let depth = if p.stencil.is_some() { DepthImage::with_marks(p.size.0, p.size.1) } else { DepthImage::new(p.size.0, p.size.1) }.unwrap();
+                let depth = (p.samples == Samples::One).then(|| if p.stencil.is_some() { DepthImage::with_marks(p.size.0, p.size.1) } else { DepthImage::new(p.size.0, p.size.1) }.unwrap());
                 let pass = Pass { area: Area::new(0, 0, p.size.0 as usize, p.size.1 as usize).unwrap(), color: Load::Clear(p.clear), space: p.space, depth: Load::Clear(1.0), stencil: p.stencil.map_or(Load::Keep, |s| Load::Clear(s.2)), draws: vec![d] };
                 What::Draw(pass, target, depth)
             }
@@ -333,5 +334,14 @@ pub fn all() -> Vec<Job> {
         let (front, back) = (face(Compare::Greater, StencilOp::DecrementClamp, StencilOp::Zero, StencilOp::IncrementClamp), face(Compare::NotEqual, StencilOp::Invert, StencilOp::Keep, StencilOp::Replace));
         (p.cull, p.depth, p.blend, p.stencil) = (Cull::None, None, ColorBlend::Over, Some((Stencil { front, back, read: 0x03, write: 0xFF }, 0x42, 0xF0)));
     }));
+    // Four samples for each pixel: in numbers; in light, where every triangle's edge is seen, only so often as marks let it; and with triangles that
+    // are cut off. (Of one block only: the third has a side in the same plane, and it is chance which is in front.)
+    jobs.push(world("smoothed", &mut r, [1.0, 1.0, 1.0, 1.0], view(0.6, -0.4, 0.5, 5.0), 0.05, ColorSpace::Encoded, |p| p.samples = Samples::Four));
+    jobs.push(world("smoothed_light", &mut r, [0.9, 0.8, 1.0, 0.6], view(-0.8, 0.5, 0.5, 5.0), 0.05, ColorSpace::Srgb, |p| {
+        let face = face(Compare::Greater, StencilOp::Keep, StencilOp::Invert, StencilOp::IncrementClamp);
+        (p.samples, p.clear, p.cull, p.depth, p.blend, p.stencil) = (Samples::Four, [0.2, 0.1, 0.4, 1.0], Cull::None, Some(Depth { compare: Compare::LessEqual, write: false }), ColorBlend::Over, Some((Stencil::both(face), 2, 0)));
+        (p.viewport, p.scissor) = (Some(Viewport { x: 7.25, y: -3.5, width: 70.0, height: 90.0, near: 0.1, far: 0.9 }), Some((9, 5, 70, 60)));
+    }));
+    jobs.push(world("smoothed_near", &mut r, [1.0, 0.8, 0.7, 1.0], view(-0.4, 0.3, 0.1, 1.1), 0.0, ColorSpace::Srgb, |p| (p.samples, p.cull, p.copies) = (Samples::Four, Cull::None, 1)));
     jobs
 }

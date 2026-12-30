@@ -191,9 +191,9 @@ impl Models {
     /// Images for the space the picture has.
     fn fit(&mut self) {
         let Some(c) = self.card.as_mut().filter(|c| c.on_card.is_some()) else { return };
-        let (n, twice) = room(self.size, c.gpu.images());
-        c.scene.fit(&mut c.gpu, models_logic::pace::coarse(self.size, n), twice);
-        self.pace.smooth = twice;
+        let (n, smooth) = room(self.size, c.gpu.images());
+        c.scene.fit(&mut c.gpu, models_logic::pace::coarse(self.size, n));
+        self.pace.smooth = smooth;
         self.pace.change(self.now, false);
     }
 

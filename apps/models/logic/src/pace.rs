@@ -6,8 +6,7 @@ use alloc::vec::Vec;
 const SOON_MS: u64 = 45;
 /// With less than this there is time for more pixels.
 const SPARE_MS: u64 = 18;
-/// Four times as many pixels as in a picture that took longer than this are not worth the wait: a hand that moves the model again has to
-/// wait for them too.
+/// Smooth edges are not worth the wait where a picture took longer than this: a hand that moves the model again has to wait for them too.
 const LONG_MS: u64 = 600;
 /// Pixels of the screen for one that is drawn, each way, at most.
 const COARSEST: u32 = 8;
@@ -18,12 +17,12 @@ pub enum Detail {
     Coarse(u32),
     /// Every pixel.
     Full,
-    /// Four for each of them, which are mixed.
+    /// Every pixel, with edges looked at in four places of each.
     Smooth,
 }
 
 /// What of a view has been drawn, and what comes next.
-pub struct Pace { coarse: u32, done: Option<Detail>, moved: u64, long: bool, /// Whether there is memory for four pixels in place of one.
+pub struct Pace { coarse: u32, done: Option<Detail>, moved: u64, long: bool, /// Whether there is memory for four samples of each pixel.
     pub smooth: bool }
 
 /// So long without a movement it stands still.
@@ -57,10 +56,11 @@ impl Pace {
 }
 
 /// Whether images for a picture of this size fit into so many bytes, and which: pixels of the screen for one of the finest picture
-/// each way, and whether there is room for a smooth one. A pixel takes 4 bytes for its colour and 4 for how near it is.
+/// each way, and whether there is room for a smooth one. A pixel takes 4 bytes for its colour and 4 for how near it is,
+/// and in a smooth one each of its four samples as much again while it is drawn.
 pub fn room(size: (u32, u32), bytes: u32) -> (u32, bool) {
     let of = |(w, h): (u32, u32)| w as u64 * h as u64;
-    if of(size) * (4 * 8 + 4) <= bytes as u64 && size.0.max(size.1) <= 8192 { return (1, true); }
+    if of(size) * (8 + 4 * 8) <= bytes as u64 && size.0.max(size.1) <= 8192 { return (1, true); }
     ((1..COARSEST).find(|n| of(coarse(size, *n)) * 8 <= bytes as u64).unwrap_or(COARSEST), false)
 }
 

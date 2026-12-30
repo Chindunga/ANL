@@ -5,7 +5,7 @@
 //! there is nothing more. Return [`waits`] from `App::waits`, so that `work` is called as soon as something is there.
 pub use appkit::gpu::{Buffer, Error, Group, Kind, Pipeline, Reading, Said, What, Work};
 /// Images, and what a pipeline draws and how (1.25).
-pub use appkit::gpu::{Area, Attribute, Bound, ColorBlend, ColorSpace, Compare, Cull, Depth, Draw, Drawing, Filter, Format, Front, Image, IndexFormat, Load, Pass, Sampler, Stencil, StencilFace, StencilOp, Topology, VertexBuffer, VertexFormat, Viewport, Wrap};
+pub use appkit::gpu::{Area, Attribute, Bound, ColorBlend, ColorSpace, Compare, Cull, Depth, Draw, Drawing, Filter, Format, Front, Image, IndexFormat, Load, Pass, Sampler, Samples, Stencil, StencilFace, StencilOp, Topology, VertexBuffer, VertexFormat, Viewport, Wrap};
 use appkit::gpu::{Gone, Queue, Wire};
 use aurora_userland::gpu::{Line, ANSWER_MS};
 use aurora_userland::sysabi::Errno;
