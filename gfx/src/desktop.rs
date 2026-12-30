@@ -739,16 +739,16 @@ impl Desktop {
         d.term.push(format!("{}Aura Shell ready. Type `calls` to list every command.", crate::provider::style::DIM));
         let home = d.home.clone();
         d.navigate(&home, p);
-        d.wins.push(Win::new(App::Terminal, Rect::new(40.0, 64.0, 600.0, 430.0)));
-        d.wins.push(Win::new(App::Files, Rect::new(470.0, 150.0, 770.0, 486.0)));
+        for app in [App::Terminal, App::Files] { let r = d.default_rect(app); d.wins.push(Win::new(app, r)); }
         crate::theme::set_locale(&d.locale);
         d.refresh_access_rows();
         if scale != Scale::ONE { let said = d.scale_said(); d.trace.push(format!("display: {}", said)); }
         d
     }
 
+    /// Where a window opens: on the screen with all of it, also on a small one.
     fn default_rect(&self, app: App) -> Rect {
-        match app {
+        let r = match app {
             App::Terminal => Rect::new(40.0, 64.0, 600.0, 430.0),
             App::Files => Rect::new(470.0, 150.0, 770.0, 486.0),
             App::Notes => Rect::new(330.0, 96.0, 560.0, 480.0),
@@ -760,14 +760,15 @@ impl Desktop {
                 let (w, h) = (cw as f32, ch as f32 + TITLE_H);
                 let x = ((self.w as f32 - w) * 0.5 + slot as f32 * 28.0).clamp(0.0, (self.w as f32 - w).max(0.0));
                 let y = (BAR_H + 40.0 + slot as f32 * 28.0).min((self.h as f32 - h - SHELF_H).max(BAR_H));
-                Rect::new(x, y, w, h).snap()
+                return Rect::new(x, y, w, h).snap();
             }
             App::TaskManager => {
                 let w = 836.0_f32.min(self.w as f32 - 2.0 * WINDOW_MARGIN);
                 let h = 580.0_f32.min(self.h as f32 - BAR_H - SHELF_H - 48.0);
-                Rect::new((self.w as f32 - w) * 0.5, BAR_H + 23.0, w, h).snap()
+                return Rect::new((self.w as f32 - w) * 0.5, BAR_H + 23.0, w, h).snap();
             }
-        }
+        };
+        self.whole(r, 0)
     }
 
     /// Prints lines from outside the shell (process output) into Terminal.
@@ -1298,6 +1299,7 @@ impl Desktop {
         if outs == self.outs && !other { return Ok(()); }
         self.outs_px = px;
         let pointer = self.cursor_px();
+        let whole: Vec<bool> = self.wins.iter().map(|w| { let a = self.room(w.r).1; w.r.x >= a.x && w.r.y >= a.y && w.r.x + w.r.w <= a.x + a.w && w.r.y + w.r.h <= a.y + a.h }).collect();
         if other { self.rescale(s); }
         // Windows on an extended output stay on it when it moves: they keep their place relative to its origin.
         let before: Vec<(f32, f32)> = self.wins.iter().map(|w| (w.r.x, w.r.y)).collect();
@@ -1326,6 +1328,15 @@ impl Desktop {
         self.make_wall_full();
         self.apply_fx();
         self.windows_onto_screens();
+        // With everything larger there is less room: all of a window is there again, if it was.
+        if other {
+            for i in 0..self.wins.len() {
+                let r = self.wins[i].r;
+                if whole.get(i) != Some(&true) { continue; }
+                let to = self.whole(r, self.room(r).0);
+                self.wins[i].r = if matches!(self.wins[i].app, App::Client(_)) { Rect::new(to.x, to.y, r.w, r.h) } else { to };
+            }
+        }
         if self.parts.is_empty() {
             if had { self.trace.push(format!("wm: extended display gone; desktop is {}x{}", self.w, self.h)); }
         } else {

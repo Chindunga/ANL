@@ -67,6 +67,15 @@ impl Desktop {
         }
     }
 
+    /// A window that would be at `r`, so that all of it is on display `k`, if it can be: moved as little as that needs, and no larger
+    /// than the room for windows.
+    pub(super) fn whole(&self, r: Rect, k: usize) -> Rect {
+        let area = self.room_of(k);
+        let (w, h) = (r.w.min(area.w).max(MIN_W.min(r.w)), r.h.min(area.h).max(MIN_H.min(r.h)));
+        // (The least a window can be may be more than a very small display has: its beginning is there.)
+        Rect::new(r.x.min(area.x + area.w - w).max(area.x), r.y.min(area.y + area.h - h).max(area.y), w, h).snap()
+    }
+
     /// Puts window `i` at `r`; its body is drawn again if its size changed, and a program is asked for that size.
     pub(super) fn put(&mut self, i: usize, r: Rect) {
         let r = r.snap();

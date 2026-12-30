@@ -5442,13 +5442,13 @@ def display_smoke():
                 require(r"\[ ok \] desktop: window manager and apps in desktopd", 0, 240)   # and not in the kernel, as when it cannot start
                 require(r"frame: [^\n]*locked=true", 0, 240)
                 q.home(); signin(q)
-                n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n)
+                n = q.mark(); q.click(100, 300); require(r"wm: focus Terminal", n)
                 q.run("display", rf"out: \s*{w}x{h}, ")
                 q.run("display", rf"out: [^\n]*set on the boot volume: {w}x{h} \(applied\)")
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
                 if nxt: display_scale(q, require)
-                if not nxt: app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); shelf_work(q, require); text_drag(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); taken = screenshots(q, require); pictures(q, require); pdf_viewer(q, require); own_look(q, require); desktops(q, require); own_keys(q, require); wheel_desktop(q, require); advanced_output(q, require)
+                if not nxt: files_aside(q); app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); shelf_work(q, require); text_drag(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); taken = screenshots(q, require); pictures(q, require); pdf_viewer(q, require); own_look(q, require); desktops(q, require); own_keys(q, require); wheel_desktop(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)
@@ -5462,6 +5462,12 @@ def display_smoke():
         same_picture(disk, *taken)
     finally:
         if os.path.exists(conf): os.remove(conf)
+
+
+def files_aside(q):
+    """On a screen of 1024x768 Files opens with all of it on the screen (at 246, 150), over most of the Terminal. It goes further to the
+    right, so that both can be pressed."""
+    q.shot("small-files"); q.drag(746, 160, 970, 160); time.sleep(0.5)
 
 
 def app_surfaces(q, require):
@@ -5716,7 +5722,7 @@ def shelf_work(q, require):
     keys("esc"); require(r"drag: given up", k, 15); q.mon("mouse_button 0", 0.3)
     if "shelf: keeps" in log()[k:] or shelf_items(q) != items: failures.append("shelf: Escape did not leave the icon where it was")
     # A file let go on it is opened with it.
-    q.click(100, 300); q.run("nest ~/ShelfTest"); q.run("put ~/ShelfTest/one.txt one", r"out: "); q.run("shut files"); k = q.mark(); q.run("open ~/ShelfTest"); require(r"wm: open Files", k, 15); time.sleep(1.0)
+    q.click(100, 300); q.run("nest ~/ShelfTest"); q.run("put ~/ShelfTest/one.txt one", r"out: "); q.run("shut files"); k = q.mark(); q.run("open ~/ShelfTest"); require(r"wm: open Files", k, 15); time.sleep(1.0); files_aside(q)
     k = q.mark(); q.drag(470 + 300, 150 + 130, *at, steps=10); require(r"drag: one\.txt from Files", k, 15); require(r"drop: 1 file\(s\) on app/edit on the shelf", k, 15)
     require(r'wm: open app window "one\.txt" 640x440', k, 30); require(r"proc: edit: opened \(4 bytes\)", k, 30); time.sleep(1.0); q.shot("shelf-file")
     k = q.mark(); keys("alt-f4"); require(r"wm: closed app window", k, 15); q.click(100, 300); q.run("drop ~/ShelfTest all")
@@ -6304,8 +6310,7 @@ def wheel_desktop(q, require):
     """The mouse wheel in the Terminal, which scrolls though Files is in front of it."""
     q.click(100, 300)
     q.run("calls"); time.sleep(0.5)
-    # Files is behind other windows by now: its icon on the shelf brings it to the front.
-    n = q.mark(); q.click(*on_shelf(q, "Files")); require(r"focus=Files", n, 15)
+    q.run("shut files"); n = q.mark(); q.run("open ~"); require(r"wm: open Files", n, 15); time.sleep(1.0); files_aside(q)
     wheel_files(q, require, "PS/2 mouse")
     at = (60, 125, 380, 200)
     before = q.region("wheel-terminal-end", *at)
@@ -6346,7 +6351,7 @@ def desktop_fundamentals(q, require):
     q.click(100, 300)
     q.run("nest ~/DropTest"); q.run("put ~/DropTest/drop.txt hello-drop")
     q.run("shut files"); q.run("open ~/DropTest")
-    time.sleep(1.0)
+    time.sleep(1.0); files_aside(q)
     tx, ty = x0 + 40, y0 + 46 + 150
     if tx >= 470: failures.append(f"dnd: the app window at {x0},{y0} is under Files; no place to drop")
     # The app's window above the Terminal (Alt+Tab until it is in front), so the drop point shows the app.
@@ -6379,7 +6384,7 @@ def desktop_fundamentals(q, require):
     q.click(100, 300)
     q.run("shut settings"); q.run("open settings")
     time.sleep(1.0)
-    k = q.mark(); q.click(380 + 16 + 3 * 83 + 40, 84 + 50 + 14)
+    k = q.mark(); q.click(240 + 16 + 3 * 83 + 40, 84 + 50 + 14)
     require(r"settings: page Status", k, 10)
     for area in ["Network", "Storage", "Updates", "Backup"]:
         require(r"status: " + area + r" (ok|look|problem): ", k, 10)
@@ -6426,15 +6431,15 @@ def advanced_output(q, require):
     n = q.mark(); q.run("open /home", r"wm: (?:open|focus) Files")
     if "wm: open Files" not in log()[n:]:
         n = q.mark(); q.mon("sendkey alt-f4"); require(r"wm: Files closed in \d+ step\(s\)", n, 15)
-        n = q.mark(); q.click(300, 300); q.run("open /home", r"wm: open Files")
+        n = q.mark(); q.click(100, 300); q.run("open /home", r"wm: open Files")
     require(r"wm: Files opened in \d+ step\(s\)", n, 15)
     n = q.mark(); q.mon("sendkey meta_l-down"); require(r"wm: Files went down in \d+ step\(s\)", n, 15)
-    n = q.mark(); q.click(300, 300); q.run("open /home"); require(r"wm: Files came up in \d+ step\(s\)", n, 15)
+    n = q.mark(); q.click(100, 300); q.run("open /home"); require(r"wm: Files came up in \d+ step\(s\)", n, 15)
     n = q.mark(); q.mon("sendkey alt-f4"); require(r"wm: Files closed in \d+ step\(s\)", n, 15)
     # Menus and panels fade; what is in them can be used at once.
     n = q.mark(); q.mon("sendkey meta_l-f10"); require(r"desk: a menu appeared in \d+ step\(s\)", n, 15)
     n = q.mark(); q.mon("sendkey esc"); require(r"desk: a menu went in \d+ step\(s\)", n, 15)
-    q.click(300, 300); q.run("theme effects all on", r"effects: shadows on, blur on, animations on\n")
+    q.click(100, 300); q.run("theme effects all on", r"effects: shadows on, blur on, animations on\n")
 
 
 ADMIN_PIN, WRONG_ADMIN_PIN = "0000", "9999"

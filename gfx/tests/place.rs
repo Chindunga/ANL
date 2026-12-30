@@ -217,3 +217,38 @@ fn the_menu_does_it_too() {
     key(&mut d, Key::Enter);
     assert_eq!(at(win(&d, App::Files)), (24, 40, 628, 672), "{:?}", d.trace);
 }
+
+/// On a small screen, and when everything is drawn larger, windows are on it with all of themselves, so that their buttons can be pressed.
+#[test]
+fn whole_on_a_small_screen() {
+    use aurora_gfx::scale::Scale;
+    let all = [App::Terminal, App::Files, App::Settings, App::Notes, App::Software, App::Player, App::TaskManager];
+    let inside = |r: Rect, w: f32, h: f32| r.x >= 0.0 && r.y >= 32.0 && r.x + r.w <= w && r.y + r.h <= h;
+    for (w, h) in [(1024, 768), (1024, 600), (800, 600), (1280, 800), (1920, 1080)] {
+        let mut d = Desktop::new(w, h, common::fonts(), &mut System, Vec::new(), "08:30".into());
+        for a in all {
+            let r = front(&mut d, a);
+            assert!(inside(r, w as f32, h as f32), "{a:?} on {w}x{h}: {r:?}");
+        }
+        // As much as there is room for, and where it always was if it has room there.
+        let f = win(&d, App::Files);
+        assert_eq!((f.x, f.w), ((w as f32 - 778.0).min(470.0), 770.0));
+    }
+    // Everything larger: 1920x1080 pixels are 1280x720 points at 150 %.
+    let mut d = Desktop::on_screen_of(1920, 1080, Some(Scale::ONE), common::fonts(), &mut System, Vec::new(), "08:30".into());
+    for a in all { front(&mut d, a); }
+    d.surface_new(7, 400, 300, "Clock").expect("a window");
+    // One that the person moved past the edge stays there.
+    let far = d.wins.iter().position(|w| w.app == App::Notes).unwrap();
+    d.wins[far].r.x = -200.0;
+    let was = win(&d, App::Files);
+    d.set_scale(Some(150));
+    d.render();
+    let (w, h) = (1280.0, 720.0);
+    for win in &d.wins {
+        if win.app != App::Notes { assert!(inside(win.r, w, h), "{:?}: {:?}", win.app, win.r); }
+    }
+    assert_eq!(win(&d, App::Notes).x, -200.0);
+    let f = win(&d, App::Files);
+    assert!(f.x == was.x && f.y < was.y && (f.w, f.h) == (was.w, was.h), "no further than it needs: {f:?}");
+}
